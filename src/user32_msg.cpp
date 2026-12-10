@@ -1056,7 +1056,7 @@ static bool timer_proc_known(void *proc)
 /* DispatchMessageA/W: the message translated from the retrieving API's kind to the procedure's */
 static LRESULT dispatch_message(const MSG *m, bool unicode)
 {
-    if (m->message == WM_TIMER && m->lParam) {
+    if ((m->message == WM_TIMER || m->message == 0x0118 /* WM_SYSTIMER */) && m->lParam) {
         /* only a procedure a timer of this thread was set with (Windows validates it: a posted WM_TIMER, from
          * another process too, must not make DispatchMessage call any address). Wrap in tt_seh_guard to match
          * Windows user-mode callback dispatch catching exceptions thrown inside TIMERPROC. */
@@ -1064,13 +1064,14 @@ static LRESULT dispatch_message(const MSG *m, bool unicode)
         struct TimerCall {
             void (WINAPI *proc)(HWND, UINT, UINT_PTR, DWORD);
             HWND hwnd;
+            UINT msg;
             UINT_PTR id;
             DWORD time;
-        } tc = { (void (WINAPI *)(HWND, UINT, UINT_PTR, DWORD))m->lParam, m->hwnd, m->wParam, msg_time() };
+        } tc = { (void (WINAPI *)(HWND, UINT, UINT_PTR, DWORD))m->lParam, m->hwnd, m->message, m->wParam, msg_time() };
         DWORD code = 0;
         tt_seh_guard([](void *a) {
             TimerCall *c = (TimerCall *)a;
-            c->proc(c->hwnd, WM_TIMER, c->id, c->time);
+            c->proc(c->hwnd, c->msg, c->id, c->time);
         }, &tc, nullptr, nullptr, &code);
         return 0;
     }
@@ -1173,7 +1174,17 @@ UINT_PTR tt_set_timer_ex(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol, bo
 }
 BOOL tt_kill_timer_ex(HWND h, UINT_PTR id, bool sys)
 {
-    struct tt_msgq *q = my_queue();
+    tt_window *tw = nullptr;
+    if (h) {
+        tw = tt_window_get(h);
+        if (!tw) {
+            tt_set_last_error(tt_xwin_owner(h, NULL) ? ERROR_ACCESS_DENIED : ERROR_INVALID_WINDOW_HANDLE);
+            return FALSE;
+        }
+    }
+    queue_ref ref(tw ? tw->thread : tt_ensure_thread());
+    struct tt_msgq *q = ref.q;
+    if (q == &dead_queue) return FALSE;
     pthread_mutex_lock(&q->lock);
     bool removed = false;
     uint64_t removed_due = ~0ull;
@@ -1194,6 +1205,28 @@ BOOL tt_kill_timer_ex(HWND h, UINT_PTR id, bool sys)
     }
     pthread_mutex_unlock(&q->lock);
     return TRUE;
+}
+void tt_timers_window_destroyed(tt_thread *th, HWND h)
+{
+    if (!th || !h) return;
+    queue_ref ref(th);
+    struct tt_msgq *q = ref.q;
+    if (q == &dead_queue) return;
+    pthread_mutex_lock(&q->lock);
+    bool removed = false;
+    for (tt_timer **pp = &q->timers; *pp; ) {
+        if ((*pp)->hwnd == h) {
+            tt_timer *t = *pp;
+            *pp = t->next;
+            free(t);
+            if (q->timer_count > 0) q->timer_count--;
+            removed = true;
+        } else {
+            pp = &(*pp)->next;
+        }
+    }
+    if (removed) timers_changed_locked(q);
+    pthread_mutex_unlock(&q->lock);
 }
 static WINAPI UINT_PTR tt_SetCoalescableTimer(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol)
 {

@@ -36,6 +36,63 @@ static pthread_once_t classes_once = PTHREAD_ONCE_INIT;
 static const char *const class_names[] = { "SysListView32", "SysTreeView32", "SysTabControl32", "msctls_statusbar32", "ToolbarWindow32",
     "tooltips_class32", "msctls_trackbar32", "msctls_updown32", "msctls_progress32", "ReBarWindow32", "SysHeader32", "SysLink",
     "ComboBoxEx32", "SysDateTimePick32", "SysMonthCal32", "SysIPAddress32", "SysPager", "SysAnimate32", "msctls_hotkey32", "NativeFontCtl" };
+static LRESULT WINAPI animate_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    typedef HANDLE (WINAPI *gp_t)(HWND, const WCHAR *);
+    typedef BOOL (WINAPI *sp_t)(HWND, const WCHAR *, HANDLE);
+    typedef HANDLE (WINAPI *rp_t)(HWND, const WCHAR *);
+    typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
+    typedef HANDLE (WINAPI *frw_t)(HMODULE, const WCHAR *, const WCHAR *);
+    typedef HANDLE (WINAPI *fra_t)(HMODULE, const char *, const char *);
+    typedef HMODULE (WINAPI *gmw_t)(const WCHAR *);
+    static void *s_gp, *s_sp, *s_rp, *s_dwp, *s_frw, *s_fra, *s_gmw;
+    auto pGp = (gp_t)tt_cached_builtin(&s_gp, "user32", "GetPropW");
+    auto pSp = (sp_t)tt_cached_builtin(&s_sp, "user32", "SetPropW");
+    auto pRp = (rp_t)tt_cached_builtin(&s_rp, "user32", "RemovePropW");
+    auto pDwp = (dwp_t)tt_cached_builtin(&s_dwp, "user32", "DefWindowProcW");
+    static const WCHAR kState[] = { 'T', 'T', '_', 'A', 'N', 'I', 'M', 0 };
+    uintptr_t st = pGp ? (uintptr_t)pGp(h, kState) : 0; /* bit 0: open, bit 1: playing */
+    if (m == 0x0464 /* ACM_OPENA */ || m == 0x0467 /* ACM_OPENW */) {
+        if (!lp) {
+            if (pSp) pSp(h, kState, (HANDLE)0);
+            return 0;
+        }
+        HMODULE inst = (HMODULE)wp;
+        auto pFrw = (frw_t)tt_cached_builtin(&s_frw, "kernel32", "FindResourceW");
+        auto pFra = (fra_t)tt_cached_builtin(&s_fra, "kernel32", "FindResourceA");
+        auto pGmw = (gmw_t)tt_cached_builtin(&s_gmw, "kernel32", "GetModuleHandleW");
+        HANDLE res = nullptr;
+        if (m == 0x0464 && pFra) res = pFra(inst, (const char *)lp, "AVI");
+        else if (pFrw) res = pFrw(inst, (const WCHAR *)lp, (const WCHAR *)u"AVI");
+        if (!res && inst && pGmw && inst == pGmw((const WCHAR *)u"shell32.dll") && ((uintptr_t)lp >> 16) == 0) {
+            WORD id = (WORD)(uintptr_t)lp;
+            if ((id >= 150 && id <= 152) || (id >= 160 && id <= 170)) res = (HANDLE)1;
+        }
+        if (!res) {
+            if (pSp) pSp(h, kState, (HANDLE)0);
+            tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */);
+            return 0;
+        }
+        if (pSp) pSp(h, kState, (HANDLE)1);
+        return 1;
+    }
+    if (m == 0x0465 /* ACM_PLAY */) {
+        if (!(st & 1)) return 0;
+        if (pSp) pSp(h, kState, (HANDLE)3);
+        return 1;
+    }
+    if (m == 0x0466 /* ACM_STOP */) {
+        if (!(st & 1)) return 0;
+        if (pSp) pSp(h, kState, (HANDLE)1);
+        return 1;
+    }
+    if (m == 0x0468 /* ACM_ISPLAYING */) return (st & 2) ? 1 : 0;
+    if (m == 0x0082 /* WM_NCDESTROY */ && pRp) pRp(h, kState);
+    return pDwp ? pDwp(h, m, wp, lp) : 0;
+}
+TT_IMAGE_PROCS("comctl32", wndproc_animate, (void *)animate_proc)
+static WNDPROC_ tt_animate_proc(void) { return animate_proc; }
+
 static void register_classes(void)
 {
     typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
@@ -47,68 +104,12 @@ static void register_classes(void)
     /* the controls Titania implements (one source file each) */
     extern WNDPROC_ tt_listview_proc(void), tt_header_proc(void), tt_treeview_proc(void), tt_progress_proc(void), tt_status_proc(void),
         tt_trackbar_proc(void), tt_updown_proc(void), tt_hotkey_proc(void), tt_tooltip_proc(void), tt_toolbar_proc(void), tt_tab_proc(void), tt_syslink_proc(void), tt_monthcal_proc(void);
-    auto animate_proc_fn = []() -> WNDPROC_ {
-        static LRESULT (WINAPI *fn)(HWND, UINT, WPARAM, LPARAM) = [](HWND h, UINT m, WPARAM wp, LPARAM lp) WINAPI -> LRESULT {
-            typedef HANDLE (WINAPI *gp_t)(HWND, const WCHAR *);
-            typedef BOOL (WINAPI *sp_t)(HWND, const WCHAR *, HANDLE);
-            typedef HANDLE (WINAPI *rp_t)(HWND, const WCHAR *);
-            typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
-            typedef HANDLE (WINAPI *frw_t)(HMODULE, const WCHAR *, const WCHAR *);
-            typedef HANDLE (WINAPI *fra_t)(HMODULE, const char *, const char *);
-            typedef HMODULE (WINAPI *gmw_t)(const WCHAR *);
-            static void *s_gp, *s_sp, *s_rp, *s_dwp, *s_frw, *s_fra, *s_gmw;
-            auto pGp = (gp_t)tt_cached_builtin(&s_gp, "user32", "GetPropW");
-            auto pSp = (sp_t)tt_cached_builtin(&s_sp, "user32", "SetPropW");
-            auto pRp = (rp_t)tt_cached_builtin(&s_rp, "user32", "RemovePropW");
-            auto pDwp = (dwp_t)tt_cached_builtin(&s_dwp, "user32", "DefWindowProcW");
-            static const WCHAR kState[] = { 'T', 'T', '_', 'A', 'N', 'I', 'M', 0 };
-            uintptr_t st = pGp ? (uintptr_t)pGp(h, kState) : 0; /* bit 0: open, bit 1: playing */
-            if (m == 0x0464 /* ACM_OPENA */ || m == 0x0467 /* ACM_OPENW */) {
-                if (!lp) {
-                    if (pSp) pSp(h, kState, (HANDLE)0);
-                    return 0;
-                }
-                HMODULE inst = (HMODULE)wp;
-                auto pFrw = (frw_t)tt_cached_builtin(&s_frw, "kernel32", "FindResourceW");
-                auto pFra = (fra_t)tt_cached_builtin(&s_fra, "kernel32", "FindResourceA");
-                auto pGmw = (gmw_t)tt_cached_builtin(&s_gmw, "kernel32", "GetModuleHandleW");
-                HANDLE res = nullptr;
-                if (m == 0x0464 && pFra) res = pFra(inst, (const char *)lp, "AVI");
-                else if (pFrw) res = pFrw(inst, (const WCHAR *)lp, (const WCHAR *)u"AVI");
-                if (!res && inst && pGmw && inst == pGmw((const WCHAR *)u"shell32.dll") && ((uintptr_t)lp >> 16) == 0) {
-                    WORD id = (WORD)(uintptr_t)lp;
-                    if ((id >= 150 && id <= 152) || (id >= 160 && id <= 170)) res = (HANDLE)1;
-                }
-                if (!res) {
-                    if (pSp) pSp(h, kState, (HANDLE)0);
-                    tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */);
-                    return 0;
-                }
-                if (pSp) pSp(h, kState, (HANDLE)1);
-                return 1;
-            }
-            if (m == 0x0465 /* ACM_PLAY */) {
-                if (!(st & 1)) return 0;
-                if (pSp) pSp(h, kState, (HANDLE)3);
-                return 1;
-            }
-            if (m == 0x0466 /* ACM_STOP */) {
-                if (!(st & 1)) return 0;
-                if (pSp) pSp(h, kState, (HANDLE)1);
-                return 1;
-            }
-            if (m == 0x0468 /* ACM_ISPLAYING */) return (st & 2) ? 1 : 0;
-            if (m == 0x0082 /* WM_NCDESTROY */ && pRp) pRp(h, kState);
-            return pDwp ? pDwp(h, m, wp, lp) : 0;
-        };
-        return fn;
-    };
     static const struct { const char *name; WNDPROC_ (*proc)(void); } procs[] = {
         { "SysListView32", tt_listview_proc }, { "SysHeader32", tt_header_proc }, { "SysTreeView32", tt_treeview_proc },
         { "msctls_progress32", tt_progress_proc }, { "msctls_statusbar32", tt_status_proc }, { "msctls_trackbar32", tt_trackbar_proc },
         { "msctls_updown32", tt_updown_proc }, { "msctls_hotkey32", tt_hotkey_proc }, { "tooltips_class32", tt_tooltip_proc },
         { "ToolbarWindow32", tt_toolbar_proc }, { "SysTabControl32", tt_tab_proc }, { "SysLink", tt_syslink_proc },
-        { "SysMonthCal32", tt_monthcal_proc }, { "SysAnimate32", +animate_proc_fn },
+        { "SysMonthCal32", tt_monthcal_proc }, { "SysAnimate32", tt_animate_proc },
     };
     for (const char *n : class_names) {
         WCHAR *w = tt_u2w(n, -1);

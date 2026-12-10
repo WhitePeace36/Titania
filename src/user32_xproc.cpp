@@ -499,6 +499,18 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
     }
     case XM_POST: {
         LPARAM post_lp = (LPARAM)(intptr_t)(int64_t)q->lp;
+        void *alloc_g = nullptr;
+        bool alloc_packed = false;
+        auto cleanup_dde = [&]() {
+            if (alloc_packed && post_lp) {
+                typedef BOOL (WINAPI *flp_t)(UINT, LPARAM);
+                if (auto flp = (flp_t)tt_builtin_lookup("user32", "FreeDDElParam")) flp(q->msg, post_lp);
+            }
+            if (alloc_g) {
+                typedef void *(WINAPI *gf_t)(void *);
+                if (auto gf = (gf_t)tt_builtin_lookup("kernel32", "GlobalFree")) gf(alloc_g);
+            }
+        };
         if (n) {
             typedef LPARAM (WINAPI *pack_t)(UINT, UINT_PTR, UINT_PTR);
             typedef void *(WINAPI *ga_t)(UINT, SIZE_T);
@@ -513,6 +525,8 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
             if (q->msg == 0x03E4 /* WM_DDE_ACK */ && n == 16 && pack) {
                 uint64_t pair[2]; memcpy(pair, d, 16);
                 post_lp = pack(q->msg, (UINT_PTR)pair[0], (UINT_PTR)pair[1]);
+                if (!post_lp) { r->status = ERROR_NOT_ENOUGH_MEMORY; return; }
+                alloc_packed = true;
             } else if ((q->msg == 0x03E2 || q->msg == 0x03E5 || q->msg == 0x03E7) && n >= 24 && n <= 24u + (16u << 20) && pack) {
                 uint64_t hdr[3]; memcpy(hdr, d, 24);
                 UINT_PTR new_lo = (UINT_PTR)hdr[2];
@@ -520,31 +534,39 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
                     size_t sz = n - 24;
                     void *g = ga(0x0002 /* GMEM_MOVEABLE */, sz);
                     if (!g) { r->status = ERROR_NOT_ENOUGH_MEMORY; return; }
-                    void *p = gl(g);
-                    if (!p) { if (gf) gf(g); r->status = ERROR_NOT_ENOUGH_MEMORY; return; }
-                    if (sz) memcpy(p, d + 24, sz);
-                    gu(g);
+                    if (sz > 0) {
+                        void *p = gl(g);
+                        if (!p) { if (gf) gf(g); r->status = ERROR_NOT_ENOUGH_MEMORY; return; }
+                        memcpy(p, d + 24, sz);
+                        gu(g);
+                    }
+                    alloc_g = g;
                     new_lo = (UINT_PTR)g;
                 }
                 post_lp = pack(q->msg, new_lo, (UINT_PTR)hdr[0]);
+                if (!post_lp) { cleanup_dde(); r->status = ERROR_NOT_ENOUGH_MEMORY; return; }
+                alloc_packed = true;
             } else if (q->msg == 0x03E8 /* WM_DDE_EXECUTE */ && n >= 8 && n <= 8u + (16u << 20) && ga && gl && gu) {
                 size_t sz = n - 8;
                 void *g = ga(0x0002 /* GMEM_MOVEABLE */, sz);
                 if (!g) { r->status = ERROR_NOT_ENOUGH_MEMORY; return; }
-                void *p = gl(g);
-                if (!p) { if (gf) gf(g); r->status = ERROR_NOT_ENOUGH_MEMORY; return; }
-                if (sz) memcpy(p, d + 8, sz);
-                gu(g);
+                if (sz > 0) {
+                    void *p = gl(g);
+                    if (!p) { if (gf) gf(g); r->status = ERROR_NOT_ENOUGH_MEMORY; return; }
+                    memcpy(p, d + 8, sz);
+                    gu(g);
+                }
+                alloc_g = g;
                 post_lp = (LPARAM)g;
             } else break;
         }
         /* Titania's internal messages carry function pointers: never from another process */
-        if (q->msg == TT_WM_CONFIGURE || q->msg == TT_WM_CALL) return;
+        if (q->msg == TT_WM_CONFIGURE || q->msg == TT_WM_CALL) { cleanup_dde(); return; }
         /* parameters that point at memory: refused here, too (H1: they arrived with the sender's address) */
-        if (pointer_message(q->msg, (WPARAM)q->wp, post_lp)) { r->status = 1159 /* ERROR_MESSAGE_SYNC_ONLY */; return; }
+        if (pointer_message(q->msg, (WPARAM)q->wp, post_lp)) { cleanup_dde(); r->status = 1159 /* ERROR_MESSAGE_SYNC_ONLY */; return; }
         /* a timer procedure from another process is never called: the message is dropped (Windows ignores it) */
-        if ((q->msg == WM_TIMER || q->msg == 0x0118 /* WM_SYSTIMER */) && post_lp) return;
-        if (!queue_post(w->thread, h, q->msg, (WPARAM)q->wp, post_lp)) r->status = 1816 /* ERROR_NOT_ENOUGH_QUOTA */;
+        if ((q->msg == WM_TIMER || q->msg == 0x0118 /* WM_SYSTIMER */) && post_lp) { cleanup_dde(); return; }
+        if (!queue_post(w->thread, h, q->msg, (WPARAM)q->wp, post_lp)) { cleanup_dde(); r->status = 1816 /* ERROR_NOT_ENOUGH_QUOTA */; }
         return;
     }
     case XM_NOTIFY: {

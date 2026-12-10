@@ -707,6 +707,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     pthread_mutex_unlock(&input_state_lock);
     hotkeys_window_destroyed(h);
     pointer_window_destroyed(h);
+    { extern void tt_timers_window_destroyed(tt_thread *, HWND); tt_timers_window_destroyed(w->thread, h); }
     if (w->parent && !tt_window_get(w->parent) && tt_xwin_owner(w->parent, NULL))   /* a child of another process's window: it forgets it */
         xcall(w->parent, XC_CHILD_REMOVE, (uint64_t)(uintptr_t)h, 0, 0, 0, NULL, false);
     if (tt_xembed_host(h)) tt_xembed_update(h, NULL, RECT{}, false);   /* its subsurface there goes */

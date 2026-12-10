@@ -592,9 +592,10 @@ INT_PTR WINAPI sheet_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         int try_idx = s->start;
         while (!s->pages.empty()) {
             if (try_idx < 0 || try_idx >= (int)s->pages.size()) try_idx = 0;
-            if (set_cur_sel(s, try_idx, false)) break;
-            /* Page dialog creation failed (e.g. bad control class): drop failed page */
-            remove_page(s, try_idx);
+            size_t before = s->pages.size();
+            if (set_cur_sel(s, try_idx, false) && s->active >= 0) break;
+            /* Page dialog creation failed (e.g. bad control class): drop failed page if not already removed */
+            if (s->pages.size() == before) remove_page(s, try_idx);
         }
         if (s->active < 0 && !s->modeless) {
             s->ended = true;

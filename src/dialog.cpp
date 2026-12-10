@@ -527,6 +527,16 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
         }
     }
 
+    auto bail = [&]() -> HWND {
+        if (d->owner_disabled) {
+            HWND re = d->owner;
+            d->owner_disabled = false;
+            if (re && is_window(re)) enable_window(re, true);
+        }
+        if (init_ended && d->ended) { *init_ended = true; if (init_result) *init_result = d->result; }
+        return nullptr;
+    };
+
     /* the controls */
     for (const item_tpl &it : items) {
         LPCWSTR icls = it.cls ? it.cls : (LPCWSTR)class_from_ordinal(it.cls_ord);
@@ -535,16 +545,16 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
         LPCWSTR ititle = it.title ? it.title : it.title_ord ? ord_title : empty;
         HWND c = CreateWindowExW_(it.exstyle | WS_EX_NOPARENTNOTIFY, icls, ititle, (it.style | WS_CHILD_) & ~WS_POPUP_,
                                   dlu_x(d, it.x), dlu_y(d, it.y), dlu_x(d, it.cx), dlu_y(d, it.cy), h, (HMENU)(ULONG_PTR)it.id, inst, (void *)it.data);
-        if (d->dead || !is_window(h)) return nullptr;
+        if (d->dead || !is_window(h)) return bail();
         if (!c) {
             if (t.style & DS_NOFAILCREATE) continue;
             destroy_window(h);
-            return nullptr;
+            return bail();
         }
         if (d->font) send(c, WM_SETFONT_, (WPARAM)d->font, FALSE);
-        if (d->dead || !is_window(h)) return nullptr;
+        if (d->dead || !is_window(h)) return bail();
         if (!d->defid && (dlgcode(c, nullptr) & DLGC_DEFPUSHBUTTON)) d->defid = it.id;
-        if (d->dead || !is_window(h)) return nullptr;
+        if (d->dead || !is_window(h)) return bail();
     }
 
     /* WM_INITDIALOG: wParam is the control that would get the focus; TRUE asks the system to focus it */
@@ -558,25 +568,9 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
         HWND f = get_focus();
         if (f && is_child(h, f)) d->focus = f;
     }
-    if (d->dead || !is_window(h)) {
-        if (d->owner_disabled) {
-            HWND re = d->owner;
-            d->owner_disabled = false;
-            if (re && is_window(re)) enable_window(re, true);
-        }
-        if (init_ended && d->ended) { *init_ended = true; if (init_result) *init_result = d->result; }
-        return nullptr;
-    }
+    if (d->dead || !is_window(h)) return bail();
     if (show && !d->ended) show_window(h, 5 /* SW_SHOW */);
-    if (d->dead || !is_window(h)) {
-        if (d->owner_disabled) {
-            HWND re = d->owner;
-            d->owner_disabled = false;
-            if (re && is_window(re)) enable_window(re, true);
-        }
-        if (init_ended && d->ended) { *init_ended = true; if (init_result) *init_result = d->result; }
-        return nullptr;
-    }
+    if (d->dead || !is_window(h)) return bail();
     return h;
 }
 

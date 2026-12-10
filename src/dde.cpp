@@ -182,6 +182,13 @@ struct DdeString {
     uint32_t internal_refs = 0;
     std::unordered_map<DWORD, uint32_t> inst_refs;
 
+    ~DdeString() {
+        if (local_atom) {
+            typedef WORD (WINAPI *da_t)(WORD);
+            if (auto da = (da_t)tt_builtin_lookup("kernel32", "DeleteAtom")) da(local_atom);
+        }
+    }
+
     uint64_t total_refs() const {
         uint64_t n = internal_refs;
         for (const auto &kv : inst_refs) n += kv.second;
@@ -320,10 +327,6 @@ static void hsz_release_internal_ref_locked(HANDLE h)
     if (!s) return;
     if (s->internal_refs > 0) s->internal_refs--;
     if (s->total_refs() == 0) {
-        if (s->local_atom) {
-            typedef WORD (WINAPI *da_t)(WORD);
-            if (auto da = (da_t)tt_builtin_lookup("kernel32", "DeleteAtom")) da(s->local_atom);
-        }
         strings_by_lower.erase(s->lower);
         strings_by_handle.erase((uintptr_t)h);
     }
@@ -900,6 +903,7 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
     RawDdeState st = {};
     swl(cli_hwnd, -21 /* GWLP_USERDATA */, (LONG_PTR)&st);
     WORD aItem = 0;
+    void *sent_hg = nullptr;
     BOOL posted = FALSE;
     if (base_type == XTYP_REQUEST_) {
         aItem = gaa(reinterpret_cast<const WCHAR *>(item_str.c_str()));
@@ -919,7 +923,8 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
                 gu(hg);
                 LPARAM lp = pack(0x03E7 /* WM_DDE_POKE */, (UINT_PTR)hg, aItem);
                 posted = pm(srv_hwnd, 0x03E7 /* WM_DDE_POKE */, (WPARAM)cli_hwnd, lp);
-                if (!posted) { free_lp(0x03E7, lp); gf(hg); }
+                if (posted) sent_hg = hg;
+                else { free_lp(0x03E7, lp); gf(hg); }
             } else gf(hg);
         }
     } else if (base_type == XTYP_EXECUTE_) {
@@ -931,7 +936,8 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
                 else p[0] = 0;
                 gu(hg);
                 posted = pm(srv_hwnd, 0x03E8 /* WM_DDE_EXECUTE */, (WPARAM)cli_hwnd, (LPARAM)hg);
-                if (!posted) gf(hg);
+                if (posted) sent_hg = hg;
+                else gf(hg);
             } else gf(hg);
         }
     }
@@ -957,9 +963,10 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
         mwmo(0, nullptr, FALSE, rem > 50 ? 50 : rem, 0x04FF /* QS_ALLINPUT */);
     }
     swl(cli_hwnd, -21 /* GWLP_USERDATA */, 0);
-    if (aItem) gda(aItem);
 
     if (!st.got_reply) {
+        if (sent_hg) gf(sent_hg);
+        if (aItem) gda(aItem);
         pthread_mutex_lock(&dde_lock);
         DWORD err = base_type == XTYP_POKE_ ? DMLERR_POKEACKTIMEOUT_ : base_type == XTYP_EXECUTE_ ? DMLERR_EXECACKTIMEOUT_ : DMLERR_DATAACKTIMEOUT_;
         set_inst_err_locked(cli_inst_id, err);
@@ -984,22 +991,30 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
                 gu((void *)lo);
                 if (flags & 0x8000 /* fAckReq */) {
                     LPARAM ack_lp = pack(0x03E4 /* WM_DDE_ACK */, 0x8000 /* DDE_FACK */, hi);
-                    pm(srv_hwnd, 0x03E4 /* WM_DDE_ACK */, (WPARAM)cli_hwnd, ack_lp);
+                    if (pm(srv_hwnd, 0x03E4 /* WM_DDE_ACK */, (WPARAM)cli_hwnd, ack_lp)) {
+                        if (hi == aItem) aItem = 0;
+                    } else {
+                        free_lp(0x03E4, ack_lp);
+                    }
                 }
                 if (flags & 0x2000 /* fRelease */) gf((void *)lo);
             } else if (p) gu((void *)lo);
         }
+        if (aItem) gda(aItem);
         if (pdwResult) *pdwResult = 0 /* DDE_FNOTPROCESSED */;
         if (!res_h) {
             pthread_mutex_lock(&dde_lock); set_inst_err_locked(cli_inst_id, DMLERR_MEMORY_ERROR_); pthread_mutex_unlock(&dde_lock);
         }
         return res_h;
     }
+    if (aItem) gda(aItem);
     if (st.reply_msg == 0x03E4 /* WM_DDE_ACK */) {
         UINT_PTR lo = 0, hi = 0;
         unpack(0x03E4, st.reply_lp, &lo, &hi);
         free_lp(0x03E4, st.reply_lp);
         DWORD status = (DWORD)(WORD)lo;
+        if (sent_hg && (base_type == XTYP_EXECUTE_ || (base_type == XTYP_POKE_ && !(status & 0x8000 /* DDE_FACK */))))
+            gf(sent_hg);
         if (pdwResult) *pdwResult = status;
         if (base_type == XTYP_REQUEST_) {
             pthread_mutex_lock(&dde_lock); set_inst_err_locked(cli_inst_id, DMLERR_NOTPROCESSED_); pthread_mutex_unlock(&dde_lock);
@@ -1009,6 +1024,7 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
         pthread_mutex_lock(&dde_lock); set_inst_err_locked(cli_inst_id, DMLERR_NOTPROCESSED_); pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
+    if (sent_hg) gf(sent_hg);
     pthread_mutex_lock(&dde_lock); set_inst_err_locked(cli_inst_id, DMLERR_SERVER_DIED_); pthread_mutex_unlock(&dde_lock);
     return nullptr;
 }
@@ -1332,10 +1348,6 @@ static WINAPI BOOL tt_DdeFreeStringHandle(DWORD idInst, HANDLE hsz)
         else s->inst_refs.erase(rit);
     }
     if (s->total_refs() == 0) {
-        if (s->local_atom) {
-            typedef WORD (WINAPI *da_t)(WORD);
-            if (auto da = (da_t)tt_builtin_lookup("kernel32", "DeleteAtom")) da(s->local_atom);
-        }
         strings_by_lower.erase(s->lower);
         strings_by_handle.erase((uintptr_t)hsz);
     }
@@ -2512,6 +2524,8 @@ static WINAPI BOOL tt_ImpersonateDdeClientWindow(HWND hWndClient, HWND hWndServe
     auto imp = (BOOL (WINAPI *)(DWORD))tt_builtin_lookup("advapi32", "ImpersonateSelf");
     return imp ? imp(2 /* SecurityImpersonation */) : FALSE;
 }
+
+TT_IMAGE_PROCS("user32", wndproc_raw_dde, (void *)raw_dde_cli_proc)
 
 TT_EXPORTS("user32", user32_dde,
     TT_X(DdeInitializeA), TT_X(DdeInitializeW), TT_X(DdeUninitialize),
