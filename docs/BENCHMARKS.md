@@ -7,6 +7,22 @@ GE-Proton11-14-lunar** with `winewayland` and **ntsync** (`/dev/ntsync`), i.e. W
 fastest. Both runtimes load the same DXVK 3.2 `dxgi.dll` and VKD3D-Proton 3.1 DLLs (Wine via
 `WINEDLLOVERRIDES=dxgi,d3d12,d3d12core=n`). All processes at nice 0, runs alternated, median of 3.
 
+## 2026-12-10: follow-ups (589): fibers, exceptions, heap, pipe wait
+
+x64, main 6b6d9c08 and the new binary alternated on a loaded host, the minimum of 3 runs of 9 rounds each. A fiber
+switch only exchanges the pointer to the activation context frames (allocated by the first activation).
+
+| ns | main | new |
+|---|---|---|
+| SwitchToFiber, there and back | 143.7 | 129.9 |
+| CreateFiber + DeleteFiber | 9085 | 8661 |
+| RaiseException + __except, 1 / 20 frames | 742 / 3839 | 637 / 3536 |
+| access violation + __except | 5166 | 5152 |
+| HeapAlloc + HeapFree, 64 / 4000 bytes | 14.3 / 16.5 | 14.2 / 16.3 |
+| WaitForSingleObject(pipe server end) | 17.3 | 16.4 |
+| GetFileAttributes, no such file | 7112 | 6737 |
+| _strlwr + _strupr, 27 characters | 65.5 | 69.0 |
+
 ## 2026-12-10: C runtime classification, environment, strftime (587)
 
 ucrtbase exports called through pointers, x64, ns per call, main and the new binary alternated on a loaded host (load
