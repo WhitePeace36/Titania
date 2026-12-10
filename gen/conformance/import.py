@@ -101,6 +101,8 @@ def main():
                 files += [os.path.relpath(os.path.join(where, n), wine) for n in names if n != '.gitignore']
             mk = os.path.join(wine, t, 'Makefile.in')
             if os.path.isfile(mk):
+                spec = os.path.join(top, d, d.removesuffix('.dll') + '.spec')    # what the tested DLL exports
+                files += [spec] if os.path.isfile(os.path.join(wine, spec)) else []
                 for k, v in make_vars(mk).items():
                     if k.endswith('IMPORTS'):
                         libs.update(v)

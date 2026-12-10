@@ -364,6 +364,8 @@ class Rules:
         spec = source_file(src, v, base + '.spec')
         if ext == '.dll':
             args.append('-shared')
+            if '-Wl,--subsystem,native' in extra:
+                args.append('-Wl,--entry=' + ('_DriverEntry@8' if self.arch == 'i386' else 'DriverEntry'))
             if not any(f.startswith('-Wl,--entry') for f in extra) and '-nostartfiles' not in extra:
                 args.append('-Wl,--entry=' + ('_DllMainCRTStartup@12' if self.arch == 'i386' else 'DllMainCRTStartup'))
         if exists(spec):

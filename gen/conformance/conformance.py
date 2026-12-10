@@ -14,7 +14,7 @@ Every unit runs alone in gen/wtest/run.py's sandbox. Files, in tests/conformance
   status.txt            tests that are not built: deferred or nobuild, and why
 Exit 1: something got worse. "missing": Titania has no such DLL; that and "deferred" never fail.
 """
-import argparse, os, re, subprocess, sys, types
+import argparse, os, re, subprocess, sys, tempfile, types
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -133,17 +133,32 @@ def sandbox_args(a, out):
                                  out=out, timeout=a.timeout, headless=False, hosts=None, scope=wtest.scope_prefix())
 
 
-def system_files(sb):
-    """the files of a fresh prefix's system directory, lower case: what Titania has"""
-    cmd = wtest.sandbox(sb.titania, '/bin/true', '', False)
-    script = ('"$1" --check-prefix >/dev/null 2>&1; "$1" cmd /c exit >/dev/null 2>&1; '
-              'find "$TITANIA_PREFIX" -ipath "*/windows/*" -type f')
-    p = subprocess.run(sb.scope + cmd[:cmd.index('--') + 1] + ['sh', '-c', 'mkdir -p $HOME $XDG_RUNTIME_DIR; ' + script,
-                                                              'sh', sb.titania],
-                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
-    d = 'syswow64' if sb.arch == 'i386' else 'system32'
-    files = {os.path.basename(l).lower() for l in p.stdout.splitlines() if '/%s/' % d in l.lower()}
-    return files | {os.path.basename(l).lower() for l in p.stdout.splitlines()}
+def have_dlls(sb, exe, tests):
+    """the names (lower case) of the DLLs and programs among `tests` (name -> source directory) that Titania has:
+    a file in a fresh prefix's Windows directories, or a builtin that resolves one of the exports Wine's has"""
+    dlls = {mk.test_vars(t, s)['TESTDLL'][0].lower() for t, s in tests.items()}
+    dlls = {d if '.' in d else d + '.dll' for d in dlls}
+    ask = []
+    for d in sorted(dlls):
+        name = d.removesuffix('.dll')
+        spec = '%s/dlls/%s/%s.spec' % (mk.WINE, name, name)
+        ask += ['%s!%s' % (d, e[3]) for e in (mk.spec_exports(spec, sb.arch) if mk.exists(spec) else ()) if e[3] != '@']
+    cmd = wtest.sandbox(sb.titania, exe, '--list', False)
+    cmd[cmd.index('--') + 3] = wtest.INNER.replace(
+        '"$@"; exit $?', '"$@" >/dev/null 2>&1; find "$TITANIA_PREFIX"/drive_c/windows -maxdepth 3 -type f; '
+        'echo ==; "$1" --resolve < /tmp/wtest/ask')
+    with tempfile.NamedTemporaryFile('w', dir=sb.out) as f:
+        f.write(''.join(a + '\n' for a in ask))
+        f.flush()
+        i = cmd.index('--unshare-pid')
+        cmd[i:i] = ['--ro-bind', f.name, '/tmp/wtest/ask']
+        p = subprocess.run(sb.scope + cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    found, _, unresolved = p.stdout.partition('==\n')
+    files = {l.rpartition('/')[2].lower() for l in found.splitlines()
+             if ('syswow64' if sb.arch == 'x86_64' else 'system32') not in l.lower()}
+    if 'kernel32.dll' not in files:
+        sys.exit('cannot list what Titania has:\n' + p.stdout[-500:] + p.stderr[-500:])
+    return (dlls & files) | {a.partition('!')[0] for a in set(ask) - set(unresolved.split('\n'))}
 
 
 def run_one(sb, test, unit, exe):
@@ -167,8 +182,7 @@ def cmd_run(a):
         sys.exit('no Titania at ' + sb.titania)
     skip, flaky, all_tests = mk.not_built(), load_flaky(), mk.tests()
     expected = load_results(os.path.join(CONF, 'expected-%s.tsv' % a.arch))
-    have = system_files(sb)
-    jobs, rows = [], {}
+    have, jobs, rows = None, [], {}
     for test, unit in mk.wanted([t + (':' + a.unit if a.unit else '') for t in a.tests]):
         src = all_tests[test]
         units = [unit] if unit else mk.units_of(test, src)
@@ -176,12 +190,14 @@ def cmd_run(a):
         if test in skip:
             rows.update({'%s:%s' % (test, u): {'status': skip[test][0]} for u in units})
             print('%-9s %s: %s' % (skip[test][0], test, skip[test][1]))
-        elif (dll if '.' in dll else dll + '.dll') not in have:
+            continue
+        exe = os.path.join(bins, test, mk.exe_of(test, src))
+        if not os.path.isfile(exe):
+            sys.exit('%s is not built: make conformance-bins DLL=%s' % (exe, test.split('/')[-1]))
+        have = have or have_dlls(sb, exe, all_tests)
+        if (dll if '.' in dll else dll + '.dll') not in have:
             rows.update({'%s:%s' % (test, u): dict(status='missing', checks=0, lines=set(), more=0) for u in units})
         else:
-            exe = os.path.join(bins, test, mk.exe_of(test, src))
-            if not os.path.isfile(exe):
-                sys.exit('%s is not built: make conformance-bins DLL=%s' % (exe, test.split('/')[-1]))
             jobs += [(test, u, exe) for u in units]
     last = os.path.join(out, 'results-%s.tsv' % a.arch)
     results = load_results(last)
