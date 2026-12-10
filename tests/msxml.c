@@ -2171,11 +2171,12 @@ static void test_conformance_regressions(void)
     /* 5. xmlview: CLSID_XMLView COM identity + IPersistMoniker/IPersistHistory/IOleCommandTarget/IOleObject/IHTMLDocument2/CPC */
     {
         static const GUID clsid_xmlview = { 0x48123bc4, 0x99d9, 0x11d1, { 0xa6, 0xb3, 0x00, 0xc0, 0x4f, 0xd9, 0x15, 0x55 } };
+        static const GUID k_IID_IPersistHistory = { 0x91a565c1, 0xe38f, 0x11d0, { 0x94, 0xbf, 0x00, 0xa0, 0xc9, 0x05, 0x5c, 0xbf } };
         IUnknown *xv = NULL, *u = NULL, *u2 = NULL;
         CHECK(CoCreateInstance(&clsid_xmlview, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&xv) == S_OK && xv);
         if (xv) {
             CHECK(IUnknown_QueryInterface(xv, &IID_IPersistMoniker, (void **)&u) == S_OK && u); if (u) IUnknown_Release(u);
-            CHECK(IUnknown_QueryInterface(xv, &IID_IPersistHistory, (void **)&u) == S_OK && u);
+            CHECK(IUnknown_QueryInterface(xv, &k_IID_IPersistHistory, (void **)&u) == S_OK && u);
             if (u) {
                 IPersistHistory *ph = (IPersistHistory *)u;
                 DWORD cookie = 0;
