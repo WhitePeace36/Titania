@@ -36,6 +36,7 @@ constexpr HRESULT DMO_E_TYPE_NOT_SET_        = (HRESULT)0x80040203;
 constexpr HRESULT DMO_E_NOTACCEPTING_        = (HRESULT)0x80040204;
 constexpr HRESULT DMO_E_NO_MORE_ITEMS_       = (HRESULT)0x80040206;
 constexpr HRESULT MS_S_ENDOFSTREAM_          = (HRESULT)0x00040003;
+constexpr HRESULT MS_E_PURPOSEID_            = (HRESULT)0x80040402;
 constexpr HRESULT MS_E_NOSTREAM_             = (HRESULT)0x80040403;
 constexpr HRESULT MS_E_NOSEEKING_            = (HRESULT)0x80040404;
 constexpr HRESULT MS_E_NOTINIT_              = (HRESULT)0x80040407;
@@ -215,6 +216,9 @@ TT_GUID(PIN_CATEGORY_CAPTURE_,        0xfb6c4281, 0x0353, 0x11d1, 0x90, 0x5f, 0x
 TT_GUID(PIN_CATEGORY_PREVIEW_,        0xfb6c4282, 0x0353, 0x11d1, 0x90, 0x5f, 0x00, 0x00, 0xc0, 0xcc, 0x16, 0xba);
 TT_GUID(MEDIASUBTYPE_ARGB32_,         0x773c9ac0, 0x3274, 0x11d0, 0xb7, 0x24, 0x00, 0xaa, 0x00, 0x6c, 0x1a, 0x01);
 TT_GUID(MEDIASUBTYPE_RGB8_,           0xe436eb7a, 0x524f, 0x11ce, 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
+TT_GUID(IID_IPersistPropertyBag_,     0x37d84f60, 0x42cb, 0x11ce, 0x81, 0x35, 0x00, 0xaa, 0x00, 0x4b, 0xb8, 0x51);
+TT_GUID(IID_IConfigInterleaving_,     0xbee3d220, 0x157b, 0x11d0, 0xbd, 0x23, 0x00, 0xa0, 0xc9, 0x11, 0xce, 0x86);
+TT_GUID(IID_IAMTimelineGroup_,        0x9eed4f00, 0xb8a6, 0x11d2, 0x80, 0x23, 0x00, 0xc0, 0xdf, 0x10, 0xd4, 0x34);
 
 /* ================================================================== Safe pointer & string helpers */
 
@@ -502,12 +506,23 @@ struct IFileSinkFilter2_ : IFileSinkFilter_ {
     virtual HRESULT WINAPI GetMode(DWORD *pdwFlags) = 0;
 };
 
-/* IConfigAviMux */
+/* IConfigAviMux / IConfigInterleaving / IPersistPropertyBag */
 struct IConfigAviMux_ : tt::IUnknown {
     virtual HRESULT WINAPI SetMasterStream(LONG iStream) = 0;
     virtual HRESULT WINAPI GetMasterStream(LONG *pStream) = 0;
     virtual HRESULT WINAPI SetOutputCompatibilityIndex(BOOL fOldIndex) = 0;
     virtual HRESULT WINAPI GetOutputCompatibilityIndex(BOOL *pfOldIndex) = 0;
+};
+struct IConfigInterleaving_ : tt::IUnknown {
+    virtual HRESULT WINAPI put_Mode(int mode) = 0;
+    virtual HRESULT WINAPI get_Mode(int *pMode) = 0;
+    virtual HRESULT WINAPI put_Interleaving(const REFERENCE_TIME *prtInterleave, const REFERENCE_TIME *prtPreroll) = 0;
+    virtual HRESULT WINAPI get_Interleaving(REFERENCE_TIME *prtInterleave, REFERENCE_TIME *prtPreroll) = 0;
+};
+struct IPersistPropertyBag_ : IPersist_ {
+    virtual HRESULT WINAPI InitNew() = 0;
+    virtual HRESULT WINAPI Load(IPropertyBag_ *pPropBag, tt::IUnknown *pErrorLog) = 0;
+    virtual HRESULT WINAPI Save(IPropertyBag_ *pPropBag, BOOL fClearDirty, BOOL fSaveAllProperties) = 0;
 };
 
 /* ICaptureGraphBuilder / ICaptureGraphBuilder2 */
@@ -787,6 +802,29 @@ struct IAMTimelineObj_ : tt::IUnknown {
     virtual HRESULT WINAPI GetTimelineNoRef(void **timeline) = 0;
     virtual HRESULT WINAPI GetGroupIBelongTo(void **group) = 0;
     virtual HRESULT WINAPI GetEmbedDepth(LONG *depth) = 0;
+};
+struct IAMTimeline_;
+struct IAMTimelineGroup_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetTimeline(IAMTimeline_ *timeline) = 0;
+    virtual HRESULT WINAPI GetTimeline(IAMTimeline_ **timeline) = 0;
+    virtual HRESULT WINAPI GetPriority(LONG *priority) = 0;
+    virtual HRESULT WINAPI GetMediaType(AM_MEDIA_TYPE *a) = 0;
+    virtual HRESULT WINAPI SetMediaType(AM_MEDIA_TYPE *a) = 0;
+    virtual HRESULT WINAPI SetOutputFPS(double fps) = 0;
+    virtual HRESULT WINAPI GetOutputFPS(double *fps) = 0;
+    virtual HRESULT WINAPI SetGroupName(BSTR name) = 0;
+    virtual HRESULT WINAPI GetGroupName(BSTR *name) = 0;
+    virtual HRESULT WINAPI SetPreviewMode(BOOL preview) = 0;
+    virtual HRESULT WINAPI GetPreviewMode(BOOL *preview) = 0;
+    virtual HRESULT WINAPI SetMediaTypeForVB(LONG type) = 0;
+    virtual HRESULT WINAPI GetOutputBuffering(int *buffer) = 0;
+    virtual HRESULT WINAPI SetOutputBuffering(int buffer) = 0;
+    virtual HRESULT WINAPI SetSmartRecompressFormat(LONG *format) = 0;
+    virtual HRESULT WINAPI GetSmartRecompressFormat(LONG **format) = 0;
+    virtual HRESULT WINAPI IsSmartRecompressFormatSet(BOOL *set) = 0;
+    virtual HRESULT WINAPI IsRecompressFormatDirty(BOOL *dirty) = 0;
+    virtual HRESULT WINAPI ClearRecompressFormatDirty() = 0;
+    virtual HRESULT WINAPI SetRecompFormatFromSource(tt::IUnknown *source) = 0;
 };
 struct IAMTimeline_ : tt::IUnknown {
     virtual HRESULT WINAPI CreateEmptyNode(IAMTimelineObj_ **obj, DWORD type) = 0;
@@ -2434,12 +2472,24 @@ public:
     GUID accept_major_;
     LONG req_align_ = 0;
     LONG req_prefix_ = 0;
+    bool avimux_in_ = false;
     GenericInPin(ds::BaseFilter *f, const WCHAR *name, const GUID &major = GUID_NULL_,
-                 const WCHAR *id = nullptr, LONG req_align = 0, LONG req_prefix = 0)
-        : ds::InputPin(f, name, id), accept_major_(major), req_align_(req_align), req_prefix_(req_prefix) {}
+                 const WCHAR *id = nullptr, LONG req_align = 0, LONG req_prefix = 0, bool avimux_in = false)
+        : ds::InputPin(f, name, id), accept_major_(major), req_align_(req_align), req_prefix_(req_prefix), avimux_in_(avimux_in) {}
     HRESULT check_type(const AM_MEDIA_TYPE *mt) override
     {
         if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
+        if (avimux_in_) {
+            if (mt->majortype == MEDIATYPE_Audio) {
+                if (mt->formattype == FORMAT_WaveFormatEx && mt->pbFormat && mt->cbFormat >= 16) return S_OK;
+                return S_FALSE;
+            }
+            if (mt->majortype == MEDIATYPE_Video) {
+                if (mt->formattype == FORMAT_VideoInfo && mt->pbFormat && mt->cbFormat >= sizeof(VIDEOINFOHEADER_)) return S_OK;
+                return S_FALSE;
+            }
+            return S_FALSE;
+        }
         if (accept_major_ == GUID_NULL_ || mt->majortype == accept_major_) return S_OK;
         return S_FALSE;
     }
@@ -2563,26 +2613,107 @@ static bool parse_avi_header_mt(const std::vector<BYTE> &buf, AM_MEDIA_TYPE *mt)
     return true;
 }
 
+struct __attribute__((packed)) MPEG1WAVEFORMAT_DS {
+    WAVEFORMATEX_DS wfx;
+    WORD fwHeadLayer;
+    DWORD dwHeadBitrate;
+    WORD fwHeadMode;
+    WORD fwHeadModeExt;
+    WORD wHeadEmphasis;
+    WORD fwHeadFlags;
+    DWORD dwPTSLow;
+    DWORD dwPTSHigh;
+};
+static_assert(sizeof(MPEG1WAVEFORMAT_DS) == 40, "MPEG1WAVEFORMAT_DS layout");
+
 class GenericOutPin final : public ds::OutputPin {
 public:
     ds::PassThruSeeking seeking_;
+    ds::PassThruPosition position_;
     ds::BasePin *in_pin_;
     GUID major_, sub_;
-    uint8_t fmt_kind_; /* 0=none, 1=avi, 2=wave */
+    uint8_t fmt_kind_; /* 0=none, 1=avi, 2=wave, 3=colorconv, 4=mpeg1_audio, 5=mpeg1_video, 6=avidec */
     GenericOutPin(ds::BaseFilter *f, const WCHAR *name, ds::BasePin *in_pin, const GUID &major = GUID_NULL_,
                   const GUID &sub = GUID_NULL_, const WCHAR *id = nullptr, uint8_t fmt_kind = 0)
-        : ds::OutputPin(f, name, id), seeking_(this, in_pin), in_pin_(in_pin), major_(major), sub_(sub), fmt_kind_(fmt_kind) {}
+        : ds::OutputPin(f, name, id), seeking_(this, in_pin), position_(this, &seeking_),
+          in_pin_(in_pin), major_(major), sub_(sub), fmt_kind_(fmt_kind) {}
     HRESULT check_type(const AM_MEDIA_TYPE *mt) override
     {
         if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
+        if (fmt_kind_ == 7) {
+            if (mt->majortype != GUID_NULL_ && mt->majortype != MEDIATYPE_Stream) return S_FALSE;
+            if (mt->subtype != GUID_NULL_ && mt->subtype != MEDIASUBTYPE_Avi) return S_FALSE;
+            return S_OK;
+        }
         if (major_ != GUID_NULL_ && mt->majortype != major_) return S_FALSE;
         if (sub_ != GUID_NULL_ && mt->subtype != sub_) return S_FALSE;
+        if (fmt_kind_ == 4) {
+            if (mt->formattype != kFORMAT_WaveFormatEx || !mt->pbFormat || mt->cbFormat < sizeof(MPEG1WAVEFORMAT_DS))
+                return S_FALSE;
+            if (!tt_mem_readable(mt->pbFormat, sizeof(MPEG1WAVEFORMAT_DS))) return S_FALSE;
+            MPEG1WAVEFORMAT_DS wf{};
+            memcpy(&wf, mt->pbFormat, sizeof(wf));
+            if (wf.wfx.wFormatTag != 0x0050 /* WAVE_FORMAT_MPEG */) return S_FALSE;
+            return S_OK;
+        }
         return S_OK;
     }
     HRESULT get_type(int i, AM_MEDIA_TYPE *mt) override
     {
-        if (i != 0) return VFW_S_NO_MORE_ITEMS;
         if (!mt || !tt_mem_writable(mt, sizeof(*mt))) return E_POINTER;
+        if (fmt_kind_ == 3) {
+            /* Color Space Converter advertises 6 RGB output formats with populated VIDEOINFO. */
+            static const struct {
+                const GUID *sub;
+                WORD bitcount;
+                DWORD comp;
+                DWORD extra_cb;
+                DWORD masks[3];
+            } kRgbTypes[6] = {
+                { &MEDIASUBTYPE_RGB32,  32, 0, 0,   { 0, 0, 0 } },
+                { &MEDIASUBTYPE_ARGB32, 32, 0, 0,   { 0, 0, 0 } },
+                { &MEDIASUBTYPE_RGB24,  24, 0, 0,   { 0, 0, 0 } },
+                { &MEDIASUBTYPE_RGB555, 16, 0, 0,   { 0, 0, 0 } },
+                { &MEDIASUBTYPE_RGB565, 16, 3, 12,  { 0xf800, 0x07e0, 0x001f } },
+                { &MEDIASUBTYPE_RGB8,    8, 0, 1024,{ 0, 0, 0 } },
+            };
+            if (i < 0 || i >= 6) return VFW_S_NO_MORE_ITEMS;
+            LONG w = 320, h = 240;
+            AM_MEDIA_TYPE in_mt{};
+            if (in_pin_ && in_pin_->ConnectionMediaType(&in_mt) >= 0) {
+                const BITMAPINFOHEADER_ *ib = ds::mt_bih(&in_mt);
+                if (ib && ib->biWidth > 0 && ib->biHeight != 0) {
+                    w = ib->biWidth;
+                    h = ib->biHeight;
+                }
+                ds::mt_free(&in_mt);
+            }
+            const auto &t = kRgbTypes[i];
+            DWORD cb = (DWORD)sizeof(VIDEOINFOHEADER_) + t.extra_cb;
+            BYTE *pb = (BYTE *)tt_heap_alloc(cb, true);
+            if (!pb) return E_OUTOFMEMORY;
+            auto *vih = (VIDEOINFOHEADER_ *)pb;
+            LONG ah = h < 0 ? -h : h;
+            DWORD img_sz = (DWORD)((uint64_t)w * (uint64_t)ah * (t.bitcount / 8u));
+            vih->bmiHeader.biSize = sizeof(BITMAPINFOHEADER_);
+            vih->bmiHeader.biWidth = w;
+            vih->bmiHeader.biHeight = h;
+            vih->bmiHeader.biPlanes = 1;
+            vih->bmiHeader.biBitCount = t.bitcount;
+            vih->bmiHeader.biCompression = t.comp;
+            vih->bmiHeader.biSizeImage = img_sz;
+            if (t.extra_cb == 12) memcpy(pb + sizeof(VIDEOINFOHEADER_), t.masks, 12);
+            memset(mt, 0, sizeof(*mt));
+            mt->majortype = MEDIATYPE_Video;
+            mt->subtype = *t.sub;
+            mt->bFixedSizeSamples = TRUE;
+            mt->lSampleSize = img_sz;
+            mt->formattype = FORMAT_VideoInfo;
+            mt->cbFormat = cb;
+            mt->pbFormat = pb;
+            return S_OK;
+        }
+        if (i != 0) return VFW_S_NO_MORE_ITEMS;
         if (major_ == GUID_NULL_) {
             /* SmartTee / passthrough output pins advertise the connected input pin's media type. */
             if (!in_pin_) return VFW_S_NO_MORE_ITEMS;
@@ -2590,6 +2721,61 @@ public:
             return hr >= 0 ? S_OK : VFW_S_NO_MORE_ITEMS;
         }
         memset(mt, 0, sizeof(*mt));
+        if (fmt_kind_ == 4) {
+            BYTE *pb = (BYTE *)tt_heap_alloc(sizeof(MPEG1WAVEFORMAT_DS), true);
+            if (!pb) return E_OUTOFMEMORY;
+            MPEG1WAVEFORMAT_DS wf{};
+            wf.wfx.wFormatTag = 0x0050 /* WAVE_FORMAT_MPEG */;
+            wf.wfx.nChannels = 2;
+            wf.wfx.nSamplesPerSec = 44100;
+            wf.wfx.nAvgBytesPerSec = 16000;
+            wf.wfx.nBlockAlign = 1;
+            wf.wfx.wBitsPerSample = 0;
+            wf.wfx.cbSize = 22;
+            wf.fwHeadLayer = 4 /* ACM_MPEG_LAYER3 */;
+            wf.dwHeadBitrate = 128000;
+            wf.fwHeadMode = 1;
+            wf.fwHeadFlags = 0x10;
+            memcpy(pb, &wf, sizeof(wf));
+            mt->majortype = MEDIATYPE_Audio;
+            mt->subtype = MEDIASUBTYPE_MPEG1AudioPayload;
+            mt->bFixedSizeSamples = TRUE;
+            mt->lSampleSize = 1;
+            mt->formattype = kFORMAT_WaveFormatEx;
+            mt->cbFormat = sizeof(MPEG1WAVEFORMAT_DS);
+            mt->pbFormat = pb;
+            return S_OK;
+        }
+        if (fmt_kind_ == 5 || fmt_kind_ == 6) {
+            BYTE *pb = (BYTE *)tt_heap_alloc(sizeof(VIDEOINFOHEADER_), true);
+            if (!pb) return E_OUTOFMEMORY;
+            auto *vih = (VIDEOINFOHEADER_ *)pb;
+            vih->bmiHeader.biSize = sizeof(BITMAPINFOHEADER_);
+            vih->bmiHeader.biWidth = 320;
+            vih->bmiHeader.biHeight = 240;
+            vih->bmiHeader.biPlanes = 1;
+            vih->bmiHeader.biBitCount = 32;
+            vih->bmiHeader.biSizeImage = 320 * 240 * 4;
+            AM_MEDIA_TYPE in_mt{};
+            if (in_pin_ && in_pin_->ConnectionMediaType(&in_mt) >= 0) {
+                const BITMAPINFOHEADER_ *ib = ds::mt_bih(&in_mt);
+                if (ib && ib->biWidth > 0 && ib->biHeight != 0) {
+                    vih->bmiHeader.biWidth = ib->biWidth;
+                    vih->bmiHeader.biHeight = ib->biHeight;
+                    LONG ah = ib->biHeight < 0 ? -ib->biHeight : ib->biHeight;
+                    vih->bmiHeader.biSizeImage = (DWORD)((uint64_t)ib->biWidth * (uint64_t)ah * 4u);
+                }
+                ds::mt_free(&in_mt);
+            }
+            mt->majortype = MEDIATYPE_Video;
+            mt->subtype = (fmt_kind_ == 6) ? MEDIASUBTYPE_RGB32 : sub_;
+            mt->bFixedSizeSamples = TRUE;
+            mt->lSampleSize = vih->bmiHeader.biSizeImage;
+            mt->formattype = FORMAT_VideoInfo;
+            mt->cbFormat = sizeof(VIDEOINFOHEADER_);
+            mt->pbFormat = pb;
+            return S_OK;
+        }
         if (fmt_kind_ == 2) {
             std::vector<BYTE> hdr;
             if (read_async_header(in_pin_, hdr, 8192) && parse_wave_header_mt(hdr, mt)) return S_OK;
@@ -2618,11 +2804,13 @@ public:
         mt->majortype = major_;
         mt->subtype = sub_;
         mt->bFixedSizeSamples = TRUE;
+        if (fmt_kind_ == 7) mt->lSampleSize = 1;
         return S_OK;
     }
     HRESULT query_extra(const GUID &iid, void **out) override
     {
         if (iid == IID_IMediaSeeking && seeking_.pin_) { AddRef(); *out = &seeking_; return S_OK; }
+        if (iid == IID_IMediaPosition && seeking_.pin_) { AddRef(); *out = &position_; return S_OK; }
         *out = nullptr;
         return E_NOINTERFACE;
     }
@@ -2648,28 +2836,76 @@ public:
     ULONG WINAPI GetMiscFlags() override { return flags_; }
 };
 
+class FilterPersistPropBagTearOff final : public IPersistPropertyBag_ {
+public:
+    tt::IUnknown *outer_;
+    GUID clsid_;
+    const WCHAR *prop_name_;
+    FilterPersistPropBagTearOff(tt::IUnknown *o, const GUID &c, const WCHAR *prop)
+        : outer_(o), clsid_(c), prop_name_(prop) {}
+    DS_DELEGATE_UNKNOWN(outer_)
+    HRESULT WINAPI GetClassID(GUID *id) override
+    {
+        if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
+        *id = clsid_;
+        return S_OK;
+    }
+    HRESULT WINAPI InitNew() override { return S_OK; }
+    HRESULT WINAPI Load(IPropertyBag_ *bag, tt::IUnknown *err) override
+    {
+        if (!probe_com_ptr(bag)) return E_POINTER;
+        if (prop_name_) {
+            VARIANT v;
+            tt_VariantInit(&v);
+            bag->Read(prop_name_, &v, err);
+            tt_VariantClear(&v);
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI Save(IPropertyBag_ *bag, BOOL, BOOL) override
+    {
+        if (!probe_com_ptr(bag)) return E_POINTER;
+        return S_OK;
+    }
+};
+
 class TransformFilter final : public SafeBaseFilter {
 public:
     GenericInPin *in_;
     std::vector<GenericOutPin *> outs_;
     FilterMiscFlagsTearOff misc_;
+    FilterPersistPropBagTearOff ppb_;
     bool expose_misc_;
+    bool expose_ppb_;
 
     TransformFilter(const GUID &clsid, const GUID &in_major, const GUID &out_major, const GUID &out_sub,
                     int num_outs = 1, ULONG misc_flags = 0, const WCHAR *in_name = DSW("Input"),
                     const WCHAR *out_name0 = DSW("Output"), const WCHAR *out_name1 = DSW("Preview"),
                     const WCHAR *in_id = nullptr, const WCHAR *out_id0 = nullptr)
-        : SafeBaseFilter(clsid), in_(nullptr), misc_(this, misc_flags), expose_misc_(misc_flags != 0)
+        : SafeBaseFilter(clsid), in_(nullptr), misc_(this, misc_flags),
+          ppb_(this, clsid, clsid == CLSID_AudioRecord ? DSW("WaveInId") : clsid == CLSID_AVICo ? DSW("FccHandler") : nullptr),
+          expose_misc_(misc_flags != 0),
+          expose_ppb_(clsid == CLSID_AudioRecord || clsid == CLSID_AVICo)
     {
         if (in_name) {
             in_ = new GenericInPin(this, in_name, in_major, in_id);
             pins_.push_back(in_);
         }
-        uint8_t fmt_kind = (clsid == CLSID_AviSplitter) ? 1 : (clsid == CLSID_WAVEParser) ? 2 : 0;
+        uint8_t fmt0 = (clsid == CLSID_AviSplitter) ? 1 : (clsid == CLSID_WAVEParser) ? 2 :
+                       (clsid == CLSID_Colour) ? 3 : (clsid == CLSID_MPEG1Splitter) ? 5 :
+                       (clsid == CLSID_AVIDec) ? 6 : 0;
         for (int i = 0; i < num_outs; ++i) {
             const WCHAR *nm = (i == 0) ? out_name0 : out_name1;
             const WCHAR *oid = (i == 0) ? out_id0 : nullptr;
-            auto *op = new GenericOutPin(this, nm, in_, out_major, out_sub, oid, i == 0 ? fmt_kind : 0);
+            GUID om = out_major;
+            GUID os = out_sub;
+            uint8_t fk = (i == 0) ? fmt0 : 0;
+            if (clsid == CLSID_MPEG1Splitter && i == 1) {
+                om = MEDIATYPE_Audio;
+                os = MEDIASUBTYPE_MPEG1AudioPayload;
+                fk = 4;
+            }
+            auto *op = new GenericOutPin(this, nm, in_, om, os, oid, fk);
             outs_.push_back(op);
             pins_.push_back(op);
         }
@@ -2680,6 +2916,11 @@ public:
         if (expose_misc_ && iid == IID_IAMFilterMiscFlags) {
             AddRef();
             *out = static_cast<IAMFilterMiscFlags_ *>(&misc_);
+            return S_OK;
+        }
+        if (expose_ppb_ && iid == IID_IPersistPropertyBag_) {
+            AddRef();
+            *out = static_cast<IPersistPropertyBag_ *>(&ppb_);
             return S_OK;
         }
         *out = nullptr;
@@ -4372,8 +4613,10 @@ public:
     }
     HRESULT WINAPI EnumMediaStreams(LONG Index, IMediaStream_ **ppMediaStream) override
     {
-        if (!ppMediaStream || !tt_mem_writable(ppMediaStream, sizeof(*ppMediaStream))) return E_POINTER;
-        *ppMediaStream = nullptr;
+        if (ppMediaStream) {
+            if (!tt_mem_writable(ppMediaStream, sizeof(*ppMediaStream))) return E_POINTER;
+            *ppMediaStream = nullptr;
+        }
         if (Index < 0) return E_INVALIDARG;
         std::shared_ptr<IAMMediaStream_> s;
         pthread_mutex_lock(&lock_);
@@ -4383,6 +4626,7 @@ public:
         }
         s = streams_[(size_t)Index];
         pthread_mutex_unlock(&lock_);
+        if (!ppMediaStream) return E_POINTER;
         return s->QueryInterface(IID_IMediaStream_, (void **)ppMediaStream);
     }
     HRESULT WINAPI SupportSeeking(BOOL) override { return S_OK; }
@@ -4510,8 +4754,10 @@ public:
     }
     HRESULT WINAPI EnumMediaStreams(LONG Index, IMediaStream_ **ppMediaStream) override
     {
-        if (!ppMediaStream || !tt_mem_writable(ppMediaStream, sizeof(*ppMediaStream))) return E_POINTER;
-        *ppMediaStream = nullptr;
+        if (ppMediaStream) {
+            if (!tt_mem_writable(ppMediaStream, sizeof(*ppMediaStream))) return E_POINTER;
+            *ppMediaStream = nullptr;
+        }
         if (Index < 0) return E_INVALIDARG;
         std::shared_ptr<IAMMediaStream_> s;
         pthread_mutex_lock(&lock_);
@@ -4521,6 +4767,7 @@ public:
         }
         s = streams_[(size_t)Index];
         pthread_mutex_unlock(&lock_);
+        if (!ppMediaStream) return E_POINTER;
         return s->QueryInterface(IID_IMediaStream_, (void **)ppMediaStream);
     }
     HRESULT WINAPI GetState(STREAM_STATE_ *pCurrentState) override
@@ -4675,6 +4922,46 @@ public:
         if (f) f->AddRef();
         return S_OK;
     }
+    HRESULT ensure_graph_and_filter(std::shared_ptr<IGraphBuilder_> *out_g, std::shared_ptr<MediaStreamFilterImpl> *out_f)
+    {
+        std::shared_ptr<IGraphBuilder_> g;
+        std::shared_ptr<MediaStreamFilterImpl> f;
+        pthread_mutex_lock(&lock_);
+        g = graph_;
+        f = filter_;
+        pthread_mutex_unlock(&lock_);
+        bool added_to_graph = false;
+        if (!g) {
+            IGraphBuilder_ *raw = nullptr;
+            HRESULT hr = co_create_helper(CLSID_FilterGraph, IID_IGraphBuilder, (void **)&raw);
+            if (hr < 0) return hr;
+            std::shared_ptr<IGraphBuilder_> created = make_com_shared(raw, false);
+            pthread_mutex_lock(&lock_);
+            if (!graph_) { graph_ = created; added_to_graph = true; }
+            g = graph_;
+            pthread_mutex_unlock(&lock_);
+        }
+        if (!f) {
+            MediaStreamFilterImpl *raw_flt = new (std::nothrow) MediaStreamFilterImpl();
+            if (!raw_flt) return E_OUTOFMEMORY;
+            std::shared_ptr<MediaStreamFilterImpl> created = make_com_shared(raw_flt, false);
+            pthread_mutex_lock(&lock_);
+            if (!filter_) { filter_ = created; added_to_graph = true; }
+            f = filter_;
+            pthread_mutex_unlock(&lock_);
+        }
+        if (added_to_graph && g && f) {
+            FILTER_INFO fi{};
+            if (f->QueryFilterInfo(&fi) >= 0) {
+                if (fi.pGraph) fi.pGraph->Release();
+                else g->AddFilter(f.get(), DSW("MediaStreamFilter"));
+            }
+        }
+        if (out_g) *out_g = std::move(g);
+        if (out_f) *out_f = std::move(f);
+        return S_OK;
+    }
+
     HRESULT WINAPI AddMediaStream(tt::IUnknown *pStreamObject, const GUID *PurposeId, DWORD dwFlags, IMediaStream_ **ppNewStream) override
     {
         if (ppNewStream) {
@@ -4685,6 +4972,19 @@ public:
         if (!PurposeId || !tt_mem_readable(PurposeId, sizeof(GUID))) return E_POINTER;
         GUID purpose{};
         memcpy(&purpose, PurposeId, sizeof(GUID));
+
+        /* Reject duplicate purpose IDs (MS_E_PURPOSEID). */
+        {
+            std::vector<std::shared_ptr<IAMMediaStream_>> snap;
+            pthread_mutex_lock(&lock_);
+            snap = streams_;
+            pthread_mutex_unlock(&lock_);
+            for (auto &s : snap) {
+                GUID existing{};
+                if (s && s->GetInformation(&existing, nullptr) >= 0 && existing == purpose)
+                    return MS_E_PURPOSEID_;
+            }
+        }
 
         IAMMediaStream_ *raw_ams = nullptr;
         if (purpose == MSPID_PrimaryVideo) {
@@ -4698,21 +4998,27 @@ public:
             s->QueryInterface(IID_IAMMediaStream_, (void **)&raw_ams);
             s->Release();
         } else if (pStreamObject) {
-            if (pStreamObject->QueryInterface(IID_IAMMediaStream_, (void **)&raw_ams) < 0)
-                return MS_E_NOSTREAM_;
+            if (pStreamObject->QueryInterface(IID_IAMMediaStream_, (void **)&raw_ams) < 0 || !raw_ams)
+                return MS_E_PURPOSEID_;
+            GUID sp{};
+            if (raw_ams->GetInformation(&sp, nullptr) < 0 || sp != purpose) {
+                raw_ams->Release();
+                return MS_E_PURPOSEID_;
+            }
         } else {
-            return MS_E_NOSTREAM_;
+            return MS_E_PURPOSEID_;
         }
         if (!raw_ams) return E_OUTOFMEMORY;
         std::shared_ptr<IAMMediaStream_> ams = make_com_shared(raw_ams, false);
 
-        STREAM_TYPE_ cur_type;
-        std::shared_ptr<MediaStreamFilterImpl> flt;
         std::shared_ptr<IGraphBuilder_> g;
+        std::shared_ptr<MediaStreamFilterImpl> flt;
+        HRESULT ehr = ensure_graph_and_filter(&g, &flt);
+        if (ehr < 0) return ehr;
+
+        STREAM_TYPE_ cur_type;
         pthread_mutex_lock(&lock_);
         cur_type = type_;
-        flt = filter_;
-        g = graph_;
         streams_.push_back(ams);
         pthread_mutex_unlock(&lock_);
 
@@ -4940,18 +5246,63 @@ public:
     HRESULT WINAPI GetOutputCompatibilityIndex(BOOL *pfOldIndex) override;
 };
 
+class AviMuxInterleavingTearOff final : public IConfigInterleaving_ {
+public:
+    AviDestFilter *owner_;
+    explicit AviMuxInterleavingTearOff(AviDestFilter *o) : owner_(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI put_Mode(int mode) override;
+    HRESULT WINAPI get_Mode(int *pMode) override;
+    HRESULT WINAPI put_Interleaving(const REFERENCE_TIME *prtInterleave, const REFERENCE_TIME *prtPreroll) override;
+    HRESULT WINAPI get_Interleaving(REFERENCE_TIME *prtInterleave, REFERENCE_TIME *prtPreroll) override;
+};
+
+class AviMuxSeekingTearOff final : public IMediaSeeking_ {
+public:
+    AviDestFilter *owner_;
+    explicit AviMuxSeekingTearOff(AviDestFilter *o) : owner_(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetCapabilities(DWORD *caps) override;
+    HRESULT WINAPI CheckCapabilities(DWORD *caps) override;
+    HRESULT WINAPI IsFormatSupported(const GUID *fmt) override;
+    HRESULT WINAPI QueryPreferredFormat(GUID *fmt) override;
+    HRESULT WINAPI GetTimeFormat(GUID *fmt) override;
+    HRESULT WINAPI IsUsingTimeFormat(const GUID *fmt) override;
+    HRESULT WINAPI SetTimeFormat(const GUID *fmt) override;
+    HRESULT WINAPI GetDuration(LONGLONG *d) override;
+    HRESULT WINAPI GetStopPosition(LONGLONG *stop) override;
+    HRESULT WINAPI GetCurrentPosition(LONGLONG *cur) override;
+    HRESULT WINAPI ConvertTimeFormat(LONGLONG *target, const GUID *tf, LONGLONG src, const GUID *sf) override;
+    HRESULT WINAPI SetPositions(LONGLONG *cur, DWORD cf, LONGLONG *stop, DWORD sf) override;
+    HRESULT WINAPI GetPositions(LONGLONG *cur, LONGLONG *stop) override;
+    HRESULT WINAPI GetAvailable(LONGLONG *earliest, LONGLONG *latest) override;
+    HRESULT WINAPI SetRate(double rate) override;
+    HRESULT WINAPI GetRate(double *rate) override;
+    HRESULT WINAPI GetPreroll(LONGLONG *preroll) override;
+};
+
 class AviDestFilter final : public SafeBaseFilter {
 public:
     GenericInPin *in_;
     GenericOutPin *out_;
     AviMuxConfigTearOff cfg_{ this };
+    AviMuxInterleavingTearOff ilv_{ this };
+    AviMuxSeekingTearOff seek_{ this };
     LONG master_stream_ = -1;
     BOOL old_index_ = TRUE;
+    int interleave_mode_ = 0;
+    REFERENCE_TIME interleave_time_ = 10000000;
+    REFERENCE_TIME preroll_time_ = 0;
+    GUID time_format_ = TIME_FORMAT_MEDIA_TIME;
 
     AviDestFilter()
         : SafeBaseFilter(CLSID_AviDest),
-          in_(new GenericInPin(this, DSW("Input 01"), GUID_NULL_, nullptr, 1, 8)),
-          out_(new GenericOutPin(this, DSW("AVI Out"), in_, MEDIATYPE_Stream, MEDIASUBTYPE_Avi))
+          in_(new GenericInPin(this, DSW("Input 01"), GUID_NULL_, nullptr, 1, 8, true)),
+          out_(new GenericOutPin(this, DSW("AVI Out"), in_, MEDIATYPE_Stream, MEDIASUBTYPE_Avi, nullptr, 7))
     {
         /* Windows AVI Mux enumerates its output pin ("AVI Out") before input pins ("Input 01"). */
         pins_.push_back(out_);
@@ -4962,6 +5313,16 @@ public:
         if (iid == IID_IConfigAviMux_) {
             AddRef();
             *out = static_cast<IConfigAviMux_ *>(&cfg_);
+            return S_OK;
+        }
+        if (iid == IID_IConfigInterleaving_) {
+            AddRef();
+            *out = static_cast<IConfigInterleaving_ *>(&ilv_);
+            return S_OK;
+        }
+        if (iid == IID_IMediaSeeking) {
+            AddRef();
+            *out = static_cast<IMediaSeeking_ *>(&seek_);
             return S_OK;
         }
         *out = nullptr;
@@ -4998,6 +5359,150 @@ HRESULT WINAPI AviMuxConfigTearOff::GetOutputCompatibilityIndex(BOOL *pfOldIndex
     *pfOldIndex = owner_->old_index_;
     return S_OK;
 }
+
+HRESULT WINAPI AviMuxInterleavingTearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
+ULONG WINAPI AviMuxInterleavingTearOff::AddRef() { return owner_->AddRef(); }
+ULONG WINAPI AviMuxInterleavingTearOff::Release() { return owner_->Release(); }
+HRESULT WINAPI AviMuxInterleavingTearOff::put_Mode(int mode)
+{
+    if (mode < 0 || mode > 3) return E_INVALIDARG;
+    IFilterGraph_ *g = nullptr;
+    bool need_reconn = false;
+    {
+        tt::ScopedLock l(owner_->lock_);
+        if (owner_->interleave_mode_ != mode) {
+            owner_->interleave_mode_ = mode;
+            if (owner_->out_->connected() && owner_->graph_) {
+                g = owner_->graph_;
+                need_reconn = true;
+            }
+        }
+    }
+    if (need_reconn && g) g->Reconnect(owner_->out_);
+    return S_OK;
+}
+HRESULT WINAPI AviMuxInterleavingTearOff::get_Mode(int *pMode)
+{
+    if (!pMode || !tt_mem_writable(pMode, sizeof(*pMode))) return E_POINTER;
+    tt::ScopedLock l(owner_->lock_);
+    *pMode = owner_->interleave_mode_;
+    return S_OK;
+}
+HRESULT WINAPI AviMuxInterleavingTearOff::put_Interleaving(const REFERENCE_TIME *prtInterleave, const REFERENCE_TIME *prtPreroll)
+{
+    if (prtInterleave && !tt_mem_readable(prtInterleave, sizeof(*prtInterleave))) return E_POINTER;
+    if (prtPreroll && !tt_mem_readable(prtPreroll, sizeof(*prtPreroll))) return E_POINTER;
+    tt::ScopedLock l(owner_->lock_);
+    if (prtInterleave) owner_->interleave_time_ = *prtInterleave;
+    if (prtPreroll) owner_->preroll_time_ = *prtPreroll;
+    return S_OK;
+}
+HRESULT WINAPI AviMuxInterleavingTearOff::get_Interleaving(REFERENCE_TIME *prtInterleave, REFERENCE_TIME *prtPreroll)
+{
+    if (prtInterleave && !tt_mem_writable(prtInterleave, sizeof(*prtInterleave))) return E_POINTER;
+    if (prtPreroll && !tt_mem_writable(prtPreroll, sizeof(*prtPreroll))) return E_POINTER;
+    tt::ScopedLock l(owner_->lock_);
+    if (prtInterleave) *prtInterleave = owner_->interleave_time_;
+    if (prtPreroll) *prtPreroll = owner_->preroll_time_;
+    return S_OK;
+}
+
+HRESULT WINAPI AviMuxSeekingTearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
+ULONG WINAPI AviMuxSeekingTearOff::AddRef() { return owner_->AddRef(); }
+ULONG WINAPI AviMuxSeekingTearOff::Release() { return owner_->Release(); }
+HRESULT WINAPI AviMuxSeekingTearOff::GetCapabilities(DWORD *caps)
+{
+    if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
+    *caps = AM_SEEKING_CanGetCurrentPos | AM_SEEKING_CanGetDuration;
+    return S_OK;
+}
+HRESULT WINAPI AviMuxSeekingTearOff::CheckCapabilities(DWORD *caps)
+{
+    if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
+    DWORD want = *caps;
+    if (!want) return E_INVALIDARG;
+    constexpr DWORD kSupp = AM_SEEKING_CanGetCurrentPos | AM_SEEKING_CanGetDuration;
+    *caps = want & kSupp;
+    if (*caps == want) return S_OK;
+    return *caps ? S_FALSE : E_FAIL;
+}
+HRESULT WINAPI AviMuxSeekingTearOff::IsFormatSupported(const GUID *fmt)
+{
+    if (!fmt || !tt_mem_readable(fmt, sizeof(GUID))) return E_POINTER;
+    GUID g{};
+    memcpy(&g, fmt, sizeof(GUID));
+    return (g == TIME_FORMAT_MEDIA_TIME || g == TIME_FORMAT_BYTE) ? S_OK : S_FALSE;
+}
+HRESULT WINAPI AviMuxSeekingTearOff::QueryPreferredFormat(GUID *fmt)
+{
+    if (!fmt || !tt_mem_writable(fmt, sizeof(GUID))) return E_POINTER;
+    *fmt = TIME_FORMAT_MEDIA_TIME;
+    return S_OK;
+}
+HRESULT WINAPI AviMuxSeekingTearOff::GetTimeFormat(GUID *fmt)
+{
+    if (!fmt || !tt_mem_writable(fmt, sizeof(GUID))) return E_POINTER;
+    tt::ScopedLock l(owner_->lock_);
+    *fmt = owner_->time_format_;
+    return S_OK;
+}
+HRESULT WINAPI AviMuxSeekingTearOff::IsUsingTimeFormat(const GUID *fmt)
+{
+    if (!fmt || !tt_mem_readable(fmt, sizeof(GUID))) return E_POINTER;
+    GUID g{};
+    memcpy(&g, fmt, sizeof(GUID));
+    tt::ScopedLock l(owner_->lock_);
+    return (g == owner_->time_format_) ? S_OK : S_FALSE;
+}
+HRESULT WINAPI AviMuxSeekingTearOff::SetTimeFormat(const GUID *fmt)
+{
+    if (!fmt || !tt_mem_readable(fmt, sizeof(GUID))) return E_POINTER;
+    GUID g{};
+    memcpy(&g, fmt, sizeof(GUID));
+    if (!(g == TIME_FORMAT_MEDIA_TIME) && !(g == TIME_FORMAT_BYTE)) return E_INVALIDARG;
+    tt::ScopedLock l(owner_->lock_);
+    owner_->time_format_ = g;
+    return S_OK;
+}
+HRESULT WINAPI AviMuxSeekingTearOff::GetDuration(LONGLONG *d)
+{
+    if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER;
+    *d = 0;
+    return S_OK;
+}
+HRESULT WINAPI AviMuxSeekingTearOff::GetStopPosition(LONGLONG *stop)
+{
+    if (!stop || !tt_mem_writable(stop, sizeof(*stop))) return E_POINTER;
+    *stop = 0;
+    return E_NOTIMPL;
+}
+HRESULT WINAPI AviMuxSeekingTearOff::GetCurrentPosition(LONGLONG *cur)
+{
+    if (!cur || !tt_mem_writable(cur, sizeof(*cur))) return E_POINTER;
+    *cur = 0;
+    return S_OK;
+}
+HRESULT WINAPI AviMuxSeekingTearOff::ConvertTimeFormat(LONGLONG *target, const GUID *, LONGLONG, const GUID *)
+{
+    if (!target || !tt_mem_writable(target, sizeof(*target))) return E_POINTER;
+    return E_NOTIMPL;
+}
+HRESULT WINAPI AviMuxSeekingTearOff::SetPositions(LONGLONG *, DWORD, LONGLONG *, DWORD) { return E_NOTIMPL; }
+HRESULT WINAPI AviMuxSeekingTearOff::GetPositions(LONGLONG *cur, LONGLONG *stop)
+{
+    if (cur && tt_mem_writable(cur, sizeof(*cur))) *cur = 0;
+    if (stop && tt_mem_writable(stop, sizeof(*stop))) *stop = 0;
+    return E_NOTIMPL;
+}
+HRESULT WINAPI AviMuxSeekingTearOff::GetAvailable(LONGLONG *e, LONGLONG *l)
+{
+    if (e && tt_mem_writable(e, sizeof(*e))) *e = 0;
+    if (l && tt_mem_writable(l, sizeof(*l))) *l = 0;
+    return E_NOTIMPL;
+}
+HRESULT WINAPI AviMuxSeekingTearOff::SetRate(double) { return E_NOTIMPL; }
+HRESULT WINAPI AviMuxSeekingTearOff::GetRate(double *r) { if (r && tt_mem_writable(r, sizeof(*r))) *r = 1.0; return E_NOTIMPL; }
+HRESULT WINAPI AviMuxSeekingTearOff::GetPreroll(LONGLONG *p) { if (p && tt_mem_writable(p, sizeof(*p))) *p = 0; return E_NOTIMPL; }
 
 class CaptureGraphBuilder2Impl;
 class CaptureGraphBuilder1TearOff final : public ICaptureGraphBuilder_ {
@@ -5161,10 +5666,10 @@ public:
         IKsPropertySet_ *ks = nullptr;
         if (p->QueryInterface(IID_IKsPropertySet_, (void **)&ks) < 0 || !ks) return false;
         GUID got{};
-        DWORD cb = 0;
+        DWORD cb = sizeof(GUID);
         HRESULT hr = ks->Get(AMPROPSETID_Pin_, 0 /* AMPROPERTY_PIN_CATEGORY */, nullptr, 0, &got, sizeof(got), &cb);
         ks->Release();
-        return hr >= 0 && cb == sizeof(GUID) && got == want_cat;
+        return hr >= 0 && got == want_cat;
     }
 
     static bool pin_matches_type(IPin_ *p, const GUID &want_type)
@@ -6754,6 +7259,36 @@ public:
 
 /* ================================================================== qedit: AMTimeline & MediaDet */
 
+class AMTimelineObjImpl;
+class AMTimelineGroupTearOff final : public IAMTimelineGroup_ {
+public:
+    AMTimelineObjImpl *owner_;
+    explicit AMTimelineGroupTearOff(AMTimelineObjImpl *o) : owner_(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI SetTimeline(IAMTimeline_ *timeline) override;
+    HRESULT WINAPI GetTimeline(IAMTimeline_ **timeline) override;
+    HRESULT WINAPI GetPriority(LONG *priority) override;
+    HRESULT WINAPI GetMediaType(AM_MEDIA_TYPE *a) override;
+    HRESULT WINAPI SetMediaType(AM_MEDIA_TYPE *a) override;
+    HRESULT WINAPI SetOutputFPS(double fps) override;
+    HRESULT WINAPI GetOutputFPS(double *fps) override;
+    HRESULT WINAPI SetGroupName(BSTR name) override;
+    HRESULT WINAPI GetGroupName(BSTR *name) override;
+    HRESULT WINAPI SetPreviewMode(BOOL preview) override;
+    HRESULT WINAPI GetPreviewMode(BOOL *preview) override;
+    HRESULT WINAPI SetMediaTypeForVB(LONG type) override;
+    HRESULT WINAPI GetOutputBuffering(int *buffer) override;
+    HRESULT WINAPI SetOutputBuffering(int buffer) override;
+    HRESULT WINAPI SetSmartRecompressFormat(LONG *format) override;
+    HRESULT WINAPI GetSmartRecompressFormat(LONG **format) override;
+    HRESULT WINAPI IsSmartRecompressFormatSet(BOOL *set) override;
+    HRESULT WINAPI IsRecompressFormatDirty(BOOL *dirty) override;
+    HRESULT WINAPI ClearRecompressFormatDirty() override;
+    HRESULT WINAPI SetRecompFormatFromSource(tt::IUnknown *) override { return E_NOTIMPL; }
+};
+
 class AMTimelineObjImpl final : public tt::Com<AMTimelineObjImpl, IAMTimelineObj_> {
 public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
@@ -6764,9 +7299,15 @@ public:
     std::u16string user_name_;
     BOOL muted_ = FALSE, locked_ = FALSE;
     void *timeline_ = nullptr;
+    AMTimelineGroupTearOff group_to_{ this };
+    double output_fps_ = 15.0;
+    std::u16string group_name_;
+    BOOL preview_mode_ = TRUE;
+    int output_buffering_ = 30;
+    AM_MEDIA_TYPE group_mt_ = {};
 
     AMTimelineObjImpl(DWORD t, void *tl) : type_(t), timeline_(tl) {}
-    ~AMTimelineObjImpl() { pthread_mutex_destroy(&lock_); }
+    ~AMTimelineObjImpl() { ds::mt_free(&group_mt_); pthread_mutex_destroy(&lock_); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -6775,6 +7316,11 @@ public:
         if (g == IID_IUnknown || g == IID_IAMTimelineObj_) {
             AddRef();
             *out = static_cast<IAMTimelineObj_ *>(this);
+            return S_OK;
+        }
+        if (type_ == 128 /* TIMELINE_MAJOR_TYPE_GROUP */ && g == IID_IAMTimelineGroup_) {
+            AddRef();
+            *out = static_cast<IAMTimelineGroup_ *>(&group_to_);
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -6854,7 +7400,13 @@ public:
         pthread_mutex_unlock(&lock_);
         return S_OK;
     }
-    HRESULT WINAPI SetTimelineType(DWORD t) override { pthread_mutex_lock(&lock_); type_ = t; pthread_mutex_unlock(&lock_); return S_OK; }
+    HRESULT WINAPI SetTimelineType(DWORD t) override
+    {
+        pthread_mutex_lock(&lock_);
+        bool same = (t == type_);
+        pthread_mutex_unlock(&lock_);
+        return same ? S_OK : E_INVALIDARG;
+    }
     HRESULT WINAPI GetUserID(LONG *id) override
     {
         if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
@@ -6924,10 +7476,142 @@ public:
     HRESULT WINAPI ClearDirty() override { return S_OK; }
     HRESULT WINAPI Remove() override { return S_OK; }
     HRESULT WINAPI RemoveAll() override { return S_OK; }
-    HRESULT WINAPI GetTimelineNoRef(void **tl) override { if (!tl || !tt_mem_writable(tl, sizeof(*tl))) return E_POINTER; *tl = timeline_; return S_OK; }
+    HRESULT WINAPI GetTimelineNoRef(void **tl) override
+    {
+        if (!tl || !tt_mem_writable(tl, sizeof(*tl))) return E_POINTER;
+        pthread_mutex_lock(&lock_);
+        void *p = timeline_;
+        pthread_mutex_unlock(&lock_);
+        *tl = p;
+        return p ? S_OK : E_NOINTERFACE;
+    }
     HRESULT WINAPI GetGroupIBelongTo(void **gr) override { if (!gr || !tt_mem_writable(gr, sizeof(*gr))) return E_POINTER; *gr = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI GetEmbedDepth(LONG *d) override { if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER; *d = 0; return S_OK; }
 };
+
+HRESULT WINAPI AMTimelineGroupTearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
+ULONG WINAPI AMTimelineGroupTearOff::AddRef() { return owner_->AddRef(); }
+ULONG WINAPI AMTimelineGroupTearOff::Release() { return owner_->Release(); }
+HRESULT WINAPI AMTimelineGroupTearOff::SetTimeline(IAMTimeline_ *tl)
+{
+    pthread_mutex_lock(&owner_->lock_);
+    owner_->timeline_ = tl;
+    pthread_mutex_unlock(&owner_->lock_);
+    return S_OK;
+}
+HRESULT WINAPI AMTimelineGroupTearOff::GetTimeline(IAMTimeline_ **tl)
+{
+    if (!tl || !tt_mem_writable(tl, sizeof(*tl))) return E_POINTER;
+    pthread_mutex_lock(&owner_->lock_);
+    auto *t = static_cast<IAMTimeline_ *>(owner_->timeline_);
+    pthread_mutex_unlock(&owner_->lock_);
+    *tl = t;
+    if (t) t->AddRef();
+    return t ? S_OK : E_NOINTERFACE;
+}
+HRESULT WINAPI AMTimelineGroupTearOff::GetPriority(LONG *p)
+{
+    if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
+    *p = 0;
+    return S_OK;
+}
+HRESULT WINAPI AMTimelineGroupTearOff::GetMediaType(AM_MEDIA_TYPE *a)
+{
+    if (!a || !tt_mem_writable(a, sizeof(*a))) return E_POINTER;
+    pthread_mutex_lock(&owner_->lock_);
+    HRESULT hr = ds::mt_copy(a, &owner_->group_mt_);
+    pthread_mutex_unlock(&owner_->lock_);
+    return hr;
+}
+HRESULT WINAPI AMTimelineGroupTearOff::SetMediaType(AM_MEDIA_TYPE *a)
+{
+    if (!a || !tt_mem_readable(a, sizeof(*a))) return E_POINTER;
+    pthread_mutex_lock(&owner_->lock_);
+    ds::mt_free(&owner_->group_mt_);
+    HRESULT hr = ds::mt_copy(&owner_->group_mt_, a);
+    pthread_mutex_unlock(&owner_->lock_);
+    return hr;
+}
+HRESULT WINAPI AMTimelineGroupTearOff::SetOutputFPS(double fps)
+{
+    if (fps <= 0.0) return E_INVALIDARG;
+    pthread_mutex_lock(&owner_->lock_);
+    owner_->output_fps_ = fps;
+    pthread_mutex_unlock(&owner_->lock_);
+    return S_OK;
+}
+HRESULT WINAPI AMTimelineGroupTearOff::GetOutputFPS(double *fps)
+{
+    if (!fps || !tt_mem_writable(fps, sizeof(*fps))) return E_POINTER;
+    pthread_mutex_lock(&owner_->lock_);
+    *fps = owner_->output_fps_;
+    pthread_mutex_unlock(&owner_->lock_);
+    return S_OK;
+}
+HRESULT WINAPI AMTimelineGroupTearOff::SetGroupName(BSTR name)
+{
+    std::u16string s;
+    if (name && !safe_read_wstr(name, 4096, &s)) return E_POINTER;
+    pthread_mutex_lock(&owner_->lock_);
+    owner_->group_name_ = std::move(s);
+    pthread_mutex_unlock(&owner_->lock_);
+    return S_OK;
+}
+HRESULT WINAPI AMTimelineGroupTearOff::GetGroupName(BSTR *name)
+{
+    if (!name || !tt_mem_writable(name, sizeof(*name))) return E_POINTER;
+    pthread_mutex_lock(&owner_->lock_);
+    std::u16string s = owner_->group_name_;
+    pthread_mutex_unlock(&owner_->lock_);
+    *name = tt_SysAllocStringLen((const WCHAR *)s.c_str(), (UINT)s.size());
+    return *name ? S_OK : E_OUTOFMEMORY;
+}
+HRESULT WINAPI AMTimelineGroupTearOff::SetPreviewMode(BOOL preview)
+{
+    pthread_mutex_lock(&owner_->lock_);
+    owner_->preview_mode_ = preview ? TRUE : FALSE;
+    pthread_mutex_unlock(&owner_->lock_);
+    return S_OK;
+}
+HRESULT WINAPI AMTimelineGroupTearOff::GetPreviewMode(BOOL *preview)
+{
+    if (!preview || !tt_mem_writable(preview, sizeof(*preview))) return E_POINTER;
+    pthread_mutex_lock(&owner_->lock_);
+    *preview = owner_->preview_mode_;
+    pthread_mutex_unlock(&owner_->lock_);
+    return S_OK;
+}
+HRESULT WINAPI AMTimelineGroupTearOff::SetMediaTypeForVB(LONG type)
+{
+    if (type != 0 && type != 1) return E_INVALIDARG;
+    pthread_mutex_lock(&owner_->lock_);
+    ds::mt_free(&owner_->group_mt_);
+    memset(&owner_->group_mt_, 0, sizeof(owner_->group_mt_));
+    owner_->group_mt_.majortype = (type == 0) ? MEDIATYPE_Video : MEDIATYPE_Audio;
+    pthread_mutex_unlock(&owner_->lock_);
+    return S_OK;
+}
+HRESULT WINAPI AMTimelineGroupTearOff::GetOutputBuffering(int *buf)
+{
+    if (!buf || !tt_mem_writable(buf, sizeof(*buf))) return E_POINTER;
+    pthread_mutex_lock(&owner_->lock_);
+    *buf = owner_->output_buffering_;
+    pthread_mutex_unlock(&owner_->lock_);
+    return S_OK;
+}
+HRESULT WINAPI AMTimelineGroupTearOff::SetOutputBuffering(int buf)
+{
+    if (buf < 0) return E_INVALIDARG;
+    pthread_mutex_lock(&owner_->lock_);
+    owner_->output_buffering_ = buf;
+    pthread_mutex_unlock(&owner_->lock_);
+    return S_OK;
+}
+HRESULT WINAPI AMTimelineGroupTearOff::SetSmartRecompressFormat(LONG *) { return E_NOTIMPL; }
+HRESULT WINAPI AMTimelineGroupTearOff::GetSmartRecompressFormat(LONG **f) { if (f && tt_mem_writable(f, sizeof(*f))) *f = nullptr; return E_NOTIMPL; }
+HRESULT WINAPI AMTimelineGroupTearOff::IsSmartRecompressFormatSet(BOOL *s) { if (!s || !tt_mem_writable(s, sizeof(*s))) return E_POINTER; *s = FALSE; return S_OK; }
+HRESULT WINAPI AMTimelineGroupTearOff::IsRecompressFormatDirty(BOOL *d) { if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER; *d = FALSE; return S_OK; }
+HRESULT WINAPI AMTimelineGroupTearOff::ClearRecompressFormatDirty() { return S_OK; }
 
 class AMTimelineImpl final : public tt::AggCom<AMTimelineImpl, IAMTimeline_> {
 public:
@@ -6960,12 +7644,17 @@ public:
         if (!obj || !tt_mem_writable(obj, sizeof(*obj))) return E_POINTER;
         *obj = nullptr;
         if (type != 1 && type != 2 && type != 4 && type != 8 && type != 16 && type != 128) return E_INVALIDARG;
-        *obj = new (std::nothrow) AMTimelineObjImpl(type, this);
+        *obj = new (std::nothrow) AMTimelineObjImpl(type, nullptr);
         return *obj ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI AddGroup(IAMTimelineObj_ *group) override
     {
         if (!probe_com_ptr(group)) return E_POINTER;
+        IAMTimelineGroup_ *grp = nullptr;
+        if (group->QueryInterface(IID_IAMTimelineGroup_, (void **)&grp) >= 0 && grp) {
+            grp->SetTimeline(this);
+            grp->Release();
+        }
         std::shared_ptr<IAMTimelineObj_> sp = make_com_shared(group);
         pthread_mutex_lock(&lock_);
         groups_.push_back(std::move(sp));
@@ -9143,7 +9832,7 @@ static HRESULT create_ACMWrapper(tt::IUnknown *outer, const GUID &iid, void **ou
 }
 static HRESULT create_AVIDec(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    return create_transform(CLSID_AVIDec, MEDIATYPE_Video, MEDIATYPE_Video, MEDIASUBTYPE_RGB32, 1, 0, DSW("XForm In"), DSW("XForm Out"), nullptr, DSW("In"), DSW("Out"), outer, iid, out);
+    return create_transform(CLSID_AVIDec, MEDIATYPE_Video, MEDIATYPE_Video, GUID_NULL_, 1, 0, DSW("XForm In"), DSW("XForm Out"), nullptr, DSW("In"), DSW("Out"), outer, iid, out);
 }
 static HRESULT create_AllocPresenter(tt::IUnknown *outer, const GUID &iid, void **out) { return create_simple<AllocPresenterImpl>(outer, iid, out); }
 static HRESULT create_AviSplitter(tt::IUnknown *outer, const GUID &iid, void **out)
@@ -9156,11 +9845,11 @@ static HRESULT create_CMpegAudioCodec(tt::IUnknown *outer, const GUID &iid, void
 }
 static HRESULT create_CMpegVideoCodec(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    return create_transform(CLSID_CMpegVideoCodec, MEDIATYPE_Video, MEDIATYPE_Video, MEDIASUBTYPE_RGB32, 1, 0, DSW("XForm In"), DSW("XForm Out"), nullptr, DSW("In"), DSW("Out"), outer, iid, out);
+    return create_transform(CLSID_CMpegVideoCodec, MEDIATYPE_Video, MEDIATYPE_Video, MEDIASUBTYPE_RGB32, 1, 0, DSW("Input"), DSW("Output"), nullptr, DSW("In"), DSW("Out"), outer, iid, out);
 }
 static HRESULT create_Colour(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    return create_transform(CLSID_Colour, MEDIATYPE_Video, MEDIATYPE_Video, MEDIASUBTYPE_RGB32, 1, 0, DSW("XForm In"), DSW("XForm Out"), nullptr, DSW("In"), DSW("Out"), outer, iid, out);
+    return create_transform(CLSID_Colour, MEDIATYPE_Video, MEDIATYPE_Video, GUID_NULL_, 1, 0, DSW("XForm In"), DSW("XForm Out"), nullptr, DSW("In"), DSW("Out"), outer, iid, out);
 }
 static HRESULT create_FilterMapper(tt::IUnknown *outer, const GUID &iid, void **out)    { return create_simple<FilterMapper2Impl>(outer, iid, out); }
 static HRESULT create_FilterMapper2(tt::IUnknown *outer, const GUID &iid, void **out)   { return create_simple<FilterMapper2Impl>(outer, iid, out); }

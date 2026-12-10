@@ -8,6 +8,7 @@
  * allocator's buffers when the output is connected (Null Renderer, a video renderer).
  */
 #include "dshow.h"
+#include <new>
 
 struct ISampleGrabberCB_ : tt::IUnknown {
     virtual HRESULT WINAPI SampleCB(double time, IMediaSample_ *s) = 0;
@@ -26,6 +27,21 @@ struct ISampleGrabber_ : tt::IUnknown {
 namespace ds {
 namespace {
 
+struct GrabCbBox {
+    LONG refs = 1;
+    ISampleGrabberCB_ *cb;
+    LONG which;
+    GrabCbBox(ISampleGrabberCB_ *c, LONG w) : cb(c), which(w) {}
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void unpin()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (cb) cb->Release();
+            delete this;
+        }
+    }
+};
+
 class Grabber;
 class GrabIn final : public InputPin {
 public:
@@ -36,13 +52,15 @@ public:
 class GrabOut final : public OutputPin {
 public:
     PassThruSeeking seeking_;
-    GrabOut(BaseFilter *f, BasePin *in) : OutputPin(f, DSW("Output"), DSW("Out")), seeking_(f, in) {}
+    PassThruPosition position_;
+    GrabOut(BaseFilter *f, BasePin *in) : OutputPin(f, DSW("Output"), DSW("Out")), seeking_(f, in), position_(f, &seeking_) {}
     HRESULT check_type(const AM_MEDIA_TYPE *mt) override;
     HRESULT get_type(int i, AM_MEDIA_TYPE *mt) override;
     void buffer_props(ALLOCATOR_PROPERTIES *p) override;
     HRESULT query_extra(const GUID &iid, void **out) override
     {
         if (iid == IID_IMediaSeeking) { AddRef(); *out = &seeking_; return S_OK; }
+        if (iid == IID_IMediaPosition) { AddRef(); *out = &position_; return S_OK; }
         *out = nullptr;
         return E_NOINTERFACE;
     }
@@ -72,8 +90,7 @@ public:
     bool one_shot_ = false, buffer_ = false, done_ = false, have_ = false, flushing_ = false;
     std::vector<BYTE> buf_;
     pthread_mutex_t cb_lock_ = PTHREAD_MUTEX_INITIALIZER;
-    ISampleGrabberCB_ *cb_ = nullptr;
-    LONG which_ = 0;
+    GrabCbBox *cb_ = nullptr;
     Grabber() : BaseFilter(CLSID_SampleGrabber), in_(new GrabIn(this)), out_(new GrabOut(this, in_))
     {
         pins_.push_back(in_);
@@ -82,7 +99,7 @@ public:
     ~Grabber()
     {
         mt_free(&want_);
-        if (cb_) cb_->Release();
+        if (cb_) cb_->unpin();
     }
     HRESULT query_extra(const GUID &iid, void **out) override
     {
@@ -113,17 +130,16 @@ public:
         }
         REFERENCE_TIME st = 0, en = 0;
         s->GetTime(&st, &en);
-        ISampleGrabberCB_ *cb;
-        LONG which;
+        GrabCbBox *cbb = nullptr;
         {
             tt::ScopedLock l(cb_lock_);
-            cb = cb_; which = which_;
-            if (cb) cb->AddRef();
+            cbb = cb_;
+            if (cbb) cbb->pin();
         }
-        if (cb) {
-            if (which == 0) cb->SampleCB(st / 1e7, s);
-            else cb->BufferCB(st / 1e7, p, n);
-            cb->Release();
+        if (cbb) {
+            if (cbb->which == 0) cbb->cb->SampleCB(st / 1e7, s);
+            else cbb->cb->BufferCB(st / 1e7, p, n);
+            cbb->unpin();
         }
         HRESULT hr = S_OK;
         if (out_->connected()) {
@@ -246,11 +262,19 @@ HRESULT GrabberImpl::GetCurrentBuffer(LONG *size, LONG *buf)
 HRESULT GrabberImpl::SetCallback(ISampleGrabberCB_ *cb, LONG which)
 {
     if (which != 0 && which != 1) return E_INVALIDARG;
-    tt::ScopedLock l(g->cb_lock_);
-    if (cb) cb->AddRef();
-    if (g->cb_) g->cb_->Release();
-    g->cb_ = cb;
-    g->which_ = which;
+    GrabCbBox *nb = nullptr;
+    if (cb) {
+        nb = new (std::nothrow) GrabCbBox(cb, which);
+        if (!nb) return E_OUTOFMEMORY;
+        cb->AddRef();
+    }
+    GrabCbBox *old = nullptr;
+    {
+        tt::ScopedLock l(g->cb_lock_);
+        old = g->cb_;
+        g->cb_ = nb;
+    }
+    if (old) old->unpin();
     return S_OK;
 }
 

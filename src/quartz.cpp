@@ -226,28 +226,41 @@ public:
 #undef F
 };
 
-struct Entry { IBaseFilter_ *f; WCHAR name[128]; };
+struct FilterBox {
+    LONG refs = 1;
+    IBaseFilter_ *f;
+    explicit FilterBox(IBaseFilter_ *p) : f(p) {}
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void unpin()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (f) f->Release();
+            delete this;
+        }
+    }
+};
+struct Entry { IBaseFilter_ *f; FilterBox *box; WCHAR name[128]; };
 struct Event { LONG code; LONG_PTR p1, p2; };
 struct RenderResult { int ok = 0, failed = 0, failed_audio = 0, failed_video = 0; bool unsupported = false; };
 
 class EnumFilters final : public tt::Com<EnumFilters, IEnumFilters_> {
-    std::vector<IBaseFilter_ *> f_;
+    Graph *g_;
+    std::vector<FilterBox *> f_;
+    LONG ver_;
     size_t pos_;
-public:
-    EnumFilters(const std::vector<IBaseFilter_ *> &f, size_t pos) : f_(f), pos_(pos) { for (auto *x : f_) x->AddRef(); }
-    ~EnumFilters() { for (auto *x : f_) x->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumFilters }); }
-    HRESULT WINAPI Next(ULONG n, IBaseFilter_ **out, ULONG *got) override
+    static void drop_boxes(std::vector<FilterBox *> &v)
     {
-        if (!out || (n > 1 && !got)) return E_POINTER;
-        ULONG i = 0;
-        for (; i < n && pos_ < f_.size(); i++) { out[i] = f_[pos_++]; out[i]->AddRef(); }
-        if (got) *got = i;
-        return i == n ? S_OK : S_FALSE;
+        for (auto *b : v) if (b) b->unpin();
+        v.clear();
     }
-    HRESULT WINAPI Skip(ULONG n) override { if (n > f_.size() - pos_) { pos_ = f_.size(); return S_FALSE; } pos_ += n; return S_OK; }
-    HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
-    HRESULT WINAPI Clone(IEnumFilters_ **out) override { if (!out) return E_POINTER; *out = new EnumFilters(f_, pos_); return S_OK; }
+public:
+    EnumFilters(Graph *g, std::vector<FilterBox *> boxes, LONG ver, size_t pos);
+    ~EnumFilters();
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumFilters }); }
+    HRESULT WINAPI Next(ULONG n, IBaseFilter_ **out, ULONG *got) override;
+    HRESULT WINAPI Skip(ULONG n) override;
+    HRESULT WINAPI Reset() override;
+    HRESULT WINAPI Clone(IEnumFilters_ **out) override;
 };
 
 std::vector<IPin_ *> filter_pins(IBaseFilter_ *f, int dir /* -1: all */)
@@ -342,7 +355,7 @@ public:
             for (auto *p : pins) p->Disconnect();
             release_all(pins);
         }
-        for (auto &e : filters_) { e.f->JoinFilterGraph(nullptr, nullptr); e.f->Release(); }
+        for (auto &e : filters_) { e.f->JoinFilterGraph(nullptr, nullptr); if (e.box) e.box->unpin(); }
         if (site_) site_->Release();
         if (clock_) clock_->Release();
         if (ev_handle_) w32.CloseHandle(ev_handle_);
@@ -399,12 +412,15 @@ public:
                 if (!name_taken(e.name)) break;
             }
         }
+        FilterBox *box = new (std::nothrow) FilterBox(filter);
+        if (!box) return E_OUTOFMEMORY;
         HRESULT hr = filter->JoinFilterGraph(this, e.name);
-        if (hr < 0) return hr;
+        if (hr < 0) { delete box; return hr; }
         filter->AddRef();
+        e.box = box;
         if (clock_chosen_ || clock_) filter->SetSyncSource(clock_);
         filters_.push_back(e);
-        version_++;
+        __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE);
         return ret;
     }
     void disconnect_all(IBaseFilter_ *f)
@@ -422,6 +438,7 @@ public:
     {
         if (!filter) return E_POINTER;
         bool found = false;
+        FilterBox *drop = nullptr;
         {
             tt::ScopedLock l(lock_);
             for (size_t i = 0; i < filters_.size(); i++) {
@@ -429,23 +446,40 @@ public:
                 if (state_ != State_Stopped) filter->Stop();
                 disconnect_all(filter);
                 filter->JoinFilterGraph(nullptr, nullptr);
+                drop = filters_[i].box;
                 filters_.erase(filters_.begin() + (long)i);
-                version_++;
+                __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE);
                 found = true;
                 break;
             }
         }
         if (!found) return E_FAIL;
-        filter->Release();
+        if (drop) drop->unpin();
         return S_OK;
+    }
+    void snapshot_filter_boxes(std::vector<FilterBox *> &out, LONG *ver)
+    {
+        out.clear();
+        tt::ScopedLock l(lock_);
+        out.reserve(filters_.size());
+        for (size_t i = filters_.size(); i-- > 0;) {
+            if (filters_[i].box) {
+                filters_[i].box->pin();
+                out.push_back(filters_[i].box);
+            }
+        }
+        *ver = __atomic_load_n(&version_, __ATOMIC_ACQUIRE);
     }
     HRESULT WINAPI EnumFilters(IEnumFilters_ **out) override
     {
-        if (!out) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        std::vector<IBaseFilter_ *> v;
-        for (size_t i = filters_.size(); i-- > 0;) v.push_back(filters_[i].f);   /* the newest first */
-        *out = new class EnumFilters(v, 0);
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        std::vector<FilterBox *> v;
+        LONG ver = 0;
+        snapshot_filter_boxes(v, &ver);
+        auto *e = new (std::nothrow) class EnumFilters(this, std::move(v), ver, 0);
+        if (!e) return E_OUTOFMEMORY;
+        *out = e;
         return S_OK;
     }
     HRESULT WINAPI FindFilterByName(const WCHAR *name, IBaseFilter_ **filter) override
@@ -958,6 +992,67 @@ template <class I> I *find_iface(Graph *g, const GUID &iid)
     }
     for (auto *x : to_release) x->Release();
     return found;
+}
+
+/* ---- IEnumFilters ---- */
+EnumFilters::EnumFilters(Graph *g, std::vector<FilterBox *> boxes, LONG ver, size_t pos)
+    : g_(g), f_(std::move(boxes)), ver_(ver), pos_(pos)
+{
+    if (g_) g_->AddRef();
+}
+EnumFilters::~EnumFilters()
+{
+    drop_boxes(f_);
+    if (g_) g_->Release();
+}
+HRESULT WINAPI EnumFilters::Next(ULONG n, IBaseFilter_ **out, ULONG *got)
+{
+    if (!out || (n > 1 && !got) || (got && !tt_mem_writable(got, sizeof(*got)))) return E_POINTER;
+    if (g_ && __atomic_load_n(&g_->version_, __ATOMIC_ACQUIRE) != ver_) {
+        if (got) *got = 0;
+        return VFW_E_ENUM_OUT_OF_SYNC;
+    }
+    ULONG i = 0;
+    for (; i < n && pos_ < f_.size(); i++) {
+        out[i] = f_[pos_++]->f;
+        out[i]->AddRef();
+    }
+    if (got) *got = i;
+    return i == n ? S_OK : S_FALSE;
+}
+HRESULT WINAPI EnumFilters::Skip(ULONG n)
+{
+    if (g_ && __atomic_load_n(&g_->version_, __ATOMIC_ACQUIRE) != ver_) return VFW_E_ENUM_OUT_OF_SYNC;
+    if (pos_ >= f_.size()) return E_INVALIDARG;
+    if (n > f_.size() - pos_) { pos_ = f_.size(); return S_FALSE; }
+    pos_ += n;
+    return S_OK;
+}
+HRESULT WINAPI EnumFilters::Reset()
+{
+    std::vector<FilterBox *> next;
+    LONG ver = ver_;
+    if (g_) g_->snapshot_filter_boxes(next, &ver);
+    std::vector<FilterBox *> old;
+    old.swap(f_);
+    f_.swap(next);
+    ver_ = ver;
+    pos_ = 0;
+    drop_boxes(old);
+    return S_OK;
+}
+HRESULT WINAPI EnumFilters::Clone(IEnumFilters_ **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    if (g_ && __atomic_load_n(&g_->version_, __ATOMIC_ACQUIRE) != ver_) return VFW_E_ENUM_OUT_OF_SYNC;
+    std::vector<FilterBox *> copy;
+    copy.reserve(f_.size());
+    for (auto *b : f_) { b->pin(); copy.push_back(b); }
+    auto *c = new (std::nothrow) EnumFilters(g_, std::move(copy), ver_, pos_);
+    if (!c) { drop_boxes(copy); return E_OUTOFMEMORY; }
+    *out = c;
+    return S_OK;
 }
 
 /* ---- IMediaControl ---- */

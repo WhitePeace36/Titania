@@ -148,6 +148,9 @@ struct IEVRFilterConfig_ : tt::IUnknown {
     virtual HRESULT WINAPI SetNumberOfStreams(DWORD n) = 0;
     virtual HRESULT WINAPI GetNumberOfStreams(DWORD *n) = 0;
 };
+struct IMFVideoRenderer_ : tt::IUnknown {
+    virtual HRESULT WINAPI InitializeRenderer(tt::IUnknown *mixer, tt::IUnknown *presenter) = 0;
+};
 struct IDirectSoundBuffer_;
 struct DSBUFFERDESC_ { DWORD dwSize, dwFlags, dwBufferBytes, dwReserved; WAVEFORMATEX_DS *lpwfxFormat; GUID guid3DAlgorithm; };
 struct IDirectSound_ : tt::IUnknown {
@@ -208,7 +211,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    DS_DISPATCH_STUBS
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override { if (!ti || !tt_mem_writable(ti, sizeof(*ti))) return E_POINTER; *ti = nullptr; if (i != 0) return (HRESULT)0x8002000Bu; return create_dispatch_typeinfo(IID_IVideoWindow, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return E_NOTIMPL; }
     HRESULT WINAPI put_Caption(BSTR v) override;
     HRESULT WINAPI get_Caption(BSTR *v) override;
     HRESULT WINAPI put_WindowStyle(LONG v) override;
@@ -256,7 +262,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    DS_DISPATCH_STUBS
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override { if (!ti || !tt_mem_writable(ti, sizeof(*ti))) return E_POINTER; *ti = nullptr; if (i != 0) return (HRESULT)0x8002000Bu; return create_dispatch_typeinfo(IID_IBasicVideo, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return E_NOTIMPL; }
     HRESULT WINAPI get_AvgTimePerFrame(REFTIME *t) override;
     HRESULT WINAPI get_BitRate(LONG *v) override;
     HRESULT WINAPI get_BitErrorRate(LONG *v) override;
@@ -373,6 +382,24 @@ public:
     HRESULT WINAPI SetNumberOfStreams(DWORD n) override;
     HRESULT WINAPI GetNumberOfStreams(DWORD *n) override;
 };
+class EvrVideoRenderer final : public IMFVideoRenderer_ {
+public:
+    VideoRenderer *r;
+    explicit EvrVideoRenderer(VideoRenderer *v) : r(v) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI InitializeRenderer(tt::IUnknown *mixer, tt::IUnknown *presenter) override;
+};
+class EvrEventSink final : public IMediaEventSink_ {
+public:
+    VideoRenderer *r;
+    explicit EvrEventSink(VideoRenderer *v) : r(v) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI Notify(LONG code, LONG_PTR p1, LONG_PTR p2) override;
+};
 
 class VideoRenderer final : public Renderer {
 public:
@@ -388,6 +415,8 @@ public:
     EvrService evs_{ this };
     EvrDisplay evd_{ this };
     EvrConfig evc_{ this };
+    EvrVideoRenderer evr_{ this };
+    EvrEventSink eve_{ this };
     pthread_mutex_t frame_lock_ = PTHREAD_MUTEX_INITIALIZER;   /* frame and geometry (not the filter lock: painting) */
     std::vector<uint8_t> frame_;  /* the frame shown, top-down 32 bpp */
     REFERENCE_TIME frame_start_ = 0, frame_end_ = 0;
@@ -460,6 +489,8 @@ public:
         else if (iid == IID_IVMRSurfaceAllocatorNotify9 && kind_ == KIND_VMR9 && mode_ == VMRMode_Renderless) p = static_cast<IVMRSurfaceAllocatorNotify9_ *>(&an_);
         else if (iid == IID_IMFGetService && kind_ == KIND_EVR) p = static_cast<IMFGetService_ *>(&evs_);
         else if (iid == IID_IEVRFilterConfig && kind_ == KIND_EVR) p = static_cast<IEVRFilterConfig_ *>(&evc_);
+        else if (iid == IID_IMFVideoRenderer && kind_ == KIND_EVR) p = static_cast<IMFVideoRenderer_ *>(&evr_);
+        else if (iid == IID_IMediaEventSink && kind_ == KIND_EVR) p = static_cast<IMediaEventSink_ *>(&eve_);
         if (!p) return Renderer::query_extra(iid, out);
         AddRef();
         *out = p;
@@ -470,9 +501,14 @@ public:
     HRESULT accept(const AM_MEDIA_TYPE *mt) override
     {
         if (!(mt->majortype == MEDIATYPE_Video)) return S_FALSE;
-        if (!(mt->subtype == MEDIASUBTYPE_RGB32) && !(mt->subtype == MEDIASUBTYPE_ARGB32)) return S_FALSE;
+        if (!(mt->formattype == FORMAT_VideoInfo) && !(kind_ != KIND_VR && mt->formattype == FORMAT_VideoInfo2)) return S_FALSE;
+        bool ok_sub = (mt->subtype == MEDIASUBTYPE_RGB32) || (mt->subtype == MEDIASUBTYPE_ARGB32) ||
+                      (mt->subtype == MEDIASUBTYPE_RGB24) || (mt->subtype == MEDIASUBTYPE_RGB565) ||
+                      (mt->subtype == MEDIASUBTYPE_RGB555) || (mt->subtype == MEDIASUBTYPE_RGB8);
+        if (!ok_sub) return S_FALSE;
         const BITMAPINFOHEADER_ *b = mt_bih(mt);
-        if (!b || b->biBitCount != 32 || b->biWidth <= 0 || !b->biHeight) return S_FALSE;
+        if (!b || b->biWidth <= 0 || !b->biHeight) return S_FALSE;
+        if (b->biBitCount != 32 && b->biBitCount != 24 && b->biBitCount != 16 && b->biBitCount != 8) return S_FALSE;
         return S_OK;
     }
     HRESULT connected(const AM_MEDIA_TYPE *mt) override
@@ -526,15 +562,51 @@ public:
         BYTE *p = nullptr;
         if (s->GetPointer(&p) < 0 || !p) return;
         const BITMAPINFOHEADER_ *b = mt_bih(&in_->mt_);
-        if (!b) return;
-        LONG stride = b->biWidth * 4, rows = b->biHeight < 0 ? -b->biHeight : b->biHeight;
-        if (s->GetActualDataLength() < stride * rows) return;
+        if (!b || b->biWidth <= 0 || !b->biHeight) return;
+        LONG rows = b->biHeight < 0 ? -b->biHeight : b->biHeight;
+        DWORD bpp = b->biBitCount == 8 ? 1 : b->biBitCount == 16 ? 2 : b->biBitCount == 24 ? 3 : b->biBitCount == 32 ? 4 : 0;
+        if (!bpp) return;
+        uint64_t stride64 = ((uint64_t)(uint32_t)b->biWidth * bpp + 3u) & ~3ull;
+        uint64_t total64 = stride64 * (uint64_t)(uint32_t)rows;
+        LONG actual = s->GetActualDataLength();
+        if (actual < 0 || (uint64_t)actual < total64) return;
+        size_t stride = (size_t)stride64;
         tt::ScopedLock l(frame_lock_);
-        if (rows < h_) return;
-        next_.resize((size_t)w_ * h_ * 4);
+        if (rows < h_ || w_ <= 0 || h_ <= 0 || w_ > b->biWidth) return;
+        next_.resize((size_t)w_ * (size_t)h_ * 4);
         for (LONG y = 0; y < h_; y++) {
-            const BYTE *row = b->biHeight > 0 ? p + (size_t)stride * (rows - 1 - y) : p + (size_t)stride * y;
-            memcpy(next_.data() + (size_t)y * w_ * 4, row, (size_t)w_ * 4);
+            const BYTE *row = b->biHeight > 0 ? p + stride * (size_t)(rows - 1 - y) : p + stride * (size_t)y;
+            BYTE *dst = next_.data() + (size_t)y * (size_t)w_ * 4;
+            if (bpp == 4) {
+                memcpy(dst, row, (size_t)w_ * 4);
+            } else if (bpp == 3) {
+                for (LONG x = 0; x < w_; x++) {
+                    dst[x * 4 + 0] = row[x * 3 + 0];
+                    dst[x * 4 + 1] = row[x * 3 + 1];
+                    dst[x * 4 + 2] = row[x * 3 + 2];
+                    dst[x * 4 + 3] = 0xff;
+                }
+            } else if (bpp == 2) {
+                bool is565 = (in_->mt_.subtype == MEDIASUBTYPE_RGB565);
+                for (LONG x = 0; x < w_; x++) {
+                    uint16_t v = (uint16_t)(row[x * 2] | (row[x * 2 + 1] << 8));
+                    if (is565) {
+                        dst[x * 4 + 0] = (BYTE)((v & 0x1f) << 3);
+                        dst[x * 4 + 1] = (BYTE)(((v >> 5) & 0x3f) << 2);
+                        dst[x * 4 + 2] = (BYTE)(((v >> 11) & 0x1f) << 3);
+                    } else {
+                        dst[x * 4 + 0] = (BYTE)((v & 0x1f) << 3);
+                        dst[x * 4 + 1] = (BYTE)(((v >> 5) & 0x1f) << 3);
+                        dst[x * 4 + 2] = (BYTE)(((v >> 10) & 0x1f) << 3);
+                    }
+                    dst[x * 4 + 3] = 0xff;
+                }
+            } else {
+                for (LONG x = 0; x < w_; x++) {
+                    BYTE v = row[x];
+                    dst[x * 4 + 0] = v; dst[x * 4 + 1] = v; dst[x * 4 + 2] = v; dst[x * 4 + 3] = 0xff;
+                }
+            }
         }
         next_start_ = next_end_ = 0;
         s->GetTime(&next_start_, &next_end_);
@@ -1434,6 +1506,16 @@ HRESULT EvrConfig::SetNumberOfStreams(DWORD n)
 }
 HRESULT EvrConfig::GetNumberOfStreams(DWORD *n) { if (!n) return E_POINTER; tt::ScopedLock l(r->lock_); *n = r->streams_ ? r->streams_ : 1; return S_OK; }
 
+HRESULT EvrVideoRenderer::QueryInterface(const GUID &iid, void **out) { return r->QueryInterface(iid, out); }
+ULONG EvrVideoRenderer::AddRef() { return r->AddRef(); }
+ULONG EvrVideoRenderer::Release() { return r->Release(); }
+HRESULT EvrVideoRenderer::InitializeRenderer(tt::IUnknown *, tt::IUnknown *) { return S_OK; }
+
+HRESULT EvrEventSink::QueryInterface(const GUID &iid, void **out) { return r->QueryInterface(iid, out); }
+ULONG EvrEventSink::AddRef() { return r->AddRef(); }
+ULONG EvrEventSink::Release() { return r->Release(); }
+HRESULT EvrEventSink::Notify(LONG code, LONG_PTR p1, LONG_PTR p2) { r->notify(code, p1, p2); return S_OK; }
+
 /* ================================================================== audio renderers */
 
 class AudioRenderer;
@@ -1444,7 +1526,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    DS_DISPATCH_STUBS
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override { if (!ti || !tt_mem_writable(ti, sizeof(*ti))) return E_POINTER; *ti = nullptr; if (i != 0) return (HRESULT)0x8002000Bu; return create_dispatch_typeinfo(IID_IBasicAudio, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return E_NOTIMPL; }
     HRESULT WINAPI put_Volume(LONG v) override;
     HRESULT WINAPI get_Volume(LONG *v) override;
     HRESULT WINAPI put_Balance(LONG v) override;
@@ -1489,6 +1574,7 @@ public:
     HRESULT query_extra(const GUID &iid, void **out) override
     {
         if (iid == IID_IBasicAudio) { AddRef(); *out = static_cast<IBasicAudio_ *>(&ba_); return S_OK; }
+        if (iid == IID_IAMFilterMiscFlags) { *out = nullptr; return E_NOINTERFACE; }
         return Renderer::query_extra(iid, out);
     }
     HRESULT accept(const AM_MEDIA_TYPE *mt) override

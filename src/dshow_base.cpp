@@ -7,6 +7,7 @@
  * AdviseTime/AdvisePeriodic served by a timer thread).
  */
 #include "dshow.h"
+#include "oaidl.h"
 #include <sched.h>
 #include <time.h>
 #include <deque>
@@ -490,6 +491,67 @@ ULONG Sample::Release()
 } // namespace
 
 HRESULT create_mem_allocator(IMemAllocator_ **out) { *out = new Allocator(); return S_OK; }
+
+namespace {
+class DsDispatchTypeInfo final : public tt::Com<DsDispatchTypeInfo, ITypeInfo> {
+    GUID iid_;
+public:
+    explicit DsDispatchTypeInfo(const GUID &iid) : iid_(iid) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        static constexpr GUID kIID_ITypeInfo = { 0x00020401, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+        if (*piid == IID_IUnknown || *piid == kIID_ITypeInfo) {
+            AddRef();
+            *out = static_cast<ITypeInfo *>(this);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeAttr(TYPEATTR **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
+        *pp = nullptr;
+        auto *ta = (TYPEATTR *)tt_heap_alloc(sizeof(TYPEATTR), true);
+        if (!ta) return E_OUTOFMEMORY;
+        ta->guid = iid_;
+        ta->typekind = 4; /* TKIND_DISPATCH */
+        ta->memidConstructor = -1;
+        ta->memidDestructor = -1;
+        ta->cbAlignment = 4;
+        *pp = ta;
+        return S_OK;
+    }
+    HRESULT WINAPI GetTypeComp(ITypeComp **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetFuncDesc(UINT, FUNCDESC **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetVarDesc(UINT, VARDESC **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetNames(MEMBERID, BSTR *, UINT, UINT *pc) override { if (pc && tt_mem_writable(pc, sizeof(*pc))) *pc = 0; return E_NOTIMPL; }
+    HRESULT WINAPI GetRefTypeOfImplType(UINT, HREFTYPE *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetImplTypeFlags(UINT, INT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetIDsOfNames(WCHAR **, UINT, MEMBERID *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Invoke(void *, MEMBERID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetDocumentation(MEMBERID, BSTR *, BSTR *, DWORD *, BSTR *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetDllEntry(MEMBERID, int, BSTR *, BSTR *, WORD *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetRefTypeInfo(HREFTYPE, ITypeInfo **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI AddressOfMember(MEMBERID, int, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetMops(MEMBERID, BSTR *pb) override { if (pb && tt_mem_writable(pb, sizeof(*pb))) *pb = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetContainingTypeLib(ITypeLib **pp, UINT *) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+    void WINAPI ReleaseTypeAttr(TYPEATTR *ta) override { if (ta) tt_heap_free(ta); }
+    void WINAPI ReleaseFuncDesc(FUNCDESC *) override {}
+    void WINAPI ReleaseVarDesc(VARDESC *) override {}
+};
+} // namespace
+
+HRESULT create_dispatch_typeinfo(const GUID &iid, ITypeInfo **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = new (std::nothrow) DsDispatchTypeInfo(iid);
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
 static HRESULT create_allocator_com(tt::IUnknown *outer, const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
@@ -509,7 +571,8 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumPins }); }
     HRESULT WINAPI Next(ULONG n, IPin_ **out, ULONG *got) override
     {
-        if (!out || (n > 1 && !got)) return E_POINTER;
+        if (!out) return E_POINTER;
+        if (n > 1 && !got) return E_INVALIDARG;
         ULONG i = 0;
         for (; i < n && pos_ < pins_.size(); i++) { out[i] = pins_[pos_++]; out[i]->AddRef(); }
         if (got) *got = i;
@@ -517,7 +580,7 @@ public:
     }
     HRESULT WINAPI Skip(ULONG n) override
     {
-        if (n > pins_.size() - pos_) { pos_ = pins_.size(); return S_FALSE; }
+        if (n > pins_.size() - pos_) return S_FALSE;
         pos_ += n;
         return S_OK;
     }
@@ -544,7 +607,8 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumMediaTypes }); }
     HRESULT WINAPI Next(ULONG n, AM_MEDIA_TYPE **out, ULONG *got) override
     {
-        if (!out || (n > 1 && !got)) return E_POINTER;
+        if (!out) return E_POINTER;
+        if (n > 1 && !got) return E_INVALIDARG;
         ULONG i = 0;
         for (; i < n && pos_ < types_.size(); i++) out[i] = mt_dup(&types_[pos_++]);
         if (got) *got = i;
@@ -563,18 +627,80 @@ public:
 
 /* ================================================================== pins */
 
+HRESULT PinQualityControl::QueryInterface(const GUID &iid, void **out) { return pin_->QueryInterface(iid, out); }
+ULONG PinQualityControl::AddRef() { return pin_->AddRef(); }
+ULONG PinQualityControl::Release() { return pin_->Release(); }
+HRESULT PinQualityControl::SetSink(IQualityControl_ *piqc)
+{
+    if (piqc) {
+        if (!tt_mem_readable(piqc, sizeof(void *))) return E_POINTER;
+        void *vt = nullptr;
+        memcpy(&vt, piqc, sizeof(vt));
+        if (!vt || !tt_mem_readable(vt, sizeof(void *) * 5)) return E_POINTER;
+        piqc->AddRef();
+    }
+    DShowRef old = slot_swap(&pin_->qc_, piqc ? slot_make(piqc) : DShowRef{});
+    old.reset();
+    return S_OK;
+}
+HRESULT PinQualityControl::Notify(IBaseFilter_ *, Quality_ q)
+{
+    if (auto *sink = static_cast<IQualityControl_ *>(slot_addref(&pin_->qc_))) {
+        HRESULT hr = sink->Notify(pin_->filter_, q);
+        sink->Release();
+        return hr;
+    }
+    if (pin_->dir_ == PINDIR_OUTPUT) {
+        BasePin *in_pin = nullptr;
+        for (size_t i = 0; ; i++) {
+            BasePin *p = pin_->filter_->pin(i);
+            if (!p) break;
+            if (p->dir_ == PINDIR_INPUT) { in_pin = p; break; }
+        }
+        if (in_pin) {
+            if (auto *sink = static_cast<IQualityControl_ *>(slot_addref(&in_pin->qc_))) {
+                HRESULT hr = sink->Notify(pin_->filter_, q);
+                sink->Release();
+                return hr;
+            }
+            IPin_ *peer = nullptr;
+            if (in_pin->ConnectedTo(&peer) >= 0 && peer) {
+                IQualityControl_ *up = nullptr;
+                HRESULT hr = peer->QueryInterface(IID_IQualityControl, (void **)&up);
+                peer->Release();
+                if (hr >= 0 && up) {
+                    hr = up->Notify(pin_->filter_, q);
+                    up->Release();
+                    return hr;
+                }
+            }
+        }
+        return VFW_E_NOT_FOUND;
+    }
+    return S_OK;
+}
+
 BasePin::BasePin(BaseFilter *f, PIN_DIRECTION d, const WCHAR *name, const WCHAR *id) : filter_(f), dir_(d)
 {
     wcopy(name_, 128, name);
     wcopy(id_, 128, id ? id : name);
 }
-BasePin::~BasePin() { auto old = slot_take(&peer_); peer_ = nullptr; old.reset(); mt_free(&mt_); }
+BasePin::~BasePin()
+{
+    auto old = slot_take(&peer_);
+    auto old_qc = slot_take(&qc_);
+    peer_ = nullptr;
+    old.reset();
+    old_qc.reset();
+    mt_free(&mt_);
+}
 HRESULT BasePin::QueryInterface(const GUID &iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
     if (*piid == IID_IUnknown || *piid == IID_IPin) { AddRef(); *out = static_cast<IPin_ *>(this); return S_OK; }
+    if (*piid == IID_IQualityControl) { AddRef(); *out = static_cast<IQualityControl_ *>(&qc_); return S_OK; }
     return query_extra(*piid, out);
 }
 ULONG BasePin::AddRef() { return filter_->AddRef(); }
@@ -1072,6 +1198,76 @@ IMediaSeeking_ *PassThruSeeking::up()
     return s;
 }
 
+HRESULT PassThruPosition::get_Duration(REFTIME *t)
+{
+    if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER;
+    LONGLONG d = 0;
+    HRESULT hr = seeking_->GetDuration(&d);
+    if (hr < 0) return hr;
+    *t = (double)d / 1e7;
+    return S_OK;
+}
+HRESULT PassThruPosition::put_CurrentPosition(REFTIME t)
+{
+    LONGLONG p = (LONGLONG)(t * 1e7);
+    return seeking_->SetPositions(&p, AM_SEEKING_AbsolutePositioning, nullptr, AM_SEEKING_NoPositioning);
+}
+HRESULT PassThruPosition::get_CurrentPosition(REFTIME *t)
+{
+    if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER;
+    LONGLONG c = 0;
+    HRESULT hr = seeking_->GetCurrentPosition(&c);
+    if (hr < 0) return hr;
+    *t = (double)c / 1e7;
+    return S_OK;
+}
+HRESULT PassThruPosition::get_StopTime(REFTIME *t)
+{
+    if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER;
+    LONGLONG s = 0;
+    HRESULT hr = seeking_->GetStopPosition(&s);
+    if (hr < 0) return hr;
+    *t = (double)s / 1e7;
+    return S_OK;
+}
+HRESULT PassThruPosition::put_StopTime(REFTIME t)
+{
+    LONGLONG s = (LONGLONG)(t * 1e7);
+    return seeking_->SetPositions(nullptr, AM_SEEKING_NoPositioning, &s, AM_SEEKING_AbsolutePositioning);
+}
+HRESULT PassThruPosition::get_PrerollTime(REFTIME *t)
+{
+    if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER;
+    LONGLONG p = 0;
+    HRESULT hr = seeking_->GetPreroll(&p);
+    if (hr < 0) return hr;
+    *t = (double)p / 1e7;
+    return S_OK;
+}
+HRESULT PassThruPosition::put_PrerollTime(REFTIME) { return E_NOTIMPL; }
+HRESULT PassThruPosition::put_Rate(double r) { return seeking_->SetRate(r); }
+HRESULT PassThruPosition::get_Rate(double *r) { return seeking_->GetRate(r); }
+HRESULT PassThruPosition::CanSeekForward(LONG *v)
+{
+    if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+    DWORD c = AM_SEEKING_CanSeekForwards;
+    *v = seeking_->CheckCapabilities(&c) == S_OK ? -1 : 0;
+    return S_OK;
+}
+HRESULT PassThruPosition::CanSeekBackward(LONG *v)
+{
+    if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+    DWORD c = AM_SEEKING_CanSeekBackwards;
+    *v = seeking_->CheckCapabilities(&c) == S_OK ? -1 : 0;
+    return S_OK;
+}
+
+HRESULT RendererQualityControl::QueryInterface(const GUID &iid, void **out) { return r_->QueryInterface(iid, out); }
+ULONG RendererQualityControl::AddRef() { return r_->AddRef(); }
+ULONG RendererQualityControl::Release() { return r_->Release(); }
+HRESULT RendererQualityControl::Notify(IBaseFilter_ *pSelf, Quality_ q) { return r_->in_->qc_.Notify(pSelf, q); }
+HRESULT RendererQualityControl::SetSink(IQualityControl_ *piqc) { return r_->in_->qc_.SetSink(piqc); }
+
 /* ================================================================== renderer base */
 
 RendererPin::RendererPin(Renderer *r, const WCHAR *name, const WCHAR *id) : InputPin(r, name, id), r_(r) {}
@@ -1081,7 +1277,7 @@ HRESULT RendererPin::on_connect(IPin_ *) { return r_->connected(&mt_); }
 void RendererPin::on_disconnect() { r_->disconnected(); }
 
 Renderer::Renderer(const GUID &clsid, const WCHAR *pin_name, const WCHAR *pin_id)
-    : BaseFilter(clsid), in_(new RendererPin(this, pin_name, pin_id)), seeking_(this, in_)
+    : BaseFilter(clsid), in_(new RendererPin(this, pin_name, pin_id)), seeking_(this, in_), position_(this, &seeking_)
 {
     pins_.push_back(in_);
 }
@@ -1089,6 +1285,8 @@ Renderer::~Renderer() {}
 HRESULT Renderer::query_extra(const GUID &iid, void **out)
 {
     if (iid == IID_IMediaSeeking) { AddRef(); *out = &seeking_; return S_OK; }
+    if (iid == IID_IMediaPosition) { AddRef(); *out = &position_; return S_OK; }
+    if (iid == IID_IQualityControl) { AddRef(); *out = &qc_; return S_OK; }
     if (iid == IID_IAMFilterMiscFlags) { AddRef(); *out = &misc_; return S_OK; }
     *out = nullptr;
     return E_NOINTERFACE;

@@ -63,6 +63,7 @@ enum PIN_DIRECTION { PINDIR_INPUT = 0, PINDIR_OUTPUT = 1 };
 DS_FOURCC(MEDIATYPE_Video, 0x73646976);
 DS_FOURCC(MEDIATYPE_Audio, 0x73647561);
 TT_GUID(MEDIATYPE_Stream, 0xe436eb83, 0x524f, 0x11ce, 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
+TT_GUID(MEDIASUBTYPE_RGB8, 0xe436eb7a, 0x524f, 0x11ce, 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
 TT_GUID(MEDIASUBTYPE_RGB565, 0xe436eb7b, 0x524f, 0x11ce, 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
 TT_GUID(MEDIASUBTYPE_RGB555, 0xe436eb7c, 0x524f, 0x11ce, 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
 TT_GUID(MEDIASUBTYPE_RGB24, 0xe436eb7d, 0x524f, 0x11ce, 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
@@ -79,9 +80,12 @@ DS_FOURCC(MEDIASUBTYPE_IYUV, 0x56555949);
 DS_FOURCC(MEDIASUBTYPE_I420, 0x30323449);
 DS_FOURCC(MEDIASUBTYPE_PCM, 0x00000001);
 DS_FOURCC(MEDIASUBTYPE_IEEE_FLOAT, 0x00000003);
+DS_FOURCC(MEDIASUBTYPE_MPEG1AudioPayload, 0x00000050);
 TT_GUID(FORMAT_VideoInfo, 0x05589f80, 0xc356, 0x11ce, 0xbf, 0x01, 0x00, 0xaa, 0x00, 0x55, 0x59, 0x5a);
+TT_GUID(FORMAT_MPEGVideo, 0x05589f82, 0xc356, 0x11ce, 0xbf, 0x01, 0x00, 0xaa, 0x00, 0x55, 0x59, 0x5a);
 TT_GUID(FORMAT_VideoInfo2, 0xf72a76a0, 0xeb0a, 0x11d0, 0xac, 0xe4, 0x00, 0x00, 0xc0, 0xcc, 0x16, 0xba);
 TT_GUID(TIME_FORMAT_MEDIA_TIME, 0x7b785574, 0x8c82, 0x11cf, 0xbc, 0x0c, 0x00, 0xaa, 0x00, 0xac, 0x74, 0xf6);
+TT_GUID(TIME_FORMAT_BYTE, 0x7b785571, 0x8c82, 0x11cf, 0xbc, 0x0c, 0x00, 0xaa, 0x00, 0xac, 0x74, 0xf6);
 TT_GUID(TIME_FORMAT_FRAME, 0x7b785570, 0x8c82, 0x11cf, 0xbc, 0x0c, 0x00, 0xaa, 0x00, 0xac, 0x74, 0xf6);
 
 TT_GUID(IID_IPersist, 0x0000010c, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
@@ -312,6 +316,17 @@ struct IFileSourceFilter_ : tt::IUnknown {
 };
 struct IMediaEventSink_ : tt::IUnknown {
     virtual HRESULT WINAPI Notify(LONG code, LONG_PTR p1, LONG_PTR p2) = 0;
+};
+struct Quality_ {
+    int Type;
+    LONG Proportion;
+    REFERENCE_TIME Late;
+    REFERENCE_TIME TimeStamp;
+};
+static_assert(sizeof(Quality_) == 24, "Quality_ ABI layout");
+struct IQualityControl_ : tt::IUnknown {
+    virtual HRESULT WINAPI Notify(IBaseFilter_ *pSelf, Quality_ q) = 0;
+    virtual HRESULT WINAPI SetSink(IQualityControl_ *piqc) = 0;
 };
 struct IAMFilterMiscFlags_ : tt::IUnknown {
     virtual ULONG WINAPI GetMiscFlags() = 0;
@@ -563,11 +578,23 @@ bool weq(const WCHAR *a, const WCHAR *b);
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return E_NOTIMPL; } \
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return E_NOTIMPL; }
 
-/* ---- the memory allocator (CLSID_MemoryAllocator) ---- */
+/* ---- the memory allocator (CLSID_MemoryAllocator) & IDispatch typeinfo ---- */
 HRESULT create_mem_allocator(IMemAllocator_ **out);
+HRESULT create_dispatch_typeinfo(const GUID &iid, ITypeInfo **out);
 
 /* ---- filters and pins ---- */
 class BaseFilter;
+class BasePin;
+class PinQualityControl final : public IQualityControl_ {
+public:
+    BasePin *pin_;
+    explicit PinQualityControl(BasePin *p) : pin_(p) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI Notify(IBaseFilter_ *pSelf, Quality_ q) override;
+    HRESULT WINAPI SetSink(IQualityControl_ *piqc) override;
+};
 class BasePin : public IPin_ {
 public:
     BaseFilter *filter_;
@@ -576,6 +603,7 @@ public:
     WCHAR id_[128];
     IPin_ *peer_ = nullptr;
     AM_MEDIA_TYPE mt_ = {};
+    PinQualityControl qc_{ this };
     BasePin(BaseFilter *f, PIN_DIRECTION d, const WCHAR *name, const WCHAR *id = nullptr);
     virtual ~BasePin();
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
@@ -765,6 +793,29 @@ public:
 #undef DS_FWD
 };
 
+class PassThruPosition final : public IMediaPosition_ {
+public:
+    tt::IUnknown *outer_;
+    PassThruSeeking *seeking_;
+    PassThruPosition(tt::IUnknown *outer, PassThruSeeking *s) : outer_(outer), seeking_(s) {}
+    DS_DELEGATE_UNKNOWN(outer_)
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override { if (!ti || !tt_mem_writable(ti, sizeof(*ti))) return E_POINTER; *ti = nullptr; if (i != 0) return (HRESULT)0x8002000Bu /* DISP_E_BADINDEX */; return create_dispatch_typeinfo(IID_IMediaPosition, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI get_Duration(REFTIME *t) override;
+    HRESULT WINAPI put_CurrentPosition(REFTIME t) override;
+    HRESULT WINAPI get_CurrentPosition(REFTIME *t) override;
+    HRESULT WINAPI get_StopTime(REFTIME *t) override;
+    HRESULT WINAPI put_StopTime(REFTIME t) override;
+    HRESULT WINAPI get_PrerollTime(REFTIME *t) override;
+    HRESULT WINAPI put_PrerollTime(REFTIME t) override;
+    HRESULT WINAPI put_Rate(double r) override;
+    HRESULT WINAPI get_Rate(double *r) override;
+    HRESULT WINAPI CanSeekForward(LONG *v) override;
+    HRESULT WINAPI CanSeekBackward(LONG *v) override;
+};
+
 /* the renderer base (CBaseRenderer): one input pin, samples presented at their time on the
  * reference clock, the first sample of a pause held (preroll), EC_COMPLETE after the end of stream */
 class Renderer;
@@ -784,10 +835,22 @@ public:
     DS_DELEGATE_UNKNOWN(outer_)
     ULONG WINAPI GetMiscFlags() override { return 1; /* AM_FILTER_MISC_FLAGS_IS_RENDERER */ }
 };
+class RendererQualityControl final : public IQualityControl_ {
+public:
+    Renderer *r_;
+    explicit RendererQualityControl(Renderer *r) : r_(r) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI Notify(IBaseFilter_ *pSelf, Quality_ q) override;
+    HRESULT WINAPI SetSink(IQualityControl_ *piqc) override;
+};
 class Renderer : public BaseFilter {
 public:
     RendererPin *in_;
     PassThruSeeking seeking_;
+    PassThruPosition position_;
+    RendererQualityControl qc_{ this };
     MiscFlags misc_{ this };
     bool flushing_ = false, eos_ = false, ready_ = false, complete_sent_ = false;
     bool rendering_ = false;     /* a Receive is between its wait and its render */
