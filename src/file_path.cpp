@@ -570,17 +570,56 @@ static WINAPI DWORD tt_GetFullPathNameW(LPCWSTR in, DWORD n, LPWSTR buf, LPWSTR 
     if (tt_debug > 1 && r && r < n) { char *a = tt_w2u(in, -1), *b = tt_w2u(buf, -1); TT_TRACE("GetFullPathNameW(%s, %u) -> %s\n", a, n, b); free(a); free(b); }
     return r;
 }
+static bool long_short_exists_u8(const char *p)
+{
+    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    if (!*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
+    if (path_has_wildcards(p)) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return false; }
+    const char *q = p;
+    if ((q[0] == '\\' || q[0] == '/') && (q[1] == '\\' || q[1] == '/') &&
+        (q[2] == '?' || q[2] == '.') && (q[3] == '\\' || q[3] == '/')) q += 4;
+    if (((q[0] >= 'A' && q[0] <= 'Z') || (q[0] >= 'a' && q[0] <= 'z')) && q[1] == ':') q += 2;
+    for (const unsigned char *c = (const unsigned char *)q; *c; c++) {
+        if (*c < 0x20 || *c == '<' || *c == '>' || *c == '"' || *c == '|' || *c == ':') {
+            tt_set_last_error(123 /* ERROR_INVALID_NAME */);
+            return false;
+        }
+    }
+    char *u = tt_win_to_unix(p);
+    struct stat st;
+    if (!u || lstat(u, &st)) {
+        tt_set_last_error(u ? tt_path_error(u, errno) : ERROR_FILE_NOT_FOUND);
+        free(u);
+        return false;
+    }
+    free(u);
+    return true;
+}
 static WINAPI DWORD tt_GetLongPathNameW(LPCWSTR s, LPWSTR d, DWORD n)
 {
-    if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    DWORD l = (DWORD)tt_wcslen(s);
-    if (l >= n) return l + 1;
-    if (!d) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    size_t l = 0;
+    if (!s || !tt_safe_cwcsnlen(s, 32768, &l)) { tt_set_last_error(!s ? ERROR_INVALID_PARAMETER : ERROR_NOACCESS); return 0; }
+    char *u8 = tt_w2u(s, (int)l);
+    bool ok = long_short_exists_u8(u8);
+    free(u8);
+    if (!ok) return 0;
+    if (l >= n || !d) return (DWORD)(l + 1);
+    if (!tt_mem_writable(d, (l + 1) * 2)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     memmove(d, s, (l + 1) * 2);
-    return l;
+    return (DWORD)l;
 }
 static WINAPI DWORD tt_GetShortPathNameW(LPCWSTR s, LPWSTR d, DWORD n) { return tt_GetLongPathNameW(s, d, n); }
-static WINAPI DWORD tt_GetLongPathNameA(LPCSTR s, LPSTR d, DWORD n) { return copy_out_u8(s, d, n); }   /* already in the caller's code page */
+static WINAPI DWORD tt_GetLongPathNameA(LPCSTR s, LPSTR d, DWORD n)
+{
+    size_t l = 0;
+    if (!s || !tt_safe_cstrnlen(s, 32768, &l)) { tt_set_last_error(!s ? ERROR_INVALID_PARAMETER : ERROR_NOACCESS); return 0; }
+    tt::AU u8(s, tt_file_cp());
+    if (!long_short_exists_u8(u8)) return 0;
+    if (l >= n || !d) return (DWORD)(l + 1);
+    if (!tt_mem_writable(d, l + 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    memmove(d, s, l + 1);
+    return (DWORD)l;
+}
 /* drives: C: (drive_c), Z: (the host's /) and every prefix dosdevices/<letter>: link that leads to a directory */
 bool tt_file::drive_present(int i)
 {

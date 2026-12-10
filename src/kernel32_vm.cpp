@@ -1676,8 +1676,11 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
      * program that is not large-address-aware). Windows: STATUS_INVALID_PARAMETER_2/_4. */
     if (addr && beyond_limit(addr, size)) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
     /* exactly one access value and allowed modifiers (bug: any value was taken, 0x12345678 too; NtAllocateVirtualMemory
-     * checked, VirtualAlloc did not) */
-    if ((type & (MEM_COMMIT | MEM_RESERVE)) && !tt_valid_alloc_prot(prot)) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
+     * checked, VirtualAlloc did not). Committing an existing mapped view validates against protect prots below. */
+    if ((type & (MEM_COMMIT | MEM_RESERVE)) &&
+        ((addr && !(type & MEM_RESERVE)) ? !tt_valid_protect_prot(prot) : !tt_valid_alloc_prot(prot))) {
+        *err = (ERROR_INVALID_PARAMETER); return NULL;
+    }
     /* PAGE_GUARD goes with an access: not with PAGE_NOACCESS (Windows: ERROR_INVALID_PARAMETER) */
     if ((type & MEM_COMMIT) && (prot & 0x100) && (prot & 0xFF) == 0x01) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
     /* MEM_WRITE_WATCH (src/writewatch.cpp) only with a new reservation */
@@ -1722,6 +1725,13 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
         if (n->r.flags & (4 | 16)) { mem_lock_leave(); *err = 487 /* ERROR_INVALID_ADDRESS */; return NULL; }
         /* AWE MEM_PHYSICAL reservations cannot be committed with VirtualAlloc (use MapUserPhysicalPages) */
         if (n->r.flags & 2) { mem_lock_leave(); *err = ERROR_INVALID_PARAMETER; return NULL; }
+        /* File-backed MEM_MAPPED (flags & 32) and MEM_IMAGE views cannot be committed with VirtualAlloc */
+        if (!(type & MEM_RESET) && (n->r.type == 0x1000000 /* MEM_IMAGE */ || (n->r.type == 0x40000 /* MEM_MAPPED */ && (n->r.flags & 32)))) {
+            mem_lock_leave(); *err = ERROR_ACCESS_DENIED; return NULL;
+        }
+        if (n->r.type != 0x40000 /* MEM_MAPPED */ && (type & MEM_COMMIT) && !tt_valid_alloc_prot(prot)) {
+            mem_lock_leave(); *err = ERROR_INVALID_PARAMETER; return NULL;
+        }
         /* SEC_NO_CHANGE (flags & 1): block protection changes via VirtualAlloc(MEM_COMMIT) on both
          * MEM_MAPPED and SEC_IMAGE views (allowing only committing reserved MEM_MAPPED pages with
          * the view's own alloc_prot). */

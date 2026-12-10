@@ -1454,7 +1454,6 @@ static void parse_existing_rsrc(ResUpdateCtx &ctx, const PeLayoutInfo &L)
 static bool build_rsrc_section(const ResUpdateCtx &ctx, uint64_t base_rva, std::vector<uint8_t> &out)
 {
     out.clear();
-    if (ctx.tree.empty()) return true;
     if (ctx.tree.size() >= 65536u) return false;
 
     uint64_t dir_bytes = 16u + (uint64_t)ctx.tree.size() * 8u;
@@ -1508,6 +1507,7 @@ static bool build_rsrc_section(const ResUpdateCtx &ctx, uint64_t base_rva, std::
     size_t cur_pay = (size_t)payload_off;
 
     auto emit_dir_hdr = [&](size_t at, uint16_t n_named, uint16_t n_id) {
+        wr16(&out[at + 8], 4);   /* MajorVersion = 4 */
         wr16(&out[at + 12], n_named);
         wr16(&out[at + 14], n_id);
     };
@@ -1793,10 +1793,7 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
         if (rptr + rsz > max_other_raw_end) max_other_raw_end = rptr + rsz;
     }
 
-    if (ctx->tree.empty()) {
-        wr32(&pe[(size_t)L.dd_off + 2u * 8u], 0);
-        wr32(&pe[(size_t)L.dd_off + 2u * 8u + 4u], 0);
-    } else {
+    {
         /* Only overwrite last .rsrc in place if it sits at the very end of the file (no trailing overlay or later section). */
         bool reuse_last_in_place = last_is_rsrc &&
                                    last_rsrc_raw >= max_other_raw_end &&

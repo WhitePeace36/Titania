@@ -113,6 +113,7 @@ struct xheap {
     lfh_slab *dead_lfh_slabs;          /* unlinked empty LFH slabs queued under h->lock, VirtualFree'd after unlock */
     lfh_state *lfh;                    /* non-NULL on the process heap: Windows LFH segregated small-size-class slabs */
     size_t keep;
+    size_t next_grow;
     DWORD flags;
     bool fixed;
     bool is_process;
@@ -128,7 +129,6 @@ static const size_t XHDR = 4 * XW;                         /* [size, heap, n, ma
 static const size_t XMIN = (6 * XW + 15) & ~(size_t)15;    /* a free chunk: + the back link (in the block) and the size at its end */
 static const size_t XSEG = 32, XFENCE = 16, XSEG_MIN = 1u << 20, XHEAP_HDR = (sizeof(xheap) + XW + 15) & ~(size_t)15;
 static const size_t XFIXED_MAX = sizeof(void *) == 8 ? 0xFE000 : 0x7F000;   /* a fixed-size heap's blocks: "slightly less" than 1 MiB / 512 KiB */
-static const size_t XWIN_HDR = 0x2C0;   /* what Windows' own heap header takes of a fixed heap's maximum */
 static_assert(sizeof(xseg) + XW <= XSEG && XW <= XFENCE && XHEAP_HDR < 0x1000 && (XHDR & 15) == 0, "segment layout");
 static inline size_t xheap_magic(const void *user) { return heap_magic(user) ^ (size_t)0x58484541ul; }
 static inline size_t xheap_sig(const xheap *h) { return (size_t)0x5054484541504853ull ^ (size_t)(uintptr_t)h; }
@@ -258,11 +258,14 @@ static inline DWORD xh_prot(DWORD flags) { return flags & HEAP_CREATE_ENABLE_EXE
 static xchunk *xh_grow(xheap *h, size_t need)
 {
     if (need > (size_t)-1 / 2 || h->fixed) return NULL;
+    static constexpr size_t XSEG_MAX_GROW = 0xFD0000;   /* Windows max subheap grow size */
     size_t want = need + XSEG + XFENCE, sz = (want + 0xFFFF) & ~(size_t)0xFFFF;
-    if (sz < XSEG_MIN) sz = XSEG_MIN;
+    size_t g = h->next_grow ? h->next_grow : XSEG_MIN;
+    if (sz < g) sz = g;
     DWORD err = 0;
     xseg *s = (xseg *)tt_virtual_alloc(NULL, sz, MEM_RESERVE | MEM_COMMIT, xh_prot(h->flags), &err);
     if (!s) return NULL;
+    if (!h->is_process) h->next_grow = g < XSEG_MAX_GROW / 2 ? g * 2 : XSEG_MAX_GROW;
     s->size = sz;   /* after the first segment, which stays the list's head */
     s->prev = &h->seg0; s->next = h->seg0.next;
     if (s->next) s->next->prev = s;
@@ -919,13 +922,20 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
     size_t first = maximum ? maximum : initial;
     if (first > tt_max_app_address() / 2) { if (!is_process) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     size_t area, sz;
-    if (maximum) {   /* a fixed heap: the maximum to the page, less Windows' header, holds blocks */
-        size_t m = (maximum + 0xFFF) & ~(size_t)0xFFF;
-        area = m > XWIN_HDR + XMIN ? (m - XWIN_HDR) & ~(size_t)15 : XMIN;
-        sz = (XHEAP_HDR + area + XFENCE + 0xFFF) & ~(size_t)0xFFF;
-    } else {         /* a growable one: the initial size besides the header, 1 MiB at least */
+    if (maximum) {   /* a fixed heap: rounded to 0x2000 (x64) / 0x1000 (i386), matching Windows */
+        const size_t fix_align = 0x400 * sizeof(void *);
+        size_t m = (maximum + fix_align - 1) & ~(fix_align - 1);
+        area = m > XHEAP_HDR + XFENCE + XMIN ? (m - XHEAP_HDR - XFENCE) & ~(size_t)15 : XMIN;
+        sz = (XHEAP_HDR + area + XFENCE + fix_align - 1) & ~(fix_align - 1);
+    } else if (is_process) {   /* default process heap: at least 1 MiB */
         sz = (first + XHEAP_HDR + XFENCE + XMIN + 0xFFFF) & ~(size_t)0xFFFF;
         if (sz < XSEG_MIN) sz = XSEG_MIN;
+        area = sz - XHEAP_HDR - XFENCE;
+    } else {         /* private growable heap: 64 KiB granularity over initial commit (Windows RtlCreateHeap) */
+        const size_t ic_align = 0x400 * sizeof(void *);
+        size_t commit_sz = (first + ic_align - 1) & ~(ic_align - 1);
+        sz = (commit_sz + 1 + 0xFFFF) & ~(size_t)0xFFFF;
+        if (sz < 0x10000) sz = 0x10000;
         area = sz - XHEAP_HDR - XFENCE;
     }
     DWORD err = 0;
@@ -937,6 +947,7 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
     h->flags = flags; h->fixed = maximum != 0; h->is_process = is_process;
     h->seg0.size = XHEAP_HDR + area + XFENCE;   /* (a fixed heap's segment may be mapped a little longer) */
     h->keep = sz;   /* the first segment's size: an empty segment up to it may stay as the spare */
+    h->next_grow = XSEG_MIN;
     if (is_process) {
         lfh_state *lfh = (lfh_state *)mmap(NULL, (sizeof(lfh_state) + 4095u) & ~(size_t)4095u,
                                            PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

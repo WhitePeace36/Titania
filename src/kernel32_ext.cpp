@@ -1114,7 +1114,7 @@ static void wide_from_ascii(WCHAR *dst, const char *src, size_t cap) { size_t i 
 
 static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
 {
-    if (pid && pid != (DWORD)getpid() && (flags & (0x1 | 0x8 | 0x10))) { tt_set_last_error(tt_process_scope(pid) ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER); return (HANDLE)(LONG_PTR)-1; }
+    if (pid && pid != (DWORD)getpid() && (flags & (0x1 | 0x8))) { tt_set_last_error(tt_process_scope(pid) ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER); return (HANDLE)(LONG_PTR)-1; }
     snapshot *s = (snapshot *)calloc(1, sizeof *s);
     if (flags & 0x1) {   /* TH32CS_SNAPHEAPLIST: default process heap + private HeapCreate heaps */
         typedef DWORD (WINAPI *gph_t)(DWORD, HANDLE *);
@@ -1163,7 +1163,7 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
             free(w);
         }
     }
-    if (flags & (0x8 | 0x10)) {   /* modules */
+    if (flags & 0x8) {   /* modules (TH32CS_SNAPMODULE; TH32CS_SNAPMODULE32 alone yields none) */
         pthread_mutex_lock(&tt_loader_lock);
         int n = 0; for (tt_module *m = tt_modules; m; m = m->next) n++;
         s->mods = (MODULEENTRY32W_ *)calloc(n ? n : 1, sizeof *s->mods);
@@ -1192,6 +1192,7 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
             e.dwSize = sizeof e; e.th32ThreadID = tt_thread_id(t); e.th32OwnerProcessID = (DWORD)getpid(); e.tpBasePri = 8;
         }
         pthread_mutex_unlock(&tt_threads_lock);
+        std::reverse(s->threads, s->threads + s->nthreads);   /* tt_threads is LIFO; expose in creation order (main thread first) */
         for (auto &x : theirs) {
             THREADENTRY32_ &e = s->threads[s->nthreads++];
             e.dwSize = sizeof e; e.th32ThreadID = x.first; e.th32OwnerProcessID = x.second; e.tpBasePri = 8;

@@ -278,6 +278,7 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
         if (err) { tt_set_last_error(err); return NULL; }
         nm = pn ? pn : name;
     }
+    if (file != INVALID_HANDLE_VALUE) prot |= 0x800000u /* SEC_FILE */;
     /* SEC_RESERVE has no effect on a file's section (its views: all committed). A named section's views come out
      * committed too: its commit state is not shared with the other processes (kernel32_vm.cpp rsec) */
     if (file != INVALID_HANDLE_VALUE || nm) prot &= ~(DWORD)S_RESERVE;
@@ -430,15 +431,26 @@ void *tt_map_view_raw(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec, tt_
         uintptr_t max = tt_max_app_address();
         if (addr && ((uintptr_t)addr > max || n > max - (uintptr_t)addr + 1)) return fail(ERROR_INVALID_PARAMETER);
     }
+    auto file_access_to_wp = [](DWORD a) -> DWORD {
+        bool ex = (a & 0x20u /* FILE_MAP_EXECUTE */) != 0;
+        a &= ~0x20u;
+        if (a == 0x1u /* FILE_MAP_COPY */) return ex ? 0x80u /* PAGE_EXECUTE_WRITECOPY */ : 0x08u /* PAGE_WRITECOPY */;
+        if (a & 0x2u /* FILE_MAP_WRITE */) return ex ? 0x40u /* PAGE_EXECUTE_READWRITE */ : 0x04u /* PAGE_READWRITE */;
+        if (a & 0x4u /* FILE_MAP_READ */)  return ex ? 0x20u /* PAGE_EXECUTE_READ */ : 0x02u /* PAGE_READONLY */;
+        return 0x01u /* PAGE_NOACCESS */;
+    };
+    DWORD wp = file_access_to_wp(access);
     if (!(sec_prot & 0x1000000 /* SEC_IMAGE */)) {
         DWORD sp = sec_prot & 0xFF;
         bool sec_write = sp == 0x04 || sp == 0x40, sec_exec = sp >= 0x20;
-        if (((access & 0x2) && !sec_write) || ((access & 0x20) && (access & 0x7) && !sec_exec)) return fail(ERROR_ACCESS_DENIED);
+        bool need_write = wp == 0x04 || wp == 0x40;
+        bool need_exec = wp == 0x10 || wp == 0x20 || wp == 0x40 || wp == 0x80;
+        if ((need_write && !sec_write) || (need_exec && !sec_exec)) return fail(ERROR_ACCESS_DENIED);
     }
-    int prot = PROT_READ, flags = MAP_SHARED;
-    if (access & 0x2 /* FILE_MAP_WRITE */) prot |= PROT_WRITE;
-    else if (access & 0x1 /* FILE_MAP_COPY */) { flags = MAP_PRIVATE; prot |= PROT_WRITE; }
-    if (access & 0x20 /* FILE_MAP_EXECUTE */) prot |= PROT_EXEC;
+    int flags = (wp == 0x08 || wp == 0x80) ? MAP_PRIVATE : MAP_SHARED;
+    int prot = wp == 0x01 ? PROT_NONE : PROT_READ;
+    if (wp == 0x04 || wp == 0x08 || wp == 0x40 || wp == 0x80) prot |= PROT_WRITE;
+    if (wp == 0x10 || wp == 0x20 || wp == 0x40 || wp == 0x80) prot |= PROT_EXEC;
     if (sec_prot & 0x1000000 /* SEC_IMAGE */) {
         if ((off & 0xFFFF) || off >= sec_size || (n && (uint64_t)n > limit - off))
             return fail((off & 0xFFFF) ? 1132 : ERROR_INVALID_PARAMETER);
@@ -486,10 +498,8 @@ void *tt_map_view_raw(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec, tt_
     bool reserve = rsec != nullptr;
     void *p = mmap(space, n, reserve ? PROT_NONE : prot, flags | MAP_FIXED, fd, (off_t)off);
     if (p == MAP_FAILED) { int e = errno; tt_vm_unmap(space, n); return fail(tt_errno_to_win(e)); }
-    DWORD wp = flags == MAP_PRIVATE ? 0x08 : (prot & PROT_WRITE) ? 0x04 : 0x02;
-    if (prot & PROT_EXEC) wp = wp == 0x08 ? 0x80 : wp == 0x04 ? 0x40 : 0x20;
     if (reserve) tt_memory_register_reserved(p, (n + 0xFFF) & ~0xFFFul, wp, rsec, off);
-    else tt_memory_register(p, (n + 0xFFF) & ~0xFFFul, wp, 0x40000 /* MEM_MAPPED */, p);
+    else tt_memory_register_flags(p, (n + 0xFFF) & ~0xFFFul, wp, 0x40000 /* MEM_MAPPED */, p, (sec_prot & 0x800000u) ? 32 : 0);
     if (sec_prot & 0x400000 /* SEC_NO_CHANGE */) {
         extern void tt_memory_mark_no_change(void *alloc_base);
         tt_memory_mark_no_change(p);

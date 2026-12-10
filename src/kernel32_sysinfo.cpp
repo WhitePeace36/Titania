@@ -155,18 +155,27 @@ static NTSTATUS verify_version(const OSVERSIONINFOEXW_ *v, DWORD types, ULONGLON
     auto cond = [&](int bit) { return (int)(mask >> (3 * bit) & 7); };
     const uint64_t have_major = TT_WIN_MAJOR, have_minor = TT_WIN_MINOR, have_build = TT_WIN_BUILD, have_platform = 2, have_product = 1 /* VER_NT_WORKSTATION */;
     bool ok = true;
-    /* the tuple: bits 1 (MAJOR), 0 (MINOR), 5 (SERVICEPACKMAJOR), 4 (SERVICEPACKMINOR) */
+    /* the tuple: bits 1 (MAJOR), 0 (MINOR), 5 (SERVICEPACKMAJOR), 4 (SERVICEPACKMINOR).
+     * While fields match under VER_EQUAL, advance to the next named field's own condition;
+     * the first non-VER_EQUAL condition becomes sticky for the rest of the tuple. */
     static const int order[4] = { 1, 0, 5, 4 };
-    int tc = 0;
-    uint64_t have = 0, want = 0;
-    for (int k = 0; k < 4; k++) {
+    int op = 0;
+    bool decided = false;
+    for (int k = 0; k < 4 && ok; k++) {
         int bit = order[k];
-        uint64_t hv = k == 0 ? have_major : k == 1 ? have_minor : 0, wv = k == 0 ? v->major : k == 1 ? v->minor : k == 2 ? v->sp_major : v->sp_minor;
-        have = have << 16 | (hv & 0xFFFF); want = want << 16 | (wv & 0xFFFF);
-        if ((types >> bit & 1) && !tc) tc = cond(bit);
-        if (!(types >> bit & 1)) { want = (want & ~0xFFFFull) | (have & 0xFFFF); }   /* unnamed parts compare equal */
+        if (!(types >> bit & 1)) continue;
+        int c = op ? op : cond(bit);
+        if (c < 1 || c > 5) { ok = false; break; }
+        uint64_t hv = k == 0 ? have_major : k == 1 ? have_minor : 0;
+        uint64_t wv = k == 0 ? v->major : k == 1 ? v->minor : k == 2 ? v->sp_major : v->sp_minor;
+        if (c == 1) {
+            if (hv != wv) ok = false;
+        } else {
+            op = c;
+            if (hv != wv) { ok = ver_cmp(hv, wv, op); decided = true; break; }
+        }
     }
-    if (types & (0x1 | 0x2 | 0x10 | 0x20)) ok &= tc ? ver_cmp(have, want, tc) : false;
+    if (ok && !decided && (op == 2 || op == 4)) ok = false;
     if (types & 0x4) ok &= ver_cmp(have_build, v->build, cond(2));
     if (types & 0x8) ok &= ver_cmp(have_platform, v->platform, cond(3));
     if (types & 0x80) ok &= ver_cmp(have_product, v->product, cond(7));
