@@ -233,7 +233,8 @@ struct PersistStream final : TearOff<IPersistStream_> {
 class ShellLink final : public tt::Com<ShellLink, IShellLinkW_> {
 public:
     tt_lnk l;
-    tt_wstr cur_file;
+    tt_wstr cur_file;   /* as the program named it */
+    tt_wstr cur_full;   /* the same file, also after SetCurrentDirectory */
     bool dirty = false;
     LinkA a;
     PersistFile pf;
@@ -298,9 +299,11 @@ public:
         auto p_size = TT_BUILTIN_FN("shell32", ILGetSize, UINT, const void *);
         bool fs = p_path && p_path(pidl, b, 1024, 0);
         UINT sz = p_size ? p_size(pidl) : 0;
+        if (!sz) return E_INVALIDARG;
         tt::ScopedLock g(lock);
         l.env_target.clear();
         l.idlist.clear();
+        tt_lnk_new_target(l);
         l.path = fs ? tt_wstr(b) : tt_wstr();
         if (!fs) l.idlist.assign((const uint8_t *)pidl, (const uint8_t *)pidl + sz);
         dirty = true;
@@ -353,11 +356,11 @@ public:
     HRESULT WINAPI Resolve(HWND, DWORD) override
     {
         tt::ScopedLock g(lock);
-        if (l.path.empty() || exists(l.path) || l.relpath.empty() || cur_file.empty()) return S_OK;
+        if (l.path.empty() || exists(l.path) || l.relpath.empty() || cur_full.empty()) return S_OK;
         /* the target moved together with the link: try the relative path from the link's folder */
-        size_t sl = cur_file.rfind(u'\\');
+        size_t sl = cur_full.rfind(u'\\');
         if (sl == tt_wstr::npos) return S_OK;
-        tt_wstr c = full_path(cur_file.substr(0, sl + 1) + l.relpath);
+        tt_wstr c = full_path(cur_full.substr(0, sl + 1) + l.relpath);
         if (!c.empty() && exists(c)) { l.path = long_path(c); l.env_target.clear(); dirty = true; }
         return S_OK;
     }
@@ -406,6 +409,7 @@ public:
         l.path = r;
         l.env_target = env;
         l.idlist.clear();
+        tt_lnk_new_target(l);
         l.darwin.clear();
         dirty = true;
         return S_OK;
@@ -552,6 +556,7 @@ HRESULT WINAPI PersistFile::Load(const WCHAR *name, DWORD mode)
     if (!o->parse(buf.data(), buf.size())) return E_FAIL;
     tt::ScopedLock g(o->lock);
     o->cur_file = name;   /* as given: GetCurFile answers just this */
+    o->cur_full = full_path(name);
     (void)mode;
     return S_OK;
 }
@@ -560,7 +565,7 @@ HRESULT WINAPI PersistFile::Save(const WCHAR *name, BOOL remember)
     tt_wstr target;
     {
         tt::ScopedLock g(o->lock);
-        target = name ? full_path(name) : o->cur_file;
+        target = name ? full_path(name) : o->cur_full;
         if (name && target.empty()) target = name;
     }
     if (target.empty()) return E_INVALIDARG;
@@ -577,7 +582,7 @@ HRESULT WINAPI PersistFile::Save(const WCHAR *name, BOOL remember)
     if (!ok) return HR_WIN32(err ? err : 112 /* ERROR_DISK_FULL */);
     {
         tt::ScopedLock g(o->lock);
-        if (remember || !name) { if (name) o->cur_file = name; o->dirty = false; }
+        if (remember || !name) { if (name) { o->cur_file = name; o->cur_full = target; } o->dirty = false; }
     }
     tt_shortcuts_changed(target.c_str());
     set_error(0);

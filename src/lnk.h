@@ -40,6 +40,8 @@ DWORD tt_lnk_flags(const tt_lnk &l);
 std::vector<uint8_t> tt_lnk_block(const tt_lnk &l, DWORD sig);
 bool tt_lnk_set_block(tt_lnk &l, const uint8_t *block, size_t n);
 bool tt_lnk_remove_block(tt_lnk &l, DWORD sig);
+/* drops the blocks that name the target in another way: the link gets a new one */
+void tt_lnk_new_target(tt_lnk &l);
 /* shell items of a real ID list (My Computer, drive, file entries) -> "C:\dir\file"; "" when the
  * list names something else (control panel, network, other virtual folders) */
 tt_wstr tt_lnk_idlist_path(const uint8_t *ids, size_t n);

@@ -98,11 +98,7 @@ bool is_83(const tt_wstr &name)
 /* a plausible short name (the real one depends on the directory; readers use the long name) */
 tt_wstr short_name(const tt_wstr &name)
 {
-    if (is_83(name)) {
-        tt_wstr r = name;
-        for (WCHAR &c : r) if (c >= 'a' && c <= 'z') c -= 32;
-        return r;
-    }
+    if (is_83(name)) return name;
     size_t dot = name.rfind(u'.');
     tt_wstr base, ext;
     for (size_t i = 0; i < (dot == tt_wstr::npos ? name.size() : dot); i++) {
@@ -281,6 +277,12 @@ bool tt_lnk_remove_block(tt_lnk &l, DWORD sig)
     return false;
 }
 
+void tt_lnk_new_target(tt_lnk &l)
+{
+    /* special folder, tracker, known folder, Vista ID list: they lead to the old target */
+    for (DWORD sig : { 0xA0000005u, 0xA0000003u, 0xA000000Bu, 0xA000000Cu }) tt_lnk_remove_block(l, sig);
+}
+
 bool tt_lnk_set_block(tt_lnk &l, const uint8_t *block, size_t n)
 {
     Reader r{ block, n };
@@ -299,7 +301,7 @@ bool tt_lnk_set_block(tt_lnk &l, const uint8_t *block, size_t n)
 
 DWORD tt_lnk_flags(const tt_lnk &l)
 {
-    DWORD flags = (l.extra_flags & (LNK_SEPARATE_PROCESS | LNK_RUNAS));
+    DWORD flags = (l.extra_flags & (LNK_SEPARATE_PROCESS | LNK_RUNAS | LNK_FORCE_NO_LINKINFO));
     if (is_drive_path(l.path) || !l.idlist.empty()) flags |= LNK_HAS_IDLIST;
     if (!l.desc.empty()) flags |= LNK_HAS_NAME;
     if (!l.relpath.empty()) flags |= LNK_HAS_RELPATH;
@@ -351,8 +353,8 @@ bool tt_lnk_parse(const uint8_t *d, size_t n, tt_lnk &l)
         for (size_t k = 0; k < cnt; k++) *strs[i] += uni ? r.u16(o + 2 + 2 * k) : from_1252(d[o + 2 + k]);
         o += 2 + len;
     }
-    /* extra data blocks, up to the terminal block (size < 4) */
-    while (r.has(o, 4)) {
+    /* extra data blocks, up to the terminal block (size < 4); Windows knows 11 kinds, a file may claim any number */
+    for (int count = 0; count < 64 && r.has(o, 4); count++) {
         uint32_t bs = r.u32(o);
         if (bs < 8 || !r.has(o, bs)) break;
         tt_lnk_set_block(l, d + o, bs);
@@ -371,7 +373,8 @@ std::vector<uint8_t> tt_lnk_build(const tt_lnk &l)
     bool drive = is_drive_path(l.path);
     std::vector<uint8_t> ids = drive ? tt_lnk_path_idlist(l.path, l.attrs & 0x10, l.size, l.wtime) : l.idlist;
     DWORD flags = LNK_UNICODE | tt_lnk_flags(l);
-    if (drive) flags |= LNK_HAS_LINKINFO;
+    if (drive && !(flags & LNK_FORCE_NO_LINKINFO)) flags |= LNK_HAS_LINKINFO;
+    if (ids.size() > 0xFFFF) flags &= ~LNK_HAS_IDLIST;   /* its size has 16 bits */
     w.u32(0x4C);
     w.bytes(CLSID_SHELLLINK, 16);
     w.u32(flags);
