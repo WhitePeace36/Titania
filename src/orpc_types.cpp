@@ -598,6 +598,8 @@ TT_GUID(IID_IShellDispatch2_, 0xA4C6892C, 0x3BA9, 0x11D2, 0x9D, 0xEA, 0x00, 0xC0
 
 TT_GUID(IID_IStream_o, 0x0000000C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_ISequentialStream_o, 0x0C733A30, 0x2A1C, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
+TT_GUID(IID_IPersist_o, 0x0000010C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IPersistStream_o, 0x00000109, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 
 const Type *refiid() { static const Type *t; if (!t) t = ptr_to(&T_GUID); return t; }
 const Type *out_i4() { static const Type *t; if (!t) t = ptr_to(&T_I4); return t; }
@@ -633,6 +635,16 @@ Iface *builtin(const GUID &iid)
         return f;
     }
     if (iid == IID_IDispatch_) { Iface *f = iface_new(iid, 7); dispatch_methods(f); return f; }
+    if (iid == IID_IPersist_o || iid == IID_IPersistStream_o) {
+        Iface *f = iface_new(iid, iid == IID_IPersist_o ? 4 : 8);
+        f->m[3] = method({ { ptr_to(&T_GUID), 0, O } });                                 /* GetClassID */
+        if (iid == IID_IPersist_o) return f;
+        f->m[4] = method({});                                                            /* IsDirty */
+        f->m[5] = method({ { iface(&IID_IStream_o), I, 0 } });                           /* Load */
+        f->m[6] = method({ { iface(&IID_IStream_o), I, 0 }, { &T_I4, I, 0 } });          /* Save */
+        f->m[7] = method({ { ptr_to(&T_I8), 0, O } });                                   /* GetSizeMax */
+        return f;
+    }
     if (iid == IID_IStream_o || iid == IID_ISequentialStream_o) {
         /* Windows' ole32 carries the proxy of these itself (a medium's or a moniker's stream crosses processes) */
         bool stm = iid == IID_IStream_o;

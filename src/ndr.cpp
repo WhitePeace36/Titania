@@ -531,6 +531,9 @@ void Eng::unmarshal_pointee(uint8_t *slot, const uint8_t *target, uint8_t attr, 
     /* the caller's memory is reused only where the request described it: a pointer field the request did not send
      * (another union arm, say) holds no memory of the caller's (review 153 H1) */
     if (p && m->IsClient && caps && !caps->count(p)) p = nullptr;
+    /* A server never unmarshals into memory it finds in the slot (Windows accepts an invalid pointer there,
+     * rpcrt4:ndr_marshall test_pointer_marshal) but for an on-stack [pointer_deref] slot the stub itself provided. */
+    if (p && !m->IsClient && !((attr & FC_POINTER_DEREF) && (attr & FC_ALLOCED_ON_STACK))) p = nullptr;
     void *old = *(void **)slot;
     bool fresh = false;
     if (p && m->IsClient && (*target == FC_C_CSTRING || *target == FC_C_WSTRING) && target[1] != FC_STRING_SIZED) {
