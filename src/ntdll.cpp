@@ -286,7 +286,7 @@ static bool read_host_us(const UNICODE_STRING *u, std::u16string &out)
 static bool read_host_oa(const OBJECT_ATTRIBUTES_ *oa, tt_oa &oac)
 {
     oac = tt_oa{};
-    if (!oa || oa->Length != sizeof(OBJECT_ATTRIBUTES_)) return false;
+    if (!oa || !tt_oa_header_ok(oa->Length, oa->Attributes)) return false;
     oac.RootDirectory = oa->RootDirectory;
     oac.Attributes = oa->Attributes;
     oac.SecurityDescriptor = oa->SecurityDescriptor;

@@ -1719,6 +1719,7 @@ static WINAPI NTSTATUS_S tt_NtCreateLowBoxToken(HANDLE *out, HANDLE base_token, 
     struct Unref { token *k; ~Unref() { token_unref(k); } } u = { src };
     if (!pkg_sid) return (NTSTATUS_S)0xC000000D;
     if (!sid_valid(pkg_sid)) return (NTSTATUS_S)0xC0000078; /* STATUS_INVALID_SID */
+    if (oa && !tt_oa_header_ok(oa_copy.Length, oa_copy.attrs)) return (NTSTATUS_S)0xC000000D;   /* ObCreateObject, as NtDuplicateToken */
 
     token *n = token_copy(src, src->kind);
     if (!n) return (NTSTATUS_S)0xC000009A;
@@ -1798,6 +1799,7 @@ static WINAPI NTSTATUS_S tt_NtCreateToken(HANDLE *out, DWORD access, const obj_a
     if (!pg_sid_p) return (NTSTATUS_S)0xC0000078;
     if (!probe_sid_read(pg_sid_p, &pst)) return (NTSTATUS_S)pst;
     if (!sid_valid(pg_sid_p)) return (NTSTATUS_S)0xC0000078;
+    if (oa && !tt_oa_header_ok(oa_copy.Length, oa_copy.attrs)) return (NTSTATUS_S)0xC000000D;   /* ObCreateObject, as NtDuplicateToken */
 
     token *n = token_copy(process_token(), token_type == 1 ? KIND_PRIMARY : imp_kind(level));
     if (!n) return (NTSTATUS_S)0xC000009A;

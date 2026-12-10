@@ -249,7 +249,7 @@ extern ULONG g_next_msg_id;
 bool is_pseudo_handle(HANDLE h);
 std::u16string fold_ci(const std::u16string &s);
 bool read_us(const UNICODE_STRING *us_ptr, std::u16string &out, NTSTATUS *st);
-bool read_oa_name(const OA_ *oa, OA_ &oa_copy, std::u16string &name, bool &has_name, NTSTATUS *st);
+bool read_oa_name(const OA_ *oa, OA_ &oa_copy, std::u16string &name, bool &has_name, NTSTATUS *st, bool check_header = true);
 bool nt_timeout_to_mono(int64_t nt_val, struct timespec &ts);
 int cond_wait_deadline(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *deadline);
 CLIENT_ID_ current_cid();

@@ -494,7 +494,8 @@ static WINAPI NTSTATUS tt_NtAlpcOpenSenderProcess(HANDLE *out, HANDLE port_h, PO
     OA_ oa_copy{};
     std::u16string nm;
     bool has_nm = false;
-    if (!read_oa_name(oa, oa_copy, nm, has_nm, &st)) return st;
+    /* no header rule, as NtOpenProcess/NtOpenThread by client id (what Windows does here is unconfirmed) */
+    if (!read_oa_name(oa, oa_copy, nm, has_nm, &st, false)) return st;
     if (has_nm) return ST_INVALID_PARAMETER;
     if (!mhdr.ClientId.UniqueProcess) return ST_INVALID_CID;
 
@@ -519,7 +520,8 @@ static WINAPI NTSTATUS tt_NtAlpcOpenSenderThread(HANDLE *out, HANDLE port_h, POR
     OA_ oa_copy{};
     std::u16string nm;
     bool has_nm = false;
-    if (!read_oa_name(oa, oa_copy, nm, has_nm, &st)) return st;
+    /* no header rule, as NtOpenProcess/NtOpenThread by client id (what Windows does here is unconfirmed) */
+    if (!read_oa_name(oa, oa_copy, nm, has_nm, &st, false)) return st;
     if (has_nm) return ST_INVALID_PARAMETER;
     if (!mhdr.ClientId.UniqueThread) return ST_INVALID_CID;
 

@@ -380,8 +380,10 @@ static NTSTATUS nt_open_process_impl(HANDLE *out, DWORD access, const OBJECT_ATT
         } else {
             oa_attrs = attr->Attributes;
         }
+    } else if (probe_in) {
+        return STATUS_ACCESS_VIOLATION;   /* Windows reads the attributes unconditionally (Wine accepts NULL: its bug) */
     }
-    if (!cid) return ST_INVALID_PARAMETER;
+    if (!cid) return (NTSTATUS)0xC0000030;   /* STATUS_INVALID_PARAMETER_MIX: neither a name nor a client id */
     CLIENT_ID_ cid_copy;
     if (probe_in) {
         if (!tt_probe_read_val(cid, &cid_copy, &pst)) return pst;

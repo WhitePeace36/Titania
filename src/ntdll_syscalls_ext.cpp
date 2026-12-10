@@ -187,14 +187,14 @@ bool read_us(const UNICODE_STRING *us_ptr, std::u16string &out, NTSTATUS *st)
     return true;
 }
 
-bool read_oa_name(const OA_ *oa, OA_ &oa_copy, std::u16string &name, bool &has_name, NTSTATUS *st)
+bool read_oa_name(const OA_ *oa, OA_ &oa_copy, std::u16string &name, bool &has_name, NTSTATUS *st, bool check_header)
 {
     has_name = false;
     name.clear();
     if (!oa) return true;
     if (!tt_probe_read_range(oa, sizeof oa_copy, st)) return false;
     memcpy(&oa_copy, oa, sizeof oa_copy);
-    if (!tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) { *st = ST_INVALID_PARAMETER; return false; }
+    if (check_header && !tt_oa_header_ok(oa_copy.Length, oa_copy.Attributes)) { *st = ST_INVALID_PARAMETER; return false; }
     if (oa_copy.ObjectName) {
         if (!read_us(oa_copy.ObjectName, name, st)) return false;
         has_name = !name.empty();

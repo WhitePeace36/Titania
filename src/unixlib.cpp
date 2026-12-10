@@ -266,7 +266,9 @@ FWD(NTSTATUS, NtWaitForSingleObject, (HANDLE h, BOOLEAN al, const void *t), (h, 
 FWD(NTSTATUS, NtQueryPerformanceCounter, (void *c, void *f), (c, f))
 FWD(NTSTATUS, NtQueryInformationToken, (HANDLE t, int c, void *b, ULONG l, ULONG *r), (t, c, b, l, r))
 FWD(NTSTATUS, NtQueryInformationProcess, (HANDLE p, int c, void *b, ULONG l, ULONG *r), (p, c, b, l, r))
-FWD(NTSTATUS, NtOpenProcess, (HANDLE *h, DWORD a, const void *oa, const void *cid), (h, a, oa, cid))
+/* host libraries are written against Wine's unix side, which takes NULL attributes: the internal entry does too */
+NTSTATUS tt_nt_open_process_internal(HANDLE *out, DWORD access, const void *oa, const void *cid, bool probe_out);
+HOST NTSTATUS NtOpenProcess(HANDLE *h, DWORD a, const void *oa, const void *cid) { tt_ensure_thread(); return tt_nt_open_process_internal(h, a, oa, cid, true); }
 FWD(NTSTATUS, RtlUTF8ToUnicodeN, (WCHAR *d, ULONG dl, ULONG *r, const char *s, ULONG sl), (d, dl, r, s, sl))
 HOST void *NtCurrentTeb(void) { tt_ensure_thread(); return tt_teb(); }
 

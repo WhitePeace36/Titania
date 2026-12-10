@@ -668,6 +668,42 @@ static void test_oa_header(void)
     st = open_thread(&h, THREAD_QUERY_LIMITED_INFORMATION, &zero, &cid);
     CHECK(st == ST_SUCCESS, "NtOpenThread Length 0: %#lx", (ULONG)st);
     if (st >= 0) pNtClose(h);
+    /* ... but a thread by name is the object manager's (ObOpenObjectByName): the header rule, then no such name */
+    WCHAR tname[] = L"\\BaseNamedObjects\\tt_no_thread_579";
+    USTR_ tus = { (USHORT)(sizeof tname - 2), (USHORT)sizeof tname, tname };
+    OA_ toa = { sizeof toa, NULL, &tus, 0x2000, NULL, NULL };
+    CHECK(open_thread(&h, THREAD_QUERY_LIMITED_INFORMATION, &toa, NULL) == ST_INVALID_PARAMETER, "NtOpenThread by name, Attributes 0x2000");
+    toa.Attributes = 0;
+    CHECK(open_thread(&h, THREAD_QUERY_LIMITED_INFORMATION, &toa, NULL) == (NTSTATUS)0xC0000034, "NtOpenThread by name, valid header");
+    /* NtOpenProcess reads the attributes unconditionally and wants a client id (Wine's om.c: both todo_wine there) */
+    cid.pid = (HANDLE)(ULONG_PTR)GetCurrentProcessId(); cid.tid = NULL;
+    OA_ plain = { sizeof plain, NULL, NULL, 0, NULL, NULL };
+    st = open_process(&h, PROCESS_QUERY_LIMITED_INFORMATION, NULL, &cid);
+    CHECK(st == ST_ACCESS_VIOLATION, "NtOpenProcess NULL attributes: %#lx", (ULONG)st);
+    st = open_process(&h, PROCESS_QUERY_LIMITED_INFORMATION, &plain, NULL);
+    CHECK(st == (NTSTATUS)0xC0000030, "NtOpenProcess NULL client id: %#lx", (ULONG)st);   /* STATUS_INVALID_PARAMETER_MIX */
+    /* tokens made from scratch are created objects too: the header counts once the other arguments are good */
+    static const BYTE app_sid[] = { 1, 2, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 1, 0, 0, 0 };   /* S-1-15-2-1 */
+    static const BYTE world[] = { 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0 };                  /* S-1-1-0 */
+    NTSTATUS (WINAPI *lowbox)(HANDLE *, HANDLE, ACCESS_MASK, OA_ *, const void *, ULONG, const void *, ULONG, const HANDLE *) = NTFN("NtCreateLowBoxToken");
+    NTSTATUS (WINAPI *cr_token)(HANDLE *, ACCESS_MASK, OA_ *, int, const LUID *, const LARGE_INTEGER *, const void *, const void *, const void *,
+                                const void *, const void *, const void *, const void *) = NTFN("NtCreateToken");
+    st = lowbox(&h, oa_token, 0, &zero, app_sid, 0, NULL, 0, NULL);
+    CHECK(st == ST_INVALID_PARAMETER, "NtCreateLowBoxToken Length 0: %#lx", (ULONG)st);
+    OA_ badattr = { sizeof badattr, NULL, NULL, 0x2000, NULL, NULL };
+    st = lowbox(&h, oa_token, 0, &badattr, app_sid, 0, NULL, 0, NULL);
+    CHECK(st == ST_INVALID_PARAMETER, "NtCreateLowBoxToken Attributes 0x2000: %#lx", (ULONG)st);
+    st = lowbox(&h, oa_token, 0, &plain, app_sid, 0, NULL, 0, NULL);
+    CHECK(st == ST_SUCCESS, "NtCreateLowBoxToken valid header: %#lx", (ULONG)st);
+    if (st >= 0) pNtClose(h);
+    LUID auth = { 0x3e7, 0 }; LARGE_INTEGER never = { .QuadPart = 0x7fffffffffffffffLL };
+    struct { const void *sid; ULONG attrs; } tuser = { world, 0 };
+    struct { const void *sid; } towner = { world }, tgroup = { world };
+    struct { void *acl; } tdacl = { NULL };
+    ULONG tnone[4] = { 0 }; TOKEN_SOURCE tsrc = { "tt579", { 0, 0 } };
+    st = cr_token(&h, TOKEN_ALL_ACCESS, &zero, 1 /* TokenPrimary */, &auth, &never, &tuser, tnone, tnone, &towner, &tgroup, &tdacl, &tsrc);
+    /* (Windows asks for SeCreateTokenPrivilege first, which a test process does not hold) */
+    CHECK(st == ST_INVALID_PARAMETER || st == (NTSTATUS)0xC0000061, "NtCreateToken Length 0: %#lx", (ULONG)st);
     CloseHandle(oa_token);
 }
 

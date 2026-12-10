@@ -289,11 +289,11 @@ static NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *oa, con
             if (NTSTATUS st = capture_oa(oa, toa, false)) return st;
             attrs = toa.Attributes;
             named = toa.has_name;
-            len_ok = toa.Length == sizeof(OA);
+            len_ok = tt_oa_header_ok(toa.Length, toa.Attributes);
         } else {
             attrs = oa->Attributes;
             named = oa->ObjectName != nullptr;
-            len_ok = oa->Length == sizeof(OA);
+            len_ok = tt_oa_header_ok(oa->Length, oa->Attributes);
         }
     }
     /* Windows opens a thread by name or by client id, never both and never neither */
