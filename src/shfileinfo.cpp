@@ -289,7 +289,7 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILE
             loc.dir = it.folder;
             loc.file = !it.drive;
         }
-        DWORD a = tt_shell::attributes(loc, ~0u);
+        DWORD a = tt_shell::attributes(loc, (flags & SHGFI_ATTR_SPECIFIED) ? info->dwAttributes : ~0u);
         info->dwAttributes = (flags & SHGFI_ATTR_SPECIFIED) ? a & info->dwAttributes : a;
     }
     return ret;

@@ -848,7 +848,6 @@ public:
             if (!tt_shell::can_write(pceltFetched, sizeof(ULONG))) return E_POINTER;
             *pceltFetched = 0;
         }
-        if (celt > 1 && !pceltFetched) return E_INVALIDARG;
         if (celt > 0) {
             size_t bytes = 0;
             if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(FORMATETC_s32), &bytes) || !tt_shell::can_write(rgelt, bytes))
@@ -870,9 +869,7 @@ public:
     HRESULT WINAPI Clone(IEnumFORMATETC_s32 **ppenum) override
     {
         if (!ppenum || !tt_shell::can_write(ppenum, sizeof(*ppenum))) return E_POINTER;
-        auto *c = new StdEnumFormatEtc(fmts_);
-        c->idx_ = idx_;
-        *ppenum = c;
+        *ppenum = new StdEnumFormatEtc(fmts_);   /* from the start, as on Windows */
         return S_OK;
     }
 };
@@ -1741,16 +1738,6 @@ static WINAPI HRESULT tt_SHGetIDListFromObject(tt::IUnknown *obj, void **ppidl)
         pf->Release();
         if (hr >= 0) return hr;
     }
-    IShellItem_s32 *si = nullptr;
-    if (obj->QueryInterface(IID_IShellItem_s32, (void **)&si) >= 0 && si) {
-        /* someone else's item: through its name */
-        WCHAR *name = nullptr;
-        HRESULT hr = si->GetDisplayName(0x80028000 /* SIGDN_DESKTOPABSOLUTEPARSING */, &name);
-        si->Release();
-        if (hr >= 0 && name) hr = tt_SHParseDisplayName(name, nullptr, ppidl, 0, nullptr);
-        sh_free_mem(name);
-        return hr;
-    }
     IDataObject_s32 *d = nullptr;
     if (obj->QueryInterface(IID_IDataObject_s32, (void **)&d) >= 0 && d) {
         std::vector<IShellItem_s32 *> items;
@@ -1918,8 +1905,16 @@ static WINAPI HRESULT tt_SHCreateShellItemArrayFromShellItem(IShellItem_s32 *psi
     if (!ppv || !tt_shell::can_write(ppv, sizeof(*ppv))) return E_POINTER;
     *ppv = nullptr;
     if (!psi || !riid || !tt_shell::can_read(psi, sizeof(void *)) || !tt_shell::can_read(riid, sizeof(GUID))) return E_INVALIDARG;
-    auto *arr = new ShellItemArrayImpl({ psi });
-    HRESULT hr = arr->QueryInterface(*riid, ppv);
+    /* an item of its own, as on Windows */
+    void *pidl = nullptr;
+    IShellItem_s32 *item = nullptr;
+    HRESULT hr = tt_SHGetIDListFromObject(psi, &pidl);
+    if (hr >= 0) hr = create_item_from_abs_pidl(pidl, IID_IShellItem_s32, (void **)&item);
+    sh_free_mem(pidl);
+    if (hr < 0) return hr;
+    auto *arr = new ShellItemArrayImpl({ item });
+    item->Release();
+    hr = arr->QueryInterface(*riid, ppv);
     arr->Release();
     return hr;
 }
@@ -1930,12 +1925,14 @@ static WINAPI HRESULT tt_SHCreateShellItemArrayFromIDLists(UINT cidl, const void
     *ppsiItemArray = nullptr;
     size_t arr_bytes = 0;
     if (!cidl || !rgpidl || !tt::checked_mul((size_t)cidl, sizeof(void *), &arr_bytes) || !tt_shell::can_read(rgpidl, arr_bytes)) return E_INVALIDARG;
+    if (!rgpidl[0]) return E_OUTOFMEMORY;
     std::vector<IShellItem_s32 *> items;
     items.reserve(cidl);
     HRESULT hr = S_OK;
+    const tt_shell::Pidl desktop = tt_shell::pidl_desktop();
     for (UINT i = 0; i < cidl; i++) {
         IShellItem_s32 *it = nullptr;
-        hr = create_item_from_abs_pidl(rgpidl[i], IID_IShellItem_s32, (void **)&it);
+        hr = create_item_from_abs_pidl(rgpidl[i] ? rgpidl[i] : desktop.data(), IID_IShellItem_s32, (void **)&it);
         if (hr < 0 || !it) break;
         items.push_back(it);
     }
