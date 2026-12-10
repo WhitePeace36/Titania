@@ -83,6 +83,37 @@ recurring across new code:
        Flags `#ifdef __cplusplus` / `extern "C"` / `#endif` without `{` when
        followed by 2+ consecutive function declarations (subsequent
        declarations silently lose `extern "C"` linkage).
+ 19. xthread-wndproc-deadlock:
+       Flags blocking `send_message`/`tt_SendMessageW/A` with notification
+       messages (`WM_CAPTURECHANGED`, `WM_KILLFOCUS`, `WM_SETFOCUS`, etc.),
+       direct `call_wndproc` outside owner-thread dispatchers without an
+       owner-thread check, and blocking `send_message`/`call_wndproc` while
+       holding a lock.
+ 20. com-outparam-stale-on-fail:
+       Flags `Create*`/`Open*`/`Get*`/`QueryInterface`/`vkAllocate*` APIs/COM
+       methods taking a `**out` or Vulkan handle out-param that return an error
+       after validating `out` without zeroing `*out` first.
+ 21. unprobed-nt-outparam:
+       Flags `tt_Nt*`/`tt_Zw*` functions that directly write to a user-mode
+       pointer parameter without prior `tt_mem_writable`/`tt_probe_write*`/
+       `tt_poke_*`/`tt_seh_guard`.
+ 22. overlapped-pending-leak:
+       Flags async I/O writes to `ov->Internal` (completion status) ordered
+       before `ov->InternalHigh`, or non-atomic plain `ov->Internal = ...`
+       completion stores.
+ 23. errno-after-cleanup:
+       Flags direct reads of `errno` after clobbering cleanup/logging calls
+       (`close`, `free`, `munmap`, `unlink`, `TT_TRACE`, `tt_log`, `snprintf`)
+       in the same straight-line branch without saving `errno` first.
+ 24. bare-new-oom-abort:
+       Flags throwing `new Type` / `new Type[...]` (without `(std::nothrow)`
+       or placement `(ptr)`) inside `WINAPI` / COM methods (`-fno-exceptions`
+       aborts on OOM).
+ 25. guest-peb-trust:
+       Flags OS-level query functions (`NtQueryInformationThread`/
+       `NtQuerySystemInformation`/`NtQueryInformationProcess`, `debugapi.cpp`,
+       `kernel32_ext.cpp`) reading guest-writable `->ldr->EntryPoint` /
+       `tt_module_entry` / `ImageBaseAddress` as authoritative kernel state.
 
 Usage:
   python3 -I tools/audit_guardrails.py [--obj build] [--strict]
@@ -2209,6 +2240,777 @@ def check_extern_c_braceless_trap(files: Sequence[Tuple[str, str]], cache: "Code
 
 
 # ---------------------------------------------------------------------------
+# Check 19: Cross-thread WndProc deadlock hazards (send_message / call_wndproc)
+# ---------------------------------------------------------------------------
+
+_C19_NOTIFY_SYMS = frozenset((
+    "WM_CAPTURECHANGED", "WM_KILLFOCUS", "WM_SETFOCUS", "WM_IME_SETCONTEXT",
+    "WM_PARENTNOTIFY", "WM_ACTIVATEAPP", "WM_NCACTIVATE", "WM_CHILDACTIVATE",
+))
+_C19_NOTIFY_NUMS = frozenset((
+    0x0215,  # WM_CAPTURECHANGED
+    0x0008,  # WM_KILLFOCUS
+    0x0007,  # WM_SETFOCUS
+    0x0281,  # WM_IME_SETCONTEXT
+    0x0210,  # WM_PARENTNOTIFY
+    0x001C,  # WM_ACTIVATEAPP
+    0x0086,  # WM_NCACTIVATE
+    0x0022,  # WM_CHILDACTIVATE
+))
+_C19_SEND_CALL_RE = re.compile(r'\b(send_message|tt_SendMessageW|tt_SendMessageA)\s*\(')
+_C19_CALL_WNDPROC_RE = re.compile(r'\bcall_wndproc\s*\(')
+_C19_SEND_WRAPPER_RE = re.compile(r'^(?:tt_)?(?:SendMessage|send_message|deliver_sent)')
+_C19_OWNER_DISPATCHERS = frozenset((
+    "dispatch_message", "deliver_sent", "send_message", "send_message_ex",
+    "send_message_from", "process_sent", "call_wndproc", "call_wndproc_hooked",
+    "create_window", "tt_DispatchMessageW", "tt_DispatchMessageA",
+    "tt_CallWindowProcW", "tt_CallWindowProcA",
+))
+_C19_OWNER_GUARD_RE = re.compile(
+    r'->\s*tid\s*==|==\s*\w+->\s*tid\b|\bsame_input_queue\s*\(|\btt_cur_tid\s*\(|\bw\s*->\s*tid\b|\btt_thread_id\s*\('
+)
+_C19_LOCK_CALL_TOK_RE = re.compile(
+    r'\{|\}|'
+    r'\b(?:tt::)?ScopedLock\s+([A-Za-z_]\w*)\s*(?=[({])|'
+    r'\b([A-Za-z_]\w*)\s*\.\s*(unlock|lock)\s*\(\s*\)|'
+    r'\bpthread_mutex_(lock|unlock)\s*\(|'
+    r'\b(send_message|tt_SendMessageW|tt_SendMessageA|call_wndproc)\s*\('
+)
+_C19_INT_LIT_RE = re.compile(r'^(?:0[xX][0-9a-fA-F]+|\d+)[uUlL]*$')
+
+
+def _c19_is_notify_msg_arg(arg: str) -> Optional[str]:
+    tok = arg.strip()
+    if tok in _C19_NOTIFY_SYMS:
+        return tok
+    if _C19_INT_LIT_RE.match(tok):
+        val = int(tok.rstrip("uUlL"), 0)
+        if val in _C19_NOTIFY_NUMS:
+            return tok
+    return None
+
+
+def _c19_is_ui_file(rel: str) -> bool:
+    base = os.path.basename(rel)
+    return base.startswith("user32") or base in ("clipboard.cpp", "imm.cpp")
+
+
+def check_xthread_wndproc_deadlock(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if not rel.endswith(".cpp") or not rel.startswith("src/"):
+            continue
+        raw = cache.raw(rel)
+        has_send = ("send_message" in raw or "tt_SendMessageW" in raw or "tt_SendMessageA" in raw)
+        has_cw = "call_wndproc" in raw
+        if not (has_send or has_cw):
+            continue
+        is_ui = _c19_is_ui_file(rel)
+        has_lock = ("ScopedLock" in raw or "pthread_mutex_lock" in raw)
+        if not is_ui and not has_lock:
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        for fn in cache.functions(rel):
+            body = no_str[fn.body_start:fn.body_end]
+            bare = fn.name.split("::")[-1]
+            qual = _qualify_func_name(no_str, fn)
+
+            # (a) Blocking send_message / tt_SendMessageW/A with notification messages
+            if is_ui and has_send and not _C19_SEND_WRAPPER_RE.match(bare):
+                for sm in _C19_SEND_CALL_RE.finditer(body):
+                    end_p = _extract_balanced_parens(body, sm.end() - 1)
+                    inner = body[sm.end():end_p - 1] if end_p > sm.end() else ""
+                    args = _split_top_level_args(inner)
+                    if len(args) >= 2:
+                        msg_tok = _c19_is_notify_msg_arg(args[1])
+                        if msg_tok:
+                            pre = body[max(0, sm.start() - 240):sm.start()]
+                            if not _C19_OWNER_GUARD_RE.search(pre):
+                                findings.append(Finding(
+                                    check="xthread-wndproc-deadlock",
+                                    path=rel,
+                                    line=_line_no(no_str, fn.body_start + sm.start()),
+                                    key=f"{qual}:notify",
+                                    message=(
+                                        f"in `{qual}`: blocking `{sm.group(1)}(..., {msg_tok}, ...)` "
+                                        "with notification message (use `send_notify` / `SendNotifyMessage` to avoid cross-thread deadlock)"
+                                    ),
+                                ))
+                                break
+
+            # (b) Direct call_wndproc outside owner-thread dispatchers without owner-thread check
+            if is_ui and has_cw and bare not in _C19_OWNER_DISPATCHERS:
+                cm = _C19_CALL_WNDPROC_RE.search(body)
+                if cm and not _C19_OWNER_GUARD_RE.search(body):
+                    findings.append(Finding(
+                        check="xthread-wndproc-deadlock",
+                        path=rel,
+                        line=_line_no(no_str, fn.body_start + cm.start()),
+                        key=f"{qual}:call_wndproc",
+                        message=(
+                            f"in `{qual}`: direct `call_wndproc()` outside owner-thread dispatcher "
+                            "without owner-thread check (`->tid ==`, `same_input_queue`, `tt_cur_tid`)"
+                        ),
+                    ))
+
+            # (c) Blocking send_message / tt_SendMessage* / call_wndproc while holding a lock
+            if has_lock and _LOCK_FAST_RE.search(body) and (_C19_SEND_CALL_RE.search(body) or _C19_CALL_WNDPROC_RE.search(body)):
+                depth = 0
+                scoped: List[List[object]] = []
+                mutex_lock_depth: Optional[int] = None
+                mutex_unlock_depth: Optional[int] = None
+                for tm in _C19_LOCK_CALL_TOK_RE.finditer(body):
+                    tok = tm.group(0)
+                    if tok == "{":
+                        depth += 1
+                    elif tok == "}":
+                        scoped = [s for s in scoped if int(s[0]) < depth]
+                        for s in scoped:
+                            if s[2] is not None and int(s[2]) >= depth:
+                                s[2] = None
+                        if mutex_unlock_depth is not None and mutex_unlock_depth >= depth:
+                            if mutex_lock_depth is not None and mutex_lock_depth < mutex_unlock_depth:
+                                mutex_unlock_depth = None
+                            else:
+                                mutex_lock_depth = None
+                                mutex_unlock_depth = None
+                        depth -= 1
+                    elif tm.group(1):
+                        scoped.append([depth, tm.group(1), None])
+                    elif tm.group(2):
+                        vname, op = tm.group(2), tm.group(3)
+                        for s in reversed(scoped):
+                            if s[1] == vname:
+                                s[2] = depth if op == "unlock" else None
+                                break
+                    elif tm.group(4):
+                        if tm.group(4) == "lock":
+                            if mutex_lock_depth is None or mutex_unlock_depth is not None:
+                                mutex_lock_depth = depth
+                            else:
+                                mutex_lock_depth = min(mutex_lock_depth, depth)
+                            mutex_unlock_depth = None
+                        else:
+                            if mutex_lock_depth is not None and mutex_unlock_depth is None:
+                                mutex_unlock_depth = depth
+                    elif tm.group(5):
+                        mutex_held = mutex_lock_depth is not None and mutex_unlock_depth is None
+                        if mutex_held or any(s[2] is None for s in scoped):
+                            findings.append(Finding(
+                                check="xthread-wndproc-deadlock",
+                                path=rel,
+                                line=_line_no(no_str, fn.body_start + tm.start()),
+                                key=f"{qual}:under_lock",
+                                message=(
+                                    f"in `{qual}`: blocking `{tm.group(5)}()` called while holding lock "
+                                    "(drop lock before calling into WndProc to prevent cross-thread deadlock)"
+                                ),
+                            ))
+                            break
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 20: COM / WINAPI / Vulkan out-param left stale on error return
+# ---------------------------------------------------------------------------
+
+_C20_FUNC_NAME_RE = re.compile(
+    r'^(?:QueryInterface|(?:tt_)?(?:Create|Open|Get|vkAllocate|vkCreate)[A-Z_]\w*)$'
+)
+_C20_WINAPI_OR_COM_RE = re.compile(
+    r'\b(?:WINAPI|__stdcall|STDAPI|APIENTRY|STDMETHODIMP|override)\b|\b(?:HRESULT|VkResult)\b'
+)
+_C20_VK_HANDLE_TYPES = (
+    r'Vk(?:DeviceMemory|Buffer|Image|ImageView|Sampler|Pipeline|PipelineLayout|'
+    r'DescriptorSet|DescriptorSetLayout|DescriptorPool|CommandPool|CommandBuffer|'
+    r'Framebuffer|RenderPass|Fence|Semaphore|Event|QueryPool|ShaderModule|'
+    r'SwapchainKHR|SurfaceKHR|Device|Instance|BufferView|PipelineCache)'
+)
+_C20_OUT_PARAM_RE = re.compile(
+    rf'(?:(?<!const\s)\*\s*\*\s*(?:const\s+|restrict\s+|__restrict\s+)*([A-Za-z_]\w*)'
+    rf'|(?<!const\s)\b{_C20_VK_HANDLE_TYPES}\s*\*\s*(?:const\s+|restrict\s+|__restrict\s+)*([A-Za-z_]\w*))'
+    r'\s*(?:,|$)'
+)
+_C20_ERR_RET_RE = re.compile(
+    r'\breturn\s+('
+    r'E_[A-Z0-9_]+|CLASS_E_[A-Z0-9_]+|CO_E_[A-Z0-9_]+|REGDB_E_[A-Z0-9_]+|'
+    r'MK_E_[A-Z0-9_]+|DISP_E_[A-Z0-9_]+|STG_E_[A-Z0-9_]+|TYPE_E_[A-Z0-9_]+|'
+    r'RPC_E_[A-Z0-9_]+|VFW_E_[A-Z0-9_]+|MF_E_[A-Z0-9_]+|DXGI_ERROR_[A-Z0-9_]+|'
+    r'D3DERR_[A-Z0-9_]+|DB_E_[A-Z0-9_]+|SPERR_[A-Z0-9_]+|INET_E_[A-Z0-9_]+|'
+    r'CRYPT_E_[A-Z0-9_]+|TRUST_E_[A-Z0-9_]+|SEC_E_[A-Z0-9_]+|NTE_[A-Z0-9_]+|'
+    r'RO_E_[A-Z0-9_]+|WER_E_[A-Z0-9_]+|WS_E_[A-Z0-9_]+|AUDCLNT_E_[A-Z0-9_]+|'
+    r'VK_ERROR_[A-Z0-9_]+|FALSE\b|HRESULT_FROM_WIN32\s*\(|'
+    r'\(\s*HRESULT\s*\)\s*0x8[0-9a-fA-F]+|0x8[0-9a-fA-F]{7}[uUlL]*|'
+    r'-\s*[1-9]\d*'
+    r')'
+)
+
+
+_C20_SKIP_NAMES = frozenset(("GetIDsOfNames",))
+_C20_IN_ARRAY_PARAM_RE = re.compile(r'^(?:rgsz|rgp|rg|ppNames|argv|envp|in_|pIn)')
+
+
+@lru_cache(maxsize=512)
+def _c20_zero_re(pn: str) -> re.Pattern:
+    return re.compile(
+        rf'(?<!\w)\*\s*{pn}\s*=(?!=)\s*(?:nullptr|NULL|0|VK_NULL_HANDLE|\{{\s*\}}|\([^;]*\)\s*(?:nullptr|NULL|0))|'
+        rf'\bmemset\s*\(\s*{pn}\s*,\s*0\b|'
+        rf'\b(?:probe_qi_args|safe_qi_single|qi_probe|zero_out|tt_zero_out)\s*\([^;{{}}]*\b{pn}\b'
+    )
+
+
+@lru_cache(maxsize=512)
+def _c20_out_guard_re(pn: str) -> re.Pattern:
+    return re.compile(
+        rf'\bif\s*\(\s*(?:!\s*{pn}\b|{pn}\s*==\s*(?:nullptr|NULL|0)|(?:{pn}\s*&&\s*)?!\s*tt_mem_writable\s*\(\s*{pn}\b|'
+        rf'(?:{pn}\s*&&\s*)?!\s*tt_probe_write\w*\s*\(\s*{pn}\b)|'
+        rf'\btt_mem_writable\s*\(\s*{pn}\b|\btt_probe_write\w*\s*\(\s*{pn}\b'
+    )
+
+
+_C20_ENTRY_RET_RE = re.compile(r'\s*return\s+E_POINTER\s*;')
+_C20_ENTRY_COND_RE = re.compile(
+    r'tt_mem_writable|tt_probe_write|tt_mem_readable|tt_probe_read|'
+    r'==\s*(?:nullptr|NULL|0)|!\s*[A-Za-z_]\w*'
+)
+_C20_ASSIGN_VAR_RE_TMPL = r'(?<!\w)\*\s*{pn}\s*=(?!=)\s*([A-Za-z_]\w*)(?:\s*\.\s*get\s*\(\s*\))?\s*;'
+
+
+def _c20_skip_entry_probes(body: str, pos: int) -> int:
+    """Advance past contiguous `if (<null/probe check>) return E_POINTER/E_INVALIDARG;` statements."""
+    n = len(body)
+    while pos < n:
+        i = pos
+        while i < n and body[i].isspace():
+            i += 1
+        if not body.startswith("if", i) or (i + 2 < n and (body[i + 2].isalnum() or body[i + 2] == "_")):
+            break
+        p_open = body.find("(", i + 2)
+        if p_open < 0 or body[i + 2:p_open].strip():
+            break
+        p_end = _extract_balanced_parens(body, p_open)
+        cond = body[p_open + 1:p_end - 1]
+        if not _C20_ENTRY_COND_RE.search(cond):
+            break
+        rm = _C20_ENTRY_RET_RE.match(body, p_end)
+        if not rm:
+            break
+        pos = rm.end()
+    return pos
+
+
+def check_com_outparam_stale_on_fail(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    exp_syms = cache.exported_symbols()
+    for rel, _ in files:
+        if not rel.endswith(".cpp") or not rel.startswith("src/"):
+            continue
+        raw = cache.raw(rel)
+        if "**" not in raw and "Vk" not in raw:
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        for fn in cache.functions(rel):
+            bare = fn.name.split("::")[-1]
+            if bare in _C20_SKIP_NAMES or not _C20_FUNC_NAME_RE.match(bare):
+                continue
+            is_exp = (fn.name in exp_syms or bare in exp_syms)
+            if not is_exp and not _C20_WINAPI_OR_COM_RE.search(fn.hdr):
+                continue
+            if "*" not in fn.params:
+                continue
+            out_params: List[str] = []
+            for pm in _C20_OUT_PARAM_RE.finditer(fn.params):
+                seg_start = fn.params.rfind(",", 0, pm.start()) + 1
+                seg = fn.params[seg_start:pm.start()]
+                if re.search(r'\bconst\b|\bLPC?OLE?STR\b', seg):
+                    continue
+                pn = pm.group(1) or pm.group(2)
+                if pn and not _C20_IN_ARRAY_PARAM_RE.match(pn):
+                    out_params.append(pn)
+            if not out_params:
+                continue
+            body = no_str[fn.body_start + 1:fn.body_end - 1]
+            if not _C20_ERR_RET_RE.search(body):
+                continue
+            for pn in out_params:
+                if pn not in body:
+                    continue
+                gm = _c20_out_guard_re(pn).search(body)
+                if not gm:
+                    continue
+                after_guard_pos = gm.end()
+                if body[gm.start():gm.start() + 2] == "if":
+                    cond_end = _extract_balanced_parens(body, body.find("(", gm.start()))
+                    rest_i = cond_end
+                    while rest_i < len(body) and body[rest_i].isspace():
+                        rest_i += 1
+                    if rest_i < len(body) and body[rest_i] == "{":
+                        after_guard_pos = _extract_balanced_braces(body, rest_i)
+                    else:
+                        semi = body.find(";", rest_i)
+                        after_guard_pos = semi + 1 if semi >= 0 else cond_end
+                else:
+                    semi = body.find(";", gm.end())
+                    after_guard_pos = semi + 1 if semi >= 0 else gm.end()
+
+                after_guard_pos = _c20_skip_entry_probes(body, after_guard_pos)
+
+                tail = body[after_guard_pos:]
+                zm = _c20_zero_re(pn).search(body)
+                if zm and zm.start() <= after_guard_pos:
+                    continue
+                zero_pos = (zm.start() - after_guard_pos) if zm else len(tail)
+                em = _C20_ERR_RET_RE.search(tail[:zero_pos])
+                if em:
+                    pre_err = tail[max(0, em.start() - 160):em.start()]
+                    # Skip if the error return is another direct validity check on `pn` itself
+                    if re.search(rf'(?:!\s*{pn}\b|{pn}\s*==\s*(?:nullptr|NULL|0)|tt_mem_writable\s*\(\s*{pn}\b|tt_probe_write\w*\s*\(\s*{pn}\b)', pre_err):
+                        continue
+                    # Skip if `*pn = v` (or `v.get()`) immediately precedes `if (!v) return E_...;` (so *pn is already NULL)
+                    am = re.search(_C20_ASSIGN_VAR_RE_TMPL.format(pn=re.escape(pn)), pre_err)
+                    if am and re.search(rf'\bif\s*\(\s*!\s*{re.escape(am.group(1))}\b', pre_err[am.end():]):
+                        continue
+                    qual = _qualify_func_name(no_str, fn)
+                    line = _line_no(no_str, fn.body_start + 1 + after_guard_pos + em.start())
+                    findings.append(Finding(
+                        check="com-outparam-stale-on-fail",
+                        path=rel,
+                        line=line,
+                        key=f"{qual}:{pn}",
+                        message=(
+                            f"in `{qual}`: returns error `{em.group(1).strip()}` after validating out-param `{pn}` "
+                            f"without zeroing `*{pn}` first (stale out-param on failure)"
+                        ),
+                    ))
+                    break
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 21: Unprobed user-mode out-param writes in tt_Nt* / tt_Zw*
+# ---------------------------------------------------------------------------
+
+_C21_NT_FN_RE = re.compile(r'^(?:tt_)?(?:Nt|Zw)[A-Z]\w*$')
+_C21_OUT_PTR_PARAM_RE = re.compile(
+    r'(?:\*|\bP(?:VOID|BYTE|CHAR|UCHAR|WCHAR|WORD|DWORD|BOOL|INT|UINT|LONG|ULONG|'
+    r'LONGLONG|ULONGLONG|DWORD_PTR|UINT_PTR|SIZE_T|HANDLE|LARGE_INTEGER|ULARGE_INTEGER|'
+    r'UNICODE_STRING|ANSI_STRING|IO_STATUS_BLOCK|CLIENT_ID|CONTEXT|SID|ACL|SECURITY_DESCRIPTOR)_?\b)'
+    r'\s*(?:const\s+|restrict\s+|__restrict\s+)*([A-Za-z_]\w*)\s*(?:,|$)'
+)
+_C21_PROBE_CALL_RE = re.compile(
+    r'\b(?:tt_mem_writable|tt_poke_\w+|tt_seh_guard|tt_copy_to_user\w*|'
+    r'[A-Za-z0-9_]*probe_(?:w|wr|write\w*|out\w*|opt_retlen))\s*\('
+)
+_C21_LOCAL_WR_DEF_RE = re.compile(r'\bbool\s+wr\s*\([^{;]*\)\s*\{[^}]*tt_probe_write')
+_C21_LOCAL_WR_CALL_RE = re.compile(r'(?<!\.)(?<!->)\bwr\s*\(')
+_C21_MEMWRITE_RE = re.compile(r'\b(memcpy|memmove|memset)\s*\(')
+_C21_DIRECT_W_RE = re.compile(
+    r'(?<![A-Za-z0-9_)\]])\*\s*(?:\([^;{}()]+\*\s*\)\s*)?([A-Za-z_]\w*)\s*=(?!=)|'
+    r'(?<!\.)(?<!->)\b([A-Za-z_]\w*)\s*->\s*[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\s*=(?!=)|'
+    r'(?<!\.)(?<!->)\b([A-Za-z_]\w*)\s*\[[^\]]+\]\s*=(?!=)'
+)
+
+
+def _c21_is_write_probed(pre: str, pn: str, has_wr_helper: bool = False) -> bool:
+    if "tt_seh_guard" in pre:
+        return True
+    if pn not in pre:
+        return False
+    for m in _C21_PROBE_CALL_RE.finditer(pre):
+        end_p = _extract_balanced_parens(pre, m.end() - 1)
+        grp = pre[m.end():end_p - 1] if end_p > m.end() else pre[m.end():]
+        if pn in grp and any(im.group(1) == pn for im in _BARE_IDENT_RE.finditer(grp)):
+            return True
+    if has_wr_helper:
+        for m in _C21_LOCAL_WR_CALL_RE.finditer(pre):
+            end_p = _extract_balanced_parens(pre, m.end() - 1)
+            grp = pre[m.end():end_p - 1] if end_p > m.end() else pre[m.end():]
+            if pn in grp and any(im.group(1) == pn for im in _BARE_IDENT_RE.finditer(grp)):
+                return True
+    return False
+
+
+def check_unprobed_nt_outparam(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if not rel.endswith(".cpp") or not rel.startswith("src/"):
+            continue
+        raw = cache.raw(rel)
+        if "tt_Nt" not in raw and "tt_Zw" not in raw:
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        has_wr_helper = bool(_C21_LOCAL_WR_DEF_RE.search(no_str))
+        for fn in cache.functions(rel):
+            bare = fn.name.split("::")[-1]
+            if not _C21_NT_FN_RE.match(bare) or not bare.startswith(("tt_Nt", "tt_Zw")):
+                continue
+            if "*" not in fn.params and "P" not in fn.params:
+                continue
+            out_params: List[str] = []
+            for seg in _split_top_level_args(fn.params):
+                s = seg.strip()
+                if not s:
+                    continue
+                if re.match(r'^const\b', s) and s.count("*") == 1:
+                    continue
+                pm = _C21_OUT_PTR_PARAM_RE.search(s)
+                if pm:
+                    pn = pm.group(1)
+                    if pn not in out_params:
+                        out_params.append(pn)
+            if not out_params:
+                continue
+            body = no_str[fn.body_start + 1:fn.body_end - 1]
+            pset = set(out_params)
+            write_hits: Dict[str, Tuple[int, str]] = {}
+            for wm in _C21_DIRECT_W_RE.finditer(body):
+                pn = wm.group(1) or wm.group(2) or wm.group(3)
+                if pn in pset and pn not in write_hits:
+                    write_hits[pn] = (wm.start(), wm.group(0).strip())
+            for mm in _C21_MEMWRITE_RE.finditer(body):
+                end_p = _extract_balanced_parens(body, mm.end() - 1)
+                inner = body[mm.end():end_p - 1] if end_p > mm.end() else ""
+                args = _split_top_level_args(inner)
+                if args:
+                    am = _IDENT_ONLY_RE.match(args[0])
+                    if am:
+                        pn = am.group(1)
+                        if pn in pset and (pn not in write_hits or mm.start() < write_hits[pn][0]):
+                            write_hits[pn] = (mm.start(), f"{mm.group(1)}({pn}, ...)")
+            for pn in out_params:
+                hit = write_hits.get(pn)
+                if not hit:
+                    continue
+                pos, expr = hit
+                if _c21_is_write_probed(body[:pos], pn, has_wr_helper):
+                    continue
+                line = _line_no(no_str, fn.body_start + 1 + pos)
+                findings.append(Finding(
+                    check="unprobed-nt-outparam",
+                    path=rel,
+                    line=line,
+                    key=f"{fn.name}:{pn}",
+                    message=(
+                        f"in `{fn.name}`: writes to user-mode out-param `{pn}` (`{expr}`) "
+                        "without prior `tt_mem_writable`/`tt_probe_write*`/`tt_poke_*`/`tt_seh_guard`"
+                    ),
+                ))
+                break
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 22: OVERLAPPED->Internal ordering & non-atomic completion stores
+# ---------------------------------------------------------------------------
+
+_C22_ASYNC_FILES = frozenset((
+    "src/file.cpp", "src/pipe.cpp", "src/iocp.cpp", "src/uring.cpp", "src/iphlpapi.cpp",
+))
+_C22_PENDING_VAL_RE = re.compile(
+    r'\b(?:0x0*103|259|ST_PENDING|S_PENDING|STATUS_PENDING|WSAEINPROGRESS|WSA_IO_PENDING)\b'
+)
+_C22_INTERNAL_STORE_RE = re.compile(
+    r'__atomic_store_n\s*\(\s*&\s*([A-Za-z_][\w.>-]*)\s*->\s*Internal\s*,\s*([^,]+),|'
+    r'([A-Za-z_][\w.>-]*)\s*->\s*Internal\s*=(?!=)\s*([^;]+);'
+)
+_C22_INTERNAL_HIGH_RE = re.compile(
+    r'(?:__atomic_store_n\s*\(\s*&\s*)?([A-Za-z_][\w.>-]*)\s*->\s*InternalHigh\s*(?:=(?!=)|,)'
+)
+
+
+def _c22_is_async_file(rel: str) -> bool:
+    return rel in _C22_ASYNC_FILES or (rel.startswith("src/ws2_32") and rel.endswith(".cpp"))
+
+
+def check_overlapped_pending_leak(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if not _c22_is_async_file(rel):
+            continue
+        raw = cache.raw(rel)
+        if "->Internal" not in raw:
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        for fn in cache.functions(rel):
+            body = no_str[fn.body_start + 1:fn.body_end - 1]
+            if "->Internal" not in body:
+                continue
+            qual = _qualify_func_name(no_str, fn)
+            for sm in _C22_INTERNAL_STORE_RE.finditer(body):
+                is_atomic = sm.group(1) is not None
+                obj = (sm.group(1) or sm.group(3)).strip()
+                val = (sm.group(2) or sm.group(4)).strip()
+                if _C22_PENDING_VAL_RE.search(val):
+                    continue
+                if not is_atomic:
+                    findings.append(Finding(
+                        check="overlapped-pending-leak",
+                        path=rel,
+                        line=_line_no(no_str, fn.body_start + 1 + sm.start()),
+                        key=f"{qual}:nonatomic",
+                        message=(
+                            f"in `{qual}`: non-atomic plain `{obj}->Internal = {val}` completion store "
+                            f"(use `__atomic_store_n(&{obj}->Internal, ..., __ATOMIC_RELEASE)` or `tt_ov_complete`)"
+                        ),
+                    ))
+                    break
+                after = body[sm.end():]
+                cut = len(after)
+                for ch in ("}", "{"):
+                    idx = after.find(ch)
+                    if 0 <= idx < cut:
+                        cut = idx
+                window = after[:min(cut, 240)]
+                hm = _C22_INTERNAL_HIGH_RE.search(window)
+                if hm and hm.group(1).strip() == obj:
+                    if not _C22_PENDING_VAL_RE.search(window[:hm.start()]):
+                        findings.append(Finding(
+                            check="overlapped-pending-leak",
+                            path=rel,
+                            line=_line_no(no_str, fn.body_start + 1 + sm.start()),
+                            key=f"{qual}:order",
+                            message=(
+                                f"in `{qual}`: writes `{obj}->Internal` completion status BEFORE `{obj}->InternalHigh` "
+                                "(write `InternalHigh` first so lock-free readers never see stale byte count)"
+                            ),
+                        ))
+                        break
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 23: Direct errno read after clobbering cleanup/logging call
+# ---------------------------------------------------------------------------
+
+_C23_CLOBBER_CALLS = frozenset((
+    "close", "free", "munmap", "unlink", "TT_TRACE", "tt_log", "snprintf",
+))
+_C23_PRIMARY_SYS_CALLS = frozenset(("close", "unlink", "munmap"))
+_C23_TOK_RE = re.compile(
+    r'\b(else|case|default)\b|'
+    r'\b(return|break|continue|goto)\b|'
+    r';|\}|'
+    r'(?<!\.)(?<!->)\b(errno)\b(\s*=(?!=))?|'
+    r'(?<!\.)(?<!->)\b([A-Za-z_]\w*)\s*\('
+)
+_C23_BENIGN_CALLS = frozenset((
+    "if", "while", "for", "switch", "sizeof", "alignof", "static_cast",
+    "reinterpret_cast", "const_cast", "decltype", "__builtin_expect",
+    "__atomic_load_n", "__atomic_store_n", "strerror",
+))
+
+
+def check_errno_after_cleanup(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if not rel.endswith(".cpp") or not rel.startswith("src/"):
+            continue
+        raw = cache.raw(rel)
+        if "errno" not in raw:
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        for fn in cache.functions(rel):
+            body = no_str[fn.body_start + 1:fn.body_end - 1]
+            if "errno" not in body or not any(c in body for c in _C23_CLOBBER_CALLS):
+                continue
+            last_clobber: Optional[str] = None
+            last_clobber_in_loop = False
+            exit_stmt = False
+            skip_until = -1
+            for tm in _C23_TOK_RE.finditer(body):
+                if tm.start() < skip_until:
+                    continue
+                tok = tm.group(0)
+                if tok == ";":
+                    if exit_stmt:
+                        last_clobber = None
+                        last_clobber_in_loop = False
+                        exit_stmt = False
+                elif tok == "}":
+                    if last_clobber_in_loop or exit_stmt:
+                        last_clobber = None
+                        last_clobber_in_loop = False
+                        exit_stmt = False
+                elif tm.group(1):  # else / case / default
+                    last_clobber = None
+                    last_clobber_in_loop = False
+                    exit_stmt = False
+                elif tm.group(2):  # return / break / continue / goto (clears at `;` so `return errno;` is still caught!)
+                    exit_stmt = True
+                elif tm.group(3):  # errno
+                    if tm.group(4):  # errno = ...
+                        last_clobber = None
+                        last_clobber_in_loop = False
+                    elif last_clobber is not None:
+                        qual = _qualify_func_name(no_str, fn)
+                        findings.append(Finding(
+                            check="errno-after-cleanup",
+                            path=rel,
+                            line=_line_no(no_str, fn.body_start + 1 + tm.start()),
+                            key=f"{qual}:{last_clobber}",
+                            message=(
+                                f"in `{qual}`: reads `errno` directly after `{last_clobber}()` "
+                                "(save `int e = errno;` before cleanup/logging)"
+                            ),
+                        ))
+                        break
+                elif tm.group(5):  # call
+                    cname = tm.group(5)
+                    if cname in ("for", "while"):
+                        last_clobber_in_loop = True
+                    elif cname in _C23_CLOBBER_CALLS:
+                        end_p = _extract_balanced_parens(body, tm.end() - 1)
+                        inner = body[tm.end():end_p - 1] if end_p > tm.end() else ""
+                        if cname in _C23_PRIMARY_SYS_CALLS:
+                            pre_c = body[:tm.start()].rstrip()
+                            if pre_c and pre_c[-1] not in ("{", "}", ";", ")"):
+                                last_clobber = None
+                                continue
+                            if pre_c.endswith("("):
+                                last_clobber = None
+                                continue
+                        if "errno" in inner and last_clobber is not None:
+                            qual = _qualify_func_name(no_str, fn)
+                            findings.append(Finding(
+                                check="errno-after-cleanup",
+                                path=rel,
+                                line=_line_no(no_str, fn.body_start + 1 + tm.start()),
+                                key=f"{qual}:{last_clobber}",
+                                message=(
+                                    f"in `{qual}`: reads `errno` in `{cname}()` after prior `{last_clobber}()` "
+                                    "(save `int e = errno;` before cleanup/logging)"
+                                ),
+                            ))
+                            break
+                        last_clobber = cname
+                        skip_until = end_p
+                    elif cname not in _C23_BENIGN_CALLS:
+                        last_clobber = None
+                        last_clobber_in_loop = False
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 24: Bare throwing `new` inside WINAPI / COM methods (-fno-exceptions)
+# ---------------------------------------------------------------------------
+
+_C24_BARE_NEW_RE = re.compile(
+    r'(?<!\.)(?<!->)(?<!\boperator\s)\bnew\s+(?!\()(?:\bconst\s+)?(?:[A-Za-z_][\w:]*)'
+)
+_C24_WINAPI_COM_HDR_RE = re.compile(
+    r'\b(?:WINAPI|__stdcall|STDAPI|APIENTRY|STDMETHODIMP)\b|'
+    r'\b(?:HRESULT|ULONG)\b[^{};]*\boverride\b'
+)
+
+
+def check_bare_new_oom_abort(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    exp_syms = cache.exported_symbols()
+    for rel, _ in files:
+        if not rel.endswith(".cpp") or not rel.startswith("src/"):
+            continue
+        raw = cache.raw(rel)
+        if "new " not in raw and "new\t" not in raw and "new\n" not in raw:
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        for fn in cache.functions(rel):
+            bare = fn.name.split("::")[-1]
+            is_winapi_com = (
+                fn.name in exp_syms
+                or bare in exp_syms
+                or bool(_C24_WINAPI_COM_HDR_RE.search(fn.hdr))
+            )
+            if not is_winapi_com:
+                continue
+            body = no_str[fn.body_start + 1:fn.body_end - 1]
+            if "new" not in body:
+                continue
+            for nm in _C24_BARE_NEW_RE.finditer(body):
+                pre = body[max(0, nm.start() - 16):nm.start()].rstrip()
+                if pre.endswith("operator"):
+                    continue
+                qual = _qualify_func_name(no_str, fn)
+                findings.append(Finding(
+                    check="bare-new-oom-abort",
+                    path=rel,
+                    line=_line_no(no_str, fn.body_start + 1 + nm.start()),
+                    key=qual,
+                    message=(
+                        f"in `{qual}`: throwing `{nm.group(0).strip()}` in WINAPI/COM method "
+                        "(Titania compiles with `-fno-exceptions`; use `new (std::nothrow)` and return `E_OUTOFMEMORY`)"
+                    ),
+                ))
+                break
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 25: OS-level queries trusting guest-writable PEB->Ldr / ImageBaseAddress
+# ---------------------------------------------------------------------------
+
+_C25_NTDLL_QUERY_RE = re.compile(
+    r'(?:Nt|Zw)Query(?:InformationThread|SystemInformation|InformationProcess)|'
+    r'nt_query_(?:info_thread|system_info|sys_info|sysinfo|info_process)',
+    re.IGNORECASE,
+)
+_C25_TRUST_READ_RE = re.compile(
+    r'->\s*ldr\s*->\s*EntryPoint\b|'
+    r'\btt_module_entry\s*\(|'
+    r'(?:peb|PEB)\s*->\s*ImageBaseAddress\b|'
+    r'\bPEB_ImageBaseAddress\b'
+)
+_C25_PSAPI_ALLOW = frozenset((
+    "tt_GetModuleInformation", "tt_K32GetModuleInformation", "GetModuleInformation", "K32GetModuleInformation",
+))
+
+
+def check_guest_peb_trust(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if not rel.endswith(".cpp") or not rel.startswith("src/"):
+            continue
+        base = os.path.basename(rel)
+        is_ntdll = base.startswith("ntdll")
+        is_os_aux = base in ("debugapi.cpp", "kernel32_ext.cpp")
+        if not (is_ntdll or is_os_aux):
+            continue
+        raw = cache.raw(rel)
+        if ("EntryPoint" not in raw and "tt_module_entry" not in raw and "ImageBaseAddress" not in raw):
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        for fn in cache.functions(rel):
+            bare = fn.name.split("::")[-1]
+            if is_ntdll and not _C25_NTDLL_QUERY_RE.search(bare):
+                continue
+            if is_os_aux and bare in _C25_PSAPI_ALLOW:
+                continue
+            body = no_str[fn.body_start + 1:fn.body_end - 1]
+            for tm in _C25_TRUST_READ_RE.finditer(body):
+                line_start = body.rfind("\n", 0, tm.start()) + 1
+                line_end = body.find("\n", tm.end())
+                line_text = body[line_start:len(body) if line_end < 0 else line_end]
+                if "offsetof" in line_text or "static_assert" in line_text:
+                    continue
+                if "TT_TRACE" in line_text or "tt_log" in line_text or "tt_peek_" in line_text:
+                    continue
+                if re.search(r'ImageBaseAddress\s*\)?\s*=(?!=)', line_text):
+                    continue
+                qual = _qualify_func_name(no_str, fn)
+                findings.append(Finding(
+                    check="guest-peb-trust",
+                    path=rel,
+                    line=_line_no(no_str, fn.body_start + 1 + tm.start()),
+                    key=qual,
+                    message=(
+                        f"in `{qual}`: OS-level query reads guest-writable `{tm.group(0).strip()}` "
+                        "as authoritative kernel state (use immutable `m->entry` / `t->win32_start` / `m->base`)"
+                    ),
+                ))
+                break
+    return findings
+
+
+# ---------------------------------------------------------------------------
 # Baseline matching & runner
 # ---------------------------------------------------------------------------
 
@@ -2293,6 +3095,13 @@ def run_audit(
     all_findings.extend(check_host_ctype_locale(files, cache))
     all_findings.extend(check_ftruncate_mmap_sigbus(files, cache))
     all_findings.extend(check_extern_c_braceless_trap(files, cache))
+    all_findings.extend(check_xthread_wndproc_deadlock(files, cache))
+    all_findings.extend(check_com_outparam_stale_on_fail(files, cache))
+    all_findings.extend(check_unprobed_nt_outparam(files, cache))
+    all_findings.extend(check_overlapped_pending_leak(files, cache))
+    all_findings.extend(check_errno_after_cleanup(files, cache))
+    all_findings.extend(check_bare_new_oom_abort(files, cache))
+    all_findings.extend(check_guest_peb_trust(files, cache))
 
     if apply_baseline:
         extra = load_baseline_file(root)
@@ -2399,7 +3208,7 @@ def run_self_test() -> int:
         _write(clean_root, "src/good_guardrails_new.cpp",
                'static WINAPI HRESULT tt_GoodGuidFn(const GUID *iid, void **out) {\n'
                '    if (!iid || !out) return E_POINTER;\n'
-               '    *out = new int(1);\n'
+               '    *out = new (std::nothrow) int(1);\n'
                '    return S_OK;\n'
                '}\n'
                'static WINAPI HRESULT tt_GoodStubNotImpl(void **out) {\n'
@@ -2483,6 +3292,96 @@ def run_self_test() -> int:
                'bool after_blank_line_ok(int y);\n'
                '#ifdef __cplusplus\nextern "C"\n#endif\n'
                'int var_breaks_run; void after_var_1(void); void after_var_2(void);\n')
+        # Clean negative tests for Checks 19-25
+        _write(clean_root, "src/user32_clean19.cpp",
+               'static void good_notify(HWND h) { send_notify(h, WM_CAPTURECHANGED, 0, 0); }\n'
+               'static void good_destroy_clip(HWND h) { send_message(h, WM_DESTROYCLIPBOARD, 0, 0); send_message(h, 0x0307, 0, 0); }\n'
+               'static LRESULT tt_SendMessageW(HWND h, UINT m, WPARAM w, LPARAM l) { return send_message(h, WM_KILLFOCUS, w, l); }\n'
+               'static void good_owner_cw(tt_window *w) { if (w->tid == tt_cur_tid()) call_wndproc(w, 0x0005, 0, 0); }\n'
+               'static void dispatch_message(tt_window *w) { call_wndproc(w, 0x0005, 0, 0); }\n'
+               'static void good_drop_lock_send(pthread_mutex_t *mu, HWND h) {\n'
+               '    { tt::ScopedLock lk(*mu); }\n'
+               '    send_message(h, 0x0001, 0, 0);\n'
+               '}\n')
+        _write(clean_root, "src/good_c20_c24.cpp",
+               'struct GoodOutObj {\n'
+               '    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) {\n'
+               '        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;\n'
+               '        *out = nullptr;\n'
+               '        const GUID *piid = tt_refiid_ptr(iid);\n'
+               '        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;\n'
+               '        return E_NOINTERFACE;\n'
+               '    }\n'
+               '    HRESULT WINAPI CreateThing(int ok, void **out) {\n'
+               '        if (!out) return E_POINTER;\n'
+               '        *out = nullptr;\n'
+               '        if (!ok) return E_INVALIDARG;\n'
+               '        void *p = new (std::nothrow) int(1);\n'
+               '        if (!p) return E_OUTOFMEMORY;\n'
+               '        char buf[16]; new (buf) int(2);\n'
+               '        *out = p;\n'
+               '        return S_OK;\n'
+               '    }\n'
+               '    HRESULT WINAPI GetMulti(void **a, DWORD *b, int ok) {\n'
+               '        if (a && !tt_mem_writable(a, sizeof(*a))) return E_POINTER;\n'
+               '        if (b && !tt_mem_writable(b, sizeof(*b))) return E_POINTER;\n'
+               '        if (a) *a = nullptr;\n'
+               '        if (!ok) return E_FAIL;\n'
+               '        if (a) *a = this;\n'
+               '        return S_OK;\n'
+               '    }\n'
+               '};\n'
+               'static WINAPI VkResult tt_vkAllocateMemory(void *dev, VkDeviceMemory *mem, int ok) {\n'
+               '    if (!mem) return VK_ERROR_INITIALIZATION_FAILED;\n'
+               '    *mem = VK_NULL_HANDLE;\n'
+               '    if (!ok) return VK_ERROR_OUT_OF_DEVICE_MEMORY;\n'
+               '    return 0;\n'
+               '}\n'
+               'static int good_errno_saved(const char *p, int fd) {\n'
+               '    int r = mkdir(p, 0755);\n'
+               '    int e = errno;\n'
+               '    close(fd);\n'
+               '    return r ? e : 0;\n'
+               '}\n'
+               'static int good_errno_primary_unlink(const char *p) {\n'
+               '    if (unlink(p) != 0) return errno;\n'
+               '    return 0;\n'
+               '}\n'
+               'static int good_errno_after_new_syscall(int fd, const char *p) {\n'
+               '    close(fd);\n'
+               '    int fd2 = open(p, 0);\n'
+               '    if (fd2 < 0) return errno;\n'
+               '    return fd2;\n'
+               '}\n')
+        _write(clean_root, "src/ntdll_clean21_25.cpp",
+               'static WINAPI NTSTATUS tt_NtGoodQuery(ULONG *ret_len, void *buf, ULONG len) {\n'
+               '    NTSTATUS st = 0;\n'
+               '    if (ret_len && !tt_probe_write_val(ret_len, &st)) return st;\n'
+               '    if (buf && !tt_mem_writable(buf, len)) return 0xC0000005;\n'
+               '    if (ret_len) *ret_len = 4;\n'
+               '    if (buf && len >= 4) memcpy(buf, &len, 4);\n'
+               '    return 0;\n'
+               '}\n'
+               'static NTSTATUS nt_query_info_thread_impl(tt_thread *t, void *b) {\n'
+               '    void *sa = t->win32_start;\n'
+               '    void *dbg_ep = nullptr;\n'
+               '    if (t->ldr) tt_peek_ptr(&t->ldr->EntryPoint, &dbg_ep);\n'
+               '    TT_TRACE("ep=%p\\n", dbg_ep);\n'
+               '    memcpy(b, &sa, sizeof sa);\n'
+               '    return 0;\n'
+               '}\n')
+        _write(clean_root, "src/kernel32_ext.cpp",
+               'static WINAPI BOOL tt_GetModuleInformation(HANDLE hp, HMODULE hm, MODULEINFO *mi, DWORD cb) {\n'
+               '    if (!mi || !tt_mem_writable(mi, sizeof *mi)) return FALSE;\n'
+               '    mi->EntryPoint = tt_module_entry(tt_main_module);\n'
+               '    return TRUE;\n'
+               '}\n')
+        _write(clean_root, "src/file.cpp",
+               'static void good_ov_complete(OVERLAPPED *ov, ULONG_PTR n, NTSTATUS st) {\n'
+               '    ov->Internal = 0x103;\n'
+               '    ov->InternalHigh = n;\n'
+               '    __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_RELEASE);\n'
+               '}\n')
 
         v, _, _, _ = run_audit(clean_root, None, False, apply_baseline=False)
         expect(len(v) == 0, f"clean synthetic tree (incl. M4 string literal & H3 dual-clock RT wait) has 0 findings (got {len(v)}: {[f.check for f in v]})")
@@ -2698,6 +3597,89 @@ def run_self_test() -> int:
                '#endif\n'
                'void same_line_a(void); void same_line_b(\n'
                '    int y);\n')
+        # Check 19 violations: (a) blocking send_message notify (sym + hex), (b) direct call_wndproc, (c) under lock
+        _write(bad_root, "src/user32_bad19.cpp",
+               'static void bad_notify_sym(HWND h) { send_message(h, WM_KILLFOCUS, 0, 0); }\n'
+               'static void bad_notify_hex(HWND h) { send_message(h, 0x0215, 0, 0); }\n'
+               'static void bad_direct_cw(tt_window *w) { call_wndproc(w, 0x0005, 0, 0); }\n'
+               'static void bad_under_lock(pthread_mutex_t *mu, HWND h) {\n'
+               '    tt::ScopedLock lk(*mu);\n'
+               '    send_message(h, 0x0001, 0, 0);\n'
+               '}\n')
+        # Check 20 & Check 24 violations
+        _write(bad_root, "src/bad_c20_c24.cpp",
+               'struct BadOutObj {\n'
+               '    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) {\n'
+               '        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;\n'
+               '        const GUID *piid = tt_refiid_ptr(iid);\n'
+               '        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;\n'
+               '        *out = nullptr;\n'
+               '        return E_NOINTERFACE;\n'
+               '    }\n'
+               '    HRESULT WINAPI CreateItem(int ok, void **out) {\n'
+               '        if (!out) return E_POINTER;\n'
+               '        if (!ok) return E_INVALIDARG;\n'
+               '        *out = new int(42);\n'
+               '        return S_OK;\n'
+               '    }\n'
+               '};\n'
+               'static WINAPI VkResult tt_vkAllocateMemory(void *dev, VkDeviceMemory *mem, int ok) {\n'
+               '    if (!mem) return VK_ERROR_INITIALIZATION_FAILED;\n'
+               '    if (!ok) return VK_ERROR_OUT_OF_DEVICE_MEMORY;\n'
+               '    *mem = VK_NULL_HANDLE;\n'
+               '    return 0;\n'
+               '}\n')
+        # Check 21 & Check 25 violations
+        _write(bad_root, "src/ntdll_bad21_25.cpp",
+               'static WINAPI NTSTATUS tt_NtBadWriteStar(ULONG *ret_len) {\n'
+               '    if (ret_len) *ret_len = 4;\n'
+               '    return 0;\n'
+               '}\n'
+               'static WINAPI NTSTATUS tt_NtBadWriteMemcpy(void *buf, ULONG len) {\n'
+               '    int v = 1;\n'
+               '    if (buf && len >= 4) memcpy(buf, &v, 4);\n'
+               '    return 0;\n'
+               '}\n'
+               'static NTSTATUS nt_query_info_thread_impl(tt_thread *t, void *b) {\n'
+               '    void *sa = tt_module_entry(tt_main_module);\n'
+               '    memcpy(b, &sa, sizeof sa);\n'
+               '    return 0;\n'
+               '}\n'
+               'static NTSTATUS nt_query_sysinfo(void *b) {\n'
+               '    void *ep = tt_main_module->ldr->EntryPoint;\n'
+               '    memcpy(b, &ep, sizeof ep);\n'
+               '    return 0;\n'
+               '}\n')
+        _write(bad_root, "src/debugapi.cpp",
+               'static void bad_dbg_proc(void *peb) {\n'
+               '    void *base = peb->ImageBaseAddress;\n'
+               '    (void)base;\n'
+               '}\n')
+        # Check 22 violations (non-atomic completion store + Internal before InternalHigh)
+        _write(bad_root, "src/iocp.cpp",
+               'static void bad_ov_nonatomic(OVERLAPPED *ov, ULONG_PTR n) {\n'
+               '    ov->InternalHigh = n;\n'
+               '    ov->Internal = 0;\n'
+               '}\n'
+               'static void bad_ov_order(OVERLAPPED *ov, ULONG_PTR n) {\n'
+               '    __atomic_store_n(&ov->Internal, (ULONG_PTR)0, __ATOMIC_RELEASE);\n'
+               '    ov->InternalHigh = n;\n'
+               '}\n')
+        # Check 23 violations (errno after free/close/unlink)
+        _write(bad_root, "src/bad_c23.cpp",
+               'static int bad_errno_free(char *u) {\n'
+               '    int r = mkdir(u, 0755);\n'
+               '    free(u);\n'
+               '    return r ? errno : 0;\n'
+               '}\n'
+               'static int bad_errno_close_log(int fd) {\n'
+               '    if (bind(fd, 0, 0) < 0) { close(fd); tt_log("fail: %d\\n", errno); return -1; }\n'
+               '    return 0;\n'
+               '}\n'
+               'static int bad_errno_unlink(const char *a, const char *b) {\n'
+               '    if (rename(a, b) < 0) { unlink(a); return errno; }\n'
+               '    return 0;\n'
+               '}\n')
 
         bv, _, _, _ = run_audit(bad_root, None, False, apply_baseline=False)
         by_check: Dict[str, List[Finding]] = {}
@@ -2812,6 +3794,54 @@ def run_self_test() -> int:
         expect(
             c18_keys == {"tt_peek_word_lost", "fn_after_cb_lost", "same_line_b"},
             f"check 18 (M1) catches consecutive, fn-ptr param, and split same-line decls (got {sorted(c18_keys)})",
+        )
+        c19 = by_check.get("xthread-wndproc-deadlock", [])
+        c19_keys = {f.key for f in c19}
+        expect(
+            c19_keys == {
+                "bad_notify_sym:notify", "bad_notify_hex:notify",
+                "bad_direct_cw:call_wndproc", "bad_under_lock:under_lock",
+            },
+            f"check 19 catches notify sym/hex, direct call_wndproc, and locked send_message (got {sorted(c19_keys)})",
+        )
+        c20 = by_check.get("com-outparam-stale-on-fail", [])
+        c20_keys = {f.key for f in c20}
+        expect(
+            c20_keys == {
+                "BadOutObj::QueryInterface:out", "BadOutObj::CreateItem:out",
+                "tt_vkAllocateMemory:mem",
+            },
+            f"check 20 catches stale out-param on error return in QI/Create/vkAllocate (got {sorted(c20_keys)})",
+        )
+        c21 = by_check.get("unprobed-nt-outparam", [])
+        c21_keys = {f.key for f in c21}
+        expect(
+            c21_keys == {"tt_NtBadWriteStar:ret_len", "tt_NtBadWriteMemcpy:buf"},
+            f"check 21 catches unprobed *out and memcpy writes in tt_Nt* (got {sorted(c21_keys)})",
+        )
+        c22 = by_check.get("overlapped-pending-leak", [])
+        c22_keys = {f.key for f in c22}
+        expect(
+            c22_keys == {"bad_ov_nonatomic:nonatomic", "bad_ov_order:order"},
+            f"check 22 catches non-atomic ov->Internal store and Internal-before-InternalHigh order (got {sorted(c22_keys)})",
+        )
+        c23 = by_check.get("errno-after-cleanup", [])
+        c23_keys = {f.key for f in c23}
+        expect(
+            c23_keys == {"bad_errno_free:free", "bad_errno_close_log:close", "bad_errno_unlink:unlink"},
+            f"check 23 catches errno read after free/close/unlink (got {sorted(c23_keys)})",
+        )
+        c24 = by_check.get("bare-new-oom-abort", [])
+        c24_keys = {f.key for f in c24}
+        expect(
+            c24_keys == {"BadOutObj::CreateItem"},
+            f"check 24 catches bare throwing new in WINAPI/COM method (got {sorted(c24_keys)})",
+        )
+        c25 = by_check.get("guest-peb-trust", [])
+        c25_keys = {f.key for f in c25}
+        expect(
+            c25_keys == {"nt_query_info_thread_impl", "nt_query_sysinfo", "bad_dbg_proc"},
+            f"check 25 catches tt_module_entry, ->ldr->EntryPoint, and peb->ImageBaseAddress in OS queries (got {sorted(c25_keys)})",
         )
 
         # 2b. L1: Baseline loading/matching self-test (exact match, line-shift stability, new violation, stale entry)
