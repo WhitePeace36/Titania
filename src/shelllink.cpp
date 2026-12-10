@@ -13,7 +13,7 @@
 #include "lnk.h"
 
 extern void tt_shortcuts_changed(const WCHAR *path);   /* shortcuts.cpp */
-extern void *tt_pidl_from_path(const WCHAR *path);      /* comdlg.cpp: an item ID list for any path */
+extern void *tt_pidl_from_path(const WCHAR *path);      /* shell32_pidl.cpp: an item ID list for any path */
 
 namespace tt_shelllink_com {
 

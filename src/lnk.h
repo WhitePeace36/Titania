@@ -39,3 +39,6 @@ tt_wstr tt_lnk_idlist_path(const uint8_t *ids, size_t n);
 /* "C:\dir\file" -> ID list with those shell items (items + terminator); last item is a folder
  * when is_dir */
 std::vector<uint8_t> tt_lnk_path_idlist(const tt_wstr &path, bool is_dir, DWORD size, uint64_t wtime);
+/* one file entry of an ID list (type 0x3x): its long name ("" = not one), and the entry for a name */
+tt_wstr tt_lnk_item_name(const uint8_t *item, size_t cb);
+std::vector<uint8_t> tt_lnk_file_item(const tt_wstr &name, bool is_dir, DWORD size, uint64_t wtime);

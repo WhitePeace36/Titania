@@ -50,61 +50,17 @@ static WCHAR *co_str(const wstr &s) { WCHAR *r = (WCHAR *)co_alloc((s.size() + 1
 
 /* ================================================================== item ID lists */
 
-static const BYTE PIDL_MAGIC[4] = { 'T', 'T', 'P', '1' };
-/* one item with the path, then the terminator */
-static void *pidl_for(const wstr &path)
-{
-    if (path.size() > 32760) return nullptr;
-    size_t cb = 2 + 4 + (path.size() + 1) * 2;
-    BYTE *p = (BYTE *)co_alloc(cb + 2);
-    if (!p) return nullptr;
-    *(USHORT *)p = (USHORT)cb;
-    memcpy(p + 2, PIDL_MAGIC, 4);
-    memcpy(p + 6, path.c_str(), (path.size() + 1) * 2);
-    *(USHORT *)(p + cb) = 0;
-    return p;
-}
-/* shelllink.cpp / shell_ext.cpp: the list of a path that need not exist */
-void *tt_pidl_from_path(const WCHAR *path) { return path && *path ? pidl_for(wstr(path)) : nullptr; }
-static void *pidl_desktop() { BYTE *p = (BYTE *)co_alloc(2); *(USHORT *)p = 0; return p; }
+/* shell32_pidl.cpp: the list of a path that need not exist, and the file system path of a list ("" = none) */
+extern void *tt_pidl_from_path(const WCHAR *path);
+extern wstr tt_pidl_to_path(const void *pidl);
+static void *pidl_for(const wstr &path) { return tt_pidl_from_path(path.c_str()); }
+static wstr pidl_path(const void *pidl) { return tt_pidl_to_path(pidl); }
 static bool pidl_is_desktop(const void *pidl)
 {
     if (!pidl || !tt_mem_readable(pidl, 2)) return false;
     USHORT cb = 0;
     memcpy(&cb, pidl, 2);
     return cb == 0;
-}
-/* the path of a list built here (single or multi-segment TTP1); "" otherwise */
-static wstr pidl_path(const void *pidl)
-{
-    if (!pidl) return wstr();
-    const BYTE *p = (const BYTE *)pidl;
-    size_t off = 0;
-    wstr acc;
-    while (off + 2 <= 65536) {
-        if (!tt_mem_readable(p + off, 2)) return wstr();
-        USHORT cb = 0;
-        memcpy(&cb, p + off, 2);
-        if (!cb) break;
-        if (cb < 8 || off + cb > 65536 - 2 || !tt_mem_readable(p + off, cb) || memcmp(p + off + 2, PIDL_MAGIC, 4))
-            return wstr();
-        size_t max_chars = (cb - 6) / sizeof(WCHAR);
-        if (!max_chars) return wstr();
-        std::vector<WCHAR> tmp(max_chars + 1, 0);
-        memcpy(tmp.data(), p + off + 6, max_chars * sizeof(WCHAR));
-        wstr seg(tmp.data());
-        if (seg.empty()) return wstr();
-        if (acc.empty() || (seg.size() >= 2 && seg[1] == u':') || (seg.size() >= 2 && seg[0] == u'\\' && seg[1] == u'\\'))
-            acc = seg;
-        else {
-            if (acc.back() != u'\\' && acc.back() != u'/') acc.push_back(u'\\');
-            size_t st = 0;
-            while (st < seg.size() && (seg[st] == u'\\' || seg[st] == u'/')) st++;
-            acc.append(seg.c_str() + st);
-        }
-        off += cb;
-    }
-    return acc;
 }
 static UINT pidl_size(const void *pidl)
 {
@@ -185,41 +141,6 @@ static WINAPI void *tt_ILFindLastID(const void *pidl)
     }
     return (void *)last;
 }
-static WINAPI BOOL tt_ILIsEqual(const void *a, const void *b)
-{
-    if (!a || !b) return FALSE;
-    if (pidl_is_desktop(a) || pidl_is_desktop(b)) return pidl_is_desktop(a) && pidl_is_desktop(b);
-    wstr x = pidl_path(a), y = pidl_path(b);
-    if (x.size() != y.size()) return FALSE;
-    for (size_t i = 0; i < x.size(); i++) if (towupper(x[i]) != towupper(y[i])) return FALSE;
-    return !x.empty();
-}
-static WINAPI HRESULT tt_SHParseDisplayName(const WCHAR *name, void *bc, void **pidl, ULONG in, ULONG *out)
-{
-    (void)bc;
-    if (out) *out = 0;
-    if (!pidl) return E_INVALIDARG;
-    *pidl = nullptr;
-    if (!name) return E_INVALIDARG;
-    *pidl = tt_ILCreateFromPathW(name);
-    if (!*pidl) return (HRESULT)0x80070002;   /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
-    if (out) *out = in & (0x40000000 /* SFGAO_FILESYSTEM */ | (is_dir(pidl_path(*pidl)) ? 0x20000000 /* SFGAO_FOLDER */ : 0));
-    return S_OK;
-}
-static WINAPI HRESULT tt_SHGetSpecialFolderLocation(HWND h, int csidl, void **pidl)
-{
-    (void)h;
-    if (!pidl) return E_INVALIDARG;
-    *pidl = nullptr;
-    if (csidl == 0 /* CSIDL_DESKTOP */) { *pidl = pidl_desktop(); return S_OK; }
-    typedef HRESULT (WINAPI *sgfp_t)(HWND, int, HANDLE, DWORD, WCHAR *);
-    WCHAR b[1024] = { 0 };
-    HRESULT hr = ((sgfp_t)tt_builtin_lookup("shell32", "SHGetFolderPathW"))(nullptr, csidl | 0x8000 /* CSIDL_FLAG_CREATE */, nullptr, 0, b);
-    if (hr < 0 || !b[0]) return E_INVALIDARG;
-    *pidl = pidl_for(b);
-    return S_OK;
-}
-
 /* ================================================================== shell items */
 
 TT_GUID(IID_IShellItem, 0x43826d1e, 0xe718, 0x42ee, 0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe);
@@ -406,40 +327,6 @@ HRESULT item_out(const wstr &path, const GUID &iid, void **out)
 }
 
 }   /* namespace */
-
-static WINAPI HRESULT tt_SHCreateItemFromParsingName(const WCHAR *path, void *bc, const GUID *iid, void **out)
-{
-    (void)bc;
-    if (!out) return E_INVALIDARG;
-    *out = nullptr;
-    if (!path || !iid) return E_INVALIDARG;
-    wstr f = full_path(path);
-    if (!exists(f)) return HR_NOT_FOUND;
-    return item_out(f, *iid, out);
-}
-static WINAPI HRESULT tt_SHCreateItemFromIDList(const void *pidl, const GUID *iid, void **out)
-{
-    if (!out) return E_INVALIDARG;
-    *out = nullptr;
-    if (!pidl || !iid) return E_INVALIDARG;
-    if (pidl_is_desktop(pidl)) return item_out(wstr(), *iid, out);
-    wstr p = pidl_path(pidl);
-    if (p.empty()) return E_INVALIDARG;
-    return item_out(p, *iid, out);
-}
-static WINAPI HRESULT tt_SHGetIDListFromObject(tt::IUnknown *obj, void **pidl)
-{
-    if (!pidl) return E_INVALIDARG;
-    *pidl = nullptr;
-    if (!obj) return E_INVALIDARG;
-    IShellItem_ *si = nullptr;
-    if (obj->QueryInterface(IID_IShellItem, (void **)&si) < 0 || !si) return E_NOINTERFACE;
-    wstr p = item_path(si);
-    si->Release();
-    if (p.empty()) return E_FAIL;
-    *pidl = pidl_for(p);
-    return S_OK;
-}
 
 /* ================================================================== filters */
 
@@ -815,6 +702,4 @@ TT_EXPORTS("comdlg32", comdlg32,
     TT_X(GetFileTitleW), TT_X(GetFileTitleA))
 TT_EXPORTS("shell32", shell_dialogs,
     TT_X(SHBrowseForFolderW), TT_X(SHBrowseForFolderA), TT_X(ILCreateFromPathW), TT_X(ILCreateFromPathA), TT_X(SHGetPathFromIDListW),
-    TT_X(SHGetPathFromIDListA), TT_X(SHGetPathFromIDListEx), TT_X(ILGetSize), TT_X(ILClone), TT_X(ILFindLastID), TT_X(ILIsEqual),
-    TT_X(SHParseDisplayName), TT_X(SHGetSpecialFolderLocation), TT_X(SHCreateItemFromParsingName), TT_X(SHCreateItemFromIDList),
-    TT_X(SHGetIDListFromObject))
+    TT_X(SHGetPathFromIDListA), TT_X(SHGetPathFromIDListEx), TT_X(ILGetSize), TT_X(ILClone), TT_X(ILFindLastID))

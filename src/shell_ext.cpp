@@ -661,7 +661,7 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
 }
 
 /* SHChangeNotifyRegister / SHChangeNotifyDeregister / SHChangeNotify */
-extern void *tt_pidl_from_path(const WCHAR *path);   /* comdlg.cpp */
+extern void *tt_pidl_from_path(const WCHAR *path);   /* shell32_pidl.cpp */
 struct SHChangeNotifyEntry_ {
     const void *pidl;
     BOOL fRecursive;
@@ -730,19 +730,13 @@ static std::u16string shcn_norm_path(const WCHAR *s, size_t n)
         out.pop_back();
     return out;
 }
-static bool shcn_decode_ttp1(const std::vector<uint8_t> &p, std::u16string &out)
+extern std::basic_string<WCHAR> tt_pidl_to_path(const void *pidl);   /* shell32_pidl.cpp */
+/* the file system path a list names, normalized; false = it names none */
+static bool shcn_list_path(const std::vector<uint8_t> &p, std::u16string &out)
 {
-    if (p.size() < 10) return false;
-    uint16_t cb = 0;
-    memcpy(&cb, p.data(), 2);
-    if (cb < 8 || (size_t)cb + 2 != p.size()) return false;
-    if (memcmp(p.data() + 2, "TTP1", 4) != 0) return false;
-    if (p[cb] != 0 || p[cb + 1] != 0) return false;
-    size_t nchars = (cb - 6) / 2;
-    if (!nchars) return false;
-    std::vector<WCHAR> tmp(nchars + 1, 0);
-    memcpy(tmp.data(), p.data() + 6, nchars * 2);
-    out = shcn_norm_path(tmp.data(), nchars);
+    if (p.size() <= 2) return false;
+    auto path = tt_pidl_to_path(p.data());
+    out = path.empty() ? std::u16string() : shcn_norm_path(path.data(), path.size());
     return !out.empty();
 }
 static std::u16string shcn_desktop_norm_path()
@@ -836,10 +830,10 @@ static bool shcn_watch_matches(const shcn_watch &w, const std::vector<uint8_t> &
     if (item.empty()) return false;
     bool w_desktop = (w.pidl.size() == 2 && w.pidl[0] == 0 && w.pidl[1] == 0);
     std::u16string ipath;
-    bool i_ttp1 = shcn_decode_ttp1(item, ipath);
+    bool i_file = shcn_list_path(item, ipath);
     if (w_desktop) {
         if (w.recursive) return true;
-        if (i_ttp1) return shcn_path_matches(shcn_desktop_norm_path(), false, ipath);
+        if (i_file) return shcn_path_matches(shcn_desktop_norm_path(), false, ipath);
         /* non-recursive Desktop watch on synthetic multi-segment PIDL: exactly 1 SHITEMID */
         if (item.size() <= 2) return true;
         uint16_t cb = 0;
@@ -847,8 +841,8 @@ static bool shcn_watch_matches(const shcn_watch &w, const std::vector<uint8_t> &
         return cb >= 2 && (size_t)cb + 2 == item.size() && item[cb] == 0 && item[cb + 1] == 0;
     }
     std::u16string wpath;
-    if (shcn_decode_ttp1(w.pidl, wpath)) {
-        if (!i_ttp1) return false;
+    if (shcn_list_path(w.pidl, wpath)) {
+        if (!i_file) return false;
         return shcn_path_matches(wpath, w.recursive, ipath);
     }
     /* fallback for external/synthetic multi-segment SHITEMID lists */

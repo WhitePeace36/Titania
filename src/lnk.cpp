@@ -176,6 +176,28 @@ tt_wstr link_info_path(const Reader &r, size_t o, size_t size)
 
 } // namespace
 
+tt_wstr tt_lnk_item_name(const uint8_t *item, size_t cb)
+{
+    Reader r{ item, cb };
+    tt_wstr name;
+    if (cb < 16) return name;
+    uint16_t extoff = r.u16(cb - 2);
+    if (extoff >= 14 && extoff + 20u <= cb && r.u32(extoff + 4) == 0xBEEF0004) {
+        uint16_t ver = r.u16(extoff + 2), esz = r.u16(extoff);
+        size_t ln = ver >= 9 ? 46 : ver >= 8 ? 42 : ver >= 7 ? 38 : ver >= 3 ? 20 : 18;
+        if (ln < esz && extoff + esz <= cb) name = r.wide(extoff + ln, extoff + esz);
+    }
+    if (name.empty()) name = (item[2] & 0x04) ? r.wide(14, cb) : r.ansi(14, cb);
+    return name;
+}
+
+std::vector<uint8_t> tt_lnk_file_item(const tt_wstr &name, bool is_dir, DWORD size, uint64_t wtime)
+{
+    Writer w;
+    file_entry(w, name, is_dir, size, wtime);
+    return w.b;
+}
+
 tt_wstr tt_lnk_idlist_path(const uint8_t *ids, size_t n)
 {
     Reader r{ ids, n };
@@ -196,16 +218,7 @@ tt_wstr tt_lnk_idlist_path(const uint8_t *ids, size_t n)
             if (!is_drive_path(path)) return tt_wstr();
             path.resize(3);
         } else if ((type & 0x70) == 0x30 && !path.empty()) {   /* file entry */
-            tt_wstr name;
-            size_t sn = o + 14;
-            uint16_t extoff = r.u16(o + cb - 2);
-            if (extoff >= 14 && extoff + 20u <= cb && r.u32(o + extoff + 4) == 0xBEEF0004) {
-                size_t e = o + extoff;
-                uint16_t ver = r.u16(e + 2), esz = r.u16(e);
-                size_t ln = ver >= 9 ? 46 : ver >= 8 ? 42 : ver >= 7 ? 38 : ver >= 3 ? 20 : 18;
-                if (ln < esz) name = r.wide(e + ln, e + esz);
-            }
-            if (name.empty()) name = (type & 0x04) ? r.wide(sn, o + cb) : r.ansi(sn, o + cb);
+            tt_wstr name = tt_lnk_item_name(ids + o, cb);
             if (name.empty()) return tt_wstr();
             if (path.back() != '\\') path += u'\\';
             path += name;
@@ -219,7 +232,7 @@ tt_wstr tt_lnk_idlist_path(const uint8_t *ids, size_t n)
 std::vector<uint8_t> tt_lnk_path_idlist(const tt_wstr &path, bool is_dir, DWORD size, uint64_t wtime)
 {
     Writer w;
-    if (!is_drive_path(path)) return w.b;
+    if (!is_drive_path(path) || path.size() > 0x2000) return w.b;   /* an entry's size has 16 bits */
     w.u16(0x14); w.u8(0x1F); w.u8(0x50); w.bytes(CLSID_MYCOMPUTER, 16);
     w.u16(0x19); w.u8(0x2F); w.u8((uint8_t)(path[0] & ~0x20)); w.u8(':'); w.u8('\\'); w.zeros(0x19 - 6);
     size_t s = 3;
