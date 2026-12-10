@@ -129,6 +129,79 @@ static void program_stack(size_t size)
 }
 static void *main_fiber;
 static DWORD fiber_ok;
+/* A fiber reaches the end of its stack in SwitchToFiber, each time to a fiber that overflows too and is resumed: each gets
+ * its own overflow (bug: the pending one stayed with the thread: lost, or an access violation at a bogus address). The
+ * guarantee for overflow handlers is a fiber's own, and the stack is as large as the program asked for. */
+static void *peer_fiber;
+static int peer_bad, peer_rounds;
+static __attribute__((noinline)) int recurse_switch(volatile int n)
+{
+    volatile char pad[64]; pad[0] = (char)n;
+    if ((char *)&pad < (char *)((NT_TIB *)NtCurrentTeb())->StackLimit + 0x1000) SwitchToFiber(peer_fiber);
+    return recurse_switch(n + 1) + pad[0];
+}
+static void CALLBACK peer_proc(void *arg)
+{
+    for (;;) {
+        recurse_fn = recurse_api; seen_code = 0; peer_rounds++;
+        if (!guarded(run_recursion) || seen_code != 0xC00000FD || !_resetstkoflw()) peer_bad++;
+        SwitchToFiber(arg);
+    }
+}
+static void CALLBACK switch_proc(void *arg)
+{
+    NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+    ULONG n = 0x4000;
+    (void)arg;
+    CHECK((char *)tib->StackBase - (char *)tib->StackLimit >= 0x40000);
+    CHECK(SetThreadStackGuarantee(&n) && n == 0);
+    peer_fiber = CreateFiber(0x40000, peer_proc, GetCurrentFiber());
+    CHECK(peer_fiber != NULL);
+    for (int k = 0; k < 2; k++) {
+        recurse_fn = recurse_switch; seen_code = 0;
+        int got = guarded(run_recursion);
+        CHECK(got && seen_code == 0xC00000FD);
+        CHECK(_resetstkoflw() == 1);
+    }
+    CHECK(peer_rounds > 0 && peer_bad == 0);
+    n = 0; CHECK(SetThreadStackGuarantee(&n) && n == 0x4000);
+    DeleteFiber(peer_fiber);
+    SwitchToFiber(main_fiber);
+}
+static DWORD WINAPI switching_thread(void *arg)
+{
+    ULONG n = 0;
+    (void)arg;
+    main_fiber = ConvertThreadToFiber(NULL);
+    void *f = CreateFiber(0x40000, switch_proc, NULL);
+    SwitchToFiber(f);
+    CHECK(SetThreadStackGuarantee(&n) && n == 0);
+    DeleteFiber(f);
+    ConvertFiberToThread();
+    return 0;
+}
+/* a thread that became a fiber, on a stack of the program's: not a fiber's stack, whatever its limit passes through */
+static DWORD WINAPI converted_thread(void *arg)
+{
+    (void)arg;
+    ConvertThreadToFiber(NULL);
+    program_stack(0x40000);
+    ConvertFiberToThread();
+    return 0;
+}
+static DWORD WINAPI guarantee_thread(void *arg)
+{
+    ULONG n = 1, least = sizeof(void *) == 8 ? 8192 : 4096;
+    (void)arg;
+    CHECK(SetThreadStackGuarantee(&n) && n == 0);
+    n = 0; CHECK(SetThreadStackGuarantee(&n) && n == least);
+    n = 12289; CHECK(SetThreadStackGuarantee(&n) && n == least);
+    n = 4096; CHECK(SetThreadStackGuarantee(&n) && n == 16384);   /* never smaller */
+    n = 0xFFFFFFFF; SetLastError(0);
+    CHECK(!SetThreadStackGuarantee(&n) && GetLastError() == ERROR_INVALID_PARAMETER);
+    n = 0; CHECK(SetThreadStackGuarantee(&n) && n == 16384);
+    return 0;
+}
 static void CALLBACK fiber_proc(void *arg) { stack_name = arg; fiber_ok = overflow_rounds(NULL); SwitchToFiber(main_fiber); }
 static DWORD WINAPI fiber_thread(void *arg)
 {
@@ -177,6 +250,7 @@ static void stack_ends(void)
     CHECK(p_chkstk != NULL);
     in_thread(stacks);
     in_thread(plain_thread); in_thread(fiber_thread);
+    in_thread(switching_thread); in_thread(converted_thread); in_thread(guarantee_thread);
     in_thread(guard_above_zone);
     /* TEB.GuaranteedStackBytes, in pages */
     ULONG n = 0;
@@ -215,6 +289,16 @@ static void alertable_result(void)
     CHECK(result_ex(s, &ov, &n, 5000, TRUE) && n == 3 && !memcmp(buf, "abc", 3));
     CHECK(GetTickCount() - t0 < 4000);
     WaitForSingleObject(th, 5000);
+    /* an OVERLAPPED that is not aligned, which the kernel's wait refuses: it still sleeps (bug: at 100 % of a CPU) */
+    static __attribute__((aligned(64))) char room[64 + sizeof(OVERLAPPED)];
+    OVERLAPPED *odd = (OVERLAPPED *)(room + 2);
+    FILETIME ft, kt0, ut0, kt1, ut1;
+    CHECK(!ReadFile(s, buf, sizeof buf, NULL, odd) && GetLastError() == ERROR_IO_PENDING);
+    GetThreadTimes(GetCurrentThread(), &ft, &ft, &kt0, &ut0);
+    CHECK(!result_ex(s, odd, &n, 300, TRUE) && GetLastError() == WAIT_TIMEOUT);
+    GetThreadTimes(GetCurrentThread(), &ft, &ft, &kt1, &ut1);
+    CHECK(kt1.dwLowDateTime - kt0.dwLowDateTime + ut1.dwLowDateTime - ut0.dwLowDateTime < 1000000);   /* 100 ms */
+    CHECK(WriteFile(c, "odd", 3, &n, NULL) && result_ex(s, odd, &n, 5000, TRUE) && n == 3);
     CloseHandle(th); CloseHandle(c); CloseHandle(s); CloseHandle(main_thread);
 }
 
@@ -301,6 +385,9 @@ static void folds(void)
     CHECK(SetEnvironmentVariableW(LOW L"589", NULL) && !GetEnvironmentVariableW(UP L"589", buf, 64));
     /* characters */
     CHECK(IsCharAlphaW(0xe4) && IsCharAlphaNumericW(0x416) && IsCharUpperW(0xc4) && !IsCharUpperW(0xe4) && IsCharLowerW(0x436) && !IsCharLowerW(0xc4) && !IsCharAlphaW(0xd7) && !IsCharAlphaW('1') && IsCharAlphaNumericW('1'));
+    /* DNS names */
+    BOOL (WINAPI *dns_eq)(const WCHAR *, const WCHAR *) = (void *)GetProcAddress(LoadLibraryA("dnsapi.dll"), "DnsNameCompare_W");
+    CHECK(dns_eq && dns_eq(UP L".example", LOW L".EXAMPLE.") && !dns_eq(UP L".example", L"x.example"));
     /* kernel32's own compare: by table, not by the linguistic rule (I with dot above has no simple lower case) */
     int (__cdecl *icmp)(const WCHAR *, const WCHAR *) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "uaw_wcsicmp");
     if (icmp) CHECK(icmp(UP L"a", LOW L"A") == 0 && icmp(L"\x0130", L"i") != 0);

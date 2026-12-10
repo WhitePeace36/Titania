@@ -959,6 +959,8 @@ static void test_ctype_ranges(void)
         CHECK(*mbmax == 2 && ((*pctype)[0x81] & _LEADBYTE) && !strcmp(_strlwr(word), "\x83\x41" "a\x83"));
         char wide[] = "\x82\x60\x82\x61z";   /* full-width A and B have a lower case (bug: double-byte letters kept theirs) */
         CHECK(!strcmp(_strlwr(wide), "\x82\x81\x82\x82z") && !strcmp(_strupr(wide), "\x82\x60\x82\x61Z"));
+        char none[] = "\x85" "AB";   /* a pair the page does not map: both bytes stay (bug: the A became an a) */
+        CHECK(!strcmp(_strlwr(none), "\x85" "Ab"));
         usetlocale(LC_ALL, "C"); }
     if (usetlocale(LC_ALL, ".UTF8")) {
         char u8[] = "\xC3\x84" "B\xC4\xB1\xFF";   /* A umlaut, B, dotless i (no lower case), an invalid byte */
@@ -1158,10 +1160,13 @@ static void test_flush_fault(void)
     CHECK(fflush(NULL) == 0);
     fclose(f); remove("lock589.txt"); VirtualFree(buf, 0, MEM_RELEASE);
 }
-/* _read, _write, _lseek and _commit on a closed descriptor call the invalid-parameter handler, as Microsoft documents it
- * (bug: only _read did) */
-static int closed_calls;
-static void __cdecl count_closed(const wchar_t *e, const wchar_t *f, const wchar_t *file, unsigned line, uintptr_t r) { (void)e; (void)f; (void)file; (void)line; (void)r; closed_calls++; }
+/* the descriptor functions on a closed descriptor call the invalid-parameter handler, as Microsoft documents it
+ * (bug: only _read did); errno is set by then, _doserrno is 0 */
+static int closed_calls, closed_errno;
+static void __cdecl count_closed(const wchar_t *e, const wchar_t *f, const wchar_t *file, unsigned line, uintptr_t r) { (void)e; (void)f; (void)file; (void)line; (void)r; closed_calls++; closed_errno = errno; }
+#define CLOSED(call) do { int calls_ = closed_calls; errno = closed_errno = 0; _doserrno = 77; \
+    CHECK((call) == -1 && errno == EBADF && closed_calls == calls_ + 1 && closed_errno == EBADF && _doserrno == 0); } while (0)
+#define NO_STREAM(call) do { int calls_ = closed_calls; errno = 0; CHECK((call) == -1 && errno == EBADF && closed_calls == calls_); } while (0)
 static void test_closed_descriptor(void)
 {
     char c = 0;
@@ -1174,7 +1179,25 @@ static void test_closed_descriptor(void)
     CHECK(_write(fd, &c, 1) == -1 && errno == EBADF && closed_calls == 2);
     CHECK(_lseek(fd, 0, SEEK_CUR) == -1 && errno == EBADF && closed_calls == 3);
     CHECK(_commit(fd) == -1 && errno == EBADF && closed_calls == 4);
+    struct _stat64 st;
+    CLOSED(_filelength(fd)); CLOSED(_filelengthi64(fd)); CLOSED(_eof(fd)); CLOSED(_dup(fd)); CLOSED(_dup2(fd, 20)); CLOSED(_dup2(fd, fd));
+    CLOSED(_dup2(0, -5)); CLOSED(_dup2(0, 100000)); CLOSED(_locking(fd, 2 /* _LK_NBLCK */, 1)); CLOSED(_get_osfhandle(fd)); CLOSED(_fstat64(fd, &st));
+    CLOSED(_lseek(-1, 0, SEEK_CUR)); CLOSED(_get_osfhandle(100000)); CLOSED(_filelength(-1)); CLOSED(_chsize(fd, 0)); CLOSED(_chsize(-1, 0));
+    /* _isatty: only a number beyond the table */
+    closed_calls = 0; errno = 0;
+    CHECK(!_isatty(fd) && !closed_calls);
+    CHECK(!_isatty(100000) && errno == EBADF && closed_calls == 1);
+    /* _fileno(stdout) of a GUI program that has none: no handler (bug: _commit said success) */
+    NO_STREAM(_commit(-2)); NO_STREAM(_read(-2, &c, 1)); NO_STREAM(_write(-2, &c, 1)); NO_STREAM(_lseek(-2, 0, SEEK_CUR)); NO_STREAM(_close(-2));
+    NO_STREAM(_filelength(-2)); NO_STREAM(_dup(-2)); NO_STREAM(_dup2(-2, 20)); NO_STREAM(_dup2(0, -2)); NO_STREAM(_fstat64(-2, &st));
+    NO_STREAM(_setmode(-2, _O_BINARY)); NO_STREAM(_chsize(-2, 0)); NO_STREAM(_get_osfhandle(-2));
     _set_invalid_parameter_handler(NULL);
+    /* open ones */
+    fd = _open("lock589.txt", _O_CREAT | _O_RDWR | _O_BINARY, _S_IREAD | _S_IWRITE);
+    int copy = _dup(fd);
+    CHECK(fd >= 0 && copy >= 0 && copy != fd && _write(copy, "abc", 3) == 3 && _filelength(fd) == 3 && _dup2(fd, fd) == 0 && _dup2(fd, copy) == 0);
+    CHECK(_get_osfhandle(fd) != -1 && _fstat64(fd, &st) == 0 && st.st_size == 3 && _eof(copy) == 1 && _commit(fd) == 0);
+    _close(copy); _close(fd); remove("lock589.txt");
 }
 static void test_superseded_unwind(void)
 {
