@@ -120,7 +120,7 @@ bool table_ready()
         size_t size = sizeof(xw_slot) * TT_XWIN_MAX;
         if (fd >= 0) {
             struct stat st;
-            if (fstat(fd, &st) || st.st_uid != getuid() || (st.st_mode & 077) || ((size_t)st.st_size < size && ftruncate(fd, (off_t)size))) { close(fd); fd = -1; }
+            if (fstat(fd, &st) || st.st_uid != getuid() || (st.st_mode & 077) || !tt_fd_fill(fd, size)) { close(fd); fd = -1; }
             if (fd >= 0) p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);   /* (fd stays open: its flock says the table is in use) */
             if (fd >= 0 && p == MAP_FAILED) close(fd);
         }
@@ -1238,7 +1238,7 @@ void ctl_buffer(channel *c, const tt_xp_msg &m)
               && (m.format == 0 /* ARGB8888 */ || m.format == 1 /* XRGB8888 */);
     size_t len = (size_t)m.stride * m.h;
     int fd = ok ? memfd_create("titania-embed", MFD_CLOEXEC | MFD_ALLOW_SEALING) : -1;
-    ok = fd >= 0 && ftruncate(fd, (off_t)len) == 0 && fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) == 0;
+    ok = fd >= 0 && tt_fd_fill(fd, len) && fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL) == 0;
     remote_buf *b = ok ? new remote_buf{ m.id, NULL, (int)m.w, (int)m.h, c, true, NULL } : NULL;
     if (b && !(b->buf = tt_wl_shm_create(fd, (int)m.w, (int)m.h, (int)m.stride, m.format, buffer_released, b))) { delete b; b = NULL; }
     if (b && test_hooks()) {   /* tt_xembed_test reads the pixels; nothing else of ours ever maps them (review 104b L1) */
@@ -1530,7 +1530,7 @@ int tt_xm_test_packet(pid_t pid, const tt_xm_hdr *hdr, const void *data, size_t 
     char ctl[CMSG_SPACE(sizeof(int))] = {};
     if (memfd_size) {
         mfd = memfd_create("titania-xmtest", MFD_CLOEXEC);
-        if (mfd < 0 || ftruncate(mfd, (off_t)memfd_size)) { if (mfd >= 0) close(mfd); close(fd); return -1; }
+        if (mfd < 0 || !tt_fd_fill(mfd, memfd_size)) { if (mfd >= 0) close(mfd); close(fd); return -1; }
         x.flags |= XMF_MEMFD; x.len = (uint32_t)memfd_size;
         m.msg_control = ctl; m.msg_controllen = sizeof ctl;
         cmsghdr *c = CMSG_FIRSTHDR(&m);
@@ -1888,7 +1888,7 @@ bool wev_ready()
         int fd = tt_session_shm_open(name);
         struct stat st;
         if (fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() && !(st.st_mode & 077) &&
-            (st.st_size >= 4096 || !ftruncate(fd, 4096)))
+            tt_fd_fill(fd, 4096))
             p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);   /* (fd stays open: its flock says the page is in use) */
         else if (fd >= 0) close(fd);
     }

@@ -115,7 +115,7 @@ page *map_page()
     int fd = tt_session_shm_name(name, sizeof name, "wnf", &cookie) ? tt_session_shm_open(name) : -1;
     if (fd >= 0) {
         struct stat st;
-        if (!fstat(fd, &st) && st.st_uid == getuid() && !(st.st_mode & 077) && ((size_t)st.st_size >= sizeof(page) || !ftruncate(fd, sizeof(page))))
+        if (!fstat(fd, &st) && st.st_uid == getuid() && !(st.st_mode & 077) && tt_fd_fill(fd, sizeof(page)))
             p = mmap(NULL, sizeof(page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (p == MAP_FAILED) close(fd);   /* (else open for good: its flock says the page is in use, xwindow.cpp's sweep) */
     }

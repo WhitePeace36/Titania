@@ -261,7 +261,7 @@ void tt_wl_set_cursor_image_keyed(uintptr_t handle, uint64_t gen, const uint32_t
     if (!tt_wl_available() || !premul || w <= 0 || h <= 0 || w > 4096 || h > 4096) return;
     size_t stride = (size_t)w * 4, size = stride * (size_t)h;
     int fd = memfd_create("titania-cursor", MFD_CLOEXEC);
-    void *map = fd >= 0 && ftruncate(fd, (off_t)size) == 0 ? mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    void *map = fd >= 0 && tt_fd_fill(fd, size) ? mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
     if (map == MAP_FAILED) {
         if (fd >= 0) close(fd);
         return;

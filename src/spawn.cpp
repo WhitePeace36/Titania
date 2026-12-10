@@ -1117,7 +1117,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     uint32_t imp_cap = (opt.suspended || opt.proc_suspended) ? TT_TOKEN_BLOB_MAX : 0, imp_off = (size + 7) & ~7u;
     if (imp_cap) size = imp_off + imp_cap;
     int mfd = memfd_create("titania-spawn", MFD_CLOEXEC);
-    if (mfd < 0 || ftruncate(mfd, size)) { if (mfd >= 0) close(mfd); close_inh_fds(); return ERROR_NOT_ENOUGH_MEMORY; }
+    if (mfd < 0 || !tt_fd_fill(mfd, size)) { if (mfd >= 0) close(mfd); close_inh_fds(); return ERROR_NOT_ENOUGH_MEMORY; }
     tt_spawn_shared *sh = (tt_spawn_shared *)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
     if (sh == MAP_FAILED) { close(mfd); close_inh_fds(); return ERROR_NOT_ENOUGH_MEMORY; }
     sh->magic = SPAWN_MAGIC; sh->size = size;

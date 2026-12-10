@@ -295,7 +295,7 @@ shared_file *shared_map()
     int fd = tt_session_shm_name(name, sizeof name, "atoms", &cookie) ? tt_session_shm_open(name) : -1;   /* (flocked: xwindow.cpp) */
     if (fd >= 0) {
         struct stat st;
-        if (!fstat(fd, &st) && st.st_uid == getuid() && !(st.st_mode & 077) && ((size_t)st.st_size >= size || !ftruncate(fd, (off_t)size)))
+        if (!fstat(fd, &st) && st.st_uid == getuid() && !(st.st_mode & 077) && tt_fd_fill(fd, size))
             p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         shared_fd = fd;
         if (p == MAP_FAILED || !byte_lock((uint32_t)getpid(), F_OFD_SETLK)) {   /* (no lock: nobody could tell we live) */

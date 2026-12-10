@@ -384,7 +384,7 @@ static void drag_icon_make_locked(const tt_drag_icon *icon)
     size_t size = (size_t)icon->w * icon->h * 4;
     int fd = memfd_create("titania-drag-icon", MFD_CLOEXEC);
     if (fd < 0) return;
-    void *map = ftruncate(fd, (off_t)size) ? MAP_FAILED : mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void *map = tt_fd_fill(fd, size) ? mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
     if (map == MAP_FAILED) { close(fd); return; }
     uint32_t *out = (uint32_t *)map;
     for (size_t i = 0; i < (size_t)icon->w * icon->h; i++) {   /* wl_shm ARGB8888 is premultiplied */

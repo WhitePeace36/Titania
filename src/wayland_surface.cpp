@@ -5,9 +5,10 @@
 
 static struct wl_buffer *solid_buffer(uint32_t argb, int w, int h)
 {
+    if (w <= 0 || h <= 0) return NULL;
     int stride = w * 4, size = stride * h;
     int fd = memfd_create("titania-bg", MFD_CLOEXEC);
-    if (fd < 0 || ftruncate(fd, size) < 0) { if (fd >= 0) close(fd); return NULL; }
+    if (fd < 0 || !tt_fd_fill(fd, (size_t)size)) { if (fd >= 0) close(fd); return NULL; }
     uint32_t *px = ((uint32_t*)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
     if (px == MAP_FAILED) { close(fd); return NULL; }
     for (int i = 0; i < w * h; i++) px[i] = argb;
@@ -500,7 +501,7 @@ static bool gdi_buf_create(tt_wl_window::gdi_buf *g, int w, int h, bool alpha)
 {
     size_t size = (size_t)w * h * 4;
     int fd = memfd_create("titania-gdi", MFD_CLOEXEC);
-    if (fd < 0 || ftruncate(fd, (off_t)size) < 0) { if (fd >= 0) close(fd); return false; }
+    if (fd < 0 || !tt_fd_fill(fd, size)) { if (fd >= 0) close(fd); return false; }
     void *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (px == MAP_FAILED) { close(fd); return false; }
     struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)size);
@@ -1077,7 +1078,7 @@ static void apply_icon(struct tt_wl_window *ww)
         size_t total = 0;
         for (const tt_wl_icon_image &i : *imgs) total += (size_t)i.size * i.size * 4;
         int fd = memfd_create("titania-icon", MFD_CLOEXEC);
-        void *map = fd >= 0 && total <= INT32_MAX && ftruncate(fd, (off_t)total) == 0 ? mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+        void *map = fd >= 0 && total > 0 && total <= INT32_MAX && tt_fd_fill(fd, total) ? mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
         if (map == MAP_FAILED) { if (fd >= 0) close(fd); return; }
         struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)total);
         struct xdg_toplevel_icon_v1 *icon = xdg_toplevel_icon_manager_v1_create_icon(ti_icon.mgr);

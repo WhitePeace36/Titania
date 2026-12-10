@@ -216,7 +216,7 @@ int tt_vm_gen_fd(void)
     if (vm_gen_memfd < 0) {
         int fd = (int)syscall(SYS_memfd_create, "titania-vmgen", 1u /* MFD_CLOEXEC */ | 2u /* MFD_ALLOW_SEALING */);
         void *p = MAP_FAILED;
-        if (fd >= 0 && !ftruncate(fd, 4096)) p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (fd >= 0 && tt_fd_fill(fd, 4096)) p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (p != MAP_FAILED) {
             fcntl(fd, 1033 /* F_ADD_SEALS */, 2 | 4 | 1 /* F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL */);
             tt_vm_hide_range(p, 4096);

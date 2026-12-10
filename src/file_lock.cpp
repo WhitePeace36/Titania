@@ -125,7 +125,8 @@ bool tt_fd_fill(int fd, size_t size)
 {
     int e;
     do e = posix_fallocate(fd, 0, (off_t)size); while (e == EINTR);
-    return !e;
+    if (e) { errno = e; return false; }
+    return true;
 }
 /* a session page in /dev/shm (also user32's input word): ours only (no link, our uid, no group or other bits) and
  * at least one page long, else NULL: another user's file could otherwise be zeroed (no cross-process

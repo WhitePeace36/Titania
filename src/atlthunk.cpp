@@ -34,7 +34,7 @@ bool alloc_slab(ThunkSlab &slab)
 {
     int fd = memfd_create("titania_atlthunk", MFD_CLOEXEC);
     if (fd >= 0) {
-        if (ftruncate(fd, (off_t)THUNK_PAGE_SIZE) == 0) {
+        if (tt_fd_fill(fd, THUNK_PAGE_SIZE)) {
             void *rw = tt_vm_mmap_user(THUNK_PAGE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
             void *rx = tt_vm_mmap_user(THUNK_PAGE_SIZE, PROT_READ | PROT_EXEC,  MAP_SHARED, fd, 0);
             close(fd);
