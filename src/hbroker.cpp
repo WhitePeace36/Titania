@@ -540,7 +540,8 @@ bool serve(int c, bool need_pidfd)
         uint64_t hi = q.hi;
         if (m.access == 0x14Cu && (!hi || hi > 0xFFFFFFFFull)) hi = 0xFFFFFFFFull;   /* a 32-bit caller: what it can address */
         void *addr = (void *)(uintptr_t)q.addr;
-        if (q.addr != (uint64_t)(uintptr_t)q.addr || q.size != (uint64_t)(SIZE_T)q.size) { err = ERROR_INVALID_PARAMETER; a.ntst = 0xC000000Du; }
+        if (m.handle == TT_VM_CREATE_THREAD && m.access != (TT_64 ? 0x8664u : 0x14Cu)) { err = ERROR_NOT_SUPPORTED; a.ntst = 0xC00000BBu; }
+        else if (q.addr != (uint64_t)(uintptr_t)q.addr || q.size != (uint64_t)(SIZE_T)q.size) { err = ERROR_INVALID_PARAMETER; a.ntst = 0xC000000Du; }
         else switch (m.handle) {
         case TT_VM_ALLOC: {
             void *p = NULL;
@@ -582,12 +583,14 @@ bool serve(int c, bool need_pidfd)
         }
         case TT_VM_HCOUNT: a.addr = (uint64_t)tt_handle_enum(NULL, 0, false); break;
         case TT_VM_CREATE_THREAD: {
-            if (m.access != (TT_64 ? 0x8664u : 0x14Cu)) { err = ERROR_NOT_SUPPORTED; a.ntst = 0xC00000BBu; break; }
             if (!q.addr) { err = 998 /* ERROR_NOACCESS */; a.ntst = 0xC0000005u; break; }
             if (q.hi != (uint64_t)(SIZE_T)q.hi) { err = ERROR_INVALID_PARAMETER; a.ntst = 0xC000000Du; break; }
+            /* Always start suspended so the thread cannot exit before the caller opens its remote handle;
+             * the caller resumes it via TT_MT_RESUME once tt_rthread_open_access succeeds. */
             DWORD tid = 0, cerr = 0;
+            DWORD safe_flags = (q.type & 0x10000u /* STACK_SIZE_PARAM_IS_A_RESERVATION */) | 4u /* CREATE_SUSPENDED */;
             HANDLE th = tt_thread_create_internal((SIZE_T)q.hi, (DWORD (WINAPI *)(void *))(uintptr_t)q.addr,
-                                                  (void *)(uintptr_t)q.size, q.type, &tid, &cerr);
+                                                  (void *)(uintptr_t)q.size, safe_flags, &tid, &cerr);
             if (!th) {
                 err = cerr ? cerr : ERROR_NOT_ENOUGH_MEMORY;
                 a.ntst = err == ERROR_ACCESS_DENIED ? 0xC0000022u : err == ERROR_INVALID_PARAMETER ? 0xC000000Du : 0xC0000017u;
@@ -596,10 +599,6 @@ bool serve(int c, bool need_pidfd)
             if (q.prot & 1u /* HIDE_FROM_DEBUGGER */) {
                 tt::Ref tr = tt::handle(th, TT_OBJ_THREAD);
                 if (tr && tr->u.thread.t) tr->u.thread.t->dbg_hidden = true;
-                if (!(q.prot & 2u /* caller_suspended */)) {
-                    DWORD prev = 0;
-                    tt_thread_op_by_id(tid, TT_MT_RESUME, 0, NULL, &prev, NULL);
-                }
             }
             tt_handle_close(th);
             a.addr = (uint64_t)tid;

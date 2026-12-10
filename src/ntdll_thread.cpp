@@ -131,7 +131,7 @@ NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool
     if (rpid) {
         uint64_t rtid = 0;
         NTSTATUS ntst = 0;
-        DWORD rprot = (hide_dbg ? 1u : 0u) | (suspended ? 2u : 0u);
+        DWORD rprot = hide_dbg ? 1u : 0u;
         DWORD err = tt_hbroker_vm(rpid, TT_VM_CREATE_THREAD, (uintptr_t)start, (uintptr_t)arg, ct_flags, rprot,
                                   (uint64_t)req_stack, &rtid, NULL, &ntst);
         if (err) {
@@ -140,11 +140,22 @@ NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool
                    err == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED :
                    err == ERROR_INVALID_PARAMETER ? ST_INVALID_PARAMETER : ST_NO_MEMORY;
         }
-        HANDLE h = tt_rthread_open_access((DWORD)rpid, (DWORD)rtid, tt_thread_rights(track_access ? access : 0x1FFFFFu));
-        if (!h) return ST_NO_MEMORY;
+        HANDLE h = NULL;
+        {
+            KeepLastError keep;
+            h = tt_rthread_open_access((DWORD)rpid, (DWORD)rtid, tt_thread_rights(track_access ? access : 0x1FFFFFu));
+        }
+        if (!h) {
+            tt_hbroker_tthread(rpid, (DWORD)rtid, TT_MT_TERMINATE, 0, NULL, 0, 0, NULL, NULL, NULL, NULL);
+            return ST_NO_MEMORY;
+        }
         if (inherit) tt_handle_set_flags(h, 1, 1);
         if (cid_out) { cid_out->UniqueProcess = (HANDLE)(ULONG_PTR)rpid; cid_out->UniqueThread = (HANDLE)(ULONG_PTR)rtid; }
         if (teb_out) *teb_out = NULL;
+        if (!suspended) {
+            DWORD prev = 0;
+            tt_hbroker_tthread(rpid, (DWORD)rtid, TT_MT_RESUME, 0, NULL, 0, 0, &prev, NULL, NULL, NULL);
+        }
         *out = h;
         return ST_SUCCESS;
     }
