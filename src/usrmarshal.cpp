@@ -1147,7 +1147,12 @@ extern "C" WINAPI unsigned char *tt_HGLOBAL_UserMarshal(ULONG *flags, unsigned c
         if (ww.err) raise(ww.err);
         return ww.p;
     }
-    DWORD rid = (DWORD)(ULONG_PTR)*h;
+    DWORD rid = 0;
+    if (*h) {
+        uint32_t low = 0;
+        memcpy(&low, h, sizeof(low));
+        rid = low ? low : 1u;
+    }
     if (!ww.put<DWORD>(WDT_REMOTE_CALL) || !ww.put<DWORD>(rid)) { raise(ww.err); return ww.p; }
     if (!*h) return ww.p;
     SIZE_T sz = api<gsize_t>("kernel32", "GlobalSize")(*h);

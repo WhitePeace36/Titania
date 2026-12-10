@@ -898,6 +898,7 @@ public:
             HRESULT hr = rd->GetComparisonData(data + pos, max - pos, &n);
             rd->Release();
             if (hr < 0) { *got = hr == E_OUTOFMEMORY ? pos + n : 0; return hr; }
+            if (n > max - pos) { *got = 0; return E_OUTOFMEMORY; }
             pos += n;
         }
         *got = pos;
