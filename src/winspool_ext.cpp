@@ -11,6 +11,7 @@
  *   - printui (1 export): PrintUIEntryW command-line printer administration.
  */
 #include "print_internal.h"
+#include "nls.h"
 #include "ui.h"
 #include <algorithm>
 #include <atomic>
@@ -62,7 +63,7 @@ static tt_wstr w_of(const char16_t *s) { return tt_wstr((const WCHAR *)s); }
 static tt_wstr lower_w(const tt_wstr &s)
 {
     tt_wstr r = s;
-    for (WCHAR &c : r) c = (WCHAR)towlower(c);
+    for (WCHAR &c : r) c = (WCHAR)tt_downcase16_hot(c);
     return r;
 }
 static bool is_local_server(const WCHAR *name)

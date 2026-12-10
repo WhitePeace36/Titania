@@ -4,6 +4,7 @@
  * temporary item properties, and A/W shell32 aliases.
  */
 #include "shell32_ns.h"
+#include "nls.h"
 
 #include <ctype.h>
 #include <pthread.h>
@@ -143,7 +144,7 @@ wstr norm_path_cmp(const wstr &s)
     for (WCHAR c : s) {
         if (c == u'/') c = u'\\';
         if (c >= u'A' && c <= u'Z') c = (WCHAR)(c + 32);
-        else if (c > 0x7F) c = (WCHAR)towlower(c);
+        else if (c > 0x7F) c = (WCHAR)tt_downcase16_hot(c);
         out.push_back(c);
     }
     while (out.size() > 1 && out.back() == u'\\' && !(out.size() == 3 && out[1] == u':'))
@@ -187,7 +188,7 @@ int wcsicmp_s32(const wstr &a, const wstr &b)
 {
     size_t n = a.size() < b.size() ? a.size() : b.size();
     for (size_t i = 0; i < n; i++) {
-        WCHAR x = (WCHAR)towlower(a[i]), y = (WCHAR)towlower(b[i]);
+        WCHAR x = (WCHAR)tt_downcase16_hot(a[i]), y = (WCHAR)tt_downcase16_hot(b[i]);
         if (x != y) return x < y ? -1 : 1;
     }
     return a.size() < b.size() ? -1 : (a.size() > b.size() ? 1 : 0);

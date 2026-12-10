@@ -10,6 +10,7 @@
  *  - Exact VT_NULL propagation and DISP_E_OVERFLOW / DISP_E_DIVBYZERO / DISP_E_TYPEMISMATCH errors.
  */
 #include "oaidl.h"
+#include "nls.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -619,7 +620,7 @@ static WINAPI HRESULT tt_VarParseNumFromStr(const WCHAR *strIn, LCID lcid, ULONG
     auto match_curr = [&]() -> bool {
         if (curr_len <= 0) return false;
         for (int i = 0; i < curr_len; i++) {
-            if (towlower(p[i]) != towlower(curr_buf[i])) return false;
+            if (tt_downcase16_hot(p[i]) != tt_downcase16_hot(curr_buf[i])) return false;
         }
         p += curr_len;
         outFlags |= NUMPRS_CURRENCY;

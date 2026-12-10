@@ -17,6 +17,7 @@
  * the GetPrinter levels report, AddPrinter/forms changes, and the XPS print APIs.
  */
 #include "print_internal.h"
+#include "nls.h"
 #include "ui.h"
 #include <dlfcn.h>
 #include <errno.h>
@@ -63,7 +64,7 @@ static std::string to_acp(const tt_wstr &s) { tt::A8 a(s.c_str()); return a.c_st
 static bool same_name(const tt_wstr &a, const WCHAR *b)
 {
     size_t i = 0;
-    for (; i < a.size() && b[i]; i++) if (towlower(a[i]) != towlower(b[i])) return false;
+    for (; i < a.size() && b[i]; i++) if (tt_downcase16_hot(a[i]) != tt_downcase16_hot(b[i])) return false;
     return i == a.size() && !b[i];
 }
 static size_t wlen(const WCHAR *s) { size_t n = 0; while (s[n]) n++; return n; }

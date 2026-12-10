@@ -5,6 +5,7 @@
  * CryptVerifyCertificateSignature(Ex)) and public key import (CryptImportPublicKeyInfo(Ex/Ex2)).
  */
 #include "crypt_int.h"
+#include "nls.h"
 #include <openssl/rsa.h>
 #include <openssl/ec.h>
 #include <openssl/core_names.h>
@@ -640,7 +641,7 @@ static WINAPI BOOL tt_CryptImportPublicKeyInfoEx2(DWORD enc, const SPKI *spki, D
 
 /* ================================================================== finding certificates */
 namespace {
-std::vector<WCHAR> lower(std::vector<WCHAR> v) { for (auto &c : v) if (c < 128) c = (WCHAR)tolower(c); else c = (WCHAR)towlower(c); return v; }
+std::vector<WCHAR> lower(std::vector<WCHAR> v) { for (auto &c : v) if (c < 128) c = (WCHAR)tolower(c); else c = (WCHAR)tt_downcase16_hot(c); return v; }
 bool wcontains(const std::vector<WCHAR> &hay, const std::vector<WCHAR> &needle)
 {
     if (needle.empty()) return true;

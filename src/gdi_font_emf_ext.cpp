@@ -21,6 +21,7 @@
  *     gdiPlaySpoolStream
  */
 #include "titania.h"
+#include "nls.h"
 #include "gdi_internal.h"
 #include "print.h"
 #include "user.h"
@@ -295,7 +296,7 @@ std::string u16_to_acp(const std::u16string &w)
 std::u16string lower_u16(const std::u16string &s)
 {
     std::u16string r = s;
-    for (char16_t &c : r) c = (char16_t)towlower((wint_t)c);
+    for (char16_t &c : r) c = (char16_t)tt_downcase16_hot((wint_t)c);
     return r;
 }
 

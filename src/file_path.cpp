@@ -1,6 +1,7 @@
 /* file_path.cpp: path-based APIs (delete, attributes, move, copy), directories, full paths, drives and volumes,
  * FindFirstFile, the A functions (split from file.cpp) */
 #include "file_internal.h"
+#include "nls.h"
 
 /* ------------------------------------------------------------------ path-based APIs */
 
@@ -160,7 +161,7 @@ static char *case_change_target(char *ub, const char *b)
     while (c > b && c[-1] != '\\' && c[-1] != '/' && c[-1] != ':') c--;
     size_t n = strlen(c);
     while (n && (c[n - 1] == '.' || c[n - 1] == ' ')) n--;
-    if (!n || n != strlen(name) || !memcmp(c, name, n) || strncasecmp(c, name, n)) return ub;   /* same, or not a pure case change */
+    if (!n || n != strlen(name) || !memcmp(c, name, n) || !tt_name_eq(c, n, name, n)) return ub;   /* same, or not a pure case change */
     memcpy(name, c, n);
     return ub;
 }
@@ -169,7 +170,7 @@ static bool case_variant(const char *ua, const char *ub)
 {
     const char *sa = strrchr(ua, '/'), *sb = strrchr(ub, '/');
     size_t da = sa ? (size_t)(sa - ua) + 1 : 0, db = sb ? (size_t)(sb - ub) + 1 : 0;
-    return da == db && !memcmp(ua, ub, da) && strcmp(ua + da, ub + db) && !strcasecmp(ua + da, ub + db);
+    return da == db && !memcmp(ua, ub, da) && strcmp(ua + da, ub + db) && tt_name_eq(ua + da, strlen(ua + da), ub + db, strlen(ub + db));
 }
 /* the case change of ua to ub (case_variant). On a case-sensitive host directory ub does not exist yet: one atomic
  * rename(2). A case-insensitive one (vfat, exFAT, ext4/f2fs/tmpfs casefold) finds ub as the same entry, and rename(2)
@@ -763,7 +764,7 @@ static bool case_alias_target(const char *full, const char *name)
     ssize_t n = readlink(full, t, sizeof t - 1);
     if (n <= 0) return false;
     t[n] = 0;
-    return !strchr(t, '/') && !strcasecmp(t, name) && strcmp(t, name);
+    return !strchr(t, '/') && tt_name_eq(t, strlen(t), name, strlen(name)) && strcmp(t, name);
 }
 bool tt_dir_case_alias(const char *dir, const struct dirent *e)
 {

@@ -12,6 +12,7 @@
  */
 #include "titania.h"
 #include "shell32_ns.h"
+#include "nls.h"
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -32,7 +33,7 @@ constexpr DWORD FILE_ATTRIBUTE_READONLY_ = 1, FILE_ATTRIBUTE_HIDDEN_ = 2, FILE_A
 
 ustr U(const char *s) { ustr r; for (; *s; s++) r += (char16_t)(unsigned char)*s; return r; }
 const WCHAR *W(const ustr &s) { return (const WCHAR *)s.c_str(); }
-ustr lower(ustr s) { for (auto &c : s) c = (char16_t)towlower(c); return s; }
+ustr lower(ustr s) { for (auto &c : s) c = (char16_t)tt_downcase16_hot(c); return s; }
 bool reg_string(HKEY root, const ustr &key, const WCHAR *value, ustr *out)
 {
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
@@ -71,7 +72,7 @@ ustr type_name(const item &it)
         { ".exe", "Application" }, { ".dll", "Application extension" }, { ".lnk", "Shortcut" }, { ".txt", "Text Document" },
         { ".bat", "Windows Batch File" }, { ".ini", "Configuration settings" }, { ".url", "Internet Shortcut" } };
     for (const auto &b : builtin) if (it.ext == U(b.ext)) return U(b.name);
-    if (it.ext.size() > 1) { ustr e = it.ext.substr(1); for (auto &c : e) c = (char16_t)towupper(c); return e + u" File"; }
+    if (it.ext.size() > 1) { ustr e = it.ext.substr(1); for (auto &c : e) c = (char16_t)tt_upcase16_hot(c); return e + u" File"; }
     return u"File";
 }
 ustr display_name(const item &it)

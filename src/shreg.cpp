@@ -4,6 +4,7 @@
  * smaller SHReg* helpers (paths, integers, CLSID keys, duplicated handles).
  */
 #include "titania.h"
+#include "nls.h"
 #include "com.h"
 #include <string>
 #include <unordered_set>
@@ -221,7 +222,7 @@ static BOOL to_bool(DWORD type, const BYTE *d, DWORD n, BOOL def)
     if (type == REG_SZ_) {
         std::u16string s((const char16_t *)d, n / 2);
         while (!s.empty() && !s.back()) s.pop_back();
-        for (auto &c : s) c = (char16_t)towlower(c);
+        for (auto &c : s) c = (char16_t)tt_downcase16_hot(c);
         if (s == u"yes" || s == u"true" || s == u"1") return TRUE;
         if (s == u"no" || s == u"false" || s == u"0") return FALSE;
         return def;
@@ -376,7 +377,7 @@ std::vector<std::u16string> names(HANDLE k, bool keys)
 std::u16string lower_u16(const std::u16string &s)
 {
     std::u16string r = s;
-    for (auto &c : r) c = (char16_t)towlower(c);
+    for (auto &c : r) c = (char16_t)tt_downcase16_hot(c);
     return r;
 }
 /* SHREGENUM_BOTH: O(N) merged, deduplicated list (HKCU first, then HKLM entries not in HKCU) */

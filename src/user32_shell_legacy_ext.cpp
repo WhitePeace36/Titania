@@ -6,6 +6,7 @@
  */
 #include "user32_internal.h"
 #include "proclist.h"
+#include "nls.h"
 #include <limits.h>
 #include <pthread.h>
 #include <string>
@@ -484,7 +485,7 @@ static bool query_user_obj_name_lower(HANDLE h, std::u16string &out)
     if (!ok) return false;
     out.clear();
     for (size_t i = 0; i < 127 && buf[i]; i++) {
-        out.push_back((char16_t)towlower(buf[i]));
+        out.push_back((char16_t)tt_downcase16_hot(buf[i]));
     }
     return !out.empty();
 }

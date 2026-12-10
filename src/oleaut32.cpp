@@ -9,6 +9,7 @@
  * date text convert exactly in src/oleaut32_num.cpp.
  */
 #include "oaidl.h"
+#include "nls.h"
 #include <math.h>
 #include <new>
 #include <wchar.h>
@@ -59,7 +60,7 @@ static WINAPI HRESULT tt_VarBstrCmp(BSTR a, BSTR b, LCID lcid, ULONG flags)
     if (!a && !b) return VARCMP_EQ;
     for (UINT i = 0; i < la && i < lb; i++) {
         WCHAR x = a[i], y = b[i];
-        if (flags & 1 /* NORM_IGNORECASE */) { x = (WCHAR)towlower(x); y = (WCHAR)towlower(y); }
+        if (flags & 1 /* NORM_IGNORECASE */) { x = (WCHAR)tt_downcase16_hot(x); y = (WCHAR)tt_downcase16_hot(y); }
         if (x != y) return x < y ? VARCMP_LT : VARCMP_GT;
     }
     return la == lb ? VARCMP_EQ : la < lb ? VARCMP_LT : VARCMP_GT;
@@ -311,7 +312,7 @@ static HRESULT to_num(const VARIANT *v, num *n)
     case VT_BSTR: {
         /* "True"/"False" are accepted for numbers too */
         WCHAR t[] = { 't', 'r', 'u', 'e', 0 }, f[] = { 'f', 'a', 'l', 's', 'e', 0 };
-        auto eq = [](const WCHAR *a, const WCHAR *b) { for (; *a && *b; a++, b++) if (towlower(*a) != *b) return false; return !*a && !*b; };
+        auto eq = [](const WCHAR *a, const WCHAR *b) { for (; *a && *b; a++, b++) if (tt_downcase16_hot(*a) != *b) return false; return !*a && !*b; };
         if (v->bstrVal && eq(v->bstrVal, t)) { n->i = -1; break; }
         if (v->bstrVal && eq(v->bstrVal, f)) { n->i = 0; break; }
         return parse_wide_number(v->bstrVal, n);

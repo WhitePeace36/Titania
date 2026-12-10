@@ -1,5 +1,6 @@
 /* process_env.cpp: Windows<->Unix path mapping, the prefix, the environment and its APIs, the command line (split from process.cpp) */
 #include "process_internal.h"
+#include "nls.h"
 #include <list>
 #include <unordered_map>
 #include <sys/file.h>
@@ -68,15 +69,6 @@ CiDirCache &ci_cache()
     static CiDirCache *c = new CiDirCache;   /* intentional leak: safe during process teardown */
     return *c;
 }
-std::string ascii_lower(const char *s, size_t n)
-{
-    std::string out(n, '\0');
-    for (size_t i = 0; i < n; i++) {
-        unsigned char c = (unsigned char)s[i];
-        out[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : (char)c;
-    }
-    return out;
-}
 bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_comp[NAME_MAX + 1],
                    const struct stat *pre_st)
 {
@@ -85,7 +77,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
     else if (stat(dir_path, &dst) != 0) return false;
     if (!S_ISDIR(dst.st_mode)) return false;
 
-    std::string low = ascii_lower(comp, cl);
+    std::string low = tt_name_fold(comp, cl);
     CiDirKey key{ dst.st_dev, dst.st_ino };
     CiDirCache &c = ci_cache();
     {
@@ -137,7 +129,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
     struct dirent *de;
     if (!cacheable) {
         while ((de = readdir(d))) {
-            if (!strcasecmp(de->d_name, comp)) {
+            if (tt_name_eq(de->d_name, strlen(de->d_name), comp, cl)) {
                 snprintf(out_comp, NAME_MAX + 1, "%s", de->d_name);
                 matched = true;
                 break;
@@ -151,7 +143,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
         const char *dn = de->d_name;
         if (dn[0] == '.' && (dn[1] == '\0' || (dn[1] == '.' && dn[2] == '\0'))) continue;
         size_t dl = strlen(dn);
-        if (!matched && dl == cl && !strcasecmp(dn, comp)) {
+        if (!matched && tt_name_eq(dn, dl, comp, cl)) {
             size_t rl = dl <= NAME_MAX ? dl : NAME_MAX;
             memcpy(out_comp, dn, rl);
             out_comp[rl] = '\0';
@@ -163,7 +155,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
                 cacheable = false;
                 if (matched) break;
             } else {
-                names.emplace(ascii_lower(dn, dl), std::string(dn, dl));
+                names.emplace(tt_name_fold(dn, dl), std::string(dn, dl));
             }
         } else if (matched) {
             break;
@@ -1241,6 +1233,13 @@ int tt_process::env_find(const char *name, size_t nl)
 {
     for (int i = 0; i < tt_env_n; i++)
         if (!strncasecmp(tt_env[i], name, nl) && tt_env[i][nl] == '=') return i;
+    /* a name with other letters than ASCII: Windows' case mapping */
+    for (size_t k = 0; k < nl; k++) {
+        if ((signed char)name[k] >= 0) continue;
+        for (int i = 0; i < tt_env_n; i++)
+            if (const char *eq = strchr(tt_env[i], '='); eq && eq != tt_env[i] && tt_name_eq(tt_env[i], (size_t)(eq - tt_env[i]), name, nl)) return i;
+        break;
+    }
     return -1;
 }
 

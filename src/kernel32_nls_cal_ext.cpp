@@ -307,10 +307,7 @@ static void append_u16_uint(std::u16string &out, uint64_t val, int min_digits)
 
 static WCHAR fold_lower_u16(WCHAR c)
 {
-    if (c < 0x80u) return (c >= 'A' && c <= 'Z') ? (WCHAR)(c + 32u) : c;
-    WCHAR out = c;
-    if (tt_nls_case(tt_nls_invariant(), false, &c, 1, &out, 1) == 1) return out;
-    return c;
+    return tt_downcase16_hot(c);   /* names, not text: no linguistic rule */
 }
 
 static bool u16_ieq(const std::u16string &a, const std::u16string &b)

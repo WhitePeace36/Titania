@@ -8,6 +8,7 @@
  * namespace) so GCC -O2 cannot IPA-devirtualize guest vtable calls.
  */
 #include "titania.h"
+#include "nls.h"
 #include "com.h"
 #include "oleauto.h"
 #include <ctype.h>
@@ -2388,8 +2389,8 @@ static WINAPI BOOL tt_FPropContainsProp(const SPropValue *lpDest, const SPropVal
         size_t dl = tt_wcslen(d), sl = tt_wcslen(s);
         auto eq_n = [&](const WCHAR *a, const WCHAR *b, size_t n) {
             for (size_t i = 0; i < n; i++) {
-                wint_t ca = nocase ? towlower(a[i]) : a[i];
-                wint_t cb = nocase ? towlower(b[i]) : b[i];
+                wint_t ca = nocase ? tt_downcase16_hot(a[i]) : a[i];
+                wint_t cb = nocase ? tt_downcase16_hot(b[i]) : b[i];
                 if (ca != cb) return false;
             }
             return true;

@@ -14,6 +14,7 @@
  * (WM_MENUCOMMAND with MNS_NOTIFYBYPOS) or returned (TPM_RETURNCMD).
  */
 #include "ui.h"
+#include "nls.h"
 bool tt_window_popups_free(HWND owner);   /* user32.cpp: popups are xdg_popups, not drawn into the owner */
 #include <wctype.h>
 #include <algorithm>
@@ -1153,7 +1154,7 @@ WCHAR mnemonic(const item &i)
     for (size_t k = 0; k + 1 < i.text.size(); k++) {
         if (i.text[k] != u'&') continue;
         if (i.text[k + 1] == u'&') { k++; continue; }
-        return (WCHAR)towupper(i.text[k + 1]);
+        return (WCHAR)tt_upcase16_hot(i.text[k + 1]);
     }
     return 0;
 }
@@ -1218,7 +1219,7 @@ void character(tracker *t, WCHAR ch)
 {
     menu *m = t->pops.empty() ? t->bar : t->pops.back().m;
     if (!m || !ch || m->items.empty()) return;
-    WCHAR up = (WCHAR)towupper(ch);
+    WCHAR up = (WCHAR)tt_upcase16_hot(ch);
     int start = t->pops.empty() ? t->bar_sel : t->pops.back().sel, n = (int)m->items.size(), found = -1, count = 0;
     for (int k = 1; k <= n; k++) {
         int i = ((start < 0 ? -1 : start) + k) % n;
@@ -1391,7 +1392,7 @@ void tt_menu_track_key(HWND h, WCHAR ch)
     tracker t; t.owner = mw; t.barwnd = mw; t.bar = m;
     int found = -1;
     if (ch) {
-        WCHAR up = (WCHAR)towupper(ch);
+        WCHAR up = (WCHAR)tt_upcase16_hot(ch);
         for (size_t k = 0; k < m->items.size() && found < 0; k++) if (mnemonic(m->items[k]) == up) found = (int)k;
         if (found < 0) { UI("user32", MessageBeep, BOOL (WINAPI *)(UINT)); MessageBeep_(0); return; }
     }

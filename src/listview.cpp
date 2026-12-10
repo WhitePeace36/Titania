@@ -19,6 +19,7 @@
  * lines, check boxes.
  */
 #include "ui.h"
+#include "nls.h"
 #include "controls_ref.h"
 #include <algorithm>
 #include <string>
@@ -1291,7 +1292,7 @@ void type_ahead(listview *v, WCHAR ch)
     v->search_time = now;
     v->search += (char16_t)ch;
     int n = count(v), start = valid(v, v->focus) ? v->focus : -1;
-    bool same = v->search.size() > 1 && std::all_of(v->search.begin(), v->search.end(), [&](char16_t c) { return towlower(c) == towlower(v->search[0]); });
+    bool same = v->search.size() > 1 && std::all_of(v->search.begin(), v->search.end(), [&](char16_t c) { return tt_downcase16_hot(c) == tt_downcase16_hot(v->search[0]); });
     std::u16string want = same ? v->search.substr(0, 1) : v->search;
     for (int k = 0; k < n; k++) {
         int i = (start + (same || v->search.size() == 1 ? 1 : 0) + k + n) % n;

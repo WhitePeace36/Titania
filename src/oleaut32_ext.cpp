@@ -7,6 +7,7 @@
  * (ICreateTypeLib2 / ICreateTypeInfo2 with MSFT .tlb writer round-tripping through LoadTypeLib).
  */
 #include "oaidl.h"
+#include "nls.h"
 #include "istream.h"
 #include "snap_enum.h"
 #include <math.h>
@@ -331,7 +332,7 @@ bool wci_eq(const WCHAR *a, const char *b)
 {
     if (!a || !b) return false;
     while (*a && *b) {
-        if (towlower(*a) != towlower((WCHAR)(unsigned char)*b)) return false;
+        if (tt_downcase16_hot(*a) != tt_downcase16_hot((WCHAR)(unsigned char)*b)) return false;
         a++; b++;
     }
     return *a == 0 && *b == 0;
@@ -398,10 +399,10 @@ HRESULT format_date_pattern(DATE dt, const WCHAR *fmt, LCID lcid, BSTR *out)
             res += is_pm ? (upper ? u"P" : u"p") : (upper ? u"A" : u"a");
             p += 3; continue;
         }
-        WCHAR c = (WCHAR)towlower(*p);
+        WCHAR c = (WCHAR)tt_downcase16_hot(*p);
         if (c == 'y' || c == 'm' || c == 'd' || c == 'h' || c == 'n' || c == 's') {
             int cnt = 0;
-            while (*p && (WCHAR)towlower(*p) == c) { cnt++; p++; }
+            while (*p && (WCHAR)tt_downcase16_hot(*p) == c) { cnt++; p++; }
             if (c == 'y') {
                 if (cnt >= 4) app_num(ud.st.wYear, 4);
                 else if (cnt >= 2) app_num(ud.st.wYear % 100, 2);
@@ -740,7 +741,7 @@ static WINAPI HRESULT tt_VarFormatFromTokens(VARIANT *pvarIn, WCHAR *pstrFormat,
             if (*q == qc) q++;
             continue;
         }
-        WCHAR c = (WCHAR)towlower(*q++);
+        WCHAR c = (WCHAR)tt_downcase16_hot(*q++);
         if (c == '0' || c == '#') has_num_spec = true;
         else if (c == 'y' || c == 'm' || c == 'd' || c == 'h' || c == 'n' || c == 's') has_date_spec = true;
         else if (c == '@' || c == '&' || c == '<' || c == '>') has_str_spec = true;
@@ -771,8 +772,8 @@ static WINAPI HRESULT tt_VarFormatFromTokens(VARIANT *pvarIn, WCHAR *pstrFormat,
         if (sv.bstrVal) {
             for (const WCHAR *s = sv.bstrVal; *s; s++) {
                 WCHAR ch = *s;
-                if (to_lo) ch = (WCHAR)towlower(ch);
-                else if (to_hi) ch = (WCHAR)towupper(ch);
+                if (to_lo) ch = (WCHAR)tt_downcase16_hot(ch);
+                else if (to_hi) ch = (WCHAR)tt_upcase16_hot(ch);
                 res.push_back((char16_t)ch);
             }
         }
@@ -2159,7 +2160,7 @@ static WINAPI HRESULT tt_OleLoadPicturePath(WCHAR *szURLorPath, IUnknown *punkCa
     /* Strip file:// prefix if present */
     static const WCHAR file_pfx[] = { 'f','i','l','e',':','/','/',0 };
     bool is_file_url = true;
-    for (int i = 0; i < 7; i++) if (towlower(path[i]) != file_pfx[i]) { is_file_url = false; break; }
+    for (int i = 0; i < 7; i++) if (tt_downcase16_hot(path[i]) != file_pfx[i]) { is_file_url = false; break; }
     if (is_file_url) {
         path += 7;
         if (*path == '/') path++;
@@ -2332,7 +2333,7 @@ bool wci_eq_w(const WCHAR *a, const WCHAR *b)
 {
     if (!a || !b) return false;
     while (*a && *b) {
-        if (towlower(*a) != towlower(*b)) return false;
+        if (tt_downcase16_hot(*a) != tt_downcase16_hot(*b)) return false;
         a++; b++;
     }
     return *a == 0 && *b == 0;

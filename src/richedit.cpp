@@ -35,6 +35,7 @@
  * display.
  */
 #include "ui.h"
+#include "nls.h"
 #include "com.h"
 #include "richedit.h"
 #include <algorithm>
@@ -443,7 +444,7 @@ void layout(re *e)
         const font_info &fi = font_for(e, dc, f);
         g.select(fi.font);
         std::u16string s = d.text.substr((size_t)i, (size_t)(j - i));
-        if (c.effects & (CFE_ALLCAPS | CFE_SMALLCAPS)) for (auto &ch : s) ch = (char16_t)towupper(ch);
+        if (c.effects & (CFE_ALLCAPS | CFE_SMALLCAPS)) for (auto &ch : s) ch = (char16_t)tt_upcase16_hot(ch);
         dx.assign(s.size(), 0);
         SIZE sz = {};
         int fit = 0;
@@ -827,7 +828,7 @@ void paint(re *e, HDC dc)
                               (cf.effects & CFE_AUTOCOLOR) ? syscolor(COLOR_WINDOWTEXT) : cf.color;
                 g.fg(fg);
                 std::u16string s = d.text.substr((size_t)i, (size_t)(j - i));
-                if (cf.effects & (CFE_ALLCAPS | CFE_SMALLCAPS)) for (auto &ch2 : s) ch2 = (char16_t)towupper(ch2);
+                if (cf.effects & (CFE_ALLCAPS | CFE_SMALLCAPS)) for (auto &ch2 : s) ch2 = (char16_t)tt_upcase16_hot(ch2);
                 /* explicit advances: the layout's widths (justified spaces included) */
                 std::vector<int> adv((size_t)(j - i));
                 for (int k = i; k < j; k++) adv[(size_t)(k - i)] = e->cw[(size_t)k];
@@ -1036,12 +1037,12 @@ void auto_detect(re *e)
     int i = 0;
     while (i < n) {
         bool quoted = false;
-        while (i < n && (iswspace(d.text[(size_t)i]) || url_neutral(d.text[(size_t)i]))) { quoted = d.text[(size_t)i] == u'<'; i++; }
+        while (i < n && ((tt_ctype1(d.text[(size_t)i]) & 8 /* C1_SPACE */) || url_neutral(d.text[(size_t)i]))) { quoted = d.text[(size_t)i] == u'<'; i++; }
         if (i >= n) break;
         int s = i, neutral_end = -1, space_end = -1;
         for (; i < n; i++) {
             char16_t c = d.text[(size_t)i];
-            if (iswspace(c) || c == 0x0B) {
+            if ((tt_ctype1(c) & 8 /* C1_SPACE */) || c == 0x0B) {
                 if (quoted && c != u'\r') { if (space_end < 0) space_end = neutral_end >= 0 ? neutral_end : i; }
                 else break;
             } else if (url_neutral(c)) {
@@ -1229,7 +1230,7 @@ LRESULT get_char_format(re *e, WPARAM flags, void *p)
     cf_fill(first, p, mask);
     return ((CHARFORMAT_HEAD *)p)->dwMask;
 }
-bool is_word_char(char16_t c) { return c == u'_' || iswalnum(c); }
+bool is_word_char(char16_t c) { return c == u'_' || (tt_ctype1(c) & 0x104) /* C1_ALPHA | C1_DIGIT */; }
 int word_start(re *e, int p) { while (p > 0 && is_word_char(e->d.text[(size_t)p - 1])) p--; return p; }
 int word_end(re *e, int p) { int n = len(e); while (p < n && is_word_char(e->d.text[(size_t)p])) p++; return p; }
 LRESULT set_char_format(re *e, WPARAM flags, const void *p)
@@ -2308,7 +2309,7 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         if (from > n) from = n;
         if (to < 0 || to > n) to = n;
         if (e->version == 1) down = true;
-        auto eq = [&](char16_t a, char16_t b) { return mcase ? a == b : towlower(a) == towlower(b); };
+        auto eq = [&](char16_t a, char16_t b) { return mcase ? a == b : tt_downcase16_hot(a) == tt_downcase16_hot(b); };
         auto match_at = [&](int p) {
             if (p < 0 || p + (int)pat.size() > n) return false;
             for (size_t k = 0; k < pat.size(); k++) if (!eq(e->d.text[(size_t)p + k], pat[k])) return false;
@@ -2335,8 +2336,8 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         switch (wp) {
         case 0: return word_start(e, p);   /* WB_LEFT */
         case 1: return word_end(e, p);     /* WB_RIGHT */
-        case 2: return p < len(e) && iswspace(e->d.text[(size_t)p]);   /* WB_ISDELIMITER */
-        case 3: return p < len(e) ? (iswspace(e->d.text[(size_t)p]) ? 0x10 /* WBF_ISWHITE */ : 0) : 0;   /* WB_CLASSIFY */
+        case 2: return p < len(e) && (tt_ctype1(e->d.text[(size_t)p]) & 8 /* C1_SPACE */);   /* WB_ISDELIMITER */
+        case 3: return p < len(e) ? ((tt_ctype1(e->d.text[(size_t)p]) & 8 /* C1_SPACE */) ? 0x10 /* WBF_ISWHITE */ : 0) : 0;   /* WB_CLASSIFY */
         case 4: return word_left(e, p);    /* WB_MOVEWORDLEFT */
         case 5: return word_right(e, p);   /* WB_MOVEWORDRIGHT */
         case 6: return word_start(e, p);   /* WB_LEFTBREAK */
@@ -2444,7 +2445,7 @@ WNDPROC tt_richedit_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
 {
     auto is = [&](const char *s) {
         size_t i = 0;
-        for (; s[i] && name[i]; i++) if (towlower(name[i]) != (wint_t)tolower(s[i])) return false;
+        for (; s[i] && name[i]; i++) if (tt_downcase16_hot(name[i]) != (wint_t)tolower(s[i])) return false;
         return !s[i] && !name[i];
     };
     *wnd_extra = (int)sizeof(void *);

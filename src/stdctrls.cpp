@@ -16,6 +16,7 @@
  *           its caret itself.
  */
 #include "titania.h"
+#include "nls.h"
 #include "user.h"
 #include "controls_ref.h"
 #include <string>
@@ -627,8 +628,8 @@ bool replace_sel(HWND h, edit *e, std::u16string ins, bool undoable, bool notify
 {
     DWORD st = style_of(h);
     if (!multiline(h)) { size_t cut = ins.find_first_of(u"\r\n"); if (cut != std::u16string::npos) ins.resize(cut); }
-    if (st & ES_UPPERCASE) for (auto &c : ins) c = (char16_t)towupper(c);
-    if (st & ES_LOWERCASE) for (auto &c : ins) c = (char16_t)towlower(c);
+    if (st & ES_UPPERCASE) for (auto &c : ins) c = (char16_t)tt_upcase16_hot(c);
+    if (st & ES_LOWERCASE) for (auto &c : ins) c = (char16_t)tt_downcase16_hot(c);
     int lo = sel_lo(e), hi = sel_hi(e);
     size_t keep = e->text.size() - (size_t)(hi - lo);
     bool truncated = false;
@@ -652,7 +653,7 @@ std::u16string from_lparam(HWND h, LPARAM lp)
     free(u);
     return s;
 }
-bool is_word(char16_t c) { return c == u'_' || iswalnum(c); }
+bool is_word(char16_t c) { return c == u'_' || (tt_ctype1(c) & 0x104) /* C1_ALPHA | C1_DIGIT */; }
 int word_left(const std::u16string &t, int p) { while (p > 0 && !is_word(t[p - 1])) p--; while (p > 0 && is_word(t[p - 1])) p--; return p; }
 int word_right(const std::u16string &t, int p) { int n = (int)t.size(); while (p < n && is_word(t[p])) p++; while (p < n && !is_word(t[p])) p++; return p; }
 
@@ -1099,7 +1100,7 @@ WNDPROC tt_stdctrl_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
 {
     auto is = [&](const char *s) {
         size_t i = 0;
-        for (; s[i] && name[i]; i++) if (towlower(name[i]) != (wint_t)s[i]) return false;
+        for (; s[i] && name[i]; i++) if (tt_downcase16_hot(name[i]) != (wint_t)s[i]) return false;
         return !s[i] && !name[i];
     };
     *wnd_extra = (int)sizeof(void *);

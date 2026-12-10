@@ -4,6 +4,7 @@
  * SHReg* legacy registry wrappers, SHPropStg* property set helpers, and SHCoCreateInstance/moniker.
  */
 #include "com.h"
+#include "nls.h"
 #include "titania.h"
 
 #include <ctype.h>
@@ -191,7 +192,7 @@ bool ends_with_ci(const wstr &s, const WCHAR *suffix)
     if (s.size() < slen) return false;
     size_t off = s.size() - slen;
     for (size_t i = 0; i < slen; i++) {
-        if (towlower(s[off + i]) != towlower(suffix[i])) return false;
+        if (tt_downcase16_hot(s[off + i]) != tt_downcase16_hot(suffix[i])) return false;
     }
     return true;
 }

@@ -26,6 +26,7 @@
  *  - TB_MAPACCELERATOR (the &-mnemonic), NM_CUSTOMDRAW (pre-paint and item stages).
  */
 #include "ui.h"
+#include "nls.h"
 #include "controls_ref.h"
 #include <vector>
 
@@ -653,7 +654,7 @@ int map_accelerator(toolbar *t, WCHAR ch)
         for (size_t k = 0; k + 1 < s->size(); k++) {
             if ((*s)[k] != u'&') continue;
             if ((*s)[k + 1] == u'&') { k++; continue; }
-            if (towupper((*s)[k + 1]) == towupper(ch)) return t->buttons[i].id;
+            if (tt_upcase16_hot((*s)[k + 1]) == tt_upcase16_hot(ch)) return t->buttons[i].id;
             break;
         }
     }

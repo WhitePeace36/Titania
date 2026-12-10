@@ -10,6 +10,7 @@
  * Messages arrive unconverted; a listbox created by an ANSI window/class takes char strings.
  */
 #include "titania.h"
+#include "nls.h"
 #include "user.h"
 #include "controls_ref.h"
 #include <wctype.h>
@@ -156,7 +157,7 @@ static int ci_compare(const std::u16string &a, const std::u16string &b)
 {
     size_t n = a.size() < b.size() ? a.size() : b.size();
     for (size_t i = 0; i < n; i++) {
-        wint_t x = towlower(a[i]), y = towlower(b[i]);
+        wint_t x = tt_downcase16_hot(a[i]), y = tt_downcase16_hot(b[i]);
         if (x != y) return x < y ? -1 : 1;
     }
     return a.size() == b.size() ? 0 : a.size() < b.size() ? -1 : 1;
@@ -164,7 +165,7 @@ static int ci_compare(const std::u16string &a, const std::u16string &b)
 static bool prefix_match(const std::u16string &item, const std::u16string &p)
 {
     if (p.size() > item.size()) return false;
-    for (size_t i = 0; i < p.size(); i++) if (towlower(item[i]) != towlower(p[i])) return false;
+    for (size_t i = 0; i < p.size(); i++) if (tt_downcase16_hot(item[i]) != tt_downcase16_hot(p[i])) return false;
     return true;
 }
 
@@ -619,7 +620,7 @@ WNDPROC tt_system_class_proc(const WCHAR *name, int *wnd_extra, UINT *style, int
     *kind = -1;   /* both kinds unless said otherwise */
     auto is = [&](const char *s) {
         size_t i = 0;
-        for (; s[i] && name[i]; i++) if (towlower(name[i]) != (wint_t)s[i]) return false;
+        for (; s[i] && name[i]; i++) if (tt_downcase16_hot(name[i]) != (wint_t)s[i]) return false;
         return !s[i] && !name[i];
     };
     if (is("listbox") || is("combolbox")) { *wnd_extra = (int)sizeof(void *); *style = 0x8 /* CS_DBLCLKS */ | 0x80 /* CS_PARENTDC */; return (WNDPROC)listbox_proc; }

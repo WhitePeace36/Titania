@@ -7,6 +7,7 @@
  * loader_api.cpp (LoadLibrary, GetModuleHandle, GetProcAddress, resources, Ldr*).
  */
 #include "loader_internal.h"
+#include "nls.h"
 #include "builtin_image.h"
 #include <sys/random.h>
 #include <sys/uio.h>
@@ -3060,7 +3061,7 @@ static bool file_exists_ci(const char *dir, const char *name, char *out, size_t 
     if (!d) return false;
     struct dirent *de; bool found = false;
     while ((de = readdir(d)))
-        if (!strcasecmp(de->d_name, name)) { snprintf(out, outsz, "%s/%s", dir, de->d_name); found = true; break; }
+        if (tt_name_eq(de->d_name, strlen(de->d_name), name, strlen(name))) { snprintf(out, outsz, "%s/%s", dir, de->d_name); found = true; break; }
     closedir(d);
     return found;
 }

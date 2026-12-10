@@ -12,6 +12,7 @@
  * re-acquiring the lock so reentrant callbacks cannot cause deadlocks or use-after-free.
  */
 #include "titania.h"
+#include "nls.h"
 #include "user.h"
 #include <pthread.h>
 #include <wctype.h>
@@ -268,7 +269,7 @@ static std::u16string to_lower_u16(const std::u16string &s)
 {
     std::u16string out;
     out.reserve(s.size());
-    for (char16_t c : s) out.push_back((char16_t)towlower((wint_t)c));
+    for (char16_t c : s) out.push_back((char16_t)tt_downcase16_hot((wint_t)c));
     return out;
 }
 

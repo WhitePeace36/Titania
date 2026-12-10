@@ -7,6 +7,7 @@
  */
 #pragma once
 #include "titania.h"
+#include <string>
 
 struct tt_nls_locale;
 
@@ -48,6 +49,13 @@ static inline WCHAR tt_upcase16_hot(WCHAR c) { return c < 0x80 ? (c >= 'a' && c 
 /* RtlDowncaseUnicodeChar's mapping, the same way */
 WINAPI WCHAR tt_downcase16_ms(WCHAR c);
 static inline WCHAR tt_downcase16_hot(WCHAR c) { return c < 0x80 ? (c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c) : tt_downcase16_ms(c); }
+
+/* two UTF-8 names (files, modules, environment variables) are equal as Windows compares names: without case, by the
+ * mapping above. The host's strcasecmp folds ASCII only (no setlocale). */
+bool tt_name_eq(const char *a, size_t na, const char *b, size_t nb);
+std::string tt_name_fold(const char *s, size_t n);   /* equal for equal names */
+/* the CT_CTYPE1 class of one UTF-16 unit (C1_*), as GetStringTypeW gives it */
+WORD tt_ctype1(WCHAR c);
 
 /* the day and month names the C runtime and msvcp use: day 0 = Sunday */
 const WCHAR *tt_nls_day(const tt_nls_locale *l, int day, bool abbrev);

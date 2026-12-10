@@ -6,6 +6,7 @@
  * feature is switched off (no visual styles, no accessibility clients).
  */
 #include "user.h"
+#include "nls.h"
 #include "com.h"
 #include "shell32_ns.h"
 #include <fcntl.h>
@@ -72,7 +73,7 @@ static bool ieq(const std::u16string &a, const char *b)
 {
     size_t n = strlen(b);
     if (a.size() != n) return false;
-    for (size_t i = 0; i < n; i++) if (towlower(a[i]) != (char16_t)tolower((unsigned char)b[i])) return false;
+    for (size_t i = 0; i < n; i++) if (tt_downcase16_hot(a[i]) != (char16_t)tolower((unsigned char)b[i])) return false;
     return true;
 }
 /* a URL: a scheme (a letter, then letters, digits, + - .; at least two characters, so "C:\x" is a
@@ -88,7 +89,7 @@ static bool is_url(const std::u16string &f)
 static std::u16string scheme_of(const std::u16string &url)
 {
     std::u16string s = url.substr(0, url.find(u':'));
-    for (auto &c : s) c = (char16_t)towlower(c);
+    for (auto &c : s) c = (char16_t)tt_downcase16_hot(c);
     return s;
 }
 /* a URL as a handler gets it: quotes, blanks and control characters percent-encoded, so that one URL
@@ -216,7 +217,7 @@ static std::u16string argify(const std::u16string &fmt, const ArgCtx &a)
     for (size_t i = 0; i < fmt.size(); i++) {
         if (fmt[i] != u'%') { r += fmt[i]; continue; }
         if (++i >= fmt.size()) break;
-        char16_t c = (char16_t)towupper(fmt[i]);
+        char16_t c = (char16_t)tt_upcase16_hot(fmt[i]);
         if (c == u'1' || c == u'0' || c == u'L' || c == u'V' || c == u'D') r += a.file;
         else if (c >= u'2' && c <= u'9') { size_t k = c - u'2'; if (k < pv.size()) r += pv[k]; }
         else if (c == u'*') r += a.params;
@@ -301,7 +302,7 @@ static int host_open(const std::u16string &arg, int depth)
     if (s != u"http" && s != u"https" && s != u"mailto" && s != u"ftp") return 1155;
     if (s == u"mailto") {   /* no attachments: a mail client attaching a host file on the program's word (review R4) */
         std::u16string low = arg;
-        for (auto &c : low) c = (char16_t)towlower(c);
+        for (auto &c : low) c = (char16_t)tt_downcase16_hot(c);
         size_t q = low.find(u'?');
         if (q != std::u16string::npos && low.find(u"attach", q) != std::u16string::npos) return 1155;
     }
@@ -707,7 +708,7 @@ static std::u16string shcn_norm_path(const WCHAR *s, size_t n)
         WCHAR c = s[i];
         if (c == '/') c = '\\';
         if (c >= 'A' && c <= 'Z') c = (WCHAR)(c + 32);
-        else if (c > 0x7F) c = (WCHAR)towlower(c);
+        else if (c > 0x7F) c = (WCHAR)tt_downcase16_hot(c);
         out.push_back((char16_t)c);
     }
     /* strip trailing backslashes except for drive root "x:\" */

@@ -1234,6 +1234,26 @@ int put_out(const ustr &s, WCHAR *d, int dl)
 WCHAR tt_upcase16(WCHAR c) { return tt_upcase16_hot(c); }
 WINAPI WCHAR tt_upcase16_ms(WCHAR c) { return case_unit(true, c); }
 WINAPI WCHAR tt_downcase16_ms(WCHAR c) { return case_unit(false, c); }
+std::string tt_name_fold(const char *s, size_t n)
+{
+    std::string out(s, n);
+    bool ascii = true;
+    for (char &c : out) {
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        ascii &= (signed char)c >= 0;
+    }
+    if (ascii) return out;
+    std::u16string w;
+    if (WCHAR *u = tt_u2w(out.data(), (int)n)) { for (WCHAR *p = u; *p; p++) w.push_back((char16_t)tt_downcase16_hot(tt_upcase16_hot(*p))); free(u); }
+    if (char *u = tt_w2u((const WCHAR *)w.data(), (int)w.size())) { out = u; free(u); }
+    return out;
+}
+bool tt_name_eq(const char *a, size_t na, const char *b, size_t nb)
+{
+    if (na == nb && !strncasecmp(a, b, na)) return true;
+    for (size_t i = 0; i < na; i++) if ((signed char)a[i] < 0) return tt_name_fold(a, na) == tt_name_fold(b, nb);
+    return false;
+}
 int tt_nls_case(const tt_nls_locale *l, bool upper, const WCHAR *s, int len, WCHAR *out, int outlen)
 {
     if (len < 0) len = (int)tt_wcslen(s);
@@ -1852,6 +1872,7 @@ static WINAPI BOOL tt_GetStringTypeW(DWORD type, const WCHAR *s, int n, WORD *ou
     }
     return TRUE;
 }
+WORD tt_ctype1(WCHAR c) { WORD t = 0; tt_GetStringTypeW(1, &c, 1, &t); return t; }
 static WINAPI BOOL tt_GetStringTypeExW(DWORD lcid, DWORD type, const WCHAR *s, int n, WORD *out) { (void)lcid; return tt_GetStringTypeW(type, s, n, out); }
 
 /* GetStringTypeA / GetStringTypeExA: convert from lcid's ANSI code page to UTF-16 and delegate to GetStringTypeW

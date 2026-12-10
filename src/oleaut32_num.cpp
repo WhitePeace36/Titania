@@ -8,6 +8,7 @@
  * and date order (GetLocaleInfo), so "1.234,5" parses in de-DE as on Windows.
  */
 #include "oleauto.h"
+#include "nls.h"
 #include <math.h>
 #include <string>
 #include <wctype.h>
@@ -195,7 +196,7 @@ bool ieq_prefix(const WCHAR *s, size_t n, const WCHAR *name)
 {
     size_t k = tt_wcslen(name);
     if (!k || k != n) return false;
-    for (size_t i = 0; i < n; i++) if (towlower(s[i]) != towlower(name[i])) return false;
+    for (size_t i = 0; i < n; i++) if (tt_downcase16_hot(s[i]) != tt_downcase16_hot(name[i])) return false;
     return true;
 }
 struct tok { int kind; long num; int digits; WCHAR sep; };     /* kind: 0 number, 1 month (num 1-12), 2 AM, 3 PM */

@@ -5,6 +5,7 @@
  * new link info, printers, browse/dialogs, and Control/OpenAs/SHHelpShortcuts/ShellExec RunDLLs.
  */
 #include "com.h"
+#include "nls.h"
 #include "titania.h"
 #include "user.h"
 
@@ -1939,7 +1940,7 @@ static WINAPI BOOL tt_SHGetNewLinkInfoW(const WCHAR *pszLinkTo, const WCHAR *psz
     auto is_ci = [](const wstr &a, const WCHAR *b) {
         size_t n = tt_wcslen(b);
         if (a.size() != n) return false;
-        for (size_t i = 0; i < n; i++) if (towlower(a[i]) != towlower(b[i])) return false;
+        for (size_t i = 0; i < n; i++) if (tt_downcase16_hot(a[i]) != tt_downcase16_hot(b[i])) return false;
         return true;
     };
     if (is_ci(ext, (const WCHAR *)u".lnk") || is_ci(ext, (const WCHAR *)u".pif") || is_ci(ext, (const WCHAR *)u".url"))

@@ -7,6 +7,7 @@
  * Hooks and dialog templates of OPENFILENAME cannot apply to the portal's dialog and are ignored.
  */
 #include "portal.h"
+#include "nls.h"
 #include "com.h"
 #include "shell32_ns.h"
 #include <string>

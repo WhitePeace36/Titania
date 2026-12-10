@@ -2,6 +2,7 @@
  * menus, list and tree views): calls into the builtin user32/gdi32 exports and common structures. */
 #pragma once
 #include "titania.h"
+#include "nls.h"
 #include "user.h"
 #include <string>
 #include <vector>
@@ -149,13 +150,13 @@ inline int text_out(const std::u16string &s, void *buf, int n, bool ansi)
 inline int ci_compare(const std::u16string &a, const std::u16string &b)
 {
     size_t n = a.size() < b.size() ? a.size() : b.size();
-    for (size_t i = 0; i < n; i++) { wint_t x = towlower(a[i]), y = towlower(b[i]); if (x != y) return x < y ? -1 : 1; }
+    for (size_t i = 0; i < n; i++) { wint_t x = tt_downcase16_hot(a[i]), y = tt_downcase16_hot(b[i]); if (x != y) return x < y ? -1 : 1; }
     return a.size() == b.size() ? 0 : a.size() < b.size() ? -1 : 1;
 }
 inline bool ci_prefix(const std::u16string &s, const std::u16string &p)
 {
     if (p.size() > s.size()) return false;
-    for (size_t i = 0; i < p.size(); i++) if (towlower(s[i]) != towlower(p[i])) return false;
+    for (size_t i = 0; i < p.size(); i++) if (tt_downcase16_hot(s[i]) != tt_downcase16_hot(p[i])) return false;
     return true;
 }
 /* the parent's character set for notifications (WM_NOTIFYFORMAT), asked once at creation */

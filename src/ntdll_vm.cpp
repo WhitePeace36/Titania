@@ -13,6 +13,7 @@
  * out and relocated as an image; the loader maps the modules it loads itself.
  */
 #include "titania.h"
+#include "nls.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
 #include "builtin_image.h"
@@ -827,7 +828,7 @@ static int open_ci_in_dir(const char *dir, const char *name)
     if (!d) return -1;
     int fd = -1;
     while (struct dirent *de = readdir(d)) {
-        if (!strcasecmp(de->d_name, name)) {
+        if (tt_name_eq(de->d_name, strlen(de->d_name), name, strlen(name))) {
             if ((size_t)snprintf(path, sizeof path, "%s/%s", dir, de->d_name) < sizeof path)
                 fd = open(path, O_RDONLY | O_CLOEXEC);
             break;

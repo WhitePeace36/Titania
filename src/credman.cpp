@@ -26,6 +26,7 @@
  * as Windows reports them (ERROR_NOT_FOUND, ERROR_BAD_USERNAME, ERROR_INVALID_FLAGS, ...).
  */
 #include "titania.h"
+#include "nls.h"
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <locale.h>
@@ -94,7 +95,9 @@ locale_t utf8_locale()
     }
     return l;
 }
-WCHAR upcase(WCHAR c)
+/* Secret Service items are indexed by a key folded with glibc's table, also the ones earlier versions stored: it stays
+ * the index, and what it finds is compared by key_of. */
+WCHAR ss_upcase(WCHAR c)
 {
     if (c < 0x80) return (c >= 'a' && c <= 'z') ? (WCHAR)(c - 32) : c;
     locale_t l = utf8_locale();
@@ -102,6 +105,7 @@ WCHAR upcase(WCHAR c)
     wint_t r = towupper_l(c, l);
     return r <= 0xFFFF ? (WCHAR)r : c;
 }
+WCHAR upcase(WCHAR c) { return tt_upcase16(c); }
 /* the lookup key: type and upper-cased target name, as UTF-8 */
 std::string key_of(DWORD type, const wstr &target)
 {
@@ -117,6 +121,16 @@ bool target_eq(const wstr &a, const wstr &b)
     if (a.size() != b.size()) return false;
     for (size_t i = 0; i < a.size(); i++) if (upcase(a[i]) != upcase(b[i])) return false;
     return true;
+}
+
+std::string ss_key(const std::string &key)
+{
+    std::string r;
+    WCHAR *w = tt_u2w(key.c_str(), -1);
+    for (WCHAR *p = w; p && *p; p++) *p = ss_upcase(*p);
+    if (char *u = w ? tt_w2u(w, -1) : NULL) { r = u; free(u); }
+    free(w);
+    return r;
 }
 
 /* serialisation: u32 fields, strings as u32 unit count (0xFFFFFFFF: NULL) + UTF-16LE units */
@@ -393,7 +407,7 @@ struct attrs_table {
     void *h; std::string prefix, key, target;
     attrs_table() : h(ss.hash_new(ss.str_hash, ss.str_equal)), prefix(prefix_root()) { ss.hash_insert(h, (void *)"prefix", (void *)prefix.c_str()); }
     ~attrs_table() { ss.hash_unref(h); }
-    void set_key(const std::string &k) { key = k; ss.hash_insert(h, (void *)"key", (void *)key.c_str()); }
+    void set_key(const std::string &k) { key = ss_key(k); ss.hash_insert(h, (void *)"key", (void *)key.c_str()); }
     void set_target(const std::string &t) { target = t; ss.hash_insert(h, (void *)"target", (void *)target.c_str()); }
 };
 /* false: the service failed (not: nothing found) */
