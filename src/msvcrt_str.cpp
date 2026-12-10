@@ -60,12 +60,13 @@ static CDECL char *tt__strdup(const char *s)
  * Latin letters, UTF-8's accented ones), and only the bytes that change are written: a string literal that is already in
  * the case passes. The _s forms refuse a missing or unterminated buffer (EINVAL; unterminated empties
  * it). (bugs: every byte was written, and _strlwr_s read through NULL and ignored the size) */
-/* the multibyte character at s, n bytes left at most: its length, 1 when it is none */
+/* the multibyte character at s, n bytes left at most: its length. A double-byte pair the code page does not map is
+ * still two bytes: its second one (often an ASCII letter's) is no letter; any other byte that is no character: 1 */
 static size_t mb_case(unsigned cp, char *s, size_t n, bool upper)
 {
     WCHAR w; char out[4];
     int k = crt_mb_char(cp, s, strnlen(s, n < 4 ? n : 4), &w);
-    if (k < 2) return 1;
+    if (k < 2) return cp != 65001 && n > 1 && s[1] ? 2 : 1;
     if (tt_nls_case(nullptr, upper, &w, 1, &w, 1) == 1 && crt_wc_char(cp, w, out) == k && memcmp(s, out, (size_t)k)) memcpy(s, out, (size_t)k);
     return (size_t)k;
 }
