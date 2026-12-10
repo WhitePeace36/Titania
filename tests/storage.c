@@ -165,6 +165,8 @@ static void test_open_modes(void)
     /* readers that deny writing share the file */
     CHECK_HR(StgOpenStorage(f, NULL, STGM_SHARE_DENY_WRITE | STGM_READ, NULL, 0, &stg2), S_OK);
     if (stg2) IStorage_Release(stg2);
+    /* M1: direct STGM_READ | STGM_SHARE_DENY_WRITE must hold L_READ so STGM_READ | STGM_SHARE_EXCLUSIVE fails */
+    CHECK_HR(StgOpenStorage(f, NULL, STGM_SHARE_EXCLUSIVE | STGM_READ, NULL, 0, &stg2), STG_E_SHAREVIOLATION);
     CHECK_HR(StgOpenStorage(f, NULL, RW_EX, NULL, 0, &stg2), STG_E_SHAREVIOLATION);
     CHECK(IStorage_Release(stg) == 0);
 
@@ -224,7 +226,14 @@ static void test_open_modes(void)
     CHECK_HR(StgOpenStorage(f, NULL, STGM_PRIORITY, NULL, 0, &stg2), S_OK);
     IStorage_Release(stg2);
     CHECK_HR(StgOpenStorage(f, NULL, RW_EX, NULL, 0, &stg2), STG_E_LOCKVIOLATION);
+    /* H2: StgCreateDocfile(..., STGM_CREATE) blocked by STGM_PRIORITY must NOT truncate the existing file */
+    stg2 = (IStorage *)0xdead;
+    CHECK_HR(StgCreateDocfile(f, STGM_CREATE | RW_EX, 0, &stg2), STG_E_LOCKVIOLATION);
+    CHECK(stg2 == NULL);
     IStorage_Release(stg);
+    CHECK_HR(StgIsStorageFile(f), S_OK);
+    CHECK_HR(StgOpenStorage(f, NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &stg), S_OK);
+    if (stg) IStorage_Release(stg);
 }
 
 /* ------------------------------------------------------------------ streams */

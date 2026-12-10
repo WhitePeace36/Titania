@@ -125,11 +125,6 @@ struct FileBacking final : cfb::Backing {
         }
         DWORD acc = mode & 3u;
         DWORD sh = mode & 0x70u;
-        bool transacted = (mode & 0x00010000u /* STGM_TRANSACTED */) != 0;
-        if (!transacted && acc == 0 /* STGM_READ */ && sh == 0x20 /* STGM_SHARE_DENY_WRITE */) {
-            if (!region_free(L_WRITE, L_SLOTS) || !region_free(L_DENY_READ, L_SLOTS)) return conflict_hr();
-            return S_OK;
-        }
         bool want_read  = (acc == 0 || acc == 2);
         bool want_write = (acc == 1 || acc == 2);
         bool deny_read  = (sh == 0x10 /* EXCLUSIVE */ || sh == 0x30 /* DENY_READ */);
@@ -1102,12 +1097,16 @@ HRESULT create_docfile(const WCHAR *name, DWORD mode, int version, IStorage **ou
         name = tmp;
         mode |= STGM_CREATE | STGM_DELETEONRELEASE;
     } else if (!*name) return cfb::STG_E_INVALIDNAME;
-    DWORD disp = (mode & STGM_CREATE) ? 2 /* CREATE_ALWAYS */ : (mode & STGM_CONVERT) ? 4 /* OPEN_ALWAYS */ : 1 /* CREATE_NEW */;
+    /* Open without truncating first so a blocked STGM_CREATE never wipes an active holder's file. */
+    DWORD disp = (mode & (STGM_CREATE | STGM_CONVERT)) ? 4 /* OPEN_ALWAYS */ : 1 /* CREATE_NEW */;
     HANDLE h = open_file(name, true, file_share(mode), disp, &hr);
     if (!h) return hr;
     bool existed = last_error() == 183;
     FileBacking *fb = new FileBacking(h);
     if ((hr = fb->acquire_ole_locks(mode)) < 0) { delete fb; return hr; }
+    if ((mode & STGM_CREATE) && existed) {
+        if ((hr = fb->set_size(0)) < 0) { delete fb; return hr; }
+    }
     Doc *doc = new Doc();
     doc->bk.reset(fb);
     doc->path = full_path(name);
