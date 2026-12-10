@@ -4945,7 +4945,14 @@ public:
             if (hr < 0 || !defp) return hr;
             (void)defp->Activate(TRUE);
             ComRef<IDirectMusicPort_> ref = ComRef<IDirectMusicPort_>::adopt(defp);
-            { std::lock_guard<std::mutex> l(mtx_); ports_.push_back(std::move(ref)); }
+            {
+                std::lock_guard<std::mutex> l(mtx_);
+                ports_.push_back(ref);
+                for (DWORD ch = 0; ch < 16; ++ch) {
+                    if (pchannels_.find(ch) == pchannels_.end())
+                        pchannels_[ch] = { ref, 1, ch };
+                }
+            }
             return S_OK;
         }
         ComRef<IDirectMusicPort_> ref = ComRef<IDirectMusicPort_>::retain(pPort);

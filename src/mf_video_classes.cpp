@@ -1580,13 +1580,25 @@ static WINAPI HRESULT tt_mp3dmod_DllGetClassObject(const GUID *clsid, const GUID
     });
 }
 
+namespace tt_mf_video {
+struct IClassFactory_mp3 : tt::IUnknown {
+    virtual HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **) = 0;
+    virtual HRESULT WINAPI LockServer(BOOL) = 0;
+};
+} // namespace tt_mf_video
+
 static WINAPI HRESULT tt_mp3dmod_CreateInstance(tt::IUnknown *outer, const GUID *riid, void **out)
 {
     if (!tt_mf_video::probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
     if (!tt_mf_video::probe_guid(riid)) return E_INVALIDARG;
-    if (outer) return CLASS_E_NOAGGREGATION;
-    return tt_com_create(tt_mf_video::CLSID_CMP3DecMediaObject_v, *riid, out);
+    if (!outer) return tt_com_create(tt_mf_video::CLSID_CMP3DecMediaObject_v, *riid, out);
+    tt_mf_video::IClassFactory_mp3 *cf = nullptr;
+    HRESULT hr = tt_dll_get_class_object(&tt_mf_video::CLSID_CMP3DecMediaObject_v, &IID_IClassFactory, (void **)&cf);
+    if (hr < 0 || !cf) return hr < 0 ? hr : E_FAIL;
+    hr = cf->CreateInstance(outer, *riid, out);
+    cf->Release();
+    return hr;
 }
 
 TT_EXPORTS("mp3dmod", mp3dmod,

@@ -523,8 +523,11 @@ void dispatch_serial_item(UserQueue *sq, IMFAsyncResult_ *inner, LONG priority)
 
 HRESULT put_result(DWORD queue, IMFAsyncResult_ *r, LONG priority)
 {
-    if (queue <= 7 || queue == 0xFFFFFFFF) {
-        tt_mf_queue_work(run_sys, new SysItem{ queue, r });
+    if (queue <= 0xFFFFu || queue == 0xFFFFFFFFu) {
+        DWORD sys_q = (queue <= 7u || queue == 0xFFFFFFFFu) ? queue : 1u;
+        SysItem *si = new (std::nothrow) SysItem{ sys_q, r };
+        if (!si) return E_OUTOFMEMORY;
+        tt_mf_queue_work(run_sys, si);
         return S_OK;
     }
     UserQueue *q = find_queue(queue);

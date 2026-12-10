@@ -817,7 +817,6 @@ static WINAPI HRESULT tt_MFTRegister(GUID clsid, GUID category, const WCHAR *nam
                                      UINT nout, const MFT_REGISTER_TYPE_INFO_ *out, IMFAttributes_ *attrs)
 {
     (void)attrs;
-    if ((nin && !in) || (nout && !out)) return E_INVALIDARG;
     typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
     typedef LONG (WINAPI *set_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
     typedef LONG (WINAPI *close_t)(HANDLE);
@@ -831,8 +830,8 @@ static WINAPI HRESULT tt_MFTRegister(GUID clsid, GUID category, const WCHAR *nam
     static const WCHAR in_types[] = { 'I', 'n', 'p', 'u', 't', 'T', 'y', 'p', 'e', 's', 0 }, out_types[] = { 'O', 'u', 't', 'p', 'u', 't', 'T', 'y', 'p', 'e', 's', 0 },
                        flagsv[] = { 'M', 'F', 'T', 'F', 'l', 'a', 'g', 's', 0 };
     if (name) setv(k, nullptr, 0, 1 /* REG_SZ */, (const BYTE *)name, (DWORD)(tt_wcslen(name) + 1) * 2);
-    if (nin) setv(k, in_types, 0, 3 /* REG_BINARY */, (const BYTE *)in, nin * (DWORD)sizeof *in);
-    if (nout) setv(k, out_types, 0, 3, (const BYTE *)out, nout * (DWORD)sizeof *out);
+    if (nin && in) setv(k, in_types, 0, 3 /* REG_BINARY */, (const BYTE *)in, nin * (DWORD)sizeof *in);
+    if (nout && out) setv(k, out_types, 0, 3, (const BYTE *)out, nout * (DWORD)sizeof *out);
     setv(k, flagsv, 0, 4 /* REG_DWORD */, (const BYTE *)&flags, 4);
     closek(k);
     reg_path(clsid, path, 512, "Software\\Classes\\MediaFoundation\\Transforms\\Categories", &category);

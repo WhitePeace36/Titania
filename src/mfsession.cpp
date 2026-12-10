@@ -21,6 +21,7 @@
 #include "mf_d3d.h"
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
+#include "rtworkq.h"
 #include "wasapi_com.h"
 #include <algorithm>
 #include <deque>
@@ -734,11 +735,19 @@ class TopoLoader final : public tt::Com<TopoLoader, IMFTopoLoader_> {
     HRESULT insert(Node *up, DWORD up_out, Node *down, DWORD in, IMFTransform_ *t, IMFMediaType_ *in_type, bool connect_down = true)
     {
         (void)connect_down;
-        Node *tn = new Node(MF_TOPOLOGY_TRANSFORM_NODE);
+        Node *tn = new (std::nothrow) Node(MF_TOPOLOGY_TRANSFORM_NODE);
+        if (!tn) { t->Release(); return E_OUTOFMEMORY; }
         tn->SetObject(t);
         BOOL compressed = FALSE;
         in_type->IsCompressedFormat(&compressed);
         if (compressed) tn->SetUINT32(MF_TOPONODE_DECODER, 1);
+        else {
+            GUID maj = {};
+            if (in_type->GetGUID(MF_MT_MAJOR_TYPE, &maj) >= 0) {
+                if (guid_eq(maj, MFMediaType_Audio)) tn->SetGUID(MF_TOPONODE_TRANSFORM_OBJECTID, CLSID_CResamplerMediaObject);
+                else if (guid_eq(maj, MFMediaType_Video)) tn->SetGUID(MF_TOPONODE_TRANSFORM_OBJECTID, CLSID_CColorConvertDMO);
+            }
+        }
         t->Release();
         topo_->AddNode(tn);
         up->ConnectOutput(up_out, tn, 0);
@@ -777,7 +786,14 @@ public:
             IMFMediaType_ *type = nullptr;
             sd->GetMediaTypeHandler(&h);
             sd->Release();
-            if (h->GetCurrentMediaType(&type) < 0 && h->GetMediaTypeByIndex(0, &type) >= 0) h->SetCurrentMediaType(type);
+            static const GUID MF_TOPOLOGY_ENUMERATE_SOURCE_TYPES_ = { 0x6248c36d, 0x5d0b, 0x4f40, { 0xa0, 0xbb, 0xb0, 0xb3, 0x05, 0xf7, 0x76, 0x98 } };
+            UINT32 enum_src = 0;
+            t->GetUINT32(MF_TOPOLOGY_ENUMERATE_SOURCE_TYPES_, &enum_src);
+            if (enum_src) {
+                if (h->GetMediaTypeByIndex(0, &type) >= 0) h->SetCurrentMediaType(type);
+            } else {
+                if (h->GetCurrentMediaType(&type) < 0 && h->GetMediaTypeByIndex(0, &type) >= 0) h->SetCurrentMediaType(type);
+            }
             h->Release();
             if (!type) { hr = MF_E_INVALIDMEDIATYPE; break; }
             std::vector<Node::Link> outs = n->outputs_;
@@ -798,6 +814,11 @@ public:
 static WINAPI HRESULT tt_MFCreateTopoLoader(IMFTopoLoader_ **out) { if (!out) return E_POINTER; TopoLoader *tl = new (std::nothrow) TopoLoader; if (!tl) { *out = nullptr; return E_OUTOFMEMORY; } *out = tl; return S_OK; }
 
 /* ================================================================== clocks */
+
+struct IMFTimer_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetTimer(DWORD flags, LONGLONG time, IMFAsyncCallback_ *cb, tt::IUnknown *state, tt::IUnknown **key) = 0;
+    virtual HRESULT WINAPI CancelTimer(tt::IUnknown *key) = 0;
+};
 
 namespace {
 /* the system time source: clock time runs from the offset of the last start at the set rate */
@@ -926,6 +947,8 @@ class PresentationClock final : public tt::Com<PresentationClock, IClock> {
     float rate_ = 1.0f;
     class Rate;
     friend class Rate;
+    class Timer;
+    friend class Timer;
 
     enum Op { START, STOP, PAUSE, RESTART, RATE };
     /* the time source first, then the sinks; no lock held while calling out */
@@ -1119,9 +1142,84 @@ public:
     HRESULT WINAPI Shutdown() override { return c->shutdown(); }
     HRESULT WINAPI GetShutdownStatus(DWORD *status) override
     {
-        if (!status || !tt_mem_writable(status, sizeof(*status))) return E_POINTER;
+        if (!status || !tt_mem_writable(status, sizeof(*status))) return E_INVALIDARG;
         if (!c->is_shutdown()) return MF_E_INVALIDREQUEST;
         *status = 1 /* MFSHUTDOWN_COMPLETED */;
+        return S_OK;
+    }
+};
+TT_GUID(IID_IMFTimer_, 0xe56e4cbd, 0x8f70, 0x49d8, 0xa0, 0xf8, 0xed, 0xb3, 0xd6, 0xab, 0x9b, 0xf2);
+TT_GUID(IID_TtClockTimerKey_, 0x7a34b6c1, 0x42e9, 0x4891, 0x91, 0x5c, 0x20, 0xa1, 0x8e, 0x3b, 0x77, 0x11);
+struct ClockTimerKey final : tt::Com<ClockTimerKey, tt::IUnknown> {
+    ULONGLONG wk = 0;
+    bool cancelled = false;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        return qi(*piid, out, { &IID_TtClockTimerKey_ });
+    }
+};
+class PresentationClock::Timer final : public tt::Com<Timer, IMFTimer_> {
+public:
+    PresentationClock *c;
+    explicit Timer(PresentationClock *x) : c(x) { c->grab_ref(); }
+    ~Timer() { c->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid != IID_IMFTimer_) return c->QueryInterface(*piid, out);
+        return qi(*piid, out, { &IID_IMFTimer_ });
+    }
+    HRESULT WINAPI SetTimer(DWORD flags, LONGLONG time, IMFAsyncCallback_ *cb, tt::IUnknown *state, tt::IUnknown **key) override
+    {
+        if (key) {
+            if (!tt_mem_writable(key, sizeof(*key))) return E_POINTER;
+            *key = nullptr;
+        }
+        if (!cb) return E_INVALIDARG;
+        if (flags & ~1u /* MFTIMER_RELATIVE */) return E_INVALIDARG;
+        ClockTimerKey *k = new (std::nothrow) ClockTimerKey();
+        if (!k) return E_OUTOFMEMORY;
+        bool has_src = false;
+        DWORD st = MFCLOCK_STATE_INVALID;
+        { tt::ScopedLock l(c->lock_); has_src = (bool)c->source_; st = c->state_; }
+        if (has_src && (st == MFCLOCK_STATE_RUNNING || (flags & 1u))) {
+            LONGLONG delay_ms = 0;
+            if (flags & 1u) {
+                delay_ms = time > 0 ? (time / 10000 + (time % 10000 ? 1 : 0)) : 0;
+            } else {
+                LONGLONG now = 0, sys = 0;
+                if (c->GetCorrelatedTime(0, &now, &sys) >= 0 && time > now) {
+                    ULONGLONG diff = (ULONGLONG)time - (ULONGLONG)now;
+                    delay_ms = (LONGLONG)(diff / 10000u + (diff % 10000u ? 1u : 0u));
+                }
+            }
+            ULONGLONG wk = 0;
+            HRESULT hr = tt_rtwq_schedule_work_item_cb(cb, state, -delay_ms, &wk);
+            if (hr < 0) { k->Release(); return hr; }
+            k->wk = wk;
+        }
+        if (key) *key = k;
+        else k->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI CancelTimer(tt::IUnknown *key) override
+    {
+        if (!key) return E_INVALIDARG;
+        tt::IUnknown *raw = nullptr;
+        if (key->QueryInterface(IID_TtClockTimerKey_, (void **)&raw) < 0 || !raw) return MF_E_NOT_FOUND;
+        ClockTimerKey *k = static_cast<ClockTimerKey *>(raw);
+        ULONGLONG wk = __atomic_exchange_n(&k->wk, (ULONGLONG)0, __ATOMIC_ACQ_REL);
+        bool was = __atomic_exchange_n(&k->cancelled, true, __ATOMIC_ACQ_REL);
+        k->Release();
+        if (was) return MF_E_NOT_FOUND;
+        if (wk) tt_rtwq_cancel_work_item(wk);
         return S_OK;
     }
 };
@@ -1164,6 +1262,12 @@ HRESULT WINAPI PresentationClock::QueryInterface(const GUID &iid, void **out)
         Rate *r = new (std::nothrow) Rate(this);
         if (!r) return E_OUTOFMEMORY;
         *out = static_cast<IMFRateControl_ *>(r);
+        return S_OK;
+    }
+    if (*piid == IID_IMFTimer_) {
+        Timer *tm = new (std::nothrow) Timer(this);
+        if (!tm) return E_OUTOFMEMORY;
+        *out = static_cast<IMFTimer_ *>(tm);
         return S_OK;
     }
     if (*piid == IID_IMFShutdown) {

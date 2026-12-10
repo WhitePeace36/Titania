@@ -1325,10 +1325,21 @@ public:
     /* answers the first request of `s`; false when nothing could be done */
     void deliver(SourceStream *s)
     {
-        while (s->packets.empty() && !demux_eof_) demux();
+        AVPacket *p = nullptr;
+        for (;;) {
+            while (s->packets.empty() && !demux_eof_) demux();
+            if (s->packets.empty()) break;
+            p = s->pop_packet();
+            if (thin_ && s->st && s->st->codecpar && s->st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && !(p->flags & AV_PKT_FLAG_KEY)) {
+                av.av_packet_free(&p);
+                p = nullptr;
+                continue;
+            }
+            break;
+        }
         tt::IUnknown *token = s->requests.front();
         s->requests.pop_front();
-        if (s->packets.empty()) {
+        if (!p) {
             if (token) token->Release();
             for (auto *t : s->requests) if (t) t->Release();
             s->requests.clear();
@@ -1339,7 +1350,6 @@ public:
             if (all && !ended_) { ended_ = true; event(MEEndOfPresentation); }
             return;
         }
-        AVPacket *p = s->pop_packet();
         AVRational tb = s->st->time_base;
         LONGLONG ts = tt_av_to_100ns(p->pts != AV_NOPTS_VALUE ? p->pts : p->dts, tb);
         bool key = p->flags & AV_PKT_FLAG_KEY;

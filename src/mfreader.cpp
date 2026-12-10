@@ -484,7 +484,59 @@ public:
         if (!worker_) { worker_ = true; AddRef(); tt_mf_queue_work(worker, this); }
         return S_OK;
     }
-    HRESULT WINAPI GetServiceForStream(DWORD, const GUID &, const GUID &, void **out) override { if (out) *out = nullptr; return MF_E_UNSUPPORTED_SERVICE; }
+    class ReaderMediaSource final : public tt::Com<ReaderMediaSource, IMFMediaSource_> {
+        SourceReader *r_;
+        IMFMediaEventQueue_ *q_ = nullptr;
+    public:
+        explicit ReaderMediaSource(SourceReader *r) : r_(r) { r_->AddRef(); tt_mf_create_event_queue(&q_); }
+        ~ReaderMediaSource() { if (q_) q_->Release(); r_->Release(); }
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+        {
+            if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+            *out = nullptr;
+            const GUID *piid = tt_refiid_ptr(iid);
+            if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+            return qi(*piid, out, { &IID_IMFMediaSource, &IID_IMFMediaEventGenerator });
+        }
+        HRESULT WINAPI GetEvent(DWORD f, IMFMediaEvent_ **ev) override { return q_ ? q_->GetEvent(f, ev) : E_FAIL; }
+        HRESULT WINAPI BeginGetEvent(IMFAsyncCallback_ *cb, tt::IUnknown *st) override { return q_ ? q_->BeginGetEvent(cb, st) : E_FAIL; }
+        HRESULT WINAPI EndGetEvent(IMFAsyncResult_ *res, IMFMediaEvent_ **ev) override { return q_ ? q_->EndGetEvent(res, ev) : E_FAIL; }
+        HRESULT WINAPI QueueEvent(DWORD t, const GUID &ext, HRESULT st, const PROPVARIANT *v) override { return q_ ? q_->QueueEventParamVar(t, ext, st, v) : E_FAIL; }
+        HRESULT WINAPI GetCharacteristics(DWORD *caps) override
+        {
+            if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
+            tt::ScopedLock l(r_->lock_);
+            *caps = 0x4 /* CAN_PAUSE */ | ((r_->fmt_ && r_->fmt_->pb && (r_->fmt_->pb->seekable & AVIO_SEEKABLE_NORMAL)) ? 0x2 /* CAN_SEEK */ : 0);
+            return S_OK;
+        }
+        HRESULT WINAPI CreatePresentationDescriptor(IMFPresentationDescriptor_ **out) override
+        {
+            if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+            *out = nullptr;
+            return E_NOTIMPL;
+        }
+        HRESULT WINAPI Start(IMFPresentationDescriptor_ *, const GUID *, const PROPVARIANT *) override { return S_OK; }
+        HRESULT WINAPI Stop() override { return S_OK; }
+        HRESULT WINAPI Pause() override { return S_OK; }
+        HRESULT WINAPI Shutdown() override { if (q_) q_->Shutdown(); return S_OK; }
+    };
+
+    HRESULT WINAPI GetServiceForStream(DWORD index, const GUID &service, const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *psvc = tt_refiid_ptr(service), *piid = tt_refiid_ptr(iid);
+        if (!psvc || !tt_mem_readable(psvc, sizeof(GUID)) || !piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        static const GUID GUID_NULL_r = {};
+        if (index == MEDIASOURCE && guid_eq(*psvc, GUID_NULL_r)) {
+            ReaderMediaSource *ms = new (std::nothrow) ReaderMediaSource(this);
+            if (!ms) return E_OUTOFMEMORY;
+            HRESULT hr = ms->QueryInterface(*piid, out);
+            ms->Release();
+            return hr;
+        }
+        return MF_E_UNSUPPORTED_SERVICE;
+    }
     HRESULT WINAPI GetPresentationAttribute(DWORD index, const GUID &attr, PROPVARIANT *value) override
     {
         if (!value) return E_POINTER;
