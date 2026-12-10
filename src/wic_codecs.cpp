@@ -214,8 +214,10 @@ public:
     HRESULT WINAPI QueryCapability(IStream_ *s, DWORD *caps) override
     {
         if (!s || !caps) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
-        if (init) return WINCODEC_ERR_WRONGSTATE;
+        {
+            tt::ScopedLock l(lock);
+            if (init) return WINCODEC_ERR_WRONGSTATE;
+        }
         uint64_t saved = 0, np = 0;
         s->Seek(0, 1, &saved);
         BYTE head[128]; ULONG got = 0;
@@ -226,39 +228,68 @@ public:
             *caps = 0;
             return S_OK;
         }
-        hr = wic_stream_bytes(s, be->data);
-        if (SUCCEEDED(hr)) {
-            be->frames.clear();
-            hr = be->parse();
-        }
+        std::shared_ptr<wic_bytes> tmp;
+        hr = wic_stream_bytes(s, tmp);
         s->Seek((int64_t)saved, 0, &np);
-        if (FAILED(hr)) {
-            be->data.reset();
-            be->frames.clear();
-            *caps = 0;
-            return S_OK;
-        }
+        if (FAILED(hr)) { *caps = 0; return S_OK; }
         s->AddRef();
-        stream = s;
-        init = true;
-        *caps = be->caps();
+        DWORD out_caps = 0;
+        bool raced = false;
+        {
+            tt::ScopedLock l(lock);
+            if (init) {
+                raced = true;
+            } else {
+                be->data = std::move(tmp);
+                be->frames.clear();
+                hr = be->parse();
+                if (SUCCEEDED(hr)) {
+                    stream = s;
+                    init = true;
+                    out_caps = be->caps();
+                } else {
+                    be->data.reset();
+                    be->frames.clear();
+                }
+            }
+        }
+        if (raced) { s->Release(); return WINCODEC_ERR_WRONGSTATE; }
+        if (FAILED(hr)) { s->Release(); *caps = 0; return S_OK; }
+        *caps = out_caps;
         return S_OK;
     }
     HRESULT WINAPI Initialize(IStream_ *s, DWORD opt) override
     {
         (void)opt;
         if (!s) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
-        if (init) return WINCODEC_ERR_WRONGSTATE;
-        HRESULT hr = wic_stream_bytes(s, be->data);
+        {
+            tt::ScopedLock l(lock);
+            if (init) return WINCODEC_ERR_WRONGSTATE;
+        }
+        std::shared_ptr<wic_bytes> tmp;
+        HRESULT hr = wic_stream_bytes(s, tmp);
         if (FAILED(hr)) return hr;
-        be->frames.clear();
-        if (FAILED(hr = be->parse())) { be->data.reset(); be->frames.clear(); return hr; }
+        s->AddRef();
+        {
+            tt::ScopedLock l(lock);
+            if (init) {
+                hr = WINCODEC_ERR_WRONGSTATE;
+            } else {
+                be->data = std::move(tmp);
+                be->frames.clear();
+                hr = be->parse();
+                if (SUCCEEDED(hr)) {
+                    stream = s;
+                    init = true;
+                } else {
+                    be->data.reset();
+                    be->frames.clear();
+                }
+            }
+        }
+        if (FAILED(hr)) { s->Release(); return hr; }
         uint64_t np = 0;
         s->Seek(0, 0, &np);
-        s->AddRef();
-        stream = s;
-        init = true;
         return S_OK;
     }
     HRESULT WINAPI GetContainerFormat(GUID *g) override { if (!g) return E_INVALIDARG; *g = *codec->container; return S_OK; }
@@ -282,10 +313,12 @@ public:
     {
         if (!r) return E_INVALIDARG;
         *r = nullptr;
-        tt::ScopedLock l(lock);
-        if (!init) return WINCODEC_ERR_WRONGSTATE;
         std::vector<IWICMetadataReader_ *> blocks;
-        if (!be->decoder_meta(blocks)) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+        {
+            tt::ScopedLock l(lock);
+            if (!init) return WINCODEC_ERR_WRONGSTATE;
+            if (!be->decoder_meta(blocks)) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+        }
         *r = wic_query_reader(*codec->container, std::move(blocks));
         return S_OK;
     }
@@ -308,8 +341,10 @@ public:
     {
         if (!f) return E_INVALIDARG;
         *f = nullptr;
-        tt::ScopedLock l(lock);
-        if (!init || i >= be->frames.size()) return WINCODEC_ERR_FRAMEMISSING;
+        {
+            tt::ScopedLock l(lock);
+            if (!init || i >= be->frames.size()) return WINCODEC_ERR_FRAMEMISSING;
+        }
         *f = new Frame(this, i);
         return S_OK;
     }
@@ -407,6 +442,7 @@ public:
     HRESULT WINAPI GetParameters(WICDdsParameters *p) override
     {
         if (!p) return E_INVALIDARG;
+        tt::ScopedLock l(dec->lock);
         if (!dec->init) return WINCODEC_ERR_WRONGSTATE;
         return dec->be->dds_params(p);
     }
@@ -414,10 +450,13 @@ public:
     {
         if (!f) return E_INVALIDARG;
         *f = nullptr;
-        if (!dec->init) return WINCODEC_ERR_WRONGSTATE;
         UINT idx;
-        HRESULT hr = dec->be->dds_index(a, m, s, &idx);
-        if (FAILED(hr)) return hr;
+        {
+            tt::ScopedLock l(dec->lock);
+            if (!dec->init) return WINCODEC_ERR_WRONGSTATE;
+            HRESULT hr = dec->be->dds_index(a, m, s, &idx);
+            if (FAILED(hr)) return hr;
+        }
         return dec->GetFrame(idx, f);
     }
 };
@@ -456,9 +495,14 @@ TT_GUID(IID_TitaniaDecoderSelf, 0x7d3c1f52, 0x8a41, 0x4b0e, 0x9a, 0x61, 0x2f, 0x
 HRESULT WINAPI Decoder::QueryInterface(const GUID &iid, void **o)
 {
     if (o && iid == IID_TitaniaDecoderSelf) { *o = this; return S_OK; }   /* no reference: see wic_decoder_bytes */
-    if (o && iid == IID_IWICMetadataBlockReader && init) {
+    if (o && iid == IID_IWICMetadataBlockReader) {
         std::vector<IWICMetadataReader_ *> blocks;
-        if (be->decoder_meta(blocks)) { *o = wic_block_reader(this, *codec->container, std::move(blocks)); return S_OK; }
+        bool ok = false;
+        {
+            tt::ScopedLock l(lock);
+            if (init) ok = be->decoder_meta(blocks);
+        }
+        if (ok) { *o = wic_block_reader(this, *codec->container, std::move(blocks)); return S_OK; }
     }
     if (o && iid == IID_IWICDdsDecoder && be->is_dds()) { *o = new DdsDecoderTearoff(this); return S_OK; }
     return qi(iid, o, { &IID_IWICBitmapDecoder });
@@ -1956,5 +2000,6 @@ std::shared_ptr<wic_bytes> wic_decoder_bytes(IWICBitmapDecoder_ *d)
     void *self = nullptr;
     if (!d || d->QueryInterface(IID_TitaniaDecoderSelf, &self) != S_OK || !self) return nullptr;
     Decoder *dec = (Decoder *)self;
+    tt::ScopedLock l(dec->lock);
     return dec->init && dec->be ? dec->be->data : nullptr;
 }

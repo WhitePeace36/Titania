@@ -1011,6 +1011,19 @@ public:
                 return WINCODEC_ERR_PROPERTYNOTSUPPORTED;
             }
             wic_pv_clear(&e.id);
+            for (const char16_t *vp = p; *vp == '/'; ) {
+                vp++;
+                QElem se;
+                hr = parse_elem(vp, se);
+                wic_pv_clear(&se.id);
+                if (FAILED(hr)) return hr;
+                if (*vp && *vp != '/') return WINCODEC_ERR_INVALIDQUERYREQUEST;
+                if (*vp == '/') {
+                    GUID cf = {};
+                    if (se.is_id || !wic_short_name_to_guid((const WCHAR *)se.name.c_str(), se.name.size(), &cf))
+                        return WINCODEC_ERR_PROPERTYNOTFOUND;
+                }
+            }
             UINT match_idx = 0;
             IWICMetadataWriter_ *cur = find_root_writer(root_fmt, e.index, &match_idx);
             if (!*p) {
