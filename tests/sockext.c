@@ -1471,10 +1471,37 @@ static void cancel_sync_unwound(void)
     CloseHandle(c.idle); CloseHandle(c.go);
     closesocket(c.s); closesocket(cl); closesocket(l);
 }
+/* WSAPoll takes POLLRDNORM, POLLRDBAND and POLLWRNORM only; SO_OPENTYPE needs no socket and is the thread's */
+static DWORD WINAPI open_type_thread(void *p) { int n = 4; return getsockopt(INVALID_SOCKET, SOL_SOCKET, SO_OPENTYPE, (char *)p, &n); }
+static void poll_flags_open_type(void)
+{
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
+    static const short bad[] = { POLLERR, POLLHUP, POLLNVAL, 0x8, POLLWRBAND, 0x40, 0x80, POLLPRI, 0x800, 0x4000, POLLIN | POLLPRI };
+    for (unsigned i = 0; i < sizeof bad / sizeof *bad; i++) {
+        WSAPOLLFD f = { s, bad[i], 0 };
+        WSASetLastError(0);
+        CHECK(WSAPoll(&f, 1, 0) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
+    }
+    WSAPOLLFD two[2] = { { s, POLLIN | POLLOUT, 0 }, { INVALID_SOCKET, POLLERR, 0 } };   /* an entry without a socket is not looked at */
+    CHECK(WSAPoll(two, 2, 0) >= 1 && (two[0].revents & POLLOUT));
+    closesocket(s);
+    int v = -1, n = 4, other = -1;
+    CHECK(!getsockopt(INVALID_SOCKET, SOL_SOCKET, SO_OPENTYPE, (char *)&v, &n) && !v && n == 4);
+    v = SO_SYNCHRONOUS_NONALERT;
+    CHECK(!setsockopt(INVALID_SOCKET, SOL_SOCKET, SO_OPENTYPE, (char *)&v, 4));
+    v = 0; CHECK(!getsockopt(INVALID_SOCKET, SOL_SOCKET, SO_OPENTYPE, (char *)&v, &n) && v == SO_SYNCHRONOUS_NONALERT);
+    HANDLE t = CreateThread(NULL, 0, open_type_thread, &other, 0, NULL);
+    WaitForSingleObject(t, 5000); CloseHandle(t);
+    CHECK(!other);
+    n = 2; CHECK(getsockopt(INVALID_SOCKET, SOL_SOCKET, SO_OPENTYPE, (char *)&v, &n) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    CHECK(setsockopt(INVALID_SOCKET, SOL_SOCKET, SO_OPENTYPE, NULL, 4) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+    v = 0; setsockopt(INVALID_SOCKET, SOL_SOCKET, SO_OPENTYPE, (char *)&v, 4);
+}
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) return child_main();
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
+    poll_flags_open_type();
     duplicate_in_process();
     duplicate_to_child();
     events();

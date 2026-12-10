@@ -59,7 +59,9 @@ static WINAPI SOCKET tt_WSASocketA(int af, int type, int proto, WSAPROTOCOL_INFO
     /* the A layout differs only in szProtocol (at the end): the fields used here are shared */
     return tt_WSASocketW(af, type, proto, info, g, flags);
 }
-WINAPI SOCKET tt_ws2::tt_socket(int af, int type, int proto) { return tt_WSASocketW(af, type, proto, nullptr, 0, WSA_FLAG_OVERLAPPED); }
+/* SO_OPENTYPE: of the thread, not of a socket (any value for one will do): what kind its socket() makes, 0: overlapped */
+static __thread int open_type;
+WINAPI SOCKET tt_ws2::tt_socket(int af, int type, int proto) { return tt_WSASocketW(af, type, proto, nullptr, 0, open_type ? 0 : WSA_FLAG_OVERLAPPED); }
 /* the socket goes away: pending operations end cancelled, the reactor lets go, the fd closes */
 static void sock_teardown(tt_object *o)
 {
@@ -536,6 +538,12 @@ void tt_ws2::protocol_info(WSAPROTOCOL_INFOW_ *p, int family, int type, int prot
 static int sso(int fd, int hl, int ho, const void *v, socklen_t n) { return setsockopt(fd, hl, ho, v, n) ? fail() : 0; }
 static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int len)
 {
+    if (__builtin_expect(level == 0xFFFF && opt == 0x7008, 0)) {
+        if (not_started()) return SOCKET_ERROR;
+        if (!val || len < (int)sizeof(int) || !user_readable(val, sizeof(int))) return fault();
+        memcpy(&open_type, val, sizeof open_type);
+        return 0;
+    }
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     int s = r.fd;
     int hl, ho, kind;
@@ -646,6 +654,13 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
 
 static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
 {
+    if (__builtin_expect(level == 0xFFFF && opt == 0x7008, 0)) {
+        if (not_started()) return SOCKET_ERROR;
+        if (!val || !len || !user_writable(len, sizeof *len) || *len < (int)sizeof(int) || !user_writable(val, sizeof(int))) return fault();
+        memcpy(val, &open_type, sizeof open_type);
+        *len = sizeof(int);
+        return 0;
+    }
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     int hl, ho, kind;
     if (!map_option(level, opt, &hl, &ho, &kind)) { set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR; }
@@ -985,9 +1000,7 @@ static WINAPI int tt___WSAFDIsSet(SOCKET s, WS_FD_SET *set)
 
 #define WP_RDNORM 0x0100
 #define WP_RDBAND 0x0200
-#define WP_PRI 0x0400
 #define WP_WRNORM 0x0010
-#define WP_WRBAND 0x0020
 #define WP_ERR 0x0001
 #define WP_HUP 0x0002
 #define WP_NVAL 0x0004
@@ -1003,13 +1016,13 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
     sref_array refs(n);
     for (ULONG i = 0; i < n; i++) {
         sref &r = refs.p[i];
+        /* what can be asked for; POLLPRI and POLLWRBAND are not, the rest only comes back */
+        if (fds[i].fd != INVALID_SOCKET && (fds[i].events & ~(WP_RDNORM | WP_RDBAND | WP_WRNORM))) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
         p[i].fd = fds[i].fd != INVALID_SOCKET && r.get(fds[i].fd) ? r.fd : -1;
         short ev = 0;
         if (fds[i].events & WP_RDNORM) ev |= POLLIN;
         if (fds[i].events & WP_RDBAND) ev |= POLLRDBAND;
-        if (fds[i].events & WP_PRI) ev |= POLLPRI;
         if (fds[i].events & WP_WRNORM) ev |= POLLOUT;
-        if (fds[i].events & WP_WRBAND) ev |= POLLWRBAND;
         p[i].events = ev;
         p[i].revents = 0;
     }
@@ -1022,9 +1035,7 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
         if (fds[i].fd != INVALID_SOCKET && (p[i].fd < 0 || gone[i])) re |= WP_NVAL;   /* closed during the poll too (Wine sock.c test_poll) */
         if (h & POLLIN) re |= WP_RDNORM;
         if (h & POLLRDBAND) re |= WP_RDBAND;
-        if (h & POLLPRI) re |= WP_PRI;
         if (h & POLLOUT) re |= WP_WRNORM;
-        if (h & POLLWRBAND) re |= WP_WRBAND;
         if (h & POLLERR) re |= WP_ERR;
         if (h & POLLHUP) re |= WP_HUP;
         if (h & POLLNVAL) re |= WP_NVAL;
