@@ -42,10 +42,12 @@ struct LogEntry { uint8_t kind; void *p; void **slot; void *old; const uint8_t *
 /* client: the element capacity of the caller's memory the request described (UINT32_MAX: a referent, no array) */
 typedef std::unordered_map<const void *, uint32_t> Caps;
 
+constexpr DWORD ERR_TRIAL_UNKNOWN = 0xFFFFFFFF;   /* Eng::err of a trial: only the program's code knows the end */
 struct Eng {
     MIDL_STUB_MESSAGE_ *m;
     Mode mode = M_MARSHAL;
     bool dry = false;              /* sizing: marshalling that only advances Buffer (from BufferLength) */
+    bool trial = false;            /* unmarshalling only to learn where the value ends on the wire: calls no program code */
     bool must_alloc = false;       /* unmarshalling: no memory below here is the caller's */
     DWORD err = 0;
     std::vector<Deferred> *defer = nullptr;   /* the referents of the constructed type being walked */

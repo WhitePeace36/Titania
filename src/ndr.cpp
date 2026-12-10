@@ -699,6 +699,7 @@ void Eng::iface_data(uint8_t *slot, const uint8_t *f, uint8_t *sbase)
     st->Write(m->Buffer, n, &w);
     st->Seek(0, 0, nullptr);
     m->Buffer += n;
+    if (trial) { st->Release(); return; }
     void *out = nullptr;
     static void *cui;
     HRESULT hr = ((unmarshal_fn)tt_cached_builtin(&cui, "ole32", "CoUnmarshalInterface"))(st, iid, &out);
@@ -752,6 +753,7 @@ void Eng::user_marshal_data(uint8_t *mem, const uint8_t *f)
     if (must_alloc) memset(mem, 0, msize);
     /* register LOG_USER before unmarshal so Eng::rollback frees partial allocations on mid-stream fault */
     if (log) log->push_back({ LOG_USER, mem, nullptr, nullptr, f });
+    if (trial) { err = ERR_TRIAL_UNKNOWN; return; }
     cb.CBType = 2;
     uint8_t *start = m->Buffer;
     UmCall uc = { &q, &cb, 0, m->Buffer, mem, 0, nullptr, 2 };

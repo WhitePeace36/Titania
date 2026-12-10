@@ -204,6 +204,27 @@ void eng_buffersize(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *fm
     if (err) raise_rpc(err);
 }
 
+/* m->Buffer goes behind the value, as the NdrXxxMemorySize functions leave it on Windows: a trial unmarshalling into
+ * scratch memory, without the program's allocator */
+static DWORD skip_value(MIDL_STUB_MESSAGE_ *m, const uint8_t *fmt, size_t sz)
+{
+    void *scratch = calloc(1, sz ? sz : 1);
+    if (!scratch) return RPC_S_OUT_OF_MEMORY;
+    uint8_t *start = m->Buffer;
+    auto alloc = m->pfnAllocate; auto release = m->pfnFree;
+    m->pfnAllocate = nullptr; m->pfnFree = nullptr;
+    std::vector<LogEntry> log;
+    Eng e(m, M_UNMARSHAL);
+    e.trial = e.must_alloc = true;
+    e.log = &log;
+    e.walk((uint8_t *)scratch, fmt);
+    DWORD err = e.err;
+    e.rollback();
+    m->pfnAllocate = alloc; m->pfnFree = release;
+    free(scratch);
+    if (err) m->Buffer = start;
+    return err == ERR_TRIAL_UNKNOWN ? 0 : err;
+}
 DWORD eng_memsize_err(MIDL_STUB_MESSAGE_ *m, const uint8_t *fmt, ULONG *out_sz)
 {
     if (!m || !fmt || !m->Buffer) return RPC_S_INVALID_ARG;
@@ -214,6 +235,7 @@ DWORD eng_memsize_err(MIDL_STUB_MESSAGE_ *m, const uint8_t *fmt, ULONG *out_sz)
     if (e.err) return e.err;
     uint64_t total = (uint64_t)m->MemorySize + (uint64_t)sz;
     if (total > 0x7FFFFFFFu) return RPC_S_OUT_OF_MEMORY;
+    if (DWORD err = skip_value(m, fmt, sz)) return err;
     m->MemorySize = (ULONG)total;
     if (out_sz) *out_sz = m->MemorySize;
     return 0;
@@ -422,7 +444,45 @@ static WINAPI void tt_NdrSimpleTypeUnmarshall(MIDL_STUB_MESSAGE_ *m, unsigned ch
 static WINAPI unsigned char *tt_NdrPointerMarshall(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { return eng_marshal(m, mem, f, true, false); }
 static WINAPI unsigned char *tt_NdrPointerUnmarshall(MIDL_STUB_MESSAGE_ *m, unsigned char **pp, const uint8_t *f, unsigned char ma) { return eng_unmarshal(m, pp, f, ma, true, false); }
 static WINAPI void tt_NdrPointerBufferSize(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { eng_buffersize(m, mem, f, true, false); }
-static WINAPI ULONG tt_NdrPointerMemorySize(MIDL_STUB_MESSAGE_ *m, const uint8_t *f) { return eng_memsize(m, f); }
+static WINAPI int tt_NdrFullPointerQueryRefId(void *tables, ULONG ref_id, unsigned char query_type, void **pp);
+static DWORD pointer_memsize_err(MIDL_STUB_MESSAGE_ *m, const uint8_t *f)
+{
+    if (!m || !f || !m->Buffer) return RPC_S_INVALID_ARG;
+    BufferEndGuard bg(m);
+    Eng e(m, M_UNMARSHAL);
+    uint64_t size = m->MemorySize;
+    auto align_size = [&](uint64_t n) { size = (size + n - 1) & ~(n - 1); };
+    for (int depth = 0;; depth++) {
+        if (depth > 64 || f[0] < FC_RP || f[0] > FC_FP) return RPC_X_BAD_STUB_DATA;
+        uint32_t id = 1;
+        if (f[0] != FC_RP) { e.align(4); e.get(&id, 4); if (e.err) return e.err; }
+        align_size(sizeof(void *));
+        if (f[1] & FC_POINTER_DEREF) size += sizeof(void *);
+        void *known = nullptr;
+        if (!id || (f[0] == FC_FP && m->FullPtrXlatTables && tt_NdrFullPointerQueryRefId(m->FullPtrXlatTables, id, 1, &known))) break;
+        const uint8_t *target = (f[1] & FC_SIMPLE_POINTER) ? f + 2 : f + 2 + rd_s16(f + 2);
+        if (*target >= FC_RP && *target <= FC_FP) { f = target; continue; }
+        if (uint32_t wire = base_wire_size(*target)) {
+            uint64_t value;
+            e.align(wire); e.get(&value, wire);
+            if (e.err) return e.err;
+            align_size(base_mem_size(*target));
+            size += base_mem_size(*target);
+            break;
+        }
+        if (size > 0x7FFFFFFFu) return RPC_S_OUT_OF_MEMORY;
+        m->MemorySize = (ULONG)size;
+        return eng_memsize_err(m, target, nullptr);
+    }
+    if (size > 0x7FFFFFFFu) return RPC_S_OUT_OF_MEMORY;
+    m->MemorySize = (ULONG)size;
+    return 0;
+}
+static WINAPI ULONG tt_NdrPointerMemorySize(MIDL_STUB_MESSAGE_ *m, const uint8_t *f)
+{
+    if (DWORD err = pointer_memsize_err(m, f)) raise_rpc(err);
+    return m ? m->MemorySize : 0;
+}
 static WINAPI void tt_NdrPointerFree(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { eng_free(m, mem, f, true, false); }
 
 /* ================================================================== Structures */
