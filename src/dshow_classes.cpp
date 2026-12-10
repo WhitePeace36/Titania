@@ -2870,6 +2870,7 @@ public:
     GenericOutStreamCfg stream_cfg_{ this };
     ALLOCATOR_PROPERTIES rec_alloc_{};
     bool rec_alloc_set_ = false;
+    std::shared_ptr<IMemAllocator_> rec_alloc_ref_;
     WAVEFORMATEX_DS rec_fmt_{};
     bool rec_fmt_set_ = false;
     ds::BasePin *in_pin_;
@@ -2879,9 +2880,39 @@ public:
                   const GUID &sub = GUID_NULL_, const WCHAR *id = nullptr, uint8_t fmt_kind = 0)
         : ds::OutputPin(f, name, id), seeking_(this, in_pin), position_(this, &seeking_),
           in_pin_(in_pin), major_(major), sub_(sub), fmt_kind_(fmt_kind) {}
+    ~GenericOutPin() override { rec_alloc_ref_.reset(); }
+    HRESULT on_connect(IPin_ *peer) override
+    {
+        HRESULT hr = ds::OutputPin::on_connect(peer);
+        if (hr >= 0 && fmt_kind_ == 8 && alloc_) {
+            std::shared_ptr<IMemAllocator_> r = make_com_shared(alloc_);
+            std::shared_ptr<IMemAllocator_> old;
+            {
+                tt::ScopedLock l(filter_->lock_);
+                old.swap(rec_alloc_ref_);
+                rec_alloc_ref_.swap(r);
+            }
+            old.reset();
+        }
+        return hr;
+    }
+    HRESULT WINAPI Disconnect() override
+    {
+        HRESULT hr = ds::OutputPin::Disconnect();
+        if (hr == S_OK) {
+            std::shared_ptr<IMemAllocator_> old;
+            {
+                tt::ScopedLock l(filter_->lock_);
+                if (!alloc_) old.swap(rec_alloc_ref_);
+            }
+            old.reset();
+        }
+        return hr;
+    }
     void buffer_props(ALLOCATOR_PROPERTIES *p) override
     {
         if (fmt_kind_ == 8) {
+            tt::ScopedLock l(filter_->lock_);
             LONG def_cb = 32000;
             if (mt_.formattype == kFORMAT_WaveFormatEx && mt_.pbFormat && mt_.cbFormat >= 16) {
                 const auto *wf = (const WAVEFORMATEX_DS *)mt_.pbFormat;
@@ -2924,10 +2955,11 @@ public:
             if ((mt->formattype != FORMAT_VideoInfo && mt->formattype != FORMAT_VideoInfo2) ||
                 !mt->pbFormat || mt->cbFormat < sizeof(VIDEOINFOHEADER_))
                 return S_FALSE;
-            bool ok = (mt->subtype == MEDIASUBTYPE_Y41P_ || mt->subtype == MEDIASUBTYPE_YUY2 ||
-                       mt->subtype == MEDIASUBTYPE_UYVY_ || mt->subtype == MEDIASUBTYPE_RGB24 ||
-                       mt->subtype == MEDIASUBTYPE_RGB32 || mt->subtype == MEDIASUBTYPE_RGB565 ||
-                       mt->subtype == MEDIASUBTYPE_RGB555 || mt->subtype == MEDIASUBTYPE_RGB8);
+            bool ok = (mt->subtype == MEDIASUBTYPE_YV12 || mt->subtype == MEDIASUBTYPE_Y41P_ ||
+                       mt->subtype == MEDIASUBTYPE_YUY2 || mt->subtype == MEDIASUBTYPE_UYVY_ ||
+                       mt->subtype == MEDIASUBTYPE_RGB24 || mt->subtype == MEDIASUBTYPE_RGB32 ||
+                       mt->subtype == MEDIASUBTYPE_RGB565 || mt->subtype == MEDIASUBTYPE_RGB555 ||
+                       mt->subtype == MEDIASUBTYPE_RGB8);
             return ok ? S_OK : S_FALSE;
         }
         if (fmt_kind_ == 4) {
@@ -3060,18 +3092,25 @@ public:
                 { 2, 16, 44100 }, { 1, 16, 44100 }, { 2, 16, 22050 }, { 1, 8, 11025 }
             };
             if (i < 0 || i >= 4) return VFW_S_NO_MORE_ITEMS;
+            bool has_rec_fmt = false;
+            WAVEFORMATEX_DS rec_fmt_snap{};
+            {
+                tt::ScopedLock l(filter_->lock_);
+                has_rec_fmt = rec_fmt_set_;
+                rec_fmt_snap = rec_fmt_;
+            }
             BYTE *pb = (BYTE *)tt_heap_alloc(sizeof(WAVEFORMATEX_DS), true);
             if (!pb) return E_OUTOFMEMORY;
             auto *wf = (WAVEFORMATEX_DS *)pb;
-            if (rec_fmt_set_ && i == 0) {
-                *wf = rec_fmt_;
+            if (has_rec_fmt && i == 0) {
+                *wf = rec_fmt_snap;
             } else {
                 int idx = i;
-                if (rec_fmt_set_) {
+                if (has_rec_fmt) {
                     int match = -1;
                     for (int k = 0; k < 4; ++k) {
-                        if (kRecFmts[k].ch == rec_fmt_.nChannels && kRecFmts[k].bits == rec_fmt_.wBitsPerSample &&
-                            kRecFmts[k].rate == rec_fmt_.nSamplesPerSec) { match = k; break; }
+                        if (kRecFmts[k].ch == rec_fmt_snap.nChannels && kRecFmts[k].bits == rec_fmt_snap.wBitsPerSample &&
+                            kRecFmts[k].rate == rec_fmt_snap.nSamplesPerSec) { match = k; break; }
                     }
                     int cur = 0;
                     for (int k = 0; k < 4; ++k) {
@@ -3325,10 +3364,20 @@ HRESULT WINAPI GenericOutBufNeg::SuggestAllocatorProperties(const ALLOCATOR_PROP
 HRESULT WINAPI GenericOutBufNeg::GetAllocatorProperties(ALLOCATOR_PROPERTIES *pprop)
 {
     if (!pprop || !tt_mem_writable(pprop, sizeof(*pprop))) return E_POINTER;
-    tt::ScopedLock l(pin_->filter_->lock_);
-    if (!pin_->connected()) return E_FAIL;
-    if (pin_->alloc_) return pin_->alloc_->GetProperties(pprop);
-    pin_->buffer_props(pprop);
+    std::shared_ptr<IMemAllocator_> a;
+    ALLOCATOR_PROPERTIES fallback{};
+    bool conn = false;
+    {
+        tt::ScopedLock l(pin_->filter_->lock_);
+        conn = pin_->connected();
+        if (conn) {
+            if (pin_->alloc_) a = pin_->rec_alloc_ref_;
+            if (!a) pin_->buffer_props(&fallback);
+        }
+    }
+    if (!conn) return E_FAIL;
+    if (a) return a->GetProperties(pprop);
+    *pprop = fallback;
     return S_OK;
 }
 HRESULT WINAPI GenericOutKsProp::QueryInterface(const GUID &iid, void **out) { return pin_->QueryInterface(iid, out); }
@@ -3360,11 +3409,12 @@ HRESULT WINAPI GenericOutStreamCfg::SetFormat(AM_MEDIA_TYPE *pmt)
 {
     if (!pmt || !tt_mem_readable(pmt, sizeof(*pmt))) return E_POINTER;
     if (pmt->majortype != MEDIATYPE_Audio || pmt->subtype != MEDIASUBTYPE_PCM ||
-        pmt->formattype != kFORMAT_WaveFormatEx || !pmt->pbFormat || pmt->cbFormat < 16 ||
-        !tt_mem_readable(pmt->pbFormat, 16))
+        pmt->formattype != kFORMAT_WaveFormatEx || !pmt->pbFormat || pmt->cbFormat < 16)
         return (HRESULT)0x80040200 /* VFW_E_INVALIDMEDIATYPE */;
     WAVEFORMATEX_DS wf{};
-    memcpy(&wf, pmt->pbFormat, pmt->cbFormat < sizeof(wf) ? pmt->cbFormat : sizeof(wf));
+    size_t copy_cb = pmt->cbFormat < sizeof(wf) ? pmt->cbFormat : sizeof(wf);
+    if (!tt_mem_readable(pmt->pbFormat, copy_cb)) return (HRESULT)0x80040200;
+    memcpy(&wf, pmt->pbFormat, copy_cb);
     if (wf.wFormatTag != 1 || wf.nChannels < 1 || wf.nChannels > 2 || !wf.nSamplesPerSec)
         return (HRESULT)0x80040200;
     tt::ScopedLock l(pin_->filter_->lock_);
@@ -4985,15 +5035,6 @@ public:
 /* Shared IPin + IMemInputPin tear-off for AMAudioStreamImpl and AMDirectDrawStreamImpl */
 class AMStreamEnumMT final : public tt::Com<AMStreamEnumMT, IEnumMediaTypes_> {
 public:
-    std::vector<AM_MEDIA_TYPE> mts_;
-    size_t pos_ = 0;
-    AMStreamEnumMT() = default;
-    AMStreamEnumMT(const std::vector<AM_MEDIA_TYPE> &src, size_t pos) : pos_(pos)
-    {
-        mts_.resize(src.size());
-        for (size_t i = 0; i < src.size(); ++i) ds::mt_copy(&mts_[i], &src[i]);
-    }
-    ~AMStreamEnumMT() { for (auto &m : mts_) ds::mt_free(&m); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
@@ -5006,24 +5047,15 @@ public:
         if (got) { if (!tt_mem_writable(got, sizeof(*got))) return E_POINTER; *got = 0; }
         if (!out) return E_POINTER;
         if (n > 1 && !got) return E_INVALIDARG;
-        if (n && !tt_mem_writable(out, n * sizeof(*out))) return E_POINTER;
-        ULONG k = 0;
-        while (k < n && pos_ < mts_.size()) {
-            auto *m = (AM_MEDIA_TYPE *)ds::co_alloc(sizeof(AM_MEDIA_TYPE));
-            if (!m) break;
-            if (ds::mt_copy(m, &mts_[pos_]) < 0) { ds::mt_delete(m); break; }
-            out[k++] = m;
-            pos_++;
-        }
-        if (got) *got = k;
-        return k == n ? S_OK : S_FALSE;
+        if (n > SIZE_MAX / sizeof(*out) || (n && !tt_mem_writable(out, (size_t)n * sizeof(*out)))) return E_POINTER;
+        return n == 0 ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI Skip(ULONG n) override { pos_ = std::min(mts_.size(), pos_ + (size_t)n); return pos_ < mts_.size() ? S_OK : S_FALSE; }
-    HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
+    HRESULT WINAPI Skip(ULONG n) override { return n == 0 ? S_OK : S_FALSE; }
+    HRESULT WINAPI Reset() override { return S_OK; }
     HRESULT WINAPI Clone(IEnumMediaTypes_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = new (std::nothrow) AMStreamEnumMT(mts_, pos_);
+        *out = new (std::nothrow) AMStreamEnumMT();
         return *out ? S_OK : E_OUTOFMEMORY;
     }
 };
@@ -5086,7 +5118,8 @@ public:
         if (!conn || !mt || !probe_com_ptr(conn) || !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
         if (QueryAccept(mt) != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
         AM_MEDIA_TYPE copy{};
-        if (ds::mt_copy(&copy, mt) < 0) return E_OUTOFMEMORY;
+        HRESULT chr = safe_mt_copy(&copy, mt);
+        if (chr < 0) return chr;
         std::shared_ptr<IPin_> next_peer = make_com_shared(conn);
         pthread_mutex_lock(lock_);
         if (peer_) {
@@ -5833,7 +5866,7 @@ public:
             if (got) { if (!tt_mem_writable(got, sizeof(*got))) return E_POINTER; *got = 0; }
             if (!out) return E_POINTER;
             if (n > 1 && !got) return E_INVALIDARG;
-            if (n && !tt_mem_writable(out, n * sizeof(*out))) return E_POINTER;
+            if (n > SIZE_MAX / sizeof(*out) || (n && !tt_mem_writable(out, (size_t)n * sizeof(*out)))) return E_POINTER;
             ULONG k = 0;
             while (k < n && pos_ < pins_.size()) {
                 IPin_ *p = pins_[pos_++].get();
@@ -5843,7 +5876,13 @@ public:
             if (got) *got = k;
             return k == n ? S_OK : S_FALSE;
         }
-        HRESULT WINAPI Skip(ULONG n) override { pos_ = std::min(pins_.size(), pos_ + (size_t)n); return pos_ < pins_.size() ? S_OK : S_FALSE; }
+        HRESULT WINAPI Skip(ULONG n) override
+        {
+            size_t rem = pins_.size() - pos_;
+            bool ok = (size_t)n <= rem;
+            pos_ += ok ? (size_t)n : rem;
+            return ok ? S_OK : S_FALSE;
+        }
         HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
         HRESULT WINAPI Clone(IEnumPins_ **out) override
         {

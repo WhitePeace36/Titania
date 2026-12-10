@@ -642,8 +642,12 @@ protected:
         typedef DWORD (WINAPI *mwmo_t)(DWORD, const HANDLE *, BOOL, DWORD, DWORD);
         typedef DWORD (WINAPI *gtc_t)(void);
         const WCHAR *cls = (const WCHAR *)u"TitaniaFileDialogHost";
+        static bool comdlg32_loaded;
+        if (!__atomic_load_n(&comdlg32_loaded, __ATOMIC_ACQUIRE)) {
+            if (tt_load_library("comdlg32.dll", nullptr))
+                __atomic_store_n(&comdlg32_loaded, true, __ATOMIC_RELEASE);
+        }
         static const bool regged = [&]() {
-            tt_load_library("comdlg32.dll", nullptr);
             struct { UINT style; void *proc; int c, w; HANDLE inst, ico, cur, br; const WCHAR *menu, *name; } wc = {};
             wc.proc = (void *)headless_dlg_wndproc;
             wc.name = cls;

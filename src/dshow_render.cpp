@@ -228,7 +228,6 @@ LRESULT WINAPI video_wndproc(HWND h, UINT m, WPARAM w, LPARAM l);
 TT_IMAGE_PROCS("quartz", wndproc_video, (void *)video_wndproc)
 void register_class()
 {
-    tt_load_library("quartz.dll", nullptr);
     WNDCLASSW_ wc = {};
     wc.style = 3 /* CS_HREDRAW | CS_VREDRAW */;
     wc.proc = video_wndproc;
@@ -825,6 +824,11 @@ public:
     }
     void create_window()
     {
+        static bool quartz_loaded;
+        if (!__atomic_load_n(&quartz_loaded, __ATOMIC_ACQUIRE)) {
+            if (tt_load_library("quartz.dll", nullptr))
+                __atomic_store_n(&quartz_loaded, true, __ATOMIC_RELEASE);
+        }
         tt::ScopedLock l(wlock_);
         if (hwnd_ || wthread_) return;
         wthread_ = thread_start(window_thread, this);
@@ -1727,7 +1731,7 @@ ULONG MixerControl9::AddRef() { return r->AddRef(); }
 ULONG MixerControl9::Release() { return r->Release(); }
 HRESULT MixerControl9::SetAlpha(DWORD id, float alpha)
 {
-    if (alpha < 0.0f || alpha > 1.0f) return E_INVALIDARG;
+    if (!(alpha >= 0.0f && alpha <= 1.0f)) return E_INVALIDARG;
     tt::ScopedLock l(r->lock_);
     if (id >= r->streams_) return E_INVALIDARG;
     r->mix_alpha_[id] = alpha;

@@ -121,8 +121,7 @@ static void register_classes(void)
         free(w);
     }
 }
-static pthread_once_t comctl32_mod_once = PTHREAD_ONCE_INIT;
-static void load_comctl32_mod(void) { tt_load_library("comctl32.dll", nullptr); }
+static bool comctl32_mod_loaded;
 /* registers the classes when name is one of them (user32.cpp, a window of a class nobody registered) */
 bool tt_comctl32_register(const WCHAR *name)
 {
@@ -130,9 +129,12 @@ bool tt_comctl32_register(const WCHAR *name)
         size_t i = 0;
         while (n[i] && tt_downcase16_hot((WCHAR)(unsigned char)n[i]) == tt_downcase16_hot(name[i])) i++;
         if (!n[i] && !name[i]) {
-            /* Ensure comctl32.dll is loaded before RegisterClassW so TT_IMAGE_PROCS thunks resolve
-             * into comctl32's image instead of exposing raw host ELF wndproc addresses. */
-            pthread_once(&comctl32_mod_once, load_comctl32_mod);
+            /* Ensure comctl32.dll is loaded before RegisterClassW (outside pthread_once to avoid
+             * AB-BA deadlock with tt_loader_lock / DllMain) so TT_IMAGE_PROCS thunks resolve into comctl32. */
+            if (!__atomic_load_n(&comctl32_mod_loaded, __ATOMIC_ACQUIRE)) {
+                if (tt_load_library("comctl32.dll", nullptr))
+                    __atomic_store_n(&comctl32_mod_loaded, true, __ATOMIC_RELEASE);
+            }
             pthread_once(&classes_once, register_classes);
             return true;
         }

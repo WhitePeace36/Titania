@@ -4506,8 +4506,12 @@ public:
         if (prc) rc = *prc;
         static const WCHAR host_cls[] = { 'N','a','m','e','s','p','a','c','e','T','r','e','e','C','o','n','t','r','o','l',0 };
         static const WCHAR tv_cls[] = { 'S','y','s','T','r','e','e','V','i','e','w','3','2',0 };
+        static bool ef_loaded_nstc;
+        if (!__atomic_load_n(&ef_loaded_nstc, __ATOMIC_ACQUIRE)) {
+            if (tt_load_library("explorerframe.dll", nullptr))
+                __atomic_store_n(&ef_loaded_nstc, true, __ATOMIC_RELEASE);
+        }
         static const bool regged = [&]() {
-            tt_load_library("explorerframe.dll", nullptr);
             struct { UINT style; void *proc; int c, w; HANDLE inst, ico, cur, br; const WCHAR *menu, *name; } wc = {};
             wc.proc = (void *)nstc_host_wndproc;
             wc.name = host_cls;
@@ -6861,8 +6865,12 @@ public:
         auto iw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindow");
         if (iw && !iw(hwndParent)) return E_INVALIDARG;
         static const WCHAR cls[] = { 'E','x','p','l','o','r','e','r','B','r','o','w','s','e','r','C','o','n','t','r','o','l',0 };
+        static bool ef_loaded_eb;
+        if (!__atomic_load_n(&ef_loaded_eb, __ATOMIC_ACQUIRE)) {
+            if (tt_load_library("explorerframe.dll", nullptr))
+                __atomic_store_n(&ef_loaded_eb, true, __ATOMIC_RELEASE);
+        }
         static const bool regged = [&]() {
-            tt_load_library("explorerframe.dll", nullptr);
             struct { UINT style; void *proc; int c, w; HANDLE inst, ico, cur, br; const WCHAR *menu, *name; } wc = {};
             wc.proc = (void *)eb_host_wndproc;
             wc.name = cls;

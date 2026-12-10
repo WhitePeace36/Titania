@@ -1202,6 +1202,15 @@ LRESULT WINAPI dq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 /* this helper window's procedure as a program reads it (GetWindowLongPtr): a thunk in the owning DLL's image */
 TT_IMAGE_PROCS("coremessaging", wndproc_dq, (void *)dq_wndproc)
 
+static void ensure_coremessaging_dll()
+{
+    static bool loaded;
+    if (!__atomic_load_n(&loaded, __ATOMIC_ACQUIRE)) {
+        if (tt_load_library("coremessaging.dll", nullptr))
+            __atomic_store_n(&loaded, true, __ATOMIC_RELEASE);
+    }
+}
+
 HWND create_dq_message_window()
 {
     static const WCHAR cls[] = { 'C','o','r','e','M','s','g','D','q','W','n','d',0 };
@@ -1210,8 +1219,7 @@ HWND create_dq_message_window()
         HINSTANCE inst; HICON icon; HCURSOR cur; HBRUSH bg;
         const WCHAR *menu, *name;
     } wc = {};
-    static pthread_once_t dq_mod_once = PTHREAD_ONCE_INIT;
-    pthread_once(&dq_mod_once, [] { tt_load_library("coremessaging.dll", nullptr); });
+    ensure_coremessaging_dll();
     wc.proc = (void *)dq_wndproc;
     wc.name = cls;
     cm_api<WORD (WINAPI *)(const WNDCLASSW_cm *)>("user32", "RegisterClassW")(&wc);
@@ -1395,7 +1403,8 @@ HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQu
         return S_OK;
     }
 
-    /* DQTYPE_THREAD_DEDICATED */
+    /* DQTYPE_THREAD_DEDICATED: load coremessaging.dll on caller thread before spawning worker */
+    ensure_coremessaging_dll();
     typedef HANDLE (WINAPI *ce_t)(void *, BOOL, BOOL, const WCHAR *);
     typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
     typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
