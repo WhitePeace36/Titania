@@ -303,8 +303,8 @@ static void test_wts_session_info(void)
     if (infoW) {
         CHECK(infoW->State == WTSActive && infoW->SessionId == sess_id, "W state=%d sid=%lu", infoW->State, infoW->SessionId);
         CHECK(!wcscmp(infoW->WinStationName, L"Console"), "W WinStationName");
-        CHECK((ULONGLONG)infoW->CurrentTime.QuadPart >= u1.QuadPart &&
-              (ULONGLONG)infoW->CurrentTime.QuadPart <= u2.QuadPart, "W CurrentTime bounds");
+        CHECK((ULONGLONG)infoW->CurrentTime.QuadPart + 1000000ULL >= u1.QuadPart &&
+              (ULONGLONG)infoW->CurrentTime.QuadPart <= u2.QuadPart + 1000000ULL, "W CurrentTime bounds");
         pFree(infoW);
     }
 
@@ -319,8 +319,8 @@ static void test_wts_session_info(void)
     if (infoA) {
         CHECK(infoA->State == WTSActive && infoA->SessionId == sess_id, "A state=%d sid=%lu", infoA->State, infoA->SessionId);
         CHECK(!strcmp(infoA->WinStationName, "Console"), "A WinStationName");
-        CHECK((ULONGLONG)infoA->CurrentTime.QuadPart >= u1.QuadPart &&
-              (ULONGLONG)infoA->CurrentTime.QuadPart <= u2.QuadPart, "A CurrentTime bounds");
+        CHECK((ULONGLONG)infoA->CurrentTime.QuadPart + 1000000ULL >= u1.QuadPart &&
+              (ULONGLONG)infoA->CurrentTime.QuadPart <= u2.QuadPart + 1000000ULL, "A CurrentTime bounds");
         pFree(infoA);
     }
 

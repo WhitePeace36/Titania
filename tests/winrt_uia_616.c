@@ -145,13 +145,13 @@ static void test_wintypes_and_crypto(void)
     {
         typedef HRESULT (STDMETHODCALLTYPE *enc_t)(void *, void *, HSTRING *);
         HSTRING s = (HSTRING)(uintptr_t)0xdead;
-        CHECK(((enc_t)((ComObj *)cb)->v[13])(cb, NULL, &s) == S_OK, "EncodeToBase64String(NULL) == S_OK");
+        CHECK(((enc_t)((ComObj *)cb)->v[14])(cb, NULL, &s) == S_OK, "EncodeToBase64String(NULL) == S_OK");
         UINT32 l = 99;
         const WCHAR *raw = pWindowsGetStringRawBuffer(s, &l);
         CHECK(raw && l == 0 && raw[0] == 0, "EncodeToBase64String(NULL) empty string");
         pWindowsDeleteString(s);
 
-        CHECK(((enc_t)((ComObj *)cb)->v[13])(cb, buf, &s) == S_OK && s != NULL, "EncodeToBase64String('Test')");
+        CHECK(((enc_t)((ComObj *)cb)->v[14])(cb, buf, &s) == S_OK && s != NULL, "EncodeToBase64String('Test')");
         raw = pWindowsGetStringRawBuffer(s, &l);
         CHECK(raw && l == 8 && wcscmp(raw, L"VGVzdA==") == 0, "EncodeToBase64String('Test') == VGVzdA==");
         pWindowsDeleteString(s);

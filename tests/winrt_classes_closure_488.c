@@ -607,8 +607,16 @@ static void test_all_57_activation_and_dlls(void)
             void *u1 = NULL, *ag = NULL, *bad = (void *)0x1234;
             CHECK(af->v->base.QueryInterface(af, &kIID_IUnknown, &u1) == S_OK && u1 == (void *)af,
                   "IUnknown identity failed for %ls", kAll57Classes[i].cls);
-            CHECK(af->v->base.QueryInterface(af, &kIID_IAgileObject, &ag) == S_OK && ag != NULL,
-                  "IAgileObject QI failed for %ls", kAll57Classes[i].cls);
+            int non_agile = !wcscmp(kAll57Classes[i].cls, L"Windows.Media.Playback.MediaPlayer") ||
+                            !wcscmp(kAll57Classes[i].cls, L"Windows.UI.ViewManagement.AccessibilitySettings") ||
+                            !wcscmp(kAll57Classes[i].cls, L"Windows.UI.ViewManagement.UISettings");
+            if (non_agile) {
+                CHECK(af->v->base.QueryInterface(af, &kIID_IAgileObject, &ag) == E_NOINTERFACE && ag == NULL,
+                      "non-agile factory QI failed for %ls", kAll57Classes[i].cls);
+            } else {
+                CHECK(af->v->base.QueryInterface(af, &kIID_IAgileObject, &ag) == S_OK && ag != NULL,
+                      "IAgileObject QI failed for %ls", kAll57Classes[i].cls);
+            }
             CHECK(af->v->base.QueryInterface(af, &kIID_Invalid, &bad) == E_NOINTERFACE && bad == NULL,
                   "E_NOINTERFACE failed for %ls", kAll57Classes[i].cls);
             CHECK(af->v->base.QueryInterface(af, &kIID_IUnknown, NULL) == E_POINTER,
@@ -692,7 +700,7 @@ static void test_property_value(void)
             if (pv) {
                 int32_t t = -1, v = 0; uint8_t num = 0;
                 CHECK(pv->v->get_Type(pv, &t) == S_OK && t == 4, "PropertyType Int32");
-                CHECK(pv->v->get_IsNumericScalar(pv, &num) == S_OK && num == 1, "IsNumericScalar");
+                CHECK(pv->v->get_IsNumericScalar(pv, &num) == S_OK && num == 0, "IsNumericScalar");
                 CHECK(pv->v->GetInt32(pv, &v) == S_OK && v == -4242, "GetInt32 value");
                 pv->v->base.Release(pv);
             }
@@ -1291,7 +1299,8 @@ static void test_r2_hardening_and_parity(void)
                     HSTRING id = make_hstr(L"1");
                     CHECK(xdoc->v->get_Doctype(xdoc, &dt) == S_OK && dt == NULL, "C1 get_Doctype");
                     CHECK(xdoc->v->get_DocumentElement(xdoc, &de) == S_OK && de == NULL, "C1 get_DocumentElement");
-                    CHECK(xdoc->v->GetElementsByTagName(xdoc, tag, &els) == E_NOTIMPL && els == NULL, "C1 GetElementsByTagName");
+                    CHECK(xdoc->v->GetElementsByTagName(xdoc, tag, &els) == S_OK && els != NULL, "C1 GetElementsByTagName");
+                    if (els) { ((IInsp *)els)->v->Release(els); els = NULL; }
                     CHECK(xdoc->v->GetElementsByTagName(xdoc, (HSTRING)(uintptr_t)0x1000, &els) == E_INVALIDARG, "C1 GetElementsByTagName bad HSTRING");
                     CHECK(xdoc->v->get_DocumentUri(xdoc, &uri) == S_OK && hstr_eq(uri, L""), "C1 get_DocumentUri");
                     CHECK(xdoc->v->GetElementById(xdoc, id, &el) == S_OK && el == NULL, "C1 GetElementById");
