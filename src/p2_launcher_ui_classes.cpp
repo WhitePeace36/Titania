@@ -4200,9 +4200,46 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
         return a->Compare(b, 0 /* SICHINT_DISPLAY */, &cmp) == S_OK && cmp == 0;
     }
 
+    static LRESULT WINAPI nstc_host_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+    {
+        auto gwl = (LONG_PTR (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "GetWindowLongPtrW");
+        auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
+        auto def = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
+        if (msg == 0x0082 /* WM_NCDESTROY */ && gwl) {
+            NameSpaceTreeControlImpl *self = (NameSpaceTreeControlImpl *)gwl(hwnd, -21 /* GWLP_USERDATA */);
+            if (self) {
+                if (swl) swl(hwnd, -21, 0);
+                pthread_mutex_lock(&self->mu_);
+                if (self->hwnd_host_ == hwnd) { self->hwnd_host_ = nullptr; self->hwnd_tv_ = nullptr; }
+                pthread_mutex_unlock(&self->mu_);
+            }
+        }
+        return def ? def(hwnd, msg, wp, lp) : 0;
+    }
+
+    static void destroy_host_hwnd(HWND hw)
+    {
+        if (!hw) return;
+        auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
+        auto iw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindow");
+        auto dw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "DestroyWindow");
+        if (iw && !iw(hw)) return;
+        if (swl) swl(hw, -21 /* GWLP_USERDATA */, 0);
+        if (dw) dw(hw);
+    }
+
+    HWND get_tv_hwnd()
+    {
+        pthread_mutex_lock(&mu_);
+        HWND tv = hwnd_tv_;
+        pthread_mutex_unlock(&mu_);
+        return tv;
+    }
+
     HANDLE tv_insert(HANDLE parent_hti, const std::u16string &text)
     {
-        if (!hwnd_tv_) return nullptr;
+        HWND tv = get_tv_hwnd();
+        if (!tv) return nullptr;
         auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW");
         if (!sm) return nullptr;
         struct TVITEMW_ { UINT mask; HANDLE hItem; UINT state, stateMask; WCHAR *pszText; int cchTextMax, iImage, iSelectedImage, cChildren; LPARAM lParam; };
@@ -4212,18 +4249,20 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
         tvis.hInsertAfter = (HANDLE)(uintptr_t)-0x0FFFE /* TVI_LAST */;
         tvis.item.mask = 0x0001 /* TVIF_TEXT */;
         tvis.item.pszText = (WCHAR *)text.c_str();
-        return (HANDLE)(uintptr_t)sm(hwnd_tv_, 0x1132 /* TVM_INSERTITEMW */, 0, (LPARAM)&tvis);
+        return (HANDLE)(uintptr_t)sm(tv, 0x1132 /* TVM_INSERTITEMW */, 0, (LPARAM)&tvis);
     }
 
     void tv_clear()
     {
-        if (!hwnd_tv_) return;
+        HWND tv = get_tv_hwnd();
+        if (!tv) return;
         if (auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW"))
-            sm(hwnd_tv_, 0x1101 /* TVM_DELETEITEM */, 0, (LPARAM)(uintptr_t)-0x10000 /* TVI_ROOT */);
+            sm(tv, 0x1101 /* TVM_DELETEITEM */, 0, (LPARAM)(uintptr_t)-0x10000 /* TVI_ROOT */);
     }
 
-    void populate_children(int parent_idx, IShellItem_ *parent_item, HANDLE parent_hti)
+    void populate_children(ComBox *parent_box, IShellItem_ *parent_item)
     {
+        if (!parent_box || !parent_item) return;
         std::u16string path = item_display_name(parent_item, 0x80058000 /* SIGDN_FILESYSPATH */);
         if (path.empty()) return;
         std::u16string pat = path;
@@ -4246,7 +4285,7 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
 
         HANDLE h = fff((const WCHAR *)pat.c_str(), &fd);
         if (h == (HANDLE)(uintptr_t)-1) return;
-        std::vector<std::pair<std::u16string, IShellItem_ *>> kids;
+        std::vector<std::pair<std::u16string, ComBox *>> kids;
         do {
             const char16_t *n = (const char16_t *)fd.name;
             if ((n[0] == u'.' && n[1] == 0) || (n[0] == u'.' && n[1] == u'.' && n[2] == 0)) continue;
@@ -4255,24 +4294,49 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
             full += n;
             IShellItem_ *child = nullptr;
             if (scipn((const WCHAR *)full.c_str(), nullptr, &IID_IShellItem_p2, (void **)&child) == S_OK && child)
-                kids.push_back({ n, child });
+                kids.push_back({ n, new ComBox(child) });
         } while (fnf(h, &fd));
         fc(h);
 
-        for (auto &k : kids) {
-            HANDLE chti = tv_insert(parent_hti, k.first);
-            ComBox *cb = new ComBox(k.second);
-            pthread_mutex_lock(&mu_);
-            TreeNode cn;
-            cn.box = cb;
-            cn.parent = parent_idx;
-            cn.hti = chti;
-            nodes_.push_back(cn);
-            pthread_mutex_unlock(&mu_);
+        /* Re-resolve parent_box under mu_ to avoid TOCTOU stale parent_idx or self-cycle. */
+        HANDLE parent_hti = nullptr;
+        std::vector<std::pair<std::u16string, ComBox *>> tv_pending;
+        std::vector<ComBox *> drop;
+        pthread_mutex_lock(&mu_);
+        int cur_idx = -1;
+        for (size_t i = 0; i < nodes_.size(); i++) {
+            if (nodes_[i].box == parent_box) { cur_idx = (int)i; parent_hti = nodes_[i].hti; break; }
         }
-        if (hwnd_tv_ && parent_hti) {
+        if (cur_idx < 0) {
+            for (auto &k : kids) drop.push_back(k.second);
+        } else {
+            for (auto &k : kids) {
+                TreeNode cn;
+                cn.box = k.second;
+                cn.parent = cur_idx;
+                nodes_.push_back(cn);
+                k.second->pin();
+                tv_pending.push_back(k);
+            }
+        }
+        HWND tv = hwnd_tv_;
+        pthread_mutex_unlock(&mu_);
+
+        for (auto *b : drop) if (b) b->unpin();
+        for (auto &k : tv_pending) {
+            HANDLE chti = tv_insert(parent_hti, k.first);
+            if (chti) {
+                pthread_mutex_lock(&mu_);
+                for (auto &n : nodes_) {
+                    if (n.box == k.second) { n.hti = chti; break; }
+                }
+                pthread_mutex_unlock(&mu_);
+            }
+            k.second->unpin();
+        }
+        if (tv && parent_hti) {
             if (auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW"))
-                sm(hwnd_tv_, 0x1102 /* TVM_EXPAND */, 2 /* TVE_EXPAND */, (LPARAM)parent_hti);
+                sm(tv, 0x1102 /* TVM_EXPAND */, 2 /* TVE_EXPAND */, (LPARAM)parent_hti);
         }
     }
 
@@ -4311,11 +4375,9 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
 
     ~NameSpaceTreeControlImpl()
     {
-        if (hwnd_host_) {
-            auto iw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindow");
-            auto dw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "DestroyWindow");
-            if (dw && (!iw || iw(hwnd_host_))) dw(hwnd_host_);
-        }
+        destroy_host_hwnd(hwnd_host_);
+        hwnd_host_ = nullptr;
+        hwnd_tv_ = nullptr;
         for (auto &kv : sinks_) if (kv.second) kv.second->Release();
         for (auto &n : nodes_) if (n.box) n.box->unpin();
         pthread_mutex_destroy(&mu_);
@@ -4353,34 +4415,38 @@ public:
         if (prc) rc = *prc;
         static const WCHAR host_cls[] = { 'N','a','m','e','s','p','a','c','e','T','r','e','e','C','o','n','t','r','o','l',0 };
         static const WCHAR tv_cls[] = { 'S','y','s','T','r','e','e','V','i','e','w','3','2',0 };
-        static bool regged = false;
-        if (!regged) {
+        static const bool regged = [&]() {
             struct { UINT style; void *proc; int c, w; HANDLE inst, ico, cur, br; const WCHAR *menu, *name; } wc = {};
-            wc.proc = tt_builtin_lookup("user32", "DefWindowProcW");
+            wc.proc = (void *)nstc_host_wndproc;
             wc.name = host_cls;
             if (auto rfn = (WORD (WINAPI *)(const void *))tt_builtin_lookup("user32", "RegisterClassW")) rfn(&wc);
-            regged = true;
-        }
+            return true;
+        }();
+        (void)regged;
         typedef HWND (WINAPI *cw_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *);
         auto cw = (cw_t)tt_builtin_lookup("user32", "CreateWindowExW");
+        auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
         HWND host = nullptr, tv = nullptr;
         if (cw) {
             int w = rc.right - rc.left, h = rc.bottom - rc.top;
             DWORD hstyle = 0x40000000u /* WS_CHILD */ | 0x10000000u /* WS_VISIBLE */ | 0x04000000u /* WS_CLIPSIBLINGS */ | 0x02000000u /* WS_CLIPCHILDREN */;
             host = cw(0, host_cls, (const WCHAR *)u"", hstyle, rc.left, rc.top, w, h, hwndParent, nullptr, nullptr, nullptr);
             if (host) {
+                if (swl) swl(host, -21 /* GWLP_USERDATA */, (LONG_PTR)this);
                 DWORD tvstyle = hstyle | 0x00010000u /* WS_TABSTOP */ | 0x8000u /* TVS_NOHSCROLL */ | 0x4000u /* TVS_NONEVENHEIGHT */ |
                                 0x0800u /* TVS_INFOTIP */ | 0x0200u /* TVS_TRACKSELECT */ | 0x0008u /* TVS_EDITLABELS */;
                 tv = cw(0, tv_cls, (const WCHAR *)u"", tvstyle, 0, 0, w, h, host, (HANDLE)100, nullptr, nullptr);
             }
         }
         pthread_mutex_lock(&mu_);
+        HWND old_host = hwnd_host_;
         parent_ = hwndParent;
         hwnd_host_ = host;
         hwnd_tv_ = tv;
         rect_ = rc;
         style_ = nsctsFlags;
         pthread_mutex_unlock(&mu_);
+        if (old_host && old_host != host) destroy_host_hwnd(old_host);
         return S_OK;
     }
     HRESULT WINAPI TreeAdvise(tt::IUnknown *punk, DWORD *pdwCookie) override
@@ -4416,6 +4482,7 @@ public:
         std::u16string name = item_display_name(psiRoot, 0 /* SIGDN_NORMALDISPLAY */);
         HANDLE hti = tv_insert(nullptr, name);
         bool expand = (grfRootStyle & 0x0002u /* NSTCRS_EXPANDED */) != 0;
+        if (expand) cb->pin();
         pthread_mutex_lock(&mu_);
         TreeNode n;
         n.box = cb;
@@ -4423,10 +4490,12 @@ public:
         n.hti = hti;
         n.expanded = expand;
         n.state = expand ? 0x0002u : 0u;
-        int idx = (int)nodes_.size();
         nodes_.push_back(n);
         pthread_mutex_unlock(&mu_);
-        if (expand) populate_children(idx, psiRoot, hti);
+        if (expand) {
+            populate_children(cb, psiRoot);
+            cb->unpin();
+        }
         return S_OK;
     }
     HRESULT WINAPI InsertRoot(int32_t iIndex, IShellItem_ *psiRoot, DWORD grfEnumFlags, DWORD grfRootStyle, tt::IUnknown *pif) override
@@ -4440,20 +4509,44 @@ public:
         int idx = find_node_index(psiRoot);
         if (idx < 0) return HRESULT_ERROR_NOT_FOUND_;
         std::vector<ComBox *> drop;
+        HANDLE del_hti = nullptr;
+        HWND tv = nullptr;
         pthread_mutex_lock(&mu_);
         if (idx < (int)nodes_.size() && nodes_[idx].parent == -1) {
-            std::vector<TreeNode> keep;
-            for (size_t i = 0; i < nodes_.size(); i++) {
-                if ((int)i == idx || nodes_[i].parent == idx) drop.push_back(nodes_[i].box);
-                else {
-                    TreeNode tn = nodes_[i];
-                    if (tn.parent > idx) tn.parent--;
-                    keep.push_back(tn);
+            del_hti = nodes_[idx].hti;
+            tv = hwnd_tv_;
+            std::vector<uint8_t> rm(nodes_.size(), 0);
+            rm[(size_t)idx] = 1;
+            bool changed = true;
+            while (changed) {
+                changed = false;
+                for (size_t i = 0; i < nodes_.size(); i++) {
+                    if (!rm[i] && nodes_[i].parent >= 0 && (size_t)nodes_[i].parent < nodes_.size() && rm[(size_t)nodes_[i].parent]) {
+                        rm[i] = 1;
+                        changed = true;
+                    }
                 }
+            }
+            std::vector<int> remap(nodes_.size(), -1);
+            std::vector<TreeNode> keep;
+            keep.reserve(nodes_.size());
+            for (size_t i = 0; i < nodes_.size(); i++) {
+                if (rm[i]) drop.push_back(nodes_[i].box);
+                else {
+                    remap[i] = (int)keep.size();
+                    keep.push_back(nodes_[i]);
+                }
+            }
+            for (auto &tn : keep) {
+                if (tn.parent >= 0) tn.parent = remap[(size_t)tn.parent];
             }
             nodes_.swap(keep);
         }
         pthread_mutex_unlock(&mu_);
+        if (tv && del_hti) {
+            if (auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW"))
+                sm(tv, 0x1101 /* TVM_DELETEITEM */, 0, (LPARAM)del_hti);
+        }
         for (auto *r : drop) if (r) r->unpin();
         return drop.empty() ? HRESULT_ERROR_NOT_FOUND_ : S_OK;
     }
@@ -4492,8 +4585,7 @@ public:
     {
         if (!psi) return E_POINTER;
         int idx = find_node_index(psi);
-        bool do_expand = false;
-        HANDLE hti = nullptr;
+        ComBox *expand_box = nullptr;
         pthread_mutex_lock(&mu_);
         DWORD &st = item_state_[(uintptr_t)psi];
         st = (st & ~mask) | (flags & mask);
@@ -4501,12 +4593,15 @@ public:
             nodes_[idx].state = (nodes_[idx].state & ~mask) | (flags & mask);
             if ((mask & 0x0002u /* NSTCIS_EXPANDED */) && (flags & 0x0002u) && !nodes_[idx].expanded) {
                 nodes_[idx].expanded = true;
-                do_expand = true;
-                hti = nodes_[idx].hti;
+                expand_box = nodes_[idx].box;
+                if (expand_box) expand_box->pin();
             }
         }
         pthread_mutex_unlock(&mu_);
-        if (do_expand) populate_children(idx, psi, hti);
+        if (expand_box) {
+            populate_children(expand_box, psi);
+            expand_box->unpin();
+        }
         return S_OK;
     }
     HRESULT WINAPI GetItemState(IShellItem_ *psi, DWORD mask, DWORD *pFlags) override
@@ -4609,9 +4704,10 @@ public:
         if (!probe_out_ptr((void **)ppsiOut)) return E_POINTER;
         if (!probe_read(ppt)) return E_POINTER;
         int row_h = 20;
-        if (hwnd_tv_) {
+        HWND tv = get_tv_hwnd();
+        if (tv) {
             if (auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW")) {
-                LRESULT h = sm(hwnd_tv_, 0x111C /* TVM_GETITEMHEIGHT */, 0, 0);
+                LRESULT h = sm(tv, 0x111C /* TVM_GETITEMHEIGHT */, 0, 0);
                 if (h > 0 && h < 200) row_h = (int)h;
             }
         }
@@ -4641,28 +4737,26 @@ public:
         if (idx < 0) return E_INVALIDARG;
         HANDLE hti = nullptr;
         int row = 0;
+        HWND tv = nullptr;
         pthread_mutex_lock(&mu_);
+        tv = hwnd_tv_;
         if (idx < (int)nodes_.size()) hti = nodes_[idx].hti;
         auto vis = visible_order_locked();
         for (size_t i = 0; i < vis.size(); i++) if (vis[i] == idx) { row = (int)i; break; }
         pthread_mutex_unlock(&mu_);
 
         RECT_ rc = { 0, row * 20, 120, (row + 1) * 20 };
-        bool got_tv = false;
-        if (hwnd_tv_ && hti) {
+        if (tv && hti) {
             if (auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW")) {
                 RECT_ tr = {};
                 memcpy(&tr, &hti, sizeof(hti));
-                if (sm(hwnd_tv_, 0x1104 /* TVM_GETITEMRECT */, FALSE, (LPARAM)&tr) && tr.bottom > tr.top && tr.right > tr.left) {
+                if (sm(tv, 0x1104 /* TVM_GETITEMRECT */, FALSE, (LPARAM)&tr) && tr.bottom > tr.top && tr.right > tr.left)
                     rc = tr;
-                    got_tv = true;
-                }
             }
         }
-        (void)got_tv;
-        if (hwnd_tv_) {
+        if (tv) {
             if (auto mwp = (int (WINAPI *)(HWND, HWND, POINT_ *, UINT))tt_builtin_lookup("user32", "MapWindowPoints"))
-                mwp(hwnd_tv_, nullptr, (POINT_ *)&rc, 2);
+                mwp(tv, nullptr, (POINT_ *)&rc, 2);
         }
         *prect = rc;
         return S_OK;
@@ -6425,6 +6519,19 @@ struct IShellView_p2 : IOleWindow_ {
     virtual HRESULT WINAPI GetItemObject(UINT, const GUID &, void **) = 0;
 };
 
+struct IFolderView2Min_p2 : tt::IUnknown {
+    virtual HRESULT WINAPI GetCurrentViewMode(UINT *) = 0;
+    virtual HRESULT WINAPI SetCurrentViewMode(UINT) = 0;
+    virtual HRESULT WINAPI s2() = 0; virtual HRESULT WINAPI s3() = 0; virtual HRESULT WINAPI s4() = 0;
+    virtual HRESULT WINAPI s5() = 0; virtual HRESULT WINAPI s6() = 0; virtual HRESULT WINAPI s7() = 0;
+    virtual HRESULT WINAPI s8() = 0; virtual HRESULT WINAPI s9() = 0; virtual HRESULT WINAPI s10() = 0;
+    virtual HRESULT WINAPI s11() = 0; virtual HRESULT WINAPI s12() = 0; virtual HRESULT WINAPI s13() = 0;
+    virtual HRESULT WINAPI s14() = 0; virtual HRESULT WINAPI s15() = 0; virtual HRESULT WINAPI s16() = 0;
+    virtual HRESULT WINAPI s17() = 0; virtual HRESULT WINAPI s18() = 0; virtual HRESULT WINAPI s19() = 0;
+    virtual HRESULT WINAPI s20() = 0;
+    virtual HRESULT WINAPI SetCurrentFolderFlags(DWORD, DWORD) = 0;
+};
+
 struct IExplorerBrowser_ : tt::IUnknown {
     virtual HRESULT WINAPI Initialize(HWND hwndParent, const RECT_ *prc, const FOLDERSETTINGS_ *pfs) = 0;
     virtual HRESULT WINAPI Destroy() = 0;
@@ -6557,17 +6664,45 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
     ComBox *site_ = nullptr;
     ComBox *view_ = nullptr;
 
+    static LRESULT WINAPI eb_host_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+    {
+        auto gwl = (LONG_PTR (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "GetWindowLongPtrW");
+        auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
+        auto def = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
+        if (msg == 0x0082 /* WM_NCDESTROY */ && gwl) {
+            ExplorerBrowserImpl *self = (ExplorerBrowserImpl *)gwl(hwnd, -21 /* GWLP_USERDATA */);
+            if (self) {
+                if (swl) swl(hwnd, -21, 0);
+                pthread_mutex_lock(&self->mu_);
+                if (self->hwnd_ == hwnd) self->hwnd_ = nullptr;
+                pthread_mutex_unlock(&self->mu_);
+            }
+        }
+        return def ? def(hwnd, msg, wp, lp) : 0;
+    }
+
+    static void destroy_eb_hwnd(HWND hw)
+    {
+        if (!hw) return;
+        auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
+        auto iw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindow");
+        auto dw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "DestroyWindow");
+        if (iw && !iw(hw)) return;
+        if (swl) swl(hw, -21 /* GWLP_USERDATA */, 0);
+        if (dw) dw(hw);
+    }
+
     HRESULT create_view_for_folder(IShellFolder_p2 *sf)
     {
         if (!sf) return E_FAIL;
-        IShellView_p2 *sv = nullptr;
-        HRESULT hr = sf->CreateViewObject(hwnd_, IID_IShellView_p2, (void **)&sv);
-        if (hr < 0 || !sv) return hr < 0 ? hr : E_FAIL;
         pthread_mutex_lock(&mu_);
         FOLDERSETTINGS_ fs = fs_;
         RECT_ rc = rect_;
         HWND hw = hwnd_;
         pthread_mutex_unlock(&mu_);
+        IShellView_p2 *sv = nullptr;
+        HRESULT hr = sf->CreateViewObject(hw, IID_IShellView_p2, (void **)&sv);
+        if (hr < 0 || !sv) return hr < 0 ? hr : E_FAIL;
         if (hw) {
             HWND vh = nullptr;
             RECT_ vrc = { 0, 0, rc.right - rc.left, rc.bottom - rc.top };
@@ -6623,29 +6758,36 @@ public:
         auto iw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindow");
         if (iw && !iw(hwndParent)) return E_INVALIDARG;
         static const WCHAR cls[] = { 'E','x','p','l','o','r','e','r','B','r','o','w','s','e','r','C','o','n','t','r','o','l',0 };
-        static bool regged = false;
-        if (!regged) {
+        static const bool regged = [&]() {
             struct { UINT style; void *proc; int c, w; HANDLE inst, ico, cur, br; const WCHAR *menu, *name; } wc = {};
-            wc.proc = tt_builtin_lookup("user32", "DefWindowProcW");
+            wc.proc = (void *)eb_host_wndproc;
             wc.name = cls;
             if (auto rfn = (WORD (WINAPI *)(const void *))tt_builtin_lookup("user32", "RegisterClassW")) rfn(&wc);
-            regged = true;
-        }
+            return true;
+        }();
+        (void)regged;
         typedef HWND (WINAPI *cw_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *);
         auto cw = (cw_t)tt_builtin_lookup("user32", "CreateWindowExW");
+        auto swl = (LONG_PTR (WINAPI *)(HWND, int, LONG_PTR))tt_builtin_lookup("user32", "SetWindowLongPtrW");
+        pthread_mutex_lock(&mu_);
+        int32_t opts = opts_;
+        pthread_mutex_unlock(&mu_);
         HWND hw = nullptr;
         if (cw) {
             int w = prc->right - prc->left, h = prc->bottom - prc->top;
             DWORD st = 0x40000000u /* WS_CHILD */ | 0x10000000u /* WS_VISIBLE */ | 0x04000000u | 0x02000000u;
-            if (!(opts_ & 0x00000080 /* EBO_NOBORDER */)) st |= 0x00800000u /* WS_BORDER */;
+            if (!(opts & 0x00000080 /* EBO_NOBORDER */)) st |= 0x00800000u /* WS_BORDER */;
             hw = cw(0, cls, (const WCHAR *)u"", st, prc->left, prc->top, w, h, hwndParent, nullptr, nullptr, nullptr);
+            if (hw && swl) swl(hw, -21 /* GWLP_USERDATA */, (LONG_PTR)this);
         }
         pthread_mutex_lock(&mu_);
+        HWND old_hw = hwnd_;
         parent_ = hwndParent;
         hwnd_ = hw;
         rect_ = *prc;
         if (pfs) { fs_ = *pfs; has_fs_ = true; }
         pthread_mutex_unlock(&mu_);
+        if (old_hw && old_hw != hw) destroy_eb_hwnd(old_hw);
         return S_OK;
     }
     HRESULT WINAPI Destroy() override
@@ -6667,11 +6809,7 @@ public:
             if (old_view->ptr) static_cast<IShellView_p2 *>(old_view->ptr)->DestroyViewWindow();
             old_view->unpin();
         }
-        if (hw) {
-            auto iw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "IsWindow");
-            auto dw = (BOOL (WINAPI *)(HWND))tt_builtin_lookup("user32", "DestroyWindow");
-            if (dw && (!iw || iw(hw))) dw(hw);
-        }
+        if (hw) destroy_eb_hwnd(hw);
         for (auto *p : drop) if (p) p->Release();
         return S_OK;
     }
@@ -6705,19 +6843,7 @@ public:
         pthread_mutex_unlock(&mu_);
         /* Update active view's mode & flags if it supports IFolderView2. */
         static const GUID IID_FV2 = { 0x1af3a467, 0x214f, 0x4298, { 0x90, 0x8e, 0x06, 0xb0, 0x3e, 0x0b, 0x39, 0xf9 } };
-        struct FV2Minimal_ : tt::IUnknown {
-            virtual HRESULT WINAPI GetCurrentViewMode(UINT *) = 0;
-            virtual HRESULT WINAPI SetCurrentViewMode(UINT) = 0;
-            virtual HRESULT WINAPI s2() = 0; virtual HRESULT WINAPI s3() = 0; virtual HRESULT WINAPI s4() = 0;
-            virtual HRESULT WINAPI s5() = 0; virtual HRESULT WINAPI s6() = 0; virtual HRESULT WINAPI s7() = 0;
-            virtual HRESULT WINAPI s8() = 0; virtual HRESULT WINAPI s9() = 0; virtual HRESULT WINAPI s10() = 0;
-            virtual HRESULT WINAPI s11() = 0; virtual HRESULT WINAPI s12() = 0; virtual HRESULT WINAPI s13() = 0;
-            virtual HRESULT WINAPI s14() = 0; virtual HRESULT WINAPI s15() = 0; virtual HRESULT WINAPI s16() = 0;
-            virtual HRESULT WINAPI s17() = 0; virtual HRESULT WINAPI s18() = 0; virtual HRESULT WINAPI s19() = 0;
-            virtual HRESULT WINAPI s20() = 0;
-            virtual HRESULT WINAPI SetCurrentFolderFlags(DWORD, DWORD) = 0;
-        };
-        FV2Minimal_ *fv2 = nullptr;
+        IFolderView2Min_p2 *fv2 = nullptr;
         if (vb->ptr && vb->ptr->QueryInterface(IID_FV2, (void **)&fv2) == S_OK && fv2) {
             fv2->SetCurrentViewMode(applied.ViewMode);
             fv2->SetCurrentFolderFlags(~0u, applied.fFlags);
@@ -6827,13 +6953,15 @@ class NewMenuImpl final : public IShellExtInit_p2 {
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI QueryContextMenu(HANDLE hmenu, UINT indexMenu, UINT idCmdFirst, UINT idCmdLast, UINT uFlags) override
         {
-            (void)idCmdLast; (void)uFlags;
+            (void)uFlags;
             if (!hmenu) return E_INVALIDARG;
+            if (idCmdLast < idCmdFirst || (idCmdLast - idCmdFirst) < 1u) return 0;
             pthread_mutex_lock(&owner_->mu_);
             bool is_fs = owner_->is_fs_;
             pthread_mutex_unlock(&owner_->mu_);
             if (!is_fs) return 0;
             auto cpm = (HANDLE (WINAPI *)())tt_builtin_lookup("user32", "CreatePopupMenu");
+            auto dm = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("user32", "DestroyMenu");
             auto imi = (BOOL (WINAPI *)(HANDLE, UINT, BOOL, const void *))tt_builtin_lookup("user32", "InsertMenuItemW");
             if (!cpm || !imi) return 0;
             HANDLE sub = cpm();
@@ -6851,15 +6979,21 @@ class NewMenuImpl final : public IShellExtInit_p2 {
             fi.fMask = 0x0002 /* MIIM_ID */ | 0x0040 /* MIIM_STRING */;
             fi.wID = idCmdFirst + 1;
             fi.dwTypeData = (const WCHAR *)u"&Folder";
-            imi(sub, 0, TRUE, &fi);
+            if (!imi(sub, 0, TRUE, &fi)) {
+                if (dm) dm(sub);
+                return E_FAIL;
+            }
             MIIW_ top = {};
             top.cbSize = sizeof(top);
             top.fMask = 0x0002 /* MIIM_ID */ | 0x0004 /* MIIM_SUBMENU */ | 0x0040 /* MIIM_STRING */;
             top.wID = idCmdFirst;
             top.hSubMenu = sub;
             top.dwTypeData = (const WCHAR *)u"Ne&w";
-            imi(hmenu, indexMenu, TRUE, &top);
-            return (HRESULT)0x40;
+            if (!imi(hmenu, indexMenu, TRUE, &top)) {
+                if (dm) dm(sub);
+                return E_FAIL;
+            }
+            return (HRESULT)2;
         }
         HRESULT WINAPI InvokeCommand(const void *pici) override
         {
@@ -7879,6 +8013,21 @@ struct ITypeInfo_p2 : tt::IUnknown {
     virtual void WINAPI ReleaseVarDesc(void *pVarDesc) = 0;
 };
 
+struct TYPEATTR_p2 {
+    GUID guid;
+    LCID lcid;
+    DWORD dwReserved;
+    LONG memidConstructor;
+    LONG memidDestructor;
+    WCHAR *lpstrSchema;
+    ULONG cbSizeInstance;
+    int typekind;
+    WORD cFuncs, cVars, cImplTypes, cbSizeVft, cbAlignment, wTypeFlags, wMajorVerNum, wMinorVerNum;
+    struct { void *ptr; WORD vt; } tdescAlias;
+    struct { ULONG_PTR dwReserved; WORD wIDLFlags; } idldescType;
+};
+static_assert(sizeof(TYPEATTR_p2) == (TT_64 ? 96 : 76));
+
 class MinimalTypeInfoImpl final : public ITypeInfo_p2 {
     LONG refs_ = 1;
     GUID guid_;
@@ -7900,10 +8049,14 @@ public:
     HRESULT WINAPI GetTypeAttr(void **ppTypeAttr) override
     {
         if (!probe_out_ptr(ppTypeAttr)) return E_POINTER;
-        void *mem = calloc(1, 128);
-        if (!mem) return E_OUTOFMEMORY;
-        memcpy(mem, &guid_, sizeof(guid_));
-        *ppTypeAttr = mem;
+        TYPEATTR_p2 *ta = (TYPEATTR_p2 *)calloc(1, sizeof(TYPEATTR_p2));
+        if (!ta) return E_OUTOFMEMORY;
+        ta->guid = guid_;
+        ta->memidConstructor = -1 /* MEMBERID_NIL */;
+        ta->memidDestructor = -1 /* MEMBERID_NIL */;
+        ta->typekind = 4 /* TKIND_DISPATCH */;
+        ta->cbAlignment = (WORD)sizeof(void *);
+        *ppTypeAttr = ta;
         return S_OK;
     }
     HRESULT WINAPI GetTypeComp(void **p) override { if (probe_out_ptr(p)) *p = nullptr; return E_NOTIMPL; }
@@ -8071,8 +8224,11 @@ struct IPersistFile_p2 : tt::IUnknown {
 
 static const VARIANT *unwrap_var(const VARIANT *v)
 {
-    while (v && v->vt == (0x4000 /* VT_BYREF */ | 12 /* VT_VARIANT */) && v->pvarVal && tt_mem_readable(v->pvarVal, sizeof(VARIANT)))
+    for (int depth = 0; depth < 16 && v && v->vt == (0x4000 /* VT_BYREF */ | 12 /* VT_VARIANT */); ++depth) {
+        if (!v->pvarVal || !tt_mem_readable(v->pvarVal, sizeof(VARIANT))) return nullptr;
         v = v->pvarVal;
+    }
+    if (v && v->vt == (0x4000 /* VT_BYREF */ | 12 /* VT_VARIANT */)) return nullptr;
     return v;
 }
 
@@ -8127,7 +8283,12 @@ public:
         *pbs = tt_SysAllocString(buf);
         return *pbs ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI put_Path(BSTR bs) override { return sl_ ? sl_->SetPath(bs ? bs : (const WCHAR *)u"") : E_FAIL; }
+    HRESULT WINAPI put_Path(BSTR bs) override
+    {
+        std::u16string s;
+        if (bs && !probe_wstr_strict(bs, s)) return E_INVALIDARG;
+        return sl_ ? sl_->SetPath((const WCHAR *)s.c_str()) : E_FAIL;
+    }
     HRESULT WINAPI get_Description(BSTR *pbs) override
     {
         if (!probe_out_ptr((void **)pbs)) return E_POINTER;
@@ -8137,7 +8298,12 @@ public:
         *pbs = tt_SysAllocString(buf);
         return *pbs ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI put_Description(BSTR bs) override { return sl_ ? sl_->SetDescription(bs ? bs : (const WCHAR *)u"") : E_FAIL; }
+    HRESULT WINAPI put_Description(BSTR bs) override
+    {
+        std::u16string s;
+        if (bs && !probe_wstr_strict(bs, s)) return E_INVALIDARG;
+        return sl_ ? sl_->SetDescription((const WCHAR *)s.c_str()) : E_FAIL;
+    }
     HRESULT WINAPI get_WorkingDirectory(BSTR *pbs) override
     {
         if (!probe_out_ptr((void **)pbs)) return E_POINTER;
@@ -8147,7 +8313,12 @@ public:
         *pbs = tt_SysAllocString(buf);
         return *pbs ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI put_WorkingDirectory(BSTR bs) override { return sl_ ? sl_->SetWorkingDirectory(bs ? bs : (const WCHAR *)u"") : E_FAIL; }
+    HRESULT WINAPI put_WorkingDirectory(BSTR bs) override
+    {
+        std::u16string s;
+        if (bs && !probe_wstr_strict(bs, s)) return E_INVALIDARG;
+        return sl_ ? sl_->SetWorkingDirectory((const WCHAR *)s.c_str()) : E_FAIL;
+    }
     HRESULT WINAPI get_Arguments(BSTR *pbs) override
     {
         if (!probe_out_ptr((void **)pbs)) return E_POINTER;
@@ -8157,7 +8328,12 @@ public:
         *pbs = tt_SysAllocString(buf);
         return *pbs ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI put_Arguments(BSTR bs) override { return sl_ ? sl_->SetArguments(bs ? bs : (const WCHAR *)u"") : E_FAIL; }
+    HRESULT WINAPI put_Arguments(BSTR bs) override
+    {
+        std::u16string s;
+        if (bs && !probe_wstr_strict(bs, s)) return E_INVALIDARG;
+        return sl_ ? sl_->SetArguments((const WCHAR *)s.c_str()) : E_FAIL;
+    }
     HRESULT WINAPI get_Hotkey(int *piHK) override
     {
         if (!probe_write(piHK)) return E_POINTER;
@@ -8184,7 +8360,12 @@ public:
         *pbs = tt_SysAllocString(buf);
         return *pbs ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI SetIconLocation(BSTR bs, int iIcon) override { return sl_ ? sl_->SetIconLocation(bs ? bs : (const WCHAR *)u"", iIcon) : E_FAIL; }
+    HRESULT WINAPI SetIconLocation(BSTR bs, int iIcon) override
+    {
+        std::u16string s;
+        if (bs && !probe_wstr_strict(bs, s)) return E_INVALIDARG;
+        return sl_ ? sl_->SetIconLocation((const WCHAR *)s.c_str(), iIcon) : E_FAIL;
+    }
     HRESULT WINAPI Save(VARIANT) override { return S_OK; }
     HRESULT WINAPI get_Target(FolderItem_p2 **ppfi) override { if (probe_out_ptr((void **)ppfi)) *ppfi = nullptr; return E_NOTIMPL; }
 };
@@ -8305,7 +8486,14 @@ public:
         *pbs = tt_SysAllocStringLen((const WCHAR *)name_.data(), (UINT)name_.size());
         return *pbs ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI put_Name(BSTR bs) override { if (bs) name_ = (const char16_t *)bs; return S_OK; }
+    HRESULT WINAPI put_Name(BSTR bs) override
+    {
+        if (!bs) return S_OK;
+        std::u16string s;
+        if (!probe_wstr_strict(bs, s)) return E_INVALIDARG;
+        name_ = std::move(s);
+        return S_OK;
+    }
     HRESULT WINAPI get_Path(BSTR *pbs) override
     {
         if (!probe_out_ptr((void **)pbs)) return E_POINTER;
@@ -8400,7 +8588,11 @@ class ShellFolderItemsImpl final : public FolderItems3_p2 {
         {
             if (pFetched) { if (!probe_write(pFetched)) return E_POINTER; *pFetched = 0; }
             if (celt > 1 && !pFetched) return E_INVALIDARG;
-            if (celt > 0 && (!rgVar || !tt_mem_writable(rgVar, (size_t)celt * sizeof(VARIANT)))) return E_POINTER;
+            if (celt > 0) {
+                size_t bytes = 0;
+                if (!rgVar || !tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !tt_mem_writable(rgVar, bytes))
+                    return E_POINTER;
+            }
             ULONG got = 0;
             while (got < celt && pos_ < owner_->entries_.size()) {
                 const Entry &e = owner_->entries_[pos_++];
@@ -8414,7 +8606,7 @@ class ShellFolderItemsImpl final : public FolderItems3_p2 {
         }
         HRESULT WINAPI Skip(ULONG celt) override
         {
-            if (pos_ + celt <= owner_->entries_.size()) { pos_ += celt; return S_OK; }
+            if ((size_t)celt <= owner_->entries_.size() - pos_) { pos_ += (size_t)celt; return S_OK; }
             pos_ = owner_->entries_.size();
             return S_FALSE;
         }
@@ -8504,9 +8696,10 @@ public:
             *ppid = new ShellFolderItemImpl(parent_, e.path, e.name, e.is_dir);
             return S_OK;
         }
-        if (v->vt == 8 /* VT_BSTR */ && v->bstrVal && v->bstrVal[0]) {
-            std::u16string rel((const char16_t *)v->bstrVal);
-            if (rel.find(u"..") != std::u16string::npos || dir_path_.empty() || dir_path_[0] == u':')
+        if (v->vt == 8 /* VT_BSTR */ && v->bstrVal) {
+            std::u16string rel;
+            if (!probe_wstr_strict(v->bstrVal, rel)) return E_INVALIDARG;
+            if (rel.empty() || rel.find(u"..") != std::u16string::npos || dir_path_.empty() || dir_path_[0] == u':')
                 return S_FALSE;
             std::u16string full = dir_path_;
             if (full.back() != u'\\' && full.back() != u'/') full.push_back(u'\\');
@@ -8588,9 +8781,10 @@ public:
     HRESULT WINAPI ParseName(BSTR bName, FolderItem_p2 **ppid) override
     {
         if (!probe_out_ptr((void **)ppid)) return E_POINTER;
-        if (!bName || !bName[0] || path_.empty() || path_[0] == u':') return S_FALSE;
-        std::u16string rel((const char16_t *)bName);
-        if (rel.find(u"..") != std::u16string::npos) return S_FALSE;
+        if (!bName) return S_FALSE;
+        std::u16string rel;
+        if (!probe_wstr_strict(bName, rel)) return E_INVALIDARG;
+        if (rel.empty() || path_.empty() || path_[0] == u':' || rel.find(u"..") != std::u16string::npos) return S_FALSE;
         std::u16string full = path_;
         if (full.back() != u'\\' && full.back() != u'/') full.push_back(u'\\');
         full += rel;
@@ -8704,7 +8898,12 @@ public:
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT cNames, LCID, DISPID *rg) override
     {
-        if (cNames && rg) for (UINT i = 0; i < cNames; i++) rg[i] = -1;
+        if (cNames) {
+            size_t bytes = 0;
+            if (!rg || !tt::checked_mul((size_t)cNames, sizeof(DISPID), &bytes) || !tt_mem_writable(rg, bytes))
+                return E_POINTER;
+            for (UINT i = 0; i < cNames; i++) rg[i] = -1;
+        }
         return (HRESULT)0x80020006 /* DISP_E_UNKNOWNNAME */;
     }
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return (HRESULT)0x80020003 /* DISP_E_MEMBERNOTFOUND */; }
@@ -8738,8 +8937,10 @@ public:
             }
             return S_FALSE;
         }
-        if (v->vt == 8 /* VT_BSTR */ && v->bstrVal && v->bstrVal[0]) {
-            std::u16string s((const char16_t *)v->bstrVal);
+        if (v->vt == 8 /* VT_BSTR */ && v->bstrVal) {
+            std::u16string s;
+            if (!probe_wstr_strict(v->bstrVal, s)) return E_INVALIDARG;
+            if (s.empty()) return S_FALSE;
             bool is_abs = (s.size() >= 3 && s[1] == u':' && (s[2] == u'\\' || s[2] == u'/')) ||
                           (s.size() >= 2 && s[0] == u'\\' && s[1] == u'\\') ||
                           (s.size() >= 2 && s[0] == u':' && s[1] == u':');
@@ -8778,16 +8979,21 @@ public:
     HRESULT WINAPI IsRestricted(BSTR, BSTR, LONG *value) override { if (!probe_write(value)) return E_POINTER; *value = 0; return S_OK; }
     HRESULT WINAPI ShellExecute(BSTR file, VARIANT args, VARIANT dir, VARIANT op, VARIANT show) override
     {
-        if (!file || !file[0]) return S_OK;
+        if (!file) return S_OK;
+        std::u16string sfile, sargs, sdir, sop;
+        if (!probe_wstr_strict(file, sfile)) return E_INVALIDARG;
+        if (sfile.empty()) return S_OK;
         auto se = (HINSTANCE (WINAPI *)(HWND, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, int))tt_builtin_lookup("shell32", "ShellExecuteW");
         if (!se) return S_OK;
         const VARIANT *va = unwrap_var(&args), *vd = unwrap_var(&dir), *vo = unwrap_var(&op);
-        const WCHAR *sa = (va && va->vt == 8) ? va->bstrVal : nullptr;
-        const WCHAR *sd = (vd && vd->vt == 8) ? vd->bstrVal : nullptr;
-        const WCHAR *so = (vo && vo->vt == 8) ? vo->bstrVal : nullptr;
+        bool has_a = false, has_d = false, has_o = false;
+        if (va && va->vt == 8 && va->bstrVal) { if (!probe_wstr_strict(va->bstrVal, sargs)) return E_INVALIDARG; has_a = true; }
+        if (vd && vd->vt == 8 && vd->bstrVal) { if (!probe_wstr_strict(vd->bstrVal, sdir)) return E_INVALIDARG; has_d = true; }
+        if (vo && vo->vt == 8 && vo->bstrVal) { if (!probe_wstr_strict(vo->bstrVal, sop)) return E_INVALIDARG; has_o = true; }
         LONG sh = 1;
         var_to_long(&show, &sh);
-        se(nullptr, so, file, sa, sd, (int)sh);
+        se(nullptr, has_o ? (const WCHAR *)sop.c_str() : nullptr, (const WCHAR *)sfile.c_str(),
+           has_a ? (const WCHAR *)sargs.c_str() : nullptr, has_d ? (const WCHAR *)sdir.c_str() : nullptr, (int)sh);
         return S_OK;
     }
     HRESULT WINAPI FindPrinter(BSTR, BSTR, BSTR) override { return S_OK; }
@@ -8800,7 +9006,10 @@ public:
         memset(running, 0, sizeof(*running));
         running->vt = 11 /* VT_BOOL */;
         running->boolVal = 0 /* VARIANT_FALSE */;
-        if (!service || !service[0]) return S_OK;
+        if (!service) return S_OK;
+        std::u16string sname;
+        if (!probe_wstr_strict(service, sname)) return E_INVALIDARG;
+        if (sname.empty()) return S_OK;
         auto oscm = (HANDLE (WINAPI *)(const WCHAR *, const WCHAR *, DWORD))tt_builtin_lookup("advapi32", "OpenSCManagerW");
         auto os = (HANDLE (WINAPI *)(HANDLE, const WCHAR *, DWORD))tt_builtin_lookup("advapi32", "OpenServiceW");
         auto qs = (BOOL (WINAPI *)(HANDLE, int, BYTE *, DWORD, DWORD *))tt_builtin_lookup("advapi32", "QueryServiceStatusEx");
@@ -8808,7 +9017,7 @@ public:
         if (oscm && os && qs && csh) {
             HANDLE scm = oscm(nullptr, nullptr, 1 /* SC_MANAGER_CONNECT */);
             if (scm) {
-                HANDLE svc = os(scm, service, 4 /* SERVICE_QUERY_STATUS */);
+                HANDLE svc = os(scm, (const WCHAR *)sname.c_str(), 4 /* SERVICE_QUERY_STATUS */);
                 if (svc) {
                     struct { DWORD type, state, acc, w32, svc, chk, wait, pid, flags; } st = {};
                     DWORD need = 0;
