@@ -1531,14 +1531,27 @@ static WINAPI HRESULT tt_PropVariantToGUID(const PROPVARIANT *ppropvar, GUID *gu
         memcpy(guid, v.ca.pElems, sizeof(GUID));
         return S_OK;
     }
+    if (v.vt == (VT_ARRAY | VT_UI1) && v.punkVal && sa_get_dim(v.punkVal) == 1 && sa_get_elemsize(v.punkVal) == 1) {
+        LONG lb = 0, ub = -1;
+        if (sa_get_lbound(v.punkVal, 1, &lb) >= 0 && sa_get_ubound(v.punkVal, 1, &ub) >= 0 &&
+            ((int64_t)ub - (int64_t)lb + 1) == (int64_t)sizeof(GUID)) {
+            void *data = nullptr;
+            if (sa_access(v.punkVal, &data) >= 0) {
+                memcpy(guid, data, sizeof(GUID));
+                sa_unaccess(v.punkVal);
+                return S_OK;
+            }
+        }
+        return E_INVALIDARG_;
+    }
     if ((v.vt == VT_LPWSTR || v.vt == VT_BSTR) && v.pwszVal) {
-        if (!parse_guid_any(v.pwszVal, &g)) return E_INVALIDARG_;
+        if (!parse_braced_guid(v.pwszVal, &g) || v.pwszVal[38] != 0) return E_INVALIDARG_;
         memcpy(guid, &g, sizeof g);
         return S_OK;
     }
     if (v.vt == VT_LPSTR && v.pszVal) {
         WCHAR *w = tt_u2w(v.pszVal, -1);
-        bool ok = w && parse_guid_any(w, &g);
+        bool ok = w && parse_braced_guid(w, &g) && w[38] == 0;
         free(w);
         if (!ok) return E_INVALIDARG_;
         memcpy(guid, &g, sizeof g);
@@ -2300,9 +2313,11 @@ static WINAPI HRESULT tt_VariantToGUID(const void *pvar, GUID *pguid)
     }
     HRESULT hr = E_INVALIDARG_;
     if (v.vt == VT_BSTR && v.bstrVal) {
-        if (parse_guid_any(v.bstrVal, &g)) {
+        if (parse_braced_guid(v.bstrVal, &g) && v.bstrVal[38] == 0) {
             memcpy(pguid, &g, sizeof g);
             hr = S_OK;
+        } else {
+            hr = (HRESULT)0x80004005u;   /* E_FAIL */
         }
     } else if (v.vt == (VT_ARRAY | VT_UI1) && v.byref && sa_get_dim(v.byref) == 1 && sa_get_elemsize(v.byref) == 1) {
         LONG lb = 0, ub = -1;

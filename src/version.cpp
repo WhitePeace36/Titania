@@ -493,7 +493,11 @@ static WINAPI BOOL tt_GetFileVersionInfoByHandle(DWORD flags, HANDLE file, DWORD
 }
 static WINAPI BOOL tt_VerQueryValueW(const void *block, LPCWSTR sub, void **out, UINT *len)
 {
-    if (!block || !sub || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!block || !sub || !out || !tt_mem_readable(block, 6) || !tt_mem_writable(out, sizeof *out) ||
+        (len && !tt_mem_writable(len, sizeof *len))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     const uint8_t *v; UINT n; bool text;
     if (!query((const uint8_t *)block, (const char16_t *)sub, &v, &n, &text)) { *out = nullptr; if (len) *len = 0; tt_set_last_error(1813); return FALSE; }
     *out = (void *)v;
@@ -502,42 +506,21 @@ static WINAPI BOOL tt_VerQueryValueW(const void *block, LPCWSTR sub, void **out,
 }
 static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, UINT *len)
 {
-    if (!block || !sub || !out) return FALSE;
+    if (!block || !sub || !out || !tt_mem_readable(block, 6) || !tt_mem_writable(out, sizeof *out) ||
+        (len && !tt_mem_writable(len, sizeof *len))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     tt::A16 w(sub);
     const uint8_t *v; UINT n; bool text;
     if (!query((const uint8_t *)block, (const char16_t *)w.c_str(), &v, &n, &text)) { *out = nullptr; if (len) *len = 0; return FALSE; }
     if (!text) { *out = (void *)v; if (len) *len = n; return TRUE; }
-    /* the ANSI copy lives in the FE2X-marked scratch tail after the VS_VERSIONINFO block.
-     * Limit: the block carries no buffer size, so with a buffer shorter than block + 8 (truncated, or exactly the
-     * block) the 8-byte peek below is past the caller's buffer; tt_mem_readable only keeps it from faulting, and
-     * neighbouring bytes that happen to read "FE2X" would be taken for the tail */
-    uint16_t total = 0;
-    memcpy(&total, block, 2);
-    size_t base = ((size_t)total + 3u) & ~(size_t)3u;
-    const uint8_t *hdr = (const uint8_t *)block + base;
-    if (!tt_mem_readable(hdr, 8) || memcmp(hdr, "FE2X", 4) != 0) {
-        *out = nullptr;
-        if (len) *len = 0;
-        return FALSE;
-    }
-    uint32_t scratch_cap = 0;
-    memcpy(&scratch_cap, hdr + 4, 4);
-    if (!scratch_cap) { *out = nullptr; if (len) *len = 0; return FALSE; }
     if (!n) {
         static const char empty_str[1] = "";
         *out = (void *)empty_str;
         if (len) *len = 0;
         return TRUE;
     }
-    size_t off = (size_t)(v - (const uint8_t *)block);
-    size_t vbytes = (size_t)n * 2;
-    size_t scratch_off, slot_cap;
-    if (scratch_cap >= base * 2) { scratch_off = off * 2; slot_cap = vbytes ? vbytes * 2 : 1; }
-    else if (scratch_cap >= base) { scratch_off = off; slot_cap = vbytes ? vbytes : 1; }
-    else { scratch_off = off / 2; slot_cap = n ? (size_t)n : 1; }
-    if (scratch_off >= scratch_cap) { *out = nullptr; if (len) *len = 0; return FALSE; }
-    size_t cap = std::min<size_t>(slot_cap, scratch_cap - scratch_off);
-    char *dst = (char *)block + base + 8 + scratch_off;
     /* copy UTF-16 value up to NUL or n code units (unaligned-safe) */
     std::vector<WCHAR> wtmp;
     wtmp.reserve(n);
@@ -547,27 +530,63 @@ static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, 
         if (!ch) break;
         wtmp.push_back(ch);
     }
-    int written = 0;
-    if (!wtmp.empty() && cap > 1) {
-        int r = tt_utf16_to_acp(wtmp.data(), (int)wtmp.size(), dst, (int)(cap - 1));
-        if (r >= 0) {
-            written = r;
-        } else {
-            /* fits partially: convert code units one by one up to cap - 1 without overflowing or leaving unterminated */
-            for (size_t i = 0; i < wtmp.size(); ) {
-                size_t step = (wtmp[i] >= 0xD800 && wtmp[i] <= 0xDBFF && i + 1 < wtmp.size() && wtmp[i + 1] >= 0xDC00 && wtmp[i + 1] <= 0xDFFF) ? 2 : 1;
-                char tmp[8];
-                int k = tt_utf16_to_acp(wtmp.data() + i, (int)step, tmp, (int)sizeof tmp);
-                if (k <= 0 || (size_t)written + (size_t)k >= cap) break;
-                memcpy(dst + written, tmp, (size_t)k);
-                written += k;
-                i += step;
+    /* the ANSI copy lives in the FE2X-marked scratch tail after the VS_VERSIONINFO block when present. */
+    uint16_t total = 0;
+    memcpy(&total, block, 2);
+    size_t base = ((size_t)total + 3u) & ~(size_t)3u;
+    const uint8_t *hdr = (const uint8_t *)block + base;
+    if (tt_mem_readable(hdr, 8) && memcmp(hdr, "FE2X", 4) == 0) {
+        uint32_t scratch_cap = 0;
+        memcpy(&scratch_cap, hdr + 4, 4);
+        if (scratch_cap) {
+            size_t off = (size_t)(v - (const uint8_t *)block);
+            size_t vbytes = (size_t)n * 2;
+            size_t scratch_off, slot_cap;
+            if (scratch_cap >= base * 2) { scratch_off = off * 2; slot_cap = vbytes ? vbytes * 2 : 1; }
+            else if (scratch_cap >= base) { scratch_off = off; slot_cap = vbytes ? vbytes : 1; }
+            else { scratch_off = off / 2; slot_cap = n ? (size_t)n : 1; }
+            if (scratch_off < scratch_cap) {
+                size_t cap = std::min<size_t>(slot_cap, scratch_cap - scratch_off);
+                char *dst = (char *)block + base + 8 + scratch_off;
+                int written = 0;
+                if (!wtmp.empty() && cap > 1) {
+                    int r = tt_utf16_to_acp(wtmp.data(), (int)wtmp.size(), dst, (int)(cap - 1));
+                    if (r >= 0) {
+                        written = r;
+                    } else {
+                        for (size_t i = 0; i < wtmp.size(); ) {
+                            size_t step = (wtmp[i] >= 0xD800 && wtmp[i] <= 0xDBFF && i + 1 < wtmp.size() && wtmp[i + 1] >= 0xDC00 && wtmp[i + 1] <= 0xDFFF) ? 2 : 1;
+                            char tmp[8];
+                            int k = tt_utf16_to_acp(wtmp.data() + i, (int)step, tmp, (int)sizeof tmp);
+                            if (k <= 0 || (size_t)written + (size_t)k >= cap) break;
+                            memcpy(dst + written, tmp, (size_t)k);
+                            written += k;
+                            i += step;
+                        }
+                    }
+                }
+                dst[written] = '\0';
+                *out = dst;
+                if (len) *len = (UINT)written + 1;
+                return TRUE;
             }
         }
     }
-    dst[written] = '\0';
-    *out = dst;
-    if (len) *len = (UINT)written + 1;
+    /* Forged/synthetic/truncated VS_VERSIONINFO without an FE2X scratch tail: convert into a thread-local slot. */
+    static thread_local std::string tls_ver_a[8];
+    static thread_local unsigned tls_ver_idx = 0;
+    std::string &slot = tls_ver_a[tls_ver_idx++ & 7u];
+    slot.clear();
+    if (!wtmp.empty()) {
+        int need = tt_utf16_to_acp(wtmp.data(), (int)wtmp.size(), nullptr, 0);
+        if (need > 0) {
+            slot.resize((size_t)need);
+            int got = tt_utf16_to_acp(wtmp.data(), (int)wtmp.size(), slot.data(), need);
+            if (got >= 0) slot.resize((size_t)got); else slot.clear();
+        }
+    }
+    *out = (void *)slot.c_str();
+    if (len) *len = (UINT)slot.size() + 1;
     return TRUE;
 }
 
