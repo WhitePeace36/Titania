@@ -520,7 +520,7 @@ static DWORD delete_item(op_state &o, const ws &p, DWORD a)
     /* links unlink directly without clearing the target's read-only bit (review 590 L2) */
     if (K().DeleteFileW(W(p))) return 0;
     DWORD e = last_error();
-    if (a != NO_ATTR && (a & FA_RO)) {
+    if (a != NO_ATTR && (a & FA_RO) && !(a & FA_REPARSE)) {
         K().SetFileAttributesW(W(p), a & ~FA_RO);
         if (K().DeleteFileW(W(p))) return 0;
         e = last_error();

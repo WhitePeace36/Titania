@@ -299,26 +299,79 @@ static void test_scrrun(void)
 DEFINE_GUID(CLSID_FileOp590, 0x3ad05575, 0x8857, 0x4850, 0x92, 0x77, 0x11, 0xb8, 0x5b, 0xdb, 0x8e, 0x09);
 DEFINE_GUID(IID_IFileOp590,  0x947aab5f, 0x0a5c, 0x4c13, 0xb4, 0xd6, 0x4b, 0xf7, 0x83, 0x6f, 0xc9, 0xf8);
 DEFINE_GUID(IID_IShellIt590, 0x43826d1e, 0xe718, 0x42ee, 0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe);
-static HRESULT ifo_delete(const char *path)
+typedef struct {
+    const void *const *lpVtbl;
+    ULONG ref;
+    WCHAR path[MAX_PATH * 2];
+} MockShellItem590;
+static HRESULT WINAPI msi_qi(void *self, REFIID riid, void **out)
 {
-    HRESULT (WINAPI *pCreateItem)(LPCWSTR, void *, REFIID, void **) =
-        (void *)GetProcAddress(LoadLibraryA("shell32.dll"), "SHCreateItemFromParsingName");
-    if (!pCreateItem) return E_FAIL;
+    if (!out) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IShellIt590)) {
+        *out = self;
+        ((MockShellItem590 *)self)->ref++;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI msi_addref(void *self) { return ++((MockShellItem590 *)self)->ref; }
+static ULONG WINAPI msi_release(void *self) { return --((MockShellItem590 *)self)->ref; }
+static HRESULT WINAPI msi_bind(void *self, void *pbc, REFIID bhid, REFIID riid, void **ppv)
+{ (void)self; (void)pbc; (void)bhid; (void)riid; if (ppv) *ppv = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI msi_parent(void *self, void **ppsi)
+{ (void)self; if (ppsi) *ppsi = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI msi_name(void *self, DWORD sigdn, WCHAR **ppsz)
+{
+    MockShellItem590 *m = (MockShellItem590 *)self;
+    if (!ppsz) return E_POINTER;
+    if (sigdn != 0x80058000u /* SIGDN_FILESYSPATH */) { *ppsz = NULL; return E_NOTIMPL; }
+    size_t sz = (wcslen(m->path) + 1) * sizeof(WCHAR);
+    WCHAR *p = (WCHAR *)CoTaskMemAlloc(sz);
+    if (!p) { *ppsz = NULL; return E_OUTOFMEMORY; }
+    memcpy(p, m->path, sz);
+    *ppsz = p;
+    return S_OK;
+}
+static HRESULT WINAPI msi_attr(void *self, DWORD mask, DWORD *out)
+{ (void)self; (void)mask; if (out) *out = 0; return S_OK; }
+static HRESULT WINAPI msi_cmp(void *self, void *other, DWORD hint, int *order)
+{ (void)self; (void)other; (void)hint; if (order) *order = 0; return S_OK; }
+static const void *const msi_vtbl[8] = {
+    (const void *)msi_qi, (const void *)msi_addref, (const void *)msi_release,
+    (const void *)msi_bind, (const void *)msi_parent, (const void *)msi_name,
+    (const void *)msi_attr, (const void *)msi_cmp
+};
+static HRESULT ifo_delete_ex(const char *path, DWORD flags, BOOL use_mock)
+{
     IUnknown *fo = NULL, *si = NULL;
+    MockShellItem590 mock = { msi_vtbl, 1, {0} };
     HRESULT hr = CoCreateInstance(&CLSID_FileOp590, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOp590, (void **)&fo);
     if (hr != S_OK || !fo) return hr;
-    WCHAR w[MAX_PATH * 2];
-    MultiByteToWideChar(CP_ACP, 0, path, -1, w, MAX_PATH * 2);
-    hr = pCreateItem(w, NULL, &IID_IShellIt590, (void **)&si);
+    /* IFileOperation vtable: 5 = SetOperationFlags, 18 = DeleteItem, 21 = PerformOperations */
+    if (flags) hr = ((HRESULT (WINAPI *)(void *, DWORD))(*(void ***)fo)[5])(fo, flags);
+    if (hr == S_OK) {
+        if (use_mock) {
+            MultiByteToWideChar(CP_ACP, 0, path, -1, mock.path, MAX_PATH * 2);
+            si = (IUnknown *)&mock;
+        } else {
+            HRESULT (WINAPI *pCreateItem)(LPCWSTR, void *, REFIID, void **) =
+                (void *)GetProcAddress(LoadLibraryA("shell32.dll"), "SHCreateItemFromParsingName");
+            if (!pCreateItem) { IUnknown_Release(fo); return E_FAIL; }
+            WCHAR w[MAX_PATH * 2];
+            MultiByteToWideChar(CP_ACP, 0, path, -1, w, MAX_PATH * 2);
+            hr = pCreateItem(w, NULL, &IID_IShellIt590, (void **)&si);
+        }
+    }
     if (hr == S_OK && si) {
-        /* IFileOperation vtable: 18 = DeleteItem, 21 = PerformOperations */
         hr = ((HRESULT (WINAPI *)(void *, void *, void *))(*(void ***)fo)[18])(fo, si, NULL);
         if (hr == S_OK) hr = ((HRESULT (WINAPI *)(void *))(*(void ***)fo)[21])(fo);
-        IUnknown_Release(si);
+        if (!use_mock) IUnknown_Release(si);
     }
     IUnknown_Release(fo);
     return hr;
 }
+static HRESULT ifo_delete(const char *path) { return ifo_delete_ex(path, 0, FALSE); }
 static void test_ifileop(void)
 {
     CoInitialize(NULL);
@@ -327,6 +380,16 @@ static void test_ifileop(void)
     tree("go");
     CHECK(CreateSymbolicLinkA(in("go\\lnk"), "..\\keep", SYMBOLIC_LINK_FLAG_DIRECTORY | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE));
     CHECK(ifo_delete(in("go")) == S_OK && !here("go")); canaries(__LINE__, "IFileOperation DeleteItem tree with link");
+    /* rev-601 M2: \\?\ and //?/ verbatim paths must not be rejected by wildcard check, while wildcards after prefix still are */
+    put("verb_ifo.txt");
+    CHECK(ifo_delete_ex("\\\\?\\T:\\verb_ifo.txt", 0, TRUE) == S_OK && !here("verb_ifo.txt"));
+    put("verb_ifo2.txt");
+    CHECK(ifo_delete_ex("//?/T:/verb_ifo2.txt", 0, TRUE) == S_OK && !here("verb_ifo2.txt"));
+    CHECK(ifo_delete_ex("\\\\?\\T:\\bad*wild.txt", 0, TRUE) == E_INVALIDARG);
+    CHECK(FAILED(ifo_delete_ex("\\\\?\\T:\\", 0, TRUE))); canaries(__LINE__, "IFileOperation DeleteItem \\\\?\\T:\\");
+    /* rev-601 M1/L1: FOF_WANTMAPPINGHANDLE and FOF_WANTNUKEWARNING are stripped so delete stays non-interactive */
+    put("nuke_ifo.txt");
+    CHECK(ifo_delete_ex(in("nuke_ifo.txt"), FOF_ALLOWUNDO | FOF_WANTMAPPINGHANDLE | FOF_WANTNUKEWARNING, FALSE) == S_OK && !here("nuke_ifo.txt"));
     CoUninitialize();
 }
 

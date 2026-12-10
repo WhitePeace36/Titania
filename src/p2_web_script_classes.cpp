@@ -2476,7 +2476,7 @@ static bool fso_delete_file(const std::u16string &path, bool force)
     auto sfa = lookup_fn<BOOL (WINAPI *)(const WCHAR *, DWORD)>("kernel32", "SetFileAttributesW");
     if (!gfa || !sfa) return false;
     DWORD a = gfa(reinterpret_cast<const WCHAR *>(path.c_str()));
-    if (a == ~0u || !(a & 0x01u) || (a & 0x10u)) return false;
+    if (a == ~0u || !(a & 0x01u) || (a & 0x10u) || (a & 0x400u)) return false;
     sfa(reinterpret_cast<const WCHAR *>(path.c_str()), a & ~0x01u);
     if (df(reinterpret_cast<const WCHAR *>(path.c_str()))) return true;
     sfa(reinterpret_cast<const WCHAR *>(path.c_str()), a);

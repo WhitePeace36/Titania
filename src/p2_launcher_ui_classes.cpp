@@ -6298,13 +6298,18 @@ public:
         BOOL any_aborted = FALSE;
         auto run_shfo = [&](UINT func, const std::u16string &src, const std::u16string *dst) -> HRESULT {
             if (!fn_shfo) return E_FAIL;
-            if (src.empty() || src.find_first_of(u"*?") != std::u16string::npos) return E_INVALIDARG;
-            if (dst && (dst->empty() || dst->find_first_of(u"*?") != std::u16string::npos)) return E_INVALIDARG;
+            auto has_wild = [](const std::u16string &p) {
+                size_t off = (!p.compare(0, 4, u"\\\\?\\") || !p.compare(0, 4, u"//?/")) ? 4 : 0;
+                return p.find_first_of(u"*?", off) != std::u16string::npos;
+            };
+            if (src.empty() || has_wild(src)) return E_INVALIDARG;
+            if (dst && (dst->empty() || has_wild(*dst))) return E_INVALIDARG;
             std::u16string from = src;
             from.push_back(0);   /* SHFileOperationW expects double-NUL terminated lists */
             std::u16string to;
             if (dst) { to = *dst; to.push_back(0); }
-            WORD fl = (WORD)((op_flags & 0xFFFFu) | 0x0004u /* FOF_SILENT */ | 0x0010u /* FOF_NOCONFIRMATION */ |
+            WORD fl = (WORD)((op_flags & 0xBFDFu /* strip FOF_WANTMAPPINGHANDLE | FOF_WANTNUKEWARNING */) |
+                             0x0004u /* FOF_SILENT */ | 0x0010u /* FOF_NOCONFIRMATION */ |
                              0x0200u /* FOF_NOCONFIRMMKDIR */ | 0x0400u /* FOF_NOERRORUI */);
             if (op_flags & 0x00080000u /* FOFX_RECYCLEONDELETE */) fl |= 0x0040u /* FOF_ALLOWUNDO */;
             if (func == 1u /* FO_MOVE */ || func == 2u /* FO_COPY */) fl |= 0x0001u /* FOF_MULTIDESTFILES */;
