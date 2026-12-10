@@ -2682,7 +2682,8 @@ public:
             AM_MEDIA_TYPE in_mt{};
             if (in_pin_ && in_pin_->ConnectionMediaType(&in_mt) >= 0) {
                 const BITMAPINFOHEADER_ *ib = ds::mt_bih(&in_mt);
-                if (ib && ib->biWidth > 0 && ib->biHeight != 0) {
+                if (ib && ib->biWidth > 0 && ib->biHeight != 0 && ib->biHeight != INT32_MIN &&
+                    ib->biWidth <= 16384 && (ib->biHeight < 0 ? -ib->biHeight : ib->biHeight) <= 16384) {
                     w = ib->biWidth;
                     h = ib->biHeight;
                 }
@@ -2759,11 +2760,12 @@ public:
             AM_MEDIA_TYPE in_mt{};
             if (in_pin_ && in_pin_->ConnectionMediaType(&in_mt) >= 0) {
                 const BITMAPINFOHEADER_ *ib = ds::mt_bih(&in_mt);
-                if (ib && ib->biWidth > 0 && ib->biHeight != 0) {
+                if (ib && ib->biWidth > 0 && ib->biHeight != 0 && ib->biHeight != INT32_MIN &&
+                    ib->biWidth <= 16384 && (ib->biHeight < 0 ? -ib->biHeight : ib->biHeight) <= 16384) {
                     vih->bmiHeader.biWidth = ib->biWidth;
                     vih->bmiHeader.biHeight = ib->biHeight;
                     LONG ah = ib->biHeight < 0 ? -ib->biHeight : ib->biHeight;
-                    vih->bmiHeader.biSizeImage = (DWORD)((uint64_t)ib->biWidth * (uint64_t)ah * 4u);
+                    vih->bmiHeader.biSizeImage = (DWORD)((uint64_t)(uint32_t)ib->biWidth * (uint64_t)(uint32_t)ah * 4u);
                 }
                 ds::mt_free(&in_mt);
             }
@@ -5366,19 +5368,21 @@ ULONG WINAPI AviMuxInterleavingTearOff::Release() { return owner_->Release(); }
 HRESULT WINAPI AviMuxInterleavingTearOff::put_Mode(int mode)
 {
     if (mode < 0 || mode > 3) return E_INVALIDARG;
-    IFilterGraph_ *g = nullptr;
     bool need_reconn = false;
     {
         tt::ScopedLock l(owner_->lock_);
         if (owner_->interleave_mode_ != mode) {
             owner_->interleave_mode_ = mode;
-            if (owner_->out_->connected() && owner_->graph_) {
-                g = owner_->graph_;
-                need_reconn = true;
-            }
+            if (owner_->out_->connected()) need_reconn = true;
         }
     }
-    if (need_reconn && g) g->Reconnect(owner_->out_);
+    if (need_reconn) {
+        FILTER_INFO fi{};
+        if (owner_->QueryFilterInfo(&fi) >= 0 && fi.pGraph) {
+            fi.pGraph->Reconnect(owner_->out_);
+            fi.pGraph->Release();
+        }
+    }
     return S_OK;
 }
 HRESULT WINAPI AviMuxInterleavingTearOff::get_Mode(int *pMode)
@@ -7289,6 +7293,19 @@ public:
     HRESULT WINAPI SetRecompFormatFromSource(tt::IUnknown *) override { return E_NOTIMPL; }
 };
 
+struct TimelineMtBox {
+    LONG refs = 1;
+    AM_MEDIA_TYPE mt = {};
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void unpin()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            safe_mt_free(&mt);
+            delete this;
+        }
+    }
+};
+
 class AMTimelineObjImpl final : public tt::Com<AMTimelineObjImpl, IAMTimelineObj_> {
 public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
@@ -7304,10 +7321,10 @@ public:
     std::u16string group_name_;
     BOOL preview_mode_ = TRUE;
     int output_buffering_ = 30;
-    AM_MEDIA_TYPE group_mt_ = {};
+    TimelineMtBox *group_mt_ = nullptr;
 
     AMTimelineObjImpl(DWORD t, void *tl) : type_(t), timeline_(tl) {}
-    ~AMTimelineObjImpl() { ds::mt_free(&group_mt_); pthread_mutex_destroy(&lock_); }
+    ~AMTimelineObjImpl() { if (group_mt_) group_mt_->unpin(); pthread_mutex_destroy(&lock_); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -7518,23 +7535,34 @@ HRESULT WINAPI AMTimelineGroupTearOff::GetPriority(LONG *p)
 HRESULT WINAPI AMTimelineGroupTearOff::GetMediaType(AM_MEDIA_TYPE *a)
 {
     if (!a || !tt_mem_writable(a, sizeof(*a))) return E_POINTER;
+    TimelineMtBox *b = nullptr;
     pthread_mutex_lock(&owner_->lock_);
-    HRESULT hr = ds::mt_copy(a, &owner_->group_mt_);
+    b = owner_->group_mt_;
+    if (b) b->pin();
     pthread_mutex_unlock(&owner_->lock_);
+    if (!b) { memset(a, 0, sizeof(*a)); return S_OK; }
+    HRESULT hr = safe_mt_copy(a, &b->mt);
+    b->unpin();
     return hr;
 }
 HRESULT WINAPI AMTimelineGroupTearOff::SetMediaType(AM_MEDIA_TYPE *a)
 {
     if (!a || !tt_mem_readable(a, sizeof(*a))) return E_POINTER;
+    auto *nb = new (std::nothrow) TimelineMtBox();
+    if (!nb) return E_OUTOFMEMORY;
+    HRESULT hr = safe_mt_copy(&nb->mt, a);
+    if (hr < 0) { delete nb; return hr; }
+    TimelineMtBox *old = nullptr;
     pthread_mutex_lock(&owner_->lock_);
-    ds::mt_free(&owner_->group_mt_);
-    HRESULT hr = ds::mt_copy(&owner_->group_mt_, a);
+    old = owner_->group_mt_;
+    owner_->group_mt_ = nb;
     pthread_mutex_unlock(&owner_->lock_);
-    return hr;
+    if (old) old->unpin();
+    return S_OK;
 }
 HRESULT WINAPI AMTimelineGroupTearOff::SetOutputFPS(double fps)
 {
-    if (fps <= 0.0) return E_INVALIDARG;
+    if (!std::isfinite(fps) || fps <= 0.0) return E_INVALIDARG;
     pthread_mutex_lock(&owner_->lock_);
     owner_->output_fps_ = fps;
     pthread_mutex_unlock(&owner_->lock_);
@@ -7584,11 +7612,15 @@ HRESULT WINAPI AMTimelineGroupTearOff::GetPreviewMode(BOOL *preview)
 HRESULT WINAPI AMTimelineGroupTearOff::SetMediaTypeForVB(LONG type)
 {
     if (type != 0 && type != 1) return E_INVALIDARG;
+    auto *nb = new (std::nothrow) TimelineMtBox();
+    if (!nb) return E_OUTOFMEMORY;
+    nb->mt.majortype = (type == 0) ? MEDIATYPE_Video : MEDIATYPE_Audio;
+    TimelineMtBox *old = nullptr;
     pthread_mutex_lock(&owner_->lock_);
-    ds::mt_free(&owner_->group_mt_);
-    memset(&owner_->group_mt_, 0, sizeof(owner_->group_mt_));
-    owner_->group_mt_.majortype = (type == 0) ? MEDIATYPE_Video : MEDIATYPE_Audio;
+    old = owner_->group_mt_;
+    owner_->group_mt_ = nb;
     pthread_mutex_unlock(&owner_->lock_);
+    if (old) old->unpin();
     return S_OK;
 }
 HRESULT WINAPI AMTimelineGroupTearOff::GetOutputBuffering(int *buf)
@@ -7622,8 +7654,19 @@ public:
     double fps_ = 15.0;
     GUID def_trans_ = GUID_NULL_, def_eff_ = GUID_NULL_;
 
+    static void detach_group_timeline(IAMTimelineObj_ *group)
+    {
+        if (!group) return;
+        IAMTimelineGroup_ *grp = nullptr;
+        if (group->QueryInterface(IID_IAMTimelineGroup_, (void **)&grp) >= 0 && grp) {
+            grp->SetTimeline(nullptr);
+            grp->Release();
+        }
+    }
+
     ~AMTimelineImpl()
     {
+        for (auto &g : groups_) detach_group_timeline(g.get());
         groups_.clear();
         pthread_mutex_destroy(&lock_);
     }
@@ -7670,6 +7713,7 @@ public:
             if (it->get() == group) { removed = std::move(*it); groups_.erase(it); break; }
         }
         pthread_mutex_unlock(&lock_);
+        if (removed) detach_group_timeline(removed.get());
         return removed ? S_OK : S_FALSE;
     }
     HRESULT WINAPI GetGroup(IAMTimelineObj_ **group, LONG index) override
@@ -7700,6 +7744,7 @@ public:
         pthread_mutex_lock(&lock_);
         tmp.swap(groups_);
         pthread_mutex_unlock(&lock_);
+        for (auto &g : tmp) detach_group_timeline(g.get());
         return S_OK;
     }
     HRESULT WINAPI GetInsertMode(LONG *mode) override { if (!mode || !tt_mem_writable(mode, sizeof(*mode))) return E_POINTER; pthread_mutex_lock(&lock_); *mode = insert_mode_; pthread_mutex_unlock(&lock_); return S_OK; }

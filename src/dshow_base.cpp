@@ -632,24 +632,22 @@ ULONG PinQualityControl::AddRef() { return pin_->AddRef(); }
 ULONG PinQualityControl::Release() { return pin_->Release(); }
 HRESULT PinQualityControl::SetSink(IQualityControl_ *piqc)
 {
+    DShowRef next;
     if (piqc) {
         if (!tt_mem_readable(piqc, sizeof(void *))) return E_POINTER;
         void *vt = nullptr;
         memcpy(&vt, piqc, sizeof(vt));
         if (!vt || !tt_mem_readable(vt, sizeof(void *) * 5)) return E_POINTER;
+        next = slot_make(piqc);
+        if (!next) return E_OUTOFMEMORY;
         piqc->AddRef();
     }
-    DShowRef old = slot_swap(&pin_->qc_, piqc ? slot_make(piqc) : DShowRef{});
+    DShowRef old = slot_swap(&pin_->qc_, std::move(next));
     old.reset();
     return S_OK;
 }
 HRESULT PinQualityControl::Notify(IBaseFilter_ *, Quality_ q)
 {
-    if (auto *sink = static_cast<IQualityControl_ *>(slot_addref(&pin_->qc_))) {
-        HRESULT hr = sink->Notify(pin_->filter_, q);
-        sink->Release();
-        return hr;
-    }
     if (pin_->dir_ == PINDIR_OUTPUT) {
         BasePin *in_pin = nullptr;
         for (size_t i = 0; ; i++) {
@@ -676,6 +674,11 @@ HRESULT PinQualityControl::Notify(IBaseFilter_ *, Quality_ q)
             }
         }
         return VFW_E_NOT_FOUND;
+    }
+    if (auto *sink = static_cast<IQualityControl_ *>(slot_addref(&pin_->qc_))) {
+        HRESULT hr = sink->Notify(pin_->filter_, q);
+        sink->Release();
+        return hr;
     }
     return S_OK;
 }

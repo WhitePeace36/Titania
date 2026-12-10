@@ -478,7 +478,10 @@ public:
         LONG ver = 0;
         snapshot_filter_boxes(v, &ver);
         auto *e = new (std::nothrow) class EnumFilters(this, std::move(v), ver, 0);
-        if (!e) return E_OUTOFMEMORY;
+        if (!e) {
+            for (auto *b : v) if (b) b->unpin();
+            return E_OUTOFMEMORY;
+        }
         *out = e;
         return S_OK;
     }
@@ -670,7 +673,7 @@ public:
             PIN_DIRECTION d;
             if (out->QueryDirection(&d) < 0 || d != PINDIR_OUTPUT || in->QueryDirection(&d) < 0 || d != PINDIR_INPUT) return VFW_E_INVALID_DIRECTION;
             if (is_connected(out) || is_connected(in)) return VFW_E_ALREADY_CONNECTED;
-            if (out->Connect(in, nullptr) >= 0) { version_++; return S_OK; }
+            if (out->Connect(in, nullptr) >= 0) { __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE); return S_OK; }
             /* try intermediate filters already in the graph before creating a splitter */
             IBaseFilter_ *fo = pin_filter(out), *fi = pin_filter(in);
             for (size_t idx = 0; idx < filters_.size(); idx++) {
@@ -685,7 +688,7 @@ public:
                         if (!is_connected(op) && op->Connect(in, nullptr) >= 0) {
                             release_all(outs);
                             release_all(ins);
-                            version_++;
+                            __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE);
                             return S_OK;
                         }
                     }
@@ -1470,7 +1473,7 @@ HRESULT GraphVersionImpl::QueryVersion(LONG *pVersion)
 {
     if (!pVersion) return E_POINTER;
     tt::ScopedLock l(g->lock_);
-    *pVersion = g->version_;
+    *pVersion = __atomic_load_n(&g->version_, __ATOMIC_ACQUIRE);
     return S_OK;
 }
 HRESULT GraphVideoFrameStep::Step(DWORD dwFrames, tt::IUnknown *pStepObject)

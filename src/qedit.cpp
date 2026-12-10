@@ -53,7 +53,7 @@ class GrabOut final : public OutputPin {
 public:
     PassThruSeeking seeking_;
     PassThruPosition position_;
-    GrabOut(BaseFilter *f, BasePin *in) : OutputPin(f, DSW("Output"), DSW("Out")), seeking_(f, in), position_(f, &seeking_) {}
+    GrabOut(BaseFilter *f, BasePin *in) : OutputPin(f, DSW("Output"), DSW("Out")), seeking_(this, in), position_(this, &seeking_) {}
     HRESULT check_type(const AM_MEDIA_TYPE *mt) override;
     HRESULT get_type(int i, AM_MEDIA_TYPE *mt) override;
     void buffer_props(ALLOCATOR_PROPERTIES *p) override;

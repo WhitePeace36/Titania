@@ -346,19 +346,18 @@ static ULONG WINAPI mcp_add(IPin_C *me) { return (ULONG)InterlockedIncrement(&((
 static ULONG WINAPI mcp_rel(IPin_C *me) { return (ULONG)InterlockedDecrement(&((MockCapPin *)me)->refs); }
 static HRESULT WINAPI mcp_dir(IPin_C *me, int *d) { (void)me; *d = 1 /* PINDIR_OUTPUT */; return S_OK; }
 static HRESULT WINAPI mcp_conn(IPin_C *me, IPin_C **p) { (void)me; *p = NULL; return (HRESULT)0x80040209; }
-static HRESULT WINAPI mcp_ni(IPin_C *me, ...) { (void)me; return E_NOTIMPL; }
+static HRESULT WINAPI mcp_conn_stub(IPin_C *me, IPin_C *p, const AM_MEDIA_TYPE_C *mt) { (void)me; (void)p; (void)mt; return E_NOTIMPL; }
+static HRESULT WINAPI mcp_disc_stub(IPin_C *me) { (void)me; return E_NOTIMPL; }
+static HRESULT WINAPI mcp_cmt_stub(IPin_C *me, AM_MEDIA_TYPE_C *mt) { (void)me; (void)mt; return E_NOTIMPL; }
+static HRESULT WINAPI mcp_qpi_stub(IPin_C *me, void *pi) { (void)me; (void)pi; return E_NOTIMPL; }
+static HRESULT WINAPI mcp_qid_stub(IPin_C *me, LPWSTR *id) { (void)me; (void)id; return E_NOTIMPL; }
+static HRESULT WINAPI mcp_qa_stub(IPin_C *me, const AM_MEDIA_TYPE_C *mt) { (void)me; (void)mt; return E_NOTIMPL; }
+static HRESULT WINAPI mcp_emt_stub(IPin_C *me, IEnumMediaTypes_C **em) { (void)me; (void)em; return E_NOTIMPL; }
 static const IPin_CVtbl g_mcp_vtbl = {
     mcp_qi, mcp_add, mcp_rel,
-    (HRESULT (WINAPI *)(IPin_C *, IPin_C *, const AM_MEDIA_TYPE_C *))mcp_ni,
-    (HRESULT (WINAPI *)(IPin_C *, IPin_C *, const AM_MEDIA_TYPE_C *))mcp_ni,
-    (HRESULT (WINAPI *)(IPin_C *))mcp_ni,
-    mcp_conn,
-    (HRESULT (WINAPI *)(IPin_C *, AM_MEDIA_TYPE_C *))mcp_ni,
-    (HRESULT (WINAPI *)(IPin_C *, void *))mcp_ni,
-    mcp_dir,
-    (HRESULT (WINAPI *)(IPin_C *, LPWSTR *))mcp_ni,
-    (HRESULT (WINAPI *)(IPin_C *, const AM_MEDIA_TYPE_C *))mcp_ni,
-    (HRESULT (WINAPI *)(IPin_C *, IEnumMediaTypes_C **))mcp_ni,
+    mcp_conn_stub, mcp_conn_stub, mcp_disc_stub,
+    mcp_conn, mcp_cmt_stub, mcp_qpi_stub,
+    mcp_dir, mcp_qid_stub, mcp_qa_stub, mcp_emt_stub,
 };
 static HRESULT WINAPI mks_qi(IKsPropertySet_C *k, REFIID r, void **o) { return mcp_qi(&pin_from_ks(k)->pin, r, o); }
 static ULONG WINAPI mks_add(IKsPropertySet_C *k) { return mcp_add(&pin_from_ks(k)->pin); }
@@ -429,19 +428,18 @@ static HRESULT WINAPI mcf_ep(IBaseFilter_C *me, IUnknown **out)
     *out = (IUnknown *)&f->ep;
     return S_OK;
 }
-static HRESULT WINAPI mcf_ni(IBaseFilter_C *me, ...) { (void)me; return E_NOTIMPL; }
+static HRESULT WINAPI mcf_clsid(IBaseFilter_C *me, CLSID *c) { (void)me; (void)c; return E_NOTIMPL; }
+static HRESULT WINAPI mcf_void(IBaseFilter_C *me) { (void)me; return E_NOTIMPL; }
+static HRESULT WINAPI mcf_run(IBaseFilter_C *me, LONGLONG t) { (void)me; (void)t; return E_NOTIMPL; }
+static HRESULT WINAPI mcf_state(IBaseFilter_C *me, DWORD ms, int *st) { (void)me; (void)ms; (void)st; return E_NOTIMPL; }
+static HRESULT WINAPI mcf_setss(IBaseFilter_C *me, IUnknown *c) { (void)me; (void)c; return E_NOTIMPL; }
+static HRESULT WINAPI mcf_getss(IBaseFilter_C *me, IUnknown **c) { (void)me; (void)c; return E_NOTIMPL; }
+static HRESULT WINAPI mcf_fp(IBaseFilter_C *me, LPCWSTR id, IPin_C **p) { (void)me; (void)id; (void)p; return E_NOTIMPL; }
+static HRESULT WINAPI mcf_qfi(IBaseFilter_C *me, FILTER_INFO_C *fi) { (void)me; (void)fi; return E_NOTIMPL; }
 static const IBaseFilter_CVtbl g_mcf_vtbl = {
     mcf_qi, mcf_add, mcf_rel,
-    (HRESULT (WINAPI *)(IBaseFilter_C *, CLSID *))mcf_ni,
-    (HRESULT (WINAPI *)(IBaseFilter_C *))mcf_ni,
-    (HRESULT (WINAPI *)(IBaseFilter_C *))mcf_ni,
-    (HRESULT (WINAPI *)(IBaseFilter_C *, LONGLONG))mcf_ni,
-    (HRESULT (WINAPI *)(IBaseFilter_C *, DWORD, int *))mcf_ni,
-    (HRESULT (WINAPI *)(IBaseFilter_C *, IUnknown *))mcf_ni,
-    (HRESULT (WINAPI *)(IBaseFilter_C *, IUnknown **))mcf_ni,
-    mcf_ep,
-    (HRESULT (WINAPI *)(IBaseFilter_C *, LPCWSTR, IPin_C **))mcf_ni,
-    (HRESULT (WINAPI *)(IBaseFilter_C *, FILTER_INFO_C *))mcf_ni,
+    mcf_clsid, mcf_void, mcf_void, mcf_run, mcf_state,
+    mcf_setss, mcf_getss, mcf_ep, mcf_fp, mcf_qfi,
 };
 
 static void test_filtergraph_enum(void)
@@ -665,14 +663,14 @@ static void test_qcap_and_qedit(void)
         obj = NULL;
         CHECK(tl->lpVtbl->CreateEmptyNode(tl, &obj, 1) == S_OK && obj);
         if (obj) {
-            /* vtable slot 20 = SetTimelineType, slot 39 = GetTimelineNoRef */
+            /* vtable slot 19 = SetTimelineType, slot 38 = GetTimelineNoRef */
             typedef HRESULT (WINAPI *set_tt_fn)(IUnknown *, DWORD);
             typedef HRESULT (WINAPI *get_tl_fn)(IUnknown *, void **);
             void **vt = *(void ***)obj;
             void *tl2 = (void *)0xdeadbeef;
-            CHECK(((set_tt_fn)vt[20])(obj, 1) == S_OK);
-            CHECK(((set_tt_fn)vt[20])(obj, 2) == E_INVALIDARG);
-            CHECK(((get_tl_fn)vt[39])(obj, &tl2) == E_NOINTERFACE && tl2 == NULL);
+            CHECK(((set_tt_fn)vt[19])(obj, 1) == S_OK);
+            CHECK(((set_tt_fn)vt[19])(obj, 2) == E_INVALIDARG);
+            CHECK(((get_tl_fn)vt[38])(obj, &tl2) == E_NOINTERFACE && tl2 == NULL);
             IUnknown_Release(obj);
         }
         tl->lpVtbl->Release(tl);

@@ -507,13 +507,16 @@ public:
                       (mt->subtype == MEDIASUBTYPE_RGB555) || (mt->subtype == MEDIASUBTYPE_RGB8);
         if (!ok_sub) return S_FALSE;
         const BITMAPINFOHEADER_ *b = mt_bih(mt);
-        if (!b || b->biWidth <= 0 || !b->biHeight) return S_FALSE;
+        if (!b || b->biWidth <= 0 || !b->biHeight || b->biHeight == INT32_MIN) return S_FALSE;
+        LONG ah = b->biHeight < 0 ? -b->biHeight : b->biHeight;
+        if (b->biWidth > 16384 || ah > 16384) return S_FALSE;
         if (b->biBitCount != 32 && b->biBitCount != 24 && b->biBitCount != 16 && b->biBitCount != 8) return S_FALSE;
         return S_OK;
     }
     HRESULT connected(const AM_MEDIA_TYPE *mt) override
     {
         const BITMAPINFOHEADER_ *b = mt_bih(mt);
+        if (!b || b->biWidth <= 0 || !b->biHeight || b->biHeight == INT32_MIN) return VFW_E_TYPE_NOT_ACCEPTED;
         {
             tt::ScopedLock l(frame_lock_);
             w_ = b->biWidth; h_ = b->biHeight < 0 ? -b->biHeight : b->biHeight;
@@ -562,8 +565,9 @@ public:
         BYTE *p = nullptr;
         if (s->GetPointer(&p) < 0 || !p) return;
         const BITMAPINFOHEADER_ *b = mt_bih(&in_->mt_);
-        if (!b || b->biWidth <= 0 || !b->biHeight) return;
+        if (!b || b->biWidth <= 0 || !b->biHeight || b->biHeight == INT32_MIN) return;
         LONG rows = b->biHeight < 0 ? -b->biHeight : b->biHeight;
+        if (b->biWidth > 16384 || rows > 16384) return;
         DWORD bpp = b->biBitCount == 8 ? 1 : b->biBitCount == 16 ? 2 : b->biBitCount == 24 ? 3 : b->biBitCount == 32 ? 4 : 0;
         if (!bpp) return;
         uint64_t stride64 = ((uint64_t)(uint32_t)b->biWidth * bpp + 3u) & ~3ull;
@@ -572,39 +576,42 @@ public:
         if (actual < 0 || (uint64_t)actual < total64) return;
         size_t stride = (size_t)stride64;
         tt::ScopedLock l(frame_lock_);
-        if (rows < h_ || w_ <= 0 || h_ <= 0 || w_ > b->biWidth) return;
-        next_.resize((size_t)w_ * (size_t)h_ * 4);
+        if (rows < h_ || w_ <= 0 || h_ <= 0 || w_ > b->biWidth || w_ > 16384 || h_ > 16384) return;
+        uint64_t dst_bytes = (uint64_t)(uint32_t)w_ * (uint64_t)(uint32_t)h_ * 4ull;
+        if (dst_bytes > SIZE_MAX || dst_bytes > 256ull * 1024ull * 1024ull) return;
+        next_.resize((size_t)dst_bytes);
+        size_t wu = (size_t)(uint32_t)w_;
         for (LONG y = 0; y < h_; y++) {
             const BYTE *row = b->biHeight > 0 ? p + stride * (size_t)(rows - 1 - y) : p + stride * (size_t)y;
-            BYTE *dst = next_.data() + (size_t)y * (size_t)w_ * 4;
+            BYTE *dst = next_.data() + (size_t)y * wu * 4u;
             if (bpp == 4) {
-                memcpy(dst, row, (size_t)w_ * 4);
+                memcpy(dst, row, wu * 4u);
             } else if (bpp == 3) {
-                for (LONG x = 0; x < w_; x++) {
-                    dst[x * 4 + 0] = row[x * 3 + 0];
-                    dst[x * 4 + 1] = row[x * 3 + 1];
-                    dst[x * 4 + 2] = row[x * 3 + 2];
-                    dst[x * 4 + 3] = 0xff;
+                for (size_t x = 0; x < wu; x++) {
+                    dst[x * 4u + 0] = row[x * 3u + 0];
+                    dst[x * 4u + 1] = row[x * 3u + 1];
+                    dst[x * 4u + 2] = row[x * 3u + 2];
+                    dst[x * 4u + 3] = 0xff;
                 }
             } else if (bpp == 2) {
                 bool is565 = (in_->mt_.subtype == MEDIASUBTYPE_RGB565);
-                for (LONG x = 0; x < w_; x++) {
-                    uint16_t v = (uint16_t)(row[x * 2] | (row[x * 2 + 1] << 8));
+                for (size_t x = 0; x < wu; x++) {
+                    uint16_t v = (uint16_t)(row[x * 2u] | (row[x * 2u + 1] << 8));
                     if (is565) {
-                        dst[x * 4 + 0] = (BYTE)((v & 0x1f) << 3);
-                        dst[x * 4 + 1] = (BYTE)(((v >> 5) & 0x3f) << 2);
-                        dst[x * 4 + 2] = (BYTE)(((v >> 11) & 0x1f) << 3);
+                        dst[x * 4u + 0] = (BYTE)((v & 0x1f) << 3);
+                        dst[x * 4u + 1] = (BYTE)(((v >> 5) & 0x3f) << 2);
+                        dst[x * 4u + 2] = (BYTE)(((v >> 11) & 0x1f) << 3);
                     } else {
-                        dst[x * 4 + 0] = (BYTE)((v & 0x1f) << 3);
-                        dst[x * 4 + 1] = (BYTE)(((v >> 5) & 0x1f) << 3);
-                        dst[x * 4 + 2] = (BYTE)(((v >> 10) & 0x1f) << 3);
+                        dst[x * 4u + 0] = (BYTE)((v & 0x1f) << 3);
+                        dst[x * 4u + 1] = (BYTE)(((v >> 5) & 0x1f) << 3);
+                        dst[x * 4u + 2] = (BYTE)(((v >> 10) & 0x1f) << 3);
                     }
-                    dst[x * 4 + 3] = 0xff;
+                    dst[x * 4u + 3] = 0xff;
                 }
             } else {
-                for (LONG x = 0; x < w_; x++) {
+                for (size_t x = 0; x < wu; x++) {
                     BYTE v = row[x];
-                    dst[x * 4 + 0] = v; dst[x * 4 + 1] = v; dst[x * 4 + 2] = v; dst[x * 4 + 3] = 0xff;
+                    dst[x * 4u + 0] = v; dst[x * 4u + 1] = v; dst[x * 4u + 2] = v; dst[x * 4u + 3] = 0xff;
                 }
             }
         }
