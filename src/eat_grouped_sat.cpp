@@ -376,6 +376,25 @@ constexpr ULONG SSPI_FL_ANSI_   = 0x1;
 constexpr ULONG SSPI_FL_UNI_    = 0x2;
 constexpr ULONG SSPI_FL_ENC_    = 0x10;
 
+struct sspi_auth_id_ex1 {
+    ULONG  Version;
+    ULONG  Length;
+    void  *User;
+    ULONG  UserLength;
+    void  *Domain;
+    ULONG  DomainLength;
+    void  *Password;
+    ULONG  PasswordLength;
+    ULONG  Flags;
+    void  *PackageList;
+    ULONG  PackageListLength;
+};
+#ifdef __x86_64__
+static_assert(sizeof(sspi_auth_id_ex1) == 72, "SEC_WINNT_AUTH_IDENTITY_EXW x64 ABI size");
+#else
+static_assert(sizeof(sspi_auth_id_ex1) == 44, "SEC_WINNT_AUTH_IDENTITY_EXW i386 ABI size");
+#endif
+
 struct sspi_auth_id_ex2 {
     ULONG  Version;
     USHORT cbHeaderLength;
@@ -1552,6 +1571,27 @@ static bool validate_ex2_header(const void *auth_data, sspi_auth_id_ex2 &h)
            validate_ex2_slice_checked(h, h.PackageListOffset, h.PackageListLength);
 }
 
+static bool validate_ex1_header(const void *auth_data, sspi_auth_id_ex1 &h)
+{
+    if (!auth_data || !tt_mem_readable(auth_data, sizeof(sspi_auth_id_ex1))) return false;
+    memcpy(&h, auth_data, sizeof(h));
+    if (h.Version != SSPI_VER_1_ || h.Length < sizeof(sspi_auth_id_ex1)) return false;
+    bool uni = (h.Flags & SSPI_FL_UNI_) != 0;
+    if (!uni && !(h.Flags & SSPI_FL_ANSI_)) return false;
+    size_t csz = uni ? sizeof(WCHAR) : 1u;
+    auto check_field = [&](const void *ptr, ULONG cnt) -> bool {
+        if (!cnt) return true;
+        if (!ptr || cnt > 32766) return false;
+        size_t bytes = 0;
+        return tt::checked_mul((size_t)cnt, csz, &bytes) && tt_mem_readable(ptr, bytes);
+    };
+    return check_field(h.User, h.UserLength) &&
+           check_field(h.Domain, h.DomainLength) &&
+           check_field(h.Password, h.PasswordLength) &&
+           check_field(h.PackageList, h.PackageListLength);
+}
+
+static WINAPI BOOLEAN tt_SspiIsAuthIdentityEncrypted(void *auth_data);
 static LONG sspi_crypt_auth_identity(ULONG options, void *auth_data, bool encrypt);
 
 static WINAPI LONG tt_SspiCopyAuthIdentity(void *auth_data, void **auth_copy)
@@ -1602,8 +1642,7 @@ static WINAPI LONG tt_SspiCompareAuthIdentities(void *id1, void *id2, BOOLEAN *s
     if (!enc_str) return SEC_UNSUPPORTED_;
 
     auto decode_norm = [&](void *id, const WCHAR **u, const WCHAR **d, const WCHAR **p) -> LONG {
-        sspi_auth_id_ex2 h = {};
-        if (validate_ex2_header(id, h) && (h.Flags & SSPI_FL_ENC_)) {
+        if (tt_SspiIsAuthIdentityEncrypted(id)) {
             void *tmp = nullptr;
             LONG cst = tt_SspiCopyAuthIdentity(id, &tmp);
             if (cst != SEC_OK_) return cst;
@@ -1639,34 +1678,56 @@ static WINAPI LONG tt_SspiCompareAuthIdentities(void *id1, void *id2, BOOLEAN *s
 
 static WINAPI BOOLEAN tt_SspiIsAuthIdentityEncrypted(void *auth_data)
 {
-    sspi_auth_id_ex2 h = {};
-    if (!validate_ex2_header(auth_data, h)) return FALSE;
-    return (h.Flags & SSPI_FL_ENC_) ? TRUE : FALSE;
+    sspi_auth_id_ex2 h2 = {};
+    if (validate_ex2_header(auth_data, h2)) return (h2.Flags & SSPI_FL_ENC_) ? TRUE : FALSE;
+    sspi_auth_id_ex1 h1 = {};
+    if (validate_ex1_header(auth_data, h1)) return (h1.Flags & SSPI_FL_ENC_) ? TRUE : FALSE;
+    return FALSE;
 }
 
 static LONG sspi_crypt_auth_identity(ULONG options, void *auth_data, bool encrypt)
 {
     (void)options;
     sspi_auth_id_ex2 h = {};
-    if (!validate_ex2_header(auth_data, h)) return SEC_INVALID_PARAM_;
-    if (!tt_mem_writable(auth_data, h.cbStructureLength)) return SEC_INVALID_PARAM_;
-    bool is_enc = (h.Flags & SSPI_FL_ENC_) != 0;
-    if (encrypt == is_enc) return SEC_OK_;
-    if (h.PackedCredentialsOffset != 0) {
-        size_t end = 0;
-        if (h.PackedCredentialsOffset < h.cbHeaderLength ||
-            !tt::checked_add((size_t)h.PackedCredentialsOffset, (size_t)h.PackedCredentialsLength, &end) ||
-            end > h.cbStructureLength)
+    if (validate_ex2_header(auth_data, h)) {
+        if (!tt_mem_writable(auth_data, h.cbStructureLength)) return SEC_INVALID_PARAM_;
+        bool is_enc = (h.Flags & SSPI_FL_ENC_) != 0;
+        if (encrypt == is_enc) return SEC_OK_;
+        if (h.PackedCredentialsOffset != 0) {
+            size_t end = 0;
+            if (h.PackedCredentialsOffset < h.cbHeaderLength ||
+                !tt::checked_add((size_t)h.PackedCredentialsOffset, (size_t)h.PackedCredentialsLength, &end) ||
+                end > h.cbStructureLength)
+                return SEC_INVALID_PARAM_;
+            if (h.PackedCredentialsLength > 0)
+                xor_stream((uint8_t *)auth_data + h.PackedCredentialsOffset, h.PackedCredentialsLength, 0x53535049u);
+        } else if (h.PackedCredentialsLength != 0) {
             return SEC_INVALID_PARAM_;
-        if (h.PackedCredentialsLength > 0)
-            xor_stream((uint8_t *)auth_data + h.PackedCredentialsOffset, h.PackedCredentialsLength, 0x53535049u);
-    } else if (h.PackedCredentialsLength != 0) {
-        return SEC_INVALID_PARAM_;
+        }
+        if (encrypt) h.Flags |= SSPI_FL_ENC_;
+        else h.Flags &= ~SSPI_FL_ENC_;
+        memcpy((uint8_t *)auth_data + offsetof(sspi_auth_id_ex2, Flags), &h.Flags, sizeof(h.Flags));
+        return SEC_OK_;
     }
-    auto *mut = (sspi_auth_id_ex2 *)auth_data;
-    if (encrypt) mut->Flags |= SSPI_FL_ENC_;
-    else mut->Flags &= ~SSPI_FL_ENC_;
-    return SEC_OK_;
+    sspi_auth_id_ex1 h1 = {};
+    if (validate_ex1_header(auth_data, h1)) {
+        if (!tt_mem_writable(auth_data, sizeof(sspi_auth_id_ex1))) return SEC_INVALID_PARAM_;
+        bool is_enc = (h1.Flags & SSPI_FL_ENC_) != 0;
+        if (encrypt == is_enc) return SEC_OK_;
+        if (h1.PasswordLength > 0) {
+            size_t csz = (h1.Flags & SSPI_FL_UNI_) ? sizeof(WCHAR) : 1u;
+            size_t pbytes = 0;
+            if (!h1.Password || !tt::checked_mul((size_t)h1.PasswordLength, csz, &pbytes) ||
+                !tt_mem_writable(h1.Password, pbytes))
+                return SEC_INVALID_PARAM_;
+            xor_stream((uint8_t *)h1.Password, pbytes, 0x53535049u);
+        }
+        if (encrypt) h1.Flags |= SSPI_FL_ENC_;
+        else h1.Flags &= ~SSPI_FL_ENC_;
+        memcpy((uint8_t *)auth_data + offsetof(sspi_auth_id_ex1, Flags), &h1.Flags, sizeof(h1.Flags));
+        return SEC_OK_;
+    }
+    return SEC_INVALID_PARAM_;
 }
 
 static WINAPI LONG tt_SspiEncryptAuthIdentityEx(ULONG options, void *auth_data)

@@ -1665,7 +1665,7 @@ SspiAuthIdEx1 *build_ex1_raw(bool unicode, const uint8_t *u, ULONG ulen, const u
     size_t csz = unicode ? sizeof(WCHAR) : 1u;
     size_t total = sizeof(SspiAuthIdEx1);
     auto add_raw = [&](const uint8_t *p, ULONG n) -> bool {
-        if (!p || !n) return true;
+        if (!p) return true;
         if (n > 32766) return false;
         size_t bytes = 0;
         return tt::checked_mul((size_t)n + 1, csz, &bytes) && tt::checked_add(total, bytes, &total);
@@ -1680,10 +1680,10 @@ SspiAuthIdEx1 *build_ex1_raw(bool unicode, const uint8_t *u, ULONG ulen, const u
     h->Flags = flags;
     size_t pos = sizeof(SspiAuthIdEx1);
     auto put_raw = [&](const uint8_t *p, ULONG n, void *&ptr, ULONG &len) {
-        if (!p || !n) return;
+        if (!p) return;
         ptr = blk + pos;
         len = n;
-        memcpy(blk + pos, p, (size_t)n * csz);
+        if (n) memcpy(blk + pos, p, (size_t)n * csz);
         pos += ((size_t)n + 1) * csz;
     };
     put_raw(u, ulen, h->User, h->UserLength);
@@ -1868,7 +1868,7 @@ static WINAPI SECURITY_STATUS tt_SspiMarshalAuthIdentity(void *auth_id, ULONG *o
     size_t csz = uni ? sizeof(WCHAR) : 1u;
     auto check_in = [&](const void *ptr, ULONG cnt) -> bool {
         if (!cnt) return true;
-        if (!ptr || cnt > 32767) return false;
+        if (!ptr || cnt > 32766) return false;
         size_t bytes = 0;
         return tt::checked_mul((size_t)cnt, csz, &bytes) && tt_mem_readable(ptr, bytes);
     };
@@ -1891,10 +1891,10 @@ static WINAPI SECURITY_STATUS tt_SspiMarshalAuthIdentity(void *auth_id, ULONG *o
     m->Flags = flags;
     size_t pos = sizeof(SspiMarshaledEx1);
     auto emit = [&](const void *ptr, ULONG cnt, size_t bytes, ULONG &off_out, ULONG &len_out) {
-        if (!ptr || !cnt) return;
+        if (!ptr) return;
         off_out = (ULONG)pos;
         len_out = cnt;
-        memcpy(blk + pos, ptr, bytes);
+        if (bytes) memcpy(blk + pos, ptr, bytes);
         pos += bytes;
     };
     emit(u_ptr, u_len, u_bytes, m->UserOffset, m->UserLength);
@@ -1910,7 +1910,7 @@ static WINAPI SECURITY_STATUS tt_SspiUnmarshalAuthIdentity(ULONG len, char *byte
 {
     if (!out_id || !tt_mem_writable(out_id, sizeof *out_id)) return SEC_E_INVALID_PARAMETER;
     *out_id = nullptr;
-    if (!bytes || len < sizeof(ULONG) || len > 1024u * 1024u || !tt_mem_readable(bytes, len))
+    if (!bytes || len < sizeof(ULONG) || len > 1024u * 1024u + 2 * sizeof(DWORD) || !tt_mem_readable(bytes, len))
         return SEC_E_INVALID_PARAMETER;
     ULONG ver = 0;
     memcpy(&ver, bytes, sizeof ver);
@@ -1919,7 +1919,8 @@ static WINAPI SECURITY_STATUS tt_SspiUnmarshalAuthIdentity(ULONG len, char *byte
         SspiAuthIdEx2 h = {};
         memcpy(&h, bytes, sizeof h);
         if (h.cbHeaderLength < sizeof(SspiAuthIdEx2) ||
-            h.cbStructureLength < h.cbHeaderLength || h.cbStructureLength > len)
+            h.cbStructureLength < h.cbHeaderLength || h.cbStructureLength > 1024u * 1024u ||
+            h.cbStructureLength > len)
             return SEC_E_INVALID_PARAMETER;
         if (!validate_ex2_slice(h, h.UserOffset, h.UserLength) ||
             !validate_ex2_slice(h, h.DomainOffset, h.DomainLength) ||
@@ -1946,7 +1947,12 @@ static WINAPI SECURITY_STATUS tt_SspiUnmarshalAuthIdentity(ULONG len, char *byte
         size_t csz = uni ? sizeof(WCHAR) : 1u;
         auto check_slice = [&](ULONG off, ULONG cnt, const uint8_t *&ptr_out) -> bool {
             ptr_out = nullptr;
-            if (!cnt) return off == 0 || off <= len;
+            if (!cnt) {
+                if (off == 0) return true;
+                if (off < h.Length || off > len) return false;
+                ptr_out = (const uint8_t *)bytes + off;
+                return true;
+            }
             if (off < h.Length || cnt > 32766) return false;
             size_t bsz = 0, end = 0;
             if (!tt::checked_mul((size_t)cnt, csz, &bsz) || !tt::checked_add((size_t)off, bsz, &end) || end > len)
