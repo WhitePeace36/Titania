@@ -613,7 +613,7 @@ static NTSTATUS open_reg_rel(ULONG rel, const WCHAR *path, HANDLE *out_handle, b
     oa.ObjectName = &us;
     oa.Attributes = 0x40; /* OBJ_CASE_INSENSITIVE */
     if (create)
-        return tt_nt_create_key_internal(out_handle, 0xF003Fu /* KEY_ALL_ACCESS */, &oa, 0, nullptr, 0, nullptr, false);
+        return tt_nt_create_key_internal(out_handle, 0xF003Fu /* KEY_ALL_ACCESS */, &oa, 0, nullptr, 0, nullptr, false, false);
     return tt_nt_open_key_ex_internal(out_handle, 0xF003Fu /* KEY_ALL_ACCESS */, &oa, 0, false);
 }
 
@@ -935,7 +935,7 @@ static WINAPI NTSTATUS tt_RtlpNtCreateKey(HANDLE *retkey, DWORD access, const OA
     }
     HANDLE out_h = nullptr;
     ULONG out_disp = 0;
-    NTSTATUS ret = tt_nt_create_key_internal(&out_h, access, attr ? &oa : nullptr, 0, nullptr, 0, dispos ? &out_disp : nullptr, false);
+    NTSTATUS ret = tt_nt_create_key_internal(&out_h, access, attr ? &oa : nullptr, 0, nullptr, 0, dispos ? &out_disp : nullptr, false, false);
     if (ret == ST_SUCCESS) {
         memcpy(retkey, &out_h, sizeof out_h);
         if (dispos) memcpy(dispos, &out_disp, sizeof out_disp);

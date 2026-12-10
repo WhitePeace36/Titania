@@ -1203,7 +1203,7 @@ static WINAPI NTSTATUS tt_RtlInitializeRXact(HANDLE RootDirectory, BOOLEAN Commi
 
     HANDLE rx_key = nullptr;
     ULONG disp = 0;
-    NTSTATUS st = tt_nt_create_key_internal(&rx_key, 0x000F003Fu /* KEY_ALL_ACCESS */, &oa, 0, nullptr, 0, &disp, false);
+    NTSTATUS st = tt_nt_create_key_internal(&rx_key, 0x000F003Fu /* KEY_ALL_ACCESS */, &oa, 0, nullptr, 0, &disp, false, true);
     if (st < 0) return st;
 
     auto *ctx = static_cast<RTL_RXACT_CONTEXT_ *>(tt_heap_alloc(sizeof(RTL_RXACT_CONTEXT_), true));
@@ -1378,7 +1378,7 @@ static NTSTATUS rxact_apply_impl(RTL_RXACT_CONTEXT_ *Context, bool flush)
                 oa.ObjectName = &key_us;
                 oa.Attributes = 0x40 /* OBJ_CASE_INSENSITIVE */;
                 ULONG disp = 0;
-                NTSTATUS st = tt_nt_create_key_internal(&h, 0x000F003Fu /* KEY_ALL_ACCESS */, &oa, 0, nullptr, 0, &disp, false);
+                NTSTATUS st = tt_nt_create_key_internal(&h, 0x000F003Fu /* KEY_ALL_ACCESS */, &oa, 0, nullptr, 0, &disp, false, true);
                 if (st < 0) {
                     if (final_st == ST_SUCCESS) final_st = st;
                     continue;

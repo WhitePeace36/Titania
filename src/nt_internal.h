@@ -22,8 +22,8 @@ NTSTATUS tt_nt_set_info_thread_internal(HANDLE ht, int cls, const void *buf, ULO
 NTSTATUS tt_nt_query_license_value_internal(const void *name_us, ULONG *type, void *data, ULONG data_len, ULONG *ret_len);
 NTSTATUS tt_nt_read_virtual_memory_internal(HANDLE hp, const void *addr, void *buf, SIZE_T len, SIZE_T *done);
 
-/* Registry (src/ntdll.cpp): probe_oa/probe_data control whether guest OA/data pointers are probed */
-NTSTATUS tt_nt_create_key_internal(HANDLE *out, DWORD access, const void *oa, ULONG title, const void *cls, ULONG opts, ULONG *disp, bool probe_oa);
+/* Registry (src/ntdll.cpp): probe_oa/probe_data control whether guest OA/data pointers are probed; parents: create missing parents */
+NTSTATUS tt_nt_create_key_internal(HANDLE *out, DWORD access, const void *oa, ULONG title, const void *cls, ULONG opts, ULONG *disp, bool probe_oa, bool parents);
 NTSTATUS tt_nt_open_key_ex_internal(HANDLE *out, DWORD access, const void *oa, ULONG opts, bool probe_oa);
 NTSTATUS tt_nt_query_value_key_internal(HANDLE k, const void *name_us, int cls, void *buf, ULONG len, ULONG *ret);
 NTSTATUS tt_nt_set_value_key_internal(HANDLE k, const void *name_us, ULONG title, ULONG type, const void *data, ULONG len, bool probe_data);

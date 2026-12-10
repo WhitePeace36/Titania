@@ -3239,7 +3239,7 @@ static DWORD nt_key_access(DWORD access)
 /* registry.cpp */
 extern LONG tt_reg_nt_key(HANDLE root, const char16_t *sub, const std::u16string *cls, DWORD opt, DWORD sam, bool open_link, bool parent_there, void *sa, HANDLE *out, DWORD *disp);
 extern LONG tt_reg_open_top(DWORD sam, HANDLE *out);
-static NTSTATUS_ nt_create_key_impl(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *oa, ULONG title, const UNICODE_STRING *cls, ULONG opts, ULONG *disp, bool probe_out, bool probe_oa)
+static NTSTATUS_ nt_create_key_impl(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *oa, ULONG title, const UNICODE_STRING *cls, ULONG opts, ULONG *disp, bool probe_out, bool probe_oa, bool parents)
 {
     TT_REG_CALL;   /* the program's open, checked (registry.cpp) */
     (void)title;
@@ -3266,9 +3266,8 @@ static NTSTATUS_ nt_create_key_impl(HANDLE *out, DWORD access, const OBJECT_ATTR
     DWORD d = 0;
     struct { DWORD len; void *sd; BOOL inherit; } sa = { sizeof sa, oac.SecurityDescriptor, FALSE };
     if (opts & ~0x1Fu) return ST_INVALID_PARAMETER;
-    /* (Titania's own callers, without probe_out, may have the parents made too) */
     if (!root && !(st = reg_status(tt_reg_open_top(access, &h)))) d = 2 /* REG_OPENED_EXISTING_KEY */;
-    LONG e = root ? tt_reg_nt_key(root, sub.c_str(), &cs, opts, nt_key_access(access), oac.Attributes & 0x100 /* OBJ_OPENLINK */, probe_out, sa.sd ? &sa : NULL, &h, &d) : 0;
+    LONG e = root ? tt_reg_nt_key(root, sub.c_str(), &cs, opts, nt_key_access(access), oac.Attributes & 0x100 /* OBJ_OPENLINK */, !parents, sa.sd ? &sa : NULL, &h, &d) : 0;
     if (st) return st;
     if (e == 0) {
         if (oac.Attributes & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
@@ -3279,7 +3278,7 @@ static NTSTATUS_ nt_create_key_impl(HANDLE *out, DWORD access, const OBJECT_ATTR
 }
 static WINAPI NTSTATUS_ tt_NtCreateKey(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, ULONG title, UNICODE_STRING *cls, ULONG opts, ULONG *disp)
 {
-    return nt_create_key_impl(out, access, oa, title, cls, opts, disp, true, true);
+    return nt_create_key_impl(out, access, oa, title, cls, opts, disp, true, true, false);
 }
 static NTSTATUS_ nt_open_key_ex_impl(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *oa, ULONG opts, bool probe_out, bool probe_oa)
 {
@@ -5501,8 +5500,8 @@ NTSTATUS tt_nt_query_license_value_internal(const void *name_us, ULONG *type, vo
 { return (NTSTATUS)nt_query_license_value_impl((const UNICODE_STRING *)name_us, type, data, data_len, ret_len, false); }
 NTSTATUS tt_nt_read_virtual_memory_internal(HANDLE hp, const void *addr, void *buf, SIZE_T len, SIZE_T *done)
 { return (NTSTATUS)nt_read_virtual_memory_impl(hp, addr, buf, len, done, false); }
-NTSTATUS tt_nt_create_key_internal(HANDLE *out, DWORD access, const void *oa, ULONG title, const void *cls, ULONG opts, ULONG *disp, bool probe_oa)
-{ return (NTSTATUS)nt_create_key_impl(out, access, (const OBJECT_ATTRIBUTES_ *)oa, title, (const UNICODE_STRING *)cls, opts, disp, false, probe_oa); }
+NTSTATUS tt_nt_create_key_internal(HANDLE *out, DWORD access, const void *oa, ULONG title, const void *cls, ULONG opts, ULONG *disp, bool probe_oa, bool parents)
+{ return (NTSTATUS)nt_create_key_impl(out, access, (const OBJECT_ATTRIBUTES_ *)oa, title, (const UNICODE_STRING *)cls, opts, disp, false, probe_oa, parents); }
 NTSTATUS tt_nt_open_key_ex_internal(HANDLE *out, DWORD access, const void *oa, ULONG opts, bool probe_oa)
 { return (NTSTATUS)nt_open_key_ex_impl(out, access, (const OBJECT_ATTRIBUTES_ *)oa, opts, false, probe_oa); }
 NTSTATUS tt_nt_query_value_key_internal(HANDLE k, const void *name_us, int cls, void *buf, ULONG len, ULONG *ret)
