@@ -231,4 +231,16 @@ library stdole
         VgaColor = 2,
         Color = 4
     } LoadPictureConstants;
+
+    /* Visual Basic's LoadPicture/SavePicture: oleaut32's exports, bound by name through the library's ITypeComp */
+    [dllname("oleaut32.dll"), uuid(91209AC0-60F6-11CF-9C5D-00AA00C1489E), helpstring("Functions for Standard OLE Objects"),
+     helpcontext(0x2775)]
+    module StdFunctions {
+        [entry("OleLoadPictureFileEx"), helpstring("Loads a picture from a file"), helpcontext(0x2775)]
+        HRESULT LoadPicture([in, optional] VARIANT filename, [in, defaultvalue(0)] int widthDesired,
+                            [in, defaultvalue(0)] int heightDesired, [in, defaultvalue(Default)] enum LoadPictureConstants flags,
+                            [out, retval] IPictureDisp **retval);
+        [entry("OleSavePictureFile"), helpstring("Saves a picture to a file"), helpcontext(0x2775)]
+        HRESULT SavePicture([in] IPictureDisp *Picture, [in] BSTR filename);
+    }
 };

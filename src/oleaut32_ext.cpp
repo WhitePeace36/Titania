@@ -1003,14 +1003,30 @@ struct LOGFONTW_ {
     WCHAR lfFaceName[32];
 };
 
+/* IFontDisp's / IPictureDisp's type description: the dispinterface of stdole2.tlb (OLE Automation 2.0), as Windows */
+static HRESULT stdole_typeinfo(const GUID &iid, UINT index, ITypeInfo **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (index) return DISP_E_BADINDEX;
+    static const GUID LIBID_StdOle_ = { 0x00020430, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+    void ***tl = nullptr;   /* ITypeLib, called through its vtable: Release 2, GetTypeInfoOfGuid 6 */
+    auto load = ext_api<HRESULT (WINAPI *)(const GUID *, WORD, WORD, LCID, void ****)>("oleaut32", "LoadRegTypeLib");
+    HRESULT hr = load ? load(&LIBID_StdOle_, 2, 0, 0, &tl) : E_FAIL;
+    if (hr < 0 || !tl) return hr < 0 ? hr : E_FAIL;
+    hr = ((HRESULT (WINAPI *)(void *, const GUID &, ITypeInfo **))(*tl)[6])(tl, iid, out);
+    ((ULONG (WINAPI *)(void *))(*tl)[2])(tl);
+    return hr;
+}
+
 struct OleFontImpl;
 struct OleFontDispTearOff final : IDispatch {
     OleFontImpl *o;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n) return E_POINTER; *n = 0; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override { return stdole_typeinfo(IID_IFontDisp_, i, ti); }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override;
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override;
 };
@@ -1307,8 +1323,8 @@ struct OlePicDispTearOff final : IDispatch {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n) return E_POINTER; *n = 0; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override { return stdole_typeinfo(IID_IPictureDisp_, i, ti); }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override;
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override;
 };
