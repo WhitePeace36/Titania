@@ -952,19 +952,26 @@ public:
 
 /* the class factory (or IPSFactoryBuffer for proxy/stub classes) of a builtin class;
  * CoGetClassObject/CoCreateInstance live in com_runtime.cpp */
-static bool is_psfactory_clsid(const GUID &g)
+TT_GUID(IID_IPSFactoryBuffer_misc, 0xD5F569D0, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
+static bool is_ole_std_guid(const GUID &g)
 {
     if (g.d2 != 0 || g.d3 != 0 || g.d4[0] != 0xC0 || g.d4[7] != 0x46) return false;
     for (int i = 1; i < 7; i++) if (g.d4[i] != 0) return false;
-    return g.d1 == 0x00000320 /* CLSID_PSFactoryBuffer */ ||
-           g.d1 == 0x0000002F /* CLSID_RecordInfo */ ||
-           (g.d1 >= 0x00020420 && g.d1 <= 0x00020425); /* PSDispatch..PSTypeComp */
+    return true;
+}
+static bool is_oleaut_psfactory_clsid(const GUID &g)
+{
+    return is_ole_std_guid(g) &&
+           (g.d1 == 0x0000002F /* CLSID_RecordInfo */ ||
+            (g.d1 >= 0x00020420 && g.d1 <= 0x00020425)); /* PSDispatch..PSTypeComp */
 }
 HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out)
 {
     tt_com_class *cls = com_find(clsid);
     if (!cls) { *out = nullptr; return REGDB_E_CLASSNOTREG; }
-    if (is_psfactory_clsid(clsid)) return cls->create(iid, out);
+    if ((is_ole_std_guid(clsid) && clsid.d1 == 0x00000320 /* CLSID_PSFactoryBuffer */) ||
+        (iid == IID_IPSFactoryBuffer_misc && is_oleaut_psfactory_clsid(clsid)))
+        return cls->create(iid, out);
     ClassFactory *f = new ClassFactory(cls);
     HRESULT hr = f->QueryInterface(iid, out);
     f->Release();

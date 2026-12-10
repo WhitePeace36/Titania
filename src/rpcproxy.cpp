@@ -365,7 +365,9 @@ struct VtblWriteGuard {
             while (cur < end) {
                 MBI_ mbi = {};
                 if (!vq(cur, &mbi, sizeof mbi) || !mbi.RegionSize) break;
-                BYTE *r_end = (BYTE *)mbi.BaseAddress + mbi.RegionSize;
+                uintptr_t r_end_u = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+                if (r_end_u <= (uintptr_t)cur) break;
+                BYTE *r_end = (BYTE *)r_end_u;
                 SIZE_T chunk = (r_end < end ? r_end : end) - cur;
                 DWORD prot = mbi.Protect;
                 bool already_rw = (prot & 0xCC) != 0 && (prot & 0x100 /* PAGE_GUARD */) == 0;
@@ -375,7 +377,6 @@ struct VtblWriteGuard {
                     if (vp(cur, chunk, want, &old_prot) && old_prot != want)
                         regs.push_back({ cur, chunk, old_prot });
                 }
-                if (r_end <= cur) break;
                 cur = r_end;
             }
             if (cur >= end) return;

@@ -457,51 +457,97 @@ TT_GUID(IID_IRpcStubBuffer_m,   0xD5F56AFC, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x
 TT_GUID(IID_IRpcProxyBuffer_m,  0xD5F56A34, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
 TT_GUID(IID_ISequentialStream_m, 0x0C733A30, 0x2A1C, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
 
-bool is_ole32_std_iid(const GUID &g)
+class Ole32ProxyBuffer;
+struct Ole32ProxyIface {
+    void *const *lpVtbl;
+    Ole32ProxyBuffer *owner;
+};
+WINAPI HRESULT proxy_iface_qi(Ole32ProxyIface *This, const GUID &iid, void **out);
+WINAPI ULONG proxy_iface_addref(Ole32ProxyIface *This);
+WINAPI ULONG proxy_iface_release(Ole32ProxyIface *This);
+#if TT_64
+WINAPI HRESULT proxy_iface_stub(Ole32ProxyIface *This);
+/* 3 IUnknown slots + 32 safe fallback slots so calls on standard interface proxies never jump past the vtable */
+static void *const proxy_iface_vtbl[35] = {
+    (void *)proxy_iface_qi, (void *)proxy_iface_addref, (void *)proxy_iface_release,
+    (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub,
+    (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub,
+    (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub,
+    (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub,
+    (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub,
+    (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub,
+    (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub,
+    (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub,
+};
+#else
+/* On i386 (stdcall, callee-clean), each COM vtable slot must pop its exact argument byte count
+ * (4 bytes for This + 4*ExtraWords, accounting for 8-byte by-value params like LARGE_INTEGER/SIZE/POINTL). */
+template <size_t N> struct ProxyWords { DWORD w[N]; };
+HRESULT proxy_iface_stub_body(Ole32ProxyIface *This);
+WINAPI HRESULT proxy_iface_stub_w0(Ole32ProxyIface *This) { return proxy_iface_stub_body(This); }
+template <size_t ExtraWords>
+WINAPI HRESULT proxy_iface_stub_w(Ole32ProxyIface *This, ProxyWords<ExtraWords>) { return proxy_iface_stub_body(This); }
+template <size_t... ExtraWords>
+struct ProxyVtbl {
+    static inline void *const vtbl[3 + sizeof...(ExtraWords)] = {
+        (void *)proxy_iface_qi, (void *)proxy_iface_addref, (void *)proxy_iface_release,
+        (ExtraWords == 0 ? (void *)proxy_iface_stub_w0 : (void *)proxy_iface_stub_w<ExtraWords ? ExtraWords : 1>)...
+    };
+};
+#endif
+
+void *const *ole32_std_iid_vtbl(const GUID &g)
 {
-    if (g == IID_ISequentialStream_m) return true;
+#if TT_64
+#define STD_VTBL(...) proxy_iface_vtbl
+#else
+#define STD_VTBL(...) ProxyVtbl<__VA_ARGS__>::vtbl
+#endif
+    if (g == IID_ISequentialStream_m) return STD_VTBL(3, 3);
     static const BYTE ole_tail[8] = { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 };
-    if (g.d2 != 0 || g.d3 != 0 || memcmp(g.d4, ole_tail, 8) != 0) return false;
+    if (g.d2 != 0 || g.d3 != 0 || memcmp(g.d4, ole_tail, 8) != 0) return nullptr;
     switch (g.d1) {
-    case 0x00000001: /* IClassFactory */
-    case 0x00000003: /* IMarshal */
-    case 0x0000000A: /* ILockBytes */
-    case 0x0000000B: /* IStorage */
-    case 0x0000000C: /* IStream */
-    case 0x0000000D: /* IEnumSTATSTG */
-    case 0x0000000E: /* IBindCtx */
-    case 0x0000000F: /* IMoniker */
-    case 0x00000010: /* IRunningObjectTable */
-    case 0x00000019: /* IExternalConnection */
-    case 0x00000100: /* IEnumUnknown */
-    case 0x00000101: /* IEnumString */
-    case 0x00000102: /* IEnumMoniker */
-    case 0x00000103: /* IEnumFORMATETC */
-    case 0x00000105: /* IEnumSTATDATA */
-    case 0x00000109: /* IPersistStream */
-    case 0x0000010A: /* IPersistStorage */
-    case 0x0000010B: /* IPersistFile */
-    case 0x0000010C: /* IPersist */
-    case 0x0000010D: /* IViewObject */
-    case 0x0000010E: /* IDataObject */
-    case 0x0000010F: /* IAdviseSink */
-    case 0x00000112: /* IOleObject */
-    case 0x00000114: /* IOleWindow */
-    case 0x00000116: /* IOleInPlaceFrame */
-    case 0x00000118: /* IOleClientSite */
-    case 0x00000119: /* IOleInPlaceSite */
-    case 0x0000011B: /* IOleContainer */
-    case 0x00000121: /* IDropSource */
-    case 0x00000122: /* IDropTarget */
-    case 0x00000126: /* IRunnableObject */
-    case 0x00000127: /* IViewObject2 */
-    case 0x00000131: /* IRemUnknown */
-    case 0x00000143: /* IRemUnknown2 */
-        return true;
+    case 0x00000001: return STD_VTBL(3, 1); /* IClassFactory */
+    case 0x00000003: return STD_VTBL(6, 6, 6, 3, 1, 1); /* IMarshal */
+    case 0x0000000A: return STD_VTBL(5, 5, 0, 2, 5, 5, 2); /* ILockBytes */
+    case 0x0000000B: return STD_VTBL(5, 5, 5, 6, 4, 4, 1, 0, 4, 1, 2, 4, 1, 2, 2); /* IStorage */
+    case 0x0000000C: return STD_VTBL(3, 3, 4, 2, 5, 1, 0, 5, 5, 2, 1); /* IStream */
+    case 0x0000000D: return STD_VTBL(3, 1, 0, 1); /* IEnumSTATSTG */
+    case 0x0000000E: return STD_VTBL(1, 1, 0, 1, 1, 1, 2, 2, 1, 1); /* IBindCtx */
+    case 0x0000000F: return STD_VTBL(1, 0, 1, 2, 1, 4, 4, 4, 3, 2, 1, 1, 3, 3, 1, 2, 2, 3, 5, 1); /* IMoniker */
+    case 0x00000010: return STD_VTBL(4, 1, 1, 2, 2, 2, 1); /* IRunningObjectTable */
+    case 0x00000019: return STD_VTBL(2, 3); /* IExternalConnection */
+    case 0x00000100: return STD_VTBL(3, 1, 0, 1); /* IEnumUnknown */
+    case 0x00000101: return STD_VTBL(3, 1, 0, 1); /* IEnumString */
+    case 0x00000102: return STD_VTBL(3, 1, 0, 1); /* IEnumMoniker */
+    case 0x00000103: return STD_VTBL(3, 1, 0, 1); /* IEnumFORMATETC */
+    case 0x00000105: return STD_VTBL(3, 1, 0, 1); /* IEnumSTATDATA */
+    case 0x00000109: return STD_VTBL(1, 0, 1, 2, 1); /* IPersistStream */
+    case 0x0000010A: return STD_VTBL(1, 0, 1, 1, 2, 1, 0); /* IPersistStorage */
+    case 0x0000010B: return STD_VTBL(1, 0, 2, 2, 1, 1); /* IPersistFile */
+    case 0x0000010C: return STD_VTBL(1); /* IPersist */
+    case 0x0000010D: return STD_VTBL(10, 6, 4, 1, 3, 3); /* IViewObject */
+    case 0x0000010E: return STD_VTBL(2, 2, 1, 2, 3, 2, 4, 1, 1); /* IDataObject */
+    case 0x0000010F: return STD_VTBL(2, 2, 1, 0, 0); /* IAdviseSink */
+    case 0x00000112: return STD_VTBL(1, 1, 2, 1, 2, 3, 3, 2, 6, 1, 0, 0, 1, 2, 2, 2, 2, 1, 1, 2, 1); /* IOleObject */
+    case 0x00000114: return STD_VTBL(1, 1); /* IOleWindow */
+    case 0x00000116: return STD_VTBL(1, 1, 1, 1, 1, 2, 2, 3, 1, 1, 1, 2); /* IOleInPlaceFrame */
+    case 0x00000118: return STD_VTBL(0, 3, 1, 0, 1, 0); /* IOleClientSite */
+    case 0x00000119: return STD_VTBL(1, 1, 0, 0, 0, 5, 2, 1, 0, 0, 0, 1); /* IOleInPlaceSite */
+    case 0x0000011B: return STD_VTBL(4, 2, 1); /* IOleContainer */
+    case 0x00000121: return STD_VTBL(2, 1); /* IDropSource */
+    case 0x00000122: return STD_VTBL(5, 4, 0, 5); /* IDropTarget */
+    case 0x00000126: return STD_VTBL(1, 1, 0, 2, 1); /* IRunnableObject */
+    case 0x00000127: return STD_VTBL(10, 6, 4, 1, 3, 3, 4); /* IViewObject2 */
+    case 0x00000131: return STD_VTBL(5, 3, 2); /* IRemUnknown */
+    case 0x00000143: return STD_VTBL(5, 3, 2, 5); /* IRemUnknown2 */
     default:
-        return false;
+        return nullptr;
     }
+#undef STD_VTBL
 }
+
+bool is_ole32_std_iid(const GUID &g) { return ole32_std_iid_vtbl(g) != nullptr; }
 
 class Ole32StubBuffer final : public IRpcStubBuffer_m {
     LONG refs_ = 1;
@@ -549,27 +595,6 @@ public:
     void WINAPI DebugServerRelease(void *) override {}
 };
 
-class Ole32ProxyBuffer;
-struct Ole32ProxyIface {
-    void *const *lpVtbl;
-    Ole32ProxyBuffer *owner;
-};
-WINAPI HRESULT proxy_iface_qi(Ole32ProxyIface *This, const GUID &iid, void **out);
-WINAPI ULONG proxy_iface_addref(Ole32ProxyIface *This);
-WINAPI ULONG proxy_iface_release(Ole32ProxyIface *This);
-WINAPI HRESULT proxy_iface_stub(Ole32ProxyIface *This);
-/* 3 IUnknown slots + 32 safe fallback slots so calls on standard interface proxies never jump past the vtable */
-static void *const proxy_iface_vtbl[35] = {
-    (void *)proxy_iface_qi, (void *)proxy_iface_addref, (void *)proxy_iface_release,
-    (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub,
-    (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub,
-    (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub,
-    (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub,
-    (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub,
-    (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub,
-    (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub,
-    (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub,
-};
 class Ole32ProxyBuffer final : public IRpcProxyBuffer_m {
     LONG refs_ = 1;
     GUID iid_;
@@ -577,9 +602,9 @@ class Ole32ProxyBuffer final : public IRpcProxyBuffer_m {
     tt::IUnknown *channel_ = nullptr;
 public:
     Ole32ProxyIface iface;
-    Ole32ProxyBuffer(tt::IUnknown *outer, const GUID &iid) : iid_(iid), outer_(outer ? outer : this)
+    Ole32ProxyBuffer(tt::IUnknown *outer, const GUID &iid, void *const *vtbl) : iid_(iid), outer_(outer ? outer : this)
     {
-        iface.lpVtbl = proxy_iface_vtbl;
+        iface.lpVtbl = vtbl;
         iface.owner = this;
     }
     ~Ole32ProxyBuffer() { Disconnect(); }
@@ -612,10 +637,17 @@ public:
 WINAPI HRESULT proxy_iface_qi(Ole32ProxyIface *This, const GUID &iid, void **out) { return This->owner->ctrl()->QueryInterface(iid, out); }
 WINAPI ULONG proxy_iface_addref(Ole32ProxyIface *This) { return This->owner->ctrl()->AddRef(); }
 WINAPI ULONG proxy_iface_release(Ole32ProxyIface *This) { return This->owner->ctrl()->Release(); }
+#if TT_64
 WINAPI HRESULT proxy_iface_stub(Ole32ProxyIface *This)
 {
     return (This && This->owner && This->owner->connected()) ? E_NOTIMPL : (HRESULT)0x80010108 /* RPC_E_DISCONNECTED */;
 }
+#else
+HRESULT proxy_iface_stub_body(Ole32ProxyIface *This)
+{
+    return (This && This->owner && This->owner->connected()) ? E_NOTIMPL : (HRESULT)0x80010108 /* RPC_E_DISCONNECTED */;
+}
+#endif
 
 class Ole32PSFactoryBuffer final : public IPSFactoryBuffer_m {
     LONG refs_ = 1;
@@ -633,8 +665,9 @@ public:
     {
         if (!proxy || !ppv) return E_POINTER;
         *proxy = nullptr; *ppv = nullptr;
-        if (!is_ole32_std_iid(iid)) return E_NOINTERFACE;
-        Ole32ProxyBuffer *p = new Ole32ProxyBuffer(outer, iid);
+        void *const *vtbl = ole32_std_iid_vtbl(iid);
+        if (!vtbl) return E_NOINTERFACE;
+        Ole32ProxyBuffer *p = new Ole32ProxyBuffer(outer, iid, vtbl);
         *proxy = static_cast<IRpcProxyBuffer_m *>(p);
         *ppv = &p->iface;
         p->ctrl()->AddRef();

@@ -1380,6 +1380,16 @@ static void test_std_psfactory(void)
         /* Non-PSFactory class requested as IID_IPSFactoryBuffer must fail E_NOINTERFACE via ClassFactory */
         psfb2 = NULL;
         CHECK(CoGetClassObject(&CLSID_StdFont, CLSCTX_INPROC_SERVER, NULL, &IID_IPSFactoryBuffer, (void **)&psfb2) == E_NOINTERFACE && psfb2 == NULL);
+        /* R1: oleaut32 PSFactory CLSIDs must still return IClassFactory via ClassFactory AND IPSFactoryBuffer directly */
+        {
+            static const CLSID clsid_ps_enum = { 0x00020421, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+            cf = NULL;
+            CHECK(CoGetClassObject(&clsid_ps_enum, CLSCTX_INPROC_SERVER, NULL, &IID_IClassFactory, (void **)&cf) == S_OK && cf != NULL);
+            if (cf) IClassFactory_Release(cf);
+            psfb2 = NULL;
+            CHECK(CoGetClassObject(&clsid_ps_enum, CLSCTX_INPROC_SERVER, NULL, &IID_IPSFactoryBuffer, (void **)&psfb2) == S_OK && psfb2 != NULL);
+            if (psfb2) IPSFactoryBuffer_Release(psfb2);
+        }
     }
     if (!psfb) return;
 
@@ -1389,15 +1399,34 @@ static void test_std_psfactory(void)
     void *itf = NULL;
     CHECK(IPSFactoryBuffer_CreateProxy(psfb, (IUnknown *)&outer, &IID_IClassFactory, &proxy, &itf) == S_OK && proxy != NULL && itf != NULL);
     CHECK(outer.refs == 2);
-    /* M5b: Ole32ProxyIface must have safe stub vtable slots >= 3 instead of jumping past a 3-slot vtable */
+    /* M5b/R2: Ole32ProxyIface must invoke multi-arg methods with real COM stdcall signatures on both x64 and i386 */
     if (itf) {
-        typedef HRESULT (WINAPI *stub0_t)(void *);
         void *const *vt = *(void *const **)itf;
-        CHECK(vt[3] != NULL && vt[34] != NULL);
-        CHECK(((stub0_t)vt[3])(itf) == RPC_E_DISCONNECTED);
+        void *dummy = (void *)(uintptr_t)0x1;
+        CHECK(vt[3] != NULL && vt[4] != NULL);
+        CHECK(IClassFactory_CreateInstance((IClassFactory *)itf, NULL, &IID_IUnknown, &dummy) == RPC_E_DISCONNECTED);
+        CHECK(IClassFactory_LockServer((IClassFactory *)itf, TRUE) == RPC_E_DISCONNECTED);
         CHECK(IUnknown_Release((IUnknown *)itf) == 1 && outer.refs == 1);
     }
     if (proxy) CHECK(IRpcProxyBuffer_Release(proxy) == 0);
+    /* Also verify 64-bit value-arg stdcall cleanup (IStream::Seek takes LARGE_INTEGER = 2 DWORDs on i386) */
+    {
+        IRpcProxyBuffer *sproxy = NULL;
+        void *sitf = NULL;
+        CHECK(IPSFactoryBuffer_CreateProxy(psfb, NULL, &IID_IStream, &sproxy, &sitf) == S_OK && sproxy != NULL && sitf != NULL);
+        if (sitf) {
+            LARGE_INTEGER move;
+            ULARGE_INTEGER pos;
+            ULONG got = 0;
+            char buf[4];
+            move.QuadPart = 0;
+            pos.QuadPart = 0;
+            CHECK(IStream_Read((IStream *)sitf, buf, sizeof buf, &got) == RPC_E_DISCONNECTED);
+            CHECK(IStream_Seek((IStream *)sitf, move, STREAM_SEEK_SET, &pos) == RPC_E_DISCONNECTED);
+            CHECK(IStream_Release((IStream *)sitf) == 1);
+        }
+        if (sproxy) CHECK(IRpcProxyBuffer_Release(sproxy) == 0);
+    }
 
     /* CreateStub + Disconnect + Release */
     PsTestUnk srv = { &g_pst_vtbl, 1 };
