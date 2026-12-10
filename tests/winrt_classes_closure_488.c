@@ -1248,7 +1248,7 @@ static HRESULT WINAPI ch_invoke(CompletedHandlerC *s, void *info, int32_t st)
 }
 static const CompletedHandlerVtbl kChVtbl = { ch_qi, ch_addref, ch_release, ch_invoke };
 
-static void verify_empty_collection_piids(void *obj, const GUID *expected_iter_iid, const char *label)
+static void verify_collection_piids(void *obj, const GUID *expected_iter_iid, const char *label, int expect_has)
 {
     IInsp *insp = (IInsp *)obj;
     ULONG cnt = 0;
@@ -1267,8 +1267,8 @@ static void verify_empty_collection_piids(void *obj, const GUID *expected_iter_i
         IIteratorC *it = NULL;
         CHECK(iterable->v->First(iterable, (void **)&it) == S_OK && it != NULL, "%s First()", label);
         if (it) {
-            uint8_t has = 1;
-            CHECK(it->v->get_HasCurrent(it, &has) == S_OK && has == 0, "%s HasCurrent==0", label);
+            uint8_t has = (uint8_t)(!expect_has);
+            CHECK(it->v->get_HasCurrent(it, &has) == S_OK && has == (uint8_t)expect_has, "%s HasCurrent==%d", label, expect_has);
             ULONG icnt = 0; GUID *iiids = NULL;
             CHECK(it->v->base.GetIids(it, &icnt, &iiids) == S_OK && icnt == 1 && iiids &&
                   !IsEqualGUID(&iiids[0], &kIID_IInspectable), "%s Iterator GetIids real PIID", label);
@@ -1277,6 +1277,11 @@ static void verify_empty_collection_piids(void *obj, const GUID *expected_iter_i
         }
         iterable->v->base.Release(iterable);
     }
+}
+
+static void verify_empty_collection_piids(void *obj, const GUID *expected_iter_iid, const char *label)
+{
+    verify_collection_piids(obj, expected_iter_iid, label, 0);
 }
 
 static void test_r2_hardening_and_parity(void)
@@ -1631,7 +1636,7 @@ static void test_r2_hardening_and_parity(void)
                 void *pkgs = NULL;
                 CHECK(pm->v->FindPackages(pm, &pkgs) == S_OK && pkgs != NULL, "M2 PackageManager::FindPackages");
                 if (pkgs) {
-                    verify_empty_collection_piids(pkgs, &kIID_IIterable_Package, "M2 FindPackages");
+                    verify_collection_piids(pkgs, &kIID_IIterable_Package, "M2 FindPackages", 1);
                     ((IInsp *)pkgs)->v->Release(pkgs);
                 }
                 pm->v->base.Release(pm);

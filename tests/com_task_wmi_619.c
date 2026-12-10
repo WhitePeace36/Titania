@@ -360,7 +360,8 @@ static void test_wbemdisp(void)
                             }
                             ISWbemMethod *m = NULL;
                             BSTR badm = SysAllocString(L"NoSuchMethod619");
-                            CHECK(ISWbemMethodSet_Item(mset, badm, 0, &m) == (HRESULT)WBEM_E_NOT_FOUND && !m, "wbemdisp: MethodSet::Item missing");
+                            /* On a WMI instance (WBEM_GENUS_INSTANCE), IWbemClassObject::GetMethod returns WBEM_E_ILLEGAL_OPERATION. */
+                            CHECK(ISWbemMethodSet_Item(mset, badm, 0, &m) == (HRESULT)WBEM_E_ILLEGAL_OPERATION && !m, "wbemdisp: MethodSet::Item on instance -> WBEM_E_ILLEGAL_OPERATION");
                             CHECK(ISWbemMethodSet_Item(mset, badm, 1, &m) == (HRESULT)WBEM_E_INVALID_PARAMETER, "wbemdisp: MethodSet::Item bad flags");
                             SysFreeString(badm);
                             ISWbemMethodSet_Release(mset);

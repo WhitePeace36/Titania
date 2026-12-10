@@ -619,7 +619,6 @@
       "qi:ProcessorService::QueryInterface"
     ],
     "src/explorer.cpp": [
-      "qi:DesktopDispatch::QueryInterface",
       "qi:Factory::QueryInterface"
     ],
     "src/hlink.cpp": [

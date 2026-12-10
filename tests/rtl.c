@@ -1489,6 +1489,7 @@ static void *export_target(void *p)
     if (!memcmp(p, stub, 4) || ((BYTE *)p)[0] == 0xB8) return p;   /* syscall stub */
     if (!memcmp(p, "\x4C\x8B\x04\x24", 4)) return p;               /* kernel32!GetProcAddress body */
     if (!memcmp(p, "\xCC\xC3", 2)) return p;                       /* ntdll!DbgBreakPoint / DbgUserBreakPoint */
+    if (!memcmp(p, "\xFC\x48\x8B\x05", 4) && ((BYTE *)p)[34] == 0xFF && ((BYTE *)p)[35] == 0x25) return p; /* ntdll!KiUserExceptionDispatcher */
     if (!memcmp(p, "\x48\x8B\xC9\x48\x8B\xD2\x48\x8B\xC0\x48\x8B\xDB\x48\x8B\xF6\x48\x8B\xFF\x90\x90\x90\x90\x90\x90", 24) &&
         ((BYTE *)p)[24] == 0xFF && ((BYTE *)p)[25] == 0x25) return p;
     /* In-image .data export (ntdll LdrSystemDllInitBlock, _fltused; user32 gSharedInfo, gapfnScSendMessage): a

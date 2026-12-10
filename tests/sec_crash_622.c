@@ -336,7 +336,7 @@ typedef struct {
     void *pad0[5]; /* UnstoredBufferLength, UnicodeEncoding get/put, ByteOrder get/put */
     HRESULT (WINAPI *WriteByte)(IDataWriter_c *, BYTE);
     HRESULT (WINAPI *WriteBytes)(IDataWriter_c *, UINT32, const BYTE *);
-    void *pad1[14]; /* WriteBuffer..MeasureString */
+    void *pad1[16]; /* WriteBuffer..MeasureString (16 slots) */
     HRESULT (WINAPI *StoreAsync)(IDataWriter_c *, IAsyncOpU32_c **);
     HRESULT (WINAPI *FlushAsync)(IDataWriter_c *, void **);
     HRESULT (WINAPI *DetachBuffer)(IDataWriter_c *, IBuf_c **);

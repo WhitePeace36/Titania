@@ -1886,6 +1886,15 @@ struct IOutputStream_wr_ : tt::IInspectable {
     virtual HRESULT WINAPI FlushAsync(tt::IInspectable **op) = 0;
 };
 
+/* Must stay at non-anonymous namespace scope (never function-local) so GCC IPA never devirtualizes GetResults(). */
+struct IAsyncOpProgU32_dw_ : tt::IInspectable {
+    virtual HRESULT WINAPI put_Progress(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI get_Progress(tt::IUnknown **) = 0;
+    virtual HRESULT WINAPI put_Completed(tt::IUnknown *) = 0;
+    virtual HRESULT WINAPI get_Completed(tt::IUnknown **) = 0;
+    virtual HRESULT WINAPI GetResults(uint32_t *) = 0;
+};
+
 static void close_and_release_stream(tt::IInspectable *s)
 {
     if (!s) return;
@@ -2191,13 +2200,6 @@ public:
                     whr = os->WriteAsync(b, &wop);
                     if (whr >= 0 && wop) {
                         static constexpr GUID kIID_IAsyncOpProgU32 = { 0xeccb574a, 0xc684, 0x5572, { 0xa6,0x79,0x6b,0x08,0x42,0xcf,0xb5,0x7f } };
-                        struct IAsyncOpProgU32_dw_ : tt::IInspectable {
-                            virtual HRESULT WINAPI put_Progress(tt::IUnknown *) = 0;
-                            virtual HRESULT WINAPI get_Progress(tt::IUnknown **) = 0;
-                            virtual HRESULT WINAPI put_Completed(tt::IUnknown *) = 0;
-                            virtual HRESULT WINAPI get_Completed(tt::IUnknown **) = 0;
-                            virtual HRESULT WINAPI GetResults(uint32_t *) = 0;
-                        };
                         IAsyncOpProgU32_dw_ *op32 = nullptr;
                         if (wop->QueryInterface(kIID_IAsyncOpProgU32, (void **)&op32) >= 0 && op32) {
                             uint32_t got = 0;
