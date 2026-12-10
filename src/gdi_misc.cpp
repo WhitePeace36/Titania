@@ -1,5 +1,6 @@
 /* gdi_misc.cpp: palette and brush odds and ends, DIB colour tables, bounds, metafiles, printing, system colours, the exports (split from gdi.cpp) */
 #include "gdi_internal.h"
+#include <unordered_map>
 
 /* ---- palette and brush odds and ends */
 typedef struct { BYTE peRed, peGreen, peBlue, peFlags; } PALETTEENTRY_;
@@ -58,6 +59,7 @@ static WINAPI int tt_EnumObjects(HDC h, int type, int (WINAPI *proc)(void *, LPA
     }
     return ret;
 }
+extern "C" bool tt_gdi_rle_decode(const dib_info *d, const void *bits, uint8_t **out_buf);
 /* DIB coordinates: bottom-up DIBs count y from the bottom */
 static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, int sy, int sw, int sh, const void *bits, const BIH *bi, UINT usage, DWORD rop)
 {
@@ -65,12 +67,18 @@ static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, i
     gdi_dc *dc = gdi_get_dc(hd);
     if (dc && dc->mf && bi) { tt_mf_dib(dc, x, y, w, h, sx, sy, sw, sh, bits, bi, usage, rop); return sh == INT_MIN ? INT_MAX : abs(sh); }
     dib_info d;
-    if (!dc || !bits || !dib_parse(bi, usage, dc, false, &d)) return 0;
+    if (!dc || !bits || !dib_parse(bi, usage, dc, true, &d)) return 0;
+    uint8_t *rle_buf = nullptr;
+    if (d.compression == 1 || d.compression == 2) {
+        if (!tt_gdi_rle_decode(&d, bits, &rle_buf)) return 0;
+        bits = rle_buf;
+    }
     gdi_bitmap view; dib_to_view(d, bits, &view);
     src_info si = dib_source(dc, &view);
     double top_y = d.h > 0 ? (double)view.h - sy - sh : sy;
     blit(dc, x, y, w, h, &si, sx, top_y, sw, sh, rop, dc->s.stretch);
     view.top = nullptr;
+    free(rle_buf);
     return sh;
 }
 static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, int sx, int sy, UINT start, UINT lines, const void *bits, const BIH *bi, UINT usage)
@@ -78,20 +86,28 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd);
     dib_info d;
-    if (!dc || !bits || !dib_parse(bi, usage, dc, false, &d)) return 0;
+    if (!dc || !bits || !dib_parse(bi, usage, dc, true, &d)) return 0;
     if (!lines) return 0;
     /* 'bits' holds scan lines start..start+lines-1 (counted from the bottom for bottom-up DIBs) */
     bool bottom_up = d.h > 0;
     if (bottom_up) { if (start >= (UINT)d.h) return 0; lines = std::min<UINT>(lines, (UINT)d.h - start); }
     if (lines > 0x7FFFFFFF) return 0;
-    dib_info part = d; part.h = bottom_up ? (int)lines : -(int)lines;
+    uint8_t *rle_buf = nullptr;
+    bool is_rle = d.compression == 1 || d.compression == 2;
+    if (is_rle) {
+        if (!tt_gdi_rle_decode(&d, bits, &rle_buf)) return 0;
+        bits = rle_buf;
+    }
+    dib_info part = d;
+    if (!is_rle) part.h = bottom_up ? (int)lines : -(int)lines;
     gdi_bitmap view; dib_to_view(part, bits, &view);
     src_info si = dib_source(dc, &view);
     /* the source rectangle inside the partial image */
-    double top_y = bottom_up ? (double)start + lines - sy - (double)h : (double)sy - start;
-    if (w > 0x7FFFFFFF || h > 0x7FFFFFFF) { view.top = nullptr; return (int)lines; }
+    double top_y = is_rle ? (double)d.h - sy - (double)h : (bottom_up ? (double)start + lines - sy - (double)h : (double)sy - start);
+    if (w > 0x7FFFFFFF || h > 0x7FFFFFFF) { view.top = nullptr; free(rle_buf); return (int)lines; }
     blit(dc, x, y, (int)w, (int)h, &si, sx, top_y, w, h, 0xCC0020, 1);
     view.top = nullptr;
+    free(rle_buf);
     return (int)lines;
 }
 static WINAPI COLORREF tt_GetPixel(HDC h, int x, int y)
@@ -190,7 +206,7 @@ WINAPI UINT tt_gdi::tt_SetDIBColorTable(HDC h, UINT start, UINT n, const uint8_t
 static WINAPI UINT tt_SetBoundsRect(HDC h, const RECT *r, UINT flags)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return 0;
+    if (!dc || dc->type == G_METADC) return 0;
     UINT old = dc->track_bounds ? 4 /* DCB_ENABLE */ : 8 /* DCB_DISABLE */;
     if (flags & 1 /* DCB_RESET */) dc->bounds = {};
     if (flags & 2 /* DCB_ACCUMULATE */ && r) dc->bounds = *r;
@@ -201,7 +217,7 @@ static WINAPI UINT tt_SetBoundsRect(HDC h, const RECT *r, UINT flags)
 static WINAPI UINT tt_GetBoundsRect(HDC h, RECT *r, UINT flags)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !r) return 0;
+    if (!dc || !r || dc->type == G_METADC) return 0;
     *r = dc->bounds;
     if (flags & 1) dc->bounds = {};
     return r->right > r->left ? 2 : 1;
@@ -441,7 +457,22 @@ static WINAPI BOOL tt_GetICMProfileA(HDC h, DWORD *n, LPSTR name)
     *n = need;
     return TRUE;
 }
-static WINAPI int tt_SetICMMode(HDC h, int m) { (void)h; return m == 1 ? 1 : 0; }
+static std::unordered_map<HDC, int> gdi_icm_modes;
+extern "C" void tt_gdi_icm_mode_erase(HDC h) { gdi_icm_modes.erase(h); }
+static WINAPI int tt_SetICMMode(HDC h, int m)
+{
+    gdi_guard g;
+    gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return 0;
+    auto it = gdi_icm_modes.find(dc->handle);
+    int cur = (it != gdi_icm_modes.end()) ? it->second : 1 /* ICM_OFF */;
+    if (m == 3 /* ICM_QUERY */) return cur;
+    if (m == 1 /* ICM_OFF */ || m == 2 /* ICM_ON */ || m == 4 /* ICM_DONE_OUTSIDEDC */) {
+        gdi_icm_modes[dc->handle] = m;
+        return cur;
+    }
+    return 0;
+}
 /* Gamma ramps. Wayland gives ordinary clients no gamma control, and Titania never changes the user's
    display gamma globally, so the ramp in effect is always the identity: GetDeviceGammaRamp reports it,
    SetDeviceGammaRamp accepts a ramp that maps every 8-bit level to itself (a game restoring the ramp it

@@ -246,6 +246,23 @@ static WINAPI HANDLE tt_SetColorSpace(HDC hdc, HANDLE hcs)
     return prev;
 }
 
+extern "C" HANDLE tt_gdi_get_colorspace(HDC hdc)
+{
+    tt::ScopedLock l(gdi_ext_lock);
+    auto it = dc_cs_map.find(hdc);
+    return (it != dc_cs_map.end() && it->second) ? it->second : (HANDLE)&stock_srgb_cs;
+}
+
+extern "C" HANDLE tt_gdi_select_colorspace_if_valid(HDC hdc, HANDLE hcs)
+{
+    if (!hcs) return nullptr;
+    tt::ScopedLock l(gdi_ext_lock);
+    if (hcs != (HANDLE)&stock_srgb_cs && !cs_table.count(hcs)) return nullptr;
+    HANDLE prev = dc_cs_map.count(hdc) ? dc_cs_map[hdc] : (HANDLE)&stock_srgb_cs;
+    dc_cs_map[hdc] = hcs;
+    return prev;
+}
+
 static WINAPI BOOL tt_GetLogColorSpaceW(HANDLE hcs, LOGCOLORSPACEW_ *lpBuffer, DWORD nSize)
 {
     if (!hcs || !lpBuffer || nSize < sizeof(LOGCOLORSPACEW_) || !tt_mem_writable(lpBuffer, sizeof(LOGCOLORSPACEW_))) {
@@ -283,8 +300,10 @@ typedef int (WINAPI *ICMENUMPROCA_)(LPSTR, LPARAM);
 
 static WINAPI BOOL tt_SetICMProfileW(HDC hdc, LPWSTR lpFileName)
 {
-    if (!valid_dc(hdc) || !lpFileName || !lpFileName[0]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::u16string name((const char16_t *)lpFileName);
+    size_t len = 0;
+    if (!lpFileName || !tt_safe_cwcsnlen(lpFileName, 0x10000, &len) || len == 0 || len == 0x10000) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!valid_dc(hdc)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    std::u16string name((const char16_t *)lpFileName, len);
     tt::ScopedLock l(gdi_ext_lock);
     dc_icm_profile[hdc] = name;
     return TRUE;
@@ -292,8 +311,11 @@ static WINAPI BOOL tt_SetICMProfileW(HDC hdc, LPWSTR lpFileName)
 
 static WINAPI BOOL tt_SetICMProfileA(HDC hdc, LPSTR lpFileName)
 {
-    if (!valid_dc(hdc) || !lpFileName || !lpFileName[0]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::u16string w = acp_to_u16(lpFileName);
+    size_t len = 0;
+    if (!lpFileName || !tt_safe_cstrnlen(lpFileName, 0x10000, &len) || len == 0 || len == 0x10000) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!valid_dc(hdc)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    std::string s(lpFileName, len);
+    std::u16string w = acp_to_u16(s.c_str());
     return tt_SetICMProfileW(hdc, (LPWSTR)w.c_str());
 }
 

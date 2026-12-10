@@ -261,8 +261,6 @@ static WINAPI int tt_SetGraphicsMode(HDC h, int m)
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || (m != 1 && m != 2)) return 0;
     int o = dc->s.graphics;
-    const gdi_xform &w = dc->s.world;
-    if (m == 1 && o == 2 && (w.m11 != 1 || w.m12 != 0 || w.m21 != 0 || w.m22 != 1 || w.dx != 0 || w.dy != 0)) return 0;   /* reset the transform first */
     dc->s.graphics = m;
     return o;
 }
@@ -287,7 +285,7 @@ static void mapping(const gdi_dcstate &s, double *sx, double *sy, double *ox, do
 void gdi_lp_to_dp(const gdi_dc *dc, double x, double y, double *ox, double *oy)
 {
     const gdi_dcstate &s = dc->s;
-    if (s.graphics == 2) { const gdi_xform &w = s.world; double nx = x * w.m11 + y * w.m21 + w.dx; y = x * w.m12 + y * w.m22 + w.dy; x = nx; }
+    { const gdi_xform &w = s.world; double nx = x * w.m11 + y * w.m21 + w.dx; y = x * w.m12 + y * w.m22 + w.dy; x = nx; }
     double sx, sy, tx, ty; mapping(s, &sx, &sy, &tx, &ty);
     *ox = x * sx + tx; *oy = y * sy + ty;
 }
@@ -296,16 +294,16 @@ void gdi_dp_to_lp(const gdi_dc *dc, double x, double y, double *ox, double *oy)
     const gdi_dcstate &s = dc->s;
     double sx, sy, tx, ty; mapping(s, &sx, &sy, &tx, &ty);
     x = (x - tx) / sx; y = (y - ty) / sy;
-    if (s.graphics == 2) {
+    {
         const gdi_xform &w = s.world;
         double det = w.m11 * w.m22 - w.m12 * w.m21;
         if (det != 0) { double px = x - w.dx, py = y - w.dy; x = (px * w.m22 - py * w.m21) / det; y = (py * w.m11 - px * w.m12) / det; }
     }
     *ox = x; *oy = y;
 }
-bool gdi_axis_aligned(const gdi_dc *dc) { return dc->s.graphics != 2 || (dc->s.world.m12 == 0 && dc->s.world.m21 == 0); }
-double gdi_scale_x(const gdi_dc *dc) { double sx, sy, ox, oy; mapping(dc->s, &sx, &sy, &ox, &oy); return fabs(sx * (dc->s.graphics == 2 ? hypot(dc->s.world.m11, dc->s.world.m12) : 1)); }
-double gdi_scale_y(const gdi_dc *dc) { double sx, sy, ox, oy; mapping(dc->s, &sx, &sy, &ox, &oy); return fabs(sy * (dc->s.graphics == 2 ? hypot(dc->s.world.m21, dc->s.world.m22) : 1)); }
+bool gdi_axis_aligned(const gdi_dc *dc) { return dc->s.world.m12 == 0 && dc->s.world.m21 == 0; }
+double gdi_scale_x(const gdi_dc *dc) { double sx, sy, ox, oy; mapping(dc->s, &sx, &sy, &ox, &oy); return fabs(sx * hypot(dc->s.world.m11, dc->s.world.m12)); }
+double gdi_scale_y(const gdi_dc *dc) { double sx, sy, ox, oy; mapping(dc->s, &sx, &sy, &ox, &oy); return fabs(sy * hypot(dc->s.world.m21, dc->s.world.m22)); }
 long tt_gdi::rnd(double v) { return (long)floor(v + 0.5); }
 RECT gdi_rect_to_dev(const gdi_dc *dc, const RECT *lr)
 {
@@ -466,11 +464,12 @@ static WINAPI BOOL tt_ModifyWorldTransform(HDC h, const XFORM_ *x, DWORD mode)
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || dc->s.graphics != 2) return FALSE;
     gdi_xform t; if (x) t = { x->eM11, x->eM12, x->eM21, x->eM22, x->eDx, x->eDy };
+    auto valid = [](const gdi_xform &m) { double det = m.m11 * m.m22 - m.m12 * m.m21; return std::isfinite(det) && det != 0; };
     switch (mode) {
     case 1: dc->s.world = gdi_xform(); return TRUE;                                   /* MWT_IDENTITY */
-    case 2: if (!x) return FALSE; dc->s.world = mul(t, dc->s.world); return TRUE;      /* MWT_LEFTMULTIPLY */
-    case 3: if (!x) return FALSE; dc->s.world = mul(dc->s.world, t); return TRUE;      /* MWT_RIGHTMULTIPLY */
-    case 4: if (!x) return FALSE; dc->s.world = t; return TRUE;                        /* MWT_SET */
+    case 2: if (!x) return FALSE; { gdi_xform r = mul(t, dc->s.world); if (!valid(r)) return FALSE; dc->s.world = r; return TRUE; }   /* MWT_LEFTMULTIPLY */
+    case 3: if (!x) return FALSE; { gdi_xform r = mul(dc->s.world, t); if (!valid(r)) return FALSE; dc->s.world = r; return TRUE; }   /* MWT_RIGHTMULTIPLY */
+    case 4: if (!x || !valid(t)) return FALSE; dc->s.world = t; return TRUE;          /* MWT_SET */
     }
     return FALSE;
 }
@@ -513,6 +512,7 @@ static int caps(gdi_dc *dc, int idx)
 {
     if (dc && dc->print) return print_caps(dc->print, idx);
     tt_monitor *m = tt_wl_monitor(dc && dc->monitor < tt_wl_monitor_count() ? dc->monitor : 0);
+    if (dc && dc->type == G_METADC) return idx == 2 ? 5 : 0;
     int ew = __atomic_load_n(&m->emu_w, __ATOMIC_RELAXED), eh = __atomic_load_n(&m->emu_h, __ATOMIC_RELAXED);
     int eb = __atomic_load_n(&m->emu_bpp, __ATOMIC_RELAXED);
     int w = ew ? ew : m->logical_w, h = eh ? eh : m->logical_h;
@@ -522,7 +522,7 @@ static int caps(gdi_dc *dc, int idx)
     case 2: return dc && dc->kind == 4 ? 5 : 1;            /* TECHNOLOGY: DT_RASDISPLAY, DT_METAFILE */
     case 4: return 527; case 6: return 296;                /* HORZSIZE/VERTSIZE (mm) */
     case 8: return w; case 10: return h;                   /* HORZRES/VERTRES */
-    case 12: return dc && dc->kind == 0 && dc->surface && dc->surface->bpp == 1 && !dc->surface->dib ? 1 : bpp;   /* BITSPIXEL */
+    case 12: return bpp;                                   /* BITSPIXEL */
     case 14: return 1;                                     /* PLANES */
     case 16: return -1; case 18: return 5; case 20: return 7; case 22: return 1;   /* NUMBRUSHES, NUMPENS, NUMMARKERS, NUMFONTS */
     case 24: return bpp == 8 ? 20 : -1;                    /* NUMCOLORS: the static colours of a palette device */
@@ -531,7 +531,7 @@ static int caps(gdi_dc *dc, int idx)
     case 40: return 36; case 42: return 36; case 44: return 51;   /* ASPECTX/Y/XY */
     case 88: case 90: return 96;                           /* LOGPIXELSX/Y */
     case 104: return bpp == 8 ? 256 : 0; case 106: return 20; case 108: return bpp == 8 ? 18 : 24;   /* SIZEPALETTE, NUMRESERVED, COLORRES */
-    case 116: return (m->refresh_mhz + 500) / 1000;        /* VREFRESH */
+    case 116: return (dc && dc->kind == 4) ? 0 : (m->refresh_mhz + 500) / 1000;   /* VREFRESH */
     case 117: return m->native_h; case 118: return m->native_w;   /* DESKTOPVERTRES/HORZRES */
     case 119: return 1;                                    /* BLTALIGNMENT */
     case 120: return 0x3;                                  /* SHADEBLENDCAPS: SB_CONST_ALPHA | SB_PIXEL_ALPHA */
@@ -683,6 +683,7 @@ static inline uint32_t rop2(int r, uint32_t p, uint32_t d)
     if (t & 8) o |= p & d;
     return o;   /* all 32 bits, alpha too, as Windows' DIB engine */
 }
+extern "C" void tt_gdi_brush_resolve_pal(gdi_dc *dc, gdi_brush *b);
 bool gdi_brush_paint(gdi_dc *dc, gdi_paint *p)
 {
     gdi_brush *b = static_cast<gdi_brush *>(gdi_get(dc->s.brush, G_BRUSH));
@@ -693,6 +694,7 @@ bool gdi_brush_paint(gdi_dc *dc, gdi_paint *p)
     if (b->handle == stock[18]) { p->color = gdi_dc_pixel(dc, dc->s.dc_brush, true); return true; }
     if (b->style == 0) { p->color = gdi_dc_pixel(dc, b->color, true); return true; }
     if (b->style != 2 && (b->pw <= 0 || b->ph <= 0)) return false;
+    if (b->style == 5) tt_gdi_brush_resolve_pal(dc, b);
     p->solid = false; p->brush = b;
     p->fg = gdi_dc_pixel(dc, b->style == 2 ? b->color : dc->s.text, true);
     p->bg = gdi_dc_pixel(dc, dc->s.bk, false);
@@ -764,12 +766,21 @@ static void attach_bitmap(gdi_dc *dc, gdi_bitmap *b)
     dc->s.bitmap = b->handle;
     set_vis(dc);
 }
+extern "C" HANDLE tt_gdi_get_colorspace(HDC hdc);
+extern "C" HANDLE tt_gdi_select_colorspace_if_valid(HDC hdc, HANDLE hcs);
+
 static WINAPI HGDIOBJ tt_SelectObject(HDC h, HGDIOBJ obj)
 {
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    if (!obj) return nullptr;
     gdi_obj *o = gdi_get(obj);
-    if (!dc || !o) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    if (!o) {
+        if (HANDLE prev_cs = tt_gdi_select_colorspace_if_valid(dc->handle, obj)) return prev_cs;
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
     obj = o->handle;
     if (dc->mf) tt_mf_select(dc, obj, o);
     HGDIOBJ *slot = nullptr;
@@ -807,6 +818,7 @@ static WINAPI HGDIOBJ tt_GetCurrentObject(HDC h, UINT type)
     case G_FONT: return dc->s.font;
     case G_PAL: return dc->s.palette;
     case G_BITMAP: return dc->kind == 0 ? dc->s.bitmap : nullptr;
+    case 14: return tt_gdi_get_colorspace(dc->handle); /* OBJ_COLORSPACE */
     }
     return nullptr;
 }

@@ -359,7 +359,7 @@ static WINAPI int tt_OffsetClipRgn(HDC h, int x, int y)
 static WINAPI int tt_GetClipBox(HDC h, RECT *out)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !out) return 0;
+    if (!dc || !out || dc->type == G_METADC) return 0;
     pixman_region32_t c; gdi_clip_region(dc, &c);
     int t = region_type(&c);
     pixman_box32_t *e = pixman_region32_extents(&c);
@@ -375,31 +375,38 @@ static WINAPI int tt_GetClipBox(HDC h, RECT *out)
 }
 static WINAPI int tt_GetClipRgn(HDC h, HGDIOBJ rgn)
 {
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h); gdi_region *r = get_region(rgn);
-    if (!dc || !r) return -1;
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return -1;
     if (!dc->s.clip) return 0;
+    gdi_region *r = get_region(rgn);
+    if (!r) return -1;
     pixman_region32_copy(&r->r, &dc->s.clip->r);
     return 1;
 }
 static WINAPI int tt_GetRandomRgn(HDC h, HGDIOBJ rgn, INT which)
 {
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h); gdi_region *r = get_region(rgn);
-    if (!dc || !r) return -1;
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return -1;
+    gdi_region *r = get_region(rgn);
     switch (which) {
     case 1:   /* CLIPRGN */
         if (!dc->s.clip) return 0;
+        if (!r) return -1;
         pixman_region32_copy(&r->r, &dc->s.clip->r);
         return 1;
     case 2:   /* METARGN */
         if (!dc->s.meta) return 0;
+        if (!r) return -1;
         pixman_region32_copy(&r->r, &dc->s.meta->r);
         return 1;
     case 3:   /* APIRGN: intersection of clip and meta */
         if (!dc->s.clip && !dc->s.meta) return 0;
+        if (!r) return -1;
         if (dc->s.clip && dc->s.meta) pixman_region32_intersect(&r->r, &dc->s.clip->r, &dc->s.meta->r);
         else pixman_region32_copy(&r->r, dc->s.clip ? &dc->s.clip->r : &dc->s.meta->r);
         return 1;
     case 4:   /* SYSRGN: the visible area in screen coordinates */
+        if (!r) return -1;
         pixman_region32_fini(&r->r);
         pixman_region32_init_rect(&r->r, dc->vis.left, dc->vis.top, (unsigned)(dc->vis.right - dc->vis.left), (unsigned)(dc->vis.bottom - dc->vis.top));
         return 1;

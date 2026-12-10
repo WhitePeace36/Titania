@@ -1238,14 +1238,43 @@ typedef struct {
     POINT otmptSubscriptSize, otmptSubscriptOffset, otmptSuperscriptSize, otmptSuperscriptOffset; UINT otmsStrikeoutSize; int otmsStrikeoutPosition;
     int otmsUnderscoreSize, otmsUnderscorePosition; char *otmpFamilyName, *otmpFaceName, *otmpStyleName, *otmpFullName;
 } OTM_;
+static bool sfnt_name_u16(FT_Face face, FT_UShort name_id, std::u16string *out)
+{
+    if (!face) return false;
+    FT_UInt cnt = FT_Get_Sfnt_Name_Count(face);
+    std::u16string fallback;
+    for (FT_UInt i = 0; i < cnt; i++) {
+        FT_SfntName sn;
+        if (FT_Get_Sfnt_Name(face, i, &sn) != 0 || sn.name_id != name_id || !sn.string || !sn.string_len) continue;
+        if (sn.platform_id == 3 /* Microsoft */ && (sn.encoding_id == 1 || sn.encoding_id == 10)) {
+            std::u16string s;
+            s.reserve(sn.string_len / 2);
+            for (FT_UInt k = 0; k + 1 < sn.string_len; k += 2)
+                s.push_back((char16_t)(((unsigned)sn.string[k] << 8) | sn.string[k + 1]));
+            if (sn.language_id == 0x0409) { *out = std::move(s); return true; }
+            if (fallback.empty()) fallback = std::move(s);
+        }
+    }
+    if (!fallback.empty()) { *out = std::move(fallback); return true; }
+    return false;
+}
 static WINAPI UINT tt_GetOutlineTextMetricsW(HDC h, UINT n, OTM_ *out)
 {
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f)) return 0;
     gdi_face_impl &m = f->main;
     tt::U16 fam(m.family.c_str()), sty(m.style.c_str());
-    std::u16string family = (const char16_t *)fam.c_str(), style = (const char16_t *)sty.c_str(), full = family + u" " + style;
-    UINT need = (UINT)(sizeof(OTM_) + (family.size() + 1 + family.size() + 1 + style.size() + 1 + full.size() + 1) * 2);
+    std::u16string family = (const char16_t *)fam.c_str(), style = (const char16_t *)sty.c_str();
+    std::u16string face_name = family, unique_id = family + u" " + style;
+    sfnt_name_u16(m.face, 1 /* TT_NAME_ID_FONT_FAMILY */, &family);
+    sfnt_name_u16(m.face, 2 /* TT_NAME_ID_FONT_SUBFAMILY */, &style);
+    if (!sfnt_name_u16(m.face, 4 /* TT_NAME_ID_FULL_NAME */, &face_name)) face_name = family;
+    sfnt_name_u16(m.face, 3 /* TT_NAME_ID_UNIQUE_ID */, &unique_id);
+    if (font->lf.lfFaceName[0] == u'@') {
+        family.insert(family.begin(), u'@');
+        face_name.insert(face_name.begin(), u'@');
+    }
+    UINT need = (UINT)(sizeof(OTM_) + (family.size() + 1 + face_name.size() + 1 + style.size() + 1 + unique_id.size() + 1) * 2);
     if (!out) return need;
     if (n < sizeof(OTM_)) return 0;
     OTM_ o = {};
@@ -1275,7 +1304,7 @@ static WINAPI UINT tt_GetOutlineTextMetricsW(HDC h, UINT n, OTM_ *out)
     size_t off = sizeof(OTM_);
     std::vector<uint8_t> tail;
     auto put = [&](const std::u16string &str) { size_t at = off + tail.size(); const uint8_t *p = (const uint8_t *)str.c_str(); tail.insert(tail.end(), p, p + (str.size() + 1) * 2); return (char *)(uintptr_t)at; };
-    o.otmpFamilyName = put(family); o.otmpFaceName = put(family); o.otmpStyleName = put(style); o.otmpFullName = put(full);
+    o.otmpFamilyName = put(family); o.otmpFaceName = put(face_name); o.otmpStyleName = put(style); o.otmpFullName = put(unique_id);
     memcpy(out, &o, std::min<size_t>(n, sizeof o));
     if (n > sizeof o) memcpy((uint8_t *)out + sizeof o, tail.data(), std::min<size_t>(n - sizeof o, tail.size()));
     return need;

@@ -194,6 +194,37 @@ void stroke(gdi_dc *dc, painter &pt, const figures &figs)
     pen_info pi = pen_of(dc);
     gdi_paint pen;
     if (pi.null || !gdi_pen_paint(dc, &pen)) return;
+    if (dc->track_bounds) {
+        gdi_pen *gp_obj = static_cast<gdi_pen *>(gdi_get(dc->s.pen, G_PEN));
+        if (gp_obj && gp_obj->ext && (gp_obj->style & 0x10000 /* PS_GEOMETRIC */)) {
+            bool any = false;
+            int64_t min_x = INT64_MAX, min_y = INT64_MAX, max_x = INT64_MIN, max_y = INT64_MIN;
+            for (const figure &f : figs) {
+                for (size_t i = 0; i < f.x.size(); i++) {
+                    int64_t vx = llrnd(f.x[i]), vy = llrnd(f.y[i]);
+                    min_x = std::min(min_x, vx); min_y = std::min(min_y, vy);
+                    max_x = std::max(max_x, vx); max_y = std::max(max_y, vy);
+                    any = true;
+                }
+            }
+            if (any) {
+                int64_t w = llrnd((double)gp_obj->width * std::max(gdi_scale_x(dc), 0.0));
+                if (w < 1) w = 1;
+                if (w > (1 << 24)) w = (1 << 24);
+                int64_t inflate = w + 2;
+                if (pi.join == 2 /* PS_JOIN_MITER */) {
+                    inflate *= 5;
+                    inflate = (pi.endcap == 1 /* PS_ENDCAP_SQUARE */) ? (inflate * 3 + 1) / 2 : inflate;
+                } else {
+                    inflate = (pi.endcap == 1 /* PS_ENDCAP_SQUARE */) ? (inflate - inflate / 4) : (inflate + 1) / 2;
+                }
+                auto clamp_i = [](int64_t v) { return (int)std::clamp<int64_t>(v, INT_MIN / 2, INT_MAX / 2); };
+                int64_t ox = dc->origin.x, oy = dc->origin.y;
+                pt.touch(clamp_i(ox + min_x - inflate), clamp_i(oy + min_y - inflate),
+                         clamp_i(ox + max_x + 1 + inflate), clamp_i(oy + max_y + 1 + inflate));
+            }
+        }
+    }
     if (!pi.cosmetic) { wide_stroke(pt, pen, pi, figs); return; }
     gdi_paint gap; gap.color = gdi_dc_pixel(dc, dc->s.bk, false); gap.rop2 = dc->s.rop2;
     const gdi_paint *gp = dc->s.bkmode == 2 && !pi.dashes.empty() ? &gap : nullptr;
