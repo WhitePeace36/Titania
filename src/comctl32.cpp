@@ -68,7 +68,7 @@ bool tt_comctl32_register(const WCHAR *name)
 {
     for (const char *n : class_names) {
         size_t i = 0;
-        while (n[i] && towlower((wint_t)n[i]) == towlower(name[i])) i++;
+        while (n[i] && tt_downcase16_hot((WCHAR)(unsigned char)n[i]) == tt_downcase16_hot(name[i])) i++;
         if (!n[i] && !name[i]) { pthread_once(&classes_once, register_classes); return true; }
     }
     return false;

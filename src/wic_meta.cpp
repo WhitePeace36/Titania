@@ -271,7 +271,7 @@ bool wic_short_name_to_guid(const WCHAR *name, size_t len, GUID *out)
         size_t n = strlen(s.name);
         if (n != len) continue;
         size_t i = 0;
-        for (; i < n; i++) if (towlower(name[i]) != (wint_t)tolower((unsigned char)s.name[i])) break;
+        for (; i < n; i++) if (tt_downcase16_hot(name[i]) != tt_downcase16_hot((WCHAR)(unsigned char)s.name[i])) break;
         if (i == n) { *out = *s.g; return true; }
     }
     return false;
@@ -686,7 +686,7 @@ static HRESULT parse_elem(const char16_t *&p, QElem &e)
         std::u16string val(eq + 1, end);
         p = end + 1;
         e.is_id = true;
-        std::string t; for (char16_t c : type) t += (char)towlower(c);
+        std::string t; for (char16_t c : type) t += (char)tt_downcase16_hot((WCHAR)c);
         std::string v; for (char16_t c : val) v += (char)c;
         auto n = [&]() { return strtoll(v.c_str(), nullptr, 0); };
         if (t == "ushort") e.id = wic_pv_ui(VT_UI2, (uint16_t)n());

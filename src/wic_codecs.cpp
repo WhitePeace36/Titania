@@ -1882,7 +1882,7 @@ public:
         while (*m) {
             const char *e = strchr(m, ','); size_t l = e ? (size_t)(e - m) : strlen(m);
             size_t k = 0;
-            while (k < l && mime[k] && towlower(mime[k]) == (wint_t)tolower((unsigned char)m[k])) k++;
+            while (k < l && mime[k] && tt_downcase16_hot(mime[k]) == tt_downcase16_hot((WCHAR)(unsigned char)m[k])) k++;
             if (k == l && !mime[k]) { *r = TRUE; break; }
             m += l; if (*m == ',') m++;
         }
