@@ -1119,16 +1119,16 @@ HRESULT AviFileImpl::open_file(const WCHAR *path, UINT mode)
         reset_state_locked();
         return AVIERR_BADFORMAT_;
     }
-    if ((uint64_t)riff_size > file_size_ - 8ULL) {
-        reset_state_locked();
-        return AVIERR_BADFORMAT_;
-    }
 
     HRESULT hr = AVIERR_BADFORMAT_;
     if (form_fcc == FCC_AVI) {
         is_wav_ = false;
         hr = parse_avi_locked();
     } else if (form_fcc == FCC_WAVE) {
+        if ((uint64_t)riff_size > file_size_ - 8ULL) {
+            reset_state_locked();
+            return AVIERR_BADFORMAT_;
+        }
         is_wav_ = true;
         hr = parse_wav_locked();
     } else {
@@ -1430,7 +1430,7 @@ HRESULT AviFileImpl::parse_avi_locked()
     if (!pread_exact(fd_, 0, hdr, 12)) return AVIERR_FILEREAD_;
     DWORD riff_size = rd_le32(hdr + 4);
     uint64_t riff_end = 8ULL + (uint64_t)riff_size;
-    if (riff_end > file_size_) return AVIERR_BADFORMAT_;
+    if (riff_end > file_size_) riff_end = file_size_;   /* Windows opens AVI files with oversized RIFF/movi lengths */
 
     bool have_hdrl = false;
     bool have_movi = false;
@@ -1445,15 +1445,16 @@ HRESULT AviFileImpl::parse_avi_locked()
         DWORD fcc = rd_le32(ch);
         DWORD sz  = rd_le32(ch + 4);
         uint64_t payload = pos + 8;
-        if ((uint64_t)sz > riff_end - payload) return AVIERR_BADFORMAT_;
+        uint64_t avail = riff_end - payload;
 
         if (fcc == FCC_LIST) {
             if (sz < 4) return AVIERR_BADFORMAT_;
+            if (avail < 4) break;
             uint8_t lt[4];
             if (!pread_exact(fd_, payload, lt, 4)) return AVIERR_FILEREAD_;
             DWORD list_type = rd_le32(lt);
             if (list_type == FCC_HDRL) {
-                if (have_hdrl) return AVIERR_BADFORMAT_;
+                if (have_hdrl || (uint64_t)sz > avail) return AVIERR_BADFORMAT_;
                 HRESULT hr = parse_hdrl_locked(payload + 4, payload + sz);
                 if (hr != AVIERR_OK_) return hr;
                 have_hdrl = true;
@@ -1462,24 +1463,30 @@ HRESULT AviFileImpl::parse_avi_locked()
                     have_movi = true;
                     movi_fourcc_off = payload;
                     movi_data_start = payload + 4;
-                    movi_end = payload + sz;
+                    movi_end = payload + std::min<uint64_t>((uint64_t)sz, avail);
                 }
+            } else if ((uint64_t)sz > avail) {
+                break;
             }
         } else if (fcc == FCC_IDX1) {
+            if ((uint64_t)sz > avail) break;
             if (!have_idx1) {
                 have_idx1 = true;
                 idx1_start = payload;
                 idx1_end = payload + sz;
             }
-        } else if (fcc != FCC_JUNK) {
-            if (file_extra_.size() < MAX_EXTRA_CHUNKS && sz <= MAX_EXTRA_SIZE &&
-                extra_mem_used_ + sz <= MAX_EXTRA_SIZE) {
-                ExtraChunk ec;
-                ec.fcc = fcc;
-                ec.data.resize(sz);
-                if (sz == 0 || pread_exact(fd_, payload, ec.data.data(), sz)) {
-                    extra_mem_used_ += sz;
-                    file_extra_.push_back(std::move(ec));
+        } else {
+            if ((uint64_t)sz > avail) break;
+            if (fcc != FCC_JUNK) {
+                if (file_extra_.size() < MAX_EXTRA_CHUNKS && sz <= MAX_EXTRA_SIZE &&
+                    extra_mem_used_ + sz <= MAX_EXTRA_SIZE) {
+                    ExtraChunk ec;
+                    ec.fcc = fcc;
+                    ec.data.resize(sz);
+                    if (sz == 0 || pread_exact(fd_, payload, ec.data.data(), sz)) {
+                        extra_mem_used_ += sz;
+                        file_extra_.push_back(std::move(ec));
+                    }
                 }
             }
         }
@@ -4682,27 +4689,34 @@ static HRESULT WINAPI tt_AVIFileOpenA(IAVIFile_ **ppfile, const char *szFile, UI
     return hr;
 }
 
+static inline bool avi_vtable_ok(const void *obj)
+{
+    void *vptr = nullptr, *fn = nullptr;
+    uint8_t b = 0;
+    return obj && tt_peek_ptr(obj, &vptr) && vptr && tt_peek_ptr(vptr, &fn) && fn && tt_peek_u8(fn, &b);
+}
+
 static ULONG WINAPI tt_AVIFileAddRef(IAVIFile_ *pfile)
 {
-    if (!pfile) return 0;
+    if (!avi_vtable_ok(pfile)) return 0;
     return pfile->AddRef();
 }
 
 static ULONG WINAPI tt_AVIFileRelease(IAVIFile_ *pfile)
 {
-    if (!pfile) return 0;
+    if (!avi_vtable_ok(pfile)) return 0;
     return pfile->Release();
 }
 
 static HRESULT WINAPI tt_AVIFileInfoW(IAVIFile_ *pfile, AVIFILEINFOW_ *pfi, LONG lSize)
 {
-    if (!pfile) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(pfile)) return AVIERR_BADHANDLE_;
     return pfile->Info(pfi, lSize);
 }
 
 static HRESULT WINAPI tt_AVIFileInfoA(IAVIFile_ *pfile, AVIFILEINFOA_ *pfi, LONG lSize)
 {
-    if (!pfile) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(pfile)) return AVIERR_BADHANDLE_;
     if (!pfi) return AVIERR_BADPARAM_;
     if (lSize < 0) return AVIERR_BADSIZE_;
     AVIFILEINFOW_ w{};
@@ -4717,19 +4731,22 @@ static HRESULT WINAPI tt_AVIFileInfoA(IAVIFile_ *pfile, AVIFILEINFOA_ *pfi, LONG
 
 static HRESULT WINAPI tt_AVIFileGetStream(IAVIFile_ *pfile, IAVIStream_ **ppavi, DWORD fccType, LONG lParam)
 {
-    if (!pfile) return AVIERR_BADHANDLE_;
+    if (ppavi) *ppavi = nullptr;
+    if (!avi_vtable_ok(pfile)) return AVIERR_BADHANDLE_;
     return pfile->GetStream(ppavi, fccType, lParam);
 }
 
 static HRESULT WINAPI tt_AVIFileCreateStreamW(IAVIFile_ *pfile, IAVIStream_ **ppavi, AVISTREAMINFOW_ *psi)
 {
-    if (!pfile) return AVIERR_BADHANDLE_;
+    if (ppavi) *ppavi = nullptr;
+    if (!avi_vtable_ok(pfile)) return AVIERR_BADHANDLE_;
     return pfile->CreateStream(ppavi, psi);
 }
 
 static HRESULT WINAPI tt_AVIFileCreateStreamA(IAVIFile_ *pfile, IAVIStream_ **ppavi, AVISTREAMINFOA_ *psi)
 {
-    if (!pfile) return AVIERR_BADHANDLE_;
+    if (ppavi) *ppavi = nullptr;
+    if (!avi_vtable_ok(pfile)) return AVIERR_BADHANDLE_;
     if (!psi) return AVIERR_BADPARAM_;
     AVISTREAMINFOW_ w{};
     stream_info_a_to_w(*psi, w);
@@ -4738,19 +4755,19 @@ static HRESULT WINAPI tt_AVIFileCreateStreamA(IAVIFile_ *pfile, IAVIStream_ **pp
 
 static HRESULT WINAPI tt_AVIFileWriteData(IAVIFile_ *pfile, DWORD ckid, void *lpData, LONG cbData)
 {
-    if (!pfile) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(pfile)) return AVIERR_BADHANDLE_;
     return pfile->WriteData(ckid, lpData, cbData);
 }
 
 static HRESULT WINAPI tt_AVIFileReadData(IAVIFile_ *pfile, DWORD ckid, void *lpData, LONG *lpcbData)
 {
-    if (!pfile) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(pfile)) return AVIERR_BADHANDLE_;
     return pfile->ReadData(ckid, lpData, lpcbData);
 }
 
 static HRESULT WINAPI tt_AVIFileEndRecord(IAVIFile_ *pfile)
 {
-    if (!pfile) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(pfile)) return AVIERR_BADHANDLE_;
     return pfile->EndRecord();
 }
 
@@ -4938,25 +4955,25 @@ static HRESULT WINAPI tt_AVIMakeStreamFromClipboard(UINT cfFormat, HANDLE hGloba
 
 static ULONG WINAPI tt_AVIStreamAddRef(IAVIStream_ *pavi)
 {
-    if (!pavi) return 0;
+    if (!avi_vtable_ok(pavi)) return 0;
     return pavi->AddRef();
 }
 
 static ULONG WINAPI tt_AVIStreamRelease(IAVIStream_ *pavi)
 {
-    if (!pavi) return 0;
+    if (!avi_vtable_ok(pavi)) return 0;
     return pavi->Release();
 }
 
 static HRESULT WINAPI tt_AVIStreamInfoW(IAVIStream_ *pavi, AVISTREAMINFOW_ *psi, LONG lSize)
 {
-    if (!pavi) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
     return pavi->Info(psi, lSize);
 }
 
 static HRESULT WINAPI tt_AVIStreamInfoA(IAVIStream_ *pavi, AVISTREAMINFOA_ *psi, LONG lSize)
 {
-    if (!pavi) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
     if (!psi) return AVIERR_BADPARAM_;
     if (lSize < 0) return AVIERR_BADSIZE_;
     AVISTREAMINFOW_ w{};
@@ -4971,7 +4988,7 @@ static HRESULT WINAPI tt_AVIStreamInfoA(IAVIStream_ *pavi, AVISTREAMINFOA_ *psi,
 
 static LONG WINAPI tt_AVIStreamStart(IAVIStream_ *pavi)
 {
-    if (!pavi) return -1;
+    if (!avi_vtable_ok(pavi)) return -1;
     AVISTREAMINFOW_ si{};
     if (pavi->Info(&si, sizeof si) != AVIERR_OK_) return -1;
     return (LONG)si.dwStart;
@@ -4979,7 +4996,7 @@ static LONG WINAPI tt_AVIStreamStart(IAVIStream_ *pavi)
 
 static LONG WINAPI tt_AVIStreamLength(IAVIStream_ *pavi)
 {
-    if (!pavi) return -1;
+    if (!avi_vtable_ok(pavi)) return -1;
     AVISTREAMINFOW_ si{};
     if (pavi->Info(&si, sizeof si) != AVIERR_OK_) return -1;
     return (LONG)si.dwLength;
@@ -4987,7 +5004,7 @@ static LONG WINAPI tt_AVIStreamLength(IAVIStream_ *pavi)
 
 static LONG WINAPI tt_AVIStreamSampleToTime(IAVIStream_ *pavi, LONG lSample)
 {
-    if (!pavi) return -1;
+    if (!avi_vtable_ok(pavi)) return -1;
     AVISTREAMINFOW_ si{};
     if (pavi->Info(&si, sizeof si) != AVIERR_OK_ || si.dwRate == 0) return -1;
     if (si.dwScale == 0 || lSample == 0) return 0;
@@ -5005,7 +5022,7 @@ static LONG WINAPI tt_AVIStreamSampleToTime(IAVIStream_ *pavi, LONG lSample)
 
 static LONG WINAPI tt_AVIStreamTimeToSample(IAVIStream_ *pavi, LONG lTime)
 {
-    if (!pavi || lTime < 0) return -1;
+    if (!avi_vtable_ok(pavi) || lTime < 0) return -1;
     AVISTREAMINFOW_ si{};
     if (pavi->Info(&si, sizeof si) != AVIERR_OK_ || si.dwScale == 0) return -1;
     if (lTime == 0 || si.dwRate == 0) return 0;
@@ -5018,7 +5035,7 @@ static LONG WINAPI tt_AVIStreamTimeToSample(IAVIStream_ *pavi, LONG lTime)
 
 static HRESULT WINAPI tt_AVIStreamBeginStreaming(IAVIStream_ *pavi, LONG lStart, LONG lEnd, LONG lRate)
 {
-    if (!pavi) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
     IAVIStreaming_ *s = nullptr;
     if (pavi->QueryInterface(IID_IAVIStreaming_, (void **)&s) != S_OK || !s) return AVIERR_OK_;
     HRESULT hr = s->Begin(lStart, lEnd, lRate);
@@ -5028,7 +5045,7 @@ static HRESULT WINAPI tt_AVIStreamBeginStreaming(IAVIStream_ *pavi, LONG lStart,
 
 static HRESULT WINAPI tt_AVIStreamEndStreaming(IAVIStream_ *pavi)
 {
-    if (!pavi) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
     IAVIStreaming_ *s = nullptr;
     if (pavi->QueryInterface(IID_IAVIStreaming_, (void **)&s) != S_OK || !s) return AVIERR_OK_;
     HRESULT hr = s->End();
@@ -5038,43 +5055,43 @@ static HRESULT WINAPI tt_AVIStreamEndStreaming(IAVIStream_ *pavi)
 
 static HRESULT WINAPI tt_AVIStreamRead(IAVIStream_ *pavi, LONG lStart, LONG lSamples, void *lpBuffer, LONG cbBuffer, LONG *plBytes, LONG *plSamples)
 {
-    if (!pavi) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
     return pavi->Read(lStart, lSamples, lpBuffer, cbBuffer, plBytes, plSamples);
 }
 
 static HRESULT WINAPI tt_AVIStreamWrite(IAVIStream_ *pavi, LONG lStart, LONG lSamples, void *lpBuffer, LONG cbBuffer, DWORD dwFlags, LONG *plSampWritten, LONG *plBytesWritten)
 {
-    if (!pavi) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
     return pavi->Write(lStart, lSamples, lpBuffer, cbBuffer, dwFlags, plSampWritten, plBytesWritten);
 }
 
 static HRESULT WINAPI tt_AVIStreamReadFormat(IAVIStream_ *pavi, LONG lPos, void *lpFormat, LONG *lpcbFormat)
 {
-    if (!pavi) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
     return pavi->ReadFormat(lPos, lpFormat, lpcbFormat);
 }
 
 static HRESULT WINAPI tt_AVIStreamSetFormat(IAVIStream_ *pavi, LONG lPos, void *lpFormat, LONG cbFormat)
 {
-    if (!pavi) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
     return pavi->SetFormat(lPos, lpFormat, cbFormat);
 }
 
 static HRESULT WINAPI tt_AVIStreamReadData(IAVIStream_ *pavi, DWORD fcc, void *lp, LONG *lpcb)
 {
-    if (!pavi) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
     return pavi->ReadData(fcc, lp, lpcb);
 }
 
 static HRESULT WINAPI tt_AVIStreamWriteData(IAVIStream_ *pavi, DWORD fcc, void *lp, LONG cb)
 {
-    if (!pavi) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
     return pavi->WriteData(fcc, lp, cb);
 }
 
 static LONG WINAPI tt_AVIStreamFindSample(IAVIStream_ *pavi, LONG lPos, LONG lFlags)
 {
-    if (!pavi) return -1;
+    if (!avi_vtable_ok(pavi)) return -1;
     return pavi->FindSample(lPos, lFlags);
 }
 
