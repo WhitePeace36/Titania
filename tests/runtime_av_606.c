@@ -358,7 +358,7 @@ typedef struct {
     HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
     ULONG (WINAPI *AddRef)(void *);
     ULONG (WINAPI *Release)(void *);
-    void *m[11]; /* IMFAttributes GetItem..SetUINT64 */
+    void *m[21]; /* IMFAttributes GetItem..SetDouble */
     HRESULT (WINAPI *SetGUID)(void *, REFGUID, REFGUID);
 } MFMediaTypeVtbl_;
 typedef struct { const MFMediaTypeVtbl_ *lpVtbl; } MFMediaType_;
