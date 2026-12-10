@@ -939,7 +939,7 @@ static void test_shell_notify_propstore_appbar(void)
     CHECK(shcn_count == 2);
     CHECK(SHChangeNotifyDeregister(id2));
 
-    /* H2 regression: real TTP1 folder PIDL matching (flat vs recursive, case-insensitive, deleted SHCNF_PATHW) */
+    /* H2 regression: real folder PIDL matching (flat vs recursive, case-insensitive, deleted SHCNF_PATHW) */
     {
         WCHAR tmp[MAX_PATH], wdir[MAX_PATH], wsub[MAX_PATH], odir[MAX_PATH];
         WCHAR fchild[MAX_PATH], fdeep[MAX_PATH], fgone[MAX_PATH], fcase[MAX_PATH];

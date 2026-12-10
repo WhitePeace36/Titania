@@ -892,6 +892,10 @@ class CIDLDataObject final : public tt::Com<CIDLDataObject, IDataObject_s32> {
     std::vector<uint8_t> folder_pidl_;
     std::vector<std::vector<uint8_t>> item_pidls_;
     WORD cf_ida_;
+    /* what SetData gave: whole HGLOBALs by format */
+    struct Extra { WORD cf; std::vector<uint8_t> data; };
+    std::vector<Extra> extra_;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
 public:
     CIDLDataObject(std::vector<uint8_t> folder, std::vector<std::vector<uint8_t>> items)
         : folder_pidl_(std::move(folder)), item_pidls_(std::move(items)), cf_ida_(cf_shell_idlist()) {}
@@ -903,6 +907,10 @@ public:
         if (!fmt || !med || !tt_mem_readable(fmt, sizeof(*fmt)) || !tt_mem_writable(med, sizeof(*med)))
             return E_INVALIDARG;
         memset(med, 0, sizeof(*med));
+        if (fmt->tymed & 1 /* TYMED_HGLOBAL */) {
+            tt::ScopedLock g(lock_);
+            for (const Extra &e : extra_) if (e.cf == fmt->cfFormat) return to_medium(e.data, med);
+        }
         if (fmt->cfFormat != cf_ida_ || !(fmt->tymed & 1 /* TYMED_HGLOBAL */))
             return (HRESULT)0x80040064 /* DV_E_FORMATETC */;
         size_t hdr_bytes = 0, total = 0;
@@ -919,29 +927,15 @@ public:
             offsets.push_back((UINT)off_cur);
             if (!tt::checked_add(off_cur, it.size(), &off_cur) || off_cur > UINT32_MAX) return E_OUTOFMEMORY;
         }
-        auto galloc  = TT_BUILTIN_FN("kernel32", GlobalAlloc, HANDLE, UINT, SIZE_T);
-        auto glock   = TT_BUILTIN_FN("kernel32", GlobalLock, void *, HANDLE);
-        auto gunlock = TT_BUILTIN_FN("kernel32", GlobalUnlock, BOOL, HANDLE);
-        auto gfree   = TT_BUILTIN_FN("kernel32", GlobalFree, HANDLE, HANDLE);
-        if (!galloc || !glock || !gunlock) return E_FAIL;
-        HANDLE hg = galloc(0x0042 /* GHND */, off_cur);
-        if (!hg) return E_OUTOFMEMORY;
-        uint8_t *dst = (uint8_t *)glock(hg);
-        if (!dst) {
-            if (gfree) gfree(hg);
-            return E_OUTOFMEMORY;
-        }
+        std::vector<uint8_t> out(off_cur);
+        uint8_t *dst = out.data();
         UINT cidl = (UINT)item_pidls_.size();
         memcpy(dst, &cidl, sizeof(UINT));
         memcpy(dst + sizeof(UINT), offsets.data(), offsets.size() * sizeof(UINT));
         memcpy(dst + offsets[0], folder_pidl_.data(), folder_pidl_.size());
         for (size_t i = 0; i < item_pidls_.size(); i++)
             memcpy(dst + offsets[i + 1], item_pidls_[i].data(), item_pidls_[i].size());
-        gunlock(hg);
-        med->tymed = 1 /* TYMED_HGLOBAL */;
-        med->hGlobal = hg;
-        med->pUnkForRelease = nullptr;
-        return S_OK;
+        return to_medium(out, med);
     }
 
     HRESULT WINAPI GetDataHere(FORMATETC_s32 *, STGMEDIUM_s32 *) override { return E_NOTIMPL; }
@@ -949,6 +943,8 @@ public:
     {
         if (!fmt || !tt_mem_readable(fmt, sizeof(*fmt))) return E_INVALIDARG;
         if (fmt->cfFormat == cf_ida_ && (fmt->tymed & 1)) return S_OK;
+        tt::ScopedLock g(lock_);
+        for (const Extra &e : extra_) if (e.cf == fmt->cfFormat && (fmt->tymed & 1)) return S_OK;
         return (HRESULT)0x80040064 /* DV_E_FORMATETC */;
     }
     HRESULT WINAPI GetCanonicalFormatEtc(FORMATETC_s32 *, FORMATETC_s32 *out) override
@@ -956,19 +952,65 @@ public:
         if (out && tt_mem_writable(out, sizeof(*out))) out->ptd = nullptr;
         return (HRESULT)0x00040130 /* DATA_S_SAMEFORMATETC */;
     }
-    HRESULT WINAPI SetData(FORMATETC_s32 *, STGMEDIUM_s32 *, BOOL) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetData(FORMATETC_s32 *fmt, STGMEDIUM_s32 *med, BOOL release) override
+    {
+        if (!fmt || !med || !tt_mem_readable(fmt, sizeof(*fmt)) || !tt_mem_readable(med, sizeof(*med))) return E_INVALIDARG;
+        if (!release || med->tymed != 1 /* TYMED_HGLOBAL */ || !(fmt->tymed & 1)) return E_NOTIMPL;
+        auto glock   = TT_BUILTIN_FN("kernel32", GlobalLock, void *, HANDLE);
+        auto gunlock = TT_BUILTIN_FN("kernel32", GlobalUnlock, BOOL, HANDLE);
+        auto gsize   = TT_BUILTIN_FN("kernel32", GlobalSize, SIZE_T, HANDLE);
+        auto relmed  = TT_BUILTIN_FN("ole32", ReleaseStgMedium, void, STGMEDIUM_s32 *);
+        const uint8_t *src = glock && gunlock && gsize && med->hGlobal ? (const uint8_t *)glock(med->hGlobal) : nullptr;
+        if (!src) return E_INVALIDARG;
+        std::vector<uint8_t> data(src, src + gsize(med->hGlobal));
+        gunlock(med->hGlobal);
+        {
+            tt::ScopedLock g(lock_);
+            Extra *slot = nullptr;
+            for (Extra &e : extra_) if (e.cf == fmt->cfFormat) slot = &e;
+            if (slot) slot->data = std::move(data);
+            else extra_.push_back({ fmt->cfFormat, std::move(data) });
+        }
+        if (relmed) relmed(med);   /* it is ours now */
+        return S_OK;
+    }
     HRESULT WINAPI EnumFormatEtc(DWORD dwDirection, IEnumFORMATETC_s32 **ppenum) override
     {
         if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_POINTER;
         *ppenum = nullptr;
         if (dwDirection != 1 /* DATADIR_GET */) return E_NOTIMPL;
         FORMATETC_s32 f = { cf_ida_, nullptr, 1 /* DVASPECT_CONTENT */, -1, 1 /* TYMED_HGLOBAL */ };
-        *ppenum = new StdEnumFormatEtc({ f });
+        std::vector<FORMATETC_s32> all{ f };
+        tt::ScopedLock g(lock_);
+        for (const Extra &e : extra_) { f.cfFormat = e.cf; all.push_back(f); }
+        *ppenum = new StdEnumFormatEtc(std::move(all));
         return S_OK;
     }
     HRESULT WINAPI DAdvise(FORMATETC_s32 *, DWORD, void *, DWORD *) override { return (HRESULT)0x80040003 /* OLE_E_ADVISENOTSUPPORTED */; }
     HRESULT WINAPI DUnadvise(DWORD) override { return (HRESULT)0x80040003; }
     HRESULT WINAPI EnumDAdvise(void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return (HRESULT)0x80040003; }
+
+private:
+    static HRESULT to_medium(const std::vector<uint8_t> &data, STGMEDIUM_s32 *med)
+    {
+        auto galloc  = TT_BUILTIN_FN("kernel32", GlobalAlloc, HANDLE, UINT, SIZE_T);
+        auto glock   = TT_BUILTIN_FN("kernel32", GlobalLock, void *, HANDLE);
+        auto gunlock = TT_BUILTIN_FN("kernel32", GlobalUnlock, BOOL, HANDLE);
+        auto gfree   = TT_BUILTIN_FN("kernel32", GlobalFree, HANDLE, HANDLE);
+        if (!galloc || !glock || !gunlock || !gfree) return E_FAIL;
+        HANDLE hg = galloc(0x0042 /* GHND */, data.size());
+        void *dst = hg ? glock(hg) : nullptr;
+        if (!dst) {
+            if (hg) gfree(hg);
+            return E_OUTOFMEMORY;
+        }
+        memcpy(dst, data.data(), data.size());
+        gunlock(hg);
+        med->tymed = 1 /* TYMED_HGLOBAL */;
+        med->hGlobal = hg;
+        med->pUnkForRelease = nullptr;
+        return S_OK;
+    }
 };
 
 }   /* namespace */

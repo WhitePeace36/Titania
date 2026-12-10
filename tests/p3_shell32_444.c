@@ -186,7 +186,7 @@ static void test_pidl_and_items(HMODULE sh32, const WCHAR *tmpDir, const WCHAR *
     CHECK(SUCCEEDED(pSHILCreateFromPath(tmpDir, &pidlDir, &attrs)), "SHILCreateFromPath(dir)");
     CHECK((attrs & SFGAO_FOLDER) != 0, "SHILCreateFromPath folder attr");
     CHECK(SUCCEEDED(pSHILCreateFromPath(tmpFile, &pidlFile, NULL)), "SHILCreateFromPath(file)");
-    CHECK(pILIsParent(pidlDir, pidlFile, TRUE), "ILIsParent(TTP1 dir, file)");
+    CHECK(pILIsParent(pidlDir, pidlFile, TRUE), "ILIsParent(dir, file)");
 
     LPITEMIDLIST simp = pSHSimpleIDListFromPath(L"C:\\nonexistent_444_dir\\ghost.txt");
     CHECK(simp != NULL, "SHSimpleIDListFromPath");
@@ -329,10 +329,10 @@ static void test_pidl_and_items(HMODULE sh32, const WCHAR *tmpDir, const WCHAR *
         IEnumFORMATETC_Release(ef);
     }
 
-    /* C3: Malformed/unterminated TTP1 PIDL must not crash or over-read */
-    BYTE badTtp1[10] = { 8, 0, 'T', 'T', 'P', '1', 'X', 0, 0, 0 };
+    /* C3: a list that is no item list of Windows' must not crash or give a path */
+    BYTE badItem[10] = { 8, 0, 'T', 'T', 'P', '1', 'X', 0, 0, 0 };
     WCHAR badOut[MAX_PATH] = { 0 };
-    CHECK(SHGetPathFromIDListW((LPCITEMIDLIST)badTtp1, badOut) && badOut[0] == L'X' && badOut[1] == 0, "C3 bounded TTP1 decode");
+    CHECK(!SHGetPathFromIDListW((LPCITEMIDLIST)badItem, badOut) && badOut[0] == 0, "C3 unknown item");
 
     /* H2: Huge cidl 32-bit size_t overflow rejected cleanly */
     IDataObject *badDto = NULL;
