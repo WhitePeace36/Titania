@@ -713,6 +713,13 @@ T *lazy_slot(T **slot, Make make, Free del)
     return exp;
 }
 
+bool valid_hwnd(HWND h)
+{
+    typedef BOOL (WINAPI *iswin_t)(HWND);
+    auto fn = (iswin_t)tt_builtin_lookup("user32", "IsWindow");
+    return fn && fn(h);
+}
+
 template <class C> class DeviceT final : public IDirectInputDevice8T<C> {
     Device *v_;
 public:
@@ -1193,10 +1200,10 @@ public:
         if (!(flags & DISCL_FOREGROUND) == !(flags & DISCL_BACKGROUND)) return DIERR_INVALIDPARAM;
         if ((flags & DISCL_NOWINKEY) && !(flags & DISCL_FOREGROUND)) return DIERR_INVALIDPARAM;
         if (h) {
-            typedef BOOL (WINAPI *iswin_t)(HWND);
             typedef HWND (WINAPI *anc_t)(HWND, UINT);
-            if (!((iswin_t)tt_builtin_lookup("user32", "IsWindow"))(h)) return E_HANDLE_;
-            if (((anc_t)tt_builtin_lookup("user32", "GetAncestor"))(h, 2 /* GA_ROOT */) != h) return E_HANDLE_;
+            if (!valid_hwnd(h)) return E_HANDLE_;
+            auto anc = (anc_t)tt_builtin_lookup("user32", "GetAncestor");
+            if (!anc || anc(h, 2 /* GA_ROOT */) != h) return E_HANDLE_;
         } else if (flags & (DISCL_FOREGROUND | DISCL_EXCLUSIVE)) return E_HANDLE_;
         if (dv->d.kind != JOY && (flags & (DISCL_EXCLUSIVE | DISCL_BACKGROUND)) == (DISCL_EXCLUSIVE | DISCL_BACKGROUND)) return DIERR_UNSUPPORTED;
         pthread_mutex_lock(&di_lock);
@@ -1228,8 +1235,7 @@ public:
     }
     HRESULT WINAPI RunControlPanel(HWND h, DWORD flags) override
     {
-        typedef BOOL (WINAPI *iswin_t)(HWND);
-        if (h && !((iswin_t)tt_builtin_lookup("user32", "IsWindow"))(h)) return E_HANDLE_;
+        if (h && !valid_hwnd(h)) return E_HANDLE_;
         return flags ? DIERR_INVALIDPARAM : DI_OK;
     }
     HRESULT WINAPI Initialize(HINSTANCE inst, DWORD ver, const GUID *g) override
@@ -1771,12 +1777,6 @@ namespace {
 struct DInput;
 void *new_joyconfig(DInput *s);
 void delete_joyconfig(void *p);
-bool valid_hwnd(HWND h)
-{
-    typedef BOOL (WINAPI *iswin_t)(HWND);
-    auto fn = (iswin_t)tt_builtin_lookup("user32", "IsWindow");
-    return fn && fn(h);
-}
 struct DInput {
     struct InnerUnk final : public tt::IUnknown {
         DInput *s_;

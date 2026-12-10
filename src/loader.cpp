@@ -248,7 +248,7 @@ static int builtin_dll_priority(const char *dll)
     return 2;
 }
 /* Resolve a Titania builtin export address against currently loaded builtin modules under ModListRead:
- * prefer any matching export table whose exact module (or family/group-name table like xinput/d3dcompiler)
+ * prefer any matching export table whose exact module (or family/group-name table like d3dcompiler)
  * is loaded, ordered ntdll > core > other > win32u; otherwise fall back to group resolution. */
 static void *builtin_base_by_addr(const void *addr)
 {
@@ -1180,7 +1180,7 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
         prev = sc.ex[i]->name;
         if (sc.ex[i]->fn) sc.ex[n++] = sc.ex[i];
     }
-    /* Collect explicit "#N" code exports from lname's own/xinput tables (matching builtin_lookup_scan). */
+    /* Collect explicit "#N" code exports from lname's own table (matching builtin_lookup_scan). */
     size_t no = 0;
     for (tt_export_table *t = export_tables; t; t = t->next) {
         if (strcmp(t->dll, ord_table)) continue;

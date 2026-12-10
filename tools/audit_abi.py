@@ -1044,7 +1044,6 @@ DLL_ALIASES = {
     'xaudio2_9': ['xaudio2_9', 'xaudio2_8'],
     'xaudio2_9redist': ['xaudio2_9', 'xaudio2_8'],
     'xaudio2_8': ['xaudio2_8', 'xaudio2_9'],
-    'xinput': ['xinput1_4', 'xinput1_3', 'xinput9_1_0'],
     'xinput1_4': ['xinput1_4', 'xinput1_3', 'xinput9_1_0'],
     'xinput1_3': ['xinput1_3', 'xinput1_4', 'xinput9_1_0'],
     'xinput9_1_0': ['xinput9_1_0', 'xinput1_3', 'xinput1_4'],

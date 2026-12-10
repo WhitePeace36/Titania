@@ -284,9 +284,11 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject || iid == *ids->view) { AddRef(); *out = static_cast<IVectorView *>(this); return S_OK; }
-        if (iid == *ids->iterable) { AddRef(); *out = static_cast<IIterable *>(&iterable); return S_OK; }
         *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_POINTER;
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == *ids->view) { AddRef(); *out = static_cast<IVectorView *>(this); return S_OK; }
+        if (*piid == *ids->iterable) { AddRef(); *out = static_cast<IIterable *>(&iterable); return S_OK; }
         return E_NOINTERFACE;
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { ids->view, ids->iterable }); }
@@ -324,8 +326,10 @@ Iterator::~Iterator() { v_->Release(); }
 HRESULT WINAPI Iterator::QueryInterface(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
-    if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject || iid == *v_->ids->iterator) { AddRef(); *out = this; return S_OK; }
     *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid) return E_POINTER;
+    if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == *v_->ids->iterator) { AddRef(); *out = this; return S_OK; }
     return E_NOINTERFACE;
 }
 HRESULT WINAPI Iterator::GetIids(ULONG *c, GUID **g) { return tt_winrt_iids(c, g, { v_->ids->iterator }); }
@@ -382,13 +386,15 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject || iid == IID_IHeadset) {
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_POINTER;
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == IID_IHeadset) {
             AddRef(); *out = static_cast<IHeadset *>(this); return S_OK;
         }
-        if (iid == IID_IGameControllerBatteryInfo) {
+        if (*piid == IID_IGameControllerBatteryInfo) {
             AddRef(); *out = static_cast<IGameControllerBatteryInfo *>(&battery); return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IHeadset, &IID_IGameControllerBatteryInfo }); }
@@ -577,11 +583,14 @@ template <class O> struct BatteryPart final : Part<IGameControllerBatteryInfo, O
 template <class O, class Main> HRESULT controller_qi(O *o, Main *main, const GUID &main_iid, const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid) return E_POINTER;
     tt::IUnknown *r = nullptr;
-    if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject || iid == main_iid) r = main;
-    else if (iid == IID_IGameController) r = &o->ctl;
-    else if (iid == IID_IGameControllerBatteryInfo) r = &o->battery;
-    if (!r) { *out = nullptr; return E_NOINTERFACE; }
+    if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == main_iid) r = main;
+    else if (*piid == IID_IGameController) r = &o->ctl;
+    else if (*piid == IID_IGameControllerBatteryInfo) r = &o->battery;
+    if (!r) return E_NOINTERFACE;
     r->AddRef();
     *out = r;
     return S_OK;
@@ -636,8 +645,11 @@ public:
     ~GamepadObj() { dev->release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_IGamepad2) { AddRef(); *out = static_cast<IGamepad2 *>(&pad2); return S_OK; }
-        return controller_qi(this, static_cast<IGamepad *>(this), IID_IGamepad, iid, out);
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IGamepad2) { AddRef(); *out = static_cast<IGamepad2 *>(&pad2); return S_OK; }
+        return controller_qi(this, static_cast<IGamepad *>(this), IID_IGamepad, *piid, out);
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IGamepad, &IID_IGamepad2, &IID_IGameController, &IID_IGameControllerBatteryInfo }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Gaming.Input.Gamepad", n); }
@@ -723,8 +735,11 @@ public:
     ~RawObj() { dev->release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_IRawGameController2) { AddRef(); *out = static_cast<IRawGameController2 *>(&raw2); return S_OK; }
-        return controller_qi(this, static_cast<IRawGameController *>(this), IID_IRawGameController, iid, out);
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IRawGameController2) { AddRef(); *out = static_cast<IRawGameController2 *>(&raw2); return S_OK; }
+        return controller_qi(this, static_cast<IRawGameController *>(this), IID_IRawGameController, *piid, out);
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IRawGameController, &IID_IRawGameController2, &IID_IGameController, &IID_IGameControllerBatteryInfo }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Gaming.Input.RawGameController", n); }
@@ -930,11 +945,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_POINTER;
         tt::IUnknown *r = nullptr;
-        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject || iid == IID_IGameControllerProvider) r = static_cast<IGameControllerProvider *>(this);
-        else if (xusb && iid == IID_IXusbGameControllerProvider) r = static_cast<IXusbGameControllerProvider *>(&xusb_part);
-        else if (!xusb && iid == IID_IHidGameControllerProvider) r = static_cast<IHidGameControllerProvider *>(&hid);
-        if (!r) { *out = nullptr; return E_NOINTERFACE; }
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == IID_IGameControllerProvider) r = static_cast<IGameControllerProvider *>(this);
+        else if (xusb && *piid == IID_IXusbGameControllerProvider) r = static_cast<IXusbGameControllerProvider *>(&xusb_part);
+        else if (!xusb && *piid == IID_IHidGameControllerProvider) r = static_cast<IHidGameControllerProvider *>(&hid);
+        if (!r) return E_NOINTERFACE;
         r->AddRef();
         *out = r;
         return S_OK;
@@ -1021,11 +1039,13 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject) { AddRef(); *out = static_cast<IInspectable *>(this); return S_OK; }
-        if (iid == IID_IGameController) { AddRef(); *out = static_cast<IGameController *>(&ctl); return S_OK; }
-        if (iid == IID_IGameControllerBatteryInfo) { AddRef(); *out = static_cast<IGameControllerBatteryInfo *>(&battery); return S_OK; }
         *out = nullptr;
-        return inner ? inner->QueryInterface(iid, out) : E_NOINTERFACE;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_POINTER;
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject) { AddRef(); *out = static_cast<IInspectable *>(this); return S_OK; }
+        if (*piid == IID_IGameController) { AddRef(); *out = static_cast<IGameController *>(&ctl); return S_OK; }
+        if (*piid == IID_IGameControllerBatteryInfo) { AddRef(); *out = static_cast<IGameControllerBatteryInfo *>(&battery); return S_OK; }
+        return inner ? inner->QueryInterface(*piid, out) : E_NOINTERFACE;
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
     {
@@ -1486,11 +1506,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_POINTER;
         const KindInfo &ki = kinds[k];
-        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject || iid == IID_IActivationFactory) *out = static_cast<tt::IActivationFactory *>(this);
-        else if (iid == *ki.statics) *out = static_cast<IStatics *>(&statics);
-        else if (ki.statics2 && iid == *ki.statics2) *out = static_cast<IStatics2 *>(&statics2);
-        else { *out = nullptr; return E_NOINTERFACE; }
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == IID_IActivationFactory) *out = static_cast<tt::IActivationFactory *>(this);
+        else if (*piid == *ki.statics) *out = static_cast<IStatics *>(&statics);
+        else if (ki.statics2 && *piid == *ki.statics2) *out = static_cast<IStatics2 *>(&statics2);
+        else return E_NOINTERFACE;
         return S_OK;
     }
     ULONG WINAPI AddRef() override { return 2; }
@@ -1541,10 +1564,13 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override   /* a static object: references do not matter */
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject || iid == IID_IActivationFactory) *out = static_cast<tt::IActivationFactory *>(this);
-        else if (iid == IID_IGameControllerFactoryManagerStatics) *out = static_cast<IGameControllerFactoryManagerStatics *>(&statics);
-        else if (iid == IID_IGameControllerFactoryManagerStatics2) *out = static_cast<IGameControllerFactoryManagerStatics2 *>(&statics2);
-        else { *out = nullptr; return E_NOINTERFACE; }
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_POINTER;
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == IID_IActivationFactory) *out = static_cast<tt::IActivationFactory *>(this);
+        else if (*piid == IID_IGameControllerFactoryManagerStatics) *out = static_cast<IGameControllerFactoryManagerStatics *>(&statics);
+        else if (*piid == IID_IGameControllerFactoryManagerStatics2) *out = static_cast<IGameControllerFactoryManagerStatics2 *>(&statics2);
+        else return E_NOINTERFACE;
         return S_OK;
     }
     ULONG WINAPI AddRef() override { return 2; }
@@ -1598,9 +1624,12 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override   /* a static object: references do not matter */
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject || iid == IID_IActivationFactory) *out = static_cast<tt::IActivationFactory *>(this);
-        else if (iid == IID_IGameBarStatics) *out = static_cast<IGameBarStatics *>(&statics);
-        else { *out = nullptr; return E_NOINTERFACE; }
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_POINTER;
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == IID_IActivationFactory) *out = static_cast<tt::IActivationFactory *>(this);
+        else if (*piid == IID_IGameBarStatics) *out = static_cast<IGameBarStatics *>(&statics);
+        else return E_NOINTERFACE;
         return S_OK;
     }
     ULONG WINAPI AddRef() override { return 2; }
