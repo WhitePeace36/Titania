@@ -1953,7 +1953,16 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
         return TRUE;
     }
     if (cls == 6) {
-        std::vector<COMPAT_ELEM_> elems = manifest_compat_elems(c->manifest, c->manifest_len);
+        const char *xml = nullptr;
+        size_t len = 0;
+        if (c) {
+            xml = c->manifest;
+            len = c->manifest_len;
+        } else if (h != INVALID_HANDLE_VALUE &&
+                   !(flags & (QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE | QUERY_ACTCTX_FLAG_ACTCTX_IS_ADDRESS))) {
+            xml = default_manifest(&len);
+        }
+        std::vector<COMPAT_ELEM_> elems = manifest_compat_elems(xml, len);
         SIZE_T need = sizeof(COMPAT_INFO_HDR_) + elems.size() * sizeof(COMPAT_ELEM_);
         if (written) *written = need;
         if (!buf || size < need) { ctx_release(c); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }

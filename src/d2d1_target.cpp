@@ -530,6 +530,7 @@ struct RT {
         if (!bm) { set_error(E_INVALIDARG); return false; }
         if (bm->dev->dev != dev->dev) { set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return false; }
         if (!bm->srv) { if (bm->w && bm->h) set_error(D2DERR_INVALID_CALL); return false; }
+        if (!bm->w || !bm->h) return false;
         if (bound_as_target(bm, false)) { set_error(D2DERR_BITMAP_BOUND_AS_TARGET); return false; }
         float W = bm->w * 96.f / bm->dpix, H = bm->h * 96.f / bm->dpiy;
         D2D1_RECT_F d = dst ? *dst : D2D1_RECT_F{ 0, 0, W, H }, s = src ? *src : D2D1_RECT_F{ 0, 0, W, H };

@@ -289,6 +289,18 @@ static WINAPI HRESULT tt_MFCreate2DMediaBuffer(DWORD width, DWORD height, DWORD 
 
 /* a buffer for one sample of a media type: video frames in 2D buffers (bottom-up for RGB with a
  * negative default stride), audio for `duration` at the type's byte rate in whole blocks */
+static HRESULT create_aligned_mem_buf(DWORD len, DWORD align, IMFMediaBuffer_ **out)
+{
+    if (align < 16) align = 16;
+    if (len > 0xFFFFFFF0u) return E_INVALIDARG;
+    IMFMediaBuffer_ *b = nullptr;
+    typedef HRESULT (WINAPI *aligned_t)(DWORD, DWORD, IMFMediaBuffer_ **);
+    static aligned_t create = (aligned_t)tt_builtin_lookup("mfplat", "MFCreateAlignedMemoryBuffer");
+    HRESULT hr = create ? create(len, align - 1, &b) : tt_mf_create_memory_buffer(len, &b);
+    *out = b;
+    return hr;
+}
+
 static WINAPI HRESULT tt_MFCreateMediaBufferFromMediaType(IMFMediaType_ *type, LONGLONG duration, DWORD min_length, DWORD align,
                                                           IMFMediaBuffer_ **out)
 {
@@ -301,34 +313,22 @@ static WINAPI HRESULT tt_MFCreateMediaBufferFromMediaType(IMFMediaType_ *type, L
     if (guid_eq(major, MFMediaType_Audio)) {
         UINT block = 0, rate = 0;
         uint64_t len = 0;
-        if (align < 16) align = 16;
+        DWORD eff_align = align < 16 ? 16 : align;
         if (type->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &block) >= 0 && block) {
             uint64_t avg = 0;
             if (duration > 0 && type->GetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &rate) >= 0) avg = (uint64_t)rate * (uint64_t)duration / 10000000;
-            len = (avg + 1 + align - 1) / align * align;
+            len = (avg + 1 + eff_align - 1) / eff_align * eff_align;
             len = (len + block - 1) / block * block;
         }
         if (len < min_length) len = min_length;
         if (len > 0xFFFFFFF0u) return E_INVALIDARG;
-        IMFMediaBuffer_ *b = nullptr;
-        typedef HRESULT (WINAPI *aligned_t)(DWORD, DWORD, IMFMediaBuffer_ **);
-        static aligned_t create = (aligned_t)tt_builtin_lookup("mfplat", "MFCreateAlignedMemoryBuffer");
-        hr = create ? create((DWORD)len, align - 1, &b) : tt_mf_create_memory_buffer((DWORD)len, &b);
-        *out = b;
-        return hr;
+        return create_aligned_mem_buf((DWORD)len, eff_align, out);
     }
     if (!guid_eq(major, MFMediaType_Video)) return E_NOTIMPL;
     ULONGLONG size = 0;
     if ((hr = type->GetGUID(MF_MT_SUBTYPE, &sub)) < 0 || (hr = type->GetUINT64(MF_MT_FRAME_SIZE, &size)) < 0) {
         if (!min_length) return hr;
-        if (align < 16) align = 16;
-        if (min_length > 0xFFFFFFF0u) return E_INVALIDARG;
-        IMFMediaBuffer_ *b = nullptr;
-        typedef HRESULT (WINAPI *aligned_t)(DWORD, DWORD, IMFMediaBuffer_ **);
-        static aligned_t create = (aligned_t)tt_builtin_lookup("mfplat", "MFCreateAlignedMemoryBuffer");
-        hr = create ? create(min_length, align - 1, &b) : tt_mf_create_memory_buffer(min_length, &b);
-        *out = b;
-        return hr;
+        return create_aligned_mem_buf(min_length, align, out);
     }
     bool yuv = false;
     if (!tt_mf_video_stride(sub.d1, (UINT)(size >> 32), &yuv)) return MF_E_INVALIDMEDIATYPE;
@@ -480,8 +480,8 @@ public:
         HRESULT hr;
         if ((hr = type->GetMajorType(&major)) < 0) return hr;
         if (!guid_eq(major, MFMediaType_Video)) return MF_E_INVALIDMEDIATYPE;
-        if ((hr = type->GetUINT64(MF_MT_FRAME_SIZE, &size)) < 0) return MF_E_INVALIDMEDIATYPE;
-        if ((hr = type->GetGUID(MF_MT_SUBTYPE, &sub)) < 0) return MF_E_INVALIDMEDIATYPE;
+        if ((hr = type->GetUINT64(MF_MT_FRAME_SIZE, &size)) < 0) return ex_ ? hr : MF_E_INVALIDMEDIATYPE;
+        if ((hr = type->GetGUID(MF_MT_SUBTYPE, &sub)) < 0) return ex_ ? hr : MF_E_INVALIDMEDIATYPE;
         if (initial > max) return E_INVALIDARG;
         UINT buffers = 1, usage = D3D11_USAGE_DEFAULT_;
         if (attrs) {
@@ -582,6 +582,7 @@ public:
     }
     HRESULT WINAPI InitializeSampleAllocator(DWORD count, IMFMediaType_ *type) override
     {
+        if (ex_ && !count) return E_INVALIDARG;
         if (!type) return E_POINTER;
         if (!count) count = 1;
         return init(count, count, nullptr, type);

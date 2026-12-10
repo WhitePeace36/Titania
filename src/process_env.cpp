@@ -1882,24 +1882,20 @@ static void fill_startup_info(STARTUPINFOA *si, bool wide)
             si->lpTitle = startup_ansi_dup(&pp->WindowTitle, title_a);
             si->lpReserved = startup_ansi_dup(&pp->ShellInfo, res_a);
         }
-        if (pp->WindowFlags & 0x100 /* STARTF_USESTDHANDLES */) {
-            si->hStdInput = pp->StdInput;
-            si->hStdOutput = pp->StdOutput;
-            si->hStdError = pp->StdError;
-        } else if (wide) {
-            /* Windows GetStartupInfoW leaves hStd* untouched when STARTF_USESTDHANDLES is clear */
-            si->hStdInput = saved_in;
-            si->hStdOutput = saved_out;
-            si->hStdError = saved_err;
-        } else {
-            si->hStdInput = INVALID_HANDLE_VALUE;
-            si->hStdOutput = INVALID_HANDLE_VALUE;
-            si->hStdError = INVALID_HANDLE_VALUE;
-        }
+    }
+    if (pp && (pp->WindowFlags & 0x100 /* STARTF_USESTDHANDLES */)) {
+        si->hStdInput = pp->StdInput;
+        si->hStdOutput = pp->StdOutput;
+        si->hStdError = pp->StdError;
     } else if (wide) {
-        si->hStdInput = saved_in; si->hStdOutput = saved_out; si->hStdError = saved_err;
+        /* Windows GetStartupInfoW leaves hStd* untouched when STARTF_USESTDHANDLES is clear */
+        si->hStdInput = saved_in;
+        si->hStdOutput = saved_out;
+        si->hStdError = saved_err;
     } else {
-        si->hStdInput = INVALID_HANDLE_VALUE; si->hStdOutput = INVALID_HANDLE_VALUE; si->hStdError = INVALID_HANDLE_VALUE;
+        si->hStdInput = INVALID_HANDLE_VALUE;
+        si->hStdOutput = INVALID_HANDLE_VALUE;
+        si->hStdError = INVALID_HANDLE_VALUE;
     }
     if (tt_spawn_info && tt_spawn_info->size >= sizeof(tt_spawn_shared) && tt_spawn_info->reserved2_size) {
         si->cbReserved2 = (WORD)tt_spawn_info->reserved2_size;

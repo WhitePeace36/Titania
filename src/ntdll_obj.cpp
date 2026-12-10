@@ -1066,6 +1066,7 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObjectEx(HANDLE *out, ACCESS_MASK acc
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
     if (flags & ~0x1u /* OBJECT_DIRECTORY_IS_ISOLATED */) return ST_INVALID_PARAMETER;
     if (shadow_dir) {
         tt::Ref sr;
@@ -1794,6 +1795,7 @@ static NTSTATUS nt_create_timer2_impl(HANDLE *out, void *reserved1, const OA *oa
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
     if (reserved1 != NULL) return ST_INVALID_PARAMETER;
     /* Valid EX_TIMER_* attributes on Windows 10: EX_TIMER_NOTIFICATION (0x80000000: set = manual-reset,
      * clear = synchronization/auto-reset), EX_TIMER_HIGH_RESOLUTION (0x4), EX_TIMER_NO_WAKE (0x8);
@@ -2334,6 +2336,7 @@ static WINAPI NTSTATUS tt_NtOpenSession(HANDLE *out, ACCESS_MASK access, const O
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+    HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
     if (!oa) return ST_INVALID_PARAMETER;
     if (!obj_probe_read_range(oa, sizeof(OA), &pst)) return pst;
     OA oa_copy = {};
