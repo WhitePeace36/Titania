@@ -698,14 +698,14 @@ HRESULT create_ole32_psfactory(const GUID &iid, void **out)
 }   /* namespace */
 TT_COM_CLASS(PSFactoryBuffer, CLSID_PSFactoryBuffer_, create_ole32_psfactory)
 
-static WINAPI HRESULT tt_CoGetMarshalSizeMax(ULONG *size, const GUID &iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags)
+static WINAPI HRESULT tt_CoGetMarshalSizeMax(ULONG *size, const GUID *iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags)
 {
     if (!size) return E_POINTER;
     *size = 0;
-    if (!unk) return E_INVALIDARG;
+    if (!iid || !tt_mem_readable(iid, sizeof(GUID)) || !unk) return E_INVALIDARG;
     IMarshal_ *m = marshaller_for(unk);
     DWORD n = 0;
-    HRESULT hr = m->GetMarshalSizeMax(iid, unk, ctx, pvctx, flags, &n);
+    HRESULT hr = m->GetMarshalSizeMax(*iid, unk, ctx, pvctx, flags, &n);
     m->Release();
     if (hr >= 0) {
         if (n > 0xFFFFFFFFu - (DWORD)sizeof(ObjrefCustom)) return E_OUTOFMEMORY;
@@ -713,19 +713,19 @@ static WINAPI HRESULT tt_CoGetMarshalSizeMax(ULONG *size, const GUID &iid, tt::I
     }
     return hr;
 }
-static WINAPI HRESULT tt_CoMarshalInterface(IStream_ *st, const GUID &iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags)
+static WINAPI HRESULT tt_CoMarshalInterface(IStream_ *st, const GUID *iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags)
 {
-    if (!st || !unk) return E_INVALIDARG;
+    if (!st || !iid || !tt_mem_readable(iid, sizeof(GUID)) || !unk) return E_INVALIDARG;
     tt::IUnknown *probe = nullptr;
-    HRESULT hr = unk->QueryInterface(iid, (void **)&probe);   /* E_NOINTERFACE before anything is written */
+    HRESULT hr = unk->QueryInterface(*iid, (void **)&probe);   /* E_NOINTERFACE before anything is written */
     if (hr < 0) return hr;
     probe->Release();
     IMarshal_ *m = marshaller_for(unk);
-    ObjrefCustom h = { OBJREF_SIGNATURE, OBJREF_CUSTOM, iid, {}, 0, 0 };
-    hr = m->GetUnmarshalClass(iid, unk, ctx, pvctx, flags, &h.clsid);
+    ObjrefCustom h = { OBJREF_SIGNATURE, OBJREF_CUSTOM, *iid, {}, 0, 0 };
+    hr = m->GetUnmarshalClass(*iid, unk, ctx, pvctx, flags, &h.clsid);
     uint64_t start = tell(st);
     if (hr >= 0) hr = write_all(st, &h, sizeof h);
-    if (hr >= 0) hr = m->MarshalInterface(st, iid, unk, ctx, pvctx, flags);
+    if (hr >= 0) hr = m->MarshalInterface(st, *iid, unk, ctx, pvctx, flags);
     m->Release();
     if (hr < 0) return hr;
     uint64_t end = tell(st);
@@ -735,10 +735,11 @@ static WINAPI HRESULT tt_CoMarshalInterface(IStream_ *st, const GUID &iid, tt::I
     st->Seek((int64_t)end, 0, nullptr);
     return hr;
 }
-static WINAPI HRESULT tt_CoUnmarshalInterface(IStream_ *st, const GUID &iid, void **out)
+static WINAPI HRESULT tt_CoUnmarshalInterface(IStream_ *st, const GUID *iid, void **out)
 {
-    if (!st || !out) return E_INVALIDARG;
+    if (!out) return E_INVALIDARG;
     *out = nullptr;
+    if (!st || !iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
     if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
     ObjrefCustom h;
     HRESULT hr = read_header(st, &h);
@@ -748,7 +749,7 @@ static WINAPI HRESULT tt_CoUnmarshalInterface(IStream_ *st, const GUID &iid, voi
     hr = unmarshaller(h.clsid, &m);
     if (hr < 0) return hr;
     static const GUID null = {};
-    hr = m->UnmarshalInterface(st, iid == null ? h.iid : iid, out);   /* IID_NULL: the marshalled interface */
+    hr = m->UnmarshalInterface(st, *iid == null ? h.iid : *iid, out);   /* IID_NULL: the marshalled interface */
     m->Release();
     if (h.size <= UINT64_MAX - data) st->Seek((int64_t)(data + h.size), 0, nullptr);
     return hr;
@@ -768,10 +769,12 @@ static WINAPI HRESULT tt_CoReleaseMarshalData(IStream_ *st)
     if (h.size <= UINT64_MAX - data) st->Seek((int64_t)(data + h.size), 0, nullptr);
     return hr;
 }
-static WINAPI HRESULT tt_CoGetStandardMarshal(const GUID &iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags, IMarshal_ **out)
+static WINAPI HRESULT tt_CoGetStandardMarshal(const GUID *iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags, IMarshal_ **out)
 {
-    (void)iid; (void)ctx; (void)pvctx; (void)flags;
+    (void)ctx; (void)pvctx; (void)flags;
     if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    if (!iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
     *out = new StdMarshal(unk);
     return S_OK;
 }
@@ -790,10 +793,11 @@ static WINAPI HRESULT tt_CoDisconnectObject(tt::IUnknown *unk, DWORD reserved)
     if (tt::IUnknown *id = identity_of(unk)) disconnect(id);
     return S_OK;
 }
-static WINAPI HRESULT tt_CoMarshalInterThreadInterfaceInStream(const GUID &iid, tt::IUnknown *unk, IStream_ **out)
+static WINAPI HRESULT tt_CoMarshalInterThreadInterfaceInStream(const GUID *iid, tt::IUnknown *unk, IStream_ **out)
 {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
+    if (!iid || !tt_mem_readable(iid, sizeof(GUID)) || !unk) return E_INVALIDARG;
     IStream_ *s = tt_create_memory_stream();
     if (!s) return E_OUTOFMEMORY;
     HRESULT hr = tt_CoMarshalInterface(s, iid, unk, MSHCTX_INPROC, nullptr, MSHLFLAGS_NORMAL);
@@ -802,9 +806,12 @@ static WINAPI HRESULT tt_CoMarshalInterThreadInterfaceInStream(const GUID &iid, 
     *out = s;
     return S_OK;
 }
-static WINAPI HRESULT tt_CoGetInterfaceAndReleaseStream(IStream_ *st, const GUID &iid, void **out)
+static WINAPI HRESULT tt_CoGetInterfaceAndReleaseStream(IStream_ *st, const GUID *iid, void **out)
 {
-    if (!st) return E_INVALIDARG;
+    if (!st) {
+        if (out) *out = nullptr;
+        return E_INVALIDARG;
+    }
     HRESULT hr = tt_CoUnmarshalInterface(st, iid, out);
     st->Release();
     return hr;
@@ -827,26 +834,27 @@ bool parse_guid(const WCHAR *s, GUID *g)
     return true;
 }
 }
-static WINAPI HRESULT tt_CoRegisterPSClsid(const GUID &iid, const GUID &clsid)
+static WINAPI HRESULT tt_CoRegisterPSClsid(const GUID *iid, const GUID *clsid)
 {
+    if (!iid || !clsid || !tt_mem_readable(iid, sizeof(GUID)) || !tt_mem_readable(clsid, sizeof(GUID))) return E_INVALIDARG;
     if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
     tt::ScopedLock l(ps_lock);
-    for (auto &p : ps_registered) if (p.first == iid) { p.second = clsid; return S_OK; }
-    ps_registered.push_back({ iid, clsid });
+    for (auto &p : ps_registered) if (p.first == *iid) { p.second = *clsid; return S_OK; }
+    ps_registered.push_back({ *iid, *clsid });
     return S_OK;
 }
-static WINAPI HRESULT tt_CoGetPSClsid(const GUID &iid, GUID *clsid)
+static WINAPI HRESULT tt_CoGetPSClsid(const GUID *iid, GUID *clsid)
 {
-    if (!clsid) return E_INVALIDARG;
+    if (!clsid || !iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
     if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
     {
         tt::ScopedLock l(ps_lock);
-        for (auto &p : ps_registered) if (p.first == iid) { *clsid = p.second; return S_OK; }
+        for (auto &p : ps_registered) if (p.first == *iid) { *clsid = p.second; return S_OK; }
     }
-    if (tt_sxs_com_proxy(iid, clsid)) return S_OK;
+    if (tt_sxs_com_proxy(*iid, clsid)) return S_OK;
     char path[96];
-    snprintf(path, sizeof path, "Interface\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}\\ProxyStubClsid32", iid.d1, iid.d2, iid.d3,
-             iid.d4[0], iid.d4[1], iid.d4[2], iid.d4[3], iid.d4[4], iid.d4[5], iid.d4[6], iid.d4[7]);
+    snprintf(path, sizeof path, "Interface\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}\\ProxyStubClsid32", iid->d1, iid->d2, iid->d3,
+             iid->d4[0], iid->d4[1], iid->d4[2], iid->d4[3], iid->d4[4], iid->d4[5], iid->d4[6], iid->d4[7]);
     WCHAR wpath[96], value[64];
     tt_utf8_to_utf16(path, -1, wpath, 96);
     typedef LONG (WINAPI *getv_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
@@ -854,7 +862,7 @@ static WINAPI HRESULT tt_CoGetPSClsid(const GUID &iid, GUID *clsid)
     DWORD size = sizeof value;
     if (!getv || getv((HANDLE)(LONG_PTR)(LONG)0x80000000 /* HKEY_CLASSES_ROOT */, wpath, nullptr, 0x2 /* RRF_RT_REG_SZ */, nullptr, value, &size)
         || !parse_guid(value, clsid)) {
-        if (is_ole32_std_iid(iid)) { *clsid = CLSID_PSFactoryBuffer_; return S_OK; }
+        if (is_ole32_std_iid(*iid)) { *clsid = CLSID_PSFactoryBuffer_; return S_OK; }
         return REGDB_E_IIDNOTREG;
     }
     return S_OK;

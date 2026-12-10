@@ -2934,11 +2934,11 @@ HRESULT WINAPI tt_DirectDrawCreate(GUID *guid, void **out, void *outer)
     *out = dd_iface(dd_new(), 1);
     return DD_OK;
 }
-HRESULT WINAPI tt_DirectDrawCreateEx(GUID *guid, void **out, const GUID &iid, void *outer)
+HRESULT WINAPI tt_DirectDrawCreateEx(GUID *guid, void **out, const GUID *iid, void *outer)
 {
     if (!out) return DDERR_INVALIDPARAMS;
     *out = nullptr;
-    if (!(iid == IID_IDirectDraw7)) return DDERR_INVALIDPARAMS;
+    if (!iid || !tt_mem_readable(iid, sizeof(GUID)) || !(*iid == IID_IDirectDraw7)) return DDERR_INVALIDPARAMS;
     if (outer) return CLASS_E_NOAGGREGATION;
     if (guid && guid != DDCREATE_HARDWAREONLY && guid != DDCREATE_EMULATIONONLY) return DDERR_INVALIDDIRECTDRAWGUID;
     w32_load();
@@ -3020,14 +3020,15 @@ public:
 };
 DDFactory g_factories[3];
 }
-HRESULT WINAPI tt_ddraw_DllGetClassObject(const GUID &clsid, const GUID &iid, void **out)
+HRESULT WINAPI tt_ddraw_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
-    int k = clsid == CLSID_DirectDraw ? 0 : clsid == CLSID_DirectDraw7 ? 1 : clsid == CLSID_DirectDrawClipper ? 2 : -1;
+    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
+    int k = *clsid == CLSID_DirectDraw ? 0 : *clsid == CLSID_DirectDraw7 ? 1 : *clsid == CLSID_DirectDrawClipper ? 2 : -1;
     if (k < 0) return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE */
     g_factories[k].kind = k;
-    return g_factories[k].QueryInterface(iid, out);
+    return g_factories[k].QueryInterface(*iid, out);
 }
 HRESULT WINAPI tt_ddraw_DllCanUnloadNow(void) { return S_FALSE; }
 void WINAPI tt_AcquireDDThreadLock(void) { pthread_mutex_lock(&g_lock); }
