@@ -1046,14 +1046,20 @@ BYTE width_of(DWORD flags, WCHAR c)
 /* width: those; sp: the word sort's characters */
 void collect_specials(DWORD flags, const WCHAR *s, int n, specials &width, specials &sp)
 {
-    bool word = word_sort(flags), widths = coll_key(flags) & 3;
+    bool word = word_sort(flags), widths = coll_key(flags) & 3, fold = needs_fold(flags);
     int kept = 0;
     for (int i = 0; n < 0 ? s[i] != 0 : i < n; i++) {
-        WCHAR c = needs_fold(flags) ? fold_char(flags, s[i]) : s[i];
+        WCHAR c = fold ? fold_char(flags, s[i]) : s[i];
         if (word && is_special(c)) { sp.add_char(kept, c); continue; }
         if (widths) width.add_width(kept, width_of(flags, c));
         kept++;
     }
+}
+/* nothing for collect_specials in it, as in nearly every string */
+bool plain(const WCHAR *s, int n)
+{
+    for (int i = 0; n < 0 ? s[i] != 0 : i < n; i++) if (s[i] >= 0x3000 || is_special(s[i])) return false;
+    return true;
 }
 /* the string the collator sees when it cannot take the original: folded, word-sort characters removed */
 struct prepared {
@@ -1099,7 +1105,7 @@ int tt_nls_compare(const tt_nls_locale *l, DWORD flags, const WCHAR *a, int la, 
         prepare(flags, native, b, lb, pb);
         r = ucol_strcoll(c, U(pa.s), pa.n, U(pb.s), pb.n);
     }
-    if (r == UCOL_EQUAL) {
+    if (r == UCOL_EQUAL && !(plain(a, la) && plain(b, lb))) {
         specials wa, wb, sa, sb;
         collect_specials(flags, a, la, wa, sa);
         collect_specials(flags, b, lb, wb, sb);
