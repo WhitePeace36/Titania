@@ -465,9 +465,9 @@ int tt_steam_launcher_main(int argc, char **argv)
 DWORD tt_steam_presented_pid(DWORD only_if)
 {
     DWORD p = __atomic_load_n(&presented_steam, __ATOMIC_ACQUIRE);
-    if (p && (!only_if || only_if == p)) {
+    if (p) {
         uint64_t st = __atomic_load_n(&presented_start, __ATOMIC_ACQUIRE);
-        if (st && tt_proc_alive((pid_t)p, st)) return p;
+        if (st && tt_proc_alive((pid_t)p, st)) return (!only_if || only_if == p) ? p : 0;
     }
     /* Lazy cross-process validation: preserves Topic 581 isolation by exposing ONLY the live
      * Linux steam client whose pid is published in HKCU\Software\Valve\Steam\ActiveProcess\pid. */

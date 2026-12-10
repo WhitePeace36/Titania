@@ -782,6 +782,7 @@ static const tt_message system_messages[] = {
     { 0x00002741, "The requested address is not valid in its context.\r\n" },
     { 0x00002745, "An established connection was aborted by the software in your host machine.\r\n" },
     { 0x00002746, "An existing connection was forcibly closed by the remote host.\r\n" },
+    { 0x00002747, "An operation on a socket could not be performed because the system lacked sufficient buffer space or because a queue was full.\r\n" },
     { 0x0000274C, "A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond.\r\n" },
     { 0x0000274D, "No connection could be made because the target machine actively refused it.\r\n" },
     { 0x00002AF9, "No such host is known.\r\n" },

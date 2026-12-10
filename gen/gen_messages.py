@@ -146,6 +146,7 @@ WINDOWS = {
     10049: "The requested address is not valid in its context.",
     10053: "An established connection was aborted by the software in your host machine.",
     10054: "An existing connection was forcibly closed by the remote host.",
+    10055: "An operation on a socket could not be performed because the system lacked sufficient buffer space or because a queue was full.",
     10060: "A connection attempt failed because the connected party did not properly respond after a period of time, "
            "or established connection failed because connected host has failed to respond.",
     10061: "No connection could be made because the target machine actively refused it.",

@@ -3932,6 +3932,10 @@ static WINAPI LRESULT tt_LresultFromObject(const GUID *riid, WPARAM wParam, tt::
     if (!riid || !tt_mem_readable(riid, sizeof(GUID)) || !punk) return (LRESULT)E_INVALIDARG_;
     GUID iid = {};
     memcpy(&iid, riid, sizeof iid);
+    tt::IUnknown *probe = nullptr;
+    HRESULT qhr = punk->QueryInterface(iid, (void **)&probe);
+    if (qhr < 0 || !probe) return (LRESULT)(qhr < 0 ? qhr : E_NOINTERFACE);
+    probe->Release();
 
     typedef HRESULT (WINAPI *csh_t)(HANDLE, BOOL, IStream_acc **);
     typedef HRESULT (WINAPI *cmi_t)(IStream_acc *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD);
@@ -3945,9 +3949,19 @@ static WINAPI LRESULT tt_LresultFromObject(const GUID *riid, WPARAM wParam, tt::
     if (hr < 0 || !stm) return (LRESULT)(hr < 0 ? hr : E_OUTOFMEMORY);
 
     hr = pCmi(stm, &iid, punk, 0 /* MSHCTX_LOCAL */, nullptr, 0 /* MSHLFLAGS_NORMAL */);
-    if (hr < 0) {
+    if (hr == (HRESULT)E_OUTOFMEMORY || hr == (HRESULT)E_NOINTERFACE || hr == (HRESULT)0x80040155 /* REGDB_E_IIDNOTREG */) {
+        /* When out-of-process COM runtime dir or an ORPC proxy/stub for this IID is unavailable
+         * (e.g. IID_IAccessible in-process WM_GETOBJECT or sandboxed prefix), fall back to
+         * in-process marshalling just like the in-process token table below. */
         stm->Release();
-        return (LRESULT)hr;
+        stm = nullptr;
+        hr = pCsh(nullptr, TRUE, &stm);
+        if (hr >= 0 && stm)
+            hr = pCmi(stm, &iid, punk, 3 /* MSHCTX_INPROC */, nullptr, 0 /* MSHLFLAGS_NORMAL */);
+    }
+    if (hr < 0 || !stm) {
+        if (stm) stm->Release();
+        return (LRESULT)(hr < 0 ? hr : E_OUTOFMEMORY);
     }
 
     uint64_t end_pos = 0;
