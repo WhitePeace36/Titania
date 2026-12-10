@@ -437,11 +437,7 @@ public:
         }
         return MK_E_NOTBINDABLE_;
     }
-    HRESULT WINAPI BindToStorage(IBindCtx *, IMoniker *, const GUID &, void **out) override
-    {
-        if (out) *out = nullptr;
-        return MK_E_NOTBINDABLE_;
-    }
+    HRESULT WINAPI BindToStorage(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override { return BindToObject(bc, left, iid, out); }
     HRESULT WINAPI Reduce(IBindCtx *, DWORD, IMoniker **, IMoniker **out) override
     {
         if (!out) return E_POINTER;
@@ -1723,7 +1719,7 @@ static WINAPI HRESULT tt_CoEnableCallCancellation(void *reserved)
 static WINAPI HRESULT tt_CoDisableCallCancellation(void *reserved)
 {
     if (reserved) return E_INVALIDARG;
-    if (t_cancel_count <= 0) return CO_E_NOTINITIALIZED_;
+    if (t_cancel_count <= 0) return (HRESULT)0x80010140;   /* CO_E_CANCEL_DISABLED */
     t_cancel_count--;
     return S_OK;
 }

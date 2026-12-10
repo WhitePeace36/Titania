@@ -886,12 +886,15 @@ TT_EXPORTS("ole32", ole32_apartment, TT_X(CoGetApartmentType), TT_X(CoGetContext
 static WINAPI LONG tt_OleInitialize(void *r)
 {
     LONG hr = tt_CoInitializeEx(r, 2);
-    if (hr >= 0) if (OleTls *o = ole_tls(true)) o->ole_inits++;
-    return hr;
+    if (hr < 0) return hr;
+    OleTls *o = ole_tls(true);
+    return o && o->ole_inits++ ? hr : S_OK;   /* the first one, also where CoInitialize came before */
 }
 static WINAPI void tt_OleUninitialize(void)
 {
-    if (OleTls *o = ole_tls(false); o && o->ole_inits) o->ole_inits--;
+    OleTls *o = ole_tls(false);
+    if (!o || !o->ole_inits) return;   /* without its OleInitialize (one that failed, say) it ends nothing */
+    o->ole_inits--;
     tt_CoUninitialize();
 }
 bool tt_ole_initialized(void) { OleTls *o = ole_tls(false); return o && o->ole_inits; }

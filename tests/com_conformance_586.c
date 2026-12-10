@@ -801,7 +801,7 @@ static DWORD WINAPI dragdrop_thread(void *arg)
     CoInitialize(NULL);
     HWND w = CreateWindowA("static", "586", 0, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
     CHECK(RegisterDragDrop(w, &g_target) == E_OUTOFMEMORY);   /* CoInitialize is not OleInitialize */
-    CHECK(OleInitialize(NULL) == S_FALSE);
+    CHECK(OleInitialize(NULL) == S_OK);
     CHECK(RegisterDragDrop(w, NULL) == E_INVALIDARG && RegisterDragDrop(NULL, &g_target) == DRAGDROP_E_INVALIDHWND);
     CHECK(RegisterDragDrop(w, &g_target) == S_OK && RevokeDragDrop(w) == S_OK);
     OleUninitialize();
@@ -978,7 +978,16 @@ static DWORD WINAPI unmarshal_thread(void *arg)
     CoInitialize(NULL);
     OleInitialize(NULL);
     CoUninitialize(); CoUninitialize();
-    CoInitialize(NULL);
+    /* an OleUninitialize without its OleInitialize ends nothing; the first OleInitialize is S_OK */
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    CHECK(OleInitialize(NULL) == RPC_E_CHANGED_MODE);
+    OleUninitialize();
+    CHECK(apt() == APTTYPE_MTA);
+    CoUninitialize();
+    CHECK(CoInitialize(NULL) == S_OK && OleInitialize(NULL) == S_OK && OleInitialize(NULL) == S_FALSE);
+    OleUninitialize(); OleUninitialize(); OleUninitialize();
+    CHECK(apt() == APTTYPE_MAINSTA);
+    CHECK(CoDisableCallCancellation(NULL) == (HRESULT)0x80010140 /* CO_E_CANCEL_DISABLED */ && CoEnableCallCancellation(NULL) == S_OK && CoDisableCallCancellation(NULL) == S_OK);
     dt_vtbl.QueryInterface = dt_qi; dt_vtbl.AddRef = dt_vtbl.Release = dt_ref;
     g_target.lpVtbl = &dt_vtbl;
     HWND w = imm_window(0);
