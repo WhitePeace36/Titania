@@ -2754,10 +2754,12 @@ static HRESULT reader_collect_text_utf8(WS_XML_READER *r, std::string &out, bool
 
 HRESULT WINAPI WsReadCharsUtf8(WS_XML_READER *reader, BYTE *bytes, ULONG maxByteCount,
                                ULONG *actualByteCount, WS_ERROR *error) {
-    if (!valid_reader(reader) || !probe_write_t(actualByteCount)) return E_INVALIDARG;
-    if (maxByteCount > 0 && !probe_write(bytes, maxByteCount)) return E_INVALIDARG;
+    if (!valid_reader(reader)) return E_INVALIDARG;
     if (!reader->hasInput) return WS_E_INVALID_OPERATION;
+    if (!probe_write_t(actualByteCount)) return E_INVALIDARG;
+    if (maxByteCount > 0 && bytes && !probe_write(bytes, maxByteCount)) return E_INVALIDARG;
     *actualByteCount = 0;
+    if (maxByteCount == 0) return S_OK;
 
     if (reader->inAttribute) {
         if (reader->attrTextConsumed) return S_OK;
@@ -2768,9 +2770,12 @@ HRESULT WINAPI WsReadCharsUtf8(WS_XML_READER *reader, BYTE *bytes, ULONG maxByte
         }
         size_t avail = txt.size() - reader->textReadOffset;
         ULONG copy = (ULONG)std::min<size_t>(avail, maxByteCount);
-        if (copy > 0) memcpy(bytes, txt.data() + reader->textReadOffset, copy);
+        if (copy > 0) {
+            if (!bytes) return E_INVALIDARG;
+            memcpy(bytes, txt.data() + reader->textReadOffset, copy);
+        }
         reader->textReadOffset += copy;
-        if (reader->textReadOffset >= txt.size()) reader->attrTextConsumed = true;
+        if (copy < maxByteCount && reader->textReadOffset >= txt.size()) reader->attrTextConsumed = true;
         *actualByteCount = copy;
         return S_OK;
     }
@@ -2787,10 +2792,12 @@ HRESULT WINAPI WsReadCharsUtf8(WS_XML_READER *reader, BYTE *bytes, ULONG maxByte
         size_t avail = (reader->textReadOffset < txt.size()) ? (txt.size() - reader->textReadOffset) : 0;
         ULONG copy = (ULONG)std::min<size_t>(avail, (size_t)(maxByteCount - total));
         if (copy > 0) {
+            if (!bytes) return E_INVALIDARG;
             memcpy(bytes + total, txt.data() + reader->textReadOffset, copy);
             total += copy;
             reader->textReadOffset += copy;
         }
+        if (total >= maxByteCount) break;
         if (reader->textReadOffset >= txt.size()) {
             WsReadNode(reader, error);
         } else {
@@ -2803,14 +2810,16 @@ HRESULT WINAPI WsReadCharsUtf8(WS_XML_READER *reader, BYTE *bytes, ULONG maxByte
 
 HRESULT WINAPI WsReadChars(WS_XML_READER *reader, WCHAR *chars, ULONG maxCharCount,
                            ULONG *actualCharCount, WS_ERROR *error) {
-    if (!valid_reader(reader) || !probe_write_t(actualCharCount)) return E_INVALIDARG;
-    if (maxCharCount > 0) {
+    if (!valid_reader(reader)) return E_INVALIDARG;
+    if (!reader->hasInput) return WS_E_INVALID_OPERATION;
+    if (!probe_write_t(actualCharCount)) return E_INVALIDARG;
+    if (maxCharCount > 0 && chars) {
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)maxCharCount, sizeof(WCHAR), &bytes) || !probe_write(chars, bytes))
             return E_INVALIDARG;
     }
-    if (!reader->hasInput) return WS_E_INVALID_OPERATION;
     *actualCharCount = 0;
+    if (maxCharCount == 0) return S_OK;
 
     if (reader->inAttribute) {
         if (reader->attrTextConsumed) return S_OK;
@@ -2818,9 +2827,12 @@ HRESULT WINAPI WsReadChars(WS_XML_READER *reader, WCHAR *chars, ULONG maxCharCou
         std::u16string u16 = utf8_to_utf16(utf8.data(), utf8.size());
         if (reader->textReadOffset >= u16.size()) { reader->attrTextConsumed = true; return S_OK; }
         ULONG copy = (ULONG)std::min<size_t>(u16.size() - reader->textReadOffset, maxCharCount);
-        if (copy > 0) memcpy(chars, u16.data() + reader->textReadOffset, (size_t)copy * sizeof(WCHAR));
+        if (copy > 0) {
+            if (!chars) return E_INVALIDARG;
+            memcpy(chars, u16.data() + reader->textReadOffset, (size_t)copy * sizeof(WCHAR));
+        }
         reader->textReadOffset += copy;
-        if (reader->textReadOffset >= u16.size()) reader->attrTextConsumed = true;
+        if (copy < maxCharCount && reader->textReadOffset >= u16.size()) reader->attrTextConsumed = true;
         *actualCharCount = copy;
         return S_OK;
     }
@@ -2838,10 +2850,12 @@ HRESULT WINAPI WsReadChars(WS_XML_READER *reader, WCHAR *chars, ULONG maxCharCou
         size_t avail = (reader->textReadOffset < u16.size()) ? (u16.size() - reader->textReadOffset) : 0;
         ULONG copy = (ULONG)std::min<size_t>(avail, (size_t)(maxCharCount - total));
         if (copy > 0) {
+            if (!chars) return E_INVALIDARG;
             memcpy(chars + total, u16.data() + reader->textReadOffset, (size_t)copy * sizeof(WCHAR));
             total += copy;
             reader->textReadOffset += copy;
         }
+        if (total >= maxCharCount) break;
         if (reader->textReadOffset >= u16.size()) {
             WsReadNode(reader, error);
         } else {
@@ -2854,47 +2868,70 @@ HRESULT WINAPI WsReadChars(WS_XML_READER *reader, WCHAR *chars, ULONG maxCharCou
 
 HRESULT WINAPI WsReadBytes(WS_XML_READER *reader, void *bytes, ULONG maxByteCount,
                            ULONG *actualByteCount, WS_ERROR *error) {
-    if (!valid_reader(reader) || !probe_write_t(actualByteCount)) return E_INVALIDARG;
-    if (maxByteCount > 0 && !probe_write(bytes, maxByteCount)) return E_INVALIDARG;
+    if (!valid_reader(reader)) return E_INVALIDARG;
     if (!reader->hasInput) return WS_E_INVALID_OPERATION;
+    if (!probe_write_t(actualByteCount)) return E_INVALIDARG;
+    if (maxByteCount > 0 && bytes && !probe_write(bytes, maxByteCount)) return E_INVALIDARG;
     *actualByteCount = 0;
+    if (maxByteCount == 0) return S_OK;
 
-    if (!reader->bytesCacheValid) {
-        /* Check if current node/attribute is already native BASE64 binary text */
-        const WS_XML_TEXT *t = nullptr;
-        if (reader->inAttribute) {
-            if (!reader->attrTextConsumed)
+    ULONG total = 0;
+    while (total < maxByteCount) {
+        if (!reader->bytesCacheValid) {
+            const WS_XML_TEXT *t = nullptr;
+            if (reader->inAttribute) {
+                if (reader->attrTextConsumed) break;
                 t = reader->curNode->attrs[reader->attrIndex]->pub.value;
-        } else if (reader->curNode && !reader->atEndElement &&
-                   reader->curNode->pub.base.nodeType == WS_XML_NODE_TYPE_TEXT) {
-            t = reader->curNode->pub.text.text;
-        }
-        if (t && t->textType == WS_XML_TEXT_TYPE_BASE64) {
-            const auto *b = (const WS_XML_BASE64_TEXT *)t;
-            reader->decodedBytesCache.assign(b->bytes, b->bytes ? (b->bytes + b->length) : b->bytes);
+            } else {
+                while (reader->curNode && !reader->atEndElement) {
+                    WS_XML_NODE_TYPE nt = reader->curNode->pub.base.nodeType;
+                    if (nt == WS_XML_NODE_TYPE_CDATA || nt == WS_XML_NODE_TYPE_END_CDATA ||
+                        nt == WS_XML_NODE_TYPE_COMMENT) {
+                        WsReadNode(reader, error);
+                        continue;
+                    }
+                    break;
+                }
+                if (!reader->curNode || reader->atEndElement ||
+                    reader->curNode->pub.base.nodeType != WS_XML_NODE_TYPE_TEXT)
+                    break;
+                t = reader->curNode->pub.text.text;
+            }
+            if (t && t->textType == WS_XML_TEXT_TYPE_BASE64) {
+                const auto *b = (const WS_XML_BASE64_TEXT *)t;
+                reader->decodedBytesCache.assign(b->bytes, b->bytes ? (b->bytes + b->length) : b->bytes);
+            } else {
+                std::string b64;
+                HRESULT hr = reader_collect_text_utf8(reader, b64, false, error);
+                if (FAILED(hr)) return hr;
+                if (!base64_decode(b64.data(), b64.size(), reader->decodedBytesCache))
+                    return WS_E_INVALID_FORMAT;
+            }
             reader->bytesCacheValid = true;
             reader->bytesReadOffset = 0;
-            if (reader->inAttribute) reader->attrTextConsumed = true;
-            else WsReadNode(reader, error);
-        } else {
-            std::string b64;
-            HRESULT hr = reader_collect_text_utf8(reader, b64, true, error);
-            if (FAILED(hr)) return hr;
-            if (!base64_decode(b64.data(), b64.size(), reader->decodedBytesCache))
-                return WS_E_INVALID_FORMAT;
-            reader->bytesCacheValid = true;
-            reader->bytesReadOffset = 0;
         }
-    }
 
-    size_t avail = (reader->bytesReadOffset < reader->decodedBytesCache.size())
-        ? (reader->decodedBytesCache.size() - reader->bytesReadOffset) : 0;
-    ULONG copy = (ULONG)std::min<size_t>(avail, maxByteCount);
-    if (copy > 0) {
-        memcpy(bytes, reader->decodedBytesCache.data() + reader->bytesReadOffset, copy);
-        reader->bytesReadOffset += copy;
+        size_t avail = (reader->bytesReadOffset < reader->decodedBytesCache.size())
+            ? (reader->decodedBytesCache.size() - reader->bytesReadOffset) : 0;
+        ULONG copy = (ULONG)std::min<size_t>(avail, (size_t)(maxByteCount - total));
+        if (copy > 0) {
+            if (!bytes) return E_INVALIDARG;
+            memcpy((BYTE *)bytes + total, reader->decodedBytesCache.data() + reader->bytesReadOffset, copy);
+            total += copy;
+            reader->bytesReadOffset += copy;
+        }
+        if (total >= maxByteCount) break;
+        reader->bytesCacheValid = false;
+        reader->decodedBytesCache.clear();
+        reader->bytesReadOffset = 0;
+        if (reader->inAttribute) {
+            reader->attrTextConsumed = true;
+            break;
+        }
+        HRESULT hr = WsReadNode(reader, error);
+        if (FAILED(hr)) return hr;
     }
-    *actualByteCount = copy;
+    *actualByteCount = total;
     return S_OK;
 }
 

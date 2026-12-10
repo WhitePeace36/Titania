@@ -84,7 +84,7 @@ static ws_addrinfo *convert_ai(const addrinfo *res, bool drop_ipv6 = false)
         size_t cn = name ? strlen(name) + 1 : 0;
         uint8_t *blk = (uint8_t *)calloc(1, sizeof(ws_addrinfo) + a->ai_addrlen + cn + 8);
         ws_addrinfo *w = (ws_addrinfo *)blk;
-        w->ai_flags = a->ai_flags; w->ai_family = family_to_win(a->ai_family); w->ai_socktype = a->ai_socktype; w->ai_protocol = a->ai_protocol;
+        w->ai_flags = 0; w->ai_family = family_to_win(a->ai_family); w->ai_socktype = a->ai_socktype; w->ai_protocol = a->ai_protocol;
         w->ai_addrlen = a->ai_addrlen;
         w->ai_addr = blk + sizeof(ws_addrinfo);
         memcpy(w->ai_addr, a->ai_addr, a->ai_addrlen);
@@ -259,6 +259,10 @@ static int getaddrinfow_core(LPCWSTR node, LPCWSTR service, const ws_addrinfow *
     if (!out) return WSAEFAULT;
     *out = nullptr;
     if (!__atomic_load_n(&wsa_started, __ATOMIC_RELAXED)) return WSANOTINITIALISED;
+    if (hints && (hints->ai_flags & 0x00080000 /* AI_DISABLE_IDN_ENCODING */) && node) {
+        for (const WCHAR *p = node; *p; p++)
+            if (*p > 0x7F) return WSAHOST_NOT_FOUND;
+    }
     tt::U8 n(node), s(service);
     ws_addrinfo h = {}, *res = nullptr;
     if (hints) { h.ai_flags = hints->ai_flags; h.ai_family = hints->ai_family; h.ai_socktype = hints->ai_socktype; h.ai_protocol = hints->ai_protocol; }
@@ -317,8 +321,8 @@ WINAPI int tt_ws2::tt_getnameinfo(const void *sa, int salen, char *host, DWORD h
     return 0;
 }
 
-/* hostent with short fields (Windows layout), one per thread */
-static __thread struct { ws_hostent he; char name[256]; char *aliases[1]; char *addrs[17]; uint8_t data[16 * 16]; } host_buf;
+/* hostent with short fields (Windows XP+ packed layout: hostent, aliases, addr_list, addrs, name), one per thread */
+static __thread __attribute__((aligned(sizeof(void *)))) uint8_t host_buf[1024];
 
 static WINAPI ws_hostent *tt_gethostbyname(const char *name)
 {
@@ -328,19 +332,32 @@ static WINAPI ws_hostent *tt_gethostbyname(const char *name)
     h.ai_family = AF_INET; h.ai_socktype = SOCK_STREAM; h.ai_flags = AI_CANONNAME;
     int r = host_getaddrinfo(q, nullptr, &h, &res);
     if (r) { set_wsa(eai_to_wsa(r)); return nullptr; }
-    auto &b = host_buf;
-    memset(&b, 0, sizeof b);
-    snprintf(b.name, sizeof b.name, "%s", res->ai_canonname ? res->ai_canonname : q);
+    uint8_t ip_tmp[16 * 4];
     int k = 0;
     for (addrinfo *a = res; a && k < 16; a = a->ai_next) {
-        memcpy(b.data + k * 4, &((sockaddr_in *)a->ai_addr)->sin_addr, 4);
+        memcpy(ip_tmp + k * 4, &((sockaddr_in *)a->ai_addr)->sin_addr, 4);
         bool dup = false;
-        for (int j = 0; j < k; j++) if (!memcmp(b.data + j * 4, b.data + k * 4, 4)) dup = true;
-        if (!dup) { b.addrs[k] = (char *)b.data + k * 4; k++; }
+        for (int j = 0; j < k; j++) if (!memcmp(ip_tmp + j * 4, ip_tmp + k * 4, 4)) dup = true;
+        if (!dup) k++;
     }
+    const char *cname = res->ai_canonname ? res->ai_canonname : q;
+    memset(host_buf, 0, sizeof host_buf);
+    ws_hostent *he = (ws_hostent *)host_buf;
+    char **aliases = (char **)(he + 1);
+    aliases[0] = nullptr;
+    char **addrs = aliases + 1;
+    uint8_t *data = (uint8_t *)(addrs + k + 1);
+    for (int i = 0; i < k; i++) {
+        memcpy(data + i * 4, ip_tmp + i * 4, 4);
+        addrs[i] = (char *)(data + i * 4);
+    }
+    addrs[k] = nullptr;
+    char *name_dst = (char *)(data + k * 4);
+    size_t name_cap = (size_t)((host_buf + sizeof host_buf) - (uint8_t *)name_dst);
+    snprintf(name_dst, name_cap, "%s", cname);
     freeaddrinfo(res);
-    b.he.h_name = b.name; b.he.h_aliases = b.aliases; b.he.h_addrtype = AF_INET; b.he.h_length = 4; b.he.h_addr_list = b.addrs;
-    return &b.he;
+    he->h_name = name_dst; he->h_aliases = aliases; he->h_addrtype = AF_INET; he->h_length = 4; he->h_addr_list = addrs;
+    return he;
 }
 static WINAPI ws_hostent *tt_gethostbyaddr(const char *addr, int len, int type)
 {

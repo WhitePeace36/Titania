@@ -1110,12 +1110,33 @@ static bool load_res_url_bytes(const std::u16string &url, std::vector<uint8_t> &
 {
     /* Format: res://<module_path>/[<type>/]<name> */
     if (!starts_with_ci(url, u"res://")) return false;
-    std::u16string rest = url.substr(6);
+    std::u16string raw_rest = url.substr(6);
+    std::u16string rest;
+    rest.reserve(raw_rest.size());
+    auto hex_val = [](char16_t c) -> int {
+        if (c >= u'0' && c <= u'9') return (int)(c - u'0');
+        if (c >= u'a' && c <= u'f') return (int)(c - u'a' + 10);
+        if (c >= u'A' && c <= u'F') return (int)(c - u'A' + 10);
+        return -1;
+    };
+    for (size_t i = 0; i < raw_rest.size(); i++) {
+        if (raw_rest[i] == u'%' && i + 2 < raw_rest.size()) {
+            int hi = hex_val(raw_rest[i + 1]), lo = hex_val(raw_rest[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                rest.push_back((char16_t)((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        rest.push_back(raw_rest[i]);
+    }
     for (char16_t &c : rest) if (c == u'\\') c = u'/';
     size_t last_slash = rest.rfind(u'/');
     if (last_slash == std::u16string::npos || last_slash == 0 || last_slash + 1 >= rest.size()) return false;
 
     auto llx = lookup_api<HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD)>("kernel32", "LoadLibraryExW");
+    auto gmh = lookup_api<HMODULE (WINAPI *)(const WCHAR *)>("kernel32", "GetModuleHandleW");
+    auto gmf = lookup_api<DWORD (WINAPI *)(HMODULE, WCHAR *, DWORD)>("kernel32", "GetModuleFileNameW");
     auto fl  = lookup_api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary");
     auto fr  = lookup_api<HANDLE (WINAPI *)(HMODULE, const WCHAR *, const WCHAR *)>("kernel32", "FindResourceW");
     auto lr  = lookup_api<HANDLE (WINAPI *)(HMODULE, HANDLE)>("kernel32", "LoadResource");
@@ -1123,16 +1144,39 @@ static bool load_res_url_bytes(const std::u16string &url, std::vector<uint8_t> &
     auto sr  = lookup_api<DWORD (WINAPI *)(HMODULE, HANDLE)>("kernel32", "SizeofResource");
     if (!llx || !fl || !fr || !lr || !lkr || !sr) return false;
 
+    std::u16string exe_norm;
+    if (gmf) {
+        WCHAR exe_buf[1024];
+        DWORD elen = gmf(nullptr, exe_buf, 1024);
+        if (elen > 0 && elen < 1024) {
+            exe_norm.assign((const char16_t *)exe_buf, elen);
+            for (char16_t &c : exe_norm) if (c == u'\\') c = u'/';
+        }
+    }
+    auto open_mod = [&](const std::u16string &m, bool &need_free) -> HMODULE {
+        need_free = false;
+        if (gmh && !exe_norm.empty() && eq_ascii_ci(m, exe_norm.c_str())) {
+            HMODULE self = gmh(nullptr);
+            if (self) return self;
+        }
+        std::u16string m_bs = m;
+        for (char16_t &c : m_bs) if (c == u'/') c = u'\\';
+        HMODULE h = llx((const WCHAR *)m_bs.c_str(), nullptr, 0x02 /* LOAD_LIBRARY_AS_DATAFILE */);
+        if (h) need_free = true;
+        return h;
+    };
+
     std::u16string name_str = rest.substr(last_slash + 1);
     std::u16string type_str;
     std::u16string mod = rest.substr(0, last_slash);
-    HMODULE hm = llx((const WCHAR *)mod.c_str(), nullptr, 0x02 /* LOAD_LIBRARY_AS_DATAFILE */);
+    bool need_free = false;
+    HMODULE hm = open_mod(mod, need_free);
     if (!hm) {
         size_t prev_slash = mod.rfind(u'/');
         if (prev_slash != std::u16string::npos && prev_slash > 0 && prev_slash + 1 < mod.size()) {
             type_str = mod.substr(prev_slash + 1);
             mod = mod.substr(0, prev_slash);
-            hm = llx((const WCHAR *)mod.c_str(), nullptr, 0x02 /* LOAD_LIBRARY_AS_DATAFILE */);
+            hm = open_mod(mod, need_free);
         }
     }
     if (!hm) return false;
@@ -1164,7 +1208,7 @@ static bool load_res_url_bytes(const std::u16string &url, std::vector<uint8_t> &
             ok = true;
         }
     }
-    fl(hm);
+    if (need_free) fl(hm);
     return ok;
 }
 
@@ -3901,7 +3945,7 @@ public:
     }
 
     HRESULT WINAPI Start(const WCHAR *szUrl, IInternetProtocolSink_m *pOIProtSink,
-                         IInternetBindInfo_m *, DWORD, ULONG_PTR) override
+                         IInternetBindInfo_m *pOIBindInfo, DWORD, ULONG_PTR) override
     {
         if (!szUrl) return E_INVALIDARG;
         if (pOIProtSink && !probe_com_obj(pOIProtSink)) return E_INVALIDARG;
@@ -3966,8 +4010,27 @@ public:
             return S_OK;
         }
 
+        if (kind_ == ProtoKind::Mk) {
+            if (pOIBindInfo && probe_com_obj(pOIBindInfo)) {
+                DWORD bindf = 0;
+                uint8_t bi[128] = {};
+                ULONG cb = TT_64 ? 128 : 84;
+                memcpy(bi, &cb, sizeof cb);
+                pOIBindInfo->GetBindInfo(&bindf, bi);
+            }
+            if (!starts_with_ci(url, u"mk:")) return INET_E_INVALID_URL_m;
+            if (pOIProtSink) {
+                static const WCHAR kEmpty[] = { 0 };
+                static const WCHAR kMime[] = { 't','e','x','t','/','h','t','m','l', 0 };
+                pOIProtSink->ReportProgress(11 /* BINDSTATUS_SENDINGREQUEST */, kEmpty);
+                pOIProtSink->ReportProgress(BINDSTATUS_MIMETYPEAVAILABLE_m, kMime);
+                pOIProtSink->ReportResult(INET_E_RESOURCE_NOT_FOUND_m, 0, nullptr);
+            }
+            return INET_E_RESOURCE_NOT_FOUND_m;
+        }
+
         if (kind_ == ProtoKind::Js || kind_ == ProtoKind::Mailto || kind_ == ProtoKind::Sysimage ||
-            kind_ == ProtoKind::Mk || kind_ == ProtoKind::Cdl) {
+            kind_ == ProtoKind::Cdl) {
             pthread_mutex_lock(&mu_);
             data_.clear();
             pos_ = 0;

@@ -775,6 +775,8 @@ static inline int take_peek_err(tt_sock *s)
     pthread_mutex_unlock(&s->m);
     return pe;
 }
+static void reenable_locked(tt_sock *s, LONG bits, bool consumed, bool call_update);
+
 /* one attempt: 0 not ready, 1 finished (*st set), 2 moved to another socket's queue */
 static int attempt(tt_sock *s, sock_op *op, DWORD *st)
 {
@@ -791,8 +793,12 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
             if (r == 0 || (r < 0 && errno == ENOTCONN)) {
                 if (int pe = take_peek_err_locked(s)) { *st = errno_status(pe); return 1; }
             }
-            if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
+            if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                reenable_locked(s, WS_FD_READ | WS_FD_OOB, false, false);
+                return 0;
+            }
             if (r < 0) { *st = errno_status(errno); return 1; }
+            reenable_locked(s, WS_FD_READ | WS_FD_OOB, false, false);
             op->done = 0;
             if (op->msg) op->msg->dwFlags = 0;
             *st = 0;
@@ -803,7 +809,12 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         if (op->from) { m.msg_name = &ss; m.msg_namelen = sizeof ss; }
         if (op->msg) { m.msg_control = cbuf; m.msg_controllen = sizeof cbuf; }
         ssize_t r;
-        if (udp_icmp_recv_pending(s)) { *st = errno_status(errno); return 1; }
+        if (udp_icmp_recv_pending(s)) {
+            int pe = errno;
+            reenable_locked(s, WS_FD_READ | WS_FD_OOB, true, false);
+            *st = errno_status(pe);
+            return 1;
+        }
         for (;;) {
             do r = recvmsg(fd, &m, op->flags | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
             if (r >= 0) break;
@@ -814,8 +825,17 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         if (r == 0 || (r < 0 && errno == ENOTCONN)) {
             if (int pe = take_peek_err_locked(s)) { *st = errno_status(pe); return 1; }
         }
-        if (r < 0 && errno == EAGAIN) return 0;
-        if (r < 0) { *st = errno_status(errno); return 1; }
+        if (r < 0 && errno == EAGAIN) {
+            reenable_locked(s, WS_FD_READ | WS_FD_OOB, false, false);
+            return 0;
+        }
+        if (r < 0) {
+            int e = errno;
+            if (e == ECONNRESET && is_udp(s)) reenable_locked(s, WS_FD_READ | WS_FD_OOB, true, false);
+            *st = errno_status(e);
+            return 1;
+        }
+        reenable_locked(s, WS_FD_READ | WS_FD_OOB, !(op->flags & MSG_PEEK), false);
         op->done = (size_t)r;
         if (op->from && op->fromlen) addr_out(&ss, m.msg_namelen, op->from, op->fromlen);
         bool trunc = (m.msg_flags & MSG_TRUNC) && s->type != SOCK_STREAM;
@@ -849,7 +869,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
             if (!op->ctl.empty()) { m.msg_control = op->ctl.data(); m.msg_controllen = op->ctl.size(); }
             ssize_t r;
             do r = sendmsg(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (op->flags & MSG_OOB)); while (r < 0 && (errno == EINTR || udp_icmp_send(s, fd, errno)));
-            if (r < 0 && errno == EAGAIN) return 0;
+            if (r < 0 && errno == EAGAIN) { reenable_locked(s, WS_FD_WRITE, true, false); return 0; }
             if (r < 0) { *st = errno_status(errno == EPIPE && __atomic_load_n(&s->wr_shut, __ATOMIC_RELAXED) ? ESHUTDOWN : errno); return 1; }
             op->done += (size_t)r;
             if (op->done >= op->total || s->type != SOCK_STREAM) { *st = 0; return 1; }   /* stream sends complete when all is sent */
@@ -1138,6 +1158,7 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         if (ctl_len) op->ctl.assign(ctl, ctl + ctl_len);
         s->wq.push_back(op);
         __atomic_store_n(&s->wq_len, (uint32_t)s->wq.size(), __ATOMIC_RELEASE);
+        reenable_locked(s, WS_FD_WRITE, true, false);
         update_interest(s);
         pthread_mutex_unlock(&s->m);
         set_wsa(WSA_IO_PENDING);
@@ -1184,6 +1205,7 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
     if (ctl_len) op->ctl.assign(ctl, ctl + ctl_len);
     s->wq.push_back(op);
     __atomic_store_n(&s->wq_len, (uint32_t)s->wq.size(), __ATOMIC_RELEASE);
+    reenable_locked(s, WS_FD_WRITE, true, false);
     update_interest(s);
     pthread_mutex_unlock(&s->m);
     set_wsa(WSA_IO_PENDING);
@@ -1214,6 +1236,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
          * stuck at S_PENDING. */
         if (udp_icmp_recv_pending(s)) {
             DWORD st = errno_status(errno);
+            reenable(s, WS_FD_READ | WS_FD_OOB, true);
             ov->InternalHigh = 0;
             __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
             tt_ov_wake_if_needed(ov);
@@ -1242,6 +1265,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                 ctrunc = (wf & WMSG_CTRUNC) != 0;
             }
             DWORD st = (trunc || ctrunc) ? S_BUFFER_OVERFLOW : 0;
+            reenable(s, WS_FD_READ | WS_FD_OOB, !(flags & MSG_PEEK));
             if (bytes) *bytes = (DWORD)r;
             finish_inline(owner, ov, (ws_cb)cb, st, (DWORD)r);
             int e = status_wsa(st);
@@ -1249,7 +1273,9 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             return 0;
         }
         if (errno != EAGAIN) {
-            DWORD st = errno_status(errno);
+            int e = errno;
+            DWORD st = errno_status(e);
+            if (e == ECONNRESET) reenable(s, WS_FD_READ | WS_FD_OOB, true);
             ov->InternalHigh = 0;
             __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
             tt_ov_wake_if_needed(ov);
@@ -1262,6 +1288,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
          * and recorded a port-unreachable reset while our lock-free recvmsg returned EAGAIN. */
         if (s->rq.empty() && udp_icmp_recv_pending(s)) {
             DWORD st = errno_status(errno);
+            reenable_locked(s, WS_FD_READ | WS_FD_OOB, true, true);
             pthread_mutex_unlock(&s->m);
             ov->InternalHigh = 0;
             __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
@@ -1278,6 +1305,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         op->from = from; op->fromlen = fromlen; op->msg = msg;
         s->rq.push_back(op);
         __atomic_store_n(&s->rq_len, (uint32_t)s->rq.size(), __ATOMIC_RELEASE);
+        reenable_locked(s, WS_FD_READ | WS_FD_OOB, false, false);
         update_interest(s);
         pthread_mutex_unlock(&s->m);
         set_wsa(WSA_IO_PENDING);
@@ -1299,6 +1327,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             }
             if (r >= 0) {
                 if (msg) msg->dwFlags = 0;
+                reenable_locked(s, WS_FD_READ | WS_FD_OOB, false, true);
                 pthread_mutex_unlock(&s->m);
                 if (bytes) *bytes = 0;
                 finish_inline(owner, ov, (ws_cb)cb, 0, 0);
@@ -1315,6 +1344,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         } else {
             if (udp_icmp_recv_pending(s)) {
                 DWORD st = errno_status(errno);
+                reenable_locked(s, WS_FD_READ | WS_FD_OOB, true, true);
                 pthread_mutex_unlock(&s->m);
                 __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
                 tt_ov_wake_if_needed(ov);
@@ -1346,6 +1376,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                     ctrunc = (wf & WMSG_CTRUNC) != 0;
                 }
                 DWORD st = (trunc || ctrunc) ? S_BUFFER_OVERFLOW : 0;
+                reenable_locked(s, WS_FD_READ | WS_FD_OOB, !(flags & MSG_PEEK), true);
                 pthread_mutex_unlock(&s->m);
                 if (bytes) *bytes = (DWORD)r;
                 finish_inline(owner, ov, (ws_cb)cb, st, (DWORD)r);
@@ -1354,7 +1385,9 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                 return 0;
             }
             if (errno != EAGAIN) {
-                DWORD st = errno_status(errno);
+                int e = errno;
+                DWORD st = errno_status(e);
+                if (e == ECONNRESET && is_udp(s)) reenable_locked(s, WS_FD_READ | WS_FD_OOB, true, true);
                 pthread_mutex_unlock(&s->m);
                 __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
                 tt_ov_wake_if_needed(ov);
@@ -1369,6 +1402,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
     op->from = from; op->fromlen = fromlen; op->msg = msg;
     s->rq.push_back(op);
     __atomic_store_n(&s->rq_len, (uint32_t)s->rq.size(), __ATOMIC_RELEASE);
+    reenable_locked(s, WS_FD_READ | WS_FD_OOB, false, false);
     update_interest(s);
     pthread_mutex_unlock(&s->m);
     set_wsa(WSA_IO_PENDING);
@@ -1393,6 +1427,7 @@ int tt_ws2::submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes)
         int a = attempt(s, op, &st);
         if (a == 2) { pthread_mutex_unlock(&s->m); set_wsa(WSA_IO_PENDING); return SOCKET_ERROR; }
         if (a == 1) {
+            if (selected(s) && (!s->ev || s->ev->sh || s->hwnd)) update_interest(s);
             pthread_mutex_unlock(&s->m);
             int e = status_wsa(st);
             if (st && st != S_BUFFER_OVERFLOW) {   /* failed at once: no completion */
@@ -1779,6 +1814,44 @@ void tt_sock_ev_flush(tt_object *ev)
  *   burst from N epoll_ctl(MOD) + N reactor wakeups into 1.
  * consumed == false (e.g. EAGAIN): NEVER wipe s->recorded for an event the reactor just recorded
  *   after our syscall returned EAGAIN, and flush any deferred re-arm into epoll now. */
+static void reenable_locked(tt_sock *s, LONG bits, bool consumed, bool call_update)
+{
+    if (consumed) {
+        __atomic_store_n(&s->recorded, s->recorded & ~bits, __ATOMIC_RELAXED);   /* a recorded but unread event of these kinds is gone, too */
+        if (s->ev && !s->ev->sh && !s->hwnd && (bits & ~(WS_FD_READ | WS_FD_OOB)) == 0) {
+            if ((s->enabled & bits) != bits || s->quiet) {
+                LONG prev = s->deferred_reenable;
+                LONG next = prev | bits;
+                if (next != prev) {
+                    /* Publish deferred_reenable BEFORE sock_ev_dirty (C1), then Dekker-check
+                     * wait_head with SEQ_CST so an already-sleeping waiter is never stranded (C2). */
+                    __atomic_store_n(&s->deferred_reenable, next, __ATOMIC_RELEASE);
+                    if (!prev) __atomic_add_fetch(&s->ev->sock_ev_dirty, 1, __ATOMIC_SEQ_CST);
+                    else __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                } else {
+                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                }
+                if (call_update && __atomic_load_n(&s->ev->wait_head, __ATOMIC_SEQ_CST) != nullptr)
+                    flush_deferred_locked(s);
+            }
+            return;
+        }
+        __atomic_store_n(&s->enabled, s->enabled | bits, __ATOMIC_RELAXED);
+    } else {
+        LONG def = s->deferred_reenable;
+        if (def) {
+            __atomic_store_n(&s->deferred_reenable, (LONG)0, __ATOMIC_RELEASE);
+            if (s->ev) __atomic_sub_fetch(&s->ev->sock_ev_dirty, 1, __ATOMIC_RELEASE);
+        }
+        LONG en = (bits | def) & ~s->recorded;
+        if (!def && (s->enabled & en) == en && !s->quiet) return;
+        __atomic_store_n(&s->enabled, s->enabled | en, __ATOMIC_RELAXED);
+    }
+    if (selected(s)) {
+        __atomic_store_n(&s->quiet, false, __ATOMIC_RELAXED);
+        if (call_update) update_interest(s);
+    }
+}
 void tt_ws2::reenable(tt_sock *s, LONG bits, bool consumed)
 {
     if (!consumed) {
@@ -1798,39 +1871,7 @@ void tt_ws2::reenable(tt_sock *s, LONG bits, bool consumed)
             return;
     }
     pthread_mutex_lock(&s->m);
-    if (consumed) {
-        __atomic_store_n(&s->recorded, s->recorded & ~bits, __ATOMIC_RELAXED);   /* a recorded but unread event of these kinds is gone, too */
-        if (s->ev && !s->ev->sh && !s->hwnd && (bits & ~(WS_FD_READ | WS_FD_OOB)) == 0) {
-            if ((s->enabled & bits) != bits || s->quiet) {
-                LONG prev = s->deferred_reenable;
-                LONG next = prev | bits;
-                if (next != prev) {
-                    /* Publish deferred_reenable BEFORE sock_ev_dirty (C1), then Dekker-check
-                     * wait_head with SEQ_CST so an already-sleeping waiter is never stranded (C2). */
-                    __atomic_store_n(&s->deferred_reenable, next, __ATOMIC_RELEASE);
-                    if (!prev) __atomic_add_fetch(&s->ev->sock_ev_dirty, 1, __ATOMIC_SEQ_CST);
-                    else __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                } else {
-                    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-                }
-                if (__atomic_load_n(&s->ev->wait_head, __ATOMIC_SEQ_CST) != nullptr)
-                    flush_deferred_locked(s);
-            }
-            pthread_mutex_unlock(&s->m);
-            return;
-        }
-        __atomic_store_n(&s->enabled, s->enabled | bits, __ATOMIC_RELAXED);
-    } else {
-        LONG def = s->deferred_reenable;
-        if (def) {
-            __atomic_store_n(&s->deferred_reenable, (LONG)0, __ATOMIC_RELEASE);
-            if (s->ev) __atomic_sub_fetch(&s->ev->sock_ev_dirty, 1, __ATOMIC_RELEASE);
-        }
-        LONG en = (bits | def) & ~s->recorded;
-        if (!def && (s->enabled & en) == en && !s->quiet) { pthread_mutex_unlock(&s->m); return; }
-        __atomic_store_n(&s->enabled, s->enabled | en, __ATOMIC_RELAXED);
-    }
-    if (selected(s)) { __atomic_store_n(&s->quiet, false, __ATOMIC_RELAXED); update_interest(s); }
+    reenable_locked(s, bits, consumed, true);
     pthread_mutex_unlock(&s->m);
 }
 int tt_ws2::connect_result_locked(tt_sock *s)

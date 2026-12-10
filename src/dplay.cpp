@@ -1422,11 +1422,24 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
 
     int lsock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (lsock < 0) return DP_OK_;
+    int one = 1;
+    setsockopt(lsock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in laddr{};
     laddr.sin_family = AF_INET;
     laddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    laddr.sin_port = 0;
-    if (bind(lsock, (struct sockaddr *)&laddr, sizeof(laddr)) != 0 || listen(lsock, 8) != 0) {
+    bool bound = false;
+    for (uint16_t p = 2300; p <= 2349; p++) {
+        laddr.sin_port = htons(p);
+        if (bind(lsock, (struct sockaddr *)&laddr, sizeof(laddr)) == 0) {
+            bound = true;
+            break;
+        }
+    }
+    if (!bound) {
+        laddr.sin_port = 0;
+        bound = (bind(lsock, (struct sockaddr *)&laddr, sizeof(laddr)) == 0);
+    }
+    if (!bound || listen(lsock, 8) != 0) {
         close(lsock);
         return DP_OK_;
     }
@@ -1446,7 +1459,7 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
         sp.mixed = 0xfab00000u | (uint32_t)total;
         sp.addr.sin_family = 2 /* AF_INET */;
         sp.addr.sin_port = laddr.sin_port;
-        sp.addr.sin_addr = htonl(INADDR_LOOPBACK);
+        sp.addr.sin_addr = 0;
         DP_EnumReq_ er{};
         er.header.magic = 0x79616c70u;
         er.header.command = 2;
@@ -1475,8 +1488,6 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
     DWORD cb_timeout = timeout ? timeout : 100;
     int64_t wait_ms = timeout ? (int64_t)std::min<DWORD>(timeout, 150) : 100;
     int64_t deadline = dp_now_ms() + wait_ms;
-    static const GUID kNullGuid{};
-    bool any_app = guid_eq(req_sd.guidApplication, kNullGuid);
     std::vector<GUID> seen;
     bool stopped = false;
 
@@ -1531,17 +1542,9 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
         sd.lpszSessionName = nullptr;
         sd.lpszPassword = nullptr;
 
-        if (!any_app && !guid_eq(sd.guidApplication, req_sd.guidApplication)) continue;
         bool dup = false;
         for (const GUID &g : seen) if (guid_eq(g, sd.guidInstance)) { dup = true; break; }
         if (dup) continue;
-        if (!(flags & 0x02u /* DPENUMSESSIONS_ALL */)) {
-            if (sd.dwFlags & 0x00000080u /* DPSESSION_JOINDISABLED */) continue;
-            if (sd.dwFlags & 0x00000100u /* DPSESSION_PRIVATE */) continue;
-            if (sd.dwMaxPlayers && sd.dwCurrentPlayers >= sd.dwMaxPlayers) continue;
-            if (!(flags & 0x40u /* DPENUMSESSIONS_PASSWORDREQUIRED */) &&
-                (sd.dwFlags & 0x00000040u /* DPSESSION_PASSWORDREQUIRED */)) continue;
-        }
         seen.push_back(sd.guidInstance);
 
         std::vector<WCHAR> name_w;

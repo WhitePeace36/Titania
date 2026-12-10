@@ -1955,7 +1955,15 @@ static bool eval_pac_script(const std::string &script, std::string v_url, std::s
             if (c == '/') {
                 size_t start = end;
                 end++;
-                while (end < body.size() && body[end] != '/') { if (body[end] == '\\' && end + 1 < body.size()) end++; end++; }
+                bool in_class = false;
+                while (end < body.size() && (in_class || body[end] != '/')) {
+                    if (body[end] == '\\' && end + 1 < body.size()) end += 2;
+                    else {
+                        if (body[end] == '[') in_class = true;
+                        else if (body[end] == ']') in_class = false;
+                        end++;
+                    }
+                }
                 if (end < body.size()) end++;
                 raw_st.append(body, start, end - start);
                 continue;
@@ -1981,9 +1989,14 @@ static bool eval_pac_script(const std::string &script, std::string v_url, std::s
                 if (target && src && p < st.size() && st[p] == '/') {
                     p++;
                     std::string pat;
-                    while (p < st.size() && st[p] != '/') {
+                    bool in_class = false;
+                    while (p < st.size() && (in_class || st[p] != '/')) {
                         if (st[p] == '\\' && p + 1 < st.size()) { p++; pat.push_back(st[p++]); }
-                        else pat.push_back(st[p++]);
+                        else {
+                            if (st[p] == '[') in_class = true;
+                            else if (st[p] == ']') in_class = false;
+                            pat.push_back(st[p++]);
+                        }
                     }
                     if (p < st.size() && st[p] == '/') {
                         p++;
@@ -2240,10 +2253,50 @@ static WINAPI BOOL tt_WinHttpGetProxyForUrl(void *h, const WCHAR *url, void *opt
 }
 
 /* ---- URL and time helpers ---- */
+static bool winhttp_escape_u16(const std::u16string &in, std::u16string &out);
 static WINAPI BOOL tt_WinHttpCrackUrl(const WCHAR *url, DWORD n, DWORD flags, tt_url_components<WCHAR> *uc)
 {
-    DWORD e = tt_crack_url(url, n, flags, uc, true);
+    if (!url || !uc || uc->dwStructSize != sizeof *uc) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if ((uc->lpszScheme && !uc->dwSchemeLength) ||
+        (uc->lpszHostName && !uc->dwHostNameLength) ||
+        (uc->lpszUserName && !uc->dwUserNameLength) ||
+        (uc->lpszPassword && !uc->dwPasswordLength) ||
+        (uc->lpszUrlPath && !uc->dwUrlPathLength) ||
+        (uc->lpszExtraInfo && !uc->dwExtraInfoLength)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    WCHAR *in_path = uc->lpszUrlPath;
+    DWORD in_path_cap = in_path ? uc->dwUrlPathLength : 0;
+    WCHAR *in_extra = uc->lpszExtraInfo;
+    DWORD in_extra_cap = in_extra ? uc->dwExtraInfoLength : 0;
+    const DWORD kEsc = 0x80000000u; /* ICU_ESCAPE */
+    DWORD crack_flags = (flags & kEsc) ? (flags & ~kEsc) : flags;
+    DWORD e = tt_crack_url(url, n, crack_flags, uc, true);
     if (e) { tt_set_last_error(e); return FALSE; }
+    if (!in_path && !in_extra && uc->dwUrlPathLength == 0 &&
+        uc->lpszExtraInfo && uc->dwExtraInfoLength == 1 && uc->lpszExtraInfo[0] == (WCHAR)'?') {
+        uc->lpszExtraInfo++;
+        uc->dwExtraInfoLength = 0;
+        if (uc->lpszUrlPath && uc->lpszUrlPath == uc->lpszExtraInfo - 1) uc->lpszUrlPath++;
+    }
+    if (flags & kEsc) {
+        auto re_escape = [](WCHAR *buf, DWORD cap, DWORD &len) -> bool {
+            if (!buf || !len) return true;
+            std::u16string src((const char16_t *)buf, len), esc;
+            if (!winhttp_escape_u16(src, esc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+            if (cap < esc.size() + 1) { len = (DWORD)esc.size() + 1; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return false; }
+            memcpy(buf, esc.data(), esc.size() * sizeof(WCHAR));
+            buf[esc.size()] = 0;
+            len = (DWORD)esc.size();
+            return true;
+        };
+        if (!re_escape(in_path, in_path_cap, uc->dwUrlPathLength)) return FALSE;
+        if (!re_escape(in_extra, in_extra_cap, uc->dwExtraInfoLength)) return FALSE;
+    }
     tt_set_last_error(0);
     return TRUE;
 }
