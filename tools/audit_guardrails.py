@@ -163,8 +163,7 @@ recurring across new code:
  37. signal-handler-unsafe-call:
        Flags async-signal-unsafe calls (`malloc`/`calloc`/`realloc`/`free`/
        `new`/`delete`/`pthread_mutex_lock`/`ScopedLock`/`fprintf`/`printf`/
-       `std::string`/`push_back`/`tt_log`) inside `sa_handler`/`sa_sigaction`
-       signal handlers.
+       `std::string`/`push_back`) inside `sa_handler`/`sa_sigaction` handlers.
  38. static-com-global-dtor:
        Flags static or file/namespace-scope `tt::ComPtr<...>` (or STL containers
        holding `ComPtr<...>`) whose `__cxa_atexit` destructors call COM
@@ -1477,18 +1476,20 @@ def _extract_balanced_braces(text: str, open_idx: int) -> int:
 
 
 def _flatten_class_top_level(class_body: str) -> str:
-    """Keep only depth-1 member declarations of a `{ ... }` class body, replacing nested `{ ... }` with `;`."""
+    """Keep only depth-1 member declarations of a `{ ... }` class body, preserving exact offsets and newlines."""
     out: List[str] = []
     depth = 0
     for ch in class_body:
         if ch == "{":
             depth += 1
-            if depth == 2:
-                out.append(";")
+            out.append(";" if depth == 2 else " ")
         elif ch == "}":
             depth -= 1
-        elif depth == 1:
+            out.append(" ")
+        elif depth == 1 or ch == "\n":
             out.append(ch)
+        else:
+            out.append(" ")
     return "".join(out)
 
 
@@ -4051,7 +4052,7 @@ def check_long_in_win32_struct(files: Sequence[Tuple[str, str]], cache: "CodeCac
             if lm:
                 sname = sm.group(1) or "<anon>"
                 fname = lm.group(1)
-                line = _line_no(no_str, sm.end() - 1 + lm.start())
+                line = _line_no(no_str, sm.end() - 1 + lm.start(1))
                 findings.append(Finding(
                     check="long-in-win32-struct",
                     path=rel,
@@ -4139,8 +4140,6 @@ def check_unhandled_eintr_syscall(files: Sequence[Tuple[str, str]], cache: "Code
                     continue
                 if cname in ("poll", "epoll_wait") and args[-1].strip() == "0":
                     continue
-                if cname == "read" and ("eventfd" in body or "pipe" in body) and "O_NONBLOCK" in body:
-                    continue
                 if cname in ("read", "write", "recvmsg", "sendmsg", "accept4") and ("SOCK_NONBLOCK" in body or "O_NONBLOCK" in body or "EFD_NONBLOCK" in body):
                     continue
                 # Exempt tiny passthrough wrappers that return the raw syscall result directly to caller
@@ -4168,10 +4167,10 @@ def check_unhandled_eintr_syscall(files: Sequence[Tuple[str, str]], cache: "Code
 _C37_REG_RE = re.compile(r'\.\s*sa_(?:handler|sigaction)\s*=\s*(?:(?:\([^)]*\)\s*)?&?\s*([A-Za-z_]\w*)|(\[[^\]]*\]\s*\([^)]*\)\s*\{))')
 _C37_SKIP_HANDLERS = frozenset(("SIG_DFL", "SIG_IGN", "SIG_ERR", "NULL", "nullptr", "h", "prev", "old", "fn", "cb"))
 _C37_UNSAFE_RE = re.compile(
-    r'\b(malloc|calloc|realloc|free|pthread_mutex_lock|ScopedLock|fprintf|printf)\s*\(|'
-    r'\b(std::string)\b|'
-    r'\.\s*(push_back|emplace_back)\s*\(|'
-    r'(?<!\.)(?<!->)\b(new|delete)\s+(?!\()'
+    r'\b(malloc|calloc|realloc|free|pthread_mutex_lock|fprintf|printf)\s*\(|'
+    r'\b(std::string|ScopedLock)\b|'
+    r'(?:\.|->)\s*(push_back|emplace_back)\s*\(|'
+    r'(?<!\.)(?<!->)\b(new|delete)(?:\s*\[\s*\])?\s+(?!\()'
 )
 
 
@@ -4308,16 +4307,16 @@ _C39_LOADER_LOCK_FAST_RE = re.compile(
     r'pthread_mutex_lock\s*\(\s*&\s*(?:tt_)?loader_lock\b)'
 )
 _C39_HAZARD_FAST_RE = re.compile(
-    r'\b(?:WaitForSingleObject|WaitForMultipleObjects|pthread_join|tt_futex_wait|'
-    r'LoadLibrary[AW]?|LoadLibraryEx[AW]?|tt_load_library)\s*\('
+    r'\b(?:(?:tt_)?WaitForSingleObject(?:Ex)?|(?:tt_)?WaitForMultipleObjects(?:Ex)?|'
+    r'pthread_join|tt_futex_wait|(?:tt_)?LoadLibrary(?:Ex)?[AW]?|tt_load_library)\s*\('
 )
 _C39_LOADER_LOCK_TOK_RE = re.compile(
     r'\{|\}|'
-    r'\b(?:tt::)?ScopedLock\s+([A-Za-z_]\w*)\s*[({]\s*(?:tt_)?loader_lock\b|'
+    r'\b(?:tt::)?ScopedLock\s+([A-Za-z_]\w*)\s*(?=[({]\s*(?:tt_)?loader_lock\b)|'
     r'\b([A-Za-z_]\w*)\s*\.\s*(unlock|lock)\s*\(\s*\)|'
     r'\bpthread_mutex_(lock|unlock)\s*\(\s*&\s*(?:tt_)?loader_lock\b|'
-    r'\b(WaitForSingleObject|WaitForMultipleObjects|pthread_join|tt_futex_wait|'
-    r'LoadLibrary[AW]?|LoadLibraryEx[AW]?|tt_load_library)\s*\('
+    r'\b((?:tt_)?WaitForSingleObject(?:Ex)?|(?:tt_)?WaitForMultipleObjects(?:Ex)?|'
+    r'pthread_join|tt_futex_wait|(?:tt_)?LoadLibrary(?:Ex)?[AW]?|tt_load_library)\s*\('
 )
 
 
@@ -5222,24 +5221,37 @@ def run_self_test() -> int:
                '    return (DWORD)(uintptr_t)p;\n'
                '}\n'
                'TT_EXPORTS("kernel32", bad_c26_tab, TT_X(BadRawCstrApi), TT_X(BadPseudoProc), TT_X(GetBadSizeQuery), TT_X(GetBadSizeTypedef))\n')
-        # Checks 33-39 violations
+        # Checks 33-39 violations (incl. multi-line nested blocks to verify exact line numbers)
         _write(bad_root, "src/bad_c33_c39.cpp",
-               'namespace bad33 {\n'
-               'struct IBadAbi : tt::IUnknown {\n'
-               '    virtual HRESULT MissingWinapi(int x) = 0;\n'
-               '};\n'
-               '}\n'
-               'static BOOL tt_MissingWinapiExport(int x) { return x != 0; }\n'
-               'static void bad_wchar_fn(void) {\n'
-               '    const wchar_t *p = nullptr;\n'
-               '    const void *lit = L"bad";\n'
-               '    size_t n = wcslen(p);\n'
-               '    (void)lit; (void)n;\n'
-               '}\n'
-               '#pragma pack(push, 1)\n'
-               'struct BadPackedLong { DWORD a; unsigned long bad_field; };\n'
-               '#pragma pack(pop)\n'
-               'struct BadWin32Long { HANDLE h; long bad_long; };\n'
+               'namespace bad33 {\n'                         # L1
+               'struct IBadAbi : tt::IUnknown {\n'           # L2
+               '    void helper() {\n'                       # L3
+               '        int a = 1;\n'                        # L4
+               '        (void)a;\n'                          # L5
+               '    }\n'                                     # L6
+               '    virtual HRESULT MissingWinapi(int x) = 0;\n'  # L7
+               '};\n'                                        # L8
+               '}\n'                                         # L9
+               'static BOOL tt_MissingWinapiExport(int x) { return x != 0; }\n'  # L10
+               'static void bad_wchar_fn(void) {\n'          # L11
+               '    const wchar_t *p = nullptr;\n'           # L12
+               '    const void *lit = L"bad";\n'             # L13
+               '    size_t n = wcslen(p);\n'                 # L14
+               '    (void)lit; (void)n;\n'                   # L15
+               '}\n'                                         # L16
+               '#pragma pack(push, 1)\n'                     # L17
+               'struct BadPackedLong {\n'                    # L18
+               '    DWORD a;\n'                              # L19
+               '    unsigned long bad_field;\n'              # L20
+               '};\n'                                        # L21
+               '#pragma pack(pop)\n'                         # L22
+               'struct BadWin32Long {\n'                     # L23
+               '    struct Nested {\n'                       # L24
+               '        int x;\n'                            # L25
+               '    } n;\n'                                  # L26
+               '    HANDLE h;\n'                             # L27
+               '    long bad_long;\n'                        # L28
+               '};\n'                                        # L29
                'static int bad_eintr_poll(struct pollfd *pfd) {\n'
                '    int r = poll(pfd, 1, 1000);\n'
                '    return r < 0 ? -1 : r;\n'
@@ -5248,14 +5260,23 @@ def run_self_test() -> int:
                '    void *p = malloc(16);\n'
                '    (void)sig; (void)p;\n'
                '}\n'
+               'static void bad_sig_scoped_lock(int sig) {\n'
+               '    tt::ScopedLock l(mu);\n'
+               '    (void)sig;\n'
+               '}\n'
                'static void install_bad_sig(void) {\n'
                '    struct sigaction sa = {};\n'
                '    sa.sa_handler = bad_sig_handler;\n'
+               '    sa.sa_handler = bad_sig_scoped_lock;\n'
                '}\n'
                'static tt::ComPtr<tt::IUnknown> g_bad_static_comptr;\n'
                'tt::ComPtr<tt::IUnknown> g_bad_global_comptr;\n'
                'static void bad_loader_wait(HANDLE h) {\n'
                '    tt::ScopedLock l(tt_loader_lock);\n'
+               '    WaitForSingleObject(h, 1000);\n'
+               '}\n'
+               'static void bad_loader_braced_lock(HANDLE h) {\n'
+               '    tt::ScopedLock l{tt_loader_lock};\n'
                '    WaitForSingleObject(h, 1000);\n'
                '}\n'
                'static void bad_loader_recurse(const char *dll) {\n'
@@ -5470,10 +5491,11 @@ def run_self_test() -> int:
             f"check 32 catches narrowing (DWORD)(uintptr_t)p outside 32-bit guard (got {sorted(c32_keys)})",
         )
         c33 = by_check.get("missing-winapi-on-export", [])
-        c33_keys = {f.key for f in c33}
+        c33_map = {f.key: f.line for f in c33}
         expect(
-            {"tt_MissingWinapiExport:export", "IBadAbi::MissingWinapi:com_virtual"}.issubset(c33_keys),
-            f"check 33 catches missing WINAPI on TT_EXPORTS and COM virtual method (got {sorted(c33_keys)})",
+            c33_map.get("tt_MissingWinapiExport:export") == 10
+            and c33_map.get("IBadAbi::MissingWinapi:com_virtual") == 7,
+            f"check 33 catches missing WINAPI on TT_EXPORTS and COM virtual method with exact line after nested block (got {c33_map})",
         )
         c34 = by_check.get("wchar-t-on-linux", [])
         c34_keys = {f.key for f in c34}
@@ -5482,10 +5504,10 @@ def run_self_test() -> int:
             f"check 34 catches wchar_t, glibc wcslen, and L\"...\" wide literal (got {sorted(c34_keys)})",
         )
         c35 = by_check.get("long-in-win32-struct", [])
-        c35_keys = {f.key for f in c35}
+        c35_map = {f.key: f.line for f in c35}
         expect(
-            c35_keys == {"BadPackedLong:bad_field", "BadWin32Long:bad_long"},
-            f"check 35 catches host long/unsigned long in packed and Win32 structs (got {sorted(c35_keys)})",
+            c35_map == {"BadPackedLong:bad_field": 20, "BadWin32Long:bad_long": 28},
+            f"check 35 catches host long/unsigned long in packed and Win32 structs with exact line numbers (got {c35_map})",
         )
         c36 = by_check.get("unhandled-eintr-syscall", [])
         c36_keys = {f.key for f in c36}
@@ -5496,8 +5518,8 @@ def run_self_test() -> int:
         c37 = by_check.get("signal-handler-unsafe-call", [])
         c37_keys = {f.key for f in c37}
         expect(
-            c37_keys == {"bad_sig_handler:malloc"},
-            f"check 37 catches async-signal-unsafe malloc() inside sa_handler (got {sorted(c37_keys)})",
+            c37_keys == {"bad_sig_handler:malloc", "bad_sig_scoped_lock:ScopedLock"},
+            f"check 37 catches async-signal-unsafe malloc() and ScopedLock inside sa_handler (got {sorted(c37_keys)})",
         )
         c38 = by_check.get("static-com-global-dtor", [])
         c38_keys = {f.key for f in c38}
@@ -5508,8 +5530,12 @@ def run_self_test() -> int:
         c39 = by_check.get("loader-lock-hazard", [])
         c39_keys = {f.key for f in c39}
         expect(
-            c39_keys == {"bad_loader_wait:WaitForSingleObject", "bad_loader_recurse:LoadLibraryA"},
-            f"check 39 catches WaitForSingleObject and LoadLibraryA under tt_loader_lock (got {sorted(c39_keys)})",
+            c39_keys == {
+                "bad_loader_wait:WaitForSingleObject",
+                "bad_loader_braced_lock:WaitForSingleObject",
+                "bad_loader_recurse:LoadLibraryA",
+            },
+            f"check 39 catches WaitForSingleObject (paren + braced ScopedLock) and LoadLibraryA under tt_loader_lock (got {sorted(c39_keys)})",
         )
 
         # 2b. L1: Baseline loading/matching self-test (exact match, line-shift stability, new violation, stale entry)
