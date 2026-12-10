@@ -338,7 +338,7 @@ void serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
     if (!st) r.len += msg.BufferLength;
     /* (test hook, tests/run_tests.sh rpcndr: the reply leaves this many ms late, a server's exit must still wait) */
     static const int reply_delay = getenv("TITANIA_TEST_HOOKS") && getenv("TITANIA_TEST_RPC_REPLY_DELAY") ? atoi(getenv("TITANIA_TEST_RPC_REPLY_DELAY")) : 0;
-    if (__builtin_expect(reply_delay, 0)) usleep((useconds_t)reply_delay * 1000);
+    if (__builtin_expect(reply_delay > 0, 0)) usleep((useconds_t)reply_delay * 1000);
     bool ok = write_all(fd, &r, sizeof r);
     if (ok && !st && msg.BufferLength) write_all(fd, reply, msg.BufferLength);
     if (reply) tt_heap_free(reply);
@@ -420,6 +420,9 @@ DWORD WINAPI accept_thread(void *p)
         }
         struct ucred cr; socklen_t cl = sizeof cr;
         if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) || !tt_hb_peer_ok(fd)) { close(fd); continue; }
+        /* a client that stops reading its reply must not hold the call, and with it the server's stop, for good */
+        struct timeval snd = { 30, 0 };
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd, sizeof snd);
         ConnArg *a = new ConnArg{ fd, (DWORD)cr.pid };
         HANDLE t = fn<ct_t>("kernel32", "CreateThread")(nullptr, tt_rpc_get_server_stack_size(), conn_thread, a, 0, nullptr);
         if (!t) { close(fd); delete a; continue; }
