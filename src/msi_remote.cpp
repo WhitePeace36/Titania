@@ -47,7 +47,7 @@ struct Wire {
         for (const Field &f : r->f) {
             u(f.k);
             if (f.k == Field::INT) u((uint32_t)f.i);
-            else if (f.k == Field::STR) s(f.s);
+            else if (f.k == Field::STR || f.k == Field::STORAGE) s(f.s);
             else if (f.k == Field::STREAM) {
                 size_t n = f.blob ? f.blob->data.size() : 0;
                 u((uint32_t)n).u((uint32_t)f.rpos);
@@ -80,7 +80,7 @@ struct Wire {
             uint32_t k = gu();
             if (bad) return Ptr<Record>();
             if (k == Field::INT) { f.k = Field::INT; f.i = gi(); }
-            else if (k == Field::STR) { f.k = Field::STR; f.s = gs(); }
+            else if (k == Field::STR || k == Field::STORAGE) { f.k = (Field::Kind)k; f.s = gs(); }
             else if (k == Field::STREAM) {
                 uint32_t len = gu(), rpos = gu();
                 if (!need(len)) return Ptr<Record>();

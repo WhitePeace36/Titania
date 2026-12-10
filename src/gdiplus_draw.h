@@ -209,7 +209,6 @@ struct GpGraphics {
     HANDLE outdib = nullptr, outold = nullptr;
     BYTE *outbits = nullptr;
     UINT outw = 0, outh = 0;      /* the DIB's size: the bitmap's at GetDC time */
-    std::vector<BYTE> outcopy;
     /* GDI+'s object lock (gp::GraphicsLock): the owning thread's tag, | 1 while GdipGetDC holds the HDC; 0: free */
     uintptr_t lockw = 0;
     UINT lock_depth = 0;      /* nested calls of the owner (internal calls, wrappers) */

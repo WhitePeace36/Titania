@@ -25,8 +25,10 @@
  */
 #include "user.h"
 #include "xwindow.h"
+#include <fcntl.h>
 #include <png.h>
 #include <string>
+#include <time.h>
 #include <vector>
 #include <strings.h>
 #include <sys/file.h>
@@ -211,13 +213,21 @@ std::u16string text_in(const std::string &b)    /* CRLF line ends */
 /* a packed DIB (header, colour table, bits) from a BMP file and back */
 std::string dib_from_bmp(const std::string &f) { return f.size() > 14 && f[0] == 'B' && f[1] == 'M' ? f.substr(14) : std::string(); }
 struct BIH { DWORD size; LONG w, h; WORD planes, bpp; DWORD comp, image_size; LONG xppm, yppm; DWORD used, important; };
+size_t dib_header_bytes(const char *data, size_t len)
+{
+    if (len < sizeof(BIH)) return 0;
+    BIH h;
+    memcpy(&h, data, sizeof h);
+    if (h.size < sizeof(BIH) || h.size > len) return 0;
+    size_t colors = h.used ? h.used : (h.bpp <= 8 ? (1u << h.bpp) : 0);
+    if (colors > 65536) return 0;
+    size_t masks = (h.comp == 3 /* BI_BITFIELDS */ && h.size == 40) ? 12 : 0;
+    size_t total = (size_t)h.size + masks + colors * 4;
+    return total <= len ? total : 0;
+}
 size_t dib_header_bytes(const std::string &dib)
 {
-    if (dib.size() < sizeof(BIH)) return 0;
-    const BIH *h = (const BIH *)dib.data();
-    size_t colors = h->used ? h->used : (h->bpp <= 8 ? (1u << h->bpp) : 0);
-    size_t masks = (h->comp == 3 /* BI_BITFIELDS */ && h->size == 40) ? 12 : 0;
-    return h->size + masks + colors * 4;
+    return dib_header_bytes(dib.data(), dib.size());
 }
 std::string bmp_from_dib(const std::string &dib)
 {
@@ -428,14 +438,19 @@ std::string dib_of_bitmap(HANDLE bmp)
     u32<int (WINAPI *)(HWND, HDC)>("ReleaseDC")(nullptr, dc);
     return d;
 }
-HANDLE bitmap_of_dib(const std::string &dib)
+HANDLE bitmap_of_dib(const char *data, size_t len)
 {
-    if (dib.size() < sizeof(BIH)) return nullptr;
+    size_t off = dib_header_bytes(data, len);
+    if (!off) return nullptr;
     HDC dc = u32<HDC (WINAPI *)(HWND)>("GetDC")(nullptr);
-    HANDLE b = g32<HANDLE (WINAPI *)(HDC, const void *, DWORD, const void *, const void *, UINT)>("CreateDIBitmap")(dc, dib.data(), 4 /* CBM_INIT */,
-                   dib.data() + dib_header_bytes(dib), dib.data(), 0);
+    HANDLE b = g32<HANDLE (WINAPI *)(HDC, const void *, DWORD, const void *, const void *, UINT)>("CreateDIBitmap")(dc, data, 4 /* CBM_INIT */,
+                   data + off, data, 0);
     u32<int (WINAPI *)(HWND, HDC)>("ReleaseDC")(nullptr, dc);
     return b;
+}
+HANDLE bitmap_of_dib(const std::string &dib)
+{
+    return bitmap_of_dib(dib.data(), dib.size());
 }
 
 clip_entry *find(UINT fmt) { for (clip_entry &e : clip) if (e.fmt == fmt) return &e; return nullptr; }
@@ -501,14 +516,128 @@ std::string import_bytes(UINT fmt, const std::string &mime, const std::string &b
 /* cross-process session clipboard in /dev/shm (headless + sibling Titania processes) */
 constexpr uint32_t CLIP_SHM_MAGIC = 0x504C4354u /* 'TCLP' */;
 enum : uint32_t { SHM_HGLOBAL = 0, SHM_BITMAP = 1, SHM_PALETTE = 2, SHM_METAFILEPICT = 3, SHM_ENHMETAFILE = 4 };
-struct ShmClipHdr { uint32_t magic, seq, count; };
+struct ShmClipHdr { uint32_t magic, seq, count, pad; uint64_t owner_id; };
 struct ShmClipItem { uint32_t fmt, kind, len; };
 uint32_t local_shm_seq;
+uint64_t local_pub_gen;
+pthread_mutex_t clip_shm_lock = PTHREAD_MUTEX_INITIALIZER;
+int clip_shm_fd = -1;
 
-int open_clip_shm()
+struct ShmBuf {
+    char *data = nullptr;
+    size_t size = 0, cap = 0;
+    ShmBuf() = default;
+    ShmBuf(const ShmBuf &) = delete;
+    ShmBuf &operator=(const ShmBuf &) = delete;
+    ShmBuf(ShmBuf &&o) noexcept : data(o.data), size(o.size), cap(o.cap) { o.data = nullptr; o.size = o.cap = 0; }
+    ShmBuf &operator=(ShmBuf &&o) noexcept
+    {
+        if (this != &o) {
+            free(data);
+            data = o.data; size = o.size; cap = o.cap;
+            o.data = nullptr; o.size = o.cap = 0;
+        }
+        return *this;
+    }
+    ~ShmBuf() { free(data); }
+    bool reserve(size_t want)
+    {
+        if (want <= cap) return true;
+        size_t next = cap ? cap : 4096;
+        while (next < want) {
+            if (next > SIZE_MAX / 2) { next = want; break; }
+            next *= 2;
+        }
+        char *p = (char *)realloc(data, next);
+        if (!p) return false;
+        data = p; cap = next;
+        return true;
+    }
+    bool resize(size_t n)
+    {
+        if (!reserve(n)) return false;
+        size = n;
+        return true;
+    }
+    bool append(const void *src, size_t n)
+    {
+        if (n > SIZE_MAX - size || !reserve(size + n)) return false;
+        if (n) memcpy(data + size, src, n);
+        size += n;
+        return true;
+    }
+};
+
+uint64_t local_owner_id()
 {
+    static uint64_t id;
+    uint64_t v = __atomic_load_n(&id, __ATOMIC_ACQUIRE);
+    if (!v) {
+        struct timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t cand = (((uint64_t)(uint32_t)getpid()) << 32) ^
+                        ((uint64_t)(uint32_t)ts.tv_nsec) ^
+                        (((uint64_t)(uint32_t)ts.tv_sec) << 20);
+        if (!cand) cand = 1;
+        uint64_t expected = 0;
+        if (__atomic_compare_exchange_n(&id, &expected, cand, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            v = cand;
+        else
+            v = expected;
+    }
+    return v;
+}
+
+/* Persistent pinned fd: tt_session_shm_open holds LOCK_SH for the process's lifetime so
+ * sweep_stale_tables() in another prefix cannot unlink our live clipboard SHM. Caller holds clip_shm_lock. */
+int get_clip_shm_fd()
+{
+    if (clip_shm_fd >= 0) return clip_shm_fd;
     char name[128];
-    return tt_session_shm_name(name, sizeof name, "clipboard", nullptr) ? tt_session_shm_open(name) : -1;
+    if (!tt_session_shm_name(name, sizeof name, "clipboard", nullptr)) return -1;
+    int fd = tt_session_shm_open(name);
+    if (fd >= 0) {
+        struct stat st{};
+        if (fstat(fd, &st) != 0 || st.st_uid != getuid() || (st.st_mode & 077)) {
+            close(fd);
+            return -1;
+        }
+        clip_shm_fd = fd;
+    }
+    return clip_shm_fd;
+}
+
+/* Cross-process read/write lock independent of tt_session_shm_open's lifetime flock(LOCK_SH). */
+bool lock_clip_shm(int fd, short type)
+{
+    struct flock fl{};
+    fl.l_type = type;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = 0;
+    fl.l_len = 0;
+    int cmd = F_OFD_SETLKW;
+    for (;;) {
+        if (fcntl(fd, cmd, &fl) == 0) return true;
+        if (errno == EINTR) continue;
+        if (errno == EINVAL && cmd == F_OFD_SETLKW) { cmd = F_SETLKW; continue; }
+        return false;
+    }
+}
+
+bool shm_kind_valid(uint32_t fmt, uint32_t kind)
+{
+    if (!fmt || fmt == CF_DSPBITMAP) return false;
+    if (fmt == CF_BITMAP) return kind == SHM_BITMAP;
+    if (fmt == CF_PALETTE) return kind == SHM_PALETTE;
+    if (fmt == CF_METAFILEPICT || fmt == CF_DSPMETAFILEPICT) return kind == SHM_METAFILEPICT;
+    if (fmt == CF_ENHMETAFILE || fmt == CF_DSPENHMETAFILE) return kind == SHM_ENHMETAFILE;
+    return kind == SHM_HGLOBAL;
+}
+
+void advance_local_shm_seq(uint32_t seq)
+{
+    if (seq && (!local_shm_seq || (int32_t)(seq - local_shm_seq) > 0))
+        local_shm_seq = seq;
 }
 
 bool read_all_fd(int fd, void *buf, size_t n)
@@ -535,15 +664,21 @@ bool write_all_fd(int fd, const void *buf, size_t n)
     return true;
 }
 
-std::string serialize_clip_shm()
+ShmBuf serialize_clip_shm()
 {
-    std::string body;
+    ShmBuf out;
+    ShmClipHdr hdr = { CLIP_SHM_MAGIC, 0, 0, 0, local_owner_id() };
+    if (!out.append(&hdr, sizeof hdr)) return ShmBuf();
     uint32_t count = 0;
     auto push_item = [&](UINT fmt, uint32_t kind, const void *data, size_t len) {
-        if (len > 32u * 1024u * 1024u) return;
-        ShmClipItem hdr = { (uint32_t)fmt, kind, (uint32_t)len };
-        body.append((const char *)&hdr, sizeof hdr);
-        if (len) body.append((const char *)data, len);
+        if (len > 32u * 1024u * 1024u || count >= 256) return;
+        if (out.size + sizeof(ShmClipItem) + len > 64u * 1024u * 1024u) return;
+        ShmClipItem ih = { (uint32_t)fmt, kind, (uint32_t)len };
+        size_t mark = out.size;
+        if (!out.append(&ih, sizeof ih) || (len && !out.append(data, len))) {
+            out.size = mark;
+            return;
+        }
         count++;
     };
     for (const clip_entry &e : clip) {
@@ -557,8 +692,9 @@ std::string serialize_clip_shm()
             auto gpe = g32<UINT (WINAPI *)(HANDLE, UINT, UINT, void *)>("GetPaletteEntries");
             UINT n = gpe ? gpe(e.data, 0, 0, nullptr) : 0;
             if (n > 0 && n <= 65536) {
-                std::vector<BYTE> pal((size_t)n * 4);
-                if (gpe(e.data, 0, n, pal.data()) == n) push_item(e.fmt, SHM_PALETTE, pal.data(), pal.size());
+                ShmBuf pal;
+                if (pal.resize((size_t)n * 4) && gpe(e.data, 0, n, pal.data) == n)
+                    push_item(e.fmt, SHM_PALETTE, pal.data, pal.size);
             }
         } else if (e.fmt == CF_METAFILEPICT || e.fmt == CF_DSPMETAFILEPICT) {
             void *p = global_lock(e.data);
@@ -569,10 +705,11 @@ std::string serialize_clip_shm()
                 auto gmfb = g32<UINT (WINAPI *)(HANDLE, UINT, void *)>("GetMetaFileBitsEx");
                 UINT n = (mp.hMF && gmfb) ? gmfb(mp.hMF, 0, nullptr) : 0;
                 if (n > 0 && n <= 32u * 1024u * 1024u) {
-                    std::string buf;
-                    buf.resize(12 + n);
-                    memcpy(&buf[0], &mp.mm, 4); memcpy(&buf[4], &mp.xExt, 4); memcpy(&buf[8], &mp.yExt, 4);
-                    if (gmfb(mp.hMF, n, &buf[12]) == n) push_item(e.fmt, SHM_METAFILEPICT, buf.data(), buf.size());
+                    ShmBuf buf;
+                    if (buf.resize(12 + (size_t)n)) {
+                        memcpy(buf.data, &mp.mm, 4); memcpy(buf.data + 4, &mp.xExt, 4); memcpy(buf.data + 8, &mp.yExt, 4);
+                        if (gmfb(mp.hMF, n, buf.data + 12) == n) push_item(e.fmt, SHM_METAFILEPICT, buf.data, buf.size);
+                    }
                 }
             } else if (p) {
                 global_unlock(e.data);
@@ -581,87 +718,122 @@ std::string serialize_clip_shm()
             auto gemfb = g32<UINT (WINAPI *)(HANDLE, UINT, void *)>("GetEnhMetaFileBits");
             UINT n = gemfb ? gemfb(e.data, 0, nullptr) : 0;
             if (n > 0 && n <= 32u * 1024u * 1024u) {
-                std::vector<BYTE> bits(n);
-                if (gemfb(e.data, n, bits.data()) == n) push_item(e.fmt, SHM_ENHMETAFILE, bits.data(), bits.size());
+                ShmBuf bits;
+                if (bits.resize(n) && gemfb(e.data, n, bits.data) == n)
+                    push_item(e.fmt, SHM_ENHMETAFILE, bits.data, bits.size);
             }
         } else {
-            std::string b = global_bytes(e.data);
-            push_item(e.fmt, SHM_HGLOBAL, b.data(), b.size());
+            void *p = global_lock(e.data);
+            if (p) {
+                size_t n = global_size(e.data);
+                push_item(e.fmt, SHM_HGLOBAL, p, n);
+                global_unlock(e.data);
+            }
         }
     }
-    ShmClipHdr hdr = { CLIP_SHM_MAGIC, 0, count };
-    std::string out((const char *)&hdr, sizeof hdr);
-    out += body;
+    hdr.count = count;
+    memcpy(out.data, &hdr, sizeof hdr);
     return out;
 }
 
-uint32_t publish_clip_shm(std::string payload)
+uint32_t publish_clip_shm(ShmBuf payload, uint64_t gen)
 {
-    int fd = open_clip_shm();
+    if (payload.size < sizeof(ShmClipHdr)) return 0;
+    tt::ScopedLock sl(clip_shm_lock);
+    if (__atomic_load_n(&local_pub_gen, __ATOMIC_ACQUIRE) != gen) return 0;
+    int fd = get_clip_shm_fd();
     if (fd < 0) return 0;
     uint32_t seq = 0;
-    if (flock(fd, LOCK_EX) == 0) {
+    if (lock_clip_shm(fd, F_WRLCK)) {
         ShmClipHdr old{};
         if (lseek(fd, 0, SEEK_SET) == 0 && read_all_fd(fd, &old, sizeof old) && old.magic == CLIP_SHM_MAGIC)
             seq = old.seq + 1;
         else
             seq = 1;
         if (!seq) seq = 1;
-        memcpy(&payload[4], &seq, 4);
-        if (lseek(fd, 0, SEEK_SET) == 0 && ftruncate(fd, 0) == 0)
-            write_all_fd(fd, payload.data(), payload.size());
-        flock(fd, LOCK_UN);
+        memcpy(payload.data + offsetof(ShmClipHdr, seq), &seq, sizeof seq);
+        if (!(lseek(fd, 0, SEEK_SET) == 0 && ftruncate(fd, 0) == 0 && write_all_fd(fd, payload.data, payload.size)))
+            seq = 0;
+        lock_clip_shm(fd, F_UNLCK);
     }
-    close(fd);
     return seq;
 }
 
+uint32_t peek_shm_seq()
+{
+    tt::ScopedLock sl(clip_shm_lock);
+    int fd = get_clip_shm_fd();
+    if (fd < 0) return 0;
+    uint32_t seq = 0;
+    if (lock_clip_shm(fd, F_RDLCK)) {
+        ShmClipHdr hdr{};
+        if (lseek(fd, 0, SEEK_SET) == 0 && read_all_fd(fd, &hdr, sizeof hdr) && hdr.magic == CLIP_SHM_MAGIC)
+            seq = hdr.seq;
+        lock_clip_shm(fd, F_UNLCK);
+    }
+    return seq;
+}
+
+/* Called with clip_lock held; temporarily releases clip_lock during /dev/shm I/O and GDI conversions. */
 void sync_shm_clip()
 {
-    int fd = open_clip_shm();
-    if (fd < 0) return;
-    std::string data;
+    uint32_t cur_seq = local_shm_seq;
+    pthread_mutex_unlock(&clip_lock);
+    ShmBuf data;
     ShmClipHdr hdr{};
-    bool newer = false;
-    if (flock(fd, LOCK_SH) == 0) {
-        struct stat st{};
-        if (fstat(fd, &st) == 0 && st.st_size >= (off_t)sizeof(hdr) && st.st_size <= 64 * 1024 * 1024 &&
-            lseek(fd, 0, SEEK_SET) == 0 && read_all_fd(fd, &hdr, sizeof hdr) &&
-            hdr.magic == CLIP_SHM_MAGIC && hdr.seq != local_shm_seq && hdr.count <= 256) {
-            size_t rem = (size_t)st.st_size - sizeof hdr;
-            data.resize(rem);
-            if (!rem || read_all_fd(fd, data.data(), rem)) newer = true;
+    bool newer = false, self_pub = false;
+    {
+        tt::ScopedLock sl(clip_shm_lock);
+        int fd = get_clip_shm_fd();
+        if (fd >= 0 && lock_clip_shm(fd, F_RDLCK)) {
+            struct stat st{};
+            if (fstat(fd, &st) == 0 && st.st_size >= (off_t)sizeof(hdr) && st.st_size <= 64 * 1024 * 1024 &&
+                lseek(fd, 0, SEEK_SET) == 0 && read_all_fd(fd, &hdr, sizeof hdr) &&
+                hdr.magic == CLIP_SHM_MAGIC && hdr.seq != 0 && hdr.seq != cur_seq && hdr.count <= 256) {
+                if (hdr.owner_id == local_owner_id()) {
+                    self_pub = true;
+                } else {
+                    size_t rem = (size_t)st.st_size - sizeof hdr;
+                    if (!rem || (data.resize(rem) && read_all_fd(fd, data.data, rem))) newer = true;
+                }
+            }
+            lock_clip_shm(fd, F_UNLCK);
         }
-        flock(fd, LOCK_UN);
     }
-    close(fd);
-    if (!newer) return;
-    for (clip_entry &e : clip) free_entry(e);
-    clip.clear();
-    clip_owner = nullptr; clip_owner_thread = nullptr;
-    local_shm_seq = hdr.seq;
-    clip_seq++;
+    if (self_pub) {
+        pthread_mutex_lock(&clip_lock);
+        advance_local_shm_seq(hdr.seq);
+        return;
+    }
+    if (!newer) {
+        pthread_mutex_lock(&clip_lock);
+        return;
+    }
+    std::vector<clip_entry> imported;
     size_t off = 0;
     for (uint32_t i = 0; i < hdr.count; i++) {
-        if (sizeof(ShmClipItem) > data.size() - off) break;
+        if (sizeof(ShmClipItem) > data.size - off) break;
         ShmClipItem it;
-        memcpy(&it, data.data() + off, sizeof it);
+        memcpy(&it, data.data + off, sizeof it);
         off += sizeof it;
-        if (it.len > data.size() - off) break;
-        const char *p = data.data() + off;
+        if (it.len > data.size - off) break;
+        const char *p = data.data + off;
         off += it.len;
+        if (!shm_kind_valid(it.fmt, it.kind)) continue;
         HANDLE h = nullptr;
         if (it.kind == SHM_HGLOBAL) {
             h = global_from_fixed(p, it.len);
         } else if (it.kind == SHM_BITMAP) {
-            h = bitmap_of_dib(std::string(p, it.len));
-        } else if (it.kind == SHM_PALETTE && it.len >= 4 && (it.len % 4) == 0) {
+            h = bitmap_of_dib(p, it.len);
+        } else if (it.kind == SHM_PALETTE && it.len >= 4 && it.len <= 65536u * 4u && (it.len % 4) == 0) {
             UINT n = it.len / 4;
-            std::vector<BYTE> lp(4 + it.len);
             WORD ver = 0x0300, cnt = (WORD)std::min<UINT>(n, 0xFFFF);
-            memcpy(lp.data(), &ver, 2); memcpy(lp.data() + 2, &cnt, 2);
-            memcpy(lp.data() + 4, p, (size_t)cnt * 4);
-            h = g32<HANDLE (WINAPI *)(const void *)>("CreatePalette")(lp.data());
+            ShmBuf lp;
+            if (lp.resize(4 + (size_t)cnt * 4)) {
+                memcpy(lp.data, &ver, 2); memcpy(lp.data + 2, &cnt, 2);
+                memcpy(lp.data + 4, p, (size_t)cnt * 4);
+                h = g32<HANDLE (WINAPI *)(const void *)>("CreatePalette")(lp.data);
+            }
         } else if (it.kind == SHM_METAFILEPICT && it.len > 12) {
             auto smfb = g32<HANDLE (WINAPI *)(UINT, const void *)>("SetMetaFileBitsEx");
             HANDLE hmf = smfb ? smfb(it.len - 12, p + 12) : nullptr;
@@ -676,8 +848,18 @@ void sync_shm_clip()
             auto semfb = g32<HANDLE (WINAPI *)(UINT, const void *)>("SetEnhMetaFileBits");
             if (semfb) h = semfb(it.len, p);
         }
-        if (h) clip.push_back({ (UINT)it.fmt, h, false, std::string() });
+        if (h) imported.push_back({ (UINT)it.fmt, h, false, std::string() });
     }
+    pthread_mutex_lock(&clip_lock);
+    if (foreign_pending || (local_shm_seq && (int32_t)(hdr.seq - local_shm_seq) <= 0)) {
+        for (clip_entry &e : imported) free_entry(e);
+        return;
+    }
+    for (clip_entry &e : clip) free_entry(e);
+    clip = std::move(imported);
+    clip_owner = nullptr; clip_owner_thread = nullptr;
+    local_shm_seq = hdr.seq;
+    clip_seq++;
 }
 
 /* someone else's selection replaces ours (event thread -> the next clipboard call) */
@@ -689,6 +871,10 @@ void apply_foreign()
     clip.clear();
     clip_owner = nullptr; clip_owner_thread = nullptr;
     for (auto &f : foreign_formats(foreign_mimes, false)) clip.push_back({ f.first, nullptr, false, f.second });
+    pthread_mutex_unlock(&clip_lock);
+    uint32_t shm_seq = peek_shm_seq();
+    pthread_mutex_lock(&clip_lock);
+    advance_local_shm_seq(shm_seq);
 }
 
 /* data for a foreign entry: read and converted outside clip_lock so tt-wayland never stalls */
@@ -1025,14 +1211,16 @@ static WINAPI BOOL tt_OpenClipboard(HWND h)
     tt::ScopedLock l(clip_lock);
     if (clip_open_tid && clip_open_tid != me) { tt_set_last_error(5 /* ERROR_ACCESS_DENIED */); return FALSE; }
     apply_foreign();
+    if (clip_open_tid && clip_open_tid != me) { tt_set_last_error(5 /* ERROR_ACCESS_DENIED */); return FALSE; }
     clip_open_tid = me; clip_open_wnd = h;
     return TRUE;
 }
 static WINAPI BOOL tt_CloseClipboard(void)
 {
     bool changed;
+    uint64_t pub_gen = 0;
     std::vector<std::string> mimes;
-    std::string shm_blob;
+    ShmBuf shm_blob;
     {
         tt::ScopedLock l(clip_lock);
         if (!clip_open_tid) { tt_set_last_error(1418 /* ERROR_CLIPBOARD_NOT_OPEN */); return FALSE; }
@@ -1043,14 +1231,15 @@ static WINAPI BOOL tt_CloseClipboard(void)
             tt_thread_pin(clip_owner_thread);
             prepare_exports();
             for (export_item &x : exports) mimes.push_back(x.mime);
+            pub_gen = __atomic_add_fetch(&local_pub_gen, 1, __ATOMIC_ACQ_REL);
             shm_blob = serialize_clip_shm();
         }
     }
     if (changed) {
-        uint32_t seq = publish_clip_shm(std::move(shm_blob));
+        uint32_t seq = publish_clip_shm(std::move(shm_blob), pub_gen);
         if (seq) {
             tt::ScopedLock l(clip_lock);
-            local_shm_seq = seq;
+            advance_local_shm_seq(seq);
         }
         tt_wl_clip_set(mimes);
         notify_listeners();
@@ -1073,6 +1262,7 @@ static WINAPI BOOL tt_EmptyClipboard(void)
         tt::ScopedLock l(clip_lock);
         if (!clip_open_tid) { tt_set_last_error(1418); return FALSE; }
         apply_foreign();
+        if (!clip_open_tid) { tt_set_last_error(1418); return FALSE; }
         old = clip_owner != clip_open_wnd ? clip_owner : nullptr;
     }
     /* without the lock: an owner on another thread may be waiting for it in a clipboard call (deadlock) */
@@ -1080,6 +1270,7 @@ static WINAPI BOOL tt_EmptyClipboard(void)
     tt::ScopedLock l(clip_lock);
     if (!clip_open_tid) { tt_set_last_error(1418); return FALSE; }
     apply_foreign();
+    if (!clip_open_tid) { tt_set_last_error(1418); return FALSE; }
     for (clip_entry &e : clip) free_entry(e);
     clip.clear();
     clip_owner = clip_open_wnd; clip_seq++; clip_changed = true;
@@ -1093,6 +1284,7 @@ static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
     if (!clip_open_tid && !rendering) { tt_set_last_error(1418); return nullptr; }
     if (!fmt) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return nullptr; }
     apply_foreign();
+    if (!clip_open_tid && !rendering) { tt_set_last_error(1418); return nullptr; }
     /* a format set again replaces the old data; synthesized copies of others go */
     for (size_t k = 0; k < clip.size();) {
         clip_entry &e = clip[k];
@@ -1111,6 +1303,7 @@ static WINAPI HANDLE tt_GetClipboardData(UINT fmt)
     tt::ScopedLock l(clip_lock);
     if (!clip_open_tid) { tt_set_last_error(1418); return nullptr; }
     apply_foreign();
+    if (!clip_open_tid) { tt_set_last_error(1418); return nullptr; }
     HANDLE h = get(fmt);
     if (!h) tt_set_last_error(0);
     return h;
@@ -1123,6 +1316,7 @@ static WINAPI UINT tt_EnumClipboardFormats(UINT fmt)
     tt_set_last_error(0);
     if (!clip_open_tid) { tt_set_last_error(1418); return 0; }
     apply_foreign();
+    if (!clip_open_tid) { tt_set_last_error(1418); return 0; }
     std::vector<UINT> f = format_list();
     if (!fmt) return f.empty() ? 0 : f[0];
     for (size_t k = 0; k + 1 < f.size(); k++) if (f[k] == fmt) return f[k + 1];
@@ -1174,7 +1368,7 @@ static WINAPI int tt_GetClipboardFormatNameA(UINT fmt, LPSTR buf, int n)
     tt_utf16_to_acp(w, -1, buf, n);
     return (int)strlen(buf);
 }
-static WINAPI DWORD tt_GetClipboardSequenceNumber(void) { tt::ScopedLock l(clip_lock); return clip_seq; }
+static WINAPI DWORD tt_GetClipboardSequenceNumber(void) { tt::ScopedLock l(clip_lock); apply_foreign(); return clip_seq; }
 static WINAPI HWND tt_GetClipboardOwner(void) { tt::ScopedLock l(clip_lock); apply_foreign(); return clip_owner; }
 static WINAPI HWND tt_GetOpenClipboardWindow(void) { tt::ScopedLock l(clip_lock); return clip_open_wnd; }
 static WINAPI BOOL tt_AddClipboardFormatListener(HWND h)

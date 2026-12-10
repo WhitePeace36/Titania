@@ -4525,8 +4525,16 @@ struct ReEnumFormatEtc final : tt::Com<ReEnumFormatEtc, tt_tom::IEnumFORMATETC_>
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &tt_tom::IID_IEnumFORMATETC_ }); }
     HRESULT WINAPI Next(ULONG celt, tt_tom::FORMATETC_ *rgelt, ULONG *fetched) override
     {
-        if (fetched) *fetched = 0;
-        if (!rgelt && celt) return E_INVALIDARG;
+        if (celt > 1 && !fetched) return E_INVALIDARG;
+        if (fetched) {
+            if (!tt_mem_writable(fetched, sizeof(*fetched))) return E_INVALIDARG;
+            *fetched = 0;
+        }
+        if (celt) {
+            size_t bytes = 0;
+            if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(tt_tom::FORMATETC_), &bytes) || !tt_mem_writable(rgelt, bytes))
+                return E_INVALIDARG;
+        }
         ULONG n = 0;
         while (n < celt && pos < fmts.size()) rgelt[n++] = fmts[pos++];
         if (fetched) *fetched = n;
@@ -4557,7 +4565,7 @@ struct ReDataObject final : tt::Com<ReDataObject, tt_tom::IDataObject_> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &tt_tom::IID_IDataObject_ }); }
     HRESULT check_fmt(const tt_tom::FORMATETC_ *f) const
     {
-        if (!f) return E_INVALIDARG;
+        if (!f || !tt_mem_readable(f, sizeof(*f))) return E_INVALIDARG;
         if (f->dwAspect != 1 /* DVASPECT_CONTENT */) return (HRESULT)0x8004006B /* DV_E_DVASPECT */;
         if (f->lindex != -1) return (HRESULT)0x80040068 /* DV_E_LINDEX */;
         if (!(f->tymed & 1 /* TYMED_HGLOBAL */)) return (HRESULT)0x80040069 /* DV_E_TYMED */;
@@ -4567,7 +4575,7 @@ struct ReDataObject final : tt::Com<ReDataObject, tt_tom::IDataObject_> {
     }
     HRESULT WINAPI GetData(tt_tom::FORMATETC_ *f, tt_tom::STGMEDIUM_ *m) override
     {
-        if (!f || !m) return E_INVALIDARG;
+        if (!f || !m || !tt_mem_readable(f, sizeof(*f)) || !tt_mem_writable(m, sizeof(*m))) return E_INVALIDARG;
         memset(m, 0, sizeof(*m));
         HRESULT hr = check_fmt(f);
         if (hr < 0) return hr;
@@ -4575,11 +4583,19 @@ struct ReDataObject final : tt::Com<ReDataObject, tt_tom::IDataObject_> {
         UI("kernel32", GlobalLock, void *(WINAPI *)(HANDLE));
         UI("kernel32", GlobalUnlock, BOOL (WINAPI *)(HANDLE));
         UI("kernel32", GlobalFree, HANDLE (WINAPI *)(HANDLE));
+        if (!GlobalAlloc_ || !GlobalLock_ || !GlobalUnlock_ || !GlobalFree_) return E_FAIL;
         const void *src = nullptr;
         size_t sz = 0;
-        if (f->cfFormat == 13) { src = utext.c_str(); sz = (utext.size() + 1) * 2; }
-        else if (f->cfFormat == 1) { src = atext.c_str(); sz = atext.size() + 1; }
-        else { src = rtf.c_str(); sz = rtf.size() + 1; }
+        if (f->cfFormat == 13) {
+            src = utext.c_str();
+            if (!tt::checked_mul(utext.size() + 1, (size_t)2, &sz)) return E_OUTOFMEMORY;
+        } else if (f->cfFormat == 1) {
+            src = atext.c_str();
+            sz = atext.size() + 1;
+        } else {
+            src = rtf.c_str();
+            sz = rtf.size() + 1;
+        }
         HANDLE g = GlobalAlloc_(2 /* GMEM_MOVEABLE */, sz);
         if (!g) return E_OUTOFMEMORY;
         void *p = GlobalLock_(g);
@@ -4593,9 +4609,10 @@ struct ReDataObject final : tt::Com<ReDataObject, tt_tom::IDataObject_> {
     }
     HRESULT WINAPI GetDataHere(tt_tom::FORMATETC_ *, tt_tom::STGMEDIUM_ *) override { return E_NOTIMPL; }
     HRESULT WINAPI QueryGetData(tt_tom::FORMATETC_ *f) override { return check_fmt(f); }
-    HRESULT WINAPI GetCanonicalFormatEtc(tt_tom::FORMATETC_ *, tt_tom::FORMATETC_ *out) override
+    HRESULT WINAPI GetCanonicalFormatEtc(tt_tom::FORMATETC_ *in, tt_tom::FORMATETC_ *out) override
     {
-        if (!out) return E_INVALIDARG;
+        if (!in || !out || !tt_mem_readable(in, sizeof(*in)) || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        *out = *in;
         out->ptd = nullptr;
         return (HRESULT)0x00040130 /* DATA_S_SAMEFORMATETC */;
     }
@@ -4620,8 +4637,9 @@ struct ReDataObject final : tt::Com<ReDataObject, tt_tom::IDataObject_> {
 
 HRESULT WINAPI ole_GetClipboardData(re_IRichEditOle *iface, CHARRANGE_ *chrg, DWORD reco, void **pp)
 {
-    if (!pp) return E_INVALIDARG;
+    if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_INVALIDARG;
     *pp = nullptr;
+    if (chrg && !tt_mem_readable(chrg, sizeof(*chrg))) return E_INVALIDARG;
     re *e = iface->ed;
     if (!e) return E_CO_RELEASED;
     int n = len(e);

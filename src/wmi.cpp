@@ -2492,16 +2492,31 @@ public:
     {
         if (in) *in = nullptr;
         if (out) *out = nullptr;
-        if (!name || !*name || flags != 0) return WBEM_E_INVALID_PARAMETER;
+        size_t nlen = 0;
+        if (!name || !tt_safe_cwcsnlen(name, 4096, &nlen) || !nlen || flags != 0) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
+        LONG genus = o_.genus;
         std::string cls = o_.cls;
         pthread_mutex_unlock(&lock_);
+        if (genus != WBEM_GENUS_CLASS) return WBEM_E_ILLEGAL_OPERATION;
         object in_obj, out_obj;
         bool has_in = false, has_out = false;
         if (!build_method_sigs(cls, u8(name), in_obj, has_in, out_obj, has_out))
             return WBEM_E_NOT_FOUND;
-        if (in && has_in) *in = new ClassObject(std::move(in_obj));
-        if (out && has_out) *out = new ClassObject(std::move(out_obj));
+        ClassObject *in_co = nullptr, *out_co = nullptr;
+        if (in && has_in) {
+            in_co = new (std::nothrow) ClassObject(std::move(in_obj));
+            if (!in_co) return WBEM_E_OUT_OF_MEMORY;
+        }
+        if (out && has_out) {
+            out_co = new (std::nothrow) ClassObject(std::move(out_obj));
+            if (!out_co) {
+                if (in_co) in_co->Release();
+                return WBEM_E_OUT_OF_MEMORY;
+            }
+        }
+        if (in) *in = in_co;
+        if (out) *out = out_co;
         return S_OK;
     }
     HRESULT WINAPI PutMethod(LPCWSTR, LONG, IWbemClassObject *, IWbemClassObject *) override { return E_NOTIMPL; }
@@ -2518,16 +2533,19 @@ public:
     HRESULT WINAPI GetMethodOrigin(LPCWSTR name, BSTR *c) override
     {
         if (c) *c = nullptr;
-        if (!name || !*name || !c) return WBEM_E_INVALID_PARAMETER;
+        size_t nlen = 0;
+        if (!name || !tt_safe_cwcsnlen(name, 4096, &nlen) || !nlen || !c) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
+        LONG genus = o_.genus;
         std::string cls = o_.cls;
         pthread_mutex_unlock(&lock_);
+        if (genus != WBEM_GENUS_CLASS) return WBEM_E_ILLEGAL_OPERATION;
         object in_obj, out_obj;
         bool has_in = false, has_out = false;
         if (!build_method_sigs(cls, u8(name), in_obj, has_in, out_obj, has_out))
             return WBEM_E_NOT_FOUND;
         *c = bstr_u8(cls);
-        return *c ? S_OK : E_OUTOFMEMORY;
+        return *c ? S_OK : WBEM_E_OUT_OF_MEMORY;
     }
 
     /* ---- IWbemObjectAccess ---- */
@@ -3575,6 +3593,12 @@ public:
         if (SUCCEEDED(target->Get((const WCHAR *)u"__CLASS", 0, &cls_v, nullptr, nullptr)) && cls_v.vt == VT_BSTR && cls_v.bstrVal)
             cls = u8(cls_v.bstrVal);
         tt_VariantClear(&cls_v);
+        LONG genus = WBEM_GENUS_CLASS;
+        VARIANT gen_v;
+        tt_VariantInit(&gen_v);
+        if (SUCCEEDED(target->Get((const WCHAR *)u"__GENUS", 0, &gen_v, nullptr, nullptr)) && (gen_v.vt == VT_I4 || gen_v.vt == VT_UI4))
+            genus = gen_v.lVal;
+        tt_VariantClear(&gen_v);
         std::string m = u8(method);
         if (!ieq(cls, "Win32_Process")) {
             target->Release();
@@ -3644,14 +3668,18 @@ public:
                 }
             }
             target->Release();
-            *out_co = new ClassObject(std::move(out));
-            return S_OK;
+            *out_co = new (std::nothrow) ClassObject(std::move(out));
+            return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
         }
         if (ieq(m, "GetOwner")) {
+            if (genus != WBEM_GENUS_INSTANCE) {
+                target->Release();
+                return WBEM_E_INVALID_METHOD;
+            }
             using gun_t = BOOL (WINAPI *)(WCHAR *, DWORD *);
             auto gun = (gun_t)tt_builtin_lookup("advapi32", "GetUserNameW");
             std::string user;
-            WCHAR ubuf[256];
+            WCHAR ubuf[256] = {};
             DWORD ulen = 256;
             if (gun && gun(ubuf, &ulen) && ubuf[0]) user = u8(ubuf);
             else {
@@ -3663,10 +3691,14 @@ public:
             add_s(out, "User", user, CIM_STRING); add_id_qual(out.props.back(), 0);
             add_s(out, "Domain", dom, CIM_STRING); add_id_qual(out.props.back(), 1);
             target->Release();
-            *out_co = new ClassObject(std::move(out));
-            return S_OK;
+            *out_co = new (std::nothrow) ClassObject(std::move(out));
+            return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
         }
         if (ieq(m, "GetOwnerSid")) {
+            if (genus != WBEM_GENUS_INSTANCE) {
+                target->Release();
+                return WBEM_E_INVALID_METHOD;
+            }
             using opt_t = BOOL (WINAPI *)(HANDLE, DWORD, HANDLE *);
             using gti_t = BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD, DWORD *);
             using cs2s_t = BOOL (WINAPI *)(void *, WCHAR **);
@@ -3699,10 +3731,14 @@ public:
             add_i(out, "ReturnValue", 0, CIM_UINT32);
             add_s(out, "Sid", sid_str, CIM_STRING); add_id_qual(out.props.back(), 0);
             target->Release();
-            *out_co = new ClassObject(std::move(out));
-            return S_OK;
+            *out_co = new (std::nothrow) ClassObject(std::move(out));
+            return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
         }
         if (ieq(m, "Terminate")) {
+            if (genus != WBEM_GENUS_INSTANCE) {
+                target->Release();
+                return WBEM_E_INVALID_METHOD;
+            }
             DWORD pid = 0, reason = 0;
             VARIANT v;
             tt_VariantInit(&v);
@@ -3733,8 +3769,8 @@ public:
             }
             add_i(out, "ReturnValue", rc, CIM_UINT32);
             target->Release();
-            *out_co = new ClassObject(std::move(out));
-            return S_OK;
+            *out_co = new (std::nothrow) ClassObject(std::move(out));
+            return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
         }
         target->Release();
         return WBEM_E_METHOD_NOT_IMPLEMENTED;
@@ -3743,14 +3779,16 @@ public:
     {
         if (out) *out = nullptr;
         if (res) *res = nullptr;
-        if (!path || !method) return WBEM_E_INVALID_PARAMETER;
+        size_t plen = 0, mlen = 0;
+        if (!path || !method || !tt_safe_cwcsnlen(path, 4096, &plen) || !tt_safe_cwcsnlen(method, 4096, &mlen) || !plen || !mlen)
+            return WBEM_E_INVALID_PARAMETER;
         ClassObject *co = nullptr;
         HRESULT hr = exec_method_impl(path, method, in_params, &co);
         bool semisync = (flags & WBEM_FLAG_RETURN_IMMEDIATELY) != 0 && res != nullptr;
         if (semisync) {
-            *res = new CallResult(hr, co, nullptr);
+            *res = new (std::nothrow) CallResult(hr, co, nullptr);
             if (co) co->Release();
-            return S_OK;
+            return *res ? S_OK : WBEM_E_OUT_OF_MEMORY;
         }
         if (SUCCEEDED(hr) && out) *out = co;
         else if (co) co->Release();
@@ -3758,7 +3796,9 @@ public:
     }
     HRESULT WINAPI ExecMethodAsync(BSTR path, BSTR method, LONG, IWbemContext *, IWbemClassObject *in_params, IWbemObjectSink *sink) override
     {
-        if (!sink || !path || !method) return WBEM_E_INVALID_PARAMETER;
+        size_t plen = 0, mlen = 0;
+        if (!sink || !path || !method || !tt_safe_cwcsnlen(path, 4096, &plen) || !tt_safe_cwcsnlen(method, 4096, &mlen) || !plen || !mlen)
+            return WBEM_E_INVALID_PARAMETER;
         ClassObject *co = nullptr;
         HRESULT hr = exec_method_impl(path, method, in_params, &co);
         sink->AddRef();

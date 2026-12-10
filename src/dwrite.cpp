@@ -1948,12 +1948,16 @@ struct Factory final : tt::Com<Factory, IDWriteFactory3> {
         if (!out) return E_INVALIDARG;
         *out = NULL;
         if (!l) return E_INVALIDARG;
+        l->AddRef();
+        bool reg_ok = false;
         {
             tt::ScopedLock g(lock);
-            if (!has_loader(collection_loaders, l)) return E_INVALIDARG;
+            reg_ok = has_loader(collection_loaders, l);
         }
+        if (!reg_ok) { l->Release(); return E_INVALIDARG; }
         IDWriteFontFileEnumerator *en = NULL;
         HRESULT hr = l->CreateEnumeratorFromKey(this, key, size, &en);
+        l->Release();
         if (hr || !en) return hr ? hr : E_FAIL;
         auto *data = new CollectionData();
         BOOL more = FALSE;
@@ -2038,7 +2042,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory3> {
     {
         if (!f) return E_INVALIDARG;
         *f = NULL;
-        if (!l || (size && !key)) return E_INVALIDARG;
+        if (!l || (size && (!key || !tt_mem_readable(key, size)))) return E_INVALIDARG;
         if (l == (IDWriteFontFileLoader *)&local_loader) {   /* the local loader's own keys */
             std::string up = key_to_unix(key, size);
             *f = up.empty() ? NULL : local_file(up);
@@ -2048,7 +2052,8 @@ struct Factory final : tt::Com<Factory, IDWriteFactory3> {
             tt::ScopedLock g(lock);
             if (!has_loader(file_loaders, l)) return E_INVALIDARG;
         }
-        auto *file = new FontFile();
+        auto *file = new (std::nothrow) FontFile();
+        if (!file) return E_OUTOFMEMORY;
         file->key.assign((const uint8_t *)key, (const uint8_t *)key + size);
         l->AddRef(); file->loader = tt::ComPtr<IDWriteFontFileLoader>(l);
         *f = file;

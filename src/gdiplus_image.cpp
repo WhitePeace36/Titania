@@ -565,7 +565,9 @@ struct BV4_ { BIH_ h; DWORD r, g, b, a; };
 }
 static WINAPI GpStatus tt_GdipCreateBitmapFromGdiDib(const BIH_ *info, void *bits, GpBitmap **out)
 {
-    if (!info || !bits || !out) return InvalidParameter;
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!info || !bits) return InvalidParameter;
     if (info->biSize < sizeof(BIH_) || info->biWidth <= 0 || !info->biHeight || info->biHeight == INT_MIN) return InvalidParameter;
     UINT h = (UINT)(info->biHeight < 0 ? -info->biHeight : info->biHeight);
     PixelFormat fmt;
@@ -606,7 +608,9 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromGdiDib(const BIH_ *info, void *bit
 }
 static WINAPI GpStatus tt_GdipCreateBitmapFromResource(HANDLE inst, const WCHAR *name, GpBitmap **out)
 {
-    if (!name || !out) return InvalidParameter;
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!name) return InvalidParameter;
     auto load = (HANDLE (WINAPI *)(HANDLE, const WCHAR *, UINT, int, int, UINT))gp_api("user32", "LoadImageW");
     auto del = (BOOL (WINAPI *)(HANDLE))gp_api("gdi32", "DeleteObject");
     HANDLE hbm = load ? load(inst, name, 0 /* IMAGE_BITMAP */, 0, 0, 0x2000 /* LR_CREATEDIBSECTION */) : nullptr;
@@ -643,7 +647,9 @@ struct GpIDDS7_ : tt::IUnknown {
 TT_GUID(IID_IDirectDrawSurface7_, 0x06675a80, 0x3b9b, 0x11d2, 0xb9, 0x2f, 0x00, 0x60, 0x97, 0x97, 0xea, 0x5b);
 static WINAPI GpStatus tt_GdipCreateBitmapFromDirectDrawSurface(tt::IUnknown *surf, GpBitmap **out)
 {
-    if (!surf || !out) return InvalidParameter;
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!surf) return InvalidParameter;
     GpIDDS7_ *s = nullptr;
     if (surf->QueryInterface(IID_IDirectDrawSurface7_, (void **)&s) != S_OK || !s) return InvalidParameter;
     GpDDSD2_ d{};

@@ -383,7 +383,9 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromScan0(INT w, INT h, INT stride, Pi
 
 static WINAPI GpStatus tt_GdipLoadImageFromStream(IStream_ *s, GpImage **out)
 {
-    if (!s || !out) return InvalidParameter;
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!s) return InvalidParameter;
     GpBitmap *b = nullptr;
     GpStatus st = load_stream(s, &b);
     if (st != Ok && ((GpStatus (WINAPI *)(IStream_ *, GpBitmap **))gp_api("gdiplus", "GdipCreateMetafileFromStream"))(s, &b) == Ok) st = Ok;   /* EMF/WMF */
@@ -392,7 +394,9 @@ static WINAPI GpStatus tt_GdipLoadImageFromStream(IStream_ *s, GpImage **out)
 }
 static WINAPI GpStatus tt_GdipCreateBitmapFromStream(IStream_ *s, GpBitmap **out)
 {
-    if (!s || !out) return InvalidParameter;
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!s) return InvalidParameter;
     GpBitmap *b = nullptr;
     GpStatus st = load_stream(s, &b);
     *out = st == Ok ? b : nullptr;
@@ -400,7 +404,9 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromStream(IStream_ *s, GpBitmap **out
 }
 static WINAPI GpStatus tt_GdipLoadImageFromFile(const WCHAR *name, GpImage **out)
 {
-    if (!name || !out) return InvalidParameter;
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!name) return InvalidParameter;
     GpBitmap *b = nullptr;
     GpStatus st = load_file(name, &b);
     if (st != Ok && ((GpStatus (WINAPI *)(const WCHAR *, GpBitmap **))gp_api("gdiplus", "GdipCreateMetafileFromFile"))(name, &b) == Ok) st = Ok;   /* EMF/WMF */
@@ -410,7 +416,9 @@ static WINAPI GpStatus tt_GdipLoadImageFromFile(const WCHAR *name, GpImage **out
 }
 static WINAPI GpStatus tt_GdipCreateBitmapFromFile(const WCHAR *name, GpBitmap **out)
 {
-    if (!name || !out) return InvalidParameter;
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!name) return InvalidParameter;
     GpBitmap *b = nullptr;
     GpStatus st = load_file(name, &b);
     if (st != Ok && st != OutOfMemory) st = InvalidParameter;   /* Windows: a missing file is InvalidParameter here */

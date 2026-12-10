@@ -251,8 +251,32 @@ static void test_richedit(void)
             CHECK(IDataObject_QueryGetData(dobj, &fe) == DV_E_DVASPECT, "QueryGetData bad aspect");
             fe.dwAspect = DVASPECT_CONTENT; fe.lindex = 0;
             CHECK(IDataObject_QueryGetData(dobj, &fe) == DV_E_LINDEX, "QueryGetData bad lindex");
+
+            /* M4: GetCanonicalFormatEtc copies *in -> *out with ptd = NULL */
+            fe.lindex = -1;
+            FORMATETC fe_out;
+            memset(&fe_out, 0xaa, sizeof(fe_out));
+            hr = IDataObject_GetCanonicalFormatEtc(dobj, &fe, &fe_out);
+            CHECK(hr == DATA_S_SAMEFORMATETC && fe_out.cfFormat == CF_UNICODETEXT && fe_out.ptd == NULL && fe_out.lindex == -1,
+                  "GetCanonicalFormatEtc hr=0x%08lx fmt=%u ptd=%p", (unsigned long)hr, fe_out.cfFormat, fe_out.ptd);
+
+            /* M4: IEnumFORMATETC::Next(celt > 1, ..., NULL) -> E_INVALIDARG */
+            IEnumFORMATETC *en = NULL;
+            hr = IDataObject_EnumFormatEtc(dobj, DATADIR_GET, &en);
+            CHECK(hr == S_OK && en != NULL, "EnumFormatEtc hr=0x%08lx", (unsigned long)hr);
+            if (en) {
+                FORMATETC arr[2];
+                CHECK(IEnumFORMATETC_Next(en, 2, arr, NULL) == E_INVALIDARG, "EnumFormatEtc::Next(2, arr, NULL) expected E_INVALIDARG");
+                ULONG got = 0;
+                CHECK(IEnumFORMATETC_Next(en, 2, arr, &got) == S_OK && got == 2, "EnumFormatEtc::Next(2, arr, &got) got=%lu", (unsigned long)got);
+                IEnumFORMATETC_Release(en);
+            }
             IDataObject_Release(dobj);
         }
+        /* M4: bad chrg pointer probed safely */
+        dobj = (IDataObject *)(ULONG_PTR)0xdeadbeef;
+        hr = reole->lpVtbl->GetClipboardData(reole, (RE_CharRange *)(ULONG_PTR)0x1000, 1, &dobj);
+        CHECK(hr == E_INVALIDARG && dobj == NULL, "GetClipboardData(bad chrg) hr=0x%08lx dobj=%p", (unsigned long)hr, dobj);
         reole->lpVtbl->Release(reole);
     }
     DestroyWindow(hwnd);
@@ -279,6 +303,7 @@ static void test_msi_storages(void)
     typedef UINT (WINAPI *MsiRecordSetStreamA_t)(DWORD, UINT, LPCSTR);
     typedef UINT (WINAPI *MsiRecordReadStream_t)(DWORD, UINT, char *, DWORD *);
     typedef UINT (WINAPI *MsiDatabaseCommit_t)(DWORD);
+    typedef int  (WINAPI *MsiDatabaseIsTablePersistentA_t)(DWORD, LPCSTR);
     typedef UINT (WINAPI *MsiCloseHandle_t)(DWORD);
 
     MsiOpenDatabaseW_t pOpenDb = (MsiOpenDatabaseW_t)(void *)GetProcAddress(mod, "MsiOpenDatabaseW");
@@ -293,8 +318,9 @@ static void test_msi_storages(void)
     MsiRecordSetStreamA_t pSetStm = (MsiRecordSetStreamA_t)(void *)GetProcAddress(mod, "MsiRecordSetStreamA");
     MsiRecordReadStream_t pReadStm = (MsiRecordReadStream_t)(void *)GetProcAddress(mod, "MsiRecordReadStream");
     MsiDatabaseCommit_t pCommit = (MsiDatabaseCommit_t)(void *)GetProcAddress(mod, "MsiDatabaseCommit");
+    MsiDatabaseIsTablePersistentA_t pIsPers = (MsiDatabaseIsTablePersistentA_t)(void *)GetProcAddress(mod, "MsiDatabaseIsTablePersistentA");
     MsiCloseHandle_t pClose = (MsiCloseHandle_t)(void *)GetProcAddress(mod, "MsiCloseHandle");
-    if (!pOpenDb || !pOpenView || !pExec || !pFetch || !pViewClose || !pColInfo || !pCreateRec || !pSetStr || !pGetStr || !pSetStm || !pReadStm || !pCommit || !pClose) {
+    if (!pOpenDb || !pOpenView || !pExec || !pFetch || !pViewClose || !pColInfo || !pCreateRec || !pSetStr || !pGetStr || !pSetStm || !pReadStm || !pCommit || !pIsPers || !pClose) {
         CHECK(0, "missing MSI exports");
         return;
     }
@@ -324,6 +350,12 @@ static void test_msi_storages(void)
     UINT r = pOpenDb(msipath, (LPCWSTR)(ULONG_PTR)3 /* MSIDBOPEN_CREATE */, &hdb);
     CHECK(r == ERROR_SUCCESS, "MsiOpenDatabaseW r=%u", r);
     if (r == ERROR_SUCCESS) {
+        /* M2: virtual tables report MSICONDITION_NONE (2) */
+        CHECK(pIsPers(hdb, "_Storages") == 2, "IsTablePersistent(_Storages)=%d", pIsPers(hdb, "_Storages"));
+        CHECK(pIsPers(hdb, "_Streams") == 2, "IsTablePersistent(_Streams)=%d", pIsPers(hdb, "_Streams"));
+        CHECK(pIsPers(hdb, "_Tables") == 2, "IsTablePersistent(_Tables)=%d", pIsPers(hdb, "_Tables"));
+        CHECK(pIsPers(hdb, "_Columns") == 2, "IsTablePersistent(_Columns)=%d", pIsPers(hdb, "_Columns"));
+
         r = pOpenView(hdb, "SELECT * FROM `_Storages`", &hv);
         CHECK(r == ERROR_SUCCESS, "OpenView _Storages r=%u", r);
         if (r == ERROR_SUCCESS) {
@@ -350,6 +382,10 @@ static void test_msi_storages(void)
         if (r == ERROR_SUCCESS) {
             r = pExec(hv, hr_rec);
             CHECK(r == ERROR_SUCCESS, "Execute INSERT _Storages r=%u", r);
+            /* M2: case-insensitive CFB name collision rejected */
+            pSetStr(hr_rec, 1, "STGNAME");
+            r = pExec(hv, hr_rec);
+            CHECK(r != ERROR_SUCCESS, "case-insensitive duplicate _Storages insert unexpectedly succeeded");
             pViewClose(hv);
             pClose(hv);
         }
@@ -368,6 +404,10 @@ static void test_msi_storages(void)
                 DWORD nsz = sizeof(nm), bsz = sizeof(buf);
                 pGetStr(f, 1, nm, &nsz);
                 CHECK(strcmp(nm, "stgname") == 0, "storage name=%s", nm);
+                /* M2: MsiRecordGetString on Field::STORAGE returns 1804 (ERROR_INVALID_DATATYPE) */
+                DWORD str_sz = sizeof(buf);
+                UINT gr = pGetStr(f, 2, buf, &str_sz);
+                CHECK(gr == 1804 /* ERROR_INVALID_DATATYPE */, "MsiRecordGetString on _Storages.Data r=%u", gr);
                 r = pReadStm(f, 2, buf, &bsz);
                 CHECK(r == ERROR_INVALID_DATA && bsz == 0 && strcmp(buf, "apple") == 0,
                       "MsiRecordReadStream on _Storages r=%u bsz=%lu buf=%s", r, (unsigned long)bsz, buf);
@@ -577,6 +617,25 @@ static void test_wmi_methods(void)
                 res->lpVtbl->Release(res);
             }
             SysFreeString(m_sid);
+
+            /* M3: GetMethod on instance -> WBEM_E_ILLEGAL_OPERATION; instance methods on class path rejected */
+            W_Obj *inst_obj = NULL;
+            hr = svc->lpVtbl->GetObject(svc, inst, 0, NULL, &inst_obj, NULL);
+            CHECK(hr == S_OK && inst_obj != NULL, "GetObject(instance) hr=0x%08lx", (unsigned long)hr);
+            if (inst_obj) {
+                in = NULL; out = NULL;
+                hr = inst_obj->lpVtbl->GetMethod(inst_obj, L"Create", 0, &in, &out);
+                CHECK(hr == (HRESULT)0x8004101E /* WBEM_E_ILLEGAL_OPERATION */, "instance GetMethod hr=0x%08lx", (unsigned long)hr);
+                inst_obj->lpVtbl->Release(inst_obj);
+            }
+            BSTR m_bad_own = SysAllocString(L"GetOwner");
+            res = NULL;
+            hr = svc->lpVtbl->ExecMethod(svc, cls, m_bad_own, 0, NULL, NULL, &res, NULL);
+            CHECK(hr == (HRESULT)0x8004102E /* WBEM_E_INVALID_METHOD */ && !res, "ExecMethod(class, GetOwner) hr=0x%08lx", (unsigned long)hr);
+            SysFreeString(m_bad_own);
+            hr = proc->lpVtbl->GetMethod(proc, (LPCWSTR)(ULONG_PTR)0x1000, 0, &in, &out);
+            CHECK(hr == (HRESULT)0x80041008 /* WBEM_E_INVALID_PARAMETER */, "GetMethod(bad ptr) hr=0x%08lx", (unsigned long)hr);
+
             SysFreeString(inst);
             proc->lpVtbl->Release(proc);
         }
@@ -593,6 +652,8 @@ static void test_wmi_methods(void)
 static int run_clip_child(void)
 {
     UINT fmt = RegisterClipboardFormatA("sec_crash_620_fmt");
+    /* M1: GetClipboardSequenceNumber syncs cross-process SHM clipboard */
+    CHECK(GetClipboardSequenceNumber() > 0, "child GetClipboardSequenceNumber() == 0");
     CHECK(OpenClipboard(NULL), "child OpenClipboard failed");
     HANDLE h = GetClipboardData(CF_TEXT);
     CHECK(h != NULL && !(GlobalFlags(h) & GMEM_MOVEABLE), "child CF_TEXT fixed check failed h=%p", h);
@@ -631,7 +692,8 @@ static int run_clip_child(void)
 static void test_clipboard_xproc(void)
 {
     UINT fmt = RegisterClipboardFormatA("sec_crash_620_fmt");
-    CHECK(OpenClipboard(NULL), "parent OpenClipboard failed");
+    HWND owner = CreateWindowExA(0, "STATIC", "", WS_POPUP, 0, 0, 1, 1, NULL, NULL, NULL, NULL);
+    CHECK(OpenClipboard(owner), "parent OpenClipboard failed");
     EmptyClipboard();
 
     HGLOBAL g1 = GlobalAlloc(GMEM_MOVEABLE, 10);
@@ -662,6 +724,10 @@ static void test_clipboard_xproc(void)
     SetClipboardData(CF_PALETTE, CreatePalette(&lp));
     CloseClipboard();
 
+    /* H2: same-process CloseClipboard must NOT self-import SHM and wipe clip_owner */
+    CHECK(IsClipboardFormatAvailable(CF_TEXT), "parent CF_TEXT lost after CloseClipboard");
+    CHECK(GetClipboardOwner() == owner, "parent clip_owner wiped after CloseClipboard (%p vs %p)", GetClipboardOwner(), owner);
+
     WCHAR exe[MAX_PATH], cmd[MAX_PATH + 32];
     GetModuleFileNameW(NULL, exe, MAX_PATH);
     wsprintfW(cmd, L"\"%s\" clip_child", exe);
@@ -678,6 +744,7 @@ static void test_clipboard_xproc(void)
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     }
+    if (owner) DestroyWindow(owner);
 }
 
 /* =========================================================================
@@ -889,12 +956,44 @@ static void test_ole32_proxy(void)
             void *authinfo = NULL;
             CHECK(IClientSecurity_QueryBlanket(cs, (IUnknown *)proxy, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == S_OK, "QueryBlanket(all NULL)");
             CHECK(IClientSecurity_QueryBlanket(cs, (IUnknown *)mar, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == E_NOINTERFACE, "QueryBlanket(local IMarshal)");
+            CHECK(IClientSecurity_QueryBlanket(cs, (IUnknown *)&g_tcf, NULL, NULL, NULL, NULL, NULL, NULL, NULL) == E_INVALIDARG, "QueryBlanket(unrelated ptr)");
             CHECK(IClientSecurity_QueryBlanket(cs, (IUnknown *)proxy, &authn, &authz, &princ, &level, &imp, &authinfo, &caps) == S_OK, "QueryBlanket(proxy)");
-            CHECK(IClientSecurity_SetBlanket(cs, (IUnknown *)proxy, authn, authz, princ, level, RPC_C_IMP_LEVEL_IMPERSONATE, authinfo, caps) == S_OK, "SetBlanket(proxy)");
+            CHECK(IClientSecurity_SetBlanket(cs, (IUnknown *)proxy, authn, authz, (OLECHAR *)L"sec620_princ", level, RPC_C_IMP_LEVEL_IMPERSONATE, authinfo, caps) == S_OK, "SetBlanket(proxy)");
             CHECK(IClientSecurity_SetBlanket(cs, (IUnknown *)mar, authn, authz, princ, level, imp, authinfo, caps) == E_NOINTERFACE, "SetBlanket(local IMarshal)");
             CHECK(IClientSecurity_SetBlanket(cs, (IUnknown *)proxy, 0xdeadbeef, authz, princ, level, imp, authinfo, caps) == E_INVALIDARG, "SetBlanket(0xdeadbeef)");
+            /* H3: bad pServerPrincName probed safely */
+            CHECK(IClientSecurity_SetBlanket(cs, (IUnknown *)proxy, authn, authz, (OLECHAR *)(ULONG_PTR)0x1000, level, imp, authinfo, caps) == E_INVALIDARG, "SetBlanket(bad princ ptr)");
+            /* L3: CopyProxy preserves blanket settings */
+            IUnknown *copy = NULL;
+            CHECK(IClientSecurity_CopyProxy(cs, (IUnknown *)proxy, &copy) == S_OK && copy != NULL, "CopyProxy(proxy)");
+            if (copy) {
+                IClientSecurity *cs2 = NULL;
+                if (IUnknown_QueryInterface(copy, &IID_IClientSecurity, (void **)&cs2) == S_OK && cs2) {
+                    OLECHAR *princ2 = NULL;
+                    CHECK(IClientSecurity_QueryBlanket(cs2, copy, NULL, NULL, &princ2, NULL, NULL, NULL, NULL) == S_OK &&
+                          princ2 && lstrcmpW(princ2, L"sec620_princ") == 0, "CopyProxy blanket princ mismatch");
+                    CoTaskMemFree(princ2);
+                    IClientSecurity_Release(cs2);
+                }
+                IUnknown_Release(copy);
+            }
             CoTaskMemFree(princ);
         }
+        if (mqi) {
+            /* H3: unprobed pMQIs array rejected safely */
+            CHECK(IMultiQI_QueryMultipleInterfaces(mqi, 1, (MULTI_QI *)(ULONG_PTR)0x1000) == E_INVALIDARG, "IMultiQI bad pMQIs ptr");
+        }
+        /* H3: re-marshaling proxy forwards real target (CoDisconnectObject disconnects it) */
+        IStream *stm2 = NULL;
+        if (CreateStreamOnHGlobal(NULL, TRUE, &stm2) == S_OK && stm2) {
+            CHECK(CoMarshalInterface(stm2, &IID_IClassFactory, (IUnknown *)proxy, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == S_OK, "re-marshal proxy");
+            CHECK(CoDisconnectObject((IUnknown *)&g_tcf, 0) == S_OK, "CoDisconnectObject(real target)");
+            IStream_Seek(stm2, zero, STREAM_SEEK_SET, NULL);
+            IClassFactory *p2 = NULL;
+            CHECK(CoUnmarshalInterface(stm2, &IID_IClassFactory, (void **)&p2) == CO_E_OBJNOTCONNECTED && !p2, "re-marshaled proxy should be disconnected");
+            IStream_Release(stm2);
+        }
+        /* H1: lazy IUnknown -> IClassFactory QI keeps target immutable and refcounts balanced */
         void *pv = NULL;
         CHECK(IClassFactory_CreateInstance(proxy, NULL, &IID_IUnknown, &pv) == E_NOINTERFACE, "CreateInstance delegation");
         if (mqi) IMultiQI_Release(mqi);
@@ -909,6 +1008,34 @@ static void test_ole32_proxy(void)
     CloseHandle(th);
     CloseHandle(arg.ready);
     CloseHandle(arg.done);
+
+    /* H1: unmarshal as IID_IUnknown first, then lazily QI IID_IClassFactory */
+    IStream *stm_u = NULL;
+    if (CreateStreamOnHGlobal(NULL, TRUE, &stm_u) == S_OK && stm_u) {
+        HostArg arg2 = { stm_u, CreateEventA(NULL, FALSE, FALSE, NULL), CreateEventA(NULL, FALSE, FALSE, NULL) };
+        HANDLE th2 = CreateThread(NULL, 0, host_sta_thread, &arg2, 0, NULL);
+        WaitForSingleObject(arg2.ready, 10000);
+        IStream_Seek(stm_u, zero, STREAM_SEEK_SET, NULL);
+        IUnknown *pu = NULL;
+        hr = CoUnmarshalInterface(stm_u, &IID_IUnknown, (void **)&pu);
+        IStream_Release(stm_u);
+        CHECK(hr == S_OK && pu != NULL, "CoUnmarshalInterface(IUnknown) hr=0x%08lx", (unsigned long)hr);
+        if (pu) {
+            IClassFactory *pcf = NULL;
+            CHECK(IUnknown_QueryInterface(pu, &IID_IClassFactory, (void **)&pcf) == S_OK && pcf != NULL, "lazy QI IClassFactory");
+            if (pcf) {
+                CHECK(IClassFactory_LockServer(pcf, FALSE) == S_OK, "lazy cf_target LockServer");
+                IClassFactory_Release(pcf);
+            }
+            IUnknown_Release(pu);
+        }
+        CHECK(g_cf_refs == 0, "lazy cf_target refcount leaked: %ld", (long)g_cf_refs);
+        SetEvent(arg2.done);
+        WaitForSingleObject(th2, 10000);
+        CloseHandle(th2);
+        CloseHandle(arg2.ready);
+        CloseHandle(arg2.done);
+    }
 }
 
 /* =========================================================================
@@ -1019,6 +1146,23 @@ static void test_gdiplus(void)
     mf = (void *)(ULONG_PTR)0xdeadbeef;
     st = pWmfFile(miss, NULL, &mf);
     CHECK(st == 1 /* GenericError */ && mf == NULL, "CreateMetafileFromWmfFile(missing) st=%d mf=%p", st, mf);
+
+    /* M5: sibling GDI+ constructors zero *out on NULL first argument */
+    typedef int (WINAPI *GdipLoadImageFromFile_t)(const WCHAR *, void **);
+    typedef int (WINAPI *GdipCreateBitmapFromFile_t)(const WCHAR *, void **);
+    typedef int (WINAPI *GdipCreateBitmapFromGdiDib_t)(const void *, void *, void **);
+    typedef int (WINAPI *GdipCloneMatrix_t)(void *, void **);
+    typedef int (WINAPI *GdipCreateFontFamilyFromName_t)(const WCHAR *, void *, void **);
+    GdipLoadImageFromFile_t pLoadFile = (GdipLoadImageFromFile_t)(void *)GetProcAddress(mod, "GdipLoadImageFromFile");
+    GdipCreateBitmapFromFile_t pBmpFile = (GdipCreateBitmapFromFile_t)(void *)GetProcAddress(mod, "GdipCreateBitmapFromFile");
+    GdipCreateBitmapFromGdiDib_t pFromDib = (GdipCreateBitmapFromGdiDib_t)(void *)GetProcAddress(mod, "GdipCreateBitmapFromGdiDib");
+    GdipCloneMatrix_t pCloneMat = (GdipCloneMatrix_t)(void *)GetProcAddress(mod, "GdipCloneMatrix");
+    GdipCreateFontFamilyFromName_t pFontFam = (GdipCreateFontFamilyFromName_t)(void *)GetProcAddress(mod, "GdipCreateFontFamilyFromName");
+    if (pLoadFile) { bad = (void *)(ULONG_PTR)0xdeadbeef; CHECK(pLoadFile(NULL, &bad) == 2 && bad == NULL, "LoadImageFromFile(NULL) out=%p", bad); }
+    if (pBmpFile)  { bad = (void *)(ULONG_PTR)0xdeadbeef; CHECK(pBmpFile(NULL, &bad) == 2 && bad == NULL, "CreateBitmapFromFile(NULL) out=%p", bad); }
+    if (pFromDib)  { bad = (void *)(ULONG_PTR)0xdeadbeef; CHECK(pFromDib(NULL, NULL, &bad) == 2 && bad == NULL, "CreateBitmapFromGdiDib(NULL) out=%p", bad); }
+    if (pCloneMat) { bad = (void *)(ULONG_PTR)0xdeadbeef; CHECK(pCloneMat(NULL, &bad) == 2 && bad == NULL, "CloneMatrix(NULL) out=%p", bad); }
+    if (pFontFam)  { bad = (void *)(ULONG_PTR)0xdeadbeef; CHECK(pFontFam(NULL, NULL, &bad) == 2 && bad == NULL, "CreateFontFamilyFromName(NULL) out=%p", bad); }
 
     pStop(tok);
 }

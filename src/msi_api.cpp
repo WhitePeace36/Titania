@@ -338,6 +338,7 @@ static int table_persistent(DWORD hdb, const ustr &table)
     if (DWORD rh = remote_of(hdb, O_DB)) return r_table_persistent(rh, table);
     Ptr<Database> db = db_of(hdb);
     if (!db) return 3;
+    if (table == u"_Tables" || table == u"_Columns" || table == u"_Streams" || table == u"_Storages") return 2;
     tt::ScopedLock l(db->lock);
     Table *t = db->table(table);
     if (!t) return 2;
@@ -395,7 +396,7 @@ static UINT record_string(DWORD h, UINT i, ustr &s)
 {
     Ptr<Record> r = get<Record>(h, O_RECORD);
     if (!r) return ERROR_INVALID_HANDLE;
-    if (r->in(i) && r->f[i].k == Field::STREAM) return 1804;   /* ERROR_INVALID_DATATYPE */
+    if (r->in(i) && (r->f[i].k == Field::STREAM || r->f[i].k == Field::STORAGE)) return 1804;   /* ERROR_INVALID_DATATYPE */
     s = r->str(i);
     return ERROR_SUCCESS;
 }

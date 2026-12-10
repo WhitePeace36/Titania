@@ -1291,9 +1291,10 @@ HRESULT dwrite_create_ellipsis_sign(void *format, void **out)
     if (!format) return E_INVALIDARG;
     FormatData d;
     if (!read_format((IDWriteTextFormat *)format, d)) return E_INVALIDARG;
-    auto *e = new EllipsisSign();
+    auto *e = new (std::nothrow) EllipsisSign();
+    if (!e) return E_OUTOFMEMORY;
     e->size = d.size; e->reading = d.reading; e->locale = d.locale;
-    e->face = tt::ComPtr<IDWriteFontFace>(face_for(d.coll.get(), d.family, d.weight, d.style, d.stretch, 0x2026));
+    e->face = tt::ComPtr<IDWriteFontFace>(face_for(d.coll.get(), d.family, d.weight, d.style, d.stretch, 0x2026, d.locale));
     if (e->face) {
         UINT32 cp = 0x2026;
         e->face->GetGlyphIndices(&cp, 1, &e->glyph);

@@ -913,13 +913,16 @@ HRESULT WINAPI WsWriteBody(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTION *bo
     static const BYTE kSoap12Ns[] = "http://www.w3.org/2003/05/soap-envelope";
     WS_XML_STRING soapNsWs{};
     if (localDesc.type == WS_FAULT_TYPE) {
+        WS_ENVELOPE_VERSION envVer = message->envelopeVersion;
         if (!localDesc.typeDescription) {
-            faultDesc.envelopeVersion = message->envelopeVersion;
+            faultDesc.envelopeVersion = envVer;
             localDesc.typeDescription = &faultDesc;
+        } else if (probe_read_t((const WS_FAULT_DESCRIPTION *)localDesc.typeDescription)) {
+            envVer = ((const WS_FAULT_DESCRIPTION *)localDesc.typeDescription)->envelopeVersion;
         }
         if (!localDesc.elementLocalName) localDesc.elementLocalName = &faultNameWs;
         if (!localDesc.elementNs) {
-            const BYTE *ns = (message->envelopeVersion == WS_ENVELOPE_VERSION_SOAP_1_1) ? kSoap11Ns : kSoap12Ns;
+            const BYTE *ns = (envVer == WS_ENVELOPE_VERSION_SOAP_1_1) ? kSoap11Ns : kSoap12Ns;
             soapNsWs = { (ULONG)strlen((const char *)ns), (BYTE *)ns, nullptr, 0 };
             localDesc.elementNs = &soapNsWs;
         }

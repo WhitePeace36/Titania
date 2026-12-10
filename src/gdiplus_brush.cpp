@@ -307,12 +307,14 @@ static WINAPI GpStatus tt_GdipGetPenCompoundArray(GpPen *p, REAL *a, INT n)
 }
 /* PenType: the brush types (SolidColor 0 .. LinearGradient 4) */
 static WINAPI GpStatus tt_GdipGetPenFillType(GpPen *p, INT *t) { if (!p || !t) return InvalidParameter; *t = p->brush.type; return Ok; }
-static WINAPI GpStatus tt_GdipGetPenBrushFill(GpPen *p, GpBrush **out) { if (!p || !out) return InvalidParameter; *out = new GpBrush(p->brush); return Ok; }
+static WINAPI GpStatus tt_GdipGetPenBrushFill(GpPen *p, GpBrush **out) { if (!out) return InvalidParameter; *out = nullptr; if (!p) return InvalidParameter; *out = new GpBrush(p->brush); return Ok; }
 
 /* ================================================================== matrices and coordinate spaces */
 static WINAPI GpStatus tt_GdipCreateMatrix3(const GpRectF *r, const GpPointF *pt, GpMatrix **out)
 {
-    if (!r || !pt || !out) return InvalidParameter;
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!r || !pt) return InvalidParameter;
     if (r->Width == 0 || r->Height == 0) return OutOfMemory;   /* no map from an empty rect */
     GpMatrix *m = new GpMatrix();
     m->m[0] = (pt[1].X - pt[0].X) / r->Width; m->m[1] = (pt[1].Y - pt[0].Y) / r->Width;
@@ -324,7 +326,9 @@ static WINAPI GpStatus tt_GdipCreateMatrix3(const GpRectF *r, const GpPointF *pt
 }
 static WINAPI GpStatus tt_GdipCreateMatrix3I(const GpRect *r, const GpPoint *pt, GpMatrix **out)
 {
-    if (!r || !pt || !out) return InvalidParameter;
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!r || !pt) return InvalidParameter;
     GpRectF rf{ (REAL)r->X, (REAL)r->Y, (REAL)r->Width, (REAL)r->Height };
     GpPointF p[3];
     for (int i = 0; i < 3; i++) p[i] = GpPointF{ (REAL)pt[i].X, (REAL)pt[i].Y };

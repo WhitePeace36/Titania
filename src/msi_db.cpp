@@ -757,8 +757,8 @@ std::vector<ustr> Database::storage_names()
 }
 bool Database::storage_exists(const ustr &name)
 {
-    if (new_storages.count(name)) return true;
-    return stored_storages.count(name) && !std::count(deleted_storages.begin(), deleted_storages.end(), name);
+    for (const auto &n : storage_names()) if (ieq(n, name)) return true;
+    return false;
 }
 void Database::set_storage(const ustr &name, std::shared_ptr<Blob> b)
 {
@@ -1571,8 +1571,6 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
             });
         }
         if (!out) return ERROR_SUCCESS;
-        bool streams = q.from.size() == 1 && q.from[0] == u"_Streams";
-        bool storages = q.from.size() == 1 && q.from[0] == u"_Storages";
         std::unordered_set<ustr> seen;
         if (q.distinct) seen.reserve(rows.size() * 2 + 8);
         for (auto &tu : rows) {
@@ -1581,9 +1579,9 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
                 const ColRef &c = q.sel[i];
                 Table *t = db->table(q.from[c.ti]);
                 const Field &f = tu[c.ti]->v[c.ci];
-                if (storages && c.ci == 1) {
+                if (t->name == u"_Storages" && c.ci == 1) {
                     rec->f[i + 1] = f;
-                } else if ((is_binary(t->cols[c.ci].type) || (streams && c.ci == 1)) && !f.null()) {
+                } else if ((is_binary(t->cols[c.ci].type) || (t->name == u"_Streams" && c.ci == 1)) && !f.null()) {
                     Field s; s.k = Field::STREAM; s.s = f.s; s.blob = db->stream(f.s);
                     rec->f[i + 1] = s;
                 } else rec->f[i + 1] = f;
@@ -1621,7 +1619,11 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
                 else if (f.k == Field::STREAM) b = f.blob;
             }
             if (name.empty() || name.size() > 31 || !b) return E_FUNCTION_FAILED;
-            if (db->storage_exists(name)) return E_FUNCTION_FAILED;
+            if (db->storage_exists(name) || ieq(name, SUMINFO_NAME)) return E_FUNCTION_FAILED;
+            for (const auto &sn : db->stream_names())
+                if (ieq(sn, name) || ieq(stream_encode(sn, false), name)) return E_FUNCTION_FAILED;
+            for (const auto &kv : db->ext_streams)
+                if (ieq(kv.first, name) || ieq(stream_encode(kv.first, false), name)) return E_FUNCTION_FAILED;
             Storage sub;
             if (!sub.open_mem(b->data.data(), b->data.size())) return E_FUNCTION_FAILED;
             db->set_storage(name, b);
@@ -1770,7 +1772,9 @@ UINT view_modify(View *v, int mode, Record *rec)
     if (!sql_single_table(*v->q, &t, db)) return E_FUNCTION_FAILED;
     Query &q = *v->q;
     bool streams = t->name == u"_Streams";
+    bool storages = t->name == u"_Storages";
     auto to_rec_field = [&](int ci, const Field &f) -> Field {
+        if (storages && ci == 1) return f;
         if ((is_binary(t->cols[ci].type) || (streams && ci == 1)) && !f.null()) {
             Field s; s.k = Field::STREAM; s.s = f.s; s.blob = db->stream(f.s);
             return s;
