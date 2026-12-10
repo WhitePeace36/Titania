@@ -56,6 +56,7 @@ void *target(const char *name, DWORD *err)
 bool tt_gameinput_present(void)
 {
     if (present_cache.load(std::memory_order_acquire)) return true;
+    if (!tt_prefix || !*tt_prefix) return false;
     char *u = tt_win_to_unix(redist_dll());
     struct stat st;
     bool ok = u && !stat(u, &st) && S_ISREG(st.st_mode);

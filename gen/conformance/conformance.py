@@ -171,9 +171,7 @@ def have_dlls(sb, exe, tests):
     dlls = {mk.test_vars(t, s)['TESTDLL'][0].lower() for t, s in tests.items()}
     dlls = {d if '.' in d else d + '.dll' for d in dlls}
     ask = []
-    # Conditional-prefix builtins (mscoree, gameinput) call tt_win_to_unix() without tt_prefix in `titania --resolve`
-    # and segfault when queried there; their presence in a fresh prefix is already covered by `files` above.
-    for d in sorted(dlls - {'mscoree.dll', 'gameinput.dll'}):
+    for d in sorted(dlls):
         name = d.removesuffix('.dll')
         spec = '%s/dlls/%s/%s.spec' % (mk.WINE, name, name)
         ask += ['%s!%s' % (d, e[3]) for e in (mk.spec_exports(spec, sb.arch) if mk.exists(spec) else ()) if e[3] != '@']

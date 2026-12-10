@@ -68,6 +68,7 @@ void *tt_mscoree_slots[MAX_THUNKS];
 bool tt_mscoree_present(void)
 {
     if (present_cache.load(std::memory_order_acquire)) return true;
+    if (!tt_prefix || !*tt_prefix) return false;
     bool ok = true;
     for (const char *f : { "mscoreei.dll", "clr.dll" }) {
         std::string w = std::string(framework_dir()) + f;

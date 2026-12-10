@@ -516,6 +516,7 @@ char *tt_win_to_unix(const char *win)
         if (redir) rest = redir;
         if (drive == 'z') { res = ((char*)malloc(strlen(rest) + 2)); sprintf(res, "/%s", rest); }
         else {
+            if (!tt_prefix || !*tt_prefix) { free(redir); free(tmp); return NULL; }
             char link[64]; snprintf(link, sizeof link, "dosdevices/%c:", drive);
             char base[4096];
             if (drive == 'c') snprintf(base, sizeof base, "%s/drive_c", tt_prefix);
@@ -526,7 +527,7 @@ char *tt_win_to_unix(const char *win)
             while (keep > 1 && tt_prefix[keep - 1] == '/') keep--;
         }
         free(redir);
-    } else if (s[0] == '/' && strncmp(s, tt_prefix, strlen(tt_prefix)) && access(s, F_OK) != 0 &&
+    } else if (s[0] == '/' && tt_prefix && *tt_prefix && strncmp(s, tt_prefix, strlen(tt_prefix)) && access(s, F_OK) != 0 &&
                s[1] != 0 && strncmp(s, "/tmp", 4) && strncmp(s, "/home", 5) && strncmp(s, "/usr", 4)) {
         /* "\foo" = root of the current drive (C:) */
         if (!verbatim && s[1] != '/') normalize_win_path(s, true);
@@ -572,10 +573,11 @@ char *tt_unix_to_win(const char *up)
     char abs[PATH_MAX];
     if (up[0] != '/') { if (!getcwd(abs, sizeof abs)) abs[0] = 0; strncat(abs, "/", sizeof abs - strlen(abs) - 1); strncat(abs, up, sizeof abs - strlen(abs) - 1); }
     else snprintf(abs, sizeof abs, "%s", up);
-    char dc[PATH_MAX]; snprintf(dc, sizeof dc, "%s/drive_c", tt_prefix);
-    size_t dl = strlen(dc);
+    char dc[PATH_MAX] = "";
+    size_t dl = 0;
+    if (tt_prefix && *tt_prefix) { snprintf(dc, sizeof dc, "%s/drive_c", tt_prefix); dl = strlen(dc); }
     char *out = ((char*)malloc(strlen(abs) + 4));
-    if (!strncmp(abs, dc, dl) && (abs[dl] == '/' || abs[dl] == 0)) sprintf(out, "C:%s", abs[dl] ? abs + dl : "/");
+    if (dl && !strncmp(abs, dc, dl) && (abs[dl] == '/' || abs[dl] == 0)) sprintf(out, "C:%s", abs[dl] ? abs + dl : "/");
     else sprintf(out, "Z:%s", abs);
     for (char *c = out; *c; c++) if (*c == '/') *c = '\\';
     return out;

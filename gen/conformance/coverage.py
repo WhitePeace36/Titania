@@ -80,10 +80,7 @@ def exports(sb, dlls):
         if d in own and not n.startswith('#'):
             own[d].add(n)
     ask = []
-    # Conditional-prefix builtins (mscoree, gameinput) crash `titania --resolve` because tt_prefix is NULL there.
     for d in dlls:
-        if d in ('mscoree', 'gameinput'):
-            continue
         spec = '%s/dlls/%s/%s.spec' % (mk.WINE, d, d)
         if mk.exists(spec):
             ask += ['%s.dll!%s' % (d, e[3]) for e in mk.spec_exports(spec, sb.arch)

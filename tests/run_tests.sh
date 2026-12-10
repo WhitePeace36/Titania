@@ -249,6 +249,7 @@ run "bigexe (a program with 3.5 GiB appended after its sections loads: only head
 [ "$B" = build ] && run "shortcuts (.lnk -> menu entries with icons, removed with the .lnk/prefix/runtime, titania --open, sweep)" "SHORTCUTS OK" sh ../../tests/shortcuts.sh "$PWD/$B" "$PWD/build32"
 run "crt (setjmp/longjmp, Unicode wide ctype, strict imports, i386 math helpers from every stack alignment)" "CRT OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania crt.exe
 run "builtin export tables (no name exported twice for one DLL)" "no duplicate exports" ../titania --check-exports
+run "builtin --resolve (conditional-prefix builtins mscoree, gameinput, amd without tt_prefix)" "RESOLVE OK" sh -c 'out=$(printf "mscoree.dll!CorBindToRuntimeEx\nmscoree.dll!__no_such_export\ngameinput.dll!GameInputCreate\ngameinput.dll!__no_such_export\natiadlxx.dll!__no_such_export\n" | ../titania --resolve) && [ "$out" = "$(printf "mscoree.dll!__no_such_export\ngameinput.dll!__no_such_export\natiadlxx.dll!__no_such_export")" ] && echo "RESOLVE OK"'
 run "crtconf (C runtime against Windows-verified values: printf, time, paths, locale, math, heap, exits)" "CRTCONF OK" env TITANIA_STRICT=1 ../titania crtconf.exe
 run "__fastfail terminates with STATUS_STACK_BUFFER_OVERRUN" "__fastfail(0x00000007): process terminated" ../titania crt.exe fastfail
 run "oleaut32 (BSTR, VARIANT, SAFEARRAY, dates)" "OLEAUT32 OK" env TITANIA_STRICT=1 ../titania oleaut32.exe
