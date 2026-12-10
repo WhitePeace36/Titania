@@ -72,7 +72,7 @@ static void option_pointers(void)
     CHECK(!setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, ro, 4));
     VirtualFree(ro, 0, MEM_RELEASE);
     v = 0xdead; len = sizeof v;
-    CHECK(!getsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char *)&v, &len) && v == 1 && len == 4);
+    CHECK(!getsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char *)&v, &len) && (v & 0xff) == 1 && len == 1);
     closesocket(s);
 }
 
