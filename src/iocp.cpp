@@ -1148,9 +1148,12 @@ static __attribute__((noinline, cold)) bool ov_wait_alerted(OVERLAPPED_ *ov, DWO
             { ST_PENDING, (uintptr_t)&ov->Internal, 2 | FUTEX_PRIVATE_FLAG, 0 } };
         __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
         __atomic_add_fetch(slot, 1, __ATOMIC_SEQ_CST);
-        syscall(SYS_futex_waitv, w, 2, 0, ms != 0xFFFFFFFF ? end_ts : NULL, CLOCK_MONOTONIC);
+        bool slept = syscall(SYS_futex_waitv, w, 2, 0, ms != 0xFFFFFFFF ? end_ts : NULL, CLOCK_MONOTONIC) >= 0
+            || errno == EAGAIN || errno == EINTR || errno == ETIMEDOUT;
         __atomic_sub_fetch(slot, 1, __ATOMIC_RELAXED);
         __atomic_store_n(&me->wake_sleeping, 0, __ATOMIC_RELAXED);
+        /* no futex_waitv here (a kernel before 5.16, a seccomp filter), or an OVERLAPPED it refuses (not aligned) */
+        if (!slept && tt_wait_single((HANDLE)(LONG_PTR)-2, 1, true) == WAIT_IO_COMPLETION) return true;
     }
     return false;
 }
