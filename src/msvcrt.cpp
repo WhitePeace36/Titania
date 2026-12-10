@@ -998,10 +998,11 @@ template <class C> static int strnset_s(C *s, size_t size, C c, size_t n)
 {
     if (!s && !size && !n) return 0;
     if (!s || !size) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
-    size_t len = 0; while (len < size && s[len]) len++;
-    if (len == size) { s[0] = 0; tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
-    for (size_t i = 0; i < len && i < n; i++) s[i] = c;
-    return 0;
+    /* Windows fills while it looks for the terminator, so an unterminated buffer is left filled behind the emptied s[0] */
+    size_t i = 0;
+    for (; i < size - 1 && i < n; i++) { if (!s[i]) return 0; s[i] = c; }
+    for (; i < size; i++) if (!s[i]) return 0;
+    s[0] = 0; tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL;
 }
 static CDECL int tt__strnset_s(char *s, size_t size, int c, size_t n) { return strnset_s<char>(s, size, (char)c, n); }
 static CDECL int tt__wcsnset_s(WCHAR *s, size_t size, WCHAR c, size_t n) { return strnset_s<WCHAR>(s, size, c, n); }
