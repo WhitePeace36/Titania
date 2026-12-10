@@ -403,13 +403,13 @@ std::string value_text(const Value &val, bool wine = false)
     return s;
 }
 /* a string in Wine's .reg syntax after its opening quote (\\, \", \n & co., \ooo octal, \xhhhh a UTF-16 unit) */
-u16 wine_unescape(const char **p)
+u16 wine_unescape(const char **p, char delim = '"')
 {
     u16 out;
     std::string run;   /* UTF-8 bytes up to the next escape */
     const char *s = *p;
     auto hexv = [](char c) { return c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1; };
-    while (*s && *s != '"') {
+    while (*s && *s != delim) {
         if (*s != '\\' || !s[1]) { run += *s++; continue; }
         s++;
         char16_t c;
@@ -422,7 +422,7 @@ u16 wine_unescape(const char **p)
         } else {
             switch (*s) {
             case 'n': c = '\n'; break; case 'r': c = '\r'; break; case 't': c = '\t'; break; case 'a': c = '\a'; break;
-            case 'b': c = '\b'; break; case 'f': c = '\f'; break; case 'v': c = '\v'; break;
+            case 'b': c = '\b'; break; case 'e': c = 0x1B; break; case 'f': c = '\f'; break; case 'v': c = '\v'; break;
             default: run += *s++; continue;   /* \\, \" */
             }
             s++;
@@ -431,7 +431,7 @@ u16 wine_unescape(const char **p)
         out += c;
     }
     out += utf16(run);
-    if (*s == '"') s++;
+    if (*s && *s == delim) s++;
     *p = s;
     return out;
 }
@@ -623,17 +623,33 @@ uint64_t load_text(Key *root, const char *path, bool live = false, bool *saw_sd 
     if (!f) return 0;
     uint64_t epoch = 0;
     Key *cur = nullptr;
-    char *line = nullptr; size_t cap = 0; ssize_t n;
-    while ((n = getline(&line, &cap, f)) > 0) {
-        while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+    char *buf = nullptr; size_t cap = 0; ssize_t n;
+    auto next = [&] {
+        if ((n = getline(&buf, &cap, f)) <= 0) return false;
+        while (n && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = 0;
+        return true;
+    };
+    bool wine = false;   /* a file Wine wrote: names are escaped in its way */
+    std::string whole;
+    while (next()) {
+        const char *line = buf;
+        if ((line[0] == '"' || line[0] == '@') && buf[n - 1] == '\\') {   /* Wine's long binary data goes on in the next lines */
+            whole.clear();
+            for (;;) {
+                bool more = n && buf[n - 1] == '\\';
+                whole.append(buf, (size_t)(n - more));
+                if (!more || !next()) break;
+            }
+            line = whole.c_str();
+        }
         if (line[0] == '[') {
             const char *p = line + 1;
             /* key path is escaped but brackets are not special inside it: find "] " from the end */
-            char *end = strrchr(line, ']');
+            const char *end = strrchr(line, ']');
             if (!end) continue;
             std::string raw(p, end - p);
             const char *q = raw.c_str();
-            u16 kpath = unescape(&q, '\0');
+            u16 kpath = wine ? wine_unescape(&q, '\0') : unescape(&q, '\0');
             cur = walk(root, kpath.c_str(), true, nullptr, false, live);
             cur->write_time = strtoull(end + 1, nullptr, 10);
         } else if ((!strncmp(line, "#sd=", 4) || !strncmp(line, "@sd ", 4)) && cur) {   /* "@sd ": files before 2026-12 */
@@ -647,14 +663,18 @@ uint64_t load_text(Key *root, const char *path, bool live = false, bool *saw_sd 
             } else cur->sd.clear();
         } else if ((line[0] == '"' || (line[0] == '@' && line[1] == '=')) && cur) {   /* '@': Wine's default value */
             const char *p = line + 1;
-            Value v; if (line[0] == '"') v.name = unescape(&p);
+            Value v; if (line[0] == '"') v.name = wine ? wine_unescape(&p) : unescape(&p);
             if (*p != '=' || !parse_value(p + 1, v)) continue;
             u16 l = lower(v.name);
             cur->values.set(l, std::move(v));
         } else if (!strncmp(line, "TITANIA REGISTRY 1 ", 19)) epoch = strtoull(line + 19, nullptr, 10);
-        else if (!strncmp(line, "#titania-epoch=", 15) && !epoch) epoch = strtoull(line + 15, nullptr, 10);   /* header dropped (Lutris) */
+        else if (!strncmp(line, "#titania-epoch=", 15)) {   /* Titania's own with Wine's header (Lutris) */
+            wine = false;
+            if (!epoch) epoch = strtoull(line + 15, nullptr, 10);
+        } else if (!strncmp(line, "WINE REGISTRY", 13)) wine = true;
+        else if (wine && !strncmp(line, "#time=", 6) && cur) cur->write_time = strtoull(line + 6, nullptr, 16);
     }
-    free(line);
+    free(buf);
     fclose(f);
     return epoch;
 }

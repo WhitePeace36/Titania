@@ -1322,6 +1322,45 @@ static void test_hkcr(void)
     CHECK(RegQueryValueExA(HKEY_CLASSES_ROOT, "no such value", NULL, NULL, NULL, NULL) == ERROR_FILE_NOT_FOUND, "hkcr: missing value at the root");
     hkcr_clean();
 }
+/* tests/wine_hive.reg as the prefix's system.reg: all of it is there, when Wine wrote the file (first run) and when Titania
+ * has written it again (second run). Bug: long binary data was cut at the first line, non-ASCII names were mangled, for good */
+static int wine_hive(void)
+{
+    HKEY k, k2; DWORD n, type; BYTE d[128], want[60]; WCHAR w[64]; FILETIME ft; LONG r;
+#define V(name, t, data, len) do { n = sizeof d; r = RegQueryValueExW(k, name, NULL, &type, d, &n); \
+        CHECK(r == 0 && type == (t) && n == (len) && !memcmp(d, data, len), "wine hive: %ls: %ld type %lx, %lu bytes", (const WCHAR *)(name), r, type, n); } while (0)
+    for (int i = 0; i < 60; i++) want[i] = (BYTE)(i * 4);
+    r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\WineHive", 0, KEY_READ | KEY_WOW64_64KEY, &k);
+    CHECK(r == 0, "wine hive: open %ld", r);
+    if (r) return 1;
+    CHECK(!RegQueryInfoKeyW(k, NULL, NULL, NULL, NULL, NULL, NULL, &n, NULL, NULL, NULL, &ft) && n == 9, "wine hive: %lu values", n);
+    CHECK(ft.dwHighDateTime == 0x1da17a2 && ft.dwLowDateTime == 0xb3c4d5e6, "wine hive: time %lx %lx", ft.dwHighDateTime, ft.dwLowDateTime);
+    V(L"", REG_SZ, L"default", 16);
+    V(L"long", REG_BINARY, want, 60);
+    V(L"quad", REG_QWORD, want, 8);
+    V(L"none", REG_NONE, want, 0);
+    V(L"own type", 0xFFFF0012, want, 24);
+    V(L"dw", REG_DWORD, "\xef\xbe\xad\xde", 4);
+    V(L"multi", REG_MULTI_SZ, L"a\0b\0", 10);
+    V(L"exp", REG_EXPAND_SZ, L"%PATH%", 14);
+    V(L"q\"b\\\xe4\x4e2d" L"a\xd83c\xdf0e", REG_SZ, L"x\\y\"z\n\t\x1b\x01\xe4\x4e2d", 24);
+    r = RegOpenKeyExW(k, L"\xd6l[x]\x4e2d" L"a", 0, KEY_READ | KEY_WOW64_64KEY, &k2); CHECK(r == 0, "wine hive: key name %ld", r); if (!r) RegCloseKey(k2);
+    n = 64; CHECK(!RegEnumKeyExW(k, 0, w, &n, NULL, NULL, NULL, NULL) && !wcscmp(w, L"Link"), "wine hive: first key %ls", w);
+    n = 64; CHECK(RegEnumKeyExW(k, 2, w, &n, NULL, NULL, NULL, NULL) == ERROR_NO_MORE_ITEMS, "wine hive: two keys");
+    RegCloseKey(k);
+    /* Wine's links are keys like others here: what they and the keys below them hold is found */
+    r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\WineHive\\Link", 0, KEY_READ | KEY_WOW64_64KEY, &k); CHECK(r == 0, "wine hive: link %ld", r);
+    if (!r) { V(L"SymbolicLinkValue", REG_LINK, L"\\Registry\\Machine\\Software\\WineTarget", 74); V(L"own", REG_DWORD, "\5\0\0", 4); RegCloseKey(k); }
+    r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\WineHive\\Link\\Below", 0, KEY_READ | KEY_WOW64_64KEY, &k); CHECK(r == 0, "wine hive: below the link %ld", r);
+    if (!r) { V(L"v", REG_DWORD, "\7\0\0", 4); RegCloseKey(k); }
+    r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Control", 0, KEY_READ, &k); CHECK(r == 0, "wine hive: CurrentControlSet %ld", r); if (!r) RegCloseKey(k);
+#undef V
+    /* (a change, so that the file is written again at the end) */
+    n = GetTickCount(); CHECK(!RegSetKeyValueW(HKEY_LOCAL_MACHINE, L"Software\\WineHiveRuns", L"last", REG_DWORD, &n, 4), "wine hive: write");
+    printf("%s\n", ok ? "REGISTRY WINE OK" : "REGISTRY WINE FAIL");
+    return !ok;
+}
+
 
 static int bench(void)
 {
@@ -2012,6 +2051,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "bench")) return bench();
     if (argc > 2 && !strncmp(argv[1], "child-", 6)) { int a = access_child(argc, argv); if (a >= 0) return a; return child_mode(argc, argv); }
     if (argc > 1 && !strcmp(argv[1], "uac")) return uac_tests();
+    if (argc > 1 && !strcmp(argv[1], "wine-hive")) return wine_hive();
     if (argc > 1 && !strcmp(argv[1], "verify")) {   /* second process: values written by the first must persist */
         r = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaTest", 0, KEY_READ, &k);
         CHECK(r == 0, "reopen persisted key: %ld", r);
