@@ -4434,6 +4434,208 @@ public:
         }
         return (HRESULT)0x80040E1D;
     }
+    static HRESULT convert_to_byref_wstr(DBTYPE_ wSrcType, DBLENGTH_ cbSrcLength, DBLENGTH_ *pcbDstLength,
+                                         void *pSrc, void *pDst, DBSTATUS_ *pdbsDstStatus)
+    {
+        if (wSrcType == 1 /* DBTYPE_NULL */) {
+            if (pdbsDstStatus) *pdbsDstStatus = 1; /* DBSTATUS_E_BADACCESSOR */
+            return (HRESULT)0x80040E1D; /* DB_E_UNSUPPORTEDCONVERSION */
+        }
+        if (!pDst || !tt_mem_writable(pDst, sizeof(WCHAR *))) return E_INVALIDARG;
+        BSTR tmp = nullptr;
+        DBLENGTH_ blen = 0;
+        DBSTATUS_ bst = 0;
+        HRESULT hr = convert_to_bstr(wSrcType, cbSrcLength, &blen, pSrc, &tmp, sizeof(BSTR), &bst);
+        if (hr < 0) {
+            if (pdbsDstStatus) *pdbsDstStatus = bst ? bst : 1;
+            return hr;
+        }
+        if (bst == 3 /* DBSTATUS_S_ISNULL */) {
+            if (tmp) tt_SysFreeString(tmp);
+            if (pdbsDstStatus) *pdbsDstStatus = 3;
+            return S_OK;
+        }
+        UINT slen = tmp ? tt_SysStringLen(tmp) : 0;
+        size_t chars = 0, bytes = 0;
+        if (!tt::checked_add((size_t)slen, (size_t)1, &chars) ||
+            !tt::checked_mul(chars, sizeof(WCHAR), &bytes)) {
+            if (tmp) tt_SysFreeString(tmp);
+            return E_OUTOFMEMORY;
+        }
+        WCHAR *out = (WCHAR *)tt_heap_alloc(bytes, false);
+        if (!out) {
+            if (tmp) tt_SysFreeString(tmp);
+            return E_OUTOFMEMORY;
+        }
+        if (slen && tmp) memcpy(out, tmp, (size_t)slen * sizeof(WCHAR));
+        out[slen] = 0;
+        if (tmp) tt_SysFreeString(tmp);
+        memcpy(pDst, &out, sizeof(WCHAR *));
+        if (pcbDstLength) *pcbDstLength = (DBLENGTH_)slen * sizeof(WCHAR);
+        if (pdbsDstStatus) *pdbsDstStatus = 0;
+        return S_OK;
+    }
+    static HRESULT convert_to_byref_str(DBTYPE_ wSrcType, DBLENGTH_ cbSrcLength, DBLENGTH_ *pcbDstLength,
+                                        void *pSrc, void *pDst, DBSTATUS_ *pdbsDstStatus)
+    {
+        if (wSrcType == 1 /* DBTYPE_NULL */) {
+            if (pdbsDstStatus) *pdbsDstStatus = 1; /* DBSTATUS_E_BADACCESSOR */
+            return (HRESULT)0x80040E1D; /* DB_E_UNSUPPORTEDCONVERSION */
+        }
+        if (!pDst || !tt_mem_writable(pDst, sizeof(char *))) return E_INVALIDARG;
+        if (wSrcType == 129 /* DBTYPE_STR */) {
+            if (!pSrc) return E_INVALIDARG;
+            size_t len = cbSrcLength;
+            if (len == 0) {
+                if (!tt_safe_strnlen((const char *)pSrc, 1, 65536, &len)) return E_INVALIDARG;
+            } else {
+                if (len > (size_t)INT_MAX || !tt_mem_readable(pSrc, len)) return E_INVALIDARG;
+            }
+            size_t alloc_sz = 0;
+            if (!tt::checked_add(len, (size_t)1, &alloc_sz)) return E_OUTOFMEMORY;
+            char *out = (char *)tt_heap_alloc(alloc_sz, false);
+            if (!out) return E_OUTOFMEMORY;
+            if (len) memcpy(out, pSrc, len);
+            out[len] = 0;
+            memcpy(pDst, &out, sizeof(char *));
+            if (pcbDstLength) *pcbDstLength = (DBLENGTH_)len;
+            if (pdbsDstStatus) *pdbsDstStatus = 0;
+            return S_OK;
+        }
+        BSTR tmp = nullptr;
+        DBLENGTH_ blen = 0;
+        DBSTATUS_ bst = 0;
+        HRESULT hr = convert_to_bstr(wSrcType, cbSrcLength, &blen, pSrc, &tmp, sizeof(BSTR), &bst);
+        if (hr < 0) {
+            if (pdbsDstStatus) *pdbsDstStatus = bst ? bst : 1;
+            return hr;
+        }
+        if (bst == 3 /* DBSTATUS_S_ISNULL */) {
+            if (tmp) tt_SysFreeString(tmp);
+            if (pdbsDstStatus) *pdbsDstStatus = 3;
+            return S_OK;
+        }
+        UINT slen = tmp ? tt_SysStringLen(tmp) : 0;
+        int alen = slen ? tt_utf16_to_acp(tmp, (int)slen, nullptr, 0) : 0;
+        if (alen < 0) {
+            if (tmp) tt_SysFreeString(tmp);
+            return E_INVALIDARG;
+        }
+        size_t alloc_sz = 0;
+        if (!tt::checked_add((size_t)alen, (size_t)1, &alloc_sz)) {
+            if (tmp) tt_SysFreeString(tmp);
+            return E_OUTOFMEMORY;
+        }
+        char *out = (char *)tt_heap_alloc(alloc_sz, false);
+        if (!out) {
+            if (tmp) tt_SysFreeString(tmp);
+            return E_OUTOFMEMORY;
+        }
+        if (alen > 0 && tmp) {
+            int written = tt_utf16_to_acp(tmp, (int)slen, out, alen);
+            if (written < 0) {
+                tt_heap_free(out);
+                tt_SysFreeString(tmp);
+                return E_INVALIDARG;
+            }
+            alen = written;
+        }
+        out[alen] = 0;
+        if (tmp) tt_SysFreeString(tmp);
+        memcpy(pDst, &out, sizeof(char *));
+        if (pcbDstLength) *pcbDstLength = (DBLENGTH_)alen;
+        if (pdbsDstStatus) *pdbsDstStatus = 0;
+        return S_OK;
+    }
+    static HRESULT convert_to_byref_bytes(DBTYPE_ wSrcType, DBLENGTH_ cbSrcLength, DBLENGTH_ *pcbDstLength,
+                                          void *pSrc, void *pDst, DBSTATUS_ *pdbsDstStatus)
+    {
+        if (wSrcType != 128 /* DBTYPE_BYTES */) {
+            if (pdbsDstStatus) *pdbsDstStatus = 1;
+            return (HRESULT)0x80040E1D;
+        }
+        if (!pDst || !tt_mem_writable(pDst, sizeof(BYTE *))) return E_INVALIDARG;
+        if (cbSrcLength && (!pSrc || !tt_mem_readable(pSrc, cbSrcLength))) return E_INVALIDARG;
+        BYTE *out = (BYTE *)tt_heap_alloc(cbSrcLength ? (size_t)cbSrcLength : 1, false);
+        if (!out) return E_OUTOFMEMORY;
+        if (cbSrcLength) memcpy(out, pSrc, cbSrcLength);
+        memcpy(pDst, &out, sizeof(BYTE *));
+        if (pcbDstLength) *pcbDstLength = cbSrcLength;
+        if (pdbsDstStatus) *pdbsDstStatus = 0;
+        return S_OK;
+    }
+    static HRESULT convert_to_variant(DBTYPE_ wSrcType, DBLENGTH_ cbSrcLength, DBLENGTH_ *pcbDstLength,
+                                      void *pSrc, void *pDst, DBSTATUS_ *pdbsDstStatus)
+    {
+        if (!pDst || !tt_mem_writable(pDst, sizeof(VARIANT))) return E_INVALIDARG;
+        VARIANT v;
+        tt_VariantInit(&v);
+        auto finish = [&]() -> HRESULT {
+            memcpy(pDst, &v, sizeof(VARIANT));
+            if (pcbDstLength) *pcbDstLength = sizeof(VARIANT);
+            if (pdbsDstStatus) *pdbsDstStatus = 0;
+            return S_OK;
+        };
+        switch (wSrcType) {
+        case 0: /* DBTYPE_EMPTY */ return finish();
+        case 16: /* DBTYPE_I1 */ if (!pSrc || !tt_mem_readable(pSrc, 1)) return E_INVALIDARG; v.vt = VT_I1; memcpy(&v.cVal, pSrc, 1); return finish();
+        case 2:  /* DBTYPE_I2 */ if (!pSrc || !tt_mem_readable(pSrc, 2)) return E_INVALIDARG; v.vt = VT_I2; memcpy(&v.iVal, pSrc, 2); return finish();
+        case 3:  /* DBTYPE_I4 */ if (!pSrc || !tt_mem_readable(pSrc, 4)) return E_INVALIDARG; v.vt = VT_I4; memcpy(&v.lVal, pSrc, 4); return finish();
+        case 17: /* DBTYPE_UI1 */ if (!pSrc || !tt_mem_readable(pSrc, 1)) return E_INVALIDARG; v.vt = VT_UI1; memcpy(&v.bVal, pSrc, 1); return finish();
+        case 18: /* DBTYPE_UI2 */ if (!pSrc || !tt_mem_readable(pSrc, 2)) return E_INVALIDARG; v.vt = VT_UI2; memcpy(&v.uiVal, pSrc, 2); return finish();
+        case 19: /* DBTYPE_UI4 */ if (!pSrc || !tt_mem_readable(pSrc, 4)) return E_INVALIDARG; v.vt = VT_UI4; memcpy(&v.ulVal, pSrc, 4); return finish();
+        case 4:  /* DBTYPE_R4 */ if (!pSrc || !tt_mem_readable(pSrc, 4)) return E_INVALIDARG; v.vt = VT_R4; memcpy(&v.fltVal, pSrc, 4); return finish();
+        case 5:  /* DBTYPE_R8 */ if (!pSrc || !tt_mem_readable(pSrc, 8)) return E_INVALIDARG; v.vt = VT_R8; memcpy(&v.dblVal, pSrc, 8); return finish();
+        case 6:  /* DBTYPE_CY */ if (!pSrc || !tt_mem_readable(pSrc, 8)) return E_INVALIDARG; v.vt = VT_CY; memcpy(&v.cyVal, pSrc, 8); return finish();
+        case 7:  /* DBTYPE_DATE */ if (!pSrc || !tt_mem_readable(pSrc, 8)) return E_INVALIDARG; v.vt = VT_DATE; memcpy(&v.date, pSrc, 8); return finish();
+        case 11: /* DBTYPE_BOOL */ if (!pSrc || !tt_mem_readable(pSrc, 2)) return E_INVALIDARG; v.vt = VT_BOOL; memcpy(&v.boolVal, pSrc, 2); return finish();
+        case 20: { /* DBTYPE_I8 -> VT_DECIMAL per OLE DB spec */
+            if (!pSrc || !tt_mem_readable(pSrc, 8)) return E_INVALIDARG;
+            int64_t val = 0; memcpy(&val, pSrc, 8);
+            memset(&v, 0, sizeof(v));
+            v.decVal.scale = 0;
+            v.decVal.sign = val < 0 ? 0x80 : 0;
+            v.decVal.Hi32 = 0;
+            v.decVal.Lo64 = val < 0 ? (ULONGLONG)(-(val + 1)) + 1ULL : (ULONGLONG)val;
+            v.vt = VT_DECIMAL;
+            return finish();
+        }
+        case 8: case 129: case 130: { /* DBTYPE_BSTR / DBTYPE_STR / DBTYPE_WSTR -> VT_BSTR */
+            BSTR b = nullptr; DBLENGTH_ bl = 0; DBSTATUS_ bst = 0;
+            HRESULT hr = convert_to_bstr(wSrcType, cbSrcLength, &bl, pSrc, &b, sizeof(BSTR), &bst);
+            if (hr < 0) { if (pdbsDstStatus) *pdbsDstStatus = bst ? bst : 1; return hr; }
+            v.vt = VT_BSTR; v.bstrVal = b;
+            return finish();
+        }
+        case 128: { /* DBTYPE_BYTES -> VT_ARRAY | VT_UI1 */
+            if (cbSrcLength > (DBLENGTH_)UINT_MAX) return E_INVALIDARG;
+            if (cbSrcLength && (!pSrc || !tt_mem_readable(pSrc, cbSrcLength))) return E_INVALIDARG;
+            using fn_create_vec = SAFEARRAY *(WINAPI *)(VARTYPE, LONG, ULONG);
+            using fn_access = HRESULT (WINAPI *)(SAFEARRAY *, void **);
+            using fn_unaccess = HRESULT (WINAPI *)(SAFEARRAY *);
+            using fn_destroy = HRESULT (WINAPI *)(SAFEARRAY *);
+            auto create_vec = lookup_fn<fn_create_vec>("oleaut32", "SafeArrayCreateVector");
+            auto access = lookup_fn<fn_access>("oleaut32", "SafeArrayAccessData");
+            auto unaccess = lookup_fn<fn_unaccess>("oleaut32", "SafeArrayUnaccessData");
+            auto destroy = lookup_fn<fn_destroy>("oleaut32", "SafeArrayDestroy");
+            if (!create_vec || !access || !unaccess) return E_FAIL;
+            SAFEARRAY *sa = create_vec(VT_UI1, 0, (ULONG)cbSrcLength);
+            if (!sa) return E_OUTOFMEMORY;
+            if (cbSrcLength > 0) {
+                void *data = nullptr;
+                if (access(sa, &data) < 0 || !data) { if (destroy) destroy(sa); return E_OUTOFMEMORY; }
+                memcpy(data, pSrc, cbSrcLength);
+                unaccess(sa);
+            }
+            v.vt = (VARTYPE)(VT_ARRAY | VT_UI1);
+            v.parray = sa;
+            return finish();
+        }
+        default: break;
+        }
+        if (pdbsDstStatus) *pdbsDstStatus = 1;
+        return (HRESULT)0x80040E1D;
+    }
     HRESULT WINAPI DataConvert(DBTYPE_ wSrcType, DBTYPE_ wDstType, DBLENGTH_ cbSrcLength,
                                DBLENGTH_ *pcbDstLength, void *pSrc, void *pDst,
                                DBLENGTH_ cbDstMaxLength, DBSTATUS_ dbsSrcStatus,
@@ -4450,8 +4652,28 @@ public:
             if (pdbsDstStatus) *pdbsDstStatus = 3;
             return S_OK;
         }
+        if (wSrcType == 12 /* DBTYPE_VARIANT */ && pSrc && tt_mem_readable(pSrc, sizeof(VARIANT))) {
+            VARIANT sv;
+            memcpy(&sv, pSrc, sizeof(VARIANT));
+            if (sv.vt == VT_NULL) {
+                if (pdbsDstStatus) *pdbsDstStatus = 3; /* DBSTATUS_S_ISNULL */
+                return S_OK;
+            }
+        }
         if (wDstType == 8 /* DBTYPE_BSTR */) {
             return convert_to_bstr(wSrcType, cbSrcLength, pcbDstLength, pSrc, pDst, cbDstMaxLength, pdbsDstStatus);
+        }
+        if (wDstType == (0x4000 | 130) /* DBTYPE_BYREF | DBTYPE_WSTR */) {
+            return convert_to_byref_wstr(wSrcType, cbSrcLength, pcbDstLength, pSrc, pDst, pdbsDstStatus);
+        }
+        if (wDstType == (0x4000 | 129) /* DBTYPE_BYREF | DBTYPE_STR */) {
+            return convert_to_byref_str(wSrcType, cbSrcLength, pcbDstLength, pSrc, pDst, pdbsDstStatus);
+        }
+        if (wDstType == (0x4000 | 128) /* DBTYPE_BYREF | DBTYPE_BYTES */) {
+            return convert_to_byref_bytes(wSrcType, cbSrcLength, pcbDstLength, pSrc, pDst, pdbsDstStatus);
+        }
+        if (wDstType == 12 /* DBTYPE_VARIANT */) {
+            return convert_to_variant(wSrcType, cbSrcLength, pcbDstLength, pSrc, pDst, pdbsDstStatus);
         }
         if (wSrcType == wDstType) {
             if (cbSrcLength > cbDstMaxLength) {
@@ -4478,10 +4700,19 @@ public:
     HRESULT WINAPI CanConvert(DBTYPE_ wSrcType, DBTYPE_ wDstType) override
     {
         if (wSrcType == wDstType) return S_OK;
-        if (wDstType == 8 /* DBTYPE_BSTR */) {
+        if (wDstType == 8 /* DBTYPE_BSTR */ || wDstType == (0x4000 | 130) || wDstType == (0x4000 | 129)) {
             switch (wSrcType) {
             case 0: case 2: case 3: case 4: case 5: case 8: case 11: case 12:
             case 16: case 17: case 18: case 19: case 20: case 21: case 129: case 130: case 135:
+                return S_OK;
+            default: break;
+            }
+        }
+        if (wDstType == (0x4000 | 128) && (wSrcType == 128 || wSrcType == 12)) return S_OK;
+        if (wDstType == 12 /* DBTYPE_VARIANT */) {
+            switch (wSrcType) {
+            case 0: case 2: case 3: case 4: case 5: case 6: case 7: case 8: case 11: case 12:
+            case 16: case 17: case 18: case 19: case 20: case 128: case 129: case 130:
                 return S_OK;
             default: break;
             }
@@ -4734,14 +4965,73 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
             if (prg) *prg = nullptr;
             return S_OK;
         }
-        HRESULT WINAPI GetPropertyInfo(ULONG, const void *, ULONG *pc, void **prg, WCHAR **desc) override
+        HRESULT WINAPI GetPropertyInfo(ULONG cPropIDSets, const void *rgPropIDSets, ULONG *pc, void **prg, WCHAR **desc) override
         {
-            if (pc && !tt_mem_writable(pc, sizeof(ULONG))) return E_POINTER;
-            if (prg && !tt_mem_writable(prg, sizeof(void *))) return E_POINTER;
+            (void)cPropIDSets; (void)rgPropIDSets;
+            if (!pc || !prg) return E_INVALIDARG;
+            if (!tt_mem_writable(pc, sizeof(ULONG)) || !tt_mem_writable(prg, sizeof(void *))) return E_POINTER;
             if (desc && !tt_mem_writable(desc, sizeof(WCHAR *))) return E_POINTER;
-            if (pc) *pc = 0;
-            if (prg) *prg = nullptr;
+            *pc = 0;
+            *prg = nullptr;
             if (desc) *desc = nullptr;
+
+            struct DBPROPINFO_ {
+                WCHAR *pwszDescription;
+                DWORD dwPropertyID;
+                DWORD dwFlags;
+                VARTYPE vtType;
+                VARIANT vValues;
+            };
+            struct DBPROPINFOSET_ {
+                DBPROPINFO_ *rgPropertyInfos;
+                ULONG cPropertyInfos;
+                GUID guidPropertySet;
+            };
+            static_assert(offsetof(DBPROPINFOSET_, cPropertyInfos) == (TT_64 ? 8 : 4), "DBPROPINFOSET layout");
+            static_assert(sizeof(DBPROPINFOSET_) == (TT_64 ? 32 : 24), "DBPROPINFOSET size");
+            static const GUID DBPROPSET_DBINIT_ = { 0xC8B522BC, 0x5CF3, 0x11CE, { 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D } };
+            static const struct { DWORD id; VARTYPE vt; const char16_t *name; } kProps[] = {
+                { 0x3B /* DBPROP_INIT_DATASOURCE */,     VT_BSTR, u"Data Source" },
+                { 0xE9 /* DBPROP_INIT_CATALOG */,        VT_BSTR, u"Initial Catalog" },
+                { 0xA0 /* DBPROP_INIT_PROVIDERSTRING */, VT_BSTR, u"Extended Properties" },
+                { 0x0C /* DBPROP_AUTH_USERID */,         VT_BSTR, u"User ID" },
+                { 0x09 /* DBPROP_AUTH_PASSWORD */,       VT_BSTR, u"Password" },
+            };
+            constexpr ULONG kCount = (ULONG)(sizeof(kProps) / sizeof(kProps[0]));
+
+            DBPROPINFOSET_ *set = (DBPROPINFOSET_ *)tt_heap_alloc(sizeof(DBPROPINFOSET_), true);
+            DBPROPINFO_ *infos = (DBPROPINFO_ *)tt_heap_alloc(sizeof(DBPROPINFO_) * kCount, true);
+            WCHAR *desc_buf = nullptr;
+            if (desc) {
+                size_t total_chars = 0;
+                for (ULONG i = 0; i < kCount; i++) total_chars += std::char_traits<char16_t>::length(kProps[i].name) + 1;
+                desc_buf = (WCHAR *)tt_heap_alloc(total_chars * sizeof(WCHAR), true);
+            }
+            if (!set || !infos || (desc && !desc_buf)) {
+                if (set) tt_heap_free(set);
+                if (infos) tt_heap_free(infos);
+                if (desc_buf) tt_heap_free(desc_buf);
+                return E_OUTOFMEMORY;
+            }
+            WCHAR *cur = desc_buf;
+            for (ULONG i = 0; i < kCount; i++) {
+                infos[i].dwPropertyID = kProps[i].id;
+                infos[i].dwFlags = 0x601; /* DBPROPFLAGS_DBINIT | DBPROPFLAGS_READ | DBPROPFLAGS_WRITE */
+                infos[i].vtType = kProps[i].vt;
+                tt_VariantInit(&infos[i].vValues);
+                if (cur) {
+                    size_t n = std::char_traits<char16_t>::length(kProps[i].name);
+                    memcpy(cur, kProps[i].name, (n + 1) * sizeof(WCHAR));
+                    infos[i].pwszDescription = cur;
+                    cur += n + 1;
+                }
+            }
+            set->rgPropertyInfos = infos;
+            set->cPropertyInfos = kCount;
+            set->guidPropertySet = DBPROPSET_DBINIT_;
+            *pc = 1;
+            *prg = set;
+            if (desc) *desc = desc_buf;
             return S_OK;
         }
         HRESULT WINAPI SetProperties(ULONG, void *) override { return S_OK; }
