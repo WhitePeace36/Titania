@@ -21,6 +21,7 @@
 #include "titania.h"
 #include "com.h"
 #include "oleauto.h"
+#include "oaidl.h"
 #include "p2_web_ifaces.h"
 #include "fingerprint.h"
 #include <libxml/parser.h>
@@ -75,7 +76,14 @@ static constexpr size_t kMaxReplaceOut = 32u << 20; /* 32 MiB regex replace cap 
 /* ================================================================== IIDs */
 
 TT_GUID(IID_IDispatch_,                0x00020400, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_ITypeInfo_,                0x00020401, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_ITypeComp_,                0x00020403, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IEnumVARIANT_,             0x00020404, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IProvideClassInfo_,        0xB196B283, 0xBAB4, 0x101A, 0xB6, 0x9C, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07);
+TT_GUID(IID_IDispatchEx_,              0xA6EF9860, 0xC720, 0x11D0, 0x93, 0x37, 0x00, 0xA0, 0xC9, 0x0D, 0xCA, 0xA9);
+TT_GUID(IID_IVariantChangeType_,       0xA6EF9861, 0xC720, 0x11D0, 0x93, 0x37, 0x00, 0xA0, 0xC9, 0x0D, 0xCA, 0xA9);
+TT_GUID(IID_IActiveScriptError_,       0xEAE1BA61, 0xA4ED, 0x11CF, 0x8F, 0x20, 0x00, 0x80, 0x5F, 0x2C, 0xD0, 0x64);
+TT_GUID(IID_IScriptTypeInfo_,          0xC59C6B12, 0xF6C1, 0x11CF, 0x88, 0x35, 0x00, 0xA0, 0xC9, 0x11, 0xE8, 0xB2);
 TT_GUID(IID_IObjectSafety_,            0xCB5BDC81, 0x93C1, 0x11CF, 0x8F, 0x20, 0x00, 0x80, 0x5F, 0x2C, 0xD0, 0x64);
 TT_GUID(IID_ISequentialStream_,        0x0C733A30, 0x2A1C, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
 TT_GUID(IID_IStream_,                  0x0000000C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
@@ -538,6 +546,138 @@ struct IEnumVARIANT_ : IUnknown {
     virtual HRESULT WINAPI Clone(IEnumVARIANT_ **ppEnum) = 0;
 };
 
+struct IProvideClassInfo_ : IUnknown {
+    virtual HRESULT WINAPI GetClassInfo(ITypeInfo **ppTI) = 0;
+};
+
+class CoclassTypeInfoObj final : public ITypeInfo {
+    LONG refs_ = 1;
+    GUID clsid_;
+    std::u16string name_;
+    ~CoclassTypeInfoObj() = default;
+public:
+    CoclassTypeInfoObj(const GUID &clsid, std::u16string name) : clsid_(clsid), name_(std::move(name)) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p) return E_INVALIDARG;
+        if (*p == IID_IUnknown || *p == IID_ITypeInfo_) {
+            AddRef();
+            *out = static_cast<ITypeInfo *>(this);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetTypeAttr(TYPEATTR **ppTypeAttr) override
+    {
+        if (!ppTypeAttr || !tt_mem_writable(ppTypeAttr, sizeof(void *))) return E_INVALIDARG;
+        auto *a = new TYPEATTR{};
+        a->guid = clsid_;
+        a->lcid = 0;
+        a->memidConstructor = -1;
+        a->memidDestructor = -1;
+        a->typekind = 5 /* TKIND_COCLASS */;
+        a->cbAlignment = 4;
+        *ppTypeAttr = a;
+        return S_OK;
+    }
+    HRESULT WINAPI GetTypeComp(ITypeComp **ppTComp) override
+    {
+        if (ppTComp && tt_mem_writable(ppTComp, sizeof(void *))) *ppTComp = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI GetFuncDesc(UINT, FUNCDESC **ppFuncDesc) override
+    {
+        if (ppFuncDesc && tt_mem_writable(ppFuncDesc, sizeof(void *))) *ppFuncDesc = nullptr;
+        return TYPE_E_ELEMENTNOTFOUND_;
+    }
+    HRESULT WINAPI GetVarDesc(UINT, VARDESC **ppVarDesc) override
+    {
+        if (ppVarDesc && tt_mem_writable(ppVarDesc, sizeof(void *))) *ppVarDesc = nullptr;
+        return TYPE_E_ELEMENTNOTFOUND_;
+    }
+    HRESULT WINAPI GetNames(MEMBERID, BSTR *, UINT, UINT *pcNames) override
+    {
+        if (pcNames && tt_mem_writable(pcNames, sizeof(UINT))) *pcNames = 0;
+        return TYPE_E_ELEMENTNOTFOUND_;
+    }
+    HRESULT WINAPI GetRefTypeOfImplType(UINT, HREFTYPE *) override { return TYPE_E_ELEMENTNOTFOUND_; }
+    HRESULT WINAPI GetImplTypeFlags(UINT, INT *) override { return TYPE_E_ELEMENTNOTFOUND_; }
+    HRESULT WINAPI GetIDsOfNames(WCHAR **, UINT, MEMBERID *) override { return DISP_E_UNKNOWNNAME; }
+    HRESULT WINAPI Invoke(void *, MEMBERID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetDocumentation(MEMBERID memid, BSTR *pBstrName, BSTR *pBstrDoc, DWORD *pdwHelp, BSTR *pBstrHelpFile) override
+    {
+        if (memid != -1) return TYPE_E_ELEMENTNOTFOUND_;
+        if (pBstrDoc && tt_mem_writable(pBstrDoc, sizeof(BSTR))) *pBstrDoc = nullptr;
+        if (pdwHelp && tt_mem_writable(pdwHelp, sizeof(DWORD))) *pdwHelp = 0;
+        if (pBstrHelpFile && tt_mem_writable(pBstrHelpFile, sizeof(BSTR))) *pBstrHelpFile = nullptr;
+        if (pBstrName) {
+            if (!tt_mem_writable(pBstrName, sizeof(BSTR))) return E_POINTER;
+            *pBstrName = alloc_bstr(name_);
+            if (!*pBstrName) return E_OUTOFMEMORY;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI GetDllEntry(MEMBERID, int, BSTR *pDll, BSTR *pName, WORD *pOrd) override
+    {
+        if (pDll && tt_mem_writable(pDll, sizeof(BSTR))) *pDll = nullptr;
+        if (pName && tt_mem_writable(pName, sizeof(BSTR))) *pName = nullptr;
+        if (pOrd && tt_mem_writable(pOrd, sizeof(WORD))) *pOrd = 0;
+        return (HRESULT)0x800288BD /* TYPE_E_BADMODULEKIND */;
+    }
+    HRESULT WINAPI GetRefTypeInfo(HREFTYPE, ITypeInfo **ppTInfo) override
+    {
+        if (ppTInfo && tt_mem_writable(ppTInfo, sizeof(void *))) *ppTInfo = nullptr;
+        return E_FAIL;
+    }
+    HRESULT WINAPI AddressOfMember(MEMBERID, int, void **ppv) override
+    {
+        if (ppv && tt_mem_writable(ppv, sizeof(void *))) *ppv = nullptr;
+        return (HRESULT)0x800288BD;
+    }
+    HRESULT WINAPI CreateInstance(IUnknown *, const GUID &, void **ppvObj) override
+    {
+        if (ppvObj && tt_mem_writable(ppvObj, sizeof(void *))) *ppvObj = nullptr;
+        return (HRESULT)0x800288BD;
+    }
+    HRESULT WINAPI GetMops(MEMBERID, BSTR *pBstrMops) override
+    {
+        if (pBstrMops && tt_mem_writable(pBstrMops, sizeof(BSTR))) *pBstrMops = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI GetContainingTypeLib(ITypeLib **ppTLib, UINT *pIndex) override
+    {
+        if (ppTLib && tt_mem_writable(ppTLib, sizeof(void *))) *ppTLib = nullptr;
+        if (pIndex && tt_mem_writable(pIndex, sizeof(UINT))) *pIndex = 0;
+        return E_NOTIMPL;
+    }
+    void WINAPI ReleaseTypeAttr(TYPEATTR *pTypeAttr) override { delete pTypeAttr; }
+    void WINAPI ReleaseFuncDesc(FUNCDESC *pFuncDesc) override { delete pFuncDesc; }
+    void WINAPI ReleaseVarDesc(VARDESC *pVarDesc) override { delete pVarDesc; }
+};
+
+class ProvideClassInfoTearOff final : public IProvideClassInfo_ {
+    IUnknown *owner_;
+    const GUID *clsid_;
+    const char *name_;
+public:
+    ProvideClassInfoTearOff(IUnknown *o, const GUID *clsid, const char *name)
+        : owner_(o), clsid_(clsid), name_(name) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+    ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+    ULONG WINAPI Release() override { return owner_->Release(); }
+    HRESULT WINAPI GetClassInfo(ITypeInfo **ppTI) override
+    {
+        if (!ppTI || !tt_mem_writable(ppTI, sizeof(void *))) return E_POINTER;
+        *ppTI = new CoclassTypeInfoObj(*clsid_, ascii_to_u16(name_));
+        return S_OK;
+    }
+};
+
 struct IObjectSafety_ : IUnknown {
     virtual HRESULT WINAPI GetInterfaceSafetyOptions(const GUID &riid, DWORD *pdwSupportedOptions, DWORD *pdwEnabledOptions) = 0;
     virtual HRESULT WINAPI SetInterfaceSafetyOptions(const GUID &riid, DWORD dwOptionSetMask, DWORD dwEnabledOptions) = 0;
@@ -992,6 +1132,7 @@ class DictionaryObj final : public IDictionary_ {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     LONG compare_mode_ = 0; /* BinaryCompare */
     std::vector<Entry> entries_;
+    ProvideClassInfoTearOff pci_{ static_cast<IDictionary_ *>(this), &CLSID_Dictionary_, "Dictionary" };
 
     ~DictionaryObj()
     {
@@ -1052,6 +1193,11 @@ public:
         if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IDictionary_) {
             AddRef();
             *out = static_cast<IDictionary_ *>(this);
+            return S_OK;
+        }
+        if (iid == IID_IProvideClassInfo_) {
+            AddRef();
+            *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -1401,6 +1547,7 @@ public:
 
 class FileTextStreamObj final : public ITextStream_ {
     LONG refs_ = 1;
+    ProvideClassInfoTearOff pci_{ static_cast<ITextStream_ *>(this), &CLSID_TextStream_, "TextStream" };
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     HANDLE h_ = (HANDLE)(LONG_PTR)-1;
     LONG mode_ = 1; /* 1=ForReading, 2=ForWriting, 8=ForAppending */
@@ -1512,6 +1659,11 @@ public:
         if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_ITextStream_) {
             AddRef();
             *out = static_cast<ITextStream_ *>(this);
+            return S_OK;
+        }
+        if (iid == IID_IProvideClassInfo_) {
+            AddRef();
+            *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -1956,6 +2108,7 @@ static std::vector<std::u16string> list_dir_entries(const std::u16string &dir, b
 class DriveObj final : public IDrive_ {
     LONG refs_ = 1;
     std::u16string root_; /* e.g. "C:\\" */
+    ProvideClassInfoTearOff pci_{ static_cast<IDrive_ *>(this), &CLSID_Drive_, "Drive" };
     ~DriveObj() = default;
 public:
     explicit DriveObj(std::u16string root) : root_(std::move(root)) {}
@@ -1966,6 +2119,11 @@ public:
         if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IDrive_) {
             AddRef();
             *out = static_cast<IDrive_ *>(this);
+            return S_OK;
+        }
+        if (iid == IID_IProvideClassInfo_) {
+            AddRef();
+            *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -2092,6 +2250,7 @@ public:
 class DriveCollectionObj final : public IDriveCollection_ {
     LONG refs_ = 1;
     std::vector<std::u16string> drives_;
+    ProvideClassInfoTearOff pci_{ static_cast<IDriveCollection_ *>(this), &CLSID_Drives_, "Drives" };
     ~DriveCollectionObj() = default;
 public:
     DriveCollectionObj()
@@ -2115,6 +2274,11 @@ public:
         if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IDriveCollection_) {
             AddRef();
             *out = static_cast<IDriveCollection_ *>(this);
+            return S_OK;
+        }
+        if (iid == IID_IProvideClassInfo_) {
+            AddRef();
+            *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -2177,6 +2341,7 @@ class FileObj final : public IFile_ {
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string path_;
+    ProvideClassInfoTearOff pci_{ static_cast<IFile_ *>(this), &CLSID_File_, "File" };
     ~FileObj() { pthread_mutex_destroy(&mu_); }
     std::u16string snap_path()
     {
@@ -2194,6 +2359,11 @@ public:
         if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IFile_) {
             AddRef();
             *out = static_cast<IFile_ *>(this);
+            return S_OK;
+        }
+        if (iid == IID_IProvideClassInfo_) {
+            AddRef();
+            *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -2335,6 +2505,7 @@ public:
 class FileCollectionObj final : public IFileCollection_ {
     LONG refs_ = 1;
     std::u16string dir_;
+    ProvideClassInfoTearOff pci_{ static_cast<IFileCollection_ *>(this), &CLSID_Files_, "Files" };
     ~FileCollectionObj() = default;
 public:
     explicit FileCollectionObj(std::u16string dir) : dir_(std::move(dir)) {}
@@ -2345,6 +2516,11 @@ public:
         if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IFileCollection_) {
             AddRef();
             *out = static_cast<IFileCollection_ *>(this);
+            return S_OK;
+        }
+        if (iid == IID_IProvideClassInfo_) {
+            AddRef();
+            *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -2397,6 +2573,7 @@ public:
 class FolderCollectionObj final : public IFolderCollection_ {
     LONG refs_ = 1;
     std::u16string dir_;
+    ProvideClassInfoTearOff pci_{ static_cast<IFolderCollection_ *>(this), &CLSID_Folders_, "Folders" };
     ~FolderCollectionObj() = default;
 public:
     explicit FolderCollectionObj(std::u16string dir) : dir_(std::move(dir)) {}
@@ -2407,6 +2584,11 @@ public:
         if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IFolderCollection_) {
             AddRef();
             *out = static_cast<IFolderCollection_ *>(this);
+            return S_OK;
+        }
+        if (iid == IID_IProvideClassInfo_) {
+            AddRef();
+            *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -2532,6 +2714,7 @@ class FolderObj final : public IFolder_ {
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string path_;
+    ProvideClassInfoTearOff pci_{ static_cast<IFolder_ *>(this), &CLSID_Folder_, "Folder" };
     ~FolderObj() { pthread_mutex_destroy(&mu_); }
     std::u16string snap_path()
     {
@@ -2549,6 +2732,11 @@ public:
         if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IFolder_) {
             AddRef();
             *out = static_cast<IFolder_ *>(this);
+            return S_OK;
+        }
+        if (iid == IID_IProvideClassInfo_) {
+            AddRef();
+            *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -2703,6 +2891,7 @@ static IDriveCollection_ *make_drive_collection() { return new DriveCollectionOb
 
 class FileSystemObjectObj final : public IFileSystem3_ {
     LONG refs_ = 1;
+    ProvideClassInfoTearOff pci_{ static_cast<IFileSystem3_ *>(this), &CLSID_FileSystemObject_, "FileSystemObject" };
     ~FileSystemObjectObj() = default;
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -2712,6 +2901,11 @@ public:
         if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IFileSystem_ || iid == IID_IFileSystem3_) {
             AddRef();
             *out = static_cast<IFileSystem3_ *>(this);
+            return S_OK;
+        }
+        if (iid == IID_IProvideClassInfo_) {
+            AddRef();
+            *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -3011,6 +3205,7 @@ public:
 
 class ScriptEncoderObj final : public IScriptEncoder_ {
     LONG refs_ = 1;
+    ProvideClassInfoTearOff pci_{ static_cast<IScriptEncoder_ *>(this), &CLSID_Encoder_, "Encoder" };
     ~ScriptEncoderObj() = default;
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -3020,6 +3215,11 @@ public:
         if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IScriptEncoder_) {
             AddRef();
             *out = static_cast<IScriptEncoder_ *>(this);
+            return S_OK;
+        }
+        if (iid == IID_IProvideClassInfo_) {
+            AddRef();
+            *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
         }
         return E_NOINTERFACE;
