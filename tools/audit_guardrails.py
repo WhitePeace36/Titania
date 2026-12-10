@@ -114,6 +114,38 @@ recurring across new code:
        `NtQuerySystemInformation`/`NtQueryInformationProcess`, `debugapi.cpp`,
        `kernel32_ext.cpp`) reading guest-writable `->ldr->EntryPoint` /
        `tt_module_entry` / `ImageBaseAddress` as authoritative kernel state.
+ 26. comptr-assign-under-lock:
+       Flags `tt::ComPtr<...>` variables declared inside a lock scope (so
+       `~ComPtr()` runs before unlock) or assigned / `.reset()` / `.attach()`ed
+       while holding `ScopedLock` or `pthread_mutex_lock`.
+ 27. fd-cloexec-leak:
+       Flags `open`/`openat`/`socket`/`socketpair`/`pipe`/`accept`/`dup`/
+       `epoll_create*`/`eventfd`/`timerfd_create`/`memfd_create` calls missing
+       `*_CLOEXEC` (excluding stdio `dup2`, immediate `F_SETFD`/`FD_CLOEXEC`,
+       and post-fork child setup in `src/spawn.cpp`).
+ 28. unbounded-guest-cstr:
+       Flags `TT_EXPORTS`-registered `WINAPI` functions (outside CRT) calling
+       raw `strlen`/`wcslen`/`strcmp`/`strcpy`/`wcscmp`/`wcscpy` directly on a
+       guest string parameter without prior `tt_safe_*strnlen`/`tt_mem_readable`/
+       `tt_probe_read*`/`tt_seh_guard`.
+ 29. pseudo-handle-raw-lookup:
+       Flags `tt_Nt*`/`tt_Zw*`/`WINAPI` functions passing a process/thread/token
+       `HANDLE` parameter into raw handle-table lookup (`tt_handle_get`/
+       `tt::handle`/`tt_nt_ref(..., TT_OBJ_THREAD, ...)` etc.) before checking
+       Windows pseudo-handles (`-1`, `-2`, `-4`/`-5`/`-6`).
+ 30. size-query-null-buf-reject:
+       Flags query/get `WINAPI`/COM functions taking both a buffer pointer and a
+       size-in/out pointer that unconditionally reject `!buf` on entry without
+       allowing a NULL-buffer size query via `pcb`.
+ 31. cmsg-or-setsockopt-mismatch:
+       Flags unaligned `*(T *)CMSG_DATA(...)`/`reinterpret_cast<...>(CMSG_DATA)`
+       dereferences (use `memcpy`) and `setsockopt`/`getsockopt` passing mismatched
+       `BOOL`/`DWORD`/1-byte sizes to `SO_RCVTIMEO`/`SO_SNDTIMEO`/`SO_LINGER`/
+       `IP_TTL`/`IP_MULTICAST_TTL`/`IP_MULTICAST_LOOP`.
+ 32. guest-va-u32-truncation:
+       Flags narrowing guest virtual addresses (`(DWORD)(uintptr_t)ptr`,
+       `(uint32_t)(uintptr_t)addr`, etc.) outside 32-bit `#ifdef` guards and
+       non-truncating masks/shifts/handle-ID/logging idioms.
 
 Usage:
   python3 -I tools/audit_guardrails.py [--obj build] [--strict]
@@ -2970,6 +3002,750 @@ def check_guest_peb_trust(files: Sequence[Tuple[str, str]], cache: "CodeCache") 
 
 
 # ---------------------------------------------------------------------------
+# Check 26: tt::ComPtr<...> declared/assigned/reset/attached under a lock
+# ---------------------------------------------------------------------------
+
+_C26_COMPTR_DECL_RE = re.compile(
+    r'\b(?:tt::)?ComPtr\s*<[^;{}]+>\s+([A-Za-z_]\w*)\b'
+)
+_C26_LOCK_COMPTR_TOK_RE = re.compile(
+    r'\{|\}|'
+    r'\b(?:tt::)?ScopedLock\s+([A-Za-z_]\w*)\s*(?=[({])|'
+    r'\b([A-Za-z_]\w*)\s*\.\s*(unlock|lock)\s*\(\s*\)|'
+    r'\bpthread_mutex_(lock|unlock)\s*\(|'
+    r'(\b(?:tt::)?ComPtr\s*<[^;{}]+>\s+([A-Za-z_]\w*)\b|'
+    r'(?:(?:this|owner_)\s*->\s*)?([A-Za-z_]\w*)\s*(?:\.\s*(reset|attach)\s*\(|=(?!=)\s*([^;]+)))'
+)
+_C26_LOCAL_RAW_DECL_RE = re.compile(
+    r'(?:^|[;{}])\s*(?:const\s+)?[A-Za-z_][\w:]*\s*\*+\s*([A-Za-z_]\w*)\b'
+)
+_C26_STD_MOVE_RE = re.compile(r'^\s*std::move\s*\(')
+
+
+def check_comptr_assign_under_lock(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if not rel.endswith((".cpp", ".h")) or not rel.startswith("src/"):
+            continue
+        raw = cache.raw(rel)
+        if not (("ScopedLock" in raw or "pthread_mutex_lock" in raw) and "ComPtr" in raw):
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        # Collect member-like ComPtr field names declared in this file
+        file_comptr_members: Set[str] = set()
+        for dm in _C26_COMPTR_DECL_RE.finditer(no_str):
+            nm = dm.group(1)
+            # Member fields in Titania end with `_` or start with `m_` or are declared at class scope
+            if nm.endswith("_") or nm.startswith("m_"):
+                file_comptr_members.add(nm)
+        for fn in cache.functions(rel):
+            body = no_str[fn.body_start:fn.body_end]
+            if not _LOCK_FAST_RE.search(body):
+                continue
+            local_comptrs = {m.group(1) for m in _C26_COMPTR_DECL_RE.finditer(body)}
+            if not local_comptrs and not file_comptr_members:
+                continue
+            local_raws = {m.group(1) for m in _C26_LOCAL_RAW_DECL_RE.finditer(body)}
+            member_comptrs = file_comptr_members - local_raws
+            if not local_comptrs and not any(m in body for m in member_comptrs):
+                continue
+            known = local_comptrs | member_comptrs
+            # Track local ComPtrs declared BEFORE any lock so `drop = std::move(member_)` is recognized as deferred release
+            empty_defer_locals: Set[str] = set()
+            for dm in _C26_COMPTR_DECL_RE.finditer(body):
+                v = dm.group(1)
+                # Empty default-init `tt::ComPtr<T> v;`
+                after = body[dm.end():dm.end() + 4].lstrip()
+                if after.startswith(";"):
+                    empty_defer_locals.add(v)
+            for tm in _iter_under_lock(body, _C26_LOCK_COMPTR_TOK_RE):
+                decl_var = tm.group(6)
+                if decl_var:
+                    qual = _qualify_func_name(no_str, fn)
+                    findings.append(Finding(
+                        check="comptr-assign-under-lock",
+                        path=rel,
+                        line=_line_no(no_str, fn.body_start + tm.start()),
+                        key=f"{qual}:{decl_var}",
+                        message=(
+                            f"in `{qual}`: `ComPtr` `{decl_var}` declared inside lock scope "
+                            "(destructor runs `Release()` while lock is still held; declare outside lock)"
+                        ),
+                    ))
+                    break
+                var = tm.group(7)
+                if not var or var not in known:
+                    continue
+                meth = tm.group(8)
+                rhs = tm.group(9)
+                if meth:
+                    op_desc = f"{var}.{meth}()"
+                else:
+                    # Allow canonical deferred-release move into an empty local ComPtr declared outside lock
+                    if var in empty_defer_locals and var not in member_comptrs and rhs and _C26_STD_MOVE_RE.match(rhs):
+                        continue
+                    op_desc = f"{var} = ..."
+                qual = _qualify_func_name(no_str, fn)
+                findings.append(Finding(
+                    check="comptr-assign-under-lock",
+                    path=rel,
+                    line=_line_no(no_str, fn.body_start + tm.start()),
+                    key=f"{qual}:{var}",
+                    message=(
+                        f"in `{qual}`: `ComPtr` `{op_desc}` executed while holding lock "
+                        "(may invoke COM `AddRef`/`Release` under lock; swap/move out and release after unlocking)"
+                    ),
+                ))
+                break
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 27: File descriptor creation missing *_CLOEXEC
+# ---------------------------------------------------------------------------
+
+_C27_CALL_RE = re.compile(
+    r'\b(open|openat|socket|socketpair|pipe|accept|dup|epoll_create|epoll_create1|eventfd|timerfd_create|memfd_create)\s*\('
+)
+_C27_REQ_FLAG = {
+    "open": (1, "O_CLOEXEC"),
+    "openat": (2, "O_CLOEXEC"),
+    "socket": (1, "SOCK_CLOEXEC"),
+    "socketpair": (1, "SOCK_CLOEXEC"),
+    "epoll_create1": (0, "EPOLL_CLOEXEC"),
+    "eventfd": (1, "EFD_CLOEXEC"),
+    "timerfd_create": (1, "TFD_CLOEXEC"),
+    "memfd_create": (1, "MFD_CLOEXEC"),
+}
+_C27_NO_FLAG_ALTERNATIVE = {
+    "pipe": "pipe2(..., O_CLOEXEC)",
+    "accept": "accept4(..., SOCK_CLOEXEC)",
+    "dup": "fcntl(fd, F_DUPFD_CLOEXEC, 0)",
+    "epoll_create": "epoll_create1(EPOLL_CLOEXEC)",
+}
+_C27_FCNTL_CLOEXEC_RE = re.compile(r'\bfcntl\s*\([^;]*F_SETFD[^;]*FD_CLOEXEC')
+_C27_POST_FORK_EXEC_RE = re.compile(r'\b(?:execve|execv|execvp|execl)\s*\(')
+_C27_CLASS_QUAL_RE = re.compile(r'[A-Za-z0-9_]\s*::\s*$')
+
+
+_C27_FAST_WORDS = (
+    "open(", "openat(", "socket(", "socketpair(", "pipe(", "accept(",
+    "dup(", "epoll_create(", "epoll_create1(", "eventfd(", "timerfd_create(", "memfd_create(",
+)
+
+
+def check_fd_cloexec_leak(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if not rel.endswith(".cpp") or not rel.startswith("src/"):
+            continue
+        raw = cache.raw(rel)
+        if not any(w in raw for w in _C27_FAST_WORDS):
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        if not _C27_CALL_RE.search(no_str):
+            continue
+        is_spawn = (rel == "src/spawn.cpp")
+        local_fn_names = {f.name.split("::")[-1] for f in cache.functions(rel)}
+        for fn in cache.functions(rel):
+            body = no_str[fn.body_start + 1:fn.body_end - 1]
+            if not _C27_CALL_RE.search(body):
+                continue
+            if is_spawn and _C27_POST_FORK_EXEC_RE.search(body):
+                continue
+            for cm in _C27_CALL_RE.finditer(body):
+                pre_c = body[max(0, cm.start() - 2):cm.start()]
+                if pre_c.endswith(".") or pre_c == "->":
+                    continue
+                if _C27_CLASS_QUAL_RE.search(body[max(0, cm.start() - 32):cm.start()]):
+                    continue
+                cname = cm.group(1)
+                pre_tok = body[max(0, cm.start() - 4):cm.start()].rstrip()
+                if cname in local_fn_names and not pre_tok.endswith("::"):
+                    continue
+                end_p = _extract_balanced_parens(body, cm.end() - 1)
+                inner = body[cm.end():end_p - 1] if end_p > cm.end() else ""
+                args = _split_top_level_args(inner)
+                if cname == "open" and len(args) not in (2, 3):
+                    continue
+                if cname == "openat" and len(args) not in (3, 4):
+                    continue
+                if cname == "socket" and len(args) != 3:
+                    continue
+                if cname == "socketpair" and len(args) != 4:
+                    continue
+                if cname == "pipe" and len(args) != 1:
+                    continue
+                if cname == "accept" and len(args) != 3:
+                    continue
+                if cname == "dup" and len(args) != 1:
+                    continue
+                if cname in ("eventfd", "timerfd_create", "memfd_create") and len(args) != 2:
+                    continue
+                if cname in ("epoll_create", "epoll_create1") and len(args) != 1:
+                    continue
+
+                after = body[end_p:end_p + 240]
+                if _C27_FCNTL_CLOEXEC_RE.search(after):
+                    continue
+
+                if cname in _C27_NO_FLAG_ALTERNATIVE:
+                    qual = _qualify_func_name(no_str, fn)
+                    findings.append(Finding(
+                        check="fd-cloexec-leak",
+                        path=rel,
+                        line=_line_no(no_str, fn.body_start + 1 + cm.start()),
+                        key=f"{qual}:{cname}",
+                        message=(
+                            f"in `{qual}`: `{cname}()` leaks fd across exec without CLOEXEC "
+                            f"(use `{_C27_NO_FLAG_ALTERNATIVE[cname]}`)"
+                        ),
+                    ))
+                    break
+
+                arg_idx, req_flag = _C27_REQ_FLAG[cname]
+                flag_arg = args[arg_idx]
+                if req_flag in flag_arg:
+                    continue
+                flag_ids = [im.group(1) for im in _BARE_IDENT_RE.finditer(flag_arg) if not im.group(1).isupper()]
+                if flag_ids and req_flag in body:
+                    if any(re.search(rf'\b{re.escape(vid)}\b[^{{}};]*\b{req_flag}\b', body[:cm.start()]) for vid in flag_ids):
+                        continue
+                    if any(re.search(rf'\[[^\]]*\]\s*\([^)]*\b{re.escape(vid)}\b', body[:cm.start()]) for vid in flag_ids):
+                        continue
+                qual = _qualify_func_name(no_str, fn)
+                findings.append(Finding(
+                    check="fd-cloexec-leak",
+                    path=rel,
+                    line=_line_no(no_str, fn.body_start + 1 + cm.start()),
+                    key=f"{qual}:{cname}",
+                    message=(
+                        f"in `{qual}`: `{cname}()` missing `{req_flag}` (fd leaks across child exec)"
+                    ),
+                ))
+                break
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 28: Unbounded raw C-string functions on guest string params in WINAPI
+# ---------------------------------------------------------------------------
+
+_C28_CRT_SKIP_PREFIXES = ("crt", "msvcrt", "ucrt", "vcruntime")
+_C28_STR_PARAM_RE = re.compile(
+    r'(?:\b(?:const\s+)?(?:char|WCHAR|wchar_t|OLECHAR|CHAR|TCHAR)\s*\*'
+    r'|\b(?:LPC?STR|LPC?WSTR|LPC?OLESTR|LPC?TSTR|PC?STR|PC?WSTR|BSTR)\b)'
+    r'\s*(?:const\s+|restrict\s+|__restrict\s+)*([A-Za-z_]\w*)\s*(?:,|$)'
+)
+_C28_RAW_STR_CALL_RE = re.compile(r'\b(strlen|wcslen|strcmp|strcpy|wcscmp|wcscpy)\s*\(')
+_C28_FAST_WORDS = ("strlen(", "wcslen(", "strcmp(", "strcpy(", "wcscmp(", "wcscpy(")
+_C28_SAFE_STR_GUARD_RE = re.compile(
+    r'\b(?:tt_safe_[cw]?strnlen|tt_mem_readable|tt_probe_read\w*|tt_probe_(?:c|w)?str\w*|'
+    r'tt_seh_guard|tt_peek_\w+|tt_copy_str\w*|probe_rd\w*|probe_read\w*|probe_str\w*|w32_probe_r\w*)\s*\('
+)
+
+
+def _c28_is_str_probed(pre: str, pn: str) -> bool:
+    if "tt_seh_guard" in pre:
+        return True
+    if pn not in pre:
+        return False
+    for m in _C28_SAFE_STR_GUARD_RE.finditer(pre):
+        end_p = _extract_balanced_parens(pre, m.end() - 1)
+        grp = pre[m.end():end_p - 1] if end_p > m.end() else pre[m.end():]
+        if pn in grp and any(im.group(1) == pn for im in _BARE_IDENT_RE.finditer(grp)):
+            return True
+    return False
+
+
+def check_unbounded_guest_cstr(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    exp_syms = cache.exported_symbols()
+    for rel, _ in files:
+        if not rel.endswith(".cpp") or not rel.startswith("src/"):
+            continue
+        base = os.path.basename(rel)
+        if base.startswith(_C28_CRT_SKIP_PREFIXES):
+            continue
+        raw = cache.raw(rel)
+        if not any(w in raw for w in _C28_FAST_WORDS):
+            continue
+        if "WINAPI" not in raw and "__stdcall" not in raw and "STDAPI" not in raw and "APIENTRY" not in raw:
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        for fn in cache.functions(rel):
+            bare = fn.name.split("::")[-1]
+            if (fn.name not in exp_syms and bare not in exp_syms) or not _EXPORT_WINAPI_RE.search(fn.hdr):
+                continue
+            body = no_str[fn.body_start + 1:fn.body_end - 1]
+            if not any(w in body for w in _C28_FAST_WORDS):
+                continue
+            str_params: List[str] = []
+            for seg in _split_top_level_args(fn.params):
+                s = seg.strip()
+                if "**" in s:
+                    continue
+                pm = _C28_STR_PARAM_RE.search(s)
+                if pm:
+                    str_params.append(pm.group(1))
+            if not str_params:
+                continue
+            pset = set(str_params)
+            for cm in _C28_RAW_STR_CALL_RE.finditer(body):
+                pre_c = body[max(0, cm.start() - 2):cm.start()]
+                if pre_c.endswith(".") or pre_c == "->":
+                    continue
+                cname = cm.group(1)
+                end_p = _extract_balanced_parens(body, cm.end() - 1)
+                inner = body[cm.end():end_p - 1] if end_p > cm.end() else ""
+                args = _split_top_level_args(inner)
+                check_args = args[:1] if cname in ("strlen", "wcslen") else args[:2]
+                hit_pn = None
+                for arg in check_args:
+                    am = _IDENT_ONLY_RE.match(arg)
+                    if am and am.group(1) in pset:
+                        hit_pn = am.group(1)
+                        break
+                if hit_pn and not _c28_is_str_probed(body[:cm.start()], hit_pn):
+                    findings.append(Finding(
+                        check="unbounded-guest-cstr",
+                        path=rel,
+                        line=_line_no(no_str, fn.body_start + 1 + cm.start()),
+                        key=f"{fn.name}:{hit_pn}",
+                        message=(
+                            f"exported WINAPI `{fn.name}` calls unbounded `{cname}({hit_pn}, ...)` "
+                            "on guest string parameter without prior `tt_safe_*strnlen`/`tt_mem_readable`/`tt_probe_read*`/`tt_seh_guard`"
+                        ),
+                    ))
+                    break
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 29: Raw handle-table lookup before checking Windows pseudo-handles
+# ---------------------------------------------------------------------------
+
+_C29_HANDLE_PARAM_RE = re.compile(r'\bHANDLE\s+([A-Za-z_]\w*)\s*(?:,|$)')
+_C29_RAW_LOOKUP_RE = re.compile(
+    r'\b(tt_handle_get|tt::handle|tt_nt_ref|tt_obj_lookup|tt_token_lookup|'
+    r'tt_thread_from_handle|tt_proc_from_handle)\s*\('
+)
+_C29_PSEUDO_CHECK_RE = re.compile(
+    r'\b(?:tt_is_pseudo_handle|tt_is_pseudo_token|NtCurrentProcess|NtCurrentThread|'
+    r'GetCurrentProcess|GetCurrentThread|is_current_process|is_current_thread|'
+    r'tt_vm_target|tt_process_self|is_self)\b|'
+    r'(?:==|!=)\s*(?:\([^;{}()]*\)\s*)*-\s*[12456]\b|'
+    r'0x[fF]{8,16}|<\s*0\b'
+)
+_C29_PROC_TOK_NAME_RE = re.compile(r'(?:Process|Token|Proc|Tok)', re.IGNORECASE)
+_C29_TOK_NAME_RE = re.compile(r'(?:Token|Tok)', re.IGNORECASE)
+
+
+_C29_FAST_WORDS = (
+    "tt_handle_get(", "tt::handle(", "tt_nt_ref(", "tt_obj_lookup(",
+    "tt_token_lookup(", "tt_thread_from_handle(", "tt_proc_from_handle(",
+)
+
+
+def check_pseudo_handle_raw_lookup(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    exp_syms = cache.exported_symbols()
+    for rel, _ in files:
+        if not rel.endswith(".cpp") or not rel.startswith("src/"):
+            continue
+        raw = cache.raw(rel)
+        if not any(w in raw for w in _C29_FAST_WORDS):
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        for fn in cache.functions(rel):
+            bare = fn.name.split("::")[-1]
+            is_nt_or_api = (
+                bare.startswith(("tt_Nt", "tt_Zw"))
+                or fn.name in exp_syms
+                or bare in exp_syms
+            )
+            if not is_nt_or_api or "HANDLE" not in fn.params:
+                continue
+            h_params = [pm.group(1) for pm in _C29_HANDLE_PARAM_RE.finditer(fn.params)]
+            if not h_params:
+                continue
+            hset = set(h_params)
+            body = no_str[fn.body_start + 1:fn.body_end - 1]
+            if not _C29_RAW_LOOKUP_RE.search(body):
+                continue
+            for lm in _C29_RAW_LOOKUP_RE.finditer(body):
+                lfn = lm.group(1)
+                end_p = _extract_balanced_parens(body, lm.end() - 1)
+                inner = body[lm.end():end_p - 1] if end_p > lm.end() else ""
+                args = _split_top_level_args(inner)
+                if not args:
+                    continue
+                am = _IDENT_ONLY_RE.match(args[0])
+                if not am or am.group(1) not in hset:
+                    continue
+                hp = am.group(1)
+                obj_type = args[1].strip() if len(args) >= 2 else ""
+                # Determine if this lookup targets Process / Thread / Token (and whether lfn already handles it)
+                needs_pseudo = False
+                want_kind = ""
+                if lfn == "tt_nt_ref":
+                    if obj_type == "TT_OBJ_CUSTOM" and _C29_TOK_NAME_RE.search(hp):
+                        needs_pseudo = True
+                        want_kind = "token (-4/-5/-6)"
+                elif lfn in ("tt_handle_get", "tt::handle"):
+                    if obj_type == "TT_OBJ_PROCESS":
+                        needs_pseudo = True
+                        want_kind = "process (-1)"
+                    elif obj_type in ("0", "TT_OBJ_CUSTOM") and _C29_PROC_TOK_NAME_RE.search(hp):
+                        needs_pseudo = True
+                        want_kind = "process (-1) / token (-4..-6)"
+                else:
+                    needs_pseudo = True
+                    want_kind = "pseudo-handle"
+                if not needs_pseudo:
+                    continue
+                pre = body[:lm.start()]
+                if _C29_PSEUDO_CHECK_RE.search(pre):
+                    continue
+                findings.append(Finding(
+                    check="pseudo-handle-raw-lookup",
+                    path=rel,
+                    line=_line_no(no_str, fn.body_start + 1 + lm.start()),
+                    key=f"{fn.name}:{hp}",
+                    message=(
+                        f"in `{fn.name}`: passes HANDLE `{hp}` to `{lfn}()` for {want_kind} "
+                        "before checking Windows pseudo-handles (`-1`/`-2`/`-4..-6`)"
+                    ),
+                ))
+                break
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 30: Size-query WINAPI/COM functions unconditionally rejecting !buf
+# ---------------------------------------------------------------------------
+
+_C30_NON_QUERY_NAME_RE = re.compile(
+    r'^(?:tt_)?(?:Set|Write|Put|Send|Add|Insert|Update|Delete|Remove|Destroy|Free|Close|Release|'
+    r'Register|Unregister|Init|Notify|Post|Draw|Paint|Fill|Blit|Copy|Move|Push|Store|Load|Save|'
+    r'Parse|Compile|Verify|Validate|Check|Test|Compare|Hash|Encrypt|Decrypt|Sign|Connect|Bind|'
+    r'Listen|Accept|Shutdown|Start|Stop|Play|Pause|Resume|Seek|Flush|Reset|Clear|Enable|Disable|'
+    r'Show|Hide|Lock|Unlock|Map|Unmap|Alloc|Realloc|Create|Open|Convert|Format|Encode|Decode|Import|Protect|Unprotect)'
+)
+_C30_QUERY_NAME_RE = re.compile(
+    r'^(?:tt_)?(?:Get|Query|Enum|Read|Export|Lookup|CertGet|CryptGet|BCryptGet|NCryptGet|Wmi|RegQuery|RegGet|NtQuery|ZwQuery)'
+)
+_C30_BUF_PARAM_RE = re.compile(
+    r'\*\s*(?:const\s+|restrict\s+|__restrict\s+)*'
+    r'(buf|pbBuf|pbData|pData|lpBuffer|lpData|pBuffer|pvData|pvBuffer|pOut|pbOut|pbOutput|pOutput|out_buf|lpOutBuffer)\s*(?:,|$)'
+)
+_C30_SIZE_PARAM_RE = re.compile(
+    r'\*\s*(?:const\s+|restrict\s+|__restrict\s+)*'
+    r'(pcbData|lpcbData|pdwSize|pcbSize|pcbBuf|pcbOutput|pcbResult|pcbNeeded|pcbReturned|'
+    r'lpdwBufferLength|lpdwSize|pcch|lpcch|pulSize|pSize|pnSize|out_len|ret_len|pcbLen)\s*(?:,|$)'
+)
+_C30_REJECT_RET_RE = re.compile(
+    r'\b(?:ERROR_INVALID_PARAMETER|E_INVALIDARG|E_POINTER|FALSE|ST_INVALID_PARAMETER|0xC000000D)\b'
+)
+
+
+def check_size_query_null_buf_reject(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    exp_syms = cache.exported_symbols()
+    for rel, _ in files:
+        if not rel.endswith(".cpp") or not rel.startswith("src/"):
+            continue
+        raw = cache.raw(rel)
+        if not ("WINAPI" in raw or "__stdcall" in raw or "STDAPI" in raw or "HRESULT" in raw):
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        for fn in cache.functions(rel):
+            bare = fn.name.split("::")[-1]
+            if _C30_NON_QUERY_NAME_RE.match(bare) or not _C30_QUERY_NAME_RE.match(bare):
+                continue
+            is_api = (fn.name in exp_syms or bare in exp_syms or bool(_C24_WINAPI_COM_HDR_RE.search(fn.hdr)))
+            if not is_api or fn.params.count("*") < 2:
+                continue
+            bm = _C30_BUF_PARAM_RE.search(fn.params)
+            sm = _C30_SIZE_PARAM_RE.search(fn.params)
+            if not bm or not sm:
+                continue
+            # Ensure buf param is not `const` input
+            bseg_start = fn.params.rfind(",", 0, bm.start()) + 1
+            if re.search(r'\bconst\b', fn.params[bseg_start:bm.start()]):
+                continue
+            buf_p, sz_p = bm.group(1), sm.group(1)
+            body = no_str[fn.body_start + 1:fn.body_end - 1]
+            # Inspect the first ~260 chars (entry guard prologue)
+            head = body[:260]
+            # Look for `if (... !buf_p ...)` rejecting with error
+            guard_re = re.compile(
+                rf'\bif\s*\(\s*([^;{{}}]*?(?:!\s*{re.escape(buf_p)}\b|{re.escape(buf_p)}\s*==\s*(?:nullptr|NULL|0))[^;{{}}]*)\)'
+            )
+            gm = guard_re.search(head)
+            if not gm:
+                continue
+            cond = gm.group(1)
+            # Safe if the condition is `if (!buf && !sz)` or `if (!buf && *sz > 0)` (allows buf==NULL when sz!=NULL)
+            if re.search(rf'(?:!\s*{re.escape(buf_p)}\b|{re.escape(buf_p)}\s*==\s*(?:nullptr|NULL|0))\s*&&', cond):
+                continue
+            if re.search(rf'&&\s*(?:!\s*{re.escape(buf_p)}\b|{re.escape(buf_p)}\s*==\s*(?:nullptr|NULL|0))', cond):
+                continue
+            # Check the then-statement rejects immediately without writing *sz_p
+            after_if = body[gm.end():gm.end() + 180]
+            # Extract the then-branch
+            rest_i = 0
+            while rest_i < len(after_if) and after_if[rest_i].isspace():
+                rest_i += 1
+            if rest_i < len(after_if) and after_if[rest_i] == "{":
+                end_b = _extract_balanced_braces(after_if, rest_i)
+                then_blk = after_if[rest_i:end_b]
+            else:
+                semi = after_if.find(";", rest_i)
+                then_blk = after_if[rest_i:semi + 1] if semi >= 0 else after_if
+            if "return" in then_blk and _C30_REJECT_RET_RE.search(then_blk) and sz_p not in then_blk:
+                qual = _qualify_func_name(no_str, fn)
+                findings.append(Finding(
+                    check="size-query-null-buf-reject",
+                    path=rel,
+                    line=_line_no(no_str, fn.body_start + 1 + gm.start()),
+                    key=f"{qual}:{buf_p}",
+                    message=(
+                        f"in `{qual}`: entry guard rejects `!{buf_p}` without allowing NULL-buffer size query via `{sz_p}`"
+                    ),
+                ))
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 31: Unaligned CMSG_DATA deref & setsockopt/getsockopt type mismatches
+# ---------------------------------------------------------------------------
+
+_C31_CMSG_CAST_RE = re.compile(
+    r'\*\s*\(\s*(?!\s*(?:const\s+)?(?:unsigned\s+char|char|uint8_t|BYTE|void)\s*\*)[^;{}()]+\*\s*\)\s*CMSG_DATA\s*\(|'
+    r'\breinterpret_cast\s*<\s*(?!\s*(?:const\s+)?(?:unsigned\s+char|char|uint8_t|BYTE|void)\s*\*)[^>]+>\s*\(\s*CMSG_DATA\s*\('
+)
+_C31_SOCKOPT_RE = re.compile(r'(?<!\.)(?<!->)\b(setsockopt|getsockopt)\s*\(')
+_C31_TIMEVAL_BAD_LEN_RE = re.compile(r'\bsizeof\s*\(\s*(?:BOOL|DWORD|int|uint32_t|ULONG|LONG)\s*\)|\b4[uUlL]?\b')
+_C31_BYTE_BAD_LEN_RE = re.compile(r'\bsizeof\s*\(\s*(?:BYTE|uint8_t|unsigned\s+char|char|BOOLEAN|bool)\s*\)|\b1[uUlL]?\b')
+_C31_TIMEVAL_OPTS = frozenset(("SO_RCVTIMEO", "SO_SNDTIMEO", "SO_LINGER"))
+_C31_INT_OPTS = frozenset(("IP_TTL", "IP_MULTICAST_TTL", "IP_MULTICAST_LOOP"))
+
+
+def check_cmsg_or_setsockopt_mismatch(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if not rel.endswith((".cpp", ".h")) or not rel.startswith("src/"):
+            continue
+        raw = cache.raw(rel)
+        has_cmsg = "CMSG_DATA" in raw
+        has_sockopt = ("setsockopt" in raw or "getsockopt" in raw)
+        if not (has_cmsg or has_sockopt):
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        if has_cmsg:
+            for cm in _C31_CMSG_CAST_RE.finditer(no_str):
+                enclosing, _ = find_enclosing_function(no_str, cm.start())
+                findings.append(Finding(
+                    check="cmsg-or-setsockopt-mismatch",
+                    path=rel,
+                    line=_line_no(no_str, cm.start()),
+                    key=f"{enclosing}:cmsg",
+                    message=(
+                        f"in `{enclosing}`: unaligned typed dereference/cast of `CMSG_DATA(...)` "
+                        "(use `memcpy` to/from an aligned local)"
+                    ),
+                ))
+        if has_sockopt:
+            for fn in cache.functions(rel):
+                body = no_str[fn.body_start + 1:fn.body_end - 1]
+                if not _C31_SOCKOPT_RE.search(body):
+                    continue
+                for sm in _C31_SOCKOPT_RE.finditer(body):
+                    sfn = sm.group(1)
+                    end_p = _extract_balanced_parens(body, sm.end() - 1)
+                    inner = body[sm.end():end_p - 1] if end_p > sm.end() else ""
+                    args = _split_top_level_args(inner)
+                    if len(args) != 5:
+                        continue
+                    opt = args[2].strip()
+                    val_arg = args[3].strip()
+                    len_arg = args[4].strip()
+                    qual = _qualify_func_name(no_str, fn)
+                    if opt in _C31_TIMEVAL_OPTS:
+                        # Check len_arg directly OR the type of `&var` in val_arg
+                        bad = bool(_C31_TIMEVAL_BAD_LEN_RE.search(len_arg))
+                        if not bad:
+                            vm = re.search(r'&\s*([A-Za-z_]\w*)\b', val_arg)
+                            if vm and re.search(
+                                rf'\b(?:BOOL|DWORD|int|uint32_t|ULONG|LONG)\s+{re.escape(vm.group(1))}\b',
+                                body[:sm.start()],
+                            ):
+                                bad = True
+                        if bad:
+                            expect_t = "struct linger" if opt == "SO_LINGER" else "struct timeval"
+                            findings.append(Finding(
+                                check="cmsg-or-setsockopt-mismatch",
+                                path=rel,
+                                line=_line_no(no_str, fn.body_start + 1 + sm.start()),
+                                key=f"{qual}:{opt}",
+                                message=(
+                                    f"in `{qual}`: `{sfn}(..., {opt}, ...)` passes scalar BOOL/DWORD/int "
+                                    f"instead of Linux `{expect_t}`"
+                                ),
+                            ))
+                            break
+                    elif opt in _C31_INT_OPTS:
+                        bad = bool(_C31_BYTE_BAD_LEN_RE.search(len_arg))
+                        if not bad:
+                            vm = re.search(r'&\s*([A-Za-z_]\w*)\b', val_arg)
+                            if vm and re.search(
+                                rf'\b(?:BYTE|uint8_t|unsigned\s+char|char|BOOLEAN|bool)\s+{re.escape(vm.group(1))}\b',
+                                body[:sm.start()],
+                            ):
+                                bad = True
+                        if bad:
+                            findings.append(Finding(
+                                check="cmsg-or-setsockopt-mismatch",
+                                path=rel,
+                                line=_line_no(no_str, fn.body_start + 1 + sm.start()),
+                                key=f"{qual}:{opt}",
+                                message=(
+                                    f"in `{qual}`: `{sfn}(..., {opt}, ...)` passes 1-byte/char/bool "
+                                    "instead of Linux `int`"
+                                ),
+                            ))
+                            break
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 32: Guest virtual address truncated to 32-bit DWORD/uint32_t on x64
+# ---------------------------------------------------------------------------
+
+_C32_TRUNC_RE = re.compile(
+    r'\(\s*(?:DWORD|uint32_t|ULONG|UINT32)\s*\)\s*\(\s*(?:uintptr_t|ULONG_PTR)\s*\)\s*([A-Za-z_][\w.>-]*)|'
+    r'\bstatic_cast\s*<\s*(?:DWORD|uint32_t|ULONG|UINT32)\s*>\s*\(\s*reinterpret_cast\s*<\s*(?:uintptr_t|ULONG_PTR)\s*>\s*\(\s*([A-Za-z_][\w.>-]*)\s*\)\s*\)'
+)
+_C32_PP_RE = re.compile(r'^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b(.*)$')
+_C32_32BIT_COND_RE = re.compile(r'__i386__|!\s*defined\s*\(\s*__x86_64__\s*\)|!\s*TT_64|TT_32')
+_C32_SAFE_EXPR_RE = re.compile(
+    r'&\s*0x[0-9a-fA-F]+|>>\s*\d+|\b(?:LODWORD|HIDWORD|LOWORD|HIWORD|PtrToUlong|HandleToULong|TT_TRACE|tt_log|snprintf|printf|fprintf)\b|'
+    r'sizeof\s*\(\s*void\s*\*\s*\)\s*==\s*4|!\s*TT_64'
+)
+_C32_HANDLE_OR_ID_RE = re.compile(
+    r'(?:pid|tid|hwnd|hkey|handle|id|sock|fd|key|atom|resid|ordinal|resource|index|idx|port|cookie|token|hash|'
+    r'UniqueProcess|UniqueThread|OwningThread|hwndInsertAfter|hkl|hobj|hdc|hmenu|hicon|hcursor|hbr|hpen|hfont|hrgn|hbmp|hpal|hacc|himc|hdwp|hdesk|hwinsta|hmon|session|ord_or_name)$',
+    re.IGNORECASE,
+)
+_C32_FAST_WORDS = ("uintptr_t)", "ULONG_PTR)", "uintptr_t>", "ULONG_PTR>")
+_C32_NON_VA_TYPE_RE = re.compile(
+    r'\b(?:HANDLE|HWND|HKL|HGDIOBJ|HDC|HMENU|HKEY|HICON|HCURSOR|HBRUSH|HPEN|HFONT|HRGN|HBITMAP|HPALETTE|HIMC|HDWP|HDESK|HWINSTA|HMONITOR|LPARAM|WPARAM|SOCKET)\b'
+)
+_C32_INTRESOURCE_RE = re.compile(r'\bIS_INTRESOURCE\b|0x[fF]{4}\b|0x10000\b|65536\b')
+_C32_OPAQUE_USERDATA_LEAVES = frozenset((
+    "h", "hp", "ht", "hwnd", "hk", "hs", "arg", "d", "e", "p", "s", "ctx", "src", "old", "eff", "fn",
+))
+
+
+def _c32_32bit_lines(raw: str) -> Set[int]:
+    """Return 1-based line numbers guarded by a 32-bit-only preprocessor branch."""
+    guarded: Set[int] = set()
+    # stack entries: (is_32bit_branch, in_else_of_x64_branch)
+    stack: List[Tuple[bool, bool]] = []
+    for lineno, line in enumerate(raw.splitlines(), 1):
+        m = _C32_PP_RE.match(line)
+        if m:
+            kw, rest = m.group(1), m.group(2)
+            if kw == "ifndef":
+                stack.append(("__x86_64__" in rest, False))
+            elif kw == "ifdef":
+                stack.append(("__i386__" in rest, "__x86_64__" in rest))
+            elif kw == "if":
+                is32 = bool(_C32_32BIT_COND_RE.search(rest))
+                is64 = ("defined(__x86_64__)" in rest or "TT_64" in rest) and not is32
+                stack.append((is32, is64))
+            elif kw == "else":
+                if stack:
+                    was32, was64 = stack.pop()
+                    stack.append((was64, False))
+            elif kw == "elif":
+                if stack:
+                    stack.pop()
+                    is32 = bool(_C32_32BIT_COND_RE.search(rest))
+                    stack.append((is32, False))
+            elif kw == "endif":
+                if stack:
+                    stack.pop()
+            continue
+        if any(s[0] for s in stack):
+            guarded.add(lineno)
+    return guarded
+
+
+def check_guest_va_u32_truncation(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if not rel.endswith((".cpp", ".h")) or not rel.startswith(("src/", "include/")):
+            continue
+        raw = cache.raw(rel)
+        if not any(w in raw for w in _C32_FAST_WORDS):
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        if not _C32_TRUNC_RE.search(no_str):
+            continue
+        lines32 = _c32_32bit_lines(raw)
+        is_ui = os.path.basename(rel).startswith(("user32", "xembed", "xwindow", "wayland"))
+        for fn in cache.functions(rel):
+            bare = fn.name.split("::")[-1]
+            if bare == "Hash":
+                continue
+            body = no_str[fn.body_start + 1:fn.body_end - 1]
+            if not any(w in body for w in _C32_FAST_WORDS) or not _C32_TRUNC_RE.search(body):
+                continue
+            handle_vars: Set[str] = set()
+            for seg in _split_top_level_args(fn.params):
+                if _C32_NON_VA_TYPE_RE.search(seg):
+                    pm = re.search(r'([A-Za-z_]\w*)\s*$', seg.strip())
+                    if pm:
+                        handle_vars.add(pm.group(1))
+            for tm in _C32_TRUNC_RE.finditer(body):
+                expr = (tm.group(1) or tm.group(2) or "").strip()
+                abs_pos = fn.body_start + 1 + tm.start()
+                line = _line_no(no_str, abs_pos)
+                if line in lines32:
+                    continue
+                ls = body.rfind("\n", 0, tm.start()) + 1
+                le = body.find("\n", tm.end())
+                line_text = body[ls:len(body) if le < 0 else le]
+                if _C32_SAFE_EXPR_RE.search(line_text):
+                    continue
+                if expr.endswith(".custom.data") or "->custom.data" in expr or "u.custom.data" in expr:
+                    continue
+                leaf = expr.split("->")[-1].split(".")[-1]
+                if leaf in handle_vars or leaf in _C32_OPAQUE_USERDATA_LEAVES or _C32_HANDLE_OR_ID_RE.search(leaf):
+                    continue
+                if is_ui and leaf in ("parent", "owner", "child", "win", "w"):
+                    continue
+                ctx_pre = body[max(0, ls - 240):le if le >= 0 else len(body)]
+                if _C32_INTRESOURCE_RE.search(ctx_pre):
+                    continue
+                qual = _qualify_func_name(no_str, fn)
+                findings.append(Finding(
+                    check="guest-va-u32-truncation",
+                    path=rel,
+                    line=line,
+                    key=f"{qual}:{leaf}",
+                    message=(
+                        f"in `{qual}`: narrows pointer/VA `{expr}` via `{tm.group(0).strip()}` "
+                        "(truncates 64-bit guest addresses on x86_64)"
+                    ),
+                ))
+                break
+    return findings
+
+
+# ---------------------------------------------------------------------------
 # Baseline matching & runner
 # ---------------------------------------------------------------------------
 
@@ -3061,6 +3837,13 @@ def run_audit(
     all_findings.extend(check_errno_after_cleanup(files, cache))
     all_findings.extend(check_bare_new_oom_abort(files, cache))
     all_findings.extend(check_guest_peb_trust(files, cache))
+    all_findings.extend(check_comptr_assign_under_lock(files, cache))
+    all_findings.extend(check_fd_cloexec_leak(files, cache))
+    all_findings.extend(check_unbounded_guest_cstr(files, cache))
+    all_findings.extend(check_pseudo_handle_raw_lookup(files, cache))
+    all_findings.extend(check_size_query_null_buf_reject(files, cache))
+    all_findings.extend(check_cmsg_or_setsockopt_mismatch(files, cache))
+    all_findings.extend(check_guest_va_u32_truncation(files, cache))
 
     if apply_baseline:
         extra = load_baseline_file(root)
@@ -3187,7 +3970,7 @@ def run_self_test() -> int:
                '    }\n'
                '};\n'
                'static WINAPI int tt_GoodDerefFn(const char *s, int *out, LPCWSTR ws) {\n'
-               '    if (!s || !out || !ws) return 0;\n'
+               '    if (!s || !out || !ws || !tt_mem_readable(s, 1) || !tt_mem_readable(ws, 2)) return 0;\n'
                '    *out = (int)strlen(s) + (int)wcslen(ws);\n'
                '    return 1;\n'
                '}\n'
@@ -3234,7 +4017,7 @@ def run_self_test() -> int:
                '    (void)sizeof(LocalImpl);\n'
                '}\n'
                'static int good_shm(size_t sz) {\n'
-               '    int fd = memfd_create("ok", 0);\n'
+               '    int fd = memfd_create("ok", MFD_CLOEXEC);\n'
                '    if (fd >= 0 && !tt_fd_fill(fd, sz)) { close(fd); return -1; }\n'
                '    return fd;\n'
                '}\n'
@@ -3322,7 +4105,7 @@ def run_self_test() -> int:
                '}\n'
                'static int good_errno_after_new_syscall(int fd, const char *p) {\n'
                '    close(fd);\n'
-               '    int fd2 = open(p, 0);\n'
+               '    int fd2 = open(p, O_RDONLY | O_CLOEXEC);\n'
                '    if (fd2 < 0) return errno;\n'
                '    return fd2;\n'
                '}\n')
@@ -3355,6 +4138,66 @@ def run_self_test() -> int:
                '    ov->InternalHigh = n;\n'
                '    __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_RELEASE);\n'
                '}\n')
+        # Clean negative tests for Checks 26-32
+        _write(clean_root, "src/good_c26_c32.cpp",
+               'struct GoodComPtrHost {\n'
+               '    pthread_mutex_t mu_;\n'
+               '    tt::ComPtr<tt::IUnknown> item_;\n'
+               '    void clear_safe() {\n'
+               '        tt::ComPtr<tt::IUnknown> drop;\n'
+               '        { tt::ScopedLock lk(mu_); drop = std::move(item_); }\n'
+               '    }\n'
+               '};\n'
+               'static int good_fds(const char *p, int fd) {\n'
+               '    int a = open(p, O_RDONLY | O_CLOEXEC);\n'
+               '    int b = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);\n'
+               '    int fds[2]; pipe2(fds, O_CLOEXEC);\n'
+               '    int c = accept4(b, 0, 0, SOCK_CLOEXEC);\n'
+               '    int d = fcntl(fd, F_DUPFD_CLOEXEC, 0);\n'
+               '    int e = epoll_create1(EPOLL_CLOEXEC);\n'
+               '    int f = eventfd(0, EFD_CLOEXEC);\n'
+               '    int g = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);\n'
+               '    int h = memfd_create("ok", MFD_CLOEXEC);\n'
+               '    int i = open(p, O_RDONLY); fcntl(i, F_SETFD, FD_CLOEXEC);\n'
+               '    return a + b + c + d + e + f + g + h + i;\n'
+               '}\n'
+               'static WINAPI int tt_GoodSafeStrApi(LPCSTR s) {\n'
+               '    if (!s || !tt_mem_readable(s, 1)) return 0;\n'
+               '    return (int)strlen(s);\n'
+               '}\n'
+               'static WINAPI BOOL tt_GoodPseudoProc(HANDLE hp) {\n'
+               '    if (hp != (HANDLE)(LONG_PTR)-1) {\n'
+               '        tt::Ref r = tt::handle(hp, TT_OBJ_PROCESS);\n'
+               '        if (!r) return FALSE;\n'
+               '    }\n'
+               '    return TRUE;\n'
+               '}\n'
+               'static WINAPI BOOL tt_GoodSizeQuery(BYTE *pbData, DWORD *pcbData) {\n'
+               '    if (!pcbData) return FALSE;\n'
+               '    if (!pbData) { *pcbData = 16; return TRUE; }\n'
+               '    return TRUE;\n'
+               '}\n'
+               'static WINAPI BOOL tt_SetSomething(BYTE *pbData, DWORD *pcbData) {\n'
+               '    if (!pbData || !pcbData) return FALSE;\n'
+               '    return TRUE;\n'
+               '}\n'
+               'static void good_sockopt_cmsg(int fd, struct cmsghdr *c) {\n'
+               '    int rfd = -1; memcpy(&rfd, CMSG_DATA(c), sizeof rfd);\n'
+               '    struct timeval tv = {1, 0}; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);\n'
+               '    struct linger lg = {1, 0}; setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);\n'
+               '    int ttl = 64; setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl);\n'
+               '}\n'
+               'static DWORD good_va_casts(void *ptr, HWND hwnd) {\n'
+               '    DWORD low = (DWORD)((uintptr_t)ptr & 0xFFFFFFFFu);\n'
+               '    DWORD hi = (DWORD)((uintptr_t)ptr >> 32);\n'
+               '    DWORD hw = (DWORD)(uintptr_t)hwnd;\n'
+               '#ifndef __x86_64__\n'
+               '    DWORD a32 = (DWORD)(uintptr_t)ptr;\n'
+               '    low += a32;\n'
+               '#endif\n'
+               '    return low + hi + hw;\n'
+               '}\n'
+               'TT_EXPORTS("kernel32", good_c26_tab, TT_X(GoodSafeStrApi), TT_X(GoodPseudoProc), TT_X(GoodSizeQuery), TT_X(SetSomething))\n')
 
         v, _, _, _ = run_audit(clean_root, None, False, apply_baseline=False)
         expect(len(v) == 0, f"clean synthetic tree (incl. M4 string literal & H3 dual-clock RT wait) has 0 findings (got {len(v)}: {[f.check for f in v]})")
@@ -3653,6 +4496,53 @@ def run_self_test() -> int:
                '    if (rename(a, b) < 0) { unlink(a); return errno; }\n'
                '    return 0;\n'
                '}\n')
+        # Checks 26-32 violations
+        _write(bad_root, "src/bad_c26_c32.cpp",
+               'struct BadComPtrHost {\n'
+               '    pthread_mutex_t mu_;\n'
+               '    tt::ComPtr<tt::IUnknown> item_;\n'
+               '    void bad_reset() {\n'
+               '        tt::ScopedLock lk(mu_);\n'
+               '        item_.reset();\n'
+               '    }\n'
+               '    void bad_decl_in_lock(tt::IUnknown *u) {\n'
+               '        tt::ScopedLock lk(mu_);\n'
+               '        tt::ComPtr<tt::IUnknown> local(u);\n'
+               '        (void)local;\n'
+               '    }\n'
+               '};\n'
+               'static int bad_open_cloexec(const char *p) { return open(p, O_RDONLY); }\n'
+               'static int bad_dup_cloexec(int fd) { return dup(fd); }\n'
+               'static int bad_socket_cloexec(void) { return socket(AF_UNIX, SOCK_STREAM, 0); }\n'
+               'static WINAPI int tt_BadRawCstrApi(LPCSTR s) {\n'
+               '    if (!s) return 0;\n'
+               '    return (int)strlen(s);\n'
+               '}\n'
+               'static WINAPI BOOL tt_BadPseudoProc(HANDLE hp) {\n'
+               '    tt::Ref r = tt::handle(hp, TT_OBJ_PROCESS);\n'
+               '    return r ? TRUE : FALSE;\n'
+               '}\n'
+               'static WINAPI BOOL tt_GetBadSizeQuery(BYTE *pbData, DWORD *pcbData) {\n'
+               '    if (!pbData || !pcbData) return FALSE;\n'
+               '    *pcbData = 16;\n'
+               '    return TRUE;\n'
+               '}\n'
+               'static void bad_cmsg_deref(struct cmsghdr *c) {\n'
+               '    int fd = *(int *)CMSG_DATA(c);\n'
+               '    (void)fd;\n'
+               '}\n'
+               'static void bad_sockopt_tv(int fd) {\n'
+               '    DWORD ms = 1000;\n'
+               '    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &ms, sizeof(DWORD));\n'
+               '}\n'
+               'static void bad_sockopt_ttl(int fd) {\n'
+               '    BYTE ttl = 1;\n'
+               '    setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, sizeof(BYTE));\n'
+               '}\n'
+               'static DWORD bad_va_trunc(void *guest_base) {\n'
+               '    return (DWORD)(uintptr_t)guest_base;\n'
+               '}\n'
+               'TT_EXPORTS("kernel32", bad_c26_tab, TT_X(BadRawCstrApi), TT_X(BadPseudoProc), TT_X(GetBadSizeQuery))\n')
 
         bv, _, _, _ = run_audit(bad_root, None, False, apply_baseline=False)
         by_check: Dict[str, List[Finding]] = {}
@@ -3815,6 +4705,48 @@ def run_self_test() -> int:
         expect(
             c25_keys == {"nt_query_info_thread_impl", "nt_query_sysinfo", "bad_dbg_proc"},
             f"check 25 catches tt_module_entry, ->ldr->EntryPoint, and peb->ImageBaseAddress in OS queries (got {sorted(c25_keys)})",
+        )
+        c26 = by_check.get("comptr-assign-under-lock", [])
+        c26_keys = {f.key for f in c26}
+        expect(
+            c26_keys == {"BadComPtrHost::bad_reset:item_", "BadComPtrHost::bad_decl_in_lock:local"},
+            f"check 26 catches ComPtr .reset() and local ComPtr declaration under lock (got {sorted(c26_keys)})",
+        )
+        c27 = by_check.get("fd-cloexec-leak", [])
+        c27_keys = {f.key for f in c27}
+        expect(
+            c27_keys == {"bad_open_cloexec:open", "bad_dup_cloexec:dup", "bad_socket_cloexec:socket", "bad_memfd:memfd_create"},
+            f"check 27 catches open/dup/socket/memfd_create missing *_CLOEXEC (got {sorted(c27_keys)})",
+        )
+        c28 = by_check.get("unbounded-guest-cstr", [])
+        c28_keys = {f.key for f in c28}
+        expect(
+            c28_keys == {"tt_BadRawCstrApi:s", "tt_BadStrlenApi:name", "tt_BadTypedefPtrApi:ws"},
+            f"check 28 catches unbounded strlen/wcslen on guest string params in WINAPI (got {sorted(c28_keys)})",
+        )
+        c29 = by_check.get("pseudo-handle-raw-lookup", [])
+        c29_keys = {f.key for f in c29}
+        expect(
+            c29_keys == {"tt_BadPseudoProc:hp"},
+            f"check 29 catches raw tt::handle(TT_OBJ_PROCESS) without -1 pseudo-handle check (got {sorted(c29_keys)})",
+        )
+        c30 = by_check.get("size-query-null-buf-reject", [])
+        c30_keys = {f.key for f in c30}
+        expect(
+            c30_keys == {"tt_GetBadSizeQuery:pbData"},
+            f"check 30 catches query WINAPI rejecting !pbData without NULL-buf size query (got {sorted(c30_keys)})",
+        )
+        c31 = by_check.get("cmsg-or-setsockopt-mismatch", [])
+        c31_keys = {f.key for f in c31}
+        expect(
+            c31_keys == {"bad_cmsg_deref:cmsg", "bad_sockopt_tv:SO_RCVTIMEO", "bad_sockopt_ttl:IP_TTL"},
+            f"check 31 catches unaligned CMSG_DATA deref and setsockopt SO_RCVTIMEO/IP_TTL mismatches (got {sorted(c31_keys)})",
+        )
+        c32 = by_check.get("guest-va-u32-truncation", [])
+        c32_keys = {f.key for f in c32}
+        expect(
+            c32_keys == {"bad_va_trunc:guest_base"},
+            f"check 32 catches narrowing (DWORD)(uintptr_t)guest_base outside 32-bit guard (got {sorted(c32_keys)})",
         )
 
         # 2b. L1: Baseline loading/matching self-test (exact match, line-shift stability, new violation, stale entry)
