@@ -282,12 +282,12 @@ bool instance_locked(Provider *p, PerfCountersetInstance *i)
     return false;
 }
 /* the counter's storage in an instance, or NULL (unknown counter or instance); perf_lock held */
-BYTE *counter_locked(Provider *p, PerfCountersetInstance *i, ULONG id, ULONG *size, ULONG *err)
+BYTE *counter_locked(Provider *p, PerfCountersetInstance *i, ULONG id, ULONG *size, bool *by_ref, ULONG *err)
 {
     if (!instance_locked(p, i)) { *err = ERR_INVALID_PARAMETER; return nullptr; }
     Counterset *s = set_locked(p, i->CounterSetGuid);
     if (s) for (const PerfCounterInfo &c : s->counters)
-        if (c.CounterId == id) { *size = c.Size; return (BYTE *)i + sizeof *i + c.Offset; }
+        if (c.CounterId == id) { *size = c.Size; *by_ref = c.Attrib & PERF_ATTRIB_BY_REFERENCE; return (BYTE *)i + sizeof *i + c.Offset; }
     *err = ERR_NOT_FOUND;
     return nullptr;
 }
@@ -475,12 +475,12 @@ static WINAPI ULONG tt_PerfSetCounterSetInfo(HANDLE h, PerfCountersetInfo *tmpl,
         size < sizeof *tmpl + hdr.NumCounters * sizeof(PerfCounterInfo)) return ERR_INVALID_PARAMETER;
     const BYTE *c_bytes = (const BYTE *)tmpl + sizeof(PerfCountersetInfo);
     std::vector<PerfCounterInfo> parsed(hdr.NumCounters);
-    ULONG data = 0;
     for (ULONG i = 0; i < hdr.NumCounters; i++) {
         memcpy(&parsed[i], c_bytes + i * sizeof(PerfCounterInfo), sizeof(PerfCounterInfo));
-        if (parsed[i].Offset > 0x100000 || parsed[i].Size > 0x100000) return ERR_INVALID_PARAMETER;
-        ULONG end = parsed[i].Offset + parsed[i].Size;
-        if (end > data) data = end;
+        /* an instance has one 8-byte slot per counter in the template's order, whatever Offset and Size say (Windows) */
+        bool wide = (parsed[i].Attrib & PERF_ATTRIB_BY_REFERENCE) || (parsed[i].Type & PERF_SIZE_MASK) == PERF_SIZE_LARGE;
+        parsed[i].Size = wide ? 8 : 4;
+        parsed[i].Offset = i * 8;
     }
     tt::ScopedLock l(perf_lock);
     Provider *p = provider_locked(h);
@@ -489,7 +489,7 @@ static WINAPI ULONG tt_PerfSetCounterSetInfo(HANDLE h, PerfCountersetInfo *tmpl,
     Counterset *s = new Counterset();
     s->info = hdr;
     s->counters = std::move(parsed);
-    s->data_size = (data + 7) & ~7u;
+    s->data_size = hdr.NumCounters * 8;
     p->sets.push_back(s);
     return 0;
 }
@@ -555,9 +555,10 @@ static WINAPI ULONG tt_PerfSetCounterRefValue(HANDLE h, PerfCountersetInstance *
     Provider *p = provider_locked(h);
     if (!p) return ERR_INVALID_PARAMETER;
     ULONG size = 0, err = 0;
-    BYTE *c = counter_locked(p, inst, id, &size, &err);
+    bool by_ref = false;
+    BYTE *c = counter_locked(p, inst, id, &size, &by_ref, &err);
     if (!c) return err;
-    if (size < sizeof addr) return ERR_INVALID_PARAMETER;
+    if (!by_ref) return ERR_INVALID_PARAMETER;
     memcpy(c, &addr, sizeof addr);
     return 0;
 }
@@ -570,9 +571,10 @@ ULONG counter_value(HANDLE h, PerfCountersetInstance *inst, ULONG id, ULONGLONG 
     Provider *p = provider_locked(h);
     if (!p) return ERR_INVALID_PARAMETER;
     ULONG size = 0, err = 0;
-    BYTE *c = counter_locked(p, inst, id, &size, &err);
+    bool by_ref = false;
+    BYTE *c = counter_locked(p, inst, id, &size, &by_ref, &err);
     if (!c) return err;
-    if (size != n) return ERR_INVALID_PARAMETER;
+    if (by_ref || size != n) return ERR_INVALID_PARAMETER;
     if (n == 4) { ULONG x; memcpy(&x, c, 4); x = op == 0 ? (ULONG)v : op == 1 ? x + (ULONG)v : x - (ULONG)v; memcpy(c, &x, 4); }
     else { ULONGLONG x; memcpy(&x, c, 8); x = op == 0 ? v : op == 1 ? x + v : x - v; memcpy(c, &x, 8); }
     return 0;

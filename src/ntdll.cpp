@@ -3316,8 +3316,8 @@ static NTSTATUS_ nt_set_value_key_impl(HANDLE k, const UNICODE_STRING *name, ULO
     }
     if (probe_data && size && !tt_probe_read_range(data, size, &pst)) return (NTSTATUS_)pst;
     if (NTSTATUS_ st = key_ref(k)) return st;
-    FN(rsv, "advapi32", RegSetValueExW, LONG (WINAPI *RegSetValueExW_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD));
-    return reg_status(rsv(k, (const WCHAR *)n.c_str(), 0, type, (const BYTE *)data, size));
+    extern LONG tt_reg_set_value_raw(HANDLE k, const WCHAR *name, DWORD type, const void *data, DWORD len);   /* registry.cpp */
+    return reg_status(tt_reg_set_value_raw(k, (const WCHAR *)n.c_str(), type, data, size));
 }
 static WINAPI NTSTATUS_ tt_NtSetValueKey(HANDLE k, UNICODE_STRING *name, ULONG title, ULONG type, const void *data, ULONG size)
 {
