@@ -1238,3 +1238,17 @@ HRESULT WINAPI ShellFolderPersist::GetCurFolder(void **out)
 IShellFolder2_s32 *new_folder(const Pidl &abs) { return new ShellFolderImpl(abs); }
 
 } // namespace tt_shell
+
+static HRESULT create_my_computer(const GUID &iid, void **out)
+{
+    if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_shell::can_read(piid, sizeof(GUID))) return E_INVALIDARG;
+    auto *sf = tt_shell::new_folder(tt_shell::pidl_for_virtual(CLSID_MyComputer_));
+    if (!sf) return E_OUTOFMEMORY;
+    HRESULT hr = sf->QueryInterface(*piid, out);
+    sf->Release();
+    return hr;
+}
+TT_COM_CLASS(MyComputer, CLSID_MyComputer_, create_my_computer)

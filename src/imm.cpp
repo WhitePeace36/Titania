@@ -619,22 +619,142 @@ static WINAPI BOOL tt_ImmGetCandidateWindow(void *himc, DWORD index, CANDIDATEFO
     *cand = out;
     return TRUE;
 }
-/* The candidate lists of a context. The compositor's input method draws its own candidate popup and
- * text-input-v3 does not hand the candidates to clients, so a Titania input context holds none: 0 (no list
- * at that index, as Windows returns for an index >= the context's list count) for every context, and the
- * buffer stays untouched. An invalid context is 0 as well (seen missing in a real game, topic 231). */
-static DWORD candidate_list(void *himc, DWORD index, void *buf, DWORD len) { (void)himc; (void)index; (void)buf; (void)len; return 0; }
-static WINAPI DWORD tt_ImmGetCandidateListW(void *himc, DWORD index, void *buf, DWORD len) { return candidate_list(himc, index, buf, len); }
-static WINAPI DWORD tt_ImmGetCandidateListA(void *himc, DWORD index, void *buf, DWORD len) { return candidate_list(himc, index, buf, len); }
-static DWORD candidate_list_count(void *himc, DWORD *count)
+struct CANDIDATEINFO_IMM_ {
+    DWORD dwSize;
+    DWORD dwCount;
+    DWORD dwOffset[32];
+    DWORD dwPrivateSize;
+    DWORD dwPrivateOffset;
+};
+static_assert(sizeof(CANDIDATEINFO_IMM_) == 144, "CANDIDATEINFO ABI size");
+
+struct CANDIDATELIST_HDR_ {
+    DWORD dwSize;
+    DWORD dwStyle;
+    DWORD dwCount;
+    DWORD dwSelection;
+    DWORD dwPageStart;
+    DWORD dwPageSize;
+};
+static_assert(sizeof(CANDIDATELIST_HDR_) == 24, "CANDIDATELIST header ABI size");
+
+static bool snapshot_cand_info(void *himc, std::vector<uint8_t> *out)
+{
+    out->clear();
+    imc_ref c = ctx_of(himc);
+    if (!c) return false;
+    tt::ScopedLock l(imm_lock);
+    HANDLE h = c->ic.hCandInfo;
+    if (!h) return false;
+    imcc_block *b = (imcc_block *)h;
+    if ((!live_imccs.count(b) && !locked_imccs.count(b)) || !b->data || b->size < sizeof(CANDIDATEINFO_IMM_))
+        return false;
+    constexpr DWORD kMaxCandImcc = 16u << 20;
+    if (b->size > kMaxCandImcc) return false;
+    out->assign((const uint8_t *)b->data, (const uint8_t *)b->data + b->size);
+    return true;
+}
+
+static bool build_cand_list(const std::vector<uint8_t> &raw, DWORD index, bool want_wide,
+                            bool src_wide, std::vector<uint8_t> *out)
+{
+    out->clear();
+    if (raw.size() < sizeof(CANDIDATEINFO_IMM_)) return false;
+    CANDIDATEINFO_IMM_ ci{};
+    memcpy(&ci, raw.data(), sizeof(ci));
+    if (index >= ci.dwCount || index >= 32u) return false;
+    DWORD off = ci.dwOffset[index];
+    if (off < sizeof(CANDIDATEINFO_IMM_) || off >= raw.size() || raw.size() - off < sizeof(CANDIDATELIST_HDR_))
+        return false;
+    CANDIDATELIST_HDR_ cl{};
+    memcpy(&cl, raw.data() + off, sizeof(cl));
+    if (cl.dwSize < sizeof(CANDIDATELIST_HDR_) || cl.dwSize > raw.size() - off) return false;
+    if (cl.dwCount > (cl.dwSize - sizeof(CANDIDATELIST_HDR_)) / sizeof(DWORD)) return false;
+
+    const uint8_t *base = raw.data() + off;
+    if (want_wide == src_wide) {
+        out->assign(base, base + cl.dwSize);
+        return true;
+    }
+
+    size_t slots = cl.dwCount ? (size_t)cl.dwCount : 1u;
+    size_t hdr_bytes = sizeof(CANDIDATELIST_HDR_) + slots * sizeof(DWORD);
+    out->assign(hdr_bytes, 0);
+    for (DWORD i = 0; i < cl.dwCount; ++i) {
+        DWORD src_off = 0;
+        memcpy(&src_off, base + sizeof(CANDIDATELIST_HDR_) + (size_t)i * sizeof(DWORD), sizeof(DWORD));
+        DWORD dst_off = (DWORD)out->size();
+        memcpy(out->data() + sizeof(CANDIDATELIST_HDR_) + (size_t)i * sizeof(DWORD), &dst_off, sizeof(DWORD));
+        if (src_wide) {
+            std::u16string ws;
+            if (src_off < cl.dwSize) {
+                size_t max_chars = (cl.dwSize - src_off) / sizeof(char16_t);
+                const uint8_t *sp = base + src_off;
+                for (size_t j = 0; j < max_chars; ++j) {
+                    char16_t ch = 0;
+                    memcpy(&ch, sp + j * 2, 2);
+                    if (ch == 0) break;
+                    ws.push_back(ch);
+                }
+            }
+            std::string as = ws.empty() ? std::string() : to_acp(ws);
+            out->insert(out->end(), (const uint8_t *)as.data(), (const uint8_t *)as.data() + as.size());
+            out->push_back(0);
+        } else {
+            std::string as;
+            if (src_off < cl.dwSize) {
+                size_t max_chars = cl.dwSize - src_off;
+                size_t slen = strnlen((const char *)(base + src_off), max_chars);
+                as.assign((const char *)(base + src_off), slen);
+            }
+            std::u16string ws = as.empty() ? std::u16string() : from_acp(as.data(), (int)as.size());
+            size_t wb = ws.size() * sizeof(char16_t);
+            if (wb) out->insert(out->end(), (const uint8_t *)ws.data(), (const uint8_t *)ws.data() + wb);
+            out->push_back(0); out->push_back(0);
+        }
+    }
+    cl.dwSize = (DWORD)out->size();
+    memcpy(out->data(), &cl, sizeof(cl));
+    return true;
+}
+
+static DWORD candidate_list(void *himc, DWORD index, void *buf, DWORD len, bool want_wide)
+{
+    std::vector<uint8_t> raw, out;
+    if (!snapshot_cand_info(himc, &raw)) return 0;
+    if (!build_cand_list(raw, index, want_wide, true /* IME_PROP_UNICODE */, &out)) return 0;
+    DWORD need = (DWORD)out.size();
+    if (!buf || len == 0) return need;
+    if (len < need) return 0;
+    if (!tt_mem_writable(buf, need)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    memcpy(buf, out.data(), need);
+    return need;
+}
+static WINAPI DWORD tt_ImmGetCandidateListW(void *himc, DWORD index, void *buf, DWORD len) { return candidate_list(himc, index, buf, len, true); }
+static WINAPI DWORD tt_ImmGetCandidateListA(void *himc, DWORD index, void *buf, DWORD len) { return candidate_list(himc, index, buf, len, false); }
+static DWORD candidate_list_count(void *himc, DWORD *count, bool want_wide)
 {
     if (count && tt_mem_writable(count, sizeof(DWORD))) *count = 0;
-    imc_ref c = ctx_of(himc);
-    if (!c || !count) return 0;
-    return 0;
+    if (!count || !tt_mem_writable(count, sizeof(DWORD))) return 0;
+    std::vector<uint8_t> raw;
+    if (!snapshot_cand_info(himc, &raw)) return 0;
+    CANDIDATEINFO_IMM_ ci{};
+    memcpy(&ci, raw.data(), sizeof(ci));
+    DWORD n = ci.dwCount <= 32u ? ci.dwCount : 32u;
+    DWORD total = 0;
+    for (DWORD i = 0; i < n; ++i) {
+        std::vector<uint8_t> one;
+        if (build_cand_list(raw, i, want_wide, true, &one))
+            total += (DWORD)one.size();
+    }
+    *count = n;
+    return total;
 }
-static WINAPI DWORD tt_ImmGetCandidateListCountW(void *himc, DWORD *count) { return candidate_list_count(himc, count); }
-static WINAPI DWORD tt_ImmGetCandidateListCountA(void *himc, DWORD *count) { return candidate_list_count(himc, count); }
+static WINAPI DWORD tt_ImmGetCandidateListCountW(void *himc, DWORD *count) { return candidate_list_count(himc, count, true); }
+static WINAPI DWORD tt_ImmGetCandidateListCountA(void *himc, DWORD *count) { return candidate_list_count(himc, count, false); }
 /* the thread's hidden IME window */
 static WINAPI HWND tt_ImmGetDefaultIMEWnd(HWND h)
 {

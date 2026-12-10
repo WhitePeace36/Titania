@@ -5734,6 +5734,8 @@ TT_GUID(IID_IKnownFolderManager_,                 0x8be2d872, 0x86aa, 0x4d47, 0x
 TT_GUID(IID_IShellDispatch_,                      0xd8f015c0, 0xc278, 0x11ce, 0xa4, 0x9e, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
 TT_GUID(IID_IShellDispatch2_,                     0xa4c6892c, 0x3ba9, 0x11d2, 0x9d, 0xea, 0x00, 0xc0, 0x4f, 0xb1, 0x61, 0x62);
 TT_GUID(IID_IShellFolderViewDual_,                0xe7a1af80, 0x4d96, 0x11cf, 0x96, 0x0c, 0x00, 0x80, 0xc7, 0xf4, 0xee, 0x85);
+TT_GUID(IID_IShellFolderViewDual2_,               0x31c147b6, 0x0ade, 0x4a3c, 0xb5, 0x14, 0xdd, 0xf9, 0x32, 0xef, 0x6d, 0x17);
+TT_GUID(IID_IShellFolderViewDual3_,               0x29ec8e6c, 0x46d3, 0x411f, 0xba, 0xaa, 0x61, 0x1a, 0x6c, 0x9c, 0xac, 0x66);
 TT_GUID(IID_Folder_p2,                            0xbbcbde60, 0xc3ff, 0x11ce, 0x83, 0x50, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
 TT_GUID(IID_Folder2_p2,                           0xf0d2d8ef, 0x3890, 0x11d2, 0xbf, 0x8b, 0x00, 0xc0, 0x4f, 0xb9, 0x36, 0x61);
 TT_GUID(IID_Folder3_p2,                           0xa7ae5f64, 0xc4d7, 0x4d7f, 0x93, 0x07, 0x4d, 0x24, 0xee, 0x54, 0xb8, 0x41);
@@ -8893,8 +8895,8 @@ public:
     {
         if (!probe_out_ptr((void **)pp)) return E_POINTER;
         if (i != 0) return (HRESULT)0x8002000B /* DISP_E_BADINDEX */;
-        *pp = (ITypeInfo *)new MinimalTypeInfoImpl(IID_IShellDispatch2_);
-        return S_OK;
+        *pp = (ITypeInfo *)new (std::nothrow) MinimalTypeInfoImpl(IID_IShellDispatch2_);
+        return *pp ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT cNames, LCID, DISPID *rg) override
     {
@@ -9044,6 +9046,20 @@ struct IShellFolderViewDual_ : IDispatch {
     virtual HRESULT WINAPI PopupItemMenu(IDispatch *pfi, VARIANT vx, VARIANT vy, BSTR *pbs) = 0;
     virtual HRESULT WINAPI get_Script(IDispatch **ppDisp) = 0;
     virtual HRESULT WINAPI get_ViewOptions(LONG *plViewOptions) = 0;
+    /* IShellFolderViewDual2 */
+    virtual HRESULT WINAPI get_CurrentViewMode(UINT *pViewMode) = 0;
+    virtual HRESULT WINAPI put_CurrentViewMode(UINT viewMode) = 0;
+    virtual HRESULT WINAPI SelectItemRelative(int iRelative) = 0;
+    /* IShellFolderViewDual3 */
+    virtual HRESULT WINAPI get_GroupBy(BSTR *pbstrGroupBy) = 0;
+    virtual HRESULT WINAPI put_GroupBy(BSTR bstrGroupBy) = 0;
+    virtual HRESULT WINAPI get_FolderFlags(DWORD *pdwFlags) = 0;
+    virtual HRESULT WINAPI put_FolderFlags(DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI get_SortColumns(BSTR *pbstrSortColumns) = 0;
+    virtual HRESULT WINAPI put_SortColumns(BSTR bstrSortColumns) = 0;
+    virtual HRESULT WINAPI put_IconSize(int iIconSize) = 0;
+    virtual HRESULT WINAPI get_IconSize(int *piIconSize) = 0;
+    virtual HRESULT WINAPI FilterView(BSTR bstrFilterText) = 0;
 };
 
 class ShellFolderViewDualImpl final : public IShellFolderViewDual_ {
@@ -9055,19 +9071,43 @@ public:
         if (!probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
         if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
-        if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_IShellFolderViewDual_) {
+        if (id == IID_IUnknown || id == IID_IDispatch_ || id == IID_IShellFolderViewDual_ ||
+            id == IID_IShellFolderViewDual2_ || id == IID_IShellFolderViewDual3_) {
             AddRef(); *ppv = static_cast<IShellFolderViewDual_ *>(this); return S_OK;
         }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-    TT_DISPATCH_BOILERPLATE
+    HRESULT WINAPI GetTypeInfoCount(UINT *pct) override
+    {
+        if (!probe_write(pct)) return E_POINTER;
+        *pct = 1;
+        return S_OK;
+    }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **pp) override
+    {
+        if (!probe_out_ptr((void **)pp)) return E_POINTER;
+        if (i != 0) return (HRESULT)0x8002000B /* DISP_E_BADINDEX */;
+        *pp = (ITypeInfo *)new (std::nothrow) MinimalTypeInfoImpl(IID_IShellFolderViewDual3_);
+        return *pp ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT cNames, LCID, DISPID *rg) override
+    {
+        if (cNames) {
+            size_t bytes = 0;
+            if (!rg || !tt::checked_mul((size_t)cNames, sizeof(DISPID), &bytes) || !tt_mem_writable(rg, bytes))
+                return E_POINTER;
+            for (UINT i = 0; i < cNames; i++) rg[i] = -1;
+        }
+        return (HRESULT)0x80020006 /* DISP_E_UNKNOWNNAME */;
+    }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return (HRESULT)0x80020003 /* DISP_E_MEMBERNOTFOUND */; }
     HRESULT WINAPI get_Application(IDispatch **p) override
     {
         if (!probe_out_ptr((void **)p)) return E_POINTER;
-        *p = new ShellDispatchImpl();
-        return S_OK;
+        *p = new (std::nothrow) ShellDispatchImpl();
+        return *p ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_Parent(IDispatch **p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; AddRef(); *p = this; return S_OK; }
     HRESULT WINAPI get_Folder(IDispatch **p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
@@ -9077,6 +9117,18 @@ public:
     HRESULT WINAPI PopupItemMenu(IDispatch *, VARIANT, VARIANT, BSTR *pbs) override { if (!probe_out_ptr((void **)pbs)) return E_POINTER; return S_FALSE; }
     HRESULT WINAPI get_Script(IDispatch **p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
     HRESULT WINAPI get_ViewOptions(LONG *p) override { if (!probe_write(p)) return E_POINTER; *p = 0; return S_OK; }
+    HRESULT WINAPI get_CurrentViewMode(UINT *p) override { if (!probe_write(p)) return E_POINTER; *p = 1; return S_OK; }
+    HRESULT WINAPI put_CurrentViewMode(UINT) override { return S_OK; }
+    HRESULT WINAPI SelectItemRelative(int) override { return E_NOTIMPL; }
+    HRESULT WINAPI get_GroupBy(BSTR *p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
+    HRESULT WINAPI put_GroupBy(BSTR) override { return E_NOTIMPL; }
+    HRESULT WINAPI get_FolderFlags(DWORD *p) override { if (!probe_write(p)) return E_POINTER; *p = 0; return S_OK; }
+    HRESULT WINAPI put_FolderFlags(DWORD) override { return S_OK; }
+    HRESULT WINAPI get_SortColumns(BSTR *p) override { if (!probe_out_ptr((void **)p)) return E_POINTER; return S_FALSE; }
+    HRESULT WINAPI put_SortColumns(BSTR) override { return E_NOTIMPL; }
+    HRESULT WINAPI put_IconSize(int) override { return S_OK; }
+    HRESULT WINAPI get_IconSize(int *p) override { if (!probe_write(p)) return E_POINTER; *p = 32; return S_OK; }
+    HRESULT WINAPI FilterView(BSTR) override { return E_NOTIMPL; }
 };
 
 class ShellItemComImpl final : public IShellItem_ {

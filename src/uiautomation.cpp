@@ -659,6 +659,42 @@ BSTR bstr_lit(const char16_t *s)
 }
 inline const WCHAR *wlit(const char16_t *s) { return reinterpret_cast<const WCHAR *>(s); }
 
+static DWORD uia_current_pid()
+{
+    typedef DWORD (WINAPI *gcp_t)();
+    static void *s_;
+    auto fn = (gcp_t)tt_cached_builtin(&s_, "kernel32", "GetCurrentProcessId");
+    return fn ? fn() : (DWORD)getpid();
+}
+
+static BSTR format_provider_description(HWND hwnd, const WCHAR *raw_desc)
+{
+    std::u16string desc;
+    if (raw_desc) {
+        size_t len = 0;
+        if (tt_safe_wcsnlen(raw_desc, 1024, &len) && len > 0)
+            desc.assign(reinterpret_cast<const char16_t *>(raw_desc), len);
+    }
+    if (desc.size() >= 5 && desc.compare(0, 5, u"[pid:") == 0)
+        return tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(desc.data()), (UINT)desc.size());
+    if (desc.empty()) desc = u"Provider";
+    char prefix[96];
+    snprintf(prefix, sizeof(prefix), "[pid:%u,providerId:0x%x ",
+             (unsigned)uia_current_pid(), (unsigned)(uint32_t)(uintptr_t)hwnd);
+    std::u16string out;
+    for (const char *p = prefix; *p; ++p) out.push_back((char16_t)(unsigned char)*p);
+    if (hwnd) {
+        out += u"Main:";
+        out += desc;
+        out += u" (unmanaged:titania);Nonclient:Nonclient (unmanaged:titania);Hwnd(parent link):Hwnd (unmanaged:titania)]";
+    } else {
+        out += u"Main(parent link):";
+        out += desc;
+        out += u" (unmanaged:titania)]";
+    }
+    return tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(out.data()), (UINT)out.size());
+}
+
 SAFEARRAY *sa_create(VARTYPE vt, UINT dims, const SAFEARRAYBOUND *bounds)
 {
     typedef SAFEARRAY *(WINAPI *fn_t)(VARTYPE, UINT, const SAFEARRAYBOUND *);
@@ -1243,7 +1279,7 @@ public:
             break;
         case PROP_ProviderDescription:
             v.vt = VT_BSTR;
-            v.bstrVal = bstr_lit(u"[pid:Win32,providerId:HWND]");
+            v.bstrVal = format_provider_description(hwnd_, wlit(u"Hwnd"));
             break;
         default:
             break;
@@ -3515,6 +3551,14 @@ static WINAPI HRESULT tt_UiaNodeFromProvider(IRawElementProviderSimple_ *elprov,
     if (!huianode || !tt_mem_writable(huianode, sizeof *huianode)) return E_INVALIDARG;
     *huianode = nullptr;
     if (!elprov || !tt_mem_readable(elprov, sizeof(void *))) return E_INVALIDARG;
+    void *vtbl = nullptr;
+    memcpy(&vtbl, elprov, sizeof(void *));
+    if (!vtbl || !tt_mem_readable(vtbl, 7 * sizeof(void *))) return E_INVALIDARG;
+
+    /* Real Windows requires a successful get_ProviderOptions before creating a node (uiautomation.c:6508) */
+    int opts = 0;
+    HRESULT ohr = elprov->get_ProviderOptions(&opts);
+    if (ohr < 0) return ohr;
 
     HWND h = nullptr;
     VARIANT hv = {};
@@ -3534,7 +3578,8 @@ static WINAPI HRESULT tt_UiaNodeFromProvider(IRawElementProviderSimple_ *elprov,
         }
     }
 
-    UiaNode *node = new UiaNode(elprov, h);
+    UiaNode *node = new (std::nothrow) UiaNode(elprov, h);
+    if (!node) return E_OUTOFMEMORY;
     *huianode = static_cast<void *>(node);
     return S_OK;
 }
@@ -3638,6 +3683,13 @@ static WINAPI HRESULT tt_UiaGetPropertyValue(void *huianode, int prop_id, VARIAN
 
     VARIANT res = {};
     HRESULT hr = get_provider_property(prov, hwnd, prop_id, &res);
+    if (hr == S_OK && prop_id == PROP_ProviderDescription) {
+        BSTR formatted = format_provider_description(hwnd, res.vt == VT_BSTR ? res.bstrVal : nullptr);
+        tt_VariantClear(&res);
+        if (!formatted) { if (prov) prov->Release(); return E_OUTOFMEMORY; }
+        res.vt = VT_BSTR;
+        res.bstrVal = formatted;
+    }
     if (hr == S_OK && res.vt == VT_EMPTY && prop_id == PROP_RuntimeId) {
         int ids[3] = { UiaAppendRuntimeId_, (int)getpid(), (int)(uid & 0x7FFFFFFFu) };
         SAFEARRAY *sa = make_int_safearray(ids, 3);
