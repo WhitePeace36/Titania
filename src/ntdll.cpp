@@ -3965,9 +3965,16 @@ static WINAPI NTSTATUS_ tt_RtlOpenCurrentUser(DWORD access, HANDLE *out)
 struct ANSI_STRING_ { USHORT Length, MaximumLength; TT_PAD64(pad) char *Buffer; };
 static WINAPI void tt_RtlFreeUnicodeString(UNICODE_STRING *s) { if (s && s->Buffer) { tt_heap_free(s->Buffer); s->Buffer = NULL; s->Length = s->MaximumLength = 0; } }
 static WINAPI void tt_RtlFreeAnsiString(ANSI_STRING_ *s) { if (s && s->Buffer) { tt_heap_free(s->Buffer); s->Buffer = NULL; s->Length = s->MaximumLength = 0; } }
-static WINAPI void tt_RtlInitAnsiString(ANSI_STRING_ *s, const char *src) { size_t n = src ? strlen(src) : 0; s->Length = (USHORT)n; s->MaximumLength = (USHORT)(src ? n + 1 : 0); s->Buffer = (char *)src; }
+static WINAPI void tt_RtlInitAnsiString(ANSI_STRING_ *s, const char *src)
+{
+    if (!s) return;
+    size_t n = src ? strlen(src) : 0;
+    s->Length = (USHORT)n; s->MaximumLength = (USHORT)(src ? n + 1 : 0); s->Buffer = (char *)src;
+}
 static WINAPI BOOLEAN tt_RtlCreateUnicodeString(UNICODE_STRING *s, const WCHAR *src)
 {
+    if (!s) return FALSE;
+    if (!src) { s->Length = 0; s->MaximumLength = 0; s->Buffer = NULL; return TRUE; }
     size_t n = tt_wcslen(src);
     WCHAR *b = (WCHAR *)tt_heap_alloc((n + 1) * 2, false);
     if (!b) return FALSE;
@@ -4077,7 +4084,9 @@ static WINAPI NTSTATUS_ tt_RtlUnicodeStringToAnsiString(ANSI_STRING_ *dst, const
  * tt_upcase16_hot: no SysV call in this function */
 static WINAPI LONG tt_RtlCompareUnicodeString(const UNICODE_STRING *a, const UNICODE_STRING *b, BOOLEAN ci)
 {
+    if (!a || !b) return a == b ? 0 : (a ? 1 : -1);
     size_t la = a->Length / 2, lb = b->Length / 2;
+    if ((la && !a->Buffer) || (lb && !b->Buffer)) return la == lb ? 0 : (la < lb ? -1 : 1);
     for (size_t i = 0; i < la && i < lb; i++) {
         WCHAR x = a->Buffer[i], y = b->Buffer[i];
         if (ci && x != y) { x = tt_upcase16_hot(x); y = tt_upcase16_hot(y); }
@@ -4085,28 +4094,40 @@ static WINAPI LONG tt_RtlCompareUnicodeString(const UNICODE_STRING *a, const UNI
     }
     return (LONG)la - (LONG)lb;
 }
-static WINAPI BOOLEAN tt_RtlEqualUnicodeString(const UNICODE_STRING *a, const UNICODE_STRING *b, BOOLEAN ci) { return a->Length == b->Length && !tt_RtlCompareUnicodeString(a, b, ci); }
+static WINAPI BOOLEAN tt_RtlEqualUnicodeString(const UNICODE_STRING *a, const UNICODE_STRING *b, BOOLEAN ci)
+{
+    if (!a || !b) return a == b ? TRUE : FALSE;
+    return a->Length == b->Length && !tt_RtlCompareUnicodeString(a, b, ci);
+}
 static WINAPI void tt_RtlCopyUnicodeString(UNICODE_STRING *dst, const UNICODE_STRING *src)
 {
+    if (!dst) return;
     if (!src) { dst->Length = 0; return; }
     USHORT n = src->Length < dst->MaximumLength ? src->Length : dst->MaximumLength;
-    memcpy(dst->Buffer, src->Buffer, n); dst->Length = n;
-    if (n < dst->MaximumLength) dst->Buffer[n / 2] = 0;
+    if (n && (!dst->Buffer || !src->Buffer)) { dst->Length = 0; return; }
+    if (n) memcpy(dst->Buffer, src->Buffer, n);
+    dst->Length = n;
+    if (dst->Buffer && n < dst->MaximumLength) dst->Buffer[n / 2] = 0;
 }
 static WINAPI NTSTATUS_ tt_RtlAppendUnicodeToString(UNICODE_STRING *dst, const WCHAR *src)
 {
+    if (!dst) return ST_INVALID_PARAMETER;
     if (!src) return ST_SUCCESS;   /* nothing to append: the destination (its Buffer may be NULL) stays untouched */
     size_t n = tt_wcslen(src) * 2;
     if (dst->Length + n > dst->MaximumLength) return ST_BUFFER_TOO_SMALL;
-    memcpy((uint8_t *)dst->Buffer + dst->Length, src, n); dst->Length = (USHORT)(dst->Length + n);
+    if (n && !dst->Buffer) return ST_BUFFER_TOO_SMALL;
+    if (n) memcpy((uint8_t *)dst->Buffer + dst->Length, src, n);
+    dst->Length = (USHORT)(dst->Length + n);
     /* terminated when a whole WCHAR fits (never a byte past an odd MaximumLength) */
-    if (dst->Length + 2u <= dst->MaximumLength) dst->Buffer[dst->Length / 2] = 0;
+    if (dst->Buffer && dst->Length + 2u <= dst->MaximumLength) dst->Buffer[dst->Length / 2] = 0;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS_ tt_RtlAppendUnicodeStringToString(UNICODE_STRING *dst, const UNICODE_STRING *src)
 {
-    if (!src->Length) return ST_SUCCESS;   /* nothing to append: the destination (its Buffer may be NULL) stays untouched */
+    if (!dst) return ST_INVALID_PARAMETER;
+    if (!src || !src->Length) return ST_SUCCESS;   /* nothing to append: the destination (its Buffer may be NULL) stays untouched */
     if (dst->Length + src->Length > dst->MaximumLength) return ST_BUFFER_TOO_SMALL;
+    if (!dst->Buffer || !src->Buffer) return ST_BUFFER_TOO_SMALL;
     memcpy((uint8_t *)dst->Buffer + dst->Length, src->Buffer, src->Length); dst->Length = (USHORT)(dst->Length + src->Length);
     if (dst->Length + 2u <= dst->MaximumLength) dst->Buffer[dst->Length / 2] = 0;
     return ST_SUCCESS;

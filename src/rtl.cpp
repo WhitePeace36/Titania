@@ -912,9 +912,9 @@ static WINAPI void *tt_RtlImageRvaToVa(const void *nt, HMODULE base, ULONG rva, 
 
 /* ================================================================== bitmaps */
 
-static WINAPI void tt_RtlInitializeBitMap(RTL_BITMAP *b, ULONG *buf, ULONG size) { b->SizeOfBitMap = size; b->Buffer = buf; }
-static WINAPI void tt_RtlSetAllBits(RTL_BITMAP *b) { memset(b->Buffer, 0xFF, (size_t)((((uint64_t)b->SizeOfBitMap + 31u) / 32u) * 4u)); }
-static WINAPI void tt_RtlClearAllBits(RTL_BITMAP *b) { memset(b->Buffer, 0, (size_t)((((uint64_t)b->SizeOfBitMap + 31u) / 32u) * 4u)); }
+static WINAPI void tt_RtlInitializeBitMap(RTL_BITMAP *b, ULONG *buf, ULONG size) { if (!b) return; b->SizeOfBitMap = size; b->Buffer = buf; }
+static WINAPI void tt_RtlSetAllBits(RTL_BITMAP *b) { if (!b || !b->Buffer) return; memset(b->Buffer, 0xFF, (size_t)((((uint64_t)b->SizeOfBitMap + 31u) / 32u) * 4u)); }
+static WINAPI void tt_RtlClearAllBits(RTL_BITMAP *b) { if (!b || !b->Buffer) return; memset(b->Buffer, 0, (size_t)((((uint64_t)b->SizeOfBitMap + 31u) / 32u) * 4u)); }
 static bool in_range(const RTL_BITMAP *b, ULONG start, ULONG count) { return count && start < b->SizeOfBitMap && count <= b->SizeOfBitMap - start; }
 static WINAPI void tt_RtlSetBits(RTL_BITMAP *b, ULONG start, ULONG count) { if (in_range(b, start, count)) set_range(b, start, count, true); }
 static WINAPI void tt_RtlClearBits(RTL_BITMAP *b, ULONG start, ULONG count) { if (in_range(b, start, count)) set_range(b, start, count, false); }
@@ -935,17 +935,18 @@ static WINAPI ULONG tt_RtlFindClearBitsAndSet(RTL_BITMAP *b, ULONG count, ULONG 
     return r;
 }
 static WINAPI ULONG tt_RtlNumberOfSetBits(const RTL_BITMAP *b) { return count_set(b); }
-static WINAPI ULONG tt_RtlNumberOfClearBits(const RTL_BITMAP *b) { return b->SizeOfBitMap - count_set(b); }
+static WINAPI ULONG tt_RtlNumberOfClearBits(const RTL_BITMAP *b) { return b ? b->SizeOfBitMap - count_set(b) : 0; }
 static WINAPI signed char tt_RtlFindLeastSignificantBit(ULONGLONG v) { return v ? (signed char)__builtin_ctzll(v) : (signed char)-1; }
 static WINAPI signed char tt_RtlFindMostSignificantBit(ULONGLONG v) { return v ? (signed char)(63 - __builtin_clzll(v)) : (signed char)-1; }
 
 /* ================================================================== random numbers */
 
 /* Windows' exact generator: seed = (seed * 0x7fffffed + 0x7fffffc3) mod 0x7fffffff */
-static WINAPI ULONG tt_RtlUniform(ULONG *seed) { return *seed = (ULONG)(((ULONGLONG)*seed * 0x7fffffed + 0x7fffffc3) % 0x7fffffff); }
+static WINAPI ULONG tt_RtlUniform(ULONG *seed) { if (!seed) return 0; return *seed = (ULONG)(((ULONGLONG)*seed * 0x7fffffed + 0x7fffffc3) % 0x7fffffff); }
 /* RtlUniform behind a 128-entry shuffle table (per thread, so concurrent callers cannot corrupt it) */
 static WINAPI ULONG tt_RtlRandomEx(ULONG *seed)
 {
+    if (!seed) return 0;
     static __thread ULONG table[128];
     static __thread bool ready;
     if (!ready) { ULONG s = 0x2545F491; for (auto &v : table) v = tt_RtlUniform(&s); ready = true; }

@@ -596,6 +596,7 @@ static WINAPI unsigned char *tt_NdrRangeUnmarshall(MIDL_STUB_MESSAGE_ *m, unsign
 
 static WINAPI unsigned char *tt_NdrXmitOrRepAsMarshall(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f)
 {
+    if (!m || !f) { raise_rpc(RPC_S_INVALID_ARG); return nullptr; }
     const uint8_t *xf = nullptr;
     const XMIT_ROUTINE_QUINTUPLE_ *q = xmit_entry(m, f, &xf);
     if (!q || !q->pfnTranslateToXmit) { raise_rpc(RPC_S_INTERNAL_ERROR); return nullptr; }
@@ -610,6 +611,7 @@ static WINAPI unsigned char *tt_NdrXmitOrRepAsMarshall(MIDL_STUB_MESSAGE_ *m, un
 }
 static WINAPI unsigned char *tt_NdrXmitOrRepAsUnmarshall(MIDL_STUB_MESSAGE_ *m, unsigned char **pp, const uint8_t *f, unsigned char ma)
 {
+    if (!m || !pp || !f) { raise_rpc(RPC_S_INVALID_ARG); return nullptr; }
     const uint8_t *xf = nullptr;
     const XMIT_ROUTINE_QUINTUPLE_ *q = xmit_entry(m, f, &xf);
     if (!q || !q->pfnTranslateFromXmit || !pp) { raise_rpc(RPC_S_INTERNAL_ERROR); return nullptr; }
@@ -642,6 +644,7 @@ static WINAPI unsigned char *tt_NdrXmitOrRepAsUnmarshall(MIDL_STUB_MESSAGE_ *m, 
 }
 static WINAPI void tt_NdrXmitOrRepAsBufferSize(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f)
 {
+    if (!m || !f) { raise_rpc(RPC_S_INVALID_ARG); return; }
     const uint8_t *xf = nullptr;
     const XMIT_ROUTINE_QUINTUPLE_ *q = xmit_entry(m, f, &xf);
     if (!q || !q->pfnTranslateToXmit) { raise_rpc(RPC_S_INTERNAL_ERROR); return; }
@@ -667,6 +670,7 @@ static WINAPI ULONG tt_NdrXmitOrRepAsMemorySize(MIDL_STUB_MESSAGE_ *m, const uin
 }
 static WINAPI void tt_NdrXmitOrRepAsFree(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f)
 {
+    if (!m || !f) return;
     const XMIT_ROUTINE_QUINTUPLE_ *q = xmit_entry(m, f, nullptr);
     if (q && q->pfnFreeInst && mem) {
         m->pPresentedType = mem;
@@ -1436,6 +1440,7 @@ static WINAPI HRESULT tt_NdrProxyErrorHandler(DWORD code)
 
 static WINAPI void tt_NdrProxyInitialize(void *This, RPC_MESSAGE_ *msg, MIDL_STUB_MESSAGE_ *sm, const MIDL_STUB_DESC_ *desc, unsigned int proc_num)
 {
+    if (!msg || !sm || !desc) { raise_rpc(RPC_S_INVALID_ARG); return; }
     tt_NdrClientInitializeNew(msg, sm, desc, proc_num);
     if (This) {
         const GUID *piid = nullptr;
@@ -1488,6 +1493,7 @@ static WINAPI void tt_NdrProxyFreeBuffer(void *This, MIDL_STUB_MESSAGE_ *sm)
 
 static WINAPI void tt_rpc_ndr_sbuf_Initialize(RPC_MESSAGE_ *msg, MIDL_STUB_MESSAGE_ *sm, const MIDL_STUB_DESC_ *desc, IRpcChannelBuffer_ *chan)
 {
+    if (!msg || !sm || !desc) { raise_rpc(RPC_S_INVALID_ARG); return; }
     tt_NdrServerInitializeNew(msg, sm, desc);
     sm->pRpcChannelBuffer = chan;
     if (chan) chan->GetDestCtx(&sm->dwDestContext, &sm->pvDestContext);

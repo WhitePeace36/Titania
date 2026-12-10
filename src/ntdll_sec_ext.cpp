@@ -852,6 +852,7 @@ oom:
 
 static WINAPI NTSTATUS tt_RtlGetControlSecurityDescriptor(const SD_ *sd, WORD *ctrl, DWORD *rev)
 {
+    if (!sd) return ST_INVALID_PARAMETER;
     NTSTATUS st = sd_check_readable(sd);
     if (st) return st;
     if (!ctrl || !rev) return ST_INVALID_PARAMETER;
@@ -874,6 +875,7 @@ static WINAPI NTSTATUS tt_RtlSetControlSecurityDescriptor(SD_ *sd, WORD mask, WO
 
 static WINAPI NTSTATUS tt_RtlGetDaclSecurityDescriptor(const SD_ *sd, BOOLEAN *present, ACL_ **dacl, BOOLEAN *defaulted)
 {
+    if (!sd) return ST_INVALID_PARAMETER;
     NTSTATUS st = sd_check_readable(sd);
     if (st) return st;
     if (!present) return ST_INVALID_PARAMETER;
@@ -890,6 +892,7 @@ static WINAPI NTSTATUS tt_RtlGetDaclSecurityDescriptor(const SD_ *sd, BOOLEAN *p
 
 static WINAPI NTSTATUS tt_RtlSetDaclSecurityDescriptor(SD_ *sd, BOOLEAN present, ACL_ *dacl, BOOLEAN defaulted)
 {
+    if (!sd) return ST_INVALID_PARAMETER;
     NTSTATUS st = sd_check_settable(sd);
     if (st) return st;
     if (present && dacl) {
@@ -905,6 +908,7 @@ static WINAPI NTSTATUS tt_RtlSetDaclSecurityDescriptor(SD_ *sd, BOOLEAN present,
 
 static WINAPI NTSTATUS tt_RtlGetSaclSecurityDescriptor(const SD_ *sd, BOOLEAN *present, ACL_ **sacl, BOOLEAN *defaulted)
 {
+    if (!sd) return ST_INVALID_PARAMETER;
     NTSTATUS st = sd_check_readable(sd);
     if (st) return st;
     if (!present) return ST_INVALID_PARAMETER;
@@ -921,6 +925,7 @@ static WINAPI NTSTATUS tt_RtlGetSaclSecurityDescriptor(const SD_ *sd, BOOLEAN *p
 
 static WINAPI NTSTATUS tt_RtlSetSaclSecurityDescriptor(SD_ *sd, BOOLEAN present, ACL_ *sacl, BOOLEAN defaulted)
 {
+    if (!sd) return ST_INVALID_PARAMETER;
     NTSTATUS st = sd_check_settable(sd);
     if (st) return st;
     if (present && sacl) {
@@ -936,6 +941,7 @@ static WINAPI NTSTATUS tt_RtlSetSaclSecurityDescriptor(SD_ *sd, BOOLEAN present,
 
 static WINAPI NTSTATUS tt_RtlGetOwnerSecurityDescriptor(const SD_ *sd, void **owner, BOOLEAN *defaulted)
 {
+    if (!sd) return ST_INVALID_PARAMETER;
     NTSTATUS st = sd_check_readable(sd);
     if (st) return st;
     if (!owner || !defaulted) return ST_INVALID_PARAMETER;
@@ -948,6 +954,7 @@ static WINAPI NTSTATUS tt_RtlGetOwnerSecurityDescriptor(const SD_ *sd, void **ow
 
 static WINAPI NTSTATUS tt_RtlSetOwnerSecurityDescriptor(SD_ *sd, void *owner, BOOLEAN defaulted)
 {
+    if (!sd) return ST_INVALID_PARAMETER;
     NTSTATUS st = sd_check_settable(sd);
     if (st) return st;
     if (owner) {
@@ -961,6 +968,7 @@ static WINAPI NTSTATUS tt_RtlSetOwnerSecurityDescriptor(SD_ *sd, void *owner, BO
 
 static WINAPI NTSTATUS tt_RtlGetGroupSecurityDescriptor(const SD_ *sd, void **group, BOOLEAN *defaulted)
 {
+    if (!sd) return ST_INVALID_PARAMETER;
     NTSTATUS st = sd_check_readable(sd);
     if (st) return st;
     if (!group || !defaulted) return ST_INVALID_PARAMETER;
@@ -973,6 +981,7 @@ static WINAPI NTSTATUS tt_RtlGetGroupSecurityDescriptor(const SD_ *sd, void **gr
 
 static WINAPI NTSTATUS tt_RtlSetGroupSecurityDescriptor(SD_ *sd, void *group, BOOLEAN defaulted)
 {
+    if (!sd) return ST_INVALID_PARAMETER;
     NTSTATUS st = sd_check_settable(sd);
     if (st) return st;
     if (group) {

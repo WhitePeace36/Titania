@@ -3857,37 +3857,72 @@ public:
 
 /* ------------------------------------------------------------------ IWbemHiPerfEnum + IWbemRefresher / IWbemConfigureRefresher */
 
+template <class T> struct WmiBox {
+    T *p;
+    LONG refs;
+    static WmiBox *make(T *obj)
+    {
+        if (!obj) return nullptr;
+        WmiBox *b = new (std::nothrow) WmiBox{ obj, 1 };
+        if (b) obj->AddRef();
+        return b;
+    }
+    void retain() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void release()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (p) p->Release();
+            delete this;
+        }
+    }
+};
+
 class HiPerfEnum final : public tt::Com<HiPerfEnum, IWbemHiPerfEnum> {
-    struct item { LONG id; IWbemObjectAccess *obj; };
+    struct item { LONG id; WmiBox<IWbemObjectAccess> *obj; };
     pthread_mutex_t lock_;
     std::vector<item> items_;
 public:
     HiPerfEnum() { init_recursive_mutex(&lock_); }
     ~HiPerfEnum()
     {
-        for (auto &it : items_) it.obj->Release();
+        for (auto &it : items_) it.obj->release();
         pthread_mutex_destroy(&lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWbemHiPerfEnum }); }
     HRESULT WINAPI AddObjects(LONG flags, ULONG count, LONG *ids, IWbemObjectAccess **objs) override
     {
         if (flags != 0 || (count && (!ids || !objs))) return WBEM_E_INVALID_PARAMETER;
+        for (ULONG i = 0; i < count; i++) {
+            if (!objs[i]) return WBEM_E_INVALID_PARAMETER;
+        }
+        std::vector<WmiBox<IWbemObjectAccess> *> boxes;
+        boxes.reserve(count);
+        for (ULONG i = 0; i < count; i++) {
+            WmiBox<IWbemObjectAccess> *b = WmiBox<IWbemObjectAccess>::make(objs[i]);
+            if (!b) {
+                for (auto *x : boxes) x->release();
+                return E_OUTOFMEMORY;
+            }
+            boxes.push_back(b);
+        }
+        HRESULT hr = S_OK;
+        ULONG added = 0;
         pthread_mutex_lock(&lock_);
         for (ULONG i = 0; i < count; i++) {
-            if (!objs[i]) { pthread_mutex_unlock(&lock_); return WBEM_E_INVALID_PARAMETER; }
             bool dup = false;
             for (const auto &it : items_) if (it.id == ids[i]) { dup = true; break; }
-            if (dup) { pthread_mutex_unlock(&lock_); return WBEM_E_FAILED; }
-            objs[i]->AddRef();
-            items_.push_back({ ids[i], objs[i] });
+            if (dup) { hr = WBEM_E_FAILED; break; }
+            items_.push_back({ ids[i], boxes[i] });
+            added++;
         }
         pthread_mutex_unlock(&lock_);
-        return S_OK;
+        for (ULONG i = added; i < count; i++) boxes[i]->release();
+        return hr;
     }
     HRESULT WINAPI RemoveObjects(LONG flags, ULONG count, LONG *ids) override
     {
         if (flags != 0 || (count && !ids)) return WBEM_E_INVALID_PARAMETER;
-        std::vector<IWbemObjectAccess *> doomed;
+        std::vector<WmiBox<IWbemObjectAccess> *> doomed;
         pthread_mutex_lock(&lock_);
         for (ULONG i = 0; i < count; i++) {
             for (auto it = items_.begin(); it != items_.end(); ++it) {
@@ -3895,18 +3930,26 @@ public:
             }
         }
         pthread_mutex_unlock(&lock_);
-        for (IWbemObjectAccess *p : doomed) p->Release();
+        for (auto *b : doomed) b->release();
         return S_OK;
     }
     HRESULT WINAPI GetObjects(LONG flags, ULONG count, IWbemObjectAccess **objs, ULONG *returned) override
     {
         if (flags != 0 || !returned || (count && !objs)) return WBEM_E_INVALID_PARAMETER;
+        std::vector<WmiBox<IWbemObjectAccess> *> snap;
+        ULONG n = 0;
         pthread_mutex_lock(&lock_);
-        ULONG n = (ULONG)items_.size();
+        n = (ULONG)items_.size();
         *returned = n;
         if (count < n) { pthread_mutex_unlock(&lock_); return WBEM_E_BUFFER_TOO_SMALL; }
-        for (ULONG i = 0; i < n; i++) { items_[i].obj->AddRef(); objs[i] = items_[i].obj; }
+        snap.reserve(n);
+        for (ULONG i = 0; i < n; i++) { items_[i].obj->retain(); snap.push_back(items_[i].obj); }
         pthread_mutex_unlock(&lock_);
+        for (ULONG i = 0; i < n; i++) {
+            snap[i]->p->AddRef();
+            objs[i] = snap[i]->p;
+            snap[i]->release();
+        }
         return S_OK;
     }
     HRESULT WINAPI RemoveAll(LONG flags) override
@@ -3916,15 +3959,15 @@ public:
         pthread_mutex_lock(&lock_);
         doomed.swap(items_);
         pthread_mutex_unlock(&lock_);
-        for (auto &it : doomed) it.obj->Release();
+        for (auto &it : doomed) it.obj->release();
         return S_OK;
     }
 };
 
 class Refresher final : public tt::Com<Refresher, IWbemRefresher> {
-    struct obj_entry { LONG id; IWbemServices *ns; std::u16string path; IWbemClassObject *obj; };
-    struct enum_entry { LONG id; IWbemServices *ns; std::u16string cls; HiPerfEnum *en; };
-    struct child_entry { LONG id; IWbemRefresher *child; };
+    struct obj_entry { LONG id; WmiBox<IWbemServices> *ns; std::u16string path; WmiBox<IWbemClassObject> *obj; };
+    struct enum_entry { LONG id; WmiBox<IWbemServices> *ns; std::u16string cls; WmiBox<HiPerfEnum> *en; };
+    struct child_entry { LONG id; WmiBox<IWbemRefresher> *child; };
 
     /* Tear-off member for IWbemConfigureRefresher (no multiple inheritance across the COM ABI) */
     class ConfigureTearOff final : public IWbemConfigureRefresher {
@@ -3983,9 +4026,9 @@ public:
     Refresher() { init_recursive_mutex(&lock_); }
     ~Refresher()
     {
-        for (auto &e : objs_) { e.ns->Release(); e.obj->Release(); }
-        for (auto &e : enums_) { e.ns->Release(); e.en->Release(); }
-        for (auto &e : children_) { e.child->Release(); }
+        for (auto &e : objs_) { e.ns->release(); e.obj->release(); }
+        for (auto &e : enums_) { e.ns->release(); e.en->release(); }
+        for (auto &e : children_) { e.child->release(); }
         pthread_mutex_destroy(&lock_);
     }
 
@@ -4013,11 +4056,17 @@ public:
         HRESULT hr = ns->GetObject(bp, 0, ctx, &co, nullptr);
         tt_SysFreeString(bp);
         if (FAILED(hr) || !co) return FAILED(hr) ? hr : WBEM_E_NOT_FOUND;
+        auto *ns_box = WmiBox<IWbemServices>::make(ns);
+        auto *co_box = WmiBox<IWbemClassObject>::make(co);
+        if (!ns_box || !co_box) {
+            if (ns_box) ns_box->release();
+            if (co_box) co_box->release();
+            co->Release();
+            return E_OUTOFMEMORY;
+        }
         pthread_mutex_lock(&lock_);
         LONG new_id = next_id_++;
-        ns->AddRef();
-        co->AddRef();   /* refresher keeps one ref, caller receives the original ref */
-        objs_.push_back({ new_id, ns, std::u16string((const char16_t *)path), co });
+        objs_.push_back({ new_id, ns_box, std::u16string((const char16_t *)path), co_box });
         pthread_mutex_unlock(&lock_);
         *out = co;
         if (id) *id = new_id;
@@ -4040,10 +4089,17 @@ public:
         IWbemClassObject *clone = nullptr;
         hr = tmpl->Clone(&clone);
         if (FAILED(hr) || !clone) return FAILED(hr) ? hr : WBEM_E_FAILED;
+        auto *ns_box = WmiBox<IWbemServices>::make(ns);
+        auto *cl_box = WmiBox<IWbemClassObject>::make(clone);
+        if (!ns_box || !cl_box) {
+            if (ns_box) ns_box->release();
+            if (cl_box) cl_box->release();
+            clone->Release();
+            return E_OUTOFMEMORY;
+        }
         pthread_mutex_lock(&lock_);
         LONG new_id = next_id_++;
-        ns->AddRef(); clone->AddRef();
-        objs_.push_back({ new_id, ns, u"", clone });
+        objs_.push_back({ new_id, ns_box, u"", cl_box });
         pthread_mutex_unlock(&lock_);
         *out = clone;
         if (id) *id = new_id;
@@ -4054,10 +4110,11 @@ public:
     {
         (void)flags;
         if (!child || child == static_cast<IWbemRefresher *>(this)) return WBEM_E_INVALID_PARAMETER;
+        auto *ch_box = WmiBox<IWbemRefresher>::make(child);
+        if (!ch_box) return E_OUTOFMEMORY;
         pthread_mutex_lock(&lock_);
         LONG new_id = next_id_++;
-        child->AddRef();
-        children_.push_back({ new_id, child });
+        children_.push_back({ new_id, ch_box });
         pthread_mutex_unlock(&lock_);
         if (id) *id = new_id;
         return S_OK;
@@ -4068,14 +4125,22 @@ public:
         (void)flags; (void)ctx;
         if (!ns || !cls || !*cls || !out) return WBEM_E_INVALID_PARAMETER;
         *out = nullptr;
-        HiPerfEnum *he = new HiPerfEnum();
+        HiPerfEnum *he = new (std::nothrow) HiPerfEnum();
+        if (!he) return E_OUTOFMEMORY;
         std::u16string scls((const char16_t *)cls);
         HRESULT hr = populate_hiperf(ns, scls, he);
         if (FAILED(hr)) { he->Release(); return hr; }
+        auto *ns_box = WmiBox<IWbemServices>::make(ns);
+        auto *en_box = WmiBox<HiPerfEnum>::make(he);
+        if (!ns_box || !en_box) {
+            if (ns_box) ns_box->release();
+            if (en_box) en_box->release();
+            he->Release();
+            return E_OUTOFMEMORY;
+        }
         pthread_mutex_lock(&lock_);
         LONG new_id = next_id_++;
-        ns->AddRef(); he->AddRef();
-        enums_.push_back({ new_id, ns, std::move(scls), he });
+        enums_.push_back({ new_id, ns_box, std::move(scls), en_box });
         pthread_mutex_unlock(&lock_);
         *out = he;
         if (id) *id = new_id;
@@ -4085,10 +4150,10 @@ public:
     HRESULT remove_item(LONG id, LONG flags)
     {
         (void)flags;
-        IWbemServices *rel_ns = nullptr;
-        IWbemClassObject *rel_obj = nullptr;
-        HiPerfEnum *rel_en = nullptr;
-        IWbemRefresher *rel_child = nullptr;
+        WmiBox<IWbemServices> *rel_ns = nullptr;
+        WmiBox<IWbemClassObject> *rel_obj = nullptr;
+        WmiBox<HiPerfEnum> *rel_en = nullptr;
+        WmiBox<IWbemRefresher> *rel_child = nullptr;
         bool found = false;
         pthread_mutex_lock(&lock_);
         for (auto it = objs_.begin(); it != objs_.end(); ++it) {
@@ -4105,10 +4170,10 @@ public:
             }
         }
         pthread_mutex_unlock(&lock_);
-        if (rel_ns) rel_ns->Release();
-        if (rel_obj) rel_obj->Release();
-        if (rel_en) rel_en->Release();
-        if (rel_child) rel_child->Release();
+        if (rel_ns) rel_ns->release();
+        if (rel_obj) rel_obj->release();
+        if (rel_en) rel_en->release();
+        if (rel_child) rel_child->release();
         return found ? S_OK : WBEM_S_FALSE;
     }
 
@@ -4127,25 +4192,25 @@ public:
         std::vector<child_entry> snap_children;
         pthread_mutex_lock(&lock_);
         snap_objs.reserve(objs_.size());
-        for (const auto &e : objs_) { e.ns->AddRef(); e.obj->AddRef(); snap_objs.push_back(e); }
+        for (const auto &e : objs_) { e.ns->retain(); e.obj->retain(); snap_objs.push_back(e); }
         snap_enums.reserve(enums_.size());
-        for (const auto &e : enums_) { e.ns->AddRef(); e.en->AddRef(); snap_enums.push_back(e); }
+        for (const auto &e : enums_) { e.ns->retain(); e.en->retain(); snap_enums.push_back(e); }
         snap_children.reserve(children_.size());
-        for (const auto &e : children_) { e.child->AddRef(); snap_children.push_back(e); }
+        for (const auto &e : children_) { e.child->retain(); snap_children.push_back(e); }
         pthread_mutex_unlock(&lock_);
 
         for (auto &e : snap_objs) {
             if (!e.path.empty()) {
                 BSTR bp = bstr(e.path);
                 IWbemClassObject *fresh = nullptr;
-                HRESULT hr = e.ns->GetObject(bp, 0, nullptr, &fresh, nullptr);
+                HRESULT hr = e.ns->p->GetObject(bp, 0, nullptr, &fresh, nullptr);
                 tt_SysFreeString(bp);
                 if (SUCCEEDED(hr) && fresh) {
                     /* update every property on e.obj in-place so caller's existing pointer + handles stay valid */
                     if (SUCCEEDED(fresh->BeginEnumeration(0))) {
                         BSTR pn = nullptr; VARIANT v; LONG cim = 0;
                         while (fresh->Next(0, &pn, &v, &cim, nullptr) == S_OK) {
-                            if (pn) { e.obj->Put(pn, 0, &v, cim); tt_SysFreeString(pn); pn = nullptr; }
+                            if (pn) { e.obj->p->Put(pn, 0, &v, cim); tt_SysFreeString(pn); pn = nullptr; }
                             tt_VariantClear(&v);
                         }
                         fresh->EndEnumeration();
@@ -4153,17 +4218,17 @@ public:
                     fresh->Release();
                 }
             }
-            e.ns->Release();
-            e.obj->Release();
+            e.ns->release();
+            e.obj->release();
         }
         for (auto &e : snap_enums) {
-            populate_hiperf(e.ns, e.cls, e.en);
-            e.ns->Release();
-            e.en->Release();
+            populate_hiperf(e.ns->p, e.cls, e.en->p);
+            e.ns->release();
+            e.en->release();
         }
         for (auto &e : snap_children) {
-            e.child->Refresh(flags);
-            e.child->Release();
+            e.child->p->Refresh(flags);
+            e.child->release();
         }
         return S_OK;
     }

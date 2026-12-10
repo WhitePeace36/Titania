@@ -76,6 +76,7 @@ static WINAPI int tt_GetWindowTextLengthA(HWND h) { tt_window *w = tt_window_get
 void tt_user32::OffsetRect_(RECT *r, int dx, int dy) { r->left += dx; r->right += dx; r->top += dy; r->bottom += dy; }
 static WINAPI BOOL tt_GetWindowRect(HWND h, RECT *r)
 {
+    if (!r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (h == tt_GetDesktopWindow() || !h) { *r = monitor_rect(0); return TRUE; }
     tt_window *w = tt_window_get(h); tt_xwin_info xi;
     if (!w) { if (foreign(h, &xi)) { *r = xi.window; return TRUE; } tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
@@ -86,6 +87,7 @@ static WINAPI BOOL tt_GetWindowRect(HWND h, RECT *r)
 }
 static WINAPI BOOL tt_GetClientRect(HWND h, RECT *r)
 {
+    if (!r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (h == tt_GetDesktopWindow() || !h) { RECT m = monitor_rect(0); *r = (RECT){ 0, 0, m.right - m.left, m.bottom - m.top }; return TRUE; }
     tt_window *w = tt_window_get(h); tt_xwin_info xi;
     if (!w) {
@@ -113,6 +115,7 @@ void tt_user32::client_origin(tt_window *w, LONG *x, LONG *y)
 }
 static WINAPI BOOL tt_ClientToScreen(HWND h, POINT *p)
 {
+    if (!p) return FALSE;
     tt_window *w = tt_window_get(h); tt_xwin_info xi;
     if (!w) { if (!foreign(h, &xi)) return FALSE; p->x += xi.client.left; p->y += xi.client.top; return TRUE; }
     LONG x, y; client_origin(w, &x, &y); p->x += x; p->y += y; return TRUE;
@@ -138,7 +141,7 @@ bool tt_xwin_local_info(HWND h, tt_xwin_info *i)
     i->id = (uint64_t)w->id; i->userdata = (uint64_t)w->userdata; i->instance = (uint64_t)(uintptr_t)w->inst;
     return true;
 }
-static WINAPI BOOL tt_ScreenToClient(HWND h, POINT *p) { tt_window *w = tt_window_get(h); if (!w) return FALSE; LONG x, y; client_origin(w, &x, &y); p->x -= x; p->y -= y; return TRUE; }
+static WINAPI BOOL tt_ScreenToClient(HWND h, POINT *p) { if (!p) return FALSE; tt_window *w = tt_window_get(h); if (!w) return FALSE; LONG x, y; client_origin(w, &x, &y); p->x -= x; p->y -= y; return TRUE; }
 static WINAPI int tt_MapWindowPoints(HWND from, HWND to, POINT *pts, UINT n)
 {
     LONG fx = 0, fy = 0, tx = 0, ty = 0; tt_window *w;
@@ -150,6 +153,7 @@ static WINAPI int tt_MapWindowPoints(HWND from, HWND to, POINT *pts, UINT n)
 
 static WINAPI BOOL tt_AdjustWindowRectEx(RECT *r, DWORD style, BOOL menu, DWORD ex)
 {
+    if (!r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     RECT ins; frame_insets(style, ex, &ins);
     if (ex & 0x200 /* WS_EX_CLIENTEDGE */) { ins.left += 2; ins.top += 2; ins.right += 2; ins.bottom += 2; }
     r->left -= ins.left; r->top -= ins.top + (menu ? 20 : 0); r->right += ins.right; r->bottom += ins.bottom;

@@ -105,6 +105,7 @@ template <class V> static void fill_version(V *v, DWORD sz, DWORD base)
 /* GetVersionEx: only the two sizes of the structure, else ERROR_INSUFFICIENT_BUFFER, as Windows */
 static WINAPI BOOL tt_GetVersionExA(OSVERSIONINFOEXA *v)
 {
+    if (!v) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD sz = v->dwOSVersionInfoSize, base = offsetof(OSVERSIONINFOEXA, wSP);
     if (sz != base && sz != sizeof *v) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     fill_version(v, sz, base);
@@ -112,6 +113,7 @@ static WINAPI BOOL tt_GetVersionExA(OSVERSIONINFOEXA *v)
 }
 static WINAPI BOOL tt_GetVersionExW(OSVERSIONINFOEXW *v)
 {
+    if (!v) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD sz = v->dwOSVersionInfoSize, base = offsetof(OSVERSIONINFOEXW, wSP);
     if (sz != base && sz != sizeof *v) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     fill_version(v, sz, base);
@@ -122,6 +124,7 @@ static WINAPI BOOL tt_GetVersionExW(OSVERSIONINFOEXW *v)
  * Windows/ReactOS), never anything past the Ex structure. The size field keeps what the caller wrote. */
 static WINAPI NTSTATUS tt_RtlGetVersion(OSVERSIONINFOEXW *v)
 {
+    if (!v) return (NTSTATUS)0xC000000D;
     DWORD sz = v->dwOSVersionInfoSize, base = offsetof(OSVERSIONINFOEXW, wSP);
     fill_version(v, sz == sizeof *v ? sz : base, base);
     v->dwOSVersionInfoSize = sz;
@@ -232,15 +235,19 @@ static WINAPI BOOL tt_GetComputerNameW(LPWSTR b, DWORD *n)
 static WINAPI BOOL tt_GetComputerNameExW(int t, LPWSTR b, DWORD *n) { return computer_name_ex(t, b, n); }
 static WINAPI BOOL tt_GetUserNameA(LPSTR b, DWORD *n)
 {
+    if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::UA u(tt_user_name());   /* the ANSI code page */
     DWORD l = (DWORD)strlen(u) + 1;
     if (*n < l) { *n = l; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     memcpy(b, u.c_str(), l); *n = l; return TRUE;
 }
 static WINAPI BOOL tt_GetUserNameW(LPWSTR b, DWORD *n)
 {
+    if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     WCHAR *w = tt_u2w(tt_user_name(), -1); DWORD l = (DWORD)tt_wcslen(w) + 1;
     if (*n < l) { *n = l; free(w); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!b) { free(w); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     memcpy(b, w, l * 2); *n = l; free(w); return TRUE;
 }
 /* ------------------------------------------------------------------ processor topology

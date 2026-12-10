@@ -185,16 +185,20 @@ public:
     explicit DXCoreAdapterImpl(const tt_display_adapter &ad) : ad_(ad) {}
     ~DXCoreAdapterImpl() { pthread_mutex_destroy(&lock_); }
     const tt_display_adapter &info() const { return ad_; }
+    void add_ref() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IDXCoreAdapter) {
+        *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+        GUID g; memcpy(&g, p, sizeof g);
+        if (g == IID_IUnknown || g == IID_IDXCoreAdapter) {
             AddRef();
             *out = static_cast<dxcore_ifaces::IDXCoreAdapter *>(this);
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -418,12 +422,15 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IDXCoreAdapterList) {
+        *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+        GUID g; memcpy(&g, p, sizeof g);
+        if (g == IID_IUnknown || g == IID_IDXCoreAdapterList) {
             AddRef();
             *out = static_cast<dxcore_ifaces::IDXCoreAdapterList *>(this);
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -448,7 +455,7 @@ public:
             tt::ScopedLock l(lock_);
             if (index >= adapters_.size()) return E_INVALIDARG;
             ad = adapters_[index];
-            ad->AddRef();
+            ad->add_ref();
         }
         HRESULT hr = ad->QueryInterface(g, ppvAdapter);
         ad->Release();
@@ -612,12 +619,15 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IDXCoreAdapterFactory) {
+        *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+        GUID g; memcpy(&g, p, sizeof g);
+        if (g == IID_IUnknown || g == IID_IDXCoreAdapterFactory) {
             AddRef();
             *out = static_cast<dxcore_ifaces::IDXCoreAdapterFactory *>(this);
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -701,7 +711,7 @@ public:
                 const tt_display_adapter &info = a->info();
                 if (info.luid_low == luid.LowPart && info.luid_high == luid.HighPart) {
                     if (!iid_ok) return E_NOINTERFACE;
-                    a->AddRef();
+                    a->add_ref();
                     *ppvAdapter = static_cast<dxcore_ifaces::IDXCoreAdapter *>(a);
                     return S_OK;
                 }

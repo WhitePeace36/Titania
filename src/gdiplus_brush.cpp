@@ -134,9 +134,9 @@ static WINAPI GpStatus tt_GdipMultiplyLineTransform(GpBrush *b, const GpMatrix *
     if (!m) return Ok;   /* Windows: a NULL matrix multiplies by nothing */
     return xform_op(b->xform, *m, order);
 }
-static WINAPI GpStatus tt_GdipTranslateLineTransform(GpBrush *b, REAL x, REAL y, INT order) { return is_line(b) ? xform_op(b->xform, translation(x, y), order) : InvalidParameter; }
-static WINAPI GpStatus tt_GdipScaleLineTransform(GpBrush *b, REAL x, REAL y, INT order) { return is_line(b) ? xform_op(b->xform, scaling(x, y), order) : InvalidParameter; }
-static WINAPI GpStatus tt_GdipRotateLineTransform(GpBrush *b, REAL a, INT order) { return is_line(b) ? xform_op(b->xform, rotation(a), order) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipTranslateLineTransform(GpBrush *b, REAL x, REAL y, INT order) { return b && is_line(b) ? xform_op(b->xform, translation(x, y), order) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipScaleLineTransform(GpBrush *b, REAL x, REAL y, INT order) { return b && is_line(b) ? xform_op(b->xform, scaling(x, y), order) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipRotateLineTransform(GpBrush *b, REAL a, INT order) { return b && is_line(b) ? xform_op(b->xform, rotation(a), order) : InvalidParameter; }
 
 /* ================================================================== path gradients */
 static GpStatus new_path_gradient(const GpPath &p, ARGB center, INT wrap, GpBrush **out)
@@ -253,9 +253,9 @@ static WINAPI GpStatus tt_GdipMultiplyPathGradientTransform(GpBrush *b, const Gp
     if (!m) return Ok;
     return xform_op(b->xform, *m, order);
 }
-static WINAPI GpStatus tt_GdipTranslatePathGradientTransform(GpBrush *b, REAL x, REAL y, INT order) { return is_path(b) ? xform_op(b->xform, translation(x, y), order) : InvalidParameter; }
-static WINAPI GpStatus tt_GdipScalePathGradientTransform(GpBrush *b, REAL x, REAL y, INT order) { return is_path(b) ? xform_op(b->xform, scaling(x, y), order) : InvalidParameter; }
-static WINAPI GpStatus tt_GdipRotatePathGradientTransform(GpBrush *b, REAL a, INT order) { return is_path(b) ? xform_op(b->xform, rotation(a), order) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipTranslatePathGradientTransform(GpBrush *b, REAL x, REAL y, INT order) { return b && is_path(b) ? xform_op(b->xform, translation(x, y), order) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipScalePathGradientTransform(GpBrush *b, REAL x, REAL y, INT order) { return b && is_path(b) ? xform_op(b->xform, scaling(x, y), order) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipRotatePathGradientTransform(GpBrush *b, REAL a, INT order) { return b && is_path(b) ? xform_op(b->xform, rotation(a), order) : InvalidParameter; }
 
 /* ================================================================== pens */
 static WINAPI GpStatus tt_GdipSetPenUnit(GpPen *p, INT u)

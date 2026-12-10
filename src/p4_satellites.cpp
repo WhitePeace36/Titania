@@ -2515,7 +2515,14 @@ struct WiaDevMgrImpl final : IWiaDevMgr_sat {
     HRESULT WINAPI SelectDeviceDlgID(HWND, LONG, LONG, BSTR *id) override { if (id) *id = nullptr; return S_FALSE; }
     HRESULT WINAPI GetImageDlg(HWND, LONG, LONG, LONG, void *, BSTR, GUID *) override { return S_FALSE; }
     HRESULT WINAPI RegisterEventCallbackProgram(LONG, BSTR, const GUID *, BSTR, BSTR, BSTR, BSTR) override { return S_OK; }
-    HRESULT WINAPI RegisterEventCallbackInterface(LONG, BSTR, const GUID *, tt::IUnknown *, tt::IUnknown **pp) override { if (pp) *pp = nullptr; return S_OK; }
+    HRESULT WINAPI RegisterEventCallbackInterface(LONG, BSTR, const GUID *ev, tt::IUnknown *cb, tt::IUnknown **pp) override {
+        if (pp) {
+            if (!tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+            *pp = nullptr;
+        }
+        if (!ev || !cb) return E_INVALIDARG;
+        return (HRESULT)0x80210005; /* WIA_ERROR_OFFLINE */
+    }
     HRESULT WINAPI RegisterEventCallbackCLSID(LONG, BSTR, const GUID *, const GUID *, BSTR, BSTR, BSTR) override { return S_OK; }
     HRESULT WINAPI AddDeviceDlg(HWND, LONG) override { return S_FALSE; }
 };
@@ -2651,7 +2658,7 @@ struct PStoreImpl final : IPStore_sat {
     }
     HRESULT WINAPI ReadAccessRuleset(DWORD, const GUID *, const GUID *, void **pp, DWORD) override {
         if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
-        return S_OK;
+        return (HRESULT)0x800C0005; /* PST_E_ITEM_NO_EXIST */
     }
     HRESULT WINAPI WriteAccessRuleset(DWORD, const GUID *, const GUID *, void *, DWORD) override { return S_OK; }
     HRESULT WINAPI EnumTypes(DWORD, DWORD, void **pp) override {
@@ -3924,25 +3931,29 @@ static WINAPI HRESULT tt_wminet_CloneEnumWbemClassObject(IEnumWbemClassObject **
 static WINAPI HRESULT tt_wminet_Get(int vFunc, IWbemClassObject *ptr, LPCWSTR wszName, LONG lFlags, VARIANT *pVal, LONG *pvtType, LONG *plFlavor)
 {
     (void)vFunc;
-    return com_ptr_valid(ptr) ? ptr->Get(wszName, lFlags, pVal, pvtType, plFlavor) : E_INVALIDARG;
+    if (!ptr || !com_ptr_valid(ptr)) return E_INVALIDARG;
+    return ptr->Get(wszName, lFlags, pVal, pvtType, plFlavor);
 }
 
 static WINAPI HRESULT tt_wminet_Put(int vFunc, IWbemClassObject *ptr, LPCWSTR wszName, LONG lFlags, VARIANT *pVal, LONG vtType)
 {
     (void)vFunc;
-    return com_ptr_valid(ptr) ? ptr->Put(wszName, lFlags, pVal, vtType) : E_INVALIDARG;
+    if (!ptr || !com_ptr_valid(ptr)) return E_INVALIDARG;
+    return ptr->Put(wszName, lFlags, pVal, vtType);
 }
 
 static WINAPI HRESULT tt_wminet_Delete(int vFunc, IWbemClassObject *ptr, LPCWSTR wszName)
 {
     (void)vFunc;
-    return com_ptr_valid(ptr) ? ptr->Delete(wszName) : E_INVALIDARG;
+    if (!ptr || !com_ptr_valid(ptr)) return E_INVALIDARG;
+    return ptr->Delete(wszName);
 }
 
 static WINAPI HRESULT tt_wminet_GetObjectText(int vFunc, IWbemClassObject *ptr, LONG lFlags, BSTR *pstrText)
 {
     (void)vFunc;
-    return com_ptr_valid(ptr) ? ptr->GetObjectText(lFlags, pstrText) : E_INVALIDARG;
+    if (!ptr || !com_ptr_valid(ptr)) return E_INVALIDARG;
+    return ptr->GetObjectText(lFlags, pstrText);
 }
 
 static WINAPI HRESULT tt_wminet_GetCurrentApartmentType(int vFunc, IComThreadingInfo_sat *ptr, DWORD *aptType)
@@ -3960,61 +3971,71 @@ static WINAPI HRESULT tt_wminet_GetCurrentApartmentType(int vFunc, IComThreading
 static WINAPI HRESULT tt_wminet_GetNames(int vFunc, IWbemClassObject *ptr, LPCWSTR wszQual, LONG lFlags, VARIANT *pQualVal, SAFEARRAY **pNames)
 {
     (void)vFunc;
-    return com_ptr_valid(ptr) ? ptr->GetNames(wszQual, lFlags, pQualVal, pNames) : E_INVALIDARG;
+    if (!ptr || !com_ptr_valid(ptr)) return E_INVALIDARG;
+    return ptr->GetNames(wszQual, lFlags, pQualVal, pNames);
 }
 
 static WINAPI HRESULT tt_wminet_BeginEnumeration(int vFunc, IWbemClassObject *ptr, LONG lEnumFlags)
 {
     (void)vFunc;
-    return com_ptr_valid(ptr) ? ptr->BeginEnumeration(lEnumFlags) : E_INVALIDARG;
+    if (!ptr || !com_ptr_valid(ptr)) return E_INVALIDARG;
+    return ptr->BeginEnumeration(lEnumFlags);
 }
 
 static WINAPI HRESULT tt_wminet_Next(int vFunc, IWbemClassObject *ptr, LONG lFlags, BSTR *pstrName, VARIANT *pVal, LONG *pvtType, LONG *plFlavor)
 {
     (void)vFunc;
-    return com_ptr_valid(ptr) ? ptr->Next(lFlags, pstrName, pVal, pvtType, plFlavor) : E_INVALIDARG;
+    if (!ptr || !com_ptr_valid(ptr)) return E_INVALIDARG;
+    return ptr->Next(lFlags, pstrName, pVal, pvtType, plFlavor);
 }
 
 static WINAPI HRESULT tt_wminet_BeginMethodEnumeration(int vFunc, IWbemClassObject *ptr, LONG lEnumFlags)
 {
     (void)vFunc;
-    return com_ptr_valid(ptr) ? ptr->BeginMethodEnumeration(lEnumFlags) : E_INVALIDARG;
+    if (!ptr || !com_ptr_valid(ptr)) return E_INVALIDARG;
+    return ptr->BeginMethodEnumeration(lEnumFlags);
 }
 
 static WINAPI HRESULT tt_wminet_NextMethod(int vFunc, IWbemClassObject *ptr, LONG lFlags, BSTR *pstrName, IWbemClassObject **ppIn, IWbemClassObject **ppOut)
 {
     (void)vFunc;
-    return com_ptr_valid(ptr) ? ptr->NextMethod(lFlags, pstrName, ppIn, ppOut) : E_INVALIDARG;
+    if (!ptr || !com_ptr_valid(ptr)) return E_INVALIDARG;
+    return ptr->NextMethod(lFlags, pstrName, ppIn, ppOut);
 }
 
 static WINAPI HRESULT tt_wminet_EndMethodEnumeration(int vFunc, IWbemClassObject *ptr)
 {
     (void)vFunc;
-    return com_ptr_valid(ptr) ? ptr->EndMethodEnumeration() : E_INVALIDARG;
+    if (!ptr || !com_ptr_valid(ptr)) return E_INVALIDARG;
+    return ptr->EndMethodEnumeration();
 }
 
 static WINAPI HRESULT tt_wminet_GetMethod(int vFunc, IWbemClassObject *ptr, LPCWSTR wszName, LONG lFlags, IWbemClassObject **ppIn, IWbemClassObject **ppOut)
 {
     (void)vFunc;
-    return com_ptr_valid(ptr) ? ptr->GetMethod(wszName, lFlags, ppIn, ppOut) : E_INVALIDARG;
+    if (!ptr || !com_ptr_valid(ptr)) return E_INVALIDARG;
+    return ptr->GetMethod(wszName, lFlags, ppIn, ppOut);
 }
 
 static WINAPI HRESULT tt_wminet_GetMethodQualifierSet(int vFunc, IWbemClassObject *ptr, LPCWSTR wszMethod, IWbemQualifierSet **ppQual)
 {
     (void)vFunc;
-    return com_ptr_valid(ptr) ? ptr->GetMethodQualifierSet(wszMethod, ppQual) : E_INVALIDARG;
+    if (!ptr || !com_ptr_valid(ptr)) return E_INVALIDARG;
+    return ptr->GetMethodQualifierSet(wszMethod, ppQual);
 }
 
 static WINAPI HRESULT tt_wminet_GetPropertyQualifierSet(int vFunc, IWbemClassObject *ptr, LPCWSTR wszProp, IWbemQualifierSet **ppQual)
 {
     (void)vFunc;
-    return com_ptr_valid(ptr) ? ptr->GetPropertyQualifierSet(wszProp, ppQual) : E_INVALIDARG;
+    if (!ptr || !com_ptr_valid(ptr)) return E_INVALIDARG;
+    return ptr->GetPropertyQualifierSet(wszProp, ppQual);
 }
 
 static WINAPI HRESULT tt_wminet_QualifierSet_Get(int vFunc, IWbemQualifierSet *ptr, LPCWSTR wszName, LONG lFlags, VARIANT *pVal, LONG *plFlavor)
 {
     (void)vFunc;
-    return com_ptr_valid(ptr) ? ptr->Get(wszName, lFlags, pVal, plFlavor) : E_INVALIDARG;
+    if (!ptr || !com_ptr_valid(ptr)) return E_INVALIDARG;
+    return ptr->Get(wszName, lFlags, pVal, plFlavor);
 }
 
 /* ==================================================================

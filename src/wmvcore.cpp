@@ -448,6 +448,26 @@ WORD setting_size(int type) { return type == T_WORD ? 2 : 4; }
 
 /* ================================================================== stream and attribute tables */
 
+struct AllocBox {
+    IWMReaderAllocatorEx_ *p;
+    LONG refs;
+    static AllocBox *make(IWMReaderAllocatorEx_ *a)
+    {
+        if (!a) return nullptr;
+        AllocBox *b = new (std::nothrow) AllocBox{ a, 1 };
+        if (b) a->AddRef();
+        return b;
+    }
+    void retain() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void release()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (p) p->Release();
+            delete this;
+        }
+    }
+};
+
 struct WmStream {
     DWORD index = 0;                 /* the source reader's stream */
     WORD number = 0;                 /* the ASF stream number */
@@ -465,7 +485,7 @@ struct WmStream {
     bool eos = false, discont = true;
     LONGLONG next_ts = 0;
     DWORD out_num = 0;            /* its output number */
-    IWMReaderAllocatorEx_ *alloc_stream = nullptr, *alloc_output = nullptr;   /* IWMSyncReader2 */
+    AllocBox *alloc_stream = nullptr, *alloc_output = nullptr;   /* IWMSyncReader2 */
     bool cb_alloc_stream = false, cb_alloc_output = false;                   /* IWMReaderAdvanced */
     DWORD settings[NSETTINGS];
     std::string codec_name;
@@ -591,8 +611,8 @@ public:
     void close()
     {
         for (auto &s : streams) {
-            if (s.alloc_stream) s.alloc_stream->Release();
-            if (s.alloc_output) s.alloc_output->Release();
+            if (s.alloc_stream) s.alloc_stream->release();
+            if (s.alloc_output) s.alloc_output->release();
         }
         streams.clear(); outputs.clear(); attrs.clear(); markers.clear();
         if (mf) mf->Release();
@@ -1117,8 +1137,13 @@ public:
     StreamConfig(const WmStream &s) : number_(s.number), conn_(std::to_string(s.number)), bitrate_(s.bitrate) { props_.type = s.native; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_IWMMediaProps) { AddRef(); *out = static_cast<IWMMediaProps_ *>(&props_); return S_OK; }
-        return qi(iid, out, { &IID_IWMStreamConfig });
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+        GUID g; memcpy(&g, p, sizeof g);
+        if (g == IID_IWMMediaProps) { AddRef(); *out = static_cast<IWMMediaProps_ *>(&props_); return S_OK; }
+        return qi(g, out, { &IID_IWMStreamConfig });
     }
     HRESULT WINAPI GetStreamType(GUID *t) override { if (!t) return E_POINTER; *t = props_.type.mt.majortype; return S_OK; }
     HRESULT WINAPI GetStreamNumber(WORD *n) override { if (!n) return E_POINTER; *n = number_; return S_OK; }
@@ -1206,7 +1231,7 @@ public:
     HRESULT WINAPI RemoveBandwidthSharing(tt::IUnknown *) override { return E_NOTIMPL; }
     HRESULT WINAPI AddBandwidthSharing(tt::IUnknown *) override { return E_NOTIMPL; }
     HRESULT WINAPI CreateNewBandwidthSharing(tt::IUnknown **bs) override { if (bs) *bs = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetStreamPrioritization(tt::IUnknown **sp) override { if (!sp) return E_INVALIDARG; *sp = nullptr; return S_OK; }
+    HRESULT WINAPI GetStreamPrioritization(tt::IUnknown **sp) override { if (!sp) return E_INVALIDARG; *sp = nullptr; return NS_E_NO_STREAM; }
     HRESULT WINAPI SetStreamPrioritization(tt::IUnknown *) override { return E_NOTIMPL; }
     HRESULT WINAPI RemoveStreamPrioritization() override { return E_NOTIMPL; }
     HRESULT WINAPI CreateNewStreamPrioritization(tt::IUnknown **sp) override { if (sp) *sp = nullptr; return E_NOTIMPL; }
@@ -1475,17 +1500,30 @@ class SyncReader final : public tt::Com<SyncReader, IWMSyncReader2_> {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && (iid == IID_IWMProfile || iid == IID_IWMProfile2 || iid == IID_IWMProfile3)) { AddRef(); *out = static_cast<IWMProfile3_ *>(&profile_); return S_OK; }
-        if (out && (iid == IID_IWMHeaderInfo || iid == IID_IWMHeaderInfo2 || iid == IID_IWMHeaderInfo3)) { AddRef(); *out = static_cast<IWMHeaderInfo3_ *>(&header_); return S_OK; }
-        return qi(iid, out, { &IID_IWMSyncReader, &IID_IWMSyncReader2 });
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+        GUID g; memcpy(&g, p, sizeof g);
+        if (g == IID_IWMProfile || g == IID_IWMProfile2 || g == IID_IWMProfile3) { AddRef(); *out = static_cast<IWMProfile3_ *>(&profile_); return S_OK; }
+        if (g == IID_IWMHeaderInfo || g == IID_IWMHeaderInfo2 || g == IID_IWMHeaderInfo3) { AddRef(); *out = static_cast<IWMHeaderInfo3_ *>(&header_); return S_OK; }
+        return qi(g, out, { &IID_IWMSyncReader, &IID_IWMSyncReader2 });
     }
     HRESULT WINAPI Open(const WCHAR *path) override { if (!path) return E_INVALIDARG; return open(path, nullptr); }
     HRESULT WINAPI OpenStream(IStream_ *stm) override { if (!stm) return E_INVALIDARG; return open(nullptr, stm); }
     HRESULT WINAPI Close() override
     {
-        tt::ScopedLock l(core_.lock);
-        if (!core_.is_open()) return NS_E_INVALID_REQUEST;
-        core_.close();
+        std::vector<AllocBox *> old_allocs;
+        {
+            tt::ScopedLock l(core_.lock);
+            if (!core_.is_open()) return NS_E_INVALID_REQUEST;
+            for (auto &s : core_.streams) {
+                if (s.alloc_stream) { old_allocs.push_back(s.alloc_stream); s.alloc_stream = nullptr; }
+                if (s.alloc_output) { old_allocs.push_back(s.alloc_output); s.alloc_output = nullptr; }
+            }
+            core_.close();
+        }
+        for (AllocBox *b : old_allocs) b->release();
         return S_OK;
     }
     HRESULT WINAPI SetRange(QWORD start, LONGLONG duration) override
@@ -1517,24 +1555,28 @@ public:
         if (!sample || !time || !duration || !flags) return E_INVALIDARG;
         if (!stream && !output && !stream_out) return E_INVALIDARG;   /* the caller would not know what it got */
         *sample = nullptr;
-        tt::ScopedLock l(core_.lock);
-        if (!core_.is_open()) return NS_E_INVALID_REQUEST;
-        WmStream *want = nullptr;
-        if (stream) {
-            if (!(want = core_.by_number(stream))) return E_INVALIDARG;
-            if (want->selection == WMT_OFF) return NS_E_INVALID_REQUEST;
-            if (stream_out) *stream_out = stream;
-        }
         RawSample r;
-        HRESULT hr = core_.read(want, &r);
-        if (hr < 0) return hr;
-        /* the allocator runs on this thread with the (recursive) lock held: it may call the reader */
-        OutFmt f = WmCore::out_fmt(*r.s);
-        IWMReaderAllocatorEx_ *app = f.compressed ? r.s->alloc_stream : r.s->alloc_output;
-        if (app) app->AddRef();   /* it may unset itself */
+        OutFmt f = {};
+        AllocBox *app_box = nullptr;
+        {
+            tt::ScopedLock l(core_.lock);
+            if (!core_.is_open()) return NS_E_INVALID_REQUEST;
+            WmStream *want = nullptr;
+            if (stream) {
+                if (!(want = core_.by_number(stream))) return E_INVALIDARG;
+                if (want->selection == WMT_OFF) return NS_E_INVALID_REQUEST;
+                if (stream_out) *stream_out = stream;
+            }
+            HRESULT hr = core_.read(want, &r);
+            if (hr < 0) return hr;
+            f = WmCore::out_fmt(*r.s);
+            app_box = f.compressed ? r.s->alloc_stream : r.s->alloc_output;
+            if (app_box) app_box->retain();
+        }
+        IWMReaderAllocatorEx_ *app = app_box ? app_box->p : nullptr;
         Allocator a{ alloc, app };
-        hr = WmCore::make_buffer(r, f, app ? &a : nullptr, sample);
-        if (app) app->Release();
+        HRESULT hr = WmCore::make_buffer(r, f, app ? &a : nullptr, sample);
+        if (app_box) app_box->release();
         r.smp->Release();
         if (hr < 0) return hr;
         *time = (QWORD)r.ts; *duration = (QWORD)std::max<LONGLONG>(r.dur, 0); *flags = r.flags;
@@ -1583,38 +1625,78 @@ public:
     HRESULT WINAPI GetMaxStreamSampleSize(WORD n, DWORD *max) override { return ReaderCommon::max_stream(core_, n, max); }
     HRESULT WINAPI SetAllocateForOutput(DWORD o, IWMReaderAllocatorEx_ *a) override
     {
-        tt::ScopedLock l(core_.lock);
-        WmStream *s = core_.by_output(o);
-        if (!s) return E_INVALIDARG;
-        if (a) a->AddRef();
-        if (s->alloc_output) s->alloc_output->Release();
-        s->alloc_output = a;
+        AllocBox *nb = a ? AllocBox::make(a) : nullptr;
+        if (a && !nb) return E_OUTOFMEMORY;
+        AllocBox *old = nullptr;
+        bool ok = false;
+        {
+            tt::ScopedLock l(core_.lock);
+            WmStream *s = core_.by_output(o);
+            if (s) {
+                old = s->alloc_output;
+                s->alloc_output = nb;
+                ok = true;
+            }
+        }
+        if (!ok) {
+            if (nb) nb->release();
+            return E_INVALIDARG;
+        }
+        if (old) old->release();
         return S_OK;
     }
     HRESULT WINAPI GetAllocateForOutput(DWORD o, IWMReaderAllocatorEx_ **a) override
     {
-        tt::ScopedLock l(core_.lock);
-        WmStream *s = core_.by_output(o);
-        if (!s || !a) return E_INVALIDARG;
-        if ((*a = s->alloc_output)) (*a)->AddRef();
+        if (!a) return E_INVALIDARG;
+        AllocBox *b = nullptr;
+        {
+            tt::ScopedLock l(core_.lock);
+            WmStream *s = core_.by_output(o);
+            if (!s) return E_INVALIDARG;
+            b = s->alloc_output;
+            if (b) b->retain();
+        }
+        *a = b ? b->p : nullptr;
+        if (*a) (*a)->AddRef();
+        if (b) b->release();
         return S_OK;
     }
     HRESULT WINAPI SetAllocateForStream(DWORD n, IWMReaderAllocatorEx_ *a) override
     {
-        tt::ScopedLock l(core_.lock);
-        WmStream *s = n <= 0xFFFF ? core_.by_number((WORD)n) : nullptr;
-        if (!s) return E_INVALIDARG;
-        if (a) a->AddRef();
-        if (s->alloc_stream) s->alloc_stream->Release();
-        s->alloc_stream = a;
+        AllocBox *nb = a ? AllocBox::make(a) : nullptr;
+        if (a && !nb) return E_OUTOFMEMORY;
+        AllocBox *old = nullptr;
+        bool ok = false;
+        {
+            tt::ScopedLock l(core_.lock);
+            WmStream *s = n <= 0xFFFF ? core_.by_number((WORD)n) : nullptr;
+            if (s) {
+                old = s->alloc_stream;
+                s->alloc_stream = nb;
+                ok = true;
+            }
+        }
+        if (!ok) {
+            if (nb) nb->release();
+            return E_INVALIDARG;
+        }
+        if (old) old->release();
         return S_OK;
     }
     HRESULT WINAPI GetAllocateForStream(DWORD n, IWMReaderAllocatorEx_ **a) override
     {
-        tt::ScopedLock l(core_.lock);
-        WmStream *s = n <= 0xFFFF ? core_.by_number((WORD)n) : nullptr;
-        if (!s || !a) return E_INVALIDARG;
-        if ((*a = s->alloc_stream)) (*a)->AddRef();
+        if (!a) return E_INVALIDARG;
+        AllocBox *b = nullptr;
+        {
+            tt::ScopedLock l(core_.lock);
+            WmStream *s = n <= 0xFFFF ? core_.by_number((WORD)n) : nullptr;
+            if (!s) return E_INVALIDARG;
+            b = s->alloc_stream;
+            if (b) b->retain();
+        }
+        *a = b ? b->p : nullptr;
+        if (*a) (*a)->AddRef();
+        if (b) b->release();
         return S_OK;
     }
 };
@@ -2069,10 +2151,15 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && (iid == IID_IWMReaderAdvanced || iid == IID_IWMReaderAdvanced2)) { AddRef(); *out = static_cast<IWMReaderAdvanced2_ *>(&adv_); return S_OK; }
-        if (out && (iid == IID_IWMProfile || iid == IID_IWMProfile2 || iid == IID_IWMProfile3)) { AddRef(); *out = static_cast<IWMProfile3_ *>(&profile_); return S_OK; }
-        if (out && (iid == IID_IWMHeaderInfo || iid == IID_IWMHeaderInfo2 || iid == IID_IWMHeaderInfo3)) { AddRef(); *out = static_cast<IWMHeaderInfo3_ *>(&header_); return S_OK; }
-        return qi(iid, out, { &IID_IWMReader });
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+        GUID g; memcpy(&g, p, sizeof g);
+        if (g == IID_IWMReaderAdvanced || g == IID_IWMReaderAdvanced2) { AddRef(); *out = static_cast<IWMReaderAdvanced2_ *>(&adv_); return S_OK; }
+        if (g == IID_IWMProfile || g == IID_IWMProfile2 || g == IID_IWMProfile3) { AddRef(); *out = static_cast<IWMProfile3_ *>(&profile_); return S_OK; }
+        if (g == IID_IWMHeaderInfo || g == IID_IWMHeaderInfo2 || g == IID_IWMHeaderInfo3) { AddRef(); *out = static_cast<IWMHeaderInfo3_ *>(&header_); return S_OK; }
+        return qi(g, out, { &IID_IWMReader });
     }
     HRESULT WINAPI Open(const WCHAR *url, IWMReaderCallback_ *cb, void *ctx) override { if (!url) return E_INVALIDARG; return open(url, nullptr, cb, ctx); }
     HRESULT WINAPI Close() override { return close(); }
@@ -2130,8 +2217,13 @@ class Editor final : public tt::Com<Editor, IWMMetadataEditor2_> {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && (iid == IID_IWMHeaderInfo || iid == IID_IWMHeaderInfo2 || iid == IID_IWMHeaderInfo3)) { AddRef(); *out = static_cast<IWMHeaderInfo3_ *>(&header_); return S_OK; }
-        return qi(iid, out, { &IID_IWMMetadataEditor, &IID_IWMMetadataEditor2 });
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+        GUID g; memcpy(&g, p, sizeof g);
+        if (g == IID_IWMHeaderInfo || g == IID_IWMHeaderInfo2 || g == IID_IWMHeaderInfo3) { AddRef(); *out = static_cast<IWMHeaderInfo3_ *>(&header_); return S_OK; }
+        return qi(g, out, { &IID_IWMMetadataEditor, &IID_IWMMetadataEditor2 });
     }
     HRESULT WINAPI Open(const WCHAR *path) override
     {
@@ -2146,9 +2238,17 @@ public:
     HRESULT WINAPI OpenEx(const WCHAR *path, DWORD, DWORD) override { return Open(path); }
     HRESULT WINAPI Close() override
     {
-        tt::ScopedLock l(core_.lock);
-        if (!core_.is_open()) return NS_E_INVALID_REQUEST;
-        core_.close();
+        std::vector<AllocBox *> old_allocs;
+        {
+            tt::ScopedLock l(core_.lock);
+            if (!core_.is_open()) return NS_E_INVALID_REQUEST;
+            for (auto &s : core_.streams) {
+                if (s.alloc_stream) { old_allocs.push_back(s.alloc_stream); s.alloc_stream = nullptr; }
+                if (s.alloc_output) { old_allocs.push_back(s.alloc_output); s.alloc_output = nullptr; }
+            }
+            core_.close();
+        }
+        for (AllocBox *b : old_allocs) b->release();
         return S_OK;
     }
     HRESULT WINAPI Flush() override

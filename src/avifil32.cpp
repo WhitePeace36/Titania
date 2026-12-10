@@ -2769,13 +2769,16 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IAVIStream_) {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+        GUID g; memcpy(&g, p, sizeof g);
+        if (g == IID_IUnknown || g == IID_IAVIStream_) {
             AddRef();
             *out = static_cast<IAVIStream_ *>(this);
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -2902,13 +2905,16 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IAVIFile_) {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+        GUID g; memcpy(&g, p, sizeof g);
+        if (g == IID_IUnknown || g == IID_IAVIFile_) {
             AddRef();
             *out = static_cast<IAVIFile_ *>(this);
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -3054,10 +3060,13 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IAVIStream_) { AddRef(); *out = static_cast<IAVIStream_ *>(this); return S_OK; }
-        if (iid == IID_IAVIStreaming_) { AddRef(); *out = static_cast<IAVIStreaming_ *>(&streaming_); return S_OK; }
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+        GUID g; memcpy(&g, p, sizeof g);
+        if (g == IID_IUnknown || g == IID_IAVIStream_) { AddRef(); *out = static_cast<IAVIStream_ *>(this); return S_OK; }
+        if (g == IID_IAVIStreaming_) { AddRef(); *out = static_cast<IAVIStreaming_ *>(&streaming_); return S_OK; }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -3336,11 +3345,14 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IAVIStream_) { AddRef(); *out = static_cast<IAVIStream_ *>(this); return S_OK; }
-        if (iid == IID_IAVIEditStream_) { AddRef(); *out = static_cast<IAVIEditStream_ *>(&edit_); return S_OK; }
-        if (iid == IID_IAVIStreaming_) { AddRef(); *out = static_cast<IAVIStreaming_ *>(&streaming_); return S_OK; }
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+        GUID g; memcpy(&g, p, sizeof g);
+        if (g == IID_IUnknown || g == IID_IAVIStream_) { AddRef(); *out = static_cast<IAVIStream_ *>(this); return S_OK; }
+        if (g == IID_IAVIEditStream_) { AddRef(); *out = static_cast<IAVIEditStream_ *>(&edit_); return S_OK; }
+        if (g == IID_IAVIStreaming_) { AddRef(); *out = static_cast<IAVIStreaming_ *>(&streaming_); return S_OK; }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -4132,13 +4144,16 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IGetFrame_) {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+        GUID g; memcpy(&g, p, sizeof g);
+        if (g == IID_IUnknown || g == IID_IGetFrame_) {
             AddRef();
             *out = static_cast<IGetFrame_ *>(this);
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -4680,13 +4695,16 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IClassFactory) {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+        GUID g; memcpy(&g, p, sizeof g);
+        if (g == IID_IUnknown || g == IID_IClassFactory) {
             AddRef();
             *out = static_cast<IClassFactory_ *>(this);
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }

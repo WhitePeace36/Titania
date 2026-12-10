@@ -431,11 +431,14 @@ struct IMalloc_ : tt::IUnknown {
 struct MapiDefaultMalloc final : IMalloc_ {
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_IMalloc_) {
+        *ppv = nullptr;
+        const GUID *p = tt_refiid_ptr(riid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+        GUID g; memcpy(&g, p, sizeof g);
+        if (g == IID_IUnknown || g == IID_IMalloc_) {
             *ppv = static_cast<IMalloc_ *>(this);
             return S_OK;
         }
-        *ppv = nullptr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return 1; }
@@ -1178,12 +1181,15 @@ struct IPropDataImpl final : IPropData_ {
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_IMAPIProp_ || riid == IID_IMAPIPropData_) {
+        *ppv = nullptr;
+        const GUID *p = tt_refiid_ptr(riid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+        GUID g; memcpy(&g, p, sizeof g);
+        if (g == IID_IUnknown || g == IID_IMAPIProp_ || g == IID_IMAPIPropData_) {
             AddRef();
             *ppv = static_cast<IPropData_ *>(this);
             return S_OK;
         }
-        *ppv = nullptr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
@@ -1192,8 +1198,18 @@ struct IPropDataImpl final : IPropData_ {
         if (r == 0) delete this;
         return r;
     }
-    HRESULT WINAPI GetLastError(HRESULT, ULONG, void **lppMAPIError) override {
-        if (lppMAPIError && tt_mem_writable(lppMAPIError, sizeof(void *))) *lppMAPIError = nullptr;
+    HRESULT WINAPI GetLastError(HRESULT hResult, ULONG ulFlags, void **lppMAPIError) override {
+        (void)ulFlags;
+        if (!lppMAPIError || !tt_mem_writable(lppMAPIError, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
+        *lppMAPIError = nullptr;
+        if (SUCCEEDED(hResult)) return S_OK;
+        struct MapiError_ { ULONG ulVersion; char *lpszError; char *lpszComponent; ULONG ulLowLevelError; ULONG ulContext; };
+        LPVOID mem = nullptr;
+        SCODE sc = alloc_((ULONG)sizeof(MapiError_), &mem);
+        if (sc != S_OK || !mem) return MAPI_E_NOT_ENOUGH_MEMORY;
+        memset(mem, 0, sizeof(MapiError_));
+        ((MapiError_ *)mem)->ulLowLevelError = (ULONG)hResult;
+        *lppMAPIError = mem;
         return S_OK;
     }
     HRESULT WINAPI SaveChanges(ULONG) override { return S_OK; }
@@ -1531,8 +1547,20 @@ struct IPropDataImpl final : IPropData_ {
     }
 
     HRESULT WINAPI HrAddObjProps(SPropTagArray *lpTags, SPropProblemArray **lppProblems) override {
-        if (lppProblems) *lppProblems = nullptr;
-        if (!lpTags) return MAPI_E_INVALID_PARAMETER;
+        if (lppProblems) {
+            if (!tt_mem_writable(lppProblems, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
+            *lppProblems = nullptr;
+        }
+        std::vector<ULONG> tags;
+        if (!read_tag_array(lpTags, tags)) return MAPI_E_INVALID_PARAMETER;
+        pthread_mutex_lock(&mu_);
+        if (obj_access_ == 1) { pthread_mutex_unlock(&mu_); return MAPI_E_NO_ACCESS; }
+        for (ULONG tag : tags) {
+            for (auto &e : props_) {
+                if (PROP_ID(e.val->ulPropTag) == PROP_ID(tag) && e.access == 0) e.access = 2;
+            }
+        }
+        pthread_mutex_unlock(&mu_);
         return S_OK;
     }
 };
@@ -1616,12 +1644,15 @@ struct MapiMemoryStream final : IStream_ {
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_ISequentialStream_ || riid == IID_IStream_) {
+        *ppv = nullptr;
+        const GUID *p = tt_refiid_ptr(riid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+        GUID g; memcpy(&g, p, sizeof g);
+        if (g == IID_IUnknown || g == IID_ISequentialStream_ || g == IID_IStream_) {
             AddRef();
             *ppv = static_cast<IStream_ *>(this);
             return S_OK;
         }
-        *ppv = nullptr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
@@ -1830,11 +1861,15 @@ struct MapiProgressWrapper final : IMAPIProgress_ {
     }
     ~MapiProgressWrapper() { if (inner_) inner_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_IMAPIProgress_) {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+        *ppv = nullptr;
+        const GUID *p = tt_refiid_ptr(riid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+        GUID g; memcpy(&g, p, sizeof g);
+        if (g == IID_IUnknown || g == IID_IMAPIProgress_) {
             AddRef(); *ppv = static_cast<IMAPIProgress_ *>(this); return S_OK;
         }
-        *ppv = nullptr; return E_NOINTERFACE;
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override {
@@ -1866,11 +1901,15 @@ struct MapiAdviseSinkWrapper final : IMAPIAdviseSink_ {
     explicit MapiAdviseSinkWrapper(IMAPIAdviseSink_ *in) : inner_(in) { if (inner_) inner_->AddRef(); }
     ~MapiAdviseSinkWrapper() { if (inner_) inner_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_IMAPIAdviseSink_) {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+        *ppv = nullptr;
+        const GUID *p = tt_refiid_ptr(riid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+        GUID g; memcpy(&g, p, sizeof g);
+        if (g == IID_IUnknown || g == IID_IMAPIAdviseSink_) {
             AddRef(); *ppv = static_cast<IMAPIAdviseSink_ *>(this); return S_OK;
         }
-        *ppv = nullptr; return E_NOINTERFACE;
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override {

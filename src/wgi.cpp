@@ -370,19 +370,49 @@ const ViewIids vv_haptics = { &IID_VV_Haptics, &IID_IT_Haptics, &IID_IR_Haptics,
 
 /* Windows.Gaming.Input.Headset: evdev exposes no controller headset audio endpoint, so Dev::headset
  * remains null until a controller headset producer is wired up */
+template <class T> struct WgiBox {
+    T *p;
+    LONG refs;
+    static WgiBox *make(T *obj)
+    {
+        if (!obj) return nullptr;
+        WgiBox *b = new (std::nothrow) WgiBox{ obj, 1 };
+        if (b) obj->AddRef();
+        return b;
+    }
+    static WgiBox *adopt(T *obj)
+    {
+        if (!obj) return nullptr;
+        WgiBox *b = new (std::nothrow) WgiBox{ obj, 1 };
+        if (!b) obj->Release();
+        return b;
+    }
+    void retain() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void release()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (p) p->Release();
+            delete this;
+        }
+    }
+};
+
 class HeadsetObj final : public tt::Com<HeadsetObj, IHeadset> {
 public:
     std::u16string capture_id, render_id;
+    IInspectable *battery_report = nullptr;   /* headset battery is not exposed by evdev */
     struct Battery final : Part<IGameControllerBatteryInfo, HeadsetObj> {
         using Part::Part;
         HRESULT WINAPI TryGetBatteryReport(IInspectable **v) override
         {
             if (!v) return E_POINTER;
-            *v = nullptr;   /* headset battery is not exposed by evdev */
+            *v = this->o_->battery_report;
+            if (*v) (*v)->AddRef();
             return S_OK;
         }
     } battery{ this };
     HeadsetObj(std::u16string cap, std::u16string ren) : capture_id(std::move(cap)), render_id(std::move(ren)) {}
+    ~HeadsetObj() { if (battery_report) battery_report->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
@@ -411,22 +441,55 @@ struct Dev {
     tt_joy_layout lay;
     bool connected = true, gamepad, xusb, wheel, stick;
     GamepadVibration vib = {};
-    IInspectable *motor = nullptr;
+    WgiBox<IInspectable> *motor = nullptr;
+    IInspectable *paired_user = nullptr;   /* not paired to a Windows user */
     HeadsetObj *headset = nullptr;   /* null when no controller headset is attached */
     bool motor_made = false;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* vib, motor, headset */
-    ~Dev() { if (motor) motor->Release(); if (headset) headset->Release(); }
+    ~Dev() { if (motor) motor->release(); if (paired_user) paired_user->Release(); if (headset) headset->Release(); }
     bool is_connected() const { return __atomic_load_n(&connected, __ATOMIC_ACQUIRE); }
     void disconnect() { __atomic_store_n(&connected, false, __ATOMIC_RELEASE); }
     /* the force feedback motor (one per device, so StopAllEffects and the master gain cover every effect);
      * gamepads have none: their motors are Gamepad.Vibration, as on Windows */
     IInspectable *ff_motor()
     {
-        tt::ScopedLock l(lock);
-        if (!motor_made && !gamepad) motor = tt_wgi_ff_motor(id, info, wheel);
-        motor_made = true;
-        if (motor) motor->AddRef();
-        return motor;
+        WgiBox<IInspectable> *box = nullptr;
+        bool need_make = false;
+        {
+            tt::ScopedLock l(lock);
+            if (motor_made) {
+                box = motor;
+                if (box) box->retain();
+            } else if (gamepad) {
+                motor_made = true;
+            } else {
+                need_make = true;
+            }
+        }
+        if (need_make) {
+            IInspectable *raw_m = tt_wgi_ff_motor(id, info, wheel);
+            WgiBox<IInspectable> *created = WgiBox<IInspectable>::adopt(raw_m);
+            WgiBox<IInspectable> *extra = nullptr;
+            {
+                tt::ScopedLock l(lock);
+                if (!motor_made) {
+                    motor = created;
+                    motor_made = true;
+                    box = motor;
+                    if (box) box->retain();
+                } else {
+                    extra = created;
+                    box = motor;
+                    if (box) box->retain();
+                }
+            }
+            if (extra) extra->release();
+        }
+        if (!box) return nullptr;
+        IInspectable *ret = box->p;
+        ret->AddRef();
+        box->release();
+        return ret;
     }
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void release() { if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) delete this; }
@@ -464,27 +527,28 @@ INT32 switch_pos(int x, int y)
 
 /* event handler lists: tokens are unique across all events */
 struct Handlers {
-    std::vector<std::pair<int64_t, tt::IUnknown *>> list;
+    std::vector<std::pair<int64_t, WgiBox<tt::IUnknown> *>> list;
 };
 int64_t next_token = 1;
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;   /* controller list, handler lists */
 HRESULT add_handler(Handlers &h, tt::IUnknown *fn, EventRegistrationToken *t)
 {
     if (!fn || !t) return E_INVALIDARG;
+    WgiBox<tt::IUnknown> *box = WgiBox<tt::IUnknown>::make(fn);
+    if (!box) return E_OUTOFMEMORY;
     tt::ScopedLock l(g_lock);
-    fn->AddRef();
     t->value = next_token++;
-    h.list.push_back({ t->value, fn });
+    h.list.push_back({ t->value, box });
     return S_OK;
 }
 HRESULT remove_handler(Handlers &h, EventRegistrationToken t)
 {
-    tt::IUnknown *fn = nullptr;
+    WgiBox<tt::IUnknown> *box = nullptr;
     {
         tt::ScopedLock l(g_lock);
-        for (size_t i = 0; i < h.list.size(); i++) if (h.list[i].first == t.value) { fn = h.list[i].second; h.list.erase(h.list.begin() + (long)i); break; }
+        for (size_t i = 0; i < h.list.size(); i++) if (h.list[i].first == t.value) { box = h.list[i].second; h.list.erase(h.list.begin() + (long)i); break; }
     }
-    if (fn) fn->Release();
+    if (box) box->release();
     return S_OK;   /* unknown tokens are ignored, as on Windows */
 }
 
@@ -493,7 +557,7 @@ HRESULT remove_handler(Handlers &h, EventRegistrationToken t)
 template <class O> struct ControllerPart final : Part<IGameController, O> {
     Handlers headset_on, headset_off, user;
     using Part<IGameController, O>::Part;
-    ~ControllerPart() { for (Handlers *h : { &headset_on, &headset_off, &user }) for (auto &e : h->list) e.second->Release(); }
+    ~ControllerPart() { for (Handlers *h : { &headset_on, &headset_off, &user }) for (auto &e : h->list) e.second->release(); }
     HRESULT WINAPI add_HeadsetConnected(tt::IUnknown *h, EventRegistrationToken *t) override { return add_handler(headset_on, h, t); }
     HRESULT WINAPI remove_HeadsetConnected(EventRegistrationToken t) override { return remove_handler(headset_on, t); }
     HRESULT WINAPI add_HeadsetDisconnected(tt::IUnknown *h, EventRegistrationToken *t) override { return add_handler(headset_off, h, t); }
@@ -510,7 +574,13 @@ template <class O> struct ControllerPart final : Part<IGameController, O> {
         return S_OK;
     }
     HRESULT WINAPI get_IsWireless(BYTE *v) override { if (!v) return E_POINTER; *v = this->o_->dev->info.bustype == BUS_BLUETOOTH; return S_OK; }
-    HRESULT WINAPI get_User(IInspectable **v) override { if (!v) return E_POINTER; *v = nullptr; return S_OK; }   /* not paired to a user */
+    HRESULT WINAPI get_User(IInspectable **v) override
+    {
+        if (!v) return E_POINTER;
+        *v = this->o_->dev->paired_user;
+        if (*v) (*v)->AddRef();
+        return S_OK;
+    }
 };
 /* ------------------------------------------------------------------ battery reports */
 
@@ -1088,20 +1158,9 @@ public:
 enum Kind { K_GAMEPAD, K_RAW, K_WHEEL, K_STICK, K_ARCADE, K_COUNT };
 struct Ctl {
     Dev *dev;
-    GamepadObj *pad = nullptr;
-    RawObj *raw;
-    WheelObj *wheel = nullptr;
-    StickObj *stick = nullptr;
-    IInspectable *item(int k) const
-    {
-        switch (k) {
-        case K_GAMEPAD: return pad ? static_cast<IGamepad *>(pad) : nullptr;
-        case K_RAW: return static_cast<IRawGameController *>(raw);
-        case K_WHEEL: return wheel ? static_cast<IRacingWheel *>(wheel) : nullptr;
-        case K_STICK: return stick ? static_cast<IFlightStick *>(stick) : nullptr;
-        default: return nullptr;
-        }
-    }
+    WgiBox<IInspectable> *items[K_COUNT] = {};
+    WgiBox<IInspectable> *box(int k) const { return (k >= 0 && k < K_COUNT) ? items[k] : nullptr; }
+    IInspectable *item(int k) const { WgiBox<IInspectable> *b = box(k); return b ? b->p : nullptr; }
 };
 enum FactoryRegKind { REG_GIP, REG_HWID, REG_XUSB };
 struct FactoryReg {
@@ -1290,31 +1349,28 @@ Ctl make_ctl(const tt_joy_info &j)
     c.dev->info = j;
     tt_joy_layout_of(&j, &c.dev->lay);
     classify(c.dev);
-    c.raw = new RawObj(c.dev);
-    if (c.dev->gamepad) c.pad = new GamepadObj(c.dev);
-    if (c.dev->wheel) c.wheel = new WheelObj(c.dev);
-    if (c.dev->stick) c.stick = new StickObj(c.dev);
+    c.items[K_RAW] = WgiBox<IInspectable>::adopt(static_cast<IRawGameController *>(new RawObj(c.dev)));
+    if (c.dev->gamepad) c.items[K_GAMEPAD] = WgiBox<IInspectable>::adopt(static_cast<IGamepad *>(new GamepadObj(c.dev)));
+    if (c.dev->wheel) c.items[K_WHEEL] = WgiBox<IInspectable>::adopt(static_cast<IRacingWheel *>(new WheelObj(c.dev)));
+    if (c.dev->stick) c.items[K_STICK] = WgiBox<IInspectable>::adopt(static_cast<IFlightStick *>(new StickObj(c.dev)));
     return c;
 }
 void free_ctl(Ctl &c)
 {
     c.dev->disconnect();
-    if (c.pad) c.pad->Release();
-    c.raw->Release();
-    if (c.wheel) c.wheel->Release();
-    if (c.stick) c.stick->Release();
+    for (int k = 0; k < K_COUNT; k++) if (c.items[k]) c.items[k]->release();
     c.dev->release();
 }
 
 /* calls the handlers of one event with the object (dispatcher thread, no lock held) */
 void fire(Handlers &h, IInspectable *obj)
 {
-    std::vector<tt::IUnknown *> fns;
+    std::vector<WgiBox<tt::IUnknown> *> fns;
     {
         tt::ScopedLock l(g_lock);
-        for (auto &e : h.list) { e.second->AddRef(); fns.push_back(e.second); }
+        for (auto &e : h.list) { e.second->retain(); fns.push_back(e.second); }
     }
-    for (auto *f : fns) { static_cast<IEventHandler *>(f)->Invoke(nullptr, obj); f->Release(); }
+    for (auto *f : fns) { static_cast<IEventHandler *>(f->p)->Invoke(nullptr, obj); f->release(); }
 }
 
 /* brings the list in line with the input layer and raises Added/Removed (single-threaded:
@@ -1326,7 +1382,7 @@ void reconcile()
     int n = tt_joy_list(now.data(), (int)now.size());
     now.resize((size_t)(n < 64 ? n : 64));
     std::vector<Ctl> gone;
-    std::vector<std::pair<int, IInspectable *>> fresh_events;
+    std::vector<std::pair<int, WgiBox<IInspectable> *>> fresh_events;
     std::vector<CustomCtl *> gone_custom;
     std::vector<PendingAttach> to_attach;
     {
@@ -1356,7 +1412,7 @@ void reconcile()
                 Ctl c = make_ctl(j);
                 ctls.push_back(c);
                 for (int k = 0; k < K_COUNT; k++)
-                    if (IInspectable *o = c.item(k)) { o->AddRef(); fresh_events.push_back({ k, o }); }
+                    if (WgiBox<IInspectable> *b = c.box(k)) { b->retain(); fresh_events.push_back({ k, b }); }
                 for (auto &r : custom_regs)
                     if (matches_reg(r, c.dev)) { c.dev->addref(); to_attach.push_back({ r.factory, r.factory_id, c.dev, r.kind == REG_XUSB }); }
             }
@@ -1372,8 +1428,8 @@ void reconcile()
         a.dev->release();
     }
     for (auto &fe : fresh_events) {
-        fire(added[fe.first], fe.second);
-        fe.second->Release();
+        fire(added[fe.first], fe.second->p);
+        fe.second->release();
     }
 }
 
@@ -1407,8 +1463,16 @@ View *list_view(int k)
 {
     static const ViewIids *const ids[K_COUNT] = { &vv_gamepad, &vv_raw, &vv_wheel, &vv_stick, &vv_arcade };
     View *v = new View(ids[k]);
-    tt::ScopedLock l(g_lock);
-    for (auto &c : ctls) if (IInspectable *o = c.item(k)) { o->AddRef(); v->items.push_back(o); }
+    std::vector<WgiBox<IInspectable> *> snap;
+    {
+        tt::ScopedLock l(g_lock);
+        for (auto &c : ctls) if (WgiBox<IInspectable> *b = c.box(k)) { b->retain(); snap.push_back(b); }
+    }
+    for (auto *b : snap) {
+        b->p->AddRef();
+        v->items.push_back(b->p);
+        b->release();
+    }
     return v;
 }
 
@@ -1438,9 +1502,15 @@ HRESULT from_controller(int k, IGameController *gc, IInspectable **out)
     if (!gc) return E_INVALIDARG;
     Dev *d = dev_from_controller(gc);
     if (!d) return S_OK;
+    WgiBox<IInspectable> *hit = nullptr;
     {
         tt::ScopedLock l(g_lock);
-        for (auto &c : ctls) if (c.dev == d) { if (IInspectable *o = c.item(k)) { o->AddRef(); *out = o; } break; }
+        for (auto &c : ctls) if (c.dev == d) { if (WgiBox<IInspectable> *b = c.box(k)) { b->retain(); hit = b; } break; }
+    }
+    if (hit) {
+        hit->p->AddRef();
+        *out = hit->p;
+        hit->release();
     }
     d->release();
     return S_OK;
