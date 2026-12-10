@@ -23,6 +23,12 @@ kinds share the network-event state (mask, events reported but not yet re-enable
 `recv`/`send`/`accept`/`connect`, error codes); `WSAAsyncSelect` posts one message per event from the
 reactor through the native-thread post path (`tt_post_native`), under the socket lock, so nothing
 arrives after a new selection or `closesocket`.
+NT-level I/O (`src/nt_io.h`): `NtReadFile`/`NtWriteFile`/`NtFsControlFile`/`NtDeviceIoControlFile` on an asynchronous handle
+run on the same engine as the Win32 calls; a `tt_nt_req` (one slab, known by its address) is the OVERLAPPED the engine
+sees, and `tt_overlapped_complete` turns its end into the IO_STATUS_BLOCK, event, APC or packet of the NT call.
+`\Device\Afd` (`src/ws2_32_afd.cpp`) opens as a socket object without a family; IOCTL_AFD_POLL (wepoll, libuv, mio)
+watches sockets through the reactor (`tt_sock.afd_want` adds to the epoll mask, `process` completes the polls).
+Cancelling and closing wait for completions the reactor has under way (`finishing`), so none writes afterwards.
 `WSAAsyncGetHostByName`/`ByAddr`, `WSAAsyncGetServByName`/`ByPort` and `WSAAsyncGetProtoByName`/
 `ByNumber` look up on a native thread each and copy Windows' `hostent`/`servent`/`protoent` layout
 (pointers into the caller's buffer, 32/64-bit) before posting; the copy and `WSACancelAsyncRequest`

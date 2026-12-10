@@ -939,12 +939,11 @@ static bool nt_comm_zero(tt_object *o, IO_STATUS_BLOCK_ *io, tt_object *eobj, bo
     *st = STATUS_SUCCESS;
     return true;
 }
-/* a synchronous transfer that is done (also with a warning): the event, the APC */
-static void nt_sync_done(NTSTATUS st, void *io, tt_object *ev, void *apc, void *ctx)
+/* a synchronous transfer that is done, also with a warning or at the end of the file: the event (its APC does not run
+ * on Windows, which answers it without an I/O request) */
+static void nt_sync_done(NTSTATUS st, tt_object *ev)
 {
-    if (((ULONG)st >> 30) == 3) return;
-    if (ev) tt_event_set(ev);
-    if (apc) tt_nt_queue_apc(tt_current(), apc, ctx, io);
+    if (ev && (((ULONG)st >> 30) != 3 || st == (NTSTATUS)0xC0000011 /* STATUS_END_OF_FILE */)) tt_event_set(ev);
 }
 extern bool tt_sock_synchronous(tt_object *o);   /* ws2_32.cpp */
 static bool nt_asynchronous(const tt::Ref &f)
@@ -1003,7 +1002,7 @@ static WINAPI NTSTATUS tt_NtWriteFile(HANDLE h, HANDLE ev, void *apc, void *apc_
     tt_set_last_error(saved_err);
     IO_STATUS_BLOCK_ out = { st, done };
     memcpy(io, &out, sizeof out);
-    nt_sync_done(st, io, eobj.get(), apc, apc_ctx);
+    nt_sync_done(st, eobj.get());
     return st;
 }
 static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_ctx, IO_STATUS_BLOCK_ *io, void *buf,
@@ -1037,7 +1036,7 @@ static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_c
     if (st == STATUS_SUCCESS && !done && len) st = (NTSTATUS)0xC0000011;   /* STATUS_END_OF_FILE */
     IO_STATUS_BLOCK_ out = { st, done };
     memcpy(io, &out, sizeof out);
-    nt_sync_done(st, io, eobj.get(), apc, apc_ctx);
+    nt_sync_done(st, eobj.get());
     return st;
 }
 TT_EXPORTS("ntdll", file_nt, TT_X(NtWriteFile), TT_X(NtReadFile))

@@ -268,10 +268,10 @@ static void test_pipe_file(void)
     WriteFile(c, "1", 1, &n, NULL);   /* at once: the APC as well */
     CHECK(pRead(s, NULL, apc, (void *)0x1234, &io, buf, sizeof buf, NULL, NULL) == 0 && io.Information == 1);
     CHECK(SleepEx(2000, TRUE) == WAIT_IO_COMPLETION && apcs == 2);
-    /* a synchronous handle's APC and event */
+    /* a synchronous handle: its event, no APC */
     WriteFile(s, "1", 1, &n, &(OVERLAPPED){ 0 });
     CHECK(pRead(c, ev, apc, (void *)0x1234, &io, buf, sizeof buf, NULL, NULL) == 0 && io.Information == 1);
-    CHECK(SleepEx(2000, TRUE) == WAIT_IO_COMPLETION && apcs == 3 && !WaitForSingleObject(ev, 0));
+    CHECK(!SleepEx(1, TRUE) && apcs == 2 && !WaitForSingleObject(ev, 0));
     /* cancelled by its block, through CancelIoEx too */
     CHECK(pRead(s, ev, NULL, NULL, &io, buf, sizeof buf, NULL, NULL) == PENDING);
     CHECK(pRead(s, NULL, NULL, NULL, &io2, buf, sizeof buf, NULL, NULL) == PENDING);
@@ -280,8 +280,17 @@ static void test_pipe_file(void)
     WriteFile(c, "77", 2, &n, NULL);
     for (int i = 0; i < 200 && *(volatile NTSTATUS *)&io2.Status; i++) Sleep(5);
     CHECK(!io2.Status && io2.Information == 2);
-    /* a port: the APC context is the packet's OVERLAPPED */
-    HANDLE port = CreateIoCompletionPort(s, NULL, 5, 1);
+    /* a port (FileCompletionInformation): the APC context is the packet's OVERLAPPED */
+    HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+    NTSTATUS (NTAPI *setinfo)(HANDLE, IO_STATUS_BLOCK *, void *, ULONG, int) = (void *)GetProcAddress(GetModuleHandleW(L"ntdll"), "NtSetInformationFile");
+    struct { HANDLE port; ULONG_PTR key; } ci = { port, 5 };
+    io.Status = 0x55;
+    CHECK(setinfo(c, &io, &ci, sizeof ci, 30) == BADPARAM && io.Status == 0x55);   /* synchronous */
+    CHECK(setinfo(s, &io, &ci, sizeof ci - 1, 30) == (NTSTATUS)0xC0000004);
+    ci.port = ev; CHECK(setinfo(s, &io, &ci, sizeof ci, 30) == (NTSTATUS)0xC0000024);
+    ci.port = NULL; CHECK(setinfo(s, &io, &ci, sizeof ci, 30) == BADHANDLE);
+    ci.port = port; CHECK(!setinfo(s, &io, &ci, sizeof ci, 30) && !io.Status);
+    CHECK(setinfo(s, &io, &ci, sizeof ci, 30) == BADPARAM);   /* has one */
     CHECK(pRead(s, NULL, apc, NULL, &io, buf, sizeof buf, NULL, NULL) == BADPARAM);
     CHECK(pRead(s, NULL, NULL, (void *)0x9999, &io, buf, sizeof buf, NULL, NULL) == PENDING);
     WriteFile(c, "12", 2, &n, NULL);
@@ -316,6 +325,81 @@ static void test_pipe_file(void)
     off.QuadPart = 8; st = pRead(f, ev, NULL, NULL, &io, buf, 16, &off, NULL);
     CHECK(st == PENDING && !WaitForSingleObject(ev, 2000) && io.Status == (NTSTATUS)0xC0000011);
     CloseHandle(f); CloseHandle(ev);
+}
+/* named objects in a directory the program made: by full path, relative to it, listed by NtQueryDirectoryObject */
+static void nt_name(UNICODE_STRING *u, OBJECT_ATTRIBUTES *oa, HANDLE root, const WCHAR *n)
+{
+    u->Buffer = (WCHAR *)n; u->Length = (USHORT)(lstrlenW(n) * 2); u->MaximumLength = u->Length + 2;
+    InitializeObjectAttributes(oa, u, OBJ_CASE_INSENSITIVE, root, NULL);
+}
+static void test_object_dir(void)
+{
+    HMODULE nt = GetModuleHandleW(L"ntdll");
+    NTSTATUS (NTAPI *mkdir_)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *) = (void *)GetProcAddress(nt, "NtCreateDirectoryObject");
+    NTSTATUS (NTAPI *mutant)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *, BOOLEAN) = (void *)GetProcAddress(nt, "NtCreateMutant");
+    NTSTATUS (NTAPI *omutant)(HANDLE *, ACCESS_MASK, OBJECT_ATTRIBUTES *) = (void *)GetProcAddress(nt, "NtOpenMutant");
+    NTSTATUS (NTAPI *list)(HANDLE, void *, ULONG, BOOLEAN, BOOLEAN, ULONG *, ULONG *) = (void *)GetProcAddress(nt, "NtQueryDirectoryObject");
+    NTSTATUS (NTAPI *qobj)(HANDLE, int, void *, ULONG, ULONG *) = (void *)GetProcAddress(nt, "NtQueryObject");
+    UNICODE_STRING u; OBJECT_ATTRIBUTES oa; HANDLE dir = NULL, m = NULL, m2 = NULL, x = NULL;
+    union { struct { UNICODE_STRING name, type; } e[2]; BYTE b[1024]; } buf;
+    ULONG ctx = 0, n = 0;
+    nt_name(&u, &oa, NULL, L"\\BaseNamedObjects\\tt_afd_dir");
+    CHECK(!mkdir_(&dir, 0xF000F, &oa));
+    CHECK(list(dir, &buf, sizeof buf, TRUE, TRUE, &ctx, &n) == (NTSTATUS)0x8000001A);   /* NO_MORE_ENTRIES */
+    nt_name(&u, &oa, NULL, L"\\BaseNamedObjects\\tt_afd_dir\\one");
+    CHECK(!mutant(&m, MAXIMUM_ALLOWED, &oa, FALSE));
+    ctx = 0;
+    CHECK(!list(dir, &buf, sizeof buf, TRUE, TRUE, &ctx, &n) && ctx == 1);
+    CHECK(buf.e[0].name.Length == 6 && !memcmp(buf.e[0].name.Buffer, L"one", 6) && !lstrcmpW(buf.e[0].type.Buffer, L"Mutant"));
+    CHECK(list(dir, &buf, sizeof buf, TRUE, FALSE, &ctx, &n) == (NTSTATUS)0x8000001A);
+    nt_name(&u, &oa, dir, L"ONE");   /* relative to the directory: the same object */
+    CHECK(!omutant(&m2, MAXIMUM_ALLOWED, &oa));
+    if (m2) CloseHandle(m2);
+    CHECK(!qobj(m, 1, &buf, sizeof buf, &n) && !lstrcmpW(buf.e[0].name.Buffer, L"\\BaseNamedObjects\\tt_afd_dir\\one"));
+    nt_name(&u, &oa, NULL, L"\\BaseNamedObjects\\tt_no_dir\\one");
+    CHECK(mutant(&x, MAXIMUM_ALLOWED, &oa, FALSE) == (NTSTATUS)0xC000003A);   /* no such directory: OBJECT_PATH_NOT_FOUND */
+    nt_name(&u, &oa, NULL, L"\\BaseNamedObjects\\one");
+    CHECK(omutant(&x, MAXIMUM_ALLOWED, &oa) == (NTSTATUS)0xC0000034);
+    CloseHandle(m);
+    ctx = 0; CHECK(list(dir, &buf, sizeof buf, TRUE, TRUE, &ctx, &n) == (NTSTATUS)0x8000001A);
+    CloseHandle(dir);
+}
+/* NtWriteFile/NtReadFile argument checks on a synchronous file; NtCreateNamedPipeFile's direction */
+static void test_arguments(void)
+{
+    WCHAR dir[MAX_PATH], path[MAX_PATH]; IO_STATUS_BLOCK io; char buf[16] = "abc"; DWORD n = 77;
+    GetTempPathW(MAX_PATH, dir); GetTempFileNameW(dir, L"afd", 0, path);
+    HANDLE ev = CreateEventW(NULL, TRUE, TRUE, NULL);
+    HANDLE f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    LARGE_INTEGER off;
+    io.Status = -1;
+    CHECK(pWrite(f, ev, NULL, NULL, &io, NULL, 4, NULL, NULL) == (NTSTATUS)0xC00000E8 && io.Status == -1);   /* INVALID_USER_BUFFER */
+    CHECK(WaitForSingleObject(ev, 0) == WAIT_TIMEOUT);   /* cleared as the call began */
+    off.QuadPart = -5; CHECK(pWrite(f, ev, NULL, NULL, &io, buf, 3, &off, NULL) == BADPARAM && io.Status == -1);
+    off.QuadPart = 0; CHECK(!pWrite(f, ev, NULL, NULL, &io, buf, 3, &off, NULL) && io.Information == 3 && !WaitForSingleObject(ev, 0));
+    off.QuadPart = -1; CHECK(pRead(f, ev, NULL, NULL, &io, buf, 3, &off, NULL) == BADPARAM);
+    off.QuadPart = 3; CHECK(pRead(f, ev, NULL, NULL, &io, buf, 3, &off, NULL) == (NTSTATUS)0xC0000011 && !WaitForSingleObject(ev, 0));   /* its end: the event too */
+    CloseHandle(f);
+    CHECK(!ReadFile(INVALID_HANDLE_VALUE, buf, 1, &n, NULL) && !n);   /* the count is cleared on failure */
+    n = 77; CHECK(!WriteFile(INVALID_HANDLE_VALUE, buf, 1, &n, NULL) && !n);
+    f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(!WriteFile(f, buf, 3, &n, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);   /* an asynchronous file has no file pointer */
+    CHECK(!ReadFile(f, buf, 3, &n, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CloseHandle(f);
+    NTSTATUS (NTAPI *mkpipe)(HANDLE *, ULONG, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, ULONG, LARGE_INTEGER *) =
+        (void *)GetProcAddress(GetModuleHandleW(L"ntdll"), "NtCreateNamedPipeFile");
+    UNICODE_STRING u; OBJECT_ATTRIBUTES oa; HANDLE p = NULL, c;
+    LARGE_INTEGER to = { .QuadPart = -10000 * 50 };
+    nt_name(&u, &oa, NULL, L"\\??\\PIPE\\tt_afd_dir_pipe");
+    CHECK(mkpipe(&p, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &io, 0, 2, 0, 0, 0, 0, 1, 512, 512, &to) == BADPARAM);
+    CHECK(!mkpipe(&p, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &io, FILE_SHARE_READ | FILE_SHARE_WRITE, 2, 0, 0, 0, 0, 1, 512, 512, &to));
+    c = CreateFileW(L"\\\\.\\pipe\\tt_afd_dir_pipe", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(c != INVALID_HANDLE_VALUE);
+    CloseHandle(c); CloseHandle(p);
+    CHECK(!mkpipe(&p, GENERIC_READ | SYNCHRONIZE, &oa, &io, FILE_SHARE_WRITE, 2, 0, 0, 0, 0, 1, 512, 512, &to));   /* inbound */
+    c = CreateFileW(L"\\\\.\\pipe\\tt_afd_dir_pipe", GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(c == INVALID_HANDLE_VALUE && GetLastError() == ERROR_ACCESS_DENIED);
+    CloseHandle(p); CloseHandle(ev);
 }
 /* a receive that completes while closesocket runs: once that returned, nobody writes to the OVERLAPPED */
 static SOCKET race_peer;
@@ -354,6 +438,8 @@ int main(void)
     test_poll();
     test_sock_io();
     test_pipe_file();
+    test_object_dir();
+    test_arguments();
     test_close_race();
     puts(fails ? "AFD FAILED" : "AFD OK");
     return fails != 0;
