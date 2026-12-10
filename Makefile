@@ -969,7 +969,7 @@ conformance-doc:
 	@$(CONFORMANCE) table
 # which exports the tests call (docs/conformance/<dll>.txt): runs the tests of DLL (or all) with a call counter
 conformance-coverage:
-	@+$(MAKE) --no-print-directory conformance-bins
+	@+$(MAKE) --no-print-directory conformance-bins DLL="$(DLL)"
 	@python3 -I gen/conformance/coverage.py run $(ARCH) $(BUILD) $(CONFORMANCE_TITANIA) -j $(CONFORMANCE_JOBS) $(or $(DLL),all)
 	@python3 -I gen/conformance/coverage.py report $(ARCH) $(BUILD) $(CONFORMANCE_TITANIA) $(filter-out all,$(DLL))
 .PHONY: conformance-bins conformance conformance-update conformance-doc conformance-coverage

@@ -14,7 +14,7 @@ Writes DIR/<arch>/<dll>/<unit>.txt (output), DIR/results-<arch>.tsv and DIR/summ
 a TSV that exists is updated per unit (a partial selection keeps the other rows). Exit 1 when something selected
 does not exist. Build and run must use the same WTEST_OUT (default ~/.cache/titania-wtest).
 """
-import argparse, os, re, signal, subprocess, sys, time
+import argparse, os, pwd, re, shutil, signal, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -53,7 +53,42 @@ INNER = ('[ -n "$WTEST_CORES" ] || ulimit -c 0; '
 # Bounds what one unit can take from the host: the scope execs bwrap in place, so the recorded PID stays valid.
 SCOPE = ['systemd-run', '--user', '--scope', '--quiet', '--collect', '-p', 'MemoryMax=4G', '-p', 'MemorySwapMax=0',
          '-p', 'TasksMax=2048', '--']
+BINDS = []          # more directories to show, read-only (gen/conformance: DXVK)
 RUNNING = set()    # the sandboxes alive now, for Ctrl-C
+_BWRAP = None      # resolved bwrap binary once verified to work
+
+
+def require_bwrap():
+    """Verify bwrap is installed and can create isolated namespaces; fail hard otherwise (never run unsandboxed)."""
+    global _BWRAP
+    if _BWRAP is not None:
+        return _BWRAP
+    bwrap = shutil.which('bwrap')
+    if not bwrap:
+        sys.exit('bwrap is required to run Titania safely, but was not found on PATH (refusing unsandboxed execution)')
+    try:
+        p = subprocess.run([bwrap, '--ro-bind', '/', '/', '--unshare-pid', '--unshare-ipc', '--unshare-net',
+                            '--clearenv', '--', '/bin/true'],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                           text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        sys.exit('bwrap sandbox check failed (refusing unsandboxed execution): %s' % e)
+    if p.returncode != 0:
+        sys.exit('bwrap sandbox check failed (exit %d, refusing unsandboxed execution): %s'
+                 % (p.returncode, p.stderr.strip()[:300]))
+    _BWRAP = bwrap
+    return _BWRAP
+
+
+def _real_homes():
+    """Host home directories that must be hidden behind a fresh tmpfs inside the sandbox."""
+    homes = set()
+    for h in (os.path.expanduser('~'), pwd.getpwuid(os.getuid()).pw_dir):
+        if h and os.path.isdir(h):
+            rp = os.path.realpath(h)
+            if rp != '/':
+                homes.add(rp)
+    return sorted(homes)
 
 
 def scope_prefix():
@@ -69,20 +104,34 @@ def scope_prefix():
 
 
 def sandbox(titania, exe, unit, weston, hosts=None):
-    env = {'PATH': '/usr/bin:/bin', 'HOME': '/tmp/wtest/home', 'TMPDIR': '/tmp/wtest/tmp',
+    bwrap = require_bwrap()
+    titania = os.path.realpath(titania)
+    tdir = os.path.dirname(titania)
+    homes = _real_homes()
+    forbidden = set(homes) | {'/', '/home', '/run'}
+    for label, d in [('titania dir', tdir)] + [('bind dir', os.path.realpath(x)) for x in BINDS]:
+        if d in forbidden or any(h == d or h.startswith(d + '/') for h in homes) or d.startswith('/run/'):
+            sys.exit('refusing to bind-mount %s (%s) into sandbox' % (label, d))
+    # Mandatory isolation vars come last so TITANIA_ENV / WINETEST_ENV can never override them or leak host sockets.
+    env = {**TITANIA_ENV, **WINETEST_ENV,
+           'PATH': '/usr/bin:/bin', 'HOME': '/tmp/wtest/home', 'TMPDIR': '/tmp/wtest/tmp',
            'XDG_RUNTIME_DIR': '/tmp/wtest/xdg', 'TITANIA_PREFIX': '/tmp/wtest/prefix', 'LANG': 'C.UTF-8',
            'PIPEWIRE_REMOTE': 'titania-no-such-server', 'DBUS_SESSION_BUS_ADDRESS': 'unix:path=/tmp/wtest/no-bus',
            'VK_DRIVER_FILES': '/usr/share/vulkan/icd.d/lvp_icd.json', 'LIBGL_ALWAYS_SOFTWARE': '1',
-           'WTEST_WESTON': '1' if weston else '', 'WTEST_CORES': os.environ.get('WTEST_CORES', ''),
-           **TITANIA_ENV, **WINETEST_ENV}
-    tdir = os.path.dirname(titania)
+           'WTEST_WESTON': '1' if weston else '', 'WTEST_CORES': os.environ.get('WTEST_CORES', '')}
+    env.pop('WAYLAND_DISPLAY', None)
     small = str(64 << 20)
     # --size caps the next tmpfs only (they are RAM): 1 GiB for what a unit writes, the home is only hidden
-    cmd = ['bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--size', small, '--tmpfs', '/dev/shm', '--proc', '/proc',
-           '--size', small, '--tmpfs', '/run', '--size', str(1 << 30), '--tmpfs', '/tmp',
-           '--size', str(1 << 20), '--tmpfs', os.path.expanduser('~'), '--ro-bind', tdir, tdir,
-           '--ro-bind', exe, '/tmp/wtest/' + os.path.basename(exe), '--unshare-pid', '--unshare-ipc', '--unshare-net',
-           '--die-with-parent', '--new-session', '--chdir', '/tmp/wtest', '--clearenv']
+    cmd = [bwrap, '--ro-bind', '/', '/', '--dev', '/dev', '--size', small, '--tmpfs', '/dev/shm', '--proc', '/proc',
+           '--size', small, '--tmpfs', '/run', '--size', str(1 << 30), '--tmpfs', '/tmp']
+    for h in homes:
+        cmd += ['--size', str(1 << 20), '--tmpfs', h]
+    cmd += ['--ro-bind', tdir, tdir,
+            '--ro-bind', exe, '/tmp/wtest/' + os.path.basename(exe), '--unshare-pid', '--unshare-ipc', '--unshare-net',
+            '--die-with-parent', '--new-session', '--chdir', '/tmp/wtest', '--clearenv']
+    for d in BINDS:
+        d = os.path.realpath(d)
+        cmd += ['--ro-bind', d, d]
     if hosts:    # names for units that resolve public hosts: the sandbox has no DNS
         cmd += ['--ro-bind', os.path.abspath(hosts), '/etc/hosts']
     for k, v in env.items():
@@ -173,6 +222,7 @@ def write_results(args, rows):
 
 
 def cmd_run(args):
+    require_bwrap()
     args.titania = os.path.realpath(args.titania)
     args.out = os.path.abspath(args.out)
     if not os.path.isfile(args.titania):
@@ -293,6 +343,22 @@ def cmd_selftest(args):
     assert [l.split()[0] for l in reg] == ['a:early', 'a:gone', 'a:hangs', 'a:worse', 'a:x'], reg
     assert [l.split()[0] for l in fix] == ['a:unhung', 'a:y'], fix
     assert [l.split()[0] for l in other] == ['a:further', 'a:later'], other
+    saved = dict(TITANIA_ENV)
+    try:
+        TITANIA_ENV.update(WAYLAND_DISPLAY='wayland-1', PIPEWIRE_REMOTE='', HOME='/bad', TITANIA_PREFIX='/bad')
+        scmd = sandbox('/tmp/titania-selftest/titania', '/bin/true', 'u', False)
+    finally:
+        TITANIA_ENV.clear()
+        TITANIA_ENV.update(saved)
+    assert os.path.basename(scmd[0]) == 'bwrap'
+    for flag in ('--clearenv', '--unshare-pid', '--unshare-ipc', '--unshare-net'):
+        assert flag in scmd, flag
+    senv = {scmd[i + 1]: scmd[i + 2] for i in range(len(scmd) - 2) if scmd[i] == '--setenv'}
+    assert senv['PIPEWIRE_REMOTE'] == 'titania-no-such-server'
+    assert senv['HOME'] == '/tmp/wtest/home' and senv['TITANIA_PREFIX'] == '/tmp/wtest/prefix'
+    assert senv['XDG_RUNTIME_DIR'] == '/tmp/wtest/xdg'
+    assert senv['DBUS_SESSION_BUS_ADDRESS'] == 'unix:path=/tmp/wtest/no-bus'
+    assert 'WAYLAND_DISPLAY' not in senv
     print('selftest ok')
 
 

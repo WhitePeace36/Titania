@@ -89,7 +89,7 @@ def exports(sb, dlls):
         f.flush()
         i = cmd.index('--unshare-pid')
         cmd[i:i] = ['--ro-bind', f.name, '/tmp/wtest/ask']
-        cmd[cmd.index('--') + 3] = 'mkdir -p $HOME $XDG_RUNTIME_DIR; "$1" --resolve < /tmp/wtest/ask'
+        cmd[cmd.index('--') + 3] = 'ulimit -c 0; mkdir -p $HOME $XDG_RUNTIME_DIR; "$1" --resolve < /tmp/wtest/ask'
         p = subprocess.run(sb.scope + cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
     if p.returncode:
         sys.exit('titania --resolve failed: ' + p.stderr[-500:])
