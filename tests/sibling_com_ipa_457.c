@@ -205,11 +205,11 @@ static void test_h5_hmenu_haccel(void)
     CHECK(DestroyMenu(hm2));
     CHECK(!DestroyMenu(hm2));
 
-    /* Cyclic submenu destruction must terminate cleanly without stack overflow or double-free */
+    /* a cycle is refused; destroying a menu takes its submenus along */
     HMENU cyc_a = CreatePopupMenu(), cyc_b = CreatePopupMenu();
     CHECK(cyc_a && cyc_b);
     CHECK(AppendMenuW(cyc_a, MF_POPUP, (UINT_PTR)cyc_b, L"B"));
-    CHECK(AppendMenuW(cyc_b, MF_POPUP, (UINT_PTR)cyc_a, L"A"));
+    CHECK(!AppendMenuW(cyc_b, MF_POPUP, (UINT_PTR)cyc_a, L"A"));   /* Windows refuses a cycle (Wine user32:menu test_menu_circref) */
     CHECK(DestroyMenu(cyc_a));
     CHECK(!IsMenu(cyc_a) && !IsMenu(cyc_b));
     CHECK(!DestroyMenu(cyc_a) && !DestroyMenu(cyc_b));

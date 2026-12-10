@@ -16,6 +16,7 @@
 #include "ui.h"
 bool tt_window_popups_free(HWND owner);   /* user32.cpp: popups are xdg_popups, not drawn into the owner */
 #include <wctype.h>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -44,7 +45,7 @@ namespace {
 struct menu;
 struct item {
     UINT type = 0, state = 0, id = 0;
-    menu *sub = nullptr;
+    HMENU sub = nullptr;               /* the handle, resolved with sub_of(): the submenu may be destroyed while the item stays */
     HANDLE checked = nullptr, unchecked = nullptr, bmp = nullptr;
     ULONG_PTR data = 0;
     std::u16string text; bool has_text = false;
@@ -64,6 +65,8 @@ constexpr uint32_t MENU_HANDLE_TAG = 0x00A00000u;
 constexpr size_t MAX_MENU_HANDLES = 65536;
 struct menu_slot { menu *m = nullptr; uint8_t gen = 0; };
 pthread_mutex_t menu_lock = PTHREAD_MUTEX_INITIALIZER;
+int menu_trackers;                   /* open menu loops; destroyed menus wait in menu_graveyard until none is left */
+std::vector<menu *> menu_graveyard;
 std::vector<menu_slot> menu_slots;   /* 32-bit handle table: HMENU fits in positive 32-bit LONG */
 }
 #define MF_BYPOSITION_ 0x400
@@ -133,29 +136,30 @@ static menu *claim_menu(HMENU h)
     menu_slots[idx].m = nullptr;
     return m;
 }
-static bool claim_menu_ptr(menu *m)
-{
-    if (!m) return false;
-    tt::ScopedLock l(menu_lock);
-    for (menu_slot &s : menu_slots) {
-        if (s.m == m) { s.m = nullptr; return true; }
-    }
-    return false;
-}
+/* the submenu an item opens; NULL when it has none or its menu was destroyed (the item keeps the old handle, as on
+ * Windows: Wine user32:menu test_subpopup_locked_by_menu) */
+static menu *sub_of(const item &i) { return i.sub ? get_menu(i.sub) : nullptr; }
 static void free_menu_claimed(menu *m)
 {
-    for (item &i : m->items) {
-        if (i.sub && claim_menu_ptr(i.sub)) free_menu_claimed(i.sub);
-    }
+    for (item &i : m->items) if (menu *s = i.sub ? claim_menu(i.sub) : nullptr) free_menu_claimed(s);
     tt::kill_magic(m->magic);
+    {   /* an open menu loop may still draw it */
+        tt::ScopedLock l(menu_lock);
+        if (menu_trackers) { menu_graveyard.push_back(m); return; }
+    }
     delete m;
 }
-static void free_menu(menu *m)
+constexpr int MAX_MENU_DEPTH = 30;   /* Wine's MAXMENUDEPTH */
+/* may an item of owner open sub: not when sub holds owner (a cycle) or is too deep */
+static bool submenu_ok(const menu *owner, const menu *sub, int depth = 1)
 {
-    if (claim_menu_ptr(m)) free_menu_claimed(m);
+    if (sub == owner || depth > MAX_MENU_DEPTH) return false;
+    for (const item &i : sub->items) if (const menu *s = sub_of(i)) if (!submenu_ok(owner, s, depth + 1)) return false;
+    return true;
 }
-/* MF_BYCOMMAND searches submenus too; *owner gets the menu holding the item */
-static item *find_item(menu *m, UINT pos, bool bypos, menu **owner = nullptr, int *index = nullptr)
+/* MF_BYCOMMAND searches submenus too, and takes an item that opens a submenu only when nothing else has the ID
+ * (its ID is its submenu's handle); *owner gets the menu holding the item */
+static item *find_item(menu *m, UINT pos, bool bypos, menu **owner = nullptr, int *index = nullptr, int depth = 0)
 {
     if (bypos) {
         if (pos >= m->items.size()) return nullptr;
@@ -163,12 +167,18 @@ static item *find_item(menu *m, UINT pos, bool bypos, menu **owner = nullptr, in
         if (index) *index = (int)pos;
         return &m->items[pos];
     }
+    item *popup = nullptr;
     for (size_t k = 0; k < m->items.size(); k++) {
         item &i = m->items[k];
-        if (i.sub) { if (item *r = find_item(i.sub, pos, false, owner, index)) return r; }
-        if (i.id == pos && !(i.sub && i.id == 0)) { if (owner) *owner = m; if (index) *index = (int)k; return &i; }
+        if (menu *s = depth < 2 * MAX_MENU_DEPTH ? sub_of(i) : nullptr) if (item *r = find_item(s, pos, false, owner, index, depth + 1)) return r;
+        if (i.id != pos) continue;
+        if (i.sub) { if (!popup) popup = &i; continue; }
+        popup = &i;
+        break;
     }
-    return nullptr;
+    if (popup && owner) *owner = m;
+    if (popup && index) *index = (int)(popup - m->items.data());
+    return popup;
 }
 static WINAPI HMENU tt_CreateMenu(void) { return menu_handle(new_menu(false)); }
 static WINAPI HMENU tt_CreatePopupMenu(void) { return menu_handle(new_menu(true)); }
@@ -187,27 +197,7 @@ static size_t insert_at(const menu *m, size_t at)
     while (at > 0 && (INT_PTR)m->items[at - 1].bmp >= 1 && (INT_PTR)m->items[at - 1].bmp <= 6) at--;
     return at;
 }
-static bool insert_flags(menu *m, UINT pos, UINT flags, UINT_PTR id, const WCHAR *text)
-{
-    item it;
-    /* as Windows turns the old flags into an item: a string item without text is a separator, a separator is
-     * grayed and disabled */
-    if (!(flags & (MF_BITMAP_ | MF_OWNERDRAW_ | MF_SEPARATOR_)) && !text) flags |= MF_SEPARATOR_;
-    if (flags & MF_SEPARATOR_) flags |= 0x3;   /* MF_GRAYED | MF_DISABLED */
-    it.type = flags & MF_TYPEMASK_; it.state = flags & MF_STATEMASK_ & ~0x80u;
-    if (flags & MF_POPUP_) { it.sub = get_menu((HMENU)id); if (it.sub) it.sub->popup = true; }
-    else it.id = (UINT)id;
-    if (flags & MF_BITMAP_) it.bmp = (HANDLE)text;
-    else if (!(flags & (MF_SEPARATOR_ | MF_OWNERDRAW_)) && text) { it.text = (const char16_t *)text; it.has_text = true; }
-    else if (flags & MF_OWNERDRAW_) it.data = (ULONG_PTR)text;
-    size_t at = m->items.size();
-    if (pos != (UINT)-1) {
-        if (flags & MF_BYPOSITION_) at = pos < m->items.size() ? pos : m->items.size();
-        else { menu *o; int k; if (find_item(m, pos, false, &o, &k)) { if (o != m) { o->items.insert(o->items.begin() + (long)insert_at(o, (size_t)k), it); return true; } at = (size_t)k; } }
-    }
-    m->items.insert(m->items.begin() + (long)insert_at(m, at), it);
-    return true;
-}
+static bool insert_flags(menu *m, UINT pos, UINT flags, UINT_PTR id, const WCHAR *text);   /* below set_info */
 static WINAPI BOOL tt_AppendMenuW(HMENU h, UINT flags, UINT_PTR id, LPCWSTR text)
 {
     menu *m = get_menu(h);
@@ -230,23 +220,15 @@ static WINAPI BOOL tt_InsertMenuA(HMENU h, UINT pos, UINT flags, UINT_PTR id, LP
     if (flags & (MF_BITMAP_ | MF_OWNERDRAW_ | MF_SEPARATOR_) || !text) return tt_InsertMenuW(h, pos, flags, id, (LPCWSTR)text);
     tt::A16 w(text); return tt_InsertMenuW(h, pos, flags, id, w.c_str());
 }
-static WINAPI BOOL tt_ModifyMenuW(HMENU h, UINT pos, UINT flags, UINT_PTR id, LPCWSTR text)
-{
-    menu *m = get_menu(h), *o; int k;
-    if (!m) { tt_set_last_error(1401); return FALSE; }
-    if (!find_item(m, pos, flags & MF_BYPOSITION_, &o, &k)) { tt_set_last_error(1456 /* ERROR_MENU_ITEM_NOT_FOUND */); return FALSE; }
-    o->items.erase(o->items.begin() + k);
-    return insert_flags(o, (UINT)k, flags | MF_BYPOSITION_, id, text);
-}
 static bool remove_item(HMENU h, UINT pos, UINT flags, bool destroy)
 {
     menu *m = get_menu(h), *o; int k;
     if (!m) { tt_set_last_error(1401); return false; }
     item *i = find_item(m, pos, flags & MF_BYPOSITION_, &o, &k);
     if (!i) { tt_set_last_error(1456); return false; }
-    menu *sub = i->sub;
+    HMENU sub = i->sub;
     o->items.erase(o->items.begin() + k);
-    if (destroy && sub) free_menu(sub);
+    if (menu *s = destroy && sub ? claim_menu(sub) : nullptr) free_menu_claimed(s);
     return true;
 }
 static WINAPI BOOL tt_RemoveMenu(HMENU h, UINT pos, UINT flags) { return remove_item(h, pos, flags, false); }
@@ -262,14 +244,16 @@ static WINAPI HMENU tt_GetSubMenu(HMENU h, int pos)
 {
     menu *m = get_menu(h);
     if (!m || pos < 0 || (size_t)pos >= m->items.size()) return nullptr;
-    return menu_handle(m->items[pos].sub);
+    return m->items[pos].sub;
 }
 static WINAPI UINT tt_GetMenuState(HMENU h, UINT pos, UINT flags)
 {
     menu *m = get_menu(h);
     item *i = m ? find_item(m, pos, flags & MF_BYPOSITION_) : nullptr;
     if (!i) return (UINT)-1;
-    if (i->sub) return ((UINT)i->sub->items.size() << 8) | MF_POPUP_ | (i->state & 0xFF) | (i->type & 0xFF);
+    menu *sub = sub_of(*i);
+    if (i->sub && !sub) return (UINT)-1;   /* destroyed */
+    if (sub) return ((UINT)sub->items.size() << 8) | MF_POPUP_ | (i->state & 0xFF) | (i->type & 0xFF);
     return i->state | i->type;
 }
 static WINAPI DWORD tt_CheckMenuItem(HMENU h, UINT pos, UINT flags)
@@ -337,41 +321,101 @@ static WINAPI UINT tt_GetMenuDefaultItem(HMENU h, UINT bypos, UINT flags)
 }
 typedef struct { UINT cbSize, fMask, fType, fState, wID; HMENU hSubMenu; HANDLE hbmpChecked, hbmpUnchecked; ULONG_PTR dwItemData; LPWSTR dwTypeData; UINT cch; HANDLE hbmpItem; } MII;
 TT_ASSERT64(sizeof(MII) == 80, "MENUITEMINFOW layout");
-static void set_info(item *i, const MII *mi, bool ansi)
+static void set_text(item *i, const void *text, bool ansi)
+{
+    i->has_text = text != nullptr;
+    if (!text) i->text.clear();
+    else if (ansi) i->text = (const char16_t *)tt::A16((const char *)text).c_str();
+    else i->text = (const char16_t *)text;
+}
+/* item i of menu owner becomes what mi says (masks checked by mii_in); false: its submenu is none, holds owner or is
+ * nested too deep */
+static bool set_info(menu *owner, item *i, const MII *mi, bool ansi)
 {
     UINT f = mi->fMask;
     if (f & MIIM_TYPE_) {   /* the old combined form: type plus string or bitmap */
-        i->type = mi->fType;
-        if (!(mi->fType & (MF_BITMAP_ | MF_SEPARATOR_ | MF_OWNERDRAW_)) && mi->dwTypeData) {
-            if (ansi) { tt::A16 w((const char *)mi->dwTypeData); i->text = (const char16_t *)w.c_str(); } else i->text = (const char16_t *)mi->dwTypeData;
-            i->has_text = true;
-        }
+        f |= MIIM_FTYPE_;
+        if (mi->fType & MF_BITMAP_) i->bmp = (HANDLE)mi->dwTypeData;
+        else if (!(mi->fType & (MF_SEPARATOR_ | MF_OWNERDRAW_))) f |= MIIM_STRING_;
     }
-    if (f & MIIM_FTYPE_) i->type = mi->fType;
-    if (f & MIIM_STRING_) {
-        if (mi->dwTypeData) { if (ansi) { tt::A16 w((const char *)mi->dwTypeData); i->text = (const char16_t *)w.c_str(); } else i->text = (const char16_t *)mi->dwTypeData; i->has_text = true; }
-        else { i->text.clear(); i->has_text = false; }
-    }
-    if (f & MIIM_STATE_) i->state = mi->fState;
+    if (f & MIIM_FTYPE_) i->type = mi->fType & MF_TYPEMASK_;
+    if (f & MIIM_STRING_) set_text(i, mi->dwTypeData, ansi);
+    if (f & MIIM_STATE_) i->state = mi->fState & MF_STATEMASK_;
     if (f & MIIM_ID_) i->id = mi->wID;
-    if (f & MIIM_SUBMENU_) { i->sub = get_menu(mi->hSubMenu); if (i->sub) i->sub->popup = true; }
+    if (f & MIIM_SUBMENU_) {
+        menu *sub = mi->hSubMenu ? get_menu(mi->hSubMenu) : nullptr;
+        if (mi->hSubMenu && !sub) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+        if (sub && !submenu_ok(owner, sub)) return false;
+        i->sub = mi->hSubMenu;
+        if (sub) sub->popup = true;
+    }
     if (f & MIIM_CHECKMARKS_) { i->checked = mi->hbmpChecked; i->unchecked = mi->hbmpUnchecked; }
     if (f & MIIM_DATA_) i->data = mi->dwItemData;
     if (f & MIIM_BITMAP_) i->bmp = mi->hbmpItem;
     if (!i->has_text && !(i->type & MF_OWNERDRAW_) && !i->bmp) i->type |= MF_SEPARATOR_;   /* nothing to show: a separator, as on Windows */
+    return true;
+}
+static void insert_item(menu *m, size_t at, const item &it) { m->items.insert(m->items.begin() + (long)insert_at(m, at), it); }
+/* the old flags of AppendMenu, InsertMenu and ModifyMenu as item information (Wine's MENU_mnu2mnuii): a text clears
+ * the bitmap and the other way round, a string item without text is a separator, a separator is grayed and
+ * disabled, the ID of an item that opens a submenu is its handle */
+static MII flags_info(UINT flags, UINT_PTR id, const WCHAR *text)
+{
+    MII mi = {};
+    mi.cbSize = sizeof mi;
+    mi.fMask = MIIM_STATE_ | MIIM_ID_ | MIIM_FTYPE_;
+    if (flags & MF_OWNERDRAW_) { mi.fMask |= MIIM_DATA_; mi.dwItemData = (ULONG_PTR)text; }
+    else if (flags & MF_BITMAP_) { mi.fMask |= MIIM_BITMAP_ | MIIM_STRING_; mi.hbmpItem = (HANDLE)text; }
+    else if (!(flags & MF_SEPARATOR_)) {
+        mi.fMask |= MIIM_BITMAP_ | MIIM_STRING_;
+        mi.dwTypeData = (LPWSTR)text;
+        if (!text) flags |= MF_SEPARATOR_;
+    }
+    if (flags & MF_POPUP_ && get_menu((HMENU)id)) { mi.fMask |= MIIM_SUBMENU_; mi.hSubMenu = (HMENU)id; }
+    if (flags & MF_SEPARATOR_) flags |= 0x3;   /* MF_GRAYED | MF_DISABLED */
+    mi.fState = flags & MF_STATEMASK_ & ~0x1000u;
+    mi.fType = flags;
+    mi.wID = (UINT)id;
+    return mi;
+}
+static bool insert_flags(menu *m, UINT pos, UINT flags, UINT_PTR id, const WCHAR *text)
+{
+    menu *o = m;
+    int k;
+    size_t at = m->items.size();
+    if (pos != (UINT)-1) {
+        if (flags & MF_BYPOSITION_) at = std::min((size_t)pos, at);
+        else if (find_item(m, pos, false, &o, &k)) at = (size_t)k;
+    }
+    MII mi = flags_info(flags, id, text);
+    item it;
+    if (!set_info(o, &it, &mi, false)) return false;
+    insert_item(o, at, it);
+    return true;
+}
+static WINAPI BOOL tt_ModifyMenuW(HMENU h, UINT pos, UINT flags, UINT_PTR id, LPCWSTR text)
+{
+    menu *m = get_menu(h), *o; int k;
+    if (!m) { tt_set_last_error(1401); return FALSE; }
+    if (!find_item(m, pos, flags & MF_BYPOSITION_, &o, &k)) { tt_set_last_error(1456 /* ERROR_MENU_ITEM_NOT_FOUND */); return FALSE; }
+    MII mi = flags_info(flags, id, text);
+    item &i = o->items[k];
+    HMENU old = i.sub;
+    if (!(mi.fMask & MIIM_SUBMENU_)) i.sub = nullptr;
+    if (!set_info(o, &i, &mi, false)) return FALSE;
+    if (old && old != mi.hSubMenu) tt_DestroyMenu(old);   /* MSDN: the replaced submenu is destroyed */
+    return TRUE;
 }
 /* What Windows answers (Wine user32:menu test_menu_iteminfo, win32u get_menu_item_info): MIIM_TYPE excludes the
  * newer STRING/FTYPE/BITMAP bits; with it a bitmap item answers the bitmap in dwTypeData and hbmpItem, an
  * owner-drawn item or separator NULL, both with cch 0 and nothing written through the caller's pointer (bug: the
  * text was copied through whatever dwTypeData held, a bitmap handle after an earlier call). A text that was
  * never set gives an empty string; cch is the length copied, or the whole length when no buffer was given */
-static BOOL get_info(const item *i, MII *mi, bool ansi)
+static void get_info(const item *i, MII *mi, bool ansi)
 {
     UINT f = mi->fMask;
-    const UINT type_mask = 0x6B64;   /* MENUITEMINFO type bits: STRING BITMAP OWNERDRAW breaks SEPARATOR RADIOCHECK RIGHT* */
     if (f & MIIM_TYPE_) {
-        if (f & (MIIM_STRING_ | MIIM_FTYPE_ | MIIM_BITMAP_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        mi->fType = i->type & type_mask;
+        mi->fType = i->type & MF_TYPEMASK_;
         INT_PTR magic = (INT_PTR)i->bmp;   /* HBMMENU_*: -1 and 1..11 are no real bitmaps */
         if (i->bmp && !(magic >= -1 && magic < 12)) mi->fType |= MF_BITMAP_;
         mi->hbmpItem = i->bmp;
@@ -394,88 +438,69 @@ static BOOL get_info(const item *i, MII *mi, bool ansi)
             } else mi->cch = len;
         }
     }
-    if (f & MIIM_FTYPE_) mi->fType = i->type & type_mask;
+    if (f & MIIM_FTYPE_) mi->fType = i->type & MF_TYPEMASK_;
     if (f & MIIM_STATE_) mi->fState = i->state;
     if (f & MIIM_ID_) mi->wID = i->id;
-    if (f & MIIM_SUBMENU_) mi->hSubMenu = menu_handle(i->sub);
+    if (f & MIIM_SUBMENU_) mi->hSubMenu = i->sub;
     if (f & MIIM_CHECKMARKS_) { mi->hbmpChecked = i->checked; mi->hbmpUnchecked = i->unchecked; }
     if (f & MIIM_DATA_) mi->dwItemData = i->data;
     if (f & MIIM_BITMAP_) mi->hbmpItem = i->bmp;
-    return TRUE;
 }
 /* MENUITEMINFO: Windows takes the current size and the pre-Windows 2000 one without hbmpItem (80/72 bytes, 48/44 on
  * i386, A and W alike); any other cbSize is ERROR_INVALID_PARAMETER before the menu is looked at, and a GET writes
  * no further than cbSize (Wine's MENU_NormalizeMenuItemInfoStruct and GetMenuItemInfo). Bug: cbSize was ignored, so
  * an old-size GET with MIIM_BITMAP wrote hbmpItem past the caller's struct and a garbage cbSize was accepted */
-static bool mii_in(const MII *mi, MII *out)
+static bool mii_in(const MII *mi, MII *out, bool set)
 {
     if (!mi || (mi->cbSize != sizeof(MII) && mi->cbSize != offsetof(MII, hbmpItem))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     memset(out, 0, sizeof *out);
     memcpy(out, mi, mi->cbSize);
     out->cbSize = sizeof *out;
+    /* MIIM_TYPE excludes the bits that replaced it; those name a bitmap with MIIM_BITMAP, not with a type */
+    if ((out->fMask & MIIM_TYPE_ && out->fMask & (MIIM_STRING_ | MIIM_FTYPE_ | MIIM_BITMAP_)) ||
+        (set && out->fMask & MIIM_FTYPE_ && out->fType & MF_BITMAP_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     return true;
 }
 static BOOL mii_get(HMENU h, UINT pos, BOOL bypos, MII *mi, bool ansi)
 {
     MII t;
-    if (!mii_in(mi, &t)) return FALSE;
+    if (!mii_in(mi, &t, false)) return FALSE;
     menu *m = get_menu(h);
     item *i = m ? find_item(m, pos, bypos) : nullptr;
     if (!i) { tt_set_last_error(1456); return FALSE; }
-    if (!get_info(i, &t, ansi)) return FALSE;
+    get_info(i, &t, ansi);
     t.cbSize = mi->cbSize;
     memcpy(mi, &t, mi->cbSize);
     return TRUE;
 }
-static WINAPI BOOL tt_InsertMenuItemW(HMENU h, UINT pos, BOOL bypos, const MII *mi_)
+static BOOL mii_insert(HMENU h, UINT pos, BOOL bypos, const MII *mi, bool ansi)
 {
     MII t;
-    if (!mii_in(mi_, &t)) return FALSE;
-    const MII *mi = &t;
+    if (!mii_in(mi, &t, true)) return FALSE;
     menu *m = get_menu(h);
     if (!m) { tt_set_last_error(1401); return FALSE; }
-    item it; set_info(&it, mi, false);
     size_t at = m->items.size();
     menu *o = m; int k;
-    if (bypos) at = pos < m->items.size() ? pos : m->items.size();
+    if (bypos) at = std::min((size_t)pos, at);
     else if (find_item(m, pos, false, &o, &k)) at = (size_t)k;
-    o->items.insert(o->items.begin() + (long)insert_at(o, at), it);
+    item it;
+    if (!set_info(o, &it, &t, ansi)) return FALSE;
+    insert_item(o, at, it);
     return TRUE;
 }
-static WINAPI BOOL tt_InsertMenuItemA(HMENU h, UINT pos, BOOL bypos, const MII *mi_)
+static BOOL mii_set(HMENU h, UINT pos, BOOL bypos, const MII *mi, bool ansi)
 {
     MII t;
-    if (!mii_in(mi_, &t)) return FALSE;
-    const MII *mi = &t;
-    menu *m = get_menu(h);
-    if (!m) { tt_set_last_error(1401); return FALSE; }
-    item it; set_info(&it, mi, true);
-    size_t at = bypos ? (pos < m->items.size() ? pos : m->items.size()) : m->items.size();
-    menu *o = m; int k;
-    if (!bypos && find_item(m, pos, false, &o, &k)) at = (size_t)k;
-    o->items.insert(o->items.begin() + (long)insert_at(o, at), it);
-    return TRUE;
-}
-static WINAPI BOOL tt_SetMenuItemInfoW(HMENU h, UINT pos, BOOL bypos, const MII *mi)
-{
-    MII t;
-    if (!mii_in(mi, &t)) return FALSE;
-    menu *m = get_menu(h);
-    item *i = m ? find_item(m, pos, bypos) : nullptr;
+    if (!mii_in(mi, &t, true)) return FALSE;
+    menu *m = get_menu(h), *o = nullptr;
+    item *i = m ? find_item(m, pos, bypos, &o) : nullptr;
     if (!i) { tt_set_last_error(1456); return FALSE; }
-    set_info(i, &t, false);
-    return TRUE;
+    return set_info(o, i, &t, ansi);
 }
-static WINAPI BOOL tt_SetMenuItemInfoA(HMENU h, UINT pos, BOOL bypos, const MII *mi)
-{
-    MII t;
-    if (!mii_in(mi, &t)) return FALSE;
-    menu *m = get_menu(h);
-    item *i = m ? find_item(m, pos, bypos) : nullptr;
-    if (!i) { tt_set_last_error(1456); return FALSE; }
-    set_info(i, &t, true);
-    return TRUE;
-}
+static WINAPI BOOL tt_InsertMenuItemW(HMENU h, UINT pos, BOOL bypos, const MII *mi) { return mii_insert(h, pos, bypos, mi, false); }
+static WINAPI BOOL tt_InsertMenuItemA(HMENU h, UINT pos, BOOL bypos, const MII *mi) { return mii_insert(h, pos, bypos, mi, true); }
+static WINAPI BOOL tt_SetMenuItemInfoW(HMENU h, UINT pos, BOOL bypos, const MII *mi) { return mii_set(h, pos, bypos, mi, false); }
+static WINAPI BOOL tt_SetMenuItemInfoA(HMENU h, UINT pos, BOOL bypos, const MII *mi) { return mii_set(h, pos, bypos, mi, true); }
 static WINAPI BOOL tt_GetMenuItemInfoW(HMENU h, UINT pos, BOOL bypos, MII *mi) { return mii_get(h, pos, bypos, mi, false); }
 static WINAPI BOOL tt_GetMenuItemInfoA(HMENU h, UINT pos, BOOL bypos, MII *mi) { return mii_get(h, pos, bypos, mi, true); }
 typedef struct { DWORD cbSize, fMask, dwStyle; UINT cyMax; HANDLE hbrBack; DWORD dwContextHelpID; ULONG_PTR dwMenuData; } MENUINFO_;
@@ -504,7 +529,7 @@ static WINAPI BOOL tt_SetMenuInfo(HMENU h, const MENUINFO_ *mi)
     if (mi->fMask & 0x04) m->help = mi->dwContextHelpID;
     if (mi->fMask & 0x08) m->mdata = mi->dwMenuData;
     if ((mi->fMask & 0x80000000) && (mi->fMask & 0x10))   /* MIM_APPLYTOSUBMENUS */
-        for (item &i : m->items) if (i.sub) tt_SetMenuInfo(menu_handle(i.sub), mi);
+        for (item &i : m->items) if (i.sub) tt_SetMenuInfo(i.sub, mi);
     return TRUE;
 }
 static WINAPI HMENU tt_GetMenu(HWND h) { tt_window *w = tt_window_get(h); return w ? w->menu : nullptr; }
@@ -523,12 +548,19 @@ static WINAPI BOOL tt_DrawMenuBar(HWND h)
     tt_window_frame_changed(h);
     return TRUE;
 }
-/* the window menu: created on first use */
+/* the window menus: created on first use, gone with their window */
+static pthread_mutex_t sys_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<std::pair<HWND, HMENU>> sys;
+void tt_menu_window_destroyed(HWND h, HMENU menu)
+{
+    if (menu) tt_DestroyMenu(menu);
+    tt::ScopedLock lk(sys_lock);
+    for (size_t k = 0; k < sys.size(); k++)
+        if (sys[k].first == h) { tt_DestroyMenu(sys[k].second); sys.erase(sys.begin() + (long)k); break; }
+}
 static WINAPI HMENU tt_GetSystemMenu(HWND h, BOOL revert)
 {
-    static pthread_mutex_t l = PTHREAD_MUTEX_INITIALIZER;
-    static std::vector<std::pair<HWND, HMENU>> sys;
-    tt::ScopedLock lk(l);
+    tt::ScopedLock lk(sys_lock);
     for (size_t k = 0; k < sys.size(); k++)
         if (sys[k].first == h) {
             if (!revert) return sys[k].second;
@@ -550,58 +582,63 @@ static WINAPI HMENU tt_GetSystemMenu(HWND h, BOOL revert)
 }
 
 /* RT_MENU: the standard template (items: WORD flags [WORD id] string) and the extended one */
-static const WORD *load_items(menu *m, const WORD *p, const WORD *end)
+/* menu templates come from a program's resources: every read is checked against the end, a text without a NUL and
+ * popups nested without end stop there. Items without text are separators, as the functions make them */
+static const WORD *load_items(menu *m, const WORD *p, const WORD *end, int depth = 0)
 {
     for (;;) {
-        if (p + 1 > end) return end;
+        if (end - p < 2) return end;
         WORD flags = *p++;
         UINT_PTR id = 0;
         if (!(flags & MF_POPUP_)) id = *p++;
-        const WCHAR *text = (const WCHAR *)p;
-        while (p < end && *p) p++;
+        std::u16string text;
+        while (p < end && *p) text += (char16_t)*p++;
         p++;
+        if (p > end) return end;
+        menu *sub = nullptr;
         if (flags & MF_POPUP_) {
-            menu *sub = new_menu(true);
-            if (sub) {
-                p = load_items(sub, p, end);
-                insert_flags(m, (UINT)-1, (flags & ~0x80u) | MF_POPUP_, (UINT_PTR)menu_handle(sub), text);
-            }
-        } else if (!flags && !id && !*text) insert_flags(m, (UINT)-1, MF_SEPARATOR_, 0, nullptr);
-        else insert_flags(m, (UINT)-1, flags & ~0x80u, id, text);
+            if (depth >= MAX_MENU_DEPTH || !(sub = new_menu(true))) return end;
+            p = load_items(sub, p, end, depth + 1);
+            id = (UINT_PTR)menu_handle(sub);
+        }
+        insert_flags(m, (UINT)-1, flags & ~0x80u, id, text.empty() && !sub ? nullptr : (const WCHAR *)text.c_str());
         if (flags & 0x80) return p;   /* MF_END */
     }
 }
-static const BYTE *load_items_ex(menu *m, const BYTE *p, const BYTE *end)
+static const BYTE *load_items_ex(menu *m, const BYTE *p, const BYTE *end, int depth = 0)
 {
     for (;;) {
         p = (const BYTE *)(((uintptr_t)p + 3) & ~(uintptr_t)3);
-        if (p + 14 > end) return end;
-        DWORD type, state, id; WORD res;
-        memcpy(&type, p, 4); memcpy(&state, p + 4, 4); memcpy(&id, p + 8, 4); memcpy(&res, p + 12, 2);
+        if (end - p < 14) return end;
+        MII mi = {};
+        WORD res;
+        memcpy(&mi.fType, p, 4); memcpy(&mi.fState, p + 4, 4); memcpy(&mi.wID, p + 8, 4); memcpy(&res, p + 12, 2);
         p += 14;
-        const WCHAR *text = (const WCHAR *)p;
-        while (p + 1 < end && (p[0] || p[1])) p += 2;
-        p += 2;
-        item it; it.type = type; it.state = state; it.id = id;
-        if (*text) { it.text = (const char16_t *)text; it.has_text = true; }
+        std::u16string text;
+        char16_t ch = 0;
+        while (end - p >= 2 && (memcpy(&ch, p, 2), p += 2, ch)) text += ch;
+        mi.fMask = MIIM_FTYPE_ | MIIM_STATE_ | MIIM_ID_ | MIIM_STRING_;
+        if (!text.empty()) mi.dwTypeData = (LPWSTR)text.c_str();
         if (res & 1) {   /* a popup: a help id, then its items */
             p = (const BYTE *)(((uintptr_t)p + 3) & ~(uintptr_t)3);
-            p += 4;
-            menu *sub = new_menu(true);
-            if (sub) p = load_items_ex(sub, p, end);
-            it.sub = sub;
+            menu *sub = depth < MAX_MENU_DEPTH && end - p >= 4 ? new_menu(true) : nullptr;
+            if (!sub) return end;
+            p = load_items_ex(sub, p + 4, end, depth + 1);
+            mi.fMask |= MIIM_SUBMENU_; mi.hSubMenu = menu_handle(sub);
         }
-        m->items.push_back(it);
+        item it;
+        if (set_info(m, &it, &mi, false)) m->items.push_back(it);
         if (res & 0x80) return p;
     }
 }
 static HMENU menu_from_template(const void *t, size_t size)
 {
     const WORD *w = (const WORD *)t;
+    if (size < 4 || w[1] > size - 4) return nullptr;
     menu *m = new_menu(false);
     if (!m) return nullptr;
     if (w[0] == 1) load_items_ex(m, (const BYTE *)t + 4 + w[1], (const BYTE *)t + size);
-    else load_items(m, w + 2 + w[1] / 2, (const WORD *)((const BYTE *)t + size));
+    else load_items(m, w + 2 + w[1] / 2, (const WORD *)((const BYTE *)t + (size & ~(size_t)1)));
     return menu_handle(m);
 }
 static WINAPI HMENU tt_LoadMenuW(HINSTANCE inst, LPCWSTR name)
@@ -611,6 +648,7 @@ static WINAPI HMENU tt_LoadMenuW(HINSTANCE inst, LPCWSTR name)
     if (!t) { tt_set_last_error(1814); return nullptr; }
     return menu_from_template(t, size);
 }
+HMENU tt_menu_load(HINSTANCE inst, const WCHAR *name) { return tt_LoadMenuW(inst, name); }
 static WINAPI HMENU tt_LoadMenuA(HINSTANCE inst, LPCSTR name)
 {
     if (IS_INTRESOURCE(name)) return tt_LoadMenuW(inst, (LPCWSTR)name);
@@ -852,6 +890,17 @@ void paint_popup(menu *m, HWND owner, HDC dc, int sel)
 
 struct level { menu *m; HWND wnd; int sel; };
 struct tracker {
+    tracker() { tt::ScopedLock l(menu_lock); menu_trackers++; }
+    ~tracker()
+    {
+        std::vector<menu *> dead;
+        {
+            tt::ScopedLock l(menu_lock);
+            if (!--menu_trackers) dead.swap(menu_graveyard);
+        }
+        for (menu *m : dead) delete m;
+    }
+    tracker(const tracker &) = delete;
     HWND owner = nullptr;          /* gets the notifications and the command */
     HWND barwnd = nullptr;         /* the window whose menu bar is tracked, or none (TrackPopupMenu) */
     menu *bar = nullptr;
@@ -999,13 +1048,13 @@ void open_sub(tracker *t, size_t lv, bool first)
     if (l.sel < 0) return;
     item &i = l.m->items[l.sel];
     if (!i.sub || grayed(i)) return;
-    if (t->pops.size() > lv + 1 && t->pops[lv + 1].m == i.sub) return;
+    if (t->pops.size() > lv + 1 && t->pops[lv + 1].m == sub_of(i)) return;
     close_from(t, lv + 1);
     level &l2 = t->pops[lv];
     RECT wr; window_rect(l2.wnd, &wr);
     const RECT &ir = l2.m->items[l2.sel].rect;
     RECT a = { wr.left + ir.left, wr.top + ir.top, wr.left + ir.right, wr.top + ir.bottom };
-    menu *sub = l2.m->items[l2.sel].sub;
+    menu *sub = sub_of(l2.m->items[l2.sel]);
     if (open_popup(t, sub, 0, 0, &a, l2.sel) && first) select_item(t, t->pops.size() - 1, first_selectable(sub, -1, 1), false);
 }
 /* the bar item idx becomes the selection; its popup opens when `open` */
@@ -1023,7 +1072,7 @@ void select_bar(tracker *t, int idx, bool open, bool first)
     RECT br = bar_screen_rect(t->barwnd);
     layout_bar(t->bar, t->barwnd, br.right - br.left);
     int x = br.left + t->bar->items[idx].rect.left, y = br.top + t->bar->items[idx].rect.bottom;
-    menu *sub = t->bar->items[idx].sub;
+    menu *sub = sub_of(t->bar->items[idx]);
     if (open_popup(t, sub, x, y, nullptr, idx) && first) select_item(t, 0, first_selectable(sub, -1, 1), false);
 }
 void execute(tracker *t, menu *m, int idx)
@@ -1077,7 +1126,7 @@ void mouse(tracker *t, UINT msg, POINT pt)
     }
     if (move || down) {
         if (idx < 0) return;
-        if ((size_t)lv + 1 < t->pops.size() && t->pops[lv + 1].m != t->pops[lv].m->items[idx].sub) close_from(t, (size_t)lv + 1);
+        if ((size_t)lv + 1 < t->pops.size() && t->pops[lv + 1].m != sub_of(t->pops[lv].m->items[idx])) close_from(t, (size_t)lv + 1);
         select_item(t, (size_t)lv, idx, true);
         if (t->pops[lv].m->items[idx].sub) open_sub(t, (size_t)lv, false);
         return;
@@ -1142,7 +1191,8 @@ void key(tracker *t, WPARAM vk)
         if (t->pops.empty()) { if (t->bar && t->bar_sel >= 0) select_bar(t, t->bar_sel, true, true); return; }
         level &l = t->pops.back();
         if (l.sel < 0) return;
-        if (l.m->items[l.sel].sub) open_sub(t, t->pops.size() - 1, true);
+        if (sub_of(l.m->items[l.sel])) open_sub(t, t->pops.size() - 1, true);
+        else if (l.m->items[l.sel].sub) t->done = true;   /* its submenu was destroyed */
         else execute(t, l.m, l.sel);
         return;
     }
@@ -1178,13 +1228,20 @@ bool run(tracker *t)
     tracker *outer = cur;
     cur = t;
     set_capture(t->owner);
+    bool idle = false;
     while (!t->done) {
         MSG m;
         if (!peek(&m, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
             if (get_capture() != t->owner) break;   /* someone else took the mouse */
+            if (!idle) {   /* once per wait, the owner may post what the menu waits for (Wine user32:menu hung there) */
+                idle = true;
+                if (notify_ok(t)) send(t->owner, 0x0121 /* WM_ENTERIDLE */, 2 /* MSGF_MENU */, t->pops.empty() ? 0 : (LPARAM)t->pops.back().wnd);
+                continue;
+            }
             wait_input(0xFFFFFFFF);
             continue;
         }
+        idle = false;
         if (m.message == 0x0012 /* WM_QUIT */) { UI("user32", PostQuitMessage, void (WINAPI *)(int)); PostQuitMessage_((int)m.wParam); break; }
         if (tt_msg_filter(&m, 2 /* MSGF_MENU */)) continue;
         if ((m.message >= 0x0200 && m.message <= 0x0209) || (m.message >= 0x00A0 && m.message <= 0x00A9)) { mouse(t, m.message, m.pt); continue; }
