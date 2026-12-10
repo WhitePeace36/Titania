@@ -2985,7 +2985,7 @@ static NTSTATUS_ nt_free_virtual_memory_impl(HANDLE p, void **base, SIZE_T *size
     memcpy(&req_size, size, sizeof req_size);
     pid_t pid;
     if (NTSTATUS_ st = vm_target(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) return st;
-    SIZE_T n = type == 0x8000 /* MEM_RELEASE: the whole allocation */ ? 0 : req_size;
+    SIZE_T n = req_size;
     if (pid) {
         uint64_t wb_b = 0, wb_s = 0; NTSTATUS ntst = 0;
         DWORD err = tt_hbroker_vm(pid, TT_VM_FREE, (uintptr_t)req_base, n, type, 0, 0, &wb_b, NULL, &ntst, &wb_s);

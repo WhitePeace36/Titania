@@ -396,10 +396,9 @@ bool zero_bits_limit(ULONG_PTR zb, uintptr_t *hi)
 /* NtAllocateVirtualMemory with address requirements */
 NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_REQ &req)
 {
-    API(va, "kernel32", VirtualAlloc, void *(WINAPI *VirtualAlloc_t)(void *, SIZE_T, DWORD, DWORD));
-    KeepLastError keep;
-    /* the pages the range touches: from the start of base's page (a new reservation: of its 64 KiB unit) */
-    uintptr_t want = (uintptr_t)*base, start = want & ~(uintptr_t)((type & MEM_RESERVE_) ? 0xFFFF : 0xFFF);
+    /* the pages the range touches: from the start of base's page (a new reservation: of its 64 KiB unit,
+     * except MEM_REPLACE_PLACEHOLDER which replaces a 4 KiB-aligned split placeholder) */
+    uintptr_t want = (uintptr_t)*base, start = want & ~(uintptr_t)(((type & MEM_RESERVE_) && !(type & 0x4000 /* MEM_REPLACE_PLACEHOLDER */)) ? 0xFFFF : 0xFFF);
     /* beyond user space (bug: tried like any address, and reported as a conflict) */
     if (want > tt_max_app_address()) return ST_INVALID_PARAMETER_2;
     if (want && *size > tt_max_app_address() - want + 1) return ST_INVALID_PARAMETER_4;
@@ -413,6 +412,7 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
      * requirements this reserved new memory (MEM_RESERVE was or'ed in); without them VirtualAlloc mapped some. */
     if (!want && !(type & (MEM_COMMIT_ | MEM_RESERVE_))) return ST_CONFLICTING_ADDRESSES;
     void *r = NULL;
+    DWORD va_err = 0;
     if (constrained) {
         uintptr_t lo = (uintptr_t)req.LowestStartingAddress, hi = req.HighestEndingAddress ? (uintptr_t)req.HighestEndingAddress : tt_max_app_address();
         SIZE_T align = req.Alignment ? req.Alignment : 0x10000;
@@ -424,18 +424,22 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
             uintptr_t at = tries || top_down ? 0 : gap_hint(lo, hi, n, align);
             if (!at) at = find_gap(lo, hi, n, align, top_down);
             if (!at) return ST_NO_MEMORY;
-            r = va((void *)at, n, type | MEM_RESERVE_, prot);
+            r = tt_virtual_alloc((void *)at, n, type | MEM_RESERVE_, prot, &va_err);
             if (r == (void *)at && !top_down) gap_used(lo, hi, at + n);
             if (r && r != (void *)at) {   /* never outside the requirements */
-                API(vf, "kernel32", VirtualFree, BOOL (WINAPI *VirtualFree_t)(void *, SIZE_T, DWORD));
-                vf(r, 0, 0x8000 /* MEM_RELEASE */); r = NULL;
-            } else if (!r && tt_get_last_error() != ERROR_INVALID_ADDRESS) break;   /* not a lost race */
+                tt_virtual_free(r, 0, 0x8000 /* MEM_RELEASE */); r = NULL;
+            } else if (!r && va_err != ERROR_INVALID_ADDRESS) break;   /* not a lost race */
         }
         if (!r) return ST_NO_MEMORY;
-    } else r = va(want ? (void *)start : NULL, n, type, prot);
+    } else r = tt_virtual_alloc(want ? (void *)start : NULL, n, type, prot, &va_err);
     /* a given address that cannot be had: taken (also when only its 64 KiB unit is), or not reserved for a commit.
      * Bug: every failure at an address read as that conflict, a commit the system has no memory for too. */
-    if (!r) return want && tt_get_last_error() == ERROR_INVALID_ADDRESS ? ST_CONFLICTING_ADDRESSES : ST_NO_MEMORY;
+    if (!r) {
+        if (va_err == ERROR_INVALID_ADDRESS) return want ? ST_CONFLICTING_ADDRESSES : ST_NO_MEMORY;
+        if (va_err == 50 /* ERROR_NOT_SUPPORTED */) return ST_NOT_SUPPORTED;
+        if (va_err == ERROR_INVALID_PARAMETER) return ST_INVALID_PARAMETER;
+        return ST_NO_MEMORY;
+    }
     *base = r; *size = n;
     return ST_SUCCESS;
 }
@@ -1168,7 +1172,8 @@ static NTSTATUS nt_allocate_virtual_memory_impl(HANDLE process, void **base, ULO
     if (!zero_bits_limit(zero_bits, &limit)) return ST_INVALID_PARAMETER_3;
     const ULONG known = MEM_COMMIT_ | MEM_RESERVE_ | 0x80000 /* MEM_RESET */ | 0x1000000 /* MEM_RESET_UNDO */ | 0x100000 /* MEM_TOP_DOWN */ |
                         0x200000 /* MEM_WRITE_WATCH */ | 0x400000 /* MEM_PHYSICAL */ | 0x20000000 /* MEM_LARGE_PAGES */;
-    if ((type & ~known) || !(type & (MEM_COMMIT_ | MEM_RESERVE_ | 0x80000 | 0x1000000))) return ST_INVALID_PARAMETER_5;   /* AT_ROUND_TO_PAGE, placeholders: not here */
+    if (type & (0x40000 /* MEM_RESERVE_PLACEHOLDER */ | 0x4000 /* MEM_REPLACE_PLACEHOLDER */)) return ST_INVALID_PARAMETER;
+    if ((type & ~known) || !(type & (MEM_COMMIT_ | MEM_RESERVE_ | 0x80000 | 0x1000000))) return ST_INVALID_PARAMETER_5;   /* AT_ROUND_TO_PAGE: not here */
     if ((type & (MEM_COMMIT_ | MEM_RESERVE_)) && !tt_valid_alloc_prot(prot)) return ST_INVALID_PAGE_PROTECTION;
     ADDR_REQ req = {};
     if (limit && !local_base) {   /* with an address the caller chose, zero_bits places nothing */
@@ -1210,15 +1215,12 @@ static NTSTATUS nt_allocate_virtual_memory_ex_impl(HANDLE process, void **base, 
     if (NTSTATUS st = ext_params(params, count, &req)) return st;
     if (type & (0x40000 /* MEM_RESERVE_PLACEHOLDER */ | 0x4000 /* MEM_REPLACE_PLACEHOLDER */)) {
         /* Placeholders: reserved with MEM_RESERVE | MEM_RESERVE_PLACEHOLDER and PAGE_NOACCESS, replaced at their
-         * address with MEM_RESERVE [| MEM_COMMIT] | MEM_REPLACE_PLACEHOLDER; other combinations are invalid.
-         * Titania has no placeholders yet (splitting, replacing, preserving on unmap). Bug: the flags were
-         * passed on and the caller got an ordinary reservation that it could neither split nor replace;
-         * a clean failure lets programs take their path for systems without placeholders. */
+         * address with MEM_RESERVE [| MEM_COMMIT] [| MEM_WRITE_WATCH] | MEM_REPLACE_PLACEHOLDER. */
         bool reserve = type & 0x40000, replace = type & 0x4000;
         if (reserve == replace || !(type & MEM_RESERVE_)) return ST_INVALID_PARAMETER;
         if (reserve && ((type & MEM_COMMIT_) || prot != 1 /* PAGE_NOACCESS */)) return ST_INVALID_PARAMETER;
         if (replace && !local_base) return ST_INVALID_PARAMETER;
-        return ST_NOT_SUPPORTED;
+        if (pid) return ST_NOT_SUPPORTED;
     }
     if (pid) {   /* another process: an upper limit can be placed there; a lower one or an alignment not (yet) */
         if (req.LowestStartingAddress || req.Alignment) return ST_NOT_SUPPORTED;

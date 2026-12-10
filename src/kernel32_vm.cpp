@@ -1376,6 +1376,39 @@ static void *vm_map_locked(void *addr, size_t size, int prot, bool top_down, uin
 /* give memory from vm_map_locked back (all of it). anon: nothing but the anonymous memory of vm_map_locked was
  * ever mapped there (no view, no image). */
 static int vm_test_remap_fail;   /* TITANIA_VM_TEST=remapfail (tests): the re-reservation below fails as it does at vm.max_map_count */
+static bool region_overlaps_locked(uintptr_t lo, uintptr_t hi)
+{
+    region_node *cur = region_root, *cand = NULL;
+    while (cur) {
+        if ((uintptr_t)cur->r.base < hi) { cand = cur; cur = cur->right; }
+        else cur = cur->left;
+    }
+    return cand && (uintptr_t)cand->r.base + cand->r.size > lo;
+}
+/* Release a page-aligned subrange [a, a+sz) already erased from the region tree.
+ * Only returns a 64 KiB pool unit to vm_give once zero regions remain in that unit,
+ * so freeing one split placeholder never clobbers its neighbor in the same 64 KiB block. */
+static void vm_release_subrange_locked(uint8_t *a, size_t sz, bool anon)
+{
+    uintptr_t lo = (uintptr_t)a, hi = lo + sz;
+    uintptr_t u_lo = lo & ~(uintptr_t)0xFFFFu, u_hi = up64k(hi);
+    if (vm_npool && vm_pool_of(u_lo, u_hi) >= 0) {
+        bool remapped = !__builtin_expect(vm_test_remap_fail, 0) &&
+                        mmap(a, sz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
+        if (!remapped) {
+            bool ok = anon && madvise(a, sz, MADV_DONTNEED) == 0 && mprotect(a, sz, PROT_NONE) == 0;
+            if (!ok) {
+                mprotect(a, sz, PROT_NONE);
+                return;
+            }
+        }
+        for (uintptr_t u = u_lo; u < u_hi; u += 0x10000) {
+            if (!region_overlaps_locked(u, u + 0x10000)) vm_give(u, u + 0x10000);
+        }
+    } else {
+        munmap(a, sz);
+    }
+}
 static void vm_unmap_locked(void *addr, size_t size, bool anon = false)
 {
     uintptr_t a = (uintptr_t)addr, e = up64k(a + size);
@@ -1561,7 +1594,7 @@ static void *alloc_new_locked(void *hint, size_t size, DWORD type, DWORD prot, u
             errno = ENOTSUP;
             return NULL;
         }
-        uint8_t rflags = (type & 0x400000) ? 2 : 0;   /* 2: MEM_PHYSICAL (AWE reservation) */
+        uint8_t rflags = (type & 0x400000) ? 2 : (type & 0x40000 /* MEM_RESERVE_PLACEHOLDER */) ? 4 : 0;   /* 2: AWE, 4: placeholder */
         region_insert((region){ ((uint8_t*)res), ((uint8_t*)res), size, (type & MEM_COMMIT) ? prot : 0, MEM_PRIVATE, prot, (DWORD)((type & MEM_COMMIT) ? MEM_COMMIT : MEM_RESERVE), rflags });
     }
     return res;
@@ -1633,12 +1666,39 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
     if ((type & 0x400000) && (!(type & MEM_RESERVE) || (type & MEM_COMMIT))) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
     mem_lock_enter();
     void *res = NULL;
+    if (type & 0x4000 /* MEM_REPLACE_PLACEHOLDER */) {
+        uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
+        if (!addr || !(type & MEM_RESERVE) || a != (uint8_t *)addr) { mem_lock_leave(); *err = ERROR_INVALID_PARAMETER; return NULL; }
+        region_node *n = region_find(a);
+        if (!n || !(n->r.flags & 4) || n->r.base != a || n->r.alloc_base != a || n->r.size != size) {
+            mem_lock_leave(); *err = 487 /* ERROR_INVALID_ADDRESS */; return NULL;
+        }
+        extern bool tt_write_watch_add(void *base, size_t size);
+        extern void tt_write_watch_remove(void *base);
+        if ((type & 0x200000) && !tt_write_watch_add(a, size)) {
+            mem_lock_leave(); *err = 50 /* ERROR_NOT_SUPPORTED */; return NULL;
+        }
+        if (type & MEM_COMMIT) {
+            if (mmap(a, size, win_to_prot(prot), MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+                if (type & 0x200000) tt_write_watch_remove(a);
+                mem_lock_leave(); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL;
+            }
+        }
+        n->r.flags = 8;   /* replaced placeholder: MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER may revert it */
+        n->r.alloc_prot = prot;
+        n->r.state = (type & MEM_COMMIT) ? MEM_COMMIT : MEM_RESERVE;
+        n->r.prot = (type & MEM_COMMIT) ? prot : 0;
+        mem_lock_leave();
+        return a;
+    }
     if (addr && !(type & MEM_RESERVE)) {
         /* commit (part of) an existing reservation */
         uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
         region_node *n = region_find(a);
         size = (((uintptr_t)addr + bytes + 0xFFF) & ~0xFFFul) - (uintptr_t)a;   /* the pages the range touches (bug: an address inside a page lost the last one) */
         if (!n || !range_in_allocation(n, a, size, false)) { mem_lock_leave(); *err = (487 /* ERROR_INVALID_ADDRESS */); return NULL; }
+        /* Placeholders cannot be committed directly without MEM_REPLACE_PLACEHOLDER (STATUS_CONFLICTING_ADDRESSES) */
+        if (n->r.flags & 4) { mem_lock_leave(); *err = 487 /* ERROR_INVALID_ADDRESS */; return NULL; }
         /* AWE MEM_PHYSICAL reservations cannot be committed with VirtualAlloc (use MapUserPhysicalPages) */
         if (n->r.flags & 2) { mem_lock_leave(); *err = ERROR_INVALID_PARAMETER; return NULL; }
         /* SEC_NO_CHANGE (flags & 1): block protection changes via VirtualAlloc(MEM_COMMIT) on both
@@ -1679,6 +1739,10 @@ static __attribute__((noinline, cold)) void trace_valloc_fail(void *addr, SIZE_T
 }
 WINAPI void *tt_k32::tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD prot)
 {
+    if (type & (0x40000 /* MEM_RESERVE_PLACEHOLDER */ | 0x4000 /* MEM_REPLACE_PLACEHOLDER */)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
     DWORD e;
     void *r = tt_virtual_alloc(addr, size, type, prot, &e);
     if (!r) {
@@ -1748,6 +1812,10 @@ NTSTATUS tt_vm_status(DWORD err, int op)
 }
 static WINAPI void *tt_VirtualAllocEx(HANDLE p, void *a, SIZE_T s, DWORD t, DWORD pr)
 {
+    if (t & (0x40000 /* MEM_RESERVE_PLACEHOLDER */ | 0x4000 /* MEM_REPLACE_PLACEHOLDER */)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
     pid_t pid; DWORD e = tt_vm_target(p, 0x8 /* PROCESS_VM_OPERATION */, &pid);
     if (e) { tt_set_last_error(e); return NULL; }
     if (!pid) return tt_VirtualAlloc(a, s, t, pr);
@@ -1763,27 +1831,117 @@ static WINAPI void *tt_VirtualAllocEx(HANDLE p, void *a, SIZE_T s, DWORD t, DWOR
 NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, SIZE_T *out_size)
 {
     vm_change changed_;   /* (when it returns) */
-    if (!addr || (type != MEM_RELEASE && type != MEM_DECOMMIT)) return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
+    constexpr DWORD MEM_COALESCE_PH = 0x1u, MEM_PRESERVE_PH = 0x2u;
+    if (!addr) return (NTSTATUS)0xC000000D;
+    bool valid_type = (type == MEM_RELEASE) || (type == MEM_DECOMMIT) ||
+                      (type == (MEM_RELEASE | MEM_PRESERVE_PH)) ||
+                      (type == (MEM_RELEASE | MEM_COALESCE_PH));
+    if (!valid_type) return (NTSTATUS)0xC00000F2;   /* STATUS_INVALID_PARAMETER_4 */
+    if ((type & (MEM_PRESERVE_PH | MEM_COALESCE_PH)) && !size) return (NTSTATUS)0xC00000F1;   /* STATUS_INVALID_PARAMETER_3 */
     mem_lock_enter();
-    region_node *n = region_find(addr);
+    uint8_t *a_pg = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
+    region_node *n = region_find(a_pg);
     if (!n) { mem_lock_leave(); return (NTSTATUS)0xC00000A0; }                               /* STATUS_MEMORY_NOT_ALLOCATED */
     if (n->r.type == 0x1000000 /* MEM_IMAGE */ || n->r.type == 0x40000 /* MEM_MAPPED */) { mem_lock_leave(); return (NTSTATUS)0xC000000D; }
     void *awe_released_base = nullptr;
     size_t awe_released_size = 0;
     void *wb_base = NULL; SIZE_T wb_size = 0;
-    if (type & MEM_RELEASE) {
+    if (type == (MEM_RELEASE | MEM_PRESERVE_PH)) {
+        if ((uintptr_t)addr + size < (uintptr_t)addr || (uintptr_t)addr + size > ~(uintptr_t)0 - 0xFFFul) {
+            mem_lock_leave(); return (NTSTATUS)0xC0000018;
+        }
+        SIZE_T sz = (((uintptr_t)addr + size + 0xFFFul) & ~0xFFFul) - (uintptr_t)a_pg;
+        if (n->r.flags & 4) {
+            /* Split a placeholder into 2 or 3 independent placeholders */
+            uint8_t *ob = n->r.base, *oe = ob + n->r.size;
+            if (a_pg < ob || a_pg + sz > oe || (a_pg == ob && sz == n->r.size)) {
+                mem_lock_leave(); return (NTSTATUS)0xC0000018;   /* STATUS_CONFLICTING_ADDRESSES */
+            }
+            region_erase(n);
+            if (a_pg > ob) region_insert((region){ ob, ob, (size_t)(a_pg - ob), 0, MEM_PRIVATE, 1, MEM_RESERVE, 4 });
+            region_insert((region){ a_pg, a_pg, sz, 0, MEM_PRIVATE, 1, MEM_RESERVE, 4 });
+            if (a_pg + sz < oe) region_insert((region){ a_pg + sz, a_pg + sz, (size_t)(oe - (a_pg + sz)), 0, MEM_PRIVATE, 1, MEM_RESERVE, 4 });
+            wb_base = a_pg; wb_size = sz;
+        } else if (n->r.flags & 8) {
+            /* Revert a placeholder-replaced private allocation back to a placeholder */
+            uint8_t *ab = n->r.alloc_base;
+            size_t total = 0;
+            for (region_node *k = region_find(ab); k && k->r.alloc_base == ab; k = region_next(k)) {
+                uint8_t *e = k->r.base + k->r.size;
+                if ((size_t)(e - ab) > total) total = (size_t)(e - ab);
+            }
+            if (a_pg != ab || sz != total) { mem_lock_leave(); return (NTSTATUS)0xC0000018; }
+            if (mmap(ab, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
+                mem_lock_leave(); return (NTSTATUS)0xC0000017;
+            }
+            extern void tt_write_watch_remove(void *base);
+            tt_write_watch_remove(ab);
+            for (region_node *k = region_find(ab); k && k->r.alloc_base == ab; ) { region_node *nxt = region_next(k); region_erase(k); k = nxt; }
+            region_insert((region){ ab, ab, total, 0, MEM_PRIVATE, 1, MEM_RESERVE, 4 });
+            wb_base = ab; wb_size = total;
+        } else {
+            mem_lock_leave(); return (NTSTATUS)0xC0000018;   /* STATUS_CONFLICTING_ADDRESSES */
+        }
+    } else if (type == (MEM_RELEASE | MEM_COALESCE_PH)) {
+        if ((uintptr_t)addr + size < (uintptr_t)addr || (uintptr_t)addr + size > ~(uintptr_t)0 - 0xFFFul) {
+            mem_lock_leave(); return (NTSTATUS)0xC0000018;
+        }
+        SIZE_T sz = (((uintptr_t)addr + size + 0xFFFul) & ~0xFFFul) - (uintptr_t)a_pg;
+        uint8_t *cur = a_pg, *end = a_pg + sz;
+        size_t cnt = 0;
+        for (region_node *k = n; k && cur < end; k = region_next(k)) {
+            if (k->r.base != cur || k->r.type != MEM_PRIVATE || !(k->r.flags & 4) || k->r.base + k->r.size > end) break;
+            cur += k->r.size;
+            cnt++;
+        }
+        if (cur != end || cnt < 2) { mem_lock_leave(); return (NTSTATUS)0xC0000018; }   /* STATUS_CONFLICTING_ADDRESSES */
+        for (region_node *k = n; cnt > 0; cnt--) { region_node *nxt = region_next(k); region_erase(k); k = nxt; }
+        region_insert((region){ a_pg, a_pg, sz, 0, MEM_PRIVATE, 1, MEM_RESERVE, 4 });
+        wb_base = a_pg; wb_size = sz;
+    } else if (type & MEM_RELEASE) {
         uint8_t *ab = n->r.alloc_base;
-        if (size) { mem_lock_leave(); return (NTSTATUS)0xC000000D; }
-        if ((uint8_t *)addr != ab) { mem_lock_leave(); return (NTSTATUS)0xC000009F; }             /* STATUS_FREE_VM_NOT_AT_BASE */
+        region_node *first = region_find(ab);
         size_t total = 0;
-        for (region_node *k = n; k && k->r.alloc_base == ab; k = region_next(k)) { uint8_t *e = k->r.base + k->r.size; if ((size_t)(e - ab) > total) total = e - ab; }
-        if (n->r.flags & 2) { awe_released_base = ab; awe_released_size = total; }
-        if (tt_debug > 1) TT_TRACE("VirtualFree(%p): release %p+%#zx (region %p+%#zx type %#x)\n", addr, ab, total, n->r.base, n->r.size, n->r.type);
-        vm_unmap_locked(ab, total, true);
-        extern void tt_write_watch_remove(void *base);
-        tt_write_watch_remove(ab);
-        for (region_node *k = n; k && k->r.alloc_base == ab; ) { region_node *nxt = region_next(k); region_erase(k); k = nxt; }
-        wb_base = ab; wb_size = total;
+        for (region_node *k = first; k && k->r.alloc_base == ab; k = region_next(k)) { uint8_t *e = k->r.base + k->r.size; if ((size_t)(e - ab) > total) total = e - ab; }
+        if (!size) {
+            if (a_pg != ab) { mem_lock_leave(); return (NTSTATUS)0xC000009F; }             /* STATUS_FREE_VM_NOT_AT_BASE */
+            if (n->r.flags & 2) { awe_released_base = ab; awe_released_size = total; }
+            if (tt_debug > 1) TT_TRACE("VirtualFree(%p): release %p+%#zx (region %p+%#zx type %#x)\n", addr, ab, total, n->r.base, n->r.size, n->r.type);
+            extern void tt_write_watch_remove(void *base);
+            tt_write_watch_remove(ab);
+            for (region_node *k = first; k && k->r.alloc_base == ab; ) { region_node *nxt = region_next(k); region_erase(k); k = nxt; }
+            vm_release_subrange_locked(ab, total, true);
+            wb_base = ab; wb_size = total;
+        } else {
+            if ((uintptr_t)addr + size < (uintptr_t)addr || (uintptr_t)addr + size > ~(uintptr_t)0 - 0xFFFul) {
+                mem_lock_leave(); return (NTSTATUS)0xC000001A;
+            }
+            SIZE_T sz = (((uintptr_t)addr + size + 0xFFFul) & ~0xFFFul) - (uintptr_t)a_pg;
+            if (!range_in_allocation(n, a_pg, sz, false)) { mem_lock_leave(); return (NTSTATUS)0xC000001A; }   /* STATUS_UNABLE_TO_FREE_VM */
+            if (a_pg == ab && sz == total) {
+                if (n->r.flags & 2) { awe_released_base = ab; awe_released_size = total; }
+                extern void tt_write_watch_remove(void *base);
+                tt_write_watch_remove(ab);
+                for (region_node *k = first; k && k->r.alloc_base == ab; ) { region_node *nxt = region_next(k); region_erase(k); k = nxt; }
+                vm_release_subrange_locked(ab, total, true);
+                wb_base = ab; wb_size = total;
+            } else {
+                /* Partial MEM_RELEASE within an allocation (e.g. NtFreeVirtualMemory on a placeholder) */
+                uint8_t *end = a_pg + sz;
+                for (region_node *k = first; k && k->r.alloc_base == ab; ) {
+                    region_node *nxt = region_next(k);
+                    uint8_t *kb = k->r.base, *ke = kb + k->r.size;
+                    if (ke <= a_pg || kb >= end) { k = nxt; continue; }
+                    region r = k->r;
+                    region_erase(k);
+                    if (kb < a_pg) region_insert((region){ kb, (r.flags & 4) ? kb : r.alloc_base, (size_t)(a_pg - kb), r.prot, r.type, r.alloc_prot, r.state, r.flags });
+                    if (ke > end) region_insert((region){ end, (r.flags & 4) ? end : r.alloc_base, (size_t)(ke - end), r.prot, r.type, r.alloc_prot, r.state, r.flags });
+                    k = nxt;
+                }
+                vm_release_subrange_locked(a_pg, sz, true);
+                wb_base = a_pg; wb_size = sz;
+            }
+        }
     } else {
         if (n->r.flags & 2) { mem_lock_leave(); return (NTSTATUS)0xC000000D; }
         SIZE_T req_size = size;
@@ -1840,9 +1998,10 @@ static __attribute__((noinline, cold)) void trace_vfree_fail(void *addr, SIZE_T 
 }
 WINAPI BOOL tt_k32::tt_VirtualFree(void *addr, SIZE_T size, DWORD type)
 {
+    if (type == MEM_RELEASE && size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     NTSTATUS st = tt_virtual_free(addr, size, type);
     if (!st) return TRUE;
-    DWORD err = st == (NTSTATUS)0xC000000D ? ERROR_INVALID_PARAMETER :
+    DWORD err = (st == (NTSTATUS)0xC000000D || st == (NTSTATUS)0xC00000F1 || st == (NTSTATUS)0xC00000F2) ? ERROR_INVALID_PARAMETER :
                 st == (NTSTATUS)0xC0000017 ? ERROR_NOT_ENOUGH_MEMORY : 487 /* ERROR_INVALID_ADDRESS */;
     if (__builtin_expect(tt_debug >= 2, 0))
         trace_vfree_fail(addr, size, type, st, err, __builtin_return_address(0));
@@ -1851,6 +2010,7 @@ WINAPI BOOL tt_k32::tt_VirtualFree(void *addr, SIZE_T size, DWORD type)
 }
 static WINAPI BOOL tt_VirtualFreeEx(HANDLE p, void *a, SIZE_T s, DWORD t)
 {
+    if (t == MEM_RELEASE && s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     pid_t pid; DWORD e = tt_vm_target(p, 0x8 /* PROCESS_VM_OPERATION */, &pid);
     if (e) { tt_set_last_error(e); return FALSE; }
     if (!pid) return tt_VirtualFree(a, s, t);
