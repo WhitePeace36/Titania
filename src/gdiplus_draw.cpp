@@ -1197,6 +1197,7 @@ static WINAPI GpStatus tt_GdipGetImageGraphicsContext(GpImage *img, GpGraphics *
     if (!img || !out) return InvalidParameter;
     GpBitmap *b = (GpBitmap *)img;
     if (b->fmt & 0x10000) return OutOfMemory;   /* Windows: no Graphics on an indexed bitmap */
+    if (b->fmt == PF_16bppGrayScale) return OutOfMemory;   /* Windows: no Graphics on 16bppGrayScale */
     if (b->meta && !gp_meta_recording(b)) return OutOfMemory;   /* a metafile that is not recording */
     if (!wic_can_convert(b->pf, pf_pbgra()) || !wic_can_convert(pf_pbgra(), b->pf)) return NotImplemented;
     GpGraphics *g = new GpGraphics();
@@ -1424,6 +1425,7 @@ static void line_transform(GpBrush *b, const GpPointF &a, const GpPointF &e)
 {
     REAL cx = b->rect.X + b->rect.Width / 2, cy = b->rect.Y + b->rect.Height / 2;
     REAL dx = e.X - a.X, dy = e.Y - a.Y, h = sqrtf(dx * dx + dy * dy);
+    if (h == 0) return;
     REAL c = dx / h, sn = dy / h;
     REAL wr = (fabsf(c) * b->rect.Width + fabsf(sn) * b->rect.Height) / b->rect.Width;
     REAL hr = (fabsf(sn) * b->rect.Width + fabsf(c) * b->rect.Height) / b->rect.Height;
@@ -1441,8 +1443,7 @@ static GpBrush *new_line_brush(const GpRectF &r, ARGB c1, ARGB c2, INT wrap)
 }
 static WINAPI GpStatus tt_GdipCreateLineBrush(const GpPointF *p1, const GpPointF *p2, ARGB c1, ARGB c2, INT wrap, GpBrush **out)
 {
-    if (!p1 || !p2 || !out || wrap < 0 || wrap > WrapModeClamp) return InvalidParameter;
-    if (wrap == WrapModeClamp) return InvalidParameter;   /* Windows: a gradient brush cannot clamp */
+    if (!p1 || !p2 || !out || wrap == WrapModeClamp) return InvalidParameter;   /* Windows: a gradient brush cannot clamp */
     if (p1->X == p2->X && p1->Y == p2->Y) return OutOfMemory;   /* Windows */
     GpRectF r = { std::min(p1->X, p2->X), std::min(p1->Y, p2->Y), fabsf(p1->X - p2->X), fabsf(p1->Y - p2->Y) };
     if (r.Width == 0) { r.X -= r.Height / 2; r.Width = r.Height; }
@@ -1460,7 +1461,7 @@ static WINAPI GpStatus tt_GdipCreateLineBrushI(const GpPoint *p1, const GpPoint 
 }
 static WINAPI GpStatus tt_GdipCreateLineBrushFromRectWithAngle(const GpRectF *r, ARGB c1, ARGB c2, REAL angle, BOOL scalable, INT wrap, GpBrush **out)
 {
-    if (!r || !out || wrap < 0 || wrap >= WrapModeClamp) return InvalidParameter;
+    if (!r || !out || wrap == WrapModeClamp) return InvalidParameter;   /* Windows: only WrapModeClamp is rejected */
     if (!r->Width || !r->Height) return OutOfMemory;
     double a = fmod(angle, 360);
     if (a < 0) a += 360;

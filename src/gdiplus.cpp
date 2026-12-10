@@ -63,7 +63,8 @@ IWICImagingFactory2_ *factory() { return gp_factory(); }
 struct fmt_map { PixelFormat gp; const GUID *wic; };
 const fmt_map fmts[] = {
     { PF_1bppIndexed, &GUID_WICPixelFormat1bppIndexed }, { PF_4bppIndexed, &GUID_WICPixelFormat4bppIndexed },
-    { PF_8bppIndexed, &GUID_WICPixelFormat8bppIndexed }, { PF_16bppRGB555, &GUID_WICPixelFormat16bppBGR555 },
+    { PF_8bppIndexed, &GUID_WICPixelFormat8bppIndexed }, { PF_16bppGrayScale, &GUID_WICPixelFormat16bppGray },
+    { PF_16bppRGB555, &GUID_WICPixelFormat16bppBGR555 },
     { PF_16bppRGB565, &GUID_WICPixelFormat16bppBGR565 }, { PF_16bppARGB1555, &GUID_WICPixelFormat16bppBGRA5551 },
     { PF_24bppRGB, &GUID_WICPixelFormat24bppBGR }, { PF_32bppRGB, &GUID_WICPixelFormat32bppBGR },
     { PF_32bppARGB, &GUID_WICPixelFormat32bppBGRA }, { PF_32bppPARGB, &GUID_WICPixelFormat32bppPBGRA },
@@ -71,7 +72,7 @@ const fmt_map fmts[] = {
 bool known_format(PixelFormat f)
 {
     switch (f) {
-    case PF_16bppGrayScale: case PF_48bppRGB: case PF_64bppARGB: case PF_64bppPARGB: case PF_32bppCMYK: return true;
+    case PF_48bppRGB: case PF_64bppARGB: case PF_64bppPARGB: case PF_32bppCMYK: return true;
     }
     return gp_wic_format(f) != nullptr;
 }

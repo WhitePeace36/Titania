@@ -92,11 +92,10 @@ struct GpMeta {
     HANDLE emf = nullptr;
     UINT mtype = MetafileTypeEmf;
     MetafileHeader_ hdr{};
-    /* recording: the EMF is made from the pixels when the recording Graphics goes */
+    /* recording: EMF DC created while ref HDC is alive (caller may DeleteDC(ref) before ending recording) */
     bool recording = false;
-    HDC ref = nullptr;
+    HDC rec_dc = nullptr;
     RECTL_ frame{};               /* 0.01 mm */
-    std::u16string file, desc;
     IStream_ *stream = nullptr;
     UINT dl_limit = 96;
     /* enumeration: the records GdipPlayMetafileRecord played; malloc'd, a failed growth is OutOfMemory (review 261
@@ -302,6 +301,10 @@ GpMeta *gp_meta_clone(const GpMeta *m)
 void gp_meta_free(GpMeta *m)
 {
     if (!m) return;
+    if (m->rec_dc) {
+        HANDLE h = gdi().CloseEnhMetaFile(m->rec_dc);
+        if (h) gdi().DeleteEnhMetaFile(h);
+    }
     if (m->emf) gdi().DeleteEnhMetaFile(m->emf);
     if (m->stream) m->stream->Release();
     delete m;
@@ -312,14 +315,18 @@ void gp_meta_end_recording(GpBitmap *b)
     GpMeta *m = b->meta;
     if (!m || !m->recording) return;
     m->recording = false;
+    HDC dc = m->rec_dc;
+    m->rec_dc = nullptr;
+    if (!dc) return;
     const Gdi &g = gdi();
     /* malloc: without memory the metafile stays empty (no EMF), not std::terminate (review 261 M3) */
     size_t pn;
     wic_buf px, mask;
-    if (!wic_alloc_size(b->w, b->h, 4, &pn) || !px.alloc(pn) || !mask.alloc(pn)) return;
-    HDC dc = g.CreateEnhMetaFileW(m->ref, m->file.empty() ? nullptr : (const WCHAR *)m->file.c_str(), &m->frame,
-                                  m->desc.empty() ? nullptr : (const WCHAR *)m->desc.c_str());
-    if (!dc) return;
+    if (!wic_alloc_size(b->w, b->h, 4, &pn) || !px.alloc(pn) || !mask.alloc(pn)) {
+        HANDLE h = g.CloseEnhMetaFile(dc);
+        if (h) g.DeleteEnhMetaFile(h);
+        return;
+    }
     /* the pixels as a DIB over the frame in the reference device's pixels */
     INT stride = b->stride;
     for (UINT y = 0; y < b->h; y++) memcpy(px.p + (size_t)y * b->w * 4, b->bits + (intptr_t)y * stride, (size_t)b->w * 4);
@@ -423,12 +430,30 @@ static GpStatus record(const WCHAR *file, IStream_ *stream, HDC ref, INT type, c
     h.X = round_i(frame.left / 2540.0 * dpix); h.Y = round_i(frame.top / 2540.0 * dpiy);
     h.Width = round_i(((double)frame.right - frame.left) / 2540.0 * dpix); h.Height = round_i(((double)frame.bottom - frame.top) / 2540.0 * dpiy);
     if (h.Width <= 0 || h.Height <= 0) return GenericError;
+    /* Populate initial EMF header device metrics (non-zero szlMillimeters prevents 0/0 FP faults before close). */
+    {
+        UINT32 iType = 1, nSize = 88, dSig = 0x464D4520, nVer = 0x10000;
+        LONG dev[2] = { hres > 0 ? hres : 96, vres > 0 ? vres : 96 };
+        LONG mm[2] = { hmm > 0 ? hmm : 25, vmm > 0 ? vmm : 25 };
+        memcpy(h.u.Emf + 0, &iType, 4);
+        memcpy(h.u.Emf + 4, &nSize, 4);
+        memcpy(h.u.Emf + 24, &frame, 16);
+        memcpy(h.u.Emf + 40, &dSig, 4);
+        memcpy(h.u.Emf + 44, &nVer, 4);
+        memcpy(h.u.Emf + 72, dev, 8);
+        memcpy(h.u.Emf + 80, mm, 8);
+    }
+    /* Create the EMF recording DC now while ref is guaranteed alive (Windows allows DeleteDC(ref) immediately after). */
+    HDC rec_dc = g.CreateEnhMetaFileW(ref, file, &frame, desc);
+    if (!rec_dc) return InvalidParameter;
     GpStatus st = new_metafile(nullptr, h, MetafileTypeEmf, out);
-    if (st != Ok) return st;
+    if (st != Ok) {
+        HANDLE eh = g.CloseEnhMetaFile(rec_dc);
+        if (eh) g.DeleteEnhMetaFile(eh);
+        return st;
+    }
     GpMeta *m = (*out)->meta;
-    m->recording = true; m->ref = ref; m->frame = frame;
-    if (file) m->file = (const char16_t *)file;
-    if (desc) m->desc = (const char16_t *)desc;
+    m->recording = true; m->rec_dc = rec_dc; m->frame = frame;
     if (stream) { stream->AddRef(); m->stream = stream; }
     (*out)->flags &= ~0x40000u;
     return Ok;
