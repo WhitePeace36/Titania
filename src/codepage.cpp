@@ -815,12 +815,15 @@ static inline const char *cp_next(const cp_table *t, const char *s)
 }
 static inline const char *cp_prev(const cp_table *t, const char *start, const char *ptr)
 {
-    /* Windows looks backwards only and never reads from start (Wine user32:wsprintf test_CharPrevA: a NULL or
-     * wild start gives ptr - 1, a NUL before ptr is not a stop, ptr <= start gives ptr): the byte two back
-     * being a lead byte makes the previous character two bytes */
+    /* Looks backwards only and never reads from start (Wine user32:wsprintf test_CharPrevA: a NULL or wild start
+     * gives ptr - 1, a NUL before ptr is no stop, ptr <= start gives ptr). Most trail bytes are in the lead range
+     * too, so the bytes before ptr - 1 decide by their run of lead range bytes: an odd run makes the last one a
+     * lead byte and the previous character two bytes */
     if (ptr <= start) return ptr;
-    if (t && t->maxchar == 2 && ptr >= start + 2 && tt_cp_lead(t, (unsigned char)ptr[-2])) return ptr - 2;
-    return ptr - 1;
+    const char *p = ptr - 1;
+    bool two = false;
+    if (t && t->maxchar == 2) for (const char *q = p; q > start && tt_cp_lead(t, (unsigned char)q[-1]); q--) two = !two;
+    return two ? p - 1 : p;
 }
 const char *tt_cp_next_char(unsigned cp, const char *s) { return cp_next(conv_table(cp), s); }
 static WINAPI LPSTR tt_CharNextA(LPCSTR s) { return (LPSTR)cp_next(tt_acp_table, s); }

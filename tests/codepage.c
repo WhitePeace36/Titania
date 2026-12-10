@@ -362,6 +362,12 @@ static void test_charnext(void)
     static const char t[] = "\x82\x82\x82\xa0";
     CHECK(CharPrevExA(932, t, t + 2, 0) == t);
     CHECK(CharPrevExA(932, t, t + 4, 0) == t + 2);
+    /* most trail bytes are in the lead range: the run of such bytes decides (a path's trailing backslash) */
+    static const char bs[] = "\xB0\xA1\\", two[] = "\xB0\xA1\xB0\xA2";
+    CHECK(CharPrevExA(936, bs, bs + 3, 0) == bs + 2);
+    CHECK(CharPrevExA(936, two, two + 4, 0) == two + 2);
+    CHECK(CharPrevExA(936, two, two + 2, 0) == two);
+    CHECK(CharPrevExA(932, t, t + 3, 0) == t + 2);
     CHECK(CharNextA("") != NULL);
     if (IsDBCSLeadByte(0x82)) CHECK(CharNextA(s + 1) == s + 3);
     else CHECK(CharNextA(s + 1) == s + 2);
