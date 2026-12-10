@@ -1356,6 +1356,22 @@ void serve(Conn &c, DWORD client)
         msg_start(w);
         int32_t st = S_OK;
         switch (h.type) {
+        case M_GETCLASS: {   /* iid: the class; payload: the interface */
+            GUID iid = r.v<GUID>();
+            long apt = 0;
+            HRESULT hr = S_OK;
+            tt::IUnknown *obj = tt_com_remote_class(h.iid, iid, &apt, &hr);
+            if (obj) {
+                ObjRef ref;
+                hr = tt_orpc_export_class(obj, iid, client, apt, &ref);
+                obj->Release();
+                if (hr >= 0) w.v(ref);
+            }
+            st = hr;
+            if (st < 0) msg_start(w);
+            send_msg(c.fd, w, M_REPLY, 0, h.iid, 0, 0, st);
+            break;
+        }
         case M_CALL: {
             pthread_mutex_lock(&exp_lock);
             Export *e = find_export_locked(h.oid);
@@ -1416,22 +1432,6 @@ void serve(Conn &c, DWORD client)
                 unhold_locked(e);
             }
             send_msg(c.fd, w, M_REPLY, h.oid, h.iid, 0, 0, st < 0 ? st : S_OK);
-            break;
-        }
-        case M_GETCLASS: {   /* iid: the class; payload: the interface */
-            GUID iid = r.v<GUID>();
-            long apt = 0;
-            HRESULT hr = S_OK;
-            tt::IUnknown *obj = tt_com_remote_class(h.iid, iid, &apt, &hr);
-            if (obj) {
-                ObjRef ref;
-                hr = tt_orpc_export_class(obj, iid, client, apt, &ref);
-                obj->Release();
-                if (hr >= 0) w.v(ref);
-            }
-            st = hr;
-            if (st < 0) msg_start(w);
-            send_msg(c.fd, w, M_REPLY, 0, h.iid, 0, 0, st);
             break;
         }
         default: return;

@@ -844,40 +844,47 @@ public:
     {
         (void)dither;
         if (!s || !dst) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
-        if (src) return WINCODEC_ERR_WRONGSTATE;
-        GUID g;
-        HRESULT hr = s->GetPixelFormat(&g);
-        if (FAILED(hr)) return hr;
-        const wic_pf *a = wic_pf_find(g), *b = wic_pf_find(*dst);
-        if (!a || !b) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
-        if (a != b && !wic_can_convert(a, b)) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
-        if (a->flags & PF_INDEXED) {
-            IWICPalette_ *p; wic_create_palette(&p);
-            hr = s->CopyPalette(p);
-            if (SUCCEEDED(hr)) spal = wic_palette_get(p);
-            p->Release();
-            if (FAILED(hr) && a != b) return hr;
-        }
-        if (b->flags & PF_INDEXED) {
-            if (pal) dpal = wic_palette_get(pal, &dpal_type);
-            else if (pal_type == WICBitmapPaletteTypeCustom) {
-                if (!(a->flags & PF_INDEXED)) return E_INVALIDARG;
-                dpal = spal;
-            } else if (pal_type == WICBitmapPaletteTypeMedianCut) {
-                wic_buf px; UINT w, h, st;
-                if (FAILED(hr = wic_read_source(s, wic_pf_find(GUID_WICPixelFormat32bppBGRA), px, w, h, st))) return hr;
-                dpal = wic_median_cut(px.p, st, w, h, 1u << std::min<UINT>(8, b->bpp), threshold > 0);
-            } else {
-                bool ok; dpal = wic_predefined_palette(pal_type, threshold > 0, &ok);
-                if (!ok) return E_INVALIDARG;
-                dpal_type = pal_type;
-            }
-            if (dpal.size() > (1u << b->bpp)) dpal.resize(1u << b->bpp);
-        }
         s->AddRef();
-        src = s; spf = a; dpf = b; thr = threshold;
-        return S_OK;
+        IWICPalette_ *p = nullptr;
+        HRESULT res = S_OK;
+        {
+            tt::ScopedLock l(lock);
+            GUID g;
+            const wic_pf *a = nullptr, *b = nullptr;
+            if (src) res = WINCODEC_ERR_WRONGSTATE;
+            else if (FAILED(res = s->GetPixelFormat(&g))) {}
+            else if (!(a = wic_pf_find(g)) || !(b = wic_pf_find(*dst))) res = WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+            else if (a != b && !wic_can_convert(a, b)) res = WINCODEC_ERR_UNSUPPORTEDOPERATION;
+            if (SUCCEEDED(res) && (a->flags & PF_INDEXED)) {
+                wic_create_palette(&p);
+                HRESULT hr = s->CopyPalette(p);
+                if (SUCCEEDED(hr)) spal = wic_palette_get(p);
+                if (FAILED(hr) && a != b) res = hr;
+            }
+            if (SUCCEEDED(res) && (b->flags & PF_INDEXED)) {
+                if (pal) dpal = wic_palette_get(pal, &dpal_type);
+                else if (pal_type == WICBitmapPaletteTypeCustom) {
+                    if (!(a->flags & PF_INDEXED)) res = E_INVALIDARG;
+                    else dpal = spal;
+                } else if (pal_type == WICBitmapPaletteTypeMedianCut) {
+                    wic_buf px; UINT w, h, st;
+                    HRESULT hr = wic_read_source(s, wic_pf_find(GUID_WICPixelFormat32bppBGRA), px, w, h, st);
+                    if (FAILED(hr)) res = hr;
+                    else dpal = wic_median_cut(px.p, st, w, h, 1u << std::min<UINT>(8, b->bpp), threshold > 0);
+                } else {
+                    bool ok; dpal = wic_predefined_palette(pal_type, threshold > 0, &ok);
+                    if (!ok) res = E_INVALIDARG;
+                    else dpal_type = pal_type;
+                }
+                if (SUCCEEDED(res) && dpal.size() > (1u << b->bpp)) dpal.resize(1u << b->bpp);
+            }
+            if (SUCCEEDED(res)) {
+                src = s; spf = a; dpf = b; thr = threshold;
+            }
+        }
+        if (p) p->Release();
+        if (FAILED(res)) s->Release();
+        return res;
     }
     HRESULT WINAPI CanConvert(const GUID *s, const GUID *d, BOOL *can) override
     {

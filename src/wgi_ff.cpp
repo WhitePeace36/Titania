@@ -521,26 +521,42 @@ public:
         *op = nullptr;
         Effect *e = nullptr;
         if (!fx || fx->QueryInterface(IID_TtWgiEffect, (void **)&e) != S_OK || !e) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
-        tt::ScopedLock el(e->lock);
-        /* loaded on another motor: Windows' code for this is undocumented and unobserved here; E_INVALIDARG as for a bad effect */
-        if (e->motor && e->motor != this) { e->Release(); return E_INVALIDARG; }
-        /* loaded here already: succeeds without a second slot (its parameters are on the device since each set) */
-        if (e->motor) { e->Release(); return complete(op, false, LOAD_SUCCEEDED); }
-        if (!supports(e)) { e->Release(); return complete(op, false, LOAD_NOT_SUPPORTED); }
-        struct ff_effect fe;
-        e->slot = -1;
-        e->build(&fe, master);
-        int r = tt_joy_ff_upload(joy, &fe);
-        if (r < 0) {
-            e->Release();
-            if (r == -ENOSPC) return complete(op, false, LOAD_STORAGE_FULL);
-            if (r == -EINVAL || r == -EOPNOTSUPP) return complete(op, false, LOAD_NOT_SUPPORTED);
-            return complete(op, false, 0, r == -ENODEV ? E_DEVICE_NOT_CONNECTED : E_FAIL);
+        bool release_e = true;
+        HRESULT hr = S_OK;
+        bool async_result = false;
+        int32_t status = LOAD_SUCCEEDED;
+        HRESULT async_err = S_OK;
+        {
+            tt::ScopedLock l(lock);
+            tt::ScopedLock el(e->lock);
+            /* loaded on another motor: Windows' code for this is undocumented and unobserved here; E_INVALIDARG as for a bad effect */
+            if (e->motor && e->motor != this) {
+                hr = E_INVALIDARG;
+            } else if (e->motor) {
+                /* loaded here already: succeeds without a second slot (its parameters are on the device since each set) */
+                async_result = true; status = LOAD_SUCCEEDED;
+            } else if (!supports(e)) {
+                async_result = true; status = LOAD_NOT_SUPPORTED;
+            } else {
+                struct ff_effect fe;
+                e->slot = -1;
+                e->build(&fe, master);
+                int r = tt_joy_ff_upload(joy, &fe);
+                if (r < 0) {
+                    async_result = true;
+                    if (r == -ENOSPC) status = LOAD_STORAGE_FULL;
+                    else if (r == -EINVAL || r == -EOPNOTSUPP) status = LOAD_NOT_SUPPORTED;
+                    else { status = 0; async_err = (r == -ENODEV ? E_DEVICE_NOT_CONNECTED : E_FAIL); }
+                } else {
+                    e->motor = this; e->slot = r; e->playing = false;
+                    loaded.push_back(e);   /* keeps the reference */
+                    release_e = false;
+                    async_result = true; status = LOAD_SUCCEEDED;
+                }
+            }
         }
-        e->motor = this; e->slot = r; e->playing = false;
-        loaded.push_back(e);   /* keeps the reference */
-        return complete(op, false, LOAD_SUCCEEDED);
+        if (release_e) e->Release();
+        return async_result ? complete(op, false, status, async_err) : hr;
     }
     HRESULT pause(bool on)
     {

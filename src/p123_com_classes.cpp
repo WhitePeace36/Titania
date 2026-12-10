@@ -795,14 +795,18 @@ public:
         *ppEnum = nullptr;
         auto *c = new (std::nothrow) VariantEnumObj();
         if (!c) return E_OUTOFMEMORY;
-        ScopedLock lk(&mu_);
-        c->pos_ = pos_;
-        for (const VARIANT &v : items_) {
-            VARIANT copy;
-            tt_VariantInit(&copy);
-            if (tt_VariantCopy(&copy, &v) < 0) { c->Release(); return E_OUTOFMEMORY; }
-            c->items_.push_back(copy);
+        bool ok = true;
+        {
+            ScopedLock lk(&mu_);
+            c->pos_ = pos_;
+            for (const VARIANT &v : items_) {
+                VARIANT copy;
+                tt_VariantInit(&copy);
+                if (tt_VariantCopy(&copy, &v) < 0) { ok = false; break; }
+                c->items_.push_back(copy);
+            }
         }
+        if (!ok) { c->Release(); return E_OUTOFMEMORY; }
         *ppEnum = c;
         return S_OK;
     }
@@ -2806,13 +2810,18 @@ public:
             old_p->Release();
         }
         c->set_parent(this);
-        ScopedLock lk(&mu_);
-        if (std::find(children_.begin(), children_.end(), c) != children_.end()) {
-            c->Release();
-            return S_OK;
+        bool dup = false;
+        {
+            ScopedLock lk(&mu_);
+            if (std::find(children_.begin(), children_.end(), c) != children_.end()) {
+                dup = true;
+            } else if (lIndex < 0 || (size_t)lIndex >= children_.size()) {
+                children_.push_back(c);
+            } else {
+                children_.insert(children_.begin() + lIndex, c);
+            }
         }
-        if (lIndex < 0 || (size_t)lIndex >= children_.size()) children_.push_back(c);
-        else children_.insert(children_.begin() + lIndex, c);
+        if (dup) c->Release();
         return S_OK;
     }
     HRESULT WINAPI removeChild(IXMLElement_ *pChildElem) override

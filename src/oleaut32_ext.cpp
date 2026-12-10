@@ -3144,15 +3144,17 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
         ti->tkind = tkind;
         ti->name = szName;
         ti->AddRef(); /* list owns one ref, caller gets one ref */
+        bool full = false;
         {
             tt::ScopedLock l(lock);
-            if (types.size() >= 0xFFFFu) {
-                ti->owner = nullptr;
-                ti->Release();
-                ti->Release();
-                return E_OUTOFMEMORY;
-            }
-            types.push_back(ti);
+            if (types.size() >= 0xFFFFu) full = true;
+            else types.push_back(ti);
+        }
+        if (full) {
+            ti->owner = nullptr;
+            ti->Release();
+            ti->Release();
+            return E_OUTOFMEMORY;
         }
         *ppCTInfo = ti;
         return S_OK;
