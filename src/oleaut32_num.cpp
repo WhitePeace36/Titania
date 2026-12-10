@@ -390,6 +390,7 @@ static WINAPI HRESULT tt_VarI8FromDec(const DECIMAL_ *x, LONGLONG *out)
 }
 static WINAPI HRESULT tt_VarI4FromDec(const DECIMAL_ *x, LONG *out)
 {
+    if (!out) return E_INVALIDARG;
     LONGLONG v; HRESULT hr = tt_VarI8FromDec(x, &v);
     if (hr < 0) return hr;
     if (v < INT32_MIN || v > INT32_MAX) return DISP_E_OVERFLOW;

@@ -889,9 +889,12 @@ public:
     ~BlockReader() { for (auto *b : blocks) b->Release(); owner->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
     {
-        if (!o) return E_POINTER;
-        if (iid == IID_IWICMetadataBlockReader) { AddRef(); *o = this; return S_OK; }
-        return owner->QueryInterface(iid, o);   /* a tear-off: the owner is the identity */
+        if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
+        *o = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IWICMetadataBlockReader) { AddRef(); *o = this; return S_OK; }
+        return owner->QueryInterface(*piid, o);   /* a tear-off: the owner is the identity */
     }
     HRESULT WINAPI GetContainerFormat(GUID *g) override { if (!g) return E_INVALIDARG; *g = container; return S_OK; }
     HRESULT WINAPI GetCount(UINT *n) override { if (!n) return E_INVALIDARG; *n = (UINT)blocks.size(); return S_OK; }

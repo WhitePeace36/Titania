@@ -165,9 +165,12 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_POINTER;
-        if (iid == IID_IShellExtInit_) { *out = &ext_init_; AddRef(); return S_OK; }
-        if (iid == IID_IObjectWithSite_) { *out = &object_site_; AddRef(); return S_OK; }
-        return qi(iid, out, { &IID_IContextMenu_, &IID_IContextMenu2_, &IID_IContextMenu3_ });
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IShellExtInit_) { *out = &ext_init_; AddRef(); return S_OK; }
+        if (*piid == IID_IObjectWithSite_) { *out = &object_site_; AddRef(); return S_OK; }
+        return qi(*piid, out, { &IID_IContextMenu_, &IID_IContextMenu2_, &IID_IContextMenu3_ });
     }
 
     HRESULT WINAPI QueryContextMenu(HANDLE menu, UINT index, UINT first, UINT last, UINT flags) override

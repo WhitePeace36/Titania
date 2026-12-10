@@ -599,8 +599,12 @@ public:
     ~ProcessorService() { dev_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_IDirectXVideoMemoryConfiguration) { *out = &mem_config_; AddRef(); return S_OK; }
-        return qi(iid, out, { &IID_IDirectXVideoAccelerationService, &IID_IDirectXVideoProcessorService });
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IDirectXVideoMemoryConfiguration) { *out = &mem_config_; AddRef(); return S_OK; }
+        return qi(*piid, out, { &IID_IDirectXVideoAccelerationService, &IID_IDirectXVideoProcessorService });
     }
     HRESULT WINAPI CreateSurface(UINT w, UINT h, UINT n, UINT fmt, UINT pool, DWORD, DWORD type, void **s, HANDLE *sh) override
     { return create_surfaces(dev_, w, h, n, fmt, pool, type, s, sh); }

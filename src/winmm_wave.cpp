@@ -1667,9 +1667,11 @@ public:
     MixerEvents(DWORD t, DWORD_PTR c, HANDLE h) : cb_type(t), cb(c), hmx(h) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown_ || iid == IID_IAudioSessionEvents_) { *out = this; AddRef(); return S_OK; }
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IUnknown_ || *piid == IID_IAudioSessionEvents_) { *out = this; AddRef(); return S_OK; }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&ref_, 1, __ATOMIC_ACQ_REL); }

@@ -1036,9 +1036,12 @@ public:
     ~PropSetStg() { stg->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IPropertySetStorage) { AddRef(); *out = this; return S_OK; }
-        return stg->QueryInterface(iid, out);   /* the storage's identity */
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IPropertySetStorage) { AddRef(); *out = this; return S_OK; }
+        return stg->QueryInterface(*piid, out);   /* the storage's identity */
     }
     HRESULT WINAPI Create(const GUID *pfmtid, const GUID *clsid, DWORD flags, DWORD mode, IPropertyStorage_ **out) override
     {

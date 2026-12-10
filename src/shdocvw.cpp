@@ -516,11 +516,13 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
-        if (iid == IID_IUnknown || iid == IID_IUniformResourceLocatorW_) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IUnknown || *piid == IID_IUniformResourceLocatorW_) {
             *out = static_cast<IUniformResourceLocatorW_shdoc *>(this);
-        } else if (iid == IID_IUniformResourceLocatorA_) {
+        } else if (*piid == IID_IUniformResourceLocatorA_) {
             *out = static_cast<IUniformResourceLocatorA_shdoc *>(&urla_);
-        } else if (iid == IID_IPersist_ || iid == IID_IPersistFile_) {
+        } else if (*piid == IID_IPersist_ || *piid == IID_IPersistFile_) {
             *out = static_cast<IPersistFile_shdoc *>(&persist_);
         } else {
             return E_NOINTERFACE;

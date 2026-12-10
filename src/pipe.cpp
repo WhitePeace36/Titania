@@ -1143,7 +1143,14 @@ static BOOL pipe_pid(HANDLE h, ULONG *pid, bool want_client)
 }
 static WINAPI BOOL tt_GetNamedPipeClientProcessId(HANDLE h, ULONG *pid) { return pipe_pid(h, pid, true); }
 static WINAPI BOOL tt_GetNamedPipeServerProcessId(HANDLE h, ULONG *pid) { return pipe_pid(h, pid, false); }
-static WINAPI BOOL tt_GetNamedPipeClientSessionId(HANDLE h, ULONG *id) { ULONG pid; if (!pipe_pid(h, &pid, true)) return FALSE; *id = tt_process_session(pid); return TRUE; }
+static WINAPI BOOL tt_GetNamedPipeClientSessionId(HANDLE h, ULONG *id)
+{
+    ULONG pid;
+    if (!pipe_pid(h, &pid, true)) return FALSE;
+    if (!id) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *id = tt_process_session(pid);
+    return TRUE;
+}
 /* no buffer: the server function fails with ERROR_INSUFFICIENT_BUFFER, the client function faults (both as Windows) */
 static WINAPI BOOL tt_GetNamedPipeServerSessionId(HANDLE h, ULONG *id)
 {

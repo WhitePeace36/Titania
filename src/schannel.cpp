@@ -876,6 +876,7 @@ static WINAPI SECURITY_STATUS tt_AcquireCredentialsHandleA(const char *principal
 { (void)principal; (void)logon; (void)fn; (void)arg; return acquire(package ? package : "", use, auth, cred, expiry); }
 static WINAPI SECURITY_STATUS tt_FreeCredentialsHandle(SecHandle *h)
 {
+    if (!h) return SEC_E_INVALID_HANDLE;
     sch_cred *c = get_cred(h);
     if (!c) return SEC_E_INVALID_HANDLE;
     SSL_CTX_free(c->ssl_ctx);   /* reference-counted: live contexts keep it */

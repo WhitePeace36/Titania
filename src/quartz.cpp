@@ -239,6 +239,19 @@ struct FilterBox {
         }
     }
 };
+struct ComBoxQ {
+    LONG refs = 1;
+    tt::IUnknown *p;
+    explicit ComBoxQ(tt::IUnknown *u) : p(u) {}
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void unpin()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (p) p->Release();
+            delete this;
+        }
+    }
+};
 struct Entry { IBaseFilter_ *f; FilterBox *box; WCHAR name[128]; };
 struct Event { LONG code; LONG_PTR p1, p2; };
 struct RenderResult { int ok = 0, failed = 0, failed_audio = 0, failed_video = 0; bool unsupported = false; };
@@ -314,11 +327,11 @@ public:
     GraphObjectWithSite ows_{ this, this };
     GraphVersionImpl gv_{ this, this };
     GraphVideoFrameStep vfs_{ this, this };
-    tt::IUnknown *site_ = nullptr;
+    ComBoxQ *site_ = nullptr;
     LONG version_ = 0;
     std::optional<tt_com_mta_hold> mta_;   /* CLSID_FilterGraph's worker thread keeps the MTA: filters make objects on their streaming threads */
     std::vector<Entry> filters_;     /* in order of addition */
-    IReferenceClock_ *clock_ = nullptr;
+    ComBoxQ *clock_ = nullptr;
     bool clock_chosen_ = false;      /* the application set a clock (or none) */
     FILTER_STATE state_ = State_Stopped;
     REFERENCE_TIME start_ = 0, pause_stream_ = 0;
@@ -356,8 +369,8 @@ public:
             release_all(pins);
         }
         for (auto &e : filters_) { e.f->JoinFilterGraph(nullptr, nullptr); if (e.box) e.box->unpin(); }
-        if (site_) site_->Release();
-        if (clock_) clock_->Release();
+        if (site_) site_->unpin();
+        if (clock_) clock_->unpin();
         if (ev_handle_) w32.CloseHandle(ev_handle_);
     }
     HRESULT inner_qi(const GUID &iid, void **out)
@@ -389,38 +402,49 @@ public:
     HRESULT WINAPI AddFilter(IBaseFilter_ *filter, const WCHAR *name) override
     {
         if (!filter) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (find(filter)) return E_INVALIDARG;   /* already in this graph */
-        Entry e;
-        e.f = filter;
-        HRESULT ret = S_OK;
-        if (name && *name) {
-            wcopy(e.name, 128, name);
-            if (name_taken(e.name)) {   /* "name 0001" */
-                size_t n = 0; while (n < 122 && e.name[n]) n++;
-                for (int i = 1; i < 10000; i++) {
-                    WCHAR suffix[6] = { ' ', (WCHAR)('0' + i / 1000), (WCHAR)('0' + i / 100 % 10), (WCHAR)('0' + i / 10 % 10), (WCHAR)('0' + i % 10), 0 };
-                    memcpy(e.name + n, suffix, sizeof suffix);
-                    if (!name_taken(e.name)) break;
-                }
-                ret = VFW_S_DUPLICATE_NAME;
-            }
-        } else {
-            for (int i = 1; i < 10000; i++) {
-                WCHAR gen[5] = { (WCHAR)('0' + i / 1000), (WCHAR)('0' + i / 100 % 10), (WCHAR)('0' + i / 10 % 10), (WCHAR)('0' + i % 10), 0 };
-                wcopy(e.name, 128, gen);
-                if (!name_taken(e.name)) break;
-            }
-        }
         FilterBox *box = new (std::nothrow) FilterBox(filter);
         if (!box) return E_OUTOFMEMORY;
-        HRESULT hr = filter->JoinFilterGraph(this, e.name);
-        if (hr < 0) { delete box; return hr; }
         filter->AddRef();
-        e.box = box;
-        if (clock_chosen_ || clock_) filter->SetSyncSource(clock_);
-        filters_.push_back(e);
-        __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE);
+        HRESULT ret = S_OK;
+        bool adopted = false;
+        {
+            tt::ScopedLock l(lock_);
+            if (find(filter)) {
+                ret = E_INVALIDARG;   /* already in this graph */
+            } else {
+                Entry e;
+                e.f = filter;
+                if (name && *name) {
+                    wcopy(e.name, 128, name);
+                    if (name_taken(e.name)) {   /* "name 0001" */
+                        size_t n = 0; while (n < 122 && e.name[n]) n++;
+                        for (int i = 1; i < 10000; i++) {
+                            WCHAR suffix[6] = { ' ', (WCHAR)('0' + i / 1000), (WCHAR)('0' + i / 100 % 10), (WCHAR)('0' + i / 10 % 10), (WCHAR)('0' + i % 10), 0 };
+                            memcpy(e.name + n, suffix, sizeof suffix);
+                            if (!name_taken(e.name)) break;
+                        }
+                        ret = VFW_S_DUPLICATE_NAME;
+                    }
+                } else {
+                    for (int i = 1; i < 10000; i++) {
+                        WCHAR gen[5] = { (WCHAR)('0' + i / 1000), (WCHAR)('0' + i / 100 % 10), (WCHAR)('0' + i / 10 % 10), (WCHAR)('0' + i % 10), 0 };
+                        wcopy(e.name, 128, gen);
+                        if (!name_taken(e.name)) break;
+                    }
+                }
+                HRESULT hr = filter->JoinFilterGraph(this, e.name);
+                if (hr < 0) {
+                    ret = hr;
+                } else {
+                    e.box = box;
+                    if (clock_chosen_ || clock_) filter->SetSyncSource(clock_ ? static_cast<IReferenceClock_ *>(clock_->p) : nullptr);
+                    filters_.push_back(e);
+                    __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE);
+                    adopted = true;
+                }
+            }
+        }
+        if (!adopted) box->unpin();
         return ret;
     }
     void disconnect_all(IBaseFilter_ *f)
@@ -488,10 +512,16 @@ public:
     HRESULT WINAPI FindFilterByName(const WCHAR *name, IBaseFilter_ **filter) override
     {
         if (!name || !filter) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        for (auto &e : filters_) if (weq(e.name, name)) { *filter = e.f; e.f->AddRef(); return S_OK; }
-        *filter = nullptr;
-        return VFW_E_NOT_FOUND;
+        FilterBox *found = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            for (auto &e : filters_) if (weq(e.name, name)) { found = e.box; if (found) found->pin(); break; }
+        }
+        if (!found) { *filter = nullptr; return VFW_E_NOT_FOUND; }
+        *filter = found->f;
+        found->f->AddRef();
+        found->unpin();
+        return S_OK;
     }
     HRESULT WINAPI ConnectDirect(IPin_ *out, IPin_ *in, const AM_MEDIA_TYPE *mt) override
     {
@@ -540,19 +570,22 @@ public:
         IReferenceClock_ *c = nullptr;
         HRESULT hr = create_system_clock(IID_IReferenceClock, (void **)&c);
         if (hr < 0) return hr;
+        ComBoxQ *nb = new (std::nothrow) ComBoxQ(c);
+        if (!nb) { c->Release(); return E_OUTOFMEMORY; }
+        ComBoxQ *old = nullptr;
         {
             tt::ScopedLock l(lock_);
-            hr = set_clock(c);
+            hr = set_clock_locked(nb, &old);
         }
-        c->Release();
+        if (old) old->unpin();
         return hr;
     }
-    HRESULT set_clock(IReferenceClock_ *c)
+    HRESULT set_clock_locked(ComBoxQ *nb, ComBoxQ **old_out)
     {
+        IReferenceClock_ *c = nb ? static_cast<IReferenceClock_ *>(nb->p) : nullptr;
         for (auto &e : filters_) e.f->SetSyncSource(c);
-        if (c) c->AddRef();
-        if (clock_) clock_->Release();
-        clock_ = c;
+        *old_out = clock_;
+        clock_ = nb;
         clock_chosen_ = true;
         return S_OK;
     }
@@ -845,7 +878,7 @@ public:
     REFERENCE_TIME clock_now()
     {
         REFERENCE_TIME t = now_100ns();
-        if (clock_) clock_->GetTime(&t);
+        if (clock_) static_cast<IReferenceClock_ *>(clock_->p)->GetTime(&t);
         return t;
     }
     /* the stream time now (running: from the clock) */
@@ -1087,17 +1120,36 @@ HRESULT GraphMediaFilter::Run(REFERENCE_TIME start) { return g->run(start); }
 HRESULT GraphMediaFilter::GetState(DWORD ms, FILTER_STATE *state) { return g->get_state(ms, state); }
 HRESULT GraphMediaFilter::SetSyncSource(IReferenceClock_ *clock)
 {
-    tt::ScopedLock l(g->lock_);
-    if (g->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
-    return g->set_clock(clock);
+    ComBoxQ *nb = nullptr;
+    if (clock) {
+        nb = new (std::nothrow) ComBoxQ(clock);
+        if (!nb) return E_OUTOFMEMORY;
+        clock->AddRef();
+    }
+    ComBoxQ *old = nullptr;
+    HRESULT hr = S_OK;
+    {
+        tt::ScopedLock l(g->lock_);
+        if (g->state_ != State_Stopped) { hr = VFW_E_NOT_STOPPED; old = nb; }
+        else hr = g->set_clock_locked(nb, &old);
+    }
+    if (old) old->unpin();
+    return hr;
 }
 HRESULT GraphMediaFilter::GetSyncSource(IReferenceClock_ **clock)
 {
     if (!clock) return E_POINTER;
-    tt::ScopedLock l(g->lock_);
-    *clock = g->clock_;
-    if (g->clock_) g->clock_->AddRef();
-    return g->clock_ ? S_OK : S_FALSE;
+    ComBoxQ *c = nullptr;
+    {
+        tt::ScopedLock l(g->lock_);
+        c = g->clock_;
+        if (c) c->pin();
+    }
+    if (!c) { *clock = nullptr; return S_FALSE; }
+    *clock = static_cast<IReferenceClock_ *>(c->p);
+    (*clock)->AddRef();
+    c->unpin();
+    return S_OK;
 }
 
 /* ---- events ---- */
@@ -1444,29 +1496,34 @@ HRESULT Position::CanSeekBackward(LONG *v)
 
 HRESULT GraphObjectWithSite::SetSite(tt::IUnknown *pUnkSite)
 {
-    if (pUnkSite) pUnkSite->AddRef();
-    tt::IUnknown *old = nullptr;
+    ComBoxQ *nb = nullptr;
+    if (pUnkSite) {
+        nb = new (std::nothrow) ComBoxQ(pUnkSite);
+        if (!nb) return E_OUTOFMEMORY;
+        pUnkSite->AddRef();
+    }
+    ComBoxQ *old = nullptr;
     {
         tt::ScopedLock l(g->lock_);
         old = g->site_;
-        g->site_ = pUnkSite;
+        g->site_ = nb;
     }
-    if (old) old->Release();
+    if (old) old->unpin();
     return S_OK;
 }
 HRESULT GraphObjectWithSite::GetSite(const GUID &riid, void **ppvSite)
 {
     if (!ppvSite) return E_POINTER;
     *ppvSite = nullptr;
-    tt::IUnknown *s = nullptr;
+    ComBoxQ *s = nullptr;
     {
         tt::ScopedLock l(g->lock_);
         s = g->site_;
-        if (s) s->AddRef();
+        if (s) s->pin();
     }
     if (!s) return E_NOINTERFACE;
-    HRESULT hr = s->QueryInterface(riid, ppvSite);
-    s->Release();
+    HRESULT hr = s->p->QueryInterface(riid, ppvSite);
+    s->unpin();
     return hr;
 }
 HRESULT GraphVersionImpl::QueryVersion(LONG *pVersion)

@@ -42,8 +42,12 @@ struct Mesh final : tt::Com<Mesh, ID2D1Mesh> {
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_TT_D2D1Mesh) { AddRef(); *out = this; return S_OK; }
-        return qi(iid, out, { &IID_ID2D1Resource, &IID_ID2D1Mesh });
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_TT_D2D1Mesh) { AddRef(); *out = this; return S_OK; }
+        return qi(*piid, out, { &IID_ID2D1Resource, &IID_ID2D1Mesh });
     }
     void WINAPI GetFactory(ID2D1Factory **f) override { *f = factory_iface(factory); ((tt::IUnknown *)*f)->AddRef(); }
     HRESULT WINAPI Open(ID2D1TessellationSink **out) override;

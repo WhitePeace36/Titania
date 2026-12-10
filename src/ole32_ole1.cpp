@@ -623,10 +623,13 @@ struct FillLockBytes final : IFillLockBytes_, ILockBytes {
     explicit FillLockBytes(ILockBytes *l, uint64_t filled = 0) : lb(l), high(filled) { lb->AddRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IFillLockBytes_ || iid == IID_FillLockBytesSelf) *out = static_cast<IFillLockBytes_ *>(this);
-        else if (iid == IID_ILockBytes) *out = static_cast<ILockBytes *>(this);
-        else { *out = nullptr; return E_NOINTERFACE; }
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IUnknown || *piid == IID_IFillLockBytes_ || *piid == IID_FillLockBytesSelf) *out = static_cast<IFillLockBytes_ *>(this);
+        else if (*piid == IID_ILockBytes) *out = static_cast<ILockBytes *>(this);
+        else return E_NOINTERFACE;
         AddRef();
         return S_OK;
     }

@@ -350,8 +350,9 @@ static WINAPI BOOL tt_DSA_Destroy(DSA *d) { if (!d) return TRUE; mem_free(d->dat
 static WINAPI void *tt_DSA_GetItemPtr(DSA *d, int i) { return d && i >= 0 && i < d->count ? (BYTE *)d->data + (size_t)i * d->item_size : nullptr; }
 static WINAPI BOOL tt_DSA_GetItem(DSA *d, int i, void *dst)
 {
+    if (!d || !dst) return FALSE;
     void *p = tt_DSA_GetItemPtr(d, i);
-    if (!p || !dst) return FALSE;
+    if (!p) return FALSE;
     memmove(dst, p, (size_t)d->item_size);
     return TRUE;
 }

@@ -245,10 +245,16 @@ public:
         if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr;
         return (HRESULT)0x800401E2 /* MK_E_NEEDGENERIC */;
     }
+    /* Non-composite (atomic) moniker returns S_OK with *pp = NULL per MSDN IMoniker::Enum. */
+    static HRESULT enum_atomic_moniker(void **pp)
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
+        *pp = nullptr;
+        return S_OK;
+    }
     HRESULT WINAPI Enum(BOOL, void **pp) override
     {
-        if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr;
-        return S_OK;
+        return enum_atomic_moniker(pp);
     }
     HRESULT WINAPI IsEqual(IMoniker_fs *other) override
     {

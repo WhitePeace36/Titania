@@ -1926,11 +1926,16 @@ public:
         if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
         return E_NOTIMPL;
     }
-    HRESULT WINAPI Enum(BOOL, ttcom::IEnumMoniker **out) override
+    /* Non-composite (atomic) moniker returns S_OK with *out = NULL per MSDN IMoniker::Enum. */
+    static HRESULT enum_atomic_moniker(ttcom::IEnumMoniker **out)
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         return S_OK;
+    }
+    HRESULT WINAPI Enum(BOOL, ttcom::IEnumMoniker **out) override
+    {
+        return enum_atomic_moniker(out);
     }
     HRESULT WINAPI IsEqual(ttcom::IMoniker *other) override
     {
@@ -2167,14 +2172,19 @@ public:
             if (!out || !tt::checked_mul((size_t)n, sizeof(ttcom::IMoniker *), &bytes) || !tt_mem_writable(out, bytes))
                 return E_POINTER;
         }
+        size_t start = 0, end = 0;
         pthread_mutex_lock(&lock_);
-        ULONG got = 0;
-        while (got < n && pos_ < items_.size()) {
-            DeviceMonikerImpl *m = items_[pos_++];
-            m->AddRef();
-            out[got++] = m;
-        }
+        start = pos_;
+        size_t avail = pos_ < items_.size() ? items_.size() - pos_ : 0;
+        ULONG got = (ULONG)((size_t)n < avail ? (size_t)n : avail);
+        end = start + got;
+        pos_ = end;
         pthread_mutex_unlock(&lock_);
+        for (size_t i = start; i < end; ++i) {
+            DeviceMonikerImpl *m = items_[i];
+            m->AddRef();
+            out[i - start] = m;
+        }
         if (fetched) *fetched = got;
         return got == n ? S_OK : S_FALSE;
     }
@@ -2199,11 +2209,11 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         pthread_mutex_lock(&lock_);
+        size_t p = pos_;
+        pthread_mutex_unlock(&lock_);
         std::vector<DeviceMonikerImpl *> copy;
         copy.reserve(items_.size());
         for (auto *m : items_) { m->AddRef(); copy.push_back(m); }
-        size_t p = pos_;
-        pthread_mutex_unlock(&lock_);
         auto *cl = new (std::nothrow) DeviceEnumMoniker(std::move(copy), p);
         if (!cl) {
             for (auto *m : copy) if (m) m->Release();
@@ -4294,12 +4304,14 @@ public:
     IMediaStreamFilter_ *parent_flt_ = nullptr;
     IFilterGraph_ *parent_fg_ = nullptr;
     std::shared_ptr<tt::IUnknown> ddraw_;
+    std::shared_ptr<tt::IUnknown> palette_;
     FILTER_STATE state_ = State_Stopped;
     STREAM_TIME_ frame_time_ = 333333; /* ~30 fps */
     AMDDStreamAMS ams_{ this };
 
     ~AMDirectDrawStreamImpl()
     {
+        palette_.reset();
         ddraw_.reset();
         pthread_mutex_destroy(&lock_);
     }
@@ -4359,15 +4371,30 @@ public:
     HRESULT WINAPI SendEndOfStream(DWORD) override { return S_OK; }
     HRESULT WINAPI GetFormat(void *pCur, tt::IUnknown **ppPal, void *pDes, DWORD *pdwFlags) override
     {
-        if (ppPal) { if (!tt_mem_writable(ppPal, sizeof(*ppPal))) return E_POINTER; *ppPal = nullptr; }
-        if (pdwFlags) { if (!tt_mem_writable(pdwFlags, sizeof(*pdwFlags))) return E_POINTER; *pdwFlags = 0; }
+        if (ppPal && !tt_mem_writable(ppPal, sizeof(*ppPal))) return E_POINTER;
+        if (pdwFlags && !tt_mem_writable(pdwFlags, sizeof(*pdwFlags))) return E_POINTER;
         if (pCur && !tt_mem_writable(pCur, 4)) return E_POINTER;
         if (pDes && !tt_mem_writable(pDes, 4)) return E_POINTER;
+        if (ppPal) {
+            std::shared_ptr<tt::IUnknown> pal;
+            pthread_mutex_lock(&lock_);
+            pal = palette_;
+            pthread_mutex_unlock(&lock_);
+            *ppPal = pal.get();
+            if (pal) pal->AddRef();
+        }
+        if (pdwFlags) *pdwFlags = 0;
         return S_OK;
     }
-    HRESULT WINAPI SetFormat(const void *pDesc, tt::IUnknown *) override
+    HRESULT WINAPI SetFormat(const void *pDesc, tt::IUnknown *pPal) override
     {
         if (!pDesc || !tt_mem_readable(pDesc, 4)) return E_POINTER;
+        if (pPal && !probe_com_ptr(pPal)) return E_POINTER;
+        std::shared_ptr<tt::IUnknown> np = make_com_shared(pPal), old;
+        pthread_mutex_lock(&lock_);
+        old.swap(palette_);
+        palette_.swap(np);
+        pthread_mutex_unlock(&lock_);
         return S_OK;
     }
     HRESULT WINAPI GetDirectDraw(tt::IUnknown **ppDD) override
@@ -4690,6 +4717,7 @@ public:
     std::vector<std::shared_ptr<IAMMediaStream_>> streams_;
     std::u16string filename_;
     DWORD video_state_ = 0, audio_state_ = 0;
+    HANDLE eos_event_ = nullptr;
     AMMultiMediaStreamDSS dss_{ this };
 
     ~AMMultiMediaStreamImpl()
@@ -4703,6 +4731,11 @@ public:
         streams_.clear();
         filter_.reset();
         graph_.reset();
+        if (eos_event_) {
+            auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+            if (ch) ch(eos_event_);
+            eos_event_ = nullptr;
+        }
         pthread_mutex_destroy(&lock_);
     }
 
@@ -4854,7 +4887,26 @@ public:
     HRESULT WINAPI GetEndOfStreamEventHandle(HANDLE *phEOS) override
     {
         if (!phEOS || !tt_mem_writable(phEOS, sizeof(*phEOS))) return E_POINTER;
-        *phEOS = nullptr;
+        HANDLE ev = nullptr;
+        pthread_mutex_lock(&lock_);
+        ev = eos_event_;
+        pthread_mutex_unlock(&lock_);
+        if (!ev) {
+            auto ce = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))tt_builtin_lookup("kernel32", "CreateEventW");
+            HANDLE created = ce ? ce(nullptr, TRUE, FALSE, nullptr) : nullptr;
+            if (!created) { *phEOS = nullptr; return E_OUTOFMEMORY; }
+            HANDLE dup = nullptr;
+            pthread_mutex_lock(&lock_);
+            if (!eos_event_) eos_event_ = created;
+            else dup = created;
+            ev = eos_event_;
+            pthread_mutex_unlock(&lock_);
+            if (dup) {
+                auto ch = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+                if (ch) ch(dup);
+            }
+        }
+        *phEOS = ev;
         return S_OK;
     }
 

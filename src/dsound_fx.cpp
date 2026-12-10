@@ -754,15 +754,21 @@ public:
         if (i) return DMO_E_INVALIDSTREAMINDEX;
         if (!buf) return E_POINTER;
         if (flags & ~DMO_INPUT_DATA_BUFFERF_ALL) return E_INVALIDARG;
-        tt::ScopedLock l(st->m);
-        if (!st->in_set || !st->out_set) return DMO_E_TYPE_NOT_SET;
-        if (st->held) return DMO_E_NOTACCEPTING;
-        BYTE *p; DWORD len;
-        if (buf->GetBufferAndLength(&p, &len) != S_OK) return E_FAIL;
-        if (!len) return S_FALSE;   /* nothing to process */
         buf->AddRef();
-        st->held = buf; st->held_pos = 0;
-        return S_OK;
+        HRESULT hr = S_OK;
+        {
+            tt::ScopedLock l(st->m);
+            if (!st->in_set || !st->out_set) hr = DMO_E_TYPE_NOT_SET;
+            else if (st->held) hr = DMO_E_NOTACCEPTING;
+            else {
+                BYTE *p; DWORD len;
+                if (buf->GetBufferAndLength(&p, &len) != S_OK) hr = E_FAIL;
+                else if (!len) hr = S_FALSE;   /* nothing to process */
+                else { st->held = buf; st->held_pos = 0; }
+            }
+        }
+        if (hr != S_OK) buf->Release();
+        return hr;
     }
     /* copies what fits of the held input into the output buffer and processes it there */
     HRESULT WINAPI ProcessOutput(DWORD flags, DWORD count, DMO_OUTPUT_DATA_BUFFER *bufs, DWORD *status) override

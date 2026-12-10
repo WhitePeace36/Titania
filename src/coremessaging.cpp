@@ -308,6 +308,7 @@ public:
         *out = nullptr;
         return E_NOINTERFACE;
     }
+    void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
@@ -492,6 +493,7 @@ public:
         *out = nullptr;
         return E_NOINTERFACE;
     }
+    void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     bool try_addref()
     {
@@ -887,8 +889,9 @@ public:
             return S_OK;
         }
         if (out_action) {
-            act = new ShutdownAsyncAction(false);
-            act->AddRef();   /* queue holds one ref, caller gets the other */
+            act = new (std::nothrow) ShutdownAsyncAction(false);
+            if (!act) { pthread_mutex_unlock(&lock_); return E_OUTOFMEMORY; }
+            act->addref_internal();   /* queue holds one ref, caller gets the other */
             shutdown_actions_.push_back(act);
             *out_action = act;
         }
@@ -936,6 +939,7 @@ public:
         *out = nullptr;
         return E_NOINTERFACE;
     }
+    void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     bool try_addref()
     {
@@ -1319,6 +1323,7 @@ public:
         *out = nullptr;
         return E_NOINTERFACE;
     }
+    void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {

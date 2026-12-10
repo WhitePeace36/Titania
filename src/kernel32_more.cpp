@@ -275,6 +275,7 @@ static WINAPI BOOL tt_SetLocalTime(const void *st) { return tt_SetSystemTime(st)
 namespace { struct STRING_ { USHORT Length, MaximumLength; char *Buffer; }; struct USTRING_ { USHORT Length, MaximumLength; WCHAR *Buffer; }; }
 static WINAPI void tt_RtlInitString(STRING_ *s, const char *src)
 {
+    if (!s) return;
     size_t n = src ? strlen(src) : 0;
     if (n > 0xFFFE) n = 0xFFFE;
     s->Length = (USHORT)n; s->MaximumLength = src ? (USHORT)(n + 1) : 0; s->Buffer = (char *)src;

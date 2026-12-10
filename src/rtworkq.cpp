@@ -47,7 +47,10 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_TT_AsyncResult) { *out = this; AddRef(); return S_OK; }
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (out && tt_mem_writable(out, sizeof(*out)) && piid && tt_mem_readable(piid, sizeof(GUID)) && *piid == IID_TT_AsyncResult) {
+            *out = this; AddRef(); return S_OK;
+        }
         /* IID_IRtwqAsyncResult and IID_IMFAsyncResult are identical GUIDs. */
         return qi(iid, out, { &IID_IMFAsyncResult });
     }
@@ -121,7 +124,20 @@ int platform_lock_count = 0;
 bool platform_starting_up = false;
 bool platform_shutting_down = false;
 __thread int in_platform_transition = 0;
-std::vector<IRtwqPlatformEvents_ *> platform_events;
+struct PlatformEvBox {
+    LONG refs = 1;
+    IRtwqPlatformEvents_ *p;
+    explicit PlatformEvBox(IRtwqPlatformEvents_ *e) : p(e) {}
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void unpin()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (p) p->Release();
+            delete this;
+        }
+    }
+};
+std::vector<PlatformEvBox *> platform_events;
 
 bool platform_active(void)
 {
@@ -180,7 +196,10 @@ public:
     MmcssOp(DWORD tid, bool reg) : task_id(tid), is_register(reg) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_TT_MmcssOp) { *out = this; AddRef(); return S_OK; }
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (out && tt_mem_writable(out, sizeof(*out)) && piid && tt_mem_readable(piid, sizeof(GUID)) && *piid == IID_TT_MmcssOp) {
+            *out = this; AddRef(); return S_OK;
+        }
         return qi(iid, out, {});
     }
 };
@@ -830,7 +849,7 @@ bool tt_rtwq_started(void) { return platform_active(); }
 
 HRESULT tt_rtwq_startup(void)
 {
-    std::vector<IRtwqPlatformEvents_ *> listeners;
+    std::vector<PlatformEvBox *> listeners;
     bool set_starting = false;
     {
         tt::ScopedLock l(platform_lock_m);
@@ -846,14 +865,14 @@ HRESULT tt_rtwq_startup(void)
                 set_starting = true;
             }
             listeners = platform_events;
-            for (auto *ev : listeners) ev->AddRef();
+            for (auto *ev : listeners) ev->pin();
         }
     }
     if (!listeners.empty() || set_starting) {
         in_platform_transition++;
         for (auto *ev : listeners) {
-            ev->InitializationComplete();
-            ev->Release();
+            ev->p->InitializationComplete();
+            ev->unpin();
         }
         in_platform_transition--;
         if (set_starting) {
@@ -867,7 +886,7 @@ HRESULT tt_rtwq_startup(void)
 
 HRESULT tt_rtwq_shutdown(void)
 {
-    std::vector<IRtwqPlatformEvents_ *> listeners;
+    std::vector<PlatformEvBox *> listeners;
     bool set_shutting = false;
     {
         tt::ScopedLock l(platform_lock_m);
@@ -883,10 +902,10 @@ HRESULT tt_rtwq_shutdown(void)
             set_shutting = true;
         }
         listeners = platform_events;
-        for (auto *ev : listeners) ev->AddRef();
+        for (auto *ev : listeners) ev->pin();
     }
     in_platform_transition++;
-    for (auto *ev : listeners) ev->ShutdownStart();
+    for (auto *ev : listeners) ev->p->ShutdownStart();
     bool still_down = false;
     {
         tt::ScopedLock l(platform_lock_m);
@@ -913,8 +932,8 @@ HRESULT tt_rtwq_shutdown(void)
         for (UserQueue *q : remaining) destroy_queue(q);
     }
     for (auto *ev : listeners) {
-        ev->ShutdownComplete();
-        ev->Release();
+        ev->p->ShutdownComplete();
+        ev->unpin();
     }
     in_platform_transition--;
     if (set_shutting) {
@@ -1445,21 +1464,27 @@ HRESULT tt_rtwq_set_long_running(DWORD queue_id, BOOL enable)
 HRESULT tt_rtwq_register_platform_events(IRtwqPlatformEvents_ *events)
 {
     if (!events) return E_INVALIDARG;
-    tt::ScopedLock l(platform_lock_m);
-    for (auto *e : platform_events) if (e == events) return S_OK;
+    PlatformEvBox *box = new (std::nothrow) PlatformEvBox(events);
+    if (!box) return E_OUTOFMEMORY;
     events->AddRef();
-    platform_events.push_back(events);
+    bool dup = false;
+    {
+        tt::ScopedLock l(platform_lock_m);
+        for (auto *e : platform_events) if (e->p == events) { dup = true; break; }
+        if (!dup) platform_events.push_back(box);
+    }
+    if (dup) box->unpin();
     return S_OK;
 }
 
 HRESULT tt_rtwq_unregister_platform_events(IRtwqPlatformEvents_ *events)
 {
     if (!events) return E_INVALIDARG;
-    IRtwqPlatformEvents_ *drop = nullptr;
+    PlatformEvBox *drop = nullptr;
     {
         tt::ScopedLock l(platform_lock_m);
         for (size_t i = 0; i < platform_events.size(); i++) {
-            if (platform_events[i] == events) {
+            if (platform_events[i]->p == events) {
                 drop = platform_events[i];
                 platform_events.erase(platform_events.begin() + (long)i);
                 break;
@@ -1467,7 +1492,7 @@ HRESULT tt_rtwq_unregister_platform_events(IRtwqPlatformEvents_ *events)
         }
     }
     if (!drop) return RTWQ_E_NOT_FOUND;
-    drop->Release();
+    drop->unpin();
     return S_OK;
 }
 

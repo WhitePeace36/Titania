@@ -3,6 +3,7 @@
  * (src/video_device_handles.h).
  */
 #include "video_device_handles.h"
+#include <new>
 
 enum : unsigned { H_OPEN = 1, H_INVALID = 2, H_LOCKED = 4 };
 
@@ -18,7 +19,7 @@ static DWORD current_tid(void)
 VideoDeviceHandles::~VideoDeviceHandles()
 {
     for (auto &s : handles_) if (s.state) s.state->Release();
-    if (device_) device_->Release();
+    if (device_) device_->unpin();
     pthread_cond_destroy(&unlocked_);
 }
 VideoDeviceHandles::Slot *VideoDeviceHandles::handle(HANDLE h)
@@ -71,14 +72,20 @@ HRESULT VideoDeviceHandles::test(HANDLE h)
 HRESULT VideoDeviceHandles::device(HANDLE h, tt::IUnknown **dev)
 {
     *dev = nullptr;
-    tt::ScopedLock l(lock_);
-    if (!device_) return E_NOT_INITIALIZED;
-    Slot *s = handle(h);
-    if (!s) return E_HANDLE_INVALID;
-    if (s->flags & H_INVALID) return E_NEW_VIDEO_DEVICE;
-    if (!(s->flags & H_OPEN)) return E_HANDLE_INVALID;
-    device_->AddRef();
-    *dev = device_;
+    DevBox *b = nullptr;
+    {
+        tt::ScopedLock l(lock_);
+        if (!device_) return E_NOT_INITIALIZED;
+        Slot *s = handle(h);
+        if (!s) return E_HANDLE_INVALID;
+        if (s->flags & H_INVALID) return E_NEW_VIDEO_DEVICE;
+        if (!(s->flags & H_OPEN)) return E_HANDLE_INVALID;
+        b = device_;
+        b->pin();
+    }
+    b->p->AddRef();
+    *dev = b->p;
+    b->unpin();
     return S_OK;
 }
 HRESULT VideoDeviceHandles::lock(HANDLE h, BOOL block, const GUID &iid, void **out, tt::IUnknown **state)
@@ -98,7 +105,7 @@ HRESULT VideoDeviceHandles::lock(HANDLE h, BOOL block, const GUID &iid, void **o
         if (!s || !(s->flags & H_OPEN)) return E_HANDLE_INVALID;
     }
     if (s->flags & H_INVALID) return E_NEW_VIDEO_DEVICE;
-    HRESULT hr = device_->QueryInterface(iid, out);
+    HRESULT hr = device_->p->QueryInterface(iid, out);
     if (hr < 0) return hr;
     locking_tid_ = tid;
     if (!(s->flags & H_LOCKED)) { s->flags |= H_LOCKED; locks_++; }
@@ -122,7 +129,9 @@ HRESULT VideoDeviceHandles::unlock(HANDLE h, tt::IUnknown *state)
 }
 void VideoDeviceHandles::reset(tt::IUnknown *dev)
 {
-    tt::IUnknown *old;
+    DevBox *nb = dev ? new (std::nothrow) DevBox(dev) : nullptr;
+    if (dev && !nb) dev->Release();
+    DevBox *old = nullptr;
     std::vector<tt::IUnknown *> states;   /* saved for the old device: released with it */
     {
         tt::ScopedLock l(lock_);
@@ -132,9 +141,9 @@ void VideoDeviceHandles::reset(tt::IUnknown *dev)
         }
         locks_ = 0; locking_tid_ = 0;
         old = device_;
-        device_ = dev;
+        device_ = nb;
         pthread_cond_broadcast(&unlocked_);
     }
     for (auto *s : states) s->Release();
-    if (old) old->Release();
+    if (old) old->unpin();
 }

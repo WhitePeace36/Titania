@@ -35,9 +35,11 @@ struct HGlobalLockBytes final : ILockBytes_ {
     HGlobalLockBytes(void *h, bool d, uint64_t n);
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_INVALIDARG;
-        if (iid == IID_IUnknown || iid == IID_ILockBytes_) { AddRef(); *out = this; return S_OK; }
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
         *out = NULL;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IUnknown || *piid == IID_ILockBytes_) { AddRef(); *out = this; return S_OK; }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }

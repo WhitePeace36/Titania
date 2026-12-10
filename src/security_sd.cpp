@@ -281,6 +281,7 @@ static WINAPI BOOL tt_LookupAccountSidW(const WCHAR *sys, const void *sid, WCHAR
 static WINAPI BOOL tt_LookupAccountSidA(const char *sys, const void *sid, char *name, DWORD *nlen, char *dom, DWORD *dlen, int *use)
 {
     (void)sys;
+    if (!nlen || !dlen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     WCHAR wn[256], wd[256]; DWORD a = 256, b = 256;
     if (!tt_LookupAccountSidW(NULL, sid, wn, &a, wd, &b, use)) return FALSE;
     char *un = tt_w2acp(wn, -1), *ud = tt_w2acp(wd, -1);

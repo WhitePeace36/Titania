@@ -313,11 +313,13 @@ ULONG Effect::Release()
 }
 HRESULT Effect::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (iid == IID_IUnknown || iid == IID_ID2D1Effect || iid == IID_ID2D1Properties) *out = static_cast<ID2D1Effect *>(this);
-    else if (iid == IID_ID2D1Image || iid == IID_ID2D1Resource_) *out = &output;
-    else if (iid == IID_TT_D2D1Effect) *out = this;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    if (*piid == IID_IUnknown || *piid == IID_ID2D1Effect || *piid == IID_ID2D1Properties) *out = static_cast<ID2D1Effect *>(this);
+    else if (*piid == IID_ID2D1Image || *piid == IID_ID2D1Resource_) *out = &output;
+    else if (*piid == IID_TT_D2D1Effect) *out = this;
     else return E_NOINTERFACE;
     AddRef();
     return S_OK;

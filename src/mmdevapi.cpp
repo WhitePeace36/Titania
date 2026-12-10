@@ -486,8 +486,21 @@ public:
 };
 
 /* handler lists per direction; tokens are unique across both */
+struct EvBox {
+    LONG refs = 1;
+    ITypedEventHandler *p;
+    explicit EvBox(ITypedEventHandler *h) : p(h) {}
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void unpin()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (p) p->Release();
+            delete this;
+        }
+    }
+};
 pthread_mutex_t ev_lock = PTHREAD_MUTEX_INITIALIZER;
-std::vector<std::pair<int64_t, ITypedEventHandler *>> handlers[2];
+std::vector<std::pair<int64_t, EvBox *>> handlers[2];
 int64_t next_token = 1;
 
 /* follows the endpoints' default changes (on src/audio.cpp's notification thread, a Windows thread) */
@@ -512,14 +525,14 @@ public:
         /* AudioDeviceRole: Default follows eConsole, Communications eCommunications (eMultimedia has no
          * role of its own here: it would report the same change twice) */
         if ((flow != eRender && flow != eCapture) || role == 1 /* eMultimedia */) return S_OK;
-        std::vector<ITypedEventHandler *> hs;
+        std::vector<EvBox *> hs;
         {
             tt::ScopedLock l(ev_lock);
-            for (auto &h : handlers[flow]) { h.second->AddRef(); hs.push_back(h.second); }
+            for (auto &h : handlers[flow]) { h.second->pin(); hs.push_back(h.second); }
         }
         if (hs.empty()) return S_OK;
         ChangedArgs *args = new ChangedArgs(flow, role ? 1 : 0, interface_path(flow, id));
-        for (ITypedEventHandler *h : hs) { h->Invoke(nullptr, args); h->Release(); }
+        for (EvBox *b : hs) { b->p->Invoke(nullptr, args); b->unpin(); }
         args->Release();
         return S_OK;
     }
@@ -539,21 +552,23 @@ HRESULT add_handler(int flow, ITypedEventHandler *h, EventRegistrationToken *t)
 {
     if (!h || !t) return E_INVALIDARG;
     listen_once();
+    EvBox *box = new (std::nothrow) EvBox(h);
+    if (!box) return E_OUTOFMEMORY;
     h->AddRef();
     tt::ScopedLock l(ev_lock);
     t->value = next_token++;
-    handlers[flow].push_back({ t->value, h });
+    handlers[flow].push_back({ t->value, box });
     return S_OK;
 }
 HRESULT remove_handler(int flow, EventRegistrationToken t)
 {
-    ITypedEventHandler *h = nullptr;
+    EvBox *box = nullptr;
     {
         tt::ScopedLock l(ev_lock);
         auto &v = handlers[flow];
-        for (size_t i = 0; i < v.size(); i++) if (v[i].first == t.value) { h = v[i].second; v.erase(v.begin() + (long)i); break; }
+        for (size_t i = 0; i < v.size(); i++) if (v[i].first == t.value) { box = v[i].second; v.erase(v.begin() + (long)i); break; }
     }
-    if (h) h->Release();
+    if (box) box->unpin();
     return S_OK;   /* unknown tokens are ignored, as on Windows */
 }
 

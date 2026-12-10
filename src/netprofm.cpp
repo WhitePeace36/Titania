@@ -284,7 +284,20 @@ typedef Enum<IEnumNetworks, INetwork, Network> NetEnum;
 
 enum { EV_LIST, EV_NETWORK, EV_CONNECTION, EV_COST, EV_KINDS };
 const GUID *const event_iids[EV_KINDS] = { &IID_INetworkListManagerEvents, &IID_INetworkEvents, &IID_INetworkConnectionEvents, &IID_INetworkCostManagerEvents };
-struct sink { int kind; IUnknown *p; DWORD cookie; long apt; };   /* apt: the subscriber's (tt_com_apartment) */
+struct SinkBox {
+    LONG refs = 1;
+    IUnknown *p;
+    explicit SinkBox(IUnknown *u) : p(u) {}
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void unpin()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (p) p->Release();
+            delete this;
+        }
+    }
+};
+struct sink { int kind; SinkBox *box; DWORD cookie; long apt; };   /* apt: the subscriber's (tt_com_apartment) */
 pthread_mutex_t ev_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<sink> sinks;
 DWORD next_cookie = 1;
@@ -293,7 +306,7 @@ std::vector<tt_netlist_if> last;   /* what the sinks last heard */
 
 /* one event for the sinks of a kind */
 struct event { int what; GUID id; int c; };   /* what: 0 ConnectivityChanged, 1 NetworkAdded, 2 NetworkDeleted, 3 NetworkConnectivityChanged, 4 NetworkConnectionConnectivityChanged */
-struct delivery { IUnknown *p; DWORD cookie; int kind; long apt; std::vector<event> ev; };
+struct delivery { SinkBox *box; DWORD cookie; int kind; long apt; std::vector<event> ev; };
 bool registered(DWORD cookie)
 {
     tt::ScopedLock l(ev_lock);
@@ -303,13 +316,13 @@ bool registered(DWORD cookie)
 /* in the sink's apartment: the events, while it stays advised (Unadvise from a call stops the rest) */
 void unadvise_ended(DWORD cookie)   /* a sink whose apartment ended without Unadvise */
 {
-    tt::IUnknown *gone = nullptr;
+    SinkBox *gone = nullptr;
     {
         tt::ScopedLock l(ev_lock);
         for (size_t j = 0; j < sinks.size(); j++)
-            if (sinks[j].cookie == cookie) { gone = sinks[j].p; sinks.erase(sinks.begin() + (long)j); break; }
+            if (sinks[j].cookie == cookie) { gone = sinks[j].box; sinks.erase(sinks.begin() + (long)j); break; }
     }
-    if (gone) gone->Release();
+    if (gone) gone->unpin();
 }
 void deliver(void *arg)
 {
@@ -322,14 +335,14 @@ void deliver(void *arg)
         if (!live) break;
         if (!registered(d->cookie)) break;
         switch (e.what) {
-        case 0: ((INetworkListManagerEvents *)d->p)->ConnectivityChanged(e.c); break;
-        case 1: ((INetworkEvents *)d->p)->NetworkAdded(e.id); break;
-        case 2: ((INetworkEvents *)d->p)->NetworkDeleted(e.id); break;
-        case 3: ((INetworkEvents *)d->p)->NetworkConnectivityChanged(e.id, e.c); break;
-        case 4: ((INetworkConnectionEvents *)d->p)->NetworkConnectionConnectivityChanged(e.id, e.c); break;
+        case 0: ((INetworkListManagerEvents *)d->box->p)->ConnectivityChanged(e.c); break;
+        case 1: ((INetworkEvents *)d->box->p)->NetworkAdded(e.id); break;
+        case 2: ((INetworkEvents *)d->box->p)->NetworkDeleted(e.id); break;
+        case 3: ((INetworkEvents *)d->box->p)->NetworkConnectivityChanged(e.id, e.c); break;
+        case 4: ((INetworkConnectionEvents *)d->box->p)->NetworkConnectionConnectivityChanged(e.id, e.c); break;
         }
     }
-    d->p->Release();
+    d->box->unpin();
     delete d;
 }
 /* IP Helper's monitor thread: tell the sinks what changed since they last heard */
@@ -359,15 +372,16 @@ void on_change(void *)
                 ev[EV_NETWORK].push_back({ 2, network_id(i), 0 });
                 ev[EV_CONNECTION].push_back({ 4, connection_id(i), 0 });
             }
-        for (const sink &k : sinks) if (!ev[k.kind].empty()) { s.push_back(k); k.p->AddRef(); }
+        for (const sink &k : sinks) if (!ev[k.kind].empty()) { s.push_back(k); k.box->pin(); }
     }
     for (const sink &k : s) {
-        delivery *d = new delivery{ k.p, k.cookie, k.kind, k.apt, ev[k.kind] };
+        delivery *d = new (std::nothrow) delivery{ k.box, k.cookie, k.kind, k.apt, ev[k.kind] };
+        if (!d) { k.box->unpin(); continue; }
         if (k.apt <= 0) { deliver(d); continue; }   /* the MTA or no COM: this worker thread, as Windows' */
         if (orpc::apartment_run_async(k.apt, deliver, d)) continue;
         /* the apartment ended without Unadvise: drop the sink */
         delete d;
-        k.p->Release();
+        k.box->unpin();
         unadvise_ended(k.cookie);
     }
 }
@@ -432,36 +446,45 @@ public:
         if (s->QueryInterface(*event_iids[kind_], (void **)&p) < 0 || !p) return CONNECT_E_CANNOTCONNECT;
         long apt = tt_com_apartment();
         if (apt > 0) orpc::prepare_apartment();   /* its thread receives the events through its message loop */
+        SinkBox *box = new (std::nothrow) SinkBox(p);
+        if (!box) { p->Release(); return E_OUTOFMEMORY; }
         bool start;
         {
             tt::ScopedLock l(ev_lock);
             start = !listening; listening = true;
             if (start) last = tt_netlist_connected();   /* the state the sink knows: changes from here on */
             *cookie = next_cookie++;
-            sinks.push_back({ kind_, p, *cookie, apt });
+            sinks.push_back({ kind_, box, *cookie, apt });
         }
         if (start) tt_iphlp_listen(on_change, nullptr);
         return S_OK;
     }
     HRESULT WINAPI Unadvise(DWORD cookie) override
     {
-        tt::IUnknown *p = nullptr;
+        SinkBox *box = nullptr;
         {
             tt::ScopedLock l(ev_lock);
             for (size_t k = 0; k < sinks.size(); k++)
-                if (sinks[k].cookie == cookie && sinks[k].kind == kind_) { p = sinks[k].p; sinks.erase(sinks.begin() + (long)k); break; }
+                if (sinks[k].cookie == cookie && sinks[k].kind == kind_) { box = sinks[k].box; sinks.erase(sinks.begin() + (long)k); break; }
         }
-        if (!p) return CONNECT_E_NOCONNECTION;
-        p->Release();
+        if (!box) return CONNECT_E_NOCONNECTION;
+        box->unpin();
         return S_OK;
     }
     HRESULT WINAPI EnumConnections(tt::IUnknown **out) override
     {
         if (!out) return E_POINTER;
+        std::vector<SinkBox *> boxes;
+        std::vector<DWORD> cookies;
+        {
+            tt::ScopedLock l(ev_lock);
+            for (const sink &k : sinks) if (k.kind == kind_) { k.box->pin(); boxes.push_back(k.box); cookies.push_back(k.cookie); }
+        }
         std::vector<CONNECTDATA_> v;
-        tt::ScopedLock l(ev_lock);
-        for (const sink &k : sinks) if (k.kind == kind_) v.push_back({ k.p, k.cookie });
+        v.reserve(boxes.size());
+        for (size_t i = 0; i < boxes.size(); i++) v.push_back({ boxes[i]->p, cookies[i] });
         *out = new SnapEnum<CONNECTDATA_>(v, &IID_IEnumConnections_nlm);
+        for (SinkBox *b : boxes) b->unpin();
         return S_OK;
     }
 };

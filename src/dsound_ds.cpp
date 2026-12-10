@@ -274,7 +274,7 @@ HRESULT WINAPI DSound::CreateSoundBuffer(const DSBUFFERDESC *desc, IDirectSoundB
         } else if (!dev->primary->ref_) {   /* re-created after the last release: takes the new description's controls */
             dev->primary->flags = (fl & ~(DSBCAPS_LOCHARDWARE | DSBCAPS_LOCSOFTWARE)) | DSBCAPS_LOCSOFTWARE;
         }
-        dev->primary->AddRef();
+        dev->primary->addref_internal();
         *out = dev->primary;
         return DS_OK_;
     }

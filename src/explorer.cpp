@@ -746,9 +746,12 @@ class Factory final : public IClassFactory_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IClassFactory) { *out = this; AddRef(); return S_OK; }
-        *out = nullptr; return E_NOINTERFACE;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IUnknown || *piid == IID_IClassFactory) { *out = this; AddRef(); return S_OK; }
+        return E_NOINTERFACE;
     }
     /* references to the class object: COM's registration holds some, a client that keeps the factory
      * (CoGetClassObject) others; the server must not end under the latter (review 103 F12) */

@@ -158,20 +158,30 @@ template <class M> M *ours(IMoniker *m)
 HRESULT anti_create(DWORD n, IMoniker **out);
 DWORD sys_of(IMoniker *m) { DWORD k = MKSYS_NONE; if (!m || m->IsSystemMoniker(&k) < 0) return MKSYS_NONE; return k; }
 
+/* Non-composite (atomic) monikers return S_OK with *out = NULL per MSDN IMoniker::Enum. */
+static HRESULT enum_atomic_moniker_m(IEnumMoniker **out, HRESULT null_hr)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return null_hr;
+    *out = nullptr;
+    return S_OK;
+}
+
 /* the shared parts of our monikers (IMoniker = IPersistStream) */
 template <class D> class MonikerBase : public tt::Com<D, IMoniker> {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_INVALIDARG;
-        if (iid == IID_IUnknown || iid == IID_IMoniker || iid == IID_IPersist || iid == IID_IPersistStream || iid == D::cls()) {   /* its own CLSID: how Windows' monikers know each other */
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IUnknown || *piid == IID_IMoniker || *piid == IID_IPersist || *piid == IID_IPersistStream || *piid == D::cls()) {   /* its own CLSID: how Windows' monikers know each other */
             this->AddRef(); *out = static_cast<IMoniker *>(this); return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     HRESULT WINAPI IsDirty() override { return S_FALSE; }
-    HRESULT WINAPI Enum(BOOL, IEnumMoniker **out) override { if (!out) return E_INVALIDARG; *out = nullptr; return S_OK; }
+    HRESULT WINAPI Enum(BOOL, IEnumMoniker **out) override { return enum_atomic_moniker_m(out, E_INVALIDARG); }
     HRESULT WINAPI Reduce(IBindCtx *bc, DWORD, IMoniker **left, IMoniker **out) override
     {
         (void)left;
@@ -900,7 +910,7 @@ public:
         if (only_if_not_generic) return MK_E_NEEDGENERIC;
         return make_composite(this, right, out);
     }
-    HRESULT WINAPI Enum(BOOL, IEnumMoniker **out) override { if (!out) return E_POINTER; *out = nullptr; return S_OK; }
+    HRESULT WINAPI Enum(BOOL, IEnumMoniker **out) override { return enum_atomic_moniker_m(out, E_POINTER); }
     HRESULT WINAPI IsEqual(IMoniker *other) override
     {
         if (!other) return E_INVALIDARG;

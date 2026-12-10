@@ -622,32 +622,49 @@ public:
         (void)flags;
         if (!sample) return E_POINTER;
         if (id) return MF_E_INVALIDSTREAMNUMBER;
-        tt::ScopedLock l(lock_);
-        if (!in_ || !out_) return MF_E_TRANSFORM_TYPE_NOT_SET;
-        if (output_ready() || draining_) return MF_E_NOTACCEPTING;
-        UINT32 disc = 0;
-        if (sample->GetUINT32(MFSampleExtension_Discontinuity, &disc) >= 0 && disc) discontinuity_ = true;
-        if (!compressed()) { raw_ = sample; sample->AddRef(); return S_OK; }
-        IMFMediaBuffer_ *b;
-        if (sample->ConvertToContiguousBuffer(&b) < 0) return E_INVALIDARG;
-        BYTE *p = nullptr; DWORD len = 0;
-        if (b->Lock(&p, nullptr, &len) < 0) { b->Release(); return E_FAIL; }
-        AVPacket *pkt = ensure_pkt();
+        sample->AddRef();
+        bool kept = false;
+        IMFMediaBuffer_ *b = nullptr;
         HRESULT hr = S_OK;
-        if (!pkt || av.av_new_packet(pkt, (int)len) < 0) hr = E_OUTOFMEMORY;
-        else {
-            if (len) memcpy(pkt->data, p, len);
-            LONGLONG ts, dur;
-            pkt->pts = sample->GetSampleTime(&ts) >= 0 ? ts : AV_NOPTS_VALUE;
-            if (sample->GetSampleDuration(&dur) >= 0) pkt->duration = dur;
-            UINT32 key = 0;
-            if (sample->GetUINT32(MFSampleExtension_CleanPoint, &key) >= 0 && key) pkt->flags |= AV_PKT_FLAG_KEY;
-            int r = av.avcodec_send_packet(dec_, pkt);
-            if (r == AVERROR(EAGAIN)) hr = MF_E_NOTACCEPTING;
-            else if (r < 0 && r != AVERROR_INVALIDDATA) hr = E_FAIL;   /* corrupt data is dropped, like Windows */
+        {
+            tt::ScopedLock l(lock_);
+            if (!in_ || !out_) hr = MF_E_TRANSFORM_TYPE_NOT_SET;
+            else if (output_ready() || draining_) hr = MF_E_NOTACCEPTING;
+            else {
+                UINT32 disc = 0;
+                if (sample->GetUINT32(MFSampleExtension_Discontinuity, &disc) >= 0 && disc) discontinuity_ = true;
+                if (!compressed()) {
+                    raw_ = sample;
+                    kept = true;
+                } else {
+                    if (sample->ConvertToContiguousBuffer(&b) < 0) hr = E_INVALIDARG;
+                    else {
+                        BYTE *p = nullptr; DWORD len = 0;
+                        if (b->Lock(&p, nullptr, &len) < 0) {
+                            hr = E_FAIL;
+                        } else {
+                            AVPacket *pkt = ensure_pkt();
+                            if (!pkt || av.av_new_packet(pkt, (int)len) < 0) hr = E_OUTOFMEMORY;
+                            else {
+                                if (len) memcpy(pkt->data, p, len);
+                                LONGLONG ts, dur;
+                                pkt->pts = sample->GetSampleTime(&ts) >= 0 ? ts : AV_NOPTS_VALUE;
+                                if (sample->GetSampleDuration(&dur) >= 0) pkt->duration = dur;
+                                UINT32 key = 0;
+                                if (sample->GetUINT32(MFSampleExtension_CleanPoint, &key) >= 0 && key) pkt->flags |= AV_PKT_FLAG_KEY;
+                                int r = av.avcodec_send_packet(dec_, pkt);
+                                if (r == AVERROR(EAGAIN)) hr = MF_E_NOTACCEPTING;
+                                else if (r < 0 && r != AVERROR_INVALIDDATA) hr = E_FAIL;   /* corrupt data is dropped, like Windows */
+                            }
+                            if (pkt) av.av_packet_unref(pkt);
+                            b->Unlock();
+                        }
+                    }
+                }
+            }
         }
-        if (pkt) av.av_packet_unref(pkt);
-        b->Unlock(); b->Release();
+        if (b) b->Release();
+        if (!kept) sample->Release();
         return hr;
     }
     HRESULT WINAPI ProcessOutput(DWORD flags, DWORD n, MFT_OUTPUT_DATA_BUFFER_ *bufs, DWORD *status) override
@@ -1138,12 +1155,25 @@ struct IClassFactory_mft : tt::IUnknown {
 };
 
 namespace {
+struct MftBox {
+    LONG refs = 1;
+    tt::IUnknown *p;
+    explicit MftBox(tt::IUnknown *u) : p(u) {}
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void unpin()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (p) p->Release();
+            delete this;
+        }
+    }
+};
 struct Candidate {
     GUID clsid, category;
     std::string name;
     UINT32 flags;
     std::vector<MFT_REGISTER_TYPE_INFO_> in, out;
-    tt::IUnknown *factory = nullptr;   /* MFTRegisterLocal */
+    MftBox *factory = nullptr;   /* MFTRegisterLocal (raw box ptr so exit never calls COM Release) */
 };
 
 /* process-local registrations (MFTRegisterLocal / MFTRegisterLocalByCLSID) */
@@ -1151,13 +1181,13 @@ pthread_mutex_t local_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<Candidate> local_mfts;
 
 class MftActivate final : public Attributes<MftActivate, IMFActivate_> {
-    tt::IUnknown *factory_ = nullptr;
-    IMFTransform_ *object_ = nullptr;
+    MftBox *factory_ = nullptr;
+    MftBox *object_ = nullptr;
 public:
     MftActivate() = default;
     explicit MftActivate(const Candidate &c) : factory_(c.factory)
     {
-        if (factory_) factory_->AddRef();
+        if (factory_) factory_->pin();
         WCHAR *w = tt_u2w(c.name.c_str(), -1);
         SetString(MFT_FRIENDLY_NAME_Attribute, w);
         free(w);
@@ -1167,39 +1197,39 @@ public:
         if (!c.in.empty()) SetBlob(MFT_INPUT_TYPES_Attributes, (const BYTE *)c.in.data(), (UINT)(c.in.size() * sizeof c.in[0]));
         if (!c.out.empty()) SetBlob(MFT_OUTPUT_TYPES_Attributes, (const BYTE *)c.out.data(), (UINT)(c.out.size() * sizeof c.out[0]));
     }
-    ~MftActivate() { if (object_) object_->Release(); if (factory_) factory_->Release(); }
+    ~MftActivate() { if (object_) object_->unpin(); if (factory_) factory_->unpin(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFActivate }); }
     HRESULT WINAPI ActivateObject(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
         *out = nullptr;
-        IMFTransform_ *existing = nullptr;
-        tt::IUnknown *factory = nullptr;
+        MftBox *existing = nullptr;
+        MftBox *factory = nullptr;
         GUID clsid = {};
         {
             tt::ScopedLock l(lock_);
             if (object_) {
                 existing = object_;
-                existing->AddRef();
+                existing->pin();
             } else if (factory_) {
                 factory = factory_;
-                factory->AddRef();
+                factory->pin();
             } else {
                 HRESULT hr = GetGUID(MFT_TRANSFORM_CLSID_Attribute, &clsid);
                 if (hr < 0) return hr;
             }
         }
         if (existing) {
-            HRESULT hr = existing->QueryInterface(iid, out);
-            existing->Release();
+            HRESULT hr = static_cast<IMFTransform_ *>(existing->p)->QueryInterface(iid, out);
+            existing->unpin();
             return hr;
         }
         IMFTransform_ *created = nullptr;
         HRESULT hr;
         if (factory) {
             IClassFactory_mft *cf = nullptr;
-            hr = factory->QueryInterface(IID_IClassFactory, (void **)&cf);
-            factory->Release();
+            hr = factory->p->QueryInterface(IID_IClassFactory, (void **)&cf);
+            factory->unpin();
             if (hr >= 0 && cf) {
                 hr = cf->CreateInstance(nullptr, IID_IMFTransform, (void **)&created);
                 cf->Release();
@@ -1211,33 +1241,35 @@ public:
             if (hr < 0) hr = tt_co_create_inproc(clsid, IID_IMFTransform, (void **)&created);   /* an application's MFT registered in the registry */
         }
         if (hr < 0 || !created) return hr < 0 ? hr : E_FAIL;
-        IMFTransform_ *use = nullptr, *discard = nullptr;
+        MftBox *nb = new (std::nothrow) MftBox(created);
+        if (!nb) { created->Release(); return E_OUTOFMEMORY; }
+        MftBox *use = nullptr, *discard = nullptr;
         {
             tt::ScopedLock l(lock_);
-            if (!object_) { object_ = created; use = object_; use->AddRef(); }
-            else { use = object_; use->AddRef(); discard = created; }
+            if (!object_) { object_ = nb; use = object_; use->pin(); }
+            else { use = object_; use->pin(); discard = nb; }
         }
-        if (discard) discard->Release();
-        hr = use->QueryInterface(iid, out);
-        use->Release();
+        if (discard) discard->unpin();
+        hr = static_cast<IMFTransform_ *>(use->p)->QueryInterface(iid, out);
+        use->unpin();
         return hr;
     }
     HRESULT WINAPI ShutdownObject() override
     {
-        IMFTransform_ *obj = nullptr;
+        MftBox *obj = nullptr;
         { tt::ScopedLock l(lock_); obj = object_; object_ = nullptr; }
         if (obj) {
             IMFShutdown_ *sd = nullptr;
-            if (obj->QueryInterface(IID_IMFShutdown, (void **)&sd) >= 0 && sd) { sd->Shutdown(); sd->Release(); }
-            obj->Release();
+            if (obj->p->QueryInterface(IID_IMFShutdown, (void **)&sd) >= 0 && sd) { sd->Shutdown(); sd->Release(); }
+            obj->unpin();
         }
         return S_OK;
     }
     HRESULT WINAPI DetachObject() override
     {
-        IMFTransform_ *obj = nullptr;
+        MftBox *obj = nullptr;
         { tt::ScopedLock l(lock_); obj = object_; object_ = nullptr; }
-        if (obj) obj->Release();
+        if (obj) obj->unpin();
         return S_OK;
     }
 };
@@ -1323,7 +1355,7 @@ std::vector<Candidate> enumerate(const GUID &category, UINT32 flags, const MFT_R
     std::vector<Candidate> all, res;
     if (flags & 0x10) {
         tt::ScopedLock l(local_lock);
-        for (auto &c : local_mfts) if (guid_eq(category, null) || guid_eq(c.category, category)) { all.push_back(c); if (c.factory) c.factory->AddRef(); }
+        for (auto &c : local_mfts) if (guid_eq(category, null) || guid_eq(c.category, category)) { all.push_back(c); if (c.factory) c.factory->pin(); }
     }
     const size_t locals = all.size();
     for (auto &m : builtin_mfts) {
@@ -1347,7 +1379,7 @@ std::vector<Candidate> enumerate(const GUID &category, UINT32 flags, const MFT_R
         bool kind = c.factory ? (flags & 0x10) != 0 : ((c.flags & 0x7) ? (c.flags & 0x7 & flags) != 0 : (flags & 1) != 0);
         bool blocked = (flags & 0x40) && !guid_eq(c.clsid, null) && tt_mf_plugin_is_disabled(0 /* MF_Plugin_Type_MFT */, c.clsid);
         if (kind && !blocked && type_match(c.in, in) && type_match(c.out, out)) res.push_back(c);
-        else if (c.factory) c.factory->Release();
+        else if (c.factory) c.factory->unpin();
     }
     return res;
 }
@@ -1361,7 +1393,7 @@ static WINAPI HRESULT tt_MFTEnumEx(GUID category, UINT32 flags, const MFT_REGIST
     std::vector<Candidate> c = enumerate(category, flags, in, out);
     if (c.empty()) return S_OK;
     *activates = (IMFActivate_ **)tt_heap_alloc(c.size() * sizeof(IMFActivate_ *), false);
-    for (size_t i = 0; i < c.size(); i++) { (*activates)[i] = new MftActivate(c[i]); if (c[i].factory) c[i].factory->Release(); }
+    for (size_t i = 0; i < c.size(); i++) { (*activates)[i] = new MftActivate(c[i]); if (c[i].factory) c[i].factory->unpin(); }
     *count = (UINT32)c.size();
     return S_OK;
 }
@@ -1392,12 +1424,12 @@ static WINAPI HRESULT tt_MFTGetInfo(GUID clsid, WCHAR **name, MFT_REGISTER_TYPE_
     Candidate found; bool have = false;
     for (const GUID *cat : cats) {
         std::vector<Candidate> c = enumerate(*cat, 0x3F, nullptr, nullptr);
-        for (auto &x : c) { if (!have && guid_eq(x.clsid, clsid)) { found = x; have = true; if (found.factory) found.factory->AddRef(); } if (x.factory) x.factory->Release(); }
+        for (auto &x : c) { if (!have && guid_eq(x.clsid, clsid)) { found = x; have = true; if (found.factory) found.factory->pin(); } if (x.factory) x.factory->unpin(); }
         if (have) break;
     }
     (void)null;
     if (!have) return (HRESULT)0x80070002;   /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
-    if (found.factory) found.factory->Release();
+    if (found.factory) found.factory->unpin();
     if (name) { WCHAR *w = tt_u2w(found.name.c_str(), -1); size_t n = (tt_wcslen(w) + 1) * 2; *name = (WCHAR *)tt_heap_alloc(n, false); memcpy(*name, w, n); free(w); }
     auto copy = [](const std::vector<MFT_REGISTER_TYPE_INFO_> &v, MFT_REGISTER_TYPE_INFO_ **p, UINT32 *n) {
         if (n) *n = (UINT32)v.size();
@@ -1420,8 +1452,11 @@ static HRESULT register_local(tt::IUnknown *factory, const GUID &clsid, const GU
     c.clsid = clsid; c.category = category; c.flags = flags ? flags : 1;
     if (name) { char *s = tt_w2u(name, -1); c.name = s; free(s); }
     c.in.assign(in, in + nin); c.out.assign(out, out + nout);
-    c.factory = factory;
-    if (factory) factory->AddRef();
+    if (factory) {
+        c.factory = new (std::nothrow) MftBox(factory);
+        if (!c.factory) return E_OUTOFMEMORY;
+        factory->AddRef();
+    }
     tt::ScopedLock l(local_lock);
     local_mfts.push_back(c);
     return S_OK;
@@ -1429,7 +1464,7 @@ static HRESULT register_local(tt::IUnknown *factory, const GUID &clsid, const GU
 /* removes the local registrations match() selects; HRESULT_FROM_WIN32(ERROR_NOT_FOUND) when there is none */
 template <class F> static HRESULT unregister_local(F match)
 {
-    std::vector<tt::IUnknown *> drop;
+    std::vector<MftBox *> drop;
     bool found = false;
     {
         tt::ScopedLock l(local_lock);
@@ -1440,7 +1475,7 @@ template <class F> static HRESULT unregister_local(F match)
             found = true;
         }
     }
-    for (auto *f : drop) f->Release();
+    for (auto *f : drop) f->unpin();
     return found ? S_OK : (HRESULT)0x80070490;
 }
 static WINAPI HRESULT tt_MFTRegisterLocal(tt::IUnknown *factory, const GUID *category, const WCHAR *name, UINT32 flags, UINT32 nin,
@@ -1460,7 +1495,7 @@ static WINAPI HRESULT tt_MFTRegisterLocalByCLSID(const GUID *clsid, const GUID *
 /* NULL unregisters every local MFT, by factory and by CLSID */
 static WINAPI HRESULT tt_MFTUnregisterLocal(tt::IUnknown *factory)
 {
-    HRESULT hr = unregister_local([factory](const Candidate &c) { return !factory || c.factory == factory; });
+    HRESULT hr = unregister_local([factory](const Candidate &c) { return !factory || (c.factory && c.factory->p == factory); });
     return factory ? hr : S_OK;
 }
 /* the CLSID is passed by value */

@@ -149,6 +149,7 @@ static void fill_devmode(DEVMODEW *dm, int mon, int w, int h, int bpp = 32)
 static WINAPI BOOL tt_EnumDisplaySettingsExW(LPCWSTR dev, DWORD idx, DEVMODEW *dm, DWORD flags)
 {
     (void)flags;
+    if (!dm) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     int mon = device_monitor(dev);
     if (mon < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_monitor *m = tt_wl_monitor(mon);
@@ -162,6 +163,7 @@ static WINAPI BOOL tt_EnumDisplaySettingsExW(LPCWSTR dev, DWORD idx, DEVMODEW *d
 static WINAPI BOOL tt_EnumDisplaySettingsW(LPCWSTR dev, DWORD idx, DEVMODEW *dm) { return tt_EnumDisplaySettingsExW(dev, idx, dm, 0); }
 static WINAPI BOOL tt_EnumDisplaySettingsA(LPCSTR dev, DWORD idx, DEVMODEA *dm)
 {
+    if (!dm) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     WCHAR *w = dev ? tt_acp2w(dev, -1) : NULL; DEVMODEW d = { 0 };
     BOOL ok = tt_EnumDisplaySettingsExW(w, idx, &d, 0); free(w);
     if (!ok) return FALSE;

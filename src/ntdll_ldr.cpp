@@ -439,6 +439,7 @@ static WINAPI void tt_RtlReleasePath(WCHAR *path)
  * relocation type it does not know (as Windows) */
 WINAPI USHORT *tt_LdrProcessRelocationBlock(void *page, UINT count, USHORT *relocs, INT_PTR delta)
 {
+    if (!relocs || (count && !page)) return NULL;
     BYTE *p = (BYTE *)page;
     while (count--) {
         USHORT off = *relocs & 0xFFF;

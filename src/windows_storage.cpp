@@ -235,14 +235,15 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
-        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject ||
-            iid == IID_IRandomAccessStreamWithContentType) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject ||
+            *piid == IID_IRandomAccessStreamWithContentType) {
             AddRef();
             *out = static_cast<IRandomAccessStreamWithContentType_ *>(this);
             return S_OK;
         }
-        if (iid == IID_IContentTypeProvider) {
+        if (*piid == IID_IContentTypeProvider) {
             AddRef();
             *out = static_cast<IContentTypeProvider_ *>(&ct_iface);
             return S_OK;
@@ -373,16 +374,17 @@ struct InMemoryRasObj final : IRandomAccessStream_ {
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
-        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject ||
-            iid == IID_IRandomAccessStream) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject ||
+            *piid == IID_IRandomAccessStream) {
             AddRef();
             *out = static_cast<IRandomAccessStream_ *>(this);
             return S_OK;
         }
-        if (inner_in && iid == IID_IInputStream) { AddRef(); *out = static_cast<IInputStream_ *>(&in_iface); return S_OK; }
-        if (inner_out && iid == IID_IOutputStream) { AddRef(); *out = static_cast<IOutputStream_ *>(&out_iface); return S_OK; }
-        if (inner_close && iid == IID_IClosable) { AddRef(); *out = static_cast<IClosable_ *>(&close_iface); return S_OK; }
+        if (inner_in && *piid == IID_IInputStream) { AddRef(); *out = static_cast<IInputStream_ *>(&in_iface); return S_OK; }
+        if (inner_out && *piid == IID_IOutputStream) { AddRef(); *out = static_cast<IOutputStream_ *>(&out_iface); return S_OK; }
+        if (inner_close && *piid == IID_IClosable) { AddRef(); *out = static_cast<IClosable_ *>(&close_iface); return S_OK; }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return ++ref; }
@@ -467,14 +469,15 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
-        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject ||
-            iid == IID_IAsyncOp_RasWithCT) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject ||
+            *piid == IID_IAsyncOp_RasWithCT) {
             AddRef();
             *out = static_cast<IAsyncOpRasWithCT_ *>(this);
             return S_OK;
         }
-        if (iid == IID_IAsyncInfo) {
+        if (*piid == IID_IAsyncInfo) {
             AddRef();
             *out = static_cast<IAsyncInfo_ *>(&info_iface);
             return S_OK;
@@ -553,9 +556,10 @@ struct RandomAccessStreamRefObj final : IRandomAccessStreamReference_ {
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
-        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject ||
-            iid == IID_IRandomAccessStreamReference) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject ||
+            *piid == IID_IRandomAccessStreamReference) {
             AddRef();
             *out = static_cast<IRandomAccessStreamReference_ *>(this);
             return S_OK;
@@ -608,9 +612,10 @@ struct InMemoryRasFactory final : tt::IActivationFactory {
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
-        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject ||
-            iid == IID_IActivationFactory) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject ||
+            *piid == IID_IActivationFactory) {
             *out = static_cast<tt::IActivationFactory *>(this);
             return S_OK;
         }
@@ -690,13 +695,14 @@ struct RasRefFactory final : tt::IActivationFactory {
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
-        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject ||
-            iid == IID_IActivationFactory) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject ||
+            *piid == IID_IActivationFactory) {
             *out = static_cast<tt::IActivationFactory *>(this);
             return S_OK;
         }
-        if (iid == IID_IRandomAccessStreamReferenceStatics) {
+        if (*piid == IID_IRandomAccessStreamReferenceStatics) {
             *out = static_cast<IRandomAccessStreamReferenceStatics_ *>(&statics);
             return S_OK;
         }

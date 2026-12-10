@@ -689,13 +689,16 @@ class BaseFilter : public IBaseFilter_ {
         explicit InnerUnk(BaseFilter *s) : self_(s) {}
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
-            if (!out) return E_POINTER;
-            if (iid == IID_IUnknown) {
+            if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+            *out = nullptr;
+            const GUID *piid = tt_refiid_ptr(iid);
+            if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+            if (*piid == IID_IUnknown) {
                 self_->inner_addref();
                 *out = static_cast<tt::IUnknown *>(this);
                 return S_OK;
             }
-            return self_->inner_qi(iid, out);
+            return self_->inner_qi(*piid, out);
         }
         ULONG WINAPI AddRef() override { return self_->inner_addref(); }
         ULONG WINAPI Release() override { return self_->inner_release(); }

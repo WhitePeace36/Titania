@@ -2933,7 +2933,7 @@ static WINAPI HRESULT tt_ColorCplLoadAssociationList(DWORD scope, LPCWSTR device
     (void)scope; (void)device; (void)cls; (void)flags;
     if (!list || !tt_mem_writable(list, sizeof(*list))) return E_INVALIDARG;
     *list = nullptr;
-    return S_OK;
+    return E_NOTIMPL;
 }
 
 static WINAPI HRESULT tt_ColorCplSaveAssociationList(DWORD scope, LPCWSTR device, DWORD cls, DWORD flags, void *list)

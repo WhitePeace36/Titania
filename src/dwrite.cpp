@@ -1311,9 +1311,12 @@ struct FontFamilyObj final : tt::Com<FontFamilyObj, IDWriteFontFamily1> {
     tt::ComPtr<IDWriteFontCollection> coll; const CollectionData *data; std::vector<int> fonts; int family;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IDWriteFontList1) { AddRef(); *out = static_cast<IDWriteFontList1 *>(&list1_); return S_OK; }
-        return qi(iid, out, { &IID_IDWriteFontList, &IID_IDWriteFontFamily, &IID_IDWriteFontFamily1 });
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IDWriteFontList1) { AddRef(); *out = static_cast<IDWriteFontList1 *>(&list1_); return S_OK; }
+        return qi(*piid, out, { &IID_IDWriteFontList, &IID_IDWriteFontFamily, &IID_IDWriteFontFamily1 });
     }
     HRESULT WINAPI GetFontCollection(IDWriteFontCollection **c) override { if (!c) return E_INVALIDARG; *c = coll.get(); (*c)->AddRef(); return S_OK; }
     UINT32 WINAPI GetFontCount() override { return (UINT32)fonts.size(); }

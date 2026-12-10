@@ -2063,6 +2063,7 @@ static WINAPI void __attribute__((noreturn)) tt_FreeLibraryAndExitThread(HMODULE
 
 static WINAPI BOOL tt_GetExitCodeThread(HANDLE h, DWORD *code)
 {
+    if (!code) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (h == (HANDLE)(LONG_PTR)-2) { *code = STILL_ACTIVE; return TRUE; }
     tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }

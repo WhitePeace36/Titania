@@ -524,10 +524,13 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IPropertySetStorage) return propset_create(this, out);
-        if (iid == IID_TitaniaSelf) { AddRef(); *out = this; return S_OK; }
-        return qi(iid, out, { &IID_IStorage });
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IPropertySetStorage) return propset_create(this, out);
+        if (*piid == IID_TitaniaSelf) { AddRef(); *out = this; return S_OK; }
+        return qi(*piid, out, { &IID_IStorage });
     }
 
     /* checks shared by Create/Open of children */

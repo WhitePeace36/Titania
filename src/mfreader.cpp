@@ -520,31 +520,38 @@ public:
         HRESULT hr = tt_mf_create_media_type(&copy);
         if (hr < 0) return hr;
         media_type->CopyAllItems(copy);
+        copy->AddRef(); /* extra ref if also stored in s->current */
+        bool drop_extra = true;
         IMFMediaType_ *old_native = nullptr;
         IMFMediaType_ *old_current = nullptr;
+        HRESULT status = S_OK;
         {
             tt::ScopedLock l(lock_);
             Stream *s = stream(stream_index);
             if (!s) {
-                l.unlock();
-                copy->Release();
-                return MF_E_INVALIDSTREAMNUMBER;
-            }
-            GUID nmajor = {};
-            s->native->GetGUID(MF_MT_MAJOR_TYPE, &nmajor);
-            if (!guid_eq(major, nmajor)) {
-                l.unlock();
-                copy->Release();
-                return MF_E_INVALIDMEDIATYPE;
-            }
-            old_native = s->native;
-            s->native = copy;
-            if (!s->decode) {
-                old_current = s->current;
-                s->current = copy;
-                copy->AddRef();
+                status = MF_E_INVALIDSTREAMNUMBER;
+            } else {
+                GUID nmajor = {};
+                s->native->GetGUID(MF_MT_MAJOR_TYPE, &nmajor);
+                if (!guid_eq(major, nmajor)) {
+                    status = MF_E_INVALIDMEDIATYPE;
+                } else {
+                    old_native = s->native;
+                    s->native = copy;
+                    if (!s->decode) {
+                        old_current = s->current;
+                        s->current = copy;
+                        drop_extra = false;
+                    }
+                }
             }
         }
+        if (status < 0) {
+            copy->Release();
+            copy->Release();
+            return status;
+        }
+        if (drop_extra) copy->Release();
         if (old_native) old_native->Release();
         if (old_current) old_current->Release();
         return S_OK;

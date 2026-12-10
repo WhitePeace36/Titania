@@ -792,12 +792,14 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        if (iid == IID_IOleClientSite_) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IOleClientSite_) {
             AddRef();
             *out = static_cast<IOleClientSite_ *>(&client_site_);
             return S_OK;
         }
-        return qi(iid, out, { &IID_IAxWinHostWindow_ });
+        return qi(*piid, out, { &IID_IAxWinHostWindow_ });
     }
     HRESULT WINAPI CreateControl(const WCHAR *lpTricsData, HWND hWnd, IStream_ *pStream) override
     {

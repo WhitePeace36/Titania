@@ -625,6 +625,7 @@ static WINAPI BOOL tt_ClipCursor(const RECT *r)
 }
 static WINAPI BOOL tt_GetClipCursor(RECT *r)
 {
+    if (!r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     pthread_mutex_lock(&input_state_lock);
     bool ca = clip_active;
     RECT cr = clip_rect;

@@ -841,6 +841,7 @@ WINAPI BOOL tt_SetupGetLineTextA(INFCONTEXT *ctx, void *h, const char *section, 
 }
 WINAPI DWORD tt_SetupGetFieldCount(INFCONTEXT *ctx)
 {
+    if (!ctx) return 0;
     const Inf *f = ctx_file(ctx);
     const Line *l = f ? f->line(ctx->Section, ctx->Line) : nullptr;
     return l ? (DWORD)l->fields.size() : 0;

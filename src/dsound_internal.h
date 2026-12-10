@@ -592,6 +592,7 @@ public:
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    void addref_internal() { if (__atomic_add_fetch(&ref_, 1, __ATOMIC_ACQ_REL) == 1) iface_up(); }
     ULONG WINAPI AddRef() override { LONG r = __atomic_add_fetch(&ref_, 1, __ATOMIC_ACQ_REL); if (r == 1) iface_up(); return (ULONG)r; }
     ULONG WINAPI Release() override
     {
@@ -666,11 +667,13 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_INVALIDARG;
-        if (iid == IID_IDirectSound || (ds8 && iid == IID_IDirectSound8)) { AddRef(); *out = this; return S_OK; }
-        if (iid == IID_IUnknown) { tt::IUnknown *u = owner ? duplex_unknown(owner) : &unk_; u->AddRef(); *out = u; return S_OK; }
-        if (owner) return duplex_qi(owner, iid, out);   /* the duplex object's other interfaces */
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
         *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IDirectSound || (ds8 && *piid == IID_IDirectSound8)) { AddRef(); *out = this; return S_OK; }
+        if (*piid == IID_IUnknown) { tt::IUnknown *u = owner ? duplex_unknown(owner) : &unk_; u->AddRef(); *out = u; return S_OK; }
+        if (owner) return duplex_qi(owner, *piid, out);   /* the duplex object's other interfaces */
         return E_NOINTERFACE;
     }
     HRESULT WINAPI CreateSoundBuffer(const DSBUFFERDESC *desc, IDirectSoundBuffer **out, tt::IUnknown *outer) override;

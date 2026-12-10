@@ -726,12 +726,15 @@ struct ComContext final : IComThreadingInfo_, IContextCallback_, IObjContext_ {
     explicit ComContext(long a) : apt(a), refs(1), in_slot(true) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         if (apt && apt == tt_com_apartment()) orpc::sta_ready();   /* other apartments may call into it */
-        if (iid == IID_IUnknown_ctx || iid == IID_IComThreadingInfo_) *out = static_cast<IComThreadingInfo_ *>(this);
-        else if (iid == IID_IContextCallback_) *out = static_cast<IContextCallback_ *>(this);
-        else if (iid == IID_IObjContext_) *out = static_cast<IObjContext_ *>(this);
-        else { *out = NULL; return E_NOINTERFACE; }
+        if (*piid == IID_IUnknown_ctx || *piid == IID_IComThreadingInfo_) *out = static_cast<IComThreadingInfo_ *>(this);
+        else if (*piid == IID_IContextCallback_) *out = static_cast<IContextCallback_ *>(this);
+        else if (*piid == IID_IObjContext_) *out = static_cast<IObjContext_ *>(this);
+        else return E_NOINTERFACE;
         AddRef();
         return S_OK;
     }
@@ -1095,8 +1098,17 @@ struct CallContext final : tt::Com<CallContext, IServerSecurity_> {
     explicit CallContext(DWORD p) : pid(p) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_ICallingProcessInfo_) { *out = static_cast<ICallingProcessInfo_ *>(new CallingProcess(this)); return S_OK; }
-        return qi(iid, out, { &IID_IServerSecurity_ });
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_ICallingProcessInfo_) {
+            auto *cp = new (std::nothrow) CallingProcess(this);
+            if (!cp) return E_OUTOFMEMORY;
+            *out = static_cast<ICallingProcessInfo_ *>(cp);
+            return S_OK;
+        }
+        return qi(*piid, out, { &IID_IServerSecurity_ });
     }
     HRESULT WINAPI QueryBlanket(DWORD *authn, DWORD *authz, WCHAR **princ, DWORD *level, DWORD *imp, void **privs, DWORD *caps) override
     {
@@ -1118,8 +1130,12 @@ CallingProcess::CallingProcess(CallContext *o) : outer(o) { outer->AddRef(); }
 CallingProcess::~CallingProcess() { outer->Release(); }
 HRESULT WINAPI CallingProcess::QueryInterface(const GUID &iid, void **out)
 {
-    if (out && !(iid == IID_ICallingProcessInfo_)) return outer->QueryInterface(iid, out);   /* IUnknown too: COM identity */
-    return qi(iid, out, { &IID_ICallingProcessInfo_ });
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    if (!(*piid == IID_ICallingProcessInfo_)) return outer->QueryInterface(*piid, out);   /* IUnknown too: COM identity */
+    return qi(*piid, out, { &IID_ICallingProcessInfo_ });
 }
 HRESULT WINAPI CallingProcess::OpenCallerProcessHandle(DWORD access, HANDLE *out)
 {

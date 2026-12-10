@@ -1101,6 +1101,7 @@ static WINAPI BOOL tt_PvkPrivateKeyAcquireContextFromMemoryA(
     HWND hwndOwner, const char *pszKeyName, DWORD *pdwKeySpec,
     ULONG_PTR *phCryptProv, char **ppszTmpContainer)
 {
+    if (!phCryptProv) return fail(ERROR_INVALID_PARAMETER);
     if (ppszTmpContainer && !tt_mem_writable(ppszTmpContainer, sizeof *ppszTmpContainer))
         return fail(ERROR_INVALID_PARAMETER);
     std::string aprov, akey;

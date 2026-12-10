@@ -1343,40 +1343,78 @@ HRESULT WindowlessControl::GetColorKey(DWORD *c) { if (!c) return E_POINTER; *c 
 /* ---- IVMRSurfaceAllocatorNotify9 ---- */
 HRESULT AllocNotify::AdviseSurfaceAllocator(DWORD_PTR id, IVMRSurfaceAllocator9_ *a)
 {
-    tt::ScopedLock l(r->lock_);
-    tt::ScopedLock p(r->present_lock_);
-    if (r->connected_()) return VFW_E_WRONG_STATE;
     if (a) a->AddRef();
-    if (r->presenter_) { r->presenter_->Release(); r->presenter_ = nullptr; }
-    if (r->alloc9_) r->alloc9_->Release();
-    r->alloc9_ = a;
-    r->alloc_id_ = id;
-    return S_OK;
+    IVMRImagePresenter9_ *old_pres = nullptr;
+    IVMRSurfaceAllocator9_ *old_alloc = nullptr;
+    bool wrong_state = false;
+    {
+        tt::ScopedLock l(r->lock_);
+        tt::ScopedLock p(r->present_lock_);
+        if (r->connected_()) {
+            wrong_state = true;
+            old_alloc = a;
+        } else {
+            old_pres = r->presenter_;
+            r->presenter_ = nullptr;
+            old_alloc = r->alloc9_;
+            r->alloc9_ = a;
+            r->alloc_id_ = id;
+        }
+    }
+    if (old_pres) old_pres->Release();
+    if (old_alloc) old_alloc->Release();
+    return wrong_state ? VFW_E_WRONG_STATE : S_OK;
 }
 HRESULT AllocNotify::SetD3DDevice(IDirect3DDevice9_ *d, HMONITOR)
 {
     if (!d) return E_POINTER;
-    tt::ScopedLock p(r->present_lock_);   /* not lock_: see present_lock_ */
     /* frames are uploaded from the streaming thread: Windows requires a D3DCREATE_MULTITHREADED device.
      * Without it DXVK does not lock the device, so the uploads race the game's own calls (our lock only
      * serialises the VMR's); see docs/IMPORT_GAPS.md */
     struct { UINT adapter, type; HWND focus; DWORD behavior; } cp = {};
-    if (d->GetCreationParameters(&cp) >= 0 && !(cp.behavior & 0x4 /* D3DCREATE_MULTITHREADED */) && !r->warned_mt_) {
-        r->warned_mt_ = true;
-        tt_log("dshow: VMR-9 renderless with a Direct3D 9 device not created D3DCREATE_MULTITHREADED: frame uploads may race the game's rendering\n");
-    }
+    bool warn_mt = (d->GetCreationParameters(&cp) >= 0 && !(cp.behavior & 0x4 /* D3DCREATE_MULTITHREADED */));
     d->AddRef();
-    if (r->dev_) r->dev_->Release();
-    r->dev_ = d;
-    if (r->staging_) { r->staging_->Release(); r->staging_ = nullptr; }
+    IDirect3DDevice9_ *old_dev = nullptr;
+    IDirect3DSurface9_ *old_staging = nullptr;
+    {
+        tt::ScopedLock p(r->present_lock_);   /* not lock_: see present_lock_ */
+        if (warn_mt && !r->warned_mt_) {
+            r->warned_mt_ = true;
+            tt_log("dshow: VMR-9 renderless with a Direct3D 9 device not created D3DCREATE_MULTITHREADED: frame uploads may race the game's rendering\n");
+        }
+        old_dev = r->dev_;
+        r->dev_ = d;
+        old_staging = r->staging_;
+        r->staging_ = nullptr;
+    }
+    if (old_staging) old_staging->Release();
+    if (old_dev) old_dev->Release();
     return S_OK;
 }
 HRESULT AllocNotify::ChangeD3DDevice(IDirect3DDevice9_ *d, HMONITOR m)
 {
-    tt::ScopedLock p(r->present_lock_);   /* not lock_: called from PresentImage on the streaming thread */
-    HRESULT hr = SetD3DDevice(d, m);
-    if (hr < 0) return hr;
-    if (r->ap_connected_ && r->alloc9_) { r->alloc9_->TerminateDevice(r->alloc_id_); r->surfaces_ = 0; hr = r->init_device(); }
+    if (!d) return E_POINTER;
+    (void)m;
+    struct { UINT adapter, type; HWND focus; DWORD behavior; } cp = {};
+    bool warn_mt = (d->GetCreationParameters(&cp) >= 0 && !(cp.behavior & 0x4 /* D3DCREATE_MULTITHREADED */));
+    d->AddRef();
+    IDirect3DDevice9_ *old_dev = nullptr;
+    IDirect3DSurface9_ *old_staging = nullptr;
+    HRESULT hr = S_OK;
+    {
+        tt::ScopedLock p(r->present_lock_);   /* not lock_: called from PresentImage on the streaming thread */
+        if (warn_mt && !r->warned_mt_) {
+            r->warned_mt_ = true;
+            tt_log("dshow: VMR-9 renderless with a Direct3D 9 device not created D3DCREATE_MULTITHREADED: frame uploads may race the game's rendering\n");
+        }
+        old_dev = r->dev_;
+        r->dev_ = d;
+        old_staging = r->staging_;
+        r->staging_ = nullptr;
+        if (r->ap_connected_ && r->alloc9_) { r->alloc9_->TerminateDevice(r->alloc_id_); r->surfaces_ = 0; hr = r->init_device(); }
+    }
+    if (old_staging) old_staging->Release();
+    if (old_dev) old_dev->Release();
     return hr;
 }
 HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, IDirect3DSurface9_ **s)

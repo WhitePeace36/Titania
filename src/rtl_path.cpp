@@ -449,7 +449,7 @@ WINAPI ULONG tt_RtlGetCurrentDirectory_U(ULONG buflen, WCHAR *buf)
     size_t n = wlen(c);
     if (n > 3 && c[n - 1] == '\\') c[--n] = 0;
     ULONG r;
-    if ((n + 1) * sizeof(WCHAR) > buflen) r = (ULONG)((n + 1) * sizeof(WCHAR));
+    if ((n + 1) * sizeof(WCHAR) > buflen || !buf) r = (ULONG)((n + 1) * sizeof(WCHAR));
     else { memcpy(buf, c, (n + 1) * sizeof(WCHAR)); r = (ULONG)(n * sizeof(WCHAR)); }
     free(c);
     return r;

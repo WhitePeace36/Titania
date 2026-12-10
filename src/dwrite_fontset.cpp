@@ -195,10 +195,16 @@ struct FontFaceReference final : tt::Com<FontFaceReference, IDWriteFontFaceRefer
         if (unix_path.empty()) return {};
         IDWriteFontFile *lf = dwrite_local_file(unix_path);
         if (!lf) return {};
-        tt::ScopedLock g(lock);
-        if (!file) file = tt::ComPtr<IDWriteFontFile>(lf);
-        else lf->Release();
-        return file;
+        IDWriteFontFile *drop = nullptr;
+        tt::ComPtr<IDWriteFontFile> out;
+        {
+            tt::ScopedLock g(lock);
+            if (!file) file = tt::ComPtr<IDWriteFontFile>(lf);
+            else drop = lf;
+            out = file;
+        }
+        if (drop) drop->Release();
+        return out;
     }
 
     HRESULT WINAPI CreateFontFace(IDWriteFontFace3 **fontface) override

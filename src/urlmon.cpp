@@ -2859,8 +2859,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IInternetSession_) { *out = static_cast<IInternetSession_ *>(this); return S_OK; }
         *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IUnknown || *piid == IID_IInternetSession_) { *out = static_cast<IInternetSession_ *>(this); return S_OK; }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return 2; }
@@ -3229,21 +3231,24 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IPersist_ || iid == IID_IPersistStream_ ||
-            iid == IID_IMoniker_ || iid == IID_IAsyncMoniker_) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IUnknown || *piid == IID_IPersist_ || *piid == IID_IPersistStream_ ||
+            *piid == IID_IMoniker_ || *piid == IID_IAsyncMoniker_) {
             AddRef();
             *out = static_cast<ttcom::IMoniker *>(this);
             return S_OK;
         }
-        if (iid == IID_IUriContainer_) {
-            *out = new UrlMonikerUriContainer(this);
+        if (*piid == IID_IUriContainer_) {
+            auto *uc = new (std::nothrow) UrlMonikerUriContainer(this);
+            if (!uc) return E_OUTOFMEMORY;
+            *out = uc;
             return S_OK;
         }
         {
             std::u16string u = get_url_string();
             HRESULT hr = tt_p2_web_moniker_proto_qi(this, u.empty() ? nullptr : (const WCHAR *)u.c_str(),
-                                                    200, nullptr, nullptr, iid, out);
+                                                    200, nullptr, nullptr, *piid, out);
             if (hr == S_OK) return S_OK;
         }
         return E_NOINTERFACE;
@@ -3613,13 +3618,19 @@ public:
         return cgc ? cgc(this, pmkRight, ppmkComposite) : MK_E_NEEDGENERIC_;
     }
 
+/* Non-composite (atomic) monikers return S_OK with *ppenumMoniker = NULL per MSDN IMoniker::Enum. */
+static HRESULT enum_atomic_url_moniker(ttcom::IEnumMoniker **ppenumMoniker)
+{
+    if (!ppenumMoniker) return E_INVALIDARG_;
+    if (!tt_mem_writable(ppenumMoniker, sizeof(ttcom::IEnumMoniker *))) return E_POINTER;
+    *ppenumMoniker = nullptr;
+    return S_OK;
+}
+
     HRESULT WINAPI Enum(BOOL fForward, ttcom::IEnumMoniker **ppenumMoniker) override
     {
         (void)fForward;
-        if (!ppenumMoniker) return E_INVALIDARG_;
-        if (!tt_mem_writable(ppenumMoniker, sizeof(ttcom::IEnumMoniker *))) return E_POINTER;
-        *ppenumMoniker = nullptr;
-        return S_OK;
+        return enum_atomic_url_moniker(ppenumMoniker);
     }
 
     HRESULT WINAPI IsEqual(ttcom::IMoniker *pmkOther) override
@@ -3756,8 +3767,10 @@ HRESULT WINAPI UrlMonikerUriContainer::QueryInterface(const GUID &iid, void **ou
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
     *out = nullptr;
-    if (iid == IID_IUriContainer_) { AddRef(); *out = static_cast<IUriContainer_ *>(this); return S_OK; }
-    return owner_ ? owner_->QueryInterface(iid, out) : E_NOINTERFACE;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    if (*piid == IID_IUriContainer_) { AddRef(); *out = static_cast<IUriContainer_ *>(this); return S_OK; }
+    return owner_ ? owner_->QueryInterface(*piid, out) : E_NOINTERFACE;
 }
 HRESULT WINAPI UrlMonikerUriContainer::GetIUri(IUri_ **ppIUri)
 {
@@ -5417,12 +5430,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IMediaTypeClassBag_) {
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IUnknown || *piid == IID_IMediaTypeClassBag_) {
             AddRef();
             *out = static_cast<IMediaTypeClassBag_ *>(this);
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     HRESULT WINAPI SetClass(const char *mime, const GUID *clsid) override

@@ -3213,11 +3213,17 @@ public:
         if (!pSegment || !tt_mem_readable(pSegment, sizeof(void *))) return E_POINTER;
         return S_OK;
     }
-    HRESULT WINAPI InitPlay(IDirectMusicSegmentState8_ *pSegSt, IDirectMusicPerformance8_ *pPerf, void **ppStateData, DWORD, DWORD) override
+    struct DmTrackPlayState { DWORD virtual_track_id; DWORD flags; };
+    DmTrackPlayState play_state_{};
+    HRESULT WINAPI InitPlay(IDirectMusicSegmentState8_ *pSegSt, IDirectMusicPerformance8_ *pPerf, void **ppStateData, DWORD dwVirtualTrackID, DWORD dwFlags) override
     {
         if (!pSegSt || !pPerf) return E_POINTER;
         if (!probe_out_ptr(ppStateData)) return E_POINTER;
-        *ppStateData = nullptr;
+        {
+            std::lock_guard<std::mutex> l(mtx_);
+            play_state_ = { dwVirtualTrackID, dwFlags };
+        }
+        *ppStateData = &play_state_;
         return S_OK;
     }
     HRESULT WINAPI EndPlay(void *) override { return S_OK; }

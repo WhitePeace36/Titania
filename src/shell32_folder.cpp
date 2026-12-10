@@ -860,13 +860,17 @@ public:
     {
         if (!out || !can_write(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        if (iid == IID_IUnknown || iid == IID_IShellFolder_s32 || iid == IID_IShellFolder2_s32) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IUnknown || *piid == IID_IShellFolder_s32 || *piid == IID_IShellFolder2_s32) {
             AddRef();
             *out = static_cast<IShellFolder2_s32 *>(this);
             return S_OK;
         }
-        if (iid == IID_IPersist_s32 || iid == IID_IPersistFolder_s32 || iid == IID_IPersistFolder2_s32) {
-            *out = static_cast<IPersistFolder2_s32 *>(new ShellFolderPersist(this));
+        if (*piid == IID_IPersist_s32 || *piid == IID_IPersistFolder_s32 || *piid == IID_IPersistFolder2_s32) {
+            auto *p = new (std::nothrow) ShellFolderPersist(this);
+            if (!p) return E_OUTOFMEMORY;
+            *out = static_cast<IPersistFolder2_s32 *>(p);
             return S_OK;
         }
         return E_NOINTERFACE;
