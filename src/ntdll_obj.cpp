@@ -18,6 +18,7 @@
  */
 #include "titania.h"
 #include "fingerprint.h"
+#include "nls.h"
 #include "proclist.h"
 #include <errno.h>
 #include <stddef.h>
@@ -31,6 +32,7 @@
 #include <vector>
 static bool dyn_dir_path(int id, int *root, std::u16string *path);
 static bool dyn_dir_child(int *at, const std::u16string &name, bool ci, std::u16string *path);
+static void ci_resolve_named(std::u16string &out, size_t from);
 
 extern void tt_named_enumerate(std::vector<std::tuple<std::string, int, int>> &out);
 extern bool tt_privilege_enabled(DWORD luid);
@@ -249,6 +251,7 @@ NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name, OA *oa_o
     for (size_t i = from; i < out.size(); i++)
         if (!out[i]) { out[i] = 0xFFFF; out.insert(++i, 1, (char16_t)1); }
         else if (out[i] == 0xFFFF) out.insert(++i, 1, (char16_t)0xFFFF);
+    if (ci) ci_resolve_named(out, from);
     return ST_SUCCESS;
 }
 /* a kernel32 Create* result: name exists -> OBJECT_NAME_EXISTS with OBJ_OPENIF, else a collision */
@@ -546,13 +549,53 @@ static bool u16_eq(const std::u16string &a, const std::u16string &b, bool ci)
 {
     if (a.size() != b.size()) return false;
     if (!ci) return memcmp(a.data(), b.data(), a.size() * 2) == 0;
-    for (size_t i = 0; i < a.size(); i++) {
-        char16_t x = a[i], y = b[i];
-        if (x >= 'A' && x <= 'Z') x = (char16_t)(x + 32);
-        if (y >= 'A' && y <= 'Z') y = (char16_t)(y + 32);
-        if (x != y) return false;
-    }
+    for (size_t i = 0; i < a.size(); i++)
+        if (tt_upcase16_hot(a[i]) != tt_upcase16_hot(b[i])) return false;
     return true;
+}
+/* OBJ_CASE_INSENSITIVE: match an existing live named object in the same namespace and keep out's namespace prefix */
+static void ci_resolve_named(std::u16string &out, size_t from)
+{
+    char *u8 = tt_w2u((const WCHAR *)out.c_str(), (int)out.size());
+    if (!u8) return;
+    DWORD err = 0;
+    char *pn = tt_pns_translate(u8, &err);
+    const char *key = err ? nullptr : (pn ? pn : u8);
+    if (key) {
+        if (tt_object *hit = tt_named_lookup(key)) {
+            tt_object_release(hit);
+        } else {
+            WCHAR *kw = tt_u2w(key, -1);
+            if (kw) {
+                std::u16string want((const char16_t *)kw);
+                free(kw);
+                std::vector<std::tuple<std::string, int, int>> live;
+                tt_named_enumerate(live);
+                for (const auto &ent : live) {
+                    const std::string &en = std::get<0>(ent);
+                    WCHAR *ew = tt_u2w(en.c_str(), -1);
+                    if (!ew) continue;
+                    std::u16string have((const char16_t *)ew);
+                    free(ew);
+                    if (!u16_eq(have, want, true)) continue;
+                    size_t skip = 0;
+                    if (en.size() > 7 && !en.compare(0, 7, "Global\\")) skip = 7;
+                    else if (!en.empty() && en[0] == '\1') {
+                        size_t bs = en.find('\\');
+                        if (bs != std::string::npos) skip = bs + 1;
+                    }
+                    WCHAR *lw = tt_u2w(en.c_str() + skip, -1);
+                    if (lw) {
+                        out.replace(from, out.size() - from, (const char16_t *)lw);
+                        free(lw);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    free(pn);
+    free(u8);
 }
 
 struct ns_entry {
