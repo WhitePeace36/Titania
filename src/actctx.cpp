@@ -549,12 +549,39 @@ static bool resolve_dep(sxs_identity id, const std::string &app_dir, sxs_asm &ou
     return true;
 }
 /* ---- registration-free COM ---- */
+static bool hex_val(char c, unsigned *v)
+{
+    if (c >= '0' && c <= '9') { *v = (unsigned)(c - '0'); return true; }
+    if (c >= 'a' && c <= 'f') { *v = (unsigned)(c - 'a' + 10); return true; }
+    if (c >= 'A' && c <= 'F') { *v = (unsigned)(c - 'A' + 10); return true; }
+    return false;
+}
+static bool hex_u32(const char *p, int digits, unsigned *out)
+{
+    unsigned r = 0;
+    for (int i = 0; i < digits; i++) {
+        unsigned v = 0;
+        if (!hex_val(p[i], &v)) return false;
+        r = (r << 4) | v;
+    }
+    *out = r;
+    return true;
+}
 static bool guid_of(const std::string &s, GUID *g)
 {
-    unsigned a, b, c, d[8]; char end;
-    if (sscanf(s.c_str(), "{%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x%c", &a, &b, &c, d, d + 1, d + 2, d + 3, d + 4, d + 5, d + 6, d + 7, &end) != 12 || end != '}') return false;
+    if (s.size() != 38 || s[0] != '{' || s[37] != '}' ||
+        s[9] != '-' || s[14] != '-' || s[19] != '-' || s[24] != '-') return false;
+    unsigned a = 0, b = 0, c = 0;
+    if (!hex_u32(s.data() + 1, 8, &a) || !hex_u32(s.data() + 10, 4, &b) || !hex_u32(s.data() + 15, 4, &c)) return false;
+    BYTE d[8];
+    static const int off[8] = { 20, 22, 25, 27, 29, 31, 33, 35 };
+    for (int i = 0; i < 8; i++) {
+        unsigned v = 0;
+        if (!hex_u32(s.data() + off[i], 2, &v)) return false;
+        d[i] = (BYTE)v;
+    }
     g->d1 = a; g->d2 = (USHORT)b; g->d3 = (USHORT)c;
-    for (int i = 0; i < 8; i++) g->d4[i] = (BYTE)d[i];
+    memcpy(g->d4, d, 8);
     return true;
 }
 /* miscStatus="recomposeonresize,insideout": OLEMISC flags */
@@ -577,17 +604,18 @@ static DWORD olemisc_of(const std::string &list)
 struct comclass_redirect { ULONG size, flags; DWORD model; GUID clsid, alias, clsid2, tlbid; ULONG name_len, name_offset, progid_len, progid_offset, clr_len, clr_offset; DWORD misc[5]; };
 struct proxy_redirect { ULONG size; DWORD mask; GUID iid; ULONG methods; GUID tlbid, base; ULONG name_len, name_offset; };
 static_assert(sizeof(comclass_redirect) == 120 && sizeof(proxy_redirect) == 68, "the records' Windows layout");
-template <class T> static std::vector<BYTE> sxs_record(T rec, std::initializer_list<std::pair<std::string, ULONG T::*>> strings)
+template <class T> struct sxs_str_field { std::string text; ULONG T::*length; ULONG T::*offset; };
+template <class T> static std::vector<BYTE> sxs_record(T rec, std::initializer_list<sxs_str_field<T>> strings)
 {
     std::vector<BYTE> out(sizeof rec);
-    for (const auto &[text, length] : strings) {
-        if (text.empty()) continue;
-        int n = tt_utf8_to_utf16(text.c_str(), -1, nullptr, 0);   /* with the terminator */
+    for (const auto &f : strings) {
+        if (f.text.empty()) continue;
+        int n = tt_utf8_to_utf16(f.text.c_str(), -1, nullptr, 0);   /* with the terminator */
         if (n <= 0) continue;
         std::vector<WCHAR> w((size_t)n);
-        tt_utf8_to_utf16(text.c_str(), -1, w.data(), n);
-        rec.*length = (ULONG)(n - 1) * 2;
-        (&(rec.*length))[1] = (ULONG)out.size();   /* the offset follows the length */
+        tt_utf8_to_utf16(f.text.c_str(), -1, w.data(), n);
+        rec.*(f.length) = (ULONG)(n - 1) * 2;
+        rec.*(f.offset) = (ULONG)out.size();
         out.insert(out.end(), (BYTE *)w.data(), (BYTE *)(w.data() + n));
     }
     memcpy(out.data(), &rec, sizeof rec);
@@ -627,7 +655,10 @@ static void add_class(sxs_set &set, const GUID &clsid, const xmlNode *n, const s
     const DWORD *m = c.info.misc;
     const DWORD order[5] = { m[0], m[2], m[3], m[1], m[4] };   /* default, content, thumbnail, icon, docprint */
     memcpy(r.misc, order, sizeof r.misc);
-    c.data = sxs_record(r, { { dll, &comclass_redirect::name_len }, { c.info.progid, &comclass_redirect::progid_len } });
+    c.data = sxs_record<comclass_redirect>(r, {
+        { dll, &comclass_redirect::name_len, &comclass_redirect::name_offset },
+        { c.info.progid, &comclass_redirect::progid_len, &comclass_redirect::progid_offset },
+    });
     set.classes.push_back(std::move(c));
 }
 static void add_proxy(sxs_set &set, const xmlNode *n, const std::string &dll, const std::string &dir)
@@ -642,8 +673,12 @@ static void add_proxy(sxs_set &set, const xmlNode *n, const std::string &dll, co
     if (guid_of(attr(n, "baseInterface"), &r.base)) r.mask |= 1;
     guid_of(attr(n, "tlbid"), &r.tlbid);
     if (r.methods) r.mask |= 2;
-    p.data = sxs_record(r, { { attr(n, "name"), &proxy_redirect::name_len } });
-    if (!dll.empty()) add_class(set, p.proxy, n, dll, dir);   /* the file's own proxy/stub class */
+    p.data = sxs_record<proxy_redirect>(r, { { attr(n, "name"), &proxy_redirect::name_len, &proxy_redirect::name_offset } });
+    if (!dll.empty()) {
+        bool have = false;
+        for (const sxs_class &c : set.classes) if (c.clsid == p.proxy) { have = true; break; }
+        if (!have) add_class(set, p.proxy, n, dll, dir);   /* the file's own proxy/stub class */
+    }
     set.proxies.push_back(std::move(p));
 }
 /* a manifest's COM elements; dir: where its files are */
@@ -664,8 +699,13 @@ static void manifest_com(sxs_set &set, const char *xml, size_t len, const std::s
     }
     if (d) xmlFreeDoc(d);
 }
+/* Records retired by tt_sxs_flush stay alive so lpData previously returned by FindActCtxSectionGuid never dangles (under sxs_lock). */
+static std::vector<std::vector<BYTE>> &retired_sxs_records() { static auto *v = new std::vector<std::vector<BYTE>>; return *v; }
+
 static void resolve_set(sxs_set &set, const char *xml, size_t len, const std::string &app_dir)
 {
+    for (sxs_class &c : set.classes) if (!c.data.empty()) retired_sxs_records().push_back(std::move(c.data));
+    for (sxs_proxy &p : set.proxies) if (!p.data.empty()) retired_sxs_records().push_back(std::move(p.data));
     set.asms.clear();
     set.classes.clear();
     set.proxies.clear();
@@ -1114,26 +1154,31 @@ static WINAPI BOOL tt_FindActCtxSectionGuid(DWORD flags, const void *ext, ULONG 
     if (!actctx_keyed_data_ok(flags, ext, data, &size)) return FALSE;
     GUID g;
     memcpy(&g, guid, sizeof g);
-    const std::vector<BYTE> *rec = nullptr;
+    void *rec_data = nullptr;
+    ULONG rec_len = 0;
     actctx *owner = nullptr;
+    bool want_hactctx = size >= offsetof(KEYED_DATA, hActCtx) + sizeof(HANDLE) && (flags & FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX);
     if (!ext && (id == 4 || id == 5)) {
         tt::ScopedLock l(sxs_lock);
+        const std::vector<BYTE> *rec = nullptr;
         sxs_search([&](const sxs_set &set) {
             if (id == 4) { if (const sxs_class *c = find_class(set, g)) rec = &c->data; }
             else if (const sxs_proxy *p = find_proxy(set, g)) rec = &p->data;
             return rec != nullptr;
         }, &owner);
+        if (rec) {
+            rec_data = (void *)rec->data();
+            rec_len = (ULONG)rec->size();
+            if (want_hactctx && owner) __atomic_add_fetch(&owner->refs, 1, __ATOMIC_ACQ_REL);
+        }
     }
-    if (!rec) { tt_set_last_error(id >= 1 && id <= 11 ? ERROR_SXS_KEY_NOT_FOUND : ERROR_SXS_SECTION_NOT_FOUND); return FALSE; }
+    if (!rec_data) { tt_set_last_error(id >= 1 && id <= 11 ? ERROR_SXS_KEY_NOT_FOUND : ERROR_SXS_SECTION_NOT_FOUND); return FALSE; }
     KEYED_DATA out = {};
     out.cbSize = size < sizeof out ? size : (ULONG)sizeof out;
     out.ulDataFormatVersion = 1;
-    out.lpData = out.lpSectionBase = (void *)rec->data();   /* lives as long as the context, until a redistributable is installed (tt_sxs_flush) */
-    out.ulLength = out.ulSectionTotalLength = (ULONG)rec->size();
-    if (flags & FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX) {
-        if (owner) __atomic_add_fetch(&owner->refs, 1, __ATOMIC_ACQ_REL);   /* the frame holds one: safe; the caller releases this one */
-        out.hActCtx = (HANDLE)owner;
-    }
+    out.lpData = out.lpSectionBase = rec_data;
+    out.ulLength = out.ulSectionTotalLength = rec_len;
+    if (want_hactctx) out.hActCtx = (HANDLE)owner;
     out.ulAssemblyRosterIndex = 1;
     memcpy(data, &out, out.cbSize);
     return TRUE;

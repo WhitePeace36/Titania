@@ -550,11 +550,25 @@ public:
 };
 
 class Ole32ProxyBuffer;
-struct Ole32ProxyIface final : tt::IUnknown {
+struct Ole32ProxyIface {
+    void *const *lpVtbl;
     Ole32ProxyBuffer *owner;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
-    ULONG WINAPI AddRef() override;
-    ULONG WINAPI Release() override;
+};
+WINAPI HRESULT proxy_iface_qi(Ole32ProxyIface *This, const GUID &iid, void **out);
+WINAPI ULONG proxy_iface_addref(Ole32ProxyIface *This);
+WINAPI ULONG proxy_iface_release(Ole32ProxyIface *This);
+WINAPI HRESULT proxy_iface_stub(Ole32ProxyIface *This);
+/* 3 IUnknown slots + 32 safe fallback slots so calls on standard interface proxies never jump past the vtable */
+static void *const proxy_iface_vtbl[35] = {
+    (void *)proxy_iface_qi, (void *)proxy_iface_addref, (void *)proxy_iface_release,
+    (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub,
+    (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub,
+    (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub,
+    (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub,
+    (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub,
+    (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub,
+    (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub,
+    (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub, (void *)proxy_iface_stub,
 };
 class Ole32ProxyBuffer final : public IRpcProxyBuffer_m {
     LONG refs_ = 1;
@@ -565,10 +579,12 @@ public:
     Ole32ProxyIface iface;
     Ole32ProxyBuffer(tt::IUnknown *outer, const GUID &iid) : iid_(iid), outer_(outer ? outer : this)
     {
+        iface.lpVtbl = proxy_iface_vtbl;
         iface.owner = this;
     }
     ~Ole32ProxyBuffer() { Disconnect(); }
     tt::IUnknown *ctrl() const { return outer_; }
+    bool connected() const { return __atomic_load_n(&channel_, __ATOMIC_ACQUIRE) != nullptr; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
@@ -593,9 +609,13 @@ public:
         if (old) old->Release();
     }
 };
-HRESULT WINAPI Ole32ProxyIface::QueryInterface(const GUID &iid, void **out) { return owner->ctrl()->QueryInterface(iid, out); }
-ULONG WINAPI Ole32ProxyIface::AddRef() { return owner->ctrl()->AddRef(); }
-ULONG WINAPI Ole32ProxyIface::Release() { return owner->ctrl()->Release(); }
+WINAPI HRESULT proxy_iface_qi(Ole32ProxyIface *This, const GUID &iid, void **out) { return This->owner->ctrl()->QueryInterface(iid, out); }
+WINAPI ULONG proxy_iface_addref(Ole32ProxyIface *This) { return This->owner->ctrl()->AddRef(); }
+WINAPI ULONG proxy_iface_release(Ole32ProxyIface *This) { return This->owner->ctrl()->Release(); }
+WINAPI HRESULT proxy_iface_stub(Ole32ProxyIface *This)
+{
+    return (This && This->owner && This->owner->connected()) ? E_NOTIMPL : (HRESULT)0x80010108 /* RPC_E_DISCONNECTED */;
+}
 
 class Ole32PSFactoryBuffer final : public IPSFactoryBuffer_m {
     LONG refs_ = 1;

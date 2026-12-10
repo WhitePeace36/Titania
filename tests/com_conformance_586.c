@@ -1267,7 +1267,8 @@ static void test_regfree(void)
         "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">"
         "<assemblyIdentity version=\"1.0.0.0\" name=\"Titania.Test598\" type=\"win32\"/>"
         "<file name=\"oleaut32.dll\"><comClass clsid=\"{59800001-1234-4321-0102-030405060708}\" progid=\"Titania.Free\" miscStatusIcon=\"recomposeonresize,static\" threadingModel=\"Both\">"
-        "<progid>Titania.Free.1</progid></comClass></file>"
+        "<progid>Titania.Free.1</progid></comClass>"
+        "<comClass clsid=\"{59800099-1234-4321-0102-030405060708}junk\"/></file>"
         "<file name=\"titania-no-such-598.dll\"><comClass clsid=\"{59800002-1234-4321-0102-030405060708}\"/></file>"
         "<comInterfaceExternalProxyStub name=\"IFree\" iid=\"{59800003-1234-4321-0102-030405060708}\" proxyStubClsid32=\"{59800001-1234-4321-0102-030405060708}\"/>"
         "</assembly>";
@@ -1317,6 +1318,12 @@ static void test_regfree(void)
     CHECK(FindActCtxSectionGuid(0, NULL, ACTIVATION_CONTEXT_SECTION_COM_INTERFACE_REDIRECTION, &iid_free, &kd));
     SetLastError(0);
     CHECK(!FindActCtxSectionGuid(0, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &iid_free, &kd) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND);
+    /* M6: malformed GUID with trailing garbage must be rejected by manifest parser */
+    {
+        static const GUID clsid_bad = { 0x59800099, 0x1234, 0x4321, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+        memset(&kd, 0, sizeof kd); kd.cbSize = sizeof kd;
+        CHECK(!FindActCtxSectionGuid(0, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &clsid_bad, &kd));
+    }
     CHECK(DeactivateActCtx(0, cookie));
     CHECK(CLSIDFromProgID(L"Titania.Free", &c) == CO_E_CLASSSTRING);
     ReleaseActCtx(h);
@@ -1358,6 +1365,22 @@ static void test_std_psfactory(void)
     CHECK(CoGetPSClsid(&IID_IClassFactory, &clsid) == S_OK && IsEqualCLSID(&clsid, &clsid_psfb));
     IPSFactoryBuffer *psfb = NULL;
     CHECK(CoGetClassObject(&clsid, CLSCTX_INPROC_SERVER, NULL, &IID_IPSFactoryBuffer, (void **)&psfb) == S_OK && psfb != NULL);
+    /* M5a: CLSID_PSFactoryBuffer requested as IID_IUnknown must return the PSFactoryBuffer itself (QI -> IPSFactoryBuffer), not ClassFactory */
+    {
+        IUnknown *unk = NULL;
+        IPSFactoryBuffer *psfb2 = NULL;
+        IClassFactory *cf = NULL;
+        CHECK(CoGetClassObject(&clsid_psfb, CLSCTX_INPROC_SERVER, NULL, &IID_IUnknown, (void **)&unk) == S_OK && unk != NULL);
+        if (unk) {
+            CHECK(IUnknown_QueryInterface(unk, &IID_IPSFactoryBuffer, (void **)&psfb2) == S_OK && psfb2 != NULL);
+            if (psfb2) IPSFactoryBuffer_Release(psfb2);
+            IUnknown_Release(unk);
+        }
+        CHECK(CoGetClassObject(&clsid_psfb, CLSCTX_INPROC_SERVER, NULL, &IID_IClassFactory, (void **)&cf) == E_NOINTERFACE && cf == NULL);
+        /* Non-PSFactory class requested as IID_IPSFactoryBuffer must fail E_NOINTERFACE via ClassFactory */
+        psfb2 = NULL;
+        CHECK(CoGetClassObject(&CLSID_StdFont, CLSCTX_INPROC_SERVER, NULL, &IID_IPSFactoryBuffer, (void **)&psfb2) == E_NOINTERFACE && psfb2 == NULL);
+    }
     if (!psfb) return;
 
     /* CreateProxy with outer unknown */
@@ -1366,7 +1389,14 @@ static void test_std_psfactory(void)
     void *itf = NULL;
     CHECK(IPSFactoryBuffer_CreateProxy(psfb, (IUnknown *)&outer, &IID_IClassFactory, &proxy, &itf) == S_OK && proxy != NULL && itf != NULL);
     CHECK(outer.refs == 2);
-    if (itf) CHECK(IUnknown_Release((IUnknown *)itf) == 1 && outer.refs == 1);
+    /* M5b: Ole32ProxyIface must have safe stub vtable slots >= 3 instead of jumping past a 3-slot vtable */
+    if (itf) {
+        typedef HRESULT (WINAPI *stub0_t)(void *);
+        void *const *vt = *(void *const **)itf;
+        CHECK(vt[3] != NULL && vt[34] != NULL);
+        CHECK(((stub0_t)vt[3])(itf) == RPC_E_DISCONNECTED);
+        CHECK(IUnknown_Release((IUnknown *)itf) == 1 && outer.refs == 1);
+    }
     if (proxy) CHECK(IRpcProxyBuffer_Release(proxy) == 0);
 
     /* CreateStub + Disconnect + Release */
