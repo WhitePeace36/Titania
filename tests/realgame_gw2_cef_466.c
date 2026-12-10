@@ -263,8 +263,8 @@ static void test_duplicate_handle_dead_peer(pNtDuplicateObject_t pNtDup, pRtlNtS
         WCHAR imgbuf[MAX_PATH];
         DWORD imglen = MAX_PATH;
         SetLastError(0);
-        CHECK(!QueryFullProcessImageNameW(pi.hProcess, 0, imgbuf, &imglen) && GetLastError() == ERROR_ACCESS_DENIED,
-              "DP-4: QueryFullProcessImageNameW(dead) err=%lu (want 5)", (unsigned long)GetLastError());
+        CHECK(!QueryFullProcessImageNameW(pi.hProcess, 0, imgbuf, &imglen) && GetLastError() == ERROR_GEN_FAILURE,
+              "DP-4: QueryFullProcessImageNameW(dead) err=%lu (want 31)", (unsigned long)GetLastError());
         HMODULE k32 = GetModuleHandleA("kernel32.dll");
         pPssCaptureSnapshot_t pPssCap = k32 ? (pPssCaptureSnapshot_t)GetProcAddress(k32, "PssCaptureSnapshot") : NULL;
         pPssFreeSnapshot_t pPssFree = k32 ? (pPssFreeSnapshot_t)GetProcAddress(k32, "PssFreeSnapshot") : NULL;

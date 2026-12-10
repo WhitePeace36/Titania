@@ -794,11 +794,14 @@ const char *tt_rt_dir(void)
  * another process. Live ones are watched with a pidfd (one poll), cached. */
 namespace {
 int proc_mode;   /* 0 unknown, 1 /proc is ours, -1 it is not (kill() decides) */
-uint64_t read_start(pid_t pid)
+/* a failed look at /proc that says nothing about the process: we are short of descriptors or memory */
+bool shortage(int err) { return err == EMFILE || err == ENFILE || err == ENOMEM || err == EINTR; }
+uint64_t read_start(pid_t pid, bool *unknown = nullptr)
 {
     char p[48], buf[512];
     snprintf(p, sizeof p, "/proc/%d/stat", (int)pid);
     int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (unknown) *unknown = fd < 0 && shortage(errno);
     if (fd < 0) return 0;
     ssize_t n = read(fd, buf, sizeof buf - 1);
     close(fd);
@@ -857,13 +860,17 @@ static bool alive_as(pid_t pid, uint64_t want, bool tag)
         if (poll(&p, 1, 0) > 0) { close(c.pidfd); c.pidfd = -1; c.dead = true; return false; }   /* it exited */
         return true;
     }
-    uint64_t st = read_start(pid);
+    /* not known: alive, or a program short of descriptors clears away what its live neighbours published (their
+     * process list entries, broker sockets, window table slots), which they never publish again */
+    bool unknown;
+    uint64_t st = read_start(pid, &unknown);
+    if (unknown) return true;
     bool alive = same(st);
     int fd = -1;
 #ifdef SYS_pidfd_open
     if (alive) {
         fd = (int)syscall(SYS_pidfd_open, pid, 0);
-        if (fd >= 0) { fcntl(fd, F_SETFD, FD_CLOEXEC); if (read_start(pid) != st) { close(fd); fd = -1; alive = false; } }   /* the pid was reused meanwhile */
+        if (fd >= 0) { fcntl(fd, F_SETFD, FD_CLOEXEC); if (read_start(pid, &unknown) != st) { close(fd); if (unknown) return true; fd = -1; alive = false; } }   /* the pid was reused meanwhile */
     }
 #endif
     if (!alive) return false;   /* (a dead identity is not cached: nothing to watch) */
@@ -885,7 +892,7 @@ bool tt_pid_alive(pid_t pid)
     char p[48], buf[512];
     snprintf(p, sizeof p, "/proc/%d/stat", (int)pid);
     int fd = open(p, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
+    if (fd < 0) return shortage(errno);
     ssize_t n = read(fd, buf, sizeof buf - 1);
     close(fd);
     if (n <= 0) return false;

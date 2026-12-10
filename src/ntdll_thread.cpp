@@ -484,7 +484,8 @@ static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG a
         if (access && !tt_open_process_mic((pid_t)pid, &rights, (access & 0x02000000 /* MAXIMUM_ALLOWED */) != 0))
             continue;   /* access denied by MIC */
         tt_set_last_error(0);
-        HANDLE h = tt_spawn_open_access(pid, rights, (access & 0x02000000) != 0);
+        const bool max = (access & 0x02000000) && !(access & ~(0x02000000u | TT_HOST_PROCESS_RIGHTS));   /* (as OpenProcess) */
+        HANDLE h = tt_spawn_open_access(pid, rights, max);
         if (!h) {
             if (tt_get_last_error() == ERROR_NOT_ENOUGH_MEMORY) return ST_NO_MEMORY;
             continue;   /* exited concurrently, or it does not grant the access: Windows goes on to the next */

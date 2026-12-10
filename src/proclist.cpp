@@ -26,7 +26,6 @@ bool tt_proc_alive(pid_t pid, uint64_t start);
 bool tt_proc_ours(void);                      /* /proc shows this pid namespace */
 uint64_t tt_pidns_id(void);
 bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);   /* process.cpp */
-extern bool tt_session0;
 
 static char proc_path[512];
 static pthread_once_t proc_once = PTHREAD_ONCE_INIT;
@@ -84,9 +83,11 @@ void tt_proclist_thread_add(DWORD tid) { if (tid) page_add(__atomic_load_n(&own_
 void tt_proclist_thread_remove(DWORD tid)
 {
     if (!tid) return;
-    for (uint32_t &slot : __atomic_load_n(&own_page, __ATOMIC_ACQUIRE)->tids) {
+    tt_proc_page *p = __atomic_load_n(&own_page, __ATOMIC_ACQUIRE);
+    const uint32_t *end = p->end();
+    for (uint32_t *slot = p->tids; slot < end; slot++) {
         uint32_t t = tid;
-        if (__atomic_load_n(&slot, __ATOMIC_RELAXED) == tid) __atomic_compare_exchange_n(&slot, &t, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        if (__atomic_load_n(slot, __ATOMIC_RELAXED) == tid) __atomic_compare_exchange_n(slot, &t, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
     }
 }
 static void publish_page(const std::string &f)
@@ -94,10 +95,13 @@ static void publish_page(const std::string &f)
     std::string path = f + ".t";
     unlink(path.c_str());
     int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    void *m = fd >= 0 && !ftruncate(fd, sizeof(tt_proc_page)) ? mmap(NULL, sizeof(tt_proc_page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    int full = EINTR;   /* allocated now: a hole in a full file system would be a SIGBUS at the first thread, here and in every reader */
+    while (fd >= 0 && full == EINTR) full = posix_fallocate(fd, 0, sizeof(tt_proc_page));
+    if (fd >= 0 && full) errno = full;
+    void *m = fd >= 0 && !full ? mmap(NULL, sizeof(tt_proc_page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
     if (m == MAP_FAILED) TT_TRACE("process list: %s: %s\n", path.c_str(), strerror(errno));
     if (fd >= 0) close(fd);
-    if (m == MAP_FAILED) return;
+    if (m == MAP_FAILED) { if (fd >= 0) unlink(path.c_str()); return; }
     tt_proc_page *p = (tt_proc_page *)m;
     p->magic = PAGE_MAGIC;
     for (uint32_t t : first_page.tids) if (t) page_add(p, t);
@@ -140,7 +144,7 @@ static tt_procinfo own_info(void)
     tt_procinfo p{ (DWORD)getpid(), (DWORD)tt_parent_pid(), "", "" };
     if (tt_main_module && tt_main_module->win_path) p.image = one_line(tt_w2u(tt_main_module->win_path, -1));
     p.peb = (uint64_t)(uintptr_t)tt_peb;
-    p.session = tt_session0 ? 0 : 1;
+    p.session = tt_session_id();
     p.wow64 = TT_64 ? 1 : 2;
     return p;
 }
@@ -294,6 +298,12 @@ uint64_t tt_process_peb(DWORD pid)
     return live_member(pid, pi) ? pi.peb : 0;
 }
 bool tt_procinfo_of(DWORD pid, tt_procinfo &out) { return live_member(pid, out); }
+DWORD tt_process_session(DWORD pid)
+{
+    tt_procinfo pi;
+    if (pid == (DWORD)getpid()) return tt_session_id();
+    return live_member(pid, pi) ? pi.session : 1;
+}
 namespace {
 struct rt_entry { dev_t dev; ino_t ino; char path[PATH_MAX]; };
 rt_entry proclist_rt[8];
@@ -412,8 +422,8 @@ static bool host_process(DWORD pid, tt_procinfo *out)
 tt_scope tt_process_scope(DWORD pid)
 {
     if (!pid || (int32_t)pid < 0) return TT_SCOPE_NONE;
-    /* (a child: also without a runtime directory, where nobody has an entry) */
-    if (pid == (DWORD)getpid() || has_entry(pid) || tt_spawn_is_child(pid)) return TT_SCOPE_PREFIX;
+    /* (children and the parent: also without a runtime directory, where nobody has an entry) */
+    if (pid == (DWORD)getpid() || has_entry(pid) || tt_spawn_is_relative(pid)) return TT_SCOPE_PREFIX;
     return host_process(pid, nullptr) ? TT_SCOPE_HOST : TT_SCOPE_NONE;
 }
 /* the process a thread id belongs to (its Tgid), 0: none */
@@ -452,6 +462,11 @@ tt_scope tt_thread_scope(DWORD tid, pid_t *owner)
     } else if (s == TT_SCOPE_HOST && pid != (pid_t)tid) s = TT_SCOPE_NONE;   /* (the one thread it is listed with) */
     *owner = s ? pid : 0;
     return s;
+}
+bool tt_thread_foreign(DWORD tid)
+{
+    pid_t owner;   /* (not one of ours that has ended: that is no thread any more) */
+    return tt_thread_scope(tid, &owner) != TT_SCOPE_NONE && owner != getpid();
 }
 std::vector<tt_procinfo> tt_visible_processes(void)
 {

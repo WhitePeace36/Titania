@@ -27,6 +27,7 @@ constexpr DWORD TT_HOST_PROCESS_RIGHTS = 0x00100000 /* SYNCHRONIZE */ | 0x000200
 /* no broker call, no lock that is held for long: these never wait for another process */
 tt_scope tt_process_scope(DWORD pid);
 tt_scope tt_thread_scope(DWORD tid, pid_t *owner);          /* of a thread id; *owner: its process (0: none) */
+bool tt_thread_foreign(DWORD tid);                          /* the id of a thread of another process that can be seen: ERROR_ACCESS_DENIED, not "no thread" */
 
 std::vector<tt_procinfo> tt_visible_processes(void);        /* this process first */
 std::vector<DWORD> tt_visible_pids(void);                   /* the same ids, no entry read */
@@ -39,6 +40,7 @@ bool tt_procinfo_of(DWORD pid, tt_procinfo &out);           /* a Titania process
 WCHAR *tt_process_image_path(DWORD pid);                    /* of a process that can be seen: malloc'd, or NULL */
 std::string tt_process_image_name(DWORD pid);               /* its last component, "" */
 uint64_t tt_process_peb(DWORD pid);                         /* 0: not known */
+DWORD tt_process_session(DWORD pid);                        /* its Windows session; the console session's 1 when not known */
 
 /* what a process writes about itself */
 void tt_proclist_register(void);
@@ -50,7 +52,7 @@ void tt_handle_count_at(uint32_t *p);                       /* sync.cpp: counts 
 
 /* spawn.cpp. access: tt_process_rights'; max: MAXIMUM_ALLOWED (a host process grants what it has) */
 HANDLE tt_spawn_open_access(DWORD pid, DWORD access, bool max = false);
-bool tt_spawn_is_child(DWORD pid);                          /* a running child of ours */
+bool tt_spawn_is_relative(DWORD pid);                       /* a running child of ours, or the process whose CreateProcess made us */
 bool tt_spawn_signal_child(DWORD pid, int sig);             /* false: it is none, or ended */
 uint32_t tt_host_parent_pid(uint64_t *start);               /* a top-level process's parent, as it was at our start; 0: none */
 /* steam.cpp: the Linux Steam client a Steam game is shown as STEAM_EXE (0: none); only_if: 0, or the only pid wanted */

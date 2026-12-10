@@ -35,6 +35,18 @@
   ends the process if that blocks (its message goes to TITANIA_LOG or a non-blocking stderr, so a
   full pipe cannot delay it). `TerminateProcess` on the own process ends it at once.
 
+## The processes a program sees (`src/proclist.h`)
+
+Every list and every call that takes a process or thread id goes by one set: the Titania processes of the prefix, and
+at most two host processes that answer queries and nothing else (the process that started a top-level one; to a Steam
+game, the Steam client as `steam.exe`). Each process writes an entry and a page with its thread ids into
+`$XDG_RUNTIME_DIR/titania-<prefix hash>/procs` (without `XDG_RUNTIME_DIR` under `$TMPDIR` or `/tmp`).
+
+Limit: processes of one prefix see each other only with the same `XDG_RUNTIME_DIR` and in the same pid namespace. Two
+programs of a prefix in two containers with a private runtime directory each, or one started without the variable
+(ssh, cron), are strangers: no process to one another (`ERROR_INVALID_PARAMETER`), no COM objects or pipes in common. A
+process and its children always see each other.
+
 ## Stopping a thread
 
 - **Stopping a thread** (`SuspendThread`, `TerminateThread`, `ExitProcess`) never happens inside one of

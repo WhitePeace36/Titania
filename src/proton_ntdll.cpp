@@ -14,6 +14,7 @@
  */
 #include "titania.h"
 #include "nt_internal.h"
+#include "proclist.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -392,7 +393,11 @@ static NTSTATUS nt_open_process_impl(HANDLE *out, DWORD access, const OBJECT_ATT
     }
     HANDLE null_h = nullptr;
     memcpy(out, &null_h, sizeof null_h);
-    DWORD pid = (DWORD)(ULONG_PTR)cid_copy.UniqueProcess;
+    /* with a thread id too, both have to name the same thread; an id that does not fit 32 bits names nobody */
+    ULONG_PTR pid_in = (ULONG_PTR)cid_copy.UniqueProcess, tid = (ULONG_PTR)cid_copy.UniqueThread;
+    DWORD pid = (DWORD)pid_in;
+    pid_t owner;
+    if (pid != pid_in || (tid && (tid != (DWORD)tid || !tt_thread_scope((DWORD)tid, &owner) || (DWORD)owner != pid))) return ST_INVALID_CID;
     DWORD saved = tt_get_last_error();
     auto op = api<HANDLE (WINAPI *)(DWORD, BOOL, DWORD)>("kernel32", "OpenProcess");
     HANDLE h = op(access, (oa_attrs & 0x2 /* OBJ_INHERIT */) != 0, pid);

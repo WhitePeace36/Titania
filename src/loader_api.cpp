@@ -1113,7 +1113,8 @@ static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
 }
 /* *size is in characters, without the terminator; PROCESS_NAME_NATIVE (0x1) returns the NT device path. */
 /* the image of the process a handle refers to: ours, or another one a program can see (proclist.h). Of one that has
- * ended only the NT path is left, as on Windows (kept in its object): the Win32 one is ERROR_ACCESS_DENIED */
+ * ended only the NT path is left, as on Windows (kept in its object): its file object, which the Win32 one is made
+ * from, is gone (STATUS_UNSUCCESSFUL, ERROR_GEN_FAILURE) */
 static WCHAR *image_of(HANDLE process, DWORD *err, bool native)
 {
     DWORD pid;
@@ -1127,9 +1128,9 @@ static WCHAR *image_of(HANDLE process, DWORD *err, bool native)
             return NULL;
         }
         extern bool tt_spawn_ended(HANDLE h);
-        if (o->u.process.pid != getpid() && tt_spawn_ended(process)) {
+        if (tt_spawn_ended(process)) {
             if (native && o->u.process.image) return tt_u2w(o->u.process.image, -1);
-            if (err) *err = ERROR_ACCESS_DENIED;
+            if (err) *err = 31 /* ERROR_GEN_FAILURE */;
             return NULL;
         }
         pid = (DWORD)o->u.process.pid;
@@ -1160,7 +1161,7 @@ static WINAPI BOOL tt_QueryFullProcessImageNameW(HANDLE process, DWORD flags, LP
     *size = (DWORD)n;
     return TRUE;
 }
-WCHAR *tt_image_of_handle(HANDLE process, bool native) { return image_of(process, NULL, native); }
+WCHAR *tt_image_of_handle(HANDLE process, bool native, DWORD *err) { return image_of(process, err, native); }
 static WINAPI BOOL tt_QueryFullProcessImageNameA(HANDLE process, DWORD flags, LPSTR buf, DWORD *size)
 {
     if ((flags & ~1u) || !buf || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }

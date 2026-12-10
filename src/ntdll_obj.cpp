@@ -18,6 +18,7 @@
  */
 #include "titania.h"
 #include "fingerprint.h"
+#include "proclist.h"
 #include <errno.h>
 #include <stddef.h>
 #include <sys/syscall.h>
@@ -2075,14 +2076,6 @@ static WINAPI NTSTATUS tt_NtReleaseKeyedEvent(HANDLE h, const void *key, BOOLEAN
  * Alerter pins target thread via tt_thread_ref, drops tt_threads_lock BEFORE alerting, and only
  * issues FUTEX_WAKE(1) when transitioning 2 -> 1 (zero wake-under-lock, zero wasted syscalls). */
 tt_object *tt_thread_object_by_id(DWORD tid);   /* process.cpp: also a thread that ended while its object lives */
-static bool foreign_windows_thread(DWORD tid)
-{
-    KeepLastError keep;
-    auto open = TT_BUILTIN_FN("kernel32", OpenThread, HANDLE, DWORD, BOOL, DWORD);
-    HANDLE t = open ? open(0x0800 /* THREAD_QUERY_LIMITED_INFORMATION */, FALSE, tid) : NULL;
-    if (t) tt_handle_close(t);
-    return t != NULL;
-}
 static WINAPI NTSTATUS tt_NtAlertThreadByThreadId(HANDLE tid)
 {
     pid_t want = (pid_t)(ULONG_PTR)tid;
@@ -2106,11 +2099,10 @@ static WINAPI NTSTATUS tt_NtAlertThreadByThreadId(HANDLE tid)
     pthread_mutex_unlock(&tt_threads_lock);
     if (!target) {
         /* A thread that has ended but still has its object (an open handle) takes the alert: success. The ID of
-         * another Windows process's thread is STATUS_ACCESS_DENIED: one that OpenThread finds, a thread of a Titania
-         * process of this prefix that answers for it. Every other ID is STATUS_INVALID_CID, a host thread's too
+         * another process's thread that can be seen (proclist.h) is STATUS_ACCESS_DENIED. Every other ID is STATUS_INVALID_CID, a host thread's too
          * (bug: sched_getscheduler told a program which host thread IDs exist). */
         if (tt_object *ended = want > 0 ? tt_thread_object_by_id((DWORD)want) : nullptr) { tt_object_release(ended); return ST_SUCCESS; }
-        return want > 0 && foreign_windows_thread((DWORD)want) ? (NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */ : ST_INVALID_CID;
+        return want > 0 && tt_thread_foreign((DWORD)want) ? (NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */ : ST_INVALID_CID;
     }
     uint32_t prev = __atomic_exchange_n(&target->alert_word, 1, __ATOMIC_ACQ_REL);
     if (prev == 2) syscall(SYS_futex, &target->alert_word, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);

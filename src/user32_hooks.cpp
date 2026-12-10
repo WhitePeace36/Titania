@@ -304,11 +304,6 @@ static tt_thread *thread_by_id(DWORD tid)
     if (t) { tt_thread_pin(t); tt_thread_unref(t); }
     return t;
 }
-static bool foreign_thread(DWORD tid)
-{
-    pid_t owner;   /* (not one of ours that has ended: that is no thread any more) */
-    return tt_thread_scope(tid, &owner) != TT_SCOPE_NONE && owner != getpid();
-}
 static HANDLE hook_fail(DWORD err) { tt_set_last_error(err); return NULL; }
 static HANDLE set_hook(int id, void *fn, HINSTANCE mod, DWORD tid, bool unicode)
 {
@@ -328,7 +323,7 @@ static HANDLE set_hook(int id, void *fn, HINSTANCE mod, DWORD tid, bool unicode)
     if (id == 9 /* WH_DEBUG */ || id == 10 /* WH_SHELL */ || id == 11 /* WH_FOREGROUNDIDLE */) TT_FIXME("SetWindowsHookEx(%d): WH_DEBUG, WH_SHELL and WH_FOREGROUNDIDLE hooks are never called\n", id);
     hooks_reap();
     tt_thread *me = tt_ensure_thread(), *target = NULL;
-    if (tid && !(target = thread_by_id(tid))) return hook_fail(foreign_thread(tid) ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER);
+    if (tid && !(target = thread_by_id(tid))) return hook_fail(tt_thread_foreign(tid) ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER);
     tt_hook *h = (tt_hook *)calloc(1, sizeof *h);
     if (!h) {
         if (global) TT_BUILTIN_FN("kernel32", FreeLibrary, BOOL, HMODULE)(ref);

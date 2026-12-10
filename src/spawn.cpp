@@ -46,6 +46,7 @@ extern pthread_mutex_t tt_env_lock;
 
 tt_spawn_shared *tt_spawn_info;
 static uint32_t initial_ppid; static uint64_t initial_ppid_start;   /* who started us, and its start time */
+static uint64_t parent_start;   /* the creator's (tt_spawn_info->parent_pid's) start time: its identity with its pid */
 uint32_t tt_parent_pid(void)
 {
     if (tt_spawn_info && tt_spawn_info->parent_pid) return tt_spawn_info->parent_pid;
@@ -147,9 +148,13 @@ tt_object *process_object(pid_t pid)
 {
     tt_object *o = tt_object_new(TT_OBJ_PROCESS);
     o->u.process.pid = pid; o->u.process.pidfd = -1;
+    return o;
+}
+/* once everything about it is set: from here on find_process gives it to other threads (bug: they got a host process's before `host` was set) */
+void process_object_list(tt_object *o)
+{
     tt::ScopedLock l(process_objects_lock);
     process_objects.push_back(o);
-    return o;
 }
 bool running(const tt_object *o) { return !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && o->u.process.pidfd >= 0 && !pidfd_readable(o->u.process.pidfd, 0); }
 /* the object of the running process pid (ended: of the one that had it, while a handle of ours is open) with a reference, or NULL */
@@ -166,8 +171,10 @@ tt_object *find_process(DWORD pid, bool ended)
     return nullptr;
 }
 }
-bool tt_spawn_is_child(DWORD pid)
+bool tt_spawn_is_relative(DWORD pid)
 {
+    extern bool tt_proc_alive(pid_t pid, uint64_t start);   /* hbroker.cpp */
+    if (tt_spawn_info && pid == tt_spawn_info->parent_pid && parent_start && tt_proc_alive((pid_t)pid, parent_start)) return true;
     tt::ScopedLock l(process_objects_lock);
     for (tt_object *o : process_objects)
         if ((DWORD)o->u.process.pid == pid && o->u.process.shared && running(o)) return true;
@@ -369,7 +376,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         pid_t ppid = (pid_t)(uint32_t)e->b;
         DWORD status = (DWORD)(e->b >> 32);
         uint8_t wow64 = (e->flags & 2u) ? 2 : (e->flags & 4u) ? 1 : 0;
-        if (pid == getpid() && !(e->flags & 1u)) {
+        if (pid == getpid() && !(e->flags & 1u) && !((e->flags & 16u) && fd >= 0 && pidfd_readable(fd, 0))) {   /* (not one that had our pid and has ended meanwhile) */
             if (fd >= 0) close(fd);
             o = tt_object_new(TT_OBJ_PROCESS);
             o->u.process.pid = getpid();
@@ -387,6 +394,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
             o->u.process.status = status;
             o->u.process.exited = true;
             o->u.process.wow64 = wow64;
+            process_object_list(o);
             break;
         }
         if (!(e->flags & 16u) || fd < 0) { if (fd >= 0) close(fd); break; }   /* (no pidfd with it: it names nobody for sure) */
@@ -402,6 +410,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
             if (w && !pidfd_readable(pfd, 0)) wow64 = w;
         }
         o->u.process.wow64 = wow64;
+        process_object_list(o);
         monitor_add(o);
         break;
     }
@@ -453,7 +462,6 @@ bool tt_spawn_child_il(pid_t pid, DWORD *il)
 
 static int main_end_fd = -1;   /* the end pipe of our primary thread (TT_SPAWN_MAIN_THREAD) */
 static bool main_shared(void) { return tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_MAIN_THREAD); }
-static uint64_t parent_start;   /* the creator's start time (its identity with its pid) */
 /* The broker's thread calls (suspend, resume, context, terminate on our main thread) come only from the process that
  * created us: our main thread's handle cannot leave it (thread objects are not exported). A top-level process (no
  * creator of ours) refuses them all. (Review 106 R1: any process of the user could suspend or redirect the main thread
@@ -512,10 +520,7 @@ void tt_spawn_child_init(void)
     const BYTE *crt = need_crt_fds ? (const BYTE *)m + tt_spawn_info->reserved2_off : NULL;
     int crt_count = 0;
     if (crt) { memcpy(&crt_count, crt, sizeof crt_count); if (crt_count < 0 || (size_t)crt_count * (1 + sizeof(HANDLE)) + sizeof(int) > tt_spawn_info->reserved2_size) crt_count = 0; }
-    if (main_shared()) {
-        extern uint64_t tt_proc_start(pid_t pid);
-        parent_start = tt_proc_start((pid_t)tt_spawn_info->parent_pid);
-    }
+    parent_start = tt_proc_start((pid_t)tt_spawn_info->parent_pid);
     if (main_shared()) {
         /* the end pipe of the primary thread: above the C runtime's descriptor numbers, within the first 64 (growing
          * the descriptor table of a process with threads waits for an RCU grace period: 5 ms on every start) */
@@ -1255,6 +1260,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = getpid();
     o->u.process.ctrl_group = opt.new_group ? (uint32_t)pid : tt_console_ctrl_group();
     o->u.process.ctrl_console = opt.ctrl_console;
+    process_object_list(o);
     monitor_add(o);
     /* the primary thread: its own object (bug: the thread handle was the process object, so ResumeThread was the only
      * thread call that worked on it, a wait on it waited for the process, and dwThreadId was the process id) */
@@ -1662,9 +1668,10 @@ bool tt_spawn_terminate(HANDLE h, UINT code)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
     if (!o) return false;
-    if (o->u.process.pid == getpid()) tt_exit_process((int)code);   /* a handle to ourselves */
+    const bool ended = __atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) || pidfd_readable(o->u.process.pidfd, 0);   /* (first: an ended process's pid may be ours by now) */
+    if (!ended && o->u.process.pid == getpid()) tt_exit_process((int)code);   /* a handle to ourselves */
     TT_TRACE("TerminateProcess: pid %d refs %d shared %p exited %d\n", (int)o->u.process.pid, o->refs, (void *)o->u.process.shared, (int)o->u.process.exited);
-    if (o->u.process.exited) return true;
+    if (ended) return true;
     if (o->u.process.host) return false;
     if (o->u.process.shared && !tt_spawn_claim_exit(o->u.process.shared, code)) return true;   /* it ended first: its code stays */
     pidfd_kill(o->u.process.pidfd, SIGKILL);
@@ -1693,7 +1700,8 @@ bool tt_spawn_ended(HANDLE h)
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
     if (!o) return true;
     if (__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE)) return true;
-    return o->u.process.pidfd < 0 || pidfd_readable(o->u.process.pidfd, 0);
+    if (o->u.process.pidfd < 0) return o->u.process.pid != getpid();   /* (our own object without one, out of descriptors) */
+    return pidfd_readable(o->u.process.pidfd, 0);
 }
 /* Synchronize o->u.process.exited for an already-referenced TT_OBJ_PROCESS when pidfd is readable. */
 void tt_spawn_sync_obj(tt_object *o)
@@ -1803,6 +1811,7 @@ HANDLE tt_spawn_open_access(DWORD pid, DWORD access, bool max)
     o->u.process.wow64 = wow64;
     o->u.process.host = scope == TT_SCOPE_HOST;
     if (!pi.image.empty()) o->u.process.image = strdup(pi.image.c_str());
+    process_object_list(o);
     monitor_add(o);
     return open_handle(o, access, max);
 }

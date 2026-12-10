@@ -1575,13 +1575,12 @@ static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
 {
     DWORD rights = tt_process_rights(a);
     const bool max = (a & 0x02000000 /* MAXIMUM_ALLOWED */) != 0;
-    if (rights == TT_PROCESS_ACCESS_TRACKED || tt_access_limited()) {   /* no right asked for, or an integrity level to check: whether there is a process comes first */
-        tt_scope scope = tt_process_scope(pid);
-        if (scope != TT_SCOPE_NONE && (rights == TT_PROCESS_ACCESS_TRACKED || (scope == TT_SCOPE_PREFIX && !tt_open_process_mic((pid_t)pid, &rights, max)))) {
-            tt_set_last_error(ERROR_ACCESS_DENIED);
-            return NULL;
-        }
+    if (rights == TT_PROCESS_ACCESS_TRACKED) {   /* no right asked for: refused, when there is such a process (one that has ended too, while a handle keeps it) */
+        HANDLE h = tt_spawn_open_access(pid, 0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */ | TT_PROCESS_ACCESS_TRACKED);
+        if (h) { tt_handle_close(h); tt_set_last_error(ERROR_ACCESS_DENIED); }
+        return NULL;
     }
+    if (tt_access_limited() && tt_process_scope(pid) == TT_SCOPE_PREFIX && !tt_open_process_mic((pid_t)pid, &rights, max)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
     /* (only a process a program can see has an id, proclist.h; MAXIMUM_ALLOWED next to a right a host process does not grant is refused there) */
     HANDLE h = tt_spawn_open_access(pid, rights, max && !(a & ~(0x02000000u | TT_HOST_PROCESS_RIGHTS)));
     if (!h) return NULL;   /* the last error is set */
@@ -1591,9 +1590,8 @@ static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
 /* (bug, topic 581: any number was a process of session 1; Windows: ERROR_INVALID_PARAMETER for no process's id) */
 static WINAPI BOOL tt_ProcessIdToSessionId(DWORD pid, DWORD *s)
 {
-    tt_procinfo pi{};
     if (!s || !tt_process_scope(pid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *s = pid == (DWORD)getpid() ? tt_session_id() : tt_procinfo_of(pid, pi) ? pi.session : 1;
+    *s = tt_process_session(pid);
     return TRUE;
 }
 static WINAPI BOOL tt_AllocateLocallyUniqueId(void *luid) { if (!luid) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } static uint64_t next = 0x1000; uint64_t v = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED); memcpy(luid, &v, 8); return TRUE; }

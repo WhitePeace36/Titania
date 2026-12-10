@@ -452,14 +452,6 @@ char *fgets_eintr(char *buf, int sz, FILE *f)
         return nullptr;
     }
 }
-dirent *readdir_eintr(DIR *d)
-{
-    for (;;) {
-        errno = 0;
-        dirent *e = readdir(d);
-        if (e || errno != EINTR) return e;
-    }
-}
 } // namespace
 
 static WINAPI LONG tt_LsaConnectUntrusted(HANDLE *h)

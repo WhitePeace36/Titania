@@ -1514,7 +1514,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         DWORD self_tid = tt_thread_has_teb() ? (DWORD)tt_current()->tid : 0;
         std::vector<proc_rec> procs;
         {
-            proc_rec self_p = { self_pid, self_ppid, (DWORD)tt_handle_enum(NULL, 0, false), tt_session0 ? 0u : 1u, u"titania.exe", {} };
+            proc_rec self_p = { self_pid, self_ppid, (DWORD)tt_handle_enum(NULL, 0, false), tt_session_id(), u"titania.exe", {} };
             if (tt_main_module && tt_main_module->win_path)
                 self_p.name = base_u16((const char16_t *)tt_main_module->win_path);
             pthread_mutex_lock(&tt_threads_lock);
@@ -1822,7 +1822,13 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         *(ULONG_PTR *)b = r > 0 ? (h == (HANDLE)(LONG_PTR)-1 ? (ULONG_PTR)tt_peb : (ULONG_PTR)0x7FFDE000) : 0;
         return ST_SUCCESS;
     }
-    case 24: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = self_process(h) ? tt_session_id() : 1; return ST_SUCCESS; }      /* ProcessSessionInformation */
+    case 24: {   /* ProcessSessionInformation */
+        if (!exact(4)) return ST_INFO_LENGTH_MISMATCH;
+        DWORD pid = (DWORD)getpid(), ppid, status;
+        if (h != (HANDLE)(LONG_PTR)-1) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
+        *(ULONG *)b = tt_process_session(pid);
+        return ST_SUCCESS;
+    }
     case 29: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = self_process(h) ? proc_break_on_term : 0; return ST_SUCCESS; }   /* ProcessBreakOnTermination */
     case 18: case 22: case 33: {   /* ProcessPriorityClass, ProcessPriorityBoost, ProcessIoPriority (process_thread.cpp) */
         extern LONG tt_process_sched_info(bool set, HANDLE h, int cls, void *buf, ULONG len, ULONG *ret);
@@ -1910,9 +1916,10 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         std::u16string p;
         if (pid == (DWORD)getpid()) p = tt_main_module && tt_main_module->win_path ? (const char16_t *)tt_main_module->win_path : u"";
         else {
-            extern WCHAR *tt_image_of_handle(HANDLE process, bool native);   /* loader_api.cpp */
-            WCHAR *img = tt_image_of_handle(h, cls == 27);
-            if (!img) return ST_ACCESS_DENIED;
+            extern WCHAR *tt_image_of_handle(HANDLE process, bool native, DWORD *err);   /* loader_api.cpp */
+            DWORD err = 0;
+            WCHAR *img = tt_image_of_handle(h, cls == 27, &err);
+            if (!img) return err == 31 /* ERROR_GEN_FAILURE */ ? (NTSTATUS_)0xC0000001 /* STATUS_UNSUCCESSFUL: it has ended */ : ST_ACCESS_DENIED;
             p = (const char16_t *)img; free(img);
         }
         if (cls == 27 && p.size() > 2) p = tt_fp::nt_path(p);   /* the drive's own device (bug: HarddiskVolume1 for every drive) */
