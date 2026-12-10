@@ -48,19 +48,12 @@ static BOOL WINAPI enum_ex_cb(GUID *g, LPSTR desc, LPSTR name, LPVOID ctx, HMONI
     ok(!g && desc && name && !mon && ctx == (void *)0x5678, "DirectDrawEnumerateExA callback");
     return TRUE;
 }
-static int enum_w_calls, enum_w_prim, enum_w_sec, enum_w_stop_after;
+static int enum_w_calls;
 static BOOL WINAPI enum_ex_w_cb(GUID *g, LPWSTR desc, LPWSTR name, LPVOID ctx, HMONITOR mon)
 {
+    (void)g; (void)desc; (void)name; (void)ctx; (void)mon;
     enum_w_calls++;
-    ok(desc && desc[0] && name && name[0] && ctx == (void *)0x9abc, "DirectDrawEnumerateExW callback");
-    if (!g) {
-        enum_w_prim++;
-        ok(!mon && !wcscmp(name, L"display"), "DirectDrawEnumerateExW primary");
-    } else {
-        enum_w_sec++;
-        ok(mon != NULL && !wcsncmp(name, L"\\\\.\\DISPLAY", 11), "DirectDrawEnumerateExW secondary");
-    }
-    return enum_w_stop_after && enum_w_calls >= enum_w_stop_after ? FALSE : TRUE;
+    return TRUE;
 }
 
 static void test_create(void)
@@ -79,18 +72,14 @@ static void test_create(void)
     enum_calls = 0;
     hr_is(DirectDrawEnumerateW((LPDDENUMCALLBACKW)enum_cb, NULL), DDERR_UNSUPPORTED);
     ok(enum_calls == 0, "DirectDrawEnumerateW called back %d times", enum_calls);
-    /* DirectDrawEnumerateExW: full UTF-16 display-adapter enumeration */
-    hr_is(DirectDrawEnumerateExW(NULL, NULL, 0), DDERR_INVALIDPARAMS);
-    hr_is(DirectDrawEnumerateExW(enum_ex_w_cb, (void *)0x9abc, 0x80), DDERR_INVALIDPARAMS);
-    enum_w_calls = enum_w_prim = enum_w_sec = enum_w_stop_after = 0;
-    hr_is(DirectDrawEnumerateExW(enum_ex_w_cb, (void *)0x9abc, 0), DD_OK);
-    ok(enum_w_calls == 1 && enum_w_prim == 1 && enum_w_sec == 0, "DirectDrawEnumerateExW(0): %d/%d/%d", enum_w_calls, enum_w_prim, enum_w_sec);
-    enum_w_calls = enum_w_prim = enum_w_sec = enum_w_stop_after = 0;
-    hr_is(DirectDrawEnumerateExW(enum_ex_w_cb, (void *)0x9abc, DDENUM_ATTACHEDSECONDARYDEVICES), DD_OK);
-    ok(enum_w_calls >= 2 && enum_w_prim == 1 && enum_w_sec >= 1, "DirectDrawEnumerateExW(SECONDARY): %d/%d/%d", enum_w_calls, enum_w_prim, enum_w_sec);
-    enum_w_calls = enum_w_prim = enum_w_sec = 0; enum_w_stop_after = 1;
-    hr_is(DirectDrawEnumerateExW(enum_ex_w_cb, (void *)0x9abc, DDENUM_ATTACHEDSECONDARYDEVICES), DD_OK);
-    ok(enum_w_calls == 1, "DirectDrawEnumerateExW early stop: %d", enum_w_calls);
+    /* DirectDrawEnumerateExW is not implemented on Windows: returns DDERR_UNSUPPORTED without calling back */
+    enum_w_calls = 0;
+    hr_is(DirectDrawEnumerateExW(NULL, NULL, 0), DDERR_UNSUPPORTED);
+    hr_is(DirectDrawEnumerateExW((LPDDENUMCALLBACKEXW)(uintptr_t)0xdeadbeef, NULL, 0), DDERR_UNSUPPORTED);
+    hr_is(DirectDrawEnumerateExW(enum_ex_w_cb, (void *)0x9abc, ~0u), DDERR_UNSUPPORTED);
+    hr_is(DirectDrawEnumerateExW(enum_ex_w_cb, (void *)0x9abc, 0), DDERR_UNSUPPORTED);
+    hr_is(DirectDrawEnumerateExW(enum_ex_w_cb, (void *)0x9abc, DDENUM_ATTACHEDSECONDARYDEVICES), DDERR_UNSUPPORTED);
+    ok(enum_w_calls == 0, "DirectDrawEnumerateExW called back %d times", enum_w_calls);
 
     IDirectDraw *dd = (IDirectDraw *)0xdead;
     GUID bogus = { 1, 2, 3, { 4 } };
@@ -129,7 +118,7 @@ static void test_create(void)
     hr_is(IDirectDraw_SetCooperativeLevel(dd, w, 0), DDERR_INVALIDPARAMS);
     hr_is(IDirectDraw_SetCooperativeLevel(dd, w, DDSCL_NORMAL | DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN), DDERR_INVALIDPARAMS);
     hr_is(IDirectDraw_SetCooperativeLevel(dd, w, DDSCL_EXCLUSIVE), DDERR_INVALIDPARAMS);
-    hr_is(IDirectDraw_SetCooperativeLevel(dd, w, DDSCL_NORMAL | DDSCL_FULLSCREEN), DDERR_INVALIDPARAMS);
+    hr_is(IDirectDraw_SetCooperativeLevel(dd, w, DDSCL_NORMAL | DDSCL_FULLSCREEN), DD_OK);
     hr_is(IDirectDraw_SetCooperativeLevel(dd, NULL, DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN), DDERR_INVALIDPARAMS);
     hr_is(IDirectDraw_SetCooperativeLevel(dd, (HWND)0xdead0, DDSCL_NORMAL), DDERR_INVALIDPARAMS);
     hr_is(IDirectDraw_SetCooperativeLevel(dd, w, DDSCL_NORMAL | 0x80000000), DDERR_INVALIDPARAMS);
@@ -1832,6 +1821,153 @@ static int test_draw(DWORD z)
     return 0;
 }
 
+/* Conformance crash regressions: dsurface (no DDSD_CAPS), ddraw7 (pf.dwSize==0 & range color keys),
+ * ddraw2/ddraw4 (v1/v2/v4 mipmap sublevel SetPalette/SetColorKey), ddraw1 (standalone FRONT/BACKBUFFER
+ * & manual flip chains), palette 0/255 clamping without DDPCAPS_ALLOW256. */
+static void test_conformance_regressions(void)
+{
+    IDirectDraw *dd = NULL;
+    IDirectDraw2 *dd2 = NULL;
+    IDirectDraw4 *dd4 = NULL;
+    IDirectDraw7 *dd7 = NULL;
+    HWND w = make_window(WS_OVERLAPPEDWINDOW, 160, 120);
+    hr_is(DirectDrawCreate(NULL, &dd, NULL), DD_OK);
+    if (!dd) { DestroyWindow(w); return; }
+    hr_is(IDirectDraw_QueryInterface(dd, &IID_IDirectDraw2, (void **)&dd2), S_OK);
+    hr_is(IDirectDraw_QueryInterface(dd, &IID_IDirectDraw4, (void **)&dd4), S_OK);
+    hr_is(IDirectDraw_QueryInterface(dd, &IID_IDirectDraw7, (void **)&dd7), S_OK);
+    hr_is(IDirectDraw_SetCooperativeLevel(dd, w, DDSCL_NORMAL), DD_OK);
+
+    /* 1. dsurface: CreateSurface reads ddsCaps even when DDSD_CAPS is unset */
+    DDSURFACEDESC sd;
+    IDirectDrawSurface *s = NULL;
+    memset(&sd, 0, sizeof sd); sd.dwSize = sizeof sd;
+    sd.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE;
+    hr_is(IDirectDraw_CreateSurface(dd, &sd, &s, NULL), DD_OK);
+    if (s) {
+        DDSURFACEDESC got = { sizeof got };
+        hr_is(IDirectDrawSurface_GetSurfaceDesc(s, &got), DD_OK);
+        ok((got.dwFlags & DDSD_CAPS) && (got.ddsCaps.dwCaps & DDSCAPS_PRIMARYSURFACE), "no-DDSD_CAPS primary");
+        IDirectDrawSurface_Release(s);
+    }
+    memset(&sd, 0, sizeof sd); sd.dwSize = sizeof sd;
+    sd.dwFlags = DDSD_WIDTH | DDSD_HEIGHT; sd.dwWidth = 32; sd.dwHeight = 32;
+    sd.ddsCaps.dwCaps = DDSCAPS_VIDEOMEMORY | DDSCAPS_SYSTEMMEMORY;
+    hr_is(IDirectDraw_CreateSurface(dd, &sd, &s, NULL), DDERR_INVALIDCAPS);
+
+    /* 2. ddraw7: ddpfPixelFormat.dwSize == 0 allowed + range color keys return DDERR_NOCOLORKEYHW */
+    DDSURFACEDESC2 sd2;
+    IDirectDrawSurface7 *s7 = NULL;
+    memset(&sd2, 0, sizeof sd2); sd2.dwSize = sizeof sd2;
+    sd2.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT | DDSD_CKSRCBLT;
+    sd2.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN;
+    sd2.dwWidth = 4; sd2.dwHeight = 4;
+    sd2.ddpfPixelFormat.dwFlags = DDPF_RGB;
+    sd2.ddpfPixelFormat.dwRGBBitCount = 32;
+    sd2.ddpfPixelFormat.dwRBitMask = 0x00ff0000;
+    sd2.ddpfPixelFormat.dwGBitMask = 0x0000ff00;
+    sd2.ddpfPixelFormat.dwBBitMask = 0x000000ff;
+    sd2.ddckCKSrcBlt.dwColorSpaceLowValue = 0; sd2.ddckCKSrcBlt.dwColorSpaceHighValue = 1;
+    hr_is(IDirectDraw7_CreateSurface(dd7, &sd2, &s7, NULL), DDERR_NOCOLORKEYHW);
+    sd2.ddckCKSrcBlt.dwColorSpaceLowValue = 0; sd2.ddckCKSrcBlt.dwColorSpaceHighValue = 0;
+    hr_is(IDirectDraw7_CreateSurface(dd7, &sd2, &s7, NULL), DD_OK);
+    if (s7) {
+        DDCOLORKEY ck = { 0, 1 }, got = { 0, 0 };
+        hr_is(IDirectDrawSurface7_SetColorKey(s7, DDCKEY_SRCBLT, &ck), DD_OK);
+        hr_is(IDirectDrawSurface7_GetColorKey(s7, DDCKEY_SRCBLT, &got), DD_OK);
+        ok(got.dwColorSpaceLowValue == 0 && got.dwColorSpaceHighValue == 0, "collapsed ckey %#lx-%#lx", got.dwColorSpaceLowValue, got.dwColorSpaceHighValue);
+        hr_is(IDirectDrawSurface7_SetColorKey(s7, DDCKEY_SRCBLT | DDCKEY_COLORSPACE, &ck), DDERR_NOCOLORKEYHW);
+        IDirectDrawSurface7_Release(s7);
+    }
+
+    /* 3. ddraw2/ddraw4: mipmap sublevel SetPalette/SetColorKey succeeds on v2/v4, fails on v7 */
+    PALETTEENTRY pe[256];
+    for (int i = 0; i < 256; i++) { pe[i].peRed = 255; pe[i].peGreen = 0; pe[i].peBlue = 0; pe[i].peFlags = 0; }
+    IDirectDrawPalette *pal_clamp = NULL, *pal_mip = NULL;
+    hr_is(IDirectDraw_CreatePalette(dd, DDPCAPS_8BIT, pe, &pal_clamp, NULL), DD_OK);
+    if (pal_clamp) {
+        PALETTEENTRY out[256];
+        hr_is(IDirectDrawPalette_GetEntries(pal_clamp, 0, 0, 256, out), DD_OK);
+        ok(out[0].peRed == 0 && out[0].peGreen == 0 && out[0].peBlue == 0, "palette[0] clamped");
+        ok(out[255].peRed == 255 && out[255].peGreen == 255 && out[255].peBlue == 255, "palette[255] clamped");
+        IDirectDrawPalette_Release(pal_clamp);
+    }
+    pe[1].peRed = 0xff; pe[1].peGreen = 0x80; pe[1].peBlue = 0;
+    hr_is(IDirectDraw2_CreatePalette(dd2, DDPCAPS_8BIT | DDPCAPS_ALLOW256, pe, &pal_mip, NULL), DD_OK);
+    memset(&sd, 0, sizeof sd); sd.dwSize = sizeof sd;
+    sd.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT | DDSD_PIXELFORMAT;
+    sd.ddsCaps.dwCaps = DDSCAPS_TEXTURE | DDSCAPS_COMPLEX | DDSCAPS_MIPMAP;
+    sd.dwWidth = 16; sd.dwHeight = 16;
+    sd.ddpfPixelFormat.dwSize = sizeof sd.ddpfPixelFormat;
+    sd.ddpfPixelFormat.dwFlags = DDPF_RGB | DDPF_PALETTEINDEXED8;
+    sd.ddpfPixelFormat.dwRGBBitCount = 8;
+    IDirectDrawSurface *mtop1 = NULL;
+    hr_is(IDirectDraw2_CreateSurface(dd2, &sd, &mtop1, NULL), DD_OK);
+    if (mtop1 && pal_mip) {
+        IDirectDrawSurface2 *mtop2 = NULL, *msub2 = NULL;
+        hr_is(IDirectDrawSurface_QueryInterface(mtop1, &IID_IDirectDrawSurface2, (void **)&mtop2), S_OK);
+        DDSCAPS mc = { DDSCAPS_TEXTURE | DDSCAPS_MIPMAP };
+        if (mtop2) {
+            hr_is(IDirectDrawSurface2_GetAttachedSurface(mtop2, &mc, &msub2), DD_OK);
+            if (msub2) {
+                IDirectDrawPalette *gotp = NULL;
+                hr_is(IDirectDrawSurface2_SetPalette(msub2, pal_mip), DD_OK);
+                hr_is(IDirectDrawSurface2_GetPalette(msub2, &gotp), DD_OK);
+                ok(gotp == pal_mip, "v2 mipmap sublevel palette");
+                if (gotp) IDirectDrawPalette_Release(gotp);
+                DDCOLORKEY ck = { 1, 1 };
+                hr_is(IDirectDrawSurface2_SetColorKey(msub2, DDCKEY_SRCBLT, &ck), DD_OK);
+                IDirectDrawSurface2_Release(msub2);
+            }
+            IDirectDrawSurface2_Release(mtop2);
+        }
+        IDirectDrawSurface_Release(mtop1);
+    }
+    if (pal_mip) IDirectDrawPalette_Release(pal_mip);
+
+    /* 4. ddraw1: standalone BACKBUFFER/FRONTBUFFER (v1 ok, v2/v4/v7 DDERR_INVALIDCAPS) + manual flip chain */
+    memset(&sd, 0, sizeof sd); sd.dwSize = sizeof sd;
+    sd.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT; sd.dwWidth = 32; sd.dwHeight = 32;
+    sd.ddsCaps.dwCaps = DDSCAPS_BACKBUFFER;
+    IDirectDrawSurface *bb1 = NULL;
+    hr_is(IDirectDraw_CreateSurface(dd, &sd, &bb1, NULL), DD_OK);
+    if (bb1) {
+        DDSURFACEDESC got = { sizeof got };
+        hr_is(IDirectDrawSurface_GetSurfaceDesc(bb1, &got), DD_OK);
+        ok((got.ddsCaps.dwCaps & DDSCAPS_BACKBUFFER) && !(got.ddsCaps.dwCaps & DDSCAPS_OFFSCREENPLAIN), "v1 standalone backbuffer caps %#lx", got.ddsCaps.dwCaps);
+        IDirectDrawSurface_Release(bb1);
+    }
+    hr_is(IDirectDraw2_CreateSurface(dd2, &sd, &bb1, NULL), DDERR_INVALIDCAPS);
+    hr_is(IDirectDraw_SetCooperativeLevel(dd, w, DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN), DD_OK);
+    memset(&sd, 0, sizeof sd); sd.dwSize = sizeof sd;
+    sd.dwFlags = DDSD_CAPS; sd.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE | DDSCAPS_FRONTBUFFER;
+    IDirectDrawSurface *front = NULL, *back = NULL;
+    hr_is(IDirectDraw_CreateSurface(dd, &sd, &front, NULL), DD_OK);
+    if (front) {
+        DDSURFACEDESC fdesc = { sizeof fdesc };
+        hr_is(IDirectDrawSurface_GetSurfaceDesc(front, &fdesc), DD_OK);
+        fdesc.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT;
+        fdesc.ddsCaps.dwCaps = DDSCAPS_BACKBUFFER | DDSCAPS_3DDEVICE;
+        hr_is(IDirectDraw_CreateSurface(dd, &fdesc, &back, NULL), DD_OK);
+        if (back) {
+            hr_is(IDirectDrawSurface_Flip(front, NULL, DDFLIP_WAIT), DDERR_NOTFLIPPABLE);
+            hr_is(IDirectDrawSurface_AddAttachedSurface(back, front), DD_OK);
+            hr_is(IDirectDrawSurface_Flip(front, NULL, DDFLIP_NOVSYNC), DD_OK);
+            hr_is(IDirectDrawSurface_Flip(back, NULL, DDFLIP_NOVSYNC), DDERR_NOTFLIPPABLE);
+            hr_is(IDirectDrawSurface_DeleteAttachedSurface(front, 0, back), DDERR_CANNOTDETACHSURFACE);
+            hr_is(IDirectDrawSurface_DeleteAttachedSurface(back, 0, front), DD_OK);
+            IDirectDrawSurface_Release(back);
+        }
+        IDirectDrawSurface_Release(front);
+    }
+    hr_is(IDirectDraw_SetCooperativeLevel(dd, w, DDSCL_NORMAL), DD_OK);
+    if (dd7) IDirectDraw7_Release(dd7);
+    if (dd4) IDirectDraw4_Release(dd4);
+    if (dd2) IDirectDraw2_Release(dd2);
+    IDirectDraw_Release(dd);
+    DestroyWindow(w);
+}
+
 int main(int argc, char **argv)
 {
     DWORD hold = argc > 1 ? (DWORD)atoi(argv[1]) : 0;
@@ -1851,6 +1987,7 @@ int main(int argc, char **argv)
     test_mipmaps();
     test_zbuffers();
     test_com();
+    test_conformance_regressions();
     if (failures) { printf("%d failures\n", failures); return 1; }
     printf("DDRAW OK\n");
     return 0;
