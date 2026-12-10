@@ -77,24 +77,33 @@ static WINAPI int tt_CopyAcceleratorTableA(HANDLE h, ACCEL_ *out, int n)
     return r;
 }
 
-/* DDE lParams: WM_DDE_ACK/ADVISE/DATA/POKE carry two UINT_PTRs in a global handle on Win32 */
+/* DDE lParams: WM_DDE_ACK/ADVISE/DATA/POKE carry two UINT_PTRs in a global handle on Win32;
+ * WM_DDE_EXECUTE passes hi directly as the lParam (lo is unused/0). */
 #define WM_DDE_ACK_ 0x03E4
 #define WM_DDE_ADVISE_ 0x03E2
 #define WM_DDE_DATA_ 0x03E5
 #define WM_DDE_POKE_ 0x03E7
+#define WM_DDE_EXECUTE_ 0x03E8
 static bool dde_packed(UINT m) { return m == WM_DDE_ACK_ || m == WM_DDE_ADVISE_ || m == WM_DDE_DATA_ || m == WM_DDE_POKE_; }
 static WINAPI LPARAM tt_PackDDElParam(UINT m, UINT_PTR lo, UINT_PTR hi)
 {
-    if (!dde_packed(m)) return (LPARAM)(ULONG_PTR)(((DWORD)hi << 16) | (WORD)lo);
+    if (m == WM_DDE_EXECUTE_) return (LPARAM)hi;
+    if (!dde_packed(m)) return (LPARAM)(int32_t)(((DWORD)hi << 16) | (WORD)lo);
     void *g = api<void *(WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042 /* GHND */, 2 * sizeof(UINT_PTR));
     if (!g) return 0;
     UINT_PTR *p = (UINT_PTR *)api<void *(WINAPI *)(void *)>("kernel32", "GlobalLock")(g);
+    if (!p) { api<void *(WINAPI *)(void *)>("kernel32", "GlobalFree")(g); return 0; }
     p[0] = lo; p[1] = hi;
-    api<BOOL (WINAPI *)(void *)>("kernel32", "GlobalUnlock")(g);
+    /* Windows leaves the packed HGLOBAL locked once (FreeDDElParam releases it) */
     return (LPARAM)g;
 }
 static WINAPI BOOL tt_UnpackDDElParam(UINT m, LPARAM l, UINT_PTR *lo, UINT_PTR *hi)
 {
+    if (m == WM_DDE_EXECUTE_) {
+        if (lo) *lo = 0;
+        if (hi) *hi = (UINT_PTR)l;
+        return TRUE;
+    }
     if (!dde_packed(m)) {
         if (lo) *lo = (WORD)(ULONG_PTR)l;
         if (hi) *hi = (WORD)((ULONG_PTR)l >> 16);

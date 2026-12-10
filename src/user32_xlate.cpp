@@ -124,7 +124,9 @@ __attribute__((noinline)) bool tt_user32::runtime_takes_unicode(const tt_window 
         if (defproc_targets[1][i] && t == defproc_targets[1][i]) return true;
     }
     if (!runtime_proc_elf(t)) return unicode;
-    return value_char_msg(m) || m == 0x0087 /* WM_GETDLGCODE: the MSG's character */ || (w ? w->unicode : unicode);
+    /* Only dual A/W system controls follow w->unicode; Unicode-registered runtime procs (comctl32 controls,
+     * subclass_wndproc) take the proc's own kind even when superclassed or installed on an ANSI window. */
+    return value_char_msg(m) || m == 0x0087 /* WM_GETDLGCODE: the MSG's character */ || (w && w->cls && w->cls->dual ? w->unicode : unicode);
 }
 static WCHAR acp_char(const char *b, int n)
 {

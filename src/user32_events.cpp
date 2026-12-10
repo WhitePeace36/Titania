@@ -203,6 +203,7 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
     }
     case WM_GETTEXT: return title_text_w(h, (LPWSTR)lp, (int)wp);
     case WM_GETTEXTLENGTH: return title_len_w(h);
+    case 0x0055 /* WM_NOTIFYFORMAT */: return (lp == 3 /* NF_QUERY */ && w) ? (w->proc_unicode ? 2 : 1) : 0;
     case 0x0080 /* WM_SETICON */: return w ? tt_wlhints_set_icon(w, wp, (HICON)lp) : 0;
     case 0x007F /* WM_GETICON */: return w ? tt_wlhints_get_icon(w, wp) : 0;
     case WM_SETTEXT: if (w) set_title(w, (LPCWSTR)lp); return w != NULL;

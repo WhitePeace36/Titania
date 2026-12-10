@@ -117,8 +117,17 @@ static WINAPI BOOL tt_ClientToScreen(HWND h, POINT *p)
 {
     if (!p) return FALSE;
     tt_window *w = tt_window_get(h); tt_xwin_info xi;
-    if (!w) { if (!foreign(h, &xi)) return FALSE; p->x += xi.client.left; p->y += xi.client.top; return TRUE; }
-    LONG x, y; client_origin(w, &x, &y); p->x += x; p->y += y; return TRUE;
+    if (!w) {
+        if (!foreign(h, &xi)) return FALSE;
+        p->x = (xi.exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) ? (xi.client.right - p->x) : (xi.client.left + p->x);
+        p->y += xi.client.top;
+        return TRUE;
+    }
+    LONG x, y; client_origin(w, &x, &y);
+    if (w->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) p->x = x + (w->client.right - w->client.left) - p->x;
+    else p->x += x;
+    p->y += y;
+    return TRUE;
 }
 /* xwindow.cpp, for another process (a native thread: reads the window table only) */
 bool tt_xwin_local_info(HWND h, tt_xwin_info *i)
@@ -141,13 +150,32 @@ bool tt_xwin_local_info(HWND h, tt_xwin_info *i)
     i->id = (uint64_t)w->id; i->userdata = (uint64_t)w->userdata; i->instance = (uint64_t)(uintptr_t)w->inst;
     return true;
 }
-static WINAPI BOOL tt_ScreenToClient(HWND h, POINT *p) { if (!p) return FALSE; tt_window *w = tt_window_get(h); if (!w) return FALSE; LONG x, y; client_origin(w, &x, &y); p->x -= x; p->y -= y; return TRUE; }
+static WINAPI BOOL tt_ScreenToClient(HWND h, POINT *p)
+{
+    if (!p) return FALSE;
+    tt_window *w = tt_window_get(h);
+    if (!w) return FALSE;
+    LONG x, y; client_origin(w, &x, &y);
+    if (w->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) p->x = x + (w->client.right - w->client.left) - p->x;
+    else p->x -= x;
+    p->y -= y;
+    return TRUE;
+}
 static WINAPI int tt_MapWindowPoints(HWND from, HWND to, POINT *pts, UINT n)
 {
-    LONG fx = 0, fy = 0, tx = 0, ty = 0; tt_window *w;
-    if ((w = tt_window_get(from))) client_origin(w, &fx, &fy);
-    if ((w = tt_window_get(to))) client_origin(w, &tx, &ty);
-    for (UINT i = 0; i < n; i++) { pts[i].x += fx - tx; pts[i].y += fy - ty; }
+    LONG fx = 0, fy = 0, tx = 0, ty = 0; tt_window *wf = tt_window_get(from), *wt = tt_window_get(to);
+    bool frtl = wf && (wf->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */);
+    bool trtl = wt && (wt->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */);
+    LONG fw = wf ? (wf->client.right - wf->client.left) : 0;
+    LONG tw = wt ? (wt->client.right - wt->client.left) : 0;
+    if (wf) client_origin(wf, &fx, &fy);
+    if (wt) client_origin(wt, &tx, &ty);
+    for (UINT i = 0; i < n; i++) {
+        LONG sx = frtl ? (fx + fw - pts[i].x) : (fx + pts[i].x);
+        pts[i].x = trtl ? (tx + tw - sx) : (sx - tx);
+        pts[i].y += fy - ty;
+    }
+    if (n == 2 && (frtl != trtl)) std::swap(pts[0].x, pts[1].x);
     return (int)(((fy - ty) << 16) | ((fx - tx) & 0xFFFF));
 }
 

@@ -169,13 +169,79 @@ static WINAPI BOOL tt_SendMessageCallbackA(HWND h, UINT m, WPARAM w, LPARAM l, S
     return send_async(h, m, w, l, cb, data, SENT_CALLBACK, 1);
 }
 /* PostMessage to another process's window: queued there by the owner (the parameters as they are; those
- * pointing at memory are refused, ERROR_MESSAGE_SYNC_ONLY, as on Windows) */
+ * pointing at memory are refused, ERROR_MESSAGE_SYNC_ONLY, as on Windows; DDE packed lParams / HGLOBALs
+ * are marshaled across processes) */
 static BOOL xproc_post(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     if (pointer_message(m, wp, lp)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
     tt_xm_hdr req = {}, rp = {};
     req.op = XM_POST; req.msg = m; req.from = 2; req.wp = (uint64_t)wp; req.lp = (uint64_t)(int64_t)lp;
     std::vector<uint8_t> out;
+    if (m == 0x03E4 /* WM_DDE_ACK */) {
+        typedef BOOL (WINAPI *unpack_t)(UINT, LPARAM, UINT_PTR *, UINT_PTR *);
+        typedef BOOL (WINAPI *free_t)(UINT, LPARAM);
+        auto unpack = (unpack_t)tt_builtin_lookup("user32", "UnpackDDElParam");
+        auto free_lp = (free_t)tt_builtin_lookup("user32", "FreeDDElParam");
+        UINT_PTR lo = 0, hi = 0;
+        if (unpack && unpack(m, lp, &lo, &hi)) {
+            uint64_t pair[2] = { (uint64_t)lo, (uint64_t)hi };
+            BOOL ok = xm_call(h, &req, pair, sizeof pair, &rp, &out, SMTO_BLOCK_, 5000);
+            if (ok && free_lp) free_lp(m, lp);
+            return ok;
+        }
+    } else if (m == 0x03E2 /* WM_DDE_ADVISE */ || m == 0x03E5 /* WM_DDE_DATA */ || m == 0x03E7 /* WM_DDE_POKE */) {
+        typedef BOOL (WINAPI *unpack_t)(UINT, LPARAM, UINT_PTR *, UINT_PTR *);
+        typedef BOOL (WINAPI *free_t)(UINT, LPARAM);
+        typedef SIZE_T (WINAPI *gsz_t)(void *);
+        typedef void *(WINAPI *glk_t)(void *);
+        typedef BOOL (WINAPI *gun_t)(void *);
+        auto unpack = (unpack_t)tt_builtin_lookup("user32", "UnpackDDElParam");
+        auto free_lp = (free_t)tt_builtin_lookup("user32", "FreeDDElParam");
+        auto gsz = (gsz_t)tt_builtin_lookup("kernel32", "GlobalSize");
+        auto glk = (glk_t)tt_builtin_lookup("kernel32", "GlobalLock");
+        auto gun = (gun_t)tt_builtin_lookup("kernel32", "GlobalUnlock");
+        UINT_PTR lo = 0, hi = 0;
+        if (unpack && unpack(m, lp, &lo, &hi)) {
+            SIZE_T sz = (lo && gsz) ? gsz((void *)lo) : 0;
+            if (sz > (16u << 20)) sz = 0;
+            void *p = (sz && glk) ? glk((void *)lo) : nullptr;
+            if (!p) sz = 0;
+            size_t total = 24 + (size_t)sz;
+            uint8_t *buf = (uint8_t *)malloc(total);
+            if (!buf) { if (p && gun) gun((void *)lo); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            uint64_t hdr[3] = { (uint64_t)hi, p ? 1ull : 0ull, (uint64_t)lo };
+            memcpy(buf, hdr, 24);
+            if (p && sz) memcpy(buf + 24, p, (size_t)sz);
+            if (p && gun) gun((void *)lo);
+            BOOL ok = xm_call(h, &req, buf, (uint32_t)total, &rp, &out, SMTO_BLOCK_, 5000);
+            free(buf);
+            if (ok && free_lp) free_lp(m, lp);
+            return ok;
+        }
+    } else if (m == 0x03E8 /* WM_DDE_EXECUTE */ && lp) {
+        typedef SIZE_T (WINAPI *gsz_t)(void *);
+        typedef void *(WINAPI *glk_t)(void *);
+        typedef BOOL (WINAPI *gun_t)(void *);
+        auto gsz = (gsz_t)tt_builtin_lookup("kernel32", "GlobalSize");
+        auto glk = (glk_t)tt_builtin_lookup("kernel32", "GlobalLock");
+        auto gun = (gun_t)tt_builtin_lookup("kernel32", "GlobalUnlock");
+        SIZE_T sz = gsz ? gsz((void *)lp) : 0;
+        if (sz > 0 && sz <= (16u << 20)) {
+            void *p = glk ? glk((void *)lp) : nullptr;
+            if (p) {
+                size_t total = 8 + (size_t)sz;
+                uint8_t *buf = (uint8_t *)malloc(total);
+                if (!buf) { if (gun) gun((void *)lp); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+                uint64_t orig = (uint64_t)(uintptr_t)lp;
+                memcpy(buf, &orig, 8);
+                memcpy(buf + 8, p, (size_t)sz);
+                if (gun) gun((void *)lp);
+                BOOL ok = xm_call(h, &req, buf, (uint32_t)total, &rp, &out, SMTO_BLOCK_, 5000);
+                free(buf);
+                return ok;
+            }
+        }
+    }
     return xm_call(h, &req, NULL, 0, &rp, &out, SMTO_BLOCK_, 5000);
 }
 WINAPI BOOL tt_user32::tt_PostMessageW(HWND h, UINT m, WPARAM wp, LPARAM lp)
@@ -430,12 +496,13 @@ paint:
         if (hit) __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
     }
     /* timers last */
-    if ((mask & QS_TIMER_) && timer_due && range_matches(fmin, fmax, WM_TIMER)) {
+    if ((mask & QS_TIMER_) && timer_due && (range_matches(fmin, fmax, WM_TIMER) || range_matches(fmin, fmax, 0x0118 /* WM_SYSTIMER */))) {
         pthread_mutex_lock(&q->lock);
         uint64_t now = now_ms();
         for (tt_timer *t = q->timers; t; t = t->next) {
-            if (t->due > now || !hwnd_matches(filter, t->hwnd)) continue;
-            *out = (MSG){ t->hwnd, WM_TIMER, t->id, (LPARAM)t->proc, msg_time(), cursor_pos_get() };
+            UINT tmsg = t->sys ? 0x0118u /* WM_SYSTIMER */ : (UINT)WM_TIMER;
+            if (t->due > now || !hwnd_matches(filter, t->hwnd) || !range_matches(fmin, fmax, tmsg)) continue;
+            *out = (MSG){ t->hwnd, tmsg, t->id, (LPARAM)t->proc, msg_time(), cursor_pos_get() };
             if (remove) { t->due = now + (t->ms ? t->ms : 1); timers_changed_locked(q); }
             pthread_mutex_unlock(&q->lock);
             return true;
@@ -1042,10 +1109,11 @@ static WINAPI BOOL tt_IsGUIThread(BOOL convert)
     return TRUE;
 }
 
-/* SetCoalescableTimer / NtUserSetTimer: uToleranceDelay must be TIMERV_DEFAULT_COALESCING (0),
- * TIMERV_NO_COALESCING (0xFFFFFFFF), or 1..TIMERV_COALESCING_MAX (0x7FFFFFF5) with
- * clamped_ms + tol <= USER_TIMER_MAXIMUM (0x7FFFFFFF). */
-static WINAPI UINT_PTR tt_SetCoalescableTimer(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol)
+/* SetCoalescableTimer / NtUserSetTimer / SetSystemTimer: uToleranceDelay must be
+ * TIMERV_DEFAULT_COALESCING (0), TIMERV_NO_COALESCING (0xFFFFFFFF), or 1..TIMERV_COALESCING_MAX
+ * (0x7FFFFFF5) with clamped_ms + tol <= USER_TIMER_MAXIMUM (0x7FFFFFFF). */
+static constexpr int MAX_QUEUE_TIMERS = 10000;
+UINT_PTR tt_set_timer_ex(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol, bool sys)
 {
     if (tol > 0x7FFFFFF5u && tol != 0xFFFFFFFFu) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -1055,6 +1123,10 @@ static WINAPI UINT_PTR tt_SetCoalescableTimer(HWND h, UINT_PTR id, UINT ms, void
     else if (ms > 0x7FFFFFFFu) ms = 0x7FFFFFFFu;
     if (tol && tol != 0xFFFFFFFFu && (uint64_t)ms + tol > 0x7FFFFFFFu) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (sys && !h) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return 0;
     }
     tt_window *tw = nullptr;
@@ -1069,32 +1141,71 @@ static WINAPI UINT_PTR tt_SetCoalescableTimer(HWND h, UINT_PTR id, UINT ms, void
     struct tt_msgq *q = ref.q;
     if (q == &dead_queue) { tt_set_last_error(h ? ERROR_INVALID_WINDOW_HANDLE : ERROR_NOT_ENOUGH_MEMORY); return 0; }   /* ended or OOM */
     pthread_mutex_lock(&q->lock);
-    tt_timer *t;
-    for (t = q->timers; t; t = t->next) if (t->hwnd == h && t->id == id) break;
+    tt_timer *t = nullptr;
+    if (h || id) {
+        for (t = q->timers; t; t = t->next) if (t->hwnd == h && t->id == id && t->sys == sys) break;
+    }
+    bool added = false;
+    uint64_t prev_due = ~0ull;
     if (!t) {
+        if (q->timer_count >= MAX_QUEUE_TIMERS) {
+            pthread_mutex_unlock(&q->lock);
+            tt_set_last_error(1158 /* ERROR_NO_MORE_USER_HANDLES */);
+            return 0;
+        }
         t = (tt_timer *)calloc(1, sizeof *t);
         if (!t) { pthread_mutex_unlock(&q->lock); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
         t->next = q->timers; q->timers = t;
+        q->timer_count++;
+        added = true;
         if (!h) { static UINT_PTR next = 0x7000; id = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED); }
+    } else {
+        prev_due = t->due;
     }
-    t->hwnd = h; t->id = id; t->ms = ms; t->due = now_ms() + t->ms; t->proc = proc;
-    timers_changed_locked(q);
+    uint64_t due = now_ms() + ms;
+    t->hwnd = h; t->id = id; t->ms = ms; t->due = due; t->proc = proc; t->sys = sys;
+    uint64_t cur_earliest = __atomic_load_n(&q->earliest_due, __ATOMIC_RELAXED);
+    if (due < cur_earliest) __atomic_store_n(&q->earliest_due, due, __ATOMIC_RELEASE);
+    else if (!added && prev_due == cur_earliest) timers_changed_locked(q);
     pthread_mutex_unlock(&q->lock);
     tt_thread_wake_msg(q->owner);
     return id ? id : 1;
 }
-static WINAPI UINT_PTR tt_SetTimer(HWND h, UINT_PTR id, UINT ms, void *proc)
-{
-    return tt_SetCoalescableTimer(h, id, ms, proc, 0 /* TIMERV_DEFAULT_COALESCING */);
-}
-static WINAPI BOOL tt_KillTimer(HWND h, UINT_PTR id)
+BOOL tt_kill_timer_ex(HWND h, UINT_PTR id, bool sys)
 {
     struct tt_msgq *q = my_queue();
     pthread_mutex_lock(&q->lock);
-    for (tt_timer **pp = &q->timers; *pp; pp = &(*pp)->next) if ((*pp)->hwnd == h && (*pp)->id == id) { tt_timer *t = *pp; *pp = t->next; free(t); break; }
-    timers_changed_locked(q);
+    bool removed = false;
+    uint64_t removed_due = ~0ull;
+    for (tt_timer **pp = &q->timers; *pp; pp = &(*pp)->next) {
+        if ((*pp)->hwnd == h && (*pp)->id == id && (*pp)->sys == sys) {
+            tt_timer *t = *pp;
+            removed_due = t->due;
+            *pp = t->next;
+            free(t);
+            if (q->timer_count > 0) q->timer_count--;
+            removed = true;
+            break;
+        }
+    }
+    if (removed) {
+        if (!q->timers) __atomic_store_n(&q->earliest_due, ~0ull, __ATOMIC_RELEASE);
+        else if (removed_due <= __atomic_load_n(&q->earliest_due, __ATOMIC_RELAXED)) timers_changed_locked(q);
+    }
     pthread_mutex_unlock(&q->lock);
     return TRUE;
+}
+static WINAPI UINT_PTR tt_SetCoalescableTimer(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol)
+{
+    return tt_set_timer_ex(h, id, ms, proc, tol, false);
+}
+static WINAPI UINT_PTR tt_SetTimer(HWND h, UINT_PTR id, UINT ms, void *proc)
+{
+    return tt_set_timer_ex(h, id, ms, proc, 0 /* TIMERV_DEFAULT_COALESCING */, false);
+}
+static WINAPI BOOL tt_KillTimer(HWND h, UINT_PTR id)
+{
+    return tt_kill_timer_ex(h, id, false);
 }
 
 TT_EXPORTS("user32", user32_testhooks_msg, TT_X(TitaniaInjectKey), TT_X(TitaniaTestPostCall), TT_X(TitaniaWlTestHold), TT_X(TitaniaWlFramePixel),

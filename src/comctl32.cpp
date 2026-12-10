@@ -47,12 +47,68 @@ static void register_classes(void)
     /* the controls Titania implements (one source file each) */
     extern WNDPROC_ tt_listview_proc(void), tt_header_proc(void), tt_treeview_proc(void), tt_progress_proc(void), tt_status_proc(void),
         tt_trackbar_proc(void), tt_updown_proc(void), tt_hotkey_proc(void), tt_tooltip_proc(void), tt_toolbar_proc(void), tt_tab_proc(void), tt_syslink_proc(void), tt_monthcal_proc(void);
+    auto animate_proc_fn = []() -> WNDPROC_ {
+        static LRESULT (WINAPI *fn)(HWND, UINT, WPARAM, LPARAM) = [](HWND h, UINT m, WPARAM wp, LPARAM lp) WINAPI -> LRESULT {
+            typedef HANDLE (WINAPI *gp_t)(HWND, const WCHAR *);
+            typedef BOOL (WINAPI *sp_t)(HWND, const WCHAR *, HANDLE);
+            typedef HANDLE (WINAPI *rp_t)(HWND, const WCHAR *);
+            typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
+            typedef HANDLE (WINAPI *frw_t)(HMODULE, const WCHAR *, const WCHAR *);
+            typedef HANDLE (WINAPI *fra_t)(HMODULE, const char *, const char *);
+            typedef HMODULE (WINAPI *gmw_t)(const WCHAR *);
+            static void *s_gp, *s_sp, *s_rp, *s_dwp, *s_frw, *s_fra, *s_gmw;
+            auto pGp = (gp_t)tt_cached_builtin(&s_gp, "user32", "GetPropW");
+            auto pSp = (sp_t)tt_cached_builtin(&s_sp, "user32", "SetPropW");
+            auto pRp = (rp_t)tt_cached_builtin(&s_rp, "user32", "RemovePropW");
+            auto pDwp = (dwp_t)tt_cached_builtin(&s_dwp, "user32", "DefWindowProcW");
+            static const WCHAR kState[] = { 'T', 'T', '_', 'A', 'N', 'I', 'M', 0 };
+            uintptr_t st = pGp ? (uintptr_t)pGp(h, kState) : 0; /* bit 0: open, bit 1: playing */
+            if (m == 0x0464 /* ACM_OPENA */ || m == 0x0467 /* ACM_OPENW */) {
+                if (!lp) {
+                    if (pSp) pSp(h, kState, (HANDLE)0);
+                    return 0;
+                }
+                HMODULE inst = (HMODULE)wp;
+                auto pFrw = (frw_t)tt_cached_builtin(&s_frw, "kernel32", "FindResourceW");
+                auto pFra = (fra_t)tt_cached_builtin(&s_fra, "kernel32", "FindResourceA");
+                auto pGmw = (gmw_t)tt_cached_builtin(&s_gmw, "kernel32", "GetModuleHandleW");
+                HANDLE res = nullptr;
+                if (m == 0x0464 && pFra) res = pFra(inst, (const char *)lp, "AVI");
+                else if (pFrw) res = pFrw(inst, (const WCHAR *)lp, (const WCHAR *)u"AVI");
+                if (!res && inst && pGmw && inst == pGmw((const WCHAR *)u"shell32.dll") && ((uintptr_t)lp >> 16) == 0) {
+                    WORD id = (WORD)(uintptr_t)lp;
+                    if ((id >= 150 && id <= 152) || (id >= 160 && id <= 170)) res = (HANDLE)1;
+                }
+                if (!res) {
+                    if (pSp) pSp(h, kState, (HANDLE)0);
+                    tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */);
+                    return 0;
+                }
+                if (pSp) pSp(h, kState, (HANDLE)1);
+                return 1;
+            }
+            if (m == 0x0465 /* ACM_PLAY */) {
+                if (!(st & 1)) return 0;
+                if (pSp) pSp(h, kState, (HANDLE)3);
+                return 1;
+            }
+            if (m == 0x0466 /* ACM_STOP */) {
+                if (!(st & 1)) return 0;
+                if (pSp) pSp(h, kState, (HANDLE)1);
+                return 1;
+            }
+            if (m == 0x0468 /* ACM_ISPLAYING */) return (st & 2) ? 1 : 0;
+            if (m == 0x0082 /* WM_NCDESTROY */ && pRp) pRp(h, kState);
+            return pDwp ? pDwp(h, m, wp, lp) : 0;
+        };
+        return fn;
+    };
     static const struct { const char *name; WNDPROC_ (*proc)(void); } procs[] = {
         { "SysListView32", tt_listview_proc }, { "SysHeader32", tt_header_proc }, { "SysTreeView32", tt_treeview_proc },
         { "msctls_progress32", tt_progress_proc }, { "msctls_statusbar32", tt_status_proc }, { "msctls_trackbar32", tt_trackbar_proc },
         { "msctls_updown32", tt_updown_proc }, { "msctls_hotkey32", tt_hotkey_proc }, { "tooltips_class32", tt_tooltip_proc },
         { "ToolbarWindow32", tt_toolbar_proc }, { "SysTabControl32", tt_tab_proc }, { "SysLink", tt_syslink_proc },
-        { "SysMonthCal32", tt_monthcal_proc },
+        { "SysMonthCal32", tt_monthcal_proc }, { "SysAnimate32", +animate_proc_fn },
     };
     for (const char *n : class_names) {
         WCHAR *w = tt_u2w(n, -1);
@@ -216,13 +272,14 @@ static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
             return TRUE;
         }
     }
-    /* First install for this window: swap GWLP_WNDPROC outside sub_lock while other callers wait on sub_cond. */
+    /* First install for this window: always install subclass_wndproc via SetWindowLongPtrW (Windows
+     * converts an ANSI window to Unicode while subclassed and restores the original proc on uninstall). */
     typedef LONG_PTR (WINAPI *swl_t)(HWND, int, LONG_PTR);
-    static void *swl_slot_, *swla_slot_;
-    swl_t const swl = (swl_t)tt_cached_builtin(&swl_slot_, "user32", "SetWindowLongPtrW"), swla = (swl_t)tt_cached_builtin(&swla_slot_, "user32", "SetWindowLongPtrA");
+    static void *swl_slot_;
+    swl_t const swl = (swl_t)tt_cached_builtin(&swl_slot_, "user32", "SetWindowLongPtrW");
     static BOOL (WINAPI *is_unicode)(HWND) = u32<BOOL (WINAPI *)(HWND)>("IsWindowUnicode");
     bool ansi = !is_unicode(h);
-    WNDPROC_ orig = (WNDPROC_)(ansi ? swla : swl)(h, -4 /* GWLP_WNDPROC */, (LONG_PTR)subclass_wndproc);
+    WNDPROC_ orig = (WNDPROC_)swl(h, -4 /* GWLP_WNDPROC */, (LONG_PTR)subclass_wndproc);
     {
         tt::ScopedLock lk(sub_lock);
         if (!orig || tt_builtin_thunk_target((const void *)orig) == (const void *)subclass_wndproc) {   /* the old value reads as its image thunk */
@@ -240,6 +297,7 @@ static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
 }
 static WINAPI BOOL tt_GetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id, DWORD_PTR *ref)
 {
+    if (ref) *ref = 0;
     tt::ScopedLock lk(sub_lock);
     if (!chains) return FALSE;
     for (;;) {
@@ -874,10 +932,13 @@ enum {
 
     TD_TDN_CREATED = 0,
     TD_TDN_BUTTON_CLICKED = 2,
+    TD_TDN_TIMER = 4,
     TD_TDN_DESTROYED = 5,
     TD_TDN_RADIO_BUTTON_CLICKED = 6,
     TD_TDN_DIALOG_CONSTRUCTED = 7,
     TD_TDN_VERIFICATION_CLICKED = 8,
+    TD_TDN_HELP = 9,
+    TD_TDF_CALLBACK_TIMER = 0x0800,
 
     TD_TDE_CONTENT = 0,
     TD_TDE_EXPANDED_INFO = 1,
@@ -908,6 +969,8 @@ struct td_state {
     int selected_radio_idx = -1;
     bool has_verify = false;
     bool allow_cancel = false;
+    bool has_timer = false;
+    uint64_t timer_start_ms = 0;
     bool ended = false;
     bool destroyed = false;
     int result_btn = 1;
@@ -1113,7 +1176,8 @@ static INT_PTR WINAPI td_dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             for (auto &b : st->btns) b.hwnd = pGdi(h, b.ctrl_id);
             for (auto &r : st->radios) r.hwnd = pGdi(h, r.ctrl_id);
         }
-        if (st->selected_radio_idx >= 0 && (size_t)st->selected_radio_idx < st->radios.size()) {
+        if (st->selected_radio_idx >= 0 && (size_t)st->selected_radio_idx < st->radios.size() &&
+            !(st->cfg.flags & TD_TDF_NO_DEFAULT_RADIO)) {
             if (HWND rh = st->radios[(size_t)st->selected_radio_idx].hwnd)
                 td_send(rh, 0x00F1 /* BM_SETCHECK */, 1, 0);
         }
@@ -1132,8 +1196,30 @@ static INT_PTR WINAPI td_dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (!st->ended) td_notify(st, h, TD_TDN_CREATED, 0, 0);
         if (!st->ended && st->selected_radio_idx >= 0 && (size_t)st->selected_radio_idx < st->radios.size())
             td_notify(st, h, TD_TDN_RADIO_BUTTON_CLICKED, (WPARAM)st->radios[(size_t)st->selected_radio_idx].td_id, 0);
+        if (!st->ended && (st->cfg.flags & TD_TDF_CALLBACK_TIMER)) {
+            typedef UINT_PTR (WINAPI *st_t)(HWND, UINT_PTR, UINT, void *);
+            static void *st_slot_; auto pSt = (st_t)tt_cached_builtin(&st_slot_, "user32", "SetTimer");
+            st->timer_start_ms = tt_monotonic_100ns() / 10000;
+            st->has_timer = true;
+            if (pSt) pSt(h, 1, 200, nullptr);
+        }
         if (!st->ended && def_hw && pSf) pSf(def_hw);
         return FALSE;
+    }
+    case 0x0113 /* WM_TIMER */: {
+        td_state *st = get_st(h);
+        if (st && st->has_timer && !st->ended && wp == 1) {
+            uint64_t now = tt_monotonic_100ns() / 10000;
+            DWORD elapsed = (DWORD)(now - st->timer_start_ms);
+            if (td_notify(st, h, TD_TDN_TIMER, (WPARAM)elapsed, 0) == 1 /* S_FALSE */)
+                st->timer_start_ms = tt_monotonic_100ns() / 10000;
+        }
+        return TRUE;
+    }
+    case 0x0053 /* WM_HELP */: {
+        td_state *st = get_st(h);
+        if (st && !st->ended) td_notify(st, h, TD_TDN_HELP, 0, 0);
+        return TRUE;
     }
     case 0x0111 /* WM_COMMAND */: {
         td_state *st = get_st(h);
@@ -1267,6 +1353,12 @@ static INT_PTR WINAPI td_dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
     case 0x0002 /* WM_DESTROY */: {
         td_state *st = get_st(h);
+        if (st && st->has_timer) {
+            typedef BOOL (WINAPI *kt_t)(HWND, UINT_PTR);
+            static void *kt_slot_; auto pKt = (kt_t)tt_cached_builtin(&kt_slot_, "user32", "KillTimer");
+            if (pKt) pKt(h, 1);
+            st->has_timer = false;
+        }
         if (st && !st->destroyed) {
             st->destroyed = true;
             td_notify(st, h, TD_TDN_DESTROYED, 0, 0);
@@ -1376,14 +1468,24 @@ static WINAPI LONG tt_TaskDialogIndirect(const TASKDIALOGCONFIG_ *c, int *button
     }
     st.result_btn = st.btns[(size_t)st.default_btn_idx].td_id;
 
-    if (!st.radios.empty() && !(st.cfg.flags & TD_TDF_NO_DEFAULT_RADIO)) {
-        st.selected_radio_idx = 0;
-        if (st.cfg.default_radio_button != 0) {
+    if (!st.radios.empty()) {
+        if (!(st.cfg.flags & TD_TDF_NO_DEFAULT_RADIO)) {
+            st.selected_radio_idx = 0;
+            if (st.cfg.default_radio_button != 0) {
+                for (size_t i = 0; i < st.radios.size(); i++) {
+                    if (st.radios[i].td_id == st.cfg.default_radio_button) { st.selected_radio_idx = (int)i; break; }
+                }
+            }
+            st.result_radio = st.radios[(size_t)st.selected_radio_idx].td_id;
+        } else if (st.cfg.default_radio_button != 0) {
             for (size_t i = 0; i < st.radios.size(); i++) {
-                if (st.radios[i].td_id == st.cfg.default_radio_button) { st.selected_radio_idx = (int)i; break; }
+                if (st.radios[i].td_id == st.cfg.default_radio_button) {
+                    st.selected_radio_idx = (int)i;
+                    st.result_radio = st.radios[i].td_id;
+                    break;
+                }
             }
         }
-        st.result_radio = st.radios[(size_t)st.selected_radio_idx].td_id;
     }
 
     st.allow_cancel = (st.cfg.flags & TD_TDF_ALLOW_CANCELLATION) != 0;
@@ -3140,7 +3242,13 @@ int mru_find_bin_unlocked(const std::vector<mru_cand> &cands, void *cmp_fn,
 int mru_add_string_impl(HANDLE hMRU, const void *str_ptr, bool unicode)
 {
     DWORD saved_err = tt_get_last_error();
-    if (!hMRU || !str_ptr) { tt_set_last_error(saved_err); return -1; }
+    if (!hMRU) { tt_set_last_error(saved_err); return -1; }
+    if (!str_ptr) {
+        tt::ScopedLock l(g_mru_lock);
+        bool valid = (g_mrus.find(hMRU) != g_mrus.end());
+        tt_set_last_error(saved_err);
+        return valid ? 0 : -1;
+    }
     std::u16string sw;
     std::string sa;
     if (unicode) {

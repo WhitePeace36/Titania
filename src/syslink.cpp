@@ -98,11 +98,11 @@ void parse(syslink *s)
 }
 
 /* lay the runs out in width w: word by word; with a DC, each link's rectangles are kept */
-int layout(syslink *s, HDC dc, int w, bool draw)
+int layout(syslink *s, HDC dc, int w, bool draw, int *max_x_out = nullptr)
 {
     gdi g(dc);
     HANDLE of = g.select(s->font ? s->font : default_font());
-    int lh = g.line_height(), x = 0, y = 0;
+    int lh = g.line_height(), x = 0, y = 0, max_x = 0;
     DWORD st = style_of(s->hwnd);
     bool prefix = !(st & LWS_NOPREFIX);
     for (link &l : s->links) l.rects.clear();
@@ -111,7 +111,11 @@ int layout(syslink *s, HDC dc, int w, bool draw)
     std::vector<word> line;
     auto emit = [&](bool last) {
         int shift = 0;
-        if ((st & LWS_RIGHT) && !line.empty()) shift = w - (line.back().x + line.back().w);
+        if (!line.empty()) {
+            int line_end = line.back().x + line.back().w;
+            if (line_end > max_x) max_x = line_end;
+            if (st & LWS_RIGHT) shift = w - line_end;
+        }
         for (word &wd : line) {
             RECT r = { wd.x + shift, y, wd.x + shift + wd.w, y + lh };
             if (wd.link >= 0) s->links[(size_t)wd.link].rects.push_back(r);
@@ -130,11 +134,14 @@ int layout(syslink *s, HDC dc, int w, bool draw)
         size_t i = 0;
         while (i < r.text.size()) {
             if (r.text[i] == u'\n' || (r.text[i] == u'\r' && i + 1 < r.text.size() && r.text[i + 1] == u'\n')) { emit(false); i += r.text[i] == u'\r' ? 2 : 1; continue; }
+            size_t ws_start = i;
             bool space = false;
             while (i < r.text.size() && (r.text[i] == u' ' || r.text[i] == u'\t')) { space = true; i++; }
             size_t j = i;
             while (j < r.text.size() && r.text[j] != u' ' && r.text[j] != u'\t' && r.text[j] != u'\n' && r.text[j] != u'\r') j++;
-            std::u16string wtext = (space && x > 0 ? u" " : u"") + r.text.substr(i, j - i);
+            std::u16string wtext;
+            if (i == j && space) wtext = r.text.substr(ws_start, i - ws_start);
+            else wtext = (space && x > 0 ? u" " : u"") + r.text.substr(i, j - i);
             if (wtext.empty()) { i = j; continue; }
             RECT m = { 0, 0, 0, 0 };
             g.text_rect(wtext, &m, 0x400 | 0x20 | (prefix ? 0 : 0x800));
@@ -150,6 +157,7 @@ int layout(syslink *s, HDC dc, int w, bool draw)
     }
     emit(true);
     g.select(of);
+    if (max_x_out) *max_x_out = max_x;
     return y + lh;
 }
 
@@ -301,14 +309,18 @@ LRESULT WINAPI syslink_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return TRUE;
     }
     case 0x0400 + 0x301: {   /* LM_GETIDEALHEIGHT / LM_GETIDEALSIZE: wParam the width, lParam a SIZE */
+        if (s->markup.empty()) {
+            if (lp) { ((SIZE *)lp)->cx = 0; ((SIZE *)lp)->cy = 0; }
+            return -1;
+        }
         window_dc d(h, false);
         RECT c; client_rect(h, &c);
         int w = wp ? (int)wp : c.right - c.left;
-        int height = d.dc ? layout(s, d.dc, w, false) : 0;
+        int max_x = 0;
+        int height = d.dc ? layout(s, d.dc, w, false, &max_x) : 0;
         if (lp) {
-            int maxr = 0;
-            for (link &l : s->links) for (RECT &r : l.rects) if (r.right > maxr) maxr = r.right;
-            ((SIZE *)lp)->cx = maxr ? std::min(w, maxr) : w; ((SIZE *)lp)->cy = height;
+            ((SIZE *)lp)->cx = w > 0 ? std::min(w, max_x) : max_x;
+            ((SIZE *)lp)->cy = height;
         }
         if (d.dc && wp) relayout(s);
         return height;

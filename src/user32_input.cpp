@@ -718,11 +718,13 @@ static WINAPI BOOL tt_GetCursorInfo(CURSORINFO *ci)
     if (ci->cbSize != sizeof *ci) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     ci->flags = show_cursor_count >= 0 ? 1 : 0; ci->hCursor = current_cursor; ci->ptScreenPos = cursor_pos_get(); return TRUE;
 }
-/* bitmaps from RT_BITMAP resources or .bmp files are real DDBs (CreateDIBitmap); icons and cursors are
- * stock handles for now */
-static HANDLE dib_to_bitmap(const BYTE *bi, size_t avail)
+/* bitmaps from RT_BITMAP resources or .bmp files are DDBs (CreateDIBitmap) or DIB sections
+ * (CreateDIBSection when LR_CREATEDIBSECTION is set) */
+static HANDLE dib_to_bitmap(const BYTE *bi, size_t avail, bool dib_section)
 {
     typedef HANDLE (WINAPI *cdib_t)(HDC, const void *, DWORD, const void *, const void *, UINT);
+    typedef HANDLE (WINAPI *cdibs_t)(HDC, const void *, UINT, void **, HANDLE, DWORD);
+    typedef int (WINAPI *sdib_t)(HDC, HANDLE, UINT, UINT, const void *, const void *, UINT);
     typedef HDC (WINAPI *getdc_t)(HWND);
     typedef int (WINAPI *reldc_t)(HWND, HDC);
     if (avail < 12) return NULL;
@@ -741,7 +743,29 @@ static HANDLE dib_to_bitmap(const BYTE *bi, size_t avail)
     uint64_t off = std::max<uint64_t>(hsz, mask_end) + (uint64_t)colors * 4;
     if (off > avail) return NULL;
     HDC dc = ((getdc_t)tt_builtin_lookup("user32", "GetDC"))(NULL);
-    HANDLE b = ((cdib_t)tt_builtin_lookup("gdi32", "CreateDIBitmap"))(dc, bi, 4 /* CBM_INIT */, bi + (size_t)off, bi, 0 /* DIB_RGB_COLORS */);
+    HANDLE b = NULL;
+    if (dib_section) {
+        void *bits = NULL;
+        b = ((cdibs_t)tt_builtin_lookup("gdi32", "CreateDIBSection"))(dc, bi, 0 /* DIB_RGB_COLORS */, &bits, NULL, 0);
+        if (b && bits) {
+            LONG w = 0, h = 0;
+            memcpy(&w, bi + 4, 4);
+            memcpy(&h, bi + 8, 4);
+            uint64_t abs_h = h < 0 ? -(int64_t)h : (int64_t)h;
+            if (comp == 0 /* BI_RGB */ || comp == 3 /* BI_BITFIELDS */ || comp == 6 /* BI_ALPHABITFIELDS */) {
+                uint64_t stride = (((uint64_t)(w > 0 ? w : 0) * bpp + 31u) / 32u) * 4u;
+                uint64_t img_bytes = 0;
+                if (tt::checked_mul(stride, abs_h, &img_bytes)) {
+                    size_t copy_n = (size_t)std::min<uint64_t>(img_bytes, (uint64_t)(avail - (size_t)off));
+                    if (copy_n) memcpy(bits, bi + (size_t)off, copy_n);
+                }
+            } else if (abs_h > 0 && abs_h <= 0x7FFFFFFFu) {
+                ((sdib_t)tt_builtin_lookup("gdi32", "SetDIBits"))(dc, b, 0, (UINT)abs_h, bi + (size_t)off, bi, 0 /* DIB_RGB_COLORS */);
+            }
+        }
+    } else {
+        b = ((cdib_t)tt_builtin_lookup("gdi32", "CreateDIBitmap"))(dc, bi, 4 /* CBM_INIT */, bi + (size_t)off, bi, 0 /* DIB_RGB_COLORS */);
+    }
     ((reldc_t)tt_builtin_lookup("user32", "ReleaseDC"))(NULL, dc);
     return b;
 }
@@ -773,6 +797,7 @@ static HANDLE oem_checkboxes(void)
 }
 static HANDLE load_bitmap(HINSTANCE inst, LPCWSTR name, UINT flags)
 {
+    bool dib_section = (flags & 0x2000 /* LR_CREATEDIBSECTION */) != 0;
     if (flags & 0x10 /* LR_LOADFROMFILE */) {
         tt::U8 u(name);
         char *p = tt_win_to_unix(u.c_str());
@@ -782,7 +807,7 @@ static HANDLE load_bitmap(HINSTANCE inst, LPCWSTR name, UINT flags)
         fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
         BYTE *buf = n > 14 ? (BYTE *)malloc((size_t)n) : NULL;
         HANDLE b = NULL;
-        if (buf && fread(buf, 1, (size_t)n, f) == (size_t)n && buf[0] == 'B' && buf[1] == 'M') b = dib_to_bitmap(buf + 14, (size_t)n - 14);
+        if (buf && fread(buf, 1, (size_t)n, f) == (size_t)n && buf[0] == 'B' && buf[1] == 'M') b = dib_to_bitmap(buf + 14, (size_t)n - 14, dib_section);
         free(buf); fclose(f);
         return b;
     }
@@ -794,7 +819,7 @@ static HANDLE load_bitmap(HINSTANCE inst, LPCWSTR name, UINT flags)
     if (!r) { tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return NULL; }
     const BYTE *data = (const BYTE *)((load_t)tt_builtin_lookup("kernel32", "LoadResource"))((HMODULE)inst, r);
     DWORD size = ((size_t_)tt_builtin_lookup("kernel32", "SizeofResource"))((HMODULE)inst, r);
-    return data ? dib_to_bitmap(data, size) : NULL;
+    return data ? dib_to_bitmap(data, size, dib_section) : NULL;
 }
 HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int cy, UINT flags);   /* cursoricon.cpp */
 static WINAPI HANDLE tt_LoadImageW(HINSTANCE i, LPCWSTR n, UINT t, int cx, int cy, UINT f)

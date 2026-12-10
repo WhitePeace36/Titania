@@ -129,7 +129,7 @@ void tt_dcomp_window_changed(void);   /* dcomp.cpp: animations in a hidden, mini
 #define SWP_NOREDRAW 0x8
 
 #define QMAX 4096
-typedef struct tt_timer { HWND hwnd; UINT_PTR id; UINT ms; uint64_t due; void *proc; struct tt_timer *next; } tt_timer;
+typedef struct tt_timer { HWND hwnd; UINT_PTR id; UINT ms; uint64_t due; void *proc; struct tt_timer *next; bool sys; } tt_timer;
 /* a message sent to another thread's window. kind: SENT_WAIT (SendMessage: the sender waits for done),
  * SENT_NOTIFY (SendNotifyMessage: nobody waits), SENT_CALLBACK (SendMessageCallback: the result goes
  * back to the sender as a SENT_REPLY, whose callback runs when the sender next retrieves messages),
@@ -187,6 +187,7 @@ struct tt_msgq {
     alignas(8) uint64_t last_pump_100ns;  /* last queue pump / retrieval timestamp (tt_qpc_fast_100ns, 100 ns ticks) */
     bool quit; int quit_code;
     tt_timer *timers;
+    int timer_count;
     tt_sent *sent, *sent_tail;  /* in the order sent (the tail: appending does not walk the list) */
     int wev_n;                 /* SENT_WINEVENTs among them (capped: wev_queue) */
     tt_sent *wev_loc;          /* the last LOCATIONCHANGE queued, while it waits (coalescing) */

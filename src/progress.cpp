@@ -99,22 +99,10 @@ void changed(HWND h, progress *p, int old)
 {
     if (old == p->pos) return;
     RECT c; client_rect(h, &c);
-    RECT r = c;
-    r.left++; r.top++; r.right--; r.bottom--;
-    bool vertical = style_of(h) & PBS_VERTICAL;
-    int len = vertical ? r.bottom - r.top : r.right - r.left;
-    if (len <= 0 || p->hi == p->lo) { invalidate(h); update_window(h); return; }
-    int a = muldiv(old - p->lo, len, p->hi - p->lo), b = muldiv(p->pos - p->lo, len, p->hi - p->lo);
-    if (a > b) std::swap(a, b);
-    int unit = (style_of(h) & PBS_SMOOTH) ? 1 : block_size(r, vertical) + GAP;   /* whole blocks */
-    a -= unit; b += unit;
-    if (a < 0) a = 0;
-    if (b > len) b = len;
-    RECT band = r;
-    if (vertical) { band.bottom = r.bottom - a; band.top = r.bottom - b; }
-    else { band.left = r.left + a; band.right = r.left + b; }
-    invalidate_rect(h, band, false);
+    invalidate_rect(h, c, p->pos < old);
     update_window(h);
+    UI("user32", NotifyWinEvent, void (WINAPI *)(DWORD, HWND, LONG, LONG));
+    if (NotifyWinEvent_) NotifyWinEvent_(0x800E /* EVENT_OBJECT_VALUECHANGE */, h, -4 /* OBJID_CLIENT */, 0);
 }
 
 LRESULT set_range(HWND h, progress *p, int lo, int hi)
@@ -184,7 +172,11 @@ LRESULT WINAPI progress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 16: {   /* PBM_SETSTATE: the previous state, 0 for an unknown one */
         if (wp != PBST_NORMAL && wp != PBST_ERROR && wp != PBST_PAUSED) return 0;
         UINT o = p->state; p->state = (UINT)wp;
-        if (o != p->state) invalidate(h);
+        if (o != p->state) {
+            invalidate(h);
+            UI("user32", NotifyWinEvent, void (WINAPI *)(DWORD, HWND, LONG, LONG));
+            if (NotifyWinEvent_) NotifyWinEvent_(0x800A /* EVENT_OBJECT_STATECHANGE */, h, -4 /* OBJID_CLIENT */, 0);
+        }
         return o;
     }
     case 0x0400 + 17: return p->state;   /* PBM_GETSTATE */

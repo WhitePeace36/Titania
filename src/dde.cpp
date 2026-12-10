@@ -178,6 +178,7 @@ struct DdeString {
     HANDLE handle = nullptr;
     std::u16string text;
     std::u16string lower;
+    WORD local_atom = 0;
     uint32_t internal_refs = 0;
     std::unordered_map<DWORD, uint32_t> inst_refs;
 
@@ -223,6 +224,8 @@ struct DdeConv {
     HANDLE conv_list = nullptr;
     CONVCONTEXT_ ctx = {};
     std::vector<AdviseLink> advises;
+    HWND raw_client = nullptr;
+    HWND raw_server = nullptr;
 };
 
 struct DdeConvList {
@@ -317,6 +320,10 @@ static void hsz_release_internal_ref_locked(HANDLE h)
     if (!s) return;
     if (s->internal_refs > 0) s->internal_refs--;
     if (s->total_refs() == 0) {
+        if (s->local_atom) {
+            typedef WORD (WINAPI *da_t)(WORD);
+            if (auto da = (da_t)tt_builtin_lookup("kernel32", "DeleteAtom")) da(s->local_atom);
+        }
         strings_by_lower.erase(s->lower);
         strings_by_handle.erase((uintptr_t)h);
     }
@@ -347,6 +354,11 @@ static HANDLE hsz_intern_locked(DWORD inst_id, const std::u16string &text)
     entry->handle = (HANDLE)hval;
     entry->text = text;
     entry->lower = low;
+    {
+        typedef WORD (WINAPI *aa_t)(const WCHAR *);
+        if (auto aa = (aa_t)tt_builtin_lookup("kernel32", "AddAtomW"))
+            entry->local_atom = aa(reinterpret_cast<const WCHAR *>(text.c_str()));
+    }
     entry->inst_refs[inst_id] = 1;
     HANDLE res = entry->handle;
     strings_by_lower[low] = hval;
@@ -702,14 +714,303 @@ static BOOL disconnect_conv_impl(HANDLE hConv)
         }
     }
 
+    HWND raw_cli = c->raw_client;
+    HWND raw_srv = c->raw_server;
     conv_release_refs_locked(c);
     convs.erase((uintptr_t)hConv);
     pthread_mutex_unlock(&dde_lock);
 
+    if (raw_srv && raw_cli) {
+        typedef BOOL (WINAPI *pm_t)(HWND, UINT, WPARAM, LPARAM);
+        typedef BOOL (WINAPI *dw_t)(HWND);
+        if (auto pm = (pm_t)tt_builtin_lookup("user32", "PostMessageW"))
+            pm(raw_srv, 0x03E1 /* WM_DDE_TERMINATE */, (WPARAM)raw_cli, 0);
+        if (auto dw = (dw_t)tt_builtin_lookup("user32", "DestroyWindow")) dw(raw_cli);
+    }
     if (disc_cb) {
         disc_cb(XTYP_DISCONNECT_, 0, disc_conv, nullptr, nullptr, nullptr, 0, disc_d2);
     }
     return TRUE;
+}
+
+/* ------------------------------------------------------------------ Raw WM_DDE_* client bridge */
+
+struct RawDdeState {
+    bool initiating = false;
+    HWND ack_server = nullptr;
+    bool got_reply = false;
+    UINT reply_msg = 0;
+    WPARAM reply_wp = 0;
+    LPARAM reply_lp = 0;
+};
+
+static LRESULT WINAPI raw_dde_cli_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    typedef LONG_PTR (WINAPI *gwl_t)(HWND, int);
+    typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
+    auto gwl = (gwl_t)tt_builtin_lookup("user32", "GetWindowLongPtrW");
+    auto dwp = (dwp_t)tt_builtin_lookup("user32", "DefWindowProcW");
+    RawDdeState *st = gwl ? (RawDdeState *)gwl(h, -21 /* GWLP_USERDATA */) : nullptr;
+    if (st && m == 0x03E4 /* WM_DDE_ACK */ && st->initiating) {
+        if (!st->ack_server) st->ack_server = (HWND)wp;
+        return 0;
+    }
+    if (st && (m == 0x03E4 /* WM_DDE_ACK */ || m == 0x03E5 /* WM_DDE_DATA */ || m == 0x03E1 /* WM_DDE_TERMINATE */)) {
+        st->got_reply = true;
+        st->reply_msg = m;
+        st->reply_wp = wp;
+        st->reply_lp = lp;
+        return 0;
+    }
+    return dwp ? dwp(h, m, wp, lp) : 0;
+}
+
+static pthread_once_t raw_dde_cls_once = PTHREAD_ONCE_INIT;
+static void register_raw_dde_cls(void)
+{
+    struct WNDCLASSW_ { UINT style; LRESULT (WINAPI *proc)(HWND, UINT, WPARAM, LPARAM); int ce, we; HINSTANCE inst; HANDLE ic, cur, br; const WCHAR *menu, *name; };
+    typedef WORD (WINAPI *rc_t)(const WNDCLASSW_ *);
+    auto rc = (rc_t)tt_builtin_lookup("user32", "RegisterClassW");
+    if (!rc) return;
+    WNDCLASSW_ wc = {};
+    wc.proc = raw_dde_cli_proc;
+    wc.name = (const WCHAR *)u"TitaniaDdeClient";
+    rc(&wc);
+}
+
+static HANDLE establish_raw_conv(DWORD client_inst_id, HANDLE hszService, HANDLE hszTopic, const CONVCONTEXT_ &cc)
+{
+    std::u16string svc, top;
+    pthread_mutex_lock(&dde_lock);
+    if (DdeString *s = find_hsz_locked(hszService)) svc = s->text;
+    if (DdeString *t = find_hsz_locked(hszTopic)) top = t->text;
+    pthread_mutex_unlock(&dde_lock);
+
+    typedef WORD (WINAPI *gaa_t)(const WCHAR *);
+    typedef WORD (WINAPI *gda_t)(WORD);
+    typedef HWND (WINAPI *cw_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HINSTANCE, void *);
+    typedef LONG_PTR (WINAPI *swl_t)(HWND, int, LONG_PTR);
+    typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
+    typedef BOOL (WINAPI *dw_t)(HWND);
+    auto gaa = (gaa_t)tt_builtin_lookup("kernel32", "GlobalAddAtomW");
+    auto gda = (gda_t)tt_builtin_lookup("kernel32", "GlobalDeleteAtom");
+    auto cw = (cw_t)tt_builtin_lookup("user32", "CreateWindowExW");
+    auto swl = (swl_t)tt_builtin_lookup("user32", "SetWindowLongPtrW");
+    auto sm = (sm_t)tt_builtin_lookup("user32", "SendMessageW");
+    auto dw = (dw_t)tt_builtin_lookup("user32", "DestroyWindow");
+    if (!gaa || !gda || !cw || !swl || !sm || !dw) return nullptr;
+
+    pthread_once(&raw_dde_cls_once, register_raw_dde_cls);
+    HWND cli = cw(0, (const WCHAR *)u"TitaniaDdeClient", (const WCHAR *)u"", 0, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
+    if (!cli) return nullptr;
+
+    WORD aSvc = svc.empty() ? 0 : gaa(reinterpret_cast<const WCHAR *>(svc.c_str()));
+    WORD aTop = top.empty() ? 0 : gaa(reinterpret_cast<const WCHAR *>(top.c_str()));
+
+    RawDdeState st = {};
+    st.initiating = true;
+    swl(cli, -21 /* GWLP_USERDATA */, (LONG_PTR)&st);
+    LPARAM lp = (LPARAM)(int32_t)(((DWORD)aTop << 16) | (WORD)aSvc);
+    sm((HWND)(LONG_PTR)0xFFFF /* HWND_BROADCAST */, 0x03E0 /* WM_DDE_INITIATE */, (WPARAM)cli, lp);
+    swl(cli, -21 /* GWLP_USERDATA */, 0);
+
+    if (aSvc) gda(aSvc);
+    if (aTop) gda(aTop);
+
+    if (!st.ack_server) {
+        dw(cli);
+        return nullptr;
+    }
+
+    pthread_mutex_lock(&dde_lock);
+    DdeInstance *in = find_inst_locked(client_inst_id);
+    HANDLE hCli = in ? alloc_conv_handle_locked() : nullptr;
+    if (!hCli) {
+        pthread_mutex_unlock(&dde_lock);
+        dw(cli);
+        return nullptr;
+    }
+    auto c = std::make_unique<DdeConv>();
+    c->handle = hCli;
+    c->inst_id = client_inst_id;
+    c->is_client = true;
+    c->hsz_svc_partner = hszService;
+    c->hsz_service_req = hszService;
+    c->hsz_topic = hszTopic;
+    c->status = ST_CONNECTED_ | ST_CLIENT_;
+    c->convst = XST_CONNECTED_;
+    c->ctx = cc;
+    c->raw_client = cli;
+    c->raw_server = st.ack_server;
+    hsz_add_internal_ref_locked(hszService);
+    hsz_add_internal_ref_locked(hszService);
+    hsz_add_internal_ref_locked(hszTopic);
+    convs[(uintptr_t)hCli] = std::move(c);
+    pthread_mutex_unlock(&dde_lock);
+    return hCli;
+}
+
+static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_hwnd,
+                                     UINT base_type, HANDLE hszItem, UINT wFmt,
+                                     const uint8_t *in_bytes, size_t in_len,
+                                     DWORD dwTimeout, DWORD *pdwResult)
+{
+    std::u16string item_str;
+    if (hszItem) {
+        pthread_mutex_lock(&dde_lock);
+        if (DdeString *s = find_hsz_locked(hszItem)) item_str = s->text;
+        pthread_mutex_unlock(&dde_lock);
+    }
+
+    typedef WORD (WINAPI *gaa_t)(const WCHAR *);
+    typedef WORD (WINAPI *gda_t)(WORD);
+    typedef void *(WINAPI *ga_t)(UINT, SIZE_T);
+    typedef void *(WINAPI *gl_t)(void *);
+    typedef BOOL (WINAPI *gu_t)(void *);
+    typedef void *(WINAPI *gf_t)(void *);
+    typedef SIZE_T (WINAPI *gsz_t)(void *);
+    typedef LPARAM (WINAPI *pack_t)(UINT, UINT_PTR, UINT_PTR);
+    typedef BOOL (WINAPI *unpack_t)(UINT, LPARAM, UINT_PTR *, UINT_PTR *);
+    typedef BOOL (WINAPI *free_lp_t)(UINT, LPARAM);
+    typedef BOOL (WINAPI *pm_t)(HWND, UINT, WPARAM, LPARAM);
+    typedef LONG_PTR (WINAPI *swl_t)(HWND, int, LONG_PTR);
+    typedef BOOL (WINAPI *peek_t)(MSG *, HWND, UINT, UINT, UINT);
+    typedef LRESULT (WINAPI *disp_t)(const MSG *);
+    typedef DWORD (WINAPI *mwmo_t)(DWORD, const HANDLE *, BOOL, DWORD, DWORD);
+    auto gaa = (gaa_t)tt_builtin_lookup("kernel32", "GlobalAddAtomW");
+    auto gda = (gda_t)tt_builtin_lookup("kernel32", "GlobalDeleteAtom");
+    auto ga = (ga_t)tt_builtin_lookup("kernel32", "GlobalAlloc");
+    auto gl = (gl_t)tt_builtin_lookup("kernel32", "GlobalLock");
+    auto gu = (gu_t)tt_builtin_lookup("kernel32", "GlobalUnlock");
+    auto gf = (gf_t)tt_builtin_lookup("kernel32", "GlobalFree");
+    auto gsz = (gsz_t)tt_builtin_lookup("kernel32", "GlobalSize");
+    auto pack = (pack_t)tt_builtin_lookup("user32", "PackDDElParam");
+    auto unpack = (unpack_t)tt_builtin_lookup("user32", "UnpackDDElParam");
+    auto free_lp = (free_lp_t)tt_builtin_lookup("user32", "FreeDDElParam");
+    auto pm = (pm_t)tt_builtin_lookup("user32", "PostMessageW");
+    auto swl = (swl_t)tt_builtin_lookup("user32", "SetWindowLongPtrW");
+    auto peek = (peek_t)tt_builtin_lookup("user32", "PeekMessageW");
+    auto disp = (disp_t)tt_builtin_lookup("user32", "DispatchMessageW");
+    auto mwmo = (mwmo_t)tt_builtin_lookup("user32", "MsgWaitForMultipleObjects");
+    if (!gaa || !gda || !ga || !gl || !gu || !gf || !gsz || !pack || !unpack || !free_lp || !pm || !swl || !peek || !disp || !mwmo) {
+        pthread_mutex_lock(&dde_lock); set_inst_err_locked(cli_inst_id, DMLERR_SYS_ERROR_); pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+
+    RawDdeState st = {};
+    swl(cli_hwnd, -21 /* GWLP_USERDATA */, (LONG_PTR)&st);
+    WORD aItem = 0;
+    BOOL posted = FALSE;
+    if (base_type == XTYP_REQUEST_) {
+        aItem = gaa(reinterpret_cast<const WCHAR *>(item_str.c_str()));
+        LPARAM lp = (LPARAM)(int32_t)(((DWORD)aItem << 16) | (WORD)wFmt);
+        posted = pm(srv_hwnd, 0x03E6 /* WM_DDE_REQUEST */, (WPARAM)cli_hwnd, lp);
+    } else if (base_type == XTYP_POKE_) {
+        aItem = gaa(reinterpret_cast<const WCHAR *>(item_str.c_str()));
+        void *hg = ga(0x0002 /* GMEM_MOVEABLE */, 4 + in_len);
+        if (hg) {
+            BYTE *p = (BYTE *)gl(hg);
+            if (p) {
+                WORD flags = 0x2000; /* fRelease = TRUE */
+                SHORT fmt = (SHORT)wFmt;
+                memcpy(p, &flags, 2);
+                memcpy(p + 2, &fmt, 2);
+                if (in_len) memcpy(p + 4, in_bytes, in_len);
+                gu(hg);
+                LPARAM lp = pack(0x03E7 /* WM_DDE_POKE */, (UINT_PTR)hg, aItem);
+                posted = pm(srv_hwnd, 0x03E7 /* WM_DDE_POKE */, (WPARAM)cli_hwnd, lp);
+                if (!posted) { free_lp(0x03E7, lp); gf(hg); }
+            } else gf(hg);
+        }
+    } else if (base_type == XTYP_EXECUTE_) {
+        void *hg = ga(0x0002 /* GMEM_MOVEABLE */, in_len ? in_len : 1);
+        if (hg) {
+            BYTE *p = (BYTE *)gl(hg);
+            if (p) {
+                if (in_len) memcpy(p, in_bytes, in_len);
+                else p[0] = 0;
+                gu(hg);
+                posted = pm(srv_hwnd, 0x03E8 /* WM_DDE_EXECUTE */, (WPARAM)cli_hwnd, (LPARAM)hg);
+                if (!posted) gf(hg);
+            } else gf(hg);
+        }
+    }
+    if (!posted) {
+        swl(cli_hwnd, -21 /* GWLP_USERDATA */, 0);
+        if (aItem) gda(aItem);
+        pthread_mutex_lock(&dde_lock); set_inst_err_locked(cli_inst_id, 0x400Cu /* DMLERR_POSTMSG_FAILED */); pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+
+    uint64_t t0 = tt_monotonic_100ns() / 10000;
+    uint64_t limit = (dwTimeout == 0xFFFFFFFFu) ? 5000 : dwTimeout;
+    while (!st.got_reply) {
+        MSG msg;
+        while (peek(&msg, cli_hwnd, 0, 0, 1 /* PM_REMOVE */)) {
+            disp(&msg);
+            if (st.got_reply) break;
+        }
+        if (st.got_reply) break;
+        uint64_t elapsed = (tt_monotonic_100ns() / 10000) - t0;
+        if (elapsed >= limit) break;
+        DWORD rem = (DWORD)(limit - elapsed);
+        mwmo(0, nullptr, FALSE, rem > 50 ? 50 : rem, 0x04FF /* QS_ALLINPUT */);
+    }
+    swl(cli_hwnd, -21 /* GWLP_USERDATA */, 0);
+    if (aItem) gda(aItem);
+
+    if (!st.got_reply) {
+        pthread_mutex_lock(&dde_lock);
+        DWORD err = base_type == XTYP_POKE_ ? DMLERR_POKEACKTIMEOUT_ : base_type == XTYP_EXECUTE_ ? DMLERR_EXECACKTIMEOUT_ : DMLERR_DATAACKTIMEOUT_;
+        set_inst_err_locked(cli_inst_id, err);
+        pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    if (st.reply_msg == 0x03E5 /* WM_DDE_DATA */ && base_type == XTYP_REQUEST_) {
+        UINT_PTR lo = 0, hi = 0;
+        unpack(0x03E5, st.reply_lp, &lo, &hi);
+        free_lp(0x03E5, st.reply_lp);
+        HANDLE res_h = nullptr;
+        if (lo) {
+            SIZE_T sz = gsz((void *)lo);
+            BYTE *p = (BYTE *)gl((void *)lo);
+            if (p && sz >= 4) {
+                WORD flags = 0; SHORT fmt = 0;
+                memcpy(&flags, p, 2);
+                memcpy(&fmt, p + 2, 2);
+                pthread_mutex_lock(&dde_lock);
+                res_h = data_alloc_locked(cli_inst_id, p + 4, (size_t)(sz - 4), 0, (UINT)(USHORT)fmt, false);
+                pthread_mutex_unlock(&dde_lock);
+                gu((void *)lo);
+                if (flags & 0x8000 /* fAckReq */) {
+                    LPARAM ack_lp = pack(0x03E4 /* WM_DDE_ACK */, 0x8000 /* DDE_FACK */, hi);
+                    pm(srv_hwnd, 0x03E4 /* WM_DDE_ACK */, (WPARAM)cli_hwnd, ack_lp);
+                }
+                if (flags & 0x2000 /* fRelease */) gf((void *)lo);
+            } else if (p) gu((void *)lo);
+        }
+        if (pdwResult) *pdwResult = 0 /* DDE_FNOTPROCESSED */;
+        if (!res_h) {
+            pthread_mutex_lock(&dde_lock); set_inst_err_locked(cli_inst_id, DMLERR_MEMORY_ERROR_); pthread_mutex_unlock(&dde_lock);
+        }
+        return res_h;
+    }
+    if (st.reply_msg == 0x03E4 /* WM_DDE_ACK */) {
+        UINT_PTR lo = 0, hi = 0;
+        unpack(0x03E4, st.reply_lp, &lo, &hi);
+        free_lp(0x03E4, st.reply_lp);
+        DWORD status = (DWORD)(WORD)lo;
+        if (pdwResult) *pdwResult = status;
+        if (base_type == XTYP_REQUEST_) {
+            pthread_mutex_lock(&dde_lock); set_inst_err_locked(cli_inst_id, DMLERR_NOTPROCESSED_); pthread_mutex_unlock(&dde_lock);
+            return nullptr;
+        }
+        if (status & 0x8000 /* DDE_FACK */) return (HANDLE)(ULONG_PTR)1;
+        pthread_mutex_lock(&dde_lock); set_inst_err_locked(cli_inst_id, DMLERR_NOTPROCESSED_); pthread_mutex_unlock(&dde_lock);
+        return nullptr;
+    }
+    pthread_mutex_lock(&dde_lock); set_inst_err_locked(cli_inst_id, DMLERR_SERVER_DIED_); pthread_mutex_unlock(&dde_lock);
+    return nullptr;
 }
 
 } /* namespace */
@@ -923,9 +1224,11 @@ static WINAPI BOOL tt_DdeEnableCallback(DWORD idInst, HANDLE hConv, UINT wCmd)
 
 /* ------------------------------------------------------------------ String handles (HSZ) */
 
+static WINAPI HANDLE tt_DdeCreateStringHandleA(DWORD idInst, LPCSTR psz, int iCodePage);
 static WINAPI HANDLE tt_DdeCreateStringHandleW(DWORD idInst, LPCWSTR psz, int iCodePage)
 {
-    if (iCodePage != 0 && iCodePage != (int)CP_WINUNICODE_ && iCodePage != (int)CP_WINANSI_) {
+    if (iCodePage == (int)CP_WINANSI_) return tt_DdeCreateStringHandleA(idInst, reinterpret_cast<LPCSTR>(psz), iCodePage);
+    if (iCodePage != 0 && iCodePage != (int)CP_WINUNICODE_) {
         pthread_mutex_lock(&dde_lock);
         set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
@@ -958,7 +1261,8 @@ static WINAPI HANDLE tt_DdeCreateStringHandleW(DWORD idInst, LPCWSTR psz, int iC
 
 static WINAPI HANDLE tt_DdeCreateStringHandleA(DWORD idInst, LPCSTR psz, int iCodePage)
 {
-    if (iCodePage != 0 && iCodePage != (int)CP_WINANSI_ && iCodePage != (int)CP_WINUNICODE_) {
+    if (iCodePage == (int)CP_WINUNICODE_) return tt_DdeCreateStringHandleW(idInst, reinterpret_cast<LPCWSTR>(psz), iCodePage);
+    if (iCodePage != 0 && iCodePage != (int)CP_WINANSI_) {
         pthread_mutex_lock(&dde_lock);
         set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
@@ -1028,6 +1332,10 @@ static WINAPI BOOL tt_DdeFreeStringHandle(DWORD idInst, HANDLE hsz)
         else s->inst_refs.erase(rit);
     }
     if (s->total_refs() == 0) {
+        if (s->local_atom) {
+            typedef WORD (WINAPI *da_t)(WORD);
+            if (auto da = (da_t)tt_builtin_lookup("kernel32", "DeleteAtom")) da(s->local_atom);
+        }
         strings_by_lower.erase(s->lower);
         strings_by_handle.erase((uintptr_t)hsz);
     }
@@ -1035,9 +1343,11 @@ static WINAPI BOOL tt_DdeFreeStringHandle(DWORD idInst, HANDLE hsz)
     return TRUE;
 }
 
+static WINAPI DWORD tt_DdeQueryStringA(DWORD idInst, HANDLE hsz, LPSTR psz, DWORD cchMax, int iCodePage);
 static WINAPI DWORD tt_DdeQueryStringW(DWORD idInst, HANDLE hsz, LPWSTR psz, DWORD cchMax, int iCodePage)
 {
-    if (iCodePage != 0 && iCodePage != (int)CP_WINUNICODE_ && iCodePage != (int)CP_WINANSI_) {
+    if (iCodePage == (int)CP_WINANSI_) return tt_DdeQueryStringA(idInst, hsz, reinterpret_cast<LPSTR>(psz), cchMax, iCodePage);
+    if (iCodePage != 0 && iCodePage != (int)CP_WINUNICODE_) {
         pthread_mutex_lock(&dde_lock);
         set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
@@ -1083,7 +1393,8 @@ static WINAPI DWORD tt_DdeQueryStringW(DWORD idInst, HANDLE hsz, LPWSTR psz, DWO
 
 static WINAPI DWORD tt_DdeQueryStringA(DWORD idInst, HANDLE hsz, LPSTR psz, DWORD cchMax, int iCodePage)
 {
-    if (iCodePage != 0 && iCodePage != (int)CP_WINANSI_ && iCodePage != (int)CP_WINUNICODE_) {
+    if (iCodePage == (int)CP_WINUNICODE_) return tt_DdeQueryStringW(idInst, hsz, reinterpret_cast<LPWSTR>(psz), cchMax, iCodePage);
+    if (iCodePage != 0 && iCodePage != (int)CP_WINANSI_) {
         pthread_mutex_lock(&dde_lock);
         set_inst_err_locked(idInst, DMLERR_INVALIDPARAMETER_);
         pthread_mutex_unlock(&dde_lock);
@@ -1426,6 +1737,7 @@ static WINAPI HANDLE tt_DdeConnect(DWORD idInst, HANDLE hszService, HANDLE hszTo
         hConv = establish_single_conv(idInst, srv_id, hszService, hszTopic, cc, nullptr, false);
         if (hConv) break;
     }
+    if (!hConv) hConv = establish_raw_conv(idInst, hszService, hszTopic, cc);
 
     pthread_mutex_lock(&dde_lock);
     hsz_release_internal_ref_locked(hszService);
@@ -1712,6 +2024,33 @@ static WINAPI HANDLE tt_DdeClientTransaction(BYTE *pData, DWORD cbData, HANDLE h
         cli->last_error = DMLERR_SERVER_DIED_;
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
+    }
+
+    if (c->raw_server && c->raw_client) {
+        HWND raw_cli = c->raw_client, raw_srv = c->raw_server;
+        if (base_type == XTYP_REQUEST_ && !hszItem) {
+            cli->last_error = DMLERR_INVALIDPARAMETER_;
+            pthread_mutex_unlock(&dde_lock);
+            return nullptr;
+        }
+        std::vector<uint8_t> raw_payload;
+        if (base_type == XTYP_POKE_ || base_type == XTYP_EXECUTE_) {
+            if (cbData == 0xFFFFFFFFu) {
+                DdeData *pd = find_data_locked((HANDLE)pData);
+                if (!pd) {
+                    cli->last_error = DMLERR_INVALIDPARAMETER_;
+                    pthread_mutex_unlock(&dde_lock);
+                    return nullptr;
+                }
+                raw_payload = pd->bytes;
+            } else {
+                raw_payload = std::move(raw_in_copy);
+            }
+        }
+        pthread_mutex_unlock(&dde_lock);
+        return raw_client_transaction(cli_inst_id, raw_cli, raw_srv, base_type, hszItem, wFmt,
+                                      raw_payload.empty() ? nullptr : raw_payload.data(), raw_payload.size(),
+                                      dwTimeout, pdwResult);
     }
 
     DdeConv *sc = find_conv_locked(c->partner);

@@ -505,6 +505,28 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
         if (d->dead || !is_window(h)) return nullptr;
     }
 
+    /* For modal dialogs, resolve the owner by walking up while WS_CHILD (stopping at the first
+     * non-WS_CHILD ancestor, matching Windows) and disable it BEFORE WM_INITDIALOG. */
+    if (modal && owner) {
+        FN("user32", HWND (WINAPI *)(HWND, UINT), GetAncestor);
+        HWND modal_owner = owner;
+        for (int depth = 0; modal_owner && depth < 64 && (style_of(modal_owner) & WS_CHILD_); depth++) {
+            HWND up = GetAncestor_(modal_owner, 1 /* GA_PARENT */);
+            if (!up || up == modal_owner || !is_window(up)) break;
+            modal_owner = up;
+        }
+        if (modal_owner && enabled(modal_owner) && modal_owner != h) {
+            enable_window(modal_owner, false);
+            if (d->dead || !is_window(h)) {
+                if (is_window(modal_owner)) enable_window(modal_owner, true);
+                if (init_ended && d->ended) { *init_ended = true; if (init_result) *init_result = d->result; }
+                return nullptr;
+            }
+            d->owner_disabled = true;
+            d->owner = modal_owner;
+        }
+    }
+
     /* the controls */
     for (const item_tpl &it : items) {
         LPCWSTR icls = it.cls ? it.cls : (LPCWSTR)class_from_ordinal(it.cls_ord);
@@ -537,11 +559,21 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
         if (f && is_child(h, f)) d->focus = f;
     }
     if (d->dead || !is_window(h)) {
+        if (d->owner_disabled) {
+            HWND re = d->owner;
+            d->owner_disabled = false;
+            if (re && is_window(re)) enable_window(re, true);
+        }
         if (init_ended && d->ended) { *init_ended = true; if (init_result) *init_result = d->result; }
         return nullptr;
     }
     if (show && !d->ended) show_window(h, 5 /* SW_SHOW */);
     if (d->dead || !is_window(h)) {
+        if (d->owner_disabled) {
+            HWND re = d->owner;
+            d->owner_disabled = false;
+            if (re && is_window(re)) enable_window(re, true);
+        }
         if (init_ended && d->ended) { *init_ended = true; if (init_result) *init_result = d->result; }
         return nullptr;
     }
@@ -553,12 +585,15 @@ INT_PTR modal_loop(HWND h, HWND owner)
     dlg_ref dr = info(h);
     dialog *d = dr.get();
     if (!d) return -1;
-    HWND top = nullptr;
-    if (owner) { FN("user32", HWND (WINAPI *)(HWND, UINT), GetAncestor); top = GetAncestor_(owner, 2 /* GA_ROOT */); }
-    if (top && enabled(top) && top != h) {
-        enable_window(top, false);
-        if (d->dead || !is_window(h)) { if (is_window(top)) enable_window(top, true); return d->ended ? d->result : -1; }
-        d->owner_disabled = true; d->owner = top;
+    HWND idle_owner = d->owner;
+    if (!idle_owner && owner) {
+        FN("user32", HWND (WINAPI *)(HWND, UINT), GetAncestor);
+        idle_owner = owner;
+        for (int depth = 0; idle_owner && depth < 64 && (style_of(idle_owner) & WS_CHILD_); depth++) {
+            HWND up = GetAncestor_(idle_owner, 1 /* GA_PARENT */);
+            if (!up || up == idle_owner || !is_window(up)) break;
+            idle_owner = up;
+        }
     }
     if (!d->ended) show_window(h, 5);
     FN("user32", BOOL (WINAPI *)(MSG *, HWND, UINT, UINT, UINT), PeekMessageW);
@@ -571,7 +606,7 @@ INT_PTR modal_loop(HWND h, HWND owner)
     while (!d->dead && is_window(h) && !d->ended) {
         MSG m;
         if (!PeekMessageW_(&m, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
-            if (!idle_sent && owner && !(style_of(h) & DS_NOIDLEMSG)) { idle_sent = true; send(owner, WM_ENTERIDLE_, 0 /* MSGF_DIALOGBOX */, (LPARAM)h); }
+            if (!idle_sent && idle_owner && !(style_of(h) & DS_NOIDLEMSG)) { idle_sent = true; send(idle_owner, WM_ENTERIDLE_, 0 /* MSGF_DIALOGBOX */, (LPARAM)h); }
             if (d->dead || !is_window(h) || d->ended) break;
             WaitMessage_();
             continue;
@@ -580,10 +615,13 @@ INT_PTR modal_loop(HWND h, HWND owner)
         if (m.message == WM_QUIT_) { PostQuitMessage_((int)m.wParam); break; }
         if (!IsDialogMessageW_(h, &m)) { TranslateMessage_(&m); DispatchMessageW_(&m); }
     }
-    INT_PTR r = d->ended ? d->result : -1;
-    HWND reenable = nullptr;
-    if (d->owner_disabled) { reenable = d->owner; d->owner_disabled = false; }
-    if (reenable && is_window(reenable)) enable_window(reenable, true);
+    INT_PTR r = d->ended ? d->result : 1;
+    /* Only EndDialog re-enables the owner; exiting via WM_QUIT or DestroyWindow leaves owner disabled. */
+    if (d->ended && d->owner_disabled) {
+        HWND reenable = d->owner;
+        d->owner_disabled = false;
+        if (reenable && is_window(reenable)) enable_window(reenable, true);
+    }
     if (is_window(h)) destroy_window(h);
     return r;
 }
@@ -690,8 +728,14 @@ static WINAPI BOOL tt_EndDialog(HWND h, INT_PTR result)
     d->result = result;
     d->ended = true;
     HWND reenable = nullptr;
-    if (d->owner_disabled) { reenable = d->owner; d->owner_disabled = false; }   /* before hiding: focus returns to the owner */
-    if (reenable) enable_window(reenable, true);
+    if (d->owner_disabled) {
+        /* Windows enables the dialog's current parent/owner (GetParent), which reflects any SetParent reparenting */
+        FN("user32", HWND (WINAPI *)(HWND), GetParent);
+        HWND cur_p = GetParent_ ? GetParent_(h) : nullptr;
+        reenable = (cur_p && is_window(cur_p)) ? cur_p : d->owner;
+        d->owner_disabled = false;
+    }   /* before hiding: focus returns to the owner */
+    if (reenable && is_window(reenable)) enable_window(reenable, true);
     if (!d->dead && is_window(h)) {
         show_window(h, 0 /* SW_HIDE */);
         if (!d->dead && is_window(h)) {

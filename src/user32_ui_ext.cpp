@@ -297,6 +297,10 @@ struct BSMINFO_ {
 
 LONG broadcast_sys_msg(DWORD flags, DWORD *lpInfo, UINT msg, WPARAM wp, LPARAM lp, BSMINFO_ *pbsm, bool wide)
 {
+    if (flags & ~0x000007FFu) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     if (pbsm) {
         if (!tt_mem_writable(pbsm, sizeof(BSMINFO_)) || pbsm->cbSize != sizeof(BSMINFO_)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -1417,19 +1421,15 @@ static WINAPI BOOL tt_IsWindowRedirectedForPrint(HWND hwnd)
     return g_print_redirected.count(hwnd) ? TRUE : FALSE;
 }
 
+extern UINT_PTR tt_set_timer_ex(HWND h, UINT_PTR id, UINT ms, void *proc, ULONG tol, bool sys);
+extern BOOL tt_kill_timer_ex(HWND h, UINT_PTR id, bool sys);
 static WINAPI UINT_PTR tt_SetSystemTimer(HWND hWnd, UINT_PTR nIDEvent, UINT uElapse, void *lpTimerFunc)
 {
-    typedef UINT_PTR (WINAPI *st_t)(HWND, UINT_PTR, UINT, void *);
-    static void *slot_;
-    auto fn = u_fn<st_t>(&slot_, "user32", "SetTimer");
-    return fn ? fn(hWnd, nIDEvent, uElapse, lpTimerFunc) : 0;
+    return tt_set_timer_ex(hWnd, nIDEvent, uElapse, lpTimerFunc, 0, true);
 }
 static WINAPI BOOL tt_KillSystemTimer(HWND hWnd, UINT_PTR nIDEvent)
 {
-    typedef BOOL (WINAPI *kt_t)(HWND, UINT_PTR);
-    static void *slot_;
-    auto fn = u_fn<kt_t>(&slot_, "user32", "KillTimer");
-    return fn ? fn(hWnd, nIDEvent) : FALSE;
+    return tt_kill_timer_ex(hWnd, nIDEvent, true);
 }
 
 static WINAPI HANDLE tt_LoadKeyboardLayoutEx(HANDLE hkl, LPCWSTR pwszKLID, UINT Flags)

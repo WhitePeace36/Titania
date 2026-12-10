@@ -493,6 +493,8 @@ LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     switch (m) {
     case WM_NCCREATE_: {
         tt_window *w = tt_window_get(h);
+        if (w && (t == SS_ETCHEDHORZ || t == SS_ETCHEDVERT || (style_of(h) & SS_SUNKEN)))
+            w->exstyle |= 0x00020000 /* WS_EX_STATICEDGE */;
         s = attach<stat_>(h);
         struct cs_ { void *param; HINSTANCE inst; void *menu; HWND parent; int cy, cx, y, x; LONG style; const WCHAR *name; const WCHAR *cls; DWORD ex; };
         const cs_ *cs = (const cs_ *)lp;
@@ -503,6 +505,15 @@ LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             else if (WCHAR *n = tt_acp2w((const char *)a, -1)) { static_load_image(h, s, cs->inst, n); free(n); }
         }
         return def(h, m, wp, lp);
+    }
+    case 0x0083 /* WM_NCCALCSIZE */: {
+        LRESULT r = def(h, m, wp, lp);
+        if (lp && (t == SS_ETCHEDHORZ || t == SS_ETCHEDVERT)) {
+            RECT *rc = (RECT *)lp;
+            if (t == SS_ETCHEDHORZ) rc->bottom = rc->top;
+            if (t == SS_ETCHEDVERT) rc->right = rc->left;
+        }
+        return r;
     }
     case WM_NCDESTROY_:
         if (s->bitmap && s->bitmap_owned) {

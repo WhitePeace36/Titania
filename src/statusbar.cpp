@@ -224,7 +224,7 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0001: {   /* WM_CREATE */
         const CREATESTRUCTW_ *cs = (const CREATESTRUCTW_ *)lp;
-        s->unicode = parent_unicode(h);
+        s->unicode = parent_of(h) ? parent_unicode(h) : false;
         tt_window *w = tt_window_get(h);
         if (cs->name && w && w->title) s->parts[0].text = (const char16_t *)w->title;
         s->height = compute_height(s);
@@ -283,7 +283,7 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0205: return mouse_notify(s, NM_RCLICK, m, wp, lp);
     case 0x0206: return mouse_notify(s, NM_RDBLCLK, m, wp, lp);
     case 0x0055: {   /* WM_NOTIFYFORMAT */
-        if (lp == 4 /* NF_REQUERY */) s->unicode = parent_unicode(h);
+        if (lp == 4 /* NF_REQUERY */) s->unicode = parent_of(h) ? parent_unicode(h) : false;
         return s->unicode ? 2 : 1;
     }
     case 0x0400 + 1: return set_text(s, idx, (WORD)(wp & 0xFF00), (const void *)lp, true);    /* SB_SETTEXTA */

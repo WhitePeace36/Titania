@@ -1409,8 +1409,8 @@ void tt_menu_track_bar(HWND h, POINT screen)
     menu *m = w ? get_menu(w->menu) : nullptr;
     if (!m || cur) return;
     tracker t; t.owner = h; t.barwnd = h; t.bar = m;
+    cur = &t;   /* block recursive tracking during WM_ENTERMENULOOP and draw selection from the start */
     begin(&t, menu_handle(m));
-    cur = &t;   /* the bar draws its selection from the start */
     mouse(&t, 0x0201, screen);
     cur = nullptr;
     if (t.bar_sel < 0) t.done = true;
@@ -1430,8 +1430,8 @@ void tt_menu_track_key(HWND h, WCHAR ch)
         for (size_t k = 0; k < m->items.size() && found < 0; k++) if (mnemonic(m->items[k]) == up) found = (int)k;
         if (found < 0) { UI("user32", MessageBeep, BOOL (WINAPI *)(UINT)); MessageBeep_(0); return; }
     }
-    begin(&t, menu_handle(m));
     cur = &t;
+    begin(&t, menu_handle(m));
     if (ch) select_bar(&t, found, true, true);
     else select_bar(&t, first_selectable(m, -1, 1), false, true);
     cur = nullptr;
@@ -1451,8 +1451,9 @@ static WINAPI BOOL tt_TrackPopupMenuEx(HMENU h, UINT flags, int x, int y, HWND w
     if (tpm && tpm->cbSize != sizeof *tpm) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tracker t; t.owner = w; t.flags = flags;
     if (tpm) t.exclude = tpm->rcExclude;
+    tt_set_last_error(0);
+    cur = &t;   /* set before WM_ENTERMENULOOP so recursive TrackPopupMenu fails instead of overflowing the stack */
     begin(&t, h);
-    cur = &t;
     bool opened = open_popup(&t, m, x, y, nullptr, 0);
     cur = nullptr;
     if (!opened) { if (notify_ok(&t)) send(w, 0x0212 /* WM_EXITMENULOOP */, TRUE, 0); return FALSE; }
