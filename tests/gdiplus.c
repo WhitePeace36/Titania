@@ -2393,7 +2393,10 @@ static void test_caps_joins(void)
     CHECK(cc == (GpCustomLineCap *)0xdeadbeef);
     EXPECT(GdipCreateCustomLineCap(rp, NULL, LineCapFlat, 0, NULL), InvalidParameter);
     EXPECT(GdipCreateCustomLineCap(rp, NULL, LineCapRoundAnchor, 0, &cc), InvalidParameter);
-    EXPECT(GdipCreateCustomLineCap(rp, NULL, LineCapCustom, 0, &cc), InvalidParameter);
+    /* Real Windows accepts LineCapCustom in GdipCreateCustomLineCap (Wine gdiplus/tests/metafile.c:4135) */
+    EXPECT(GdipCreateCustomLineCap(rp, NULL, LineCapCustom, 0, &cc), Ok);
+    EXPECT(GdipDeleteCustomLineCap(cc), Ok);
+    cc = (GpCustomLineCap *)0xdeadbeef;
     EXPECT(GdipCreateCustomLineCap(rp, NULL, LineCapFlat, NAN, &cc), InvalidParameter);
     EXPECT(GdipCreateCustomLineCap(rp, NULL, LineCapFlat, 1, &cc), Ok);
     CustomLineCapType ct = 99;

@@ -347,6 +347,21 @@ HRESULT WINAPI WsSetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
                     return E_INVALIDARG;
                 const auto *ws = (const WS_STRING *)value;
                 if (ws->chars && ws->length > 0) valStr = utf16_to_utf8(ws->chars, ws->length);
+            } else if (valueType == WS_WSZ_TYPE) {
+                if (!value || valueSize != sizeof(WCHAR *) || !probe_read(value, sizeof(WCHAR *)))
+                    return E_INVALIDARG;
+                const WCHAR *wsz = nullptr;
+                memcpy(&wsz, value, sizeof(wsz));
+                if (!wsz) {
+                    if (writeOption == WS_WRITE_REQUIRED_POINTER || writeOption == WS_WRITE_REQUIRED_VALUE)
+                        return E_INVALIDARG;
+                } else {
+                    size_t wlen = 0;
+                    if (!tt_safe_cwcsnlen(wsz, 1u << 20, &wlen)) return E_INVALIDARG;
+                    valStr = utf16_to_utf8(wsz, (ULONG)wlen);
+                }
+            } else {
+                return E_INVALIDARG;
             }
             if (headerType == WS_ACTION_HEADER) message->transportAction = valStr;
             else message->transportTo = valStr;
@@ -400,7 +415,7 @@ HRESULT WINAPI WsSetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
 HRESULT WINAPI WsGetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TYPE valueType,
                            WS_READ_OPTION readOption, WS_HEAP *heap, void *value,
                            ULONG valueSize, WS_ERROR *error) {
-    if (!valid_message(message) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
+    if (!valid_message(message) || !value || valueSize == 0 || !probe_write(value, valueSize)) return E_INVALIDARG;
     if (message->state == WS_MESSAGE_STATE_EMPTY) return WS_E_INVALID_OPERATION;
     const char *lname = header_local_name(headerType);
     if (!lname) return E_INVALIDARG;
@@ -419,11 +434,13 @@ HRESULT WINAPI WsGetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
             return WS_E_INVALID_FORMAT;
         }
         if (valueType == WS_XML_STRING_TYPE) {
+            bool isPtr = (readOption == WS_READ_REQUIRED_POINTER || readOption == WS_READ_OPTIONAL_POINTER || readOption == WS_READ_NILLABLE_POINTER);
+            if (valueSize != (isPtr ? sizeof(void *) : sizeof(WS_XML_STRING))) return E_INVALIDARG;
             WS_XML_STRING xs{};
             WS_XML_STRING view = make_xml_string_view(*src);
             HRESULT hr = heap_dup_xml_string(targetHeap, view, &xs);
             if (FAILED(hr)) return hr;
-            if (readOption == WS_READ_REQUIRED_POINTER || readOption == WS_READ_OPTIONAL_POINTER) {
+            if (isPtr) {
                 void *p = heap_alloc_zero(targetHeap, sizeof(xs));
                 if (!p) return WS_E_QUOTA_EXCEEDED;
                 memcpy(p, &xs, sizeof(xs));
@@ -434,12 +451,14 @@ HRESULT WINAPI WsGetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
             return S_OK;
         }
         if (valueType == WS_STRING_TYPE) {
+            bool isPtr = (readOption == WS_READ_REQUIRED_POINTER || readOption == WS_READ_OPTIONAL_POINTER || readOption == WS_READ_NILLABLE_POINTER);
+            if (valueSize != (isPtr ? sizeof(void *) : sizeof(WS_STRING))) return E_INVALIDARG;
             std::u16string u16 = utf8_to_utf16(src->data(), src->size());
             WS_STRING ws{};
             ws.length = (ULONG)u16.size();
             ws.chars = heap_dup_wstr(targetHeap, (const WCHAR *)u16.data(), ws.length, true);
             if (!ws.chars && ws.length > 0) return WS_E_QUOTA_EXCEEDED;
-            if (readOption == WS_READ_REQUIRED_POINTER || readOption == WS_READ_OPTIONAL_POINTER) {
+            if (isPtr) {
                 void *p = heap_alloc_zero(targetHeap, sizeof(ws));
                 if (!p) return WS_E_QUOTA_EXCEEDED;
                 memcpy(p, &ws, sizeof(ws));
@@ -447,6 +466,15 @@ HRESULT WINAPI WsGetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
             } else {
                 memcpy(value, &ws, sizeof(ws));
             }
+            return S_OK;
+        }
+        if (valueType == WS_WSZ_TYPE) {
+            if (valueSize != sizeof(WCHAR *)) return E_INVALIDARG;
+            std::u16string u16 = utf8_to_utf16(src->data(), src->size());
+            WCHAR *p = u16.empty() ? (WCHAR *)heap_alloc_zero(targetHeap, sizeof(WCHAR))
+                                   : heap_dup_wstr(targetHeap, (const WCHAR *)u16.data(), (ULONG)u16.size(), true);
+            if (!p) return WS_E_QUOTA_EXCEEDED;
+            memcpy(value, &p, sizeof(p));
             return S_OK;
         }
         return E_INVALIDARG;

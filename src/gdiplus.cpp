@@ -10,6 +10,7 @@
  */
 #include "gdiplus.h"
 #include <math.h>
+#include <unordered_set>
 
 void *gp_api(const char *dll, const char *name) { return tt_builtin_lookup(dll, name); }
 
@@ -100,6 +101,21 @@ GpStatus gp_status(HRESULT hr)
     case (uint32_t)WINCODEC_ERR_WRONGSTATE: return WrongState;
     }
     return GenericError;
+}
+
+static pthread_mutex_t g_live_img_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<GpImage *> *g_live_imgs;
+
+GpImage::GpImage()
+{
+    tt::ScopedLock l(g_live_img_mu);
+    if (!g_live_imgs) g_live_imgs = new (std::nothrow) std::unordered_set<GpImage *>();
+    if (g_live_imgs) g_live_imgs->insert(this);
+}
+GpImage::~GpImage()
+{
+    tt::ScopedLock l(g_live_img_mu);
+    if (g_live_imgs) g_live_imgs->erase(this);
 }
 
 GpBitmap::~GpBitmap()
@@ -465,6 +481,12 @@ static WINAPI GpStatus tt_GdipCloneBitmapArea(REAL x, REAL y, REAL w, REAL h, Pi
 static WINAPI GpStatus tt_GdipDisposeImage(GpImage *img)
 {
     if (!img) return InvalidParameter;
+    {
+        tt::ScopedLock l(g_live_img_mu);
+        if (!g_live_imgs || g_live_imgs->find(img) == g_live_imgs->end()) return ObjectBusy;
+        if (((GpBitmap *)img)->busy) return ObjectBusy;
+        g_live_imgs->erase(img);
+    }
     delete (GpBitmap *)img;
     return Ok;
 }

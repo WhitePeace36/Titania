@@ -434,7 +434,8 @@ struct LocalLoader final : tt::Com<LocalLoader, IDWriteLocalFontFileLoader> {
         int fd = path.empty() ? -1 : open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) return DWRITE_E_FILENOTFOUND;
         struct stat st; fstat(fd, &st);
-        auto *s = new MappedStream();
+        auto *s = new (std::nothrow) MappedStream();
+        if (!s) { close(fd); return E_OUTOFMEMORY; }
         s->size = (size_t)st.st_size; s->mtime = file_time(st);
         s->map = s->size ? tt_vm_mmap_user(s->size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
         close(fd);
@@ -536,11 +537,17 @@ struct FontFile final : tt::Com<FontFile, IDWriteFontFile> {
         return S_OK;
     }
     /* the face for index i: local files open directly, others are read through their stream */
-    std::shared_ptr<FaceData> face(int index)
+    std::shared_ptr<FaceData> face(int index, HRESULT *out_hr = nullptr)
     {
+        if (out_hr) *out_hr = S_OK;
         if (!unix_path.empty()) return open_face_file(unix_path, index);
+        IDWriteFontFileLoader *ldr = loader ? loader.get() : (IDWriteFontFileLoader *)&local_loader;
         IDWriteFontFileStream *s = NULL;
-        if (!loader || loader->CreateStreamFromKey(key.data(), (UINT32)key.size(), &s) || !s) return nullptr;
+        HRESULT hr = ldr->CreateStreamFromKey(key.data(), (UINT32)key.size(), &s);
+        if (FAILED(hr) || !s) {
+            if (out_hr) *out_hr = FAILED(hr) ? hr : DWRITE_E_FILENOTFOUND;
+            return nullptr;
+        }
         UINT64 size = 0; const void *p = NULL; void *ctx = NULL;
         std::vector<uint8_t> bytes;
         if (!s->GetFileSize(&size) && size && size <= (UINT64)INT32_MAX && !s->ReadFileFragment(&p, 0, size, &ctx) && p) {
@@ -554,8 +561,9 @@ struct FontFile final : tt::Com<FontFile, IDWriteFontFile> {
     {
         if (!supported || !file_type || !face_type || !faces) return E_INVALIDARG;
         *supported = FALSE; *file_type = 0; *face_type = 6 /* DWRITE_FONT_FACE_TYPE_UNKNOWN */; *faces = 0;
-        auto d = face(0);
-        if (!d) return S_OK;
+        HRESULT shr = S_OK;
+        auto d = face(0, &shr);
+        if (!d) return FAILED(shr) ? shr : S_OK;
         tt::ScopedLock l(d->lock);
         bool collection = d->face->num_faces > 1;
         *supported = (d->face->face_flags & FT_FACE_FLAG_SFNT) != 0;
@@ -576,10 +584,11 @@ tt::ComPtr<FontFile> as_font_file(IDWriteFontFile *f)
     if (!vt || *(void *const *)p != vt) { static_cast<tt::IUnknown *>(p)->Release(); return {}; }
     return tt::ComPtr<FontFile>(static_cast<FontFile *>((IDWriteFontFile *)p));
 }
-std::shared_ptr<FaceData> open_font_file_face(IDWriteFontFile *file, int index)
+std::shared_ptr<FaceData> open_font_file_face(IDWriteFontFile *file, int index, HRESULT *out_hr = nullptr)
 {
+    if (out_hr) *out_hr = S_OK;
     if (!file) return nullptr;
-    if (auto ff = as_font_file(file)) return ff->face(index);
+    if (auto ff = as_font_file(file)) return ff->face(index, out_hr);
     const void *key = NULL; UINT32 key_size = 0;
     if (file->GetReferenceKey(&key, &key_size) || (key_size && !key)) return nullptr;
     IDWriteFontFileLoader *loader = NULL;
@@ -587,7 +596,10 @@ std::shared_ptr<FaceData> open_font_file_face(IDWriteFontFile *file, int index)
     IDWriteFontFileStream *s = NULL;
     HRESULT hr = loader->CreateStreamFromKey(key, key_size, &s);
     loader->Release();
-    if (hr || !s) return nullptr;
+    if (hr || !s) {
+        if (out_hr) *out_hr = FAILED(hr) ? hr : DWRITE_E_FILENOTFOUND;
+        return nullptr;
+    }
     UINT64 size = 0; const void *p = NULL; void *ctx = NULL;
     std::vector<uint8_t> bytes;
     if (!s->GetFileSize(&size) && size && size <= (UINT64)INT32_MAX && !s->ReadFileFragment(&p, 0, size, &ctx) && p) {
@@ -601,7 +613,8 @@ IDWriteFontFile *local_file(const std::string &unix_path)
 {
     struct stat st;
     if (stat(unix_path.c_str(), &st)) return NULL;
-    auto *f = new FontFile();
+    auto *f = new (std::nothrow) FontFile();
+    if (!f) return NULL;
     f->unix_path = unix_path;
     char *w = tt_unix_to_win(unix_path.c_str());
     ws wp = W(w); free(w);
@@ -698,7 +711,15 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace3> {
     }
     HRESULT WINAPI GetGlyphIndices(const UINT32 *cps, UINT32 n, UINT16 *glyphs) override
     {
-        if (!cps || !glyphs) return E_INVALIDARG;
+        if (!glyphs) return E_INVALIDARG;
+        if (!cps) {
+            if (n > 0) {
+                size_t cb = 0;
+                if (tt::checked_mul((size_t)n, sizeof(UINT16), &cb) && tt_mem_writable(glyphs, cb))
+                    memset(glyphs, 0, cb);
+            }
+            return E_INVALIDARG;
+        }
         tt::ScopedLock l(data->lock);
         FT_Face f = data->face;
         bool symbol = dwrite_select_charmap(f);
@@ -1060,9 +1081,18 @@ HRESULT make_face(IDWriteFontFile *file, const std::string &unix_path, UINT32 in
 {
     *out = NULL;
     if (index > (UINT32)INT32_MAX || (sims & ~3) != 0) return E_INVALIDARG;
-    if (!d) d = unix_path.empty() ? open_font_file_face(file, (int)index) : open_face_file(unix_path, (int)index);
-    if (!d) return DWRITE_E_FILEFORMAT;
-    auto *f = new FontFace();
+    HRESULT shr = S_OK;
+    if (!d) d = unix_path.empty() ? open_font_file_face(file, (int)index, &shr) : open_face_file(unix_path, (int)index);
+    if (!d) {
+        if (FAILED(shr)) return shr;
+        if (index > 0) {
+            auto d0 = unix_path.empty() ? open_font_file_face(file, 0) : open_face_file(unix_path, 0);
+            if (d0) return E_INVALIDARG;   /* valid font file, out-of-range face index */
+        }
+        return DWRITE_E_FILEFORMAT;
+    }
+    auto *f = new (std::nothrow) FontFace();
+    if (!f) return E_OUTOFMEMORY;
     f->data = d; f->index = index; f->sims = sims; f->unix_path = unix_path;
     if (file) { file->AddRef(); f->files.push_back(tt::ComPtr<IDWriteFontFile>(file)); }
     else if (IDWriteFontFile *lf = local_file(unix_path)) f->files.push_back(tt::ComPtr<IDWriteFontFile>(lf));
@@ -2027,14 +2057,35 @@ struct Factory final : tt::Com<Factory, IDWriteFactory3> {
     HRESULT WINAPI UnregisterFontCollectionLoader(IDWriteFontCollectionLoader *l) override { return unreg(collection_loaders, l); }
     HRESULT WINAPI CreateFontFileReference(const WCHAR *path, const FILETIME *t, IDWriteFontFile **f) override
     {
-        (void)t;
-        if (!f) return E_INVALIDARG;
+        if (!f || !tt_mem_writable(f, sizeof(void *))) return E_INVALIDARG;
         *f = NULL;
         if (!path) return E_INVALIDARG;
-        char *u = tt_w2u(path, -1), *x = tt_win_to_unix(u); free(u);
+        size_t plen = 0;
+        if (!tt_safe_cwcsnlen(path, 32768, &plen)) return E_INVALIDARG;
+        if (t && !tt_mem_readable(t, sizeof(FILETIME))) return E_INVALIDARG;
+        char *u = tt_w2u(path, (int)plen), *x = u ? tt_win_to_unix(u) : nullptr; free(u);
         std::string up = x ? x : ""; free(x);
-        *f = up.empty() ? NULL : local_file(up);
-        return *f ? S_OK : DWRITE_E_FILENOTFOUND;
+        if (!t) {
+            *f = up.empty() ? NULL : local_file(up);
+            return *f ? S_OK : DWRITE_E_FILENOTFOUND;
+        }
+        /* When lastWriteTime is supplied, Windows does not require the file to exist yet;
+         * build a canonical case-folded key so [hello].ttf and [Hello].ttf produce matching keys. */
+        auto *ff = new (std::nothrow) FontFile();
+        if (!ff) return E_OUTOFMEMORY;
+        struct stat st;
+        if (!up.empty() && stat(up.c_str(), &st) == 0) ff->unix_path = up;
+        ws norm(plen, 0);
+        for (size_t i = 0; i < plen; i++) {
+            WCHAR c = path[i];
+            if (c >= 'A' && c <= 'Z') c = (WCHAR)(c + ('a' - 'A'));
+            norm[i] = c;
+        }
+        ff->key.resize(8 + (norm.size() + 1) * 2);
+        memcpy(ff->key.data(), t, 8);
+        memcpy(ff->key.data() + 8, norm.c_str(), (norm.size() + 1) * 2);
+        *f = ff;
+        return S_OK;
     }
     HRESULT WINAPI CreateCustomFontFileReference(const void *key, UINT32 size, IDWriteFontFileLoader *l, IDWriteFontFile **f) override
     {
@@ -2060,7 +2111,9 @@ struct Factory final : tt::Com<Factory, IDWriteFactory3> {
     HRESULT WINAPI CreateFontFace(int type, UINT32 n, IDWriteFontFile *const *files, UINT32 index, int sims, IDWriteFontFace **face) override
     {
         (void)type;
-        if (!face || !n || !files || !files[0]) return E_INVALIDARG;
+        if (!face || !tt_mem_writable(face, sizeof(void *))) return E_INVALIDARG;
+        *face = NULL;
+        if (!n || !files || !tt_mem_readable(files, sizeof(void *)) || !files[0]) return E_INVALIDARG;
         auto ff = as_font_file(files[0]);
         return make_face(files[0], ff ? ff->unix_path : std::string(), index, sims, face);
     }

@@ -48,10 +48,14 @@ enum { PropertyTagTypeByte = 1, PropertyTagTypeASCII = 2, PropertyTagTypeShort =
        PropertyTagTypeSLONG = 9, PropertyTagTypeSRational = 10, PropertyTagTypeFloat = 11, PropertyTagTypeDouble = 12 };
 struct GpImage {
     int type = ImageTypeBitmap;
-    GUID raw;                 /* ImageFormat* of the source file (MemoryBMP for created bitmaps) */
+    GUID raw{};               /* ImageFormat* of the source file (MemoryBMP for created bitmaps) */
     UINT flags = 0;           /* ImageFlags* */
     REAL dpix = 96, dpiy = 96;
     std::vector<GpProp> props;   /* in Windows' order (src/gdiplus_image.cpp gp_read_props) */
+    GpImage();
+    ~GpImage();
+    GpImage(const GpImage &) = delete;
+    GpImage &operator=(const GpImage &) = delete;
 };
 struct GpBitmap : GpImage {
     UINT w = 0, h = 0;

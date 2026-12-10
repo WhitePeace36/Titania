@@ -1324,7 +1324,7 @@ static HRESULT parse_text_xml_to_tree(const std::string &src, XmlNode *bof,
                 if (aFull == "xmlns") {
                     attr->pub.isXmlNs = 1;
                     attr->prefixStr.clear();
-                    attr->localNameStr.clear();
+                    attr->localNameStr = "xmlns";
                     if (scopes.size() >= maxNs) { delete attr; delete elem; return WS_E_QUOTA_EXCEEDED; }
                     scopes.push_back({ "", attr->valStr, newDepth });
                 } else if (acolon != std::string::npos && aFull.compare(0, acolon, "xmlns") == 0) {
@@ -1708,6 +1708,8 @@ static HRESULT parse_binary_xml_to_tree(const BYTE *buf, size_t len, XmlNode *bo
                     if (arec == 0x09 || arec == 0x0B) {
                         ok = read_bin_str(buf, len, pos, a->prefixStr);
                         a->localNameStr = a->prefixStr;
+                    } else {
+                        a->localNameStr = "xmlns";
                     }
                     if (ok) {
                         if (arec == 0x08 || arec == 0x09) ok = read_bin_str(buf, len, pos, a->valStr);
@@ -2665,7 +2667,6 @@ HRESULT WINAPI WsGetNamespaceFromPrefix(WS_XML_READER *reader, const WS_XML_STRI
                                         BOOL required, const WS_XML_STRING **ns, WS_ERROR *error) {
     if (!valid_reader(reader) || !probe_xml_string(prefix) || !probe_write_t(ns))
         return E_INVALIDARG;
-    *ns = nullptr;
     if (!reader->hasInput || !reader->curNode) return WS_E_INVALID_OPERATION;
 
     std::string pfx(prefix->bytes ? (const char *)prefix->bytes : "", prefix->length);
@@ -2699,6 +2700,7 @@ HRESULT WINAPI WsGetNamespaceFromPrefix(WS_XML_READER *reader, const WS_XML_STRI
         *ns = &reader->nsLookupWs;
         return S_OK;
     }
+    if (!required) *ns = nullptr;
     return required ? WS_E_INVALID_FORMAT : S_FALSE;
 }
 

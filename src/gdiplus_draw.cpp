@@ -1682,18 +1682,22 @@ static WINAPI GpStatus tt_GdipSetPenCustomEndCap(GpPen *p, GpCustomLineCap *c)
 }
 static GpStatus get_custom(const std::shared_ptr<const GpCustomLineCap> &have, GpCustomLineCap **out)
 {
-    *out = have ? new GpCustomLineCap(*have) : nullptr;   /* a copy the caller deletes; none set: NULL */
+    if (!have) { *out = nullptr; return Ok; }
+    GpCustomLineCap *c = new (std::nothrow) GpCustomLineCap(*have);
+    if (!c) return OutOfMemory;
+    *out = c;   /* a copy the caller deletes */
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetPenCustomStartCap(GpPen *p, GpCustomLineCap **c) { if (!p || !c) return InvalidParameter; return get_custom(p->custom_start, c); }
 static WINAPI GpStatus tt_GdipGetPenCustomEndCap(GpPen *p, GpCustomLineCap **c) { if (!p || !c) return InvalidParameter; return get_custom(p->custom_end, c); }
 static WINAPI GpStatus tt_GdipCreateCustomLineCap(GpPath *fill, GpPath *stroke, INT base, REAL inset, GpCustomLineCap **out)
 {
-    if (!out || (!fill && !stroke) || !basic_cap(base) || !isfinite(inset)) return InvalidParameter;
-    GpCustomLineCap *c = new GpCustomLineCap();
+    if (!out || (!fill && !stroke) || (!basic_cap(base) && base != LineCapCustom) || !isfinite(inset)) return InvalidParameter;
+    GpCustomLineCap *c = new (std::nothrow) GpCustomLineCap();
+    if (!c) return OutOfMemory;
     if (stroke) c->stroke = std::make_shared<const GpPath>(*stroke);
     else c->fill = std::make_shared<const GpPath>(*fill);
-    c->base_cap = base; c->base_inset = inset;
+    c->base_cap = basic_cap(base) ? base : LineCapFlat; c->base_inset = inset;
     *out = c;
     return Ok;
 }
@@ -1703,7 +1707,9 @@ static WINAPI GpStatus tt_GdipCloneCustomLineCap(GpCustomLineCap *c, GpCustomLin
     if (!out) return InvalidParameter;
     *out = nullptr;
     if (!c) return InvalidParameter;
-    *out = new GpCustomLineCap(*c);
+    GpCustomLineCap *n = new (std::nothrow) GpCustomLineCap(*c);
+    if (!n) return OutOfMemory;
+    *out = n;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipGetCustomLineCapType(GpCustomLineCap *c, INT *t) { if (!c || !t) return InvalidParameter; *t = c->type; return Ok; }

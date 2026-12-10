@@ -142,6 +142,8 @@ TT_GUID(CLSID_FileMoniker_Ref_,            0x00000303, 0x0000, 0x0000, 0xC0, 0x0
 TT_GUID(CLSID_ItemMoniker_Ref_,            0x00000304, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_AntiMoniker_Ref_,            0x00000305, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_CompositeMoniker_Ref_,       0x00000309, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(CLSID_StdGlobalInterfaceTable_Ref_, 0x00000323, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(CLSID_GlobalOptions_Ref_,          0x0000034B, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_NULL_,                       0x00000000, 0x0000, 0x0000, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
 
 /* ================================================================== IIDs */
@@ -6626,6 +6628,7 @@ static WINAPI HRESULT tt_ole32_DllGetClassObject(const GUID *clsid, const GUID *
         &CLSID_DfMarshal_, &CLSID_PackagerMoniker_, &CLSID_Picture_Dib_, &CLSID_Picture_Metafile_, &CLSID_StdOleLink_,
         &CLSID_StdMarshal_Ref_, &CLSID_InProcFreeMarshaler_Ref_,
         &CLSID_FileMoniker_Ref_, &CLSID_ItemMoniker_Ref_, &CLSID_AntiMoniker_Ref_, &CLSID_CompositeMoniker_Ref_,
+        &CLSID_StdGlobalInterfaceTable_Ref_, &CLSID_GlobalOptions_Ref_,
     };
     return dll_get_class_object_checked(kList, sizeof(kList) / sizeof(kList[0]), clsid, iid, out);
 }
