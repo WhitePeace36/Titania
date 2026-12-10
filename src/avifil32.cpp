@@ -705,6 +705,9 @@ struct SampleChunk {
     std::vector<uint8_t> mem_data;  /* payload when written in-memory */
 };
 
+class AviFileImpl;
+class AviStreamImpl;
+
 struct StreamData {
     AVISTREAMINFOW_ info{};
     std::vector<uint8_t> format;
@@ -714,10 +717,8 @@ struct StreamData {
     uint64_t total_bytes = 0;       /* sum of chunk sizes */
     bool     has_format = false;
     bool     deleted = false;
+    AviStreamImpl *stream_obj = nullptr;
 };
-
-class AviFileImpl;
-class AviStreamImpl;
 
 /* ================================================================== AviStreamImpl */
 
@@ -732,7 +733,7 @@ class AviStreamImpl final : public IAVIStream_ {
         HRESULT WINAPI End() override { return AVIERR_OK_; }
     };
 
-    LONG refs_ = 1;
+    LONG refs_ = 0;
     AviFileImpl *file_;
     size_t stream_idx_;
     StreamingTearOff streaming_{ this };
@@ -761,6 +762,46 @@ public:
 /* ================================================================== AviFileImpl */
 
 class AviFileImpl final : public IAVIFile_ {
+    struct InnerUnk final : public tt::IUnknown {
+        AviFileImpl *parent_;
+        explicit InnerUnk(AviFileImpl *p) : parent_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+        {
+            if (!out) return E_POINTER;
+            *out = nullptr;
+            const GUID *piid = tt_refiid_ptr(iid);
+            if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+            if (*piid == IID_IUnknown) {
+                AddRef();
+                *out = parent_->outer_ ? static_cast<tt::IUnknown *>(this) : static_cast<IAVIFile_ *>(parent_);
+                return S_OK;
+            }
+            if (*piid == IID_IAVIFile_) {
+                AddRef();
+                *out = static_cast<IAVIFile_ *>(parent_);
+                return S_OK;
+            }
+            if (*piid == IID_IPersist_ || *piid == IID_IPersistFile_ || *piid == IID_IAVIPersistFile_) {
+                AddRef();
+                *out = static_cast<IAVIPersistFile_ *>(&parent_->persist_);
+                return S_OK;
+            }
+            if (parent_->is_wav_ && *piid == IID_IAVIStream_) {
+                AddRef();
+                *out = static_cast<IAVIStream_ *>(&parent_->wav_stream_);
+                return S_OK;
+            }
+            return E_NOINTERFACE;
+        }
+        ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&parent_->refs_, 1, __ATOMIC_ACQ_REL); }
+        ULONG WINAPI Release() override
+        {
+            LONG r = __atomic_sub_fetch(&parent_->refs_, 1, __ATOMIC_ACQ_REL);
+            if (r == 0) delete parent_;
+            return (ULONG)r;
+        }
+    };
+
     struct PersistTearOff : public IAVIPersistFile_ {
         AviFileImpl *parent_;
         explicit PersistTearOff(AviFileImpl *p) : parent_(p) {}
@@ -776,9 +817,39 @@ class AviFileImpl final : public IAVIFile_ {
         HRESULT WINAPI Reserved1() override { return E_NOTIMPL; }
     };
 
+    struct WavStreamTearOff final : public IAVIStream_ {
+        AviFileImpl *parent_;
+        explicit WavStreamTearOff(AviFileImpl *p) : parent_(p) {}
+        AviStreamImpl *ensure_stream0()
+        {
+            MutexGuard lk(&parent_->mutex_);
+            if (parent_->streams_.empty() || parent_->streams_[0].deleted) return nullptr;
+            if (!parent_->streams_[0].stream_obj)
+                parent_->streams_[0].stream_obj = new (std::nothrow) AviStreamImpl(parent_, 0);
+            return parent_->streams_[0].stream_obj;
+        }
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return parent_->QueryInterface(iid, out); }
+        ULONG   WINAPI AddRef() override { return parent_->AddRef(); }
+        ULONG   WINAPI Release() override { return parent_->Release(); }
+        HRESULT WINAPI Create(LONG_PTR a, LONG_PTR b) override { auto *s = ensure_stream0(); return s ? s->Create(a, b) : AVIERR_UNSUPPORTED_; }
+        HRESULT WINAPI Info(AVISTREAMINFOW_ *p, LONG sz) override { auto *s = ensure_stream0(); return s ? s->Info(p, sz) : AVIERR_NODATA_; }
+        LONG    WINAPI FindSample(LONG p, LONG f) override { auto *s = ensure_stream0(); return s ? s->FindSample(p, f) : -1; }
+        HRESULT WINAPI ReadFormat(LONG p, void *f, LONG *cb) override { auto *s = ensure_stream0(); return s ? s->ReadFormat(p, f, cb) : AVIERR_NODATA_; }
+        HRESULT WINAPI SetFormat(LONG p, void *f, LONG cb) override { auto *s = ensure_stream0(); return s ? s->SetFormat(p, f, cb) : AVIERR_NODATA_; }
+        HRESULT WINAPI Read(LONG st, LONG n, void *b, LONG cb, LONG *pb, LONG *ps) override { auto *s = ensure_stream0(); return s ? s->Read(st, n, b, cb, pb, ps) : AVIERR_NODATA_; }
+        HRESULT WINAPI Write(LONG st, LONG n, void *b, LONG cb, DWORD fl, LONG *ps, LONG *pb) override { auto *s = ensure_stream0(); return s ? s->Write(st, n, b, cb, fl, ps, pb) : AVIERR_NODATA_; }
+        HRESULT WINAPI Delete(LONG st, LONG n) override { auto *s = ensure_stream0(); return s ? s->Delete(st, n) : AVIERR_NODATA_; }
+        HRESULT WINAPI ReadData(DWORD fcc, void *lp, LONG *cb) override { auto *s = ensure_stream0(); return s ? s->ReadData(fcc, lp, cb) : AVIERR_NODATA_; }
+        HRESULT WINAPI WriteData(DWORD fcc, void *lp, LONG cb) override { auto *s = ensure_stream0(); return s ? s->WriteData(fcc, lp, cb) : AVIERR_NODATA_; }
+        HRESULT WINAPI SetInfo(AVISTREAMINFOW_ *p, LONG cb) override { auto *s = ensure_stream0(); return s ? s->SetInfo(p, cb) : AVIERR_NODATA_; }
+    };
+
     LONG refs_ = 1;
+    tt::IUnknown *outer_ = nullptr;
     pthread_mutex_t mutex_ = PTHREAD_MUTEX_INITIALIZER;
+    InnerUnk inner_{ this };
     PersistTearOff persist_{ this };
+    WavStreamTearOff wav_stream_{ this };
 
     bool is_wav_ = false;
     bool writable_ = false;
@@ -811,10 +882,12 @@ class AviFileImpl final : public IAVIFile_ {
     void    reset_state_locked();
 
 public:
-    explicit AviFileImpl(bool wav_mode) : is_wav_(wav_mode)
+    explicit AviFileImpl(bool wav_mode, tt::IUnknown *outer = nullptr) : outer_(outer), is_wav_(wav_mode)
     {
         __atomic_add_fetch(&g_live_objects, 1, __ATOMIC_RELAXED);
     }
+
+    tt::IUnknown *inner_unknown() { return &inner_; }
 
     ~AviFileImpl()
     {
@@ -827,30 +900,22 @@ public:
         __atomic_sub_fetch(&g_live_objects, 1, __ATOMIC_RELAXED);
     }
 
-    HRESULT open_file(const WCHAR *path, UINT mode);
+    HRESULT open_file(const WCHAR *path, UINT mode, bool from_persist_load = false);
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IAVIFile_) {
-            AddRef();
-            *out = static_cast<IAVIFile_ *>(this);
-            return S_OK;
-        }
-        if (iid == IID_IPersist_ || iid == IID_IPersistFile_ || iid == IID_IAVIPersistFile_) {
-            AddRef();
-            *out = static_cast<IAVIPersistFile_ *>(&persist_);
-            return S_OK;
-        }
-        *out = nullptr;
-        return E_NOINTERFACE;
+        if (outer_) return outer_->QueryInterface(iid, out);
+        return inner_.QueryInterface(iid, out);
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI AddRef() override
+    {
+        if (outer_) return outer_->AddRef();
+        return inner_.AddRef();
+    }
     ULONG WINAPI Release() override
     {
-        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
-        return (ULONG)r;
+        if (outer_) return outer_->Release();
+        return inner_.Release();
     }
 
     HRESULT WINAPI Info(AVIFILEINFOW_ *pfi, LONG lSize) override;
@@ -874,6 +939,10 @@ void AviFileImpl::reset_state_locked()
     next_write_seq_ = 1;
     dirty_ = false;
     writable_ = false;
+    for (auto &s : streams_) {
+        delete s.stream_obj;
+        s.stream_obj = nullptr;
+    }
     streams_.clear();
     file_extra_.clear();
     memset(&file_info_, 0, sizeof file_info_);
@@ -895,7 +964,7 @@ HRESULT WINAPI AviFileImpl::PersistTearOff::IsDirty()
 
 HRESULT WINAPI AviFileImpl::PersistTearOff::Load(const WCHAR *pszFileName, DWORD dwMode)
 {
-    return parent_->open_file(pszFileName, (UINT)dwMode);
+    return parent_->open_file(pszFileName, (UINT)dwMode, true);
 }
 
 HRESULT WINAPI AviFileImpl::PersistTearOff::Save(const WCHAR *pszFileName, BOOL fRemember)
@@ -1052,7 +1121,7 @@ void AviFileImpl::recompute_file_info_locked()
     }
 }
 
-HRESULT AviFileImpl::open_file(const WCHAR *path, UINT mode)
+HRESULT AviFileImpl::open_file(const WCHAR *path, UINT mode, bool from_persist_load)
 {
     if (!path || !path[0]) return AVIERR_BADPARAM_;
 
@@ -1064,7 +1133,9 @@ HRESULT AviFileImpl::open_file(const WCHAR *path, UINT mode)
 
     bool create = (mode & OF_CREATE_) != 0;
     UINT access = mode & 0x3u;
-    bool write  = create || access == OF_WRITE_ || access == OF_READWRITE_;
+    bool write  = from_persist_load
+        ? (access == OF_WRITE_ || access == OF_READWRITE_)
+        : (create || access == OF_WRITE_ || access == OF_READWRITE_);
 
     int oflags = O_CLOEXEC;
     if (create) oflags |= O_RDWR | O_CREAT | O_TRUNC;
@@ -1223,7 +1294,6 @@ HRESULT AviFileImpl::parse_strl_locked(uint64_t start, uint64_t end)
     }
 
     if (!have_strh || !have_strf) return AVIERR_BADFORMAT_;
-    if (sd.info.dwSampleSize > MAX_CHUNK_BYTES) return AVIERR_BADFORMAT_;
 
     /* Validate basic format consistency for video/audio */
     if (sd.info.fccType == STREAMTYPE_VIDEO) {
@@ -1231,11 +1301,9 @@ HRESULT AviFileImpl::parse_strl_locked(uint64_t start, uint64_t end)
     } else if (sd.info.fccType == STREAMTYPE_AUDIO) {
         if (sd.format.size() < 16) return AVIERR_BADFORMAT_; /* PCWAVEFORMAT / WAVEFORMATEX */
         WORD block_align = rd_le16(sd.format.data() + 12);
-        if (sd.info.dwSampleSize == 0 && block_align > 0) {
-            WORD tag = rd_le16(sd.format.data() + 0);
-            if (tag == 1 /* WAVE_FORMAT_PCM */) sd.info.dwSampleSize = block_align;
-        }
+        if (block_align > 0) sd.info.dwSampleSize = block_align;
     }
+    if (sd.info.dwSampleSize > MAX_CHUNK_BYTES) return AVIERR_BADFORMAT_;
 
     streams_.push_back(std::move(sd));
     return AVIERR_OK_;
@@ -2010,8 +2078,12 @@ HRESULT WINAPI AviFileImpl::GetStream(IAVIStream_ **ppStream, DWORD fccType, LON
         if (streams_[i].deleted) continue;
         if (fccType != STREAMTYPE_ANY && streams_[i].info.fccType != fccType) continue;
         if (seen == lParam) {
-            AviStreamImpl *st = new (std::nothrow) AviStreamImpl(this, i);
-            if (!st) return AVIERR_MEMORY_;
+            if (!streams_[i].stream_obj) {
+                streams_[i].stream_obj = new (std::nothrow) AviStreamImpl(this, i);
+                if (!streams_[i].stream_obj) return AVIERR_MEMORY_;
+            }
+            AviStreamImpl *st = streams_[i].stream_obj;
+            st->AddRef();
             *ppStream = st;
             return AVIERR_OK_;
         }
@@ -2049,6 +2121,8 @@ HRESULT WINAPI AviFileImpl::CreateStream(IAVIStream_ **ppStream, AVISTREAMINFOW_
         streams_.pop_back();
         return AVIERR_MEMORY_;
     }
+    streams_[idx].stream_obj = st;
+    st->AddRef();
     *ppStream = st;
     return AVIERR_OK_;
 }
@@ -2149,43 +2223,48 @@ HRESULT WINAPI AviFileImpl::DeleteStream(DWORD fccType, LONG lParam)
 
 AviStreamImpl::AviStreamImpl(AviFileImpl *file, size_t idx) : file_(file), stream_idx_(idx)
 {
-    file_->AddRef();
-    __atomic_add_fetch(&g_live_objects, 1, __ATOMIC_RELAXED);
 }
 
 AviStreamImpl::~AviStreamImpl()
 {
-    if (file_) file_->Release();
-    __atomic_sub_fetch(&g_live_objects, 1, __ATOMIC_RELAXED);
 }
 
 HRESULT WINAPI AviStreamImpl::QueryInterface(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
-    if (iid == IID_IUnknown || iid == IID_IAVIStream_) {
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (*piid == IID_IUnknown || *piid == IID_IAVIStream_) {
         AddRef();
         *out = static_cast<IAVIStream_ *>(this);
         return S_OK;
     }
-    if (iid == IID_IAVIStreaming_) {
+    if (*piid == IID_IAVIStreaming_) {
         AddRef();
         *out = static_cast<IAVIStreaming_ *>(&streaming_);
         return S_OK;
     }
-    *out = nullptr;
     return E_NOINTERFACE;
 }
 
 ULONG WINAPI AviStreamImpl::AddRef()
 {
-    return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+    LONG prev = __atomic_fetch_add(&refs_, 1, __ATOMIC_ACQ_REL);
+    if (prev == 0 && file_) file_->AddRef();
+    return (ULONG)(prev + 1);
 }
 
 ULONG WINAPI AviStreamImpl::Release()
 {
-    LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-    if (r == 0) delete this;
-    return (ULONG)r;
+    LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (cur <= 0) return (ULONG)-1;
+        if (__atomic_compare_exchange_n(&refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (cur == 1 && file_) file_->Release();
+            return (ULONG)(cur - 1);
+        }
+    }
 }
 
 HRESULT WINAPI AviStreamImpl::Create(LONG_PTR lParam1, LONG_PTR lParam2)
@@ -4502,20 +4581,38 @@ void *WINAPI AviGetFrameImpl::GetFrame(LONG lPos)
 
 /* ================================================================== COM ClassFactory & servers */
 
-static HRESULT create_avi_file(const GUID &iid, void **out)
+static HRESULT create_avi_file_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    AviFileImpl *f = new (std::nothrow) AviFileImpl(false);
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
+    AviFileImpl *f = new (std::nothrow) AviFileImpl(false, outer);
     if (!f) return E_OUTOFMEMORY;
-    HRESULT hr = f->QueryInterface(iid, out);
+    if (outer) {
+        *out = f->inner_unknown();
+        return S_OK;
+    }
+    HRESULT hr = f->QueryInterface(*piid, out);
     f->Release();
     return hr;
 }
 
-static HRESULT create_wav_file(const GUID &iid, void **out)
+static HRESULT create_wav_file_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    AviFileImpl *f = new (std::nothrow) AviFileImpl(true);
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
+    AviFileImpl *f = new (std::nothrow) AviFileImpl(true, outer);
     if (!f) return E_OUTOFMEMORY;
-    HRESULT hr = f->QueryInterface(iid, out);
+    if (outer) {
+        *out = f->inner_unknown();
+        return S_OK;
+    }
+    HRESULT hr = f->QueryInterface(*piid, out);
     f->Release();
     return hr;
 }
@@ -4564,9 +4661,9 @@ public:
     {
         if (!ppvObject) return E_POINTER;
         *ppvObject = nullptr;
+        if (clsid_ == CLSID_AVIFile_) return create_avi_file_agg(pUnkOuter, riid, ppvObject);
+        if (clsid_ == CLSID_WAVFile_) return create_wav_file_agg(pUnkOuter, riid, ppvObject);
         if (pUnkOuter) return CLASS_E_NOAGGREGATION;
-        if (clsid_ == CLSID_AVIFile_) return create_avi_file(riid, ppvObject);
-        if (clsid_ == CLSID_WAVFile_) return create_wav_file(riid, ppvObject);
         if (clsid_ == CLSID_ICMStream_ || clsid_ == CLSID_ACMStream_) return create_compressed_stream(riid, ppvObject);
         return REGDB_E_CLASSNOTREG;
     }
@@ -5491,8 +5588,8 @@ static HRESULT WINAPI tt_EditStreamSetNameA(IAVIStream_ *pavi, const char *lpszN
 
 /* ================================================================== COM & Export registration */
 
-TT_COM_CLASS(AVIFile, CLSID_AVIFile_, create_avi_file)
-TT_COM_CLASS(WAVFile, CLSID_WAVFile_, create_wav_file)
+TT_COM_CLASS_AGG(AVIFile, CLSID_AVIFile_, create_avi_file_agg)
+TT_COM_CLASS_AGG(WAVFile, CLSID_WAVFile_, create_wav_file_agg)
 TT_COM_CLASS(ICMStream, CLSID_ICMStream_, create_compressed_stream)
 TT_COM_CLASS(ACMStream, CLSID_ACMStream_, create_compressed_stream)
 
