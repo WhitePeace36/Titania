@@ -122,16 +122,33 @@ NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool
                        bool inherit, bool track_access, DWORD access, SIZE_T stack, SIZE_T max_stack, CLIENT_ID_ *cid_out, void **teb_out)
 {
     if (!out) return ST_ACCESS_VIOLATION;
-    tt::Ref pr; bool self = false;
-    if (NTSTATUS st = process_ref(process, pr, &self)) return st;
-    if (!self) return ST_ACCESS_DENIED;
-    if (process != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(process, 0x0002 /* PROCESS_CREATE_THREAD */))
-        return ST_ACCESS_DENIED;
+    pid_t rpid = 0;
+    if (NTSTATUS st = tt_vm_target_nt(process, 0x0002 /* PROCESS_CREATE_THREAD */, &rpid)) return st;
     if (!start) return ST_ACCESS_VIOLATION;
-    DWORD tid = 0, err = 0;
     DWORD ct_flags = ((suspended || hide_dbg) ? 4u /* CREATE_SUSPENDED */ : 0u) |
                      (max_stack ? 0x10000u /* STACK_SIZE_PARAM_IS_A_RESERVATION */ : 0u);
     SIZE_T req_stack = max_stack ? max_stack : stack;
+    if (rpid) {
+        uint64_t rtid = 0;
+        NTSTATUS ntst = 0;
+        DWORD rprot = (hide_dbg ? 1u : 0u) | (suspended ? 2u : 0u);
+        DWORD err = tt_hbroker_vm(rpid, TT_VM_CREATE_THREAD, (uintptr_t)start, (uintptr_t)arg, ct_flags, rprot,
+                                  (uint64_t)req_stack, &rtid, NULL, &ntst);
+        if (err) {
+            return ntst ? ntst :
+                   err == ERROR_NOT_SUPPORTED ? ST_NOT_SUPPORTED :
+                   err == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED :
+                   err == ERROR_INVALID_PARAMETER ? ST_INVALID_PARAMETER : ST_NO_MEMORY;
+        }
+        HANDLE h = tt_rthread_open_access((DWORD)rpid, (DWORD)rtid, tt_thread_rights(track_access ? access : 0x1FFFFFu));
+        if (!h) return ST_NO_MEMORY;
+        if (inherit) tt_handle_set_flags(h, 1, 1);
+        if (cid_out) { cid_out->UniqueProcess = (HANDLE)(ULONG_PTR)rpid; cid_out->UniqueThread = (HANDLE)(ULONG_PTR)rtid; }
+        if (teb_out) *teb_out = NULL;
+        *out = h;
+        return ST_SUCCESS;
+    }
+    DWORD tid = 0, err = 0;
     /* If HIDE_FROM_DEBUGGER is requested, start suspended so dbg_hidden is set before the thread runs. */
     HANDLE h = tt_thread_create_internal(req_stack, (DWORD (WINAPI *)(void *))start, arg, ct_flags, &tid, &err);
     if (!h) {

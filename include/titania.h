@@ -1651,7 +1651,7 @@ void tt_crt_thread_module_release(tt_thread *t);   /* misc.cpp: a _beginthread[e
 struct tt_vm_mbi { uint64_t base, alloc_base, size; uint32_t alloc_prot, state, protect, type; };
 /* MEMORY_REGION_INFORMATION of either runtime (32/64-bit cross-arch safe layout) */
 struct tt_vm_region { uint64_t alloc_base, region_size, commit_size; uint32_t alloc_prot, region_type; };
-enum { TT_VM_ALLOC = 1, TT_VM_FREE = 2, TT_VM_PROTECT = 3, TT_VM_QUERY = 4, TT_VM_HCOUNT = 5, TT_VM_IL = 6, TT_VM_GEN = 7, TT_VM_PINFO = 8, TT_VM_MAPPED_NAME = 9, TT_VM_REGION = 10 };   /* IL: the process's integrity RID in *out */
+enum { TT_VM_ALLOC = 1, TT_VM_FREE = 2, TT_VM_PROTECT = 3, TT_VM_QUERY = 4, TT_VM_HCOUNT = 5, TT_VM_IL = 6, TT_VM_GEN = 7, TT_VM_PINFO = 8, TT_VM_MAPPED_NAME = 9, TT_VM_REGION = 10, TT_VM_CREATE_THREAD = 11 };   /* IL: the process's integrity RID in *out */
 #ifdef __cplusplus
 /* TEB-free local mapped filename lookup (NT path, e.g. \Device\HarddiskVolume1\...): 0 or NTSTATUS */
 NTSTATUS tt_local_mapped_filename(const void *addr, std::u16string *out);
@@ -1678,6 +1678,7 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
 /* the process a memory call names (kernel32.cpp): 0 and *pid (0: this process), or the Win32 error (not a process
  * handle, `need` not granted) */
 DWORD tt_vm_target(HANDLE process, DWORD need, pid_t *pid);
+NTSTATUS tt_vm_target_nt(HANDLE process, DWORD need, pid_t *pid);
 bool tt_process_is_self(const tt_object *o);   /* spawn.cpp: a process object of this process (not of an ended one that had our pid) */
 /* writes process memory (kernel32_ext.cpp): 0 or the Win32 error; unprotect: WriteProcessMemory's PAGE_EXECUTE(_READ)
  * handling, else NtWriteVirtualMemory's */

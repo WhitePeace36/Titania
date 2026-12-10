@@ -562,7 +562,7 @@ bool serve(int c, bool need_pidfd)
             a.ntst = (uint32_t)st;
             a.addr = (uint64_t)(uintptr_t)fb;
             a.size = (uint64_t)fs;
-            err = !st ? 0 : st == (NTSTATUS)0xC000000D ? ERROR_INVALID_PARAMETER : 487 /* ERROR_INVALID_ADDRESS */;
+            err = !st ? 0 : (st == (NTSTATUS)0xC000000D || st == (NTSTATUS)0xC00000F1 || st == (NTSTATUS)0xC00000F2) ? ERROR_INVALID_PARAMETER : 487 /* ERROR_INVALID_ADDRESS */;
             break;
         }
         case TT_VM_PROTECT: {
@@ -581,6 +581,30 @@ bool serve(int c, bool need_pidfd)
             break;
         }
         case TT_VM_HCOUNT: a.addr = (uint64_t)tt_handle_enum(NULL, 0, false); break;
+        case TT_VM_CREATE_THREAD: {
+            if (m.access != (TT_64 ? 0x8664u : 0x14Cu)) { err = ERROR_NOT_SUPPORTED; a.ntst = 0xC00000BBu; break; }
+            if (!q.addr) { err = 998 /* ERROR_NOACCESS */; a.ntst = 0xC0000005u; break; }
+            if (q.hi != (uint64_t)(SIZE_T)q.hi) { err = ERROR_INVALID_PARAMETER; a.ntst = 0xC000000Du; break; }
+            DWORD tid = 0, cerr = 0;
+            HANDLE th = tt_thread_create_internal((SIZE_T)q.hi, (DWORD (WINAPI *)(void *))(uintptr_t)q.addr,
+                                                  (void *)(uintptr_t)q.size, q.type, &tid, &cerr);
+            if (!th) {
+                err = cerr ? cerr : ERROR_NOT_ENOUGH_MEMORY;
+                a.ntst = err == ERROR_ACCESS_DENIED ? 0xC0000022u : err == ERROR_INVALID_PARAMETER ? 0xC000000Du : 0xC0000017u;
+                break;
+            }
+            if (q.prot & 1u /* HIDE_FROM_DEBUGGER */) {
+                tt::Ref tr = tt::handle(th, TT_OBJ_THREAD);
+                if (tr && tr->u.thread.t) tr->u.thread.t->dbg_hidden = true;
+                if (!(q.prot & 2u /* caller_suspended */)) {
+                    DWORD prev = 0;
+                    tt_thread_op_by_id(tid, TT_MT_RESUME, 0, NULL, &prev, NULL);
+                }
+            }
+            tt_handle_close(th);
+            a.addr = (uint64_t)tid;
+            break;
+        }
         case TT_VM_MAPPED_NAME: {
             std::u16string nt;
             NTSTATUS st = tt_local_mapped_filename(addr, &nt);

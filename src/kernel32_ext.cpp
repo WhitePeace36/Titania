@@ -2967,18 +2967,10 @@ static __attribute__((noinline)) WINAPI void *resolve_nt_create_thread_ex(void *
     }
     return tt_builtin_lookup("ntdll", "NtCreateThreadEx");
 }
-static __attribute__((noinline, cold)) WINAPI BOOL check_same_process(HANDLE p)
-{
-    typedef DWORD (WINAPI *gpid_t)(HANDLE);
-    static void *gpid_slot_; gpid_t const gpid = (gpid_t)tt_cached_builtin(&gpid_slot_, "kernel32", "GetProcessId");
-    return gpid(p) == (DWORD)getpid();
-}
-/* only into the current process: there is no way to start a thread inside another Titania */
+/* Current or another same-architecture Titania process (via NtCreateThreadEx -> hbroker). */
 static WINAPI HANDLE tt_CreateRemoteThreadEx(HANDLE p, void *sa, SIZE_T stack, void *start, void *param, DWORD flags, void *attrs, DWORD *tid)
 {
     (void)attrs;
-    if (__builtin_expect(p != (HANDLE)(LONG_PTR)-1, 0) && !check_same_process(p))
-        return (HANDLE)(ULONG_PTR)set_error_ret(ERROR_ACCESS_DENIED, 0);
     struct sec_attr_ { DWORD len; void *sd; BOOL inherit; };
     struct oa_ { ULONG len; HANDLE root; void *name; ULONG attrs; void *sd, *sqos; };
     struct cid_ { HANDLE proc, thr; };
