@@ -7,8 +7,10 @@
 #include "com.h"
 #include "titania.h"
 
+#include <atomic>
 #include <stdint.h>
 #include <string>
+#include <utility>
 #include <vector>
 
 using wstr = std::basic_string<WCHAR>;
@@ -228,8 +230,13 @@ struct Loc {
     wstr path;            /* Fs: the Windows path (a drive with its backslash) */
     wstr parse;           /* what is not in the file system: "::{GUID}\\::{GUID}" */
     bool dir = true;      /* Fs: the ID list says it is a folder */
+    bool file = false;    /* the last item is a file or folder by its name, no drive, share or GUID item */
     bool fs_path(wstr &out) const;   /* the folder's path; the desktop's is the desktop directory */
 };
+
+/* a program's memory, without a system call */
+inline bool can_read(const void *p, size_t n) { NTSTATUS st; return p && tt_probe_read_range(p, n, &st); }
+inline bool can_write(void *p, size_t n) { NTSTATUS st; return p && tt_probe_write_range(p, n, &st); }
 
 size_t pidl_size(const void *pidl, size_t max = 65536);   /* with the terminator; 0 = no valid list */
 Pidl pidl_copy(const void *pidl);
@@ -246,5 +253,24 @@ HRESULT parse_absolute(const wstr &name, void *pbc, Pidl &out);
 HRESULT display_name(const void *abs, DWORD sigdn, wstr &out);
 DWORD attributes(const Loc &l, DWORD wanted);              /* SFGAO_* */
 IShellFolder2_s32 *new_folder(const Pidl &abs);
+
+/* where a folder or an item is. A program may move it while its other threads read: what they read stays until the
+ * object goes. */
+class Place {
+    struct State { Pidl abs; Loc loc; State *old; };
+    std::atomic<State *> now_{ nullptr };
+public:
+    explicit Place(Pidl abs) { set(std::move(abs)); }
+    Place(const Place &) = delete;
+    ~Place() { for (State *s = now_.load(); s;) { State *old = s->old; delete s; s = old; } }
+    void set(Pidl abs)
+    {
+        Loc l = walk(Loc(), abs.data());
+        auto *n = new State{ std::move(abs), std::move(l), now_.load() };
+        while (!now_.compare_exchange_weak(n->old, n)) {}
+    }
+    const Pidl &abs() const { return now_.load(std::memory_order_acquire)->abs; }
+    const Loc &loc() const { return now_.load(std::memory_order_acquire)->loc; }
+};
 
 } // namespace tt_shell

@@ -67,7 +67,7 @@ constexpr DWORD NO_ATTRS = 0xFFFFFFFFu, A_DIR = 0x10;
 enum : DWORD {
     SFGAO_CANCOPY = 1, SFGAO_CANMOVE = 2, SFGAO_CANLINK = 4, SFGAO_STORAGE = 8, SFGAO_CANRENAME = 0x10, SFGAO_CANDELETE = 0x20,
     SFGAO_HASPROPSHEET = 0x40, SFGAO_DROPTARGET = 0x100, SFGAO_LINK = 0x10000, SFGAO_READONLY = 0x40000,
-    SFGAO_HIDDEN = 0x80000, SFGAO_STREAM = 0x400000, SFGAO_STORAGEANCESTOR = 0x800000, SFGAO_VALIDATE = 0x1000000,
+    SFGAO_HIDDEN = 0x80000, SFGAO_STREAM = 0x400000, SFGAO_STORAGEANCESTOR = 0x800000, SFGAO_VALIDATE = 0x1000000, SFGAO_REMOVABLE = 0x2000000,
     SFGAO_FILESYSANCESTOR = 0x10000000, SFGAO_FOLDER = 0x20000000, SFGAO_FILESYSTEM = 0x40000000, SFGAO_HASSUBFOLDER = 0x80000000,
     SFGAO_CAPABILITYMASK = 0x177,
 };
@@ -88,7 +88,7 @@ static const Virtual virtuals[] = {
     { &CLSID_MyDocuments_, &KF_Documents_, 0x05, u"Documents", 0, nullptr, false },
     { &CLSID_UsersFiles_, &KF_UsersFiles_, -1, u"", 0, nullptr, false },
     { &CLSID_Libraries_, &KF_Libraries_, -1, u"Libraries", VIRT, nullptr, false },
-    { &CLSID_Network_, &KF_Network_, 0x12, u"Network", VIRT | SFGAO_HASSUBFOLDER, nullptr, false },
+    { &CLSID_Network_, &KF_Network_, 0x12, u"Network", VIRT | SFGAO_HASSUBFOLDER | SFGAO_FILESYSANCESTOR | SFGAO_DROPTARGET | SFGAO_CANRENAME, nullptr, false },
     { &CLSID_Internet_, &KF_Internet_, 0x01, u"Internet Explorer", SFGAO_CANLINK | SFGAO_HASPROPSHEET, nullptr, false },
     { &CLSID_ControlPanel_, &KF_ControlPanel_, 0x03, u"Control Panel", SFGAO_CANLINK | SFGAO_FOLDER | SFGAO_HASSUBFOLDER, &CLSID_MyComputer_, false },
     { &CLSID_Printers_, &KF_Printers_, 0x04, u"Printers", VIRT, &CLSID_ControlPanel_, false },
@@ -112,11 +112,18 @@ static DWORD last_error()
     auto fn = TT_BUILTIN_FN("kernel32", GetLastError, DWORD);
     return fn ? fn() : 2;
 }
+static HRESULT last_hr()   /* for a missing folder on the way too: Windows looks up one component at a time */
+{
+    DWORD e = last_error();
+    return e == 2 || e == 3 || !e ? HR_FILE_NOT_FOUND : (HRESULT)(0x80070000u | (e & 0xFFFF));
+}
 static wstr csidl_path(int csidl)
 {
     auto fn = TT_BUILTIN_FN("shell32", SHGetFolderPathW, HRESULT, HWND, int, HANDLE, DWORD, WCHAR *);
     WCHAR buf[1024] = {};
-    return fn && fn(nullptr, csidl, nullptr, 0, buf) == S_OK ? wstr(buf) : wstr();
+    wstr p = fn && fn(nullptr, csidl, nullptr, 0, buf) == S_OK ? wstr(buf) : wstr();
+    while (p.size() > 3 && p.back() == u'\\') p.pop_back();   /* a redirected folder may be stored with one */
+    return p;
 }
 static wstr desktop_dir() { return csidl_path(0x10); }
 static wstr full_path(const wstr &p)
@@ -139,26 +146,32 @@ static wstr base_name(const wstr &p)
     size_t i = p.find_last_of(u'\\');
     return i == wstr::npos ? p : p.substr(i + 1);
 }
-/* FindFirstFile over "dir\*" until fn returns false */
-template <class F> static void each_file(const wstr &dir, F fn)
+/* FindFirstFile over "dir\*" until fn returns false; false = there is no such folder */
+template <class F> static bool each_file(const wstr &dir, F fn)
 {
     auto first = TT_BUILTIN_FN("kernel32", FindFirstFileW, HANDLE, const WCHAR *, WIN32_FIND_DATAW_s32 *);
     auto next = TT_BUILTIN_FN("kernel32", FindNextFileW, BOOL, HANDLE, WIN32_FIND_DATAW_s32 *);
     auto close = TT_BUILTIN_FN("kernel32", FindClose, BOOL, HANDLE);
-    if (!first || !next || !close || dir.empty()) return;
+    if (!first || !next || !close || dir.empty()) return false;
     WIN32_FIND_DATAW_s32 fd = {};
     HANDLE h = first(join(dir, W(u"*")).c_str(), &fd);
-    if (h == (HANDLE)(intptr_t)-1) return;
+    if (h == (HANDLE)(intptr_t)-1) return last_error() == 2;   /* an empty root */
     do {
         fd.cFileName[259] = 0;
         wstr n(fd.cFileName);
         if (n != W(u".") && n != W(u"..") && !fn(n, fd)) break;
     } while (next(h, &fd));
     close(h);
+    return true;
 }
 static bool is_drive(const wstr &p)
 {
     return p.size() >= 2 && p[1] == u':' && (p[0] | 0x20) >= u'a' && (p[0] | 0x20) <= u'z';
+}
+static wstr drive_root(wstr p)   /* "C:" names the drive here, not its current directory */
+{
+    if (p.size() == 2 && is_drive(p)) p += u'\\';
+    return p;
 }
 static bool is_unc(const wstr &p) { return p.size() > 2 && p[0] == u'\\' && p[1] == u'\\' && p[2] != u'\\'; }
 
@@ -172,6 +185,20 @@ static int icmp(const wstr &a, const wstr &b)
     return a.size() < b.size() ? -1 : a.size() > b.size();
 }
 
+static bool starts(const wstr &s, const char16_t *prefix)
+{
+    size_t n = std::char_traits<char16_t>::length(prefix);
+    return s.size() >= n && !icmp(s.substr(0, n), W(prefix));
+}
+
+/* "scheme:..."; one letter is a drive */
+static bool is_url(const wstr &p)
+{
+    size_t n = 0;
+    while (n < p.size() && (((p[n] | 0x20) >= u'a' && (p[n] | 0x20) <= u'z') || (n && (p[n] == u'+' || p[n] == u'-' || p[n] == u'.' || (p[n] >= u'0' && p[n] <= u'9'))))) n++;
+    return n > 1 && n < p.size() && p[n] == u':' && p.size() < 0x7000;
+}
+
 bool Loc::fs_path(wstr &out) const
 {
     if (kind == Ns::Desktop) out = desktop_dir();
@@ -183,9 +210,9 @@ bool Loc::fs_path(wstr &out) const
 /* ------------------------------------------------------------------ items */
 
 struct Item {
-    enum Type { Other, Reg, Drive, File, Share } type = Other;
+    enum Type { Other, Reg, Drive, File, Share, Url } type = Other;
     GUID guid = {};
-    wstr name;          /* Drive: "C:\", File: the name, Share: "\\server\share" */
+    wstr name;          /* Drive: "C:\", File: the name, Share: "\\server\share", Url: the URL */
     bool dir = false;
 };
 /* the item at p: measured, so its cb bytes are there */
@@ -213,6 +240,11 @@ static Item decode(const uint8_t *p)
         for (size_t i = 6; i + 1 < cb; i += 2) { WCHAR c; memcpy(&c, p + i, 2); if (!c) break; it.name += c; }
         if (is_unc(it.name)) it.type = Item::Share;
         it.dir = true;
+    } else if (t == 0x61 && cb >= 8 && (p[3] & 0x80)) {   /* a Unicode URL after a block of data */
+        uint16_t skip;
+        memcpy(&skip, p + 4, 2);
+        for (size_t i = 6 + (size_t)skip; i + 1 < cb; i += 2) { WCHAR c; memcpy(&c, p + i, 2); if (!c) break; it.name += c; }
+        if (!it.name.empty()) it.type = Item::Url;
     }
     return it;
 }
@@ -226,6 +258,13 @@ static void put_reg(Pidl &b, const GUID &g, uint8_t type)
     if (type >= 0x70) b[at + 3] = 0x80;
     memcpy(&b[b.size() - 16], &g, 16);
 }
+static void put_url(Pidl &b, const wstr &url)
+{
+    size_t at = b.size(), cb = 6 + (url.size() + 1) * 2;
+    b.resize(at + cb, 0);
+    b[at] = (uint8_t)cb; b[at + 1] = (uint8_t)(cb >> 8); b[at + 2] = 0x61; b[at + 3] = 0x80;
+    memcpy(&b[at + 6], url.data(), url.size() * 2);
+}
 static void put_end(Pidl &b) { b.push_back(0); b.push_back(0); }
 static void put_virtual(Pidl &b, const Virtual &v)
 {
@@ -238,12 +277,20 @@ size_t pidl_size(const void *pidl, size_t max)
 {
     const uint8_t *p = (const uint8_t *)pidl;
     if (!p) return 0;
+    uintptr_t ok = 0;   /* the memory up to here was readable: one probe per page */
+    auto readable = [&ok](const uint8_t *a, size_t n) {
+        uintptr_t end = (uintptr_t)a + n;
+        if (end <= ok && end >= (uintptr_t)a) return true;
+        if (!can_read(a, n)) return false;
+        ok = ((end - 1) | 4095) + 1;
+        return true;
+    };
     for (size_t off = 0; off + 2 <= max;) {
         uint16_t cb;
-        if (!tt_mem_readable(p + off, 2)) return 0;
+        if (!readable(p + off, 2)) return 0;
         memcpy(&cb, p + off, 2);
         if (!cb) return off + 2;
-        if (cb < 2 || off + cb + 2 > max || !tt_mem_readable(p + off, cb)) return 0;
+        if (cb < 2 || off + cb + 2 > max || !readable(p + off, cb)) return 0;
         off += cb;
     }
     return 0;
@@ -290,12 +337,15 @@ static Pidl file_item(const WIN32_FIND_DATAW_s32 &fd)
                      (uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32 | fd.ftLastWriteTime.dwLowDateTime);
 }
 
-Pidl pidl_for_path(const wstr &given, int dir)
+/* found: what is there, nullptr = it need not exist */
+static Pidl path_list(const wstr &given, int dir, bool *found)
 {
     wstr p = given;
-    if (p.size() >= 4 && p.compare(0, 4, W(u"\\\\?\\")) == 0) p.erase(0, 4);
+    if (starts(p, u"\\\\?\\UNC\\")) p.erase(2, 6);
+    else if (starts(p, u"\\\\?\\")) p.erase(0, 4);
     for (WCHAR &c : p) if (c == u'/') c = u'\\';
-    if (p.size() == 2 && is_drive(p)) p += u'\\';
+    p = drive_root(p);
+    if (found) *found = false;
     if (p.empty() || p.size() > 0x2000) return Pidl();
     DWORD size = 0;
     uint64_t wtime = 0;
@@ -304,6 +354,7 @@ Pidl pidl_for_path(const wstr &given, int dir)
         auto fn = TT_BUILTIN_FN("kernel32", GetFileAttributesExW, BOOL, const WCHAR *, int, void *);
         dir = 0;
         if (fn && fn(p.c_str(), 0, &fa)) {
+            if (found) *found = true;
             dir = (fa.attrs & A_DIR) != 0;
             size = fa.lo;
             wtime = (uint64_t)fa.w.dwHighDateTime << 32 | fa.w.dwLowDateTime;
@@ -333,6 +384,7 @@ Pidl pidl_for_path(const wstr &given, int dir)
     put_end(b);
     return b;
 }
+Pidl pidl_for_path(const wstr &path, int dir) { return path_list(path, dir, nullptr); }
 bool pidl_for_csidl(int csidl, Pidl &out)
 {
     if (csidl == 0) { out = pidl_desktop(); return true; }
@@ -359,7 +411,7 @@ static int item_compare(const uint8_t *a, const uint8_t *b)
     case Item::File:
         if (x.dir != y.dir) return x.dir ? -1 : 1;   /* folders first */
         return icmp(x.name, y.name);
-    case Item::Drive: case Item::Share: return icmp(x.name, y.name);
+    case Item::Drive: case Item::Share: case Item::Url: return icmp(x.name, y.name);
     case Item::Other: break;
     }
     int r = memcmp(a, b, ca < cb ? ca : cb);
@@ -377,6 +429,7 @@ static wstr guid_text(const GUID &g)
 
 static void step(Loc &l, const Item &it)
 {
+    l.file = it.type == Item::File;
     switch (it.type) {
     case Item::Reg:
         l.parse = (l.kind == Ns::Desktop ? wstr() : l.parse + W(u"\\")) + guid_text(it.guid);
@@ -393,7 +446,12 @@ static void step(Loc &l, const Item &it)
         return;
     }
     case Item::Drive: case Item::Share:
+        if (l.kind != Ns::Desktop && (it.type == Item::Drive ? l.kind != Ns::Computer : l.guid != CLSID_Network_)) break;
         l.kind = Ns::Fs; l.path = it.name; l.dir = true;
+        return;
+    case Item::Url:
+        if (l.kind != Ns::Desktop) break;
+        l.kind = Ns::Virtual; l.guid = CLSID_Internet_; l.parse = it.name; l.dir = false;
         return;
     case Item::Other: break;
     }
@@ -459,7 +517,11 @@ HRESULT display_name(const void *abs, DWORD sigdn, wstr &out)
         return l.fs_path(out) ? S_OK : E_INVALIDARG;
     case 0x80068000: { /* SIGDN_URL */
         wstr p;
-        if (!l.fs_path(p)) return E_NOTIMPL;
+        if (!l.fs_path(p)) {
+            if (!is_url(l.parse)) return E_NOTIMPL;
+            out = l.parse;
+            return S_OK;
+        }
         auto fn = TT_BUILTIN_FN("shlwapi", UrlCreateFromPathW, HRESULT, const WCHAR *, WCHAR *, DWORD *, DWORD);
         std::vector<WCHAR> b(p.size() * 3 + 32);
         DWORD n = (DWORD)b.size();
@@ -492,12 +554,18 @@ DWORD attributes(const Loc &l, DWORD wanted)
     DWORD fa = file_attrs(l.path);
     if (fa == NO_ATTRS) fa = l.dir ? A_DIR : 0;
     DWORD a = SFGAO_CAPABILITYMASK | SFGAO_FILESYSTEM;
+    /* a drive, a share and a folder with an item of its own (Documents) are not moved or deleted through it */
+    if (!l.file) a &= ~(SFGAO_CANMOVE | SFGAO_CANDELETE | (l.path.size() > 3 ? (DWORD)SFGAO_CANRENAME : 0));
     if (fa & 1) a |= SFGAO_READONLY;
     if (fa & 2) a |= SFGAO_HIDDEN;
     if (fa & A_DIR) {
         a |= SFGAO_STORAGE | SFGAO_STORAGEANCESTOR | SFGAO_FOLDER | SFGAO_FILESYSANCESTOR;
-        if (l.path.size() == 3) a = (a & ~(SFGAO_CANMOVE | SFGAO_CANDELETE)) | SFGAO_HASSUBFOLDER;   /* a drive */
-        else if (wanted & SFGAO_HASSUBFOLDER)
+        if (l.path.size() == 3) {   /* a drive */
+            a |= SFGAO_HASSUBFOLDER;
+            auto type = TT_BUILTIN_FN("kernel32", GetDriveTypeW, UINT, const WCHAR *);
+            UINT t = type ? type(l.path.c_str()) : 0;
+            if (t == 2 /* DRIVE_REMOVABLE */ || t == 5 /* DRIVE_CDROM */) a |= SFGAO_REMOVABLE;
+        } else if (wanted & SFGAO_HASSUBFOLDER)
             each_file(l.path, [&](const wstr &, const WIN32_FIND_DATAW_s32 &fd) {
                 if ((fd.dwFileAttributes & (A_DIR | 2)) == A_DIR) a |= SFGAO_HASSUBFOLDER;
                 return !(a & SFGAO_HASSUBFOLDER);
@@ -528,14 +596,17 @@ static DWORD answer(const Loc &l, DWORD asked)
 static bool bind_find_data(void *pbc, WIN32_FIND_DATAW_s32 &fd)
 {
     auto *bc = (IBindCtx_s32 *)pbc;
-    if (!bc || !tt_mem_readable(bc, sizeof(void *))) return false;
+    if (!bc || !can_read(bc, sizeof(void *))) return false;
     tt::IUnknown *u = nullptr;
     if (bc->GetObjectParam(W(u"File System Bind Data"), &u) < 0 || !u) return false;
     IFileSystemBindData_s32 *d = nullptr;
-    HRESULT hr = u->QueryInterface(IID_IFileSystemBindData_, (void **)&d);
-    if (hr >= 0 && d) { memset(&fd, 0, sizeof fd); hr = d->GetFindData(&fd); d->Release(); }
+    u->QueryInterface(IID_IFileSystemBindData_, (void **)&d);
     u->Release();
-    return hr >= 0;
+    if (!d) return false;
+    memset(&fd, 0, sizeof fd);
+    if (d->GetFindData(&fd) < 0) memset(&fd, 0, sizeof fd);   /* that the object is there is enough */
+    d->Release();
+    return true;
 }
 
 /* an absolute Windows path -> its list; the file must exist unless the bind context describes it */
@@ -544,46 +615,83 @@ static HRESULT parse_path(const wstr &path, void *pbc, Pidl &out)
     WIN32_FIND_DATAW_s32 fd;
     if (bind_find_data(pbc, fd)) out = pidl_for_path(path, (fd.dwFileAttributes & A_DIR) != 0);
     else {
-        DWORD fa = file_attrs(path);
-        if (fa == NO_ATTRS) return HR_FILE_NOT_FOUND;   /* for a missing folder on the way too */
-        out = pidl_for_path(path);
+        bool found;
+        out = path_list(path, -1, &found);
+        if (!found) return last_hr();
     }
     return out.empty() ? E_INVALIDARG : S_OK;
 }
 
-static bool starts(const wstr &s, const char16_t *prefix)
+/* a name the desktop parses: backslashes only, no empty, "." or ".." component, no "c:name" */
+static bool plain_path(const wstr &p)
 {
-    size_t n = std::char_traits<char16_t>::length(prefix);
-    return s.size() >= n && !icmp(s.substr(0, n), W(prefix));
+    if (p.find(u'/') != wstr::npos || (is_drive(p) && p.size() > 2 && p[2] != u'\\')) return false;
+    for (size_t s = is_unc(p) ? 2 : 0; s < p.size();) {
+        size_t e = p.find(u'\\', s);
+        wstr c = p.substr(s, e == wstr::npos ? e : e - s);
+        if (c.empty() || c == W(u".") || c == W(u"..")) return false;
+        s = e == wstr::npos ? p.size() : e + 1;
+    }
+    return true;
 }
 
-/* "::{GUID}\::{GUID}\rest" */
-static HRESULT parse_guids(const wstr &name, void *pbc, Pidl &out)
+/* the part of an absolute list below the folder `dir` ("" = below My Computer) */
+static Pidl below(const Pidl &abs, const wstr &dir)
+{
+    size_t off = 0, n = abs.size();
+    Loc l;
+    while (off + 2 < n) {
+        uint16_t cb;
+        memcpy(&cb, &abs[off], 2);
+        step(l, decode(&abs[off]));
+        off += cb;
+        if (dir.empty() ? l.kind == Ns::Computer : l.kind == Ns::Fs && !icmp(l.path, dir))
+            return Pidl(abs.begin() + (ptrdiff_t)off, abs.end());
+    }
+    return Pidl();
+}
+
+static bool class_registered(const GUID &g)
+{
+    auto open = TT_BUILTIN_FN("advapi32", RegOpenKeyExW, LONG, HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    auto close = TT_BUILTIN_FN("advapi32", RegCloseKey, LONG, HANDLE);
+    HANDLE k = nullptr;
+    wstr name = wstr(W(u"CLSID\\")) + guid_text(g).substr(2);
+    if (!open || open((HANDLE)(intptr_t)(int32_t)0x80000000 /* HKEY_CLASSES_ROOT */, name.c_str(), 0, 0x20019 /* KEY_READ */, &k)) return false;
+    if (close) close(k);
+    return true;
+}
+
+/* a name below `base` -> the items that lead there from it: "::{GUID}\::{GUID}\rest", in My Computer also "C:\rest" */
+static HRESULT parse_below(const Loc &base, const wstr &name, void *pbc, Pidl &out)
 {
     auto from = TT_BUILTIN_FN("ole32", CLSIDFromString, HRESULT, const WCHAR *, GUID *);
-    out = pidl_desktop();
-    size_t pos = 0;
-    while (pos < name.size()) {
+    out = pidl_desktop();   /* no items yet */
+    Loc l = base;
+    for (size_t pos = 0; pos < name.size();) {
         size_t e = name.find(u'\\', pos);
         wstr part = name.substr(pos, e == wstr::npos ? e : e - pos);
-        wstr rest = name.substr(pos);
         if (!starts(part, u"::")) {
-            /* a file system path below the folder reached */
-            wstr base;
-            Loc l = walk(Loc(), out.data());
-            if (l.kind == Ns::Computer && is_drive(rest)) return parse_path(rest, pbc, out);
-            if (!l.fs_path(base)) return HR_FILE_NOT_FOUND;
-            return parse_path(join(base, rest), pbc, out);
+            /* a file system path from the folder reached */
+            wstr rest = drive_root(name.substr(pos)), dir;
+            bool drive = l.kind == Ns::Computer;
+            if (!plain_path(rest) || (drive && !is_drive(rest))) return E_INVALIDARG;
+            if (!drive && !l.fs_path(dir)) return HR_FILE_NOT_FOUND;
+            Pidl p;
+            HRESULT hr = parse_path(full_path(drive ? rest : join(dir, rest)), pbc, p);
+            if (hr >= 0 && (p = below(p, dir)).size() <= 2) hr = E_INVALIDARG;
+            if (hr >= 0) out = pidl_concat(out, p.data());
+            return hr;
         }
         GUID g;
         if (!from || from(part.c_str() + 2, &g) < 0) return E_INVALIDARG;
         const Virtual *v = find_virtual(g);
+        if (!v && !class_registered(g)) return HR_FILE_NOT_FOUND;
         out.resize(out.size() - 2);
-        bool root = out.empty();
-        uint8_t t = out.size() == 20 ? 0x2E : 0x71;
-        if (root && v) put_virtual(out, *v);
-        else put_reg(out, g, root ? 0x1F : t);
+        if (l.kind == Ns::Desktop && v) put_virtual(out, *v);
+        else put_reg(out, g, l.kind == Ns::Desktop ? 0x1F : l.kind == Ns::Computer ? 0x2E : 0x71);
         put_end(out);
+        l = walk(base, out.data());
         pos = e == wstr::npos ? name.size() : e + 1;
     }
     return S_OK;
@@ -593,7 +701,7 @@ static HRESULT parse_shell_url(const wstr &rest, void *pbc, Pidl &out)
 {
     size_t e = rest.find(u'\\');
     wstr folder = rest.substr(0, e);
-    if (starts(folder, u"::")) return parse_guids(rest, pbc, out);
+    if (starts(folder, u"::")) return parse_below(Loc(), rest, pbc, out);
     static const struct { const char16_t *name; int csidl; } names[] = {
         { u"Desktop", 0 }, { u"ThisPCDesktopFolder", 0x10 }, { u"Personal", 5 }, { u"MyComputerFolder", 0x11 }, { u"RecycleBinFolder", 0xA },
         { u"ControlPanelFolder", 3 }, { u"NetworkPlacesFolder", 0x12 }, { u"PrintersFolder", 4 }, { u"ConnectionsFolder", 0x31 },
@@ -622,26 +730,14 @@ static HRESULT parse_shell_url(const wstr &rest, void *pbc, Pidl &out)
     }
     if (!found) return HR_FILE_NOT_FOUND;
     if (path.empty()) return E_INVALIDARG;
+    if (e != wstr::npos && !plain_path(rest.substr(e + 1))) return E_INVALIDARG;
     return parse_path(e == wstr::npos ? path : join(path, rest.substr(e + 1)), pbc, out);
-}
-
-/* a name the desktop parses: backslashes only, no empty, "." or ".." component, no "c:name" */
-static bool plain_path(const wstr &p)
-{
-    if (p.find(u'/') != wstr::npos || (is_drive(p) && p.size() > 2 && p[2] != u'\\')) return false;
-    for (size_t s = is_unc(p) ? 2 : 0; s < p.size();) {
-        size_t e = p.find(u'\\', s);
-        wstr c = p.substr(s, e == wstr::npos ? e : e - s);
-        if (c.empty() || c == W(u".") || c == W(u"..")) return false;
-        s = e == wstr::npos ? p.size() : e + 1;
-    }
-    return true;
 }
 
 HRESULT parse_absolute(const wstr &name, void *pbc, Pidl &out)
 {
     if (name.empty()) { out = pidl_for_virtual(CLSID_MyComputer_); return S_OK; }
-    if (starts(name, u"::{")) return parse_guids(name, pbc, out);
+    if (starts(name, u"::{")) return parse_below(Loc(), name, pbc, out);
     if (starts(name, u"shell:")) return parse_shell_url(name.substr(6), pbc, out);
     if (starts(name, u"file:")) {
         auto fn = TT_BUILTIN_FN("shlwapi", PathCreateFromUrlW, HRESULT, const WCHAR *, WCHAR *, DWORD *, DWORD);
@@ -650,8 +746,14 @@ HRESULT parse_absolute(const wstr &name, void *pbc, Pidl &out)
         if (!fn || fn(name.c_str(), b.data(), &n, 0) != S_OK) return E_INVALIDARG;
         return parse_path(b.data(), pbc, out);
     }
-    if (!plain_path(name)) return E_INVALIDARG;
-    wstr p = name;
+    wstr p = drive_root(name);
+    if (is_url(p)) {
+        out.clear();
+        put_url(out, p);
+        put_end(out);
+        return S_OK;
+    }
+    if (!plain_path(p)) return E_INVALIDARG;
     if (is_drive(p) || is_unc(p)) return parse_path(full_path(p), pbc, out);
     return parse_path(full_path(join(desktop_dir(), p)), pbc, out);
 }
@@ -672,19 +774,19 @@ public:
     HRESULT WINAPI Next(ULONG celt, void **rgelt, ULONG *fetched) override
     {
         if (fetched) {
-            if (!tt_mem_writable(fetched, sizeof(ULONG))) return E_POINTER;
+            if (!can_write(fetched, sizeof(ULONG))) return E_POINTER;
             *fetched = 0;
         }
         if (celt > 1 && !fetched) return E_INVALIDARG;
         size_t bytes = 0;
-        if (celt && (!rgelt || !tt::checked_mul((size_t)celt, sizeof(void *), &bytes) || !tt_mem_writable(rgelt, bytes)))
+        if (celt && (!rgelt || !tt::checked_mul((size_t)celt, sizeof(void *), &bytes) || !can_write(rgelt, bytes)))
             return E_POINTER;
         ULONG got = 0;
         for (; got < celt && idx_ < items_.size(); got++, idx_++)
             if (!(rgelt[got] = pidl_dup(items_[idx_]))) break;
         if (celt && !got) rgelt[0] = nullptr;
         if (fetched) *fetched = got;
-        return got == celt ? S_OK : S_FALSE;
+        return got || !celt ? S_OK : S_FALSE;   /* a part of them is success too */
     }
     HRESULT WINAPI Skip(ULONG celt) override
     {
@@ -695,7 +797,7 @@ public:
     HRESULT WINAPI Reset() override { idx_ = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumIDList_s32 **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (!out || !can_write(out, sizeof(*out))) return E_POINTER;
         auto *c = new EnumIDListImpl(items_);
         c->idx_ = idx_;
         *out = c;
@@ -741,14 +843,16 @@ static bool dup_text(const wstr &s, STRRET_s32 *out)
 }
 
 class ShellFolderImpl final : public tt::Com<ShellFolderImpl, IShellFolder2_s32> {
+    Place place_;
 public:
-    Pidl abs_;
-    Loc loc_;
-    explicit ShellFolderImpl(Pidl abs) : abs_(std::move(abs)), loc_(walk(Loc(), abs_.data())) {}
+    explicit ShellFolderImpl(Pidl abs) : place_(std::move(abs)) {}
+    const Pidl &abs() const { return place_.abs(); }
+    const Loc &loc() const { return place_.loc(); }
+    void assign(Pidl abs) { place_.set(std::move(abs)); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (!out || !can_write(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (iid == IID_IUnknown || iid == IID_IShellFolder_s32 || iid == IID_IShellFolder2_s32) {
             AddRef();
@@ -764,37 +868,30 @@ public:
 
     HRESULT WINAPI ParseDisplayName(HWND, void *pbc, WCHAR *text, ULONG *eaten, void **ppidl, ULONG *attrs) override
     {
-        if (!ppidl || !tt_mem_writable(ppidl, sizeof(*ppidl))) return E_INVALIDARG;
+        if (!ppidl || !can_write(ppidl, sizeof(*ppidl))) return E_INVALIDARG;
         *ppidl = nullptr;
         size_t len = 0;
         if (!text || !tt_safe_wcsnlen(text, 32760, &len)) return E_INVALIDARG;
         wstr name(text, len);
         Pidl rel;
         HRESULT hr;
-        if (loc_.kind == Ns::Desktop) hr = parse_absolute(name, pbc, rel);
+        if (loc().kind == Ns::Desktop) hr = parse_absolute(name, pbc, rel);
         else if (name.empty()) hr = E_INVALIDARG;
-        else if (loc_.kind == Ns::Fs) {
-            /* items below this folder: a path from here, not out of here */
-            wstr p = full_path(join(loc_.path, name));
-            hr = p.size() > loc_.path.size() ? parse_path(p, pbc, rel) : E_INVALIDARG;
-            if (hr >= 0) rel = below(rel, loc_.path);
-        } else {
-            wstr full = starts(name, u"::{") ? loc_.parse + W(u"\\") + name : name;
-            hr = starts(name, u"::{") ? parse_guids(full, pbc, rel)
-                 : loc_.kind == Ns::Computer && is_drive(name) ? parse_path(full_path(name), pbc, rel) : HR_FILE_NOT_FOUND;
-            if (hr >= 0 && rel.size() > abs_.size() - 2) rel.erase(rel.begin(), rel.begin() + (ptrdiff_t)abs_.size() - 2);
-        }
+        else hr = parse_below(loc(), name, pbc, rel);
         if (hr >= 0 && rel.empty()) hr = E_INVALIDARG;
         if (hr < 0) return hr;
         (void)eaten;   /* Windows leaves it alone */
-        if (attrs && tt_mem_writable(attrs, sizeof(*attrs)) && *attrs) *attrs = answer(child(rel.data()), *attrs);
+        if (attrs && can_write(attrs, sizeof(*attrs)) && *attrs) {
+            Loc l = child(rel.data());
+            *attrs = answer(l, *attrs) | (l.kind == Ns::Virtual ? attributes(l, 0) & SFGAO_CANLINK : 0);
+        }
         *ppidl = pidl_dup(rel);
         return *ppidl ? S_OK : E_OUTOFMEMORY;
     }
 
     HRESULT WINAPI EnumObjects(HWND, DWORD flags, IEnumIDList_s32 **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (!out || !can_write(out, sizeof(*out))) return E_POINTER;
         std::vector<Pidl> dirs, files;
         bool want_dirs = flags & 0x20 /* SHCONTF_FOLDERS */, want_files = flags & 0x40 /* SHCONTF_NONFOLDERS */;
         auto add = [&](const wstr &, const WIN32_FIND_DATAW_s32 &fd) {
@@ -804,9 +901,9 @@ public:
             return true;
         };
         wstr d;
-        if (loc_.kind == Ns::Desktop && want_dirs)
+        if (loc().kind == Ns::Desktop && want_dirs)
             for (const Virtual &v : virtuals) if (v.on_desktop) dirs.push_back(pidl_for_virtual(*v.clsid));
-        if (loc_.kind == Ns::Computer && want_dirs) {
+        if (loc().kind == Ns::Computer && want_dirs) {
             auto drives = TT_BUILTIN_FN("kernel32", GetLogicalDrives, DWORD);
             DWORD m = drives ? drives() : 0;
             for (int i = 0; i < 26; i++) {
@@ -815,7 +912,7 @@ public:
                 dirs.push_back(below(pidl_for_path(wstr(r, 3), 1), wstr()));
             }
         }
-        if (loc_.fs_path(d)) each_file(d, add);
+        if (loc().fs_path(d) && !each_file(d, add) && loc().kind == Ns::Fs) return last_hr();
         dirs.insert(dirs.end(), files.begin(), files.end());
         *out = new EnumIDListImpl(std::move(dirs));
         return S_OK;
@@ -823,15 +920,34 @@ public:
 
     HRESULT WINAPI BindToObject(const void *pidl, void *pbc, const GUID &riid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (!out || !can_write(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         size_t n = pidl_size(pidl);
         if (n <= 2) return E_INVALIDARG;
-        Loc l = child(pidl);
+        /* a namespace extension on the way: the rest is its business */
+        Loc l = loc();
+        const uint8_t *p = (const uint8_t *)pidl;
+        for (size_t off = 0; off + 2 < n && l.kind != Ns::Invalid;) {
+            uint16_t cb;
+            memcpy(&cb, p + off, 2);
+            step(l, decode(p + off));
+            off += cb;
+            if (l.kind != Ns::Virtual || find_virtual(l.guid)) continue;
+            Pidl at(p, p + off);
+            put_end(at);
+            at = pidl_concat(abs(), at.data());
+            if (off + 2 >= n) return bind_registered(l.guid, at, riid, out);
+            IShellFolder_s32 *ext = nullptr;
+            HRESULT hr = bind_registered(l.guid, at, IID_IShellFolder_s32, (void **)&ext);
+            if (hr < 0 || !ext) return hr < 0 ? hr : E_FAIL;
+            hr = ext->BindToObject(p + off, pbc, riid, out);
+            ext->Release();
+            return hr;
+        }
         if (l.kind == Ns::Invalid) return E_INVALIDARG;
-        Pidl full = pidl_concat(abs_, pidl);
-        if (l.kind == Ns::Virtual && !find_virtual(l.guid)) return bind_registered(l.guid, full, riid, out);
-        (void)pbc;   /* no check for the file itself: Windows binds to files and to what is gone too */
+        /* a folder that is gone can be bound to, a file cannot */
+        if (l.kind == Ns::Fs && !l.dir) return riid == IID_IUnknown ? E_NOTIMPL : E_FAIL;
+        Pidl full = pidl_concat(abs(), pidl);
         auto *f = new ShellFolderImpl(std::move(full));
         HRESULT hr = f->QueryInterface(riid, out);
         f->Release();
@@ -861,7 +977,7 @@ public:
 
     HRESULT WINAPI CreateViewObject(HWND hwnd, const GUID &riid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        if (!out || !can_write(out, sizeof(*out))) return E_INVALIDARG;
         *out = nullptr;
         if (riid == IID_IShellView_) {
             struct { UINT size; IShellFolder_s32 *psf; void *outer, *cb; } c = { sizeof c, this, nullptr, nullptr };
@@ -874,21 +990,23 @@ public:
 
     HRESULT WINAPI GetAttributesOf(UINT n, const void **pidls, ULONG *inout) override
     {
-        if (!inout || !tt_mem_writable(inout, sizeof(*inout))) return E_INVALIDARG;
+        if (!inout || !can_write(inout, sizeof(*inout))) return E_INVALIDARG;
         if (n && !valid_array(n, pidls)) return E_INVALIDARG;
         DWORD want = *inout, all = ~0u;
-        if (!n) all = loc_.kind == Ns::Computer ? attributes(loc_, want) & want & ~SFGAO_CANLINK : attributes(loc_, want) & want;
+        if (!n) all = loc().kind == Ns::Computer ? attributes(loc(), want) & want & ~SFGAO_CANLINK : attributes(loc(), want) & want;
         for (UINT i = 0; i < n; i++) {
             Loc l = child(pidls[i]);
-            if (l.kind == Ns::Invalid || (loc_.kind == Ns::Computer && pidl_size(pidls[i]) <= 2)) return E_INVALIDARG;
+            if (l.kind == Ns::Invalid || (loc().kind == Ns::Computer && pidl_size(pidls[i]) <= 2)) return E_INVALIDARG;
             if ((want & SFGAO_VALIDATE) && l.kind == Ns::Fs && file_attrs(l.path) == NO_ATTRS) return HR_FILE_NOT_FOUND;
-            all &= n == 1 ? answer(l, want) : attributes(l, want);
+            /* an item further down, as Windows answers */
+            const DWORD absent = l.file ? SFGAO_CANCOPY | SFGAO_CANMOVE | SFGAO_STORAGE | SFGAO_STORAGEANCESTOR | SFGAO_FILESYSTEM : 0u;
+            bool simple = last_item(pidls[i]) == pidls[i];
+            all &= n > 1 ? attributes(l, want) : simple ? answer(l, want) : attributes(l, want) & want & ~absent;
         }
         if (n > 1) {
             /* several items: what can be done with all of them */
             const DWORD change = SFGAO_CANMOVE | SFGAO_CANRENAME | SFGAO_CANDELETE;
-            all &= SFGAO_CANCOPY | SFGAO_CANLINK | SFGAO_HASPROPSHEET | SFGAO_DROPTARGET | SFGAO_FILESYSTEM | (want & change ? change : 0) |
-                   (want == ~0u ? 0 : want & (SFGAO_FOLDER | SFGAO_STREAM | SFGAO_FILESYSANCESTOR));
+            all &= SFGAO_CANCOPY | SFGAO_CANLINK | SFGAO_HASPROPSHEET | SFGAO_DROPTARGET | SFGAO_FILESYSTEM | (want & change ? change : 0);
         }
         *inout = all;
         return S_OK;
@@ -896,39 +1014,42 @@ public:
 
     HRESULT WINAPI GetUIObjectOf(HWND hwnd, UINT n, const void **pidls, const GUID &riid, UINT *, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        if (!out || !can_write(out, sizeof(*out))) return E_INVALIDARG;
         *out = nullptr;
         if (n ? !valid_array(n, pidls) : riid != IID_IContextMenu_) return E_INVALIDARG;
         if (riid == IID_IContextMenu_ || riid == IID_IContextMenu2_) return context_menu(hwnd, n, pidls, riid, out);
         if (riid == IID_IDataObject_s32) {
             auto fn = TT_BUILTIN_FN("shell32", SHCreateDataObject, HRESULT, const void *, UINT, const void **, tt::IUnknown *, const GUID *, void **);
-            return fn ? fn(abs_.data(), n, pidls, nullptr, &riid, out) : E_FAIL;
+            return fn ? fn(abs().data(), n, pidls, nullptr, &riid, out) : E_FAIL;
         }
         return E_NOINTERFACE;
     }
 
     HRESULT WINAPI GetDisplayNameOf(const void *pidl, DWORD flags, STRRET_s32 *out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        if (!out || !can_write(out, sizeof(*out))) return E_INVALIDARG;
         size_t n = pidl_size(pidl);
         if (!n) return E_INVALIDARG;
         Loc l = child(pidl);
         if (l.kind == Ns::Invalid) return E_INVALIDARG;
         /* more than one item: the name that leads there from here is the whole path */
         if (n > 2 && last_item(pidl) != pidl && (flags & SHGDN_FORPARSING)) flags &= ~SHGDN_INFOLDER;
-        wstr s = last_name(l, n > 2 ? pidl : abs_.data(), flags);
+        wstr s = last_name(l, n > 2 ? pidl : abs().data(), flags);
         return dup_text(s, out) ? S_OK : E_OUTOFMEMORY;
     }
 
     HRESULT WINAPI SetNameOf(HWND, const void *pidl, const WCHAR *name, DWORD, void **out) override
     {
-        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+        if (out && can_write(out, sizeof(*out))) *out = nullptr;
         size_t len = 0, n = pidl_size(pidl);
         if (n <= 2 || !name || !tt_safe_wcsnlen(name, 256, &len) || !len || len > 255) return E_INVALIDARG;
         wstr nn(name, len);
         Loc l = child(pidl);
-        if (l.kind != Ns::Fs || l.path.size() <= 3) return E_FAIL;
-        if (nn.find_first_of(W(u"\\/:*?\"<>|")) != wstr::npos || nn == W(u".") || nn == W(u"..")) return HR_CANCELLED;
+        /* only a file or folder by its own name: the Documents item's path is the folder of the user's data */
+        if (l.kind != Ns::Fs || !l.file) return E_FAIL;
+        bool control = false;
+        for (WCHAR c : nn) control |= c < 0x20;
+        if (control || nn.find_first_of(W(u"\\/:*?\"<>|")) != wstr::npos || nn == W(u".") || nn == W(u"..")) return HR_CANCELLED;
         wstr to = l.path.substr(0, l.path.find_last_of(u'\\') + 1) + nn;
         if (to != l.path) {
             auto mv = TT_BUILTIN_FN("kernel32", MoveFileW, BOOL, const WCHAR *, const WCHAR *);
@@ -938,10 +1059,11 @@ public:
             if (note) note(fa != NO_ATTRS && (fa & A_DIR) ? 0x20000 /* SHCNE_RENAMEFOLDER */ : 1 /* RENAMEITEM */,
                            5 /* SHCNF_PATHW */, l.path.c_str(), to.c_str());
         }
-        if (out && tt_mem_writable(out, sizeof(*out))) {
+        if (out && can_write(out, sizeof(*out))) {
             /* same parent, new last item */
             const uint8_t *p = (const uint8_t *)pidl;
             Pidl r(p, last_item(pidl)), leaf = pidl_for_path(to), f = last_of(leaf);
+            if (f.empty()) return S_OK;
             r.insert(r.end(), f.begin(), f.end());
             if (!(*out = pidl_dup(r))) return E_OUTOFMEMORY;
         }
@@ -952,18 +1074,18 @@ public:
     HRESULT WINAPI GetDefaultSearchGUID(GUID *) override { return E_NOTIMPL; }
     HRESULT WINAPI EnumSearches(void **out) override
     {
-        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+        if (out && can_write(out, sizeof(*out))) *out = nullptr;
         return E_NOTIMPL;
     }
     HRESULT WINAPI GetDefaultColumn(DWORD, ULONG *sort, ULONG *display) override
     {
-        if (sort && tt_mem_writable(sort, sizeof(*sort))) *sort = 0;
-        if (display && tt_mem_writable(display, sizeof(*display))) *display = 0;
+        if (sort && can_write(sort, sizeof(*sort))) *sort = 0;
+        if (display && can_write(display, sizeof(*display))) *display = 0;
         return S_OK;
     }
     HRESULT WINAPI GetDefaultColumnState(UINT i, DWORD *state) override
     {
-        if (!state || !tt_mem_writable(state, sizeof(*state)) || i >= sizeof columns / sizeof *columns) return E_INVALIDARG;
+        if (!state || !can_write(state, sizeof(*state)) || i >= sizeof columns / sizeof *columns) return E_INVALIDARG;
         *state = columns[i].state;
         return S_OK;
     }
@@ -971,7 +1093,7 @@ public:
     HRESULT WINAPI GetDetailsOf(const void *pidl, UINT i, void *out) override
     {
         auto *d = (SHELLDETAILS_s32 *)out;
-        if (!d || !tt_mem_writable(d, sizeof(*d))) return E_INVALIDARG;
+        if (!d || !can_write(d, sizeof(*d))) return E_INVALIDARG;
         if (i >= sizeof columns / sizeof *columns) return E_INVALIDARG;
         d->fmt = i == 1 ? 1 /* LVCFMT_RIGHT */ : 0;
         d->width = columns[i].width;
@@ -986,19 +1108,19 @@ public:
     }
     HRESULT WINAPI MapColumnToSCID(UINT i, PROPERTYKEY *key) override
     {
-        if (!key || !tt_mem_writable(key, sizeof(*key)) || i >= sizeof columns / sizeof *columns) return E_INVALIDARG;
+        if (!key || !can_write(key, sizeof(*key)) || i >= sizeof columns / sizeof *columns) return E_INVALIDARG;
         memcpy(key, &columns[i].fmt, 16);
         memcpy((char *)key + 16, &columns[i].pid, 4);
         return S_OK;
     }
 
 private:
-    Loc child(const void *pidl) const { return walk(loc_, pidl); }
+    Loc child(const void *pidl) const { return walk(loc(), pidl); }
 
     bool valid_array(UINT n, const void **pidls) const
     {
         size_t bytes = 0;
-        if (!pidls || !tt::checked_mul((size_t)n, sizeof(void *), &bytes) || !tt_mem_readable(pidls, bytes)) return false;
+        if (!pidls || !tt::checked_mul((size_t)n, sizeof(void *), &bytes) || !can_read(pidls, bytes)) return false;
         for (UINT i = 0; i < n; i++) if (!pidl_size(pidls[i])) return false;
         return true;
     }
@@ -1007,25 +1129,10 @@ private:
         const uint8_t *l = last_item(p.data());
         return l ? Pidl(l, p.data() + p.size()) : Pidl();
     }
-    /* the part of an absolute file system list below the folder `dir` ("" = below My Computer) */
-    static Pidl below(const Pidl &abs, const wstr &dir)
-    {
-        size_t off = 0, n = abs.size();
-        Loc l;
-        while (off + 2 < n) {
-            uint16_t cb;
-            memcpy(&cb, &abs[off], 2);
-            step(l, decode(&abs[off]));
-            off += cb;
-            if (dir.empty() ? l.kind == Ns::Computer : l.kind == Ns::Fs && !icmp(l.path, dir))
-                return Pidl(abs.begin() + (ptrdiff_t)off, abs.end());
-        }
-        return Pidl();
-    }
     HRESULT context_menu(HWND hwnd, UINT n, const void **pidls, const GUID &riid, void **out)
     {
         struct { HWND hwnd; void *cb; const void *folder; IShellFolder_s32 *psf; UINT n; const void **pidls; void *assoc; UINT keys; const void *hkeys; }
-            dcm = { hwnd, nullptr, abs_.data(), this, n, pidls, nullptr, 0, nullptr };
+            dcm = { hwnd, nullptr, abs().data(), this, n, pidls, nullptr, 0, nullptr };
         auto fn = TT_BUILTIN_FN("shell32", SHCreateDefaultContextMenu, HRESULT, const void *, const GUID *, void **);
         return fn ? fn(&dcm, &riid, out) : E_FAIL;
     }
@@ -1071,8 +1178,8 @@ private:
 
 HRESULT WINAPI ShellFolderImpl::GetDetailsEx(const void *pidl, const PROPERTYKEY *key, void *pv)
 {
-    if (!pidl_size(pidl) || !key || !pv || !tt_mem_readable(key, 20) || !tt_mem_writable(pv, 16)) return E_INVALIDARG;
-    Pidl full = pidl_concat(abs_, pidl);
+    if (!pidl_size(pidl) || !key || !pv || !can_read(key, 20) || !can_write(pv, sizeof(void *) == 8 ? 24 : 16 /* VARIANT */)) return E_INVALIDARG;
+    Pidl full = pidl_concat(abs(), pidl);
     auto make = TT_BUILTIN_FN("shell32", SHCreateItemFromIDList, HRESULT, const void *, const GUID *, void **);
     auto conv = TT_BUILTIN_FN("propsys", PropVariantToVariant, HRESULT, const PROPVARIANT *, void *);
     auto clear = TT_BUILTIN_FN("ole32", PropVariantClear, HRESULT, PROPVARIANT *);
@@ -1092,27 +1199,25 @@ ShellFolderPersist::~ShellFolderPersist() { owner_->Release(); }
 HRESULT WINAPI ShellFolderPersist::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
 HRESULT WINAPI ShellFolderPersist::GetClassID(GUID *clsid)
 {
-    if (!clsid || !tt_mem_writable(clsid, sizeof(*clsid))) return E_POINTER;
-    const Loc &l = owner_->loc_;
+    if (!clsid || !can_write(clsid, sizeof(*clsid))) return E_POINTER;
+    const Loc &l = owner_->loc();
     *clsid = l.kind == Ns::Desktop ? CLSID_ShellDesktop_s32 : l.kind == Ns::Computer ? CLSID_MyComputer_
              : l.kind == Ns::Virtual ? l.guid : CLSID_ShellFSFolder_s32;
     return S_OK;
 }
 HRESULT WINAPI ShellFolderPersist::Initialize(const void *pidl)
 {
-    if (!pidl && owner_->loc_.kind == Ns::Desktop) return S_OK;   /* its place is fixed */
+    if (!pidl && owner_->loc().kind == Ns::Desktop) return S_OK;   /* its place is fixed */
     Pidl p = pidl_copy(pidl);
     if (p.empty()) return E_INVALIDARG;
-    Loc l = walk(Loc(), p.data());
-    if (l.kind == Ns::Invalid) return E_INVALIDARG;
-    owner_->abs_ = std::move(p);
-    owner_->loc_ = std::move(l);
+    if (walk(Loc(), p.data()).kind == Ns::Invalid) return E_INVALIDARG;
+    owner_->assign(std::move(p));
     return S_OK;
 }
 HRESULT WINAPI ShellFolderPersist::GetCurFolder(void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = pidl_dup(owner_->abs_);
+    if (!out || !can_write(out, sizeof(*out))) return E_POINTER;
+    *out = pidl_dup(owner_->abs());
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 

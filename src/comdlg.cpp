@@ -1,21 +1,17 @@
 /*
  * File dialogs on the desktop portal (src/portal.cpp): comdlg32 GetOpenFileName/GetSaveFileName,
  * CommDlgExtendedError and GetFileTitle; shell32 SHBrowseForFolder; the COM dialogs
- * (CLSID_FileOpenDialog / CLSID_FileSaveDialog: IFileOpenDialog, IFileSaveDialog) with the shell items
- * they hand out (IShellItem, IShellItemArray, SHCreateItemFromParsingName/IDList); and item ID lists
- * for file system paths (ILCreateFromPath, SHGetPathFromIDList, SHParseDisplayName, ...).
+ * (CLSID_FileOpenDialog / CLSID_FileSaveDialog: IFileOpenDialog, IFileSaveDialog), whose shell items come from
+ * shell32_pidl.cpp; and the simple functions for item ID lists (ILCreateFromPath, SHGetPathFromIDList, ILClone, ...).
  *
- * Item ID lists hold one item with the absolute Windows path (the shell namespace beyond the file
- * system is not modelled); the empty list is the desktop. Hooks and dialog templates of
- * OPENFILENAME cannot apply to the portal's dialog and are ignored.
+ * Hooks and dialog templates of OPENFILENAME cannot apply to the portal's dialog and are ignored.
  */
 #include "portal.h"
 #include "com.h"
+#include "shell32_ns.h"
 #include <string>
 #include <vector>
 #include <wctype.h>
-
-typedef std::basic_string<WCHAR> wstr;
 
 static wstr to_w(const std::string &s) { WCHAR *w = tt_u2w(s.c_str(), -1); wstr r = w ? w : (const WCHAR *)u""; free(w); return r; }
 static std::string to_u(const WCHAR *w) { if (!w) return ""; char *s = tt_w2u(w, -1); std::string r = s ? s : ""; free(s); return r; }
@@ -31,12 +27,6 @@ static bool exists(const wstr &p)
 {
     typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
     return ((gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW"))(p.c_str()) != 0xFFFFFFFF;
-}
-static bool is_dir(const wstr &p)
-{
-    typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
-    DWORD a = ((gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW"))(p.c_str());
-    return a != 0xFFFFFFFF && (a & 0x10);
 }
 static wstr full_path(const WCHAR *p)
 {
@@ -57,33 +47,9 @@ static void *pidl_for(const wstr &path) { return tt_pidl_from_path(path.c_str())
 static wstr pidl_path(const void *pidl) { return tt_pidl_to_path(pidl); }
 static bool pidl_is_desktop(const void *pidl)
 {
-    if (!pidl || !tt_mem_readable(pidl, 2)) return false;
-    USHORT cb = 0;
-    memcpy(&cb, pidl, 2);
-    return cb == 0;
+    return tt_shell::pidl_size(pidl, 2) == 2;
 }
-static UINT pidl_size(const void *pidl)
-{
-    if (!pidl) return 0;
-    const BYTE *p = (const BYTE *)pidl;
-    size_t n = 0;
-    while (n + 2 <= 65536) {
-        if (!tt_mem_readable(p + n, 2)) return 0;
-        USHORT cb = 0;
-        memcpy(&cb, p + n, 2);
-        if (!cb) return (UINT)(n + 2);
-        if (cb < 2 || n + cb > 65536 - 2 || !tt_mem_readable(p + n, cb)) return 0;
-        n += cb;
-    }
-    return 0;
-}
-static wstr desktop_path()
-{
-    typedef HRESULT (WINAPI *sgfp_t)(HWND, int, HANDLE, DWORD, WCHAR *);
-    WCHAR b[1024] = { 0 };
-    ((sgfp_t)tt_builtin_lookup("shell32", "SHGetFolderPathW"))(nullptr, 0x10 /* CSIDL_DESKTOPDIRECTORY */, nullptr, 0, b);
-    return b;
-}
+static UINT pidl_size(const void *pidl) { return (UINT)tt_shell::pidl_size(pidl); }
 
 static WINAPI void *tt_ILCreateFromPathW(const WCHAR *path)
 {
@@ -98,7 +64,7 @@ static WINAPI BOOL tt_SHGetPathFromIDListEx(const void *pidl, WCHAR *out, DWORD 
     (void)flags;
     if (!out || !n) return FALSE;
     out[0] = 0;
-    wstr p = pidl_is_desktop(pidl) ? desktop_path() : pidl_path(pidl);
+    wstr p = pidl_path(pidl);
     if (p.empty() || p.size() >= n) return FALSE;
     memcpy(out, p.c_str(), (p.size() + 1) * 2);
     return TRUE;
@@ -110,7 +76,7 @@ static WINAPI BOOL tt_SHGetPathFromIDListA(const void *pidl, char *out)
     if (!out) return FALSE;
     out[0] = 0;
     if (!tt_SHGetPathFromIDListEx(pidl, w, 260, 0)) return FALSE;
-    std::string s = to_u(w);
+    std::string s = to_a(w);
     if (s.size() >= 260) return FALSE;
     memcpy(out, s.c_str(), s.size() + 1);
     return TRUE;
@@ -144,7 +110,6 @@ static WINAPI void *tt_ILFindLastID(const void *pidl)
 /* ================================================================== shell items */
 
 TT_GUID(IID_IShellItem, 0x43826d1e, 0xe718, 0x42ee, 0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe);
-TT_GUID(IID_IShellItemArray, 0xb63ea76d, 0x1f85, 0x456f, 0xa1, 0x9c, 0x48, 0x15, 0x9e, 0xfa, 0x85, 0x8b);
 TT_GUID(IID_IModalWindow, 0xb4db1657, 0x70d7, 0x485e, 0x8e, 0x3e, 0x6f, 0xcb, 0x5a, 0x5c, 0x18, 0x02);
 TT_GUID(IID_IFileDialog, 0x42f85136, 0xdb7e, 0x439c, 0x85, 0xf1, 0xe4, 0x07, 0x5d, 0x13, 0x5f, 0xc8);
 TT_GUID(IID_IFileOpenDialog, 0xd57c7288, 0xd4ad, 0x4768, 0xbe, 0x02, 0x9d, 0x96, 0x95, 0x32, 0xd9, 0x60);
@@ -152,7 +117,7 @@ TT_GUID(IID_IFileSaveDialog, 0x84bccd23, 0x5fde, 0x4cdb, 0xae, 0xa4, 0xaf, 0x64,
 TT_GUID(CLSID_FileOpenDialog, 0xdc1c5a9c, 0xe88a, 0x4dde, 0xa5, 0xa1, 0x60, 0xf8, 0x2a, 0x20, 0xae, 0xf7);
 TT_GUID(CLSID_FileSaveDialog, 0xc0b4e2f3, 0xba21, 0x4773, 0x8d, 0xba, 0x33, 0x5e, 0xc9, 0x46, 0xeb, 0x8b);
 
-constexpr HRESULT MK_E_NOOBJECT = (HRESULT)0x800401E5, E_UNEXPECTED = (HRESULT)0x8000FFFF,
+constexpr HRESULT E_UNEXPECTED = (HRESULT)0x8000FFFF,
                   HR_CANCELLED = (HRESULT)0x800704C7 /* HRESULT_FROM_WIN32(ERROR_CANCELLED) */, HR_NOT_FOUND = (HRESULT)0x80070002;
 
 /* interfaces Titania calls on application objects: not in an anonymous namespace (see CLAUDE.md) */
@@ -221,6 +186,7 @@ struct IFileSaveDialog_ : IFileDialog_ {
     virtual HRESULT WINAPI ApplyProperties(IShellItem_ *si, void *store, HWND h, void *sink) = 0;
 };
 
+extern void *tt_shell32_array_for_paths(const std::vector<wstr> &paths);   /* IShellItemArray; shell32_pidl.cpp */
 extern HRESULT tt_shell32_create_item_for_path(const WCHAR *path, const GUID &iid, void **out);   /* shell32_pidl.cpp */
 
 namespace {
@@ -235,91 +201,6 @@ wstr item_path(IShellItem_ *si)
     ((void (WINAPI *)(void *))tt_builtin_lookup("ole32", "CoTaskMemFree"))(p);
     return r;
 }
-
-class ShellItem final : public tt::Com<ShellItem, IShellItem_> {
-public:
-    wstr path;   /* "" = the desktop */
-    explicit ShellItem(const wstr &p) : path(p) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IShellItem }); }
-    HRESULT WINAPI BindToHandler(void *, const GUID &, const GUID &, void **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetParent(IShellItem_ **out) override
-    {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        if (path.empty()) return MK_E_NOOBJECT;
-        wstr d = dir_part(path);
-        *out = new ShellItem(d == path ? wstr() : d);
-        return S_OK;
-    }
-    HRESULT WINAPI GetDisplayName(DWORD sigdn, WCHAR **out) override
-    {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        wstr p = path.empty() ? desktop_path() : path;
-        switch (sigdn) {
-        case 0x80058000: case 0x80028000: case 0x8004c000: *out = co_str(p); return S_OK;   /* FILESYSPATH, DESKTOPABSOLUTEPARSING/EDITING */
-        case 0x80068000: {   /* SIGDN_URL */
-            std::string u = "file:///" + to_u(p.c_str());
-            for (char &c : u) if (c == '\\') c = '/';
-            *out = co_str(to_w(u));
-            return S_OK;
-        }
-        case 0: case 0x80018001: case 0x80031001: case 0x8007c001: case 0x80080001: case 0x80094001:   /* names */
-            *out = co_str(path.empty() ? wstr((const WCHAR *)u"Desktop") : name_part(path).empty() ? path : name_part(path));
-            return S_OK;
-        }
-        return E_INVALIDARG;
-    }
-    HRESULT WINAPI GetAttributes(DWORD mask, DWORD *out) override
-    {
-        if (!out) return E_POINTER;
-        wstr p = path.empty() ? desktop_path() : path;
-        DWORD a = 0x40000000 /* SFGAO_FILESYSTEM */ | 0x10000000 /* SFGAO_FILESYSANCESTOR */;
-        if (is_dir(p)) a |= 0x20000000 /* SFGAO_FOLDER */; else a |= 0x00400000 /* SFGAO_STREAM */;
-        *out = a & mask;
-        return (a & mask) == mask ? S_OK : S_FALSE;
-    }
-    HRESULT WINAPI Compare(IShellItem_ *other, DWORD hint, int *order) override
-    {
-        (void)hint;
-        if (!other || !order) return E_INVALIDARG;
-        wstr a = path.empty() ? desktop_path() : path, b = item_path(other);
-        int r = 0;
-        for (size_t i = 0; !r && (i < a.size() || i < b.size()); i++) {
-            WCHAR x = i < a.size() ? (WCHAR)towupper(a[i]) : 0, y = i < b.size() ? (WCHAR)towupper(b[i]) : 0;
-            r = x < y ? -1 : x > y ? 1 : 0;
-        }
-        *order = r;
-        return r ? S_FALSE : S_OK;
-    }
-};
-
-class ShellItemArray final : public tt::Com<ShellItemArray, IShellItemArray_> {
-public:
-    std::vector<wstr> paths;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IShellItemArray }); }
-    HRESULT WINAPI BindToHandler(void *, const GUID &, const GUID &, void **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetPropertyStore(int, const GUID &, void **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetPropertyDescriptionList(const void *, const GUID &, void **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetAttributes(int flags, DWORD mask, DWORD *out) override
-    {
-        if (!out) return E_POINTER;
-        DWORD all = 0xFFFFFFFF, any = 0;
-        for (auto &p : paths) { DWORD a; ShellItem it(p); it.GetAttributes(mask, &a); all &= a; any |= a; }
-        *out = (flags & 2 /* SIATTRIBFLAGS_OR */) ? any : (paths.empty() ? 0 : all);
-        return *out == mask ? S_OK : S_FALSE;
-    }
-    HRESULT WINAPI GetCount(DWORD *n) override { if (!n) return E_POINTER; *n = (DWORD)paths.size(); return S_OK; }
-    HRESULT WINAPI GetItemAt(DWORD i, IShellItem_ **out) override
-    {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        if (i >= paths.size()) return E_INVALIDARG;
-        *out = new ShellItem(paths[i]);
-        return S_OK;
-    }
-    HRESULT WINAPI EnumItems(void **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
-};
 
 HRESULT item_out(const wstr &path, const GUID &iid, void **out)
 {
@@ -621,16 +502,14 @@ public:
         *si = nullptr;
         wstr f = !folder_.empty() ? folder_ : default_folder_;
         if (f.empty()) return E_FAIL;
-        *si = new ShellItem(f);
-        return S_OK;
+        return item_out(f, IID_IShellItem, (void **)si);
     }
     HRESULT WINAPI GetCurrentSelection(IShellItem_ **si) override
     {
         if (!si) return E_INVALIDARG;
         *si = nullptr;
         if (results_.empty()) return E_FAIL;
-        *si = new ShellItem(results_[0]);
-        return S_OK;
+        return item_out(results_[0], IID_IShellItem, (void **)si);
     }
     HRESULT WINAPI SetFileName(const WCHAR *name) override { name_ = name ? name : (const WCHAR *)u""; return S_OK; }
     HRESULT WINAPI GetFileName(WCHAR **name) override { if (!name) return E_INVALIDARG; *name = co_str(name_); return S_OK; }
@@ -642,8 +521,7 @@ public:
         if (!si) return E_INVALIDARG;
         *si = nullptr;
         if (!shown_ok_ || results_.empty()) return E_UNEXPECTED;
-        *si = new ShellItem(results_[0]);
-        return S_OK;
+        return item_out(results_[0], IID_IShellItem, (void **)si);
     }
     HRESULT WINAPI AddPlace(IShellItem_ *si, int) override { return si ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetDefaultExtension(const WCHAR *ext) override { default_ext_ = ext ? ext : (const WCHAR *)u""; if (!default_ext_.empty() && default_ext_[0] == '.') default_ext_.erase(0, 1); return S_OK; }
@@ -662,9 +540,7 @@ public:
         if (!out) return E_INVALIDARG;
         *out = nullptr;
         if (!shown_ok_) return E_UNEXPECTED;
-        ShellItemArray *a = new ShellItemArray;
-        a->paths = results_;
-        *out = a;
+        *out = (IShellItemArray_ *)::tt_shell32_array_for_paths(results_);
         return S_OK;
     }
     HRESULT WINAPI GetSelectedItems(IShellItemArray_ **out) override { return GetResults(out); }
