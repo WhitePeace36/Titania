@@ -2179,6 +2179,29 @@ static void test_keys_588(void)
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Titania588");
     CHECK(!RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Titania588", 0, (WCHAR *)L"my class", 0, KEY_ALL_ACCESS, NULL, &k, NULL), "create");
 
+    /* names at every length and alignment, up to the end of readable memory */
+    {
+        char *pg = VirtualAlloc(NULL, 8192, MEM_COMMIT, PAGE_READWRITE); DWORD old; int bad = 0;
+        VirtualProtect(pg + 4096, 4096, PAGE_NOACCESS, &old);
+        for (int n2 = 1; n2 <= 300; n2 += n2 < 20 ? 1 : n2 < 255 || n2 > 264 ? 7 : 1)
+            for (int odd = 0; odd < 2; odd++) {
+                WCHAR *s = (WCHAR *)(pg + 4096 - odd) - (n2 + 1);   /* (odd: not aligned; its last byte is the page's last but one) */
+                for (int i = 0; i < n2; i++) memcpy(s + i, &(WCHAR){ (WCHAR)('a' + i % 26) }, 2);
+                memcpy(s + n2, &(WCHAR){ 0 }, 2);
+                DWORD x = n2, y = 0, l2 = 4;
+                if (RegSetValueExW(k, s, 0, REG_DWORD, (BYTE *)&x, 4) || RegQueryValueExW(k, s, NULL, NULL, (BYTE *)&y, &l2) || y != x) bad++;
+                y = 0; l2 = 301;
+                WCHAR nm[301]; if (RegEnumValueW(k, 0, nm, &l2, NULL, NULL, NULL, NULL) || l2 != (DWORD)n2 || memcmp(nm, s, n2 * 2)) bad++;
+                if (RegDeleteValueW(k, s)) bad++;
+                memset(s + n2, 1, 2 + odd); if (RegSetValueExW(k, s, 0, REG_DWORD, (BYTE *)&x, 4) != ERROR_NOACCESS) bad++;   /* no end */
+            }
+        CHECK(!bad, "names up to a page's end: %d", bad);
+        VirtualFree(pg, 0, MEM_RELEASE);
+    }
+    /* an output that is not there */
+    n = 4; r = RegEnumKeyExW(HKEY_CURRENT_USER, 0, NULL, &(DWORD){ 256 }, NULL, NULL, NULL, NULL); CHECK(r == ERROR_NOACCESS, "enum key without buffer %ld", r);
+    r = RegQueryValueExW(k, NULL, NULL, (DWORD *)1, NULL, &n); CHECK(r == ERROR_NOACCESS || r == ERROR_FILE_NOT_FOUND, "bad type pointer %ld", r);
+
     /* class names */
     n = 64; r = RegQueryInfoKeyW(k, w, &n, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL); CHECK(r == 0 && n == 8 && !wcscmp(w, L"my class"), "class W %ld %lu", r, n);
     n = 4; w[0] = 'x'; r = RegQueryInfoKeyW(k, w, &n, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL); CHECK(r == ERROR_INSUFFICIENT_BUFFER && n == 8 && w[0] == 'x', "class short W %ld %lu", r, n);

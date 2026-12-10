@@ -285,12 +285,13 @@ void notify_deleted(Key *k) { for (size_t i = 0; i < watches.size();) if (watche
 
 Key *child(Key *k, const u16 &sub, bool create, bool *created = nullptr, bool vol = false, bool live = true)
 {
-    u16 name = name_of(sub), l = lower(name);
+    u16 l = lower(sub);
+    if (__builtin_expect(l.find(NAME_NUL) != u16::npos, 0)) l = name_of(std::move(l));
     auto it = k->children.find(l);
     if (it != k->children.end()) return it->second;
     if (!create) return nullptr;
     Key *c = new Key;
-    c->name = name; c->parent = k; c->hive = k->hive; c->write_time = now_ft(); c->vol = vol || k->vol;
+    c->name = name_of(sub); c->parent = k; c->hive = k->hive; c->write_time = now_ft(); c->vol = vol || k->vol;
     k->children.set(l, c);
     if (live) {
         record(OP_CREATE, c);
@@ -2392,18 +2393,6 @@ bool mem_out(void *p, size_t n)
 template <class T> bool out_ok(T *p) { return !p || mem_out(p, sizeof(T)); }          /* an optional output */
 /* Program memory touched with the registry lock held: another thread may unmap or protect it after the check, and a fault the program's
  * handler unwinds from would leave the lock (and in a write the hive's flock) held for ever. So these report it: false. */
-bool copy_user(void *dst, const void *src, size_t n)
-{
-    int ok;
-    __asm__ volatile("1: rep movsb\n\t"
-                     "movl $1, %0\n\t"
-                     "jmp 3f\n"
-                     "2: xorl %0, %0\n"
-                     "3:\n"
-                     ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long 2b - .\n.popsection\n"
-                     : "=&r"(ok), "+S"(src), "+D"(dst), "+c"(n) : : "memory", "cc");
-    return ok;
-}
 bool put_u32(void *p, uint32_t v)   /* p: optional */
 {
     if (!p) return true;
@@ -2414,11 +2403,36 @@ bool put_u32(void *p, uint32_t v)   /* p: optional */
 fault:
     return false;
 }
+bool copy_user(void *dst, const void *src, size_t n)
+{
+    int ok;
+    uint32_t dw;
+    if (n == sizeof dw && dst) return tt_peek_u32(src, &dw) && put_u32(dst, dw);   /* most values; a short rep movsb is slow */
+    __asm__ volatile("1: rep movsb\n\t"
+                     "movl $1, %0\n\t"
+                     "jmp 3f\n"
+                     "2: xorl %0, %0\n"
+                     "3:\n"
+                     ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long 2b - .\n.popsection\n"
+                     : "=&r"(ok), "+S"(src), "+D"(dst), "+c"(n) : : "memory", "cc");
+    return ok;
+}
 bool str_ok(const char *s)
 {
     uint8_t b = 1;
     for (; s && b; s++) if (!tt_peek_u8(s, &b)) return false;
     return true;
+}
+inline bool peek_word(const void *a, size_t *out)
+{
+    size_t v;
+    __asm__ goto("1: mov (%1), %0\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
+                 : "=r"(v) : "r"(a) : : fault);
+    *out = v;
+    return true;
+fault:
+    return false;
 }
 /* a W export's string, read once before the lock: the program's own could go away (or change) under it */
 struct Str {
@@ -2430,7 +2444,15 @@ struct Str {
     {
         if (!p) return;
         uint16_t c;
-        for (size_t i = 0; i < sizeof buf / sizeof *buf; i++) {
+        size_t i = 0;
+        /* a word at a time: two or four characters in one page */
+        const size_t per = sizeof(size_t) / 2, ones = ~(size_t)0 / 0xFFFF;
+        for (size_t v; i + per <= sizeof buf / sizeof *buf && ((uintptr_t)(p + i) & 4095) <= 4096 - sizeof v; i += per) {
+            if (!peek_word(p + i, &v)) { ok = false; return; }
+            memcpy(buf + i, &v, sizeof v);
+            if ((v - ones) & ~v & (ones << 15)) { s = buf; return; }   /* one of them is the end */
+        }
+        for (; i < sizeof buf / sizeof *buf; i++) {
             if (!tt_peek_u16(p + i, &c)) { ok = false; return; }
             if (!(buf[i] = (char16_t)c)) { s = buf; return; }
         }
@@ -4158,8 +4180,8 @@ static WINAPI LONG tt_RegOverridePredefKey(HANDLE k, HANDLE n)
 }
 static WINAPI LONG tt_RegDisablePredefinedCache(void) { TT_REG_CALL; return ERROR_SUCCESS; }
 
-static WINAPI LONG tt_RegQueryValueExW(HANDLE k, LPCWSTR n, DWORD *res, DWORD *t, BYTE *d, DWORD *l) { Str sn(n); TT_REG_CALL_ARGS(sn.ok && out_ok(t) && out_ok(l)); (void)res; return query_value(k, sn.s, t, d, l, false); }
-static WINAPI LONG tt_RegQueryValueExA(HANDLE k, LPCSTR n, DWORD *res, DWORD *t, BYTE *d, DWORD *l) { TT_REG_CALL_ARGS(str_ok(n) && out_ok(t) && out_ok(l)); (void)res; u16 s = from_a(n); return query_value(k, n ? s.c_str() : nullptr, t, d, l, true); }
+static WINAPI LONG tt_RegQueryValueExW(HANDLE k, LPCWSTR n, DWORD *res, DWORD *t, BYTE *d, DWORD *l) { Str sn(n); TT_REG_CALL_ARGS(sn.ok); (void)res; return query_value(k, sn.s, t, d, l, false); }
+static WINAPI LONG tt_RegQueryValueExA(HANDLE k, LPCSTR n, DWORD *res, DWORD *t, BYTE *d, DWORD *l) { TT_REG_CALL_ARGS(str_ok(n)); (void)res; u16 s = from_a(n); return query_value(k, n ? s.c_str() : nullptr, t, d, l, true); }
 static WINAPI LONG tt_RegQueryValueW(HANDLE k, LPCWSTR sub, LPWSTR d, LONG *l)
 { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(l)); DWORD n = l ? (DWORD)*l : 0; LONG r = get_value(k, ssub.s, nullptr, 0x2, nullptr, d, l ? &n : nullptr, false); if (l) *l = (LONG)n; return r; }
 static WINAPI LONG tt_RegQueryValueA(HANDLE k, LPCSTR sub, LPSTR d, LONG *l)
