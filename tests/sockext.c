@@ -401,15 +401,19 @@ static void transmit_file(void)
     DWORD bytes = 0, fl = 0;
     CHECK(WaitForSingleObject(ov.hEvent, 3000) == WAIT_OBJECT_0);
     CHECK(WSAGetOverlappedResult(c, &ov, &bytes, FALSE, &fl) && bytes == sizeof data - 1000);
-    /* pre-signaled manual-reset event is reset when TransmitFile pends (small buffers guarantee pending) */
+    /* pre-signaled manual-reset event is reset when TransmitFile pends (a connection that takes no more data
+     * guarantees pending; small SO_SNDBUF/SO_RCVBUF values do not, they do not cut what a socket takes) */
     {
         SOCKET c2, s2; tcp_pair(&c2, &s2);
-        int sb = 4096;
-        setsockopt(c2, SOL_SOCKET, SO_SNDBUF, (char *)&sb, sizeof sb);
-        setsockopt(s2, SOL_SOCKET, SO_RCVBUF, (char *)&sb, sizeof sb);
+        static char pad[65536]; long fill = 0; int k; u_long nbf = 1;
+        ioctlsocket(c2, FIONBIO, &nbf);
+        while ((k = send(c2, pad, sizeof pad, 0)) > 0) fill += k;
+        nbf = 0; ioctlsocket(c2, FIONBIO, &nbf);
         OVERLAPPED ov2 = { 0 }; ov2.hEvent = CreateEventW(NULL, TRUE, TRUE, NULL);
         CHECK(!pTransmitFile(c2, f, 0, 0, &ov2, NULL, 0) && WSAGetLastError() == ERROR_IO_PENDING);
         CHECK(WaitForSingleObject(ov2.hEvent, 0) == WAIT_TIMEOUT);
+        while (fill > 0 && (k = recv(s2, pad, fill < (long)sizeof pad ? (int)fill : (int)sizeof pad, 0)) > 0) fill -= k;
+        CHECK(fill == 0);
         CHECK(recv_all(s2, got, sizeof data) == (int)sizeof data && !memcmp(got, data, sizeof data));
         CHECK(WaitForSingleObject(ov2.hEvent, 3000) == WAIT_OBJECT_0);
         CHECK(WSAGetOverlappedResult(c2, &ov2, &bytes, FALSE, &fl) && bytes == sizeof data);

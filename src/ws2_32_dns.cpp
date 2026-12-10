@@ -49,11 +49,38 @@ int tt_ws2::eai_to_wsa(int e)
 }
 
 /* each result node is one malloc block: node + sockaddr + canonical name */
-static ws_addrinfo *convert_ai(const addrinfo *res)
+static bool global_ipv6(const sockaddr *sa)
+{
+    if (!sa || sa->sa_family != AF_INET6) return false;
+    const in6_addr *a = &((const sockaddr_in6 *)sa)->sin6_addr;
+    return !IN6_IS_ADDR_LINKLOCAL(a) && !IN6_IS_ADDR_LOOPBACK(a) && !IN6_IS_ADDR_UNSPECIFIED(a) && !IN6_IS_ADDR_V4MAPPED(a);   /* (a mapped IPv4 address is reached over IPv4) */
+}
+/* A name looked up without a family or for IPv6: Windows returns no IPv6 addresses while the machine has only
+ * loopback and link-local ones, and WSANO_DATA when nothing else is left (observed: Wine's protocol.c
+ * test_getaddrinfo; a client would try an address it cannot reach first). True when the list has such addresses
+ * and no adapter has a global IPv6 address. Asked per lookup that has them (one netlink dump next to a DNS query):
+ * addresses come and go. */
+static bool ipv6_out_of_reach(const addrinfo *res)
+{
+    bool v6 = false;
+    for (const addrinfo *a = res; a && !v6; a = a->ai_next) v6 = global_ipv6(a->ai_addr);
+    if (!v6) return false;
+    struct ifaddrs *ifs = nullptr;
+    if (getifaddrs(&ifs)) return false;
+    bool have = false;
+    for (struct ifaddrs *i = ifs; i && !have; i = i->ifa_next) have = global_ipv6(i->ifa_addr);
+    freeifaddrs(ifs);
+    return !have;
+}
+/* drop_ipv6: without the global IPv6 addresses (the canonical name stays with the first entry) */
+static ws_addrinfo *convert_ai(const addrinfo *res, bool drop_ipv6 = false)
 {
     ws_addrinfo *head = nullptr, **tail = &head;
+    const char *canon = res ? res->ai_canonname : nullptr;
     for (const addrinfo *a = res; a; a = a->ai_next) {
-        size_t cn = a->ai_canonname ? strlen(a->ai_canonname) + 1 : 0;
+        if (drop_ipv6 && global_ipv6(a->ai_addr)) continue;
+        const char *name = a->ai_canonname ? a->ai_canonname : head ? nullptr : canon;
+        size_t cn = name ? strlen(name) + 1 : 0;
         uint8_t *blk = (uint8_t *)calloc(1, sizeof(ws_addrinfo) + a->ai_addrlen + cn + 8);
         ws_addrinfo *w = (ws_addrinfo *)blk;
         w->ai_flags = a->ai_flags; w->ai_family = family_to_win(a->ai_family); w->ai_socktype = a->ai_socktype; w->ai_protocol = a->ai_protocol;
@@ -61,7 +88,7 @@ static ws_addrinfo *convert_ai(const addrinfo *res)
         w->ai_addr = blk + sizeof(ws_addrinfo);
         memcpy(w->ai_addr, a->ai_addr, a->ai_addrlen);
         ((uint16_t *)w->ai_addr)[0] = (uint16_t)family_to_win(a->ai_family);
-        if (cn) { w->ai_canonname = (char *)blk + sizeof(ws_addrinfo) + a->ai_addrlen; memcpy(w->ai_canonname, a->ai_canonname, cn); }
+        if (cn) { w->ai_canonname = (char *)blk + sizeof(ws_addrinfo) + a->ai_addrlen; memcpy(w->ai_canonname, name, cn); }
         *tail = w; tail = &w->ai_next;
     }
     return head;
@@ -164,15 +191,27 @@ static __attribute__((noinline, cold)) void trace_gai(const char *node, const ch
     if (r) tt_log("getaddrinfo(%s, %s) failed: %s (WSA %d)\n", node ? node : "(null)", service ? service : "(null)", gai_strerror(r), eai_to_wsa(r));
     else tt_log("getaddrinfo(%s, %s) -> %s\n", node ? node : "(null)", service ? service : "(null)", list);
 }
-/* Windows takes an IPv6 literal in brackets, also with a port after it (which it ignores): "[::1]", "[::1]:80" */
+/* an IPv6 literal, also with a numeric scope id ("fe80::1%4") */
+static bool ipv6_literal(const char *s)
+{
+    char addr[INET6_ADDRSTRLEN]; in6_addr a;
+    const char *pct = strchr(s, '%');
+    size_t n = pct ? (size_t)(pct - s) : strlen(s);
+    if (n >= sizeof addr) return false;
+    memcpy(addr, s, n); addr[n] = 0;
+    if (inet_pton(AF_INET6, addr, &a) != 1) return false;
+    if (pct) { if (!pct[1]) return false; for (const char *d = pct + 1; *d; d++) if (*d < '0' || *d > '9') return false; }
+    return true;
+}
+/* Windows takes an IPv6 literal in brackets, also with a scope id and with a port after it (which it ignores):
+ * "[::1]", "[::1]:80", "[fe80::1%4]" */
 static const char *unbracket(const char *node, char *buf, size_t cap)
 {
     const char *end = node && node[0] == '[' ? strchr(node, ']') : nullptr;
     size_t n = end ? (size_t)(end - node - 1) : 0;
-    in6_addr a;
     if (!end || !n || n >= cap || (end[1] && end[1] != ':')) return node;
     memcpy(buf, node + 1, n); buf[n] = 0;
-    return inet_pton(AF_INET6, buf, &a) == 1 ? buf : node;
+    return ipv6_literal(buf) ? buf : node;
 }
 /* TEB-free core: safe on gai_lookup's native pthread (never calls set_wsa / tt_teb). */
 static int getaddrinfo_core(const char *node, const char *service, const ws_addrinfo *hints, ws_addrinfo **out)
@@ -188,13 +227,19 @@ static int getaddrinfo_core(const char *node, const char *service, const ws_addr
     addrinfo h = {}, *res = nullptr;
     if (hints) { h.ai_flags = ai_flags_from_win(hints->ai_flags); h.ai_family = family_from_win(hints->ai_family); }
     h.ai_socktype = type == SOCK_DGRAM || (!type && proto == IPPROTO_UDP) ? SOCK_DGRAM : SOCK_STREAM;
-    char literal[INET6_ADDRSTRLEN];
+    char literal[INET6_ADDRSTRLEN + 12];   /* with "%scope" */
     node = unbracket(node, literal, sizeof literal);
     if (service && !*service) service = "0";   /* "" is port 0 on Windows, also without a node (the loopback addresses) */
     int r = host_getaddrinfo(node, service, &h, &res);
+    if (r == EAI_SERVICE && !type && !proto) {   /* no type, no protocol: a service name only UDP has counts too (the host looks one type up) */
+        h.ai_socktype = SOCK_DGRAM;
+        r = host_getaddrinfo(node, service, &h, &res);
+    }
     if (__builtin_expect(tt_debug, 0)) trace_gai(node, service, r, res);
     if (r) return eai_to_wsa(r);
-    *out = convert_ai(res);
+    bool by_name = node && *node && !ipv6_literal(node) && !(h.ai_flags & AI_NUMERICHOST);
+    *out = convert_ai(res, by_name && h.ai_family != AF_INET && ipv6_out_of_reach(res));
+    if (!*out) { freeaddrinfo(res); return WSANO_DATA; }   /* only IPv6 addresses out of reach */
     for (ws_addrinfo *a = *out; a; a = a->ai_next) { a->ai_socktype = type; a->ai_protocol = proto; }
     freeaddrinfo(res);
     return 0;

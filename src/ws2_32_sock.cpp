@@ -4,6 +4,24 @@
 /* ---- the BSD-style API */
 
 
+/* What Windows makes of (family, type, protocol), in the order it checks them: 0 for the type takes the protocol's
+ * (none either: TCP, the first protocol entry), an unspecified family with a protocol is IPv4. getaddrinfo without a
+ * socket type hands out type 0, and socket(ai_family, ai_socktype, ai_protocol) must work with it (the host refuses
+ * type 0). Other families than IPv4/IPv6 are left to the host. Returns 0 or the WSA error. */
+static int socket_triple(int *af, int *type, int *proto)
+{
+    if (!*af && !*proto) return WSAEINVAL;
+    if ((unsigned)*type > 5 /* SOCK_SEQPACKET */) return WSAESOCKTNOSUPPORT;
+    if (!*af) *af = AF_INET;
+    if (*af != AF_INET /* 2 on Windows too */ && *af != WS_AF_INET6) return 0;
+    if ((unsigned)*proto > 255) return WSAEPROTONOSUPPORT;   /* (the host: EINVAL) */
+    if (!*type) {
+        if (*proto == IPPROTO_UDP) *type = SOCK_DGRAM;
+        else if (!*proto || *proto == IPPROTO_TCP) *type = SOCK_STREAM;
+        else return WSAEPROTONOSUPPORT;   /* no protocol entry to take the type from */
+    }
+    return 0;
+}
 static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFOW_ *info, unsigned g, DWORD flags)
 {
     if (not_started()) return INVALID_SOCKET;
@@ -20,6 +38,8 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
         return h;
     }
     if (info) { if (af == -1 || !af) af = info->iAddressFamily; if (type == -1 || !type) type = info->iSocketType; if (proto == -1 || !proto) proto = info->iProtocol; }
+    if (info && af == -1) { set_wsa(WSAEAFNOSUPPORT); return INVALID_SOCKET; }   /* a WSAPROTOCOL_INFO that names no family either (observed) */
+    if (int e = socket_triple(&af, &type, &proto)) { set_wsa(e); return INVALID_SOCKET; }
     int family = family_from_win(af);
     if (!wsa_started) TT_TRACE("socket() before WSAStartup\n");
     int fd = socket(family, type | SOCK_CLOEXEC | SOCK_NONBLOCK, proto);
@@ -29,8 +49,9 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
     if (type == SOCK_DGRAM && proto == IPPROTO_UDP && (family == AF_INET || family == AF_INET6)) udp_recverr(fd, family, true);   /* SIO_UDP_CONNRESET is on */
     SOCKET s = sock_handle(fd, family, type, proto, !(flags & WSA_FLAG_NO_HANDLE_INHERIT));
     TT_TRACE("socket(af %d, type %d, proto %d, flags %#x) -> %p fd %d\n", af, type, proto, (unsigned)flags, (void *)s, fd);
-    if (s == INVALID_SOCKET) close(fd);
-    else if (!(flags & WSA_FLAG_OVERLAPPED)) { sref r; if (r.get(s)) r.s->sync_io = true; }
+    if (s == INVALID_SOCKET) { close(fd); return s; }
+    if (!(flags & WSA_FLAG_OVERLAPPED)) { sref r; if (r.get(s)) r.s->sync_io = true; }
+    wsa_ok(0);
     return s;
 }
 static WINAPI SOCKET tt_WSASocketA(int af, int type, int proto, WSAPROTOCOL_INFOW_ *info, unsigned g, DWORD flags)
@@ -61,6 +82,8 @@ static void sock_teardown(tt_object *o)
     tt_object *ev = ev_bind_set_locked(s, nullptr); __atomic_store_n(&s->mask, (LONG)0, __ATOMIC_RELAXED); s->hwnd = nullptr;
     retire_fd_locked(s, fd);
     pthread_mutex_unlock(&s->m);
+    /* a connection WSAAccept deferred goes with the listener, not with the last reference to it */
+    if (int dfd = __atomic_exchange_n(&s->deferred_fd, -1, __ATOMIC_ACQ_REL); dfd >= 0) close(dfd);
     for (sock_op *op : c) finish(op, S_CANCELLED, false);
     if (ev) tt_object_release(ev);
 }
@@ -91,7 +114,7 @@ static WINAPI int tt_shutdown(SOCKET h, int how)
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (shutdown(r.fd, how)) return fail();
     if (how != SHUT_RD) __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_RELAXED);
-    return 0;
+    return wsa_ok(0);
 }
 
 WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
@@ -99,7 +122,7 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (!a || len < 2 || !user_readable(a, (size_t)len)) return fault();
     sockaddr_storage ss; socklen_t n = addr_in(a, len, &ss);
-    return bind(r.fd, (sockaddr *)&ss, n) ? fail() : 0;
+    return bind(r.fd, (sockaddr *)&ss, n) ? fail() : wsa_ok(0);
 }
 static WINAPI int tt_listen(SOCKET h, int backlog)
 {
@@ -149,14 +172,20 @@ static WINAPI SOCKET accept_common(SOCKET h, void *a, int *len, accept_cond_t co
     if (cond) {
         int verdict = accept_condition(cond, data, fd, &ss, n);
         if (verdict == 2 /* CF_DEFER */) {
-            /* shortcut: select/FD_ACCEPT and AcceptEx do not see the deferred connection, only accept/WSAAccept
-             * do; upgrade when a program polls for it after deferring */
+            /* On Windows the connection stays in the listen queue; here it is parked in one slot that accept,
+             * WSAAccept and AcceptEx take first, that makes the listener readable (select, WSAPoll) and that
+             * FD_ACCEPT is reported for again.
+             * shortcut: one slot, two threads deferring at once close the older connection (Windows keeps both);
+             * a queue when a program defers more than one connection at a time */
             int old = __atomic_exchange_n(&r.s->deferred_fd, fd, __ATOMIC_ACQ_REL);
-            if (old >= 0) close(old);   /* two threads deferred at once: one deferred connection is kept */
+            if (old >= 0) close(old);
+            pthread_mutex_lock(&r.s->m);
+            post_events(r.s, WS_FD_ACCEPT);   /* (enabled again by the reenable above) */
+            pthread_mutex_unlock(&r.s->m);
             set_wsa(WSATRY_AGAIN);
             return INVALID_SOCKET;
         }
-        if (verdict != 0 /* CF_ACCEPT */) {
+        if (verdict != 0 /* CF_ACCEPT */) {   /* (any other value is a rejection, too) */
             struct linger reset = { 1, 0 };   /* CF_REJECT: the peer gets a reset */
             setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof reset);
             close(fd);
@@ -240,9 +269,6 @@ static void trace_data(const char *what, SOCKET h, const char *b, long n)
     out[o] = 0;
     TT_TRACE("%s(%p) %ld: %s\n", what, (void *)h, n, out);
 }
-/* send/recv/sendto/recvfrom that worked: Windows leaves 0 in WSAGetLastError (a "recv() > 0 || error == WSAEWOULDBLOCK"
- * loop ends at the peer's close; with the stale WSAEWOULDBLOCK of an earlier call it spun for ever) */
-static inline int ok_len(int n) { wsa_error = 0; tt_set_last_error(0); return n; }
 static WINAPI int tt_send(SOCKET h, const char *b, int len, int flags)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
@@ -254,7 +280,7 @@ static WINAPI int tt_send(SOCKET h, const char *b, int len, int flags)
         errno = e;
     }
     trace_data("send", h, b, (long)k);
-    return k < 0 ? fail() : ok_len((int)k);
+    return k < 0 ? fail() : wsa_ok((int)k);
 }
 int tt_ws2::host_rflags(int f) { return (f & 3) | ((f & 8) ? MSG_WAITALL : 0); }   /* MSG_OOB, MSG_PEEK, MSG_WAITALL */
 WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
@@ -273,7 +299,7 @@ WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
         got += (size_t)k;
         if (!(flags & 8) || !k || got >= want || r.s->nonblock || r.s->type != SOCK_STREAM) break;
     }
-    return ok_len((int)got);
+    return wsa_ok((int)got);
 }
 static WINAPI int tt_sendto(SOCKET h, const char *b, int len, int flags, const void *a, int alen)
 {
@@ -282,7 +308,7 @@ static WINAPI int tt_sendto(SOCKET h, const char *b, int len, int flags, const v
     if (a && alen) { n = addr_in(a, alen, &ss); if (!n) return fault(); }
     iovec v = { (void *)b, (size_t)(len > 0 ? len : 0) };
     ssize_t k = do_sendmsg(r, &v, 1, n ? (sockaddr *)&ss : nullptr, n, flags);
-    return k < 0 ? fail() : ok_len((int)k);
+    return k < 0 ? fail() : wsa_ok((int)k);
 }
 static bool from_ok(const tt_sock *s, void *from, const int *fromlen);
 static WINAPI int tt_recvfrom(SOCKET h, char *b, int len, int flags, void *a, int *alen)
@@ -296,7 +322,7 @@ static WINAPI int tt_recvfrom(SOCKET h, char *b, int len, int flags, void *a, in
     if (k < 0) return fail();
     if (a && alen && m.msg_namelen) addr_out(&ss, m.msg_namelen, a, alen);
     if ((m.msg_flags & MSG_TRUNC) && r.s->type != SOCK_STREAM) { set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }
-    return ok_len((int)k);
+    return wsa_ok((int)k);
 }
 static bool unbound_addr(const sockaddr_storage *a)
 {
@@ -317,7 +343,7 @@ static WINAPI int tt_getsockname(SOCKET h, void *a, int *len)
         set_wsa(WSAEINVAL); return SOCKET_ERROR;
     }
     addr_out(&ss, n, a, len);
-    return 0;
+    return wsa_ok(0);
 }
 static WINAPI int tt_getpeername(SOCKET h, void *a, int *len)
 {
@@ -528,10 +554,13 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
     case K_EMU: emu_set(r.s, level, opt, v); return 0;
     case K_INT:
         if (hl == SOL_SOCKET && (ho == SO_SNDBUF || ho == SO_RCVBUF)) {
-            /* Windows reports the size as set; the host clamps and doubles it. SO_SNDBUF 0 only turns Winsock's
-             * copy of the data off, a send is still taken whole: the host's smallest buffer would make
-             * non-blocking sends partial or fail with WSAEWOULDBLOCK, so the host buffer stays as it is. */
-            int rc = ho == SO_SNDBUF && !v ? 0 : sso(s, hl, ho, &v, sizeof v);
+            /* Windows reports the size as set; the host clamps and doubles it. On Windows a send or a datagram
+             * larger than the size is still taken whole (SO_SNDBUF 0 only turns Winsock's copy of the data off);
+             * a smaller host buffer would make non-blocking sends partial or fail with WSAEWOULDBLOCK and drop
+             * datagrams, so the host buffer only ever grows. */
+            int cur = 0; socklen_t cl = sizeof cur;
+            bool keep = v >= 0 && !getsockopt(s, hl, ho, &cur, &cl) && v <= cur / 2;
+            int rc = keep ? 0 : sso(s, hl, ho, &v, sizeof v);
             if (!rc) emu_set(r.s, level, opt, v);
             return rc;
         }
@@ -636,7 +665,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
         else if (host_int(hl, ho, &v)) return SOCKET_ERROR;
         if (ho == SO_ERROR && hl == SOL_SOCKET && v) v = errno_to_wsa(v);
         if (ho == SO_TYPE && hl == SOL_SOCKET) v = r.s->type;
-        if (hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF) && !emu_find(r.s, level, opt, &v)) v /= 2;   /* as set, else the host's (Linux reports doubled buffer sizes) */
+        if (hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF) && !emu_find(r.s, level, opt, &v)) v = 65536;   /* as set, else Windows' default for both (the host's sizes differ per protocol and say nothing a program can use) */
         if (*len >= 4) { *(int *)val = v; *len = 4; } else if (*len >= 1) { *val = (char)v; *len = 1; } else { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         return 0;
     }
@@ -757,8 +786,10 @@ static int poll_sockets(pollfd *p, sref *refs, size_t n, int64_t timeout_ns, boo
     }
     /* a reset found before (by a send, a wait) is readiness until a receive reports it (bug: select said
        not readable while recv failed) */
+    /* likewise a connection a WSAAccept condition deferred: still in the listen queue on Windows */
+    auto pending_in = [](tt_sock *s) { return (is_udp(s) && udp_readable_pending(s)) || __atomic_load_n(&s->deferred_fd, __ATOMIC_RELAXED) >= 0; };
     bool pend = false;
-    for (size_t i = 0; i < n; i++) if (tt_sock *s = sk(i); s && (p[i].events & POLLIN) && is_udp(s) && udp_readable_pending(s)) { pend = true; break; }
+    for (size_t i = 0; i < n; i++) if (tt_sock *s = sk(i); s && (p[i].events & POLLIN) && pending_in(s)) { pend = true; break; }
     if (pend) timeout_ns = 0;
     /* alertable like wait_fd: APCs run while it waits and the wait goes on (Wine sock.c test_select:
        an APC queued before a select that times out runs, one before a select that is ready at once
@@ -826,7 +857,7 @@ static int poll_sockets(pollfd *p, sref *refs, size_t n, int64_t timeout_ns, boo
         if (any_gone) { int c = 0; for (size_t i = 0; i < n; i++) c += gone[i] || p[i].revents; return c; }
         if (pend)
             for (size_t i = 0; i < n; i++)
-                if (tt_sock *s = sk(i); s && is_udp(s) && udp_readable_pending(s) && (p[i].events & POLLIN) && !(p[i].revents & POLLIN)) { if (!p[i].revents) r++; p[i].revents |= POLLIN; }
+                if (tt_sock *s = sk(i); s && (p[i].events & POLLIN) && !(p[i].revents & POLLIN) && pending_in(s)) { if (!p[i].revents) r++; p[i].revents |= POLLIN; }
         if (r <= 0) return r;
         int dropped = 0;
         for (size_t i = 0; i < n; i++)
@@ -993,7 +1024,7 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
         fds[i].revents = re;
         if (re) r++;
     }
-    return r;
+    return wsa_ok(r);
 }
 
 /* ------------------------------------------------------------------ WSASend/WSARecv */
@@ -1088,7 +1119,7 @@ static WINAPI int tt_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWO
         int rc = submit_send_ov(r.o.get(), r.s, bufs, n, (int)(flags & 1), tl ? &ss : nullptr, tl, nullptr, 0, ov, cb, sent ? sent : &local_sent);
         /* Never dereference caller's *sent after submit()/finish(): an IOCP worker may have freed it. */
         if (tt_debug >= 2) trace_wsa_send(h, r.fd, n, dbg_total, ov, rc, !(rc == 0 && sent), (rc == 0 && !sent) ? local_sent : 0, rc == 0 ? 0 : wsa_error, dbg_head, dbg_head_n);
-        return rc;
+        return wsa_ok(rc);
     }
     iov_list v;
     if (!v.set(bufs, n)) {
@@ -1103,7 +1134,7 @@ static WINAPI int tt_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWO
     }
     if (sent) *sent = (DWORD)k;
     if (tt_debug >= 2) trace_wsa_send(h, r.fd, n, dbg_total, nullptr, 0, true, (DWORD)k, 0, dbg_head, dbg_head_n);
-    return 0;
+    return wsa_ok(0);
 }
 static WINAPI int tt_WSASend(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, WSAOV *ov, void *cb)
 { return tt_WSASendTo(h, bufs, n, sent, flags, nullptr, 0, ov, cb); }
@@ -1116,7 +1147,7 @@ static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, 
     if (ov) {
         if (!bufs_ok(bufs, n)) return SOCKET_ERROR;
         if (flags) *flags = 0;
-        return submit_recv_ov(r.o.get(), r.s, bufs, n, hf, from, fromlen, nullptr, ov, cb, recvd);
+        return wsa_ok(submit_recv_ov(r.o.get(), r.s, bufs, n, hf, from, fromlen, nullptr, ov, cb, recvd));
     }
     iov_list v; if (!v.set(bufs, n)) return SOCKET_ERROR;
     sockaddr_storage ss;
@@ -1129,7 +1160,7 @@ static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, 
     if (recvd) *recvd = (DWORD)k;
     if (flags) *flags = 0;
     if ((m.msg_flags & MSG_TRUNC) && r.s->type != SOCK_STREAM) { if (flags) *flags = 0x8000; /* MSG_PARTIAL */ set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }
-    return 0;
+    return wsa_ok(0);
 }
 static WINAPI int tt_WSARecv(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, DWORD *flags, WSAOV *ov, void *cb)
 { return tt_WSARecvFrom(h, bufs, n, recvd, flags, nullptr, nullptr, ov, cb); }
@@ -1148,7 +1179,7 @@ WINAPI int tt_ws2::tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, 
     int hf = host_rflags((int)m->dwFlags) & ~MSG_WAITALL;
     if (ov) {
         if (!bufs_ok(m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;   /* bug: unchecked, unlike WSARecvFrom */
-        return submit_recv_ov(r.o.get(), r.s, m->lpBuffers, m->dwBufferCount, hf, name, namelen, m, ov, cb, recvd);
+        return wsa_ok(submit_recv_ov(r.o.get(), r.s, m->lpBuffers, m->dwBufferCount, hf, name, namelen, m, ov, cb, recvd));
     }
     iov_list v; if (!v.set(m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;
     sockaddr_storage ss; alignas(16) char cbuf[512];
@@ -1162,7 +1193,7 @@ WINAPI int tt_ws2::tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, 
     m->dwFlags = ctl_to_win(r.s, &hm, m) | (trunc ? WMSG_TRUNC : 0);
     if (recvd) *recvd = (DWORD)k;
     if (trunc || (m->dwFlags & WMSG_CTRUNC)) { set_wsa(WSAEMSGSIZE); return SOCKET_ERROR; }   /* Windows: also for control data that did not fit */
-    return 0;
+    return wsa_ok(0);
 }
 /* WSASendMsg: with control messages (IP_PKTINFO/IPV6_PKTINFO pick the source, IP_ECN/IP_TOS,
  * IPV6_TCLASS, UDP_SEND_MSG_SIZE segmentation) */
@@ -1178,13 +1209,13 @@ WINAPI int tt_ws2::tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent,
     if (m->name && m->namelen) { tl = addr_in(m->name, m->namelen, &ss); if (!tl) return fault(); }
     if (ov) {
         if (!bufs_ok(m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;   /* bug: unchecked, unlike WSASendTo */
-        return submit_send_ov(r.o.get(), r.s, m->lpBuffers, m->dwBufferCount, (int)(flags & 1), tl ? &ss : nullptr, tl, ctl_data, ctl_len, ov, cb, sent);
+        return wsa_ok(submit_send_ov(r.o.get(), r.s, m->lpBuffers, m->dwBufferCount, (int)(flags & 1), tl ? &ss : nullptr, tl, ctl_data, ctl_len, ov, cb, sent));
     }
     iov_list v; if (!v.set(m->lpBuffers, m->dwBufferCount)) return SOCKET_ERROR;
     ssize_t k = do_sendmsg_raw(r, v.p, (int)m->dwBufferCount, tl ? (sockaddr *)&ss : nullptr, tl, (int)flags, ctl_data, ctl_len);
     if (k < 0) return fail();
     if (sent) *sent = (DWORD)k;
-    return 0;
+    return wsa_ok(0);
 }
 static WINAPI BOOL tt_WSAGetOverlappedResult(SOCKET h, WSAOV *ov, DWORD *bytes, BOOL wait, DWORD *flags)
 {

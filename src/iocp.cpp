@@ -106,7 +106,9 @@ void tt_ov_wait_sync(void *ovp)
 }
 /* WSAGetOverlappedResult told to wait: Windows waits for the OVERLAPPED's event when it has one, not for the status,
  * so a program that signals the event itself gets its answer while the status still says pending (bug: only the
- * status was waited for, such a call never returned). False: no event, the caller waits for the status. */
+ * status was waited for, such a call never returned). False: no event, the caller waits for the status.
+ * With a completion routine hEvent is the program's own value and nothing signals it: a real event handle there
+ * is waited for all the same, as on Windows. */
 bool tt_ov_wait_event(void *ovp)
 {
     HANDLE ev = (HANDLE)((ULONG_PTR)((OVERLAPPED_ *)ovp)->hEvent & ~(ULONG_PTR)1);   /* bit 0: "no completion packet" */

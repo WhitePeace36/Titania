@@ -204,6 +204,59 @@ static void extensions(void)
 }
 
 static int routine_calls; static DWORD routine_bytes, routine_err;
+/* ConnectEx to an address the system refuses on the spot (no TCP to a broadcast address): still pending first, then
+ * one completion with the error on the event, the port and in the OVERLAPPED (it failed at once without a completion,
+ * a client waiting on its port never heard of it). AcceptEx takes a connection WSAAccept deferred. */
+static int CALLBACK defer_cond(LPWSABUF a, LPWSABUF b, LPQOS c, LPQOS d, LPWSABUF e, LPWSABUF f, GROUP *g, DWORD_PTR h)
+{ (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; return CF_DEFER; }
+static void connectex_refused_at_once(void)
+{
+    struct sockaddr_in a; SOCKET l = listener(&a);
+    GUID ga = WSAID_ACCEPTEX, gc = WSAID_CONNECTEX;
+    LPFN_ACCEPTEX pAcceptEx = NULL; LPFN_CONNECTEX pConnectEx = NULL; DWORD n;
+    WSAIoctl(l, SIO_GET_EXTENSION_FUNCTION_POINTER, &ga, sizeof ga, &pAcceptEx, sizeof pAcceptEx, &n, NULL, NULL);
+    WSAIoctl(l, SIO_GET_EXTENSION_FUNCTION_POINTER, &gc, sizeof gc, &pConnectEx, sizeof pConnectEx, &n, NULL, NULL);
+    CHECK(pAcceptEx && pConnectEx);
+    if (!pAcceptEx || !pConnectEx) return;
+    SOCKET c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in any = { 0 }, bc = { 0 }; any.sin_family = AF_INET;
+    bc.sin_family = AF_INET; bc.sin_addr.s_addr = htonl(INADDR_BROADCAST); bc.sin_port = htons(9);
+    CHECK(bind(c, (struct sockaddr *)&any, sizeof any) == 0);
+    HANDLE port = CreateIoCompletionPort((HANDLE)c, NULL, 7, 0);
+    WSAOVERLAPPED ov = { 0 }; ov.hEvent = WSACreateEvent();
+    SetLastError(0xdeadbeef);
+    BOOL ok = pConnectEx(c, (struct sockaddr *)&bc, sizeof bc, NULL, 0, NULL, &ov);
+    CHECK(!ok && WSAGetLastError() == ERROR_IO_PENDING);
+    if (!ok && WSAGetLastError() == ERROR_IO_PENDING) {
+        DWORD bytes = 1, fl = 0; ULONG_PTR key = 0; LPOVERLAPPED got = NULL;
+        CHECK(WaitForSingleObject(ov.hEvent, 5000) == WAIT_OBJECT_0);
+        CHECK(!GetQueuedCompletionStatus(port, &bytes, &key, &got, 5000) && got == &ov && key == 7 && GetLastError() != ERROR_SUCCESS && GetLastError() != WAIT_TIMEOUT);
+        CHECK((NTSTATUS)ov.Internal != 0 && (NTSTATUS)ov.Internal != STATUS_PENDING);
+        CHECK(!WSAGetOverlappedResult(c, &ov, &bytes, FALSE, &fl) && WSAGetLastError() != WSA_IO_INCOMPLETE && WSAGetLastError() != 0);
+        got = NULL;
+        CHECK(!GetQueuedCompletionStatus(port, &bytes, &key, &got, 100) && !got && GetLastError() == WAIT_TIMEOUT);   /* exactly one completion */
+    }
+    /* the socket is still good for a real connect */
+    WSAOVERLAPPED ov2 = { 0 }; ov2.hEvent = WSACreateEvent();
+    ok = pConnectEx(c, (struct sockaddr *)&a, sizeof a, NULL, 0, NULL, &ov2);
+    CHECK(ok || WSAGetLastError() == ERROR_IO_PENDING);
+    DWORD bytes = 0, fl = 0;
+    CHECK(WSAGetOverlappedResult(c, &ov2, &bytes, TRUE, &fl));
+    /* that connection, deferred by a WSAAccept condition, is what the next AcceptEx gets */
+    fd_set rd; FD_ZERO(&rd); FD_SET(l, &rd); struct timeval tv = { 2, 0 };
+    CHECK(select(0, &rd, NULL, NULL, &tv) == 1);
+    CHECK(WSAAccept(l, NULL, NULL, defer_cond, 0) == INVALID_SOCKET && WSAGetLastError() == WSATRY_AGAIN);
+    SOCKET as = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    char abuf[2 * (sizeof(struct sockaddr_in) + 16)];
+    WSAOVERLAPPED aov = { 0 }; aov.hEvent = WSACreateEvent();
+    ok = pAcceptEx(l, as, abuf, 0, sizeof(struct sockaddr_in) + 16, sizeof(struct sockaddr_in) + 16, &n, &aov);
+    CHECK(ok || WSAGetLastError() == ERROR_IO_PENDING);
+    CHECK(WaitForSingleObject(aov.hEvent, 2000) == WAIT_OBJECT_0 && WSAGetOverlappedResult(l, &aov, &bytes, FALSE, &fl));
+    char b = 0;
+    CHECK(send(c, "d", 1, 0) == 1 && recv(as, &b, 1, 0) == 1 && b == 'd');
+    WSACloseEvent(ov.hEvent); WSACloseEvent(ov2.hEvent); WSACloseEvent(aov.hEvent);
+    closesocket(as); closesocket(c); closesocket(l); CloseHandle(port);
+}
 static void CALLBACK on_recv(DWORD err, DWORD bytes, LPWSAOVERLAPPED ov, DWORD flags)
 { (void)ov; (void)flags; routine_calls++; routine_bytes = bytes; routine_err = err; }
 
@@ -801,6 +854,7 @@ int main(void)
     event_select_switch();
     completion_port();
     extensions();
+    connectex_refused_at_once();
     routines_and_udp();
     misc();
     close_handle_cancels();

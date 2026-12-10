@@ -127,6 +127,7 @@ struct sock_op {
     void *from = nullptr; int *fromlen = nullptr;      /* WSARecvFrom */
     sockaddr_storage to; socklen_t tolen = 0;          /* WSASendTo */
     tt_object *acc = nullptr; char *abuf = nullptr; DWORD rlen = 0, llen = 0, rmlen = 0; bool accepted = false, tracked = false;   /* AcceptEx */
+    bool late = false;   /* completes through the OVERLAPPED even when it is done at once (AcceptEx taking a deferred connection) */
     WSAMSG_ *msg = nullptr; std::vector<char> ctl;   /* WSARecvMsg: Windows control buffer out; WSASendMsg: host control data */
     std::vector<xmit_seg> segs; size_t seg = 0; uint64_t seg_done = 0; DWORD xflags = 0;   /* OP_XMIT */
     ~sock_op() { for (xmit_seg &x : segs) if (x.fd >= 0) close(x.fd); }
@@ -286,6 +287,7 @@ void sockwake_prepare();
 const sigset_t *sockwake_open_mask();
 extern __thread pid_t sockwake_tid;
 int status_wsa(DWORD st);
+DWORD errno_status(int e);   /* the NTSTATUS an overlapped operation completes with */
 int submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes);
 int submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWORD n, int flags,
                    const sockaddr_storage *to, socklen_t tolen, const char *ctl, size_t ctl_len,
@@ -306,6 +308,10 @@ bool wait_fd(tt_sock *s, int cfd, short ev, DWORD ms, bool alertable = true);
 bool wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool alertable = true);
 bool winsock2_caller();
 extern __thread int wsa_error;
+/* a call that worked: Windows leaves 0 in WSAGetLastError for these (observed for socket, bind, shutdown, getsockname,
+ * WSAPoll and the send/recv family; a "recv() > 0 || error == WSAEWOULDBLOCK" loop ends at the peer's close, with the
+ * stale WSAEWOULDBLOCK of an earlier call it spun for ever). Two stores, no trace: cheap enough for send/recv. */
+inline int wsa_ok(int rc) { if (rc != SOCKET_ERROR) { wsa_error = 0; tt_set_last_error(0); } return rc; }
 extern int wsa_started;
 int wsa_swap_check(SOCKET s, const void *out);
 WINAPI int tt_bind(SOCKET h, const void *a, int len);

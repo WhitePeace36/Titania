@@ -141,11 +141,14 @@ void tt_ws2::addr_out(const sockaddr_storage *a, socklen_t alen, void *wa, int *
     *wlen = (int)alen;
 }
 /* connect(2), restarted when interrupted. After a failed attempt Linux answers the next connect() on the socket
- * once with ECONNABORTED (that call only drops the old attempt); Windows just connects again. */
+ * once with that attempt's error if nobody read it yet (SO_ERROR), else with ECONNABORTED; that call only drops
+ * the old attempt. Windows just connects again, so a connect result is retried once: the second call is the real
+ * attempt (a refusal the host really reports at once, like no route, simply comes twice). */
 int tt_ws2::host_connect(int fd, const sockaddr *a, socklen_t n)
 {
+    auto stale = [](int e) { return e == ECONNABORTED || e == ECONNREFUSED || e == ETIMEDOUT || e == ECONNRESET || e == ENETUNREACH || e == EHOSTUNREACH; };
     int rc, dropped = 0;
-    do rc = connect(fd, a, n); while (rc < 0 && (errno == EINTR || (errno == ECONNABORTED && !dropped++)));
+    do rc = connect(fd, a, n); while (rc < 0 && (errno == EINTR || (stale(errno) && !dropped++)));
     return rc;
 }
 
@@ -199,7 +202,7 @@ static WINAPI int tt_WSAGetLastError(void) { return wsa_error; }
 static WINAPI void tt_WSASetLastError(int e) { set_wsa(e); }
 
 
-static DWORD errno_status(int e)
+DWORD tt_ws2::errno_status(int e)
 {
     switch (e) {
     case ECONNRESET: case EPIPE: return 0xC000020D;   /* CONNECTION_RESET */
@@ -798,7 +801,13 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         }
         sockaddr_storage peer, local; socklen_t pl = sizeof peer, ll = sizeof local;
         int nfd;
-        do nfd = accept4(fd, (sockaddr *)&peer, &pl, SOCK_CLOEXEC | SOCK_NONBLOCK); while (nfd < 0 && errno == EINTR);
+        nfd = -1;
+        if (__builtin_expect(__atomic_load_n(&s->deferred_fd, __ATOMIC_RELAXED) >= 0, 0)) {   /* a connection WSAAccept deferred is the first in line */
+            nfd = __atomic_exchange_n(&s->deferred_fd, -1, __ATOMIC_ACQ_REL);
+            if (nfd >= 0 && getpeername(nfd, (sockaddr *)&peer, &pl)) { close(nfd); nfd = -1; pl = sizeof peer; }   /* it went away meanwhile */
+            op->late = nfd >= 0;   /* Windows: this AcceptEx is pending first and completes then (observed) */
+        }
+        if (nfd < 0) do nfd = accept4(fd, (sockaddr *)&peer, &pl, SOCK_CLOEXEC | SOCK_NONBLOCK); while (nfd < 0 && errno == EINTR);
         if (nfd < 0 && (errno == EAGAIN || errno == ECONNABORTED)) return 0;
         if (nfd < 0) { *st = errno_status(errno); return 1; }
         getsockname(nfd, (sockaddr *)&local, &ll);
@@ -1320,6 +1329,7 @@ int tt_ws2::submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes)
                 set_wsa(e);
                 return SOCKET_ERROR;
             }
+            if (op->late) { finish(op, st, false); set_wsa(WSA_IO_PENDING); return SOCKET_ERROR; }
             if (bytes) *bytes = (DWORD)op->done;
             finish(op, st, true);
             if (e) { set_wsa(e); return SOCKET_ERROR; }

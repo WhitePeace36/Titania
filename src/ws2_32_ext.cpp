@@ -68,7 +68,23 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
     if (r.s->state == ST_CONNECTED) { set_wsa(WSAEISCONN); return FALSE; }
     sockaddr_storage ss; socklen_t n = addr_in(name, namelen, &ss);
     int rc = host_connect(r.fd, (sockaddr *)&ss, n);
-    if (rc && errno != EINPROGRESS) { int e = errno; if (e == EISCONN) complete_connecting(r.s); errno = e; fail(); return FALSE; }
+    if (rc && errno != EINPROGRESS) {
+        int e = errno;
+        if (e == ECONNREFUSED || e == ENETUNREACH || e == EHOSTUNREACH || e == ETIMEDOUT || e == ECONNRESET) {
+            /* the host knows the outcome at once (no route): on Windows a connection that cannot be made is still
+             * pending first and completes with the error (event, port, Internal), exactly once */
+            sock_op *op = new_op(r.o.get(), ov, nullptr);
+            op->kind = OP_CONNECT;
+            tt_overlapped_start(ov);
+            ov->InternalHigh = 0;
+            __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+            finish(op, errno_status(e), false);
+            set_wsa(WSA_IO_PENDING);
+            return FALSE;
+        }
+        if (e == EISCONN) complete_connecting(r.s);
+        errno = e; fail(); return FALSE;   /* a wrong argument or state: no completion */
+    }
     set_state(r.s, ST_CONNECTING);
     sock_op *op = new_op(r.o.get(), ov, nullptr);
     op->kind = OP_CONNECT;
