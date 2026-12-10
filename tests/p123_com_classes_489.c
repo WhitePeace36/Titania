@@ -1111,7 +1111,7 @@ static void test_round1_regressions(void)
     if (ads) {
         IDispatch *out_obj = (IDispatch *)(uintptr_t)0x1234;
         BSTR good_ldap = SysAllocString(L"LDAP://dc.contoso.com/CN=Users,DC=contoso,DC=com");
-        CHECK(ads->lpVtbl->OpenDSObject(ads, good_ldap, NULL, NULL, 0, &out_obj) == (HRESULT)0x80005001 && out_obj == NULL);
+        CHECK(ads->lpVtbl->OpenDSObject(ads, good_ldap, NULL, NULL, 0, &out_obj) == (HRESULT)0x8007203A && out_obj == NULL);
         SysFreeString(good_ldap);
         BSTR bad_path = SysAllocString(L"BAD://invalid");
         CHECK(ads->lpVtbl->OpenDSObject(ads, bad_path, NULL, NULL, 0, &out_obj) == (HRESULT)0x80005000 && out_obj == NULL);

@@ -966,8 +966,25 @@ static bool is_oleaut_psfactory_clsid(const GUID &g)
            (g.d1 == 0x0000002F /* CLSID_RecordInfo */ ||
             (g.d1 >= 0x00020420 && g.d1 <= 0x00020425)); /* PSDispatch..PSTypeComp */
 }
+/* Optional custom class-object factories for builtin CLSIDs (e.g., IClassFactory + IParseDisplayName or custom aggregation). */
+struct custom_class_obj_entry {
+    const GUID *clsid;
+    tt_com_factory get_obj;
+    custom_class_obj_entry *next;
+};
+static custom_class_obj_entry *custom_class_objs = nullptr;
+
+void tt_com_register_class_object(const GUID *clsid, tt_com_factory get_obj)
+{
+    if (!clsid || !get_obj) return;
+    auto *e = new custom_class_obj_entry{ clsid, get_obj, custom_class_objs };
+    custom_class_objs = e;
+}
+
 HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out)
 {
+    for (custom_class_obj_entry *e = custom_class_objs; e; e = e->next)
+        if (*e->clsid == clsid) return e->get_obj(iid, out);
     tt_com_class *cls = com_find(clsid);
     if (!cls) { *out = nullptr; return REGDB_E_CLASSNOTREG; }
     if ((is_ole_std_guid(clsid) && clsid.d1 == 0x00000320 /* CLSID_PSFactoryBuffer */) ||
