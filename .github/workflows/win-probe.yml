@@ -65,6 +65,8 @@ jobs:
 
       - name: Publish results to win-probe-results branch
         shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set +e
           rm -rf /tmp/probe-repo
