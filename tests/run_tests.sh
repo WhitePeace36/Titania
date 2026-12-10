@@ -743,6 +743,7 @@ run "dwrite2 (DirectWrite 1 and 2: font and face metrics, ranges, kerning, verti
 run "dwrite3 (DirectWrite 3: factory3, fontset, builder, fontfaceref, fontface3, font3, fontlist1, fontfamily1, collection1, stringlist, downloadqueue, gdiinterop1)" "DWRITE3 OK" env TITANIA_STRICT=1 ../titania dwrite3.exe
 par_group ""
 run "wic (windowscodecs: factory, streams, palettes, bitmaps, converter exactness, scaler/clipper/flip, PNG/BMP/JPEG round trips, GIF/ICO/TIFF/DDS, metadata queries, component infos)" "WIC OK" env TITANIA_STRICT=1 ../titania wic.exe
+run "wic_conf_603 (windowscodecs conformance: IMILBitmap/Scaler, NULL REFGUIDs, IWICComponentFactory, metadata handlers, PropertyBag2, TIFF/GIF encoders, QueryCapability, PNG/ICO/Palette/Stream)" "WIC_CONF_603 OK" env TITANIA_STRICT=1 ../titania wic_conf_603.exe
 run "gdiplus (startup, PNG/BMP/JPEG decode from strict streams and files, LockBits, drawing to bitmaps and DIB HDCs, text, codecs, save round trips, NotImplemented where Windows has it)" "GDIPLUS OK" ../titania gdiplus.exe
 run "gdiplusext (all 630 exports by name and ordinal, property items, RotateFlip, effects, gradients, pens, containers, image attributes, fonts, string formats, metafiles)" "GDIPLUSEXT OK" ../titania gdiplusext.exe
 run "gdiplus order: the builtin by default even with a Wine gdiplus (TITANIA_WINE_DLLS)" "GDIPLUS ORDER 0" env TITANIA_WINE_DLLS="$PWD/$T/gdiplus_wine" ../titania gdiplus_order.exe

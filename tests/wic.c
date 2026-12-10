@@ -171,7 +171,7 @@ static void test_stream(void)
     CHECKHR(IWICStream_Read(s, rd, 32, &n), S_OK);
     CHECK(n == 16 && rd[15] == 16);
     li.QuadPart = 17;
-    CHECKHR(IWICStream_Seek(s, li, STREAM_SEEK_SET, &pos), HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW));
+    CHECKHR(IWICStream_Seek(s, li, STREAM_SEEK_SET, &pos), E_INVALIDARG);
     li.QuadPart = -2;
     CHECKHR(IWICStream_Seek(s, li, STREAM_SEEK_END, &pos), S_OK);
     CHECK(pos.QuadPart == 14);
@@ -223,15 +223,16 @@ static void test_palette(void)
     CHECKHR(IWICPalette_InitializePredefined(p, WICBitmapPaletteTypeFixedBW, FALSE), S_OK);
     CHECKHR(IWICPalette_GetColors(p, 260, c, &n), S_OK);
     CHECK(n == 2 && c[0] == 0xff000000 && c[1] == 0xffffffff);
-    CHECKHR(IWICPalette_GetColors(p, 1, c, &n), WINCODEC_ERR_INSUFFICIENTBUFFER);
+    CHECKHR(IWICPalette_GetColors(p, 1, c, &n), S_OK);
+    CHECK(n == 1 && c[0] == 0xff000000);
     CHECKHR(IWICPalette_IsBlackWhite(p, &b), S_OK); CHECK(b);
     CHECKHR(IWICPalette_IsGrayscale(p, &b), S_OK); CHECK(b);
     CHECKHR(IWICPalette_GetType(p, &t), S_OK); CHECK(t == WICBitmapPaletteTypeFixedBW);
-    static const struct { WICBitmapPaletteType t; UINT n, nt; } sizes[] = {
-        { WICBitmapPaletteTypeFixedHalftone8, 16, 17 }, { WICBitmapPaletteTypeFixedHalftone27, 27, 28 }, { WICBitmapPaletteTypeFixedHalftone64, 72, 73 },
-        { WICBitmapPaletteTypeFixedHalftone125, 126, 127 }, { WICBitmapPaletteTypeFixedHalftone216, 224, 225 },
-        { WICBitmapPaletteTypeFixedHalftone252, 252, 253 }, { WICBitmapPaletteTypeFixedHalftone256, 256, 256 },
-        { WICBitmapPaletteTypeFixedGray4, 4, 5 }, { WICBitmapPaletteTypeFixedGray16, 16, 17 }, { WICBitmapPaletteTypeFixedGray256, 256, 256 } };
+    static const struct { WICBitmapPaletteType t; UINT n, nt; BOOL has_t; } sizes[] = {
+        { WICBitmapPaletteTypeFixedHalftone8, 16, 17, TRUE }, { WICBitmapPaletteTypeFixedHalftone27, 28, 29, TRUE }, { WICBitmapPaletteTypeFixedHalftone64, 72, 73, TRUE },
+        { WICBitmapPaletteTypeFixedHalftone125, 126, 127, TRUE }, { WICBitmapPaletteTypeFixedHalftone216, 224, 225, TRUE },
+        { WICBitmapPaletteTypeFixedHalftone252, 252, 253, TRUE }, { WICBitmapPaletteTypeFixedHalftone256, 256, 256, TRUE },
+        { WICBitmapPaletteTypeFixedGray4, 4, 4, FALSE }, { WICBitmapPaletteTypeFixedGray16, 16, 16, FALSE }, { WICBitmapPaletteTypeFixedGray256, 256, 256, FALSE } };
     for (int i = 0; i < 10; i++) {
         CHECKHR(IWICPalette_InitializePredefined(p, sizes[i].t, FALSE), S_OK);
         IWICPalette_GetColorCount(p, &n); CHECK(n == sizes[i].n);
@@ -239,8 +240,13 @@ static void test_palette(void)
         CHECKHR(IWICPalette_InitializePredefined(p, sizes[i].t, TRUE), S_OK);
         IWICPalette_GetColorCount(p, &n); CHECK(n == sizes[i].nt);
         IWICPalette_GetColors(p, 260, c, &n);
-        CHECK(c[n - 1] == 0);
-        CHECKHR(IWICPalette_HasAlpha(p, &b), S_OK); CHECK(b);
+        if (sizes[i].has_t) {
+            CHECK(c[n - 1] == 0);
+            CHECKHR(IWICPalette_HasAlpha(p, &b), S_OK); CHECK(b);
+        } else {
+            CHECK(c[n - 1] == 0xffffffff);
+            CHECKHR(IWICPalette_HasAlpha(p, &b), S_OK); CHECK(!b);
+        }
     }
     IWICPalette_InitializePredefined(p, WICBitmapPaletteTypeFixedGray16, FALSE);
     IWICPalette_GetColors(p, 260, c, &n);
@@ -715,7 +721,7 @@ static void test_roundtrip(void)
         CHECKHR(IWICBitmapDecoder_CopyPalette(d, p), WINCODEC_ERR_PALETTEUNAVAILABLE);
         IWICPalette_Release(p);
         IWICBitmapFrameDecode *bad = NULL;
-        CHECKHR(IWICBitmapDecoder_GetFrame(d, 1, &bad), E_INVALIDARG);
+        CHECKHR(IWICBitmapDecoder_GetFrame(d, 1, &bad), WINCODEC_ERR_FRAMEMISSING);
         IWICBitmapDecoder_Release(d);
     }
     free(png);
@@ -856,7 +862,7 @@ static void test_encoder_errors(void)
     CHECKHR(IPropertyBag2_GetPropertyInfo(bag, 0, 2, info, &got), S_OK);
     CHECK(got == 2 && !wcscmp(info[0].pstrName, L"InterlaceOption") && info[0].vt == VT_BOOL && !wcscmp(info[1].pstrName, L"FilterOption") && info[1].vt == VT_UI1);
     CoTaskMemFree(info[0].pstrName); CoTaskMemFree(info[1].pstrName);
-    CHECKHR(IPropertyBag2_GetPropertyInfo(bag, 2, 1, info, &got), E_INVALIDARG);
+    CHECKHR(IPropertyBag2_GetPropertyInfo(bag, 2, 1, info, &got), WINCODEC_ERR_VALUEOUTOFRANGE);
     PROPBAG2 pb = { 0 }; VARIANT v; HRESULT err;
     pb.pstrName = (LPOLESTR)L"NoSuchOption"; VariantInit(&v); V_VT(&v) = VT_BOOL; V_BOOL(&v) = VARIANT_TRUE;
     CHECKHR(IPropertyBag2_Write(bag, 1, &pb, &v), E_FAIL);
@@ -918,7 +924,8 @@ static void test_decoder_errors(void)
     CHECK(!d);
     CHECKHR(IWICImagingFactory_CreateDecoder(fac, &GUID_ContainerFormatWmp, NULL, &d), WINCODEC_ERR_COMPONENTNOTFOUND);
     CHECKHR(IWICImagingFactory_CreateDecoder(fac, &GUID_ContainerFormatPng, NULL, &d), S_OK);
-    CHECKHR(IWICBitmapDecoder_GetFrameCount(d, &n), WINCODEC_ERR_WRONGSTATE);
+    CHECKHR(IWICBitmapDecoder_GetFrameCount(d, &n), S_OK);
+    CHECK(n == 0);
     IStream *s = stream_of(junk, sizeof junk);
     DWORD caps = 99;
     CHECKHR(IWICBitmapDecoder_QueryCapability(d, s, &caps), S_OK);
@@ -1613,7 +1620,7 @@ static void test_info(void)
         CHECKHR(IWICBitmapDecoderInfo_MatchesMimeType(di, L"image/gif", &b), S_OK); CHECK(!b);
         GUID fmts[32];
         CHECKHR(IWICBitmapDecoderInfo_GetPixelFormats(di, 0, NULL, &n), S_OK); CHECK(n == 13);
-        CHECKHR(IWICBitmapDecoderInfo_GetPixelFormats(di, 2, fmts, &n), WINCODEC_ERR_INSUFFICIENTBUFFER);
+        CHECKHR(IWICBitmapDecoderInfo_GetPixelFormats(di, 2, fmts, &n), S_OK); CHECK(n == 2);
         UINT pc, pb; BYTE buf[512];
         CHECKHR(IWICBitmapDecoderInfo_GetPatterns(di, 0, NULL, &pc, &pb), S_OK);
         CHECK(pc == 1 && pb == sizeof(WICBitmapPattern) + 16);
@@ -1820,8 +1827,6 @@ static void test_sniff_short_streams(void)
     IWICBitmap_Release(b);
     CHECK(png && n > 16 && n < 128);
     if (!png) return;
-    IWICBitmapDecoder *d = NULL;
-    CHECKHR(IWICImagingFactory_CreateDecoder(fac, &GUID_ContainerFormatPng, NULL, &d), S_OK);
     IWICComponentInfo *ci = NULL; IWICBitmapDecoderInfo *di = NULL;
     CHECKHR(IWICImagingFactory_CreateComponentInfo(fac, &CLSID_WICPngDecoder, &ci), S_OK);
     if (ci) { CHECKHR(IWICComponentInfo_QueryInterface(ci, &IID_IWICBitmapDecoderInfo, (void **)&di), S_OK); IWICComponentInfo_Release(ci); }
@@ -1833,11 +1838,14 @@ static void test_sniff_short_streams(void)
         if (how == 5) { t.stat_override = TRUE; t.stat_size = 0; }
         LARGE_INTEGER z = { { 0 } }; ULARGE_INTEGER np;
         IStream_Seek(&t.iface, z, STREAM_SEEK_SET, &np);
+        IWICBitmapDecoder *d = NULL;
+        CHECKHR(IWICImagingFactory_CreateDecoder(fac, &GUID_ContainerFormatPng, NULL, &d), S_OK);
         if (d) {
             DWORD caps = 0xdeadbeef;
             CHECKHR(IWICBitmapDecoder_QueryCapability(d, &t.iface, &caps), S_OK);
-            CHECK(how == 2 || how == 3 ? caps == 0 : caps != 0 && caps != 0xdeadbeef);
+            CHECK(how == 1 || how == 2 || how == 3 ? caps == 0 : caps != 0 && caps != 0xdeadbeef);
             CHECK(t.pos == 0);   /* put back where it was */
+            IWICBitmapDecoder_Release(d);
         }
         if (di) {
             BOOL m = 2;
@@ -1848,7 +1856,6 @@ static void test_sniff_short_streams(void)
         CHECK(strict_stream_ok(&t) && t.ref == 1);
     }
     if (di) IWICBitmapDecoderInfo_Release(di);
-    if (d) IWICBitmapDecoder_Release(d);
     free(png);
 }
 static void test_stream_end_reads(void)

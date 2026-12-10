@@ -56,7 +56,8 @@ src/lnk.cpp             ^fuzz-regress
 src/crypt_asn1.cpp      ^fuzz-regress
 src/crypt_msg.cpp       ^fuzz-regress
 src/crypt_cmsg*         ^fuzz-regress
-src/wic*.cpp            ^fuzz-regress
+src/wic*.cpp            ^(wic|wic_conf_603|gdiplus|fuzz-regress)
+src/wic*.h              ^(wic|wic_conf_603|gdiplus|fuzz-regress)
 src/metafile.cpp        ^fuzz-regress
 src/registry.cpp        ^fuzz-regress
 src/redist.cpp          ^fuzz-regress
