@@ -268,7 +268,11 @@ static ws parent(const ws &p)
 static ws join(const ws &d, const ws &n)
 {
     ws p = !d.empty() && (d.back() == '\\' || d.back() == '/') ? d + n : d + u"\\" + n;
-    return !n.empty() && (n.back() == '.' || n.back() == ' ') && p[1] == ':' ? u"\\\\?\\" + p : p;
+    if (!n.empty() && (n.back() == '.' || n.back() == ' ')) {
+        if (p.size() >= 2 && p[1] == ':') return u"\\\\?\\" + p;
+        if (!p.compare(0, 4, u"\\\\.\\")) { p[2] = '?'; return p; }
+    }
+    return p;
 }
 static bool has_wild(const ws &p) { return leaf(p).find_first_of(u"*?") != ws::npos; }
 static bool no_windows_name(const ws &n) { return n.find('\\') != ws::npos; }   /* a host name that would lead elsewhere */
@@ -404,6 +408,7 @@ static bool walk_refused(const op_state &o, const std::string &u)
 bool tt_host_protected(const WCHAR *dir)
 {
     using namespace fileop;
+    if (!dir || !*dir) return true;
     static const std::vector<std::pair<dev_t, ino_t>> guard = guard_ids();
     static const std::string c_root = canon(ux(u"C:\\"), false), prefix = canon(tt_prefix ? tt_prefix : "", false) + "/";
     std::string u = ux(S((const char16_t *)dir));

@@ -200,7 +200,7 @@ int tt_utf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen)
             int i = 0;
             for (; i < more && p + i < e && (p[i] & 0xC0) == 0x80; i++) v = (v << 6) | (p[i] & 0x3F);
             static constexpr uint32_t least[] = { 0xFFFFFFFF, 0x80, 0x800, 0x10000 };
-            if (i == more && v >= least[more] && v <= 0x10FFFF) { c = v; p += more; }
+            if (i == more && v >= least[more] && v <= 0x10FFFF && (v < 0xD800 || v > 0xDFFF)) { c = v; p += more; }
             else c = 0xFFFD;
         }
         if (c >= 0x10000) {

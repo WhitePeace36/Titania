@@ -842,7 +842,7 @@ LONG delnode_recurse(const ustr &path, DWORD flags, bool is_root)
                     ustr nm = wz(fd.cFileName);
                     if (nm == u"." || nm == u"..") continue;
                     /* a host name Windows cannot have: as a Win32 path it is another file, or this folder again */
-                    if (nm.back() == u'.' || nm.back() == u' ' || nm.find(u'\\') != ustr::npos) { ok = false; break; }
+                    if (nm.empty() || nm.back() == u'.' || nm.back() == u' ' || nm.find(u'\\') != ustr::npos) { ok = false; break; }
                     ustr child = join_path(path, nm);
                     bool is_dir = (fd.dwFileAttributes & 0x10) != 0;
                     if (is_dir && (flags & ADN_DONT_DEL_SUBDIRS)) continue;
@@ -853,10 +853,14 @@ LONG delnode_recurse(const ustr &path, DWORD flags, bool is_root)
             }
         }
         if (is_root && (flags & ADN_DONT_DEL_DIR)) return HR_S_OK;
-        set_attr(wc(path), 0x80 /* FILE_ATTRIBUTE_NORMAL */);
+        if (attr & 1) set_attr(wc(path), 0x80 /* FILE_ATTRIBUTE_NORMAL */);
         return rem_dir(wc(path)) ? HR_S_OK : HR_E_FAIL;
     } else {
-        set_attr(wc(path), 0x80);
+        /* Try deleting first: a file symlink has no read-only bit of its own (share.cpp), so we never
+         * touch its target's mode or attributes (review 590 L2). */
+        if (del_file(wc(path))) return HR_S_OK;
+        if (!(attr & 1)) return HR_E_FAIL;
+        set_attr(wc(path), attr & ~1u);
         return del_file(wc(path)) ? HR_S_OK : HR_E_FAIL;
     }
 }

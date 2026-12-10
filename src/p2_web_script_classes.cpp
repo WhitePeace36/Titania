@@ -2468,7 +2468,9 @@ public:
 /* dir: a full path. A link goes, never what it leads to; the first failure ends it, as on Windows */
 static bool delete_folder_recursive(const std::u16string &dir, int depth = 0)
 {
-    if (depth > 32 || dir.size() <= 3) return false;
+    if (depth > 32 || dir.size() <= 3 ||
+        (dir.size() == 7 && (!dir.compare(0, 4, u"\\\\?\\") || !dir.compare(0, 4, u"\\\\.\\")) && dir[5] == ':' && is_sep(dir[6])))
+        return false;
     auto df = lookup_fn<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
     auto rd = lookup_fn<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "RemoveDirectoryW");
     auto gfa = lookup_fn<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");

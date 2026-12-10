@@ -1084,10 +1084,15 @@ bool remove_tree(const ws &d)
     bool ok = true;
     for (const FindData &f : find(d + u"\\*")) {
         ws p = d + u"\\" + ws((const char16_t *)f.name);
-        if ((f.attr & 0x01) && !(f.attr & 0x400)) SetFileAttributesW_()(W(p), f.attr & ~0x01u);   /* a link's attributes are its target's: leave them */
-        if ((f.attr & 0x10) && !(f.attr & 0x400)) ok &= remove_tree(p);
-        else if (f.attr & 0x10) ok &= RemoveDirectoryW_()(W(p)) != 0;
-        else ok &= DeleteFileW_()(W(p)) != 0;
+        if ((f.attr & 0x10) && !(f.attr & 0x400)) {
+            if (f.attr & 0x01) SetFileAttributesW_()(W(p), f.attr & ~0x01u);
+            ok &= remove_tree(p);
+        } else if (f.attr & 0x10) {
+            ok &= RemoveDirectoryW_()(W(p)) != 0;
+        } else if (!DeleteFileW_()(W(p))) {   /* links unlink as-is without clearing the target's read-only bit (review 590 L2) */
+            if (f.attr & 0x01) { SetFileAttributesW_()(W(p), f.attr & ~0x01u); ok &= DeleteFileW_()(W(p)) != 0; }
+            else ok = false;
+        }
     }
     return RemoveDirectoryW_()(W(d)) && ok;
 }
@@ -1127,8 +1132,9 @@ int del_in(const ws &dir, const ws &pat, bool sub, bool force, bool quiet, const
         if (f.attr & 0x10) continue;
         ws p = dir + ws((const char16_t *)f.name);
         if ((f.attr & 0x01) && !force) { fail(io, u"Access is denied - " + p + u"\n"); continue; }
-        if (f.attr & 0x01) SetFileAttributesW_()(W(p), f.attr & ~0x01u);
-        if (DeleteFileW_()(W(p))) { deleted++; if (sub && !quiet) say(io, u"Deleted file - " + p + u"\n"); }
+        BOOL gone = DeleteFileW_()(W(p));
+        if (!gone && (f.attr & 0x01)) { SetFileAttributesW_()(W(p), f.attr & ~0x01u); gone = DeleteFileW_()(W(p)); }
+        if (gone) { deleted++; if (sub && !quiet) say(io, u"Deleted file - " + p + u"\n"); }
         else fail(io, u"Access is denied - " + p + u"\n");
     }
     if (sub)

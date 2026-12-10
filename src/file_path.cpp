@@ -858,7 +858,7 @@ static bool find_next(tt_object *o, char *name, size_t n, struct stat *st)
     struct dirent *de;
     if (!o->u.find.dir) return false;   /* a FindFirstStreamW handle */
     while ((de = readdir(((DIR*)o->u.find.dir)))) {
-        if (fnmatch(o->u.find.pattern, de->d_name, FNM_CASEFOLD) != 0 &&
+        if (fnmatch(o->u.find.pattern, de->d_name, FNM_CASEFOLD | FNM_NOESCAPE) != 0 &&
             !(!strcmp(o->u.find.pattern, "*.*")) ) continue;
         if (tt_dir_case_alias(o->u.find.dirpath, de)) continue;
         if (strchr(de->d_name, '\\')) continue;   /* no Windows path names it: "..\\.." would lead a program's delete elsewhere */
