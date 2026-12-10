@@ -1277,10 +1277,14 @@ struct ResUpdateCtx {
     std::string unix_path;
     std::vector<uint8_t> pe_bytes;
     std::map<ResIdKey, std::map<ResIdKey, std::map<WORD, std::vector<uint8_t>>>> tree;
+    /* The update handle is, as on Windows, a moveable global block the program may lock: seven pointers, the
+     * last a global block with the file name (bug: a host pointer, GlobalLock failed on it). */
+    void *hglobal = nullptr, *hname = nullptr;
+    ~ResUpdateCtx() { if (hname) tt_global_free(hname); if (hglobal) tt_global_free(hglobal); }
 };
 
 static pthread_mutex_t g_resupd_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_set<ResUpdateCtx *> g_resupd_active;
+static std::unordered_map<HANDLE, ResUpdateCtx *> g_resupd_active;   /* by ResUpdateCtx::hglobal */
 
 static uint16_t rd16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
 static uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
@@ -1326,7 +1330,8 @@ static bool validate_pe_layout(const std::vector<uint8_t> &pe, PeLayoutInfo &L)
     uint32_t hdr_sz = rd32(&pe[(size_t)opt_off + 60]);
     if (!sec_align) sec_align = 0x1000;
     if (!file_align) file_align = 0x200;
-    if (hdr_sz < sec_off + sec_bytes || (uint64_t)hdr_sz > sz) return false;
+    /* SizeOfHeaders may be smaller than the section table (Windows does not compare them) */
+    if ((uint64_t)hdr_sz > sz) return false;
 
     L = { pe_off, nsec, opt_sz, opt_off, sec_off, magic, sec_align, file_align, hdr_sz, dd_off, num_dd };
     return true;
@@ -1574,7 +1579,7 @@ static HANDLE begin_update_resource_impl(const std::u16string &wpath, BOOL delet
     struct stat st{};
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0x40 || st.st_size > 256 * 1024 * 1024) {
         close(fd);
-        tt_set_last_error(ERROR_BAD_EXE_FORMAT);
+        tt_set_last_error(st.st_size == 0 ? 1006 /* ERROR_FILE_INVALID: an empty file cannot be mapped */ : ERROR_BAD_EXE_FORMAT);
         return nullptr;
     }
     auto *ctx = new ResUpdateCtx();
@@ -1596,9 +1601,22 @@ static HANDLE begin_update_resource_impl(const std::u16string &wpath, BOOL delet
     }
     if (!delete_existing) parse_existing_rsrc(*ctx, L);
 
+    size_t name_bytes = (wpath.size() + 1) * sizeof(char16_t);
+    ctx->hglobal = tt_global_alloc(0x42 /* GHND */, 7 * sizeof(void *));
+    ctx->hname = tt_global_alloc(0x42 /* GHND */, name_bytes);
+    void **slots = ctx->hglobal ? (void **)tt_global_lock(ctx->hglobal) : nullptr;
+    void *name = ctx->hname ? tt_global_lock(ctx->hname) : nullptr;
+    if (slots && name) { memcpy(name, wpath.c_str(), name_bytes); slots[6] = ctx->hname; }
+    if (name) tt_global_unlock(ctx->hname);
+    if (slots) tt_global_unlock(ctx->hglobal);
+    if (!slots || !name) {
+        delete ctx;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     tt::ScopedLock lk(g_resupd_lock);
-    g_resupd_active.insert(ctx);
-    return (HANDLE)ctx;
+    g_resupd_active[ctx->hglobal] = ctx;
+    return (HANDLE)ctx->hglobal;
 }
 
 static WINAPI HANDLE tt_BeginUpdateResourceW(LPCWSTR file_name, BOOL delete_existing)
@@ -1633,11 +1651,12 @@ static BOOL update_resource_impl(HANDLE hupd, const ResIdKey &tk, const ResIdKey
     }
 
     tt::ScopedLock lk(g_resupd_lock);
-    auto *ctx = (ResUpdateCtx *)hupd;
-    if (!ctx || !g_resupd_active.count(ctx)) {
+    auto found = g_resupd_active.find(hupd);
+    if (found == g_resupd_active.end()) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
+    ResUpdateCtx *ctx = found->second;
     if (!data && cb == 0) {
         auto tit = ctx->tree.find(tk);
         if (tit != ctx->tree.end()) {
@@ -1703,12 +1722,12 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
     ResUpdateCtx *ctx = nullptr;
     {
         tt::ScopedLock lk(g_resupd_lock);
-        auto it = g_resupd_active.find((ResUpdateCtx *)hupd);
+        auto it = g_resupd_active.find(hupd);
         if (it == g_resupd_active.end()) {
             tt_set_last_error(ERROR_INVALID_HANDLE);
             return FALSE;
         }
-        ctx = *it;
+        ctx = it->second;
         g_resupd_active.erase(it);
     }
     if (discard) {
