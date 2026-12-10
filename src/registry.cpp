@@ -2015,8 +2015,7 @@ void ensure_loaded()
     /* titania --check-prefix never watches nor writes: no registry.gen (it would be created or extended) */
     int gfd = reg.no_seed ? -1 : open((std::string(tt_prefix) + "/registry.gen").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (gfd >= 0) {
-        struct stat st;
-        if (!fstat(gfd, &st) && (st.st_size >= 4096 || !ftruncate(gfd, 4096))) {
+        if (tt_fd_fill(gfd, 4096)) {
             void *m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, gfd, 0);
             if (m != MAP_FAILED) reg.gen = (uint64_t *)m;
         }
@@ -4281,8 +4280,8 @@ std::string tt_fp::claim_mounted_device(char letter, const std::string &data)
 
 /* ------------------------------------------------------------------ exports */
 
-static WINAPI LONG tt_RegOpenKeyExW(HANDLE k, LPCWSTR sub, DWORD opt, DWORD sam, HANDLE *out) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(out)); if (!out || (opt & ~0x1Fu)) return ERROR_INVALID_PARAMETER; return open_key(k, ssub.s, false, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam); }
-static WINAPI LONG tt_RegOpenKeyExA(HANDLE k, LPCSTR sub, DWORD opt, DWORD sam, HANDLE *out) { TT_REG_CALL_ARGS(str_ok(sub) && out_ok(out)); if (!k) return ERROR_INVALID_HANDLE; /* *out stays (the W function clears it) */ if (!out || (opt & ~0x1Fu)) return ERROR_INVALID_PARAMETER; u16 s = from_a(sub); return open_key(k, sub ? s.c_str() : nullptr, false, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam); }
+static WINAPI LONG tt_RegOpenKeyExW(HANDLE k, LPCWSTR sub, DWORD opt, DWORD sam, HANDLE *out) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(out)); if (!out) return ERROR_INVALID_PARAMETER; if (opt & ~0x1Fu) { *out = nullptr; return ERROR_INVALID_PARAMETER; } return open_key(k, ssub.s, false, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam); }
+static WINAPI LONG tt_RegOpenKeyExA(HANDLE k, LPCSTR sub, DWORD opt, DWORD sam, HANDLE *out) { TT_REG_CALL_ARGS(str_ok(sub) && out_ok(out)); if (!k) return ERROR_INVALID_HANDLE; /* *out stays (the W function clears it) */ if (!out) return ERROR_INVALID_PARAMETER; if (opt & ~0x1Fu) { *out = nullptr; return ERROR_INVALID_PARAMETER; } u16 s = from_a(sub); return open_key(k, sub ? s.c_str() : nullptr, false, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam); }
 /* RegOpenKey without a subkey gives back the key it was passed (Windows) */
 static WINAPI LONG tt_RegOpenKeyW(HANDLE k, LPCWSTR sub, HANDLE *out)
 {

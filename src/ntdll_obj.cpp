@@ -553,6 +553,14 @@ static bool u16_eq(const std::u16string &a, const std::u16string &b, bool ci)
         if (tt_upcase16_hot(a[i]) != tt_upcase16_hot(b[i])) return false;
     return true;
 }
+static size_t ns_prefix_len(const char *s, size_t n)
+{
+    if (n > 7 && !memcmp(s, "Global\\", 7)) return 7;
+    if (n && s[0] == '\1') {
+        if (const char *bs = (const char *)memchr(s, '\\', n)) return (size_t)(bs - s) + 1;
+    }
+    return 0;
+}
 /* OBJ_CASE_INSENSITIVE: match an existing live named object in the same namespace and keep out's namespace prefix */
 static void ci_resolve_named(std::u16string &out, size_t from)
 {
@@ -565,6 +573,7 @@ static void ci_resolve_named(std::u16string &out, size_t from)
         if (tt_object *hit = tt_named_lookup(key)) {
             tt_object_release(hit);
         } else {
+            size_t skip = ns_prefix_len(key, strlen(key));
             WCHAR *kw = tt_u2w(key, -1);
             if (kw) {
                 std::u16string want((const char16_t *)kw);
@@ -573,22 +582,15 @@ static void ci_resolve_named(std::u16string &out, size_t from)
                 tt_named_enumerate(live);
                 for (const auto &ent : live) {
                     const std::string &en = std::get<0>(ent);
+                    if (en.size() <= skip || ns_prefix_len(en.data(), en.size()) != skip ||
+                        (skip && memcmp(en.data(), key, skip)))
+                        continue;
                     WCHAR *ew = tt_u2w(en.c_str(), -1);
                     if (!ew) continue;
                     std::u16string have((const char16_t *)ew);
                     free(ew);
                     if (!u16_eq(have, want, true)) continue;
-                    size_t skip = 0;
-                    if (en.size() > 7 && !en.compare(0, 7, "Global\\")) skip = 7;
-                    else if (!en.empty() && en[0] == '\1') {
-                        size_t bs = en.find('\\');
-                        if (bs != std::string::npos) skip = bs + 1;
-                    }
-                    WCHAR *lw = tt_u2w(en.c_str() + skip, -1);
-                    if (lw) {
-                        out.replace(from, out.size() - from, (const char16_t *)lw);
-                        free(lw);
-                    }
+                    out.replace(from, out.size() - from, have, skip);
                     break;
                 }
             }

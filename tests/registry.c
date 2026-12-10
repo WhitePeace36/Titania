@@ -2554,8 +2554,10 @@ static void test_keys_588b(void)
     /* L6: caller-supplied 0x10000 (internal OPT_NO_PARENTS) rejected by RegCreateKeyExW/A, RegOpenKeyExW/A, NtOpenKeyEx */
     CHECK(RegCreateKeyExW(k, L"optbad", 0, NULL, 0x10000, KEY_ALL_ACCESS, NULL, &k2, NULL) == ERROR_INVALID_PARAMETER, "RegCreateKeyExW opt 0x10000");
     CHECK(RegCreateKeyExA(k, "optbad", 0, NULL, 0x10000, KEY_ALL_ACCESS, NULL, &k2, NULL) == ERROR_INVALID_PARAMETER, "RegCreateKeyExA opt 0x10000");
-    CHECK(RegOpenKeyExW(k, L"target", 0x10000, KEY_READ, &k2) == ERROR_INVALID_PARAMETER, "RegOpenKeyExW opt 0x10000");
-    CHECK(RegOpenKeyExA(k, "target", 0x10000, KEY_READ, &k2) == ERROR_INVALID_PARAMETER, "RegOpenKeyExA opt 0x10000");
+    k2 = (HKEY)(ULONG_PTR)0x1234;
+    CHECK(RegOpenKeyExW(k, L"target", 0x10000, KEY_READ, &k2) == ERROR_INVALID_PARAMETER && k2 == NULL, "RegOpenKeyExW opt 0x10000 clears out");
+    k2 = (HKEY)(ULONG_PTR)0x1234;
+    CHECK(RegOpenKeyExA(k, "target", 0x10000, KEY_READ, &k2) == ERROR_INVALID_PARAMETER && k2 == NULL, "RegOpenKeyExA opt 0x10000 clears out");
     {
         LONG (WINAPI *open_ex)(HANDLE *, DWORD, OA588 *, ULONG) = (void *)GetProcAddress(nt, "NtOpenKeyEx");
         if (open_ex) {
