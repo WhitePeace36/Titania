@@ -187,7 +187,7 @@ int main(void)
         CloseHandle(tok);
         HANDLE p = (HANDLE)1; OA oa = { sizeof oa }; CID cid = { (HANDLE)(ULONG_PTR)0x7ffffff0, NULL };
         CHECK(openproc(&p, PROCESS_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_INVALID_CID && p == NULL);
-        CHECK(openproc(&p, PROCESS_QUERY_LIMITED_INFORMATION, &oa, NULL) == ST_INVALID_PARAMETER);
+        CHECK(openproc(&p, PROCESS_QUERY_LIMITED_INFORMATION, &oa, NULL) == (NTSTATUS)0xC0000030);   /* STATUS_INVALID_PARAMETER_MIX, as Windows */
         cid.UniqueProcess = (HANDLE)(ULONG_PTR)GetCurrentProcessId();
         CHECK(openproc(&p, PROCESS_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_SUCCESS && p && GetProcessId(p) == GetCurrentProcessId());
         if (p) CloseHandle(p);
