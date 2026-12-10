@@ -6,9 +6,14 @@
 
 /* dir (malloc'd, taken over) and flags: load_dir and load_flags for this load (LoadLibraryEx); NULL and 0 for the
  * standard search, also when a DllMain loads another DLL after a load with flags */
+/* rtl.cpp's LdrLoadDll: the status of this thread's last load that failed in a DllMain (the exception's code, or
+ * STATUS_DLL_INIT_FAILED for one that returned FALSE), 0 when the last load did not fail there */
+static __thread DWORD load_init_status;
+DWORD tt_loader_init_status(void) { return load_init_status; }
 static WINAPI HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0)
 {
     DWORD err = 0;
+    load_init_status = 0;
     const char *prev_dir = load_dir;
     DWORD prev_flags = load_flags;
     load_dir = dir; load_flags = flags;
@@ -18,10 +23,13 @@ static WINAPI HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD fla
     if (!m) { TT_TRACE("LoadLibrary(%s) failed: %u\n", name ? name : "(null)", err); tt_set_last_error(err); return NULL; }
     pthread_mutex_lock(&tt_loader_lock);   /* recursive: m stays while its result is checked */
     tt_process_attach_module(m);
-    if (m->init_failed) {   /* DllMain returned FALSE: unloaded again */
+    if (m->init_failed) {   /* DllMain returned FALSE or ended with an exception: unloaded again */
+        DWORD st = m->init_status;   /* Windows reports the exception's code (as a Win32 error here), not a general failure */
         tt_free_library((HMODULE)m->base);
         pthread_mutex_unlock(&tt_loader_lock);
-        tt_set_last_error(1114 /* ERROR_DLL_INIT_FAILED */);
+        load_init_status = st ? st : 0xC0000142 /* STATUS_DLL_INIT_FAILED */;
+        static DWORD (WINAPI *const conv)(LONG) = (DWORD (WINAPI *)(LONG))tt_builtin_lookup("ntdll", "RtlNtStatusToDosError");
+        tt_set_last_error(st && conv ? conv((LONG)st) : 1114 /* ERROR_DLL_INIT_FAILED */);
         return NULL;
     }
     pthread_mutex_unlock(&tt_loader_lock);

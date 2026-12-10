@@ -4900,7 +4900,6 @@ namespace { struct dllmain_call { void *ep; tt_module *m; DWORD reason; void *re
 static void dllmain_run(void *p)
 {
     dllmain_call *c = (dllmain_call *)p;
-    tt::AppCall app;
 #ifdef __i386__
     const uintptr_t a[3] = { (uintptr_t)c->m->base, c->reason, (uintptr_t)c->reserved };
     c->ret = (BOOL)tt_call_entry_n((const void *)c->ep, TT_ENTRY_DLLMAIN, 3, a);
@@ -4908,23 +4907,32 @@ static void dllmain_run(void *p)
     c->ret = ((dllmain_t)c->ep)(c->m->base, c->reason, c->reserved);
 #endif
 }
-/* Windows calls a DLL's entry point inside an exception handler: an exception nothing in the DLL handles ends the
- * call, and the load fails (LdrLoadDll returns the code or STATUS_DLL_INIT_FAILED) instead of ending the process
- * (bug: a DLL whose entry point faults, such as one that points into data, took the process down).
- * shortcut: only the process calls are guarded, the per-thread ones run bare (one catch frame per module and
- * thread start saved); guard them too if a program is found to rely on it. */
+static const char *reason_name(DWORD reason)
+{
+    static const char *const names[] = { "PROCESS_DETACH", "PROCESS_ATTACH", "THREAD_ATTACH", "THREAD_DETACH" };
+    return reason < 4 ? names[reason] : "?";
+}
+/* Windows calls a DLL's entry point (every reason) and its TLS callbacks inside an exception handler: an
+ * exception nothing in the DLL handles ends the call. A process attach fails with it (LdrLoadDll returns the
+ * exception's code), the other calls are just over, the thread goes on. (Bug: a DLL whose entry point faults, such
+ * as one that points into data, took the process down.) tt::AppCall is taken outside the guard: the guard then
+ * notes the lock state of the program's code, sees a lock a Titania function below it holds, and the destructor
+ * runs after a caught exception too. */
 BOOL tt_loader::call_dllmain(tt_module *m, DWORD reason, void *reserved)
 {
     dllmain_call c = { tt_module_entry(m), m, reason, reserved, TRUE };
     if (!c.ep) return TRUE;
-    if (reason != DLL_PROCESS_ATTACH && reason != DLL_PROCESS_DETACH) { dllmain_run(&c); return c.ret; }
+    tt::AppCall app;   /* the program's code under the loader lock: the thread can be stopped here, as on Windows */
     DWORD code = 0;
     if (!tt_seh_guard(dllmain_run, &c, nullptr, nullptr, &code)) {
-        tt_log("%s: exception %08x in DllMain(%s)\n", m->name, (unsigned)code, reason == DLL_PROCESS_ATTACH ? "attach" : "detach");
+        tt_log("%s: exception %08x in DllMain(%s)\n", m->name, (unsigned)code, reason_name(reason));
+        if (reason == DLL_PROCESS_ATTACH) m->init_status = code;
         return FALSE;
     }
     return c.ret;
 }
+namespace { struct tls_call { tt_module *m; DWORD reason; void *cbs; }; }
+static void tls_callbacks_run(void *p);
 void tt_loader::call_tls_callbacks(tt_module *m, DWORD reason)
 {
     IMAGE_TLS_DIRECTORY_N *tls = ((IMAGE_TLS_DIRECTORY_N*)m->tls_dir);
@@ -4932,6 +4940,16 @@ void tt_loader::call_tls_callbacks(tt_module *m, DWORD reason)
     void *cbs = NULL;
     if (!tt_peek_ptr(&tls->AddressOfCallBacks, &cbs) || !cbs) return;
     tt::AppCall app;   /* the program's code under the loader lock: the thread can be stopped here, as on Windows */
+    tls_call c = { m, reason, cbs };
+    DWORD code = 0;
+    if (!tt_seh_guard(tls_callbacks_run, &c, nullptr, nullptr, &code))   /* as Windows: the module's remaining callbacks are skipped */
+        tt_log("%s: exception %08x in a TLS callback (%s)\n", m->name, (unsigned)code, reason_name(reason));
+}
+static void tls_callbacks_run(void *p)
+{
+    tt_module *m = ((tls_call *)p)->m;
+    DWORD reason = ((tls_call *)p)->reason;
+    void *cbs = ((tls_call *)p)->cbs;
     /* review 116 F4: every slot read lies inside the image, not only the first (tls_dir_ok) */
     uintptr_t lo = (uintptr_t)m->base, hi = lo + m->size;
     for (uintptr_t p = (uintptr_t)cbs; p >= lo && p <= hi && hi - p >= sizeof(tls_cb_t); p += sizeof(tls_cb_t)) {
@@ -4973,16 +4991,18 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting)
     visiting.push_back(m);
     /* dependencies first: forwarder targets, imported DLLs */
     bool deps_ok = true;
-    for (int i = 0; i < m->nfwd_deps; i++) if (!init_module_rec(m->fwd_deps[i], visiting)) deps_ok = false;
+    DWORD dep_status = 0;   /* Windows reports the failed dependency's status for the DLL that needs it */
+    for (int i = 0; i < m->nfwd_deps; i++) if (!init_module_rec(m->fwd_deps[i], visiting)) { deps_ok = false; dep_status = m->fwd_deps[i]->init_status; }
     const IMAGE_DATA_DIRECTORY *id = pe_dir(m->base, DIR_IMPORT);
     if (id->Size && m->imports_bound)   /* not a program loaded as a library, nor the redirected 32-bit Steam client */
         for (IMAGE_IMPORT_DESCRIPTOR *d = ((IMAGE_IMPORT_DESCRIPTOR*)rva(m, id->VirtualAddress)); d->Name && d->FirstThunk; d++) {
             tt_module *dep = tt::find_module_by_name_locked(import_dll_name(m, (const char *)rva(m, d->Name)));
-            if (dep && !init_module_rec(dep, visiting)) deps_ok = false;
+            if (dep && !init_module_rec(dep, visiting)) { deps_ok = false; dep_status = dep->init_status; }
         }
     visiting.pop_back();
     if (!deps_ok && m != tt_main_module) {
         tt_log("%s: a dependency failed to initialise\n", m->name);
+        m->init_status = dep_status;
         m->attaching = false; m->initialized = false; m->init_failed = true;
         return false;
     }
@@ -4993,7 +5013,7 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting)
     if (m != tt_main_module && tt_module_entry(m)) {
         TT_TRACE("DllMain(%s, PROCESS_ATTACH)\n", m->name);
         if (!call_dllmain(m, DLL_PROCESS_ATTACH, NULL)) {
-            tt_log("DllMain of %s returned FALSE\n", m->name);
+            if (!m->init_status) tt_log("DllMain of %s returned FALSE\n", m->name);   /* an exception was logged there */
             if (m->ldr) list_unlink(&m->ldr->InInitializationOrderLinks);
             call_tls_callbacks(m, DLL_PROCESS_DETACH);   /* the order unload_module uses */
             if (tt_module_entry(m)) call_dllmain(m, DLL_PROCESS_DETACH, NULL);
@@ -5080,7 +5100,13 @@ void tt_process_attach_all(void)
         snap.push_back(m);
     }
     loader_mirror_enter();
-    for (tt_module *m : snap) init_module(m);
+    for (tt_module *m : snap)
+        if (!init_module(m) && m->init_failed) {
+            /* Windows does not start a process when a DLL it imports fails to initialise (bug: it ran on without) */
+            tt_log("%s failed to initialise (%s): the program cannot start (STATUS_DLL_INIT_FAILED)\n", m->name,
+                   m->init_status ? "an exception in its DllMain or in one of its imports'" : "its DllMain or one of its imports' returned FALSE");
+            tt_exit_process((int)0xC0000142);
+        }
     loader_mirror_leave();
     for (tt_module *m : snap) release_module(m);
     __atomic_store_n(&processes_attached, true, __ATOMIC_RELEASE);

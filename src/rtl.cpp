@@ -559,6 +559,7 @@ static WINAPI NTSTATUS tt_LdrGetDllHandleEx(ULONG flags, const WCHAR *path, ULON
     *out = ok ? h : nullptr;
     return ok ? ST_SUCCESS : ST_DLL_NOT_FOUND;
 }
+DWORD tt_loader_init_status(void);   /* loader_api.cpp */
 static WINAPI NTSTATUS tt_LdrLoadDll(const WCHAR *path, ULONG *flags, const UNICODE_STRING *name, HMODULE *out)
 {
     (void)path;
@@ -573,6 +574,7 @@ static WINAPI NTSTATUS tt_LdrLoadDll(const WCHAR *path, ULONG *flags, const UNIC
     tt_set_last_error(saved);
     *out = m;
     if (m) return ST_SUCCESS;
+    if (DWORD st = tt_loader_init_status()) return (NTSTATUS)st;   /* a DllMain's exception code, or STATUS_DLL_INIT_FAILED */
     if (e == 1114 /* ERROR_DLL_INIT_FAILED */) return (NTSTATUS)0xC0000142;   /* STATUS_DLL_INIT_FAILED */
     return e == 193 /* ERROR_BAD_EXE_FORMAT */ ? ST_INVALID_IMAGE_FORMAT : ST_DLL_NOT_FOUND;
 }
