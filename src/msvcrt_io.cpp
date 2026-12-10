@@ -146,10 +146,12 @@ int dos_to_errno(DWORD e)
 void set_errno_dos(DWORD e) { *tt_crt_doserrno() = e; errno = dos_to_errno(e); }
 void set_errno_last(void) { set_errno_dos(GetLastError_p()()); }
 int fail(int e) { errno = e; return -1; }
-[[gnu::noinline, gnu::cold]] CDECL int fail_pmt(int e) { tt_crt_invalid_parameter(); errno = e; return -1; }
-/* _read, _write, _lseek and _commit call the handler for a descriptor that is not open, as Microsoft documents them (bug:
- * only _read did); a standard handle the program never had (a GUI program's) is only EBADF */
-bool fd_closed(int fd, const ioinfo *i) { return fd != NO_CONSOLE_FD && i->handle != NO_CONSOLE_H && !(i->wxflag & WX_OPEN); }
+/* errno for the handler, and again for the caller: what the handler calls may have used the host's */
+[[gnu::noinline, gnu::cold]] CDECL int fail_pmt(int e) { errno = e; tt_crt_invalid_parameter(); errno = e; return -1; }
+/* The descriptor functions call the handler for a descriptor that is not open, as Microsoft documents them (bug: only
+ * _read did); -2, _fileno of a standard stream a GUI program never had, is only EBADF: `if (fd_closed(i)) return fail_fd(fd);` */
+bool fd_closed(const ioinfo *i) { return i->handle != NO_CONSOLE_H && !(i->wxflag & WX_OPEN); }
+[[gnu::noinline, gnu::cold]] CDECL int fail_fd(int fd) { *tt_crt_doserrno() = 0; return fd == NO_CONSOLE_FD ? fail(EBADF_) : fail_pmt(EBADF_); }
 
 /* ------------------------------------------------------------------ descriptor table */
 ioinfo *block0;   /* descriptors 0-31: on the CRT heap like every block (see ioinfo_static_init) */
@@ -508,17 +510,15 @@ static CDECL int tt__open_osfhandle(intptr_t h, int oflags)
 }
 static CDECL intptr_t tt__get_osfhandle(int fd)
 {
-    HANDLE h = get_ioinfo_nolock(fd)->handle;
-    if (h == INVALID_H) errno = EBADF_;
-    return (intptr_t)h;
+    ioinfo *i = get_ioinfo_nolock(fd);
+    return fd_closed(i) ? fail_fd(fd) : (intptr_t)i->handle;
 }
 
 static CDECL int tt__close(int fd)
 {
     IoLock l(fd);
     ioinfo *i = l.i;
-    if (fd == NO_CONSOLE_FD) return fail(EBADF_);
-    if (!(i->wxflag & WX_OPEN)) return fail_pmt(EBADF_);
+    if (!(i->wxflag & WX_OPEN)) return fail_fd(fd);
     /* stdout and stderr sharing one handle: the last one closes it */
     if ((fd == 1 && i->handle == get_ioinfo_nolock(2)->handle) || (fd == 2 && i->handle == get_ioinfo_nolock(1)->handle)) {
         free_fd(i);
@@ -535,10 +535,9 @@ static CDECL int tt__close(int fd)
 /* _dup2: the copy is inheritable and keeps the mode; returns 0 (not nd) */
 static CDECL int tt__dup2(int od, int nd)
 {
-    if (od == nd) {   /* onto itself: nothing to do for an open descriptor */
-        IoLock l(od);
-        return l.i != &badioinfo && (l.i->wxflag & WX_OPEN) ? 0 : fail(EBADF_);
-    }
+    { IoLock l(od); if (fd_closed(l.i)) return fail_fd(od); }
+    if (nd < 0 || nd >= MAX_FILES) return fail_fd(nd);
+    if (od == nd) return 0;   /* onto itself: nothing to do for an open descriptor */
     ioinfo *io, *in;
     if (od < nd) { io = get_ioinfo(od); in = get_ioinfo_alloc_fd(nd); }
     else { in = get_ioinfo_alloc_fd(nd); io = get_ioinfo(od); }
@@ -573,7 +572,7 @@ static CDECL int tt__dup(int od)
         /* Lock only od to duplicate and snapshot flags, then unlock before allocating the target slot:
          * never hold two descriptor locks out of ascending order (avoids AB-BA deadlock with _dup2). */
         IoLock l(od);
-        if (l.i == &badioinfo || !(l.i->wxflag & WX_OPEN)) return fail(EBADF_);
+        if (fd_closed(l.i)) return fail_fd(od);
         KeepErrno k;
         if (!tt_duplicate_handle_internal(cur_process(), l.i->handle, cur_process(), &h, 0, TRUE, 2 /* DUPLICATE_SAME_ACCESS */)) {
             DWORD e = GetLastError_p()();
@@ -614,11 +613,11 @@ int64_t lseek_locked(ioinfo *i, int64_t off, int whence)
     return np;
 }
 }
-static CDECL int64_t tt__lseeki64(int fd, int64_t off, int whence) { IoLock l(fd); return fd_closed(fd, l.i) ? fail_pmt(EBADF_) : lseek_locked(l.i, off, whence); }
+static CDECL int64_t tt__lseeki64(int fd, int64_t off, int whence) { IoLock l(fd); return fd_closed(l.i) ? fail_fd(fd) : lseek_locked(l.i, off, whence); }
 static CDECL LONG tt__lseek(int fd, LONG off, int whence)
 {
     IoLock l(fd);
-    if (fd_closed(fd, l.i)) return fail_pmt(EBADF_);
+    if (fd_closed(l.i)) return fail_fd(fd);
     int64_t cur = lseek_locked(l.i, 0, 1);
     if (cur < 0) return -1;
     int64_t r = lseek_locked(l.i, off, whence);
@@ -631,12 +630,18 @@ static CDECL LONG tt__lseek(int fd, LONG off, int whence)
 }
 static CDECL int64_t tt__telli64(int fd) { return tt__lseeki64(fd, 0, 1); }
 static CDECL LONG tt__tell(int fd) { return tt__lseek(fd, 0, 1); }
-static CDECL int tt__isatty(int fd) { return get_ioinfo_nolock(fd)->wxflag & WX_TTY; }
+/* the handler only for a descriptor beyond the table, not for a closed one */
+static CDECL int tt__isatty(int fd)
+{
+    ioinfo *i = get_ioinfo_nolock(fd);
+    if (i == &badioinfo) { fail_fd(fd); return 0; }
+    return i->wxflag & WX_TTY;
+}
 static CDECL int tt__eof(int fd)
 {
     IoLock l(fd);
     ioinfo *i = l.i;
-    if (i->handle == INVALID_H) return fail(EBADF_);
+    if (fd_closed(i)) return fail_fd(fd);
     if (i->wxflag & WX_ATEOF) return 1;
     int64_t cur, end;
     if (!KCALL(SetFilePointerEx, i->handle, (int64_t)0, &cur, (DWORD)1)) return fail(EBADF_);
@@ -650,7 +655,7 @@ static CDECL int tt__setmode(int fd, int mode)
     if (mode != O_TEXT_ && mode != O_BINARY_ && mode != O_WTEXT_ && mode != O_U16TEXT_ && mode != O_U8TEXT_) return fail_pmt(EINVAL_);
     IoLock l(fd);
     ioinfo *i = l.i;
-    if (i == &badioinfo || !(i->wxflag & WX_OPEN)) return fail_pmt(EBADF_);
+    if (!(i->wxflag & WX_OPEN)) return fail_fd(fd);
     int ret = (i->wxflag & WX_TEXT) ? (get_textmode(i) != TM_ANSI ? O_WTEXT_ : O_TEXT_) : O_BINARY_;
     if (mode == O_BINARY_) { i->wxflag &= ~WX_TEXT; set_textmode(i, TM_ANSI); }
     else {
@@ -858,9 +863,8 @@ int read_i(ioinfo *i, void *vbuf, unsigned count)
 }
 static CDECL int tt__read(int fd, void *buf, unsigned count)
 {
-    if (fd == NO_CONSOLE_FD) return fail(EBADF_);
     IoLock l(fd);
-    if (fd_closed(fd, l.i)) return fail_pmt(EBADF_);
+    if (fd_closed(l.i)) return fail_fd(fd);
     return read_i(l.i, buf, count);
 }
 
@@ -931,7 +935,7 @@ int write_i(int fd, ioinfo *i, const void *vbuf, unsigned count)
 static CDECL int tt__write(int fd, const void *buf, unsigned count)
 {
     IoLock l(fd);
-    if (fd_closed(fd, l.i)) return fail_pmt(EBADF_);
+    if (fd_closed(l.i)) return fail_fd(fd);
     return write_i(fd, l.i, buf, count);
 }
 
@@ -939,7 +943,7 @@ static CDECL int tt__write(int fd, const void *buf, unsigned count)
 static CDECL int tt__commit(int fd)
 {
     IoLock l(fd);
-    if (fd_closed(fd, l.i)) return fail_pmt(EBADF_);
+    if (fd_closed(l.i)) return fail_fd(fd);
     KeepErrno k;
     if (!FlushFileBuffers_p()(l.i->handle)) {
         DWORD e = GetLastError_p()();
@@ -951,10 +955,10 @@ static CDECL int tt__commit(int fd)
 }
 static CDECL int tt__chsize_s(int fd, int64_t size)
 {
-    if (size < 0) { fail_pmt(EINVAL_); return EINVAL_; }
     IoLock l(fd);
     ioinfo *i = l.i;
-    if (i->handle == INVALID_H || !(i->wxflag & WX_OPEN)) { fail_pmt(EBADF_); return EBADF_; }
+    if (!(i->wxflag & WX_OPEN)) { fail_fd(fd); return EBADF_; }
+    if (size < 0) { fail_pmt(EINVAL_); return EINVAL_; }
     int64_t cur = lseek_locked(i, 0, 1);
     if (cur < 0) return errno;
     int ret = 0;
@@ -975,6 +979,7 @@ static CDECL int tt__chsize(int fd, LONG size) { int r = tt__chsize_s(fd, size);
 static CDECL LONG tt__filelength(int fd)
 {
     IoLock l(fd);
+    if (fd_closed(l.i)) return fail_fd(fd);
     int64_t cur = lseek_locked(l.i, 0, 1);
     if (cur < 0) return -1;
     int64_t end = lseek_locked(l.i, 0, 2);
@@ -986,6 +991,7 @@ static CDECL LONG tt__filelength(int fd)
 static CDECL int64_t tt__filelengthi64(int fd)
 {
     IoLock l(fd);
+    if (fd_closed(l.i)) return fail_fd(fd);
     int64_t cur = lseek_locked(l.i, 0, 1);
     if (cur < 0) return -1;
     int64_t end = lseek_locked(l.i, 0, 2);
@@ -998,7 +1004,7 @@ static CDECL int tt__locking(int fd, int mode, LONG n)
 {
     IoLock l(fd);
     ioinfo *i = l.i;
-    if (i->handle == INVALID_H || !(i->wxflag & WX_OPEN)) return fail(EBADF_);
+    if (fd_closed(i)) return fail_fd(fd);
     if (mode < 0 || mode > 4 || n < 0) return fail_pmt(EINVAL_);
     int64_t pos = lseek_locked(i, 0, 1);
     if (pos < 0) return fail(EINVAL_);
@@ -1044,7 +1050,7 @@ int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struc
 extern "C" int tt_crt_fd_host_stat(int fd, struct stat *st, struct timespec *birth, int *kind, int64_t *avail)
 {
     ioinfo *i = get_ioinfo_nolock(fd);
-    if (i == &badioinfo || i->handle == INVALID_H || !(i->wxflag & WX_OPEN)) { errno = EBADF_; return -1; }
+    if (fd_closed(i)) return fail_fd(fd);
     if (i->handle == NO_CONSOLE_H) { *kind = 2; *avail = 0; return 0; }
     DWORD t = KCALL(GetFileType, i->handle) & 0xf;
     *avail = 0;
@@ -1067,7 +1073,7 @@ extern "C" int tt_crt_fd_host_stat(int fd, struct stat *st, struct timespec *bir
 extern "C" int tt_crt_futime(int fd, int64_t atime, int64_t mtime, bool now)
 {
     ioinfo *i = get_ioinfo_nolock(fd);
-    if (i == &badioinfo || i->handle == INVALID_H || !(i->wxflag & WX_OPEN)) { errno = EBADF_; return -1; }
+    if (fd_closed(i)) return fail_fd(fd);
     if (now) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); atime = mtime = ts.tv_sec; }
     if (atime < 0 || mtime < 0) { errno = EINVAL_; return -1; }
     uint64_t a = (uint64_t)(atime + 11644473600LL) * 10000000ULL, m = (uint64_t)(mtime + 11644473600LL) * 10000000ULL;

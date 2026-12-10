@@ -85,11 +85,10 @@ template <class T, bool big_size, bool big_time> static int stat_to(const char *
     static CDECL int pre##_wstat64(const WCHAR *p, ms_stat64 *o) { return stat_to<ms_stat64, true, true>(nullptr, p, -1, o, ucrt); }
 STAT_FAMILY(tt_, false)
 STAT_FAMILY(ucrt_, true)
-static CDECL int tt__fstat32(int fd, ms_stat32 *o) { if (fd < 0) return fail(EBADF_), -1; return stat_to<ms_stat32, false, false>(nullptr, nullptr, fd, o, false); }
+static CDECL int tt__fstat32(int fd, ms_stat32 *o) { return stat_to<ms_stat32, false, false>(nullptr, nullptr, fd, o, false); }
 /* msvcrt.dll's _fstat: struct _stat64i32 on x64, struct _stat32 on x86 (bug: x86 got the x64 layout) */
 static CDECL int tt__fstat(int fd, void *o)
 {
-    if (fd < 0) return fail(EBADF_), -1;
     if (TT_64) return stat_to<ms_stat64i32, false, true>(nullptr, nullptr, fd, (ms_stat64i32 *)o, false);
     return stat_to<ms_stat32, false, false>(nullptr, nullptr, fd, (ms_stat32 *)o, false);
 }
