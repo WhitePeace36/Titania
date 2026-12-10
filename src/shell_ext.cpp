@@ -3125,106 +3125,112 @@ constexpr LONG OBJID_VSCROLL_ = (LONG)0xFFFFFFFB;
 constexpr LONG OBJID_HSCROLL_ = (LONG)0xFFFFFFFA;
 constexpr LONG CHILDID_SELF_ = 0;
 
-static const char *const k_role_texts[64] = {
-    "title bar",               /* 1  ROLE_SYSTEM_TITLEBAR */
-    "menu bar",                /* 2  ROLE_SYSTEM_MENUBAR */
-    "scroll bar",              /* 3  ROLE_SYSTEM_SCROLLBAR */
-    "grip",                    /* 4  ROLE_SYSTEM_GRIP */
-    "sound",                   /* 5  ROLE_SYSTEM_SOUND */
-    "cursor",                  /* 6  ROLE_SYSTEM_CURSOR */
-    "caret",                   /* 7  ROLE_SYSTEM_CARET */
-    "alert",                   /* 8  ROLE_SYSTEM_ALERT */
-    "window",                  /* 9  ROLE_SYSTEM_WINDOW */
-    "client",                  /* 10 ROLE_SYSTEM_CLIENT */
-    "popup menu",              /* 11 ROLE_SYSTEM_MENUPOPUP */
-    "menu item",               /* 12 ROLE_SYSTEM_MENUITEM */
-    "tool tip",                /* 13 ROLE_SYSTEM_TOOLTIP */
-    "application",             /* 14 ROLE_SYSTEM_APPLICATION */
-    "document",                /* 15 ROLE_SYSTEM_DOCUMENT */
-    "pane",                    /* 16 ROLE_SYSTEM_PANE */
-    "chart",                   /* 17 ROLE_SYSTEM_CHART */
-    "dialog",                  /* 18 ROLE_SYSTEM_DIALOG */
-    "border",                  /* 19 ROLE_SYSTEM_BORDER */
-    "grouping",                /* 20 ROLE_SYSTEM_GROUPING */
-    "separator",               /* 21 ROLE_SYSTEM_SEPARATOR */
-    "tool bar",                /* 22 ROLE_SYSTEM_TOOLBAR */
-    "status bar",              /* 23 ROLE_SYSTEM_STATUSBAR */
-    "table",                   /* 24 ROLE_SYSTEM_TABLE */
-    "column header",           /* 25 ROLE_SYSTEM_COLUMNHEADER */
-    "row header",              /* 26 ROLE_SYSTEM_ROWHEADER */
-    "column",                  /* 27 ROLE_SYSTEM_COLUMN */
-    "row",                     /* 28 ROLE_SYSTEM_ROW */
-    "cell",                    /* 29 ROLE_SYSTEM_CELL */
-    "link",                    /* 30 ROLE_SYSTEM_LINK */
-    "help balloon",            /* 31 ROLE_SYSTEM_HELPBALLOON */
-    "character",               /* 32 ROLE_SYSTEM_CHARACTER */
-    "list",                    /* 33 ROLE_SYSTEM_LIST */
-    "list item",               /* 34 ROLE_SYSTEM_LISTITEM */
-    "outline",                 /* 35 ROLE_SYSTEM_OUTLINE */
-    "outline item",            /* 36 ROLE_SYSTEM_OUTLINEITEM */
-    "page tab",                /* 37 ROLE_SYSTEM_PAGETAB */
-    "property page",           /* 38 ROLE_SYSTEM_PROPERTYPAGE */
-    "indicator",               /* 39 ROLE_SYSTEM_INDICATOR */
-    "graphic",                 /* 40 ROLE_SYSTEM_GRAPHIC */
-    "static text",             /* 41 ROLE_SYSTEM_STATICTEXT */
-    "text",                    /* 42 ROLE_SYSTEM_TEXT */
-    "push button",             /* 43 ROLE_SYSTEM_PUSHBUTTON */
-    "check button",            /* 44 ROLE_SYSTEM_CHECKBUTTON */
-    "radio button",            /* 45 ROLE_SYSTEM_RADIOBUTTON */
-    "combo box",               /* 46 ROLE_SYSTEM_COMBOBOX */
-    "drop down",               /* 47 ROLE_SYSTEM_DROPLIST */
-    "progress bar",            /* 48 ROLE_SYSTEM_PROGRESSBAR */
-    "dial",                    /* 49 ROLE_SYSTEM_DIAL */
-    "hot key field",           /* 50 ROLE_SYSTEM_HOTKEYFIELD */
-    "slider",                  /* 51 ROLE_SYSTEM_SLIDER */
-    "spin box",                /* 52 ROLE_SYSTEM_SPINBUTTON */
-    "diagram",                 /* 53 ROLE_SYSTEM_DIAGRAM */
-    "animation",               /* 54 ROLE_SYSTEM_ANIMATION */
-    "equation",                /* 55 ROLE_SYSTEM_EQUATION */
-    "drop down button",        /* 56 ROLE_SYSTEM_BUTTONDROPDOWN */
-    "menu button",             /* 57 ROLE_SYSTEM_BUTTONMENU */
-    "grid drop down button",   /* 58 ROLE_SYSTEM_BUTTONDROPDOWNGRID */
-    "white space",             /* 59 ROLE_SYSTEM_WHITESPACE */
-    "page tab list",           /* 60 ROLE_SYSTEM_PAGETABLIST */
-    "clock",                   /* 61 ROLE_SYSTEM_CLOCK */
-    "split button",            /* 62 ROLE_SYSTEM_SPLITBUTTON */
-    "IP address",              /* 63 ROLE_SYSTEM_IPADDRESS */
-    "outline button",          /* 64 ROLE_SYSTEM_OUTLINEBUTTON */
+struct AccTextEntry { const char *a; const char16_t *w; };
+#define ACC_T(s) { s, u##s }
+
+static const AccTextEntry k_role_texts[64] = {
+    ACC_T("title bar"),               /* 1  ROLE_SYSTEM_TITLEBAR */
+    ACC_T("menu bar"),                /* 2  ROLE_SYSTEM_MENUBAR */
+    ACC_T("scroll bar"),              /* 3  ROLE_SYSTEM_SCROLLBAR */
+    ACC_T("grip"),                    /* 4  ROLE_SYSTEM_GRIP */
+    ACC_T("sound"),                   /* 5  ROLE_SYSTEM_SOUND */
+    ACC_T("cursor"),                  /* 6  ROLE_SYSTEM_CURSOR */
+    ACC_T("caret"),                   /* 7  ROLE_SYSTEM_CARET */
+    ACC_T("alert"),                   /* 8  ROLE_SYSTEM_ALERT */
+    ACC_T("window"),                  /* 9  ROLE_SYSTEM_WINDOW */
+    ACC_T("client"),                  /* 10 ROLE_SYSTEM_CLIENT */
+    ACC_T("popup menu"),              /* 11 ROLE_SYSTEM_MENUPOPUP */
+    ACC_T("menu item"),               /* 12 ROLE_SYSTEM_MENUITEM */
+    ACC_T("tool tip"),                /* 13 ROLE_SYSTEM_TOOLTIP */
+    ACC_T("application"),             /* 14 ROLE_SYSTEM_APPLICATION */
+    ACC_T("document"),                /* 15 ROLE_SYSTEM_DOCUMENT */
+    ACC_T("pane"),                    /* 16 ROLE_SYSTEM_PANE */
+    ACC_T("chart"),                   /* 17 ROLE_SYSTEM_CHART */
+    ACC_T("dialog"),                  /* 18 ROLE_SYSTEM_DIALOG */
+    ACC_T("border"),                  /* 19 ROLE_SYSTEM_BORDER */
+    ACC_T("grouping"),                /* 20 ROLE_SYSTEM_GROUPING */
+    ACC_T("separator"),               /* 21 ROLE_SYSTEM_SEPARATOR */
+    ACC_T("tool bar"),                /* 22 ROLE_SYSTEM_TOOLBAR */
+    ACC_T("status bar"),              /* 23 ROLE_SYSTEM_STATUSBAR */
+    ACC_T("table"),                   /* 24 ROLE_SYSTEM_TABLE */
+    ACC_T("column header"),           /* 25 ROLE_SYSTEM_COLUMNHEADER */
+    ACC_T("row header"),              /* 26 ROLE_SYSTEM_ROWHEADER */
+    ACC_T("column"),                  /* 27 ROLE_SYSTEM_COLUMN */
+    ACC_T("row"),                     /* 28 ROLE_SYSTEM_ROW */
+    ACC_T("cell"),                    /* 29 ROLE_SYSTEM_CELL */
+    ACC_T("link"),                    /* 30 ROLE_SYSTEM_LINK */
+    ACC_T("help balloon"),            /* 31 ROLE_SYSTEM_HELPBALLOON */
+    ACC_T("character"),               /* 32 ROLE_SYSTEM_CHARACTER */
+    ACC_T("list"),                    /* 33 ROLE_SYSTEM_LIST */
+    ACC_T("list item"),               /* 34 ROLE_SYSTEM_LISTITEM */
+    ACC_T("outline"),                 /* 35 ROLE_SYSTEM_OUTLINE */
+    ACC_T("outline item"),            /* 36 ROLE_SYSTEM_OUTLINEITEM */
+    ACC_T("page tab"),                /* 37 ROLE_SYSTEM_PAGETAB */
+    ACC_T("property page"),           /* 38 ROLE_SYSTEM_PROPERTYPAGE */
+    ACC_T("indicator"),               /* 39 ROLE_SYSTEM_INDICATOR */
+    ACC_T("graphic"),                 /* 40 ROLE_SYSTEM_GRAPHIC */
+    ACC_T("static text"),             /* 41 ROLE_SYSTEM_STATICTEXT */
+    ACC_T("text"),                    /* 42 ROLE_SYSTEM_TEXT */
+    ACC_T("push button"),             /* 43 ROLE_SYSTEM_PUSHBUTTON */
+    ACC_T("check button"),            /* 44 ROLE_SYSTEM_CHECKBUTTON */
+    ACC_T("radio button"),            /* 45 ROLE_SYSTEM_RADIOBUTTON */
+    ACC_T("combo box"),               /* 46 ROLE_SYSTEM_COMBOBOX */
+    ACC_T("drop down"),               /* 47 ROLE_SYSTEM_DROPLIST */
+    ACC_T("progress bar"),            /* 48 ROLE_SYSTEM_PROGRESSBAR */
+    ACC_T("dial"),                    /* 49 ROLE_SYSTEM_DIAL */
+    ACC_T("hot key field"),           /* 50 ROLE_SYSTEM_HOTKEYFIELD */
+    ACC_T("slider"),                  /* 51 ROLE_SYSTEM_SLIDER */
+    ACC_T("spin box"),                /* 52 ROLE_SYSTEM_SPINBUTTON */
+    ACC_T("diagram"),                 /* 53 ROLE_SYSTEM_DIAGRAM */
+    ACC_T("animation"),               /* 54 ROLE_SYSTEM_ANIMATION */
+    ACC_T("equation"),                /* 55 ROLE_SYSTEM_EQUATION */
+    ACC_T("drop down button"),        /* 56 ROLE_SYSTEM_BUTTONDROPDOWN */
+    ACC_T("menu button"),             /* 57 ROLE_SYSTEM_BUTTONMENU */
+    ACC_T("grid drop down button"),   /* 58 ROLE_SYSTEM_BUTTONDROPDOWNGRID */
+    ACC_T("white space"),             /* 59 ROLE_SYSTEM_WHITESPACE */
+    ACC_T("page tab list"),           /* 60 ROLE_SYSTEM_PAGETABLIST */
+    ACC_T("clock"),                   /* 61 ROLE_SYSTEM_CLOCK */
+    ACC_T("split button"),            /* 62 ROLE_SYSTEM_SPLITBUTTON */
+    ACC_T("IP address"),              /* 63 ROLE_SYSTEM_IPADDRESS */
+    ACC_T("outline button"),          /* 64 ROLE_SYSTEM_OUTLINEBUTTON */
 };
 
-static const char *const k_state_texts[31] = {
-    "unavailable",             /* 0x00000001 */
-    "selected",                /* 0x00000002 */
-    "focused",                 /* 0x00000004 */
-    "pressed",                 /* 0x00000008 */
-    "checked",                 /* 0x00000010 */
-    "mixed",                   /* 0x00000020 */
-    "read only",               /* 0x00000040 */
-    "hot tracked",             /* 0x00000080 */
-    "default",                 /* 0x00000100 */
-    "expanded",                /* 0x00000200 */
-    "collapsed",               /* 0x00000400 */
-    "busy",                    /* 0x00000800 */
-    "floating",                /* 0x00001000 */
-    "marqueed",                /* 0x00002000 */
-    "animated",                /* 0x00004000 */
-    "invisible",               /* 0x00008000 */
-    "offscreen",               /* 0x00010000 */
-    "sizable",                 /* 0x00020000 */
-    "movable",                 /* 0x00040000 */
-    "self voicing",            /* 0x00080000 */
-    "focusable",               /* 0x00100000 */
-    "selectable",              /* 0x00200000 */
-    "linked",                  /* 0x00400000 */
-    "traversed",               /* 0x00800000 */
-    "multi selectable",        /* 0x01000000 */
-    "extended selectable",     /* 0x02000000 */
-    "alert low",               /* 0x04000000 */
-    "alert medium",            /* 0x08000000 */
-    "alert high",              /* 0x10000000 */
-    "protected",               /* 0x20000000 */
-    "has popup",               /* 0x40000000 */
+static const AccTextEntry k_state_normal = ACC_T("normal");
+
+static const AccTextEntry k_state_texts[31] = {
+    ACC_T("unavailable"),             /* 0x00000001 */
+    ACC_T("selected"),                /* 0x00000002 */
+    ACC_T("focused"),                 /* 0x00000004 */
+    ACC_T("pressed"),                 /* 0x00000008 */
+    ACC_T("checked"),                 /* 0x00000010 */
+    ACC_T("mixed"),                   /* 0x00000020 */
+    ACC_T("read only"),               /* 0x00000040 */
+    ACC_T("hot tracked"),             /* 0x00000080 */
+    ACC_T("default"),                 /* 0x00000100 */
+    ACC_T("expanded"),                /* 0x00000200 */
+    ACC_T("collapsed"),               /* 0x00000400 */
+    ACC_T("busy"),                    /* 0x00000800 */
+    ACC_T("floating"),                /* 0x00001000 */
+    ACC_T("marqueed"),                /* 0x00002000 */
+    ACC_T("animated"),                /* 0x00004000 */
+    ACC_T("invisible"),               /* 0x00008000 */
+    ACC_T("offscreen"),               /* 0x00010000 */
+    ACC_T("sizable"),                 /* 0x00020000 */
+    ACC_T("movable"),                 /* 0x00040000 */
+    ACC_T("self voicing"),            /* 0x00080000 */
+    ACC_T("focusable"),               /* 0x00100000 */
+    ACC_T("selectable"),              /* 0x00200000 */
+    ACC_T("linked"),                  /* 0x00400000 */
+    ACC_T("traversed"),               /* 0x00800000 */
+    ACC_T("multi selectable"),        /* 0x01000000 */
+    ACC_T("extended selectable"),     /* 0x02000000 */
+    ACC_T("alert low"),               /* 0x04000000 */
+    ACC_T("alert medium"),            /* 0x08000000 */
+    ACC_T("alert high"),              /* 0x10000000 */
+    ACC_T("protected"),               /* 0x20000000 */
+    ACC_T("has popup"),               /* 0x40000000 */
 };
+#undef ACC_T
 
 UINT copy_ascii_to_a(const char *src, LPSTR buf, UINT cch)
 {
@@ -3237,22 +3243,27 @@ UINT copy_ascii_to_a(const char *src, LPSTR buf, UINT cch)
     return n;
 }
 
-UINT copy_ascii_to_w(const char *src, LPWSTR buf, UINT cch)
+UINT copy_entry_to_w(const AccTextEntry &e, LPWSTR buf, UINT cch)
 {
-    UINT len = (UINT)strlen(src);
+    UINT len = (UINT)strlen(e.a);
     if (!buf) return len;
-    if (cch == 0) return 0;
+    if (cch == 0) {
+        /* Windows LoadStringW(..., 0) convention: store a const WCHAR* pointer into *buf and return length. */
+        const WCHAR *p = reinterpret_cast<const WCHAR *>(e.w);
+        memcpy(buf, &p, sizeof p);
+        return len;
+    }
     UINT n = len < (cch - 1) ? len : (cch - 1);
-    for (UINT i = 0; i < n; i++) buf[i] = (WCHAR)(unsigned char)src[i];
+    if (n > 0) memcpy(buf, e.w, n * sizeof(WCHAR));
     buf[n] = 0;
     return n;
 }
 
-const char *state_text_for_bit(DWORD bit)
+const AccTextEntry *state_entry_for_bit(DWORD bit)
 {
-    if (bit == 0) return "normal";
+    if (bit == 0) return &k_state_normal;
     if ((bit & 0x80000000u) || (bit & (bit - 1u)) != 0) return nullptr;
-    return k_state_texts[__builtin_ctz(bit)];
+    return &k_state_texts[__builtin_ctz(bit)];
 }
 
 /* Process-local LresultFromObject / ObjectFromLresult COM token table */
@@ -3568,7 +3579,7 @@ static WINAPI UINT tt_GetRoleTextA(DWORD lRole, LPSTR lpszRole, UINT cchRoleMax)
         if (lpszRole && cchRoleMax > 0) lpszRole[0] = 0;
         return 0;
     }
-    return copy_ascii_to_a(k_role_texts[lRole - 1], lpszRole, cchRoleMax);
+    return copy_ascii_to_a(k_role_texts[lRole - 1].a, lpszRole, cchRoleMax);
 }
 
 static WINAPI UINT tt_GetRoleTextW(DWORD lRole, LPWSTR lpszRole, UINT cchRoleMax)
@@ -3577,27 +3588,27 @@ static WINAPI UINT tt_GetRoleTextW(DWORD lRole, LPWSTR lpszRole, UINT cchRoleMax
         if (lpszRole && cchRoleMax > 0) lpszRole[0] = 0;
         return 0;
     }
-    return copy_ascii_to_w(k_role_texts[lRole - 1], lpszRole, cchRoleMax);
+    return copy_entry_to_w(k_role_texts[lRole - 1], lpszRole, cchRoleMax);
 }
 
 static WINAPI UINT tt_GetStateTextA(DWORD lStateBit, LPSTR lpszStateBit, UINT cchStateBitMax)
 {
-    const char *s = state_text_for_bit(lStateBit);
-    if (!s) {
+    const AccTextEntry *e = state_entry_for_bit(lStateBit);
+    if (!e) {
         if (lpszStateBit && cchStateBitMax > 0) lpszStateBit[0] = 0;
         return 0;
     }
-    return copy_ascii_to_a(s, lpszStateBit, cchStateBitMax);
+    return copy_ascii_to_a(e->a, lpszStateBit, cchStateBitMax);
 }
 
 static WINAPI UINT tt_GetStateTextW(DWORD lStateBit, LPWSTR lpszStateBit, UINT cchStateBitMax)
 {
-    const char *s = state_text_for_bit(lStateBit);
-    if (!s) {
+    const AccTextEntry *e = state_entry_for_bit(lStateBit);
+    if (!e) {
         if (lpszStateBit && cchStateBitMax > 0) lpszStateBit[0] = 0;
         return 0;
     }
-    return copy_ascii_to_w(s, lpszStateBit, cchStateBitMax);
+    return copy_entry_to_w(*e, lpszStateBit, cchStateBitMax);
 }
 
 static WINAPI LRESULT tt_LresultFromObject(const GUID *riid, WPARAM wParam, tt::IUnknown *punk)
