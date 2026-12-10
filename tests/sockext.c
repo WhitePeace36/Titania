@@ -960,7 +960,7 @@ static void catalogue_admin(void)
     GUID msafd = { 0xE70F1AA0, 0xAB8B, 0x11CF, { 0x8C, 0xA3, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92 } };
     DWORD lsp = 99; size_t sz = sizeof lsp;
     CHECK(WSCGetProviderInfo(&msafd, ProviderInfoLspCategories, (PBYTE)&lsp, &sz, 0, &err) == 0 && lsp == 0);
-    CHECK(WSCGetProviderInfo(&id, ProviderInfoLspCategories, (PBYTE)&lsp, &sz, 0, &err) == SOCKET_ERROR && err == WSAEINVAL);
+    CHECK(WSCGetProviderInfo(&id, ProviderInfoLspCategories, (PBYTE)&lsp, &sz, 0, &err) == SOCKET_ERROR && err == WSANO_RECOVERY);
     /* service classes */
     GUID tcp80 = SVCID_TCP(80); WCHAR name[64]; DWORD nl = sizeof name;
     CHECK(WSAGetServiceClassNameByClassIdW(&tcp80, name, &nl) == 0 && !wcscmp(name, L"http"));
