@@ -57,6 +57,10 @@ ULONG_PTR g_next_syscolor_handle = 1;
 DWORD g_app_compat_flags = 0;
 DWORD g_app_compat_flags2 = 0;
 std::unordered_set<HWND> g_print_redirected;
+std::unordered_set<HWND> g_intercept_windows;
+std::unordered_set<DWORD> g_touchpad_threads;
+std::unordered_set<HWND> g_touchpad_windows;
+DWORD g_max_touchpad_sensitivity = 0;
 int32_t g_imm_entry_table_init = 0;
 HINSTANCE g_user32_hinst = nullptr;
 const void *g_wow_handlers = nullptr;
@@ -1779,6 +1783,79 @@ static WINAPI DWORD tt_UserSignalProc(UINT uCode, DWORD dwThreadOrProcessID, DWO
     return 0;
 }
 
+static WINAPI BOOL tt_ConvertToInterceptWindow(HWND hwnd, BOOL fConvert)
+{
+    if (!hwnd || !tt_window_get(hwnd)) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    tt::ScopedLock l(uext_lock);
+    if (fConvert) g_intercept_windows.insert(hwnd);
+    else g_intercept_windows.erase(hwnd);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_IsInterceptWindow(HWND hwnd, BOOL *pfIntercept)
+{
+    if (!hwnd || !tt_window_get(hwnd)) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (!pfIntercept || !tt_mem_writable(pfIntercept, sizeof(BOOL))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::ScopedLock l(uext_lock);
+    *pfIntercept = g_intercept_windows.count(hwnd) ? TRUE : FALSE;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_EnterMoveSizeLoop(HWND hwnd, POINT pt, UINT hitTest)
+{
+    (void)pt; (void)hitTest;
+    if (!hwnd || !tt_window_get(hwnd)) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    /* No interactive window drag session active in headless/non-captured call. */
+    tt_set_last_error(0);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_RegisterTouchpadCapableThread(BOOL fCapable)
+{
+    static void *s_gtid;
+    auto pGtid = u_fn<DWORD (WINAPI *)(void)>(&s_gtid, "kernel32", "GetCurrentThreadId");
+    DWORD tid = pGtid ? pGtid() : 0;
+    tt::ScopedLock l(uext_lock);
+    if (fCapable) g_touchpad_threads.insert(tid);
+    else g_touchpad_threads.erase(tid);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_RegisterTouchpadCapableWindow(HWND hwnd, BOOL fCapable)
+{
+    if (!hwnd || !tt_window_get(hwnd)) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    tt::ScopedLock l(uext_lock);
+    if (fCapable) g_touchpad_windows.insert(hwnd);
+    else g_touchpad_windows.erase(hwnd);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SetMaxTouchpadSensitivity(DWORD level)
+{
+    if (level > 4u) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::ScopedLock l(uext_lock);
+    g_max_touchpad_sensitivity = level;
+    return TRUE;
+}
+
 TT_EXPORTS("user32", user32_ui_ext,
     TT_X(AnimateWindow), TT_X(AnyPopup), TT_X(ArrangeIconicWindows),
     { "BroadcastSystemMessage", (void *)tt_BroadcastSystemMessageA },
@@ -1828,4 +1905,6 @@ TT_EXPORTS("user32", user32_ui_ext,
     TT_X(SetWindowStationUser),
     TT_X(SetWindowsHookA), TT_X(SetWindowsHookW), TT_X(UnhookWindowsHook),
     TT_X(User32InitializeImmEntryTable), TT_X(UserClientDllInitialize),
-    TT_X(UserRealizePalette), TT_X(UserRegisterWowHandlers), TT_X(UserSignalProc))
+    TT_X(UserRealizePalette), TT_X(UserRegisterWowHandlers), TT_X(UserSignalProc),
+    TT_X(ConvertToInterceptWindow), TT_X(IsInterceptWindow), TT_X(EnterMoveSizeLoop),
+    TT_X(RegisterTouchpadCapableThread), TT_X(RegisterTouchpadCapableWindow), TT_X(SetMaxTouchpadSensitivity))

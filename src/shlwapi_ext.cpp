@@ -1467,6 +1467,294 @@ static WINAPI DWORD tt_StopWatchW(DWORD id, const WCHAR *desc, DWORD type, DWORD
     return 0;
 }
 
+static WINAPI WCHAR *tt_StrChrNIW(const WCHAR *pszStart, WCHAR wMatch, UINT cchMax)
+{
+    if (!pszStart || !cchMax) return nullptr;
+    static void *s_fn;
+    typedef WCHAR *(WINAPI *fn_t)(const WCHAR *, WCHAR, UINT);
+    if (auto fn = (fn_t)tt_cached_builtin(&s_fn, "kernelbase", "StrChrNIW"))
+        return fn(pszStart, wMatch, cchMax);
+    auto lo = [](WCHAR c) -> WCHAR { return (c >= 'A' && c <= 'Z') ? (WCHAR)(c + 32) : c; };
+    WCHAR m = lo(wMatch);
+    for (UINT i = 0; i < cchMax && pszStart[i]; i++)
+        if (lo(pszStart[i]) == m) return (WCHAR *)(pszStart + i);
+    return nullptr;
+}
+
+static WINAPI HRESULT tt_SHPackDispParamsV(DISPPARAMS *params, VARIANT *vars, UINT n, void *va)
+{
+    if (!params || !tt_mem_writable(params, sizeof(DISPPARAMS))) return E_INVALIDARG;
+    if (n && (!vars || !va || !tt_mem_writable(vars, (size_t)n * sizeof(VARIANT)))) return E_INVALIDARG;
+    params->cArgs = n;
+    params->cNamedArgs = 0;
+    params->rgdispidNamedArgs = nullptr;
+    params->rgvarg = n ? vars : nullptr;
+    const uint8_t *ap = (const uint8_t *)va;
+    constexpr size_t SLOT = sizeof(void *);
+    auto take = [&](void *dst, size_t sz) -> bool {
+        size_t step = (sz + SLOT - 1u) & ~(SLOT - 1u);
+        if (!tt_mem_readable(ap, step)) return false;
+        memcpy(dst, ap, sz);
+        ap += step;
+        return true;
+    };
+    for (UINT i = 0; i < n; i++) {
+        VARIANT *v = &vars[n - 1u - i];
+        memset(v, 0, sizeof *v);
+        int vt_raw = 0;
+        if (!take(&vt_raw, sizeof(int))) return E_INVALIDARG;
+        v->vt = (VARTYPE)vt_raw;
+        if (v->vt == VT_EMPTY) v->vt = VT_I4;
+        switch (v->vt) {
+        case VT_R8: case VT_DATE: {
+            double d = 0.0;
+            if (!take(&d, sizeof d)) return E_INVALIDARG;
+            v->dblVal = d;
+            break;
+        }
+        case VT_R4: {
+            double d = 0.0;
+            if (!take(&d, sizeof d)) return E_INVALIDARG;
+            v->fltVal = (float)d;
+            break;
+        }
+        case VT_I8: case VT_UI8: case VT_CY: {
+            LONGLONG ll = 0;
+            if (!take(&ll, sizeof ll)) return E_INVALIDARG;
+            v->llVal = ll;
+            break;
+        }
+        case VT_I1: case VT_UI1: case VT_I2: case VT_UI2: case VT_BOOL:
+        case VT_I4: case VT_UI4: case VT_INT: case VT_UINT: case VT_ERROR: {
+            LONG lv = 0;
+            if (!take(&lv, sizeof lv)) return E_INVALIDARG;
+            v->lVal = lv;
+            break;
+        }
+        default: {
+            void *p = nullptr;
+            if (!take(&p, sizeof p)) return E_INVALIDARG;
+            v->byref = p;
+            break;
+        }
+        }
+    }
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_IStream_ReadPidl(IStream_ *pstm, void **ppidlOut)
+{
+    if (!ppidlOut || !tt_mem_writable(ppidlOut, sizeof(void *))) return E_POINTER;
+    *ppidlOut = nullptr;
+    if (!pstm || !tt_mem_readable(pstm, sizeof(void *))) return E_INVALIDARG;
+    DWORD cb = 0;
+    ULONG rd = 0;
+    HRESULT hr = pstm->Read(&cb, sizeof cb, &rd);
+    if (hr < 0 || rd != sizeof cb) return hr < 0 ? hr : E_FAIL;
+    if (cb == 0) return E_FAIL;
+    if (cb > 16u * 1024u * 1024u) return E_OUTOFMEMORY;
+    static void *s_alloc, *s_free;
+    auto pAlloc = (void *(WINAPI *)(SIZE_T))tt_cached_builtin(&s_alloc, "ole32", "CoTaskMemAlloc");
+    auto pFree  = (void (WINAPI *)(void *))tt_cached_builtin(&s_free, "ole32", "CoTaskMemFree");
+    if (!pAlloc || !pFree) return E_OUTOFMEMORY;
+    void *buf = pAlloc(cb);
+    if (!buf) return E_OUTOFMEMORY;
+    rd = 0;
+    hr = pstm->Read(buf, cb, &rd);
+    if (hr < 0 || rd != cb) {
+        pFree(buf);
+        return hr < 0 ? hr : E_FAIL;
+    }
+    *ppidlOut = buf;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_IStream_WritePidl(IStream_ *pstm, const void *pidl)
+{
+    if (!pstm || !tt_mem_readable(pstm, sizeof(void *))) return E_INVALIDARG;
+    if (!pidl) return E_INVALIDARG;
+    const uint8_t *p = (const uint8_t *)pidl;
+    size_t total = 0;
+    constexpr size_t MAX_PIDL = 16u * 1024u * 1024u;
+    for (;;) {
+        if (total + 2u > MAX_PIDL || !tt_mem_readable(p + total, 2u)) return E_INVALIDARG;
+        uint16_t cb = 0;
+        memcpy(&cb, p + total, 2u);
+        if (cb == 0) { total += 2u; break; }
+        if (cb < 2u || total + cb > MAX_PIDL || !tt_mem_readable(p + total, cb)) return E_INVALIDARG;
+        total += cb;
+    }
+    DWORD sz = (DWORD)total;
+    ULONG wr = 0;
+    HRESULT hr = pstm->Write(&sz, sizeof sz, &wr);
+    if (hr < 0 || wr != sizeof sz) return hr < 0 ? hr : E_FAIL;
+    wr = 0;
+    hr = pstm->Write(pidl, sz, &wr);
+    if (hr < 0 || wr != sz) return hr < 0 ? hr : E_FAIL;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SHPropertyBag_ReadStrAlloc(IPropertyBag_ *ppb, const WCHAR *pszPropName, WCHAR **ppszValue)
+{
+    if (!ppszValue || !tt_mem_writable(ppszValue, sizeof(void *))) return E_POINTER;
+    *ppszValue = nullptr;
+    if (!ppb || !tt_mem_readable(ppb, sizeof(void *)) || !pszPropName) return E_INVALIDARG;
+    size_t nlen = 0;
+    if (!tt_safe_wcsnlen(pszPropName, 4096, &nlen)) return E_INVALIDARG;
+    VARIANT var{};
+    var.vt = VT_BSTR;
+    HRESULT hr = ppb->Read(pszPropName, &var, nullptr);
+    if (hr < 0) return hr;
+    static void *s_vct, *s_vc, *s_alloc;
+    auto pVct = (HRESULT (WINAPI *)(VARIANT *, VARIANT *, USHORT, VARTYPE))tt_cached_builtin(&s_vct, "oleaut32", "VariantChangeType");
+    auto pVc  = (HRESULT (WINAPI *)(VARIANT *))tt_cached_builtin(&s_vc, "oleaut32", "VariantClear");
+    auto pAlloc = (void *(WINAPI *)(SIZE_T))tt_cached_builtin(&s_alloc, "ole32", "CoTaskMemAlloc");
+    if (var.vt != VT_BSTR) {
+        if (!pVct || (hr = pVct(&var, &var, 0, VT_BSTR)) < 0) {
+            if (pVc) pVc(&var);
+            return hr < 0 ? hr : E_FAIL;
+        }
+    }
+    const WCHAR *src = var.bstrVal ? var.bstrVal : W_("");
+    size_t cch = tt_wcslen(src);
+    WCHAR *out = pAlloc ? (WCHAR *)pAlloc((cch + 1u) * sizeof(WCHAR)) : nullptr;
+    if (out) {
+        memcpy(out, src, (cch + 1u) * sizeof(WCHAR));
+        *ppszValue = out;
+        hr = S_OK;
+    } else {
+        hr = E_OUTOFMEMORY;
+    }
+    if (pVc) pVc(&var);
+    return hr;
+}
+
+static WINAPI HRESULT tt_SHPropertyBag_WriteBSTR(IPropertyBag_ *ppb, const WCHAR *pszPropName, const WCHAR *bstrVal)
+{
+    if (!ppb || !tt_mem_readable(ppb, sizeof(void *)) || !pszPropName) return E_INVALIDARG;
+    size_t nlen = 0;
+    if (!tt_safe_wcsnlen(pszPropName, 4096, &nlen)) return E_INVALIDARG;
+    VARIANT var{};
+    var.vt = VT_BSTR;
+    var.bstrVal = (BSTR)bstrVal;
+    return ppb->Write(pszPropName, &var);
+}
+
+static WINAPI LONG tt_SHRegGetValueFromHKCUHKLM(const WCHAR *pwszKey, const WCHAR *pwszValue, DWORD srrfFlags,
+                                                DWORD *pdwType, void *pvData, DWORD *pcbData)
+{
+    if (!pwszKey) return ERROR_INVALID_PARAMETER;
+    static void *s_get;
+    typedef LONG (WINAPI *fn_t)(HKEY, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+    auto pGet = (fn_t)tt_cached_builtin(&s_get, "shlwapi", "SHRegGetValueW");
+    if (!pGet) return ERROR_FILE_NOT_FOUND;
+    DWORD orig_cb = 0;
+    if (pcbData) {
+        if (!tt_mem_writable(pcbData, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+        orig_cb = *pcbData;
+    }
+    LONG rc = pGet((HKEY)(ULONG_PTR)0x80000001u /* HKCU */, pwszKey, pwszValue, srrfFlags, pdwType, pvData, pcbData);
+    if (rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND) {
+        if (pcbData) *pcbData = orig_cb;
+        rc = pGet((HKEY)(ULONG_PTR)0x80000002u /* HKLM */, pwszKey, pwszValue, srrfFlags, pdwType, pvData, pcbData);
+    }
+    return rc;
+}
+
+static WINAPI BOOL tt_SHRegGetBoolValueFromHKCUHKLM(const WCHAR *pszKey, const WCHAR *pszValue, BOOL fDefault)
+{
+    if (!pszKey) return fDefault;
+    WCHAR buf[64] = {};
+    DWORD type = 0, cb = sizeof buf;
+    LONG rc = tt_SHRegGetValueFromHKCUHKLM(pszKey, pszValue, 0x0000FFFFu /* SRRF_RT_ANY */, &type, buf, &cb);
+    if (rc != 0) return fDefault;
+    if (type == 4u /* REG_DWORD */ && cb >= sizeof(DWORD)) {
+        DWORD v = 0;
+        memcpy(&v, buf, sizeof v);
+        return v != 0 ? TRUE : FALSE;
+    }
+    if ((type == 1u /* REG_SZ */ || type == 2u /* REG_EXPAND_SZ */) && cb >= sizeof(WCHAR)) {
+        buf[63] = 0;
+        auto eqi = [](const WCHAR *a, const char *b) -> bool {
+            for (; *a && *b; a++, b++) {
+                WCHAR c = (*a >= 'a' && *a <= 'z') ? (WCHAR)(*a - 32) : *a;
+                if (c != (WCHAR)(unsigned char)*b) return false;
+            }
+            return *a == 0 && *b == 0;
+        };
+        if (eqi(buf, "1") || eqi(buf, "YES") || eqi(buf, "TRUE")) return TRUE;
+        if (eqi(buf, "0") || eqi(buf, "NO") || eqi(buf, "FALSE")) return FALSE;
+    }
+    return fDefault;
+}
+
+static WINAPI HRESULT tt_SHRunIndirectRegClientCommand(HWND hwnd, const WCHAR *pszClientType)
+{
+    if (!pszClientType) return E_INVALIDARG;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(pszClientType, 256, &len) || !len) return E_INVALIDARG;
+    std::u16string base = u"Software\\Clients\\";
+    base.append((const char16_t *)pszClientType, len);
+    WCHAR client[256] = {};
+    DWORD cb = sizeof client;
+    if (tt_SHRegGetValueFromHKCUHKLM((const WCHAR *)base.c_str(), nullptr, 0x00000002u /* SRRF_RT_REG_SZ */, nullptr, client, &cb) != 0 || !client[0])
+        return (HRESULT)0x80070002u /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */;
+    std::u16string cmd_key = base + u"\\" + (const char16_t *)client + u"\\shell\\open\\command";
+    WCHAR cmd[1024] = {};
+    cb = sizeof cmd;
+    if (tt_SHRegGetValueFromHKCUHKLM((const WCHAR *)cmd_key.c_str(), nullptr, 0x00000006u /* SRRF_RT_REG_SZ|EXPAND_SZ */, nullptr, cmd, &cb) != 0 || !cmd[0])
+        return (HRESULT)0x80070002u;
+    static void *s_se;
+    typedef HINSTANCE (WINAPI *se_t)(HWND, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, int);
+    auto pSe = (se_t)tt_cached_builtin(&s_se, "shell32", "ShellExecuteW");
+    if (!pSe) return E_FAIL;
+    HINSTANCE h = pSe(hwnd, nullptr, cmd, nullptr, nullptr, 1 /* SW_SHOWNORMAL */);
+    return (uintptr_t)h > 32u ? S_OK : E_FAIL;
+}
+
+static WINAPI int tt_ShellMessageBoxInternal(BOOL fUnicode, HINSTANCE hInst, HWND hWnd,
+                                             const void *lpcText, const void *lpcTitle, UINT fuStyle, void *va)
+{
+    (void)va;
+    static void *s_ls, *s_mb;
+    typedef int (WINAPI *ls_t)(HINSTANCE, UINT, WCHAR *, int);
+    typedef int (WINAPI *mb_t)(HWND, const WCHAR *, const WCHAR *, UINT);
+    auto pLs = (ls_t)tt_cached_builtin(&s_ls, "user32", "LoadStringW");
+    auto pMb = (mb_t)tt_cached_builtin(&s_mb, "user32", "MessageBoxW");
+    if (!pMb) return 0;
+    WCHAR tbuf[1024] = {}, cbuf[256] = {};
+    auto resolve = [&](const void *src, WCHAR *dst, int cap) -> const WCHAR * {
+        if (!src) return nullptr;
+        if ((uintptr_t)src <= 0xFFFFu) {
+            return (pLs && pLs(hInst, (UINT)(uintptr_t)src, dst, cap) > 0) ? dst : nullptr;
+        }
+        if (fUnicode) {
+            size_t n = 0;
+            return tt_safe_wcsnlen((const WCHAR *)src, (size_t)cap, &n) ? (const WCHAR *)src : nullptr;
+        }
+        size_t n = 0;
+        if (!tt_safe_strnlen((const char *)src, 1, (size_t)cap, &n)) return nullptr;
+        tt::A16 w((const char *)src);
+        size_t wl = w.c_str() ? tt_wcslen(w.c_str()) : 0;
+        if (wl >= (size_t)cap) wl = (size_t)cap - 1u;
+        if (wl) memcpy(dst, w.c_str(), wl * sizeof(WCHAR));
+        dst[wl] = 0;
+        return dst;
+    };
+    const WCHAR *t = resolve(lpcText, tbuf, 1024);
+    const WCHAR *c = resolve(lpcTitle, cbuf, 256);
+    return pMb(hWnd, t ? t : W_(""), c ? c : W_(""), fuStyle);
+}
+
+static WINAPI HRESULT tt_DllGetClassObject_shlwapi(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+        return E_INVALIDARG;
+    return (HRESULT)0x80040111u /* CLASS_E_CLASSNOTAVAILABLE */;
+}
+
 static WINAPI HRESULT tt_DllGetVersion_shlwapi(DLLVERSIONINFO2_ *dvi)
 {
     if (!dvi || !tt_mem_writable(dvi, sizeof(DWORD))) return E_INVALIDARG;
@@ -1502,4 +1790,10 @@ TT_EXPORTS("shlwapi", shlwapi_ext,
     TT_X(SHGetMachineInfo), TT_X(SHGetAppCompatFlags), TT_X(ZoneComputePaneSize),
     TT_X(SHSetDefaultDialogFont), TT_X(SHRemoveDefaultDialogFont),
     TT_X(GetPerfTime), TT_X(StopWatchMode), TT_X(StopWatchFlush), TT_X(StopWatchA), TT_X(StopWatchW),
+    TT_X(StrChrNIW), TT_X(SHPackDispParamsV), TT_X(SHRunIndirectRegClientCommand),
+    TT_X(IStream_ReadPidl), TT_X(IStream_WritePidl),
+    TT_X(SHPropertyBag_ReadStrAlloc), TT_X(SHPropertyBag_WriteBSTR),
+    TT_X(SHRegGetValueFromHKCUHKLM), TT_X(SHRegGetBoolValueFromHKCUHKLM),
+    TT_X(ShellMessageBoxInternal),
+    { "DllGetClassObject", (void *)tt_DllGetClassObject_shlwapi },
     { "DllGetVersion", (void *)tt_DllGetVersion_shlwapi })

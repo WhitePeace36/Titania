@@ -201,6 +201,7 @@ struct FeatureSub {
 
 struct FeatureUsageRec {
     uint64_t total_count = 0;
+    uint64_t error_count = 0;
     uint32_t last_kind = 0;
 };
 
@@ -1824,6 +1825,150 @@ static WINAPI void tt_UnsubscribeFeatureStateChangeNotification(HANDLE subscript
     delete sub;
 }
 
+static WINAPI uint32_t tt_GetFeatureVariant(uint32_t feature_id, uint32_t change_time, uint32_t *payload_id, BOOL *has_notification)
+{
+    if (payload_id && tt_mem_writable(payload_id, sizeof(uint32_t))) *payload_id = 0;
+    if (has_notification && tt_mem_writable(has_notification, sizeof(BOOL))) *has_notification = FALSE;
+    if (change_time > 3u) return 0;
+    (void)feature_id;
+    return 0;
+}
+
+static WINAPI void tt_RecordFeatureError(uint32_t feature_id, const void *error_info)
+{
+    if (error_info) {
+        BYTE hdr[16];
+        if (tt_mem_readable(error_info, sizeof hdr)) memcpy(hdr, error_info, sizeof hdr);
+    }
+    auto &fs = feature_state();
+    std::lock_guard<std::mutex> g(fs.mu);
+    if (fs.usage.size() < 4096 || fs.usage.find(feature_id) != fs.usage.end())
+        fs.usage[feature_id].error_count++;
+}
+
+static WINAPI HRESULT tt_IsProcessInIsolatedContainer(BOOL *pfIsolated)
+{
+    if (!pfIsolated || !tt_mem_writable(pfIsolated, sizeof(BOOL))) return E_POINTER;
+    *pfIsolated = FALSE;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_IsProcessInWDAGContainer(void *reserved, BOOL *pfWDAG)
+{
+    (void)reserved;
+    if (!pfWDAG || !tt_mem_writable(pfWDAG, sizeof(BOOL))) return E_POINTER;
+    *pfWDAG = FALSE;
+    return S_OK;
+}
+
+namespace {
+thread_local bool tls_tp_reuse_allowed = true;
+thread_local bool tls_tp_no_wait = false;
+thread_local DWORD tls_tp_start_tick = 0;
+std::atomic<uint32_t> g_tp_unique_ctx{1};
+
+struct SHTaskPoolWork {
+    void (WINAPI *cb)(void *);
+    void *ctx;
+    DWORD delay_ms;
+    DWORD options;
+};
+
+static DWORD WINAPI sh_tp_worker_entry(void *p)
+{
+    std::unique_ptr<SHTaskPoolWork> w((SHTaskPoolWork *)p);
+    auto pGtc = K32(GetTickCount, DWORD);
+    tls_tp_start_tick = pGtc ? pGtc() : 0;
+    tls_tp_reuse_allowed = true;
+    tls_tp_no_wait = false;
+    if (w->delay_ms) {
+        if (auto pSleep = K32(Sleep, void, DWORD)) pSleep(w->delay_ms);
+    }
+    bool com_inited = false;
+    if (w->options & 0x06u /* TPQ_INIT_COM_STA | TPQ_INIT_COM_MTA */) {
+        auto pCoInit = SHL_API("ole32", CoInitializeEx, HRESULT, void *, DWORD);
+        if (pCoInit && pCoInit(nullptr, (w->options & 0x02u) ? 2u : 0u) >= 0) com_inited = true;
+    }
+    if (w->cb) w->cb(w->ctx);
+    if (com_inited) {
+        if (auto pCoUn = SHL_API("ole32", CoUninitialize, void)) pCoUn();
+    }
+    return 0;
+}
+} // namespace
+
+static WINAPI void tt_SHTaskPoolAllowThreadReuse(void) { tls_tp_reuse_allowed = true; }
+static WINAPI void tt_SHTaskPoolSetThreadReuseAllowed(BOOL fAllowed) { tls_tp_reuse_allowed = (fAllowed != 0); }
+static WINAPI void tt_SHTaskPoolDoNotWaitForMoreTasks(void) { tls_tp_no_wait = true; }
+static WINAPI DWORD tt_SHTaskPoolGetCurrentThreadLifetime(void)
+{
+    auto pGtc = K32(GetTickCount, DWORD);
+    DWORD now = pGtc ? pGtc() : 0;
+    if (!tls_tp_start_tick) tls_tp_start_tick = now;
+    return now - tls_tp_start_tick;
+}
+static WINAPI uint32_t tt_SHTaskPoolGetUniqueContext(void)
+{
+    uint32_t v = g_tp_unique_ctx.fetch_add(1u, std::memory_order_relaxed);
+    return v ? v : g_tp_unique_ctx.fetch_add(1u, std::memory_order_relaxed);
+}
+static WINAPI HRESULT tt_SHTaskPoolQueueTask(DWORD priority, DWORD options, DWORD thread_id, DWORD delay_ms,
+                                             void (WINAPI *cb)(void *), void *ctx)
+{
+    (void)priority; (void)thread_id;
+    if (!cb) return E_INVALIDARG;
+    auto *w = new (std::nothrow) SHTaskPoolWork{ cb, ctx, delay_ms, options };
+    if (!w) return E_OUTOFMEMORY;
+    auto pCt = K32(CreateThread, HANDLE, void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
+    HANDLE h = pCt ? pCt(nullptr, 0, sh_tp_worker_entry, w, 0, nullptr) : nullptr;
+    if (!h) {
+        delete w;
+        return E_OUTOFMEMORY;
+    }
+    if (auto pCh = K32(CloseHandle, BOOL, HANDLE)) pCh(h);
+    return S_OK;
+}
+
+static WINAPI LONG tt_SHRegGetValueFromHKCUHKLM_shcore(const WCHAR *pwszKey, const WCHAR *pwszValue, DWORD srrfFlags,
+                                                       DWORD *pdwType, void *pvData, DWORD *pcbData)
+{
+    if (!pwszKey) return ERROR_INVALID_PARAMETER;
+    static void *s_get;
+    typedef LONG (WINAPI *fn_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+    auto pGet = (fn_t)tt_cached_builtin(&s_get, "shlwapi", "SHRegGetValueW");
+    if (!pGet) return ERROR_FILE_NOT_FOUND;
+    DWORD orig_cb = 0;
+    if (pcbData) {
+        if (!tt_mem_writable(pcbData, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+        orig_cb = *pcbData;
+    }
+    LONG rc = pGet((HANDLE)(ULONG_PTR)0x80000001u, pwszKey, pwszValue, srrfFlags, pdwType, pvData, pcbData);
+    if (rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND) {
+        if (pcbData) *pcbData = orig_cb;
+        rc = pGet((HANDLE)(ULONG_PTR)0x80000002u, pwszKey, pwszValue, srrfFlags, pdwType, pvData, pcbData);
+    }
+    return rc;
+}
+
+static WINAPI HRESULT tt_DllCanUnloadNow_shcore(void) { return S_FALSE; }
+
+static WINAPI HRESULT tt_DllGetClassObject_shcore(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+        return E_INVALIDARG;
+    return (HRESULT)0x80040111u /* CLASS_E_CLASSNOTAVAILABLE */;
+}
+
+static WINAPI HRESULT tt_DllGetActivationFactory_shcore(void *activatableClassId, void **factory)
+{
+    if (!factory || !tt_mem_writable(factory, sizeof(void *))) return E_POINTER;
+    *factory = nullptr;
+    if (!activatableClassId) return E_INVALIDARG;
+    return (HRESULT)0x80040111u /* CLASS_E_CLASSNOTAVAILABLE */;
+}
+
 /* ================================================================== Stream & thread helpers */
 static WINAPI HRESULT tt_IStream_Copy(IStream_ *from, IStream_ *to, DWORD cb)
 {
@@ -1957,9 +2102,23 @@ TT_EXPORTS("shcore", shcore_ext,
     TT_X(CreateRandomAccessStreamOnFile),
     TT_X(CreateStreamOverRandomAccessStream),
     TT_X(GetFeatureEnabledState),
+    TT_X(GetFeatureVariant),
     TT_X(RecordFeatureUsage),
+    TT_X(RecordFeatureError),
     TT_X(SubscribeFeatureStateChangeNotification),
     TT_X(UnsubscribeFeatureStateChangeNotification),
+    TT_X(IsProcessInIsolatedContainer),
+    TT_X(IsProcessInWDAGContainer),
+    TT_X(SHTaskPoolAllowThreadReuse),
+    TT_X(SHTaskPoolDoNotWaitForMoreTasks),
+    TT_X(SHTaskPoolGetCurrentThreadLifetime),
+    TT_X(SHTaskPoolGetUniqueContext),
+    TT_X(SHTaskPoolQueueTask),
+    TT_X(SHTaskPoolSetThreadReuseAllowed),
+    { "SHRegGetValueFromHKCUHKLM", (void *)tt_SHRegGetValueFromHKCUHKLM_shcore },
+    { "DllCanUnloadNow", (void *)tt_DllCanUnloadNow_shcore },
+    { "DllGetClassObject", (void *)tt_DllGetClassObject_shcore },
+    { "DllGetActivationFactory", (void *)tt_DllGetActivationFactory_shcore },
     TT_X(IStream_Copy),
     TT_X(IStream_ReadStr),
     TT_X(IStream_WriteStr),

@@ -596,6 +596,27 @@ struct sid_name_mapping {
 };
 std::vector<sid_name_mapping> g_sid_name_maps;
 
+/* LocalSystemAccess / ARSO / AutoLogon state (protected by g_lsa3_lock) */
+std::map<std::vector<BYTE>, bool> g_lsa_arso;
+std::map<std::vector<BYTE>, ULONG> g_lsa_local_sys_access;
+std::u16string g_lsa_autologon_user, g_lsa_autologon_domain;
+DWORD g_lsa_autologon_flags = 0;
+
+static bool probe_sid_bytes(const void *sid, std::vector<BYTE> &out, LONG *st_out)
+{
+    if (!sid) { *st_out = ST_INVALID_PARAMETER_; return false; }
+    NTSTATUS pst = 0;
+    BYTE hdr[8]{};
+    if (!tt_probe_read_range(sid, 8, &pst)) { *st_out = (LONG)pst; return false; }
+    memcpy(hdr, sid, 8);
+    if (hdr[0] != 1u || hdr[1] > 15u) { *st_out = (LONG)0xC0000078u /* STATUS_INVALID_SID */; return false; }
+    size_t len = 8u + (size_t)hdr[1] * 4u;
+    if (!tt_probe_read_range(sid, len, &pst)) { *st_out = (LONG)pst; return false; }
+    out.resize(len);
+    memcpy(out.data(), sid, len);
+    return true;
+}
+
 /* Safer registry scope override state */
 pthread_mutex_t g_safer3_lock = PTHREAD_MUTEX_INITIALIZER;
 HANDLE g_safer_custom_root = nullptr;
@@ -2651,7 +2672,232 @@ static WINAPI DWORD tt_UninstallApplication(WCHAR *product_code, DWORD status)
     return ERR_UNKNOWN_PRODUCT_;
 }
 
-/* ================================================================== Exports (75) */
+/* ---- Windows 10/11/26100 LSA & RemoteReg completion (17 exports) ---- */
+
+static WINAPI LONG tt_LsaQueryForestTrustInformation2(HANDLE pol, LSA_US_ *td_name, ULONG version, void **ft_info_out)
+{
+    if (ft_info_out && tt_mem_writable(ft_info_out, sizeof(void *))) *ft_info_out = nullptr;
+    if (version > 1u) return ST_INVALID_PARAMETER_;
+    return tt_LsaQueryForestTrustInformation(pol, td_name, ft_info_out);
+}
+
+static WINAPI LONG tt_LsaSetForestTrustInformation2(HANDLE pol, LSA_US_ *td_name, ULONG version, void *ft_info_in,
+                                                    BOOLEAN check_only, void **collision_out)
+{
+    if (collision_out && tt_mem_writable(collision_out, sizeof(void *))) *collision_out = nullptr;
+    if (version > 1u) return ST_INVALID_PARAMETER_;
+    return tt_LsaSetForestTrustInformation(pol, td_name, ft_info_in, check_only, collision_out);
+}
+
+static WINAPI LONG tt_LsaValidateProcUniqueLuid(const void *luid, BOOLEAN *is_valid)
+{
+    SaveLastError save_le;
+    if (!luid || !is_valid) return ST_INVALID_PARAMETER_;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(luid, 8, &pst)) return (LONG)pst;
+    if (!tt_probe_write_range(is_valid, sizeof(BOOLEAN), &pst)) return (LONG)pst;
+    uint64_t v = 0;
+    memcpy(&v, luid, sizeof v);
+    *is_valid = v != 0 ? TRUE : FALSE;
+    return ST_SUCCESS_;
+}
+
+static WINAPI LONG tt_LsaConfigureAutoLogonCredentials(const WCHAR *user, const WCHAR *domain, const WCHAR *password, DWORD flags)
+{
+    SaveLastError save_le;
+    std::u16string u, d;
+    if (user) {
+        size_t n = 0;
+        if (!tt_safe_wcsnlen(user, 512, &n)) return ST_ACCESS_VIOLATION_;
+        u.assign((const char16_t *)user, n);
+    }
+    if (domain) {
+        size_t n = 0;
+        if (!tt_safe_wcsnlen(domain, 512, &n)) return ST_ACCESS_VIOLATION_;
+        d.assign((const char16_t *)domain, n);
+    }
+    if (password) {
+        size_t n = 0;
+        if (!tt_safe_wcsnlen(password, 512, &n)) return ST_ACCESS_VIOLATION_;
+    }
+    tt::ScopedLock lk(g_lsa3_lock);
+    g_lsa_autologon_user = std::move(u);
+    g_lsa_autologon_domain = std::move(d);
+    g_lsa_autologon_flags = flags;
+    return ST_SUCCESS_;
+}
+
+static WINAPI LONG tt_LsaEnableUserArso(const void *sid)
+{
+    SaveLastError save_le;
+    std::vector<BYTE> key; LONG st = 0;
+    if (!probe_sid_bytes(sid, key, &st)) return st;
+    tt::ScopedLock lk(g_lsa3_lock);
+    g_lsa_arso[std::move(key)] = true;
+    return ST_SUCCESS_;
+}
+
+static WINAPI LONG tt_LsaDisableUserArso(const void *sid)
+{
+    SaveLastError save_le;
+    std::vector<BYTE> key; LONG st = 0;
+    if (!probe_sid_bytes(sid, key, &st)) return st;
+    tt::ScopedLock lk(g_lsa3_lock);
+    g_lsa_arso[std::move(key)] = false;
+    return ST_SUCCESS_;
+}
+
+static WINAPI LONG tt_LsaIsUserArsoAllowed(BOOLEAN *allowed)
+{
+    SaveLastError save_le;
+    if (!allowed) return ST_INVALID_PARAMETER_;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(allowed, sizeof(BOOLEAN), &pst)) return (LONG)pst;
+    *allowed = TRUE;
+    return ST_SUCCESS_;
+}
+
+static WINAPI LONG tt_LsaIsUserArsoEnabled(const void *sid, BOOLEAN *enabled)
+{
+    SaveLastError save_le;
+    if (!enabled) return ST_INVALID_PARAMETER_;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(enabled, sizeof(BOOLEAN), &pst)) return (LONG)pst;
+    *enabled = FALSE;
+    std::vector<BYTE> key; LONG st = 0;
+    if (!probe_sid_bytes(sid, key, &st)) return st;
+    tt::ScopedLock lk(g_lsa3_lock);
+    auto it = g_lsa_arso.find(key);
+    *enabled = (it != g_lsa_arso.end() && it->second) ? TRUE : FALSE;
+    return ST_SUCCESS_;
+}
+
+static WINAPI LONG tt_LsaGetDeviceRegistrationInfo(void **info_out)
+{
+    SaveLastError save_le;
+    if (!info_out) return ST_INVALID_PARAMETER_;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(info_out, sizeof(void *), &pst)) return (LONG)pst;
+    *info_out = nullptr;
+    return ST_OBJECT_NAME_NOT_FOUND_;   /* not Entra/AAD device-registered */
+}
+
+static WINAPI LONG tt_LsaInvokeTrustScanner(HANDLE pol, DWORD flags)
+{
+    SaveLastError save_le;
+    (void)flags;
+    LONG st = lsa_check_policy_ext(pol, LSA_POL_TRUST_ADMIN_);
+    return st ? st : ST_SUCCESS_;
+}
+
+static WINAPI LONG tt_LsaProfileDeleted(const void *sid)
+{
+    SaveLastError save_le;
+    std::vector<BYTE> key; LONG st = 0;
+    if (!probe_sid_bytes(sid, key, &st)) return st;
+    tt::ScopedLock lk(g_lsa3_lock);
+    g_lsa_arso.erase(key);
+    g_lsa_local_sys_access.erase(key);
+    return ST_SUCCESS_;
+}
+
+static WINAPI LONG tt_LsaPurgeLocalSystemAccessTable(void)
+{
+    SaveLastError save_le;
+    tt::ScopedLock lk(g_lsa3_lock);
+    g_lsa_local_sys_access.clear();
+    return ST_SUCCESS_;
+}
+
+static WINAPI LONG tt_LsaSetLocalSystemAccess(const void *sid, ULONG access)
+{
+    SaveLastError save_le;
+    std::vector<BYTE> key; LONG st = 0;
+    if (!probe_sid_bytes(sid, key, &st)) return st;
+    tt::ScopedLock lk(g_lsa3_lock);
+    if (access == 0) g_lsa_local_sys_access.erase(key);
+    else g_lsa_local_sys_access[std::move(key)] = access;
+    return ST_SUCCESS_;
+}
+
+static WINAPI LONG tt_LsaQueryLocalSystemAccess(const void *sid, ULONG *access_out)
+{
+    SaveLastError save_le;
+    if (!access_out) return ST_INVALID_PARAMETER_;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(access_out, sizeof(ULONG), &pst)) return (LONG)pst;
+    *access_out = 0;
+    std::vector<BYTE> key; LONG st = 0;
+    if (!probe_sid_bytes(sid, key, &st)) return st;
+    tt::ScopedLock lk(g_lsa3_lock);
+    auto it = g_lsa_local_sys_access.find(key);
+    if (it == g_lsa_local_sys_access.end()) return ST_OBJECT_NAME_NOT_FOUND_;
+    *access_out = it->second;
+    return ST_SUCCESS_;
+}
+
+static WINAPI LONG tt_LsaQueryLocalSystemAccessAll(ULONG *count_out, void **entries_out)
+{
+    SaveLastError save_le;
+    if (!count_out || !entries_out) return ST_INVALID_PARAMETER_;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(count_out, sizeof(ULONG), &pst)) return (LONG)pst;
+    if (!tt_probe_write_range(entries_out, sizeof(void *), &pst)) return (LONG)pst;
+    *count_out = 0;
+    *entries_out = nullptr;
+    std::vector<std::pair<std::vector<BYTE>, ULONG>> snap;
+    {
+        tt::ScopedLock lk(g_lsa3_lock);
+        snap.reserve(g_lsa_local_sys_access.size());
+        for (const auto &kv : g_lsa_local_sys_access) snap.push_back(kv);
+    }
+    if (snap.empty()) return ST_SUCCESS_;
+    struct LSA_LSA_ENTRY_ { void *Sid; ULONG Access; };
+    size_t total = align8(snap.size() * sizeof(LSA_LSA_ENTRY_));
+    for (const auto &kv : snap) total += align8(kv.first.size());
+    BYTE *blk = (BYTE *)tt_heap_alloc(total, true);
+    if (!blk) return ST_NO_MEMORY_;
+    auto *arr = (LSA_LSA_ENTRY_ *)blk;
+    BYTE *p = blk + align8(snap.size() * sizeof(LSA_LSA_ENTRY_));
+    for (size_t i = 0; i < snap.size(); i++) {
+        memcpy(p, snap[i].first.data(), snap[i].first.size());
+        arr[i].Sid = p;
+        arr[i].Access = snap[i].second;
+        p += align8(snap[i].first.size());
+    }
+    *count_out = (ULONG)snap.size();
+    *entries_out = blk;
+    return ST_SUCCESS_;
+}
+
+static WINAPI DWORD tt_RemoteRegQueryMultipleValuesWrapper(HANDLE hKey, void *val_list, DWORD num_vals,
+                                                           WCHAR *lpValueBuf, DWORD *ldwTotsize)
+{
+    static void *s_rqmv;
+    typedef LONG (WINAPI *fn_t)(HANDLE, void *, DWORD, WCHAR *, DWORD *);
+    auto pFn = (fn_t)tt_cached_builtin(&s_rqmv, "advapi32", "RegQueryMultipleValuesW");
+    if (!pFn) return ERR_INVALID_PARAMETER_;
+    return (DWORD)pFn(hKey, val_list, num_vals, lpValueBuf, ldwTotsize);
+}
+
+static WINAPI DWORD tt_RemoteRegQueryMultipleValues2Wrapper(HANDLE hKey, void *val_list, DWORD num_vals,
+                                                            WCHAR *lpValueBuf, DWORD *ldwTotsize, DWORD *ldwRequiredSize)
+{
+    if (ldwRequiredSize) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(ldwRequiredSize, sizeof(DWORD), &pst)) return 998u /* ERROR_NOACCESS */;
+        *ldwRequiredSize = 0;
+    }
+    DWORD rc = tt_RemoteRegQueryMultipleValuesWrapper(hKey, val_list, num_vals, lpValueBuf, ldwTotsize);
+    if (ldwRequiredSize && ldwTotsize && tt_mem_readable(ldwTotsize, sizeof(DWORD))) {
+        DWORD sz = 0;
+        memcpy(&sz, ldwTotsize, sizeof sz);
+        *ldwRequiredSize = sz;
+    }
+    return rc;
+}
+
+/* ================================================================== Exports */
 
 TT_EXPORTS("advapi32", advapi32_lsa_efs_safer,
     /* 1. LSA Account / TrustedDomain / DomainPolicy / CAP / Security (27) */
@@ -2733,4 +2979,22 @@ TT_EXPORTS("advapi32", advapi32_lsa_efs_safer,
     TT_X(GetManagedApplicationCategories),
     TT_X(GetManagedApplications),
     TT_X(InstallApplication),
-    TT_X(UninstallApplication))
+    TT_X(UninstallApplication),
+    /* 6. Windows 10/11/26100 LSA & RemoteReg completion (17) */
+    TT_X(LsaConfigureAutoLogonCredentials),
+    TT_X(LsaDisableUserArso),
+    TT_X(LsaEnableUserArso),
+    TT_X(LsaGetDeviceRegistrationInfo),
+    TT_X(LsaInvokeTrustScanner),
+    TT_X(LsaIsUserArsoAllowed),
+    TT_X(LsaIsUserArsoEnabled),
+    TT_X(LsaProfileDeleted),
+    TT_X(LsaPurgeLocalSystemAccessTable),
+    TT_X(LsaQueryForestTrustInformation2),
+    TT_X(LsaQueryLocalSystemAccess),
+    TT_X(LsaQueryLocalSystemAccessAll),
+    TT_X(LsaSetForestTrustInformation2),
+    TT_X(LsaSetLocalSystemAccess),
+    TT_X(LsaValidateProcUniqueLuid),
+    TT_X(RemoteRegQueryMultipleValuesWrapper),
+    TT_X(RemoteRegQueryMultipleValues2Wrapper))

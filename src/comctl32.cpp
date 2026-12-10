@@ -3807,6 +3807,19 @@ static WINAPI HRESULT tt_DllGetVersion_comctl32(void *pdvi)
     return S_OK;
 }
 
+static WINAPI BOOL tt_FlatSB_GetScrollPropPtr(HWND h, UINT index, INT_PTR *pValue)
+{
+    if (!pValue || !tt_mem_writable(pValue, sizeof(INT_PTR))) return FALSE;
+    typedef BOOL (WINAPI *gsp_t)(HWND, UINT, int *);
+    static void *s_gsp;
+    auto pGsp = (gsp_t)tt_cached_builtin(&s_gsp, "comctl32", "FlatSB_GetScrollProp");
+    if (!pGsp) return FALSE;
+    int v = 0;
+    if (!pGsp(h, index, &v)) return FALSE;
+    *pValue = (index == 0x0800u /* WSB_PROP_PALETTE */) ? (INT_PTR)(uintptr_t)(uint32_t)v : (INT_PTR)v;
+    return TRUE;
+}
+
 static WINAPI BOOL tt_RegisterClassNameW(LPCWSTR lpClassName)
 {
     if (!lpClassName) return FALSE;
@@ -3853,6 +3866,6 @@ TT_EXPORTS("comctl32", comctl32,
     TT_X(FindMRUStringW), { "#402", (void *)tt_FindMRUStringW },
     TT_X(EnumMRUListW), { "#403", (void *)tt_EnumMRUListW },
     { "#404", (void *)tt_CreateMRUListLazyW },
-    TT_X(RegisterClassNameW),
+    TT_X(RegisterClassNameW), TT_X(FlatSB_GetScrollPropPtr),
     TT_X(_TrackMouseEvent), TT_X(LoadIconWithScaleDown), TT_X(LoadIconMetric), { "#380", (void *)tt_LoadIconMetric }, { "#381", (void *)tt_LoadIconWithScaleDown },
     TT_X(TaskDialogIndirect), TT_X(TaskDialog), { "#344", (void *)tt_TaskDialog }, { "#345", (void *)tt_TaskDialogIndirect })

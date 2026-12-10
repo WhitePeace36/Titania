@@ -1049,7 +1049,124 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_i(o, "WeekInMonth", (tm.tm_mday - 1) / 7 + 1, CIM_UINT32);
         add_i(o, "Year", tm.tm_year + 1900, CIM_UINT32);
         out.push_back(o);
-    } else if (ieq(cls, "Win32_Service") || ieq(cls, "Win32_PnPEntity") || ieq(cls, "Win32_StartupCommand") ||
+    } else if (ieq(cls, "Win32_Service")) {
+        struct WMI_SSP { DWORD type, state, ctrl, exit_code, svc_exit, cp, hint, pid, flags; };
+        struct WMI_ESSP { WCHAR *name; WCHAR *display; WMI_SSP st; };
+        struct WMI_QSC { DWORD type, start, err; WCHAR *bin, *grp; DWORD tag; WCHAR *deps, *acct, *disp; };
+        typedef HANDLE (WINAPI *oscm_t)(const WCHAR *, const WCHAR *, DWORD);
+        typedef BOOL (WINAPI *esex_t)(HANDLE, int, DWORD, DWORD, BYTE *, DWORD, DWORD *, DWORD *, DWORD *, const WCHAR *);
+        typedef HANDLE (WINAPI *osvc_t)(HANDLE, const WCHAR *, DWORD);
+        typedef BOOL (WINAPI *qsc_t)(HANDLE, BYTE *, DWORD, DWORD *);
+        typedef BOOL (WINAPI *csh_t)(HANDLE);
+        static void *s_oscm, *s_esex, *s_osvc, *s_qsc, *s_csh;
+        auto pOscm = (oscm_t)tt_cached_builtin(&s_oscm, "advapi32", "OpenSCManagerW");
+        auto pEsex = (esex_t)tt_cached_builtin(&s_esex, "advapi32", "EnumServicesStatusExW");
+        auto pOsvc = (osvc_t)tt_cached_builtin(&s_osvc, "advapi32", "OpenServiceW");
+        auto pQsc  = (qsc_t)tt_cached_builtin(&s_qsc, "advapi32", "QueryServiceConfigW");
+        auto pCsh  = (csh_t)tt_cached_builtin(&s_csh, "advapi32", "CloseServiceHandle");
+        DWORD saved_err = tt_get_last_error();
+        HANDLE scm = (pOscm && pEsex && pCsh) ? pOscm(nullptr, nullptr, 0x0005u /* SC_MANAGER_CONNECT | ENUMERATE_SERVICE */) : nullptr;
+        if (scm) {
+            std::vector<BYTE> buf(32768);
+            DWORD need = 0, count = 0, resume = 0;
+            BOOL ok = pEsex(scm, 0 /* SC_ENUM_PROCESS_INFO */, 0x30u /* SERVICE_WIN32 */, 3u /* SERVICE_STATE_ALL */,
+                            buf.data(), (DWORD)buf.size(), &need, &count, &resume, nullptr);
+            if (!ok && tt_get_last_error() == 234u /* ERROR_MORE_DATA */ && need > 0 && need <= 4u * 1024u * 1024u) {
+                buf.resize((size_t)need + 4096u);
+                resume = 0; count = 0;
+                ok = pEsex(scm, 0, 0x30u, 3u, buf.data(), (DWORD)buf.size(), &need, &count, &resume, nullptr);
+            }
+            if (ok && count > 0) {
+                const size_t P = sizeof(void *);
+                const size_t stride = ((2 * P + 36) + P - 1) & ~(P - 1);
+                auto state_str = [](DWORD st) -> const char * {
+                    switch (st) {
+                    case 1: return "Stopped"; case 2: return "Start Pending"; case 3: return "Stop Pending";
+                    case 4: return "Running"; case 5: return "Continue Pending"; case 6: return "Pause Pending";
+                    case 7: return "Paused";  default: return "Unknown";
+                    }
+                };
+                auto start_str = [](DWORD st) -> const char * {
+                    switch (st) {
+                    case 0: return "Boot"; case 1: return "System"; case 2: return "Auto";
+                    case 3: return "Manual"; case 4: return "Disabled"; default: return "Manual";
+                    }
+                };
+                auto type_str = [](DWORD t) -> const char * {
+                    switch (t & ~0x100u) {
+                    case 0x10u: return "Own Process"; case 0x20u: return "Share Process";
+                    case 0x01u: return "Kernel Driver"; case 0x02u: return "File System Driver";
+                    case 0x08u: return "Recognizer Driver"; default: return "Share Process";
+                    }
+                };
+                auto err_str = [](DWORD e) -> const char * {
+                    switch (e) {
+                    case 0: return "Ignore"; case 1: return "Normal"; case 2: return "Severe";
+                    case 3: return "Critical"; default: return "Normal";
+                    }
+                };
+                auto w2s = [](const WCHAR *w) -> std::string {
+                    if (!w) return "";
+                    char *u = tt_w2u(w, -1);
+                    std::string r = u ? u : "";
+                    free(u);
+                    return r;
+                };
+                std::vector<BYTE> qbuf;
+                for (DWORD i = 0; i < count && (size_t)(i + 1) * stride <= buf.size(); i++) {
+                    const WMI_ESSP *e = (const WMI_ESSP *)(buf.data() + (size_t)i * stride);
+                    std::string sname = w2s(e->name);
+                    std::string dname = w2s(e->display);
+                    std::string path, acct = "LocalSystem";
+                    const char *smode = "Manual", *ectl = "Normal";
+                    if (pOsvc && pQsc && e->name) {
+                        HANDLE sh = pOsvc(scm, e->name, 0x0001u /* SERVICE_QUERY_CONFIG */);
+                        if (sh) {
+                            DWORD qneed = 0;
+                            if (qbuf.size() < 2048) qbuf.resize(2048);
+                            BOOL qok = pQsc(sh, qbuf.data(), (DWORD)qbuf.size(), &qneed);
+                            if (!qok && tt_get_last_error() == 122u /* ERROR_INSUFFICIENT_BUFFER */ && qneed > 0 && qneed <= 65536u) {
+                                qbuf.resize(qneed);
+                                qok = pQsc(sh, qbuf.data(), (DWORD)qbuf.size(), &qneed);
+                            }
+                            if (qok && qbuf.size() >= sizeof(WMI_QSC)) {
+                                const WMI_QSC *q = (const WMI_QSC *)qbuf.data();
+                                path = w2s(q->bin);
+                                smode = start_str(q->start);
+                                ectl = err_str(q->err);
+                                if (q->acct && *q->acct) acct = w2s(q->acct);
+                            }
+                            pCsh(sh);
+                        }
+                    }
+                    object o; o.cls = "Win32_Service";
+                    add_s(o, "Name", sname);
+                    add_s(o, "DisplayName", dname);
+                    add_s(o, "Caption", dname);
+                    add_s(o, "Description", dname);
+                    add_s(o, "PathName", path);
+                    add_s(o, "State", state_str(e->st.state));
+                    add_s(o, "StartMode", smode);
+                    add_s(o, "StartName", acct);
+                    add_s(o, "ErrorControl", ectl);
+                    add_s(o, "ServiceType", type_str(e->st.type));
+                    add_i(o, "ProcessId", e->st.pid, CIM_UINT32);
+                    add_b(o, "Started", e->st.state == 4u);
+                    add_b(o, "AcceptStop", (e->st.ctrl & 1u) != 0);
+                    add_b(o, "AcceptPause", (e->st.ctrl & 2u) != 0);
+                    add_b(o, "DesktopInteract", (e->st.type & 0x100u) != 0);
+                    add_s(o, "Status", "OK");
+                    add_i(o, "ExitCode", e->st.exit_code, CIM_UINT32);
+                    add_i(o, "ServiceSpecificExitCode", e->st.svc_exit, CIM_UINT32);
+                    add_i(o, "CheckPoint", e->st.cp, CIM_UINT32);
+                    add_i(o, "WaitHint", e->st.hint, CIM_UINT32);
+                    out.push_back(std::move(o));
+                }
+            }
+            pCsh(scm);
+        }
+        tt_set_last_error(saved_err);
+    } else if (ieq(cls, "Win32_PnPEntity") || ieq(cls, "Win32_StartupCommand") ||
                ieq(cls, "Win32_QuickFixEngineering") || ieq(cls, "Win32_Battery") || ieq(cls, "Win32_PnPSignedDriver") ||
                ieq(cls, "Win32_MotherboardDevice") || ieq(cls, "Win32_USBController") || ieq(cls, "Win32_USBHub") ||
                ieq(cls, "Win32_TimeZone") || ieq(cls, "Win32_PageFileUsage") || ieq(cls, "Win32_UserAccount") ||

@@ -2070,9 +2070,156 @@ static WINAPI BOOL tt_CheckSignatureInFile(const char *file)
 #include "crypto_ncrypt.inc"
 #include "crypto_ssl.inc"
 
+/* ---- Windows 10+ Multi-Hash & Windows 24H2 ML-KEM (Encapsulate/Decapsulate) ---- */
+namespace {
+enum { BCRYPT_OPERATION_TYPE_HASH_ = 1u };
+enum { BCRYPT_HASH_OPERATION_HASH_DATA_ = 1u, BCRYPT_HASH_OPERATION_FINISH_HASH_ = 2u };
+struct BCRYPT_MULTI_HASH_OPERATION_ {
+    ULONG iHash;
+    ULONG hashOperation;
+    BYTE *pbBuffer;
+    ULONG cbBuffer;
+};
+struct cng_multihash {
+    std::mutex op_mu;
+    ULONG hash_len = 0;
+    std::vector<void *> hashes;
+    ~cng_multihash() {
+        for (void *h : hashes) if (h) tt_BCryptDestroyHash(h);
+    }
+};
+struct MultiHashTable {
+    std::mutex mu;
+    std::unordered_map<void *, std::shared_ptr<cng_multihash>> map;
+};
+static MultiHashTable &mh_table()
+{
+    static MultiHashTable *t = new MultiHashTable();
+    return *t;
+}
+} // namespace
+
+static WINAPI NTSTATUS_ tt_BCryptCreateMultiHash(void *alg, void **out, ULONG nHashes, BYTE *pbHashObject, ULONG cbHashObject,
+                                                 BYTE *pbSecret, ULONG cbSecret, ULONG dwFlags)
+{
+    if (out && tt_mem_writable(out, sizeof(void *))) { void *z = nullptr; memcpy(out, &z, sizeof z); }
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return ST_INVALID_PARAMETER;
+    cng_alg *a = alg_get(alg);
+    if (!a) return ST_INVALID_HANDLE;
+    ref<cng_alg> ag(a);
+    if (a->d->cls != CLS_HASH) return ST_INVALID_HANDLE;
+    if (nHashes == 0 || nHashes > 65536u || (dwFlags & ~0x20u /* BCRYPT_HASH_REUSABLE_FLAG */)) return ST_INVALID_PARAMETER;
+    if (cbHashObject && (!pbHashObject || !tt_mem_writable(pbHashObject, cbHashObject))) return ST_INVALID_PARAMETER;
+    if (cbSecret && (!pbSecret || !tt_mem_readable(pbSecret, cbSecret))) return ST_INVALID_PARAMETER;
+
+    auto *raw = new (std::nothrow) cng_multihash();
+    if (!raw) return ST_NO_MEMORY;
+    std::shared_ptr<cng_multihash> mh(raw);
+    mh->hash_len = a->d->hash_len;
+    mh->hashes.reserve(nHashes);
+    for (ULONG i = 0; i < nHashes; i++) {
+        void *child = nullptr;
+        NTSTATUS_ st = create_hash(a, &child, 0, nullptr, pbSecret, cbSecret, dwFlags);
+        if (st != ST_OK) return st;   /* ~cng_multihash destroys all already-created children */
+        mh->hashes.push_back(child);
+    }
+    void *handle = (void *)raw;
+    {
+        auto &t = mh_table();
+        std::lock_guard<std::mutex> lk(t.mu);
+        t.map.emplace(handle, std::move(mh));
+    }
+    memcpy(out, &handle, sizeof handle);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS_ tt_BCryptProcessMultiOperations(void *hHash, ULONG opType, void *pOperations, ULONG cbOperations, ULONG dwFlags)
+{
+    if (dwFlags != 0 || opType != BCRYPT_OPERATION_TYPE_HASH_) return ST_INVALID_PARAMETER;
+    if (cbOperations % sizeof(BCRYPT_MULTI_HASH_OPERATION_) != 0) return ST_INVALID_PARAMETER;
+    if (cbOperations > 0 && (!pOperations || !tt_mem_readable(pOperations, cbOperations))) return ST_INVALID_PARAMETER;
+
+    std::shared_ptr<cng_multihash> mh;
+    {
+        auto &t = mh_table();
+        std::lock_guard<std::mutex> lk(t.mu);
+        auto it = t.map.find(hHash);
+        if (it != t.map.end()) mh = it->second;
+    }
+    if (!mh) return ST_INVALID_HANDLE;
+
+    std::lock_guard<std::mutex> op_lk(mh->op_mu);
+    const ULONG count = cbOperations / (ULONG)sizeof(BCRYPT_MULTI_HASH_OPERATION_);
+    const auto *ops = (const BCRYPT_MULTI_HASH_OPERATION_ *)pOperations;
+    for (ULONG i = 0; i < count; i++) {
+        BCRYPT_MULTI_HASH_OPERATION_ op{};
+        memcpy(&op, &ops[i], sizeof op);
+        if (op.iHash >= mh->hashes.size()) return ST_INVALID_PARAMETER;
+        if (op.hashOperation == BCRYPT_HASH_OPERATION_HASH_DATA_) {
+            if (op.cbBuffer && (!op.pbBuffer || !tt_mem_readable(op.pbBuffer, op.cbBuffer))) return ST_INVALID_PARAMETER;
+            NTSTATUS_ st = tt_BCryptHashData(mh->hashes[op.iHash], op.pbBuffer, op.cbBuffer, 0);
+            if (st != ST_OK) return st;
+        } else if (op.hashOperation == BCRYPT_HASH_OPERATION_FINISH_HASH_) {
+            if (!op.pbBuffer || op.cbBuffer != mh->hash_len || !tt_mem_writable(op.pbBuffer, op.cbBuffer)) return ST_INVALID_PARAMETER;
+            NTSTATUS_ st = tt_BCryptFinishHash(mh->hashes[op.iHash], op.pbBuffer, op.cbBuffer, 0);
+            if (st != ST_OK) return st;
+        } else {
+            return ST_INVALID_PARAMETER;
+        }
+    }
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS_ tt_BCryptDestroyHash_wrap(void *h)
+{
+    std::shared_ptr<cng_multihash> mh;
+    {
+        auto &t = mh_table();
+        std::lock_guard<std::mutex> lk(t.mu);
+        auto it = t.map.find(h);
+        if (it != t.map.end()) {
+            mh = std::move(it->second);
+            t.map.erase(it);
+        }
+    }
+    if (mh) return ST_OK;
+    return tt_BCryptDestroyHash(h);
+}
+
+static WINAPI NTSTATUS_ tt_BCryptEncapsulate(void *hKey, BYTE *pbSecretKey, ULONG cbSecretKey, ULONG *pcbSecretKey,
+                                             BYTE *pbCipherText, ULONG cbCipherText, ULONG *pcbCipherText, ULONG dwFlags)
+{
+    if (pcbSecretKey && tt_mem_writable(pcbSecretKey, sizeof(ULONG))) *pcbSecretKey = 0;
+    if (pcbCipherText && tt_mem_writable(pcbCipherText, sizeof(ULONG))) *pcbCipherText = 0;
+    ref<cng_akey> ak(akey_get(hKey));
+    ref<cng_key> sk(ak ? nullptr : key_get(hKey));
+    if (!ak && !sk) return ST_INVALID_HANDLE;
+    if (dwFlags != 0 || !pcbSecretKey || !tt_mem_writable(pcbSecretKey, sizeof(ULONG)) ||
+        !pcbCipherText || !tt_mem_writable(pcbCipherText, sizeof(ULONG)))
+        return ST_INVALID_PARAMETER;
+    if (cbSecretKey && (!pbSecretKey || !tt_mem_writable(pbSecretKey, cbSecretKey))) return ST_INVALID_PARAMETER;
+    if (cbCipherText && (!pbCipherText || !tt_mem_writable(pbCipherText, cbCipherText))) return ST_INVALID_PARAMETER;
+    return ST_NOT_SUPPORTED;
+}
+
+static WINAPI NTSTATUS_ tt_BCryptDecapsulate(void *hKey, BYTE *pbCipherText, ULONG cbCipherText,
+                                             BYTE *pbSecretKey, ULONG cbSecretKey, ULONG *pcbSecretKey, ULONG dwFlags)
+{
+    if (pcbSecretKey && tt_mem_writable(pcbSecretKey, sizeof(ULONG))) *pcbSecretKey = 0;
+    ref<cng_akey> ak(akey_get(hKey));
+    ref<cng_key> sk(ak ? nullptr : key_get(hKey));
+    if (!ak && !sk) return ST_INVALID_HANDLE;
+    if (dwFlags != 0 || !pcbSecretKey || !tt_mem_writable(pcbSecretKey, sizeof(ULONG))) return ST_INVALID_PARAMETER;
+    if (cbCipherText && (!pbCipherText || !tt_mem_readable(pbCipherText, cbCipherText))) return ST_INVALID_PARAMETER;
+    if (cbSecretKey && (!pbSecretKey || !tt_mem_writable(pbSecretKey, cbSecretKey))) return ST_INVALID_PARAMETER;
+    return ST_NOT_SUPPORTED;
+}
+
 TT_EXPORTS("bcrypt", bcrypt_cng,
     TT_X(BCryptOpenAlgorithmProvider), TT_X(BCryptCloseAlgorithmProvider), TT_X(BCryptGetProperty), TT_X(BCryptSetProperty),
-    TT_X(BCryptCreateHash), TT_X(BCryptHashData), TT_X(BCryptFinishHash), TT_X(BCryptDestroyHash), TT_X(BCryptDuplicateHash),
+    TT_X(BCryptCreateHash), TT_X(BCryptCreateMultiHash), TT_X(BCryptHashData), TT_X(BCryptFinishHash),
+    TT_X(BCryptProcessMultiOperations), { "BCryptDestroyHash", (void *)tt_BCryptDestroyHash_wrap }, TT_X(BCryptDuplicateHash),
+    TT_X(BCryptEncapsulate), TT_X(BCryptDecapsulate),
     TT_X(BCryptHash), TT_X(BCryptGenerateSymmetricKey), TT_X(BCryptDestroyKey), TT_X(BCryptEncrypt), TT_X(BCryptDecrypt),
     TT_X(BCryptDeriveKeyPBKDF2), TT_X(BCryptGetFipsAlgorithmMode), TT_X(BCryptGenerateKeyPair), TT_X(BCryptFinalizeKeyPair),
     TT_X(BCryptImportKeyPair), TT_X(BCryptExportKey), TT_X(BCryptImportKey), TT_X(BCryptSecretAgreement), TT_X(BCryptDestroySecret),

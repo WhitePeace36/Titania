@@ -12,6 +12,7 @@
 #include "nls.h"
 #include <math.h>
 #include <new>
+#include <unordered_map>
 #include <wchar.h>
 #include <wctype.h>
 
@@ -538,6 +539,19 @@ static bool sa_bytes(const SAFEARRAY *psa, ULONG first, size_t *out)
 /* 16 bytes in front of the descriptor hold the IID (FADF_HAVEIID at -16), the IRecordInfo (FADF_RECORD at -sizeof(void*)) or the VARTYPE at -4 */
 static IRecordInfo *sa_rec(SAFEARRAY *psa) { return ((IRecordInfo **)psa)[-1]; }
 static constexpr USHORT FADF_CREATEVECTOR_ = 0x2000;
+namespace {
+struct SaRefEntry { uint32_t extra_refs = 0; bool owner_freed = false; };
+struct SaRefState {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    std::unordered_map<SAFEARRAY *, SaRefEntry> descs;
+    std::unordered_map<void *, SaRefEntry> datas;
+};
+static SaRefState &sa_ref_state()
+{
+    static SaRefState *s = new SaRefState();
+    return *s;
+}
+} // namespace
 static WINAPI HRESULT tt_SafeArrayAllocDescriptor(UINT dims, SAFEARRAY **out)
 {
     if (!out || !dims || dims > 65535) return E_INVALIDARG;
@@ -576,6 +590,16 @@ static WINAPI HRESULT tt_SafeArrayDestroyDescriptor(SAFEARRAY *psa)
 {
     if (!psa) return S_OK;
     if (psa->cLocks) return DISP_E_ARRAYISLOCKED;
+    {
+        auto &st = sa_ref_state();
+        tt::ScopedLock l(st.lock);
+        auto it = st.descs.find(psa);
+        if (it != st.descs.end() && it->second.extra_refs > 0) {
+            it->second.owner_freed = true;
+            return S_OK;
+        }
+        if (it != st.descs.end()) st.descs.erase(it);
+    }
     if ((psa->fFeatures & FADF_RECORD) && sa_rec(psa)) sa_rec(psa)->Release();
     tt_heap_free((uint8_t *)psa - 16);
     return S_OK;
@@ -598,7 +622,20 @@ static WINAPI HRESULT tt_SafeArrayDestroyData(SAFEARRAY *psa)
     if (psa->cLocks) return DISP_E_ARRAYISLOCKED;
     sa_clear_elements(psa);
     if (!(psa->fFeatures & (FADF_STATIC | FADF_EMBEDDED | FADF_AUTO))) {
-        tt_heap_free(psa->pvData);
+        void *data = psa->pvData;
+        bool defer_free = false;
+        if (data) {
+            auto &st = sa_ref_state();
+            tt::ScopedLock l(st.lock);
+            auto it = st.datas.find(data);
+            if (it != st.datas.end() && it->second.extra_refs > 0) {
+                it->second.owner_freed = true;
+                defer_free = true;
+            } else if (it != st.datas.end()) {
+                st.datas.erase(it);
+            }
+        }
+        if (!defer_free) tt_heap_free(data);
         psa->pvData = NULL;
         psa->fFeatures &= ~FADF_CREATEVECTOR_;
     } else if (psa->pvData && psa->cDims) {
@@ -606,6 +643,58 @@ static WINAPI HRESULT tt_SafeArrayDestroyData(SAFEARRAY *psa)
         if (sa_bytes(psa, psa->rgsabound[0].cElements, &bytes) && bytes) memset(psa->pvData, 0, bytes);
     }
     return S_OK;
+}
+static WINAPI HRESULT tt_SafeArrayAddRef(SAFEARRAY *psa, void **ppDataToRelease)
+{
+    if (!ppDataToRelease || !tt_mem_writable(ppDataToRelease, sizeof(void *))) return E_INVALIDARG;
+    *ppDataToRelease = NULL;
+    if (!psa || !tt_mem_readable(psa, sizeof(SAFEARRAY))) return E_INVALIDARG;
+    void *data = (psa->pvData && !(psa->fFeatures & (FADF_STATIC | FADF_EMBEDDED | FADF_AUTO))) ? psa->pvData : NULL;
+    auto &st = sa_ref_state();
+    tt::ScopedLock l(st.lock);
+    st.descs[psa].extra_refs++;
+    if (data) {
+        st.datas[data].extra_refs++;
+        *ppDataToRelease = data;
+    }
+    return S_OK;
+}
+static WINAPI void tt_SafeArrayReleaseDescriptor(SAFEARRAY *psa)
+{
+    if (!psa) return;
+    bool do_free = false;
+    {
+        auto &st = sa_ref_state();
+        tt::ScopedLock l(st.lock);
+        auto it = st.descs.find(psa);
+        if (it == st.descs.end()) return;
+        if (it->second.extra_refs > 0) it->second.extra_refs--;
+        if (it->second.extra_refs == 0) {
+            do_free = it->second.owner_freed;
+            st.descs.erase(it);
+        }
+    }
+    if (do_free) {
+        if ((psa->fFeatures & FADF_RECORD) && sa_rec(psa)) sa_rec(psa)->Release();
+        tt_heap_free((uint8_t *)psa - 16);
+    }
+}
+static WINAPI void tt_SafeArrayReleaseData(void *pData)
+{
+    if (!pData) return;
+    bool do_free = false;
+    {
+        auto &st = sa_ref_state();
+        tt::ScopedLock l(st.lock);
+        auto it = st.datas.find(pData);
+        if (it == st.datas.end()) return;
+        if (it->second.extra_refs > 0) it->second.extra_refs--;
+        if (it->second.extra_refs == 0) {
+            do_free = it->second.owner_freed;
+            st.datas.erase(it);
+        }
+    }
+    if (do_free) tt_heap_free(pData);
 }
 static WINAPI HRESULT tt_SafeArrayDestroy(SAFEARRAY *psa)
 {
@@ -1093,6 +1182,20 @@ static WINAPI HRESULT tt_CreateErrorInfo(void **out)
     obj->Release();
     return hr;
 }
+static ULONG g_var_locale_flags;
+static WINAPI HRESULT tt_SetVarConversionLocaleSetting(ULONG dwFlags)
+{
+    if (dwFlags > 2u /* 0 | VAR_LOCALBOOL(1) | VAR_LOCALE_USER_DEFAULT(2) */) return E_INVALIDARG;
+    __atomic_store_n(&g_var_locale_flags, dwFlags, __ATOMIC_RELEASE);
+    return S_OK;
+}
+static WINAPI HRESULT tt_GetVarConversionLocaleSetting(ULONG *pdwFlags)
+{
+    if (!pdwFlags || !tt_mem_writable(pdwFlags, sizeof(ULONG))) return E_INVALIDARG;
+    *pdwFlags = __atomic_load_n(&g_var_locale_flags, __ATOMIC_ACQUIRE);
+    return S_OK;
+}
+static WINAPI void tt_OACleanup(void) { }
 static WINAPI ULONG tt_OaBuildVersion(void) { return 0x000A0000 | 22000; }
 
 TT_EXPORTS("oleaut32", oleaut32,
@@ -1111,6 +1214,8 @@ TT_EXPORTS("oleaut32", oleaut32,
     TT_X(SafeArrayUnlock), TT_X(SafeArrayAccessData), TT_X(SafeArrayUnaccessData), TT_X(SafeArrayPtrOfIndex),
     TT_X(SafeArrayPutElement), TT_X(SafeArrayGetElement), TT_X(SafeArrayCopy), TT_X(SafeArrayCopyData), TT_X(SafeArrayRedim),
     TT_X(SafeArraySetRecordInfo), TT_X(SafeArrayGetRecordInfo),
-    TT_X(CreateErrorInfo), TT_X(OaBuildVersion))
+    TT_X(SafeArrayAddRef), TT_X(SafeArrayReleaseData), TT_X(SafeArrayReleaseDescriptor),
+    TT_X(SetVarConversionLocaleSetting), TT_X(GetVarConversionLocaleSetting),
+    TT_X(CreateErrorInfo), TT_X(OaBuildVersion), TT_X(OACleanup))
 /* ole32 owns the thread error object; oleaut32's exports of the same names resolve through the group */
 TT_EXPORTS("ole32", ole32_errorinfo, TT_X(SetErrorInfo), TT_X(GetErrorInfo))

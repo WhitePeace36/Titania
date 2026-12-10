@@ -3887,6 +3887,220 @@ static WINAPI ULONG_PTR tt_NtUserWindowFromDC(ULONG_PTR a1) { W32_FN(ULONG_PTR, 
 
 } // namespace
 
+/* ---- Windows 10/11/26100 win32u completion (27 exports) ---- */
+namespace {
+pthread_mutex_t g_w32_ext26_lock = PTHREAD_MUTEX_INITIALIZER;
+void *g_abi_client_worker[16] = {};
+const WCHAR g_abi_tooltip_strings[2] = { 0, 0 };
+uint32_t g_w32_dispatch_table_values[256] = {};
+std::unordered_map<HANDLE, DWORD> g_w32_job_ui_limits;
+std::unordered_map<HANDLE, DWORD> g_w32_job_ui_exceptions;
+std::unordered_map<DWORD, DWORD> g_w32_power_throttle_procs;
+std::unordered_map<DWORD, HWND> g_w32_shell_special_hwnds;
+DWORD g_w32_process_caps = 0;
+BOOL g_w32_force_max_touchpad = FALSE;
+} // namespace
+
+static WINAPI HWND tt_ABI_Get_ForegroundWindow(void)
+{
+    W32_FN(HWND, "user32", GetForegroundWindow);
+    return fn ? fn() : nullptr;
+}
+static WINAPI void *tt_ABI_Get_apfnClientWorkerNtDll(void) { return g_abi_client_worker; }
+static WINAPI DWORD tt_ABI_Get_cbwndExtraInternal(void) { return 0; }
+static WINAPI uint64_t tt_ABI_Get_currentMonitorTopologyId(void) { return 1ull; }
+static WINAPI const void *tt_ABI_Get_tooltipStrings(void) { return g_abi_tooltip_strings; }
+
+static WINAPI NTSTATUS tt_NtDCompositionCreateBufferCollection(HANDLE *pHandle)
+{
+    NTSTATUS pst = 0;
+    if (!pHandle) return (NTSTATUS)0xC000000Du /* STATUS_INVALID_PARAMETER */;
+    if (!tt_probe_write_range(pHandle, sizeof(HANDLE), &pst)) return pst;
+    *pHandle = nullptr;
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) return (NTSTATUS)0xC0000017u /* STATUS_NO_MEMORY */;
+    o->u.custom.kind = 0x44434243u /* 'DCBC' */;
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); return (NTSTATUS)0xC0000017u; }
+    *pHandle = h;
+    return 0 /* STATUS_SUCCESS */;
+}
+
+static WINAPI NTSTATUS tt_NtDCompositionSendDwmLpcMessage(void *msg, ULONG size)
+{
+    NTSTATUS pst = 0;
+    if (!msg || size == 0) return (NTSTATUS)0xC000000Du;
+    if (!tt_probe_read_range(msg, size, &pst)) return pst;
+    return (NTSTATUS)0xC00000BBu /* STATUS_NOT_SUPPORTED */;
+}
+
+static WINAPI BOOL tt_NtUserCanCurrentThreadChangeForeground(void) { return TRUE; }
+
+static WINAPI BOOL tt_NtUserConvertToInterceptWindow(HWND hwnd, BOOL fConvert)
+{
+    W32_FN(BOOL, "user32", ConvertToInterceptWindow, HWND, BOOL);
+    return fn ? fn(hwnd, fConvert) : FALSE;
+}
+
+static WINAPI HANDLE tt_NtUserCreateWindowStationEx(void *attr, DWORD mask, HANDLE kbd_file, ULONG kbd_off,
+                                                     void *kbd_names, ULONG kbd_len, DWORD flags)
+{
+    (void)kbd_file; (void)kbd_off; (void)kbd_names; (void)kbd_len; (void)flags;
+    return tt_NtUserCreateWindowStation(attr, mask, 0, 0, 0, 0, 0);
+}
+
+static WINAPI BOOL tt_NtUserEnterMoveSizeLoop(HWND hwnd, W32_POINT pt, UINT hitTest)
+{
+    W32_FN(BOOL, "user32", EnterMoveSizeLoop, HWND, W32_POINT, UINT);
+    return fn ? fn(hwnd, pt, hitTest) : FALSE;
+}
+
+static WINAPI BOOL tt_NtUserForceMaxTouchpadSensitivityForCurrentProcess(BOOL fForce)
+{
+    tt::ScopedLock lk(g_w32_ext26_lock);
+    g_w32_force_max_touchpad = fForce ? TRUE : FALSE;
+    return TRUE;
+}
+
+static WINAPI DWORD tt_NtUserGetKeyboardInputThreadId(void)
+{
+    W32_FN(DWORD, "kernel32", GetCurrentThreadId);
+    return fn ? fn() : 0;
+}
+
+static WINAPI BOOL tt_NtUserGetLatestInputMessageData(void *data, ULONG size)
+{
+    NTSTATUS pst = 0;
+    if (!data || size < 4u || !tt_probe_write_range(data, size, &pst)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    memset(data, 0, size);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_NtUserGetPointerIdForPromotion(HWND hwnd, uint32_t *pPointerId)
+{
+    NTSTATUS pst = 0;
+    if (!hwnd || !tt_window_get(hwnd)) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (!pPointerId || !tt_probe_write_range(pPointerId, sizeof(uint32_t), &pst)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *pPointerId = 0;
+    tt_set_last_error(1168u /* ERROR_NOT_FOUND */);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_NtUserGrantJobUIRestrictionException(HANDLE hJob, DWORD flags)
+{
+    if (!hJob || hJob == (HANDLE)(LONG_PTR)-1) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    tt::ScopedLock lk(g_w32_ext26_lock);
+    g_w32_job_ui_exceptions[hJob] |= flags;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_NtUserInjectTouchpadAction(const void *action, ULONG count)
+{
+    NTSTATUS pst = 0;
+    if (!action || !count || !tt_probe_read_range(action, sizeof(DWORD), &pst)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_NtUserIsInterceptWindow(HWND hwnd, BOOL *pfIntercept)
+{
+    W32_FN(BOOL, "user32", IsInterceptWindow, HWND, BOOL *);
+    return fn ? fn(hwnd, pfIntercept) : FALSE;
+}
+
+static WINAPI BOOL tt_NtUserPromotePrimaryPointerToDrag(uint32_t pointerId)
+{
+    if (!pointerId) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(1168u /* ERROR_NOT_FOUND */);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_NtUserRegisterCoreMessagingEndPoint(void *endpoint, HANDLE *pHandle)
+{
+    NTSTATUS pst = 0;
+    if (!pHandle || !tt_probe_write_range(pHandle, sizeof(HANDLE), &pst)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *pHandle = nullptr;
+    if (!endpoint || !tt_probe_read_range(endpoint, sizeof(void *), &pst)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_NtUserRegisterTouchpadCapableWindow(HWND hwnd, BOOL fCapable)
+{
+    W32_FN(BOOL, "user32", RegisterTouchpadCapableWindow, HWND, BOOL);
+    return fn ? fn(hwnd, fCapable) : FALSE;
+}
+
+static WINAPI BOOL tt_NtUserSetAdditionalPowerThrottlingProcess(DWORD pid, DWORD flags)
+{
+    if (!pid) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt::ScopedLock lk(g_w32_ext26_lock);
+    g_w32_power_throttle_procs[pid] = flags;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_NtUserSetJobUILimits(HANDLE hJob, DWORD limits)
+{
+    if (!hJob || hJob == (HANDLE)(LONG_PTR)-1) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    tt::ScopedLock lk(g_w32_ext26_lock);
+    g_w32_job_ui_limits[hJob] = limits;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_NtUserSetMaxTouchpadSensitivity(DWORD level)
+{
+    W32_FN(BOOL, "user32", SetMaxTouchpadSensitivity, DWORD);
+    return fn ? fn(level) : FALSE;
+}
+
+static WINAPI BOOL tt_NtUserSetProcessWin32Capabilities(DWORD caps)
+{
+    tt::ScopedLock lk(g_w32_ext26_lock);
+    g_w32_process_caps = caps;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_NtUserSetShellSpecialWindow(HWND hwnd, DWORD kind)
+{
+    if (hwnd && !tt_window_get(hwnd)) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    tt::ScopedLock lk(g_w32_ext26_lock);
+    if (hwnd) g_w32_shell_special_hwnds[kind] = hwnd;
+    else g_w32_shell_special_hwnds.erase(kind);
+    return TRUE;
+}
+
 TT_EXPORTS("win32u", win32u_ext,
     TT_X(NtGdiAbortDoc),
     TT_X(NtGdiAbortPath),
@@ -4372,6 +4586,33 @@ TT_EXPORTS("win32u", win32u_ext,
     TT_X(NtUserWaitMessage),
     TT_X(NtUserWindowFromDC),
     TT_X(NtUserWindowFromPoint),
+    TT_X(ABI_Get_ForegroundWindow),
+    TT_X(ABI_Get_apfnClientWorkerNtDll),
+    TT_X(ABI_Get_cbwndExtraInternal),
+    TT_X(ABI_Get_currentMonitorTopologyId),
+    TT_X(ABI_Get_tooltipStrings),
+    TT_X(NtDCompositionCreateBufferCollection),
+    TT_X(NtDCompositionSendDwmLpcMessage),
+    TT_X(NtUserCanCurrentThreadChangeForeground),
+    TT_X(NtUserConvertToInterceptWindow),
+    TT_X(NtUserCreateWindowStationEx),
+    TT_X(NtUserEnterMoveSizeLoop),
+    TT_X(NtUserForceMaxTouchpadSensitivityForCurrentProcess),
+    TT_X(NtUserGetKeyboardInputThreadId),
+    TT_X(NtUserGetLatestInputMessageData),
+    TT_X(NtUserGetPointerIdForPromotion),
+    TT_X(NtUserGrantJobUIRestrictionException),
+    TT_X(NtUserInjectTouchpadAction),
+    TT_X(NtUserIsInterceptWindow),
+    TT_X(NtUserPromotePrimaryPointerToDrag),
+    TT_X(NtUserRegisterCoreMessagingEndPoint),
+    TT_X(NtUserRegisterTouchpadCapableWindow),
+    TT_X(NtUserSetAdditionalPowerThrottlingProcess),
+    TT_X(NtUserSetJobUILimits),
+    TT_X(NtUserSetMaxTouchpadSensitivity),
+    TT_X(NtUserSetProcessWin32Capabilities),
+    TT_X(NtUserSetShellSpecialWindow),
+    { "gDispatchTableValues", (void *)g_w32_dispatch_table_values },
 )
 
 const tt_export *tt_win32u_ext_table(size_t *count)
