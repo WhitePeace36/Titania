@@ -10,13 +10,17 @@ Checks across the entire codebase (both x86_64 and i386):
       / NtGetTickCount which have no Zw* on Windows).
   (c) Single-sided A/W pairs in core DLLs (user32, kernel32, advapi32, gdi32, shell32)
       where Windows/Wine exports both FooA and FooW and Titania only exports one.
+  (d) Missing ordinal exports for implemented functions: implemented DLL exports in
+      Titania that have a numeric ordinal in Wine's .spec (including -noname ordinals)
+      yet lack an ordinal mapping in src/ordinals.inc or a direct "#N" entry in TT_EXPORTS.
 
 Queries build/titania --resolve and build32/titania --resolve inside bwrap by default
 (with PIPEWIRE_REMOTE=titania-no-such-server), and inspects src/syscall.cpp so unimplemented
-win32u stubs are not mistaken for real exports.
+win32u stubs are not mistaken for real exports. `--section ord` runs purely statically
+without requiring a built runtime binary.
 
 usage: tools/audit_exports.py [--wine-dlls DIR] [--titania BIN] [--titania32 BIN]
-                              [--output FILE] [--no-bwrap] [--section {all,fwd,zw,aw}]
+                              [--output FILE] [--no-bwrap] [--section {all,fwd,zw,aw,ord}]
 """
 
 import argparse
@@ -42,6 +46,7 @@ EXTRA_BUILTINS = (
 )
 
 SPEC_LINE_RE = re.compile(r"^\s*(?:\d+|@)\s+(\S+)\s+(.*)$")
+SPEC_ORD_LINE_RE = re.compile(r"^\s*(\d+)\s+(\S+)\s+(.*)$")
 SPEC_BODY_RE = re.compile(r"^([\w$@?.]+)(?:\s*\(([^)]*)\))?(?:\s+([^#\s]+))?")
 
 
@@ -165,6 +170,110 @@ def parse_spec(spec_path, dll, win32u_exports=None):
                 "raw": s,
             })
     return entries
+
+
+def parse_spec_ordinals(spec_path, dll):
+    """Parse numeric-ordinal entries from a Wine .spec file (including -noname).
+
+    Returns list of dicts:
+      {dll, ordinal, name, kind, flags, args, arches, noname, raw}
+    """
+    entries = []
+    if not spec_path or not os.path.isfile(spec_path):
+        return entries
+    with open(spec_path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            m = SPEC_ORD_LINE_RE.match(s)
+            if not m:
+                continue
+            ordinal = int(m.group(1))
+            kind, rest = m.group(2), m.group(3)
+            if kind == "stub":
+                continue
+            flags = []
+            while rest.startswith("-"):
+                sp = rest.split(None, 1)
+                flags.append(sp[0])
+                rest = sp[1] if len(sp) > 1 else ""
+            m2 = SPEC_BODY_RE.match(rest)
+            if not m2:
+                continue
+            name, args, target = m2.group(1), m2.group(2), m2.group(3)
+            if name == "@":
+                if target and "." not in target and not is_wine_internal(target):
+                    name = target
+                else:
+                    continue
+            if is_wine_internal(name):
+                continue
+            arches = tuple(a for a in ("x86_64", "i386") if arch_matches(flags, a))
+            if not arches:
+                continue
+            entries.append({
+                "dll": dll,
+                "ordinal": ordinal,
+                "name": name,
+                "kind": kind,
+                "flags": flags,
+                "args": args if args is not None else "",
+                "arches": arches,
+                "noname": "-noname" in flags,
+                "raw": s,
+            })
+    return entries
+
+
+def parse_titania_ordinals(root):
+    """Parse ordinal mappings from src/ordinals.inc and direct '#N' entries in TT_EXPORTS.
+
+    Returns:
+      ord_inc:    {(dll, ordinal): mapped_name}
+      direct_ord: {(dll, ordinal): (relpath, sym)}
+    """
+    ord_inc = {}
+    inc_path = os.path.join(root, "src", "ordinals.inc")
+    if os.path.isfile(inc_path):
+        with open(inc_path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m = re.search(r'\{\s*"([^"]+)"\s*,\s*(\d+)\s*,\s*"([^"]+)"\s*\}', line)
+                if m:
+                    ord_inc[(normalize_dll(m.group(1)), int(m.group(2)))] = m.group(3)
+
+    direct_ord = {}
+    xre = re.compile(
+        r'\{\s*"#(\d+)"\s*,\s*(?:\(\s*void\s*\*\s*\)\s*)?&?\s*([A-Za-z_][\w:]*)\s*\}'
+    )
+    src_dir = os.path.join(root, "src")
+    files = sorted(
+        glob.glob(os.path.join(src_dir, "*.cpp")) + glob.glob(os.path.join(src_dir, "*.inc"))
+    )
+    for fn in files:
+        rel = os.path.relpath(fn, root)
+        text = open(fn, encoding="utf-8", errors="replace").read()
+        if '"#' not in text or "TT_EXPORTS" not in text:
+            continue
+        macros = dict(re.findall(r'#define\s+(\w+)\s+"([^"]+)"', text))
+        for m in re.finditer(r'TT_EXPORTS\(\s*("([^"]+)"|(\w+))\s*,', text):
+            dll = m.group(2) or macros.get(m.group(3))
+            if not dll:
+                continue
+            i, depth = m.end(), 1
+            while i < len(text) and depth:
+                ch = text[i]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                i += 1
+            ndll = normalize_dll(dll)
+            for xm in xre.finditer(text, m.end(), i):
+                sym = xm.group(2)
+                if sym not in ("nullptr", "NULL"):
+                    direct_ord[(ndll, int(xm.group(1)))] = (rel, sym)
+    return ord_inc, direct_ord
 
 
 def parse_titania_builtins(root):
@@ -319,7 +428,7 @@ def main():
     ap.add_argument("--titania32", default="build32/titania", help="Path to i386 titania binary")
     ap.add_argument("--no-bwrap", action="store_true", help="Do not wrap titania --resolve in bwrap")
     ap.add_argument("--output", "-o", help="Also write full report to this file")
-    ap.add_argument("--section", choices=("all", "fwd", "zw", "aw"), default="all")
+    ap.add_argument("--section", choices=("all", "fwd", "zw", "aw", "ord"), default="all")
     args = ap.parse_args()
 
     root = repo_root()
@@ -327,11 +436,12 @@ def main():
     bin32 = args.titania32 if os.path.isabs(args.titania32) else os.path.join(root, args.titania32)
     have64 = os.path.isfile(bin64)
     have32 = os.path.isfile(bin32)
-    if not have64 and not have32:
-        sys.exit(f"error: neither {bin64} nor {bin32} exists; build runtime(s) first")
+    if args.section != "ord" and not have64 and not have32:
+        sys.exit(f"error: neither {bin64} nor {bin32} exists; build runtime(s) first (or pass --section ord)")
 
     groups = parse_titania_builtins(root)
     by_dll, by_name = parse_titania_exports(root)
+    ord_inc, direct_ord = parse_titania_ordinals(root)
     win32u_real = parse_win32u_real(root)
     win32u_table = parse_win32u_table(root)
 
@@ -431,8 +541,8 @@ def main():
                 queries.add((dll, nA))
                 queries.add((dll, nW))
 
-    res64 = query_resolve(bin64, queries, use_bwrap=not args.no_bwrap) if have64 else set()
-    res32 = query_resolve(bin32, queries, use_bwrap=not args.no_bwrap) if have32 else set()
+    res64 = query_resolve(bin64, queries, use_bwrap=not args.no_bwrap) if (have64 and args.section != "ord") else set()
+    res32 = query_resolve(bin32, queries, use_bwrap=not args.no_bwrap) if (have32 and args.section != "ord") else set()
 
     out_lines = []
     def emit(s=""):
@@ -578,6 +688,50 @@ def main():
             emit(f"\n  [{dll}] ({len(items)} single-sided pairs)")
             for base, kind, has_n, miss_n, tag, loc, sig in items:
                 emit(f"    {dll}!{miss_n} ({kind}; has {has_n})  ({tag})  [{loc}]  {sig}")
+        emit()
+
+    # ------------------------------------------------------------------ Section (d): Missing ordinals
+    if args.section in ("all", "ord"):
+        ord_gaps = defaultdict(list)
+        all_ord_dlls = sorted(set(groups.keys()) | set(by_dll.keys()))
+        for dll in all_ord_dlls:
+            sp = find_spec_path(args.wine_dlls, dll)
+            if not sp:
+                continue
+            grp = groups.get(dll, dll)
+            impl_names = set(by_dll.get(dll, {}).keys()) | set(by_dll.get(grp, {}).keys())
+            if not impl_names:
+                continue
+            seen_ord = set()
+            for e in parse_spec_ordinals(sp, dll):
+                ordinal = e["ordinal"]
+                name = e["name"]
+                if name not in impl_names:
+                    continue
+                if (dll, ordinal) in direct_ord:
+                    continue
+                mapped = ord_inc.get((dll, ordinal))
+                if mapped is not None and (mapped == name or mapped in impl_names):
+                    continue
+                if (dll, ordinal, name) in seen_ord:
+                    continue
+                seen_ord.add((dll, ordinal, name))
+                loc = source_hint(dll, name, by_dll, by_name, groups)
+                tag = format_arch_tag("x86_64" in e["arches"], "i386" in e["arches"])
+                noname_tag = " [-noname]" if e["noname"] else ""
+                mismatch = f" [ordinals.inc maps to unimplemented {mapped}]" if mapped is not None else ""
+                sig = f"{e['kind']}({e['args']})"
+                ord_gaps[dll].append((ordinal, name, tag, noname_tag, loc, sig, mismatch))
+
+        total_ord = sum(len(v) for v in ord_gaps.values())
+        emit(
+            f"=== (1d) Missing Ordinal Exports for Implemented Functions "
+            f"({total_ord} total across {len(ord_gaps)} DLLs) ==="
+        )
+        for dll, items in sorted(ord_gaps.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            emit(f"\n  [{dll}] ({len(items)} missing ordinals)")
+            for ordinal, name, tag, noname_tag, loc, sig, mismatch in sorted(items):
+                emit(f"    {dll}!#{ordinal} -> {name}  ({tag}){noname_tag}  [{loc}]  {sig}{mismatch}")
         emit()
 
     report = "\n".join(out_lines) + "\n"
