@@ -291,8 +291,13 @@ SELF_CTX_ENTRY tt_SetThreadContext, tt_set_thread_context_entry
     .globl tt_RaiseException
     .type tt_RaiseException, @function
 tt_RaiseException:
+    /* unwind information: a raise from the runtime's own code is walked back to the program (tt_host_call_caller) */
+    .cfi_startproc
     pushq %rbp
+    .cfi_def_cfa_offset 16
+    .cfi_offset %rbp, -16
     movq %rsp, %rbp
+    .cfi_def_cfa_register %rbp
     andq $-16, %rsp
     subq $0x500, %rsp
     leaq 0x30(%rsp), %rax
@@ -307,7 +312,9 @@ tt_RaiseException:
     call tt_raise_exception_impl
     movq %rbp, %rsp
     popq %rbp
+    .cfi_def_cfa %rsp, 8
     ret
+    .cfi_endproc
 
 /* Tail-jumped from a builtin wrapper whose (%rbp) is caller's rbp, 8(%rbp) caller's rip, 16(%rbp) caller's rsp,
  * and all ms_abi callee-saved regs hold caller's values. %rax = state, %r11 = WINAPI handler(state, &caller_ctx). */
@@ -367,8 +374,12 @@ tt__CxxThrowException:
     .globl tt_RtlRaiseException
     .type tt_RtlRaiseException, @function
 tt_RtlRaiseException:
+    .cfi_startproc      /* as tt_RaiseException */
     pushq %rbp
+    .cfi_def_cfa_offset 16
+    .cfi_offset %rbp, -16
     movq %rsp, %rbp
+    .cfi_def_cfa_register %rbp
     andq $-16, %rsp
     subq $0x500, %rsp
     leaq 0x30(%rsp), %rax
@@ -383,7 +394,9 @@ tt_RtlRaiseException:
     call tt_rtl_raise_impl
     movq %rbp, %rsp
     popq %rbp
+    .cfi_def_cfa %rsp, 8
     ret
+    .cfi_endproc
 
 /* void RtlUnwindEx(PVOID frame, PVOID ip, EXCEPTION_RECORD *rec, PVOID retval, CONTEXT *ctx, void *hist) */
     .globl tt_RtlUnwindEx

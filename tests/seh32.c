@@ -56,6 +56,36 @@ static void run(const BYTE *code, size_t n, struct info *i, int skip)
     tib->ExceptionList = f.rec.Next;
 }
 
+/* review 584 C2: EnterCriticalSection on a contended section whose LockSemaphore is not Titania's raises
+ * STATUS_INVALID_HANDLE (noncontinuable); a frame handler that unwinds to its own frame, as __except does, gets it
+ * through the cold path's and RaiseException's host frames */
+static void *cs_jmp[5];
+static DWORD cs_code, cs_flags;
+static EXCEPTION_DISPOSITION __cdecl cs_handler(EXCEPTION_RECORD *rec, void *fr, CONTEXT *ctx, void *disp)
+{
+    (void)ctx; (void)disp;
+    if (rec->ExceptionFlags & 6 /* unwinding */) return ExceptionContinueSearch;
+    cs_code = rec->ExceptionCode; cs_flags = rec->ExceptionFlags;
+    RtlUnwind(fr, NULL, rec, NULL);
+    ((NT_TIB *)NtCurrentTeb())->ExceptionList = ((EXCEPTION_REGISTRATION_RECORD *)fr)->Next;
+    __builtin_longjmp(cs_jmp, 1);
+}
+__attribute__((noinline)) static void bad_lock_semaphore(void)
+{
+    static CRITICAL_SECTION cs;
+    EXCEPTION_REGISTRATION_RECORD rec;
+    NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+    InitializeCriticalSection(&cs);
+    cs.LockSemaphore = (HANDLE)(ULONG_PTR)0xdeadbeef; cs.LockCount = 0;
+    if (!__builtin_setjmp(cs_jmp)) {
+        rec.Handler = (PEXCEPTION_ROUTINE)cs_handler; rec.Next = tib->ExceptionList;
+        tib->ExceptionList = &rec;
+        EnterCriticalSection(&cs);
+        tib->ExceptionList = rec.Next;
+        CHECK(!"EnterCriticalSection returned");
+    }
+    CHECK(cs_code == 0xC0000008 && (cs_flags & EXCEPTION_NONCONTINUABLE) && cs.LockCount);
+}
 /* x87: the cause comes from the status word; the address is the faulting x87 instruction
  * (FloatSave.ErrorOffset), the context is at the fwait that reported it */
 static const BYTE x87_ie[] = {
@@ -1178,6 +1208,7 @@ int main(int argc, char **argv)
     code_mem = VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     CHECK(code_mem != NULL);
 
+    bad_lock_semaphore();
     run(av_write, sizeof av_write, &i, 10);
     CHECK(i.count == 1 && i.code == STATUS_ACCESS_VIOLATION && i.nparams == 2 && i.p0 == 1 && i.p1 == 0x10 && i.addr_off == 0 && i.eip_off == 0);
     run(int_div, sizeof int_div, &i, 2);

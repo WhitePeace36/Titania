@@ -2144,6 +2144,32 @@ int main(int argc, char **argv) {
     if (!sse_fault(0x080, 0.0f, 0.0f, STATUS_FLOAT_INVALID_OPERATION)) fp_ok = 0;   /* IM: 0/0 */
     if (!sse_fault(0x400, 3e38f, 1e-38f, STATUS_FLOAT_OVERFLOW)) fp_ok = 0;          /* OM */
     int seen = 0, ok = 1;
+    {   /* review 584 C2: EnterCriticalSection on a contended section whose LockSemaphore is not Titania's raises
+         * STATUS_INVALID_HANDLE; the unwind to this frame crosses the cold path's and RaiseException's host frames */
+        CRITICAL_SECTION cs; int cs_code = 0;
+        InitializeCriticalSection(&cs);
+        cs.LockSemaphore = (HANDLE)(ULONG_PTR)0xdeadbeef; cs.LockCount = 0;
+        __try { EnterCriticalSection(&cs); ok = 0; }
+        __except (filter(GetExceptionCode(), &cs_code)) { }
+        if (cs_code != (int)0xC0000008 || !cs.LockCount) { printf("bad LockSemaphore: code=%#x LockCount=%ld\n", cs_code, (long)cs.LockCount); ok = 0; }
+        /* the same class: HeapAlloc with HEAP_GENERATE_EXCEPTIONS raises STATUS_NO_MEMORY from its slow path */
+        HANDLE small = HeapCreate(0, 0x1000, 0x10000); int heap_code = 0;
+        __try { if (HeapAlloc(small, HEAP_GENERATE_EXCEPTIONS, 0x1000000)) ok = 0; else ok = 0; }
+        __except (filter(GetExceptionCode(), &heap_code)) { }
+        if (heap_code != (int)0xC0000017) { printf("HEAP_GENERATE_EXCEPTIONS: code=%#x\n", heap_code); ok = 0; }
+        HeapDestroy(small);
+        /* and the APIs that raise: the frame walk starts in the runtime's code (bug: only vectored handlers saw it) */
+        void (WINAPI *rpc_raise)(LONG) = (void (WINAPI *)(LONG))GetProcAddress(LoadLibraryA("rpcrt4.dll"), "RpcRaiseException");
+        void (WINAPI *raise_status)(LONG) = (void (WINAPI *)(LONG))GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlRaiseStatus");
+        int rpc_code = 0, status_code = 0, dbg_code = 0;
+        __try { rpc_raise(1722 /* RPC_S_SERVER_UNAVAILABLE */); ok = 0; }
+        __except (filter(GetExceptionCode(), &rpc_code)) { }
+        __try { raise_status(0xC0000120); ok = 0; }
+        __except (filter(GetExceptionCode(), &status_code)) { }
+        __try { OutputDebugStringA("not for frame handlers"); }
+        __except (filter(GetExceptionCode(), &dbg_code)) { }
+        if (rpc_code != 1722 || status_code != (int)0xC0000120 || dbg_code) { printf("raising APIs: %d %#x %#x\n", rpc_code, status_code, dbg_code); ok = 0; }
+    }
     __try { inner((volatile int *)0x10); printf("not reached\n"); ok = 0; }
     __except (filter(GetExceptionCode(), &seen)) { printf("caught AV: code=%#x finally_ran=%d\n", seen, finally_ran); }
     if (seen != (int)0xC0000005 || finally_ran != 1) ok = 0;

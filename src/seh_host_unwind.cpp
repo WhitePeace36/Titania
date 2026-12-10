@@ -190,4 +190,12 @@ bool tt_host_fault_caller(CONTEXT *out)
     _Unwind_Backtrace(frame, &w);
     return w.found && !w.bad;
 }
+/* The same for an exception the runtime raises itself from a slow path under an API the program called
+ * (seh.cpp's host_raise_caller): no signal frame, the walk starts with the caller's own frame. */
+bool tt_host_call_caller(CONTEXT *out)
+{
+    walk w = { out, 0, 0, 0, true, false, false, false, 0 };
+    _Unwind_Backtrace(frame, &w);
+    return w.found && !w.bad;
+}
 #endif

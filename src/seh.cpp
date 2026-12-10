@@ -877,7 +877,7 @@ extern __thread CONTEXT *tt_ldr_init_host;   /* instrcb.cpp: active LdrInitializ
 extern WINAPI void tt_instr_ldr_restore_check(const CONTEXT *ctx, uintptr_t sp, uintptr_t cur_sp, uintptr_t lo, uintptr_t hi);
 extern void tt_syscall_pc_set(uintptr_t pc);   /* syscall.cpp: the dispatch selector that goes with the new PC */
 extern bool tt_syscall_step_exit(void *ucv), tt_syscall_step_stub(void *ucv);   /* syscall.cpp: the trap flag across a system call */
-static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3, bool retriable);
+static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3, bool retriable, CONTEXT *host_resume);
 /* step_at_rip: with the trap flag in the context the single step is reported at Rip itself, before its first
  * instruction, as a system call's return does it (SetThreadContext on the calling thread); NtContinue and
  * RtlRestoreContext step one instruction (Wine's ntdll exception tests, test_single_step_address). */
@@ -928,7 +928,7 @@ static void __attribute__((noreturn)) restore_context(CONTEXT *ctx, EXCEPTION_RE
         av.ExceptionAddress = (void *)safe_ctx.Rip;
         av.NumberParameters = 2;
         av.ExceptionInformation[1] = ~(ULONG_PTR)0;
-        dispatch_exception(&av, &safe_ctx, false, false);
+        dispatch_exception(&av, &safe_ctx, false, false, NULL);
         tt_exit_process((int)STATUS_ACCESS_VIOLATION);
     }
     sanitize_fp_state(&safe_ctx);
@@ -1376,7 +1376,8 @@ bool __attribute__((noinline)) tt_seh_guard(void (*fn)(void *), void *arg, tt_se
 }
 
 static void pe_frames(CONTEXT ctx, char *line, int *len, int cap);
-static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 = false, bool retriable = false)
+/* host_resume: the program frame above the host code that raises (host_raise_caller) */
+static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 = false, bool retriable = false, CONTEXT *host_resume = NULL)
 {
     /* The program's handlers run from here. A fault inside one of Titania's no-suspend regions (a bad pointer
      * handed to an API) must not leave the counter raised while they run, or for the life of the thread when
@@ -1384,7 +1385,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
      * when a handler continues the faulting code. */
     struct { int count, blocked; } region = { tt_nosuspend, tt_ns_blocked };
     tt_nosuspend = tt_ns_blocked = 0;
-    CONTEXT *resume = NULL;   /* (the record lies behind the context in the fault's frame only) */
+    CONTEXT *resume = host_resume;   /* (the record lies behind the context in the fault's frame only) */
     if (__builtin_expect(host_fault_ctx != NULL, 0)) {
         if (host_fault_ctx == orig && (uint8_t *)rec == (uint8_t *)orig + FAULT_FRAME_REC) resume = host_fault_resume;
         host_fault_ctx = NULL;
@@ -1526,8 +1527,32 @@ static void capture_debug_context(CONTEXT *ctx)
     ctx->ContextFlags |= CONTEXT_AMD64 | 0x10u /* CONTEXT_DEBUG_REGISTERS */;
 }
 
+/* An exception the runtime raises itself under an API the program called (EnterCriticalSection on a bad
+ * LockSemaphore, HeapAlloc with HEAP_GENERATE_EXCEPTIONS, RpcRaiseException, RtlRaiseStatus): the context captured by
+ * RaiseException is in host code, whose frames have no .pdata, so the frame walk found no __try of the program (bug:
+ * only vectored handlers saw it). As for a hardware fault in host code the walk goes on in the program's frame that
+ * called the API (out). The context itself stays: a handler that continues goes back into the runtime's
+ * code. Not under a runtime lock (the API was called by the runtime): a handler of the program would leave it held,
+ * as for a fault there (tt_host_fault_fatal). Not for the debug output codes: Windows raises those under a handler
+ * of its own, only vectored handlers see them. */
+bool tt_host_call_caller(CONTEXT *out);   /* seh_host_unwind.cpp */
+static __attribute__((noinline, cold)) bool host_raise_caller(DWORD code, const CONTEXT *ctx, CONTEXT *out)
+{
+    extern __thread sigjmp_buf *tt_unwind_guard;
+    if (tt_nosuspend || code == 0x40010006 /* DBG_PRINTEXCEPTION_C */ || code == 0x4001000A /* DBG_PRINTEXCEPTION_WIDE_C */) return false;
+    sigjmp_buf jb, *outer = tt_unwind_guard;
+    volatile bool found = false;
+    *out = *ctx;
+    if (sigsetjmp(jb, 1) == 0) {   /* a wrong unwind table costs the walk, not the process */
+        tt_unwind_guard = &jb;
+        found = tt_host_call_caller(out);
+    }
+    tt_unwind_guard = outer;
+    return found;
+}
 extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
 {
+    CONTEXT caller, *resume = host_exec_code(ctx->Rip) && host_raise_caller(code, ctx, &caller) ? &caller : NULL;
     capture_debug_context(ctx);
     /* raised from inside RaiseException, as on Windows, not from the caller: the context is at kernelbase's "ret"
      * with the return address on the stack (bug: ExceptionAddress was the caller's, and the .NET Framework took a
@@ -1536,7 +1561,7 @@ extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD na
     EXCEPTION_RECORD rec = { code, flags & EXCEPTION_NONCONTINUABLE, NULL, (void *)ctx->Rip, 0, { 0 } };
     if (nargs > EXCEPTION_MAXIMUM_PARAMETERS) nargs = EXCEPTION_MAXIMUM_PARAMETERS;
     if (args) { rec.NumberParameters = nargs; memcpy(rec.ExceptionInformation, args, nargs * sizeof(ULONG_PTR)); }
-    dispatch_exception(&rec, ctx);
+    dispatch_exception(&rec, ctx, false, false, resume);
 }
 
 /* Retriable variant for builtin functions that raise Win32 faults from a PE caller's context:
@@ -1556,9 +1581,10 @@ extern "C" WINAPI void tt_raise_exception_retriable(DWORD code, DWORD flags, DWO
 
 extern "C" WINAPI void tt_rtl_raise_impl(EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
+    CONTEXT caller, *resume = host_exec_code(ctx->Rip) && host_raise_caller(rec->ExceptionCode, ctx, &caller) ? &caller : NULL;
     capture_debug_context(ctx);
     if (!rec->ExceptionAddress) rec->ExceptionAddress = (void *)ctx->Rip;
-    dispatch_exception(rec, ctx);
+    dispatch_exception(rec, ctx, false, false, resume);
 }
 
 /* ------------------------------------------------------------------ phase 2 */
