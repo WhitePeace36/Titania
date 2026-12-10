@@ -29,6 +29,8 @@
 #include <string>
 #include <vector>
 #include <strings.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <wctype.h>
 
@@ -38,7 +40,12 @@ template <class F> static F g32(const char *n) { return (F)tt_builtin_lookup("gd
 
 namespace {
 
-enum { CF_TEXT = 1, CF_BITMAP = 2, CF_OEMTEXT = 7, CF_DIB = 8, CF_UNICODETEXT = 13, CF_HDROP = 15, CF_LOCALE = 16, CF_DIBV5 = 17 };
+enum {
+    CF_TEXT = 1, CF_BITMAP = 2, CF_METAFILEPICT = 3, CF_OEMTEXT = 7, CF_DIB = 8, CF_PALETTE = 9,
+    CF_UNICODETEXT = 13, CF_ENHMETAFILE = 14, CF_HDROP = 15, CF_LOCALE = 16, CF_DIBV5 = 17,
+    CF_DSPBITMAP = 0x82, CF_DSPMETAFILEPICT = 0x83, CF_DSPENHMETAFILE = 0x8E
+};
+struct METAFILEPICT_ { LONG mm, xExt, yExt; HANDLE hMF; };
 constexpr const char *MIME_UTF8 = "text/plain;charset=utf-8", *CF_PREFIX = "application/x-titania-cf;";
 
 struct clip_entry {
@@ -82,6 +89,14 @@ HANDLE global_from(const void *p, size_t n)
     global_unlock(g);
     return g;
 }
+HANDLE global_from_fixed(const void *p, size_t n)
+{
+    HANDLE g = k32<HANDLE (WINAPI *)(UINT, SIZE_T)>("GlobalAlloc")(0 /* GMEM_FIXED */, n ? n : 1);
+    if (!g) return nullptr;
+    if (global_size(g) < n) { global_free(g); return nullptr; }
+    if (n) memcpy(g, p, n);
+    return g;
+}
 std::string global_bytes(HANDLE h)
 {
     void *p = h ? global_lock(h) : nullptr;
@@ -93,7 +108,23 @@ std::string global_bytes(HANDLE h)
 void free_entry(clip_entry &e)
 {
     if (!e.data) return;
-    if (e.fmt == CF_BITMAP) g32<BOOL (WINAPI *)(HANDLE)>("DeleteObject")(e.data); else global_free(e.data);
+    if (e.fmt == CF_BITMAP || e.fmt == CF_DSPBITMAP || e.fmt == CF_PALETTE) {
+        g32<BOOL (WINAPI *)(HANDLE)>("DeleteObject")(e.data);
+    } else if (e.fmt == CF_ENHMETAFILE || e.fmt == CF_DSPENHMETAFILE) {
+        g32<BOOL (WINAPI *)(HANDLE)>("DeleteEnhMetaFile")(e.data);
+    } else if (e.fmt == CF_METAFILEPICT || e.fmt == CF_DSPMETAFILEPICT) {
+        if (void *p = global_lock(e.data)) {
+            if (global_size(e.data) >= sizeof(METAFILEPICT_)) {
+                METAFILEPICT_ mp;
+                memcpy(&mp, p, sizeof mp);
+                if (mp.hMF) g32<BOOL (WINAPI *)(HANDLE)>("DeleteMetaFile")(mp.hMF);
+            }
+            global_unlock(e.data);
+        }
+        global_free(e.data);
+    } else {
+        global_free(e.data);
+    }
     e.data = nullptr;
 }
 
@@ -467,10 +498,192 @@ std::string import_bytes(UINT fmt, const std::string &mime, const std::string &b
     return b;
 }
 
+/* cross-process session clipboard in /dev/shm (headless + sibling Titania processes) */
+constexpr uint32_t CLIP_SHM_MAGIC = 0x504C4354u /* 'TCLP' */;
+enum : uint32_t { SHM_HGLOBAL = 0, SHM_BITMAP = 1, SHM_PALETTE = 2, SHM_METAFILEPICT = 3, SHM_ENHMETAFILE = 4 };
+struct ShmClipHdr { uint32_t magic, seq, count; };
+struct ShmClipItem { uint32_t fmt, kind, len; };
+uint32_t local_shm_seq;
+
+int open_clip_shm()
+{
+    char name[128];
+    return tt_session_shm_name(name, sizeof name, "clipboard", nullptr) ? tt_session_shm_open(name) : -1;
+}
+
+bool read_all_fd(int fd, void *buf, size_t n)
+{
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = read(fd, (char *)buf + got, n - got);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return false;
+        got += (size_t)r;
+    }
+    return true;
+}
+
+bool write_all_fd(int fd, const void *buf, size_t n)
+{
+    size_t put = 0;
+    while (put < n) {
+        ssize_t w = write(fd, (const char *)buf + put, n - put);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return false;
+        put += (size_t)w;
+    }
+    return true;
+}
+
+std::string serialize_clip_shm()
+{
+    std::string body;
+    uint32_t count = 0;
+    auto push_item = [&](UINT fmt, uint32_t kind, const void *data, size_t len) {
+        if (len > 32u * 1024u * 1024u) return;
+        ShmClipItem hdr = { (uint32_t)fmt, kind, (uint32_t)len };
+        body.append((const char *)&hdr, sizeof hdr);
+        if (len) body.append((const char *)data, len);
+        count++;
+    };
+    for (const clip_entry &e : clip) {
+        if (e.synthesized || !e.data || e.fmt == CF_DSPBITMAP) continue;
+        if (e.fmt == CF_BITMAP) {
+            struct BITMAP_ { LONG type, width, height, widthBytes; WORD planes, bpp; void *bits; } bm = {};
+            if (!g32<int (WINAPI *)(HANDLE, int, void *)>("GetObjectW")(e.data, sizeof bm, &bm) || bm.bits) continue; /* DIB sections are not shared */
+            std::string dib = dib_of_bitmap(e.data);
+            if (!dib.empty()) push_item(e.fmt, SHM_BITMAP, dib.data(), dib.size());
+        } else if (e.fmt == CF_PALETTE) {
+            auto gpe = g32<UINT (WINAPI *)(HANDLE, UINT, UINT, void *)>("GetPaletteEntries");
+            UINT n = gpe ? gpe(e.data, 0, 0, nullptr) : 0;
+            if (n > 0 && n <= 65536) {
+                std::vector<BYTE> pal((size_t)n * 4);
+                if (gpe(e.data, 0, n, pal.data()) == n) push_item(e.fmt, SHM_PALETTE, pal.data(), pal.size());
+            }
+        } else if (e.fmt == CF_METAFILEPICT || e.fmt == CF_DSPMETAFILEPICT) {
+            void *p = global_lock(e.data);
+            if (p && global_size(e.data) >= sizeof(METAFILEPICT_)) {
+                METAFILEPICT_ mp;
+                memcpy(&mp, p, sizeof mp);
+                global_unlock(e.data);
+                auto gmfb = g32<UINT (WINAPI *)(HANDLE, UINT, void *)>("GetMetaFileBitsEx");
+                UINT n = (mp.hMF && gmfb) ? gmfb(mp.hMF, 0, nullptr) : 0;
+                if (n > 0 && n <= 32u * 1024u * 1024u) {
+                    std::string buf;
+                    buf.resize(12 + n);
+                    memcpy(&buf[0], &mp.mm, 4); memcpy(&buf[4], &mp.xExt, 4); memcpy(&buf[8], &mp.yExt, 4);
+                    if (gmfb(mp.hMF, n, &buf[12]) == n) push_item(e.fmt, SHM_METAFILEPICT, buf.data(), buf.size());
+                }
+            } else if (p) {
+                global_unlock(e.data);
+            }
+        } else if (e.fmt == CF_ENHMETAFILE || e.fmt == CF_DSPENHMETAFILE) {
+            auto gemfb = g32<UINT (WINAPI *)(HANDLE, UINT, void *)>("GetEnhMetaFileBits");
+            UINT n = gemfb ? gemfb(e.data, 0, nullptr) : 0;
+            if (n > 0 && n <= 32u * 1024u * 1024u) {
+                std::vector<BYTE> bits(n);
+                if (gemfb(e.data, n, bits.data()) == n) push_item(e.fmt, SHM_ENHMETAFILE, bits.data(), bits.size());
+            }
+        } else {
+            std::string b = global_bytes(e.data);
+            push_item(e.fmt, SHM_HGLOBAL, b.data(), b.size());
+        }
+    }
+    ShmClipHdr hdr = { CLIP_SHM_MAGIC, 0, count };
+    std::string out((const char *)&hdr, sizeof hdr);
+    out += body;
+    return out;
+}
+
+uint32_t publish_clip_shm(std::string payload)
+{
+    int fd = open_clip_shm();
+    if (fd < 0) return 0;
+    uint32_t seq = 0;
+    if (flock(fd, LOCK_EX) == 0) {
+        ShmClipHdr old{};
+        if (lseek(fd, 0, SEEK_SET) == 0 && read_all_fd(fd, &old, sizeof old) && old.magic == CLIP_SHM_MAGIC)
+            seq = old.seq + 1;
+        else
+            seq = 1;
+        if (!seq) seq = 1;
+        memcpy(&payload[4], &seq, 4);
+        if (lseek(fd, 0, SEEK_SET) == 0 && ftruncate(fd, 0) == 0)
+            write_all_fd(fd, payload.data(), payload.size());
+        flock(fd, LOCK_UN);
+    }
+    close(fd);
+    return seq;
+}
+
+void sync_shm_clip()
+{
+    int fd = open_clip_shm();
+    if (fd < 0) return;
+    std::string data;
+    ShmClipHdr hdr{};
+    bool newer = false;
+    if (flock(fd, LOCK_SH) == 0) {
+        struct stat st{};
+        if (fstat(fd, &st) == 0 && st.st_size >= (off_t)sizeof(hdr) && st.st_size <= 64 * 1024 * 1024 &&
+            lseek(fd, 0, SEEK_SET) == 0 && read_all_fd(fd, &hdr, sizeof hdr) &&
+            hdr.magic == CLIP_SHM_MAGIC && hdr.seq != local_shm_seq && hdr.count <= 256) {
+            size_t rem = (size_t)st.st_size - sizeof hdr;
+            data.resize(rem);
+            if (!rem || read_all_fd(fd, data.data(), rem)) newer = true;
+        }
+        flock(fd, LOCK_UN);
+    }
+    close(fd);
+    if (!newer) return;
+    for (clip_entry &e : clip) free_entry(e);
+    clip.clear();
+    clip_owner = nullptr; clip_owner_thread = nullptr;
+    local_shm_seq = hdr.seq;
+    clip_seq++;
+    size_t off = 0;
+    for (uint32_t i = 0; i < hdr.count; i++) {
+        if (sizeof(ShmClipItem) > data.size() - off) break;
+        ShmClipItem it;
+        memcpy(&it, data.data() + off, sizeof it);
+        off += sizeof it;
+        if (it.len > data.size() - off) break;
+        const char *p = data.data() + off;
+        off += it.len;
+        HANDLE h = nullptr;
+        if (it.kind == SHM_HGLOBAL) {
+            h = global_from_fixed(p, it.len);
+        } else if (it.kind == SHM_BITMAP) {
+            h = bitmap_of_dib(std::string(p, it.len));
+        } else if (it.kind == SHM_PALETTE && it.len >= 4 && (it.len % 4) == 0) {
+            UINT n = it.len / 4;
+            std::vector<BYTE> lp(4 + it.len);
+            WORD ver = 0x0300, cnt = (WORD)std::min<UINT>(n, 0xFFFF);
+            memcpy(lp.data(), &ver, 2); memcpy(lp.data() + 2, &cnt, 2);
+            memcpy(lp.data() + 4, p, (size_t)cnt * 4);
+            h = g32<HANDLE (WINAPI *)(const void *)>("CreatePalette")(lp.data());
+        } else if (it.kind == SHM_METAFILEPICT && it.len > 12) {
+            auto smfb = g32<HANDLE (WINAPI *)(UINT, const void *)>("SetMetaFileBitsEx");
+            HANDLE hmf = smfb ? smfb(it.len - 12, p + 12) : nullptr;
+            if (hmf) {
+                METAFILEPICT_ mp{};
+                memcpy(&mp.mm, p, 4); memcpy(&mp.xExt, p + 4, 4); memcpy(&mp.yExt, p + 8, 4);
+                mp.hMF = hmf;
+                h = global_from_fixed(&mp, sizeof mp);
+                if (!h) g32<BOOL (WINAPI *)(HANDLE)>("DeleteMetaFile")(hmf);
+            }
+        } else if (it.kind == SHM_ENHMETAFILE && it.len > 0) {
+            auto semfb = g32<HANDLE (WINAPI *)(UINT, const void *)>("SetEnhMetaFileBits");
+            if (semfb) h = semfb(it.len, p);
+        }
+        if (h) clip.push_back({ (UINT)it.fmt, h, false, std::string() });
+    }
+}
+
 /* someone else's selection replaces ours (event thread -> the next clipboard call) */
 void apply_foreign()
 {
-    if (!foreign_pending) return;
+    if (!foreign_pending) { sync_shm_clip(); return; }
     foreign_pending = false;
     for (clip_entry &e : clip) free_entry(e);
     clip.clear();
@@ -819,6 +1032,7 @@ static WINAPI BOOL tt_CloseClipboard(void)
 {
     bool changed;
     std::vector<std::string> mimes;
+    std::string shm_blob;
     {
         tt::ScopedLock l(clip_lock);
         if (!clip_open_tid) { tt_set_last_error(1418 /* ERROR_CLIPBOARD_NOT_OPEN */); return FALSE; }
@@ -829,9 +1043,18 @@ static WINAPI BOOL tt_CloseClipboard(void)
             tt_thread_pin(clip_owner_thread);
             prepare_exports();
             for (export_item &x : exports) mimes.push_back(x.mime);
+            shm_blob = serialize_clip_shm();
         }
     }
-    if (changed) { tt_wl_clip_set(mimes); notify_listeners(); }
+    if (changed) {
+        uint32_t seq = publish_clip_shm(std::move(shm_blob));
+        if (seq) {
+            tt::ScopedLock l(clip_lock);
+            local_shm_seq = seq;
+        }
+        tt_wl_clip_set(mimes);
+        notify_listeners();
+    }
     return TRUE;
 }
 /* a thread ends: the clipboard it left open closes, and it renders no delayed format any more */
