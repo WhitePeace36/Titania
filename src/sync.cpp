@@ -2089,7 +2089,7 @@ extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp)
     bool on_guest = (!lo || !hi || (sp >= lo && sp <= hi));
     if (!on_sys && !on_guest) return;   /* cross-stack target (another fiber/stack) */
 #else
-    uintptr_t lo = *(uintptr_t *)(teb + TEB_StackLimit), hi = *(uintptr_t *)(teb + TEB_StackBase);
+    uintptr_t lo = *(uintptr_t *)(teb + TEB_DeallocationStack), hi = *(uintptr_t *)(teb + TEB_StackBase);
     if (lo && hi && !(sp >= lo && sp <= hi)) return;   /* cross-stack target (another fiber/stack) */
 #endif
     void *p = __atomic_load_n(&t->wait_q, __ATOMIC_ACQUIRE);

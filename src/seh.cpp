@@ -1016,7 +1016,11 @@ static bool on_this_stack(uintptr_t a)
 }
 /* the most frames a walk of this stack can step through (each is 8 bytes at least): the end of one that goes in circles.
  * (Bug: 4096, which a recursion that overflows its stack exceeds: its STATUS_STACK_OVERFLOW found no handler.) */
-static size_t walk_limit(void) { return (size_t)(*(uintptr_t *)(tt_teb() + TEB_StackBase) - *(uintptr_t *)(tt_teb() + TEB_DeallocationStack)) / 8 + 4096; }
+static size_t walk_limit(void)
+{
+    uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
+    return (hi > lo ? (hi - lo) / 8 : 0) + 4096;   /* (lower: a program's own stack, entered without a DeallocationStack) */
+}
 static bool frame_left(uintptr_t a, uintptr_t sp)
 {
     uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
@@ -1050,6 +1054,16 @@ static void unwind_locks_drop(uintptr_t sp)
         const tt_unwind_lock &l = tt_unwind_locks.e[--tt_unwind_locks.n];
         l.drop(l.obj);
     }
+}
+/* an unwind is at the frame sp: the runtime's calls below it are over, before the program's __finally block, which may
+ * wait for a thread that wants one of their locks. Frame by frame, not all up front: the block may end this unwind with
+ * its own to a nearer frame, and what lies above that stays live. */
+static void unwind_calls_left(uintptr_t sp)
+{
+    unwind_locks_drop(sp);
+    tt_thread *t = tt_current();
+    if (t->sock_pins || (t->sio & 3)) tt_sock_unwound(t, sp);   /* Winsock calls */
+    if (__builtin_expect(__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED) != NULL, 0)) tt_wait_unwound(t, sp);
 }
 extern __thread uintptr_t tt_heap_noser;   /* kernel32_heap.cpp */
 extern "C" void tt_seh_frames_left(uintptr_t sp)
@@ -1337,6 +1351,7 @@ static void __attribute__((noreturn)) guard_catch(seh_guard *g, EXCEPTION_RECORD
             CONTEXT frame_ctx = ctx;   /* resume point for a nested walk from the handler */
             ddepth = level;
             if (ddepth < MAX_NEST) dstack[ddepth++] = &frame_ctx;
+            unwind_calls_left((uintptr_t)dc.EstablisherFrame);
             dc.LanguageHandler(rec, (void *)dc.EstablisherFrame, &ctx, &dc);
             ddepth = level;
             rec->ExceptionFlags &= ~(EXCEPTION_TARGET_UNWIND | EXCEPTION_COLLIDED_UNWIND);
@@ -1614,11 +1629,6 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
         rec = &local_rec;
     }
     rec->ExceptionFlags |= EXCEPTION_UNWINDING | (end_frame ? 0 : EXCEPTION_EXIT_UNWIND);
-    if (end_frame) {
-        tt_thread *t = tt_current();
-        if (t->sock_pins || (t->sio & 3)) tt_sock_unwound(t, (uintptr_t)end_frame);   /* Winsock calls below the target end */
-        if (__builtin_expect(__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED) != NULL, 0)) tt_wait_unwound(t, (uintptr_t)end_frame);
-    }
     *context = *captured;
     int level = ddepth;
     DISPATCHER_CONTEXT *collided = NULL;   /* the unwind this one collided with: its frame comes next */
@@ -1653,10 +1663,7 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
             unwind_frame frame = { *context, &dc };   /* resume point for a collided unwind */
             ddepth = level;
             if (ddepth < MAX_NEST) dstack[ddepth++] = (CONTEXT *)((uintptr_t)&frame.ctx | 1);
-            /* the runtime's locks below this frame, as Windows' frames release theirs in turn: before the program's
-             * __finally block, which may wait for a thread that wants one. Not all of them up front: the block may
-             * end this unwind with its own to a nearer frame, and the frames above that stay live. */
-            unwind_locks_drop((uintptr_t)dc.EstablisherFrame);
+            unwind_calls_left((uintptr_t)dc.EstablisherFrame);
             EXCEPTION_DISPOSITION r = dc.LanguageHandler(rec, (void *)dc.EstablisherFrame, context, &dc);
             ddepth = level;
             rec->ExceptionFlags &= ~(EXCEPTION_TARGET_UNWIND | EXCEPTION_COLLIDED_UNWIND);
@@ -1710,6 +1717,7 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
         tt_log("RtlUnwindEx: target frame %p not found on the stack\n", end_frame);
         tt_exit_process((int)STATUS_INVALID_UNWIND_TARGET);
     }
+    unwind_calls_left((uintptr_t)end_frame);   /* (the target may have no handler) */
     context->Rax = (DWORD64)retval;
     context->Rip = (DWORD64)target_ip;
     ddepth = level;

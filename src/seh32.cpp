@@ -166,7 +166,11 @@ static bool on_this_stack(uintptr_t a)
 }
 /* the most records the handler chain of this stack can have: the end of one that goes in circles (bug: 4096, which a
  * recursion with a __try in each level exceeds) */
-static size_t walk_limit(void) { return (size_t)(*(uintptr_t *)(tt_teb() + TEB_StackBase) - *(uintptr_t *)(tt_teb() + TEB_DeallocationStack)) / 8 + 4096; }
+static size_t walk_limit(void)
+{
+    uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
+    return (hi > lo ? (hi - lo) / 8 : 0) + 4096;   /* (lower: a program's own stack, entered without a DeallocationStack) */
+}
 extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp);   /* src/sync.cpp */
 extern __thread uintptr_t tt_heap_noser;   /* kernel32_heap.cpp */
 static void unwind_locks_drop(uintptr_t sp)
@@ -176,16 +180,22 @@ static void unwind_locks_drop(uintptr_t sp)
         l.drop(l.obj);
     }
 }
-/* what a jump ends besides the runtime's locks */
-static void frames_left_but_locks(uintptr_t sp)
+extern "C" void tt_seh_frames_left(uintptr_t sp)
 {
+    unwind_locks_drop(sp);
     uintptr_t f = top_filter_frame;
     if (f && sp > f && on_this_stack(f)) top_filter_frame = 0;
     if (tt_heap_noser && sp > tt_heap_noser && on_this_stack(tt_heap_noser)) tt_heap_noser = 0;
     tt_thread *t = tt_current();
     if (__builtin_expect(__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED) != NULL, 0)) tt_wait_unwound(t, sp);
 }
-extern "C" void tt_seh_frames_left(uintptr_t sp) { unwind_locks_drop(sp); frames_left_but_locks(sp); }
+/* an unwind is at the frame sp: the calls below it are over, the runtime's and Winsock's */
+static void unwind_calls_left(uintptr_t sp)
+{
+    tt_seh_frames_left(sp);
+    tt_thread *t = tt_current();
+    if (t->sock_pins || (t->sio & 3)) tt_sock_unwound(t, sp);
+}
 static __attribute__((noinline)) LONG call_top_filter(EXCEPTION_POINTERS *ep)
 {
     veh_fn f = __atomic_load_n(&top_filter, __ATOMIC_ACQUIRE);
@@ -546,8 +556,6 @@ extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *
     EXCEPTION_RECORD local = {};
     if (!rec) { local.ExceptionCode = STATUS_UNWIND; local.ExceptionAddress = (void *)(uintptr_t)ctx->Eip; rec = &local; }
     rec->ExceptionFlags |= EXCEPTION_UNWINDING | (end ? 0 : EXCEPTION_EXIT_UNWIND);
-    if (end) frames_left_but_locks((uintptr_t)end);   /* the caller (__except, catch) continues in the frame of 'end' */
-    if (end) { tt_thread *t = tt_current(); if (t->sock_pins || (t->sio & 3)) tt_sock_unwound(t, (uintptr_t)end); }   /* Winsock calls below the target end */
     EXCEPTION_REGISTRATION_RECORD *f = chain_head();
     for (size_t steps = walk_limit(); f && f != REG_END && f != end && steps; steps--) {
         void *next_raw = nullptr, *handler_raw = nullptr;
@@ -556,7 +564,7 @@ extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *
             tt_RtlRaiseException(&nr);
         }
         void *dispatcher = nullptr;
-        unwind_locks_drop((uintptr_t)f);   /* frame by frame: its __finally block may end this unwind with a nearer one (seh.cpp) */
+        unwind_calls_left((uintptr_t)f);   /* frame by frame: its __finally block may end this unwind with a nearer one (seh.cpp) */
         /* caller-relative, as Proton 11: its RtlUnwind keeps 8-byte alignment of the caller's stack (ctx->Esp after
          * "ret 16"), so the handler gets esp = 4 or 12 mod 16 (bug: always 12) */
         const uintptr_t a[4] = { (uintptr_t)rec, (uintptr_t)f, (uintptr_t)ctx, (uintptr_t)&dispatcher };
@@ -569,7 +577,7 @@ extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *
         chain_set(next);
         f = next;
     }
-    if (end) unwind_locks_drop((uintptr_t)end);
+    if (end) unwind_calls_left((uintptr_t)end);   /* the caller (__except, catch) continues in the frame of 'end' */
     ctx->Eax = (DWORD)(uintptr_t)retval;
     restore_context(ctx);
 }
