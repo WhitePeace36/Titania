@@ -957,18 +957,24 @@ DWORD coll_key(DWORD flags)
 /* key bit 32 in the cache: the collator itself ignores the word-sort characters */
 constexpr DWORD NATIVE_WS = 32;
 pthread_mutex_t coll_lock = PTHREAD_MUTEX_INITIALIZER;
-/* the locale's collator with ASCII punctuation in Windows' order (by code, all before + < = > and the digits: ICU has
- * "$" behind "@" and "|") and, for a word sort, its characters made completely ignorable, so CompareString
- * can hand both strings to ICU as they are; NULL when the tailoring is too large to recompile */
+/* the locale's collator with ASCII punctuation in Windows' order (' and -, the space, then by code, all before + < = >
+ * and the digits: ICU has "$" behind "@" and "|"), each with its full-width form behind it, and, for a word sort, its
+ * characters made completely ignorable, so CompareString can hand both strings to ICU as they are.
+ * shortcut: NULL (ICU's own punctuation order) when the locale's rules are too large to recompile at first use (ja, zh, ko);
+ * a tailoring compiled at build time if their punctuation order matters. */
 UCollator *windows_collator(UCollator *base, bool word)
 {
     int32_t n = 0;
     const UChar *rules = ucol_getRules(base, &n);
     if (n > 8192) return nullptr;
-    static const char16_t order[] = u"&\\ <\\!<\\\"<\\#<\\$<\\%<\\&<\\(<\\)<\\*<\\,<\\.<\\/<\\:<\\;<\\?<\\@<\\[<\\\\<\\]<\\^<\\_<\\`<\\{<\\|<\\}<\\~";
     static const char16_t ignored[] = u"&[last tertiary ignorable]=\\-=\\'=\uFF0D=\uFF07";
     std::u16string r((const char16_t *)rules, (size_t)n);
-    r += order;
+    auto put = [&](const char16_t *at, const char16_t *chars) {
+        r += at;
+        for (; *chars; chars++) { const char16_t w[] = { u'<', u'\\', *chars, u'<', u'<', u'<', (char16_t)(*chars + 0xFEE0) }; r.append(w, 7); }
+    };
+    put(u"&[before 1]\\ ", u"'-");
+    put(u"&\\ ", u"!\"#$%&()*,./:;?@[\\]^_`{|}~");
     if (word) r += ignored;
     UParseError pe; UErrorCode e = U_ZERO_ERROR;
     UCollator *c = ucol_openRules(U((const WCHAR *)r.c_str()), -1, UCOL_DEFAULT, UCOL_DEFAULT, &pe, &e);
@@ -1013,8 +1019,7 @@ WCHAR fold_char(DWORD flags, WCHAR c)
     return c;
 }
 
-/* the special weights: per removed character its position in the kept text and which one it is,
- * all bytes non-zero so keys stay strcmp-safe */
+/* the weights ICU does not give: all bytes non-zero so keys stay strcmp-safe */
 struct specials {
     BYTE b[96]; int n = 0; std::vector<BYTE> heap; bool big = false;
     const BYTE *data() const { return big ? heap.data() : b; }
@@ -1023,18 +1028,30 @@ struct specials {
         if (!big) { heap.assign(b, b + n); big = true; }
         heap.push_back(x); n++;
     }
-    void add_char(int pos, WCHAR c) { add((BYTE)(pos / 255 % 255 + 1)); add((BYTE)(pos % 255 + 1)); add((BYTE)(c == '-' || c == 0xFF0D ? 2 : is_special(c) ? 3 : 4)); }
+    /* a character of the word sort: its position in the kept text and which one it is */
+    void add_char(int pos, WCHAR c) { add((BYTE)(pos / 255 % 255 + 1)); add((BYTE)(pos % 255 + 1)); add((BYTE)(c == '-' || c == 0xFF0D ? 3 : 2)); }
+    /* a kept character's width (2: the usual one, left out at the end) */
+    void add_width(int pos, BYTE w) { if (w == 2) return; while (n < pos) add(2); add(w); }
     int cmp(const specials &o) const { int m = std::min(n, o.n), d = memcmp(data(), o.data(), (size_t)m); return d ? d : n - o.n; }
 };
-/* ... and full-width forms, which Windows keeps apart (behind the others) without NORM_IGNOREWIDTH while ICU drops them with the case */
-void collect_specials(DWORD flags, const WCHAR *s, int n, specials &sp)
+/* Full-width forms and the kinds of kana, which Windows keeps apart (sortdefault.nls: half-width < full-width, katakana < hiragana)
+ * unless NORM_IGNOREWIDTH / NORM_IGNOREKANATYPE is given, while ICU drops them with the case */
+BYTE width_of(DWORD flags, WCHAR c)
 {
-    bool word = word_sort(flags), wide = (coll_key(flags) & 3) && !(flags & NORM_IGNOREWIDTH);
+    if (c < 0x3000) return 2;
+    bool hira = c >= 0x3041 && c <= 0x3096;
+    bool wide = hira || c <= 0x3002 || c == 0x300C || c == 0x300D || (c >= 0x30A1 && c <= 0x30FC) || (c >= 0xFF01 && c <= 0xFF5E);
+    return (BYTE)(2 + (wide && !(flags & NORM_IGNOREWIDTH) ? 1 : 0) + (hira && !(flags & NORM_IGNOREKANATYPE) ? 2 : 0));
+}
+/* width: those; sp: the word sort's characters */
+void collect_specials(DWORD flags, const WCHAR *s, int n, specials &width, specials &sp)
+{
+    bool word = word_sort(flags), widths = coll_key(flags) & 3;
     int kept = 0;
     for (int i = 0; n < 0 ? s[i] != 0 : i < n; i++) {
         WCHAR c = needs_fold(flags) ? fold_char(flags, s[i]) : s[i];
         if (word && is_special(c)) { sp.add_char(kept, c); continue; }
-        if (wide && c >= 0xFF01 && c <= 0xFF5E) sp.add_char(kept, c == 0xFF0D || c == 0xFF07 ? 0xFF01 : c);
+        if (widths) width.add_width(kept, width_of(flags, c));
         kept++;
     }
 }
@@ -1083,10 +1100,11 @@ int tt_nls_compare(const tt_nls_locale *l, DWORD flags, const WCHAR *a, int la, 
         r = ucol_strcoll(c, U(pa.s), pa.n, U(pb.s), pb.n);
     }
     if (r == UCOL_EQUAL) {
-        specials sa, sb;
-        collect_specials(flags, a, la, sa);
-        collect_specials(flags, b, lb, sb);
-        int d = sa.cmp(sb);
+        specials wa, wb, sa, sb;
+        collect_specials(flags, a, la, wa, sa);
+        collect_specials(flags, b, lb, wb, sb);
+        int d = wa.cmp(wb);
+        if (!d) d = sa.cmp(sb);
         r = d < 0 ? UCOL_LESS : d > 0 ? UCOL_GREATER : UCOL_EQUAL;
     }
     return r == UCOL_LESS ? 1 : r == UCOL_GREATER ? 3 : 2;
@@ -1102,18 +1120,21 @@ int tt_nls_sortkey(const tt_nls_locale *l, DWORD flags, const WCHAR *s, int len,
     if (!c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     prepared p;
     prepare(flags, native, s, len, p);
-    specials sp;
-    collect_specials(flags, s, len, sp);
+    specials w, sp;
+    collect_specials(flags, s, len, w, sp);
     uint8_t kbuf[512];
     int32_t kn = ucol_getSortKey(c, U(p.s), p.n, kbuf, sizeof kbuf);
     std::vector<uint8_t> big;
     const uint8_t *k = kbuf;
     if (kn > (int32_t)sizeof kbuf) { big.resize((size_t)kn); ucol_getSortKey(c, U(p.s), p.n, big.data(), kn); k = big.data(); }
-    int need = kn + (sp.n ? sp.n + 1 : 0);
+    /* ICU's key, then 1 and the widths, then 1 and the word sort's (widths start with 2 or more, the latter with 1) */
+    int need = kn + (w.n ? w.n + 1 : 0) + (sp.n ? sp.n + 1 : 0);
     if (!outlen) return need;
     if (outlen < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     memcpy(out, k, (size_t)kn);
-    if (sp.n) { out[kn - 1] = 1; memcpy(out + kn, sp.data(), (size_t)sp.n); out[need - 1] = 0; }
+    BYTE *o = out + kn - 1;
+    for (const specials *x : { &w, &sp }) if (x->n) { *o++ = 1; memcpy(o, x->data(), (size_t)x->n); o += x->n; }
+    *o = 0;
     return need;
 }
 
