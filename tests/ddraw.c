@@ -1956,11 +1956,74 @@ static void test_conformance_regressions(void)
             hr_is(IDirectDrawSurface_Flip(back, NULL, DDFLIP_NOVSYNC), DDERR_NOTFLIPPABLE);
             hr_is(IDirectDrawSurface_DeleteAttachedSurface(front, 0, back), DDERR_CANNOTDETACHSURFACE);
             hr_is(IDirectDrawSurface_DeleteAttachedSurface(back, 0, front), DD_OK);
+            /* Standalone v1 FRONTBUFFER keeps DDSCAPS_FRONTBUFFER after detach while DDSCAPS_FLIP is cleared */
+            DDSURFACEDESC post = { sizeof post };
+            hr_is(IDirectDrawSurface_GetSurfaceDesc(front, &post), DD_OK);
+            ok((post.ddsCaps.dwCaps & DDSCAPS_FRONTBUFFER) && !(post.ddsCaps.dwCaps & DDSCAPS_FLIP),
+               "standalone frontbuffer caps after detach %#lx", post.ddsCaps.dwCaps);
+            /* 3-surface manual flip chain: back1 -> front -> back2 includes back1 on front->Flip(back1) */
+            IDirectDrawSurface *back2 = NULL;
+            hr_is(IDirectDraw_CreateSurface(dd, &fdesc, &back2, NULL), DD_OK);
+            if (back2) {
+                hr_is(IDirectDrawSurface_AddAttachedSurface(back, front), DD_OK);
+                hr_is(IDirectDrawSurface_AddAttachedSurface(front, back2), DD_OK);
+                hr_is(IDirectDrawSurface_Flip(front, back, DDFLIP_NOVSYNC), DD_OK);
+                hr_is(IDirectDrawSurface_Flip(front, back2, DDFLIP_NOVSYNC), DD_OK);
+                hr_is(IDirectDrawSurface_DeleteAttachedSurface(back, 0, front), DD_OK);
+                /* Releasing front while back2 still has an external ref clears DDSCAPS_FLIP on back2 */
+                IDirectDrawSurface_Release(front);
+                front = NULL;
+                memset(&post, 0, sizeof post); post.dwSize = sizeof post;
+                hr_is(IDirectDrawSurface_GetSurfaceDesc(back2, &post), DD_OK);
+                ok(!(post.ddsCaps.dwCaps & DDSCAPS_FLIP), "back2 flip cap cleared after parent release %#lx", post.ddsCaps.dwCaps);
+                IDirectDrawSurface_Release(back2);
+            }
             IDirectDrawSurface_Release(back);
         }
-        IDirectDrawSurface_Release(front);
+        if (front) IDirectDrawSurface_Release(front);
     }
     hr_is(IDirectDraw_SetCooperativeLevel(dd, w, DDSCL_NORMAL), DD_OK);
+
+    /* 5. GetSurfaceFromDC (both IDirectDraw7 method and DLL export) must fail after ReleaseDC */
+    {
+        typedef HRESULT (WINAPI *PFN_GSFDC)(HDC, void **, HDC *);
+        HMODULE hdd = GetModuleHandleA("ddraw.dll");
+        PFN_GSFDC pGSFDC = hdd ? (PFN_GSFDC)GetProcAddress(hdd, "GetSurfaceFromDC") : NULL;
+        DDSURFACEDESC2 dcsd;
+        IDirectDrawSurface7 *dcs = NULL;
+        memset(&dcsd, 0, sizeof dcsd); dcsd.dwSize = sizeof dcsd;
+        dcsd.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT;
+        dcsd.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN;
+        dcsd.dwWidth = 16; dcsd.dwHeight = 16;
+        hr_is(IDirectDraw7_CreateSurface(dd7, &dcsd, &dcs, NULL), DD_OK);
+        if (dcs) {
+            HDC sdc = NULL, out_dc = NULL;
+            IDirectDrawSurface7 *f7 = NULL;
+            void *fexp = NULL;
+            hr_is(IDirectDrawSurface7_GetDC(dcs, &sdc), DD_OK);
+            ok(sdc != NULL, "GetDC returned HDC");
+            if (sdc) {
+                hr_is(IDirectDraw7_GetSurfaceFromDC(dd7, sdc, &f7), DD_OK);
+                ok(f7 == dcs, "IDirectDraw7::GetSurfaceFromDC active");
+                if (f7) IDirectDrawSurface7_Release(f7);
+                if (pGSFDC) {
+                    hr_is(pGSFDC(sdc, &fexp, &out_dc), DD_OK);
+                    ok(fexp == (void *)dcs && out_dc == sdc, "export GetSurfaceFromDC active");
+                    if (fexp) IDirectDrawSurface7_Release((IDirectDrawSurface7 *)fexp);
+                }
+                hr_is(IDirectDrawSurface7_ReleaseDC(dcs, sdc), DD_OK);
+                f7 = (IDirectDrawSurface7 *)(uintptr_t)0x1;
+                hr_is(IDirectDraw7_GetSurfaceFromDC(dd7, sdc, &f7), DDERR_NOTFOUND);
+                ok(f7 == NULL, "IDirectDraw7::GetSurfaceFromDC after ReleaseDC");
+                if (pGSFDC) {
+                    fexp = (void *)(uintptr_t)0x1;
+                    hr_is(pGSFDC(sdc, &fexp, &out_dc), DDERR_NOTFOUND);
+                    ok(fexp == NULL, "export GetSurfaceFromDC after ReleaseDC");
+                }
+            }
+            IDirectDrawSurface7_Release(dcs);
+        }
+    }
     if (dd7) IDirectDraw7_Release(dd7);
     if (dd4) IDirectDraw4_Release(dd4);
     if (dd2) IDirectDraw2_Release(dd2);

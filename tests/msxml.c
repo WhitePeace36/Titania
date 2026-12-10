@@ -1827,6 +1827,53 @@ static HRESULT WINAPI xvs_inv(IDispatch *i, DISPID id, REFIID r, LCID l, WORD f,
 }
 static IDispatchVtbl xvs_vtbl = { xvs_qi, xvs_ar, xvs_rl, xvs_tic, xvs_ti, xvs_ids, xvs_inv };
 
+typedef struct { IMoniker iface; const WCHAR *url; } xmlview_moniker;
+static HRESULT WINAPI xvm_qi(IMoniker *i, REFIID r, void **o)
+{
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IPersist) || IsEqualIID(r, &IID_IPersistStream) || IsEqualIID(r, &IID_IMoniker)) {
+        *o = i; return S_OK;
+    }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI xvm_ar(IMoniker *i) { (void)i; return 2; }
+static ULONG WINAPI xvm_rl(IMoniker *i) { (void)i; return 1; }
+static HRESULT WINAPI xvm_gclsid(IMoniker *i, CLSID *c) { (void)i; (void)c; return E_NOTIMPL; }
+static HRESULT WINAPI xvm_dirty(IMoniker *i) { (void)i; return S_FALSE; }
+static HRESULT WINAPI xvm_load(IMoniker *i, IStream *s) { (void)i; (void)s; return E_NOTIMPL; }
+static HRESULT WINAPI xvm_save(IMoniker *i, IStream *s, BOOL c) { (void)i; (void)s; (void)c; return E_NOTIMPL; }
+static HRESULT WINAPI xvm_gmax(IMoniker *i, ULARGE_INTEGER *cb) { (void)i; (void)cb; return E_NOTIMPL; }
+static HRESULT WINAPI xvm_bto(IMoniker *i, IBindCtx *b, IMoniker *l, REFIID r, void **o) { (void)i;(void)b;(void)l;(void)r;(void)o; return E_NOTIMPL; }
+static HRESULT WINAPI xvm_bts(IMoniker *i, IBindCtx *b, IMoniker *l, REFIID r, void **o) { (void)i;(void)b;(void)l;(void)r;(void)o; return E_NOTIMPL; }
+static HRESULT WINAPI xvm_red(IMoniker *i, IBindCtx *b, DWORD h, IMoniker **l, IMoniker **o) { (void)i;(void)b;(void)h;(void)l;(void)o; return E_NOTIMPL; }
+static HRESULT WINAPI xvm_cw(IMoniker *i, IMoniker *r, BOOL o, IMoniker **c) { (void)i;(void)r;(void)o;(void)c; return E_NOTIMPL; }
+static HRESULT WINAPI xvm_en(IMoniker *i, BOOL f, IEnumMoniker **e) { (void)i;(void)f;(void)e; return E_NOTIMPL; }
+static HRESULT WINAPI xvm_eq(IMoniker *i, IMoniker *o) { (void)i;(void)o; return S_FALSE; }
+static HRESULT WINAPI xvm_hash(IMoniker *i, DWORD *h) { (void)i; *h = 0; return S_OK; }
+static HRESULT WINAPI xvm_run(IMoniker *i, IBindCtx *b, IMoniker *l, IMoniker *n) { (void)i;(void)b;(void)l;(void)n; return S_FALSE; }
+static HRESULT WINAPI xvm_gtoc(IMoniker *i, IBindCtx *b, IMoniker *l, FILETIME *f) { (void)i;(void)b;(void)l;(void)f; return E_NOTIMPL; }
+static HRESULT WINAPI xvm_inv(IMoniker *i, IMoniker **o) { (void)i;(void)o; return E_NOTIMPL; }
+static HRESULT WINAPI xvm_cp(IMoniker *i, IMoniker *o, IMoniker **c) { (void)i;(void)o;(void)c; return E_NOTIMPL; }
+static HRESULT WINAPI xvm_rel(IMoniker *i, IMoniker *o, IMoniker **r) { (void)i;(void)o;(void)r; return E_NOTIMPL; }
+static HRESULT WINAPI xvm_gdn(IMoniker *i, IBindCtx *b, IMoniker *l, LPOLESTR *out)
+{
+    xmlview_moniker *m = (xmlview_moniker *)i;
+    size_t len;
+    (void)b; (void)l;
+    if (!out) return E_POINTER;
+    len = wcslen(m->url) + 1;
+    *out = (LPOLESTR)CoTaskMemAlloc(len * sizeof(WCHAR));
+    if (!*out) return E_OUTOFMEMORY;
+    memcpy(*out, m->url, len * sizeof(WCHAR));
+    return S_OK;
+}
+static HRESULT WINAPI xvm_pdn(IMoniker *i, IBindCtx *b, IMoniker *l, LPOLESTR d, ULONG *e, IMoniker **o) { (void)i;(void)b;(void)l;(void)d;(void)e;(void)o; return E_NOTIMPL; }
+static HRESULT WINAPI xvm_iss(IMoniker *i, DWORD *s) { (void)i; *s = MKSYS_NONE; return S_OK; }
+static IMonikerVtbl xvm_vtbl = {
+    xvm_qi, xvm_ar, xvm_rl, xvm_gclsid, xvm_dirty, xvm_load, xvm_save, xvm_gmax,
+    xvm_bto, xvm_bts, xvm_red, xvm_cw, xvm_en, xvm_eq, xvm_hash, xvm_run, xvm_gtoc,
+    xvm_inv, xvm_cp, xvm_rel, xvm_gdn, xvm_pdn, xvm_iss
+};
+
 typedef struct IXMLAttribute_t IXMLAttribute_t;
 typedef struct IXMLElement2_t IXMLElement2_t;
 typedef struct IXMLDocument2_t IXMLDocument2_t;
@@ -1932,8 +1979,44 @@ static void test_conformance_regressions(void)
                         VARIANT v; VariantInit(&v);
                         CHECK(IXMLDOMNode_get_nodeValue(item, &v) == S_OK && v.vt == VT_BSTR && beq(v.bstrVal, L"windows-1252"));
                         VariantClear(&v);
+                        /* PiAttrMap identity/reuse: repeated lookups and separate map instances reuse the same node */
+                        IXMLDOMNode *item2 = NULL, *item3 = NULL;
+                        IUnknown *u1 = NULL, *u2 = NULL, *u3 = NULL;
+                        CHECK(IXMLDOMNamedNodeMap_get_item(map, 1, &item2) == S_OK && item2 != NULL);
+                        CHECK(IXMLDOMNode_QueryInterface(item, &IID_IUnknown, (void **)&u1) == S_OK && u1);
+                        if (item2) {
+                            CHECK(IXMLDOMNode_QueryInterface(item2, &IID_IUnknown, (void **)&u2) == S_OK && u2 == u1);
+                            if (u2) IUnknown_Release(u2);
+                            IXMLDOMNode_Release(item2);
+                        }
+                        IXMLDOMNamedNodeMap *map2 = NULL;
+                        CHECK(IXMLDOMProcessingInstruction_get_attributes(pi, &map2) == S_OK && map2);
+                        if (map2) {
+                            CHECK(IXMLDOMNamedNodeMap_get_item(map2, 1, &item3) == S_OK && item3 != NULL);
+                            if (item3) {
+                                CHECK(IXMLDOMNode_QueryInterface(item3, &IID_IUnknown, (void **)&u3) == S_OK && u3 == u1);
+                                if (u3) IUnknown_Release(u3);
+                                IXMLDOMNode_Release(item3);
+                            }
+                            IXMLDOMNamedNodeMap_Release(map2);
+                        }
+                        if (u1) IUnknown_Release(u1);
                         IXMLDOMNode_Release(item);
                     }
+                    IXMLDOMNamedNodeMap_Release(map);
+                }
+                IXMLDOMProcessingInstruction_Release(pi);
+            }
+            /* empty pseudo-attribute name in <?xml ="1.0"?> is rejected cleanly */
+            tgt = SysAllocString(L"xml"); dat = SysAllocString(L"=\"1.0\"");
+            CHECK(IXMLDOMDocument2_createProcessingInstruction(d, tgt, dat, &pi) == S_OK && pi);
+            SysFreeString(tgt); SysFreeString(dat);
+            if (pi) {
+                IXMLDOMNamedNodeMap *map = NULL;
+                CHECK(IXMLDOMProcessingInstruction_get_attributes(pi, &map) == S_OK && map);
+                if (map) {
+                    LONG plen = -1;
+                    CHECK(IXMLDOMNamedNodeMap_get_length(map, &plen) == S_OK && plen == 0);
                     IXMLDOMNamedNodeMap_Release(map);
                 }
                 IXMLDOMProcessingInstruction_Release(pi);
@@ -2029,6 +2112,9 @@ static void test_conformance_regressions(void)
             VARIANT out; VariantInit(&out);
             CHECK(IMXWriter_get_output(w, &out) == S_OK && out.vt == VT_BSTR && beq(out.bstrVal, L"<a/>"));
             VariantClear(&out);
+            /* negative lengths other than -1 must be rejected with E_INVALIDARG */
+            CHECK(ISAXContentHandler_characters(ch, L"abc", -2) == E_INVALIDARG);
+            CHECK(ISAXContentHandler_startElement(ch, L"", 0, L"", 0, L"x", -2, NULL) == E_INVALIDARG);
             ISAXContentHandler_Release(ch);
         }
         if (w) IMXWriter_Release(w);
@@ -2055,7 +2141,14 @@ static void test_conformance_regressions(void)
         CHECK(CoCreateInstance(&clsid_xmlview, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&xv) == S_OK && xv);
         if (xv) {
             CHECK(IUnknown_QueryInterface(xv, &IID_IPersistMoniker, (void **)&u) == S_OK && u); if (u) IUnknown_Release(u);
-            CHECK(IUnknown_QueryInterface(xv, &IID_IPersistHistory, (void **)&u) == S_OK && u); if (u) IUnknown_Release(u);
+            CHECK(IUnknown_QueryInterface(xv, &IID_IPersistHistory, (void **)&u) == S_OK && u);
+            if (u) {
+                IPersistHistory *ph = (IPersistHistory *)u;
+                DWORD cookie = 0;
+                CHECK(IPersistHistory_SetPositionCookie(ph, 0x12345678u) == S_OK);
+                CHECK(IPersistHistory_GetPositionCookie(ph, &cookie) == S_OK && cookie == 0x12345678u);
+                IUnknown_Release(u);
+            }
             CHECK(IUnknown_QueryInterface(xv, &IID_IOleCommandTarget, (void **)&u) == S_OK && u); if (u) IUnknown_Release(u);
             CHECK(IUnknown_QueryInterface(xv, &IID_IOleObject, (void **)&u) == S_OK && u); if (u) IUnknown_Release(u);
             IHTMLDocument *hd = NULL;
@@ -2064,6 +2157,57 @@ static void test_conformance_regressions(void)
                 CHECK(IHTMLDocument_QueryInterface(hd, &IID_IUnknown, (void **)&u2) == S_OK && u2 == xv);
                 if (u2) IUnknown_Release(u2);
                 IHTMLDocument_Release(hd);
+            }
+            /* XMLView XSLT + normalize_html_tbody on malformed "<table</table>AFTER" (no size_t underflow) */
+            {
+                WCHAR self_path[MAX_PATH], tmp_dir[MAX_PATH], tmp_dll[MAX_PATH], res_url[MAX_PATH + 64];
+                if (GetModuleFileNameW(NULL, self_path, MAX_PATH) && GetTempPathW(MAX_PATH, tmp_dir)) {
+                    swprintf(tmp_dll, MAX_PATH, L"%sxmlview_tbody_%lu.dll", tmp_dir, (unsigned long)GetCurrentProcessId());
+                    if (CopyFileW(self_path, tmp_dll, FALSE)) {
+                        HANDLE hu = BeginUpdateResourceW(tmp_dll, FALSE);
+                        if (hu) {
+                            static const char xml_res[] = "<?xml version=\"1.0\"?><?xml-stylesheet type=\"text/xsl\" href=\"TESTXSL\"?><r/>";
+                            static const char xsl_res[] =
+                                "<xsl:stylesheet version=\"1.0\" xmlns:xsl=\"http://www.w3.org/1999/XSL/Transform\">"
+                                "<xsl:output method=\"text\"/>"
+                                "<xsl:template match=\"/\">&lt;table&lt;/table&gt;AFTER</xsl:template>"
+                                "</xsl:stylesheet>";
+                            BOOL ok1 = UpdateResourceW(hu, MAKEINTRESOURCEW(23), L"TESTXML", 0, (void *)xml_res, (DWORD)(sizeof(xml_res) - 1));
+                            BOOL ok2 = UpdateResourceW(hu, MAKEINTRESOURCEW(23), L"TESTXSL", 0, (void *)xsl_res, (DWORD)(sizeof(xsl_res) - 1));
+                            BOOL ok3 = EndUpdateResourceW(hu, !(ok1 && ok2));
+                            CHECK(ok1 && ok2 && ok3);
+                            if (ok1 && ok2 && ok3) {
+                                swprintf(res_url, MAX_PATH + 64, L"res://%s/TESTXML", tmp_dll);
+                                for (WCHAR *p = res_url + 6; *p; p++) if (*p == L'\\') *p = L'/';
+                                xmlview_moniker mk = { { &xvm_vtbl }, res_url };
+                                IPersistMoniker *pm = NULL;
+                                CHECK(IUnknown_QueryInterface(xv, &IID_IPersistMoniker, (void **)&pm) == S_OK && pm);
+                                if (pm) {
+                                    CHECK(IPersistMoniker_Load(pm, TRUE, &mk.iface, NULL, 0) == S_OK);
+                                    IPersistMoniker_Release(pm);
+                                }
+                                IHTMLDocument2 *hd2 = NULL;
+                                CHECK(IUnknown_QueryInterface(xv, &IID_IHTMLDocument2, (void **)&hd2) == S_OK && hd2);
+                                if (hd2) {
+                                    IHTMLElement *body = NULL;
+                                    CHECK(IHTMLDocument2_get_body(hd2, &body) == S_OK && body);
+                                    if (body) {
+                                        BSTR ih = NULL;
+                                        CHECK(IHTMLElement_get_innerHTML(body, &ih) == S_OK && ih != NULL);
+                                        if (ih) {
+                                            CHECK(wcsstr(ih, L"<TBODY>") == NULL);
+                                            CHECK(beq(ih, L"<table</table>AFTER"));
+                                            SysFreeString(ih);
+                                        }
+                                        IHTMLElement_Release(body);
+                                    }
+                                    IHTMLDocument2_Release(hd2);
+                                }
+                            }
+                        }
+                        DeleteFileW(tmp_dll);
+                    }
+                }
             }
             IConnectionPointContainer *cpc = NULL;
             CHECK(IUnknown_QueryInterface(xv, &IID_IConnectionPointContainer, (void **)&cpc) == S_OK && cpc);
@@ -2104,6 +2248,8 @@ static void test_conformance_regressions(void)
                         BSTR nm = NULL;
                         CHECK(ITypeInfo_GetDocumentation(ti, 0x10065 /* DISPID_XMLDOCUMENT_ROOT */, &nm, NULL, NULL, NULL) == S_OK && beq(nm, L"root"));
                         SysFreeString(nm);
+                        BSTR miss = (BSTR)(uintptr_t)0x1234;
+                        CHECK(ITypeInfo_GetDocumentation(ti, 0xDEADBEEF, &miss, NULL, NULL, NULL) == (HRESULT)0x8002802B && miss == NULL);
                         ITypeInfo_Release(ti);
                     }
                     IDispatch_Release(disp);
@@ -2141,6 +2287,38 @@ static void test_conformance_regressions(void)
                         if (ad) IDispatch_Release(ad);
                         ac->lpVtbl->RL(ac);
                     }
+                    /* XmlElemCollectionObj::EnumTearOff::Next/Skip extreme celt overflow checks (x64 & i386) */
+                    IXMLElement2_t *ch1 = NULL, *ch2 = NULL;
+                    CHECK(d2->lpVtbl->createElement(d2, vt, vn, &ch1) == S_OK && ch1);
+                    CHECK(d2->lpVtbl->createElement(d2, vt, vn, &ch2) == S_OK && ch2);
+                    if (ch1 && ch2) {
+                        CHECK(el->lpVtbl->addChild(el, ch1, -1, -1) == S_OK);
+                        CHECK(el->lpVtbl->addChild(el, ch2, -1, -1) == S_OK);
+                        IXMLElementCollection_t *kids = NULL;
+                        CHECK(el->lpVtbl->get_children(el, &kids) == S_OK && kids);
+                        if (kids) {
+                            IEnumVARIANT *ev = NULL;
+                            CHECK(kids->lpVtbl->QI(kids, &IID_IEnumVARIANT, (void **)&ev) == S_OK && ev);
+                            if (ev) {
+                                VARIANT var; VariantInit(&var);
+                                ULONG fetched = 99;
+                                CHECK(IEnumVARIANT_Next(ev, 0x10000001u, &var, &fetched) == E_POINTER && fetched == 0);
+                                CHECK(IEnumVARIANT_Next(ev, 2, &var, NULL) == E_INVALIDARG);
+                                CHECK(IEnumVARIANT_Skip(ev, 1) == S_OK);
+                                CHECK(IEnumVARIANT_Skip(ev, 0xFFFFFFFFu) == S_FALSE);
+                                fetched = 99;
+                                CHECK(IEnumVARIANT_Next(ev, 1, &var, &fetched) == S_FALSE && fetched == 0);
+                                CHECK(IEnumVARIANT_Reset(ev) == S_OK);
+                                fetched = 0;
+                                CHECK(IEnumVARIANT_Next(ev, 1, &var, &fetched) == S_OK && fetched == 1 && var.vt == VT_DISPATCH);
+                                VariantClear(&var);
+                                IEnumVARIANT_Release(ev);
+                            }
+                            kids->lpVtbl->RL(kids);
+                        }
+                    }
+                    if (ch2) ch2->lpVtbl->RL(ch2);
+                    if (ch1) ch1->lpVtbl->RL(ch1);
                     SysFreeString(a1); SysFreeString(a2);
                     el->lpVtbl->RL(el);
                 }
