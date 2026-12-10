@@ -633,14 +633,16 @@ __asm__(".pushsection .text\n"
         "    .cfi_rel_offset %rbp, 0\n"
         "    movq %rsp, %rbp\n"                  /* rbp = frame - 8 (8 mod 16) */
         "    .cfi_def_cfa_register %rbp\n"
-        "    subq $0x98, %rsp\n"                 /* rsp = frame - 0xA0 (16-byte aligned): XMM0-XMM5 + trace rec + rsi slot */
-        "    movaps %xmm0, 0x00(%rsp)\n"         /* -0x98(%rbp) */
-        "    movaps %xmm1, 0x10(%rsp)\n"         /* -0x88(%rbp) */
-        "    movaps %xmm2, 0x20(%rsp)\n"         /* -0x78(%rbp) */
-        "    movaps %xmm3, 0x30(%rsp)\n"         /* -0x68(%rbp) */
-        "    movaps %xmm4, 0x40(%rsp)\n"         /* -0x58(%rbp) */
-        "    movaps %xmm5, 0x50(%rsp)\n"         /* -0x48(%rbp) */
+        "    subq $0xA8, %rsp\n"                 /* rsp = frame - 0xB0 (16-byte aligned): XMM0-XMM5 + prev_instr_cb + trace rec + rsi slot */
+        "    movaps %xmm0, 0x00(%rsp)\n"         /* -0xA8(%rbp) */
+        "    movaps %xmm1, 0x10(%rsp)\n"         /* -0x98(%rbp) */
+        "    movaps %xmm2, 0x20(%rsp)\n"         /* -0x88(%rbp) */
+        "    movaps %xmm3, 0x30(%rsp)\n"         /* -0x78(%rbp) */
+        "    movaps %xmm4, 0x40(%rsp)\n"         /* -0x68(%rbp) */
+        "    movaps %xmm5, 0x50(%rsp)\n"         /* -0x58(%rbp) */
         "    cld\n"                              /* System V / Win64 ABI requires DF=0 before C calls */
+        "    movq tt_instr_callback(%rip), %r10\n"
+        "    movq %r10, -0x40(%rbp)\n"           /* snapshot pre-syscall cb: NULL->non-NULL install does not invoke cb */
         "    movq %r11, %fs:tt_sud_last_caller@tpoff\n"
         "    movl %eax, %r10d\n"
         "    andl $0x1FFF, %r10d\n"              /* bit 12: the second table (win32k, win32u's numbers) */
@@ -694,32 +696,36 @@ __asm__(".pushsection .text\n"
         "    movq %rax, -0x10(%rbp)\n"           /* sud_trace_rec.ret */
         "    leaq -0x38(%rbp), %rcx\n"
         "    movq 16(%rbp), %rdx\n"              /* resume_rip (caller) */
-        "    leaq -0x98(%rbp), %rsp\n"           /* 16-byte aligned */
+        "    leaq -0xA8(%rbp), %rsp\n"           /* 16-byte aligned */
         "    subq $0x20, %rsp\n"                 /* 32-byte Win64 shadow space */
         "    call tt_syscall_trace_log\n"
         "    movq -0x10(%rbp), %rax\n"           /* restore exact return value */
         "12: movq 32(%rbp), %r10\n"              /* prev_sud_last_caller */
         "    movq %r10, %fs:tt_sud_last_caller@tpoff\n"
-        "    movaps -0x98(%rbp), %xmm0\n"
-        "    movaps -0x88(%rbp), %xmm1\n"
-        "    movaps -0x78(%rbp), %xmm2\n"
-        "    movaps -0x68(%rbp), %xmm3\n"
-        "    movaps -0x58(%rbp), %xmm4\n"
-        "    movaps -0x48(%rbp), %xmm5\n"
-        "    movq 24(%rbp), %r11\n"             /* guest RFLAGS */
+        "    movaps -0xA8(%rbp), %xmm0\n"
+        "    movaps -0x98(%rbp), %xmm1\n"
+        "    movaps -0x88(%rbp), %xmm2\n"
+        "    movaps -0x78(%rbp), %xmm3\n"
+        "    movaps -0x68(%rbp), %xmm4\n"
+        "    movaps -0x58(%rbp), %xmm5\n"
+        "    movq -0x40(%rbp), %rdx\n"           /* pre-syscall tt_instr_callback */
+        "    movq 24(%rbp), %r11\n"              /* guest RFLAGS */
         "    movq %rbp, %rsp\n"
         "    popq %rbp\n"
         "    .cfi_def_cfa %rsp, 16\n"
         /* ProcessInstrumentationCallback (instrcb.cpp): with a callback set, the program goes on in it with
-         * r10 = return RIP, rcx = the callback, r11 = guest RFLAGS; without one:
+         * r10 = return RIP, rcx = the callback, r11 = guest RFLAGS; without one (or if this syscall just
+         * transitioned tt_instr_callback NULL -> non-NULL, matching Windows & Wine exception.c:6013-6014):
          * - syscall (is_int2e == 0): sysretq parity (rcx = return RIP, r11 = guest RFLAGS, scratch regs scrubbed,
          *   RFLAGS restored on host stack before switching %rsp back to guest_rsp).
          * - int 0x2e (is_int2e != 0): iretq parity (original RCX & R11 preserved, scratch regs scrubbed, atomic
          *   iretq frame built on host stack so 0 bytes below guest_rsp are written). */
+        "    testq %rdx, %rdx\n"
+        "    jz 14f\n"
         "    movq tt_instr_callback(%rip), %rcx\n"
         "    testq %rcx, %rcx\n"
         "    jnz 7f\n"
-        "    cmpq $0, 48(%rsp)\n"                /* is_int2e? */
+        "14: cmpq $0, 48(%rsp)\n"                /* is_int2e? */
         "    jnz 10f\n"
         "    .cfi_remember_state\n"
         "    movq 8(%rsp), %rcx\n"               /* resume_rip */

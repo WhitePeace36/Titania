@@ -415,7 +415,7 @@ static bool k32_advapi32_name(const char *n)
     for (const char *e : exact) if (!strcmp(n, e)) return true;
     return false;
 }
-static bool k32_ntdll_name(const char *n) { return !strncmp(n, "Rtl", 3) && !is_ntdll_only(n); }
+static bool k32_ntdll_name(const char *n) { return !strncmp(n, "Rtl", 3) && n[3] >= 'A' && n[3] <= 'Z' && !is_ntdll_only(n); }
 static bool kernelbase_user32_name(const char *n)
 {
     static const char *const exact[] = {
@@ -924,6 +924,9 @@ enum : uint32_t {
     NT_BODY_DBGBP_OFF   = 0x120,  /* DbgBreakPoint (int3; ret) */
     NT_BODY_KFSCRET_OFF = 0x140,  /* KiFastSystemCallRet (i386: ret) */
     NT_BODY_RTLDISP_OFF = 0x160,  /* RtlDispatchException in-image thunk (x64, called by KUED via E8 rel32) */
+    NT_BODY_ENTRY_OFF   = 0x180,  /* x64 in-image EXE/thread entry trampoline with .pdata/.xdata (38 bytes) */
+    NT_BODY_TLS_OFF     = 0x1C0,  /* x64 in-image TLS callback trampoline with .pdata/.xdata (44 bytes) */
+    NT_BODY_SVC_OFF     = 0x200,  /* in-image Win32StartAddress placeholder for Titania host-ELF service threads */
     NT_KUED_CALL_OFF    = 0x29,   /* x64 KiUserExceptionDispatcher E8 rel32 call offset */
     NT_KUED_LEN         = 0x30,   /* x64 KiUserExceptionDispatcher total bytes (fits in 0x40 slot) */
     NT_DATA_WOW64_OFF   = 0x10,   /* i386 ntdll!Wow64Transition pointer in .data page */
@@ -1000,6 +1003,11 @@ static uint8_t *nt_body, *nt_body_base, *nt_body_ptrs;   /* ntdll's in-image ent
 void *tt_ntdll_rtl_user_thread_start(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_UTS_OFF : nullptr; }
 void *tt_ntdll_tpp_worker_thread(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_TPW_OFF : nullptr; }
 void *tt_ntdll_tpp_waiter_thread(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_TPWAIT_OFF : nullptr; }
+void *tt_ntdll_svc_thread_start(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_SVC_OFF : nullptr; }
+#ifdef __x86_64__
+void *tt_ntdll_entry_thunk(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_ENTRY_OFF : nullptr; }
+static void *ntdll_tls_thunk(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_TLS_OFF : nullptr; }
+#endif
 /* Async-signal-safe string concatenation (no snprintf in SIGSEGV lazy-fault path). */
 static const char *join_str(char *buf, size_t bufsz, const char *a, const char *b)
 {
@@ -1011,39 +1019,102 @@ static const char *join_str(char *buf, size_t bufsz, const char *a, const char *
 }
 static const char *export_forwarder(const char *lname, const char *name, char *buf, size_t bufsz)
 {
+    /* Real Windows kernel32/kernelbase -> NTDLL threadpool forwarders (src/threadpool.cpp TP_ALIAS):
+     * emitted as PE export forwarder strings inside .rdata so GetProcAddress resolves to the exact
+     * same in-image ntdll thunk as GetProcAddress(ntdll, ...), matching Windows (kernelext test_tp_ntdll). */
+    static const struct { const char *sym, *fwd; } tp_fwds[] = {
+        { "CloseThreadpool",                       "NTDLL.TpReleasePool" },
+        { "SetThreadpoolThreadMaximum",            "NTDLL.TpSetPoolMaxThreads" },
+        { "SubmitThreadpoolWork",                  "NTDLL.TpPostWork" },
+        { "WaitForThreadpoolWorkCallbacks",        "NTDLL.TpWaitForWork" },
+        { "CloseThreadpoolWork",                   "NTDLL.TpReleaseWork" },
+        { "SetThreadpoolTimer",                    "NTDLL.TpSetTimer" },
+        { "SetThreadpoolTimerEx",                  "NTDLL.TpSetTimerEx" },
+        { "IsThreadpoolTimerSet",                  "NTDLL.TpIsTimerSet" },
+        { "WaitForThreadpoolTimerCallbacks",       "NTDLL.TpWaitForTimer" },
+        { "CloseThreadpoolTimer",                  "NTDLL.TpReleaseTimer" },
+        { "SetThreadpoolWait",                     "NTDLL.TpSetWait" },
+        { "SetThreadpoolWaitEx",                   "NTDLL.TpSetWaitEx" },
+        { "WaitForThreadpoolWaitCallbacks",        "NTDLL.TpWaitForWait" },
+        { "CloseThreadpoolWait",                   "NTDLL.TpReleaseWait" },
+        { "CloseThreadpoolCleanupGroup",           "NTDLL.TpReleaseCleanupGroup" },
+        { "CloseThreadpoolCleanupGroupMembers",    "NTDLL.TpReleaseCleanupGroupMembers" },
+        { "StartThreadpoolIo",                     "NTDLL.TpStartAsyncIoOperation" },
+        { "CancelThreadpoolIo",                    "NTDLL.TpCancelAsyncIoOperation" },
+        { "WaitForThreadpoolIoCallbacks",          "NTDLL.TpWaitForIoCompletion" },
+        { "CloseThreadpoolIo",                     "NTDLL.TpReleaseIoCompletion" },
+        { "SetEventWhenCallbackReturns",           "NTDLL.TpCallbackSetEventOnCompletion" },
+        { "ReleaseSemaphoreWhenCallbackReturns",   "NTDLL.TpCallbackReleaseSemaphoreOnCompletion" },
+        { "ReleaseMutexWhenCallbackReturns",       "NTDLL.TpCallbackReleaseMutexOnCompletion" },
+        { "LeaveCriticalSectionWhenCallbackReturns","NTDLL.TpCallbackLeaveCriticalSectionOnCompletion" },
+        { "FreeLibraryWhenCallbackReturns",        "NTDLL.TpCallbackUnloadDllOnCompletion" },
+        { "DisassociateCurrentThreadFromCallback", "NTDLL.TpDisassociateCallback" },
+    };
     if (!strcmp(lname, "kernel32")) {
-        /* Real Windows kernel32 -> NTDLL threadpool forwarders (src/threadpool.cpp TP_ALIAS): emitted as PE export
-         * forwarder strings inside kernel32's .rdata export directory so GetProcAddress(kernel32, ...) resolves to the
-         * exact same in-image ntdll thunk as GetProcAddress(ntdll, ...), matching Windows (kernelext test_tp_ntdll). */
-        static const struct { const char *sym, *fwd; } fwds[] = {
-            { "CloseThreadpool",                       "NTDLL.TpReleasePool" },
-            { "SetThreadpoolThreadMaximum",            "NTDLL.TpSetPoolMaxThreads" },
-            { "SubmitThreadpoolWork",                  "NTDLL.TpPostWork" },
-            { "WaitForThreadpoolWorkCallbacks",        "NTDLL.TpWaitForWork" },
-            { "CloseThreadpoolWork",                   "NTDLL.TpReleaseWork" },
-            { "SetThreadpoolTimer",                    "NTDLL.TpSetTimer" },
-            { "SetThreadpoolTimerEx",                  "NTDLL.TpSetTimerEx" },
-            { "IsThreadpoolTimerSet",                  "NTDLL.TpIsTimerSet" },
-            { "WaitForThreadpoolTimerCallbacks",       "NTDLL.TpWaitForTimer" },
-            { "CloseThreadpoolTimer",                  "NTDLL.TpReleaseTimer" },
-            { "SetThreadpoolWait",                     "NTDLL.TpSetWait" },
-            { "SetThreadpoolWaitEx",                   "NTDLL.TpSetWaitEx" },
-            { "WaitForThreadpoolWaitCallbacks",        "NTDLL.TpWaitForWait" },
-            { "CloseThreadpoolWait",                   "NTDLL.TpReleaseWait" },
-            { "CloseThreadpoolCleanupGroup",           "NTDLL.TpReleaseCleanupGroup" },
-            { "CloseThreadpoolCleanupGroupMembers",    "NTDLL.TpReleaseCleanupGroupMembers" },
-            { "StartThreadpoolIo",                     "NTDLL.TpStartAsyncIoOperation" },
-            { "CancelThreadpoolIo",                    "NTDLL.TpCancelAsyncIoOperation" },
-            { "WaitForThreadpoolIoCallbacks",          "NTDLL.TpWaitForIoCompletion" },
-            { "CloseThreadpoolIo",                     "NTDLL.TpReleaseIoCompletion" },
-            { "SetEventWhenCallbackReturns",           "NTDLL.TpCallbackSetEventOnCompletion" },
-            { "ReleaseSemaphoreWhenCallbackReturns",   "NTDLL.TpCallbackReleaseSemaphoreOnCompletion" },
-            { "ReleaseMutexWhenCallbackReturns",       "NTDLL.TpCallbackReleaseMutexOnCompletion" },
-            { "LeaveCriticalSectionWhenCallbackReturns","NTDLL.TpCallbackLeaveCriticalSectionOnCompletion" },
-            { "FreeLibraryWhenCallbackReturns",        "NTDLL.TpCallbackUnloadDllOnCompletion" },
-            { "DisassociateCurrentThreadFromCallback", "NTDLL.TpDisassociateCallback" },
+        for (const auto &e : tp_fwds) if (!strcmp(name, e.sym)) return e.fwd;
+        /* Verified identical-fn kernel32 -> NTDLL forwarders so inline hooks on ntdll also intercept
+         * calls through kernel32 (matching real Windows kernel32 EAT). Async-signal-safe (no locks/malloc). */
+        static const struct { const char *sym, *fwd; } k32_fwds[] = {
+            { "AcquireSRWLockExclusive",               "NTDLL.RtlAcquireSRWLockExclusive" },
+            { "AcquireSRWLockShared",                  "NTDLL.RtlAcquireSRWLockShared" },
+            { "InitializeSRWLock",                     "NTDLL.RtlInitializeSRWLock" },
+            { "ReleaseSRWLockExclusive",               "NTDLL.RtlReleaseSRWLockExclusive" },
+            { "ReleaseSRWLockShared",                  "NTDLL.RtlReleaseSRWLockShared" },
+            { "TryAcquireSRWLockExclusive",            "NTDLL.RtlTryAcquireSRWLockExclusive" },
+            { "TryAcquireSRWLockShared",               "NTDLL.RtlTryAcquireSRWLockShared" },
+            { "InitializeConditionVariable",           "NTDLL.RtlInitializeConditionVariable" },
+            { "WakeAllConditionVariable",              "NTDLL.RtlWakeAllConditionVariable" },
+            { "WakeConditionVariable",                 "NTDLL.RtlWakeConditionVariable" },
+            { "InitializeCriticalSection",             "NTDLL.RtlInitializeCriticalSection" },
+            { "DeleteCriticalSection",                 "NTDLL.RtlDeleteCriticalSection" },
+            { "EnterCriticalSection",                  "NTDLL.RtlEnterCriticalSection" },
+            { "LeaveCriticalSection",                  "NTDLL.RtlLeaveCriticalSection" },
+            { "TryEnterCriticalSection",               "NTDLL.RtlTryEnterCriticalSection" },
+            { "SetCriticalSectionSpinCount",           "NTDLL.RtlSetCriticalSectionSpinCount" },
+            { "InitOnceInitialize",                    "NTDLL.RtlRunOnceInitialize" },
+            { "AddVectoredExceptionHandler",           "NTDLL.RtlAddVectoredExceptionHandler" },
+            { "RemoveVectoredExceptionHandler",        "NTDLL.RtlRemoveVectoredExceptionHandler" },
+            { "AddVectoredContinueHandler",            "NTDLL.RtlAddVectoredContinueHandler" },
+            { "RemoveVectoredContinueHandler",         "NTDLL.RtlRemoveVectoredContinueHandler" },
+            { "EncodeSystemPointer",                   "NTDLL.RtlEncodeSystemPointer" },
+            { "DecodeSystemPointer",                   "NTDLL.RtlDecodeSystemPointer" },
+            { "EncodePointer",                         "NTDLL.RtlEncodePointer" },
+            { "DecodePointer",                         "NTDLL.RtlDecodePointer" },
+            { "InitializeSListHead",                   "NTDLL.RtlInitializeSListHead" },
+            { "InterlockedFlushSList",                 "NTDLL.RtlInterlockedFlushSList" },
+            { "InterlockedPopEntrySList",              "NTDLL.RtlInterlockedPopEntrySList" },
+            { "InterlockedPushEntrySList",             "NTDLL.RtlInterlockedPushEntrySList" },
+            { "InterlockedPushListSList",              "NTDLL.RtlInterlockedPushListSList" },
+            { "InterlockedPushListSListEx",            "NTDLL.RtlInterlockedPushListSListEx" },
+            { "QueryDepthSList",                       "NTDLL.RtlQueryDepthSList" },
+#ifndef __x86_64__
+            { "InterlockedCompareExchange64",          "NTDLL.RtlInterlockedCompareExchange64" },
+#endif
+            { "GetCurrentProcessorNumberEx",           "NTDLL.RtlGetCurrentProcessorNumberEx" },
+            { "ResolveDelayLoadedAPI",                 "NTDLL.LdrResolveDelayLoadedAPI" },
+            { "RestoreLastError",                      "NTDLL.RtlRestoreLastWin32Error" },
+            { "SetLastError",                          "NTDLL.RtlSetLastWin32Error" },
+            { "VerSetConditionMask",                   "NTDLL.VerSetConditionMask" },
+            { "HeapAlloc",                             "NTDLL.RtlAllocateHeap" },
+            { "HeapReAlloc",                           "NTDLL.RtlReAllocateHeap" },
+            { "HeapSize",                              "NTDLL.RtlSizeHeap" },
+            { "ExitThread",                            "NTDLL.RtlExitUserThread" },
+            { "GetCurrentProcessorNumber",             "NTDLL.NtGetCurrentProcessorNumber" },
+            { "FlushProcessWriteBuffers",              "NTDLL.NtFlushProcessWriteBuffers" },
+#ifdef __x86_64__
+            { "__C_specific_handler",                  "NTDLL.__C_specific_handler" },
+            { "__chkstk",                              "NTDLL.__chkstk" },
+            { "_local_unwind",                         "NTDLL._local_unwind" },
+#endif
         };
-        for (const auto &e : fwds) if (!strcmp(name, e.sym)) return e.fwd;
+        for (const auto &e : k32_fwds) if (!strcmp(name, e.sym)) return e.fwd;
+        if (k32_ntdll_name(name)) return join_str(buf, bufsz, "NTDLL.", name);
+    } else if (!strcmp(lname, "kernelbase")) {
+        for (const auto &e : tp_fwds) if (!strcmp(name, e.sym)) return e.fwd;
+        if (!strcmp(name, "CopyMemoryNonTemporal")) return "NTDLL.RtlCopyMemoryNonTemporal";
+        if (!strcmp(name, "WakeByAddressSingle")) return "NTDLL.RtlWakeAddressSingle";
+        if (!strcmp(name, "WakeByAddressAll")) return "NTDLL.RtlWakeAddressAll";
+        if (k32_ntdll_name(name)) return join_str(buf, bufsz, "NTDLL.", name);
     } else if (!strcmp(lname, "user32")) {
         /* Real Windows user32 -> NTDLL default window/dialog proc forwarders: keeps
          * GetProcAddress(user32, "DefWindowProc*") == GetProcAddress(ntdll, "NtdllDefWindowProc_*"). */
@@ -1421,10 +1492,10 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         const bool want_pdata = (pdata || pdata_used || disk_sum) && L.pdata_span != 0;
         uint32_t poff = 0;
         bool pdata_ok = true;
-        auto pdata_add = [&](uint32_t beg, uint32_t end) {
+        auto pdata_add = [&](uint32_t beg, uint32_t end, uint32_t uw_rva = 0) {
             if (!want_pdata || !pdata_ok) return;
             if (poff + sizeof(RUNTIME_FUNCTION) > L.pdata_span) { pdata_ok = false; return; }
-            RUNTIME_FUNCTION rf = { beg, end, L.unwind_rva };
+            RUNTIME_FUNCTION rf = { beg, end, uw_rva ? uw_rva : L.unwind_rva };
             if (pdata) memcpy(pdata + poff, &rf, sizeof rf);
             if (disk_sum) pe_sum_at(sum, L.pdata_rva + poff, &rf, sizeof rf);
             poff += (uint32_t)sizeof(RUNTIME_FUNCTION);
@@ -1666,11 +1737,16 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         if (dir) memcpy(dir + (funcs - at), funcs_arr, 4u * num_funcs);
         if (disk_sum) pe_sum_at(sum, funcs, funcs_arr, 4u * num_funcs);
 #ifdef __x86_64__
-        /* Leaf UNWIND_INFO in .rdata (Version=1, Flags=0, SizeOfProlog=0, CountOfCodes=0, FrameRegister=0). */
-        static const uint8_t leaf_unwind[4] = { 0x01, 0x00, 0x00, 0x00 };
+        /* Leaf UNWIND_INFO at L.unwind_rva (4 bytes) + frame UNWIND_INFO at L.unwind_rva + 4 (8 bytes:
+         * SizeOfProlog=19, CountOfCodes=2: UWOP_ALLOC_SMALL 0x20 @19, UWOP_PUSH_NONVOL RBX @1) for
+         * NT_BODY_ENTRY_OFF / NT_BODY_TLS_OFF so RtlVirtualUnwind terminates cleanly at RIP=0. */
+        static const uint8_t unwind_tbl[12] = {
+            0x01, 0x00, 0x00, 0x00,
+            0x01, 0x13, 0x02, 0x00, 0x13, 0x32, 0x01, 0x30,
+        };
         if (L.unwind_rva) {
-            if (dir) memcpy(dir + (L.unwind_rva - at), leaf_unwind, sizeof leaf_unwind);
-            if (disk_sum) pe_sum_at(sum, L.unwind_rva, leaf_unwind, sizeof leaf_unwind);
+            if (dir) memcpy(dir + (L.unwind_rva - at), unwind_tbl, sizeof unwind_tbl);
+            if (disk_sum) pe_sum_at(sum, L.unwind_rva, unwind_tbl, sizeof unwind_tbl);
         }
         /* Remaining .text code regions in strictly ascending RVA order: raise, nt_body, kernel32 body. */
         if (L.raise) pdata_add(L.raise_rva, L.raise_rva + 1u);
@@ -1685,6 +1761,9 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             pdata_add(L.nt_body_rva + NT_BODY_USERBP_OFF,  L.nt_body_rva + NT_BODY_USERBP_OFF + 2u);
             pdata_add(L.nt_body_rva + NT_BODY_DBGBP_OFF,   L.nt_body_rva + NT_BODY_DBGBP_OFF + 2u);
             pdata_add(L.nt_body_rva + NT_BODY_RTLDISP_OFF, L.nt_body_rva + NT_BODY_RTLDISP_OFF + NT_BODY_JMP + 6u);
+            pdata_add(L.nt_body_rva + NT_BODY_ENTRY_OFF,   L.nt_body_rva + NT_BODY_ENTRY_OFF + 38u, L.unwind_rva + 4u);
+            pdata_add(L.nt_body_rva + NT_BODY_TLS_OFF,     L.nt_body_rva + NT_BODY_TLS_OFF + 44u,   L.unwind_rva + 4u);
+            pdata_add(L.nt_body_rva + NT_BODY_SVC_OFF,     L.nt_body_rva + NT_BODY_SVC_OFF + 1u);
         }
         if (L.body) pdata_add(L.body_rva, L.body_rva + NT_BODY_JMP + 6u);
         if (!pdata_ok) ok = false;
@@ -2025,13 +2104,13 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
         static const uint8_t mid[] = {
             0x48, 0x85, 0xC0,                               /* +08: test rax, rax */
             0x74, 0x0F,                                     /* +0B: jz +15 -> +1C */
-            0x48, 0x89, 0xE1,                               /* +0D: mov rcx, rsp */
+            0x48, 0x8B, 0xCC,                               /* +0D: mov rcx, rsp (Windows encoding) */
             0x48, 0x81, 0xC1, 0xF0, 0x04, 0x00, 0x00,       /* +10: add rcx, 0x4f0 (ExceptionRecord) */
-            0x48, 0x89, 0xE2,                               /* +17: mov rdx, rsp (Context) */
+            0x48, 0x8B, 0xD4,                               /* +17: mov rdx, rsp (Context, Windows encoding) */
             0xFF, 0xD0,                                     /* +1A: call rax */
-            0x48, 0x89, 0xE1,                               /* +1C: mov rcx, rsp */
+            0x48, 0x8B, 0xCC,                               /* +1C: mov rcx, rsp (Windows encoding) */
             0x48, 0x81, 0xC1, 0xF0, 0x04, 0x00, 0x00,       /* +1F: add rcx, 0x4f0 (ExceptionRecord) */
-            0x48, 0x89, 0xE2,                               /* +26: mov rdx, rsp (Context) */
+            0x48, 0x8B, 0xD4,                               /* +26: mov rdx, rsp (Context, Windows encoding) */
         };
         static_assert(8 + sizeof mid == NT_KUED_CALL_OFF, "KiUserExceptionDispatcher call offset");
         static_assert(NT_KUED_CALL_OFF + 7 == NT_KUED_LEN, "KiUserExceptionDispatcher length");
@@ -2047,6 +2126,42 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
     at[NT_BODY_USERBP_OFF] = 0xCC; at[NT_BODY_USERBP_OFF + 1] = 0xC3;   /* int3; ret */
     at[NT_BODY_DBGBP_OFF]  = 0xCC; at[NT_BODY_DBGBP_OFF + 1]  = 0xC3;   /* int3; ret */
     emit(NT_BODY_RTLDISP_OFF, 0x18);
+    /* In-image x64 frame wrappers with .pdata/.xdata (PrologSize=19: push rbx; mov rbx,[rsp+8];
+     * mov qword [rsp+8],0; sub rsp,0x20) so EXE entry, worker threads, and TLS callbacks unwind
+     * through ntdll.dll and terminate cleanly at RIP=0 without exposing host-ELF frames. */
+    static const uint8_t entry_wrap[38] = {
+        0x53,                                               /*  0: push rbx */
+        0x48, 0x8B, 0x5C, 0x24, 0x08,                       /*  1: mov rbx, [rsp+8] */
+        0x48, 0xC7, 0x44, 0x24, 0x08, 0x00, 0x00, 0x00, 0x00,/* 6: mov qword [rsp+8], 0 */
+        0x48, 0x83, 0xEC, 0x20,                             /* 15: sub rsp, 0x20 */
+        0x48, 0x89, 0xC8,                                   /* 19: mov rax, rcx (fn) */
+        0x48, 0x89, 0xD1,                                   /* 22: mov rcx, rdx (arg) */
+        0xFF, 0xD0,                                         /* 25: call rax */
+        0x48, 0x83, 0xC4, 0x20,                             /* 27: add rsp, 0x20 */
+        0x48, 0x89, 0x5C, 0x24, 0x08,                       /* 31: mov [rsp+8], rbx */
+        0x5B,                                               /* 36: pop rbx */
+        0xC3,                                               /* 37: ret */
+    };
+    static const uint8_t tls_wrap[44] = {
+        0x53,                                               /*  0: push rbx */
+        0x48, 0x8B, 0x5C, 0x24, 0x08,                       /*  1: mov rbx, [rsp+8] */
+        0x48, 0xC7, 0x44, 0x24, 0x08, 0x00, 0x00, 0x00, 0x00,/* 6: mov qword [rsp+8], 0 */
+        0x48, 0x83, 0xEC, 0x20,                             /* 15: sub rsp, 0x20 */
+        0x48, 0x89, 0xC8,                                   /* 19: mov rax, rcx (fn) */
+        0x48, 0x89, 0xD1,                                   /* 22: mov rcx, rdx (base) */
+        0x4C, 0x89, 0xC2,                                   /* 25: mov rdx, r8  (reason) */
+        0x4D, 0x89, 0xC8,                                   /* 28: mov r8, r9   (reserved) */
+        0xFF, 0xD0,                                         /* 31: call rax */
+        0x48, 0x83, 0xC4, 0x20,                             /* 33: add rsp, 0x20 */
+        0x48, 0x89, 0x5C, 0x24, 0x08,                       /* 37: mov [rsp+8], rbx */
+        0x5B,                                               /* 42: pop rbx */
+        0xC3,                                               /* 43: ret */
+    };
+    static_assert(NT_BODY_ENTRY_OFF + sizeof entry_wrap <= NT_BODY_TLS_OFF, "entry_wrap fits slot");
+    static_assert(NT_BODY_TLS_OFF + sizeof tls_wrap <= NT_BODY_SVC_OFF, "tls_wrap fits slot");
+    memcpy(at + NT_BODY_ENTRY_OFF, entry_wrap, sizeof entry_wrap);
+    memcpy(at + NT_BODY_TLS_OFF, tls_wrap, sizeof tls_wrap);
+    at[NT_BODY_SVC_OFF] = 0xC3;   /* ret: in-image Win32StartAddress for internal service threads */
 }
 #else
 static_assert(NT_BODY_JMP + 6 <= NT_BODY_TPW_OFF - NT_BODY_UTS_OFF, "nt_body thunk fits its slot");
@@ -2068,6 +2183,7 @@ static void nt_body_code32(uint8_t *at, uint32_t image_base, uint32_t ptr_rva)
     at[NT_BODY_USERBP_OFF] = 0xCC; at[NT_BODY_USERBP_OFF + 1] = 0xC3;   /* int3; ret */
     at[NT_BODY_DBGBP_OFF]  = 0xCC; at[NT_BODY_DBGBP_OFF + 1]  = 0xC3;   /* int3; ret */
     at[NT_BODY_KFSCRET_OFF] = 0xC3;                                      /* KiFastSystemCallRet: ret */
+    at[NT_BODY_SVC_OFF] = 0xC2; at[NT_BODY_SVC_OFF + 1] = 0x04; at[NT_BODY_SVC_OFF + 2] = 0x00; /* ret 4 */
 }
 #endif
 /* Lock-free (when relay is off) unwrap of any in-image builtin .text thunk (both x64 and i386:
@@ -4995,7 +5111,12 @@ static void dllmain_run(void *p)
     const uintptr_t a[3] = { (uintptr_t)c->m->base, c->reason, (uintptr_t)c->reserved };
     c->ret = (BOOL)tt_call_entry_n((const void *)c->ep, TT_ENTRY_DLLMAIN, 3, a);
 #else
-    c->ret = ((dllmain_t)c->ep)(c->m->base, c->reason, c->reserved);
+    if (void *w = ntdll_tls_thunk()) {
+        typedef BOOL (WINAPI *dllmain_wrap_t)(dllmain_t, void *, DWORD, void *);
+        c->ret = ((dllmain_wrap_t)w)((dllmain_t)c->ep, c->m->base, c->reason, c->reserved);
+    } else {
+        c->ret = ((dllmain_t)c->ep)(c->m->base, c->reason, c->reserved);
+    }
 #endif
 }
 static const char *reason_name(DWORD reason)
@@ -5051,7 +5172,12 @@ static void tls_callbacks_run(void *p)
         const uintptr_t a[3] = { (uintptr_t)m->base, reason, 0 };
         tt_call_entry_n((const void *)fn, m == tt_main_module ? TT_ENTRY_EXE_TLS : TT_ENTRY_DLLMAIN, 3, a);
 #else
-        fn(m->base, reason, NULL);
+        if (void *w = ntdll_tls_thunk()) {
+            typedef void (WINAPI *tls_wrap_t)(tls_cb_t, void *, DWORD, void *);
+            ((tls_wrap_t)w)(fn, m->base, reason, NULL);
+        } else {
+            fn(m->base, reason, NULL);
+        }
 #endif
     }
 }
@@ -5150,6 +5276,18 @@ void tt_loader_reset_abandoned_lock(void)
     loader_lock_mirror.LockCount = -1;
     loader_lock_mirror.RecursionCount = 0;
     loader_lock_mirror.OwningThread = NULL;
+}
+/* Release tt_loader_lock (and reset PEB.LoaderLock mirror) if the exiting thread still owns it
+ * (e.g. ExitThread siglongjmp'd out of DllMain/TLS callback inside tt_thread_attach_all). */
+void tt_loader_unlock_for_thread_exit(void)
+{
+    pid_t me = (pid_t)syscall(SYS_gettid);
+    if ((pid_t)__atomic_load_n(&tt_loader_lock.__data.__owner, __ATOMIC_ACQUIRE) != me) return;
+    loader_lock_mirror.RecursionCount = 0;
+    loader_lock_mirror.OwningThread = NULL;
+    loader_lock_mirror.LockCount = -1;
+    while ((pid_t)__atomic_load_n(&tt_loader_lock.__data.__owner, __ATOMIC_ACQUIRE) == me)
+        tt_mutex_unlock_plain(&tt_loader_lock);
 }
 /* LdrLockLoaderLock / LdrUnlockLoaderLock: the cookie is the owner's thread id (as Wine); flags 1
  * (RAISE_ON_ERRORS) is accepted, 2 (TRY_ONLY) reports 1 entered / 2 busy */

@@ -42,6 +42,7 @@ extern WINAPI void tt_RtlUnwindEx(PVOID, PVOID, EXCEPTION_RECORD *, PVOID, CONTE
 extern WINAPI void tt_RtlUnwind(PVOID, PVOID, EXCEPTION_RECORD *, PVOID);
 extern void tt_KiUserExceptionDispatcher(void);
 void *tt_instr_kued = (void *)tt_KiUserExceptionDispatcher;   /* loader.cpp: ntdll's in-image KiUserExceptionDispatcher thunk */
+extern "C" void *tt_instr_callback;   /* instrcb.cpp: the instrumentation callback, NULL: none */
 extern CDECL int tt__setjmp(void *, void *);
 extern CDECL void __attribute__((noreturn)) tt_longjmp_raw(void *, int);
 extern void tt___chkstk(void);
@@ -1286,6 +1287,42 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
                loc.found ? (unsigned long)((uint8_t *)rec->ExceptionAddress - loc.base) : 0ul, by,
                rec->ExceptionInformation[0] == 8 ? "execute" : rec->ExceptionInformation[0] ? "write" : "read",
                (unsigned long long)rec->ExceptionInformation[1]);
+        if (rec->ExceptionInformation[0] == 8) {
+            void *icb = __atomic_load_n(&tt_instr_callback, __ATOMIC_ACQUIRE);
+            uint8_t *teb = tt_thread_has_teb() ? tt_teb() : nullptr;
+            uint32_t ic_dis = 0;
+            uint64_t ic_prev_pc = 0;
+            if (teb) {
+                memcpy(&ic_dis, teb + 0x2ec, sizeof ic_dis);
+                memcpy(&ic_prev_pc, teb + 0x2d8, sizeof ic_prev_pc);
+            }
+            size_t veh_n = 0;
+            veh_fn veh_first = nullptr;
+            pthread_mutex_lock(&veh_lock);
+            for (veh *v = veh_list; v; v = v->next) { if (!veh_first) veh_first = v->fn; veh_n++; }
+            pthread_mutex_unlock(&veh_lock);
+            uintptr_t kued = (uintptr_t)__atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
+            uint8_t kb[16] = {}, rb[16] = {};
+            void *wow_exc = nullptr;
+            bool k_ok = kued && tt_seh_safe_read(kued, kb, sizeof kb);
+            if (k_ok && kb[0] == 0xFC && kb[1] == 0x48 && kb[2] == 0x8B && kb[3] == 0x05) {
+                int32_t disp = 0;
+                memcpy(&disp, kb + 4, 4);
+                tt_seh_safe_read(kued + 8 + (intptr_t)disp, &wow_exc, sizeof wow_exc);
+            }
+            bool r_ok = kued && tt_seh_safe_read(kued + 0xE0, rb, sizeof rb);
+            tt_log("  exec-av diag: icb=%p teb.ic_dis=%u teb.ic_prev_pc=%#llx veh=%zu(first=%p) kued=%#lx wow_exc=%p\n",
+                   icb, (unsigned)ic_dis, (unsigned long long)ic_prev_pc, veh_n, (void *)veh_first,
+                   (unsigned long)kued, wow_exc);
+            if (k_ok)
+                tt_log("  kued[0..15]: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                       kb[0], kb[1], kb[2], kb[3], kb[4], kb[5], kb[6], kb[7],
+                       kb[8], kb[9], kb[10], kb[11], kb[12], kb[13], kb[14], kb[15]);
+            if (r_ok)
+                tt_log("  rtldisp[0..15]: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                       rb[0], rb[1], rb[2], rb[3], rb[4], rb[5], rb[6], rb[7],
+                       rb[8], rb[9], rb[10], rb[11], rb[12], rb[13], rb[14], rb[15]);
+        }
         if (tt_debug) {
             struct { void *base, *abase; DWORD aprot; TT_PAD64(p0) SIZE_T size; DWORD state, prot, type; TT_PAD64(p1) } mbi = {};
             DWORD err = 0;
@@ -1923,7 +1960,6 @@ static CDECL EXCEPTION_DISPOSITION tt___C_specific_handler(EXCEPTION_RECORD *rec
 static CDECL EXCEPTION_DISPOSITION crt___C_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc) { return c_specific_handler(rec, frame, ctx, dc, true); }
 
 /* ------------------------------------------------------------------ hardware faults */
-extern "C" void *tt_instr_callback;   /* instrcb.cpp: the instrumentation callback, NULL: none */
 
 /* Windows' layout at KiUserExceptionDispatcher (code that reads it from an instrumentation callback, instrcb.cpp): the
  * CONTEXT at rsp, a CONTEXT_EX after it, the EXCEPTION_RECORD at rsp + 0x4f0 */
@@ -2627,10 +2663,9 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
      * ever until the stack was used up, here the program gets the exception. The trap flag goes off as Windows'
      * KiDispatchException clears it (the CONTEXT keeps the program's flags without it): with it the dispatcher, or the
      * callback, would single-step itself (bug: with a callback a "pushfq; or TF; popfq" recursed in the callback until
-     * the stack was gone). r11 = the flags, as on the system call paths. (AC: the CONTEXT keeps it, the dispatcher
-     * is the runtime's code and reads unaligned.) */
+     * the stack was gone). Windows x64 KiExceptionExit uses iretq so R11 is preserved (not overwritten with RFLAGS).
+     * (AC: the CONTEXT keeps it, the dispatcher is the runtime's code and reads unaligned.) */
     uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x40100;
-    uc->uc_mcontext.gregs[REG_R11] = uc->uc_mcontext.gregs[REG_EFL];
     uc->uc_mcontext.gregs[REG_RSP] = (greg_t)&ff->ctx;
     uc->uc_mcontext.gregs[REG_RIP] = (greg_t)kued;
     if (cb && rec->ExceptionAddress != cb) {

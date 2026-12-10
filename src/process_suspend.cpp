@@ -2035,6 +2035,7 @@ static void __attribute__((noreturn)) main_thread_exit(tt_thread *t, DWORD code)
     tt_spawn_main_ended(code);   /* the parent's handle of it */
     for (;;) pause();   /* main() joins this pthread: it never returns */
 }
+extern void tt_loader_unlock_for_thread_exit(void);
 extern "C" void tt_wait_cancel(tt_thread *t);   /* src/sync.cpp */
 extern "C" struct tt_fiber_park *tt_fiber_thread_exiting_off_stack(tt_thread *t, uintptr_t cur_sp);
 extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t, DWORD code, struct tt_fiber_park *park);
@@ -2043,6 +2044,7 @@ WINAPI void __attribute__((noreturn)) tt_process::tt_ExitThread(DWORD code)
     tt_thread *t = tt_current();
     t->exit_code = code;
     tt_nosuspend = tt_ns_blocked = 0;   /* called from the program: also from a callback made inside a no-suspend region, which ends here */
+    tt_loader_unlock_for_thread_exit(); /* release tt_loader_lock if ExitThread was called inside DllMain/TLS callback before siglongjmp */
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* from an APC or hook inside a Winsock call: no destructor runs */
     if (t->sio & 3) tt_sio_drop(t);   /* the same for a synchronous I/O wait's mark (tt::SyncIo) */
     if (__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED)) tt_wait_cancel(t);   /* from WndProc inside MsgWaitForMultipleObjects: unlink stack wait blocks before siglongjmp */

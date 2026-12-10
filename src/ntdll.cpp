@@ -1823,6 +1823,16 @@ ULONG tt_mitigation_flags(int policy)
 }
 /* DEP (0) and the options mask (5) are not policies with flags of their own (ProcessExecuteFlags; kernel32) */
 static bool mitigation_policy_ok(int p) { return p >= 1 && p <= 18 && p != 5; }
+static int64_t proc_start_ft;
+static uint64_t proc_start_boot_100ns, proc_start_mono_100ns;
+static __attribute__((constructor)) void ntdll_record_proc_start(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    proc_start_ft = to_ft(now);
+    proc_start_boot_100ns = tt_boottime_100ns();
+    proc_start_mono_100ns = tt_monotonic_100ns();
+}
 static bool self_process(HANDLE h)
 {
     if (h == (HANDLE)(LONG_PTR)-1) return true;
@@ -2052,6 +2062,67 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         ULONG f = self_process(h) ? tt_mitigation_flags(pol) : 0;
         memcpy(b + 4, &f, 4);
         if (ret) { ULONG sz = 8; memcpy(ret, &sz, sizeof sz); }
+        return ST_SUCCESS;
+    }
+    case 64: {   /* ProcessTelemetryIdInformation: 96-byte PROCESS_TELEMETRY_ID_INFORMATION header */
+        struct PTI {
+            ULONG HeaderSize, ProcessId;
+            uint64_t ProcessStartKey, CreateTime, CreateInterruptTime, CreateUnbiasedInterruptTime;
+            uint64_t ProcessSequenceNumber, SessionCreateTime;
+            ULONG SessionId, BootId, ImageChecksum, ImageTimeDateStamp;
+            ULONG UserSidOffset, ImagePathOffset, PackageNameOffset, RelativeAppNameOffset, CommandLineOffset, Pad;
+        };
+        static_assert(sizeof(PTI) == 96, "PROCESS_TELEMETRY_ID_INFORMATION");
+        if (!need(sizeof(PTI))) return ST_INFO_LENGTH_MISMATCH;
+        DWORD pid = (DWORD)getpid(), ppid = 0, status = 0x103;
+        if (h != (HANDLE)(LONG_PTR)-1) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
+        PTI o = {};
+        o.HeaderSize = sizeof(PTI);
+        o.ProcessId = pid;
+        o.ProcessStartKey = (1ULL << 48) | (uint64_t)pid;
+        o.CreateTime = (uint64_t)proc_start_ft;
+        o.CreateInterruptTime = proc_start_boot_100ns + tt_tick_offset_100ns;
+        o.CreateUnbiasedInterruptTime = proc_start_mono_100ns + tt_tick_offset_100ns;
+        o.ProcessSequenceNumber = (uint64_t)pid;
+        o.SessionCreateTime = (uint64_t)proc_start_ft > proc_start_boot_100ns ? (uint64_t)proc_start_ft - proc_start_boot_100ns : (uint64_t)proc_start_ft;
+        o.SessionId = tt_process_session(pid);
+        o.BootId = 1;
+        if (self_process(h) && tt_main_module && tt_main_module->base) {
+            const uint8_t *mb = tt_main_module->base;
+            uint32_t lfa = 0, sig = 0, ts = 0, csum = 0;
+            if (tt_peek_u32(mb + 0x3C, &lfa) && lfa >= 0x40 && (size_t)lfa + 0x5C <= tt_main_module->size &&
+                tt_peek_u32(mb + lfa, &sig) && sig == 0x00004550u) {
+                if (tt_peek_u32(mb + lfa + 8, &ts)) o.ImageTimeDateStamp = ts;
+                if (tt_peek_u32(mb + lfa + 0x58, &csum)) o.ImageChecksum = csum;
+            }
+        }
+        memcpy(b, &o, sizeof o);
+        return ST_SUCCESS;
+    }
+    case 88: {   /* ProcessUptimeInformation: 56-byte PROCESS_UPTIME_INFORMATION */
+        struct PUI {
+            uint64_t QueryInterruptTime, QueryUnbiasedTime, EndInterruptTime;
+            uint64_t TimeSinceCreation, Uptime, SuspendedTime;
+            ULONG Flags, Pad;
+        };
+        static_assert(sizeof(PUI) == 56, "PROCESS_UPTIME_INFORMATION");
+        if (!exact(sizeof(PUI))) return ST_INFO_LENGTH_MISMATCH;
+        DWORD pid = (DWORD)getpid(), ppid = 0, status = 0x103;
+        if (h != (HANDLE)(LONG_PTR)-1) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
+        uint64_t now_intr = tt_tick_100ns(), now_unb = tt_unbiased_100ns();
+        uint64_t start_intr = proc_start_boot_100ns + tt_tick_offset_100ns;
+        uint64_t start_unb = proc_start_mono_100ns + tt_tick_offset_100ns;
+        PUI o = {};
+        o.QueryInterruptTime = now_intr;
+        o.QueryUnbiasedTime = now_unb;
+        o.TimeSinceCreation = now_intr >= start_intr ? now_intr - start_intr : 0;
+        o.Uptime = now_unb >= start_unb ? now_unb - start_unb : 0;
+        o.SuspendedTime = o.TimeSinceCreation >= o.Uptime ? o.TimeSinceCreation - o.Uptime : 0;
+        if (status != 0x103 /* STATUS_PENDING */) {
+            o.EndInterruptTime = now_intr;
+            o.Flags = 1u << 9;   /* Terminated */
+        }
+        memcpy(b, &o, sizeof o);
         return ST_SUCCESS;
     }
     default: if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); } return ST_INVALID_INFO_CLASS;

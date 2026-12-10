@@ -8,6 +8,7 @@
 #include "process_internal.h"
 #include "proclist.h"
 #include "module_lookup.h"
+#include <link.h>
 uint8_t *tt_peb;
 int tt_debug;
 bool tt_list_imports;
@@ -862,6 +863,27 @@ __asm__(".pushsection .text\n.globl tt_thread_start_ret\ntt_thread_start_ret:\n 
 __asm__(".pushsection .text\n.globl tt_thread_start_ret\ntt_thread_start_ret:\n    andl $-16, %esp\n    subl $12, %esp\n    pushl %eax\n    call tt_thread_exit_thunk\n    ud2\n.popsection\n");
 #endif
 extern void *tt_ntdll_rtl_user_thread_start(void);
+extern void *tt_ntdll_svc_thread_start(void);
+#ifdef __x86_64__
+extern void *tt_ntdll_entry_thunk(void);
+#endif
+extern void tt_loader_unlock_for_thread_exit(void);
+static uintptr_t host_elf_lo, host_elf_len;
+static pthread_once_t host_elf_once = PTHREAD_ONCE_INIT;
+static void host_elf_init(void)
+{
+    struct dl_find_object o;
+    if (_dl_find_object((void *)&host_elf_init, &o) == 0 && o.dlfo_map_end > o.dlfo_map_start) {
+        host_elf_lo = (uintptr_t)o.dlfo_map_start;
+        host_elf_len = (uintptr_t)o.dlfo_map_end - host_elf_lo;
+    }
+}
+static bool is_host_titania_code(const void *p)
+{
+    pthread_once(&host_elf_once, host_elf_init);
+    uintptr_t a = (uintptr_t)p;
+    return host_elf_len && a >= host_elf_lo && (a - host_elf_lo) < host_elf_len;
+}
 static void *rtl_user_thread_start_addr(void)
 {
     void *p = tt_ntdll_rtl_user_thread_start();
@@ -886,7 +908,7 @@ static void initial_context_at(CONTEXT *c, uintptr_t sp, const void *start, cons
     c->FloatSave.ControlWord = 0xFFFF027F; c->FloatSave.StatusWord = 0xFFFF0000; c->FloatSave.TagWord = 0xFFFFFFFF;
 #endif
 }
-void tt_process::initial_context(const tt_thread *t, CONTEXT *c) { initial_context_at(c, t->init_sp, (const void *)t->start, t->arg); }
+void tt_process::initial_context(const tt_thread *t, CONTEXT *c) { initial_context_at(c, t->init_sp, t->win32_start ? t->win32_start : (const void *)t->start, t->arg); }
 void tt_thread_initial_context(tt_thread *t, CONTEXT *c) { initial_context(t, c); }
 /* the thread goes on at the context's instruction pointer with its registers (the general ones; the rest is as
  * new threads have it) */
@@ -932,7 +954,7 @@ static void thread_init_calls(void *p)
     tt_thread *t = (tt_thread *)p;
     extern void tt_instr_thread_start(ULONG_PTR regs[4]);
     CONTEXT *ic = t->init_ctx;
-    const ULONG_PTR in[4] = { ic ? ic->Rcx : (ULONG_PTR)t->start, ic ? ic->Rdx : (ULONG_PTR)t->arg,
+    const ULONG_PTR in[4] = { ic ? ic->Rcx : (ULONG_PTR)(t->win32_start ? t->win32_start : (void *)t->start), ic ? ic->Rdx : (ULONG_PTR)t->arg,
                               ic ? ic->Rip : (ULONG_PTR)rtl_user_thread_start_addr(), ic ? ic->Rsp : t->init_sp };
     ULONG_PTR r[4] = { in[0], in[1], in[2], in[3] };
     tt_instr_thread_start(r);
@@ -1074,10 +1096,12 @@ static void *thread_trampoline(void *p)
                 if (const CONTEXT *ic = t->init_ctx) {   /* SetThreadContext before it ran */
 #ifdef __x86_64__
                     bool moved = ic->Rip != (DWORD64)(uintptr_t)rtl_user_thread_start_addr() || ic->Rsp != t->init_sp;
-                    start = (DWORD (WINAPI *)(void *))(uintptr_t)ic->Rcx; arg = (void *)(uintptr_t)ic->Rdx;
+                    if ((void *)(uintptr_t)ic->Rcx != t->win32_start) start = (DWORD (WINAPI *)(void *))(uintptr_t)ic->Rcx;
+                    arg = (void *)(uintptr_t)ic->Rdx;
 #else
                     bool moved = ic->Eip != (DWORD)(uintptr_t)rtl_user_thread_start_addr() || ic->Esp != t->init_sp;
-                    start = (DWORD (WINAPI *)(void *))(uintptr_t)ic->Eax; arg = (void *)(uintptr_t)ic->Ebx;
+                    if ((void *)(uintptr_t)ic->Eax != t->win32_start) start = (DWORD (WINAPI *)(void *))(uintptr_t)ic->Eax;
+                    arg = (void *)(uintptr_t)ic->Ebx;
 #endif
                     if (moved) {
                         /* on the stack this thread was given, a return ends the thread (Windows has no return address there) */
@@ -1085,7 +1109,20 @@ static void *thread_trampoline(void *p)
                         thread_start_at(ic);
                     }
                 }
+#ifdef __x86_64__
+                if (!is_host_titania_code((const void *)start)) {
+                    if (void *ew = tt_ntdll_entry_thunk()) {
+                        typedef DWORD (WINAPI *entry_wrap_t)(DWORD (WINAPI *)(void *), void *);
+                        code = ((entry_wrap_t)ew)(start, arg);
+                    } else {
+                        code = tt_call_entry(start, arg, t->crt_kind ? TT_ENTRY_BEGINTHREAD : TT_ENTRY_THREAD);
+                    }
+                } else {
+                    code = tt_call_entry(start, arg, t->crt_kind ? TT_ENTRY_BEGINTHREAD : TT_ENTRY_THREAD);
+                }
+#else
                 code = tt_call_entry(start, arg, t->crt_kind ? TT_ENTRY_BEGINTHREAD : TT_ENTRY_THREAD);
+#endif
                 if (t->crt_kind == 2) { tt_crt_close_own(t); code = 0; }
                 tt_crt_thread_module_release(t);
             }
@@ -1151,6 +1188,7 @@ static void *thread_trampoline(void *p)
     pthread_sigmask(SIG_BLOCK, &m, NULL);
     if (orig_stack_base) { t->stack_base = orig_stack_base; t->stack_limit = orig_stack_limit; }
     tt_stack_guard_disarm(t);   /* glibc gives this stack to the next thread: without the zone at its end (kernel32.cpp) */
+    tt_loader_unlock_for_thread_exit();
     tt_thread_finished(t);
     /* a SuspendThread that signalled after the mask waits for an answer that will not come */
     if (__atomic_load_n(&t->susp_count, __ATOMIC_SEQ_CST) > 0) tt_futex_wake(&t->susp_ack, INT32_MAX);
@@ -1178,6 +1216,7 @@ static void __attribute__((noreturn)) off_stack_finish_and_park(void *p)
 
 extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t, DWORD code, struct tt_fiber_park *park)
 {
+    tt_loader_unlock_for_thread_exit();
     extern void tt_syscall_pc_set(uintptr_t pc);
     tt_syscall_pc_set(0);
 #ifdef __x86_64__
@@ -1245,7 +1284,11 @@ HANDLE tt_thread_create_internal(SIZE_T stack, DWORD (WINAPI *start)(void *), vo
     reap_threads(NULL);
     tt_thread *t = thread_alloc();
     if (!t) { TT_TRACE("CreateThread: thread_alloc failed (stack=%#zx)\n", (size_t)stack); tt_nosuspend_leave(); return fail(ERROR_NOT_ENOUGH_MEMORY); }
-    t->start = start; t->win32_start = (void *)start; t->arg = arg;
+    t->start = start; t->win32_start = (void *)start;
+    if (is_host_titania_code((const void *)start)) {
+        if (void *svc = tt_ntdll_svc_thread_start()) t->win32_start = svc;
+    }
+    t->arg = arg;
     { extern void tt_actctx_thread_prepare(uint64_t serial); tt_actctx_thread_prepare(t->serial); }
     /* a Linux thread inherits its creator's affinity: one Titania pinned is undone when this one starts */
     if (tt_thread *cur = tt_thread_has_teb() ? tt_current() : nullptr) t->affinity_applied = __atomic_load_n(&cur->affinity_applied, __ATOMIC_RELAXED);
@@ -1612,7 +1655,17 @@ static void *win_main_thread(void *p)
             thread_start_at(ic);
         }
     }
+#ifdef __x86_64__
+    int code;
+    if (void *ew = tt_ntdll_entry_thunk()) {
+        typedef DWORD (WINAPI *entry_wrap_t)(DWORD (WINAPI *)(void *), void *);
+        code = (int)((entry_wrap_t)ew)((DWORD (WINAPI *)(void *))entry, entry_arg);
+    } else {
+        code = (int)tt_call_entry((DWORD (WINAPI *)(void *))entry, entry_arg, TT_ENTRY_THREAD);
+    }
+#else
     int code = (int)tt_call_entry((DWORD (WINAPI *)(void *))entry, entry_arg, TT_ENTRY_THREAD);
+#endif
     tt_process_shutdown((UINT)code);   /* returning from the entry point: ExitProcess, as the CRT's exit() does */
 }
 
