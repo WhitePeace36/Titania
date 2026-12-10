@@ -573,11 +573,11 @@ static int test_ansi(UINT cp, const char *arg)
         char full[MAX_PATH], oldtmp[MAX_PATH * 2];
         GetCurrentDirectoryA(MAX_PATH, full);
         DWORD ot = GetEnvironmentVariableA("TMP", oldtmp, sizeof oldtmp);
-        CHECK(SetEnvironmentVariableA("TMP", NULL));
+        CHECK(!_putenv("TMP="));   /* the C runtime's own environment is what _tempnam reads */
         char *t = _tempnam(full, "cp");
         CHECK(t && !strncmp(t, full, strlen(full)) && !strncmp(t + strlen(full), "\\cp", 3));
         free(t);
-        SetEnvironmentVariableA("TMP", ot && ot < sizeof oldtmp ? oldtmp : NULL);
+        if (ot && ot < sizeof oldtmp) _putenv_s("TMP", oldtmp);
     }
     HANDLE h = CreateFileA(nameA, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     CHECK(h != INVALID_HANDLE_VALUE);
@@ -641,7 +641,8 @@ static int test_ansi(UINT cp, const char *arg)
     CHECK(SetEnvironmentVariableA("TT_CP_TEST", nameA));
     CHECK(GetEnvironmentVariableW(L"TT_CP_TEST", w, MAX_PATH) && !wcscmp(w, nameW));
     CHECK(GetEnvironmentVariableA("TT_CP_TEST", a, sizeof a) == strlen(nameA) && !strcmp(a, nameA));
-    CHECK(getenv("TT_CP_TEST") && !strcmp(getenv("TT_CP_TEST"), nameA));
+    CHECK(!_putenv_s("TT_CP_TEST", nameA) && getenv("TT_CP_TEST") && !strcmp(getenv("TT_CP_TEST"), nameA));
+    CHECK(GetEnvironmentVariableW(L"TT_CP_TEST", w, MAX_PATH) && !wcscmp(w, nameW));
     CHECK(ExpandEnvironmentStringsA("<%TT_CP_TEST%>", a, sizeof a) == strlen(nameA) + 3 && a[0] == '<' && !strncmp(a + 1, nameA, strlen(nameA)));
     char *block = GetEnvironmentStringsA(), *hit = NULL;
     for (char *e = block; *e; e += strlen(e) + 1) if (!strncmp(e, "TT_CP_TEST=", 11)) hit = e + 11;

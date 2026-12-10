@@ -14,14 +14,17 @@ ucrtbase exports called through pointers, x64, ns per call, main and the new bin
 getenv searches the CRT's own table instead of converting the process's; strftime formats its numbers
 itself instead of through snprintf. `_Strftime` with a caller's block costs more: it reads the block's 43 wide strings
 as the UCRT does (main read the narrow half, which a caller may leave NULL). qsort now makes Windows' comparisons
-(equal elements come out in its order).
+(equal elements come out in its order). A stdio call registers its stream's lock for a jump out of it (1.5 ns), and no
+longer spills xmm6-15 for its rare paths.
 
 | Call | main | now |
 |---|---|---|
-| isalpha / isspace | 5.8 / 5.4 | 4.1 / 3.6 |
+| isalpha / isspace / tolower | 5.6 / 5.2 / 5.4 | 3.3 / 3.0 / 2.8 |
 | _isctype | 18.5 | 3.8 |
 | getenv, last variable / not there | 196 / 171 | 53 / 51 |
-| strftime "%Y-%m-%d %H:%M:%S" | 405 | 158 |
+| strftime "%Y-%m-%d %H:%M:%S" | 398 | 150 |
+| fputc / fgetc (buffered, the stream locked) | 19.9 / 19.9 | 18.6 / 17.5 |
+| fprintf / printf "%d %s" to a file | 209 / 222 | 203 / 209 |
 | _Strftime "%x" with a caller's block | 181 | 292 |
 | qsort, 100000 int, per element | 100 | 87 |
 | _beginthreadex + join + close | 83000 | 74000 |

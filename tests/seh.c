@@ -13,6 +13,30 @@ __attribute__((noinline)) static void inner(volatile int *p) {
     __try { poke(p, 42); }             /* access violation in a callee */
     __finally { finally_ran++; }       /* must run during unwind */
 }
+/* topic 587: a fault below a stdio call releases the stream's lock before the __finally blocks run (bug: after them, so one
+ * that waits for a thread using the stream hung) */
+static DWORD WINAPI put_stream(void *f) { return fputc('x', (FILE *)f) == 'x'; }
+static int stream_free;
+__attribute__((noinline)) static void faulting_write(FILE *f, const char *bad) {
+    __try { fwrite(bad, 1, 100, f); }
+    __finally {
+        HANDLE th = CreateThread(NULL, 0, put_stream, f, 0, NULL);
+        stream_free = WaitForSingleObject(th, 5000) == WAIT_OBJECT_0;
+        CloseHandle(th);
+    }
+}
+static int finally_stream(void) {
+    int code = 0;
+    FILE *f = fopen("seh587.txt", "w+b");
+    const char *bad = (const char *)VirtualAlloc(NULL, 4096, MEM_RESERVE, PAGE_NOACCESS);
+    if (!f) return 0;
+    __try { faulting_write(f, bad); }
+    __except (filter(GetExceptionCode(), &code)) { }
+    if (!stream_free || code != (int)0xC0000005) { printf("stream lock in __finally: free=%d code=%#x\n", stream_free, code); return 0; }
+    fclose(f);
+    remove("seh587.txt");
+    return 1;
+}
 /* SSE floating-point faults (unmasked in MXCSR): the code follows the cause, with the MXCSR as
  * parameter (Wine's ntdll/tests/exception.c simd_fault_handler values) */
 static DWORD fp_code, fp_nparams; static ULONG_PTR fp_info0, fp_info1; static DWORD fp_ctx_mxcsr;
@@ -2170,6 +2194,7 @@ int main(int argc, char **argv) {
         __except (filter(GetExceptionCode(), &dbg_code)) { }
         if (rpc_code != 1722 || status_code != (int)0xC0000120 || dbg_code) { printf("raising APIs: %d %#x %#x\n", rpc_code, status_code, dbg_code); ok = 0; }
     }
+    if (!finally_stream()) ok = 0;
     __try { inner((volatile int *)0x10); printf("not reached\n"); ok = 0; }
     __except (filter(GetExceptionCode(), &seen)) { printf("caught AV: code=%#x finally_ran=%d\n", seen, finally_ran); }
     if (seen != (int)0xC0000005 || finally_ran != 1) ok = 0;

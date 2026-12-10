@@ -861,7 +861,7 @@ static void test_strftime_ranges(void)
     CHECK(u(b, 4, "%Y", &t) == 0 && errno == ERANGE && !b[0]);
     {   /* hostile fields */
         struct tm w = { 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff, 0x7fffffff };
-        static const char *const all[] = { "%Y", "%y", "%C", "%V", "%G", "%g", "%U", "%W", "%c", "%x", "%X", "%D", "%F", "%T", "%R", "%r", "%h", "%e" };
+        static const char *const all[] = { "%Y", "%y", "%C", "%V", "%G", "%g", "%U", "%W", "%c", "%x", "%X", "%D", "%F", "%T", "%R", "%r", "%h", "%e", "%m", "%j" };
         for (unsigned i = 0; i < sizeof all / sizeof all[0]; i++) { ip_calls = 0; CHECK(u(b, sizeof b, all[i], &w) == 0 && ip_calls == 1); }
         for (int *p = (int *)&w; p < (int *)&w + 9; p++) *p = (int)0x80000000;
         for (unsigned i = 0; i < sizeof all / sizeof all[0]; i++) { ip_calls = 0; CHECK(u(b, sizeof b, all[i], &w) == 0 && ip_calls == 1); }
@@ -937,6 +937,29 @@ static void test_ctype_ranges(void)
     }
     CHECK(!ualpha(0xE4));
     if (de) ufree(de);
+    /* tolower/toupper, msvcrt.dll's _pctype and __mb_cur_max follow the locale too (bug: "C" throughout) */
+    int (__cdecl *lower)(int) = (void *)GetProcAddress(um, "tolower"), (__cdecl *upper)(int) = (void *)GetProcAddress(um, "toupper"), (__cdecl *uprint)(int) = (void *)GetProcAddress(um, "isprint");
+    int (__cdecl *lower_l)(int, _locale_t) = (void *)GetProcAddress(um, "_tolower_l"), (__cdecl *upper_l)(int, _locale_t) = (void *)GetProcAddress(um, "_toupper_l");
+    const unsigned short **pctype = (void *)crt("_pctype");
+    int *mbmax = crt("__mb_cur_max");
+    CHECK(lower('A') == 'a' && upper('z') == 'Z' && lower(0xC4) == 0xC4 && upper(0xE4) == 0xE4 && lower(EOF) == EOF && upper(EOF) == EOF && upper(0x161) == 0x161 && lower(0x7fffffff) == 0x7fffffff);
+    CHECK(!(*pctype)[0xE4] && !(*pctype)[-28] && !(*pctype)[-1] && *mbmax == 1);
+    de = ucreate(LC_ALL, "German_Germany.1252");
+    CHECK(de && lower_l(0xC4, de) == 0xE4 && upper_l(0xE4, de) == 0xC4 && lower_l(0xC4, NULL) == 0xC4);
+    if (usetlocale(LC_ALL, "German_Germany.1252")) {
+        CHECK(lower(0xC4) == 0xE4 && upper(0xE4) == 0xC4 && upper(0xDF) == 0xDF && lower('A') == 'a' && lower(-60) == -60);
+        char word[] = "\xC4-Tag";
+        CHECK(!_stricmp("\xC4x", "\xE4X") && !_strnicmp("\xC4x", "\xE4y", 1) && !_memicmp("\xC4x", "\xE4X", 2) && !strcmp(_strlwr(word), "\xE4-tag") && !strcmp(_strupr(word), "\xC4-TAG"));
+        CHECK(isct(0xA0, ~0) == (_SPACE | _BLANK) && uprint(0xA0));   /* GetStringType's bits */
+        CHECK(((*pctype)[0xE4] & _ALPHA) && (*pctype)[-28] == (*pctype)[0xE4] && (*pctype)[-128] == (*pctype)[0x80] && !(*pctype)[-1] && (*pctype)['a'] & _LOWER);
+        usetlocale(LC_ALL, "C");
+    }
+    if (usetlocale(LC_ALL, "Japanese_Japan.932")) {
+        char word[] = "\x83\x41" "A\x83";   /* a double-byte character keeps its trail byte */
+        CHECK(*mbmax == 2 && ((*pctype)[0x81] & _LEADBYTE) && !strcmp(_strlwr(word), "\x83\x41" "a\x83"));
+        usetlocale(LC_ALL, "C"); }
+    CHECK(*mbmax == 1 && !(*pctype)[0x81] && lower(0xC4) == 0xC4);
+    if (de) ufree(de);
 }
 /* parameters the CRT validates: the invalid-parameter handler, then errno */
 static void test_invalid_params(void)
@@ -965,6 +988,11 @@ static void test_invalid_params(void)
     ip_calls = 0;
     CHECK(lt_s(&t, &neg) == EINVAL && t.tm_year == -1 && ip_calls == 0);   /* a time out of range is no invalid parameter */
     INVALID(makepath_s(NULL, 9, "c", "x", "y", "z"), EINVAL, EINVAL); INVALID(makepath_s(b, 4, "c", "x", "y", "z"), ERANGE, ERANGE);
+    char *(__cdecl *itoa_)(int, char *, int) = (void *)crt("_itoa");
+    double (__cdecl *difft)(long long, long long) = (void *)crt("_difftime64");
+    INVALID((intptr_t)itoa_(1, NULL, 10), 0, EINVAL);
+    ip_calls = 0; errno = 0;
+    CHECK(difft(-1, 0) == 0 && errno == EINVAL && ip_calls == 0);
     set_handler(old);
 }
 /* _beginthreadex of the UCRT holds the start routine's module, so a DLL may free itself while its thread runs;
@@ -1052,6 +1080,79 @@ static void test_stream_unlock(void)
     VirtualFree(bad, 0, MEM_RELEASE);
     remove("lock587.txt");
 }
+/* jumps the runtime does not see (a raw jump out of the invalid-parameter handler, as mingw's SJLJ throw) leave the list of
+ * held locks alone; the next one it sees releases them. (Bug: the list lay in the dead stack frames.) */
+static int closed_fd, nest_depth, nest_max;
+static void *raw_jb[5];
+static void __cdecl raw_jump(const wchar_t *e, const wchar_t *f, const wchar_t *file, unsigned line, uintptr_t r) { (void)e; (void)f; (void)file; (void)line; (void)r; __builtin_longjmp(raw_jb, 1); }
+static __attribute__((noinline)) int raw_left(void)
+{
+    if (__builtin_setjmp(raw_jb)) return 1;
+    _close(closed_fd);   /* a bad descriptor: the handler is called with the descriptor locked */
+    return 0;
+}
+static void __cdecl nest_invalid(const wchar_t *e, const wchar_t *f, const wchar_t *file, unsigned line, uintptr_t r)
+{
+    (void)e; (void)f; (void)file; (void)line; (void)r;
+    if (++nest_depth < nest_max) _close(closed_fd);
+    else if (nest_max <= 8) longjmp(lock_jb, 3);
+    nest_depth--;
+}
+static DWORD WINAPI close_closed(void *a) { (void)a; return _close(closed_fd) == -1; }
+static DWORD WINAPI open_stream(void *a) { (void)a; FILE *f = fopen("lock587.txt", "rb"); return f && !fclose(f); }
+static int thread_done(LPTHREAD_START_ROUTINE fn)
+{
+    DWORD ok = 0;
+    HANDLE th = CreateThread(NULL, 0, fn, NULL, 0, NULL);
+    int r = WaitForSingleObject(th, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &ok) && ok;
+    CloseHandle(th);
+    return r;
+}
+static __attribute__((noinline)) void __cdecl jump_seen(void) { longjmp(lock_jb, 1); }
+static void test_unwind_list(void)
+{
+    closed_fd = _open("lock587.txt", _O_CREAT | _O_RDWR, _S_IREAD | _S_IWRITE);
+    CHECK(closed_fd >= 0 && !_close(closed_fd));
+    for (volatile int k = 0; k < 12; k++) {
+        _set_invalid_parameter_handler(raw_jump);
+        CHECK(raw_left());
+        _set_invalid_parameter_handler(count_invalid);
+        ip_calls = 0;
+        CHECK(_close(closed_fd) == -1 && ip_calls == 1);   /* the same lock, at the place of the one left behind */
+        if (!setjmp(lock_jb)) jump_seen();
+        if (!thread_done(close_closed)) { CHECK(!"descriptor still locked after a raw jump"); return; }
+    }
+    static const int depth[] = { 1, 8, 9, 30 };   /* up to 8: the innermost handler jumps out of all of them */
+    for (volatile int k = 0; k < 4; k++) {
+        nest_depth = 0; nest_max = depth[k];
+        _set_invalid_parameter_handler(nest_invalid);
+        if (!setjmp(lock_jb)) { CHECK(_close(closed_fd) == -1 && nest_max > 8 && !nest_depth); } else CHECK(nest_max <= 8);
+        _set_invalid_parameter_handler(count_invalid);
+        if (!setjmp(lock_jb)) jump_seen();
+        if (!thread_done(close_closed)) { CHECK(!"descriptor still locked after nested calls"); return; }
+    }
+    /* out of _fcloseall, which holds the stream table's lock as well */
+    FILE *f = fopen("lock587.txt", "w");
+    CHECK(f && fputs("text", f) >= 0 && !_close(_fileno(f)));
+    _set_invalid_parameter_handler(jump_invalid);
+    volatile int left = 0;
+    if (!setjmp(lock_jb)) _fcloseall(); else left = 1;
+    _set_invalid_parameter_handler(count_invalid);
+    CHECK(left);
+    if (!thread_done(open_stream)) { CHECK(!"fopen hangs after a jump out of _fcloseall"); return; }
+    CHECK(fclose(f) == EOF);   /* closed half way: again, without harm (bug: its buffer was freed twice) */
+    _set_invalid_parameter_handler(NULL);
+    remove("lock587.txt");
+}
+/* crtdll.dll's data exports in a program of another C runtime (bug: unset on x64) */
+static void test_crtdll_data(void)
+{
+    HMODULE m = LoadLibraryA("crtdll.dll");
+    int *argc = (void *)GetProcAddress(m, "__argc_dll");
+    char **cmd = (void *)GetProcAddress(m, "_acmdln_dll"), ***argv = (void *)GetProcAddress(m, "__argv_dll"), ***env = (void *)GetProcAddress(m, "_environ_dll");
+    if (!m) return;   /* (a build without it) */
+    CHECK(argc && *argc >= 1 && argv && *argv && (*argv)[0] && cmd && *cmd && env && *env && (*env)[0]);
+}
 /* type_info is polymorphic: typeid of one is type_info itself (bug: __non_rtti_object) */
 static void test_type_info_rtti(void)
 {
@@ -1136,6 +1237,8 @@ int main(void)
     test_invalid_params();
     test_thread_module();
     test_stream_unlock();
+    test_unwind_list();
+    test_crtdll_data();
     test_type_info_rtti();
     test_qsort();
     test_blank_cvt();
