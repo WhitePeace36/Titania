@@ -96,6 +96,7 @@ WINAPI UINT tt_SysStringByteLen(BSTR s);
 WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *src, LCID lcid, USHORT flags, VARTYPE vt);
 }
 
+bool tt_oa_vt_valid(VARTYPE vt);   /* oleaut32.cpp */
 namespace {
 
 constexpr double DATE_MIN_EXCL = -657435.0;  /* 100-01-01 is -657434.0; -657434.999.. is valid */
@@ -552,10 +553,21 @@ BSTR bstr_from_ascii_num(const char *buf, LCID lcid)
 }
 
 /* Dereference VT_BYREF and VT_DISPATCH (up to a bounded depth) for VarAdd/VarCmp/etc. */
-HRESULT variant_resolve(const VARIANT *src, VARIANT *out, LCID lcid = 0x409)
+HRESULT variant_resolve(const VARIANT *src, VARIANT *out, LCID lcid = 0x409, bool keep_reserved = false)
 {
     if (!src || !out) return E_INVALIDARG;
     tt_VariantInit(out);
+    /* No operator takes an array, and Windows says so before it looks at the value: the Wine tests pass
+     * VT_ARRAY|VT_BSTR with a BSTR in the union, which must never be walked as a SAFEARRAY. */
+    /* Nor a by-ref operand: Windows does not dereference here but fails (vartest.c VarSub/VarAdd/... matrices: every
+     * extra flag is DISP_E_BADVARTYPE, an array DISP_E_TYPEMISMATCH). */
+    if (src->vt & VT_ARRAY) return DISP_E_TYPEMISMATCH;   /* wins over every other flag */
+    /* VarCmp alone gives VT_RESERVED on an operand a meaning; its callers get the operand as it is (not owned) */
+    if (keep_reserved && (src->vt & VT_RESERVED) && !(src->vt & (VT_BYREF | VT_VECTOR))) { *out = *src; return S_OK; }
+    if ((src->vt & VT_BYREF) || !tt_oa_vt_valid(src->vt)) return DISP_E_BADVARTYPE;
+    /* type only: no operator reads these values, and Windows fails by type without touching the pointer
+     * (vartest.c test_VarMod passes VT_UNKNOWN/VT_RECORD with a number in the union) */
+    if (src->vt == VT_UNKNOWN || src->vt == VT_RECORD) { out->vt = src->vt; return S_OK; }
     auto vci = oa_api<HRESULT (WINAPI *)(VARIANT *, const VARIANT *)>("oleaut32", "VariantCopyInd");
     HRESULT hr = vci ? vci(out, src) : tt_VariantCopy(out, src);
     if (hr < 0) return hr;
@@ -1638,7 +1650,7 @@ static WINAPI HRESULT tt_VarUI4FromUI2(USHORT v, ULONG *o) { if (!o) return E_IN
 static WINAPI HRESULT tt_VarUI4FromI4(LONG v, ULONG *o) { if (!o) return E_INVALIDARG; if (v < 0) return DISP_E_OVERFLOW; *o = (ULONG)v; return S_OK; }
 static WINAPI HRESULT tt_VarUI4FromI8(LONGLONG v, ULONG *o) { if (!o) return E_INVALIDARG; if (v < 0 || v > (LONGLONG)UINT32_MAX) return DISP_E_OVERFLOW; *o = (ULONG)v; return S_OK; }
 static WINAPI HRESULT tt_VarUI4FromUI8(ULONGLONG v, ULONG *o) { if (!o) return E_INVALIDARG; if (v > (ULONGLONG)UINT32_MAX) return DISP_E_OVERFLOW; *o = (ULONG)v; return S_OK; }
-static WINAPI HRESULT tt_VarUI4FromBool(VARIANT_BOOL v, ULONG *o) { if (!o) return E_INVALIDARG; *o = (ULONG)(USHORT)v; return S_OK; }
+static WINAPI HRESULT tt_VarUI4FromBool(VARIANT_BOOL v, ULONG *o) { if (!o) return E_INVALIDARG; *o = (ULONG)(LONG)v; return S_OK; }   /* sign-extended, as Windows (vartype.c:1728) */
 static WINAPI HRESULT tt_VarUI4FromR4(float v, ULONG *o) { if (!o) return E_INVALIDARG; uint64_t r; HRESULT hr = dbl_to_unsigned(v, UINT32_MAX, &r); if (hr >= 0) *o = (ULONG)r; return hr; }
 static WINAPI HRESULT tt_VarUI4FromR8(double v, ULONG *o) { if (!o) return E_INVALIDARG; uint64_t r; HRESULT hr = dbl_to_unsigned(v, UINT32_MAX, &r); if (hr >= 0) *o = (ULONG)r; return hr; }
 static WINAPI HRESULT tt_VarUI4FromDate(DATE v, ULONG *o) { return tt_VarUI4FromR8(v, o); }
@@ -1667,7 +1679,7 @@ static WINAPI HRESULT tt_VarUI8FromI2(SHORT v, ULONGLONG *o) { if (!o) return E_
 static WINAPI HRESULT tt_VarUI8FromUI2(USHORT v, ULONGLONG *o) { if (!o) return E_INVALIDARG; *o = (ULONGLONG)v; return S_OK; }
 static WINAPI HRESULT tt_VarUI8FromUI4(ULONG v, ULONGLONG *o) { if (!o) return E_INVALIDARG; *o = (ULONGLONG)v; return S_OK; }
 static WINAPI HRESULT tt_VarUI8FromI8(LONGLONG v, ULONGLONG *o) { if (!o) return E_INVALIDARG; if (v < 0) return DISP_E_OVERFLOW; *o = (ULONGLONG)v; return S_OK; }
-static WINAPI HRESULT tt_VarUI8FromBool(VARIANT_BOOL v, ULONGLONG *o) { if (!o) return E_INVALIDARG; *o = (ULONGLONG)(USHORT)v; return S_OK; }
+static WINAPI HRESULT tt_VarUI8FromBool(VARIANT_BOOL v, ULONGLONG *o) { if (!o) return E_INVALIDARG; *o = (ULONGLONG)(LONGLONG)v; return S_OK; }   /* vartype.c:2200 */
 static WINAPI HRESULT tt_VarUI8FromR4(float v, ULONGLONG *o) { if (!o) return E_INVALIDARG; uint64_t r; HRESULT hr = dbl_to_unsigned(v, UINT64_MAX, &r); if (hr >= 0) *o = r; return hr; }
 static WINAPI HRESULT tt_VarUI8FromR8(double v, ULONGLONG *o) { if (!o) return E_INVALIDARG; uint64_t r; HRESULT hr = dbl_to_unsigned(v, UINT64_MAX, &r); if (hr >= 0) *o = r; return hr; }
 static WINAPI HRESULT tt_VarUI8FromDate(DATE v, ULONGLONG *o) { return tt_VarUI8FromR8(v, o); }
@@ -1795,7 +1807,8 @@ static WINAPI HRESULT tt_VarDecFromUI1(BYTE v, DECIMAL_ *o) { return dec_from_u6
 static WINAPI HRESULT tt_VarDecFromI2(SHORT v, DECIMAL_ *o) { return dec_from_i64_helper(v, o); }
 static WINAPI HRESULT tt_VarDecFromUI2(USHORT v, DECIMAL_ *o) { return dec_from_u64_helper(v, o); }
 static WINAPI HRESULT tt_VarDecFromUI4(ULONG v, DECIMAL_ *o) { return dec_from_u64_helper(v, o); }
-static WINAPI HRESULT tt_VarDecFromBool(VARIANT_BOOL v, DECIMAL_ *o) { return dec_from_i64_helper(v, o); }
+/* any true value is -1 (vartype.c:3748) */
+static WINAPI HRESULT tt_VarDecFromBool(VARIANT_BOOL v, DECIMAL_ *o) { return dec_from_i64_helper(v ? -1 : 0, o); }
 static WINAPI HRESULT tt_VarDecFromDate(DATE v, DECIMAL_ *o)
 {
     auto vdr8 = oa_api<HRESULT (WINAPI *)(double, DECIMAL_ *)>("oleaut32", "VarDecFromR8");
@@ -2824,9 +2837,9 @@ static WINAPI HRESULT tt_VarCmp(VARIANT *pvarLeft, VARIANT *pvarRight, LCID lcid
 {
     if (!pvarLeft || !pvarRight) return E_INVALIDARG;
     VARIANT l, r;
-    HRESULT hr = variant_resolve(pvarLeft, &l, lcid);
+    HRESULT hr = variant_resolve(pvarLeft, &l, lcid, true);
     if (hr < 0) return hr;
-    hr = variant_resolve(pvarRight, &r, lcid);
+    hr = variant_resolve(pvarRight, &r, lcid, true);
     if (hr < 0) { tt_VariantClear(&l); return hr; }
 
     HRESULT res = DISP_E_TYPEMISMATCH;

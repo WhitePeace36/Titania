@@ -165,18 +165,22 @@ static HRESULT record_copy(const VARIANT *src, VARIANT *out)
     return S_OK;
 }
 
-/* base types a VARIANT may hold (15 is reserved) */
-static bool vt_valid(VARTYPE vt)
+/* What VariantClear/VariantCopy accept (Wine's VARIANT_ValidateType, pinned by oleaut32:vartest IsValidVariantClearVT):
+ * base types below VT_VOID except 15, VT_RECORD and VT_CLSID; no VT_VECTOR/VT_RESERVED; no by-ref or array of
+ * VT_EMPTY/VT_NULL. A few compares, so the clear/copy fast paths stay free of calls. */
+bool tt_oa_vt_valid(VARTYPE vt)
 {
     VARTYPE b = vt & VT_TYPEMASK;
-    if (vt & VT_VECTOR) return false;
-    if (b == 15) return false;
-    return b <= VT_UINT || b == VT_HRESULT || b == VT_RECORD || b == VT_INT_PTR || b == VT_UINT_PTR || b == VT_LPSTR || b == VT_LPWSTR;
+    if (vt & (VT_VECTOR | VT_RESERVED)) return false;
+    if (b == 15 || !(b < VT_VOID || b == VT_RECORD || b == VT_CLSID)) return false;
+    return !((vt & (VT_BYREF | VT_ARRAY)) && b <= VT_NULL);
 }
+static inline bool vt_valid(VARTYPE vt) { return tt_oa_vt_valid(vt); }
 
 extern "C" WINAPI HRESULT tt_VariantClear(VARIANT *v)
 {
     if (!v) return E_INVALIDARG;
+    if (!vt_valid(v->vt)) return DISP_E_BADVARTYPE;
     if (!(v->vt & VT_BYREF)) {
         if (v->vt & VT_ARRAY) { if (v->parray) { HRESULT hr = tt_SafeArrayDestroy(v->parray); if (hr < 0) return hr; } }
         else switch (v->vt) {
@@ -190,7 +194,7 @@ extern "C" WINAPI HRESULT tt_VariantClear(VARIANT *v)
                 ri->Release();
             }
             break;
-        default: if (!vt_valid(v->vt)) return DISP_E_BADVARTYPE;
+        default: break;
         }
     }
     memset(v, 0, sizeof *v);
@@ -201,7 +205,10 @@ extern "C" WINAPI HRESULT tt_VariantClear(VARIANT *v)
 extern "C" WINAPI HRESULT tt_VariantCopy(VARIANT *dst, const VARIANT *src)
 {
     if (!dst || !src) return E_INVALIDARG;
+    /* Windows checks the source type first, also for src == dst; VT_CLSID can be cleared but not copied */
+    if ((src->vt & VT_TYPEMASK) == VT_CLSID || !vt_valid(src->vt)) return DISP_E_BADVARTYPE;
     if (dst == src) return S_OK;
+    if (!vt_valid(dst->vt)) return DISP_E_BADVARTYPE;   /* a destination that cannot be cleared: before any copy is made */
     VARIANT tmp = *src;
     if (!(src->vt & VT_BYREF)) {
         if (src->vt & VT_ARRAY) { if (src->parray) { HRESULT hr = tt_SafeArrayCopy(src->parray, &tmp.parray); if (hr < 0) return hr; } }
@@ -209,7 +216,7 @@ extern "C" WINAPI HRESULT tt_VariantCopy(VARIANT *dst, const VARIANT *src)
         case VT_BSTR: if (src->bstrVal && !(tmp.bstrVal = tt_SysAllocStringByteLen((const char *)src->bstrVal, tt_SysStringByteLen(src->bstrVal)))) return E_OUTOFMEMORY; break;
         case VT_UNKNOWN: case VT_DISPATCH: if (src->punkVal) src->punkVal->AddRef(); break;
         case VT_RECORD: { HRESULT hr = record_copy(src, &tmp); if (hr < 0) return hr; break; }
-        default: if (!vt_valid(src->vt)) return DISP_E_BADVARTYPE;
+        default: break;
         }
     }
     tt_VariantClear(dst);
@@ -224,19 +231,31 @@ static HRESULT variant_copy_ind(VARIANT *dst, const VARIANT *src, int depth)
     if (depth >= 32) return E_INVALIDARG;
     VARIANT v; tt_VariantInit(&v);
     VARTYPE vt = src->vt & ~VT_BYREF;
+    /* by-ref sources are checked more loosely than VariantCopy's and fail with E_INVALIDARG (vartest IsValidVariantCopyIndVT) */
+    VARTYPE b = vt & VT_TYPEMASK;
+    if (!(vt & VT_ARRAY) && vt != VT_RECORD && (b <= VT_NULL || b == 15 || b >= VT_VOID || (vt & (VT_VECTOR | VT_RESERVED))))
+        return E_INVALIDARG;
+    if (!vt_valid(dst->vt)) return DISP_E_BADVARTYPE;
     if (vt == VT_RECORD) { v.vt = VT_RECORD; v.rec = src->rec; return tt_VariantCopy(dst, &v); }
     if (!src->byref) return E_INVALIDARG;
     if (vt == VT_VARIANT) return variant_copy_ind(dst, src->pvarVal, depth + 1);
     v.vt = vt;
-    if (vt & VT_ARRAY) v.parray = *(SAFEARRAY **)src->byref;
-    else switch (vt) {
+    if (vt & VT_ARRAY) {   /* any element type: the array describes itself */
+        SAFEARRAY *copy = nullptr;
+        HRESULT hr = tt_SafeArrayCopy(*(SAFEARRAY **)src->byref, &copy);
+        if (hr < 0) return hr;
+        tt_VariantClear(dst);
+        dst->vt = vt; dst->parray = copy;
+        return S_OK;
+    }
+    switch (vt) {
     case VT_I1: case VT_UI1: v.bVal = *(BYTE *)src->byref; break;
     case VT_I2: case VT_UI2: case VT_BOOL: v.iVal = *(SHORT *)src->byref; break;
     case VT_I4: case VT_UI4: case VT_INT: case VT_UINT: case VT_R4: case VT_ERROR: v.lVal = *(LONG *)src->byref; break;
     case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: v.llVal = *(LONGLONG *)src->byref; break;
     case VT_BSTR: case VT_UNKNOWN: case VT_DISPATCH: v.byref = *(void **)src->byref; break;
     case VT_DECIMAL: v.decVal = *(DECIMAL_ *)src->byref; v.vt = VT_DECIMAL; break;
-    default: return DISP_E_BADVARTYPE;
+    default: return E_INVALIDARG;
     }
     return tt_VariantCopy(dst, &v);   /* deep copy of the referenced value */
 }

@@ -1884,12 +1884,44 @@ static WINAPI HRESULT tt_OleLoadPictureEx(IStream_ *lpstream, LONG lSize, BOOL f
     if (!lpstream) return E_POINTER;
 
     constexpr size_t MAX_PIC_BYTES = 64u << 20;
+    /* The picture may be preceded by any number of 8-byte "lt\0\0" + size headers (IPersistStream's form; oleaut32:
+     * olepicture test_pic stacks up to eight); the last header's size replaces lSize and a size of 0 is the empty
+     * picture. Each header is only a length to check, never trusted beyond MAX_PIC_BYTES. */
+    uint8_t first[8];
+    size_t nfirst = 0;
+    bool empty = false;
+    for (unsigned headers = 0; ; headers++) {
+        nfirst = 0;
+        while (nfirst < sizeof first) {
+            ULONG got = 0;
+            HRESULT hr = lpstream->Read(first + nfirst, (ULONG)(sizeof first - nfirst), &got);
+            if (got > sizeof first - nfirst) return E_FAIL;
+            if (hr < 0 || got == 0) break;
+            nfirst += got;
+        }
+        if (nfirst != sizeof first || memcmp(first, "lt\0\0", 4) != 0) break;
+        uint32_t n = 0;
+        memcpy(&n, first + 4, 4);
+        if (n > MAX_PIC_BYTES) return E_OUTOFMEMORY;
+        if (headers >= 4096) return E_FAIL;
+        if (!n) { empty = true; break; }
+        lSize = (LONG)n;
+    }
+    if (empty) {   /* PICTYPE_NONE, as VB programs store an unset picture */
+        OlePictureImpl *e = new (std::nothrow) OlePictureImpl();
+        if (!e) return E_OUTOFMEMORY;
+        HRESULT hr = e->QueryInterface(*riid, lplpvObj);
+        e->Release();
+        return hr;
+    }
     uint8_t *buf = nullptr;
     size_t total = 0;
     if (lSize > 0) {
         if ((uint64_t)lSize > MAX_PIC_BYTES) return E_OUTOFMEMORY;
-        buf = (uint8_t *)malloc((size_t)lSize);
+        buf = (uint8_t *)malloc((size_t)lSize > nfirst ? (size_t)lSize : nfirst);
         if (!buf) return E_OUTOFMEMORY;
+        memcpy(buf, first, nfirst);
+        total = nfirst;
         while (total < (size_t)lSize) {
             ULONG want = (ULONG)((size_t)lSize - total);
             ULONG got = 0;
@@ -1899,8 +1931,11 @@ static WINAPI HRESULT tt_OleLoadPictureEx(IStream_ *lpstream, LONG lSize, BOOL f
             total += got;
         }
     } else {
-        size_t cap = 0;
+        size_t cap = nfirst;
         uint8_t chunk[8192];
+        if (nfirst && !(buf = (uint8_t *)malloc(nfirst))) return E_OUTOFMEMORY;
+        if (nfirst) memcpy(buf, first, nfirst);
+        total = nfirst;
         while (total < MAX_PIC_BYTES) {
             ULONG want = (ULONG)((MAX_PIC_BYTES - total < sizeof(chunk)) ? (MAX_PIC_BYTES - total) : sizeof(chunk));
             ULONG got = 0;

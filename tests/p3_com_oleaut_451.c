@@ -317,6 +317,84 @@ static void test_dec_cy_r8_ops(void)
     CHECK(VarR8Round(3.5, 0, &p) == S_OK && p == 4.0, "VarR8Round(3.5, 0)");
 }
 
+/* topic 586 (Wine oleaut32:vartest/vartype/olepicture): which types a VARIANT may hold, operators that must not
+ * walk an operand they reject, Bool conversions, stacked "lt" picture headers */
+static void test_variant_type_rules_586(void)
+{
+    VARIANT v, d, r;
+    memset(&v, 0, sizeof v); memset(&d, 0, sizeof d); VariantInit(&r);
+    v.vt = VT_HRESULT;
+    CHECK(VariantClear(&v) == DISP_E_BADVARTYPE, "VariantClear(VT_HRESULT)");
+    v.vt = 15;
+    CHECK(VariantClear(&v) == DISP_E_BADVARTYPE, "VariantClear(15)");
+    v.vt = VT_BYREF | VT_NULL;
+    CHECK(VariantClear(&v) == DISP_E_BADVARTYPE, "VariantClear(byref null)");
+    v.vt = VT_I4 | VT_RESERVED;
+    CHECK(VariantClear(&v) == DISP_E_BADVARTYPE, "VariantClear(reserved)");
+    v.vt = VT_CLSID;
+    CHECK(VariantCopy(&v, &v) == DISP_E_BADVARTYPE, "VariantCopy(clsid onto itself)");
+    CHECK(VariantCopy(&d, &v) == DISP_E_BADVARTYPE, "VariantCopy(clsid)");
+    CHECK(VariantClear(&v) == S_OK && v.vt == VT_EMPTY, "VariantClear(VT_CLSID)");
+    v.vt = VT_I4; v.lVal = 7; d.vt = VT_LPSTR;
+    CHECK(VariantCopy(&d, &v) == DISP_E_BADVARTYPE && d.vt == VT_LPSTR, "VariantCopy(bad destination)");
+    memset(&d, 0, sizeof d);
+    LONG n = 5;
+    v.vt = VT_BYREF | VT_HRESULT; v.byref = &n;
+    CHECK(VariantCopyInd(&d, &v) == E_INVALIDARG, "VariantCopyInd(byref hresult)");
+    v.vt = VT_BYREF | VT_I4;
+    CHECK(VariantCopyInd(&d, &v) == S_OK && d.vt == VT_I4 && d.lVal == 5, "VariantCopyInd(byref i4)");
+
+    /* an array operand is refused before its value is looked at: the union holds a BSTR, not a SAFEARRAY */
+    BSTR s = SysAllocString(L"12");
+    VARIANT a, b;
+    memset(&a, 0, sizeof a); memset(&b, 0, sizeof b);
+    a.vt = VT_ARRAY | VT_BSTR; a.bstrVal = s;
+    b.vt = VT_ARRAY | VT_BSTR; b.bstrVal = s;
+    CHECK(VarSub(&a, &b, &r) == DISP_E_TYPEMISMATCH && r.vt == VT_EMPTY, "VarSub(array)");
+    CHECK(VarAdd(&a, &b, &r) == DISP_E_TYPEMISMATCH, "VarAdd(array)");
+    a.vt = VT_BYREF | VT_BSTR; b.vt = VT_BYREF | VT_BSTR;
+    CHECK(VarSub(&a, &b, &r) == DISP_E_BADVARTYPE, "VarSub(byref)");
+    a.vt = VT_ARRAY | VT_VECTOR | VT_I4; b.vt = a.vt;
+    CHECK(VarSub(&a, &b, &r) == DISP_E_TYPEMISMATCH, "VarSub(array|vector): the array wins");
+    a.vt = VT_UNKNOWN; a.llVal = 10000; b.vt = VT_I4; b.lVal = 3;   /* not a pointer: must not be AddRef'ed */
+    CHECK(FAILED(VarMod(&a, &b, &r)), "VarMod(unknown with a number in the union)");
+    a.vt = VT_VECTOR | VT_I4; b.vt = VT_VECTOR | VT_I4;
+    CHECK(VarSub(&a, &b, &r) == DISP_E_BADVARTYPE, "VarSub(vector)");
+    SysFreeString(s);
+
+    ULONG u4 = 0; ULONG64 u8 = 0; DECIMAL dec;
+    CHECK(VarUI4FromBool(VARIANT_TRUE, &u4) == S_OK && u4 == 0xFFFFFFFFu, "VarUI4FromBool(-1) = %#lx", u4);
+    CHECK(VarUI8FromBool((VARIANT_BOOL)-32768, &u8) == S_OK && u8 == 0xFFFFFFFFFFFF8000ull, "VarUI8FromBool(-32768)");
+    CHECK(VarUI4FromBool(5, &u4) == S_OK && u4 == 5, "VarUI4FromBool(5)");
+    memset(&dec, 0x55, sizeof dec);
+    CHECK(VarDecFromBool(5, &dec) == S_OK && dec.sign == 0x80 && dec.scale == 0 && dec.Hi32 == 0 && dec.Lo64 == 1, "VarDecFromBool(5) = -1");
+    CHECK(VarDecFromBool(0, &dec) == S_OK && dec.sign == 0 && dec.Lo64 == 0, "VarDecFromBool(0)");
+
+    /* OleLoadPicture: a zero-size "lt" header is the empty picture, also behind further headers; a bad size fails */
+    for (int headers = 1; headers <= 3; headers++) {
+        HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, 8 * headers);
+        DWORD *p = (DWORD *)GlobalLock(h);
+        for (int i = 0; i < headers; i++) { memcpy(&p[2 * i], "lt\0\0", 4); p[2 * i + 1] = i == headers - 1 ? 0 : 8; }
+        GlobalUnlock(h);
+        IStream *stm = NULL; IPicture *pic = NULL; short type = -1;
+        CreateStreamOnHGlobal(h, TRUE, &stm);
+        HRESULT hr = OleLoadPicture(stm, 8 * headers, TRUE, &IID_IPicture, (void **)&pic);
+        CHECK(hr == S_OK && pic, "OleLoadPicture(empty, %d headers) = %#lx", headers, hr);
+        if (pic) { CHECK(IPicture_get_Type(pic, &type) == S_OK && type == PICTYPE_NONE, "empty picture type %d", type); IPicture_Release(pic); }
+        IStream_Release(stm);
+    }
+    {
+        HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, 12);
+        DWORD *p = (DWORD *)GlobalLock(h);
+        memcpy(p, "lt\0\0", 4); p[1] = 0x7FFFFFFF; p[2] = 0;   /* a size the stream does not have */
+        GlobalUnlock(h);
+        IStream *stm = NULL; IPicture *pic = (IPicture *)1;
+        CreateStreamOnHGlobal(h, TRUE, &stm);
+        CHECK(FAILED(OleLoadPicture(stm, 0, TRUE, &IID_IPicture, (void **)&pic)) && !pic, "OleLoadPicture(header with a huge size)");
+        IStream_Release(stm);
+    }
+}
+
 static void test_variant_ops_and_parse(void)
 {
     VARIANT a, b, r;
@@ -1226,6 +1304,7 @@ int main(void)
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     test_var_conversions();
     test_dec_cy_r8_ops();
+    test_variant_type_rules_586();
     test_variant_ops_and_parse();
     test_udate_and_format();
     test_ole_font_picture_typelib();
