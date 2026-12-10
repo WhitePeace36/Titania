@@ -1386,13 +1386,28 @@ static bool region_overlaps_locked(uintptr_t lo, uintptr_t hi)
     return cand && (uintptr_t)cand->r.base + cand->r.size > lo;
 }
 /* Release a page-aligned subrange [a, a+sz) already erased from the region tree.
- * Processes each 64 KiB unit individually so straddling a pool boundary never munmaps inside a pool,
+ * Outside the fast paths, processes each 64 KiB unit individually so straddling a pool boundary never munmaps inside a pool,
  * and only returns a 64 KiB pool unit to vm_give once zero regions remain in that unit.
  * If clearing a pool slice fails, inserts a PROT_NONE tombstone (flags=16) so the poisoned unit is never recycled. */
 static void vm_release_subrange_locked(uint8_t *a, size_t sz, bool anon)
 {
     uintptr_t lo = (uintptr_t)a, hi = lo + sz;
     uintptr_t u_lo = lo & ~(uintptr_t)0xFFFFu, u_hi = up64k(hi);
+    /* O(1) fast paths: outside every pool, or inside one pool with no surviving region in its 64 KiB units */
+    int pool = vm_npool ? vm_pool_of(u_lo, u_hi) : -1;
+    if (pool == -1) { munmap(a, sz); return; }
+    if (pool >= 0 && !region_overlaps_locked(u_lo, u_hi)) {
+        bool remapped = !__builtin_expect(vm_test_remap_fail, 0) &&
+                        mmap(a, sz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
+        if (!remapped && !(anon && madvise(a, sz, MADV_DONTNEED) == 0 && mprotect(a, sz, PROT_NONE) == 0)) {
+            mprotect(a, sz, PROT_NONE);
+            region_insert((region){ a, a, sz, 0, MEM_PRIVATE, 1, MEM_RESERVE, 16 });
+            return;
+        }
+        vm_give(u_lo, u_hi);
+        return;
+    }
+    /* slow path: straddles a pool boundary, or shares a 64 KiB unit with a surviving region */
     for (uintptr_t u = u_lo; u < u_hi; u += 0x10000) {
         uintptr_t s_lo = lo > u ? lo : u;
         uintptr_t s_hi = hi < u + 0x10000 ? hi : u + 0x10000;
@@ -2273,6 +2288,7 @@ NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
         return 0;
     }
     n = rview_sync_at(a, n);   /* pages another view of a SEC_RESERVE section committed are committed here (bug: ERROR_INVALID_ADDRESS) */
+    if (n && (n->r.flags & 16)) { mem_lock_leave(); return (NTSTATUS)0xC0000018; }   /* freed (poisoned tombstone): STATUS_CONFLICTING_ADDRESSES */
     if (!old) { mem_lock_leave(); return (NTSTATUS)0xC0000005; }   /* STATUS_ACCESS_VIOLATION */
     if (!n || !range_in_allocation(n, a, len, false)) {
         mem_lock_leave();
@@ -2692,6 +2708,11 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
          * that VirtualProtect or a guard fault had split. */
         region *r = &n->r;
         uint8_t *page = (uint8_t *)((uintptr_t)addr & ~(uintptr_t)0xFFF), *end = r->base + r->size;
+        if (r->flags & 16) {   /* freed range whose re-reservation failed (poisoned tombstone): free to the program */
+            mem_lock_leave();
+            mbi->BaseAddress = page; mbi->RegionSize = (SIZE_T)(end - page); mbi->State = MEM_FREE; mbi->Protect = 0x01;
+            return sizeof *mbi;
+        }
         for (region_node *k = region_next(n); k && k->r.base == end && k->r.alloc_base == r->alloc_base && k->r.state == r->state &&
                             k->r.type == r->type && (r->state != MEM_COMMIT || k->r.prot == r->prot); k = region_next(k)) end = k->r.base + k->r.size;
         mbi->BaseAddress = page; mbi->AllocationBase = r->alloc_base; mbi->AllocationProtect = r->alloc_prot;
