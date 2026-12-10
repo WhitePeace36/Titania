@@ -31,7 +31,7 @@
 namespace tt_crt { const char *crt_strerror(int e, bool ucrt = false); int crt_dosmaperr(DWORD e); }   /* (msvcrt_internal.h) */
 
 /* ------------------------------------------------------------------ constants */
-__thread tt_unwind_lock *tt_unwind_locks;
+__thread tt_unwind_list tt_unwind_locks;
 namespace {
 constexpr int O_WRONLY_ = 1, O_RDWR_ = 2, O_APPEND_ = 0x8, O_RANDOM_ = 0x10, O_SEQUENTIAL_ = 0x20, O_TEMPORARY_ = 0x40,
               O_NOINHERIT_ = 0x80, O_CREAT_ = 0x100, O_TRUNC_ = 0x200, O_EXCL_ = 0x400, O_SHORT_LIVED_ = 0x1000,
@@ -146,7 +146,7 @@ int dos_to_errno(DWORD e)
 void set_errno_dos(DWORD e) { *tt_crt_doserrno() = e; errno = dos_to_errno(e); }
 void set_errno_last(void) { set_errno_dos(GetLastError_p()()); }
 int fail(int e) { errno = e; return -1; }
-int fail_pmt(int e) { tt_crt_invalid_parameter(); errno = e; return -1; }
+[[gnu::noinline, gnu::cold]] CDECL int fail_pmt(int e) { tt_crt_invalid_parameter(); errno = e; return -1; }
 
 /* ------------------------------------------------------------------ descriptor table */
 ioinfo *block0;   /* descriptors 0-31: on the CRT heap like every block (see ioinfo_static_init) */
@@ -190,7 +190,9 @@ void set_textmode(ioinfo *i, textmode m)
 void set_unicode(ioinfo *i, bool u) { if (u) i->exflag |= EF_UNK_UNICODE; else i->exflag &= ~EF_UNK_UNICODE; }
 
 void io_init(void);
-void ensure_init(void) { pthread_once(&io_once, io_init); }
+/* every stdio call comes here: the slow path is ms_abi (no xmm6-15 spill in the caller) */
+[[gnu::noinline, gnu::cold]] CDECL void ensure_init_slow(void) { pthread_once(&io_once, io_init); }
+inline void ensure_init(void) { if (__builtin_expect(!__atomic_load_n(&io_ready, __ATOMIC_ACQUIRE), 0)) ensure_init_slow(); }
 
 ioinfo *get_ioinfo_nolock(int fd)
 {
@@ -219,12 +221,11 @@ ioinfo *get_ioinfo(int fd)
     return i;
 }
 void release_ioinfo(ioinfo *i) { if (i != &badioinfo && (i->exflag & EF_CRIT_INIT)) LeaveCriticalSection_p()(&i->crit); }
-struct IoLock : tt_unwind_lock {
-    ioinfo *i;
-    explicit IoLock(int fd) : i(get_ioinfo(fd)) { push([](tt_unwind_lock *l) { release_ioinfo(((IoLock *)l)->i); }); }
-    ~IoLock() { pop(); release_ioinfo(i); }
-    IoLock(const IoLock &) = delete;
-    IoLock &operator=(const IoLock &) = delete;
+/* the locks below: lock, then the entry for a jump out of the call; the members go the other way round */
+struct IoHold { ioinfo *i; ~IoHold() { release_ioinfo(i); } };
+struct IoLock : IoHold {
+    tt_unwind_entry unwind;
+    __attribute__((always_inline)) explicit IoLock(int fd) : IoHold{get_ioinfo(fd)}, unwind(i, [](void *p) { release_ioinfo((ioinfo *)p); }) {}
 };
 
 bool alloc_block(int fd)
@@ -1183,12 +1184,10 @@ static CDECL void tt__unlock_file(void *f)
     if (file_crit *e = ext_of(f)) LeaveCriticalSection_p()(&e->crit);
 }
 namespace {
-struct FLock : tt_unwind_lock {
-    void *f;
-    explicit FLock(void *p) : f(p) { ensure_init(); tt__lock_file(f); push([](tt_unwind_lock *l) { tt__unlock_file(((FLock *)l)->f); }); }
-    ~FLock() { pop(); tt__unlock_file(f); }
-    FLock(const FLock &) = delete;
-    FLock &operator=(const FLock &) = delete;
+struct FHold { void *f; explicit FHold(void *p) : f(p) { ensure_init(); tt__lock_file(f); } ~FHold() { tt__unlock_file(f); } };
+struct FLock : FHold {
+    tt_unwind_entry unwind;
+    __attribute__((always_inline)) explicit FLock(void *p) : FHold(p), unwind(f, [](void *s) { tt__unlock_file(s); }) {}
 };
 /* The stream table's lock: a mutex of its own and a no-suspend region, as it is held across the open of the
  * file. (Bug: it was the CRT's _lock(1), no region: a thread suspended inside fopen kept it, and the first
@@ -1200,7 +1199,12 @@ __attribute__((constructor)) void files_mutex_init(void)
     pthread_mutex_init(&files_mutex, &a); pthread_mutexattr_destroy(&a);
     tt_mutex_region(&files_mutex);
 }
-struct FilesLock { FilesLock() { pthread_mutex_lock(&files_mutex); } ~FilesLock() { pthread_mutex_unlock(&files_mutex); } };
+struct FilesHold { FilesHold() { pthread_mutex_lock(&files_mutex); } ~FilesHold() { pthread_mutex_unlock(&files_mutex); } };
+struct FilesLock : FilesHold {
+    __attribute__((always_inline)) FilesLock() {}
+    /* dropped with the plain unlock: the region ended when the program's code ran (tt::AppCall, around the invalid-parameter handler) */
+    tt_unwind_entry unwind{&files_mutex, [](void *m) { tt_mutex_unlock_plain((pthread_mutex_t *)m); }};
+};
 
 /* the stream's critical section is free (entered and left again at once) */
 bool try_crit(cs_t *c)
@@ -2146,9 +2150,10 @@ static CDECL int tt__fclose_nolock(void *fp)
     f->_tmpfname = nullptr;
     if (f->_flag & IOWRT) tt__fflush_nolock(f);
     if (f->_flag & IOMYBUF) free(f->_base);
-    int r = tt__close(f->_file);
+    f->_flag &= ~IOMYBUF;   /* before _close, which may call the invalid-parameter handler: one that jumps out leaves a stream that can be closed again */
     f->_ptr = f->_base = nullptr;   /* _bufsiz stays: the next stream in this slot reports it before buffering */
     f->_cnt = 0;
+    int r = tt__close(f->_file);
     f->_flag = 0;
     free(tmpname);   /* tmpfile: _O_TEMPORARY deleted it with the handle */
     return r == -1 || (flag & IOERR) ? EOF_ : 0;

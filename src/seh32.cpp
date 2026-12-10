@@ -162,7 +162,10 @@ extern "C" void tt_seh_frames_left(uintptr_t sp)
 {
     uintptr_t f = top_filter_frame;
     if (f && sp > f && on_this_stack(f)) top_filter_frame = 0;
-    for (tt_unwind_lock *l; (l = tt_unwind_locks) && sp > (uintptr_t)l && on_this_stack((uintptr_t)l); l->drop(l)) l->pop();
+    while (tt_unwind_locks.n && sp > tt_unwind_locks.e[tt_unwind_locks.n - 1].frame && on_this_stack(tt_unwind_locks.e[tt_unwind_locks.n - 1].frame)) {
+        const tt_unwind_lock &l = tt_unwind_locks.e[--tt_unwind_locks.n];
+        l.drop(l.obj);
+    }
     tt_thread *t = tt_current();
     if (__builtin_expect(__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED) != NULL, 0)) tt_wait_unwound(t, sp);
 }

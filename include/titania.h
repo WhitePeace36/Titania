@@ -1437,15 +1437,28 @@ void tt_sock_thread_gone(tt_thread *t);   /* TerminateThread/ExitThread: drop it
 void tt_sock_unwound(tt_thread *t, uintptr_t sp);   /* an unwind/longjmp to the frame at sp: Winsock calls below it are gone */
 /* A lock held while the runtime touches program memory or calls the program (the CRT's stream locks). A fault or longjmp
  * that leaves its frame skips the destructor; seh.cpp/seh32.cpp then run drop, as a __finally does on Windows. */
-struct tt_unwind_lock {
-    tt_unwind_lock *prev;
-    void (*drop)(tt_unwind_lock *);
-    inline void push(void (*d)(tt_unwind_lock *));
-    inline void pop();
+struct tt_unwind_lock { uintptr_t frame; void *obj; void (*drop)(void *obj); };   /* frame: of the function that holds the lock */
+/* The entries are the thread's own memory: after a jump nobody reports (a C++ throw of mingw's SJLJ kind out of an
+ * invalid-parameter handler) an entry outlives its frame. obj therefore is nothing on the stack and is never freed.
+ * shortcut: locks nested deeper than the array stay held after a jump, more entries when a program nests so deep. */
+struct tt_unwind_list { unsigned n; tt_unwind_lock e[8]; };
+extern __thread tt_unwind_list tt_unwind_locks;   /* msvcrt_io.cpp; outermost first */
+class tt_unwind_entry {
+    unsigned at;
+public:
+    __attribute__((always_inline)) tt_unwind_entry(void *obj, void (*drop)(void *)) : at(tt_unwind_locks.n)
+    {
+        if (at < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) { tt_unwind_locks.e[at] = { (uintptr_t)__builtin_frame_address(0), obj, drop }; tt_unwind_locks.n = at + 1; }
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);   /* the entry is there before the next load can fault */
+    }
+    __attribute__((always_inline)) ~tt_unwind_entry()
+    {
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
+    }
+    tt_unwind_entry(const tt_unwind_entry &) = delete;
+    tt_unwind_entry &operator=(const tt_unwind_entry &) = delete;
 };
-extern __thread tt_unwind_lock *tt_unwind_locks;   /* msvcrt_io.cpp; innermost first */
-inline void tt_unwind_lock::push(void (*d)(tt_unwind_lock *)) { prev = tt_unwind_locks; drop = d; tt_unwind_locks = this; }
-inline void tt_unwind_lock::pop() { tt_unwind_locks = prev; }
 int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ov, bool write);   /* ReadFile/WriteFile: 1 ok, 0 failed, -1 pending */
 /* CancelIo(Ex): true if an operation was cancelled; only: just those that thread issued (CancelIo) */
 bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only = nullptr);

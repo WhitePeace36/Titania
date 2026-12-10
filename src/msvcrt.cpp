@@ -278,7 +278,7 @@ static CDECL void tt__invalid_parameter(const WCHAR *expr, const WCHAR *func, co
 {
     void *h = tt_crt_tl_ip_handler();
     if (!h) h = __atomic_load_n(&crt_ip_handler, __ATOMIC_ACQUIRE);
-    if (h) ((ip_handler_t)h)(expr, func, file, line, r);
+    if (h) { tt::AppCall app; ((ip_handler_t)h)(expr, func, file, line, r); }
     else TT_TRACE("CRT invalid parameter\n");
 }
 static CDECL void tt__invalid_parameter_noinfo(void) { tt__invalid_parameter(NULL, NULL, NULL, 0, 0); }

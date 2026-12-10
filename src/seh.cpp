@@ -55,7 +55,7 @@ static CDECL void __attribute__((noreturn)) tt_longjmp(void *buf, int v)
     size_t saved_rsp = 0;
     if ((t->sock_pins || (t->sio & 3)) && buf && tt_peek_word((const size_t *)((const char *)buf + 0x10), &saved_rsp))
         tt_sock_unwound(t, saved_rsp);   /* the saved Rsp */
-    if (tt_unwind_locks && buf && tt_peek_word((const size_t *)((const char *)buf + 0x10), &saved_rsp)) unwind_locks_drop(saved_rsp);
+    if (tt_unwind_locks.n && buf && tt_peek_word((const size_t *)((const char *)buf + 0x10), &saved_rsp)) unwind_locks_drop(saved_rsp);
     tt_longjmp_raw(buf, v);
 }
 
@@ -1043,7 +1043,10 @@ static __thread seh_guard *guard_top;
 extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp);   /* src/sync.cpp */
 static void unwind_locks_drop(uintptr_t sp)
 {
-    for (tt_unwind_lock *l; (l = tt_unwind_locks) && frame_left((uintptr_t)l, sp); l->drop(l)) l->pop();
+    while (tt_unwind_locks.n && frame_left(tt_unwind_locks.e[tt_unwind_locks.n - 1].frame, sp)) {
+        const tt_unwind_lock &l = tt_unwind_locks.e[--tt_unwind_locks.n];
+        l.drop(l.obj);
+    }
 }
 extern "C" void tt_seh_frames_left(uintptr_t sp)
 {
@@ -1609,6 +1612,7 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
     if (end_frame) {
         tt_thread *t = tt_current();
         if (t->sock_pins || (t->sio & 3)) tt_sock_unwound(t, (uintptr_t)end_frame);   /* Winsock calls below the target end */
+        unwind_locks_drop((uintptr_t)end_frame);   /* before the program's __finally blocks, which may wait for a thread that wants the lock */
         if (__builtin_expect(__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED) != NULL, 0)) tt_wait_unwound(t, (uintptr_t)end_frame);
     }
     *context = *captured;
