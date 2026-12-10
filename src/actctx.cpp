@@ -643,7 +643,7 @@ static void add_class(sxs_set &set, const GUID &clsid, const xmlNode *n, const s
     sxs_class c;
     c.clsid = clsid;
     c.info.file = dll;
-    std::string path = dir.empty() ? "" : child_ci(dir, dll);
+    std::string path = (dir.empty() || dll.empty()) ? "" : child_ci(dir, dll);
     if (!path.empty()) c.info.file = path;
     c.info.progid = attr(n, "progid");
     if (!c.info.progid.empty()) c.progids.push_back(c.info.progid);
@@ -718,26 +718,35 @@ struct sxs_guid_index {
     ULONG data_len;
     ULONG rosterindex;
 };
+struct sxs_strsection_entry {
+    ULONG hash;
+    ULONG name_offset;
+    ULONG name_len;
+    ULONG data_offset;
+    ULONG data_len;
+    ULONG rosterindex;
+};
 struct sxs_progid_redirect {
     ULONG size;
     DWORD reserved;
     ULONG clsid_offset;
 };
-static_assert(sizeof(sxs_strsection_hdr) == 44 && sizeof(sxs_guidsection_hdr) == 40 &&
-              sizeof(sxs_guid_index) == 28 && sizeof(sxs_progid_redirect) == 12, "SxS section ABI");
+static_assert(sizeof(sxs_strsection_hdr) == 44 && sizeof(sxs_strsection_entry) == 24 &&
+              sizeof(sxs_guidsection_hdr) == 40 && sizeof(sxs_guid_index) == 28 &&
+              sizeof(sxs_progid_redirect) == 12, "SxS section ABI");
 
-/* a manifest's COM/CLR elements and own <file> entries; dir: where its files are */
-static void manifest_com(sxs_set &set, const char *xml, size_t len, const std::string &dir)
+/* a manifest's COM/CLR elements and (for the root manifest only) own <file> entries; dir: where its files are */
+static void manifest_com(sxs_set &set, const char *xml, size_t len, const std::string &dir, bool is_own)
 {
     if (!xml || !len) return;
-    if (!memmem(xml, len, "com", 3) && !memmem(xml, len, "clrClass", 8) && !memmem(xml, len, "<file", 5)) return;
+    if (!memmem(xml, len, "com", 3) && !memmem(xml, len, "clrClass", 8) && !memmem(xml, len, "file", 4)) return;
     xmlDocPtr d = parse_xml(xml, len);
     const xmlNode *root = d ? xmlDocGetRootElement(d) : nullptr;
     if (root && !strcmp((const char *)root->name, "assembly") && asm_ns(root)) {
         for (const xmlNode *f = child_el(root, "file"); f; f = child_el(root, "file", f)) {
             std::string dll = attr(f, "name");
             if (dll.empty() || !path_safe(dll)) continue;
-            set.own_files.push_back(lower(dll.c_str()));
+            if (is_own) set.own_files.push_back(lower(dll.c_str()));
             GUID g;
             for (const xmlNode *c = child_el(f, "comClass"); c; c = child_el(f, "comClass", c)) if (guid_of(attr(c, "clsid"), &g)) add_class(set, g, c, dll, dir);
             for (const xmlNode *c = child_el(f, "comInterfaceProxyStub"); c; c = child_el(f, "comInterfaceProxyStub", c)) add_proxy(set, c, dll, dir);
@@ -804,34 +813,53 @@ static void build_sxs_sections(sxs_set &set)
         memcpy(sec.data(), &hdr, sizeof hdr);
         memcpy(sec.data() + sizeof hdr, idx.data(), idx.size() * sizeof(sxs_guid_index));
     }
-    size_t n_progids = 0;
-    for (const sxs_class &c : set.classes) n_progids += c.progids.size();
-    if (n_progids) {
+    struct progid_item { std::string orig, low; size_t cls_idx; };
+    std::vector<progid_item> items;
+    std::unordered_set<std::string> seen_pid;
+    for (size_t i = 0; i < set.classes.size(); i++) {
+        for (const std::string &pid : set.classes[i].progids) {
+            std::string lp = lower(pid.c_str());
+            if (lp.empty() || !seen_pid.insert(lp).second) continue;
+            items.push_back({ pid, std::move(lp), i });
+        }
+    }
+    if (!items.empty()) {
         std::vector<BYTE> &sec = set.progid_sec;
-        sec.assign(sizeof(sxs_strsection_hdr), 0);
+        size_t hdr_end = sizeof(sxs_strsection_hdr) + items.size() * sizeof(sxs_strsection_entry);
+        sec.assign(hdr_end, 0);
         uint32_t guids_off = (uint32_t)sec.size();
         std::vector<uint32_t> alias_offs(set.classes.size(), 0);
         for (size_t i = 0; i < set.classes.size(); i++) {
             alias_offs[i] = append_pad4(sec, &set.classes[i].clsid, sizeof(GUID));
         }
         uint32_t guids_len = (uint32_t)(sec.size() - guids_off);
-        for (size_t i = 0; i < set.classes.size(); i++) {
-            for (const std::string &pid : set.classes[i].progids) {
-                std::string lp = lower(pid.c_str());
-                if (lp.empty() || set.progid_map.count(lp)) continue;
-                sxs_progid_redirect pr = { sizeof(sxs_progid_redirect), 0, alias_offs[i] };
-                uint32_t off = append_pad4(sec, &pr, sizeof pr);
-                set.progid_map[lp] = off;
+        std::vector<sxs_strsection_entry> idx(items.size());
+        for (size_t i = 0; i < items.size(); i++) {
+            const progid_item &it = items[i];
+            WCHAR *w = tt_u2w(it.orig.c_str(), -1);
+            size_t wn = w ? tt_wcslen(w) : 0;
+            ULONG h = 0;
+            for (size_t k = 0; k < wn; k++) {
+                WCHAR ch = w[k];
+                if (ch >= L'a' && ch <= L'z') ch = (WCHAR)(ch - 32);
+                h = h * 65599u + ch;
             }
+            uint32_t name_off = w ? append_pad4(sec, w, (wn + 1) * sizeof(WCHAR)) : 0;
+            free(w);
+            sxs_progid_redirect pr = { sizeof(sxs_progid_redirect), 0, alias_offs[it.cls_idx] };
+            uint32_t data_off = append_pad4(sec, &pr, sizeof pr);
+            set.progid_map[it.low] = data_off;
+            idx[i] = { h, name_off, (ULONG)(wn * sizeof(WCHAR)), data_off, (ULONG)sizeof(sxs_progid_redirect), 1 };
         }
         sxs_strsection_hdr hdr = {};
         hdr.magic = 0x64487353u;   /* "SsHd" */
         hdr.size = sizeof hdr;
-        hdr.count = (ULONG)set.progid_map.size();
+        hdr.count = (ULONG)items.size();
         hdr.index_offset = sizeof hdr;
         hdr.global_offset = guids_off;
         hdr.global_len = guids_len;
         memcpy(sec.data(), &hdr, sizeof hdr);
+        memcpy(sec.data() + sizeof hdr, idx.data(), idx.size() * sizeof(sxs_strsection_entry));
     }
 }
 /* Records retired by tt_sxs_flush stay alive so lpData previously returned by FindActCtxSectionGuid never dangles (under sxs_lock). */
@@ -849,12 +877,12 @@ static void resolve_set(sxs_set &set, const char *xml, size_t len, const std::st
     set.classes.clear();
     set.proxies.clear();
     set.progid_map.clear();
-    manifest_com(set, xml, len, app_dir);
+    manifest_com(set, xml, len, app_dir, true);
     for (const sxs_identity &dep : manifest_deps(xml, len)) {
         sxs_asm a;
         if (resolve_dep(dep, app_dir, a)) {
             std::string text;
-            if (read_file(a.manifest, text)) manifest_com(set, text.data(), text.size(), a.dir);
+            if (read_file(a.manifest, text)) manifest_com(set, text.data(), text.size(), a.dir, false);
             set.asms.push_back(a);
         }
         else TT_TRACE("sxs: %s %s (%s) is not installed\n", dep.name.c_str(), dep.version.c_str(), dep.arch.c_str());
