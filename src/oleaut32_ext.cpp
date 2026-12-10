@@ -2065,7 +2065,7 @@ static HRESULT read_picture_stream(IStream_ *stm, LONG lSize, uint8_t **out, siz
 {
     constexpr size_t MAX_PIC_BYTES = 64u << 20;
     *out = nullptr; *total = 0;
-    auto read = [stm](uint8_t *dst, size_t len, size_t *done) {   /* up to len bytes; *done < len: the stream ended */
+    auto read_stm = [stm](uint8_t *dst, size_t len, size_t *done) {   /* up to len bytes; *done < len: the stream ended */
         for (*done = 0; *done < len; ) {
             ULONG got = 0;
             HRESULT hr = stm->Read(dst + *done, (ULONG)(len - *done), &got);
@@ -2080,7 +2080,7 @@ static HRESULT read_picture_stream(IStream_ *stm, LONG lSize, uint8_t **out, siz
     for (unsigned headers = 0; ; headers++) {
         /* never past the size the caller named: the stream may hold more objects behind a tiny picture */
         size_t peek = lSize > 0 && (size_t)lSize < sizeof first ? (size_t)lSize : sizeof first;
-        if (read(first, peek, &nfirst) < 0) return E_FAIL;
+        if (read_stm(first, peek, &nfirst) < 0) return E_FAIL;
         if (nfirst != sizeof first || memcmp(first, "lt\0\0", 4) != 0) break;
         uint32_t n = 0;
         memcpy(&n, first + 4, 4);
@@ -2096,7 +2096,7 @@ static HRESULT read_picture_stream(IStream_ *stm, LONG lSize, uint8_t **out, siz
     memcpy(buf, first, nfirst);
     for (;;) {
         size_t got = 0;
-        if (read(buf + n, cap - n, &got) < 0) { free(buf); return E_FAIL; }
+        if (read_stm(buf + n, cap - n, &got) < 0) { free(buf); return E_FAIL; }
         n += got;
         if (n < cap || cap == limit) break;
         size_t ncap = std::min(cap * 2, limit);

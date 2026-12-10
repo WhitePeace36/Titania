@@ -33,6 +33,7 @@
 #include <atomic>
 #include <unordered_set>
 #include <new>
+#include <errno.h>
 
 using namespace cr;
 
@@ -675,7 +676,12 @@ bool read_unix(const std::string &path, std::vector<BYTE> &out)
     if (fstat(fd, &st) || st.st_size > (1 << 30)) { close(fd); return false; }
     out.resize((size_t)st.st_size);
     size_t got = 0;
-    while (got < out.size()) { ssize_t r = read(fd, out.data() + got, out.size() - got); if (r <= 0) break; got += (size_t)r; }
+    while (got < out.size()) {
+        ssize_t r = read(fd, out.data() + got, out.size() - got);
+        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
     close(fd); out.resize(got);
     return true;
 }

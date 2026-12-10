@@ -1830,7 +1830,10 @@ static DWORD vm_write(void *addr, const void *buf, SIZE_T n, SIZE_T *done)
 /* ok bytes of [a, a + n) written through /proc/<pid>/mem (which writes through any protection: ok is what may be written) */
 static DWORD mem_write(int memfd, uintptr_t a, const void *buf, size_t ok, size_t n, SIZE_T *done)
 {
-    ssize_t w = ok ? pwrite(memfd, buf, ok, (off_t)a) : 0;
+    ssize_t w = 0;
+    if (ok) {
+        do { w = pwrite(memfd, buf, ok, (off_t)a); } while (w < 0 && errno == EINTR);
+    }
     if (w < 0) {   /* a kernel that does not write through the protection for us (proc_mem.force_override), or the source */
         int err = errno;
         if (done) *done = 0;
@@ -1846,7 +1849,8 @@ bool tt_proc_stopped(pid_t pid)
     char p[48]; snprintf(p, sizeof p, "/proc/%d/stat", (int)pid);
     int fd = open(p, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
-    char b[512]; ssize_t k = read(fd, b, sizeof b - 1);
+    char b[512]; ssize_t k;
+    do { k = read(fd, b, sizeof b - 1); } while (k < 0 && errno == EINTR);
     close(fd);
     if (k <= 0) return false;
     b[k] = 0;

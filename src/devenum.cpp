@@ -5549,5 +5549,8 @@ void tt_devenum_kick(void)
     __atomic_add_fetch(&sync_dirty_gen, 1, __ATOMIC_RELEASE);
     int fd = __atomic_load_n(&kick_fd, __ATOMIC_ACQUIRE);
     uint64_t one = 1;
-    if (fd >= 0 && write(fd, &one, 8) != 8) {}
+    if (fd >= 0) {
+        ssize_t r;
+        do { r = write(fd, &one, 8); } while (r < 0 && errno == EINTR);
+    }
 }

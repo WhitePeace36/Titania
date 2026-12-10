@@ -301,7 +301,9 @@ uintptr_t find_gap(uintptr_t lo, uintptr_t hi, SIZE_T size, SIZE_T align, bool t
     int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
     char buf[8192]; size_t have = 0; ssize_t r;
-    while (!done && (r = read(fd, buf + have, sizeof buf - have)) > 0) {
+    while (!done) {
+        do { r = read(fd, buf + have, sizeof buf - have); } while (r < 0 && errno == EINTR);
+        if (r <= 0) break;
         have += (size_t)r;
         char *l = buf, *end = buf + have, *nl;
         while ((nl = (char *)memchr(l, '\n', (size_t)(end - l)))) {   /* "start-end perms ..." */
@@ -758,7 +760,14 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
             DWORD e = tt_get_last_error();
             if (e != 193 /* ERROR_BAD_EXE_FORMAT */) return finish(from_error(e));
             char mz[2] = {};
-            return finish(pread(f->u.file.fd, mz, 2, 0) == 2 && mz[0] == 'M' && mz[1] == 'Z' ? ST_INVALID_IMAGE_FORMAT : ST_INVALID_IMAGE_NOT_MZ);
+            size_t got = 0;
+            while (got < 2) {
+                ssize_t r = pread(f->u.file.fd, mz + got, 2 - got, (off_t)got);
+                if (r < 0) { if (errno == EINTR) continue; break; }
+                if (r == 0) break;
+                got += (size_t)r;
+            }
+            return finish(got == 2 && mz[0] == 'M' && mz[1] == 'Z' ? ST_INVALID_IMAGE_FORMAT : ST_INVALID_IMAGE_NOT_MZ);
         }
         if (tt::Ref mo = tt::handle(h, TT_OBJ_MAPPING)) {
             forget_known_sec(mo.get());

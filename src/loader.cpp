@@ -11,6 +11,19 @@
 #include "builtin_image.h"
 #include <sys/random.h>
 #include <sys/uio.h>
+#include <errno.h>
+
+static ssize_t pread_eintr(int fd, void *buf, size_t n, off_t off)
+{
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = pread(fd, (uint8_t *)buf + got, n - got, off + (off_t)got);
+        if (r < 0) { if (errno == EINTR) continue; return -1; }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    return (ssize_t)got;
+}
 tt_module *tt_modules, *tt_main_module;
 unsigned tt_modlist_epoch, tt_modlist_readers[2];
 pthread_mutex_t tt_loader_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
@@ -2394,7 +2407,7 @@ void tt_builtin_file_back_base_dlls(void)
         static uint8_t buf[0x10000];   /* main PE thread only, once per process */
         for (size_t at = LAZY_TEXT_AT; same && at < map_len; at += sizeof buf) {
             size_t len = std::min(sizeof buf, map_len - at);
-            same = pread(fd, buf, len, (off_t)at) == (ssize_t)len && !memcmp(buf, loc.base + at, len);
+            same = pread_eintr(fd, buf, len, (off_t)at) == (ssize_t)len && !memcmp(buf, loc.base + at, len);
         }
         if (!same) {
             static bool told;
@@ -3385,9 +3398,9 @@ static void file_scan(const char *path, std::vector<std::string> &imports, std::
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
-    auto rd = [&](uint64_t off, void *b, size_t n) { return pread(fd, b, n, (off_t)off) == (ssize_t)n; };
+    auto rd = [&](uint64_t off, void *b, size_t n) { return pread_eintr(fd, b, n, (off_t)off) == (ssize_t)n; };
     uint8_t h[4096];
-    ssize_t hn = pread(fd, h, sizeof h, 0);
+    ssize_t hn = pread_eintr(fd, h, sizeof h, 0);
     uint32_t pe = hn >= 0x40 ? *(uint32_t *)(h + 0x3C) : 0;
     if (hn < 0x40 || h[0] != 'M' || h[1] != 'Z' || pe > (uint32_t)hn - 26 || memcmp(h + pe, "PE\0\0", 4)) { close(fd); return; }
     uint16_t nsec = *(uint16_t *)(h + pe + 6), optsz = *(uint16_t *)(h + pe + 20);
@@ -3410,7 +3423,7 @@ static void file_scan(const char *path, std::vector<std::string> &imports, std::
         uint32_t d[5];
         if (!rd(off, d, sizeof d) || !d[3] || !d[4]) break;
         uint64_t noff; char name[128] = "";
-        if (!file_off(d[3], noff) || pread(fd, name, sizeof name - 1, (off_t)noff) <= 0) continue;
+        if (!file_off(d[3], noff) || pread_eintr(fd, name, sizeof name - 1, (off_t)noff) <= 0) continue;
         imports.push_back(name);
     }
     /* RT_MANIFEST (24) / 2 / the first language: IMAGE_RESOURCE_DIRECTORY entries (id, data; the high bit of data: a
@@ -4469,7 +4482,7 @@ bool tt_loader::steam_redirect(tt_module *m, const char *path)
         int fd = open(path, O_RDONLY | O_CLOEXEC);
         IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)m->base;
         PE_ULONG_PTR *ib = &nt_headers(m->base)->OptionalHeader.ImageBase;
-        if (fd >= 0) { if (pread(fd, ib, sizeof *ib, (off_t)((uint8_t *)ib - m->base))) {} close(fd); }
+        if (fd >= 0) { (void)pread_eintr(fd, ib, sizeof *ib, (off_t)((uint8_t *)ib - m->base)); close(fd); }
         (void)dos;
     }
     tt_log("%s: %d exports redirected to lsteamclient.dll\n", m->name, n);

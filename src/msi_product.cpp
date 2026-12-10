@@ -359,7 +359,15 @@ static ustr fetch_url(const ustr &base, const ustr &name, bool &downloaded)
             bool ok = fd >= 0;
             char buf[65536];
             DWORD n = 0;
-            while (ok && rd(h, buf, sizeof buf, &n) && n) ok = write(fd, buf, n) == (ssize_t)n;
+            while (ok && rd(h, buf, sizeof buf, &n) && n) {
+                size_t off = 0;
+                while (off < n) {
+                    ssize_t w = write(fd, buf + off, n - off);
+                    if (w < 0) { if (errno == EINTR) continue; ok = false; break; }
+                    if (w == 0) { ok = false; break; }
+                    off += (size_t)w;
+                }
+            }
             if (fd >= 0) close(fd);
             if (ok) { out = wz(file); downloaded = true; } else delete_file_w(wz(file));
         }
@@ -1752,7 +1760,12 @@ static WINAPI UINT tt_MsiGetFileHashW(const WCHAR *path, DWORD opts, MSIFILEHASH
     EVP_DigestInit_ex(c, EVP_md5(), nullptr);
     uint8_t b[65536];
     ssize_t n;
-    while ((n = read(fd, b, sizeof b)) > 0) EVP_DigestUpdate(c, b, (size_t)n);
+    for (;;) {
+        n = read(fd, b, sizeof b);
+        if (n < 0) { if (errno == EINTR) continue; break; }
+        if (n == 0) break;
+        EVP_DigestUpdate(c, b, (size_t)n);
+    }
     close(fd);
     unsigned char md[16]; unsigned ml = 0;
     EVP_DigestFinal_ex(c, md, &ml);

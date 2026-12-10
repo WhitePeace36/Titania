@@ -33,6 +33,7 @@
 #include <unordered_map>
 #include <unistd.h>
 #include <new>
+#include <errno.h>
 
 using msi::api;
 using msi::ansi_to_u16;
@@ -482,7 +483,16 @@ bool read_file(const ustr &win, std::string &out, DWORD &err)
     if (st.st_size > (off_t)MAX_INF_SIZE) { close(fd); err = ERR_NOT_ENOUGH_MEMORY; return false; }
     char b[65536]; ssize_t r;
     out.clear();
-    while ((r = read(fd, b, sizeof b)) > 0) {
+    for (;;) {
+        r = read(fd, b, sizeof b);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            int e2 = errno;
+            close(fd);
+            err = tt_errno_to_win(e2);
+            return false;
+        }
+        if (r == 0) break;
         if (out.size() + (size_t)r > MAX_INF_SIZE) { close(fd); err = ERR_NOT_ENOUGH_MEMORY; return false; }   /* grew meanwhile */
         out.append(b, (size_t)r);
     }

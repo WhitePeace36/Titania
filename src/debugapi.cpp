@@ -53,6 +53,7 @@
 #include <linux/perf_event.h>
 #include <linux/hw_breakpoint.h>
 #include <vector>
+#include <time.h>
 
 /* zero-syscall read-probe helper via tt_peek_table (symmetric to tt_probe_write_range in titania.h) */
 static inline __attribute__((always_inline)) bool dbg_touch_read_byte(const void *a)
@@ -1082,7 +1083,23 @@ DWORD query_dead_exit_code(tt_object *o)
         if (exited) break;
         if (o->u.process.pidfd < 0) break;
         pollfd p = { o->u.process.pidfd, POLLIN, 0 };
-        if (poll(&p, 1, 10) > 0) {
+        struct timespec dl;
+        clock_gettime(CLOCK_MONOTONIC, &dl);
+        dl.tv_nsec += 10 * 1000000LL;
+        if (dl.tv_nsec >= 1000000000LL) { dl.tv_sec += 1; dl.tv_nsec -= 1000000000LL; }
+        int pr;
+        for (;;) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            int64_t rem_ns = (int64_t)(dl.tv_sec - now.tv_sec) * 1000000000LL + (dl.tv_nsec - now.tv_nsec);
+            if (rem_ns <= 0) { pr = 0; break; }
+            int64_t rem_ms = (rem_ns + 999999LL) / 1000000LL;
+            if (rem_ms > INT_MAX) rem_ms = INT_MAX;
+            pr = poll(&p, 1, (int)rem_ms);
+            if (pr < 0 && errno == EINTR) continue;
+            break;
+        }
+        if (pr > 0) {
             tt_spawn_sync_obj(o);
             break;
         }
@@ -1123,7 +1140,8 @@ struct AlertWakeGuard {
         while (__atomic_load_n(&me->msg_wake_busy, __ATOMIC_SEQ_CST) != 0) __builtin_ia32_pause();
         if (prev_fd1 && saw_wake) {
             uint64_t one = 1;
-            (void)!write(prev_fd1 - 1, &one, sizeof one);
+            ssize_t r;
+            do { r = write(prev_fd1 - 1, &one, sizeof one); } while (r < 0 && errno == EINTR);
         }
         close(alert_fd);
         alert_fd = -1;

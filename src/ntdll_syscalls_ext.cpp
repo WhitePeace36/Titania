@@ -2115,12 +2115,18 @@ static WINAPI NTSTATUS tt_NtQuerySystemEnvironmentValueEx(const UNICODE_STRING *
         return ST_VARIABLE_NOT_FOUND;
     }
     std::vector<BYTE> raw((size_t)fst.st_size);
-    ssize_t n = read(fd, raw.data(), raw.size());
+    size_t got = 0;
+    while (got < raw.size()) {
+        ssize_t r = read(fd, raw.data() + got, raw.size() - got);
+        if (r < 0) { if (errno == EINTR) continue; got = 0; break; }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
     close(fd);
-    if (n < 4) return ST_VARIABLE_NOT_FOUND;
+    if (got < 4) return ST_VARIABLE_NOT_FOUND;
     ULONG attr_v = 0;
     memcpy(&attr_v, raw.data(), 4);
-    ULONG data_sz = (ULONG)(n - 4);
+    ULONG data_sz = (ULONG)(got - 4);
     if (attribs) memcpy(attribs, &attr_v, sizeof attr_v);
     memcpy(len, &data_sz, sizeof data_sz);
     if (!buf || blen < data_sz) return ST_BUFFER_TOO_SMALL;

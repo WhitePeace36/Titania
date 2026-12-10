@@ -33,6 +33,7 @@
 #include <unordered_map>
 #include <vector>
 #include <new>
+#include <errno.h>
 
 bool tt_hb_peer_ok(int fd);   /* src/hbroker.cpp */
 ULONG tt_rpc_get_server_stack_size(void);   /* src/rpcrt4.cpp */
@@ -563,9 +564,15 @@ bool ep_lookup(const GUID &itf, uint16_t vmaj, Protseq ps, std::string *ep)
         int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         if (fd < 0) continue;
         char b[512];
-        ssize_t n = read(fd, b, sizeof b - 1);
+        size_t n = 0;
+        while (n < sizeof b - 1) {
+            ssize_t r = read(fd, b + n, sizeof b - 1 - n);
+            if (r < 0) { if (errno == EINTR) continue; n = 0; break; }
+            if (r == 0) break;
+            n += (size_t)r;
+        }
         close(fd);
-        if (n <= 0) continue;
+        if (n == 0) continue;
         b[n] = 0;
         /* bug (found by the test): process ids are reused (a dead registrant's id may belong to another process
          * now, always so in a new pid namespace): the registration counts only while its socket answers */
@@ -1180,7 +1187,14 @@ static LONG ep_register(const RPC_INTERFACE_ *spec, BindingVector *v, bool repla
         unlink(path.c_str());
         int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd < 0) return RPC_S_CANT_CREATE_ENDPOINT;
-        bool ok = write(fd, endpoint.c_str(), endpoint.size()) == (ssize_t)endpoint.size();
+        size_t off = 0;
+        bool ok = true;
+        while (off < endpoint.size()) {
+            ssize_t w = write(fd, endpoint.c_str() + off, endpoint.size() - off);
+            if (w < 0) { if (errno == EINTR) continue; ok = false; break; }
+            if (w == 0) { ok = false; break; }
+            off += (size_t)w;
+        }
         close(fd);
         if (!ok) return RPC_S_CANT_CREATE_ENDPOINT;
     }

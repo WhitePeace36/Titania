@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <new>
+#include <errno.h>
 
 using namespace msi;
 
@@ -485,7 +486,12 @@ static UINT record_set_stream(DWORD h, UINT i, const char *upath, bool reset)
     auto b = std::make_shared<Blob>();
     char buf[65536];
     ssize_t n;
-    while ((n = read(fd, buf, sizeof buf)) > 0) b->data.insert(b->data.end(), buf, buf + n);
+    for (;;) {
+        n = read(fd, buf, sizeof buf);
+        if (n < 0) { if (errno == EINTR) continue; break; }
+        if (n == 0) break;
+        b->data.insert(b->data.end(), buf, buf + n);
+    }
     close(fd);
     Field f; f.k = Field::STREAM; f.blob = b;
     r->f[i] = f;

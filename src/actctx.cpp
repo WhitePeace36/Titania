@@ -441,7 +441,13 @@ static void write_new(const std::string &path, const std::string &body)
 {
     int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     if (fd < 0) return;
-    ssize_t w = write(fd, body.data(), body.size()); (void)w;
+    size_t off = 0;
+    while (off < body.size()) {
+        ssize_t w = write(fd, body.data() + off, body.size() - off);
+        if (w < 0) { if (errno == EINTR) continue; break; }
+        if (w == 0) break;
+        off += (size_t)w;
+    }
     close(fd);
 }
 /* the key's trailing hash: Windows hashes the identity with its own function; lookups match the identity, so any

@@ -893,7 +893,9 @@ void ctrl_signal(int sig, siginfo_t *si, void *)
     if (__atomic_load_n(&ctrl_ready, __ATOMIC_ACQUIRE)) {
         if (!generated && __atomic_fetch_add(&ctrl_pending, 1, __ATOMIC_ACQ_REL) > 0) ctrl_default_end();   /* escalation */
         if (!generated) ev |= CTRL_EV_COUNTED;
-        if (write(ctrl_pipe[1], &ev, 1) != 1 && !generated) __atomic_fetch_sub(&ctrl_pending, 1, __ATOMIC_ACQ_REL);   /* full: dropped */
+        ssize_t w;
+        do { w = write(ctrl_pipe[1], &ev, 1); } while (w < 0 && errno == EINTR);
+        if (w != 1 && !generated) __atomic_fetch_sub(&ctrl_pending, 1, __ATOMIC_ACQ_REL);   /* full: dropped */
         errno = e;
         return;
     }

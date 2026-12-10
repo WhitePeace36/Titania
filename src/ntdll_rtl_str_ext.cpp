@@ -180,11 +180,17 @@ static void bsd_load_file_locked(const std::string &path)
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
     BYTE tmp[BSD_FILE_SIZE];
-    ssize_t n = read(fd, tmp, sizeof(tmp));
+    size_t got = 0;
+    while (got < sizeof(tmp)) {
+        ssize_t r = read(fd, tmp + got, sizeof(tmp) - got);
+        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
     close(fd);
-    if (n >= 16) {
+    if (got >= 16) {
         memset(g_bsd_data, 0, sizeof(g_bsd_data));
-        memcpy(g_bsd_data, tmp, (size_t)n);
+        memcpy(g_bsd_data, tmp, got);
     }
 }
 
@@ -196,7 +202,8 @@ static void bsd_flush_file_locked(const std::string &path)
     size_t written = 0;
     while (written < sizeof(g_bsd_data)) {
         ssize_t r = write(fd, g_bsd_data + written, sizeof(g_bsd_data) - written);
-        if (r <= 0) break;
+        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r == 0) break;
         written += (size_t)r;
     }
     close(fd);
