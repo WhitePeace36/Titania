@@ -174,7 +174,7 @@ static WINAPI NTSTATUS tt_RtlAppendAsciizToString(STRING_ *dst, const char *src)
     size_t avail = dst->MaximumLength >= dst->Length ? (size_t)(dst->MaximumLength - dst->Length) : 0;
     size_t n = 0;
     if (!tt_safe_strnlen(src, 1, avail + 1, &n)) return ST_ACCESS_VIOLATION;
-    if (n > avail) return ST_BUFFER_TOO_SMALL;
+    if (n + dst->Length > dst->MaximumLength) return ST_BUFFER_TOO_SMALL;
     if (n && !dst->Buffer) return ST_INVALID_PARAMETER;
     if (n) memmove(dst->Buffer + dst->Length, src, n);
     dst->Length = (USHORT)(dst->Length + n);

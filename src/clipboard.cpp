@@ -1366,7 +1366,8 @@ static WINAPI int tt_GetClipboardFormatNameA(UINT fmt, LPSTR buf, int n)
 {
     WCHAR w[256];
     if (!tt_GetClipboardFormatNameW(fmt, w, 256) || !buf || n <= 0) return 0;
-    tt_utf16_to_acp(w, -1, buf, n);
+    int r = tt_utf16_to_acp(w, -1, buf, n);
+    if (r <= 0) buf[n - 1] = 0;
     size_t len = 0;
     tt_safe_strnlen(buf, 1, (size_t)n, &len);
     return (int)len;
