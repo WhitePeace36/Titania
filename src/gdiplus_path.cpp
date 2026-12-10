@@ -20,10 +20,29 @@ namespace {
 struct FpMaskGuard {
 #if defined(__SSE__)
     unsigned int saved_;
-    FpMaskGuard() : saved_(_mm_getcsr()) { _mm_setcsr(saved_ | 0x1f80u); }
-    ~FpMaskGuard() { _mm_setcsr(saved_); }
+#if defined(__i386__)
+    uint16_t saved_fcw_;
+#endif
+    FpMaskGuard() : saved_(_mm_getcsr())
+    {
+        _mm_setcsr(saved_ | 0x1f80u);
+#if defined(__i386__)
+        __asm__ volatile("fnstcw %0" : "=m"(saved_fcw_));
+        uint16_t masked = (uint16_t)(saved_fcw_ | 0x003fu);
+        __asm__ volatile("fldcw %0" : : "m"(masked));
+#endif
+    }
+    ~FpMaskGuard()
+    {
+#if defined(__i386__)
+        if ((saved_fcw_ & 0x003fu) != 0x003fu) __asm__ volatile("fnclex");
+        __asm__ volatile("fldcw %0" : : "m"(saved_fcw_));
+#endif
+        _mm_setcsr(saved_);
+    }
 #endif
 };
+static inline REAL safe_flatness(REAL f) { return (f >= 0.01f) ? f : 0.01f; }
 struct GpPathData_ { INT Count; GpPointF *Points; BYTE *Types; };
 
 inline bool same(const GpPointF &a, const GpPointF &b) { return a.X == b.X && a.Y == b.Y; }
@@ -503,6 +522,7 @@ static WINAPI GpStatus tt_GdipTransformPath(GpPath *p, GpMatrix *m)
 {
     if (!p) return InvalidParameter;
     if (!m) return Ok;
+    FpMaskGuard fp_guard;
     for (GpPointF &q : p->pts) q = xf(*m, q.X, q.Y);
     return Ok;
 }
@@ -522,9 +542,10 @@ static WINAPI GpStatus tt_GdipFlattenPath(GpPath *p, GpMatrix *m, REAL flatness)
 {
     if (!p) return InvalidParameter;
     if (p->pts.empty()) return Ok;
+    FpMaskGuard fp_guard;
     std::vector<Poly> figs;
     std::vector<bool> closed;
-    flatten(*p, m ? *m : GpMatrix(), std::max(flatness, 0.01f), figs, &closed);
+    flatten(*p, m ? *m : GpMatrix(), safe_flatness(flatness), figs, &closed);
     bool nf = p->newfig;
     *p = figs_to_path(figs, closed, p->fill);
     p->newfig = nf;
@@ -653,9 +674,10 @@ static WINAPI GpStatus tt_GdipWidenPath(GpPath *p, GpPen *pen, GpMatrix *m, REAL
 {
     if (!p || !pen) return InvalidParameter;
     if (p->pts.empty()) return OutOfMemory;   /* Windows */
+    FpMaskGuard fp_guard;
     std::vector<Poly> figs, outline;
     std::vector<bool> closed;
-    flatten(*p, m ? *m : GpMatrix(), std::max(flatness, 0.01f), figs, &closed);
+    flatten(*p, m ? *m : GpMatrix(), safe_flatness(flatness), figs, &closed);
     REAL w = widen_width(pen);
     dash_figs(pen, w, figs, closed);
     widen_figs(figs, closed, w, outline);
@@ -666,6 +688,7 @@ static WINAPI GpStatus tt_GdipWidenPath(GpPath *p, GpPen *pen, GpMatrix *m, REAL
 static WINAPI GpStatus tt_GdipGetPathWorldBounds(GpPath *p, GpRectF *r, const GpMatrix *m, const GpPen *pen)
 {
     if (!p || !r) return InvalidParameter;
+    FpMaskGuard fp_guard;
     if (!path_bounds(*p, m, r)) return Ok;
     if (pen) {
         REAL hw = widen_width(pen) / 2;
@@ -1013,6 +1036,7 @@ static WINAPI GpStatus tt_GdipWarpPath(GpPath *p, GpMatrix *m, const GpPointF *p
     if (n != 3 && n != 4) return InvalidParameter;
     if (mode != 0 && mode != 1) return InvalidParameter;
     if (p->pts.empty()) return Ok;
+    FpMaskGuard fp_guard;
     if (w == 0 || h == 0) return InvalidParameter;
     GpPointF q[4] = { pts[0], pts[1], pts[2], n == 4 ? pts[3] : GpPointF{ pts[1].X + pts[2].X - pts[0].X, pts[1].Y + pts[2].Y - pts[0].Y } };
     /* unit square -> quad (Heckbert): (0,0) q0, (1,0) q1, (0,1) q2, (1,1) q3 */
@@ -1031,7 +1055,7 @@ static WINAPI GpStatus tt_GdipWarpPath(GpPath *p, GpMatrix *m, const GpPointF *p
     }
     std::vector<Poly> figs;
     std::vector<bool> closed;
-    flatten(*p, m ? *m : GpMatrix(), std::max(flatness, 0.01f), figs, &closed);
+    flatten(*p, m ? *m : GpMatrix(), safe_flatness(flatness), figs, &closed);
     for (Poly &f : figs)
         for (GpPointF &pt : f) {
             double u = (pt.X - x) / w, v = (pt.Y - y) / h;

@@ -56,6 +56,10 @@ static void test_nls_safety(void)
     CHECK(cw == 0 && GetLastError() == ERROR_INVALID_PARAMETER, "CompareStringW(bad) got %d gle=%lu", cw, GetLastError());
     CHECK(lstrcmpW(badw, L"abc") == 0, "lstrcmpW(bad) did not return 0");
     CHECK(lstrcmpA(bada, "abc") == 0, "lstrcmpA(bad) did not return 0");
+    WCHAR lcout[16] = {0};
+    SetLastError(0);
+    int lm = LCMapStringW(LOCALE_USER_DEFAULT, LCMAP_UPPERCASE, badw, -1, lcout, 16);
+    CHECK(lm == 0 && GetLastError() == ERROR_INVALID_PARAMETER, "LCMapStringW(bad) got %d gle=%lu", lm, GetLastError());
 }
 
 /* ---- 2. shlwapi IStream_* helpers ---- */
@@ -143,6 +147,8 @@ static void test_gdiplus_flatten_fp(void)
             pAddBez(path, nanv, nanv, nanv, nanv, nanv, nanv, nanv, nanv);
             st = pFlat(path, NULL, 0.25f);
             CHECK(st == 0, "GdipFlattenPath(NAN) failed (%d)", st);
+            st = pFlat(path, NULL, nanv);
+            CHECK(st == 0, "GdipFlattenPath(NAN flatness) failed (%d)", st);
             pDel(path);
         }
         if (pCtrl) pCtrl(NULL, saved, 0x0008001eu);
@@ -232,6 +238,42 @@ static void test_devenum_dsound_moniker(void)
             VariantClear(&v);
             hr = IPropertyBag_Read(bag, L"DSGuid", &v, NULL);
             CHECK(hr == S_OK && V_VT(&v) == VT_BSTR && V_BSTR(&v) != NULL, "DSGuid read failed hr=0x%08lx", (unsigned long)hr);
+            VariantClear(&v);
+            IPropertyBag_Release(bag);
+        }
+        IMoniker_Release(mon);
+    }
+    WCHAR name_nospace[] = L"@device:cm:{E0F158E1-CB04-11D0-BD4E-00A0C911CE86}\\DirectSound:{00000000-0000-0000-0000-000000000000}";
+    mon = NULL; eaten = 0;
+    hr = ((pParse_t)pv[3])(parser, NULL, name_nospace, &eaten, &mon);
+    CHECK(hr == S_OK && mon != NULL, "ParseDisplayName(DirectSound:{GUID} no space) hr=0x%08lx", (unsigned long)hr);
+    if (mon) {
+        IPropertyBag *bag = NULL;
+        hr = IMoniker_BindToStorage(mon, NULL, NULL, &kIID_IPropertyBag, (void **)&bag);
+        CHECK(hr == S_OK && bag != NULL, "BindToStorage(no-space) hr=0x%08lx", (unsigned long)hr);
+        if (bag) {
+            VARIANT v; VariantInit(&v);
+            hr = IPropertyBag_Read(bag, L"FriendlyName", &v, NULL);
+            CHECK(hr == S_OK && V_VT(&v) == VT_BSTR && V_BSTR(&v) != NULL && wcscmp(V_BSTR(&v), L"Default DirectSound Device") == 0,
+                  "no-space FriendlyName failed hr=0x%08lx", (unsigned long)hr);
+            VariantClear(&v);
+            IPropertyBag_Release(bag);
+        }
+        IMoniker_Release(mon);
+    }
+
+    WCHAR name_desc[] = L"@device:cm:{E0F158E1-CB04-11D0-BD4E-00A0C911CE86}\\DirectSound: Primary Sound Driver";
+    mon = NULL; eaten = 0;
+    hr = ((pParse_t)pv[3])(parser, NULL, name_desc, &eaten, &mon);
+    CHECK(hr == S_OK && mon != NULL, "ParseDisplayName(DirectSound: <desc>) hr=0x%08lx", (unsigned long)hr);
+    if (mon) {
+        IPropertyBag *bag = NULL;
+        hr = IMoniker_BindToStorage(mon, NULL, NULL, &kIID_IPropertyBag, (void **)&bag);
+        CHECK(hr == S_OK && bag != NULL, "BindToStorage(desc) hr=0x%08lx", (unsigned long)hr);
+        if (bag) {
+            VARIANT v; VariantInit(&v);
+            hr = IPropertyBag_Read(bag, L"FriendlyName", &v, NULL);
+            CHECK(hr == S_OK && V_VT(&v) == VT_BSTR && V_BSTR(&v) != NULL, "desc FriendlyName failed hr=0x%08lx", (unsigned long)hr);
             VariantClear(&v);
             IPropertyBag_Release(bag);
         }
@@ -419,6 +461,33 @@ static void test_uia_scoped_cache(void)
             if (sa) SafeArrayDestroy(sa);
             if (ts) SysFreeString(ts);
             pRel(hnode);
+        }
+
+        /* H3: Cyclic provider tree with TreeScope_Descendants must terminate without hanging or duplicating */
+        struct MockUiaProv cyc_child = { k_mu_vtbl, k_mf_vtbl, NULL, NULL, NULL, L"CycChild" };
+        struct MockUiaProv cyc_root  = { k_mu_vtbl, k_mf_vtbl, NULL, &cyc_child, NULL, L"CycRoot" };
+        cyc_child.parent = &cyc_root;
+        cyc_child.first_child = &cyc_root;
+        cyc_child.next_sib = &cyc_child;
+        void *hcyc = NULL;
+        hr = pFromProv(&cyc_root, &hcyc);
+        CHECK(hr == S_OK && hcyc != NULL, "UiaNodeFromProvider(cyclic) hr=0x%08lx", (unsigned long)hr);
+        if (hcyc) {
+            struct UiaCacheReq_632 cr;
+            memset(&cr, 0, sizeof(cr));
+            cr.Scope = 4; /* TreeScope_Descendants */
+            SAFEARRAY *sa = NULL;
+            BSTR ts = NULL;
+            hr = pCache(hcyc, &cr, 0, NULL, &sa, &ts);
+            CHECK(hr == S_OK && sa != NULL && ts != NULL, "UiaGetUpdatedCache(cyclic Descendants) hr=0x%08lx", (unsigned long)hr);
+            if (sa) {
+                LONG ub = -1;
+                SafeArrayGetUBound(sa, 1, &ub);
+                CHECK(ub == 0, "cyclic Descendants should visit CycChild once (ub==0), got %ld", ub);
+                SafeArrayDestroy(sa);
+            }
+            if (ts) SysFreeString(ts);
+            pRel(hcyc);
         }
     }
     FreeLibrary(hu);

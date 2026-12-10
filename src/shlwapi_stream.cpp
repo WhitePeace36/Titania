@@ -207,18 +207,50 @@ static WINAPI HRESULT tt_SHCreateStreamOnFileA(const char *file, DWORD mode, ISt
 }
 
 /* IStream_Read / IStream_Write: all of it or E_FAIL */
+static inline __attribute__((always_inline)) bool shl_peek_byte(uintptr_t a)
+{
+    __asm__ goto("1: cmpb $0, (%0)\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[bad] - .\n.popsection\n"
+                 : : "r"(a) : "cc" : bad);
+    return true;
+bad:
+    return false;
+}
+static inline __attribute__((always_inline)) bool shl_poke_byte(uintptr_t a)
+{
+    __asm__ goto("1: lock orb $0, (%0)\n"
+                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[bad] - .\n.popsection\n"
+                 : : "r"(a) : "cc", "memory" : bad);
+    return true;
+bad:
+    return false;
+}
+static inline bool shl_probe_pages(const void *p, size_t n, bool write)
+{
+    if (!n) return true;
+    if (!p) return false;
+    uintptr_t a = (uintptr_t)p, end = a + (n - 1);
+    if (end < a) return false;
+    for (;;) {
+        if (!(write ? shl_poke_byte(a) : shl_peek_byte(a))) return false;
+        uintptr_t next = (a | 4095u) + 1u;
+        if (!next || next > end) return true;
+        a = next;
+    }
+}
 static inline bool istream_slot_ok(const IStream_ *s, size_t slot)
 {
     void *vt = nullptr, *fn = nullptr;
     uint8_t b = 0;
     if (!s || !tt_peek_ptr(s, &vt) || !vt) return false;
-    if (!tt_mem_readable(vt, (slot + 1) * sizeof(void *))) return false;
-    return tt_peek_ptr((const char *)vt + slot * sizeof(void *), &fn) && fn && tt_peek_u8(fn, &b);
+    size_t off = slot * sizeof(void *);
+    if ((uintptr_t)vt > UINTPTR_MAX - (off + sizeof(void *))) return false;
+    return tt_peek_ptr((const char *)vt + off, &fn) && fn && tt_peek_u8(fn, &b);
 }
 static WINAPI HRESULT tt_IStream_Read(IStream_ *s, void *buf, ULONG n)
 {
     if (!istream_slot_ok(s, 3)) return E_INVALIDARG;
-    if (n && (!buf || !tt_mem_writable(buf, n))) return E_INVALIDARG;
+    if (n && (!buf || !shl_probe_pages(buf, n, true))) return E_INVALIDARG;
     ULONG got = 0;
     HRESULT hr = s->Read(buf, n, &got);
     return SUCCEEDED(hr) && got != n ? E_FAIL : hr;
@@ -226,7 +258,7 @@ static WINAPI HRESULT tt_IStream_Read(IStream_ *s, void *buf, ULONG n)
 static WINAPI HRESULT tt_IStream_Write(IStream_ *s, const void *buf, ULONG n)
 {
     if (!istream_slot_ok(s, 4)) return E_INVALIDARG;
-    if (n && (!buf || !tt_mem_readable(buf, n))) return E_INVALIDARG;
+    if (n && (!buf || !shl_probe_pages(buf, n, false))) return E_INVALIDARG;
     ULONG put_ = 0;
     HRESULT hr = s->Write(buf, n, &put_);
     return SUCCEEDED(hr) && put_ != n ? E_FAIL : hr;
@@ -239,7 +271,7 @@ static WINAPI HRESULT tt_IStream_Reset(IStream_ *s)
 static WINAPI HRESULT tt_IStream_Size(IStream_ *s, uint64_t *size)
 {
     if (!istream_slot_ok(s, 12)) return E_INVALIDARG;
-    if (size && !tt_mem_writable(size, sizeof *size)) return E_POINTER;
+    if (size && !shl_probe_pages(size, sizeof *size, true)) return E_POINTER;
     STATSTG_ st{};
     HRESULT hr = s->Stat(&st, 1 /* STATFLAG_NONAME */);
     if (SUCCEEDED(hr) && size) *size = st.cbSize;
@@ -252,9 +284,10 @@ static WINAPI BOOL tt_SHIsEmptyStream(IStream_ *s)
     if (!istream_slot_ok(s, 12)) return FALSE;
     STATSTG_ st{};
     if (SUCCEEDED(s->Stat(&st, 1))) return st.cbSize == 0;
+    if (!istream_slot_ok(s, 3)) return TRUE;
     DWORD d; ULONG got = 0;
     if (FAILED(s->Read(&d, sizeof d, &got)) || got != sizeof d) return TRUE;
-    s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+    if (istream_slot_ok(s, 5)) s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
     return FALSE;
 }
 

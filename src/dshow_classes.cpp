@@ -1996,22 +1996,32 @@ public:
                 typedef HRESULT (WINAPI *ds_enum_t)(ds_cb_t, void *);
                 if (auto fn = (ds_enum_t)tt_builtin_lookup("dsound", "DirectSoundEnumerateW"))
                     fn(&DsEnum::cb, &ds_devs);
-                bool ds_prefix = inst.size() >= 13 && u16_ieq(inst.substr(0, 13), u"DirectSound: ");
+                bool ds_prefix = inst.size() >= 12 && u16_ieq(inst.substr(0, 12), u"DirectSound:");
+                size_t ds_off = ds_prefix ? 12 : 0;
+                if (ds_prefix && ds_off < inst.size() && inst[ds_off] == u' ') ds_off++;
                 GUID ds_guid = GUID_NULL_;
                 bool matched_ds = false;
                 std::u16string friendly;
-                if (ds_prefix && inst.size() >= 51 && parse_guid_u16(inst, 13, &ds_guid)) {
+                if (ds_prefix && inst.size() - ds_off >= 38 && parse_guid_u16(inst, ds_off, &ds_guid)) {
                     matched_ds = true;
-                    for (const auto &d : ds_devs) {
-                        if (d.guid == ds_guid) { friendly = d.name; break; }
+                    if (ds_guid == GUID_NULL_) {
+                        friendly = u"Default DirectSound Device";
+                    } else {
+                        for (const auto &d : ds_devs) {
+                            if (d.guid == ds_guid && !d.name.empty()) {
+                                friendly = u"DirectSound: " + d.name;
+                                break;
+                            }
+                        }
+                        if (friendly.empty()) friendly = inst;
                     }
-                    if (friendly.empty()) friendly = (ds_guid == GUID_NULL_) ? u"Default DirectSound Device" : inst;
                 } else {
+                    std::u16string tail = ds_prefix ? inst.substr(ds_off) : inst;
                     for (const auto &d : ds_devs) {
-                        if (!d.name.empty() && u16_ieq(inst, d.name.c_str())) {
+                        if (!d.name.empty() && (u16_ieq(tail, d.name.c_str()) || u16_ieq(inst, d.name.c_str()))) {
                             matched_ds = true;
                             ds_guid = d.guid;
-                            friendly = d.name;
+                            friendly = u"DirectSound: " + d.name;
                             break;
                         }
                     }
@@ -2472,14 +2482,17 @@ static bool parse_wave_header_mt(const std::vector<BYTE> &buf, AM_MEDIA_TYPE *mt
         DWORD csz = 0;
         memcpy(&csz, buf.data() + off + 4, 4);
         size_t data_off = off + 8;
-        if (memcmp(buf.data() + off, "fmt ", 4) == 0 && csz >= 16 && data_off + csz <= buf.size()) {
+        if (csz > buf.size() - data_off) break;
+        if (memcmp(buf.data() + off, "fmt ", 4) == 0 && csz >= 16) {
             DWORD cb = csz < sizeof(WAVEFORMATEX_DS) ? (DWORD)sizeof(WAVEFORMATEX_DS) : csz;
             if (cb > 4096) cb = 4096;
             BYTE *pb = (BYTE *)tt_heap_alloc(cb, true);
             if (!pb) return false;
             memcpy(pb, buf.data() + data_off, csz < cb ? csz : cb);
-            WORD tag = 0;
-            memcpy(&tag, pb, 2);
+            auto *wf = (WAVEFORMATEX_DS *)pb;
+            WORD max_extra = (WORD)(cb - sizeof(WAVEFORMATEX_DS));
+            if (wf->cbSize > max_extra) wf->cbSize = max_extra;
+            WORD tag = wf->wFormatTag;
             mt->majortype = MEDIATYPE_Audio;
             mt->subtype = (tag == 1) ? MEDIASUBTYPE_PCM : GUID{ (DWORD)tag, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
             mt->bFixedSizeSamples = TRUE;

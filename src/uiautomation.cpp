@@ -1883,9 +1883,35 @@ HRESULT build_scoped_cache(void *root, int scope, const UiaCondition_ *view_cond
 
     std::vector<void *> nodes;
     std::u16string ts;
+    struct NodeKey {
+        uintptr_t prov;
+        uintptr_t hwnd;
+        bool operator==(const NodeKey &o) const { return prov == o.prov && hwnd == o.hwnd; }
+    };
+    struct NodeKeyHash {
+        size_t operator()(const NodeKey &k) const { return (size_t)(k.prov ^ (k.hwnd * 0x9e3779b9u)); }
+    };
+    std::unordered_set<NodeKey, NodeKeyHash> seen;
+    int visited = 0;
+    auto node_key = [](void *h) -> NodeKey {
+        UiaNode *u = acquire_node(h);
+        if (!u) return { 0, 0 };
+        NodeKey k{ u->prov_holder ? (uintptr_t)u->prov_holder->prov : 0, (uintptr_t)u->hwnd };
+        tt_UiaNodeRelease(u);
+        return k;
+    };
 
     auto walk = [&](auto &&self, void *cur, int depth) -> void {
-        if (nodes.size() >= 256) return;
+        if (nodes.size() >= 256 || visited >= 1024) return;
+        UiaNode *n = acquire_node(cur);
+        if (!n) return;
+        NodeKey key{ n->prov_holder ? (uintptr_t)n->prov_holder->prov : 0, (uintptr_t)n->hwnd };
+        if ((key.prov || key.hwnd) && !seen.insert(key).second) {
+            tt_UiaNodeRelease(n);
+            return;
+        }
+        ++visited;
+
         bool want_self = (depth == 0) ? ((scope & Scope_Element) != 0)
                                       : ((depth == 1 && (scope & Scope_Children)) || (depth >= 1 && (scope & Scope_Descendants)));
         bool self_ok = want_self && (depth == 0 || !view_cond || eval_condition(cur, view_cond, 0));
@@ -1893,12 +1919,10 @@ HRESULT build_scoped_cache(void *root, int scope, const UiaCondition_ *view_cond
                                       : ((scope & Scope_Descendants) != 0 && depth < 32);
 
         if (self_ok) {
-            if (UiaNode *n = acquire_node(cur)) {
-                nodes.push_back(n);
-                ts.push_back(u'P');
-            } else {
-                self_ok = false;
-            }
+            nodes.push_back(n);
+            ts.push_back(u'P');
+        } else {
+            tt_UiaNodeRelease(n);
         }
         if (want_kids) {
             size_t before = nodes.size();
@@ -1906,7 +1930,13 @@ HRESULT build_scoped_cache(void *root, int scope, const UiaCondition_ *view_cond
             size_t ts_mark = ts.size();
             void *ch = navigate_one_step(cur, Nav_FirstChild);
             int guard = 0;
-            while (ch && guard++ < 256 && nodes.size() < 256) {
+            while (ch && guard++ < 256 && nodes.size() < 256 && visited < 1024) {
+                NodeKey ck = node_key(ch);
+                if ((ck.prov || ck.hwnd) && seen.count(ck)) {
+                    tt_UiaNodeRelease(ch);
+                    ch = nullptr;
+                    break;
+                }
                 self(self, ch, depth + 1);
                 void *nx = navigate_one_step(ch, Nav_NextSibling);
                 tt_UiaNodeRelease(ch);
@@ -1926,8 +1956,10 @@ HRESULT build_scoped_cache(void *root, int scope, const UiaCondition_ *view_cond
     walk(walk, root, 0);
 
     if (nodes.empty()) {
+        BSTR empty_bstr = bstr_lit(u"");
+        if (!empty_bstr) return E_OUTOFMEMORY;
         *out_req = nullptr;
-        *tree_struct = bstr_lit(u"");
+        *tree_struct = empty_bstr;
         return S_OK;
     }
 

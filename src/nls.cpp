@@ -1093,19 +1093,24 @@ int nls_probe_w(const WCHAR *s, int len, bool *truncated)
     if (truncated) *truncated = false;
     if (!s) return -1;
     if (len == 0) return 0;
+    uintptr_t base = (uintptr_t)s;
     if (len > 0) {
-        size_t bytes = 0;
-        if (tt::checked_mul((size_t)len, sizeof(WCHAR), &bytes) && tt_mem_readable(s, bytes))
-            return len;
         int n = 0;
         while (n < len) {
-            WCHAR c = 0;
-            if (!tt_peek_u16(s + n, &c)) {
+            size_t off = (size_t)n * sizeof(WCHAR);
+            if (off > UINTPTR_MAX - base || base + off > UINTPTR_MAX - (sizeof(WCHAR) - 1)) {
                 if (n == 0) return -1;
                 if (truncated) *truncated = true;
                 return n;
             }
-            size_t room = (4096u - ((uintptr_t)(s + n) & 4095u)) / sizeof(WCHAR);
+            uintptr_t cur = base + off;
+            WCHAR c = 0;
+            if (!tt_peek_u16((const void *)cur, &c)) {
+                if (n == 0) return -1;
+                if (truncated) *truncated = true;
+                return n;
+            }
+            size_t room = (4096u - (cur & 4095u)) / sizeof(WCHAR);
             size_t left = (size_t)(len - n);
             if (room == 0) { n++; continue; }
             if (room > left) room = left;
@@ -1115,13 +1120,17 @@ int nls_probe_w(const WCHAR *s, int len, bool *truncated)
     }
     int n = 0;
     while (n < 0x3fffffff) {
+        size_t off = (size_t)n * sizeof(WCHAR);
+        if (off > UINTPTR_MAX - base || base + off > UINTPTR_MAX - (sizeof(WCHAR) - 1)) return -1;
+        uintptr_t cur = base + off;
         WCHAR c = 0;
-        if (!tt_peek_u16(s + n, &c)) return -1;
+        if (!tt_peek_u16((const void *)cur, &c)) return -1;
         if (!c) return n;
-        size_t room = (4096u - ((uintptr_t)(s + n) & 4095u)) / sizeof(WCHAR);
+        size_t room = (4096u - (cur & 4095u)) / sizeof(WCHAR);
         if (room == 0) { n++; continue; }
+        const WCHAR *p = (const WCHAR *)cur;
         size_t i = 0;
-        while (i < room && s[n + (int)i]) i++;
+        while (i < room && p[i]) i++;
         n += (int)i;
         if (i < room) return n;
     }
@@ -1131,14 +1140,32 @@ int nls_probe_a(const char *s, int len)
 {
     if (!s) return -1;
     if (len == 0) return 0;
-    if (len > 0) return tt_mem_readable(s, (size_t)len) ? len : -1;
+    uintptr_t base = (uintptr_t)s;
+    if (len > 0) {
+        int n = 0;
+        while (n < len) {
+            size_t off = (size_t)n;
+            if (off > UINTPTR_MAX - base) return -1;
+            uintptr_t cur = base + off;
+            uint8_t c = 0;
+            if (!tt_peek_u8((const void *)cur, &c)) return -1;
+            size_t room = 4096u - (cur & 4095u);
+            size_t left = (size_t)(len - n);
+            if (room > left) room = left;
+            n += (int)room;
+        }
+        return n;
+    }
     int n = 0;
     while (n < 0x3fffffff) {
+        size_t off = (size_t)n;
+        if (off > UINTPTR_MAX - base) return -1;
+        uintptr_t cur = base + off;
         uint8_t c = 0;
-        if (!tt_peek_u8(s + n, &c)) return -1;
+        if (!tt_peek_u8((const void *)cur, &c)) return -1;
         if (!c) return n;
-        size_t room = 4096u - ((uintptr_t)(s + n) & 4095u);
-        size_t k = strnlen(s + n, room);
+        size_t room = 4096u - (cur & 4095u);
+        size_t k = strnlen((const char *)cur, room);
         n += (int)k;
         if (k < room) return n;
     }
@@ -1350,7 +1377,10 @@ int tt_nls_case(const tt_nls_locale *l, bool upper, const WCHAR *s, int len, WCH
 static int lcmap(const tt_nls_locale *L, DWORD flags, const WCHAR *s, int sl, WCHAR *d, int dl)
 {
     if (!s || !sl || dl < 0 || (dl && !d)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (sl < 0) sl = (int)tt_wcslen(s) + 1;
+    bool trunc = false;
+    int pr = nls_probe_w(s, sl < 0 ? -1 : sl, &trunc);
+    if (pr < 0 || trunc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    sl = sl < 0 ? pr + 1 : pr;
     flags &= ~USE_CP_ACP;
     if (flags & LCMAP_SORTKEY) {
         if ((const void *)s == (const void *)d || (flags & ~(COMPARE_FLAGS | LCMAP_SORTKEY))) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
@@ -1596,10 +1626,10 @@ static WINAPI int tt_CompareStringW(DWORD lcid, DWORD flags, const WCHAR *a, int
 /* the A functions take the ANSI code page */
 struct wide_tmp {
     WCHAR sbuf[256]; std::vector<WCHAR> heap; WCHAR *p = nullptr; int n = 0;
-    bool set(const char *s, int len) {
+    bool set(const char *s, int len, bool include_nul = false) {
         int r = nls_probe_a(s, len < 0 ? -1 : len);
         if (r < 0) return false;
-        len = r;
+        len = (len < 0 && include_nul) ? r + 1 : r;
         int need = tt_acp_to_utf16(s, len, nullptr, 0);
         if (need < 0) return false;
         p = need <= 256 ? sbuf : (heap.resize((size_t)need + 1), heap.data());
@@ -1635,8 +1665,7 @@ static WINAPI int tt_LCMapStringA(DWORD lcid, DWORD flags, const char *s, int sl
     if (!l) return 0;
     if (s == d && (flags & LCMAP_SORTKEY)) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
     wide_tmp w;
-    int sl_probed = sl < 0 ? nls_probe_a(s, -1) : nls_probe_a(s, sl);
-    if (sl_probed < 0 || !w.set(s, sl < 0 ? sl_probed + 1 : sl_probed)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!w.set(s, sl, true)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (flags & LCMAP_SORTKEY) return lcmap(l, flags, w.p, w.n, (WCHAR *)d, dl);
     int n = lcmap(l, flags, w.p, w.n, nullptr, 0);
     if (!n) return 0;
