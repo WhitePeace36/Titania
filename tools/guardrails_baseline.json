@@ -524,7 +524,8 @@
     ],
     "src/p123_com_classes.cpp": [
       "NewMonikerObj::Enum",
-      "PackagerMonikerObj::Enum"
+      "PackagerMonikerObj::Enum",
+      "SimpleXmlTypeInfoObj::GetMops"
     ],
     "src/p2_launcher_ui_classes.cpp": [
       "ActiveIMMAppImpl::GetDefaultIMEWnd"

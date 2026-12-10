@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 #include <deque>
+#include <memory>
+#include <new>
 #include <iconv.h>
 #include <errno.h>
 #include <time.h>
@@ -157,7 +159,8 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     bool escape_percent = false;       /* SXH_OPTION_ESCAPE_PERCENT_IN_URL */
     std::string proxy;                 /* "": environment/system, "-": direct */
     DWORD safety_opts = 0;
-    IUnknown *site = NULL;
+    struct SiteBox { IUnknown *p; ~SiteBox() { if (p) p->Release(); } };
+    std::shared_ptr<SiteBox> site;
 
     struct SafetyTearOff final : IObjectSafety_ {
         HttpRequest *owner;
@@ -192,22 +195,24 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         ULONG WINAPI Release() override { return owner->Release(); }
         HRESULT WINAPI SetSite(IUnknown *s) override
         {
-            if (s) s->AddRef();
-            IUnknown *old = NULL;
-            { tt::ScopedLock l(owner->mu); old = owner->site; owner->site = s; }
-            if (old) old->Release();
+            std::shared_ptr<SiteBox> next;
+            if (s) {
+                s->AddRef();
+                next.reset(new (std::nothrow) SiteBox{ s });
+                if (!next) { s->Release(); return E_OUTOFMEMORY; }
+            }
+            std::shared_ptr<SiteBox> old;
+            { tt::ScopedLock l(owner->mu); old = std::move(owner->site); owner->site = std::move(next); }
             return S_OK;
         }
         HRESULT WINAPI GetSite(const GUID &riid, void **out) override
         {
             if (!out) return E_POINTER;
             *out = NULL;
-            IUnknown *s = NULL;
-            { tt::ScopedLock l(owner->mu); s = owner->site; if (s) s->AddRef(); }
+            std::shared_ptr<SiteBox> s;
+            { tt::ScopedLock l(owner->mu); s = owner->site; }
             if (!s) return E_FAIL;
-            HRESULT hr = s->QueryInterface(riid, out);
-            s->Release();
-            return hr;
+            return s->p->QueryInterface(riid, out);
         }
     } site_to{ this };
 
@@ -229,7 +234,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     HttpRequest(bool srv, int ver) : server(srv), version(ver) {}
     ~HttpRequest()
     {
-        if (site) site->Release();
+        site.reset();
         pthread_cond_destroy(&sink_cv);
         pthread_cond_destroy(&done_cv);
         pthread_mutex_destroy(&mu);

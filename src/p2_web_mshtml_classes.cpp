@@ -2151,9 +2151,10 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         explicit ConnPointSub(HtmlDocumentObj *o) : o_(o) {}
         HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
         {
+            const GUID *piid = tt_refiid_ptr(riid);
             HRESULT err = E_NOINTERFACE;
             if (!probe_qi(riid, ppv, &err)) return err;
-            if (riid == IID_IUnknown || riid == IID_IConnectionPoint_m) {
+            if (*piid == IID_IUnknown || *piid == IID_IConnectionPoint_m) {
                 AddRef(); *ppv = static_cast<IConnectionPoint_m *>(this); return S_OK;
             }
             return E_NOINTERFACE;

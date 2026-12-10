@@ -2490,7 +2490,7 @@ int mru_find_match_unlocked(const std::vector<mru_cand> &cands, void *cmp_fn, bo
             }
         } else {
             const char16_t *a = sw.c_str(), *b = (const char16_t *)cw;
-            while (*a && *b && towlower((wint_t)*a) == towlower((wint_t)*b)) { a++; b++; }
+            while (*a && *b && tt_downcase16_hot(*a) == tt_downcase16_hot(*b)) { a++; b++; }
             eq = (*a == 0 && *b == 0);
         }
         if (eq) {

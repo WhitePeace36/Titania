@@ -2344,12 +2344,13 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         *out = nullptr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IXMLElementCollection_) {
+        if (*piid == IID_IUnknown || *piid == IID_IDispatch_ || *piid == IID_IXMLElementCollection_) {
             AddRef(); *out = static_cast<IXMLElementCollection_ *>(this); return S_OK;
         }
-        if (iid == IID_IEnumVARIANT_) {
+        if (*piid == IID_IEnumVARIANT_) {
             AddRef(); *out = static_cast<IEnumVARIANT_ *>(&enum_); return S_OK;
         }
         return E_NOINTERFACE;
@@ -2418,8 +2419,9 @@ class XmlElemObj final : public IXMLElement_ {
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
             if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-            if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
-            if (iid == IID_IDispatch_ || iid == IID_IXMLElement2_) {
+            const GUID *piid = tt_refiid_ptr(iid);
+            if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+            if (*piid == IID_IDispatch_ || *piid == IID_IXMLElement2_) {
                 o_->AddRef(); *out = static_cast<IXMLElement2_ *>(this); return S_OK;
             }
             return o_->QueryInterface(iid, out);
@@ -2560,12 +2562,13 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         *out = nullptr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IXMLElement_ || iid == IID_XmlElemObj_Private_) {
+        if (*piid == IID_IUnknown || *piid == IID_IDispatch_ || *piid == IID_IXMLElement_ || *piid == IID_XmlElemObj_Private_) {
             AddRef(); *out = static_cast<IXMLElement_ *>(this); return S_OK;
         }
-        if (iid == IID_IXMLElement2_) {
+        if (*piid == IID_IXMLElement2_) {
             AddRef(); *out = static_cast<IXMLElement2_ *>(&elem2_); return S_OK;
         }
         return E_NOINTERFACE;
@@ -2922,18 +2925,23 @@ HRESULT WINAPI XmlElemCollectionObj::EnumTearOff::Next(ULONG celt, VARIANT *rgVa
         if (!tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !rgVar || !tt_mem_writable(rgVar, bytes))
             return E_POINTER;
     }
-    ScopedLock lk(&mu_);
-    ULONG got = 0;
-    while (got < celt && pos_ < owner_->items_.size()) {
-        tt_VariantInit(&rgVar[got]);
-        XmlElemObj *e = owner_->items_[pos_++];
-        e->AddRef();
-        rgVar[got].vt = VT_DISPATCH;
-        rgVar[got].pdispVal = e;
-        got++;
+    size_t start = 0, got = 0;
+    {
+        ScopedLock lk(&mu_);
+        start = pos_;
+        size_t avail = pos_ < owner_->items_.size() ? owner_->items_.size() - pos_ : 0;
+        got = (size_t)celt < avail ? (size_t)celt : avail;
+        pos_ += got;
     }
-    if (pFetched) *pFetched = got;
-    return (got == celt) ? S_OK : S_FALSE;
+    for (size_t i = 0; i < got; i++) {
+        tt_VariantInit(&rgVar[i]);
+        XmlElemObj *e = owner_->items_[start + i];
+        e->AddRef();
+        rgVar[i].vt = VT_DISPATCH;
+        rgVar[i].pdispVal = e;
+    }
+    if (pFetched) *pFetched = (ULONG)got;
+    return (got == (size_t)celt) ? S_OK : S_FALSE;
 }
 HRESULT WINAPI XmlElemCollectionObj::EnumTearOff::Skip(ULONG celt)
 {
@@ -3063,8 +3071,9 @@ class XmlDocumentObj final : public IXMLDocument_ {
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
             if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-            if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
-            if (iid == IID_IDispatch_ || iid == IID_IXMLDocument2_) {
+            const GUID *piid = tt_refiid_ptr(iid);
+            if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+            if (*piid == IID_IDispatch_ || *piid == IID_IXMLDocument2_) {
                 o_->AddRef(); *out = static_cast<IXMLDocument2_ *>(this); return S_OK;
             }
             return o_->QueryInterface(iid, out);
