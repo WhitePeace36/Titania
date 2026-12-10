@@ -16,6 +16,7 @@
 #include "mf_ffmpeg.h"
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
+#include "com_server.h"
 #include <deque>
 
 using namespace tt_mfattr;
@@ -797,11 +798,7 @@ public:
             }
         } else {
             hr = tt_com_create(clsid, IID_IMFTransform, (void **)&created);
-            if (hr < 0) {   /* an application's MFT registered in the registry */
-                typedef HRESULT (WINAPI *cci_t)(const GUID &, tt::IUnknown *, DWORD, const GUID &, void **);
-                cci_t cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
-                hr = cci ? cci(clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, IID_IMFTransform, (void **)&created) : hr;
-            }
+            if (hr < 0) hr = tt_co_create_inproc(clsid, IID_IMFTransform, (void **)&created);   /* an application's MFT registered in the registry */
         }
         if (hr < 0 || !created) return hr < 0 ? hr : E_FAIL;
         IMFTransform_ *use = nullptr, *discard = nullptr;

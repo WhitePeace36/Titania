@@ -1550,6 +1550,17 @@ HRESULT tt_shell32_get_desktop_folder(void **out)
     return hr;
 }
 
+static HRESULT create_shell_desktop(const GUID &iid, void **out)
+{
+    tt::IUnknown *sf = nullptr;
+    HRESULT hr = tt_shell32_get_desktop_folder((void **)&sf);
+    if (hr < 0) return hr;
+    hr = sf->QueryInterface(iid, out);
+    sf->Release();
+    return hr;
+}
+TT_COM_CLASS(ShellDesktop, CLSID_ShellDesktop_s32, create_shell_desktop)
+
 HRESULT tt_shell32_create_item_for_path(const WCHAR *path, const GUID &iid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;

@@ -1004,7 +1004,8 @@ static WINAPI HRESULT tt_GetClassFile(const WCHAR *path, GUID *clsid)
     return api<cfs_t>("ole32", "CLSIDFromString")(cls, clsid) >= 0 ? S_OK : MK_E_INVALIDEXTENSION;
 }
 
-/* MkParseDisplayName: ProgID-prefixed monikers ("winmgmts:...", etc.) via CLSIDFromProgID + IParseDisplayName,
+HRESULT tt_class_moniker_parse(const WCHAR *name, ULONG *eaten, IMoniker **out);   /* ole32_ext.cpp */
+/* MkParseDisplayName: class monikers ("clsid:..."), ProgID-prefixed monikers ("winmgmts:...", etc.) via CLSIDFromProgID + IParseDisplayName,
  * otherwise a file path with optional "!item" parts. */
 static WINAPI HRESULT tt_MkParseDisplayName(IBindCtx *bc, const WCHAR *name, ULONG *eaten, IMoniker **out)
 {
@@ -1013,6 +1014,8 @@ static WINAPI HRESULT tt_MkParseDisplayName(IBindCtx *bc, const WCHAR *name, ULO
     if (!bc || !name) return E_INVALIDARG;
     ustr s = wz(name);
     if (s.empty()) return MK_E_SYNTAX;
+    if (s.size() > 6 && s[5] == u':' && (s[0] | 32) == u'c' && (s[1] | 32) == u'l' && (s[2] | 32) == u's' && (s[3] | 32) == u'i' && (s[4] | 32) == u'd')
+        return tt_class_moniker_parse(name, eaten, out);
     /* ProgID prefix: at least 2 characters of [A-Za-z0-9._-] followed by ':' (excludes drive letters like "C:\...") */
     size_t colon = s.find(u':');
     if (colon >= 2 && colon != ustr::npos) {

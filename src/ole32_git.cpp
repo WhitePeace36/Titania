@@ -1,0 +1,96 @@
+/*
+ * CLSID_StdGlobalInterfaceTable: the process-wide table through which threads hand interface pointers to each other's
+ * apartments. Each entry is the interface's table marshal data; the caller gets a proxy (or, in the same apartment, the
+ * pointer itself).
+ */
+#include "titania.h"
+#include "com.h"
+#include "istream.h"
+#include <pthread.h>
+#include <map>
+
+namespace tt_git {
+struct IGlobalInterfaceTable : tt::IUnknown {
+    virtual HRESULT WINAPI RegisterInterfaceInGlobal(tt::IUnknown *unk, const GUID &iid, DWORD *cookie) = 0;
+    virtual HRESULT WINAPI RevokeInterfaceFromGlobal(DWORD cookie) = 0;
+    virtual HRESULT WINAPI GetInterfaceFromGlobal(DWORD cookie, const GUID &iid, void **out) = 0;
+};
+}
+namespace {
+TT_GUID(CLSID_StdGlobalInterfaceTable, 0x00000323, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IGlobalInterfaceTable, 0x00000146, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+constexpr DWORD MSHCTX_INPROC = 3, MSHLFLAGS_TABLESTRONG = 1;
+
+template <class F> F ole32(const char *name) { return (F)tt_builtin_lookup("ole32", name); }
+typedef HRESULT (WINAPI *create_stream_t)(HANDLE, BOOL, IStream_ **);
+typedef HRESULT (WINAPI *marshal_t)(IStream_ *, const GUID &, tt::IUnknown *, DWORD, void *, DWORD);
+typedef HRESULT (WINAPI *unmarshal_t)(IStream_ *, const GUID &, void **);
+typedef HRESULT (WINAPI *release_data_t)(IStream_ *);
+
+pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+std::map<DWORD, IStream_ *> *entries;
+DWORD next_cookie = 0x100;   /* 0 is never a cookie */
+
+class Git final : public tt_git::IGlobalInterfaceTable {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_IGlobalInterfaceTable) { *out = this; return S_OK; }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return 1; }    /* one for the process */
+    ULONG WINAPI Release() override { return 1; }
+    HRESULT WINAPI RegisterInterfaceInGlobal(tt::IUnknown *unk, const GUID &iid, DWORD *cookie) override
+    {
+        if (!unk || !cookie) return E_INVALIDARG;
+        *cookie = 0;
+        IStream_ *s = nullptr;
+        HRESULT hr = ole32<create_stream_t>("CreateStreamOnHGlobal")(nullptr, TRUE, &s);
+        if (hr < 0) return hr;
+        hr = ole32<marshal_t>("CoMarshalInterface")(s, iid, unk, MSHCTX_INPROC, nullptr, MSHLFLAGS_TABLESTRONG);
+        if (hr < 0) { s->Release(); return hr; }
+        tt::ScopedLock l(lock);
+        if (!entries) entries = new std::map<DWORD, IStream_ *>;
+        *cookie = next_cookie++;
+        (*entries)[*cookie] = s;
+        return S_OK;
+    }
+    HRESULT WINAPI RevokeInterfaceFromGlobal(DWORD cookie) override
+    {
+        IStream_ *s = nullptr;
+        {
+            tt::ScopedLock l(lock);
+            auto it = entries ? entries->find(cookie) : std::map<DWORD, IStream_ *>::iterator{};
+            if (!entries || it == entries->end()) return E_INVALIDARG;
+            s = it->second;
+            entries->erase(it);
+        }
+        s->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+        HRESULT hr = ole32<release_data_t>("CoReleaseMarshalData")(s);
+        s->Release();
+        return hr;
+    }
+    HRESULT WINAPI GetInterfaceFromGlobal(DWORD cookie, const GUID &iid, void **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        IStream_ *s = nullptr;   /* a clone: the position belongs to this call */
+        {
+            tt::ScopedLock l(lock);
+            auto it = entries ? entries->find(cookie) : std::map<DWORD, IStream_ *>::iterator{};
+            if (!entries || it == entries->end()) return E_INVALIDARG;
+            HRESULT hr = it->second->Clone(&s);
+            if (hr < 0) return hr;
+        }
+        s->Seek(0, 0, nullptr);
+        HRESULT hr = ole32<unmarshal_t>("CoUnmarshalInterface")(s, iid, out);
+        s->Release();
+        return hr;
+    }
+};
+Git git;
+HRESULT create_git(const GUID &iid, void **out) { return git.QueryInterface(iid, out); }
+TT_COM_CLASS(StdGlobalInterfaceTable, CLSID_StdGlobalInterfaceTable, create_git)
+}

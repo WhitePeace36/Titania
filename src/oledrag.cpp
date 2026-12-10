@@ -538,10 +538,12 @@ void tt_ole_on_dnd(int kind, uint64_t id, HWND target, POINT screen, const std::
     if (!e || !tt_post_thread_call(t, on_dnd, e)) { if (kind == 3) finish(id, 0); delete e; }
 }
 
+bool tt_ole_initialized(void);   /* misc.cpp */
 static WINAPI HRESULT tt_RegisterDragDrop(HWND h, tt::IUnknown *target)
 {
     if (!target) return E_INVALIDARG;
     if (!tt_window_get(h)) return DRAGDROP_E_INVALIDHWND;
+    if (!tt_ole_initialized()) return E_OUTOFMEMORY;   /* CoInitialize is not enough, as on Windows */
     tt::ScopedLock l(drop_lock);
     for (auto &d : drop_targets) if (d.first == h) return DRAGDROP_E_ALREADYREGISTERED;
     target->AddRef();

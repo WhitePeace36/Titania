@@ -6,6 +6,7 @@
  * and caller-supplied input/output pointers before dispatching through the real COM vtable.
  */
 #include "wic.h"
+#include "com_server.h"
 #include <new>
 
 namespace {
@@ -964,16 +965,13 @@ static WINAPI HRESULT tt_IWICColorTransform_Initialize_Proxy(IWICColorTransform_
     return iface->Initialize(pIBitmapSource, pIContextSource, pIContextDest, *pixelFmtDest);
 }
 
-typedef HRESULT (WINAPI *wcext_cgco_fn)(const GUID *, DWORD, void *, const GUID *, void **);
 static WINAPI HRESULT tt_wcext_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
     if (!wic_probe_guid_r(rclsid) || !wic_probe_guid_r(riid) || !wic_probe_out(ppv, sizeof(*ppv)))
         return E_INVALIDARG;
     *ppv = nullptr;
     if (*rclsid == CLSID_WICImagingFactory || *rclsid == CLSID_WICImagingFactory2) {
-        static void *gco_slot_;
-        wcext_cgco_fn const gco = (wcext_cgco_fn)tt_cached_builtin(&gco_slot_, "ole32", "CoGetClassObject");
-        if (gco) return gco(rclsid, 1 /* CLSCTX_INPROC_SERVER */, nullptr, riid, ppv);
+        return tt_dll_get_class_object(rclsid, riid, ppv);
     }
     return CLASS_E_CLASSNOTAVAILABLE;
 }

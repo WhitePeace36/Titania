@@ -19,6 +19,7 @@
  * reaches the application once every renderer has finished, EC_REPAINT/EC_ACTIVATE/... are handled here.
  */
 #include "dshow.h"
+#include "com_server.h"
 #include <deque>
 #include <math.h>
 
@@ -1296,10 +1297,9 @@ static WINAPI LONG tt_DBToAmpFactor(LONG db)
 static WINAPI HRESULT tt_quartz_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_quartz_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    typedef HRESULT (WINAPI *gco_t)(const GUID *, DWORD, void *, const GUID *, void **);
     if (!out) return E_POINTER;
     *out = nullptr;
-    HRESULT hr = ((gco_t)tt_builtin_lookup("ole32", "CoGetClassObject"))(clsid, 1 /* CLSCTX_INPROC_SERVER */, nullptr, iid, out);
+    HRESULT hr = tt_dll_get_class_object(clsid, iid, out);
     if (hr == (HRESULT)0x80040154) hr = (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE */
     return hr;
 }

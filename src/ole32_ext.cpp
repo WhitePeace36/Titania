@@ -189,7 +189,13 @@ struct PMemoryAllocator_ {
     /* virtual void *WINAPI Allocate(ULONG cbSize) = 0 */
 };
 struct IMemAllocVtbl_ {
+#if TT_64
     void *(WINAPI *Allocate)(void *This, ULONG cbSize);
+    void (WINAPI *Free)(void *This, void *p);
+#else   /* a C++ class without a calling convention of its own */
+    void *(__attribute__((thiscall)) *Allocate)(void *This, ULONG cbSize);
+    void (__attribute__((thiscall)) *Free)(void *This, void *p);
+#endif
 };
 struct IOleAdviseHolder_ : tt::IUnknown {
     virtual HRESULT WINAPI Advise(tt::IUnknown *, DWORD *) = 0;
@@ -230,6 +236,7 @@ TT_GUID(IID_IOleCacheControl_e, 0x00000129, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x
 TT_GUID(IID_IClientSecurity_e, 0x0000013d, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IServerSecurity_e, 0x0000013e, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IClassFactory_e, 0x00000001, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IROTData_, 0xf29f6bc0, 0x5021, 0x11ce, 0xaa, 0x15, 0x00, 0x00, 0x69, 0x01, 0x29, 0x3f);
 TT_GUID(CLSID_ClassMoniker_, 0x0000031a, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_ObjrefMoniker_, 0x00000327, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IStream_e, 0x0000000c, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
@@ -350,17 +357,30 @@ struct MedBox {
 
 /* ================================================================== ClassMoniker */
 
-class ClassMoniker final : public IMoniker {
+struct IROTData : tt::IUnknown { virtual HRESULT WINAPI GetComparisonData(BYTE *data, ULONG max, ULONG *got) = 0; };
+class ClassMoniker final : public IMoniker, public IROTData {
     LONG refs_ = 1;
     GUID clsid_;
+    std::u16string data_;   /* the display name's text behind the CLSID (";extra data"); no part in comparisons */
+    ULONG data_bytes() const { return data_.empty() ? 0 : (ULONG)(data_.size() + 1) * sizeof(WCHAR); }
 public:
-    explicit ClassMoniker(const GUID &c) : clsid_(c) {}
+    explicit ClassMoniker(const GUID &c, std::u16string data = {}) : clsid_(c), data_(std::move(data)) {}
+    HRESULT WINAPI GetComparisonData(BYTE *data, ULONG max, ULONG *got) override
+    {
+        if (!data || !got) return E_POINTER;
+        *got = 2 * sizeof(GUID);
+        if (max < *got) return E_OUTOFMEMORY;
+        memcpy(data, &CLSID_ClassMoniker_, sizeof(GUID));
+        memcpy(data + sizeof(GUID), &clsid_, sizeof(GUID));
+        return S_OK;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IUnknown_e || iid == IID_IPersist_e || iid == IID_IPersistStream_e || iid == IID_IMoniker_e) {
-            AddRef(); *out = this; return S_OK;
+        if (iid == IID_IUnknown_e || iid == IID_IPersist_e || iid == IID_IPersistStream_e || iid == IID_IMoniker_e || iid == CLSID_ClassMoniker_) {
+            AddRef(); *out = static_cast<IMoniker *>(this); return S_OK;
         }
+        if (iid == IID_IROTData_) { AddRef(); *out = static_cast<IROTData *>(this); return S_OK; }
         *out = nullptr;
         return E_NOINTERFACE;
     }
@@ -376,19 +396,31 @@ public:
     HRESULT WINAPI Load(void *pstm) override
     {
         if (!pstm) return E_INVALIDARG;
+        /* the CLSID, the extra text's size in bytes and the text with its NUL */
+        struct { GUID clsid; ULONG bytes; } h;
+        static_assert(sizeof h == 20);
         ULONG got = 0;
-        HRESULT hr = ((IStream *)pstm)->Read(&clsid_, sizeof clsid_, &got);
-        return (hr >= 0 && got == sizeof clsid_) ? S_OK : E_FAIL;
+        HRESULT hr = ((IStream *)pstm)->Read(&h, sizeof h, &got);
+        if (hr < 0 || got != sizeof h || (h.bytes & 1) || h.bytes > 0x10000) return E_FAIL;
+        std::u16string data(h.bytes / sizeof(WCHAR), 0);
+        if (h.bytes && (((IStream *)pstm)->Read(data.data(), h.bytes, &got) < 0 || got != h.bytes)) return E_FAIL;
+        data.resize(std::char_traits<char16_t>::length(data.c_str()));   /* up to the NUL */
+        clsid_ = h.clsid;
+        data_ = std::move(data);
+        return S_OK;
     }
     HRESULT WINAPI Save(void *pstm, BOOL clear_dirty) override
     {
         (void)clear_dirty;
         if (!pstm) return E_INVALIDARG;
+        struct { GUID clsid; ULONG bytes; } h = { clsid_, data_bytes() };
         ULONG put = 0;
-        HRESULT hr = ((IStream *)pstm)->Write(&clsid_, sizeof clsid_, &put);
-        return (hr >= 0 && put == sizeof clsid_) ? S_OK : E_FAIL;
+        HRESULT hr = ((IStream *)pstm)->Write(&h, sizeof h, &put);
+        if (hr >= 0 && put == sizeof h && h.bytes) hr = ((IStream *)pstm)->Write(data_.c_str(), h.bytes, &put);
+        else if (hr >= 0 && put == sizeof h) return S_OK;
+        return hr >= 0 && put == h.bytes ? S_OK : E_FAIL;
     }
-    HRESULT WINAPI GetSizeMax(ULONGLONG *sz) override { if (!sz) return E_POINTER; *sz = sizeof(GUID) + 4; return S_OK; }
+    HRESULT WINAPI GetSizeMax(ULONGLONG *sz) override { if (!sz) return E_POINTER; *sz = sizeof(GUID) + 4 + data_bytes(); return S_OK; }
     HRESULT WINAPI BindToObject(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
@@ -481,11 +513,18 @@ public:
     {
         if (!out) return E_POINTER;
         char b[64];
-        snprintf(b, sizeof b, "clsid:%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X:",
+        snprintf(b, sizeof b, "clsid:%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X",
                  clsid_.d1, clsid_.d2, clsid_.d3, clsid_.d4[0], clsid_.d4[1], clsid_.d4[2], clsid_.d4[3],
                  clsid_.d4[4], clsid_.d4[5], clsid_.d4[6], clsid_.d4[7]);
-        *out = co_dup_utf8(b);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        size_t n = strlen(b);
+        WCHAR *s = (WCHAR *)co_alloc((ULONG)((n + data_.size() + 2) * sizeof(WCHAR)));
+        *out = s;
+        if (!s) return E_OUTOFMEMORY;
+        for (size_t k = 0; k < n; k++) s[k] = (WCHAR)b[k];
+        memcpy(s + n, data_.data(), data_.size() * sizeof(WCHAR));
+        s[n + data_.size()] = ':';
+        s[n + data_.size() + 1] = 0;
+        return S_OK;
     }
     HRESULT WINAPI ParseDisplayName(IBindCtx *, IMoniker *, WCHAR *, ULONG *, IMoniker **out) override
     {
@@ -1424,8 +1463,26 @@ public:
     /* IPersistStorage (delegate to cache_) */
     HRESULT WINAPI GetClassID(GUID *out) override { return cache_->GetClassID(out); }
     HRESULT WINAPI IsDirty() override { return cache_->IsDirty(); }
-    HRESULT WINAPI InitNew(IStorage *stg) override { return cache_->InitNew(stg); }
-    HRESULT WINAPI Load(IStorage *stg) override { return cache_->Load(stg); }
+    HRESULT WINAPI InitNew(IStorage *stg) override { HRESULT hr = cache_->InitNew(stg); return hr < 0 ? hr : ole_stream(stg); }
+    HRESULT WINAPI Load(IStorage *stg) override
+    {
+        HRESULT hr = cache_->Load(stg);
+        if (hr >= 0) ole_stream(stg);   /* a storage opened for reading only stays without one */
+        return hr;
+    }
+    /* every embedding's storage has an "\1Ole" stream (MS-OLEDS OLEStream); a new one is empty: version, no flags */
+    static HRESULT ole_stream(IStorage *stg)
+    {
+        static const WCHAR name[] = { 1, 'O', 'l', 'e', 0 };
+        static const DWORD header[5] = { 0x02000001, 0, 0, 0, 0 };
+        IStream *s = nullptr;
+        HRESULT hr = stg->CreateStream(name, 0x12 /* STGM_SHARE_EXCLUSIVE | STGM_READWRITE, not over one that is there */, 0, 0, &s);
+        if (hr == (HRESULT)0x80030050 /* STG_E_FILEALREADYEXISTS */) return S_OK;
+        if (hr < 0) return hr;
+        hr = s->Write(header, sizeof header, nullptr);
+        s->Release();
+        return hr;
+    }
     HRESULT WINAPI Save(IStorage *stg, BOOL same) override { return cache_->Save(stg, same); }
     HRESULT WINAPI SaveCompleted(IStorage *stg) override { return cache_->SaveCompleted(stg); }
     HRESULT WINAPI HandsOffStorage() override { return cache_->HandsOffStorage(); }
@@ -1614,6 +1671,12 @@ struct SPV_ {
     DWORD dwType;
     BYTE rgb[1];
 };
+void pma_free(PMemoryAllocator_ *pma, void *p)
+{
+    IMemAllocVtbl_ *v = pma ? (IMemAllocVtbl_ *)pma->vtbl : nullptr;
+    if (v && v->Allocate) { if (v->Free) v->Free(pma, p); }
+    else co_free(p);
+}
 void *pma_alloc(PMemoryAllocator_ *pma, ULONG n)
 {
     if (pma && pma->vtbl) {
@@ -1678,27 +1741,28 @@ static WINAPI HRESULT tt_CoGetCallerTID(DWORD *tid)
     return S_FALSE; /* no active cross-apartment call on this thread */
 }
 
-static WINAPI HRESULT tt_CoGetCurrentLogicalThreadId(GUID *id)
+/* the calling thread's causality id, made at its first use (also IComThreadingInfo's, src/misc.cpp) */
+GUID &tt_com_logical_tid(void)
 {
-    if (!id) return E_INVALIDARG;
     if (!t_logical_tid_set) {
         api<HRESULT (WINAPI *)(GUID *)>("ole32", "CoCreateGuid")(&t_logical_tid);
         t_logical_tid_set = true;
     }
-    *id = t_logical_tid;
+    return t_logical_tid;
+}
+static WINAPI HRESULT tt_CoGetCurrentLogicalThreadId(GUID *id)
+{
+    if (!id) return E_INVALIDARG;
+    *id = tt_com_logical_tid();
     return S_OK;
 }
 
 static WINAPI DWORD tt_CoGetCurrentProcess(void)
 {
-    static DWORD id = 0;
-    DWORD cur = __atomic_load_n(&id, __ATOMIC_ACQUIRE);
-    if (!cur) {
-        cur = api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentProcessId")();
-        if (!cur) cur = 1;
-        __atomic_store_n(&id, cur, __ATOMIC_RELEASE);
-    }
-    return cur;
+    /* despite the name an id of the thread, and neither its thread id nor the process's */
+    static DWORD last = 0x10000000;
+    static thread_local DWORD id = __atomic_add_fetch(&last, 1, __ATOMIC_RELAXED);
+    return id;
 }
 
 static WINAPI HRESULT tt_CoGetDefaultContext(int apt_type, const GUID *iid, void **out)
@@ -2053,6 +2117,23 @@ static WINAPI void tt_PropSysFreeString(WCHAR *s)
 
 /* ================================================================== Monikers */
 
+/* MkParseDisplayName's "clsid:" names: the CLSID, bare or in braces, text kept with the moniker, an optional ':' */
+HRESULT tt_class_moniker_parse(const WCHAR *name, ULONG *eaten, IMoniker **out)
+{
+    std::u16string_view all((const char16_t *)name), s = all.substr(6);   /* the caller saw the prefix */
+    size_t end = s.find(u':');
+    bool colon = end != s.npos;
+    if (colon) s = s.substr(0, end);
+    size_t total = 6 + s.size() + colon;
+    bool braces = !s.empty() && s[0] == u'{';
+    if (s.size() < 36u + braces * 2u || (braces && s[37] != u'}')) return (HRESULT)0x800401E4;   /* MK_E_SYNTAX */
+    std::u16string g = u"{" + std::u16string(s.substr(braces, 36)) + u"}";
+    GUID clsid;
+    if (api<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "IIDFromString")((const WCHAR *)g.c_str(), &clsid) < 0) return (HRESULT)0x800401E4;
+    *out = new ClassMoniker(clsid, std::u16string(s.substr(36 + braces * 2)));
+    *eaten = (ULONG)total;
+    return S_OK;
+}
 static WINAPI HRESULT tt_CreateClassMoniker(const GUID *clsid, IMoniker **out)
 {
     if (!out) return E_POINTER;
@@ -2389,13 +2470,12 @@ static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorage(OLESTREAM_ *os, IStorage 
 
 /* ================================================================== StgConvertPropertyToVariant / StgConvertVariantToProperty */
 
-static WINAPI BOOLEAN tt_StgConvertPropertyToVariant(const SPV_ *prop, USHORT codepage, PV_ *pvar, PMemoryAllocator_ *pma)
+/* a property's value (MS-OLEPS TypedPropertyValue without its type, at d) as a PROPVARIANT; false: malformed */
+static bool prop_value(USHORT vt, const BYTE *d, USHORT codepage, PV_ *pvar, PMemoryAllocator_ *pma)
 {
-    if (!prop || !pvar || !tt_mem_readable(prop, 4)) return FALSE;
     memset(pvar, 0, sizeof *pvar);
-    pvar->vt = (USHORT)(prop->dwType & 0xFFFFu);
-    const BYTE *d = prop->rgb;
-    switch (pvar->vt) {
+    pvar->vt = vt;
+    switch (vt) {
     case VT_EMPTY: case VT_NULL: return TRUE;
     case VT_I1: case VT_UI1:
         if (!tt_mem_readable(d, 1)) return FALSE;
@@ -2495,6 +2575,87 @@ static WINAPI BOOLEAN tt_StgConvertPropertyToVariant(const SPV_ *prop, USHORT co
         pvar->vt = VT_EMPTY;
         return FALSE;
     }
+}
+
+/* the size of a vector element in memory and on the wire; 0: not a fixed-size type */
+static size_t prop_elem_size(USHORT vt)
+{
+    switch (vt) {
+    case VT_I1: case VT_UI1: return 1;
+    case VT_I2: case VT_UI2: case VT_BOOL: return 2;
+    case VT_I4: case VT_UI4: case VT_R4: case VT_ERROR: return 4;
+    case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: case 64 /* VT_FILETIME */: return 8;
+    case VT_CLSID: return sizeof(GUID);
+    default: return 0;
+    }
+}
+/* the bytes a value that prop_value accepted takes on the wire, padded to 4 */
+static size_t prop_wire_size(USHORT vt, const BYTE *d)
+{
+    size_t n = prop_elem_size(vt);
+    if (vt == VT_LPSTR || vt == VT_LPWSTR || vt == VT_BSTR || vt == VT_BLOB) {
+        DWORD cb = 0;
+        memcpy(&cb, d, 4);
+        n = 4 + (size_t)cb * (vt == VT_LPWSTR ? sizeof(WCHAR) : 1);   /* prop_value bounded cb */
+    }
+    return (n + 3) & ~(size_t)3;
+}
+/* VT_VECTOR: a count, then the elements: packed when of a fixed size, else each padded to 4; a VT_VARIANT's with its type */
+static bool prop_vector(USHORT vt, const BYTE *d, USHORT codepage, PV_ *pvar, PMemoryAllocator_ *pma)
+{
+    memset(pvar, 0, sizeof *pvar);
+    pvar->vt = vt;
+    USHORT base = vt & VT_TYPEMASK;
+    if (!tt_mem_readable(d, 4)) return false;
+    DWORD n = 0;
+    memcpy(&n, d, 4);
+    d += 4;
+    size_t es = prop_elem_size(base);
+    bool string = base == VT_LPSTR || base == VT_LPWSTR || base == VT_BSTR;
+    size_t mem = es ? es : string ? sizeof(void *) : base == VT_VARIANT ? sizeof(PV_) : 0;
+    if (!mem || n > (1u << 20)) return false;
+    if (!n) return true;
+    BYTE *out = (BYTE *)pma_alloc(pma, (ULONG)(n * mem));   /* at most 24 MB */
+    if (!out) return false;
+    if (es) {
+        if (!tt_mem_readable(d, n * es)) { pma_free(pma, out); return false; }
+        memcpy(out, d, n * es);
+    } else for (DWORD i = 0; i < n; i++) {
+        USHORT t = base;
+        bool ok = true;
+        if (base == VT_VARIANT) {
+            if ((ok = tt_mem_readable(d, 4))) { memcpy(&t, d, 2); d += 4; ok = !(t & VT_VECTOR); }   /* no nested vectors */
+        }
+        PV_ v = {};
+        if (!ok || !prop_value(t, d, codepage, &v, pma)) {
+            /* what the earlier elements allocated */
+            auto sysfree = api<void (WINAPI *)(WCHAR *)>("oleaut32", "SysFreeString");
+            while (i--) {
+                PV_ e = {};
+                if (string) { e.vt = base; memcpy(&e.ptr, out + i * mem, sizeof e.ptr); } else memcpy(&e, out + i * mem, sizeof e);
+                if (e.vt == VT_BSTR) sysfree(e.pwszVal);
+                else if (e.vt == VT_BLOB) pma_free(pma, e.blob.p);
+                else if (e.vt == VT_LPSTR || e.vt == VT_LPWSTR || e.vt == VT_CLSID) pma_free(pma, e.ptr);
+            }
+            pma_free(pma, out);
+            return false;
+        }
+        if (string) memcpy(out + i * mem, &v.ptr, sizeof v.ptr);
+        else memcpy(out + i * mem, &v, sizeof v);
+        d += prop_wire_size(t, d);
+    }
+    pvar->blob.cb = n;   /* a counted array's layout: cElems, pElems */
+    pvar->blob.p = out;
+    return true;
+}
+
+static WINAPI BOOLEAN tt_StgConvertPropertyToVariant(const SPV_ *prop, USHORT codepage, PV_ *pvar, PMemoryAllocator_ *pma)
+{
+    if (!prop || !pvar || !tt_mem_readable(prop, 4)) return FALSE;
+    USHORT vt = (USHORT)(prop->dwType & 0xFFFFu);
+    bool ok = (vt & VT_VECTOR ? prop_vector : prop_value)(vt, prop->rgb, codepage, pvar, pma);
+    if (!ok) pvar->vt = VT_EMPTY;
+    return ok;
 }
 
 static WINAPI SPV_ *tt_StgConvertVariantToProperty(const PV_ *pvar, USHORT codepage, SPV_ *pprop, ULONG *pcb,

@@ -25,6 +25,7 @@
  */
 #include "mf_ext.h"
 #include "istream.h"
+#include "com_server.h"
 #include <pthread.h>
 #include <sys/random.h>
 #include <errno.h>
@@ -2742,9 +2743,7 @@ struct IPersistStream_mfx : tt::IUnknown {
 namespace {
 HRESULT co_create(const GUID &clsid, const GUID &iid, void **out)
 {
-    typedef HRESULT (WINAPI *cci_t)(const GUID &, tt::IUnknown *, DWORD, const GUID &, void **);
-    static const cci_t cci = (cci_t)tt_mfx_fn("ole32", "CoCreateInstance");
-    return cci ? cci(clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, iid, out) : E_FAIL;
+    return tt_co_create_inproc(clsid, iid, out);
 }
 /* both PMP objects create in-process; Lock/UnlockProcess count like a COM server's lock */
 template <class Derived, class I> class PmpBase : public tt::Com<Derived, I> {

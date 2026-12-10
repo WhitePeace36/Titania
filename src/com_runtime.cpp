@@ -19,6 +19,7 @@
 #include "titania.h"
 #include "com.h"
 #include "orpc.h"
+#include "com_server.h"
 #include <pthread.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -397,7 +398,48 @@ static WINAPI HRESULT tt_CoGetClassObject(const GUID *clsid, DWORD ctx, void *se
     if (!out) return E_INVALIDARG;
     *out = nullptr;
     if (!clsid || !iid) return E_INVALIDARG;
+    if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED;
     return tt_co_get_class_object(*clsid, ctx, *iid, out);
+}
+namespace tt_co {
+struct IGlobalOptions : tt::IUnknown {
+    virtual HRESULT WINAPI Set(DWORD property, ULONG_PTR value) = 0;
+    virtual HRESULT WINAPI Query(DWORD property, ULONG_PTR *value) = 0;
+};
+}
+namespace {
+TT_GUID(CLSID_GlobalOptions, 0x0000034b, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IGlobalOptions, 0x0000015b, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+/* process-wide COM settings: COMGLB_EXCEPTION_HANDLING (1) .. COMGLB_PROPERTIES_RESERVED3 (6); kept for the program to
+ * read back (Titania passes a callee's exception on like COMGLB_EXCEPTION_HANDLE, whatever was set) */
+ULONG_PTR global_options[6];
+class GlobalOptions final : public tt::Com<GlobalOptions, tt_co::IGlobalOptions> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IGlobalOptions }); }
+    HRESULT WINAPI Set(DWORD p, ULONG_PTR v) override { if (!p || p > 6) return E_INVALIDARG; __atomic_store_n(&global_options[p - 1], v, __ATOMIC_RELAXED); return S_OK; }
+    HRESULT WINAPI Query(DWORD p, ULONG_PTR *v) override
+    {
+        if (!p || p > 6 || !v) return E_INVALIDARG;
+        *v = __atomic_load_n(&global_options[p - 1], __ATOMIC_RELAXED);
+        return S_OK;
+    }
+};
+HRESULT create_global_options(const GUID &iid, void **out)
+{
+    GlobalOptions *o = new GlobalOptions;
+    HRESULT hr = o->QueryInterface(iid, out);
+    o->Release();
+    return hr;
+}
+TT_COM_CLASS(GlobalOptions, CLSID_GlobalOptions, create_global_options)
+}
+/* a builtin DLL's DllGetClassObject: needs no apartment, unlike CoGetClassObject */
+HRESULT tt_dll_get_class_object(const GUID *clsid, const GUID *iid, void **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    if (!clsid || !iid) return E_INVALIDARG;
+    return tt_co_get_class_object(*clsid, CLSCTX_INPROC_SERVER, *iid, out);
 }
 static HRESULT create_instance(const GUID &clsid, tt::IUnknown *outer, DWORD ctx, const GUID &iid, void **out)
 {
@@ -415,7 +457,14 @@ static WINAPI HRESULT tt_CoCreateInstance(const GUID *clsid, tt::IUnknown *outer
     *out = nullptr;
     if (!clsid || !iid) return E_INVALIDARG;
     if (outer && !(*iid == IID_IUnknown)) return CLASS_E_NOAGGREGATION;   /* an aggregate hands out its IUnknown */
+    if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED;
     return create_instance(*clsid, outer, ctx, *iid, out);
+}
+/* the runtime's own in-process objects (MFT activation), also on a thread without an apartment */
+HRESULT tt_co_create_inproc(const GUID &clsid, const GUID &iid, void **out)
+{
+    *out = nullptr;
+    return create_instance(clsid, nullptr, CLSCTX_INPROC_SERVER, iid, out);
 }
 struct MULTI_QI { const GUID *iid; void *itf; HRESULT hr; };
 static WINAPI HRESULT tt_CoCreateInstanceEx(const GUID *clsid, tt::IUnknown *outer, DWORD ctx, void *server, DWORD n, MULTI_QI *r)
@@ -424,7 +473,7 @@ static WINAPI HRESULT tt_CoCreateInstanceEx(const GUID *clsid, tt::IUnknown *out
     if (!n || !r || !clsid) return E_INVALIDARG;
     for (DWORD i = 0; i < n; i++) { r[i].itf = nullptr; r[i].hr = E_NOINTERFACE; }
     tt::IUnknown *obj = nullptr;
-    HRESULT hr = create_instance(*clsid, outer, ctx, IID_IUnknown, (void **)&obj);
+    HRESULT hr = tt_com_apartment() < 0 ? CO_E_NOTINITIALIZED : create_instance(*clsid, outer, ctx, IID_IUnknown, (void **)&obj);
     if (hr) { for (DWORD i = 0; i < n; i++) r[i].hr = hr; return hr; }
     DWORD got = 0;
     for (DWORD i = 0; i < n; i++) {

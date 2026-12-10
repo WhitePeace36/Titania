@@ -327,7 +327,7 @@ void apt_free(Apt *a)
 }
 /* runs fn on apartment apt's thread without waiting for it (now when that is us or the MTA); false: the
  * apartment is gone */
-bool run_async(long apt, void (*f)(void *), void *arg)
+bool run_async(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nullptr)
 {
     if (apt <= 0 || apt == tt_com_apartment()) { f(arg); return true; }
     Apt *a = nullptr;
@@ -339,7 +339,7 @@ bool run_async(long apt, void (*f)(void *), void *arg)
     if (!a) return false;
     post_t post = __atomic_load_n(&post_message, __ATOMIC_ACQUIRE);
     if (!post) { post = fn<post_t>("user32", "PostMessageW"); __atomic_store_n(&post_message, post, __ATOMIC_RELEASE); }
-    Job *j = new Job{ f, arg, false, false, true, 0, nullptr };
+    Job *j = new Job{ f, arg, false, false, true, 0, fail };
     pthread_mutex_lock(&a->lock);
     bool dead = a->dead;
     if (!dead) { j->seq = ++a->seq; a->q.push_back(j); }
@@ -1762,6 +1762,27 @@ HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
     return hr;
 }
 
+bool orpc::sta_ready(void) { return sta_here() != nullptr; }
+namespace {
+struct StaCall { void (*f)(void *); void *arg; HANDLE done; HRESULT hr; };
+void sta_call_run(void *p) { StaCall *c = (StaCall *)p; c->f(c->arg); fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(c->done); }
+void sta_call_fail(void *p) { StaCall *c = (StaCall *)p; c->hr = RPC_E_DISCONNECTED_; fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(c->done); }
+}
+HRESULT orpc::call_sta(long apt, void (*f)(void *), void *arg)
+{
+    long here = tt_com_apartment();
+    if (here <= 0 || here == apt) return run_in(apt, f, arg);
+    StaCall c = { f, arg, fn<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, TRUE, FALSE, nullptr), S_OK };
+    if (!c.done) return E_OUTOFMEMORY;
+    if (run_async(apt, sta_call_run, &c, sta_call_fail)) {
+        DWORD index;
+        if (fn<HRESULT (WINAPI *)(DWORD, DWORD, ULONG, const HANDLE *, DWORD *)>("ole32", "CoWaitForMultipleHandles")(0, INFINITE, 1, &c.done, &index) < 0)
+            fn<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(c.done, INFINITE);   /* c must outlive the call */
+    } else c.hr = RPC_E_DISCONNECTED_;
+    fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(c.done);
+    return c.hr;
+}
+
 void orpc::apartment_ended(long apt)
 {
     if (apt <= 0) return;
@@ -1782,7 +1803,7 @@ void orpc::apartment_ended(long apt)
         else j->started = true;
         pthread_mutex_unlock(&a->lock);
         if (!j) break;
-        if (j->async) { j->fn(j->arg); delete j; continue; }
+        if (j->async) { (j->fail ? j->fail : j->fn)(j->arg); delete j; continue; }
         j->fail(j->arg);
         pthread_mutex_lock(&a->lock);
         j->done = true;

@@ -8,6 +8,7 @@
  * Titania's own: libpng, libjpeg-turbo (dlopen) and Titania's GIF/BMP/ICO/TIFF/DDS code.
  */
 #include "wic.h"
+#include "com_server.h"
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -1716,11 +1717,9 @@ static WINAPI HRESULT tt_WICSetEncoderFormat_Proxy(IWICBitmapSource_ *src, IWICP
     return tt_WICConvertBitmapSource(want, src, out);
 }
 
-typedef HRESULT (WINAPI *cgco_fn)(const GUID *, DWORD, void *, const GUID *, void **);
 static WINAPI HRESULT tt_wic_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    static void *gco_slot_; cgco_fn const gco = (cgco_fn)tt_cached_builtin(&gco_slot_, "ole32", "CoGetClassObject");
-    return gco ? gco(clsid, 1 /* CLSCTX_INPROC_SERVER */, nullptr, iid, out) : E_NOTIMPL;
+    return tt_dll_get_class_object(clsid, iid, out);
 }
 static WINAPI HRESULT tt_wic_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_wic_DllRegisterServer(void) { return S_OK; }

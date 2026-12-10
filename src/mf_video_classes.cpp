@@ -18,6 +18,7 @@
  */
 #include "mf.h"
 #include "mf_attr.h"
+#include "com_server.h"
 #include <ctype.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -116,9 +117,7 @@ inline HRESULT dll_gco_allowlist(const GUID *clsid, const GUID *iid, void **out,
         if (*clsid == *g) { ok = true; break; }
     }
     if (!ok) return CLASS_E_CLASSNOTAVAILABLE_v;
-    typedef HRESULT (WINAPI *cgco_t)(const GUID *, DWORD, void *, const GUID *, void **);
-    cgco_t gco = (cgco_t)tt_builtin_lookup("ole32", "CoGetClassObject");
-    return gco ? gco(clsid, 1 /* CLSCTX_INPROC_SERVER */, nullptr, iid, out) : E_NOTIMPL;
+    return tt_dll_get_class_object(clsid, iid, out);
 }
 
 /* ================================================================== COM Interface Definitions */

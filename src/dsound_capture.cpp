@@ -1,5 +1,6 @@
 /* dsound_capture.cpp: capture, full duplex, the COM classes, DirectSoundPrivate, the exports (split from dsound.cpp) */
 #include "dsound_internal.h"
+#include "com_server.h"
 
 namespace tt_ds {
 
@@ -705,11 +706,10 @@ static WINAPI HRESULT tt_GetDeviceID(const GUID *src, GUID *dst)
 static WINAPI HRESULT tt_ds_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_ds_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    typedef HRESULT (WINAPI *gco_t)(const GUID *, DWORD, void *, const GUID *, void **);
     if (!out) return E_INVALIDARG;   /* DSERR_INVALIDPARAM (Wine's propset.c) */
     *out = nullptr;
     if (clsid && *clsid == CLSID_DirectSoundPrivate) return priv_class_object(iid ? *iid : GUID{}, out);
-    HRESULT hr = ((gco_t)tt_builtin_lookup("ole32", "CoGetClassObject"))(clsid, 1 /* CLSCTX_INPROC_SERVER */, nullptr, iid, out);
+    HRESULT hr = tt_dll_get_class_object(clsid, iid, out);
     /* a class dsound.dll does not serve: CLASS_E_CLASSNOTAVAILABLE, like every DllGetClassObject
      * (bug: REGDB_E_CLASSNOTREG from the registry lookup) */
     if (hr == (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */) hr = (HRESULT)0x80040111;

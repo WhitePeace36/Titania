@@ -353,7 +353,8 @@ static WINAPI HRESULT tt_ReadClassStg(IStorage_ *stg, GUID *clsid)
 }
 static WINAPI HRESULT tt_WriteClassStg(IStorage_ *stg, const GUID *clsid)
 {
-    if (!stg || !clsid) return E_INVALIDARG_;
+    if (!stg) return E_INVALIDARG_;
+    if (!clsid) return (HRESULT)0x80030009;   /* STG_E_INVALIDPOINTER */
     return stg->SetClass(*clsid);
 }
 namespace {

@@ -8,6 +8,7 @@
 #include "hid.h"
 #include "com.h"
 #include "com_moniker.h"
+#include "orpc.h"
 #include "istream.h"
 #include <initializer_list>
 #include <unistd.h>
@@ -590,29 +591,70 @@ struct IComThreadingInfo_ : tt::IUnknown {
     virtual HRESULT WINAPI GetCurrentLogicalThreadId(GUID *id) = 0;
     virtual HRESULT WINAPI SetCurrentLogicalThreadId(const GUID &id) = 0;
 };
+struct IContextCallback_ : tt::IUnknown {
+    virtual HRESULT WINAPI ContextCallback(HRESULT (WINAPI *cb)(void *), void *param, const GUID *iid, int method, tt::IUnknown *unk) = 0;
+};
+struct IObjContext_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetProperty(const GUID &id, DWORD flags, tt::IUnknown *unk) = 0;
+    virtual HRESULT WINAPI RemoveProperty(const GUID &id) = 0;
+    virtual HRESULT WINAPI GetProperty(const GUID &id, DWORD *flags, tt::IUnknown **unk) = 0;
+    virtual HRESULT WINAPI EnumContextProps(tt::IUnknown **out) = 0;
+    virtual void WINAPI Reserved1() = 0;
+    virtual void WINAPI Reserved2() = 0;
+    virtual void WINAPI Reserved3() = 0;
+    virtual void WINAPI Reserved4() = 0;
+    virtual void WINAPI Reserved5() = 0;
+    virtual void WINAPI Reserved6() = 0;
+    virtual void WINAPI Reserved7() = 0;
+};
 } // namespace tt_misc_com
+GUID &tt_com_logical_tid(void);   /* ole32_ext.cpp */
 namespace {
 using tt_misc_com::IComThreadingInfo_;
+using tt_misc_com::IContextCallback_;
+using tt_misc_com::IObjContext_;
+TT_GUID(IID_IContextCallback_, 0x000001da, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IObjContext_, 0x000001c6, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IEnterActivityWithNoLock_, 0xd7174f82, 0x36b8, 0x4aa8, 0x80, 0x0a, 0xe9, 0x63, 0xab, 0x2d, 0xfa, 0xb9);
 TT_GUID(IID_IComThreadingInfo_, 0x000001ce, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IUnknown_ctx, 0x00000000, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
-struct ComContext final : IComThreadingInfo_ {
-    bool immortal;
-    LONG refs;
-    explicit ComContext(bool imm) : immortal(imm), refs(1) {}
+struct ComContext final : IComThreadingInfo_, IContextCallback_, IObjContext_ {
+    long apt;      /* the STA's thread; 0: the MTA */
+    LONG refs;     /* the thread's slot (the MTA's: for ever) counts too, but is not reported, as on Windows */
+    bool in_slot;
+    explicit ComContext(long a) : apt(a), refs(1), in_slot(true) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IUnknown_ctx || iid == IID_IComThreadingInfo_) { AddRef(); *out = this; return S_OK; }
-        *out = NULL; return E_NOINTERFACE;
+        if (apt && apt == tt_com_apartment()) orpc::sta_ready();   /* other apartments may call into it */
+        if (iid == IID_IUnknown_ctx || iid == IID_IComThreadingInfo_) *out = static_cast<IComThreadingInfo_ *>(this);
+        else if (iid == IID_IContextCallback_) *out = static_cast<IContextCallback_ *>(this);
+        else if (iid == IID_IObjContext_) *out = static_cast<IObjContext_ *>(this);
+        else { *out = NULL; return E_NOINTERFACE; }
+        AddRef();
+        return S_OK;
     }
-    ULONG WINAPI AddRef() override { return immortal ? 2u : (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL) - in_slot; }
     ULONG WINAPI Release() override
     {
-        if (immortal) return 1u;
+        bool held = in_slot;
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
-        return (ULONG)r;
+        if (!r) { delete this; return 0; }
+        return (ULONG)r - held;
     }
+    void leave_slot() { in_slot = false; Release(); }
+    HRESULT WINAPI ContextCallback(HRESULT (WINAPI *cb)(void *), void *param, const GUID *iid, int, tt::IUnknown *) override;
+    HRESULT WINAPI SetProperty(const GUID &, DWORD, tt::IUnknown *) override { return E_NOTIMPL; }
+    HRESULT WINAPI RemoveProperty(const GUID &) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetProperty(const GUID &, DWORD *, tt::IUnknown **unk) override { if (unk) *unk = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI EnumContextProps(tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    void WINAPI Reserved1() override {}
+    void WINAPI Reserved2() override {}
+    void WINAPI Reserved3() override {}
+    void WINAPI Reserved4() override {}
+    void WINAPI Reserved5() override {}
+    void WINAPI Reserved6() override {}
+    void WINAPI Reserved7() override {}
     HRESULT WINAPI GetCurrentApartmentType(int *type) override
     {
         if (!type) return E_POINTER;
@@ -628,15 +670,14 @@ struct ComContext final : IComThreadingInfo_ {
         *type = a == APT_STA || a == APT_MAINSTA ? 1 /* THDTYPE_PROCESSMESSAGES */ : 0 /* THDTYPE_BLOCKMESSAGES */;
         return S_OK;
     }
-    HRESULT WINAPI GetCurrentLogicalThreadId(GUID *id) override { if (!id) return E_POINTER; *id = logical_id(); return S_OK; }
-    HRESULT WINAPI SetCurrentLogicalThreadId(const GUID &id) override { logical_id() = id; return S_OK; }
-    static GUID &logical_id() { static thread_local GUID g; return g; }
+    HRESULT WINAPI GetCurrentLogicalThreadId(GUID *id) override { if (!id) return E_POINTER; *id = tt_com_logical_tid(); return S_OK; }
+    HRESULT WINAPI SetCurrentLogicalThreadId(const GUID &id) override { tt_com_logical_tid() = id; return S_OK; }
 };
-ComContext mta_context(true);
+ComContext mta_context(0);
 struct StaContextSlot {
     ComContext *ctx = nullptr;
-    ComContext *get() { if (!ctx) ctx = new ComContext(false); return ctx; }
-    void reset() { if (ctx) { ctx->Release(); ctx = nullptr; } }
+    ComContext *get() { if (!ctx) ctx = new ComContext(tt_com_apartment()); return ctx; }
+    void reset() { if (ctx) { ctx->leave_slot(); ctx = nullptr; } }
     ~StaContextSlot() { reset(); }
 };
 thread_local StaContextSlot sta_context;
@@ -647,13 +688,47 @@ ComContext *current_context(void)
     if (a == APT_STA || a == APT_MAINSTA) return sta_context.get();
     return &mta_context;   /* the MTA (also the implicit one) */
 }
+struct ContextCall {
+    HRESULT (WINAPI *cb)(void *); void *param; GUID logical; HRESULT hr;
+    static void run(void *p)
+    {
+        ContextCall *c = (ContextCall *)p;
+        GUID &id = tt_com_logical_tid(), save = id;
+        id = c->logical;   /* the caller's causality, also on the context's own thread */
+        DWORD code = 0;
+        if (!tt_seh_guard([](void *a) { ContextCall *c = (ContextCall *)a; c->hr = c->cb(c->param); }, c, nullptr, nullptr, &code))
+            c->hr = (HRESULT)0x80010105;   /* RPC_E_SERVERFAULT */
+        tt_com_logical_tid() = save;
+    }
+};
+/* C++/WinRT's apartment_context and .NET run code in the context an object was made in through this */
+HRESULT WINAPI ComContext::ContextCallback(HRESULT (WINAPI *cb)(void *), void *param, const GUID *iid, int, tt::IUnknown *)
+{
+    if (!cb) return E_INVALIDARG;
+    bool implicit;
+    if (current_apartment(&implicit) < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
+    ContextCall c = { cb, param, iid && *iid == IID_IEnterActivityWithNoLock_ ? *iid : tt_com_logical_tid(), S_OK };
+    if (this == current_context()) ContextCall::run(&c);
+    else if (apt) {
+        HRESULT hr = orpc::call_sta(apt, ContextCall::run, &c);
+        if (hr < 0) return hr;
+    } else {   /* from an STA into the MTA: Windows calls on this thread, in the MTA for the time being */
+        int was = com_apt;
+        com_apt = APT_MTA;
+        __atomic_add_fetch(&mta_users, 1, __ATOMIC_ACQ_REL);
+        ContextCall::run(&c);
+        com_apt = was;
+        if (!__atomic_sub_fetch(&mta_users, 1, __ATOMIC_ACQ_REL)) tt_com_revoke_apartment(0);
+    }
+    return c.hr;
+}
 }
 static WINAPI LONG tt_CoGetContextToken(ULONG_PTR *token)
 {
     if (!token) return E_POINTER;
     bool implicit;
     if (current_apartment(&implicit) < 0) { *token = 0; return (LONG)0x800401F0; }   /* CO_E_NOTINITIALIZED */
-    *token = (ULONG_PTR)(tt::IUnknown *)current_context();
+    *token = (ULONG_PTR)static_cast<IObjContext_ *>(current_context());
     return S_OK;
 }
 static WINAPI LONG tt_CoGetObjectContext(const GUID &iid, void **out)
@@ -708,8 +783,18 @@ static WINAPI LONG tt_CoWaitForMultipleObjects(DWORD flags, DWORD ms, ULONG n, c
 }
 TT_EXPORTS("ole32", ole32_apartment, TT_X(CoGetApartmentType), TT_X(CoGetContextToken), TT_X(CoGetObjectContext),
     TT_X(CoWaitForMultipleHandles), TT_X(CoWaitForMultipleObjects))
-static WINAPI LONG tt_OleInitialize(void *r) { return tt_CoInitializeEx(r, 2); }
-static WINAPI void tt_OleUninitialize(void) { tt_CoUninitialize(); }
+static WINAPI LONG tt_OleInitialize(void *r)
+{
+    LONG hr = tt_CoInitializeEx(r, 2);
+    if (hr >= 0) if (OleTls *o = ole_tls(true)) o->ole_inits++;
+    return hr;
+}
+static WINAPI void tt_OleUninitialize(void)
+{
+    if (OleTls *o = ole_tls(false); o && o->ole_inits) o->ole_inits--;
+    tt_CoUninitialize();
+}
+bool tt_ole_initialized(void) { OleTls *o = ole_tls(false); return o && o->ole_inits; }
 /* builtin COM classes register themselves with TT_COM_CLASS (com.h) */
 static tt_com_class *com_classes;
 void tt_com_register(tt_com_class *c) { c->next = com_classes; com_classes = c; }

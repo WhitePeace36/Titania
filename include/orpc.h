@@ -105,6 +105,10 @@ HRESULT export_itf(tt::IUnknown *itf, const GUID &iid, DWORD dest, ObjRef *out);
 HRESULT import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD from = 0);   /* from: the process the data came from */
 void unexport_ref(const ObjRef &ref, DWORD dest);   /* undoes export_itf for dest (data that was never sent or used) */
 void drop_ref(const ObjRef &ref);           /* CoReleaseMarshalData of an exported reference */
+/* Runs f on STA apt's thread, waiting for it (RPC_E_DISCONNECTED: the apartment ended); a caller that is itself in an
+ * STA keeps serving its messages meanwhile. apt's thread made itself reachable with sta_ready(). */
+HRESULT call_sta(long apt, void (*f)(void *), void *arg);
+bool sta_ready(void);
 bool is_proxy(tt::IUnknown *u, DWORD *pid, uint64_t *oid);
 
 /* activation (com_runtime.cpp calls these) */

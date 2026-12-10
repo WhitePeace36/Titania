@@ -14,6 +14,7 @@
 #include "oleauto.h"
 #include "istream.h"
 #include "p2_web_ifaces.h"
+#include "com_server.h"
 #include <libxml/parser.h>
 #include <libxml/tree.h>
 #include <libxml/hash.h>
@@ -3521,12 +3522,9 @@ __attribute__((constructor)) static void msxml_progids(void)
 }
 
 /* msxml3.dll/msxml6.dll are loaded for their class factories; DllGetClassObject reaches the registry above */
-typedef HRESULT (WINAPI *gco_fn)(const GUID *, const GUID *, void **);
 static WINAPI HRESULT tt_msxml_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    static void *gco_slot_; gco_fn const gco = (gco_fn)tt_cached_builtin(&gco_slot_, "ole32", "CoGetClassObject");
-    typedef HRESULT (WINAPI *cgco_fn)(const GUID *, DWORD, void *, const GUID *, void **);
-    return gco ? ((cgco_fn)(void *)gco)(clsid, 1 /* CLSCTX_INPROC_SERVER */, NULL, iid, out) : E_NOTIMPL;
+    return tt_dll_get_class_object(clsid, iid, out);
 }
 static WINAPI HRESULT tt_msxml_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_msxml_DllRegisterServer(void) { return S_OK; }

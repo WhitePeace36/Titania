@@ -22,6 +22,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "com_server.h"
 #include "joystick.h"
 #include <pthread.h>
 #include <math.h>
@@ -2368,8 +2369,7 @@ static WINAPI const DIDATAFORMAT_ *tt_GetdfDIJoystick(void) { return &df_joystic
 static WINAPI HRESULT tt_di_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_di_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    typedef HRESULT (WINAPI *gco_t)(const GUID *, DWORD, void *, const GUID *, void **);
-    return ((gco_t)tt_builtin_lookup("ole32", "CoGetClassObject"))(clsid, 1 /* CLSCTX_INPROC_SERVER */, nullptr, iid, out);
+    return tt_dll_get_class_object(clsid, iid, out);
 }
 static WINAPI HRESULT tt_di_DllRegisterServer(void) { return S_OK; }
 /* test hook (TITANIA_TEST_HOOKS=1): gap: see test_acquire_gap, NULL turns it off; FALSE without test hooks */
