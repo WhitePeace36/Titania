@@ -29,7 +29,7 @@
 #include <atomic>
 
 namespace {
-enum : WORD { T_A_ = 1, T_NS_ = 2, T_CNAME_ = 5, T_SOA_ = 6, T_PTR_ = 12, T_MX_ = 15, T_TXT_ = 16, T_AAAA_ = 28, T_SRV_ = 33, T_ANY_ = 255 };
+enum : WORD { T_A_ = 1, T_NS_ = 2, T_CNAME_ = 5, T_SOA_ = 6, T_PTR_ = 12, T_MX_ = 15, T_TXT_ = 16, T_KEY_ = 25, T_AAAA_ = 28, T_SRV_ = 33, T_DNSKEY_ = 48, T_ANY_ = 255 };
 enum : DWORD { DNS_ERROR_RCODE_FORMAT_ERROR_ = 9001, DNS_ERROR_RCODE_SERVER_FAILURE_ = 9002, DNS_ERROR_RCODE_NAME_ERROR_ = 9003,
                DNS_ERROR_RCODE_NOT_IMPLEMENTED_ = 9004, DNS_ERROR_RCODE_REFUSED_ = 9005, DNS_INFO_NO_RECORDS_ = 9501,
                DNS_ERROR_INVALID_NAME_ = 123, ERROR_TIMEOUT_ = 1460 };
@@ -52,10 +52,12 @@ struct DNS_RECORD_ {
         struct { void *pNameTarget; WORD wPriority, wWeight, wPort, Pad; } SRV;
         struct { void *pNamePrimaryServer, *pNameAdministrator; DWORD dwSerialNo, dwRefresh, dwRetry, dwExpire, dwDefaultTtl; } SOA;
         struct { void *pNameMailbox, *pNameErrorsMailbox; } MINFO;      /* MINFO, RP */
+        struct { WORD wFlags; BYTE chProtocol, chAlgorithm; WORD wKeyLength, wPad; BYTE Key[1]; } KEY; /* KEY, DNSKEY */
         struct { DWORD dwByteCount; BYTE Data[1]; } Null;                /* NULL and types unknown to windns.h */
         BYTE raw[1];
     } Data;
 };
+static_assert(offsetof(decltype(DNS_RECORD_::Data.KEY), Key) == 8, "DNS_KEY_DATA layout");
 
 /* one allocation per record: the record, then its strings */
 struct builder {
@@ -322,9 +324,25 @@ DNS_RECORD_ *wire_record(int cs, const wire &w, const std::string &name, WORD ty
         fill(r, cs, s, slots);
         return r;
     }
-    /* shortcut: windns.h types with other shapes (WKS, SIG, KEY, NXT, ATMA, NAPTR, OPT, DS, RRSIG, NSEC, DNSKEY,
+    case T_KEY_: case T_DNSKEY_: {
+        if (len < 4) return nullptr;
+        size_t kl = len - 4;
+        size_t dl = offsetof(decltype(DNS_RECORD_::Data.KEY), Key) + kl;
+        if (dl > 0xFFFF) return nullptr;
+        DNS_RECORD_ *r = new_record(cs, name, type, ttl, dl, {});
+        if (!r) return nullptr;
+        r->Data.KEY.wFlags = get16(rd);
+        r->Data.KEY.chProtocol = rd[2];
+        r->Data.KEY.chAlgorithm = rd[3];
+        r->Data.KEY.wKeyLength = (WORD)kl;
+        r->Data.KEY.wPad = 0;
+        if (kl) memcpy(r->Data.KEY.Key, rd + 4, kl);
+        r->dwReserved = 0;
+        return r;
+    }
+    /* shortcut: windns.h types with other shapes (WKS, SIG, NXT, ATMA, NAPTR, OPT, DS, RRSIG, NSEC,
      * DHCID, NSEC3*, TLSA, TKEY, TSIG, WINS*) are skipped; give them their DNS_*_DATA shapes when an app needs one */
-    case 11: case 24: case 25: case 30: case 34: case 35: case 41: case 43: case 46: case 47: case 48: case 49: case 50: case 51: case 52:
+    case 11: case 24: case 30: case 34: case 35: case 41: case 43: case 46: case 47: case 49: case 50: case 51: case 52:
     case 249: case 250: case 0xFF01: case 0xFF02:
         return nullptr;
     default: {   /* NULL and the types windns.h has no shape for: DNS_NULL_DATA, the rdata as it came */
