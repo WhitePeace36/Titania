@@ -1874,6 +1874,102 @@ HRESULT build_single_node_cache(void *hnode, const std::vector<int> &props, SAFE
     return S_OK;
 }
 
+/* Build a 2D SAFEARRAY [N][1 + props.size()] and matching tree_struct respecting TreeScope */
+HRESULT build_scoped_cache(void *root, int scope, const UiaCondition_ *view_cond,
+                           const std::vector<int> &props, SAFEARRAY **out_req, BSTR *tree_struct)
+{
+    if (scope == 0 || scope == Scope_Element)
+        return build_single_node_cache(root, props, out_req, tree_struct);
+
+    std::vector<void *> nodes;
+    std::u16string ts;
+
+    auto walk = [&](auto &&self, void *cur, int depth) -> void {
+        if (nodes.size() >= 256) return;
+        bool want_self = (depth == 0) ? ((scope & Scope_Element) != 0)
+                                      : ((depth == 1 && (scope & Scope_Children)) || (depth >= 1 && (scope & Scope_Descendants)));
+        bool self_ok = want_self && (depth == 0 || !view_cond || eval_condition(cur, view_cond, 0));
+        bool want_kids = (depth == 0) ? ((scope & (Scope_Children | Scope_Descendants)) != 0)
+                                      : ((scope & Scope_Descendants) != 0 && depth < 32);
+
+        if (self_ok) {
+            if (UiaNode *n = acquire_node(cur)) {
+                nodes.push_back(n);
+                ts.push_back(u'P');
+            } else {
+                self_ok = false;
+            }
+        }
+        if (want_kids) {
+            size_t before = nodes.size();
+            std::u16string child_ts;
+            size_t ts_mark = ts.size();
+            void *ch = navigate_one_step(cur, Nav_FirstChild);
+            int guard = 0;
+            while (ch && guard++ < 256 && nodes.size() < 256) {
+                self(self, ch, depth + 1);
+                void *nx = navigate_one_step(ch, Nav_NextSibling);
+                tt_UiaNodeRelease(ch);
+                ch = nx;
+            }
+            if (ch) tt_UiaNodeRelease(ch);
+            if (nodes.size() > before) {
+                child_ts = ts.substr(ts_mark);
+                ts.resize(ts_mark);
+                ts.push_back(u'(');
+                ts += child_ts;
+                ts.push_back(u')');
+            }
+        }
+        if (self_ok) ts.push_back(u')');
+    };
+    walk(walk, root, 0);
+
+    if (nodes.empty()) {
+        *out_req = nullptr;
+        *tree_struct = bstr_lit(u"");
+        return S_OK;
+    }
+
+    SAFEARRAYBOUND bounds[2];
+    bounds[0].cElements = (ULONG)nodes.size();
+    bounds[0].lLbound = 0;
+    bounds[1].cElements = (ULONG)(1 + props.size());
+    bounds[1].lLbound = 0;
+
+    SAFEARRAY *sa = sa_create(VT_VARIANT, 2, bounds);
+    if (!sa) {
+        for (void *m : nodes) tt_UiaNodeRelease(m);
+        return E_OUTOFMEMORY;
+    }
+
+    HRESULT hr = S_OK;
+    for (ULONG r = 0; r < (ULONG)nodes.size() && hr == S_OK; ++r) {
+        VARIANT v = {};
+        v.vt = VT_UNKNOWN;
+        v.punkVal = static_cast<tt::IUnknown *>(nodes[r]);
+        LONG idx[2] = { (LONG)r, 0 };
+        hr = sa_put_elem(sa, idx, &v);
+        for (size_t i = 0; i < props.size() && hr == S_OK; ++i) {
+            VARIANT pv = {};
+            tt_VariantInit(&pv);
+            tt_UiaGetPropertyValue(nodes[r], props[i], &pv);
+            idx[0] = (LONG)r;
+            idx[1] = (LONG)(1 + i);
+            hr = sa_put_elem(sa, idx, &pv);
+            tt_VariantClear(&pv);
+        }
+    }
+    for (void *m : nodes) tt_UiaNodeRelease(m);
+    if (hr < 0) { sa_destroy(sa); return hr; }
+
+    BSTR ts_bstr = tt_SysAllocStringLen((const WCHAR *)ts.c_str(), (UINT)ts.size());
+    if (!ts_bstr) { sa_destroy(sa); return E_OUTOFMEMORY; }
+    *out_req = sa;
+    *tree_struct = ts_bstr;
+    return S_OK;
+}
+
 /* ---- Event dispatch helper (invokes callbacks OUTSIDE all locks) ---- */
 
 static IUIAutomationElement_ *make_com_element_from_node(void *hnode);
@@ -3809,7 +3905,7 @@ static WINAPI HRESULT tt_UiaGetUpdatedCache(void *huianode, UiaCacheRequest_ *ca
         target = cur;
     }
 
-    HRESULT hr = build_single_node_cache(target, props, out_req, tree_struct);
+    HRESULT hr = build_scoped_cache(target, cr.Scope, cr.pViewCondition, props, out_req, tree_struct);
     if (owned_target) tt_UiaNodeRelease(owned_target);
     node->Release();
     return hr;

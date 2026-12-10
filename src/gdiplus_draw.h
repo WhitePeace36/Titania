@@ -59,8 +59,8 @@ static inline bool invert(const GpMatrix &a, GpMatrix &r)
     r.m[4] = -(a.m[4] * r.m[0] + a.m[5] * r.m[2]); r.m[5] = -(a.m[4] * r.m[1] + a.m[5] * r.m[3]);
     return true;
 }
-static inline GpPointF xf(const GpMatrix &m, REAL x, REAL y) { return GpPointF{ x * m.m[0] + y * m.m[2] + m.m[4], x * m.m[1] + y * m.m[3] + m.m[5] }; }
 static inline bool is_identity(const GpMatrix &m) { return m.m[0] == 1 && m.m[1] == 0 && m.m[2] == 0 && m.m[3] == 1 && m.m[4] == 0 && m.m[5] == 0; }
+static inline GpPointF xf(const GpMatrix &m, REAL x, REAL y) { return is_identity(m) ? GpPointF{ x, y } : GpPointF{ x * m.m[0] + y * m.m[2] + m.m[4], x * m.m[1] + y * m.m[3] + m.m[5] }; }
 static inline bool axis_aligned(const GpMatrix &m) { return m.m[1] == 0 && m.m[2] == 0; }
 
 struct GpPath;

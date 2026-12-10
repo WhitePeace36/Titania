@@ -1661,11 +1661,7 @@ static WINAPI HANDLE tt_DdeReconnect(HANDLE hConv)
 static WINAPI HANDLE tt_DdeClientTransaction(BYTE *pData, DWORD cbData, HANDLE hConv, HANDLE hszItem,
                                              UINT wFmt, UINT wType, DWORD dwTimeout, DWORD *pdwResult)
 {
-    if (pdwResult) {
-        if (!tt_mem_writable(pdwResult, sizeof(DWORD))) return nullptr;
-        DWORD zero = 0;
-        memcpy(pdwResult, &zero, sizeof zero);
-    }
+    if (pdwResult && !tt_mem_writable(pdwResult, sizeof(DWORD))) return nullptr;
 
     UINT base_type = wType & ~(XTYPF_NODATA_ | XTYPF_ACKREQ_ | XTYPF_NOBLOCK_);
     bool valid_type = (base_type == XTYP_REQUEST_ || base_type == XTYP_POKE_ || base_type == XTYP_EXECUTE_ ||
@@ -1675,9 +1671,11 @@ static WINAPI HANDLE tt_DdeClientTransaction(BYTE *pData, DWORD cbData, HANDLE h
     bool raw_in_data = (base_type == XTYP_POKE_ || base_type == XTYP_EXECUTE_) && (cbData != 0xFFFFFFFFu);
     std::vector<uint8_t> raw_in_copy;
     if (raw_in_data) {
-        if (cbData > MAX_DDE_DATA_BYTES || (cbData > 0 && (!pData || !tt_mem_readable(pData, cbData)))) {
+        if ((base_type == XTYP_EXECUTE_ && !pData && cbData == 0) ||
+            cbData > MAX_DDE_DATA_BYTES || (cbData > 0 && (!pData || !tt_mem_readable(pData, cbData)))) {
+            DWORD err = (base_type == XTYP_EXECUTE_ && !pData && cbData == 0) ? DMLERR_MEMORY_ERROR_ : DMLERR_INVALIDPARAMETER_;
             pthread_mutex_lock(&dde_lock);
-            if (DdeConv *c = find_conv_locked(hConv)) set_inst_err_locked(c->inst_id, DMLERR_INVALIDPARAMETER_);
+            if (DdeConv *c = find_conv_locked(hConv)) set_inst_err_locked(c->inst_id, err);
             pthread_mutex_unlock(&dde_lock);
             return nullptr;
         }
@@ -1705,7 +1703,7 @@ static WINAPI HANDLE tt_DdeClientTransaction(BYTE *pData, DWORD cbData, HANDLE h
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
-    if (!valid_type || (hszItem && !find_hsz_locked(hszItem))) {
+    if (!valid_type || (base_type == XTYP_POKE_ && !hszItem) || (hszItem && !find_hsz_locked(hszItem))) {
         cli->last_error = DMLERR_INVALIDPARAMETER_;
         pthread_mutex_unlock(&dde_lock);
         return nullptr;

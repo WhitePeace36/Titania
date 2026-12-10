@@ -1977,6 +1977,61 @@ public:
                     if (!fdata.empty())
                         props.push_back({ u"FilterData", (VARTYPE)(VT_ARRAY | VT_UI1), {}, 0, std::move(fdata) });
                 }
+            } else if (is_cm && cat == CLSID_AudioRendererCategory) {
+                /* @device:cm:{E0F158E1-...}\DirectSound: {GUID} or \<FriendlyName> */
+                struct DsDev { GUID guid; std::u16string name; };
+                struct DsEnum {
+                    static BOOL WINAPI cb(const GUID *g, const WCHAR *desc, const WCHAR *, void *ctx)
+                    {
+                        auto *v = (std::vector<DsDev> *)ctx;
+                        DsDev d{};
+                        if (g && tt_mem_readable(g, sizeof(GUID))) memcpy(&d.guid, g, sizeof(GUID));
+                        if (desc) safe_read_wstr(desc, 256, &d.name);
+                        v->push_back(std::move(d));
+                        return TRUE;
+                    }
+                };
+                std::vector<DsDev> ds_devs;
+                typedef BOOL (WINAPI *ds_cb_t)(const GUID *, const WCHAR *, const WCHAR *, void *);
+                typedef HRESULT (WINAPI *ds_enum_t)(ds_cb_t, void *);
+                if (auto fn = (ds_enum_t)tt_builtin_lookup("dsound", "DirectSoundEnumerateW"))
+                    fn(&DsEnum::cb, &ds_devs);
+                bool ds_prefix = inst.size() >= 13 && u16_ieq(inst.substr(0, 13), u"DirectSound: ");
+                GUID ds_guid = GUID_NULL_;
+                bool matched_ds = false;
+                std::u16string friendly;
+                if (ds_prefix && inst.size() >= 51 && parse_guid_u16(inst, 13, &ds_guid)) {
+                    matched_ds = true;
+                    for (const auto &d : ds_devs) {
+                        if (d.guid == ds_guid) { friendly = d.name; break; }
+                    }
+                    if (friendly.empty()) friendly = (ds_guid == GUID_NULL_) ? u"Default DirectSound Device" : inst;
+                } else {
+                    for (const auto &d : ds_devs) {
+                        if (!d.name.empty() && u16_ieq(inst, d.name.c_str())) {
+                            matched_ds = true;
+                            ds_guid = d.guid;
+                            friendly = d.name;
+                            break;
+                        }
+                    }
+                    if (!matched_ds && u16_ieq(inst, u"Default DirectSound Device")) {
+                        matched_ds = true;
+                        friendly = u"Default DirectSound Device";
+                    }
+                }
+                if (matched_ds) {
+                    target = CLSID_DSoundRender;
+                    std::u16string cls_s = guid_to_u16(CLSID_DSoundRender);
+                    props.push_back({ u"FriendlyName", VT_BSTR, friendly, 0 });
+                    props.push_back({ u"CLSID", VT_BSTR, cls_s, 0 });
+                    props.push_back({ u"DSGuid", VT_BSTR, guid_to_u16(ds_guid), 0 });
+                } else if (u16_ieq(inst, u"Default WaveOut Device") || (inst.size() >= 9 && u16_ieq(inst.substr(0, 9), u"WaveOut: "))) {
+                    target = CLSID_AudioRender;
+                    props.push_back({ u"FriendlyName", VT_BSTR, inst, 0 });
+                    props.push_back({ u"CLSID", VT_BSTR, guid_to_u16(CLSID_AudioRender), 0 });
+                    props.push_back({ u"WaveOutId", VT_I4, {}, -1 });
+                }
             }
         } else if (s.size() >= 88 && u16_ieq(s.substr(0, 12), u"@device:dmo:")) {
             GUID parsed_t{}, parsed_c{};
@@ -2388,13 +2443,122 @@ public:
     }
 };
 
+static const GUID kFORMAT_WaveFormatEx = { 0x05589f81, 0xc356, 0x11ce, { 0xbf, 0x01, 0x00, 0xaa, 0x00, 0x55, 0x59, 0x5a } };
+
+static bool read_async_header(ds::BasePin *in_pin, std::vector<BYTE> &buf, size_t max_bytes)
+{
+    if (!in_pin) return false;
+    IPin_ *peer = nullptr;
+    if (in_pin->ConnectedTo(&peer) < 0 || !peer) return false;
+    IAsyncReader_ *rdr = nullptr;
+    HRESULT hr = peer->QueryInterface(IID_IAsyncReader, (void **)&rdr);
+    peer->Release();
+    if (hr < 0 || !rdr) return false;
+    LONGLONG total = 0, avail = 0;
+    if (rdr->Length(&total, &avail) < 0 || total <= 0) { rdr->Release(); return false; }
+    size_t want = (size_t)(total < (LONGLONG)max_bytes ? total : (LONGLONG)max_bytes);
+    buf.assign(want, 0);
+    hr = rdr->SyncRead(0, (LONG)want, buf.data());
+    rdr->Release();
+    return hr >= 0;
+}
+
+static bool parse_wave_header_mt(const std::vector<BYTE> &buf, AM_MEDIA_TYPE *mt)
+{
+    if (buf.size() < 12 || memcmp(buf.data(), "RIFF", 4) != 0 || memcmp(buf.data() + 8, "WAVE", 4) != 0)
+        return false;
+    size_t off = 12;
+    while (off + 8 <= buf.size()) {
+        DWORD csz = 0;
+        memcpy(&csz, buf.data() + off + 4, 4);
+        size_t data_off = off + 8;
+        if (memcmp(buf.data() + off, "fmt ", 4) == 0 && csz >= 16 && data_off + csz <= buf.size()) {
+            DWORD cb = csz < sizeof(WAVEFORMATEX_DS) ? (DWORD)sizeof(WAVEFORMATEX_DS) : csz;
+            if (cb > 4096) cb = 4096;
+            BYTE *pb = (BYTE *)tt_heap_alloc(cb, true);
+            if (!pb) return false;
+            memcpy(pb, buf.data() + data_off, csz < cb ? csz : cb);
+            WORD tag = 0;
+            memcpy(&tag, pb, 2);
+            mt->majortype = MEDIATYPE_Audio;
+            mt->subtype = (tag == 1) ? MEDIASUBTYPE_PCM : GUID{ (DWORD)tag, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+            mt->bFixedSizeSamples = TRUE;
+            mt->bTemporalCompression = FALSE;
+            mt->lSampleSize = 1;
+            mt->formattype = kFORMAT_WaveFormatEx;
+            mt->cbFormat = cb;
+            mt->pbFormat = pb;
+            return true;
+        }
+        size_t step = (size_t)csz + (csz & 1u);
+        if (step > buf.size() - data_off) break;
+        off = data_off + step;
+    }
+    return false;
+}
+
+static bool parse_avi_header_mt(const std::vector<BYTE> &buf, AM_MEDIA_TYPE *mt)
+{
+    if (buf.size() < 12 || memcmp(buf.data(), "RIFF", 4) != 0 || memcmp(buf.data() + 8, "AVI ", 4) != 0)
+        return false;
+    DWORD dw_scale = 0, dw_rate = 0, fcc_handler = 0;
+    const BYTE *strf = nullptr;
+    DWORD strf_sz = 0;
+    bool is_vid = false;
+    auto scan = [&](auto &&self, size_t pos, size_t end, int depth) -> void {
+        if (depth > 4) return;
+        while (pos + 8 <= end && !strf) {
+            DWORD csz = 0;
+            memcpy(&csz, buf.data() + pos + 4, 4);
+            size_t data = pos + 8;
+            if (csz > end - data) break;
+            if (memcmp(buf.data() + pos, "LIST", 4) == 0 && csz >= 4) {
+                self(self, data + 4, data + csz, depth + 1);
+            } else if (memcmp(buf.data() + pos, "strh", 4) == 0 && csz >= 28) {
+                is_vid = (memcmp(buf.data() + data, "vids", 4) == 0);
+                memcpy(&fcc_handler, buf.data() + data + 4, 4);
+                memcpy(&dw_scale, buf.data() + data + 20, 4);
+                memcpy(&dw_rate, buf.data() + data + 24, 4);
+            } else if (memcmp(buf.data() + pos, "strf", 4) == 0 && is_vid && csz >= sizeof(BITMAPINFOHEADER_)) {
+                strf = buf.data() + data;
+                strf_sz = csz;
+                break;
+            }
+            size_t step = (size_t)csz + (csz & 1u);
+            if (step > end - data) break;
+            pos = data + step;
+        }
+    };
+    scan(scan, 12, buf.size(), 0);
+    if (!strf) return false;
+    DWORD cb = (DWORD)sizeof(VIDEOINFOHEADER_) + (strf_sz > sizeof(BITMAPINFOHEADER_) ? (strf_sz - (DWORD)sizeof(BITMAPINFOHEADER_)) : 0);
+    if (cb > 4096) cb = (DWORD)sizeof(VIDEOINFOHEADER_);
+    BYTE *pb = (BYTE *)tt_heap_alloc(cb, true);
+    if (!pb) return false;
+    auto *vih = (VIDEOINFOHEADER_ *)pb;
+    memcpy(&vih->bmiHeader, strf, cb - offsetof(VIDEOINFOHEADER_, bmiHeader));
+    if (dw_rate > 0) vih->AvgTimePerFrame = (REFERENCE_TIME)((uint64_t)dw_scale * 10000000ull / (uint64_t)dw_rate);
+    DWORD fcc = vih->bmiHeader.biCompression ? vih->bmiHeader.biCompression : fcc_handler;
+    mt->majortype = MEDIATYPE_Video;
+    mt->subtype = fcc ? GUID{ fcc, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } } : MEDIASUBTYPE_RGB24;
+    mt->bFixedSizeSamples = FALSE;
+    mt->bTemporalCompression = FALSE;
+    mt->lSampleSize = 1;
+    mt->formattype = FORMAT_VideoInfo;
+    mt->cbFormat = cb;
+    mt->pbFormat = pb;
+    return true;
+}
+
 class GenericOutPin final : public ds::OutputPin {
 public:
     ds::PassThruSeeking seeking_;
+    ds::BasePin *in_pin_;
     GUID major_, sub_;
+    uint8_t fmt_kind_; /* 0=none, 1=avi, 2=wave */
     GenericOutPin(ds::BaseFilter *f, const WCHAR *name, ds::BasePin *in_pin, const GUID &major = GUID_NULL_,
-                  const GUID &sub = GUID_NULL_, const WCHAR *id = nullptr)
-        : ds::OutputPin(f, name, id), seeking_(this, in_pin), major_(major), sub_(sub) {}   /* the pin is its IMediaSeeking's IUnknown */
+                  const GUID &sub = GUID_NULL_, const WCHAR *id = nullptr, uint8_t fmt_kind = 0)
+        : ds::OutputPin(f, name, id), seeking_(this, in_pin), in_pin_(in_pin), major_(major), sub_(sub), fmt_kind_(fmt_kind) {}
     HRESULT check_type(const AM_MEDIA_TYPE *mt) override
     {
         if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
@@ -2404,9 +2568,40 @@ public:
     }
     HRESULT get_type(int i, AM_MEDIA_TYPE *mt) override
     {
-        if (i != 0 || major_ == GUID_NULL_) return VFW_S_NO_MORE_ITEMS;
+        if (i != 0) return VFW_S_NO_MORE_ITEMS;
         if (!mt || !tt_mem_writable(mt, sizeof(*mt))) return E_POINTER;
+        if (major_ == GUID_NULL_) {
+            /* SmartTee / passthrough output pins advertise the connected input pin's media type. */
+            if (!in_pin_) return VFW_S_NO_MORE_ITEMS;
+            HRESULT hr = in_pin_->ConnectionMediaType(mt);
+            return hr >= 0 ? S_OK : VFW_S_NO_MORE_ITEMS;
+        }
         memset(mt, 0, sizeof(*mt));
+        if (fmt_kind_ == 2) {
+            std::vector<BYTE> hdr;
+            if (read_async_header(in_pin_, hdr, 8192) && parse_wave_header_mt(hdr, mt)) return S_OK;
+            BYTE *pb = (BYTE *)tt_heap_alloc(sizeof(WAVEFORMATEX_DS), true);
+            if (!pb) return E_OUTOFMEMORY;
+            auto *wf = (WAVEFORMATEX_DS *)pb;
+            wf->wFormatTag = 1; wf->nChannels = 2; wf->nSamplesPerSec = 44100;
+            wf->wBitsPerSample = 16; wf->nBlockAlign = 4; wf->nAvgBytesPerSec = 176400;
+            mt->majortype = MEDIATYPE_Audio; mt->subtype = MEDIASUBTYPE_PCM;
+            mt->bFixedSizeSamples = TRUE; mt->lSampleSize = 1;
+            mt->formattype = kFORMAT_WaveFormatEx; mt->cbFormat = sizeof(WAVEFORMATEX_DS); mt->pbFormat = pb;
+            return S_OK;
+        }
+        if (fmt_kind_ == 1) {
+            std::vector<BYTE> hdr;
+            if (read_async_header(in_pin_, hdr, 16384) && parse_avi_header_mt(hdr, mt)) return S_OK;
+            BYTE *pb = (BYTE *)tt_heap_alloc(sizeof(VIDEOINFOHEADER_), true);
+            if (!pb) return E_OUTOFMEMORY;
+            auto *vih = (VIDEOINFOHEADER_ *)pb;
+            vih->bmiHeader.biSize = sizeof(BITMAPINFOHEADER_);
+            mt->majortype = MEDIATYPE_Video; mt->subtype = sub_;
+            mt->bFixedSizeSamples = FALSE; mt->lSampleSize = 1;
+            mt->formattype = FORMAT_VideoInfo; mt->cbFormat = sizeof(VIDEOINFOHEADER_); mt->pbFormat = pb;
+            return S_OK;
+        }
         mt->majortype = major_;
         mt->subtype = sub_;
         mt->bFixedSizeSamples = TRUE;
@@ -2457,10 +2652,11 @@ public:
             in_ = new GenericInPin(this, in_name, in_major, in_id);
             pins_.push_back(in_);
         }
+        uint8_t fmt_kind = (clsid == CLSID_AviSplitter) ? 1 : (clsid == CLSID_WAVEParser) ? 2 : 0;
         for (int i = 0; i < num_outs; ++i) {
             const WCHAR *nm = (i == 0) ? out_name0 : out_name1;
             const WCHAR *oid = (i == 0) ? out_id0 : nullptr;
-            auto *op = new GenericOutPin(this, nm, in_, out_major, out_sub, oid);
+            auto *op = new GenericOutPin(this, nm, in_, out_major, out_sub, oid, i == 0 ? fmt_kind : 0);
             outs_.push_back(op);
             pins_.push_back(op);
         }

@@ -207,22 +207,40 @@ static WINAPI HRESULT tt_SHCreateStreamOnFileA(const char *file, DWORD mode, ISt
 }
 
 /* IStream_Read / IStream_Write: all of it or E_FAIL */
+static inline bool istream_slot_ok(const IStream_ *s, size_t slot)
+{
+    void *vt = nullptr, *fn = nullptr;
+    uint8_t b = 0;
+    if (!s || !tt_peek_ptr(s, &vt) || !vt) return false;
+    if (!tt_mem_readable(vt, (slot + 1) * sizeof(void *))) return false;
+    return tt_peek_ptr((const char *)vt + slot * sizeof(void *), &fn) && fn && tt_peek_u8(fn, &b);
+}
 static WINAPI HRESULT tt_IStream_Read(IStream_ *s, void *buf, ULONG n)
 {
+    if (!istream_slot_ok(s, 3)) return E_INVALIDARG;
+    if (n && (!buf || !tt_mem_writable(buf, n))) return E_INVALIDARG;
     ULONG got = 0;
     HRESULT hr = s->Read(buf, n, &got);
     return SUCCEEDED(hr) && got != n ? E_FAIL : hr;
 }
 static WINAPI HRESULT tt_IStream_Write(IStream_ *s, const void *buf, ULONG n)
 {
+    if (!istream_slot_ok(s, 4)) return E_INVALIDARG;
+    if (n && (!buf || !tt_mem_readable(buf, n))) return E_INVALIDARG;
     ULONG put_ = 0;
     HRESULT hr = s->Write(buf, n, &put_);
     return SUCCEEDED(hr) && put_ != n ? E_FAIL : hr;
 }
-static WINAPI HRESULT tt_IStream_Reset(IStream_ *s) { return s->Seek(0, 0, nullptr); }
+static WINAPI HRESULT tt_IStream_Reset(IStream_ *s)
+{
+    if (!istream_slot_ok(s, 5)) return E_INVALIDARG;
+    return s->Seek(0, 0, nullptr);
+}
 static WINAPI HRESULT tt_IStream_Size(IStream_ *s, uint64_t *size)
 {
-    STATSTG_ st;
+    if (!istream_slot_ok(s, 12)) return E_INVALIDARG;
+    if (size && !tt_mem_writable(size, sizeof *size)) return E_POINTER;
+    STATSTG_ st{};
     HRESULT hr = s->Stat(&st, 1 /* STATFLAG_NONAME */);
     if (SUCCEEDED(hr) && size) *size = st.cbSize;
     return hr;
@@ -231,8 +249,8 @@ static WINAPI HRESULT tt_IStream_Size(IStream_ *s, uint64_t *size)
  * after a successful read the stream is rewound to its start (Windows; Wine's clist.c) */
 static WINAPI BOOL tt_SHIsEmptyStream(IStream_ *s)
 {
-    if (!s) return FALSE;
-    STATSTG_ st;
+    if (!istream_slot_ok(s, 12)) return FALSE;
+    STATSTG_ st{};
     if (SUCCEEDED(s->Stat(&st, 1))) return st.cbSize == 0;
     DWORD d; ULONG got = 0;
     if (FAILED(s->Read(&d, sizeof d, &got)) || got != sizeof d) return TRUE;

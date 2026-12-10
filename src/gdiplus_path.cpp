@@ -10,10 +10,20 @@
  * space to FlatnessDefault (0.25 px) before rasterising.
  */
 #include "gdiplus_draw.h"
+#if defined(__SSE__)
+#include <xmmintrin.h>
+#endif
 
 using namespace gp;
 
 namespace {
+struct FpMaskGuard {
+#if defined(__SSE__)
+    unsigned int saved_;
+    FpMaskGuard() : saved_(_mm_getcsr()) { _mm_setcsr(saved_ | 0x1f80u); }
+    ~FpMaskGuard() { _mm_setcsr(saved_); }
+#endif
+};
 struct GpPathData_ { INT Count; GpPointF *Points; BYTE *Types; };
 
 inline bool same(const GpPointF &a, const GpPointF &b) { return a.X == b.X && a.Y == b.Y; }
@@ -137,6 +147,7 @@ void gp::arc_beziers(REAL x, REAL y, REAL w, REAL h, REAL start, REAL sweep, std
 
 void gp::flatten(const GpPath &p, const GpMatrix &m, REAL tol, std::vector<Poly> &figs, std::vector<bool> *closed)
 {
+    FpMaskGuard fp_guard;
     REAL tol2 = tol * tol;
     size_t n = p.pts.size();
     for (size_t i = 0; i < n;) {
@@ -165,6 +176,7 @@ void gp::flatten(const GpPath &p, const GpMatrix &m, REAL tol, std::vector<Poly>
 /* the bounds of the points; through m, the bounds of the transformed bounding box (Windows) */
 bool gp::path_bounds(const GpPath &p, const GpMatrix *m, GpRectF *r)
 {
+    FpMaskGuard fp_guard;
     if (p.pts.empty()) { *r = {}; return false; }
     REAL x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
     for (const GpPointF &q : p.pts) { x0 = std::min(x0, q.X); y0 = std::min(y0, q.Y); x1 = std::max(x1, q.X); y1 = std::max(y1, q.Y); }

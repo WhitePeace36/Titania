@@ -1085,6 +1085,65 @@ void prepare(DWORD flags, bool native_ws, const WCHAR *s, int n, prepared &p)
     }
     p.s = out; p.n = o;
 }
+/* Page-aware readable prefix probe for UTF-16 strings.
+ * Returns readable WCHAR count (>= 0), or -1 if s is NULL or unreadable before first char (or before NUL when len < 0).
+ * Sets *truncated = true when len > 0 and an unreadable guard page is hit after k > 0 readable WCHARs (e.g. CompareStringW page-edge tests). */
+int nls_probe_w(const WCHAR *s, int len, bool *truncated)
+{
+    if (truncated) *truncated = false;
+    if (!s) return -1;
+    if (len == 0) return 0;
+    if (len > 0) {
+        size_t bytes = 0;
+        if (tt::checked_mul((size_t)len, sizeof(WCHAR), &bytes) && tt_mem_readable(s, bytes))
+            return len;
+        int n = 0;
+        while (n < len) {
+            WCHAR c = 0;
+            if (!tt_peek_u16(s + n, &c)) {
+                if (n == 0) return -1;
+                if (truncated) *truncated = true;
+                return n;
+            }
+            size_t room = (4096u - ((uintptr_t)(s + n) & 4095u)) / sizeof(WCHAR);
+            size_t left = (size_t)(len - n);
+            if (room == 0) { n++; continue; }
+            if (room > left) room = left;
+            n += (int)room;
+        }
+        return n;
+    }
+    int n = 0;
+    while (n < 0x3fffffff) {
+        WCHAR c = 0;
+        if (!tt_peek_u16(s + n, &c)) return -1;
+        if (!c) return n;
+        size_t room = (4096u - ((uintptr_t)(s + n) & 4095u)) / sizeof(WCHAR);
+        if (room == 0) { n++; continue; }
+        size_t i = 0;
+        while (i < room && s[n + (int)i]) i++;
+        n += (int)i;
+        if (i < room) return n;
+    }
+    return n;
+}
+int nls_probe_a(const char *s, int len)
+{
+    if (!s) return -1;
+    if (len == 0) return 0;
+    if (len > 0) return tt_mem_readable(s, (size_t)len) ? len : -1;
+    int n = 0;
+    while (n < 0x3fffffff) {
+        uint8_t c = 0;
+        if (!tt_peek_u8(s + n, &c)) return -1;
+        if (!c) return n;
+        size_t room = 4096u - ((uintptr_t)(s + n) & 4095u);
+        size_t k = strnlen(s + n, room);
+        n += (int)k;
+        if (k < room) return n;
+    }
+    return n;
+}
 int validate_compare(DWORD flags)
 {
     if (flags & ~COMPARE_FLAGS) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
@@ -1098,13 +1157,34 @@ int tt_nls_compare(const tt_nls_locale *l, DWORD flags, const WCHAR *a, int la, 
     if (!l || !a || !b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (la < -1) la = -1;
     if (lb < -1) lb = -1;
+    bool ta = false, tb = false;
+    int ra = nls_probe_w(a, la, &ta);
+    int rb = nls_probe_w(b, lb, &tb);
+    if (ra < 0 || rb < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (ta || tb) {
+        int m = ra < rb ? ra : rb;
+        if (m > 0) {
+            bool native;
+            UCollator *c = collator(l, flags, &native);
+            if (!c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+            UCollationResult r;
+            if (native && !needs_fold(flags)) r = ucol_strcoll(c, U(a), m, U(b), m);
+            else {
+                prepared pa, pb;
+                prepare(flags, native, a, m, pa);
+                prepare(flags, native, b, m, pb);
+                r = ucol_strcoll(c, U(pa.s), pa.n, U(pb.s), pb.n);
+            }
+            if (r != UCOL_EQUAL) return r == UCOL_LESS ? 1 : 3;
+        }
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    la = ra;
+    lb = rb;
     if (la == lb) {
         if (la == 0 || a == b) return 2;
-        if (la > 0) {
-            if (!memcmp(a, b, (size_t)la * sizeof(WCHAR))) return 2;
-        } else {
-            for (size_t i = 0; a[i] == b[i]; i++) if (!a[i]) return 2;
-        }
+        if (!memcmp(a, b, (size_t)la * sizeof(WCHAR))) return 2;
     }
     bool native;
     UCollator *c = collator(l, flags, &native);
@@ -1132,7 +1212,10 @@ int tt_nls_sortkey(const tt_nls_locale *l, DWORD flags, const WCHAR *s, int len,
 {
     if (!validate_compare(flags)) return 0;
     if (!s || outlen < 0 || (outlen && !out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (len < 0) len = (int)tt_wcslen(s);
+    bool ts = false;
+    int rs = nls_probe_w(s, len < 0 ? -1 : len, &ts);
+    if (rs < 0 || ts) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    len = rs;
     bool native;
     UCollator *c = collator(l, flags, &native);
     if (!c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
@@ -1514,7 +1597,9 @@ static WINAPI int tt_CompareStringW(DWORD lcid, DWORD flags, const WCHAR *a, int
 struct wide_tmp {
     WCHAR sbuf[256]; std::vector<WCHAR> heap; WCHAR *p = nullptr; int n = 0;
     bool set(const char *s, int len) {
-        if (len < 0) len = (int)strlen(s);
+        int r = nls_probe_a(s, len < 0 ? -1 : len);
+        if (r < 0) return false;
+        len = r;
         int need = tt_acp_to_utf16(s, len, nullptr, 0);
         if (need < 0) return false;
         p = need <= 256 ? sbuf : (heap.resize((size_t)need + 1), heap.data());
@@ -1550,7 +1635,8 @@ static WINAPI int tt_LCMapStringA(DWORD lcid, DWORD flags, const char *s, int sl
     if (!l) return 0;
     if (s == d && (flags & LCMAP_SORTKEY)) { tt_set_last_error(ERROR_INVALID_FLAGS); return 0; }
     wide_tmp w;
-    if (!w.set(s, sl < 0 ? (int)strlen(s) + 1 : sl)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    int sl_probed = sl < 0 ? nls_probe_a(s, -1) : nls_probe_a(s, sl);
+    if (sl_probed < 0 || !w.set(s, sl < 0 ? sl_probed + 1 : sl_probed)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (flags & LCMAP_SORTKEY) return lcmap(l, flags, w.p, w.n, (WCHAR *)d, dl);
     int n = lcmap(l, flags, w.p, w.n, nullptr, 0);
     if (!n) return 0;
@@ -1562,22 +1648,24 @@ static WINAPI int tt_LCMapStringA(DWORD lcid, DWORD flags, const char *s, int sl
     return tt_utf16_to_acp(o.data(), n, d, dl);
 }
 
-/* lstrcmp: CompareString in the thread locale (word sort); NULL sorts first */
+/* lstrcmp: CompareString in the thread locale (word sort); NULL sorts first; unreadable pointers return 0 (SEH-safe on Windows) */
 static int lstrcmp_w(const WCHAR *a, const WCHAR *b, DWORD flags)
 {
     if (!a || !b) return a ? 1 : b ? -1 : 0;
     const tt_nls_locale *l = tt_nls_from_lcid(thread_lcid ? thread_lcid : 0x400);
     if (!l) l = tt_nls_user();
-    return tt_nls_compare(l, flags, a, -1, b, -1) - 2;
+    int r = tt_nls_compare(l, flags, a, -1, b, -1);
+    return r ? r - 2 : 0;
 }
 static int lstrcmp_a(const char *a, const char *b, DWORD flags)
 {
     if (!a || !b) return a ? 1 : b ? -1 : 0;
     wide_tmp wa, wb;
-    if (!wa.set(a, -1) || !wb.set(b, -1)) return strcmp(a, b) < 0 ? -1 : strcmp(a, b) > 0;
+    if (!wa.set(a, -1) || !wb.set(b, -1)) return 0;
     const tt_nls_locale *l = tt_nls_from_lcid(thread_lcid ? thread_lcid : 0x400);
     if (!l) l = tt_nls_user();
-    return tt_nls_compare(l, flags, wa.p, wa.n, wb.p, wb.n) - 2;
+    int r = tt_nls_compare(l, flags, wa.p, wa.n, wb.p, wb.n);
+    return r ? r - 2 : 0;
 }
 static WINAPI int tt_lstrcmpW(const WCHAR *a, const WCHAR *b) { return lstrcmp_w(a, b, 0); }
 static WINAPI int tt_lstrcmpiW(const WCHAR *a, const WCHAR *b) { return lstrcmp_w(a, b, NORM_IGNORECASE); }

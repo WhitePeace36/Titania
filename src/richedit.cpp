@@ -692,6 +692,7 @@ POINT pos_of(re *e, int p)
     int n = len(e);
     if (p > n) p = n;
     if (p < 0) p = 0;
+    if (e->lines.empty() || (size_t)p >= e->xs.size()) return POINT{ fr.left - e->xscroll, fr.top - e->yscroll };
     int l = line_of(e, p);
     const line &L = e->lines[(size_t)l];
     POINT pt = { fr.left + e->xs[(size_t)p] - e->xscroll, fr.top + L.y - e->yscroll };
@@ -831,6 +832,8 @@ void scroll_to(re *e, int p)
     int page = fr.bottom - fr.top;
     int n = len(e);
     if (p > n) p = n;
+    if (p < 0) p = 0;
+    if (e->lines.empty() || (size_t)p >= e->xs.size()) return;
     const line &L = e->lines[(size_t)line_of(e, p)];
     int y = e->yscroll;
     if (L.y < y) y = L.y;
@@ -1073,6 +1076,7 @@ void replace_range(re *e, int lo, int hi, const doc &ins, std::vector<re_ole_ite
     for (size_t i = 0; i < ins.text.size(); i++) { c2.push_back(cmap[ins.cf[i]]); p2.push_back(pmap[ins.pf[i]]); }
     d.cf.erase(d.cf.begin() + lo, d.cf.begin() + hi); d.cf.insert(d.cf.begin() + lo, c2.begin(), c2.end());
     d.pf.erase(d.pf.begin() + lo, d.pf.begin() + hi); d.pf.insert(d.pf.begin() + lo, p2.begin(), p2.end());
+    e->dirty = true;
     /* inserted paragraph marks without a format of their own take the paragraph's */
     if (!dead_out) re_ole_release_items(local_dead);
 }
