@@ -611,8 +611,11 @@ static void test_alert_scope(void)
         WaitForSingleObject(pi.hProcess, 5000);
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     }
-    /* 1 is the sandbox's init, a host thread that exists: no word of it */
-    CHECK(pNtAlertThreadByThreadId((HANDLE)(ULONG_PTR)1) == (NTSTATUS_)0xC000000B);
+    /* 1 is the sandbox's init, a host thread that exists: no word of it, unless it is the process that started this one,
+     * which is listed (topic 581) */
+    HANDLE one = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, 1);
+    BOOL listed = !one && GetLastError() == ERROR_ACCESS_DENIED;
+    CHECK(pNtAlertThreadByThreadId((HANDLE)(ULONG_PTR)1) == (listed ? (NTSTATUS_)0xC0000022 : (NTSTATUS_)0xC000000B));
 }
 
 /* the rest of ntdll's character set (M5) */
