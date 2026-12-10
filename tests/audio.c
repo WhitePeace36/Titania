@@ -1875,9 +1875,10 @@ int main(int argc, char **argv) {
     }
     PropVariantClear(&pv); CoTaskMemFree(id);
     IPropertyStore_GetValue(ps, &PKEY_AudioEngine_DeviceFormat, &pv);
+    static const GUID k_pcm_sub = { 0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
     CHECK(pv.vt == VT_BLOB && pv.blob.cbSize >= sizeof(WAVEFORMATEXTENSIBLE) &&
           ((WAVEFORMATEX *)pv.blob.pBlobData)->wBitsPerSample == 16 &&
-          IsEqualGUID(&((WAVEFORMATEXTENSIBLE *)pv.blob.pBlobData)->SubFormat, &KSDATAFORMAT_SUBTYPE_PCM),
+          IsEqualGUID(&((WAVEFORMATEXTENSIBLE *)pv.blob.pBlobData)->SubFormat, &k_pcm_sub),
           "DeviceFormat PCM16 blob");
     PropVariantClear(&pv); IPropertyStore_Release(ps);
     IMMDevice *cap = (void *)1;
