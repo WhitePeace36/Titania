@@ -46,15 +46,15 @@ for l in sym.stdout.splitlines():
 ALIGNED_MOVE = re.compile(r'^(v?movdqa(?:32|64)?|v?movap[sd]|v?movntdq|v?movntp[sd]|movntdqa)\s.*\(%e[bs]p')
 LEGACY_SSE_MEM = re.compile(
     r'^(?:p(?:or|andn?|xor|cmpeq[bwdq]|cmpgt[bwdq]|add(?:[bwdq]|u?s[bw])|sub(?:[bwdq]|u?s[bw])|'
-    r'mul(?:h?u?[wd]|dq|udq|hrsw)|madd(?:wd|ubsw)|unpck[lh](?:bw|wd|dq|qdq)|packu?s(?:wb|dw)|'
+    r'mul(?:(?:h?u?|l)[wd]|dq|udq|hrsw)|madd(?:wd|ubsw)|unpck[lh](?:bw|wd|dq|qdq)|packu?s(?:wb|dw)|'
     r'shuf(?:d|hw|lw|b)|alignr|min[su][bwd]|max[su][bwd]|avg[bw]|sadbw|hadd(?:w|d|sw)|hsub(?:w|d|sw)|'
     r'sign[bwd]|abs[bwd]|test|blend(?:vb|w)|clmulqdq)|'
     r'(?:add|sub|mul|div|min|max|andn?|or|xor|cmp|shuf|unpck[lh]|round|dp|hadd|hsub|addsub|blend)p[sd]|'
-    r'sqrtp[sd]|rcpps|rsqrtps|cvtdq2p[sd]|cvtp[sd]2dq|cvttp[sd]2dq|cvtpd2ps|aes(?:enc|enclast|dec|declast|imc|keygenassist)|'
+    r'sqrtp[sd]|rcpps|rsqrtps|cvtdq2ps|cvtp[sd]2dq|cvttp[sd]2dq|cvtpd2ps|aes(?:enc|enclast|dec|declast|imc|keygenassist)|'
     r'mpsadbw|blendvp[sd])\s.*%xmm\d+.*'
 )
 REALIGN_16 = re.compile(r'^andl?\s+\$(?:0xfffffff0|-16|-0x10),%esp$')
-REALIGN_32 = re.compile(r'^andl?\s+\$(?:0xffffffe0|-32|-0x20),%esp$')
+REALIGN_32 = re.compile(r'^andl?\s+\$(?:0xffffff[ce]0|-32|-0x20|-64|-0x40),%esp$')
 BR = re.compile(r'^(?:(?:addr16|data16|bnd|notrack|ds|cs) +)*(call|j[a-z]+)\s+([0-9a-f]+)\b')
 TERM = re.compile(r'^(?:(?:bnd|notrack|repz|rep) +)*(?:ret|retl|ud2|hlt|jmp)\b')
 
@@ -131,7 +131,7 @@ for st in s:
         if m:
             t = int(m.group(2), 16)
             if t in starts and t != st:
-                edges.append((t, al))
+                edges.append((t, min(al, 16)))
     info[st] = (direct, edges)
 
 # why[st] = {req_align: ((addr, insn), owner_st)} for requirements not satisfied by entry 4B alignment
