@@ -143,6 +143,21 @@ static void consistent(void)
     CHECK(get_sz(HKEY_LOCAL_MACHINE, UTC, "Std", 0, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, "Coordinated Universal Time"));
     CHECK(get_sz(HKEY_LOCAL_MACHINE, UTC, "Dlt", 0, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, "Coordinated Universal Time"));
     CHECK(!key_exists(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones\\No Such Standard Time", 0));
+    /* the names in the user's language: strings of tzres.dll */
+    {
+        static const char *const names[] = { "MUI_Std", "MUI_Dlt", "MUI_Display" };
+        HKEY z;
+        CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, UTC, 0, KEY_READ, &z) == 0);
+        for (int i = 0; i < 3; i++) {
+            char raw[64] = ""; WCHAR wa[128] = L"", wb[128] = L"", wn[32], wsys[MAX_PATH]; DWORD n = sizeof raw, m = sizeof wb;
+            GetSystemDirectoryW(wsys, MAX_PATH); swprintf(wn, 32, L"%hs", names[i]);
+            CHECK(!RegQueryValueExA(z, names[i], NULL, NULL, (BYTE *)raw, &n) && !strncmp(raw, "@tzres.dll,-", 12));
+            CHECK(!RegLoadMUIStringW(z, wn, wa, sizeof wa, NULL, 0, wsys) && !RegQueryValueExW(z, wn + 4, NULL, NULL, (BYTE *)wb, &m) && wa[0] && !wcscmp(wa, wb));
+        }
+        RegCloseKey(z);
+        HMODULE m = LoadLibraryExA("tzres.dll", NULL, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE); CHECK(m != NULL); FreeLibrary(m);
+        m = LoadLibraryA("tzres.dll"); WCHAR s[8]; CHECK(m && LoadStringW(m, 9, s, 8) == 0 && LoadStringW(m, 10, s, 8) == 7); FreeLibrary(m);
+    }
 
     /* HARDWARE: a floating-point unit per processor, with the processor's identifier */
     HKEY cpu, fpu;

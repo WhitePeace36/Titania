@@ -451,6 +451,34 @@ static void test_nls(void)
     CHECK(cmpw(L"en-US", 0, L"co-op", L"coop") == CSTR_GREATER_THAN && cmpw(L"en-US", 0, L"co-op", L"cop") == CSTR_LESS_THAN);
     CHECK(cmpw(L"en-US", 0, L"can't", L"cant") == CSTR_GREATER_THAN && cmpw(L"en-US", 0, L"can't", L"canu") == CSTR_LESS_THAN);
     CHECK(cmpw(L"en-US", SORT_STRINGSORT, L"co-op", L"coop") == CSTR_LESS_THAN && cmpw(L"en-US", SORT_STRINGSORT, L"co-op", L"cob") == CSTR_LESS_THAN);
+    /* ' < - < space < the other punctuation as symbols; ' before - in a word sort too */
+    {
+        static const WCHAR order[] = L"'- !\"#$%&()*,./:;?@[\\]^_`{|}~+<=>0a";
+        int bad = 0;
+        for (int i = 0; order[i]; i++) for (int j = 0; order[j]; j++) {
+            WCHAR a[] = { order[i], 'x', 0 }, b[] = { order[j], 'a', 0 };
+            int want = i < j ? CSTR_LESS_THAN : i > j ? CSTR_GREATER_THAN : CSTR_GREATER_THAN;
+            if (cmpw(L"en-US", SORT_STRINGSORT, a, b) != want) { printf("string sort %lc %lc\n", order[i], order[j]); bad++; }
+            if (i >= 2 && j >= 2 && cmpw(L"en-US", 0, a, b) != want) { printf("word sort %lc %lc\n", order[i], order[j]); bad++; }
+        }
+        CHECK(!bad);
+        CHECK(cmpw(L"en-US", 0, L"'o", L"-o") == CSTR_LESS_THAN && cmpw(L"en-US", 0, L"o", L"'o") == CSTR_LESS_THAN);
+        /* full-width forms: equal without width, right behind their own character with it */
+        for (int i = 0; order[i]; i++) {
+            if (order[i] == ' ') continue;
+            WCHAR n[] = { order[i], 0 }, f[] = { (WCHAR)(order[i] + 0xFEE0), 0 }, next[] = { order[i + 1], 0 };
+            if (cmpw(L"en-US", NORM_IGNORECASE | NORM_IGNOREWIDTH, n, f) != CSTR_EQUAL || cmpw(L"en-US", NORM_IGNOREWIDTH, n, f) != CSTR_EQUAL) { printf("width %lc\n", order[i]); bad++; }
+            if (i > 1 && (cmpw(L"en-US", NORM_IGNORECASE, n, f) != CSTR_LESS_THAN || cmpw(L"en-US", 0, n, f) != CSTR_LESS_THAN)) { printf("full-width %lc\n", order[i]); bad++; }
+            if (i > 1 && order[i + 1] && cmpw(L"en-US", 0, f, next) != CSTR_LESS_THAN) { printf("full-width %lc before %lc\n", order[i], order[i + 1]); bad++; }
+        }
+        CHECK(!bad);
+        CHECK(cmpw(L"en-US", NORM_IGNORECASE | NORM_IGNOREWIDTH, L"\x3000", L" ") == CSTR_EQUAL && cmpw(L"en-US", NORM_IGNORECASE, L"\x3000", L" ") == CSTR_GREATER_THAN);
+        /* two strings with one form each: the earlier one sorts behind */
+        CHECK(cmpw(L"en-US", NORM_IGNORECASE, L"\xff41\x62", L"a\xff42") == CSTR_GREATER_THAN && cmpw(L"en-US", NORM_IGNORECASE, L"a\xff42", L"ab") == CSTR_GREATER_THAN);
+        /* kana: half-width < full-width, katakana < hiragana, each with its own flag */
+        CHECK(cmpw(L"en-US", NORM_IGNORECASE, L"\xff71", L"\x30a2") == CSTR_LESS_THAN && cmpw(L"en-US", NORM_IGNORECASE | NORM_IGNOREWIDTH, L"\xff71", L"\x30a2") == CSTR_EQUAL);
+        CHECK(cmpw(L"en-US", NORM_IGNORECASE, L"\x30a2", L"\x3042") == CSTR_LESS_THAN && cmpw(L"en-US", NORM_IGNORECASE | NORM_IGNOREKANATYPE, L"\x30a2", L"\x3042") == CSTR_EQUAL);
+    }
     /* the locale's alphabet */
     CHECK(cmpw(L"de-DE", 0, L"\x00f6", L"z") == CSTR_LESS_THAN && cmpw(L"sv-SE", 0, L"\x00f6", L"z") == CSTR_GREATER_THAN);
     CHECK(cmpw(L"de-DE_phoneb", NORM_IGNORECASE, L"\x00e4", L"ae") != cmpw(L"de-DE", NORM_IGNORECASE, L"\x00e4", L"ae"));
@@ -480,7 +508,7 @@ static void test_nls(void)
         SetLastError(0xdeadbeef);
         CHECK(LCMapStringEx(L"en-US", LCMAP_SORTKEY | LCMAP_UPPERCASE, L"abc", -1, (WCHAR *)k1, 256, NULL, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
         CHECK(LCMapStringA(0x409, LCMAP_SORTKEY, "abc", -1, (char *)k2, 256) == n1 && !memcmp(k1, k2, n1));
-        static const WCHAR alpha[] = L"aAbBcC-' e\x00e9\x00c9" L"12\x00e4z.";
+        static const WCHAR alpha[] = L"aAbBcC-' e\x00e9\x00c9" L"12\x00e4z.\xff41\xff0e\xff71\x30a2\x3042";
         static const DWORD flagsets[] = { 0, NORM_IGNORECASE, NORM_IGNORENONSPACE, NORM_IGNORESYMBOLS, SORT_STRINGSORT, SORT_DIGITSASNUMBERS,
                                           NORM_IGNORECASE | NORM_IGNORENONSPACE, NORM_IGNOREWIDTH };
         static const WCHAR *const locs[] = { L"en-US", L"de-DE", L"sv-SE" };
@@ -6213,6 +6241,16 @@ int main(int argc, char **argv)
     if (Process32FirstW(snap, &pe)) do { if (pe.th32ProcessID == GetCurrentProcessId() && !_wcsicmp(pe.szExeFile, L"kernelext.exe")) found_self = 1; } while (Process32NextW(snap, &pe));
     CHECK(found_self);
     MODULEENTRY32W me = { sizeof me }; int found_k32 = 0, found_exe = 0;
+    /* every module's headers have an import directory, also a builtin's without exports (an API set's) */
+    {
+        static const char *const more[] = { "kernelbase", "advapi32", "api-ms-win-core-synch-l1-2-0.dll", "api-ms-win-core-file-l1-1-0.dll", "ext-ms-win-ntuser-window-l1-1-0.dll" };
+        for (size_t i = 0; i < sizeof more / sizeof more[0]; i++) {
+            BYTE *m = (BYTE *)LoadLibraryA(more[i]); if (!m) continue;
+            IMAGE_OPTIONAL_HEADER *oh = &((IMAGE_NT_HEADERS *)(m + ((IMAGE_DOS_HEADER *)m)->e_lfanew))->OptionalHeader;
+            DWORD at = oh->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+            CHECK(oh->NumberOfRvaAndSizes == 16 && at && ((IMAGE_IMPORT_DESCRIPTOR *)(m + at))->Name == 0);
+        }
+    }
     if (Module32FirstW(snap, &me)) do { if (!_wcsicmp(me.szModule, L"kernel32.dll")) found_k32 = 1; if (!_wcsicmp(me.szModule, L"kernelext.exe") && me.modBaseSize) found_exe = 1; } while (Module32NextW(snap, &me));
     CHECK(found_k32 && found_exe);
     THREADENTRY32 te = { sizeof te }; int found_thread = 0;

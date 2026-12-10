@@ -6599,7 +6599,7 @@ int main(int argc, char **argv)
         USTR to; us(&to, L"Renamed");
         CHECK(NtRenameKey(sk, &to) == 0);
         CHECK(RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaNtTest\\Renamed", 0, KEY_READ, &hk) == 0); RegCloseKey(hk);
-        CHECK(NtRenameKey(sk, NULL) == (NTSTATUS)0xC000000D);
+        CHECK(NtRenameKey(sk, NULL) == (NTSTATUS)0xC0000005);
         NtClose(sk);
         /* NtNotifyChangeKey: asynchronous, STATUS_PENDING, then the event */
         HANDLE nev = CreateEventW(NULL, TRUE, FALSE, NULL); IOSB nio;
