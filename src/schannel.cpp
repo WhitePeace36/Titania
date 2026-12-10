@@ -1611,81 +1611,112 @@ WCHAR *sspi_dup_u16(const std::u16string &s)
     return p;
 }
 
-SspiAuthIdEx2 *build_ex2(const DecodedAuthId &d, ULONG extra_flags)
+struct SspiMarshaledEx1 {
+    ULONG Version;
+    ULONG Length;
+    ULONG UserOffset;
+    ULONG UserLength;
+    ULONG DomainOffset;
+    ULONG DomainLength;
+    ULONG PasswordOffset;
+    ULONG PasswordLength;
+    ULONG Flags;
+    ULONG PackageListOffset;
+    ULONG PackageListLength;
+};
+static_assert(sizeof(SspiMarshaledEx1) == 44);
+
+SspiAuthIdEx1 *build_ex1_u16(const std::u16string *user, const std::u16string *domain,
+                             const std::u16string *password, const std::u16string *pkg, ULONG flags)
 {
-    if (d.user.size() > 32766 || d.domain.size() > 32766 || d.packed.size() > 32766) return nullptr;
-    size_t total = sizeof(SspiAuthIdEx2);
-    size_t u_off = 0, d_off = 0, p_off = 0;
-    size_t u_bytes = d.user.size() * sizeof(WCHAR);
-    size_t d_bytes = d.domain.size() * sizeof(WCHAR);
-    size_t p_bytes = d.packed.size() * sizeof(WCHAR);
-    if (d.has_user) {
-        u_off = total;
-        if (!tt::checked_add(total, u_bytes + sizeof(WCHAR), &total)) return nullptr;
-    }
-    if (d.has_domain) {
-        d_off = total;
-        if (!tt::checked_add(total, d_bytes + sizeof(WCHAR), &total)) return nullptr;
-    }
-    if (d.has_packed) {
-        p_off = total;
-        if (!tt::checked_add(total, p_bytes + sizeof(WCHAR), &total)) return nullptr;
-    }
+    size_t total = sizeof(SspiAuthIdEx1);
+    auto add_field = [&](const std::u16string *s) -> bool {
+        if (!s) return true;
+        if (s->size() > 32766) return false;
+        size_t bytes = 0;
+        return tt::checked_mul(s->size() + 1, sizeof(WCHAR), &bytes) && tt::checked_add(total, bytes, &total);
+    };
+    if (!add_field(user) || !add_field(domain) || !add_field(password) || !add_field(pkg)) return nullptr;
     if (total > 0x7FFFFFFFu) return nullptr;
     uint8_t *blk = (uint8_t *)tt_local_alloc(total, true);
     if (!blk) return nullptr;
-    SspiAuthIdEx2 *h = (SspiAuthIdEx2 *)blk;
-    h->Version = SSPI_ID_VER_2;
-    h->cbHeaderLength = sizeof(SspiAuthIdEx2);
-    h->cbStructureLength = (ULONG)total;
-    h->Flags = SSPI_ID_UNICODE | extra_flags;
-    if (!d.has_user) h->Flags |= SSPI_ID_NULL_USER;
-    if (!d.has_domain) h->Flags |= SSPI_ID_NULL_DOMAIN;
-    if (d.has_user) {
-        h->UserOffset = (ULONG)u_off;
-        h->UserLength = (USHORT)u_bytes;
-        if (u_bytes) memcpy(blk + u_off, d.user.data(), u_bytes);
-    }
-    if (d.has_domain) {
-        h->DomainOffset = (ULONG)d_off;
-        h->DomainLength = (USHORT)d_bytes;
-        if (d_bytes) memcpy(blk + d_off, d.domain.data(), d_bytes);
-    }
-    if (d.has_packed) {
-        h->PackedCredentialsOffset = (ULONG)p_off;
-        h->PackedCredentialsLength = (USHORT)p_bytes;
-        if (p_bytes) memcpy(blk + p_off, d.packed.data(), p_bytes);
-    }
+    SspiAuthIdEx1 *h = (SspiAuthIdEx1 *)blk;
+    h->Version = SSPI_ID_VER_1;
+    h->Length = sizeof(SspiAuthIdEx1);
+    h->Flags = flags;
+    size_t pos = sizeof(SspiAuthIdEx1);
+    auto put_field = [&](const std::u16string *s, void *&ptr, ULONG &len) {
+        if (!s) return;
+        ptr = blk + pos;
+        len = (ULONG)s->size();
+        if (!s->empty()) memcpy(blk + pos, s->data(), s->size() * sizeof(WCHAR));
+        pos += (s->size() + 1) * sizeof(WCHAR);
+    };
+    put_field(user, h->User, h->UserLength);
+    put_field(domain, h->Domain, h->DomainLength);
+    put_field(password, h->Password, h->PasswordLength);
+    put_field(pkg, h->PackageList, h->PackageListLength);
+    return h;
+}
+
+SspiAuthIdEx1 *build_ex1_raw(bool unicode, const uint8_t *u, ULONG ulen, const uint8_t *dom, ULONG dlen,
+                             const uint8_t *pwd, ULONG plen, const uint8_t *pkg, ULONG pkglen, ULONG flags)
+{
+    size_t csz = unicode ? sizeof(WCHAR) : 1u;
+    size_t total = sizeof(SspiAuthIdEx1);
+    auto add_raw = [&](const uint8_t *p, ULONG n) -> bool {
+        if (!p || !n) return true;
+        if (n > 32766) return false;
+        size_t bytes = 0;
+        return tt::checked_mul((size_t)n + 1, csz, &bytes) && tt::checked_add(total, bytes, &total);
+    };
+    if (!add_raw(u, ulen) || !add_raw(dom, dlen) || !add_raw(pwd, plen) || !add_raw(pkg, pkglen)) return nullptr;
+    if (total > 0x7FFFFFFFu) return nullptr;
+    uint8_t *blk = (uint8_t *)tt_local_alloc(total, true);
+    if (!blk) return nullptr;
+    SspiAuthIdEx1 *h = (SspiAuthIdEx1 *)blk;
+    h->Version = SSPI_ID_VER_1;
+    h->Length = sizeof(SspiAuthIdEx1);
+    h->Flags = flags;
+    size_t pos = sizeof(SspiAuthIdEx1);
+    auto put_raw = [&](const uint8_t *p, ULONG n, void *&ptr, ULONG &len) {
+        if (!p || !n) return;
+        ptr = blk + pos;
+        len = n;
+        memcpy(blk + pos, p, (size_t)n * csz);
+        pos += ((size_t)n + 1) * csz;
+    };
+    put_raw(u, ulen, h->User, h->UserLength);
+    put_raw(dom, dlen, h->Domain, h->DomainLength);
+    put_raw(pwd, plen, h->Password, h->PasswordLength);
+    put_raw(pkg, pkglen, h->PackageList, h->PackageListLength);
     return h;
 }
 } // namespace
 
 static WINAPI SECURITY_STATUS tt_SspiEncodeStringsAsAuthIdentity(const WCHAR *user, const WCHAR *domain, const WCHAR *packed, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return SEC_E_INVALID_PARAMETER;
-    *out = nullptr;
-    if (!user && !domain && !packed) return SEC_E_INVALID_PARAMETER;
-    DecodedAuthId d;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return SEC_E_INVALID_TOKEN;
+    if (!user && !domain && !packed) return SEC_E_INVALID_TOKEN;
+    std::u16string u, dom, pwd;
     if (user) {
         size_t n = 0;
         if (!tt_safe_wcsnlen(user, 32767, &n) || n > 32766) return SEC_E_INVALID_PARAMETER;
-        d.has_user = true;
-        d.user.assign((const char16_t *)user, n);
+        u.assign((const char16_t *)user, n);
     }
     if (domain) {
         size_t n = 0;
         if (!tt_safe_wcsnlen(domain, 32767, &n) || n > 32766) return SEC_E_INVALID_PARAMETER;
-        d.has_domain = true;
-        d.domain.assign((const char16_t *)domain, n);
+        dom.assign((const char16_t *)domain, n);
     }
     if (packed) {
         size_t n = 0;
         if (!tt_safe_wcsnlen(packed, 32767, &n) || n > 32766) return SEC_E_INVALID_PARAMETER;
-        d.has_packed = true;
-        d.packed.assign((const char16_t *)packed, n);
+        pwd.assign((const char16_t *)packed, n);
     }
-    SspiAuthIdEx2 *id = build_ex2(d, 0);
-    if (!d.packed.empty()) explicit_bzero(&d.packed[0], d.packed.size() * sizeof(char16_t));
+    SspiAuthIdEx1 *id = build_ex1_u16(user ? &u : nullptr, domain ? &dom : nullptr, packed ? &pwd : nullptr, nullptr,
+                                      SSPI_ID_UNICODE | SSPI_ID_MARSHALLED);
+    if (!pwd.empty()) explicit_bzero(&pwd[0], pwd.size() * sizeof(char16_t));
     if (!id) return SEC_E_INSUFFICIENT_MEMORY;
     *out = id;
     return SEC_E_OK;
@@ -1784,12 +1815,94 @@ static WINAPI SECURITY_STATUS tt_SspiMarshalAuthIdentity(void *auth_id, ULONG *o
         return SEC_E_INVALID_PARAMETER;
     *out_len = 0;
     *out_bytes = nullptr;
-    DecodedAuthId d;
-    if (!decode_auth_identity(auth_id, d)) return SEC_E_INVALID_PARAMETER;
-    SspiAuthIdEx2 *m = build_ex2(d, SSPI_ID_MARSHALLED);
-    if (!m) return SEC_E_INSUFFICIENT_MEMORY;
-    *out_len = m->cbStructureLength;
-    *out_bytes = (char *)m;
+    if (!auth_id || !tt_mem_readable(auth_id, sizeof(ULONG))) return SEC_E_INVALID_PARAMETER;
+
+    ULONG ver = 0;
+    memcpy(&ver, auth_id, sizeof ver);
+    if (ver == SSPI_ID_VER_2) {
+        if (!tt_mem_readable(auth_id, sizeof(SspiAuthIdEx2))) return SEC_E_INVALID_PARAMETER;
+        SspiAuthIdEx2 h = {};
+        memcpy(&h, auth_id, sizeof h);
+        if (h.cbHeaderLength < sizeof(SspiAuthIdEx2) || h.cbStructureLength < h.cbHeaderLength ||
+            h.cbStructureLength > 1024u * 1024u || !tt_mem_readable(auth_id, h.cbStructureLength))
+            return SEC_E_INVALID_PARAMETER;
+        if (!validate_ex2_slice(h, h.UserOffset, h.UserLength) ||
+            !validate_ex2_slice(h, h.DomainOffset, h.DomainLength) ||
+            !validate_ex2_slice(h, h.PackedCredentialsOffset, h.PackedCredentialsLength) ||
+            !validate_ex2_slice(h, h.PackageListOffset, h.PackageListLength))
+            return SEC_E_INVALID_PARAMETER;
+        size_t total = 0;
+        if (!tt::checked_add((size_t)h.cbStructureLength, 2 * sizeof(DWORD), &total))
+            return SEC_E_INVALID_PARAMETER;
+        uint8_t *m = (uint8_t *)tt_local_alloc(total, true);
+        if (!m) return SEC_E_INSUFFICIENT_MEMORY;
+        memcpy(m, auth_id, h.cbStructureLength);
+        *out_len = (ULONG)total;
+        *out_bytes = (char *)m;
+        return SEC_E_OK;
+    }
+
+    const void *u_ptr = nullptr, *d_ptr = nullptr, *p_ptr = nullptr, *pkg_ptr = nullptr;
+    ULONG u_len = 0, d_len = 0, p_len = 0, pkg_len = 0, flags = 0;
+    if (ver == SSPI_ID_VER_1) {
+        if (!tt_mem_readable(auth_id, sizeof(SspiAuthIdEx1))) return SEC_E_INVALID_PARAMETER;
+        SspiAuthIdEx1 h = {};
+        memcpy(&h, auth_id, sizeof h);
+        if (h.Length < sizeof(SspiAuthIdEx1)) return SEC_E_INVALID_PARAMETER;
+        u_ptr = h.User; u_len = h.UserLength;
+        d_ptr = h.Domain; d_len = h.DomainLength;
+        p_ptr = h.Password; p_len = h.PasswordLength;
+        pkg_ptr = h.PackageList; pkg_len = h.PackageListLength;
+        flags = h.Flags;
+    } else {
+        if (!tt_mem_readable(auth_id, sizeof(SspiAuthIdLegacy))) return SEC_E_INVALID_PARAMETER;
+        SspiAuthIdLegacy h = {};
+        memcpy(&h, auth_id, sizeof h);
+        u_ptr = h.User; u_len = h.UserLength;
+        d_ptr = h.Domain; d_len = h.DomainLength;
+        p_ptr = h.Password; p_len = h.PasswordLength;
+        flags = h.Flags;
+    }
+    bool uni = (flags & SSPI_ID_UNICODE) != 0;
+    if (!uni && !(flags & SSPI_ID_ANSI)) return SEC_E_INVALID_PARAMETER;
+    size_t csz = uni ? sizeof(WCHAR) : 1u;
+    auto check_in = [&](const void *ptr, ULONG cnt) -> bool {
+        if (!cnt) return true;
+        if (!ptr || cnt > 32767) return false;
+        size_t bytes = 0;
+        return tt::checked_mul((size_t)cnt, csz, &bytes) && tt_mem_readable(ptr, bytes);
+    };
+    if (!check_in(u_ptr, u_len) || !check_in(d_ptr, d_len) || !check_in(p_ptr, p_len) || !check_in(pkg_ptr, pkg_len))
+        return SEC_E_INVALID_PARAMETER;
+
+    size_t total = sizeof(SspiMarshaledEx1);
+    size_t u_bytes = (size_t)u_len * csz, d_bytes = (size_t)d_len * csz;
+    size_t p_bytes = (size_t)p_len * csz, pkg_bytes = (size_t)pkg_len * csz;
+    if (!tt::checked_add(total, u_bytes, &total) || !tt::checked_add(total, d_bytes, &total) ||
+        !tt::checked_add(total, p_bytes, &total) || !tt::checked_add(total, pkg_bytes, &total) ||
+        !tt::checked_add(total, sizeof(DWORD), &total) || total > 0x7FFFFFFFu)
+        return SEC_E_INVALID_PARAMETER;
+
+    uint8_t *blk = (uint8_t *)tt_local_alloc(total, true);
+    if (!blk) return SEC_E_INSUFFICIENT_MEMORY;
+    SspiMarshaledEx1 *m = (SspiMarshaledEx1 *)blk;
+    m->Version = SSPI_ID_VER_1;
+    m->Length = sizeof(SspiMarshaledEx1);
+    m->Flags = flags;
+    size_t pos = sizeof(SspiMarshaledEx1);
+    auto emit = [&](const void *ptr, ULONG cnt, size_t bytes, ULONG &off_out, ULONG &len_out) {
+        if (!ptr || !cnt) return;
+        off_out = (ULONG)pos;
+        len_out = cnt;
+        memcpy(blk + pos, ptr, bytes);
+        pos += bytes;
+    };
+    emit(u_ptr, u_len, u_bytes, m->UserOffset, m->UserLength);
+    emit(d_ptr, d_len, d_bytes, m->DomainOffset, m->DomainLength);
+    emit(p_ptr, p_len, p_bytes, m->PasswordOffset, m->PasswordLength);
+    emit(pkg_ptr, pkg_len, pkg_bytes, m->PackageListOffset, m->PackageListLength);
+    *out_len = (ULONG)total;
+    *out_bytes = (char *)blk;
     return SEC_E_OK;
 }
 
@@ -1797,28 +1910,63 @@ static WINAPI SECURITY_STATUS tt_SspiUnmarshalAuthIdentity(ULONG len, char *byte
 {
     if (!out_id || !tt_mem_writable(out_id, sizeof *out_id)) return SEC_E_INVALID_PARAMETER;
     *out_id = nullptr;
-    if (!bytes || len < sizeof(SspiAuthIdEx2) || len > 1024u * 1024u || !tt_mem_readable(bytes, len))
+    if (!bytes || len < sizeof(ULONG) || len > 1024u * 1024u || !tt_mem_readable(bytes, len))
         return SEC_E_INVALID_PARAMETER;
-    SspiAuthIdEx2 h = {};
-    memcpy(&h, bytes, sizeof h);
-    if (h.Version != SSPI_ID_VER_2 || h.cbHeaderLength < sizeof(SspiAuthIdEx2) ||
-        h.cbStructureLength < h.cbHeaderLength || h.cbStructureLength > len)
-        return SEC_E_INVALID_PARAMETER;
-    if (!validate_ex2_slice(h, h.UserOffset, h.UserLength) ||
-        !validate_ex2_slice(h, h.DomainOffset, h.DomainLength) ||
-        !validate_ex2_slice(h, h.PackedCredentialsOffset, h.PackedCredentialsLength) ||
-        !validate_ex2_slice(h, h.PackageListOffset, h.PackageListLength))
-        return SEC_E_INVALID_PARAMETER;
-    if ((h.Flags & SSPI_ID_ANSI) == 0 &&
-        ((h.UserLength & 1u) || (h.DomainLength & 1u) || (h.PackedCredentialsLength & 1u) || (h.PackageListLength & 1u)))
-        return SEC_E_INVALID_PARAMETER;
-
-    uint8_t *copy = (uint8_t *)tt_local_alloc(h.cbStructureLength, false);
-    if (!copy) return SEC_E_INSUFFICIENT_MEMORY;
-    memcpy(copy, bytes, h.cbStructureLength);
-    ((SspiAuthIdEx2 *)copy)->Flags &= ~SSPI_ID_MARSHALLED;
-    *out_id = copy;
-    return SEC_E_OK;
+    ULONG ver = 0;
+    memcpy(&ver, bytes, sizeof ver);
+    if (ver == SSPI_ID_VER_2) {
+        if (len < sizeof(SspiAuthIdEx2)) return SEC_E_INVALID_PARAMETER;
+        SspiAuthIdEx2 h = {};
+        memcpy(&h, bytes, sizeof h);
+        if (h.cbHeaderLength < sizeof(SspiAuthIdEx2) ||
+            h.cbStructureLength < h.cbHeaderLength || h.cbStructureLength > len)
+            return SEC_E_INVALID_PARAMETER;
+        if (!validate_ex2_slice(h, h.UserOffset, h.UserLength) ||
+            !validate_ex2_slice(h, h.DomainOffset, h.DomainLength) ||
+            !validate_ex2_slice(h, h.PackedCredentialsOffset, h.PackedCredentialsLength) ||
+            !validate_ex2_slice(h, h.PackageListOffset, h.PackageListLength))
+            return SEC_E_INVALID_PARAMETER;
+        if ((h.Flags & SSPI_ID_ANSI) == 0 &&
+            ((h.UserLength & 1u) || (h.DomainLength & 1u) || (h.PackedCredentialsLength & 1u) || (h.PackageListLength & 1u)))
+            return SEC_E_INVALID_PARAMETER;
+        uint8_t *copy = (uint8_t *)tt_local_alloc(h.cbStructureLength, false);
+        if (!copy) return SEC_E_INSUFFICIENT_MEMORY;
+        memcpy(copy, bytes, h.cbStructureLength);
+        ((SspiAuthIdEx2 *)copy)->Flags &= ~SSPI_ID_MARSHALLED;
+        *out_id = copy;
+        return SEC_E_OK;
+    }
+    if (ver == SSPI_ID_VER_1) {
+        if (len < sizeof(SspiMarshaledEx1)) return SEC_E_INVALID_PARAMETER;
+        SspiMarshaledEx1 h = {};
+        memcpy(&h, bytes, sizeof h);
+        if (h.Length != sizeof(SspiMarshaledEx1)) return SEC_E_INVALID_PARAMETER;
+        bool uni = (h.Flags & SSPI_ID_UNICODE) != 0;
+        if (!uni && !(h.Flags & SSPI_ID_ANSI)) return SEC_E_INVALID_PARAMETER;
+        size_t csz = uni ? sizeof(WCHAR) : 1u;
+        auto check_slice = [&](ULONG off, ULONG cnt, const uint8_t *&ptr_out) -> bool {
+            ptr_out = nullptr;
+            if (!cnt) return off == 0 || off <= len;
+            if (off < h.Length || cnt > 32766) return false;
+            size_t bsz = 0, end = 0;
+            if (!tt::checked_mul((size_t)cnt, csz, &bsz) || !tt::checked_add((size_t)off, bsz, &end) || end > len)
+                return false;
+            ptr_out = (const uint8_t *)bytes + off;
+            return true;
+        };
+        const uint8_t *u = nullptr, *dom = nullptr, *pwd = nullptr, *pkg = nullptr;
+        if (!check_slice(h.UserOffset, h.UserLength, u) ||
+            !check_slice(h.DomainOffset, h.DomainLength, dom) ||
+            !check_slice(h.PasswordOffset, h.PasswordLength, pwd) ||
+            !check_slice(h.PackageListOffset, h.PackageListLength, pkg))
+            return SEC_E_INVALID_PARAMETER;
+        SspiAuthIdEx1 *id = build_ex1_raw(uni, u, h.UserLength, dom, h.DomainLength, pwd, h.PasswordLength,
+                                          pkg, h.PackageListLength, h.Flags | SSPI_ID_MARSHALLED);
+        if (!id) return SEC_E_INSUFFICIENT_MEMORY;
+        *out_id = id;
+        return SEC_E_OK;
+    }
+    return SEC_E_INVALID_PARAMETER;
 }
 
 static WINAPI SECURITY_STATUS tt_SspiPrepareForCredWrite(void *auth_id, const WCHAR *target, ULONG *cred_type,

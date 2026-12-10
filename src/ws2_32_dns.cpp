@@ -291,7 +291,23 @@ static WINAPI void tt_FreeAddrInfoW(ws_addrinfow *a) { while (a) { ws_addrinfow 
 WINAPI int tt_ws2::tt_getnameinfo(const void *sa, int salen, char *host, DWORD hl, char *serv, DWORD sl, int flags)
 {
     if (not_started()) return WSANOTINITIALISED;
+    if (!sa || salen < (int)sizeof(uint16_t) || !user_readable(sa, (size_t)salen)) {
+        set_wsa(WSAEFAULT); return WSAEFAULT;
+    }
+    uint16_t af = 0;
+    memcpy(&af, sa, sizeof af);
+    if ((af == AF_INET && salen < (int)sizeof(sockaddr_in)) ||
+        (af == 23 /* AF_INET6 */ && salen < (int)sizeof(sockaddr_in6))) {
+        set_wsa(WSAEFAULT); return WSAEFAULT;
+    }
+    if ((!host || !hl) && (!serv || !sl)) {
+        set_wsa(WSAHOST_NOT_FOUND); return WSAHOST_NOT_FOUND;
+    }
+    if ((host && hl && !user_writable(host, hl)) || (serv && sl && !user_writable(serv, sl))) {
+        set_wsa(WSAEFAULT); return WSAEFAULT;
+    }
     sockaddr_storage ss; socklen_t n = addr_in(sa, salen, &ss);
+    if (!n) { set_wsa(WSAEAFNOSUPPORT); return WSAEAFNOSUPPORT; }
     int f = 0;
     if (flags & 0x01) f |= NI_NOFQDN; if (flags & 0x02) f |= NI_NUMERICHOST; if (flags & 0x04) f |= NI_NAMEREQD;
     if (flags & 0x08) f |= NI_NUMERICSERV; if (flags & 0x10) f |= NI_DGRAM;
@@ -306,13 +322,14 @@ static __thread struct { ws_hostent he; char name[256]; char *aliases[1]; char *
 static WINAPI ws_hostent *tt_gethostbyname(const char *name)
 {
     if (not_started()) return nullptr;
+    const char *q = (name && *name) ? name : "localhost";
     addrinfo h = {}, *res = nullptr;
     h.ai_family = AF_INET; h.ai_socktype = SOCK_STREAM; h.ai_flags = AI_CANONNAME;
-    int r = host_getaddrinfo(name && *name ? name : "localhost", nullptr, &h, &res);
+    int r = host_getaddrinfo(q, nullptr, &h, &res);
     if (r) { set_wsa(eai_to_wsa(r)); return nullptr; }
     auto &b = host_buf;
     memset(&b, 0, sizeof b);
-    snprintf(b.name, sizeof b.name, "%s", res->ai_canonname ? res->ai_canonname : name);
+    snprintf(b.name, sizeof b.name, "%s", res->ai_canonname ? res->ai_canonname : q);
     int k = 0;
     for (addrinfo *a = res; a && k < 16; a = a->ai_next) {
         memcpy(b.data + k * 4, &((sockaddr_in *)a->ai_addr)->sin_addr, 4);
@@ -327,6 +344,7 @@ static WINAPI ws_hostent *tt_gethostbyname(const char *name)
 static WINAPI ws_hostent *tt_gethostbyaddr(const char *addr, int len, int type)
 {
     if (not_started()) return nullptr;
+    if (!addr || len < 0 || (len > 0 && !user_readable(addr, (size_t)len))) { set_wsa(WSAEFAULT); return nullptr; }
     if (type != AF_INET || len != 4) { set_wsa(WSAEAFNOSUPPORT); return nullptr; }
     char host[256]; sockaddr_in sin = {}; sin.sin_family = AF_INET; memcpy(&sin.sin_addr, addr, 4);
     if (getnameinfo((sockaddr *)&sin, sizeof sin, host, sizeof host, nullptr, 0, NI_NAMEREQD)) { set_wsa(WSAHOST_NOT_FOUND); return nullptr; }
