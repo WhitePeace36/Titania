@@ -249,7 +249,7 @@ HRESULT open_device(Voice *v, LPCWSTR device, UINT32 ch, UINT32 rate)
     f.Format.wFormatTag = 0xFFFE; f.Format.nChannels = (WORD)v->in_ch; f.Format.nSamplesPerSec = v->in_rate;
     f.Format.wBitsPerSample = 32; f.Format.nBlockAlign = (WORD)(4 * v->in_ch); f.Format.nAvgBytesPerSec = v->in_rate * 4 * v->in_ch;
     f.Format.cbSize = 22; f.wValidBitsPerSample = 32; f.dwChannelMask = v->in_mask; f.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_;
-    hr = v->client->Initialize(0, 0x40000 /* EVENTCALLBACK */, 400000 /* 40 ms */, 0, &f.Format, nullptr);
+    hr = v->client->Initialize(0, 0x80040000u /* AUTOCONVERTPCM | EVENTCALLBACK */, 400000 /* 40 ms */, 0, &f.Format, nullptr);
     if (hr == S_OK) hr = v->client->SetEventHandle(v->e->dev_event);
     if (hr == S_OK) hr = v->client->GetBufferSize(&v->bufsize);
     if (hr == S_OK) hr = v->client->GetService(IID_IAudioRenderClient_, (void **)&v->render);

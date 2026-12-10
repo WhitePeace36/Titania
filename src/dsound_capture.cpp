@@ -300,7 +300,7 @@ public:
          * Windows' engine); DirectSound capture accepts it and so do we: hand WASAPI a completed copy */
         std::vector<BYTE> wf = copy_format(w);
         ((WAVEFORMATEX *)wf.data())->nAvgBytesPerSec = (DWORD)w->nBlockAlign * w->nSamplesPerSec;
-        if (hr == S_OK) hr = b->client->Initialize(0, 0x40000 /* EVENTCALLBACK */, 200000, 0, (const WAVEFORMATEX *)wf.data(), nullptr);
+        if (hr == S_OK) hr = b->client->Initialize(0, 0x80040000u /* AUTOCONVERTPCM | EVENTCALLBACK */, 200000, 0, (const WAVEFORMATEX *)wf.data(), nullptr);
         if (hr == S_OK) hr = b->client->SetEventHandle(b->event);
         if (hr == S_OK) hr = b->client->GetService(IID_IAudioCaptureClient_, (void **)&b->cap);
         if (hr != S_OK) { delete b; return DSERR_BADFORMAT; }

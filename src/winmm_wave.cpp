@@ -395,7 +395,7 @@ DWORD WINAPI worker(void *arg)
     HRESULT co_hr = api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 0 /* COINIT_MULTITHREADED */);
     IMMDevice_ *dev = get_dev(eRender_, w->dev);
     HRESULT hr = dev ? dev->Activate(IID_IAudioClient_, 1, nullptr, (void **)&w->client) : E_FAIL;
-    if (hr == S_OK) hr = w->client->Initialize(0 /* SHARED */, 0x40000 /* EVENTCALLBACK */, 1000000 /* 100 ms */, 0, (const WAVEFORMATEX_ *)&w->wfx, nullptr);
+    if (hr == S_OK) hr = w->client->Initialize(0 /* SHARED */, 0x80040000u /* AUTOCONVERTPCM | EVENTCALLBACK */, 1000000 /* 100 ms */, 0, (const WAVEFORMATEX_ *)&w->wfx, nullptr);
     if (hr == S_OK) hr = w->client->SetEventHandle(w->event);
     if (hr == S_OK) hr = w->client->GetBufferSize(&w->bufsize);
     if (hr == S_OK) hr = w->client->GetService(IID_IAudioRenderClient_, (void **)&w->render);
@@ -903,7 +903,7 @@ DWORD WINAPI in_worker(void *arg)
     HRESULT co_hr = api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 0 /* COINIT_MULTITHREADED */);
     IMMDevice_ *dev = get_dev(eCapture_, w->dev);
     HRESULT hr = dev ? dev->Activate(IID_IAudioClient_, 1, nullptr, (void **)&w->client) : E_FAIL;
-    if (hr == S_OK) hr = w->client->Initialize(0 /* SHARED */, 0x40000 /* EVENTCALLBACK */, 2000000 /* 200 ms */, 0, (const WAVEFORMATEX_ *)&w->wfx, nullptr);
+    if (hr == S_OK) hr = w->client->Initialize(0 /* SHARED */, 0x80040000u /* AUTOCONVERTPCM | EVENTCALLBACK */, 2000000 /* 200 ms */, 0, (const WAVEFORMATEX_ *)&w->wfx, nullptr);
     if (hr == S_OK) hr = w->client->SetEventHandle(w->event);
     if (hr == S_OK) hr = w->client->GetService(IID_IAudioCaptureClient_, (void **)&w->capture);
     if (dev) dev->Release();

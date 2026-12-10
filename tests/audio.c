@@ -884,9 +884,15 @@ static void test_conformance(IMMDevice *dev)
         closest = NULL;
         CHECK(mix->nChannels == 1 || (IAudioClient_IsFormatSupported(ac, AUDCLNT_SHAREMODE_SHARED, &o, &closest) == S_FALSE && closest), "IsFormatSupported(mono)");
         CoTaskMemFree(closest);
-        /* Initialize still takes it (the server converts, as with AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM) */
+        /* Windows shared-mode Initialize rejects mismatched channel counts without AUTOCONVERTPCM,
+         * and accepts them with AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM. */
         IAudioClient *a2 = new_client(dev);
-        CHECK(a2 && IAudioClient_Initialize(a2, AUDCLNT_SHAREMODE_SHARED, 0, 2000000, 0, &o, NULL) == S_OK, "Initialize(mono)");
+        CHECK(a2 && IAudioClient_Initialize(a2, AUDCLNT_SHAREMODE_SHARED, 0, 2000000, 0, &o, NULL) ==
+              (mix->nChannels == 1 ? S_OK : AUDCLNT_E_UNSUPPORTED_FORMAT), "Initialize(mono, no autoconvert)");
+        if (a2) IAudioClient_Release(a2);
+        a2 = new_client(dev);
+        CHECK(a2 && IAudioClient_Initialize(a2, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, 2000000, 0, &o, NULL) == S_OK,
+              "Initialize(mono, AUTOCONVERTPCM)");
         if (a2) IAudioClient_Release(a2);
     }
     WAVEFORMATEXTENSIBLE x = { { WAVE_FORMAT_EXTENSIBLE, 2, 48000, 48000 * 4, 4, 16, 22 }, { 8 }, 3, { 1, 0, 0x10, { 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71 } } };
@@ -1795,6 +1801,7 @@ int main(int argc, char **argv) {
     ncb.iface.lpVtbl = &ncb_vtbl; ncb.refs = 1;
     CHECK(IMMDeviceEnumerator_RegisterEndpointNotificationCallback(en, NULL) == E_POINTER, "RegisterEndpointNotificationCallback(NULL)");
     CHECK(IMMDeviceEnumerator_RegisterEndpointNotificationCallback(en, &ncb.iface) == S_OK, "RegisterEndpointNotificationCallback");
+    CHECK(ncb.refs == 1, "RegisterEndpointNotificationCallback does not AddRef (%ld)", ncb.refs);
     CHECK(IMMDeviceEnumerator_UnregisterEndpointNotificationCallback(en, (IMMNotificationClient *)&test_ctx) == E_NOTFOUND, "Unregister unknown callback");
     if (devices_mode) touch("audio-ready-hotplug");
 
@@ -1828,9 +1835,22 @@ int main(int argc, char **argv) {
         CHECK(IMMDevice_OpenPropertyStore(dev, 3, &bad) == E_INVALIDARG && bad == (void *)0x1234, "OpenPropertyStore(3)");
         CHECK(IMMDevice_OpenPropertyStore(dev, STGM_READ, NULL) == E_POINTER, "OpenPropertyStore(NULL)");
     }
-    IMMEndpoint *ep; EDataFlow flow = 9;
+    IMMEndpoint *ep = NULL, *ep2 = NULL; EDataFlow flow = 9;
     CHECK(IMMDevice_QueryInterface(dev, &IID_IMMEndpoint, (void **)&ep) == S_OK && IMMEndpoint_GetDataFlow(ep, &flow) == S_OK && flow == eRender, "IMMEndpoint");
+    CHECK(IMMDevice_QueryInterface(dev, &IID_IMMEndpoint, (void **)&ep2) == S_OK && ep2 == ep, "IMMEndpoint identity");
+    if (ep2) IMMEndpoint_Release(ep2);
     IMMEndpoint_Release(ep);
+    /* IMMDevice::Activate for IDirectSound8 and DirectShow IBaseFilter */
+    {
+        static const GUID iid_ds8 = { 0xC50A7E93, 0xF395, 0x4834, { 0x9E, 0xF6, 0x7F, 0xA9, 0x9D, 0xE5, 0x09, 0x66 } };
+        static const GUID iid_bf  = { 0x56A86895, 0x0AD4, 0x11CE, { 0xB0, 0x3A, 0x00, 0x20, 0xAF, 0x0B, 0xA7, 0x70 } };
+        IUnknown *u = NULL;
+        CHECK(IMMDevice_Activate(dev, &iid_ds8, CLSCTX_ALL, NULL, (void **)&u) == S_OK && u, "Activate IDirectSound8");
+        if (u) IUnknown_Release(u);
+        u = NULL;
+        CHECK(IMMDevice_Activate(dev, &iid_bf, CLSCTX_ALL, NULL, (void **)&u) == S_OK && u, "Activate IBaseFilter");
+        if (u) IUnknown_Release(u);
+    }
     IPropertyStore *ps; PROPVARIANT pv; PropVariantInit(&pv);
     IMMDevice_OpenPropertyStore(dev, STGM_READ, &ps);
     IPropertyStore_GetValue(ps, &PKEY_Device_FriendlyName, &pv);
@@ -1838,9 +1858,27 @@ int main(int argc, char **argv) {
     printf("endpoint: %ls  id=%ls  (%u render, %u capture)\n", pv.vt == VT_LPWSTR ? pv.pwszVal : L"?", id, n, nc);
     null_mode = pv.vt == VT_LPWSTR && !wcscmp(pv.pwszVal, L"Speakers (High Definition Audio Device)");   /* the null endpoint's Windows-style name */
     if (null_mode) printf("null endpoint\n");
+    {
+        PROPVARIANT pdesc, pif, pdevif; PropVariantInit(&pdesc); PropVariantInit(&pif); PropVariantInit(&pdevif);
+        static const PROPERTYKEY pkey_devif = { { 0x233164c8, 0x1b2c, 0x4c7d, { 0xbc, 0x68, 0xb6, 0x71, 0x68, 0x7a, 0x25, 0x67 } }, 1 };
+        IPropertyStore_GetValue(ps, &PKEY_Device_DeviceDesc, &pdesc);
+        IPropertyStore_GetValue(ps, &PKEY_DeviceInterface_FriendlyName, &pif);
+        IPropertyStore_GetValue(ps, &pkey_devif, &pdevif);
+        CHECK(pdesc.vt == VT_LPWSTR && pif.vt == VT_LPWSTR && pv.vt == VT_LPWSTR, "DeviceDesc/InterfaceFriendlyName");
+        if (pdesc.vt == VT_LPWSTR && pif.vt == VT_LPWSTR && pv.vt == VT_LPWSTR) {
+            WCHAR expect[512];
+            swprintf(expect, 512, L"%ls (%ls)", pdesc.pwszVal, pif.pwszVal);
+            CHECK(!wcscmp(pv.pwszVal, expect), "FriendlyName == DeviceDesc (Interface)");
+        }
+        CHECK(pdevif.vt == VT_LPWSTR && wcsstr(pdevif.pwszVal, L"SWD#MMDEVAPI#"), "AudioEndpoint_DeviceInterface");
+        PropVariantClear(&pdesc); PropVariantClear(&pif); PropVariantClear(&pdevif);
+    }
     PropVariantClear(&pv); CoTaskMemFree(id);
     IPropertyStore_GetValue(ps, &PKEY_AudioEngine_DeviceFormat, &pv);
-    CHECK(pv.vt == VT_BLOB && pv.blob.cbSize >= sizeof(WAVEFORMATEX), "DeviceFormat blob");
+    CHECK(pv.vt == VT_BLOB && pv.blob.cbSize >= sizeof(WAVEFORMATEXTENSIBLE) &&
+          ((WAVEFORMATEX *)pv.blob.pBlobData)->wBitsPerSample == 16 &&
+          IsEqualGUID(&((WAVEFORMATEXTENSIBLE *)pv.blob.pBlobData)->SubFormat, &KSDATAFORMAT_SUBTYPE_PCM),
+          "DeviceFormat PCM16 blob");
     PropVariantClear(&pv); IPropertyStore_Release(ps);
     IMMDevice *cap = (void *)1;
     hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eCapture, eConsole, &cap);

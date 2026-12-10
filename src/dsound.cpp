@@ -357,7 +357,7 @@ HRESULT Device::open(IMMDevice_ *dev)
     f.wValidBitsPerSample = 32; f.dwChannelMask = mask; f.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_;
     event = new_event();
     quit = new_event();
-    HRESULT hr = client->Initialize(0 /* shared */, 0x40000 /* EVENTCALLBACK */, 200000 /* 20 ms */, 0, &f.Format, nullptr);
+    HRESULT hr = client->Initialize(0 /* shared */, 0x80040000u /* AUTOCONVERTPCM | EVENTCALLBACK */, 200000 /* 20 ms */, 0, &f.Format, nullptr);
     if (hr == S_OK) hr = client->SetEventHandle(event);
     if (hr == S_OK) hr = client->GetBufferSize(&bufsize);
     if (hr == S_OK) hr = client->GetService(IID_IAudioRenderClient_, (void **)&render);

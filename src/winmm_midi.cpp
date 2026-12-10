@@ -236,7 +236,7 @@ HRESULT open_session(Session &ss, bool first)
     WAVEFORMATEX_ fmt = { 3 /* IEEE float */, 2, g.rate, g.rate * 8, 8, 32, 0 };
     if (hr == S_OK) {
         /* a roomy buffer that the thread fills only as far as the server needs (see fill) */
-        hr = ss.client->Initialize(0, 0x40000 /* EVENTCALLBACK */, 1500000 /* 150 ms */, 0, &fmt, nullptr);
+        hr = ss.client->Initialize(0, 0x80040000u /* AUTOCONVERTPCM | EVENTCALLBACK */, 1500000 /* 150 ms */, 0, &fmt, nullptr);
     }
     if (hr == S_OK) hr = ss.client->SetEventHandle(g.event);
     if (hr == S_OK) hr = ss.client->GetBufferSize(&ss.bufsize);

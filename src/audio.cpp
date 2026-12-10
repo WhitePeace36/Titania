@@ -57,20 +57,30 @@ using namespace tt_wasapi;
 namespace {
 
 const GUID GUID_NULL_ = {};
+TT_GUID(IID_IDirectSound_, 0x279AFA83, 0x4981, 0x11CE, 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60);
+TT_GUID(IID_IDirectSound8_, 0xC50A7E93, 0xF395, 0x4834, 0x9E, 0xF6, 0x7F, 0xA9, 0x9D, 0xE5, 0x09, 0x66);
+TT_GUID(IID_IDirectSoundCapture_, 0xB0210781, 0x89CD, 0x11D0, 0xAF, 0x08, 0x00, 0xA0, 0xC9, 0x25, 0xCD, 0x16);
+TT_GUID(IID_IBaseFilter_, 0x56A86895, 0x0AD4, 0x11CE, 0xB0, 0x3A, 0x00, 0x20, 0xAF, 0x0B, 0xA7, 0x70);
+TT_GUID(CLSID_DSoundRender_, 0x79376820, 0x07D0, 0x11CF, 0xA2, 0x4D, 0x00, 0x20, 0xAF, 0xD7, 0x97, 0x67);
+const PROPERTYKEY PKEY_AudioEndpoint_DeviceInterface = {
+    { 0x233164c8, 0x1b2c, 0x4c7d, { 0xbc, 0x68, 0xb6, 0x71, 0x68, 0x7a, 0x25, 0x67 } }, 1
+};
 
 const PROPERTYKEY *const prop_keys_render[] = {
     &PKEY_Device_FriendlyName, &PKEY_Device_DeviceDesc, &PKEY_Device_EnumeratorName,
     &PKEY_Device_ContainerId, &PKEY_Device_InstanceId, &PKEY_DeviceInterface_FriendlyName,
     &PKEY_AudioEndpoint_FormFactor, &PKEY_AudioEndpoint_Association, &PKEY_AudioEndpoint_PhysicalSpeakers,
     &PKEY_AudioEndpoint_GUID, &PKEY_AudioEndpoint_FullRangeSpeakers, &PKEY_AudioEndpoint_Supports_EventDriven_Mode,
-    &PKEY_AudioEndpoint_JackSubType, &PKEY_AudioEngine_DeviceFormat, &PKEY_AudioEngine_OEMFormat
+    &PKEY_AudioEndpoint_JackSubType, &PKEY_AudioEndpoint_DeviceInterface,
+    &PKEY_AudioEngine_DeviceFormat, &PKEY_AudioEngine_OEMFormat
 };
 const PROPERTYKEY *const prop_keys_capture[] = {
     &PKEY_Device_FriendlyName, &PKEY_Device_DeviceDesc, &PKEY_Device_EnumeratorName,
     &PKEY_Device_ContainerId, &PKEY_Device_InstanceId, &PKEY_DeviceInterface_FriendlyName,
     &PKEY_AudioEndpoint_FormFactor, &PKEY_AudioEndpoint_Association,
     &PKEY_AudioEndpoint_GUID, &PKEY_AudioEndpoint_Supports_EventDriven_Mode,
-    &PKEY_AudioEndpoint_JackSubType, &PKEY_AudioEngine_DeviceFormat, &PKEY_AudioEngine_OEMFormat
+    &PKEY_AudioEndpoint_JackSubType, &PKEY_AudioEndpoint_DeviceInterface,
+    &PKEY_AudioEngine_DeviceFormat, &PKEY_AudioEngine_OEMFormat
 };
 
 #define STG_E_ACCESSDENIED ((HRESULT)0x80030005)
@@ -178,6 +188,26 @@ WAVEFORMATEXTENSIBLE *make_float_format(unsigned rate, unsigned ch, DWORD mask)
     x->Format.wBitsPerSample = 32; x->Format.nBlockAlign = (WORD)(ch * 4); x->Format.nAvgBytesPerSec = rate * ch * 4;
     x->Format.cbSize = 22; x->wValidBitsPerSample = 32; x->dwChannelMask = mask; x->SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
     return x;
+}
+/* 16-bit integer PCM WAVEFORMATEXTENSIBLE for PKEY_AudioEngine_DeviceFormat/OEMFormat */
+WAVEFORMATEXTENSIBLE *make_pcm16_format(unsigned rate, unsigned ch, DWORD mask)
+{
+    auto *x = (WAVEFORMATEXTENSIBLE *)tt_heap_alloc(sizeof(WAVEFORMATEXTENSIBLE), true);
+    if (!x) return nullptr;
+    x->Format.wFormatTag = 0xFFFE; x->Format.nChannels = (WORD)ch; x->Format.nSamplesPerSec = rate;
+    x->Format.wBitsPerSample = 16; x->Format.nBlockAlign = (WORD)(ch * 2); x->Format.nAvgBytesPerSec = rate * ch * 2;
+    x->Format.cbSize = 22; x->wValidBitsPerSample = 16; x->dwChannelMask = mask; x->SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
+    return x;
+}
+bool parse_guid_str(const char *s, GUID *g)
+{
+    unsigned d1, d2, d3, b[8];
+    if (!s || sscanf(s, "{%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x}",
+                     &d1, &d2, &d3, &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &b[6], &b[7]) != 11)
+        return false;
+    g->d1 = d1; g->d2 = (WORD)d2; g->d3 = (WORD)d3;
+    for (int i = 0; i < 8; i++) g->d4[i] = (BYTE)b[i];
+    return true;
 }
 
 /* internal deadlines (CLOCK_MONOTONIC); QPC values for the application come from tt_qpc_100ns */
@@ -1278,6 +1308,14 @@ private:
                 return AUDCLNT_E_UNSUPPORTED_FORMAT;
             amb_ = true;
         }
+        /* Windows shared-mode Initialize rejects channel counts different from the mix format
+         * (and sample rates different from the mix format without RATEADJUST) unless
+         * AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM is requested. */
+        if (shared_ && !amb_ && !(flags & 0x80000000u /* AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM */)) {
+            MixFmt m = mix_format();
+            if (fmt_.channels != m.channels || (fmt_.rate != m.rate && !(flags & AUDCLNT_STREAMFLAGS_RATEADJUST)))
+                return AUDCLNT_E_UNSUPPORTED_FORMAT;
+        }
         if (amb_) for (unsigned i = 0; i < 16; i++) amb_map_[i] = i;
         if (shared_) {
             if (!explicit_period) period = DEF_PERIOD;
@@ -2296,8 +2334,19 @@ private:
         char b[1600], g[40];
         snprintf(g, sizeof g, "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", s_->guid.d1, s_->guid.d2, s_->guid.d3, s_->guid.d4[0], s_->guid.d4[1],
                  s_->guid.d4[2], s_->guid.d4[3], s_->guid.d4[4], s_->guid.d4[5], s_->guid.d4[6], s_->guid.d4[7]);
-        /* the program's full path, and for the instance "|1%b<pid>" (Wine's Windows-verified render.c) */
-        char *exe = tt_main_module && tt_main_module->win_path ? tt_w2u(tt_main_module->win_path, -1) : nullptr;
+        /* the program's NT image path (\Device\HarddiskVolumeN\...), and for the instance "|1%b<pid>" */
+        typedef DWORD (WINAPI *gpifn_t)(HANDLE, WCHAR *, DWORD);
+        auto gpifn = api<gpifn_t>("kernel32", "K32GetProcessImageFileNameW");
+        WCHAR ntbuf[1024];
+        char *exe = nullptr;
+        if (gpifn) {
+            DWORD n = gpifn((HANDLE)(intptr_t)-1, ntbuf, (DWORD)(sizeof ntbuf / sizeof *ntbuf));
+            if (n > 0 && n < sizeof ntbuf / sizeof *ntbuf) {
+                ntbuf[n] = 0;
+                exe = tt_w2u(ntbuf, -1);
+            }
+        }
+        if (!exe && tt_main_module && tt_main_module->win_path) exe = tt_w2u(tt_main_module->win_path, -1);
         if (instance) snprintf(b, sizeof b, "%s|%s%%b%s|1%%b%u", s_->dev->id.c_str(), exe ? exe : app_name(), g, (unsigned)getpid());
         else snprintf(b, sizeof b, "%s|%s%%b%s", s_->dev->id.c_str(), exe ? exe : app_name(), g);
         free(exe);
@@ -2725,7 +2774,20 @@ public:
         Device d;
         { tt::ScopedLock l(be.lock); d.desc = d_->desc; d.id = d_->id; d.guid = d_->guid; d.container_guid = d_->container_guid; d.rate = d_->rate; d.channels = d_->channels; d.mask = d_->mask; d.flow = d_->flow; }
         if (k == PKEY_Device_FriendlyName || k == PKEY_Device_DeviceDesc || k == PKEY_DeviceInterface_FriendlyName) {
-            WCHAR *ws = co_u8dup(d.desc.c_str());
+            std::string dev_desc, iface_name, friendly;
+            size_t lp = d.desc.rfind(" (");
+            if (lp != std::string::npos && d.desc.size() > lp + 3 && d.desc.back() == ')') {
+                dev_desc = d.desc.substr(0, lp);
+                iface_name = d.desc.substr(lp + 2, d.desc.size() - lp - 3);
+                friendly = d.desc;
+            } else {
+                dev_desc = d.desc;
+                iface_name = "High Definition Audio Device";
+                friendly = d.desc + " (" + iface_name + ")";
+            }
+            const std::string &want = (k == PKEY_Device_FriendlyName) ? friendly
+                                    : (k == PKEY_Device_DeviceDesc) ? dev_desc : iface_name;
+            WCHAR *ws = co_u8dup(want.c_str());
             if (!ws) return E_OUTOFMEMORY;
             v->vt = VT_LPWSTR; v->pwszVal = ws;
         } else if (k == PKEY_Device_EnumeratorName) {
@@ -2760,8 +2822,14 @@ public:
             WCHAR *ws = co_u8dup("{00000000-0000-0000-0000-000000000000}");
             if (!ws) return E_OUTOFMEMORY;
             v->vt = VT_LPWSTR; v->pwszVal = ws;
+        } else if (k == PKEY_AudioEndpoint_DeviceInterface) {
+            std::string iface = std::string("{2}.\\\\?\\SWD#MMDEVAPI#") + d.id + "#" +
+                (d.flow == eRender ? "{e6327cad-dcec-4949-ae8a-991e976a79d2}" : "{2eef81be-33fa-4800-9670-1cd474972c3f}");
+            WCHAR *ws = co_u8dup(iface.c_str());
+            if (!ws) return E_OUTOFMEMORY;
+            v->vt = VT_LPWSTR; v->pwszVal = ws;
         } else if (k == PKEY_AudioEngine_DeviceFormat || k == PKEY_AudioEngine_OEMFormat) {
-            WAVEFORMATEXTENSIBLE *wf = make_float_format(d.rate, d.channels, d.mask);
+            WAVEFORMATEXTENSIBLE *wf = make_pcm16_format(d.rate, d.channels, d.mask);
             if (!wf) return E_OUTOFMEMORY;
             v->vt = VT_BLOB; v->blob.cbSize = sizeof(WAVEFORMATEXTENSIBLE);
             v->blob.pBlobData = (BYTE *)wf;
@@ -2781,71 +2849,80 @@ public:
     HRESULT WINAPI Commit() override { return S_OK; }
 };
 
-class Endpoint final : public tt::Com<Endpoint, IMMEndpoint> {
-    tt::IUnknown *dev_;
-    int flow_;
-public:
-    Endpoint(tt::IUnknown *d, int flow) : dev_(d), flow_(flow) { dev_->AddRef(); }
-    ~Endpoint() { dev_->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
-    {
-        if (!out) return E_POINTER;
-        if (iid == IID_IMMEndpoint) { AddRef(); *out = this; return S_OK; }
-        return dev_->QueryInterface(iid, out);   /* IUnknown/IMMDevice answer from the device (tear-off) */
-    }
-    HRESULT WINAPI GetDataFlow(int *flow) override { if (!flow) return E_POINTER; *flow = flow_; return S_OK; }
-};
-
-/* IMMDeviceActivator: activates an interface on the endpoint it is given (what IMMDevice::Activate
- * hands to the activator registered for the interface). On Windows these are mmdevapi's internal
- * per-interface objects with no documented way to obtain them; here the endpoint hands one out as a
- * tear-off, like IMMEndpoint: IUnknown and the device's other interfaces answer from the device, so
- * QI stays symmetric and the COM identity is the device's. */
-class Activator final : public tt::Com<Activator, IMMDeviceActivator> {
-    tt::IUnknown *dev_;
-public:
-    explicit Activator(tt::IUnknown *d) : dev_(d) { dev_->AddRef(); }
-    ~Activator() { dev_->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
-    {
-        if (!out) return E_POINTER;
-        if (iid == IID_IMMDeviceActivator) { AddRef(); *out = this; return S_OK; }
-        return dev_->QueryInterface(iid, out);
-    }
-    HRESULT WINAPI Activate(const GUID &iid, IMMDevice *dev, PROPVARIANT *params, void **out) override
-    {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        if (!dev) return E_POINTER;
-        return dev->Activate(iid, 0x17 /* CLSCTX_ALL */, params, out);
-    }
-};
-
 class MMDevice final : public tt::Com<MMDevice, IMMDevice> {
     Device *d_;
     bool follow_default_;
+    /* IMMEndpoint and IMMDeviceActivator share MMDevice's identity and single refcount (like Windows). */
+    class Endpoint final : public IMMEndpoint {
+        MMDevice *dev_;
+    public:
+        explicit Endpoint(MMDevice *d) : dev_(d) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return dev_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return dev_->AddRef(); }
+        ULONG WINAPI Release() override { return dev_->Release(); }
+        HRESULT WINAPI GetDataFlow(int *flow) override { if (!flow) return E_POINTER; *flow = dev_->d_->flow; return S_OK; }
+    } endpoint_{ this };
+    class Activator final : public IMMDeviceActivator {
+        MMDevice *dev_;
+    public:
+        explicit Activator(MMDevice *d) : dev_(d) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return dev_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return dev_->AddRef(); }
+        ULONG WINAPI Release() override { return dev_->Release(); }
+        HRESULT WINAPI Activate(const GUID &iid, IMMDevice *dev, PROPVARIANT *params, void **out) override
+        {
+            if (!out) return E_POINTER;
+            *out = nullptr;
+            if (!dev) return E_POINTER;
+            return dev->Activate(iid, 0x17 /* CLSCTX_ALL */, params, out);
+        }
+    } activator_{ this };
 public:
     MMDevice(Device *d, bool follow_default) : d_(d), follow_default_(follow_default) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_IMMEndpoint) { *out = static_cast<IMMEndpoint *>(new Endpoint(this, d_->flow)); return S_OK; }
-        if (out && iid == IID_IMMDeviceActivator) { *out = static_cast<IMMDeviceActivator *>(new Activator(this)); return S_OK; }
-        return qi(iid, out, { &IID_IMMDevice });
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_POINTER;
+        if (*piid == IID_IMMEndpoint) { AddRef(); *out = static_cast<IMMEndpoint *>(&endpoint_); return S_OK; }
+        if (*piid == IID_IMMDeviceActivator) { AddRef(); *out = static_cast<IMMDeviceActivator *>(&activator_); return S_OK; }
+        return qi(*piid, out, { &IID_IMMDevice });
     }
     HRESULT WINAPI Activate(const GUID &iid, DWORD, PROPVARIANT *, void **out) override
     {
         if (!out) return E_POINTER;
         *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_POINTER;
+        const GUID &riid = *piid;
         tt::IUnknown *o = nullptr;
-        if (iid == IID_IAudioClient || iid == IID_IAudioClient2 || iid == IID_IAudioClient3) o = new AudioClient(d_, follow_default_);
-        else if (iid == IID_IAudioEndpointVolume || iid == IID_IAudioEndpointVolumeEx) o = new EndpointVolume(d_);
-        else if (iid == IID_IAudioSessionManager || iid == IID_IAudioSessionManager2) o = new SessionManager(d_);
-        else if (iid == IID_IAudioMeterInformation) o = new Meter(d_, nullptr);
-        else {
-            TT_TRACE("audio: IMMDevice::Activate({%08x-%04x-...}) not supported\n", iid.d1, iid.d2);
+        if (riid == IID_IAudioClient || riid == IID_IAudioClient2 || riid == IID_IAudioClient3) o = new AudioClient(d_, follow_default_);
+        else if (riid == IID_IAudioEndpointVolume || riid == IID_IAudioEndpointVolumeEx) o = new EndpointVolume(d_);
+        else if (riid == IID_IAudioSessionManager || riid == IID_IAudioSessionManager2) o = new SessionManager(d_);
+        else if (riid == IID_IAudioMeterInformation) o = new Meter(d_, nullptr);
+        else if (riid == IID_IDirectSound_ || riid == IID_IDirectSound8_) {
+            if (d_->flow != eRender) return E_NOINTERFACE;
+            GUID dg = {};
+            const GUID *pg = parse_guid_str(d_->guid.c_str(), &dg) ? &dg : nullptr;
+            typedef HRESULT (WINAPI *dsc_fn)(const GUID *, void **, void *);
+            auto fn = api<dsc_fn>("dsound", riid == IID_IDirectSound8_ ? "DirectSoundCreate8" : "DirectSoundCreate");
+            return fn ? fn(pg, out, nullptr) : E_NOINTERFACE;
+        } else if (riid == IID_IDirectSoundCapture_) {
+            if (d_->flow != eCapture) return E_NOINTERFACE;
+            GUID dg = {};
+            const GUID *pg = parse_guid_str(d_->guid.c_str(), &dg) ? &dg : nullptr;
+            typedef HRESULT (WINAPI *dscc_fn)(const GUID *, void **, void *);
+            auto fn = api<dscc_fn>("dsound", "DirectSoundCaptureCreate");
+            return fn ? fn(pg, out, nullptr) : E_NOINTERFACE;
+        } else if (riid == IID_IBaseFilter_) {
+            if (d_->flow != eRender) return E_NOINTERFACE;
+            return tt_com_create(CLSID_DSoundRender_, riid, out);
+        } else {
+            TT_TRACE("audio: IMMDevice::Activate({%08x-%04x-...}) not supported\n", riid.d1, riid.d2);
             return E_NOINTERFACE;
         }
-        HRESULT hr = o->QueryInterface(iid, out);
+        HRESULT hr = o->QueryInterface(riid, out);
         o->Release();
         return hr;
     }
@@ -2932,7 +3009,7 @@ public:
     {
         if (!cb) return E_POINTER;
         notify_start();
-        cb->AddRef();
+        /* Windows/MSDN: IMMDeviceEnumerator does NOT AddRef/Release IMMNotificationClient. */
         tt::ScopedLock lk(be.lock);
         be.dev_cbs.push_back(cb);
         return S_OK;
@@ -2940,13 +3017,12 @@ public:
     HRESULT WINAPI UnregisterEndpointNotificationCallback(IMMNotificationClient *cb) override
     {
         if (!cb) return E_POINTER;
-        IMMNotificationClient *found = nullptr;
+        bool found = false;
         {
             tt::ScopedLock lk(be.lock);
-            for (size_t i = 0; i < be.dev_cbs.size(); i++) if (be.dev_cbs[i] == cb) { found = cb; be.dev_cbs.erase(be.dev_cbs.begin() + i); break; }
+            for (size_t i = 0; i < be.dev_cbs.size(); i++) if (be.dev_cbs[i] == cb) { found = true; be.dev_cbs.erase(be.dev_cbs.begin() + i); break; }
         }
         if (!found) return E_NOTFOUND;
-        found->Release();
         return S_OK;
     }
 };

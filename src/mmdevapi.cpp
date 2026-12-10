@@ -128,8 +128,13 @@ HRESULT resolve(const WCHAR *path, IMMDevice_ **out)
             /* the interface class must be the endpoint's: render endpoints are {0.0.0...}, capture {0.0.1...} */
             int flow = id.size() > 5 && id[5] == u'1' ? eCapture : eRender;
             if (!*hash || !ieq(hash + 1, iface_class[flow])) { en->Release(); return E_INVALIDARG; }
-        } else id = (const char16_t *)path;
-        hr = en->GetDevice((const WCHAR *)id.c_str(), out);
+            hr = en->GetDevice((const WCHAR *)id.c_str(), out);
+        } else {
+            /* Windows ActivateAudioInterfaceAsync only accepts device interface paths
+             * (\\?\SWD#MMDEVAPI#...), DEVINTERFACE_AUDIO_RENDER/CAPTURE, or VAD\Process_Loopback;
+             * bare endpoint IDs or bogus strings fail with HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND). */
+            hr = (HRESULT)0x80070002;
+        }
     }
     en->Release();
     return hr;

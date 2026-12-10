@@ -197,8 +197,9 @@ static void test_activate(Statics *st)
         WindowsDeleteString(hs);
     }
     if (rid) {
-        hr = activate(rid, &IID_IAudioClient, &unk, "endpoint id");
-        CHECK(hr == S_OK && unk, "endpoint id: IAudioClient -> %08lx", hr);
+        /* Windows ActivateAudioInterfaceAsync rejects bare endpoint IDs with ERROR_FILE_NOT_FOUND */
+        hr = activate(rid, &IID_IAudioClient, &unk, "bare endpoint id");
+        CHECK(hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && !unk, "bare endpoint id -> %08lx", hr);
         if (unk) IUnknown_Release(unk);
         /* the right endpoint id with the capture interface class: not a path of this endpoint */
         swprintf(path, 512, L"\\\\?\\SWD#MMDEVAPI#%ls#%ls", rid, capture_cls);
@@ -215,7 +216,7 @@ static void test_activate(Statics *st)
     hr = activate(path, &IID_IAudioClient, &unk, "missing endpoint");
     CHECK(hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) && !unk, "missing endpoint -> %08lx", hr);
     hr = activate(L"not a device", &IID_IAudioClient, &unk, "garbage path");
-    CHECK(hr == E_INVALIDARG && !unk, "garbage path -> %08lx", hr);
+    CHECK(hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && !unk, "garbage path -> %08lx", hr);
     hr = activate(L"", &IID_IAudioClient, &unk, "empty path");
     CHECK(FAILED(hr) && !unk, "empty path -> %08lx", hr);
     hr = activate(L"VAD\\Process_Loopback", &IID_IAudioClient, &unk, "process loopback");
