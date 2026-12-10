@@ -1562,6 +1562,8 @@ struct ext_export_meta {
     DWORD access = 0;
     bool inherit = false;
     UINT kmt_handle = 0;
+    uint32_t export_types = 0;
+    uint32_t nv_export_types = 0;
     std::shared_ptr<kmt_mutex_obj> keyed_mutex;
 };
 static std::vector<ext_win32_dev> *ext_win32_devs(void)
@@ -2104,13 +2106,21 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
             exp_copies.push_back(*(const VkExportMemoryAllocateInfo *)s);
             auto &e = exp_copies.back();
             e.pNext = NULL;
-            if (e.handleTypes & WIN32_MEM_ALL_BITS) track_mem = true;
+            uint32_t orig_ht = (uint32_t)e.handleTypes;
+            if (orig_ht & WIN32_MEM_ALL_BITS) {
+                track_mem = true;
+                meta.export_types |= (orig_ht & WIN32_MEM_ALL_BITS);
+            }
             e.handleTypes = mem_types_to_host(e.handleTypes);
             *tail = &e; tail = &e.pNext;
         } else if (s->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO_NV) {
             const auto *nv = (const VkExportMemoryAllocateInfoNV *)s;
-            bool has_nv = (nv->handleTypes & NV_MEM_ALL_BITS) != 0;
-            if (has_nv) track_mem = true;
+            uint32_t orig_ht = (uint32_t)nv->handleTypes;
+            bool has_nv = (orig_ht & NV_MEM_ALL_BITS) != 0;
+            if (has_nv) {
+                track_mem = true;
+                meta.nv_export_types |= (orig_ht & NV_MEM_ALL_BITS);
+            }
             VkExportMemoryAllocateInfo e = {
                 VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, NULL,
                 has_nv ? (VkExternalMemoryHandleTypeFlags)VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT : 0u
@@ -2234,6 +2244,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const V
             exp_copies.push_back(*(const VkExportSemaphoreCreateInfo *)s);
             auto &e = exp_copies.back();
             e.pNext = NULL;
+            uint32_t orig_ht = (uint32_t)e.handleTypes;
+            if (orig_ht & WIN32_SEM_ALL_BITS) meta.export_types |= (orig_ht & WIN32_SEM_ALL_BITS);
             e.handleTypes = sem_types_to_host(e.handleTypes);
             *tail = &e; tail = &e.pNext;
         } else if (s->sType == VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR) {
@@ -2249,7 +2261,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const V
     *tail = after_last;
 
     VkResult r = real_fn(dev, &c, NULL, out);
-    if (r == VK_SUCCESS && has_export_win32 && out && *out != VK_NULL_HANDLE) {
+    if (r == VK_SUCCESS && (has_export_win32 || meta.export_types) && out && *out != VK_NULL_HANDLE) {
         tt::ScopedLock l(vk_lock);
         auto *m = ext_sem_exports();
         (*m)[{ dev, (uint64_t)*out }] = std::move(meta);
@@ -2307,6 +2319,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateFence(VkDevice dev, const VkFen
             exp_copies.push_back(*(const VkExportFenceCreateInfo *)s);
             auto &e = exp_copies.back();
             e.pNext = NULL;
+            uint32_t orig_ht = (uint32_t)e.handleTypes;
+            if (orig_ht & WIN32_FENCE_ALL_BITS) meta.export_types |= (orig_ht & WIN32_FENCE_ALL_BITS);
             e.handleTypes = fence_types_to_host(e.handleTypes);
             *tail = &e; tail = &e.pNext;
         } else if (s->sType == VK_STRUCTURE_TYPE_EXPORT_FENCE_WIN32_HANDLE_INFO_KHR) {
@@ -2322,7 +2336,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateFence(VkDevice dev, const VkFen
     *tail = after_last;
 
     VkResult r = real_fn(dev, &c, NULL, out);
-    if (r == VK_SUCCESS && has_export_win32 && out && *out != VK_NULL_HANDLE) {
+    if (r == VK_SUCCESS && (has_export_win32 || meta.export_types) && out && *out != VK_NULL_HANDLE) {
         tt::ScopedLock l(vk_lock);
         auto *m = ext_fence_exports();
         (*m)[{ dev, (uint64_t)*out }] = std::move(meta);
@@ -2349,7 +2363,8 @@ static VKT_WINAPI void tt_vk_special_vkDestroyFence(VkDevice dev, VkFence fence,
     if (kmt_h) tt_kmt_release_vk_fence_kmt(kmt_h);
 }
 
-static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_dev &d, VkDeviceMemory memory, bool is_nt, HANDLE *pHandle)
+static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_dev &d, VkDeviceMemory memory,
+                                                 uint32_t ht, bool is_nv, bool is_nt, HANDLE *pHandle)
 {
     std::u16string name;
     DWORD access = 0;
@@ -2359,23 +2374,17 @@ static VkResult ext_get_memory_win32_handle_impl(VkDevice dev, const ext_win32_d
         tt::ScopedLock l(vk_lock);
         auto *m = ext_mem_exports();
         auto it = m->find({ dev, (uint64_t)memory });
-        if (it != m->end()) {
-            if (!is_nt && it->second.kmt_handle) {
-                *pHandle = (HANDLE)(uintptr_t)it->second.kmt_handle;
-                return VK_SUCCESS;
-            }
-            name = it->second.name;
-            access = it->second.access;
-            inherit = it->second.inherit;
-            if (!it->second.keyed_mutex) it->second.keyed_mutex = tt_kmt_create_vk_keyed_mutex(0);
-            km = it->second.keyed_mutex;
-        } else {
-            km = tt_kmt_create_vk_keyed_mutex(0);
-            ext_export_meta meta = {};
-            meta.keyed_mutex = km;
-            (*m)[{ dev, (uint64_t)memory }] = std::move(meta);
-            __atomic_store_n(&ext_mem_count, (uint32_t)m->size(), __ATOMIC_RELEASE);
+        uint32_t allowed = it != m->end() ? (is_nv ? it->second.nv_export_types : it->second.export_types) : 0u;
+        if (!(allowed & ht)) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        if (!is_nt && it->second.kmt_handle) {
+            *pHandle = (HANDLE)(uintptr_t)it->second.kmt_handle;
+            return VK_SUCCESS;
         }
+        name = it->second.name;
+        access = it->second.access;
+        inherit = it->second.inherit;
+        if (!it->second.keyed_mutex) it->second.keyed_mutex = tt_kmt_create_vk_keyed_mutex(0);
+        km = it->second.keyed_mutex;
     }
 
     VkMemoryGetFdInfoKHR fi = { VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, NULL, memory, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT };
@@ -2418,7 +2427,7 @@ static VKT_WINAPI VkResult tt_vkGetMemoryWin32HandleKHR(VkDevice dev, const VkMe
 
     ext_win32_dev d = {};
     if (!ext_win32_dev_lookup(dev, &d) || !d.ext_mem_win32 || !d.get_memory_fd) return VK_ERROR_EXTENSION_NOT_PRESENT;
-    return ext_get_memory_win32_handle_impl(dev, d, info->memory, is_nt, pHandle);
+    return ext_get_memory_win32_handle_impl(dev, d, info->memory, ht, false, is_nt, pHandle);
 }
 
 static VKT_WINAPI VkResult tt_vkGetMemoryWin32HandleNV(VkDevice dev, VkDeviceMemory memory,
@@ -2432,7 +2441,7 @@ static VKT_WINAPI VkResult tt_vkGetMemoryWin32HandleNV(VkDevice dev, VkDeviceMem
 
     ext_win32_dev d = {};
     if (!ext_win32_dev_lookup(dev, &d) || !d.ext_nv_mem_win32 || !d.get_memory_fd) return VK_ERROR_EXTENSION_NOT_PRESENT;
-    return ext_get_memory_win32_handle_impl(dev, d, memory, is_nt, pHandle);
+    return ext_get_memory_win32_handle_impl(dev, d, memory, ht, true, is_nt, pHandle);
 }
 
 static VKT_WINAPI VkResult tt_vkGetMemoryWin32HandlePropertiesKHR(VkDevice dev, VkExternalMemoryHandleTypeFlagBits handleType,
@@ -2490,15 +2499,16 @@ static VKT_WINAPI VkResult tt_vkGetSemaphoreWin32HandleKHR(VkDevice dev, const V
         tt::ScopedLock l(vk_lock);
         auto *m = ext_sem_exports();
         auto it = m->find({ dev, (uint64_t)info->semaphore });
-        if (it != m->end()) {
-            if (!is_nt && it->second.kmt_handle) {
-                *pHandle = (HANDLE)(uintptr_t)it->second.kmt_handle;
-                return VK_SUCCESS;
-            }
-            name = it->second.name;
-            access = it->second.access;
-            inherit = it->second.inherit;
+        /* Do not forward non-exportable semaphores to host vkGetSemaphoreFdKHR (Mesa/lavapipe jumps to NULL
+         * when export_opaque_fd is absent on a non-exportable timeline semaphore). */
+        if (it == m->end() || !(it->second.export_types & ht)) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        if (!is_nt && it->second.kmt_handle) {
+            *pHandle = (HANDLE)(uintptr_t)it->second.kmt_handle;
+            return VK_SUCCESS;
         }
+        name = it->second.name;
+        access = it->second.access;
+        inherit = it->second.inherit;
     }
 
     VkSemaphoreGetFdInfoKHR fi = { VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR, NULL, info->semaphore, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT };
@@ -2569,15 +2579,14 @@ static VKT_WINAPI VkResult tt_vkGetFenceWin32HandleKHR(VkDevice dev, const VkFen
         tt::ScopedLock l(vk_lock);
         auto *m = ext_fence_exports();
         auto it = m->find({ dev, (uint64_t)info->fence });
-        if (it != m->end()) {
-            if (!is_nt && it->second.kmt_handle) {
-                *pHandle = (HANDLE)(uintptr_t)it->second.kmt_handle;
-                return VK_SUCCESS;
-            }
-            name = it->second.name;
-            access = it->second.access;
-            inherit = it->second.inherit;
+        if (it == m->end() || !(it->second.export_types & ht)) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        if (!is_nt && it->second.kmt_handle) {
+            *pHandle = (HANDLE)(uintptr_t)it->second.kmt_handle;
+            return VK_SUCCESS;
         }
+        name = it->second.name;
+        access = it->second.access;
+        inherit = it->second.inherit;
     }
 
     VkFenceGetFdInfoKHR fi = { VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR, NULL, info->fence, VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT };

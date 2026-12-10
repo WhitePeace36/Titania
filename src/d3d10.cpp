@@ -331,10 +331,30 @@ static WINAPI HRESULT tt_D3D10CreateStateBlock(tt::IUnknown *dev, D3D10_STATE_BL
     return S_OK;
 }
 
-/* the effects framework: not implemented, and it says so */
-#define NOTIMPL(name, ...) static WINAPI HRESULT tt_##name(__VA_ARGS__) { TT_FIXME(#name " is not implemented\n"); return E_NOTIMPL; }
-NOTIMPL(D3D10CreateEffectFromMemory, void *, SIZE_T, UINT, void *, void *, void **)
-NOTIMPL(D3D10CreateEffectPoolFromMemory, void *, SIZE_T, UINT, void *, void **)
+/* the effects framework: not implemented, and it says so (validates arguments and zeroes *out first) */
+static constexpr HRESULT D3DERR_INVALIDCALL_ = (HRESULT)0x8876086C;
+static WINAPI HRESULT tt_D3D10CreateEffectFromMemory(void *data, SIZE_T len, UINT fx_flags, void *dev, void *pool, void **out)
+{
+    (void)fx_flags; (void)pool;
+    if (out) {
+        if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+    }
+    if (!data || !len || !dev || !out) return D3DERR_INVALIDCALL_;
+    TT_FIXME("D3D10CreateEffectFromMemory is not implemented\n");
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_D3D10CreateEffectPoolFromMemory(void *data, SIZE_T len, UINT fx_flags, void *dev, void **out)
+{
+    (void)fx_flags;
+    if (out) {
+        if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+    }
+    if (!data || !len || !dev || !out) return D3DERR_INVALIDCALL_;
+    TT_FIXME("D3D10CreateEffectPoolFromMemory is not implemented\n");
+    return E_NOTIMPL;
+}
 
 /* The shader helpers are d3dcompiler's functions under D3D10 names (D3D10_SHADER_* flags are D3DCOMPILE_*,
  * ID3D10Blob is ID3DBlob): Titania's builtin d3dcompiler (src/d3dcompiler.cpp) serves them, whatever

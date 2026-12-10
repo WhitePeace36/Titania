@@ -1185,6 +1185,33 @@ ULONG surf_release(Surface *s)
     return (ULONG)(n < 0 ? 0 : n);
 }
 void palette_release(Palette *p) { if (p) p->Release(); }
+static bool is_dataexchange(const Surface *s)
+{
+    return s->dd->ex && (s->desc.caps.dwCaps & (DDSCAPS_SYSTEMMEMORY | DDSCAPS_VIDEOMEMORY)) == (DDSCAPS_SYSTEMMEMORY | DDSCAPS_VIDEOMEMORY);
+}
+static Surface *manual_flip_head(Surface *s)
+{
+    if (!s->chain.empty() || !(s->desc.caps.dwCaps & DDSCAPS_FLIP) || (s->desc.caps.dwCaps & DDSCAPS_ZBUFFER)) return nullptr;
+    for (Surface *c : s->attached) if (!(c->desc.caps.dwCaps & DDSCAPS_ZBUFFER)) return nullptr;
+    Surface *cur = s;
+    for (int hops = 0; hops < 64; hops++) {
+        Surface *next = nullptr;
+        for (Surface *p : cur->parents) if (!(p->desc.caps.dwCaps & DDSCAPS_ZBUFFER)) { next = p; break; }
+        if (!next || next == s) break;
+        cur = next;
+    }
+    return cur != s ? cur : nullptr;
+}
+static void prune_dead_exclusive()
+{
+    if (!g_exclusive || !g_exclusive->hwnd) return;
+    w32_load();
+    if (w32.IsWindow && !w32.IsWindow(g_exclusive->hwnd)) {
+        g_exclusive->coop &= ~DDSCL_EXCLUSIVE;
+        g_exclusive->hwnd = nullptr;
+        g_exclusive = nullptr;
+    }
+}
 static bool has_flip_link(Surface *s)
 {
     for (Surface *c : s->attached) if (!(c->desc.caps.dwCaps & DDSCAPS_ZBUFFER)) return true;
@@ -1290,7 +1317,8 @@ HRESULT create_surface(DirectDraw *d, int ver, DDSD2 *in, void **out, void *oute
     memcpy(&req, in, ver >= 4 ? SD2_SIZE : offsetof(DDSD2, caps) + 4);
     /* Windows reads ddsCaps.dwCaps even when DDSD_CAPS is not set in dwFlags. */
     DWORD caps = req.caps.dwCaps;
-    if ((caps & DDSCAPS_SYSTEMMEMORY) && (caps & DDSCAPS_VIDEOMEMORY)) return DDERR_INVALIDCAPS;
+    /* DirectDrawEx allows DDSCAPS_SYSTEMMEMORY | DDSCAPS_VIDEOMEMORY (DDSCAPS_DATAEXCHANGE). */
+    if (!d->ex && (caps & DDSCAPS_SYSTEMMEMORY) && (caps & DDSCAPS_VIDEOMEMORY)) return DDERR_INVALIDCAPS;
     if (caps & DDSCAPS_OVERLAY) return DDERR_UNSUPPORTED;   /* no overlays (DDCAPS_OVERLAY is not reported) */
     if ((caps & (DDSCAPS_BACKBUFFER | DDSCAPS_FRONTBUFFER)) == (DDSCAPS_BACKBUFFER | DDSCAPS_FRONTBUFFER)) return DDERR_INVALIDCAPS;
     /* IDirectDraw (v1) allows standalone FRONTBUFFER/BACKBUFFER surfaces (manual flip chains); v2/4/7 forbid them. */
@@ -1412,7 +1440,7 @@ HRESULT create_surface(DirectDraw *d, int ver, DDSD2 *in, void **out, void *oute
             made[i]->attached_ver.push_back(0);
         }
     if (primary) d->primary = root;
-    *out = surf_iface(root, ver == 3 ? 1 : ver);
+    *out = surf_iface(root, ver < 4 ? 1 : ver);
     return DD_OK;
 }
 
@@ -1712,8 +1740,9 @@ HRESULT SurfIface::DeleteAttachedSurface(DWORD flags, void *p)
         surf_release(x);
         return DD_OK;
     }
-    /* Implicit reverse link of a manual flip attachment cannot be detached from the attached side. */
-    if (std::find(s->parents.begin(), s->parents.end(), a) != s->parents.end() && !(s->desc.caps.dwCaps & DDSCAPS_ZBUFFER))
+    /* Implicit reverse/wrap-around link of a manual flip attachment cannot be detached from the attached side. */
+    if (!(s->desc.caps.dwCaps & DDSCAPS_ZBUFFER) &&
+        (std::find(s->parents.begin(), s->parents.end(), a) != s->parents.end() || manual_flip_head(s) == a))
         return DDERR_CANNOTDETACHSURFACE;
     return DDERR_SURFACENOTATTACHED;
 }
@@ -1744,6 +1773,11 @@ HRESULT SurfIface::GetAttachedSurface(DDSCAPS2 *caps, void **out)
         if ((a->desc.caps.dwCaps & want) == want && (a->desc.caps.dwCaps2 & want2) == want2) {
             if (hit) return DDERR_INVALIDPARAMS;   /* more than one matches */
             hit = a;
+        }
+    if (Surface *wrap = manual_flip_head(s))
+        if ((wrap->desc.caps.dwCaps & want) == want && (wrap->desc.caps.dwCaps2 & want2) == want2) {
+            if (hit && hit != wrap) return DDERR_INVALIDPARAMS;
+            hit = wrap;
         }
     if (!hit) return DDERR_NOTFOUND;
     *out = surf_iface(hit, ver);
@@ -1922,10 +1956,12 @@ HRESULT SurfIface::GetDC(HDC *out)
 {
     if (!out) return DDERR_INVALIDPARAMS;
     Guard g;
-    *out = nullptr;
     if (s->lost) return DDERR_SURFACELOST;
-    if (s->dc_out) return DDERR_DCALREADYCREATED;
-    if (s->locked) return DDERR_SURFACEBUSY;
+    if (s->dc_out) {
+        if (is_dataexchange(s) && s->st->dc) { *out = s->st->dc; return DD_OK; }
+        return DDERR_DCALREADYCREATED;
+    }
+    if (s->locked && !is_dataexchange(s)) return DDERR_SURFACEBUSY;
     if (!s->st->bmp) return DDERR_CANTCREATEDC;
     sync_palette(s, s->st);
     HDC dc = storage_dc(s->st);
@@ -1937,7 +1973,10 @@ HRESULT SurfIface::GetDC(HDC *out)
 HRESULT SurfIface::ReleaseDC(HDC dc)
 {
     Guard g;
-    if (!s->dc_out) return DDERR_NODC;
+    if (!s->dc_out) {
+        if (is_dataexchange(s) && s->st->dc && dc == s->st->dc) return DD_OK;
+        return DDERR_NODC;
+    }
     if (dc != s->st->dc) return DDERR_INVALIDPARAMS;
     s->dc_out = false;
     s->uniq++;
@@ -2009,7 +2048,7 @@ HRESULT SurfIface::Lock(RECT *pr, DDSD2 *d, DWORD flags, HANDLE ev)
     if (!desc_size_ok(d, ver, false)) return DDERR_INVALIDPARAMS;
     Guard g;
     if (s->lost) return DDERR_SURFACELOST;
-    if (s->locked || s->dc_out) return DDERR_SURFACEBUSY;
+    if (s->locked || (s->dc_out && !is_dataexchange(s))) return DDERR_SURFACEBUSY;
     RECT r = full_rect(s);
     if (pr) {
         if (pr->left < 0 || pr->top < 0 || pr->left >= pr->right || pr->top >= pr->bottom ||
@@ -2632,6 +2671,7 @@ template <class B> HRESULT DDImpl<B>::FlipToGDISurface()
 {
     Guard g;
     if (!d->primary) return DDERR_NOTFOUND;
+    if (!(d->primary->desc.caps.dwCaps & DDSCAPS_FLIP)) return DDERR_NOTFLIPPABLE;
     present_now(d, full_rect(d->primary));
     return DD_OK;
 }
@@ -2754,6 +2794,7 @@ template <class B> HRESULT DDImpl<B>::RestoreDisplayMode()
     {
         Guard g;
         if (!d->initialized) return DDERR_NOTINITIALIZED;
+        prune_dead_exclusive();
         if (g_exclusive && g_exclusive != d) return DDERR_NOEXCLUSIVEMODE;
         restore_mode(d);
         if (d->coop & DDSCL_EXCLUSIVE) ops.add(cover_screen(d));
@@ -2789,6 +2830,7 @@ template <class B> HRESULT DDImpl<B>::set_coop(HWND h, DWORD flags, WinOps &ops)
     if (excl && !(flags & DDSCL_FULLSCREEN)) return DDERR_INVALIDPARAMS;  /* exclusive requires fullscreen (NORMAL|FULLSCREEN is valid) */
     if (excl && !h) return DDERR_INVALIDPARAMS;
     if (h && !w32.IsWindow(h)) return DDERR_INVALIDPARAMS;
+    prune_dead_exclusive();
     if (excl && g_exclusive && g_exclusive != d) return DDERR_EXCLUSIVEMODEALREADYSET;
     bool was_excl = d->coop & DDSCL_EXCLUSIVE;
     if (was_excl && h != d->hwnd && excl) ops.add(uncover_screen(d));
@@ -2817,6 +2859,7 @@ HRESULT set_mode_locked(DirectDraw *d, DWORD w, DWORD h, DWORD bpp, DWORD rate, 
     if (!d->initialized) return DDERR_NOTINITIALIZED;
     if (flags & ~1u /* DDSDM_STANDARDVGAMODE */) return DDERR_INVALIDPARAMS;
     if (!w || !h || !bpp) return DDERR_INVALIDPARAMS;
+    prune_dead_exclusive();
     if (g_exclusive && g_exclusive != d) return DDERR_NOEXCLUSIVEMODE;
     if (bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return DDERR_INVALIDMODE;
     /* any refresh rate: the mode is emulated, the output keeps its own (a 60 Hz request on a 144 Hz monitor) */
@@ -2887,6 +2930,7 @@ HRESULT DD7Iface::RestoreAllSurfaces()
 HRESULT DD7Iface::TestCooperativeLevel()
 {
     Guard g;
+    prune_dead_exclusive();
     if (g_exclusive && g_exclusive != d && (d->coop & DDSCL_EXCLUSIVE)) return DDERR_NOEXCLUSIVEMODE;
     if (g_exclusive && g_exclusive != d) return DDERR_EXCLUSIVEMODEALREADYSET;
     return DD_OK;

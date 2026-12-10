@@ -826,8 +826,8 @@ public:
                 }
                 e.id = wic_pv_wstr((const WCHAR *)e.name.c_str());
             }
-            PROPVARIANT v; memset(&v, 0, sizeof v);
-            hr = cur->GetValue(nullptr, &e.id, &v);
+            PROPVARIANT empty_schema = {}, v = {};
+            hr = cur->GetValue(&empty_schema, &e.id, &v);
             std::u16string idq = id_to_query(e.id);
             wic_pv_clear(&e.id);
             if (FAILED(hr)) { result = hr; break; }
@@ -1070,9 +1070,10 @@ public:
                         if (!child && se.index == 0) {
                             hr = wic_create_metadata_writer(&cf, nullptr, 0, &child);
                             if (SUCCEEDED(hr)) {
+                                PROPVARIANT empty_schema = {};
                                 PROPVARIANT id = wic_pv_wstr((const WCHAR *)se.name.c_str());
                                 PROPVARIANT uv = {}; uv.vt = VT_UNKNOWN; uv.punkVal = child;
-                                hr = cur->SetValue(nullptr, &id, &uv);
+                                hr = cur->SetValue(&empty_schema, &id, &uv);
                                 wic_pv_clear(&id);
                                 if (FAILED(hr)) { child->Release(); child = nullptr; }
                             }
@@ -1085,7 +1086,8 @@ public:
                     continue;
                 }
                 if (!se.is_id) se.id = wic_pv_wstr((const WCHAR *)se.name.c_str());
-                hr = cur->SetValue(nullptr, &se.id, v);
+                PROPVARIANT empty_schema = {};
+                hr = cur->SetValue(&empty_schema, &se.id, v);
                 wic_pv_clear(&se.id);
                 cur->Release();
                 return hr;
@@ -1139,7 +1141,8 @@ public:
                     continue;
                 }
                 if (!se.is_id) se.id = wic_pv_wstr((const WCHAR *)se.name.c_str());
-                hr = cur->RemoveValue(nullptr, &se.id);
+                PROPVARIANT empty_schema = {};
+                hr = cur->RemoveValue(&empty_schema, &se.id);
                 wic_pv_clear(&se.id);
                 cur->Release();
                 return hr;

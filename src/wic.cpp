@@ -1823,7 +1823,12 @@ static WINAPI HRESULT tt_WICCreateBitmapFromSectionEx(UINT w, UINT h, const GUID
     const wic_pf *pf = wic_pf_find(*fmt);
     if (!pf || !pf->bpp) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
     uint64_t rb = ((uint64_t)pf->bpp * w + 7) / 8;
-    if (!w || !h || stride < rb) return E_INVALIDARG;
+    if (!w || !h) return E_INVALIDARG;
+    if (!stride) {
+        uint64_t s4 = (rb + 3) & ~(uint64_t)3;
+        if (s4 > UINT_MAX) return WIC_E_OVERFLOW;
+        stride = (UINT)s4;
+    } else if (stride < rb) return E_INVALIDARG;
     static void *mv_slot_; mapview_fn const mv = (mapview_fn)tt_cached_builtin(&mv_slot_, "kernel32", "MapViewOfFile");
     /* map from the allocation-granularity boundary below offset */
     UINT base = offset & ~0xffffu, delta = offset - base;
@@ -1836,7 +1841,13 @@ static WINAPI HRESULT tt_WICCreateBitmapFromSectionEx(UINT w, UINT h, const GUID
     DWORD acc = access == 1 /* WICSectionAccessLevelRead */ ? 4 /* FILE_MAP_READ */ : 6 /* FILE_MAP_READ|WRITE */;
     BYTE *view = (BYTE *)mv(section, acc, 0, base, len);
     if (!view) return WIC_HR_WIN32(tt_get_last_error());
-    Bitmap *b = new Bitmap();
+    Bitmap *b = new (std::nothrow) Bitmap();
+    if (!b) {
+        typedef BOOL (WINAPI *unmap_fn)(void *);
+        static void *um_slot_; unmap_fn const um = (unmap_fn)tt_cached_builtin(&um_slot_, "kernel32", "UnmapViewOfFile");
+        if (um) um(view);
+        return E_OUTOFMEMORY;
+    }
     b->w = w; b->h = h; b->stride = stride; b->pf = pf; b->fmt = *fmt; b->data = view + delta; b->view = view;
     *out = b;
     return S_OK;

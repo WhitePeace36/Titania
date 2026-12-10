@@ -973,13 +973,14 @@ public:
             } else if (m == 0xe1 && len >= 16 && !memcmp(d, "Exif\0\0", 6) && !have_res) {
                 IWICMetadataReader_ *ifd = exif_reader(d + 6, len - 8);
                 if (ifd) {
-                    PROPVARIANT id = wic_pv_ui(VT_UI2, 282), v; memset(&v, 0, sizeof v);
-                    if (ifd->GetValue(nullptr, &id, &v) == S_OK && v.vt == VT_UI8 && (v.uhVal >> 32)) {
+                    PROPVARIANT empty_schema = {};
+                    PROPVARIANT id = wic_pv_ui(VT_UI2, 282), v = {};
+                    if (ifd->GetValue(&empty_schema, &id, &v) == S_OK && v.vt == VT_UI8 && (v.uhVal >> 32)) {
                         double x = (double)(uint32_t)v.uhVal / (double)(v.uhVal >> 32), y = x;
-                        PROPVARIANT id2 = wic_pv_ui(VT_UI2, 283), v2; memset(&v2, 0, sizeof v2);
-                        if (ifd->GetValue(nullptr, &id2, &v2) == S_OK && v2.vt == VT_UI8 && (v2.uhVal >> 32)) y = (double)(uint32_t)v2.uhVal / (double)(v2.uhVal >> 32);
-                        PROPVARIANT id3 = wic_pv_ui(VT_UI2, 296), v3; memset(&v3, 0, sizeof v3);
-                        int unit = ifd->GetValue(nullptr, &id3, &v3) == S_OK ? (int)(uint16_t)v3.uhVal : 2;
+                        PROPVARIANT id2 = wic_pv_ui(VT_UI2, 283), v2 = {};
+                        if (ifd->GetValue(&empty_schema, &id2, &v2) == S_OK && v2.vt == VT_UI8 && (v2.uhVal >> 32)) y = (double)(uint32_t)v2.uhVal / (double)(v2.uhVal >> 32);
+                        PROPVARIANT id3 = wic_pv_ui(VT_UI2, 296), v3 = {};
+                        int unit = ifd->GetValue(&empty_schema, &id3, &v3) == S_OK ? (int)(uint16_t)v3.uhVal : 2;
                         if (unit == 3) { x *= 2.54; y *= 2.54; }
                         if (unit == 2 || unit == 3) { f.dx = x; f.dy = y; have_res = true; }
                     }

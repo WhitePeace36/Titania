@@ -988,9 +988,20 @@ static LRESULT dispatch_message(const MSG *m, bool unicode)
 {
     if (m->message == WM_TIMER && m->lParam) {
         /* only a procedure a timer of this thread was set with (Windows validates it: a posted WM_TIMER, from
-         * another process too, must not make DispatchMessage call any address) */
+         * another process too, must not make DispatchMessage call any address). Wrap in tt_seh_guard to match
+         * Windows user-mode callback dispatch catching exceptions thrown inside TIMERPROC. */
         if (!timer_proc_known((void *)m->lParam)) return 0;
-        ((void (WINAPI *)(HWND, UINT, UINT_PTR, DWORD))m->lParam)(m->hwnd, WM_TIMER, m->wParam, msg_time());
+        struct TimerCall {
+            void (WINAPI *proc)(HWND, UINT, UINT_PTR, DWORD);
+            HWND hwnd;
+            UINT_PTR id;
+            DWORD time;
+        } tc = { (void (WINAPI *)(HWND, UINT, UINT_PTR, DWORD))m->lParam, m->hwnd, m->wParam, msg_time() };
+        DWORD code = 0;
+        tt_seh_guard([](void *a) {
+            TimerCall *c = (TimerCall *)a;
+            c->proc(c->hwnd, WM_TIMER, c->id, c->time);
+        }, &tc, nullptr, nullptr, &code);
         return 0;
     }
     tt_window *w = tt_window_get(m->hwnd);

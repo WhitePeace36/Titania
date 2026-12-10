@@ -1206,7 +1206,7 @@ template <class I> struct RTFront : I {
             if (!props) { pf = b->pf; dx = b->dpix; dy = b->dpiy; }
             return b->tex ? bitmap_wrap(r->dev, b->tex, pf, dx, dy, (Bitmap **)out) : E_INVALIDARG;
         }
-        if (iid == IID_IDXGISurface_) {
+        if (iid == IID_IDXGISurface_ || iid == IID_IDXGISurface1_ || iid == IID_IDXGISurface2_) {
             void *tex = nullptr;
             if (FAILED(d3d::qi(data, IID_ID3D11Texture2D_, &tex)) || !tex) return E_INVALIDARG;
             void *d = d3d::device_of(tex);
