@@ -42,20 +42,28 @@ bool parse_src_format(const WAVEFORMATEX *wf, SrcFormat *f)
     WORD tag = wf->wFormatTag;
     f->ch = wf->nChannels; f->rate = wf->nSamplesPerSec; f->bits = wf->wBitsPerSample; f->block = wf->nBlockAlign;
     f->mask = default_mask(f->ch);
+    size_t ext_off = 0;
     if (tag == 0xFFFE) {
         if (wf->cbSize < 22) return false;
         auto *x = (const WAVEFORMATEXTENSIBLE *)wf;
+        static const GUID sub_adpcm = { 0x0002, 0, 0x10, { 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71 } };
+        static const GUID sub_wma2  = { 0x0161, 0, 0x10, { 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71 } };
+        static const GUID sub_wma3  = { 0x0162, 0, 0x10, { 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71 } };
         if (x->SubFormat == KSDATAFORMAT_SUBTYPE_PCM_) tag = 1;
         else if (x->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_) tag = 3;
+        else if (x->SubFormat == sub_adpcm) tag = 2;
+        else if (x->SubFormat == sub_wma2) tag = WAVE_FORMAT_WMAUDIO2;
+        else if (x->SubFormat == sub_wma3) tag = WAVE_FORMAT_WMAUDIO3;
         else return false;
         if ((unsigned)__builtin_popcount(x->dwChannelMask) == f->ch) f->mask = x->dwChannelMask;
+        ext_off = 22;
     }
     if (!f->ch || f->ch > XAUDIO2_MAX_AUDIO_CHANNELS || f->rate < XAUDIO2_MIN_SAMPLE_RATE || f->rate > XAUDIO2_MAX_SAMPLE_RATE) return false;
     f->tag = tag;
     f->avg = wf->nAvgBytesPerSec;
     if (tag == WAVE_FORMAT_WMAUDIO2 || tag == WAVE_FORMAT_WMAUDIO3) {   /* xWMA: whole packets of nBlockAlign bytes */
         if (!f->block || !f->avg || f->ch > 8) return false;
-        f->extra.assign((const BYTE *)(wf + 1), (const BYTE *)(wf + 1) + wf->cbSize);
+        f->extra.assign((const BYTE *)(wf + 1) + ext_off, (const BYTE *)(wf + 1) + wf->cbSize);
         return true;
     }
     if (tag == WAVE_FORMAT_XMA2) {   /* XMA2WAVEFORMATEX: the 34-byte tail is the decoder's setup */
@@ -69,8 +77,8 @@ bool parse_src_format(const WAVEFORMATEX *wf, SrcFormat *f)
     if (tag == 1) return (f->bits == 8 || f->bits == 16 || f->bits == 24 || f->bits == 32) && f->block == f->ch * f->bits / 8;
     if (tag == 3) return f->bits == 32 && f->block == f->ch * 4;
     if (tag == 2) {   /* ADPCMWAVEFORMAT: wSamplesPerBlock, wNumCoef, the standard coefficients */
-        if (wf->cbSize < 32 || f->ch > 2 || f->bits != 4) return false;
-        const BYTE *x = (const BYTE *)(wf + 1);
+        if (wf->cbSize < ext_off + 32 || f->ch > 2 || f->bits != 4) return false;
+        const BYTE *x = (const BYTE *)(wf + 1) + ext_off;
         f->spb = x[0] | x[1] << 8;
         unsigned ncoef = x[2] | x[3] << 8;
         if (ncoef < 7 || !f->spb || f->block != (f->spb - 2) * f->ch / 2 + 7 * f->ch) return false;

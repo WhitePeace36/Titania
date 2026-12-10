@@ -746,6 +746,14 @@ static void test_xwma(HMODULE xa_dll)
     }
     xf.w.cbSize = 33;
     CHECK(IXAudio2_CreateSourceVoice(xa, &src, &xf.w, 0, 2.0f, NULL, NULL, NULL) == XAUDIO2_E_INVALID_CALL);
+    /* WAVE_FORMAT_EXTENSIBLE with WMAUDIO2 subformat (used by xaudio2_8 conformance test) */
+    {
+        static const GUID sub_wma2 = { 0x0161, 0, 0x10, { 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71 } };
+        WAVEFORMATEXTENSIBLE xw = { { WAVE_FORMAT_EXTENSIBLE, 2, 44100, 20000, 2230, 16, 22 }, { 16 }, 3, sub_wma2 };
+        IXAudio2SourceVoice *xw_v = NULL;
+        CHECK(IXAudio2_CreateSourceVoice(xa, &xw_v, &xw.Format, 0, 2.0f, NULL, NULL, NULL) == S_OK && xw_v);
+        if (xw_v) IXAudio2SourceVoice_DestroyVoice(xw_v);
+    }
 
     /* SubmitSourceBuffer checks */
     WAVEFORMATEX f16 = { WAVE_FORMAT_PCM, 2, 44100, 44100 * 4, 4, 16, 0 };
