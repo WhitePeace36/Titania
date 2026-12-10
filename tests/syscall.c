@@ -246,8 +246,7 @@ static void test_stubs(void)
     static unsigned char *zw[1024]; size_t nz = 0;
     for (DWORD i = 0; i < ed->NumberOfNames && nz < 1024; i++) {
         const char *en = (char *)b + names[i];
-        /* ZwGetPlugPlayEvent is a legacy pre-Vista non-SSN export (Wave 6), not in Win10's 0x000..0x1D9 table */
-        if (!strncmp(en, "Zw", 2) && strcmp(en, "ZwGetPlugPlayEvent")) zw[nz++] = b + funcs[ords[i]];
+        if (!strncmp(en, "Zw", 2)) zw[nz++] = b + funcs[ords[i]];
     }
     for (size_t i = 1; i < nz; i++) for (size_t j = i; j && zw[j - 1] > zw[j]; j--) { unsigned char *t = zw[j]; zw[j] = zw[j - 1]; zw[j - 1] = t; }
     CHECKX(nz, 474);   /* Windows 10 19045: all 474/474 numbers 0x000..0x1D9 wired */

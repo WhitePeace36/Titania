@@ -176,8 +176,7 @@ static void test_ntdll_stub_first_layout(HMODULE nt)
         "NtCurrentTeb",   /* x86 only: inline on x86-64, where ntdll exports none (Topic 578) */
 #endif
         "NtGetTickCount", "NtdllDefWindowProc_A",
-        "NtdllDefWindowProc_W", "NtdllDialogWndProc_A", "NtdllDialogWndProc_W",
-        "NtGetPlugPlayEvent"
+        "NtdllDefWindowProc_W", "NtdllDialogWndProc_A", "NtdllDialogWndProc_W"
     };
     DWORD last_stub_end = 0x1000u + 474u * 32u;
     for (size_t k = 0; k < sizeof(non_sys) / sizeof(non_sys[0]); k++) {

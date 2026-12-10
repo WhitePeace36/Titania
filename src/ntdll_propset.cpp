@@ -10,7 +10,6 @@
  *              RtlQueryPropertyNames
  *   rxact      RtlInitializeRXact, RtlStartRXact, RtlAddActionToRXact,
  *              RtlAddAttributeActionToRXact, RtlApplyRXact, RtlApplyRXactNoFlush, RtlAbortRXact
- *   plugplay   NtGetPlugPlayEvent, ZwGetPlugPlayEvent
  */
 #include "titania.h"
 #include "nt_internal.h"
@@ -1445,19 +1444,6 @@ static WINAPI NTSTATUS tt_RtlAbortRXact(RTL_RXACT_CONTEXT_ *Context)
     return ST_SUCCESS;
 }
 
-/* ================================================================== Legacy PlugPlay */
-
-static WINAPI NTSTATUS tt_NtGetPlugPlayEvent(ULONG Reserved1, ULONG Reserved2, void *Buffer, ULONG BufferSize)
-{
-    if (Reserved1 != 0 || Reserved2 != 0) return ST_INVALID_PARAMETER;
-    NTSTATUS pst = 0;
-    if (BufferSize > 0 && !tt_probe_write_range(Buffer, BufferSize, &pst)) return pst;
-    if (!Buffer) return ST_INVALID_PARAMETER;
-    if (BufferSize < 0x38u) return ST_BUFFER_TOO_SMALL;
-    /* Legacy pre-Win10 kernel PnP event pump is not present on modern Windows. */
-    return ST_NOT_IMPLEMENTED;
-}
-
 TT_EXPORTS("ntdll", ntdll_propset,
     TT_X(PropertyLengthAsVariant),
     TT_X(RtlClosePropertySet),
@@ -1481,7 +1467,4 @@ TT_EXPORTS("ntdll", ntdll_propset,
     TT_X(RtlApplyRXact),
     TT_X(RtlApplyRXactNoFlush),
     TT_X(RtlInitializeRXact),
-    TT_X(RtlStartRXact),
-    /* Legacy pre-Win8 non-syscall PnP export: kept without a Zw* alias (excluded in
-     * ntdll_has_zw_alias) so Zw* exports remain strictly the 474 Win10 22H2 syscalls. */
-    TT_X(NtGetPlugPlayEvent))
+    TT_X(RtlStartRXact))

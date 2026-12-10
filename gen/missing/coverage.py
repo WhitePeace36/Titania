@@ -28,6 +28,8 @@ NATIVE = re.compile(r'^(msvcp\d*.*|vcruntime\d*.*|msvcr(80|90|100|110|120)(_app)
                     r'msxml4|atl(80|90|100|110))$')                                        # Microsoft's installers
 PLUMBING = {'DllGetClassObject', 'DllCanUnloadNow', 'DllRegisterServer', 'DllUnregisterServer', 'DllInstall',
             'DllGetActivationFactory', 'DllMain', 'DllGetVersion', 'DllRegisterServerEx'}
+# Wine lists these as comments, but no Windows 10 exports them (not in src/syscall_table.inc, 19041-19045)
+NOT_WIN10 = {('ntdll', 'NtGetPlugPlayEvent'), ('ntdll', 'ZwGetPlugPlayEvent')}
 spec_re = re.compile(r'^\s*(?:\d+|@)\s+(stdcall|cdecl|varargs|thiscall|extern|stub|fastcall|pascal)\s+((?:-\S+\s+)*)([\w$@?.]+)')
 
 
@@ -56,7 +58,7 @@ def windows_exports(d):
         if not m:
             continue
         kind, flags, name = m.groups()
-        if '-noname' in flags or not arch_ok(flags) or name in PLUMBING:
+        if '-noname' in flags or not arch_ok(flags) or name in PLUMBING or (d, name) in NOT_WIN10:
             continue
         if name == '@' or re.match(r'(__)?wine', name, re.I) or name.startswith('#'):
             continue
@@ -320,7 +322,7 @@ def lookup(d, name):
         return lookup('usp10', name)
     if d == 'ncrypt' and name.startswith('BCrypt'):
         return lookup('bcrypt', name)
-    if d == 'ntdll' and re.match(r'Zw[A-Z]', name) and name[2:] not in ('CurrentTeb', 'GetTickCount', 'GetPlugPlayEvent'):
+    if d == 'ntdll' and re.match(r'Zw[A-Z]', name) and name[2:] not in ('CurrentTeb', 'GetTickCount'):
         r = lookup('ntdll', 'Nt' + name[2:])   # tt_loader::ntdll_has_zw_alias: every Nt system call answers as Zw too
         if r: return r
     if d == 'ntdll' and (name[0] == '_' or name[0].islower()):

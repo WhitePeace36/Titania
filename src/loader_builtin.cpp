@@ -724,12 +724,11 @@ static void *shlwapi_wrap_alias(const char *func)
     return NULL;
 }
 /* Every Nt[A-Z]* system call in ntdll has an identical Zw* alias on Windows; only the pure user-mode
- * helpers NtCurrentTeb and NtGetTickCount (and legacy non-syscall NtGetPlugPlayEvent / Ntdll* window procs) do not. */
+ * helpers NtCurrentTeb and NtGetTickCount (and the Ntdll* window procs) do not. */
 bool tt_loader::ntdll_has_zw_alias(const char *nt_name)
 {
     return nt_name && nt_name[0] == 'N' && nt_name[1] == 't' && nt_name[2] >= 'A' && nt_name[2] <= 'Z' &&
-           strcmp(nt_name, "NtCurrentTeb") && strcmp(nt_name, "NtGetTickCount") &&
-           strcmp(nt_name, "NtGetPlugPlayEvent");
+           strcmp(nt_name, "NtCurrentTeb") && strcmp(nt_name, "NtGetTickCount");
 }
 /* Exact cross-DLL allowlists for kernelbase forwards (shared with visit_base_sources in loader.cpp
  * so synthetic PE EAT and builtin_lookup_uncached stay 100% identical with zero group leakage). */

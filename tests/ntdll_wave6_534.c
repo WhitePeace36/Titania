@@ -1,6 +1,6 @@
 /*
- * Topic 534: ntdll.dll Wave 6 (64 non-syscall exports across CSRSS Client,
- * RtlMemoryStream, RtlPropertySet, RtlRXact, and legacy NtGetPlugPlayEvent/ZwGetPlugPlayEvent).
+ * Topic 534: ntdll.dll Wave 6 (63 non-syscall exports across CSRSS Client,
+ * RtlMemoryStream, RtlPropertySet, RtlRXact; NtGetPlugPlayEvent/ZwGetPlugPlayEvent are absent).
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -305,9 +305,7 @@ static void test_all_exports_resolve(HMODULE ntdll)
         "RtlSetPropertySetClassId",
         /* RtlRXact (7) */
         "RtlAbortRXact", "RtlAddActionToRXact", "RtlAddAttributeActionToRXact",
-        "RtlApplyRXact", "RtlApplyRXactNoFlush", "RtlInitializeRXact", "RtlStartRXact",
-        /* Legacy PlugPlay (1 — non-syscall; no Zw* alias so Zw* stays strictly the 474 Win10 syscalls) */
-        "NtGetPlugPlayEvent"
+        "RtlApplyRXact", "RtlApplyRXactNoFlush", "RtlInitializeRXact", "RtlStartRXact"
     };
     size_t n = sizeof(names) / sizeof(names[0]);
     for (size_t i = 0; i < n; i++) {
@@ -982,20 +980,9 @@ static void test_rxact(HMODULE ntdll)
 
 static void test_plugplay(HMODULE ntdll)
 {
-    typedef NTSTATUS (WINAPI *pnp_t)(ULONG, ULONG, void *, ULONG);
-    pnp_t pNt = (pnp_t)GetProcAddress(ntdll, "NtGetPlugPlayEvent");
-    pnp_t pZw = (pnp_t)GetProcAddress(ntdll, "ZwGetPlugPlayEvent");
-    CHECK(pNt != NULL, "NtGetPlugPlayEvent resolved");
-    CHECK(pZw == NULL, "ZwGetPlugPlayEvent absent (non-syscall Nt* must not pollute Zw* SSN table)");
-
-    BYTE buf[0x60];
-    CHECK(pNt(1, 0, buf, sizeof(buf)) == STATUS_INVALID_PARAMETER, "NtGetPlugPlayEvent res1!=0");
-    CHECK(pNt(0, 2, buf, sizeof(buf)) == STATUS_INVALID_PARAMETER, "NtGetPlugPlayEvent res2!=0");
-    CHECK(pNt(0, 0, NULL, sizeof(buf)) == STATUS_ACCESS_VIOLATION, "NtGetPlugPlayEvent NULL buf nonzero size");
-    CHECK(pNt(0, 0, NULL, 0) == STATUS_INVALID_PARAMETER, "NtGetPlugPlayEvent NULL buf zero size");
-    CHECK(pNt(0, 0, buf, 0x10) == STATUS_BUFFER_TOO_SMALL, "NtGetPlugPlayEvent small buf");
-    CHECK(pNt(0, 0, (void *)(uintptr_t)0x100, sizeof(buf)) == STATUS_ACCESS_VIOLATION, "NtGetPlugPlayEvent bad ptr");
-    CHECK(pNt(0, 0, buf, sizeof(buf)) == STATUS_NOT_IMPLEMENTED, "NtGetPlugPlayEvent valid");
+    /* not a Windows 10 system call (absent from the 19041-19045 table): neither name is exported */
+    CHECK(GetProcAddress(ntdll, "NtGetPlugPlayEvent") == NULL, "NtGetPlugPlayEvent absent");
+    CHECK(GetProcAddress(ntdll, "ZwGetPlugPlayEvent") == NULL, "ZwGetPlugPlayEvent absent");
 }
 
 int main(void)
