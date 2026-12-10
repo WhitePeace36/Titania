@@ -31,6 +31,7 @@
 namespace tt_crt { const char *crt_strerror(int e, bool ucrt = false); int crt_dosmaperr(DWORD e); }   /* (msvcrt_internal.h) */
 
 /* ------------------------------------------------------------------ constants */
+__thread tt_unwind_lock *tt_unwind_locks;
 namespace {
 constexpr int O_WRONLY_ = 1, O_RDWR_ = 2, O_APPEND_ = 0x8, O_RANDOM_ = 0x10, O_SEQUENTIAL_ = 0x20, O_TEMPORARY_ = 0x40,
               O_NOINHERIT_ = 0x80, O_CREAT_ = 0x100, O_TRUNC_ = 0x200, O_EXCL_ = 0x400, O_SHORT_LIVED_ = 0x1000,
@@ -218,10 +219,10 @@ ioinfo *get_ioinfo(int fd)
     return i;
 }
 void release_ioinfo(ioinfo *i) { if (i != &badioinfo && (i->exflag & EF_CRIT_INIT)) LeaveCriticalSection_p()(&i->crit); }
-struct IoLock {
+struct IoLock : tt_unwind_lock {
     ioinfo *i;
-    explicit IoLock(int fd) : i(get_ioinfo(fd)) {}
-    ~IoLock() { release_ioinfo(i); }
+    explicit IoLock(int fd) : i(get_ioinfo(fd)) { push([](tt_unwind_lock *l) { release_ioinfo(((IoLock *)l)->i); }); }
+    ~IoLock() { pop(); release_ioinfo(i); }
     IoLock(const IoLock &) = delete;
     IoLock &operator=(const IoLock &) = delete;
 };
@@ -1182,10 +1183,10 @@ static CDECL void tt__unlock_file(void *f)
     if (file_crit *e = ext_of(f)) LeaveCriticalSection_p()(&e->crit);
 }
 namespace {
-struct FLock {
+struct FLock : tt_unwind_lock {
     void *f;
-    explicit FLock(void *p) : f(p) { ensure_init(); tt__lock_file(f); }
-    ~FLock() { tt__unlock_file(f); }
+    explicit FLock(void *p) : f(p) { ensure_init(); tt__lock_file(f); push([](tt_unwind_lock *l) { tt__unlock_file(((FLock *)l)->f); }); }
+    ~FLock() { pop(); tt__unlock_file(f); }
     FLock(const FLock &) = delete;
     FLock &operator=(const FLock &) = delete;
 };
@@ -2066,6 +2067,7 @@ FILEm *wfsopen(const WCHAR *path, const WCHAR *mode, int share, bool ucrt)
     int of, sf;
     if (!path || !mode) { fail_pmt(EINVAL_); return nullptr; }
     if (parse_mode(mode, &of, &sf, ucrt) < 0) return nullptr;
+    (void)tt_wcslen(path);   /* a bad pointer faults here, not with the lock held */
     FilesLock fl;
     int fd;
     if (tt_crt_wsopen(path, of, share, S_IREAD_ | S_IWRITE_, &fd, 0)) return nullptr;
@@ -2182,10 +2184,11 @@ static CDECL void *tt__wfreopen(const WCHAR *path, const WCHAR *mode, void *fp)
     FILEm *f = (FILEm *)fp;
     if (!f || !mode) { fail_pmt(EINVAL_); return nullptr; }
     if (!path) { fail_pmt(EINVAL_); return nullptr; }   /* changing only the mode is not supported on Windows either */
+    (void)tt_wcslen(path);   /* a bad pointer faults here, not with the lock held */
+    int of, sf, fd, bad = parse_mode(mode, &of, &sf, true);
     FilesLock fl;
     tt_fclose(f);
-    int of, sf, fd;
-    if (parse_mode(mode, &of, &sf, true) < 0) return nullptr;
+    if (bad < 0) return nullptr;
     if (tt_crt_wsopen(path, of, SH_DENYNO_, S_IREAD_ | S_IWRITE_, &fd, 0)) return nullptr;
     if (init_fp(f, fd, sf) < 0) { f->_flag = 0; tt__close(fd); return nullptr; }
     return f;

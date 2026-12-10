@@ -1435,6 +1435,17 @@ void tt_sock_destroy(tt_object *o);
 void tt_sock_ev_flush(tt_object *ev);         /* ws2_32.cpp: flush deferred WSAEventSelect re-arm before waiting/querying ev */
 void tt_sock_thread_gone(tt_thread *t);   /* TerminateThread/ExitThread: drop its Winsock pins and waits */
 void tt_sock_unwound(tt_thread *t, uintptr_t sp);   /* an unwind/longjmp to the frame at sp: Winsock calls below it are gone */
+/* A lock held while the runtime touches program memory or calls the program (the CRT's stream locks). A fault or longjmp
+ * that leaves its frame skips the destructor; seh.cpp/seh32.cpp then run drop, as a __finally does on Windows. */
+struct tt_unwind_lock {
+    tt_unwind_lock *prev;
+    void (*drop)(tt_unwind_lock *);
+    inline void push(void (*d)(tt_unwind_lock *));
+    inline void pop();
+};
+extern __thread tt_unwind_lock *tt_unwind_locks;   /* msvcrt_io.cpp; innermost first */
+inline void tt_unwind_lock::push(void (*d)(tt_unwind_lock *)) { prev = tt_unwind_locks; drop = d; tt_unwind_locks = this; }
+inline void tt_unwind_lock::pop() { tt_unwind_locks = prev; }
 int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ov, bool write);   /* ReadFile/WriteFile: 1 ok, 0 failed, -1 pending */
 /* CancelIo(Ex): true if an operation was cancelled; only: just those that thread issued (CancelIo) */
 bool tt_sock_cancel(tt_object *o, void *ov, tt_thread *only = nullptr);
