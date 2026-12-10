@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""Run the conformance tests (built by "make conformance-bins") and compare with the expected results.
+
+  conformance.py run ARCH BUILD [-j N] [--timeout S] [--unit U] [--repeat N] test[:unit] ...   ("make conformance")
+  conformance.py update ARCH BUILD [test ...]     the last results become the expected ones ("make conformance-update")
+  conformance.py select [--base REF]              the tests the changed source files can affect ("make conformance")
+  conformance.py table BUILD64 BUILD32            the table of docs/CONFORMANCE.md, from the expected results
+  conformance.py selftest
+
+A test is a DLL or program ("ntdll", "cmd": Wine's tests and Titania's own for it), or "all".
+Every unit runs alone in gen/wtest/run.py's sandbox. Files, in tests/conformance/:
+  expected-<arch>.tsv   unit, status, checks, the lines with failures ("rtl.c:12,15"; more than LINES_MAX: "+N")
+  flaky.txt             lines (or "*": the status) that differ from run to run and are not compared
+  status.txt            tests that are not built: deferred or nobuild, and why
+Exit 1: something got worse. "missing": Titania has no such DLL; that and "deferred" never fail.
+"""
+import argparse, os, re, subprocess, sys, types
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+CONF = os.path.join(ROOT, 'tests/conformance')
+sys.dont_write_bytecode = True
+for d in (HERE, os.path.join(ROOT, 'gen/wtest'), os.path.join(ROOT, 'tests')):
+    sys.path.insert(0, d)
+import affected, mk     # noqa: E402 (tests/affected.py, mk.py)
+import run as wtest     # noqa: E402 (gen/wtest/run.py)
+
+RANK = {'ok': 0, 'fail': 1, 'timeout': 2, 'crash': 2, 'missing': 2}
+LINES_MAX = 300
+FAILED = re.compile(r'([\w.+-]+\.[ch]:\d+):\S* (?:Test failed|unhandled exception)')
+
+
+# ---- the files in tests/conformance ----
+def read_table(name):
+    """the rows of a file in tests/conformance, without comments; [] when there is none"""
+    try:
+        with open(os.path.join(CONF, name)) as f:
+            return [l.rstrip('\n').split('\t') for l in f if l.strip() and not l.startswith('#')]
+    except FileNotFoundError:
+        return []
+
+
+def load_results(path):
+    """unit -> {status, checks, lines: set, more: number of failing lines beyond the listed ones}"""
+    out = {}
+    if os.path.isfile(path):
+        with open(path) as f:
+            for l in f:
+                if l.startswith('#') or not l.strip():
+                    continue
+                unit, status, checks, lines = (l.rstrip('\n').split('\t') + [''] * 3)[:4]
+                got, more = set(), 0
+                for word in lines.split():
+                    if word[0] == '+':
+                        more = int(word)
+                        continue
+                    f_, _, nums = word.rpartition(':')
+                    got.update('%s:%s' % (f_, n) for n in nums.split(','))
+                out[unit] = {'status': status, 'checks': int(checks or 0), 'lines': got, 'more': more}
+    return out
+
+
+def line_key(l):
+    f, _, n = l.rpartition(':')
+    return f, int(n)
+
+
+def save_results(path, rows, head):
+    with open(path + '.tmp', 'w') as f:
+        f.write(head)
+        for unit in sorted(rows):
+            r = rows[unit]
+            lines = sorted(r['lines'], key=line_key)
+            more = r['more'] + len(lines) - len(lines[:LINES_MAX])
+            by_file = {}
+            for l in lines[:LINES_MAX]:
+                name, n = line_key(l)
+                by_file.setdefault(name, []).append(str(n))
+            words = ['%s:%s' % (k, ','.join(v)) for k, v in by_file.items()] + (['+%d' % more] if more else [])
+            f.write('\t'.join([unit, r['status'], str(r['checks']), ' '.join(words)]).rstrip('\t') + '\n')
+    os.replace(path + '.tmp', path)
+
+
+def load_flaky():
+    out = {}
+    for row in read_table('flaky.txt'):
+        out.setdefault(row[0], set()).update(row[1].split() if len(row) > 1 else ['*'])
+    return out
+
+
+# ---- comparing ----
+def worse(old, new, flaky):
+    """why `new` is worse than `old`, or None"""
+    if not old:
+        return None if new['status'] in ('ok', 'missing') else 'no expected result yet (%s)' % new['status']
+    if '*' in flaky:
+        return None
+    if RANK[new['status']] > RANK[old['status']]:
+        return '%s -> %s' % (old['status'], new['status'])
+    if RANK[new['status']] > 1 or RANK[old['status']] > 1:
+        return None
+    more = sorted(new['lines'] - old['lines'] - flaky, key=line_key)
+    if more and (not old['more'] or len(new['lines']) > len(old['lines']) + old['more']):
+        return 'fails at ' + ' '.join(more[:12]) + (' ... (%d lines)' % len(more) if len(more) > 12 else '')
+    if new['checks'] < old['checks'] / 2:
+        return 'only %d checks, were %d' % (new['checks'], old['checks'])
+    return None
+
+
+def better(old, new, flaky):
+    if not old or '*' in flaky:
+        return None
+    if RANK[new['status']] < RANK[old['status']]:
+        return '%s -> %s' % (old['status'], new['status'])
+    if RANK[new['status']] > 1:
+        return None
+    gone = old['lines'] - new['lines'] - flaky
+    return '%d lines no longer fail' % len(gone) if gone and not old['more'] else None
+
+
+def merge(old, new, flaky):
+    """the row to record: flaky lines out, and the number of checks only when it really changed"""
+    r = dict(new, lines=new['lines'] - flaky)
+    if old and abs(old['checks'] - r['checks']) <= old['checks'] // 10:
+        r['checks'] = old['checks']
+    return r
+
+
+# ---- running ----
+def sandbox_args(a, out):
+    return types.SimpleNamespace(titania=os.path.realpath(os.path.join(ROOT, a.build, 'titania')), arch=a.arch,
+                                 out=out, timeout=a.timeout, headless=False, hosts=None, scope=wtest.scope_prefix())
+
+
+def system_files(sb):
+    """the files of a fresh prefix's system directory, lower case: what Titania has"""
+    cmd = wtest.sandbox(sb.titania, '/bin/true', '', False)
+    script = ('"$1" --check-prefix >/dev/null 2>&1; "$1" cmd /c exit >/dev/null 2>&1; '
+              'find "$TITANIA_PREFIX" -ipath "*/windows/*" -type f')
+    p = subprocess.run(sb.scope + cmd[:cmd.index('--') + 1] + ['sh', '-c', 'mkdir -p $HOME $XDG_RUNTIME_DIR; ' + script,
+                                                              'sh', sb.titania],
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    d = 'syswow64' if sb.arch == 'i386' else 'system32'
+    files = {os.path.basename(l).lower() for l in p.stdout.splitlines() if '/%s/' % d in l.lower()}
+    return files | {os.path.basename(l).lower() for l in p.stdout.splitlines()}
+
+
+def run_one(sb, test, unit, exe):
+    """-> the unit's result row"""
+    r = wtest.run_unit(sb, test, unit, exe)
+    log = os.path.join(sb.out, sb.arch, test, unit + '.txt')
+    with open(log, errors='replace') as f:
+        text = f.read()
+    if len(text) > 1 << 20:     # logs stay small: the start and the end say enough
+        with open(log, 'w') as f:
+            f.write(text[:1 << 19] + '\n... (cut) ...\n' + text[-(1 << 19):])
+    return {'status': r[2], 'checks': r[3], 'lines': set(FAILED.findall(text)), 'more': 0, 'note': r[8]}
+
+
+def cmd_run(a):
+    out = os.path.join(ROOT, a.build, 'conformance/run')
+    os.makedirs(out, exist_ok=True)
+    bins = os.path.join(ROOT, a.build, 'conformance/t')
+    sb = sandbox_args(a, out)
+    if not os.path.isfile(sb.titania):
+        sys.exit('no Titania at ' + sb.titania)
+    skip, flaky, all_tests = mk.not_built(), load_flaky(), mk.tests()
+    expected = load_results(os.path.join(CONF, 'expected-%s.tsv' % a.arch))
+    have = system_files(sb)
+    jobs, rows = [], {}
+    for test, unit in mk.wanted([t + (':' + a.unit if a.unit else '') for t in a.tests]):
+        src = all_tests[test]
+        units = [unit] if unit else mk.units_of(test, src)
+        dll = mk.test_vars(test, src)['TESTDLL'][0].lower()
+        if test in skip:
+            rows.update({'%s:%s' % (test, u): {'status': skip[test][0]} for u in units})
+            print('%-9s %s: %s' % (skip[test][0], test, skip[test][1]))
+        elif (dll if '.' in dll else dll + '.dll') not in have:
+            rows.update({'%s:%s' % (test, u): dict(status='missing', checks=0, lines=set(), more=0) for u in units})
+        else:
+            exe = os.path.join(bins, test, mk.exe_of(test, src))
+            if not os.path.isfile(exe):
+                sys.exit('%s is not built: make conformance-bins DLL=%s' % (exe, test.split('/')[-1]))
+            jobs += [(test, u, exe) for u in units]
+    last = os.path.join(out, 'results-%s.tsv' % a.arch)
+    results = load_results(last)
+    results.update({u: r for u, r in rows.items() if r['status'] == 'missing'})
+    reg, fix, unsteady = [], [], {}
+    n = dict.fromkeys(RANK, 0)
+    n['missing'] = sum(r['status'] == 'missing' for r in rows.values())
+
+    def job(j):
+        key = '%s:%s' % j[:2]
+        return key, [run_one(sb, *j) for _ in range(a.repeat)]
+    pool = ThreadPoolExecutor(a.jobs)
+    try:
+        for key, got in pool.map(job, jobs):
+            r, old, fl = got[0], expected.get(key), flaky.get(key, set())
+            if len({g['status'] for g in got}) > 1:
+                unsteady[key] = {'*'}
+                r = max(got, key=lambda g: RANK[g['status']])
+            elif len(got) > 1:
+                varying = set.union(*(g['lines'] for g in got)) - set.intersection(*(g['lines'] for g in got))
+                if varying:
+                    unsteady[key] = varying
+            fl = fl | unsteady.get(key, set())
+            why = worse(old, r, fl)
+            if why and a.repeat == 1 and old:      # once more, alone in its slot: a load spike is no regression
+                r2 = run_one(sb, *next(j for j in jobs if '%s:%s' % j[:2] == key))
+                if not worse(old, r2, fl):
+                    print('UNSTEADY  %s: %s the first time, not the second' % (key, why), flush=True)
+                    r, why = r2, None
+            results[key] = merge(old, r, fl)
+            n[r['status']] += 1
+            if why:
+                reg.append(key)
+                print('WORSE     %s: %s  %s' % (key, why, r['note']), flush=True)
+            elif better(old, r, fl):
+                fix.append(key)
+                print('better    %s: %s' % (key, better(old, r, fl)), flush=True)
+            save_results(last, results, '')
+    except KeyboardInterrupt:
+        pool.shutdown(wait=False, cancel_futures=True)
+        for p in list(wtest.RUNNING):
+            wtest.kill(p)
+        sys.exit(130)
+    save_results(last, results, '')
+    print('%s: %d ok, %d with failures, %d crash, %d time out, %d missing; %d worse, %d better   (logs: %s)' % (
+        a.arch, n['ok'], n['fail'], n['crash'], n['timeout'], n['missing'], len(reg), len(fix),
+        os.path.relpath(os.path.join(out, a.arch), ROOT)))
+    if unsteady:
+        add_flaky(unsteady)
+        print('%d units differ from run to run: added to tests/conformance/flaky.txt' % len(unsteady))
+    if fix or reg:
+        print('to record these results: make conformance-update%s' % (' ARCH=i386' if a.arch == 'i386' else ''))
+    sys.exit(1 if reg else 0)
+
+
+FLAKY_HEAD = """# What differs from run to run (timing, load) and is not compared: unit <tab> lines, or * for the status.
+# make conformance DLL=... REPEAT=4 adds to it.
+"""
+
+
+def add_flaky(new):
+    rows = load_flaky()
+    for k, v in new.items():
+        rows.setdefault(k, set()).update(v)
+    with open(os.path.join(CONF, 'flaky.txt'), 'w') as f:
+        f.write(FLAKY_HEAD)
+        for k in sorted(rows):
+            f.write('%s\t%s\n' % (k, '*' if '*' in rows[k] else ' '.join(sorted(rows[k], key=line_key))))
+
+
+EXPECTED_HEAD = """# Expected results of the conformance tests (%s); written by "make conformance-update", see docs/CONFORMANCE.md.
+# unit, status, checks (about), lines with failed checks
+"""
+
+
+def cmd_update(a):
+    last = load_results(os.path.join(ROOT, a.build, 'conformance/run/results-%s.tsv' % a.arch))
+    path = os.path.join(CONF, 'expected-%s.tsv' % a.arch)
+    rows, all_tests, skip, flaky = load_results(path), mk.tests(), mk.not_built(), load_flaky()
+    valid = {'%s:%s' % (t, u) for t, d in all_tests.items() if t not in skip for u in mk.units_of(t, d)}
+    pick = {t for t, _ in mk.wanted(a.tests)} if a.tests else set(all_tests)
+    changed = 0
+    for key, r in last.items():
+        if key in valid and key.rpartition(':')[0] in pick:
+            r = merge(rows.get(key), r, flaky.get(key, set()))
+            changed += r != rows.get(key)
+            rows[key] = r
+    rows = {k: r for k, r in rows.items() if k in valid}
+    save_results(path, rows, EXPECTED_HEAD % a.arch)
+    print('%s: %d units changed' % (os.path.relpath(path, ROOT), changed))
+
+
+# ---- which tests a change can affect ----
+def cmd_select(a):
+    base = affected.git('merge-base', a.base, 'HEAD').strip()
+    files = set(affected.git('diff', '--name-only', base).split())
+    files |= set(affected.git('ls-files', '--others', '--exclude-standard').split())
+    units, unknown = select(sorted(files))
+    for f in unknown:
+        print('cannot tell what %s affects: name the DLLs yourself' % f, file=sys.stderr)
+    print(' '.join(units))
+
+
+def select(files):
+    """-> (units the files can affect, files it cannot tell about)"""
+    all_tests, skip = mk.tests(), mk.not_built()
+    units, unknown, todo = set(), [], list(files)
+    while todo:
+        f = todo.pop()
+        m = re.match(r'tests/conformance/titania/([^/]+)/(.+)\.c$', f)
+        if m:
+            units.add('%s:%s' % m.groups())
+        if not f.startswith(('src/', 'include/')):
+            continue
+        if not f.endswith('.cpp'):
+            inc = affected.includers(f)
+            if len(inc) > affected.WIDE:
+                unknown.append(f)
+            else:
+                todo += inc
+            continue
+        text = affected.read(f) or ''
+        names = affected.src_names(text)
+        dlls = {d.lower().removesuffix('.dll') for d in re.findall(r'TT_EXPORTS\(\s*"([^"]+)"', text)}
+        stem = os.path.basename(f)[:-4]
+        # foo_bar.cpp belongs to foo; the longest test name it starts with
+        by_name = max((t for t in all_tests if stem == t or stem.startswith(t + '_')), key=len, default=None)
+        found = False
+        for t in sorted((dlls | {by_name}) & set(all_tests) - set(skip)):
+            for u in mk.units_of(t, all_tests[t]):
+                v = mk.test_vars(t, all_tests[t])
+                used = affected.calls(mk.read(mk.source_file(all_tests[t], v, u + '.c')))
+                used |= {n + s for n in used for s in 'AW'}
+                if names & used:
+                    units.add('%s:%s' % (t, u))
+                    found = True
+        if not found and by_name and by_name not in skip:
+            units.add(by_name)
+        elif not found:
+            unknown.append(f)
+    return sorted(units), sorted(unknown)
+
+
+# ---- docs/CONFORMANCE.md ----
+def cmd_table(a):
+    exp = {arch: load_results(os.path.join(CONF, 'expected-%s.tsv' % arch)) for arch in mk.TRIPLE}
+    skip = mk.not_built()
+    cell = lambda rs: ' / '.join(str(sum(r['status'] in s for r in rs))
+                                 for s in (('ok',), ('fail',), ('crash', 'timeout'), ('missing',)))
+    lines, total = [], {arch: [] for arch in mk.TRIPLE}
+    for t, src in sorted(mk.tests().items()):
+        units = mk.units_of(t, src)
+        if t in skip:
+            lines.append('| %s | %d | %s | |' % (t, len(units), skip[t][0]))
+            continue
+        cells = []
+        for arch in mk.TRIPLE:
+            rs = [exp[arch]['%s:%s' % (t, u)] for u in units if '%s:%s' % (t, u) in exp[arch]]
+            total[arch] += rs
+            cells.append(cell(rs) if rs else '-')
+        lines.append('| %s | %d | %s |' % (t, len(units), ' | '.join(cells)))
+    lines.append('| **all** | %d | %s |' % (max(len(v) for v in total.values()),
+                                            ' | '.join(cell(total[arch]) for arch in mk.TRIPLE)))
+    table = ('| test | units | x64: ok / failures / crash or time-out / missing | i386 |\n|---|---|---|---|\n'
+             + '\n'.join(lines) + '\n')
+    path = os.path.join(ROOT, 'docs/CONFORMANCE.md')
+    with open(path) as f:
+        text = f.read()
+    start, end = '<!-- table: make conformance-doc -->\n', '<!-- end of table -->'
+    head, rest = text.split(start)
+    with open(path, 'w') as f:
+        f.write(head + start + table + end + rest.split(end)[1])
+
+
+def cmd_selftest(_):
+    row = lambda s, n=100, lines=(): {'status': s, 'checks': n, 'lines': set(lines), 'more': 0}
+    no = set()
+    assert not worse(row('ok'), row('ok'), no)
+    assert worse(row('ok'), row('fail', 100, ['a.c:5']), no) and worse(row('fail'), row('crash'), no)
+    assert worse(row('fail', 100, ['a.c:5']), row('fail', 100, ['a.c:5', 'a.c:7']), no) == 'fails at a.c:7'
+    assert not worse(row('fail', 100, ['a.c:5']), row('fail', 100, ['a.c:5', 'a.c:7']), {'a.c:7'})
+    assert not worse(row('ok'), row('crash'), {'*'}) and worse(row('ok', 100), row('ok', 40), no)
+    assert worse(None, row('fail'), no) and not worse(None, row('ok'), no)
+    assert better(row('fail', 100, ['a.c:5']), row('ok'), no) and not better(row('ok'), row('ok'), no)
+    assert not worse(row('crash'), row('fail', 9, ['a.c:1']), no)
+    many = dict(row('fail', 9, ['a.c:%d' % i for i in range(LINES_MAX)]), more=4)
+    assert not worse(many, row('fail', 9, ['a.c:%d' % i for i in range(1, LINES_MAX + 4)]), no)
+    assert merge(row('ok', 100), row('ok', 105), no)['checks'] == 100
+    assert merge(None, row('fail', 1, ['a.c:5']), {'a.c:5'})['lines'] == set()
+    assert FAILED.findall('x.c:12:0.5 Test failed: no\nnoise y.c:3: Test failed: ctx: z\n') == ['x.c:12', 'y.c:3']
+    tmp = os.path.join(CONF, '.selftest.tsv')
+    rows = {'a:b': many, 'a:c': row('crash', 0)}
+    save_results(tmp, rows, '# head\n')
+    try:
+        assert load_results(tmp) == rows
+    finally:
+        os.remove(tmp)
+    specs = list(mk.spec_exports('tests/conformance/wine/dlls/kernel32/kernel32.spec', 'i386'))
+    assert ('CreateFileW' in {s[3] for s in specs}) and mk.def_name('stdcall', [], 'Beep', ['long', 'long'], 'i386') == 'Beep@8'
+    print('selftest ok')
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    for name, fn in (('run', cmd_run), ('update', cmd_update)):
+        p = sub.add_parser(name)
+        p.add_argument('arch', choices=list(mk.TRIPLE))
+        p.add_argument('build', help='the build directory: build or build32')
+        p.add_argument('tests', nargs='*' if name == 'update' else '+')
+        p.set_defaults(fn=fn)
+        if name == 'run':
+            p.add_argument('-j', '--jobs', type=int, default=4)
+            p.add_argument('--timeout', type=int, default=120)
+            p.add_argument('--unit')
+            p.add_argument('--repeat', type=int, default=1, help='run each unit N times and record what differs')
+    p = sub.add_parser('select')
+    p.add_argument('--base', default='origin/main')
+    p.set_defaults(fn=cmd_select)
+    sub.add_parser('table').set_defaults(fn=cmd_table)
+    sub.add_parser('selftest').set_defaults(fn=cmd_selftest)
+    a = ap.parse_args()
+    a.fn(a)
+
+
+if __name__ == '__main__':
+    main()

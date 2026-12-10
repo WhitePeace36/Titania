@@ -940,6 +940,34 @@ check-affected: check-tlb
 check32-affected:
 	$(MAKE) ARCH=i386 TEST_JOBS=$(TEST_JOBS) check-affected
 
+# ---- conformance tests: Wine's and Titania's own (tests/conformance/, docs/CONFORMANCE.md) ----
+# make conformance-bins [DLL="ntdll user32"]; make conformance DLL=ntdll [UNIT=rtl] [REPEAT=4] [ARCH=i386] [-jN];
+# DLL=all is everything, DLL=changed what the changed source files can affect
+CONFORMANCE := python3 -I gen/conformance/conformance.py
+CONFORMANCE_JOBS ?= $(or $(patsubst -j%,%,$(filter -j%,$(MAKEFLAGS))),4)
+CONFORMANCE_MAKE = $(MAKE) --no-print-directory -k -f $(BUILD)/conformance/rules.mk WIDL=$(WIDL)
+conformance-bins:
+	@mkdir -p $(BUILD)/conformance
+	@python3 -I gen/conformance/mk.py $(ARCH) $(BUILD)/conformance $(DLL)
+	@+$(CONFORMANCE_MAKE) all > $(BUILD)/conformance/make.log 2>&1 || (echo "log: $(BUILD)/conformance/make.log"; $(CONFORMANCE_MAKE) -s check)
+conformance:
+ifeq ($(DLL),)
+	@echo 'make conformance DLL="ntdll user32" [UNIT=rtl] [ARCH=i386]; DLL=changed: what your change can affect; DLL=all: the whole suite (an hour)'
+	@exit 2
+else
+	@+$(MAKE) --no-print-directory runtime > /dev/null
+	@+sel="$(if $(filter changed,$(DLL)),$$($(CONFORMANCE) select --base '$(BASE)'),$(DLL))" || exit 1; \
+	if [ -z "$$sel" ]; then echo "conformance: no test to run"; exit 0; fi; \
+	bins=$$(for s in $$sel; do echo "$${s%%:*}"; done | sort -u); \
+	$(MAKE) --no-print-directory conformance-bins DLL="$$(echo $$bins)" && \
+	$(CONFORMANCE) run $(ARCH) $(BUILD) -j $(CONFORMANCE_JOBS) $(if $(UNIT),--unit $(UNIT)) $(if $(REPEAT),--repeat $(REPEAT)) $$sel
+endif
+conformance-update:
+	@$(CONFORMANCE) update $(ARCH) $(BUILD) $(DLL)
+conformance-doc:
+	@$(CONFORMANCE) table
+.PHONY: conformance-bins conformance conformance-update conformance-doc
+
 # ---- install (packaging/install.sh: manifest-based, `make uninstall` removes exactly what it lists) ----
 PREFIX  ?= /usr/local
 BINDIR  ?= $(PREFIX)/bin

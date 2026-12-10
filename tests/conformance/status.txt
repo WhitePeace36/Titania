@@ -1,0 +1,4 @@
+# Conformance tests that are not built and run: test <tab> status <tab> reason.
+# deferred: later, by decision; nobuild: does not build yet. Neither counts as missing or failing.
+mshtml	deferred	user decision 2026-12-10: the HTML engine comes later
+ieframe	deferred	user decision 2026-12-10: the HTML engine comes later

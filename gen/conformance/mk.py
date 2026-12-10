@@ -54,6 +54,32 @@ def tests():
     return found
 
 
+def not_built():
+    """tests/conformance/status.txt: test -> (status, reason)"""
+    try:
+        with open(os.path.join(ROOT, BASE, 'status.txt')) as f:
+            return {r[0]: r[1:] for r in (l.rstrip('\n').split('\t') for l in f) if len(r) == 3 and r[0][0] != '#'}
+    except FileNotFoundError:
+        return {}
+
+
+def wanted(names):
+    """the tests of a DLL= list: "ntdll" is Wine's and Titania's own for it, "all" everything; [(test, unit or None)]"""
+    all_tests, out = tests(), []
+    for word in names:
+        name, _, unit = word.partition(':')
+        hits = list(all_tests) if name == 'all' else [n for n in (name, 'titania/' + name) if n in all_tests]
+        if not hits:
+            sys.exit('no conformance test called %s: not a name in %s/dlls, %s/programs or %s/titania'
+                     % (name, WINE, WINE, BASE))
+        if unit:
+            hits = [n for n in hits if unit in units_of(n, all_tests[n])]
+            if not hits:
+                sys.exit('%s has no unit %s' % (name, unit))
+        out += [(n, unit or None) for n in hits]
+    return list(dict.fromkeys(out))
+
+
 def test_vars(name, src):
     if exists(src + '/Makefile.in'):
         v = make_vars(src + '/Makefile.in')
@@ -153,7 +179,7 @@ def cmd_def(spec, arch, module, for_dll):
 class Rules:
     def __init__(self, arch, out):
         self.arch, self.out, self.lines, self.libs, self.goals = arch, out, [], {}, {}
-        cc = os.environ.get('MINGW', TRIPLE[arch] + '-gcc')
+        cc = TRIPLE[arch] + '-gcc'
         gccinc = subprocess.run([cc, '-print-file-name=include'], capture_output=True, text=True, check=True).stdout.strip()
         inc = '-I%s/include -I%s/include -I%s/include -I%s/include/msvcrt' % (BASE, out, WINE, WINE)
         machine = {'x86_64': '-mcx16 -mcmodel=small',
@@ -171,7 +197,7 @@ class Rules:
             'LDFLAGS = -nostdlib -s -Wl,--nxcompat -Wl,--dynamicbase -Wl,--disable-auto-image-base '
             '-Wl,--enable-stdcall-fixup -Wl,--exclude-all-symbols -Wl,--undefined,%s__wine_call_gcc_ctors'
             % ('_' if arch == 'i386' else ''),
-            '.DELETE_ON_ERROR:', '.SUFFIXES:', '.PHONY: all headers', 'all:', '']
+            '.DELETE_ON_ERROR:', '.SUFFIXES:', '.PHONY: all headers check', 'all:', '']
         # Wine's headers that are made from IDL, all of them: which one a test includes is only known after compiling
         idls = [x[:-4] for x in make_vars(WINE + '/include/Makefile.in')['SOURCES']
                 if x.endswith('.idl') and exists(WINE + '/include/' + x)]
@@ -356,6 +382,10 @@ class Rules:
 
     def write(self):
         self.add('all: ' + ' '.join(self.goals.values()))
+        # after "make -k": the tests that are not there
+        for i, (name, exe) in enumerate(self.goals.items()):
+            self.add('check-%d:' % i, '\t@[ -f %s ] || (echo "does not build: %s"; exit 1)' % (exe, name))
+        self.add('check: ' + ' '.join('check-%d' % i for i in range(len(self.goals))))
         path = os.path.join(ROOT, self.out, 'rules.mk')
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, 'w') as f:
@@ -401,10 +431,10 @@ def main():
         sys.exit(__doc__)
     all_tests = tests()
     r = Rules(sys.argv[1], sys.argv[2])
-    for name in sys.argv[3:] or all_tests:
-        if name not in all_tests:
-            sys.exit('no test called ' + name)
-        r.test(name, all_tests[name])
+    skip = not_built()
+    for name in dict.fromkeys(n for n, _ in wanted(sys.argv[3:] or ['all'])):
+        if name not in skip:
+            r.test(name, all_tests[name])
     r.write()
 
 
