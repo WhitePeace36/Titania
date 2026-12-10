@@ -10078,6 +10078,7 @@ class UriRuntimeClassImpl final : public IUriRuntimeClass_ {
     LONG refs_ = 1;
     std::u16string raw_, abs_, disp_, scheme_, user_, pass_, host_, domain_, path_, ext_, query_, frag_;
     int32_t port_ = -1;
+    bool is_ipv6_ = false;
 
     struct CanonTearOff final : IUriRuntimeClassWithAbsoluteCanonical_ {
         UriRuntimeClassImpl *outer = nullptr;
@@ -10118,6 +10119,7 @@ class UriRuntimeClassImpl final : public IUriRuntimeClass_ {
         if (in.empty()) return false;
         raw_ = in;
         port_ = -1;
+        is_ipv6_ = false;
 
         size_t colon = in.find(u':');
         if (colon == std::u16string::npos || colon == 0) return false;
@@ -10125,6 +10127,7 @@ class UriRuntimeClassImpl final : public IUriRuntimeClass_ {
 
         /* Implicit file scheme for single drive letter (e.g. "a:", "a:/", "a:b/c") */
         if (colon == 1 && is_alpha(in[0])) {
+            for (auto &c : in) if (c == u'\\') c = u'/';
             scheme_ = u"file";
             path_ = u"/" + in;
             abs_ = u"file:///" + in;
@@ -10196,6 +10199,7 @@ class UriRuntimeClassImpl final : public IUriRuntimeClass_ {
                 std::u16string v6 = hostport.substr(1, rb - 1);
                 if (v6.find(u':') == std::u16string::npos || v6.find(u'%') != std::u16string::npos) return false;
                 host_ = v6;
+                is_ipv6_ = true;
                 if (rb + 1 < hostport.size()) {
                     if (hostport[rb + 1] != u':') return false;
                     std::u16string ps = hostport.substr(rb + 2);
@@ -10248,7 +10252,7 @@ class UriRuntimeClassImpl final : public IUriRuntimeClass_ {
         }
         int32_t def_port_val = (scheme_ == u"http") ? 80 : (scheme_ == u"https") ? 443 : (scheme_ == u"ftp") ? 21 : (scheme_ == u"telnet") ? 23 : -1;
         if (!has_explicit_port) port_ = def_port_val;
-        domain_ = (host_.find(u'.') != std::u16string::npos && host_.find(u':') == std::u16string::npos) ? host_ : (host_.find(u'.') != std::u16string::npos ? host_ : std::u16string());
+        domain_ = (!is_ipv6_ && host_.find(u'.') != std::u16string::npos && host_.find(u':') == std::u16string::npos) ? host_ : std::u16string();
         size_t last_slash = path_.rfind(u'/');
         size_t dot = path_.rfind(u'.');
         if (dot != std::u16string::npos && (last_slash == std::u16string::npos || dot > last_slash))
@@ -10263,7 +10267,7 @@ class UriRuntimeClassImpl final : public IUriRuntimeClass_ {
                     if (has_user_colon) { out += u":"; out += pass_; }
                     out += u"@";
                 }
-                if (host_.find(u':') != std::u16string::npos && !host_.empty() && host_.back() != u':') {
+                if (is_ipv6_) {
                     out += u"[" + host_ + u"]";
                 } else {
                     out += host_;
@@ -10356,7 +10360,7 @@ public:
         std::u16string r;
         if (rel) read_hstring_u16(rel, r);
         if (r.find(u"://") != std::u16string::npos) return create(r, out);
-        std::u16string base = scheme_ + u"://" + host_;
+        std::u16string base = scheme_ + u"://" + (is_ipv6_ ? (u"[" + host_ + u"]") : host_);
         if (!r.empty() && r[0] == u'/') return create(base + r, out);
         size_t ls = path_.rfind(u'/');
         std::u16string dir = (ls == std::u16string::npos) ? u"/" : path_.substr(0, ls + 1);

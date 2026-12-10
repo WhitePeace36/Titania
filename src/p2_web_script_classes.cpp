@@ -7767,54 +7767,18 @@ static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr
                 if (!ce.empty() && script_is_ident_start(ce[0])) {
                     size_t sp = 0;
                     while (sp < ce.size() && script_is_ident_char(ce[sp])) sp++;
-                    std::u16string nm = ce.substr(0, sp);
-                    std::u16string tail = script_trim(ce.substr(sp));
-                    if (tail.empty()) {
+                    if (script_trim(ce.substr(sp)).empty()) {
                         bool host_found = false;
                         std::vector<VARIANT> no_args;
-                        HRESULT hr = script_invoke_host_global(st, nm, no_args, nullptr, &host_found);
+                        HRESULT hr = script_invoke_host_global(st, ce.substr(0, sp), no_args, nullptr, &host_found);
                         if (host_found) {
                             if (FAILED(hr)) return hr;
                             handled_call = true;
                         }
-                    } else if (tail.size() >= 2 && tail.front() == '(' && tail.back() == ')') {
-                        int pd = 0; char16_t q = 0; bool closes_at_end = true;
-                        for (size_t k = 0; k + 1 < tail.size(); k++) {
-                            if (q) { if (tail[k] == q) q = 0; continue; }
-                            if (tail[k] == '"') { q = '"'; continue; }
-                            if (tail[k] == '(') pd++;
-                            else if (tail[k] == ')' && --pd == 0) { closes_at_end = false; break; }
-                        }
-                        if (closes_at_end) {
-                            std::vector<VARIANT> args;
-                            std::u16string inner = script_trim(tail.substr(1, tail.size() - 2));
-                            if (!inner.empty()) {
-                                std::vector<std::u16string> ra;
-                                script_split_top(inner, ',', ra);
-                                for (const auto &a : ra) {
-                                    VARIANT av;
-                                    tt_VariantInit(&av);
-                                    auto ta = script_trim(a);
-                                    if (ta.empty()) { av.vt = VT_ERROR; av.scode = (HRESULT)0x80020004; }
-                                    else script_eval_expr(scope, st, ta, &av, depth + 1);
-                                    args.push_back(av);
-                                }
-                            }
-                            bool host_found = false;
-                            HRESULT hr = script_invoke_host_global(st, nm, args, nullptr, &host_found);
-                            for (auto &a : args) tt_VariantClear(&a);
-                            if (host_found) {
-                                if (FAILED(hr)) return hr;
-                                handled_call = true;
-                            }
-                        }
                     }
                 }
                 if (!handled_call) {
-                    VARIANT tmp;
-                    tt_VariantInit(&tmp);
-                    HRESULT hr = script_eval_expr(scope, st, ce, &tmp, depth + 1);
-                    tt_VariantClear(&tmp);
+                    HRESULT hr = script_eval_expr(scope, st, ce, nullptr, depth + 1);
                     if (FAILED(hr)) return hr;
                 }
                 continue;
@@ -9829,7 +9793,7 @@ class ScriptControlObj final : public IScriptControl_ {
             HRESULT WINAPI GetWindow(HWND *phwnd) override
             {
                 if (!phwnd || !tt_mem_writable(phwnd, sizeof(HWND))) return E_POINTER;
-                *phwnd = p_->hwnd_;
+                *phwnd = __atomic_load_n(&p_->hwnd_, __ATOMIC_ACQUIRE);
                 return S_OK;
             }
             HRESULT WINAPI EnableModeless(BOOL) override { return S_OK; }
@@ -9840,6 +9804,7 @@ class ScriptControlObj final : public IScriptControl_ {
         SiteWindowTearOff win_to_{ this };
     public:
         explicit ScriptControlSiteObj(HWND hwnd) : hwnd_(hwnd) {}
+        void set_hwnd(HWND hwnd) { __atomic_store_n(&hwnd_, hwnd, __ATOMIC_RELEASE); }
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
             HRESULT hr = S_OK;
@@ -9887,6 +9852,7 @@ class ScriptControlObj final : public IScriptControl_ {
     std::u16string language_;
     IActiveScript_ *engine_ = nullptr;
     IActiveScriptParse_ *parse_ = nullptr;
+    ScriptControlSiteObj *site_ = nullptr;
     LONG state_ = 0; /* Initialized */
     LONG site_hwnd_ = 0;
     LONG timeout_ = 10000;
@@ -9912,13 +9878,16 @@ class ScriptControlObj final : public IScriptControl_ {
     {
         IActiveScript_ *eng = nullptr;
         IActiveScriptParse_ *prs = nullptr;
+        ScriptControlSiteObj *old_site = nullptr;
         pthread_mutex_lock(&mu_);
         eng = engine_; engine_ = nullptr;
         prs = parse_; parse_ = nullptr;
+        old_site = site_; site_ = nullptr;
         language_.clear();
         pthread_mutex_unlock(&mu_);
         if (prs) prs->Release();
         if (eng) { eng->Close(); eng->Release(); }
+        if (old_site) old_site->Release();
     }
 
     ~ScriptControlObj()
@@ -10032,24 +10001,27 @@ public:
         auto *site = new (std::nothrow) ScriptControlSiteObj(site_hwnd);
         if (!site) { eng->Close(); eng->Release(); return E_OUTOFMEMORY; }
         hr = eng->SetScriptSite(site);
-        site->Release();
-        if (FAILED(hr)) { eng->Close(); eng->Release(); return hr; }
+        if (FAILED(hr)) { site->Release(); eng->Close(); eng->Release(); return hr; }
 
         IActiveScriptParse_ *prs = nullptr;
         hr = eng->QueryInterface(IID_IActiveScriptParse_, reinterpret_cast<void **>(&prs));
-        if (FAILED(hr) || !prs) { eng->Close(); eng->Release(); return hr < 0 ? hr : E_NOINTERFACE; }
+        if (FAILED(hr) || !prs) { site->Release(); eng->Close(); eng->Release(); return hr < 0 ? hr : E_NOINTERFACE; }
         hr = prs->InitNew();
-        if (FAILED(hr)) { prs->Release(); eng->Close(); eng->Release(); return hr; }
+        if (FAILED(hr)) { prs->Release(); site->Release(); eng->Close(); eng->Release(); return hr; }
 
         IActiveScript_ *old_eng = nullptr;
         IActiveScriptParse_ *old_prs = nullptr;
+        ScriptControlSiteObj *old_site = nullptr;
         pthread_mutex_lock(&mu_);
+        site->set_hwnd(reinterpret_cast<HWND>(static_cast<intptr_t>(site_hwnd_)));
         old_eng = engine_; engine_ = eng;
         old_prs = parse_; parse_ = prs;
+        old_site = site_; site_ = site;
         language_ = std::move(canon);
         pthread_mutex_unlock(&mu_);
         if (old_prs) old_prs->Release();
         if (old_eng) { old_eng->Close(); old_eng->Release(); }
+        if (old_site) old_site->Release();
         return S_OK;
     }
     HRESULT WINAPI get_State(LONG *v) override
@@ -10064,7 +10036,14 @@ public:
         pthread_mutex_lock(&mu_); state_ = v; pthread_mutex_unlock(&mu_);
         return S_OK;
     }
-    HRESULT WINAPI put_SitehWnd(LONG v) override { pthread_mutex_lock(&mu_); site_hwnd_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI put_SitehWnd(LONG v) override
+    {
+        pthread_mutex_lock(&mu_);
+        site_hwnd_ = v;
+        if (site_) site_->set_hwnd(reinterpret_cast<HWND>(static_cast<intptr_t>(v)));
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
     HRESULT WINAPI get_SitehWnd(LONG *v) override
     {
         if (!v || !tt_mem_writable(v, sizeof(LONG))) return E_POINTER;
