@@ -1029,9 +1029,25 @@ HRESULT WINAPI WsReadBody(WS_MESSAGE *message, const WS_ELEMENT_DESCRIPTION *bod
         return WS_E_INVALID_OPERATION;
     WS_ELEMENT_DESCRIPTION localDesc = *bodyDescription;
     WS_FAULT_DESCRIPTION faultDesc{};
-    if (localDesc.type == WS_FAULT_TYPE && !localDesc.typeDescription) {
-        faultDesc.envelopeVersion = message->envelopeVersion;
-        localDesc.typeDescription = &faultDesc;
+    static const BYTE kFaultName[] = "Fault";
+    WS_XML_STRING faultNameWs{ 5, (BYTE *)kFaultName, nullptr, 0 };
+    static const BYTE kSoap11Ns[] = "http://schemas.xmlsoap.org/soap/envelope/";
+    static const BYTE kSoap12Ns[] = "http://www.w3.org/2003/05/soap-envelope";
+    WS_XML_STRING soapNsWs{};
+    if (localDesc.type == WS_FAULT_TYPE) {
+        WS_ENVELOPE_VERSION envVer = message->envelopeVersion;
+        if (!localDesc.typeDescription) {
+            faultDesc.envelopeVersion = envVer;
+            localDesc.typeDescription = &faultDesc;
+        } else if (probe_read_t((const WS_FAULT_DESCRIPTION *)localDesc.typeDescription)) {
+            envVer = ((const WS_FAULT_DESCRIPTION *)localDesc.typeDescription)->envelopeVersion;
+        }
+        if (!localDesc.elementLocalName) localDesc.elementLocalName = &faultNameWs;
+        if (!localDesc.elementNs) {
+            const BYTE *ns = (envVer == WS_ENVELOPE_VERSION_SOAP_1_1) ? kSoap11Ns : kSoap12Ns;
+            soapNsWs = { (ULONG)strlen((const char *)ns), (BYTE *)ns, nullptr, 0 };
+            localDesc.elementNs = &soapNsWs;
+        }
     }
     return WsReadElement(message->bodyReader, &localDesc, readOption,
                          heap ? heap : message->heap, value, valueSize, error);

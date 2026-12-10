@@ -24,7 +24,7 @@ static int g_fail = 0;
  * ========================================================================= */
 
 static const GUID IID_IDWriteFactory_t = { 0xb859ee5a, 0xd838, 0x4b5b, { 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48 } };
-static const HRESULT DWRITE_E_ALREADYREGISTERED_t = (HRESULT)0x88985004;
+static const HRESULT DWRITE_E_ALREADYREGISTERED_t = (HRESULT)0x88985006;
 
 typedef struct DW_GlyphOffset { float advanceOffset, ascenderOffset; } DW_GlyphOffset;
 typedef struct DW_GlyphRun {
@@ -853,7 +853,7 @@ static void test_webservices(void)
         inp.encodedData = (void *)faultxml; inp.encodedDataSize = (ULONG)strlen(faultxml);
         CHECK(pSetInput(reader, &enc, &inp, NULL, 0, NULL) == S_OK, "WsSetInput(fault) failed");
         CHECK(pReadEnvStart(msg, reader, NULL, NULL, NULL) == S_OK, "WsReadEnvelopeStart failed");
-        WS_ELEMENT_DESCRIPTION_t fdesc = { NULL, NULL, 26 /* WS_FAULT_TYPE */, NULL };
+        WS_ELEMENT_DESCRIPTION_t fdesc = { NULL, NULL, 29 /* WS_FAULT_TYPE */, NULL };
         WS_FAULT_t fault;
         memset(&fault, 0, sizeof(fault));
         HRESULT hr = pReadBody(msg, &fdesc, 1 /* WS_READ_REQUIRED_VALUE */, heap, &fault, sizeof(fault), NULL);
@@ -876,7 +876,7 @@ static void test_webservices(void)
         inp.encodedData = (void *)badfault; inp.encodedDataSize = (ULONG)strlen(badfault);
         pSetInput(reader, &enc, &inp, NULL, 0, NULL);
         pReadEnvStart(msg, reader, NULL, NULL, NULL);
-        WS_ELEMENT_DESCRIPTION_t fdesc = { NULL, NULL, 26 /* WS_FAULT_TYPE */, NULL };
+        WS_ELEMENT_DESCRIPTION_t fdesc = { NULL, NULL, 29 /* WS_FAULT_TYPE */, NULL };
         WS_FAULT_t fault;
         memset(&fault, 0, sizeof(fault));
         HRESULT hr = pReadBody(msg, &fdesc, 1, heap, &fault, sizeof(fault), NULL);
@@ -1158,8 +1158,17 @@ static void test_gdiplus(void)
     GdipCreateBitmapFromGdiDib_t pFromDib = (GdipCreateBitmapFromGdiDib_t)(void *)GetProcAddress(mod, "GdipCreateBitmapFromGdiDib");
     GdipCloneMatrix_t pCloneMat = (GdipCloneMatrix_t)(void *)GetProcAddress(mod, "GdipCloneMatrix");
     GdipCreateFontFamilyFromName_t pFontFam = (GdipCreateFontFamilyFromName_t)(void *)GetProcAddress(mod, "GdipCreateFontFamilyFromName");
-    if (pLoadFile) { bad = (void *)(ULONG_PTR)0xdeadbeef; CHECK(pLoadFile(NULL, &bad) == 2 && bad == NULL, "LoadImageFromFile(NULL) out=%p", bad); }
-    if (pBmpFile)  { bad = (void *)(ULONG_PTR)0xdeadbeef; CHECK(pBmpFile(NULL, &bad) == 2 && bad == NULL, "CreateBitmapFromFile(NULL) out=%p", bad); }
+    /* Windows GDI+: LoadImageFromFile/CreateBitmapFromFile preserve *out on NULL name (InvalidParameter) and zero *out on missing file */
+    if (pLoadFile) {
+        bad = (void *)(ULONG_PTR)0xdeadbeef;
+        CHECK(pLoadFile(NULL, &bad) == 2 && bad == (void *)(ULONG_PTR)0xdeadbeef, "LoadImageFromFile(NULL) out=%p", bad);
+        CHECK(pLoadFile(L"C:\\__titania_no_such_620__.png", &bad) == 3 && bad == NULL, "LoadImageFromFile(missing) out=%p", bad);
+    }
+    if (pBmpFile) {
+        bad = (void *)(ULONG_PTR)0xdeadbeef;
+        CHECK(pBmpFile(NULL, &bad) == 2 && bad == (void *)(ULONG_PTR)0xdeadbeef, "CreateBitmapFromFile(NULL) out=%p", bad);
+        CHECK(pBmpFile(L"C:\\__titania_no_such_620__.png", &bad) == 2 && bad == NULL, "CreateBitmapFromFile(missing) out=%p", bad);
+    }
     if (pFromDib)  { bad = (void *)(ULONG_PTR)0xdeadbeef; CHECK(pFromDib(NULL, NULL, &bad) == 2 && bad == NULL, "CreateBitmapFromGdiDib(NULL) out=%p", bad); }
     if (pCloneMat) { bad = (void *)(ULONG_PTR)0xdeadbeef; CHECK(pCloneMat(NULL, &bad) == 2 && bad == NULL, "CloneMatrix(NULL) out=%p", bad); }
     if (pFontFam)  { bad = (void *)(ULONG_PTR)0xdeadbeef; CHECK(pFontFam(NULL, NULL, &bad) == 2 && bad == NULL, "CreateFontFamilyFromName(NULL) out=%p", bad); }

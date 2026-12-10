@@ -583,6 +583,9 @@ static void test_proxy_dll(void)
     CHECK(IRpcStubBuffer_QueryInterface(stub, &IID_IRpcStubBuffer, &q) == S_OK && q == stub);
     IRpcStubBuffer_Release(stub);
     CHECK(IRpcStubBuffer_QueryInterface(stub, &IID_IStream, &q) == E_NOINTERFACE);
+    /* Real Windows NdrCStdStubBuffer_Release does not call Disconnect (caller Disconnects first) */
+    IRpcStubBuffer_Disconnect(stub);
+    CHECK(other.refs == 1);
     CHECK(IRpcStubBuffer_Release(stub) == 0 && other.refs == 1 && gPFactory.RefCount == 1);
     /* a proxy whose stubless methods have no MIDL_STUBLESS_PROXY_INFO (nothing for the NDR engine to
      * interpret): they raise RPC_S_CANNOT_SUPPORT */

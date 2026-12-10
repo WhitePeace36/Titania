@@ -1196,9 +1196,7 @@ static WINAPI GpStatus tt_GdipCreateFromHWND(HWND hwnd, GpGraphics **out)
 }
 static WINAPI GpStatus tt_GdipGetImageGraphicsContext(GpImage *img, GpGraphics **out)
 {
-    if (!out) return InvalidParameter;
-    *out = nullptr;
-    if (!img) return InvalidParameter;
+    if (!img || !out) return InvalidParameter;
     GpBitmap *b = (GpBitmap *)img;
     if (b->fmt & 0x10000) return OutOfMemory;   /* Windows: no Graphics on an indexed bitmap */
     if (b->fmt == PF_16bppGrayScale) return OutOfMemory;   /* Windows: no Graphics on 16bppGrayScale */
@@ -1212,9 +1210,8 @@ static WINAPI GpStatus tt_GdipGetImageGraphicsContext(GpImage *img, GpGraphics *
 }
 static WINAPI GpStatus tt_GdipCreateBitmapFromGraphics(INT w, INT h, GpGraphics *g, GpBitmap **out)
 {
-    if (!out) return InvalidParameter;
+    if (!g || !out || w <= 0 || h <= 0) return InvalidParameter; GP_LOCK(g);
     *out = nullptr;
-    if (!g || w <= 0 || h <= 0) return InvalidParameter; GP_LOCK(g);
     GpStatus st = gp_bitmap_new((UINT)w, (UINT)h, PF_32bppPARGB, out);
     if (st == Ok) { (*out)->dpix = g->dpix; (*out)->dpiy = g->dpiy; }
     return st;
@@ -1235,10 +1232,9 @@ static WINAPI GpStatus tt_GdipDeleteGraphics(GpGraphics *g)
 }
 static WINAPI GpStatus tt_GdipGetDC(GpGraphics *g, HDC *out)
 {
-    if (!out) return InvalidParameter;
-    *out = nullptr;
-    if (!g) return InvalidParameter;
+    if (!g || !out) return InvalidParameter;
     GP_LOCK(g);
+    *out = nullptr;
     if (g->hdc) { *out = g->hdc; gp_lock_.hold_dc(); return Ok; }
     /* a bitmap: write-only DIB filled with Windows' 0x0c0b0d sentinel (R=0x0d, G=0x0b, B=0x0c) without reading b->bits */
     GpBitmap *b = g->bmp;

@@ -383,9 +383,7 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromScan0(INT w, INT h, INT stride, Pi
 
 static WINAPI GpStatus tt_GdipLoadImageFromStream(IStream_ *s, GpImage **out)
 {
-    if (!out) return InvalidParameter;
-    *out = nullptr;
-    if (!s) return InvalidParameter;
+    if (!s || !out) return InvalidParameter;
     GpBitmap *b = nullptr;
     GpStatus st = load_stream(s, &b);
     if (st != Ok && ((GpStatus (WINAPI *)(IStream_ *, GpBitmap **))gp_api("gdiplus", "GdipCreateMetafileFromStream"))(s, &b) == Ok) st = Ok;   /* EMF/WMF */
@@ -394,9 +392,7 @@ static WINAPI GpStatus tt_GdipLoadImageFromStream(IStream_ *s, GpImage **out)
 }
 static WINAPI GpStatus tt_GdipCreateBitmapFromStream(IStream_ *s, GpBitmap **out)
 {
-    if (!out) return InvalidParameter;
-    *out = nullptr;
-    if (!s) return InvalidParameter;
+    if (!s || !out) return InvalidParameter;
     GpBitmap *b = nullptr;
     GpStatus st = load_stream(s, &b);
     *out = st == Ok ? b : nullptr;
@@ -404,9 +400,7 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromStream(IStream_ *s, GpBitmap **out
 }
 static WINAPI GpStatus tt_GdipLoadImageFromFile(const WCHAR *name, GpImage **out)
 {
-    if (!out) return InvalidParameter;
-    *out = nullptr;
-    if (!name) return InvalidParameter;
+    if (!name || !out) return InvalidParameter;
     GpBitmap *b = nullptr;
     GpStatus st = load_file(name, &b);
     if (st != Ok && ((GpStatus (WINAPI *)(const WCHAR *, GpBitmap **))gp_api("gdiplus", "GdipCreateMetafileFromFile"))(name, &b) == Ok) st = Ok;   /* EMF/WMF */
@@ -416,9 +410,7 @@ static WINAPI GpStatus tt_GdipLoadImageFromFile(const WCHAR *name, GpImage **out
 }
 static WINAPI GpStatus tt_GdipCreateBitmapFromFile(const WCHAR *name, GpBitmap **out)
 {
-    if (!out) return InvalidParameter;
-    *out = nullptr;
-    if (!name) return InvalidParameter;
+    if (!name || !out) return InvalidParameter;
     GpBitmap *b = nullptr;
     GpStatus st = load_file(name, &b);
     if (st != Ok && st != OutOfMemory) st = InvalidParameter;   /* Windows: a missing file is InvalidParameter here */
@@ -690,12 +682,11 @@ static WINAPI GpStatus tt_GdipCreateHBITMAPFromBitmap(GpBitmap *b, HANDLE *out, 
 static WINAPI GpStatus tt_GdipCreateBitmapFromHBITMAP(HANDLE hbm, HANDLE hpal, GpBitmap **out)
 {
     (void)hpal;
-    if (!out) return InvalidParameter;
-    *out = nullptr;
-    if (!hbm) return InvalidParameter;
+    if (!hbm || !out) return InvalidParameter;
     BITMAP_ bm;
     if (api<int (WINAPI *)(HANDLE, int, void *)>("gdi32", "GetObjectW")(hbm, sizeof bm, &bm) < (int)sizeof bm || bm.bmWidth <= 0 || !bm.bmHeight)
         return InvalidParameter;
+    *out = nullptr;
     INT w = bm.bmWidth, h = bm.bmHeight < 0 ? -bm.bmHeight : bm.bmHeight;
     PixelFormat fmt = bm.bmBitsPixel == 32 ? PF_32bppRGB : bm.bmBitsPixel == 16 ? PF_16bppRGB555 : PF_24bppRGB;
     GpBitmap *b = nullptr;

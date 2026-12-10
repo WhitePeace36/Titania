@@ -3332,6 +3332,7 @@ class Services final : public tt::Com<Services, IWbemServices> {
         if (hr != S_OK) return hr;
         if (implied_unknown_key) return WBEM_E_INVALID_OBJECT_PATH;
         if (objs.empty()) return WBEM_E_NOT_FOUND;
+        if (sep == std::string::npos) objs[0].genus = WBEM_GENUS_CLASS;
         *out_obj = new ClassObject(std::move(objs[0]));
         return S_OK;
     }
