@@ -46,6 +46,7 @@ public:
     }
     HRESULT parse() override
     {
+        gpal.clear(); has_gpal = false; dec_ext.clear(); fx.clear();
         const BYTE *p = data->p; size_t n = data->n;
         if (n < 6 || (memcmp(p, "GIF87a", 6) && memcmp(p, "GIF89a", 6))) return WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
         if (n < 13) return WINCODEC_ERR_BADHEADER;
@@ -225,6 +226,7 @@ public:
     {
         const BYTE *p = data->p; size_t n = data->n;
         if (n < 6) return WINCODEC_ERR_STREAMREAD;
+        if (le16(p) != 0 || (le16(p + 2) != 1 && le16(p + 2) != 2)) return WINCODEC_ERR_BADIMAGE;
         unsigned count = le16(p + 4);
         if (!count || n < 6 + 16 * (size_t)count) return WINCODEC_ERR_BADIMAGE;
         for (unsigned i = 0; i < count; i++) {
@@ -313,6 +315,7 @@ public:
     uint32_t g32(const BYTE *p) const { return le ? le32(p) : ((uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]); }
     HRESULT parse() override
     {
+        le = true; ifds.clear();
         const BYTE *p = data->p; size_t n = data->n;
         if (n < 8 || !((p[0] == 'I' && p[1] == 'I' && p[2] == 42 && !p[3]) || (p[0] == 'M' && p[1] == 'M' && !p[2] && p[3] == 42))) return WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
         le = p[0] == 'I';
@@ -536,6 +539,8 @@ public:
     }
     HRESULT parse() override
     {
+        width = 0; height = 0; depth = 1; mips = 1; array = 1; faces = 1; dxgi = 0; dim = 1; alpha_mode = 0;
+        block_bytes = 0; block_w = 1; premul_src = false; data_off = 0; subs.clear();
         const BYTE *p = data->p; size_t n = data->n;
         if (n < 4 || memcmp(p, "DDS ", 4)) return WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
         if (n < 128 || le32(p + 4) != 124) return WINCODEC_ERR_BADHEADER;

@@ -111,10 +111,16 @@ struct IMILBitmapSource_ : tt::IUnknown {
     virtual HRESULT WINAPI CopyPalette(IWICPalette_ *pal) = 0;
     virtual HRESULT WINAPI CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE *buf) = 0;
 };
+struct IMILBitmapLock_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetSize(UINT *w, UINT *h) = 0;
+    virtual HRESULT WINAPI GetStride(UINT *stride) = 0;
+    virtual HRESULT WINAPI GetDataPointer(UINT *size, BYTE **data) = 0;
+    virtual HRESULT WINAPI GetPixelFormat(int *fmt) = 0;
+};
 struct IMILBitmap_ : IMILBitmapSource_ {
     virtual HRESULT WINAPI unknown1(void **out) = 0;
-    virtual HRESULT WINAPI Lock(const WICRect *rc, DWORD flags, IWICBitmapLock_ **lock) = 0;
-    virtual HRESULT WINAPI Unlock(IWICBitmapLock_ *lock) = 0;
+    virtual HRESULT WINAPI Lock(const WICRect *rc, DWORD flags, IMILBitmapLock_ **lock) = 0;
+    virtual HRESULT WINAPI Unlock(IMILBitmapLock_ *lock) = 0;
     virtual HRESULT WINAPI SetPalette(IWICPalette_ *pal) = 0;
     virtual HRESULT WINAPI SetResolution(double x, double y) = 0;
     virtual HRESULT WINAPI AddDirtyRect(const WICRect *rc) = 0;

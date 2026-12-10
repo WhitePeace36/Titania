@@ -598,10 +598,27 @@ namespace {
 class Bitmap;
 class BitmapLock final : public tt::Com<BitmapLock, IWICBitmapLock_> {
 public:
+    struct MilSub final : IMILBitmapLock_ {
+        BitmapLock *outer;
+        explicit MilSub(BitmapLock *o) : outer(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return outer->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetSize(UINT *w, UINT *h) override { return outer->GetSize(w, h); }
+        HRESULT WINAPI GetStride(UINT *s) override { return outer->GetStride(s); }
+        HRESULT WINAPI GetDataPointer(UINT *size, BYTE **data) override { return outer->GetDataPointer(size, data); }
+        HRESULT WINAPI GetPixelFormat(int *f) override;
+    };
+    MilSub mil{this};
     Bitmap *bmp; WICRect rc; bool write;
     BitmapLock(Bitmap *b, const WICRect &r, bool w);
     ~BitmapLock();
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IWICBitmapLock }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IMILBitmapLock) { AddRef(); *out = static_cast<IMILBitmapLock_ *>(&mil); return S_OK; }
+        return qi(iid, out, { &IID_IWICBitmapLock });
+    }
     HRESULT WINAPI GetSize(UINT *w, UINT *h) override;
     HRESULT WINAPI GetStride(UINT *s) override;
     HRESULT WINAPI GetDataPointer(UINT *size, BYTE **data) override;
@@ -629,8 +646,18 @@ public:
         HRESULT WINAPI CopyPalette(IWICPalette_ *p) override { return outer->CopyPalette(p); }
         HRESULT WINAPI CopyPixels(const WICRect *rc, UINT st, UINT sz, BYTE *buf) override { return outer->CopyPixels(rc, st, sz, buf); }
         HRESULT WINAPI unknown1(void **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI Lock(const WICRect *rc, DWORD flags, IWICBitmapLock_ **out) override { return outer->Lock(rc, flags, out); }
-        HRESULT WINAPI Unlock(IWICBitmapLock_ *l) override { if (!l) return E_INVALIDARG; return S_OK; }
+        HRESULT WINAPI Lock(const WICRect *rc, DWORD flags, IMILBitmapLock_ **out) override
+        {
+            if (!out) return E_INVALIDARG;
+            *out = nullptr;
+            IWICBitmapLock_ *wl = nullptr;
+            HRESULT hr = outer->Lock(rc, flags, &wl);
+            if (FAILED(hr)) return hr;
+            hr = wl->QueryInterface(IID_IMILBitmapLock, (void **)out);
+            wl->Release();
+            return hr;
+        }
+        HRESULT WINAPI Unlock(IMILBitmapLock_ *l) override { if (!l) return E_INVALIDARG; return S_OK; }
         HRESULT WINAPI SetPalette(IWICPalette_ *p) override { return outer->SetPalette(p); }
         HRESULT WINAPI SetResolution(double x, double y) override { return outer->SetResolution(x, y); }
         HRESULT WINAPI AddDirtyRect(const WICRect *) override { return S_OK; }
@@ -718,6 +745,12 @@ HRESULT WINAPI BitmapLock::GetDataPointer(UINT *size, BYTE **data)
     return S_OK;
 }
 HRESULT WINAPI BitmapLock::GetPixelFormat(GUID *f) { if (!f) return E_INVALIDARG; *f = bmp->fmt; return S_OK; }
+HRESULT WINAPI BitmapLock::MilSub::GetPixelFormat(int *f)
+{
+    if (!f) return E_INVALIDARG;
+    *f = wic_guid_to_mil_format(outer->bmp->fmt);
+    return S_OK;
+}
 
 HRESULT new_bitmap(UINT w, UINT h, const GUID &fmt, Bitmap **out)
 {
@@ -1215,14 +1248,16 @@ public:
         if (SUCCEEDED(hr)) hr = wic_stream_bytes(s, b);
         s->Release();
         if (FAILED(hr)) return hr;
-        profile.assign(b->p, b->p + b->n); type = 1;
+        if (b->n) profile.assign(b->p, b->p + b->n); else profile.clear();
+        type = 1;
         return S_OK;
     }
     HRESULT WINAPI InitializeFromMemory(const BYTE *d, UINT n) override
     {
         if (!d) return E_INVALIDARG;
         if (type == 2) return WINCODEC_ERR_WRONGSTATE;
-        profile.assign(d, d + n); type = 1;
+        if (n) profile.assign(d, d + n); else profile.clear();
+        type = 1;
         return S_OK;
     }
     HRESULT WINAPI InitializeFromExifColorSpace(UINT v) override
@@ -1237,7 +1272,10 @@ public:
         if (type != 1) return WINCODEC_ERR_NOTINITIALIZED;
         if (!actual) return E_INVALIDARG;
         *actual = (UINT)profile.size();
-        if (buf) { if (n < profile.size()) return WINCODEC_ERR_INSUFFICIENTBUFFER; memcpy(buf, profile.data(), profile.size()); }
+        if (buf) {
+            if (n < profile.size()) return WINCODEC_ERR_INSUFFICIENTBUFFER;
+            if (!profile.empty()) memcpy(buf, profile.data(), profile.size());
+        }
         return S_OK;
     }
     HRESULT WINAPI GetExifColorSpace(UINT *v) override { if (!v) return E_INVALIDARG; *v = type == 2 ? exif : 0xffffffffu; return S_OK; }

@@ -10,6 +10,7 @@
  */
 #include "wic.h"
 #include "nls.h"
+#include "oleauto.h"
 #include <png.h>
 #include <zlib.h>
 #include <setjmp.h>
@@ -38,11 +39,13 @@ static HRESULT copy_ascii(const char *s, UINT cch, WCHAR *out, UINT *actual)
 }
 
 /* ===================================================================== property bags */
+static_assert(sizeof(VARIANT_) == sizeof(VARIANT));
 namespace {
 class PropBag final : public tt::Com<PropBag, IPropertyBag2_> {
 public:
     struct Prop { std::u16string name; USHORT vt; PROPVARIANT v; };
     std::vector<Prop> props;
+    ~PropBag() { for (auto &p : props) tt_VariantClear((VARIANT *)&p.v); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IPropertyBag2_ }); }
     Prop *find(const WCHAR *n)
     {
@@ -60,9 +63,14 @@ public:
         if (!pp || !vals) return E_INVALIDARG;
         for (ULONG i = 0; i < n; i++) {
             Prop *p = find(pp[i].pstrName);
-            if (!p) return E_FAIL;
-            vals[i] = p->v;
-            if (errs) errs[i] = S_OK;
+            HRESULT hr = E_FAIL;
+            memset(&vals[i], 0, sizeof vals[i]);
+            if (p) hr = tt_VariantCopy((VARIANT *)&vals[i], (const VARIANT *)&p->v);
+            if (errs) errs[i] = hr;
+            if (FAILED(hr)) {
+                for (ULONG j = 0; j < i; j++) tt_VariantClear((VARIANT *)&vals[j]);
+                return hr;
+            }
         }
         return S_OK;
     }
@@ -74,7 +82,8 @@ public:
             if (!p) return E_FAIL;
             const VARIANT_ &v = vals[i];
             if (v.vt != p->vt) return WINCODEC_ERR_PROPERTYUNEXPECTEDTYPE;
-            p->v = v;
+            HRESULT hr = tt_VariantCopy((VARIANT *)&p->v, (const VARIANT *)&v);
+            if (FAILED(hr)) return hr;
         }
         return S_OK;
     }
@@ -149,13 +158,16 @@ static double bag_num(IPropertyBag2_ *bag, const char *name, double def)
 {
     PROPVARIANT v;
     if (!wic_property_bag_get(bag, name, &v)) return def;
+    double r;
     switch (v.vt) {
-    case VT_R4: return v.fltVal;
-    case VT_R8: return v.dblVal;
-    case VT_BOOL: return v.boolVal ? 1 : 0;
-    case VT_UI1: return (BYTE)v.uhVal;
-    default: return (double)(int32_t)v.uhVal;
+    case VT_R4: r = v.fltVal; break;
+    case VT_R8: r = v.dblVal; break;
+    case VT_BOOL: r = v.boolVal ? 1 : 0; break;
+    case VT_UI1: r = (BYTE)v.uhVal; break;
+    default: r = (double)(int32_t)v.uhVal; break;
     }
+    tt_VariantClear((VARIANT *)&v);
+    return r;
 }
 
 /* ===================================================================== decoders */
@@ -241,7 +253,7 @@ public:
         HRESULT hr = wic_stream_bytes(s, be->data);
         if (FAILED(hr)) return hr;
         be->frames.clear();
-        if (FAILED(hr = be->parse())) { be->data.reset(); return hr; }
+        if (FAILED(hr = be->parse())) { be->data.reset(); be->frames.clear(); return hr; }
         uint64_t np = 0;
         s->Seek(0, 0, &np);
         s->AddRef();
@@ -258,15 +270,19 @@ public:
     HRESULT WINAPI CopyPalette(IWICPalette_ *p) override
     {
         if (!p) return E_INVALIDARG;
-        if (!init) return WINCODEC_ERR_WRONGSTATE;
         std::vector<WICColor> c;
-        if (!be->global_palette(c)) return WINCODEC_ERR_PALETTEUNAVAILABLE;
+        {
+            tt::ScopedLock l(lock);
+            if (!init) return WINCODEC_ERR_WRONGSTATE;
+            if (!be->global_palette(c)) return WINCODEC_ERR_PALETTEUNAVAILABLE;
+        }
         return p->InitializeCustom(c.data(), (UINT)c.size());
     }
     HRESULT WINAPI GetMetadataQueryReader(IWICMetadataQueryReader_ **r) override
     {
         if (!r) return E_INVALIDARG;
         *r = nullptr;
+        tt::ScopedLock l(lock);
         if (!init) return WINCODEC_ERR_WRONGSTATE;
         std::vector<IWICMetadataReader_ *> blocks;
         if (!be->decoder_meta(blocks)) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
@@ -283,6 +299,7 @@ public:
     HRESULT WINAPI GetFrameCount(UINT *n) override
     {
         if (!n) return E_INVALIDARG;
+        tt::ScopedLock l(lock);
         if (!init) { *n = 0; return S_OK; }
         *n = (UINT)be->frames.size();
         return S_OK;
@@ -291,6 +308,7 @@ public:
     {
         if (!f) return E_INVALIDARG;
         *f = nullptr;
+        tt::ScopedLock l(lock);
         if (!init || i >= be->frames.size()) return WINCODEC_ERR_FRAMEMISSING;
         *f = new Frame(this, i);
         return S_OK;
@@ -476,6 +494,7 @@ public:
     int ct = 0, depth = 0; bool trns = false;
     HRESULT parse() override
     {
+        ct = 0; depth = 0; trns = false;
         const BYTE *p = data->p; size_t n = data->n;
         if (n < 8 || memcmp(p, png_sig, 8)) return WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
         if (n < 33 || memcmp(p + 12, "IHDR", 4)) return WINCODEC_ERR_BADHEADER;
@@ -654,15 +673,17 @@ public:
                         BYTE buf[4096];
                         constexpr size_t kMaxIcc = 4u << 20;
                         int ret = Z_OK;
-                        while (ret == Z_OK && dec.size() < kMaxIcc) {
+                        bool overflow = false;
+                        while (ret == Z_OK) {
                             zs.next_out = buf;
                             zs.avail_out = sizeof buf;
                             ret = inflate(&zs, Z_NO_FLUSH);
                             size_t have = sizeof buf - zs.avail_out;
-                            if (have) dec.insert(dec.end(), buf, buf + std::min(have, kMaxIcc - dec.size()));
+                            if (have > kMaxIcc - dec.size()) { overflow = true; break; }
+                            if (have) dec.insert(dec.end(), buf, buf + have);
                         }
                         inflateEnd(&zs);
-                        if (!dec.empty() && (ret == Z_STREAM_END || ret == Z_OK)) {
+                        if (!overflow && !dec.empty() && ret == Z_STREAM_END) {
                             out = std::move(dec);
                             return true;
                         }
@@ -724,6 +745,8 @@ public:
     enum { RAW, BITFIELDS_GENERIC, RLE8, RLE4 } mode = RAW;
     HRESULT parse() override
     {
+        hdr = 0; bits = 0; bpp = 0; comp = 0; width = 0; height = 0; topdown = false;
+        memset(masks, 0, sizeof masks); mode = RAW;
         const BYTE *p = data->p; size_t n = data->n;
         size_t o = 0;
         if (!dib) {
@@ -1028,7 +1051,7 @@ public:
     HRESULT WINAPI SetResolution(double x, double y) override
     {
         if (!f->initialized || f->lines) return WINCODEC_ERR_WRONGSTATE;
-        if (x <= 0 || y <= 0) return E_INVALIDARG;
+        if (!isfinite(x) || !isfinite(y) || x <= 0 || y <= 0) return E_INVALIDARG;
         f->dx = x; f->dy = y;
         return S_OK;
     }
@@ -1060,9 +1083,17 @@ public:
         if (!f->initialized || !f->w || !f->pf || f->committed) return WINCODEC_ERR_WRONGSTATE;
         if (!px && lines) return E_INVALIDARG;
         if (f->lines + (uint64_t)lines > f->h) return WINCODEC_ERR_CODECTOOMANYSCANLINES;
-        UINT rb = wic_row_bytes(f->pf->bpp, f->w);
+        uint64_t rb64 = ((uint64_t)f->pf->bpp * f->w + 7) / 8;
+        uint64_t st64 = (((uint64_t)f->pf->bpp * f->w + 31) / 32) * 4;
+        if (rb64 > UINT32_MAX || st64 > UINT32_MAX) return E_OUTOFMEMORY;
+        UINT rb = (UINT)rb64;
         if (lines && (stride < rb || (uint64_t)stride * (lines - 1) + rb > size)) return E_INVALIDARG;
-        if (f->px.empty()) { f->stride = wic_default_stride(f->pf->bpp, f->w); f->px.assign((size_t)f->stride * f->h, 0); }
+        if (f->px.empty()) {
+            size_t bytes = 0;
+            if (!wic_alloc_size(st64, f->h, 1, &bytes) || bytes > 0x7fffffffu) return E_OUTOFMEMORY;
+            f->stride = (UINT)st64;
+            f->px.assign(bytes, 0);
+        }
         for (UINT y = 0; y < lines; y++) memcpy(&f->px[(size_t)(f->lines + y) * f->stride], px + (size_t)y * stride, rb);
         f->lines += lines;
         return S_OK;
@@ -1107,7 +1138,7 @@ public:
             c->Release();
             if (FAILED(hr)) return hr == WINCODEC_ERR_UNSUPPORTEDOPERATION ? WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT : hr;
         }
-        if (f->dx == 96 && f->dy == 96) { double x, y; if (s->GetResolution(&x, &y) == S_OK && x > 0 && y > 0) { f->dx = x; f->dy = y; } }
+        if (f->dx == 96 && f->dy == 96) { double x, y; if (s->GetResolution(&x, &y) == S_OK && isfinite(x) && isfinite(y) && x > 0 && y > 0) { f->dx = x; f->dy = y; } }
         return WritePixels(h, st, (UINT)px.n, px.p);
     }
     HRESULT WINAPI Commit() override
@@ -1260,6 +1291,14 @@ __attribute__((noinline)) static HRESULT png_write_job(const png_job *j)
     png_destroy_write_struct(&png, &info);
     return S_OK;
 }
+static inline uint32_t dpi_scale_u32(double d, double factor)
+{
+    if (!isfinite(d) || d <= 0.0) d = 96.0;
+    double scaled = d * factor + 0.5;
+    if (!isfinite(scaled) || scaled <= 0.0) return 0;
+    if (scaled >= (double)UINT32_MAX) return UINT32_MAX;
+    return (uint32_t)scaled;
+}
 static HRESULT png_write(std::vector<BYTE> &out, EncFrame &f)
 {
     int ct, depth; bool bgr = false, swap = false;
@@ -1301,7 +1340,7 @@ static HRESULT png_write(std::vector<BYTE> &out, EncFrame &f)
     int interlace = bag_num(f.bag, "InterlaceOption", 0) ? PNG_INTERLACE_ADAM7 : PNG_INTERLACE_NONE;
     int filter = (int)bag_num(f.bag, "FilterOption", 0);
     png_job job = { &out, f.w, f.h, depth, ct, interlace, filter, bgr, swap, rows.data(), plte.data(), (int)plte.size(), trns.data(), (int)trns.size(),
-                    texts.data(), (int)texts.size(), (png_uint_32)(f.dx / 0.0254 + 0.5), (png_uint_32)(f.dy / 0.0254 + 0.5) };
+                    texts.data(), (int)texts.size(), (png_uint_32)dpi_scale_u32(f.dx, 1.0 / 0.0254), (png_uint_32)dpi_scale_u32(f.dy, 1.0 / 0.0254) };
     return png_write_job(&job);
 }
 static const EncKind png_kind = { png_props, 2, true, png_negotiate, png_write };
@@ -1336,7 +1375,7 @@ static HRESULT bmp_write(std::vector<BYTE> &out, EncFrame &f)
     out.push_back('B'); out.push_back('M'); put32(out, (uint32_t)total); put32(out, 0); put32(out, (uint32_t)off);
     put32(out, hsize); put32(out, f.w); put32(out, f.h); put16(out, 1); put16(out, (uint16_t)bpp);
     put32(out, v5 || bf ? 3 : 0); put32(out, rstride * f.h);
-    put32(out, (uint32_t)(f.dx / 0.0254 + 0.5)); put32(out, (uint32_t)(f.dy / 0.0254 + 0.5));
+    put32(out, dpi_scale_u32(f.dx, 1.0 / 0.0254)); put32(out, dpi_scale_u32(f.dy, 1.0 / 0.0254));
     put32(out, ncol); put32(out, ncol);
     if (v5) {
         put32(out, 0xff0000); put32(out, 0xff00); put32(out, 0xff); put32(out, 0xff000000u);
@@ -1464,7 +1503,7 @@ static HRESULT gif_write_multi(std::vector<BYTE> &out, const std::vector<std::sh
         if (transp >= 0) {
             out.insert(out.end(), { 0x21, 0xf9, 4, 1, 0, 0, (BYTE)transp, 0 });
         }
-        bool use_lct = (fi > 0 && !fr.pal.empty());
+        bool use_lct = !fr.pal.empty() && fr.pal != gpal;
         out.push_back(0x2c);
         put16(out, 0); put16(out, 0);
         put16(out, (uint16_t)fr.w); put16(out, (uint16_t)fr.h);
@@ -1556,9 +1595,9 @@ static HRESULT tiff_write_multi(std::vector<BYTE> &out, const std::vector<std::s
         }
         if (out.size() & 1) out.push_back(0);
         uint32_t xres_off = (uint32_t)out.size();
-        put32(out, (uint32_t)(f.dx * 1000.0 + 0.5)); put32(out, 1000);
+        put32(out, dpi_scale_u32(f.dx, 1000.0)); put32(out, 1000);
         uint32_t yres_off = (uint32_t)out.size();
-        put32(out, (uint32_t)(f.dy * 1000.0 + 0.5)); put32(out, 1000);
+        put32(out, dpi_scale_u32(f.dy, 1000.0)); put32(out, 1000);
         uint32_t bps_off = 0;
         if (spp > 2) {
             bps_off = (uint32_t)out.size();

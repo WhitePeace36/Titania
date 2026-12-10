@@ -7,6 +7,7 @@
  */
 #include "wic.h"
 #include "nls.h"
+#include "oleauto.h"
 #include "com_server.h"
 #include <algorithm>
 #include <wctype.h>
@@ -22,7 +23,7 @@ static size_t vec_elem(USHORT t)
     case VT_I4: case VT_UI4: case VT_R4: case VT_INT: case VT_UINT: case VT_ERROR: return 4;
     case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: return 8;
     case VT_CLSID: return 16;
-    case VT_LPSTR: case VT_LPWSTR: case VT_UNKNOWN: return sizeof(void *);
+    case VT_LPSTR: case VT_LPWSTR: case VT_BSTR: case VT_UNKNOWN: case VT_DISPATCH: return sizeof(void *);
     }
     return 0;
 }
@@ -31,13 +32,22 @@ void wic_pv_clear(PROPVARIANT *v)
 {
     if (!v) return;
     switch (v->vt) {
+    case VT_BSTR: tt_SysFreeString((BSTR)v->pwszVal); break;
     case VT_LPSTR: case VT_LPWSTR: case VT_CLSID: tt_heap_free(v->pwszVal); break;
     case VT_BLOB: tt_heap_free(v->blob.pBlobData); break;
-    case VT_UNKNOWN: if (v->punkVal) ((tt::IUnknown *)v->punkVal)->Release(); break;
+    case VT_UNKNOWN: case VT_DISPATCH: if (v->punkVal) ((tt::IUnknown *)v->punkVal)->Release(); break;
     default:
         if (v->vt & VT_VECTOR) {
             USHORT t = v->vt & VT_TYPEMASK;
-            if (t == VT_LPSTR || t == VT_LPWSTR) for (ULONG i = 0; i < v->blob.cbSize; i++) tt_heap_free(((void **)(void *)v->blob.pBlobData)[i]);
+            if (v->blob.pBlobData) {
+                if (t == VT_LPSTR || t == VT_LPWSTR)
+                    for (ULONG i = 0; i < v->blob.cbSize; i++) tt_heap_free(((void **)(void *)v->blob.pBlobData)[i]);
+                else if (t == VT_BSTR)
+                    for (ULONG i = 0; i < v->blob.cbSize; i++) tt_SysFreeString(((BSTR *)(void *)v->blob.pBlobData)[i]);
+                else if (t == VT_UNKNOWN || t == VT_DISPATCH)
+                    for (ULONG i = 0; i < v->blob.cbSize; i++)
+                        if (((tt::IUnknown **)(void *)v->blob.pBlobData)[i]) ((tt::IUnknown **)(void *)v->blob.pBlobData)[i]->Release();
+            }
             tt_heap_free(v->blob.pBlobData);
         }
     }
@@ -46,6 +56,7 @@ void wic_pv_clear(PROPVARIANT *v)
 
 static char *dup_str(const char *s)
 {
+    if (!s) return nullptr;
     size_t n = strlen(s) + 1;
     char *r = (char *)co_alloc(n);
     if (r) memcpy(r, s, n);
@@ -53,6 +64,7 @@ static char *dup_str(const char *s)
 }
 static WCHAR *dup_wstr(const WCHAR *s)
 {
+    if (!s) return nullptr;
     size_t n = (tt_wcslen(s) + 1) * 2;
     WCHAR *r = (WCHAR *)co_alloc(n);
     if (r) memcpy(r, s, n);
@@ -61,38 +73,54 @@ static WCHAR *dup_wstr(const WCHAR *s)
 
 HRESULT wic_pv_copy(PROPVARIANT *d, const PROPVARIANT *s)
 {
+    if (!d || !s) return E_INVALIDARG;
     *d = *s;
     switch (s->vt) {
     case VT_LPSTR:
+        if (!s->pwszVal) { d->pwszVal = nullptr; break; }
         d->pwszVal = (WCHAR *)dup_str((const char *)s->pwszVal);
         if (!d->pwszVal) { memset(d, 0, sizeof *d); return E_OUTOFMEMORY; }
         break;
     case VT_LPWSTR:
+        if (!s->pwszVal) { d->pwszVal = nullptr; break; }
         d->pwszVal = dup_wstr(s->pwszVal);
         if (!d->pwszVal) { memset(d, 0, sizeof *d); return E_OUTOFMEMORY; }
         break;
+    case VT_BSTR:
+        if (!s->pwszVal) { d->pwszVal = nullptr; break; }
+        d->pwszVal = (WCHAR *)tt_SysAllocStringLen((BSTR)s->pwszVal, tt_SysStringLen((BSTR)s->pwszVal));
+        if (!d->pwszVal) { memset(d, 0, sizeof *d); return E_OUTOFMEMORY; }
+        break;
     case VT_CLSID:
+        if (!s->puuid) { memset(d, 0, sizeof *d); return E_INVALIDARG; }
         d->puuid = (GUID *)co_alloc(16);
         if (!d->puuid) { memset(d, 0, sizeof *d); return E_OUTOFMEMORY; }
         memcpy(d->puuid, s->puuid, 16);
         break;
     case VT_BLOB:
+        if (s->blob.cbSize && !s->blob.pBlobData) { memset(d, 0, sizeof *d); return E_INVALIDARG; }
+        if (!s->blob.cbSize) { d->blob.pBlobData = nullptr; break; }
         d->blob.pBlobData = (BYTE *)co_alloc(s->blob.cbSize);
         if (!d->blob.pBlobData) { memset(d, 0, sizeof *d); return E_OUTOFMEMORY; }
-        if (s->blob.cbSize) memcpy(d->blob.pBlobData, s->blob.pBlobData, s->blob.cbSize);
+        memcpy(d->blob.pBlobData, s->blob.pBlobData, s->blob.cbSize);
         break;
-    case VT_UNKNOWN: if (s->punkVal) ((tt::IUnknown *)s->punkVal)->AddRef(); break;
+    case VT_UNKNOWN: case VT_DISPATCH:
+        if (s->punkVal) ((tt::IUnknown *)s->punkVal)->AddRef();
+        break;
     default:
         if (s->vt & VT_VECTOR) {
             USHORT t = s->vt & VT_TYPEMASK;
             size_t es = vec_elem(t), n = s->blob.cbSize;
-            if (es && n > SIZE_MAX / es) { memset(d, 0, sizeof *d); return E_OUTOFMEMORY; }
+            if (!es || (n && !s->blob.pBlobData)) { memset(d, 0, sizeof *d); return E_INVALIDARG; }
+            if (!n) { d->blob.pBlobData = nullptr; break; }
+            if (n > SIZE_MAX / es) { memset(d, 0, sizeof *d); return E_OUTOFMEMORY; }
             d->blob.pBlobData = (BYTE *)co_alloc(es * n);
             if (!d->blob.pBlobData) { memset(d, 0, sizeof *d); return E_OUTOFMEMORY; }
             if (t == VT_LPSTR) {
                 char **dst = (char **)(void *)d->blob.pBlobData;
                 char **src = (char **)(void *)s->blob.pBlobData;
                 for (size_t i = 0; i < n; i++) {
+                    if (!src[i]) { dst[i] = nullptr; continue; }
                     dst[i] = dup_str(src[i]);
                     if (!dst[i]) {
                         for (size_t j = 0; j < i; j++) tt_heap_free(dst[j]);
@@ -105,6 +133,7 @@ HRESULT wic_pv_copy(PROPVARIANT *d, const PROPVARIANT *s)
                 WCHAR **dst = (WCHAR **)(void *)d->blob.pBlobData;
                 WCHAR **src = (WCHAR **)(void *)s->blob.pBlobData;
                 for (size_t i = 0; i < n; i++) {
+                    if (!src[i]) { dst[i] = nullptr; continue; }
                     dst[i] = dup_wstr(src[i]);
                     if (!dst[i]) {
                         for (size_t j = 0; j < i; j++) tt_heap_free(dst[j]);
@@ -113,7 +142,29 @@ HRESULT wic_pv_copy(PROPVARIANT *d, const PROPVARIANT *s)
                         return E_OUTOFMEMORY;
                     }
                 }
-            } else if (es && n) memcpy(d->blob.pBlobData, s->blob.pBlobData, es * n);
+            } else if (t == VT_BSTR) {
+                BSTR *dst = (BSTR *)(void *)d->blob.pBlobData;
+                BSTR *src = (BSTR *)(void *)s->blob.pBlobData;
+                for (size_t i = 0; i < n; i++) {
+                    if (!src[i]) { dst[i] = nullptr; continue; }
+                    dst[i] = tt_SysAllocStringLen(src[i], tt_SysStringLen(src[i]));
+                    if (!dst[i]) {
+                        for (size_t j = 0; j < i; j++) tt_SysFreeString(dst[j]);
+                        tt_heap_free(d->blob.pBlobData);
+                        memset(d, 0, sizeof *d);
+                        return E_OUTOFMEMORY;
+                    }
+                }
+            } else if (t == VT_UNKNOWN || t == VT_DISPATCH) {
+                tt::IUnknown **dst = (tt::IUnknown **)(void *)d->blob.pBlobData;
+                tt::IUnknown **src = (tt::IUnknown **)(void *)s->blob.pBlobData;
+                for (size_t i = 0; i < n; i++) {
+                    dst[i] = src[i];
+                    if (dst[i]) dst[i]->AddRef();
+                }
+            } else {
+                memcpy(d->blob.pBlobData, s->blob.pBlobData, es * n);
+            }
         }
     }
     return S_OK;
@@ -164,9 +215,15 @@ bool wic_pv_equal(const PROPVARIANT &a, const PROPVARIANT &b)
     if (a.vt != b.vt) return false;
     switch (a.vt) {
     case VT_EMPTY: return true;
-    case VT_LPSTR: return !strcasecmp((const char *)a.pwszVal, (const char *)b.pwszVal);
-    case VT_LPWSTR: return !wcsicmp_(a.pwszVal, b.pwszVal);
-    case VT_CLSID: return *a.puuid == *b.puuid;
+    case VT_LPSTR:
+        if (!a.pwszVal || !b.pwszVal) return a.pwszVal == b.pwszVal;
+        return !strcasecmp((const char *)a.pwszVal, (const char *)b.pwszVal);
+    case VT_LPWSTR: case VT_BSTR:
+        if (!a.pwszVal || !b.pwszVal) return a.pwszVal == b.pwszVal;
+        return !wcsicmp_(a.pwszVal, b.pwszVal);
+    case VT_CLSID:
+        if (!a.puuid || !b.puuid) return a.puuid == b.puuid;
+        return *a.puuid == *b.puuid;
     case VT_I1: case VT_UI1: return (BYTE)a.uhVal == (BYTE)b.uhVal;
     case VT_I2: case VT_UI2: case VT_BOOL: return (uint16_t)a.uhVal == (uint16_t)b.uhVal;
     case VT_I4: case VT_UI4: case VT_R4: return (uint32_t)a.uhVal == (uint32_t)b.uhVal;
@@ -226,13 +283,14 @@ static std::u16string short_name(const GUID &g)
 }
 
 /* ===================================================================== readers */
+static const GUID *find_reader_clsid(const GUID &fmt);
+
 static IWICMetadataReader_ *as_reader(const PROPVARIANT &v)
 {
     if (v.vt != VT_UNKNOWN || !v.punkVal) return nullptr;
     IWICMetadataReader_ *r = nullptr;
     if (((tt::IUnknown *)v.punkVal)->QueryInterface(IID_IWICMetadataReader, (void **)&r) != S_OK) return nullptr;
-    r->Release();   /* the item keeps it alive */
-    return r;
+    return r;   /* caller owns the QueryInterface reference */
 }
 
 namespace {
@@ -356,7 +414,8 @@ public:
         for (;;) {
             ULONG got = 0;
             HRESULT hr = s->Read(tmp, sizeof tmp, &got);
-            if (FAILED(hr) || !got) break;
+            if (FAILED(hr)) return hr;
+            if (!got) break;
             if (got > sizeof tmp) got = sizeof tmp;
             size_t take = std::min<size_t>(got, kMaxMetaBytes - buf.size());
             buf.insert(buf.end(), tmp, tmp + take);
@@ -597,8 +656,8 @@ static std::u16string id_to_query(const PROPVARIANT &id)
     case VT_I4: return num("int", (int32_t)id.uhVal);
     case VT_UI8: return num("ulonglong", (long long)id.uhVal);
     case VT_I8: return num("longlong", (long long)id.uhVal);
-    case VT_LPWSTR: return std::u16string((const char16_t *)id.pwszVal);
-    case VT_LPSTR: { std::u16string r = u"{str="; for (const char *p = (const char *)id.pwszVal; *p; p++) r += (char16_t)(unsigned char)*p; return r + u"}"; }
+    case VT_LPWSTR: return id.pwszVal ? std::u16string((const char16_t *)id.pwszVal) : u"";
+    case VT_LPSTR: { std::u16string r = u"{str="; if (id.pwszVal) for (const char *p = (const char *)id.pwszVal; *p; p++) r += (char16_t)(unsigned char)*p; return r + u"}"; }
     }
     return u"{}";
 }
@@ -713,7 +772,7 @@ public:
         for (UINT i = 0; i < n; i++) {
             PROPVARIANT v; memset(&v, 0, sizeof v);
             if (r->GetValueByIndex(i, nullptr, nullptr, &v) == S_OK) {
-                if (IWICMetadataReader_ *c = as_reader(v)) { c->AddRef(); out.push_back(c); }
+                if (IWICMetadataReader_ *c = as_reader(v)) out.push_back(c);
                 wic_pv_clear(&v);
             }
         }
@@ -772,17 +831,20 @@ public:
             if (FAILED(hr)) { result = hr; break; }
             IWICMetadataReader_ *c = as_reader(v);
             if (last) {
-                if (c) { if (out) *out = wic_pv_unknown(make_nested(c, loc + u"/" + idq)); wic_pv_clear(&v); }
-                else if (out) *out = v;
+                if (c) {
+                    if (out) *out = wic_pv_unknown(make_nested(c, loc + u"/" + idq));
+                    c->Release();
+                    wic_pv_clear(&v);
+                } else if (out) *out = v;
                 else wic_pv_clear(&v);
                 result = S_OK;
                 break;
             }
             if (!c) { wic_pv_clear(&v); result = WINCODEC_ERR_PROPERTYNOTFOUND; break; }
-            c->AddRef(); wic_pv_clear(&v);
+            wic_pv_clear(&v);
             loc += u"/" + idq;
             cur->Release();
-            cur = c;
+            cur = c;   /* adopts as_reader's reference */
         }
         if (cur) cur->Release();
         return result;
@@ -809,7 +871,7 @@ public:
             for (UINT i = 0; i < n; i++) {
                 PROPVARIANT id, v; memset(&id, 0, sizeof id); memset(&v, 0, sizeof v);
                 if (r->GetValueByIndex(i, nullptr, &id, &v) != S_OK) continue;
-                if (IWICMetadataReader_ *c = as_reader(v)) { GUID f = {}; c->GetMetadataFormat(&f); en->s.push_back(u"/" + short_name(f)); }
+                if (IWICMetadataReader_ *c = as_reader(v)) { GUID f = {}; c->GetMetadataFormat(&f); c->Release(); en->s.push_back(u"/" + short_name(f)); }
                 else en->s.push_back(u"/" + id_to_query(id));
                 wic_pv_clear(&id); wic_pv_clear(&v);
             }
@@ -850,8 +912,13 @@ public:
 class QueryWriter final : public tt::Com<QueryWriter, IWICMetadataQueryWriter_> {
 public:
     GUID container;
+    IWICMetadataBlockWriter_ *block_writer = nullptr;
     std::vector<std::pair<std::u16string, PROPVARIANT>> items;
-    ~QueryWriter() { for (auto &i : items) wic_pv_clear(&i.second); }
+    ~QueryWriter()
+    {
+        if (block_writer) block_writer->Release();
+        for (auto &i : items) wic_pv_clear(&i.second);
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICMetadataQueryWriter, &IID_IWICMetadataQueryReader }); }
     HRESULT WINAPI GetContainerFormat(GUID *g) override { if (!g) return E_INVALIDARG; *g = container; return S_OK; }
     HRESULT WINAPI GetLocation(UINT cch, WCHAR *s, UINT *actual) override
@@ -862,6 +929,14 @@ public:
     HRESULT WINAPI GetMetadataByName(const WCHAR *name, PROPVARIANT *v) override
     {
         if (!name) return E_INVALIDARG;
+        if (block_writer) {
+            IWICMetadataQueryReader_ *qr = nullptr;
+            HRESULT hr = wic_query_reader_from_block_reader(block_writer, &qr);
+            if (FAILED(hr)) return hr;
+            hr = qr->GetMetadataByName(name, v);
+            qr->Release();
+            return hr;
+        }
         for (auto &i : items)
             if (!wcsicmp_((const WCHAR *)i.first.c_str(), name)) return v ? wic_pv_copy(v, &i.second) : S_OK;
         return WINCODEC_ERR_PROPERTYNOTFOUND;
@@ -869,15 +944,140 @@ public:
     HRESULT WINAPI GetEnumerator(IEnumString_ **e) override
     {
         if (!e) return E_INVALIDARG;
+        if (block_writer) {
+            IWICMetadataQueryReader_ *qr = nullptr;
+            HRESULT hr = wic_query_reader_from_block_reader(block_writer, &qr);
+            if (FAILED(hr)) return hr;
+            hr = qr->GetEnumerator(e);
+            qr->Release();
+            return hr;
+        }
         EnumStrings *en = new EnumStrings();
         for (auto &i : items) en->s.push_back(i.first);
         *e = en;
         return S_OK;
     }
+    IWICMetadataWriter_ *find_root_writer(const GUID &fmt, int idx, UINT *out_idx) const
+    {
+        UINT cnt = 0;
+        if (FAILED(block_writer->GetCount(&cnt))) return nullptr;
+        int k = 0;
+        for (UINT i = 0; i < cnt; i++) {
+            IWICMetadataWriter_ *w = nullptr;
+            if (SUCCEEDED(block_writer->GetWriterByIndex(i, &w)) && w) {
+                GUID f = {};
+                w->GetMetadataFormat(&f);
+                if (f == fmt && k++ == idx) { if (out_idx) *out_idx = i; return w; }
+                w->Release();
+            }
+        }
+        return nullptr;
+    }
+    static IWICMetadataWriter_ *find_child_writer(IWICMetadataWriter_ *parent, const GUID &fmt, int idx)
+    {
+        UINT cnt = 0;
+        if (FAILED(parent->GetCount(&cnt))) return nullptr;
+        int k = 0;
+        for (UINT i = 0; i < cnt; i++) {
+            PROPVARIANT iv = {};
+            if (parent->GetValueByIndex(i, nullptr, nullptr, &iv) == S_OK) {
+                if (iv.vt == VT_UNKNOWN && iv.punkVal) {
+                    IWICMetadataWriter_ *cw = nullptr;
+                    if (((tt::IUnknown *)iv.punkVal)->QueryInterface(IID_IWICMetadataWriter, (void **)&cw) == S_OK) {
+                        GUID cf = {};
+                        cw->GetMetadataFormat(&cf);
+                        if (cf == fmt && k++ == idx) { wic_pv_clear(&iv); return cw; }
+                        cw->Release();
+                    }
+                }
+                wic_pv_clear(&iv);
+            }
+        }
+        return nullptr;
+    }
     HRESULT WINAPI SetMetadataByName(const WCHAR *name, const PROPVARIANT *v) override
     {
         if (!name || !v) return E_INVALIDARG;
         if (name[0] != '/') return WINCODEC_ERR_PROPERTYNOTSUPPORTED;
+        if (block_writer) {
+            const char16_t *p = (const char16_t *)name + 1;
+            QElem e;
+            HRESULT hr = parse_elem(p, e);
+            if (FAILED(hr)) { wic_pv_clear(&e.id); return hr; }
+            if (*p && *p != '/') { wic_pv_clear(&e.id); return WINCODEC_ERR_INVALIDQUERYREQUEST; }
+            GUID root_fmt = {};
+            if (e.is_id || !wic_short_name_to_guid((const WCHAR *)e.name.c_str(), e.name.size(), &root_fmt)) {
+                wic_pv_clear(&e.id);
+                return WINCODEC_ERR_PROPERTYNOTSUPPORTED;
+            }
+            wic_pv_clear(&e.id);
+            UINT match_idx = 0;
+            IWICMetadataWriter_ *cur = find_root_writer(root_fmt, e.index, &match_idx);
+            if (!*p) {
+                if (v->vt == VT_UNKNOWN && v->punkVal) {
+                    IWICMetadataWriter_ *nw = nullptr;
+                    if (((tt::IUnknown *)v->punkVal)->QueryInterface(IID_IWICMetadataWriter, (void **)&nw) == S_OK) {
+                        hr = cur ? block_writer->SetWriterByIndex(match_idx, nw) : block_writer->AddWriter(nw);
+                        nw->Release();
+                        if (cur) cur->Release();
+                        return hr;
+                    }
+                }
+                if (!cur) {
+                    if (e.index != 0) return WINCODEC_ERR_PROPERTYNOTFOUND;
+                    hr = wic_create_metadata_writer(&root_fmt, nullptr, 0, &cur);
+                    if (FAILED(hr)) return hr;
+                    hr = block_writer->AddWriter(cur);
+                    cur->Release();
+                    return hr;
+                }
+                cur->Release();
+                return S_OK;
+            }
+            if (!cur) {
+                if (e.index != 0) return WINCODEC_ERR_PROPERTYNOTFOUND;
+                hr = wic_create_metadata_writer(&root_fmt, nullptr, 0, &cur);
+                if (FAILED(hr)) return hr;
+                hr = block_writer->AddWriter(cur);
+                if (FAILED(hr)) { cur->Release(); return hr; }
+            }
+            while (*p == '/') {
+                p++;
+                QElem se;
+                hr = parse_elem(p, se);
+                if (FAILED(hr)) { wic_pv_clear(&se.id); cur->Release(); return hr; }
+                if (*p && *p != '/') { wic_pv_clear(&se.id); cur->Release(); return WINCODEC_ERR_INVALIDQUERYREQUEST; }
+                if (*p == '/') {
+                    GUID cf = {};
+                    IWICMetadataWriter_ *child = nullptr;
+                    if (!se.is_id && wic_short_name_to_guid((const WCHAR *)se.name.c_str(), se.name.size(), &cf)) {
+                        child = find_child_writer(cur, cf, se.index);
+                        if (!child && se.index == 0) {
+                            hr = wic_create_metadata_writer(&cf, nullptr, 0, &child);
+                            if (SUCCEEDED(hr)) {
+                                PROPVARIANT id = wic_pv_wstr((const WCHAR *)se.name.c_str());
+                                PROPVARIANT uv = {}; uv.vt = VT_UNKNOWN; uv.punkVal = child;
+                                hr = cur->SetValue(nullptr, &id, &uv);
+                                wic_pv_clear(&id);
+                                if (FAILED(hr)) { child->Release(); child = nullptr; }
+                            }
+                        }
+                    }
+                    wic_pv_clear(&se.id);
+                    if (!child) { cur->Release(); return FAILED(hr) ? hr : WINCODEC_ERR_PROPERTYNOTFOUND; }
+                    cur->Release();
+                    cur = child;
+                    continue;
+                }
+                if (!se.is_id) se.id = wic_pv_wstr((const WCHAR *)se.name.c_str());
+                hr = cur->SetValue(nullptr, &se.id, v);
+                wic_pv_clear(&se.id);
+                cur->Release();
+                return hr;
+            }
+            cur->Release();
+            return WINCODEC_ERR_INVALIDQUERYREQUEST;
+        }
         PROPVARIANT c;
         HRESULT hr = wic_pv_copy(&c, v);
         if (FAILED(hr)) return hr;
@@ -889,6 +1089,49 @@ public:
     HRESULT WINAPI RemoveMetadataByName(const WCHAR *name) override
     {
         if (!name) return E_INVALIDARG;
+        if (block_writer) {
+            const char16_t *p = (const char16_t *)name;
+            if (*p != '/') return WINCODEC_ERR_PROPERTYNOTSUPPORTED;
+            p++;
+            QElem e;
+            HRESULT hr = parse_elem(p, e);
+            if (FAILED(hr)) { wic_pv_clear(&e.id); return hr; }
+            if (*p && *p != '/') { wic_pv_clear(&e.id); return WINCODEC_ERR_INVALIDQUERYREQUEST; }
+            GUID root_fmt = {};
+            if (e.is_id || !wic_short_name_to_guid((const WCHAR *)e.name.c_str(), e.name.size(), &root_fmt)) {
+                wic_pv_clear(&e.id);
+                return WINCODEC_ERR_PROPERTYNOTFOUND;
+            }
+            wic_pv_clear(&e.id);
+            UINT match_idx = 0;
+            IWICMetadataWriter_ *cur = find_root_writer(root_fmt, e.index, &match_idx);
+            if (!cur) return WINCODEC_ERR_PROPERTYNOTFOUND;
+            if (!*p) { cur->Release(); return block_writer->RemoveWriterByIndex(match_idx); }
+            while (*p == '/') {
+                p++;
+                QElem se;
+                hr = parse_elem(p, se);
+                if (FAILED(hr)) { wic_pv_clear(&se.id); cur->Release(); return hr; }
+                if (*p && *p != '/') { wic_pv_clear(&se.id); cur->Release(); return WINCODEC_ERR_INVALIDQUERYREQUEST; }
+                if (*p == '/') {
+                    GUID cf = {};
+                    IWICMetadataWriter_ *child = (!se.is_id && wic_short_name_to_guid((const WCHAR *)se.name.c_str(), se.name.size(), &cf))
+                                                 ? find_child_writer(cur, cf, se.index) : nullptr;
+                    wic_pv_clear(&se.id);
+                    cur->Release();
+                    if (!child) return WINCODEC_ERR_PROPERTYNOTFOUND;
+                    cur = child;
+                    continue;
+                }
+                if (!se.is_id) se.id = wic_pv_wstr((const WCHAR *)se.name.c_str());
+                hr = cur->RemoveValue(nullptr, &se.id);
+                wic_pv_clear(&se.id);
+                cur->Release();
+                return hr;
+            }
+            cur->Release();
+            return WINCODEC_ERR_INVALIDQUERYREQUEST;
+        }
         for (size_t k = 0; k < items.size(); k++)
             if (!wcsicmp_((const WCHAR *)items[k].first.c_str(), name)) { wic_pv_clear(&items[k].second); items.erase(items.begin() + k); return S_OK; }
         return WINCODEC_ERR_PROPERTYNOTFOUND;
@@ -900,6 +1143,7 @@ IWICMetadataReader_ *wic_meta_reader(const GUID &fmt, std::vector<wic_item> item
 {
     MetaReader *r = new MetaReader();
     r->fmt = fmt; r->items = std::move(items);
+    if (const GUID *c = find_reader_clsid(fmt)) { r->clsid = *c; r->has_clsid = true; }
     return r;
 }
 IWICMetadataQueryReader_ *wic_query_reader(const GUID &container, std::vector<IWICMetadataReader_ *> blocks)
@@ -1268,11 +1512,19 @@ public:
 
 template <size_t I> static HRESULT meta_handler_class(const GUID &iid, void **out)
 {
+    if (!out) return E_POINTER;
     MetaReader *r = make_handler(&meta_handlers[I]);
     HRESULT hr = r->QueryInterface(iid, out);
     r->Release();
     return hr;
 }
+}
+
+static const GUID *find_reader_clsid(const GUID &fmt)
+{
+    for (const auto &h : meta_handlers)
+        if (!h.writer && *h.fmt == fmt) return h.clsid;
+    return nullptr;
 }
 
 TT_COM_CLASS(wic_meta_unknown_r,  CLSID_WICUnknownMetadataReader,    meta_handler_class<0>)
@@ -1443,6 +1695,10 @@ HRESULT wic_query_writer_from_block_writer(IWICMetadataBlockWriter_ *bw, IWICMet
     GUID container = {};
     HRESULT hr = bw->GetContainerFormat(&container);
     if (FAILED(hr)) return hr;
-    *out = wic_query_writer(container);
+    QueryWriter *q = new QueryWriter();
+    q->container = container;
+    bw->AddRef();
+    q->block_writer = bw;
+    *out = q;
     return S_OK;
 }
