@@ -839,6 +839,7 @@ static int kuser_child(void)
 #define DRV_QUERYFUNCTIONINSTANCEID_ 0x811
 #define DRV_QUERYFUNCTIONINSTANCEIDSIZE_ 0x812
 #define DRVM_MAPPER_PREFERRED_GET_ 0x2015
+#define DRVM_MAPPER_CONSOLEVOICECOM_GET_ 0x2017
 static void test_wave_messages(void)
 {
     DWORD pref = 0x55, st = 0x55; ULONG size = 0; WCHAR buf[512], *mmid = NULL;
@@ -847,8 +848,14 @@ static void test_wave_messages(void)
           (nout ? MMSYSERR_NOERROR : MMSYSERR_NODRIVER) && (nout ? pref < nout : pref == (DWORD)-1) && st == 0);
     CHECK(waveOutMessage((HWAVEOUT)(ULONG_PTR)WAVE_MAPPER, DRVM_MAPPER_PREFERRED_GET_, 0, (DWORD_PTR)&st) == MMSYSERR_INVALPARAM);
     CHECK(waveOutMessage((HWAVEOUT)(ULONG_PTR)WAVE_MAPPER, DRVM_MAPPER_PREFERRED_GET_, (DWORD_PTR)&pref, 0) == MMSYSERR_INVALPARAM);
-    pref = 0x55;
+    pref = 0x55; st = 0x55;
+    CHECK(waveOutMessage((HWAVEOUT)(ULONG_PTR)WAVE_MAPPER, DRVM_MAPPER_CONSOLEVOICECOM_GET_, (DWORD_PTR)&pref, (DWORD_PTR)&st) ==
+          (nout ? MMSYSERR_NOERROR : MMSYSERR_NODRIVER) && (nout ? pref < nout : pref == (DWORD)-1) && st == 0);
+    pref = 0x55; st = 0x55;
     CHECK(waveInMessage((HWAVEIN)(ULONG_PTR)WAVE_MAPPER, DRVM_MAPPER_PREFERRED_GET_, (DWORD_PTR)&pref, (DWORD_PTR)&st) ==
+          (nin ? MMSYSERR_NOERROR : MMSYSERR_NODRIVER) && (nin ? pref < nin : pref == (DWORD)-1));
+    pref = 0x55; st = 0x55;
+    CHECK(waveInMessage((HWAVEIN)(ULONG_PTR)WAVE_MAPPER, DRVM_MAPPER_CONSOLEVOICECOM_GET_, (DWORD_PTR)&pref, (DWORD_PTR)&st) ==
           (nin ? MMSYSERR_NOERROR : MMSYSERR_NODRIVER) && (nin ? pref < nin : pref == (DWORD)-1));
     CHECK(waveOutMessage((HWAVEOUT)(ULONG_PTR)0x1234, DRV_QUERYMAPPABLE_, 0, 0) == MMSYSERR_INVALHANDLE);   /* neither a device nor a handle */
     CHECK(waveOutMessage((HWAVEOUT)(ULONG_PTR)WAVE_MAPPER, 0x4000, 0, 0) == MMSYSERR_NOTSUPPORTED);
