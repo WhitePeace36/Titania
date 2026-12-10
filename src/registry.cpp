@@ -683,10 +683,11 @@ uint64_t load_text(Key *root, const char *path, bool live = false, bool *saw_sd 
         while (n && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = 0;
         return true;
     };
-    bool wine = false;   /* a file Wine wrote: names are escaped in its way */
+    bool wine = false, ours = false;   /* wine: Wine's escapes and #time; ours: Titania wrote it (#link) */
     std::string whole;
     while (next()) {
         const char *line = buf;
+        if (!strncmp(line, "TITANIA REGISTRY 1", 18) || !strncmp(line, "#titania-epoch=", 15)) ours = true;
         if ((line[0] == '"' || line[0] == '@') && buf[n - 1] == '\\') {   /* Wine's long binary data goes on in the next lines */
             whole.clear();
             for (;;) {
@@ -718,7 +719,7 @@ uint64_t load_text(Key *root, const char *path, bool live = false, bool *saw_sd 
         } else if (!strncmp(line, "#class=\"", 8) && cur) {
             const char *p = line + 8;
             cur->cls = wine_unescape(&p);
-        } else if (!strcmp(line, "#link") && cur) {
+        } else if (!strcmp(line, "#link") && cur && ours) {
             cur->link = have_links = true;
         } else if ((line[0] == '"' || (line[0] == '@' && line[1] == '=')) && cur) {   /* '@': Wine's default value */
             const char *p = line + 1;
