@@ -4401,8 +4401,11 @@ static void fls_block_unlink(void **values)
     pthread_mutex_unlock(&fls_list_lock);
 }
 
+static WINAPI __attribute__((noinline, cold)) void **ms_fls_block_new(void);
+
 static WINAPI DWORD tt_FlsAlloc(fls_cb_t cb)
 {
+    if (!fls_values && !ms_fls_block_new()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0xFFFFFFFF; }
     pthread_mutex_lock(&tls_lock);
     for (DWORD i = 1; i < FLS_MAX; i++) if (!fls_used[i]) { fls_used[i] = 1; fls_cbs[i] = cb; pthread_mutex_unlock(&tls_lock); return i; }
     pthread_mutex_unlock(&tls_lock);
