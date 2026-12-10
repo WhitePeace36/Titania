@@ -17,6 +17,7 @@
  *   \Network Interface(<iface|*>)
  */
 #include "titania.h"
+#include "proclist.h"
 #include "fingerprint.h"
 #include <algorithm>
 #include <ctype.h>
@@ -39,7 +40,6 @@
 
 extern void tt_commit_kb(unsigned long long *charge, unsigned long long *limit); /* ntdll_sysinfo.cpp */
 
-extern std::vector<DWORD> tt_visible_pids(void);   /* proclist.cpp: the processes every enumeration reports */
 namespace {
 
 typedef LONG PDH_STATUS;
@@ -765,19 +765,18 @@ struct proc_info {
     uint32_t handles = 0;
 };
 
-std::string current_win_proc_name()
+/* an instance is named by its image's base name without .exe (bug: other processes' by their Linux task name) */
+std::string image_instance(const std::string &image)
 {
-    if (tt_main_module && tt_main_module->name[0]) {
-        std::string n = tt_main_module->name;
-        if (n.size() > 4 && !strcasecmp(n.c_str() + n.size() - 4, ".exe"))
-            n.resize(n.size() - 4);
-        if (!n.empty()) return n;
-    }
-    return "System";
+    size_t s = image.find_last_of("\\/");
+    std::string n = s == std::string::npos ? image : image.substr(s + 1);
+    if (n.size() > 4 && !strcasecmp(n.c_str() + n.size() - 4, ".exe")) n.resize(n.size() - 4);
+    return n.empty() ? "System" : n;
 }
 
-bool read_single_proc(pid_t pid, proc_info &pi, bool count_fds)
+bool read_single_proc(const tt_procinfo &listed, proc_info &pi)
 {
+    pid_t pid = (pid_t)listed.pid;
     char path[64];
     snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
     FILE *f = fopen(path, "re");
@@ -792,8 +791,7 @@ bool read_single_proc(pid_t pid, proc_info &pi, bool count_fds)
     char *rp = strrchr(buf, ')');
     if (!lp || !rp || rp <= lp) return false;
     pi.pid = pid;
-    if (pid == getpid()) pi.name = current_win_proc_name();
-    else pi.name.assign(lp + 1, (size_t)(rp - lp - 1));
+    pi.name = image_instance(listed.image);
 
     /* Fields after ') ': state(3), ppid(4), pgrp(5), session(6), tty(7), tpgid(8), flags(9),
      * minflt(10), cminflt(11), majflt(12), cmajflt(13), utime(14), stime(15), cutime(16), cstime(17),
@@ -844,42 +842,22 @@ bool read_single_proc(pid_t pid, proc_info &pi, bool count_fds)
     if (!pi.rss_anon) pi.rss_anon = pi.vm_rss;
     if (!pi.vm_data) pi.vm_data = pi.rss_anon;
 
-    if (count_fds) {
-        snprintf(path, sizeof(path), "/proc/%d/fd", (int)pid);
-        DIR *d = opendir(path);
-        if (d) {
-            uint32_t cnt = 0;
-            struct dirent *de;
-            while ((de = readdir(d)) != nullptr) {
-                if (de->d_name[0] != '.') cnt++;
-            }
-            closedir(d);
-            pi.handles = cnt;
-        }
-    }
+    DWORD handles;
+    pi.threads = (uint32_t)tt_process_threads(listed, &handles).size();
+    pi.handles = handles;
     return true;
 }
 
-std::vector<proc_info> enumerate_procs(bool include_details, size_t max_procs = 2048)
+/* the processes a program can see, this one first (bug, topic 581: every process of the host was an instance) */
+std::vector<proc_info> enumerate_procs()
 {
+    const size_t max_procs = 2048;
     std::vector<proc_info> out;
     std::unordered_map<std::string, int> name_counts;
-    pid_t self_pid = getpid();
-    {
-        proc_info self_pi;
-        if (read_single_proc(self_pid, self_pi, include_details)) {
-            std::string lower = self_pi.name;
-            for (char &ch : lower) ch = (char)tolower((unsigned char)ch);
-            name_counts[lower]++;
-            out.push_back(std::move(self_pi));
-        }
-    }
-    /* the other processes a program can see (proclist.cpp). Bug (topic 581): every process of the host was an instance */
-    for (DWORD pid : tt_visible_pids()) {
+    for (const tt_procinfo &p : tt_visible_processes()) {
         if (out.size() >= max_procs) break;
-        if (pid == (DWORD)self_pid) continue;
         proc_info pi;
-        if (!read_single_proc((pid_t)pid, pi, false)) continue;
+        if (!read_single_proc(p, pi)) continue;
         std::string lower = pi.name;
         for (char &ch : lower) ch = (char)tolower((unsigned char)ch);
         int idx = name_counts[lower]++;
@@ -973,7 +951,7 @@ std::vector<std::string> enumerate_instances_for_object(const std::string &obj_n
         for (size_t i = 0; i < ncpu; i++) insts.push_back(std::to_string(i));
     } else if (!strcasecmp(obj_name.c_str(), "Process")) {
         insts.push_back("_Total");
-        auto procs = enumerate_procs(false);
+        auto procs = enumerate_procs();
         for (const auto &p : procs) insts.push_back(p.name);
     } else if (!strcasecmp(obj_name.c_str(), "PhysicalDisk") || !strcasecmp(obj_name.c_str(), "LogicalDisk")) {
         insts.push_back("_Total");
@@ -1225,15 +1203,11 @@ bool sample_one_instance(const counter_desc *desc, const std::string &inst_name,
         raw.FirstValue = (running > cpus && cpus > 0) ? (LONGLONG)(running - cpus) : 0;
         return true;
     }
-    case K_SYS_PROCESSES: {
-        if (!cache.have_procs) { cache.procs = enumerate_procs(false); cache.have_procs = true; }
-        raw.FirstValue = (LONGLONG)cache.procs.size();
-        return true;
-    }
+    case K_SYS_PROCESSES:
     case K_SYS_THREADS: {
-        int running = 0, total = 0;
-        read_loadavg_tasks(&running, &total);
-        raw.FirstValue = (LONGLONG)total;
+        DWORD processes, threads, handles;
+        tt_visible_totals(&processes, &threads, &handles);
+        raw.FirstValue = (LONGLONG)(desc->kind == K_SYS_THREADS ? threads : processes);
         return true;
     }
     case K_SYS_UPTIME:
@@ -1258,7 +1232,7 @@ bool sample_one_instance(const counter_desc *desc, const std::string &inst_name,
     case K_PROC_HANDLES:
     case K_PROC_CPU_TIME:
     case K_PROC_ELAPSED: {
-        if (!cache.have_procs) { cache.procs = enumerate_procs(true); cache.have_procs = true; }
+        if (!cache.have_procs) { cache.procs = enumerate_procs(); cache.have_procs = true; }
         proc_info agg;
         bool is_total = inst_name.empty() || !strcasecmp(inst_name.c_str(), "_Total");
         bool matched = false;

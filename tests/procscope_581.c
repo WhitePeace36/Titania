@@ -1,13 +1,21 @@
 /* Topic 581: one world of processes. Every process id an enumeration reports (EnumProcesses, Toolhelp,
  * NtQuerySystemInformation, WTSEnumerateProcesses) opens or is protected (ERROR_ACCESS_DENIED); every other id is
  * no process (ERROR_INVALID_PARAMETER / STATUS_INVALID_CID), also the id of a live process of the host. The same
- * for thread ids. Bug: OpenProcess opened every live host pid, an anti-cheat's pid sweep found "hidden" processes. */
+ * for thread ids. Bug: OpenProcess opened every live host pid, an anti-cheat's pid sweep found "hidden" processes.
+ * "host PID": PID is a host process shown as a process (tests/steambridge.sh: the Steam client): it can be asked, and
+ * nothing here may end, stop, change or read it. "window CLASS 1|0": tests/procscope_prefix.sh. */
+#define COBJMACROS
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
 #include <windows.h>
 #include <tlhelp32.h>
+#include <iphlpapi.h>
+#include <pdh.h>
+#include <wbemidl.h>
 
 typedef LONG NTSTATUS_;
 static int fails;
@@ -16,7 +24,6 @@ static int fails;
 #define ST_ACCESS_DENIED ((NTSTATUS_)0xC0000022L)
 #define MAXP 256
 #define MAXT 4096
-#define SCAN 65536u
 
 typedef struct { ULONG Length; HANDLE Root; void *Name; ULONG Attributes; void *Sd, *Qos; } OA_;
 typedef struct { HANDLE UniqueProcess, UniqueThread; } CID_;
@@ -24,6 +31,8 @@ static NTSTATUS_ (WINAPI *pNtOpenProcess)(HANDLE *, DWORD, OA_ *, CID_ *);
 static NTSTATUS_ (WINAPI *pNtOpenThread)(HANDLE *, DWORD, OA_ *, CID_ *);
 static NTSTATUS_ (WINAPI *pNtQSI)(ULONG, void *, ULONG, ULONG *);
 static BOOL (WINAPI *pEnumProcesses)(DWORD *, DWORD, DWORD *);
+
+static NTSTATUS_ (WINAPI *pNtGetNextProcess)(HANDLE, DWORD, ULONG, ULONG, HANDLE *);
 
 static int has(const DWORD *v, int n, DWORD x) { for (int i = 0; i < n; i++) if (v[i] == x) return 1; return 0; }
 static int same_set(const DWORD *a, int na, const DWORD *b, int nb)
@@ -114,9 +123,181 @@ static int check_unlisted(DWORD pid)
     return !bad;
 }
 
+/* the numeric names of Z:\proc: the live processes of the host (as far as the sandbox shows them) */
+static int host_pids(DWORD *out, int max)
+{
+    WIN32_FIND_DATAA fd;
+    int n = 0;
+    HANDLE f = FindFirstFileA("Z:\\proc\\*", &fd);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    do { char *e; DWORD v = strtoul(fd.cFileName, &e, 10); if (v && !*e && n < max) out[n++] = v; } while (FindNextFileA(f, &fd));
+    FindClose(f);
+    return n;
+}
+#define GETP(m, f) ((void *)GetProcAddress(LoadLibraryA(m), f))
+static const char *basename_of(const char *p) { const char *b = strrchr(p, '\\'); return b ? b + 1 : p; }
+
+/* every other door: a pid that is no process of a program is none here either. listed: the enumerations' set */
+static void check_doors(const DWORD *E, int nE, DWORD child, const char *exe, DWORD none)
+{
+    BOOL (WINAPI *attach)(DWORD) = GETP("kernel32.dll", "AttachConsole");
+    NTSTATUS_ (WINAPI *qdi)(ULONG, ULONG, void *) = GETP("ntdll.dll", "RtlQueryProcessDebugInformation");
+    void *(WINAPI *mkdi)(ULONG, BOOL) = GETP("ntdll.dll", "RtlCreateQueryDebugBuffer");
+    NTSTATUS_ (WINAPI *rmdi)(void *) = GETP("ntdll.dll", "RtlDestroyQueryDebugBuffer");
+    BOOL (WINAPI *wtsterm)(HANDLE, DWORD, DWORD) = GETP("wtsapi32.dll", "WTSTerminateProcess");
+    SetLastError(0); CHECK(!DebugActiveProcess(none) && GetLastError() == ERROR_INVALID_PARAMETER);
+    FreeConsole();
+    SetLastError(0); CHECK(!attach(none) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0); CHECK(!AllowSetForegroundWindow(none) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0); CHECK(AllowSetForegroundWindow(child) || GetLastError() != ERROR_INVALID_PARAMETER);
+    SetLastError(0); CHECK(!wtsterm(NULL, none, 0) && GetLastError() == (none == 1 ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER));
+    SetLastError(0); CHECK(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, none) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
+    void *b = mkdi(0, FALSE);
+    CHECK(b != NULL);
+    if (b) { CHECK(qdi(none, 1, b) == ST_INVALID_CID); rmdi(b); }
+    /* (a bad pointer, not NULL: EnumProcesses wrote through it) */
+    DWORD cb = 0, one;
+    SetLastError(0); CHECK(!pEnumProcesses((DWORD *)(ULONG_PTR)0x10, sizeof one, &cb) && GetLastError() == ERROR_NOACCESS);
+    SetLastError(0); CHECK(!pEnumProcesses(&one, sizeof one, (DWORD *)(ULONG_PTR)0x10) && GetLastError() == ERROR_NOACCESS);
+
+    MIB_TCPROW_OWNER_MODULE row; memset(&row, 0, sizeof row);
+    BYTE info[4096]; DWORD size = sizeof info;
+    row.dwOwningPid = none;
+    CHECK(GetOwnerModuleFromTcpEntry(&row, TCPIP_OWNER_MODULE_INFO_BASIC, info, &size) == ERROR_NOT_FOUND);
+    row.dwOwningPid = child; size = sizeof info;
+    CHECK(!GetOwnerModuleFromTcpEntry(&row, TCPIP_OWNER_MODULE_INFO_BASIC, info, &size));
+
+    /* NtGetNextProcess walks the same set */
+    DWORD W[MAXP]; int nW = 0;
+    HANDLE h = NULL, next;
+    NTSTATUS_ st;
+    while (!(st = pNtGetNextProcess(h, PROCESS_QUERY_LIMITED_INFORMATION, 0, 0, &next)) && nW < MAXP) { if (h) CloseHandle(h); h = next; W[nW++] = GetProcessId(h); }
+    if (h) CloseHandle(h);
+    CHECK(st == (NTSTATUS_)0x8000001AL /* STATUS_NO_MORE_ENTRIES */ && same_set(W, nW, E, nE));
+
+    /* the counters and their instances: the processes of the list, under their Windows names */
+    PDH_HQUERY q; PDH_HCOUNTER c, cp; PDH_FMT_COUNTERVALUE v;
+    CHECK(!PdhOpenQueryA(NULL, 0, &q));
+    CHECK(!PdhAddEnglishCounterA(q, "\\System\\Processes", 0, &c) && !PdhAddEnglishCounterA(q, "\\Process(procscope_581#1)\\ID Process", 0, &cp));
+    CHECK(!PdhCollectQueryData(q));
+    CHECK(!PdhGetFormattedCounterValue(c, PDH_FMT_LONG, NULL, &v) && v.longValue == nE);
+    CHECK(!PdhGetFormattedCounterValue(cp, PDH_FMT_LONG, NULL, &v) && (DWORD)v.longValue == child);
+    PdhCloseQuery(q);
+    BOOL (WINAPI *perf)(void *, DWORD) = GETP("kernel32.dll", "K32GetPerformanceInfo");
+    DWORD pi[32]; memset(pi, 0, sizeof pi);
+    const int pcount = sizeof(void *) == 8 ? 23 : 12;   /* PERFORMANCE_INFORMATION.ProcessCount, after HandleCount */
+    CHECK(perf(pi, sizeof(void *) == 8 ? 104 : 56) && (int)pi[pcount] == nE && pi[pcount + 1] >= (DWORD)nE && pi[pcount + 1] < 2000);
+
+    /* the Restart Manager: who has this program's file open: us and the child, by its Windows name */
+    typedef struct { DWORD pid; FILETIME start; WCHAR app[256], svc[64]; int type; ULONG status; DWORD session; BOOL restartable; } RMPI;
+    DWORD (WINAPI *rmstart)(DWORD *, DWORD, WCHAR *) = GETP("rstrtmgr.dll", "RmStartSession");
+    DWORD (WINAPI *rmreg)(DWORD, UINT, const WCHAR **, UINT, void *, UINT, void *) = GETP("rstrtmgr.dll", "RmRegisterResources");
+    DWORD (WINAPI *rmlist)(DWORD, UINT *, UINT *, RMPI *, DWORD *) = GETP("rstrtmgr.dll", "RmGetList");
+    DWORD (WINAPI *rmend)(DWORD) = GETP("rstrtmgr.dll", "RmEndSession");
+    DWORD ses = 0, reasons = 0; WCHAR key[64], wexe[MAX_PATH]; const WCHAR *files[1] = { wexe };
+    static RMPI rp[32]; UINT need = 0, nrp = 32;
+    MultiByteToWideChar(CP_ACP, 0, exe, -1, wexe, MAX_PATH);
+    CHECK(!rmstart(&ses, 0, key) && !rmreg(ses, 1, files, 0, NULL, 0, NULL) && !rmlist(ses, &need, &nrp, rp, &reasons));
+    int saw = 0;
+    for (UINT i = 0; i < nrp && i < 32; i++) {
+        char name[600];
+        WideCharToMultiByte(CP_UTF8, 0, rp[i].app, -1, name, sizeof name, NULL, NULL);
+        CHECK(has(E, nE, rp[i].pid));
+        if (rp[i].pid == child) { saw = 1; if (lstrcmpiA(name, basename_of(exe))) { printf("FAIL: the Restart Manager calls the child %s\n", name); fails++; } }
+    }
+    CHECK(saw);
+    rmend(ses);
+
+    /* WMI: Win32_Process's rows */
+    IWbemLocator *loc; IWbemServices *svc; IEnumWbemClassObject *en; IWbemClassObject *o; ULONG got;
+    CHECK(!CoInitializeEx(NULL, COINIT_MULTITHREADED));
+    if (CoCreateInstance(&CLSID_WbemLocator, NULL, CLSCTX_INPROC_SERVER, &IID_IWbemLocator, (void **)&loc)) { CHECK(!"WbemLocator"); return; }
+    BSTR ns = SysAllocString(L"ROOT\\CIMV2"), wql = SysAllocString(L"WQL"), qs = SysAllocString(L"SELECT * FROM Win32_Process");
+    CHECK(!IWbemLocator_ConnectServer(loc, ns, NULL, NULL, NULL, 0, NULL, NULL, &svc));
+    CHECK(!IWbemServices_ExecQuery(svc, wql, qs, 0, NULL, &en));
+    int nm = 0; DWORD M[MAXP];
+    while (nm < MAXP && !IEnumWbemClassObject_Next(en, 5000, 1, &o, &got) && got) {
+        VARIANT x; VariantInit(&x);
+        CHECK(!IWbemClassObject_Get(o, L"ProcessId", 0, &x, NULL, NULL));
+        M[nm++] = (DWORD)x.lVal;
+        IWbemClassObject_Release(o);
+    }
+    CHECK(same_set(M, nm, E, nE));
+    IEnumWbemClassObject_Release(en); IWbemServices_Release(svc); IWbemLocator_Release(loc);
+    SysFreeString(ns); SysFreeString(wql); SysFreeString(qs);
+    CoUninitialize();
+}
+
+#define DENIED(c) do { SetLastError(0xdeadbeef); if ((c) || GetLastError() != ERROR_ACCESS_DENIED) { printf("FAIL line %d: %s: error %u\n", __LINE__, #c, (unsigned)GetLastError()); fails++; } } while (0)
+#define NTDENIED(c) do { NTSTATUS_ st_ = (c); if (st_ != ST_ACCESS_DENIED) { printf("FAIL line %d: %s: %#x\n", __LINE__, #c, (unsigned)st_); fails++; } } while (0)
+/* the host process pid is listed and answers; no call changes it */
+static int check_host(DWORD pid)
+{
+    static DWORD T[MAXP], tids[MAXT]; int nt;
+    const DWORD query = SYNCHRONIZE | READ_CONTROL | PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION;
+    CHECK(has(T, toolhelp_pids(T), pid));
+    CHECK(has(T, nt_pids(T, tids, &nt), pid));
+    HANDLE h = OpenProcess(query, FALSE, pid), d, nh;
+    DWORD code = 0;
+    CHECK(h && GetExitCodeProcess(h, &code) && code == STILL_ACTIVE && WaitForSingleObject(h, 0) == WAIT_TIMEOUT && GetProcessId(h) == pid);
+    check_listed(pid);
+    static const DWORD rights[] = { 0x1, 0x2, 0x8, 0x10, 0x20, 0x40, 0x80, 0x100, 0x200, 0x800, 0x2000, 0x10000, 0x40000, 0x80000, 0x410,
+        0x1FFFFF, 0x1F0FFF, 0x10000000, 0x40000000, 0x80000000, 0x02000001 };
+    for (unsigned i = 0; i < sizeof rights / sizeof *rights; i++) {
+        OA_ oa = { sizeof oa, 0, 0, 0, 0, 0 }; CID_ cid = { (HANDLE)(ULONG_PTR)pid, 0 };
+        DENIED(OpenProcess(rights[i], FALSE, pid));
+        NTDENIED(pNtOpenProcess(&nh, rights[i], &oa, &cid));
+        if (h) DENIED(DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &d, rights[i], FALSE, 0));
+    }
+    HANDLE m = OpenProcess(MAXIMUM_ALLOWED, FALSE, pid);
+    CHECK(m != NULL);
+    HANDLE s = NULL;
+    CHECK(DuplicateHandle(GetCurrentProcess(), h, GetCurrentProcess(), &s, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    HANDLE all[3] = { h, m, s };
+    for (int i = 0; i < 3; i++) {
+        HANDLE p = all[i];
+        BYTE buf[16]; SIZE_T n; DWORD old; DWORD_PTR aff = 1;
+        MEMORY_BASIC_INFORMATION mbi;
+        DENIED(TerminateProcess(p, 1));
+        NTDENIED((NTSTATUS_)((LONG (WINAPI *)(HANDLE, LONG))GETP("ntdll.dll", "NtTerminateProcess"))(p, 1));
+        NTDENIED((NTSTATUS_)((LONG (WINAPI *)(HANDLE))GETP("ntdll.dll", "NtSuspendProcess"))(p));
+        NTDENIED((NTSTATUS_)((LONG (WINAPI *)(HANDLE))GETP("ntdll.dll", "NtResumeProcess"))(p));
+        HANDLE job = CreateJobObjectW(NULL, NULL);
+        DENIED(AssignProcessToJobObject(job, p));
+        TerminateJobObject(job, 1);
+        CloseHandle(job);
+        DENIED(ReadProcessMemory(p, (void *)0x10000, buf, sizeof buf, &n));
+        DENIED(WriteProcessMemory(p, (void *)0x10000, buf, sizeof buf, &n));
+        DENIED(VirtualAllocEx(p, NULL, 4096, MEM_COMMIT, PAGE_READWRITE));
+        DENIED(VirtualProtectEx(p, (void *)0x10000, 4096, PAGE_READWRITE, &old));
+        DENIED(VirtualFreeEx(p, (void *)0x10000, 0, MEM_RELEASE));
+        DENIED(VirtualQueryEx(p, (void *)0x10000, &mbi, sizeof mbi) && GetLastError() != ERROR_ACCESS_DENIED);
+        DENIED(CreateRemoteThread(p, NULL, 0, (LPTHREAD_START_ROUTINE)(void *)Sleep, NULL, CREATE_SUSPENDED, NULL));
+        DENIED(SetPriorityClass(p, IDLE_PRIORITY_CLASS));
+        DENIED(SetProcessAffinityMask(p, aff));
+        DENIED(DuplicateHandle(p, (HANDLE)4, GetCurrentProcess(), &d, 0, FALSE, DUPLICATE_SAME_ACCESS));
+        DENIED(DebugBreakProcess(p));
+    }
+    DENIED(DebugActiveProcess(pid));
+    DENIED(((BOOL (WINAPI *)(HANDLE, DWORD, DWORD))GETP("wtsapi32.dll", "WTSTerminateProcess"))(NULL, pid, 1));
+    DENIED(OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    DENIED(OpenThread(THREAD_TERMINATE, FALSE, pid));
+    Sleep(50);
+    CHECK(WaitForSingleObject(h, 0) == WAIT_TIMEOUT && GetExitCodeProcess(h, &code) && code == STILL_ACTIVE);
+    for (int i = 0; i < 3; i++) if (all[i]) CloseHandle(all[i]);
+    printf(fails ? "HOST FAILED (%d)\n" : "HOST OK\n", fails);
+    return fails != 0;
+}
+
 int main(int argc, char **argv)
 {
-    if (argc > 1 && !strcmp(argv[1], "child")) { Sleep(120000); return 0; }
+    if (argc > 1 && !strcmp(argv[1], "child")) {
+        char e[MAX_PATH];
+        GetModuleFileNameA(NULL, e, sizeof e);
+        CreateFileA(e, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);   /* (for the Restart Manager) */
+        Sleep(120000);
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "spawner")) {   /* starts a process and ends at once: its exit code is that process's id */
         char c[MAX_PATH + 16], e[MAX_PATH];
         GetModuleFileNameA(NULL, e, sizeof e);
@@ -131,6 +312,16 @@ int main(int argc, char **argv)
     pNtQSI = (void *)GetProcAddress(nt, "NtQuerySystemInformation");
     pEnumProcesses = (void *)GetProcAddress(k32, "K32EnumProcesses");
     if (!pNtOpenProcess || !pNtOpenThread || !pNtQSI || !pEnumProcesses) { printf("FAIL: missing exports\n"); return 1; }
+    pNtGetNextProcess = (void *)GetProcAddress(nt, "NtGetNextProcess");
+    if (argc > 3 && !strcmp(argv[1], "window")) {   /* window CLASS 1|0: another process has such a window (waits for it), or there is none */
+        HWND w = NULL; int want = atoi(argv[3]);
+        for (int i = 0; i < 400 && !(w = FindWindowA(argv[2], NULL)) && want; i++) Sleep(50);
+        CHECK(!w == !want);
+        if (w) { DWORD p = 0; HANDLE h; CHECK(GetWindowThreadProcessId(w, &p) && (h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p))); }
+        printf(fails ? "WINDOW FAILED\n" : "WINDOW OK\n");
+        return fails != 0;
+    }
+    if (argc > 2 && !strcmp(argv[1], "host")) return check_host(strtoul(argv[2], NULL, 10));
     DWORD self = GetCurrentProcessId();
 
     /* a child, opened at once (before it can have registered anywhere), then visible in every list */
@@ -187,31 +378,43 @@ int main(int argc, char **argv)
     CHECK(nt_open_process(self, &nh) == 0 && nh);
     if (nh) CloseHandle(nh);
 
-    /* every listed pid, then every other id up to SCAN and the edges: consistent both ways */
-    int listed_open = 0, held = 0, probed = 0;
+    /* every listed pid; then every id that is none: the free ones around ours, and the live processes of the host that
+     * are no Windows processes (the sandbox's first process and whatever else Z:\proc shows) */
+    int listed_open = 0, held = 0, probed = 0, live = 0;
     for (int i = 0; i < nE; i++) check_listed(E[i]);
     for (int i = 0; i < nE; i++) { HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, E[i]); if (h) { listed_open++; CloseHandle(h); } }
     CHECK(listed_open >= 2);   /* this process and the child */
-    for (DWORD pid = 1; pid < SCAN && fails < 20; pid++) {
-        if (has(E, nE, pid)) continue;
-        probed++; held += check_unlisted(pid);
+    for (DWORD d = 1; d < 4096 && fails < 20; d++) {
+        const DWORD ids[3] = { d, self + d, self > d ? self - d : 0 };
+        for (int i = 0; i < 3; i++) if (ids[i] && !has(E, nE, ids[i])) { probed++; held += check_unlisted(ids[i]); }
     }
-    CHECK(probed > 60000 && held == probed);
+    CHECK(probed > 8000 && held == probed);
+    static DWORD host[4096];
+    int nhost = host_pids(host, 4096);
+    DWORD none = 0x7FFFFFFC;   /* no process: a live one of the host when there is one */
+    for (int i = 0; i < nhost && fails < 20; i++) if (!has(E, nE, host[i])) { live++; if (none == 0x7FFFFFFC) none = host[i]; check_unlisted(host[i]); }
+    printf("%d live processes of the host, %d of them no processes here\n", nhost, live);
     static const DWORD edges[] = { 0, 4, 0x7FFFFFFC, 0x80000000u, 0xFFFFFFFCu, 0xFFFFFFFFu };
     for (unsigned i = 0; i < sizeof edges / sizeof *edges; i++) if (!has(E, nE, edges[i])) check_unlisted(edges[i]);
-    /* a live process of the host that is no Windows process (the sandbox's first process, seen through Z:): where the
-     * test can tell there is one, it is exactly as absent as a free id */
-    if (!has(E, nE, 1) && GetFileAttributesA("Z:\\proc\\1\\stat") != INVALID_FILE_ATTRIBUTES) { CHECK(check_unlisted(1)); printf("host pid 1 is live and no process\n"); }
+    for (int i = 0; i < 100; i++) {   /* (the child's own entry, with its threads: its exe mapped, its counters) */
+        HANDLE c = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pi.dwProcessId); DWORD n = 600; WCHAR img[600];
+        BOOL ok = c && QueryFullProcessImageNameW(c, 0, img, &n);
+        if (c) CloseHandle(c);
+        if (ok && i >= 4) break;
+        Sleep(50);
+    }
+    check_doors(E, nE, pi.dwProcessId, exe, none);
 
     /* thread ids: every thread any process lists opens or is protected; an id in no list is no thread */
     nN2 = nt_pids(N2, tids2, &ntids2);
     CHECK(nN2 > 0 && ntids > 0);
     HANDLE ts = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     THREADENTRY32 te; te.dwSize = sizeof te;
-    int th_seen = 0, th_open = 0;
+    int th_seen = 0, th_open = 0, child_thread = 0;
     for (BOOL ok = ts != INVALID_HANDLE_VALUE && Thread32First(ts, &te); ok; ok = Thread32Next(ts, &te)) {
         th_seen++;
         CHECK(has(E, nE, te.th32OwnerProcessID));
+        if (te.th32OwnerProcessID == pi.dwProcessId && te.th32ThreadID == pi.dwThreadId) child_thread = 1;
         if (!has(tids, ntids, te.th32ThreadID) || !has(tids2, ntids2, te.th32ThreadID)) continue;   /* (came or went meanwhile) */
         SetLastError(0xdeadbeef);
         HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
@@ -219,7 +422,7 @@ int main(int argc, char **argv)
         if (h) { th_open++; CloseHandle(h); }
     }
     if (ts != INVALID_HANDLE_VALUE) CloseHandle(ts);
-    CHECK(th_seen >= 1 && th_open >= 1);
+    CHECK(th_seen >= 2 && th_open >= 2 && child_thread);   /* (bug: Toolhelp listed only our own threads) */
     CHECK(has(tids, ntids, pi.dwThreadId));
     HANDLE hct = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, pi.dwThreadId);
     CHECK(hct != NULL);
@@ -229,10 +432,6 @@ int main(int argc, char **argv)
     if (hme) CloseHandle(hme);
     for (int i = 0; i < ntids; i++) {
         if (!has(tids2, ntids2, tids[i])) continue;
-        /* Known gap (follow-up of topic 581): for another process NtQuerySystemInformation lists every Linux task, also
-         * the runtime's own helper threads, which are no Windows threads and do not open. The thread CreateProcess
-         * named is one, and it is listed. */
-        if (owner1[i] != self && tids[i] != pi.dwThreadId) continue;
         SetLastError(0xdeadbeef);
         HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tids[i]);
         DWORD e = GetLastError();
@@ -242,9 +441,18 @@ int main(int argc, char **argv)
             if (has(tids3, n3, tids[i])) { printf("FAIL: listed tid %u of pid %u (self %u, child %u): OpenThread error %u\n", (unsigned)tids[i], (unsigned)owner1[i], (unsigned)self, (unsigned)pi.dwProcessId, (unsigned)e); fails++; }
         }
         if (h) CloseHandle(h);
+        if (!h) continue;
+        /* by both ids; not as another process's */
+        OA_ oa = { sizeof oa, 0, 0, 0, 0, 0 }; CID_ cid = { (HANDLE)(ULONG_PTR)owner1[i], (HANDLE)(ULONG_PTR)tids[i] }; HANDLE nth = NULL;
+        CHECK(!pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) && nth);
+        if (nth) CloseHandle(nth);
+        cid.UniqueProcess = (HANDLE)(ULONG_PTR)(owner1[i] == self ? pi.dwProcessId : self);
+        CHECK(pNtOpenThread(&nth, THREAD_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_INVALID_CID);
     }
     int tprobed = 0;
-    for (DWORD tid = 1; tid < SCAN && fails < 20; tid++) {
+    for (DWORD k = 2; k < 8192 && fails < 20; k++) {   /* the ids below ours and around the child's */
+        DWORD tid = k & 1 ? self - k / 2 : pi.dwProcessId + k / 2 - 2048;
+        if ((int)tid <= 0) continue;
         if (has(tids, ntids, tid) || has(tids2, ntids2, tid)) continue;
         SetLastError(0xdeadbeef);
         HANDLE h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
@@ -260,7 +468,7 @@ int main(int argc, char **argv)
         if (nth) CloseHandle(nth);
         tprobed++;
     }
-    CHECK(tprobed > 60000);
+    CHECK(tprobed > 100);
     SetLastError(0xdeadbeef);
     CHECK(!OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
 
@@ -287,6 +495,13 @@ int main(int argc, char **argv)
     /* an ended process is no process any more once its last handle is gone */
     TerminateProcess(pi.hProcess, 0);
     WaitForSingleObject(pi.hProcess, 10000);
+    {   /* until then it opens, and has its name */
+        HANDLE e2 = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pi.dwProcessId);
+        WCHAR img[600]; DWORD n = 600;
+        CHECK(e2 && GetProcessId(e2) == pi.dwProcessId && WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0);
+        CHECK(e2 && QueryFullProcessImageNameW(e2, 0, img, &n) && n);
+        if (e2) CloseHandle(e2);
+    }
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     nT = toolhelp_pids(T);
     CHECK(!has(T, nT, pi.dwProcessId));

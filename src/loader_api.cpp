@@ -1,6 +1,7 @@
 /* loader_api.cpp: the kernel32/ntdll module APIs: LoadLibrary, GetModuleHandle, GetProcAddress, resources, Ldr* (split from loader.cpp) */
 #include "loader_internal.h"
 #include "nls.h"
+#include "proclist.h"
 #include "fingerprint.h"
 
 /* ------------------------------------------------------------------ kernel32 module exports */
@@ -1111,10 +1112,10 @@ static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
     return r;
 }
 /* *size is in characters, without the terminator; PROCESS_NAME_NATIVE (0x1) returns the NT device path. */
-/* the image of the process a handle refers to: ours, another Titania process, or a live Linux parent (proclist.cpp) */
-static WCHAR *image_of(HANDLE process, DWORD *err = NULL)
+/* the image of the process a handle refers to: ours, or another one a program can see (proclist.h), also once it has
+ * ended (kept in its object) */
+static WCHAR *image_of(HANDLE process, DWORD *err)
 {
-    extern WCHAR *tt_process_image_path(DWORD pid);
     DWORD pid;
     if (process == (HANDLE)(LONG_PTR)-1) {
         pid = (DWORD)getpid();
@@ -1127,8 +1128,8 @@ static WCHAR *image_of(HANDLE process, DWORD *err = NULL)
         }
         extern bool tt_spawn_ended(HANDLE h);
         if (o->u.process.pid != getpid() && tt_spawn_ended(process)) {
-            if (err) *err = ERROR_ACCESS_DENIED;
-            return NULL;
+            if (!o->u.process.image && err) *err = ERROR_ACCESS_DENIED;
+            return o->u.process.image ? tt_u2w(o->u.process.image, -1) : NULL;
         }
         pid = (DWORD)o->u.process.pid;
     }
@@ -1158,7 +1159,7 @@ static WINAPI BOOL tt_QueryFullProcessImageNameW(HANDLE process, DWORD flags, LP
     *size = (DWORD)n;
     return TRUE;
 }
-WCHAR *tt_image_of_handle(HANDLE process) { return image_of(process); }
+WCHAR *tt_image_of_handle(HANDLE process) { return image_of(process, NULL); }
 static WINAPI BOOL tt_QueryFullProcessImageNameA(HANDLE process, DWORD flags, LPSTR buf, DWORD *size)
 {
     if ((flags & ~1u) || !buf || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }

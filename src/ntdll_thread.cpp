@@ -13,6 +13,7 @@
  * STATUS_ACCESS_DENIED as CreateRemoteThread gives.
  */
 #include "titania.h"
+#include "proclist.h"
 #include "nt_internal.h"
 #include <algorithm>
 #include <sched.h>
@@ -20,9 +21,6 @@
 #include <unistd.h>
 #include <vector>
 
-struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
-extern std::vector<tt_procinfo> tt_proclist(void);
-extern HANDLE tt_spawn_open_access(DWORD pid, DWORD access);
 extern HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access);
 extern tt_object *tt_thread_object_by_id(DWORD tid);
 extern bool tt_open_process_mic(pid_t pid, DWORD *rights, bool max);
@@ -300,7 +298,13 @@ static NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *oa, con
     if (cid && named) return ST_INVALID_PARAMETER_MIX;
     if (named) return len_ok ? ST_OBJECT_NAME_NOT_FOUND : ST_INVALID_PARAMETER;   /* ObOpenObjectByName; threads have no names */
     if (!cid) return ST_INVALID_PARAMETER_MIX;
-    if (c.UniqueProcess && (ULONG_PTR)c.UniqueProcess != (ULONG_PTR)getpid()) return ST_INVALID_CID;
+    if (c.UniqueProcess) {   /* both ids (as SystemProcessInformation gives them): the thread must be that process's (bug: another process's never was) */
+        tt_object *own = tt_thread_object_by_id((DWORD)(ULONG_PTR)c.UniqueThread);   /* (also one of ours that has ended) */
+        if (own) tt_object_release(own);
+        pid_t owner = getpid();
+        if (!own) tt_thread_scope((DWORD)(ULONG_PTR)c.UniqueThread, &owner);
+        if ((ULONG_PTR)c.UniqueProcess != (ULONG_PTR)owner || (ULONG_PTR)c.UniqueThread > 0xFFFFFFFFu) return ST_INVALID_CID;
+    }
     API(ot, "kernel32", OpenThread, HANDLE (WINAPI *OpenThread_t)(DWORD, BOOL, DWORD));
     KeepLastError keep;
     HANDLE h = ot(access, (attrs & 2) != 0, (DWORD)(ULONG_PTR)c.UniqueThread);
@@ -469,8 +473,7 @@ static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG a
     }
 
     std::vector<DWORD> pids;
-    pids.push_back((DWORD)getpid());
-    for (const tt_procinfo &p : tt_proclist()) if (p.pid) pids.push_back(p.pid);
+    for (DWORD pid : tt_visible_pids()) pids.push_back(pid);
     std::sort(pids.begin(), pids.end());
     pids.erase(std::unique(pids.begin(), pids.end()), pids.end());
 
@@ -481,10 +484,10 @@ static WINAPI NTSTATUS tt_NtGetNextProcess(HANDLE process, DWORD access, ULONG a
         if (access && !tt_open_process_mic((pid_t)pid, &rights, (access & 0x02000000 /* MAXIMUM_ALLOWED */) != 0))
             continue;   /* access denied by MIC */
         tt_set_last_error(0);
-        HANDLE h = tt_spawn_open_access(pid, rights);
+        HANDLE h = tt_spawn_open_access(pid, rights, (access & 0x02000000) != 0);
         if (!h) {
             if (tt_get_last_error() == ERROR_NOT_ENOUGH_MEMORY) return ST_NO_MEMORY;
-            continue;   /* exited concurrently */
+            continue;   /* exited concurrently, or it does not grant the access: Windows goes on to the next */
         }
         if (attrs & 2 /* OBJ_INHERIT */) tt_handle_set_flags(h, 1, 1);
         memcpy(out, &h, sizeof h);

@@ -8,22 +8,25 @@
  * reuses the same small pids) or across pid namespaces sharing the prefix (review 110 R4), so an entry of a
  * dead process can be removed by name without ever hitting a live one (R5). Entries of other namespaces
  * are neither used nor removed: their pids are not ours to check.
+ * Next to it, <name>.t: the process's Windows threads and its handle count, kept up to date by the process itself
+ * (tt_proc_page), so a snapshot of all processes reads neither /proc nor asks anybody.
  */
-#include "titania.h"
+#include "proclist.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <string>
-#include <vector>
+#include <unordered_map>
 
-struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
 uint64_t tt_proc_start(pid_t pid);            /* hbroker.cpp */
 bool tt_proc_alive(pid_t pid, uint64_t start);
+bool tt_proc_ours(void);                      /* /proc shows this pid namespace */
 uint64_t tt_pidns_id(void);
 bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);   /* process.cpp */
+extern bool tt_session0;
 
 static char proc_path[512];
 static pthread_once_t proc_once = PTHREAD_ONCE_INIT;
@@ -49,124 +52,248 @@ static std::string entry_file(DWORD pid)
     return d.empty() || !start ? std::string() : d + "/" + entry_name(pid, tt_pidns_id(), start);
 }
 
+/* ------------------------------------------------------------------ threads and handles of a process
+ * One writer, any number of readers without a lock; thread ids in no order, 0: a free slot.
+ * shortcut: a process's threads beyond the page's room are not listed to others, make the page bigger when one has 4000 */
+struct tt_proc_page {
+    uint32_t magic, handles, top, pad;   /* top: tids[top] and later were never used */
+    uint32_t tids[4092];
+    const uint32_t *end() const { uint32_t n = __atomic_load_n(&top, __ATOMIC_ACQUIRE); return tids + (n < 4092 ? n : 4092); }   /* (another process writes it) */
+};
+static_assert(sizeof(tt_proc_page) == 16384, "tt_proc_page");
+static const uint32_t PAGE_MAGIC = 0x31545054;   /* "TPT1" */
+static tt_proc_page first_page;                  /* until the process has registered */
+static tt_proc_page *own_page = &first_page;     /* (atomic) */
+
+static void page_add(tt_proc_page *p, uint32_t tid)
+{
+    for (uint32_t i = 0; i < 4092; i++) {
+        uint32_t none = 0, top = __atomic_load_n(&p->top, __ATOMIC_RELAXED);
+        if (__atomic_load_n(&p->tids[i], __ATOMIC_RELAXED) || !__atomic_compare_exchange_n(&p->tids[i], &none, tid, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+        while (top <= i && !__atomic_compare_exchange_n(&p->top, &top, i + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) { }
+        return;
+    }
+}
+static bool page_has(const tt_proc_page *p, uint32_t tid)
+{
+    for (const uint32_t *t = p->tids, *end = p->end(); t < end; t++) if (__atomic_load_n(t, __ATOMIC_ACQUIRE) == tid) return true;
+    return false;
+}
+/* a Windows thread of ours starts; ends. No lock, no allocation: an ending thread may be a stopped one */
+void tt_proclist_thread_add(DWORD tid) { if (tid) page_add(__atomic_load_n(&own_page, __ATOMIC_ACQUIRE), tid); }
+void tt_proclist_thread_remove(DWORD tid)
+{
+    if (!tid) return;
+    for (uint32_t &slot : __atomic_load_n(&own_page, __ATOMIC_ACQUIRE)->tids) {
+        uint32_t t = tid;
+        if (__atomic_load_n(&slot, __ATOMIC_RELAXED) == tid) __atomic_compare_exchange_n(&slot, &t, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    }
+}
+static void publish_page(const std::string &f)
+{
+    std::string path = f + ".t";
+    unlink(path.c_str());
+    int fd = open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    void *m = fd >= 0 && !ftruncate(fd, sizeof(tt_proc_page)) ? mmap(NULL, sizeof(tt_proc_page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+    if (m == MAP_FAILED) TT_TRACE("process list: %s: %s\n", path.c_str(), strerror(errno));
+    if (fd >= 0) close(fd);
+    if (m == MAP_FAILED) return;
+    tt_proc_page *p = (tt_proc_page *)m;
+    p->magic = PAGE_MAGIC;
+    for (uint32_t t : first_page.tids) if (t) page_add(p, t);
+    __atomic_store_n(&own_page, p, __ATOMIC_SEQ_CST);
+    /* (a thread that came meanwhile; one that went meanwhile stays in the list: there is one thread this early) */
+    for (uint32_t t : first_page.tids) if (t && !page_has(p, t)) page_add(p, t);
+    tt_handle_count_at(&p->handles);
+}
+
+/* ------------------------------------------------------------------ the entries */
+/* The fields, the command line last: it may contain anything (bug: a line break in it started a line of its own, which
+ * could name another image) */
+static bool write_entry(const std::string &f, const char *suffix, const tt_procinfo &p, bool replace)
+{
+    std::string data = "parent=" + std::to_string(p.ppid) + "\npeb=" + std::to_string(p.peb) + "\nsession=" + std::to_string(p.session) +
+                       "\ntid=" + std::to_string(p.main_tid) + "\nwow64=" + std::to_string(p.wow64) + "\nimage=" + p.image + "\ncmd=" + p.cmd;
+    std::string tmp = f + suffix;   /* only ever ours: the name is the process's identity, the suffix says who writes it */
+    unlink(tmp.c_str());
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    bool ok = fd >= 0 && write(fd, data.data(), data.size()) == (ssize_t)data.size();
+    ok = ok && !(replace ? rename(tmp.c_str(), f.c_str()) : renameat2(AT_FDCWD, tmp.c_str(), AT_FDCWD, f.c_str(), RENAME_NOREPLACE));
+    if (!ok) {
+        bool there = fd >= 0 && errno == EEXIST;   /* (no replacing: the child was faster) */
+        if (!there) TT_TRACE("process list: %s: %s: other processes do not see pid %u\n", f.c_str(), strerror(errno), (unsigned)p.pid);
+        if (fd >= 0) unlink(tmp.c_str());
+    }
+    if (fd >= 0) close(fd);
+    return ok;
+}
+static std::string one_line(char *s)   /* takes s (malloc'd, may be NULL) */
+{
+    std::string r = s ? s : "";
+    free(s);
+    for (char &c : r) if (c == '\r' || c == '\n') c = ' ';
+    return r;
+}
+/* this process as the list shows it */
+static tt_procinfo own_info(void)
+{
+    tt_procinfo p{ (DWORD)getpid(), (DWORD)tt_parent_pid(), "", "" };
+    if (tt_main_module && tt_main_module->win_path) p.image = one_line(tt_w2u(tt_main_module->win_path, -1));
+    p.peb = (uint64_t)(uintptr_t)tt_peb;
+    p.session = tt_session0 ? 0 : 1;
+    p.wow64 = TT_64 ? 1 : 2;
+    return p;
+}
 /* process start, once the main image is known */
 void tt_proclist_register(void)
 {
     if (!tt_main_module || !tt_main_module->win_path) return;
     std::string f = entry_file((DWORD)getpid());
     if (f.empty()) return;
-    char *img = tt_w2u(tt_main_module->win_path, -1);
+    publish_page(f);
+    tt_procinfo p = own_info();
     typedef WCHAR *(WINAPI *gcl_t)(void);
     gcl_t gcl = (gcl_t)tt_builtin_lookup("kernel32", "GetCommandLineW");
-    char *cmd = gcl ? tt_w2u(gcl(), -1) : nullptr;
-    std::string data = "parent=" + std::to_string(tt_parent_pid()) + "\nimage=" + (img ? img : "") + "\ncmd=" + (cmd ? cmd : "") +
-                       "\npeb=" + std::to_string((unsigned long long)(uintptr_t)tt_peb) + "\n";
-    free(img); free(cmd);
-    for (char &c : data) if (c == '\r') c = ' ';
-    std::string tmp = f + ".tmp";
-    unlink(tmp.c_str());   /* only ever ours: the name is this process's identity */
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return;
-    bool ok = write(fd, data.data(), data.size()) == (ssize_t)data.size();
-    close(fd);
-    if (!ok || rename(tmp.c_str(), f.c_str())) unlink(tmp.c_str());
+    p.cmd = one_line(gcl ? tt_w2u(gcl(), -1) : nullptr);
+    write_entry(f, ".tmp", p, true);
 }
-/* CreateProcess, in the parent: the child is a process of the list from the moment it exists, as on Windows (bug,
- * topic 581: until it had loaded its image and registered itself, another process could neither list nor open it:
- * a launcher's service opening the game it was just told about). The child's own entry replaces this one (its
- * rename); this one never replaces the child's (link fails on an existing name). A child that never gets as far
- * leaves an entry of a dead process, which the next listing removes. */
-void tt_proclist_register_child(pid_t pid, const char *unix_exe, const WCHAR *cmdline)
+/* CreateProcess, in the parent, before it returns: the child is a process of the list as soon as anybody can know its
+ * id, as on Windows (bug, topic 581: until it had loaded its image and registered itself, another process could neither
+ * list nor open it: a launcher's service opening the game it was just told about). The child's own entry replaces this
+ * one; this one never replaces the child's. A child that never gets as far leaves an entry of a dead process, which the
+ * next listing removes. */
+void tt_proclist_register_child(pid_t pid, DWORD tid, const char *unix_exe, const WCHAR *cmdline, bool session0)
 {
     std::string f = entry_file((DWORD)pid);
-    if (f.empty()) return;
-    char *img = tt_unix_to_win(unix_exe), *cmd = cmdline ? tt_w2u(cmdline, -1) : nullptr;
-    std::string data = "parent=" + std::to_string(getpid()) + "\nimage=" + (img ? img : "") + "\ncmd=" + (cmd ? cmd : "") + "\npeb=0\n";
-    free(img); free(cmd);
-    for (char &c : data) if (c == '\r') c = ' ';
-    std::string tmp = f + ".ptmp";   /* (the child's own is .tmp) */
-    unlink(tmp.c_str());
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (fd < 0) return;
-    bool ok = write(fd, data.data(), data.size()) == (ssize_t)data.size();
-    close(fd);
-    if (ok && link(tmp.c_str(), f.c_str())) {}   /* EEXIST: the child was faster */
-    unlink(tmp.c_str());
+    if (f.empty()) return;   /* (ended already, or no directory) */
+    tt_procinfo p{ (DWORD)pid, (DWORD)getpid(), one_line(tt_unix_to_win(unix_exe)), one_line(cmdline ? tt_w2u(cmdline, -1) : nullptr) };
+    p.main_tid = tid;
+    p.session = session0 ? 0 : 1;
+    if (!p.image.empty()) write_entry(f, ".ptmp", p, false);
 }
 void tt_proclist_unregister(void)
 {
     if (!tt_main_module) return;
     std::string f = entry_file((DWORD)getpid());
-    if (!f.empty()) unlink(f.c_str());
+    if (f.empty()) return;
+    unlink(f.c_str());
+    unlink((f + ".t").c_str());
 }
 
-struct entry { tt_procinfo pi; uint64_t peb; };
-/* the entry of the process that has pid now, read through no symlink */
-static bool read_live_entry(DWORD pid, entry &out)
+/* the entry of the process that has pid now (start: its start time), read through no symlink */
+static bool read_entry(DWORD pid, uint64_t start, tt_procinfo &out)
 {
-    std::string file = entry_file(pid);
-    if (file.empty()) return false;
-    int fd = open(file.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    std::string d = proc_dir();
+    if (d.empty()) return false;
+    int fd = open((d + "/" + entry_name(pid, tt_pidns_id(), start)).c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return false;
     struct stat st;
-    FILE *f = fstat(fd, &st) || !S_ISREG(st.st_mode) ? nullptr : fdopen(fd, "r");
-    if (!f) { close(fd); return false; }
-    out = entry{ tt_procinfo{ pid, 0, "", "" }, 0 };
-    char line[8192];
-    while (fgets(line, sizeof line, f)) {
-        std::string l = line; if (!l.empty() && l.back() == '\n') l.pop_back();
-        if (!l.compare(0, 7, "parent=")) out.pi.ppid = (DWORD)strtoul(l.c_str() + 7, nullptr, 10);
-        else if (!l.compare(0, 6, "image=")) out.pi.image = l.substr(6);
-        else if (!l.compare(0, 4, "cmd=")) out.pi.cmd = l.substr(4);
-        else if (!l.compare(0, 4, "peb=")) out.peb = strtoull(l.c_str() + 4, nullptr, 10);
+    std::string data;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size < (1 << 20)) {
+        data.resize((size_t)st.st_size);
+        ssize_t n = read(fd, data.data(), data.size());
+        data.resize(n > 0 ? (size_t)n : 0);
     }
-    fclose(f);
-    return !out.pi.image.empty();
+    close(fd);
+    out = tt_procinfo{ pid, 0, "", "" };
+    for (size_t at = 0; at < data.size(); ) {
+        size_t nl = data.find('\n', at), eq = data.find('=', at);
+        size_t end = nl == std::string::npos ? data.size() : nl;
+        if (eq < end) {
+            std::string k = data.substr(at, eq - at), v = data.substr(eq + 1, end - eq - 1);
+            if (k == "parent") out.ppid = (DWORD)strtoul(v.c_str(), nullptr, 10);
+            else if (k == "peb") out.peb = strtoull(v.c_str(), nullptr, 10);
+            else if (k == "session") out.session = (DWORD)strtoul(v.c_str(), nullptr, 10);
+            else if (k == "tid") out.main_tid = (DWORD)strtoul(v.c_str(), nullptr, 10);
+            else if (k == "wow64") out.wow64 = (uint8_t)strtoul(v.c_str(), nullptr, 10);
+            else if (k == "image") out.image = v;
+            else if (k == "cmd") { out.cmd = data.substr(eq + 1); break; }   /* the last one */
+        }
+        at = end + 1;
+    }
+    return !out.image.empty();
+}
+/* A process that has registered itself never changes its entry: kept here, so that the calls programs poll (OpenProcess,
+ * snapshots) only ask whether it still runs. */
+namespace {
+struct member { uint64_t start; tt_procinfo info; const tt_proc_page *page; };
+std::unordered_map<DWORD, member> members;   /* members_lock */
+pthread_mutex_t members_lock = PTHREAD_MUTEX_INITIALIZER;
+
+const tt_proc_page *map_page(DWORD pid, uint64_t start)
+{
+    int fd = open((proc_dir() + "/" + entry_name(pid, tt_pidns_id(), start) + ".t").c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    void *m = fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= (off_t)sizeof(tt_proc_page)
+              ? mmap(NULL, sizeof(tt_proc_page), PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+    if (fd >= 0) close(fd);
+    if (m == MAP_FAILED) return nullptr;
+    if (((const tt_proc_page *)m)->magic == PAGE_MAGIC) return (const tt_proc_page *)m;
+    munmap(m, sizeof(tt_proc_page));
+    return nullptr;
+}
+/* (members_lock held) the running process pid when it is kept */
+member *kept(DWORD pid)
+{
+    auto it = members.find(pid);
+    if (it == members.end()) return nullptr;
+    if (tt_proc_alive((pid_t)pid, it->second.start)) return &it->second;
+    if (it->second.page) munmap((void *)it->second.page, sizeof(tt_proc_page));
+    members.erase(it);
+    return nullptr;
+}
+}
+static bool live_member(DWORD pid, tt_procinfo &out)
+{
+    tt::ScopedLock l(members_lock);
+    if (member *m = kept(pid)) { out = m->info; return true; }
+    uint64_t start = pid ? tt_proc_start((pid_t)pid) : 0;
+    if (!start || !read_entry(pid, start, out)) return false;
+    if (out.peb) members[pid] = { start, out, map_page(pid, start) };   /* (else its parent wrote it: not final) */
+    return true;
+}
+/* the running processes of the directory; clears away what dead ones left */
+template <class F> static void each_member(F f)
+{
+    std::string d = proc_dir();
+    DIR *dir = d.empty() ? nullptr : opendir(d.c_str());
+    if (!dir) return;
+    uint64_t ns = tt_pidns_id();
+    while (dirent *e = readdir(dir)) {
+        char *p; unsigned long pid = strtoul(e->d_name, &p, 10);
+        if (e->d_name[0] < '1' || e->d_name[0] > '9' || *p != '-' || pid > 0x7FFFFFFF) continue;
+        uint64_t ens = strtoull(p + 1, &p, 16), start;
+        if (*p != '-' || ens != ns) continue;   /* (another namespace's) */
+        start = strtoull(p + 1, &p, 16);
+        std::string name = entry_name((DWORD)pid, ens, start);
+        if (name != std::string(e->d_name, (size_t)(p - e->d_name)) || (*p && *p != '.')) continue;
+        if (!tt_proc_alive((pid_t)pid, start)) { unlinkat(dirfd(dir), e->d_name, 0); continue; }   /* a dead process's: its name is no other's */
+        if (!*p) f((DWORD)pid);   /* (else its page, or an entry being written) */
+    }
+    closedir(dir);
 }
 std::vector<tt_procinfo> tt_proclist(void)
 {
     std::vector<tt_procinfo> r;
-    std::string d = proc_dir();
-    if (d.empty()) return r;
-    DIR *dir = opendir(d.c_str());
-    if (!dir) return r;
-    uint64_t ns = tt_pidns_id();
-    while (dirent *e = readdir(dir)) {
-        char *p; unsigned long pid = strtoul(e->d_name, &p, 10);
-        if (e->d_name[0] < '1' || e->d_name[0] > '9' || *p != '-') continue;
-        uint64_t ens = strtoull(p + 1, &p, 16), start;
-        if (*p != '-') continue;
-        start = strtoull(p + 1, &p, 16);
-        if (*p || ens != ns || pid > 0x7FFFFFFF) continue;   /* (a .tmp being written; another namespace's) */
-        if (!tt_proc_alive((pid_t)pid, start)) {   /* a dead process's: its name is no other's */
-            if (!strcmp(e->d_name, entry_name((DWORD)pid, ens, start).c_str())) unlinkat(dirfd(dir), e->d_name, 0);
-            continue;
-        }
-        entry en;
-        if (read_live_entry((DWORD)pid, en)) r.push_back(en.pi);
+    tt_procinfo pi;
+    each_member([&](DWORD pid) { if (live_member(pid, pi)) r.push_back(pi); });
+    tt::ScopedLock l(members_lock);   /* what is kept of processes that have ended goes */
+    for (auto it = members.begin(); it != members.end(); ) {
+        bool listed = false;
+        for (const tt_procinfo &p : r) listed = listed || p.pid == it->first;
+        if (listed) { ++it; continue; }
+        if (it->second.page) munmap((void *)it->second.page, sizeof(tt_proc_page));
+        it = members.erase(it);
     }
-    closedir(dir);
     return r;
 }
 /* the PEB address another process of the prefix recorded (NtQueryInformationProcess); 0 when unknown */
 uint64_t tt_process_peb(DWORD pid)
 {
-    entry en;
-    return read_live_entry(pid, en) ? en.peb : 0;
+    tt_procinfo pi;
+    return live_member(pid, pi) ? pi.peb : 0;
 }
-/* the immutable parent PID another Titania process of the prefix recorded; 0 when unknown */
-uint32_t tt_proclist_ppid(DWORD pid)
-{
-    entry en;
-    return read_live_entry(pid, en) ? (uint32_t)en.pi.ppid : 0;
-}
-bool tt_procinfo_of(DWORD pid, tt_procinfo &out)
-{
-    entry en;
-    if (!read_live_entry(pid, en)) return false;
-    out = en.pi;
-    return true;
-}
+bool tt_procinfo_of(DWORD pid, tt_procinfo &out) { return live_member(pid, out); }
 namespace {
 struct rt_entry { dev_t dev; ino_t ino; char path[PATH_MAX]; };
 rt_entry proclist_rt[8];
@@ -237,98 +364,171 @@ static WCHAR *host_parent_image(DWORD pid)
     return w;
 }
 
-DWORD tt_steam_presented_pid(DWORD only_if);   /* steam.cpp: the Linux Steam client a Steam game is shown as steam.exe */
-static const char STEAM_EXE[] = "C:\\Program Files (x86)\\Steam\\steam.exe";
+/* ------------------------------------------------------------------ the processes a program can see (topic 581)
+ * This process, the prefix's other Titania processes (the entries above), and two host processes shown on purpose,
+ * which answer queries and which nothing a program does can change (TT_SCOPE_HOST): the process that started a
+ * top-level one, and, to a Steam game, the running Steam client as steam.exe (steam.cpp). Any other host process does
+ * not exist for a program. Bug: every live pid of the host opened, an anti-cheat's sweep over the process ids found
+ * hundreds of "hidden" processes. */
 
-/* the Windows image path of a process (UTF-16, malloc'd), or NULL. Only processes a program can see have one
- * (tt_process_scope): no /proc/<pid>/exe of any other host process (topic 581, bug: every live host pid resolved) */
+/* Whether the live host process that started this one (a shell, Steam's reaper) is listed, so that a walk up
+ * th32ParentProcessID finds a process (70ee5fe8). Decided here only: false, and no list and no open knows it. */
+constexpr bool SHOW_HOST_PARENT = true;
+
+/* the process has an entry (no symlink followed, nothing parsed) */
+static bool has_entry(DWORD pid)
+{
+    { tt::ScopedLock l(members_lock); if (kept(pid)) return true; }
+    std::string f = entry_file(pid);
+    struct stat st;
+    return !f.empty() && !lstat(f.c_str(), &st) && S_ISREG(st.st_mode);
+}
+/* the host parent: only of a top-level process, only while it is the process that started us (a Titania parent's pid may
+ * be a host process's by now), only with a /proc of our namespace */
+static bool host_parent(DWORD pid, tt_procinfo *out)
+{
+    uint64_t start;
+    if (!SHOW_HOST_PARENT || !pid || tt_host_parent_pid(&start) != pid || !tt_proc_alive((pid_t)pid, start)) return false;
+    static const std::string image = [pid]() -> std::string {   /* (it stays that process: looked up once) */
+        if (!tt_proc_ours() || has_entry(pid)) return "";
+        WCHAR *img = host_parent_image(pid);
+        std::string u = one_line(img ? tt_w2u(img, -1) : nullptr);
+        free(img);
+        return u;
+    }();
+    if (image.empty()) return false;
+    if (out) {
+        *out = tt_procinfo{ pid, 0, image, "" };   /* (no parent: the host's process tree is none of a program's) */
+        out->host = true;
+    }
+    return true;
+}
+static bool host_process(DWORD pid, tt_procinfo *out)
+{
+    if (!tt_steam_presented_pid(pid)) return host_parent(pid, out);
+    if (out) { *out = tt_procinfo{ pid, 0, TT_STEAM_EXE, "" }; out->host = true; }
+    return true;
+}
+tt_scope tt_process_scope(DWORD pid)
+{
+    if (!pid || (int32_t)pid < 0) return TT_SCOPE_NONE;
+    /* (a child: also without a runtime directory, where nobody has an entry) */
+    if (pid == (DWORD)getpid() || has_entry(pid) || tt_spawn_is_child(pid)) return TT_SCOPE_PREFIX;
+    return host_process(pid, nullptr) ? TT_SCOPE_HOST : TT_SCOPE_NONE;
+}
+/* the process a thread id belongs to (its Tgid), 0: none */
+static pid_t thread_group(DWORD tid)
+{
+    char path[64], buf[512];
+    snprintf(path, sizeof path, "/proc/%u/status", (unsigned)tid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    const char *t = strstr(buf, "\nTgid:");
+    return t ? (pid_t)atoi(t + 6) : 0;
+}
+tt_scope tt_thread_scope(DWORD tid, pid_t *owner)
+{
+    *owner = 0;
+    if (!tid || (int32_t)tid < 0) return TT_SCOPE_NONE;
+    if (page_has(__atomic_load_n(&own_page, __ATOMIC_ACQUIRE), tid)) { *owner = getpid(); return TT_SCOPE_PREFIX; }
+    {
+        tt::ScopedLock l(members_lock);
+        for (auto &m : members) if (m.second.page && page_has(m.second.page, tid)) { *owner = (pid_t)m.first; break; }
+        if (*owner && kept((DWORD)*owner)) return TT_SCOPE_PREFIX;
+    }
+    pid_t pid = thread_group(tid);
+    tt_scope s = pid > 0 ? tt_process_scope((DWORD)pid) : TT_SCOPE_NONE;
+    if (pid == getpid()) s = TT_SCOPE_NONE;   /* (not in our page: a thread of the runtime, or one that has ended) */
+    else if (s == TT_SCOPE_PREFIX) {   /* one of the runtime's own threads there is no Windows thread */
+        tt_procinfo pi;
+        live_member((DWORD)pid, pi);
+        tt::ScopedLock l(members_lock);
+        member *m = kept((DWORD)pid);
+        if (m && m->page && !page_has(m->page, tid)) s = TT_SCOPE_NONE;
+    } else if (s == TT_SCOPE_HOST && pid != (pid_t)tid) s = TT_SCOPE_NONE;   /* (the one thread it is listed with) */
+    *owner = s ? pid : 0;
+    return s;
+}
+std::vector<tt_procinfo> tt_visible_processes(void)
+{
+    DWORD self = (DWORD)getpid();
+    std::vector<tt_procinfo> r = tt_proclist();
+    size_t at = 0;
+    while (at < r.size() && r[at].pid != self) at++;
+    if (at == r.size()) r.push_back(own_info());   /* (not registered yet) */
+    if (at) std::swap(r[0], r[at]);
+    uint64_t start;
+    for (DWORD pid : { tt_steam_presented_pid(0), (DWORD)tt_host_parent_pid(&start) }) {
+        bool listed = !pid;
+        for (const tt_procinfo &p : r) listed = listed || p.pid == pid;
+        tt_procinfo hp;
+        if (!listed && host_process(pid, &hp)) r.push_back(std::move(hp));
+    }
+    return r;
+}
+std::vector<DWORD> tt_visible_pids(void)
+{
+    DWORD self = (DWORD)getpid();
+    std::vector<DWORD> r = { self };
+    each_member([&](DWORD pid) { if (pid != self) r.push_back(pid); });
+    uint64_t start;
+    for (DWORD pid : { tt_steam_presented_pid(0), (DWORD)tt_host_parent_pid(&start) }) {
+        bool listed = !pid;
+        for (DWORD p : r) listed = listed || p == pid;
+        if (!listed && host_process(pid, nullptr)) r.push_back(pid);
+    }
+    return r;
+}
+std::vector<DWORD> tt_process_threads(const tt_procinfo &p, DWORD *handles)
+{
+    std::vector<DWORD> r;
+    *handles = 1;
+    auto take = [&](const tt_proc_page *pg) {
+        for (const uint32_t *s = pg->tids, *end = pg->end(); s < end; s++) if (uint32_t t = __atomic_load_n(s, __ATOMIC_ACQUIRE)) r.push_back(t);
+        if (uint32_t n = __atomic_load_n(&pg->handles, __ATOMIC_RELAXED)) *handles = n;
+    };
+    if (p.pid == (DWORD)getpid()) take(__atomic_load_n(&own_page, __ATOMIC_ACQUIRE));
+    else if (!p.host) {
+        tt::ScopedLock l(members_lock);
+        member *m = kept(p.pid);
+        if (m && m->page) take(m->page);
+    }
+    if (r.empty()) r.push_back(p.main_tid ? p.main_tid : p.pid);
+    return r;
+}
+void tt_visible_totals(DWORD *processes, DWORD *threads, DWORD *handles)
+{
+    *processes = *threads = *handles = 0;
+    for (const tt_procinfo &p : tt_visible_processes()) {
+        DWORD h;
+        *threads += (DWORD)tt_process_threads(p, &h).size();
+        *handles += h;
+        ++*processes;
+    }
+}
+/* the Windows image path of a process (UTF-16, malloc'd), or NULL. Only processes a program can see have one: no
+ * /proc/<pid>/exe of any other host process (topic 581, bug: every live host pid resolved) */
 WCHAR *tt_process_image_path(DWORD pid)
 {
     if (pid == (DWORD)getpid()) {
         if (!tt_main_module || !tt_main_module->win_path) return nullptr;
         size_t n = (tt_wcslen(tt_main_module->win_path) + 1) * 2;
-        WCHAR *w = (WCHAR *)malloc(n); memcpy(w, tt_main_module->win_path, n);
+        WCHAR *w = (WCHAR *)malloc(n);
+        if (w) memcpy(w, tt_main_module->win_path, n);
         return w;
     }
-    if (!pid) return nullptr;
     tt_procinfo pi;
-    if (tt_procinfo_of(pid, pi)) return tt_u2w(pi.image.c_str(), -1);
-    if (tt_steam_presented_pid(pid)) return tt_u2w(STEAM_EXE, -1);
-    return pid == (DWORD)tt_parent_pid() ? host_parent_image(pid) : nullptr;
+    return pid && (live_member(pid, pi) || host_process(pid, &pi)) ? tt_u2w(pi.image.c_str(), -1) : nullptr;
 }
-
-/* ------------------------------------------------------------------ the processes a program can see (topic 581)
- * One set for every API: this process, the prefix's other Titania processes (the entries above), and two host
- * processes Titania presents on purpose: the one that started a top-level process (tt_host_parent) and, to a Steam
- * game, the running Steam client as steam.exe (steam.cpp). Every enumeration lists exactly tt_visible_processes;
- * OpenProcess and every API taking a process id accept exactly tt_process_scope != TT_SCOPE_NONE. A pid of any
- * other host process does not exist for a program (Windows: ERROR_INVALID_PARAMETER / STATUS_INVALID_CID). */
-
-/* the process that has pid now has a list entry (no symlink followed, nothing parsed) */
-static bool has_entry(DWORD pid)
+std::string tt_process_image_name(DWORD pid)
 {
-    std::string f = entry_file(pid);
-    struct stat st;
-    return !f.empty() && !lstat(f.c_str(), &st) && S_ISREG(st.st_mode);
-}
-/* The live non-Titania parent of this process (a shell, Steam's reaper): listed since 70ee5fe8 so that a walk up
- * th32ParentProcessID finds a process. It is the only host process shown, and it is protected: it lists, it
- * never opens (ERROR_ACCESS_DENIED). To stop presenting it, return false here: every user follows. */
-bool tt_host_parent(tt_procinfo &out)
-{
-    DWORD ppid = (DWORD)tt_parent_pid();
-    if (!ppid || ppid == (DWORD)getpid() || (int32_t)ppid < 0 || has_entry(ppid)) return false;   /* (a Titania parent has an entry) */
-    char path[64], st[512], state = 0; int gppid = 0;
-    snprintf(path, sizeof path, "/proc/%u/stat", (unsigned)ppid);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    ssize_t n = fd >= 0 ? read(fd, st, sizeof st - 1) : -1;
-    if (fd >= 0) close(fd);
-    if (n <= 0) return false;
-    st[n] = 0;
-    const char *rp = strrchr(st, ')');
-    if (!rp || sscanf(rp + 1, " %c %d", &state, &gppid) < 1 || state == 'Z') return false;
-    WCHAR *img = host_parent_image(ppid);
-    if (!img) return false;
-    char *u = tt_w2u(img, -1);
-    out = tt_procinfo{ ppid, gppid > 0 ? (DWORD)gppid : 0, u ? u : "", "" };
-    free(u); free(img);
-    return !out.image.empty();
-}
-/* 0: no process of this world, 1: a Windows process (it opens), 2: listed but protected (the host parent). Cheap:
- * one /proc/<pid>/stat read and one lstat for another pid, nothing for our own */
-int tt_process_scope(DWORD pid)
-{
-    if (!pid || (int32_t)pid < 0) return 0;
-    if (pid == (DWORD)getpid()) return 1;
-    DWORD child_il;   /* a child of ours is a process from CreateProcess on, before it has registered here */
-    if (has_entry(pid) || tt_spawn_child_il((pid_t)pid, &child_il) || tt_steam_presented_pid(pid)) return 1;
-    tt_procinfo hp;
-    return pid == (DWORD)tt_parent_pid() && tt_host_parent(hp) ? 2 : 0;   /* (Steam as the parent: it opens, above) */
-}
-/* every process an enumeration reports: the prefix's (this one among them, also before it registered), then the
- * host parent */
-std::vector<tt_procinfo> tt_visible_processes(void)
-{
-    std::vector<tt_procinfo> r = tt_proclist();
-    DWORD self = (DWORD)getpid();
-    bool have_self = false;
-    for (const tt_procinfo &p : r) if (p.pid == self) have_self = true;
-    if (!have_self) {
-        char *img = tt_main_module && tt_main_module->win_path ? tt_w2u(tt_main_module->win_path, -1) : nullptr;
-        r.push_back({ self, (DWORD)tt_parent_pid(), img ? img : "", "" });
-        free(img);
-    }
-    bool listed = false;
-    DWORD steam = tt_steam_presented_pid(0);
-    for (const tt_procinfo &p : r) if (p.pid == steam) listed = true;
-    if (steam && !listed) r.push_back({ steam, 0, STEAM_EXE, "" });
-    tt_procinfo hp;
-    if (tt_host_parent(hp) && hp.pid != steam) r.push_back(hp);
-    return r;
-}
-std::vector<DWORD> tt_visible_pids(void)
-{
-    std::vector<DWORD> r;
-    for (const tt_procinfo &p : tt_visible_processes()) r.push_back(p.pid);
-    return r;
+    tt_procinfo pi;
+    if (pid == (DWORD)getpid()) pi = own_info();
+    else if (!pid || !(live_member(pid, pi) || host_process(pid, &pi))) return "";
+    size_t s = pi.image.find_last_of("\\/");
+    return s == std::string::npos ? pi.image : pi.image.substr(s + 1);
 }

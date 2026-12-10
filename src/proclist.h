@@ -1,0 +1,58 @@
+/*
+ * The processes and threads a program can see (proclist.cpp). One set for every API: an enumeration lists exactly
+ * tt_visible_processes, and a call that takes a process or thread id goes by tt_process_scope / tt_thread_scope.
+ */
+#pragma once
+#include "titania.h"
+#include <string>
+#include <vector>
+
+struct tt_procinfo {
+    DWORD pid, ppid;
+    std::string image, cmd;   /* UTF-8: the Windows path, the command line */
+    uint64_t peb = 0;         /* 0: still starting, or a host process */
+    DWORD session = 1;
+    DWORD main_tid = 0;       /* a process that is still starting: its first thread */
+    uint8_t wow64 = 0;        /* as the process object's: 0 not known, 1 64-bit, 2 32-bit */
+    bool host = false;        /* TT_SCOPE_HOST */
+};
+enum tt_scope {
+    TT_SCOPE_NONE,     /* no process: ERROR_INVALID_PARAMETER, STATUS_INVALID_CID */
+    TT_SCOPE_PREFIX,   /* a Windows process: one of this prefix's Titania processes */
+    TT_SCOPE_HOST,     /* a host process shown on purpose: it is listed and answers queries, nothing can change it */
+};
+/* what a handle to a TT_SCOPE_HOST process grants at most (Windows: a protected process's) */
+constexpr DWORD TT_HOST_PROCESS_RIGHTS = 0x00100000 /* SYNCHRONIZE */ | 0x00020000 /* READ_CONTROL */ | 0x0400 /* PROCESS_QUERY_INFORMATION */ | 0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */;
+
+/* no broker call, no lock that is held for long: these never wait for another process */
+tt_scope tt_process_scope(DWORD pid);
+tt_scope tt_thread_scope(DWORD tid, pid_t *owner);          /* of a thread id; *owner: its process (0: none) */
+
+std::vector<tt_procinfo> tt_visible_processes(void);        /* this process first */
+std::vector<DWORD> tt_visible_pids(void);                   /* the same ids, no entry read */
+std::vector<tt_procinfo> tt_proclist(void);                 /* the registered Titania processes of the prefix only */
+/* the Windows thread ids of a listed process (never empty) and its handle count */
+std::vector<DWORD> tt_process_threads(const tt_procinfo &p, DWORD *handles);
+void tt_visible_totals(DWORD *processes, DWORD *threads, DWORD *handles);
+
+bool tt_procinfo_of(DWORD pid, tt_procinfo &out);           /* a Titania process of the prefix */
+WCHAR *tt_process_image_path(DWORD pid);                    /* of a process that can be seen: malloc'd, or NULL */
+std::string tt_process_image_name(DWORD pid);               /* its last component, "" */
+uint64_t tt_process_peb(DWORD pid);                         /* 0: not known */
+
+/* what a process writes about itself */
+void tt_proclist_register(void);
+void tt_proclist_register_child(pid_t pid, DWORD tid, const char *unix_exe, const WCHAR *cmdline, bool session0);
+void tt_proclist_unregister(void);
+void tt_proclist_thread_add(DWORD tid);
+void tt_proclist_thread_remove(DWORD tid);
+void tt_handle_count_at(uint32_t *p);                       /* sync.cpp: counts the open handles in *p from now on */
+
+/* spawn.cpp. access: tt_process_rights'; max: MAXIMUM_ALLOWED (a host process grants what it has) */
+HANDLE tt_spawn_open_access(DWORD pid, DWORD access, bool max = false);
+bool tt_spawn_is_child(DWORD pid);                          /* a running child of ours */
+bool tt_spawn_signal_child(DWORD pid, int sig);             /* false: it is none, or ended */
+uint32_t tt_host_parent_pid(uint64_t *start);               /* a top-level process's parent, as it was at our start; 0: none */
+/* steam.cpp: the Linux Steam client a Steam game is shown as STEAM_EXE (0: none); only_if: 0, or the only pid wanted */
+DWORD tt_steam_presented_pid(DWORD only_if);
+#define TT_STEAM_EXE "C:\\Program Files (x86)\\Steam\\steam.exe"

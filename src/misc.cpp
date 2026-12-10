@@ -3,6 +3,7 @@
  * dbghelp, and a few kernel32/advapi32/msvcrt functions DXVK imports.
  */
 #include "user.h"
+#include "proclist.h"
 #include <sys/ioctl.h>
 #include <linux/fs.h>
 #include "hid.h"
@@ -1572,31 +1573,27 @@ bool tt_open_process_mic(pid_t pid, DWORD *rights, bool max)
 }
 static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
 {
-    extern HANDLE tt_spawn_open_access(DWORD pid, DWORD access);
-    if (!pid || (int32_t)pid < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    /* Only a process a program can see has an id (proclist.cpp: tt_process_scope: also a child of ours before it
-     * registered there). Bug (topic 581): every live pid of the host opened, an anti-cheat's pid sweep found hundreds
-     * of "hidden" processes. The host parent lists but is protected, as Windows' system processes are. */
-    extern int tt_process_scope(DWORD pid);
-    int scope = tt_process_scope(pid);
-    if (!scope) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    if (scope == 2) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
     DWORD rights = tt_process_rights(a);
-    if (rights == TT_PROCESS_ACCESS_TRACKED || !tt_open_process_mic((pid_t)pid, &rights, (a & 0x02000000 /* MAXIMUM_ALLOWED */) != 0)) {
-        tt_set_last_error(ERROR_ACCESS_DENIED);
-        return NULL;
+    const bool max = (a & 0x02000000 /* MAXIMUM_ALLOWED */) != 0;
+    if (rights == TT_PROCESS_ACCESS_TRACKED || tt_access_limited()) {   /* no right asked for, or an integrity level to check: whether there is a process comes first */
+        tt_scope scope = tt_process_scope(pid);
+        if (scope != TT_SCOPE_NONE && (rights == TT_PROCESS_ACCESS_TRACKED || (scope == TT_SCOPE_PREFIX && !tt_open_process_mic((pid_t)pid, &rights, max)))) {
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return NULL;
+        }
     }
-    HANDLE h = tt_spawn_open_access(pid, rights);
-    if (!h) return NULL;   /* tt_spawn_open_access already set LastError */
+    /* (only a process a program can see has an id, proclist.h; MAXIMUM_ALLOWED next to a right a host process does not grant is refused there) */
+    HANDLE h = tt_spawn_open_access(pid, rights, max && !(a & ~(0x02000000u | TT_HOST_PROCESS_RIGHTS)));
+    if (!h) return NULL;   /* the last error is set */
     if (i) tt_handle_set_flags(h, 1, 1);
     return h;
 }
 /* (bug, topic 581: any number was a process of session 1; Windows: ERROR_INVALID_PARAMETER for no process's id) */
 static WINAPI BOOL tt_ProcessIdToSessionId(DWORD pid, DWORD *s)
 {
-    extern int tt_process_scope(DWORD pid);
+    tt_procinfo pi{};
     if (!s || !tt_process_scope(pid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *s = pid == (DWORD)getpid() ? tt_session_id() : 1;
+    *s = pid == (DWORD)getpid() ? tt_session_id() : tt_procinfo_of(pid, pi) ? pi.session : 1;
     return TRUE;
 }
 static WINAPI BOOL tt_AllocateLocallyUniqueId(void *luid) { if (!luid) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } static uint64_t next = 0x1000; uint64_t v = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED); memcpy(luid, &v, 8); return TRUE; }

@@ -24,6 +24,7 @@
  *           where the threads run, through their Linux affinity)
  */
 #include "titania.h"
+#include "proclist.h"
 #include "fingerprint.h"
 #include <cpuid.h>
 #include <errno.h>
@@ -36,9 +37,6 @@
 #include <vector>
 #include <unordered_map>
 
-struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
-bool tt_procinfo_of(DWORD pid, tt_procinfo &out);
-WCHAR *tt_process_image_path(DWORD pid);
 
 void tt_commit_kb(unsigned long long *charge, unsigned long long *limit);
 
@@ -610,6 +608,7 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
         if (ret) { ULONG zero = 0; memcpy(ret, &zero, sizeof zero); }
         return ST_NOT_IMPLEMENTED;
     }
+    /* (classes 53, 57 and 148, the other process lists, come here: they would have to list tt_visible_processes, as class 5) */
     default:
         if (tt_debug) TT_TRACE("NtQuerySystemInformation: unsupported class %d (len %u)\n", cls, (unsigned)len);
         if (ret) { ULONG zero = 0; memcpy(ret, &zero, sizeof zero); }

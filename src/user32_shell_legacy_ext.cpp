@@ -5,6 +5,7 @@
  * and OneCore Transform/ICS/SET/SoftModalMessageBox/Diagnostics (8).
  */
 #include "user32_internal.h"
+#include "proclist.h"
 #include <limits.h>
 #include <pthread.h>
 #include <string>
@@ -18,7 +19,6 @@ extern bool tt_user32_restriction_exemption_enabled(void);             /* src/us
 extern WNDPROC tt_menu_class_proc(const WCHAR *name, int *extra, UINT *style); /* src/menu.cpp */
 extern void tt_menu_paint_bar(HWND h, HDC dc, const RECT &r);          /* src/menu.cpp */
 
-extern int tt_process_scope(DWORD pid);   /* proclist.cpp: 0 = no process a program can see */
 namespace {
 
 /* ---- Win32 / NTSTATUS constants ---- */

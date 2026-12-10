@@ -12,6 +12,7 @@
  *
  * Cost without a hook: callers test one bit of hook_mask (hooked(), user32_internal.h). No hook runs with a lock held. */
 #include "user32_internal.h"
+#include "proclist.h"
 #include <deque>
 
 typedef LRESULT (WINAPI *HOOKPROC_)(int, WPARAM, LPARAM);
@@ -305,11 +306,8 @@ static tt_thread *thread_by_id(DWORD tid)
 }
 static bool foreign_thread(DWORD tid)
 {
-    auto open = TT_BUILTIN_FN("kernel32", OpenThread, HANDLE, DWORD, BOOL, DWORD);
-    auto close = TT_BUILTIN_FN("kernel32", CloseHandle, BOOL, HANDLE);
-    HANDLE t = open(0x0800 /* THREAD_QUERY_LIMITED_INFORMATION */, FALSE, tid);
-    if (t) close(t);
-    return t != NULL;
+    pid_t owner;   /* (not one of ours that has ended: that is no thread any more) */
+    return tt_thread_scope(tid, &owner) != TT_SCOPE_NONE && owner != getpid();
 }
 static HANDLE hook_fail(DWORD err) { tt_set_last_error(err); return NULL; }
 static HANDLE set_hook(int id, void *fn, HINSTANCE mod, DWORD tid, bool unicode)

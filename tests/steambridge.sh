@@ -35,6 +35,9 @@ start_steam
 # 1. a game Steam started: the keys, Steam's pid, the client DLL loads through them, steam.exe and HKLM InstallPath
 np; out=$(run "$H" SteamAppId=4000 -- steambridge.exe set "$SPID" exe)
 ck "SteamAppId: ActiveProcess names the running Steam, HKLM InstallPath, steam.exe" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ -L "$P/drive_c/Program Files (x86)/Steam/steamclient64.dll" ] && [ -L "$P/drive_c/Program Files (x86)/Steam/steam.exe" ]'
+# the Steam client is a process to the game: it can be asked, and nothing the game does reaches it (topic 581)
+np; out=$(run "$H" SteamAppId=4000 -- procscope_581.exe host "$SPID")
+ck "the game sees Steam as a process and cannot change it" 'printf "%s" "$out" | grep -q "^HOST OK" && kill -0 $SPID && [ "$(sed -n "s/^State:[^A-Z]*\([A-Z]\).*/\1/p" /proc/$SPID/status)" = S ]'
 for v in SteamGameId SteamOverlayGameId STEAM_COMPAT_APP_ID; do
     np; out=$(run "$H" $v=4000 -- steambridge.exe set "$SPID" exe)
     ck "$v marks a Steam game too" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'

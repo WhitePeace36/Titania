@@ -1,6 +1,7 @@
 /* process_thread.cpp: priorities and affinity, thread descriptions, ExitProcess/TerminateProcess/TerminateThread,
  * thread operations by id (split from process.cpp) */
 #include "process_internal.h"
+#include "proclist.h"
 
 /* ---- priorities and affinity: Windows program priority APIs (SetThreadPriority, SetPriorityClass,
  * NtSetInformationThread/Process, ThreadPriority/BasePriority/IoPriority) intentionally record and
@@ -417,7 +418,6 @@ void tt_exit_process(int code)
     extern void tt_crt_flush_all_exit(int mode);
     tt_crt_flush_all_exit(__atomic_load_n(&shutdown_tid, __ATOMIC_ACQUIRE) == (pid_t)syscall(SYS_gettid) ? 2 : 1);   /* 2: ExitProcess stopped the others */
     if (exit_stall_test) for (;;) pause();
-    { extern void tt_proclist_unregister(void); tt_proclist_unregister(); }
     { extern void tt_anticheat_process_exit(void); tt_anticheat_process_exit(); }
     { extern void tt_orpc_exit(void); tt_orpc_exit(); }
     { extern void tt_relay_counts_dump(void); tt_relay_counts_dump(); }
@@ -425,6 +425,7 @@ void tt_exit_process(int code)
     { extern void tt_shortcuts_exit(void); tt_shortcuts_exit(); }
     { extern void tt_share_exit(void); tt_share_exit(); }   /* lock files of closed files (share.cpp) */
     if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, (uint32_t)code);   /* a TerminateProcess may have come first */
+    tt_proclist_unregister();   /* (late: a process that is still saving its registry is a process) */
     { extern void tt_hbroker_stop(void); tt_hbroker_stop(); }   /* its socket file, last before _exit so peers never race a dead broker while we flush/save */
     exit_by_signal();
     _exit(code);
@@ -666,6 +667,7 @@ static void terminate_thread(tt_thread *t, DWORD code)
         __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
         tt_obj_wake_locked(o);
         tt_obj_unlock(o);
+        tt_proclist_thread_remove((DWORD)t->tid);
         tt_futex_wake(&t->resume_futex, 1);
         t->dbg_frozen = 0;
         if (__atomic_exchange_n(&t->susp_count, 0, __ATOMIC_ACQ_REL) > 0) susp_release(t);   /* SuspendThread or a freeze had stopped it on its way: let it get to its end */

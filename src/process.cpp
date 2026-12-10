@@ -6,6 +6,7 @@
  * ExitProcess/TerminateProcess/TerminateThread).
  */
 #include "process_internal.h"
+#include "proclist.h"
 #include "module_lookup.h"
 uint8_t *tt_peb;
 int tt_debug;
@@ -689,6 +690,7 @@ static void thread_bind(tt_thread *t)
 #ifndef __x86_64__
     { extern void *tt_syscall_wow64_transition(void); *(void **)(t->teb + 0xC0) = tt_syscall_wow64_transition(); }
 #endif
+    tt_proclist_thread_add((DWORD)syscall(SYS_gettid));
     __atomic_store_n(&t->tid, (pid_t)syscall(SYS_gettid), __ATOMIC_RELEASE);   /* after GS: SuspendThread signals once it sees the tid */
     if (__builtin_expect(bind_delay_ms, 0)) {   /* the test hook (TitaniaRegionTest op 20): widen the window after the tid store */
         int ms = __atomic_exchange_n(&bind_delay_ms, 0, __ATOMIC_ACQ_REL);
@@ -1373,7 +1375,7 @@ static void *win_main_thread(void *p)
             else free(su);
         }
     }
-    { extern void tt_proclist_register(void); tt_proclist_register(); }
+    tt_proclist_register();
     { extern void tt_anticheat_process_start(void); tt_anticheat_process_start(); }   /* EOS Easy Anti-Cheat's pid record, after the process list entry it leads to (anticheat.cpp) */
     { extern void tt_anticheat_image_ready(bool mapped); tt_anticheat_image_ready(true); }   /* and the process's name: the original thread gives it (anticheat.cpp) */
     if (!steam_launcher) { extern void tt_steam_bridge_setup(const char *unix_exe); tt_steam_bridge_setup(exe_path); }   /* src/steam.cpp: before any DllMain or entry point */

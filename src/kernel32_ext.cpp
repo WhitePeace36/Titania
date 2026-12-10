@@ -9,6 +9,7 @@
  * Formatting uses the en-US conventions the rest of Titania reports (GetUserDefaultLCID).
  */
 #include "titania.h"
+#include "proclist.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
 #include "fingerprint.h"
@@ -757,21 +758,19 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                 s->threads.push_back(e);
             }
         } else {
-            char tdir[64];
-            snprintf(tdir, sizeof tdir, "/proc/%u/task", pid);
-            if (DIR *d = opendir(tdir)) {
-                while (dirent *de = readdir(d)) {
-                    if (de->d_name[0] < '1' || de->d_name[0] > '9') continue;
+            for (const tt_procinfo &p : tt_visible_processes()) {
+                if (p.pid != pid) continue;
+                DWORD handles;
+                for (DWORD tid : tt_process_threads(p, &handles)) {
                     PSS_THREAD_ENTRY_ e = {};
                     e.ExitStatus = 259;
                     e.ProcessId = pid;
-                    e.ThreadId = (DWORD)atoi(de->d_name);
+                    e.ThreadId = tid;
                     e.AffinityMask = s->proc.AffinityMask;
                     e.BasePriority = 8;
                     e.CaptureTime = now;
                     s->threads.push_back(e);
                 }
-                closedir(d);
             }
         }
         s->perf.ThreadsCycleCount = pss_tsc() - tc0;
@@ -1075,7 +1074,6 @@ static WINAPI DWORD tt_PssFreeSnapshot(HANDLE hp, HANDLE hsnap)
 
 /* ------------------------------------------------------------------ toolhelp32 */
 
-struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
 struct PROCESSENTRY32W_ { DWORD dwSize, cntUsage, th32ProcessID; ULONG_PTR th32DefaultHeapID; DWORD th32ModuleID, cntThreads, th32ParentProcessID; LONG pcPriClassBase; DWORD dwFlags; WCHAR szExeFile[260]; };
 struct PROCESSENTRY32_ { DWORD dwSize, cntUsage, th32ProcessID; ULONG_PTR th32DefaultHeapID; DWORD th32ModuleID, cntThreads, th32ParentProcessID; LONG pcPriClassBase; DWORD dwFlags; char szExeFile[260]; };
 struct MODULEENTRY32W_ { DWORD dwSize, th32ModuleID, th32ProcessID, GlblcntUsage, ProccntUsage; BYTE *modBaseAddr; DWORD modBaseSize; HMODULE hModule; WCHAR szModule[256]; WCHAR szExePath[260]; };
@@ -1101,7 +1099,7 @@ static void wide_from_ascii(WCHAR *dst, const char *src, size_t cap) { size_t i 
 
 static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
 {
-    if (pid && pid != (DWORD)getpid() && (flags & (0x1 | 0x8 | 0x10))) { tt_set_last_error(ERROR_ACCESS_DENIED); return (HANDLE)(LONG_PTR)-1; }
+    if (pid && pid != (DWORD)getpid() && (flags & (0x1 | 0x8 | 0x10))) { tt_set_last_error(tt_process_scope(pid) ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER); return (HANDLE)(LONG_PTR)-1; }
     snapshot *s = (snapshot *)calloc(1, sizeof *s);
     if (flags & 0x1) {   /* TH32CS_SNAPHEAPLIST: default process heap + private HeapCreate heaps */
         typedef DWORD (WINAPI *gph_t)(DWORD, HANDLE *);
@@ -1129,9 +1127,9 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
             }
         }
     }
-    if (flags & 0x2) {   /* TH32CS_SNAPPROCESS: this process first, then the prefix's other Titania processes */
-        extern std::vector<tt_procinfo> tt_visible_processes(void);   /* proclist.cpp: the one set every enumeration reports */
-        std::vector<tt_procinfo> others = tt_visible_processes();
+    std::vector<tt_procinfo> others;
+    if (flags & (0x2 | 0x4)) others = tt_visible_processes();   /* the one set every enumeration reports */
+    if (flags & 0x2) {   /* TH32CS_SNAPPROCESS: this process first */
         s->procs = (PROCESSENTRY32W_ *)calloc(others.size() + 2, sizeof *s->procs);
         DWORD self_pid = (DWORD)getpid(), ppid = (DWORD)tt_parent_pid();
         PROCESSENTRY32W_ &p = s->procs[s->nprocs++];
@@ -1143,7 +1141,8 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
         for (const tt_procinfo &o : others) {
             if (o.pid == self_pid) continue;
             PROCESSENTRY32W_ &q = s->procs[s->nprocs++];
-            q.dwSize = sizeof q; q.th32ProcessID = o.pid; q.th32ParentProcessID = o.ppid; q.pcPriClassBase = 8; q.cntThreads = 1;
+            q.dwSize = sizeof q; q.th32ProcessID = o.pid; q.th32ParentProcessID = o.ppid; q.pcPriClassBase = 8;
+            DWORD handles; q.cntThreads = (DWORD)tt_process_threads(o, &handles).size();
             WCHAR *w = tt_u2w(o.image.c_str(), -1);
             copy_wstr(q.szExeFile, base_name(w), 260);
             free(w);
@@ -1162,9 +1161,15 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
         }
         pthread_mutex_unlock(&tt_loader_lock);
     }
-    if (flags & 0x4) {   /* threads of this process */
+    if (flags & 0x4) {   /* TH32CS_SNAPTHREAD: the threads of every process (bug: only this one's), whatever pid says */
+        std::vector<std::pair<DWORD, DWORD>> theirs;   /* tid, pid */
+        for (const tt_procinfo &o : others) {
+            if (o.pid == (DWORD)getpid()) continue;
+            DWORD handles;
+            for (DWORD tid : tt_process_threads(o, &handles)) theirs.push_back({ tid, o.pid });
+        }
         pthread_mutex_lock(&tt_threads_lock);
-        int n = 0; for (tt_thread *t = tt_threads; t; t = t->next) n++;
+        size_t n = theirs.size(); for (tt_thread *t = tt_threads; t; t = t->next) n++;
         s->threads = (THREADENTRY32_ *)calloc(n ? n : 1, sizeof *s->threads);
         for (tt_thread *t = tt_threads; t; t = t->next) {
             if (t->finished) continue;
@@ -1172,6 +1177,10 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
             e.dwSize = sizeof e; e.th32ThreadID = tt_thread_id(t); e.th32OwnerProcessID = (DWORD)getpid(); e.tpBasePri = 8;
         }
         pthread_mutex_unlock(&tt_threads_lock);
+        for (auto &x : theirs) {
+            THREADENTRY32_ &e = s->threads[s->nthreads++];
+            e.dwSize = sizeof e; e.th32ThreadID = x.first; e.th32OwnerProcessID = x.second; e.tpBasePri = 8;
+        }
     }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     o->u.custom.data = s; o->u.custom.destroy = snapshot_destroy; o->u.custom.kind = 'T';
@@ -1253,7 +1262,7 @@ struct TH32_PHE_ {
 static BOOL heap32_step(HEAPENTRY32_ *he, DWORD pid, ULONG_PTR heap_id, bool first)
 {
     if (!he || he->dwSize < sizeof *he) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (pid && pid != (DWORD)getpid()) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+    if (pid && pid != (DWORD)getpid()) return set_error_ret(tt_process_scope(pid) ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER, FALSE);
     typedef BOOL (WINAPI *hw_t)(HANDLE, TH32_PHE_ *);
     K32(hw, hw_t, "HeapWalk");
     if (!hw) return set_error_ret(ERROR_NO_MORE_FILES, FALSE);
@@ -1305,20 +1314,6 @@ static WINAPI BOOL tt_Toolhelp32ReadProcessMemory(DWORD pid, const void *base, v
     return ok;
 }
 
-/* the process a thread id belongs to (its Tgid), 0: none */
-static pid_t thread_owner(pid_t tid)
-{
-    char path[64], buf[512];
-    snprintf(path, sizeof path, "/proc/%d/status", (int)tid);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
-    ssize_t n = read(fd, buf, sizeof buf - 1);
-    close(fd);
-    if (n <= 0) return 0;
-    buf[n] = 0;
-    const char *t = strstr(buf, "\nTgid:");
-    return t ? (pid_t)atoi(t + 6) : 0;
-}
 /* a thread handle's granted rights (tt_handle_access; 0: all) with the generic ones mapped as Windows' thread type */
 DWORD tt_thread_rights(DWORD a)
 {
@@ -1340,11 +1335,10 @@ static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
     if (!obj) {
         /* a thread of another Titania process (a debugger, a crash reporter's dump, an injector): the process its id
          * belongs to answers for it (hbroker HB_TTHREAD) */
-        extern int tt_process_scope(DWORD pid);   /* proclist.cpp: a thread of no process a program can see has no id */
-        pid_t owner = tid ? thread_owner((pid_t)tid) : 0;
-        int scope = owner > 0 ? tt_process_scope((DWORD)owner) : 0;
-        if (scope == 2) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }   /* the host parent's: listed, protected */
-        HANDLE h = scope && owner != getpid() ? tt_rthread_open((DWORD)owner, tid) : NULL;
+        pid_t owner;
+        tt_scope scope = tt_thread_scope(tid, &owner);
+        if (scope == TT_SCOPE_HOST) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+        HANDLE h = scope != TT_SCOPE_NONE && owner != getpid() ? tt_rthread_open((DWORD)owner, tid) : NULL;
         if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
         if (inherit) tt_handle_set_flags(h, 1, 1);
         tt_handle_set_access(h, tt_thread_rights(access));
@@ -1475,12 +1469,12 @@ static WINAPI BOOL tt_K32EnumProcesses(DWORD *pids, DWORD cb, DWORD *needed)
 {
     /* the processes toolhelp and NtQuerySystemInformation report (bug, topic 581: only this process was listed).
      * Windows fills what fits and says how much it filled: a caller grows the array while *needed == cb */
-    extern std::vector<tt_procinfo> tt_visible_processes(void);
-    if (!pids || !needed) return set_error_ret(ERROR_NOACCESS, FALSE);
-    DWORD n = 0, max = cb / sizeof(DWORD), self = (DWORD)getpid();
-    if (n < max) pids[n++] = self;
-    for (const tt_procinfo &p : tt_visible_processes()) if (p.pid != self && n < max) pids[n++] = p.pid;
-    *needed = n * sizeof(DWORD);
+    NTSTATUS pst = 0;
+    if (!pids || !tt_probe_write_range(needed, sizeof *needed, &pst) || !tt_probe_write_range(pids, cb, &pst)) return set_error_ret(ERROR_NOACCESS, FALSE);
+    std::vector<DWORD> ids = tt_visible_pids();
+    DWORD n = std::min<DWORD>(cb / sizeof(DWORD), (DWORD)ids.size()), filled = n * (DWORD)sizeof(DWORD);
+    memcpy(pids, ids.data(), filled);
+    memcpy(needed, &filled, sizeof filled);
     return TRUE;
 }
 struct PROCESS_MEMORY_COUNTERS_EX_ { DWORD cb, PageFaultCount; SIZE_T PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage,
@@ -1545,34 +1539,16 @@ static WINAPI BOOL tt_K32GetProcessMemoryInfo(HANDLE p, PROCESS_MEMORY_COUNTERS_
 }
 struct PERFORMANCE_INFORMATION_ { DWORD cb; SIZE_T CommitTotal, CommitLimit, CommitPeak, PhysicalTotal, PhysicalAvailable, SystemCache,
     KernelTotal, KernelPaged, KernelNonpaged, PageSize; DWORD HandleCount, ProcessCount, ThreadCount; };
-/* the processes on the machine: /proc's numeric entries (kernel threads included, as Windows counts System and Idle).
- * Kept for a second: overlays and performance HUDs poll GetPerformanceInfo, /proc has hundreds of entries. */
-static DWORD count_processes(void)
-{
-    static unsigned stamp; static DWORD cached;
-    struct timespec ts; clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
-    unsigned now = (unsigned)ts.tv_sec * 1000u + (unsigned)(ts.tv_nsec / 1000000);
-    DWORD c = __atomic_load_n(&cached, __ATOMIC_RELAXED);
-    if (c && now - __atomic_load_n(&stamp, __ATOMIC_RELAXED) < 1000u) return c;
-    DIR *d = opendir("/proc");
-    if (!d) return 1;
-    DWORD n = 0;
-    while (dirent *e = readdir(d)) if (e->d_name[0] >= '1' && e->d_name[0] <= '9') n++;
-    closedir(d);
-    if (!n) n = 1;
-    __atomic_store_n(&stamp, now, __ATOMIC_RELAXED); __atomic_store_n(&cached, n, __ATOMIC_RELAXED);
-    return n;
-}
 /* Bug: ThreadCount was the process count (sysinfo's procs, which is Linux' task count, i.e. threads, in both:
  * Guild Wars 2 logged "ProcessCount: 1945 ThreadCount: 1945"), HandleCount a canned 1000, PhysicalAvailable
  * free + buffers while GlobalMemoryStatusEx and SystemPerformanceInformation say MemAvailable, the kernel
- * pools 0. Now: processes from /proc, threads = tasks, handles = the system's open files (file-nr), physical
+ * pools 0. Now: the processes a program can see with their threads and handles (the whole host's, hundreds, next to
+ * process lists of three read as hidden processes), physical
  * memory and the cache from meminfo (MemAvailable; Cached + Buffers), kernel paged/nonpaged pools from the
  * reclaimable/unreclaimable slab. */
 static WINAPI BOOL tt_K32GetPerformanceInfo(PERFORMANCE_INFORMATION_ *pi, DWORD cb)
 {
     if (!pi || cb < sizeof *pi) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
-    struct sysinfo si; sysinfo(&si);
     const SIZE_T pg = 4096;
     auto pages = [](long long kb) { return kb > 0 ? (SIZE_T)(kb / 4) : (SIZE_T)0; };
     memset(pi, 0, sizeof *pi);
@@ -1588,11 +1564,13 @@ static WINAPI BOOL tt_K32GetPerformanceInfo(PERFORMANCE_INFORMATION_ *pi, DWORD 
      * a charge of its own, the limit could stand below the charge) */
     pi->CommitLimit = (SIZE_T)(limit * 1024 / pg);
     pi->CommitTotal = pi->CommitPeak = (SIZE_T)(charge * 1024 / pg);
-    pi->ProcessCount = count_processes();
-    pi->ThreadCount = si.procs > pi->ProcessCount ? si.procs : pi->ProcessCount;
-    unsigned long long files = 0;
-    if (FILE *f = fopen("/proc/sys/fs/file-nr", "r")) { if (fscanf(f, "%llu", &files) != 1) files = 0; fclose(f); }
-    pi->HandleCount = files ? (DWORD)(files > 0xFFFFFFFFull ? 0xFFFFFFFFull : files) : pi->ThreadCount;
+    static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
+    static DWORD p, t, h; static int64_t at;   /* lk; kept for a second: overlays and performance HUDs poll this */
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+    int64_t now = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    tt::ScopedLock l(lk);
+    if (!p || now - at >= 1000) { tt_visible_totals(&p, &t, &h); at = now; }
+    pi->ProcessCount = p; pi->ThreadCount = t; pi->HandleCount = h;
     return TRUE;
 }
 /* EmptyWorkingSet is SetProcessWorkingSetSizeEx(-1, -1): the same handle and PROCESS_SET_QUOTA checks (rtl.cpp) */

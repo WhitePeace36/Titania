@@ -6,6 +6,7 @@
  */
 #include <emmintrin.h>
 #include "kernel32_internal.h"
+#include "proclist.h"
 #include "module_lookup.h"
 #include "nls.h"
 #include "timezones.h"
@@ -1063,7 +1064,6 @@ static WINAPI BOOL tt_AttachConsole(DWORD dwProcessId)
         return FALSE;
     }
     pthread_mutex_unlock(&console_attach_lock);
-    extern int tt_process_scope(DWORD pid);   /* proclist.cpp: 0 = no process a program can see */
     if (!tt_process_scope(dwProcessId)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;

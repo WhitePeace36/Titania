@@ -7,6 +7,7 @@
  * RmRemoveFilter / RmGetFilterList), and safe shutdown/restart/cancel lifecycle.
  */
 #include "titania.h"
+#include "proclist.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -27,8 +28,6 @@
 #include <unordered_set>
 #include <vector>
 
-extern int tt_process_scope(DWORD pid);   /* proclist.cpp: 0 = no process a program can see */
-extern std::vector<DWORD> tt_visible_pids(void);   /* proclist.cpp: the processes every enumeration reports */
 namespace {
 
 constexpr DWORD RM_ERR_SUCCESS              = 0;
@@ -302,57 +301,14 @@ static bool start_time_matches(RM_FILETIME_ expected, RM_FILETIME_ actual)
     return diff <= 50000000ull;
 }
 
-static std::string proc_friendly_name(pid_t pid, const ProcStatInfo &st_info)
-{
-    if (pid == getpid() && tt_main_module && tt_main_module->win_path) {
-        size_t len = tt_wcslen(tt_main_module->win_path);
-        std::u16string wp((const char16_t *)tt_main_module->win_path, len);
-        std::string bn = basename_any(u16_to_utf8(wp));
-        if (!bn.empty()) return bn;
-    }
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%u/cmdline", (unsigned)pid);
-    std::string cmd;
-    if (read_all_eintr(path, cmd, 8192) && !cmd.empty()) {
-        std::vector<std::string> args;
-        size_t i = 0;
-        while (i < cmd.size()) {
-            size_t z = cmd.find('\0', i);
-            if (z == std::string::npos) z = cmd.size();
-            if (z > i) args.push_back(cmd.substr(i, z - i));
-            i = z + 1;
-        }
-        /* For Titania child processes, argv[0] is titania and a later arg is the .exe */
-        for (size_t k = 1; k < args.size(); k++) {
-            const std::string &a = args[k];
-            if (a.size() >= 4) {
-                std::string tail = a.substr(a.size() - 4);
-                for (char &ch : tail) ch = (char)tolower((unsigned char)ch);
-                if (tail == ".exe") {
-                    std::string bn = basename_any(a);
-                    if (!bn.empty()) return bn;
-                }
-            }
-        }
-        if (!args.empty()) {
-            std::string bn = basename_any(args[0]);
-            if (!bn.empty()) return bn;
-        }
-    }
-    return st_info.comm.empty() ? std::string("process") : st_info.comm;
-}
-
+/* (bug: the Linux command line's and /proc/<pid>/exe, which for a Windows program is titania) */
 static std::string proc_exe_unix_path(pid_t pid)
 {
-    if (pid == getpid() && tt_main_module && tt_main_module->unix_path) {
-        return std::string(tt_main_module->unix_path);
-    }
-    char linkp[64], buf[PATH_MAX];
-    snprintf(linkp, sizeof(linkp), "/proc/%u/exe", (unsigned)pid);
-    ssize_t n = readlink(linkp, buf, sizeof(buf) - 1);
-    if (n <= 0) return {};
-    buf[n] = '\0';
-    return std::string(buf, (size_t)n);
+    WCHAR *w = tt_process_image_path((DWORD)pid);
+    char *u8 = w ? tt_w2u(w, -1) : nullptr, *u = u8 ? tt_win_to_unix(u8) : nullptr;
+    std::string r = u ? u : "";
+    free(u); free(u8); free(w);
+    return r;
 }
 
 struct DevIno {
@@ -586,11 +542,9 @@ struct DiscoveredApp {
     RM_PROCESS_INFO_ info;
     std::string      app_name;
     std::string      exe_unix;
-    uint64_t         start_ticks = 0;
     bool             no_shutdown = false;
     bool             no_restart = false;
     bool             is_self = false;
-    pid_t            ppid = 0;
 };
 
 static void discover_affected_apps(const SessionSnapshot &snap, std::vector<DiscoveredApp> &out, DWORD &reboot_reasons)
@@ -681,15 +635,11 @@ static void discover_affected_apps(const SessionSnapshot &snap, std::vector<Disc
         da.info.Process.dwProcessId = (DWORD)pid;
         if (same_alive) {
             da.info.Process.ProcessStartTime = ticks_to_filetime(psi.start_ticks);
-            da.start_ticks = psi.start_ticks;
-            da.ppid = psi.ppid;
             da.is_self = (pid == self_pid);
-            da.app_name = proc_friendly_name(pid, psi);
+            da.app_name = tt_process_image_name((DWORD)pid);
             da.exe_unix = proc_exe_unix_path(pid);
         } else {
             da.info.Process.ProcessStartTime = sit->second.proc.ProcessStartTime;
-            da.start_ticks = 0;
-            da.ppid = 0;
             da.is_self = false;
             da.app_name = sit->second.app_name.empty() ? std::string("process") : sit->second.app_name;
             da.exe_unix = sit->second.exe_unix;
@@ -995,7 +945,6 @@ static WINAPI DWORD tt_RmShutdown(DWORD dwSessionHandle, ULONG lActionFlags, RM_
         newly_stopped.clear();
     };
 
-    pid_t self_pid = getpid();
     size_t total = apps.size();
     for (size_t i = 0; i < total; i++) {
         if (sess->cancelled.load(std::memory_order_acquire)) {
@@ -1006,23 +955,9 @@ static WINAPI DWORD tt_RmShutdown(DWORD dwSessionHandle, ULONG lActionFlags, RM_
         DWORD pid = da.info.Process.dwProcessId;
         if (!da.no_shutdown && !da.is_self && (da.info.AppStatus & RM_STATUS_RUNNING) &&
             pid > 1 && pid <= (DWORD)INT_MAX) {
-            /* Safety: only signal verified Titania child processes; never touch unrelated host OS processes */
-            DWORD child_il = 0;
-            bool is_our_child = tt_spawn_child_il((pid_t)pid, &child_il);
-            if (!is_our_child && da.ppid == self_pid && da.start_ticks != 0) {
-                /* Re-verify ppid and start_ticks immediately before kill() to narrow PID-reuse TOCTOU */
-                ProcStatInfo cur_psi;
-                if (read_proc_stat((pid_t)pid, cur_psi) &&
-                    cur_psi.ppid == self_pid && cur_psi.start_ticks == da.start_ticks) {
-                    is_our_child = true;
-                }
-            }
-            if (is_our_child) {
-                int sig = (lActionFlags & RM_FORCE_SHUTDOWN) ? SIGKILL : SIGTERM;
-                if (kill((pid_t)pid, sig) == 0 || errno == ESRCH) {
-                    newly_stopped.push_back({ da.info.Process, da.app_name, da.exe_unix });
-                }
-            }
+            /* Safety: only our own CreateProcess children, through their pidfds (bug: kill(pid), another process's by then) */
+            int sig = (lActionFlags & RM_FORCE_SHUTDOWN) ? SIGKILL : SIGTERM;
+            if (tt_spawn_signal_child(pid, sig)) newly_stopped.push_back({ da.info.Process, da.app_name, da.exe_unix });
         }
         if (fnStatus && total > 0) {
             UINT pct = (UINT)(((i + 1) * 90) / total);

@@ -11,6 +11,7 @@
  * monitor that runs on a Windows thread, so it can call the applications' callbacks.
  */
 #include "titania.h"
+#include "proclist.h"
 #include "fingerprint.h"
 #include "netlist.h"
 #include "iphlpapi_shared.h"
@@ -1237,8 +1238,6 @@ static WINAPI DWORD tt_SendARP(DWORD dest, DWORD src, void *mac, ULONG *len)
  * helper processes' ports this way (Battle.net's setup looks for its Update Agent's listener).
  * Addresses and ports in network byte order, states as MIB_TCP_STATE; process IDs are host PIDs,
  * like Titania's GetCurrentProcessId. Owners are Titania processes only (find_owners). */
-struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
-std::vector<tt_procinfo> tt_proclist(void);   /* proclist.cpp */
 namespace {
 DWORD mib_state(unsigned st)
 {
@@ -2033,7 +2032,6 @@ static DWORD owner_module(DWORD pid, int cls, void *buf, DWORD *size)
         DWORD n = ((DWORD (WINAPI *)(void *, WCHAR *, DWORD))tt_builtin_lookup("kernel32", "GetModuleFileNameW"))(nullptr, w, 1024);
         if (n) { tt::U8 u(w); path = u.c_str(); }
     } else {   /* (bug, topic 581: /proc/<pid>/exe of any host pid, as a Linux path) */
-        extern WCHAR *tt_process_image_path(DWORD pid);   /* proclist.cpp: only of a process a program can see */
         if (WCHAR *w = tt_process_image_path(pid)) { tt::U8 u(w); path = u.c_str(); free(w); }
     }
     if (path.empty()) return ERR_NOT_FOUND;

@@ -18,6 +18,7 @@
  * only while the prefix has a session, never through host cron or systemd.
  */
 #include "taskschd.h"
+#include "proclist.h"
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/file.h>
@@ -29,8 +30,6 @@
 #include <algorithm>
 #include <map>
 
-struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
-std::vector<tt_procinfo> tt_proclist(void);   /* proclist.cpp */
 bool tt_service_demand_start(const char *name, const std::vector<std::string> &args, bool (*running)(void), bool wait);   /* services.cpp */
 bool tt_hb_peer_ok(int sock);                 /* hbroker.cpp */
 const char *tt_rt_dir(void);

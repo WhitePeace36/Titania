@@ -178,9 +178,10 @@ src/session.cpp         ^(wtsapi|gameinput_os)
 tests/fake_logind.py    ^wtsapi
 src/oleaut32*.cpp        ^(oleaut32|typelib|comlocal|marshal|comrt|builtinprog)
 src/portal.cpp          ^(filedlg|shelldefaults)
-src/proclist.cpp        ^(process|shared|xwindow|steambridge|anticheat|comlocal|services)
 src/proclist.cpp        ^(process|shared|xwindow|steambridge|anticheat|comlocal|services|tasksched)
-src/proclist.cpp        ^(procscope_581|wtsapi|wmi|toolhelp|psapi|pdh|iphlpapi)
+src/proclist.cpp        ^(procscope_581|wtsapi|wmi|toolhelp|psapi|pdh|iphlpapi|rstrtmgr|debugapi|console|msi|steam|user32_hooks)
+src/xwindow.cpp         ^procscope_581 prefix
+src/proclist.h          ^(procscope_581|process|toolhelp|psapi)
 src/taskschd*           ^(tasksched|services)
 src/services.cpp        ^(services|tasksched)
 src/share.cpp           ^(files|ntdll|shared|process|dllpath)
@@ -463,7 +464,8 @@ tests/seh_noaccess_unwind_509.c ^seh_noaccess_unwind_509\b
 tests/privinsn_570.c ^privinsn_570\b
 tests/hostfault.c ^hostfault\b
 tests/seh_parity_577.c ^seh_parity_577\b
-tests/procscope_581.c ^procscope_581\b
+tests/procscope_581.c ^(procscope_581|steambridge)\b
+tests/procscope_prefix.sh ^procscope_581 prefix
 tests/unmap_pe_image_510.c ^unmap_pe_image_510\b
 tests/xproc_vm_mapped_name_511.c ^xproc_vm_mapped_name_511\b
 tests/ntdll_pe_cls30_512.c ^ntdll_pe_cls30_512\b

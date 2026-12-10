@@ -45,6 +45,7 @@
  * pipes (spawn_job): everything it says goes to the log.
  */
 #include "titania.h"
+#include "proclist.h"
 #include "ms_roots.h"
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -68,8 +69,6 @@
 #include <vector>
 
 extern char **environ;
-struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
-std::vector<tt_procinfo> tt_proclist(void);   /* proclist.cpp */
 LONG tt_authenticode_check_file(const char *unix_path, const unsigned char *const *roots, const size_t *root_lens, int nroots,
                                 char *subject, size_t subject_size, char *org, char *cn);
 

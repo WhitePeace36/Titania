@@ -7,6 +7,7 @@
  * = 55 exports total.
  */
 #include "user32_internal.h"
+#include "proclist.h"
 #include <cmath>
 #include <limits.h>
 #include <pthread.h>
@@ -1200,7 +1201,6 @@ static WINAPI NTSTATUS tt_CheckProcessSession(DWORD dwProcessId)
     DWORD saved_err = tt_get_last_error();
     DWORD self = current_pid();
     if (dwProcessId != self) {
-        extern int tt_process_scope(DWORD pid);   /* proclist.cpp: 0 = no process a program can see */
         if (!tt_process_scope(dwProcessId)) {
             tt_set_last_error(saved_err);
             return U32_STATUS_INVALID_CID;

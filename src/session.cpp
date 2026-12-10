@@ -4,6 +4,7 @@
  * combase), handle comparison and the precise interrupt-time queries.
  */
 #include "titania.h"
+#include "proclist.h"
 #include "fingerprint.h"
 #include "com.h"
 #include <dirent.h>
@@ -292,8 +293,6 @@ static WINAPI BOOLEAN tt_TranslateNameA(const char *acct, int in_fmt, int out_fm
 }
 
 /* ------------------------------------------------------------------ LSA logon & auth packages */
-struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
-extern std::vector<tt_procinfo> tt_visible_processes(void);   /* proclist.cpp: the processes every enumeration reports */
 namespace {
 constexpr LONG ST_SUCCESS_                = 0;
 constexpr LONG ST_ACCESS_VIOLATION_       = (LONG)0xC0000005;
@@ -1124,41 +1123,10 @@ DWORD clamp_kb_to_bytes_dw(unsigned long long kb)
 std::vector<ProcEntry> collect_linux_procs(DWORD session_filter, bool ex)
 {
     std::vector<ProcEntry> out;
-    std::unordered_map<DWORD, std::string> visible;   /* pid -> image base name */
-    for (const tt_procinfo &p : tt_visible_processes()) {
-        size_t sl = p.image.find_last_of("\\/");
-        visible[p.pid] = sl == std::string::npos ? p.image : p.image.substr(sl + 1);
-    }
-    DIR *d = opendir("/proc");
-    if (!d) return out;
     long clk = sysconf(_SC_CLK_TCK);
     if (clk <= 0) clk = 100;
-    DWORD self_pid = (DWORD)getpid();
-    std::string self_win_name;
-    {
-        typedef DWORD (WINAPI *gmfn_t)(HMODULE, WCHAR *, DWORD);
-        gmfn_t gmfn = (gmfn_t)tt_builtin_lookup("kernel32", "GetModuleFileNameW");
-        if (gmfn) {
-            WCHAR pbuf[520] = {};
-            DWORD n = gmfn(nullptr, pbuf, 512);
-            if (n && n < 512) {
-                const WCHAR *b = pbuf;
-                for (const WCHAR *p = pbuf; *p; p++) if (*p == '\\' || *p == '/') b = p + 1;
-                tt::U8 bn(b);
-                if (bn.c_str() && *bn.c_str()) self_win_name = bn.c_str();
-            }
-        }
-    }
-    while (dirent *e = readdir_eintr(d)) {
-        const char *p = e->d_name;
-        if (*p < '0' || *p > '9') continue;
-        char *end = nullptr;
-        unsigned long pv = strtoul(p, &end, 10);
-        if (!end || *end != '\0' || pv == 0 || pv > 0x7FFFFFFFul) continue;
-        DWORD pid = (DWORD)pv;
-        auto vis = visible.find(pid);
-        if (vis == visible.end()) continue;
-
+    for (const tt_procinfo &p : tt_visible_processes()) {
+        DWORD pid = p.pid;
         char path[64];
         snprintf(path, sizeof path, "/proc/%u/status", (unsigned)pid);
         FILE *f = fopen_eintr(path, "r");
@@ -1170,16 +1138,9 @@ std::vector<ProcEntry> collect_linux_procs(DWORD session_filter, bool ex)
         unsigned long long vmrss = 0, vmhwm = 0, vmsize = 0, vmpeak = 0, vmswap = 0, vmdata = 0;
         char line[512];
         while (fgets_eintr(line, sizeof line, f)) {
-            if (!strncmp(line, "Name:\t", 6)) {
-                size_t l = strlen(line + 6);
-                while (l > 0 && (line[6 + l - 1] == '\n' || line[6 + l - 1] == '\r')) l--;
-                pe.name.assign(line + 6, l);
-            } else if (!strncmp(line, "Uid:\t", 5)) {
+            if (!strncmp(line, "Uid:\t", 5)) {
                 unsigned u = 0;
                 if (sscanf(line + 5, "%u", &u) == 1) uid = (uid_t)u;
-            } else if (!strncmp(line, "Threads:\t", 9)) {
-                unsigned t = 0;
-                if (sscanf(line + 9, "%u", &t) == 1 && t > 0) pe.threads = t;
             } else if (!strncmp(line, "VmRSS:", 6)) {
                 sscanf(line + 6, "%llu", &vmrss);
             } else if (!strncmp(line, "VmHWM:", 6)) {
@@ -1195,12 +1156,11 @@ std::vector<ProcEntry> collect_linux_procs(DWORD session_filter, bool ex)
             }
         }
         fclose(f);
-        if (!vis->second.empty()) pe.name = vis->second;   /* the Windows image, not the Linux task name */
-        if (pid == self_pid && !self_win_name.empty()) pe.name = self_win_name;
+        size_t sl = p.image.find_last_of("\\/");
+        pe.name = sl == std::string::npos ? p.image : p.image.substr(sl + 1);
         if (pe.name.empty()) continue;
-
-        if (pid == self_pid) pe.session_id = tt_session_id();
-        else pe.session_id = (uid == getuid()) ? 1u : 0u;
+        pe.threads = (unsigned)tt_process_threads(p, &pe.handles).size();
+        pe.session_id = p.session;
 
         if (session_filter != 0xFFFFFFFEu /* WTS_ANY_SESSION */) {
             DWORD want = (session_filter == 0xFFFFFFFFu) ? (tt_session_id()) : session_filter;
@@ -1234,19 +1194,9 @@ std::vector<ProcEntry> collect_linux_procs(DWORD session_filter, bool ex)
                 }
                 fclose(sf);
             }
-            snprintf(path, sizeof path, "/proc/%u/fd", (unsigned)pid);
-            if (DIR *fd = opendir(path)) {
-                DWORD hc = 0;
-                while (dirent *fe = readdir_eintr(fd)) {
-                    if (fe->d_name[0] != '.') hc++;
-                }
-                closedir(fd);
-                pe.handles = hc;
-            }
         }
         out.push_back(std::move(pe));
     }
-    closedir(d);
     return out;
 }
 

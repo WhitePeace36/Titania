@@ -1,6 +1,7 @@
 /* user32_misc.cpp: message box policy, atoms, window stations, properties, hit-testing, children embedded across processes, character functions, DeferWindowPos and thread info (split from user32.cpp) */
 #include "user32_internal.h"
 #include "nls.h"
+#include "proclist.h"
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
@@ -62,7 +63,6 @@ static WINAPI UINT tt_RegisterWindowMessageA(LPCSTR n)
  * windows to the front may pass that on. Windows' errors: a process that does not exist (ERROR_INVALID_PARAMETER;
  * ASFW_ANY is any), a caller that is not allowed itself (ERROR_ACCESS_DENIED). A Titania child gets the permission
  * with its start (CreateProcess hands it a token); one already running cannot be given one afterwards. */
-extern int tt_process_scope(DWORD pid);   /* proclist.cpp: 0 = no process a program can see */
 static WINAPI BOOL tt_AllowSetForegroundWindow(DWORD pid)
 {
     if (pid != (DWORD)-1 /* ASFW_ANY */ && !tt_process_scope(pid)) {

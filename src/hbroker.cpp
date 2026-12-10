@@ -712,7 +712,7 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
      * about one window waits 5 s, as the one listener may be busy with another client (failures there say
      * 1460: the window is there, try again). A process we just created may not listen yet: the handle
      * operations retry while it lives. A process setting (HB_VM with m.flags 4: TT_VM_PINFO) asks any pid of a process
-     * handle, host processes too (Toolhelp, OpenProcess): no socket is final for host processes (0 ms), so is a full
+     * handle, also of the host processes that are shown (proclist.h TT_SCOPE_HOST): no socket is final for host processes (0 ms), so is a full
      * backlog (EAGAIN after the 200 ms send timeout); a newly spawned Titania sibling whose /proc/<pid>/exe matches
      * ours retries ENOENT up to 2 s while alive and not stopped (sibling CreateProcessAsUserW race before
      * tt_hbroker_start), and a listener not yet listening (ECONNREFUSED) is retried while not stopped (200 ms for
@@ -828,6 +828,7 @@ unsigned pc_next;
 pthread_mutex_t pc_lock = PTHREAD_MUTEX_INITIALIZER;
 uint64_t self_start;
 }
+bool tt_proc_ours(void) { return proc_ours(); }
 uint64_t tt_proc_start(pid_t pid)
 {
     if (pid <= 0) return 0;

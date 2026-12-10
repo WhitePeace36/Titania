@@ -13,8 +13,8 @@
  * steamclient(64).dll, GameOverlayRenderer(64).dll, Steam.dll and SteamService.exe as steam.exe copied into
  * C:\Program Files (x86)\Steam) and steam.exe (the game's parent: ActiveProcess "pid" = its own pid).
  * Titania has no steam.exe process, so "pid" names the Linux Steam
- * client itself (~/.steam/steam.pid, checked to be a running "steam" process; Titania's process ids
- * are Linux pids and OpenProcess on it works through a pidfd). When Steam is not running, "pid" is 0,
+ * client itself (~/.steam/steam.pid, checked to be a running "steam" process), which to the game is a process
+ * steam.exe that it can ask, and nothing else (proclist.h TT_SCOPE_HOST). When Steam is not running, "pid" is 0,
  * which is what Windows Steam leaves there when it exits. The files are symlinks to Steam's copies, so
  * a Steam update is picked up. Loading such a steamclient(64).dll is redirected to Proton's
  * lsteamclient (loader.cpp steam_redirect), whose Linux half loads ~/.steam/sdk64/steamclient.so.
@@ -28,6 +28,7 @@
  * Reused by the Steam package (topic 93): call tt_steam_bridge_setup with the program's unix path.
  */
 #include "titania.h"
+#include "proclist.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include <signal.h>
@@ -37,9 +38,9 @@
 #include <string>
 #include <vector>
 
-struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
-extern bool tt_procinfo_of(DWORD pid, tt_procinfo &out);   /* proclist.cpp */
 bool tt_steam_game(const char *unix_exe);
+uint64_t tt_proc_start(pid_t pid);   /* hbroker.cpp */
+bool tt_proc_alive(pid_t pid, uint64_t start);
 
 namespace {
 typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
@@ -161,7 +162,11 @@ bool active_steam_launcher_alive(HANDLE k)
     return !strcasecmp(base, "steam.exe") && kill((pid_t)pid, 0) == 0;
 }
 
-DWORD presented_steam;   /* the Linux Steam client's pid this process published as ActiveProcess "pid" (atomic; 0: none) */
+/* the Linux Steam client this process published as ActiveProcess "pid": its pid (atomic; 0: none) and start time.
+ * shortcut: only in a process that set up the bridge, look the registry value up when a program without Steam's
+ * environment polls ActiveProcess "pid" in a Steam game's prefix */
+DWORD presented_steam;
+uint64_t presented_start;
 
 void steam_bridge_setup_impl(const char *unix_exe, bool force)
 {
@@ -205,14 +210,15 @@ void steam_bridge_setup_impl(const char *unix_exe, bool force)
     const char *wdir = "C:\\Program Files (x86)\\Steam";
     if (HANDLE k = win_steam ? NULL : create_key(HKCU_, "Software\\Valve\\Steam")) {
         set_sz(k, "SteamPath", wdir);
-        set_sz(k, "SteamExe", "C:\\Program Files (x86)\\Steam\\steam.exe");
+        set_sz(k, "SteamExe", TT_STEAM_EXE);
         api<close_t>("RegCloseKey")(k);
     }
     if (HANDLE k = create_key(HKCU_, "Software\\Valve\\Steam\\ActiveProcess")) {
         if (!active_steam_launcher_alive(k)) {
             DWORD pid = steam_pid();
             set_if(k, "pid", 4 /* REG_DWORD */, &pid, sizeof pid);
-            __atomic_store_n(&presented_steam, pid, __ATOMIC_RELEASE);
+            presented_start = pid ? tt_proc_start((pid_t)pid) : 0;
+            __atomic_store_n(&presented_steam, presented_start ? pid : 0, __ATOMIC_RELEASE);
         }
         set_sz(k, "SteamClientDll", "C:\\Program Files (x86)\\Steam\\steamclient.dll");
         set_sz(k, "SteamClientDll64", "C:\\Program Files (x86)\\Steam\\steamclient64.dll");
@@ -390,5 +396,5 @@ DWORD tt_steam_presented_pid(DWORD only_if)
 {
     DWORD p = __atomic_load_n(&presented_steam, __ATOMIC_ACQUIRE);
     if (!p || (only_if && only_if != p)) return 0;
-    return steam_pid() == p ? p : 0;
+    return tt_proc_alive((pid_t)p, presented_start) ? p : 0;
 }

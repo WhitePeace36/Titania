@@ -17,6 +17,7 @@
  * Named jobs are found within the process (not across processes).
  */
 #include "titania.h"
+#include "proclist.h"
 #include "display.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -44,26 +45,20 @@ extern int tt_env_n;
 extern pthread_mutex_t tt_env_lock;
 
 tt_spawn_shared *tt_spawn_info;
-static uint32_t initial_ppid;
+static uint32_t initial_ppid; static uint64_t initial_ppid_start;   /* who started us, and its start time */
 uint32_t tt_parent_pid(void)
 {
     if (tt_spawn_info && tt_spawn_info->parent_pid) return tt_spawn_info->parent_pid;
     return initial_ppid ? initial_ppid : (uint32_t)getppid();
 }
+uint32_t tt_host_parent_pid(uint64_t *start)
+{
+    if (!initial_ppid_start || (tt_spawn_info && tt_spawn_info->parent_pid)) { *start = 0; return 0; }
+    *start = initial_ppid_start;
+    return initial_ppid;
+}
 extern "C" void tt_crt_inherit_fds(const BYTE *blob, size_t size);
 int tt_anticheat_launcher(const char *unix_exe);   /* src/anticheat.cpp: 2 = Easy Anti-Cheat's EOS bootstrapper */
-/* the parent of a live process (immutable proclist parent if known, else field 4 of /proc/<pid>/stat after "(comm)"),
- * taken when the handle is made: once the process is reaped the pid may name another process */
-static pid_t parent_of(pid_t pid)
-{
-    extern uint32_t tt_proclist_ppid(DWORD pid);
-    if (uint32_t pp = tt_proclist_ppid((DWORD)pid)) return (pid_t)pp;
-    char sp[64], st[512]; snprintf(sp, sizeof sp, "/proc/%d/stat", (int)pid);
-    int fd = open(sp, O_RDONLY | O_CLOEXEC); ssize_t n = fd >= 0 ? read(fd, st, sizeof st - 1) : -1; if (fd >= 0) close(fd);
-    if (n <= 0) return 0;
-    st[n] = 0; const char *q = strrchr(st, ')'); int pp;
-    return q && sscanf(q + 1, " %*c %d", &pp) == 1 ? (pid_t)pp : 0;
-}
 static bool need_crt_fds;   /* the C runtime descriptor table is restored after the inherited handles */
 constexpr uint32_t SPAWN_MAGIC = 0x54545350;   /* "PSTT" */
 constexpr DWORD STILL_ACTIVE_ = 259;
@@ -142,6 +137,47 @@ static uint8_t probe_pe_wow64(const std::string &path)
     memcpy(&mach, pe + 4, 2);
     return mach == 0x014Cu ? 2 : mach == 0x8664u ? 1 : 0;
 }
+/* The process objects of this process (not those of itself): a process has one object, however often it is opened, as on
+ * Windows. (Bug: each OpenProcess of another process made its own, which stayed, with its descriptor, until that process
+ * ended: a program that polls another one ran out of descriptors.) No reference: an object leaves the list when it goes */
+namespace {
+std::vector<tt_object *> process_objects;   /* process_objects_lock */
+pthread_mutex_t process_objects_lock = PTHREAD_MUTEX_INITIALIZER;
+tt_object *process_object(pid_t pid)
+{
+    tt_object *o = tt_object_new(TT_OBJ_PROCESS);
+    o->u.process.pid = pid; o->u.process.pidfd = -1;
+    tt::ScopedLock l(process_objects_lock);
+    process_objects.push_back(o);
+    return o;
+}
+bool running(const tt_object *o) { return !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && o->u.process.pidfd >= 0 && !pidfd_readable(o->u.process.pidfd, 0); }
+/* the object of the running process pid (ended: of the one that had it, while a handle of ours is open) with a reference, or NULL */
+tt_object *find_process(DWORD pid, bool ended)
+{
+    tt::ScopedLock l(process_objects_lock);   /* (an object on its way out waits for this lock before it closes anything) */
+    for (size_t i = process_objects.size(); i-- > 0; ) {
+        tt_object *o = process_objects[i];
+        if ((DWORD)o->u.process.pid != pid || (ended ? !__atomic_load_n(&o->handles, __ATOMIC_ACQUIRE) : !running(o))) continue;
+        int n = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
+        while (n > 0 && !__atomic_compare_exchange_n(&o->refs, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { }
+        if (n > 0) return o;
+    }
+    return nullptr;
+}
+}
+bool tt_spawn_is_child(DWORD pid)
+{
+    tt::ScopedLock l(process_objects_lock);
+    for (tt_object *o : process_objects)
+        if ((DWORD)o->u.process.pid == pid && o->u.process.shared && running(o)) return true;
+    return false;
+}
+bool tt_spawn_signal_child(DWORD pid, int sig)
+{
+    tt::Ref o(find_process(pid, false));
+    return o && o->u.process.shared && !pidfd_kill(o->u.process.pidfd, sig);
+}
 /* handles crossing a process boundary (inheritance, DuplicateHandle through the broker): an
  * object as a record plus an fd (a key: its path), and back. Threads, ports and the like stay home. */
 /* our own copy of an object's fd: CreateProcess moves it above the child's targets itself (fd_at_least) and the
@@ -212,10 +248,18 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
         pid_t pid = o->u.process.pid;
         pid_t ppid = o->u.process.ppid;
         uint8_t wow64 = __atomic_load_n(&o->u.process.wow64, __ATOMIC_ACQUIRE);
+        bool host = o->u.process.host;
+        if (o->u.process.image) *path = o->u.process.image;
         tt_obj_unlock(o);
+        /* a running process crosses as its pidfd (flag 16; bug: as its pid alone, another process's by the time the
+         * receiver opened it) */
+        if (!exited) {
+            *fd_out = export_dup(o->u.process.pidfd);
+            if (*fd_out < 0) { *fd_out = -2; return false; }
+        }
         e->a = (uint64_t)(uint32_t)pid;
         e->b = ((uint64_t)(uint32_t)status << 32) | (uint64_t)(uint32_t)ppid;
-        e->flags = (exited ? 1u : 0u) | (wow64 == 2 ? 2u : wow64 == 1 ? 4u : 0u);
+        e->flags = (exited ? 1u : 16u) | (wow64 == 2 ? 2u : wow64 == 1 ? 4u : 0u) | (host ? 8u : 0u);
         return true;
     }
     case TT_OBJ_KEY: {   /* no fd: the key's path (registry.cpp), the registry is the prefix's */
@@ -326,6 +370,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         DWORD status = (DWORD)(e->b >> 32);
         uint8_t wow64 = (e->flags & 2u) ? 2 : (e->flags & 4u) ? 1 : 0;
         if (pid == getpid() && !(e->flags & 1u)) {
+            if (fd >= 0) close(fd);
             o = tt_object_new(TT_OBJ_PROCESS);
             o->u.process.pid = getpid();
             o->u.process.ppid = (pid_t)tt_parent_pid();
@@ -336,8 +381,7 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         }
         if (e->flags & 1u) {
             /* Already-exited process handle: preserve signaled state, exit code, ppid, and WOW64 bit */
-            o = tt_object_new(TT_OBJ_PROCESS);
-            o->u.process.pid = pid;
+            o = process_object(pid);
             o->u.process.ppid = ppid;
             o->u.process.pidfd = -1;
             o->u.process.status = status;
@@ -345,23 +389,14 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
             o->u.process.wow64 = wow64;
             break;
         }
-        int pfd = pidfd_open(pid);
-        if (pfd < 0) {
-            if (errno == ESRCH) {
-                /* Process exited between export and import: preserve as signaled exited process handle */
-                o = tt_object_new(TT_OBJ_PROCESS);
-                o->u.process.pid = pid;
-                o->u.process.ppid = ppid;
-                o->u.process.pidfd = -1;
-                o->u.process.status = (status && status != STILL_ACTIVE_) ? status : 0;
-                o->u.process.exited = true;
-                o->u.process.wow64 = wow64;
-            }
-            break;
-        }
-        o = tt_object_new(TT_OBJ_PROCESS);
-        o->u.process.pid = pid; o->u.process.pidfd = pfd; o->u.process.status = STILL_ACTIVE_;
-        o->u.process.ppid = ppid ? ppid : parent_of(pid);
+        if (!(e->flags & 16u) || fd < 0) { if (fd >= 0) close(fd); break; }   /* (no pidfd with it: it names nobody for sure) */
+        int pfd = fd;
+        if (!pidfd_readable(pfd, 0) && (o = find_process((DWORD)pid, false))) { close(pfd); break; }
+        o = process_object(pid);
+        o->u.process.pidfd = pfd; o->u.process.status = STILL_ACTIVE_;
+        o->u.process.ppid = ppid;
+        o->u.process.host = (e->flags & 8u) != 0;
+        if (path) o->u.process.image = strdup(path);
         if (!wow64 && !pidfd_readable(pfd, 0)) {
             uint8_t w = probe_pid_wow64(pid);
             if (w && !pidfd_readable(pfd, 0)) wow64 = w;
@@ -431,9 +466,10 @@ bool tt_spawn_thread_caller_ok(pid_t peer)
 }
 void tt_spawn_child_init(void)
 {
+    extern uint64_t tt_proc_start(pid_t pid);
     initial_ppid = (uint32_t)getppid();
     const char *fd_s = getenv("TITANIA_SPAWN_FD");
-    if (!fd_s) return;
+    if (!fd_s) { initial_ppid_start = tt_proc_start((pid_t)initial_ppid); return; }
     int fd = atoi(fd_s);
     const char *ino_s = strchr(fd_s, ':');
     unsigned long long ino = ino_s ? strtoull(ino_s + 1, NULL, 10) : 0;
@@ -487,7 +523,7 @@ void tt_spawn_child_init(void)
         if (efd >= 3) { main_end_fd = fcntl(efd, F_DUPFD_CLOEXEC, crt_count > 16 ? crt_count : 16); close(efd); }
     }
     for (uint32_t i = 0; tt_spawn_info->inherit_off && i < tt_spawn_info->inherit_count; i++, e++) {
-        int ifd = e->type == TT_OBJ_PROCESS || e->type == TT_OBJ_KEY ? -1 : 4 + (int)e->fd_slot;
+        int ifd = e->type == TT_OBJ_KEY || (e->type == TT_OBJ_PROCESS && !(e->flags & 16u)) ? -1 : 4 + (int)e->fd_slot;
         if (ifd >= 3 && ifd < crt_count && (crt[sizeof(int) + ifd] & 0x01)) {
             int nfd = fcntl(ifd, F_DUPFD_CLOEXEC, crt_count > 256 ? crt_count : 256);
             if (nfd >= 0) { close(ifd); ifd = nfd; }
@@ -762,6 +798,11 @@ static void monitor_add_thread(tt_object *t)
 
 void tt_process_object_destroy(tt_object *o)
 {
+    {
+        tt::ScopedLock l(process_objects_lock);
+        for (tt_object *&p : process_objects) if (p == o) { p = process_objects.back(); process_objects.pop_back(); break; }
+    }
+    free(o->u.process.image);
     if (o->u.process.main_thread) tt_object_release(o->u.process.main_thread);
     if (o->u.process.pidfd >= 0) close(o->u.process.pidfd);
     if (o->u.process.shared) munmap(o->u.process.shared, o->u.process.shared->size);
@@ -889,7 +930,7 @@ ws env_block_from(const void *env, bool unicode)
     b += u'\0';
     return b;
 }
-std::vector<tt_object *> children;   /* for OpenProcess on our own children */
+std::vector<tt_object *> children;   /* for tt_spawn_ctrl_signal */
 pthread_mutex_t children_lock = PTHREAD_MUTEX_INITIALIZER;
 } // namespace
 
@@ -1200,10 +1241,17 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     if (end_pipe[1] >= 0) { close(end_pipe[1]); end_pipe[1] = -1; }   /* only the child holds it */
     if (r) { close_end_pipe(); munmap(sh, size); return r == ENOENT ? ERROR_FILE_NOT_FOUND : ERROR_ACCESS_DENIED; }
     TT_TRACE("CreateProcess: pid %d %s\n", pid, opt.exe.c_str());
-    { extern void tt_proclist_register_child(pid_t pid, const char *unix_exe, const WCHAR *cmdline); tt_proclist_register_child(pid, opt.exe.c_str(), (const WCHAR *)opt.cmd.c_str()); }
+    int pfd = pidfd_open(pid);
+    if (pfd < 0) {   /* out of descriptors: no way to wait for it, and a pid alone may be another's later */
+        kill(pid, SIGKILL);   /* (our own child, not reaped: the pid is still its) */
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) { }
+        close_end_pipe(); munmap(sh, size);
+        return ERROR_TOO_MANY_OPEN_FILES;
+    }
 
-    tt_object *o = tt_object_new(TT_OBJ_PROCESS);
-    o->u.process.pid = pid; o->u.process.pidfd = pidfd_open(pid); o->u.process.shared = sh;
+    tt_object *o = process_object(pid);
+    o->u.process.pidfd = pfd; o->u.process.shared = sh;
+    o->u.process.image = tt_unix_to_win(opt.exe.c_str());
     o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = getpid();
     o->u.process.ctrl_group = opt.new_group ? (uint32_t)pid : tt_console_ctrl_group();
     o->u.process.ctrl_console = opt.ctrl_console;
@@ -1220,6 +1268,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
         else { DWORD c = o->u.process.status; tt_obj_unlock(o); rthread_signal(t, c); }
     }
     t->u.thread.tid = main_tid_wait(o);
+    tt_proclist_register_child(pid, t->u.thread.tid, opt.exe.c_str(), (const WCHAR *)opt.cmd.c_str(), (sh->flags & TT_SPAWN_SESSION0) != 0);
     if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && o->u.process.pidfd >= 0 && !pidfd_readable(o->u.process.pidfd, 0)) {
         uint8_t w = probe_pid_wow64(pid);
         if (w && !pidfd_readable(o->u.process.pidfd, 0)) __atomic_store_n(&o->u.process.wow64, w, __ATOMIC_RELEASE);
@@ -1239,8 +1288,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     HANDLE hthr = hproc ? tt_handle_alloc_access(t, opt.thread_access) : NULL;
     if (!hproc || !hthr) {
         if (hproc) { tt_spawn_terminate(hproc, 1); tt_handle_close(hproc); }
-        else if (o->u.process.pidfd >= 0) pidfd_kill(o->u.process.pidfd, SIGKILL);
-        else kill(pid, SIGKILL);
+        else pidfd_kill(o->u.process.pidfd, SIGKILL);
         if (!hproc) tt_object_release(o);
         if (!hthr) tt_object_release(t);
         return ERROR_NOT_ENOUGH_MEMORY;
@@ -1617,8 +1665,9 @@ bool tt_spawn_terminate(HANDLE h, UINT code)
     if (o->u.process.pid == getpid()) tt_exit_process((int)code);   /* a handle to ourselves */
     TT_TRACE("TerminateProcess: pid %d refs %d shared %p exited %d\n", (int)o->u.process.pid, o->refs, (void *)o->u.process.shared, (int)o->u.process.exited);
     if (o->u.process.exited) return true;
+    if (o->u.process.host) return false;
     if (o->u.process.shared && !tt_spawn_claim_exit(o->u.process.shared, code)) return true;   /* it ended first: its code stays */
-    if (o->u.process.pidfd >= 0) pidfd_kill(o->u.process.pidfd, SIGKILL); else kill(o->u.process.pid, SIGKILL);
+    pidfd_kill(o->u.process.pidfd, SIGKILL);
     return true;
 }
 /* ntdll (NtQueryInformationProcess): what a handle says about its process. 0: a process (pid, parent, exit status or
@@ -1638,9 +1687,7 @@ int tt_spawn_query(HANDLE h, DWORD *pid, DWORD *ppid, DWORD *status)
     tt_obj_unlock(o);
     return 0;
 }
-/* the process of handle h has ended (its pidfd readable). Only a CreateProcess child whose pidfd_open failed (fd
- * exhaustion) has no pidfd: it counts as ended (its sets are ignored), as its pid may be another's (OpenProcess and the
- * broker's handles never come without one) */
+/* the process of handle h has ended (its pidfd readable) */
 bool tt_spawn_ended(HANDLE h)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
@@ -1711,43 +1758,53 @@ uint64_t tt_spawn_peb(HANDLE h, DWORD pid)
         futex(&sh->main_seq, FUTEX_WAIT, seq, &ts);
     }
 }
-/* our own children share their exit page; any other live process gets a pidfd-backed handle */
-HANDLE tt_spawn_open_access(DWORD pid, DWORD access)
+/* OpenProcess: a handle to the process pid when a program can see it (proclist.h). The pidfd comes first: as long as it
+ * says its process runs, the pid is that process's, and what is looked up by the pid is true of it (bug: a pid that was
+ * reused in between gave a handle to a host process). */
+static HANDLE open_handle(tt_object *o, DWORD access, bool max)
+{
+    if (o->u.process.host) {
+        if (max) access = TT_HOST_PROCESS_RIGHTS | TT_PROCESS_ACCESS_TRACKED;
+        else if (!access || (access & ~(TT_HOST_PROCESS_RIGHTS | TT_PROCESS_ACCESS_TRACKED))) { tt_object_release(o); tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+    }
+    HANDLE h = tt_handle_alloc_access(o, access);
+    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
+    return h;
+}
+HANDLE tt_spawn_open_access(DWORD pid, DWORD access, bool max)
 {
     if (pid == (DWORD)getpid()) {   /* a real handle to ourselves (never signalled while we run; inheritable) */
         tt_object *o = tt_object_new(TT_OBJ_PROCESS);
         o->u.process.pid = getpid(); o->u.process.ppid = (pid_t)tt_parent_pid(); o->u.process.pidfd = pidfd_open(getpid()); o->u.process.status = STILL_ACTIVE_;
         o->u.process.wow64 = TT_64 ? 1 : 2;
-        HANDLE h = tt_handle_alloc_access(o, access);
-        if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
-        return h;
+        return open_handle(o, access, max);
     }
-    {
-        tt::ScopedLock l(children_lock);
-        for (tt_object *c : children)
-            if ((DWORD)c->u.process.pid == pid && !__atomic_load_n(&c->u.process.exited, __ATOMIC_ACQUIRE) &&
-                c->u.process.pidfd >= 0 && !pidfd_readable(c->u.process.pidfd, 0)) {
-                __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
-                HANDLE h = tt_handle_alloc_access(c, access);
-                if (!h) { tt_object_release(c); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
-                return h;
-            }
+    if (!pid || (int32_t)pid < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (tt_object *o = find_process(pid, false)) return open_handle(o, access, max);
+    int fd = pidfd_open((pid_t)pid), err = fd < 0 ? errno : 0;
+    if (err == ENOMEM || err == EMFILE || err == ENFILE) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    tt_scope scope = TT_SCOPE_NONE;
+    tt_procinfo pi{};
+    uint8_t wow64 = 0;
+    if (fd >= 0 && (scope = tt_process_scope(pid))) {
+        if (scope == TT_SCOPE_HOST) { if (WCHAR *w = tt_process_image_path(pid)) { char *u = tt_w2u(w, -1); pi.image = u ? u : ""; free(u); free(w); } }
+        else tt_procinfo_of(pid, pi);
+        wow64 = pi.wow64 ? pi.wow64 : probe_pid_wow64((pid_t)pid);
+        if (pidfd_readable(fd, 0)) scope = TT_SCOPE_NONE;
     }
-    int fd = pidfd_open((pid_t)pid);
-    if (fd < 0) {
-        tt_set_last_error(errno == ENOMEM || errno == EMFILE || errno == ENFILE ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER);
+    if (!scope) {
+        if (fd >= 0) close(fd);
+        if (tt_object *o = find_process(pid, true)) return open_handle(o, access, max);   /* it has ended, its object is still there */
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
         return NULL;
     }
-    tt_object *o = tt_object_new(TT_OBJ_PROCESS);
-    o->u.process.pid = (pid_t)pid; o->u.process.pidfd = fd; o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = parent_of((pid_t)pid);
-    if (!pidfd_readable(fd, 0)) {
-        uint8_t w = probe_pid_wow64((pid_t)pid);
-        if (w && !pidfd_readable(fd, 0)) o->u.process.wow64 = w;
-    }
+    tt_object *o = process_object((pid_t)pid);
+    o->u.process.pidfd = fd; o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = (pid_t)pi.ppid;
+    o->u.process.wow64 = wow64;
+    o->u.process.host = scope == TT_SCOPE_HOST;
+    if (!pi.image.empty()) o->u.process.image = strdup(pi.image.c_str());
     monitor_add(o);
-    HANDLE h = tt_handle_alloc_access(o, access);
-    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
-    return h;
+    return open_handle(o, access, max);
 }
 HANDLE tt_spawn_open(DWORD pid) { return tt_spawn_open_access(pid, 0); }
 
@@ -2023,6 +2080,7 @@ NTSTATUS job_assign(HANDLE jh, HANDLE ph, bool check_proc_access = true)
         return J_SUCCESS;
     }
     tt_object *o = proc_ref.get();
+    if (o->u.process.host) return J_ACCESS_DENIED;
     if (o->u.process.job_id == j->id) return J_SUCCESS;   /* already a member */
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);    /* the job keeps this reference while it runs */
     o->u.process.job_id = j->id;

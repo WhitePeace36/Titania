@@ -1629,6 +1629,7 @@ DWORD tt_vm_target(HANDLE p, DWORD need, pid_t *pid)
     DWORD granted = tt_handle_access(p);
     if (granted && (granted & need) != need) return ERROR_ACCESS_DENIED;
     if (o->u.process.pid == getpid()) return 0;
+    if (o->u.process.host) return ERROR_ACCESS_DENIED;
     extern bool tt_spawn_ended(HANDLE h);
     if (tt_spawn_ended(p)) return ERROR_ACCESS_DENIED;
     tt_spawn_wait_setup(p);   /* a child that was just created: once its image and imports are mapped */
@@ -1648,6 +1649,7 @@ NTSTATUS tt_vm_target_nt(HANDLE p, DWORD need, pid_t *pid)
     DWORD granted = tt_handle_access(p);
     if (granted && (granted & need) != need) return (NTSTATUS)0xC0000022;     /* STATUS_ACCESS_DENIED */
     if (o->u.process.pid == getpid()) return 0;
+    if (o->u.process.host) return (NTSTATUS)0xC0000022;                      /* STATUS_ACCESS_DENIED */
     extern bool tt_spawn_ended(HANDLE h);
     if (tt_spawn_ended(p)) return (NTSTATUS)0xC000010Au;                      /* STATUS_PROCESS_IS_TERMINATING */
     tt_spawn_wait_setup(p);   /* a child that was just created: once its image and imports are mapped */

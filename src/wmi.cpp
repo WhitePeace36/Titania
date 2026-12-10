@@ -14,6 +14,7 @@
  * Value types follow WMI: strings and uint64 as VT_BSTR, uint16 and (u)int32 as VT_I4, sint8/16 VT_I2, booleans VT_BOOL.
  */
 #include "wmi_internal.h"
+#include "proclist.h"
 #include "user.h"
 #include "fingerprint.h"
 #include <pthread.h>
@@ -78,7 +79,6 @@ struct object {
 };
 std::vector<unsigned char> smbios_table();
 }
-struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
 static void add_s(object &o, const char *n, const std::string &v, int cim = CIM_STRING) { o.props.push_back({ n, cim, v, 0, false, 0.0, {}, 0, false, {}, {}, {} }); }
 static void add_u64(object &o, const char *n, unsigned long long v) { o.props.push_back({ n, CIM_UINT64, std::to_string(v), (long long)v, false, 0.0, {}, 0, false, {}, {}, {} }); }
 static void add_i(object &o, const char *n, long long v, int cim = CIM_UINT32) { o.props.push_back({ n, cim, "", v, false, 0.0, {}, 0, false, {}, {}, {} }); }
@@ -288,7 +288,7 @@ static std::string cim_time_local(long long unix_sec, long long usec)   /* CIM D
              usec, sign, abs_min);
     return b;
 }
-static std::string proc_creation_date(DWORD pid, unsigned *threads_out = nullptr)
+static std::string proc_creation_date(DWORD pid)
 {
     static const long clk = sysconf(_SC_CLK_TCK);
     long long bt = cached_boot_time();
@@ -308,11 +308,7 @@ static std::string proc_creation_date(DWORD pid, unsigned *threads_out = nullptr
             for (int field = 3; field <= 22; field++) {
                 while (*p == ' ' || *p == '\t') p++;
                 if (!*p) break;
-                if (field == 20 && threads_out) {
-                    char *end = nullptr;
-                    unsigned long nt = strtoul(p, &end, 10);
-                    if (end != p && nt > 0) *threads_out = (unsigned)nt;
-                } else if (field == 22) {
+                if (field == 22) {
                     char *end = nullptr;
                     ticks = strtoull(p, &end, 10);
                     if (end != p) have_ticks = true;
@@ -330,12 +326,6 @@ static std::string proc_creation_date(DWORD pid, unsigned *threads_out = nullptr
     return cim_time_local((long long)time(nullptr), 0);
 }
 
-/* Win32_Process's rows: the processes every enumeration reports (proclist.cpp), this one among them */
-static std::vector<tt_procinfo> wmi_processes()
-{
-    extern std::vector<tt_procinfo> tt_visible_processes(void);
-    return tt_visible_processes();
-}
 /* Win32_Processor.LoadPercentage: the share of non-idle time of all CPUs (/proc/stat's first line) since the query
  * before (Windows: "averaged to the last second"); a process's first query: since boot (no wait for a second sample:
  * every query of the class collects the value, also one that does not select it) */
@@ -502,7 +492,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         clock_gettime(CLOCK_REALTIME, &now);
         add_s(o, "LocalDateTime", cim_time_local((long long)now.tv_sec, now.tv_nsec / 1000), CIM_DATETIME);
         { time_t t = now.tv_sec; struct tm tm = {}; add_i(o, "CurrentTimeZone", localtime_r(&t, &tm) ? tm.tm_gmtoff / 60 : 0, CIM_SINT16); }
-        add_i(o, "NumberOfProcesses", (long long)wmi_processes().size());
+        add_i(o, "NumberOfProcesses", (long long)tt_visible_pids().size());
         add_i(o, "MaxNumberOfProcesses", 0xFFFFFFFFll);
         add_i(o, "NumberOfUsers", 1);
         add_s(o, "BuildType", "Multiprocessor Free");
@@ -785,20 +775,19 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "DeviceID", "HDAUDIO\\FUNC_01&VEN_0000&DEV_0000\\0");
         add_s(o, "Status", "OK");
         out.push_back(o);
-    } else if (ieq(cls, "Win32_Process")) {   /* the prefix's Titania processes (proclist.cpp) */
-        std::vector<tt_procinfo> ps = wmi_processes();
+    } else if (ieq(cls, "Win32_Process")) {   /* the processes every enumeration reports (proclist.h) */
         std::string comp = hostname_upper();
-        for (const tt_procinfo &p : ps) {
+        for (const tt_procinfo &p : tt_visible_processes()) {
             object o; o.cls = "Win32_Process";
             std::string name = p.image.substr(p.image.find_last_of("\\/") == std::string::npos ? 0 : p.image.find_last_of("\\/") + 1);
-            unsigned threads = 1;
-            std::string cdate = proc_creation_date(p.pid, &threads);
+            DWORD handles;
+            std::string cdate = proc_creation_date(p.pid);
             add_i(o, "ProcessId", p.pid); add_i(o, "ParentProcessId", p.ppid); add_s(o, "Handle", std::to_string(p.pid));
             add_s(o, "Name", name); add_s(o, "Caption", name); add_s(o, "Description", name);
             add_s(o, "ExecutablePath", p.image); add_s(o, "CommandLine", p.cmd);
             add_s(o, "CreationDate", cdate, CIM_DATETIME);
             add_s(o, "CreationClassName", "Win32_Process"); add_s(o, "CSName", comp);
-            add_i(o, "SessionId", 1); add_i(o, "ThreadCount", threads);
+            add_i(o, "SessionId", p.session); add_i(o, "ThreadCount", (long long)tt_process_threads(p, &handles).size());
             out.push_back(o);
         }
     } else if (ieq(cls, "Win32_SystemDriver")) {

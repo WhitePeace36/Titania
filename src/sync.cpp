@@ -20,6 +20,7 @@
 #include <sys/timerfd.h>
 #include <sys/uio.h>
 #include "nt_due.h"
+#include "proclist.h"
 #include <unistd.h>
 #include <errno.h>
 #include <time.h>
@@ -35,6 +36,21 @@ static uint8_t handle_flags[MAX_HANDLES];   /* HANDLE_FLAG_INHERIT 1, HANDLE_FLA
 static DWORD handle_access[MAX_HANDLES];    /* granted access; 0: unrestricted (only sections track it) */
 static int handle_hint = 1;
 static pthread_mutex_t handle_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t own_handle_count, *handle_count = &own_handle_count;   /* handle_lock; open handles (proclist.cpp: in the page other processes read) */
+void tt_handle_count_at(uint32_t *p)
+{
+    pthread_mutex_lock(&handle_lock);
+    __atomic_store_n(p, *handle_count, __ATOMIC_RELAXED);
+    handle_count = p;
+    pthread_mutex_unlock(&handle_lock);
+}
+static inline void count_handle(int d) { __atomic_store_n(handle_count, *handle_count + (uint32_t)d, __ATOMIC_RELAXED); }   /* (handle_lock held: no atomic add) */
+/* the rights a new handle gets: to a host process (proclist.h TT_SCOPE_HOST) never more than the query ones, however it comes about */
+static inline DWORD grant(const tt_object *o, DWORD access)
+{
+    if (__builtin_expect(o->type != TT_OBJ_PROCESS || !o->u.process.host, 1)) return access;
+    return ((access ? access : ~0u) & TT_HOST_PROCESS_RIGHTS) | TT_PROCESS_ACCESS_TRACKED;
+}
 
 /* Objects are type-stable: freed ones go to a free list and are reused as objects, never handed
  * back to malloc. tt_handle_get reads handle slots without a lock, so it can race with a close;
@@ -115,7 +131,8 @@ static HANDLE handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD acces
         int i = (handle_hint + n) % MAX_HANDLES;
         if (i == 0 || handles[i]) continue;
         handle_flags[i] = flags;
-        handle_access[i] = access;
+        handle_access[i] = grant(o, access);
+        count_handle(1);
         __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
         __atomic_store_n(&handles[i], o, __ATOMIC_RELEASE);
         handle_hint = i + 1;
@@ -171,6 +188,7 @@ static NTSTATUS handle_close_impl(HANDLE h, tt_object *expect)
         return (NTSTATUS)0xC0000235;   /* STATUS_HANDLE_NOT_CLOSABLE */
     }
     __atomic_store_n(&handles[v / 4], (tt_object *)NULL, __ATOMIC_RELEASE);
+    count_handle(-1);
     pthread_mutex_unlock(&handle_lock);
     /* the last handle: Windows cleans the object up (pending I/O ends cancelled; threads waiting
      * on a completion port return), even while references (pending operations) keep it alive */
@@ -223,13 +241,14 @@ bool tt_handle_install(HANDLE h, tt_object *o, uint8_t flags)
     if (v & 3 || v / 4 >= MAX_HANDLES || !v) return false;
     pthread_mutex_lock(&handle_lock);
     bool ok = !handles[v / 4];
-    if (ok) { handle_flags[v / 4] = flags; __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL); __atomic_store_n(&handles[v / 4], o, __ATOMIC_RELEASE); if ((int)(v / 4) >= handle_hint) handle_hint = (int)(v / 4) + 1; }
+    if (ok) { handle_flags[v / 4] = flags; handle_access[v / 4] = grant(o, 0); count_handle(1); __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL); __atomic_store_n(&handles[v / 4], o, __ATOMIC_RELEASE); if ((int)(v / 4) >= handle_hint) handle_hint = (int)(v / 4) + 1; }
     pthread_mutex_unlock(&handle_lock);
     return ok;
 }
 int tt_handle_enum(HANDLE *out, int max, bool inheritable_only)
 {
     int n = 0;
+    if (!out && !inheritable_only) return (int)__atomic_load_n(__atomic_load_n(&handle_count, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
     pthread_mutex_lock(&handle_lock);
     for (int i = 1; i < MAX_HANDLES && (!out || n < max); i++)   /* out NULL: count them */
         if (handles[i] && (!inheritable_only || (handle_flags[i] & 1))) { if (out) out[n] = (HANDLE)(uintptr_t)(i * 4); n++; }
@@ -250,7 +269,7 @@ void tt_handle_set_access(HANDLE h, DWORD access)
     uintptr_t v = (uintptr_t)h;
     if (v / 4 >= MAX_HANDLES) return;
     pthread_mutex_lock(&handle_lock);
-    if (handles[v / 4]) handle_access[v / 4] = access;
+    if (handles[v / 4]) handle_access[v / 4] = grant(handles[v / 4], access);
     pthread_mutex_unlock(&handle_lock);
 }
 DWORD tt_handle_access(HANDLE h)
@@ -304,6 +323,10 @@ static DWORD job_rights(DWORD a)   { return map_sync_access(a, 0x00020004u, 0x00
 static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DWORD *want, HANDLE own_src = NULL)
 {
     *want = 0;
+    if (__builtin_expect(o->type == TT_OBJ_PROCESS && o->u.process.host, 0)) {   /* Windows checks a duplicate's new rights against the process */
+        *want = (opts & 2) || ((access & 0x02000000 /* MAXIMUM_ALLOWED */) && !(access & ~(0x02000000u | TT_HOST_PROCESS_RIGHTS))) ? granted : tt_process_rights(access);
+        return *want && !(*want & ~(TT_HOST_PROCESS_RIGHTS | TT_PROCESS_ACCESS_TRACKED));
+    }
     if (o->type == TT_OBJ_KEY) {   /* registry.cpp: the source's rights, or a check against the key's descriptor */
         extern bool tt_key_dup_access(HANDLE src, DWORD granted, DWORD access, DWORD opts, DWORD *want);
         return tt_key_dup_access(own_src, granted, access, opts, want);
@@ -489,7 +512,6 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
         if (pseudo_self) {   /* the current-process pseudo handle duplicates into a real handle */
             /* nothing to make for ourselves, and a pseudo handle is never closed */
             if (!dst && (tpid == me || !tpid)) return true;
-            extern HANDLE tt_spawn_open_access(DWORD pid, DWORD access);
             /* the rights asked for (DUPLICATE_SAME_ACCESS: all, as the pseudo handle has them). Review 106 R5: always all */
             DWORD want = (opts & 2) ? 0 : tt_process_rights(access);
             HANDLE self = tt_spawn_open_access((DWORD)me, want);
@@ -2100,6 +2122,7 @@ extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp)
 
 void tt_thread_finished(tt_thread *t)
 {
+    tt_proclist_thread_remove((DWORD)t->tid);
     cancel_wait(t);
     abandon_mutexes(t);
     extern void tt_token_thread_exit(tt_thread *t);   /* security.cpp: its impersonation token (after finished: no token is set on it later) */
@@ -2135,6 +2158,7 @@ void tt_thread_terminated_at_exit(tt_thread *t, DWORD code)
             !__atomic_compare_exchange_n(&t->term_deferred, &one, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) own = true;
     }
     if (!own) tt_thread_teardown(t);
+    tt_proclist_thread_remove((DWORD)t->tid);
     tt_object *o = t->handle_obj;
     if (!o) { t->exit_code = code; t->finished = 1; return; }
     olock(o);

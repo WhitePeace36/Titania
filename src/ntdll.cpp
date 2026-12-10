@@ -13,6 +13,7 @@
  * Everything maps onto the existing kernel32/advapi32 implementations through their exports.
  */
 #include "titania.h"
+#include "proclist.h"
 #include "nt_internal.h"
 #include "fingerprint.h"
 #include "hid.h"
@@ -39,9 +40,6 @@
 #include <algorithm>
 
 extern void *tt_ntdll_rtl_user_thread_start(void);   /* loader.cpp */
-struct tt_procinfo { DWORD pid, ppid; std::string image, cmd; };
-std::vector<tt_procinfo> tt_proclist(void);          /* proclist.cpp */
-std::vector<tt_procinfo> tt_visible_processes(void);
 int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struct timespec *birth);   /* file.cpp */
 int64_t tt_unix_ft64(const struct timespec *ts);   /* file.cpp */
 namespace {
@@ -1501,7 +1499,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         static_assert(offsetof(SYS_PROC_INFO_, HandleCount) == (TT_64 ? 0x60 : 0x4C), "HandleCount offset");
 
         struct thr_rec { DWORD tid; void *start; };
-        struct proc_rec { DWORD pid, ppid, handles; std::u16string name; std::vector<thr_rec> threads; };
+        struct proc_rec { DWORD pid, ppid, handles, session; std::u16string name; std::vector<thr_rec> threads; };
         auto base_u16 = [](const std::u16string &path) -> std::u16string {
             size_t s = path.find_last_of(u"\\/");
             return s == std::u16string::npos ? path : path.substr(s + 1);
@@ -1516,7 +1514,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         DWORD self_tid = tt_thread_has_teb() ? (DWORD)tt_current()->tid : 0;
         std::vector<proc_rec> procs;
         {
-            proc_rec self_p = { self_pid, self_ppid, (DWORD)tt_handle_enum(NULL, 0, false), u"titania.exe", {} };
+            proc_rec self_p = { self_pid, self_ppid, (DWORD)tt_handle_enum(NULL, 0, false), tt_session0 ? 0u : 1u, u"titania.exe", {} };
             if (tt_main_module && tt_main_module->win_path)
                 self_p.name = base_u16((const char16_t *)tt_main_module->win_path);
             pthread_mutex_lock(&tt_threads_lock);
@@ -1529,29 +1527,11 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             if (self_p.threads.empty()) self_p.threads.push_back({ self_pid, main_start });
             procs.push_back(std::move(self_p));
         }
-        /* the others a program can see (proclist.cpp: the prefix's, and the host parent of a top-level process) */
-        std::vector<tt_procinfo> plist = tt_visible_processes();
-        for (const tt_procinfo &pi : plist) {
+        for (const tt_procinfo &pi : tt_visible_processes()) {   /* the others a program can see */
             if (pi.pid == self_pid) continue;
-            proc_rec pr = { pi.pid, pi.ppid, 0, base_u16(wide(pi.image.c_str())), {} };
+            proc_rec pr = { pi.pid, pi.ppid, 0, pi.session, base_u16(wide(pi.image.c_str())), {} };
             if (pr.name.empty()) pr.name = u"titania.exe";
-            char pbuf[64];
-            snprintf(pbuf, sizeof pbuf, "/proc/%u/task", (unsigned)pi.pid);
-            if (DIR *td = opendir(pbuf)) {
-                while (struct dirent *e = readdir(td)) {
-                    if (e->d_name[0] < '1' || e->d_name[0] > '9') continue;
-                    unsigned long tid = strtoul(e->d_name, nullptr, 10);
-                    if (tid) pr.threads.push_back({ (DWORD)tid, fallback_start });
-                }
-                closedir(td);
-            }
-            if (pr.threads.empty()) pr.threads.push_back({ pi.pid, fallback_start });
-            snprintf(pbuf, sizeof pbuf, "/proc/%u/fd", (unsigned)pi.pid);
-            if (DIR *fd = opendir(pbuf)) {
-                while (struct dirent *e = readdir(fd)) if (e->d_name[0] >= '0' && e->d_name[0] <= '9') pr.handles++;
-                closedir(fd);
-            }
-            if (!pr.handles) pr.handles = 1;
+            for (DWORD tid : tt_process_threads(pi, &pr.handles)) pr.threads.push_back({ tid, fallback_start });
             procs.push_back(std::move(pr));
         }
 
@@ -1586,7 +1566,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             spi.UniqueProcessId = (HANDLE)(ULONG_PTR)pr.pid;
             spi.InheritedFromUniqueProcessId = (HANDLE)(ULONG_PTR)pr.ppid;
             spi.HandleCount = pr.handles;
-            spi.SessionId = pr.pid == (DWORD)getpid() ? tt_session_id() : 1;
+            spi.SessionId = pr.session;
             memcpy(ep, &spi, sizeof spi);
 
             for (size_t j = 0; j < pr.threads.size(); j++) {
@@ -1930,8 +1910,8 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         std::u16string p;
         if (pid == (DWORD)getpid()) p = tt_main_module && tt_main_module->win_path ? (const char16_t *)tt_main_module->win_path : u"";
         else {
-            extern WCHAR *tt_process_image_path(DWORD pid);
-            WCHAR *img = tt_process_image_path(pid);
+            extern WCHAR *tt_image_of_handle(HANDLE process);   /* loader_api.cpp */
+            WCHAR *img = tt_image_of_handle(h);
             if (!img) return ST_ACCESS_DENIED;
             p = (const char16_t *)img; free(img);
         }
@@ -2563,7 +2543,7 @@ static void count_obj_types(ULONG hnd_cnt[NT_OBJECT_TYPE_COUNT], ULONG obj_cnt[N
         obj_cnt[0] = std::max(obj_cnt[0], (ULONG)NT_OBJECT_TYPE_COUNT);
     int pidx = find_obj_type_index("Process");
     if (pidx >= 0 && (only_idx < 0 || only_idx == pidx)) {
-        ULONG lp = (ULONG)tt_visible_processes().size();
+        ULONG lp = (ULONG)tt_visible_pids().size();
         if (lp < 1) lp = 1;
         obj_cnt[pidx] = std::max(obj_cnt[pidx], lp);
     }
@@ -4072,27 +4052,25 @@ static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T l
  * SIGCONT through its pidfd); suspending our own process is not supported */
 static WINAPI NTSTATUS_ process_signal(HANDLE h, int sig)
 {
-    {
-        tt::Ref r;
-        if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_PROCESS, r)) return st;
-        if (h != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(h, 0x0800 /* PROCESS_SUSPEND_RESUME */)) return ST_ACCESS_DENIED;
-    }
-    typedef DWORD (WINAPI *gpid_t)(HANDLE);
-    static void *gpid_slot_; gpid_t const gpid = (gpid_t)tt_cached_builtin(&gpid_slot_, "kernel32", "GetProcessId");
-    pid_t pid = h == (HANDLE)(LONG_PTR)-1 ? getpid() : (pid_t)gpid(h);
-    if (!pid) return ST_INVALID_HANDLE;
+    if (h == (HANDLE)(LONG_PTR)-1) return ST_NOT_SUPPORTED;
+    tt::Ref o;
+    if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_PROCESS, o)) return st;
+    if (!tt_process_access_ok(h, 0x0800 /* PROCESS_SUSPEND_RESUME */) || o->u.process.host) return ST_ACCESS_DENIED;
+    pid_t pid = o->u.process.pid;
     if (pid == getpid()) return ST_NOT_SUPPORTED;
-    int fd = (int)syscall(SYS_pidfd_open, pid, 0);
-    int r = fd >= 0 ? (int)syscall(SYS_pidfd_send_signal, fd, sig, NULL, 0) : kill(pid, sig);
+    /* the object's own pidfd (bug: one opened by the pid, which is another process's once this one has ended) */
+    int fd = o->u.process.pidfd;
+    extern bool tt_spawn_ended(HANDLE h);
+    if (tt_spawn_ended(h)) return (NTSTATUS_)0xC000010A;   /* STATUS_PROCESS_IS_TERMINATING */
+    int r = (int)syscall(SYS_pidfd_send_signal, fd, sig, NULL, 0);
     /* suspended when it returns, as on Windows (a stop is delivered asynchronously: a WriteProcessMemory right after it
      * took the broker's path and waited for its timeout, review 179); at most 100 ms */
     if (!r && sig == SIGSTOP)
         for (int i = 0; i < 200 && !tt_proc_stopped(pid); i++) {
             pollfd x = { fd, POLLIN, 0 };
-            if (fd >= 0 && poll(&x, 1, 0) > 0) break;   /* (ended) */
+            if (poll(&x, 1, 0) > 0) break;   /* (ended) */
             usleep(500);
         }
-    if (fd >= 0) close(fd);
     return r ? ST_ACCESS_DENIED : ST_SUCCESS;
 }
 static WINAPI NTSTATUS_ tt_NtSuspendProcess(HANDLE h) { return process_signal(h, SIGSTOP); }
@@ -5297,7 +5275,6 @@ static WINAPI NTSTATUS_ tt_RtlQueryProcessDebugInformation(ULONG pid, ULONG mask
     if (buf->ViewBaseClient != buf || buf->ViewSize < sizeof(RTL_DEBUG_INFO_)) return ST_INVALID_PARAMETER;
     ULONG self_pid = (ULONG)getpid();
     if (pid != 0 && pid != self_pid) {
-        extern int tt_process_scope(DWORD pid);   /* proclist.cpp */
         if (!tt_process_scope(pid))
             return (NTSTATUS_)0xC000000B; /* STATUS_INVALID_CID */
         return ST_ACCESS_DENIED;
