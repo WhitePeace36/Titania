@@ -1166,8 +1166,8 @@ static void test_hotplug(void)
     /* plug: a vendor device appears */
     send_cmd(pad, 0xAA);
     CHECK(WaitForSingleObject(arrived, 5000) == WAIT_OBJECT_0);
-    CHECK(wcsstr(cb_path, L"vid_1209&pid_0001") != NULL);
-    if (!wcsstr(cb_path, L"vid_1209&pid_0001")) printf("arrival callback for %ls\n", cb_path);
+    CHECK(wcsstr(cb_path, L"VID_1209&PID_0001") != NULL);
+    if (!wcsstr(cb_path, L"VID_1209&PID_0001")) printf("arrival callback for %ls\n", cb_path);
     CHECK(pump_wait(&wm_arrival, 3000));
     CHECK(wm_arrival == 1 && !_wcsicmp(wm_path, cb_path));
     ULONG len;
@@ -1270,7 +1270,7 @@ static void test_uhid(void)
         for (DWORD i = 0; SetupDiEnumDeviceInterfaces(set, NULL, &hid_guid, i, &ifd); i++) {
             SP_DEVICE_INTERFACE_DETAIL_DATA_W *det = (SP_DEVICE_INTERFACE_DETAIL_DATA_W *)buf;
             det->cbSize = sizeof *det;
-            if (SetupDiGetDeviceInterfaceDetailW(set, &ifd, det, sizeof buf, NULL, NULL) && wcsstr(det->DevicePath, L"vid_1209&pid_0002")) wcscpy(path, det->DevicePath);
+            if (SetupDiGetDeviceInterfaceDetailW(set, &ifd, det, sizeof buf, NULL, NULL) && wcsstr(det->DevicePath, L"VID_1209&PID_0002")) wcscpy(path, det->DevicePath);
         }
         SetupDiDestroyDeviceInfoList(set);
         if (!path[0]) Sleep(50);

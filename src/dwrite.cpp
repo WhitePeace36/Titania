@@ -350,7 +350,7 @@ void build_system(void)
                     if (!memcmp(hdr, "ttcf", 4)) {
                         uint8_t o4[4];
                         if (fread(o4, 1, 4, fp) == 4) off = ((uint32_t)o4[0] << 24) | ((uint32_t)o4[1] << 16) | ((uint32_t)o4[2] << 8) | o4[3];
-                        if (off && fseek(fp, (long)off, SEEK_SET) == 0 && fread(hdr, 1, 12, fp) != 12) off = ~0u;
+                        if (!off || fseek(fp, (long)off, SEEK_SET) != 0 || fread(hdr, 1, 12, fp) != 12) off = ~0u;
                     }
                     if (off != ~0u) {
                         uint16_t nt = (uint16_t)((hdr[4] << 8) | hdr[5]);

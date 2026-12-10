@@ -373,12 +373,19 @@ void sync_nodes(bool force = false)
         int gc = ig[(size_t)di] ? game_coll(d) : -1;
         for (int c = 0; c < d->ncoll; c++) add_node_locked(hid_id(d, c, c == gc), parent, K_HID, di, c);
     }
-    /* Ensure at least one virtual HID interface exists when running headless/sandboxed with no hidraw */
+    /* Ensure at least one virtual HID interface exists when running headless/sandboxed with no hidraw;
+     * if real HID devices arrive later, drop the fallback's registered flag so it does not linger as a phantom. */
     bool has_hid = false;
     for (size_t i = 1; i < nodes.size(); i++) if (nodes[i].kind == K_HID && nodes[i].present) { has_hid = true; break; }
     if (!has_hid) {
         int bus = add_node_locked("ROOT\\VID_0000&PID_0000\\00000000", 0, K_BUS, -1, -1);
-        add_node_locked("HID\\VID_0000&PID_0000\\8&00000000&0&0000", bus, K_HID, -1, 0);
+        int vhid = add_node_locked("HID\\VID_0000&PID_0000\\8&00000000&0&0000", bus, K_HID, -1, 0);
+        nodes[bus].registered = true;
+        nodes[vhid].registered = true;
+    } else {
+        for (size_t i = 1; i < nodes.size(); i++)
+            if (nodes[i].dev == -1 && (nodes[i].kind == K_HID || nodes[i].kind == K_BUS))
+                nodes[i].registered = false;
     }
     /* XInput pads (gamepads XInput serves) and their XUSB interface: on the HID device's bus node when the pad
      * is a hidraw device too, else a USB device of their own (named after the physical device, so a pad that

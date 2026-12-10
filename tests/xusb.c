@@ -197,7 +197,7 @@ static BOOL CALLBACK di_pad(const DIDEVICEINSTANCEW *d, void *ctx)
     if (FAILED(IDirectInput8_CreateDevice(dinput, &d->guidInstance, &dev, NULL))) return DIENUM_CONTINUE;
     DIPROPGUIDANDPATH gp = { { sizeof gp, sizeof(DIPROPHEADER), 0, DIPH_DEVICE } };
     if (SUCCEEDED(IDirectInputDevice8_GetProperty(dev, DIPROP_GUIDANDPATH, &gp.diph))) {
-        int k = wcsstr(gp.wszPath, L"vid_0079&pid_0006") ? 0 : wcsstr(gp.wszPath, L"pid&02e0") ? 1 : -1;
+        int k = wcsstr(gp.wszPath, L"VID_0079&PID_0006") ? 0 : wcsstr(gp.wszPath, L"PID&02E0") ? 1 : -1;
         if (k >= 0) { wcscpy(out[k].di, gp.wszPath); out[k].inst = d->guidInstance; }
     }
     IDirectInputDevice8_Release(dev);
@@ -254,9 +254,9 @@ int main(void)
     if (n != 3) { printf("XUSB FAIL\n"); return 1; }
     struct pad *xbox = NULL, *gen = NULL, *bt = NULL;
     for (int i = 0; i < 3; i++) {
-        if (wcsstr(pads[i].path, L"vid_045e&pid_028e")) xbox = &pads[i];
-        if (wcsstr(pads[i].path, L"vid_0079&pid_0006")) gen = &pads[i];
-        if (wcsstr(pads[i].path, L"pid&02e0")) bt = &pads[i];
+        if (wcsstr(pads[i].path, L"VID_045E&PID_028E")) xbox = &pads[i];
+        if (wcsstr(pads[i].path, L"VID_0079&PID_0006")) gen = &pads[i];
+        if (wcsstr(pads[i].path, L"PID&02E0")) bt = &pads[i];
         size_t l = wcslen(pads[i].path);
         CHECK(l > 39 && !wcscmp(pads[i].path + l - 39, L"#{ec87f1e3-c13b-4100-b5f7-8b84d54260cb}"), "interface path %ls", pads[i].path);
         CHECK(IsEqualGUID(&pads[i].cls, &XNA_CLASS), "XnaComposite setup class");
@@ -279,7 +279,7 @@ int main(void)
         WCHAR hidlist[4096]; DEVINST hid = 0;
         CHECK(CM_Get_Device_Interface_ListW((GUID *)&HID_GUID, NULL, hidlist, 4096, 0) == CR_SUCCESS, "HID interface list");
         for (WCHAR *p = hidlist; *p; p += wcslen(p) + 1)
-            if (wcsstr(p, L"vid_0079&pid_0006")) {
+            if (wcsstr(p, L"VID_0079&PID_0006")) {
                 WCHAR id[300]; ULONG l = sizeof id; DEVPROPTYPE t;
                 if (CM_Get_Device_Interface_PropertyW(p, &DEVPKEY_Device_InstanceId, &t, (BYTE *)id, &l, 0) == CR_SUCCESS) CM_Locate_DevNodeW(&hid, id, 0);
             }
