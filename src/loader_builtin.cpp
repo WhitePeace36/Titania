@@ -1244,7 +1244,7 @@ void *tt_loader::make_stub(const char *dll, const char *func)
         int fd = memfd_create("titania-stubs", MFD_CLOEXEC | MFD_NOEXEC_SEAL);
         if (fd < 0 && errno == EINVAL) fd = memfd_create("titania-stubs", MFD_CLOEXEC);
         void *x = MAP_FAILED;
-        if (fd >= 0 && !ftruncate(fd, (off_t)n)) x = tt_vm_mmap_user(n, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+        if (fd >= 0 && tt_fd_fill(fd, n)) x = tt_vm_mmap_user(n, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
         if (x == MAP_FAILED) { if (fd >= 0) close(fd); no_memfd = true; }
         else {
             if (pool_fd >= 0) close(pool_fd);   /* (the full pool stays mapped: its stubs are in use) */
