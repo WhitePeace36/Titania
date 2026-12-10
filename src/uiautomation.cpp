@@ -893,14 +893,29 @@ SAFEARRAY *make_rect_safearray(const RECT &rc)
     return sa;
 }
 
-/* ---- Reserved Sentinel Objects (singleton IUnknown-only) ---- */
+/* ---- Reserved Sentinel Objects (singleton IUnknown + Free-Threaded IMarshal) ---- */
+
+static const GUID IID_IMarshal_uia = { 0x00000003, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
 
 struct UiaReserved final : tt::IUnknown {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        if (iid == IID_IUnknown) { *out = static_cast<tt::IUnknown *>(this); return S_OK; }
         *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(*piid))) return E_INVALIDARG;
+        GUID id = *piid;
+        if (id == IID_IUnknown) { *out = static_cast<tt::IUnknown *>(this); return S_OK; }
+        if (id == IID_IMarshal_uia) {
+            auto fn = (HRESULT (WINAPI *)(tt::IUnknown *, tt::IUnknown **))tt_builtin_lookup("ole32", "CoCreateFreeThreadedMarshaler");
+            if (!fn) return E_NOINTERFACE;
+            tt::IUnknown *ftm = nullptr;
+            HRESULT hr = fn(nullptr, &ftm);
+            if (hr < 0 || !ftm) return hr < 0 ? hr : E_NOINTERFACE;
+            hr = ftm->QueryInterface(IID_IMarshal_uia, out);
+            ftm->Release();
+            return hr;
+        }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return 1; }
