@@ -780,11 +780,11 @@ static void test_audit_m5_shell_misc(void)
     GUID fake = FOLDERID_RoamingAppData;
     fake.Data4[7] ^= 0xFF;   /* same Data1..Data3, different Data4 */
     p = (LPWSTR)1;
-    CHECK(SHGetKnownFolderPath(&fake, 0, NULL, &p) == E_FAIL && p == NULL);
+    CHECK(SHGetKnownFolderPath(&fake, 0, NULL, &p) == (HRESULT)0x80070002 && p == NULL);
     fake = FOLDERID_Desktop;
     fake.Data2 ^= 0x0001;    /* same Data1, different Data2 */
     p = (LPWSTR)1;
-    CHECK(SHGetKnownFolderPath(&fake, 0, NULL, &p) == E_FAIL && p == NULL);
+    CHECK(SHGetKnownFolderPath(&fake, 0, NULL, &p) == (HRESULT)0x80070002 && p == NULL);
 
     /* regression (#24): SHCreateDirectoryExW/A NULL and empty paths */
     CHECK(SHCreateDirectoryExW(NULL, NULL, NULL) == ERROR_BAD_PATHNAME);

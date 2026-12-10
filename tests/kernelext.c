@@ -2701,7 +2701,7 @@ static void test_unhandled_filter(void)
     CHECK(UnhandledExceptionFilter(&ep) == EXCEPTION_EXECUTE_HANDLER && uef_calls == 3);
     CHECK(SetUnhandledExceptionFilter(uef_reentrant) == uef_filter);
     uef_calls = 0;
-    CHECK(UnhandledExceptionFilter(&ep) == EXCEPTION_CONTINUE_EXECUTION && uef_calls == 1);   /* no recursion into itself */
+    CHECK(UnhandledExceptionFilter(&ep) == EXCEPTION_EXECUTE_HANDLER && uef_calls == 2);   /* Windows depth-2 cap on direct self-recursion (Wine kernel32:debugger.c:2460) */
     /* bug: a filter left by a longjmp kept the recursion guard set, so the filter never ran again on this thread */
     SetUnhandledExceptionFilter(uef_escape);
     uef_calls = 0;
@@ -2731,10 +2731,10 @@ static void test_unhandled_filter(void)
         DeleteFiber(uef_other_fiber);
     }
     if (converted) ConvertFiberToThread();
-    /* the guard still stops a filter calling itself after all this */
+    /* the guard still stops a filter calling itself infinitely after all this */
     SetUnhandledExceptionFilter(uef_reentrant);
     uef_calls = 0;
-    CHECK(UnhandledExceptionFilter(&ep) == EXCEPTION_CONTINUE_EXECUTION && uef_calls == 1);
+    CHECK(UnhandledExceptionFilter(&ep) == EXCEPTION_EXECUTE_HANDLER && uef_calls == 2);
     SetUnhandledExceptionFilter(old);
     CHECK(run_self("uef-crash", NULL, NULL) == 77);
 }
