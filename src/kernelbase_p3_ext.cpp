@@ -1280,7 +1280,20 @@ struct ResUpdateCtx {
     /* The update handle is, as on Windows, a moveable global block the program may lock: seven pointers, the
      * last a global block with the file name (bug: a host pointer, GlobalLock failed on it). */
     void *hglobal = nullptr, *hname = nullptr;
-    ~ResUpdateCtx() { if (hname) tt_global_free(hname); if (hglobal) tt_global_free(hglobal); }
+    /* The program can GlobalFree the handle or the name block itself, and their slots may be other blocks of its
+     * own by now: only a handle block that still carries this context (slot 0) and the name block is freed. */
+    ~ResUpdateCtx()
+    {
+        if (!hglobal) { if (hname) tt_global_free(hname); return; }
+        size_t n = 0;
+        void **slots = tt_global_size(hglobal, &n) && n >= 7 * sizeof(void *) ? (void **)tt_global_lock(hglobal) : nullptr;
+        if (!slots) return;
+        bool ours = slots[0] == this && slots[6] == hname;
+        tt_global_unlock(hglobal);
+        if (!ours) return;
+        if (hname) tt_global_free(hname);
+        tt_global_free(hglobal);
+    }
 };
 
 static pthread_mutex_t g_resupd_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1577,7 +1590,8 @@ static HANDLE begin_update_resource_impl(const std::u16string &wpath, BOOL delet
     int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return nullptr; }
     struct stat st{};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0x40 || st.st_size > 256 * 1024 * 1024) {
+    if (fstat(fd, &st) != 0) { DWORD e = tt_errno_to_win(errno); close(fd); tt_set_last_error(e); return nullptr; }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0x40 || st.st_size > 256 * 1024 * 1024) {
         close(fd);
         tt_set_last_error(st.st_size == 0 ? 1006 /* ERROR_FILE_INVALID: an empty file cannot be mapped */ : ERROR_BAD_EXE_FORMAT);
         return nullptr;
@@ -1606,7 +1620,8 @@ static HANDLE begin_update_resource_impl(const std::u16string &wpath, BOOL delet
     ctx->hname = tt_global_alloc(0x42 /* GHND */, name_bytes);
     void **slots = ctx->hglobal ? (void **)tt_global_lock(ctx->hglobal) : nullptr;
     void *name = ctx->hname ? tt_global_lock(ctx->hname) : nullptr;
-    if (slots && name) { memcpy(name, wpath.c_str(), name_bytes); slots[6] = ctx->hname; }
+    if (slots) { slots[0] = ctx; slots[6] = ctx->hname; }
+    if (slots && name) memcpy(name, wpath.c_str(), name_bytes);
     if (name) tt_global_unlock(ctx->hname);
     if (slots) tt_global_unlock(ctx->hglobal);
     if (!slots || !name) {
@@ -1747,7 +1762,8 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
     bool last_is_rsrc = false;
     uint64_t max_va_end = 0;
     if (!align_up64(L.hdr_sz, L.sec_align, &max_va_end)) { delete ctx; tt_set_last_error(ERROR_BAD_EXE_FORMAT); return FALSE; }
-    uint64_t max_other_raw_end = L.hdr_sz;
+    /* SizeOfHeaders may be smaller than the section table: the rebuilt .rsrc never lands on the section headers */
+    uint64_t max_other_raw_end = std::max<uint64_t>(L.hdr_sz, L.sec_off + (uint64_t)L.nsec * 40u);
     uint64_t last_rsrc_va = 0, last_rsrc_raw = 0, last_rsrc_rsz = 0;
 
     if (L.nsec > 0) {
