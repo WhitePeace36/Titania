@@ -202,15 +202,17 @@ static WINAPI HRESULT tt_CoDecodeProxy(DWORD client_pid, uint64_t proxy_addr, Se
 /* The wire form Windows writes (observed): aligned to 8; a ULONG WDT_INPROC64_CALL (64-bit) or WDT_INPROC_CALL
  * (32-bit) whatever the context; then for MSHCTX_INPROC the HSTRING itself with a reference of its own
  * (struct { ULONG; HSTRING; }), else a ULONG byte count and the characters. Unmarshalling goes by the context in
- * the flags and does not validate the tag. */
-constexpr ULONG HSTR_WIRE_PTR_OFF = TT_64 ? 8 : 4;   /* offsetof(struct { ULONG; HSTRING; }, str) */
+ * the flags and does not validate the tag.
+ * wide: the form of the HSTRING_User*64 entry points (combase_proxy_ext.cpp), an 8-byte handle in every process;
+ * on x64 that is the plain form, so one implementation serves both and what one writes the other reads. */
+static inline ULONG hstr_ptr_size(bool wide) { return wide ? 8 : (ULONG)sizeof(void *); }   /* also the handle's offset after the tag */
 
-static WINAPI ULONG tt_HSTRING_UserSize(ULONG *flags, ULONG start, HSTRING *ph)
+WINAPI ULONG tt_hstring_user_size(ULONG *flags, ULONG start, HSTRING *ph, bool wide)
 {
     DWORD err = 0;
     ULONG sz = align_len_checked(start, 7, &err);
     uint32_t len = 0;
-    if (um_ctx(flags) == 3 /* MSHCTX_INPROC */) sz = add_len_checked(sz, HSTR_WIRE_PTR_OFF + sizeof(void *), &err);
+    if (um_ctx(flags) == 3 /* MSHCTX_INPROC */) sz = add_len_checked(sz, 2ull * hstr_ptr_size(wide), &err);
     else {
         if (ph && *ph) api<const WCHAR *(WINAPI *)(HSTRING, uint32_t *)>("combase", "WindowsGetStringRawBuffer")(*ph, &len);
         sz = add_len_checked(sz, 8ull + (uint64_t)len * 2ull, &err);
@@ -218,23 +220,26 @@ static WINAPI ULONG tt_HSTRING_UserSize(ULONG *flags, ULONG start, HSTRING *ph)
     if (err) raise_rpc(err);
     return sz;
 }
+static WINAPI ULONG tt_HSTRING_UserSize(ULONG *flags, ULONG start, HSTRING *ph) { return tt_hstring_user_size(flags, start, ph, false); }
 
-static WINAPI unsigned char *tt_HSTRING_UserMarshal(ULONG *flags, unsigned char *buf, HSTRING *ph)
+WINAPI unsigned char *tt_hstring_user_marshal(ULONG *flags, unsigned char *buf, HSTRING *ph, bool wide)
 {
     if (!buf) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return nullptr; }
+    const ULONG ptr = hstr_ptr_size(wide);
     buf = um_align(buf, 7);
     HSTRING h = ph ? *ph : nullptr;
     unsigned char *base = buf;
-    um_put<DWORD>(buf, TT_64 ? WDT_INPROC64_CALL_ : WDT_INPROC_CALL_);
+    um_put<DWORD>(buf, ptr == 8 ? WDT_INPROC64_CALL_ : WDT_INPROC_CALL_);
     if (um_ctx(flags) == 3 /* MSHCTX_INPROC */) {
         HSTRING dup = nullptr;
         if (h && api<HRESULT (WINAPI *)(HSTRING, HSTRING *)>("combase", "WindowsDuplicateString")(h, &dup) < 0) {
             raise_rpc(ndr::RPC_S_OUT_OF_MEMORY);
             return base;
         }
-        buf = base + HSTR_WIRE_PTR_OFF;
-        um_put<void *>(buf, dup);
-        return buf;
+        uint64_t raw = (uintptr_t)dup;
+        memset(buf, 0, ptr - 4);   /* the padding before an 8-byte handle */
+        memcpy(base + ptr, &raw, ptr);
+        return base + 2 * ptr;
     }
     uint32_t len = 0;
     const WCHAR *s = h ? api<const WCHAR *(WINAPI *)(HSTRING, uint32_t *)>("combase", "WindowsGetStringRawBuffer")(h, &len) : nullptr;
@@ -245,18 +250,21 @@ static WINAPI unsigned char *tt_HSTRING_UserMarshal(ULONG *flags, unsigned char 
     }
     return buf;
 }
+static WINAPI unsigned char *tt_HSTRING_UserMarshal(ULONG *flags, unsigned char *buf, HSTRING *ph) { return tt_hstring_user_marshal(flags, buf, ph, false); }
 
-static void hstring_unmarshal_w(Wire &w, bool inproc, HSTRING *ph)
+static void hstring_unmarshal_w(Wire &w, bool inproc, HSTRING *ph, bool wide)
 {
     DWORD tag = 0, bytes = 0;
     HSTRING out = nullptr;
     if (!w.align(7) || !w.get(tag)) return;
     if (inproc) {
-        void *raw = nullptr;
-        if (!w.need(HSTR_WIRE_PTR_OFF - 4 + sizeof raw)) return;
-        w.p += HSTR_WIRE_PTR_OFF - 4;
-        w.get(raw);
-        out = (HSTRING)raw;   /* the reference the marshaller took */
+        const ULONG ptr = hstr_ptr_size(wide);
+        uint64_t raw = 0;
+        if (!w.need(2 * ptr - 4)) return;
+        memcpy(&raw, w.p + ptr - 4, ptr);
+        if ((uint64_t)(uintptr_t)raw != raw) { w.fail(ndr::RPC_X_BAD_STUB_DATA); return; }   /* a 64-bit handle in a 32-bit process */
+        w.p += 2 * ptr - 4;
+        out = (HSTRING)(uintptr_t)raw;   /* the reference the marshaller took */
     } else {
         if (!w.get(bytes)) return;
         if (bytes > (32u << 20) || (bytes & 1) || !w.need(bytes)) { w.fail(ndr::RPC_X_BAD_STUB_DATA); return; }
@@ -274,13 +282,14 @@ static void hstring_unmarshal_w(Wire &w, bool inproc, HSTRING *ph)
     }
 }
 
-static WINAPI unsigned char *tt_HSTRING_UserUnmarshal(ULONG *flags, unsigned char *buf, HSTRING *ph)
+WINAPI unsigned char *tt_hstring_user_unmarshal(ULONG *flags, unsigned char *buf, HSTRING *ph, bool wide)
 {
     Wire w = make_wire(flags, buf);
-    hstring_unmarshal_w(w, um_ctx(flags) == 3 /* MSHCTX_INPROC */, ph);
+    hstring_unmarshal_w(w, um_ctx(flags) == 3 /* MSHCTX_INPROC */, ph, wide);
     if (w.err) raise_rpc(w.err);
     return w.p;
 }
+static WINAPI unsigned char *tt_HSTRING_UserUnmarshal(ULONG *flags, unsigned char *buf, HSTRING *ph) { return tt_hstring_user_unmarshal(flags, buf, ph, false); }
 
 static WINAPI void tt_HSTRING_UserFree(ULONG *flags, HSTRING *ph)
 {

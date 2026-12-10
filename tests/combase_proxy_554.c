@@ -888,11 +888,12 @@ static void test_hstring_user64(HMODULE cb)
         CHECK(end_u == end_m && hout != NULL && wcscmp(pRaw(hout, &len), L"Hello64_CB1") == 0 && len == 11,
               "HSTRING_UserUnmarshal64(inproc) round-trip");
 
-        /* Inproc tag smuggled under remote context MUST fail with RPC_S_INVALID_TAG */
+        /* Unmarshalling goes by the context in the flags, the tag is not validated (Windows writes the INPROC tag
+         * in every context; Wine's combase string.c test_marshal): under remote flags the same bytes read as a
+         * byte count (the zero padding), an empty string */
         ULONG remote_flags = 0;
         HSTRING_ bad_out = NULL;
-        EXPECT_RAISE(RPC_S_INVALID_TAG, pUn64(&remote_flags, base, &bad_out),
-                     "HSTRING_UserUnmarshal64 rejects WDT_INPROC64_CALL under remote flags");
+        CHECK(pUn64(&remote_flags, base, &bad_out) == base + 8 && bad_out == NULL, "HSTRING_UserUnmarshal64 goes by the context, not the tag");
 
         pFr64(&flags, &hout);
         CHECK(hout == NULL, "HSTRING_UserFree64(inproc) cleared handle");
@@ -909,8 +910,7 @@ static void test_hstring_user64(HMODULE cb)
         DWORD bad_tag = 0xDEADBEEFu;
         memcpy(base, &bad_tag, 4);
         ULONG flags = 0;
-        EXPECT_RAISE(RPC_S_INVALID_TAG, pUn64(&flags, base, &hout),
-                     "HSTRING_UserUnmarshal64 rejects bogus tag");
+        CHECK(pUn64(&flags, base, &hout) == base + 8 && hout == NULL, "HSTRING_UserUnmarshal64 does not validate the tag (as Windows)");
 
         /* Truncated USER_MARSHAL_CB_ buffer */
         DWORD rtag = 0x52746457u;

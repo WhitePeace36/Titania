@@ -120,7 +120,6 @@ template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_
 
 constexpr DWORD WDT_INPROC_CALL_   = 0x48746457u;
 constexpr DWORD WDT_INPROC64_CALL_ = 0x50746457u;
-constexpr DWORD WDT_REMOTE_CALL_   = 0x52746457u;
 constexpr DWORD MSHCTX_INPROC_     = 3u;
 constexpr DWORD USER_MARSHAL_SIG_  = 0x55535243u; /* 'USRC' */
 constexpr DWORD HSTRING_MAX_CHARS_ = 16u << 20;   /* 16M WCHARs = 32 MiB cap */
@@ -216,82 +215,6 @@ inline bool probe_hstring_valid(HSTRING h, bool need_ref_write)
     }
     return true;
 }
-
-unsigned char *buffer_end_of(const ULONG *flags, unsigned char *buf)
-{
-    if (!flags || !buf) return nullptr;
-    NTSTATUS st = 0;
-    USER_MARSHAL_CB_ cb;
-    if (!tt_probe_read_val((const USER_MARSHAL_CB_ *)flags, &cb, &st)) return nullptr;
-    if (cb.Signature != USER_MARSHAL_SIG_ || !cb.pStubMsg) return nullptr;
-    MIDL_STUB_MESSAGE_ sm;
-    if (!tt_probe_read_val(cb.pStubMsg, &sm, &st)) return nullptr;
-    unsigned char *bs = sm.BufferStart, *be = sm.BufferEnd;
-    if (!be || (bs && (be < bs || buf < bs))) return nullptr;
-    return be;
-}
-
-struct Wire64 {
-    unsigned char *p;
-    unsigned char *end;
-    DWORD err;
-
-    bool fail(DWORD code) { if (!err) err = code; return false; }
-
-    bool align(uintptr_t mask)
-    {
-        if (!p) return fail(ndr::RPC_X_BAD_STUB_DATA);
-        uintptr_t cur = (uintptr_t)p;
-        if (cur > (~(uintptr_t)0) - mask) return fail(ndr::RPC_X_BAD_STUB_DATA);
-        uintptr_t next = (cur + mask) & ~mask;
-        if (end && (unsigned char *)next > end) return fail(ndr::RPC_X_BAD_STUB_DATA);
-        p = (unsigned char *)next;
-        return true;
-    }
-
-    bool need(size_t n)
-    {
-        if (!p) return fail(ndr::RPC_X_BAD_STUB_DATA);
-        if (end) {
-            if (p > end || (size_t)(end - p) < n) return fail(ndr::RPC_X_BAD_STUB_DATA);
-        } else if (n > (~(uintptr_t)0) - (uintptr_t)p) {
-            return fail(ndr::RPC_X_BAD_STUB_DATA);
-        }
-        return true;
-    }
-
-    bool check_read(size_t n)
-    {
-        if (!need(n)) return false;
-        NTSTATUS st = 0;
-        if (n && !tt_probe_read_range(p, n, &st)) return fail(ndr::RPC_X_BAD_STUB_DATA);
-        return true;
-    }
-
-    bool check_write(size_t n)
-    {
-        if (!need(n)) return false;
-        NTSTATUS st = 0;
-        if (n && !tt_probe_write_range(p, n, &st)) return fail(ndr::RPC_X_BAD_STUB_DATA);
-        return true;
-    }
-
-    template <class T> bool get(T &v)
-    {
-        if (!check_read(sizeof v)) return false;
-        memcpy(&v, p, sizeof v);
-        p += sizeof v;
-        return true;
-    }
-
-    template <class T> bool put(T v)
-    {
-        if (!check_write(sizeof v)) return false;
-        memcpy(p, &v, sizeof v);
-        p += sizeof v;
-        return true;
-    }
-};
 
 /* Cached guest-heap NDR/OLE extension tables for NdrOleInitializeExtension (zero host ELF leaks) */
 struct NdrOleExtTables {
@@ -538,6 +461,12 @@ static WINAPI BOOL tt_combase_ndr_find_iface(const ProxyFileInfo_ **list, const 
 
 /* ================================================================== 4 HSTRING_User*64 */
 
+/* combase_ext.cpp: the one implementation of the HSTRING wire form; wide = the 8-byte handle of these entry points
+ * (on x64 the plain form). Here: the probes of flags and ph. */
+WINAPI ULONG tt_hstring_user_size(ULONG *flags, ULONG start, HSTRING *ph, bool wide);
+WINAPI unsigned char *tt_hstring_user_marshal(ULONG *flags, unsigned char *buf, HSTRING *ph, bool wide);
+WINAPI unsigned char *tt_hstring_user_unmarshal(ULONG *flags, unsigned char *buf, HSTRING *ph, bool wide);
+
 static WINAPI ULONG tt_HSTRING_UserSize64(ULONG *flags, ULONG start, HSTRING *ph)
 {
     DWORD ctx = 0;
@@ -557,19 +486,8 @@ static WINAPI ULONG tt_HSTRING_UserSize64(ULONG *flags, ULONG start, HSTRING *ph
             return start;
         }
     }
-    DWORD err = 0;
-    /* NDR64: 8-byte aligned header (4B context tag + 4B pad + 8B handle for inproc, or 4B tag + 4B len + UTF-16) */
-    ULONG sz = add_len_checked(align_len_checked(start, 7u, &err), 4ull, &err);
-    if (ctx == MSHCTX_INPROC_) {
-        sz = add_len_checked(align_len_checked(sz, 7u, &err), 8ull, &err);
-        if (err) raise_rpc(err);
-        return sz;
-    }
-    uint32_t len = 0;
-    if (!err && h) api<const WCHAR *(WINAPI *)(HSTRING, uint32_t *)>("combase", "WindowsGetStringRawBuffer")(h, &len);
-    sz = add_len_checked(sz, 4ull + (uint64_t)len * 2ull, &err);
-    if (err) raise_rpc(err);
-    return sz;
+    (void)ctx;
+    return tt_hstring_user_size(flags, start, ph, true);   /* the one implementation (combase_ext.cpp): the form Windows writes */
 }
 
 static WINAPI unsigned char *tt_HSTRING_UserMarshal64(ULONG *flags, unsigned char *buf, HSTRING *ph)
@@ -595,56 +513,7 @@ static WINAPI unsigned char *tt_HSTRING_UserMarshal64(ULONG *flags, unsigned cha
             return buf;
         }
     }
-    Wire64 w = { buf, buffer_end_of(flags, buf), 0 };
-    if (!w.align(7u)) {
-        raise_rpc(w.err);
-        return buf;
-    }
-    if (ctx == MSHCTX_INPROC_) {
-        if (!w.check_write(16u)) {
-            raise_rpc(w.err);
-            return buf;
-        }
-        HSTRING dup = nullptr;
-        if (h) {
-            HRESULT hr = api<HRESULT (WINAPI *)(HSTRING, HSTRING *)>("combase", "WindowsDuplicateString")(h, &dup);
-            if (hr < 0) {
-                raise_rpc(ndr::RPC_S_OUT_OF_MEMORY);
-                return buf;
-            }
-        }
-        DWORD tag = WDT_INPROC64_CALL_;
-        DWORD pad = 0;
-        uint64_t raw = (uint64_t)(uintptr_t)dup;
-        memcpy(w.p + 0, &tag, 4);
-        memcpy(w.p + 4, &pad, 4);
-        memcpy(w.p + 8, &raw, 8);
-        w.p += 16;
-        return w.p;
-    }
-    uint32_t len = 0;
-    const WCHAR *s = h ? api<const WCHAR *(WINAPI *)(HSTRING, uint32_t *)>("combase", "WindowsGetStringRawBuffer")(h, &len) : nullptr;
-    if (len > HSTRING_MAX_CHARS_) {
-        raise_rpc(ndr::RPC_S_INVALID_BOUND);
-        return buf;
-    }
-    uint64_t payload64 = (uint64_t)len * sizeof(WCHAR);
-    if (payload64 > (uint64_t)(~(size_t)0) - 8u) {
-        raise_rpc(ndr::RPC_S_INVALID_BOUND);
-        return buf;
-    }
-    size_t total = 8u + (size_t)payload64;
-    if (!w.check_write(total)) {
-        raise_rpc(w.err);
-        return buf;
-    }
-    DWORD tag = WDT_REMOTE_CALL_;
-    DWORD wlen = (DWORD)len;
-    memcpy(w.p + 0, &tag, 4);
-    memcpy(w.p + 4, &wlen, 4);
-    if (len && s) memcpy(w.p + 8, s, (size_t)payload64);
-    w.p += total;
-    return w.p;
+    return tt_hstring_user_marshal(flags, buf, ph, true);
 }
 
 static WINAPI unsigned char *tt_HSTRING_UserUnmarshal64(ULONG *flags, unsigned char *buf, HSTRING *ph)
@@ -658,101 +527,15 @@ static WINAPI unsigned char *tt_HSTRING_UserUnmarshal64(ULONG *flags, unsigned c
         raise_rpc(ndr::RPC_X_BAD_STUB_DATA);
         return nullptr;
     }
-    HSTRING old_h = nullptr;
     if (ph) {
         NTSTATUS st = 0;
         if (!tt_probe_write_range(ph, sizeof(HSTRING), &st)) {
             raise_rpc(ndr::RPC_X_NULL_REF_POINTER);
             return buf;
         }
-        memcpy(&old_h, ph, sizeof old_h);
     }
-
-    Wire64 w = { buf, buffer_end_of(flags, buf), 0 };
-    if (!w.align(7u)) {
-        raise_rpc(w.err);
-        return buf;
-    }
-    DWORD tag = 0;
-    if (!w.get(tag)) {
-        raise_rpc(w.err);
-        return buf;
-    }
-    if (tag == WDT_INPROC64_CALL_ || tag == WDT_INPROC_CALL_) {
-        if (ctx != MSHCTX_INPROC_) {
-            raise_rpc(ndr::RPC_S_INVALID_TAG);
-            return buf;
-        }
-        if (!w.align(7u)) {
-            raise_rpc(w.err);
-            return buf;
-        }
-        uint64_t raw = 0;
-        if (!w.get(raw)) {
-            raise_rpc(w.err);
-            return buf;
-        }
-#if !TT_64
-        if (raw >> 32) {
-            raise_rpc(ndr::RPC_X_BAD_STUB_DATA);
-            return buf;
-        }
-#endif
-        HSTRING dup = (HSTRING)(uintptr_t)raw;
-        if (!probe_hstring_valid(dup, true)) {
-            raise_rpc(ndr::RPC_X_BAD_STUB_DATA);
-            return buf;
-        }
-        if (ph) {
-            if (old_h && probe_hstring_valid(old_h, true))
-                api<HRESULT (WINAPI *)(HSTRING)>("combase", "WindowsDeleteString")(old_h);
-            *ph = dup;
-        } else if (dup) {
-            api<HRESULT (WINAPI *)(HSTRING)>("combase", "WindowsDeleteString")(dup);
-        }
-        return w.p;
-    }
-    if (tag != WDT_REMOTE_CALL_) {
-        raise_rpc(ndr::RPC_S_INVALID_TAG);
-        return buf;
-    }
-    DWORD len = 0;
-    if (!w.get(len)) {
-        raise_rpc(w.err);
-        return buf;
-    }
-    if (len > HSTRING_MAX_CHARS_) {
-        raise_rpc(ndr::RPC_X_BAD_STUB_DATA);
-        return buf;
-    }
-    uint64_t bytes64 = (uint64_t)len * sizeof(WCHAR);
-    if (bytes64 > (uint64_t)(~(size_t)0)) {
-        raise_rpc(ndr::RPC_X_BAD_STUB_DATA);
-        return buf;
-    }
-    size_t bytes = (size_t)bytes64;
-    if (!w.check_read(bytes)) {
-        raise_rpc(w.err);
-        return buf;
-    }
-    HSTRING out = nullptr;
-    if (len) {
-        HRESULT hr = api<HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING *)>("combase", "WindowsCreateString")(
-            (const WCHAR *)w.p, (uint32_t)len, &out);
-        if (hr < 0) {
-            raise_rpc(ndr::RPC_S_OUT_OF_MEMORY);
-            return buf;
-        }
-        w.p += bytes;
-    }
-    if (ph) {
-        if (old_h && probe_hstring_valid(old_h, true))
-            api<HRESULT (WINAPI *)(HSTRING)>("combase", "WindowsDeleteString")(old_h);
-        *ph = out;
-    } else if (out) {
-        api<HRESULT (WINAPI *)(HSTRING)>("combase", "WindowsDeleteString")(out);
-    }
-    return w.p;
+    (void)ctx;
+    return tt_hstring_user_unmarshal(flags, buf, ph, true);   /* by the context, the tag is not validated (as Windows) */
 }
 
 static WINAPI void tt_HSTRING_UserFree64(ULONG *flags, HSTRING *ph)
