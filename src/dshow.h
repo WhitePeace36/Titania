@@ -548,6 +548,7 @@ struct Win32 {
     HBRUSH (WINAPI *CreateSolidBrush)(DWORD);
     void *(WINAPI *SelectObject)(HDC, void *);
     BOOL (WINAPI *DeleteObject)(void *);
+    DWORD (WINAPI *timeGetTime)(void);
 };
 extern Win32 w32;
 void w32_load(void);
@@ -830,6 +831,7 @@ public:
     HRESULT get_type(int i, AM_MEDIA_TYPE *mt) override;
     HRESULT on_connect(IPin_ *peer) override;
     void on_disconnect() override;
+    HRESULT query_extra(const GUID &iid, void **out) override;
 };
 class MiscFlags final : public IAMFilterMiscFlags_ {
 public:
@@ -885,6 +887,11 @@ public:
     virtual void flushed() {}                                /* after a render in progress ended */
     virtual void abort_render() {}                           /* lock_ held: make a render in progress return soon */
     virtual bool drop_late() { return false; }               /* skip samples that are more than a frame late */
+    virtual HRESULT pin_query_extra(const GUID &iid, void **out) { (void)iid; *out = nullptr; return E_NOINTERFACE; }
+    virtual bool block_in_pause() const { return true; }
+    virtual bool decommit_on_stop() const { return true; }
+    virtual HRESULT stopped_receive_hr() const { return E_FAIL; }
+    virtual HRESULT flushing_receive_hr() const { return S_FALSE; }
     /* the clock time the stream time `t` is due (state running), or -1 */
     REFERENCE_TIME stream_now();
     void wait_render();

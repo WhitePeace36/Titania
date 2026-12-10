@@ -179,6 +179,20 @@ struct IDirectSoundBuffer_ : tt::IUnknown {
     virtual HRESULT WINAPI Unlock(void *p1, DWORD n1, void *p2, DWORD n2) = 0;
 };
 
+static const GUID IID_IOverlay_ = { 0x56a868a1, 0x0ad4, 0x11ce, { 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
+struct IOverlay_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetPalette(DWORD *pdwColors, void **ppPalette) = 0;
+    virtual HRESULT WINAPI SetPalette(DWORD dwColors, void *pPalette) = 0;
+    virtual HRESULT WINAPI GetDefaultColorKey(void *pColorKey) = 0;
+    virtual HRESULT WINAPI GetColorKey(void *pColorKey) = 0;
+    virtual HRESULT WINAPI SetColorKey(void *pColorKey) = 0;
+    virtual HRESULT WINAPI GetWindowHandle(HWND *pHwnd) = 0;
+    virtual HRESULT WINAPI GetClipList(RECT *pSourceRect, RECT *pDestinationRect, void **ppRgnData) = 0;
+    virtual HRESULT WINAPI GetVideoPosition(RECT *pSourceRect, RECT *pDestinationRect) = 0;
+    virtual HRESULT WINAPI Advise(tt::IUnknown *pOverlayNotify, DWORD dwInterests) = 0;
+    virtual HRESULT WINAPI Unadvise() = 0;
+};
+
 namespace ds {
 namespace {
 
@@ -400,6 +414,24 @@ public:
     ULONG WINAPI Release() override;
     HRESULT WINAPI Notify(LONG code, LONG_PTR p1, LONG_PTR p2) override;
 };
+class OverlayImpl final : public IOverlay_ {
+public:
+    VideoRenderer *r;
+    explicit OverlayImpl(VideoRenderer *v) : r(v) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetPalette(DWORD *, void **) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetPalette(DWORD, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetDefaultColorKey(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetColorKey(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetColorKey(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetWindowHandle(HWND *pHwnd) override;
+    HRESULT WINAPI GetClipList(RECT *, RECT *, void **) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetVideoPosition(RECT *, RECT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Advise(tt::IUnknown *, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI Unadvise() override { return E_NOTIMPL; }
+};
 
 class VideoRenderer final : public Renderer {
 public:
@@ -417,6 +449,7 @@ public:
     EvrConfig evc_{ this };
     EvrVideoRenderer evr_{ this };
     EvrEventSink eve_{ this };
+    OverlayImpl ov_{ this };
     pthread_mutex_t frame_lock_ = PTHREAD_MUTEX_INITIALIZER;   /* frame and geometry (not the filter lock: painting) */
     std::vector<uint8_t> frame_;  /* the frame shown, top-down 32 bpp */
     REFERENCE_TIME frame_start_ = 0, frame_end_ = 0;
@@ -495,6 +528,16 @@ public:
         AddRef();
         *out = p;
         return S_OK;
+    }
+    HRESULT pin_query_extra(const GUID &iid, void **out) override
+    {
+        if (iid == IID_IOverlay_ && (kind_ == KIND_VR || kind_ == KIND_VMR7)) {
+            AddRef();
+            *out = static_cast<IOverlay_ *>(&ov_);
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
     }
 
     /* ---- types ---- */
@@ -1560,6 +1603,16 @@ HRESULT EvrEventSink::QueryInterface(const GUID &iid, void **out) { return r->Qu
 ULONG EvrEventSink::AddRef() { return r->AddRef(); }
 ULONG EvrEventSink::Release() { return r->Release(); }
 HRESULT EvrEventSink::Notify(LONG code, LONG_PTR p1, LONG_PTR p2) { r->notify(code, p1, p2); return S_OK; }
+HRESULT OverlayImpl::QueryInterface(const GUID &iid, void **out) { return r->in_->QueryInterface(iid, out); }
+ULONG OverlayImpl::AddRef() { return r->AddRef(); }
+ULONG OverlayImpl::Release() { return r->Release(); }
+HRESULT OverlayImpl::GetWindowHandle(HWND *pHwnd)
+{
+    if (!pHwnd || !tt_mem_writable(pHwnd, sizeof(*pHwnd))) return E_POINTER;
+    if (!r->hwnd_ && r->windowed()) r->create_window();
+    *pHwnd = r->hwnd_;
+    return r->hwnd_ ? S_OK : E_FAIL;
+}
 
 /* ================================================================== audio renderers */
 
@@ -1622,12 +1675,16 @@ public:
         if (iid == IID_IAMFilterMiscFlags) { *out = nullptr; return E_NOINTERFACE; }
         return Renderer::query_extra(iid, out);
     }
+    bool block_in_pause() const override { return false; }
+    bool decommit_on_stop() const override { return false; }
+    HRESULT stopped_receive_hr() const override { return VFW_E_WRONG_STATE; }
     HRESULT accept(const AM_MEDIA_TYPE *mt) override
     {
         if (!(mt->majortype == MEDIATYPE_Audio) || !(mt->formattype == FORMAT_WaveFormatEx) || !mt->pbFormat || mt->cbFormat < 16) return S_FALSE;
         const WAVEFORMATEX_DS *wf = (const WAVEFORMATEX_DS *)mt->pbFormat;
-        bool pcm = mt->subtype == MEDIASUBTYPE_PCM && wf->wFormatTag == 1 && (wf->wBitsPerSample == 8 || wf->wBitsPerSample == 16);
-        bool fl = mt->subtype == MEDIASUBTYPE_IEEE_FLOAT && wf->wFormatTag == 3 && wf->wBitsPerSample == 32;
+        bool sub_ok = mt->subtype == MEDIASUBTYPE_PCM || mt->subtype == GUID_NULL_;
+        bool pcm = sub_ok && wf->wFormatTag == 1 && (wf->wBitsPerSample == 8 || wf->wBitsPerSample == 16 || wf->wBitsPerSample == 24 || wf->wBitsPerSample == 32);
+        bool fl = (mt->subtype == MEDIASUBTYPE_IEEE_FLOAT || sub_ok) && wf->wFormatTag == 3 && wf->wBitsPerSample == 32;
         if ((!pcm && !fl) || !wf->nChannels || wf->nChannels > 8 || !wf->nSamplesPerSec || !wf->nBlockAlign || wf->nBlockAlign != wf->nChannels * wf->wBitsPerSample / 8) return S_FALSE;
         if ((uint64_t)wf->nSamplesPerSec * wf->nBlockAlign > 0x0FFFFFFFull) return S_FALSE;
         return S_OK;
@@ -1838,6 +1895,12 @@ HRESULT BasicAudioImpl::get_Balance(LONG *v) { if (!v) return E_POINTER; *v = r-
 class NullRenderer final : public Renderer {
 public:
     NullRenderer() : Renderer(CLSID_NullRenderer) {}
+    HRESULT query_extra(const GUID &iid, void **out) override
+    {
+        if (iid == IID_IAMFilterMiscFlags || iid == IID_IQualityControl) { *out = nullptr; return E_NOINTERFACE; }
+        return Renderer::query_extra(iid, out);
+    }
+    HRESULT flushing_receive_hr() const override { return E_FAIL; }
     HRESULT accept(const AM_MEDIA_TYPE *) override { return S_OK; }
 };
 

@@ -30,6 +30,11 @@ namespace ds {
 TT_GUID(IID_IObjectWithSite_, 0xfc4801a3, 0x2ba9, 0x11cf, 0xa2, 0x29, 0x00, 0xaa, 0x00, 0x3d, 0x73, 0x52);
 TT_GUID(IID_IGraphVersion_,   0x56a868ab, 0x0ad4, 0x11ce, 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
 TT_GUID(IID_IVideoFrameStep_, 0xe46a9787, 0x2b71, 0x444d, 0xa4, 0xb5, 0x1f, 0xab, 0x7b, 0x70, 0x8d, 0x6a);
+TT_GUID(CLSID_FilterMapper2_, 0xcda42200, 0xbd88, 0x11d0, 0xbd, 0x4e, 0x00, 0xa0, 0xc9, 0x11, 0xce, 0x86);
+TT_GUID(IID_IFilterMapper_,   0x56a868a3, 0x0ad4, 0x11ce, 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
+TT_GUID(IID_IFilterMapper2_,  0xb79bb0b0, 0x33c1, 0x11d1, 0xab, 0xe1, 0x00, 0xa0, 0xc9, 0x05, 0xf3, 0x75);
+TT_GUID(IID_IFilterMapper3_,  0xb79bb0b1, 0x33c1, 0x11d1, 0xab, 0xe1, 0x00, 0xa0, 0xc9, 0x05, 0xf3, 0x75);
+TT_GUID(IID_IAMFilterData_,   0x97f7c4d4, 0x547b, 0x4a5f, 0x83, 0x32, 0x53, 0x64, 0x30, 0xad, 0x2e, 0x4d);
 
 struct IObjectWithSite_ : tt::IUnknown {
     virtual HRESULT WINAPI SetSite(tt::IUnknown *pUnkSite) = 0;
@@ -328,6 +333,7 @@ public:
     GraphVersionImpl gv_{ this, this };
     GraphVideoFrameStep vfs_{ this, this };
     ComBoxQ *site_ = nullptr;
+    tt::IUnknown *mapper_unk_ = nullptr;
     LONG version_ = 0;
     std::optional<tt_com_mta_hold> mta_;   /* CLSID_FilterGraph's worker thread keeps the MTA: filters make objects on their streaming threads */
     std::vector<Entry> filters_;     /* in order of addition */
@@ -361,7 +367,7 @@ public:
     }
     ~Graph()
     {
-        stop_filters();
+        if (state_ != State_Stopped) stop_filters();
         /* break connections first: filters may hold pins of each other */
         for (auto &e : filters_) {
             std::vector<IPin_ *> pins = filter_pins(e.f, -1);
@@ -369,13 +375,37 @@ public:
             release_all(pins);
         }
         for (auto &e : filters_) { e.f->JoinFilterGraph(nullptr, nullptr); if (e.box) e.box->unpin(); }
+        if (mapper_unk_) mapper_unk_->Release();
         if (site_) site_->unpin();
         if (clock_) clock_->unpin();
         if (ev_handle_) w32.CloseHandle(ev_handle_);
     }
+    tt::IUnknown *ensure_mapper()
+    {
+        tt::IUnknown *m = __atomic_load_n(&mapper_unk_, __ATOMIC_ACQUIRE);
+        if (m) return m;
+        typedef HRESULT (WINAPI *cci_t)(const GUID &, tt::IUnknown *, DWORD, const GUID &, void **);
+        cci_t cci = (cci_t)tt_builtin_lookup("ole32", "CoCreateInstance");
+        if (!cci) return nullptr;
+        tt::IUnknown *ctrl = outer() ? outer() : static_cast<IFilterGraph2_ *>(this);
+        tt::IUnknown *created = nullptr;
+        if (cci(CLSID_FilterMapper2_, ctrl, 1 /* CLSCTX_INPROC_SERVER */, IID_IUnknown, (void **)&created) < 0 || !created)
+            return nullptr;
+        tt::IUnknown *expected = nullptr;
+        if (!__atomic_compare_exchange_n(&mapper_unk_, &expected, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            created->Release();
+            return expected;
+        }
+        return created;
+    }
     HRESULT inner_qi(const GUID &iid, void **out)
     {
         if (!out) return E_POINTER;
+        *out = nullptr;
+        if (iid == IID_IFilterMapper_ || iid == IID_IFilterMapper2_ || iid == IID_IFilterMapper3_ || iid == IID_IAMFilterData_) {
+            tt::IUnknown *m = ensure_mapper();
+            return m ? m->QueryInterface(iid, out) : E_NOINTERFACE;
+        }
         void *p = nullptr;
         if ((!outer() && iid == IID_IUnknown) || iid == IID_IFilterGraph || iid == IID_IGraphBuilder || iid == IID_IFilterGraph2) p = static_cast<IFilterGraph2_ *>(this);
         else if (iid == IID_IMediaControl) p = static_cast<IMediaControl_ *>(&mc_);
@@ -901,7 +931,10 @@ public:
             if (resume_pos_ >= 0) { seek_all(resume_pos_); seg_start_ = resume_pos_; resume_pos_ = -1; }
             pause_stream_ = 0;
             reset_completion();
-        } else pause_stream_ = stream_time();
+        } else {
+            pause_stream_ = stream_time();
+            reset_completion();
+        }
         HRESULT ret = S_OK;
         for (auto *f : ordered()) {
             HRESULT hr = f->Pause();

@@ -146,6 +146,7 @@ static void w32_init()
     U(SetWindowTextW); U(GetWindowTextW); U(InvalidateRect); U(BeginPaint); U(EndPaint); U(GetDC); U(ReleaseDC); U(GetSystemMetrics);
     U(SetForegroundWindow); U(SetFocus); U(ShowCursor);
     G(StretchDIBits); G(PatBlt); G(CreateSolidBrush); G(SelectObject); G(DeleteObject);
+    w32.timeGetTime = (decltype(w32.timeGetTime))tt_builtin_lookup("winmm", "timeGetTime");
 #ifndef __x86_64__
     /* 32-bit user32 exports SetWindowLongW/GetWindowLongW only */
     if (!w32.SetWindowLongPtrW) w32.SetWindowLongPtrW = (decltype(w32.SetWindowLongPtrW))tt_builtin_lookup("user32", "SetWindowLongW");
@@ -564,11 +565,12 @@ static HRESULT create_allocator_com(tt::IUnknown *outer, const GUID &iid, void *
 
 namespace {
 class EnumPins final : public tt::Com<EnumPins, IEnumPins_> {
+    BaseFilter *owner_;
     std::vector<IPin_ *> pins_;
     size_t pos_ = 0;
 public:
-    EnumPins(const std::vector<IPin_ *> &p, size_t pos) : pins_(p), pos_(pos) { for (auto *x : pins_) x->AddRef(); }
-    ~EnumPins() { for (auto *x : pins_) x->Release(); }
+    EnumPins(BaseFilter *owner, const std::vector<IPin_ *> &p, size_t pos) : owner_(owner), pins_(p), pos_(pos) { if (owner_) owner_->AddRef(); }
+    ~EnumPins() { if (owner_) owner_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumPins }); }
     HRESULT WINAPI Next(ULONG n, IPin_ **out, ULONG *got) override
     {
@@ -586,7 +588,7 @@ public:
         return S_OK;
     }
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
-    HRESULT WINAPI Clone(IEnumPins_ **out) override { if (!out) return E_POINTER; *out = new (std::nothrow) EnumPins(pins_, pos_); return *out ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI Clone(IEnumPins_ **out) override { if (!out) return E_POINTER; *out = new (std::nothrow) EnumPins(owner_, pins_, pos_); return *out ? S_OK : E_OUTOFMEMORY; }
 };
 class EnumTypes final : public tt::Com<EnumTypes, IEnumMediaTypes_> {
     std::vector<AM_MEDIA_TYPE> types_;
@@ -752,9 +754,10 @@ HRESULT BasePin::QueryAccept(const AM_MEDIA_TYPE *mt) { if (!mt) return E_POINTE
 HRESULT BasePin::EnumMediaTypes(IEnumMediaTypes_ **out)
 {
     if (!out) return E_POINTER;
+    *out = nullptr;
     tt::ScopedLock l(filter_->lock_);
-    *out = new EnumTypes(this);
-    return S_OK;
+    *out = new (std::nothrow) EnumTypes(this);
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 HRESULT BasePin::QueryInternalConnections(IPin_ **, ULONG *n) { if (n) *n = 0; return E_NOTIMPL; }
 
@@ -1046,7 +1049,6 @@ HRESULT BaseFilter::Stop()
     /* inactive pins: blocked GetBuffer calls fail, streaming threads end */
     for (BasePin *p : pins_) {
         if (p->dir_ == PINDIR_OUTPUT && ((OutputPin *)p)->alloc_) ((OutputPin *)p)->alloc_->Decommit();
-        if (p->dir_ == PINDIR_INPUT && ((InputPin *)p)->alloc_) ((InputPin *)p)->alloc_->Decommit();
     }
     HRESULT hr = on_stop();
     state_ = State_Stopped;
@@ -1061,14 +1063,12 @@ HRESULT BaseFilter::Pause()
     if (from_stop)
         for (BasePin *p : pins_) {
             if (p->dir_ == PINDIR_OUTPUT && ((OutputPin *)p)->alloc_) ((OutputPin *)p)->alloc_->Commit();
-            if (p->dir_ == PINDIR_INPUT && ((InputPin *)p)->alloc_ && p->peer_) ((InputPin *)p)->alloc_->Commit();
         }
     HRESULT hr = on_pause();
     if (hr < 0) {   /* the state stays as it was (strmbase: only a successful transition changes it) */
         if (from_stop)
             for (BasePin *p : pins_) {
                 if (p->dir_ == PINDIR_OUTPUT && ((OutputPin *)p)->alloc_) ((OutputPin *)p)->alloc_->Decommit();
-                if (p->dir_ == PINDIR_INPUT && ((InputPin *)p)->alloc_ && p->peer_) ((InputPin *)p)->alloc_->Decommit();
             }
         return hr;
     }
@@ -1095,14 +1095,14 @@ HRESULT BaseFilter::GetState(DWORD ms, FILTER_STATE *state)
     pthread_mutex_lock(&lock_);
     REFERENCE_TIME deadline = now_100ns() + (REFERENCE_TIME)ms * 10000;
     HRESULT hr;
-    while ((hr = intermediate()) != S_OK && state_ == State_Paused) {
+    while ((hr = intermediate()) != S_OK && state_ != State_Stopped) {
         REFERENCE_TIME n = now_100ns();
         if (ms != 0xFFFFFFFF && n >= deadline) break;
         cond_wait_ms(&cond_, &lock_, ms == 0xFFFFFFFF ? 50 : (DWORD)((deadline - n) / 10000 + 1));
     }
     *state = state_;
     pthread_mutex_unlock(&lock_);
-    return state_ == State_Paused ? hr : S_OK;
+    return state_ != State_Stopped ? hr : S_OK;
 }
 HRESULT BaseFilter::SetSyncSource(IReferenceClock_ *clock)
 {
@@ -1131,10 +1131,14 @@ HRESULT BaseFilter::GetSyncSource(IReferenceClock_ **clock)
 HRESULT BaseFilter::EnumPins(IEnumPins_ **out)
 {
     if (!out) return E_POINTER;
-    tt::ScopedLock l(lock_);
-    std::vector<IPin_ *> v(pins_.begin(), pins_.end());
-    *out = new class EnumPins(v, 0);
-    return S_OK;
+    *out = nullptr;
+    std::vector<IPin_ *> v;
+    {
+        tt::ScopedLock l(lock_);
+        v.assign(pins_.begin(), pins_.end());
+    }
+    *out = new (std::nothrow) class EnumPins(this, v, 0);
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 HRESULT BaseFilter::FindPin(const WCHAR *id, IPin_ **pin)
 {
@@ -1279,6 +1283,11 @@ HRESULT RendererPin::check_type(const AM_MEDIA_TYPE *mt) { return r_->accept(mt)
 HRESULT RendererPin::get_type(int i, AM_MEDIA_TYPE *mt) { return r_->type_at(i, mt); }
 HRESULT RendererPin::on_connect(IPin_ *) { return r_->connected(&mt_); }
 void RendererPin::on_disconnect() { r_->disconnected(); }
+HRESULT RendererPin::query_extra(const GUID &iid, void **out)
+{
+    if (r_->pin_query_extra(iid, out) == S_OK) return S_OK;
+    return InputPin::query_extra(iid, out);
+}
 
 Renderer::Renderer(const GUID &clsid, const WCHAR *pin_name, const WCHAR *pin_id)
     : BaseFilter(clsid), in_(new RendererPin(this, pin_name, pin_id)), seeking_(this, in_), position_(this, &seeking_)
@@ -1305,6 +1314,7 @@ void Renderer::wait_render()
 }
 HRESULT Renderer::on_stop()
 {
+    if (decommit_on_stop() && in_->alloc_) in_->alloc_->Decommit();
     ready_ = false; eos_ = false; complete_sent_ = false;
     pthread_cond_broadcast(&cond_);
     wait_render();
@@ -1315,7 +1325,11 @@ HRESULT Renderer::on_pause()
 {
     if (state_ == State_Stopped) {
         ready_ = !in_->connected(); eos_ = false; complete_sent_ = false; flushing_ = false; last_end_ = 0;
-    } else paused();
+    } else {
+        ready_ = !in_->connected();
+        if (!in_->connected()) complete_sent_ = false;
+        paused();
+    }
     pthread_cond_broadcast(&cond_);
     return ready_ || eos_ ? S_OK : S_FALSE;
 }
@@ -1323,11 +1337,17 @@ HRESULT Renderer::on_run()
 {
     started();
     pthread_cond_broadcast(&cond_);
-    return S_OK;
+    if ((!in_->connected() || eos_) && !complete_sent_) {
+        complete_sent_ = true;
+        pthread_mutex_unlock(&lock_);
+        notify(EC_COMPLETE, S_OK, (LONG_PTR)static_cast<IBaseFilter_ *>(this));
+        pthread_mutex_lock(&lock_);
+    }
+    return ready_ || eos_ || !in_->connected() ? S_OK : S_FALSE;
 }
 HRESULT Renderer::intermediate()
 {
-    return state_ == State_Paused && in_->connected() && !ready_ && !eos_ && !flushing_ ? VFW_S_STATE_INTERMEDIATE : S_OK;
+    return (state_ == State_Paused || state_ == State_Running) && in_->connected() && !ready_ && !eos_ && !flushing_ ? VFW_S_STATE_INTERMEDIATE : S_OK;
 }
 REFERENCE_TIME Renderer::stream_now()
 {
@@ -1354,24 +1374,27 @@ HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
     REFERENCE_TIME st = 0, en = 0;
     bool timed = s->GetTime(&st, &en) >= 0;
     if (!timed) st = en = last_end_;
-    if (state_ == State_Stopped) { hr = VFW_E_WRONG_STATE; goto out; }
-    if (flushing_) { hr = S_FALSE; goto out; }
+    if (state_ == State_Stopped) { hr = stopped_receive_hr(); goto out; }
+    if (flushing_) { hr = flushing_receive_hr(); goto out; }
     if (eos_) { hr = VFW_E_SAMPLE_REJECTED_EOS; goto out; }
     prepare(s);
-    if (state_ == State_Paused && !ready_) {
-        /* shown without the filter lock: an allocator-presenter takes its own locks (bug: a lock-order
-         * deadlock with a game thread that holds its lock and calls Stop/GetState) */
+    if (!ready_) {
         ready_ = true;
-        rendering_ = true;
-        pthread_mutex_unlock(&lock_);
-        show_preroll(s);
-        pthread_mutex_lock(&lock_);
-        rendering_ = false;
+        if (state_ == State_Paused) {
+            /* shown without the filter lock: an allocator-presenter takes its own locks (bug: a lock-order
+             * deadlock with a game thread that holds its lock and calls Stop/GetState) */
+            rendering_ = true;
+            pthread_mutex_unlock(&lock_);
+            show_preroll(s);
+            pthread_mutex_lock(&lock_);
+            rendering_ = false;
+        }
         pthread_cond_broadcast(&cond_);
     }
+    if (state_ == State_Paused && !block_in_pause()) { hr = S_OK; goto out; }
     for (;;) {
         while (state_ == State_Paused && !flushing_) pthread_cond_wait(&cond_, &lock_);
-        if (state_ == State_Stopped || flushing_) { hr = S_FALSE; goto out; }
+        if (state_ == State_Stopped || flushing_) { hr = S_OK; goto out; }
         if (wait_until(st - lead())) break;
     }
     if (drop_late() && clock_ && en > st && stream_now() > en + 500000) { last_end_ = en; goto out; }   /* 50 ms past its end */
@@ -1393,10 +1416,12 @@ HRESULT Renderer::end_of_stream(InputPin *)
     eos_ = true;
     ready_ = true;
     pthread_cond_broadcast(&cond_);
-    for (;;) {
-        while (state_ == State_Paused && eos_ && !flushing_) pthread_cond_wait(&cond_, &lock_);
-        if (state_ != State_Running || !eos_ || flushing_) break;
-        if (!wait_until(last_end_)) continue;
+    if (state_ == State_Paused) {
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    while (state_ == State_Running && eos_ && !flushing_) {
+        if (!wait_until(last_end_)) break;
         if (!complete_sent_) {
             complete_sent_ = true;
             pthread_mutex_unlock(&lock_);
@@ -1440,14 +1465,28 @@ class SystemClock final : public tt::AggCom<SystemClock, IReferenceClock_> {
     std::vector<Advise> advises_;
     DWORD_PTR next_id_ = 1;
     REFERENCE_TIME last_ = 0;
+    DWORD last_tgt_ = 0;
+    uint64_t tgt_high_ = 0;
+    bool tgt_init_ = false;
     HANDLE thread_ = nullptr;
     bool quit_ = false;
+    REFERENCE_TIME clock_now_locked()
+    {
+        if (w32.timeGetTime) {
+            DWORD cur = w32.timeGetTime();
+            if (tgt_init_ && cur < last_tgt_) tgt_high_ += (1ULL << 32);
+            last_tgt_ = cur;
+            tgt_init_ = true;
+            return (REFERENCE_TIME)(tgt_high_ + cur) * 10000;
+        }
+        return (now_100ns() / 10000) * 10000;
+    }
     static void timer(void *p)
     {
         SystemClock *c = (SystemClock *)p;
         pthread_mutex_lock(&c->lock_);
         while (!c->quit_) {
-            REFERENCE_TIME now = now_100ns(), next = now + 10000000;
+            REFERENCE_TIME now = c->clock_now_locked(), next = now + 10000000;
             for (size_t i = 0; i < c->advises_.size();) {
                 Advise &a = c->advises_[i];
                 if (a.due <= now) {
@@ -1486,7 +1525,7 @@ public:
     {
         if (!t) return E_POINTER;
         tt::ScopedLock l(lock_);
-        REFERENCE_TIME n = now_100ns();
+        REFERENCE_TIME n = clock_now_locked();
         HRESULT hr = n > last_ ? S_OK : S_FALSE;
         if (n < last_) n = last_;
         last_ = n;

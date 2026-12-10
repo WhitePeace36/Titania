@@ -48,6 +48,7 @@ public:
     explicit GrabIn(BaseFilter *f) : InputPin(f, DSW("Input"), DSW("In")) {}
     HRESULT check_type(const AM_MEDIA_TYPE *mt) override;
     HRESULT on_connect(IPin_ *peer) override;
+    HRESULT WINAPI EnumMediaTypes(IEnumMediaTypes_ **out) override;
 };
 class GrabOut final : public OutputPin {
 public:
@@ -57,6 +58,8 @@ public:
     HRESULT check_type(const AM_MEDIA_TYPE *mt) override;
     HRESULT get_type(int i, AM_MEDIA_TYPE *mt) override;
     void buffer_props(ALLOCATOR_PROPERTIES *p) override;
+    HRESULT WINAPI Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt) override;
+    HRESULT WINAPI EnumMediaTypes(IEnumMediaTypes_ **out) override;
     HRESULT query_extra(const GUID &iid, void **out) override
     {
         if (iid == IID_IMediaSeeking) { AddRef(); *out = &seeking_; return S_OK; }
@@ -91,10 +94,10 @@ public:
     std::vector<BYTE> buf_;
     pthread_mutex_t cb_lock_ = PTHREAD_MUTEX_INITIALIZER;
     GrabCbBox *cb_ = nullptr;
-    Grabber() : BaseFilter(CLSID_SampleGrabber), in_(new GrabIn(this)), out_(new GrabOut(this, in_))
+    Grabber() : BaseFilter(CLSID_SampleGrabber), in_(new (std::nothrow) GrabIn(this)), out_(in_ ? new (std::nothrow) GrabOut(this, in_) : nullptr)
     {
-        pins_.push_back(in_);
-        pins_.push_back(out_);
+        if (in_) pins_.push_back(in_);
+        if (out_) pins_.push_back(out_);
     }
     ~Grabber()
     {
@@ -197,14 +200,66 @@ HRESULT GrabIn::check_type(const AM_MEDIA_TYPE *mt)
     return S_OK;
 }
 HRESULT GrabIn::on_connect(IPin_ *) { return S_OK; }
+HRESULT WINAPI GrabIn::EnumMediaTypes(IEnumMediaTypes_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    Grabber *g = (Grabber *)filter_;
+    IPin_ *out_peer = nullptr;
+    if (g->out_->ConnectedTo(&out_peer) < 0 || !out_peer) return VFW_E_NOT_CONNECTED;
+    HRESULT hr = out_peer->EnumMediaTypes(out);
+    out_peer->Release();
+    return hr;
+}
 HRESULT GrabOut::check_type(const AM_MEDIA_TYPE *mt)
 {
     Grabber *g = (Grabber *)filter_;
-    if (g->in_->connected()) {
-        const AM_MEDIA_TYPE &in = g->in_->mt_;
-        return mt->majortype == in.majortype && mt->subtype == in.subtype && mt->formattype == in.formattype ? S_OK : S_FALSE;
+    if (!mt_match(&g->want_, mt)) return S_FALSE;
+    if (g->in_->peer_) {
+        if (g->in_->peer_->QueryAccept(mt) != S_OK) return S_FALSE;
+        return S_OK;
     }
-    return mt_match(&g->want_, mt) ? S_OK : S_FALSE;
+    return S_OK;
+}
+HRESULT WINAPI GrabOut::EnumMediaTypes(IEnumMediaTypes_ **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    Grabber *g = (Grabber *)filter_;
+    IPin_ *in_peer = nullptr;
+    if (g->in_->ConnectedTo(&in_peer) < 0 || !in_peer) return VFW_E_NOT_CONNECTED;
+    HRESULT hr = in_peer->EnumMediaTypes(out);
+    in_peer->Release();
+    return hr;
+}
+HRESULT WINAPI GrabOut::Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
+{
+    HRESULT hr = OutputPin::Connect(receiver, mt);
+    if (hr < 0) return hr;
+    Grabber *g = (Grabber *)filter_;
+    IPin_ *in_peer = nullptr;
+    if (g->in_->ConnectedTo(&in_peer) >= 0 && in_peer) {
+        AM_MEDIA_TYPE out_mt = {}, in_mt = {};
+        if (ConnectionMediaType(&out_mt) >= 0 && g->in_->ConnectionMediaType(&in_mt) >= 0) {
+            bool same = (out_mt.majortype == in_mt.majortype && out_mt.subtype == in_mt.subtype &&
+                         out_mt.formattype == in_mt.formattype && out_mt.cbFormat == in_mt.cbFormat &&
+                         out_mt.bFixedSizeSamples == in_mt.bFixedSizeSamples &&
+                         out_mt.bTemporalCompression == in_mt.bTemporalCompression &&
+                         out_mt.lSampleSize == in_mt.lSampleSize &&
+                         (!out_mt.cbFormat || (out_mt.pbFormat && in_mt.pbFormat &&
+                          memcmp(out_mt.pbFormat, in_mt.pbFormat, out_mt.cbFormat) == 0)));
+            if (!same) {
+                in_peer->Disconnect();
+                g->in_->Disconnect();
+                if (in_peer->Connect(g->in_, &out_mt) < 0)
+                    in_peer->Connect(g->in_, &in_mt);
+            }
+        }
+        mt_free(&out_mt);
+        mt_free(&in_mt);
+        in_peer->Release();
+    }
+    return hr;
 }
 HRESULT GrabOut::get_type(int i, AM_MEDIA_TYPE *mt)
 {
