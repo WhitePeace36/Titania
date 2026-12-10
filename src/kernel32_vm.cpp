@@ -1386,27 +1386,32 @@ static bool region_overlaps_locked(uintptr_t lo, uintptr_t hi)
     return cand && (uintptr_t)cand->r.base + cand->r.size > lo;
 }
 /* Release a page-aligned subrange [a, a+sz) already erased from the region tree.
- * Only returns a 64 KiB pool unit to vm_give once zero regions remain in that unit,
- * so freeing one split placeholder never clobbers its neighbor in the same 64 KiB block. */
+ * Processes each 64 KiB unit individually so straddling a pool boundary never munmaps inside a pool,
+ * and only returns a 64 KiB pool unit to vm_give once zero regions remain in that unit.
+ * If clearing a pool slice fails, inserts a PROT_NONE tombstone (flags=16) so the poisoned unit is never recycled. */
 static void vm_release_subrange_locked(uint8_t *a, size_t sz, bool anon)
 {
     uintptr_t lo = (uintptr_t)a, hi = lo + sz;
     uintptr_t u_lo = lo & ~(uintptr_t)0xFFFFu, u_hi = up64k(hi);
-    if (vm_npool && vm_pool_of(u_lo, u_hi) >= 0) {
-        bool remapped = !__builtin_expect(vm_test_remap_fail, 0) &&
-                        mmap(a, sz, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
-        if (!remapped) {
-            bool ok = anon && madvise(a, sz, MADV_DONTNEED) == 0 && mprotect(a, sz, PROT_NONE) == 0;
-            if (!ok) {
-                mprotect(a, sz, PROT_NONE);
-                return;
+    for (uintptr_t u = u_lo; u < u_hi; u += 0x10000) {
+        uintptr_t s_lo = lo > u ? lo : u;
+        uintptr_t s_hi = hi < u + 0x10000 ? hi : u + 0x10000;
+        size_t s_len = (size_t)(s_hi - s_lo);
+        if (vm_npool && vm_pool_of(u, u + 0x10000) >= 0) {
+            bool remapped = !__builtin_expect(vm_test_remap_fail, 0) &&
+                            mmap((void *)s_lo, s_len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
+            if (!remapped) {
+                bool ok = anon && madvise((void *)s_lo, s_len, MADV_DONTNEED) == 0 && mprotect((void *)s_lo, s_len, PROT_NONE) == 0;
+                if (!ok) {
+                    mprotect((void *)s_lo, s_len, PROT_NONE);
+                    region_insert((region){ (uint8_t *)s_lo, (uint8_t *)s_lo, s_len, 0, MEM_PRIVATE, 1, MEM_RESERVE, 16 });
+                    continue;
+                }
             }
-        }
-        for (uintptr_t u = u_lo; u < u_hi; u += 0x10000) {
             if (!region_overlaps_locked(u, u + 0x10000)) vm_give(u, u + 0x10000);
+        } else {
+            munmap((void *)s_lo, s_len);
         }
-    } else {
-        munmap(a, sz);
     }
 }
 static void vm_unmap_locked(void *addr, size_t size, bool anon = false)
@@ -1688,6 +1693,7 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
         n->r.alloc_prot = prot;
         n->r.state = (type & MEM_COMMIT) ? MEM_COMMIT : MEM_RESERVE;
         n->r.prot = (type & MEM_COMMIT) ? prot : 0;
+        if (type & MEM_COMMIT) region_ensure_slack_locked();   /* refill guard-fault node slack */
         mem_lock_leave();
         return a;
     }
@@ -1697,8 +1703,8 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
         region_node *n = region_find(a);
         size = (((uintptr_t)addr + bytes + 0xFFF) & ~0xFFFul) - (uintptr_t)a;   /* the pages the range touches (bug: an address inside a page lost the last one) */
         if (!n || !range_in_allocation(n, a, size, false)) { mem_lock_leave(); *err = (487 /* ERROR_INVALID_ADDRESS */); return NULL; }
-        /* Placeholders cannot be committed directly without MEM_REPLACE_PLACEHOLDER (STATUS_CONFLICTING_ADDRESSES) */
-        if (n->r.flags & 4) { mem_lock_leave(); *err = 487 /* ERROR_INVALID_ADDRESS */; return NULL; }
+        /* Placeholders and poisoned remapfail tombstones cannot be committed directly */
+        if (n->r.flags & (4 | 16)) { mem_lock_leave(); *err = 487 /* ERROR_INVALID_ADDRESS */; return NULL; }
         /* AWE MEM_PHYSICAL reservations cannot be committed with VirtualAlloc (use MapUserPhysicalPages) */
         if (n->r.flags & 2) { mem_lock_leave(); *err = ERROR_INVALID_PARAMETER; return NULL; }
         /* SEC_NO_CHANGE (flags & 1): block protection changes via VirtualAlloc(MEM_COMMIT) on both
@@ -1841,7 +1847,7 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
     mem_lock_enter();
     uint8_t *a_pg = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
     region_node *n = region_find(a_pg);
-    if (!n) { mem_lock_leave(); return (NTSTATUS)0xC00000A0; }                               /* STATUS_MEMORY_NOT_ALLOCATED */
+    if (!n || (n->r.flags & 16)) { mem_lock_leave(); return (NTSTATUS)0xC00000A0; }          /* STATUS_MEMORY_NOT_ALLOCATED */
     if (n->r.type == 0x1000000 /* MEM_IMAGE */ || n->r.type == 0x40000 /* MEM_MAPPED */) { mem_lock_leave(); return (NTSTATUS)0xC000000D; }
     void *awe_released_base = nullptr;
     size_t awe_released_size = 0;
@@ -1889,8 +1895,10 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
         SIZE_T sz = (((uintptr_t)addr + size + 0xFFFul) & ~0xFFFul) - (uintptr_t)a_pg;
         uint8_t *cur = a_pg, *end = a_pg + sz;
         size_t cnt = 0;
+        int pool0 = vm_npool ? vm_pool_of((uintptr_t)a_pg & ~(uintptr_t)0xFFFFu, up64k((uintptr_t)a_pg + 0x1000u)) : -1;
         for (region_node *k = n; k && cur < end; k = region_next(k)) {
             if (k->r.base != cur || k->r.type != MEM_PRIVATE || !(k->r.flags & 4) || k->r.base + k->r.size > end) break;
+            if (vm_npool && vm_pool_of((uintptr_t)k->r.base & ~(uintptr_t)0xFFFFu, up64k((uintptr_t)k->r.base + k->r.size)) != pool0) break;
             cur += k->r.size;
             cnt++;
         }
@@ -1926,7 +1934,8 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
                 vm_release_subrange_locked(ab, total, true);
                 wb_base = ab; wb_size = total;
             } else {
-                /* Partial MEM_RELEASE within an allocation (e.g. NtFreeVirtualMemory on a placeholder) */
+                /* Partial MEM_RELEASE is only valid on placeholders; ordinary allocations return STATUS_UNABLE_TO_FREE_VM */
+                if (!(n->r.flags & 4)) { mem_lock_leave(); return (NTSTATUS)0xC000001A; }
                 uint8_t *end = a_pg + sz;
                 for (region_node *k = first; k && k->r.alloc_base == ab; ) {
                     region_node *nxt = region_next(k);
@@ -1934,8 +1943,8 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
                     if (ke <= a_pg || kb >= end) { k = nxt; continue; }
                     region r = k->r;
                     region_erase(k);
-                    if (kb < a_pg) region_insert((region){ kb, (r.flags & 4) ? kb : r.alloc_base, (size_t)(a_pg - kb), r.prot, r.type, r.alloc_prot, r.state, r.flags });
-                    if (ke > end) region_insert((region){ end, (r.flags & 4) ? end : r.alloc_base, (size_t)(ke - end), r.prot, r.type, r.alloc_prot, r.state, r.flags });
+                    if (kb < a_pg) region_insert((region){ kb, kb, (size_t)(a_pg - kb), r.prot, r.type, r.alloc_prot, r.state, r.flags });
+                    if (ke > end) region_insert((region){ end, end, (size_t)(ke - end), r.prot, r.type, r.alloc_prot, r.state, r.flags });
                     k = nxt;
                 }
                 vm_release_subrange_locked(a_pg, sz, true);
@@ -1944,6 +1953,7 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
         }
     } else {
         if (n->r.flags & 2) { mem_lock_leave(); return (NTSTATUS)0xC000000D; }
+        if (n->r.flags & 4) { mem_lock_leave(); return (NTSTATUS)0xC0000018; }   /* STATUS_CONFLICTING_ADDRESSES: cannot decommit a placeholder */
         SIZE_T req_size = size;
         uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
         if (!size) {   /* size 0: the whole allocation, and only from its base (Windows; bug: to the end of one region) */

@@ -1214,12 +1214,12 @@ static NTSTATUS nt_allocate_virtual_memory_ex_impl(HANDLE process, void **base, 
     ADDR_REQ req;
     if (NTSTATUS st = ext_params(params, count, &req)) return st;
     if (type & (0x40000 /* MEM_RESERVE_PLACEHOLDER */ | 0x4000 /* MEM_REPLACE_PLACEHOLDER */)) {
-        /* Placeholders: reserved with MEM_RESERVE | MEM_RESERVE_PLACEHOLDER and PAGE_NOACCESS, replaced at their
-         * address with MEM_RESERVE [| MEM_COMMIT] [| MEM_WRITE_WATCH] | MEM_REPLACE_PLACEHOLDER. */
+        /* Placeholders: reserved with MEM_RESERVE | MEM_RESERVE_PLACEHOLDER [| MEM_TOP_DOWN] and PAGE_NOACCESS,
+         * replaced at their address with MEM_RESERVE [| MEM_COMMIT] [| MEM_WRITE_WATCH] [| MEM_LARGE_PAGES] | MEM_REPLACE_PLACEHOLDER. */
         bool reserve = type & 0x40000, replace = type & 0x4000;
         if (reserve == replace || !(type & MEM_RESERVE_)) return ST_INVALID_PARAMETER;
-        if (reserve && ((type & MEM_COMMIT_) || prot != 1 /* PAGE_NOACCESS */)) return ST_INVALID_PARAMETER;
-        if (replace && !local_base) return ST_INVALID_PARAMETER;
+        if (reserve && ((type & ~(MEM_RESERVE_ | 0x40000u | 0x100000u)) || prot != 1 /* PAGE_NOACCESS */)) return ST_INVALID_PARAMETER;
+        if (replace && ((type & ~(MEM_RESERVE_ | MEM_COMMIT_ | 0x4000u | 0x200000u | 0x20000000u)) || !local_base)) return ST_INVALID_PARAMETER;
         if (pid) return ST_NOT_SUPPORTED;
     }
     if (pid) {   /* another process: an upper limit can be placed there; a lower one or an alignment not (yet) */
