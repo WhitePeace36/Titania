@@ -2064,7 +2064,7 @@ HRESULT WINAPI StdDispInner::QueryInterface(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
     if (iid == IID_IUnknown) { AddRef(); *out = this; return S_OK; }
-    if (iid == IID_IDispatch_) { AddRef(); *out = static_cast<IDispatch *>(o); return S_OK; }
+    if (iid == IID_IDispatch_) { o->AddRef(); *out = static_cast<IDispatch *>(o); return S_OK; }
     *out = nullptr;
     return E_NOINTERFACE;
 }

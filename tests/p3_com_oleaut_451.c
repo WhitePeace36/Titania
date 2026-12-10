@@ -1333,6 +1333,75 @@ static void test_round2_regressions(void)
     }
 }
 
+typedef struct AggOuter451 {
+    const IUnknownVtbl *lpVtbl;
+    LONG refs;
+    IUnknown *inner;
+} AggOuter451;
+
+static HRESULT WINAPI agg_outer_qi(IUnknown *iface, REFIID riid, void **ppv)
+{
+    AggOuter451 *o = (AggOuter451 *)iface;
+    if (IsEqualIID(riid, &IID_IUnknown)) {
+        o->refs++;
+        *ppv = o;
+        return S_OK;
+    }
+    if (IsEqualIID(riid, &IID_IDispatch) && o->inner)
+        return IUnknown_QueryInterface(o->inner, riid, ppv);
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI agg_outer_addref(IUnknown *iface) { return (ULONG)++((AggOuter451 *)iface)->refs; }
+static ULONG WINAPI agg_outer_release(IUnknown *iface) { return (ULONG)--((AggOuter451 *)iface)->refs; }
+static const IUnknownVtbl g_agg_outer_vtbl = { agg_outer_qi, agg_outer_addref, agg_outer_release };
+
+static void test_stddispatch_agg(void)
+{
+    INTERFACEDATA idata = { NULL, 0 };
+    ITypeInfo *dti = NULL;
+    CHECK(CreateDispTypeInfo(&idata, 0x409, &dti) == S_OK && dti != NULL, "H6 CreateDispTypeInfo");
+    if (!dti) return;
+
+    /* Non-aggregated refcount sanity */
+    {
+        IUnknown *inner = NULL;
+        IDispatch *disp = NULL;
+        UINT tic = 99;
+        CHECK(CreateStdDispatch(NULL, &idata, dti, &inner) == S_OK && inner != NULL, "H6 non-agg CreateStdDispatch");
+        if (inner) {
+            CHECK(IUnknown_QueryInterface(inner, &IID_IDispatch, (void **)&disp) == S_OK && disp != NULL, "H6 non-agg QI IDispatch");
+            if (disp) {
+                CHECK(IDispatch_GetTypeInfoCount(disp, &tic) == S_OK && tic == 1, "H6 non-agg GetTypeInfoCount");
+                CHECK(IDispatch_Release(disp) == 1, "H6 non-agg IDispatch Release leaves ref 1");
+            }
+            CHECK(IUnknown_Release(inner) == 0, "H6 non-agg final Release -> 0");
+        }
+    }
+
+    /* Aggregated: QI(inner, IID_IDispatch) must AddRef outer so IDispatch::Release balances outer->refs */
+    {
+        AggOuter451 outer = { &g_agg_outer_vtbl, 1, NULL };
+        CHECK(CreateStdDispatch((IUnknown *)&outer, &outer, dti, &outer.inner) == S_OK && outer.inner != NULL, "H6 agg CreateStdDispatch");
+        if (outer.inner) {
+            for (int i = 0; i < 3; i++) {
+                IDispatch *disp = NULL;
+                UINT tic = 0;
+                CHECK(IUnknown_QueryInterface(outer.inner, &IID_IDispatch, (void **)&disp) == S_OK && disp != NULL, "H6 agg QI IDispatch");
+                CHECK(outer.refs == 2, "H6 agg QI IDispatch bumped outer refs to 2 (got %ld)", (long)outer.refs);
+                if (disp) {
+                    CHECK(IDispatch_GetTypeInfoCount(disp, &tic) == S_OK && tic == 1, "H6 agg GetTypeInfoCount");
+                    CHECK(IDispatch_Release(disp) == 1, "H6 agg IDispatch Release returned 1");
+                    CHECK(outer.refs == 1, "H6 agg outer refs restored to 1 (got %ld)", (long)outer.refs);
+                }
+            }
+            CHECK(IUnknown_Release(outer.inner) == 0, "H6 agg inner Release -> 0 (no inner ref leak)");
+        }
+    }
+
+    ITypeInfo_Release(dti);
+}
+
 int main(void)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -1344,6 +1413,7 @@ int main(void)
     test_ole_font_picture_typelib();
     test_com_satellites();
     test_round2_regressions();
+    test_stddispatch_agg();
     CoUninitialize();
 
     if (g_fail) {
