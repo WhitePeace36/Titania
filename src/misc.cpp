@@ -913,7 +913,7 @@ HRESULT tt_com_create(const GUID &clsid, const GUID &iid, void **out)
     tt_com_class *c = com_find(clsid);
     if (!c) {
         TT_TRACE("CoCreateInstance({%08x-%04x-%04x-...}) -> class not registered\n", clsid.d1, clsid.d2, clsid.d3);
-        *out = nullptr;
+        if (out) *out = nullptr;
         return REGDB_E_CLASSNOTREG;
     }
     TT_TRACE("CoCreateInstance(%s)\n", c->name);
@@ -941,7 +941,8 @@ public:
             if (outer && !(iid == IID_IUnknown)) return E_NOINTERFACE;
             return cls_->create_agg(outer, iid, out);
         }
-        if (outer) { if (out) *out = nullptr; return CLASS_E_NOAGGREGATION; }
+        if (out) *out = nullptr;
+        if (outer) return CLASS_E_NOAGGREGATION;
         return cls_->create(iid, out);
     }
     HRESULT WINAPI LockServer(BOOL) override { return S_OK; }

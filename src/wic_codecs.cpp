@@ -1356,6 +1356,7 @@ bool wic_codec_matches(const wic_codec *c, const BYTE *head, size_t n)
 /* CoCreateInstance(CLSID_WIC*Decoder/Encoder) */
 template <int I> static HRESULT codec_class(const GUID &iid, void **out)
 {
+    if (!out) return E_POINTER;
     if (codecs[I].available && !codecs[I].available()) return REGDB_E_CLASSNOTREG;
     tt::IUnknown *u;
     HRESULT hr = codecs[I].create((void **)&u);

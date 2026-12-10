@@ -673,6 +673,7 @@ public:
 
 static HRESULT create_mft(const MftInfo *info, const GUID &iid, void **out)
 {
+    if (!out) return E_POINTER;
     *out = nullptr;
     if (!tt_av_load()) return (HRESULT)0x80040154;   /* REGDB_E_CLASSNOTREG: no FFmpeg */
     Transform *t = new Transform(info);
@@ -696,7 +697,7 @@ HRESULT tt_mf_create_transform(IMFMediaType_ *in, IMFTransform_ **out)
     return MF_E_TOPO_CODEC_NOT_FOUND;
 }
 #else
-static HRESULT create_mft(const MftInfo *, const GUID &, void **out) { *out = nullptr; return (HRESULT)0x80040154; }
+static HRESULT create_mft(const MftInfo *, const GUID &, void **out) { if (!out) return E_POINTER; *out = nullptr; return (HRESULT)0x80040154; }
 HRESULT tt_mf_create_transform(IMFMediaType_ *, IMFTransform_ **out) { *out = nullptr; return MF_E_TOPO_CODEC_NOT_FOUND; }
 #endif
 
