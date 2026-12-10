@@ -834,12 +834,12 @@ static void test_utf7(void)
     CHECK(wc2mb(65000, 0, L"a+b", 3, NULL, 0, NULL, NULL) == 4);              /* the size alone */
     CHECK(wc2mb(65000, 0, L"\x4f60\x597d\x5417", 3, a, 32, NULL, NULL) == 10 && !memcmp(a, "+T2BZfVQX-", 10));
     CHECK(wc2mb(65000, 0, L"\xd83d\xde00", 2, a, 32, NULL, NULL) == 8 && !memcmp(a, "+2D3eAA-", 8));   /* a surrogate pair as two units */
-    /* RFC 2152's optional characters are base64 too, and a '+' inside a run joins it */
+    /* RFC 2152's optional characters are base64 too; '+' closes an active run and encodes as "+-" (Windows CP_UTF7) */
     CHECK(wc2mb(65000, 0, L"!a!", 3, a, 32, NULL, NULL) == 11 && !memcmp(a, "+ACE-a+ACE-", 11));
     CHECK(wc2mb(65000, 0, L"~", 1, a, 32, NULL, NULL) == 5 && !memcmp(a, "+AH4-", 5));
     CHECK(wc2mb(65000, 0, L"\\", 1, a, 32, NULL, NULL) == 5 && !memcmp(a, "+AFw-", 5));
     CHECK(wc2mb(65000, 0, L";", 1, a, 32, NULL, NULL) == 5 && !memcmp(a, "+ADs-", 5));
-    CHECK(wc2mb(65000, 0, L"\x4f60+", 2, a, 32, NULL, NULL) == 8 && !memcmp(a, "+T2AAKw-", 8));
+    CHECK(wc2mb(65000, 0, L"\x4f60+", 2, a, 32, NULL, NULL) == 7 && !memcmp(a, "+T2A-+-", 7));
     CHECK(wc2mb(65000, 0, L"\xe4", 1, a, 32, NULL, NULL) == 5 && !memcmp(a, "+AOQ-", 5));
     /* a too small buffer: what fits is written; the last, padded sextet only when the '-' fits too */
     memset(a, 'x', sizeof a);

@@ -97,7 +97,7 @@ struct act_frame { actctx *ctx; ULONG_PTR cookie; RTL_ACTCTX_FRAME_ rtl; RTL_ACT
  * for the thread's own (bug: a fiber's activations stayed active in the fiber switched to) */
 #define ACT_FRAMES 64
 struct act_state { act_frame *stack; int depth; ACTCTX_STACK_ teb; };   /* stack: allocated by the first activation, which few threads and fibers make */
-static __thread act_state act_own, *act_cur;
+static __thread act_state act_own, *act_cur, *act_thread_heap;
 static inline act_state &act(void) { return act_cur ? *act_cur : act_own; }
 #define act_stack (act().stack)
 #define act_depth (act().depth)
@@ -115,6 +115,8 @@ static void act_publish(void)
  * the TEB stops pointing at it when the thread ends */
 static WINAPI void tt_RtlFreeThreadActivationContextStack(void);
 static void ctx_release(actctx *c);
+void *tt_actctx_fiber_new(void);
+void tt_actctx_fiber_free(void *state);
 static ULONG_PTR next_cookie = 0x1000;
 static pthread_mutex_t inherit_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t inherit_count = 0;
@@ -150,6 +152,10 @@ void tt_actctx_thread_cancel(uint64_t serial)
 }
 void tt_actctx_thread_init(void)
 {
+    if (!act_thread_heap && !act_cur) {
+        act_thread_heap = (act_state *)tt_actctx_fiber_new();
+        if (act_thread_heap) act_cur = act_thread_heap;
+    }
     act_publish();
     if (!__atomic_load_n(&inherit_count, __ATOMIC_ACQUIRE)) return;
     tt_thread *t = tt_thread_has_teb() ? tt_current() : nullptr;
@@ -172,6 +178,12 @@ void tt_actctx_thread_init(void)
 void tt_actctx_thread_exit(void)
 {
     tt_RtlFreeThreadActivationContextStack();
+    if (act_thread_heap) {
+        act_state *h = act_thread_heap;
+        act_thread_heap = nullptr;
+        if (act_cur == h) act_cur = nullptr;
+        tt_actctx_fiber_free(h);
+    }
     if (act_cur) { act_cur = nullptr; tt_RtlFreeThreadActivationContextStack(); }   /* ended in a fiber: the thread's own too */
     TEB_ACT_STACK = nullptr;
     free(act_own.stack);
@@ -186,6 +198,13 @@ void *tt_actctx_fiber_new(void)
 }
 void *tt_actctx_fiber_promote(void)
 {
+    if (act_thread_heap && (!act_cur || act_cur == act_thread_heap)) {
+        act_state *s = act_thread_heap;
+        act_thread_heap = nullptr;
+        act_cur = s;
+        act_publish();
+        return s;
+    }
     act_state *s = (act_state *)calloc(1, sizeof(act_state));
     if (!s) return nullptr;
     s->stack = act_own.stack;
@@ -202,13 +221,12 @@ void tt_actctx_fiber_demote(void)
 {
     act_state *s = act_cur;
     if (!s) return;
-    act_cur = nullptr;
-    while (act_own.depth > 0) ctx_release(act_own.stack[--act_own.depth].ctx);
-    free(act_own.stack);
-    act_own.stack = s->stack;
-    act_own.depth = s->depth;
-    act_own.teb = s->teb;
-    free(s);
+    if (act_thread_heap && act_thread_heap != s) {
+        act_state *old = act_thread_heap;
+        act_thread_heap = nullptr;
+        tt_actctx_fiber_free(old);
+    }
+    act_thread_heap = s;
     act_publish();
 }
 void *tt_actctx_fiber_switch(void *to)   /* returns what is left */
@@ -222,6 +240,7 @@ void tt_actctx_fiber_free(void *state)
 {
     act_state *s = (act_state *)state;
     if (!s) return;
+    if (act_thread_heap == s) act_thread_heap = nullptr;
     if (act_cur == s) { act_cur = nullptr; act_publish(); }   /* (ConvertFiberToThread, then DeleteFiber of that fiber) */
     while (s->depth > 0) ctx_release(s->stack[--s->depth].ctx);
     free(s->stack);

@@ -1325,19 +1325,24 @@ static HANDLE create_mailslot_common(const std::string &key, DWORD max_msg_size,
     c->async_server = async_server;
     c->from_nt_write = from_nt_write;
 
+    bool dup = false;
     {
         tt::ScopedLock lk(g_mailslot_lock);
         if (g_mailslots.count(key)) {
-            delete mh;
-            delete c;
-            tt_object_release(o);
-            if (nt_err) *nt_err = (NTSTATUS)0xC0000035; /* STATUS_OBJECT_NAME_COLLISION */
-            else tt_set_last_error(ERROR_ALREADY_EXISTS);
-            return INVALID_HANDLE_VALUE;
+            dup = true;
+        } else {
+            g_mailslots[key] = c;
+            g_mailslot_objs[o] = mh;
+            __atomic_add_fetch(&g_mailslot_count, 1, __ATOMIC_RELEASE);
         }
-        g_mailslots[key] = c;
-        g_mailslot_objs[o] = mh;
-        __atomic_add_fetch(&g_mailslot_count, 1, __ATOMIC_RELEASE);
+    }
+    if (dup) {
+        delete mh;
+        delete c;
+        tt_object_release(o);
+        if (nt_err) *nt_err = (NTSTATUS)0xC0000035; /* STATUS_OBJECT_NAME_COLLISION */
+        else tt_set_last_error(ERROR_ALREADY_EXISTS);
+        return INVALID_HANDLE_VALUE;
     }
 
     HANDLE h = access ? tt_handle_alloc_access(o, access) : tt_handle_alloc_sa(o, sa);
