@@ -180,6 +180,23 @@ struct IDirectSoundBuffer_ : tt::IUnknown {
 };
 
 static const GUID IID_IOverlay_ = { 0x56a868a1, 0x0ad4, 0x11ce, { 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
+static const GUID IID_IVMRMixerControl9_ = { 0x1a777eaa, 0x47c8, 0x4930, { 0xb2, 0xc9, 0x8f, 0xee, 0x1c, 0x1b, 0x0f, 0x3b } };
+struct VMR9NormalizedRect_ { float left, top, right, bottom; };
+struct IVMRMixerControl9_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetAlpha(DWORD id, float alpha) = 0;
+    virtual HRESULT WINAPI GetAlpha(DWORD id, float *alpha) = 0;
+    virtual HRESULT WINAPI SetZOrder(DWORD id, DWORD z) = 0;
+    virtual HRESULT WINAPI GetZOrder(DWORD id, DWORD *z) = 0;
+    virtual HRESULT WINAPI SetOutputRect(DWORD id, const VMR9NormalizedRect_ *rc) = 0;
+    virtual HRESULT WINAPI GetOutputRect(DWORD id, VMR9NormalizedRect_ *rc) = 0;
+    virtual HRESULT WINAPI SetBackgroundClr(DWORD clr) = 0;
+    virtual HRESULT WINAPI GetBackgroundClr(DWORD *clr) = 0;
+    virtual HRESULT WINAPI SetMixingPrefs(DWORD prefs) = 0;
+    virtual HRESULT WINAPI GetMixingPrefs(DWORD *prefs) = 0;
+    virtual HRESULT WINAPI SetProcAmpControl(DWORD id, void *ctrl) = 0;
+    virtual HRESULT WINAPI GetProcAmpControl(DWORD id, void *ctrl) = 0;
+    virtual HRESULT WINAPI GetProcAmpControlRange(DWORD id, void *range) = 0;
+};
 struct IOverlay_ : tt::IUnknown {
     virtual HRESULT WINAPI GetPalette(DWORD *pdwColors, void **ppPalette) = 0;
     virtual HRESULT WINAPI SetPalette(DWORD dwColors, void *pPalette) = 0;
@@ -211,6 +228,7 @@ LRESULT WINAPI video_wndproc(HWND h, UINT m, WPARAM w, LPARAM l);
 TT_IMAGE_PROCS("quartz", wndproc_video, (void *)video_wndproc)
 void register_class()
 {
+    tt_load_library("quartz.dll", nullptr);
     WNDCLASSW_ wc = {};
     wc.style = 3 /* CS_HREDRAW | CS_VREDRAW */;
     wc.proc = video_wndproc;
@@ -433,12 +451,43 @@ public:
     HRESULT WINAPI Unadvise() override { return E_NOTIMPL; }
 };
 
+class MixerControl9 final : public IVMRMixerControl9_ {
+public:
+    VideoRenderer *r;
+    explicit MixerControl9(VideoRenderer *v) : r(v) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI SetAlpha(DWORD id, float alpha) override;
+    HRESULT WINAPI GetAlpha(DWORD id, float *alpha) override;
+    HRESULT WINAPI SetZOrder(DWORD id, DWORD z) override;
+    HRESULT WINAPI GetZOrder(DWORD id, DWORD *z) override;
+    HRESULT WINAPI SetOutputRect(DWORD id, const VMR9NormalizedRect_ *rc) override;
+    HRESULT WINAPI GetOutputRect(DWORD id, VMR9NormalizedRect_ *rc) override;
+    HRESULT WINAPI SetBackgroundClr(DWORD clr) override;
+    HRESULT WINAPI GetBackgroundClr(DWORD *clr) override;
+    HRESULT WINAPI SetMixingPrefs(DWORD prefs) override;
+    HRESULT WINAPI GetMixingPrefs(DWORD *prefs) override;
+    HRESULT WINAPI SetProcAmpControl(DWORD, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetProcAmpControl(DWORD, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetProcAmpControlRange(DWORD, void *) override { return E_NOTIMPL; }
+};
+
 class VideoRenderer final : public Renderer {
 public:
     Kind kind_;
     DWORD mode_;                  /* VMRMode_*; the Video Renderer is always windowed */
     bool mode_set_ = false;
     DWORD streams_ = 0, prefs_ = 0;
+    DWORD mix_prefs_ = 0x1 | 0x4 | 0x10 | 0x1000; /* NoDecimation | ARAdjustXorY | BiLinearFiltering | RenderTargetRGB */
+    DWORD mix_bg_ = 0;
+    float mix_alpha_[16] = { 1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1 };
+    DWORD mix_z_[16] = { 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15 };
+    VMR9NormalizedRect_ mix_rc_[16] = {
+        {0,0,1,1},{0,0,1,1},{0,0,1,1},{0,0,1,1},{0,0,1,1},{0,0,1,1},{0,0,1,1},{0,0,1,1},
+        {0,0,1,1},{0,0,1,1},{0,0,1,1},{0,0,1,1},{0,0,1,1},{0,0,1,1},{0,0,1,1},{0,0,1,1}
+    };
+    MixerControl9 mix_{ this };
     VideoWindowImpl vw_{ this };
     BasicVideoImpl bv_{ this };
     FilterConfig cfg_{ this };
@@ -523,6 +572,7 @@ public:
         else if (((iid == IID_IVMRWindowlessControl9 && kind_ == KIND_VMR9) || (iid == IID_IVMRWindowlessControl && kind_ == KIND_VMR7)) && mode_ == VMRMode_Windowless)
             p = static_cast<IVMRWindowlessControl_ *>(&wl_);
         else if (iid == IID_IVMRSurfaceAllocatorNotify9 && kind_ == KIND_VMR9 && mode_ == VMRMode_Renderless) p = static_cast<IVMRSurfaceAllocatorNotify9_ *>(&an_);
+        else if (iid == IID_IVMRMixerControl9_ && kind_ == KIND_VMR9 && streams_ > 0) p = static_cast<IVMRMixerControl9_ *>(&mix_);
         else if (iid == IID_IMFGetService && kind_ == KIND_EVR) p = static_cast<IMFGetService_ *>(&evs_);
         else if (iid == IID_IEVRFilterConfig && kind_ == KIND_EVR) p = static_cast<IEVRFilterConfig_ *>(&evc_);
         else if (iid == IID_IMFVideoRenderer && kind_ == KIND_EVR) p = static_cast<IMFVideoRenderer_ *>(&evr_);
@@ -534,7 +584,7 @@ public:
     }
     HRESULT pin_query_extra(const GUID &iid, void **out) override
     {
-        if (iid == IID_IOverlay_ && (kind_ == KIND_VR || kind_ == KIND_VMR7 || (kind_ == KIND_VMR9 && mode_ == VMRMode_Windowed))) {
+        if (iid == IID_IOverlay_ && (kind_ == KIND_VR || kind_ == KIND_VMR7 || kind_ == KIND_VMR9)) {
             AddRef();
             *out = static_cast<IOverlay_ *>(&ov_);
             return S_OK;
@@ -1667,9 +1717,76 @@ ULONG OverlayImpl::Release() { return r->Release(); }
 HRESULT OverlayImpl::GetWindowHandle(HWND *pHwnd)
 {
     if (!pHwnd || !tt_mem_writable(pHwnd, sizeof(*pHwnd))) return E_POINTER;
-    if (!r->hwnd_ && r->windowed()) r->create_window();
+    if (!r->windowed()) return (HRESULT)0x80040227 /* VFW_E_WRONG_STATE */;
+    if (!r->hwnd_) r->create_window();
     *pHwnd = r->hwnd_;
     return r->hwnd_ ? S_OK : E_FAIL;
+}
+HRESULT MixerControl9::QueryInterface(const GUID &iid, void **out) { return r->QueryInterface(iid, out); }
+ULONG MixerControl9::AddRef() { return r->AddRef(); }
+ULONG MixerControl9::Release() { return r->Release(); }
+HRESULT MixerControl9::SetAlpha(DWORD id, float alpha)
+{
+    if (alpha < 0.0f || alpha > 1.0f) return E_INVALIDARG;
+    tt::ScopedLock l(r->lock_);
+    if (id >= r->streams_) return E_INVALIDARG;
+    r->mix_alpha_[id] = alpha;
+    return S_OK;
+}
+HRESULT MixerControl9::GetAlpha(DWORD id, float *alpha)
+{
+    if (!alpha || !tt_mem_writable(alpha, sizeof(*alpha))) return E_POINTER;
+    tt::ScopedLock l(r->lock_);
+    if (id >= r->streams_) return E_INVALIDARG;
+    *alpha = r->mix_alpha_[id];
+    return S_OK;
+}
+HRESULT MixerControl9::SetZOrder(DWORD id, DWORD z)
+{
+    tt::ScopedLock l(r->lock_);
+    if (id >= r->streams_) return E_INVALIDARG;
+    r->mix_z_[id] = z;
+    return S_OK;
+}
+HRESULT MixerControl9::GetZOrder(DWORD id, DWORD *z)
+{
+    if (!z || !tt_mem_writable(z, sizeof(*z))) return E_POINTER;
+    tt::ScopedLock l(r->lock_);
+    if (id >= r->streams_) return E_INVALIDARG;
+    *z = r->mix_z_[id];
+    return S_OK;
+}
+HRESULT MixerControl9::SetOutputRect(DWORD id, const VMR9NormalizedRect_ *rc)
+{
+    if (!rc || !tt_mem_readable(rc, sizeof(*rc))) return E_POINTER;
+    tt::ScopedLock l(r->lock_);
+    if (id >= r->streams_) return E_INVALIDARG;
+    r->mix_rc_[id] = *rc;
+    return S_OK;
+}
+HRESULT MixerControl9::GetOutputRect(DWORD id, VMR9NormalizedRect_ *rc)
+{
+    if (!rc || !tt_mem_writable(rc, sizeof(*rc))) return E_POINTER;
+    tt::ScopedLock l(r->lock_);
+    if (id >= r->streams_) return E_INVALIDARG;
+    *rc = r->mix_rc_[id];
+    return S_OK;
+}
+HRESULT MixerControl9::SetBackgroundClr(DWORD clr) { tt::ScopedLock l(r->lock_); r->mix_bg_ = clr; return S_OK; }
+HRESULT MixerControl9::GetBackgroundClr(DWORD *clr)
+{
+    if (!clr || !tt_mem_writable(clr, sizeof(*clr))) return E_POINTER;
+    tt::ScopedLock l(r->lock_);
+    *clr = r->mix_bg_;
+    return S_OK;
+}
+HRESULT MixerControl9::SetMixingPrefs(DWORD prefs) { tt::ScopedLock l(r->lock_); r->mix_prefs_ = prefs; return S_OK; }
+HRESULT MixerControl9::GetMixingPrefs(DWORD *prefs)
+{
+    if (!prefs || !tt_mem_writable(prefs, sizeof(*prefs))) return E_POINTER;
+    tt::ScopedLock l(r->lock_);
+    *prefs = r->mix_prefs_;
+    return S_OK;
 }
 
 /* ================================================================== audio renderers */

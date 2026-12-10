@@ -517,6 +517,7 @@ static LRESULT WINAPI headless_dlg_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARA
     }
     return def ? def(hwnd, msg, wp, lp) : 0;
 }
+TT_IMAGE_PROCS("comdlg32", wndproc_filedlg_headless, (void *)headless_dlg_wndproc)
 
 template <class Derived, class I>
 class DialogBase : public I, public IFileDialogCustomize_, public IOleWindow_cd,
@@ -642,6 +643,7 @@ protected:
         typedef DWORD (WINAPI *gtc_t)(void);
         const WCHAR *cls = (const WCHAR *)u"TitaniaFileDialogHost";
         static const bool regged = [&]() {
+            tt_load_library("comdlg32.dll", nullptr);
             struct { UINT style; void *proc; int c, w; HANDLE inst, ico, cur, br; const WCHAR *menu, *name; } wc = {};
             wc.proc = (void *)headless_dlg_wndproc;
             wc.name = cls;

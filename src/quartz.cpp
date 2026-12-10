@@ -925,7 +925,7 @@ public:
     void seek_all(LONGLONG pos)
     {
         std::vector<IMediaSeeking_ *> s = seekers();
-        for (auto *x : s) { LONGLONG p = pos; x->SetPositions(&p, AM_SEEKING_AbsolutePositioning, nullptr, AM_SEEKING_NoPositioning); x->Release(); }
+        for (auto *x : s) { LONGLONG p = pos, st = 0; x->SetPositions(&p, AM_SEEKING_AbsolutePositioning, &st, AM_SEEKING_NoPositioning); x->Release(); }
     }
     HRESULT pause()
     {
@@ -1414,7 +1414,7 @@ HRESULT Seeking::SetPositions(LONGLONG *cur, DWORD cf, LONGLONG *stop, DWORD sf)
         if (cpos && was == State_Running) g->pause();
         for (auto *x : s) {
             LONGLONG c = newcur, st = newstop;
-            HRESULT hr = x->SetPositions(cpos ? &c : nullptr, cpos ? (DWORD)AM_SEEKING_AbsolutePositioning : 0, spos ? &st : nullptr, spos ? (DWORD)AM_SEEKING_AbsolutePositioning : 0);
+            HRESULT hr = x->SetPositions(&c, cpos ? (DWORD)AM_SEEKING_AbsolutePositioning : 0, &st, spos ? (DWORD)AM_SEEKING_AbsolutePositioning : 0);
             if (hr >= 0) ret = S_OK; else if (ret < 0) ret = hr;
         }
         if (cpos && ret >= 0) {
@@ -1462,7 +1462,7 @@ HRESULT Seeking::SetRate(double rate)
         for (auto *x : s) { HRESULT hr = x->SetRate(rate); if (hr < 0) ret = hr; }
         if (ret >= 0) {
             g->rate_ = rate;
-            if (was != State_Stopped) { s2 = g->seekers(); for (auto *x : s2) { LONGLONG p = pos; x->SetPositions(&p, AM_SEEKING_AbsolutePositioning, nullptr, 0); } g->seg_start_ = pos; g->pause_stream_ = 0; }
+            if (was != State_Stopped) { s2 = g->seekers(); for (auto *x : s2) { LONGLONG p = pos, st = 0; x->SetPositions(&p, AM_SEEKING_AbsolutePositioning, &st, 0); } g->seg_start_ = pos; g->pause_stream_ = 0; }
         }
         if (was == State_Running) g->run(-1);
     }

@@ -1210,6 +1210,8 @@ HWND create_dq_message_window()
         HINSTANCE inst; HICON icon; HCURSOR cur; HBRUSH bg;
         const WCHAR *menu, *name;
     } wc = {};
+    static pthread_once_t dq_mod_once = PTHREAD_ONCE_INIT;
+    pthread_once(&dq_mod_once, [] { tt_load_library("coremessaging.dll", nullptr); });
     wc.proc = (void *)dq_wndproc;
     wc.name = cls;
     cm_api<WORD (WINAPI *)(const WNDCLASSW_cm *)>("user32", "RegisterClassW")(&wc);

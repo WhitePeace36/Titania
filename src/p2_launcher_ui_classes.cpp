@@ -4289,6 +4289,7 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
         return a->Compare(b, 0 /* SICHINT_DISPLAY */, &cmp) == S_OK && cmp == 0;
     }
 
+public:
     static LRESULT WINAPI nstc_host_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         auto gwl = (LONG_PTR (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "GetWindowLongPtrW");
@@ -4305,6 +4306,7 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
         }
         return def ? def(hwnd, msg, wp, lp) : 0;
     }
+private:
 
     static void destroy_host_hwnd(HWND hw)
     {
@@ -4505,6 +4507,7 @@ public:
         static const WCHAR host_cls[] = { 'N','a','m','e','s','p','a','c','e','T','r','e','e','C','o','n','t','r','o','l',0 };
         static const WCHAR tv_cls[] = { 'S','y','s','T','r','e','e','V','i','e','w','3','2',0 };
         static const bool regged = [&]() {
+            tt_load_library("explorerframe.dll", nullptr);
             struct { UINT style; void *proc; int c, w; HANDLE inst, ico, cur, br; const WCHAR *menu, *name; } wc = {};
             wc.proc = (void *)nstc_host_wndproc;
             wc.name = host_cls;
@@ -4893,6 +4896,7 @@ public:
         return S_OK;
     }
 };
+TT_IMAGE_PROCS("explorerframe", wndproc_nstc_host, (void *)NameSpaceTreeControlImpl::nstc_host_wndproc)
 
 /* ============================================================================
  * 6. thumbcache.dll (2 COM classes)
@@ -6761,6 +6765,7 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
     ComBox *site_ = nullptr;
     ComBox *view_ = nullptr;
 
+public:
     static LRESULT WINAPI eb_host_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         auto gwl = (LONG_PTR (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "GetWindowLongPtrW");
@@ -6777,6 +6782,7 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
         }
         return def ? def(hwnd, msg, wp, lp) : 0;
     }
+private:
 
     static void destroy_eb_hwnd(HWND hw)
     {
@@ -6856,6 +6862,7 @@ public:
         if (iw && !iw(hwndParent)) return E_INVALIDARG;
         static const WCHAR cls[] = { 'E','x','p','l','o','r','e','r','B','r','o','w','s','e','r','C','o','n','t','r','o','l',0 };
         static const bool regged = [&]() {
+            tt_load_library("explorerframe.dll", nullptr);
             struct { UINT style; void *proc; int c, w; HANDLE inst, ico, cur, br; const WCHAR *menu, *name; } wc = {};
             wc.proc = (void *)eb_host_wndproc;
             wc.name = cls;
@@ -7022,6 +7029,7 @@ public:
         return hr;
     }
 };
+TT_IMAGE_PROCS("explorerframe", wndproc_eb_host, (void *)ExplorerBrowserImpl::eb_host_wndproc)
 
 struct IShellExtInit_p2 : tt::IUnknown {
     virtual HRESULT WINAPI Initialize(const void *pidlFolder, tt::IUnknown *pdtobj, HANDLE hkeyProgID) = 0;

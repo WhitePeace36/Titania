@@ -139,6 +139,8 @@ HWND thread_window()
     static void *reg_slot_; reg_fn const reg = (reg_fn)tt_cached_builtin(&reg_slot_, "user32", "RegisterClassW");
     static void *create_slot_; create_fn const create = (create_fn)tt_cached_builtin(&create_slot_, "user32", "CreateWindowExW");
     if (!reg || !create) return NULL;
+    static pthread_once_t xhr_mod_once = PTHREAD_ONCE_INIT;
+    pthread_once(&xhr_mod_once, [] { tt_load_library("msxml6.dll", nullptr); });
     WNDCLASSW_ wc = {}; wc.proc = (void *)xhr_wndproc; wc.name = cls;
     reg(&wc);   /* fails harmlessly once the class exists */
     xhr_wnd = create(0, cls, cls, 0, 0, 0, 0, 0, (HWND)(LONG_PTR)-3 /* HWND_MESSAGE */, NULL, NULL, NULL);

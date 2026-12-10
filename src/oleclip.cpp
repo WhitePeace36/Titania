@@ -241,12 +241,12 @@ HWND owner_window()
     if (clip_wnd && clip_wnd_thread == tid && IsWindow_(clip_wnd)) return clip_wnd;
     static const WCHAR cls[] = { 'C', 'L', 'I', 'P', 'B', 'R', 'D', 'W', 'N', 'D', 'C', 'L', 'A', 'S', 'S', 0 };
     struct WNDCLASSW_ { UINT style; void *proc; int ce, we; HINSTANCE inst; HANDLE icon, cursor, brush; const WCHAR *menu, *name; };
-    static bool registered;
-    if (!registered) {
+    static pthread_once_t clip_cls_once = PTHREAD_ONCE_INIT;
+    pthread_once(&clip_cls_once, [] {
+        tt_load_library("ole32.dll", nullptr);
         WNDCLASSW_ wc = {}; wc.proc = (void *)clip_wndproc; wc.name = cls;
         api<WORD (WINAPI *)(const WNDCLASSW_ *)>("user32", "RegisterClassW")(&wc);
-        registered = true;
-    }
+    });
     HWND w = api<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HINSTANCE, void *)>(
         "user32", "CreateWindowExW")(0, cls, cls, 0, 0, 0, 0, 0, (HWND)(LONG_PTR)-3 /* HWND_MESSAGE */, nullptr, nullptr, nullptr);
     if (w) { clip_wnd = w; clip_wnd_thread = tid; }

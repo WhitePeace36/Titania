@@ -121,13 +121,21 @@ static void register_classes(void)
         free(w);
     }
 }
+static pthread_once_t comctl32_mod_once = PTHREAD_ONCE_INIT;
+static void load_comctl32_mod(void) { tt_load_library("comctl32.dll", nullptr); }
 /* registers the classes when name is one of them (user32.cpp, a window of a class nobody registered) */
 bool tt_comctl32_register(const WCHAR *name)
 {
     for (const char *n : class_names) {
         size_t i = 0;
         while (n[i] && tt_downcase16_hot((WCHAR)(unsigned char)n[i]) == tt_downcase16_hot(name[i])) i++;
-        if (!n[i] && !name[i]) { pthread_once(&classes_once, register_classes); return true; }
+        if (!n[i] && !name[i]) {
+            /* Ensure comctl32.dll is loaded before RegisterClassW so TT_IMAGE_PROCS thunks resolve
+             * into comctl32's image instead of exposing raw host ELF wndproc addresses. */
+            pthread_once(&comctl32_mod_once, load_comctl32_mod);
+            pthread_once(&classes_once, register_classes);
+            return true;
+        }
     }
     return false;
 }
