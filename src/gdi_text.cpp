@@ -124,6 +124,7 @@ char_range font_char_range(ft_file *file)
     file->range = r; file->have_range = true;
     return r;
 }
+static DWORD file_ids;   /* the last ft_file::id given */
 ft_file *open_file(const std::string &path, int index, mem_font *mem)
 {
     char tail[48]; snprintf(tail, sizeof tail, "\n%d\n%p", index, (void *)mem);
@@ -133,8 +134,7 @@ ft_file *open_file(const std::string &path, int index, mem_font *mem)
     FT_Face face;
     if (mem ? FT_New_Memory_Face(ft, mem->data.data(), (FT_Long)mem->data.size(), index, &face) : FT_New_Face(ft, path.c_str(), index, &face)) return nullptr;
     ft_file *f = new ft_file();
-    static DWORD ids;
-    f->id = ++ids;
+    f->id = ++file_ids;
     f->key = key; f->path = path; f->index = index; f->face = face; f->mem = mem; f->refs = 1;
     if (mem) mem->refs++;
     files[key] = f;
@@ -1053,7 +1053,7 @@ static WINAPI BOOL tt_GetFontRealizationInfo(HDC h, void *info)
     if (out.size != 16 && out.size != 24) return FALSE;
     int face;
     if (!realization(h, &out.flags, &out.instance_id, &face)) return FALSE;
-    out.cache_num = 1; out.face_index = (WORD)face;
+    out.cache_num = 1; out.file_count = 1; out.face_index = (WORD)face;
     memcpy(info, &out, out.size);
     return TRUE;
 }
@@ -1098,10 +1098,10 @@ static WINAPI BOOL tt_GetFontFileData(DWORD id, DWORD, uint64_t offset, void *ou
     gdi_guard g;
     ft_file *f = instance_file(id);
     if (!f) return FALSE;
-    if (!n || !out || !tt_mem_writable(out, n)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     FT_ULong size = 0, len = (FT_ULong)n;   /* table 0: the whole file */
-    if (FT_Load_Sfnt_Table(f->face, 0, 0, nullptr, &size) || offset > size || n > size - offset
-        || FT_Load_Sfnt_Table(f->face, 0, (FT_Long)offset, (FT_Byte *)out, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (FT_Load_Sfnt_Table(f->face, 0, 0, nullptr, &size) || offset > size || n > size - offset) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!n || !out || !tt_mem_writable(out, n)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (FT_Load_Sfnt_Table(f->face, 0, (FT_Long)offset, (FT_Byte *)out, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 static WINAPI int tt_GetTextCharsetInfo(HDC h, void *sig, DWORD flags)
