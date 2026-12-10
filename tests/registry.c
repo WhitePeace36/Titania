@@ -208,6 +208,14 @@ static int share_tests(int argc, char **argv)
         CHECK(dword_of("Parent") == 1, "child does not see the parent's value");
         CHECK(set_dword("Child", 2) == 0, "child write");
         CHECK(RegDeleteKeyValueA(HKEY_LOCAL_MACHINE, "Software\\TitaniaShare", "Gone") == 0, "child delete");
+        /* L4: reorder values in a subkey (delete First, re-add it after Second) */
+        HKEY ok2;
+        if (!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaShare\\Ord", 0, KEY_ALL_ACCESS, &ok2)) {
+            DWORD v = 1;
+            RegDeleteValueA(ok2, "First");
+            RegSetValueExA(ok2, "First", 0, REG_DWORD, (const BYTE *)&v, 4);
+            RegCloseKey(ok2);
+        }
         return ok ? 0 : 1;
     }
     if (!strcmp(argv[1], "share")) {
@@ -215,6 +223,14 @@ static int share_tests(int argc, char **argv)
         RegDeleteKeyA(HKEY_LOCAL_MACHINE, "Software\\TitaniaShare");
         set_dword("Parent", 1);
         set_dword("Gone", 9);
+        {
+            HKEY ok2; DWORD v1 = 1, v2 = 2;
+            if (!RegCreateKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaShare\\Ord", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &ok2, NULL)) {
+                RegSetValueExA(ok2, "First", 0, REG_DWORD, (const BYTE *)&v1, 4);
+                RegSetValueExA(ok2, "Second", 0, REG_DWORD, (const BYTE *)&v2, 4);
+                RegCloseKey(ok2);
+            }
+        }
         char cmd[MAX_PATH + 32], self[MAX_PATH];
         GetModuleFileNameA(NULL, self, MAX_PATH);
         snprintf(cmd, sizeof cmd, "\"%s\" share-child", self);
@@ -224,6 +240,15 @@ static int share_tests(int argc, char **argv)
         CHECK(ec == 0, "child failed (%lu)", ec);
         CHECK(dword_of("Child") == 2, "parent does not see the child's value");
         CHECK(dword_of("Gone") == 0xFFFFFFFF, "parent still sees the value the child deleted");
+        {
+            HKEY ok2; char nm[32]; DWORD n = sizeof nm;
+            if (!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaShare\\Ord", 0, KEY_READ, &ok2)) {
+                CHECK(!RegEnumValueA(ok2, 0, nm, &n, NULL, NULL, NULL, NULL) && !strcmp(nm, "Second"), "parent reload order 0: %s", nm);
+                n = sizeof nm;
+                CHECK(!RegEnumValueA(ok2, 1, nm, &n, NULL, NULL, NULL, NULL) && !strcmp(nm, "First"), "parent reload order 1: %s", nm);
+                RegCloseKey(ok2);
+            } else CHECK(0, "parent open Ord");
+        }
         set_dword("Parent2", 3);
         printf("%s\n", ok ? "REGISTRY SHARE OK" : "REGISTRY SHARE FAIL");
         return !ok;
@@ -231,6 +256,15 @@ static int share_tests(int argc, char **argv)
     /* share-verify: a third process, after both exited */
     CHECK(dword_of("Parent") == 1 && dword_of("Child") == 2 && dword_of("Parent2") == 3, "lost a value: %lu %lu %lu", dword_of("Parent"), dword_of("Child"), dword_of("Parent2"));
     CHECK(dword_of("Gone") == 0xFFFFFFFF, "the deleted value came back");
+    {
+        HKEY ok2; char nm[32]; DWORD n = sizeof nm;
+        if (!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\TitaniaShare\\Ord", 0, KEY_READ, &ok2)) {
+            CHECK(!RegEnumValueA(ok2, 0, nm, &n, NULL, NULL, NULL, NULL) && !strcmp(nm, "Second"), "verify order 0: %s", nm);
+            n = sizeof nm;
+            CHECK(!RegEnumValueA(ok2, 1, nm, &n, NULL, NULL, NULL, NULL) && !strcmp(nm, "First"), "verify order 1: %s", nm);
+            RegCloseKey(ok2);
+        } else CHECK(0, "verify open Ord");
+    }
     RegDeleteTreeA(HKEY_LOCAL_MACHINE, "Software\\TitaniaShare");
     RegDeleteKeyA(HKEY_LOCAL_MACHINE, "Software\\TitaniaShare");
     printf("%s\n", ok ? "REGISTRY SHARE VERIFY OK" : "REGISTRY SHARE VERIFY FAIL");
@@ -2321,12 +2355,14 @@ static void test_keys_588(void)
 }
 
 /* ---- names without case, value order, what the kernel's calls report, links, the performance key through other calls ---- */
-static struct { HANDLE k, ev; LONG r; void *io; BOOLEAN async; DWORD flags; BOOL apc; } w588b;
+static struct { HANDLE k, ev; LONG r; void *io; BOOLEAN async; DWORD flags; BOOL apc; BOOL exit_now; BOOL stack_io; } w588b;
 static DWORD WINAPI notify_thread_b(void *p)
 {
     (void)p;
-    w588b.r = nt_notify(w588b.k, w588b.ev, w588b.apc ? (void *)notify_apc : NULL, (void *)(INT_PTR)77, w588b.io, REG_NOTIFY_CHANGE_NAME | w588b.flags, FALSE, NULL, 0, w588b.async);
-    if (w588b.apc) SleepEx(3000, TRUE);
+    LONG_PTR sio[2] = { 0x55, 0 };
+    void *io = w588b.stack_io ? (void *)sio : w588b.io;
+    w588b.r = nt_notify(w588b.k, w588b.ev, w588b.apc ? (void *)notify_apc : NULL, (void *)(INT_PTR)77, io, REG_NOTIFY_CHANGE_NAME | w588b.flags, FALSE, NULL, 0, w588b.async);
+    if (w588b.apc && !w588b.exit_now) SleepEx(3000, TRUE);
     return 0;
 }
 static void test_keys_588b(void)
@@ -2478,16 +2514,98 @@ static void test_keys_588b(void)
     r = RegOpenKeyW(k, L"\xe4\x414", &k2); CHECK(r == 0, "a name of a hive file, another case %ld", r); if (!r) RegCloseKey(k2);
     n = 300; CHECK(!RegEnumValueW(k, 0, w, &n, NULL, NULL, NULL, NULL) && !wcscmp(w, L"zeta"), "values in their order: %ls", w);
     RegOpenKeyExW(k, L"link", REG_OPTION_OPEN_LINK, KEY_ALL_ACCESS, &link);
-    /* in a circle, not from \Registry */
+    /* in a circle, not from \Registry, and \Registry\ (empty rest, L2) */
     wcscpy(target + base, L"\\link\\x"); RegSetValueExW(link, L"SymbolicLinkValue", 0, REG_LINK, (BYTE *)target, (DWORD)wcslen(target) * 2);
     r = RegOpenKeyW(k, L"link", &k2); CHECK(r == ERROR_INVALID_PARAMETER, "in a circle %ld", r);
     RegSetValueExW(link, L"SymbolicLinkValue", 0, REG_LINK, (BYTE *)L"target", 12); r = RegOpenKeyW(k, L"link", &k2); CHECK(r == ERROR_FILE_NOT_FOUND, "relative %ld", r);
+    {
+        HKEY cpdst = NULL;
+        RegCreateKeyW(k, L"cpdst", &cpdst);
+        static const WCHAR top1[] = L"\\Registry\\", top2[] = L"\\Registry\\\\";
+        RegSetValueExW(link, L"SymbolicLinkValue", 0, REG_LINK, (BYTE *)top1, sizeof top1 - 2);
+        CHECK(RegOpenKeyW(k, L"link", &k2) == ERROR_FILE_NOT_FOUND, "link to \\Registry\\");
+        CHECK(RegCopyTreeW(k, L"link", cpdst) == ERROR_FILE_NOT_FOUND, "copy link to \\Registry\\");
+        RegSetValueExW(link, L"SymbolicLinkValue", 0, REG_LINK, (BYTE *)top2, sizeof top2 - 2);
+        CHECK(RegOpenKeyW(k, L"link", &k2) == ERROR_FILE_NOT_FOUND, "link to \\Registry\\\\");
+        CHECK(RegCopyTreeW(k, L"link", cpdst) == ERROR_FILE_NOT_FOUND, "copy link to \\Registry\\\\");
+        if (cpdst) RegCloseKey(cpdst);
+        RegDeleteKeyW(k, L"cpdst");
+    }
+    /* L3: live HKCU root cannot be deleted via HKEY_USERS\<sid> or a link to it */
+    {
+        ULONG hlen = 0;
+        if (!query(HKEY_CURRENT_USER, 3, &q, sizeof q, &hlen) && q.u[0] > 0 && q.u[0] < sizeof q.w - 6) {
+            WCHAR hkcu_path[128]; memcpy(hkcu_path, q.w + 2, q.u[0]); hkcu_path[q.u[0] / 2] = 0;
+            const WCHAR *sid = wcsrchr(hkcu_path, L'\\');
+            if (sid && sid[1]) {
+                sid++;
+                CHECK(RegDeleteTreeW(HKEY_USERS, sid) == ERROR_ACCESS_DENIED, "delete HKCU via HKEY_USERS\\<sid> tree");
+                CHECK(RegDeleteKeyW(HKEY_USERS, sid) == ERROR_ACCESS_DENIED, "delete HKCU via HKEY_USERS\\<sid>");
+                RegSetValueExW(link, L"SymbolicLinkValue", 0, REG_LINK, (BYTE *)hkcu_path, (DWORD)wcslen(hkcu_path) * 2);
+                CHECK(RegDeleteTreeW(k, L"link") == ERROR_ACCESS_DENIED, "delete HKCU via link");
+                CHECK(!RegOpenKeyW(HKEY_CURRENT_USER, L"Software", &k2), "HKCU still alive");
+                if (k2) { RegCloseKey(k2); k2 = NULL; }
+            }
+        }
+    }
     CHECK(!del(link), "delete it"); RegCloseKey(link);
     CHECK(!RegOpenKeyW(k, L"target", &k2), "the target stays"); RegCloseKey(k2);
 
+    /* L6: caller-supplied 0x10000 (internal OPT_NO_PARENTS) rejected by RegCreateKeyExW/A */
+    CHECK(RegCreateKeyExW(k, L"optbad", 0, NULL, 0x10000, KEY_ALL_ACCESS, NULL, &k2, NULL) == ERROR_INVALID_PARAMETER, "RegCreateKeyExW opt 0x10000");
+    CHECK(RegCreateKeyExA(k, "optbad", 0, NULL, 0x10000, KEY_ALL_ACCESS, NULL, &k2, NULL) == ERROR_INVALID_PARAMETER, "RegCreateKeyExA opt 0x10000");
+
+    /* L5: OPT_NO_PARENTS allows auto-inserted Wow6432Node under HKCU\Software\Classes, still rejects real missing parents */
+    {
+        HKEY cls = NULL;
+        if (!RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &cls, NULL)) {
+            oa.root = cls; oa.attrs = 0x40;
+            NAME("CLSID");
+            r = create(&h, KEY_ALL_ACCESS | KEY_WOW64_32KEY, &oa, 0, NULL, 0, NULL);
+            CHECK(r == 0, "NtCreateKey 32-bit HKCU\\Software\\Classes\\CLSID %lx", r);
+            if (!r) CloseHandle(h);
+            NAME("CLSID\\NoParent588\\Leaf");
+            r = create(&h, KEY_ALL_ACCESS | KEY_WOW64_32KEY, &oa, 0, NULL, 0, NULL);
+            CHECK(r == (LONG)0xC0000034, "NtCreateKey 32-bit missing real parent %lx", r);
+            RegCloseKey(cls);
+        }
+        oa.root = k; oa.attrs = 0x40;
+        NAME("NoParent588\\Wow6432Node");
+        r = create(&h, KEY_ALL_ACCESS, &oa, 0, NULL, 0, NULL);
+        CHECK(r == (LONG)0xC0000034, "NtCreateKey missing parent before leaf Wow6432Node %lx", r);
+    }
+
+    /* L7: RtlpNtCreateKey and RtlCreateRegistryKey require existing parent keys */
+    {
+        LONG (WINAPI *rtlp_create)(HANDLE *, DWORD, OA588 *, ULONG, US588 *, ULONG, ULONG *) = (void *)GetProcAddress(nt, "RtlpNtCreateKey");
+        LONG (WINAPI *rtl_create)(ULONG, WCHAR *) = (void *)GetProcAddress(nt, "RtlCreateRegistryKey");
+        if (rtlp_create) {
+            oa.root = k; oa.attrs = 0x40;
+            NAME("noparent7\\leaf");
+            h = NULL; r = rtlp_create(&h, KEY_ALL_ACCESS, &oa, 0, NULL, 0, NULL);
+            CHECK(r == (LONG)0xC0000034 && !h, "RtlpNtCreateKey missing parent %lx", r);
+            CHECK(RegOpenKeyW(k, L"noparent7", &k2) == ERROR_FILE_NOT_FOUND, "RtlpNtCreateKey did not create parent");
+            NAME("rtlleaf7");
+            h = NULL; r = rtlp_create(&h, KEY_ALL_ACCESS, &oa, 0, NULL, 0, NULL);
+            CHECK(r == 0 && h, "RtlpNtCreateKey existing parent %lx", r);
+            if (h) CloseHandle(h);
+            RegDeleteKeyW(k, L"rtlleaf7");
+        }
+        if (rtl_create) {
+            WCHAR missing_p[] = L"Software\\Titania588b\\noparent7\\leaf";
+            r = rtl_create(5 /* RTL_REGISTRY_USER */, missing_p);
+            CHECK(r == (LONG)0xC0000034, "RtlCreateRegistryKey missing parent %lx", r);
+            CHECK(RegOpenKeyW(k, L"noparent7", &k2) == ERROR_FILE_NOT_FOUND, "RtlCreateRegistryKey did not create parent");
+            WCHAR ok_p[] = L"Software\\Titania588b\\rtlreg7";
+            r = rtl_create(5, ok_p);
+            CHECK(r == 0, "RtlCreateRegistryKey existing parent %lx", r);
+            RegDeleteKeyW(k, L"rtlreg7");
+        }
+    }
+
     /* notifications: an ended thread's IO_STATUS_BLOCK stays; a synchronous call's event is set; an agnostic one's APC comes */
     static LONG_PTR io[2]; HANDLE ev = CreateEventW(NULL, TRUE, TRUE, NULL), t;
-    w588b.k = k; w588b.ev = ev; w588b.io = io; w588b.async = TRUE; io[0] = 0x55;
+    w588b.k = k; w588b.ev = ev; w588b.io = io; w588b.async = TRUE; w588b.flags = 0; w588b.apc = FALSE; w588b.exit_now = FALSE; w588b.stack_io = FALSE; io[0] = 0x55;
     t = CreateThread(NULL, 0, notify_thread_b, NULL, 0, NULL); WaitForSingleObject(t, INFINITE); CloseHandle(t);
     CHECK(w588b.r == 0x103 && (LONG)io[0] == 0x103 && WaitForSingleObject(ev, 0) == 0, "thread ended %lx %lx", w588b.r, (LONG)io[0]);
     io[0] = 0x55; w588b.async = FALSE;
@@ -2499,6 +2617,18 @@ static void test_keys_588b(void)
     for (int i = 0; i < 1000 && (LONG)*(volatile LONG_PTR *)io != 0x103; i++) Sleep(5);
     RegCreateKeyW(k, L"n2", &k2); RegCloseKey(k2);
     CHECK(WaitForSingleObject(t, 5000) == 0 && apc588 == 77, "agnostic, with an APC %d", apc588); CloseHandle(t);
+    /* L11: agnostic watch whose registering thread exited still writes off-stack IO_STATUS_BLOCK, drops on-stack one */
+    w588b.async = TRUE; w588b.flags = REG_NOTIFY_THREAD_AGNOSTIC; w588b.apc = TRUE; w588b.exit_now = TRUE; w588b.stack_io = FALSE; io[0] = 0x55;
+    t = CreateThread(NULL, 0, notify_thread_b, NULL, 0, NULL); WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    CHECK(w588b.r == 0x103 && (LONG)io[0] == 0x103 && WaitForSingleObject(ev, 0) == WAIT_TIMEOUT, "agnostic exited armed %lx %lx", w588b.r, (LONG)io[0]);
+    RegCreateKeyW(k, L"n3", &k2); RegCloseKey(k2);
+    CHECK(WaitForSingleObject(ev, 5000) == 0 && (LONG)io[0] == 0x10C, "agnostic exited off-stack iosb %lx", (LONG)io[0]);
+    w588b.apc = FALSE; w588b.stack_io = TRUE;
+    t = CreateThread(NULL, 0, notify_thread_b, NULL, 0, NULL); WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    CHECK(w588b.r == 0x103 && WaitForSingleObject(ev, 0) == WAIT_TIMEOUT, "agnostic exited stack iosb armed %lx", w588b.r);
+    RegCreateKeyW(k, L"n4", &k2); RegCloseKey(k2);
+    CHECK(WaitForSingleObject(ev, 5000) == 0, "agnostic exited stack iosb fires safely");
+    w588b.exit_now = FALSE; w588b.stack_io = FALSE;
     io[0] = 0x55; CHECK(nt_notify(NULL, ev, NULL, NULL, io, 1, FALSE, NULL, 0, TRUE) < 0 && io[0] == 0x55, "a failed call leaves it");
     CloseHandle(ev);
 #undef NAME

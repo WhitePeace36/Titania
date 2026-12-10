@@ -478,6 +478,31 @@ static void test_nls(void)
         /* kana: half-width < full-width, katakana < hiragana, each with its own flag */
         CHECK(cmpw(L"en-US", NORM_IGNORECASE, L"\xff71", L"\x30a2") == CSTR_LESS_THAN && cmpw(L"en-US", NORM_IGNORECASE | NORM_IGNOREWIDTH, L"\xff71", L"\x30a2") == CSTR_EQUAL);
         CHECK(cmpw(L"en-US", NORM_IGNORECASE, L"\x30a2", L"\x3042") == CSTR_LESS_THAN && cmpw(L"en-US", NORM_IGNORECASE | NORM_IGNOREKANATYPE, L"\x30a2", L"\x3042") == CSTR_EQUAL);
+        /* L9: full-width currency/symbol forms U+FFE0-FFE6 */
+        static const WCHAR ffe_pairs[7][2] = {
+            { 0x00A2, 0xFFE0 }, { 0x00A3, 0xFFE1 }, { 0x00AC, 0xFFE2 },
+            { 0x00AF, 0xFFE3 }, { 0x00A6, 0xFFE4 }, { 0x00A5, 0xFFE5 }, { 0x20A9, 0xFFE6 }
+        };
+        for (int i = 0; i < 7; i++) {
+            WCHAR h[] = { ffe_pairs[i][0], 0 }, f[] = { ffe_pairs[i][1], 0 };
+            CHECK(cmpw(L"en-US", NORM_IGNORECASE, h, f) == CSTR_LESS_THAN);
+            CHECK(cmpw(L"en-US", NORM_IGNORECASE | NORM_IGNOREWIDTH, h, f) == CSTR_EQUAL);
+            CHECK(cmpw(L"en-US", NORM_IGNOREWIDTH, h, f) == CSTR_EQUAL);
+        }
+        /* L10: identical-string fast path with '-', '\'', full-width, embedded NUL */
+        {
+            static const WCHAR guid1[] = L"{12345678-9abc-def0-1234-56789abcdef0}";
+            static const WCHAR guid2[] = L"{12345678-9abc-def0-1234-56789abcdef0}";
+            static const WCHAR nul1[] = { 'a', '-', 0, 'b', '\'' };
+            static const WCHAR nul2[] = { 'a', '-', 0, 'b', '\'' };
+            CHECK(cmpw(L"en-US", 0, guid1, guid2) == CSTR_EQUAL);
+            CHECK(cmpw(L"en-US", NORM_IGNORECASE, guid1, guid2) == CSTR_EQUAL);
+            CHECK(cmpw(L"en-US", SORT_STRINGSORT, guid1, guid2) == CSTR_EQUAL);
+            CHECK(cmpw(L"en-US", SORT_DIGITSASNUMBERS, guid1, guid2) == CSTR_EQUAL);
+            CHECK(cmpw(L"en-US", NORM_IGNORESYMBOLS, guid1, guid2) == CSTR_EQUAL);
+            CHECK(CompareStringEx(L"en-US", 0, nul1, 5, nul2, 5, NULL, NULL, 0) == CSTR_EQUAL);
+            CHECK(CompareStringEx(L"en-US", NORM_IGNORECASE, L"", 0, L"", 0, NULL, NULL, 0) == CSTR_EQUAL);
+        }
     }
     /* the locale's alphabet */
     CHECK(cmpw(L"de-DE", 0, L"\x00f6", L"z") == CSTR_LESS_THAN && cmpw(L"sv-SE", 0, L"\x00f6", L"z") == CSTR_GREATER_THAN);
@@ -532,6 +557,30 @@ static void test_nls(void)
             if (sc != c && bad++ < 5) printf("FAIL strcmp sortkey %ls 0x%lx \"%ls\" \"%ls\"\n", loc, f, s1, s2);
         }
         CHECK(bad == 0 && zeros == 0);
+        /* L8: word-sort special at position >= 255 without widths must not read as a width byte in sort keys */
+        {
+            static WCHAR l1[780], l2[780];
+            static BYTE lk1[4096], lk2[4096];
+            for (int i = 0; i < 766; i++) l1[i] = 'a';
+            l1[766] = '-'; l1[767] = 0;
+            l2[0] = 0xFF41; for (int i = 1; i < 766; i++) l2[i] = 'a';
+            l2[766] = 0;
+            int c = cmpw(L"en-US", NORM_IGNORECASE, l1, l2);
+            int a1 = LCMapStringEx(L"en-US", LCMAP_SORTKEY | NORM_IGNORECASE, l1, -1, (WCHAR *)lk1, sizeof lk1, NULL, NULL, 0);
+            int a2 = LCMapStringEx(L"en-US", LCMAP_SORTKEY | NORM_IGNORECASE, l2, -1, (WCHAR *)lk2, sizeof lk2, NULL, NULL, 0);
+            int sc = strcmp((char *)lk1, (char *)lk2);
+            CHECK(c == CSTR_LESS_THAN && a1 > 0 && a2 > 0 && sc < 0);
+            /* also at position 256 (sp[0] == 2) */
+            for (int i = 0; i < 256; i++) l1[i] = 'a';
+            l1[256] = '-'; l1[257] = 0;
+            l2[0] = 0xFF41; for (int i = 1; i < 256; i++) l2[i] = 'a';
+            l2[256] = 0;
+            c = cmpw(L"en-US", NORM_IGNORECASE, l1, l2);
+            a1 = LCMapStringEx(L"en-US", LCMAP_SORTKEY | NORM_IGNORECASE, l1, -1, (WCHAR *)lk1, sizeof lk1, NULL, NULL, 0);
+            a2 = LCMapStringEx(L"en-US", LCMAP_SORTKEY | NORM_IGNORECASE, l2, -1, (WCHAR *)lk2, sizeof lk2, NULL, NULL, 0);
+            sc = strcmp((char *)lk1, (char *)lk2);
+            CHECK(c == CSTR_LESS_THAN && a1 > 0 && a2 > 0 && sc < 0);
+        }
     }
 
     /* LCMapString transformations */
