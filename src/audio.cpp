@@ -2121,6 +2121,10 @@ public:
 class ChannelVolume final : public tt::Com<ChannelVolume, IChannelAudioVolume> {
     Session *s_;
     AudioClient *owner_;
+    UINT32 ch_count_locked() const
+    {
+        return owner_ ? owner_->channels() : (s_->channels ? s_->channels : 2);
+    }
     UINT32 ch_count() const
     {
         if (owner_) return owner_->channels();
@@ -2130,9 +2134,9 @@ class ChannelVolume final : public tt::Com<ChannelVolume, IChannelAudioVolume> {
     void changed(DWORD which, const GUID *ctx)
     {
         GUID g = ctx ? *ctx : GUID_NULL_;
-        UINT32 n = ch_count();
+        UINT32 n;
         float v[32];
-        { tt::ScopedLock l(sess_lock); memcpy(v, s_->chvol, sizeof v); }
+        { tt::ScopedLock l(sess_lock); n = ch_count_locked(); memcpy(v, s_->chvol, sizeof v); }
         session_notify(s_, [g, n, v, which](IAudioSessionEvents *c) { float t[32]; memcpy(t, v, sizeof t); c->OnChannelVolumeChanged(n, t, which, &g); });
     }
 public:
@@ -2142,31 +2146,42 @@ public:
     HRESULT WINAPI GetChannelCount(UINT32 *n) override { if (!n) return NULL_REF_; *n = ch_count(); return S_OK; }
     HRESULT WINAPI SetChannelVolume(UINT32 i, float v, const GUID *ctx) override
     {
-        if (i >= ch_count() || !vol_ok(v)) return E_INVALIDARG;
-        { tt::ScopedLock l(sess_lock); s_->chvol[i] = v; }
+        if (!vol_ok(v)) return E_INVALIDARG;
+        {
+            tt::ScopedLock l(sess_lock);
+            if (i >= ch_count_locked()) return E_INVALIDARG;
+            s_->chvol[i] = v;
+        }
         changed(i, ctx);
         return S_OK;
     }
     HRESULT WINAPI GetChannelVolume(UINT32 i, float *v) override
     {
         if (!v) return NULL_REF_;
-        if (i >= ch_count()) return E_INVALIDARG;
-        tt::ScopedLock l(sess_lock); *v = s_->chvol[i]; return S_OK;
+        tt::ScopedLock l(sess_lock);
+        if (i >= ch_count_locked()) return E_INVALIDARG;
+        *v = s_->chvol[i];
+        return S_OK;
     }
     HRESULT WINAPI SetAllVolumes(UINT32 n, const float *v, const GUID *ctx) override
     {
         if (!v) return NULL_REF_;
-        if (n != ch_count()) return E_INVALIDARG;
-        for (UINT32 i = 0; i < n; i++) if (!vol_ok(v[i])) return E_INVALIDARG;
-        { tt::ScopedLock l(sess_lock); memcpy(s_->chvol, v, n * sizeof(float)); }
+        {
+            tt::ScopedLock l(sess_lock);
+            if (n != ch_count_locked()) return E_INVALIDARG;
+            for (UINT32 i = 0; i < n; i++) if (!vol_ok(v[i])) return E_INVALIDARG;
+            memcpy(s_->chvol, v, n * sizeof(float));
+        }
         changed((DWORD)-1, ctx);
         return S_OK;
     }
     HRESULT WINAPI GetAllVolumes(UINT32 n, float *v) override
     {
         if (!v) return NULL_REF_;
-        if (n != ch_count()) return E_INVALIDARG;
-        tt::ScopedLock l(sess_lock); memcpy(v, s_->chvol, n * sizeof(float)); return S_OK;
+        tt::ScopedLock l(sess_lock);
+        if (n != ch_count_locked()) return E_INVALIDARG;
+        memcpy(v, s_->chvol, n * sizeof(float));
+        return S_OK;
     }
 };
 

@@ -1032,7 +1032,7 @@ struct TextRenderer final : tt::Com<TextRenderer, IDWriteTextRenderer> {
     ID2D1Brush *brush_of(tt::IUnknown *effect)
     {
         ID2D1Brush *b = nullptr;
-        if (effect && SUCCEEDED(effect->QueryInterface(IID_ID2D1Brush, (void **)&b)) && b) { b->Release(); return b; }
+        if (safe_com_vtable(effect) && SUCCEEDED(effect->QueryInterface(IID_ID2D1Brush, (void **)&b)) && b) { b->Release(); return b; }
         return brush;
     }
     HRESULT WINAPI DrawGlyphRun(void *, FLOAT x, FLOAT y, UINT32 measuring, const DWRITE_GLYPH_RUN *run, const DWRITE_GLYPH_RUN_DESCRIPTION *desc, tt::IUnknown *effect) override

@@ -991,7 +991,7 @@ static WINAPI void *tt_wglCreateContextAttribsARB(HDC dc, void *share_h, const i
      * upgrades a bare 3.1 request to a 4.6 core profile where glGetString(GL_EXTENSIONS) returns NULL. */
     if (api == EGL_OPENGL_API && major == 3 && minor == 1 && !(flags & WGL_CONTEXT_FORWARD_COMPATIBLE_BIT_ARB))
         c = create_ctx(share_h, build_attrs(3, 2, true), api, fmt, &err);
-    if (!c)
+    if (!c && err != ERROR_INVALID_OPERATION_)
         c = create_ctx(share_h, build_attrs(major, minor, false), api, fmt, &err);
     if (!c) { tt_set_last_error(err); return nullptr; }
     return c;

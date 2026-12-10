@@ -4779,7 +4779,7 @@ static HRESULT WINAPI tt_AVIMakeFileFromStreams(IAVIFile_ **ppfile, int nStreams
     std::vector<IAVIStream_ *> vec;
     vec.reserve((size_t)nStreams);
     for (int i = 0; i < nStreams; i++) {
-        if (!ppStreams[i]) return AVIERR_BADHANDLE_;
+        if (!avi_vtable_ok(ppStreams[i])) return AVIERR_BADHANDLE_;
         vec.push_back(ppStreams[i]);
     }
     TmpFileImpl *tf = new (std::nothrow) TmpFileImpl(std::move(vec));
@@ -4842,7 +4842,7 @@ static HRESULT WINAPI tt_AVIClearClipboard(void)
 
 static HRESULT WINAPI tt_AVIPutFileOnClipboard(IAVIFile_ *pfile)
 {
-    if (!pfile) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(pfile)) return AVIERR_BADHANDLE_;
     pfile->AddRef();
     IAVIFile_ *old = nullptr;
     {
@@ -5144,7 +5144,7 @@ static HRESULT WINAPI tt_AVIMakeCompressedStream(IAVIStream_ **ppsCompressed, IA
 {
     if (!ppsCompressed) return AVIERR_BADPARAM_;
     *ppsCompressed = nullptr;
-    if (!ppsSource) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(ppsSource)) return AVIERR_BADHANDLE_;
     (void)pclsidHandler;
     if (lpOptions && lpOptions->fccHandler != 0 && lpOptions->fccHandler != COMPTYPE_DIB &&
         lpOptions->fccHandler != make_fourcc('N', 'O', 'N', 'E'))
@@ -5164,7 +5164,7 @@ static INT_PTR WINAPI tt_AVISaveOptions(HANDLE hwnd, UINT uFlags, int nStreams, 
     for (int i = 0; i < nStreams; i++) {
         if (plpOptions[i]) {
             AVISTREAMINFOW_ si{};
-            if (ppavi[i] && ppavi[i]->Info(&si, sizeof si) == AVIERR_OK_) {
+            if (avi_vtable_ok(ppavi[i]) && ppavi[i]->Info(&si, sizeof si) == AVIERR_OK_) {
                 plpOptions[i]->fccType = si.fccType;
                 if (plpOptions[i]->fccHandler == 0 && si.fccType == STREAMTYPE_VIDEO)
                     plpOptions[i]->fccHandler = COMPTYPE_DIB;
@@ -5203,7 +5203,7 @@ static HRESULT WINAPI tt_AVISaveVW(const WCHAR *szFile, GUID *pclsidHandler, AVI
     if (!szFile || !szFile[0] || nStreams <= 0 || (size_t)nStreams > MAX_STREAMS || !ppavi)
         return AVIERR_BADPARAM_;
     for (int i = 0; i < nStreams; i++) {
-        if (!ppavi[i]) return AVIERR_BADHANDLE_;
+        if (!avi_vtable_ok(ppavi[i])) return AVIERR_BADHANDLE_;
     }
 
     IAVIFile_ *out_file = nullptr;
@@ -5352,7 +5352,7 @@ static HRESULT CDECL tt_AVISaveA(const char *szFile, GUID *pclsidHandler, AVISAV
 
 static IGetFrame_ *WINAPI tt_AVIStreamGetFrameOpen(IAVIStream_ *pavi, BITMAPINFOHEADER_ *lpbiWanted)
 {
-    if (!pavi) return nullptr;
+    if (!avi_vtable_ok(pavi)) return nullptr;
     AviGetFrameImpl *gf = new (std::nothrow) AviGetFrameImpl(pavi);
     if (!gf) return nullptr;
     if (gf->SetFormat(lpbiWanted, nullptr, 0, 0, -1, -1) != AVIERR_OK_) {
@@ -5364,13 +5364,14 @@ static IGetFrame_ *WINAPI tt_AVIStreamGetFrameOpen(IAVIStream_ *pavi, BITMAPINFO
 
 static void *WINAPI tt_AVIStreamGetFrame(IGetFrame_ *pg, LONG lPos)
 {
-    if (!pg) return nullptr;
+    if (!avi_vtable_ok(pg)) return nullptr;
     return pg->GetFrame(lPos);
 }
 
 static HRESULT WINAPI tt_AVIStreamGetFrameClose(IGetFrame_ *pg)
 {
     if (!pg) return AVIERR_OK_;
+    if (!avi_vtable_ok(pg)) return AVIERR_BADHANDLE_;
     pg->Release();
     return AVIERR_OK_;
 }
@@ -5381,6 +5382,7 @@ static HRESULT WINAPI tt_CreateEditableStream(IAVIStream_ **ppsEditable, IAVIStr
 {
     if (!ppsEditable) return AVIERR_BADPARAM_;
     *ppsEditable = nullptr;
+    if (psSource && !avi_vtable_ok(psSource)) return AVIERR_BADHANDLE_;
     EditableStreamImpl *es = new (std::nothrow) EditableStreamImpl();
     if (!es) return AVIERR_MEMORY_;
     HRESULT hr = es->init_from_source(psSource);
@@ -5394,7 +5396,7 @@ static HRESULT WINAPI tt_CreateEditableStream(IAVIStream_ **ppsEditable, IAVIStr
 
 static HRESULT WINAPI tt_EditStreamClone(IAVIStream_ *pavi, IAVIStream_ **ppResult)
 {
-    if (!pavi) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
     if (!ppResult) return AVIERR_BADPARAM_;
     IAVIEditStream_ *ed = nullptr;
     if (pavi->QueryInterface(IID_IAVIEditStream_, (void **)&ed) != S_OK || !ed)
@@ -5406,7 +5408,7 @@ static HRESULT WINAPI tt_EditStreamClone(IAVIStream_ *pavi, IAVIStream_ **ppResu
 
 static HRESULT WINAPI tt_EditStreamCopy(IAVIStream_ *pavi, LONG *plStart, LONG *plLength, IAVIStream_ **ppResult)
 {
-    if (!pavi) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
     if (!plStart || !plLength || !ppResult) return AVIERR_BADPARAM_;
     IAVIEditStream_ *ed = nullptr;
     if (pavi->QueryInterface(IID_IAVIEditStream_, (void **)&ed) != S_OK || !ed)
@@ -5418,7 +5420,7 @@ static HRESULT WINAPI tt_EditStreamCopy(IAVIStream_ *pavi, LONG *plStart, LONG *
 
 static HRESULT WINAPI tt_EditStreamCut(IAVIStream_ *pavi, LONG *plStart, LONG *plLength, IAVIStream_ **ppResult)
 {
-    if (!pavi) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
     if (!plStart || !plLength) return AVIERR_BADPARAM_;
     IAVIEditStream_ *ed = nullptr;
     if (pavi->QueryInterface(IID_IAVIEditStream_, (void **)&ed) != S_OK || !ed)
@@ -5430,7 +5432,8 @@ static HRESULT WINAPI tt_EditStreamCut(IAVIStream_ *pavi, LONG *plStart, LONG *p
 
 static HRESULT WINAPI tt_EditStreamPaste(IAVIStream_ *pavi, LONG *plPos, LONG *plLength, IAVIStream_ *pstream, LONG lStart, LONG lEnd)
 {
-    if (!pavi) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
+    if (pstream && !avi_vtable_ok(pstream)) return AVIERR_BADHANDLE_;
     if (!plPos) return AVIERR_BADPARAM_;
     IAVIEditStream_ *ed = nullptr;
     if (pavi->QueryInterface(IID_IAVIEditStream_, (void **)&ed) != S_OK || !ed)
@@ -5442,7 +5445,7 @@ static HRESULT WINAPI tt_EditStreamPaste(IAVIStream_ *pavi, LONG *plPos, LONG *p
 
 static HRESULT WINAPI tt_EditStreamSetInfoW(IAVIStream_ *pavi, AVISTREAMINFOW_ *lpInfo, LONG cbInfo)
 {
-    if (!pavi) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
     if (!lpInfo) return AVIERR_BADPARAM_;
     if (cbInfo < (LONG)sizeof(AVISTREAMINFOW_)) return AVIERR_BADSIZE_;
     IAVIEditStream_ *ed = nullptr;
@@ -5456,7 +5459,7 @@ static HRESULT WINAPI tt_EditStreamSetInfoW(IAVIStream_ *pavi, AVISTREAMINFOW_ *
 
 static HRESULT WINAPI tt_EditStreamSetInfoA(IAVIStream_ *pavi, AVISTREAMINFOA_ *lpInfo, LONG cbInfo)
 {
-    if (!pavi) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
     if (!lpInfo) return AVIERR_BADPARAM_;
     if (cbInfo < (LONG)sizeof(AVISTREAMINFOA_)) return AVIERR_BADSIZE_;
     AVISTREAMINFOW_ w{};
@@ -5466,7 +5469,7 @@ static HRESULT WINAPI tt_EditStreamSetInfoA(IAVIStream_ *pavi, AVISTREAMINFOA_ *
 
 static HRESULT WINAPI tt_EditStreamSetNameW(IAVIStream_ *pavi, const WCHAR *lpszName)
 {
-    if (!pavi) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
     if (!lpszName) return AVIERR_BADPARAM_;
     AVISTREAMINFOW_ si{};
     HRESULT hr = pavi->Info(&si, sizeof si);
@@ -5477,7 +5480,7 @@ static HRESULT WINAPI tt_EditStreamSetNameW(IAVIStream_ *pavi, const WCHAR *lpsz
 
 static HRESULT WINAPI tt_EditStreamSetNameA(IAVIStream_ *pavi, const char *lpszName)
 {
-    if (!pavi) return AVIERR_BADHANDLE_;
+    if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
     if (!lpszName) return AVIERR_BADPARAM_;
     WCHAR *w = tt_acp2w(lpszName, -1);
     if (!w) return AVIERR_MEMORY_;

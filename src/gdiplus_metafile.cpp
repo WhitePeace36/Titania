@@ -443,19 +443,18 @@ static GpStatus record(const WCHAR *file, IStream_ *stream, HDC ref, INT type, c
         memcpy(h.u.Emf + 72, dev, 8);
         memcpy(h.u.Emf + 80, mm, 8);
     }
+    /* Allocate metafile before CreateEnhMetaFileW so OOM never leaves a 0-record EMF file on disk. */
+    GpBitmap *b = nullptr;
+    GpStatus st = new_metafile(nullptr, h, MetafileTypeEmf, &b);
+    if (st != Ok) return st;
     /* Create the EMF recording DC now while ref is guaranteed alive (Windows allows DeleteDC(ref) immediately after). */
     HDC rec_dc = g.CreateEnhMetaFileW(ref, file, &frame, desc);
-    if (!rec_dc) return InvalidParameter;
-    GpStatus st = new_metafile(nullptr, h, MetafileTypeEmf, out);
-    if (st != Ok) {
-        HANDLE eh = g.CloseEnhMetaFile(rec_dc);
-        if (eh) g.DeleteEnhMetaFile(eh);
-        return st;
-    }
-    GpMeta *m = (*out)->meta;
+    if (!rec_dc) { delete b; return InvalidParameter; }
+    GpMeta *m = b->meta;
     m->recording = true; m->rec_dc = rec_dc; m->frame = frame;
     if (stream) { stream->AddRef(); m->stream = stream; }
-    (*out)->flags &= ~0x40000u;
+    b->flags &= ~0x40000u;
+    *out = b;
     return Ok;
 }
 static GpRectF rectf(const GpRect *r) { return GpRectF{ (REAL)r->X, (REAL)r->Y, (REAL)r->Width, (REAL)r->Height }; }
