@@ -1087,9 +1087,60 @@ static bool actctx_keyed_data_ok(DWORD flags, const void *ext, void *data, ULONG
     return true;
 }
 
-/* Section 2 (DLL redirection): a file name that an assembly of the active context (or of the
- * program's manifest) holds, or that the loader bound through a DLL's own manifest. The other
- * sections have no entries. */
+/* Window class redirection (section 3) for Microsoft.Windows.Common-Controls 6.0 */
+struct wndclass_redirect_data {
+    ULONG size;
+    DWORD res;
+    ULONG name_len;
+    ULONG name_offset;
+    ULONG module_len;
+    ULONG module_offset;
+};
+static_assert(sizeof(wndclass_redirect_data) == 24, "wndclass_redirect_data ABI");
+
+struct wndclass_redirect_entry {
+    std::string lower_name;
+    std::vector<uint8_t> blob;
+};
+
+static const std::vector<wndclass_redirect_entry> &comctl_wndclass_table()
+{
+    static const std::vector<wndclass_redirect_entry> tbl = []() {
+        static const char *const classes[] = {
+            "Button", "ComboBox", "ComboLBox", "Edit", "ListBox", "ScrollBar", "Static",
+            "ComboBoxEx32", "msctls_hotkey32", "msctls_progress32", "msctls_statusbar32",
+            "msctls_trackbar32", "msctls_updown32", "NativeFontCtl", "ReBarWindow32",
+            "SysAnimate32", "SysDateTimePick32", "SysHeader32", "SysIPAddress32", "SysLink",
+            "SysListView32", "SysMonthCal32", "SysPager", "SysTabControl32", "SysTreeView32",
+            "ToolbarWindow32", "tooltips_class32",
+        };
+        static const char mod_name[] = "comctl32.dll";
+        std::vector<wndclass_redirect_entry> out;
+        out.reserve(sizeof(classes) / sizeof(classes[0]));
+        for (const char *cls : classes) {
+            std::string ver_name = std::string(TT_COMCTL_ASM_VERSION "!") + cls;
+            ULONG name_bytes = (ULONG)(ver_name.size() * sizeof(WCHAR));
+            ULONG mod_bytes = (ULONG)((sizeof(mod_name) - 1) * sizeof(WCHAR));
+            ULONG name_off = (ULONG)sizeof(wndclass_redirect_data);
+            ULONG mod_off = name_off + name_bytes + sizeof(WCHAR);
+            ULONG total = mod_off + mod_bytes + sizeof(WCHAR);
+            wndclass_redirect_entry e;
+            e.lower_name = lower(cls);
+            e.blob.resize(total, 0);
+            wndclass_redirect_data hdr = { (ULONG)sizeof(wndclass_redirect_data), 0, name_bytes, name_off, mod_bytes, mod_off };
+            memcpy(e.blob.data(), &hdr, sizeof hdr);
+            WCHAR *dst_name = (WCHAR *)(e.blob.data() + name_off);
+            for (size_t i = 0; i < ver_name.size(); i++) dst_name[i] = (WCHAR)(unsigned char)ver_name[i];
+            WCHAR *dst_mod = (WCHAR *)(e.blob.data() + mod_off);
+            for (size_t i = 0; i < sizeof(mod_name) - 1; i++) dst_mod[i] = (WCHAR)(unsigned char)mod_name[i];
+            out.push_back(std::move(e));
+        }
+        return out;
+    }();
+    return tbl;
+}
+
+/* Section 2 (DLL redirection) and Section 3 (Window class redirection for comctl32 v6). */
 static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULONG id, LPCWSTR str, void *data)
 {
     ULONG size = 0;
@@ -1097,7 +1148,11 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
     size_t slen = 0;
     if (!tt_safe_strnlen(str, sizeof(WCHAR), 32768, &slen) || slen >= 32768) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (!actctx_keyed_data_ok(flags, ext, data, &size)) return FALSE;
-    if (ext || id != 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */) { tt_set_last_error(id >= 1 && id <= 11 ? ERROR_SXS_KEY_NOT_FOUND : ERROR_SXS_SECTION_NOT_FOUND); return FALSE; }
+    if (ext || (id != 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */ &&
+                id != 3 /* ACTIVATION_CONTEXT_SECTION_WINDOW_CLASS_REDIRECTION */)) {
+        tt_set_last_error(id >= 1 && id <= 11 ? ERROR_SXS_KEY_NOT_FOUND : ERROR_SXS_SECTION_NOT_FOUND);
+        return FALSE;
+    }
     std::vector<WCHAR> wbuf(slen + 1);
     if (slen) memcpy(wbuf.data(), str, slen * sizeof(WCHAR));
     wbuf[slen] = 0;
@@ -1106,23 +1161,39 @@ static WINAPI BOOL tt_FindActCtxSectionStringW(DWORD flags, const void *ext, ULO
     actctx *c = act_depth ? act_stack[act_depth - 1].ctx : nullptr, *owner = nullptr;
     ULONG roster = 0;
     bool found = false;
+    const void *lp_data = (const void *)dll_redirection;
+    ULONG data_len = (ULONG)sizeof dll_redirection;
+
+    const std::string target_dll = (id == 3) ? std::string("comctl32.dll") : lname;
+    const wndclass_redirect_entry *wc_entry = nullptr;
+    if (id == 3) {
+        for (const auto &e : comctl_wndclass_table()) {
+            if (e.lower_name == lname) { wc_entry = &e; break; }
+        }
+        if (!wc_entry) { tt_set_last_error(ERROR_SXS_KEY_NOT_FOUND); return FALSE; }
+    }
+
     pthread_mutex_lock(&sxs_lock);
     auto in = [&](const sxs_set &set) {
         for (size_t i = 0; i < set.asms.size(); i++)
-            for (const std::string &f : set.asms[i].files) if (f == lname) { roster = (ULONG)i + 2; return true; }   /* 1 is the manifest's own assembly */
+            for (const std::string &f : set.asms[i].files) if (f == target_dll) { roster = (ULONG)i + 2; return true; }   /* 1 is the manifest's own assembly */
         return false;
     };
     if (c && in(ctx_sxs(c))) { found = true; owner = c; }
     if (!found && tt_main_module && in(process_sxs())) found = true;
-    if (!found && bound_names().count(lname)) { found = true; roster = 2; }
+    if (!found && id == 2 && bound_names().count(lname)) { found = true; roster = 2; }
     pthread_mutex_unlock(&sxs_lock);
     if (!found) { tt_set_last_error(ERROR_SXS_KEY_NOT_FOUND); return FALSE; }
+    if (id == 3) {
+        lp_data = wc_entry->blob.data();
+        data_len = (ULONG)wc_entry->blob.size();
+    }
     KEYED_DATA out = {};
     ULONG fill = size < sizeof out ? size : (ULONG)sizeof out;
     out.cbSize = fill;
     out.ulDataFormatVersion = 1;
-    out.lpData = (void *)dll_redirection; out.ulLength = sizeof dll_redirection;
-    out.lpSectionBase = (void *)dll_redirection; out.ulSectionTotalLength = sizeof dll_redirection;
+    out.lpData = (void *)lp_data; out.ulLength = data_len;
+    out.lpSectionBase = (void *)lp_data; out.ulSectionTotalLength = data_len;
     if (size >= offsetof(KEYED_DATA, hActCtx) + sizeof(HANDLE) && (flags & FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX)) {
         if (owner) __atomic_add_fetch(&owner->refs, 1, __ATOMIC_ACQ_REL);   /* the frame holds one: safe; the caller releases this one */
         out.hActCtx = (HANDLE)owner;

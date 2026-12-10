@@ -338,6 +338,19 @@ WNDPROC tt_user32::dual_proc(WNDPROC p, bool unicode)
         return unicode ? pe_defproc(PE_DEFWND_W, tt_DefWindowProcW) : pe_defproc(PE_DEFWND_A, tt_DefWindowProcA);
     return p;
 }
+/* SxS versioned class names (e.g. "6.0.19041.3636!Button") resolve to the unversioned class name */
+static const WCHAR *unversion_class_name(const WCHAR *name)
+{
+    if (!name || name[0] < '0' || name[0] > '9') return nullptr;
+    const WCHAR *p = name;
+    bool has_dot = false;
+    while (*p && *p != '!') {
+        if (*p == '.') has_dot = true;
+        else if (*p < '0' || *p > '9') return nullptr;
+        p++;
+    }
+    return (has_dot && *p == '!' && p[1]) ? (p + 1) : nullptr;
+}
 tt_class *tt_user32::find_or_system_class(const class_key &k, bool any, tt_class *copy)
 {
     auto find = [&](bool any_module) {
@@ -348,6 +361,8 @@ tt_class *tt_user32::find_or_system_class(const class_key &k, bool any, tt_class
         return c;
     };
     if (tt_class *c = find(false)) return c;
+    if (const WCHAR *base = unversion_class_name(k.name))
+        return find_or_system_class(class_key(base, true, k.inst), any, copy);
     const WCHAR *n = k.name;
     int extra = 0, kind = -1; UINT style = 0;
     WNDPROC proc = tt_system_class_proc(n, &extra, &style, &kind);
