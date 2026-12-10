@@ -524,7 +524,7 @@ static DWORD delete_item(op_state &o, const ws &p, DWORD a)
     if (a != NO_ATTR && (a & FA_RO) && !(a & FA_REPARSE)) {
         std::string up = ux(p);
         struct stat pst;
-        if (up.empty() || lstat(up.c_str(), &pst) || !S_ISLNK(pst.st_mode)) {
+        if (!up.empty() && !lstat(up.c_str(), &pst) && S_ISREG(pst.st_mode)) {
             K().SetFileAttributesW(W(p), a & ~FA_RO);
             if (K().DeleteFileW(W(p))) return 0;
             e = last_error();
@@ -808,9 +808,13 @@ static DWORD copy_file(op_state &o, const ws &src, ws target)
          * e.g. a runner's d3d11.dll other prefixes share (review 227 L1) */
         std::string ut = ux(target);
         struct stat st;
-        if (!lstat(ut.c_str(), &st) && S_ISLNK(st.st_mode)) {
-            if (unlink(ut.c_str())) return fail(o, target, tt_errno_to_win(errno));
-        } else if ((ta = attrs(target)) != NO_ATTR && (ta & FA_RO)) K().SetFileAttributesW(W(target), ta & ~FA_RO);
+        if (!ut.empty() && !lstat(ut.c_str(), &st)) {
+            if (S_ISLNK(st.st_mode)) {
+                if (unlink(ut.c_str())) return fail(o, target, tt_errno_to_win(errno));
+            } else if (S_ISREG(st.st_mode) && (ta = attrs(target)) != NO_ATTR && (ta & FA_RO)) {
+                K().SetFileAttributesW(W(target), ta & ~FA_RO);
+            }
+        }
     }
     if (K().CopyFileExW(W(src), W(target), nullptr, nullptr, nullptr, 0)) return 0;
     return fail(o, src, last_error());
@@ -852,7 +856,7 @@ static DWORD move_item(op_state &o, const ws &src, DWORD a, ws target, bool top)
         std::string ut = ux(target);
         if (ta == NO_ATTR && dir_link(ut)) unlink(ut.c_str());   /* a dangling link: the rename would not replace it (L7) */
         struct stat tst;
-        if (ta != NO_ATTR && !(ta & FA_DIR) && (ta & FA_RO) && (lstat(ut.c_str(), &tst) || !S_ISLNK(tst.st_mode)))
+        if (ta != NO_ATTR && !(ta & FA_DIR) && (ta & FA_RO) && !ut.empty() && !lstat(ut.c_str(), &tst) && S_ISREG(tst.st_mode))
             K().SetFileAttributesW(W(target), ta & ~FA_RO);
     }
     if (dir || link) tt_shortcuts_changed_unix(nullptr);

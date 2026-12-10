@@ -2468,15 +2468,15 @@ public:
     }
 };
 
-static bool is_unix_symlink_path(const std::u16string &path)
+static bool is_regular_unix_file(const std::u16string &path)
 {
     tt::U8 u8(reinterpret_cast<const WCHAR *>(path.c_str()));
     char *u = u8.c_str() ? tt_win_to_unix(u8.c_str()) : nullptr;
     if (!u) return false;
     struct stat st;
-    bool sym = !lstat(u, &st) && S_ISLNK(st.st_mode);
+    bool reg = !lstat(u, &st) && S_ISREG(st.st_mode);
     free(u);
-    return sym;
+    return reg;
 }
 
 /* Try DeleteFileW first so file symlinks unlink directly without mutating the target's read-only bit (rev-590 L2/L5, rev-601 L2-R) */
@@ -2490,7 +2490,7 @@ static bool fso_delete_file(const std::u16string &path, bool force)
     auto sfa = lookup_fn<BOOL (WINAPI *)(const WCHAR *, DWORD)>("kernel32", "SetFileAttributesW");
     if (!gfa || !sfa) return false;
     DWORD a = gfa(reinterpret_cast<const WCHAR *>(path.c_str()));
-    if (a == ~0u || !(a & 0x01u) || (a & 0x10u) || (a & 0x400u) || is_unix_symlink_path(path)) return false;
+    if (a == ~0u || !(a & 0x01u) || (a & 0x10u) || (a & 0x400u) || !is_regular_unix_file(path)) return false;
     sfa(reinterpret_cast<const WCHAR *>(path.c_str()), a & ~0x01u);
     if (df(reinterpret_cast<const WCHAR *>(path.c_str()))) return true;
     sfa(reinterpret_cast<const WCHAR *>(path.c_str()), a);

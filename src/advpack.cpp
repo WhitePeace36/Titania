@@ -864,9 +864,9 @@ LONG delnode_recurse(const ustr &path, DWORD flags, bool is_root)
         tt::U8 u8(wc(path));
         char *u = u8.c_str() ? tt_win_to_unix(u8.c_str()) : nullptr;
         struct stat st;
-        bool sym = u && !lstat(u, &st) && S_ISLNK(st.st_mode);
+        bool reg = u && !lstat(u, &st) && S_ISREG(st.st_mode);
         free(u);
-        if (sym) return HR_E_FAIL;
+        if (!reg) return HR_E_FAIL;
         set_attr(wc(path), attr & ~1u);
         if (del_file(wc(path))) return HR_S_OK;
         set_attr(wc(path), attr);
