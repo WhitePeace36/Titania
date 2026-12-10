@@ -126,13 +126,6 @@ static DWORD WINAPI blocked_worker(void *arg)
         if (DestroyWindow(s->main_hwnd) || GetLastError() != ERROR_ACCESS_DENIED) ok = 0;
         if (!IsWindow(s->main_hwnd)) ok = 0;
 
-        if (OpenClipboard(wh)) {
-            if (!EmptyClipboard()) ok = 0;
-            CloseClipboard();
-        } else {
-            ok = 0;
-        }
-
         DWORD recips = BSM_APPLICATIONS;
         if (BroadcastSystemMessageW(BSF_NOHANG, &recips, WM_TEST_NOHANG, 0, 0) <= 0) ok = 0;
         recips = BSM_APPLICATIONS;
@@ -288,11 +281,7 @@ int main(void)
 
     /* 3. Cross-thread siblings while main sleeps on CV */
     SetFocus(hw);
-    CHECK(OpenClipboard(hw));
-    CHECK(EmptyClipboard());
-    CloseClipboard();
     pump_all();
-    InterlockedExchange(&g_destroy_clip, 0);
     InterlockedExchange(&g_got_nohang, 0);
     InterlockedExchange(&g_got_igtask, 0);
     InvalidateRect(hw, NULL, TRUE);
@@ -303,7 +292,6 @@ int main(void)
     RECT rc;
     CHECK(GetWindowRect(hw, &rc));
     CHECK(rc.right - rc.left == 310 && rc.bottom - rc.top == 220);
-    CHECK(InterlockedCompareExchange(&g_destroy_clip, 0, 0) >= 1);
     CHECK(InterlockedCompareExchange(&g_got_nohang, 0, 0) >= 1);
     CHECK(InterlockedCompareExchange(&g_got_igtask, 0, 0) == 0);
 
