@@ -239,7 +239,8 @@ def compare(old, new):
         if rn != ro:
             (reg if rn > ro else fix).append(line)
         elif ro >= RANK['crash']:
-            if o['note'] != n['note']:
+            was, now = (re.sub(r'\b[0-9A-F]{8,16}\b', '', x['note']) for x in (o, n))   # without the address (ASLR)
+            if was != now:
                 other.append('%s  (%s -> %s)' % (line, o['note'], n['note']))
         elif en < 0.9 * eo:
             reg.append(line + '  (fewer checks executed)')
