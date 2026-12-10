@@ -516,6 +516,7 @@ static WINAPI BOOL tt_CryptGenKey(ULONG_PTR h, DWORD a, DWORD f, ULONG_PTR *out)
 static WINAPI BOOL tt_CryptGetUserKey(ULONG_PTR h, DWORD spec, ULONG_PTR *out)
 {
     auto p = as_prov(h);
+    if (out && !tt_mem_writable(out, sizeof *out)) return fail(ERROR_INVALID_PARAMETER);
     if (out) *out = 0;
     if (!p) return fail(ERROR_INVALID_PARAMETER);
     if (!out) return fail(ERROR_INVALID_PARAMETER);
@@ -538,7 +539,7 @@ static WINAPI BOOL tt_CryptDuplicateKey(ULONG_PTR kk, DWORD *res, DWORD flags, U
     auto k = as_ckey(kk);
     if (!k) return fail(ERROR_INVALID_PARAMETER);
     if (res || flags) return fail(ERROR_INVALID_PARAMETER);
-    if (!out) return fail(ERROR_INVALID_PARAMETER);
+    if (!out || !tt_mem_writable(out, sizeof *out)) return fail(ERROR_INVALID_PARAMETER);
     capi_key *n = capi_reg(k->clone());
     *out = (ULONG_PTR)n;
     return TRUE;
@@ -562,7 +563,7 @@ static WINAPI BOOL tt_CryptImportKey(ULONG_PTR h, const BYTE *data, DWORD len, U
         return TRUE;
     }
     case 7: {   /* PRIVATEKEYBLOB: into the container */
-        if (pub) return fail(NTE_BAD_KEY);   /* encrypted private blobs: not supported */
+        if (pub) return fail(as_ckey(pub) ? NTE_BAD_KEY : (HRESULT)ERROR_INVALID_PARAMETER);   /* encrypted private blobs: not supported */
         if (algid != CALG_RSA_KEYX_ && algid != CALG_RSA_SIGN_) return fail(NTE_BAD_ALGID);
         DWORD err = 0;
         EVP_PKEY *k = from_private_blob(data, len, &err);
@@ -576,7 +577,7 @@ static WINAPI BOOL tt_CryptImportKey(ULONG_PTR h, const BYTE *data, DWORD len, U
     case 1: {   /* SIMPLEBLOB: a session key encrypted with an exchange key */
         if (len < 12) return fail(NTE_BAD_DATA_);
         auto x = pub ? as_ckey(pub) : capi_ref<capi_key>();
-        if (pub && !x) return fail(NTE_BAD_KEY);
+        if (pub && !x) return fail(ERROR_INVALID_PARAMETER);
         EVP_PKEY *kx = nullptr;
         if (x) {
             kx = x->pk;
@@ -605,6 +606,7 @@ static WINAPI BOOL tt_CryptExportKey(ULONG_PTR kk, ULONG_PTR e, DWORD type, DWOR
     auto k = as_ckey(kk);
     if (!k) return fail(ERROR_INVALID_PARAMETER);
     if (!l) return fail(ERROR_INVALID_PARAMETER);
+    if (e && !as_ckey(e)) return fail(ERROR_INVALID_PARAMETER);
     if (k->pk) {
         std::vector<BYTE> b;
         if (type == 6 /* PUBLICKEYBLOB */) { if (e) return fail(NTE_BAD_KEY); b = cr::rsa_pubkeyblob(k->pk, k->algid); }
@@ -666,7 +668,7 @@ static WINAPI BOOL tt_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f
     if (ml && !tt_mem_writable(d, ml)) return fail(ERROR_INVALID_PARAMETER);
     auto h = hh ? as_chash(hh) : capi_ref<capi_hash>();
     if (hh && !h) return fail(ERROR_INVALID_PARAMETER);
-    if (hh && (!h || !capi_start(h.get()) || !h->h.update(d, *l))) return fail(NTE_BAD_HASH);
+    if (hh && (!capi_start(h.get()) || !h->h.update(d, *l))) return fail(NTE_BAD_HASH);
     std::vector<BYTE> out;
     if (!rsa_op(k->pk, true, oaep, d, *l, out)) return fail(NTE_BAD_DATA_);
     std::vector<BYTE> r = rev(out.data(), out.size());
@@ -678,6 +680,8 @@ static WINAPI BOOL tt_CryptDecrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f
     auto k = as_ckey(kk);
     if (!k || !k->pk) return sym_CryptDecrypt(kk, hh, fin, f, d, l);
     if (!l || !d) return fail(ERROR_INVALID_PARAMETER);
+    auto h = hh ? as_chash(hh) : capi_ref<capi_hash>();
+    if (hh && !h) return fail(ERROR_INVALID_PARAMETER);
     if (k->algid != CALG_RSA_KEYX_ || !has_private(k->pk)) return fail(NTE_BAD_KEY);
     if (!fin) return fail(NTE_BAD_DATA_);
     if (*l != (rsa_bits(k->pk) + 7) / 8) return fail(NTE_BAD_DATA_);
@@ -685,9 +689,7 @@ static WINAPI BOOL tt_CryptDecrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f
     std::vector<BYTE> in = rev(d, *l), out;
     if (!rsa_op(k->pk, false, f & 0x40, in.data(), in.size(), out)) return fail(NTE_BAD_DATA_);
     memcpy(d, out.data(), out.size()); *l = (DWORD)out.size();
-    auto h = hh ? as_chash(hh) : capi_ref<capi_hash>();
-    if (hh && !h) return fail(ERROR_INVALID_PARAMETER);
-    if (hh && (!h || !capi_start(h.get()) || !h->h.update(d, *l))) return fail(NTE_BAD_HASH);
+    if (hh && (!capi_start(h.get()) || !h->h.update(d, *l))) return fail(NTE_BAD_HASH);
     return TRUE;
 }
 

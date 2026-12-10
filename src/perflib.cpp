@@ -420,6 +420,11 @@ static void fill_perf_timestamps(PerfDataHeader &hdr)
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     hdr.PerfTime100NSec = (LONGLONG)ts.tv_sec * 10000000LL + (LONGLONG)(ts.tv_nsec / 100) + 116444736000000000LL;
+    if (tt_kuser_mapped) {   /* NtQuerySystemTime's clock, which programs compare it with */
+        hdr.PerfTime100NSec = (LONGLONG)tt_kuser_system_time();
+        ts.tv_sec = (time_t)((hdr.PerfTime100NSec - 116444736000000000LL) / 10000000);
+        ts.tv_nsec = (long)((hdr.PerfTime100NSec - 116444736000000000LL) % 10000000 * 100);
+    }
     struct tm tm_utc = {};
     if (gmtime_r(&ts.tv_sec, &tm_utc)) {
         hdr.SystemTime.wYear = (WORD)(tm_utc.tm_year + 1900);

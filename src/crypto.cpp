@@ -275,7 +275,8 @@ BOOL capi_destroy_key(ULONG_PTR hk, const uint64_t *req_prov_id)
         tt::ScopedLock l(capi_live_lock);
         if (!hk || !capi_live || !capi_live->count((const void *)hk)) return fail(req_prov_id ? NTE_BAD_KEY : ERROR_INVALID_PARAMETER);
         k = (capi_key *)hk;
-        if (k->magic != CAPI_KEY_MAGIC || (req_prov_id && k->prov_id != *req_prov_id)) return fail(NTE_BAD_KEY);
+        if (k->magic != CAPI_KEY_MAGIC) return fail(req_prov_id ? NTE_BAD_KEY : ERROR_INVALID_PARAMETER);
+        if (req_prov_id && k->prov_id != *req_prov_id) return fail(NTE_BAD_KEY);
         capi_live->erase(k);
     }
     capi_put(k);
@@ -288,7 +289,8 @@ BOOL capi_destroy_hash(ULONG_PTR hh, const uint64_t *req_prov_id)
         tt::ScopedLock l(capi_live_lock);
         if (!hh || !capi_live || !capi_live->count((const void *)hh)) return fail(req_prov_id ? NTE_BAD_HASH : ERROR_INVALID_PARAMETER);
         h = (capi_hash *)hh;
-        if (h->magic != CAPI_HASH_MAGIC || (req_prov_id && h->prov_id != *req_prov_id)) return fail(NTE_BAD_HASH);
+        if (h->magic != CAPI_HASH_MAGIC) return fail(req_prov_id ? NTE_BAD_HASH : ERROR_INVALID_PARAMETER);
+        if (req_prov_id && h->prov_id != *req_prov_id) return fail(NTE_BAD_HASH);
         capi_live->erase(h);
     }
     capi_put(h);
@@ -686,7 +688,7 @@ static WINAPI BOOL tt_CryptCreateHash(ULONG_PTR prov, DWORD algid, ULONG_PTR key
     if (algid != 0x8009 && !md_by_algid(algid, NULL)) return fail(NTE_BAD_ALGID);
     if (algid != 0x8009 && key) return fail(NTE_BAD_KEY);
     auto k = algid == 0x8009 ? as_ckey(key) : capi_ref<capi_key>();
-    if (algid == 0x8009 && !k) return fail(NTE_BAD_KEY);
+    if (algid == 0x8009 && !k) return fail(key ? (HRESULT)ERROR_INVALID_PARAMETER : NTE_BAD_KEY);
     capi_hash *h = new capi_hash();
     h->algid = algid;
     if (k) { h->hmac_key = k->key; h->has_hmac_key = true; }
@@ -737,7 +739,7 @@ static WINAPI BOOL tt_CryptHashSessionKey(ULONG_PTR hh, ULONG_PTR hk, DWORD flag
     if (!h) return fail(ERROR_INVALID_PARAMETER);
     auto k = as_ckey(hk);
     if (!k) return fail(ERROR_INVALID_PARAMETER);
-    if (!k || k->pk || k->key.empty() || (k->algid & 0xE000u) != 0x6000u /* ALG_CLASS_DATA_ENCRYPT */)
+    if (k->pk || k->key.empty() || (k->algid & 0xE000u) != 0x6000u /* ALG_CLASS_DATA_ENCRYPT */)
         return fail(NTE_BAD_KEY);
     if (flags & ~1u /* CRYPT_LITTLE_ENDIAN */) return fail(NTE_BAD_FLAGS);
     if (!capi_start(h.get())) return fail(NTE_BAD_HASH);
@@ -783,7 +785,7 @@ static WINAPI BOOL tt_CryptDuplicateHash(ULONG_PTR hh, DWORD *res, DWORD flags, 
 {
     (void)res; (void)flags;
     auto h = as_chash(hh);
-    if (!h || !out) return fail(ERROR_INVALID_PARAMETER);
+    if (!h || !out || !tt_mem_writable(out, sizeof *out)) return fail(ERROR_INVALID_PARAMETER);
     capi_hash *n = new capi_hash(); n->algid = h->algid; n->hmac_key = h->hmac_key; n->has_hmac_key = h->has_hmac_key; n->prov = h->prov; n->prov_id = h->prov_id; if (n->prov) n->prov->refs.fetch_add(1, std::memory_order_relaxed); n->hmac_algid = h->hmac_algid; n->started = h->started;
     hasher *c = h->h.clone();
     std::swap(n->h.md, c->md); std::swap(n->h.mac, c->mac); n->h.type = c->type; n->h.done = c->done; memcpy(n->h.value, c->value, sizeof c->value); n->h.vlen = c->vlen;
@@ -936,8 +938,7 @@ static WINAPI BOOL tt_CryptDeriveKey(ULONG_PTR p, DWORD a, ULONG_PTR hh, DWORD f
     auto h = as_chash(hh);
     BOOL r;
     if (!pv) r = fail(ERROR_INVALID_PARAMETER);
-    else if (!h) r = fail(NTE_BAD_HASH);
-    else if (!k) r = fail(ERROR_INVALID_PARAMETER);
+    else if (!h || !k) r = fail(ERROR_INVALID_PARAMETER);
     else if (!sym_alg(a)) r = fail(NTE_BAD_ALGID);
     else if (!sym_keylen(a, f, pv->base)) r = fail(NTE_BAD_FLAGS);
     else if (!capi_start(h.get()) || !h->h.finish()) r = fail(NTE_BAD_HASH);
@@ -999,6 +1000,7 @@ static WINAPI BOOL sym_CryptDecrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD 
     if (hh && !h) return fail(ERROR_INVALID_PARAMETER);
     unsigned b = sym_block(k->algid);
     DWORD n = *l;
+    if (fin && !n) return fail(0x80090004 /* NTE_BAD_LEN */);
     if (b && n % b) return fail(NTE_BAD_DATA_);
     if (n && !tt_mem_writable(d, n)) return fail(ERROR_INVALID_PARAMETER);
     if (!b) rc4_run(k.get(), d, n);
@@ -1028,6 +1030,7 @@ static WINAPI BOOL sym_CryptExportKey(ULONG_PTR kk, ULONG_PTR e, DWORD t, DWORD 
     auto k = as_ckey(kk);
     if (!k) return fail(ERROR_INVALID_PARAMETER);
     if (!l) return fail(ERROR_INVALID_PARAMETER);
+    if (e && !as_ckey(e)) return fail(ERROR_INVALID_PARAMETER);
     if (e) return fail(NTE_BAD_KEY);   /* SIMPLEBLOB needs an exchange key: none exist */
     if (t != 8 /* PLAINTEXTKEYBLOB */) return fail(NTE_BAD_TYPE);
     if (!(k->flags & CRYPT_EXPORTABLE_)) return fail(NTE_BAD_KEY_STATE_);
