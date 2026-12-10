@@ -2077,13 +2077,35 @@ struct RoPropertySetViewImpl final : IMapView_PropertySet_wt_ {
 
 struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
     struct InspBox {
+        LONG refs = 1;
         tt::IInspectable *p;
         explicit InspBox(tt::IInspectable *u) : p(u) {}
-        ~InspBox() { if (p) p->Release(); }
+        void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+        void unpin()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                if (p) p->Release();
+                delete this;
+            }
+        }
+    };
+    class InspRef {
+        InspBox *b_ = nullptr;
+    public:
+        InspRef() = default;
+        explicit InspRef(InspBox *b) : b_(b) {}
+        InspRef(const InspRef &o) : b_(o.b_) { if (b_) b_->pin(); }
+        InspRef(InspRef &&o) noexcept : b_(o.b_) { o.b_ = nullptr; }
+        InspRef &operator=(const InspRef &o) { if (this != &o) { if (o.b_) o.b_->pin(); reset(); b_ = o.b_; } return *this; }
+        InspRef &operator=(InspRef &&o) noexcept { if (this != &o) { reset(); b_ = o.b_; o.b_ = nullptr; } return *this; }
+        ~InspRef() { reset(); }
+        void reset() { InspBox *old = b_; b_ = nullptr; if (old) old->unpin(); }
+        explicit operator bool() const { return b_ != nullptr; }
+        InspBox *operator->() const { return b_; }
     };
     LONG refs = 1;
     pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
-    std::map<std::u16string, std::shared_ptr<InspBox>> entries;
+    std::map<std::u16string, InspRef> entries;
     ~RoPropertySetImpl()
     {
         entries.clear();
@@ -2124,7 +2146,7 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
         uint32_t len = 0;
         const WCHAR *buf = tt_hstring_buffer(key, &len);
         std::u16string k = buf ? std::u16string((const char16_t *)buf, len) : std::u16string();
-        std::shared_ptr<InspBox> box;
+        InspRef box;
         {
             tt::ScopedLock l(lock);
             auto it = entries.find(k);
@@ -2157,7 +2179,7 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
     {
         if (!view || !tt_mem_writable(view, sizeof(*view))) return E_POINTER;
         *view = nullptr;
-        std::vector<std::pair<std::u16string, std::shared_ptr<InspBox>>> items;
+        std::vector<std::pair<std::u16string, InspRef>> items;
         {
             tt::ScopedLock l(lock);
             items.reserve(entries.size());
@@ -2183,14 +2205,14 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
         uint32_t len = 0;
         const WCHAR *buf = tt_hstring_buffer(key, &len);
         std::u16string k = buf ? std::u16string((const char16_t *)buf, len) : std::u16string();
-        std::shared_ptr<InspBox> nbox;
+        InspRef nbox;
         if (value) {
-            value->AddRef();
             InspBox *raw = new (std::nothrow) InspBox(value);
-            if (!raw) { value->Release(); return E_OUTOFMEMORY; }
-            nbox.reset(raw);
+            if (!raw) return E_OUTOFMEMORY;
+            value->AddRef();
+            nbox = InspRef(raw);
         }
-        std::shared_ptr<InspBox> old;
+        InspRef old;
         bool was = false;
         {
             tt::ScopedLock l(lock);
@@ -2212,7 +2234,7 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
         uint32_t len = 0;
         const WCHAR *buf = tt_hstring_buffer(key, &len);
         std::u16string k = buf ? std::u16string((const char16_t *)buf, len) : std::u16string();
-        std::shared_ptr<InspBox> old;
+        InspRef old;
         {
             tt::ScopedLock l(lock);
             auto it = entries.find(k);
@@ -2225,7 +2247,7 @@ struct RoPropertySetImpl final : IMap_PropertySet_wt_ {
     }
     HRESULT WINAPI Clear() override
     {
-        std::vector<std::shared_ptr<InspBox>> to_rel;
+        std::vector<InspRef> to_rel;
         {
             tt::ScopedLock l(lock);
             to_rel.reserve(entries.size());

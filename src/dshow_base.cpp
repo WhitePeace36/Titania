@@ -7,9 +7,9 @@
  * AdviseTime/AdvisePeriodic served by a timer thread).
  */
 #include "dshow.h"
+#include <sched.h>
 #include <time.h>
 #include <deque>
-#include <memory>
 #include <new>
 #include <unordered_map>
 
@@ -17,46 +17,111 @@ namespace ds {
 
 namespace {
 struct DShowBox {
+    LONG refs = 1;
     tt::IUnknown *p;
     explicit DShowBox(tt::IUnknown *u) : p(u) {}
-    ~DShowBox() { if (p) p->Release(); }
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void unpin()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (p) p->Release();
+            delete this;
+        }
+    }
 };
-static pthread_mutex_t g_slot_mu = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<const void *, std::shared_ptr<DShowBox>> g_slots;
 
-static std::shared_ptr<DShowBox> slot_make(tt::IUnknown *owned_ref)
+class DShowRef {
+    DShowBox *b_ = nullptr;
+public:
+    DShowRef() = default;
+    explicit DShowRef(DShowBox *b) : b_(b) {}
+    DShowRef(const DShowRef &o) : b_(o.b_) { if (b_) b_->pin(); }
+    DShowRef(DShowRef &&o) noexcept : b_(o.b_) { o.b_ = nullptr; }
+    DShowRef &operator=(const DShowRef &o)
+    {
+        if (this != &o) {
+            if (o.b_) o.b_->pin();
+            reset();
+            b_ = o.b_;
+        }
+        return *this;
+    }
+    DShowRef &operator=(DShowRef &&o) noexcept
+    {
+        if (this != &o) { reset(); b_ = o.b_; o.b_ = nullptr; }
+        return *this;
+    }
+    ~DShowRef() { reset(); }
+    void reset()
+    {
+        DShowBox *old = b_;
+        b_ = nullptr;
+        if (old) old->unpin();
+    }
+    DShowBox *detach() noexcept { DShowBox *r = b_; b_ = nullptr; return r; }
+    explicit operator bool() const { return b_ != nullptr; }
+    DShowBox *operator->() const { return b_; }
+};
+
+static pthread_mutex_t g_slot_mu = PTHREAD_MUTEX_INITIALIZER;
+/* Immortal heap-allocated slot table: never runs ~unordered_map() / COM Release() at host exit(). */
+static std::unordered_map<const void *, DShowBox *> *g_slots = nullptr;
+static LONG g_graph_qfi_inflight[64] = {};
+
+static std::unordered_map<const void *, DShowBox *> *slots_map_locked()
 {
-    if (!owned_ref) return nullptr;
-    DShowBox *raw = new (std::nothrow) DShowBox(owned_ref);
-    if (!raw) return nullptr;
-    return std::shared_ptr<DShowBox>(raw);
+    if (!g_slots) g_slots = new (std::nothrow) std::unordered_map<const void *, DShowBox *>();
+    return g_slots;
 }
-static std::shared_ptr<DShowBox> slot_swap(const void *key, std::shared_ptr<DShowBox> next)
+static DShowRef slot_make(tt::IUnknown *owned_ref)
 {
-    std::shared_ptr<DShowBox> old;
+    if (!owned_ref) return {};
+    DShowBox *raw = new (std::nothrow) DShowBox(owned_ref);
+    if (!raw) return {};
+    return DShowRef(raw);
+}
+static DShowRef slot_swap(const void *key, DShowRef next)
+{
+    DShowBox *old = nullptr;
+    DShowBox *nb = next.detach();
     pthread_mutex_lock(&g_slot_mu);
-    auto it = g_slots.find(key);
-    if (it != g_slots.end()) {
-        old = std::move(it->second);
-        if (next) it->second = std::move(next);
-        else g_slots.erase(it);
-    } else if (next) {
-        g_slots.emplace(key, std::move(next));
+    auto *m = slots_map_locked();
+    if (m) {
+        auto it = m->find(key);
+        if (it != m->end()) {
+            old = it->second;
+            if (nb) it->second = nb;
+            else m->erase(it);
+        } else if (nb) {
+            m->emplace(key, nb);
+        }
+    } else if (nb) {
+        old = nb;
     }
     pthread_mutex_unlock(&g_slot_mu);
-    return old;
+    return DShowRef(old);
 }
-static std::shared_ptr<DShowBox> slot_take(const void *key)
+static DShowRef slot_take(const void *key)
 {
-    return slot_swap(key, nullptr);
+    return slot_swap(key, {});
+}
+static DShowRef slot_pin(const void *key)
+{
+    DShowBox *b = nullptr;
+    pthread_mutex_lock(&g_slot_mu);
+    if (g_slots) {
+        auto it = g_slots->find(key);
+        if (it != g_slots->end() && it->second) {
+            b = it->second;
+            b->pin();
+        }
+    }
+    pthread_mutex_unlock(&g_slot_mu);
+    return DShowRef(b);
 }
 static tt::IUnknown *slot_addref(const void *key)
 {
-    std::shared_ptr<DShowBox> box;
-    pthread_mutex_lock(&g_slot_mu);
-    auto it = g_slots.find(key);
-    if (it != g_slots.end()) box = it->second;
-    pthread_mutex_unlock(&g_slot_mu);
+    DShowRef box = slot_pin(key);
     if (!box || !box->p) return nullptr;
     box->p->AddRef();
     return box->p;
@@ -516,7 +581,7 @@ ULONG BasePin::AddRef() { return filter_->AddRef(); }
 ULONG BasePin::Release() { return filter_->Release(); }
 HRESULT BasePin::Disconnect()
 {
-    std::shared_ptr<DShowBox> peer_box;
+    DShowRef peer_box;
     {
         tt::ScopedLock l(filter_->lock_);
         if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
@@ -646,7 +711,7 @@ HRESULT OutputPin::Disconnect()
 {
     IMemAllocator_ *alloc = nullptr;
     IMemInputPin_ *input = nullptr;
-    std::shared_ptr<DShowBox> peer_box;
+    DShowRef peer_box;
     {
         tt::ScopedLock l(filter_->lock_);
         if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
@@ -677,20 +742,23 @@ HRESULT MemInput::GetAllocator(IMemAllocator_ **alloc)
     if (hr < 0 || !fresh) { *alloc = nullptr; return hr < 0 ? hr : E_OUTOFMEMORY; }
     auto fbox = slot_make(fresh);
     if (!fbox) { fresh->Release(); *alloc = nullptr; return E_OUTOFMEMORY; }
-    std::shared_ptr<DShowBox> drop;
+    DShowRef drop, keep;
     {
         tt::ScopedLock l(pin_->filter_->lock_);
         if (!pin_->alloc_) {
             pin_->alloc_ = fresh;
+            keep = fbox;
             drop = slot_swap(&pin_->alloc_, std::move(fbox));
         } else {
+            keep = slot_pin(&pin_->alloc_);
             drop = std::move(fbox);
         }
     }
     drop.reset();
-    cur = static_cast<IMemAllocator_ *>(slot_addref(&pin_->alloc_));
-    *alloc = cur;
-    return cur ? S_OK : E_OUTOFMEMORY;
+    if (!keep || !keep->p) { *alloc = nullptr; return E_OUTOFMEMORY; }
+    keep->p->AddRef();
+    *alloc = static_cast<IMemAllocator_ *>(keep->p);
+    return S_OK;
 }
 HRESULT MemInput::NotifyAllocator(IMemAllocator_ *alloc, BOOL readonly)
 {
@@ -698,7 +766,7 @@ HRESULT MemInput::NotifyAllocator(IMemAllocator_ *alloc, BOOL readonly)
     alloc->AddRef();
     auto abox = slot_make(alloc);
     if (!abox) { alloc->Release(); return E_OUTOFMEMORY; }
-    std::shared_ptr<DShowBox> old;
+    DShowRef old;
     {
         tt::ScopedLock l(pin_->filter_->lock_);
         pin_->alloc_ = alloc;
@@ -745,7 +813,7 @@ HRESULT InputPin::ReceiveConnection(IPin_ *connector, const AM_MEDIA_TYPE *mt)
     connector->AddRef();
     auto pbox = slot_make(connector);
     if (!pbox) { connector->Release(); return E_OUTOFMEMORY; }
-    std::shared_ptr<DShowBox> drop, failed;
+    DShowRef drop, failed;
     HRESULT hr = S_OK;
     {
         tt::ScopedLock l(filter_->lock_);
@@ -774,8 +842,8 @@ HRESULT InputPin::ReceiveConnection(IPin_ *connector, const AM_MEDIA_TYPE *mt)
 }
 HRESULT InputPin::Disconnect()
 {
-    std::shared_ptr<DShowBox> alloc_box;
-    std::shared_ptr<DShowBox> peer_box;
+    DShowRef alloc_box;
+    DShowRef peer_box;
     {
         tt::ScopedLock l(filter_->lock_);
         if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
@@ -908,13 +976,13 @@ HRESULT BaseFilter::GetState(DWORD ms, FILTER_STATE *state)
 }
 HRESULT BaseFilter::SetSyncSource(IReferenceClock_ *clock)
 {
-    std::shared_ptr<DShowBox> cbox;
+    DShowRef cbox;
     if (clock) {
         clock->AddRef();
         cbox = slot_make(clock);
         if (!cbox) { clock->Release(); return E_OUTOFMEMORY; }
     }
-    std::shared_ptr<DShowBox> old;
+    DShowRef old;
     {
         tt::ScopedLock l(lock_);
         clock_ = clock;
@@ -955,13 +1023,18 @@ HRESULT BaseFilter::FindPin(const WCHAR *id, IPin_ **pin)
 HRESULT BaseFilter::QueryFilterInfo(FILTER_INFO *info)
 {
     if (!info) return E_POINTER;
+    size_t stripe = ((uintptr_t)this >> 6) & 63u;
     IFilterGraph_ *g = nullptr;
     {
         tt::ScopedLock l(lock_);
         wcopy(info->achName, 128, name_);
         g = graph_;
+        if (g) __atomic_add_fetch(&g_graph_qfi_inflight[stripe], 1, __ATOMIC_ACQ_REL);
     }
-    if (g) g->AddRef();
+    if (g) {
+        g->AddRef();
+        __atomic_sub_fetch(&g_graph_qfi_inflight[stripe], 1, __ATOMIC_RELEASE);
+    }
     info->pGraph = g;
     return S_OK;
 }
@@ -969,13 +1042,20 @@ HRESULT BaseFilter::JoinFilterGraph(IFilterGraph_ *graph, const WCHAR *name)
 {
     IMediaEventSink_ *sink = nullptr;
     if (graph && graph->QueryInterface(IID_IMediaEventSink, (void **)&sink) < 0) sink = nullptr;
+    bool had_prev = false;
     {
         tt::ScopedLock l(lock_);
+        had_prev = (graph_ != nullptr && graph_ != graph);
         graph_ = graph;
         pthread_mutex_lock(&sink_lock_);
         sink_ = sink;
         pthread_mutex_unlock(&sink_lock_);
         wcopy(name_, 128, name);
+    }
+    if (had_prev) {
+        size_t stripe = ((uintptr_t)this >> 6) & 63u;
+        while (__atomic_load_n(&g_graph_qfi_inflight[stripe], __ATOMIC_ACQUIRE) > 0)
+            sched_yield();
     }
     if (sink) sink->Release();   /* weak, like graph_ */
     return S_OK;

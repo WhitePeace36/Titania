@@ -265,8 +265,31 @@ static WINAPI HRESULT tt_GetAltMonthNames(LCID lcid, WCHAR ***prgp)
         reinterpret_cast<WCHAR *>(pl_m[8]), reinterpret_cast<WCHAR *>(pl_m[9]),
         reinterpret_cast<WCHAR *>(pl_m[10]), reinterpret_cast<WCHAR *>(pl_m[11]), nullptr
     };
+    static char16_t ar_m[12][16] = {
+        u"\u0645\u062D\u0631\u0645",
+        u"\u0635\u0641\u0631",
+        u"\u0631\u0628\u064A\u0639 \u0627\u0644\u0623\u0648\u0644",
+        u"\u0631\u0628\u064A\u0639 \u0627\u0644\u062B\u0627\u0646\u064A",
+        u"\u062C\u0645\u0627\u062F\u0649 \u0627\u0644\u0623\u0648\u0644\u0649",
+        u"\u062C\u0645\u0627\u062F\u0649 \u0627\u0644\u062B\u0627\u0646\u064A\u0629",
+        u"\u0631\u062C\u0628",
+        u"\u0634\u0639\u0628\u0627\u0646",
+        u"\u0631\u0645\u0636\u0627\u0646",
+        u"\u0634\u0648\u0627\u0644",
+        u"\u0630\u0648 \u0627\u0644\u0642\u0639\u062F\u0629",
+        u"\u0630\u0648 \u0627\u0644\u062D\u062C\u0629"
+    };
+    static WCHAR *ar_ptrs[13] = {
+        reinterpret_cast<WCHAR *>(ar_m[0]), reinterpret_cast<WCHAR *>(ar_m[1]),
+        reinterpret_cast<WCHAR *>(ar_m[2]), reinterpret_cast<WCHAR *>(ar_m[3]),
+        reinterpret_cast<WCHAR *>(ar_m[4]), reinterpret_cast<WCHAR *>(ar_m[5]),
+        reinterpret_cast<WCHAR *>(ar_m[6]), reinterpret_cast<WCHAR *>(ar_m[7]),
+        reinterpret_cast<WCHAR *>(ar_m[8]), reinterpret_cast<WCHAR *>(ar_m[9]),
+        reinterpret_cast<WCHAR *>(ar_m[10]), reinterpret_cast<WCHAR *>(ar_m[11]), nullptr
+    };
     if (lang == 0x19 /* LANG_RUSSIAN */) { *prgp = ru_ptrs; return S_OK; }
     if (lang == 0x15 /* LANG_POLISH */) { *prgp = pl_ptrs; return S_OK; }
+    if (lang == 0x01 /* LANG_ARABIC */) { *prgp = ar_ptrs; return S_OK; }
     *prgp = nullptr;
     return S_OK;
 }
@@ -1093,13 +1116,34 @@ TT_GUID(IID_IPropertyNotifySink_, 0x9BFBBC02, 0xEFF1, 0x101A, 0x84, 0xED, 0x00, 
 /* one connection point of a font (its container's lifetime); sinks are called without the lock held */
 struct FontPoint final : IConnectionPoint_ {
     struct SinkBox {
+        LONG refs = 1;
         tt::IUnknown *p;
         explicit SinkBox(tt::IUnknown *u) : p(u) {}
-        ~SinkBox() { if (p) p->Release(); }
+        void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+        void unpin()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                if (p) p->Release();
+                delete this;
+            }
+        }
+    };
+    class SinkRef {
+        SinkBox *b_ = nullptr;
+    public:
+        SinkRef() = default;
+        explicit SinkRef(SinkBox *b) : b_(b) {}
+        SinkRef(const SinkRef &o) : b_(o.b_) { if (b_) b_->pin(); }
+        SinkRef(SinkRef &&o) noexcept : b_(o.b_) { o.b_ = nullptr; }
+        SinkRef &operator=(const SinkRef &o) { if (this != &o) { if (o.b_) o.b_->pin(); reset(); b_ = o.b_; } return *this; }
+        SinkRef &operator=(SinkRef &&o) noexcept { if (this != &o) { reset(); b_ = o.b_; o.b_ = nullptr; } return *this; }
+        ~SinkRef() { reset(); }
+        void reset() { SinkBox *old = b_; b_ = nullptr; if (old) old->unpin(); }
+        SinkBox *operator->() const { return b_; }
     };
     OleFontImpl *o = nullptr;
     const GUID *iid = nullptr;
-    std::map<DWORD, std::shared_ptr<SinkBox>> sinks;
+    std::map<DWORD, SinkRef> sinks;
     DWORD next = 0;
     ~FontPoint() = default;
     std::vector<tt::IUnknown *> snapshot();   /* referenced */
@@ -1351,7 +1395,7 @@ struct OleFontImpl final : IFont_ {
 
 std::vector<tt::IUnknown *> FontPoint::snapshot()
 {
-    std::vector<std::shared_ptr<SinkBox>> boxes;
+    std::vector<SinkRef> boxes;
     {
         tt::ScopedLock l(o->lock);
         boxes.reserve(sinks.size());
@@ -1388,7 +1432,7 @@ HRESULT WINAPI FontPoint::Advise(tt::IUnknown *sink, DWORD *cookie)
     if (sink->QueryInterface(*iid, (void **)&s) < 0 || !s) return (HRESULT)0x80040202;   /* CONNECT_E_CANNOTCONNECT */
     SinkBox *raw = new (std::nothrow) SinkBox(s);
     if (!raw) { s->Release(); return E_OUTOFMEMORY; }
-    std::shared_ptr<SinkBox> box(raw);
+    SinkRef box(raw);
     tt::ScopedLock l(o->lock);
     sinks[++next] = std::move(box);
     *cookie = next;
@@ -1396,7 +1440,7 @@ HRESULT WINAPI FontPoint::Advise(tt::IUnknown *sink, DWORD *cookie)
 }
 HRESULT WINAPI FontPoint::Unadvise(DWORD cookie)
 {
-    std::shared_ptr<SinkBox> drop;
+    SinkRef drop;
     {
         tt::ScopedLock l(o->lock);
         auto it = sinks.find(cookie);
@@ -1410,7 +1454,7 @@ HRESULT WINAPI FontPoint::Unadvise(DWORD cookie)
 HRESULT WINAPI FontPoint::EnumConnections(tt::IUnknown **out)
 {
     if (!out) return E_POINTER;
-    std::vector<std::pair<DWORD, std::shared_ptr<SinkBox>>> items;
+    std::vector<std::pair<DWORD, SinkRef>> items;
     {
         tt::ScopedLock l(o->lock);
         items.reserve(sinks.size());
@@ -2420,6 +2464,7 @@ struct DispTypeInfoImpl final : ITypeInfo {
     LCID lcid;
     std::vector<DispMethodCopy> methods;
     DispTypeInfoImpl *iface = nullptr;   /* the coclass's interface (a reference); null: this is the interface */
+    std::basic_string<WCHAR> mops;
 
     explicit DispTypeInfoImpl(LCID l) : lcid(l) {}
     ~DispTypeInfoImpl() { if (iface) iface->Release(); }
@@ -2649,7 +2694,17 @@ struct DispTypeInfoImpl final : ITypeInfo {
     }
     HRESULT WINAPI AddressOfMember(MEMBERID, int, void **) override { return (HRESULT)0x800288BD; }
     HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **) override { return (HRESULT)0x800288BD; }
-    HRESULT WINAPI GetMops(MEMBERID, BSTR *out) override { if (out && tt_mem_writable(out, sizeof(BSTR))) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetMops(MEMBERID memid, BSTR *out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
+        if (iface) return iface->GetMops(memid, out);
+        if (!mops.empty()) {
+            *out = tt_SysAllocStringLen(mops.c_str(), (UINT)mops.size());
+            return *out ? S_OK : E_OUTOFMEMORY;
+        }
+        *out = nullptr;
+        return S_OK;
+    }
     HRESULT WINAPI GetContainingTypeLib(ITypeLib **out, UINT *) override { if (out) *out = nullptr; return E_NOTIMPL; }
     void WINAPI ReleaseTypeAttr(TYPEATTR *p) override { if (p) tt_heap_free(p); }
     void WINAPI ReleaseFuncDesc(FUNCDESC *p) override { if (p) tt_heap_free(p); }
@@ -2830,7 +2885,7 @@ struct CreateTypeInfoView final : ITypeInfo {
     HRESULT WINAPI GetRefTypeInfo(HREFTYPE, ITypeInfo **) override { return (HRESULT)0x8002802B; }
     HRESULT WINAPI AddressOfMember(MEMBERID, int, void **) override { return (HRESULT)0x800288BD; }
     HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **) override { return (HRESULT)0x800288BD; }
-    HRESULT WINAPI GetMops(MEMBERID, BSTR *out) override { if (out && tt_mem_writable(out, sizeof(BSTR))) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetMops(MEMBERID memid, BSTR *out) override;
     HRESULT WINAPI GetContainingTypeLib(ITypeLib **out, UINT *) override { if (out) *out = nullptr; return E_NOTIMPL; }
     void WINAPI ReleaseTypeAttr(TYPEATTR *p) override { if (p) tt_heap_free(p); }
     void WINAPI ReleaseFuncDesc(FUNCDESC *p) override { if (p) tt_heap_free(p); }
@@ -2846,6 +2901,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     GUID guid = {};
     WORD flags = 0, major = 0, minor = 0, align = 4;
     std::basic_string<WCHAR> name, doc;
+    std::map<MEMBERID, std::basic_string<WCHAR>> mops;
     DWORD helpctx = 0, helpstrctx = 0;
     CtlTypeDesc alias_td;
     std::vector<CtlFunc> funcs;
@@ -3021,7 +3077,20 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         vars[index].helpctx = h;
         return S_OK;
     }
-    HRESULT WINAPI SetMops(UINT, BSTR) override { return S_OK; }
+    HRESULT WINAPI SetMops(UINT index, BSTR bstrMops) override
+    {
+        std::basic_string<WCHAR> val;
+        if (bstrMops) {
+            size_t len = 0;
+            if (!tt_safe_wcsnlen(bstrMops, 65536, &len)) return E_INVALIDARG;
+            val.assign(bstrMops, len);
+        }
+        tt::ScopedLock l(lock);
+        if (index >= funcs.size()) return (HRESULT)0x8002802B;
+        if (!val.empty()) mops[funcs[index].memid] = std::move(val);
+        else mops.erase(funcs[index].memid);
+        return S_OK;
+    }
     HRESULT WINAPI SetTypeIdldesc(IDLDESC *) override { return S_OK; }
     HRESULT WINAPI LayOut() override
     {
@@ -3151,6 +3220,22 @@ HRESULT WINAPI CreateTypeInfoView::GetDocumentation(MEMBERID memid, BSTR *pName,
     if (pName && !parent->name.empty()) *pName = tt_SysAllocString(parent->name.c_str());
     if (pDoc && !parent->doc.empty()) *pDoc = tt_SysAllocString(parent->doc.c_str());
     if (pHelp) *pHelp = parent->helpctx;
+    return S_OK;
+}
+HRESULT WINAPI CreateTypeInfoView::GetMops(MEMBERID memid, BSTR *out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
+    *out = nullptr;
+    std::basic_string<WCHAR> s;
+    {
+        tt::ScopedLock l(parent->lock);
+        auto it = parent->mops.find(memid);
+        if (it != parent->mops.end()) s = it->second;
+    }
+    if (!s.empty()) {
+        *out = tt_SysAllocStringLen(s.c_str(), (UINT)s.size());
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
     return S_OK;
 }
 
