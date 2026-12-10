@@ -44,9 +44,20 @@ XH_GUID(IID_ServerXMLHTTPRequest2, 0x2e01311b, 0xc322, 0x4b0a, 0xbd, 0x77, 0xb9,
 XH_GUID(IID_IObjectSafety_, 0xcb5bdc81, 0x93c1, 0x11cf, 0x8f, 0x20, 0x00, 0x80, 0x5f, 0x2c, 0xd0, 0x64);
 XH_GUID(IID_IObjectWithSite_, 0xfc4801a3, 0x2ba9, 0x11cf, 0xa2, 0x29, 0x00, 0xaa, 0x00, 0x3d, 0x73, 0x52);
 XH_GUID(IID_ISupportErrorInfo_, 0xdf0b3d60, 0x548f, 0x101b, 0x8e, 0x65, 0x08, 0x00, 0x2b, 0x2b, 0xd1, 0x19);
+XH_GUID(IID_IDispatchEx_, 0xa6ef9860, 0xc720, 0x11d0, 0x93, 0x37, 0x00, 0xa0, 0xc9, 0x0d, 0xca, 0xa9);
 static const GUID GUID_NULL_ = {};
 
 #define M virtual HRESULT WINAPI
+struct IDispatchEx_ : IDispatch {
+    M GetDispID(BSTR, DWORD, DISPID *) = 0;
+    M InvokeEx(DISPID, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, IUnknown *) = 0;
+    M DeleteMemberByName(BSTR, DWORD) = 0;
+    M DeleteMemberByDispID(DISPID) = 0;
+    M GetMemberProperties(DISPID, DWORD, DWORD *) = 0;
+    M GetMemberName(DISPID, BSTR *) = 0;
+    M GetNextDispID(DWORD, DISPID, DISPID *) = 0;
+    M GetNameSpaceParent(IUnknown **) = 0;
+};
 struct IXMLHTTPRequest : IDispatch {
     M open(BSTR, BSTR, VARIANT, VARIANT, VARIANT) = 0; M setRequestHeader(BSTR, BSTR) = 0; M getResponseHeader(BSTR, BSTR *) = 0;
     M getAllResponseHeaders(BSTR *) = 0; M send(VARIANT) = 0; M abort() = 0; M get_status(LONG *) = 0; M get_statusText(BSTR *) = 0;
@@ -174,8 +185,16 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         ULONG WINAPI Release() override { return owner->Release(); }
         HRESULT WINAPI GetInterfaceSafetyOptions(const GUID &riid, DWORD *supported, DWORD *enabled) override
         {
-            if (!supported || !enabled) return E_POINTER;
-            if (!same(riid, IID_IDispatch_) && !same(riid, IID_XMLHTTPRequest)) { *supported = 0; *enabled = 0; return E_NOINTERFACE; }
+            if (!supported || !enabled || !tt_mem_writable(supported, sizeof(DWORD)) || !tt_mem_writable(enabled, sizeof(DWORD)))
+                return E_POINTER;
+            const GUID *priid = tt_refiid_ptr(riid);
+            if (priid) {
+                if (!tt_mem_readable(priid, sizeof(GUID))) return E_POINTER;
+                GUID g{}; memcpy(&g, priid, sizeof(GUID));
+                if (!same(g, IID_IUnknown_) && !same(g, IID_IDispatch_) && !same(g, IID_IDispatchEx_) && !same(g, IID_XMLHTTPRequest)) {
+                    *supported = 0; *enabled = 0; return E_NOINTERFACE;
+                }
+            }
             tt::ScopedLock l(owner->mu);
             *supported = 0x0b; /* INTERFACESAFE_FOR_UNTRUSTED_CALLER | INTERFACESAFE_FOR_UNTRUSTED_DATA | INTERFACE_USES_SECURITY_MANAGER */
             *enabled = owner->safety_opts;
@@ -183,7 +202,13 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         }
         HRESULT WINAPI SetInterfaceSafetyOptions(const GUID &riid, DWORD mask, DWORD enabled) override
         {
-            if (!same(riid, IID_IDispatch_) && !same(riid, IID_XMLHTTPRequest)) return E_NOINTERFACE;
+            const GUID *priid = tt_refiid_ptr(riid);
+            if (priid) {
+                if (!tt_mem_readable(priid, sizeof(GUID))) return E_POINTER;
+                GUID g{}; memcpy(&g, priid, sizeof(GUID));
+                if (!same(g, IID_IUnknown_) && !same(g, IID_IDispatch_) && !same(g, IID_IDispatchEx_) && !same(g, IID_XMLHTTPRequest))
+                    return E_NOINTERFACE;
+            }
             if (mask & ~0x0bu) return E_FAIL;
             tt::ScopedLock l(owner->mu);
             owner->safety_opts = (owner->safety_opts & ~mask) | (enabled & mask);
@@ -231,12 +256,45 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         ULONG WINAPI Release() override { return owner->Release(); }
         HRESULT WINAPI InterfaceSupportsErrorInfo(const GUID &riid) override
         {
-            if (same(riid, IID_XMLHTTPRequest) ||
-                (owner->server && (same(riid, IID_ServerXMLHTTPRequest) || same(riid, IID_ServerXMLHTTPRequest2))))
+            const GUID *priid = tt_refiid_ptr(riid);
+            if (!priid || !tt_mem_readable(priid, sizeof(GUID))) return S_FALSE;
+            GUID g{}; memcpy(&g, priid, sizeof(GUID));
+            if (same(g, IID_XMLHTTPRequest) ||
+                (owner->server && (same(g, IID_ServerXMLHTTPRequest) || same(g, IID_ServerXMLHTTPRequest2))))
                 return S_OK;
             return S_FALSE;
         }
     } err_to{ this };
+
+    struct DispExTearOff final : IDispatchEx_ {
+        HttpRequest *owner;
+        explicit DispExTearOff(HttpRequest *o) : owner(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner->AddRef(); }
+        ULONG WINAPI Release() override { return owner->Release(); }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+        HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return owner->GetTypeInfo(i, l, t); }
+        HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *id) override { return owner->GetIDsOfNames(r, n, c, l, id); }
+        HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, UINT *ae) override { return owner->Invoke(id, r, l, f, p, res, e, ae); }
+        HRESULT WINAPI GetDispID(BSTR name, DWORD, DISPID *pid) override
+        {
+            if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
+            *pid = -1;
+            if (!name) return E_INVALIDARG;
+            WCHAR *nm = name;
+            return owner->GetIDsOfNames(GUID_NULL_, &nm, 1, 0, pid);
+        }
+        HRESULT WINAPI InvokeEx(DISPID id, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, IUnknown *) override
+        {
+            return owner->Invoke(id, GUID_NULL_, l, f, p, res, e, nullptr);
+        }
+        HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) override { return E_NOTIMPL; }
+        HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return E_NOTIMPL; }
+        HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *) override { return E_NOTIMPL; }
+        HRESULT WINAPI GetMemberName(DISPID, BSTR *) override { return E_NOTIMPL; }
+        HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *) override { return E_NOTIMPL; }
+        HRESULT WINAPI GetNameSpaceParent(IUnknown **) override { return E_NOTIMPL; }
+    } dispex_to{ this };
 
     HttpRequest(bool srv, int ver) : server(srv), version(ver) {}
     ~HttpRequest()
@@ -255,6 +313,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         if (!server && same(iid, IID_IObjectSafety_)) { AddRef(); *out = static_cast<IObjectSafety_ *>(&safety_to); return S_OK; }
         if (same(iid, IID_IObjectWithSite_)) { AddRef(); *out = static_cast<IObjectWithSite_ *>(&site_to); return S_OK; }
         if (same(iid, IID_ISupportErrorInfo_)) { AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&err_to); return S_OK; }
+        if (same(iid, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
         *out = NULL;
         return E_NOINTERFACE;
     }

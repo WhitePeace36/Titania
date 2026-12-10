@@ -5293,7 +5293,9 @@ public:
     HRESULT WINAPI GetTypeAttr(TYPEATTR **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
-        auto *a = new TYPEATTR{};
+        *pp = nullptr;
+        auto *a = new (std::nothrow) TYPEATTR{};
+        if (!a) return E_OUTOFMEMORY;
         a->guid = IID_IDispatch_;
         a->memidConstructor = -1;
         a->memidDestructor = -1;
@@ -5308,9 +5310,10 @@ public:
     HRESULT WINAPI GetFuncDesc(UINT idx, FUNCDESC **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
+        *pp = nullptr;
         if (idx >= 7) return TYPE_E_ELEMENTNOTFOUND_;
         *pp = alloc_dispatch_funcdesc((int)idx);
-        return S_OK;
+        return *pp ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetVarDesc(UINT, VARDESC **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return TYPE_E_ELEMENTNOTFOUND_; }
     HRESULT WINAPI GetNames(MEMBERID memid, BSTR *rg, UINT max_n, UINT *cnt) override
@@ -5518,9 +5521,11 @@ public:
     HRESULT WINAPI GetFuncDesc(UINT idx, FUNCDESC **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
+        *pp = nullptr;
         if (idx >= funcs_.size()) return TYPE_E_ELEMENTNOTFOUND_;
         const auto &fn = funcs_[idx];
-        auto *fd = new FUNCDESC{};
+        auto *fd = new (std::nothrow) FUNCDESC{};
+        if (!fd) return E_OUTOFMEMORY;
         fd->memid = fn.memid;
         fd->funckind = 4 /* FUNC_DISPATCH */;
         fd->invkind = 1 /* INVOKE_FUNC */;
@@ -5528,7 +5533,8 @@ public:
         fd->cParams = (SHORT)fn.params.size();
         fd->elemdescFunc.tdesc.vt = fn.is_sub ? VT_VOID : VT_VARIANT;
         if (!fn.params.empty()) {
-            fd->lprgelemdescParam = new ELEMDESC[fn.params.size()]{};
+            fd->lprgelemdescParam = new (std::nothrow) ELEMDESC[fn.params.size()]{};
+            if (!fd->lprgelemdescParam) { delete fd; return E_OUTOFMEMORY; }
             for (size_t i = 0; i < fn.params.size(); i++)
                 fd->lprgelemdescParam[i].tdesc.vt = VT_VARIANT;
         }
@@ -5538,8 +5544,10 @@ public:
     HRESULT WINAPI GetVarDesc(UINT idx, VARDESC **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
+        *pp = nullptr;
         if (idx >= vars_.size()) return TYPE_E_ELEMENTNOTFOUND_;
-        auto *vd = new VARDESC{};
+        auto *vd = new (std::nothrow) VARDESC{};
+        if (!vd) return E_OUTOFMEMORY;
         vd->memid = vars_[idx].memid;
         vd->varkind = 3 /* VAR_DISPATCH */;
         vd->elemdescVar.tdesc.vt = VT_VARIANT;
@@ -5699,6 +5707,18 @@ struct ScriptNamedItem {
     ComBox<ScriptDispatchObj> code_disp;
 };
 
+struct VbsClassMember {
+    std::u16string name;
+    bool is_func = false;
+    bool is_sub = false;
+    std::vector<std::u16string> params;
+};
+
+struct VbsClassDef {
+    std::u16string name;
+    std::vector<VbsClassMember> members;
+};
+
 struct ScriptRuntimeState {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     bool closed = false;
@@ -5707,6 +5727,7 @@ struct ScriptRuntimeState {
     std::weak_ptr<ComHolder<ScriptDispatchObj>> global_scope; /* non-owning; avoids cycle & lock-order issues */
     ComBox<IActiveScriptSite_> site;
     std::vector<ScriptNamedItem> named_items;
+    std::vector<VbsClassDef> vbs_classes;
     IVariantChangeType_ *vct = nullptr; /* non-owning, guarded by mu + try_addref_atomic(vct_refs) */
     LONG *vct_refs = nullptr;
 
@@ -5843,17 +5864,22 @@ class ScriptDispatchObj final : public IDispatchEx_ {
     DISPID next_id_ = 1;
     ComBox<ScriptDispatchObj> proto_;
     std::u16string kind_;
+    std::u16string custom_type_name_;
     std::u16string proc_body_;
     std::vector<std::u16string> proc_params_;
     bool proc_is_expr_ = false;
     bool is_builtin_math_max_ = false;
+    bool is_builtin_eval_ = false;
+    bool is_builtin_native_ = false;
+    ComBox<ScriptDispatchObj> eval_scope_;
 
     ~ScriptDispatchObj()
     {
         std::vector<Prop> trash;
-        ComBox<ScriptDispatchObj> tp;
+        ComBox<ScriptDispatchObj> tp, te;
         trash.swap(props_);
         tp.swap(proto_);
+        te.swap(eval_scope_);
         pthread_mutex_destroy(&mu_);
     }
 
@@ -5909,15 +5935,54 @@ public:
         pthread_mutex_unlock(&mu_);
     }
 
-    void set_builtin_math_max() { is_builtin_math_max_ = true; }
+    void set_builtin_math_max() { is_builtin_math_max_ = true; is_builtin_native_ = true; }
+    void set_builtin_native() { is_builtin_native_ = true; }
+    void set_builtin_eval(ScriptDispatchObj *target = nullptr)
+    {
+        is_builtin_eval_ = true;
+        is_builtin_native_ = true;
+        if (target) {
+            target->AddRef();
+            ComBox<ScriptDispatchObj> box = adopt_com(target);
+            ComBox<ScriptDispatchObj> old;
+            pthread_mutex_lock(&mu_);
+            old.swap(eval_scope_);
+            eval_scope_ = std::move(box);
+            pthread_mutex_unlock(&mu_);
+        }
+    }
+    void set_custom_type_name(std::u16string nm)
+    {
+        pthread_mutex_lock(&mu_);
+        custom_type_name_ = std::move(nm);
+        pthread_mutex_unlock(&mu_);
+    }
+    bool is_builtin_native() const { return is_builtin_native_; }
+    bool is_script_func() const { return kind_ == u"Function"; }
+    const std::u16string &kind() const { return kind_; }
+    std::vector<std::u16string> proc_params_copy()
+    {
+        pthread_mutex_lock(&mu_);
+        auto p = proc_params_;
+        pthread_mutex_unlock(&mu_);
+        return p;
+    }
+    bool has_own_member(const std::u16string &nm)
+    {
+        pthread_mutex_lock(&mu_);
+        bool ok = find_prop_locked(nm, is_vbs()) >= 0;
+        pthread_mutex_unlock(&mu_);
+        return ok;
+    }
 
     void clear_props()
     {
         std::vector<Prop> trash;
-        ComBox<ScriptDispatchObj> tp;
+        ComBox<ScriptDispatchObj> tp, te;
         pthread_mutex_lock(&mu_);
         trash.swap(props_);
         tp.swap(proto_);
+        te.swap(eval_scope_);
         pthread_mutex_unlock(&mu_);
     }
 
@@ -6038,10 +6103,12 @@ public:
             if (pr.is_func) funcs.push_back(std::move(m));
             else vars.push_back(std::move(m));
         }
+        std::u16string tname = custom_type_name_;
         pthread_mutex_unlock(&mu_);
-        *ppTInfo = new ScriptTypeInfoObj(vbs ? u"VBScriptTypeInfo" : u"JScriptTypeInfo",
-                                         lcid, std::move(vars), std::move(funcs));
-        return S_OK;
+        if (tname.empty()) tname = vbs ? u"VBScriptTypeInfo" : u"JScriptTypeInfo";
+        *ppTInfo = new (std::nothrow) ScriptTypeInfoObj(std::move(tname),
+                                                        lcid, std::move(vars), std::move(funcs));
+        return *ppTInfo ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **rgszNames, UINT cNames, LCID, DISPID *rgDispId) override
     {
@@ -6148,6 +6215,33 @@ public:
                         else { pvarRes->vt = VT_R8; pvarRes->dblVal = best; }
                     }
                     return S_OK;
+                }
+                if (is_builtin_eval_) {
+                    if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs == 0 || !pdp->rgvarg)
+                        return S_OK;
+                    size_t abytes = 0;
+                    if (!tt::checked_mul((size_t)pdp->cArgs, sizeof(VARIANT), &abytes) ||
+                        !tt_mem_readable(pdp->rgvarg, abytes))
+                        return E_INVALIDARG;
+                    const VARIANT &arg0 = pdp->rgvarg[pdp->cArgs - 1];
+                    if (arg0.vt != VT_BSTR) {
+                        if (pvarRes) return tt_VariantCopy(pvarRes, &arg0);
+                        return S_OK;
+                    }
+                    std::u16string code;
+                    if (!safe_read_wstr(arg0.bstrVal, &code, true)) return E_INVALIDARG;
+                    ComBox<ScriptDispatchObj> tgt;
+                    pthread_mutex_lock(&mu_);
+                    tgt = eval_scope_;
+                    pthread_mutex_unlock(&mu_);
+                    if (!tgt && state_) {
+                        pthread_mutex_lock(&state_->mu);
+                        tgt = state_->global_scope.lock();
+                        pthread_mutex_unlock(&state_->mu);
+                    }
+                    if (!tgt) return S_OK;
+                    ScriptCallerGuard caller_guard(true, pspCaller);
+                    return script_eval_block(tgt->ptr, state_, code, false, pvarRes, 0);
                 }
                 std::u16string body;
                 std::vector<std::u16string> params;
@@ -6522,6 +6616,207 @@ static HRESULT script_invoke_host_global(const std::shared_ptr<ScriptRuntimeStat
     return S_OK;
 }
 
+static HRESULT script_put_host_global(const std::shared_ptr<ScriptRuntimeState> &st,
+                                      const std::u16string &name,
+                                      VARIANT &val, bool is_putref, bool *found)
+{
+    *found = false;
+    if (!st) return S_OK;
+    ComBox<IActiveScriptSite_> site_ref;
+    std::vector<ScriptNamedItem> items;
+    pthread_mutex_lock(&st->mu);
+    site_ref = st->site;
+    items = st->named_items;
+    pthread_mutex_unlock(&st->mu);
+    if (!site_ref) return S_OK;
+
+    WORD put_flag = is_putref ? DISPATCH_PROPERTYPUTREF_ : DISPATCH_PROPERTYPUT_;
+    for (const auto &it : items) {
+        if (!(it.flags & 0x8u /* SCRIPTITEM_GLOBALMEMBERS */)) continue;
+        IUnknown *unk = nullptr;
+        if (it.unk) {
+            unk = it.unk->ptr;
+            unk->AddRef();
+        } else if (FAILED(site_ref->ptr->GetItemInfo(reinterpret_cast<const WCHAR *>(it.name.c_str()),
+                                                     1u /* SCRIPTINFO_IUNKNOWN */, &unk, nullptr)) ||
+                   !unk || !probe_com_ptr(unk)) {
+            continue;
+        }
+        IDispatchEx_ *dex = nullptr;
+        IDispatch *disp = nullptr;
+        if (FAILED(unk->QueryInterface(IID_IDispatchEx_, (void **)&dex)) || !dex || !probe_com_vtable(dex, 9)) {
+            if (dex && probe_com_ptr(dex)) dex->Release();
+            dex = nullptr;
+            if (FAILED(unk->QueryInterface(IID_IDispatch_, (void **)&disp)) || !disp || !probe_com_vtable(disp, 7)) {
+                if (disp && probe_com_ptr(disp)) disp->Release();
+                unk->Release();
+                continue;
+            }
+        }
+        unk->Release();
+
+        DISPID id = -1;
+        HRESULT id_hr = E_FAIL;
+        if (dex) {
+            BSTR bname = alloc_bstr(name);
+            if (bname) {
+                DWORD grfdex = st->is_vbscript ? 0x8u /* fdexNameCaseInsensitive */ : 0x1u /* fdexNameCaseSensitive */;
+                id_hr = dex->GetDispID(bname, grfdex, &id);
+                tt_SysFreeString(bname);
+            }
+        } else {
+            WCHAR *wname = const_cast<WCHAR *>(reinterpret_cast<const WCHAR *>(name.c_str()));
+            id_hr = disp->GetIDsOfNames(IID_NULL_, &wname, 1, 0, &id);
+        }
+        if (FAILED(id_hr)) {
+            if (dex) dex->Release();
+            if (disp) disp->Release();
+            continue;
+        }
+
+        *found = true;
+        DISPID putid = -3 /* DISPID_PROPERTYPUT */;
+        DISPPARAMS dp = {};
+        dp.rgvarg = &val;
+        dp.cArgs = 1;
+        dp.rgdispidNamedArgs = &putid;
+        dp.cNamedArgs = 1;
+        EXCEPINFO ei = {};
+        HRESULT hr = S_OK;
+        if (dex) {
+            auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+            if (!sp) { dex->Release(); return E_OUTOFMEMORY; }
+            hr = dex->InvokeEx(id, 0, put_flag, &dp, nullptr, &ei, sp);
+            sp->Release();
+            dex->Release();
+        } else {
+            hr = disp->Invoke(id, IID_NULL_, 0, put_flag, &dp, nullptr, &ei, nullptr);
+            disp->Release();
+        }
+        if (hr == DISP_E_EXCEPTION_) {
+            HRESULT sc = ei.scode ? ei.scode : E_FAIL;
+            std::u16string s_src, s_desc, s_help;
+            bool has_src = ei.bstrSource != nullptr;
+            bool has_desc = ei.bstrDescription != nullptr;
+            if (has_src) safe_read_wstr(ei.bstrSource, &s_src, true);
+            if (has_desc) safe_read_wstr(ei.bstrDescription, &s_desc, true);
+            if (ei.bstrHelpFile) safe_read_wstr(ei.bstrHelpFile, &s_help, true);
+            if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
+            if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
+            if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
+            return script_raise_error(st, sc, s_src, has_src, s_desc, has_desc, s_help, ei.dwHelpContext);
+        }
+        return hr;
+    }
+    return S_OK;
+}
+
+static bool script_get_host_ident(const std::shared_ptr<ScriptRuntimeState> &st,
+                                  const std::u16string &name, VARIANT *out)
+{
+    if (!st || !out) return false;
+    ComBox<IActiveScriptSite_> site_ref;
+    std::vector<ScriptNamedItem> items;
+    pthread_mutex_lock(&st->mu);
+    site_ref = st->site;
+    items = st->named_items;
+    pthread_mutex_unlock(&st->mu);
+    if (!site_ref) return false;
+
+    for (const auto &it : items) {
+        bool nm_eq = st->is_vbscript ? script_ieq(it.name, name) : (it.name == name);
+        if (nm_eq) {
+            IUnknown *unk = nullptr;
+            if (it.unk) { unk = it.unk->ptr; unk->AddRef(); }
+            else if (FAILED(site_ref->ptr->GetItemInfo(reinterpret_cast<const WCHAR *>(it.name.c_str()),
+                                                         1u /* SCRIPTINFO_IUNKNOWN */, &unk, nullptr)) ||
+                     !unk || !probe_com_ptr(unk)) continue;
+            IDispatch *disp = nullptr;
+            if (SUCCEEDED(unk->QueryInterface(IID_IDispatch_, (void **)&disp)) && disp) {
+                out->vt = VT_DISPATCH;
+                out->pdispVal = disp;
+                unk->Release();
+                return true;
+            }
+            unk->Release();
+        }
+    }
+    for (const auto &it : items) {
+        if (!(it.flags & 0x8u /* SCRIPTITEM_GLOBALMEMBERS */)) continue;
+        IUnknown *unk = nullptr;
+        if (it.unk) { unk = it.unk->ptr; unk->AddRef(); }
+        else if (FAILED(site_ref->ptr->GetItemInfo(reinterpret_cast<const WCHAR *>(it.name.c_str()),
+                                                     1u /* SCRIPTINFO_IUNKNOWN */, &unk, nullptr)) ||
+                 !unk || !probe_com_ptr(unk)) continue;
+        IDispatchEx_ *dex = nullptr;
+        IDispatch *disp = nullptr;
+        if (FAILED(unk->QueryInterface(IID_IDispatchEx_, (void **)&dex)) || !dex || !probe_com_vtable(dex, 9)) {
+            if (dex && probe_com_ptr(dex)) dex->Release();
+            dex = nullptr;
+            if (FAILED(unk->QueryInterface(IID_IDispatch_, (void **)&disp)) || !disp || !probe_com_vtable(disp, 7)) {
+                if (disp && probe_com_ptr(disp)) disp->Release();
+                unk->Release();
+                continue;
+            }
+        }
+        unk->Release();
+        DISPID id = -1;
+        HRESULT id_hr = E_FAIL;
+        if (dex) {
+            BSTR bname = alloc_bstr(name);
+            if (bname) {
+                DWORD grfdex = st->is_vbscript ? 0x8u : 0x1u;
+                id_hr = dex->GetDispID(bname, grfdex, &id);
+                tt_SysFreeString(bname);
+            }
+        } else {
+            WCHAR *wname = const_cast<WCHAR *>(reinterpret_cast<const WCHAR *>(name.c_str()));
+            id_hr = disp->GetIDsOfNames(IID_NULL_, &wname, 1, 0, &id);
+        }
+        if (FAILED(id_hr)) {
+            if (dex) dex->Release();
+            if (disp) disp->Release();
+            continue;
+        }
+        DISPPARAMS dp = {};
+        EXCEPINFO ei = {};
+        HRESULT hr = S_OK;
+        if (dex) {
+            hr = dex->InvokeEx(id, 0, DISPATCH_PROPERTYGET_, &dp, out, &ei, nullptr);
+            dex->Release();
+        } else {
+            hr = disp->Invoke(id, IID_NULL_, 0, DISPATCH_PROPERTYGET_, &dp, out, &ei, nullptr);
+            disp->Release();
+        }
+        if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
+        if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
+        if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
+        if (SUCCEEDED(hr)) return true;
+        tt_VariantClear(out);
+    }
+    return false;
+}
+
+static bool script_extract_fn_meta(const VARIANT &v, bool *is_func, bool *is_native, std::vector<std::u16string> *params)
+{
+    *is_func = false;
+    *is_native = false;
+    params->clear();
+    if (v.vt != VT_DISPATCH || !v.pdispVal) return false;
+    void *raw = nullptr;
+    if (SUCCEEDED(v.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
+        auto *sd = static_cast<ScriptDispatchObj *>(raw);
+        if (sd->is_script_func()) {
+            *is_func = true;
+            *is_native = sd->is_builtin_native();
+            *params = sd->proc_params_copy();
+        }
+        sd->Release();
+        return *is_func;
+    }
+    return false;
+}
+
 static bool script_parse_number(const std::u16string &t, VARIANT *out, bool is_vbs)
 {
     std::string s = u16_to_utf8(t);
@@ -6679,7 +6974,19 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                     }
                     tt_VariantClear(&base);
                 } else if (scope && !lhs.empty()) {
-                    scope->set_member(lhs, *out, false);
+                    bool is_fn = false, is_nat = false;
+                    std::vector<std::u16string> fparams;
+                    script_extract_fn_meta(*out, &is_fn, &is_nat, &fparams);
+                    ScriptDispatchObj *dst = scope;
+                    ComBox<ScriptDispatchObj> gs;
+                    if (!vbs && scope->kind() == u"CallFrame" && !scope->has_own_member(lhs) && st) {
+                        pthread_mutex_lock(&st->mu);
+                        gs = st->global_scope.lock();
+                        pthread_mutex_unlock(&st->mu);
+                        if (gs) dst = gs->ptr;
+                    }
+                    bool decl = (dst != scope);
+                    dst->set_member(lhs, *out, decl && !is_nat, is_fn && !is_nat, false, std::move(fparams));
                 }
                 return S_OK;
             }
@@ -6784,7 +7091,33 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
         size_t lp = rest.find('(');
         std::u16string cname = script_trim(lp == std::u16string::npos ? rest : rest.substr(0, lp));
         std::u16string kind = (cname == u"Date") ? u"Date" : (cname == u"Array") ? u"Array" : u"Object";
-        auto *inst = new ScriptDispatchObj(st, kind);
+        auto *inst = new (std::nothrow) ScriptDispatchObj(st, kind);
+        if (!inst) return E_OUTOFMEMORY;
+        if (vbs && st) {
+            VbsClassDef found_cls;
+            bool has_cls = false;
+            pthread_mutex_lock(&st->mu);
+            for (const auto &cd : st->vbs_classes) {
+                if (script_ieq(cd.name, cname)) { found_cls = cd; has_cls = true; break; }
+            }
+            pthread_mutex_unlock(&st->mu);
+            if (has_cls) {
+                inst->set_custom_type_name(found_cls.name);
+                for (const auto &m : found_cls.members) {
+                    if (m.is_func) {
+                        auto *fn = new (std::nothrow) ScriptDispatchObj(st, u"Function");
+                        if (!fn) continue;
+                        fn->set_proc(u"", m.params, false);
+                        VARIANT fv; tt_VariantInit(&fv); fv.vt = VT_DISPATCH; fv.pdispVal = static_cast<IDispatch *>(fn);
+                        inst->set_member(m.name, fv, true, true, m.is_sub, m.params);
+                        fn->Release();
+                    } else {
+                        VARIANT ev; tt_VariantInit(&ev);
+                        inst->set_member(m.name, ev, true, false, false);
+                    }
+                }
+            }
+        }
         if (scope) {
             VARIANT ctor;
             tt_VariantInit(&ctor);
@@ -6966,6 +7299,14 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
 
     /* Identifier lookup on scope (then enclosing global_scope for closures/IIFEs) */
     if (scope && script_is_ident_start(t[0])) {
+        if (!vbs && t == u"eval" && scope->kind() == u"CallFrame") {
+            auto *ev = new (std::nothrow) ScriptDispatchObj(st, u"Function");
+            if (!ev) return E_OUTOFMEMORY;
+            ev->set_builtin_eval(scope);
+            out->vt = VT_DISPATCH;
+            out->pdispVal = static_cast<IDispatch *>(ev);
+            return S_OK;
+        }
         if (scope->get_member(t, out)) return S_OK;
         if (st) {
             ComBox<ScriptDispatchObj> gs;
@@ -6973,6 +7314,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             gs = st->global_scope.lock();
             pthread_mutex_unlock(&st->mu);
             if (gs && gs->ptr != scope && gs->ptr->get_member(t, out)) return S_OK;
+            if (script_get_host_ident(st, t, out)) return S_OK;
         }
     }
     return S_OK;
@@ -7027,6 +7369,9 @@ static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr
             else pos = nl + 1;
         }
         bool in_class = false;
+        VbsClassDef cur_cls;
+        bool in_cls_proc = false;
+        std::u16string cur_cls_end;
         bool in_proc = false;
         std::u16string cur_proc_name, cur_proc_body;
         std::vector<std::u16string> cur_proc_params;
@@ -7035,7 +7380,93 @@ static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr
             std::u16string ln = script_trim(lines[li]);
             if (ln.empty() || ln[0] == '\'') continue;
             if (in_class) {
-                if (script_ieq(ln, u"end class")) in_class = false;
+                if (script_ieq(ln, u"end class")) {
+                    if (st && !cur_cls.name.empty()) {
+                        pthread_mutex_lock(&st->mu);
+                        bool updated = false;
+                        for (auto &c : st->vbs_classes) {
+                            if (script_ieq(c.name, cur_cls.name)) { c = cur_cls; updated = true; break; }
+                        }
+                        if (!updated) st->vbs_classes.push_back(cur_cls);
+                        pthread_mutex_unlock(&st->mu);
+                    }
+                    cur_cls = {};
+                    in_class = false;
+                    in_cls_proc = false;
+                    continue;
+                }
+                if (in_cls_proc) {
+                    if (script_ieq(ln, cur_cls_end)) in_cls_proc = false;
+                    continue;
+                }
+                bool is_priv = false;
+                std::u16string cr = ln;
+                if (cr.size() > 7 && script_ieq(cr.substr(0, 7), u"public ")) cr = script_trim(cr.substr(7));
+                else if (cr.size() > 8 && script_ieq(cr.substr(0, 8), u"private ")) { is_priv = true; cr = script_trim(cr.substr(8)); }
+                if (cr.size() > 8 && script_ieq(cr.substr(0, 8), u"default ")) cr = script_trim(cr.substr(8));
+                bool is_sub = cr.size() > 4 && script_ieq(cr.substr(0, 4), u"sub ");
+                bool is_fn = cr.size() > 9 && script_ieq(cr.substr(0, 9), u"function ");
+                bool is_prop = cr.size() > 9 && script_ieq(cr.substr(0, 9), u"property ");
+                if (is_sub || is_fn || is_prop) {
+                    std::u16string hdr = script_trim(cr.substr(is_sub ? 4 : 9));
+                    if (is_prop) {
+                        if (hdr.size() > 4 && (script_ieq(hdr.substr(0, 4), u"get ") ||
+                                               script_ieq(hdr.substr(0, 4), u"let ") ||
+                                               script_ieq(hdr.substr(0, 4), u"set ")))
+                            hdr = script_trim(hdr.substr(4));
+                        cur_cls_end = u"end property";
+                    } else {
+                        cur_cls_end = is_sub ? u"end sub" : u"end function";
+                    }
+                    in_cls_proc = true;
+                    if (!is_priv) {
+                        size_t lp = hdr.find('(');
+                        size_t sp = hdr.find_first_of(u" \t(");
+                        std::u16string mn = script_trim(sp == std::u16string::npos ? hdr : hdr.substr(0, sp));
+                        std::vector<std::u16string> mp;
+                        if (lp != std::u16string::npos) {
+                            size_t rp = hdr.find(')', lp + 1);
+                            if (rp != std::u16string::npos) {
+                                std::vector<std::u16string> ps;
+                                script_split_top(hdr.substr(lp + 1, rp - lp - 1), ',', ps);
+                                for (auto &p : ps) {
+                                    auto tp = script_trim(p);
+                                    if (tp.size() > 6 && (script_ieq(tp.substr(0, 6), u"byval ") || script_ieq(tp.substr(0, 6), u"byref ")))
+                                        tp = script_trim(tp.substr(6));
+                                    if (!tp.empty()) mp.push_back(std::move(tp));
+                                }
+                            }
+                        }
+                        if (!mn.empty()) {
+                            bool dup = false;
+                            for (const auto &em : cur_cls.members) {
+                                if (script_ieq(em.name, mn)) { dup = true; break; }
+                            }
+                            if (!dup) cur_cls.members.push_back({ std::move(mn), true, is_sub, std::move(mp) });
+                        }
+                    }
+                    continue;
+                }
+                if (!is_priv) {
+                    std::u16string vdecl = cr;
+                    if (vdecl.size() > 4 && script_ieq(vdecl.substr(0, 4), u"dim ")) vdecl = script_trim(vdecl.substr(4));
+                    std::vector<std::u16string> ds;
+                    script_split_top(vdecl, ',', ds);
+                    for (auto &d : ds) {
+                        auto td = script_trim(d);
+                        size_t lp = td.find('(');
+                        if (lp != std::u16string::npos) td = script_trim(td.substr(0, lp));
+                        if (!td.empty() && script_is_ident_start(td[0])) {
+                            bool ok_id = true;
+                            for (char16_t c : td) if (!script_is_ident_char(c)) { ok_id = false; break; }
+                            if (ok_id) {
+                                bool dup = false;
+                                for (const auto &em : cur_cls.members) if (script_ieq(em.name, td)) { dup = true; break; }
+                                if (!dup) cur_cls.members.push_back({ std::move(td), false, false, {} });
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             if (in_proc) {
@@ -7064,6 +7495,9 @@ static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr
             }
             if (ln.size() > 6 && script_ieq(ln.substr(0, 6), u"class ")) {
                 in_class = true;
+                in_cls_proc = false;
+                cur_cls = {};
+                cur_cls.name = script_trim(ln.substr(6));
                 continue;
             }
             /* Strip optional Public/Private prefix */
@@ -7159,9 +7593,13 @@ static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr
                 if (FAILED(hr)) return hr;
                 continue;
             }
-            /* Assignment: [Set] name = expr */
+            /* Assignment: [Set] name[()] = expr  or  [Set] obj.prop = expr */
+            bool is_set_stmt = false;
             std::u16string assign = rest;
-            if (assign.size() > 4 && script_ieq(assign.substr(0, 4), u"set ")) assign = script_trim(assign.substr(4));
+            if (assign.size() > 4 && script_ieq(assign.substr(0, 4), u"set ")) {
+                is_set_stmt = true;
+                assign = script_trim(assign.substr(4));
+            }
             size_t eq = std::u16string::npos;
             {
                 int par = 0; char16_t q = 0;
@@ -7174,20 +7612,82 @@ static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr
             }
             if (eq != std::u16string::npos) {
                 std::u16string lhs = script_trim(assign.substr(0, eq));
+                std::u16string rhs = script_trim(assign.substr(eq + 1));
+                /* Strip empty trailing parens like vbvar() = 3 */
+                if (lhs.size() >= 2 && lhs.back() == ')') {
+                    size_t lp = lhs.find_last_of('(');
+                    if (lp != std::u16string::npos && script_trim(lhs.substr(lp + 1, lhs.size() - lp - 2)).empty())
+                        lhs = script_trim(lhs.substr(0, lp));
+                }
+                size_t dot = lhs.find_last_of(u'.');
+                if (dot != std::u16string::npos && dot > 0 && dot + 1 < lhs.size()) {
+                    VARIANT base, vv;
+                    tt_VariantInit(&base);
+                    tt_VariantInit(&vv);
+                    HRESULT hr = script_eval_expr(scope, st, rhs, &vv, depth + 1);
+                    if (FAILED(hr)) { tt_VariantClear(&vv); return hr; }
+                    if (SUCCEEDED(script_eval_expr(scope, st, lhs.substr(0, dot), &base, depth + 1)) &&
+                        base.vt == VT_DISPATCH && base.pdispVal) {
+                        std::u16string pnm = script_trim(lhs.substr(dot + 1));
+                        IDispatchEx_ *dex = nullptr;
+                        WORD pf = is_set_stmt ? DISPATCH_PROPERTYPUTREF_ : DISPATCH_PROPERTYPUT_;
+                        DISPID putid = -3 /* DISPID_PROPERTYPUT */;
+                        DISPPARAMS dp = {};
+                        dp.rgvarg = &vv;
+                        dp.cArgs = 1;
+                        dp.rgdispidNamedArgs = &putid;
+                        dp.cNamedArgs = 1;
+                        EXCEPINFO ei = {};
+                        if (SUCCEEDED(base.pdispVal->QueryInterface(IID_IDispatchEx_, (void **)&dex)) && dex && probe_com_vtable(dex, 9)) {
+                            BSTR pn = alloc_bstr(pnm);
+                            DISPID pid = -1;
+                            if (pn && SUCCEEDED(dex->GetDispID(pn, 0x8u /* fdexNameCaseInsensitive */, &pid))) {
+                                auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+                                hr = dex->InvokeEx(pid, 0, pf, &dp, nullptr, &ei, sp);
+                                if (sp) sp->Release();
+                            }
+                            if (pn) tt_SysFreeString(pn);
+                            dex->Release();
+                        } else {
+                            if (dex && probe_com_ptr(dex)) dex->Release();
+                            WCHAR *wn = const_cast<WCHAR *>(reinterpret_cast<const WCHAR *>(pnm.c_str()));
+                            DISPID pid = -1;
+                            if (SUCCEEDED(base.pdispVal->GetIDsOfNames(IID_NULL_, &wn, 1, 0, &pid)))
+                                hr = base.pdispVal->Invoke(pid, IID_NULL_, 0, pf, &dp, nullptr, &ei, nullptr);
+                        }
+                        if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
+                        if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
+                        if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
+                    }
+                    tt_VariantClear(&base);
+                    tt_VariantClear(&vv);
+                    if (FAILED(hr)) return hr;
+                    continue;
+                }
                 bool is_simple_ident = !lhs.empty() && script_is_ident_start(lhs[0]);
                 for (char16_t c : lhs) if (!script_is_ident_char(c)) is_simple_ident = false;
                 if (is_simple_ident) {
-                    bool oe = false;
-                    if (st) { pthread_mutex_lock(&st->mu); oe = st->option_explicit; pthread_mutex_unlock(&st->mu); }
-                    if (oe && !scope->has_declared_var(lhs)) {
-                        std::u16string d = u"Variable is undefined: '" + lhs + u"'";
-                        return script_raise_error(st, (HRESULT)0x800A01F4u /* MAKE_VBSERROR(500) */,
-                                                  u"Microsoft VBScript runtime error", true, d, true);
-                    }
                     VARIANT vv;
                     tt_VariantInit(&vv);
-                    HRESULT hr = script_eval_expr(scope, st, assign.substr(eq + 1), &vv, depth + 1);
+                    HRESULT hr = script_eval_expr(scope, st, rhs, &vv, depth + 1);
                     if (FAILED(hr)) { tt_VariantClear(&vv); return hr; }
+                    if (!scope->has_declared_var(lhs)) {
+                        bool host_put = false;
+                        hr = script_put_host_global(st, lhs, vv, is_set_stmt, &host_put);
+                        if (host_put) {
+                            tt_VariantClear(&vv);
+                            if (FAILED(hr)) return hr;
+                            continue;
+                        }
+                        bool oe = false;
+                        if (st) { pthread_mutex_lock(&st->mu); oe = st->option_explicit; pthread_mutex_unlock(&st->mu); }
+                        if (oe) {
+                            tt_VariantClear(&vv);
+                            std::u16string d = u"Variable is undefined: '" + lhs + u"'";
+                            return script_raise_error(st, (HRESULT)0x800A01F4u /* MAKE_VBSERROR(500) */,
+                                                      u"Microsoft VBScript runtime error", true, d, true);
+                        }
+                    }
                     scope->set_member(lhs, vv, true);
                     tt_VariantClear(&vv);
                     continue;
@@ -7308,7 +7808,12 @@ static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr
                     HRESULT hr = script_eval_expr(scope, st, td.substr(eq + 1), &vv, depth + 1);
                     if (FAILED(hr)) { tt_VariantClear(&vv); return hr; }
                 }
-                if (!vn.empty()) scope->set_member(vn, vv, true);
+                if (!vn.empty()) {
+                    bool is_fn = false, is_nat = false;
+                    std::vector<std::u16string> fparams;
+                    script_extract_fn_meta(vv, &is_fn, &is_nat, &fparams);
+                    scope->set_member(vn, vv, !is_nat, is_fn && !is_nat, false, std::move(fparams));
+                }
                 tt_VariantClear(&vv);
             }
             continue;
@@ -7331,7 +7836,8 @@ static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr
             }
             continue;
         }
-        HRESULT hr = script_eval_expr(scope, st, stmt, nullptr, depth + 1);
+        if (out) tt_VariantClear(out);
+        HRESULT hr = script_eval_expr(scope, st, stmt, out, depth + 1);
         if (FAILED(hr)) return hr;
     }
     return S_OK;
@@ -7695,12 +8201,28 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
             gd->set_member(u"Math", cv, false);
             math_obj->Release();
 
-            /* isNaN */
+            /* isNaN, eval, decodeURI */
             auto *isnan_fn = new (std::nothrow) ScriptDispatchObj(rt_, u"Function");
-            if (!isnan_fn) return {};
+            auto *eval_fn = new (std::nothrow) ScriptDispatchObj(rt_, u"Function");
+            auto *dec_fn = new (std::nothrow) ScriptDispatchObj(rt_, u"Function");
+            if (!isnan_fn || !eval_fn || !dec_fn) {
+                if (isnan_fn) isnan_fn->Release();
+                if (eval_fn) eval_fn->Release();
+                if (dec_fn) dec_fn->Release();
+                return {};
+            }
+            isnan_fn->set_builtin_native();
+            eval_fn->set_builtin_eval();
+            dec_fn->set_builtin_native();
             tt_VariantInit(&cv); cv.vt = VT_DISPATCH; cv.pdispVal = static_cast<IDispatch *>(isnan_fn);
             gd->set_member(u"isNaN", cv, false);
             isnan_fn->Release();
+            tt_VariantInit(&cv); cv.vt = VT_DISPATCH; cv.pdispVal = static_cast<IDispatch *>(eval_fn);
+            gd->set_member(u"eval", cv, false);
+            eval_fn->Release();
+            tt_VariantInit(&cv); cv.vt = VT_DISPATCH; cv.pdispVal = static_cast<IDispatch *>(dec_fn);
+            gd->set_member(u"decodeURI", cv, false);
+            dec_fn->Release();
         }
         return next;
     }
@@ -9333,6 +9855,47 @@ struct IXMLHTTPRequest3_ : IXMLHTTPRequest2_ {
     virtual HRESULT WINAPI SetClientCertificate(DWORD count, const BYTE *hashes, const WCHAR *pin) = 0;
 };
 
+/* --- Shared inline IDispatchEx tear-off for SAX/MX objects --- */
+
+template <class Owner> class SaxDispExTearOff final : public IDispatchEx_ {
+    Owner *p_;
+public:
+    explicit SaxDispExTearOff(Owner *p) : p_(p) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+    ULONG WINAPI AddRef() override { return p_->AddRef(); }
+    ULONG WINAPI Release() override { return p_->Release(); }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override
+    {
+        if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER;
+        *n = 1;
+        return S_OK;
+    }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return p_->GetTypeInfo(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *ids) override { return p_->GetIDsOfNames(r, n, c, l, ids); }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae) override
+    {
+        return p_->Invoke(id, r, l, f, dp, res, ei, ae);
+    }
+    HRESULT WINAPI GetDispID(BSTR name, DWORD, DISPID *pid) override
+    {
+        if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
+        *pid = -1;
+        if (!name) return E_INVALIDARG;
+        WCHAR *nm = name;
+        return p_->GetIDsOfNames(IID_NULL_, &nm, 1, 0, pid);
+    }
+    HRESULT WINAPI InvokeEx(DISPID id, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, IServiceProvider_ *) override
+    {
+        return p_->Invoke(id, IID_NULL_, l, f, dp, res, ei, nullptr);
+    }
+    HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetMemberName(DISPID, BSTR *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetNameSpaceParent(IUnknown **) override { return E_NOTIMPL; }
+};
+
 /* --- SAXAttributes (IMXAttributes + tear-off ISAXAttributes) --- */
 
 class SAXAttributesObj final : public IMXAttributes_ {
@@ -9485,12 +10048,15 @@ class SAXAttributesObj final : public IMXAttributes_ {
     };
 
     LONG refs_ = 1;
+    bool reader_owned_ = false;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<Attr> attrs_;
     SaxTearOff sax_{ this };
+    SaxDispExTearOff<SAXAttributesObj> dispex_{ this };
     ~SAXAttributesObj() { pthread_mutex_destroy(&mu_); }
 
 public:
+    explicit SAXAttributesObj(bool reader_owned = false) : reader_owned_(reader_owned) {}
     ISAXAttributes_ *sax_iface() { return &sax_; }
     void push_attr(std::u16string uri, std::u16string local, std::u16string qname, std::u16string type, std::u16string value)
     {
@@ -9503,8 +10069,17 @@ public:
     {
         HRESULT hr = S_OK;
         if (!probe_qi_args(iid, out, &hr)) return hr;
+        if (reader_owned_) {
+            if (iid == IID_IUnknown || iid == IID_ISAXAttributes_) {
+                AddRef(); *out = static_cast<ISAXAttributes_ *>(&sax_); return S_OK;
+            }
+            return E_NOINTERFACE;
+        }
         if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IMXAttributes_) {
             AddRef(); *out = static_cast<IMXAttributes_ *>(this); return S_OK;
+        }
+        if (iid == IID_IDispatchEx_) {
+            AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_); return S_OK;
         }
         if (iid == IID_ISAXAttributes_) {
             AddRef(); *out = static_cast<ISAXAttributes_ *>(&sax_); return S_OK;
@@ -9646,9 +10221,11 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
     bool feat_prohibit_dtd_ = false;
     LONG aborted_ = 0;
     ControlTearOff ctrl_{ this };
+    ComBox<SAXAttributesObj> reader_attrs_;
 
     ~SAXXMLReaderObj()
     {
+        ComBox<SAXAttributesObj> ra; ra.swap(reader_attrs_);
         ComBox<ISAXContentHandler_> c; c.swap(content_);
         ComBox<ISAXErrorHandler_> e; e.swap(error_);
         ComBox<IUnknown> d; d.swap(dtd_);
@@ -9687,7 +10264,22 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                 if (cur->ns && cur->ns->prefix) {
                     qname = utf8_to_u16(reinterpret_cast<const char *>(cur->ns->prefix)) + u":" + local;
                 }
-                SAXAttributesObj *atts = new SAXAttributesObj();
+                ComBox<SAXAttributesObj> atts_box;
+                pthread_mutex_lock(&mu_);
+                atts_box = reader_attrs_;
+                pthread_mutex_unlock(&mu_);
+                if (!atts_box) {
+                    auto *na = new (std::nothrow) SAXAttributesObj(true);
+                    if (!na) return E_OUTOFMEMORY;
+                    ComBox<SAXAttributesObj> nb = adopt_com(na);
+                    if (!nb) return E_OUTOFMEMORY;
+                    pthread_mutex_lock(&mu_);
+                    if (!reader_attrs_) reader_attrs_ = nb;
+                    atts_box = reader_attrs_;
+                    pthread_mutex_unlock(&mu_);
+                }
+                SAXAttributesObj *atts = atts_box->ptr;
+                atts->clear();
                 if (ns_prefixes) {
                     for (xmlNsPtr ns = cur->nsDef; ns; ns = ns->next) {
                         std::u16string aq = ns->prefix ? (u"xmlns:" + utf8_to_u16(reinterpret_cast<const char *>(ns->prefix))) : u"xmlns";
@@ -9708,7 +10300,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                                               reinterpret_cast<const WCHAR *>(local.c_str()), (int32_t)local.size(),
                                               reinterpret_cast<const WCHAR *>(qname.c_str()), (int32_t)qname.size(),
                                               atts->sax_iface());
-                atts->Release();
+                atts_box.reset();
                 if (hr < 0) return hr;
                 if (cur->children) {
                     hr = walk_node(cur->children, ch, use_ns, ns_prefixes, depth + 1);
@@ -10155,6 +10747,7 @@ class MXWriterObj final : public IMXWriter_ {
     std::u16string buf_;
     ComBox<ISequentialStream_> out_stream_;
     ContentTearOff ch_{ this };
+    SaxDispExTearOff<MXWriterObj> dispex_{ this };
 
     ~MXWriterObj()
     {
@@ -10305,6 +10898,9 @@ public:
         if (!probe_qi_args(iid, out, &hr)) return hr;
         if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IMXWriter_) {
             AddRef(); *out = static_cast<IMXWriter_ *>(this); return S_OK;
+        }
+        if (iid == IID_IDispatchEx_) {
+            AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_); return S_OK;
         }
         if (iid == IID_ISAXContentHandler_) {
             AddRef(); *out = static_cast<ISAXContentHandler_ *>(&ch_); return S_OK;

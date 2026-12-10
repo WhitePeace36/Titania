@@ -142,7 +142,11 @@ TT_GUID(CLSID_FileMoniker_Ref_,            0x00000303, 0x0000, 0x0000, 0xC0, 0x0
 TT_GUID(CLSID_ItemMoniker_Ref_,            0x00000304, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_AntiMoniker_Ref_,            0x00000305, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_CompositeMoniker_Ref_,       0x00000309, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(CLSID_PointerMoniker_Ref_,         0x00000306, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(CLSID_ClassMoniker_Ref_,           0x0000031A, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(CLSID_ObjrefMoniker_Ref_,          0x00000327, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_StdGlobalInterfaceTable_Ref_, 0x00000323, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(CLSID_ManualResetEvent_Ref_,       0x0000032C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_GlobalOptions_Ref_,          0x0000034B, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_NULL_,                       0x00000000, 0x0000, 0x0000, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
 
@@ -2676,8 +2680,10 @@ public:
     {
         if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
         *p = nullptr;
+        LONG ty = 0;
         std::u16string t;
-        { ScopedLock lk(&mu_); t = tag_; }
+        { ScopedLock lk(&mu_); ty = type_; t = tag_; }
+        if (ty == 1 /* XMLELEMTYPE_TEXT */ || ty == 2 /* XMLELEMTYPE_COMMENT */) return E_NOTIMPL;
         *p = alloc_bstr_u16(t);
         return *p ? S_OK : E_OUTOFMEMORY;
     }
@@ -3034,12 +3040,12 @@ static XmlElemObj *build_xml_elem(xmlNodePtr node)
 {
     if (!node) return nullptr;
     if (node->type == XML_ELEMENT_NODE) {
-        std::u16string tag = node->name ? utf8_to_u16((const char *)node->name, strlen((const char *)node->name)) : u"";
+        std::u16string tag = node->name ? ascii_upper_u16(utf8_to_u16((const char *)node->name, strlen((const char *)node->name))) : u"";
         auto *el = new (std::nothrow) XmlElemObj(0 /* XMLELEMTYPE_ELEMENT */, tag);
         if (!el) return nullptr;
         for (xmlAttrPtr a = node->properties; a; a = a->next) {
             if (!a->name) continue;
-            std::u16string ak = utf8_to_u16((const char *)a->name, strlen((const char *)a->name));
+            std::u16string ak = ascii_upper_u16(utf8_to_u16((const char *)a->name, strlen((const char *)a->name)));
             xmlChar *av = xmlNodeListGetString(node->doc, a->children, 1);
             std::u16string av16 = av ? utf8_to_u16((const char *)av, strlen((const char *)av)) : u"";
             if (av) xmlFree(av);
@@ -3054,7 +3060,29 @@ static XmlElemObj *build_xml_elem(xmlNodePtr node)
     if (node->type == XML_TEXT_NODE || node->type == XML_CDATA_SECTION_NODE) {
         if (!node->content) return nullptr;
         std::u16string txt = utf8_to_u16((const char *)node->content, strlen((const char *)node->content));
+        if (node->type == XML_TEXT_NODE) {
+            bool all_ws = true;
+            for (char16_t ch : txt) {
+                if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') { all_ws = false; break; }
+            }
+            if (all_ws) return nullptr;
+        }
         auto *el = new (std::nothrow) XmlElemObj(1 /* XMLELEMTYPE_TEXT */, u"");
+        if (!el) return nullptr;
+        el->set_text_direct(txt);
+        return el;
+    }
+    if (node->type == XML_COMMENT_NODE) {
+        std::u16string txt = node->content ? utf8_to_u16((const char *)node->content, strlen((const char *)node->content)) : u"";
+        auto *el = new (std::nothrow) XmlElemObj(2 /* XMLELEMTYPE_COMMENT */, u"");
+        if (!el) return nullptr;
+        el->set_text_direct(txt);
+        return el;
+    }
+    if (node->type == XML_PI_NODE) {
+        std::u16string tag = node->name ? ascii_upper_u16(utf8_to_u16((const char *)node->name, strlen((const char *)node->name))) : u"";
+        std::u16string txt = node->content ? utf8_to_u16((const char *)node->content, strlen((const char *)node->content)) : u"";
+        auto *el = new (std::nothrow) XmlElemObj(5 /* XMLELEMTYPE_PI */, tag);
         if (!el) return nullptr;
         el->set_text_direct(txt);
         return el;
@@ -3198,7 +3226,7 @@ public:
         HRESULT hr = read_stream_capped(pStm, &xml, kMaxXmlBytes);
         if (hr < 0) return hr;
         xmlDocPtr doc = xmlReadMemory(xml.data(), (int)xml.size(), "document.xml", nullptr,
-                                      XML_PARSE_NOERROR | XML_PARSE_NOWARNING | XML_PARSE_NONET);
+                                      XML_PARSE_NOERROR | XML_PARSE_NOWARNING | XML_PARSE_NONET | XML_PARSE_NOBLANKS);
         if (!doc) return E_FAIL;
         xmlNodePtr r = xmlDocGetRootElement(doc);
         XmlElemObj *new_root = r ? build_xml_elem(r) : nullptr;
@@ -6628,7 +6656,8 @@ static WINAPI HRESULT tt_ole32_DllGetClassObject(const GUID *clsid, const GUID *
         &CLSID_DfMarshal_, &CLSID_PackagerMoniker_, &CLSID_Picture_Dib_, &CLSID_Picture_Metafile_, &CLSID_StdOleLink_,
         &CLSID_StdMarshal_Ref_, &CLSID_InProcFreeMarshaler_Ref_,
         &CLSID_FileMoniker_Ref_, &CLSID_ItemMoniker_Ref_, &CLSID_AntiMoniker_Ref_, &CLSID_CompositeMoniker_Ref_,
-        &CLSID_StdGlobalInterfaceTable_Ref_, &CLSID_GlobalOptions_Ref_,
+        &CLSID_PointerMoniker_Ref_, &CLSID_ClassMoniker_Ref_, &CLSID_ObjrefMoniker_Ref_,
+        &CLSID_StdGlobalInterfaceTable_Ref_, &CLSID_ManualResetEvent_Ref_, &CLSID_GlobalOptions_Ref_,
     };
     return dll_get_class_object_checked(kList, sizeof(kList) / sizeof(kList[0]), clsid, iid, out);
 }

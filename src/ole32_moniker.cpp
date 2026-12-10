@@ -320,8 +320,6 @@ public:
         if (left) return E_NOTIMPL;
         if (iid == tt_stg::IID_IStorage) {
             DWORD m = bind_mode(bc);
-            /* storages open shared or exclusive as the bind options say; direct readers deny writing */
-            if ((m & 0x70) == 0 && !(m & 0x10000)) m |= (m & 3) ? 0x10 : 0x20;
             return api<HRESULT (WINAPI *)(const WCHAR *, void *, DWORD, void *, DWORD, void **)>("ole32", "StgOpenStorage")(
                 (const WCHAR *)path.c_str(), nullptr, m, nullptr, 0, out);
         }

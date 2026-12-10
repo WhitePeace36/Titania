@@ -113,6 +113,13 @@ MSX_GUID(IID_IDSOControl_, 0x310afa62, 0x0575, 0x11d2, 0x9c, 0xa9, 0x00, 0x60, 0
 MSX_GUID(IID_ISchemaItem_, 0x50ea08b3, 0xdd1b, 0x4664, 0x9a, 0x50, 0xc2, 0xf4, 0x0f, 0x4b, 0xd7, 0x9a);
 MSX_GUID(IID_ISchema_, 0x50ea08b4, 0xdd1b, 0x4664, 0x9a, 0x50, 0xc2, 0xf4, 0x0f, 0x4b, 0xd7, 0x9a);
 MSX_GUID(IID_Selection, 0xaa634fc7, 0x5888, 0x44a7, 0xa2, 0x57, 0x3a, 0x47, 0x15, 0x0d, 0x3a, 0x0e);
+MSX_GUID(IID_IDispatchEx_, 0xa6ef9860, 0xc720, 0x11d0, 0x93, 0x37, 0x00, 0xa0, 0xc9, 0x0d, 0xca, 0xa9);
+MSX_GUID(IID_IObjectWithSite_, 0xfc4801a3, 0x2ba9, 0x11cf, 0xa2, 0x29, 0x00, 0xaa, 0x00, 0x3d, 0x73, 0x52);
+MSX_GUID(IID_IObjectSafety_, 0xcb5bdc81, 0x93c1, 0x11cf, 0x8f, 0x20, 0x00, 0x80, 0x5f, 0x2c, 0xd0, 0x64);
+MSX_GUID(IID_IServiceProvider_, 0x6d5140c1, 0x7436, 0x11ce, 0x80, 0x34, 0x00, 0xaa, 0x00, 0x60, 0x09, 0xfa);
+MSX_GUID(IID_IHTMLDocument2_, 0x332c4425, 0x26cb, 0x11d0, 0xb4, 0x83, 0x00, 0xc0, 0x4f, 0xd9, 0x01, 0x19);
+MSX_GUID(SID_SContainerDispatch_, 0xb722be00, 0x4e68, 0x101b, 0xa2, 0xbc, 0x00, 0xaa, 0x00, 0x40, 0x47, 0x70);
+static const GUID GUID_NULL_ = {};
 
 typedef int DOMNodeType;
 struct IXMLDOMNodeList; struct IXMLDOMNamedNodeMap; struct IXMLDOMDocument; struct IXMLDOMParseError; struct IXMLDOMImplementation;
@@ -209,7 +216,142 @@ struct IXTLRuntime : IXMLDOMNode {
 };
 struct IXMLDOMImplementation : IDispatch { M hasFeature(BSTR, BSTR, VARIANT_BOOL *) = 0; };
 struct ISequentialStream_ : IUnknown { M Read(void *, ULONG, ULONG *) = 0; M Write(const void *, ULONG, ULONG *) = 0; };
+struct IDispatchEx_ : IDispatch {
+    M GetDispID(BSTR, DWORD, DISPID *) = 0;
+    M InvokeEx(DISPID, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, IUnknown *) = 0;
+    M DeleteMemberByName(BSTR, DWORD) = 0;
+    M DeleteMemberByDispID(DISPID) = 0;
+    M GetMemberProperties(DISPID, DWORD, DWORD *) = 0;
+    M GetMemberName(DISPID, BSTR *) = 0;
+    M GetNextDispID(DWORD, DISPID, DISPID *) = 0;
+    M GetNameSpaceParent(IUnknown **) = 0;
+};
+struct IObjectWithSite_ : IUnknown {
+    M SetSite(IUnknown *) = 0;
+    M GetSite(const GUID &, void **) = 0;
+};
+struct IObjectSafety_ : IUnknown {
+    M GetInterfaceSafetyOptions(const GUID &, DWORD *, DWORD *) = 0;
+    M SetInterfaceSafetyOptions(const GUID &, DWORD, DWORD) = 0;
+};
+struct IServiceProvider_ : IUnknown {
+    M QueryService(const GUID &, const GUID &, void **) = 0;
+};
 #undef M
+
+template <class Owner> struct MsxDispExTearOff final : IDispatchEx_ {
+    Owner *owner;
+    explicit MsxDispExTearOff(Owner *o) : owner(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
+    ULONG WINAPI AddRef() override { return owner->AddRef(); }
+    ULONG WINAPI Release() override { return owner->Release(); }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return owner->GetTypeInfo(i, l, t); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *id) override { return owner->GetIDsOfNames(r, n, c, l, id); }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, UINT *ae) override { return owner->Invoke(id, r, l, f, p, res, e, ae); }
+    HRESULT WINAPI GetDispID(BSTR name, DWORD, DISPID *pid) override
+    {
+        if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
+        *pid = -1;
+        if (!name) return E_INVALIDARG;
+        WCHAR *nm = name;
+        return owner->GetIDsOfNames(GUID_NULL_, &nm, 1, 0, pid);
+    }
+    HRESULT WINAPI InvokeEx(DISPID id, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, IUnknown *) override
+    {
+        return owner->Invoke(id, GUID_NULL_, l, f, p, res, e, nullptr);
+    }
+    HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetMemberName(DISPID, BSTR *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetNameSpaceParent(IUnknown **) override { return E_NOTIMPL; }
+};
+
+static bool parse_nonneg_index(const WCHAR *s, LONG *out)
+{
+    if (!s || !tt_mem_readable(s, sizeof(WCHAR)) || !*s) return false;
+    LONG v = 0;
+    for (size_t i = 0; i < 12; i++) {
+        if (!tt_mem_readable(s + i, sizeof(WCHAR))) return false;
+        WCHAR c = s[i];
+        if (!c) { *out = v; return i > 0; }
+        if (c < '0' || c > '9') return false;
+        if (v > (0x7fffffff - (c - '0')) / 10) return false;
+        v = v * 10 + (c - '0');
+    }
+    return false;
+}
+
+std::string utf8(const WCHAR *w);
+
+template <class Owner> struct MsxCollDispExTearOff final : IDispatchEx_ {
+    static constexpr DISPID COLL_BASE = 0x000f4240;
+    static constexpr DISPID DISP_LENGTH = 0x0000004a;
+    Owner *owner;
+    explicit MsxCollDispExTearOff(Owner *o) : owner(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
+    ULONG WINAPI AddRef() override { return owner->AddRef(); }
+    ULONG WINAPI Release() override { return owner->Release(); }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return owner->GetTypeInfo(i, l, t); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *id) override { return owner->GetIDsOfNames(r, n, c, l, id); }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        if (id == 0 /* DISPID_VALUE */) {
+            if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS)) || p->cArgs != 1) return (HRESULT)0x8002000Eu /* DISP_E_BADPARAMCOUNT */;
+            if (!p->rgvarg || !tt_mem_readable(p->rgvarg, sizeof(VARIANT))) return E_INVALIDARG;
+            VARIANT iv; tt_VariantInit(&iv);
+            if (tt_VariantChangeType(&iv, &p->rgvarg[0], 0, VT_I4) < 0) return DISP_E_TYPEMISMATCH;
+            IXMLDOMNode *n = nullptr;
+            HRESULT hr = owner->get_item(iv.lVal, &n);
+            if (hr < 0) return hr;
+            if (res && tt_mem_writable(res, sizeof(VARIANT))) { res->vt = VT_DISPATCH; res->pdispVal = n; }
+            else if (n) n->Release();
+            return S_OK;
+        }
+        if (id == DISP_LENGTH) {
+            if (!(f & 2 /* DISPATCH_PROPERTYGET */)) return DISP_E_MEMBERNOTFOUND;
+            LONG len = 0;
+            HRESULT hr = owner->get_length(&len);
+            if (hr < 0) return hr;
+            if (res && tt_mem_writable(res, sizeof(VARIANT))) { res->vt = VT_I4; res->lVal = len; }
+            return S_OK;
+        }
+        if (id >= COLL_BASE) {
+            IXMLDOMNode *n = nullptr;
+            HRESULT hr = owner->get_item(id - COLL_BASE, &n);
+            if (hr < 0) return hr;
+            if (res && tt_mem_writable(res, sizeof(VARIANT))) { res->vt = VT_DISPATCH; res->pdispVal = n; }
+            else if (n) n->Release();
+            return S_OK;
+        }
+        return DISP_E_MEMBERNOTFOUND;
+    }
+    HRESULT WINAPI GetDispID(BSTR name, DWORD, DISPID *pid) override
+    {
+        if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
+        *pid = -1;
+        if (!name) return E_INVALIDARG;
+        LONG idx = 0;
+        if (parse_nonneg_index(name, &idx)) { *pid = COLL_BASE + idx; return S_OK; }
+        std::string s = utf8(name);
+        if (!strcasecmp(s.c_str(), "item")) { *pid = 0; return S_OK; }
+        if (!strcasecmp(s.c_str(), "length")) { *pid = DISP_LENGTH; return S_OK; }
+        return DISP_E_UNKNOWNNAME;
+    }
+    HRESULT WINAPI InvokeEx(DISPID id, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, IUnknown *) override
+    {
+        return Invoke(id, GUID_NULL_, l, f, p, res, e, nullptr);
+    }
+    HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetMemberName(DISPID, BSTR *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetNameSpaceParent(IUnknown **) override { return E_NOTIMPL; }
+};
 
 IXTLRuntime *create_xtl_runtime(IXMLDOMNode *owner);
 
@@ -436,20 +578,26 @@ template <class I> struct NodeImpl : I {
     LONG refs = 1;
     xmlNodePtr node;
     Document *doc;                                  /* the owning document wrapper (kept alive) */
+    MsxDispExTearOff<NodeImpl<I>> dispex_to{ this };
     NodeImpl(xmlNodePtr n, Document *d);
     virtual ~NodeImpl() {}
     virtual bool supports(const GUID &iid) = 0;
+    virtual bool qi_extra(const GUID &, void **) { return false; }
     virtual void destroy();
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = NULL;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_POINTER;
-        if (same(iid, IID_IUnknown_) || same(iid, IID_IDispatch_) || same(iid, IID_Node) || supports(iid)) { this->AddRef(); *out = this; return S_OK; }
-        if (same(iid, IID_IXTLRuntime)) { *out = create_xtl_runtime(this); return S_OK; }
-        if (same(iid, IID_IDSOControl_) && node && node->type == XML_DOCUMENT_NODE) {
-            return tt_p2_web_create_dso_control_for_doc(this, iid, out);
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_Node) || supports(g)) { this->AddRef(); *out = this; return S_OK; }
+        if (same(g, IID_IDispatchEx_)) { this->AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        if (qi_extra(g, out)) return S_OK;
+        if (same(g, IID_IXTLRuntime)) { *out = create_xtl_runtime(this); return S_OK; }
+        if (same(g, IID_IDSOControl_) && node && node->type == XML_DOCUMENT_NODE) {
+            return tt_p2_web_create_dso_control_for_doc(this, g, out);
         }
         return E_NOINTERFACE;
     }
@@ -698,6 +846,99 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
          inline_schema = false, multi_errors = false, forced_resync = true, server_http = false, populate_defaults = false;
     LONG max_depth = 256, max_size = 0;
     IUnknown *schemas = NULL;     /* an XMLSchemaCache of ours (putref_schemas) */
+    IUnknown *site = NULL;        /* IObjectWithSite site */
+    DWORD safety_opts = 0;
+
+    struct SiteTearOff final : IObjectWithSite_ {
+        Document *owner;
+        explicit SiteTearOff(Document *o) : owner(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner->AddRef(); }
+        ULONG WINAPI Release() override { return owner->Release(); }
+        HRESULT WINAPI SetSite(IUnknown *s) override
+        {
+            if (s && !probe_com_slots3(s)) return E_INVALIDARG;
+            IUnknown *old = NULL;
+            if (s) s->AddRef();
+            { LOCK; old = owner->site; owner->site = s; }
+            if (old) old->Release();
+            if (s) {
+                /* Mirror MSXML3 SetSite probes outside msx_lock */
+                void *p = NULL;
+                if (s->QueryInterface(IID_IHTMLDocument2_, &p) >= 0 && p) ((IUnknown *)p)->Release();
+                IServiceProvider_ *sp = NULL;
+                if (s->QueryInterface(IID_IServiceProvider_, (void **)&sp) >= 0 && sp) {
+                    void *doc2 = NULL;
+                    if (sp->QueryService(SID_SContainerDispatch_, IID_IHTMLDocument2_, &doc2) >= 0 && doc2)
+                        ((IUnknown *)doc2)->Release();
+                    sp->Release();
+                }
+            }
+            return S_OK;
+        }
+        HRESULT WINAPI GetSite(const GUID &riid, void **out) override
+        {
+            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+            *out = NULL;
+            const GUID *priid = tt_refiid_ptr(riid);
+            if (!priid || !tt_mem_readable(priid, sizeof(GUID))) return E_POINTER;
+            GUID g{}; memcpy(&g, priid, sizeof(GUID));
+            IUnknown *s = NULL;
+            { LOCK; s = owner->site; if (s) s->AddRef(); }
+            if (!s) return E_FAIL;
+            HRESULT hr = s->QueryInterface(g, out);
+            s->Release();
+            return hr;
+        }
+    } site_to{ this };
+
+    struct SafetyTearOff final : IObjectSafety_ {
+        Document *owner;
+        explicit SafetyTearOff(Document *o) : owner(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner->AddRef(); }
+        ULONG WINAPI Release() override { return owner->Release(); }
+        HRESULT WINAPI GetInterfaceSafetyOptions(const GUID &riid, DWORD *supported, DWORD *enabled) override
+        {
+            if (!supported || !enabled || !tt_mem_writable(supported, sizeof(DWORD)) || !tt_mem_writable(enabled, sizeof(DWORD)))
+                return E_POINTER;
+            const GUID *priid = tt_refiid_ptr(riid);
+            if (priid) {
+                if (!tt_mem_readable(priid, sizeof(GUID))) return E_POINTER;
+                GUID g{}; memcpy(&g, priid, sizeof(GUID));
+                if (!same(g, IID_IUnknown_) && !same(g, IID_IDispatch_) && !same(g, IID_IDispatchEx_) &&
+                    !same(g, IID_Node) && !same(g, IID_Document) && !same(g, IID_Document2) && !same(g, IID_Document3)) {
+                    *supported = 0; *enabled = 0; return E_NOINTERFACE;
+                }
+            }
+            LOCK;
+            *supported = 0x0b;
+            *enabled = owner->safety_opts;
+            return S_OK;
+        }
+        HRESULT WINAPI SetInterfaceSafetyOptions(const GUID &riid, DWORD mask, DWORD enabled) override
+        {
+            const GUID *priid = tt_refiid_ptr(riid);
+            if (priid) {
+                if (!tt_mem_readable(priid, sizeof(GUID))) return E_POINTER;
+                GUID g{}; memcpy(&g, priid, sizeof(GUID));
+                if (!same(g, IID_IUnknown_) && !same(g, IID_IDispatch_) && !same(g, IID_IDispatchEx_) &&
+                    !same(g, IID_Node) && !same(g, IID_Document) && !same(g, IID_Document2) && !same(g, IID_Document3))
+                    return E_NOINTERFACE;
+            }
+            if (mask & ~0x0bu) return E_FAIL;
+            LOCK;
+            owner->safety_opts = (owner->safety_opts & ~mask) | (enabled & mask);
+            return S_OK;
+        }
+    } safety_to{ this };
+
+    bool qi_extra(const GUID &iid, void **out) override
+    {
+        if (same(iid, IID_IObjectWithSite_)) { AddRef(); *out = static_cast<IObjectWithSite_ *>(&site_to); return true; }
+        if (same(iid, IID_IObjectSafety_)) { AddRef(); *out = static_cast<IObjectSafety_ *>(&safety_to); return true; }
+        return false;
+    }
     void set_version(int v, bool ft)
     {
         ver = v; free_threaded = ft;
@@ -726,6 +967,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         for (xmlDocPtr d : retired) xmlFreeDoc(d);
         xmlFreeDoc(xdoc);
         if (schemas) schemas->Release();
+        if (site) site->Release();
         wrapper_remove(this);
         delete this;
     }
@@ -1255,14 +1497,20 @@ static xmlNodePtr unwrap_locked(IXMLDOMNode *n)
 /* ---- node lists (live children or a static set) and the attribute map ---- */
 struct NodeList final : IXMLDOMSelection {
     LONG refs = 1; Document *doc = nullptr; NodeImpl<IXMLDOMNode> *owner = nullptr; std::vector<IXMLDOMNode *> items; bool live; LONG pos = 0;
+    MsxCollDispExTearOff<NodeList> dispex_to{ this };
     explicit NodeList(Document *d) : doc(d), live(false) { d->AddRef(); }
     explicit NodeList(NodeImpl<IXMLDOMNode> *o) : owner(o), live(true) { o->AddRef(); }
     ~NodeList() { for (auto *i : items) i->Release(); if (owner) owner->Release(); if (doc) doc->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (same(iid, IID_IUnknown_) || same(iid, IID_IDispatch_) || same(iid, IID_NodeList) || same(iid, IID_Selection)) { AddRef(); *out = this; return S_OK; }
-        *out = NULL; return E_NOINTERFACE;
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = NULL;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_NodeList) || same(g, IID_Selection)) { AddRef(); *out = this; return S_OK; }
+        if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) { LOCK; delete this; } return (ULONG)r; }
@@ -1312,13 +1560,19 @@ IXMLDOMNodeList *static_list(const std::vector<xmlNodePtr> &nodes, Document *doc
 
 struct AttrMap final : IXMLDOMNamedNodeMap {
     LONG refs = 1; xmlNodePtr elem; LONG pos = 0; NodeImpl<IXMLDOMNode> *owner;
+    MsxCollDispExTearOff<AttrMap> dispex_to{ this };
     AttrMap(xmlNodePtr e, NodeImpl<IXMLDOMNode> *o) : elem(e), owner(o) { o->AddRef(); }
     Document *cur_doc() const { return owner->doc; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (same(iid, IID_IUnknown_) || same(iid, IID_IDispatch_) || same(iid, IID_NamedNodeMap)) { AddRef(); *out = this; return S_OK; }
-        *out = NULL; return E_NOINTERFACE;
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = NULL;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_NamedNodeMap)) { AddRef(); *out = this; return S_OK; }
+        if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) { LOCK; owner->Release(); delete this; } return (ULONG)r; }
@@ -1498,15 +1752,19 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
 
 struct ParseError final : IXMLDOMParseError2 {
     LONG refs = 1, code, line, pos; std::string reason, src, url;
+    MsxDispExTearOff<ParseError> dispex_to{ this };
     ParseError(LONG c, LONG l, LONG p, const std::string &r, const std::string &s, const std::string &u) : code(c), line(l), pos(p), reason(r), src(s), url(u) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = NULL;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_POINTER;
-        if (same(iid, IID_IUnknown_) || same(iid, IID_IDispatch_) || same(iid, IID_ParseError) || same(iid, IID_IXMLDOMParseError2)) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_ParseError) || same(g, IID_IXMLDOMParseError2)) {
             AddRef(); *out = this; return S_OK;
         }
+        if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -1938,11 +2196,17 @@ struct XtlRuntimeTearOff final : IXTLRuntime {
 IXTLRuntime *create_xtl_runtime(IXMLDOMNode *owner) { return new XtlRuntimeTearOff(owner); }
 struct Implementation final : IXMLDOMImplementation {
     LONG refs = 1;
+    MsxDispExTearOff<Implementation> dispex_to{ this };
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (same(iid, IID_IUnknown_) || same(iid, IID_IDispatch_) || same(iid, IID_Implementation)) { AddRef(); *out = this; return S_OK; }
-        *out = NULL; return E_NOINTERFACE;
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = NULL;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_Implementation)) { AddRef(); *out = this; return S_OK; }
+        if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -2141,6 +2405,12 @@ static std::string xsl_pattern_to_xpath(const std::string &e)
             else if (func || axis || attr || op) o += name;
             else o += "*[name()='" + name + "']";
             i = j; prev = 'a';
+            continue;
+        }
+        if (c == '!' && (i + 1 >= e.size() || e[i + 1] != '=')) {
+            o += '/';
+            prev = '/';
+            i++;
             continue;
         }
         o += c;
@@ -2944,15 +3214,21 @@ struct IXSLProcessor : IDispatch {
 
 struct XslTemplate final : IXSLTemplate {
     LONG refs = 1;
+    MsxDispExTearOff<XslTemplate> dispex_to{ this };
     IXMLDOMNode *sheet = NULL;            /* the stylesheet node as given (one of our wrappers, kept alive) */
     xsltStylesheetPtr compiled = NULL;    /* compiled once, shared by every processor of this template */
     XsltRun cfg = {};                     /* the stylesheet document's switches when it was set */
     IXMLDOMNode *detach_locked() { if (compiled) xslt.free_style(compiled); compiled = NULL; IXMLDOMNode *old = sheet; sheet = NULL; return old; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (same(iid, IID_IUnknown_) || same(iid, IID_IDispatch_) || same(iid, IID_XSLTemplate)) { AddRef(); *out = this; return S_OK; }
-        *out = NULL; return E_NOINTERFACE;
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = NULL;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_XSLTemplate)) { AddRef(); *out = this; return S_OK; }
+        if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -3044,11 +3320,17 @@ struct XslProcessor final : IXSLProcessor {
             pthread_cond_wait(&io_cv, &io_lock);
         }
     }
+    MsxDispExTearOff<XslProcessor> dispex_to{ this };
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (same(iid, IID_IUnknown_) || same(iid, IID_IDispatch_) || same(iid, IID_XSLProcessor)) { AddRef(); *out = this; return S_OK; }
-        *out = NULL; return E_NOINTERFACE;
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = NULL;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_XSLProcessor)) { AddRef(); *out = this; return S_OK; }
+        if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -3295,6 +3577,7 @@ SchemaCache *our_cache(IUnknown *u);
 struct ValidationMsg { std::string msg; };
 struct SchemaCache final : IXMLDOMSchemaCollection2 {
     LONG refs = 1; int ver;
+    MsxDispExTearOff<SchemaCache> dispex_to{ this };
     /* what xs:import/xs:include read: the schema files, under the version's ProhibitDTD default */
     const LoadPolicy *import_policy() const
     {
@@ -3308,12 +3591,17 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
     static std::unordered_set<const void *> *caches;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = NULL;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g{}; memcpy(&g, piid, sizeof(GUID));
         /* MSXML 6 also answers its class id (an internal identity check, seen in Wine's tests) */
         static const GUID clsid60 = { 0x88d96a07, 0xf192, 0x11d4, { 0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5 } };
-        if (same(iid, IID_IUnknown_) || same(iid, IID_IDispatch_) || same(iid, IID_SchemaCollection) || same(iid, IID_SchemaCollection2) ||
-            (ver >= 6 && same(iid, clsid60))) { AddRef(); *out = this; return S_OK; }
-        *out = NULL; return E_NOINTERFACE;
+        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_SchemaCollection) || same(g, IID_SchemaCollection2) ||
+            (ver >= 6 && same(g, clsid60))) { AddRef(); *out = this; return S_OK; }
+        if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override

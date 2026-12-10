@@ -864,7 +864,7 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
     GUID clsid_;
     IStorage *stg_ = nullptr;
     UnkBox *running_data_ = nullptr;
-    DWORD next_conn_ = 1;
+    DWORD next_conn_ = 2;
     bool dirty_ = false;
     std::vector<CacheSlot> slots_;
     UnkBox *view_sink_ = nullptr;
@@ -960,6 +960,87 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
     }
 
     static bool is_pres_fmt(WORD cf) { return cf == 0 || cf == 2 || cf == 3 || cf == 8 || cf == 14; }
+    static bool is_dib_or_bm(WORD cf) { return cf == 2 || cf == 8; }
+
+    struct BITMAP_dc {
+        LONG bmType, bmWidth, bmHeight, bmWidthBytes;
+        WORD bmPlanes, bmBitsPixel;
+        void *bmBits;
+    };
+
+    static HANDLE dib_from_bitmap(HANDLE hbm)
+    {
+        if (!hbm) return nullptr;
+        BITMAP_dc bm{};
+        auto get_obj = api<int (WINAPI *)(HANDLE, int, void *)>("gdi32", "GetObjectW");
+        auto create_dc = api<HDC (WINAPI *)(HDC)>("gdi32", "CreateCompatibleDC");
+        auto delete_dc = api<BOOL (WINAPI *)(HDC)>("gdi32", "DeleteDC");
+        auto get_dibits = api<int (WINAPI *)(HDC, HANDLE, UINT, UINT, void *, void *, UINT)>("gdi32", "GetDIBits");
+        if (!get_obj || !create_dc || !delete_dc || !get_dibits) return nullptr;
+        if (get_obj(hbm, (int)sizeof(bm), &bm) < (int)(sizeof(LONG) * 4 + sizeof(WORD) * 2)) return nullptr;
+        if (bm.bmWidth <= 0 || bm.bmHeight == 0) return nullptr;
+        uint32_t abs_h = (uint32_t)(bm.bmHeight < 0 ? -(int64_t)bm.bmHeight : (int64_t)bm.bmHeight);
+        WORD bpp = bm.bmBitsPixel <= 1 ? 1 : bm.bmBitsPixel <= 4 ? 4 : bm.bmBitsPixel <= 8 ? 8 :
+                   bm.bmBitsPixel <= 16 ? 16 : bm.bmBitsPixel <= 24 ? 24 : 32;
+        size_t clr_sz = (bpp <= 8) ? ((size_t)1u << bpp) * 4u : 0u;
+        size_t row_bits = 0, stride = 0, pix_sz = 0;
+        if (!tt::checked_mul((size_t)(uint32_t)bm.bmWidth, (size_t)bpp, &row_bits)) return nullptr;
+        if (row_bits > SIZE_MAX - 31u) return nullptr;
+        stride = ((row_bits + 31u) / 32u) * 4u;
+        if (!tt::checked_mul(stride, (size_t)abs_h, &pix_sz)) return nullptr;
+        if (pix_sz > MAX_PRES_BYTES || sizeof(BITMAPINFOHEADER_dc) + clr_sz + pix_sz > MAX_PRES_BYTES) return nullptr;
+        size_t total = sizeof(BITMAPINFOHEADER_dc) + clr_sz + pix_sz;
+        HANDLE hg = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042 /* GHND */, total);
+        if (!hg) return nullptr;
+        uint8_t *p = (uint8_t *)api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(hg);
+        if (!p) { api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(hg); return nullptr; }
+        BITMAPINFOHEADER_dc bih{};
+        bih.biSize = sizeof(bih);
+        bih.biWidth = bm.bmWidth;
+        bih.biHeight = (LONG)abs_h;
+        bih.biPlanes = 1;
+        bih.biBitCount = bpp;
+        bih.biCompression = 0 /* BI_RGB */;
+        bih.biSizeImage = (DWORD)pix_sz;
+        memcpy(p, &bih, sizeof(bih));
+        HDC hdc = create_dc(nullptr);
+        int lines = hdc ? get_dibits(hdc, hbm, 0, abs_h, p + sizeof(bih) + clr_sz, p, 0 /* DIB_RGB_COLORS */) : 0;
+        if (hdc) delete_dc(hdc);
+        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(hg);
+        if (!lines) { api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(hg); return nullptr; }
+        return hg;
+    }
+
+    static HANDLE bitmap_from_dib(HANDLE hglob)
+    {
+        if (!hglob) return nullptr;
+        auto create_dc = api<HDC (WINAPI *)(HDC)>("gdi32", "CreateCompatibleDC");
+        auto delete_dc = api<BOOL (WINAPI *)(HDC)>("gdi32", "DeleteDC");
+        auto create_dib = api<HANDLE (WINAPI *)(HDC, const void *, DWORD, const void *, const void *, UINT)>("gdi32", "CreateDIBitmap");
+        if (!create_dc || !delete_dc || !create_dib) return nullptr;
+        SIZE_T sz = api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(hglob);
+        if (sz < sizeof(BITMAPINFOHEADER_dc)) return nullptr;
+        const uint8_t *p = (const uint8_t *)api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(hglob);
+        if (!p) return nullptr;
+        BITMAPINFOHEADER_dc bih{};
+        memcpy(&bih, p, sizeof(bih));
+        HANDLE hbm = nullptr;
+        if (bih.biSize >= sizeof(BITMAPINFOHEADER_dc) && bih.biSize <= sz) {
+            size_t clr = 0;
+            if (bih.biClrUsed) clr = (size_t)bih.biClrUsed * 4u;
+            else if (bih.biBitCount <= 8) clr = ((size_t)1u << bih.biBitCount) * 4u;
+            else if (bih.biCompression == 3 /* BI_BITFIELDS */ && bih.biSize == 40) clr = 12u;
+            if (clr <= sz - bih.biSize) {
+                HDC hdc = create_dc(nullptr);
+                if (hdc) {
+                    hbm = create_dib(hdc, p, 4 /* CBM_INIT */, p + bih.biSize + clr, p, 0 /* DIB_RGB_COLORS */);
+                    delete_dc(hdc);
+                }
+            }
+        }
+        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(hglob);
+        return hbm;
+    }
 
     static bool read_stream_all(IStream *stm, std::vector<uint8_t> &out)
     {
@@ -1175,7 +1256,7 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
             tt::ScopedLock l(lock_);
             for (const auto &s : slots_) {
                 if (!(s.fmt.dwAspect & aspect)) continue;
-                if (cf_filter && s.fmt.cfFormat != cf_filter) continue;
+                if (cf_filter && s.fmt.cfFormat != cf_filter && !(is_dib_or_bm(s.fmt.cfFormat) && is_dib_or_bm(cf_filter))) continue;
                 if (s.box) {
                     s.box->add_ref();
                     if (ext_out) *ext_out = s.extent;
@@ -1297,13 +1378,18 @@ public:
         UnkBox *run_box = nullptr;
         FORMATETC_ reg_fmt = *fmt;
         reg_fmt.ptd = nullptr;
+        if (reg_fmt.cfFormat == 2 /* CF_BITMAP */) {
+            reg_fmt.cfFormat = 8 /* CF_DIB */;
+            reg_fmt.tymed = 1 /* TYMED_HGLOBAL */;
+        }
         {
             tt::ScopedLock l(lock_);
             for (auto &s : slots_) {
-                bool cf_match = (s.fmt.cfFormat == fmt->cfFormat) ||
-                                (fmt->cfFormat == 0 && is_pres_fmt(s.fmt.cfFormat)) ||
-                                (s.fmt.cfFormat == 0 && is_pres_fmt(fmt->cfFormat));
-                if (cf_match && s.fmt.dwAspect == fmt->dwAspect && s.fmt.lindex == fmt->lindex) {
+                bool cf_match = (s.fmt.cfFormat == reg_fmt.cfFormat) ||
+                                (is_dib_or_bm(s.fmt.cfFormat) && is_dib_or_bm(reg_fmt.cfFormat)) ||
+                                (reg_fmt.cfFormat == 0 && is_pres_fmt(s.fmt.cfFormat)) ||
+                                (s.fmt.cfFormat == 0 && is_pres_fmt(reg_fmt.cfFormat));
+                if (cf_match && s.fmt.dwAspect == reg_fmt.dwAspect && s.fmt.lindex == reg_fmt.lindex) {
                     if (conn) *conn = s.conn;
                     return CACHE_S_SAMECACHE_;
                 }
@@ -1380,7 +1466,7 @@ public:
             sd.advf = s.advf;
             sd.dwConnection = s.conn;
             v.push_back(sd);
-            if (s.is_contents && s.fmt.cfFormat == 8 /* CF_DIB */) {
+            if (s.fmt.cfFormat == 8 /* CF_DIB */) {
                 STATDATA_ bm{};
                 bm.formatetc = { 2 /* CF_BITMAP */, nullptr, s.fmt.dwAspect, s.fmt.lindex, 16 /* TYMED_GDI */ };
                 bm.advf = s.advf;
@@ -1402,24 +1488,48 @@ public:
             tt::ScopedLock l(lock_);
             for (auto &s : slots_) {
                 bool cf_match = (s.fmt.cfFormat == fmt->cfFormat) ||
+                                (is_dib_or_bm(s.fmt.cfFormat) && is_dib_or_bm(fmt->cfFormat)) ||
                                 (s.fmt.cfFormat == 0 && is_pres_fmt(fmt->cfFormat));
                 if (cf_match && s.fmt.dwAspect == fmt->dwAspect) { matched = true; break; }
             }
         }
         if (!matched) return OLE_E_BLANK_;
-        STGMEDIUM_ copied{};
-        if (!release && !copy_med(*med, copied)) return E_OUTOFMEMORY;
-        MedBox *nb = new MedBox{ 1, release ? *med : copied };
+        STGMEDIUM_ stored{};
+        bool took_ownership = false;
+        if (fmt->cfFormat == 2 /* CF_BITMAP */ && med->tymed == 16 /* TYMED_GDI */ && med->u.hBitmap) {
+            HANDLE dib = dib_from_bitmap(med->u.hBitmap);
+            if (dib) {
+                stored.tymed = 1 /* TYMED_HGLOBAL */;
+                stored.u.hGlobal = dib;
+                if (release) {
+                    api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(med);
+                    took_ownership = true;
+                }
+            }
+        }
+        if (!stored.tymed) {
+            if (!release) {
+                if (!copy_med(*med, stored)) return E_OUTOFMEMORY;
+            } else {
+                stored = *med;
+            }
+        }
+        MedBox *nb = new (std::nothrow) MedBox{ 1, stored };
+        if (!nb) {
+            if (!release || took_ownership) api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&stored);
+            return E_OUTOFMEMORY;
+        }
         matched = false;
         {
             tt::ScopedLock l(lock_);
             for (auto &s : slots_) {
                 bool cf_match = (s.fmt.cfFormat == fmt->cfFormat) ||
+                                (is_dib_or_bm(s.fmt.cfFormat) && is_dib_or_bm(fmt->cfFormat)) ||
                                 (s.fmt.cfFormat == 0 && is_pres_fmt(fmt->cfFormat));
                 if (cf_match && s.fmt.dwAspect == fmt->dwAspect) {
                     if (s.fmt.cfFormat == 0 && fmt->cfFormat) {
-                        s.fmt.cfFormat = fmt->cfFormat;
-                        s.fmt.tymed = fmt->tymed;
+                        s.fmt.cfFormat = (fmt->cfFormat == 2) ? 8 : fmt->cfFormat;
+                        s.fmt.tymed = (fmt->cfFormat == 2) ? 1 : fmt->tymed;
                     }
                     drop = s.box;
                     s.box = nb;
@@ -1430,7 +1540,7 @@ public:
                 }
             }
         }
-        if (!matched) { if (release) delete nb; else nb->release(); return OLE_E_BLANK_; }
+        if (!matched) { if (release && !took_ownership) delete nb; else nb->release(); return OLE_E_BLANK_; }
         if (drop) drop->release();
         notify_view(fmt->dwAspect);
         return S_OK;
@@ -1495,7 +1605,16 @@ public:
         memset(med, 0, sizeof *med);
         MedBox *found = ensure_slot_box(fmt->dwAspect, fmt->cfFormat, nullptr);
         if (!found) return OLE_E_BLANK_;
-        bool ok = copy_med(found->med, *med);
+        bool ok = false;
+        if (fmt->cfFormat == 2 /* CF_BITMAP */ && found->med.tymed == 1 /* TYMED_HGLOBAL */) {
+            HANDLE hbm = bitmap_from_dib(found->med.u.hGlobal);
+            if (hbm) { med->tymed = 16 /* TYMED_GDI */; med->u.hBitmap = hbm; ok = true; }
+        } else if (fmt->cfFormat == 8 /* CF_DIB */ && found->med.tymed == 16 /* TYMED_GDI */) {
+            HANDLE hg = dib_from_bitmap(found->med.u.hBitmap);
+            if (hg) { med->tymed = 1 /* TYMED_HGLOBAL */; med->u.hGlobal = hg; ok = true; }
+        } else {
+            ok = copy_med(found->med, *med);
+        }
         found->release();
         return ok ? S_OK : E_OUTOFMEMORY;
     }
@@ -1505,7 +1624,10 @@ public:
         if (!fmt) return E_INVALIDARG;
         tt::ScopedLock l(lock_);
         for (const auto &s : slots_)
-            if ((s.box || (stg_ && !s.stream_name.empty())) && s.fmt.cfFormat == fmt->cfFormat && (s.fmt.dwAspect & fmt->dwAspect)) return S_OK;
+            if ((s.box || (stg_ && !s.stream_name.empty())) &&
+                (s.fmt.cfFormat == fmt->cfFormat || (is_dib_or_bm(s.fmt.cfFormat) && is_dib_or_bm(fmt->cfFormat))) &&
+                (s.fmt.dwAspect & fmt->dwAspect))
+                return S_OK;
         return DV_E_FORMATETC_;
     }
     HRESULT WINAPI GetCanonicalFormatEtc(FORMATETC_ *in, FORMATETC_ *out) override

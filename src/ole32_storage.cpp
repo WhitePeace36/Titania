@@ -689,8 +689,8 @@ public:
     HRESULT WINAPI MoveElementTo(const WCHAR *name, IStorage *dst, const WCHAR *newname, DWORD flags) override
     {
         if (!name || !newname) return cfb::STG_E_INVALIDNAME;
-        if (!dst) return cfb::STG_E_INVALIDPOINTER;
         if (flags > 1) return cfb::STG_E_INVALIDFLAG;
+        if (!dst) return cfb::STG_E_INVALIDPOINTER;
         ustr nm = wstr(name), nn = wstr(newname);
         if (!cfb::name_valid(nn)) return cfb::STG_E_INVALIDNAME;
         Storage *d = as_ours(dst);
@@ -702,7 +702,7 @@ public:
             cfb::Info in;
             if (vt->find(vn, nm, &n) < 0 || vt->info(n, in) < 0) return cfb::STG_E_FILENOTFOUND;
             if (flags == 0 && !can_write(mode)) return cfb::STG_E_ACCESSDENIED;
-            HRESULT hr = copy_one_foreign(vt, n, in, dst, (const WCHAR *)nn.c_str());
+            HRESULT hr = copy_one_foreign(vt, n, in, dst, (const WCHAR *)nn.c_str(), 0, flags == 1);
             if (hr >= 0 && flags == 0) hr = vt->destroy(n);
             return hr;
         }
@@ -717,7 +717,8 @@ public:
         if (doc->is_open(vt, n)) return cfb::STG_E_ACCESSDENIED;
         HRESULT hr;
         if (d->vt->find(d->vn, nn, &x) >= 0) {
-            if (d->vt == vt && x == n) return S_OK;
+            if (d->vt == vt && x == n) return cfb::STG_E_ACCESSDENIED;
+            if (flags == 0) return cfb::STG_E_FILEALREADYEXISTS;
             if ((hr = d->vt->destroy(x)) < 0) return hr;
         }
         if ((hr = d->vt->create(d->vn, nn, in.type, &x)) < 0) return hr;
@@ -725,12 +726,13 @@ public:
         if (in.type == cfb::T_STORAGE) { cfb::InfoSet s; s.ctime = &in.ctime; s.mtime = &in.mtime; d->vt->set_info(x, s); }
         return flags == 0 ? vt->destroy(n) : S_OK;
     }
-    HRESULT copy_one_foreign(cfb::Tree *t, uint32_t n, const cfb::Info &in, IStorage *dst, const WCHAR *as, int depth = 0)
+    HRESULT copy_one_foreign(cfb::Tree *t, uint32_t n, const cfb::Info &in, IStorage *dst, const WCHAR *as, int depth = 0, bool overwrite = true)
     {
         HRESULT hr;
+        DWORD cmode = (overwrite ? STGM_CREATE : 0u) | STGM_READWRITE | STGM_SHARE_EXCLUSIVE;
         if (in.type == cfb::T_STREAM) {
             IStream *s = nullptr;
-            if ((hr = dst->CreateStream(as, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, 0, &s)) < 0) return hr;
+            if ((hr = dst->CreateStream(as, cmode, 0, 0, &s)) < 0) return hr;
             std::vector<uint8_t> buf(65536);
             for (uint64_t off = 0;;) {
                 size_t got = 0;
@@ -743,7 +745,7 @@ public:
             return hr < 0 ? hr : S_OK;
         }
         IStorage *sub = nullptr;
-        if ((hr = dst->CreateStorage(as, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, 0, &sub)) < 0) return hr;
+        if ((hr = dst->CreateStorage(as, cmode, 0, 0, &sub)) < 0) return hr;
         hr = copy_foreign(t, n, sub, false, false, nullptr, depth + 1);
         sub->Release();
         return hr;
