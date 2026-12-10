@@ -1028,8 +1028,8 @@ bool is_ipvfuture_host(const std::u16string &h)
 DWORD classify_host(const std::u16string &h)
 {
     if (h.empty()) return Uri_HOST_UNKNOWN_;
-    if (is_ipv6_host(h)) return Uri_HOST_IPV6_;
     if (is_ipvfuture_host(h)) return Uri_HOST_UNKNOWN_;
+    if (is_ipv6_host(h)) return Uri_HOST_IPV6_;
     if (is_ipv4_host(h)) return Uri_HOST_IPV4_;
     for (char16_t c : h) if (c >= 0x80) return Uri_HOST_IDN_;
     return Uri_HOST_DNS_;
@@ -1530,8 +1530,8 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u)
                 size_t rb = hostport.find(']');
                 if (rb != std::u16string::npos) {
                     std::u16string cand = hostport.substr(0, rb + 1);
-                    bool v6 = is_ipv6_host(cand);
-                    bool vfut = !v6 && is_ipvfuture_host(cand);
+                    bool vfut = is_ipvfuture_host(cand);
+                    bool v6 = !vfut && is_ipv6_host(cand);
                     if (v6 || vfut) {
                         if (rb + 1 == hostport.size()) {
                             host = (canon && v6) ? u16_lower_ascii(cand) : cand;
@@ -3209,11 +3209,13 @@ class BindProtocolObj final : public tt::Com<BindProtocolObj, IInternetProtocol_
         {
             pthread_mutex_lock(&p->mu_);
             p->prio_ = n;
+            auto iu = p->inner_unk_;
             auto in = p->inner_;
             pthread_mutex_unlock(&p->mu_);
-            if (in) {
+            tt::IUnknown *qtarget = iu ? iu.get() : static_cast<tt::IUnknown *>(in.get());
+            if (qtarget) {
                 IInternetPriority_um *ip = nullptr;
-                if (SUCCEEDED(in->QueryInterface(IID_IInternetPriority_um, (void **)&ip)) && ip) {
+                if (SUCCEEDED(qtarget->QueryInterface(IID_IInternetPriority_um, (void **)&ip)) && ip) {
                     ip->SetPriority(n);
                     ip->Release();
                 }
@@ -3250,6 +3252,8 @@ public:
     explicit BindProtocolObj(InternetSession *sess) : sess_(sess) {}
     ~BindProtocolObj()
     {
+        /* Guard against re-entering delete this when aggregated sp_proto's deleter balances outer->Release() */
+        this->AddRef();
         inner_.reset();
         inner_unk_.reset();
         outer_sink_.reset();
@@ -3315,7 +3319,23 @@ public:
         }
 
         std::shared_ptr<tt::IUnknown> sp_agg(agg_unk, [](tt::IUnknown *p) { if (p) p->Release(); });
-        std::shared_ptr<IInternetProtocol_um> sp_proto(proto, [](IInternetProtocol_um *p) { if (p) p->Release(); });
+        std::shared_ptr<IInternetProtocol_um> sp_proto;
+        if (sp_agg) {
+            /* Standard COM aggregation: cancel the outer self-ref added by agg_unk->QI so no cycle forms,
+             * and capture sp_agg in the deleter so agg_unk stays alive until after proto->Release(). */
+            this->Release();
+            sp_proto = std::shared_ptr<IInternetProtocol_um>(
+                proto, [this, keep_agg = sp_agg](IInternetProtocol_um *p) {
+                    if (p) {
+                        this->AddRef();
+                        p->Release();
+                    }
+                    (void)keep_agg;
+                });
+        } else {
+            sp_proto = std::shared_ptr<IInternetProtocol_um>(
+                proto, [](IInternetProtocol_um *p) { if (p) p->Release(); });
+        }
         pOIProtSink->AddRef();
         std::shared_ptr<IInternetProtocolSink_um> sp_sink(pOIProtSink, [](IInternetProtocolSink_um *p) { if (p) p->Release(); });
         pOIBindInfo->AddRef();
@@ -3346,15 +3366,7 @@ public:
                 ip->Release();
             }
         }
-        HRESULT shr = sp_proto->Start(szUrl, &sink_to_, &bi_to_, grfPI, dwReserved);
-        if (FAILED(shr) && shr != (HRESULT)0x8000000A /* E_PENDING */ && sp_agg) {
-            std::shared_ptr<IInternetProtocol_um> drop_in;
-            pthread_mutex_lock(&mu_);
-            drop_in = std::move(inner_);
-            pthread_mutex_unlock(&mu_);
-            drop_in.reset();
-        }
-        return shr;
+        return sp_proto->Start(szUrl, &sink_to_, &bi_to_, grfPI, dwReserved);
     }
     HRESULT WINAPI Continue(PROTOCOLDATA_um *pd) override { auto in = get_inner(); return in ? in->Continue(pd) : E_FAIL_; }
     HRESULT WINAPI Abort(HRESULT hr, DWORD opt) override { auto in = get_inner(); return in ? in->Abort(hr, opt) : S_OK; }
@@ -3362,6 +3374,7 @@ public:
     {
         auto in = get_inner();
         HRESULT hr = in ? in->Terminate(opt) : S_OK;
+        in.reset();
         std::shared_ptr<IInternetProtocol_um> old_in;
         std::shared_ptr<tt::IUnknown> old_agg;
         std::shared_ptr<IInternetProtocolSink_um> old_s;

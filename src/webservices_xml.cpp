@@ -2229,6 +2229,7 @@ HRESULT WINAPI WsSetInput(WS_XML_READER *reader, const WS_XML_READER_ENCODING *e
     reader->streamEof = false;
     reader->inAttribute = false;
     reader->canonActive = false;
+    reader->charset = WS_CHARSET_UTF8;
     reader->rawInputBytes.clear();
     reader_reset_read_offsets(reader);
 
@@ -2304,6 +2305,7 @@ HRESULT WINAPI WsSetInputToBuffer(WS_XML_READER *reader, WS_XML_BUFFER *buffer,
     reader->streamEof = true;
     reader->inAttribute = false;
     reader->canonActive = false;
+    reader->charset = WS_CHARSET_UTF8;
     reader->curNode = buffer->bof;
     reader->atEndElement = false;
     reader_reset_read_offsets(reader);
@@ -2400,6 +2402,19 @@ HRESULT WINAPI WsSetReaderPosition(WS_XML_READER *reader, const WS_XML_NODE_POSI
     return S_OK;
 }
 
+static HRESULT reader_check_deferred_error(WS_XML_READER *r, XmlNode *node, bool atEnd) {
+    if (node && node->implicitEndElement &&
+        (atEnd || node->pub.base.nodeType != WS_XML_NODE_TYPE_ELEMENT)) {
+        HRESULT err = node->typedText.i32.value
+                          ? (HRESULT)node->typedText.i32.value
+                          : WS_E_INVALID_FORMAT;
+        r->curNode = reader_eof(r);
+        r->atEndElement = false;
+        return err;
+    }
+    return S_OK;
+}
+
 HRESULT WINAPI WsReadNode(WS_XML_READER *reader, WS_ERROR *error) {
     if (!valid_reader(reader)) return E_INVALIDARG;
     if (!reader->hasInput) return WS_E_INVALID_OPERATION;
@@ -2413,15 +2428,8 @@ HRESULT WINAPI WsReadNode(WS_XML_READER *reader, WS_ERROR *error) {
     }
     reader_reset_read_offsets(reader);
     reader_step_next(reader);
-    if (reader->curNode && reader->curNode->implicitEndElement &&
-        (reader->atEndElement || reader->curNode->pub.base.nodeType != WS_XML_NODE_TYPE_ELEMENT)) {
-        HRESULT err = reader->curNode->typedText.i32.value
-                          ? (HRESULT)reader->curNode->typedText.i32.value
-                          : WS_E_INVALID_FORMAT;
-        reader->curNode = reader_eof(reader);
-        reader->atEndElement = false;
-        return err;
-    }
+    HRESULT derr = reader_check_deferred_error(reader, reader->curNode, reader->atEndElement);
+    if (FAILED(derr)) return derr;
     return reader_canon_current(reader, error);
 }
 
@@ -2539,6 +2547,9 @@ HRESULT WINAPI WsMoveReader(WS_XML_READER *reader, WS_MOVE_TO moveTo, BOOL *foun
             return E_INVALIDARG;
     }
 
+    HRESULT derr = reader_check_deferred_error(reader, target, targetEnd);
+    if (FAILED(derr)) return derr;
+
     reader->curNode = target;
     reader->atEndElement = targetEnd;
     reader_reset_read_offsets(reader);
@@ -2557,21 +2568,19 @@ HRESULT WINAPI WsSkipNode(WS_XML_READER *reader, WS_ERROR *error) {
     if (!reader->curNode || reader->curNode == reader_eof(reader)) return S_OK;
 
     if (reader->curNode->pub.base.nodeType == WS_XML_NODE_TYPE_ELEMENT && !reader->atEndElement) {
-        /* Skip entire element subtree including its end element */
-        XmlNode *bof = reader_bof(reader);
+        /* Step through the element subtree via WsReadNode so deferred errors and unclosed elements are checked */
         XmlNode *eof = reader_eof(reader);
-        if (reader->curNode->nextSibling) {
-            reader->curNode = reader->curNode->nextSibling;
-            reader->atEndElement = false;
-        } else if (reader->curNode->parent && reader->curNode->parent != bof) {
-            reader->curNode = reader->curNode->parent;
-            reader->atEndElement = true;
-        } else {
-            reader->curNode = eof;
-            reader->atEndElement = false;
+        ULONG depth = 1;
+        while (depth > 0) {
+            HRESULT hr = WsReadNode(reader, error);
+            if (FAILED(hr)) return hr;
+            if (!reader->curNode || reader->curNode == eof) break;
+            if (reader->curNode->pub.base.nodeType == WS_XML_NODE_TYPE_ELEMENT) {
+                if (!reader->atEndElement) ++depth;
+                else --depth;
+            }
         }
-        reader_reset_read_offsets(reader);
-        return S_OK;
+        return WsReadNode(reader, error);
     }
     return WsReadNode(reader, error);
 }
