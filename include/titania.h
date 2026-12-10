@@ -548,6 +548,8 @@ typedef struct tt_thread {
     bool affinity_applied;          /* Titania set its Linux affinity (process.cpp apply_thread); else it is left alone */
     struct tt_object *handle_obj;   /* thread object (waitable) */
     DWORD (WINAPI *start)(void *);
+    void *win32_start;              /* ETHREAD.Win32StartAddress: EXE EP or thread proc (immutable except NtSetInformationThread cls=9) */
+    uint64_t create_time;           /* Windows FILETIME when this thread was created */
     void *arg;
     volatile DWORD exit_code;
     volatile int finished;

@@ -721,7 +721,8 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                 if (__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) continue;
                 int sc = __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE);
                 WORD total_susp = (WORD)((t->suspended ? 1 : 0) + (sc > 0 ? sc : 0));
-                list.push_back({ tt_thread_id(t), t->teb, (void *)t->start, t->affinity ? t->affinity : s->proc.AffinityMask, t->priority, total_susp });
+                void *sa = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
+                list.push_back({ tt_thread_id(t), t->teb, sa ? sa : (void *)t->start, t->affinity ? t->affinity : s->proc.AffinityMask, t->priority, total_susp });
             }
             pthread_mutex_unlock(&tt_threads_lock);
 
@@ -867,7 +868,8 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                             e.TypeSpecificInformation.Thread.AffinityMask = lt->affinity ? lt->affinity : s->proc.AffinityMask;
                             e.TypeSpecificInformation.Thread.Priority = lt->priority;
                             e.TypeSpecificInformation.Thread.BasePriority = 8;
-                            e.TypeSpecificInformation.Thread.Win32StartAddress = (void *)lt->start;
+                            void *sa = __atomic_load_n(&lt->win32_start, __ATOMIC_ACQUIRE);
+                            e.TypeSpecificInformation.Thread.Win32StartAddress = sa ? sa : (void *)lt->start;
                         } else {
                             DWORD ec = 259;
                             bool ended = tt_rthread_ended(o.get(), &ec);

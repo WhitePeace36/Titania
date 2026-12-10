@@ -354,7 +354,8 @@ void attach_events(void)
     pthread_mutex_lock(&tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
         if (t->finished || !t->tid || !t->teb || t->dbg_hidden) continue;
-        th e = { (DWORD)t->tid, (uint64_t)(uintptr_t)t->teb, (uint64_t)(uintptr_t)t->start };
+        void *sa = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
+        th e = { (DWORD)t->tid, (uint64_t)(uintptr_t)t->teb, (uint64_t)(uintptr_t)(sa ? sa : (void *)t->start) };
         if (e.tid == main_tid) threads.insert(threads.begin(), e); else threads.push_back(e);
     }
     pthread_mutex_unlock(&tt_threads_lock);
@@ -612,7 +613,8 @@ void tt_dbg_thread_start(tt_thread *t)
     if (!tt_dbg_on) return;
     dbg_msg m = {};
     m.op = DBGM_EVENT; m.tid = (DWORD)t->tid; m.code = 2;   /* CREATE_THREAD_DEBUG_EVENT */
-    m.a[1] = (uint64_t)(uintptr_t)t->teb; m.a[2] = (uint64_t)(uintptr_t)t->start;
+    void *sa = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
+    m.a[1] = (uint64_t)(uintptr_t)t->teb; m.a[2] = (uint64_t)(uintptr_t)(sa ? sa : (void *)t->start);
     alignas(16) CONTEXT c;
     tt_thread_initial_context(t, &c);   /* at RtlUserThreadStart, as Windows shows it (changes are not taken) */
     send_event(&m, &c);

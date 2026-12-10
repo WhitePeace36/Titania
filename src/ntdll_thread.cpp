@@ -364,9 +364,17 @@ static WINAPI NTSTATUS tt_NtSuspendThread(HANDLE h, ULONG *prev)
                      h, prev, tt_sud_unwrap_caller(__builtin_return_address(0)));
         return ST_ACCESS_DENIED;
     }
-    if (__builtin_expect(tt_debug, 0) && tt_thread_has_teb() && r->u.thread.t == tt_current())
-        TT_TRACE("NtSuspendThread(self h=%p, prev=%p) from %p\n",
-                 h, prev, tt_sud_unwrap_caller(__builtin_return_address(0)));
+    if (__builtin_expect(tt_debug, 0) && tt_thread_has_teb() && r->u.thread.t == tt_current()) {
+        tt_thread *cur = r->u.thread.t;
+        void *w32 = __atomic_load_n(&cur->win32_start, __ATOMIC_ACQUIRE);
+        void *m_entry = tt_main_module ? tt_main_module->entry : NULL;
+        void *ldr_ep = NULL;
+        NTSTATUS lpst = 0;
+        if (tt_main_module && tt_main_module->ldr)
+            tt_probe_read_val(&tt_main_module->ldr->EntryPoint, &ldr_ep, &lpst);
+        TT_TRACE("NtSuspendThread(self h=%p, prev=%p, win32_start=%p, main_entry=%p, ldr_ep=%p) from %p\n",
+                 h, prev, w32, m_entry, ldr_ep, tt_sud_unwrap_caller(__builtin_return_address(0)));
+    }
     API(st_, "kernel32", SuspendThread, DWORD (WINAPI *SuspendThread_t)(HANDLE));
     KeepLastError keep;
     DWORD n = st_(h);

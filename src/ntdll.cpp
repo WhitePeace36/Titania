@@ -1569,40 +1569,47 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         static_assert(offsetof(SYS_PROC_INFO_, UniqueProcessId) == (TT_64 ? 0x50 : 0x44), "UniqueProcessId offset");
         static_assert(offsetof(SYS_PROC_INFO_, HandleCount) == (TT_64 ? 0x60 : 0x4C), "HandleCount offset");
 
-        struct thr_rec { DWORD tid; void *start; };
-        struct proc_rec { DWORD pid, ppid, handles, session; std::u16string name; std::vector<thr_rec> threads; };
+        struct thr_rec { DWORD tid; void *start; uint64_t create_time; };
+        struct proc_rec { DWORD pid, ppid, handles, session; uint64_t create_time; std::u16string name; std::vector<thr_rec> threads; };
         auto base_u16 = [](const std::u16string &path) -> std::u16string {
             size_t s = path.find_last_of(u"\\/");
             return s == std::u16string::npos ? path : path.substr(s + 1);
         };
+        /* Windows sets ETHREAD.StartAddress (exposed in SystemProcessInformation) to ntdll!RtlUserThreadStart
+         * for every user thread, while ETHREAD.Win32StartAddress (NtQueryInformationThread cls=9) holds the
+         * EXE entry point or thread proc. Anti-cheats (NCGuard) cross-check both against each other. */
         void *fallback_start = tt_ntdll_rtl_user_thread_start();
         if (!fallback_start) fallback_start = (void *)(uintptr_t)0x1000;
-        void *main_ep = tt_module_entry(tt_main_module);
-        void *main_start = main_ep ? main_ep : fallback_start;
+        struct timespec now_ts;
+        clock_gettime(CLOCK_REALTIME, &now_ts);
+        uint64_t now_ft = (uint64_t)now_ts.tv_sec * 10000000ull + (uint64_t)now_ts.tv_nsec / 100 + 116444736000000000ull;
 
         DWORD self_pid = (DWORD)getpid();
         DWORD self_ppid = (DWORD)tt_parent_pid();
         DWORD self_tid = tt_thread_has_teb() ? (DWORD)tt_current()->tid : 0;
         std::vector<proc_rec> procs;
         {
-            proc_rec self_p = { self_pid, self_ppid, (DWORD)tt_handle_enum(NULL, 0, false), tt_session_id(), u"titania.exe", {} };
+            proc_rec self_p = { self_pid, self_ppid, (DWORD)tt_handle_enum(NULL, 0, false), tt_session_id(), now_ft, u"titania.exe", {} };
             if (tt_main_module && tt_main_module->win_path)
                 self_p.name = base_u16((const char16_t *)tt_main_module->win_path);
+            uint64_t min_ct = 0;
             pthread_mutex_lock(&tt_threads_lock);
             for (tt_thread *t = tt_threads; t; t = t->next) {
                 if (t->finished) continue;
-                void *sa = t->start ? (void *)t->start : main_start;
-                self_p.threads.push_back({ (DWORD)t->tid, sa });
+                uint64_t ct = t->create_time ? t->create_time : now_ft;
+                if (!min_ct || ct < min_ct) min_ct = ct;
+                self_p.threads.push_back({ (DWORD)t->tid, fallback_start, ct });
             }
             pthread_mutex_unlock(&tt_threads_lock);
-            if (self_p.threads.empty()) self_p.threads.push_back({ self_pid, main_start });
+            if (min_ct) self_p.create_time = min_ct;
+            if (self_p.threads.empty()) self_p.threads.push_back({ self_pid, fallback_start, self_p.create_time });
             procs.push_back(std::move(self_p));
         }
         for (const tt_procinfo &pi : tt_visible_processes()) {   /* the others a program can see */
             if (pi.pid == self_pid) continue;
-            proc_rec pr = { pi.pid, pi.ppid, 0, pi.session, base_u16(wide(pi.image.c_str())), {} };
+            proc_rec pr = { pi.pid, pi.ppid, 0, pi.session, now_ft, base_u16(wide(pi.image.c_str())), {} };
             if (pr.name.empty()) pr.name = u"titania.exe";
-            for (DWORD tid : tt_process_threads(pi, &pr.handles)) pr.threads.push_back({ tid, fallback_start });
+            for (DWORD tid : tt_process_threads(pi, &pr.handles)) pr.threads.push_back({ tid, fallback_start, now_ft });
             procs.push_back(std::move(pr));
         }
 
@@ -1630,6 +1637,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             spi.NextEntryOffset = (i + 1 < procs.size()) ? entry_sizes[i] : 0;
             spi.NumberOfThreads = (ULONG)pr.threads.size();
             spi.NumberOfThreadsHighWatermark = (ULONG)pr.threads.size();
+            spi.CreateTime = (LONGLONG)pr.create_time;
             spi.ImageName.Length = (USHORT)(pr.name.size() * 2);
             spi.ImageName.MaximumLength = (USHORT)(pr.name.size() * 2 + 2);
             spi.ImageName.Buffer = nm;
@@ -1642,11 +1650,13 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
 
             for (size_t j = 0; j < pr.threads.size(); j++) {
                 SYS_THREAD_INFO_ sti = {};
+                sti.CreateTime = (LONGLONG)pr.threads[j].create_time;
                 sti.StartAddress = pr.threads[j].start;
                 sti.UniqueProcess = (HANDLE)(ULONG_PTR)pr.pid;
                 sti.UniqueThread = (HANDLE)(ULONG_PTR)pr.threads[j].tid;
                 sti.Priority = 8;
                 sti.BasePriority = 8;
+                sti.ContextSwitches = 1;
                 sti.ThreadState = (pr.pid == self_pid && pr.threads[j].tid == self_tid) ? 2 /* Running */ : 5 /* Waiting */;
                 memcpy(ep + sizeof(SYS_PROC_INFO_) + j * sizeof(SYS_THREAD_INFO_), &sti, sizeof sti);
             }
@@ -2280,8 +2290,10 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
     }
     case 9: {
         if (!exact(sizeof(void *))) return ST_INFO_LENGTH_MISMATCH;
-        void *sa = (void *)t->start;
-        if (!sa) { void *ep = tt_module_entry(tt_main_module); sa = ep ? ep : tt_ntdll_rtl_user_thread_start(); }
+        /* Read kernel-side ETHREAD.Win32StartAddress rather than live guest-writable PEB->Ldr->EntryPoint. */
+        void *sa = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
+        if (!sa) sa = (void *)t->start;
+        if (!sa) sa = (tt_main_module && tt_main_module->entry) ? tt_main_module->entry : tt_ntdll_rtl_user_thread_start();
         memcpy(b, &sa, sizeof sa);
         return ST_SUCCESS;
     }   /* ThreadQuerySetWin32StartAddress */
@@ -2323,19 +2335,36 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
     default: if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); } return ST_INVALID_INFO_CLASS;
     }
 }
-static __attribute__((noinline, cold)) void trace_query_info_thread(HANDLE h, int cls, ULONG len, NTSTATUS_ st, const void *ra)
+static __attribute__((noinline, cold)) void trace_query_info_thread(HANDLE h, int cls, const void *buf, ULONG len, NTSTATUS_ st, const void *ra)
 {
     const void *caller = tt_sud_unwrap_caller(ra);
     if (st == 0 && tt_code_is_titania(caller)) return;
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96]; tt_code_name(caller, c, sizeof c);
+    if (st == 0 && buf && (cls == 9 || len == sizeof(void *) || len == 4)) {
+        uint64_t val = 0;
+        NTSTATUS pst = 0;
+        bool have = false;
+        if (len == 4) {
+            uint32_t v32 = 0;
+            if (tt_probe_read_val((const uint32_t *)buf, &v32, &pst)) { val = v32; have = true; }
+        } else if (len >= sizeof(void *)) {
+            uintptr_t vp = 0;
+            if (tt_probe_read_val((const uintptr_t *)buf, &vp, &pst)) { val = (uint64_t)vp; have = true; }
+        }
+        if (have) {
+            TT_TRACE("NtQueryInformationThread(h=%p, cls=%d, len=%u) -> %#x val=%#llx from %s\n",
+                     h, cls, (unsigned)len, (unsigned)st, (unsigned long long)val, c);
+            return;
+        }
+    }
     TT_TRACE("NtQueryInformationThread(h=%p, cls=%d, len=%u) -> %#x from %s\n", h, cls, (unsigned)len, (unsigned)st, c);
 }
 static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
     NTSTATUS_ st = nt_query_info_thread_impl(h, cls, buf, len, ret, true);
     if (__builtin_expect((tt_debug && st != 0) || tt_debug >= 2, 0))
-        trace_query_info_thread(h, cls, len, st, __builtin_return_address(0));
+        trace_query_info_thread(h, cls, buf, len, st, __builtin_return_address(0));
     return st;
 }
 static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len, bool probe_guest)
@@ -2407,9 +2436,17 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
     case 25: case 33: case 36: case 42: case 43: case 50: case 53:
         if (len != 4) return ST_INFO_LENGTH_MISMATCH;
         return buf ? ST_SUCCESS : ST_ACCESS_VIOLATION;
-    case 4: case 9: case 15:
+    case 4: case 15:
         if (len != sizeof(ULONG_PTR)) return ST_INFO_LENGTH_MISMATCH;
         return buf ? ST_SUCCESS : ST_ACCESS_VIOLATION;
+    case 9: {   /* ThreadQuerySetWin32StartAddress */
+        if (len != sizeof(ULONG_PTR)) return ST_INFO_LENGTH_MISMATCH;
+        if (!buf) return ST_ACCESS_VIOLATION;
+        void *sa = nullptr;
+        memcpy(&sa, buf, sizeof sa);
+        __atomic_store_n(&t->win32_start, sa, __ATOMIC_RELEASE);
+        return ST_SUCCESS;
+    }
     case 7:
         if (len != 1) return ST_INFO_LENGTH_MISMATCH;
         return buf ? ST_SUCCESS : ST_ACCESS_VIOLATION;

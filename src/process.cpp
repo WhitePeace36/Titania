@@ -672,6 +672,9 @@ static tt_thread *thread_alloc(void)
     *(tt_thread **)(t->teb + 0x1FF8) = t;
     t->exit_code = STILL_ACTIVE;
     t->refs = 1;   /* the host thread's */
+    struct timespec c_ts;
+    clock_gettime(CLOCK_REALTIME, &c_ts);
+    t->create_time = (uint64_t)c_ts.tv_sec * 10000000ull + (uint64_t)c_ts.tv_nsec / 100 + 116444736000000000ull;
     return t;
 }
 /* the memory of a thread that never started, or whose host thread is gone (dead_lock not held: the heap
@@ -1239,7 +1242,7 @@ HANDLE tt_thread_create_internal(SIZE_T stack, DWORD (WINAPI *start)(void *), vo
     reap_threads(NULL);
     tt_thread *t = thread_alloc();
     if (!t) { TT_TRACE("CreateThread: thread_alloc failed (stack=%#zx)\n", (size_t)stack); tt_nosuspend_leave(); return fail(ERROR_NOT_ENOUGH_MEMORY); }
-    t->start = start; t->arg = arg;
+    t->start = start; t->win32_start = (void *)start; t->arg = arg;
     /* a Linux thread inherits its creator's affinity: one Titania pinned is undone when this one starts */
     if (tt_thread *cur = tt_thread_has_teb() ? tt_current() : nullptr) t->affinity_applied = __atomic_load_n(&cur->affinity_applied, __ATOMIC_RELAXED);
     t->suspended = (flags & 4) != 0;   /* CREATE_SUSPENDED */
@@ -1422,8 +1425,10 @@ static void sigterm_debug_init(void)
         while (!__atomic_load_n(&sigterm_seen, __ATOMIC_ACQUIRE))
             tt_futex_wait(&sigterm_seen, 0, NULL);
         extern void tt_dump_thread_stacks(void);
+        extern void tt_relay_dump_all(int n);
         tt_log("SIGTERM: thread stacks\n");
         tt_dump_thread_stacks();
+        if (getenv("TITANIA_RELAY")) tt_relay_dump_all(60);
         struct timespec ts = { 0, 200000000 };   /* let SIG_STACKDUMP handlers flush to stderr */
         nanosleep(&ts, NULL);
         struct sigaction dfl = {};
@@ -1505,6 +1510,7 @@ static void *win_main_thread(void *p)
         return NULL;
     }
     if (tt_list_imports) { fflush(stdout); _exit(0); }   /* nothing from the PE side has run */
+    __atomic_store_n(&t->win32_start, m->entry, __ATOMIC_RELEASE);
     {   /* the ANSI and OEM code pages, before any DLL or program code runs */
         extern const char *tt_main_manifest(size_t *len); extern void tt_codepage_init(const char *manifest, size_t len);
         size_t ml = 0; const char *man = tt_main_manifest(&ml);
@@ -2092,8 +2098,10 @@ int main(int argc, char **argv)
         if (secs) pthread_create(&th, NULL, [](void *) -> void * {
             sleep(secs);
             extern void tt_dump_thread_stacks(void);
+            extern void tt_relay_dump_all(int n);
             tt_log("TITANIA_ABORT_AFTER: thread stacks\n");
             tt_dump_thread_stacks();
+            if (getenv("TITANIA_RELAY")) tt_relay_dump_all(60);
             sleep(1);
             tt_log("TITANIA_ABORT_AFTER: aborting\n");
             signal(SIGABRT, SIG_DFL); abort();

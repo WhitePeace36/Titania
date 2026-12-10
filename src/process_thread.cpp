@@ -823,7 +823,10 @@ DWORD tt_thread_op_by_id(DWORD tid, int op, DWORD arg, CONTEXT *c, DWORD *out, t
     case TT_MT_TERMINATE: err = terminate_for_peer(t, arg); break;
     case TT_MT_INFO:
         if (!info) { err = ERROR_INVALID_PARAMETER; break; }
-        info->teb = (uint64_t)(uintptr_t)t->teb; info->start = (uint64_t)(uintptr_t)t->start;
+        {
+            void *sa = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
+            info->teb = (uint64_t)(uintptr_t)t->teb; info->start = (uint64_t)(uintptr_t)(sa ? sa : (void *)t->start);
+        }
         info->exit_code = ended ? t->exit_code : 0x103 /* STILL_ACTIVE */; info->ended = ended;
         break;
     default: err = ERROR_INVALID_PARAMETER;

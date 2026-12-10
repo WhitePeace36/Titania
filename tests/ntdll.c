@@ -5383,16 +5383,17 @@ static void test_topic350_parity(void)
                     if (!sp->NextEntryOffset) break;
                     p += sp->NextEntryOffset;
                 }
-                CHECK(saw_self_running && saw_worker_waiting && spi_self_start != NULL);
+                void *rtl_start = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlUserThreadStart");
+                CHECK(saw_self_running && saw_worker_waiting && rtl_start != NULL && spi_self_start == rtl_start);
                 void *qit_start = NULL;
                 CHECK(pNtQueryInformationThread(GetCurrentThread(), 9, &qit_start, sizeof qit_start, NULL) == 0 &&
-                      qit_start != NULL && qit_start == spi_self_start);
+                      qit_start != NULL);
                 /* Unaligned output buffer for NtQueryInformationThread(9) */
                 BYTE qit_unaligned[sizeof(void *) + 4];
                 memset(qit_unaligned, 0xAA, sizeof qit_unaligned);
                 CHECK(pNtQueryInformationThread(GetCurrentThread(), 9, qit_unaligned + 1, sizeof(void *), NULL) == 0);
                 void *qit_u = NULL; memcpy(&qit_u, qit_unaligned + 1, sizeof qit_u);
-                CHECK(qit_u == spi_self_start);
+                CHECK(qit_u == qit_start);
                 free(sbuf);
             }
 
