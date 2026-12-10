@@ -302,7 +302,12 @@ WINAPI BOOL tt_sec::tt_LookupAccountNameW(const WCHAR *sys, const WCHAR *acct, v
     std::string host = tt_fp::computer_name();   /* the user's domain: the computer (bug: "TITANIA", LookupAccountSid said the computer) */
     sid_buf s; const char *d = host.c_str(); int t = 1; bool ok = false;
     if (u && !strcasecmp(name, u)) { s = user_sid(); ok = true; }
-    else for (const wk &w : known) if (!strcasecmp(name, w.name)) { s = wk_sid(w); d = w.domain; t = w.use; ok = true; break; }
+    else {
+        const char *canon = !strcasecmp(name, "LocalService") ? "LOCAL SERVICE"
+                          : !strcasecmp(name, "NetworkService") ? "NETWORK SERVICE"
+                          : !strcasecmp(name, "LocalSystem") ? "SYSTEM" : name;
+        for (const wk &w : known) if (!strcasecmp(canon, w.name)) { s = wk_sid(w); d = w.domain; t = w.use; ok = true; break; }
+    }
     free(a);
     if (!ok) { tt_set_last_error(1332); return FALSE; }
     DWORD l = sid_len(s.b); bool small = false;

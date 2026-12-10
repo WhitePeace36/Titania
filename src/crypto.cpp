@@ -908,8 +908,15 @@ static WINAPI BOOL sym_CryptImportKey(ULONG_PTR prov, const BYTE *data, DWORD le
     if (12 + (uint64_t)kl > len) return fail(NTE_BAD_KEY);
     if (algid == CALG_AES_) algid = kl == 16 ? CALG_AES_128_ : kl == 24 ? CALG_AES_192_ : kl == 32 ? CALG_AES_256_ : 0;
     if (sym_alg(algid)) {   /* a cipher key: its length must suit the algorithm */
-        unsigned want = sym_keylen(algid, 0, false);
-        if (algid == CALG_RC4_ ? kl < 5 || kl > 16 : kl != want) return fail(NTE_BAD_DATA_);
+        if (!(flags & 0x100u /* CRYPT_IPSEC_HMAC_KEY */)) {
+            unsigned want = sym_keylen(algid, 0, pv->base);
+            if (algid == CALG_RC4_) {
+                unsigned max_kl = pv->base ? 7u : 16u;
+                if (kl < 5 || kl > max_kl) return fail(NTE_BAD_DATA_);
+            } else if (kl != want) {
+                return fail(NTE_BAD_DATA_);
+            }
+        }
         *out = (ULONG_PTR)sym_new(algid, data + 12, kl, flags | CRYPT_NO_SALT_, nullptr, pv.get());
         return TRUE;
     }
@@ -1686,6 +1693,7 @@ static WINAPI NTSTATUS_ tt_SystemFunction004(const sf_ustring *in, const sf_ustr
 
 static WINAPI NTSTATUS_ tt_SystemFunction005(const sf_ustring *in, const sf_ustring *key, sf_ustring *out)
 {
+    constexpr NTSTATUS_ ST_INVALID_PARAM_1 = (NTSTATUS_)0xC00000EF;
     constexpr NTSTATUS_ ST_INVALID_PARAM_2 = (NTSTATUS_)0xC00000F0;
     constexpr NTSTATUS_ ST_UNKNOWN_REVISION = (NTSTATUS_)0xC0000058;
     if (!sf_rd(in, sizeof *in) || !sf_rd(key, sizeof *key) || !sf_wr(out, sizeof *out))
@@ -1694,7 +1702,8 @@ static WINAPI NTSTATUS_ tt_SystemFunction005(const sf_ustring *in, const sf_ustr
     if (!kn) return ST_INVALID_PARAM_2;
     DWORD kl = kn < 7 ? kn : 7;
     if (!sf_rd(key->Buffer, kl)) return ST_UNSUCCESSFUL;
-    if (in->Length < 8 || !sf_rd(in->Buffer, 8)) return ST_UNSUCCESSFUL;
+    if (in->Length < 8) return ST_INVALID_PARAM_1;
+    if (!sf_rd(in->Buffer, 8)) return ST_UNSUCCESSFUL;
 
     BYTE k[7] = {}, hdr[8] = {}, dec[8] = {};
     memcpy(k, key->Buffer, kl);

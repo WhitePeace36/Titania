@@ -268,7 +268,7 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
     DWORD vc = flags & CRYPT_VERIFYCONTEXT_;
     if (vc && vc != CRYPT_VERIFYCONTEXT_) return fail(NTE_BAD_FLAGS);
     if ((flags & CRYPT_NEWKEYSET_) && del) return fail(NTE_BAD_FLAGS);
-    if (!type) return fail(NTE_BAD_PROV_TYPE__);
+    if (!type || type >= 1000) return fail(NTE_BAD_PROV_TYPE__);
     std::string name;
     if (provname && !provname->empty()) {
         bool known = false;
@@ -290,6 +290,7 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
         p->base = name == "Microsoft Base Cryptographic Provider v1.0"; p->name = name; p->type = type; p->machine = machine;
         ULONG_PTR h = (ULONG_PTR)capi_reg(p);
         memcpy(out, &h, sizeof h);
+        tt_set_last_error(0);
         return TRUE;
     }
     bool want_default = !cont || cont->empty();
@@ -298,6 +299,7 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
     if (del) {
         if (!dir_exists(dir)) return fail(NTE_BAD_KEYSET__);
         rm_tree(dir);
+        tt_set_last_error(0);
         return TRUE;
     }
     bool opt_no_container = false;
@@ -332,6 +334,7 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
     if (!opt_no_container) load_keys(p);
     ULONG_PTR h = (ULONG_PTR)capi_reg(p);
     memcpy(out, &h, sizeof h);
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_CryptAcquireContextW(ULONG_PTR *out, const WCHAR *cont, const WCHAR *prov, DWORD type, DWORD flags)
@@ -463,6 +466,24 @@ static WINAPI BOOL tt_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DWO
         if (!tt_mem_writable(out, nm.size() + 1)) return fail(ERROR_INVALID_PARAMETER);
         memcpy(out, nm.c_str(), nm.size() + 1); *len = (DWORD)nm.size() + 1;
         enum_cont_pos++;
+        return TRUE;
+    }
+    case 8: {   /* PP_KEYSET_SEC_DESCR: minimal self-relative SD with Builtin Administrators owner (S-1-5-32-544) */
+        if (!tt_mem_writable(len, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
+        static const BYTE sd[36] = {
+            0x01, 0x00, 0x00, 0x80,                         /* Revision=1, Control=SE_SELF_RELATIVE (0x8000) */
+            0x14, 0x00, 0x00, 0x00,                         /* Owner offset = 20 */
+            0x00, 0x00, 0x00, 0x00,                         /* Group = 0 */
+            0x00, 0x00, 0x00, 0x00,                         /* Sacl = 0 */
+            0x00, 0x00, 0x00, 0x00,                         /* Dacl = 0 */
+            0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, /* SID S-1-5-32-544 (16 bytes) */
+            0x20, 0x00, 0x00, 0x00, 0x20, 0x02, 0x00, 0x00,
+        };
+        if (!out) { *len = sizeof sd; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return TRUE; }
+        if (*len < sizeof sd) { *len = sizeof sd; return fail(ERROR_INSUFFICIENT_BUFFER); }
+        if (!tt_mem_writable(out, sizeof sd)) return fail(ERROR_INVALID_PARAMETER);
+        memcpy(out, sd, sizeof sd);
+        *len = sizeof sd;
         return TRUE;
     }
     case 34: case 35: { DWORD v = 8; return put(&v, 4); }                                          /* PP_SIG_KEYSIZE_INC / PP_KEYX_KEYSIZE_INC */

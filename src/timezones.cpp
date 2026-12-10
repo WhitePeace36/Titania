@@ -93,6 +93,7 @@ WINAPI DWORD tt_EnumDynamicTimeZoneInformation(DWORD index, DTZI *out)
     if (!ok) return ERROR_FILE_NOT_FOUND;
     memcpy(d.TimeZoneKeyName, name, (len + 1) * 2);
     *out = d;
+    tt_set_last_error(ERROR_SUCCESS);
     return ERROR_SUCCESS;
 }
 

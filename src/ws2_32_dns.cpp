@@ -40,7 +40,7 @@ int tt_ws2::eai_to_wsa(int e)
     case EAI_SERVICE: return WSATYPE_NOT_FOUND;
     case EAI_SOCKTYPE: return WSAESOCKTNOSUPPORT;
 #ifdef EAI_NODATA
-    case EAI_NODATA: return WSANO_DATA;
+    case EAI_NODATA: return WSAHOST_NOT_FOUND;
 #endif
 #ifdef EAI_ADDRFAMILY
     case EAI_ADDRFAMILY: return WSAHOST_NOT_FOUND;   /* a literal of another family than the hints': no such host on Windows */

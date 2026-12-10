@@ -183,8 +183,8 @@ static void sha1_transform(ULONG state[5], const BYTE block[64])
 }
 
 struct MD4_CTX_ {
-    ULONG i[2];
     ULONG buf[4];
+    ULONG i[2];
     BYTE in[64];
     BYTE digest[16];
 };
@@ -2356,11 +2356,8 @@ static WINAPI LONG tt_LsaLookupPrivilegeName(HANDLE pol, LUID_ *luid, LSA_US_ **
     LUID_ l{};
     memcpy(&l, luid, sizeof l);
     const char *pname = nullptr;
-    if (l.hi == 0) {
-        for (const auto &p : privs) {
-            if (p.luid == l.lo) { pname = p.name; break; }
-        }
-    }
+    if (l.hi == 0 && l.lo >= 2 && (size_t)(l.lo - 2) < sizeof(priv_displays) / sizeof(priv_displays[0]))
+        pname = priv_displays[l.lo - 2].name;
     if (!pname) return ST_NO_SUCH_PRIVILEGE_;
     size_t len = strlen(pname);
     auto *us = (LSA_US_ *)tt_heap_alloc(sizeof(LSA_US_) + (len + 1) * sizeof(WCHAR), true);

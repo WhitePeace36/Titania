@@ -566,7 +566,9 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
 {
     if (__builtin_expect(level == 0xFFFF && opt == 0x7008, 0)) {
         if (not_started()) return SOCKET_ERROR;
-        if (!val || len < (int)sizeof(int) || !user_readable(val, sizeof(int))) return fault();
+        if (!val) return fault();
+        if (len < 0) return 0;
+        if (len < (int)sizeof(int) || !user_readable(val, sizeof(int))) return fault();
         memcpy(&open_type, val, sizeof open_type);
         return 0;
     }
@@ -578,9 +580,30 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
         set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR;
     }
     if (level == 0xFFFF && opt == 0x7010) return 0;   /* SO_UPDATE_CONNECT_CONTEXT */
-    if (!val || len <= 0 || !user_readable(val, (size_t)len)) return fault();   /* bug: (char *)1 crashed */
+    bool sol_bool = (level == 0xFFFF && (opt == 0x0001 || opt == 0x0004 || opt == ~0x0004 ||
+                                         opt == 0x0020 || opt == ~0x0080 || opt == 0x0100));
+    bool byte_bool = ((level == 0xFFFF && (opt == 0x0008 || opt == 0x0010)) ||
+                      (level == IPPROTO_TCP && opt == 1 /* TCP_NODELAY */) ||
+                      (level == 41 /* IPPROTO_IPV6 */ && opt == 27 /* IPV6_V6ONLY */));
+    bool dword_only = (level == 0xFFFF && (opt == 0x1001 /* SO_SNDBUF */ || opt == 0x1002 /* SO_RCVBUF */ ||
+                                           opt == 0x1005 /* SO_SNDTIMEO */ || opt == 0x1006 /* SO_RCVTIMEO */));
+    if (!val) return fault();
     int v = 0;
-    if (len >= 4) v = *(const int *)val; else v = *(const unsigned char *)val;   /* BOOL options may be 1 byte */
+    if (len <= 0) {
+        if (sol_bool || (kind == K_RAW && len == 0)) {
+            v = 0;
+        } else {
+            if (len < 0) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+            return fault();
+        }
+    } else {
+        if (dword_only && len < 4) return fault();
+        if (!user_readable(val, (size_t)len)) return fault();   /* bug: (char *)1 crashed */
+        if (byte_bool) v = *(const unsigned char *)val != 0;
+        else if (len >= 4) memcpy(&v, val, 4);
+        else if (len >= 2) { uint16_t u16 = 0; memcpy(&u16, val, 2); v = u16; }
+        else v = *(const unsigned char *)val;   /* BOOL options may be 1 byte */
+    }
     switch (kind) {
     case K_TIMEO:
         if (len < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
@@ -682,7 +705,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
 {
     if (__builtin_expect(level == 0xFFFF && opt == 0x7008, 0)) {
         if (not_started()) return SOCKET_ERROR;
-        if (!val || !len || !user_writable(len, sizeof *len) || *len < (int)sizeof(int) || !user_writable(val, sizeof(int))) return fault();
+        if (!val || !len || !user_writable(len, sizeof *len) || (*len >= 0 && *len < (int)sizeof(int)) || !user_writable(val, sizeof(int))) return fault();
         memcpy(val, &open_type, sizeof open_type);
         *len = sizeof(int);
         return 0;
@@ -693,6 +716,11 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     if (!val || !len || !user_writable(len, sizeof *len) || *len < 0 || !user_writable(val, (size_t)*len)) return fault();
     int s = r.fd;
     auto put_dword = [&](DWORD v) { if (*len < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; } *(DWORD *)val = v; *len = 4; return 0; };
+    auto put_bool = [&](bool bv) {
+        if (*len >= 4) { DWORD d = bv ? 1u : 0u; memcpy(val, &d, 4); *len = 4; return 0; }
+        if (*len >= 1) { *val = bv ? 1 : 0; *len = 1; return 0; }
+        set_wsa(WSAEFAULT); return SOCKET_ERROR;
+    };
     auto host_int = [&](int hl2, int ho2, int *v) { socklen_t n = sizeof *v; *v = 0; return getsockopt(s, hl2, ho2, v, &n) ? fail() : 0; };
     int v = 0;
     switch (kind) {
@@ -738,15 +766,26 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
         } else if (host_int(hl, ho, &v)) return SOCKET_ERROR;
         if (ho == SO_TYPE && hl == SOL_SOCKET) v = r.s->type;
         if (hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF) && !emu_find(r.s, level, opt, &v)) v = 65536;   /* as set, else Windows' default for both (the host's sizes differ per protocol and say nothing a program can use) */
+        if (hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF || ho == SO_ERROR || ho == SO_TYPE))
+            return put_dword((DWORD)v);
+        if (hl == SOL_SOCKET && (ho == SO_BROADCAST || ho == SO_OOBINLINE || ho == SO_DEBUG))
+            return put_bool(v != 0);
+        if ((hl == SOL_SOCKET && (ho == SO_KEEPALIVE || ho == SO_DONTROUTE)) ||
+            (hl == IPPROTO_TCP && ho == TCP_NODELAY) ||
+            (hl == IPPROTO_IPV6 && ho == IPV6_V6ONLY)) {
+            if (*len < 1) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+            *val = v ? 1 : 0; *len = 1;
+            return 0;
+        }
         if (*len >= 4) { *(int *)val = v; *len = 4; } else if (*len >= 1) { *val = (char)v; *len = 1; } else { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         return 0;
     }
     }
     /* K_SPECIAL */
     if (level == 0xFFFF) switch (opt) {
-    case 0x0004: if (host_int(SOL_SOCKET, SO_REUSEADDR, &v)) return SOCKET_ERROR; return put_dword(v != 0);
-    case ~0x0004: return put_dword((DWORD)emu_get(r.s, 0xFFFF, ~0x0004));
-    case ~0x0080: { struct linger l; socklen_t n = sizeof l; if (getsockopt(s, SOL_SOCKET, SO_LINGER, &l, &n)) return fail(); return put_dword(!l.l_onoff); }
+    case 0x0004: if (host_int(SOL_SOCKET, SO_REUSEADDR, &v)) return SOCKET_ERROR; return put_bool(v != 0);
+    case ~0x0004: return put_bool(emu_get(r.s, 0xFFFF, ~0x0004) != 0);
+    case ~0x0080: { struct linger l; socklen_t n = sizeof l; if (getsockopt(s, SOL_SOCKET, SO_LINGER, &l, &n)) return fail(); return put_bool(!l.l_onoff); }
     case 0x1003: case 0x1004: if (host_int(SOL_SOCKET, ho, &v)) return SOCKET_ERROR; return put_dword((DWORD)v);
     case 0x2003: return put_dword(r.s->type == SOCK_STREAM ? 0xFFFFFFFF : 65507);   /* SO_MAX_MSG_SIZE */
     case 0x7009: case 0x700A: return put_dword(r.s->type == SOCK_STREAM ? 0 : 65467);   /* SO_MAXDG, SO_MAXPATHDG */

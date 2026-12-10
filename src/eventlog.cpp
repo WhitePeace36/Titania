@@ -731,10 +731,10 @@ static WINAPI BOOL tt_GetEventLogInformation(HANDLE h, DWORD level, void *buf, D
     Use u(h);
     EvHandle *e = u.e;
     if (!e) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!needed || !tt_mem_writable(needed, sizeof(DWORD))) { tt_set_last_error(1780 /* RPC_X_NULL_REF_POINTER */); return FALSE; }
+    if (!buf || !needed || !tt_mem_writable(needed, sizeof(DWORD))) { tt_set_last_error(1780 /* RPC_X_NULL_REF_POINTER */); return FALSE; }
     *needed = sizeof(DWORD);
     if (size < sizeof(DWORD)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!buf || !tt_mem_writable(buf, sizeof(DWORD))) { tt_set_last_error(1780 /* RPC_X_NULL_REF_POINTER */); return FALSE; }
+    if (!tt_mem_writable(buf, sizeof(DWORD))) { tt_set_last_error(1780 /* RPC_X_NULL_REF_POINTER */); return FALSE; }
     LogFile f;
     if (!open_handle_log(e, f, false, false)) { tt_set_last_error(f.err); return FALSE; }
     DWORD live = f.h.EndOffset >= f.h.StartOffset ? (f.h.EndOffset - f.h.StartOffset) : 0;

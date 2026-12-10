@@ -1290,8 +1290,18 @@ static WINAPI int tt_WSAGetServiceClassInfoA(WS_GUID *prov, WS_GUID *id, DWORD *
  * later ones wait (overlapped: stay pending) for a change that does not come */
 static WINAPI int tt_WSAProviderConfigChange(HANDLE *h, WSAOV *ov, void *cb)
 {
-    if (!h) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-    if (!*h) { *h = tt_WSACreateEvent(); return *h ? 0 : (set_wsa(WSAENOBUFS), SOCKET_ERROR); }
+    if (!h || !user_writable(h, sizeof *h)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!*h) {
+        int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (fd < 0) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+        tt_object *o = tt_object_new(TT_OBJ_FILE);
+        if (!o) { close(fd); set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+        o->u.file.fd = fd;
+        o->u.file.overlapped = true;
+        *h = tt_handle_alloc(o);
+        if (!*h) { tt_object_release(o); set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+        return 0;
+    }
     if (ov) {
         if (!user_writable(ov, sizeof *ov)) return fault();
         if (!cb) tt_overlapped_start(ov);

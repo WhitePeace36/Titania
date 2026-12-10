@@ -763,10 +763,42 @@ static HANDLE open_scm(DWORD access)
     o->u.custom.kind = 'M'; o->u.custom.destroy = destroy_none; o->u.custom.data = nullptr;
     HANDLE h = tt_handle_alloc_access(o, granted);
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
+    else tt_set_last_error(ERROR_SUCCESS);
     return h;
 }
-static WINAPI HANDLE tt_OpenSCManagerW(const WCHAR *machine, const WCHAR *db, DWORD access) { (void)machine; (void)db; return open_scm(access); }
-static WINAPI HANDLE tt_OpenSCManagerA(const char *machine, const char *db, DWORD access) { (void)machine; (void)db; return open_scm(access); }
+static bool scm_target_ok(const std::string &machine, const std::string &db)
+{
+    if (!machine.empty()) {
+        std::string m = machine;
+        if (m.size() >= 2 && m[0] == '\\' && m[1] == '\\') m.erase(0, 2);
+        std::string local = tt_fp::computer_name();
+        if (m != "." && strcasecmp(m.c_str(), "localhost") && strcasecmp(m.c_str(), local.c_str())) {
+            tt_set_last_error(1722 /* RPC_S_SERVER_UNAVAILABLE */);
+            return false;
+        }
+    }
+    if (!db.empty()) {
+        if (!strcasecmp(db.c_str(), "ServicesFailed")) {
+            tt_set_last_error(1065 /* ERROR_DATABASE_DOES_NOT_EXIST */);
+            return false;
+        }
+        if (strcasecmp(db.c_str(), "ServicesActive")) {
+            tt_set_last_error(123 /* ERROR_INVALID_NAME */);
+            return false;
+        }
+    }
+    return true;
+}
+static WINAPI HANDLE tt_OpenSCManagerW(const WCHAR *machine, const WCHAR *db, DWORD access)
+{
+    if (!scm_target_ok(w8(machine), w8(db))) return NULL;
+    return open_scm(access);
+}
+static WINAPI HANDLE tt_OpenSCManagerA(const char *machine, const char *db, DWORD access)
+{
+    if (!scm_target_ok(a8(machine), a8(db))) return NULL;
+    return open_scm(access);
+}
 static HANDLE open_service(HANDLE scm, const std::string &name, DWORD access)
 {
     if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
@@ -777,8 +809,18 @@ static HANDLE open_service(HANDLE scm, const std::string &name, DWORD access)
     if (!service_grant(h, access, &h.access)) { TT_TRACE("OpenService(%s, %#x): access denied\n", name.c_str(), access); return NULL; }
     return new_handle('V', new svc_handle(h), destroy_svc);
 }
-static WINAPI HANDLE tt_OpenServiceW(HANDLE scm, const WCHAR *name, DWORD access) { return open_service(scm, w8(name), access); }
-static WINAPI HANDLE tt_OpenServiceA(HANDLE scm, const char *name, DWORD access) { return open_service(scm, a8(name), access); }
+static WINAPI HANDLE tt_OpenServiceW(HANDLE scm, const WCHAR *name, DWORD access)
+{
+    if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+    if (!name) { tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return NULL; }
+    return open_service(scm, w8(name), access);
+}
+static WINAPI HANDLE tt_OpenServiceA(HANDLE scm, const char *name, DWORD access)
+{
+    if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+    if (!name) { tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return NULL; }
+    return open_service(scm, a8(name), access);
+}
 static std::string multi_sz(const WCHAR *p) { std::string r; while (p && *p) { r += w8(p) + ";"; p += tt_wcslen(p) + 1; } return r; }
 static std::string multi_sz_a(const char *p) { std::string r; while (p && *p) { r += a8(p) + ";"; p += strlen(p) + 1; } return r; }
 static HANDLE create_service(HANDLE scm, config c, DWORD access)

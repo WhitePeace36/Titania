@@ -988,12 +988,13 @@ static WINAPI BOOL tt_CredUnmarshalCredentialW(const WCHAR *cred, DWORD *type_ou
     }
     *out = nullptr;
     size_t total_len = 0;
-    if (!cred || !tt_safe_wcsnlen(cred, 131072, &total_len) || total_len < 4 || cred[0] != '@' || cred[1] != '@') {
+    if (!cred || !tt_safe_wcsnlen(cred, 131072, &total_len) || total_len < 3 || cred[0] != '@' || cred[1] != '@') {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     unsigned t = cred_b64_val(cred[2]);
     if (t > 63) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *type_out = t;
     size_t len = total_len - 3;
     if (t == CERT_CREDENTIAL_TYPE_) {
         BYTE hash[CERT_HASH_LENGTH_];
