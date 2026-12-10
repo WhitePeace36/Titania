@@ -406,13 +406,15 @@ struct TimeDataU8 {
         memset(&d, 0, sizeof d);
         if (fill(s, fixed, fixed + sizeof fixed)) return;
         size_t total = 0;
-        for (int i = 0; i < count; i++) if (WCHAR *w = s->W_wday_abbr[i]) total += (tt_wcslen(w) + 1) * 3;
+        for (int i = 0; i < count; i++) if (const WCHAR *w = wide(s)[i]) total += (tt_wcslen(w) + 1) * 3;
         arena.resize(total);
         fill(s, arena.data(), arena.data() + total);
     }
+    /* from the struct, not from its first array: GCC takes an index past that one for undefined */
+    static WCHAR *const *wide(const crt_lc_time_data *s) { return (WCHAR *const *)((const char *)s + offsetof(crt_lc_time_data, W_wday_abbr)); }
     bool fill(const crt_lc_time_data *s, char *p, char *end)
     {
-        char **dst = d.wday_abbr; WCHAR *const *src = s->W_wday_abbr;   /* 7+7+12+12+2+3 pointers, same order in both halves */
+        char **dst = (char **)&d; WCHAR *const *src = wide(s);   /* 7+7+12+12+2+3 pointers, same order in both halves */
         for (int i = 0; i < count; i++) {
             const WCHAR *w = src[i];
             if (!w) continue;

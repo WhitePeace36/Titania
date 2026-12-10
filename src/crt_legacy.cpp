@@ -20,6 +20,7 @@ extern "C" unsigned char tt_crt_mbctype[257];
 namespace {
 
 template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }
+template <class F> F ucrt_fn(const char *n) { return (F)tt_builtin_lookup("ucrtbase", n); }
 template <class F> F msvcrt_fn(const char *n) { return (F)tt_builtin_lookup("msvcrt", n); }
 
 /* ------------------------------------------------------------------ shared legacy globals & helpers */
@@ -474,26 +475,26 @@ extern "C" void *tt_crtdll_data_lookup(const char *func)
     size_t len = strlen(func);
     if (len < 5 || strcmp(func + len - 4, "_dll") != 0) return nullptr;
 
-    /* For startup-initialized globals (argc/argv/acmdln/environ/pgmptr), call msvcrt's __p__* accessor
+    /* For startup-initialized globals (argc/argv/acmdln/environ/pgmptr), call the UCRT's __p__* accessor (msvcrt.dll has them on i386 only)
      * once the main module is loaded so GetProcAddress sees initialized values even in UCRT/manual hosts. */
     if (!strcmp(func, "__argc_dll")) {
-        if (tt_main_module) { auto f = msvcrt_fn<int *(CDECL *)(void)>("__p___argc"); if (f) return f(); }
+        if (tt_main_module) { auto f = ucrt_fn<int *(CDECL *)(void)>("__p___argc"); if (f) return f(); }
         return tt_builtin_lookup("msvcrt", "__argc");
     }
     if (!strcmp(func, "__argv_dll")) {
-        if (tt_main_module) { auto f = msvcrt_fn<char ***(CDECL *)(void)>("__p___argv"); if (f) return f(); }
+        if (tt_main_module) { auto f = ucrt_fn<char ***(CDECL *)(void)>("__p___argv"); if (f) return f(); }
         return tt_builtin_lookup("msvcrt", "__argv");
     }
     if (!strcmp(func, "_acmdln_dll")) {
-        if (tt_main_module) { auto f = msvcrt_fn<char **(CDECL *)(void)>("__p__acmdln"); if (f) return f(); }
+        if (tt_main_module) { auto f = ucrt_fn<char **(CDECL *)(void)>("__p__acmdln"); if (f) return f(); }
         return tt_builtin_lookup("msvcrt", "_acmdln");
     }
     if (!strcmp(func, "_environ_dll")) {
-        if (tt_main_module) { auto f = msvcrt_fn<char ***(CDECL *)(void)>("__p__environ"); if (f) return f(); }
+        if (tt_main_module) { auto f = ucrt_fn<char ***(CDECL *)(void)>("__p__environ"); if (f) return f(); }
         return tt_builtin_lookup("msvcrt", "_environ");
     }
     if (!strcmp(func, "_pgmptr_dll")) {
-        if (tt_main_module) { auto f = msvcrt_fn<char **(CDECL *)(void)>("__p__pgmptr"); if (f) return f(); }
+        if (tt_main_module) { auto f = ucrt_fn<char **(CDECL *)(void)>("__p__pgmptr"); if (f) return f(); }
         return tt_builtin_lookup("msvcrt", "_pgmptr");
     }
     if (!strcmp(func, "_HUGE_dll"))         return tt_builtin_lookup("msvcrt", "_HUGE");

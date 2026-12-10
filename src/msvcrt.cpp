@@ -218,7 +218,7 @@ static CDECL int tt__initialize_narrow_environment(void) { env_init(false); retu
 static CDECL int tt__initialize_wide_environment(void) { env_init(true); return 0; }
 static CDECL char **tt__get_initial_narrow_environment(void) { env_init(false); return crt_initenv; }
 static CDECL WCHAR **tt__get_initial_wide_environment(void) { env_init(true); return crt_winitenv; }
-static int mb_cur_max_var = 1;   /* __mb_cur_max: the data export older programs read */
+int tt_crt::mb_cur_max_var = 1;   /* __mb_cur_max: the data export older programs read */
 /* the program's path (GetModuleFileName of the exe) and the Windows version Titania reports
  * (kernel32's GetVersionEx: 10.0.19045): msvcrt.dll's _pgmptr/_wpgmptr, _winver, _winmajor,
  * _winminor, _osver, _osplatform and their i386 __p__ accessors */
@@ -600,7 +600,14 @@ static CDECL void *tt_memmove(void *d, const void *s, size_t n) { return memmove
 static CDECL void *tt_memset(void *d, int c, size_t n) { return memset(d, c, n); }
 static CDECL int tt_memcmp(const void *a, const void *b, size_t n) { return memcmp(a, b, n); }
 static CDECL void *tt_memchr(const void *s, int c, size_t n) { return ((void*)memchr(s, c, n)); }
-static CDECL int tt__memicmp(const void *a, const void *b, size_t n) { if (__builtin_expect((!a || !b) && n, 0)) { tt_crt_invalid_parameter(); errno = EINVAL; return 2147483647 /* _NLSCMPERROR */; } const unsigned char *x = ((const unsigned char*)a), *y = ((const unsigned char*)b); for (size_t i = 0; i < n; i++) { int c = tolower(x[i]) - tolower(y[i]); if (c) return c; } return 0; }
+static CDECL int tt__memicmp_l(const void *a, const void *b, size_t n, void *l)
+{
+    if (__builtin_expect((!a || !b) && n, 0)) { tt_crt_invalid_parameter(); errno = EINVAL; return 2147483647 /* _NLSCMPERROR */; }
+    const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b, *m = l ? crt_case_of(l, false) : crt_lower_cur();
+    for (size_t i = 0; i < n; i++) { int c = m[x[i]] - m[y[i]]; if (c) return c; }
+    return 0;
+}
+static CDECL int tt__memicmp(const void *a, const void *b, size_t n) { return tt__memicmp_l(a, b, n, NULL); }
 
 static CDECL WCHAR *tt__wgetcwd(WCHAR *b, int n);
 
@@ -946,7 +953,6 @@ static CDECL int tt__iswctype_l(WCHAR c, WORD m, void *) { return tt_iswctype(c,
 static CDECL int tt___iscsym(int c) { return c == '_' || tt_isalnum(c); }
 static CDECL int tt___iscsymf(int c) { return c == '_' || tt_isalpha(c); }
 static CDECL int tt___toascii(int c) { return c & 0x7f; }
-static CDECL int tt__memicmp_l(const void *a, const void *b, size_t n, void *) { return tt__memicmp(a, b, n); }
 static CDECL int tt__wcsicmp_l(const WCHAR *a, const WCHAR *b, void *) { return tt__wcsicmp(a, b); }
 static CDECL int tt__wcsnicmp_l(const WCHAR *a, const WCHAR *b, size_t n, void *) { return tt__wcsnicmp(a, b, n); }
 /* _memccpy: copies up to n bytes, stopping after the first c; the byte after it in dst, or NULL */

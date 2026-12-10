@@ -9,16 +9,33 @@
 
 static CDECL size_t tt_strlen(const char *s) { return strlen(s); }
 static CDECL size_t tt_strnlen(const char *s, size_t n) { return strnlen(s, n); }
-/* _stricmp/_strnicmp: ASCII case folding on unsigned bytes in every locale -- Titania's narrow ctype is the
- * "C" one in every locale (multibyte text is UTF-8, whose bytes above 0x7F have no case), which is what the
- * CRT's per-byte _tolower_l gives a UTF-8 locale on Windows. glibc's strcasecmp in the host's "C" locale
- * does exactly that. NULL: the invalid-parameter handler, EINVAL, _NLSCMPERROR (bug: it crashed). */
+/* _stricmp/_strnicmp: every byte through the locale's tolower, as the CRT's _stricmp_l. In the "C" and UTF-8 locales
+ * that is A-Z only, which is glibc's strcasecmp in the host's "C" locale.
+ * NULL: the invalid-parameter handler, EINVAL, _NLSCMPERROR (bug: it crashed). */
 constexpr int NLSCMPERROR = 2147483647;
 static __attribute__((noinline)) CDECL int stricmp_null(void) { tt_crt_invalid_parameter(); errno = EINVAL; return NLSCMPERROR; }
-static CDECL int tt__stricmp(const char *a, const char *b) { if (__builtin_expect(!a || !b, 0)) return stricmp_null(); return strcasecmp(a, b); }
-static CDECL int tt__strnicmp(const char *a, const char *b, size_t n) { if (__builtin_expect(!a || !b, 0)) return stricmp_null(); return strncasecmp(a, b, n); }
-static CDECL int tt__stricmp_l(const char *a, const char *b, void *l) { (void)l; return tt__stricmp(a, b); }
-static CDECL int tt__strnicmp_l(const char *a, const char *b, size_t n, void *l) { (void)l; return tt__strnicmp(a, b, n); }
+static int strnicmp_map(const char *a, const char *b, size_t n, const unsigned char *m)
+{
+    for (size_t i = 0; i < n; i++) {
+        int x = m[(unsigned char)a[i]], y = m[(unsigned char)b[i]];
+        if (x != y || !x) return x - y;
+    }
+    return 0;
+}
+static CDECL int tt__stricmp_l(const char *a, const char *b, void *l)
+{
+    if (__builtin_expect(!a || !b, 0)) return stricmp_null();
+    const unsigned char *m = l ? crt_case_of(l, false) : crt_lower_cur();
+    return m == crt_lower_ascii ? strcasecmp(a, b) : strnicmp_map(a, b, (size_t)-1, m);
+}
+static CDECL int tt__strnicmp_l(const char *a, const char *b, size_t n, void *l)
+{
+    if (__builtin_expect(!a || !b, 0)) return stricmp_null();
+    const unsigned char *m = l ? crt_case_of(l, false) : crt_lower_cur();
+    return m == crt_lower_ascii ? strncasecmp(a, b, n) : strnicmp_map(a, b, n, m);
+}
+static CDECL int tt__stricmp(const char *a, const char *b) { return tt__stricmp_l(a, b, NULL); }
+static CDECL int tt__strnicmp(const char *a, const char *b, size_t n) { return tt__strnicmp_l(a, b, n, NULL); }
 static CDECL char *tt_strcpy(char *d, const char *s) { return strcpy(d, s); }
 static CDECL char *tt_strncpy(char *d, const char *s, size_t n) { return strncpy(d, s, n); }
 static CDECL char *tt_strcat(char *d, const char *s) { return strcat(d, s); }
@@ -39,32 +56,34 @@ static CDECL char *tt__strdup(const char *s)
     if (d) memcpy(d, s, l);
     return d;
 }
-/* _strlwr/_strupr: ASCII letters (the "C" locale; Titania's narrow strings are UTF-8, whose other bytes
- * keep their case), and only the bytes that change are written: a string literal that is already in
+/* _strlwr/_strupr: the letters of the locale (a double-byte character keeps its case), and only the bytes that change are written: a string literal that is already in
  * the case passes. The _s forms refuse a missing or unterminated buffer (EINVAL; unterminated empties
  * it). (bugs: every byte was written, and _strlwr_s read through NULL and ignored the size) */
-static void ascii_case(char *s, size_t n, bool upper)
+static void str_case(char *s, size_t n, bool upper, void *loc)
 {
+    const unsigned char *m = crt_case_of(loc, upper);
+    const unsigned short *lead = m == crt_lower_ascii || m == crt_upper_ascii ? nullptr : crt_pctype_of(loc);
     for (size_t i = 0; i < n && s[i]; i++) {
-        char c = s[i];
-        if (upper ? (c >= 'a' && c <= 'z') : (c >= 'A' && c <= 'Z')) s[i] = (char)(c ^ 0x20);
+        unsigned char c = (unsigned char)s[i];
+        if (lead && (lead[c] & 0x8000) && i + 1 < n && s[i + 1]) i++;
+        else if (m[c] != c) s[i] = (char)m[c];
     }
 }
-static CDECL char *tt__strlwr(char *s) { if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; } ascii_case(s, (size_t)-1, false); return s; }
-static CDECL char *tt__strupr(char *s) { if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; } ascii_case(s, (size_t)-1, true); return s; }
-static int str_case_s(char *s, size_t n, bool upper)
+static CDECL char *tt__strlwr_l(char *s, void *l) { if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; } str_case(s, (size_t)-1, false, l); return s; }
+static CDECL char *tt__strupr_l(char *s, void *l) { if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; } str_case(s, (size_t)-1, true, l); return s; }
+static CDECL char *tt__strlwr(char *s) { return tt__strlwr_l(s, NULL); }
+static CDECL char *tt__strupr(char *s) { return tt__strupr_l(s, NULL); }
+static int str_case_s(char *s, size_t n, bool upper, void *l)
 {
     if (!s || !n) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
     if (strnlen(s, n) == n) { s[0] = 0; tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
-    ascii_case(s, n, upper);
+    str_case(s, n, upper, l);
     return 0;
 }
-static CDECL int tt__strlwr_s(char *s, size_t n) { return str_case_s(s, n, false); }
-static CDECL int tt__strupr_s(char *s, size_t n) { return str_case_s(s, n, true); }
-static CDECL int tt__strlwr_s_l(char *s, size_t n, void *l) { (void)l; return str_case_s(s, n, false); }
-static CDECL int tt__strupr_s_l(char *s, size_t n, void *l) { (void)l; return str_case_s(s, n, true); }
-static CDECL char *tt__strlwr_l(char *s, void *l) { (void)l; return tt__strlwr(s); }
-static CDECL char *tt__strupr_l(char *s, void *l) { (void)l; return tt__strupr(s); }
+static CDECL int tt__strlwr_s(char *s, size_t n) { return str_case_s(s, n, false, NULL); }
+static CDECL int tt__strupr_s(char *s, size_t n) { return str_case_s(s, n, true, NULL); }
+static CDECL int tt__strlwr_s_l(char *s, size_t n, void *l) { return str_case_s(s, n, false, l); }
+static CDECL int tt__strupr_s_l(char *s, size_t n, void *l) { return str_case_s(s, n, true, l); }
 static CDECL char *tt__strrev(char *s) { size_t n = strlen(s); for (size_t i = 0; i < n / 2; i++) { char t = s[i]; s[i] = s[n - 1 - i]; s[n - 1 - i] = t; } return s; }
 /* the CRT's messages for Windows' errno numbers (msvcrt.cpp's _sys_errlist), not the host's text */
 static CDECL char *tt_strerror(int e) { return (char *)crt_strerror(e); }
@@ -89,8 +108,8 @@ static char *crt__strerror_impl(const char *prefix, bool ucrt)
 static CDECL char *tt__strerror(const char *s) { return crt__strerror_impl(s, false); }
 static CDECL char *ucrt__strerror(const char *s) { return crt__strerror_impl(s, true); }
 
-static CDECL int tt_tolower(int c) { return tolower(c); }
-static CDECL int tt_toupper(int c) { return toupper(c); }
+static CDECL int tt_tolower(int c) { return crt_case(crt_lower_cur(), c); }
+static CDECL int tt_toupper(int c) { return crt_case(crt_upper_cur(), c); }
 static CDECL int tt__tolower(int c) { return c - 'A' + 'a'; }
 static CDECL int tt__toupper(int c) { return c - 'a' + 'A'; }
 /* The classes come from LC_CTYPE's table (isalpha(0xE4) is true under German_Germany.1252), behind the window
@@ -135,7 +154,8 @@ static CDECL WCHAR tt_towctrans(WCHAR c, unsigned short cat)
     return c;
 }
 static int ctype_c(int c, int m) { int r = 0; if (isupper(c)) r |= 1; if (islower(c)) r |= 2; if (isdigit(c)) r |= 4; if (isspace(c)) r |= 8; if (ispunct(c)) r |= 0x10; if (iscntrl(c)) r |= 0x20; if (c == ' ') r |= 0x40; if (isxdigit(c)) r |= 0x80; if (isalpha(c)) r |= 0x100; return r & m; }
-static WORD ctype_tab[257];
+static WORD ctype_all[128 + 256];                       /* index -128..255, as the UCRT: _pctype[(char)c] */
+static constexpr WORD *ctype_tab = ctype_all + 127;     /* msvcrt.dll's _ctype: EOF first */
 __attribute__((constructor)) static void ctype_init(void) { for (int c = 0; c < 256; c++) ctype_tab[c + 1] = (WORD)ctype_c(c, 0x1FF); }
 /* _isctype: the locale's table (lead bytes included). c comes from the program: outside EOF..255 it is in no class.
    shortcut: a double-byte character passed as (lead << 8 | trail) is in no class either; Windows asks GetStringTypeA. */
@@ -236,7 +256,7 @@ static bool env_name_eq(const char *e, const char *n, size_t l)
     for (size_t i = 0; i < l; i++) {
         unsigned char x = (unsigned char)e[i], y = (unsigned char)n[i];
         if (x == y) { if (!x) return false; continue; }
-        if ((x | y) & 0x80) return e[l] == '=' && env_name_eq_acp(e, n, l);
+        if ((x | y) & 0x80) return env_name_eq_acp(e, n, l) && e[l] == '=';
         if ((x | 0x20) != (y | 0x20) || (x | 0x20) < 'a' || (x | 0x20) > 'z') return false;
     }
     return e[l] == '=';
@@ -706,10 +726,7 @@ static CDECL WCHAR *tt_wmemchr(const WCHAR *s, WCHAR c, size_t n) { for (size_t 
  * iswdigit(0x0660) and iswspace(0x00a0) were 0, the no-break spaces punctuation, U+0085 no space, the
  * fullwidth digits no hex digits, U+00B2 no digit) */
 static WORD wide_cache[65536];
-static WORD wide_mask(WCHAR c) {
-    if (c < 0x80) return ctype_tab[c + 1];
-    WORD v = __atomic_load_n(&wide_cache[c], __ATOMIC_RELAXED);
-    if (v) return v & 0x1ff;
+[[gnu::noinline, gnu::cold]] static CDECL WORD wide_mask_slow(WCHAR c) {   /* ms_abi: no xmm6-15 spill in the callers */
     typedef BOOL (WINAPI *gst_t)(DWORD, const WCHAR *, int, WORD *);
     static gst_t gst;
     if (!gst) gst = (gst_t)tt_builtin_lookup("kernel32", "GetStringTypeW");
@@ -720,6 +737,11 @@ static WORD wide_mask(WCHAR c) {
     t = (WORD)((t & ~0x40) | (c == 0x3000 || c == 0xfeff ? 0x40 : 0));   /* the CRT's blanks are fewer than C1_BLANK */
     __atomic_store_n(&wide_cache[c], (WORD)(t | 0x8000), __ATOMIC_RELAXED);
     return t & 0x1ff;
+}
+static inline WORD wide_mask(WCHAR c) {
+    if (c < 0x80) return ctype_tab[c + 1];
+    WORD v = __atomic_load_n(&wide_cache[c], __ATOMIC_RELAXED);
+    return __builtin_expect(v != 0, 1) ? v & 0x1ff : wide_mask_slow(c);
 }
 static CDECL int tt_iswspace(WCHAR c) { return wide_mask(c) & 0x8; }
 static CDECL int tt_iswdigit(WCHAR c) { return wide_mask(c) & 0x4; }

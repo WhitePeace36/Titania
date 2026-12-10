@@ -30,15 +30,33 @@ const char *crt_decimal_point(void *locale);                    /* LC_NUMERIC's 
  * code page table, 65001 (UTF-8), or 0 for the "C" locale, whose bytes are U+0000..U+00FF (as Windows'
  * CRT; when the ANSI code page is UTF-8 the "C" locale is UTF-8 too) */
 unsigned crt_ctype_cp(void *locale);
-const unsigned short *crt_pctype_of(void *locale);                /* LC_CTYPE's class table, valid for -1..255 */
+const unsigned short *crt_pctype_of(void *locale);                /* LC_CTYPE's class table, -128..255 (inline macros index it with a char) */
 /* the calling thread's table for is*(): one pointer load while no thread has a locale of its own
  * (crt_pctype_fast is NULL before the first locale exists and once _configthreadlocale made one per-thread) */
 extern const unsigned short *crt_pctype_fast;
+CDECL __attribute__((noinline, cold)) const unsigned short *crt_pctype_slow(void);   /* ms_abi: a SysV call would spill xmm6-15 in every is*() */
 static inline const unsigned short *crt_pctype_cur(void)
 {
     const unsigned short *p = __atomic_load_n(&crt_pctype_fast, __ATOMIC_RELAXED);
-    return __builtin_expect(p != nullptr, 1) ? p : crt_pctype_of(nullptr);
+    return __builtin_expect(p != nullptr, 1) ? p : crt_pctype_slow();
 }
+/* tolower/toupper's tables, the same way */
+extern const unsigned char *crt_lower_fast, *crt_upper_fast;
+CDECL __attribute__((noinline, cold)) const unsigned char *crt_lower_slow(void);
+CDECL __attribute__((noinline, cold)) const unsigned char *crt_upper_slow(void);
+const unsigned char *crt_case_of(void *locale, bool upper);
+static inline const unsigned char *crt_lower_cur(void)
+{
+    const unsigned char *m = __atomic_load_n(&crt_lower_fast, __ATOMIC_RELAXED);
+    return __builtin_expect(m != nullptr, 1) ? m : crt_lower_slow();
+}
+static inline const unsigned char *crt_upper_cur(void)
+{
+    const unsigned char *m = __atomic_load_n(&crt_upper_fast, __ATOMIC_RELAXED);
+    return __builtin_expect(m != nullptr, 1) ? m : crt_upper_slow();
+}
+extern const unsigned char *crt_lower_ascii, *crt_upper_ascii;   /* the tables of the "C" and UTF-8 locales: A-Z only */
+static inline int crt_case(const unsigned char *map, int c) { return (unsigned)c < 256u ? map[c] : c; }
 /* c comes from the program: outside EOF..255 it is in no class (the UCRT's window; Wine's _isctype test) */
 static inline int crt_ctype(const unsigned short *tab, int c, int mask) { return (unsigned)c + 1u <= 256u ? tab[c] & mask : 0; }
 unsigned crt_time_cp(void *locale);                             /* LC_TIME's code page (narrow strftime) */

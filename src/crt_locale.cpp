@@ -31,7 +31,7 @@ static DWORD crt_lc_handle[6];
 static unsigned int crt_setlc_active;
 static unsigned int crt_unguarded_readlc_active;
 
-namespace tt_crt { int crt_einval(int e = EINVAL); CDECL int tt_iswctype(WCHAR c, WORD m); }   /* msvcrt.cpp */
+namespace tt_crt { int crt_einval(int e = EINVAL); extern int mb_cur_max_var; extern WORD *ctype_ptr; }   /* msvcrt.cpp, msvcrt_str.cpp */
 using tt_crt::crt_einval;
 namespace {
 struct crt_refcount { char *locale; WCHAR *wlocale; int32_t *refcount, *wrefcount; };   /* Windows long: 32 bits */
@@ -63,6 +63,7 @@ struct ms_locinfo {
     const unsigned char *pclmap, *pcumap;
     crt_lc_time_data *lc_time_curr;
 };
+static_assert(TT_64 || (offsetof(ms_locinfo, pctype) == 0xC8 && offsetof(ms_locinfo, pcumap) == 0xD0), "msvcrt threadlocinfo layout");
 TT_ASSERT64(offsetof(ms_locinfo, lc_category) == 0x48 && offsetof(ms_locinfo, pctype) == 0x140, "msvcrt threadlocinfo layout");
 /* A _locale_t of msvcrt.dll points at v. It starts 32 bytes into a cache line, behind the magic: what a program
  * passes is told from a UCRT locinfo (a crt_locinfo, or the program's copy of one) without reading another page. */
@@ -243,21 +244,27 @@ crt_locinfo *intern(const cat_spec *spec)   /* spec[1..5] */
     bool dbcs = (ccp == 932 || ccp == 936 || ccp == 949 || ccp == 950 || ccp == 1361);
     bool utf8 = ct && ccp == 65001;   /* a UTF-8 locale: 0xC2..0xF4 start a sequence and are nothing else, the other high bytes nothing at all */
     li->pctype = tt_crt_pctype();
-    li->pclmap = case_map(0, false); li->pcumap = case_map(0, true);
+    if (ct && !utf8) { li->pclmap = case_map(ccp, false); li->pcumap = case_map(ccp, true); }
+    else {   /* (the first locale made is "C") */
+        if (!crt_lower_ascii) { crt_upper_ascii = case_map(0, true); __atomic_store_n(&crt_lower_ascii, case_map(0, false), __ATOMIC_RELEASE); }
+        li->pclmap = crt_lower_ascii; li->pcumap = crt_upper_ascii;
+    }
     if (ct) {
-        unsigned short *tab = (unsigned short *)malloc(257 * sizeof(unsigned short));
+        typedef BOOL (WINAPI *gst_t)(DWORD, const WCHAR *, int, WORD *);
+        static const gst_t gst = (gst_t)tt_builtin_lookup("kernel32", "GetStringTypeW");
+        unsigned short *tab = (unsigned short *)malloc((128 + 256) * sizeof(unsigned short));
         if (tab) {
-            memcpy(tab, tt_crt_pctype() - 1, 257 * sizeof(unsigned short));
-            for (int c = 0x80; c < 256; c++) {
-                char ch = (char)c; WCHAR w;
-                if (utf8) tab[c + 1] = c >= 0xC2 && c <= 0xF4 ? 0x8000 : 0;
-                else if (tt_crt_cp_lead(ccp, (unsigned char)c)) tab[c + 1] = 0x8000;   /* _LEADBYTE */
-                else tab[c + 1] = crt_mb_char(ccp, &ch, 1, &w) == 1 ? (unsigned short)(tt_crt::tt_iswctype(w, 0xffff) & 0x1ff) : 0;
-            }
             li->ctype1 = tab;
-            li->pctype = tab + 1;
+            li->pctype = tab += 128;
+            memcpy(tab - 128, tt_crt_pctype() - 128, (128 + 256) * sizeof(unsigned short));
+            for (int c = 0x80; c < 256; c++) {
+                char ch = (char)c; WCHAR w; WORD c1 = 0;
+                if (utf8) tab[c] = c >= 0xC2 && c <= 0xF4 ? 0x8000 : 0;
+                else if (tt_crt_cp_lead(ccp, (unsigned char)c)) tab[c] = 0x8000;   /* _LEADBYTE */
+                else tab[c] = crt_mb_char(ccp, &ch, 1, &w) == 1 && gst(1 /* CT_CTYPE1 */, &w, 1, &c1) ? c1 & 0x1ff : 0;
+                if (c < 255) tab[c - 256] = tab[c];   /* -1 stays EOF */
+            }
         }
-        if (!utf8) { li->pclmap = case_map(ccp, false); li->pcumap = case_map(ccp, true); }
     }
     li->lc_codepage = ccp;
     li->mb_cur_max = !ct ? 1 : ccp == 65001 ? 4 : dbcs ? 2 : 1;
@@ -318,7 +325,10 @@ static void pctype_fast_refresh(void)
     pthread_mutex_lock(&pctype_fast_lock);   /* the global locale is read under the lock: the last refresh wins */
     crt_locinfo *g = global_locinfo.load(std::memory_order_acquire);
     if (!g) g = c_locinfo.load(std::memory_order_acquire);
-    __atomic_store_n(&crt_pctype_fast, g && !per_thread_used.load(std::memory_order_acquire) ? g->pctype : nullptr, __ATOMIC_RELEASE);
+    if (g && per_thread_used.load(std::memory_order_acquire)) g = nullptr;
+    __atomic_store_n(&crt_pctype_fast, g ? g->pctype : nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&crt_lower_fast, g ? g->pclmap : nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&crt_upper_fast, g ? g->pcumap : nullptr, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&pctype_fast_lock);
 }
 void sync_legacy_globals(const crt_locinfo *li);
@@ -351,6 +361,8 @@ void sync_legacy_globals(const crt_locinfo *li)
     __atomic_store_n(&crt_lc_collate_cp, (int)li->lc_collate_cp, __ATOMIC_RELEASE);
     for (int i = 0; i < 6; i++)
         __atomic_store_n(&crt_lc_handle[i], (DWORD)li->lcid[i], __ATOMIC_RELEASE);
+    __atomic_store_n(&tt_crt::ctype_ptr, (WORD *)li->pctype, __ATOMIC_RELEASE);
+    __atomic_store_n(&tt_crt::mb_cur_max_var, li->mb_cur_max, __ATOMIC_RELEASE);
 }
 void set_current(crt_locinfo *li)
 {
@@ -591,6 +603,11 @@ static CDECL unsigned *tt____lc_handle_func(void) { return current()->lcid; }
 static CDECL const WORD *tt___pctype_func(void) { return current()->pctype; }
 const unsigned short *crt_pctype_of(void *locale) { return crt_locinfo_of(locale)->pctype; }
 const unsigned short *crt_pctype_fast;
+CDECL const unsigned short *crt_pctype_slow(void) { return current()->pctype; }
+const unsigned char *crt_lower_fast, *crt_upper_fast, *crt_lower_ascii, *crt_upper_ascii;
+CDECL const unsigned char *crt_lower_slow(void) { return current()->pclmap; }
+CDECL const unsigned char *crt_upper_slow(void) { return current()->pcumap; }
+const unsigned char *crt_case_of(void *locale, bool upper) { crt_locinfo *li = crt_locinfo_of(locale); return upper ? li->pcumap : li->pclmap; }
 
 /* ================================================================== collation */
 namespace {
@@ -1015,7 +1032,7 @@ static bool picture(TimeOut &t, const char *p, const struct tm *h, const crt_lc_
             t.str(run == 3 ? td->wday_abbr[h->tm_wday] : td->wday[h->tm_wday]);
             break;
         case 'M':
-            if (run <= 2) { ok = t.num(h->tm_mon + 1, run == 1 ? 0 : 2, 1, 12); break; }
+            if (run <= 2) { ok = t.num(h->tm_mon + 1LL, run == 1 ? 0 : 2, 1, 12); break; }
             if (!(ok = t.check(h->tm_mon >= 0 && h->tm_mon <= 11))) break;
             if (run > 4) t.o.append(run - 4, c);
             t.str(run == 3 ? td->month_abbr[h->tm_mon] : td->month[h->tm_mon]);
@@ -1084,7 +1101,7 @@ static bool format_one(TimeOut &t, char c, bool alt, const struct tm *h, const c
     case 'C': return t.check(year >= 0 && year <= 9999) && t.num(year / 100, w2, 0, 99);
     case 'd': return t.num(h->tm_mday, w2, 1, 31);
     case 'D':
-        if (!t.check(year >= 0 && year <= 9999) || !t.num(h->tm_mon + 1, w2, 1, 12)) return false;
+        if (!t.check(year >= 0 && year <= 9999) || !t.num(h->tm_mon + 1LL, w2, 1, 12)) return false;
         t.o += '/'; if (!t.num(h->tm_mday, w2, 1, 31)) return false;
         t.o += '/'; return t.num(year % 100, w2, 0, 99);
     case 'e': {
@@ -1095,7 +1112,7 @@ static bool format_one(TimeOut &t, char c, bool alt, const struct tm *h, const c
     }
     case 'F':
         if (!t.num(year, alt ? 0 : 4, 0, 9999)) return false;
-        t.o += '-'; if (!t.num(h->tm_mon + 1, w2, 1, 12)) return false;
+        t.o += '-'; if (!t.num(h->tm_mon + 1LL, w2, 1, 12)) return false;
         t.o += '-'; return t.num(h->tm_mday, w2, 1, 31);
     case 'g': case 'G':
         if (!t.check(year >= 0 && year <= 9999)) return false;
@@ -1111,8 +1128,8 @@ static bool format_one(TimeOut &t, char c, bool alt, const struct tm *h, const c
     }
     case 'H': return t.num(h->tm_hour, w2, 0, 23);
     case 'I': return t.check(h->tm_hour >= 0 && h->tm_hour <= 23) && t.num((h->tm_hour + 11) % 12 + 1, w2, 1, 12);
-    case 'j': return t.num(h->tm_yday + 1, alt ? 0 : 3, 1, 366);
-    case 'm': return t.num(h->tm_mon + 1, w2, 1, 12);
+    case 'j': return t.num(h->tm_yday + 1LL, alt ? 0 : 3, 1, 366);
+    case 'm': return t.num(h->tm_mon + 1LL, w2, 1, 12);
     case 'M': return t.num(h->tm_min, w2, 0, 59);
     case 'n': t.o += '\n'; return true;
     case 'R': if (!t.num(h->tm_hour, w2, 0, 23)) return false; t.o += ':'; return t.num(h->tm_min, w2, 0, 59);

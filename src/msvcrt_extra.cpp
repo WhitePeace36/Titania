@@ -38,8 +38,9 @@ L1(int, _iswalpha_l, iswalpha, int (CDECL *)(WCHAR), WCHAR) L1(int, _iswcntrl_l,
 L1(int, _iswdigit_l, iswdigit, int (CDECL *)(WCHAR), WCHAR) L1(int, _iswlower_l, iswlower, int (CDECL *)(WCHAR), WCHAR)
 L1(int, _iswprint_l, iswprint, int (CDECL *)(WCHAR), WCHAR) L1(int, _iswpunct_l, iswpunct, int (CDECL *)(WCHAR), WCHAR)
 L1(int, _iswspace_l, iswspace, int (CDECL *)(WCHAR), WCHAR) L1(int, _iswupper_l, iswupper, int (CDECL *)(WCHAR), WCHAR)
-L1(int, _iswxdigit_l, iswxdigit, int (CDECL *)(WCHAR), WCHAR) L1(int, _tolower_l, tolower, int (CDECL *)(int), int)
-L1(int, _toupper_l, toupper, int (CDECL *)(int), int)
+L1(int, _iswxdigit_l, iswxdigit, int (CDECL *)(WCHAR), WCHAR)
+static CDECL int tt__tolower_l(int c, void *loc) { return crt_case(crt_case_of(loc, false), c); }
+static CDECL int tt__toupper_l(int c, void *loc) { return crt_case(crt_case_of(loc, true), c); }
 static CDECL int tt_isctype(int c, int mask) { CRT(_isctype, int (CDECL *)(int, int)); return _isctype_(c, mask); }
 
 /* ================================================================== files */
@@ -486,8 +487,9 @@ static CDECL void tt__ftime64(timeb64_ *b) { if (!b) { invalid(EINVAL_); return;
 static CDECL int tt__ftime64_s(timeb64_ *b) { if (!b) return invalid(EINVAL_); tt__ftime64(b); return 0; }
 static CDECL void tt__ftime32(timeb32_ *b) { if (!b) { invalid(EINVAL_); return; } int64_t t; now_timeb(&t, &b->millitm, &b->timezone_, &b->dstflag); b->time_ = (int32_t)t; }
 static CDECL int tt__ftime32_s(timeb32_ *b) { if (!b) return invalid(EINVAL_); tt__ftime32(b); return 0; }
-static CDECL double tt__difftime64(int64_t t1, int64_t t0) { if (t1 < 0 || t0 < 0) { invalid(EINVAL_); return 0; } return (double)(t1 - t0); }
-static CDECL double tt__difftime32(int32_t t1, int32_t t0) { if (t1 < 0 || t0 < 0) { invalid(EINVAL_); return 0; } return (double)t1 - (double)t0; }
+/* a negative time: errno only, no handler (UCRT: _VALIDATE_RETURN_NOEXC) */
+static CDECL double tt__difftime64(int64_t t1, int64_t t0) { if (t1 < 0 || t0 < 0) { fail(EINVAL_); return 0; } return (double)(t1 - t0); }
+static CDECL double tt__difftime32(int32_t t1, int32_t t0) { if (t1 < 0 || t0 < 0) { fail(EINVAL_); return 0; } return (double)t1 - (double)t0; }
 struct ms_tm { int sec, min, hour, mday, mon, year, wday, yday, isdst; };
 static CDECL int tt__localtime64_s(ms_tm *out, const int64_t *t)
 {
@@ -546,7 +548,7 @@ template <class C> static int sig_to_str(int64_t v, C *buf, size_t n, int radix,
     return int_to_str<C>(neg ? (uint64_t)0 - (uint64_t)v : (uint64_t)v & mask, neg, buf, n, radix, checked);
 }
 #define INT_TO_STR(C, sfx, name, T, sig, mask)                                                                             \
-    static CDECL C *tt_##name(T v, C *b, int radix) { if (!b) { tt_crt_invalid_parameter(); invalid(EINVAL_); return nullptr; }  \
+    static CDECL C *tt_##name(T v, C *b, int radix) { if (!b) { invalid(EINVAL_); return nullptr; }                             \
         if (sig) sig_to_str<C>((int64_t)v, b, 66, radix, mask, false); else int_to_str<C>((uint64_t)v, false, b, 66, radix, false); return b; } \
     static CDECL int tt_##name##_s(T v, C *b, size_t n, int radix)                                                           \
     { return sig ? sig_to_str<C>((int64_t)v, b, n, radix, mask) : int_to_str<C>((uint64_t)v, false, b, n, radix); }
