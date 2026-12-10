@@ -153,7 +153,11 @@ static void test_fileop(void)
     CHECK(shop(FO_DELETE, "T:\\", NULL) == 0x74 /* DE_ROOTDIR */); canaries(__LINE__, "SHFileOperation T:\\");
     CHECK(shop(FO_DELETE, "C:\\users\\ttguard\\Documents\\*", NULL) == ERROR_ACCESS_DENIED); canaries(__LINE__, "SHFileOperation Documents\\*");
     tree("go"); CHECK(shop(FO_DELETE, "T:\\go\\*", NULL) == 0 && here("go") && !here("go\\f.txt") && !here("go\\sub"));
-    put("x.tmp"); CHECK(shop(FO_DELETE, "T:\\*.tmp", NULL) == 0 && !here("x.tmp"));
+    /* T:\ contains fake $HOME (var\home\u): SHFileOperation refuses any wildcard directly in an ancestor of $HOME,
+     * while narrow wildcards inside a normal folder (T:\go\*.tmp) still work. */
+    put("x.tmp"); CHECK(shop(FO_DELETE, "T:\\*.tmp", NULL) == ERROR_ACCESS_DENIED && here("x.tmp"));
+    DeleteFileA(in("x.tmp"));
+    put("go\\x.tmp"); CHECK(shop(FO_DELETE, "T:\\go\\*.tmp", NULL) == 0 && !here("go\\x.tmp"));
     /* an explicit \\?\ name is that name: never x, or the folder, beside "x." and " " */
     static const char *const odd[] = { "go\\x.", "go\\...", "go\\ ", "go\\sub\\.." };
     put("go\\x"); CreateDirectoryA(in("go\\sub"), NULL);
