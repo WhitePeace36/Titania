@@ -248,6 +248,36 @@ struct IBindStatusCallback_ : tt::IUnknown {
     virtual HRESULT WINAPI OnObjectAvailable(const GUID *riid, tt::IUnknown *punk) = 0;
 };
 
+struct IBindStatusCallbackEx_ : IBindStatusCallback_ {
+    virtual HRESULT WINAPI GetBindInfoEx(DWORD *grfBINDF, BINDINFO_ *pbindinfo, DWORD *grfBINDF2, DWORD *pdwReserved) = 0;
+};
+
+struct IBindStatusCallbackHolder_um : IBindStatusCallbackEx_ {
+    /* Marker/internal interface for IID_IBindStatusCallbackHolder (79eac9cc-...) */
+};
+
+struct IServiceProvider_um : tt::IUnknown {
+    virtual HRESULT WINAPI QueryService(const GUID *guidService, const GUID *riid, void **ppvObject) = 0;
+};
+
+struct IAuthenticate_um : tt::IUnknown {
+    virtual HRESULT WINAPI Authenticate(HWND *phwnd, WCHAR **pszUsername, WCHAR **pszPassword) = 0;
+};
+
+struct IHttpNegotiate_um : tt::IUnknown {
+    virtual HRESULT WINAPI BeginningTransaction(const WCHAR *szURL, const WCHAR *szHeaders, DWORD dwReserved, WCHAR **pszAdditionalHeaders) = 0;
+    virtual HRESULT WINAPI OnResponse(DWORD dwResponseCode, const WCHAR *szResponseHeaders, const WCHAR *szRequestHeaders, WCHAR **pszAdditionalRequestHeaders) = 0;
+};
+
+struct IHttpNegotiate2_um : IHttpNegotiate_um {
+    virtual HRESULT WINAPI GetRootSecurityId(BYTE *pbSecurityId, DWORD *pcbSecurityId, ULONG_PTR dwReserved) = 0;
+};
+
+struct IInternetBindInfo_um : tt::IUnknown {
+    virtual HRESULT WINAPI GetBindInfo(DWORD *grfBINDF, BINDINFO_ *pbindinfo) = 0;
+    virtual HRESULT WINAPI GetBindString(ULONG ulStringType, WCHAR **ppwzStr, ULONG cEl, ULONG *pcElFetched) = 0;
+};
+
 struct IInternetSecurityManager_ : tt::IUnknown {
     virtual HRESULT WINAPI SetSecuritySite(tt::IUnknown *pSite) = 0;
     virtual HRESULT WINAPI GetSecuritySite(tt::IUnknown **ppSite) = 0;
@@ -359,6 +389,13 @@ TT_GUID(IID_IUriBuilder_, 0x4221B2E1, 0x8955, 0x46C0, 0xBD, 0x5B, 0xDE, 0x98, 0x
 TT_GUID(IID_IUriContainer_, 0xA158A630, 0xED6F, 0x45FB, 0xB9, 0x87, 0xF6, 0x86, 0x76, 0xF5, 0x77, 0x52);
 TT_GUID(IID_IBinding_, 0x79EAC9C0, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(IID_IBindStatusCallback_, 0x79EAC9C1, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
+TT_GUID(IID_IBindStatusCallbackEx_, 0xAAA74EF9, 0x8EE7, 0x4659, 0x88, 0xD9, 0xF8, 0xC5, 0x04, 0xDA, 0x73, 0xCC);
+TT_GUID(IID_IBindStatusCallbackHolder_, 0x79EAC9CC, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
+TT_GUID(IID_IServiceProvider_um, 0x6D5140C1, 0x7436, 0x11CE, 0x80, 0x34, 0x00, 0xAA, 0x00, 0x60, 0x09, 0xFA);
+TT_GUID(IID_IAuthenticate_um, 0x79EAC9D0, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
+TT_GUID(IID_IHttpNegotiate_um, 0x79EAC9D2, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
+TT_GUID(IID_IHttpNegotiate2_um, 0x4F9F9FCB, 0xE0F4, 0x48EB, 0xB7, 0xAB, 0xFA, 0x2E, 0xA9, 0x36, 0x5C, 0xB4);
+TT_GUID(IID_IInternetBindInfo_um, 0x79EAC9E1, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(IID_IHlinkFrame_, 0x79EAC9C5, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(IID_IAsyncMoniker_, 0x79EAC9D3, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(CLSID_StdURLMoniker_, 0x79EAC9E0, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
@@ -4714,6 +4751,204 @@ static WINAPI HRESULT tt_CopyBindInfo(const BINDINFO_ *pcbiSrc, BINDINFO_ *pbiDe
 
 /* ---- Async BindCtx & URL Monikers ---- */
 
+namespace {
+
+class BindStatusCallbackHolder final : public tt::Com<BindStatusCallbackHolder, IBindStatusCallbackHolder_um> {
+    IBindStatusCallback_ *cb_ = nullptr;
+    IServiceProvider_um *sp_ = nullptr;
+
+    HRESULT query_target(const GUID &sid, const GUID &iid, void **ppv)
+    {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+        *ppv = nullptr;
+        if (!cb_) return E_NOINTERFACE;
+        HRESULT hr = cb_->QueryInterface(iid, ppv);
+        if (SUCCEEDED(hr) && *ppv) return hr;
+        *ppv = nullptr;
+        if (sp_) {
+            hr = sp_->QueryService(&sid, &iid, ppv);
+            if (SUCCEEDED(hr) && *ppv) return hr;
+            *ppv = nullptr;
+        }
+        return E_NOINTERFACE;
+    }
+
+    struct ServiceProviderTearOff final : IServiceProvider_um {
+        BindStatusCallbackHolder *p;
+        explicit ServiceProviderTearOff(BindStatusCallbackHolder *h) : p(h) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p->AddRef(); }
+        ULONG WINAPI Release() override { return p->Release(); }
+        HRESULT WINAPI QueryService(const GUID *sid, const GUID *riid, void **ppv) override
+        {
+            if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+            *ppv = nullptr;
+            if (!sid || !riid || !tt_mem_readable(sid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+                return E_INVALIDARG_;
+            if ((*sid == IID_IHttpNegotiate_um && *riid == IID_IHttpNegotiate_um) ||
+                (*sid == IID_IHttpNegotiate2_um && (*riid == IID_IHttpNegotiate2_um || *riid == IID_IHttpNegotiate_um)) ||
+                (*sid == IID_IAuthenticate_um && *riid == IID_IAuthenticate_um)) {
+                return p->QueryInterface(*riid, ppv);
+            }
+            return p->query_target(*sid, *riid, ppv);
+        }
+    } sp_tearoff_{ this };
+
+    struct HttpNegotiateTearOff final : IHttpNegotiate2_um {
+        BindStatusCallbackHolder *p;
+        explicit HttpNegotiateTearOff(BindStatusCallbackHolder *h) : p(h) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p->AddRef(); }
+        ULONG WINAPI Release() override { return p->Release(); }
+        HRESULT WINAPI BeginningTransaction(const WCHAR *szURL, const WCHAR *szHeaders, DWORD dwReserved, WCHAR **pszAdditionalHeaders) override
+        {
+            IHttpNegotiate_um *hn = nullptr;
+            if (SUCCEEDED(p->query_target(IID_IHttpNegotiate_um, IID_IHttpNegotiate_um, (void **)&hn)) && hn) {
+                HRESULT hr = hn->BeginningTransaction(szURL, szHeaders, dwReserved, pszAdditionalHeaders);
+                hn->Release();
+                return hr;
+            }
+            if (pszAdditionalHeaders && tt_mem_writable(pszAdditionalHeaders, sizeof(WCHAR *))) *pszAdditionalHeaders = nullptr;
+            return S_OK;
+        }
+        HRESULT WINAPI OnResponse(DWORD dwResponseCode, const WCHAR *szResponseHeaders, const WCHAR *szRequestHeaders, WCHAR **pszAdditionalRequestHeaders) override
+        {
+            IHttpNegotiate_um *hn = nullptr;
+            if (SUCCEEDED(p->query_target(IID_IHttpNegotiate_um, IID_IHttpNegotiate_um, (void **)&hn)) && hn) {
+                HRESULT hr = hn->OnResponse(dwResponseCode, szResponseHeaders, szRequestHeaders, pszAdditionalRequestHeaders);
+                hn->Release();
+                return hr;
+            }
+            if (pszAdditionalRequestHeaders && tt_mem_writable(pszAdditionalRequestHeaders, sizeof(WCHAR *))) *pszAdditionalRequestHeaders = nullptr;
+            return S_OK;
+        }
+        HRESULT WINAPI GetRootSecurityId(BYTE *pbSecurityId, DWORD *pcbSecurityId, ULONG_PTR dwReserved) override
+        {
+            IHttpNegotiate2_um *hn2 = nullptr;
+            if (SUCCEEDED(p->query_target(IID_IHttpNegotiate2_um, IID_IHttpNegotiate2_um, (void **)&hn2)) && hn2) {
+                HRESULT hr = hn2->GetRootSecurityId(pbSecurityId, pcbSecurityId, dwReserved);
+                hn2->Release();
+                return hr;
+            }
+            return E_NOTIMPL;
+        }
+    } http_tearoff_{ this };
+
+    struct AuthenticateTearOff final : IAuthenticate_um {
+        BindStatusCallbackHolder *p;
+        explicit AuthenticateTearOff(BindStatusCallbackHolder *h) : p(h) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p->AddRef(); }
+        ULONG WINAPI Release() override { return p->Release(); }
+        HRESULT WINAPI Authenticate(HWND *phwnd, WCHAR **pszUsername, WCHAR **pszPassword) override
+        {
+            IAuthenticate_um *au = nullptr;
+            if (SUCCEEDED(p->query_target(IID_IAuthenticate_um, IID_IAuthenticate_um, (void **)&au)) && au) {
+                HRESULT hr = au->Authenticate(phwnd, pszUsername, pszPassword);
+                au->Release();
+                return hr;
+            }
+            return E_FAIL_;
+        }
+    } auth_tearoff_{ this };
+
+    struct InternetBindInfoTearOff final : IInternetBindInfo_um {
+        BindStatusCallbackHolder *p;
+        explicit InternetBindInfoTearOff(BindStatusCallbackHolder *h) : p(h) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p->AddRef(); }
+        ULONG WINAPI Release() override { return p->Release(); }
+        HRESULT WINAPI GetBindInfo(DWORD *grfBINDF, BINDINFO_ *pbindinfo) override { return p->GetBindInfo(grfBINDF, pbindinfo); }
+        HRESULT WINAPI GetBindString(ULONG ulStringType, WCHAR **ppwzStr, ULONG cEl, ULONG *pcElFetched) override
+        {
+            IInternetBindInfo_um *bi = nullptr;
+            if (SUCCEEDED(p->query_target(IID_IInternetBindInfo_um, IID_IInternetBindInfo_um, (void **)&bi)) && bi) {
+                HRESULT hr = bi->GetBindString(ulStringType, ppwzStr, cEl, pcElFetched);
+                bi->Release();
+                return hr;
+            }
+            return E_NOINTERFACE;
+        }
+    } bindinfo_tearoff_{ this };
+
+public:
+    explicit BindStatusCallbackHolder(IBindStatusCallback_ *cb) : cb_(cb)
+    {
+        if (cb_) {
+            cb_->AddRef();
+            if (FAILED(cb_->QueryInterface(IID_IServiceProvider_um, (void **)&sp_)))
+                sp_ = nullptr;
+        }
+    }
+    ~BindStatusCallbackHolder()
+    {
+        if (sp_) sp_->Release();
+        if (cb_) cb_->Release();
+    }
+    IBindStatusCallback_ *callback() const { return cb_; }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_POINTER;
+        if (*piid == IID_IUnknown || *piid == IID_IBindStatusCallback_ ||
+            *piid == IID_IBindStatusCallbackEx_ || *piid == IID_IBindStatusCallbackHolder_) {
+            AddRef(); *out = static_cast<IBindStatusCallbackHolder_um *>(this); return S_OK;
+        }
+        if (*piid == IID_IServiceProvider_um) { AddRef(); *out = static_cast<IServiceProvider_um *>(&sp_tearoff_); return S_OK; }
+        if (*piid == IID_IHttpNegotiate_um || *piid == IID_IHttpNegotiate2_um) {
+            AddRef(); *out = static_cast<IHttpNegotiate2_um *>(&http_tearoff_); return S_OK;
+        }
+        if (*piid == IID_IAuthenticate_um) { AddRef(); *out = static_cast<IAuthenticate_um *>(&auth_tearoff_); return S_OK; }
+        if (*piid == IID_IInternetBindInfo_um) { AddRef(); *out = static_cast<IInternetBindInfo_um *>(&bindinfo_tearoff_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+
+    HRESULT WINAPI OnStartBinding(DWORD dwReserved, IBinding_ *pib) override { return cb_ ? cb_->OnStartBinding(dwReserved, pib) : S_OK; }
+    HRESULT WINAPI GetPriority(LONG *pnPriority) override { return cb_ ? cb_->GetPriority(pnPriority) : S_OK; }
+    HRESULT WINAPI OnLowResource(DWORD reserved) override { return cb_ ? cb_->OnLowResource(reserved) : S_OK; }
+    HRESULT WINAPI OnProgress(ULONG ulProgress, ULONG ulProgressMax, ULONG ulStatusCode, const WCHAR *szStatusText) override
+    {
+        return cb_ ? cb_->OnProgress(ulProgress, ulProgressMax, ulStatusCode, szStatusText) : S_OK;
+    }
+    HRESULT WINAPI OnStopBinding(HRESULT hresult, const WCHAR *szError) override { return cb_ ? cb_->OnStopBinding(hresult, szError) : S_OK; }
+    HRESULT WINAPI GetBindInfo(DWORD *grfBINDF, BINDINFO_ *pbindinfo) override
+    {
+        if (!cb_) return S_OK;
+        IBindStatusCallbackEx_ *ex = nullptr;
+        if (SUCCEEDED(cb_->QueryInterface(IID_IBindStatusCallbackEx_, (void **)&ex)) && ex) {
+            DWORD bindf2 = 0, res = 0;
+            HRESULT hr = ex->GetBindInfoEx(grfBINDF, pbindinfo, &bindf2, &res);
+            ex->Release();
+            return hr;
+        }
+        return cb_->GetBindInfo(grfBINDF, pbindinfo);
+    }
+    HRESULT WINAPI OnDataAvailable(DWORD grfBSCF, DWORD dwSize, FORMATETC_ *pformatetc, STGMEDIUM_ *pstgmed) override
+    {
+        return cb_ ? cb_->OnDataAvailable(grfBSCF, dwSize, pformatetc, pstgmed) : S_OK;
+    }
+    HRESULT WINAPI OnObjectAvailable(const GUID *riid, tt::IUnknown *punk) override
+    {
+        return cb_ ? cb_->OnObjectAvailable(riid, punk) : S_OK;
+    }
+    HRESULT WINAPI GetBindInfoEx(DWORD *grfBINDF, BINDINFO_ *pbindinfo, DWORD *grfBINDF2, DWORD *pdwReserved) override
+    {
+        if (!cb_) return S_OK;
+        IBindStatusCallbackEx_ *ex = nullptr;
+        if (SUCCEEDED(cb_->QueryInterface(IID_IBindStatusCallbackEx_, (void **)&ex)) && ex) {
+            HRESULT hr = ex->GetBindInfoEx(grfBINDF, pbindinfo, grfBINDF2, pdwReserved);
+            ex->Release();
+            return hr;
+        }
+        return cb_->GetBindInfo(grfBINDF, pbindinfo);
+    }
+};
+
+} /* namespace */
+
 static WINAPI HRESULT tt_RegisterBindStatusCallback(ttcom::IBindCtx *pBC, IBindStatusCallback_ *pBSCb,
                                                    IBindStatusCallback_ **ppBSCBPrev, DWORD dwReserved)
 {
@@ -4727,13 +4962,27 @@ static WINAPI HRESULT tt_RegisterBindStatusCallback(ttcom::IBindCtx *pBC, IBindS
     tt::IUnknown *prev = nullptr;
     IBindStatusCallback_ *prev_bsc = nullptr;
     if (SUCCEEDED(pBC->GetObjectParam((WCHAR *)key, &prev)) && prev) {
-        if (ppBSCBPrev) {
+        IBindStatusCallbackHolder_um *prev_holder = nullptr;
+        if (SUCCEEDED(prev->QueryInterface(IID_IBindStatusCallbackHolder_, (void **)&prev_holder)) && prev_holder) {
+            if (ppBSCBPrev) {
+                auto *h = static_cast<BindStatusCallbackHolder *>(prev_holder);
+                if (h->callback()) { h->callback()->AddRef(); prev_bsc = h->callback(); }
+            }
+            prev_holder->Release();
+        } else if (ppBSCBPrev) {
             if (FAILED(prev->QueryInterface(IID_IBindStatusCallback_, (void **)&prev_bsc)))
                 prev_bsc = nullptr;
         }
         prev->Release();
     }
-    HRESULT hr = pBC->RegisterObjectParam((WCHAR *)key, pBSCb);
+
+    auto *holder = new (std::nothrow) BindStatusCallbackHolder(pBSCb);
+    if (!holder) {
+        if (prev_bsc) prev_bsc->Release();
+        return E_OUTOFMEMORY_;
+    }
+    HRESULT hr = pBC->RegisterObjectParam((WCHAR *)key, static_cast<IBindStatusCallbackHolder_um *>(holder));
+    holder->Release();
     if (SUCCEEDED(hr)) {
         if (ppBSCBPrev) *ppBSCBPrev = prev_bsc;
     } else if (prev_bsc) {
@@ -4747,12 +4996,18 @@ static WINAPI HRESULT tt_RevokeBindStatusCallback(ttcom::IBindCtx *pBC, IBindSta
     if (!pBC || !pBSCb) return E_INVALIDARG_;
     char16_t key[] = u"_BSCB_Holder_";
     tt::IUnknown *cur = nullptr;
-    if (FAILED(pBC->GetObjectParam((WCHAR *)key, &cur)) || !cur) return E_FAIL_;
-    if (!com_same_object(cur, pBSCb)) {
-        cur->Release();
-        return E_FAIL_;
+    if (FAILED(pBC->GetObjectParam((WCHAR *)key, &cur)) || !cur) return S_OK;
+    bool match = false;
+    IBindStatusCallbackHolder_um *holder = nullptr;
+    if (SUCCEEDED(cur->QueryInterface(IID_IBindStatusCallbackHolder_, (void **)&holder)) && holder) {
+        auto *h = static_cast<BindStatusCallbackHolder *>(holder);
+        match = (h->callback() && com_same_object(h->callback(), pBSCb)) || com_same_object(cur, pBSCb);
+        holder->Release();
+    } else {
+        match = com_same_object(cur, pBSCb);
     }
     cur->Release();
+    if (!match) return E_FAIL_;
     return pBC->RevokeObjectParam((WCHAR *)key);
 }
 
@@ -4761,8 +5016,8 @@ static WINAPI HRESULT tt_CreateAsyncBindCtxEx(ttcom::IBindCtx *pbc, DWORD dwOpti
 {
     (void)dwOptions;
     if (!ppBC || !tt_mem_writable(ppBC, sizeof(ttcom::IBindCtx *))) return E_INVALIDARG_;
-    *ppBC = nullptr;
     if (reserved != 0) return E_INVALIDARG_;
+    *ppBC = nullptr;
 
     auto cbc = api<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>("ole32", "CreateBindCtx");
     if (!cbc) return E_FAIL_;
@@ -4770,9 +5025,9 @@ static WINAPI HRESULT tt_CreateAsyncBindCtxEx(ttcom::IBindCtx *pbc, DWORD dwOpti
     HRESULT hr = cbc(0, &bc);
     if (FAILED(hr) || !bc) return FAILED(hr) ? hr : E_OUTOFMEMORY_;
 
+    ttcom::BIND_OPTS3 opts = {};
+    opts.cbStruct = sizeof opts;
     if (pbc) {
-        ttcom::BIND_OPTS3 opts = {};
-        opts.cbStruct = sizeof opts;
         if (SUCCEEDED(pbc->GetBindOptions(&opts))) bc->SetBindOptions(&opts);
         ttcom::IEnumString *en = nullptr;
         if (SUCCEEDED(pbc->EnumObjectParam(&en)) && en) {
@@ -4789,6 +5044,10 @@ static WINAPI HRESULT tt_CreateAsyncBindCtxEx(ttcom::IBindCtx *pbc, DWORD dwOpti
             }
             en->Release();
         }
+    } else {
+        opts.grfFlags = 1;    /* BIND_MAYBOTHERUSER */
+        opts.grfMode  = 0x12; /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */
+        bc->SetBindOptions(&opts);
     }
 
     if (pBSCb) {
@@ -4807,8 +5066,7 @@ static WINAPI HRESULT tt_CreateAsyncBindCtx(DWORD reserved, IBindStatusCallback_
                                             ttcom::IBindCtx **ppBC)
 {
     if (!ppBC || !tt_mem_writable(ppBC, sizeof(ttcom::IBindCtx *))) return E_INVALIDARG_;
-    *ppBC = nullptr;
-    if (reserved != 0) return E_INVALIDARG_;
+    if (reserved != 0 || !pBSCb) return E_INVALIDARG_;
     return tt_CreateAsyncBindCtxEx(nullptr, 0, pBSCb, pEFetc, ppBC, 0);
 }
 
@@ -4950,7 +5208,7 @@ static WINAPI HRESULT tt_BindAsyncMoniker(ttcom::IMoniker *pmk, DWORD grfOpt, IB
     if (!pmk || !iidResult || !tt_mem_readable(iidResult, sizeof(GUID))) return E_INVALIDARG_;
 
     ttcom::IBindCtx *bc = nullptr;
-    HRESULT hr = tt_CreateAsyncBindCtx(0, pbsc, nullptr, &bc);
+    HRESULT hr = tt_CreateAsyncBindCtxEx(nullptr, 0, pbsc, nullptr, &bc, 0);
     if (FAILED(hr) || !bc) return FAILED(hr) ? hr : E_OUTOFMEMORY_;
     GUID iid;
     memcpy(&iid, iidResult, sizeof iid);
