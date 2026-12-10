@@ -32,6 +32,10 @@ struct gdi_obj {
     virtual ~gdi_obj() {}
 };
 
+static inline bool std_bgra_masks(const uint32_t m[4])
+{
+    return m[0] == 0x00FF0000u && m[1] == 0x0000FF00u && m[2] == 0x000000FFu && (!m[3] || m[3] == 0xFF000000u);
+}
 struct gdi_bitmap : gdi_obj {
     int w = 0, h = 0, bpp = 32;
     int stride = 0;            /* bytes per row, positive */
@@ -43,6 +47,8 @@ struct gdi_bitmap : gdi_obj {
     void *view = nullptr;   /* a DIB section in a file mapping: GDI's MapViewOfFile view (UnmapViewOfFile on delete) */
     uint32_t pal[256] = {}; int ncolors = 0;   /* 0x00RRGGBB, for bpp <= 8 */
     uint32_t masks[4] = {}; bool bitfields = false;
+    /* the pixels are what a gdi_view has (0xAARRGGBB); a 32 bpp bitmap with other masks is converted like the other depths */
+    bool argb() const { return bpp == 32 && (!bitfields || std_bgra_masks(masks)); }
     SIZE dim = {};             /* SetBitmapDimensionEx */
     struct gdi_dc *in_dc = nullptr;   /* a bitmap is selected into one memory DC at a time */
     bool window_surface = false;

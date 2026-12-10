@@ -339,10 +339,6 @@ gdi_bitmap *tt_gdi::new_bitmap(int w, int h, int bpp)
     return b;
 }
 static bool row_bits(int bpp) { return bpp == 1 || bpp == 4 || bpp == 8 || bpp == 16 || bpp == 24 || bpp == 32; }
-static inline bool std_bgra_masks(const uint32_t m[4])
-{
-    return m[0] == 0x00FF0000u && m[1] == 0x0000FF00u && m[2] == 0x000000FFu && (!m[3] || m[3] == 0xFF000000u);
-}
 static inline bool std_16_masks(const uint32_t m[4], bool *r565)
 {
     if (m[3]) return false;

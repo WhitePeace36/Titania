@@ -565,7 +565,7 @@ bool gdi_begin(gdi_dc *dc, gdi_view *v, const RECT *need, bool overwrite)
     if (!dc || dc->kind == 3 || dc->kind == 4) return false;
     gdi_bitmap *b = dc->surface;
     if (!b || !b->top || b->w <= 0 || b->h <= 0) return false;
-    if (b->bpp == 32) { v->px = (uint32_t *)b->top; v->pitch = b->pitch / 4; v->w = b->w; v->h = b->h; return true; }
+    if (b->argb()) { v->px = (uint32_t *)b->top; v->pitch = b->pitch / 4; v->w = b->w; v->h = b->h; return true; }
     /* a monochrome bitmap too big for a 32 bpp copy draws nothing (it aborted the process) */
     if (!shadow.reserve((unsigned long long)b->w * b->h)) return false;
     RECT r = { 0, 0, b->w, b->h };
@@ -581,13 +581,13 @@ void gdi_end(gdi_dc *dc, const RECT *changed)
 {
     gdi_bitmap *b = dc->surface;
     RECT r = changed ? *changed : RECT{ 0, 0, b->w, b->h };
-    if (b->bpp != 32) {   /* only what gdi_begin converted goes back */
+    if (!b->argb()) {   /* only what gdi_begin converted goes back */
         r.left = std::max(r.left, shadow_valid.left); r.top = std::max(r.top, shadow_valid.top);
         r.right = std::min(r.right, shadow_valid.right); r.bottom = std::min(r.bottom, shadow_valid.bottom);
     }
     r.left = std::max<LONG>(r.left, 0); r.top = std::max<LONG>(r.top, 0); r.right = std::min<LONG>(r.right, b->w); r.bottom = std::min<LONG>(r.bottom, b->h);
     if (r.left >= r.right || r.top >= r.bottom) return;
-    if (b->bpp != 32 && shadow.n >= (unsigned long long)b->w * b->h)
+    if (!b->argb() && shadow.n >= (unsigned long long)b->w * b->h)
         bitmap_from32(b, r.left, r.top, r.right - r.left, r.bottom - r.top, shadow.px + (size_t)r.top * b->w + r.left, b->w);
     gdi_touched(dc, &r);
 }

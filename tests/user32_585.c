@@ -375,6 +375,26 @@ static void test_fonts(void)
     DeleteDC(dc);
 }
 
+/* GDI drew 0xAARRGGBB pixels into, and read them from, every 32 bpp bitmap whatever its masks */
+static void test_dib_masks(void)
+{
+    struct { BITMAPINFOHEADER h; DWORD masks[3]; } bi = { { sizeof bi.h, 4, -4, 1, 32, BI_BITFIELDS }, { 0xFF, 0xFF00, 0xFF0000 } };
+    DWORD *px = NULL, *std = NULL;
+    HDC dc = CreateCompatibleDC(NULL), dc2 = CreateCompatibleDC(NULL);
+    HBITMAP bgr = CreateDIBSection(dc, (BITMAPINFO *)&bi, DIB_RGB_COLORS, (void **)&px, NULL, 0);
+    bi.h.biCompression = BI_RGB;
+    HBITMAP rgb = CreateDIBSection(dc, (BITMAPINFO *)&bi, DIB_RGB_COLORS, (void **)&std, NULL, 0);
+    CHECK(bgr && rgb && SelectObject(dc, bgr) && SelectObject(dc2, rgb));
+    CHECK(SetPixel(dc, 0, 0, RGB(0x12, 0x34, 0x56)) == RGB(0x12, 0x34, 0x56) && GetPixel(dc, 0, 0) == RGB(0x12, 0x34, 0x56));
+    CHECK((px[0] & 0xFFFFFF) == 0x563412);
+    CHECK(BitBlt(dc2, 1, 0, 1, 1, dc, 0, 0, SRCCOPY) && (std[1] & 0xFFFFFF) == 0x123456);
+    CHECK(BitBlt(dc, 2, 2, 1, 1, dc2, 1, 0, SRCCOPY) && (px[10] & 0xFFFFFF) == 0x563412);
+    CHECK(StretchBlt(dc2, 0, 2, 2, 2, dc, 0, 0, 1, 1, SRCCOPY) && (std[13] & 0xFFFFFF) == 0x123456);
+    RECT r = { 3, 3, 4, 4 };
+    HBRUSH red = CreateSolidBrush(RGB(0xFF, 0, 0));
+    CHECK(FillRect(dc, &r, red) && (px[15] & 0xFFFFFF) == 0x0000FF);
+    DeleteObject(red); DeleteDC(dc); DeleteDC(dc2); DeleteObject(bgr); DeleteObject(rgb);
+}
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -386,6 +406,7 @@ int main(void)
     test_atoms();
     test_menus();
     test_fonts();
+    test_dib_masks();
     test_faults();
     printf(fails ? "USER32_585: %d failures\n" : "USER32_585 OK\n", fails);
     return fails != 0;

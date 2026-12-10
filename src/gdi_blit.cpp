@@ -216,7 +216,7 @@ static bool fetch_filtered(const src_info &s, double sx, double sy, double sw, d
             double u0 = sx + (ax0 + x) * kx, u1 = sx + (ax0 + x + ww) * kx;
             int c0 = (int)std::max(0.0, std::min((double)b->w - 1, floor(u0) - 1)), c1 = (int)std::max((double)c0 + 1, std::min((double)b->w, ceil(u1) + 1));
             const uint32_t *bits; long stride;
-            if (b->bpp == 32 && b->pitch > 0) { bits = (const uint32_t *)(b->top + (long)r0 * b->pitch) + c0; stride = b->pitch; }
+            if (b->argb() && b->pitch > 0) { bits = (const uint32_t *)(b->top + (long)r0 * b->pitch) + c0; stride = b->pitch; }
             else { part.resize((size_t)(c1 - c0) * (r1 - r0)); bitmap_to32(b, c0, r0, c1 - c0, r1 - r0, part.data(), c1 - c0); bits = part.data(); stride = (long)(c1 - c0) * 4; }
             pixman_image_t *src = pixman_image_create_bits(PIXMAN_x8r8g8b8, c1 - c0, r1 - r0, (uint32_t *)bits, (int)stride);
             pixman_image_t *dst = pixman_image_create_bits(PIXMAN_x8r8g8b8, ww, hh, out.data() + (size_t)y * aw + x, aw * 4);
@@ -341,7 +341,7 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
             if (c < 0 || c >= src->b->w) c = -1; else { gx0 = std::min(gx0, c); gx1 = std::max(gx1, c); }
             cols[k] = c;
         }
-        if (gx1 >= gx0 && src->b->bpp != 32) srow.resize((size_t)(gx1 - gx0 + 1));
+        if (gx1 >= gx0 && !src->b->argb()) srow.resize((size_t)(gx1 - gx0 + 1));
     }
     int last_sy = INT_MIN; const uint32_t *srcrow = nullptr;
     if (src && !direct && !gather) {
@@ -353,7 +353,7 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
         sax0 = rx0; say0 = ry0; saw = rx1 - rx0;
     }
     bool convert = src && (src->mono_ddb || src->to_mono);
-    bool raw32 = direct && src->b->bpp == 32 && !convert;
+    bool raw32 = direct && src->b->argb() && !convert;
     if (blit_row.size() < (size_t)(area.right - area.left)) blit_row.resize((size_t)(area.right - area.left));
     for (int i = 0; i < n; i++) {
         int x0 = std::max<int>(area.left, bx[i].x1), y0 = std::max<int>(area.top, bx[i].y1), x1 = std::min<int>(area.right, bx[i].x2), y1 = std::min<int>(area.bottom, bx[i].y2);
@@ -377,7 +377,7 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
                 else {
                     if (sy2 != last_sy) {
                         last_sy = sy2;
-                        if (src->b->bpp == 32) srcrow = (const uint32_t *)(src->b->top + (long)sy2 * src->b->pitch) + gx0;
+                        if (src->b->argb()) srcrow = (const uint32_t *)(src->b->top + (long)sy2 * src->b->pitch) + gx0;
                         else { bitmap_to32(src->b, gx0, sy2, gx1 - gx0 + 1, 1, srow.data(), 0); srcrow = srow.data(); }
                     }
                     const int *cc = cols.data() + (x0 - area.left);

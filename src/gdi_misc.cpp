@@ -129,7 +129,7 @@ static WINAPI COLORREF tt_SetPixel(HDC h, int x, int y, COLORREF c)
     if (!in) return 0xFFFFFFFF;
     gdi_end(dc, &ch);
     /* the colour the pixel got: the nearest one the bitmap can hold */
-    if (dc->surface->bpp == 32) return gdi_colorref(p.color);
+    if (dc->surface->argb()) return gdi_colorref(p.color);
     uint32_t got; bitmap_to32(dc->surface, px, py, 1, 1, &got, 1);
     return gdi_colorref(got);
 }
