@@ -416,6 +416,7 @@ $(BUILD)/tests/shellns_590.exe: TEST_LIBS += -lshell32 -lole32 -lshlwapi -luuid 
 $(BUILD)/tests/p3_shell32_444.exe: TEST_LIBS += -lshell32 -lole32 -lshlwapi -luuid -lcomctl32
 $(BUILD)/tests/p3_sec_442.exe: TEST_LIBS += -lcrypt32 -ladvapi32
 $(BUILD)/tests/p3_ui_print_449.exe: TEST_LIBS += -lwinspool -lcomdlg32 -lole32
+$(BUILD)/tests/shell_ui_611.exe: TEST_LIBS += -lcomdlg32
 # native ddraw.dlls wrapping the builtin (tests/ddraw.c "wrap"): ddwrap/ with d7vk's version resource gets the
 # Direct3D shells, ddwrap_other/ (another wrapper) does not
 $(BUILD)/tests/ddraw.exe: $(BUILD)/tests/ddwrap/ddraw.dll $(BUILD)/tests/ddwrap_other/ddraw.dll
