@@ -4505,30 +4505,55 @@ static void test_secur32_lsa_sspi(void)
 
             /* Marshal -> Unmarshal round-trip */
             ULONG mlen = 0; char *mbytes = NULL;
-            CHECK(pMarshal(id, &mlen, &mbytes) == 0 && mlen >= 48 && mbytes != NULL);
+            CHECK(pMarshal(id, &mlen, &mbytes) == 0 && mlen >= 44 && mbytes != NULL);
             void *id2 = NULL;
             CHECK(pUnmarshal(mlen, mbytes, &id2) == 0 && id2 != NULL);
             u = d = p = NULL;
             CHECK(pEncId(id2, &u, &d, &p) == 0 && !wcscmp(u, L"alice") && !wcscmp(d, L"CORP") && !wcscmp(p, L"S3cr3t!"));
             pLocalFr((void *)u); pLocalFr((void *)d); pLocalFr((void *)p);
 
-            /* Unmarshal rejects truncated / corrupted / odd-Unicode-length buffers (M3) */
+            /* Unmarshal rejects truncated / corrupted EX1 & odd-Unicode-length EX2 buffers (M3 / rev-605 H3) */
             void *badId = (void *)(ULONG_PTR)1;
             CHECK(pUnmarshal(16, mbytes, &badId) != 0 && badId == NULL);
+            {
+                struct {
+                    ULONG Version; ULONG Length;
+                    ULONG UserOffset; ULONG UserLength;
+                    ULONG DomainOffset; ULONG DomainLength;
+                    ULONG PasswordOffset; ULONG PasswordLength;
+                    ULONG Flags;
+                    ULONG PackageListOffset; ULONG PackageListLength;
+                } ex1hdr;
+                memcpy(&ex1hdr, mbytes, sizeof ex1hdr);
+                ULONG origUOff = ex1hdr.UserOffset;
+                ex1hdr.UserOffset = mlen + 16; /* out-of-bounds offset in marshaled EX1 */
+                memcpy(mbytes, &ex1hdr, sizeof ex1hdr);
+                badId = (void *)(ULONG_PTR)1;
+                CHECK(pUnmarshal(mlen, mbytes, &badId) == (LONG)0x80090301 || pUnmarshal(mlen, mbytes, &badId) == (LONG)0x8009035D);
+                CHECK(badId == NULL);
+                ex1hdr.UserOffset = origUOff;
+                memcpy(mbytes, &ex1hdr, sizeof ex1hdr);
+            }
             {
                 struct {
                     ULONG Version; USHORT cbHeaderLength; ULONG cbStructureLength;
                     ULONG UserOffset; USHORT UserLength; ULONG DomainOffset; USHORT DomainLength;
                     ULONG PackedOffset; USHORT PackedLength; ULONG Flags; ULONG PkgOffset; USHORT PkgLength;
                 } ex2hdr;
-                memcpy(&ex2hdr, mbytes, sizeof ex2hdr);
-                USHORT origULen = ex2hdr.UserLength;
-                ex2hdr.UserLength = (USHORT)(origULen - 1); /* odd byte length in Unicode EX2 */
-                memcpy(mbytes, &ex2hdr, sizeof ex2hdr);
-                CHECK(pUnmarshal(mlen, mbytes, &badId) == (LONG)0x80090301 || pUnmarshal(mlen, mbytes, &badId) == (LONG)0x8009035D);
+                BYTE ex2buf[80];
+                memset(ex2buf, 0, sizeof ex2buf);
+                memset(&ex2hdr, 0, sizeof ex2hdr);
+                ex2hdr.Version = 0x201;
+                ex2hdr.cbHeaderLength = sizeof ex2hdr;
+                ex2hdr.cbStructureLength = sizeof ex2hdr + 10;
+                ex2hdr.UserOffset = sizeof ex2hdr;
+                ex2hdr.UserLength = 9; /* odd byte length in Unicode EX2 */
+                ex2hdr.Flags = 2; /* SEC_WINNT_AUTH_IDENTITY_UNICODE */
+                memcpy(ex2buf, &ex2hdr, sizeof ex2hdr);
+                badId = (void *)(ULONG_PTR)1;
+                CHECK(pUnmarshal(sizeof ex2buf, (char *)ex2buf, &badId) == (LONG)0x80090301 ||
+                      pUnmarshal(sizeof ex2buf, (char *)ex2buf, &badId) == (LONG)0x8009035D);
                 CHECK(badId == NULL);
-                ex2hdr.UserLength = origULen;
-                memcpy(mbytes, &ex2hdr, sizeof ex2hdr);
             }
             mbytes[0] ^= 0xFF; /* corrupt Version */
             CHECK(pUnmarshal(mlen, mbytes, &badId) != 0 && badId == NULL);

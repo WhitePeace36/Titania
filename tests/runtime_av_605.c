@@ -118,6 +118,33 @@ static void test_crypt32_encode(void)
     ok = CryptEncodeObjectEx(X509_ASN_ENCODING, X509_ALTERNATE_NAME, &ani, CRYPT_ENCODE_ALLOC_FLAG, NULL, &buf, &sz);
     CHECK(!ok && GetLastError() == (DWORD)STATUS_ACCESS_VIOLATION,
           "X509_ALTERNATE_NAME NULL rgAltEntry: ok=%d err=%#lx", ok, (unsigned long)GetLastError());
+
+    /* M2: CERT_INFO with SerialNumber = {4, NULL} -> STATUS_ACCESS_VIOLATION */
+    CERT_INFO ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.SerialNumber.cbData = 4;
+    ci.SerialNumber.pbData = NULL;
+    SetLastError(0);
+    ok = CryptEncodeObjectEx(X509_ASN_ENCODING, X509_CERT_TO_BE_SIGNED, &ci, CRYPT_ENCODE_ALLOC_FLAG, NULL, &buf, &sz);
+    CHECK(!ok && GetLastError() == (DWORD)STATUS_ACCESS_VIOLATION,
+          "X509_CERT_TO_BE_SIGNED NULL SerialNumber: ok=%d err=%#lx", ok, (unsigned long)GetLastError());
+
+    /* M2: X509_ECC_SIGNATURE with r = {4, NULL} -> STATUS_ACCESS_VIOLATION */
+    struct { CRYPT_UINT_BLOB r; CRYPT_UINT_BLOB s; } ecc;
+    memset(&ecc, 0, sizeof(ecc));
+    ecc.r.cbData = 4;
+    SetLastError(0);
+    ok = CryptEncodeObjectEx(X509_ASN_ENCODING, (LPCSTR)(uintptr_t)47 /* X509_ECC_SIGNATURE */, &ecc, CRYPT_ENCODE_ALLOC_FLAG, NULL, &buf, &sz);
+    CHECK(!ok && GetLastError() == (DWORD)STATUS_ACCESS_VIOLATION,
+          "X509_ECC_SIGNATURE NULL r: ok=%d err=%#lx", ok, (unsigned long)GetLastError());
+
+    /* M2: CryptDecodeObjectEx non-ALLOC with unwritable output buffer -> STATUS_ACCESS_VIOLATION */
+    static const BYTE derInt[] = { 0x02, 0x01, 0x05 };
+    sz = 64;
+    SetLastError(0);
+    ok = CryptDecodeObjectEx(X509_ASN_ENCODING, X509_INTEGER, derInt, sizeof(derInt), 0, NULL, (void *)(uintptr_t)0xdeadbeef, &sz);
+    CHECK(!ok && GetLastError() == (DWORD)STATUS_ACCESS_VIOLATION,
+          "CryptDecodeObjectEx bad out: ok=%d err=%#lx", ok, (unsigned long)GetLastError());
 }
 
 /* ---- 3. crypt32:cert ---- */
@@ -151,6 +178,14 @@ static void test_crypt32_cert(void)
     SetLastError(0);
     ok = CryptHashToBeSigned(0, X509_ASN_ENCODING, NULL, 0, NULL, &sz);
     CHECK(!ok && GetLastError() == (DWORD)CRYPT_E_ASN1_EOD, "CryptHashToBeSigned empty err=%#lx", (unsigned long)GetLastError());
+    /* M2: unreadable d pointer -> STATUS_ACCESS_VIOLATION */
+    SetLastError(0);
+    ok = CryptHashToBeSigned(0, X509_ASN_ENCODING, (const BYTE *)(uintptr_t)0xdeadbeef, 16, NULL, &sz);
+    CHECK(!ok && GetLastError() == (DWORD)STATUS_ACCESS_VIOLATION, "CryptHashToBeSigned bad d err=%#lx", (unsigned long)GetLastError());
+    /* M2: unwritable len pointer -> STATUS_ACCESS_VIOLATION */
+    SetLastError(0);
+    ok = CryptHashToBeSigned(0, X509_ASN_ENCODING, md5SignedEmptyCert, sizeof(md5SignedEmptyCert), NULL, (DWORD *)(uintptr_t)0xdeadbeef);
+    CHECK(!ok && GetLastError() == (DWORD)STATUS_ACCESS_VIOLATION, "CryptHashToBeSigned bad len err=%#lx", (unsigned long)GetLastError());
 
     /* CryptHashPublicKeyInfo defaults to MD5 (16 bytes) and allows NULL Algorithm.pszObjId */
     CERT_PUBLIC_KEY_INFO spki;
@@ -191,16 +226,27 @@ static void test_secur32_marshal(void)
     CHECK(hsec != NULL, "LoadLibrary secur32");
     if (!hsec) return;
     typedef LONG (WINAPI *enc_fn)(const WCHAR *, const WCHAR *, const WCHAR *, void **);
+    typedef LONG (WINAPI *enc2s_fn)(void *, const WCHAR **, const WCHAR **, const WCHAR **);
     typedef LONG (WINAPI *mar_fn)(void *, ULONG *, char **);
     typedef LONG (WINAPI *unm_fn)(ULONG, char *, void **);
     typedef void (WINAPI *free_fn)(void *);
+    typedef BOOLEAN (WINAPI *isenc_fn)(void *);
+    typedef LONG (WINAPI *crypt_fn)(ULONG, void *);
+    typedef LONG (WINAPI *copy_fn)(void *, void **);
+    typedef LONG (WINAPI *cmp_fn)(void *, void *, BOOLEAN *, BOOLEAN *);
     enc_fn pEnc = (enc_fn)(void *)GetProcAddress(hsec, "SspiEncodeStringsAsAuthIdentity");
+    enc2s_fn pEnc2S = (enc2s_fn)(void *)GetProcAddress(hsec, "SspiEncodeAuthIdentityAsStrings");
     mar_fn pMar = (mar_fn)(void *)GetProcAddress(hsec, "SspiMarshalAuthIdentity");
     unm_fn pUnm = (unm_fn)(void *)GetProcAddress(hsec, "SspiUnmarshalAuthIdentity");
     free_fn pFree = (free_fn)(void *)GetProcAddress(hsec, "SspiFreeAuthIdentity");
     free_fn pLFree = (free_fn)(void *)GetProcAddress(hsec, "SspiLocalFree");
-    CHECK(pEnc && pMar && pUnm && pFree && pLFree, "secur32 exports missing");
-    if (!pEnc || !pMar || !pUnm || !pFree || !pLFree) return;
+    isenc_fn pIsEnc = (isenc_fn)(void *)GetProcAddress(hsec, "SspiIsAuthIdentityEncrypted");
+    crypt_fn pEncryptEx = (crypt_fn)(void *)GetProcAddress(hsec, "SspiEncryptAuthIdentityEx");
+    crypt_fn pDecryptEx = (crypt_fn)(void *)GetProcAddress(hsec, "SspiDecryptAuthIdentityEx");
+    copy_fn pCopy = (copy_fn)(void *)GetProcAddress(hsec, "SspiCopyAuthIdentity");
+    cmp_fn pCmp = (cmp_fn)(void *)GetProcAddress(hsec, "SspiCompareAuthIdentities");
+    CHECK(pEnc && pEnc2S && pMar && pUnm && pFree && pLFree, "secur32 exports missing");
+    if (!pEnc || !pEnc2S || !pMar || !pUnm || !pFree || !pLFree) return;
 
     void *opaque = (void *)(uintptr_t)0xdeadbeef;
     LONG st = pEnc(NULL, NULL, NULL, &opaque);
@@ -237,11 +283,51 @@ static void test_secur32_marshal(void)
                       memcmp(ex->User, L"user", 8) == 0, "unmarshaled User mismatch");
                 CHECK(ex->DomainLength == 6 && memcmp(ex->Domain, L"domain", 12) == 0, "unmarshaled Domain mismatch");
                 CHECK(ex->PasswordLength == 8 && memcmp(ex->Password, L"password", 16) == 0, "unmarshaled Password mismatch");
+
+                /* H3: EX1 encrypt / is-encrypted / copy / compare / decrypt */
+                if (pIsEnc && pEncryptEx && pDecryptEx && pCopy && pCmp) {
+                    void *plain_copy = NULL, *enc_copy = NULL;
+                    CHECK(pCopy(opaque, &plain_copy) == 0 && plain_copy != NULL, "SspiCopyAuthIdentity EX1");
+                    CHECK(!pIsEnc(opaque), "EX1 initially unencrypted");
+                    CHECK(pEncryptEx(1, opaque) == 0 && pIsEnc(opaque), "SspiEncryptAuthIdentityEx EX1");
+                    CHECK(pCopy(opaque, &enc_copy) == 0 && enc_copy && pIsEnc(enc_copy), "SspiCopyAuthIdentity encrypted EX1");
+                    BOOLEAN su = FALSE, si = FALSE;
+                    CHECK(pCmp(opaque, plain_copy, &su, &si) == 0 && su && si, "SspiCompareAuthIdentities encrypted EX1 vs plain");
+                    CHECK(pDecryptEx(1, opaque) == 0 && !pIsEnc(opaque), "SspiDecryptAuthIdentityEx EX1");
+                    pFree(enc_copy);
+                    pFree(plain_copy);
+                }
                 pFree(opaque);
             }
         } else {
             pFree(opaque);
         }
+    }
+
+    /* L1: Empty non-NULL string L"" round-trips through Marshal/Unmarshal without degrading to NULL */
+    opaque = NULL;
+    st = pEnc(L"", L"dom", NULL, &opaque);
+    CHECK(st == 0 && opaque != NULL, "SspiEncodeStringsAsAuthIdentity empty user");
+    if (st == 0 && opaque) {
+        ULONG mlen = 0; char *mbytes = NULL;
+        st = pMar(opaque, &mlen, &mbytes);
+        CHECK(st == 0 && mbytes != NULL, "Marshal empty user");
+        if (st == 0 && mbytes) {
+            void *id2 = NULL;
+            st = pUnm(mlen, mbytes, &id2);
+            pLFree(mbytes);
+            CHECK(st == 0 && id2 != NULL, "Unmarshal empty user");
+            if (st == 0 && id2) {
+                const WCHAR *u = NULL, *d = NULL, *p = NULL;
+                CHECK(pEnc2S(id2, &u, &d, &p) == 0 && u != NULL && u[0] == 0 && d != NULL && wcscmp(d, L"dom") == 0 && p == NULL,
+                      "Empty non-NULL string degraded after Marshal/Unmarshal: u=%p d=%p p=%p", (void *)u, (void *)d, (void *)p);
+                if (u) pLFree((void *)u);
+                if (d) pLFree((void *)d);
+                if (p) pLFree((void *)p);
+                pFree(id2);
+            }
+        }
+        pFree(opaque);
     }
 }
 
@@ -309,6 +395,46 @@ static void test_wininet_per_conn(void)
     CHECK(InternetQueryOptionA(ses, INTERNET_OPTION_PER_CONNECTION_OPTION, &list, &sz), "Query cleared proxy");
     CHECK(opts[0].Value.pszValue == NULL, "Cleared proxy not NULL: %p", opts[0].Value.pszValue);
 
+    /* M1: SetOption with invalid pszValue or invalid option[1] fails atomically without AV or mutating option[0] */
+    list.dwOptionCount = 2;
+    opts[0].dwOption = INTERNET_PER_CONN_FLAGS;
+    opts[0].Value.dwValue = PROXY_TYPE_DIRECT;
+    opts[1].dwOption = INTERNET_PER_CONN_PROXY_SERVER;
+    opts[1].Value.pszValue = (char *)"keep.example:80";
+    CHECK(InternetSetOptionA(ses, INTERNET_OPTION_PER_CONNECTION_OPTION, &list, sz), "Set baseline");
+
+    opts[0].dwOption = INTERNET_PER_CONN_FLAGS;
+    opts[0].Value.dwValue = PROXY_TYPE_PROXY;
+    opts[1].dwOption = INTERNET_PER_CONN_PROXY_SERVER;
+    opts[1].Value.pszValue = (char *)(uintptr_t)0xdeadbeef;
+    SetLastError(0);
+    CHECK(!InternetSetOptionA(ses, INTERNET_OPTION_PER_CONNECTION_OPTION, &list, sz) &&
+          GetLastError() == ERROR_INVALID_PARAMETER && list.dwOptionError == 1,
+          "SetOption bad pszValue: err=%lu optErr=%lu", (unsigned long)GetLastError(), (unsigned long)list.dwOptionError);
+
+    opts[1].dwOption = 9999;
+    SetLastError(0);
+    CHECK(!InternetSetOptionA(ses, INTERNET_OPTION_PER_CONNECTION_OPTION, &list, sz) &&
+          GetLastError() == ERROR_INVALID_PARAMETER && list.dwOptionError == 1,
+          "SetOption invalid opt[1]: err=%lu optErr=%lu", (unsigned long)GetLastError(), (unsigned long)list.dwOptionError);
+
+    /* Verify flags remained PROXY_TYPE_DIRECT (atomic rollback) and QueryOption invalid opt[1] does not leak opt[0] */
+    opts[0].dwOption = INTERNET_PER_CONN_PROXY_SERVER;
+    opts[0].Value.pszValue = (char *)(uintptr_t)0x12345678;
+    opts[1].dwOption = 9999;
+    SetLastError(0);
+    CHECK(!InternetQueryOptionA(ses, INTERNET_OPTION_PER_CONNECTION_OPTION, &list, &sz) &&
+          GetLastError() == ERROR_INVALID_PARAMETER && list.dwOptionError == 1 &&
+          opts[0].Value.pszValue == (char *)(uintptr_t)0x12345678,
+          "QueryOption invalid opt[1] should not allocate opt[0]");
+
+    list.dwOptionCount = 1;
+    opts[0].dwOption = INTERNET_PER_CONN_FLAGS;
+    opts[0].Value.dwValue = 0;
+    CHECK(InternetQueryOptionA(ses, INTERNET_OPTION_PER_CONNECTION_OPTION, &list, &sz) &&
+          opts[0].Value.dwValue == PROXY_TYPE_DIRECT,
+          "SetOption was not atomic: flags=%lu", (unsigned long)opts[0].Value.dwValue);
+
     InternetCloseHandle(ses);
 }
 
@@ -340,6 +466,23 @@ static void test_urlmon_bindinfo(void)
     src.pUnk = (IUnknown *)(uintptr_t)0xdeadbeef;
     HRESULT hr = pCopy(&src, &dst);
     CHECK(FAILED(hr), "CopyBindInfo bogus pUnk should fail, got %#lx", (unsigned long)hr);
+
+    /* M5: pUnk pointing to readable object with NULL vtable slots must not jump to RIP=0 */
+    void *zero_vt[3] = { NULL, NULL, NULL };
+    void *fake_obj = (void *)zero_vt;
+    memset(&bi, 0, sizeof(bi));
+    bi.cbSize = sizeof(bi);
+    bi.pUnk = (IUnknown *)&fake_obj;
+    pRel(&bi);
+    CHECK(bi.pUnk == NULL && bi.cbSize == sizeof(bi), "ReleaseBindInfo zero vtable");
+
+    memset(&src, 0, sizeof(src));
+    memset(&dst, 0, sizeof(dst));
+    src.cbSize = sizeof(src);
+    dst.cbSize = sizeof(dst);
+    src.pUnk = (IUnknown *)&fake_obj;
+    hr = pCopy(&src, &dst);
+    CHECK(FAILED(hr), "CopyBindInfo zero vtable should fail, got %#lx", (unsigned long)hr);
 }
 
 /* ---- 8 & 9. webservices:writer & proxy ---- */
@@ -398,6 +541,20 @@ static void test_webservices_writer(void)
     hr = pWType(w, 2, 19, NULL, 2, &wsz, sizeof(wsz), NULL);
     CHECK(hr == S_OK, "WsWriteType WSZ required ptr valid got %#lx", (unsigned long)hr);
     pEnd(w, NULL);
+
+    /* L2: WS_XML_BUFFER_TYPE (21) & WS_XML_QNAME_TYPE (20) with WS_WRITE_NILLABLE_VALUE (3) and nil values */
+    CHECK(pStart(w, NULL, &loc, &ns, NULL) == S_OK, "WsWriteStartElement nil buf");
+    void *null_buf = NULL;
+    hr = pWType(w, 2, 21, NULL, 3, &null_buf, sizeof(null_buf), NULL);
+    CHECK(hr == S_OK, "WsWriteType WS_XML_BUFFER_TYPE nillable NULL got %#lx", (unsigned long)hr);
+    pEnd(w, NULL);
+
+    CHECK(pStart(w, NULL, &loc, &ns, NULL) == S_OK, "WsWriteStartElement nil qname");
+    struct { MY_WS_XML_STRING localName; MY_WS_XML_STRING ns; } nil_qn;
+    memset(&nil_qn, 0, sizeof(nil_qn));
+    hr = pWType(w, 2, 20, NULL, 3, &nil_qn, sizeof(nil_qn), NULL);
+    CHECK(hr == S_OK, "WsWriteType WS_XML_QNAME_TYPE nillable empty got %#lx", (unsigned long)hr);
+    pEnd(w, NULL);
     pFree(w);
 }
 
@@ -438,6 +595,32 @@ static void test_version_info(void)
     SetLastError(0);
     ok = VerQueryValueA(NULL, "\\", (LPVOID *)&p, &len);
     CHECK(!ok && GetLastError() == ERROR_INVALID_PARAMETER, "VerQueryValueA NULL block");
+
+    /* M3: Read-only FE2X buffer must fall back to TLS ring buffer instead of faulting */
+    BYTE *ro = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (ro) {
+        size_t base = (pos + 3u) & ~3u;
+        memcpy(ro, blk, pos);
+        memcpy(ro + base, "FE2X", 4);
+        DWORD cap = 256;
+        memcpy(ro + base + 4, &cap, 4);
+        DWORD oldp = 0;
+        VirtualProtect(ro, 4096, PAGE_READONLY, &oldp);
+        VirtualProtect(ro + 4096, 4096, PAGE_NOACCESS, &oldp);
+        p = NULL; len = 0;
+        ok = VerQueryValueA(ro, "WineTest\\Text", (LPVOID *)&p, &len);
+        CHECK(ok && p != NULL && strcmp(p, "B-)") == 0, "VerQueryValueA read-only FE2X: ok=%d", ok);
+
+        /* M3: Forged wLength=0xFFFF crossing into PAGE_NOACCESS must return FALSE without AV */
+        VirtualProtect(ro, 4096, PAGE_READWRITE, &oldp);
+        BYTE *edge = ro + 4096 - 16;
+        memset(edge, 0, 16);
+        *(WORD *)edge = 0xFFFF;
+        p = (char *)(uintptr_t)0xdeadbeef; len = 99;
+        ok = VerQueryValueA(edge, "WineTest\\Text", (LPVOID *)&p, &len);
+        CHECK(!ok && p == NULL && len == 0, "VerQueryValueA forged wLength across page: ok=%d", ok);
+        VirtualFree(ro, 0, MEM_RELEASE);
+    }
 }
 
 /* ---- 11. shcore:shcore ---- */
@@ -529,6 +712,7 @@ static void test_propsys_guid(void)
 /* ---- 13. kernel32:fiber ---- */
 static void *g_main_fiber = NULL;
 static void *g_worker_fiber = NULL;
+static void *g_exit_fiber = NULL;
 static volatile int g_resumed_after_exit = 0;
 
 static void WINAPI fiber_exit_thread_proc(void *arg)
@@ -542,12 +726,57 @@ static DWORD WINAPI fiber_early_exit_worker(void *arg)
 {
     (void)arg;
     g_worker_fiber = ConvertThreadToFiber(NULL);
-    void *ef = CreateFiber(0, fiber_exit_thread_proc, NULL);
-    SwitchToFiber(ef);
-    /* Resumed on main thread AFTER our creator thread already exited! */
+    g_exit_fiber = CreateFiber(0, fiber_exit_thread_proc, NULL);
+    SwitchToFiber(g_exit_fiber);
+    /* Resumed on another thread AFTER our creator thread already exited! */
     g_resumed_after_exit = 1;
     SwitchToFiber(g_main_fiber);
     return 0;
+}
+
+static void *g_borrow_fiber = NULL;
+static void *g_borrow_exit_fiber = NULL;
+static void *g_borrow_adopter_fiber = NULL;
+static volatile int g_borrowed_ok = 0;
+
+static DWORD WINAPI fiber_borrow_creator(void *arg)
+{
+    (void)arg;
+    g_borrow_fiber = ConvertThreadToFiber(NULL);
+    g_borrow_exit_fiber = CreateFiber(0, fiber_exit_thread_proc, NULL);
+    SwitchToFiber(g_borrow_exit_fiber);
+    /* Resumed by adopter thread T2, which then calls ConvertFiberToThread() while on our stack S1! */
+    CHECK(ConvertFiberToThread(), "ConvertFiberToThread on borrowed S1");
+    g_borrowed_ok = 1;
+    /* Do stack work on S1 after ConvertFiberToThread to prove S1 is not unmapped out from under T2 */
+    volatile char probe[2048];
+    for (int i = 0; i < (int)sizeof(probe); i++) probe[i] = (char)i;
+    Sleep(20);
+    CHECK(probe[1024] == (char)1024, "borrowed stack corrupted");
+    ExitThread(42);
+}
+
+static DWORD WINAPI fiber_borrow_adopter(void *arg)
+{
+    (void)arg;
+    g_borrow_adopter_fiber = ConvertThreadToFiber(NULL);
+    SwitchToFiber(g_borrow_fiber);
+    /* Unreachable because g_borrow_fiber calls ConvertFiberToThread + ExitThread(42) */
+    return 0;
+}
+
+static DWORD WINAPI fiber_on_stack_exit_worker(void *arg)
+{
+    (void)arg;
+    ConvertThreadToFiber(NULL);
+    /* Deliberately exit on own stack without ConvertFiberToThread/DeleteFiber (H2) */
+    return 7;
+}
+
+static DWORD WINAPI plain_exit_worker(void *arg)
+{
+    (void)arg;
+    ExitThread(9);
 }
 
 static void test_fiber_early_exit(void)
@@ -562,6 +791,11 @@ static void test_fiber_early_exit(void)
         GetExitCodeThread(th, &ec);
         CHECK(w == WAIT_OBJECT_0 && ec == 16, "worker exit wait=%lu ec=%lu", (unsigned long)w, (unsigned long)ec);
         CloseHandle(th);
+        /* H1/L4: DeleteFiber(ef) BEFORE DeleteFiber(g_worker_fiber) must NOT unmap parked T1's stack! */
+        if (g_exit_fiber) {
+            DeleteFiber(g_exit_fiber);
+            g_exit_fiber = NULL;
+        }
         CHECK(g_worker_fiber != NULL, "g_worker_fiber NULL");
         if (g_worker_fiber) {
             SwitchToFiber(g_worker_fiber);
@@ -571,6 +805,50 @@ static void test_fiber_early_exit(void)
         }
     }
     ConvertFiberToThread();
+
+    /* H1 scenario 2: T2 switches to T1's converted fiber S1 and calls ConvertFiberToThread() */
+    HANDLE tc = CreateThread(NULL, 0, fiber_borrow_creator, NULL, 0, NULL);
+    CHECK(tc != NULL, "CreateThread borrow creator");
+    if (tc) {
+        CHECK(WaitForSingleObject(tc, 5000) == WAIT_OBJECT_0, "borrow creator wait");
+        CloseHandle(tc);
+        if (g_borrow_exit_fiber) { DeleteFiber(g_borrow_exit_fiber); g_borrow_exit_fiber = NULL; }
+        HANDLE ta = CreateThread(NULL, 0, fiber_borrow_adopter, NULL, 0, NULL);
+        CHECK(ta != NULL, "CreateThread borrow adopter");
+        if (ta) {
+            DWORD w = WaitForSingleObject(ta, 5000);
+            DWORD ec = 0;
+            GetExitCodeThread(ta, &ec);
+            CHECK(w == WAIT_OBJECT_0 && ec == 42 && g_borrowed_ok == 1,
+                  "borrow adopter wait=%lu ec=%lu ok=%d", (unsigned long)w, (unsigned long)ec, g_borrowed_ok);
+            CloseHandle(ta);
+            if (g_borrow_adopter_fiber) {
+                DeleteFiber(g_borrow_adopter_fiber);
+                g_borrow_adopter_fiber = NULL;
+            }
+        }
+    }
+
+    /* H2 item 3: on-stack converted-thread exits must unregister from conv_fibers (no dangling tt_thread*) */
+    for (int i = 0; i < 8; i++) {
+        HANDLE t = CreateThread(NULL, 0, fiber_on_stack_exit_worker, NULL, 0, NULL);
+        CHECK(t != NULL, "on-stack fiber thread %d", i);
+        if (t) {
+            CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0, "on-stack fiber wait %d", i);
+            CloseHandle(t);
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        HANDLE t = CreateThread(NULL, 0, plain_exit_worker, NULL, 0, NULL);
+        CHECK(t != NULL, "plain exit thread %d", i);
+        if (t) {
+            DWORD w = WaitForSingleObject(t, 5000);
+            DWORD ec = 0;
+            GetExitCodeThread(t, &ec);
+            CHECK(w == WAIT_OBJECT_0 && ec == 9, "plain exit thread %d wait=%lu ec=%lu", i, (unsigned long)w, (unsigned long)ec);
+            CloseHandle(t);
+        }
+    }
 }
 
 /* ---- 14. win32u:d3dkmt / opengl32 ---- */
@@ -605,6 +883,23 @@ static void test_opengl_win32_ext_guard(void)
                 pGetUb(0x9599 /* GL_DEVICE_LUID_EXT */, luid);
                 err = glGetError();
                 CHECK(err == GL_INVALID_ENUM, "glGetUnsignedBytevEXT(GL_DEVICE_LUID_EXT) err=%#x", (unsigned)err);
+            }
+            /* L3: indexed getters glGetIntegeri_v & glGetUnsignedBytei_vEXT */
+            typedef void (WINAPI *getiv_fn)(GLenum, GLuint, GLint *);
+            typedef void (WINAPI *getubi_fn)(GLenum, GLuint, GLubyte *);
+            getiv_fn pGetIi = (getiv_fn)(void *)wglGetProcAddress("glGetIntegeri_v");
+            if (pGetIi && !has_win32) {
+                GLint v = 0;
+                pGetIi(0x959A /* GL_DEVICE_NODE_MASK_EXT */, 0, &v);
+                err = glGetError();
+                CHECK(err == GL_INVALID_ENUM, "glGetIntegeri_v(GL_DEVICE_NODE_MASK_EXT) err=%#x", (unsigned)err);
+            }
+            getubi_fn pGetUbi = (getubi_fn)(void *)wglGetProcAddress("glGetUnsignedBytei_vEXT");
+            if (pGetUbi && !has_win32) {
+                BYTE luid[8] = {0};
+                pGetUbi(0x9599 /* GL_DEVICE_LUID_EXT */, 0, luid);
+                err = glGetError();
+                CHECK(err == GL_INVALID_ENUM, "glGetUnsignedBytei_vEXT(GL_DEVICE_LUID_EXT) err=%#x", (unsigned)err);
             }
             wglMakeCurrent(NULL, NULL);
             wglDeleteContext(rc);
