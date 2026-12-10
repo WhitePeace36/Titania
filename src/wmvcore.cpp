@@ -2167,6 +2167,9 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
     bool writing_ = false;
     DWORD sync_tol_ = 3000;
     std::vector<tt::IUnknown *> sinks_;
+    /* H1: a sink removed while GetSink is between its copy and its AddRef waits here for the last such reader */
+    uint32_t sink_readers_ = 0;
+    std::vector<tt::IUnknown *> sink_retired_;
     IWMProfile_ *profile_ = nullptr;
 
     class Advanced final : public TearOff<IWMWriterAdvanced3_> {
@@ -2189,8 +2192,12 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
                 tt::ScopedLock l(w_->core_.lock);
                 if (idx >= w_->sinks_.size()) return E_INVALIDARG;
                 s = w_->sinks_[idx];
+                w_->sink_readers_++;
             }
             if (s) s->AddRef();
+            std::vector<tt::IUnknown *> drain;
+            { tt::ScopedLock l(w_->core_.lock); if (!--w_->sink_readers_) drain.swap(w_->sink_retired_); }
+            for (tt::IUnknown *r : drain) r->Release();
             *pp = s;
             return S_OK;
         }
@@ -2206,14 +2213,16 @@ class Writer final : public tt::Com<Writer, IWMWriter_> {
         {
             if (!s) return E_INVALIDARG;
             tt::IUnknown *removed = nullptr;
+            bool retired = false;
             {
                 tt::ScopedLock l(w_->core_.lock);
                 for (auto it = w_->sinks_.begin(); it != w_->sinks_.end(); ++it) {
                     if (*it == s) { removed = *it; w_->sinks_.erase(it); break; }
                 }
+                if (removed && w_->sink_readers_) { w_->sink_retired_.push_back(removed); retired = true; }
             }
             if (!removed) return E_INVALIDARG;
-            removed->Release();
+            if (!retired) removed->Release();
             return S_OK;
         }
         HRESULT WINAPI WriteStreamSample(WORD, QWORD, DWORD, QWORD, DWORD, INSSBuffer_ *s) override
@@ -2252,6 +2261,8 @@ public:
         {
             tt::ScopedLock l(core_.lock);
             old_sinks.swap(sinks_);
+            old_sinks.insert(old_sinks.end(), sink_retired_.begin(), sink_retired_.end());
+            sink_retired_.clear();
             old_prof = profile_;
             profile_ = nullptr;
         }
@@ -2304,7 +2315,7 @@ public:
         *pp = nullptr;
         if (sz > 64u * 1024u * 1024u) return E_OUTOFMEMORY;
         auto *b = new (std::nothrow) Buffer(sz);
-        if (!b) return E_OUTOFMEMORY;
+        if (!b || !b->ok()) { if (b) b->Release(); return E_OUTOFMEMORY; }   /* M2: the payload malloc too */
         *pp = b;
         return S_OK;
     }

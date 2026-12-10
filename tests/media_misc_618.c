@@ -513,7 +513,9 @@ static void test_qasf_and_qdvd(void)
             memset(&got_mt, 0x22, sizeof(got_mt));
             CHECK_HR(fs->lpVtbl->GetCurFile(fs, &cur, &got_mt), S_OK, "AsfReader GetCurFile");
             CHECK(cur != NULL && wcscmp(cur, L"nonexistent_618.wmv") == 0, "AsfReader kept original filename");
-            CHECK(IsEqualGUID(&got_mt.majortype, &T_GUID_NULL) && got_mt.cbFormat == 0, "AsfReader GetCurFile clears mt fields");
+            CHECK(IsEqualGUID(&got_mt.majortype, &T_GUID_NULL) && got_mt.cbFormat == 0 &&
+                  got_mt.pbFormat == NULL && IsEqualGUID(&got_mt.formattype, &T_GUID_NULL),
+                  "AsfReader GetCurFile clears all mt fields incl pbFormat/formattype (M7)");
             if (cur) CoTaskMemFree(cur);
 
             CHECK_HR(asf->lpVtbl->Pause(asf), E_FAIL, "AsfReader Pause before graph join");
@@ -962,6 +964,328 @@ static void test_wmvcore_writer(void)
     FreeLibrary(mod);
 }
 
+/* ---- rev-618 regression checks (H1-H6, M1, M3, M5, M6, L1, L2, L9) ---- */
+typedef struct { void **v; LONG refs; } CountUnk;
+static HRESULT WINAPI cu_qi(IUnknown *s, REFIID iid, void **o)
+{
+    if (IsEqualIID(iid, &IID_IUnknown)) { InterlockedIncrement(&((CountUnk *)s)->refs); *o = s; return S_OK; }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI cu_ar(IUnknown *s) { return (ULONG)InterlockedIncrement(&((CountUnk *)s)->refs); }
+static ULONG WINAPI cu_rel(IUnknown *s) { return (ULONG)InterlockedDecrement(&((CountUnk *)s)->refs); }
+static void *g_cu_vtbl[3] = { (void *)cu_qi, (void *)cu_ar, (void *)cu_rel };
+
+static volatile LONG g_sink_stop = 0;
+static void *g_sink_adv = NULL;
+static DWORD WINAPI writer_sink_reader(void *arg)
+{
+    typedef HRESULT (WINAPI *get_sink_t)(void *, DWORD, IUnknown **);
+    (void)arg;
+    while (!g_sink_stop) {
+        IUnknown *s = NULL;
+        if (((get_sink_t)((void ***)g_sink_adv)[0][4])(g_sink_adv, 0, &s) == S_OK && s)
+            IUnknown_Release(s);
+    }
+    return 0;
+}
+
+typedef struct {
+    IOleInPlaceSiteVtbl *lpVtbl;
+    LONG refs;
+    HWND parent;
+    int can_activate_calls;
+    int on_activate_calls;
+    int on_deactivate_calls;
+    int get_ctx_calls;
+} PlainInPlaceSite;
+
+static HRESULT WINAPI pips_qi(IOleInPlaceSite *s, REFIID riid, void **ppv)
+{
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IOleWindow) || IsEqualIID(riid, &IID_IOleInPlaceSite)) {
+        InterlockedIncrement(&((PlainInPlaceSite *)s)->refs);
+        *ppv = s;
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI pips_ar(IOleInPlaceSite *s) { return (ULONG)InterlockedIncrement(&((PlainInPlaceSite *)s)->refs); }
+static ULONG WINAPI pips_rel(IOleInPlaceSite *s) { return (ULONG)InterlockedDecrement(&((PlainInPlaceSite *)s)->refs); }
+static HRESULT WINAPI pips_getwin(IOleInPlaceSite *s, HWND *ph) { *ph = ((PlainInPlaceSite *)s)->parent; return S_OK; }
+static HRESULT WINAPI pips_csh(IOleInPlaceSite *s, BOOL f) { (void)s; (void)f; return E_NOTIMPL; }
+static HRESULT WINAPI pips_can(IOleInPlaceSite *s) { ((PlainInPlaceSite *)s)->can_activate_calls++; return S_OK; }
+static HRESULT WINAPI pips_onact(IOleInPlaceSite *s) { ((PlainInPlaceSite *)s)->on_activate_calls++; return S_OK; }
+static HRESULT WINAPI pips_onui(IOleInPlaceSite *s) { (void)s; return S_OK; }
+static HRESULT WINAPI pips_ctx(IOleInPlaceSite *s, IOleInPlaceFrame **f, IOleInPlaceUIWindow **d, LPRECT pr, LPRECT cr, LPOLEINPLACEFRAMEINFO fi)
+{
+    (void)fi;
+    ((PlainInPlaceSite *)s)->get_ctx_calls++;
+    if (f) *f = NULL;
+    if (d) *d = NULL;
+    if (pr) { pr->left = 0; pr->top = 0; pr->right = 80; pr->bottom = 60; }
+    if (cr) { cr->left = 0; cr->top = 0; cr->right = 80; cr->bottom = 60; }
+    return S_OK;
+}
+static HRESULT WINAPI pips_scroll(IOleInPlaceSite *s, SIZE sz) { (void)s; (void)sz; return S_OK; }
+static HRESULT WINAPI pips_onuideact(IOleInPlaceSite *s, BOOL f) { (void)s; (void)f; return S_OK; }
+static HRESULT WINAPI pips_ondeact(IOleInPlaceSite *s) { ((PlainInPlaceSite *)s)->on_deactivate_calls++; return S_OK; }
+static HRESULT WINAPI pips_disc(IOleInPlaceSite *s) { (void)s; return S_OK; }
+static HRESULT WINAPI pips_undo(IOleInPlaceSite *s) { (void)s; return S_OK; }
+static HRESULT WINAPI pips_pos(IOleInPlaceSite *s, LPCRECT r) { (void)s; (void)r; return S_OK; }
+static IOleInPlaceSiteVtbl g_pips_vtbl = {
+    pips_qi, pips_ar, pips_rel, pips_getwin, pips_csh, pips_can, pips_onact, pips_onui,
+    pips_ctx, pips_scroll, pips_onuideact, pips_ondeact, pips_disc, pips_undo, pips_pos
+};
+
+static void test_rev618_fixes(void)
+{
+    /* H1: Writer::Advanced::GetSink vs RemoveSink race */
+    {
+        HMODULE mod = LoadLibraryW(L"wmvcore.dll");
+        typedef HRESULT (WINAPI *p_WMCreateWriter)(IUnknown *, T_IWMWriter **);
+        p_WMCreateWriter fn_w = mod ? (p_WMCreateWriter)(void *)GetProcAddress(mod, "WMCreateWriter") : NULL;
+        T_IWMWriter *w = NULL;
+        if (fn_w && fn_w(NULL, &w) == S_OK && w) {
+            void *adv = NULL;
+            if (w->lpVtbl->QueryInterface(w, &T_IID_IWMWriterAdvanced, &adv) == S_OK && adv) {
+                typedef HRESULT (WINAPI *sink_op_t)(void *, IUnknown *);
+                CountUnk s1 = { g_cu_vtbl, 1 }, s2 = { g_cu_vtbl, 1 };
+                g_sink_adv = adv; g_sink_stop = 0;
+                HANDLE th = CreateThread(NULL, 0, writer_sink_reader, NULL, 0, NULL);
+                for (int i = 0; i < 10000; ++i) {
+                    IUnknown *cur = (i & 1) ? (IUnknown *)&s1 : (IUnknown *)&s2;
+                    ((sink_op_t)((void ***)adv)[0][5])(adv, cur);
+                    ((sink_op_t)((void ***)adv)[0][6])(adv, cur);
+                }
+                g_sink_stop = 1;
+                if (th) { WaitForSingleObject(th, INFINITE); CloseHandle(th); }
+                CHECK(s1.refs == 1 && s2.refs == 1, "H1 Writer::Advanced GetSink/RemoveSink race ref balance");
+                IUnknown_Release((IUnknown *)adv);
+            }
+            w->lpVtbl->Release(w);
+        }
+        if (mod) FreeLibrary(mod);
+    }
+
+    /* H2 + H5 + M5 + M6 + L9: WMP fixes */
+    {
+        T_IWMPPlayer4 *p4 = NULL;
+        if (CoCreateInstance(&T_CLSID_WindowsMediaPlayer, NULL, CLSCTX_INPROC_SERVER, &T_IID_IWMPPlayer4, (void **)&p4) == S_OK && p4) {
+            /* H2: get_currentItem(NULL) -> E_POINTER */
+            T_IWMPControls *ctrl = NULL;
+            if (p4->lpVtbl->get_controls(p4, &ctrl) == S_OK && ctrl) {
+                typedef HRESULT (WINAPI *get_ci_t)(void *, void **);
+                CHECK_HR(((get_ci_t)((void ***)ctrl)[0][18])(ctrl, NULL), E_POINTER, "H2 get_currentItem(NULL) -> E_POINTER (no media)");
+                BSTR u = SysAllocString(L"C:\\h2\\song.mp3");
+                p4->lpVtbl->put_URL(p4, u);
+                SysFreeString(u);
+                CHECK_HR(((get_ci_t)((void ***)ctrl)[0][18])(ctrl, NULL), E_POINTER, "H2 get_currentItem(NULL) -> E_POINTER (with media)");
+                ctrl->lpVtbl->Release(ctrl);
+            }
+
+            /* M6: repeated get_currentMedia shares cached wrapper; put_currentPlaylist keeps items & identity */
+            T_IWMPMedia *m1 = NULL, *m2 = NULL;
+            CHECK_HR(p4->lpVtbl->get_currentMedia(p4, &m1), S_OK, "M6 get_currentMedia #1");
+            CHECK_HR(p4->lpVtbl->get_currentMedia(p4, &m2), S_OK, "M6 get_currentMedia #2");
+            CHECK(m1 != NULL && m1 == m2, "M6 repeated get_currentMedia shares cached object");
+            if (m2) m2->lpVtbl->Release(m2);
+
+            T_IWMPPlaylist *pl = NULL, *pl2 = NULL;
+            BSTR pn = SysAllocString(L"CustomPL");
+            if (p4->lpVtbl->newPlaylist(p4, pn, NULL, &pl) == S_OK && pl) {
+                typedef HRESULT (WINAPI *append_t)(void *, void *);
+                if (m1) ((append_t)((void ***)pl)[0][18])(pl, m1);
+                CHECK_HR(p4->lpVtbl->put_currentPlaylist(p4, pl), S_OK, "M6 put_currentPlaylist");
+                CHECK_HR(p4->lpVtbl->get_currentPlaylist(p4, &pl2), S_OK, "M6 get_currentPlaylist");
+                LONG cnt = -1;
+                if (pl2) pl2->lpVtbl->get_count(pl2, &cnt);
+                CHECK(pl2 == pl && cnt == 1, "M6 put_currentPlaylist preserves identity and items");
+                if (pl2) pl2->lpVtbl->Release(pl2);
+                pl->lpVtbl->Release(pl);
+            }
+            SysFreeString(pn);
+            if (m1) m1->lpVtbl->Release(m1);
+
+            /* M5 + L9: persistent connection points across FindConnectionPoint + Advise QI check */
+            IConnectionPointContainer *cpc = NULL;
+            if (p4->lpVtbl->QueryInterface(p4, &IID_IConnectionPointContainer, (void **)&cpc) == S_OK && cpc) {
+                IConnectionPoint *cp1 = NULL, *cp2 = NULL;
+                if (IConnectionPointContainer_FindConnectionPoint(cpc, &T_IID__WMPOCXEvents, &cp1) == S_OK && cp1) {
+                    CountUnk bad_sink = { g_cu_vtbl, 1 };
+                    DWORD cookie = 99;
+                    CHECK_HR(IConnectionPoint_Advise(cp1, (IUnknown *)&bad_sink, &cookie), (HRESULT)0x80040202, "L9 Advise non-IDispatch -> CONNECT_E_CANNOTCONNECT");
+                    CHECK(cookie == 0 && bad_sink.refs == 1, "L9 rejected Advise zeroes cookie and doesn't leak ref");
+                    CHECK_HR(IConnectionPoint_Advise(cp1, (IUnknown *)p4, &cookie), S_OK, "M5 Advise on cp1");
+                    IConnectionPoint_Release(cp1);
+                    CHECK_HR(IConnectionPointContainer_FindConnectionPoint(cpc, &T_IID__WMPOCXEvents, &cp2), S_OK, "M5 re-fetch cp2");
+                    if (cp2) {
+                        CHECK_HR(IConnectionPoint_Unadvise(cp2, cookie), S_OK, "M5 Unadvise on re-fetched cp2 succeeds");
+                        IConnectionPoint_Release(cp2);
+                    }
+                }
+                IConnectionPointContainer_Release(cpc);
+            }
+
+            /* H5: DoVerb IOleInPlaceSite fallback + single InPlaceDeactivate */
+            IOleObject *ole = NULL;
+            IOleInPlaceObject *ip = NULL;
+            if (p4->lpVtbl->QueryInterface(p4, &IID_IOleObject, (void **)&ole) == S_OK && ole &&
+                p4->lpVtbl->QueryInterface(p4, &IID_IOleInPlaceObject, (void **)&ip) == S_OK && ip) {
+                HWND parent = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+                PlainInPlaceSite site = { &g_pips_vtbl, 1, parent, 0, 0, 0, 0 };
+                RECT rc = { 0, 0, 80, 60 };
+                CHECK_HR(IOleObject_SetClientSite(ole, (IOleClientSite *)&site), S_OK, "H5 SetClientSite(plain IOleInPlaceSite)");
+                CHECK_HR(IOleObject_DoVerb(ole, OLEIVERB_INPLACEACTIVATE, NULL, (IOleClientSite *)&site, 0, NULL, &rc), S_OK, "H5 DoVerb INPLACEACTIVATE");
+                CHECK(site.can_activate_calls == 1 && site.on_activate_calls == 1 && site.get_ctx_calls == 1,
+                      "H5 DoVerb called IOleInPlaceSite fallback");
+                HWND hw = NULL;
+                if (parent) {
+                    CHECK_HR(IOleInPlaceObject_GetWindow(ip, &hw), S_OK, "H5 GetWindow after DoVerb");
+                    CHECK(hw != NULL, "H5 host window created");
+                }
+                CHECK_HR(IOleInPlaceObject_InPlaceDeactivate(ip), S_OK, "H5 InPlaceDeactivate #1");
+                CHECK_HR(IOleInPlaceObject_InPlaceDeactivate(ip), S_OK, "H5 InPlaceDeactivate #2");
+                CHECK(site.on_deactivate_calls == (hw ? 1 : 0), "H5 OnInPlaceDeactivate called once");
+                IOleObject_SetClientSite(ole, NULL);
+                if (parent) DestroyWindow(parent);
+            }
+            if (ip) IOleInPlaceObject_Release(ip);
+            if (ole) IOleObject_Release(ole);
+            p4->lpVtbl->Release(p4);
+        }
+    }
+
+    /* H3: Pause/Run failure does not corrupt state_ to State_Paused / State_Running */
+    {
+        T_IBaseFilter *flt = NULL;
+        if (CoCreateInstance(&T_CLSID_DMOWrapperFilter, NULL, CLSCTX_INPROC_SERVER, &T_IID_IBaseFilter, (void **)&flt) == S_OK && flt) {
+            DWORD st = 99;
+            CHECK_HR(flt->lpVtbl->Pause(flt), E_FAIL, "H3 DMOWrapper Pause #1 -> E_FAIL");
+            CHECK_HR(flt->lpVtbl->Pause(flt), E_FAIL, "H3 DMOWrapper Pause #2 -> E_FAIL (not cached S_OK)");
+            CHECK_HR(flt->lpVtbl->Run(flt, 0), E_FAIL, "H3 DMOWrapper Run -> E_FAIL");
+            CHECK_HR(flt->lpVtbl->GetState(flt, 0, &st), S_OK, "H3 DMOWrapper GetState");
+            CHECK(st == 0 /* State_Stopped */, "H3 DMOWrapper state stays State_Stopped");
+            CHECK_HR(flt->lpVtbl->Stop(flt), E_FAIL, "H3 DMOWrapper Stop uninit -> E_FAIL");
+            flt->lpVtbl->Release(flt);
+        }
+    }
+
+    /* H4 + L1 + L2: WMAsfReaderFilter AddFilter -> Load order + SourcePinSeeking */
+    {
+        WCHAR tdir[MAX_PATH], tfile[MAX_PATH];
+        if (GetTempPathW(MAX_PATH, tdir) && GetTempFileNameW(tdir, L"af4", 0, tfile)) {
+            T_IBaseFilter *asf = NULL;
+            T_IFileSourceFilter *fs = NULL;
+            T_IFilterGraph *fg = NULL;
+            if (CoCreateInstance(&T_CLSID_WMAsfReader, NULL, CLSCTX_INPROC_SERVER, &T_IID_IBaseFilter, (void **)&asf) == S_OK && asf &&
+                asf->lpVtbl->QueryInterface(asf, &T_IID_IFileSourceFilter, (void **)&fs) == S_OK && fs &&
+                CoCreateInstance(&T_CLSID_FilterGraph, NULL, CLSCTX_INPROC_SERVER, &T_IID_IFilterGraph, (void **)&fg) == S_OK && fg) {
+                CHECK_HR(fg->lpVtbl->AddFilter(fg, asf, NULL), S_OK, "H4 AddFilter before Load");
+                CHECK_HR(fs->lpVtbl->Load(fs, L"Z:\\definitely_missing_618_h4.wmv", NULL),
+                         HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND), "H4 Load(missing) after AddFilter fails");
+                CHECK_HR(fs->lpVtbl->Load(fs, tfile, NULL), S_OK, "H4 Load(real) after AddFilter succeeds");
+                IUnknown *vpin = NULL, *seek = NULL;
+                CHECK_HR(asf->lpVtbl->FindPin(asf, L"Raw Video 0", &vpin), S_OK, "H4 pins created on Load after AddFilter");
+                if (vpin && IUnknown_QueryInterface(vpin, &T_IID_IMediaSeeking, (void **)&seek) == S_OK && seek) {
+                    typedef HRESULT (WINAPI *chk_t)(void *, DWORD *);
+                    typedef HRESULT (WINAPI *rate_t)(void *, double);
+                    DWORD caps = 0x80000001u;
+                    CHECK_HR(((chk_t)((void ***)seek)[0][4])(seek, &caps), S_FALSE, "L2 CheckCapabilities partial -> S_FALSE");
+                    CHECK(caps == 1u, "L2 CheckCapabilities masks unsupported bits");
+                    caps = 0x80000000u;
+                    CHECK_HR(((chk_t)((void ***)seek)[0][4])(seek, &caps), E_FAIL, "L2 CheckCapabilities unsupported -> E_FAIL");
+                    volatile double zero = 0.0;
+                    CHECK_HR(((rate_t)((void ***)seek)[0][17])(seek, zero / zero), E_INVALIDARG, "L1 SetRate(NaN) -> E_INVALIDARG");
+                    IUnknown_Release(seek);
+                }
+                if (vpin) IUnknown_Release(vpin);
+                CHECK_HR(asf->lpVtbl->Pause(asf), S_OK, "H4 Pause succeeds after AddFilter->Load");
+                CHECK_HR(asf->lpVtbl->Stop(asf), S_OK, "H4 Stop succeeds after AddFilter->Load");
+            }
+            if (fg) fg->lpVtbl->Release(fg);
+            if (fs) fs->lpVtbl->Release(fs);
+            if (asf) asf->lpVtbl->Release(asf);
+            DeleteFileW(tfile);
+        }
+    }
+
+    /* H6: download_buffer with dwDLId == UINT32_MAX does not wrap next_dlid_ to 0 */
+    {
+        T_IDirectMusic8 *dm = NULL;
+        IUnknown *port = NULL;
+        T_IDirectMusicPortDL *pdl = NULL;
+        if (CoCreateInstance(&T_CLSID_DirectMusic, NULL, CLSCTX_INPROC_SERVER, &T_IID_IDirectMusic8, (void **)&dm) == S_OK && dm &&
+            dm->lpVtbl->CreatePort(dm, &T_CLSID_DirectMusicSynth, NULL, &port, NULL) == S_OK && port &&
+            IUnknown_QueryInterface(port, &T_IID_IDirectMusicPortDL, (void **)&pdl) == S_OK && pdl) {
+            T_IDirectMusicDownload *dl = NULL, *got = NULL;
+            if (pdl->lpVtbl->AllocateBuffer(pdl, sizeof(T_DMUS_DOWNLOADINFO) + 16, &dl) == S_OK && dl) {
+                T_DMUS_DOWNLOADINFO *info = NULL;
+                DWORD sz = 0, id = 0;
+                if (dl->lpVtbl->GetBuffer(dl, (void **)&info, &sz) == S_OK && info) {
+                    info->cbSize = sz;
+                    info->dwDLId = 0xFFFFFFFFu;
+                    info->dwDLType = 2;
+                    info->dwNumOffsetTableEntries = 0;
+                    CHECK_HR(pdl->lpVtbl->Download(pdl, dl), S_OK, "H6 Download dwDLId=UINT32_MAX");
+                    CHECK_HR(pdl->lpVtbl->GetBuffer(pdl, 0xFFFFFFFFu, &got), S_OK, "H6 GetBuffer(UINT32_MAX) succeeds (no wrap)");
+                    if (got) got->lpVtbl->Release(got);
+                    CHECK_HR(pdl->lpVtbl->GetDLId(pdl, &id, 1), E_OUTOFMEMORY, "H6 GetDLId after UINT32_MAX -> E_OUTOFMEMORY");
+                    pdl->lpVtbl->Unload(pdl, dl);
+                }
+                dl->lpVtbl->Release(dl);
+            }
+        }
+        if (pdl) pdl->lpVtbl->Release(pdl);
+        if (port) IUnknown_Release(port);
+        if (dm) dm->lpVtbl->Release(dm);
+    }
+
+    /* M3: DirectMusicSynthObj::Open resets active_ after Close */
+    {
+        T_IDirectMusicSynth *synth = NULL;
+        if (CoCreateInstance(&T_CLSID_DirectMusicSynth, NULL, CLSCTX_INPROC_SERVER, &T_IID_IDirectMusicSynth, (void **)&synth) == S_OK && synth) {
+            FakeSynthSink sink = { g_fake_sink_vtbl, 1, NULL, 0, TRUE };
+            CHECK_HR(synth->lpVtbl->SetSynthSink(synth, (IUnknown *)&sink), S_OK, "M3 SetSynthSink");
+            CHECK_HR(synth->lpVtbl->Open(synth, NULL), S_OK, "M3 Open #1");
+            CHECK_HR(synth->lpVtbl->Activate(synth, TRUE), S_OK, "M3 Activate #1");
+            CHECK_HR(synth->lpVtbl->Close(synth), S_OK, "M3 Close");
+            CHECK_HR(synth->lpVtbl->Open(synth, NULL), S_OK, "M3 Open #2");
+            CHECK_HR(synth->lpVtbl->Activate(synth, TRUE), S_OK, "M3 Activate #2 returns S_OK (not S_FALSE)");
+            synth->lpVtbl->Activate(synth, FALSE);
+            synth->lpVtbl->SetSynthSink(synth, NULL);
+            synth->lpVtbl->Close(synth);
+            synth->lpVtbl->Release(synth);
+        }
+    }
+
+    /* M1: read_byte_safearray unlocks SAFEARRAY when pvData == NULL */
+    {
+        IParseDisplayName *parser = NULL;
+        IMoniker *mon = NULL;
+        IPropertyBag *bag = NULL;
+        ULONG eaten = 0;
+        if (CoCreateInstance(&T_CLSID_DeviceMoniker, NULL, CLSCTX_INPROC_SERVER, &IID_IParseDisplayName, (void **)&parser) == S_OK && parser &&
+            IParseDisplayName_ParseDisplayName(parser, NULL, (LPOLESTR)L"@device:sw:m1_618", &eaten, &mon) == S_OK && mon &&
+            IMoniker_BindToStorage(mon, NULL, NULL, &IID_IPropertyBag, (void **)&bag) == S_OK && bag) {
+            SAFEARRAY *psa = NULL;
+            if (SafeArrayAllocDescriptor(1, &psa) == S_OK && psa) {
+                psa->cbElements = 1;
+                psa->rgsabound[0].cElements = 4;
+                VARIANT v;
+                VariantInit(&v);
+                V_VT(&v) = VT_ARRAY | VT_UI1;
+                V_ARRAY(&v) = psa;
+                CHECK_HR(IPropertyBag_Write(bag, L"nodata", &v), E_INVALIDARG, "M1 Write pvData==NULL -> E_INVALIDARG");
+                CHECK(psa->cLocks == 0, "M1 SAFEARRAY not left locked");
+                CHECK_HR(SafeArrayDestroyDescriptor(psa), S_OK, "M1 SafeArrayDestroyDescriptor succeeds");
+            }
+        }
+        if (bag) IPropertyBag_Release(bag);
+        if (mon) IMoniker_Release(mon);
+        if (parser) IParseDisplayName_Release(parser);
+    }
+}
+
 int main(void)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -974,6 +1298,7 @@ int main(void)
     test_wmp_media_and_oleobj();
     test_devenum_propertybag_safearray();
     test_wmvcore_writer();
+    test_rev618_fixes();
 
     CoUninitialize();
 

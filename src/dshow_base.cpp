@@ -756,12 +756,21 @@ HRESULT BaseFilter::Pause()
 {
     tt::ScopedLock l(lock_);
     if (state_ == State_Paused) return intermediate() == S_OK ? S_OK : S_FALSE;
-    if (state_ == State_Stopped)
+    bool from_stop = state_ == State_Stopped;
+    if (from_stop)
         for (BasePin *p : pins_) {
             if (p->dir_ == PINDIR_OUTPUT && ((OutputPin *)p)->alloc_) ((OutputPin *)p)->alloc_->Commit();
             if (p->dir_ == PINDIR_INPUT && ((InputPin *)p)->alloc_ && p->peer_) ((InputPin *)p)->alloc_->Commit();
         }
     HRESULT hr = on_pause();
+    if (hr < 0) {   /* the state stays as it was (strmbase: only a successful transition changes it) */
+        if (from_stop)
+            for (BasePin *p : pins_) {
+                if (p->dir_ == PINDIR_OUTPUT && ((OutputPin *)p)->alloc_) ((OutputPin *)p)->alloc_->Decommit();
+                if (p->dir_ == PINDIR_INPUT && ((InputPin *)p)->alloc_ && p->peer_) ((InputPin *)p)->alloc_->Decommit();
+            }
+        return hr;
+    }
     state_ = State_Paused;
     pthread_cond_broadcast(&cond_);
     return hr;
@@ -774,6 +783,7 @@ HRESULT BaseFilter::Run(REFERENCE_TIME start)
     start_ = start;
     if (state_ == State_Running) return S_OK;
     hr = on_run();
+    if (hr < 0) return hr;
     state_ = State_Running;
     pthread_cond_broadcast(&cond_);
     return hr;

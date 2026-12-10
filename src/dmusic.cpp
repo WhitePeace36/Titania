@@ -1688,6 +1688,7 @@ public:
         if (engine_) { delete engine_; engine_ = nullptr; }
         engine_ = tt_midi::create_engine(sample_rate_);
         open_ = true;
+        active_ = false;   /* M3: re-opening after Close starts inactive */
         return modified ? S_FALSE : S_OK;
     }
 
@@ -1840,11 +1841,8 @@ public:
     HRESULT WINAPI Activate(BOOL fEnable) override
     {
         ComRef<IDirectMusicSynthSink_> sk;
-        bool was_open = false, was_active = false;
         {
             std::lock_guard<std::mutex> l(mtx_);
-            was_open = open_;
-            was_active = active_;
             sk = sink_;
             if (!fEnable) {
                 if (!active_) return S_FALSE;
@@ -1857,8 +1855,6 @@ public:
                 if (active_) return S_FALSE;
             }
         }
-        (void)was_open;
-        (void)was_active;
         HRESULT hr = sk.get()->Activate(fEnable);
         if (fEnable) {
             if (hr < 0) return DMUS_E_SYNTHNOTCONFIGURED_;
@@ -2593,7 +2589,7 @@ class DirectMusicPortObj final : public DMComBase<DirectMusicPortObj, IDirectMus
     DMUS_PORTCAPS_ caps_ = {};
     DWORD channel_groups_ = 1;
     bool active_ = false;
-    DWORD next_dlid_ = 0;
+    uint64_t next_dlid_ = 0;   /* H6: 64-bit so dwDLId == UINT32_MAX never wraps to 0 */
     std::map<DWORD, ComRef<IDirectMusicDownload_>> downloaded_buffers_;
 
 public:
@@ -2658,8 +2654,9 @@ public:
     {
         if (count == 0) return E_INVALIDARG;
         std::lock_guard<std::mutex> l(mtx_);
-        if (count > UINT32_MAX - next_dlid_) return E_OUTOFMEMORY;
-        *out_start = next_dlid_;
+        if (next_dlid_ > (uint64_t)UINT32_MAX || (uint64_t)count > ((uint64_t)UINT32_MAX + 1u) - next_dlid_)
+            return E_OUTOFMEMORY;
+        *out_start = (DWORD)next_dlid_;
         next_dlid_ += count;
         return S_OK;
     }
@@ -2670,7 +2667,7 @@ public:
         ComRef<IDirectMusicDownload_> found;
         {
             std::lock_guard<std::mutex> l(mtx_);
-            if (dwDLId >= next_dlid_) return DMUS_E_INVALID_DOWNLOADID_;
+            if ((uint64_t)dwDLId >= next_dlid_) return DMUS_E_INVALID_DOWNLOADID_;
             auto it = downloaded_buffers_.find(dwDLId);
             if (it == downloaded_buffers_.end()) return DMUS_E_NOT_DOWNLOADED_TO_PORT_;
             found = it->second;
@@ -2700,7 +2697,7 @@ public:
             for (const auto &kv : downloaded_buffers_) {
                 if (kv.second.get() == p) return DMUS_E_ALREADY_DOWNLOADED_;
             }
-            if (info.dwDLId >= next_dlid_) next_dlid_ = info.dwDLId + 1;
+            if ((uint64_t)info.dwDLId >= next_dlid_) next_dlid_ = (uint64_t)info.dwDLId + 1u;
             downloaded_buffers_[info.dwDLId] = std::move(ref);
         }
         return S_OK;
@@ -3213,6 +3210,9 @@ public:
             {
                 std::lock_guard<std::mutex> l(mtx_);
                 if (!bands_.empty()) {
+                    /* Windows dmband quirk (verified in Wine dmband.c:296-335, no todo_wine):
+                     * querying before the first band returns bands_[0] with *pmtNext == 0, and
+                     * *pmtNext is the absolute timestamp bands_[idx + 1].mtTime (not a delta). */
                     size_t idx = 0;
                     for (size_t i = 0; i < bands_.size(); i++) {
                         if (bands_[i].mtTime <= mtTime) idx = i;
@@ -3691,13 +3691,16 @@ class DirectMusicSegmentObj final : public DMComBase<DirectMusicSegmentObj, IDir
     static void on_segment_loaded(void *ctx, const std::vector<uint8_t> &bytes)
     {
         auto *self = static_cast<DirectMusicSegmentObj *>(ctx);
+        ComRef<IDirectMusicTrack8_> wave_ref;
         if (bytes.size() >= 12 && memcmp(bytes.data(), "RIFF", 4) == 0 && memcmp(bytes.data() + 8, "WAVE", 4) == 0) {
-            auto *wt = new (std::nothrow) DirectMusicTrackObj(DmTrackKind::Wave);
-            if (wt) {
-                ComRef<IDirectMusicTrack8_> ref = ComRef<IDirectMusicTrack8_>::adopt(wt);
-                std::lock_guard<std::mutex> l(self->mtx_);
-                self->tracks_.push_back({ std::move(ref), 1, 0 });
-            }
+            if (auto *wt = new (std::nothrow) DirectMusicTrackObj(DmTrackKind::Wave))
+                wave_ref = ComRef<IDirectMusicTrack8_>::adopt(wt);
+        }
+        std::vector<TrackEntry> old_tracks;
+        {
+            std::lock_guard<std::mutex> l(self->mtx_);
+            old_tracks.swap(self->tracks_);   /* L8: reload replaces previously loaded tracks */
+            if (wave_ref) self->tracks_.push_back({ std::move(wave_ref), 1, 0 });
         }
     }
 public:
