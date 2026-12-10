@@ -57,13 +57,18 @@ constexpr REFERENCE_TIME START_DELAY = 100000;   /* 10 ms between Run and stream
 class Graph;
 
 #define DS_GRAPH_UNKNOWN DS_DELEGATE_UNKNOWN(u)
+#define DS_GRAPH_DISPATCH(iface_iid)                                                                                           \
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 1; return S_OK; } \
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override { if (!ti || !tt_mem_writable(ti, sizeof(*ti))) return E_POINTER; *ti = nullptr; if (i != 0) return (HRESULT)0x8002000Bu; return create_dispatch_typeinfo(iface_iid, ti); } \
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return E_NOTIMPL; }                  \
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return E_NOTIMPL; }
 
 class MediaControl final : public IMediaControl_ {
 public:
     Graph *g; tt::IUnknown *u;
     MediaControl(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
     DS_GRAPH_UNKNOWN
-    DS_DISPATCH_STUBS
+    DS_GRAPH_DISPATCH(IID_IMediaControl)
     HRESULT WINAPI Run() override;
     HRESULT WINAPI Pause() override;
     HRESULT WINAPI Stop() override;
@@ -79,7 +84,7 @@ public:
     Graph *g; tt::IUnknown *u;
     MediaEvent(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
     DS_GRAPH_UNKNOWN
-    DS_DISPATCH_STUBS
+    DS_GRAPH_DISPATCH(IID_IMediaEventEx)
     HRESULT WINAPI GetEventHandle(OAEVENT *h) override;
     HRESULT WINAPI GetEvent(LONG *code, LONG_PTR *p1, LONG_PTR *p2, LONG ms) override;
     HRESULT WINAPI WaitForCompletion(LONG ms, LONG *code) override;
@@ -125,7 +130,7 @@ public:
     Graph *g; tt::IUnknown *u;
     Position(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
     DS_GRAPH_UNKNOWN
-    DS_DISPATCH_STUBS
+    DS_GRAPH_DISPATCH(IID_IMediaPosition)
     HRESULT WINAPI get_Duration(REFTIME *t) override;
     HRESULT WINAPI put_CurrentPosition(REFTIME t) override;
     HRESULT WINAPI get_CurrentPosition(REFTIME *t) override;
@@ -185,7 +190,7 @@ public:
     Graph *g; tt::IUnknown *u;
     BasicAudio(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
     DS_GRAPH_UNKNOWN
-    DS_DISPATCH_STUBS
+    DS_GRAPH_DISPATCH(IID_IBasicAudio)
 #define F(name, decl, args) DS_FWD(IBasicAudio_, IID_IBasicAudio, E_NOTIMPL, name, decl, args)
     F(put_Volume, (LONG v), (v)) F(get_Volume, (LONG *v), (v)) F(put_Balance, (LONG v), (v)) F(get_Balance, (LONG *v), (v))
 #undef F
@@ -195,7 +200,7 @@ public:
     Graph *g; tt::IUnknown *u;
     BasicVideo(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
     DS_GRAPH_UNKNOWN
-    DS_DISPATCH_STUBS
+    DS_GRAPH_DISPATCH(IID_IBasicVideo)
 #define F(name, decl, args) DS_FWD(IBasicVideo_, IID_IBasicVideo, E_NOINTERFACE, name, decl, args)
     F(get_AvgTimePerFrame, (REFTIME *t), (t)) F(get_BitRate, (LONG *v), (v)) F(get_BitErrorRate, (LONG *v), (v))
     F(get_VideoWidth, (LONG *v), (v)) F(get_VideoHeight, (LONG *v), (v))
@@ -217,7 +222,7 @@ public:
     Graph *g; tt::IUnknown *u;
     VideoWindow(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
     DS_GRAPH_UNKNOWN
-    DS_DISPATCH_STUBS
+    DS_GRAPH_DISPATCH(IID_IVideoWindow)
 #define F(name, decl, args) DS_FWD(IVideoWindow_, IID_IVideoWindow, E_NOINTERFACE, name, decl, args)
 #define P(name, T) F(put_##name, (T v), (v)) F(get_##name, (T *v), (v))
     P(Caption, BSTR) P(WindowStyle, LONG) P(WindowStyleEx, LONG) P(AutoShow, LONG) P(WindowState, LONG) P(BackgroundPalette, LONG)

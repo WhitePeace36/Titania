@@ -452,10 +452,13 @@ public:
     OverlayImpl ov_{ this };
     pthread_mutex_t frame_lock_ = PTHREAD_MUTEX_INITIALIZER;   /* frame and geometry (not the filter lock: painting) */
     std::vector<uint8_t> frame_;  /* the frame shown, top-down 32 bpp */
+    BITMAPINFOHEADER_ raw_bih_ = {};
+    std::vector<uint8_t> raw_frame_;
     REFERENCE_TIME frame_start_ = 0, frame_end_ = 0;
     /* the next one, copied before its time and shown at it (bug: copied straight into frame_, so a repaint
      * or GetCurrentImage showed a frame not yet due) */
     std::vector<uint8_t> next_;
+    std::vector<uint8_t> next_raw_;
     REFERENCE_TIME next_start_ = 0, next_end_ = 0;
     bool have_next_ = false;
     LONG w_ = 0, h_ = 0, arx_ = 0, ary_ = 0;
@@ -531,7 +534,7 @@ public:
     }
     HRESULT pin_query_extra(const GUID &iid, void **out) override
     {
-        if (iid == IID_IOverlay_ && (kind_ == KIND_VR || kind_ == KIND_VMR7)) {
+        if (iid == IID_IOverlay_ && (kind_ == KIND_VR || kind_ == KIND_VMR7 || (kind_ == KIND_VMR9 && mode_ == VMRMode_Windowed))) {
             AddRef();
             *out = static_cast<IOverlay_ *>(&ov_);
             return S_OK;
@@ -572,7 +575,17 @@ public:
             }
             src_ = { 0, 0, w_, h_ };
             src_default_ = true;
+            raw_bih_ = *b;
+            raw_bih_.biSize = sizeof(BITMAPINFOHEADER_);
+            if (!raw_bih_.biSizeImage) {
+                DWORD bpp = b->biBitCount == 8 ? 1 : b->biBitCount == 16 ? 2 : b->biBitCount == 24 ? 3 : b->biBitCount == 32 ? 4 : 4;
+                uint64_t stride64 = ((uint64_t)(uint32_t)b->biWidth * bpp + 3u) & ~3ull;
+                uint64_t ah = (uint64_t)(uint32_t)(b->biHeight < 0 ? -b->biHeight : b->biHeight);
+                if (stride64 * ah <= 0xffffffffull) raw_bih_.biSizeImage = (DWORD)(stride64 * ah);
+            }
             frame_.clear();
+            raw_frame_.clear();
+            next_raw_.clear();
         }
         if (kind_ == KIND_VMR9 && mode_ == VMRMode_Renderless) {
             tt::ScopedLock p(present_lock_);
@@ -599,6 +612,8 @@ public:
         if (old_staging) old_staging->Release();
         tt::ScopedLock l(frame_lock_);
         frame_.clear();
+        raw_frame_.clear();
+        next_raw_.clear();
         have_next_ = false;
     }
 
@@ -658,6 +673,7 @@ public:
                 }
             }
         }
+        next_raw_.assign(p, p + (size_t)total64);
         next_start_ = next_end_ = 0;
         s->GetTime(&next_start_, &next_end_);
         have_next_ = true;
@@ -671,6 +687,7 @@ public:
             tt::ScopedLock l(frame_lock_);
             if (have_next_) {
                 frame_.swap(next_);
+                raw_frame_.swap(next_raw_);
                 frame_start_ = next_start_; frame_end_ = next_end_;
                 have_next_ = false;
             }
@@ -792,8 +809,15 @@ public:
     }
     void stopped() override
     {
-        tt::ScopedLock p(present_lock_);
-        if (presenter_ && presenting_) { presenter_->StopPresenting(alloc_id_); presenting_ = false; }
+        {
+            tt::ScopedLock p(present_lock_);
+            if (presenter_ && presenting_) { presenter_->StopPresenting(alloc_id_); presenting_ = false; }
+        }
+        tt::ScopedLock l(frame_lock_);
+        frame_.clear();
+        raw_frame_.clear();
+        next_raw_.clear();
+        have_next_ = false;
     }
 
     /* ---- renderless (VMR-9 allocator-presenter) ---- */
@@ -1246,13 +1270,45 @@ HRESULT BasicVideoImpl::GetVideoSize(LONG *w, LONG *h)
 }
 HRESULT BasicVideoImpl::GetCurrentImage(LONG *size, LONG *image)
 {
-    if (!size) return E_POINTER;
+    if (!size || !tt_mem_writable(size, sizeof(LONG))) return E_POINTER;
     if (!r->connected_()) return VFW_E_NOT_CONNECTED;
+    if (r->kind_ == KIND_VR) {
+        FILTER_STATE st;
+        { tt::ScopedLock sl(r->lock_); st = r->state_; }
+        tt::ScopedLock lk(r->frame_lock_);
+        size_t raw_sz = r->raw_bih_.biSizeImage ? (size_t)r->raw_bih_.biSizeImage : (size_t)r->w_ * (size_t)r->h_ * 4u;
+        size_t need = sizeof(BITMAPINFOHEADER_) + raw_sz;
+        if (!image) { *size = (LONG)need; return S_OK; }
+        if (st != State_Paused) return (HRESULT)0x80040227 /* VFW_E_NOT_PAUSED */;
+        if (r->raw_frame_.empty()) return E_UNEXPECTED;
+        if (*size < 0 || (size_t)*size < need) return E_OUTOFMEMORY;
+        if (!tt_mem_writable(image, need)) return E_POINTER;
+        memcpy(image, &r->raw_bih_, sizeof(BITMAPINFOHEADER_));
+        size_t copy_sz = std::min(raw_sz, r->raw_frame_.size());
+        if (copy_sz) memcpy((BYTE *)image + sizeof(BITMAPINFOHEADER_), r->raw_frame_.data(), copy_sz);
+        if (copy_sz < raw_sz) memset((BYTE *)image + sizeof(BITMAPINFOHEADER_) + copy_sz, 0, raw_sz - copy_sz);
+        *size = (LONG)need;
+        return S_OK;
+    }
     tt::ScopedLock lk(r->frame_lock_);
     size_t need = r->dib_size();
     if (!image) { *size = (LONG)need; return S_OK; }
     if (r->frame_.empty()) return E_UNEXPECTED;
-    if ((size_t)*size < need) return E_OUTOFMEMORY;
+    if (*size < 0) return E_OUTOFMEMORY;
+    if ((size_t)*size < need) {
+        if (r->kind_ == KIND_VMR9) {
+            size_t copy_sz = (size_t)*size;
+            if (copy_sz > 0) {
+                if (!tt_mem_writable(image, copy_sz)) return E_POINTER;
+                std::vector<BYTE> tmp(need);
+                r->make_dib(tmp.data());
+                memcpy(image, tmp.data(), copy_sz);
+            }
+            return S_OK;
+        }
+        return E_OUTOFMEMORY;
+    }
+    if (!tt_mem_writable(image, need)) return E_POINTER;
     r->make_dib((BYTE *)image);
     *size = (LONG)need;
     return S_OK;

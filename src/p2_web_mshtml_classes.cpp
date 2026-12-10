@@ -51,7 +51,9 @@ constexpr HRESULT E_UNEXPECTED_m             = (HRESULT)0x8000FFFF;
 constexpr HRESULT E_INSUFFICIENT_BUF_m       = (HRESULT)0x8007007A;
 constexpr HRESULT INET_E_DEFAULT_ACTION_m    = (HRESULT)0x800C0011;
 constexpr HRESULT INET_E_INVALID_URL_m       = (HRESULT)0x800C0002;
+constexpr HRESULT INET_E_CANNOT_CONNECT_m    = (HRESULT)0x800C0004;
 constexpr HRESULT INET_E_RESOURCE_NOT_FOUND_m = (HRESULT)0x800C0005;
+constexpr HRESULT INET_E_DOWNLOAD_FAILURE_m  = (HRESULT)0x800C0008;
 constexpr HRESULT INET_E_USE_DEFAULT_PROTOCOLHANDLER_m = (HRESULT)0x800C0011;
 constexpr HRESULT OLECMDERR_E_NOTSUPPORTED_m = (HRESULT)0x80040100;
 constexpr HRESULT OLE_E_NOTRUNNING_m         = (HRESULT)0x80040005;
@@ -173,6 +175,7 @@ TT_GUID(IID_IInternetProtocolInfo_m,0x79EAC9EC, 0xBAF9, 0x11CE, 0x8C,0x82, 0x00,
 TT_GUID(IID_IInternetProtocolEx_m,  0xC7A98E66, 0x1010, 0x492C, 0xA1,0xC8, 0xC8,0x09,0xE1,0xF7,0x59,0x05);
 TT_GUID(IID_IUri_m,                 0xA39EE748, 0x6A27, 0x4817, 0xA6,0xF2, 0x13,0x91,0x4B,0xEF,0x58,0x90);
 TT_GUID(IID_IUriBuilder_m,          0x4221B2E1, 0x8955, 0x46C0, 0xBD,0x5B, 0xDE,0x98,0x97,0x56,0x5D,0xE7);
+TT_GUID(IID_IMarshal_m,             0x00000003, 0x0000, 0x0000, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
 TT_GUID(IID_IImgCtx_m,              0x3050F3D7, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
 TT_GUID(IID_IHTMLDocument_m,        0x626FC520, 0xA41E, 0x11CF, 0xA7,0x31, 0x00,0xA0,0xC9,0x08,0x26,0x37);
 TT_GUID(IID_IHTMLDocument2_m,       0x332C4425, 0x26CB, 0x11D0, 0xB4,0x83, 0x00,0xC0,0x4F,0xD9,0x01,0x19);
@@ -602,6 +605,15 @@ struct IZoneIdentifier_m : tt::IUnknown {
     virtual HRESULT WINAPI GetId(DWORD *pdwZone) = 0;
     virtual HRESULT WINAPI SetId(DWORD dwZone) = 0;
     virtual HRESULT WINAPI Remove() = 0;
+};
+
+struct IMarshal_m : tt::IUnknown {
+    virtual HRESULT WINAPI GetUnmarshalClass(const GUID &riid, void *pv, DWORD dwDestContext, void *pvDestContext, DWORD mshlflags, GUID *pCid) = 0;
+    virtual HRESULT WINAPI GetMarshalSizeMax(const GUID &riid, void *pv, DWORD dwDestContext, void *pvDestContext, DWORD mshlflags, DWORD *pSize) = 0;
+    virtual HRESULT WINAPI MarshalInterface(IStream_m *pStm, const GUID &riid, void *pv, DWORD dwDestContext, void *pvDestContext, DWORD mshlflags) = 0;
+    virtual HRESULT WINAPI UnmarshalInterface(IStream_m *pStm, const GUID &riid, void **ppv) = 0;
+    virtual HRESULT WINAPI ReleaseMarshalData(IStream_m *pStm) = 0;
+    virtual HRESULT WINAPI DisconnectObject(DWORD dwReserved) = 0;
 };
 
 struct IInternetProtocolSink_m : tt::IUnknown {
@@ -3230,6 +3242,7 @@ class CUriObj final : public IUri_m {
     std::shared_ptr<IUri_m> inner_;
     std::shared_ptr<IUriBuilder_m> builder_;
     bool loaded_ = false;
+    DWORD create_flags_ = Uri_CREATE_CANONICALIZE_m | Uri_CREATE_ALLOW_RELATIVE_m;
 
     static constexpr uint32_t CURI_MAGIC = 0x49525543u; /* 'CURI' */
 
@@ -3278,24 +3291,64 @@ class CUriObj final : public IUri_m {
         HRESULT WINAPI Load(IStream_m *pStm) override
         {
             if (!probe_com_obj(pStm)) return E_INVALIDARG;
-            struct Hdr { uint32_t magic; uint32_t chars; };
-            Hdr hdr = {};
+            uint32_t first = 0;
             ULONG got = 0;
-            HRESULT hr = pStm->Read(&hdr, sizeof hdr, &got);
-            if (err_hr(hr)) return hr;
-            if (got != sizeof hdr || hdr.magic != CURI_MAGIC || hdr.chars > MAX_WEB_CHARS) return E_FAIL;
-            std::u16string s(hdr.chars, 0);
-            if (hdr.chars > 0) {
-                size_t bytes = 0;
-                if (!tt::checked_mul((size_t)hdr.chars, sizeof(WCHAR), &bytes)) return E_FAIL;
-                got = 0;
-                hr = pStm->Read(s.data(), (ULONG)bytes, &got);
-                if (err_hr(hr) || got != (ULONG)bytes) return E_FAIL;
+            HRESULT hr = pStm->Read(&first, sizeof first, &got);
+            if (err_hr(hr) || got != sizeof first) return err_hr(hr) ? hr : E_FAIL;
+
+            std::u16string s;
+            DWORD flags = Uri_CREATE_CANONICALIZE_m | Uri_CREATE_ALLOW_RELATIVE_m;
+            if (first == CURI_MAGIC) {
+                uint32_t chars = 0;
+                hr = pStm->Read(&chars, sizeof chars, &got);
+                if (err_hr(hr) || got != sizeof chars || chars > MAX_WEB_CHARS) return E_FAIL;
+                s.resize(chars);
+                if (chars > 0) {
+                    size_t bytes = 0;
+                    if (!tt::checked_mul((size_t)chars, sizeof(WCHAR), &bytes)) return E_FAIL;
+                    got = 0;
+                    hr = pStm->Read(s.data(), (ULONG)bytes, &got);
+                    if (err_hr(hr) || got != (ULONG)bytes) return E_FAIL;
+                }
+            } else {
+                DWORD rest[6] = {};
+                hr = pStm->Read(rest, sizeof rest, &got);
+                if (err_hr(hr) || got != sizeof rest) return err_hr(hr) ? hr : E_FAIL;
+                flags = rest[2];
+                DWORD prop_count = 0;
+                hr = pStm->Read(&prop_count, sizeof prop_count, &got);
+                if (err_hr(hr) || got != sizeof prop_count || prop_count > 32) return E_FAIL;
+                bool have_raw = false;
+                for (DWORD i = 0; i < prop_count; i++) {
+                    DWORD ph[2] = {};
+                    hr = pStm->Read(ph, sizeof ph, &got);
+                    if (err_hr(hr) || got != sizeof ph) return E_FAIL;
+                    DWORD prop_id = ph[0], prop_bytes = ph[1];
+                    if (prop_bytes > 4u * 1024u * 1024u) return E_FAIL;
+                    if (prop_id == 11 /* Uri_PROPERTY_RAW_URI */ && prop_bytes >= sizeof(WCHAR) && (prop_bytes % sizeof(WCHAR)) == 0) {
+                        s.resize(prop_bytes / sizeof(WCHAR));
+                        hr = pStm->Read(s.data(), prop_bytes, &got);
+                        if (err_hr(hr) || got != prop_bytes) return E_FAIL;
+                        while (!s.empty() && s.back() == 0) s.pop_back();
+                        have_raw = true;
+                    } else {
+                        BYTE skip[256];
+                        DWORD rem = prop_bytes;
+                        while (rem > 0) {
+                            DWORD chunk = rem < sizeof skip ? rem : (DWORD)sizeof skip;
+                            hr = pStm->Read(skip, chunk, &got);
+                            if (err_hr(hr) || got != chunk) return E_FAIL;
+                            rem -= chunk;
+                        }
+                    }
+                }
+                if (!have_raw) return E_FAIL;
             }
+
             auto create_u = lookup_api<HRESULT (WINAPI *)(const WCHAR *, DWORD, ULONG_PTR, IUri_m **)>("urlmon", "CreateUri");
             if (!create_u) return E_FAIL;
             IUri_m *nu = nullptr;
-            hr = create_u((const WCHAR *)s.c_str(), Uri_CREATE_CANONICALIZE_m | Uri_CREATE_ALLOW_RELATIVE_m, 0, &nu);
+            hr = create_u((const WCHAR *)s.c_str(), flags, 0, &nu);
             if (err_hr(hr) || !nu) return err_hr(hr) ? hr : E_FAIL;
             auto next = make_com_ref(nu, false);
             std::shared_ptr<IUri_m> old;
@@ -3304,6 +3357,7 @@ class CUriObj final : public IUri_m {
             old = std::move(o_->inner_);
             old_builder = std::move(o_->builder_);
             o_->inner_ = std::move(next);
+            o_->create_flags_ = flags;
             o_->loaded_ = true;
             pthread_mutex_unlock(&o_->mu_);
             return S_OK;
@@ -3320,15 +3374,21 @@ class CUriObj final : public IUri_m {
                     tt_SysFreeString(raw);
                 }
             }
-            struct Hdr { uint32_t magic; uint32_t chars; };
-            Hdr hdr = { CURI_MAGIC, (uint32_t)s.size() };
+            if (s.size() > (0x7fffffffu / sizeof(WCHAR)) - 1u) return E_OUTOFMEMORY;
+            DWORD flags = 0;
+            pthread_mutex_lock(&o_->mu_);
+            flags = o_->create_flags_;
+            pthread_mutex_unlock(&o_->mu_);
+            DWORD str_bytes = (DWORD)((s.size() + 1) * sizeof(WCHAR));
+            DWORD total_written = 10 * sizeof(DWORD) + str_bytes;
+            DWORD hdr[7] = { total_written + 2, 0, 0, flags, 0, 0, 0 };
+            DWORD prop_hdr[3] = { 1, 11 /* Uri_PROPERTY_RAW_URI */, str_bytes };
             ULONG written = 0;
-            HRESULT hr = pStm->Write(&hdr, sizeof hdr, &written);
+            HRESULT hr = pStm->Write(hdr, sizeof hdr, &written);
             if (err_hr(hr)) return hr;
-            if (!s.empty()) {
-                hr = pStm->Write(s.data(), (ULONG)(s.size() * sizeof(WCHAR)), &written);
-            }
-            return hr;
+            hr = pStm->Write(prop_hdr, sizeof prop_hdr, &written);
+            if (err_hr(hr)) return hr;
+            return pStm->Write(s.c_str(), str_bytes, &written);
         }
         HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) override
         {
@@ -3342,9 +3402,73 @@ class CUriObj final : public IUri_m {
                     tt_SysFreeString(raw);
                 }
             }
-            *pcbSize = 8ULL + (ULONGLONG)len * sizeof(WCHAR);
+            *pcbSize = (ULONGLONG)(10 * sizeof(DWORD)) + (ULONGLONG)(len + 1) * sizeof(WCHAR) + 2ULL;
             return S_OK;
         }
+    };
+
+    struct MarshalSub final : public IMarshal_m {
+        CUriObj *o_;
+        static bool valid_ctx(DWORD dwDestContext, DWORD mshlflags)
+        {
+            return (dwDestContext == 0 /* MSHCTX_LOCAL */ || dwDestContext == 3 /* MSHCTX_INPROC */) &&
+                   mshlflags == 0 /* MSHLFLAGS_NORMAL */;
+        }
+        explicit MarshalSub(CUriObj *o) : o_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return o_->AddRef(); }
+        ULONG WINAPI Release() override { return o_->Release(); }
+        HRESULT WINAPI GetUnmarshalClass(const GUID &, void *, DWORD dwDestContext, void *, DWORD mshlflags, GUID *pCid) override
+        {
+            if (!pCid || !tt_mem_writable(pCid, sizeof(GUID))) return E_POINTER;
+            if (!valid_ctx(dwDestContext, mshlflags)) return E_INVALIDARG;
+            *pCid = CLSID_CUri;
+            return S_OK;
+        }
+        HRESULT WINAPI GetMarshalSizeMax(const GUID &, void *, DWORD dwDestContext, void *, DWORD mshlflags, DWORD *pSize) override
+        {
+            if (!pSize || !tt_mem_writable(pSize, sizeof(DWORD))) return E_POINTER;
+            if (!valid_ctx(dwDestContext, mshlflags)) return E_INVALIDARG;
+            ULONGLONG psize = 0;
+            HRESULT hr = o_->persist_.GetSizeMax(&psize);
+            if (err_hr(hr)) return hr;
+            if (psize > 0x7fffffffu - 2 * sizeof(DWORD)) return E_OUTOFMEMORY;
+            *pSize = (DWORD)(psize + 2 * sizeof(DWORD));
+            return S_OK;
+        }
+        HRESULT WINAPI MarshalInterface(IStream_m *pStm, const GUID &, void *, DWORD dwDestContext, void *, DWORD mshlflags) override
+        {
+            if (!probe_com_obj(pStm)) return E_INVALIDARG;
+            if (!valid_ctx(dwDestContext, mshlflags)) return E_INVALIDARG;
+            ULONGLONG psize = 0;
+            HRESULT hr = o_->persist_.GetSizeMax(&psize);
+            if (err_hr(hr)) return hr;
+            if (psize > 0x7fffffffu - 2 * sizeof(DWORD)) return E_OUTOFMEMORY;
+            DWORD mhdr[2] = { (DWORD)(psize + 2 * sizeof(DWORD)), dwDestContext };
+            ULONG written = 0;
+            hr = pStm->Write(mhdr, sizeof mhdr, &written);
+            if (err_hr(hr)) return hr;
+            return o_->persist_.Save(pStm, FALSE);
+        }
+        HRESULT WINAPI UnmarshalInterface(IStream_m *pStm, const GUID &riid, void **ppv) override
+        {
+            if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+            *ppv = nullptr;
+            if (!probe_com_obj(pStm)) return E_INVALIDARG;
+            DWORD mhdr[2] = {};
+            ULONG got = 0;
+            HRESULT hr = pStm->Read(mhdr, sizeof mhdr, &got);
+            if (err_hr(hr) || got != sizeof mhdr) return err_hr(hr) ? hr : E_FAIL;
+            hr = o_->persist_.Load(pStm);
+            if (err_hr(hr)) return hr;
+            return o_->QueryInterface(riid, ppv);
+        }
+        HRESULT WINAPI ReleaseMarshalData(IStream_m *pStm) override
+        {
+            if (!pStm) return E_POINTER;
+            return S_OK;
+        }
+        HRESULT WINAPI DisconnectObject(DWORD) override { return S_OK; }
     };
 
     struct UriBuilderSub final : public IUriBuilder_m {
@@ -3390,9 +3514,10 @@ class CUriObj final : public IUri_m {
 
     PersistStreamSub persist_;
     UriBuilderSub    builder_sub_;
+    MarshalSub       marshal_sub_;
 
 public:
-    CUriObj() : persist_(this), builder_sub_(this)
+    CUriObj() : persist_(this), builder_sub_(this), marshal_sub_(this)
     {
         auto create_u = lookup_api<HRESULT (WINAPI *)(const WCHAR *, DWORD, ULONG_PTR, IUri_m **)>("urlmon", "CreateUri");
         if (create_u) {
@@ -3422,6 +3547,9 @@ public:
         }
         if (giid == IID_IUriBuilder_m) {
             AddRef(); *ppv = static_cast<IUriBuilder_m *>(&builder_sub_); return S_OK;
+        }
+        if (giid == IID_IMarshal_m) {
+            AddRef(); *ppv = static_cast<IMarshal_m *>(&marshal_sub_); return S_OK;
         }
         return tt_p2_web_uri_qi(this, nullptr, giid, ppv);
     }
@@ -3857,15 +3985,50 @@ public:
             return S_OK;
         }
 
-        /* Network protocols (http/https/ftp/gopher): accept valid scheme URLs cleanly */
+        /* Network protocols (http/https/ftp/gopher): connect via wininet so unreachable hosts fail instead of faking S_OK */
         std::u16string expected = std::u16string(proto_scheme_name(kind_)) + u":";
         if (!starts_with_ci(url, expected.c_str())) return INET_E_INVALID_URL_m;
+        auto iopen = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD)>("wininet", "InternetOpenW");
+        auto isetopt = lookup_api<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD)>("wininet", "InternetSetOptionW");
+        auto iopenurl = lookup_api<HANDLE (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD_PTR)>("wininet", "InternetOpenUrlW");
+        auto iread = lookup_api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *)>("wininet", "InternetReadFile");
+        auto iclose = lookup_api<BOOL (WINAPI *)(HANDLE)>("wininet", "InternetCloseHandle");
+        if (!iopen || !iopenurl || !iread || !iclose) return INET_E_CANNOT_CONNECT_m;
+        static const char16_t kUa[] = u"Mozilla/4.0 (compatible; MSIE 7.0; Windows NT 10.0)";
+        HANDLE hInet = iopen((const WCHAR *)kUa, 0, nullptr, nullptr, 0);
+        if (!hInet) return INET_E_CANNOT_CONNECT_m;
+        if (isetopt) {
+            DWORD to_ms = 2000;
+            isetopt(hInet, 2 /* INTERNET_OPTION_CONNECT_TIMEOUT */, &to_ms, sizeof to_ms);
+            isetopt(hInet, 6 /* INTERNET_OPTION_RECEIVE_TIMEOUT */, &to_ms, sizeof to_ms);
+        }
+        HANDLE hUrl = iopenurl(hInet, (const WCHAR *)url.c_str(), nullptr, 0, 0x80000000u /* INTERNET_FLAG_RELOAD */, 0);
+        if (!hUrl) {
+            iclose(hInet);
+            return INET_E_CANNOT_CONNECT_m;
+        }
+        std::vector<uint8_t> body;
+        uint8_t chunk[16384];
+        bool ok = true;
+        for (;;) {
+            DWORD got = 0;
+            if (!iread(hUrl, chunk, sizeof chunk, &got)) { ok = false; break; }
+            if (got == 0) break;
+            if (body.size() + got > 64u * 1024u * 1024u) { ok = false; break; }
+            body.insert(body.end(), chunk, chunk + got);
+        }
+        iclose(hUrl);
+        iclose(hInet);
+        if (!ok) return INET_E_DOWNLOAD_FAILURE_m;
+        ULONG sz = (ULONG)body.size();
         pthread_mutex_lock(&mu_);
-        data_.clear();
+        data_ = std::move(body);
         pos_ = 0;
         aborted_ = false;
         pthread_mutex_unlock(&mu_);
         if (pOIProtSink) {
+            DWORD fl = BSCF_FIRSTDATANOTIFICATION_m | BSCF_LASTDATANOTIFICATION_m | BSCF_DATAFULLYAVAILABLE_m;
+            pOIProtSink->ReportData(fl, sz, sz);
             pOIProtSink->ReportResult(S_OK, 0, nullptr);
         }
         return S_OK;
