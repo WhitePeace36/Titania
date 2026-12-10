@@ -508,7 +508,7 @@ static WINAPI BOOL tt_VerQueryValueW(const void *block, LPCWSTR sub, void **out,
 static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, UINT *len)
 {
     size_t slen = 0;
-    if (!block || !sub || !out || !tt_mem_readable(block, 6) || !tt_safe_strnlen(sub, 1, 4096, &slen) ||
+    if (!block || !sub || !out || !tt_mem_readable(block, 6) || !tt_safe_strnlen(sub, 1, 4096, &slen) || slen >= 4096 ||
         !tt_mem_writable(out, sizeof *out) || (len && !tt_mem_writable(len, sizeof *len))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;

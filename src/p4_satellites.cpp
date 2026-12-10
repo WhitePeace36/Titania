@@ -1279,7 +1279,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
     HRESULT WINAPI DeleteProp(LPCSTR) override { return MIME_E_NOT_FOUND_; }
     HRESULT WINAPI QueryProp(LPCSTR, LPCSTR, BYTE, BYTE) override { return S_FALSE; }
     HRESULT WINAPI GetTextBody(DWORD, DWORD, IStream_sat **ps, HANDLE *ph) override { if (ps) *ps = nullptr; if (ph) *ph = nullptr; return MIME_E_NO_DATA_; }
-    HRESULT WINAPI SetTextBody(DWORD, DWORD, HANDLE, IStream_sat *, HANDLE *ph) override { if (ph) *ph = nullptr; return S_OK; }
+    HRESULT WINAPI SetTextBody(DWORD, DWORD, HANDLE, IStream_sat *, HANDLE *ph) override { if (ph) *ph = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI AttachObject(const GUID &, void *, HANDLE *ph) override { if (ph) *ph = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI AttachFile(LPCSTR, IStream_sat *, HANDLE *ph) override { if (ph) *ph = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI AttachURL(LPCSTR, LPCSTR, DWORD, IStream_sat *, LPSTR *pc, HANDLE *ph) override { if (pc) *pc = nullptr; if (ph) *ph = nullptr; return E_NOTIMPL; }

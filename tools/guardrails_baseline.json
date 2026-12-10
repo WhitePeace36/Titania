@@ -599,53 +599,9 @@
       "Profile::GetStreamPrioritization"
     ]
   },
-  "ftruncate-mmap-sigbus": {
-    "src/file_map.cpp": [
-      "create_file_mapping_u8"
-    ],
-    "src/loader.cpp": [
-      "relay_alloc_slot"
-    ],
-    "src/loader_builtin.cpp": [
-      "tt_loader::make_stub"
-    ],
-    "src/ntdll_alpc_ext.cpp": [
-      "tt_NtAlpcCreatePortSection"
-    ],
-    "src/xembed.cpp": [
-      "tt_xembed_test_raw"
-    ]
-  },
-  "globallock-bounds": {
-    "src/ole32_lockbytes.cpp": [
-      "HGlobalLockBytes::ReadAt",
-      "HGlobalLockBytes::WriteAt"
-    ]
-  },
   "host-ctype-locale": {
-    "src/combobox.cpp": [
-      "tt_combobox_class_proc:towlower"
-    ],
     "src/comctl32.cpp": [
       "tt_comctl32_register:towlower"
-    ],
-    "src/crypto.cpp": [
-      "wieq:towlower"
-    ],
-    "src/kernel32_ext.cpp": [
-      "tt_GetBinaryTypeW:towlower"
-    ],
-    "src/profile.cpp": [
-      "to_int:towlower"
-    ],
-    "src/shell32_folder.cpp": [
-      "icmp:towlower"
-    ],
-    "src/shelllink.cpp": [
-      "SetPath:towlower"
-    ],
-    "src/syslink.cpp": [
-      "attr:towlower"
     ],
     "src/wic_codecs.cpp": [
       "MatchesMimeType:towlower"
@@ -708,7 +664,6 @@
       "qi:Mesh::QueryInterface"
     ],
     "src/d3dcompiler_link.cpp": [
-      "export:tt_D3DReflectLibrary",
       "qi:LinkingNode::QueryInterface",
       "qi:Module::QueryInterface",
       "qi:ModuleInstance::QueryInterface"
@@ -798,12 +753,7 @@
     "src/mf_ext_asf.cpp": [
       "qi:AsfSink::QueryInterface"
     ],
-    "src/mfbuffer.cpp": [
-      "export:tt_MFCreateVideoSampleAllocator",
-      "export:tt_MFCreateVideoSampleAllocatorEx"
-    ],
     "src/mfdxgi.cpp": [
-      "export:tt_MFCreateDXGISurfaceBuffer",
       "qi:DxgiBuffer::QueryInterface"
     ],
     "src/mfengine.cpp": [
@@ -815,7 +765,6 @@
       "qi:MediaType::QueryInterface"
     ],
     "src/mfsession.cpp": [
-      "export:tt_MFGetService",
       "qi:PresentationClock::QueryInterface",
       "qi:PresentationClock::Rate::QueryInterface",
       "qi:Session::QueryInterface",
@@ -823,7 +772,6 @@
       "qi:Topology::QueryInterface"
     ],
     "src/mfsinks.cpp": [
-      "export:tt_MFCreateVideoRenderer",
       "qi:ClockSink::QueryInterface",
       "qi:Services::QueryInterface",
       "qi:Sink::QueryInterface",
@@ -835,14 +783,9 @@
       "qi:StreamByteStream::QueryInterface"
     ],
     "src/mftransform.cpp": [
-      "export:tt_MFTRegisterLocal",
-      "export:tt_MFTRegisterLocalByCLSID",
       "qi:Transform::QueryInterface"
     ],
     "src/misc.cpp": [
-      "export:tt_CoGetCallContext",
-      "export:tt_CoGetObject",
-      "export:tt_CoGetObjectContext",
       "qi:CallContext::QueryInterface",
       "qi:CallingProcess::QueryInterface",
       "qi:ComContext::QueryInterface"
@@ -856,7 +799,6 @@
       "qi:ThreadMgrImpl::QueryInterface"
     ],
     "src/netprofm.cpp": [
-      "export:tt_netprofm_DllGetClassObject",
       "qi:Container::QueryInterface",
       "qi:CostManager::QueryInterface",
       "qi:Manager::QueryInterface"
@@ -903,7 +845,6 @@
       "qi:OlePictureImpl::QueryInterface"
     ],
     "src/oleaut32_record.cpp": [
-      "export:tt_GetRecordInfoFromGuids",
       "qi:RecordInfo::QueryInterface"
     ],
     "src/oleaut32_typelib.cpp": [
@@ -1095,25 +1036,9 @@
       "qi:UserIdentityObj::QueryInterface",
       "qi:WindowsUpdateAgentInfoObj::QueryInterface"
     ],
-    "src/p4_satellites.cpp": [
-      "qi:GenericClassFactory::QueryInterface",
-      "qi:InetCommObject::QueryInterface",
-      "qi:MimeAllocatorImpl::QueryInterface",
-      "qi:MimeMessageImpl::QueryInterface",
-      "qi:PStoreImpl::QueryInterface",
-      "qi:StillImageImpl::QueryInterface",
-      "qi:VirtualStreamImpl::QueryInterface",
-      "qi:WiaDevMgrImpl::QueryInterface"
-    ],
     "src/propsys.cpp": [
       "qi:PropertyChangeArrayImpl::QueryInterface",
       "qi:SimplePropertyChange::QueryInterface"
-    ],
-    "src/rpcproxy.cpp": [
-      "export:tt_IUnknown_QueryInterface_Proxy",
-      "export:tt_NdrDllGetClassObject",
-      "export:tt_rpc_cstd_buf_IsIIDSupported",
-      "export:tt_rpc_cstd_buf_QueryInterface"
     ],
     "src/rtworkq.cpp": [
       "qi:AsyncResult::QueryInterface",
@@ -1143,7 +1068,6 @@
       "qi:ShellItem2Impl::QueryInterface"
     ],
     "src/shell_ext.cpp": [
-      "export:tt_RoGetAgileReference",
       "qi:AgileRef::QueryInterface",
       "qi:TaskMalloc::QueryInterface"
     ],
@@ -1151,12 +1075,8 @@
       "qi:ShellLink::QueryInterface"
     ],
     "src/shlwapi.cpp": [
-      "export:tt_QISearch",
       "qi:DummyStream::QueryInterface",
       "qi:Stream::QueryInterface"
-    ],
-    "src/shlwapi_assoc.cpp": [
-      "export:tt_AssocCreate"
     ],
     "src/shlwapi_ext.cpp": [
       "qi:PropertyBag::QueryInterface",
@@ -1167,9 +1087,6 @@
     ],
     "src/shlwapi_stream.cpp": [
       "qi:FileStream::QueryInterface"
-    ],
-    "src/taskschd.cpp": [
-      "export:tt_taskschd_DllGetClassObject"
     ],
     "src/uiautomation.cpp": [
       "qi:UiaNode::QueryInterface",
@@ -1189,9 +1106,6 @@
       "qi:EffectFactory::QueryInterface"
     ],
     "src/wic.cpp": [
-      "export:tt_WICConvertBitmapSource",
-      "export:tt_WICCreateBitmapFromSection",
-      "export:tt_WICCreateBitmapFromSectionEx",
       "qi:WicStream::QueryInterface"
     ],
     "src/wic_codecs.cpp": [
@@ -1507,9 +1421,6 @@
     ],
     "src/wic.cpp": [
       "tt_WICMapSchemaToName"
-    ],
-    "src/ws2_32_dns.cpp": [
-      "tt_gethostbyaddr"
     ]
   }
 }

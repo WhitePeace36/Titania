@@ -616,7 +616,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IMILBitmapLock) { AddRef(); *out = static_cast<IMILBitmapLock_ *>(&mil); return S_OK; }
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IMILBitmapLock) { AddRef(); *out = static_cast<IMILBitmapLock_ *>(&mil); return S_OK; }
         return qi(iid, out, { &IID_IWICBitmapLock });
     }
     HRESULT WINAPI GetSize(UINT *w, UINT *h) override;
@@ -682,7 +684,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IMILBitmap || iid == IID_IMILBitmapSource) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IMILBitmap || *piid == IID_IMILBitmapSource) {
             AddRef(); *out = static_cast<IMILBitmap_ *>(&mil); return S_OK;
         }
         return qi(iid, out, { &IID_IWICBitmap, &IID_IWICBitmapSource });
@@ -997,7 +1001,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
     {
         if (!o) return E_POINTER;
-        if (iid == IID_IMILBitmapScaler || iid == IID_IMILBitmapSource) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IMILBitmapScaler || *piid == IID_IMILBitmapSource) {
             AddRef(); *o = static_cast<IMILBitmapScaler_ *>(&mil); return S_OK;
         }
         return qi(iid, o, { &IID_IWICBitmapScaler, &IID_IWICBitmapSource });
@@ -1446,7 +1452,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
     {
         if (!o) return E_POINTER;
-        if (iid == IID_IWICImagingFactory2) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IWICImagingFactory2) {
             AddRef(); *o = static_cast<IWICImagingFactory2_ *>(&fac2); return S_OK;
         }
         return qi(iid, o, { &IID_IWICImagingFactory, &IID_IWICComponentFactory });

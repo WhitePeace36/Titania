@@ -1970,28 +1970,34 @@ HRESULT wic_create_component_info(const GUID &clsid, IWICComponentInfo_ **out)
     *out = nullptr;
     GUID key = clsid;
     if (key == CLSID_WICPngDecoder1 || key == CLSID_WICPngDecoder2) key = CLSID_WICPngDecoder;
-    tt::ScopedLock l(g_ci_cache_lock);
-    for (auto &e : ci_cache())
-        if (e.first == key) { e.second->AddRef(); *out = e.second; return S_OK; }
-    IWICComponentInfo_ *fresh = nullptr;
-    for (const wic_codec &c : codecs)
-        if (*c.clsid == key) {
-            if (c.available && !c.available()) break;
-            if (c.encoder) fresh = new EncoderInfo(&c); else fresh = new DecoderInfo(&c);
-            break;
+    IWICComponentInfo_ *hit = nullptr;
+    {
+        tt::ScopedLock l(g_ci_cache_lock);
+        for (auto &e : ci_cache())
+            if (e.first == key) { hit = e.second; break; }
+        if (!hit) {
+            IWICComponentInfo_ *fresh = nullptr;
+            for (const wic_codec &c : codecs)
+                if (*c.clsid == key) {
+                    if (c.available && !c.available()) break;
+                    if (c.encoder) fresh = new EncoderInfo(&c); else fresh = new DecoderInfo(&c);
+                    break;
+                }
+            if (!fresh && key == CLSID_WICDefaultFormatConverter) fresh = new ConverterInfo();
+            if (!fresh) {
+                if (const wic_pf *pf = wic_pf_find(key)) if (pf->bpp) fresh = new PixelFormatInfo(pf);
+            }
+            if (!fresh) {
+                HRESULT hr = wic_create_metadata_handler_info(key, &fresh);
+                if (FAILED(hr)) return hr;
+            }
+            if (!fresh) return WINCODEC_ERR_COMPONENTNOTFOUND;
+            ci_cache().push_back({ key, fresh });   /* cache owns 1 ref so singleton identity persists */
+            hit = fresh;
         }
-    if (!fresh && key == CLSID_WICDefaultFormatConverter) fresh = new ConverterInfo();
-    if (!fresh) {
-        if (const wic_pf *pf = wic_pf_find(key)) if (pf->bpp) fresh = new PixelFormatInfo(pf);
     }
-    if (!fresh) {
-        HRESULT hr = wic_create_metadata_handler_info(key, &fresh);
-        if (FAILED(hr)) return hr;
-    }
-    if (!fresh) return WINCODEC_ERR_COMPONENTNOTFOUND;
-    ci_cache().push_back({ key, fresh });   /* cache owns 1 ref so singleton identity persists */
-    fresh->AddRef();
-    *out = fresh;
+    hit->AddRef();
+    *out = hit;
     return S_OK;
 }
 

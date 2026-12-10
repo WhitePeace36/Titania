@@ -257,11 +257,10 @@ HGDIOBJ tt_gdi::create_dib_pattern_brush_hglobal(void *g, UINT usage)
     if (!p) return nullptr;
     size_t gsz = 0;
     HGDIOBJ br = nullptr;
-    if (tt_global_size(g, &gsz) && dib_packed_fits(p, gsz, usage))
-        br = tt_CreateDIBPatternBrushPt(p, usage);
-    else
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    bool ok = tt_global_size(g, &gsz) && dib_packed_fits(p, gsz, usage);
+    if (ok) br = tt_CreateDIBPatternBrushPt(p, usage);
     tt_global_unlock(g);
+    if (!ok) tt_set_last_error(ERROR_INVALID_PARAMETER);
     return br;
 }
 static WINAPI HGDIOBJ tt_CreateBrushIndirect(const LOGBRUSH_ *lb)

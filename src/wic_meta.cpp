@@ -512,13 +512,15 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
     {
         if (!o) return E_POINTER;
-        if (iid == IID_WicIPersist || iid == IID_WicIPersistStream || iid == IID_IWICPersistStream) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_WicIPersist || *piid == IID_WicIPersistStream || *piid == IID_IWICPersistStream) {
             AddRef(); *o = static_cast<IWICPersistStream_ *>(&persist); return S_OK;
         }
-        if (iid == IID_IWICStreamProvider) {
+        if (*piid == IID_IWICStreamProvider) {
             AddRef(); *o = static_cast<IWICStreamProvider_ *>(&stream_prov); return S_OK;
         }
-        if (is_writer && iid == IID_IWICMetadataWriter) {
+        if (is_writer && *piid == IID_IWICMetadataWriter) {
             AddRef(); *o = static_cast<IWICMetadataWriter_ *>(this); return S_OK;
         }
         return qi(iid, o, { &IID_IWICMetadataReader });
