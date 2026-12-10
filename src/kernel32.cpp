@@ -100,6 +100,7 @@ DWORD tt_ntstatus_to_dos_error(NTSTATUS s)
         { 0xC00000CC, 67 },   /* BAD_NETWORK_NAME */
         { 0xC00000D4, 17 },   /* NOT_SAME_DEVICE */
         { 0xC00000D9, 232 },  /* PIPE_EMPTY -> NO_DATA */
+        { 0xC00000E8, 1784 }, /* INVALID_USER_BUFFER */
         { 0xC00000EF, 87 }, /* INVALID_PARAMETER_1 */
         { 0xC00000F0, 87 }, /* INVALID_PARAMETER_2 */
         { 0xC00000F1, 87 }, /* INVALID_PARAMETER_3 */
@@ -122,6 +123,7 @@ DWORD tt_ntstatus_to_dos_error(NTSTATUS s)
         { 0xC000014B, 109 },  /* PIPE_BROKEN -> BROKEN_PIPE */
         { 0xC0000184, 31 },   /* INVALID_DEVICE_STATE -> GEN_FAILURE */
         { 0xC0000194, 1131 }, /* POSSIBLE_DEADLOCK */
+        { 0xC0000206, 1784 }, /* INVALID_BUFFER_SIZE -> INVALID_USER_BUFFER */
         { 0xC000020A, 52 },   /* ADDRESS_ALREADY_EXISTS -> DUP_NAME */
         { 0xC000020C, 64 },   /* CONNECTION_DISCONNECTED -> NETNAME_DELETED */
         { 0xC000020D, 64 },   /* CONNECTION_RESET -> NETNAME_DELETED */

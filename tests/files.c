@@ -2420,7 +2420,7 @@ static int test_reparse_points(void)
         RPCHECK(GetFileInformationByHandle(h, &bi) && bi.dwFileAttributes == 0x410 && !bi.nFileSizeLow && !bi.nFileSizeHigh);
         RPCHECK(GetFileInformationByHandleEx(h, FileStandardInfo, &si, sizeof si) && si.Directory && !si.EndOfFile.QuadPart);
         SetLastError(0xdeadbeef);
-        RPCHECK(!rp_get(h, NULL, 0, &got) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+        RPCHECK(!rp_get(h, NULL, 0, &got) && GetLastError() == ERROR_INVALID_USER_BUFFER);
         SetLastError(0xdeadbeef);
         RPCHECK(!rp_get(h, rp, 7, &got) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
         SetLastError(0xdeadbeef);

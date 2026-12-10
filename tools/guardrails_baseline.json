@@ -1,11 +1,6 @@
 {
   "_comment": "Tracked pre-existing burn-down baseline on 1ade537b for guardrails checks 11-18. Remove entries as findings are fixed; `tools/audit_guardrails.py --no-obj --strict` reports stale entries.",
   "com-release-under-lock": {
-    "src/audio.cpp": [
-      "AudioClient::GetService",
-      "post_volume_event",
-      "session_notify"
-    ],
     "src/coremessaging.cpp": [
       "DispatcherQueueImpl::request_shutdown"
     ],
@@ -17,9 +12,6 @@
       "AllocNotify::AdviseSurfaceAllocator",
       "AllocNotify::SetD3DDevice"
     ],
-    "src/dsound.cpp": [
-      "Buffer::GetObjectInPath"
-    ],
     "src/dsound_ds.cpp": [
       "DSound::CreateSoundBuffer"
     ],
@@ -28,15 +20,6 @@
     ],
     "src/dwrite_fontset.cpp": [
       "FontFaceReference::ensure_file"
-    ],
-    "src/dxcore.cpp": [
-      "DXCoreAdapterFactoryImpl::GetAdapterByLuid",
-      "DXCoreAdapterListImpl::GetAdapter"
-    ],
-    "src/fusion.cpp": [
-      "ApplicationContextImpl::GetContextNameObject",
-      "AssemblyEnumImpl::Clone",
-      "AssemblyEnumImpl::GetNextAssembly"
     ],
     "src/mf_ext.cpp": [
       "AggregateSource::CreatePresentationDescriptor",
@@ -99,16 +82,9 @@
     "src/ole32_ext.cpp": [
       "DataCache::ensure_slot_box"
     ],
-    "src/oleaut32_typelib.cpp": [
-      "TypeInfoImpl::build_disp"
-    ],
     "src/oleclip.cpp": [
       "clip_wndproc",
       "tt_OleFlushClipboard"
-    ],
-    "src/oledrag.cpp": [
-      "target_of",
-      "tt_RegisterDragDrop"
     ],
     "src/p123_com_classes.cpp": [
       "SharedPropertyGroupManagerObj::CreatePropertyGroup",
@@ -148,40 +124,12 @@
       "tt_SHAddFromPropSheetExtArray",
       "tt_SHReplaceFromPropSheetExtArray"
     ],
-    "src/shell_ext.cpp": [
-      "tt_SHGetPropertyStoreForWindow"
-    ],
     "src/uiautomation.cpp": [
       "acquire_node",
       "acquire_node_from_com_element"
     ],
     "src/video_device_handles.cpp": [
       "VideoDeviceHandles::device"
-    ],
-    "src/wgi.cpp": [
-      "Dev::ff_motor",
-      "add_handler",
-      "fire",
-      "from_controller",
-      "list_view",
-      "reconcile"
-    ],
-    "src/wgi_ff.cpp": [
-      "AsyncOp::get_Completed"
-    ],
-    "src/wmi.cpp": [
-      "HiPerfEnum::AddObjects",
-      "HiPerfEnum::GetObjects",
-      "Refresher::Refresh",
-      "Refresher::add_enum",
-      "Refresher::add_object_by_path",
-      "Refresher::add_object_by_template",
-      "Refresher::add_refresher"
-    ],
-    "src/wmvcore.cpp": [
-      "SyncReader::GetNextSample",
-      "SyncReader::SetAllocateForOutput",
-      "SyncReader::SetAllocateForStream"
     ]
   },
   "fake-ok-null-out": {
@@ -193,16 +141,9 @@
       "AMMultiMediaStreamImpl::GetEndOfStreamEventHandle",
       "DeviceMonikerImpl::Enum"
     ],
-    "src/hlink.cpp": [
-      "ExtServHttpTearoff::OnResponse"
-    ],
     "src/hnetcfg.cpp": [
       "UPnPNAT::get_DynamicPortMappingCollection",
       "UPnPNAT::get_StaticPortMappingCollection"
-    ],
-    "src/mapi32.cpp": [
-      "IPropDataImpl::GetLastError",
-      "IPropDataImpl::HrAddObjProps"
     ],
     "src/mscms.cpp": [
       "tt_ColorCplLoadAssociationList"
@@ -214,9 +155,6 @@
     "src/ole32_moniker.cpp": [
       "MonikerBase::Enum",
       "PointerMoniker::Enum"
-    ],
-    "src/oleaut32_typelib.cpp": [
-      "TypeInfoImpl::GetMops"
     ],
     "src/p123_com_classes.cpp": [
       "NewMonikerObj::Enum",
@@ -232,10 +170,6 @@
       "SearchResultObj::get_Warnings",
       "SpeechVoiceTearOff::get_AudioOutput",
       "SpeechVoiceTearOff::get_AudioOutputStream"
-    ],
-    "src/p4_satellites.cpp": [
-      "PStoreImpl::ReadAccessRuleset",
-      "WiaDevMgrImpl::RegisterEventCallbackInterface"
     ],
     "src/shell32_fs.cpp": [
       "ClassMonikerImpl::Enum"
@@ -253,18 +187,6 @@
     ],
     "src/urlmon.cpp": [
       "UrlMoniker::Enum"
-    ],
-    "src/wgi.cpp": [
-      "Battery::TryGetBatteryReport",
-      "ControllerPart::get_User"
-    ],
-    "src/winrt.cpp": [
-      "RestrictedError::GetHelpFile",
-      "RestrictedError::GetSource",
-      "RestrictedTearOff::GetReference"
-    ],
-    "src/wmvcore.cpp": [
-      "Profile::GetStreamPrioritization"
     ]
   },
   "refguid-null-ub": {
@@ -274,23 +196,12 @@
     "src/atl.cpp": [
       "qi:AxHostWindow::QueryInterface"
     ],
-    "src/avifil32.cpp": [
-      "qi:AviClassFactory::QueryInterface",
-      "qi:AviGetFrameImpl::QueryInterface",
-      "qi:CompressedStreamImpl::QueryInterface",
-      "qi:EditableStreamImpl::QueryInterface",
-      "qi:MemoryStreamImpl::QueryInterface",
-      "qi:TmpFileImpl::QueryInterface"
-    ],
     "src/com_runtime.cpp": [
       "qi:RunningObjectTable::QueryInterface"
     ],
     "src/combase_internal_ext.cpp": [
       "qi:AggIdHandler::QueryInterface",
       "qi:StdIdentityHandler::QueryInterface"
-    ],
-    "src/d2d1.cpp": [
-      "qi:Factory::QueryInterface"
     ],
     "src/d2d1_effect.cpp": [
       "qi:Effect::QueryInterface"
@@ -310,11 +221,6 @@
     "src/d2d1_mesh.cpp": [
       "qi:Mesh::QueryInterface"
     ],
-    "src/d3dcompiler_link.cpp": [
-      "qi:LinkingNode::QueryInterface",
-      "qi:Module::QueryInterface",
-      "qi:ModuleInstance::QueryInterface"
-    ],
     "src/dcomp.cpp": [
       "qi:Surface::QueryInterface",
       "qi:SwapChain::QueryInterface"
@@ -331,49 +237,17 @@
     "src/dshow.h": [
       "qi:InnerUnk::QueryInterface"
     ],
-    "src/dsound.cpp": [
-      "qi:Buffer::QueryInterface",
-      "qi:BufferConfig::QueryInterface",
-      "qi:BufferConfigDmObj::QueryInterface"
-    ],
-    "src/dsound_capture.cpp": [
-      "qi:CaptureBuffer::QueryInterface",
-      "qi:DSoundCapture::QueryInterface",
-      "qi:FullDuplex::QueryInterface"
-    ],
     "src/dsound_internal.h": [
       "qi:DSound::QueryInterface"
     ],
     "src/dwrite.cpp": [
       "qi:FontFamilyObj::QueryInterface"
     ],
-    "src/dxcore.cpp": [
-      "qi:DXCoreAdapterFactoryImpl::QueryInterface",
-      "qi:DXCoreAdapterImpl::QueryInterface",
-      "qi:DXCoreAdapterListImpl::QueryInterface"
-    ],
     "src/dxva2.cpp": [
       "qi:ProcessorService::QueryInterface"
     ],
     "src/explorer.cpp": [
       "qi:Factory::QueryInterface"
-    ],
-    "src/hlink.cpp": [
-      "qi:ExtensionServicesObj::QueryInterface",
-      "qi:StdHlink::QueryInterface"
-    ],
-    "src/mapi32.cpp": [
-      "qi:IPropDataImpl::QueryInterface",
-      "qi:MapiAdviseSinkWrapper::QueryInterface",
-      "qi:MapiDefaultMalloc::QueryInterface",
-      "qi:MapiMemoryStream::QueryInterface",
-      "qi:MapiProgressWrapper::QueryInterface"
-    ],
-    "src/marshal.cpp": [
-      "qi:FtmInner::QueryInterface",
-      "qi:Ole32PSFactoryBuffer::QueryInterface",
-      "qi:Ole32ProxyBuffer::QueryInterface",
-      "qi:Ole32StubBuffer::QueryInterface"
     ],
     "src/mf_ext.cpp": [
       "qi:TranscodeSinkActivate::QueryInterface"
@@ -424,20 +298,8 @@
     "src/ole32_storage.cpp": [
       "qi:Storage::QueryInterface"
     ],
-    "src/oleaut32.cpp": [
-      "qi:ErrorInfoImpl::QueryInterface"
-    ],
     "src/oleaut32_record.cpp": [
       "qi:RecordInfo::QueryInterface"
-    ],
-    "src/oleaut32_typelib.cpp": [
-      "qi:StdDispInner::QueryInterface",
-      "qi:TypeCompImpl::QueryInterface",
-      "qi:TypeInfoImpl::QueryInterface",
-      "qi:TypeLibImpl::QueryInterface"
-    ],
-    "src/oledrag.cpp": [
-      "qi:DragHelper::QueryInterface"
     ],
     "src/orpc.cpp": [
       "qi:ChannelBase::QueryInterface"
@@ -548,17 +410,6 @@
       "qi:AsyncResult::QueryInterface",
       "qi:MmcssOp::QueryInterface"
     ],
-    "src/shcore_ext.cpp": [
-      "qi:CompletedBoolOp::QueryInterface",
-      "qi:CompletedBufOp::QueryInterface",
-      "qi:CompletedU32Op::QueryInterface",
-      "qi:MemWinRtBuffer::QueryInterface",
-      "qi:PositionedInputStream::QueryInterface",
-      "qi:PositionedOutputStream::QueryInterface",
-      "qi:RandomAccessStreamObj::QueryInterface",
-      "qi:StreamOverRas::QueryInterface",
-      "qi:SyncCompletedWaiter::QueryInterface"
-    ],
     "src/shdocvw.cpp": [
       "qi:InternetShortcut::QueryInterface"
     ],
@@ -570,10 +421,6 @@
     ],
     "src/shell32_pidl.cpp": [
       "qi:ShellItem2Impl::QueryInterface"
-    ],
-    "src/shell_ext.cpp": [
-      "qi:AgileRef::QueryInterface",
-      "qi:TaskMalloc::QueryInterface"
     ],
     "src/shlwapi.cpp": [
       "qi:DummyStream::QueryInterface",
@@ -600,11 +447,6 @@
       "qi:UrlMoniker::QueryInterface",
       "qi:UrlMonikerUriContainer::QueryInterface"
     ],
-    "src/wgi_ff.cpp": [
-      "qi:AsyncOp::QueryInterface",
-      "qi:Effect::QueryInterface",
-      "qi:EffectFactory::QueryInterface"
-    ],
     "src/wic.cpp": [
       "qi:WicStream::QueryInterface"
     ],
@@ -627,15 +469,6 @@
     ],
     "src/winmm_wave.cpp": [
       "qi:MixerEvents::QueryInterface"
-    ],
-    "src/winrt.cpp": [
-      "qi:RestrictedError::QueryInterface"
-    ],
-    "src/wmvcore.cpp": [
-      "qi:AsyncReader::QueryInterface",
-      "qi:Editor::QueryInterface",
-      "qi:StreamConfig::QueryInterface",
-      "qi:SyncReader::QueryInterface"
     ]
   },
   "unchecked-winapi-deref": {
@@ -644,59 +477,15 @@
       "tt_CertVerifyTimeValidity",
       "tt_CertVerifyValidityNesting"
     ],
-    "src/d2d1.cpp": [
-      "tt_D2D1MakeRotateMatrix",
-      "tt_D2D1MakeSkewMatrix"
-    ],
     "src/dpa.cpp": [
       "tt_DSA_GetItem"
-    ],
-    "src/file.cpp": [
-      "tt_CreatePipe",
-      "tt_GetFileInformationByHandle",
-      "tt_GetFileSizeEx"
-    ],
-    "src/file_path.cpp": [
-      "tt_FindFirstFileA",
-      "tt_FindFirstFileW",
-      "tt_GetCurrentDirectoryW",
-      "tt_GetLongPathNameW"
-    ],
-    "src/gdiplus_brush.cpp": [
-      "tt_GdipRotateLineTransform",
-      "tt_GdipRotatePathGradientTransform",
-      "tt_GdipScaleLineTransform",
-      "tt_GdipScalePathGradientTransform",
-      "tt_GdipTranslateLineTransform",
-      "tt_GdipTranslatePathGradientTransform"
     ],
     "src/gdiplus_metafile.cpp": [
       "tt_GdipConvertToEmfPlusToFile",
       "tt_GdipConvertToEmfPlusToStream"
     ],
-    "src/kernel32_ext.cpp": [
-      "tt_GetCurrentThreadStackLimits",
-      "tt_InitializeProcThreadAttributeList",
-      "tt_K32GetModuleBaseNameA",
-      "tt_K32GetModuleBaseNameW",
-      "tt_K32GetModuleFileNameExA",
-      "tt_K32GetModuleFileNameExW"
-    ],
     "src/kernel32_more.cpp": [
       "tt_RtlInitString"
-    ],
-    "src/kernel32_sysinfo.cpp": [
-      "tt_GetUserNameA",
-      "tt_GetUserNameW",
-      "tt_GetVersionExA",
-      "tt_GetVersionExW",
-      "tt_RtlGetVersion"
-    ],
-    "src/loader_api.cpp": [
-      "tt_GetModuleFileNameA",
-      "tt_GetModuleFileNameW",
-      "tt_ResolveDelayLoadedAPI",
-      "tt_RtlGetUnloadEventTraceEx"
     ],
     "src/mfformat.cpp": [
       "tt_MFCopyImage"
@@ -704,83 +493,17 @@
     "src/mssign32.cpp": [
       "tt_PvkPrivateKeyAcquireContextFromMemoryA"
     ],
-    "src/ndr_ext.cpp": [
-      "tt_NdrProxyInitialize",
-      "tt_NdrXmitOrRepAsBufferSize",
-      "tt_NdrXmitOrRepAsFree",
-      "tt_NdrXmitOrRepAsMarshall",
-      "tt_NdrXmitOrRepAsUnmarshall",
-      "tt_rpc_ndr_sbuf_Initialize"
-    ],
-    "src/ntdll.cpp": [
-      "tt_RtlAppendUnicodeStringToString",
-      "tt_RtlAppendUnicodeToString",
-      "tt_RtlCompareUnicodeString",
-      "tt_RtlCopyUnicodeString",
-      "tt_RtlCreateUnicodeString",
-      "tt_RtlEqualUnicodeString",
-      "tt_RtlInitAnsiString"
-    ],
     "src/ntdll_ldr.cpp": [
       "tt_LdrProcessRelocationBlock"
-    ],
-    "src/ntdll_sec_ext.cpp": [
-      "tt_RtlGetControlSecurityDescriptor",
-      "tt_RtlGetDaclSecurityDescriptor",
-      "tt_RtlGetGroupSecurityDescriptor",
-      "tt_RtlGetOwnerSecurityDescriptor",
-      "tt_RtlGetSaclSecurityDescriptor",
-      "tt_RtlSetDaclSecurityDescriptor",
-      "tt_RtlSetGroupSecurityDescriptor",
-      "tt_RtlSetOwnerSecurityDescriptor",
-      "tt_RtlSetSaclSecurityDescriptor"
-    ],
-    "src/oleaut32.cpp": [
-      "tt_SafeArrayAllocDescriptorEx",
-      "tt_SafeArrayGetElement",
-      "tt_SafeArrayPtrOfIndex",
-      "tt_SafeArrayPutElement",
-      "tt_SysReAllocStringLen",
-      "tt_VarR8FromI4",
-      "tt_VariantTimeToDosDateTime"
     ],
     "src/oleaut32_num.cpp": [
       "tt_VarI4FromDec"
     ],
-    "src/p4_satellites.cpp": [
-      "tt_wminet_BeginEnumeration",
-      "tt_wminet_BeginMethodEnumeration",
-      "tt_wminet_Delete",
-      "tt_wminet_EndMethodEnumeration",
-      "tt_wminet_Get",
-      "tt_wminet_GetMethod",
-      "tt_wminet_GetMethodQualifierSet",
-      "tt_wminet_GetNames",
-      "tt_wminet_GetObjectText",
-      "tt_wminet_GetPropertyQualifierSet",
-      "tt_wminet_Next",
-      "tt_wminet_NextMethod",
-      "tt_wminet_Put",
-      "tt_wminet_QualifierSet_Get"
-    ],
     "src/pipe.cpp": [
       "tt_GetNamedPipeClientSessionId"
     ],
-    "src/process_env.cpp": [
-      "tt_GetEnvironmentVariableA",
-      "tt_GetEnvironmentVariableW",
-      "tt_GetStartupInfoA"
-    ],
     "src/process_suspend.cpp": [
       "tt_GetExitCodeThread"
-    ],
-    "src/rtl.cpp": [
-      "tt_RtlClearAllBits",
-      "tt_RtlInitializeBitMap",
-      "tt_RtlNumberOfClearBits",
-      "tt_RtlRandomEx",
-      "tt_RtlSetAllBits",
-      "tt_RtlUniform"
     ],
     "src/rtl_path.cpp": [
       "tt_RtlGetCurrentDirectory_U"
@@ -807,13 +530,6 @@
     ],
     "src/user32_display.cpp": [
       "tt_EnumDisplaySettingsA"
-    ],
-    "src/user32_geom.cpp": [
-      "tt_AdjustWindowRectEx",
-      "tt_ClientToScreen",
-      "tt_GetClientRect",
-      "tt_GetWindowRect",
-      "tt_ScreenToClient"
     ],
     "src/user32_input.cpp": [
       "tt_GetClipCursor"
