@@ -25,6 +25,9 @@ cut -f2 census.txt | build32/titania --resolve        # the same for the 32-bit 
 
 ### Behaviour: Wine's conformance tests
 
+`make conformance` ([CONFORMANCE.md](CONFORMANCE.md)) runs the tests imported into `tests/conformance/` and compares with
+the expected results. The scripts here build the tests of any Wine checkout, with Wine's own configure and make:
+
 ```sh
 gen/wtest/build.sh [dll ...]                          # cross-compiles dlls/<dll>/tests, default gen/wtest/core.txt
 gen/wtest/run.py run --titania build/titania --arch x86_64 --out DIR [dll[:unit] ...]
@@ -33,7 +36,7 @@ gen/wtest/run.py run ... --hosts FILE ws2_32:protocol    # FILE as /etc/hosts: u
 gen/wtest/run.py compare OLD/results-x86_64.tsv DIR/results-x86_64.tsv       # regressions and fixes only
 ```
 
-- Wine's tests are LGPL and stay outside the repository: `build.sh` configures the Wine checkout (`WTEST_WINE`)
+- `build.sh` configures the Wine checkout (`WTEST_WINE`)
   out of tree with mingw in `WTEST_OUT` (default `~/.cache/titania-wtest`) and builds only the test executables.
   `build.sh` and `run.py` must see the same `WTEST_OUT`.
 - One process per unit with `WINETEST_PLATFORM=windows`: `todo_wine` is off, so a failure is a difference from

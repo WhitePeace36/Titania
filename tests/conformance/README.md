@@ -1,0 +1,7 @@
+# Conformance tests
+
+- `wine/`: Wine's conformance tests and what building them needs, imported unchanged by `gen/conformance/import.py` from
+  the Wine version named in `wine/IMPORTED`. LGPL-2.1-or-later (`wine/COPYING.LIB`; every file keeps its header).
+- `include/`: Titania's version of Wine's `wine/test.h` and Wine's generated `rmxftmpl.h` (LGPL-2.1-or-later).
+- `titania/<dll>/<unit>.c`: Titania's own units (GPL-2.0-only, as the rest of Titania).
+- `expected-<arch>.tsv`, `flaky.txt`, `status.txt`: expected results, see `docs/CONFORMANCE.md`.

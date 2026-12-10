@@ -76,6 +76,10 @@ docs/*                  NONE
 gen/missing/*           NONE
 gen/wtest/*             NONE
 gen/corpus.sh           NONE
+# the conformance tests have their own selection: make conformance DLL=changed
+gen/conformance/*       NONE
+tests/conformance/*     NONE
+.gitattributes          NONE
 tools/*                 NONE
 LICENSE                 NONE
 .gitignore              NONE

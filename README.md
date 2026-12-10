@@ -361,6 +361,9 @@ dxvk-nvapi (MIT) and d7vk (Zlib; source at [github.com/WinterSnowfall/d7vk](http
 the last two have their `LICENSE` installed next to them. The 32-bit FFmpeg is built with libx264
 (`--enable-gpl`): GPL-2.0-or-later, compatible with Titania's GPL-2.0-only; its sources are the
 pinned FFmpeg release and x264 commit named in its `VERSION` file.
+The conformance tests imported from Wine (`tests/conformance/wine/`, with Titania's version of Wine's `wine/test.h` in
+`tests/conformance/include/`) are LGPL-2.1-or-later; their license is `tests/conformance/wine/COPYING.LIB`. They are
+not part of the built or installed runtime.
 
 ## Notes
 

@@ -3,7 +3,7 @@
 # usage: gen/wtest/build.sh [dll ...]        (default: the core list in gen/wtest/core.txt)
 # The Wine checkout ($WTEST_WINE) is only read: an out-of-tree mingw configure in $WTEST_OUT/wine-build, then
 # only the <dll>_test.exe targets (make pulls in the tools, import libraries, IDL headers and helper DLLs they need).
-# Wine's tests are LGPL: sources and binaries stay outside this repository.
+# For tests of a Wine version other than the imported one (tests/conformance/wine, "make conformance").
 set -eu
 G=$(cd "$(dirname "$0")" && pwd)
 WINE=${WTEST_WINE:-$HOME/Projects/titania-deps/wine-upstream/src}

@@ -29,6 +29,7 @@ SUMMARY = re.compile(r'^[0-9a-f]+:(\w+):\S* ?(\d+) tests executed \((\d+) marked
 CAUSE = re.compile(r'^.*(unhandled exception|unimplemented[: ]|Segmentation fault|'
                    r'SIGSEGV|SIGABRT|SIGILL|SIGBUS|Aborted|stack overflow|Assertion).*$', re.M)
 NO_COMPOSITOR = 'wtest: no compositor after 5 s'
+LOG_MAX = 64 << 20    # bytes: a unit that prints more is stopped, as by the timeout
 
 # What winetest sets for its children (programs/winetest/main.c), with the platform pinned: wine/test.h takes
 # WINETEST_PLATFORM first and only then probes ntdll for wine_server_call. "windows" turns todo_wine/flaky_wine off
@@ -121,15 +122,18 @@ def run_unit(args, dll, unit, exe):
         p = subprocess.Popen(args.scope + sandbox(args.titania, exe, unit, not args.headless, args.hosts),
                              stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
         RUNNING.add(p)
-        try:
-            code = p.wait(args.timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            kill(p)
-            code = p.wait()
+        code = None
+        while code is None:
+            try:
+                code = p.wait(min(1, args.timeout))
+            except subprocess.TimeoutExpired:
+                if time.time() - start >= args.timeout or os.path.getsize(log) > LOG_MAX:
+                    timed_out = True
+                    kill(p)
+                    code = p.wait()
         RUNNING.discard(p)
     with open(log, errors='replace') as f:
-        text = f.read()
+        text = f.read(LOG_MAX)
     row = (dll, unit) + parse(text, unit, timed_out, code)
     return row[:7] + ('%.1f' % (time.time() - start), row[7])
 
