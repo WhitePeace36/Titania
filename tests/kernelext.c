@@ -2165,10 +2165,17 @@ static void test_commit_figures(void)
     CHECK(pi.SystemCache == (20000 + 100000) / 4);
     CHECK(pi.KernelPaged == 8000 / 4 && pi.KernelNonpaged == 4000 / 4 && pi.KernelTotal == (8000 + 4000) / 4);
     /* bug: ThreadCount was the process count (Guild Wars 2 logged "ProcessCount: 1945 ThreadCount: 1945"), and
-     * HandleCount a canned 1000. This process alone has several threads, so the machine has more threads than
-     * processes. */
+     * HandleCount a canned 1000. They count what the process lists show (topic 581; bug: the whole host's, hundreds next
+     * to lists of two), so a thread more here is one more there (the counts are kept for a second). */
     printf("processes %lu threads %lu handles %lu\n", pi.ProcessCount, pi.ThreadCount, pi.HandleCount);
-    CHECK(pi.ProcessCount > 1 && pi.ThreadCount > pi.ProcessCount && pi.HandleCount > 0 && pi.HandleCount != 1000);
+    CHECK(pi.ProcessCount >= 1 && pi.ProcessCount < 20 && pi.ThreadCount >= pi.ProcessCount && pi.HandleCount > 0 && pi.HandleCount != 1000);
+    {
+        PERFORMANCE_INFORMATION p2 = { sizeof p2 };
+        HANDLE t = CreateThread(NULL, 0, (LPTHREAD_START_ROUTINE)(void *)Sleep, (void *)(ULONG_PTR)3000, 0, NULL);
+        Sleep(1200);
+        CHECK(GetPerformanceInfo(&p2, sizeof p2) && p2.ThreadCount == pi.ThreadCount + 1 && p2.HandleCount > pi.HandleCount);
+        WaitForSingleObject(t, 5000); CloseHandle(t);
+    }
     /* failing case: a short buffer */
     { PERFORMANCE_INFORMATION s = { 0 }; SetLastError(0xdead);
       CHECK(!GetPerformanceInfo(&s, sizeof s - 1) && GetLastError() == ERROR_BAD_LENGTH && s.cb == 0); }
