@@ -533,6 +533,7 @@ static void surface_unmap(VkSurfaceKHR s) { pthread_mutex_lock(&vk_lock); for (i
  * for a NULL or dead HWND, then report it lost to the capability queries and refuse swapchains on it */
 static bool surface_is_windowless(VkSurfaceKHR s)
 {
+    if (!s) return false;
     bool local = false; HWND h = NULL;
     pthread_mutex_lock(&vk_lock);
     for (int i = 0; i < 256; i++) if (surfaces[i].surface == s) { local = !surfaces[i].remote && !surfaces[i].wayland; h = surfaces[i].hwnd; break; }
@@ -553,14 +554,17 @@ static void wsi_top_changed(void);
 static WINAPI VkResult tt_vkCreateWin32SurfaceKHR(VkInstance inst, const VkWin32SurfaceCreateInfoKHR_ *info, const VkAllocationCallbacks *a, VkSurfaceKHR *out)
 {
     (void)a;
-    if (!info || !out) return VK_ERROR_INITIALIZATION_FAILED;
-    tt_window *w = tt_window_get(info->hwnd);
-    if ((!w && tt_xwin_owner(info->hwnd, NULL)) || (w && tt_xembed_host(info->hwnd))) {   /* another process's window, or ours embedded in one: a headless surface, Titania's swapchains */
+    void *hp = NULL;
+    if (!info || !out || !tt_peek_ptr(&info->hwnd, &hp))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    HWND hwnd = (HWND)hp;
+    tt_window *w = tt_window_get(hwnd);
+    if ((!w && tt_xwin_owner(hwnd, NULL)) || (w && tt_xembed_host(hwnd))) {   /* another process's window, or ours embedded in one: a headless surface, Titania's swapchains */
         VkHeadlessSurfaceCreateInfoEXT ci = { VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT, NULL, 0 };
         PFN_vkCreateHeadlessSurfaceEXT f = (PFN_vkCreateHeadlessSurfaceEXT)host_gipa_live(inst, "vkCreateHeadlessSurfaceEXT");
         VkResult r = f ? f(inst, &ci, NULL, out) : VK_ERROR_EXTENSION_NOT_PRESENT;
-        if (r == VK_SUCCESS) surface_map(*out, info->hwnd, NULL, true);
-        TT_TRACE("vkCreateWin32SurfaceKHR(hwnd=%p) -> another process's window, result %d\n", info->hwnd, r);
+        if (r == VK_SUCCESS) surface_map(*out, hwnd, NULL, true);
+        TT_TRACE("vkCreateWin32SurfaceKHR(hwnd=%p) -> another process's window, result %d\n", hwnd, r);
         return r;
     }
     void *display = NULL;
@@ -575,10 +579,10 @@ static WINAPI VkResult tt_vkCreateWin32SurfaceKHR(VkInstance inst, const VkWin32
         PFN_vkCreateHeadlessSurfaceEXT f = (PFN_vkCreateHeadlessSurfaceEXT)host_gipa_live(inst, "vkCreateHeadlessSurfaceEXT");
         r = f ? f(inst, &ci, NULL, out) : VK_ERROR_EXTENSION_NOT_PRESENT;
     }
-    if (r == VK_SUCCESS) surface_map(*out, info->hwnd, wls);
+    if (r == VK_SUCCESS) surface_map(*out, hwnd, wls);
     else if (wls) tt_wl_vulkan_surface_gone(w->wl, wls);
     if (wls) wsi_top_changed();   /* a new content surface may be on top */
-    TT_TRACE("vkCreateWin32SurfaceKHR(hwnd=%p) -> %s surface, result %d\n", info->hwnd, wls ? "wayland" : "headless", r);
+    TT_TRACE("vkCreateWin32SurfaceKHR(hwnd=%p) -> %s surface, result %d\n", hwnd, wls ? "wayland" : "headless", r);
     return r;
 }
 

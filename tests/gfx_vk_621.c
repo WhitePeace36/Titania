@@ -242,6 +242,17 @@ static void test_d2d1_gdi_interop(void)
                 CHECK(hr == S_OK, "GDI HwndRT ReleaseDC hr=%#lx", (unsigned long)hr);
                 hr = d2d_rt_end(hrt, NULL, NULL);
                 CHECK(hr == S_OK, "GDI HwndRT EndDraw hr=%#lx", (unsigned long)hr);
+                /* M1: Resize must preserve GDI_COMPATIBLE */
+                typedef HRESULT (WINAPI *resize_t)(void *, const T_D2D1_SIZE_U *);
+                T_D2D1_SIZE_U newsz = { 48, 48 };
+                hr = ((resize_t *)(*(void ***)hrt))[58](hrt, &newsz);
+                CHECK(hr == S_OK, "GDI HwndRT Resize hr=%#lx", (unsigned long)hr);
+                d2d_rt_begin(hrt);
+                hdc = NULL;
+                hr = interop->vtbl->GetDC(interop, T_D2D1_DC_INIT_COPY, &hdc);
+                CHECK(hr == S_OK && hdc != NULL, "GDI HwndRT GetDC after Resize hr=%#lx", (unsigned long)hr);
+                if (SUCCEEDED(hr)) CHECK(interop->vtbl->ReleaseDC(interop, NULL) == S_OK, "ReleaseDC after Resize");
+                CHECK(d2d_rt_end(hrt, NULL, NULL) == S_OK, "EndDraw after Resize");
                 interop->vtbl->Release(interop);
             }
             IUnknown_Release(hrt);
@@ -394,6 +405,24 @@ static void test_d3drm_load(void)
     hr = mb_load(mb, &mem, NULL, T_D3DRMLOAD_MEMORY, NULL, NULL);
     CHECK(hr == T_D3DRMERR_NOTFOUND, "Load(no_mesh) hr=%#lx expected NOTFOUND", (unsigned long)hr);
 
+    /* H1/H3/L1: NaN count, amplified nfaces count, bad xof version bytes must fail BADFILE cleanly */
+    static char data_nan[] = "xof 0302txt 0032 Mesh { 0; +nan; }";
+    mem.lpMemory = data_nan; mem.dSize = (DWORD)strlen(data_nan);
+    CHECK(mb_load(mb, &mem, NULL, T_D3DRMLOAD_MEMORY, NULL, NULL) == T_D3DRMERR_BADFILE, "Load(+nan)");
+    static char data_amp[] = "xof 0302txt 0032 Mesh { 0; 1048576; }";
+    mem.lpMemory = data_amp; mem.dSize = (DWORD)strlen(data_amp);
+    CHECK(mb_load(mb, &mem, NULL, T_D3DRMLOAD_MEMORY, NULL, NULL) == T_D3DRMERR_BADFILE, "Load(1M faces)");
+    static char data_badhdr[] = "xof XXXXtxt 0032 Mesh { 0; 0; }";
+    mem.lpMemory = data_badhdr; mem.dSize = (DWORD)strlen(data_badhdr);
+    CHECK(mb_load(mb, &mem, NULL, T_D3DRMLOAD_MEMORY, NULL, NULL) == T_D3DRMERR_BADFILE, "Load(bad xof ver)");
+    /* H2: binary template token with wraparound string length 0xFFFFFFF0 must reject cleanly */
+    BYTE bin_wrap[40];
+    memcpy(bin_wrap, "xof 0302bin 0032", 16);
+    BYTE *bwp = bin_wrap + 16;
+    put_u16(&bwp, 31); put_u16(&bwp, 10); put_u16(&bwp, 1); put_u32(&bwp, 0xFFFFFFF0u); put_u16(&bwp, 11);
+    mem.lpMemory = bin_wrap; mem.dSize = (DWORD)(bwp - bin_wrap);
+    CHECK(mb_load(mb, &mem, NULL, T_D3DRMLOAD_MEMORY, NULL, NULL) == T_D3DRMERR_BADFILE, "Load(bin wrap)");
+
     mem.lpMemory = data_ok; mem.dSize = (DWORD)strlen(data_ok);
     hr = mb_load(mb, &mem, NULL, T_D3DRMLOAD_MEMORY, NULL, NULL);
     CHECK(hr == T_D3DRM_OK, "Load(data_ok) hr=%#lx", (unsigned long)hr);
@@ -411,7 +440,28 @@ static void test_d3drm_load(void)
     float u = 1.0f, v = 1.0f;
     CHECK(mb_get_uv(mb, 0, &u, &v) == T_D3DRM_OK && u == 0.0f && v == 0.0f, "default uv");
     CHECK(mb_get_uv(mb, 4, &u, &v) == T_D3DRMERR_BADVALUE, "oob uv");
+    /* H5: repeated Load appends consistently across verts/faces/CreateMesh */
+    mem.lpMemory = data_ok; mem.dSize = (DWORD)strlen(data_ok);
+    CHECK(mb_load(mb, &mem, NULL, T_D3DRMLOAD_MEMORY, NULL, NULL) == T_D3DRM_OK, "second Load(data_ok)");
+    CHECK(mb_get_vcount(mb) == 8 && mb_get_fcount(mb) == 6, "repeat Load v=%d f=%d", mb_get_vcount(mb), mb_get_fcount(mb));
     IUnknown_Release(mb);
+
+    /* M4: MeshMaterialList with nfi == 0 defaults faces to material 0 instead of dropping them */
+    static char data_nfi0[] =
+        "xof 0302txt 0064\nHeader { 1; 0; 1; }\nMesh {\n"
+        " 3;\n 0.0; 0.0; 0.0;,\n 1.0; 0.0; 0.0;,\n 0.0; 1.0; 0.0;;\n"
+        " 1;\n 3; 0, 1, 2;;\n"
+        " MeshMaterialList { 1; 0; Material { 1.0; 0.0; 0.0; 1.0;; 5.0; 0.0; 0.0; 0.0;; 0.0; 0.0; 0.0;; } }\n}\n";
+    mb = NULL;
+    if (SUCCEEDED(d3drm_create_mb(rm, (void **)&mb)) && mb) {
+        mem.lpMemory = data_nfi0; mem.dSize = (DWORD)strlen(data_nfi0);
+        CHECK(mb_load(mb, &mem, NULL, T_D3DRMLOAD_MEMORY, NULL, NULL) == T_D3DRM_OK, "Load(nfi=0)");
+        IUnknown *mesh = NULL;
+        CHECK(mb_create_mesh(mb, (void **)&mesh) == T_D3DRM_OK && mesh != NULL && mesh_group_count(mesh) == 1,
+              "nfi=0 CreateMesh group_count=%u", mesh ? mesh_group_count(mesh) : 0u);
+        if (mesh) IUnknown_Release(mesh);
+        IUnknown_Release(mb);
+    }
 
     /* data_full + CreateMesh + GetGroupMaterial */
     mb = NULL;
@@ -617,6 +667,10 @@ static void test_ddrawex_dd3(void)
                 hr = ((gdc_t *)(*(void ***)surf))[17](surf, &sdc);
                 CHECK(hr == S_OK && sdc != NULL, "Surface::GetDC hr=%#lx", (unsigned long)hr);
                 if (sdc) {
+                    /* M2: IDirectDraw3::GetSurfaceFromDC(dc, NULL) -> E_POINTER */
+                    hr = ((gsfdc_t *)(*(void ***)dd3))[24](dd3, sdc, NULL);
+                    CHECK(hr == E_POINTER, "IDirectDraw3::GetSurfaceFromDC(NULL) hr=%#lx expected E_POINTER", (unsigned long)hr);
+
                     IUnknown *found = NULL;
                     hr = ((gsfdc_t *)(*(void ***)dd3))[24](dd3, sdc, &found);
                     CHECK(hr == S_OK && found != NULL, "IDirectDraw3::GetSurfaceFromDC hr=%#lx", (unsigned long)hr);
@@ -806,6 +860,13 @@ static void test_d3d10_stateblock_and_effect(void)
         IUnknown *dev_out = NULL;
         CHECK(sb->vtbl->GetDevice(sb, &dev_out) == S_OK && dev_out == (IUnknown *)&mdev && mdev.refs == 3, "SB GetDevice");
         if (dev_out) IUnknown_Release(dev_out);
+
+        /* L5: Apply before Capture writes D3D10 default sample_mask (0xffffffff) and blend_factor (1,1,1,1) */
+        CHECK(sb->vtbl->Apply(sb) == S_OK, "SB Apply before Capture");
+        CHECK(mdev.sample_mask == 0xffffffffu && mdev.blend_factor[0] == 1.0f, "SB default blend state");
+        mdev.ps = (IUnknown *)&d_ps; mdev.blend = (IUnknown *)&d_bl;
+        mdev.blend_factor[0] = 0.25f; mdev.sample_mask = 0x55aa; mdev.topology = 4; mdev.n_vp = 1;
+        mdev.vp[0] = (T_D3D10_VP){ 10, 20, 640, 480, 0.0f, 1.0f };
 
         CHECK(sb->vtbl->Capture(sb) == S_OK, "SB Capture");
         CHECK(d_vs.refs == 1 && d_ib.refs == 1 && d_ps.refs == 2 && d_bl.refs == 2,

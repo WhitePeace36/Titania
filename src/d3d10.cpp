@@ -253,10 +253,10 @@ struct StateBlock final : tt::Com<StateBlock, ID3D10StateBlock> {
         tt::IUnknown *shader[3], *samplers[3][16], *srv[3][128], *cb[3][14];
         tt::IUnknown *vb[16], *ib, *il, *rtv[8], *dsv, *dss, *blend, *rs, *so[4], *pred;
     } o = {};
-    UINT vb_stride[16] = {}, vb_off[16] = {}, ib_fmt = 0, ib_off = 0, topology = 0, stencil_ref = 0, sample_mask = 0, so_off[4] = {};
+    UINT vb_stride[16] = {}, vb_off[16] = {}, ib_fmt = 0, ib_off = 0, topology = 0, stencil_ref = 0, sample_mask = 0xffffffffu, so_off[4] = {};
     UINT n_vp = 0, n_sc = 0;
     BOOL pred_value = FALSE;
-    float blend_factor[4] = {};
+    float blend_factor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
     VP vp[16] = {};
     RC sc[16] = {};
 

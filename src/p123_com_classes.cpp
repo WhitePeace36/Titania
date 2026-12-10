@@ -35,6 +35,7 @@
 extern void tt_com_register_progid(const char *progid, const GUID *clsid);
 extern void tt_com_register_class_object(const GUID *clsid, tt_com_factory get_obj);
 extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+extern void tt_ddraw_enable_dd3(void *dd);
 
 namespace tt_p123_com {
 
@@ -885,6 +886,7 @@ public:
         void *dd = nullptr;
         HRESULT hr = ddc(guid_arg, &dd, nullptr);
         if (hr < 0 || !dd) return hr < 0 ? hr : E_FAIL;
+        tt_ddraw_enable_dd3(dd);
         if (dwCoopLevelFlags != 0) {
             auto *ddi = static_cast<IDirectDrawStub_ *>(dd);
             HRESULT hr2 = ddi->SetCooperativeLevel(hWnd, dwCoopLevelFlags);

@@ -2864,7 +2864,7 @@ HRESULT DD7Iface::GetAvailableVidMem(DDSCAPS2 *caps, DWORD *total, DWORD *freem)
 }
 HRESULT DD7Iface::GetSurfaceFromDC(HDC dc, void **out)
 {
-    if (!out) return DDERR_INVALIDPARAMS;
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return ver == 3 ? E_POINTER : DDERR_INVALIDPARAMS;
     Guard g;
     *out = nullptr;
     for (Surface *s : d->surfaces)
@@ -2936,11 +2936,7 @@ HRESULT WINAPI tt_DirectDrawCreate(GUID *guid, void **out, void *outer)
     if (outer) return CLASS_E_NOAGGREGATION;
     if (guid && guid != DDCREATE_HARDWAREONLY && guid != DDCREATE_EMULATIONONLY) return DDERR_INVALIDDIRECTDRAWGUID;
     w32_load();
-    DirectDraw *d = dd_new();
-    /* builtin ddrawex!IDirectDrawFactory::CreateDirectDraw calls here from host code (no PE module) */
-    if (!tt::with_module_by_addr(__builtin_return_address(0), [](tt_module *m) { return m != nullptr; }))
-        d->ex = true;
-    *out = dd_iface(d, 1);
+    *out = dd_iface(dd_new(), 1);
     return DD_OK;
 }
 HRESULT WINAPI tt_DirectDrawCreateEx(GUID *guid, void **out, const GUID *iid, void *outer)
@@ -3053,6 +3049,14 @@ HRESULT WINAPI tt_ddraw_GetSurfaceFromDC(HDC dc, void **out, HDC *hdc)
         for (Surface *s : d->surfaces)
             if (s->dc_out && s->st->dc && s->st->dc == dc) { *out = surf_iface(s, 7); surf_addref(s); if (hdc) *hdc = dc; return DD_OK; }
     return DDERR_NOTFOUND;
+}
+/* Called by ddrawex!IDirectDrawFactory::CreateDirectDraw (p123_com_classes.cpp) so DirectDraw
+ * objects created through ddrawex answer IID_IDirectDraw3, while plain ddraw keeps E_NOINTERFACE. */
+void tt_ddraw_enable_dd3(void *dd)
+{
+    Guard g;
+    for (DirectDraw *d : g_ddraws)
+        if (dd == dd_iface(d, 1) || dd == dd_iface(d, 2) || dd == dd_iface(d, 4) || dd == dd_iface(d, 7)) { d->ex = true; return; }
 }
 
 TT_EXPORTS("ddraw", ddraw, TT_X(DirectDrawCreate), TT_X(DirectDrawCreateEx), TT_X(DirectDrawCreateClipper), TT_X(DirectDrawEnumerateA),

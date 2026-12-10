@@ -13,6 +13,7 @@
 #include <atomic>
 #include <algorithm>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifndef SUCCEEDED
@@ -1279,9 +1280,23 @@ static HRESULT xfile_read_source(void *source, D3DRMLOADOPTIONS flags, XBuf &out
 static bool x_is_ident0(unsigned char c) { return isalpha(c) || c == '_'; }
 static bool x_is_ident(unsigned char c) { return isalnum(c) || c == '_' || c == '-'; }
 
+static constexpr size_t kXMaxNums = 2u * 1024u * 1024u;
+static bool x_to_count(double v, size_t max_v, size_t &out)
+{
+    if (!isfinite(v) || v < 0.0 || v > (double)max_v) return false;
+    out = (size_t)v;
+    return true;
+}
+static bool x_to_u32(double v, DWORD &out)
+{
+    if (!isfinite(v) || v < 0.0 || v > (double)0xffffffffu) return false;
+    out = (DWORD)v;
+    return true;
+}
+
 struct XTextParser {
     const char *s;
-    size_t len, pos = 0, nodes = 0;
+    size_t len, pos = 0, nodes = 0, total_nums = 0;
 
     void skip_ws()
     {
@@ -1381,9 +1396,10 @@ struct XTextParser {
             if (isdigit((unsigned char)c) || c == '-' || c == '+' || c == '.') {
                 char *end = nullptr;
                 double v = strtod(s + pos, &end);
-                if (end == s + pos) return false;
+                if (end == s + pos || !isfinite(v) || total_nums >= kXMaxNums) return false;
                 pos = (size_t)(end - s);
                 node.nums.push_back(v);
+                total_nums++;
                 continue;
             }
             if (x_is_ident0((unsigned char)c)) {
@@ -1421,23 +1437,23 @@ struct XTextParser {
 
 struct XBinParser {
     const BYTE *b;
-    size_t len, pos = 0, nodes = 0;
+    size_t len, pos = 0, nodes = 0, total_nums = 0;
     bool f64;
 
     bool read_u16(uint16_t &v)
     {
-        if (pos + 2 > len) return false;
+        if (2u > len - pos) return false;
         memcpy(&v, b + pos, 2); pos += 2; return true;
     }
     bool read_u32(uint32_t &v)
     {
-        if (pos + 4 > len) return false;
+        if (4u > len - pos) return false;
         memcpy(&v, b + pos, 4); pos += 4; return true;
     }
     bool read_str_payload(std::string &out)
     {
         uint32_t n = 0;
-        if (!read_u32(n) || n > 65536u || pos + n > len) return false;
+        if (!read_u32(n) || n > 65536u || (size_t)n > len - pos) return false;
         out.assign((const char *)b + pos, n);
         pos += n;
         return true;
@@ -1445,9 +1461,9 @@ struct XBinParser {
     bool skip_payload(uint16_t tok)
     {
         uint32_t n = 0;
-        if (tok == 1 || tok == 2) { if (!read_u32(n) || pos + n > len) return false; pos += n; return true; }
-        if (tok == 3) { if (pos + 4 > len) return false; pos += 4; return true; }
-        if (tok == 5) { if (pos + 16 > len) return false; pos += 16; return true; }
+        if (tok == 1 || tok == 2) { if (!read_u32(n) || (size_t)n > len - pos) return false; pos += n; return true; }
+        if (tok == 3) { if (4u > len - pos) return false; pos += 4; return true; }
+        if (tok == 5) { if (16u > len - pos) return false; pos += 16; return true; }
         if (tok == 6) { if (!read_u32(n) || (size_t)n > (len - pos) / 4) return false; pos += (size_t)n * 4; return true; }
         if (tok == 7) {
             size_t esz = f64 ? 8 : 4;
@@ -1477,31 +1493,39 @@ struct XBinParser {
             if (!read_u16(t)) return false;
             if (t == 11) return true;
             if (t == 19 || t == 20) continue;
-            if (t == 5) { if (pos + 16 > len) return false; pos += 16; continue; }
+            if (t == 5) { if (16u > len - pos) return false; pos += 16; continue; }
             if (t == 3) {
                 uint32_t v = 0;
-                if (!read_u32(v)) return false;
+                if (!read_u32(v) || total_nums >= kXMaxNums) return false;
                 node.nums.push_back((double)v);
+                total_nums++;
                 continue;
             }
             if (t == 6) {
                 uint32_t cnt = 0;
-                if (!read_u32(cnt) || cnt > 0x100000u || (size_t)cnt > (len - pos) / 4) return false;
+                if (!read_u32(cnt) || cnt > 0x100000u || (size_t)cnt > (len - pos) / 4 || (size_t)cnt > kXMaxNums - total_nums)
+                    return false;
                 for (uint32_t i = 0; i < cnt; i++) {
                     uint32_t v = 0;
                     memcpy(&v, b + pos, 4); pos += 4;
                     node.nums.push_back((double)v);
                 }
+                total_nums += cnt;
                 continue;
             }
             if (t == 7) {
                 uint32_t cnt = 0;
                 size_t esz = f64 ? 8 : 4;
-                if (!read_u32(cnt) || cnt > 0x100000u || (size_t)cnt > (len - pos) / esz) return false;
+                if (!read_u32(cnt) || cnt > 0x100000u || (size_t)cnt > (len - pos) / esz || (size_t)cnt > kXMaxNums - total_nums)
+                    return false;
                 for (uint32_t i = 0; i < cnt; i++) {
-                    if (f64) { double v; memcpy(&v, b + pos, 8); pos += 8; node.nums.push_back(v); }
-                    else { float v; memcpy(&v, b + pos, 4); pos += 4; node.nums.push_back((double)v); }
+                    double v = 0.0;
+                    if (f64) { memcpy(&v, b + pos, 8); pos += 8; }
+                    else { float fv; memcpy(&fv, b + pos, 4); pos += 4; v = (double)fv; }
+                    if (!isfinite(v)) return false;
+                    node.nums.push_back(v);
                 }
+                total_nums += cnt;
                 continue;
             }
             if (t == 2) {
@@ -1571,6 +1595,8 @@ struct XBinParser {
 static HRESULT xfile_parse(const char *data, size_t len, std::vector<XNode> &roots)
 {
     if (len < 16 || memcmp(data, "xof ", 4) != 0) return D3DRMERR_BADFILE_;
+    if (data[4] != '0' || data[5] != '3' || !isdigit((unsigned char)data[6]) || !isdigit((unsigned char)data[7]))
+        return D3DRMERR_BADFILE_;
     bool is_txt = memcmp(data + 8, "txt ", 4) == 0;
     bool is_bin = memcmp(data + 8, "bin ", 4) == 0;
     bool is_f32 = memcmp(data + 12, "0032", 4) == 0;
@@ -1581,13 +1607,13 @@ static HRESULT xfile_parse(const char *data, size_t len, std::vector<XNode> &roo
         XTextParser p{ data + 16, len - 16 };
         ok = p.parse_all(roots);
     } else {
-        XBinParser p{ (const BYTE *)data + 16, len - 16, 0, 0, is_f64 };
+        XBinParser p{ (const BYTE *)data + 16, len - 16, 0, 0, 0, is_f64 };
         ok = p.parse_all(roots);
     }
     if (!ok) return D3DRMERR_BADFILE_;
     for (const auto &n : roots) {
         if (strcasecmp(n.type.c_str(), "Header") == 0) {
-            if (n.nums.size() < 2 || (int)n.nums[0] != 1 || (int)n.nums[1] != 0)
+            if (n.nums.size() < 2 || n.nums[0] != 1.0 || n.nums[1] != 0.0)
                 return D3DRMERR_BADFILE_;
         }
     }
@@ -1896,26 +1922,26 @@ public:
     HRESULT load_xnode(const XNode &node, D3DRMLOADTEXTURECALLBACK_ tex_cb, void *tex_ctx)
     {
         const auto &nums = node.nums;
-        if (nums.size() < 2) return D3DRMERR_BADFILE_;
-        if (nums[0] < 0.0 || nums[0] > (double)0x100000u) return D3DRMERR_BADFILE_;
-        size_t nverts = (size_t)nums[0];
-        if (1u + nverts * 3u >= nums.size()) return D3DRMERR_BADFILE_;
+        size_t nverts = 0;
+        if (nums.size() < 2 || !x_to_count(nums[0], 0x100000u, nverts)) return D3DRMERR_BADFILE_;
+        if (nverts > (nums.size() - 2u) / 3u) return D3DRMERR_BADFILE_;
         std::vector<D3DVECTOR_> verts(nverts);
         for (size_t i = 0; i < nverts; i++) {
             verts[i] = { (D3DVALUE)nums[1u + i * 3u], (D3DVALUE)nums[1u + i * 3u + 1u], (D3DVALUE)nums[1u + i * 3u + 2u] };
         }
         size_t pos = 1u + nverts * 3u;
-        if (nums[pos] < 0.0 || nums[pos] > (double)0x100000u) return D3DRMERR_BADFILE_;
-        size_t nfaces = (size_t)nums[pos++];
+        size_t nfaces = 0;
+        if (pos >= nums.size() || !x_to_count(nums[pos++], 0x100000u, nfaces)) return D3DRMERR_BADFILE_;
+        if (nfaces > nums.size() - pos) return D3DRMERR_BADFILE_;
         std::vector<LoadedFace> lfaces(nfaces);
         for (size_t f = 0; f < nfaces; f++) {
-            if (pos >= nums.size() || nums[pos] < 0.0 || nums[pos] > (double)0x10000u) return D3DRMERR_BADFILE_;
-            size_t nv = (size_t)nums[pos++];
-            if (pos + nv > nums.size()) return D3DRMERR_BADFILE_;
+            size_t nv = 0;
+            if (pos >= nums.size() || !x_to_count(nums[pos++], 0x10000u, nv)) return D3DRMERR_BADFILE_;
+            if (nv > nums.size() - pos) return D3DRMERR_BADFILE_;
             lfaces[f].vidx.resize(nv);
             for (size_t k = 0; k < nv; k++) {
-                double idx = nums[pos++];
-                lfaces[f].vidx[k] = idx >= 0.0 ? (DWORD)idx : 0u;
+                DWORD vi = 0;
+                lfaces[f].vidx[k] = x_to_u32(nums[pos++], vi) ? vi : 0u;
             }
         }
         /* Optional child blocks: MeshNormals, MeshTextureCoords, MeshMaterialList */
@@ -1931,39 +1957,38 @@ public:
             if (ch.is_ref) continue;
             if (strcasecmp(ch.type.c_str(), "MeshNormals") == 0) {
                 const auto &cn = ch.nums;
-                if (cn.size() >= 2 && cn[0] >= 0.0 && cn[0] <= (double)0x100000u) {
-                    size_t nn = (size_t)cn[0];
-                    if (1u + nn * 3u < cn.size()) {
-                        norms.resize(nn);
-                        for (size_t i = 0; i < nn; i++)
-                            norms[i] = { (D3DVALUE)cn[1u + i * 3u], (D3DVALUE)cn[1u + i * 3u + 1u], (D3DVALUE)cn[1u + i * 3u + 2u] };
-                        size_t np = 1u + nn * 3u;
-                        size_t nfn = (cn[np] >= 0.0 && cn[np] <= (double)0x100000u) ? (size_t)cn[np++] : 0u;
+                size_t nn = 0;
+                if (cn.size() >= 2 && x_to_count(cn[0], 0x100000u, nn) && nn <= (cn.size() - 2u) / 3u) {
+                    norms.resize(nn);
+                    for (size_t i = 0; i < nn; i++)
+                        norms[i] = { (D3DVALUE)cn[1u + i * 3u], (D3DVALUE)cn[1u + i * 3u + 1u], (D3DVALUE)cn[1u + i * 3u + 2u] };
+                    size_t np = 1u + nn * 3u;
+                    size_t nfn = 0;
+                    if (np < cn.size() && x_to_count(cn[np++], 0x100000u, nfn)) {
                         for (size_t f = 0; f < nfn && f < nfaces && np < cn.size(); f++) {
-                            if (cn[np] < 0.0 || cn[np] > (double)0x10000u) break;
-                            size_t nv = (size_t)cn[np++];
-                            if (np + nv > cn.size()) break;
+                            size_t nv = 0;
+                            if (!x_to_count(cn[np++], 0x10000u, nv) || nv > cn.size() - np) break;
                             lfaces[f].nidx.resize(nv);
                             for (size_t k = 0; k < nv; k++) {
-                                double idx = cn[np++];
-                                lfaces[f].nidx[k] = idx >= 0.0 ? (DWORD)idx : 0u;
+                                DWORD ni = 0;
+                                lfaces[f].nidx[k] = x_to_u32(cn[np++], ni) ? ni : 0u;
                             }
                         }
-                        has_norms = true;
                     }
+                    has_norms = true;
                 }
             } else if (strcasecmp(ch.type.c_str(), "MeshTextureCoords") == 0) {
                 const auto &cn = ch.nums;
-                if (!cn.empty() && cn[0] >= 0.0 && cn[0] <= (double)0x100000u) {
-                    size_t nuv = (size_t)cn[0];
-                    for (size_t i = 0; i < nuv && i < nverts && 1u + i * 2u + 1u < cn.size(); i++)
+                size_t nuv = 0;
+                if (!cn.empty() && x_to_count(cn[0], 0x100000u, nuv)) {
+                    size_t cap = std::min(nuv, std::min(nverts, (cn.size() - 1u) / 2u));
+                    for (size_t i = 0; i < cap; i++)
                         uvs[i] = { (D3DVALUE)cn[1u + i * 2u], (D3DVALUE)cn[1u + i * 2u + 1u] };
                 }
             } else if (strcasecmp(ch.type.c_str(), "MeshMaterialList") == 0) {
                 const auto &cn = ch.nums;
-                if (cn.size() >= 2 && cn[0] >= 0.0 && cn[0] <= (double)0x10000u &&
-                    cn[1] >= 0.0 && cn[1] <= (double)0x100000u) {
-                    size_t nm = (size_t)cn[0], nfi = (size_t)cn[1];
+                size_t nm = 0, nfi = 0;
+                if (cn.size() >= 2 && x_to_count(cn[0], 0x10000u, nm) && x_to_count(cn[1], 0x100000u, nfi)) {
                     for (const auto &mc : ch.children) {
                         if (mc.is_ref || strcasecmp(mc.type.c_str(), "Material") != 0) continue;
                         if (lmats.size() >= nm) break;
@@ -1992,39 +2017,51 @@ public:
                         }
                         lmats.push_back(lm);
                     }
-                    if (!lmats.empty() && nfi > 0) {
+                    if (!lmats.empty()) {
                         size_t avail = std::min(nfi, cn.size() - 2u);
                         for (size_t f = 0; f < nfaces; f++) {
-                            size_t src = f < avail ? f : (avail ? avail - 1u : 0u);
-                            int mid = avail ? (int)cn[2u + src] : 0;
-                            if (mid < 0 || (size_t)mid >= lmats.size()) mid = 0;
-                            lfaces[f].mat_idx = mid;
+                            size_t mid = 0;
+                            if (avail > 0) {
+                                size_t src = f < avail ? f : avail - 1u;
+                                if (!x_to_count(cn[2u + src], lmats.size() - 1u, mid)) mid = 0;
+                            }
+                            lfaces[f].mat_idx = (int)mid;
                         }
                     }
                 }
             }
         }
-        /* Generate smooth vertex normals when MeshNormals is absent */
+        /* Generate smooth vertex normals in double precision when MeshNormals is absent */
         if (!has_norms) {
-            norms.assign(nverts, { 0.0f, 0.0f, 0.0f });
+            std::vector<double> nx(nverts, 0.0), ny(nverts, 0.0), nz(nverts, 0.0);
             for (const auto &lf : lfaces) {
                 if (lf.vidx.size() >= 3) {
                     DWORD i0 = lf.vidx[0], i1 = lf.vidx[1], i2 = lf.vidx[2];
                     if (i0 < nverts && i1 < nverts && i2 < nverts) {
-                        D3DVECTOR_ e1 = { verts[i1].x - verts[i0].x, verts[i1].y - verts[i0].y, verts[i1].z - verts[i0].z };
-                        D3DVECTOR_ e2 = { verts[i2].x - verts[i0].x, verts[i2].y - verts[i0].y, verts[i2].z - verts[i0].z };
-                        D3DVECTOR_ fn = { e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z, e1.x * e2.y - e1.y * e2.x };
-                        float len = sqrtf(fn.x * fn.x + fn.y * fn.y + fn.z * fn.z);
-                        if (len > 0.0f) { fn.x /= len; fn.y /= len; fn.z /= len; }
-                        for (DWORD vi : lf.vidx) {
-                            if (vi < nverts) { norms[vi].x += fn.x; norms[vi].y += fn.y; norms[vi].z += fn.z; }
+                        double e1x = (double)verts[i1].x - verts[i0].x;
+                        double e1y = (double)verts[i1].y - verts[i0].y;
+                        double e1z = (double)verts[i1].z - verts[i0].z;
+                        double e2x = (double)verts[i2].x - verts[i0].x;
+                        double e2y = (double)verts[i2].y - verts[i0].y;
+                        double e2z = (double)verts[i2].z - verts[i0].z;
+                        double fnx = e1y * e2z - e1z * e2y;
+                        double fny = e1z * e2x - e1x * e2z;
+                        double fnz = e1x * e2y - e1y * e2x;
+                        double len = sqrt(fnx * fnx + fny * fny + fnz * fnz);
+                        if (isfinite(len) && len > 0.0) {
+                            fnx /= len; fny /= len; fnz /= len;
+                            for (DWORD vi : lf.vidx) {
+                                if (vi < nverts) { nx[vi] += fnx; ny[vi] += fny; nz[vi] += fnz; }
+                            }
                         }
                     }
                 }
             }
-            for (auto &n : norms) {
-                float len = sqrtf(n.x * n.x + n.y * n.y + n.z * n.z);
-                if (len > 0.0f) { n.x /= len; n.y /= len; n.z /= len; }
+            norms.assign(nverts, { 0.0f, 0.0f, 0.0f });
+            for (size_t i = 0; i < nverts; i++) {
+                double len = sqrt(nx[i] * nx[i] + ny[i] * ny[i] + nz[i] * nz[i]);
+                if (isfinite(len) && len > 0.0)
+                    norms[i] = { (D3DVALUE)(nx[i] / len), (D3DVALUE)(ny[i] / len), (D3DVALUE)(nz[i] / len) };
             }
             for (auto &lf : lfaces) lf.nidx = lf.vidx;
         } else {
@@ -2032,12 +2069,10 @@ public:
                 if (lf.nidx.size() != lf.vidx.size()) lf.nidx = lf.vidx;
             }
         }
-        /* Build D3DRM face_data_ [nv, v0, n0, ..., 0] and D3DRMFace objects */
-        std::vector<DWORD> fdata;
+        /* Build D3DRMFace objects (carrying copied vertex/normal data) */
         std::vector<ID3DRMFace2 *> new_faces;
         new_faces.reserve(nfaces);
         for (const auto &lf : lfaces) {
-            fdata.push_back((DWORD)lf.vidx.size());
             auto *face = new (std::nothrow) D3DRMFace();
             if (!face) {
                 for (auto *f : new_faces) f->Release();
@@ -2046,8 +2081,6 @@ public:
             }
             for (size_t k = 0; k < lf.vidx.size(); k++) {
                 DWORD vi = lf.vidx[k], ni = k < lf.nidx.size() ? lf.nidx[k] : vi;
-                fdata.push_back(vi);
-                fdata.push_back(ni);
                 D3DVECTOR_ vp = vi < nverts ? verts[vi] : D3DVECTOR_{ 0.0f, 0.0f, 0.0f };
                 D3DVECTOR_ np = ni < norms.size() ? norms[ni] : D3DVECTOR_{ 0.0f, 0.0f, 0.0f };
                 D3DVALUE tu = vi < uvs.size() ? uvs[vi].first : 0.0f;
@@ -2061,22 +2094,45 @@ public:
             }
             new_faces.push_back(face);
         }
-        fdata.push_back(0u);
 
-        std::vector<LoadedMat> old_mats;
+        /* Append consistently across all geometry arrays (matches Windows D3DRM Load semantics) */
+        bool oom = false;
         {
             tt::ScopedLock l(st_.mu);
-            verts_ = std::move(verts);
-            norms_ = std::move(norms);
-            uvs_ = std::move(uvs);
-            vcolors_.assign(verts_.size(), color_);
-            face_data_ = std::move(fdata);
-            loaded_faces_ = std::move(lfaces);
-            old_mats.swap(loaded_mats_);
-            loaded_mats_ = std::move(lmats);
-            for (auto *f : new_faces) faces_.push_back(f);
+            if (verts.size() > 0x100000u - verts_.size() || norms.size() > 0x100000u - norms_.size() ||
+                lfaces.size() > 0x100000u - loaded_faces_.size() || lmats.size() > 0x10000u - loaded_mats_.size()) {
+                oom = true;
+            } else {
+                DWORD vbase = (DWORD)verts_.size();
+                DWORD nbase = (DWORD)norms_.size();
+                int mbase = (int)loaded_mats_.size();
+                verts_.insert(verts_.end(), verts.begin(), verts.end());
+                norms_.insert(norms_.end(), norms.begin(), norms.end());
+                uvs_.insert(uvs_.end(), uvs.begin(), uvs.end());
+                vcolors_.insert(vcolors_.end(), verts.size(), color_);
+                if (!face_data_.empty() && face_data_.back() == 0u) face_data_.pop_back();
+                for (auto &lf : lfaces) {
+                    face_data_.push_back((DWORD)lf.vidx.size());
+                    for (size_t k = 0; k < lf.vidx.size(); k++) {
+                        lf.vidx[k] += vbase;
+                        if (k < lf.nidx.size()) lf.nidx[k] += nbase;
+                        face_data_.push_back(lf.vidx[k]);
+                        face_data_.push_back(k < lf.nidx.size() ? lf.nidx[k] : lf.vidx[k]);
+                    }
+                    if (lf.mat_idx >= 0) lf.mat_idx += mbase;
+                    loaded_faces_.push_back(std::move(lf));
+                }
+                face_data_.push_back(0u);
+                for (auto &lm : lmats) loaded_mats_.push_back(lm);
+                lmats.clear();
+                for (auto *f : new_faces) faces_.push_back(f);
+            }
         }
-        for (auto &lm : old_mats) { if (lm.mat) lm.mat->Release(); if (lm.tex) lm.tex->dec(); }
+        if (oom) {
+            for (auto *f : new_faces) f->Release();
+            cleanup_lmats();
+            return E_OUTOFMEMORY;
+        }
         if (!node.name.empty()) st_.set_name(node.name.c_str());
         return D3DRM_OK_;
     }
@@ -2136,7 +2192,7 @@ public:
                               tt::IUnknown *gmat, tt::IUnknown *gtex) {
             if (gfaces.empty()) return;
             std::vector<D3DRMVERTEX_> gverts;
-            std::vector<std::pair<DWORD, DWORD>> vkeys;
+            std::unordered_map<uint64_t, unsigned> vmap;
             unsigned vpf = (unsigned)gfaces[0]->vidx.size();
             for (const auto *lf : gfaces) if (lf->vidx.size() != vpf) { vpf = 0; break; }
             std::vector<unsigned> fdata;
@@ -2144,12 +2200,14 @@ public:
                 if (vpf == 0) fdata.push_back((unsigned)lf->vidx.size());
                 for (size_t k = 0; k < lf->vidx.size(); k++) {
                     DWORD vi = lf->vidx[k], ni = k < lf->nidx.size() ? lf->nidx[k] : vi;
-                    unsigned local = (unsigned)vkeys.size();
-                    for (size_t j = 0; j < vkeys.size(); j++) {
-                        if (vkeys[j].first == vi && vkeys[j].second == ni) { local = (unsigned)j; break; }
-                    }
-                    if (local == (unsigned)vkeys.size()) {
-                        vkeys.push_back({ vi, ni });
+                    uint64_t key = ((uint64_t)vi << 32) | ni;
+                    auto it = vmap.find(key);
+                    unsigned local;
+                    if (it != vmap.end()) {
+                        local = it->second;
+                    } else {
+                        local = (unsigned)gverts.size();
+                        vmap.emplace(key, local);
                         D3DRMVERTEX_ vx = {};
                         vx.position = vi < verts.size() ? verts[vi] : D3DVECTOR_{ 0.0f, 0.0f, 0.0f };
                         vx.normal = ni < norms.size() ? norms[ni] : D3DVECTOR_{ 0.0f, 0.0f, 1.0f };
@@ -2178,6 +2236,9 @@ public:
                     for (const auto &lf : lfaces) if (lf.mat_idx == mi) gf.push_back(&lf);
                     emit_group(gf, lmats[(size_t)mi].color, lmats[(size_t)mi].mat, lmats[(size_t)mi].tex ? lmats[(size_t)mi].tex->obj : nullptr);
                 }
+                std::vector<const LoadedFace *> unmat;
+                for (const auto &lf : lfaces) if (lf.mat_idx < 0 || (size_t)lf.mat_idx >= lmats.size()) unmat.push_back(&lf);
+                emit_group(unmat, def_color, def_mat ? def_mat->obj : nullptr, def_tex ? def_tex->obj : nullptr);
             } else {
                 std::vector<const LoadedFace *> gf;
                 for (const auto &lf : lfaces) gf.push_back(&lf);
@@ -2225,7 +2286,27 @@ public:
                 c->face_data_ = b->face_data_; c->loaded_faces_ = b->loaded_faces_;
                 c->loaded_mats_ = b->loaded_mats_;
                 for (auto &lm : c->loaded_mats_) { if (lm.mat) lm.mat->inc_ref(); if (lm.tex) lm.tex->inc(); }
+                c->tex_ = b->tex_; if (c->tex_) c->tex_->inc();
+                c->mat_ = b->mat_; if (c->mat_) c->mat_->inc();
                 c->color_ = b->color_; c->quality_ = b->quality_;
+            }
+            for (const auto &lf : c->loaded_faces_) {
+                auto *face = new (std::nothrow) D3DRMFace();
+                if (!face) { c->release(); return E_OUTOFMEMORY; }
+                for (size_t k = 0; k < lf.vidx.size(); k++) {
+                    DWORD vi = lf.vidx[k], ni = k < lf.nidx.size() ? lf.nidx[k] : vi;
+                    D3DVECTOR_ vp = vi < c->verts_.size() ? c->verts_[vi] : D3DVECTOR_{ 0.0f, 0.0f, 0.0f };
+                    D3DVECTOR_ np = ni < c->norms_.size() ? c->norms_[ni] : D3DVECTOR_{ 0.0f, 0.0f, 0.0f };
+                    D3DVALUE tu = vi < c->uvs_.size() ? c->uvs_[vi].first : 0.0f;
+                    D3DVALUE tv = vi < c->uvs_.size() ? c->uvs_[vi].second : 0.0f;
+                    face->add_vert_norm(vp, np, tu, tv);
+                }
+                if (lf.mat_idx >= 0 && (size_t)lf.mat_idx < c->loaded_mats_.size()) {
+                    face->SetColor(c->loaded_mats_[(size_t)lf.mat_idx].color);
+                    if (c->loaded_mats_[(size_t)lf.mat_idx].mat) face->SetMaterial(c->loaded_mats_[(size_t)lf.mat_idx].mat);
+                    if (c->loaded_mats_[(size_t)lf.mat_idx].tex) face->SetTexture(c->loaded_mats_[(size_t)lf.mat_idx].tex->obj);
+                }
+                c->faces_.push_back(face);
             }
             HRESULT hr = c->qi(iid, out); c->release(); return hr;
         }
@@ -2980,8 +3061,8 @@ public:
             } else if (strcasecmp(ch.type.c_str(), "Frame") == 0) {
                 auto *cf = new (std::nothrow) D3DRMFrame();
                 if (!cf) return E_OUTOFMEMORY;
-                add_child(&cf->i2);
                 HRESULT hr = cf->load_xnode(ch, tex_cb, tex_ctx, named, depth + 1);
+                if (SUCCEEDED(hr)) add_child(&cf->i2);
                 cf->release();
                 if (FAILED(hr)) return hr;
             }
@@ -2999,7 +3080,7 @@ public:
         const char *by_name = nullptr;
         std::string name_buf;
         bool by_pos = false;
-        DWORD pos_rem = 0;
+        DWORD orig_pos = 0, pos_rem = 0;
         if ((flags & D3DRMLOAD_BYNAME_) && obj_id) {
             size_t n = 0;
             if (!tt_safe_strnlen((const char *)obj_id, 1, 4096, &n) || n >= 4096) return E_INVALIDARG;
@@ -3007,12 +3088,13 @@ public:
             by_name = name_buf.c_str();
         } else if ((flags & D3DRMLOAD_BYPOSITION_) && obj_id) {
             if (!tt_mem_readable(obj_id, sizeof(DWORD))) return E_INVALIDARG;
-            pos_rem = *(const DWORD *)obj_id;
+            orig_pos = *(const DWORD *)obj_id;
+            pos_rem = orig_pos;
             by_pos = true;
         }
         if (const XNode *fr = xfile_find_node(roots, "Frame", by_name, by_pos, pos_rem))
             return load_xnode(*fr, (D3DRMLOADTEXTURECALLBACK_)tex_cb, tex_ctx, nullptr);
-        DWORD pos2 = by_pos && obj_id ? *(const DWORD *)obj_id : 0;
+        DWORD pos2 = orig_pos;
         if (const XNode *ms = xfile_find_node(roots, "Mesh", by_name, by_pos, pos2)) {
             auto *mb = new (std::nothrow) D3DRMMeshBuilder();
             if (!mb) return E_OUTOFMEMORY;
@@ -4624,9 +4706,14 @@ public:
                 }
                 mb->release();
             } else if (strcasecmp(node.type.c_str(), "Frame") == 0) {
-                auto *fr = new_frame(parent_frame);
+                auto *fr = new (std::nothrow) D3DRMFrame();
+                if (!fr) { cleanup_named(); return E_OUTOFMEMORY; }
                 hr = fr->load_xnode(node, tex_cb, tex_arg, &named);
                 if (FAILED(hr)) { fr->release(); cleanup_named(); return hr; }
+                if (parent_frame) {
+                    D3DRMFrame *pf = D3DRMFrame::from_unknown(parent_frame);
+                    if (pf) { pf->add_child(&fr->i2); pf->release(); }
+                }
                 if (want_fr && load_cb) {
                     tt::IUnknown *obj = guid_eq(*want_fr, IID_IDirect3DRMFrame3_) ? (tt::IUnknown *)&fr->i3 : (tt::IUnknown *)&fr->i2;
                     load_cb(obj, want_fr, load_arg);

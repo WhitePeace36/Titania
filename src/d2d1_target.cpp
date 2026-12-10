@@ -88,6 +88,7 @@ struct RT {
     HDC gdi_dc = nullptr;
     void *gdi_dib = nullptr, *gdi_old = nullptr;
     BYTE *gdi_bits = nullptr;
+    bool gdi_compat = false;
     HRESULT get_dc(UINT32 mode, HDC *out);
     HRESULT release_dc(const RECT *update);
     void gdi_free();
@@ -111,6 +112,8 @@ struct RT {
         if (b) b->AddRef();
         if (target) target->Release();
         target = b;
+        d3d::release(staging);
+        staging = nullptr;
         if (dev && dev->bound == this) dev->bound = nullptr;   /* the next draw records the new one */
     }
     void set_list(CommandList *l)
@@ -1939,7 +1942,7 @@ typedef BOOL (WINAPI *gdi_dd_t)(HDC);
 void RT::gdi_free()
 {
     if (!gdi_dc) return;
-    ((gdi_so_t)tt_builtin_lookup("gdi32", "SelectObject"))(gdi_dc, gdi_old);
+    if (gdi_old) ((gdi_so_t)tt_builtin_lookup("gdi32", "SelectObject"))(gdi_dc, gdi_old);
     if (gdi_dib) ((gdi_do_t)tt_builtin_lookup("gdi32", "DeleteObject"))(gdi_dib);
     ((gdi_dd_t)tt_builtin_lookup("gdi32", "DeleteDC"))(gdi_dc);
     gdi_dc = nullptr; gdi_dib = gdi_old = nullptr; gdi_bits = nullptr;
@@ -1981,6 +1984,12 @@ HRESULT RT::release_dc(const RECT *update)
     RECT r = update ? *update : RECT{ 0, 0, w, h };
     r = { std::max(r.left, (LONG)0), std::max(r.top, (LONG)0), std::min(r.right, w), std::min(r.bottom, h) };
     if (target && target->tex && r.left < r.right && r.top < r.bottom) {
+        if (target->pf.alphaMode == D2D1_ALPHA_MODE_IGNORE) {
+            for (LONG y = r.top; y < r.bottom; y++) {
+                BYTE *row = gdi_bits + (size_t)y * (size_t)w * 4u;
+                for (LONG x = r.left; x < r.right; x++) row[(size_t)x * 4u + 3u] = 0xffu;
+            }
+        }
         d3d::BOX box = { (UINT)r.left, (UINT)r.top, 0, (UINT)r.right, (UINT)r.bottom, 1 };
         dev->submit();   /* after the draws recorded before GetDC */
         d3d::update(dev->ctx, target->tex, &box, gdi_bits + ((size_t)r.top * (size_t)w + (size_t)r.left) * 4, (UINT)w * 4);
@@ -2088,7 +2097,8 @@ struct HwndRTObj final : tt::Com<HwndRTObj, RTFront<ID2D1HwndRenderTarget>> {
         HRESULT hr = d3d::sc_resize(core.swapchain, px.width, px.height);
         if (FAILED(hr)) return hr;
         Bitmap *b = nullptr;
-        if (FAILED(hr = bitmap_create(core.dev, px, nullptr, 0, { pf.format, D2D1_ALPHA_MODE_PREMULTIPLIED }, core.dpix, core.dpiy, D2D1_BITMAP_OPTIONS_TARGET, &b)))
+        UINT32 bopts = D2D1_BITMAP_OPTIONS_TARGET | (core.gdi_compat ? (UINT32)D2D1_BITMAP_OPTIONS_GDI_COMPATIBLE : 0u);
+        if (FAILED(hr = bitmap_create(core.dev, px, nullptr, 0, { pf.format, D2D1_ALPHA_MODE_PREMULTIPLIED }, core.dpix, core.dpiy, bopts, &b)))
             return hr;
         b->pf = pf;
         core.set_target(b);
@@ -2386,6 +2396,7 @@ HRESULT WINAPI Factory::CreateHwndRenderTarget(const D2D1_RENDER_TARGET_PROPERTI
     auto *o = new HwndRTObj();
     rt_setup(o->core, this, dev, RT_HWND, dx, dy);
     o->core.pf = pf;
+    o->core.gdi_compat = (p->usage & D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE) != 0;
     o->core.hwnd = hp->hwnd;
     o->core.swapchain = sc;
     o->core.present = hp->presentOptions;
