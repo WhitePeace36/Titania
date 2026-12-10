@@ -97,7 +97,7 @@ static NTSTATUS ww_check_process(HANDLE process)
     if (!r) return (NTSTATUS)0xC0000008;                               /* STATUS_INVALID_HANDLE */
     if (r->type != TT_OBJ_PROCESS) return (NTSTATUS)0xC0000024;       /* STATUS_OBJECT_TYPE_MISMATCH */
     if (!tt_process_access_ok(process, 0x0008 /* PROCESS_VM_OPERATION */)) return (NTSTATUS)0xC0000022; /* STATUS_ACCESS_DENIED */
-    if (r->u.process.pid != getpid()) return (NTSTATUS)0xC00000BB;    /* STATUS_NOT_SUPPORTED */
+    if (!tt_process_is_self(r.get())) return (NTSTATUS)0xC00000BB;    /* STATUS_NOT_SUPPORTED */
     return 0;
 }
 

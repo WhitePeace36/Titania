@@ -1220,7 +1220,7 @@ static bool is_self_process_handle(HANDLE h, NTSTATUS *err_out)
     tt::Ref r = tt::handle(h, 0);
     if (!r) { *err_out = ST_INVALID_HANDLE; return false; }
     if (r->type != TT_OBJ_PROCESS) { *err_out = ST_OBJECT_TYPE_MISMATCH; return false; }
-    if (r->u.process.pid != getpid()) { *err_out = ST_ACCESS_DENIED; return false; }
+    if (!tt_process_is_self(r.get())) { *err_out = ST_ACCESS_DENIED; return false; }
     return true;
 }
 

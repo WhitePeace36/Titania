@@ -622,9 +622,10 @@ static WINAPI BOOL tt_TerminateProcess(HANDLE h, UINT code)
         tt_exit_process((int)code);
     }
     extern bool tt_spawn_terminate(HANDLE h, UINT code);
-    if (tt::handle(h, TT_OBJ_PROCESS) && !tt_process_access_ok(h, 0x1 /* PROCESS_TERMINATE */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    const bool process = (bool)tt::handle(h, TT_OBJ_PROCESS);
+    if (process && !tt_process_access_ok(h, 0x1 /* PROCESS_TERMINATE */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (tt_spawn_terminate(h, code)) return TRUE;
-    tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE;
+    tt_set_last_error(process ? ERROR_ACCESS_DENIED /* it has ended */ : ERROR_INVALID_HANDLE); return FALSE;
 }
 /* Another thread: stopped where it is (outside Titania's own locks, as SuspendThread stops it) and
  * parked for good; to the program it has ended: its handle is signalled with the exit code, its

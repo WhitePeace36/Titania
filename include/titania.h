@@ -1675,6 +1675,7 @@ DWORD tt_hbroker_vm(pid_t pid, int op, uint64_t addr, uint64_t size, DWORD type,
 /* the process a memory call names (kernel32.cpp): 0 and *pid (0: this process), or the Win32 error (not a process
  * handle, `need` not granted) */
 DWORD tt_vm_target(HANDLE process, DWORD need, pid_t *pid);
+bool tt_process_is_self(const tt_object *o);   /* spawn.cpp: a process object of this process (not of an ended one that had our pid) */
 /* writes process memory (kernel32_ext.cpp): 0 or the Win32 error; unprotect: WriteProcessMemory's PAGE_EXECUTE(_READ)
  * handling, else NtWriteVirtualMemory's */
 DWORD tt_vm_write(HANDLE process, void *addr, const void *buf, SIZE_T n, SIZE_T *done, bool unprotect);

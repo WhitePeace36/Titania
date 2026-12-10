@@ -111,7 +111,7 @@ NTSTATUS validate_process_handle(HANDLE h, bool *is_self)
     tt::Ref r = tt::handle(h, 0);
     if (!r) return ST_INVALID_HANDLE;
     if (r->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
-    *is_self = (r->u.process.pid == getpid());
+    *is_self = tt_process_is_self(r.get());
     return ST_SUCCESS;
 }
 

@@ -76,14 +76,14 @@ NTSTATUS process_ref(HANDLE h, tt::Ref &r, bool *is_self)
     r = tt::handle(h, 0);
     if (!r) return ST_INVALID_HANDLE;
     if (r->type != TT_OBJ_PROCESS) { r = tt::Ref(); return ST_OBJECT_TYPE_MISMATCH; }
-    *is_self = (r->u.process.pid == getpid());
+    *is_self = tt_process_is_self(r.get());
     return ST_SUCCESS;
 }
 bool is_self_process(HANDLE h)
 {
     if (h == (HANDLE)(LONG_PTR)-1) return true;
     tt::Ref r = tt::handle(h, TT_OBJ_PROCESS);
-    return r && r->u.process.pid == getpid();
+    return r && tt_process_is_self(r.get());
 }
 
 constexpr NTSTATUS ST_INVALID_PARAMETER_MIX = (NTSTATUS)0xC0000030, ST_OBJECT_NAME_NOT_FOUND = (NTSTATUS)0xC0000034,
@@ -658,7 +658,9 @@ static WINAPI NTSTATUS tt_NtTerminateProcess(HANDLE h, LONG code)
     extern void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned code);   /* loader.cpp */
     if (tt_debug && self) tt_trace_exit("NtTerminateProcess", __builtin_return_address(0), h, (unsigned)code);
     KeepLastError keep;
-    return tp(h, (UINT)code) ? ST_SUCCESS : last_status();
+    if (tp(h, (UINT)code)) return ST_SUCCESS;
+    extern bool tt_spawn_ended(HANDLE h);
+    return tt_process_access_ok(h, 0x1 /* PROCESS_TERMINATE */) && tt_spawn_ended(h) ? (NTSTATUS)0xC000010A /* STATUS_PROCESS_IS_TERMINATING */ : last_status();
 }
 static WINAPI void tt_RtlExitUserProcess(DWORD code)
 {

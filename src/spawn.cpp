@@ -521,6 +521,7 @@ void tt_spawn_child_init(void)
     int crt_count = 0;
     if (crt) { memcpy(&crt_count, crt, sizeof crt_count); if (crt_count < 0 || (size_t)crt_count * (1 + sizeof(HANDLE)) + sizeof(int) > tt_spawn_info->reserved2_size) crt_count = 0; }
     parent_start = tt_proc_start((pid_t)tt_spawn_info->parent_pid);
+    if (uint64_t own = tt_proc_start(getpid()); own && parent_start > own) parent_start = 0;   /* younger than us: its pid is another's by now */
     if (main_shared()) {
         /* the end pipe of the primary thread: above the C runtime's descriptor numbers, within the first 64 (growing
          * the descriptor table of a process with threads waits for an RCU grace period: 5 ms on every start) */
@@ -1663,16 +1664,18 @@ static WINAPI BOOL tt_GetExitCodeProcess(HANDLE h, DWORD *code)
     memcpy(code, &st, sizeof st);
     return TRUE;
 }
-/* the exit code is published before the kill, so the monitor reports it */
+/* the process object stands for this process (not for an ended one whose pid we have now) */
+bool tt_process_is_self(const tt_object *o) { return o->u.process.pid == getpid() && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE); }
+/* the exit code is published before the kill, so the monitor reports it; false: not a process handle, or the process has
+ * ended (bug: true) or is a host one */
 bool tt_spawn_terminate(HANDLE h, UINT code)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
     if (!o) return false;
     const bool ended = __atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) || pidfd_readable(o->u.process.pidfd, 0);   /* (first: an ended process's pid may be ours by now) */
-    if (!ended && o->u.process.pid == getpid()) tt_exit_process((int)code);   /* a handle to ourselves */
+    if (!ended && tt_process_is_self(o.get())) tt_exit_process((int)code);   /* a handle to ourselves */
     TT_TRACE("TerminateProcess: pid %d refs %d shared %p exited %d\n", (int)o->u.process.pid, o->refs, (void *)o->u.process.shared, (int)o->u.process.exited);
-    if (ended) return true;
-    if (o->u.process.host) return false;
+    if (ended || o->u.process.host) return false;
     if (o->u.process.shared && !tt_spawn_claim_exit(o->u.process.shared, code)) return true;   /* it ended first: its code stays */
     pidfd_kill(o->u.process.pidfd, SIGKILL);
     return true;
@@ -2063,7 +2066,6 @@ NTSTATUS job_open(HANDLE *out, const char *name, bool inherit, DWORD access)
     *out = h;
     return J_SUCCESS;
 }
-bool self_process(const tt_object *o) { return o->u.process.pid == getpid(); }
 /* this process is in a job (no process object stands for it: the jobs remember it) */
 bool self_in_any_job(void) { for (job *j : all_jobs) if (j->has_self) return true; return false; }
 NTSTATUS job_assign(HANDLE jh, HANDLE ph, bool check_proc_access = true)
@@ -2084,7 +2086,7 @@ NTSTATUS job_assign(HANDLE jh, HANDLE ph, bool check_proc_access = true)
     }
     if (ph != (HANDLE)(LONG_PTR)-1) tt_spawn_sync_obj(proc_ref.get());
     tt::ScopedLock l(job_lock);
-    if (ph == (HANDLE)(LONG_PTR)-1 || self_process(proc_ref.get())) {
+    if (ph == (HANDLE)(LONG_PTR)-1 || tt_process_is_self(proc_ref.get())) {
         if (!j->has_self) { j->has_self = true; j->total++; job_post(j, JOB_MSG_NEW_PROCESS, (ULONG_PTR)getpid()); }
         return J_SUCCESS;
     }
@@ -2131,7 +2133,7 @@ NTSTATUS job_contains(HANDLE ph, HANDLE jh)
     }
     tt::ScopedLock l(job_lock);
     bool in;
-    if (ph == (HANDLE)(LONG_PTR)-1 || self_process(p.get())) in = j ? j->has_self : self_in_any_job();
+    if (ph == (HANDLE)(LONG_PTR)-1 || tt_process_is_self(p.get())) in = j ? j->has_self : self_in_any_job();
     else in = j ? p->u.process.job_id == j->id : p->u.process.job_id != 0;   /* also once it has ended */
     return in ? J_PROCESS_IN_JOB : J_PROCESS_NOT_IN_JOB;
 }

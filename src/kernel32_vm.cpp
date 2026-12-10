@@ -1693,7 +1693,7 @@ DWORD tt_vm_target(HANDLE p, DWORD need, pid_t *pid)
     if (!o) return ERROR_INVALID_HANDLE;
     DWORD granted = tt_handle_access(p);
     if (granted && (granted & need) != need) return ERROR_ACCESS_DENIED;
-    if (o->u.process.pid == getpid() && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE)) return 0;
+    if (tt_process_is_self(o.get())) return 0;
     if (o->u.process.host) return ERROR_ACCESS_DENIED;
     extern bool tt_spawn_ended(HANDLE h);
     if (tt_spawn_ended(p)) return ERROR_ACCESS_DENIED;
@@ -1713,7 +1713,7 @@ NTSTATUS tt_vm_target_nt(HANDLE p, DWORD need, pid_t *pid)
     if (o->type != TT_OBJ_PROCESS) return (NTSTATUS)0xC0000024;               /* STATUS_OBJECT_TYPE_MISMATCH */
     DWORD granted = tt_handle_access(p);
     if (granted && (granted & need) != need) return (NTSTATUS)0xC0000022;     /* STATUS_ACCESS_DENIED */
-    if (o->u.process.pid == getpid() && !__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE)) return 0;
+    if (tt_process_is_self(o.get())) return 0;
     if (o->u.process.host) return (NTSTATUS)0xC0000022;                      /* STATUS_ACCESS_DENIED */
     extern bool tt_spawn_ended(HANDLE h);
     if (tt_spawn_ended(p)) return (NTSTATUS)0xC000010Au;                      /* STATUS_PROCESS_IS_TERMINATING */

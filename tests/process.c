@@ -5329,6 +5329,11 @@ int wmain(int argc, wchar_t **argv)
         CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0);
         CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == 77);
         CHECK(again && WaitForSingleObject(again, 5000) == WAIT_OBJECT_0);
+        /* a process that has ended cannot be ended (bug: TRUE) */
+        SetLastError(0); CHECK(!TerminateProcess(pi.hProcess, 78) && GetLastError() == ERROR_ACCESS_DENIED);
+        LONG (WINAPI *nt_terminate)(HANDLE, LONG) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtTerminateProcess");
+        CHECK(nt_terminate(pi.hProcess, 78) == (LONG)0xC000010A /* STATUS_PROCESS_IS_TERMINATING */);
+        CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == 77);
         if (again) CloseHandle(again);
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     }

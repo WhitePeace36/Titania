@@ -153,7 +153,7 @@ static bool check_process_handle(HANDLE h, DWORD want_access, bool require_curre
         if (err_out) *err_out = ERROR_ACCESS_DENIED;
         return false;
     }
-    if (require_current_pid && o->u.process.pid != 0 && o->u.process.pid != getpid()) {
+    if (require_current_pid && o->u.process.pid != 0 && !tt_process_is_self(o.get())) {
         if (err_out) *err_out = ERROR_NOT_SUPPORTED;
         return false;
     }

@@ -231,7 +231,7 @@ NTSTATUS process_status(HANDLE process)
     if (!r) return ST_INVALID_HANDLE;
     if (r->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
     if (!tt_process_access_ok(process, 0x0008 /* PROCESS_VM_OPERATION */)) return ST_ACCESS_DENIED;
-    return r->u.process.pid == getpid() ? ST_SUCCESS : ST_NOT_SUPPORTED;
+    return tt_process_is_self(r.get()) ? ST_SUCCESS : ST_NOT_SUPPORTED;
 }
 /* the process NtAllocateVirtualMemory(Ex) names, with PROCESS_VM_OPERATION: *pid 0 for ours (review 145 F4: another
  * process's was STATUS_NOT_SUPPORTED) */
@@ -1381,7 +1381,7 @@ static NTSTATUS vm_check_process(HANDLE process, DWORD need_any, bool *self_out)
     if (!r) return ST_INVALID_HANDLE;
     if (r->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
     if (!tt_process_access_ok(process, need_any)) return ST_ACCESS_DENIED;
-    *self_out = (r->u.process.pid == getpid());
+    *self_out = tt_process_is_self(r.get());
     return ST_SUCCESS;
 }
 
@@ -2428,7 +2428,7 @@ static WINAPI NTSTATUS tt_NtPssCaptureVaSpaceBulk(HANDLE process, void *base_add
         if (pr->type != TT_OBJ_PROCESS) return ST_OBJECT_TYPE_MISMATCH;
         DWORD acc = tt_handle_access(process);
         if (acc && ((acc & 0x0410u) != 0x0410u)) return ST_ACCESS_DENIED;
-        is_self = (pr->u.process.pid == 0 || pr->u.process.pid == getpid());
+        is_self = pr->u.process.pid == 0 || tt_process_is_self(pr.get());
     }
 
     constexpr SIZE_T hdr_sz = sizeof(NTPSS_MEMORY_BULK_INFORMATION_);

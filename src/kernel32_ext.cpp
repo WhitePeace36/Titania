@@ -598,7 +598,7 @@ static DWORD pss_validate_proc(HANDLE hp, DWORD *out_pid, bool *out_self)
     if (!tt_process_access_ok(hp, 0x0400 /* PROCESS_QUERY_INFORMATION */) &&
         !tt_process_access_ok(hp, 0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */)) return ERROR_ACCESS_DENIED;
     *out_pid = (DWORD)pr->u.process.pid;
-    *out_self = (*out_pid == (DWORD)getpid());
+    *out_self = tt_process_is_self(pr.get());
     return ERROR_SUCCESS;
 }
 }   /* namespace */
@@ -1519,6 +1519,7 @@ static DWORD proc_page_faults(pid_t pid)
     }
     return (DWORD)(minflt + majflt);
 }
+extern bool tt_spawn_ended(HANDLE h);   /* spawn.cpp */
 static WINAPI BOOL tt_K32GetProcessMemoryInfo(HANDLE p, PROCESS_MEMORY_COUNTERS_EX_ *c, DWORD cb)
 {
     if (!c || cb < offsetof(PROCESS_MEMORY_COUNTERS_EX_, PrivateUsage)) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
@@ -1529,7 +1530,7 @@ static WINAPI BOOL tt_K32GetProcessMemoryInfo(HANDLE p, PROCESS_MEMORY_COUNTERS_
         DWORD granted = tt_handle_access(p);
         if (granted && !(granted & (0x400 /* PROCESS_QUERY_INFORMATION */ | 0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */)))
             return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
-        if (o->u.process.pid != getpid()) pid = o->u.process.pid;
+        if (!tt_process_is_self(o.get())) pid = tt_spawn_ended(p) ? 0x7FFFFFFF /* no process: its memory is gone, all 0 */ : o->u.process.pid;
     }
     PROCESS_MEMORY_COUNTERS_EX_ m = {};
     m.cb = cb >= sizeof m ? (DWORD)sizeof m : cb;

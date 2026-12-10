@@ -1741,7 +1741,9 @@ static bool self_process(HANDLE h)
 {
     if (h == (HANDLE)(LONG_PTR)-1) return true;
     DWORD pid, ppid, st;
-    return !process_of(h, &pid, &ppid, &st) && pid == (DWORD)getpid();
+    if (process_of(h, &pid, &ppid, &st)) return false;
+    tt::Ref r = tt::handle(h, TT_OBJ_PROCESS);
+    return r && tt_process_is_self(r.get());
 }
 static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest = true)
 {
@@ -1932,7 +1934,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         DWORD pid = (DWORD)getpid(), ppid, status;
         if (h != (HANDLE)(LONG_PTR)-1) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
         std::u16string p;
-        if (pid == (DWORD)getpid()) p = tt_main_module && tt_main_module->win_path ? (const char16_t *)tt_main_module->win_path : u"";
+        if (self_process(h)) p = tt_main_module && tt_main_module->win_path ? (const char16_t *)tt_main_module->win_path : u"";
         else {
             extern WCHAR *tt_image_of_handle(HANDLE process, bool native, DWORD *err);   /* loader_api.cpp */
             DWORD err = 0;
