@@ -32,6 +32,19 @@ HWND tt_user32::set_capture(HWND h)
     if (o && o != h && tt_window_get(o)) send_message(o, 0x0215 /* WM_CAPTURECHANGED */, 0, (LPARAM)h);
     return o;
 }
+/* Menu tracking takes capture on the owner even if the owner already holds capture (notifying it with
+ * WM_CAPTURECHANGED while GUI_INMENUMODE is active), and releases capture when exiting menu mode. */
+HWND tt_user_menu_capture(HWND h, bool enter)
+{
+    if (enter) {
+        HWND o = capture_hwnd;
+        capture_hwnd = h;
+        if (o && tt_window_get(o)) send_message(o, 0x0215 /* WM_CAPTURECHANGED */, 0, (LPARAM)h);
+        return o;
+    }
+    if (capture_hwnd == h) capture_hwnd = NULL;
+    return h;
+}
 /* lParam of the SC_RESTORE a compositor focus posts (tt_user_on_focus): DefWindowProc acts on it only while minimized */
 static const LPARAM TT_SC_RESTORE_FOCUS = 0x54540282;
 static void clear_mouse_buttons(void)
@@ -138,6 +151,13 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
         return 0;
     }
     case WM_CLOSE: tt_DestroyWindow(h); return 0;
+    case 0x001F /* WM_CANCELMODE */: {
+        extern void tt_menu_cancel_mode(void);
+        extern bool tt_menu_in_mode(void);
+        tt_menu_cancel_mode();
+        if (!tt_menu_in_mode() && capture_hwnd == h) set_capture(NULL);
+        return 0;
+    }
     case 0x0011 /* WM_QUERYENDSESSION */: return TRUE;
     case WM_PAINT: {   /* validate (and erase) like BeginPaint/EndPaint */
         struct { HDC hdc; BOOL fErase; RECT rc; BOOL r1, r2; BYTE res[32]; } ps;

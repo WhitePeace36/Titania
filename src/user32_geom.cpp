@@ -373,8 +373,18 @@ static void embed_capture_note(HWND o)
     if (oe && oe != ne) tt_xembed_capture(oe, false);
     if (ne && ne != oe) tt_xembed_capture(ne, true);
 }
-static WINAPI HWND tt_SetCapture(HWND h) { HWND o = capture_hwnd; HWND r = set_capture(tt_window_get(h) ? h : NULL); embed_capture_note(o); return r; }
-static WINAPI BOOL tt_ReleaseCapture(void) { HWND o = capture_hwnd; set_capture(NULL); embed_capture_note(o); return TRUE; }
+static WINAPI HWND tt_SetCapture(HWND h)
+{
+    extern bool tt_menu_in_mode(void);
+    if (tt_menu_in_mode()) return NULL;
+    HWND o = capture_hwnd; HWND r = set_capture(tt_window_get(h) ? h : NULL); embed_capture_note(o); return r;
+}
+static WINAPI BOOL tt_ReleaseCapture(void)
+{
+    extern bool tt_menu_in_mode(void);
+    if (tt_menu_in_mode()) return FALSE;
+    HWND o = capture_hwnd; set_capture(NULL); embed_capture_note(o); return TRUE;
+}
 static WINAPI HWND tt_GetCapture(void) { return capture_hwnd; }
 /* FlashWindow(Ex): the window asks for the user's attention. On Wayland that is an activation request
  * without an input serial (xdg_activation_v1): the compositor flashes the task bar entry until the

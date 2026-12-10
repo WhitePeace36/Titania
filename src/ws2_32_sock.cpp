@@ -124,9 +124,12 @@ WINAPI int tt_ws2::tt_closesocket(SOCKET h)
 static WINAPI int tt_shutdown(SOCKET h, int how)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
-    if (shutdown(r.fd, how)) return fail();
-    if (how != SHUT_WR) __atomic_store_n(&r.s->rd_shut, true, __ATOMIC_RELAXED);
-    if (how != SHUT_RD) __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_RELAXED);
+    if (how < 0 || how > 2) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (shutdown(r.fd, how)) {
+        if (!(errno == ENOTCONN && r.s->type == SOCK_DGRAM)) return fail();
+    }
+    if (how != SHUT_WR) __atomic_store_n(&r.s->rd_shut, true, __ATOMIC_RELEASE);
+    if (how != SHUT_RD) __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_RELEASE);
     return wsa_ok(0);
 }
 
@@ -334,6 +337,7 @@ WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
 static WINAPI int tt_sendto(SOCKET h, const char *b, int len, int flags, const void *a, int alen)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
+    if (__atomic_load_n(&r.s->wr_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
     sockaddr_storage ss; socklen_t n = 0;
     if (a && alen) { n = addr_in(a, alen, &ss); if (!n) return fault(); }
     iovec v = { (void *)b, (size_t)(len > 0 ? len : 0) };
@@ -345,6 +349,7 @@ static WINAPI int tt_recvfrom(SOCKET h, char *b, int len, int flags, void *a, in
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (!from_ok(r.s, a, alen)) return SOCKET_ERROR;
+    if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
     if (r.s->type == SOCK_STREAM) a = nullptr, alen = nullptr;   /* ignored, left untouched */
     sockaddr_storage ss; iovec v = { b, (size_t)(len > 0 ? len : 0) };
     msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1; m.msg_name = &ss; m.msg_namelen = sizeof ss;
@@ -1068,6 +1073,7 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
         if (fds[i].events & WP_RDNORM) ev |= POLLIN;
         if (fds[i].events & WP_RDBAND) ev |= POLLRDBAND;
         if (fds[i].events & WP_WRNORM) ev |= POLLOUT;
+        if (p[i].fd >= 0 && r.s && r.s->type == SOCK_STREAM && r.s->state == ST_CONNECTED) ev |= POLLRDHUP;
         p[i].events = ev;
         p[i].revents = 0;
     }
@@ -1082,7 +1088,7 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
         if (h & POLLRDBAND) re |= WP_RDBAND;
         if (h & POLLOUT) re |= WP_WRNORM;
         if (h & POLLERR) re |= WP_ERR;
-        if (h & POLLHUP) re |= WP_HUP;
+        if (h & (POLLHUP | POLLRDHUP)) re |= WP_HUP;
         if (h & POLLNVAL) re |= WP_NVAL;
         fds[i].revents = re;
         if (re) r++;

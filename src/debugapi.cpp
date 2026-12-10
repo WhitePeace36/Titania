@@ -107,7 +107,7 @@ HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);   /* process
 
 namespace {
 /* the port's records, the same in both runtimes */
-enum { DBGM_EVENT = 1, DBGM_CONTINUE, DBGM_DETACH, DBGM_KILL_ON_EXIT, DBGM_BREAK, DBGM_NEWCHILD };
+enum { DBGM_EVENT = 1, DBGM_CONTINUE, DBGM_DETACH, DBGM_KILL_ON_EXIT, DBGM_BREAK, DBGM_NEWCHILD, DBGM_ATTACH_DONE };
 struct dbg_msg {
     uint32_t op, tid, code, flags;      /* EVENT: code the event, flags 1: first chance; CONTINUE: code the status */
     uint64_t a[8];                      /* per event (fill_* below) */
@@ -267,25 +267,6 @@ bool control(const dbg_msg &m)
     default: return true;
     }
 }
-/* the port thread's own events (an attach's): sent and continued here */
-uint32_t port_event(dbg_msg *m, int img_fd = -1)
-{
-    ev_wait w = {}; w.exc = m->code == 1;
-    ev_current = &w;
-    bool sent = send_rec(port_fd, *m, img_fd);
-    if (img_fd >= 0) close(img_fd);
-    if (!sent) { ev_current = NULL; return DBG_CONTINUE_; }
-    while (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) {
-        dbg_msg r; int fd;
-        int k = recv_rec(port_fd, &r, &fd);
-        if (fd >= 0) close(fd);
-        if (k <= 0) { ev_current = NULL; return 0; }   /* (the caller sees the port gone) */
-        if (r.op == DBGM_CONTINUE) { ev_current = NULL; return r.code; }
-        if (r.op == DBGM_BREAK) continue;   /* (the attach ends with a break-in anyway) */
-        if (!control(r)) { ev_current = NULL; return 0; }
-    }
-    return w.status;
-}
 struct mod_info { uint64_t base, name_ptr, dbg_off, dbg_size; std::string path, unix_path; };
 void module_info(const tt_module *m, mod_info *o)
 {
@@ -346,7 +327,19 @@ void fill_process(dbg_msg *m, DWORD tid, uint64_t teb, uint64_t start, int *img)
     snprintf(m->path, sizeof m->path, "%s", i.path.c_str());
     *img = tt_main_module ? image_fd(i) : -1;
 }
-/* DebugActiveProcess: the process as it is now, frozen, then a break-in thread */
+/* DebugActiveProcess: the process as it is now, frozen, then a break-in thread.
+ * All initial attach snapshot events (CREATE_PROCESS, ntdll LOAD_DLL, CREATE_THREADs, remaining LOAD_DLLs)
+ * are streamed up front followed by DBGM_ATTACH_DONE so NtDebugActiveProcess buffers them synchronously
+ * (as Windows queues them before returning, so WaitForDebugEvent(0) sees every initial event immediately),
+ * then we wait for the final DBGM_CONTINUE before unfreezing and firing breakin(). */
+static bool is_ntdll_mod(const mod_info &i)
+{
+    const char *s = i.path.c_str();
+    const char *sl = strrchr(s, '\\');
+    const char *sl2 = strrchr(s, '/');
+    const char *base = sl && (!sl2 || sl > sl2) ? sl + 1 : sl2 ? sl2 + 1 : s;
+    return !strcasecmp(base, "ntdll.dll") || !strcasecmp(base, "ntdll");
+}
 void attach_events(void)
 {
     /* the loader lock first (notify_dll's order: it holds it and takes the event lock), then the freeze: no thread is
@@ -367,20 +360,64 @@ void attach_events(void)
     pthread_mutex_unlock(&tt_threads_lock);
     std::vector<mod_info> mods = modules_now(true, true);
     pthread_mutex_unlock(&tt_loader_lock);
-    bool ok = true;
+    auto send_snap = [](const dbg_msg &msg, int img_fd) -> bool {
+        bool sent = send_rec(port_fd, msg, img_fd);
+        if (img_fd >= 0) close(img_fd);
+        return sent;
+    };
+    size_t ntdll_idx = mods.size();
+    for (size_t i = 0; i < mods.size(); i++) {
+        if (is_ntdll_mod(mods[i])) { ntdll_idx = i; break; }
+    }
+    bool ok = true, sent_any = false;
+    DWORD dll_tid = threads.empty() ? gettid_() : threads[0].tid;
     dbg_msg m;
     if (!threads.empty()) {
         int img;
         fill_process(&m, threads[0].tid, threads[0].teb, threads[0].tid == main_tid ? 0 : threads[0].start, &img);
-        ok = port_event(&m, img) != 0;
+        ok = send_snap(m, img);
+        sent_any = true;
+    }
+    /* Vista+ order: ntdll.dll LOAD_DLL right after CREATE_PROCESS, before CREATE_THREADs */
+    if (ok && ntdll_idx < mods.size()) {
+        fill_dll(&m, mods[ntdll_idx], dll_tid);
+        ok = send_snap(m, image_fd(mods[ntdll_idx]));
+        sent_any = true;
     }
     for (size_t i = 1; ok && i < threads.size(); i++) {
         memset(&m, 0, sizeof m);
         m.op = DBGM_EVENT; m.tid = threads[i].tid; m.code = 2;   /* CREATE_THREAD_DEBUG_EVENT */
         m.a[1] = threads[i].teb; m.a[2] = threads[i].start;
-        ok = port_event(&m) != 0;
+        ok = send_snap(m, -1);
+        sent_any = true;
     }
-    for (size_t i = 0; ok && i < mods.size(); i++) { fill_dll(&m, mods[i], threads.empty() ? gettid_() : threads[0].tid); ok = port_event(&m, image_fd(mods[i])) != 0; }
+    for (size_t i = 0; ok && i < mods.size(); i++) {
+        if (i == ntdll_idx) continue;
+        fill_dll(&m, mods[i], dll_tid);
+        ok = send_snap(m, image_fd(mods[i]));
+        sent_any = true;
+    }
+    if (ok) {
+        memset(&m, 0, sizeof m);
+        m.op = DBGM_ATTACH_DONE;
+        ok = send_snap(m, -1);
+    }
+    if (ok && sent_any) {
+        for (;;) {
+            dbg_msg r; int fd;
+            int k = recv_rec(port_fd, &r, &fd);
+            if (fd >= 0) close(fd);
+            if (k <= 0) { ok = false; break; }
+            if (r.op == DBGM_CONTINUE) break;
+            if (r.op == DBGM_BREAK) {
+                pthread_mutex_lock(&state_lock);
+                pending_breakin = 1;
+                pthread_mutex_unlock(&state_lock);
+                continue;
+            }
+            if (!control(r)) { ok = false; break; }
+        }
+    }
     __atomic_store_n(&start_sent, 1, __ATOMIC_RELEASE);   /* the program's own events from now on */
     tt_unfreeze();
     ev_unlock();
@@ -736,11 +773,14 @@ static_assert(sizeof(DBGUI_WAIT_STATE_CHANGE_) == (TT_64 ? 184 : 96), "DBGUI_WAI
 static_assert(offsetof(DBGUI_WAIT_STATE_CHANGE_, AppClientId) == (TT_64 ? 8 : 4), "DBGUI AppClientId offset");
 static_assert(offsetof(DBGUI_WAIT_STATE_CHANGE_, StateInfo) == (TT_64 ? 24 : 12), "DBGUI StateInfo offset");
 
+struct queued_ev { dbg_msg m; int fd; };
 struct target {
     DWORD pid; int fd; HANDLE hproc;
     bool hung, exit_reported, pending, synth, only_this;   /* only_this: DEBUG_ONLY_THIS_PROCESS (no NEWCHILD from it) */
     DWORD ptid, pcode;
     std::vector<std::pair<DWORD, HANDLE>> threads;   /* the thread handles of its events (ours to close) */
+    std::vector<queued_ev> attach_q;                 /* initial attach events buffered synchronously on attach */
+    size_t attach_pos = 0;
 };
 struct debug_object {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -781,6 +821,9 @@ void close_handle(HANDLE h) { if (h) tt_handle_close(h); }
 void drop_from_obj_locked(debug_object *d, target *t)
 {
     for (size_t i = 0; i < d->t.size(); i++) if (d->t[i] == t) { d->t.erase(d->t.begin() + (long)i); break; }
+    for (size_t i = t->attach_pos; i < t->attach_q.size(); i++)
+        if (t->attach_q[i].fd >= 0) close(t->attach_q[i].fd);
+    t->attach_q.clear();
     if (t->fd >= 0) close(t->fd);
     for (auto &p : t->threads) close_handle(p.second);
     close_handle(t->hproc);
@@ -1130,6 +1173,18 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
             pthread_mutex_unlock(&d->mu);
             return DBG_ST_DEBUGGER_INACTIVE;
         }
+        /* Deliver buffered initial attach events first (zero-timeout WaitForDebugEvent sees them immediately),
+         * never delivering a second event for a target whose current event has not yet been continued. */
+        for (target *t : d->t) {
+            if (!t->pending && t->attach_pos < t->attach_q.size()) {
+                queued_ev q = t->attach_q[t->attach_pos++];
+                if (t->attach_pos >= t->attach_q.size()) { t->attach_q.clear(); t->attach_pos = 0; }
+                if (win_ev) convert_win(t, q.m, win_ev, ex, q.fd);
+                else convert_nt(t, q.m, nt_ev, q.fd);
+                pthread_mutex_unlock(&d->mu);
+                return DBG_ST_SUCCESS;
+            }
+        }
         for (target *t : d->t) {
             if (t->hung && !t->exit_reported && !t->pending) {
                 hung_pid = t->pid;
@@ -1158,7 +1213,7 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
             pf.push_back({ aw.alert_fd, POLLIN, 0 });
         }
         size_t target_base = pf.size();
-        for (target *t : d->t) if (!t->hung) { pf.push_back({ t->fd, POLLIN, 0 }); who.push_back({ t->pid, t->fd }); }
+        for (target *t : d->t) if (!t->hung && !t->pending) { pf.push_back({ t->fd, POLLIN, 0 }); who.push_back({ t->pid, t->fd }); }
         pthread_mutex_unlock(&d->mu);
 
         int timeout = -1;
@@ -1410,8 +1465,31 @@ static WINAPI NTSTATUS tt_NtDebugActiveProcess(HANDLE process, HANDLE dbg_handle
         return DBG_ST_BAD_PARAM;
     }
 
+    /* Drain initial attach snapshot events synchronously (until DBGM_ATTACH_DONE) before returning so
+     * WaitForDebugEvent(0) immediately observes CREATE_PROCESS / LOAD_DLL / CREATE_THREAD as on Windows. */
+    std::vector<queued_ev> init_q;
+    uint64_t deadline = tt_monotonic_100ns() + 50000000ULL; /* 5 s */
+    for (;;) {
+        uint64_t now = tt_monotonic_100ns();
+        if (now >= deadline) break;
+        int rem_ms = (int)((deadline - now + 9999ULL) / 10000ULL);
+        struct pollfd pfd = { sv[0], POLLIN, 0 };
+        int pr = poll(&pfd, 1, rem_ms);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr <= 0) break;
+        dbg_msg m; int fd = -1;
+        int k = recv_rec(sv[0], &m, &fd, MSG_DONTWAIT);
+        if (k == -2) continue;
+        if (k <= 0) { if (fd >= 0) close(fd); break; }
+        if (m.op == DBGM_ATTACH_DONE) { if (fd >= 0) close(fd); break; }
+        if (m.op == DBGM_EVENT && m.code >= 1 && m.code <= 8) init_q.push_back({ m, fd });
+        else if (fd >= 0) close(fd);
+    }
+
     pthread_mutex_lock(&d->mu);
-    add_target_locked(d, pid, sv[0], hp, false);
+    target *t = add_target_locked(d, pid, sv[0], hp, false);
+    t->attach_q = std::move(init_q);
+    t->attach_pos = 0;
     pthread_mutex_unlock(&d->mu);
     return DBG_ST_SUCCESS;
 }
@@ -1537,8 +1615,13 @@ static NTSTATUS nt_debug_continue_impl(HANDLE dbg_handle, const DBG_CID_ *cid, N
     if (!t || !t->pending || t->ptid != tid) { pthread_mutex_unlock(&d->mu); return DBG_ST_BAD_PARAM; }
     t->pending = false;
     if (!t->synth) {
-        dbg_msg m = {}; m.op = DBGM_CONTINUE; m.tid = tid; m.code = st;
-        if (!send_rec(t->fd, m, -1, true)) { t->hung = true; dbg_wake(d); }
+        if (t->attach_pos < t->attach_q.size()) {
+            dbg_wake(d);
+        } else {
+            dbg_msg m = {}; m.op = DBGM_CONTINUE; m.tid = tid; m.code = st;
+            if (!send_rec(t->fd, m, -1, true)) t->hung = true;
+            dbg_wake(d);
+        }
     }
     if (st != DBG_REPLY_LATER_ || t->synth) {
         if (t->pcode == 4) {

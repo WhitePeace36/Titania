@@ -1590,6 +1590,13 @@ static WINAPI BOOL tt_InternetQueryOptionW(HANDLE h, DWORD opt, void *buf, DWORD
 static WINAPI BOOL tt_InternetQueryOptionA(HANDLE h, DWORD opt, void *buf, DWORD *len) { return query_option<char>(h, opt, buf, len); }
 template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD len)
 {
+    if (opt == 1 /* INTERNET_OPTION_CALLBACK */) {
+        if (!hh) { tt_set_last_error(12018 /* ERROR_INTERNET_INCORRECT_HANDLE_TYPE */); return FALSE; }
+        href h = get(hh);
+        if (!h) return FALSE;
+        tt_set_last_error(12011 /* ERROR_INTERNET_OPTION_NOT_SETTABLE */);
+        return FALSE;
+    }
     href h = hh ? get(hh) : href{};
     if (hh && !h) return FALSE;
     if (opt == 75 /* INTERNET_OPTION_PER_CONNECTION_OPTION */)

@@ -1021,7 +1021,9 @@ static WINAPI BOOL tt_WinHttpSendRequest(void *r, const WCHAR *hd, DWORD hlen, v
 {
     href h = get(r, K_REQUEST);
     if (!h) return FALSE;
-    if (hd && hlen) tt_http_add_headers(h->headers, u8(hd, hlen == (DWORD)-1 ? -1 : (int)hlen), 0xA0000000u);
+    /* On Windows, non-NULL lpszHeaders with dwHeadersLength == 0 (or -1) is treated as NUL-terminated
+     * (Wine winhttp:test_not_modified passes dwHeadersLength = 0 for If-Modified-Since). */
+    if (hd && (hlen || *hd)) tt_http_add_headers(h->headers, u8(hd, (hlen == 0 || hlen == (DWORD)-1) ? -1 : (int)hlen), 0xA0000000u);
     if (ctx) h->ctx = ctx;
     if (!start(h.get(), opt, optlen, total)) return FALSE;
     uint64_t first = opt ? optlen : 0;   /* the rest comes through WinHttpWriteData */
@@ -1191,7 +1193,12 @@ static WINAPI BOOL tt_WinHttpQueryHeaders(void *r, DWORD level, const WCHAR *nam
 static WINAPI BOOL tt_WinHttpQueryAuthSchemes(void *r, DWORD *supported, DWORD *first, DWORD *target)
 {
     href h = get(r, K_REQUEST);
-    if (!h || !have_response(h.get())) return FALSE;
+    if (!h) return FALSE;
+    if (!supported || !first || !target) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!h->req || !h->req->started || !tt_http_headers_done(h->req)) {
+        tt_set_last_error(4317 /* ERROR_INVALID_OPERATION */);
+        return FALSE;
+    }
     bool proxy = tt_http_status(h->req) == 407;
     DWORD level = proxy ? 41 : 40, idx = 0, sup = 0, fst = 0;
     std::string v;
@@ -1202,10 +1209,10 @@ static WINAPI BOOL tt_WinHttpQueryAuthSchemes(void *r, DWORD *supported, DWORD *
         if (b && !fst) fst = b;
         sup |= b;
     }
-    if (!sup) { tt_set_last_error(ERROR_WINHTTP(4)); return FALSE; }
-    if (supported) *supported = sup;
-    if (first) *first = fst;
-    if (target) *target = proxy ? 1 : 0;
+    if (!sup) { tt_set_last_error(4317 /* ERROR_INVALID_OPERATION */); return FALSE; }
+    *supported = sup;
+    *first = fst;
+    *target = proxy ? 1 : 0;
     return TRUE;
 }
 static WINAPI BOOL tt_WinHttpSetCredentials(void *r, DWORD target, DWORD scheme, const WCHAR *user, const WCHAR *pass, void *params)

@@ -16,6 +16,9 @@
 #include "ui.h"
 #include "nls.h"
 bool tt_window_popups_free(HWND owner);   /* user32.cpp: popups are xdg_popups, not drawn into the owner */
+extern HWND tt_user_menu_capture(HWND h, bool enter);   /* user32_events.cpp */
+#include <sys/syscall.h>
+#include <unistd.h>
 #include <wctype.h>
 #include <algorithm>
 #include <string>
@@ -555,6 +558,8 @@ static std::vector<std::pair<HWND, HMENU>> sys;
 void tt_menu_window_destroyed(HWND h, HMENU menu)
 {
     if (menu) tt_DestroyMenu(menu);
+    extern void tt_menu_owner_destroyed(HWND h);
+    tt_menu_owner_destroyed(h);
     tt::ScopedLock lk(sys_lock);
     for (size_t k = 0; k < sys.size(); k++)
         if (sys[k].first == h) { tt_DestroyMenu(sys[k].second); sys.erase(sys.begin() + (long)k); break; }
@@ -921,6 +926,8 @@ struct tracker {
     RECT exclude = {};
 };
 thread_local tracker *cur;
+static DWORD menu_mode_tid;
+static DWORD menu_mode_flags;
 
 bool notify_ok(tracker *t) { return !(t->flags & 0x80 /* TPM_NONOTIFY */); }
 RECT bar_screen_rect(HWND h)
@@ -1244,13 +1251,19 @@ void character(tracker *t, WCHAR ch)
 bool run(tracker *t)
 {
     tracker *outer = cur;
+    DWORD prev_tid = __atomic_load_n(&menu_mode_tid, __ATOMIC_RELAXED);
+    DWORD prev_flags = __atomic_load_n(&menu_mode_flags, __ATOMIC_RELAXED);
+    DWORD my_tid = (DWORD)syscall(SYS_gettid);
+    DWORD my_flags = 0x4 /* GUI_INMENUMODE */ | (!t->bar ? 0x10u /* GUI_POPUPMENUMODE */ : 0u);
     cur = t;
-    set_capture(t->owner);
+    __atomic_store_n(&menu_mode_flags, my_flags, __ATOMIC_RELEASE);
+    __atomic_store_n(&menu_mode_tid, my_tid, __ATOMIC_RELEASE);
+    tt_user_menu_capture(t->owner, true);
     bool idle = false;
-    while (!t->done) {
+    while (!t->done && tt_window_get(t->owner)) {
         MSG m;
         if (!peek(&m, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
-            if (get_capture() != t->owner) break;   /* someone else took the mouse */
+            if (!tt_window_get(t->owner) || get_capture() != t->owner) break;   /* someone else took the mouse or owner died */
             if (!idle) {   /* once per wait, the owner may post what the menu waits for (Wine user32:menu hung there) */
                 idle = true;
                 if (notify_ok(t)) send(t->owner, 0x0121 /* WM_ENTERIDLE */, 2 /* MSGF_MENU */, t->pops.empty() ? 0 : (LPARAM)t->pops.back().wnd);
@@ -1277,19 +1290,22 @@ bool run(tracker *t)
         if (m.message == 0x0101 || m.message == 0x0105) continue;   /* key releases */
         translate(&m);
         dispatch(&m);
+        if (m.message == 0x001F /* WM_CANCELMODE */ && m.hwnd == t->owner) { t->done = true; break; }
         if (m.message == 0x000F /* WM_PAINT */ || m.message == 0x0113 /* WM_TIMER */) redraw_all(t);   /* the owner may have painted over them */
-        if (get_capture() != t->owner && !t->done) break;
+        if ((!tt_window_get(t->owner) || get_capture() != t->owner) && !t->done) break;
     }
     close_from(t, 0);
     int was = t->bar_sel;
     t->bar_sel = -1;
     if (was >= 0) redraw_bar(t);
-    if (get_capture() == t->owner) release_capture();
-    if (notify_ok(t)) {
+    tt_user_menu_capture(t->owner, false);
+    if (notify_ok(t) && tt_window_get(t->owner)) {
         send(t->owner, 0x011F /* WM_MENUSELECT */, (WPARAM)(DWORD)UI_MAKELONG(0, 0xFFFF), 0);
         send(t->owner, 0x0212 /* WM_EXITMENULOOP */, t->bar ? FALSE : TRUE, 0);
     }
     cur = outer;
+    __atomic_store_n(&menu_mode_tid, outer ? prev_tid : 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&menu_mode_flags, outer ? prev_flags : 0u, __ATOMIC_RELEASE);
     return t->execute;
 }
 void begin(tracker *t, HMENU init)
@@ -1315,6 +1331,24 @@ HWND menu_window(HWND h)
     return nullptr;
 }
 }   // namespace
+
+void tt_menu_owner_destroyed(HWND h)
+{
+    if (cur && cur->owner == h) cur->done = true;
+}
+void tt_menu_cancel_mode(void)
+{
+    if (cur) { cur->done = true; post(cur->owner, 0, 0, 0); }
+}
+bool tt_menu_in_mode(void)
+{
+    return cur != nullptr;
+}
+DWORD tt_menu_gui_flags(DWORD tid)
+{
+    return tid && __atomic_load_n(&menu_mode_tid, __ATOMIC_ACQUIRE) == tid
+        ? __atomic_load_n(&menu_mode_flags, __ATOMIC_ACQUIRE) : 0u;
+}
 
 /* popup menu windows (class #32768): drawn by the tracking code */
 static LRESULT WINAPI menu_wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)

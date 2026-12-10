@@ -463,6 +463,8 @@ static WINAPI DWORD tt_WaitForInputIdle(HANDLE p, DWORD ms)
 {
     (void)ms;
     if (!process_handle_ok(p)) { tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
+    extern bool tt_spawn_ended(HANDLE h);
+    if (p != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(p)) { tt_set_last_error(ERROR_INVALID_HANDLE); return WAIT_FAILED; }
     return 0;
 }
 /* IsImmersiveProcess: no process here is a UWP (immersive) app. Like Windows it needs a process handle with query
@@ -1259,6 +1261,8 @@ static WINAPI BOOL tt_GetGUIThreadInfo(DWORD tid, GUITHREADINFO_ *gi)
     auto mine = [&](HWND h) -> HWND { tt_window *w = tt_window_get(h); return w && (DWORD)w->thread->tid == tid ? h : NULL; };
     memset((char *)gi + sizeof(DWORD), 0, sizeof *gi - sizeof(DWORD));
     gi->hwndActive = mine(active_hwnd); gi->hwndFocus = mine(focus_hwnd); gi->hwndCapture = mine(capture_hwnd);
+    extern DWORD tt_menu_gui_flags(DWORD tid);
+    gi->flags |= tt_menu_gui_flags(tid);
     HWND ch; RECT cr; bool vis;
     if (tid == (DWORD)syscall(SYS_gettid) && tt_caret_info(&ch, &cr, &vis)) {
         gi->hwndCaret = ch; gi->rcCaret = cr;

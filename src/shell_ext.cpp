@@ -47,6 +47,7 @@ static void *reap(void *p) { int st; waitpid((pid_t)(intptr_t)p, &st, 0); return
 static bool xdg_open(const std::string &what)
 {
     if (what.empty() || what[0] == '-') return false;   /* never an option of xdg-open */
+    if (!getenv("WAYLAND_DISPLAY") && !getenv("DISPLAY")) return false;   /* headless: no desktop handler */
     const char *argv[] = { "xdg-open", what.c_str(), nullptr };
     pid_t pid;
     posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
@@ -292,6 +293,19 @@ static int host_open_path(const std::u16string &win, int depth)
         int r = host_open(uw, depth + 1);
         return r == 2 ? 1155 : r;
     }
+    /* For regular files with no Windows registry association, only delegate recognized desktop document/media
+     * types to xdg-open; unknown/unassociated extensions (e.g. .noassoc) return ERROR_NO_ASSOCIATION. */
+    if (S_ISREG(st.st_mode)) {
+        static const char *const doc_exts[] = {
+            ".txt", ".pdf", ".htm", ".html", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".ico",
+            ".mp3", ".mp4", ".mkv", ".wav", ".ogg", ".flac", ".avi", ".mov", ".webm", ".m4a", ".m4v",
+            ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".odp", ".rtf", ".csv",
+            ".xml", ".json", ".log", ".md", ".ini", ".cfg", ".zip", ".tar", ".gz", ".7z", ".rar"
+        };
+        bool known = false;
+        for (const char *x : doc_exts) if (!strcasecmp(ext, x)) { known = true; break; }
+        if (!known) return 1155;
+    }
     return xdg_open(target) ? 0 : 1155;
 }
 static int host_open(const std::u16string &arg, int depth)
@@ -429,6 +443,26 @@ static int shell_execute(SEIW *e)
     a.show = e->nShow;
     if (e->lpDirectory && *e->lpDirectory) a.dir = (const char16_t *)e->lpDirectory;
     else { WCHAR cwd[1024]; DWORD n = k32<DWORD (WINAPI *)(DWORD, LPWSTR)>("GetCurrentDirectoryW")(1024, cwd); if (n && n < 1024) a.dir = (const char16_t *)cwd; }
+    if (e->fMask & 0x200 /* SEE_MASK_DOENVSUBST */) {
+        typedef DWORD (WINAPI *ees_t)(LPCWSTR, LPWSTR, DWORD);
+        ees_t ees = k32<ees_t>("ExpandEnvironmentStringsW");
+        if (ees) {
+            WCHAR exp[2048];
+            DWORD n = ees((LPCWSTR)file.c_str(), exp, 2048);
+            if (n && n < 2048) file.assign((const char16_t *)exp);
+            if (!a.dir.empty()) {
+                n = ees((LPCWSTR)a.dir.c_str(), exp, 2048);
+                if (n && n < 2048) a.dir.assign((const char16_t *)exp);
+            }
+        }
+    }
+    /* Strip balanced outer double-quotes (e.g. "\"C:\\path\"" or "\"\"C:\\path\"\"") and trailing spaces;
+     * internal quotes remain and are rejected below (review R3). Leading spaces are NOT stripped (Windows FNF). */
+    while (file.size() >= 2 && file.front() == u'"' && file.back() == u'"')
+        file = file.substr(1, file.size() - 2);
+    while (!file.empty() && file.back() == u' ')
+        file.pop_back();
+    if (file.empty()) return 2;
     bool url = is_url(file);
     if (url && scheme_of(file) == u"file") {   /* a file: URL is that file (review F3) */
         std::u16string p = file_url_path(file);

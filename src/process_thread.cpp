@@ -487,6 +487,31 @@ static void shutdown_watchdog_arm(UINT code, bool detach)
     alarm(5);
 }
 static void terminate_other_threads(UINT code);
+/* If a terminated Windows thread was holding tt_loader_lock (e.g. via LdrLockLoaderLock), reclaim it
+ * now that every other Windows thread has been stopped so the surviving caller never deadlocks. */
+static void reclaim_abandoned_loader_lock(void)
+{
+    if (pthread_mutex_trylock(&tt_loader_lock) == 0) {
+        pthread_mutex_unlock(&tt_loader_lock);
+        return;
+    }
+    pid_t owner = (pid_t)tt_loader_lock.__data.__owner;
+    pid_t me = (pid_t)syscall(SYS_gettid);
+    if (owner <= 0 || owner == me) return;
+    bool dead_win_thread = false;
+    pthread_mutex_lock(&tt_threads_lock);
+    for (tt_thread *t = tt_threads; t; t = t->next) {
+        if (__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == owner) {
+            dead_win_thread = __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&tt_threads_lock);
+    if (dead_win_thread) {
+        extern void tt_loader_reset_abandoned_lock(void);
+        tt_loader_reset_abandoned_lock();
+    }
+}
 void __attribute__((noreturn)) tt_process_shutdown(UINT code)
 {
     pid_t me = (pid_t)syscall(SYS_gettid), prev = 0;
@@ -497,20 +522,26 @@ void __attribute__((noreturn)) tt_process_shutdown(UINT code)
     TT_TRACE("process shutdown, exit code %u\n", code);
     __atomic_store_n(&shutdown_in_progress, 1, __ATOMIC_RELEASE);   /* LdrShutdownProcess: DXVK skips its waits on threads then */
     shutdown_watchdog_arm(code, true);
-    pthread_mutex_lock(&tt_loader_lock);
+    bool locked = (pthread_mutex_trylock(&tt_loader_lock) == 0);
     terminate_other_threads(code);
+    if (!locked) {
+        reclaim_abandoned_loader_lock();
+        pthread_mutex_lock(&tt_loader_lock);
+    }
     tt_fls_thread_exit(tt_current());
     extern void tt_loader_process_detach(void);
     tt_loader_process_detach();
     tt_exit_process((int)code);
 }
 /* NtTerminateProcess(NULL, code): every thread but the caller ends with that code; the caller goes on (it is the
- * first step of RtlExitUserProcess, and programs that end themselves through ntdll make it too). */
+ * first step of RtlExitUserProcess, and programs that end themselves through ntdll make it too). Must NOT block
+ * on tt_loader_lock first: another thread may hold LdrLockLoaderLock indefinitely (Wine kernel32:loader). */
 void tt_terminate_other_threads(UINT code)
 {
-    pthread_mutex_lock(&tt_loader_lock);   /* as the shutdown: no thread is stopped holding it */
+    bool locked = (pthread_mutex_trylock(&tt_loader_lock) == 0);
     terminate_other_threads(code);
-    pthread_mutex_unlock(&tt_loader_lock);
+    if (locked) pthread_mutex_unlock(&tt_loader_lock);
+    else reclaim_abandoned_loader_lock();
     /* they no longer keep the process alive: it ends when the caller does */
     pthread_mutex_lock(&tt_threads_lock);
     tt_thread *self = tt_current();
@@ -742,6 +773,11 @@ DWORD tt_thread_op_by_id(DWORD tid, int op, DWORD arg, CONTEXT *c, DWORD *out, t
 {
     tt_object *o = tt_thread_object_by_id(tid);
     if (!o) {
+        extern void tt_wait_main_thread_registered(DWORD tid);
+        tt_wait_main_thread_registered(tid);
+        o = tt_thread_object_by_id(tid);
+    }
+    if (!o) {
         DWORD dcode = 0;
         if (op == TT_MT_INFO && info && tt_thread_dead_exit_code(tid, &dcode)) {
             if (out) *out = 0;
@@ -756,14 +792,33 @@ DWORD tt_thread_op_by_id(DWORD tid, int op, DWORD arg, CONTEXT *c, DWORD *out, t
     DWORD err = 0;
     *out = 0;
     bool ended = __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE);
+    extern bool tt_spawn_main_is_suspended(void);
+    extern bool tt_spawn_main_try_resume(void);
+    bool is_main = (t == main_thread);
     switch (op) {
     case TT_MT_SUSPEND: {
         if (ended) { err = ERROR_ACCESS_DENIED; break; }
         DWORD prev = suspend_thread(t, false, &err);
-        if (prev != (DWORD)-1) { *out = prev; err = 0; }
+        if (prev != (DWORD)-1) {
+            *out = prev + (is_main && tt_spawn_main_is_suspended() ? 1u : 0u);
+            err = 0;
+        }
         break;
     }
-    case TT_MT_RESUME: *out = ended ? 0 : resume_thread(t); break;
+    case TT_MT_RESUME: {
+        if (ended) { *out = 0; break; }
+        if (is_main && tt_spawn_main_is_suspended()) {
+            if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0) {
+                DWORD prev = resume_thread(t);
+                *out = prev + 1u;
+            } else {
+                *out = tt_spawn_main_try_resume() ? 1u : 0u;
+            }
+            break;
+        }
+        *out = resume_thread(t);
+        break;
+    }
     case TT_MT_GETCTX: case TT_MT_SETCTX:
         err = !c ? ERROR_INVALID_PARAMETER : ended ? ERROR_ACCESS_DENIED : thread_context(t, c, op == TT_MT_SETCTX);
         break;

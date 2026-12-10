@@ -5095,6 +5095,19 @@ void tt_loader::loader_mirror_leave(void)
 {
     if (!--loader_lock_mirror.RecursionCount) { loader_lock_mirror.OwningThread = NULL; loader_lock_mirror.LockCount = -1; }
 }
+/* After NtTerminateProcess(NULL, code) / ExitProcess terminates a thread that was holding LdrLockLoaderLock,
+ * reset both the underlying recursive mutex and its PEB.LoaderLock mirror so the surviving thread never deadlocks. */
+void tt_loader_reset_abandoned_lock(void)
+{
+    pthread_mutexattr_t a;
+    pthread_mutexattr_init(&a);
+    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&tt_loader_lock, &a);
+    pthread_mutexattr_destroy(&a);
+    loader_lock_mirror.LockCount = -1;
+    loader_lock_mirror.RecursionCount = 0;
+    loader_lock_mirror.OwningThread = NULL;
+}
 /* LdrLockLoaderLock / LdrUnlockLoaderLock: the cookie is the owner's thread id (as Wine); flags 1
  * (RAISE_ON_ERRORS) is accepted, 2 (TRY_ONLY) reports 1 entered / 2 busy */
 static WINAPI NTSTATUS tt_LdrLockLoaderLock(ULONG flags, ULONG *disp, ULONG_PTR *cookie)

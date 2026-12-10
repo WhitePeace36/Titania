@@ -582,6 +582,20 @@ void tt_spawn_publish_peb(void)
 }
 /* The parent may read and change the initial context while we wait (Get/SetThreadContext on the thread handle of a
  * CREATE_SUSPENDED child), or end us (TerminateThread: main_state goes to TT_MAIN_ENDED and the process is killed). */
+bool tt_spawn_main_is_suspended(void)
+{
+    return tt_spawn_info && (__atomic_load_n(&tt_spawn_info->suspended, __ATOMIC_ACQUIRE) & 1u) != 0;
+}
+bool tt_spawn_main_try_resume(void)
+{
+    if (!tt_spawn_info) return false;
+    if (__atomic_fetch_and(&tt_spawn_info->suspended, ~1u, __ATOMIC_ACQ_REL) & 1u) {
+        if (!__atomic_load_n(&tt_spawn_info->suspended, __ATOMIC_ACQUIRE))
+            futex(&tt_spawn_info->suspended, FUTEX_WAKE, 1);
+        return true;
+    }
+    return false;
+}
 bool tt_spawn_child_wait_resume(const CONTEXT *init, CONTEXT *start)
 {
     if (!tt_spawn_info) return false;
@@ -1336,6 +1350,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
 {
     (void)pattr; (void)tattr;
     if (!pi || (!app && !cmdline)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    memset(pi, 0, sizeof *pi);
     spawn_opts opt;
     opt.cmd = cmdline ? W(cmdline) : u"\"" + W(app) + u"\"";
     if (tt_debug) {

@@ -1453,6 +1453,22 @@ static void sigterm_debug_init(void)
 static void sigterm_debug_init(void) {}
 #endif
 
+static pid_t main_early_tid;
+static uint32_t main_registered;
+void tt_wait_main_thread_registered(DWORD tid)
+{
+    pid_t early = __atomic_load_n(&main_early_tid, __ATOMIC_ACQUIRE);
+    if (!early || (DWORD)early != tid) return;
+    if (__atomic_load_n(&main_registered, __ATOMIC_ACQUIRE)) return;
+    uint64_t end = tt_monotonic_100ns() + 5000000ULL; /* 500 ms */
+    while (!__atomic_load_n(&main_registered, __ATOMIC_ACQUIRE)) {
+        uint64_t now = tt_monotonic_100ns();
+        if (now >= end) break;
+        uint64_t rem = end - now;
+        struct timespec ts = { (time_t)(rem / 10000000ULL), (long)((rem % 10000000ULL) * 100ULL) };
+        tt_futex_wait(&main_registered, 0, &ts);
+    }
+}
 static void *win_main_thread(void *p)
 {
     (void)p;
@@ -1461,6 +1477,8 @@ static void *win_main_thread(void *p)
     t->resume_futex = 1;
     t->counted = true;   /* the 1 live_threads starts with */
     main_thread = t;
+    __atomic_store_n(&main_registered, 1, __ATOMIC_RELEASE);
+    tt_futex_wake(&main_registered, INT32_MAX);
     process_params_fill();   /* before the parent learns our PEB (tt_load_exe publishes it): ProcessParameters complete then */
     tt_spawn_main_started(t->tid, t->teb);   /* CreateProcess in the parent waits for the id */
     tt_seh_init();
@@ -1588,7 +1606,6 @@ static void *win_main_thread(void *p)
     tt_process_shutdown((UINT)code);   /* returning from the entry point: ExitProcess, as the CRT's exit() does */
 }
 
-static pid_t main_early_tid;
 static uint32_t main_go;
 static void *win_main_thread_early(void *p)
 {

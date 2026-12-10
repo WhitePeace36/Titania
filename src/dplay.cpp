@@ -1317,7 +1317,20 @@ static HRESULT WINAPI dp4_DestroyPlayer(DP4Obj *s, DWORD id) { std::lock_guard<s
 static HRESULT WINAPI dp4_EnumGroupPlayers(DP4Obj *, DWORD, GUID *, void *, void *, DWORD) { return DP_OK_; }
 static HRESULT WINAPI dp4_EnumGroups(DP4Obj *, GUID *, void *, void *, DWORD) { return DP_OK_; }
 static HRESULT WINAPI dp4_EnumPlayers(DP4Obj *, GUID *, void *, void *, DWORD) { return DP_OK_; }
-static HRESULT WINAPI dp4_EnumSessions(DP4Obj *, void *, DWORD, void *, void *, DWORD) { return DP_OK_; }
+static HRESULT WINAPI dp4_EnumSessions(DP4Obj *s, void *dpsd, DWORD timeout, void *cb, void *ctx, DWORD flags)
+{
+    (void)timeout; (void)ctx;
+    {
+        std::lock_guard<std::mutex> l(s->mtx);
+        if (!s->initialized) return DPERR_UNINITIALIZED_;
+    }
+    if (!dpsd || !cb || !tt_mem_readable(dpsd, sizeof(DWORD))) return E_INVALIDARG;
+    DWORD sz = 0;
+    memcpy(&sz, dpsd, sizeof(DWORD));
+    if (sz < 80) return E_INVALIDARG;
+    if (flags & ~0xF3u) return E_INVALIDARG;
+    return DP_OK_;
+}
 static HRESULT WINAPI dp4_GetCaps(DP4Obj *s, DPCAPS_ *pcaps, DWORD flags)
 {
     if (flags & ~1u /* DPGETCAPS_GUARANTEED */) return DPERR_INVALIDFLAGS_;

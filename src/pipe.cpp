@@ -205,6 +205,7 @@ struct tt_pipe {
     std::vector<char> left; size_t loff = 0;          /* the unread rest of a message */
     size_t left_size() const { return left.size() - loff; }
     bool released = false;           /* server: the instance was given up (last CloseHandle) */
+    uint32_t closed = 0;             /* last handle of this end closed (wakes tt_pipe_flush) */
     uint32_t accepts = 0;            /* server: overlapped ConnectNamedPipe operations not completed yet (futex) */
     uint32_t sync_connects = 0;      /* server: threads waiting in a synchronous ConnectNamedPipe (atomic) */
     uint32_t transfer_busy = 0;      /* an overlapped transfer pends since the last operation that completed (atomic) */
@@ -610,7 +611,10 @@ static void release_instance(tt_pipe *p)
  * The listening socket stays open until then: a pending ConnectNamedPipe still polls it. */
 void tt_pipe_last_close(tt_object *o)
 {
-    if (o->u.file.pipe) release_instance(o->u.file.pipe);
+    if (o->u.file.pipe) {
+        __atomic_store_n(&o->u.file.pipe->closed, 1u, __ATOMIC_RELEASE);
+        release_instance(o->u.file.pipe);
+    }
 }
 void tt_pipe_release(tt_object *o)
 {
@@ -991,11 +995,30 @@ BOOL tt_pipe_flush(tt_object *o)
     NTSTATUS st = end_fd(o, p, &fd);
     if (st) { tt_set_last_error(status_error(st)); return FALSE; }
     for (;;) {
+        if (__atomic_load_n(&p->closed, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) != fd ||
+            client_dropped(p)) {
+            tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_);
+            return FALSE;
+        }
         int q = 0;
         if (ioctl(fd, SIOCOUTQ, &q) < 0 || q <= 0) return TRUE;
         struct pollfd pf = { fd, POLLRDHUP, 0 };
-        if (poll(&pf, 1, 1) == 1 && (pf.revents & (POLLHUP | POLLRDHUP | POLLERR | POLLNVAL))) return TRUE;
-        if (client_dropped(p)) { tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }
+        int pr = poll(&pf, 1, 1);
+        if (pr == 1 && (pf.revents & (POLLHUP | POLLRDHUP | POLLERR | POLLNVAL))) {
+            if (__atomic_load_n(&p->closed, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) != fd ||
+                client_dropped(p)) {
+                tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_);
+                return FALSE;
+            }
+            int q2 = 0;
+            if (ioctl(fd, SIOCOUTQ, &q2) == 0 && q2 > 0) {
+                tt_set_last_error(ERROR_BROKEN_PIPE_);
+                return FALSE;
+            }
+            return TRUE;
+        }
     }
 }
 
