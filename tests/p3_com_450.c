@@ -697,8 +697,8 @@ static void test_ole32(HMODULE ole)
             in.pwszVal = L"TitaniaProp450";
             unsigned char buf[256] = {0};
             ULONG cb = sizeof(buf);
-            CHECK(pV2P(&in, 1200, buf, &cb, 2, FALSE, NULL) != NULL && cb > 8, "StgConvertVariantToProperty failed");
-            CHECK(pP2V(buf, 1200, &out, NULL) == TRUE && out.vt == VT_LPWSTR && out.pwszVal && wcscmp(out.pwszVal, L"TitaniaProp450") == 0,
+            CHECK(pV2P(&in, 1200, buf, &cb, 2, FALSE, NULL) == (void *)buf && cb > 8, "StgConvertVariantToProperty failed");
+            CHECK(pP2V(buf, 1200, &out, NULL) == FALSE && out.vt == VT_LPWSTR && out.pwszVal && wcscmp(out.pwszVal, L"TitaniaProp450") == 0,
                   "StgConvertPropertyToVariant mismatch");
             if (out.pwszVal) CoTaskMemFree(out.pwszVal);
 
@@ -711,7 +711,7 @@ static void test_ole32(HMODULE ole)
                 cb = sizeof(buf);
                 memset(buf, 0, sizeof(buf));
                 CHECK(pV2P(&bin, 1200, buf, &cb, 3, FALSE, NULL) != NULL, "StgConvertVariantToProperty VT_BSTR(1200) failed");
-                CHECK(pP2V(buf, 1200, &bout, NULL) == TRUE && bout.vt == VT_BSTR && bout.bstrVal && wcscmp(bout.bstrVal, L"BstrProp450") == 0,
+                CHECK(pP2V(buf, 1200, &bout, NULL) == FALSE && bout.vt == VT_BSTR && bout.bstrVal && wcscmp(bout.bstrVal, L"BstrProp450") == 0,
                       "StgConvertPropertyToVariant VT_BSTR(1200) mismatch (M2)");
                 if (bout.bstrVal) SysFreeString(bout.bstrVal);
 
@@ -719,7 +719,7 @@ static void test_ole32(HMODULE ole)
                 cb = sizeof(buf);
                 memset(buf, 0, sizeof(buf));
                 CHECK(pV2P(&bin, 1252, buf, &cb, 4, FALSE, NULL) != NULL, "StgConvertVariantToProperty VT_BSTR(1252) failed");
-                CHECK(pP2V(buf, 1252, &bout, NULL) == TRUE && bout.vt == VT_BSTR && bout.bstrVal && wcscmp(bout.bstrVal, L"BstrProp450") == 0,
+                CHECK(pP2V(buf, 1252, &bout, NULL) == FALSE && bout.vt == VT_BSTR && bout.bstrVal && wcscmp(bout.bstrVal, L"BstrProp450") == 0,
                       "StgConvertPropertyToVariant VT_BSTR(1252) mismatch (M2)");
                 if (bout.bstrVal) SysFreeString(bout.bstrVal);
                 SysFreeString(b_in);

@@ -28,6 +28,7 @@
  */
 #include "titania.h"
 #include "nt_internal.h"
+#include "sxs_com.h"
 #include <sys/stat.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -50,8 +51,12 @@
 
 namespace {
 /* a resolved dependency: where its files are and which names it redirects */
-struct sxs_asm { std::string name, version, dir; std::vector<std::string> files; };
-struct sxs_set { bool resolved = false; unsigned gen = 0; std::vector<sxs_asm> asms; };
+struct sxs_asm { std::string name, version, dir, manifest; std::vector<std::string> files; };
+/* registration-free COM: the manifests' comClass, progid and comInterface*ProxyStub elements; data: what
+ * FindActCtxSectionGuid hands out */
+struct sxs_class { GUID clsid; tt_sxs_class info; std::vector<std::string> progids; std::vector<BYTE> data; };
+struct sxs_proxy { GUID iid, proxy; std::vector<BYTE> data; };
+struct sxs_set { bool resolved = false; unsigned gen = 0; std::vector<sxs_asm> asms; std::vector<sxs_class> classes; std::vector<sxs_proxy> proxies; };
 struct actctx { DWORD magic; LONG refs; WCHAR *source; bool zombie; char *manifest; size_t manifest_len; sxs_set *sxs; };
 /* What the TEB shows of the thread's stack of activated contexts, Windows' layout: TEB.ActivationContextStackPointer
  * -> ACTIVATION_CONTEXT_STACK.ActiveFrame -> RTL_ACTIVATION_CONTEXT_STACK_FRAME (Previous, ActivationContext, Flags).
@@ -528,7 +533,7 @@ static bool resolve_dep(sxs_identity id, const std::string &app_dir, sxs_asm &ou
         if (!found.empty()) {
             std::string dir = child_ci(sxs, found.substr(0, found.size() - 9));
             out.files.clear();
-            if (!dir.empty() && manifest_files(mdir + "/" + found, id, true, out.files)) { out.name = id.name; out.version = id.version; out.dir = dir; return true; }
+            if (!dir.empty() && manifest_files(mdir + "/" + found, id, true, out.files)) { out.name = id.name; out.version = id.version; out.dir = dir; out.manifest = mdir + "/" + found; return true; }
         }
     }
     if (app_dir.empty()) return false;
@@ -540,15 +545,138 @@ static bool resolve_dep(sxs_identity id, const std::string &app_dir, sxs_asm &ou
     }
     out.files.clear();
     if (m.empty() || !manifest_files(m, id, false, out.files)) return false;
-    out.name = id.name; out.version = id.version; out.dir = dir;
+    out.name = id.name; out.version = id.version; out.dir = dir; out.manifest = m;
     return true;
+}
+/* ---- registration-free COM ---- */
+static bool guid_of(const std::string &s, GUID *g)
+{
+    unsigned a, b, c, d[8]; char end;
+    if (sscanf(s.c_str(), "{%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x%c", &a, &b, &c, d, d + 1, d + 2, d + 3, d + 4, d + 5, d + 6, d + 7, &end) != 12 || end != '}') return false;
+    g->d1 = a; g->d2 = (USHORT)b; g->d3 = (USHORT)c;
+    for (int i = 0; i < 8; i++) g->d4[i] = (BYTE)d[i];
+    return true;
+}
+/* miscStatus="recomposeonresize,insideout": OLEMISC flags */
+static DWORD olemisc_of(const std::string &list)
+{
+    static const char *const names[] = { "recomposeonresize", "onlyiconic", "insertnotreplace", "static", "cantlinkinside", "canlinkbyole1", "islinkobject",
+        "insideout", "activatewhenvisible", "renderingisdeviceindependent", "invisibleatruntime", "alwaysrun", "actslikebutton", "actslikelabel",
+        "nouiactivate", "alignable", "simpleframe", "setclientsitefirst", "imemode", "ignoreactivatewhenvisible", "wantstomenumerge", "supportsmultilevelundo" };
+    DWORD r = 0;
+    for (size_t i = 0; i < list.size();) {
+        size_t e = list.find(',', i);
+        std::string w = lower(list.substr(i, e == std::string::npos ? e : e - i).c_str());
+        for (unsigned k = 0; k < sizeof names / sizeof *names; k++) if (w == names[k]) r |= 1u << k;
+        if (e == std::string::npos) break;
+        i = e + 1;
+    }
+    return r;
+}
+/* the records FindActCtxSectionGuid returns: offsets count from the record, which is also the section's base */
+struct comclass_redirect { ULONG size, flags; DWORD model; GUID clsid, alias, clsid2, tlbid; ULONG name_len, name_offset, progid_len, progid_offset, clr_len, clr_offset; DWORD misc[5]; };
+struct proxy_redirect { ULONG size; DWORD mask; GUID iid; ULONG methods; GUID tlbid, base; ULONG name_len, name_offset; };
+static_assert(sizeof(comclass_redirect) == 120 && sizeof(proxy_redirect) == 68, "the records' Windows layout");
+template <class T> static std::vector<BYTE> sxs_record(T rec, std::initializer_list<std::pair<std::string, ULONG T::*>> strings)
+{
+    std::vector<BYTE> out(sizeof rec);
+    for (const auto &[text, length] : strings) {
+        if (text.empty()) continue;
+        int n = tt_utf8_to_utf16(text.c_str(), -1, nullptr, 0);   /* with the terminator */
+        if (n <= 0) continue;
+        std::vector<WCHAR> w((size_t)n);
+        tt_utf8_to_utf16(text.c_str(), -1, w.data(), n);
+        rec.*length = (ULONG)(n - 1) * 2;
+        (&(rec.*length))[1] = (ULONG)out.size();   /* the offset follows the length */
+        out.insert(out.end(), (BYTE *)w.data(), (BYTE *)(w.data() + n));
+    }
+    memcpy(out.data(), &rec, sizeof rec);
+    return out;
+}
+static DWORD threading_model(const std::string &s)
+{
+    static const char *const names[] = { "", "apartment", "free", "single", "both", "neutral" };
+    std::string l = lower(s.c_str());
+    for (DWORD i = 1; i < 6; i++) if (l == names[i]) return i;
+    return 3;
+}
+static void add_class(sxs_set &set, const GUID &clsid, const xmlNode *n, const std::string &dll, const std::string &dir)
+{
+    sxs_class c;
+    c.clsid = clsid;
+    c.info.file = dll;
+    std::string path = dir.empty() ? "" : child_ci(dir, dll);
+    if (!path.empty()) c.info.file = path;
+    c.info.progid = attr(n, "progid");
+    if (!c.info.progid.empty()) c.progids.push_back(c.info.progid);
+    for (const xmlNode *p = child_el(n, "progid"); p; p = child_el(n, "progid", p))
+        if (xmlChar *t = xmlNodeGetContent(p)) { c.progids.push_back((const char *)t); xmlFree(t); }
+    static const char *const misc[] = { "miscStatus", "miscStatusIcon", "miscStatusContent", "miscStatusThumbnail", "miscStatusDocprint" };
+    for (unsigned i = 0; i < 5; i++) {
+        std::string v = attr(n, misc[i]);
+        if (v.empty()) continue;
+        c.info.misc_mask |= 1u << i;
+        c.info.misc[i] = olemisc_of(v);
+    }
+    comclass_redirect r = {};
+    r.size = sizeof r;
+    r.flags = c.info.misc_mask << 8;
+    r.model = threading_model(attr(n, "threadingModel"));
+    r.clsid = r.alias = r.clsid2 = clsid;
+    guid_of(attr(n, "tlbid"), &r.tlbid);
+    const DWORD *m = c.info.misc;
+    const DWORD order[5] = { m[0], m[2], m[3], m[1], m[4] };   /* default, content, thumbnail, icon, docprint */
+    memcpy(r.misc, order, sizeof r.misc);
+    c.data = sxs_record(r, { { dll, &comclass_redirect::name_len }, { c.info.progid, &comclass_redirect::progid_len } });
+    set.classes.push_back(std::move(c));
+}
+static void add_proxy(sxs_set &set, const xmlNode *n, const std::string &dll, const std::string &dir)
+{
+    sxs_proxy p;
+    if (!guid_of(attr(n, "iid"), &p.iid)) return;
+    if (!guid_of(attr(n, "proxyStubClsid32"), &p.proxy)) p.proxy = p.iid;
+    proxy_redirect r = {};
+    r.size = sizeof r;
+    r.iid = p.proxy;
+    r.methods = (ULONG)strtoul(attr(n, "numMethods").c_str(), nullptr, 10);
+    if (guid_of(attr(n, "baseInterface"), &r.base)) r.mask |= 1;
+    guid_of(attr(n, "tlbid"), &r.tlbid);
+    if (r.methods) r.mask |= 2;
+    p.data = sxs_record(r, { { attr(n, "name"), &proxy_redirect::name_len } });
+    if (!dll.empty()) add_class(set, p.proxy, n, dll, dir);   /* the file's own proxy/stub class */
+    set.proxies.push_back(std::move(p));
+}
+/* a manifest's COM elements; dir: where its files are */
+static void manifest_com(sxs_set &set, const char *xml, size_t len, const std::string &dir)
+{
+    if (!memmem(xml ? xml : "", xml ? len : 0, "com", 3)) return;   /* the usual manifest: none */
+    xmlDocPtr d = parse_xml(xml, len);
+    const xmlNode *root = d ? xmlDocGetRootElement(d) : nullptr;
+    if (root && !strcmp((const char *)root->name, "assembly") && asm_ns(root)) {
+        for (const xmlNode *f = child_el(root, "file"); f; f = child_el(root, "file", f)) {
+            std::string dll = attr(f, "name");
+            if (dll.empty() || !path_safe(dll)) continue;
+            GUID g;
+            for (const xmlNode *c = child_el(f, "comClass"); c; c = child_el(f, "comClass", c)) if (guid_of(attr(c, "clsid"), &g)) add_class(set, g, c, dll, dir);
+            for (const xmlNode *c = child_el(f, "comInterfaceProxyStub"); c; c = child_el(f, "comInterfaceProxyStub", c)) add_proxy(set, c, dll, dir);
+        }
+        for (const xmlNode *c = child_el(root, "comInterfaceExternalProxyStub"); c; c = child_el(root, "comInterfaceExternalProxyStub", c)) add_proxy(set, c, "", dir);
+    }
+    if (d) xmlFreeDoc(d);
 }
 static void resolve_set(sxs_set &set, const char *xml, size_t len, const std::string &app_dir)
 {
     set.asms.clear();
+    set.classes.clear();
+    set.proxies.clear();
+    manifest_com(set, xml, len, app_dir);
     for (const sxs_identity &dep : manifest_deps(xml, len)) {
         sxs_asm a;
-        if (resolve_dep(dep, app_dir, a)) set.asms.push_back(a);
+        if (resolve_dep(dep, app_dir, a)) {
+            std::string text;
+            if (read_file(a.manifest, text)) manifest_com(set, text.data(), text.size(), a.dir);
+            set.asms.push_back(a);
+        }
         else TT_TRACE("sxs: %s %s (%s) is not installed\n", dep.name.c_str(), dep.version.c_str(), dep.arch.c_str());
     }
     set.resolved = true;
@@ -658,6 +786,43 @@ extern "C" void tt_sxs_flush(void)
     module_sets().clear();
     sxs_generation++;
     pthread_mutex_unlock(&sxs_lock);
+}
+
+/* the first match in the calling thread's context, then in the program's manifest; under sxs_lock. owner: the context */
+template <class F> static bool sxs_search(F match, actctx **owner = nullptr)
+{
+    actctx *c = act_depth ? act_stack[act_depth - 1].ctx : nullptr;
+    if (c && match(ctx_sxs(c))) { if (owner) *owner = c; return true; }
+    return tt_main_module && match(process_sxs());
+}
+static const sxs_class *find_class(const sxs_set &set, const GUID &clsid)
+{
+    for (const sxs_class &c : set.classes) if (c.clsid == clsid) return &c;
+    return nullptr;
+}
+static const sxs_proxy *find_proxy(const sxs_set &set, const GUID &iid)
+{
+    for (const sxs_proxy &p : set.proxies) if (p.iid == iid) return &p;
+    return nullptr;
+}
+bool tt_sxs_com_class(const GUID &clsid, tt_sxs_class *out)
+{
+    tt::ScopedLock l(sxs_lock);
+    return sxs_search([&](const sxs_set &set) { const sxs_class *c = find_class(set, clsid); if (c) *out = c->info; return c != nullptr; });
+}
+bool tt_sxs_com_progid(const char *progid, GUID *clsid)
+{
+    tt::ScopedLock l(sxs_lock);
+    return sxs_search([&](const sxs_set &set) {
+        for (const sxs_class &c : set.classes)
+            for (const std::string &p : c.progids) if (!strcasecmp(p.c_str(), progid)) { *clsid = c.clsid; return true; }
+        return false;
+    });
+}
+bool tt_sxs_com_proxy(const GUID &iid, GUID *proxy)
+{
+    tt::ScopedLock l(sxs_lock);
+    return sxs_search([&](const sxs_set &set) { const sxs_proxy *p = find_proxy(set, iid); if (p) *proxy = p->proxy; return p != nullptr; });
 }
 
 typedef struct { ULONG cbSize; DWORD dwFlags; LPCWSTR lpSource; USHORT wProcessorArchitecture; WORD wLangId; LPCWSTR lpAssemblyDirectory;
@@ -939,16 +1104,39 @@ static WINAPI BOOL tt_FindActCtxSectionStringA(DWORD flags, const void *ext, ULO
     free(w);
     return r;
 }
-/* the GUID sections (COM servers, interfaces, type libraries, CLR surrogates) have no entries: manifests' COM
- * elements are not read (registration-free COM). Arguments are checked as for FindActCtxSectionString. */
+/* Section 4 (COM servers) and 5 (interface proxies): the manifests' COM elements. Type libraries and CLR surrogates have no
+ * entries (their elements are not read). Arguments are checked as for FindActCtxSectionString. */
 static WINAPI BOOL tt_FindActCtxSectionGuid(DWORD flags, const void *ext, ULONG id, const void *guid, void *data)
 {
     ULONG size = 0;
     if (!guid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_readable(guid, 16)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (!actctx_keyed_data_ok(flags, ext, data, &size)) return FALSE;
-    tt_set_last_error(id >= 1 && id <= 11 ? ERROR_SXS_KEY_NOT_FOUND : ERROR_SXS_SECTION_NOT_FOUND);
-    return FALSE;
+    GUID g;
+    memcpy(&g, guid, sizeof g);
+    const std::vector<BYTE> *rec = nullptr;
+    actctx *owner = nullptr;
+    if (!ext && (id == 4 || id == 5)) {
+        tt::ScopedLock l(sxs_lock);
+        sxs_search([&](const sxs_set &set) {
+            if (id == 4) { if (const sxs_class *c = find_class(set, g)) rec = &c->data; }
+            else if (const sxs_proxy *p = find_proxy(set, g)) rec = &p->data;
+            return rec != nullptr;
+        }, &owner);
+    }
+    if (!rec) { tt_set_last_error(id >= 1 && id <= 11 ? ERROR_SXS_KEY_NOT_FOUND : ERROR_SXS_SECTION_NOT_FOUND); return FALSE; }
+    KEYED_DATA out = {};
+    out.cbSize = size < sizeof out ? size : (ULONG)sizeof out;
+    out.ulDataFormatVersion = 1;
+    out.lpData = out.lpSectionBase = (void *)rec->data();   /* lives as long as the context, until a redistributable is installed (tt_sxs_flush) */
+    out.ulLength = out.ulSectionTotalLength = (ULONG)rec->size();
+    if (flags & FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX) {
+        if (owner) __atomic_add_fetch(&owner->refs, 1, __ATOMIC_ACQ_REL);   /* the frame holds one: safe; the caller releases this one */
+        out.hActCtx = (HANDLE)owner;
+    }
+    out.ulAssemblyRosterIndex = 1;
+    memcpy(data, &out, out.cbSize);
+    return TRUE;
 }
 
 static WINAPI void tt_RtlFreeThreadActivationContextStack(void)

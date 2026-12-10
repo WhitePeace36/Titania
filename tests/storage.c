@@ -2548,7 +2548,8 @@ static void test_audit_m5_regressions(void)
             /* invalid VT_ARRAY | VT_VECTOR rejected */
             src.vt = VT_ARRAY | VT_VECTOR | VT_I4;
             CHECK_HR(PropVariantCopy(&dst, &src), DISP_E_BADVARTYPE);
-            CHECK_HR(PropVariantClear(&src), DISP_E_BADVARTYPE);
+            CHECK_HR(PropVariantClear(&src), STG_E_INVALIDPARAMETER);   /* a vector of arrays: emptied all the same */
+            CHECK(src.vt == VT_EMPTY);
         }
     }
 

@@ -148,6 +148,20 @@ bool vt_ok(USHORT vt)
     return scalar_ok(vt);
 }
 
+/* the types PropVariantClear and PropVariantCopy know: a plain value, and which of them may be an array, a reference
+ * or a vector (ole32's own table, which Wine's propvariant.c test reads off Windows) */
+bool pv_type_ok(USHORT vt)
+{
+    USHORT b = vt & VT_TYPEMASK, f = vt & (USHORT)~VT_TYPEMASK;
+    bool automation = (b >= VT_I2 && b <= VT_DECIMAL) || (b >= VT_I1 && b <= VT_UINT) || b == VT_RECORD;
+    if (f == VT_VECTOR)
+        return (b >= VT_I2 && b <= VT_VARIANT && b != VT_DISPATCH) || (b >= VT_I1 && b <= VT_UI8) ||
+               b == VT_LPSTR || b == VT_LPWSTR || b == VT_FILETIME_ || b == VT_CF_ || b == VT_CLSID;
+    if (f == VT_ARRAY || f == VT_BYREF || f == (VT_ARRAY | VT_BYREF)) return automation;
+    if (f) return false;
+    return automation || b == VT_EMPTY || b == VT_NULL || b == VT_LPSTR || b == VT_LPWSTR || (b >= VT_FILETIME_ && b <= VT_CLSID);
+}
+
 HRESULT pv_clear(PV *p);
 /* frees what one element owns */
 void elem_clear(USHORT vt, void *e)
@@ -166,11 +180,10 @@ HRESULT pv_clear(PV *p)
 {
     if (!p) return S_OK;
     USHORT vt = p->vt;
-    if ((vt & VT_ARRAY) && (vt & VT_VECTOR)) return (HRESULT)0x80020008;
+    if (!pv_type_ok(vt)) { memset(p, 0, sizeof *p); return cfb::STG_E_INVALIDPARAMETER; }
     if (vt & VT_VECTOR) {
         USHORT b = vt & ~VT_VECTOR;
         size_t es = elem_size(b);
-        if (!es && b != VT_UI1) return (HRESULT)0x80020008;   /* DISP_E_BADVARTYPE */
         if (p->ca.p) { for (ULONG i = 0; i < p->ca.n; i++) elem_clear(b, (uint8_t *)p->ca.p + i * es); co_free(p->ca.p); }
     } else if ((vt & VT_ARRAY) && !(vt & VT_BYREF)) {
         if (p->parray) { HRESULT hr = sa_destroy(p->parray); if (hr < 0) return hr; }
@@ -183,13 +196,7 @@ HRESULT pv_clear(PV *p)
     case VT_UNKNOWN: case VT_DISPATCH: case VT_STREAM_: case VT_STORAGE_: case 68 /* STREAMED_OBJECT */: case 69 /* STORED_OBJECT */:
         if (p->punk) ((tt::IUnknown *)p->punk)->Release();
         break;
-    case VT_EMPTY: case VT_NULL: case VT_I1: case VT_UI1: case VT_I2: case VT_UI2: case VT_BOOL: case VT_I4: case VT_UI4:
-    case VT_R4: case VT_ERROR: case VT_INT: case VT_UINT: case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE:
-    case VT_FILETIME_: case VT_DECIMAL: case VT_HRESULT:
-        break;
-    default:
-        if (vt & VT_BYREF) break;   /* references: not ours to free here */
-        return (HRESULT)0x80020008;
+    default: break;   /* numbers; references: not ours to free here */
     }
     memset(p, 0, sizeof *p);
     return S_OK;
@@ -238,7 +245,7 @@ HRESULT pv_copy(PV *d, const PV *s)
     PV t = *s;
     USHORT vt = s->vt;
     HRESULT hr = S_OK;
-    if ((vt & VT_ARRAY) && (vt & VT_VECTOR)) return (HRESULT)0x80020008;
+    if (!pv_type_ok(vt)) return (HRESULT)0x80020008;   /* DISP_E_BADVARTYPE */
     if (vt & VT_VECTOR) {
         USHORT b = vt & ~VT_VECTOR;
         size_t es = elem_size(b);

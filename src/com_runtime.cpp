@@ -16,6 +16,7 @@
  * the other processes of the prefix, and activation of a LocalServer32 class asks the process that
  * published it or starts the server (src/orpc.cpp).
  */
+#include "sxs_com.h"
 #include "titania.h"
 #include "com.h"
 #include "orpc.h"
@@ -354,9 +355,27 @@ HRESULT server_class_object(WCHAR *path, const GUID &clsid, const GUID &iid, voi
 }
 }
 
+TT_GUID(CLSID_InProcFreeMarshaler, 0x0000033a, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+/* the class's server in an activation context's manifest; out of line: std::string */
+static __attribute__((noinline)) HRESULT sxs_class_object(const GUID &clsid, const GUID &iid, void **out)
+{
+    tt_sxs_class c;
+    if (clsid == CLSID_InProcFreeMarshaler || !tt_sxs_com_class(clsid, &c)) return REGDB_E_CLASSNOTREG;
+    char *win = c.file[0] == '/' ? tt_unix_to_win(c.file.c_str()) : nullptr;
+    WCHAR path[1024];
+    int n = tt_utf8_to_utf16(win ? win : c.file.c_str(), -1, path, 1024);
+    TT_TRACE("COM: the activation context's server: %s\n", win ? win : c.file.c_str());
+    free(win);
+    return n > 0 ? server_class_object(path, clsid, iid, out) : REGDB_E_CLASSNOTREG;
+}
+
 HRESULT tt_co_get_class_object(const GUID &clsid_in, DWORD ctx, const GUID &iid, void **out)
 {
     *out = nullptr;
+    if (ctx & CLSCTX_INPROC_SERVER) {   /* registration-free COM: the activation context before everything registered */
+        HRESULT hr = sxs_class_object(clsid_in, iid, out);
+        if (hr != REGDB_E_CLASSNOTREG) return hr;
+    }
     long apt = tt_com_apartment();
     tt::IUnknown *reg = find_registered(clsid_in, ctx, apt);
     if (reg) { HRESULT hr = reg->QueryInterface(iid, out); reg->Release(); return hr; }

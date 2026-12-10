@@ -13,6 +13,7 @@
  *  - IRunnableObject helpers: OleRun, OleIsRunning, OleSetContainedObject, OleNoteObjectVisible;
  *    OleQueryCreateFromData / OleQueryLinkFromData; IsEqualGUID, StringFromIID.
  */
+#include "sxs_com.h"
 #include "user.h"
 #include "com.h"
 #include <vector>
@@ -211,6 +212,12 @@ static WINAPI HRESULT tt_OleRegGetMiscStatus(const GUID *clsid, DWORD aspect, DW
 {
     if (!clsid || !status) return E_INVALIDARG_;
     *status = 0;
+    tt_sxs_class c;
+    if (tt_sxs_com_class(*clsid, &c)) {   /* registration-free COM: an activation context's manifest comes first */
+        unsigned i = aspect == 4 /* DVASPECT_ICON */ ? 1 : aspect == 1 /* CONTENT */ ? 2 : aspect == 2 /* THUMBNAIL */ ? 3 : aspect == 8 /* DOCPRINT */ ? 4 : 0;
+        *status = c.misc[c.misc_mask >> i & 1 ? i : 0];
+        return S_OK;
+    }
     HKEY k;
     if (open_clsid_key(*clsid, nullptr, 0x20019, &k)) return REGDB_E_CLASSNOTREG;
     close_key(k);

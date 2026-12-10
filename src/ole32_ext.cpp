@@ -2650,11 +2650,12 @@ static bool prop_vector(USHORT vt, const BYTE *d, USHORT codepage, PV_ *pvar, PM
 
 static WINAPI BOOLEAN tt_StgConvertPropertyToVariant(const SPV_ *prop, USHORT codepage, PV_ *pvar, PMemoryAllocator_ *pma)
 {
-    if (!prop || !pvar || !tt_mem_readable(prop, 4)) return FALSE;
+    if (!pvar) return FALSE;
+    pvar->vt = VT_EMPTY;   /* what a value that cannot be read leaves */
+    if (!prop || !tt_mem_readable(prop, 4)) return FALSE;
     USHORT vt = (USHORT)(prop->dwType & 0xFFFFu);
-    bool ok = (vt & VT_VECTOR ? prop_vector : prop_value)(vt, prop->rgb, codepage, pvar, pma);
-    if (!ok) pvar->vt = VT_EMPTY;
-    return ok;
+    if (!(vt & VT_VECTOR ? prop_vector : prop_value)(vt, prop->rgb, codepage, pvar, pma)) pvar->vt = VT_EMPTY;
+    return FALSE;   /* TRUE only for an indirect property (a stream or storage of its own), never success */
 }
 
 static WINAPI SPV_ *tt_StgConvertVariantToProperty(const PV_ *pvar, USHORT codepage, SPV_ *pprop, ULONG *pcb,
@@ -2769,7 +2770,7 @@ static WINAPI SPV_ *tt_StgConvertVariantToProperty(const PV_ *pvar, USHORT codep
     }
     default: break;
     }
-    return (SPV_ *)((BYTE *)pprop + need);
+    return pprop;
 }
 
 /* ================================================================== User Marshal Helpers */

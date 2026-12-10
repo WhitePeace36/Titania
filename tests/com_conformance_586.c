@@ -664,11 +664,11 @@ static void test_property_vectors(void)
     PROPVARIANT pv;
     CHECK(conv != NULL);
     if (!conv) return;
-    CHECK(conv(i1, 1200, &pv, NULL) && pv.vt == (VT_VECTOR | VT_I1) && pv.cac.cElems == 3 && pv.cac.pElems[0] == 1 && pv.cac.pElems[2] == 3);
+    CHECK(!conv(i1, 1200, &pv, NULL) && pv.vt == (VT_VECTOR | VT_I1) && pv.cac.cElems == 3 && pv.cac.pElems[0] == 1 && pv.cac.pElems[2] == 3);
     PropVariantClear(&pv);
-    CHECK(conv(str, 1200, &pv, NULL) && pv.vt == (VT_VECTOR | VT_LPWSTR) && pv.calpwstr.cElems == 2 && !lstrcmpW(pv.calpwstr.pElems[0], L"a") && !lstrcmpW(pv.calpwstr.pElems[1], L"bc"));
+    CHECK(!conv(str, 1200, &pv, NULL) && pv.vt == (VT_VECTOR | VT_LPWSTR) && pv.calpwstr.cElems == 2 && !lstrcmpW(pv.calpwstr.pElems[0], L"a") && !lstrcmpW(pv.calpwstr.pElems[1], L"bc"));
     PropVariantClear(&pv);
-    CHECK(conv(var, 1200, &pv, NULL) && pv.vt == (VT_VECTOR | VT_VARIANT) && pv.capropvar.cElems == 2 && pv.capropvar.pElems[0].vt == VT_I1 && pv.capropvar.pElems[0].cVal == 1 && pv.capropvar.pElems[1].vt == VT_I4 && pv.capropvar.pElems[1].lVal == 2);
+    CHECK(!conv(var, 1200, &pv, NULL) && pv.vt == (VT_VECTOR | VT_VARIANT) && pv.capropvar.cElems == 2 && pv.capropvar.pElems[0].vt == VT_I1 && pv.capropvar.pElems[0].cVal == 1 && pv.capropvar.pElems[1].vt == VT_I4 && pv.capropvar.pElems[1].lVal == 2);
     PropVariantClear(&pv);
     /* data that ends at an unmapped page, counts and lengths beyond it */
     BYTE *page = VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -1121,7 +1121,7 @@ static void test_small(void)
     static const BYTE vel[] = { VT_VARIANT, VT_VECTOR >> 8, 0, 0, 1, 0, 0, 0, VT_I4, VT_BYREF >> 8, 0, 0, 1, 0, 0, 0 };
     BOOLEAN (WINAPI *conv)(const void *, USHORT, PROPVARIANT *, void *) = (void *)GetProcAddress(GetModuleHandleA("ole32"), "StgConvertPropertyToVariant");
     PROPVARIANT pv;
-    CHECK(conv(vint, 1200, &pv, NULL) && pv.capropvar.cElems == 2 && pv.capropvar.pElems[0].vt == VT_INT && pv.capropvar.pElems[0].intVal == 5 && pv.capropvar.pElems[1].vt == VT_UINT && pv.capropvar.pElems[1].uintVal == 6);
+    CHECK(!conv(vint, 1200, &pv, NULL) && pv.capropvar.cElems == 2 && pv.capropvar.pElems[0].vt == VT_INT && pv.capropvar.pElems[0].intVal == 5 && pv.capropvar.pElems[1].vt == VT_UINT && pv.capropvar.pElems[1].uintVal == 6);
     PropVariantClear(&pv);
     CHECK(!conv(varr, 1200, &pv, NULL) && !conv(vref, 1200, &pv, NULL) && !conv(vel, 1200, &pv, NULL) && pv.vt == VT_EMPTY);
 

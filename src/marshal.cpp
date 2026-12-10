@@ -11,6 +11,7 @@
  * unmarshals to a proxy in another process and to the object itself in this one.
  * Also CoGetPSClsid/CoRegisterPSClsid (proxy/stub CLSIDs).
  */
+#include "sxs_com.h"
 #include "istream.h"
 #include "orpc.h"
 #include "com_server.h"
@@ -558,6 +559,7 @@ bool parse_guid(const WCHAR *s, GUID *g)
 }
 static WINAPI HRESULT tt_CoRegisterPSClsid(const GUID &iid, const GUID &clsid)
 {
+    if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
     tt::ScopedLock l(ps_lock);
     for (auto &p : ps_registered) if (p.first == iid) { p.second = clsid; return S_OK; }
     ps_registered.push_back({ iid, clsid });
@@ -566,10 +568,12 @@ static WINAPI HRESULT tt_CoRegisterPSClsid(const GUID &iid, const GUID &clsid)
 static WINAPI HRESULT tt_CoGetPSClsid(const GUID &iid, GUID *clsid)
 {
     if (!clsid) return E_INVALIDARG;
+    if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
     {
         tt::ScopedLock l(ps_lock);
         for (auto &p : ps_registered) if (p.first == iid) { *clsid = p.second; return S_OK; }
     }
+    if (tt_sxs_com_proxy(iid, clsid)) return S_OK;
     char path[96];
     snprintf(path, sizeof path, "Interface\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}\\ProxyStubClsid32", iid.d1, iid.d2, iid.d3,
              iid.d4[0], iid.d4[1], iid.d4[2], iid.d4[3], iid.d4[4], iid.d4[5], iid.d4[6], iid.d4[7]);

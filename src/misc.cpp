@@ -10,6 +10,7 @@
 #include "com.h"
 #include "com_server.h"
 #include "com_moniker.h"
+#include "sxs_com.h"
 #include "orpc.h"
 #include "istream.h"
 #include "nls.h"
@@ -1226,10 +1227,17 @@ static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID
     return hr;
 }
 
+static WINAPI HRESULT tt_CLSIDFromProgID(LPCWSTR progid, GUID *out);
+/* CLSIDFromString (not IIDFromString): a string that is no GUID is a ProgID */
+static WINAPI HRESULT tt_CLSIDFromStringOrProgID(LPCWSTR s, GUID *g)
+{
+    if (!g) return E_INVALIDARG;
+    return s && s[0] != '{' ? tt_CLSIDFromProgID(s, g) : tt_CLSIDFromString(s, g);
+}
 TT_EXPORTS("ole32", ole32,
     TT_X(CoInitializeEx), TT_X(CoInitialize), TT_X(CoUninitialize), TT_X(CoRegisterInitializeSpy), TT_X(CoRevokeInitializeSpy), TT_X(OleInitialize), TT_X(OleUninitialize),
     TT_X(CoIncrementMTAUsage), TT_X(CoDecrementMTAUsage), TT_X(CoTaskMemAlloc), TT_X(CoTaskMemRealloc), TT_X(CoTaskMemFree), TT_X(CoCreateGuid),
-    TT_X(StringFromGUID2), TT_X(CLSIDFromString), { "IIDFromString", (void *)tt_CLSIDFromString },
+    TT_X(StringFromGUID2), { "CLSIDFromString", (void *)tt_CLSIDFromStringOrProgID }, { "IIDFromString", (void *)tt_CLSIDFromString },
     TT_X(CoInitializeSecurity), TT_X(CoSetProxyBlanket), TT_X(CoRegisterMessageFilter), TT_X(CoGetCallContext), TT_X(CoImpersonateClient),
     TT_X(CoRevertToSelf), TT_X(CoAddRefServerProcess), TT_X(CoReleaseServerProcess), TT_X(WriteClassStm), TT_X(ReadClassStm), TT_X(OleSaveToStream),
     TT_X(OleLockRunning), TT_X(CoGetObject))
@@ -1719,26 +1727,31 @@ void tt_com_register_progid(const char *progid, const GUID *clsid)
     progid_entry *e = (progid_entry *)calloc(1, sizeof *e);
     e->progid = progid; e->clsid = clsid; e->next = progids; progids = e;
 }
+bool tt_com_class_value(const GUID &clsid, const char *sub, WCHAR *out, DWORD bytes);   /* src/com_runtime.cpp */
+static bool hkcr_string(const std::u16string &key, WCHAR *out, DWORD bytes)
+{
+    auto rgv = TT_BUILTIN_FN("advapi32", RegGetValueW, LONG, void *, LPCWSTR, LPCWSTR, DWORD, DWORD *, void *, DWORD *);
+    return rgv && !rgv((void *)(ULONG_PTR)0x80000000 /* HKEY_CLASSES_ROOT */, (LPCWSTR)key.c_str(), NULL, 0x2 /* RRF_RT_REG_SZ */, NULL, out, &bytes) && out[0];
+}
 static WINAPI HRESULT tt_CLSIDFromProgID(LPCWSTR progid, GUID *out)
 {
     if (!progid || !out) return E_INVALIDARG;
-    auto rgv = TT_BUILTIN_FN("advapi32", RegGetValueW, LONG, void *, LPCWSTR, LPCWSTR, DWORD, DWORD *, void *, DWORD *);
-    char *a = nullptr;
+    char *a = tt_w2u(progid, -1);
+    if (tt_sxs_com_progid(a, out)) { free(a); return S_OK; }   /* an activation context's manifest */
     for (int pass = 0; pass < 2; pass++) {
-        if (rgv) {
-            WCHAR key[300], val[64]; DWORD len = sizeof val;
-            size_t n = tt_wcslen(progid);
-            if (n < 280) {
-                memcpy(key, progid, n * 2);
-                const char *suffix = "\\CLSID"; for (size_t i = 0; i <= 6; i++) key[n + i] = (WCHAR)suffix[i];
-                if (!rgv((void *)(ULONG_PTR)0x80000000 /* HKEY_CLASSES_ROOT */, key, NULL, 0x2 /* RRF_RT_REG_SZ */, NULL, val, &len) && !tt_CLSIDFromString(val, out)) {
-                    free(a);
-                    return S_OK;
-                }
+        /* HKCR\<ProgID>\CLSID, or that of the ProgID its CurVer names (bounded: CurVers can form a circle) */
+        std::u16string id((const char16_t *)progid, tt_wcslen(progid));
+        for (int i = 0; i < 8 && id.size() < 280; i++) {
+            WCHAR val[280];
+            if (hkcr_string(id + u"\\CLSID", val, sizeof val)) {
+                if (tt_CLSIDFromString(val, out)) break;
+                free(a);
+                return S_OK;
             }
+            if (!hkcr_string(id + u"\\CurVer", val, sizeof val)) break;
+            id.assign((const char16_t *)val, tt_wcslen(val));
         }
         if (pass) break;
-        a = tt_w2u(progid, -1);
         for (progid_entry *e = progids; e; e = e->next)
             if (!strcasecmp(e->progid, a)) { free(a); *out = *e->clsid; return S_OK; }
         /* a ProgID of a Microsoft redistributable that is not installed (MSXML 4.0): installed now (the window), then
@@ -1753,6 +1766,21 @@ static WINAPI HRESULT tt_CLSIDFromProgIDEx(LPCWSTR progid, GUID *out) { return t
 static WINAPI HRESULT tt_ProgIDFromCLSID(const GUID *clsid, LPWSTR *out)
 {
     if (!clsid || !out) return E_INVALIDARG;
+    *out = NULL;
+    /* the activation context's manifest, then the registry (HKCR\CLSID\{...}\ProgID), then the builtin classes */
+    tt_sxs_class c;
+    WCHAR reg[280];
+    size_t len = 0;
+    if (tt_sxs_com_class(*clsid, &c)) {
+        if (c.progid.empty()) return REGDB_E_CLASSNOTREG;   /* named by the manifest without one */
+        int n = tt_utf8_to_utf16(c.progid.c_str(), -1, reg, 280);
+        len = n > 0 ? (size_t)n - 1 : 0;
+    } else if (tt_com_class_value(*clsid, "\\ProgID", reg, sizeof reg)) len = tt_wcslen(reg);
+    if (len) {
+        if (!(*out = (WCHAR *)tt_heap_alloc((len + 1) * 2, false))) return E_OUTOFMEMORY;
+        memcpy(*out, reg, (len + 1) * 2);
+        return S_OK;
+    }
     for (progid_entry *e = progids; e; e = e->next)
         if (*e->clsid == *clsid) {
             /* the most specific (longest) name registered for the class */
