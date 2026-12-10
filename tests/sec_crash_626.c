@@ -200,19 +200,19 @@ static void test_webservices(void)
         HRESULT hr = pCreateMsg(envs[i], 3 /* TRANSPORT */, NULL, 0, &msg, NULL);
         CHECK(hr == S_OK && msg != NULL, "WsCreateMessage env=%d hr=%#lx", envs[i], (unsigned long)hr);
         if (!msg) continue;
-        CHECK(pInitMsg(msg, 1 /* WS_REQUEST_MESSAGE */, NULL, NULL) == S_OK, "WsInitializeMessage");
+        CHECK(pInitMsg(msg, 2 /* WS_REQUEST_MESSAGE */, NULL, NULL) == S_OK, "WsInitializeMessage");
         const WCHAR *in_ptr = L"action";
-        hr = pSetHdr(msg, 1 /* WS_ACTION_HEADER */, 18 /* WS_WSZ_TYPE */, 2 /* WS_WRITE_REQUIRED_POINTER */, &in_ptr, sizeof(in_ptr), NULL);
+        hr = pSetHdr(msg, 1 /* WS_ACTION_HEADER */, 17 /* WS_WSZ_TYPE */, 2 /* WS_WRITE_REQUIRED_POINTER */, &in_ptr, sizeof(in_ptr), NULL);
         CHECK(hr == S_OK, "WsSetHeader(TRANSPORT, WS_WSZ_TYPE) hr=%#lx", (unsigned long)hr);
         const WCHAR *out_ptr = NULL;
-        hr = pGetHdr(msg, 1, 18, 2 /* WS_READ_REQUIRED_POINTER */, NULL, &out_ptr, 0, NULL);
+        hr = pGetHdr(msg, 1, 17, 2 /* WS_READ_REQUIRED_POINTER */, NULL, &out_ptr, 0, NULL);
         CHECK(hr == E_INVALIDARG, "WsGetHeader(size=0) hr=%#lx", (unsigned long)hr);
         /* M2: invalid readOption (0) and invalid non-NULL heap -> E_INVALIDARG */
-        hr = pGetHdr(msg, 1, 18, 0, NULL, &out_ptr, sizeof(out_ptr), NULL);
+        hr = pGetHdr(msg, 1, 17, 0, NULL, &out_ptr, sizeof(out_ptr), NULL);
         CHECK(hr == E_INVALIDARG, "WsGetHeader(readOption=0) hr=%#lx", (unsigned long)hr);
-        hr = pGetHdr(msg, 1, 18, 2, (void *)(uintptr_t)0xdeadbeef, &out_ptr, sizeof(out_ptr), NULL);
+        hr = pGetHdr(msg, 1, 17, 2, (void *)(uintptr_t)0xdeadbeef, &out_ptr, sizeof(out_ptr), NULL);
         CHECK(hr == E_INVALIDARG, "WsGetHeader(invalid heap) hr=%#lx", (unsigned long)hr);
-        hr = pGetHdr(msg, 1, 18, 2 /* WS_READ_REQUIRED_POINTER */, NULL, &out_ptr, sizeof(out_ptr), NULL);
+        hr = pGetHdr(msg, 1, 17, 2 /* WS_READ_REQUIRED_POINTER */, NULL, &out_ptr, sizeof(out_ptr), NULL);
         CHECK(hr == S_OK && out_ptr != NULL && memcmp(out_ptr, L"action", sizeof(L"action")) == 0,
               "WsGetHeader(TRANSPORT, WS_WSZ_TYPE) hr=%#lx ptr=%p", (unsigned long)hr, out_ptr);
         pFreeMsg(msg);
@@ -225,7 +225,7 @@ static void test_webservices(void)
         T_WS_XML_STRING pfx = { 0, NULL, NULL, 0 };
         const T_WS_XML_STRING *ns = (const T_WS_XML_STRING *)(uintptr_t)0xdeadbeef;
         HRESULT hr = pGetNs(rdr, &pfx, TRUE, &ns, NULL);
-        CHECK(hr == (HRESULT)0x803d0007 /* WS_E_INVALID_OPERATION */ && ns == (const T_WS_XML_STRING *)(uintptr_t)0xdeadbeef,
+        CHECK(hr == (HRESULT)0x803d0003 /* WS_E_INVALID_OPERATION */ && ns == (const T_WS_XML_STRING *)(uintptr_t)0xdeadbeef,
               "WsGetNamespaceFromPrefix before input hr=%#lx ns=%p", (unsigned long)hr, ns);
 
         static char xml[] = "<t xmlns='ns'></t>";
