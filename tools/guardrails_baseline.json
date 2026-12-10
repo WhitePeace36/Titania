@@ -21,44 +21,6 @@
     "src/dwrite_fontset.cpp": [
       "FontFaceReference::ensure_file"
     ],
-    "src/mf_ext.cpp": [
-      "AggregateSource::CreatePresentationDescriptor",
-      "AggregateSource::should_forward",
-      "CredentialCache::GetCredential",
-      "CredentialCache::SetGood",
-      "TranscodeProfile::get"
-    ],
-    "src/mf_video_classes.cpp": [
-      "ByteStreamHandler::get_resolver",
-      "H264EncoderMFT::GetInputCurrentType",
-      "H264EncoderMFT::GetOutputCurrentType",
-      "SchemeHandler::get_resolver"
-    ],
-    "src/mfbuffer.cpp": [
-      "Allocator::lock_all",
-      "Tracking::Invoke"
-    ],
-    "src/mfdxgi.cpp": [
-      "tt_MFLockDXGIDeviceManager"
-    ],
-    "src/mfengine.cpp": [
-      "Engine::UpdateVideoStream",
-      "Engine::build_graph",
-      "Engine::load",
-      "Engine::session_event"
-    ],
-    "src/mfformat.cpp": [
-      "EvrVideoMixer::GetInputStreamAttributes",
-      "EvrVideoMixer::ProcessInput",
-      "EvrVideoPresenter::GetCurrentMediaType",
-      "EvrVideoPresenter::ProcessMessage"
-    ],
-    "src/mfplat.cpp": [
-      "Collection::AddElement",
-      "Collection::InsertElementAt",
-      "EventQueue::QueueEvent",
-      "Sample::AddBuffer"
-    ],
     "src/mfreader.cpp": [
       "SourceReader::SetNativeMediaType"
     ],
@@ -66,12 +28,6 @@
       "MftActivate::ActivateObject",
       "Transform::ProcessInput",
       "enumerate"
-    ],
-    "src/mfwriter.cpp": [
-      "FinalizeWait::Invoke",
-      "Writer::WriteSample",
-      "Writer::place_params",
-      "Writer::set_target"
     ],
     "src/mmdevapi.cpp": [
       "Listener::OnDefaultDeviceChanged"
@@ -81,10 +37,6 @@
     ],
     "src/ole32_ext.cpp": [
       "DataCache::ensure_slot_box"
-    ],
-    "src/oleclip.cpp": [
-      "clip_wndproc",
-      "tt_OleFlushClipboard"
     ],
     "src/p123_com_classes.cpp": [
       "SharedPropertyGroupManagerObj::CreatePropertyGroup",
@@ -117,17 +69,6 @@
       "tt_rtwq_shutdown",
       "tt_rtwq_startup"
     ],
-    "src/shell32_pidl.cpp": [
-      "get_or_create_temp_prop_store"
-    ],
-    "src/shell32_ui.cpp": [
-      "tt_SHAddFromPropSheetExtArray",
-      "tt_SHReplaceFromPropSheetExtArray"
-    ],
-    "src/uiautomation.cpp": [
-      "acquire_node",
-      "acquire_node_from_com_element"
-    ],
     "src/video_device_handles.cpp": [
       "VideoDeviceHandles::device"
     ]
@@ -140,10 +81,6 @@
       "AMDirectDrawStreamImpl::GetFormat",
       "AMMultiMediaStreamImpl::GetEndOfStreamEventHandle",
       "DeviceMonikerImpl::Enum"
-    ],
-    "src/hnetcfg.cpp": [
-      "UPnPNAT::get_DynamicPortMappingCollection",
-      "UPnPNAT::get_StaticPortMappingCollection"
     ],
     "src/mscms.cpp": [
       "tt_ColorCplLoadAssociationList"
@@ -174,17 +111,6 @@
     "src/shell32_fs.cpp": [
       "ClassMonikerImpl::Enum"
     ],
-    "src/uiautomation.cpp": [
-      "ComElement::GetCachedParent",
-      "ComElement::GetCachedPatternAs",
-      "ComElement::GetCurrentPatternAs",
-      "ComElement::get_CurrentLabeledBy",
-      "HwndFragmentTearOff::GetEmbeddedFragmentRoots",
-      "HwndFragmentTearOff::get_FragmentRoot",
-      "UiaHwndHostProvider::GetPatternProvider",
-      "UiaHwndHostProvider::get_HostRawElementProvider",
-      "UiaIAccessibleProvider::GetPatternProvider"
-    ],
     "src/urlmon.cpp": [
       "UrlMoniker::Enum"
     ]
@@ -199,40 +125,14 @@
     "src/com_runtime.cpp": [
       "qi:RunningObjectTable::QueryInterface"
     ],
-    "src/combase_internal_ext.cpp": [
-      "qi:AggIdHandler::QueryInterface",
-      "qi:StdIdentityHandler::QueryInterface"
-    ],
     "src/d2d1_effect.cpp": [
       "qi:Effect::QueryInterface"
     ],
     "src/d2d1_geom.cpp": [
       "qi:StrokeStyle::QueryInterface"
     ],
-    "src/d2d1_internal.h": [
-      "qi:Bitmap::QueryInterface",
-      "qi:ColorContext::QueryInterface",
-      "qi:CommandList::QueryInterface",
-      "qi:GradientStops::QueryInterface",
-      "qi:Layer::QueryInterface",
-      "qi:Realization::QueryInterface",
-      "qi:StateBlock::QueryInterface"
-    ],
     "src/d2d1_mesh.cpp": [
       "qi:Mesh::QueryInterface"
-    ],
-    "src/dcomp.cpp": [
-      "qi:Surface::QueryInterface",
-      "qi:SwapChain::QueryInterface"
-    ],
-    "src/ddraw.cpp": [
-      "qi:Clipper::QueryInterface",
-      "qi:D3D3Iface::QueryInterface",
-      "qi:D3D7Iface::QueryInterface",
-      "qi:DDFactory::QueryInterface",
-      "qi:Device7::QueryInterface",
-      "qi:Palette::QueryInterface",
-      "qi:SurfIface::QueryInterface"
     ],
     "src/dshow.h": [
       "qi:InnerUnk::QueryInterface"
@@ -249,28 +149,10 @@
     "src/explorer.cpp": [
       "qi:Factory::QueryInterface"
     ],
-    "src/mf_ext.cpp": [
-      "qi:TranscodeSinkActivate::QueryInterface"
-    ],
-    "src/mfdxgi.cpp": [
-      "qi:DxgiBuffer::QueryInterface"
-    ],
-    "src/mfengine.cpp": [
-      "qi:ClassFactory::QueryInterface",
-      "qi:Engine::QueryInterface"
-    ],
-    "src/mfplat.cpp": [
-      "qi:LegacyBuffer::QueryInterface",
-      "qi:MediaType::QueryInterface"
-    ],
     "src/misc.cpp": [
       "qi:CallContext::QueryInterface",
       "qi:CallingProcess::QueryInterface",
       "qi:ComContext::QueryInterface"
-    ],
-    "src/ole32_comcat.cpp": [
-      "qi:CategoryMgr::QueryInterface",
-      "qi:ResetEvent::QueryInterface"
     ],
     "src/ole32_ext.cpp": [
       "qi:ClassMoniker::QueryInterface",
@@ -402,10 +284,6 @@
       "qi:UserIdentityObj::QueryInterface",
       "qi:WindowsUpdateAgentInfoObj::QueryInterface"
     ],
-    "src/propsys.cpp": [
-      "qi:PropertyChangeArrayImpl::QueryInterface",
-      "qi:SimplePropertyChange::QueryInterface"
-    ],
     "src/rtworkq.cpp": [
       "qi:AsyncResult::QueryInterface",
       "qi:MmcssOp::QueryInterface"
@@ -419,42 +297,17 @@
     "src/shell32_menu.cpp": [
       "qi:ContextMenu::QueryInterface"
     ],
-    "src/shell32_pidl.cpp": [
-      "qi:ShellItem2Impl::QueryInterface"
-    ],
-    "src/shlwapi.cpp": [
-      "qi:DummyStream::QueryInterface",
-      "qi:Stream::QueryInterface"
-    ],
-    "src/shlwapi_ext.cpp": [
-      "qi:PropertyBag::QueryInterface",
-      "qi:WrapperStream::QueryInterface"
-    ],
     "src/shlwapi_misc.cpp": [
       "qi:ThreadRef::QueryInterface"
     ],
     "src/shlwapi_stream.cpp": [
       "qi:FileStream::QueryInterface"
     ],
-    "src/uiautomation.cpp": [
-      "qi:UiaNode::QueryInterface",
-      "qi:UiaPatternObj::QueryInterface",
-      "qi:UiaTextRangeObj::QueryInterface"
-    ],
     "src/urlmon.cpp": [
       "qi:InternetSession::QueryInterface",
       "qi:MediaTypeClassBagImpl::QueryInterface",
       "qi:UrlMoniker::QueryInterface",
       "qi:UrlMonikerUriContainer::QueryInterface"
-    ],
-    "src/wic.cpp": [
-      "qi:WicStream::QueryInterface"
-    ],
-    "src/wic_codecs.cpp": [
-      "qi:DdsDecoderTearoff::QueryInterface",
-      "qi:DdsFrame::QueryInterface",
-      "qi:Decoder::QueryInterface",
-      "qi:Frame::QueryInterface"
     ],
     "src/wic_meta.cpp": [
       "qi:BlockReader::QueryInterface"
@@ -472,23 +325,11 @@
     ]
   },
   "unchecked-winapi-deref": {
-    "src/crypt_cert.cpp": [
-      "tt_CertVerifyCRLTimeValidity",
-      "tt_CertVerifyTimeValidity",
-      "tt_CertVerifyValidityNesting"
-    ],
     "src/dpa.cpp": [
       "tt_DSA_GetItem"
     ],
-    "src/gdiplus_metafile.cpp": [
-      "tt_GdipConvertToEmfPlusToFile",
-      "tt_GdipConvertToEmfPlusToStream"
-    ],
     "src/kernel32_more.cpp": [
       "tt_RtlInitString"
-    ],
-    "src/mfformat.cpp": [
-      "tt_MFCopyImage"
     ],
     "src/mssign32.cpp": [
       "tt_PvkPrivateKeyAcquireContextFromMemoryA"
@@ -511,10 +352,6 @@
     "src/schannel.cpp": [
       "tt_FreeCredentialsHandle"
     ],
-    "src/security.cpp": [
-      "tt_CopySid",
-      "tt_DuplicateTokenEx"
-    ],
     "src/security_aclapi.cpp": [
       "tt_MakeAbsoluteSD"
     ],
@@ -523,10 +360,6 @@
     ],
     "src/setupapi_inf.cpp": [
       "tt_SetupGetFieldCount"
-    ],
-    "src/shlwapi_ui.cpp": [
-      "tt_SHRegisterClassA",
-      "tt_SHRegisterClassW"
     ],
     "src/user32_display.cpp": [
       "tt_EnumDisplaySettingsA"
@@ -537,9 +370,6 @@
     "src/user32_msg.cpp": [
       "tt_TitaniaDmabufTest",
       "tt_TitaniaWlTestCompose"
-    ],
-    "src/wic.cpp": [
-      "tt_WICMapSchemaToName"
     ]
   }
 }
