@@ -195,7 +195,7 @@ static size_t wcslen16(const WCHAR *s) { size_t n = 0; while (rd16(s + n)) n++; 
    valid until that variable changes; entries keep their order (replace in place, append, close the gap).
    The table the program did not start with does not exist (NULL) until one of its functions is used; it is then
    made from the process environment. __initenv/__winitenv keep the first array: the first change copies the table. */
-template <class C> struct CrtEnv { C **v, **init; size_t n; };
+template <class C> struct CrtEnv { C **v, **init; size_t n; C *old[16]; unsigned old_at; };
 static CrtEnv<char> env_a;
 static CrtEnv<WCHAR> env_w;
 static pthread_mutex_t crt_env_lock = PTHREAD_MUTEX_INITIALIZER;   /* order: crt_env_lock, then tt_env_lock */
@@ -249,6 +249,20 @@ void tt_crt::env_init(bool wide)
     if (wide) env_ensure(env_w); else env_ensure(env_a);
     env_publish();
 }
+/* Windows frees a replaced or deleted entry at once, and programs that still hold the getenv pointer get away
+   with it there. Here the last few stay allocated (bounded: a variable set in a loop does not grow), and setting
+   a value back gives the earlier pointer again. */
+template <class C> static void env_retire(CrtEnv<C> &t, C *s)
+{
+    free(t.old[t.old_at]); t.old[t.old_at] = s;
+    t.old_at = (t.old_at + 1) % (sizeof t.old / sizeof t.old[0]);
+}
+template <class C> static C *env_revive(CrtEnv<C> &t, C *e)
+{
+    size_t b = (env_len(e) + 1) * sizeof(C);
+    for (C *&o : t.old) if (o && env_len(o) + 1 == b / sizeof(C) && !memcmp(o, e, b)) { C *r = o; o = nullptr; free(e); return r; }
+    return e;
+}
 /* caller holds crt_env_lock; e ("name=value", name l characters, malloc'd) is consumed; an empty value deletes */
 template <class C> static bool env_store(CrtEnv<C> &t, C *e, size_t l)
 {
@@ -262,12 +276,13 @@ template <class C> static bool env_store(CrtEnv<C> &t, C *e, size_t l)
     ssize_t i = env_find<C>(t, e, l);
     if (!e[l + 1]) {
         free(e);
-        if (i >= 0) { free(t.v[i]); memmove(t.v + i, t.v + i + 1, (t.n - (size_t)i) * sizeof(C *)); t.n--; }
+        if (i >= 0) { env_retire(t, t.v[i]); memmove(t.v + i, t.v + i + 1, (t.n - (size_t)i) * sizeof(C *)); t.n--; }
         return true;
     }
-    if (i >= 0) { free(t.v[i]); t.v[i] = e; return true; }
+    e = env_revive(t, e);
+    if (i >= 0) { env_retire(t, t.v[i]); t.v[i] = e; return true; }
     C **g = (C **)realloc(t.v, (t.n + 2) * sizeof(C *));
-    if (!g) { free(e); return false; }
+    if (!g) { env_retire(t, e); return false; }
     t.v = g; g[t.n++] = e; g[t.n] = nullptr;
     return true;
 }

@@ -713,6 +713,144 @@ static void test_misc(void)
     CHECK(_wstrdate_s(NULL, 9) == EINVAL);
 }
 
+/* ---- the CRT's environment tables (topic 587; Wine's msvcrt/ucrtbase environ tests) ---- */
+static int ip_calls;
+static void __cdecl count_invalid(const wchar_t *e, const wchar_t *f, const wchar_t *file, unsigned line, uintptr_t r) { (void)e; (void)f; (void)file; (void)line; (void)r; ip_calls++; }
+static unsigned env_count(char **e) { unsigned n = 0; while (e && e[n]) n++; return n; }
+static void test_env(void)
+{
+    char ***penv = (void *)crt("_environ");
+    WCHAR ***pwenv = (void *)crt("_wenviron");
+    char ***(__cdecl *initenv)(void) = (void *)crt("__p___initenv");
+    int (__cdecl *ms_putenv)(const char *) = (void *)crt("_putenv");
+    int (__cdecl *ms_wputenv)(const WCHAR *) = (void *)crt("_wputenv");
+    char *(__cdecl *ms_getenv)(const char *) = (void *)crt("getenv");
+    WCHAR *(__cdecl *ms_wgetenv)(const WCHAR *) = (void *)crt("_wgetenv");
+    int (__cdecl *ms_getenv_s)(size_t *, char *, size_t, const char *) = (void *)crt("getenv_s");
+    int (__cdecl *ms_wgetenv_s)(size_t *, WCHAR *, size_t, const WCHAR *) = (void *)crt("_wgetenv_s");
+    int (__cdecl *ms_putenv_s)(const char *, const char *) = (void *)crt("_putenv_s");
+    int (__cdecl *ms_wputenv_s)(const WCHAR *, const WCHAR *) = (void *)crt("_wputenv_s");
+    int (__cdecl *ms_dupenv_s)(char **, size_t *, const char *) = (void *)crt("_dupenv_s");
+    void *(__cdecl *set_handler)(void *) = (void *)crt("_set_invalid_parameter_handler");
+    void (__cdecl *ms_free)(void *) = (void *)crt("free");
+    char buf[32], *first, *second, *dup; WCHAR wbuf[8]; size_t len;
+    void *old = set_handler(count_invalid);
+
+    CHECK(*penv != NULL && *initenv() != NULL);
+    CHECK(ms_putenv("tt587_cat=") == 0);                        /* deleting what is not there */
+    CHECK(ms_putenv("=") == -1 && ms_putenv("=dog") == -1 && ms_putenv("nodog") == -1);
+    ip_calls = 0; errno = 0;
+    CHECK(ms_putenv(NULL) == -1 && ms_wputenv(NULL) == -1 && ip_calls == 2 && errno == EINVAL);   /* bug: strchr(NULL) */
+    unsigned n = env_count(*penv);
+    CHECK(ms_putenv("tt587_cat=mew") == 0 && *initenv() != *penv);   /* the first change copies the table */
+    CHECK(env_count(*initenv()) <= n);                          /* and leaves the initial one alone */
+    CHECK(env_count(*penv) == n + 1 && !strcmp((*penv)[n], "tt587_cat=mew"));
+    first = (*penv)[n];
+    CHECK(ms_getenv("TT587_CAT") == first + 10);                /* a pointer into the entry, name case-insensitive */
+    CHECK(ms_putenv("tt587_dog=bark") == 0 && (*penv)[n] == first && !strcmp((*penv)[n + 1], "tt587_dog=bark"));
+    second = (*penv)[n + 1];
+    CHECK(ms_putenv("tt587_cat=purr") == 0 && (*penv)[n + 1] == second && !strcmp((*penv)[n], "tt587_cat=purr"));
+    CHECK(ms_putenv("tt587_cat=") == 0 && (*penv)[n] == second && env_count(*penv) == n + 1);   /* order kept */
+    CHECK(GetEnvironmentVariableA("tt587_dog", buf, sizeof buf) == 4 && !strcmp(buf, "bark"));     /* the process sees it */
+    CHECK(SetEnvironmentVariableA("tt587_cat", "meow") && ms_getenv("tt587_cat") == NULL);         /* the table is a snapshot */
+    CHECK(ms_putenv("tt587_cat=") == 0);
+
+    /* getenv_s: bug: a NULL name faulted under the environment lock */
+    len = 7; buf[0] = 'x'; errno = 0; ip_calls = 0;
+    CHECK(ms_getenv_s(&len, buf, sizeof buf, NULL) == 0 && len == 0 && !buf[0] && errno == 0 && ip_calls == 0);
+    CHECK(ms_getenv_s(&len, buf, sizeof buf, "tt587_dog") == 0 && len == 5 && !strcmp(buf, "bark"));
+    buf[0] = 'x';
+    CHECK(ms_getenv_s(&len, buf, 3, "tt587_dog") == ERANGE && len == 5 && !buf[0]);
+    CHECK(ms_getenv_s(&len, NULL, 0, "tt587_dog") == 0 && len == 5);
+    CHECK(ms_getenv_s(NULL, buf, sizeof buf, "tt587_dog") == EINVAL && ms_getenv_s(&len, NULL, 4, "tt587_dog") == EINVAL && ms_getenv_s(&len, buf, 0, "tt587_dog") == EINVAL && ip_calls == 3);
+    len = 7; wbuf[0] = 'x';
+    CHECK(ms_wgetenv_s(&len, wbuf, 8, NULL) == 0 && len == 0 && !wbuf[0]);
+    CHECK(ms_wgetenv_s(&len, wbuf, 8, L"tt587_dog") == 0 && len == 5 && !wcscmp(wbuf, L"bark"));
+    CHECK(ms_wgetenv_s(&len, wbuf, 2, L"tt587_dog") == ERANGE && len == 5 && !wbuf[0]);
+    CHECK(ms_dupenv_s(&dup, &len, "tt587_dog") == 0 && dup && len == 5 && !strcmp(dup, "bark"));
+    ms_free(dup);
+    CHECK(ms_dupenv_s(&dup, &len, "tt587_none") == 0 && !dup && !len);
+    ip_calls = 0;
+    CHECK(ms_dupenv_s(&dup, &len, NULL) == EINVAL && ms_dupenv_s(NULL, &len, "x") == EINVAL && ip_calls == 2);
+    CHECK(ms_putenv_s("tt587_dog", "") == 0 && ms_getenv("tt587_dog") == NULL);
+    ip_calls = 0;
+    CHECK(ms_putenv_s(NULL, "x") == EINVAL && ms_putenv_s("x", NULL) == EINVAL && ms_wputenv_s(NULL, L"x") == EINVAL && ms_wputenv_s(L"x", NULL) == EINVAL && ip_calls == 4);
+
+    /* the wide table: what the ANSI code page cannot hold survives, both tables follow a change */
+    CHECK(ms_wputenv(L"tt587_\x263a=\x03b2") == 0 && *pwenv != NULL);
+    CHECK(ms_wgetenv(L"TT587_\x263a") && !wcscmp(ms_wgetenv(L"tt587_\x263a"), L"\x03b2"));
+    CHECK(ms_wputenv(L"tt587_\x263a=") == 0 && ms_wgetenv(L"tt587_\x263a") == NULL);
+    CHECK(ms_wputenv_s(L"tt587_w", L"1") == 0 && ms_getenv("tt587_w") && !strcmp(ms_getenv("tt587_w"), "1"));
+    CHECK(ms_putenv("tt587_w=2") == 0 && !wcscmp(ms_wgetenv(L"tt587_w"), L"2"));
+    CHECK(ms_putenv("tt587_w=") == 0 && ms_wgetenv(L"tt587_w") == NULL && env_count(*penv) == n);
+    set_handler(old);
+}
+/* _strnset_s/_wcsnset_s fill while they look for the terminator (bug: nothing was filled when it was missing) */
+static void test_strnset_s(void)
+{
+    int (__cdecl *sn)(char *, size_t, int, size_t) = (void *)crt("_strnset_s");
+    int (__cdecl *wn)(WCHAR *, size_t, WCHAR, size_t) = (void *)crt("_wcsnset_s");
+    void *(__cdecl *set_handler)(void *) = (void *)crt("_set_invalid_parameter_handler");
+    void *old = set_handler(count_invalid);
+    char b[5] = "bbb"; WCHAR w[] = L"text";
+    CHECK(sn(NULL, 0, 'a', 0) == 0 && sn(b, sizeof b, 'a', 2) == 0 && !strcmp(b, "aab"));
+    ip_calls = 0;
+    CHECK(sn(b, 0, 'a', 0) == EINVAL && sn(NULL, 0, 'a', 1) == EINVAL && ip_calls == 2);
+    b[3] = 'b';
+    CHECK(sn(b, 4, 'c', 2) == EINVAL && !b[0] && b[1] == 'c' && b[2] == 'b');
+    CHECK(wn(w, 2, 'a', 3) == EINVAL && !w[0] && w[1] == 'e');
+    w[0] = 't';
+    CHECK(wn(w, 5, 'a', 1) == 0 && w[0] == 'a' && w[1] == 'e');
+    set_handler(old);
+}
+/* strftime: fields of the struct tm outside their range are invalid parameters (bug: they indexed the name tables
+ * or went to the host's strftime); the UCRT's _Strftime reads the block's wide strings */
+static void test_strftime_ranges(void)
+{
+    HMODULE um = LoadLibraryA("ucrtbase.dll");
+    size_t (__cdecl *u)(char *, size_t, const char *, const struct tm *) = (void *)GetProcAddress(um, "strftime");
+    size_t (__cdecl *uS)(char *, size_t, const char *, const struct tm *, void *) = (void *)GetProcAddress(um, "_Strftime");
+    void *(__cdecl *uset)(void *) = (void *)GetProcAddress(um, "_set_invalid_parameter_handler");
+    size_t (__cdecl *ms)(char *, size_t, const char *, const struct tm *) = (void *)crt("strftime");
+    void *(__cdecl *mset)(void *) = (void *)crt("_set_invalid_parameter_handler");
+    if (!u || !uS || !uset) { CHECK(!"ucrtbase strftime"); return; }
+    void *uold = uset(count_invalid), *mold = mset(count_invalid);
+    static const struct { const char *f; int field, bad; } bad[] = {
+        { "%a", 6, -1 }, { "%A", 6, 7 }, { "%b", 4, 12 }, { "%B", 4, -1 }, { "%d", 3, 0 }, { "%d", 3, 32 }, { "%H", 2, 24 }, { "%I", 2, -1 },
+        { "%j", 7, 366 }, { "%m", 4, 12 }, { "%M", 1, 60 }, { "%S", 0, 61 }, { "%w", 6, 7 }, { "%U", 7, 366 }, { "%y", 5, 8100 }, { "%Y", 5, -1901 },
+        { "%p", 2, 24 }, { "%x", 3, 0 }, { "%X", 2, 24 }, { "%u", 6, -1 }, { "%C", 5, 8100 }, { "%e", 3, 32 }, { "%q", 0, 0 },
+    };
+    char b[64];
+    for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        struct tm t = { 5, 4, 3, 2, 0, 103, 4, 1, 0 };
+        ((int *)&t)[bad[i].field] = bad[i].bad;
+        ip_calls = 0; errno = 0; b[0] = 'x';
+        if (!(u(b, sizeof b, bad[i].f, &t) == 0 && ip_calls == 1 && errno == EINVAL && !b[0])) { printf("FAIL strftime range %s field %d: \"%s\" calls %d\n", bad[i].f, bad[i].field, b, ip_calls); fails++; }
+    }
+    struct tm t = { 5, 4, 14, 2, 0, 103, 4, 1, 0 };   /* Thu 2003-01-02 14:04:05 */
+    CHECK(u(b, sizeof b, "%c", &t) && !strcmp(b, "Thu Jan  2 14:04:05 2003"));
+    CHECK(u(b, sizeof b, "%r|%#r|%I|%#H|%u|%G-%V|%g|%j|%U|%W|%S", &t) && !strcmp(b, "02:04:05 PM|2:4:5 PM|02|14|4|2003-01|03|002|00|00|05"));
+    CHECK(u(b, sizeof b, "%Ey %Od %%", &t) && !strcmp(b, "03 02 %"));
+    t.tm_sec = 60;
+    CHECK(u(b, sizeof b, "%S", &t) == 2 && !strcmp(b, "60"));          /* the UCRT knows the leap second */
+    ip_calls = 0;
+    CHECK(ms(b, sizeof b, "%S", &t) == 0 && ip_calls == 1);             /* msvcrt.dll does not */
+    t.tm_sec = 5; t.tm_year = -1;
+    ip_calls = 0;
+    CHECK(ms(b, sizeof b, "%y", &t) == 0 && ip_calls == 1 && u(b, sizeof b, "%y", &t) == 2 && !strcmp(b, "99"));
+    t.tm_year = 103;
+    /* a caller's block: only the wide half is filled (bug: the NULL narrow pictures were dereferenced) */
+    struct { char *n[43]; int cal; long ref; const WCHAR *w[43]; const WCHAR *locale; } td;
+    memset(&td, 0, sizeof td);
+    td.w[0 + 4] = L"D5"; td.w[7 + 4] = L"Day5"; td.w[14] = L"M1"; td.w[26] = L"Mon1"; td.w[38] = L"TAM"; td.w[39] = L"TPM";
+    td.w[40] = L"dd|ddd|MMM|yy"; td.w[41] = L"dddd MMMM yyyy"; td.w[42] = L"hhh:mm:s tt t 'x''y'";
+    CHECK(uS(b, sizeof b, "%x", &t, &td) && !strcmp(b, "02|D5|M1|03"));
+    CHECK(uS(b, sizeof b, "%#x", &t, &td) && !strcmp(b, "Day5 Mon1 2003"));
+    CHECK(uS(b, sizeof b, "%X", &t, &td) && !strcmp(b, "h02:04:5 TPM T xy"));
+    CHECK(uS(b, sizeof b, "%a %A %b %B %p", &t, &td) && !strcmp(b, "D5 Day5 M1 Mon1 TPM"));
+    uset(uold); mset(mold);
+}
+
 int main(void)
 {
     test_exports();
@@ -725,6 +863,9 @@ int main(void)
     test_stat();
     test_paths();
     test_misc();
+    test_env();
+    test_strnset_s();
+    test_strftime_ranges();
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("CRTCONF OK\n");
     return 0;
