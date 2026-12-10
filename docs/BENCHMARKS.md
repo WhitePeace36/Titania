@@ -57,11 +57,15 @@ and the user instructions of 20 million rounds (`perf stat`) where the load hide
 | WriteFile 4 KiB (cached) | 893 / 942 ns | 901 / 964 ns |
 | RtlCompareUnicodeString, case-sensitive, 44 equal units | 29.9 / 31.0 ns | 29.1 / 30.7 ns |
 | RtlCompareUnicodeString, case-insensitive, 44 ASCII units in other case | 279 / 287 ns | 45.3 / 46.9 ns |
-| RtlCompareUnicodeString, case-insensitive, 16 accented units in other case | (stopped at the first: not folded) | 278 / 291 ns |
+| RtlCompareUnicodeString, case-insensitive, 16 accented units in other case | (stopped at the first: not folded) | 65 ns (277 before the case tables) |
+| CompareStringOrdinal, ignore case, 44 ASCII / 16 accented units in other case | 152 / 187 ns | 45 / 61 ns |
+| RtlUpcaseUnicodeString, 44 ASCII units | 257 ns | 30 ns |
+| CharLowerBuffW, 44 ASCII units | 133 ns | 25 ns |
 | QueryUnbiasedInterruptTime (from the page's two fields) | 3.2 / 3.5 ns | 3.4 / 3.5 ns |
 
 One predicted branch per ReadFile/WriteFile: no change beyond noise. ASCII units fold inline instead of in two libc calls
-per unit; units that are equal already are not folded.
+per unit; units that are equal already are not folded. Other units come from tables filled 256 at a time on first use
+(256 KiB of zero pages until then) instead of an ICU or libc call each.
 
 ## 2026-12-09: the trap flag across system calls (577)
 

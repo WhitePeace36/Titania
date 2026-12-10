@@ -1125,6 +1125,24 @@ UChar32 map_case(const tt_nls_locale *l, bool upper, UChar32 c)
     if (!l && r != c && (upper ? u_tolower(r) : u_toupper(r)) != c) return c;
     return r;
 }
+/* the non-linguistic mapping of one UTF-16 unit, from tables filled 256 units at a time on first use (two threads that
+ * fill the same ones store the same values): name compares run it per character */
+WCHAR case_tab[2][0x10000];
+uint8_t case_filled[2][256];
+/* ms_abi: a WINAPI caller that calls a SysV function saves xmm6-15 on every call */
+WINAPI __attribute__((noinline, cold)) void fill_case_tab(bool upper, unsigned page)
+{
+    for (unsigned c = page << 8; c < (page + 1) << 8; c++) {
+        UChar32 m = map_case(nullptr, upper, (UChar32)c);
+        __atomic_store_n(&case_tab[upper][c], (WCHAR)(m <= 0xFFFF ? m : c), __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&case_filled[upper][page], 1, __ATOMIC_RELEASE);
+}
+inline WCHAR case_unit(bool upper, WCHAR c)
+{
+    if (__builtin_expect(!__atomic_load_n(&case_filled[upper][c >> 8], __ATOMIC_ACQUIRE), 0)) fill_case_tab(upper, c >> 8);
+    return case_tab[upper][c];
+}
 /* per-character case mapping: lengths never change, as on Windows */
 void case_map(const tt_nls_locale *l, bool upper, WCHAR *s, int n)
 {
@@ -1137,6 +1155,7 @@ void case_map(const tt_nls_locale *l, bool upper, WCHAR *s, int n)
             i++;
             continue;
         }
+        if (!l) { s[i] = case_unit(upper, c); continue; }
         UChar32 m = map_case(l, upper, c);
         if (m <= 0xFFFF) s[i] = (WCHAR)m;
     }
@@ -1166,22 +1185,9 @@ int put_out(const ustr &s, WCHAR *d, int dl)
 }
 } // namespace
 
-WCHAR tt_upcase16(WCHAR c)
-{
-    if (c < 0x80) return c >= 'a' && c <= 'z' ? (WCHAR)(c - 32) : c;
-    if (c >= 0xD800 && c <= 0xDFFF) return c;
-    WCHAR r = c;
-    tt_nls_case(nullptr, true, &c, 1, &r, 1);
-    return r;
-}
-WINAPI WCHAR tt_upcase16_ms(WCHAR c) { return tt_upcase16(c); }
-WINAPI WCHAR tt_downcase16_ms(WCHAR c)
-{
-    if (c >= 0xD800 && c <= 0xDFFF) return c;
-    WCHAR r = c;
-    tt_nls_case(nullptr, false, &c, 1, &r, 1);
-    return r;
-}
+WCHAR tt_upcase16(WCHAR c) { return tt_upcase16_hot(c); }
+WINAPI WCHAR tt_upcase16_ms(WCHAR c) { return case_unit(true, c); }
+WINAPI WCHAR tt_downcase16_ms(WCHAR c) { return case_unit(false, c); }
 int tt_nls_case(const tt_nls_locale *l, bool upper, const WCHAR *s, int len, WCHAR *out, int outlen)
 {
     if (len < 0) len = (int)tt_wcslen(s);
