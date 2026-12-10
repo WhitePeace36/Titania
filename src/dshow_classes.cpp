@@ -4247,15 +4247,13 @@ public:
     HRESULT WINAPI CompletionStatus(DWORD, DWORD) override { return S_OK; }
     HRESULT WINAPI GetSurface(tt::IUnknown **ppSurf, RECT *pRect) override
     {
+        if (ppSurf && !tt_mem_writable(ppSurf, sizeof(*ppSurf))) return E_POINTER;
+        if (pRect && !tt_mem_writable(pRect, sizeof(RECT))) return E_POINTER;
         if (ppSurf) {
-            if (!tt_mem_writable(ppSurf, sizeof(*ppSurf))) return E_POINTER;
             *ppSurf = surf_;
             if (surf_) surf_->AddRef();
         }
-        if (pRect) {
-            if (!tt_mem_writable(pRect, sizeof(RECT))) return E_POINTER;
-            *pRect = rect_;
-        }
+        if (pRect) *pRect = rect_;
         return S_OK;
     }
     HRESULT WINAPI SetRect(const RECT *pRect) override
@@ -6066,6 +6064,8 @@ public:
         if (!ppBuffer && !pcbLength) return E_POINTER;
         if (ppBuffer && !tt_mem_writable(ppBuffer, sizeof(BYTE *))) return E_POINTER;
         if (pcbLength && !tt_mem_writable(pcbLength, sizeof(DWORD))) return E_POINTER;
+        if (ppBuffer) *ppBuffer = nullptr;
+        if (pcbLength) *pcbLength = 0;
         if (!sample_) return E_UNEXPECTED;
         if (ppBuffer) {
             BYTE *ptr = nullptr;

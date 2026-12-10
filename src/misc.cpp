@@ -358,8 +358,10 @@ static WINAPI LONG tt_SHCreateDirectoryExW(HWND h, LPCWSTR p, void *sa)
     char *u = tt_win_to_unix(a); free(a);
     if (!u || !*u) { free(u); tt_set_last_error(161); return 161; }
     for (char *c = u + 1; *c; c++) if (*c == '/') { *c = 0; mkdir(u, 0755); *c = '/'; }
-    int r = mkdir(u, 0755); free(u);
-    return r == 0 ? 0 : (errno == EEXIST ? 183 : 3);
+    int r = mkdir(u, 0755);
+    int e = errno;
+    free(u);
+    return r == 0 ? 0 : (e == EEXIST ? 183 : 3);
 }
 static WINAPI int tt_SHCreateDirectory(HWND h, LPCWSTR p) { return (int)tt_SHCreateDirectoryExW(h, p, NULL); }   /* shell32 #165 */
 static WINAPI LONG tt_SHCreateDirectoryExA(HWND h, LPCSTR p, void *sa)

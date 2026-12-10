@@ -3154,6 +3154,7 @@ public:
         if (!tt_mem_writable(pclsidProtocol, sizeof(GUID)) || !tt_mem_writable(pdwResult, sizeof(DWORD)) ||
             !tt_mem_writable(pszResult, sizeof(WCHAR *)))
             return E_POINTER;
+        *pszResult = nullptr;
         if (pdwReserved) {
             if (!tt_mem_readable(pdwReserved, sizeof(DWORD))) return E_POINTER;
             DWORD res = 0;
@@ -3719,6 +3720,7 @@ static HRESULT enum_atomic_url_moniker(ttcom::IEnumMoniker **ppenumMoniker)
     {
         (void)pbc; (void)pmkToLeft;
         if (!ppszDisplayName || !tt_mem_writable(ppszDisplayName, sizeof(WCHAR *))) return E_INVALIDARG_;
+        *ppszDisplayName = nullptr;
         std::u16string s = get_url_string();
         WCHAR *dup = tt_co_wcsdup((const WCHAR *)s.c_str());
         if (!dup) return E_OUTOFMEMORY_;

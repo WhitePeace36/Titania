@@ -557,20 +557,24 @@ public:
     HRESULT WINAPI GetInputCurrentType(DWORD id, IMFMediaType_ **type) override
     {
         if (!type) return E_POINTER;
+        *type = nullptr;
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         tt::ScopedLock l(lock_);
         if (!in_) return MF_E_TRANSFORM_TYPE_NOT_SET;
-        tt_mf_create_media_type(type);
+        HRESULT hr = tt_mf_create_media_type(type);
+        if (hr < 0) return hr;
         in_->CopyAllItems(*type);
         return S_OK;
     }
     HRESULT WINAPI GetOutputCurrentType(DWORD id, IMFMediaType_ **type) override
     {
         if (!type) return E_POINTER;
+        *type = nullptr;
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         tt::ScopedLock l(lock_);
         if (!out_) return MF_E_TRANSFORM_TYPE_NOT_SET;
-        tt_mf_create_media_type(type);
+        HRESULT hr = tt_mf_create_media_type(type);
+        if (hr < 0) return hr;
         out_->CopyAllItems(*type);
         return S_OK;
     }

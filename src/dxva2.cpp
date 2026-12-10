@@ -315,6 +315,8 @@ public:
         if (pConfig && !tt_mem_writable(pConfig, sizeof(*pConfig))) return E_POINTER;
         if (pDecoderRenderTargets && !tt_mem_writable(pDecoderRenderTargets, sizeof(*pDecoderRenderTargets))) return E_POINTER;
         if (pNumSurfaces && !tt_mem_writable(pNumSurfaces, sizeof(*pNumSurfaces))) return E_POINTER;
+        if (pDecoderRenderTargets) *pDecoderRenderTargets = nullptr;
+        if (pNumSurfaces) *pNumSurfaces = 0;
         if (pDecoderRenderTargets && !pNumSurfaces) return E_POINTER;
 
         void **arr = nullptr;
@@ -1079,14 +1081,15 @@ public:
     HRESULT WINAPI CreateVideoSurface(UINT w, UINT h, UINT fmt, UINT pool, DWORD, UINT type, UINT num_surfaces,
                                       void **surfaces, HANDLE *shared) override
     {
-        if (!surfaces) return E_POINTER;
-        if (!num_surfaces || num_surfaces > 0xFFFF || type > 2 || !w || !h) return E_INVALIDARG;
+        if (!num_surfaces || num_surfaces > 0xFFFF) return E_INVALIDARG;
+        if (!surfaces || !tt_mem_writable(surfaces, (size_t)num_surfaces * sizeof(*surfaces))) return E_POINTER;
+        memset(surfaces, 0, (size_t)num_surfaces * sizeof(*surfaces));
+        if (type > 2 || !w || !h) return E_INVALIDARG;
         if (shared && num_surfaces > 1) return E_INVALIDARG;
         if (type == 1 /* VIDEO_INPUT_PRIVATE */ && has_plugin_ && cbs_.ProposeVideoPrivateFormat) {
             HRESULT hr = cbs_.ProposeVideoPrivateFormat(sw_dev_, &fmt);
             if (hr < 0) return hr;
         }
-        memset(surfaces, 0, num_surfaces * sizeof(*surfaces));
         for (UINT i = 0; i < num_surfaces; i++) {
             HRESULT hr = (type == 2 /* VIDEO_OUTPUT */)
                 ? d3d9_create_render_target(d3d_dev_, w, h, fmt, &surfaces[i], shared)

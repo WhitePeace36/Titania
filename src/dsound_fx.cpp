@@ -918,6 +918,7 @@ public:
     HRESULT WINAPI GetParamText(DWORD i, WCHAR **text) override
     {
         if (!text) return E_POINTER;
+        *text = nullptr;
         if (i >= st->nparams) return E_INVALIDARG;
         const ParamDesc &d = st->params[i];
         size_t ll = strlen(d.label), ul = strlen(d.unit);

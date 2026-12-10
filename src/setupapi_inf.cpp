@@ -472,8 +472,9 @@ bool read_file(const ustr &win, std::string &out, DWORD &err)
     char *u = tt_win_to_unix(u8(win).c_str());
     if (!u) { err = ERR_PATH_NOT_FOUND; return false; }
     int fd = open(u, O_RDONLY | O_CLOEXEC);
+    int e = errno;
     free(u);
-    if (fd < 0) { err = errno == ENOENT ? ERR_FILE_NOT_FOUND : tt_errno_to_win(errno); return false; }
+    if (fd < 0) { err = e == ENOENT ? ERR_FILE_NOT_FOUND : tt_errno_to_win(e); return false; }
     /* only a regular file, and a bounded one (Z:\dev\zero or a FIFO must not grow without end) */
     struct stat st;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode)) { close(fd); err = 5 /* ERROR_ACCESS_DENIED */; return false; }

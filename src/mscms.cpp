@@ -2192,7 +2192,12 @@ static WINAPI HANDLE tt_WcsCreateIccProfile(HANDLE wcs_profile, DWORD options)
 
 static WINAPI BOOL tt_CreateProfileFromLogColorSpaceW(LOGCOLORSPACEW_ *lcs, BYTE **profile_buf)
 {
-    if (!lcs || !tt_mem_readable(lcs, sizeof(*lcs)) || !profile_buf || !tt_mem_writable(profile_buf, sizeof(*profile_buf))) {
+    if (!profile_buf || !tt_mem_writable(profile_buf, sizeof(*profile_buf))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *profile_buf = nullptr;
+    if (!lcs || !tt_mem_readable(lcs, sizeof(*lcs))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -2206,7 +2211,12 @@ static WINAPI BOOL tt_CreateProfileFromLogColorSpaceW(LOGCOLORSPACEW_ *lcs, BYTE
 
 static WINAPI BOOL tt_CreateProfileFromLogColorSpaceA(LOGCOLORSPACEA_ *lcs, BYTE **profile_buf)
 {
-    if (!lcs || !tt_mem_readable(lcs, sizeof(*lcs)) || !profile_buf || !tt_mem_writable(profile_buf, sizeof(*profile_buf))) {
+    if (!profile_buf || !tt_mem_writable(profile_buf, sizeof(*profile_buf))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *profile_buf = nullptr;
+    if (!lcs || !tt_mem_readable(lcs, sizeof(*lcs))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -2222,12 +2232,16 @@ static WINAPI BOOL tt_CreateDeviceLinkProfile(HANDLE *profiles, DWORD nprofiles,
                                               DWORD nintents, DWORD flags, BYTE **profile_data, DWORD index_cmm)
 {
     (void)flags; (void)index_cmm;
-    if (!profiles || nprofiles == 0 || !intents || nintents == 0 || !profile_data ||
+    if (!profile_data || !tt_mem_writable(profile_data, sizeof(*profile_data))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *profile_data = nullptr;
+    if (!profiles || nprofiles == 0 || !intents || nintents == 0 ||
         (uint64_t)nprofiles > (uint64_t)SIZE_MAX / sizeof(HANDLE) ||
         (uint64_t)nintents > (uint64_t)SIZE_MAX / sizeof(DWORD) ||
         !tt_mem_readable(profiles, (size_t)nprofiles * sizeof(HANDLE)) ||
-        !tt_mem_readable(intents, (size_t)nintents * sizeof(DWORD)) ||
-        !tt_mem_writable(profile_data, sizeof(*profile_data))) {
+        !tt_mem_readable(intents, (size_t)nintents * sizeof(DWORD))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
