@@ -13,6 +13,7 @@
  * Everything maps onto the existing kernel32/advapi32 implementations through their exports.
  */
 #include "titania.h"
+#include "module_lookup.h"
 #include "proclist.h"
 #include "nt_io.h"
 #include "nt_internal.h"
@@ -3159,6 +3160,53 @@ static __attribute__((noinline, cold)) void trace_protect_vm_fail(HANDLE p, void
     TT_TRACE("NtProtectVirtualMemory(h=%p, base=%p, size=%#zx, prot=%#x) -> %#x from %s\n",
              p, base, (size_t)size, (unsigned)prot, (unsigned)st, c);
 }
+static __attribute__((noinline, cold)) void trace_protect_vm_ntdll(void *base, SIZE_T size, ULONG prot, NTSTATUS_ st, const void *ra)
+{
+    tt::module_loc loc = tt::locate_module_by_addr(base);
+    if (!loc.found || strcasecmp(loc.name, "ntdll.dll")) return;
+    uint32_t target_rva = (uint32_t)((const uint8_t *)base - loc.base);
+    char best_name[96] = "(no-export)";
+    uint32_t best_off = target_rva;
+    uint32_t lfanew = 0, ed_rva = 0, ed_sz = 0, nnames = 0, names_rva = 0, funcs_rva = 0, ords_rva = 0;
+    if (tt_peek_u32(loc.base + 0x3c, &lfanew) && lfanew < 0x1000u) {
+        const uint8_t *opt = loc.base + lfanew + 24;
+        uint32_t dd_off = TT_64 ? 112u : 96u;
+        if (tt_peek_u32(opt + dd_off, &ed_rva) && tt_peek_u32(opt + dd_off + 4, &ed_sz) && ed_rva && ed_sz >= 40u) {
+            const uint8_t *ed = loc.base + ed_rva;
+            if (tt_peek_u32(ed + 24, &nnames) && tt_peek_u32(ed + 28, &funcs_rva) &&
+                tt_peek_u32(ed + 32, &names_rva) && tt_peek_u32(ed + 36, &ords_rva) && nnames <= 8192u) {
+                uint32_t best_name_rva = 0;
+                for (uint32_t i = 0; i < nnames; i++) {
+                    uint32_t nr = 0, fr = 0;
+                    uint16_t ord = 0;
+                    if (!tt_peek_u32(loc.base + names_rva + i * 4, &nr) ||
+                        !tt_peek_u16(loc.base + ords_rva + i * 2, &ord) ||
+                        !tt_peek_u32(loc.base + funcs_rva + (uint32_t)ord * 4, &fr))
+                        break;
+                    if (fr <= target_rva && target_rva - fr <= best_off) {
+                        best_off = target_rva - fr;
+                        best_name_rva = nr;
+                        if (best_off == 0) break;
+                    }
+                }
+                if (best_name_rva) {
+                    size_t k = 0;
+                    for (; k + 1 < sizeof best_name; k++) {
+                        uint8_t ch = 0;
+                        if (!tt_peek_u8(loc.base + best_name_rva + k, &ch) || !ch) break;
+                        best_name[k] = (char)ch;
+                    }
+                    best_name[k] = 0;
+                }
+            }
+        }
+    }
+    void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96];
+    tt_code_name(tt_sud_unwrap_caller(ra), c, sizeof c);
+    TT_TRACE("NtProtectVirtualMemory(ntdll: base=%p size=%#zx prot=%#x -> %#x) nearest=%s+%#x from %s\n",
+             base, (size_t)size, (unsigned)prot, (unsigned)st, best_name, (unsigned)best_off, c);
+}
 static WINAPI NTSTATUS_ tt_NtProtectVirtualMemory(HANDLE p, void **base, SIZE_T *size, ULONG prot, ULONG *old)
 {
     void *tr_base = nullptr;
@@ -3166,6 +3214,8 @@ static WINAPI NTSTATUS_ tt_NtProtectVirtualMemory(HANDLE p, void **base, SIZE_T 
     NTSTATUS_ st = nt_protect_virtual_memory(p, base, size, prot, old, &tr_base, &tr_size);
     if (__builtin_expect(tt_debug && st < 0, 0))
         trace_protect_vm_fail(p, tr_base, tr_size, prot, st, __builtin_return_address(0));
+    if (__builtin_expect(tt_debug >= 2 && tr_base != nullptr, 0))
+        trace_protect_vm_ntdll(tr_base, tr_size, prot, st, __builtin_return_address(0));
     return st;
 }
 /* NtQueryVirtualMemory: MemoryBasicInformation (0), MemoryMappedFilenameInformation / the section name (2),

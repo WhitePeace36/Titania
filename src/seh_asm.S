@@ -476,6 +476,32 @@ tt_KiUserExceptionDispatcher:
     ud2
     .cfi_endproc
 
+/* In-image RtlDispatchException target called via `E8 rel32` from x64 ntdll!KiUserExceptionDispatcher:
+ * Win64 ABI on entry (RCX = ExceptionRecord, RDX = Context, [rsp] = return address, [rsp+8] = Context,
+ * rsp % 16 == 8). Aligns RSP to 16 bytes for the SysV C call into tt_dispatch_signal. */
+    .globl tt_RtlDispatchException
+    .type tt_RtlDispatchException, @function
+tt_RtlDispatchException:
+    .cfi_startproc
+    .cfi_signal_frame
+    cld
+    subq $8, %rsp
+    .cfi_escape 0x0f,0x04,0x77,0xa8,0x01,0x06   /* DW_CFA_def_cfa_expression: [rsp + 0xa8] (Context.Rsp at rsp+0x10+0x98) */
+    .cfi_escape 0x10,0x10,0x03,0x77,0x88,0x02   /* DW_CFA_expression rip: rsp + 0x108 */
+    .cfi_escape 0x10,0x03,0x03,0x77,0xa0,0x01   /* rbx: rsp + 0xa0 */
+    .cfi_escape 0x10,0x06,0x03,0x77,0xb0,0x01   /* rbp: rsp + 0xb0 */
+    .cfi_escape 0x10,0x04,0x03,0x77,0xb8,0x01   /* rsi: rsp + 0xb8 */
+    .cfi_escape 0x10,0x05,0x03,0x77,0xc0,0x01   /* rdi: rsp + 0xc0 */
+    .cfi_escape 0x10,0x0c,0x03,0x77,0xe8,0x01   /* r12: rsp + 0xe8 */
+    .cfi_escape 0x10,0x0d,0x03,0x77,0xf0,0x01   /* r13: rsp + 0xf0 */
+    .cfi_escape 0x10,0x0e,0x03,0x77,0xf8,0x01   /* r14: rsp + 0xf8 */
+    .cfi_escape 0x10,0x0f,0x03,0x77,0x80,0x02   /* r15: rsp + 0x100 */
+    movq %rcx, %rdi
+    movq %rdx, %rsi
+    call tt_dispatch_signal
+    ud2
+    .cfi_endproc
+
 /* MS x64 _JUMP_BUFFER: Frame Rbx Rsp Rbp Rsi Rdi R12-R15 Rip MxCsr FpCsr Spare Xmm6-15 */
     .globl tt__setjmp
     .type tt__setjmp, @function

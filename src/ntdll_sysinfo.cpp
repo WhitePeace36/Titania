@@ -599,6 +599,14 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
         return ST_SUCCESS;
     }
     case 145: return secure_boot(buf, len, ret);
+    case 149: {   /* SystemKernelDebuggerInformationEx: BOOLEAN DebuggerAllowed, DebuggerEnabled, DebuggerPresent */
+        ULONG sz = 3;
+        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (len < 3 || !buf) return ST_INFO_LENGTH_MISMATCH;
+        BYTE z[3] = { 0, 0, 0 };
+        memcpy(buf, z, sizeof z);
+        return ST_SUCCESS;
+    }
     case 159: {   /* SystemHypervisorDetailInformation: 7 x HV_DETAILS (112 bytes); bare-metal Windows without Hyper-V returns STATUS_NOT_IMPLEMENTED */
         ULONG sz = 112;
         if (len != 112) {
@@ -607,6 +615,14 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
         }
         if (ret) { ULONG zero = 0; memcpy(ret, &zero, sizeof zero); }
         return ST_NOT_IMPLEMENTED;
+    }
+    case 163: {   /* SystemKernelDebuggerFlags: UCHAR */
+        ULONG sz = 1;
+        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (len < 1 || !buf) return ST_INFO_LENGTH_MISMATCH;
+        BYTE z = 0;
+        memcpy(buf, &z, sizeof z);
+        return ST_SUCCESS;
     }
     /* (classes 53, 57 and 148, the other process lists, come here: they would have to list tt_visible_processes, as class 5) */
     default:
@@ -635,6 +651,10 @@ static WINAPI NTSTATUS tt_NtQuerySystemInformationEx(int cls, void *query, ULONG
         if (ret) memcpy(ret, &n, sizeof n);
         return ST_INFO_LENGTH_MISMATCH;
     }
+    case 149:
+    case 163:
+        if (qlen) return ST_INVALID_PARAMETER;
+        return tt_sysinfo_more(cls, buf, len, ret);
     case 175: {   /* SystemCpuSetInformation: query = optional process handle (qlen == 0 or sizeof(HANDLE)) */
         HANDLE proc = NULL;
         if (qlen == sizeof(HANDLE)) {

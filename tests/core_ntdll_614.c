@@ -449,18 +449,22 @@ static void test_kiuser_exception_dispatcher(void)
     memcpy(&disp, code + 4, 4);
     void *const *hook = (void *const *)(code + 8 + disp);
     CHECK(*hook == NULL, "Wow64PrepareForException hook=%p", *hook);
-    /* H3: Win64 ABI requires RSP % 16 == 0 before `call rax` (sub rsp, 0x20 / add rsp, 0x20) */
-    CHECK(code[24] == 0x48 && code[25] == 0x83 && code[26] == 0xEC && code[27] == 0x20 &&
-          code[28] == 0xFF && code[29] == 0xD0 &&
-          code[30] == 0x48 && code[31] == 0x83 && code[32] == 0xC4 && code[33] == 0x20,
-          "H3 KUED call frame bytes %02x %02x %02x %02x", code[24], code[25], code[26], code[27]);
-    /* H3: .pdata RUNTIME_FUNCTION must cover call rax return address (+30) through jmp *slot (+39) */
+    /* Wave 647: Windows 10/11 x64 sequence without sub/add rsp,0x20 (CONTEXT P1Home..P6Home is shadow space)
+     * followed by E8 rel32 call to in-image RtlDispatchException thunk */
+    static const BYTE want_mid[] = {
+        0x48, 0x85, 0xC0, 0x74, 0x0F,
+        0x48, 0x89, 0xE1, 0x48, 0x81, 0xC1, 0xF0, 0x04, 0x00, 0x00,
+        0x48, 0x89, 0xE2, 0xFF, 0xD0,
+    };
+    CHECK(!memcmp(code + 8, want_mid, sizeof want_mid) && code[0x29] == 0xE8,
+          "KUED call sequence mismatch (%02x %02x ... call=%02x)", code[8], code[9], code[0x29]);
+    /* .pdata RUNTIME_FUNCTION must cover call rax return address (+0x1C) through end (+0x30) */
     DWORD64 ibase = 0;
-    PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry((DWORD64)(ULONG_PTR)(code + 30), &ibase, NULL);
+    PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry((DWORD64)(ULONG_PTR)(code + 0x1C), &ibase, NULL);
     CHECK(rf != NULL && ibase != 0 &&
           (ULONG_PTR)(ibase + rf->BeginAddress) <= (ULONG_PTR)code &&
-          (ULONG_PTR)(ibase + rf->EndAddress) >= (ULONG_PTR)(code + 40),
-          "H3 KUED .pdata missing or truncated rf=%p", (void *)rf);
+          (ULONG_PTR)(ibase + rf->EndAddress) >= (ULONG_PTR)(code + 0x30),
+          "KUED .pdata missing or truncated rf=%p", (void *)rf);
 }
 #endif
 
