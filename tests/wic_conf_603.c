@@ -750,6 +750,66 @@ static IWICMetadataBlockWriterVtbl g_tbw_vtbl = {
     tbw_AddWriter, tbw_SetWriterByIndex, tbw_RemoveWriterByIndex
 };
 
+/* ---- Re-entrant IStream for R1 (Decoder must not hold lock across guest IStream callbacks) ---- */
+typedef struct ReentrantStream {
+    IStream iface;
+    LONG refs;
+    IStream *inner;
+    IWICBitmapDecoder *dec;
+    int reentered;
+    HRESULT reenter_hr;
+    UINT seen_frames;
+} ReentrantStream;
+
+static HRESULT STDMETHODCALLTYPE rs_QI(IStream *self, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_ISequentialStream) || IsEqualIID(iid, &IID_IStream)) {
+        IStream_AddRef(self); *out = self; return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE rs_AddRef(IStream *self) { return (ULONG)InterlockedIncrement(&((ReentrantStream *)self)->refs); }
+static ULONG STDMETHODCALLTYPE rs_Release(IStream *self)
+{
+    ReentrantStream *rs = (ReentrantStream *)self;
+    LONG r = InterlockedDecrement(&rs->refs);
+    if (r == 0) { if (rs->inner) IStream_Release(rs->inner); free(rs); }
+    return (ULONG)r;
+}
+static HRESULT STDMETHODCALLTYPE rs_Read(IStream *self, void *pv, ULONG cb, ULONG *pcbRead)
+{
+    ReentrantStream *rs = (ReentrantStream *)self;
+    if (rs->dec) {
+        UINT n = 99;
+        rs->reenter_hr = IWICBitmapDecoder_GetFrameCount(rs->dec, &n);
+        rs->seen_frames = n;
+        rs->reentered++;
+    }
+    return IStream_Read(rs->inner, pv, cb, pcbRead);
+}
+static HRESULT STDMETHODCALLTYPE rs_Write(IStream *s, const void *pv, ULONG cb, ULONG *w) { (void)s; (void)pv; (void)cb; (void)w; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE rs_Seek(IStream *self, LARGE_INTEGER move, DWORD org, ULARGE_INTEGER *np)
+{
+    return IStream_Seek(((ReentrantStream *)self)->inner, move, org, np);
+}
+static HRESULT STDMETHODCALLTYPE rs_SetSize(IStream *s, ULARGE_INTEGER sz) { (void)s; (void)sz; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE rs_CopyTo(IStream *s, IStream *p, ULARGE_INTEGER cb, ULARGE_INTEGER *r, ULARGE_INTEGER *w) { (void)s; (void)p; (void)cb; (void)r; (void)w; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE rs_Commit(IStream *s, DWORD f) { (void)s; (void)f; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE rs_Revert(IStream *s) { (void)s; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE rs_LockRegion(IStream *s, ULARGE_INTEGER o, ULARGE_INTEGER cb, DWORD t) { (void)s; (void)o; (void)cb; (void)t; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE rs_UnlockRegion(IStream *s, ULARGE_INTEGER o, ULARGE_INTEGER cb, DWORD t) { (void)s; (void)o; (void)cb; (void)t; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE rs_Stat(IStream *self, STATSTG *st, DWORD f)
+{
+    return IStream_Stat(((ReentrantStream *)self)->inner, st, f);
+}
+static HRESULT STDMETHODCALLTYPE rs_Clone(IStream *s, IStream **p) { (void)s; if (p) *p = NULL; return E_NOTIMPL; }
+static IStreamVtbl g_rs_vtbl = {
+    rs_QI, rs_AddRef, rs_Release, rs_Read, rs_Write, rs_Seek, rs_SetSize,
+    rs_CopyTo, rs_Commit, rs_Revert, rs_LockRegion, rs_UnlockRegion, rs_Stat, rs_Clone
+};
+
 static void test_rev603_regressions(IWICImagingFactory *fac)
 {
     IWICComponentFactory *cf = NULL;
@@ -1196,7 +1256,61 @@ static void test_rev603_regressions(IWICImagingFactory *fac)
         IWICMetadataBlockReader_Release(br);
         IWICBitmapFrameDecode_Release(fr);
         IWICBitmapDecoder_Release(dec);
+
+        /* R1: Re-entrant IStream::Read calling Decoder::GetFrameCount during QueryCapability & Initialize */
+        {
+            ReentrantStream *rs = (ReentrantStream *)calloc(1, sizeof(*rs));
+            rs->iface.lpVtbl = &g_rs_vtbl;
+            rs->refs = 1;
+            rs->inner = ts;
+            IStream_AddRef(ts);
+
+            IWICBitmapDecoder *d1 = NULL, *d2 = NULL;
+            DWORD caps = 0;
+            UINT fc = 0;
+            IStream_Seek(ts, z0, STREAM_SEEK_SET, NULL);
+            CHECKHR(IWICImagingFactory_CreateDecoder(fac, &GUID_ContainerFormatTiff, NULL, &d1), S_OK);
+            rs->dec = d1;
+            CHECKHR(IWICBitmapDecoder_QueryCapability(d1, &rs->iface, &caps), S_OK);
+            CHECK(caps != 0 && rs->reentered > 0 && rs->reenter_hr == S_OK && rs->seen_frames == 0);
+            CHECKHR(IWICBitmapDecoder_GetFrameCount(d1, &fc), S_OK);
+            CHECK(fc == 1);
+            rs->dec = NULL;
+            IWICBitmapDecoder_Release(d1);
+
+            IStream_Seek(ts, z0, STREAM_SEEK_SET, NULL);
+            rs->reentered = 0; rs->reenter_hr = E_FAIL; rs->seen_frames = 99;
+            CHECKHR(IWICImagingFactory_CreateDecoder(fac, &GUID_ContainerFormatTiff, NULL, &d2), S_OK);
+            rs->dec = d2;
+            CHECKHR(IWICBitmapDecoder_Initialize(d2, &rs->iface, 0), S_OK);
+            CHECK(rs->reentered > 0 && rs->reenter_hr == S_OK && rs->seen_frames == 0);
+            CHECKHR(IWICBitmapDecoder_GetFrameCount(d2, &fc), S_OK);
+            CHECK(fc == 1);
+            rs->dec = NULL;
+            IWICBitmapDecoder_Release(d2);
+
+            CHECK(rs->refs == 1);
+            IStream_Release(&rs->iface);
+        }
         IStream_Release(ts);
+
+        /* R2: QueryWriter::SetMetadataByName rejects invalid trailing-slash paths without adding stray root writer */
+        {
+            TestBlockWriter *bw2 = (TestBlockWriter *)calloc(1, sizeof(*bw2));
+            bw2->iface.lpVtbl = &g_tbw_vtbl; bw2->refs = 1; bw2->container = GUID_ContainerFormatPng;
+            IWICMetadataQueryWriter *qw2 = NULL;
+            CHECKHR(IWICComponentFactory_CreateQueryWriterFromBlockWriter(cf, &bw2->iface, &qw2), S_OK);
+            PROPVARIANT v2;
+            PropVariantInit(&v2); v2.vt = VT_UI2; v2.uiVal = 7;
+            CHECKHR(IWICMetadataQueryWriter_SetMetadataByName(qw2, L"/tEXt/", &v2), WINCODEC_ERR_INVALIDQUERYREQUEST);
+            CHECK(bw2->count == 0);
+            CHECKHR(IWICMetadataQueryWriter_SetMetadataByName(qw2, L"/ifd/exif/", &v2), WINCODEC_ERR_INVALIDQUERYREQUEST);
+            CHECK(bw2->count == 0);
+            CHECKHR(IWICMetadataQueryWriter_SetMetadataByName(qw2, L"/ifd/bogus/leaf", &v2), WINCODEC_ERR_PROPERTYNOTFOUND);
+            CHECK(bw2->count == 0);
+            IWICMetadataQueryWriter_Release(qw2);
+            IWICMetadataBlockWriter_Release(&bw2->iface);
+        }
 
         /* L5: ColorContext empty profile GetProfileBytes */
         IWICColorContext *cc = NULL;
