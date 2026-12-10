@@ -751,6 +751,63 @@ static void test_guard(const char *gz)
     CHECK(file_exists(canary));
 }
 
+/* host names that Windows cannot have: * and ? are no pattern, "x." and " " are not x and the folder itself */
+static BOOL here_w(const WCHAR *p) { return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES; }
+static void odd_names(BOOL undo)
+{
+    static const WCHAR *const odd[] = { L"What?.txt", L"a*.txt", L"x.", L"...", L" " };
+    static const WCHAR *const plain[] = { L"Whats.txt", L"ab.txt", L"x", L"other.txt" };
+    WCHAR in[MAX_PATH + 32], p[MAX_PATH * 2], list[MAX_PATH * 2];
+    SHFILEOPSTRUCTW s;
+    init();
+    /* everything two folders below the scratch one, so that even the parent's parent is ours */
+    CreateDirectoryA("odd", NULL); CreateDirectoryA("odd\\in", NULL); CreateDirectoryA("odd\\to", NULL);
+    wcscpy(in, L"\\\\?\\");
+    GetFullPathNameW(L"odd\\in", MAX_PATH, in + 4, NULL);
+    CHECK(in[5] == ':' && wcsstr(in, L"\\Temp\\shfileop ") != NULL);
+    if (in[5] != ':' || !wcsstr(in, L"\\Temp\\shfileop ")) return;   /* not our folder: nothing is deleted */
+    for (int i = 0; i < 5; i++) { wsprintfW(p, L"%ls\\%ls", in, odd[i]); HANDLE h = CreateFileW(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CHECK(h != INVALID_HANDLE_VALUE); CloseHandle(h); CHECK(here_w(p)); }
+    for (int i = 0; i < 4; i++) { wsprintfW(p, L"%ls\\%ls", in, plain[i]); CloseHandle(CreateFileW(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL)); }
+    for (int i = 0; i < 2; i++) {   /* deleted, moved: that file only */
+        memset(&s, 0, sizeof s); memset(list, 0, sizeof list);
+        s.wFunc = i ? FO_MOVE : FO_DELETE; s.fFlags = FOF_NO_UI | (undo ? FOF_ALLOWUNDO : 0);
+        wsprintfW(list, L"%ls\\%ls", in + 4, odd[i]);
+        s.pFrom = list; s.pTo = L"odd\\to\0";
+        CHECK(SHFileOperationW(&s) == 0);
+        wsprintfW(p, L"%ls\\%ls", in, odd[i]);
+        CHECK(!here_w(p));
+        for (int k = 0; k < 4; k++) { wsprintfW(p, L"%ls\\%ls", in, plain[k]); CHECK(here_w(p)); }
+    }
+    CHECK(file_exists("odd\\in\\x")); CHECK(dir_exists("odd\\in"));
+    wsprintfW(p, L"\\\\?\\%ls", in + 4); p[wcslen(p) - 2] = 0; wcscat(p, L"to\\a*.txt");
+    CHECK(here_w(p)); CHECK(!exists("odd\\to\\ab.txt"));
+    /* a pattern still is one, and takes the odd ones by their own names */
+    memset(&s, 0, sizeof s); memset(list, 0, sizeof list);
+    s.wFunc = FO_DELETE; s.fFlags = FOF_NO_UI | (undo ? FOF_ALLOWUNDO : 0); s.pFrom = list;
+    wsprintfW(list, L"%ls\\*", in + 4);
+    int r = SHFileOperationW(&s);
+    if (r) { printf("FAIL line %d: %#x\n", __LINE__, r); fails++; }
+    for (int i = 0; i < 5; i++) { wsprintfW(p, L"%ls\\%ls", in, odd[i]); CHECK(!here_w(p)); }
+    CHECK(dir_exists("odd\\in")); CHECK(exists("odd\\to")); CHECK(!exists("odd\\in\\x"));
+    /* a tree with them: copied, then deleted, and nothing else */
+    wsprintfW(p, L"%ls\\ ", in); CHECK(CreateDirectoryW(p, NULL));
+    wsprintfW(p, L"%ls\\ \\y.", in); CloseHandle(CreateFileW(p, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL)); CHECK(here_w(p));
+    mkfile("odd\\in\\y"); mkfile("odd\\stays.txt");
+    OP(FO_COPY, FOF_NO_UI, "odd\\in\0", "odd\\copy\0", 0);
+    wsprintfW(p, L"%ls", in); p[wcslen(p) - 2] = 0; wcscat(p, L"copy\\ \\y.");
+    CHECK(here_w(p)); CHECK(file_exists("odd\\copy\\y"));
+    OP(FO_DELETE, FOF_NO_UI, "odd\\copy\0", NULL, 0);
+    CHECK(!exists("odd\\copy")); CHECK(dir_exists("odd\\in")); CHECK(file_exists("odd\\stays.txt"));
+    OP(FO_DELETE, FOF_NO_UI, "odd\0", NULL, 0);
+    CHECK(!exists("odd")); CHECK(file_exists("test1.txt"));
+}
+static void test_odd_names(void)
+{
+    char xdg[MAX_PATH];
+    odd_names(FALSE);
+    if (GetEnvironmentVariableA("XDG_DATA_HOME", xdg, sizeof xdg) && strstr(xdg, "titania-test-trash")) odd_names(TRUE);   /* never the real trash */
+}
+
 int main(int argc, char **argv)
 {
     char tmp[MAX_PATH];
@@ -773,6 +830,7 @@ int main(int argc, char **argv)
     test_rename_on_collision();
     test_links();
     test_undo();
+    test_odd_names();
     test_roots();
     test_prompts();
     test_mappings_dsa();

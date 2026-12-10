@@ -127,7 +127,7 @@ static WINAPI BOOL tt_GetDiskFreeSpaceA(LPCSTR root, DWORD *a, DWORD *b, DWORD *
  *   directory is missing, too, or the name is MAX_PATH or longer); one gone by the time it is reached (an earlier
  *   item deleted it) is DE_INVALIDFILES. The first failing item ends the operation with its error: a legacy DE_*
  *   code for what the shell checks itself, the Win32 error of the failing call otherwise (32 for an open file).
- * - Wildcards (last component only) match files and folders; FOF_FILESONLY drops the folders, while a folder named
+ * - Wildcards (last component only; a host file of just that name is that file) match files and folders; FOF_FILESONLY drops the folders, while a folder named
  *   explicitly is still handled. FOF_NORECURSION: deletes stay recursive (as Windows); a copied folder gets its files
  *   but not its subfolders.
  * - Copy/move targets: FOF_MULTIDESTFILES with as many targets as sources pairs them exactly (a folder merges into an
@@ -261,8 +261,14 @@ static ws parent(const ws &p)
     if (s == ws::npos) return ws();
     return s == 2 && p[1] == ':' ? p.substr(0, 3) : p.substr(0, s);
 }
-static ws join(const ws &d, const ws &n) { return !d.empty() && (d.back() == '\\' || d.back() == '/') ? d + n : d + u"\\" + n; }
+/* the entry n of the folder d. A host name ending in a dot or a space is only reached with \\?\ ("C:\d\x." is x) */
+static ws join(const ws &d, const ws &n)
+{
+    ws p = !d.empty() && (d.back() == '\\' || d.back() == '/') ? d + n : d + u"\\" + n;
+    return !n.empty() && (n.back() == '.' || n.back() == ' ') && p[1] == ':' ? u"\\\\?\\" + p : p;
+}
 static bool has_wild(const ws &p) { return leaf(p).find_first_of(u"*?") != ws::npos; }
+static bool no_windows_name(const ws &n) { return n.find('\\') != ws::npos; }   /* a host name that would lead elsewhere */
 static std::string ux(const ws &w)
 {
     tt::U8 u(W(w));
@@ -445,7 +451,7 @@ static int collide(op_state &o, const ws &src, ws &target, bool copy_of, bool di
 }
 static DWORD last_error() { DWORD e = tt_get_last_error(); return e ? e : ERROR_ACCESS_DENIED; }
 static DWORD fail(op_state &o, const ws &p, DWORD e) { if (e && e != ERR_CANCELLED && o.failed.empty()) o.failed = p; return e; }
-template <class F> static DWORD each_child(const ws &dir, F fn)
+template <class F> static DWORD each_child(op_state &o, const ws &dir, F fn)
 {
     find_data fd;
     HANDLE h = K().FindFirstFileW(W(join(dir, u"*")), &fd);
@@ -456,6 +462,7 @@ template <class F> static DWORD each_child(const ws &dir, F fn)
         if (n != u"." && n != u"..") kids.push_back({n, fd.attr});
     } while (K().FindNextFileW(h, &fd));
     K().FindClose(h);
+    for (auto &k : kids) if (no_windows_name(k.first)) return fail(o, join(dir, k.first), ERROR_INVALID_NAME_);
     for (auto &k : kids) if (DWORD e = fn(join(dir, k.first), k.second)) return e;
     return 0;
 }
@@ -473,7 +480,7 @@ static DWORD delete_item(op_state &o, const ws &p, DWORD a)
     }
     if (is_dir_attr(a)) {
         if (walk_refused(o, u)) return fail(o, p, ERROR_ACCESS_DENIED);
-        if (DWORD e = each_child(p, [&](const ws &c, DWORD ca) { return delete_item(o, c, ca); })) return e;
+        if (DWORD e = each_child(o, p, [&](const ws &c, DWORD ca) { return delete_item(o, c, ca); })) return e;
         if (a & FA_RO) K().SetFileAttributesW(W(p), a & ~FA_RO);
         tt_shortcuts_changed_unix(nullptr);
         return K().RemoveDirectoryW(W(p)) ? 0 : fail(o, p, last_error());
@@ -642,7 +649,7 @@ static DWORD trash_item(op_state &o, const ws &p)
     bool ok = write(fd, body.data(), body.size()) == (ssize_t)body.size();
     close(fd);
     char *wt = ok ? tt_unix_to_win((t + "/files/" + name).c_str()) : nullptr;
-    WCHAR *w = wt ? tt_u2w(wt, -1) : nullptr;
+    WCHAR *w = wt ? tt_u2w(("\\\\?\\" + std::string(wt)).c_str(), -1) : nullptr;   /* (the name may end in a dot) */
     free(wt);
     DWORD e = (DWORD)-1;
     if (w) {
@@ -739,7 +746,7 @@ static DWORD copy_dir(op_state &o, const ws &src, DWORD a, ws target, bool top)
     tt_shortcuts_changed_unix(nullptr);
     struct stat st;
     if (top && !stat(ux(target).c_str(), &st)) { o.top_dev = st.st_dev; o.top_ino = st.st_ino; }
-    DWORD e = each_child(src, [&](const ws &c, DWORD ca) -> DWORD {
+    DWORD e = each_child(o, src, [&](const ws &c, DWORD ca) -> DWORD {
         if (is_dir_attr(ca) && !(ca & FA_REPARSE) && (o.f & FOF_NORECURSION)) return 0;
         struct stat cs;
         if (o.top_ino && is_dir_attr(ca) && !lstat(ux(c).c_str(), &cs) && cs.st_dev == o.top_dev && cs.st_ino == o.top_ino) return 0;
@@ -780,7 +787,7 @@ static DWORD move_item(op_state &o, const ws &src, DWORD a, ws target, bool top)
 static DWORD move_children(op_state &o, const ws &src, DWORD a, const ws &target)
 {
     if (walk_refused(o, ux(src))) return fail(o, src, ERROR_ACCESS_DENIED);
-    DWORD e = each_child(src, [&](const ws &c, DWORD ca) { return move_item(o, c, ca, join(target, leaf(c)), false); });
+    DWORD e = each_child(o, src, [&](const ws &c, DWORD ca) { return move_item(o, c, ca, join(target, leaf(c)), false); });
     if (e) return e;
     if (a & FA_RO) K().SetFileAttributesW(W(src), a & ~FA_RO);
     tt_shortcuts_changed_unix(nullptr);
@@ -828,7 +835,9 @@ static DWORD expand(op_state &o, const ws &entry, UINT func, std::vector<item> &
     ws p = full(entry);
     if (p.size() >= MAX_PATH) return DE_INVALIDFILES;
     if (drive_root(p)) return DE_ROOTDIR;
-    if (!has_wild(p)) {
+    struct stat st;
+    std::string lit = ux(p);
+    if (!has_wild(p) || (!lit.empty() && !lstat(lit.c_str(), &st))) {   /* a host name may contain * and ?: what exists is no pattern */
         DWORD a = attrs(p);
         if (a == NO_ATTR && !dir_link(ux(p))) return attrs(parent(p)) == NO_ATTR ? DE_INVALIDFILES : ERROR_FILE_NOT_FOUND;
         if (func != FO_COPY) {
@@ -841,7 +850,6 @@ static DWORD expand(op_state &o, const ws &entry, UINT func, std::vector<item> &
     }
     ws d = parent(p);
     if (func != FO_COPY) {   /* review 227 L13: never everything in $HOME or a folder that contains it ($HOME\*) */
-        struct stat st;
         std::string u = ux(d);
         if (!u.empty() && !stat(u.c_str(), &st) && guarded(o, st)) return ERROR_ACCESS_DENIED;
     }
@@ -853,7 +861,7 @@ static DWORD expand(op_state &o, const ws &entry, UINT func, std::vector<item> &
         if (n == u"." || n == u"..") continue;
         if ((o.f & FOF_FILESONLY) && (fd.attr & FA_DIR)) continue;
         ws c = join(d, n);
-        DWORD refused = drive_root(c) ? DE_ROOTDIR : 0;
+        DWORD refused = no_windows_name(n) ? ERROR_INVALID_NAME_ : drive_root(c) ? DE_ROOTDIR : 0;
         if (!refused && func != FO_COPY) {
             std::string u = ux(c);
             refused = host_protected(o, u) ? ERROR_ACCESS_DENIED : mount_root(u) ? DE_ROOTDIR : 0;
@@ -946,7 +954,7 @@ static DWORD run_copy_move(op_state &o, UINT func, const std::vector<ws> &from, 
         const std::vector<item> &v = all[i];
         if (v.empty()) continue;
         ws d = dest(i);
-        bool wild = has_wild(from[i]);
+        bool wild = v[0].wild;
         DWORD da = attrs(d);
         bool into = wild || spread || (!pairwise && (n > 1 || is_dir_attr(da)));
         if (into) {
