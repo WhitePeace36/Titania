@@ -502,11 +502,13 @@ public:
         if (bhid == BHID_SFObject_s32) {
             if (loc().kind == tt_shell::Ns::Desktop) {
                 auto *sf = tt_shell::new_folder(abs());
+                if (!sf) return E_OUTOFMEMORY;
                 HRESULT hr = sf->QueryInterface(riid, ppv);
                 sf->Release();
                 return hr;
             }
             auto *desk = tt_shell::new_folder(tt_shell::pidl_desktop());
+            if (!desk) return E_OUTOFMEMORY;
             HRESULT hr = desk->BindToObject(abs().data(), pbc, riid, ppv);
             desk->Release();
             return hr;
@@ -1065,6 +1067,7 @@ HRESULT tt_shell32_get_desktop_folder(void **out)
     if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
     auto *sf = tt_shell::new_folder(tt_shell::pidl_desktop());
+    if (!sf) return E_OUTOFMEMORY;
     HRESULT hr = sf->QueryInterface(IID_IShellFolder_s32, out);
     sf->Release();
     return hr;

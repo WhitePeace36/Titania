@@ -1594,6 +1594,16 @@ static HRESULT create_obj(const GUID &riid, void **ppv)
     return hr;
 }
 
+static ULONG singleton_release(LONG *refs)
+{
+    LONG cur = __atomic_load_n(refs, __ATOMIC_ACQUIRE);
+    while (cur > 1) {
+        if (__atomic_compare_exchange_n(refs, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return (ULONG)(cur - 1);
+    }
+    return 1;
+}
+
 template <class T>
 static HRESULT get_singleton_obj(const GUID &riid, void **ppv)
 {
@@ -1609,7 +1619,7 @@ static HRESULT get_singleton_obj(const GUID &riid, void **ppv)
         if (__atomic_compare_exchange_n(&cached, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             obj = fresh;
         } else {
-            fresh->Release();
+            delete fresh;
             obj = expected;
         }
     }
@@ -1910,8 +1920,7 @@ class DataWriterImpl final : public IDataWriter_ {
                 outer->closed_ = true;
                 outer->buf_.clear();
             }
-            tt::IInspectable *to_rel = outer->stream_.get();
-            outer->stream_.set(nullptr);
+            tt::IInspectable *to_rel = outer->stream_.detach();
             close_and_release_stream(to_rel);
             return S_OK;
         }
@@ -1957,8 +1966,7 @@ class DataWriterImpl final : public IDataWriter_ {
     }
     ~DataWriterImpl()
     {
-        tt::IInspectable *to_rel = stream_.get();
-        stream_.set(nullptr);
+        tt::IInspectable *to_rel = stream_.detach();
         close_and_release_stream(to_rel);
         pthread_mutex_destroy(&mu_);
     }
@@ -2181,7 +2189,32 @@ public:
                 } else {
                     tt::IInspectable *wop = nullptr;
                     whr = os->WriteAsync(b, &wop);
-                    if (wop) wop->Release();
+                    if (whr >= 0 && wop) {
+                        static constexpr GUID kIID_IAsyncOpProgU32 = { 0xeccb574a, 0xc684, 0x5572, { 0xa6,0x79,0x6b,0x08,0x42,0xcf,0xb5,0x7f } };
+                        struct IAsyncOpProgU32_dw_ : tt::IInspectable {
+                            virtual HRESULT WINAPI put_Progress(tt::IUnknown *) = 0;
+                            virtual HRESULT WINAPI get_Progress(tt::IUnknown **) = 0;
+                            virtual HRESULT WINAPI put_Completed(tt::IUnknown *) = 0;
+                            virtual HRESULT WINAPI get_Completed(tt::IUnknown **) = 0;
+                            virtual HRESULT WINAPI GetResults(uint32_t *) = 0;
+                        };
+                        IAsyncOpProgU32_dw_ *op32 = nullptr;
+                        if (wop->QueryInterface(kIID_IAsyncOpProgU32, (void **)&op32) >= 0 && op32) {
+                            uint32_t got = 0;
+                            HRESULT ghr = op32->GetResults(&got);
+                            if (ghr < 0) { whr = ghr; written = 0; }
+                            else { written = got; }
+                            op32->Release();
+                        } else {
+                            IAsyncInfo_ *ai = nullptr;
+                            if (wop->QueryInterface(IID_IAsyncInfo_, (void **)&ai) >= 0 && ai) {
+                                HRESULT err = S_OK;
+                                if (ai->get_ErrorCode(&err) >= 0 && err < 0) { whr = err; written = 0; }
+                                ai->Release();
+                            }
+                        }
+                        wop->Release();
+                    }
                     b->Release();
                     if (whr < 0) written = 0;
                 }
@@ -2208,14 +2241,29 @@ public:
             was_closed = closed_;
         }
         if (was_closed) { stm->Release(); return RO_E_CLOSED_; }
+        HRESULT fhr = S_OK;
         IOutputStream_wr_ *os = nullptr;
         if (stm->QueryInterface(IID_IOutputStream_wr_, (void **)&os) >= 0 && os) {
             tt::IInspectable *fop = nullptr;
-            os->FlushAsync(&fop);
-            if (fop) fop->Release();
+            fhr = os->FlushAsync(&fop);
+            if (fhr >= 0 && fop) {
+                IAsyncInfo_ *ai = nullptr;
+                if (fop->QueryInterface(IID_IAsyncInfo_, (void **)&ai) >= 0 && ai) {
+                    HRESULT err = S_OK;
+                    if (ai->get_ErrorCode(&err) >= 0 && err < 0) fhr = err;
+                    ai->Release();
+                }
+                fop->Release();
+            }
             os->Release();
         }
         stm->Release();
+        if (fhr < 0) {
+            auto *op = new (std::nothrow) CompletedAsyncOp<uint8_t>(IID_IAsyncOp_Boolean, 0, fhr);
+            if (!op) return E_OUTOFMEMORY;
+            *operation = op;
+            return S_OK;
+        }
         auto *op = new (std::nothrow) CompletedAsyncOp<uint8_t>(IID_IAsyncOp_Boolean, 1, S_OK);
         if (!op) return E_OUTOFMEMORY;
         *operation = op;
@@ -2245,8 +2293,7 @@ public:
             tt::ScopedLock l(mu_);
             if (closed_) return RO_E_CLOSED_;
         }
-        tt::IInspectable *s = stream_.get();
-        stream_.set(nullptr);
+        tt::IInspectable *s = stream_.detach();
         *outputStream = s;
         return S_OK;
     }
@@ -2273,9 +2320,9 @@ class DataWriterFactory final : public tt::IActivationFactory {
         }
     };
     FactoryTearOff factory_;
-    ~DataWriterFactory() = default;
 public:
     DataWriterFactory() { factory_.outer = this; }
+    ~DataWriterFactory() = default;
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!probe_out_ptr(ppv)) return E_POINTER;
@@ -2290,7 +2337,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { return singleton_release(&refs_); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IDataWriterFactory_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Storage.Streams.DataWriter", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -8721,9 +8768,9 @@ class SpeechRecognizerFactory final : public tt::IActivationFactory {
         }
     };
     F1 f1_; S1 s1_; S2 s2_;
-    ~SpeechRecognizerFactory() = default;
 public:
     SpeechRecognizerFactory() { f1_.outer = this; s1_.outer = this; s2_.outer = this; }
+    ~SpeechRecognizerFactory() = default;
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!probe_out_ptr(ppv)) return E_POINTER;
@@ -8737,7 +8784,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { return singleton_release(&refs_); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_ISpeechRecognizerFactory_, &IID_ISpeechRecognizerStatics_, &IID_ISpeechRecognizerStatics2_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Media.SpeechRecognition.SpeechRecognizer", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -9119,9 +9166,9 @@ class SpeechSynthesizerFactory final : public tt::IActivationFactory {
         HRESULT WINAPI get_DefaultVoice(tt::IInspectable **v) override { if (!probe_out_ptr((void **)v)) return E_POINTER; *v = new (std::nothrow) VoiceInformationImpl(); return *v ? S_OK : E_OUTOFMEMORY; }
     };
     S1 s1_;
-    ~SpeechSynthesizerFactory() = default;
 public:
     SpeechSynthesizerFactory() { s1_.outer = this; }
+    ~SpeechSynthesizerFactory() = default;
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!probe_out_ptr(ppv)) return E_POINTER;
@@ -9133,7 +9180,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { return singleton_release(&refs_); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IInstalledVoicesStatic_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Media.SpeechSynthesis.SpeechSynthesizer", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }

@@ -1235,7 +1235,7 @@ HRESULT WINAPI ShellFolderPersist::GetCurFolder(void **out)
 
 } // namespace
 
-IShellFolder2_s32 *new_folder(const Pidl &abs) { return new ShellFolderImpl(abs); }
+IShellFolder2_s32 *new_folder(const Pidl &abs) { return new (std::nothrow) ShellFolderImpl(abs); }
 
 } // namespace tt_shell
 

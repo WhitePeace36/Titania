@@ -266,6 +266,15 @@ static void test_speech(void)
     IUnknown *inst = NULL;
     CHECK(f1->lpVtbl->ActivateInstance(f1, (void **)&inst) == S_OK && inst, "speech: ActivateInstance");
     CHECK(f1->lpVtbl->Release(f1) == 1, "speech: synth singleton ref==1");
+    /* H4: extra Release() on static singleton factory must floor at 1 (no UAF/delete) */
+    CHECK(f1->lpVtbl->Release(f1) == 1, "speech: synth singleton extra release floors at 1");
+    {
+        HSTRING_ cls2 = mk_hstr(L"Windows.Media.SpeechSynthesis.SpeechSynthesizer");
+        IActFac_c *f_again = NULL;
+        CHECK(pRoGetFactory(cls2, &MY_IID_IActivationFactory, (void **)&f_again) == S_OK && f_again == f1, "speech: synth singleton alive after extra release");
+        pWinDeleteStr(cls2);
+        if (f_again) CHECK(f_again->lpVtbl->Release(f_again) == 1, "speech: synth singleton re-release==1");
+    }
     if (!inst) return;
 
     ISpeechSynth_c *syn = NULL;
@@ -393,6 +402,11 @@ static void test_wintypes_datawriter(void)
                 CHECK(sop->lpVtbl->GetResults(sop, &written) == S_OK && written == 1, "wintypes: stored2=%u", written);
                 sop->lpVtbl->Release(sop);
             }
+            {
+                IUnknown *fop = NULL;
+                CHECK(dw->lpVtbl->FlushAsync(dw, (void **)&fop) == S_OK && fop, "wintypes: FlushAsync");
+                if (fop) IUnknown_Release(fop);
+            }
             CHECK(dw->lpVtbl->DetachBuffer(dw, &buf) == S_OK && buf, "wintypes: DetachBuffer after store");
             UINT64 sz = 0;
             CHECK(ras->lpVtbl->get_Size(ras, &sz) == S_OK && sz == 9, "wintypes: stream size=%llu", (unsigned long long)sz);
@@ -445,6 +459,7 @@ static void test_wintypes_datawriter(void)
     }
     msf->lpVtbl->Release(msf);
     CHECK(dwf->lpVtbl->Release(dwf) == 1, "wintypes: DataWriterFactory singleton ref==1");
+    CHECK(dwf->lpVtbl->Release(dwf) == 1, "wintypes: DataWriterFactory extra release floors at 1");
 }
 
 /* ---- 4. uiautomationcore: UiaNodeFromProvider & ProviderDescription ---- */
@@ -574,12 +589,19 @@ static void test_imm32_candlist(void)
     get_cl_t      pGetW    = (get_cl_t)(void *)GetProcAddress(h, "ImmGetCandidateListW");
     get_cl_t      pGetA    = (get_cl_t)(void *)GetProcAddress(h, "ImmGetCandidateListA");
     get_clc_t     pCntW    = (get_clc_t)(void *)GetProcAddress(h, "ImmGetCandidateListCountW");
-    CHECK(pCreate && pDestroy && pLockImc && pUnlImc && pResize && pLockC && pUnlC && pGetW && pGetA && pCntW, "imm32: exports");
-    if (!pCreate || !pLockImc || !pResize || !pLockC || !pGetW || !pGetA || !pCntW) { FreeLibrary(h); return; }
+    get_clc_t     pCntA    = (get_clc_t)(void *)GetProcAddress(h, "ImmGetCandidateListCountA");
+    CHECK(pCreate && pDestroy && pLockImc && pUnlImc && pResize && pLockC && pUnlC && pGetW && pGetA && pCntW && pCntA, "imm32: exports");
+    if (!pCreate || !pLockImc || !pResize || !pLockC || !pGetW || !pGetA || !pCntW || !pCntA) { FreeLibrary(h); return; }
 
     HIMC himc = pCreate();
     CHECK(himc != NULL, "imm32: ImmCreateContext");
     if (himc) {
+        /* H3: fresh context (before ImmLockIMC) returns sizeof(CANDIDATEINFO)==144, count==0 */
+        DWORD lcnt = 99;
+        CHECK(pCntW(himc, &lcnt) == sizeof(MY_CANDIDATEINFO) && lcnt == 0, "imm32: fresh ImmGetCandidateListCountW == 144");
+        lcnt = 99;
+        CHECK(pCntA(himc, &lcnt) == sizeof(MY_CANDIDATEINFO) && lcnt == 0, "imm32: fresh ImmGetCandidateListCountA == 144");
+
         MY_INPUTCONTEXT *ctx = pLockImc(himc);
         CHECK(ctx != NULL && ctx->hCandInfo != NULL, "imm32: ImmLockIMC");
         if (ctx && ctx->hCandInfo) {
@@ -627,8 +649,30 @@ static void test_imm32_candlist(void)
                   strcmp((const char *)(buf + outA->dwOffset[1]), "Candidate 2") == 0,
                   "imm32: ImmGetCandidateListA contents");
 
-            DWORD lcnt = 0;
-            CHECK(pCntW(himc, &lcnt) == 96 && lcnt == 1, "imm32: ImmGetCandidateListCountW");
+            lcnt = 0;
+            CHECK(pCntW(himc, &lcnt) == sizeof(MY_CANDIDATEINFO) + 96 && lcnt == 1, "imm32: ImmGetCandidateListCountW == 240");
+            lcnt = 0;
+            CHECK(pCntA(himc, &lcnt) == sizeof(MY_CANDIDATEINFO) + 56 && lcnt == 1, "imm32: ImmGetCandidateListCountA == 200");
+
+            /* H3: corrupt dwCount > 32 must be rejected cleanly */
+            ci = (MY_CANDIDATEINFO *)pLockC(ctx->hCandInfo);
+            if (ci) {
+                ci->dwCount = 0xcdcdcdcd;
+                pUnlC(ctx->hCandInfo);
+                lcnt = 99;
+                CHECK(pCntW(himc, &lcnt) == 0 && lcnt == 0, "imm32: corrupt dwCount -> CountW == 0");
+                lcnt = 99;
+                CHECK(pCntA(himc, &lcnt) == 0 && lcnt == 0, "imm32: corrupt dwCount -> CountA == 0");
+            }
+            /* H2: huge candidate dwCount must not overflow or OOM */
+            ci = (MY_CANDIDATEINFO *)pLockC(ctx->hCandInfo);
+            if (ci) {
+                ci->dwCount = 1;
+                CANDIDATELIST *bad = (CANDIDATELIST *)(ci + 1);
+                bad->dwCount = 0x20000000;
+                pUnlC(ctx->hCandInfo);
+                CHECK(pGetW(himc, 0, NULL, 0) == 0, "imm32: huge cl->dwCount rejected");
+            }
         }
         if (ctx) pUnlImc(himc);
         pDestroy(himc);

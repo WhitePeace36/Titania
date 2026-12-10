@@ -863,6 +863,7 @@ bool orpc::is_proxy(tt::IUnknown *u, DWORD *pid, uint64_t *oid)
 /* ------------------------------------------------------------------ calls: the client half */
 
 namespace {
+TT_GUID(IID_ITypeInfo_orpc, 0x00020401, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 bool ptr_to_array(const Type *t) { return t->kind == K_PTR && t->sub->kind == K_CARRAY; }
 uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_t *pop)
 {
@@ -872,6 +873,12 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
     if (idx >= d->nmethods) return (uintptr_t)RPC_S_PROCNUM_OUT_OF_RANGE_;
     const Method &m = d->m[idx];
     *pop = m.stack;   /* described or not (review 103 F2); the vtable has no slot whose size is unknown */
+    /* ITypeInfo::ReleaseTypeAttr (slot 19) is [local]: free the client proxy's CoTaskMemAlloc'd TYPEATTR locally */
+    if (self->iid == IID_ITypeInfo_orpc && idx == 19) {
+        void *p = *(void **)(args + sizeof(void *));
+        if (p) tt_heap_free(p);
+        return 0;
+    }
     if (!m.ok) return (uintptr_t)E_NOTIMPL;
     if (TT_64 && fregs) for (uint16_t i = 0; i < m.n; i++) if (m.p[i].fp && m.p[i].off <= 24) memcpy(args + m.p[i].off, &fregs[m.p[i].off / 8], 8);
     Ctx c; c.frame = args; c.m = &m; c.client = true;
@@ -1074,6 +1081,18 @@ void exec_call(void *arg)
         if (p.indirect) { release(p.t, *(void **)slot); continue; }
         if (p.t->kind == K_PTR && !p.in) {
             void *ptr = *(void **)slot;
+            if (j.iid == IID_ITypeInfo_orpc && j.idx == 3 && i == 0) {
+                /* ITypeInfo::GetTypeAttr: release server's TYPEATTR via its own ReleaseTypeAttr (slot 19) */
+                if (ptr) {
+                    void *ta_ptr = *(void **)ptr;
+                    if (ta_ptr) {
+                        auto rel_ta = (void (WINAPI *)(tt::IUnknown *, void *))(*(void ***)j.x->itf)[19];
+                        if (rel_ta) rel_ta(j.x->itf, ta_ptr);
+                    }
+                    tt_heap_free(ptr);
+                }
+                continue;
+            }
             if (ptr) { release(p.t->sub, ptr); tt_heap_free(ptr); }
             continue;
         }

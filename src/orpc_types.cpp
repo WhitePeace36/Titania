@@ -734,38 +734,36 @@ Iface *builtin(const GUID &iid)
         return f;
     }
     if (iid == IID_ITypeInfo_) {
-        static Type ta; static Field taf[17];
-        if (!ta.kind) {
-            struct TYPEATTR_o {
-                GUID guid; DWORD lcid, dwReserved; LONG memidConstructor, memidDestructor; WCHAR *lpstrSchema;
-                DWORD cbSizeInstance; int32_t typekind; WORD cFuncs, cVars, cImplTypes, cbSizeVft, cbAlignment, wTypeFlags;
-                WORD wMajorVerNum, wMinorVerNum; uintptr_t td0; WORD td1, td2; uintptr_t idl0; WORD idl1, idl2;
-            };
-            static_assert(sizeof(TYPEATTR_o) == (TT_64 ? 96 : 76), "TYPEATTR ABI size");
-            taf[0]  = { &T_GUID, offsetof(TYPEATTR_o, guid) };
-            taf[1]  = { &T_I4,   offsetof(TYPEATTR_o, lcid) };
-            taf[2]  = { &T_I4,   offsetof(TYPEATTR_o, dwReserved) };
-            taf[3]  = { &T_I4,   offsetof(TYPEATTR_o, memidConstructor) };
-            taf[4]  = { &T_I4,   offsetof(TYPEATTR_o, memidDestructor) };
-            taf[5]  = { &T_SKIP, offsetof(TYPEATTR_o, lpstrSchema) };
-            taf[6]  = { &T_I4,   offsetof(TYPEATTR_o, cbSizeInstance) };
-            taf[7]  = { &T_I4,   offsetof(TYPEATTR_o, typekind) };
-            taf[8]  = { &T_I2,   offsetof(TYPEATTR_o, cFuncs) };
-            taf[9]  = { &T_I2,   offsetof(TYPEATTR_o, cVars) };
-            taf[10] = { &T_I2,   offsetof(TYPEATTR_o, cImplTypes) };
-            taf[11] = { &T_I2,   offsetof(TYPEATTR_o, cbSizeVft) };
-            taf[12] = { &T_I2,   offsetof(TYPEATTR_o, cbAlignment) };
-            taf[13] = { &T_I2,   offsetof(TYPEATTR_o, wTypeFlags) };
-            taf[14] = { &T_I2,   offsetof(TYPEATTR_o, wMajorVerNum) };
-            taf[15] = { &T_I2,   offsetof(TYPEATTR_o, wMinorVerNum) };
-            taf[16] = { &T_SKIP, offsetof(TYPEATTR_o, td0) };
-            ta.kind = K_STRUCT; ta.mem = sizeof(TYPEATTR_o); ta.align = PTR; ta.count = 17; ta.fields = taf;
-        }
+        struct TYPEATTR_o {
+            GUID guid; DWORD lcid, dwReserved; LONG memidConstructor, memidDestructor; WCHAR *lpstrSchema;
+            DWORD cbSizeInstance; int32_t typekind; WORD cFuncs, cVars, cImplTypes, cbSizeVft, cbAlignment, wTypeFlags;
+            WORD wMajorVerNum, wMinorVerNum; uintptr_t td0; WORD td1, td2; uintptr_t idl0; WORD idl1, idl2;
+        };
+        static_assert(sizeof(TYPEATTR_o) == (TT_64 ? 96 : 76), "TYPEATTR ABI size");
+        static const Field taf[17] = {
+            { &T_GUID, offsetof(TYPEATTR_o, guid) },
+            { &T_I4,   offsetof(TYPEATTR_o, lcid) },
+            { &T_I4,   offsetof(TYPEATTR_o, dwReserved) },
+            { &T_I4,   offsetof(TYPEATTR_o, memidConstructor) },
+            { &T_I4,   offsetof(TYPEATTR_o, memidDestructor) },
+            { &T_SKIP, offsetof(TYPEATTR_o, lpstrSchema) },
+            { &T_I4,   offsetof(TYPEATTR_o, cbSizeInstance) },
+            { &T_I4,   offsetof(TYPEATTR_o, typekind) },
+            { &T_I2,   offsetof(TYPEATTR_o, cFuncs) },
+            { &T_I2,   offsetof(TYPEATTR_o, cVars) },
+            { &T_I2,   offsetof(TYPEATTR_o, cImplTypes) },
+            { &T_I2,   offsetof(TYPEATTR_o, cbSizeVft) },
+            { &T_I2,   offsetof(TYPEATTR_o, cbAlignment) },
+            { &T_I2,   offsetof(TYPEATTR_o, wTypeFlags) },
+            { &T_I2,   offsetof(TYPEATTR_o, wMajorVerNum) },
+            { &T_I2,   offsetof(TYPEATTR_o, wMinorVerNum) },
+            { &T_SKIP, offsetof(TYPEATTR_o, td0) },
+        };
+        static const Type ta = { .kind = K_STRUCT, .mem = sizeof(TYPEATTR_o), .align = PTR, .count = 17, .fields = taf };
         Iface *f = iface_new(iid, 22);
         f->m[3] = method({ { ptr_to(ptr_to(&ta, true)), 0, O } });                       /* GetTypeAttr */
-        f->m[19] = method({ { &T_PTRINT, I, 0 } });                                      /* ReleaseTypeAttr */
         stack_sizes(f, 4, { 8, 12, 12, 20, 12, 12, 16, 32, 24, 24, 12, 16, 16, 12, 12 });
-        stack_sizes(f, 20, { 8, 8 });
+        stack_sizes(f, 19, { 8, 8, 8 }); /* ReleaseTypeAttr ([local] in proxy_call), ReleaseFuncDesc, ReleaseVarDesc */
         return f;
     }
     if (iid == IID_IShellFolderViewDual_ || iid == IID_IShellFolderViewDual2_ || iid == IID_IShellFolderViewDual3_) {

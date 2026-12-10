@@ -678,9 +678,17 @@ static BSTR format_provider_description(HWND hwnd, const WCHAR *raw_desc)
     if (desc.size() >= 5 && desc.compare(0, 5, u"[pid:") == 0)
         return tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(desc.data()), (UINT)desc.size());
     if (desc.empty()) desc = u"Provider";
+    DWORD pid = 0;
+    if (hwnd) {
+        typedef DWORD (WINAPI *gwtp_t)(HWND, DWORD *);
+        static void *s_gwtp;
+        auto gwtp = (gwtp_t)tt_cached_builtin(&s_gwtp, "user32", "GetWindowThreadProcessId");
+        if (gwtp) gwtp(hwnd, &pid);
+    }
+    if (!pid) pid = uia_current_pid();
     char prefix[96];
     snprintf(prefix, sizeof(prefix), "[pid:%u,providerId:0x%x ",
-             (unsigned)uia_current_pid(), (unsigned)(uint32_t)(uintptr_t)hwnd);
+             (unsigned)pid, (unsigned)(uint32_t)(uintptr_t)hwnd);
     std::u16string out;
     for (const char *p = prefix; *p; ++p) out.push_back((char16_t)(unsigned char)*p);
     if (hwnd) {
@@ -3596,8 +3604,9 @@ static WINAPI HRESULT tt_UiaNodeFromHandle(HWND hwnd, void **huianode)
         if (hr < 0 || !prov) return hr < 0 ? hr : E_FAIL;
     }
 
-    UiaNode *node = new UiaNode(prov, hwnd);
+    UiaNode *node = new (std::nothrow) UiaNode(prov, hwnd);
     prov->Release();
+    if (!node) return E_OUTOFMEMORY;
     *huianode = static_cast<void *>(node);
     return S_OK;
 }

@@ -32,6 +32,8 @@ TT_GUID(IID_IShellView_, 0x000214E3, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x0
 TT_GUID(IID_IShellFolderViewDual_, 0xE7A1AF80, 0x4D96, 0x11CF, 0x96, 0x0C, 0x00, 0x80, 0xC7, 0xF4, 0xEE, 0x85);
 TT_GUID(IID_IShellFolderViewDual2_, 0x31C147B6, 0x0ADE, 0x4A3C, 0xB5, 0x14, 0xDD, 0xF9, 0x32, 0xEF, 0x6D, 0x17);
 TT_GUID(IID_IShellFolderViewDual3_, 0x29EC8E6C, 0x46D3, 0x411F, 0xBA, 0xAA, 0x61, 0x1A, 0x6C, 0x9C, 0xAC, 0x66);
+TT_GUID(IID_IWebBrowser_, 0xEAB22AC1, 0x30C1, 0x11CF, 0xA7, 0xEB, 0x00, 0x00, 0xC0, 0x5B, 0xAE, 0x0B);
+TT_GUID(IID_IWebBrowserApp_, 0x0002DF05, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IWebBrowser2_, 0xD30C1661, 0xCDAF, 0x11D0, 0x8A, 0x3E, 0x00, 0xC0, 0x4F, 0xC9, 0xE2, 0x6E);
 TT_GUID(IID_IShellDispatch_, 0xD8F015C0, 0xC278, 0x11CE, 0xA4, 0x9E, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
 TT_GUID(IID_IShellDispatch2_, 0xA4C6892C, 0x3BA9, 0x11D2, 0x9D, 0xEA, 0x00, 0xC0, 0x4F, 0xB1, 0x61, 0x62);
@@ -273,7 +275,16 @@ public:
         attr_.cbAlignment = 4;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ITypeInfo_ }); }
-    HRESULT WINAPI GetTypeAttr(TYPEATTR_exp **pp) override { if (!pp) return E_INVALIDARG; *pp = &attr_; return S_OK; }
+    HRESULT WINAPI GetTypeAttr(TYPEATTR_exp **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_INVALIDARG;
+        *pp = nullptr;
+        auto *copy = (TYPEATTR_exp *)tt_heap_alloc(sizeof(TYPEATTR_exp), true);
+        if (!copy) return E_OUTOFMEMORY;
+        *copy = attr_;
+        *pp = copy;
+        return S_OK;
+    }
     HRESULT WINAPI GetTypeComp(void **p) override { if (p) *p = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI GetFuncDesc(UINT, void **p) override { if (p) *p = nullptr; return (HRESULT)0x8002802B; }
     HRESULT WINAPI GetVarDesc(UINT, void **p) override { if (p) *p = nullptr; return (HRESULT)0x8002802B; }
@@ -289,7 +300,7 @@ public:
     HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **p) override { if (p) *p = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI GetMops(LONG, WCHAR **p) override { if (p) *p = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI GetContainingTypeLib(void **p, UINT *i) override { if (p) *p = nullptr; if (i) *i = 0; return E_NOTIMPL; }
-    void WINAPI ReleaseTypeAttr(TYPEATTR_exp *) override {}
+    void WINAPI ReleaseTypeAttr(TYPEATTR_exp *p) override { if (p) tt_heap_free(p); }
     void WINAPI ReleaseFuncDesc(void *) override {}
     void WINAPI ReleaseVarDesc(void *) override {}
 };
@@ -455,8 +466,12 @@ public:
     ~DesktopDispatch() { if (browser_) browser_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_IServiceProvider_) { AddRef(); *out = &services_; return S_OK; }
-        return qi(iid, out, { &IID_IDispatch_, &IID_IWebBrowser2_ });
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
+        if (*p == IID_IServiceProvider_) { AddRef(); *out = &services_; return S_OK; }
+        return qi(*p, out, { &IID_IDispatch_, &IID_IWebBrowser_, &IID_IWebBrowserApp_, &IID_IWebBrowser2_ });
     }
     TT_DISPATCH_TYPEINFO(IID_IWebBrowser2_)
     HRESULT WINAPI GoBack() override { return E_NOTIMPL; }
@@ -554,15 +569,19 @@ static bool extract_pidl_bytes(const VAR *v, std::vector<uint8_t> *out)
 {
     out->clear();
     if (!v || v->vt != (0x2000 /* VT_ARRAY */ | 17 /* VT_UI1 */) || !v->p) return false;
+    auto dim = fn<UINT (WINAPI *)(void *)>("oleaut32", "SafeArrayGetDim");
+    auto esz = fn<UINT (WINAPI *)(void *)>("oleaut32", "SafeArrayGetElemsize");
     auto lb = fn<HRESULT (WINAPI *)(void *, UINT, LONG *)>("oleaut32", "SafeArrayGetLBound");
     auto ub = fn<HRESULT (WINAPI *)(void *, UINT, LONG *)>("oleaut32", "SafeArrayGetUBound");
     auto acc = fn<HRESULT (WINAPI *)(void *, void **)>("oleaut32", "SafeArrayAccessData");
     auto unacc = fn<HRESULT (WINAPI *)(void *)>("oleaut32", "SafeArrayUnaccessData");
-    if (!lb || !ub || !acc || !unacc) return false;
+    if (!dim || !esz || !lb || !ub || !acc || !unacc) return false;
+    if (dim(v->p) != 1 || esz(v->p) != 1) return false;
     LONG lo = 0, hi = -1;
-    if (lb(v->p, 1, &lo) < 0 || ub(v->p, 1, &hi) < 0 || hi < lo) return false;
-    size_t n = (size_t)(hi - lo + 1);
-    if (n > 65536) return false;
+    if (lb(v->p, 1, &lo) < 0 || ub(v->p, 1, &hi) < 0) return false;
+    int64_t diff = (int64_t)hi - (int64_t)lo + 1;
+    if (diff <= 0 || diff > 65536) return false;
+    size_t n = (size_t)diff;
     void *data = nullptr;
     if (acc(v->p, &data) < 0) return false;
     if (data && n) out->assign((const uint8_t *)data, (const uint8_t *)data + n);
@@ -606,6 +625,8 @@ public:
     HRESULT WINAPI Register(IDispatch_ *disp, LONG hwnd, int cls, LONG *c) override
     {
         if (!c) return E_POINTER;
+        *c = 0;
+        if (!hwnd) return E_POINTER;
         ExpDispRef *ref = nullptr;
         if (disp) {
             ref = new (std::nothrow) ExpDispRef(disp);
@@ -664,8 +685,18 @@ public:
             }
             return S_OK;
         }
+        bool by_cookie = (opts & 4 /* SWFO_COOKIEPASSED */) != 0;
+        LONG want_cookie = 0;
         std::vector<uint8_t> want;
-        bool has_loc = extract_pidl_bytes(loc, &want);
+        bool has_loc = false;
+        if (by_cookie) {
+            if (!loc) return S_FALSE;
+            if (loc->vt == VT_I4 || loc->vt == VT_INT) want_cookie = loc->i4;
+            else if (loc->vt == VT_I2) want_cookie = loc->i2;
+            else return S_FALSE;
+        } else {
+            has_loc = extract_pidl_bytes(loc, &want);
+        }
         LONG found_hwnd = 0;
         ExpDispRef *snap = nullptr;
         bool found = false;
@@ -673,7 +704,11 @@ public:
             tt::ScopedLock l(g_sw_lock);
             for (const auto &e : g_sw_entries) {
                 if (e.cls != cls) continue;
-                if (has_loc && e.loc != want) continue;
+                if (by_cookie) {
+                    if (e.cookie != want_cookie) continue;
+                } else if (has_loc && e.loc != want) {
+                    continue;
+                }
                 found_hwnd = e.hwnd;
                 snap = e.disp;
                 if (snap) snap->grab();
