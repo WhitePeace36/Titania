@@ -1,8 +1,11 @@
 /* Microbenchmarks for hot Win32 paths (ns per operation). */
 #include <stdio.h>
+#include <string.h>
 #include <windows.h>
 static double now_ns(void) { LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); return (double)c.QuadPart * 1e9 / f.QuadPart; }
 static HANDLE ev_a, ev_b; static volatile LONG stop;
+static CRITICAL_SECTION bench_cs; static volatile long bench_cs_n;
+static DWORD WINAPI cs_hammer(void *p) { for (int i = 0; i < 2000000 / 4; i++) { EnterCriticalSection(&bench_cs); bench_cs_n++; LeaveCriticalSection(&bench_cs); } return 0; }
 static DWORD WINAPI pong(void *p) { for (;;) { WaitForSingleObject(ev_a, INFINITE); if (stop) return 0; SetEvent(ev_b); } }
 static SRWLOCK srw; static CONDITION_VARIABLE cv; static volatile int turn;
 static DWORD WINAPI cvpong(void *p) { AcquireSRWLockExclusive(&srw); for (;;) { while (turn != 1) SleepConditionVariableSRW(&cv, &srw, INFINITE, 0); if (stop) break; turn = 0; WakeAllConditionVariable(&cv); } ReleaseSRWLockExclusive(&srw); return 0; }
@@ -50,6 +53,36 @@ int main(void) {
     }
     DWORD k = TlsAlloc(); t = now_ns(); for (int i = 0; i < N; i++) TlsGetValue(k); printf("TlsGetValue                   %7.1f ns\n", (now_ns() - t) / N);
     HANDLE e = CreateEventA(NULL, TRUE, TRUE, NULL); t = now_ns(); for (int i = 0; i < N / 10; i++) WaitForSingleObject(e, 0); printf("WaitForSingleObject(signaled) %7.1f ns\n", (now_ns() - t) / (N / 10));
+    {   /* topic 584: results of a completed OVERLAPPED, waits on file and pipe handles, pipe opens, a contended section */
+        OVERLAPPED ov = { 0 }, cov; DWORD got; ov.InternalHigh = 7; ov.hEvent = e;
+        t = now_ns(); for (int i = 0; i < N; i++) GetOverlappedResult(NULL, &ov, &got, FALSE); printf("GetOverlappedResult complete  %7.1f ns\n", (now_ns() - t) / N);
+        t = now_ns(); for (int i = 0; i < N / 10; i++) GetOverlappedResultEx(NULL, &ov, &got, 1, FALSE); printf("GetOverlappedResultEx ev set  %7.1f ns\n", (now_ns() - t) / (N / 10));
+        HANDLE f = CreateFileA("bench584.tmp", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        t = now_ns(); for (int i = 0; i < N / 10; i++) WaitForSingleObject(f, 0); printf("WaitForSingleObject(file)     %7.1f ns\n", (now_ns() - t) / (N / 10));
+        CloseHandle(f);
+        HANDLE ps = CreateNamedPipeA("\\\\.\\pipe\\tt_bench584", PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, 0, 1, 4096, 4096, 0, NULL);
+        t = now_ns(); for (int i = 0; i < N / 10; i++) WaitForSingleObject(ps, 0); printf("WaitForSingleObject(pipe)     %7.1f ns\n", (now_ns() - t) / (N / 10));
+        CloseHandle(ps);
+        for (int pend = 0; pend < 2; pend++) {
+            int P = 2000; HANDLE pev = CreateEventA(NULL, TRUE, FALSE, NULL);
+            t = now_ns();
+            for (int i = 0; i < P; i++) {
+                ps = CreateNamedPipeA("\\\\.\\pipe\\tt_bench584", PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, 0, 1, 4096, 4096, 0, NULL);
+                memset(&cov, 0, sizeof cov); cov.hEvent = pev;
+                if (pend) ConnectNamedPipe(ps, &cov);
+                HANDLE pc = CreateFileA("\\\\.\\pipe\\tt_bench584", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+                CloseHandle(pc); CloseHandle(ps);
+            }
+            printf("pipe create+open+close %s %7.1f us\n", pend ? "(connect pending)" : "(no connect)     ", (now_ns() - t) / P / 1000);
+            CloseHandle(pev);
+        }
+        InitializeCriticalSection(&bench_cs);
+        HANDLE ct[2]; t = now_ns();
+        for (int i = 0; i < 2; i++) ct[i] = CreateThread(NULL, 0, cs_hammer, NULL, 0, NULL);
+        WaitForMultipleObjects(2, ct, TRUE, INFINITE);
+        printf("CriticalSection 2 threads     %7.1f ns (per enter+leave)\n", (now_ns() - t) / (2.0 * (N / 4)));
+        CloseHandle(ct[0]); CloseHandle(ct[1]);
+    }
     ev_a = CreateEventA(NULL, FALSE, FALSE, NULL); ev_b = CreateEventA(NULL, FALSE, FALSE, NULL);
     HANDLE th = CreateThread(NULL, 0, pong, NULL, 0, NULL); int R = 20000;
     t = now_ns(); for (int i = 0; i < R; i++) { SetEvent(ev_a); WaitForSingleObject(ev_b, INFINITE); } printf("event ping-pong round trip    %7.1f us\n", (now_ns() - t) / R / 1000);

@@ -7,6 +7,23 @@ GE-Proton11-14-lunar** with `winewayland` and **ntsync** (`/dev/ntsync`), i.e. W
 fastest. Both runtimes load the same DXVK 3.2 `dxgi.dll` and VKD3D-Proton 3.1 DLLs (Wine via
 `WINEDLLOVERRIDES=dxgi,d3d12,d3d12core=n`). All processes at nice 0, runs alternated, median of 3.
 
+## 2026-12-10: overlapped results, pipe handles, HEAP_NO_SERIALIZE (584)
+
+`tests/bench.c` on the 14-core host under load, two cores, median of 5 alternating runs (main 3f951545 / branch),
+and the user instructions of 20 million rounds (`perf stat`) where the load hides the difference:
+
+| Call | main | branch | why |
+|---|---|---|---|
+| GetOverlappedResult, complete | 4.4 ns | 4.3 ns | |
+| GetOverlappedResultEx with a timeout, complete, event set | 4.4 ns | 36.7 ns | waits on the event as Windows does (it answered from the status alone) |
+| WaitForSingleObject(file) | 15.2 ns | 15.9 ns | |
+| WaitForSingleObject(pipe) | 14.5 ns | 31.3 ns | a pipe end with a pending operation is not signaled: two loads and a call |
+| WaitForSingleObject(event, signaled) | 199.6 instr. | 197.6 instr. | |
+| pipe create + open + close, no ConnectNamedPipe / pending | 129 / 164 us | 130 / 187 us | a pending accept completes before the open returns (minimum 137 / 155 us) |
+| CriticalSection enter+leave | 119.6 instr. | 119.6 instr. | two threads: minimum 9.9 / 10.0 ns |
+| HeapAlloc+HeapFree, 64 B-1 KB | 314.0 instr. | 318.0 instr. | one test of the HEAP_NO_SERIALIZE flag in each call |
+| CreateThread+join (minimum) | 83 us | 89 us | TEB activation context stack, guarded DLL_THREAD_ATTACH; median 241 / 218 us |
+
 ## 2026-12-09: the trap flag across system calls (577)
 
 The SIGSYS handler clears TF in the frame it returns to (one `and`); the `int 0x2e` exit tests the saved flags
