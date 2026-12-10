@@ -1150,8 +1150,11 @@ static WINAPI LONG tt_ReadClassStm(IStream_ *s, GUID *clsid)
     if (!s || !clsid) return E_INVALIDARG;
     ULONG got = 0;
     LONG hr = s->Read(clsid, 16, &got);
-    if (hr < 0) return hr;
-    return got == 16 ? S_OK : (LONG)0x8003001E /* STG_E_READFAULT */;
+    if (hr < 0 || got != 16) {
+        memset(clsid, 0, sizeof *clsid);
+        return hr < 0 ? hr : (LONG)0x8003001E /* STG_E_READFAULT */;
+    }
+    return S_OK;
 }
 static WINAPI LONG tt_OleSaveToStream(IPersistStream_ *obj, IStream_ *s)
 {

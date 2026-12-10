@@ -172,7 +172,23 @@ static void test_open_modes(void)
     stg2 = (IStorage *)0xdead;
     CHECK_HR(StgOpenStorage(f, NULL, STGM_SHARE_EXCLUSIVE | STGM_READ, NULL, 0, &stg2), STG_E_SHAREVIOLATION);
     CHECK(stg2 == NULL);
-    CHECK_HR(StgIsStorageFile(f), STG_E_SHAREVIOLATION);   /* an exclusive open shares nothing */
+    /* Windows STGM_SHARE_EXCLUSIVE opens with FILE_SHARE_READ + OLE byte-range locks, so StgIsStorageFile succeeds */
+    CHECK_HR(StgIsStorageFile(f), S_OK);
+    /* verify OLE byte-range locks (0x7FFFFF93 read, 0x7FFFFFBB deny-read, 0x7FFFFFCF deny-write) */
+    {
+        HANDLE hf = CreateFileW(f, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(hf != INVALID_HANDLE_VALUE);
+        if (hf != INVALID_HANDLE_VALUE) {
+            OVERLAPPED ol = { 0 };
+            ol.Offset = 0x7FFFFF93u;
+            CHECK(!LockFileEx(hf, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ol));
+            ol.Offset = 0x7FFFFFBBu;
+            CHECK(!LockFileEx(hf, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ol));
+            ol.Offset = 0x7FFFFFCFu;
+            CHECK(!LockFileEx(hf, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ol));
+            CloseHandle(hf);
+        }
+    }
     /* a read-only storage */
     CHECK_HR(IStorage_CreateStream(stg, L"s", STGM_WRITE | STGM_SHARE_EXCLUSIVE, 0, 0, &stm), STG_E_ACCESSDENIED);
     CHECK_HR(IStorage_CreateStorage(stg, L"s", STGM_WRITE | STGM_SHARE_EXCLUSIVE, 0, 0, &stg2), STG_E_ACCESSDENIED);
@@ -180,10 +196,34 @@ static void test_open_modes(void)
     CHECK_HR(IStorage_DestroyElement(stg, L"s"), STG_E_ACCESSDENIED);
     CHECK(IStorage_Release(stg) == 0);
 
-    /* priority mode: read only, any share mode, opens alongside */
+    /* StgOpenStorage(STGM_SHARE_EXCLUSIVE | STGM_READWRITE) succeeds alongside a CreateFile(GENERIC_READ, FILE_SHARE_READ|WRITE) handle */
+    {
+        HANDLE hf = CreateFileW(f, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(hf != INVALID_HANDLE_VALUE);
+        if (hf != INVALID_HANDLE_VALUE) {
+            CHECK_HR(StgOpenStorage(f, NULL, STGM_READWRITE | STGM_TRANSACTED | STGM_SHARE_EXCLUSIVE, NULL, 0, &stg), S_OK);
+            if (stg) IStorage_Release(stg);
+            CloseHandle(hf);
+        }
+    }
+
+    /* ReadClassStm zeroes *clsid on STG_E_READFAULT */
+    {
+        IStream *empty_stm = NULL;
+        if (CreateStreamOnHGlobal(NULL, TRUE, &empty_stm) == S_OK && empty_stm) {
+            CLSID c;
+            memset(&c, 0xCC, sizeof c);
+            CHECK_HR(ReadClassStm(empty_stm, &c), STG_E_READFAULT);
+            CHECK(IsEqualCLSID(&c, &CLSID_NULL));
+            IStream_Release(empty_stm);
+        }
+    }
+
+    /* priority mode: read only, any share mode, opens alongside; blocks RW_EX with STG_E_LOCKVIOLATION */
     CHECK_HR(StgOpenStorage(f, NULL, STGM_PRIORITY | STGM_SHARE_EXCLUSIVE, NULL, 0, &stg), S_OK);
     CHECK_HR(StgOpenStorage(f, NULL, STGM_PRIORITY, NULL, 0, &stg2), S_OK);
     IStorage_Release(stg2);
+    CHECK_HR(StgOpenStorage(f, NULL, RW_EX, NULL, 0, &stg2), STG_E_LOCKVIOLATION);
     IStorage_Release(stg);
 }
 

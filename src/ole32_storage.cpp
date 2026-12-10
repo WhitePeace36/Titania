@@ -56,9 +56,100 @@ DWORD last_error() { K32(GetLastError, DWORD (WINAPI *)()); return GetLastError_
 
 struct FileBacking final : cfb::Backing {
     HANDLE h;
+    DWORD ole_locks[8] = {};
+    int n_ole_locks = 0;
     explicit FileBacking(HANDLE f) : h(f) {}
     ~FileBacking() override { close(); }
-    void close() { K32(CloseHandle, BOOL (WINAPI *)(HANDLE)); if (h) CloseHandle_(h); h = nullptr; }
+    void unlock_ole_locks()
+    {
+        if (!h || !n_ole_locks) { n_ole_locks = 0; return; }
+        K32(UnlockFileEx, BOOL (WINAPI *)(HANDLE, DWORD, DWORD, DWORD, OVERLAPPED_ *));
+        for (int i = 0; i < n_ole_locks; i++) {
+            OVERLAPPED_ ov = {};
+            ov.Offset = ole_locks[i];
+            UnlockFileEx_(h, 0, 1, 0, &ov);
+        }
+        n_ole_locks = 0;
+    }
+    /* Windows OLE structured storage byte-range locking (0x7FFFFF00..0x7FFFFFFF) */
+    HRESULT acquire_ole_locks(DWORD mode)
+    {
+        static constexpr DWORD L_PRIORITY    = 0x7FFFFF58u;
+        static constexpr DWORD L_NOSNAPSHOT  = 0x7FFFFF6Cu;
+        static constexpr DWORD L_COMMIT      = 0x7FFFFF80u;
+        static constexpr DWORD L_PRIO_COMMIT = 0x7FFFFF81u;
+        static constexpr DWORD L_READ        = 0x7FFFFF93u;
+        static constexpr DWORD L_WRITE       = 0x7FFFFFA7u;
+        static constexpr DWORD L_DENY_READ   = 0x7FFFFFBBu;
+        static constexpr DWORD L_DENY_WRITE  = 0x7FFFFFCFu;
+        static constexpr DWORD L_SLOTS       = 20u;
+        K32(LockFileEx, BOOL (WINAPI *)(HANDLE, DWORD, DWORD, DWORD, DWORD, OVERLAPPED_ *));
+        K32(UnlockFileEx, BOOL (WINAPI *)(HANDLE, DWORD, DWORD, DWORD, OVERLAPPED_ *));
+        auto try_lock = [&](DWORD off, DWORD len) -> bool {
+            OVERLAPPED_ ov = {};
+            ov.Offset = off;
+            return LockFileEx_(h, 3 /* EXCLUSIVE | FAIL_IMMEDIATELY */, 0, len, 0, &ov) != 0;
+        };
+        auto unlock_one = [&](DWORD off, DWORD len) {
+            OVERLAPPED_ ov = {};
+            ov.Offset = off;
+            UnlockFileEx_(h, 0, len, 0, &ov);
+        };
+        auto region_free = [&](DWORD off, DWORD len) -> bool {
+            if (!try_lock(off, len)) return false;
+            unlock_one(off, len);
+            return true;
+        };
+        auto take_slot = [&](DWORD off, DWORD len) -> bool {
+            for (DWORD i = 0; i < len; i++) {
+                if (try_lock(off + i, 1)) {
+                    if (n_ole_locks < 8) ole_locks[n_ole_locks++] = off + i;
+                    return true;
+                }
+            }
+            return false;
+        };
+        auto conflict_hr = [&]() -> HRESULT {
+            return !region_free(L_PRIORITY, L_SLOTS) ? cfb::STG_E_LOCKVIOLATION : cfb::STG_E_SHAREVIOLATION;
+        };
+
+        if (mode & 0x00040000u /* STGM_PRIORITY */) {
+            if (!region_free(L_COMMIT, 1) || !region_free(L_DENY_READ, L_SLOTS)) return conflict_hr();
+            if (!take_slot(L_PRIORITY, L_SLOTS) || !take_slot(L_READ, L_SLOTS)) {
+                unlock_ole_locks();
+                return cfb::STG_E_LOCKVIOLATION;
+            }
+            /* second concurrent STGM_PRIORITY shares the commit-block byte with the first */
+            take_slot(L_PRIO_COMMIT, 1);
+            return S_OK;
+        }
+        DWORD acc = mode & 3u;
+        DWORD sh = mode & 0x70u;
+        bool transacted = (mode & 0x00010000u /* STGM_TRANSACTED */) != 0;
+        if (!transacted && acc == 0 /* STGM_READ */ && sh == 0x20 /* STGM_SHARE_DENY_WRITE */) {
+            if (!region_free(L_WRITE, L_SLOTS) || !region_free(L_DENY_READ, L_SLOTS)) return conflict_hr();
+            return S_OK;
+        }
+        bool want_read  = (acc == 0 || acc == 2);
+        bool want_write = (acc == 1 || acc == 2);
+        bool deny_read  = (sh == 0x10 /* EXCLUSIVE */ || sh == 0x30 /* DENY_READ */);
+        bool deny_write = (sh == 0x10 /* EXCLUSIVE */ || sh == 0x20 /* DENY_WRITE */ || (mode & 0x00200000u /* STGM_NOSNAPSHOT */));
+        if ((want_read  && !region_free(L_DENY_READ,  L_SLOTS)) ||
+            (want_write && !region_free(L_DENY_WRITE, L_SLOTS)) ||
+            (deny_read  && !region_free(L_READ,       L_SLOTS)) ||
+            (deny_write && !region_free(L_WRITE,      L_SLOTS)))
+            return conflict_hr();
+        if (((mode & 0x00200000u) && !take_slot(L_NOSNAPSHOT, L_SLOTS)) ||
+            (want_read  && !take_slot(L_READ,       L_SLOTS)) ||
+            (want_write && !take_slot(L_WRITE,      L_SLOTS)) ||
+            (deny_read  && !take_slot(L_DENY_READ,  L_SLOTS)) ||
+            (deny_write && !take_slot(L_DENY_WRITE, L_SLOTS))) {
+            unlock_ole_locks();
+            return cfb::STG_E_LOCKVIOLATION;
+        }
+        return S_OK;
+    }
+    void close() { unlock_ole_locks(); K32(CloseHandle, BOOL (WINAPI *)(HANDLE)); if (h) CloseHandle_(h); h = nullptr; }
     HRESULT read(uint64_t off, void *buf, size_t n, size_t *got) override
     {
         K32(ReadFile, BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, OVERLAPPED_ *));
@@ -960,7 +1051,7 @@ DWORD file_share(DWORD m)
 {
     if (m & STGM_PRIORITY) return 3;
     switch (m & 0x70) {
-    case STGM_SHARE_EXCLUSIVE: return 0;
+    case STGM_SHARE_EXCLUSIVE: return 1;    /* FILE_SHARE_READ; exclusivity enforced via OLE byte-range locks */
     case STGM_SHARE_DENY_WRITE: return 1;   /* FILE_SHARE_READ */
     case STGM_SHARE_DENY_READ: return 2;    /* FILE_SHARE_WRITE */
     default: return 3;
@@ -1015,8 +1106,10 @@ HRESULT create_docfile(const WCHAR *name, DWORD mode, int version, IStorage **ou
     HANDLE h = open_file(name, true, file_share(mode), disp, &hr);
     if (!h) return hr;
     bool existed = last_error() == 183;
+    FileBacking *fb = new FileBacking(h);
+    if ((hr = fb->acquire_ole_locks(mode)) < 0) { delete fb; return hr; }
     Doc *doc = new Doc();
-    doc->bk.reset(new FileBacking(h));
+    doc->bk.reset(fb);
     doc->path = full_path(name);
     doc->del_on_release = (mode & STGM_DELETEONRELEASE) != 0;
     /* STGM_CONVERT: the old bytes become the "\1CONTENTS" stream */
@@ -1062,8 +1155,10 @@ HRESULT open_docfile(const WCHAR *name, DWORD mode, SNB exclude, IStorage **out)
     bool write = can_write(mode) && !(mode & STGM_PRIORITY);
     HANDLE h = open_file(name, write, file_share(mode), 3 /* OPEN_EXISTING */, &hr);
     if (!h) return hr;
+    FileBacking *fb = new FileBacking(h);
+    if ((hr = fb->acquire_ole_locks(mode)) < 0) { delete fb; return hr; }
     Doc *doc = new Doc();
-    doc->bk.reset(new FileBacking(h));
+    doc->bk.reset(fb);
     doc->path = full_path(name);
     return open_doc(doc, mode, exclude, out);
 }
