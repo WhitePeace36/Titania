@@ -455,7 +455,10 @@ static void redraw_rgn(tt_window *w, const pixman_region32_t *rgn, UINT f, int d
     pixman_region32_fini(&nc);
     if (f & RDW_INVALIDATE_) {
         if (frame && (f & RDW_FRAME_)) w->needs_ncpaint = true;
-        if (f & RDW_INTERNALPAINT_) w->internal_paint = true;
+        if (f & RDW_INTERNALPAINT_) {
+            w->internal_paint = true;
+            if (f & RDW_ERASE_) w->erase_pending = true;
+        }
         upd_add(w, rgn ? &win : nullptr, f & RDW_ERASE_);
     } else if (f & RDW_VALIDATE_) {
         if (f & RDW_NOFRAME_) w->needs_ncpaint = false;

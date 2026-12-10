@@ -952,7 +952,8 @@ static HANDLE raw_client_transaction(DWORD cli_inst_id, HWND cli_hwnd, HWND srv_
     uint64_t limit = (dwTimeout == 0xFFFFFFFFu) ? 5000 : dwTimeout;
     while (!st.got_reply) {
         MSG msg;
-        while (peek(&msg, cli_hwnd, 0, 0, 1 /* PM_REMOVE */)) {
+        while (peek(&msg, nullptr, 0x03E0 /* WM_DDE_FIRST */, 0x03E8 /* WM_DDE_LAST */, 1 /* PM_REMOVE */) ||
+               peek(&msg, cli_hwnd, 0, 0, 1 /* PM_REMOVE */)) {
             disp(&msg);
             if (st.got_reply) break;
         }
@@ -2027,7 +2028,8 @@ static WINAPI HANDLE tt_DdeClientTransaction(BYTE *pData, DWORD cbData, HANDLE h
         pthread_mutex_unlock(&dde_lock);
         return nullptr;
     }
-    if (!valid_type || (base_type == XTYP_POKE_ && !hszItem) || (hszItem && !find_hsz_locked(hszItem))) {
+    if (!valid_type || (base_type == XTYP_POKE_ && !hszItem) ||
+        (base_type != XTYP_EXECUTE_ && hszItem && !find_hsz_locked(hszItem))) {
         cli->last_error = DMLERR_INVALIDPARAMETER_;
         pthread_mutex_unlock(&dde_lock);
         return nullptr;

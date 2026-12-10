@@ -832,8 +832,16 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND 
         return TRUE;
     }
 }
+static inline bool msg_hwnd_valid(HWND h)
+{
+    return !h || thread_filter(h) || tt_window_get(h) || tt_xwin_owner(h, NULL);
+}
 WINAPI TT_NOSP BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, UINT flags)
 {
+    if (__builtin_expect(h != NULL, 0) && !msg_hwnd_valid(h)) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
     tt_thread *me = tt_current();
     struct tt_msgq *q = me ? __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE) : NULL;
     if (__builtin_expect(q && q != &dead_queue && !paint_batch, 1)) {
@@ -856,10 +864,16 @@ static WINAPI BOOL tt_GetMessageW(MSG *m, HWND h, UINT a, UINT b)
 {
     tt_thread *me = tt_ensure_thread();
     if (!m) { tt_set_last_error(998 /* ERROR_NOACCESS */); return -1; }
+    if (!msg_hwnd_valid(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return -1; }
     if (tt_PeekMessageW(m, h, a, b, PM_REMOVE)) return m->message != WM_QUIT;
     __atomic_add_fetch(&me->msg_waiting, 1, __ATOMIC_SEQ_CST);
     for (;;) {
         uint32_t seq = __atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE);
+        if (!msg_hwnd_valid(h)) {
+            __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
+            tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+            return -1;
+        }
         if (tt_PeekMessageW(m, h, a, b, PM_REMOVE)) {
             __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
             return m->message != WM_QUIT;
@@ -898,6 +912,7 @@ static WINAPI BOOL tt_GetMessageA(MSG *m, HWND h, UINT a, UINT b)
 {
     if (__builtin_expect(get_trail.message != 0, 0) && ms_get_trail_take(m, h, a, b, true)) return TRUE;
     BOOL r = tt_GetMessageW(m, h, a, b);
+    if (r == -1) return -1;
     if (__builtin_expect(m && msg_is_value_char(m->message), 0))
         ms_msg_wtoa(m, true);
     return r;

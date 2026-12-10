@@ -173,7 +173,9 @@ LRESULT WINAPI progress_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (wp != PBST_NORMAL && wp != PBST_ERROR && wp != PBST_PAUSED) return 0;
         UINT o = p->state; p->state = (UINT)wp;
         if (o != p->state) {
-            invalidate(h);
+            UI("user32", RedrawWindow, BOOL (WINAPI *)(HWND, const RECT *, HANDLE, UINT));
+            if (RedrawWindow_) RedrawWindow_(h, nullptr, nullptr, 0x0001 | 0x0002 | 0x0004 /* RDW_INVALIDATE | RDW_INTERNALPAINT | RDW_ERASE */);
+            else invalidate(h);
             UI("user32", NotifyWinEvent, void (WINAPI *)(DWORD, HWND, LONG, LONG));
             if (NotifyWinEvent_) NotifyWinEvent_(0x800A /* EVENT_OBJECT_STATECHANGE */, h, -4 /* OBJID_CLIENT */, 0);
         }

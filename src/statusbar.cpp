@@ -263,10 +263,20 @@ LRESULT WINAPI status_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x000D: {   /* WM_GETTEXT */
         const std::u16string &t = s->parts[0].text;
-        if (!wp) return (LRESULT)t.size();
-        return text_out(t, (void *)lp, (int)wp, false);
+        tt_window *w = tt_window_get(h);
+        bool ansi = !(w && w->proc_unicode);
+        if (!wp) {
+            if (ansi) { tt::A8 u((const WCHAR *)t.c_str()); return (LRESULT)strlen(u.c_str()); }
+            return (LRESULT)t.size();
+        }
+        return text_out(t, (void *)lp, (int)wp, ansi);
     }
-    case 0x000E: return (LRESULT)s->parts[0].text.size();
+    case 0x000E: {   /* WM_GETTEXTLENGTH */
+        const std::u16string &t = s->parts[0].text;
+        tt_window *w = tt_window_get(h);
+        if (!(w && w->proc_unicode)) { tt::A8 u((const WCHAR *)t.c_str()); return (LRESULT)strlen(u.c_str()); }
+        return (LRESULT)t.size();
+    }
     case 0x0084: {   /* WM_NCHITTEST: the size grip resizes the parent */
         if ((style_of(h) & SBARS_SIZEGRIP) && !(style_of(s->notify) & 0x01000000 /* WS_MAXIMIZE */)) {
             POINT pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
