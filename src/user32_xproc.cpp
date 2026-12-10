@@ -444,6 +444,7 @@ static bool xm_run_wait(tt_window *w, tt_sent *s, int sock)
     }
 }
 /* XM_CALL operations, on the window's thread */
+static int xc_setlong_size(uint64_t arg) { return arg == sizeof(LONG) ? (int)sizeof(LONG) : (int)sizeof(LONG_PTR); }   /* 4: SetWindowLong, else SetWindowLongPtr */
 static LRESULT xc_run(tt_sent *s)
 {
     switch (s->msg) {
@@ -453,7 +454,7 @@ static LRESULT xc_run(tt_sent *s)
     case XC_SETWINDOWPOS: return tt_SetWindowPos(s->hwnd, (HWND)(intptr_t)(int32_t)s->w, (int32_t)s->arg[0], (int32_t)(s->arg[0] >> 32), (int32_t)s->arg[1], (int32_t)(s->arg[1] >> 32), (UINT)s->l);
     case XC_SHOWWINDOW: return tt_ShowWindow(s->hwnd, (int)s->w);
     case XC_ENABLE: return tt_EnableWindow(s->hwnd, (BOOL)s->w);
-    case XC_SETLONG: return set_window_long(s->hwnd, (int)(int32_t)s->w, (LONG_PTR)s->l, true);
+    case XC_SETLONG: return set_window_long(s->hwnd, (int)(int32_t)s->w, (LONG_PTR)s->l, true, (unsigned)xc_setlong_size(s->arg[0]));
     case XC_DESTROY: { tt_window *w = tt_window_get(s->hwnd); return w ? destroy_window(w, DESTROY_CALL) : 0; }
     case XC_SETFOCUS: return (LRESULT)tt_SetFocus(s->hwnd);
     }
@@ -461,12 +462,12 @@ static LRESULT xc_run(tt_sent *s)
 }
 /* the window indexes another process may not set: addresses of this process (Windows: ERROR_ACCESS_DENIED).
  * Checked here, not only by the sender (H1: a client writing its own packets set any window procedure) */
-static bool xc_setlong_denied(tt_window *w, int idx)
+static bool xc_setlong_denied(tt_window *w, int idx, int size)
 {
     if (idx == GWL_WNDPROC || idx == GWLP_HINSTANCE) return true;
     /* DWLP_DLGPROC of any dialog: a window whose class has the dialog's extra bytes (DLGWINDOWEXTRA), custom
      * dialog classes too, not only the stock one */
-    return idx == (int)sizeof(LRESULT) /* DWLP_DLGPROC */ && w->cls->wnd_extra >= 30 /* DLGWINDOWEXTRA */;
+    return idx > (int)sizeof(LRESULT) - size /* stored bytes may start before it */ && idx < 2 * (int)sizeof(LRESULT) /* DWLP_DLGPROC */ && w->cls->wnd_extra >= 30 /* DLGWINDOWEXTRA */;
 }
 /* another process's request about our windows (xwindow.cpp, on the connection's native thread); peer: its
  * pid (SO_PEERCRED) */
@@ -530,7 +531,7 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
                 HWND root = embed_root(w);
                 if (!root || !peer || tt_xembed_host(root) != peer || !w->visible || !w->enabled) { r->status = ERROR_ACCESS_DENIED; return; }
             }
-            if (q->msg == XC_SETLONG && xc_setlong_denied(w, (int)(int32_t)q->wp)) { r->status = ERROR_ACCESS_DENIED; return; }
+            if (q->msg == XC_SETLONG && xc_setlong_denied(w, (int)(int32_t)q->wp, xc_setlong_size(q->arg[0]))) { r->status = ERROR_ACCESS_DENIED; return; }
             /* DestroyWindow refuses another process's window; the one exception is a parent's process
              * destroying its children in this one (destroy_window): only that process may ask */
             if (q->msg == XC_DESTROY) {
@@ -789,7 +790,8 @@ bool tt_user32::foreign_match(const xm_win &w, const void *cls, const void *titl
     if (cls) {
         WCHAR n[128];
         if ((uintptr_t)cls < 0x10000) {   /* an atom: ours names the class (the system classes' are the same everywhere) */
-            pthread_mutex_lock(&win_lock); tt_class *c = find_class(cls, unicode); if (c) memcpy(n, c->name, sizeof n); pthread_mutex_unlock(&win_lock);
+            class_key k(cls, unicode);
+            pthread_mutex_lock(&win_lock); tt_class *c = find_class(k); if (c) memcpy(n, c->name, sizeof n); pthread_mutex_unlock(&win_lock);
             if (!c) return false;
         } else class_name_from(cls, unicode, n);
         if (wcscmp_ci(n, w.cls.data())) return false;

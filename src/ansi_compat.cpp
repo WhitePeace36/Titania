@@ -1,7 +1,7 @@
 /*
  * ANSI entry points and small Win32 pieces that MFC programs import (4Classic's TClient left
  * these as unresolved import stubs): user32 character tests and case mapping, GetKeyNameTextA,
- * SetClassLong(Ptr)A, accelerator tables, tabbed text, DDE lParam packing,
+ * accelerator tables, tabbed text, DDE lParam packing,
  * context help ids, GrayString, DrawState, WinHelp; kernel32
  * GetShortPathNameA; shell32 SHGetFileInfoA, SHAddToRecentDocs; shlwapi
  * StrFormatKBSizeA; uxtheme GetThemeSysColor. (winspool: src/winspool.cpp.)
@@ -60,26 +60,6 @@ static WINAPI int tt_GetKeyNameTextA(LONG lp, LPSTR buf, int n)
 }
 
 /* ------------------------------------------------------------------ classes, messages */
-
-#define GCLP_MENUNAME_ (-8)
-ULONG_PTR tt_class_proc_get(HWND h, int size, bool unicode);             /* user32.cpp: GCLP_WNDPROC of a kind */
-ULONG_PTR tt_class_proc_set(HWND h, LONG_PTR v, int size, bool unicode);
-static WINAPI ULONG_PTR tt_SetClassLongPtrA(HWND h, int idx, LONG_PTR v)
-{
-    if (idx == -24 /* GCLP_WNDPROC */) return tt_class_proc_set(h, v, (int)sizeof(LONG_PTR), false);
-    auto w = api<ULONG_PTR (WINAPI *)(HWND, int, LONG_PTR)>("user32", "SetClassLongPtrW");
-    if (idx == GCLP_MENUNAME_ && (ULONG_PTR)v >> 16) {   /* a menu name string: kept as UTF-16 */
-        tt::A16 s((const char *)v);
-        return w(h, idx, (LONG_PTR)s.c_str());
-    }
-    return w(h, idx, v);
-}
-static WINAPI DWORD tt_SetClassLongA(HWND h, int idx, LONG v)
-{
-    if (idx == GCLP_MENUNAME_) return (DWORD)tt_SetClassLongPtrA(h, idx, v);
-    if (idx == -24 /* GCL_WNDPROC */) return (DWORD)tt_class_proc_set(h, v, 4, false);
-    return api<DWORD (WINAPI *)(HWND, int, LONG)>("user32", "SetClassLongW")(h, idx, v);
-}
 
 /* accelerator tables: ACCEL.key of a character entry (no FVIRTKEY) is an ANSI character */
 typedef struct { BYTE fVirt; WORD key; WORD cmd; } ACCEL_;
@@ -474,7 +454,7 @@ static WINAPI DWORD tt_GetThemeSysColor(HANDLE theme, int i) { (void)theme; retu
 
 TT_EXPORTS("user32", ansi_compat_user,
     TT_X(CharUpperBuffA), TT_X(CharLowerBuffA), TT_X(IsCharLowerA), TT_X(IsCharUpperA), TT_X(IsCharAlphaA), TT_X(IsCharAlphaNumericA),
-    TT_X(GetKeyNameTextA), TT_X(SetClassLongPtrA), TT_X(SetClassLongA),
+    TT_X(GetKeyNameTextA),
     TT_X(CreateAcceleratorTableA), TT_X(CopyAcceleratorTableA), TT_X(PackDDElParam), TT_X(UnpackDDElParam), TT_X(FreeDDElParam),
     TT_X(ReuseDDElParam), TT_X(SetWindowContextHelpId), TT_X(GetWindowContextHelpId), TT_X(WinHelpW), TT_X(WinHelpA),
     TT_X(TabbedTextOutA), TT_X(GetTabbedTextExtentA), TT_X(GrayStringW), TT_X(GrayStringA), TT_X(DrawStateW), TT_X(DrawStateA))

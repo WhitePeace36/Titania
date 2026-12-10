@@ -3086,6 +3086,16 @@ int main(void)
     /* menus from resources */
     HMENU m = LoadMenuW(inst, MAKEINTRESOURCEW(100));
     CHECK(m && IsMenu(m) && GetMenuItemCount(m) == 2);
+    /* a window without a menu gets its class's, and takes it along when it goes; a child has none */
+    WNDCLASSW mc = { 0 }; mc.lpfnWndProc = DefWindowProcW; mc.hInstance = inst; mc.lpszClassName = L"classmenu585"; mc.lpszMenuName = MAKEINTRESOURCEW(100);
+    CHECK(RegisterClassW(&mc));
+    HWND mw = CreateWindowW(L"classmenu585", L"", WS_OVERLAPPEDWINDOW, 0, 0, 200, 100, NULL, NULL, inst, NULL);
+    HMENU wm = GetMenu(mw);
+    CHECK(mw && wm && GetMenuItemCount(wm) == 2 && GetMenuItemID(wm, 1) == 1003);
+    HWND mk = CreateWindowW(L"classmenu585", L"", WS_CHILD, 0, 0, 20, 10, mw, NULL, inst, NULL);
+    CHECK(mk && !GetMenu(mk));
+    DestroyWindow(mw);
+    CHECK(!IsMenu(wm) && UnregisterClassW(L"classmenu585", inst));
     HMENU file = GetSubMenu(m, 0);
     CHECK(file && GetMenuItemCount(file) == 3 && GetMenuItemID(m, 0) == (UINT)-1 && GetMenuItemID(m, 1) == 1003);
     CHECK(GetMenuItemID(file, 0) == 1001 && GetMenuStringW(m, 1001, buf, 64, MF_BYCOMMAND) == 12 && !wcscmp(buf, L"&Open\tCtrl+O"));

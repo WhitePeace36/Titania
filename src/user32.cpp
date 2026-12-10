@@ -296,10 +296,10 @@ void tt_user32::class_name_from(const void *name, bool unicode, WCHAR *out)
     else { tt_acp_to_utf16(((const char*)name), -1, out, 127); out[127] = 0; }   /* the ANSI code page */
 }
 
-tt_class *tt_user32::find_class(const void *name, bool unicode)
+tt_class *tt_user32::find_class(const class_key &k)
 {
-    if ((uintptr_t)name < 0x10000) { for (tt_class *c = classes; c; c = c->next) if (c->atom == (ATOM)(uintptr_t)name) return c; }
-    WCHAR n[128]; class_name_from(name, unicode, n);
+    if (k.atom) for (tt_class *c = classes; c; c = c->next) if (c->atom == k.atom) return c;
+    const WCHAR *n = k.name;
     for (tt_class *c = classes; c; c = c->next) {
         size_t i = 0;
         while (n[i] && towlower(n[i]) == towlower(c->name[i])) i++;
@@ -313,11 +313,12 @@ tt_class *tt_user32::find_class(const void *name, bool unicode)
 WNDPROC tt_system_class_proc(const WCHAR *name, int *wnd_extra, UINT *style, int *kind);
 tt_class *tt_user32::find_or_system_class(const void *name, bool unicode)
 {
+    class_key k(name, unicode);
     pthread_mutex_lock(&win_lock);
-    tt_class *c = find_class(name, unicode);
+    tt_class *c = find_class(k);
     pthread_mutex_unlock(&win_lock);
     if (c || (uintptr_t)name < 0x10000) return c;
-    WCHAR n[128]; class_name_from(name, unicode, n);
+    const WCHAR *n = k.name;
     int extra = 0, kind = -1; UINT style = 0;
     WNDPROC proc = tt_system_class_proc(n, &extra, &style, &kind);
     if (!proc) return NULL;
@@ -325,7 +326,7 @@ tt_class *tt_user32::find_or_system_class(const void *name, bool unicode)
     WNDCLASSEXW wc = { sizeof wc, style, proc, 0, extra, NULL, NULL, NULL, NULL, NULL, n, NULL };
     register_class(&wc, true, kind < 0, kind);   /* fails harmlessly if another thread won the race */
     pthread_mutex_lock(&win_lock);
-    c = find_class(n, true);
+    c = find_class(k);
     pthread_mutex_unlock(&win_lock);
     return c;
 }
@@ -339,21 +340,45 @@ static WNDPROC class_proc_for(const tt_class *c, bool want)
                     : pe_defproc(PE_DEFDLG_A, (WNDPROC)tt_defdlgproc_a);
     return proc_out(c->proc);
 }
+/* A class's menu name in both kinds: GetClassLongPtrA/W and GetClassInfo answer the matching one (Wine user32:class
+ * test_class_name; bug: not kept, the answer was NULL); a resource ID is the same value in both. Made from program
+ * memory before win_lock is taken: a fault under the lock would leave it locked for good. false: last error is set */
+struct menu_name { WCHAR *w = nullptr; char *a = nullptr; };
+static bool menu_name_from(const void *name, bool unicode, menu_name *out)
+{
+    if (!((ULONG_PTR)name >> 16)) { *out = { (WCHAR *)name, (char *)name }; return true; }
+    size_t n;
+    if (unicode ? !tt_safe_cwcsnlen((const WCHAR *)name, 32768, &n) : !tt_safe_cstrnlen((const char *)name, 32768, &n)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return false; }
+    if (unicode) {
+        out->w = (WCHAR *)malloc((n + 1) * sizeof(WCHAR));
+        if (out->w) { memcpy(out->w, name, n * sizeof(WCHAR)); out->w[n] = 0; out->a = tt::A8(out->w).release(); }
+    } else {
+        out->a = strdup((const char *)name);
+        if (out->a) out->w = tt::A16(out->a).release();
+    }
+    if (out->w && out->a) return true;
+    free(out->w); free(out->a); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    return false;
+}
+static void menu_name_free(const menu_name &n) { if ((ULONG_PTR)n.w >> 16) { free(n.w); free(n.a); } }
+static bool class_set_menu(tt_class *c, const void *name, bool unicode)
+{
+    menu_name n, old;
+    if (!menu_name_from(name, unicode, &n)) return false;
+    pthread_mutex_lock(&win_lock);
+    old = { c->menu_w, c->menu_a };
+    c->menu_w = n.w; c->menu_a = n.a;
+    pthread_mutex_unlock(&win_lock);
+    menu_name_free(old);
+    return true;
+}
+/* Unregistered classes, taken again by the next registration (registering and unregistering in a loop leaked them).
+ * Their structs stay classes for good: a window being destroyed or a walk without win_lock may still look at one. */
+static tt_class *class_pool;
+#define MAX_CLASS_EXTRA 0x100000   /* bytes of cbClsExtra/cbWndExtra: more is a garbage value */
 /* dual: a system class, both kinds (set before the class can be found: review 99 L5, a window made by
  * another thread in between took the class kind instead of its creating API's) */
 /* fixed: a system class's own kind (0 ANSI, 1 Unicode; -1: the procedure's) */
-/* The class keeps its menu name in both kinds, GetClassLongPtrA/W and GetClassInfo answer the matching one
- * (Wine user32:class test_class_name; bug: not kept, the answer was NULL). A replaced name is not freed: the
- * program may still hold the pointer it was given. */
-static void class_set_menu(tt_class *c, const void *name, bool unicode)
-{
-    if (!((ULONG_PTR)name >> 16)) { c->menu_w = (WCHAR *)name; c->menu_a = (char *)name; return; }
-    WCHAR *mw = unicode ? nullptr : tt::A16((const char *)name).release();
-    if (unicode) { size_t n = (std::char_traits<char16_t>::length((const char16_t *)name) + 1) * sizeof(WCHAR); mw = (WCHAR *)malloc(n); if (mw) memcpy(mw, name, n); }
-    char *ma = unicode ? tt::A8((const WCHAR *)name).release() : strdup((const char *)name);
-    if (!mw || !ma) { free(mw); free(ma); return; }
-    c->menu_w = mw; c->menu_a = ma;
-}
 ATOM tt_user32::register_class(const WNDCLASSEXW *wc, bool unicode, bool dual, int fixed)
 {
     /* a procedure handle (GetWindowLongPtr of the other kind) names the procedure and its kind, which is
@@ -362,19 +387,51 @@ ATOM tt_user32::register_class(const WNDCLASSEXW *wc, bool unicode, bool dual, i
     /* an unknown handle is refused, as SetClassLongPtr(GCLP_WNDPROC) does (review 99 N3: kept and called) */
     if (proc_is_handle((const void *)proc) && !proc_from_handle((const void *)proc, &proc, &kind)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     proc = proc_in(proc);   /* a superclass of a system class: its procedure as GetClassInfo gave it */
+    if (wc->cbClsExtra < 0 || wc->cbClsExtra > MAX_CLASS_EXTRA || wc->cbWndExtra < 0 || wc->cbWndExtra > MAX_CLASS_EXTRA) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    class_key k(wc->lpszClassName, unicode);
+    menu_name mn;
+    if (!menu_name_from(wc->lpszMenuName, unicode, &mn)) return 0;
+    uint8_t *extra = (uint8_t *)calloc(1, (size_t)wc->cbClsExtra + 8);
     pthread_mutex_lock(&win_lock);
-    if (find_class(wc->lpszClassName, unicode)) { pthread_mutex_unlock(&win_lock); tt_set_last_error(ERROR_CLASS_ALREADY_EXISTS); return 0; }
-    tt_class *c = ((tt_class*)calloc(1, sizeof *c));
-    class_name_from(wc->lpszClassName, unicode, c->name);
+    tt_class *c = nullptr;
+    DWORD err = 0;
+    if (find_class(k)) err = ERROR_CLASS_ALREADY_EXISTS;
+    else if (!extra) err = ERROR_NOT_ENOUGH_MEMORY;
+    else if ((c = class_pool)) { class_pool = c->next; memset((void *)c, 0, sizeof *c); }
+    else if (!(c = (tt_class *)calloc(1, sizeof *c))) err = ERROR_NOT_ENOUGH_MEMORY;
+    if (err) { pthread_mutex_unlock(&win_lock); menu_name_free(mn); free(extra); tt_set_last_error(err); return 0; }
+    memcpy(c->name, k.name, sizeof c->name);
     c->atom = next_atom++;
     c->proc = proc; c->style = wc->style; c->cls_extra = wc->cbClsExtra; c->wnd_extra = wc->cbWndExtra;
     c->inst = wc->hInstance; c->icon = wc->hIcon; c->cursor = wc->hCursor; c->background = wc->hbrBackground; c->icon_sm = wc->hIconSm;
-    c->unicode = fixed >= 0 ? fixed != 0 : kind; c->dual = dual;
-    c->extra = ((uint8_t*)calloc(1, c->cls_extra + 8));
-    class_set_menu(c, wc->lpszMenuName, unicode);
+    c->unicode = fixed >= 0 ? fixed != 0 : kind; c->dual = dual; c->system = dual || fixed >= 0;
+    c->extra = extra; c->menu_w = mn.w; c->menu_a = mn.a;
     c->next = classes; classes = c;
     pthread_mutex_unlock(&win_lock);
     return c->atom;
+}
+static BOOL unregister_class(const void *name, bool unicode)
+{
+    class_key k(name, unicode);
+    DWORD err = 0;
+    menu_name mn;
+    uint8_t *extra = nullptr;
+    pthread_mutex_lock(&win_lock);
+    tt_class *c = find_class(k);
+    if (!c || c->system) err = ERROR_CLASS_DOES_NOT_EXIST;
+    else for (tt_window *w = win_first; w && !err; w = w->lnext) if (w->cls == c && !w->destroyed) err = 1412 /* ERROR_CLASS_HAS_WINDOWS */;
+    if (!err) {
+        tt_class **pp = &classes;
+        while (*pp != c) pp = &(*pp)->next;
+        *pp = c->next;
+        mn = { c->menu_w, c->menu_a }; c->menu_w = nullptr; c->menu_a = nullptr;
+        extra = c->extra; c->extra = nullptr; c->cls_extra = 0;
+        c->next = class_pool; class_pool = c;
+    }
+    pthread_mutex_unlock(&win_lock);
+    menu_name_free(mn); free(extra);
+    if (err) tt_set_last_error(err);
+    return !err;
 }
 static WINAPI ATOM tt_RegisterClassExW(const WNDCLASSEXW *wc)
 {
@@ -402,8 +459,8 @@ static WINAPI ATOM tt_RegisterClassA(const WNDCLASSW *w)
     WNDCLASSEXW e = { sizeof e, lw.style, lw.lpfnWndProc, lw.cbClsExtra, lw.cbWndExtra, lw.hInstance, lw.hIcon, lw.hCursor, lw.hbrBackground, lw.lpszMenuName, lw.lpszClassName, NULL };
     return register_class(&e, false);
 }
-static WINAPI BOOL tt_UnregisterClassW(const void *n, HINSTANCE i) { (void)i; pthread_mutex_lock(&win_lock); for (tt_class **pp = &classes; *pp; pp = &(*pp)->next) if (*pp == find_class(n, true)) { *pp = (*pp)->next; break; } pthread_mutex_unlock(&win_lock); return TRUE; }
-static WINAPI BOOL tt_UnregisterClassA(const void *n, HINSTANCE i) { (void)i; pthread_mutex_lock(&win_lock); tt_class *c = find_class(n, false); for (tt_class **pp = &classes; *pp; pp = &(*pp)->next) if (*pp == c) { *pp = c->next; break; } pthread_mutex_unlock(&win_lock); return TRUE; }
+static WINAPI BOOL tt_UnregisterClassW(const void *n, HINSTANCE i) { (void)i; return unregister_class(n, true); }
+static WINAPI BOOL tt_UnregisterClassA(const void *n, HINSTANCE i) { (void)i; return unregister_class(n, false); }
 static WINAPI BOOL tt_GetClassInfoExW(HINSTANCE i, const void *n, WNDCLASSEXW *wc)
 {
     (void)i;
@@ -539,16 +596,19 @@ static ULONG_PTR set_class_long(HWND h, int idx, LONG_PTR v, int size, bool unic
         break;
     }
     case -16: c->inst = (HINSTANCE)v; break;
-    case -8: class_set_menu(c, (const void *)v, unicode); break;
+    case -8:   /* GCLP_MENUNAME: SetClassLong (4 bytes) cannot name a string on x64; an old string is freed, its pointer only says there was one */
+        if ((size_t)size < sizeof(ULONG_PTR) && (ULONG_PTR)v >> 16) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        if (!class_set_menu(c, (const void *)v, unicode)) return 0;
+        break;
     default: tt_set_last_error(1413); return 0;   /* GCL_CBWNDEXTRA etc. cannot be set */
     }
     return o;
 }
 static WINAPI ULONG_PTR tt_GetClassLongPtrW(HWND h, int idx) { return get_class_long(h, idx, sizeof(ULONG_PTR)); }
 static WINAPI ULONG_PTR tt_GetClassLongPtrA(HWND h, int idx) { return get_class_long(h, idx, sizeof(ULONG_PTR), false); }
-/* the A class functions (ansi_compat.cpp, mmio.cpp) for GCLP_WNDPROC */
-ULONG_PTR tt_class_proc_get(HWND h, int size, bool unicode) { return get_class_long(h, -24, size, unicode); }
-ULONG_PTR tt_class_proc_set(HWND h, LONG_PTR v, int size, bool unicode) { return set_class_long(h, -24, v, size, unicode); }
+static WINAPI DWORD tt_GetClassLongA(HWND h, int idx) { return (DWORD)get_class_long(h, idx, 4, false); }
+static WINAPI ULONG_PTR tt_SetClassLongPtrA(HWND h, int idx, LONG_PTR v) { return set_class_long(h, idx, v, sizeof(ULONG_PTR), false); }
+static WINAPI DWORD tt_SetClassLongA(HWND h, int idx, LONG v) { return (DWORD)set_class_long(h, idx, v, 4, false); }
 static WINAPI ULONG_PTR tt_SetClassLongPtrW(HWND h, int idx, LONG_PTR v) { return set_class_long(h, idx, v, sizeof(ULONG_PTR)); }
 static WINAPI DWORD tt_GetClassLongW(HWND h, int idx) { return (DWORD)get_class_long(h, idx, 4); }
 static WINAPI DWORD tt_SetClassLongW(HWND h, int idx, LONG v) { return (DWORD)set_class_long(h, idx, v, 4); }
@@ -818,4 +878,4 @@ void tt_user32::send_size_move(tt_window *w)
 TT_EXPORTS("user32", user32, TT_X(RegisterClassExW), TT_X(RegisterClassExA), TT_X(RegisterClassW), TT_X(RegisterClassA), TT_X(UnregisterClassW),
     TT_X(UnregisterClassA), TT_X(GetClassInfoExW), TT_X(GetClassInfoW), TT_X(GetClassInfoExA), TT_X(GetClassNameW), TT_X(GetClassNameA),
     TT_X(GetClassLongPtrW), TT_X(SetClassLongPtrW), TT_X(GetClassLongW), TT_X(SetClassLongW), TT_X(GetClassWord), TT_X(SetClassWord),
-    TT_X(GetClassLongPtrA), TT_X(GetClassInfoA))
+    TT_X(GetClassLongPtrA), TT_X(GetClassLongA), TT_X(SetClassLongPtrA), TT_X(SetClassLongA), TT_X(GetClassInfoA))

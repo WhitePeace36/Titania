@@ -182,11 +182,32 @@ static DWORD window_exstyle(DWORD style, DWORD ex)
     return ex;
 }
 /* unicode: the strings' kind; kind: the window's kind for the system controls (the creating API's) */
+/* the menu lpszMenuName of the class names, from the window's module */
+static HMENU load_class_menu(tt_class *c, HINSTANCE inst)
+{
+    const WCHAR *name = c->menu_w;
+    if (!name) return NULL;
+    std::u16string copy;   /* SetClassLongPtr may replace the class's string */
+    if ((ULONG_PTR)name >> 16) {
+        pthread_mutex_lock(&win_lock);
+        name = c->menu_w;
+        if ((ULONG_PTR)name >> 16) { copy = (const char16_t *)name; name = (const WCHAR *)copy.c_str(); }
+        pthread_mutex_unlock(&win_lock);
+    }
+    return tt_menu_load(inst, name);
+}
 static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWORD style, int x, int y, int cx, int cy,
                           HWND parent, HMENU menu, HINSTANCE inst, void *param, bool unicode, bool kind)
 {
     tt_thread *me = tt_ensure_thread();
     if (queue_of(me) == &dead_queue) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    const int x0 = x, y0 = y, cx0 = cx, cy0 = cy;   /* with CW_USEDEFAULT */
+    const DWORD style0 = style;
+    if (ex & 0x40 /* WS_EX_MDICHILD */) {   /* a child; a framed one unless the client has MDIS_ALLCHILDSTYLES */
+        tt_window *client = tt_window_get(parent);
+        style = (style & ~WS_POPUP) | WS_CHILD | 0x04000000 /* WS_CLIPSIBLINGS */;
+        if (!client || !(client->style & 1)) style |= WS_CAPTION | WS_THICKFRAME | 0x000B0000 /* WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX */;
+    }
     tt_class *cls = find_or_system_class(cls_name, unicode);
     if (!cls) {
         /* system classes used by games/launchers for hidden helper windows */
@@ -194,7 +215,8 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
                                   : pe_defproc(PE_DEFWND_A, tt_DefWindowProcA);
         WNDCLASSEXW wc = { sizeof wc, 0, defproc, 0, 0, NULL, NULL, NULL, NULL, NULL, cls_name, NULL };
         if (!register_class(&wc, unicode)) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return NULL; }
-        cls = find_class(cls_name, unicode);
+        cls = find_or_system_class(cls_name, unicode);
+        if (!cls) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return NULL; }   /* unregistered meanwhile */
     }
     if ((style & (WS_CHILD | WS_POPUP)) == WS_CHILD && !parent) { tt_set_last_error(1406 /* ERROR_TLW_WITH_WSCHILD */); return NULL; }
     /* a child of no window (a stale handle) fails as on Windows; another process's window is a parent too */
@@ -205,6 +227,12 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     if (cls->dual && is_builtin_proc((const void *)cls->proc, tt_defdlgproc_w))
         win_proc = kind ? pe_defproc(PE_DEFDLG_W, (WNDPROC)tt_defdlgproc_w)
                         : pe_defproc(PE_DEFDLG_A, (WNDPROC)tt_defdlgproc_a);
+    uint8_t *extra = (uint8_t *)calloc(1, (size_t)cls->wnd_extra + 8);
+    if (!extra) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    /* a window that is no child gets its class's menu when it names none (Wine user32:menu; bug: a menu named in
+     * WNDCLASS never appeared) */
+    HMENU class_menu = !menu && !tt_is_child_style(style) ? load_class_menu(cls, inst) : NULL;
+    if (class_menu) menu = class_menu;
     pthread_mutex_lock(&win_lock);
     int idx = -1;
     HWND hwnd = tt_xwin_alloc((uint32_t)me->tid, &idx);   /* unique in the session */
@@ -221,7 +249,11 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         for (int i = 1; i < MAX_WINDOWS; i++) if (!windows[i] && i != DESKTOP_INDEX) { idx = i; break; }
         if (idx >= 0) hwnd = HWND_FROM_INDEX(idx);
     }
-    if (idx < 0) { pthread_mutex_unlock(&win_lock); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (idx < 0) {
+        pthread_mutex_unlock(&win_lock);
+        free(extra); tt_menu_window_destroyed(hwnd, class_menu);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
+    }
     tt_window *w = ((tt_window*)calloc(1, sizeof *w));
     w->hwnd = hwnd;
     w->cls = cls; w->proc = win_proc; w->style = window_style(style); w->exstyle = window_exstyle(style, ex); w->thread = me; w->inst = inst; w->menu = menu;
@@ -229,7 +261,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     /* the procedure's kind: the class's (RegisterClassA/W), as on Windows (bug: the creating API's); the
      * system controls are both and take the creating API's, as their A and W procedures do on Windows */
     w->unicode = w->proc_unicode = cls->dual ? kind : cls->unicode; w->enabled = !(w->style & WS_DISABLED);
-    w->extra = ((uint8_t*)calloc(1, cls->wnd_extra + 8));
+    w->extra = extra;
     if (parent == HWND_MESSAGE) { parent = NULL; w->message_only = true; }
     /* A child has a parent; anything else, WS_CHILD | WS_POPUP included, is a top-level window owned by the
      * given window's top-level window, as Windows makes it (review F5: WS_CHILD | WS_POPUP was a child of it) */
@@ -264,12 +296,17 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     w->in_create = true;
     { extern void tt_scroll_created(HWND, DWORD); tt_scroll_created(w->hwnd, style); }   /* scrollbar.cpp */
     CREATESTRUCTW cs = { param, inst, menu, parent, cy, cx, y, x, (LONG)style, title, cls_name, ex };
+    /* an MDI child's lpCreateParams is a structure with what the program passed, not its parameter itself (Wine
+     * user32:win test_mdi dereferences it) */
+    struct { const void *cls, *title; HANDLE owner; int x, y, cx, cy; DWORD style; LPARAM param; } mdi = { cls_name, title, inst, x0, y0, cx0, cy0, style0, (LPARAM)param };   /* MDICREATESTRUCT */
+    if (ex & 0x40 /* WS_EX_MDICHILD */) cs.lpCreateParams = &mdi;
     {   /* WH_CBT HCBT_CREATEWND: nonzero cancels the creation */
         struct { CREATESTRUCTW *lpcs; HWND insert_after; } cbt = { &cs, NULL };
         if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_CREATEWND_, (WPARAM)w->hwnd, (LPARAM)&cbt, unicode)) {
             TT_TRACE("CreateWindow cancelled by a CBT hook\n");
             w->destroyed = true;
             { extern void tt_scroll_forget(HWND); tt_scroll_forget(w->hwnd); }   /* tt_scroll_created ran above */
+            tt_menu_window_destroyed(w->hwnd, class_menu);
             pthread_mutex_lock(&win_lock); windows[idx] = NULL; win_unlink(w); pthread_mutex_unlock(&win_lock);
             tt_xwin_free(w->hwnd);
             return NULL;
@@ -601,6 +638,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     w->needs_paint = false;
     pthread_mutex_unlock(&upd_lock);
     { tt_scroll_forget(h); }   /* a later window with this handle starts without scroll state */
+    tt_menu_window_destroyed(h, tt_is_child(w) ? NULL : w->menu);   /* a window takes its menu with it */
     tt_shell_window_destroyed(h);   /* shell_ext: property store, animations, appbar, theme/notify state */
     props_free(w);              /* the system removes properties left after WM_NCDESTROY */
     if (w->wrgn) {
@@ -985,9 +1023,8 @@ static WINAPI DWORD tt_GetWindowThreadProcessId(HWND h, DWORD *pid)
     return (DWORD)w->thread->tid;
 }
 
-static bool title_match(tt_window *w, const void *cls, const void *title, bool unicode)
+static bool title_match(tt_window *w, const void *title, bool unicode)
 {
-    if (cls && find_class(cls, unicode) != w->cls) return false;
     if (title) {
         WCHAR *t = unicode ? (WCHAR *)title : tt_acp2w(((const char*)title), -1);
         bool eq = w->title && !wcscmp_ci(w->title, t);
@@ -1007,7 +1044,9 @@ static HWND find_window_ex(HWND parent, HWND after, const void *cls, const void 
     bool top = !parent || parent == tt_GetDesktopWindow() || parent == HWND_MESSAGE;
     if (!top && !tt_window_get(parent) && !tt_xwin_owner(parent, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
     std::vector<HWND> list;
+    class_key k(cls, unicode);
     pthread_mutex_lock(&win_lock);
+    tt_class *want = cls ? find_class(k) : nullptr;
     if (parent == HWND_MESSAGE) sorted_children(NULL, list, true);
     else if (top || tt_window_get(parent)) sorted_children(top ? NULL : parent, list);
     pthread_mutex_unlock(&win_lock);
@@ -1015,7 +1054,7 @@ static HWND find_window_ex(HWND parent, HWND after, const void *cls, const void 
     for (HWND h : list) {
         if (!started) { started = h == after; continue; }
         tt_window *w = tt_window_get(h);
-        if (w && title_match(w, cls, title, unicode)) return h;
+        if (w && (!cls || w->cls == want) && title_match(w, title, unicode)) return h;
     }
     std::vector<xm_win> others;
     if (top) foreign_toplevels_ex(others, parent == HWND_MESSAGE);

@@ -308,7 +308,13 @@ BOOL destroy_window(tt_window *w, destroy_how how);
 bool drag_by_setwindowpos(tt_window *w);
 HWND embed_root(tt_window *w);
 void embed_sync(tt_window *w);
-tt_class *find_class(const void *name, bool unicode);
+/* a class name or atom as the class list is searched by: made before win_lock is taken (it reads program memory) */
+struct class_key {
+    ATOM atom = 0;
+    WCHAR name[128];
+    class_key(const void *n, bool unicode) { if ((uintptr_t)n < 0x10000) atom = (ATOM)(uintptr_t)n; class_name_from(n, unicode, name); }
+};
+tt_class *find_class(const class_key &k);   /* win_lock held */
 tt_class *find_or_system_class(const void *name, bool unicode);
 DWORD fix_exstyle(DWORD style, DWORD ex);
 bool foreign(HWND h, tt_xwin_info *i);
@@ -416,6 +422,10 @@ HWND set_capture(HWND h);
 void set_key_state(uint8_t vk, bool down);
 void set_title(tt_window *w, const WCHAR *t);
 LONG_PTR set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, unsigned size = sizeof(LONG_PTR));   /* size: 4 for SetWindowLong */
+#ifndef ERROR_INVALID_INDEX
+#define ERROR_INVALID_INDEX 1413u
+#endif
+bool extra_ok(const tt_window *w, int idx, size_t size);   /* a program may touch these window extra bytes */
 void set_zorder(tt_window *w, HWND after);
 extern int show_cursor_count;
 bool shown_on_screen(const tt_window *w);

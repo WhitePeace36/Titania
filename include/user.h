@@ -24,6 +24,7 @@ typedef struct tt_class {
     HCURSOR cursor;
     HBRUSH background;
     bool unicode;
+    bool system;               /* registered by Titania: a program cannot unregister it */
     bool dual;                 /* a system control class: both kinds, a window takes its creating API's (user32.cpp) */
     uint8_t *extra;
     WCHAR *menu_w; char *menu_a;   /* lpszMenuName in both kinds (the same value for a resource ID); lives as long as the class */
@@ -91,7 +92,6 @@ typedef struct tt_window {
     bool cfg_maximized;                  /* last maximized state confirmed by a compositor configure */
     bool tiled;                          /* compositor tiled/snapped state (IsWindowArranged) */
     bool has_normal_rect;                /* normal_rect holds the saved floating rect */
-    bool extra_private;                  /* extra's first pointer is the control's own: Get/SetWindowLong refuse it (STATIC) */
     bool ctl_attached;                   /* a builtin control's state pointer is in extra (controls_ref.h); before that the bytes are the program's */
     RECT normal_rect;
     uint32_t lw_key, ulw_key;
@@ -386,4 +386,6 @@ void tt_window_surface_rect(tt_window *top, RECT *r);           /* the surface's
 void tt_window_client_origin(tt_window *w, LONG *x, LONG *y);   /* the client area's origin, screen coordinates */
 void tt_window_frame_changed(HWND h);                           /* recompute the non-client area (SWP_FRAMECHANGED) */
 void tt_window_redraw_frame(HWND h);                            /* repaint the non-client area */
+HMENU tt_menu_load(HINSTANCE inst, const WCHAR *name);               /* menu.cpp: LoadMenuW */
+void tt_menu_window_destroyed(HWND h, HMENU menu);                   /* menu.cpp: frees h's window menu and its menu bar (or NULL) */
 int  tt_menu_bar_height(HWND h, int width);                     /* menu.cpp: height of h's menu bar laid out for width */

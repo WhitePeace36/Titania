@@ -21,9 +21,6 @@ typedef HANDLE HFONT;
 #ifndef WS_CLIPSIBLINGS
 #define WS_CLIPSIBLINGS 0x04000000u
 #endif
-#ifndef ERROR_INVALID_INDEX
-#define ERROR_INVALID_INDEX 1413u
-#endif
 
 namespace {
 
@@ -370,8 +367,7 @@ static WINAPI HWND tt_CreateMDIWindowW(LPCWSTR lpClassName, LPCWSTR lpWindowName
     static void *slot_;
     auto pCw = u_fn<cw_t>(&slot_, "user32", "CreateWindowExW");
     if (!pCw) return nullptr;
-    DWORD st = dwStyle | WS_CHILD | WS_CLIPSIBLINGS | WS_CAPTION | WS_THICKFRAME | 0x00080000u /* WS_SYSMENU */ | 0x00020000u /* WS_MINIMIZEBOX */ | 0x00010000u /* WS_MAXIMIZEBOX */;
-    return pCw(0x00000040u /* WS_EX_MDICHILD */, lpClassName, lpWindowName, st, X, Y, nWidth, nHeight, hWndParent, nullptr, hInstance, (void *)lParam);
+    return pCw(0x00000040u /* WS_EX_MDICHILD */, lpClassName, lpWindowName, dwStyle, X, Y, nWidth, nHeight, hWndParent, nullptr, hInstance, (void *)lParam);
 }
 
 static WINAPI HWND tt_CreateMDIWindowA(LPCSTR lpClassName, LPCSTR lpWindowName, DWORD dwStyle,
@@ -381,8 +377,7 @@ static WINAPI HWND tt_CreateMDIWindowA(LPCSTR lpClassName, LPCSTR lpWindowName, 
     static void *slot_;
     auto pCw = u_fn<cw_t>(&slot_, "user32", "CreateWindowExA");
     if (!pCw) return nullptr;
-    DWORD st = dwStyle | WS_CHILD | WS_CLIPSIBLINGS | WS_CAPTION | WS_THICKFRAME | 0x00080000u | 0x00020000u | 0x00010000u;
-    return pCw(0x00000040u /* WS_EX_MDICHILD */, lpClassName, lpWindowName, st, X, Y, nWidth, nHeight, hWndParent, nullptr, hInstance, (void *)lParam);
+    return pCw(0x00000040u /* WS_EX_MDICHILD */, lpClassName, lpWindowName, dwStyle, X, Y, nWidth, nHeight, hWndParent, nullptr, hInstance, (void *)lParam);
 }
 
 /* ---- Shell hook registration ---- */
@@ -913,7 +908,7 @@ static WINAPI WORD tt_GetWindowWord(HWND hWnd, int nIndex)
     tt_window *w = tt_window_get(hWnd);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     if (nIndex >= 0) {
-        if (!w->extra || !w->cls || w->cls->wnd_extra < 2 || nIndex > w->cls->wnd_extra - 2) {
+        if (!extra_ok(w, nIndex, sizeof(WORD))) {
             tt_set_last_error(ERROR_INVALID_INDEX);
             return 0;
         }
@@ -934,7 +929,7 @@ static WINAPI WORD tt_SetWindowWord(HWND hWnd, int nIndex, WORD wNewWord)
     tt_window *w = tt_window_get(hWnd);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     if (nIndex >= 0) {
-        if (!w->extra || !w->cls || w->cls->wnd_extra < 2 || nIndex > w->cls->wnd_extra - 2) {
+        if (!extra_ok(w, nIndex, sizeof(WORD))) {
             tt_set_last_error(ERROR_INVALID_INDEX);
             return 0;
         }

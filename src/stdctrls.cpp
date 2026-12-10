@@ -422,11 +422,6 @@ void static_paint(HWND h, stat_ *s)
 }
 LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    if (m == WM_NCCREATE_) {
-        /* from here on the program can no longer reach the control's slot (Windows: ERROR_INVALID_INDEX) */
-        tt_window *w0 = tt_window_get(h);
-        if (w0 && w0->extra) w0->extra_private = true;
-    }
     ctl_ref<stat_> sr(state<stat_>(h));
     stat_ *s = sr.get();
     if (!s && m != WM_NCCREATE_) return def(h, m, wp, lp);

@@ -509,15 +509,15 @@ static WINAPI BOOL tt_SetWindowPlacement(HWND h, const WINDOWPLACEMENT_ *p)
     return TRUE;
 }
 
-/* idx names size bytes of the window's extra memory that the program may touch. A STATIC keeps its own pointer
- * in front once its procedure has seen the window: index 0 is ERROR_INVALID_INDEX there (Wine user32:static
- * test_window_extra_data) */
-static bool extra_ok(const tt_window *w, int idx, size_t size)
+/* idx names size bytes of the window's extra memory that the program may touch. A builtin control keeps its state
+ * pointer in front once it has seen the window: ERROR_INVALID_INDEX there, as on Windows (Wine user32:static
+ * test_window_extra_data); a program that wrote it made the control's next message crash */
+bool tt_user32::extra_ok(const tt_window *w, int idx, size_t size)
 {
-    if (idx < 0 || (int64_t)idx + (int64_t)size > (int64_t)w->cls->wnd_extra) return false;
-    return !(w->extra_private && (size_t)idx < sizeof(void *));
+    if (!w->extra || idx < 0 || (int64_t)idx + (int64_t)size > (int64_t)w->cls->wnd_extra) return false;
+    return !(w->ctl_attached && (size_t)idx < sizeof(void *));
 }
-static WINAPI LONG_PTR tt_GetWindowLongPtrW(HWND h, int idx)
+static LONG_PTR get_window_long(HWND h, int idx, size_t size)
 {
     tt_window *w = tt_window_get(h);
     if (!w) {   /* another process's window: what can be told without its memory */
@@ -542,11 +542,13 @@ static WINAPI LONG_PTR tt_GetWindowLongPtrW(HWND h, int idx)
     case GWL_EXSTYLE: return (LONG)w->exstyle;
     case GWLP_USERDATA: return w->userdata;
     default:
-        if (extra_ok(w, idx, sizeof(LONG_PTR))) { LONG_PTR v = 0; memcpy(&v, w->extra + idx, sizeof(LONG_PTR)); return v; }
-        if (extra_ok(w, idx, 4)) { LONG v = 0; memcpy(&v, w->extra + idx, sizeof(LONG)); return v; }
-        tt_set_last_error(1413); return 0;
+        if (!extra_ok(w, idx, size)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
+        if (size == sizeof(LONG)) { LONG v; memcpy(&v, w->extra + idx, sizeof v); return v; }
+        LONG_PTR v; memcpy(&v, w->extra + idx, sizeof v);
+        return v;
     }
 }
+static WINAPI LONG_PTR tt_GetWindowLongPtrW(HWND h, int idx) { return get_window_long(h, idx, sizeof(LONG_PTR)); }
 /* unicode: the W function. A new window procedure makes the window Unicode or ANSI by the API that
  * installed it, as on Windows: typed characters reach it as UTF-16 or in the ANSI code page (bug: the
  * window kept its creating API's kind, an SetWindowLongPtrW subclass of an ANSI-made EDIT got ANSI
@@ -560,11 +562,11 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, u
         if (idx == GWL_WNDPROC || idx == GWLP_HINSTANCE) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
         LRESULT r = 0;
         tt_set_last_error(0);
-        xcall(h, XC_SETLONG, (uint64_t)(int64_t)idx, (uint64_t)(int64_t)v, 0, 0, &r, false);
+        xcall(h, XC_SETLONG, (uint64_t)(int64_t)idx, (uint64_t)(int64_t)v, size, 0, &r, false);
         return (LONG_PTR)r;
     }
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    LONG_PTR old = tt_GetWindowLongPtrW(h, idx);
+    LONG_PTR old = get_window_long(h, idx, size);
     switch (idx) {
     case GWL_WNDPROC: {   /* the old procedure as the caller's kind sees it; a procedure handle names its own kind */
         old = (LONG_PTR)proc_for(w->proc, w->proc_unicode, unicode);
@@ -632,10 +634,11 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, u
     }
     case GWLP_USERDATA: w->userdata = v; break;
     default:
-        /* SetWindowLong stores 4 bytes (bug: 8 on x64, the neighbouring LONG was zeroed); a bad index is an error */
-        if (size == sizeof(LONG_PTR) && extra_ok(w, idx, sizeof(LONG_PTR))) memcpy(w->extra + idx, &v, sizeof(LONG_PTR));
-        else if (extra_ok(w, idx, 4)) { LONG lv = (LONG)v; memcpy(w->extra + idx, &lv, sizeof(LONG)); }
-        else { tt_set_last_error(1413 /* ERROR_INVALID_INDEX */); return 0; }
+        /* SetWindowLong stores 4 bytes (bug: 8 on x64, the neighbouring LONG was zeroed), SetWindowLongPtr all of
+         * a pointer or nothing; a bad index is an error */
+        if (!extra_ok(w, idx, size)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
+        if (size == sizeof(LONG)) { LONG lv = (LONG)v; memcpy(w->extra + idx, &lv, sizeof lv); }
+        else memcpy(w->extra + idx, &v, sizeof v);
         break;
     }
     return old;
@@ -644,15 +647,16 @@ static WINAPI LONG_PTR tt_SetWindowLongPtrW(HWND h, int idx, LONG_PTR v) { retur
 /* GetWindowLongPtrA/W(GWLP_WNDPROC): a procedure of the other kind comes as a procedure handle that
  * CallWindowProc translates through (bug: the procedure itself, which CallWindowProcA then called with
  * ANSI parameters although it takes UTF-16, and the other way round) */
-static WINAPI LONG_PTR tt_GetWindowLongPtrA(HWND h, int idx)
+static LONG_PTR get_window_long_a(HWND h, int idx, size_t size)
 {
     tt_window *w = idx == GWL_WNDPROC ? tt_window_get(h) : nullptr;
     if (w) return (LONG_PTR)proc_for(w->proc, w->proc_unicode, false);
-    return tt_GetWindowLongPtrW(h, idx);
+    return get_window_long(h, idx, size);
 }
-static WINAPI LONG tt_GetWindowLongA(HWND h, int idx) { return (LONG)tt_GetWindowLongPtrA(h, idx); }
+static WINAPI LONG_PTR tt_GetWindowLongPtrA(HWND h, int idx) { return get_window_long_a(h, idx, sizeof(LONG_PTR)); }
+static WINAPI LONG tt_GetWindowLongA(HWND h, int idx) { return (LONG)get_window_long_a(h, idx, sizeof(LONG)); }
 static WINAPI LONG_PTR tt_SetWindowLongPtrA(HWND h, int idx, LONG_PTR v) { return set_window_long(h, idx, v, false); }
-static WINAPI LONG tt_GetWindowLongW(HWND h, int i) { return (LONG)tt_GetWindowLongPtrW(h, i); }
+static WINAPI LONG tt_GetWindowLongW(HWND h, int i) { return (LONG)get_window_long(h, i, sizeof(LONG)); }
 static WINAPI LONG tt_SetWindowLongW(HWND h, int i, LONG v) { return (LONG)set_window_long(h, i, v, true, 4); }
 static WINAPI LONG tt_SetWindowLongA(HWND h, int i, LONG v) { return (LONG)set_window_long(h, i, v, false, 4); }
 

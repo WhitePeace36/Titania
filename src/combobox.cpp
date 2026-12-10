@@ -23,6 +23,7 @@
  */
 #include "titania.h"
 #include "user.h"
+#include "controls_ref.h"
 #include <wctype.h>
 
 #define LOWORD_(l) ((WORD)((ULONG_PTR)(l) & 0xFFFF))
@@ -62,7 +63,8 @@ enum : UINT { LB_ADDSTRING = 0x180, LB_INSERTSTRING = 0x181, LB_DELETESTRING = 0
 constexpr LRESULT CB_ERR = -1;
 constexpr int BORDER = 2, ID_LIST = 1000, ID_EDIT = 1001;
 
-struct Combo {
+struct Combo : tt::ctl_base {
+    Combo *next;        /* the list of live ones, under combos_lock */
     HWND hwnd, parent, edit, list;
     UINT style;
     bool unicode, dropped, extended_ui, focused, pressed, resizing;
@@ -84,7 +86,19 @@ bool drops(const Combo *c) { return type_of(c) != CBS_SIMPLE; }
 bool owner_draw(const Combo *c) { return c->style & (CBS_OWNERDRAWFIXED | CBS_OWNERDRAWVARIABLE); }
 
 LRESULT send(HWND h, UINT m, WPARAM w, LPARAM l) { return tt_send_raw(h, m, w, l); }   /* untranslated: the strings are in the windows' own kind (c->unicode / w->unicode) */
-Combo *get(HWND h) { FN("user32", GetWindowLongPtrW, LONG_PTR (WINAPI *)(HWND, int)); return (Combo *)GetWindowLongPtrW_(h, 0); }
+Combo *get(HWND h) { return tt::ctl_state<Combo>(h); }
+/* The live combo boxes: GetComboBoxInfo answers from any thread without a message (Wine user32:combo
+ * test_combo_info: a thread that does not handle messages hung the caller), so it must find the state of a combo box,
+ * not of another control, and keep it while the window goes */
+pthread_mutex_t combos_lock = PTHREAD_MUTEX_INITIALIZER;
+Combo *combos;
+tt::CtlRef<Combo> find_combo(HWND h)
+{
+    tt::ScopedLock l(combos_lock);
+    Combo *c = combos;
+    while (c && c->hwnd != h) c = c->next;
+    return tt::CtlRef<Combo>(c);
+}
 void invalidate(HWND h) { FN("user32", InvalidateRect, BOOL (WINAPI *)(HWND, const RECT *, BOOL)); InvalidateRect_(h, nullptr, TRUE); }
 void client(HWND h, RECT *r) { FN("user32", GetClientRect, BOOL (WINAPI *)(HWND, RECT *)); *r = {}; GetClientRect_(h, r); }
 void set_pos(HWND h, HWND after, int x, int y, int w, int hh, UINT f) { FN("user32", SetWindowPos, BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT)); SetWindowPos_(h, after, x, y, w, hh, f); }
@@ -427,10 +441,12 @@ LRESULT create(HWND h, CREATESTRUCT_ *cs)
     FN("user32", SetWindowLongPtrW, LONG_PTR (WINAPI *)(HWND, int, LONG_PTR));
     FN("user32", SetWindowLongPtrA, LONG_PTR (WINAPI *)(HWND, int, LONG_PTR));
     tt_window *tw = tt_window_get(h);
-    Combo *c = tt::zalloc<Combo>();
+    if (tt::ctl_state<Combo>(h)) return 0;   /* WM_CREATE sent once more by a program */
+    Combo *c = tt::ctl_attach<Combo>(h);
+    if (!c) return -1;
     c->hwnd = h; c->parent = cs->parent; c->style = (UINT)cs->style; c->unicode = !tw || tw->unicode;
     c->min_visible = 30; c->sel_at_drop = -1;
-    SetWindowLongPtrW_(h, 0, (LONG_PTR)c);
+    pthread_mutex_lock(&combos_lock); c->next = combos; combos = c; pthread_mutex_unlock(&combos_lock);
     /* as on Windows the combo has no frame or scroll bars of its own: those belong to its list */
     if (tw && ((tw->style & 0x00B00000 /* WS_BORDER | WS_HSCROLL | WS_VSCROLL */) || (tw->exstyle & 0x200 /* WS_EX_CLIENTEDGE */))) {
         tw->exstyle &= ~0x200u;
@@ -469,6 +485,15 @@ LRESULT create(HWND h, CREATESTRUCT_ *cs)
     return 0;
 }
 
+BOOL get_info(Combo *c, COMBOBOXINFO_ *ci)
+{
+    if (!ci || ci->cbSize != sizeof *ci) return FALSE;
+    ci->rcItem = field_rect(c);
+    ci->rcButton = button_rect(c);
+    ci->stateButton = !drops(c) ? 0x8000 /* STATE_SYSTEM_INVISIBLE */ : c->pressed ? 0x8 /* STATE_SYSTEM_PRESSED */ : 0;
+    ci->hwndCombo = c->hwnd; ci->hwndItem = c->edit ? c->edit : c->hwnd; ci->hwndList = c->list;
+    return TRUE;
+}
 LRESULT combo_msg(Combo *c, UINT m, WPARAM wp, LPARAM lp, bool *handled)
 {
     *handled = true;
@@ -551,12 +576,7 @@ LRESULT combo_msg(Combo *c, UINT m, WPARAM wp, LPARAM lp, bool *handled)
     case 0x0161: return send(c->list, LB_INITSTORAGE, wp, lp);                                         /* CB_INITSTORAGE */
     case 0x0164: {                                                                                      /* CB_GETCOMBOBOXINFO */
         COMBOBOXINFO_ *ci = (COMBOBOXINFO_ *)lp;
-        if (!ci || ci->cbSize != sizeof *ci) return FALSE;
-        ci->rcItem = field_rect(c);
-        ci->rcButton = button_rect(c);
-        ci->stateButton = !drops(c) ? 0x8000 /* STATE_SYSTEM_INVISIBLE */ : c->pressed ? 0x8 /* STATE_SYSTEM_PRESSED */ : 0;
-        ci->hwndCombo = c->hwnd; ci->hwndItem = c->edit ? c->edit : c->hwnd; ci->hwndList = c->list;
-        return TRUE;
+        return get_info(c, ci);
     }
     case 0x1701: if ((int)wp < 1) return FALSE; c->min_visible = (int)wp; return TRUE;               /* CB_SETMINVISIBLE */
     case 0x1702: return c->min_visible;                                                                 /* CB_GETMINVISIBLE */
@@ -568,7 +588,8 @@ LRESULT combo_msg(Combo *c, UINT m, WPARAM wp, LPARAM lp, bool *handled)
 LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     FN("user32", DefWindowProcW, wndproc_t);
-    Combo *c = get(h);
+    tt::CtlRef<Combo> pin = tt::ctl_pin<Combo>(h);   /* the window may go during a notification */
+    Combo *c = pin.get();
     if (m == 0x0001 /* WM_CREATE */) return create(h, (CREATESTRUCT_ *)lp);
     if (!c) return DefWindowProcW_(h, m, wp, lp);
     bool handled;
@@ -692,9 +713,10 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (c->parent) return send(c->parent, m, wp, lp);
         break;
     case 0x0082: {                                                      /* WM_NCDESTROY */
-        FN("user32", SetWindowLongPtrW, LONG_PTR (WINAPI *)(HWND, int, LONG_PTR));
-        SetWindowLongPtrW_(h, 0, 0);
-        free(c);
+        pthread_mutex_lock(&combos_lock);
+        for (Combo **pp = &combos; *pp; pp = &(*pp)->next) if (*pp == c) { *pp = c->next; break; }
+        pthread_mutex_unlock(&combos_lock);
+        tt::ctl_detach<Combo>(h);
         break;
     }
     }
@@ -722,7 +744,8 @@ static WINAPI BOOL tt_GetComboBoxInfo(HWND h, void *info)
     FN("user32", SendMessageW, wndproc_t);
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (!SendMessageW_(h, 0x0164 /* CB_GETCOMBOBOXINFO */, 0, (LPARAM)info)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::CtlRef<Combo> c = find_combo(h);
+    if (c ? !get_info(c.get(), (COMBOBOXINFO_ *)info) : !SendMessageW_(h, 0x0164 /* CB_GETCOMBOBOXINFO */, 0, (LPARAM)info)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 

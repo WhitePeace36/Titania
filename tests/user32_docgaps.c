@@ -215,6 +215,9 @@ static void end_child(const char *self, const char *mode, DWORD want_code)
     sscanf(line, "%x", &v);
     HWND h = (HWND)(ULONG_PTR)v;
     CHECK(IsWindow(h));
+    /* SetWindowLong on another process's window stores 4 bytes too (the class has 16 extra bytes) */
+    SetWindowLongW(h, 4, 0x11); SetWindowLongW(h, 0, 0x22);
+    CHECK(SetWindowLongW(h, 4, 0) == 0x11);
     CHECK(!MonitorFromWindow(h, MONITOR_DEFAULTTONULL) == (want_code == 7));
     CHECK(MonitorFromWindow(h, MONITOR_DEFAULTTOPRIMARY) != NULL && MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != NULL);
     if (want_code == 1) {
@@ -334,10 +337,186 @@ static void test_585(void)
     ReleaseDC(NULL, dc);
 }
 
+/* 585 review: classes and window extra bytes */
+static DWORD WINAPI reg_thread(void *p) { return RegisterClassA((const WNDCLASSA *)p); }
+static WNDPROC super_old;
+static LRESULT CALLBACK super_any(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_NCCREATE) SetWindowLongW(h, 0, 1);
+    return CallWindowProcW(super_old, h, m, wp, lp);
+}
+static void test_585_classes(void)
+{
+    HINSTANCE inst = GetModuleHandleW(NULL);
+    WNDCLASSA c = { 0 };
+    c.lpfnWndProc = DefWindowProcA; c.hInstance = inst; c.lpszClassName = "wild585";
+    c.lpszMenuName = (const char *)(ULONG_PTR)0x10010;
+    FAILS_WITH(RegisterClassA(&c), ERROR_NOACCESS);
+    FAILS_WITH(RegisterClassW((WNDCLASSW *)&c), ERROR_NOACCESS);
+    c.lpszMenuName = "good";
+    c.cbWndExtra = -1; FAILS_WITH(RegisterClassA(&c), ERROR_INVALID_PARAMETER);
+    c.cbWndExtra = 0x7FFFFFF8; FAILS_WITH(RegisterClassA(&c), ERROR_INVALID_PARAMETER);
+    c.cbWndExtra = 0; c.cbClsExtra = -8; FAILS_WITH(RegisterClassA(&c), ERROR_INVALID_PARAMETER);
+    c.cbClsExtra = 0; c.cbWndExtra = sizeof(LONG_PTR) + 4;
+    HANDLE t = CreateThread(NULL, 0, reg_thread, &c, 0, NULL);   /* user32's lock is free */
+    DWORD code = 0;
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code); CloseHandle(t);
+    FAILS_WITH(RegisterClassA(&c), ERROR_CLASS_ALREADY_EXISTS);
+    HWND h = CreateWindowA("wild585", "", WS_POPUP, 0, 0, 10, 10, NULL, NULL, inst, NULL);
+    CHECK(h != NULL);
+    char *na = (char *)(ULONG_PTR)GetClassLongPtrA(h, GCLP_MENUNAME);
+    CHECK(na && !strcmp(na, "good"));
+#ifdef _WIN64
+    FAILS_WITH(SetClassLongA(h, GCLP_MENUNAME, 0x12345678), ERROR_INVALID_PARAMETER);
+    FAILS_WITH(GetWindowLongPtrA(h, sizeof(LONG_PTR)), ERROR_INVALID_INDEX);          /* only a LONG is left there */
+    FAILS_WITH(SetWindowLongPtrW(h, sizeof(LONG_PTR), -1), ERROR_INVALID_INDEX);
+#endif
+    SetLastError(0);
+    CHECK(SetWindowLongW(h, sizeof(LONG_PTR), 5) == 0 && GetLastError() == 0 && GetWindowLongA(h, sizeof(LONG_PTR)) == 5);
+    CHECK(SetClassLongA(h, GCLP_MENUNAME, 12) && GetClassLongA(h, GCLP_MENUNAME) == 12 && GetClassLongW(h, GCLP_MENUNAME) == 12);
+    FAILS_WITH(UnregisterClassA("wild585", inst), ERROR_CLASS_HAS_WINDOWS);
+    DestroyWindow(h);
+    CHECK(UnregisterClassA("wild585", inst));
+    FAILS_WITH(UnregisterClassW(L"wild585", inst), ERROR_CLASS_DOES_NOT_EXIST);
+    static const WCHAR *ctl[] = { L"static", L"button", L"edit", L"combobox", L"msctls_progress32", L"SysListView32" };
+    for (int i = 0; i < 6; i++) {
+        WNDCLASSW st; WCHAR name[40];
+        if (!GetClassInfoW(NULL, ctl[i], &st)) { LoadLibraryW(L"comctl32.dll"); if (!GetClassInfoW(NULL, ctl[i], &st)) continue; }
+        h = CreateWindowW(ctl[i], L"x", WS_POPUP | (i == 3 ? CBS_DROPDOWN : 0), 0, 0, 50, 50, NULL, NULL, inst, NULL);
+        FAILS_WITH(SetWindowWord(h, 0, 1), ERROR_INVALID_INDEX);
+        FAILS_WITH(GetWindowWord(h, 0), ERROR_INVALID_INDEX);
+        FAILS_WITH(SetWindowLongW(h, 0, 1), ERROR_INVALID_INDEX);
+        FAILS_WITH(SetWindowLongPtrA(h, 0, 1), ERROR_INVALID_INDEX);
+        SendMessageW(h, WM_SETTEXT, 0, (LPARAM)L"y"); SendMessageW(h, WM_SETFONT, 0, 0);
+        DestroyWindow(h);
+        super_old = st.lpfnWndProc; st.lpfnWndProc = super_any; wsprintfW(name, L"super585%d", i); st.lpszClassName = name; st.hInstance = inst;
+        CHECK(RegisterClassW(&st));
+        h = CreateWindowW(name, L"x", WS_POPUP | (i == 3 ? CBS_DROPDOWN : 0), 0, 0, 50, 50, NULL, NULL, inst, NULL);
+        CHECK(h != NULL);
+        SendMessageW(h, WM_SETTEXT, 0, (LPARAM)L"y"); SendMessageW(h, WM_SETFONT, 0, 0);
+        DestroyWindow(h); CHECK(UnregisterClassW(name, inst));
+    }
+}
+static void test_585_menus(void)
+{
+    HMENU m = CreateMenu(), s = CreatePopupMenu(); HBITMAP hb = CreateBitmap(1, 1, 1, 1, NULL);
+    MENUITEMINFOA mi = { sizeof mi };
+    mi.fMask = MIIM_TYPE | MIIM_ID; mi.fType = MFT_BITMAP; mi.dwTypeData = (char *)hb; mi.wID = 5;
+    CHECK(InsertMenuItemA(m, 0, TRUE, &mi));
+    memset(&mi, 0, sizeof mi); mi.cbSize = sizeof mi; mi.fMask = MIIM_TYPE;
+    CHECK(GetMenuItemInfoA(m, 0, TRUE, &mi) && (mi.fType & MFT_BITMAP) && !(mi.fType & MFT_SEPARATOR) && mi.hbmpItem == hb);
+    mi.fMask = MIIM_TYPE | MIIM_STRING; mi.fType = 0; mi.dwTypeData = (char *)"x";
+    FAILS_WITH(InsertMenuItemA(m, 0, TRUE, &mi), ERROR_INVALID_PARAMETER);
+    FAILS_WITH(SetMenuItemInfoA(m, 0, TRUE, &mi), ERROR_INVALID_PARAMETER);
+    mi.fMask = MIIM_FTYPE; mi.fType = MFT_BITMAP;
+    FAILS_WITH(SetMenuItemInfoA(m, 0, TRUE, &mi), ERROR_INVALID_PARAMETER);
+
+    /* ModifyMenu keeps the item's place and check marks, also beside a system button */
+    CHECK(AppendMenuA(m, MF_BITMAP, SC_CLOSE, (const char *)HBMMENU_MBAR_CLOSE) && SetMenuItemBitmaps(m, 1, MF_BYPOSITION, hb, hb));
+    CHECK(ModifyMenuA(m, 1, MF_BYPOSITION | MF_STRING, 77, "text") && GetMenuItemID(m, 1) == 77 && GetMenuItemCount(m) == 2);
+    mi.fMask = MIIM_CHECKMARKS;
+    CHECK(GetMenuItemInfoA(m, 1, TRUE, &mi) && mi.hbmpChecked == hb && mi.hbmpUnchecked == hb);
+
+    /* a destroyed submenu: the item keeps its handle */
+    CHECK(AppendMenuA(m, MF_POPUP, (UINT_PTR)s, "sub") && AppendMenuA(s, MF_STRING, 88, "in"));
+    CHECK(GetMenuState(m, 88, MF_BYCOMMAND) == 0 && ModifyMenuA(m, (UINT)(UINT_PTR)s, MF_POPUP, (UINT_PTR)s, "renamed"));
+    SetLastError(0xdead);
+    CHECK(!AppendMenuA(s, MF_POPUP, (UINT_PTR)s, "self") && !AppendMenuA(s, MF_POPUP, (UINT_PTR)m, "cycle") && GetMenuItemCount(s) == 1);
+    CHECK(DestroyMenu(s) && !IsMenu(s) && GetSubMenu(m, 2) == s);
+    mi.fMask = MIIM_SUBMENU;
+    CHECK(GetMenuItemInfoA(m, 2, TRUE, &mi) && mi.hSubMenu == s);
+    CHECK(GetMenuState(m, 2, MF_BYPOSITION) == (UINT)-1 && GetMenuState(m, 88, MF_BYCOMMAND) == (UINT)-1);
+    CHECK(DestroyMenu(m));
+    HMENU d[40]; int i;
+    for (i = 0; i < 40; i++) d[i] = CreatePopupMenu();
+    for (i = 1; i < 40 && AppendMenuA(d[i], MF_POPUP, (UINT_PTR)d[i - 1], "t"); i++) {}
+    CHECK(i < 40);
+    for (i = 0; i < 40; i++) DestroyMenu(d[i]);
+    DeleteObject(hb);
+    /* a menu template cut short */
+    static const WORD bad[] = { 0, 0, MF_POPUP, 'a', 0, MF_POPUP, 'b', 0, MF_END, 5, 'c', 0, MF_END, 6, 'd', 0 };
+    m = LoadMenuIndirectW(bad);
+    CHECK(m && GetMenuState(m, 5, MF_BYCOMMAND) == 0); DestroyMenu(m);
+}
+static void test_585_text(void)
+{
+    RECT rc = { 0, 0, 100, 100 }, r2 = rc; DRAWTEXTPARAMS dp = { sizeof dp }; HDC dc = GetDC(NULL);
+    FAILS_WITH(DrawTextExA((HDC)(ULONG_PTR)0xdeadbeef, (char *)(ULONG_PTR)0xdeadbeef, 100000, &rc, 0, NULL), ERROR_INVALID_HANDLE);
+    FAILS_WITH(DrawTextA((HDC)(ULONG_PTR)0xdeadbeef, (char *)(ULONG_PTR)0xdeadbeef, -1, &rc, 0), ERROR_INVALID_HANDLE);
+    CHECK(DrawTextA(dc, "x", 0, &rc, DT_CALCRECT) == 0);
+    CHECK(DrawTextA(dc, "a\0b", 3, &r2, DT_CALCRECT) && DrawTextA(dc, "a", -1, &rc, DT_CALCRECT) && r2.right > rc.right);
+    LONG w = rc.right;
+    dp.iLeftMargin = 8; dp.iRightMargin = 3;
+    SetRect(&rc, 0, 0, 100, 100);
+    CHECK(DrawTextExW(dc, (WCHAR *)L"a", -1, &rc, DT_CALCRECT, &dp) && rc.right == w + 11 && dp.uiLengthDrawn == 1);
+    SetRect(&rc, 0, 0, 100, 100); dp.uiLengthDrawn = 0;
+    CHECK(DrawTextExA(dc, (char *)"a", -1, &rc, DT_CALCRECT, &dp) && rc.right == w + 11 && dp.uiLengthDrawn == 1);
+    dp.cbSize = 4; CHECK(DrawTextExA(dc, (char *)"a", -1, &rc, DT_CALCRECT, &dp) == 0);
+    char s[32] = "a long piece of text"; SetRect(&rc, 0, 0, w * 8, 100);
+    CHECK(DrawTextExA(dc, s, -1, &rc, DT_CALCRECT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_MODIFYSTRING, NULL) && strstr(s, "..."));
+    CHECK(GetTabbedTextExtentW((HDC)(ULONG_PTR)0xdeadbeef, L"a\tb", 3, 0, NULL) == 0 && TabbedTextOutW((HDC)(ULONG_PTR)0xdeadbeef, 0, 0, L"a", 1, 0, NULL, 0) == 0);
+    ReleaseDC(NULL, dc);
+}
+/* waits that never ended: GetComboBoxInfo and SetClipboardViewer need no answer from the window's thread,
+ * HWND_BOTTOM and 0xFFFF as PeekMessage's window mean thread messages */
+static HANDLE go, ready;
+static HWND busy_combo; static int idle_flags;
+static LRESULT CALLBACK viewer_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_DRAWCLIPBOARD) idle_flags = (int)InSendMessageEx(NULL);
+    return DefWindowProcW(h, m, wp, lp);
+}
+static HWND viewer;
+static DWORD WINAPI busy_thread(void *p)
+{
+    (void)p;
+    busy_combo = CreateWindowW(L"combobox", L"", WS_POPUP | CBS_DROPDOWN, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+    viewer = CreateWindowW(L"viewer585", L"", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    SetEvent(ready);
+    WaitForSingleObject(go, 10000);   /* handles no messages meanwhile */
+    MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    DestroyWindow(busy_combo); DestroyWindow(viewer);
+    return 0;
+}
+static DWORD WINAPI wait_calls(void *p)
+{
+    (void)p;
+    COMBOBOXINFO ci = { sizeof ci };
+    CHECK(GetComboBoxInfo(busy_combo, &ci) && ci.hwndCombo == busy_combo && ci.hwndList && ci.rcItem.right > 0);
+    ci.cbSize = 4;
+    CHECK(!GetComboBoxInfo(busy_combo, &ci));
+    SetClipboardViewer(viewer);
+    return 0;
+}
+static void test_585_waits(void)
+{
+    WNDCLASSW wc = { 0 }; wc.lpfnWndProc = viewer_proc; wc.lpszClassName = L"viewer585"; RegisterClassW(&wc);
+    go = CreateEventW(NULL, TRUE, FALSE, NULL); ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE t = CreateThread(NULL, 0, busy_thread, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(ready, 10000) == WAIT_OBJECT_0);
+    HANDLE t2 = CreateThread(NULL, 0, wait_calls, NULL, 0, NULL);
+    CHECK(WaitForSingleObject(t2, 5000) == WAIT_OBJECT_0);
+    SetEvent(go);
+    CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0 && WaitForSingleObject(t2, 5000) == WAIT_OBJECT_0);
+    CHECK(idle_flags & ISMEX_NOTIFY);
+    CloseHandle(t); CloseHandle(t2);
+    MSG m;
+    HWND h = mkwnd(NULL);
+    while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {}
+    for (int i = 0; i < 3; i++) {
+        HWND f = i == 0 ? HWND_BOTTOM : (HWND)(LONG_PTR)(i == 1 ? -1 : 0xFFFF);
+        PostMessageW(h, WM_APP, 0, 0); PostThreadMessageW(GetCurrentThreadId(), WM_APP + 1, 0, 0);
+        CHECK(PeekMessageW(&m, f, WM_APP, WM_APP + 1, PM_REMOVE) && !m.hwnd && m.message == WM_APP + 1);
+        CHECK(!PeekMessageW(&m, f, WM_APP, WM_APP + 1, PM_REMOVE));
+        CHECK(PeekMessageW(&m, h, WM_APP, WM_APP, PM_REMOVE));
+    }
+    DestroyWindow(h);
+}
+
 int main(int argc, char **argv)
 {
     WNDCLASSW wc = { 0 };
-    wc.lpfnWndProc = wndproc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"docgaps";
+    wc.lpfnWndProc = wndproc; wc.hInstance = GetModuleHandleW(NULL); wc.lpszClassName = L"docgaps"; wc.cbWndExtra = 16;
     RegisterClassW(&wc);
     MSG msg;
     if (argc > 1) {
@@ -359,6 +538,10 @@ int main(int argc, char **argv)
     G(SetProcessRestrictionExemption) G(SetWindowsHookExAW) G(SoundSentry)
 
     test_585();
+    test_585_classes();
+    test_585_menus();
+    test_585_text();
+    test_585_waits();
     test_popup();
     test_polygon();
     test_feedback();
