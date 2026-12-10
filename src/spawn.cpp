@@ -2091,6 +2091,12 @@ NTSTATUS job_assign(HANDLE jh, HANDLE ph, bool check_proc_access = true)
     tt_object *o = proc_ref.get();
     if (o->u.process.host) return J_ACCESS_DENIED;
     if (o->u.process.job_id == j->id) return J_SUCCESS;   /* already a member */
+    if (check_proc_access) {
+        tt_obj_lock(o);
+        bool ended = o->u.process.exited;
+        tt_obj_unlock(o);
+        if (ended) return (NTSTATUS)0xC000010Au;   /* STATUS_PROCESS_IS_TERMINATING */
+    }
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);    /* the job keeps this reference while it runs */
     o->u.process.job_id = j->id;
     j->total++;
@@ -2249,7 +2255,7 @@ DWORD job_error(NTSTATUS st)
     switch (st) {
     case J_INFO_LENGTH_MISMATCH: return ERROR_BAD_LENGTH;
     case J_INVALID_HANDLE: case J_OBJECT_TYPE_MISMATCH: return ERROR_INVALID_HANDLE;
-    case J_ACCESS_DENIED: return ERROR_ACCESS_DENIED;
+    case J_ACCESS_DENIED: case (NTSTATUS)0xC000010Au /* STATUS_PROCESS_IS_TERMINATING */: return ERROR_ACCESS_DENIED;
     case J_ACCESS_VIOLATION: case J_GUARD_PAGE_VIOLATION: return 998;   /* ERROR_NOACCESS */
     case J_MORE_ENTRIES: return ERROR_MORE_DATA;
     case J_OBJECT_NAME_NOT_FOUND: return ERROR_FILE_NOT_FOUND;
