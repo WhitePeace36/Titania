@@ -1449,7 +1449,7 @@ static TI_THISCALL void *type_info_deleting_dtor(type_info_ *self, unsigned flag
     return self;
 }
 /* [0]: the locator (type_info is polymorphic itself; filled by src/msvcrt_cxx.cpp), [1]: the vftable proper; src/msvcrt_cxx.cpp's type descriptors point at it */
-extern "C" const void *tt_type_info_vtable[2] = { nullptr, (const void *)type_info_deleting_dtor };
+extern "C" { const void *tt_type_info_vtable[2] = { nullptr, (const void *)type_info_deleting_dtor }; }
 
 /* msvcrt's type_info members: names compare without their leading '.', as Windows' */
 static TI_THISCALL const char *ti_raw_name(const type_info_ *ti) { return ti->data.decorated; }
