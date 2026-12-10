@@ -243,10 +243,13 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
     if (file == INVALID_HANDLE_VALUE) {
         if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); free(pn); return NULL; }
         fd = memfd_create("titania-mapping", MFD_CLOEXEC);
-        constexpr uint64_t max_fill = (uint64_t)SIZE_MAX < (uint64_t)INT64_MAX ? (uint64_t)SIZE_MAX : (uint64_t)INT64_MAX;
-        bool ok = fd >= 0 && ((prot & S_RESERVE)
-            ? (size <= (uint64_t)INT64_MAX && ftruncate(fd, (off_t)size) == 0)
-            : (size <= max_fill && tt_fd_fill(fd, (size_t)size)));
+        /* Eagerly pre-allocate only small committed sections (<= 4 MiB); larger or SEC_RESERVE
+         * sections use sparse ftruncate so they demand-zero like Windows and >= 4 GiB works on i386. */
+        constexpr uint64_t SMALL_FILL_MAX = 4u << 20;
+        bool ok = fd >= 0 && size <= (uint64_t)INT64_MAX &&
+            ((!(prot & S_RESERVE) && size <= SMALL_FILL_MAX)
+                ? tt_fd_fill(fd, (size_t)size)
+                : ftruncate(fd, (off_t)size) == 0);
         if (!ok) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); if (fd >= 0) close(fd); free(pn); return NULL; }
     } else {
         tt::Ref f = tt::handle(file, TT_OBJ_FILE);

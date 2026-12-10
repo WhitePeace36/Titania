@@ -3860,6 +3860,7 @@ static unsigned ordinal_or(WORD o) { return o; }
 static constexpr int RELAY_MAX_POOLS = 4096;
 static struct { uintptr_t at; size_t n; } relay_pools[RELAY_MAX_POOLS]; static int relay_npools;
 static int relay_pool_fd = -1;
+static size_t relay_filled;
 static bool relay_no_memfd;
 #ifndef MFD_NOEXEC_SEAL
 #define MFD_NOEXEC_SEAL 0x0008U
@@ -3881,11 +3882,12 @@ static bool relay_alloc_slot(size_t slot_size, relay_slot *out)
         int fd = memfd_create("titania-relay", MFD_CLOEXEC | MFD_NOEXEC_SEAL);
         if (fd < 0 && errno == EINVAL) fd = memfd_create("titania-relay", MFD_CLOEXEC);
         void *x = MAP_FAILED;
-        if (fd >= 0 && tt_fd_fill(fd, cap)) x = tt_vm_mmap_user(cap, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+        /* Reserve 1 MiB virtual pool with ftruncate; commit pages lazily via tt_fd_fill below. */
+        if (fd >= 0 && ftruncate(fd, (off_t)cap) == 0) x = tt_vm_mmap_user(cap, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
         if (x == MAP_FAILED) { if (fd >= 0) close(fd); relay_no_memfd = true; }
         else {
             if (relay_pool_fd >= 0) close(relay_pool_fd);   /* full pool stays mapped RX: its trampolines are live */
-            relay_pool = (uint8_t *)x; relay_pool_fd = fd; relay_cap = cap; relay_used = 0;
+            relay_pool = (uint8_t *)x; relay_pool_fd = fd; relay_cap = cap; relay_used = 0; relay_filled = 0;
             relay_pool_note(relay_pool, relay_cap);
         }
     }
@@ -3893,6 +3895,10 @@ static bool relay_alloc_slot(size_t slot_size, relay_slot *out)
         size_t off = relay_used & ~(page - 1);
         size_t delta = relay_used - off;
         size_t wlen = (delta + slot_size + page - 1) & ~(page - 1);
+        if (off + wlen > relay_filled) {
+            if (!tt_fd_fill(relay_pool_fd, off + wlen)) return false;
+            relay_filled = off + wlen;
+        }
         void *m = mmap(NULL, wlen, PROT_READ | PROT_WRITE, MAP_SHARED, relay_pool_fd, (off_t)off);
         if (m == MAP_FAILED) return false;
         out->rx = relay_pool + relay_used;

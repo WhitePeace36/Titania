@@ -275,7 +275,12 @@ static WINAPI NTSTATUS tt_NtAlpcCreatePortSection(HANDLE port_h, ULONG flags, HA
         if (rounded < section_size || rounded > MAX_ALPC_SECTION_BYTES) return ST_INVALID_PARAMETER;
         sec_fd = memfd_create("alpc-sec", MFD_CLOEXEC);
         if (sec_fd < 0) return ST_NO_MEMORY;
-        if (!tt_fd_fill(sec_fd, rounded)) {
+        /* Pre-allocate small ALPC sections (<= 1 MiB) to prevent tmpfs SIGBUS; larger sections demand-zero via ftruncate. */
+        constexpr SIZE_T SMALL_ALPC_FILL_MAX = 1u << 20;
+        bool ok = rounded <= SMALL_ALPC_FILL_MAX
+            ? tt_fd_fill(sec_fd, rounded)
+            : (ftruncate(sec_fd, (off_t)rounded) == 0);
+        if (!ok) {
             close(sec_fd);
             return ST_NO_MEMORY;
         }
