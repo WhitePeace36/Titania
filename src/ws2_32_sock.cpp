@@ -38,7 +38,7 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
         return h;
     }
     if (info) { if (af == -1 || !af) af = info->iAddressFamily; if (type == -1 || !type) type = info->iSocketType; if (proto == -1 || !proto) proto = info->iProtocol; }
-    if (info && af == -1) { set_wsa(WSAEAFNOSUPPORT); return INVALID_SOCKET; }   /* a WSAPROTOCOL_INFO that names no family either (observed) */
+    if (info && (af == -1 || !af)) { set_wsa(WSAEAFNOSUPPORT); return INVALID_SOCKET; }   /* a WSAPROTOCOL_INFO that names no family either (observed) */
     if (int e = socket_triple(&af, &type, &proto)) { set_wsa(e); return INVALID_SOCKET; }
     int family = family_from_win(af);
     if (!wsa_started) TT_TRACE("socket() before WSAStartup\n");
