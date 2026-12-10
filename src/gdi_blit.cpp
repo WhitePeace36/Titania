@@ -318,6 +318,18 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
         gdi_touched(dc, &area);
         return TRUE;
     }
+    /* 1:1 copies between 32 bpp bitmaps of the same unusual masks: as they are, the view has only 8 bits per channel */
+    if (src && !scaled && !flip_x && !flip_y && r3 == 0xCC && !same && db->bpp == 32 && !db->argb() && src->b->bpp == 32 && !src->b->argb()
+        && !memcmp(db->masks, src->b->masks, sizeof db->masks)) {
+        for (int i = 0; i < n; i++) {
+            int x0 = std::max<int>(area.left, bx[i].x1), y0 = std::max<int>(area.top, bx[i].y1), x1 = std::min<int>(area.right, bx[i].x2), y1 = std::min<int>(area.bottom, bx[i].y2);
+            if (x0 < x1) for (int yy = y0; yy < y1; yy++)
+                memmove(db->top + (long)yy * db->pitch + (long)x0 * 4, src->b->top + (long)(syi + yy - oy) * src->b->pitch + (long)(sxi + x0 - ox) * 4, (size_t)(x1 - x0) * 4);
+        }
+        pixman_region32_fini(&clip);
+        gdi_touched(dc, &area);
+        return TRUE;
+    }
     /* a rop that does not read the destination over one clip box: no need to convert it first */
     bool reads_dst = ((r3 >> 1) ^ r3) & 0x55;
     bool whole = n == 1 && bx[0].x1 <= area.left && bx[0].y1 <= area.top && bx[0].x2 >= area.right && bx[0].y2 >= area.bottom;

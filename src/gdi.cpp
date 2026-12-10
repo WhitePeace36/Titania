@@ -430,6 +430,11 @@ static const uint32_t *lut16(bool r565)
     __atomic_store_n(&tables[r565], t, __ATOMIC_RELEASE);
     return t;
 }
+/* a pixel of a bitmap with colour masks, as 0xAARRGGBB */
+static inline uint32_t masks_to32(const uint32_t m[4], uint32_t px)
+{
+    return (mask_extract8(px, m[3]) << 24) | (mask_extract8(px, m[0]) << 16) | (mask_extract8(px, m[1]) << 8) | mask_extract8(px, m[2]);
+}
 void tt_gdi::bitmap_to32(const gdi_bitmap *b, int x, int y, int w, int h, uint32_t *out, long opitch)
 {
     if (w <= 0 || h <= 0) return;
@@ -446,8 +451,7 @@ void tt_gdi::bitmap_to32(const gdi_bitmap *b, int x, int y, int w, int h, uint32
                 const uint8_t *s = row + (long)x * 4;
                 for (int c = 0; c < w; c++, s += 4) {
                     uint32_t px; memcpy(&px, s, 4);
-                    o[c] = (mask_extract8(px, b->masks[3]) << 24) | (mask_extract8(px, b->masks[0]) << 16) |
-                           (mask_extract8(px, b->masks[1]) << 8) | mask_extract8(px, b->masks[2]);
+                    o[c] = masks_to32(b->masks, px);
                 }
             }
             break;
@@ -457,8 +461,7 @@ void tt_gdi::bitmap_to32(const gdi_bitmap *b, int x, int y, int w, int h, uint32
             if (!custom16) for (int c = 0; c < w; c++, s += 2) { uint16_t px; memcpy(&px, s, 2); o[c] = lut[px]; }
             else for (int c = 0; c < w; c++, s += 2) {
                 uint16_t px; memcpy(&px, s, 2);
-                o[c] = (mask_extract8(px, b->masks[3]) << 24) | (mask_extract8(px, b->masks[0]) << 16) |
-                       (mask_extract8(px, b->masks[1]) << 8) | mask_extract8(px, b->masks[2]);
+                o[c] = masks_to32(b->masks, px);
             }
             break;
         }
@@ -482,8 +485,11 @@ void tt_gdi::bitmap_from32(gdi_bitmap *b, int x, int y, int w, int h, const uint
             else {
                 uint8_t *d = row + (long)x * 4;
                 for (int c = 0; c < w; c++, d += 4) {
-                    uint32_t p = s[c];
-                    uint32_t px = mask_pack8((p >> 24) & 0xFF, b->masks[3]) | mask_pack8((p >> 16) & 0xFF, b->masks[0]) |
+                    uint32_t p = s[c], px;
+                    /* a pixel that was not drawn keeps what 8 bits per channel cannot hold: the low bits of 10, the bits of no mask */
+                    memcpy(&px, d, 4);
+                    if (!((masks_to32(b->masks, px) ^ p) & (b->masks[3] ? ~0u : 0xFFFFFF))) continue;
+                    px = mask_pack8((p >> 24) & 0xFF, b->masks[3]) | mask_pack8((p >> 16) & 0xFF, b->masks[0]) |
                                   mask_pack8((p >> 8) & 0xFF, b->masks[1]) | mask_pack8(p & 0xFF, b->masks[2]);
                     memcpy(d, &px, 4);
                 }
