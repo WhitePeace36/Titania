@@ -1661,7 +1661,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             pdata_add(L.nt_body_rva + NT_BODY_TPW_OFF,    L.nt_body_rva + NT_BODY_TPW_OFF + NT_BODY_JMP + 6u);
             pdata_add(L.nt_body_rva + NT_BODY_TPWAIT_OFF, L.nt_body_rva + NT_BODY_TPWAIT_OFF + NT_BODY_JMP + 6u);
             pdata_add(L.nt_body_rva + NT_BODY_RET_OFF,    L.nt_body_rva + NT_BODY_RET_OFF + 1u);
-            pdata_add(L.nt_body_rva + NT_BODY_KUED_OFF,   L.nt_body_rva + NT_BODY_KUED_OFF + NT_BODY_JMP + 6u);
+            pdata_add(L.nt_body_rva + NT_BODY_KUED_OFF,   L.nt_body_rva + NT_BODY_KUED_OFF + NT_KUED_JMP_OFF + 6u);
             pdata_add(L.nt_body_rva + NT_BODY_KUAD_OFF,   L.nt_body_rva + NT_BODY_KUAD_OFF + NT_BODY_JMP + 6u);
             pdata_add(L.nt_body_rva + NT_BODY_LDR_OFF,    L.nt_body_rva + NT_BODY_LDR_OFF + NT_BODY_JMP + 6u);
             pdata_add(L.nt_body_rva + NT_BODY_USERBP_OFF, L.nt_body_rva + NT_BODY_USERBP_OFF + 2u);
@@ -1998,9 +1998,9 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
             0x74, 0x15,                                     /* jz +21 -> jmp *slot(%rip) */
             0x48, 0x89, 0xE2,                               /* mov rdx, rsp (Context) */
             0x48, 0x8D, 0x8C, 0x24, 0xF0, 0x04, 0x00, 0x00, /* lea rcx, [rsp+0x4f0] (ExceptionRecord) */
-            0x48, 0x83, 0xEC, 0x28,                         /* sub rsp, 0x28 */
+            0x48, 0x83, 0xEC, 0x20,                         /* sub rsp, 0x20 (Win64 shadow space; RSP stays 16-byte aligned before call) */
             0xFF, 0xD0,                                     /* call rax */
-            0x48, 0x83, 0xC4, 0x28,                         /* add rsp, 0x28 */
+            0x48, 0x83, 0xC4, 0x20,                         /* add rsp, 0x20 */
         };
         static_assert(8 + sizeof mid == NT_KUED_JMP_OFF, "KiUserExceptionDispatcher jmp offset");
         k[0] = 0xFC; k[1] = 0x48; k[2] = 0x8B; k[3] = 0x05;
