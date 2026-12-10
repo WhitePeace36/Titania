@@ -597,7 +597,6 @@ static bool run_epilog(const uint8_t *pc, CONTEXT *ctx, DWORD64 base, DWORD fe_b
 static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, RUNTIME_FUNCTION *fe, CONTEXT *ctx, void **data, DWORD64 *frame_ret, ctx_ptrs *ptrs = NULL, bool *out_mach_frame = NULL, bool *out_ok = NULL)
 {
     if (out_ok) *out_ok = false;
-    if (data) *data = NULL;
     if (out_mach_frame) *out_mach_frame = false;
     if (!ctx) { if (frame_ret) *frame_ret = 0; return NULL; }
     DWORD64 frame = ctx->Rsp;
@@ -643,8 +642,9 @@ static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, R
                     if (codes[i].UnwindOp == 3 && off >= codes[i].CodeOffset) { set = true; break; }
             if (set) { frame = *int_reg(ctx, frame_reg) - frame_off * 16; if (frame_ret) *frame_ret = frame; }
         }
-        /* an epilog of the primary function: finish it instead of reversing the prolog */
-        if (!chained && off >= prolog && in_epilog((const uint8_t *)pc, base, cur_fe.BeginAddress, cur_fe.EndAddress)) {
+        /* an epilog of the primary function: finish it instead of reversing the prolog;
+         * Win10 1809+ skips epilog recognition when the function has no unwind codes */
+        if (!chained && ncodes > 0 && off >= prolog && in_epilog((const uint8_t *)pc, base, cur_fe.BeginAddress, cur_fe.EndAddress)) {
             bool ok = run_epilog((const uint8_t *)pc, ctx, base, cur_fe.BeginAddress, cur_fe.EndAddress, ptrs);
             if (out_ok) *out_ok = ok;
             return NULL;
@@ -730,6 +730,17 @@ static PEXCEPTION_ROUTINE virtual_unwind(DWORD type, DWORD64 base, DWORD64 pc, R
 
 static WINAPI PEXCEPTION_ROUTINE tt_RtlVirtualUnwind(DWORD type, DWORD64 base, DWORD64 pc, RUNTIME_FUNCTION *fe, CONTEXT *ctx, void **data, DWORD64 *frame, void *ptrs)
 {
+    if (!fe) {
+        if (data) *data = NULL;
+        if (!ctx) { if (frame) *frame = 0; return NULL; }
+        DWORD64 ret_ip = 0;
+        if (frame) *frame = ctx->Rsp;
+        if (peek_u64((const void *)ctx->Rsp, &ret_ip)) {
+            ctx->Rip = ret_ip;
+            ctx->Rsp += 8;
+        }
+        return NULL;
+    }
     return virtual_unwind(type, base, pc, fe, ctx, data, frame, (ctx_ptrs *)ptrs);
 }
 
@@ -3113,7 +3124,7 @@ static WINAPI NTSTATUS tt_RtlVirtualUnwind2(ULONG type, ULONG_PTR base, ULONG_PT
     if (!ok) return (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
     *frame_ret = frame;
     if (mach_frame && !tt_probe_write_val(mach_frame, (BOOLEAN)(mf ? TRUE : FALSE), &pst)) return pst;
-    if (data && !tt_probe_write_val(data, hdata, &pst)) return pst;
+    if (h && data && !tt_probe_write_val(data, hdata, &pst)) return pst;
     if (handler_ret && !tt_probe_write_val(handler_ret, h, &pst)) return pst;
     return 0;
 }

@@ -901,13 +901,15 @@ enum : uint32_t {
     NT_BODY_TPW_OFF     = 0x20,   /* TppWorkerThread */
     NT_BODY_TPWAIT_OFF  = 0x40,   /* TppWaiterpThread */
     NT_BODY_RET_OFF     = 0x60,   /* reserved for ntdll fault PC */
-    NT_BODY_KUED_OFF    = 0x80,   /* KiUserExceptionDispatcher */
-    NT_BODY_KUAD_OFF    = 0xA0,   /* KiUserApcDispatcher (x64) */
-    NT_BODY_LDR_OFF     = 0xC0,   /* LdrInitializeThunk (x64) */
-    NT_BODY_USERBP_OFF  = 0xE0,   /* DbgUserBreakPoint (int3; ret) */
-    NT_BODY_DBGBP_OFF   = 0x100,  /* DbgBreakPoint (int3; ret) */
-    NT_BODY_KFSCRET_OFF = 0x120,  /* KiFastSystemCallRet (i386: ret) */
+    NT_BODY_KUED_OFF    = 0x80,   /* KiUserExceptionDispatcher (x64: 0x40 bytes with Wow64PrepareForException check) */
+    NT_BODY_KUAD_OFF    = 0xC0,   /* KiUserApcDispatcher (x64) */
+    NT_BODY_LDR_OFF     = 0xE0,   /* LdrInitializeThunk (x64) */
+    NT_BODY_USERBP_OFF  = 0x100,  /* DbgUserBreakPoint (int3; ret) */
+    NT_BODY_DBGBP_OFF   = 0x120,  /* DbgBreakPoint (int3; ret) */
+    NT_BODY_KFSCRET_OFF = 0x140,  /* KiFastSystemCallRet (i386: ret) */
+    NT_KUED_JMP_OFF     = 34,     /* x64 KiUserExceptionDispatcher FF 25 offset */
     NT_DATA_WOW64_OFF   = 0x10,   /* i386 ntdll!Wow64Transition pointer in .data page */
+    NT_DATA_WOW64_EXC_OFF = 0x20, /* x64 ntdll!Wow64PrepareForException pointer in .data page (NULL) */
     NT_DATA_FLTUSED_OFF = 0x40,   /* ntdll!_fltused (int32_t = 1) in .data page */
     NT_DATA_INITBLK_OFF = 0x100,  /* ntdll!LdrSystemDllInitBlock (PS_SYSTEM_DLL_INIT_BLOCK, 0xF0 bytes) */
     NT_DATA_PTRS_OFF    = 0x200,  /* ntdll nt_body_ptrs[] off .data + 0 so blind .data + 0 writes cannot clobber RtlUserThreadStart */
@@ -1982,7 +1984,31 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
     emit(NT_BODY_TPW_OFF, 0x08);
     emit(NT_BODY_TPWAIT_OFF, 0x10);
     at[NT_BODY_RET_OFF] = 0xC3;   /* ret: MD5* fault PC inside ntdll.dll */
-    emit(NT_BODY_KUED_OFF, 0x18);
+    /* KiUserExceptionDispatcher (x64): Windows prologue `cld; mov Wow64PrepareForException(%rip), %rax`
+     * (probed by programs/tests via RIP-relative disp32 at +4), then optional hook call and jmp *slot(%rip). */
+    {
+        static_assert(NT_DATA_WOW64_EXC_OFF + 8 <= NT_DATA_FLTUSED_OFF, "Wow64PrepareForException fits before _fltused");
+        static_assert(NT_KUED_JMP_OFF + 6 <= NT_BODY_KUAD_OFF - NT_BODY_KUED_OFF, "KiUserExceptionDispatcher fits its slot");
+        uint8_t *k = at + NT_BODY_KUED_OFF;
+        uint32_t wow_rva = ptr_rva - NT_DATA_PTRS_OFF + NT_DATA_WOW64_EXC_OFF;
+        int32_t wow_disp = (int32_t)((int64_t)wow_rva - ((int64_t)code_rva + NT_BODY_KUED_OFF + 8));
+        int32_t jmp_disp = (int32_t)((int64_t)ptr_rva + 0x18 - ((int64_t)code_rva + NT_BODY_KUED_OFF + NT_KUED_JMP_OFF + 6));
+        static const uint8_t mid[] = {
+            0x48, 0x85, 0xC0,                               /* test rax, rax */
+            0x74, 0x15,                                     /* jz +21 -> jmp *slot(%rip) */
+            0x48, 0x89, 0xE2,                               /* mov rdx, rsp (Context) */
+            0x48, 0x8D, 0x8C, 0x24, 0xF0, 0x04, 0x00, 0x00, /* lea rcx, [rsp+0x4f0] (ExceptionRecord) */
+            0x48, 0x83, 0xEC, 0x28,                         /* sub rsp, 0x28 */
+            0xFF, 0xD0,                                     /* call rax */
+            0x48, 0x83, 0xC4, 0x28,                         /* add rsp, 0x28 */
+        };
+        static_assert(8 + sizeof mid == NT_KUED_JMP_OFF, "KiUserExceptionDispatcher jmp offset");
+        k[0] = 0xFC; k[1] = 0x48; k[2] = 0x8B; k[3] = 0x05;
+        memcpy(k + 4, &wow_disp, 4);
+        memcpy(k + 8, mid, sizeof mid);
+        k[NT_KUED_JMP_OFF] = 0xFF; k[NT_KUED_JMP_OFF + 1] = 0x25;
+        memcpy(k + NT_KUED_JMP_OFF + 2, &jmp_disp, 4);
+    }
     emit(NT_BODY_KUAD_OFF, 0x20);
     emit(NT_BODY_LDR_OFF, 0x28);
     at[NT_BODY_USERBP_OFF] = 0xCC; at[NT_BODY_USERBP_OFF + 1] = 0xC3;   /* int3; ret */
@@ -2053,6 +2079,22 @@ extern "C" const void *tt_builtin_thunk_target(const void *p)
     uint8_t *nb = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE);
     if (nb && a >= (uintptr_t)nb && a < (uintptr_t)nb + 0x1000u) {
         const uint8_t *b = (const uint8_t *)p;
+#ifdef __x86_64__
+        if (a == (uintptr_t)nb + NT_BODY_KUED_OFF &&
+            b[0] == 0xFC && b[1] == 0x48 && b[2] == 0x8B && b[3] == 0x05 &&
+            b[NT_KUED_JMP_OFF] == 0xFF && b[NT_KUED_JMP_OFF + 1] == 0x25) {
+            int32_t disp;
+            memcpy(&disp, b + NT_KUED_JMP_OFF + 2, 4);
+            uintptr_t slot = a + NT_KUED_JMP_OFF + 6 + (intptr_t)disp;
+            uint8_t *ptrs = __atomic_load_n(&nt_body_ptrs, __ATOMIC_RELAXED);
+            if (ptrs && slot == (uintptr_t)ptrs + 0x18u) {
+                const void *target = nullptr;
+                memcpy(&target, (const void *)slot, sizeof target);
+                return target ? unwrap_relay(target) : p;
+            }
+            return p;
+        }
+#endif
         if ((a - (uintptr_t)nb) % 0x20u == 0 && (uintptr_t)nb + 0x1000u - a >= NT_BODY_JMP + 6 &&
             !memcmp(b, tt_builtin_thunk_head, NT_BODY_JMP) && b[NT_BODY_JMP] == 0xFF && b[NT_BODY_JMP + 1] == 0x25) {
 #ifdef __x86_64__
@@ -2495,6 +2537,7 @@ static int builtin_view_fill(uint8_t *base, size_t size, bool manual, uintptr_t 
     auto jmp_at = [&](uint32_t f) -> uint32_t {
 #ifdef __x86_64__
         static_assert((uint32_t)K32_BODY_JMP == (uint32_t)NT_BODY_JMP, "one head length for thunks and kernel32's body");
+        if (L.nt_body && f == L.nt_body_rva + NT_BODY_KUED_OFF && f <= size - (NT_KUED_JMP_OFF + 6)) return f + NT_KUED_JMP_OFF;
         if (f <= size - (K32_BODY_JMP + 6) && !memcmp(base + f, k32_body_head, K32_BODY_JMP)) return f + K32_BODY_JMP;
 #endif
         if (f <= size - (NT_BODY_JMP + 6) && (!memcmp(base + f, tt_builtin_thunk_head, NT_BODY_JMP) || entry_at(f))) return f + NT_BODY_JMP;
