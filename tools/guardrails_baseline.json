@@ -1142,10 +1142,6 @@
       "qi:ObjView::QueryInterface",
       "qi:StrView::QueryInterface"
     ],
-    "src/wmi.cpp": [
-      "qi:Refresher::QueryInterface",
-      "qi:Services::QueryInterface"
-    ],
     "src/wmvcore.cpp": [
       "qi:AsyncReader::QueryInterface",
       "qi:Editor::QueryInterface",

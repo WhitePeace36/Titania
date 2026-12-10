@@ -288,12 +288,13 @@ void re_ole_release_items(std::vector<re_ole_item> &dead)
     dead.clear();
     for (auto &it : local) re_ole_release_item(it);
 }
-void re_ole_clear_undo(re *e)
+void re_ole_clear_undo(re *e, std::vector<re_ole_item> *dead_out = nullptr)
 {
-    std::vector<re_ole_item> dead;
+    std::vector<re_ole_item> local_dead;
+    auto &dead = dead_out ? *dead_out : local_dead;
     re_ole_detach_snaps(e->undo, dead);
     re_ole_detach_snaps(e->redo, dead);
-    re_ole_release_items(dead);
+    if (!dead_out) re_ole_release_items(local_dead);
 }
 void re_ole_trim_undo(re *e)
 {
@@ -1369,6 +1370,7 @@ LRESULT set_char_format(re *e, WPARAM flags, const void *p)
     if (!p || !cf_size_ok(((const CHARFORMAT_HEAD *)p)->cbSize)) return 0;
     doc &d = e->d;
     int n = d.size();
+    std::vector<re_ole_item> dead;
     auto apply_range = [&](int lo, int hi) {
         for (int i = lo; i < hi && i < n; i++) { CF c = d.cfs[d.cf[(size_t)i]]; cf_apply(c, p); d.cf[(size_t)i] = d.cf_index(c); }
     };
@@ -1382,7 +1384,7 @@ LRESULT set_char_format(re *e, WPARAM flags, const void *p)
         if ((flags & SCF_WORD) && lo == hi) { lo = word_start(e, lo); hi = word_end(e, hi); }
         if (lo == hi) cf_apply(e->ins_cf, p);
         else {
-            if (!e->in_notify) push_undo(e, false);
+            if (!e->in_notify) push_undo(e, false, &dead);
             apply_range(lo, hi);
             if (hi > n) { CF c = d.cfs[d.end_cf]; cf_apply(c, p); d.end_cf = d.cf_index(c); }
             e->modified = true;
@@ -1394,6 +1396,7 @@ LRESULT set_char_format(re *e, WPARAM flags, const void *p)
     }
     doc_changed(e, false);
     caret_update(e);
+    re_ole_release_items(dead);
     return 1;
 }
 bool pf_size_ok(UINT cb) { return cb == PARAFORMAT_SIZE || cb == sizeof(PARAFORMAT2_); }
@@ -2224,10 +2227,14 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
     }
     case EM_REPLACESEL_: {
         std::u16string s = from_param(e, (const void *)lp);
-        int lo = sel_lo(e);
-        if (wp) push_undo(e, false); else re_ole_clear_undo(e);
-        insert_text(e, s, false, false, true);
-        (void)lo;
+        if (wp) {
+            insert_text(e, s, true, false, true);
+        } else {
+            std::vector<re_ole_item> dead;
+            re_ole_clear_undo(e, &dead);
+            insert_text(e, s, false, false, true);
+            re_ole_release_items(dead);
+        }
         return 0;
     }
     case EM_SETTEXTEX_: return set_text_ex(e, (const SETTEXTEX_ *)wp, (const void *)lp);
