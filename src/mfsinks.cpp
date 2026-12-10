@@ -815,7 +815,7 @@ public:
         f.Format.wFormatTag = 0xFFFE; f.Format.nChannels = (WORD)channels_; f.Format.nSamplesPerSec = rate_; f.Format.wBitsPerSample = 32;
         f.Format.nBlockAlign = (WORD)(4 * channels_); f.Format.nAvgBytesPerSec = rate_ * 4 * channels_; f.Format.cbSize = 22;
         f.wValidBitsPerSample = 32; f.dwChannelMask = mask_; f.SubFormat = MFAudioFormat_Float;
-        hr = client_->Initialize(0 /* shared */, 0, 10000000 /* 1 s */, 0, &f.Format, nullptr);
+        hr = client_->Initialize(0 /* shared */, 0x80000000u /* AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM */, 10000000 /* 1 s */, 0, &f.Format, nullptr);
         if (hr >= 0) hr = client_->GetBufferSize(&bufsize_);
         if (hr >= 0) hr = client_->GetService(IID_IAudioRenderClient_mf, (void **)&render_);
         if (hr < 0) { tt_log("mf: the audio renderer cannot open its WASAPI stream (0x%08x)\n", (unsigned)hr); return MF_E_NO_AUDIO_PLAYBACK_DEVICE; }

@@ -223,24 +223,33 @@ template <class F> struct FnJob final : Job { F f; explicit FnJob(F x) : f(x) {}
 struct {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+    pthread_cond_t done_cond = PTHREAD_COND_INITIALIZER;
     Job *head, *tail;
-    bool started, busy;
+    bool started, busy, tid_set;
+    pthread_t tid;
+    uint64_t seq;
+    unsigned drain_waiters;
 } nq;
 
 DWORD WINAPI notify_main(void *)
 {
     tt_com_mta_hold mta;   /* callbacks make a new device enumerator */
     pthread_mutex_lock(&nq.lock);
+    nq.tid = pthread_self();
+    nq.tid_set = true;
     for (;;) {
-        while (!nq.head) { nq.busy = false; pthread_cond_broadcast(&nq.cond); pthread_cond_wait(&nq.cond, &nq.lock); }
+        while (!nq.head) pthread_cond_wait(&nq.cond, &nq.lock);
         Job *j = nq.head;
         nq.head = j->next;
         if (!nq.head) nq.tail = nullptr;
         nq.busy = true;
+        nq.seq++;
         pthread_mutex_unlock(&nq.lock);
         j->run();
         delete j;
         pthread_mutex_lock(&nq.lock);
+        nq.busy = false;
+        if (nq.drain_waiters) pthread_cond_broadcast(&nq.done_cond);
     }
     return 0;
 }
@@ -262,7 +271,7 @@ template <class F> void notify_post(F f)
     if (!nq.started) { pthread_mutex_unlock(&nq.lock); delete j; return; }   /* nobody listens */
     if (nq.tail) nq.tail->next = j; else nq.head = j;
     nq.tail = j;
-    pthread_cond_broadcast(&nq.cond);
+    pthread_cond_signal(&nq.cond);
     pthread_mutex_unlock(&nq.lock);
 }
 
@@ -327,23 +336,37 @@ std::string endpoint_guid(const std::string &name)
     return b;
 }
 
-/* device-list notifications for IMMNotificationClient (no application pointers cross threads here) */
+/* device-list notifications for IMMNotificationClient (no application pointers cross threads here;
+ * IMMDeviceEnumerator does not AddRef/Release IMMNotificationClient — UnregisterEndpointNotificationCallback
+ * drains any in-flight job on notify_main, and we re-verify registration before each callback so
+ * re-entrant unregistration on notify_main cannot cause a UAF). */
 void post_device_event(int kind, const std::string &id, DWORD state, int flow)
 {
     notify_post([kind, id, state, flow]() {
         std::vector<IMMNotificationClient *> cbs;
         pthread_mutex_lock(&be.lock);
-        for (auto *c : be.dev_cbs) { c->AddRef(); cbs.push_back(c); }
+        cbs = be.dev_cbs;
         pthread_mutex_unlock(&be.lock);
+        if (cbs.empty()) return;
+        auto still_registered = [](IMMNotificationClient *c) {
+            tt::ScopedLock lk(be.lock);
+            for (auto *x : be.dev_cbs) if (x == c) return true;
+            return false;
+        };
         WCHAR *w = id.empty() ? nullptr : tt_u2w(id.c_str(), -1);
         for (auto *c : cbs) {
+            if (!still_registered(c)) continue;
             switch (kind) {
             case 0: c->OnDeviceAdded(w); break;
             case 1: c->OnDeviceStateChanged(w, state); break;
-            case 2: for (int role = 0; role < 3; role++) c->OnDefaultDeviceChanged(flow, role, w); break;
+            case 2:
+                for (int role = 0; role < 3; role++) {
+                    if (role > 0 && !still_registered(c)) break;
+                    c->OnDefaultDeviceChanged(flow, role, w);
+                }
+                break;
             case 3: c->OnPropertyValueChanged(w, PKEY_AudioEngine_DeviceFormat); break;
             }
-            c->Release();
         }
         free(w);
     });
@@ -953,8 +976,11 @@ public:
     } adjust_{ this };
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_IAudioClockAdjustment) { AddRef(); *out = static_cast<IAudioClockAdjustment *>(&adjust_); return S_OK; }
-        return qi(iid, out, { &IID_IAudioClient, &IID_IAudioClient2, &IID_IAudioClient3 });
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IAudioClockAdjustment) { AddRef(); *out = static_cast<IAudioClockAdjustment *>(&adjust_); return S_OK; }
+        return qi(*piid, out, { &IID_IAudioClient, &IID_IAudioClient2, &IID_IAudioClient3 });
     }
 
     HRESULT WINAPI Initialize(int mode, DWORD flags, REFERENCE_TIME dur, REFERENCE_TIME period, const WAVEFORMATEX *wf, const GUID *session) override
@@ -1313,7 +1339,7 @@ private:
          * AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM is requested. */
         if (shared_ && !amb_ && !(flags & 0x80000000u /* AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM */)) {
             MixFmt m = mix_format();
-            if (fmt_.channels != m.channels || (fmt_.rate != m.rate && !(flags & AUDCLNT_STREAMFLAGS_RATEADJUST)))
+            if (fmt_.channels != m.channels || (fmt_.rate != m.rate && !rate_adjust_))
                 return AUDCLNT_E_UNSUPPORTED_FORMAT;
         }
         if (amb_) for (unsigned i = 0; i < 16; i++) amb_map_[i] = i;
@@ -2040,8 +2066,11 @@ public:
     ~Clock2() { clock_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_IAudioClock2) { AddRef(); *out = this; return S_OK; }
-        return clock_->QueryInterface(iid, out);
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IAudioClock2) { AddRef(); *out = this; return S_OK; }
+        return clock_->QueryInterface(*piid, out);
     }
     HRESULT WINAPI GetDevicePosition(UINT64 *pos, UINT64 *qpc) override { if (!pos) return E_POINTER; return c_->position(pos, qpc, true); }
 };
@@ -2051,8 +2080,11 @@ public:
     using Service::Service;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_IAudioClock2) { *out = static_cast<IAudioClock2 *>(new Clock2(this, c_)); return S_OK; }
-        return qi(iid, out, { &IID_IAudioClock });
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IAudioClock2) { *out = static_cast<IAudioClock2 *>(new Clock2(this, c_)); return S_OK; }
+        return qi(*piid, out, { &IID_IAudioClock });
     }
     HRESULT WINAPI GetFrequency(UINT64 *f) override { if (!f) return E_POINTER; *f = c_->frequency(); return S_OK; }
     HRESULT WINAPI GetPosition(UINT64 *pos, UINT64 *qpc) override { if (!pos) return E_POINTER; return c_->position(pos, qpc, false); }
@@ -2263,11 +2295,13 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IAudioMeterInformation) { *out = static_cast<IAudioMeterInformation *>(new Meter(s_->dev, s_)); return S_OK; }
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IAudioMeterInformation) { *out = static_cast<IAudioMeterInformation *>(new Meter(s_->dev, s_)); return S_OK; }
         /* Windows' session control from GetService also answers for the session volumes */
-        if (iid == IID_ISimpleAudioVolume) { *out = static_cast<ISimpleAudioVolume *>(new SimpleVolume(s_, owner_)); return S_OK; }
-        if (iid == IID_IChannelAudioVolume && owner_) { *out = static_cast<IChannelAudioVolume *>(new ChannelVolume(owner_)); return S_OK; }
-        return qi(iid, out, { &IID_IAudioSessionControl, &IID_IAudioSessionControl2 });
+        if (*piid == IID_ISimpleAudioVolume) { *out = static_cast<ISimpleAudioVolume *>(new SimpleVolume(s_, owner_)); return S_OK; }
+        if (*piid == IID_IChannelAudioVolume && owner_) { *out = static_cast<IChannelAudioVolume *>(new ChannelVolume(owner_)); return S_OK; }
+        return qi(*piid, out, { &IID_IAudioSessionControl, &IID_IAudioSessionControl2 });
     }
     HRESULT WINAPI GetState(int *st) override { if (!st) return NULL_REF_; tt::ScopedLock l(sess_lock); *st = s_->state; return S_OK; }
     HRESULT WINAPI GetDisplayName(LPWSTR *n) override { if (!n) return E_POINTER; tt::ScopedLock l(sess_lock); *n = co_u16dup(s_->display); return S_OK; }
@@ -2776,7 +2810,7 @@ public:
         if (k == PKEY_Device_FriendlyName || k == PKEY_Device_DeviceDesc || k == PKEY_DeviceInterface_FriendlyName) {
             std::string dev_desc, iface_name, friendly;
             size_t lp = d.desc.rfind(" (");
-            if (lp != std::string::npos && d.desc.size() > lp + 3 && d.desc.back() == ')') {
+            if (lp > 0 && lp != std::string::npos && d.desc.size() > lp + 3 && d.desc.back() == ')') {
                 dev_desc = d.desc.substr(0, lp);
                 iface_name = d.desc.substr(lp + 2, d.desc.size() - lp - 3);
                 friendly = d.desc;
@@ -3023,6 +3057,18 @@ public:
             for (size_t i = 0; i < be.dev_cbs.size(); i++) if (be.dev_cbs[i] == cb) { found = true; be.dev_cbs.erase(be.dev_cbs.begin() + i); break; }
         }
         if (!found) return E_NOTFOUND;
+        /* Wait for any in-flight notify_main job to finish before returning so callers can
+         * destroy stack-allocated or non-refcounted IMMNotificationClient objects right away.
+         * Never wait when called re-entrantly from notify_main itself. */
+        pthread_mutex_lock(&nq.lock);
+        if (nq.busy && (!nq.tid_set || !pthread_equal(pthread_self(), nq.tid))) {
+            uint64_t cur = nq.seq;
+            nq.drain_waiters++;
+            while (nq.busy && nq.seq == cur)
+                pthread_cond_wait(&nq.done_cond, &nq.lock);
+            nq.drain_waiters--;
+        }
+        pthread_mutex_unlock(&nq.lock);
         return S_OK;
     }
 };

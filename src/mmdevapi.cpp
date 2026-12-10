@@ -106,8 +106,8 @@ bool iprefix(const WCHAR *a, const char16_t *p, size_t n)
 }
 
 /* the endpoint a device interface path names: "{DEVINTERFACE_AUDIO_RENDER}" (the default render
- * endpoint, following the user's default), "\\?\SWD#MMDEVAPI#<endpoint id>#{interface class}"
- * (MediaDevice's ids, DeviceInformation.Id) or a bare endpoint id */
+ * endpoint, following the user's default) or "\\?\SWD#MMDEVAPI#<endpoint id>#{interface class}"
+ * (MediaDevice's ids, DeviceInformation.Id) */
 HRESULT resolve(const WCHAR *path, IMMDevice_ **out)
 {
     *out = nullptr;
@@ -515,8 +515,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &i, void **out) override
     {
         if (!out) return E_POINTER;
-        if (i == IID_IUnknown || i == IID_IMMNotificationClient_) { *out = this; return S_OK; }
         *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(i);
+        if (!piid) return E_POINTER;
+        if (*piid == IID_IUnknown || *piid == IID_IMMNotificationClient_) { *out = this; return S_OK; }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return 2; }   /* a static object of the process */
@@ -599,9 +601,12 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &i, void **out) override
     {
         if (!out) return E_POINTER;
-        if (i == IID_IUnknown || i == IID_IInspectable || i == IID_IAgileObject || i == IID_IActivationFactory) *out = static_cast<tt::IActivationFactory *>(this);
-        else if (i == IID_IMediaDeviceStatics) *out = static_cast<IMediaDeviceStatics *>(&statics);
-        else { *out = nullptr; return E_NOINTERFACE; }
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(i);
+        if (!piid) return E_POINTER;
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == IID_IActivationFactory) *out = static_cast<tt::IActivationFactory *>(this);
+        else if (*piid == IID_IMediaDeviceStatics) *out = static_cast<IMediaDeviceStatics *>(&statics);
+        else return E_NOINTERFACE;
         return S_OK;
     }
     ULONG WINAPI AddRef() override { return 2; }

@@ -638,6 +638,89 @@ static void test_audioses(void)
     FreeLibrary(m);
 }
 
+/* Stack-allocated, non-refcounted IMMNotificationClient (Windows/MSDN: IMMDeviceEnumerator
+ * never calls AddRef/Release on IMMNotificationClient and must finish any in-flight callbacks
+ * before UnregisterEndpointNotificationCallback returns). */
+typedef struct {
+    IMMNotificationClient iface;
+    LONG addrefs;
+    LONG releases;
+} StackNotifClient;
+
+static HRESULT STDMETHODCALLTYPE snc_qi(IMMNotificationClient *This, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (iid && (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IMMNotificationClient))) {
+        *out = This;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE snc_addref(IMMNotificationClient *This)
+{
+    return (ULONG)InterlockedIncrement(&((StackNotifClient *)This)->addrefs);
+}
+static ULONG STDMETHODCALLTYPE snc_release(IMMNotificationClient *This)
+{
+    return (ULONG)InterlockedIncrement(&((StackNotifClient *)This)->releases);
+}
+static HRESULT STDMETHODCALLTYPE snc_state(IMMNotificationClient *This, LPCWSTR id, DWORD st) { (void)This; (void)id; (void)st; return S_OK; }
+static HRESULT STDMETHODCALLTYPE snc_added(IMMNotificationClient *This, LPCWSTR id) { (void)This; (void)id; return S_OK; }
+static HRESULT STDMETHODCALLTYPE snc_removed(IMMNotificationClient *This, LPCWSTR id) { (void)This; (void)id; return S_OK; }
+static HRESULT STDMETHODCALLTYPE snc_default(IMMNotificationClient *This, EDataFlow f, ERole r, LPCWSTR id) { (void)This; (void)f; (void)r; (void)id; return S_OK; }
+static HRESULT STDMETHODCALLTYPE snc_prop(IMMNotificationClient *This, LPCWSTR id, const PROPERTYKEY k) { (void)This; (void)id; (void)k; return S_OK; }
+static IMMNotificationClientVtbl snc_vtbl = {
+    snc_qi, snc_addref, snc_release, snc_state, snc_added, snc_removed, snc_default, snc_prop
+};
+
+static void test_notification_client(void)
+{
+    IMMDeviceEnumerator *en = NULL;
+    CHECK(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en) == S_OK && en,
+          "notif: CoCreateInstance(MMDeviceEnumerator)");
+    if (!en) return;
+
+    CHECK(IMMDeviceEnumerator_RegisterEndpointNotificationCallback(en, NULL) == E_POINTER,
+          "notif: Register(NULL) -> E_POINTER");
+    CHECK(IMMDeviceEnumerator_UnregisterEndpointNotificationCallback(en, NULL) == E_POINTER,
+          "notif: Unregister(NULL) -> E_POINTER");
+
+    StackNotifClient sc = { { &snc_vtbl }, 0, 0 };
+    CHECK(IMMDeviceEnumerator_UnregisterEndpointNotificationCallback(en, &sc.iface) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND),
+          "notif: Unregister unknown -> E_NOTFOUND");
+    CHECK(IMMDeviceEnumerator_RegisterEndpointNotificationCallback(en, &sc.iface) == S_OK,
+          "notif: Register stack client");
+    CHECK(sc.addrefs == 0 && sc.releases == 0,
+          "notif: Register does not AddRef/Release (%ld/%ld)", sc.addrefs, sc.releases);
+    CHECK(IMMDeviceEnumerator_UnregisterEndpointNotificationCallback(en, &sc.iface) == S_OK,
+          "notif: Unregister stack client");
+    CHECK(sc.addrefs == 0 && sc.releases == 0,
+          "notif: Unregister does not AddRef/Release (%ld/%ld)", sc.addrefs, sc.releases);
+    CHECK(IMMDeviceEnumerator_UnregisterEndpointNotificationCallback(en, &sc.iface) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND),
+          "notif: second Unregister -> E_NOTFOUND");
+    /* Immediately poison the stack object after Unregister returns (catches UAF if notify_main still uses it) */
+    memset(&sc, 0xCC, sizeof sc);
+    Sleep(20);
+
+    /* NULL REFIID QueryInterface hardening on MMDeviceEnumerator / MMDevice / AudioClient */
+    void *tmp = (void *)0x1;
+    CHECK(IMMDeviceEnumerator_QueryInterface(en, NULL, &tmp) == E_POINTER && !tmp, "IMMDeviceEnumerator QI(NULL) -> E_POINTER");
+    IMMDevice *d = NULL;
+    if (IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &d) == S_OK && d) {
+        tmp = (void *)0x1;
+        CHECK(IMMDevice_QueryInterface(d, NULL, &tmp) == E_POINTER && !tmp, "IMMDevice QI(NULL) -> E_POINTER");
+        IAudioClient *ac = NULL;
+        if (IMMDevice_Activate(d, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&ac) == S_OK && ac) {
+            tmp = (void *)0x1;
+            CHECK(IAudioClient_QueryInterface(ac, NULL, &tmp) == E_POINTER && !tmp, "IAudioClient QI(NULL) -> E_POINTER");
+            IAudioClient_Release(ac);
+        }
+        IMMDevice_Release(d);
+    }
+    IMMDeviceEnumerator_Release(en);
+}
+
 int main(int argc, char **argv)
 {
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -650,6 +733,7 @@ int main(int argc, char **argv)
     }
     test_dll();
     test_audioses();
+    test_notification_client();
     test_activate(st);
     test_media_device(st);
     test_device_activator();
