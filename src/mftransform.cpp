@@ -29,7 +29,9 @@ enum : DWORD { MFT_SET_TYPE_TEST_ONLY = 1, MFT_OUTPUT_DATA_BUFFER_INCOMPLETE = 0
 
 namespace {
 GUID audio_sub(DWORD tag) { GUID g = MFAudioFormat_PCM; g.d1 = tag; return g; }
-const GUID MFAudioFormat_MPEG_ = audio_sub(0x50), MFAudioFormat_WMAudioV9_ = audio_sub(0x162), MFAudioFormat_WMAudio_Lossless_ = audio_sub(0x163);
+const GUID MFAudioFormat_MPEG_ = audio_sub(0x50), MFAudioFormat_RAW_AAC1_ = audio_sub(0xff),
+           MFAudioFormat_WMAudioV9_ = audio_sub(0x162), MFAudioFormat_WMAudio_Lossless_ = audio_sub(0x163),
+           MFAudioFormat_ADTS_ = audio_sub(0x1600);
 GUID video_sub(DWORD fcc) { GUID g = MFVideoFormat_H264; g.d1 = fcc; return g; }
 const GUID MFVideoFormat_WMV1_ = video_sub(0x31564d57), MFVideoFormat_WMV2_ = video_sub(0x32564d57), MFVideoFormat_WVC1_ = video_sub(0x31435657),
            MFVideoFormat_H264_ES_ = { 0x3f40f4f0, 0x5622, 0x4ff8, { 0xb6, 0xd8, 0xa1, 0x7a, 0x58, 0x4b, 0xee, 0x5e } };
@@ -44,7 +46,7 @@ const GUID *const mp4v_in[] = { &MFVideoFormat_MP4V, nullptr };
 const GUID *const vpx_in[] = { &MFVideoFormat_VP80, &MFVideoFormat_VP90, nullptr };
 const GUID *const wmv_in[] = { &MFVideoFormat_WMV1_, &MFVideoFormat_WMV2_, &MFVideoFormat_WMV3, &MFVideoFormat_WVC1_, nullptr };
 const GUID *const mpeg2_in[] = { &MFVideoFormat_MPEG2, nullptr };
-const GUID *const aac_in[] = { &MFAudioFormat_AAC, nullptr };
+const GUID *const aac_in[] = { &MFAudioFormat_AAC, &MFAudioFormat_RAW_AAC1_, &MFAudioFormat_ADTS_, nullptr };
 const GUID *const mp3_in[] = { &MFAudioFormat_MP3, &MFAudioFormat_MPEG_, nullptr };
 const GUID *const opus_in[] = { &MFAudioFormat_Opus, nullptr };
 const GUID *const wma_in[] = { &MFAudioFormat_WMAudioV8, &MFAudioFormat_WMAudioV9_, &MFAudioFormat_WMAudio_Lossless_, nullptr };
@@ -127,6 +129,7 @@ class Transform final : public tt::Com<Transform, IMFTransform_> {
         if (guid_eq(sub, MFVideoFormat_WMV2_)) id = AV_CODEC_ID_WMV2;
         if (guid_eq(sub, MFVideoFormat_WVC1_)) id = AV_CODEC_ID_VC1;
         if (guid_eq(sub, MFAudioFormat_WMAudio_Lossless_)) id = AV_CODEC_ID_WMALOSSLESS;
+        if (guid_eq(sub, MFAudioFormat_RAW_AAC1_) || guid_eq(sub, MFAudioFormat_ADTS_)) id = AV_CODEC_ID_AAC;
         const AVCodec *codec = id != AV_CODEC_ID_NONE ? av.avcodec_find_decoder(id) : nullptr;
         if (!codec) return MF_E_INVALIDMEDIATYPE;
         AVCodecContext *c = av.avcodec_alloc_context3(codec);
@@ -143,7 +146,8 @@ class Transform final : public tt::Com<Transform, IMFTransform_> {
         if (t->GetAllocatedBlob(MF_MT_MPEG_SEQUENCE_HEADER, &blob, &n) < 0) t->GetAllocatedBlob(MF_MT_USER_DATA, &blob, &n);
         if (blob) {
             const BYTE *p = blob; UINT len = n;
-            if (id == AV_CODEC_ID_AAC && n >= 12 && !p[1] && p[0] <= 3) { p += 12; len -= 12; }
+            /* Only MFAudioFormat_AAC prepends the 12-byte HEAACWAVEINFO header; RAW_AAC1 carries raw AudioSpecificConfig. */
+            if (guid_eq(sub, MFAudioFormat_AAC) && n >= 12 && !p[1] && p[0] <= 3) { p += 12; len -= 12; }
             if (len) {
                 c->extradata = (uint8_t *)av.av_mallocz(len + AV_INPUT_BUFFER_PADDING_SIZE);
                 memcpy(c->extradata, p, len);

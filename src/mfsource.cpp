@@ -961,6 +961,30 @@ public:
             IMFMediaType_ *t = tt_av_native_type(st, &s->annexb);
             DWORD id = ids_ok ? (DWORD)st->id : n;   /* MP4 track IDs, like Windows' MPEG-4 source */
             tt_mf_create_stream_descriptor(id, 1, &t, &s->sd);
+            if (st->metadata) {
+                if (AVDictionaryEntry *le = av.av_dict_get(st->metadata, "language", nullptr, 0)) {
+                    if (le->value && le->value[0] && strcasecmp(le->value, "und") != 0) {
+                        /* Windows MP4/MF sources report ISO 639-1 2-letter BCP-47 tags where defined. */
+                        static const struct { const char *iso2; const char *iso1; } kLang[] = {
+                            { "eng", "en" }, { "fre", "fr" }, { "fra", "fr" }, { "ger", "de" }, { "deu", "de" },
+                            { "spa", "es" }, { "ita", "it" }, { "jpn", "ja" }, { "kor", "ko" }, { "zho", "zh" },
+                            { "chi", "zh" }, { "rus", "ru" }, { "por", "pt" }, { "nld", "nl" }, { "dut", "nl" },
+                            { "pol", "pl" }, { "swe", "sv" }, { "nor", "no" }, { "dan", "da" }, { "fin", "fi" },
+                            { "ces", "cs" }, { "cze", "cs" }, { "tur", "tr" }, { "ara", "ar" }, { "hin", "hi" },
+                            { "heb", "he" }, { "tha", "th" }, { "vie", "vi" }, { "ukr", "uk" }, { "ell", "el" },
+                            { "gre", "el" }, { "hun", "hu" }, { "ron", "ro" }, { "rum", "ro" }, { "ind", "id" },
+                        };
+                        const char *tag = le->value;
+                        for (const auto &k : kLang) if (!strcasecmp(tag, k.iso2)) { tag = k.iso1; break; }
+                        if (WCHAR *w = tt_u2w(tag, -1)) { s->sd->SetString(MF_SD_LANGUAGE, w); free(w); }
+                    }
+                }
+                AVDictionaryEntry *ne = av.av_dict_get(st->metadata, "title", nullptr, 0);
+                if (!ne || !ne->value || !ne->value[0]) ne = av.av_dict_get(st->metadata, "handler_name", nullptr, 0);
+                if (ne && ne->value && ne->value[0]) {
+                    if (WCHAR *w = tt_u2w(ne->value, -1)) { s->sd->SetString(MF_SD_STREAM_NAME, w); free(w); }
+                }
+            }
             IMFMediaTypeHandler_ *h;
             s->sd->GetMediaTypeHandler(&h);
             h->SetCurrentMediaType(t);

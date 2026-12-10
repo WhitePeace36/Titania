@@ -282,6 +282,10 @@ AVCodecID tt_av_codec_of(const GUID &major, const GUID &sub)
         for (auto &c : audio_codecs) if (guid_eq(*c.sub, sub)) return c.id;
         GUID mp3_mpeg = MFAudioFormat_PCM; mp3_mpeg.d1 = 0x50;   /* MFAudioFormat_MPEG (MPEG-1 layer 1/2) */
         if (guid_eq(sub, mp3_mpeg)) return AV_CODEC_ID_MP2;
+        GUID raw_aac1 = MFAudioFormat_PCM; raw_aac1.d1 = 0xff;   /* MFAudioFormat_RAW_AAC1 */
+        if (guid_eq(sub, raw_aac1)) return AV_CODEC_ID_AAC;
+        GUID adts = MFAudioFormat_PCM; adts.d1 = 0x1600;         /* MFAudioFormat_ADTS */
+        if (guid_eq(sub, adts)) return AV_CODEC_ID_AAC;
         GUID wma9 = MFAudioFormat_PCM; wma9.d1 = 0x162;           /* MFAudioFormat_WMAudioV9 */
         if (guid_eq(sub, wma9)) return AV_CODEC_ID_WMAPRO;
     }

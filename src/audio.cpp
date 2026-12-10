@@ -888,6 +888,7 @@ struct Session {
     Device *dev;
     GUID guid;
     float master = 1.0f, chvol[32];
+    UINT32 channels = 2;
     bool mute = false;
     int state = AudioSessionStateInactive;
     std::u16string display, icon;
@@ -1371,6 +1372,7 @@ private:
         {
             tt::ScopedLock sl(sess_lock);
             session_->clients.push_back(this);
+            if (fmt_.channels >= 1 && fmt_.channels <= 32) session_->channels = fmt_.channels;
         }
         {   /* GetStreamLatency: fixed for the stream's life, like Windows */
             UINT64 frames = capture_ ? period_frames_ : stream_ ? stream_->buffered_frames(period_frames_) : 3 * period_frames_;
@@ -2116,47 +2118,55 @@ public:
     HRESULT WINAPI GetMute(BOOL *m) override { if (!m) return NULL_REF_; tt::ScopedLock l(sess_lock); *m = s_->mute; return S_OK; }
 };
 
-class ChannelVolume final : public Service<ChannelVolume, IChannelAudioVolume> {
-    Session *s() { return c_->session(); }
+class ChannelVolume final : public tt::Com<ChannelVolume, IChannelAudioVolume> {
+    Session *s_;
+    AudioClient *owner_;
+    UINT32 ch_count() const
+    {
+        if (owner_) return owner_->channels();
+        tt::ScopedLock l(sess_lock);
+        return s_->channels ? s_->channels : 2;
+    }
     void changed(DWORD which, const GUID *ctx)
     {
         GUID g = ctx ? *ctx : GUID_NULL_;
-        UINT32 n = c_->channels();
+        UINT32 n = ch_count();
         float v[32];
-        { tt::ScopedLock l(sess_lock); memcpy(v, s()->chvol, sizeof v); }
-        session_notify(s(), [g, n, v, which](IAudioSessionEvents *c) { float t[32]; memcpy(t, v, sizeof t); c->OnChannelVolumeChanged(n, t, which, &g); });
+        { tt::ScopedLock l(sess_lock); memcpy(v, s_->chvol, sizeof v); }
+        session_notify(s_, [g, n, v, which](IAudioSessionEvents *c) { float t[32]; memcpy(t, v, sizeof t); c->OnChannelVolumeChanged(n, t, which, &g); });
     }
 public:
-    using Service::Service;
+    explicit ChannelVolume(Session *s, AudioClient *owner = nullptr) : s_(s), owner_(owner) { if (owner_) owner_->AddRef(); }
+    ~ChannelVolume() { if (owner_) owner_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IChannelAudioVolume }); }
-    HRESULT WINAPI GetChannelCount(UINT32 *n) override { if (!n) return NULL_REF_; *n = c_->channels(); return S_OK; }
+    HRESULT WINAPI GetChannelCount(UINT32 *n) override { if (!n) return NULL_REF_; *n = ch_count(); return S_OK; }
     HRESULT WINAPI SetChannelVolume(UINT32 i, float v, const GUID *ctx) override
     {
-        if (i >= c_->channels() || !vol_ok(v)) return E_INVALIDARG;
-        { tt::ScopedLock l(sess_lock); s()->chvol[i] = v; }
+        if (i >= ch_count() || !vol_ok(v)) return E_INVALIDARG;
+        { tt::ScopedLock l(sess_lock); s_->chvol[i] = v; }
         changed(i, ctx);
         return S_OK;
     }
     HRESULT WINAPI GetChannelVolume(UINT32 i, float *v) override
     {
         if (!v) return NULL_REF_;
-        if (i >= c_->channels()) return E_INVALIDARG;
-        tt::ScopedLock l(sess_lock); *v = s()->chvol[i]; return S_OK;
+        if (i >= ch_count()) return E_INVALIDARG;
+        tt::ScopedLock l(sess_lock); *v = s_->chvol[i]; return S_OK;
     }
     HRESULT WINAPI SetAllVolumes(UINT32 n, const float *v, const GUID *ctx) override
     {
         if (!v) return NULL_REF_;
-        if (n != c_->channels()) return E_INVALIDARG;
+        if (n != ch_count()) return E_INVALIDARG;
         for (UINT32 i = 0; i < n; i++) if (!vol_ok(v[i])) return E_INVALIDARG;
-        { tt::ScopedLock l(sess_lock); memcpy(s()->chvol, v, n * sizeof(float)); }
+        { tt::ScopedLock l(sess_lock); memcpy(s_->chvol, v, n * sizeof(float)); }
         changed((DWORD)-1, ctx);
         return S_OK;
     }
     HRESULT WINAPI GetAllVolumes(UINT32 n, float *v) override
     {
         if (!v) return NULL_REF_;
-        if (n != c_->channels()) return E_INVALIDARG;
-        tt::ScopedLock l(sess_lock); memcpy(v, s()->chvol, n * sizeof(float)); return S_OK;
+        if (n != ch_count()) return E_INVALIDARG;
+        tt::ScopedLock l(sess_lock); memcpy(v, s_->chvol, n * sizeof(float)); return S_OK;
     }
 };
 
@@ -2300,7 +2310,7 @@ public:
         if (*piid == IID_IAudioMeterInformation) { *out = static_cast<IAudioMeterInformation *>(new Meter(s_->dev, s_)); return S_OK; }
         /* Windows' session control from GetService also answers for the session volumes */
         if (*piid == IID_ISimpleAudioVolume) { *out = static_cast<ISimpleAudioVolume *>(new SimpleVolume(s_, owner_)); return S_OK; }
-        if (*piid == IID_IChannelAudioVolume && owner_) { *out = static_cast<IChannelAudioVolume *>(new ChannelVolume(owner_)); return S_OK; }
+        if (*piid == IID_IChannelAudioVolume) { *out = static_cast<IChannelAudioVolume *>(new ChannelVolume(s_, owner_)); return S_OK; }
         return qi(*piid, out, { &IID_IAudioSessionControl, &IID_IAudioSessionControl2 });
     }
     HRESULT WINAPI GetState(int *st) override { if (!st) return NULL_REF_; tt::ScopedLock l(sess_lock); *st = s_->state; return S_OK; }
@@ -2451,7 +2461,7 @@ HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
     else if (iid == IID_IAudioCaptureClient) { if (!capture_) return AUDCLNT_E_WRONG_ENDPOINT_TYPE; s = new CaptureClient(this); }
     else if (iid == IID_IAudioClock) s = new Clock(this);
     else if (iid == IID_ISimpleAudioVolume) s = new SimpleVolume(session_, this);
-    else if (iid == IID_IChannelAudioVolume) s = new ChannelVolume(this);
+    else if (iid == IID_IChannelAudioVolume) s = new ChannelVolume(session_, this);
     else if (iid == IID_IAudioClockAdjustment) {   /* only with AUDCLNT_STREAMFLAGS_RATEADJUST (Windows: E_INVALIDARG) */
         if (!rate_adjust_) return E_INVALIDARG;
         *out = clock_adjust();
