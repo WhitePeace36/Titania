@@ -3003,7 +3003,8 @@ typedef unsigned char *(WINAPI *wdtp_unmarshal_t)(ULONG *, unsigned char *, tt::
 static WINAPI ULONG tt_STGMEDIUM_UserSize(ULONG *flags, ULONG start, STGMEDIUM_ *m)
 {
     DWORD err = 0;
-    ULONG sz = add_len_checked(align_len_checked(start, 3, &err), 12ull, &err); /* tymed, handle/ptr ref, pUnkForRelease ref */
+    /* tymed, content ref (not on the wire for TYMED_NULL), pUnkForRelease ref */
+    ULONG sz = add_len_checked(align_len_checked(start, 3, &err), (m && !m->tymed) ? 8ull : 12ull, &err);
     if (err) { raise_rpc(err); return sz; }
     if (!m) return sz;
     ULONG real_flags = um_real_flags(flags);
@@ -3047,7 +3048,7 @@ static WINAPI unsigned char *tt_STGMEDIUM_UserMarshal(ULONG *flags, unsigned cha
     if (!m) { um_put<DWORD>(buf, 0); um_put<DWORD>(buf, 0); um_put<DWORD>(buf, 0); return buf; }
     ULONG real_flags = um_real_flags(flags);
     um_put<DWORD>(buf, m->tymed);
-    um_put<DWORD>(buf, (m->tymed && m->u.hGlobal) ? 1u : 0u);
+    if (m->tymed) um_put<DWORD>(buf, m->u.hGlobal ? 1u : 0u);
     um_put<DWORD>(buf, m->pUnkForRelease ? 1u : 0u);
     switch (m->tymed) {
     case 0: break;
@@ -3092,7 +3093,8 @@ static WINAPI unsigned char *tt_STGMEDIUM_UserUnmarshal(ULONG *flags, unsigned c
 {
     Wire w = make_wire(flags, buf);
     DWORD tymed = 0, has_u = 0, has_unk = 0;
-    if (!w.align(3) || !w.get(tymed) || !w.get(has_u) || !w.get(has_unk)) {
+    /* a TYMED_NULL medium carries no content reference: tymed, pUnkForRelease ref only */
+    if (!w.align(3) || !w.get(tymed) || (tymed && !w.get(has_u)) || !w.get(has_unk)) {
         raise_rpc(w.err ? w.err : ndr::RPC_X_BAD_STUB_DATA);
         return w.p;
     }
@@ -3142,7 +3144,10 @@ static WINAPI unsigned char *tt_STGMEDIUM_UserUnmarshal(ULONG *flags, unsigned c
     if (has_unk)
         w.p = api<wdtp_unmarshal_t>("ole32", "WdtpInterfacePointer_UserUnmarshal")(flags, w.p, &tmp.pUnkForRelease, IID_IUnknown_e);
     if (m) {
+        /* The caller's pUnkForRelease is replaced by an unmarshalled one, and stays when the wire has none. */
         if (m->tymed && um_ctx(flags) != MSHCTX_INPROC_) release_med_full(*m);
+        else if (!has_unk) tmp.pUnkForRelease = m->pUnkForRelease;
+        else if (m->pUnkForRelease) m->pUnkForRelease->Release();
         *m = tmp;
     } else if (tmp.tymed && um_ctx(flags) != MSHCTX_INPROC_) {
         release_med_full(tmp);
@@ -3151,7 +3156,11 @@ static WINAPI unsigned char *tt_STGMEDIUM_UserUnmarshal(ULONG *flags, unsigned c
 }
 static WINAPI void tt_STGMEDIUM_UserFree(ULONG *flags, STGMEDIUM_ *m)
 {
-    if (!m || !m->tymed) return;
+    if (!m) return;
+    if (!m->tymed) {   /* nothing but the owner to let go */
+        if (m->pUnkForRelease) { m->pUnkForRelease->Release(); m->pUnkForRelease = nullptr; }
+        return;
+    }
     if (um_ctx(flags) == MSHCTX_INPROC_ && !m->pUnkForRelease && (m->tymed == 1 || m->tymed == 16 || m->tymed == 32 || m->tymed == 64)) {
         memset(m, 0, sizeof *m);
         return;

@@ -596,6 +596,9 @@ TT_GUID(IID_IShellFolderViewDual2_, 0x31C147B6, 0x0ADE, 0x4A3C, 0xB5, 0x14, 0xDD
 TT_GUID(IID_IShellDispatch_, 0xD8F015C0, 0xC278, 0x11CE, 0xA4, 0x9E, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
 TT_GUID(IID_IShellDispatch2_, 0xA4C6892C, 0x3BA9, 0x11D2, 0x9D, 0xEA, 0x00, 0xC0, 0x4F, 0xB1, 0x61, 0x62);
 
+TT_GUID(IID_IStream_o, 0x0000000C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_ISequentialStream_o, 0x0C733A30, 0x2A1C, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
+
 const Type *refiid() { static const Type *t; if (!t) t = ptr_to(&T_GUID); return t; }
 const Type *out_i4() { static const Type *t; if (!t) t = ptr_to(&T_I4); return t; }
 
@@ -630,6 +633,25 @@ Iface *builtin(const GUID &iid)
         return f;
     }
     if (iid == IID_IDispatch_) { Iface *f = iface_new(iid, 7); dispatch_methods(f); return f; }
+    if (iid == IID_IStream_o || iid == IID_ISequentialStream_o) {
+        /* Windows' ole32 carries the proxy of these itself (a medium's or a moniker's stream crosses processes) */
+        bool stm = iid == IID_IStream_o;
+        const Type *opt_i4 = ptr_to(&T_I4, true), *opt_i8 = ptr_to(&T_I8, true);
+        Iface *f = iface_new(iid, stm ? 14 : 5);
+        f->m[3] = method({ { carray(&T_I1, 1), 0, O }, { &T_I4, I, 0 }, { opt_i4, 0, O } });   /* Read */
+        f->m[4] = method({ { carray(&T_I1, 1), I, 0 }, { &T_I4, I, 0 }, { opt_i4, 0, O } });   /* Write */
+        if (!stm) return f;
+        f->m[5] = method({ { &T_I8, I, 0 }, { &T_I4, I, 0 }, { opt_i8, 0, O } });               /* Seek */
+        f->m[6] = method({ { &T_I8, I, 0 } });                                                  /* SetSize */
+        f->m[7] = method({ { iface(&IID_IStream_o), I, 0 }, { &T_I8, I, 0 }, { opt_i8, 0, O }, { opt_i8, 0, O } });   /* CopyTo */
+        f->m[8] = method({ { &T_I4, I, 0 } });                                                  /* Commit */
+        f->m[9] = method({});                                                                   /* Revert */
+        f->m[10] = method({ { &T_I8, I, 0 }, { &T_I8, I, 0 }, { &T_I4, I, 0 } });               /* LockRegion */
+        f->m[11] = method({ { &T_I8, I, 0 }, { &T_I8, I, 0 }, { &T_I4, I, 0 } });               /* UnlockRegion */
+        stack_sizes(f, 12, { 12 });   /* shortcut: Stat (STATSTG with a string) has no description, its proxy returns E_NOTIMPL; describe it when a program needs a remote stream's name or size */
+        f->m[13] = method({ { ptr_to(iface(&IID_IStream_o)), 0, O } });                         /* Clone */
+        return f;
+    }
     if (iid == IID_IConnectionPointContainer_) {
         Iface *f = iface_new(iid, 5);
         f->m[3] = method({ { ptr_to(unk), 0, O } });                                     /* EnumConnectionPoints: IEnumConnectionPoints as IUnknown */
