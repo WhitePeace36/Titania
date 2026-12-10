@@ -1,0 +1,66 @@
+name: win-probe
+on:
+  push:
+    branches:
+      - 'win-probe/*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Dump Windows System32/SysWOW64 exports and ApiSetSchema
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          python tools/win_probe/dump_windows.py out
+
+      - name: Build and run live Windows API probe (x64 & x86)
+        shell: pwsh
+        run: |
+          $vcvars64 = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          $vcvars32 = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars32.bat"
+          if (-not (Test-Path $vcvars64)) {
+            $vcvars64 = (Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter vcvars64.bat -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+            $vcvars32 = (Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter vcvars32.bat -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          }
+          if ($vcvars64) {
+            cmd /c "`"$vcvars64`" && cl /nologo /O2 /Fe:out\probe64.exe tools\win_probe\probe.c"
+            if (Test-Path out\probe64.exe) { .\out\probe64.exe > out\probe_x64.txt }
+          }
+          if ($vcvars32) {
+            cmd /c "`"$vcvars32`" && cl /nologo /O2 /Fe:out\probe32.exe tools\win_probe\probe.c"
+            if (Test-Path out\probe32.exe) { .\out\probe32.exe > out\probe_x86.txt }
+          }
+          Remove-Item -Force -ErrorAction SilentlyContinue out\*.exe, *.obj
+
+      - name: Upload probe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-probe-results
+          path: out/
+          retention-days: 7
+
+      - name: Publish results to win-probe-results branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/probe-repo
+          mkdir -p /tmp/probe-repo
+          cp -r out/* /tmp/probe-repo/
+          cd /tmp/probe-repo
+          git init -b win-probe-results
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .
+          git commit -m "win-probe results for ${GITHUB_SHA} (${GITHUB_REF_NAME})"
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push --force origin HEAD:win-probe-results
