@@ -182,13 +182,15 @@ static void test_ftm(void)
 {
     ITest obj = { &test_vtbl, 1, 7, NULL };
     IUnknown *ftm = NULL;
+    /* the SDK's CLSID_InProcFreeMarshaler; mingw's libuuid carries {0000001C-...} */
+    static const CLSID clsid_ftm = { 0x0000033A, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
     CHECK(CoCreateFreeThreadedMarshaler(NULL, NULL) == E_INVALIDARG);
     CHECK(CoCreateFreeThreadedMarshaler((IUnknown *)&obj, &ftm) == S_OK && ftm);
     obj.ftm = ftm;
     IMarshal *m = NULL;
     CHECK(IUnknown_QueryInterface(ftm, &IID_IMarshal, (void **)&m) == S_OK && obj.refs == 2);   /* IMarshal's IUnknown is the outer one */
     CLSID cls;
-    CHECK(IMarshal_GetUnmarshalClass(m, &IID_ITest, &obj, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL, &cls) == S_OK && IsEqualCLSID(&cls, &CLSID_InProcFreeMarshaler));
+    CHECK(IMarshal_GetUnmarshalClass(m, &IID_ITest, &obj, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL, &cls) == S_OK && IsEqualCLSID(&cls, &clsid_ftm));
     CHECK(IMarshal_GetUnmarshalClass(m, &IID_ITest, &obj, MSHCTX_LOCAL, NULL, MSHLFLAGS_NORMAL, &cls) == S_OK && IsEqualCLSID(&cls, &CLSID_StdMarshal));
     DWORD size = 0;
     CHECK(IMarshal_GetMarshalSizeMax(m, &IID_ITest, &obj, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL, &size) == S_OK && size == 4 + sizeof(void *) + 4 + 16);
@@ -202,7 +204,7 @@ static void test_ftm(void)
     BYTE *data = GlobalLock(hg);
     CLSID got; memcpy(&got, data + 24, sizeof got);
     void *ptr; memcpy(&ptr, data + 48 + 4, sizeof ptr);
-    CHECK(IsEqualCLSID(&got, &CLSID_InProcFreeMarshaler) && ptr == &obj);
+    CHECK(IsEqualCLSID(&got, &clsid_ftm) && ptr == &obj);
     GlobalUnlock(hg);
     rewind_stream(st);
     void *out = NULL;

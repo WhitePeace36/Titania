@@ -1166,7 +1166,8 @@ static void test_round2_regressions(void)
         memset(&fd, 0, sizeof(fd));
         fd.cbSizeofstruct = 4;
         IFont *badf = NULL;
-        CHECK(OleCreateFontIndirect(&fd, &IID_IFont, (void **)&badf) == E_INVALIDARG, "H9 OleCreateFontIndirect small cbSize");
+        CHECK(OleCreateFontIndirect(&fd, &IID_IFont, (void **)&badf) == S_OK && badf, "H9 OleCreateFontIndirect ignores cbSizeofstruct");
+        if (badf) IFont_Release(badf);
 
         fd.cbSizeofstruct = sizeof(fd);
         fd.lpstrName = L"Arial";

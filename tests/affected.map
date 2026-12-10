@@ -157,7 +157,11 @@ src/orpc*.cpp           ^(rpcndr|comlocal|marshal|comrt|xwindow|clipboard across
 src/ndr*                ^(rpcndr|comlocal|marshal)
 include/ndr.h           ^(rpcndr|comlocal|marshal)
 src/rpc_rt.cpp          ^(rpcndr|rpcrt4)
-src/rpcproxy.cpp        ^(rpcndr|comlocal|marshal)
+src/ole32_git.cpp       ^(com_conformance_586|comrt|comlocal|marshal|export_parity|builtin)\b
+src/com_runtime.cpp     ^(com_conformance_586|comrt|comlocal|marshal|p3_com_450)\b
+src/com_server.h        ^(com_conformance_586|comrt|wic|mfengine|mfplat|msxml|dshow|dinput|dsound)\b
+src/typelib/*           ^(com_conformance_586|typelib|oleaut32)\b
+src/rpcproxy.cpp        ^(com_conformance_586|rpcndr|comlocal|marshal)
 src/portal.cpp          ^(filedlg|shelldefaults|trayicon|wtsapi)
 src/trayicon.cpp        ^(trayicon|tray_activation_517)
 tests/fake_sni.py       ^(trayicon|tray_activation_517)
@@ -330,8 +334,8 @@ src/wing32.cpp          ^(p3_ui_print_449|gdi|export_parity|builtin)\b
 src/comdlg_extra.cpp    ^(p3_ui_print_449|filedlg|printing|export_parity|builtin)\b
 src/ui_satellites.cpp   ^(eat_sparse_p2_469|p3_ui_print_449|export_parity|builtin)\b
 tests/p3_ui_print_449.c ^p3_ui_print_449\b
-src/oleaut32_var.cpp    ^(p3_com_oleaut_451|oleaut32|export_parity|builtin)\b
-src/oleaut32_ext.cpp    ^(ole_wave1_573|p3_com_oleaut_451|oleaut32|typelib|export_parity|builtin)\b
+src/oleaut32_var.cpp    ^(com_conformance_586|p3_com_oleaut_451|oleaut32|export_parity|builtin)\b
+src/oleaut32_ext.cpp    ^(com_conformance_586|ole_wave1_573|p3_com_oleaut_451|oleaut32|typelib|export_parity|builtin)\b
 src/p3_com_sat.cpp      ^(p3_com_oleaut_451|oleaut32|export_parity|builtin)\b
 tests/p3_com_oleaut_451.c ^p3_com_oleaut_451\b
 src/ntdll_sec_ext.cpp   ^(ntdll_wave5_532|p3_ntdll_452|ntdll|security|export_parity|builtin)\b
@@ -341,9 +345,10 @@ tests/p3_ntdll_452.c    ^p3_ntdll_452\b
 src/kernelbase_p3_ext.cpp ^(p3_kernel_453|kernelext|process|files|export_parity|builtin)\b
 src/kernel32_p3_ext.cpp ^(p3_kernel_453|kernelext|process|files|export_parity|builtin)\b
 tests/p3_kernel_453.c   ^p3_kernel_453\b
-src/ndr_ext.cpp         ^(p3_com_450|rpcrt4|rpcndr|comlocal|marshal|export_parity|builtin)\b
+src/ndr_ext.cpp         ^(com_conformance_586|p3_com_450|rpcrt4|rpcndr|comlocal|marshal|export_parity|builtin)\b
 src/rpcrt4_ext.cpp      ^(p3_com_450|rpcrt4|rpcndr|export_parity|builtin)\b
-src/ole32_ext.cpp       ^(ole_wave1_573|p3_com_450|comrt|comlocal|marshal|storage|oledrag|export_parity|builtin)\b
+src/ole32*.cpp          ^(com_conformance_586|comrt|marshal)\b
+src/ole32_ext.cpp       ^(com_conformance_586|ole_wave1_573|p3_com_450|comrt|comlocal|marshal|storage|oledrag|export_parity|builtin)\b
 src/combase_ext.cpp     ^(p3_com_450|comrt|comlocal|marshal|export_parity|builtin)\b
 tests/p3_com_450.c      ^p3_com_450\b
 src/msvcrt_ext.cpp      ^(p3_crt_456|crt|crtext|export_parity|builtin)\b
@@ -434,6 +439,7 @@ tests/winrt_classes_closure_488.c ^winrt_classes_closure_488\b
 tests/privacy_leaks_492.c ^privacy_leaks_492\b
 src/p4_doc_satellites.cpp ^(p1_stub_zero_ndrmarshal_493|export_parity|builtin)\b
 tests/p1_stub_zero_ndrmarshal_493.c ^p1_stub_zero_ndrmarshal_493\b
+tests/com_conformance_586.c ^com_conformance_586\b
 src/mf_dxva_ifaces.cpp  ^(p1_4_video_ifaces_494|dxva2|mfengine|p1_4_video_mf_482|mfsession|mfplat)\b
 src/mf_dxva_ifaces.h    ^(p1_4_video_ifaces_494|dxva2|mfengine|p1_4_video_mf_482|mfsession|mfplat)\b
 tests/p1_4_video_ifaces_494.c ^p1_4_video_ifaces_494\b

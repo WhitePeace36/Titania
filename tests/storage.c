@@ -1518,7 +1518,9 @@ static void test_ole_persist(void)
     }
     /* a storage without a class: nothing to make */
     CHECK_HR(IStorage_CreateStorage(stg, L"empty", RW_EX, 0, 0, &sub), S_OK);
-    if (sub) { CHECK_HR(OleLoad(sub, &IID_IPersistStorage, NULL, (void **)&ps), REGDB_E_CLASSNOTREG); CHECK(!ps); IStorage_Release(sub); }
+    if (sub) { CHECK_HR(OleLoad(sub, &IID_IPersistStorage, NULL, (void **)&ps), S_OK);   /* the default handler stands in for an unknown class */
+        CHECK(ps != NULL);
+        if (ps) { IPersistStorage_Release(ps); ps = NULL; } IStorage_Release(sub); }
     IStorage_Release(stg);
 
     /* OleCreateFromFile: a compound file is copied in and loaded; another file goes through IPersistFile */
@@ -2245,8 +2247,9 @@ static void test_oleload_context(void)
     CHECK_HR(StgCreateDocfile(NULL, STGM_CREATE | RW_EX | STGM_DELETEONRELEASE, 0, &stg), S_OK);
     if (stg) {
         CHECK_HR(WriteClassStg(stg, &CLSID_TestDoc), S_OK);
-        CHECK_HR(OleLoad(stg, &IID_IPersistStorage, NULL, (void **)&ps), REGDB_E_CLASSNOTREG);
-        CHECK(!ps);
+        CHECK_HR(OleLoad(stg, &IID_IPersistStorage, NULL, (void **)&ps), S_OK);   /* the default handler stands in for an unknown class */
+        CHECK(ps != NULL);
+        if (ps) { IPersistStorage_Release(ps); ps = NULL; }
         CHECK_HR(OleCreate(&CLSID_TestDoc, &IID_IPersistStorage, OLERENDER_NONE, NULL, NULL, stg, (void **)&ps), REGDB_E_CLASSNOTREG);
         IStorage_Release(stg);
     }

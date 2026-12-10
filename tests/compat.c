@@ -1230,6 +1230,7 @@ static void test_smbios(void)
              uuid[8], uuid[9], uuid[10], uuid[11], uuid[12], uuid[13], uuid[14], uuid[15]);
     IWbemLocator *loc = NULL; IWbemServices *svc = NULL; IEnumWbemClassObject *en = NULL; IWbemClassObject *o = NULL; ULONG got = 0;
     BSTR ns = SysAllocString(L"ROOT\\CIMV2"), lang = SysAllocString(L"WQL"), q = SysAllocString(L"SELECT UUID FROM Win32_ComputerSystemProduct");
+    CHECK(SUCCEEDED(CoInitializeEx(NULL, COINIT_MULTITHREADED)));
     if (SUCCEEDED(CoCreateInstance(&CLSID_WbemLocator, NULL, CLSCTX_INPROC_SERVER, &IID_IWbemLocator, (void **)&loc)) &&
         SUCCEEDED(IWbemLocator_ConnectServer(loc, ns, NULL, NULL, NULL, 0, NULL, NULL, &svc)) &&
         SUCCEEDED(IWbemServices_ExecQuery(svc, lang, q, WBEM_FLAG_FORWARD_ONLY, NULL, &en)) &&
@@ -1241,6 +1242,7 @@ static void test_smbios(void)
     if (en) IEnumWbemClassObject_Release(en);
     if (svc) IWbemServices_Release(svc);
     if (loc) IWbemLocator_Release(loc);
+    CoUninitialize();
     SysFreeString(ns); SysFreeString(lang); SysFreeString(q);
     free(t);
     /* EnumSystemFirmwareTables: RSMB has the one table id 0; unknown providers fail */
