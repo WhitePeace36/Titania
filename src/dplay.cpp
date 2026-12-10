@@ -1546,9 +1546,12 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
 
         std::vector<WCHAR> name_w;
         std::string name_a;
-        size_t name_off = sizeof(DP_SpHeader_) + (size_t)rep.nameOffset;
-        if (rep.nameOffset >= sizeof(DP_EnumReply_) && name_off + 2 <= got) {
-            size_t avail = (got - name_off) / 2;
+        size_t payload_len = got - sizeof(DP_SpHeader_);
+        if (rep.nameOffset >= sizeof(DP_EnumReply_) &&
+            rep.nameOffset <= payload_len &&
+            (payload_len - rep.nameOffset) >= 2) {
+            size_t name_off = sizeof(DP_SpHeader_) + (size_t)rep.nameOffset;
+            size_t avail = (payload_len - (size_t)rep.nameOffset) / 2;
             for (size_t i = 0; i < avail && i < 255; i++) {
                 WCHAR c = 0;
                 memcpy(&c, buf + name_off + i * 2, 2);

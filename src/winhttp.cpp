@@ -49,6 +49,7 @@ WCHAR *wdup(const std::string &s)   /* GlobalFree-able, as WinHTTP documents */
     tt::U16 w(s.c_str());
     size_t n = (tt_wcslen(w.c_str()) + 1) * 2;
     WCHAR *r = (WCHAR *)tt_local_alloc(n, false);
+    if (!r) return nullptr;
     memcpy(r, w.c_str(), n);
     return r;
 }
@@ -1926,24 +1927,43 @@ static bool eval_pac_script(const std::string &script, std::string v_url, std::s
     };
     size_t pos = 0;
     while (pos < body.size()) {
+        std::string raw_st;
         size_t end = pos;
         while (end < body.size() && body[end] != ';') {
             char c = body[end];
             if (c == '\'' || c == '"') {
+                size_t start = end;
                 char q = c; end++;
                 while (end < body.size() && body[end] != q) { if (body[end] == '\\' && end + 1 < body.size()) end++; end++; }
                 if (end < body.size()) end++;
+                raw_st.append(body, start, end - start);
+                continue;
+            }
+            if (c == '/' && end + 1 < body.size() && body[end + 1] == '/') {
+                end += 2;
+                while (end < body.size() && body[end] != '\n') end++;
+                raw_st.push_back(' ');
+                continue;
+            }
+            if (c == '/' && end + 1 < body.size() && body[end + 1] == '*') {
+                end += 2;
+                while (end + 1 < body.size() && !(body[end] == '*' && body[end + 1] == '/')) end++;
+                end = (end + 1 < body.size()) ? end + 2 : body.size();
+                raw_st.push_back(' ');
                 continue;
             }
             if (c == '/') {
+                size_t start = end;
                 end++;
                 while (end < body.size() && body[end] != '/') { if (body[end] == '\\' && end + 1 < body.size()) end++; end++; }
                 if (end < body.size()) end++;
+                raw_st.append(body, start, end - start);
                 continue;
             }
+            raw_st.push_back(c);
             end++;
         }
-        std::string st = trim(body.substr(pos, end - pos));
+        std::string st = trim(raw_st);
         pos = end < body.size() ? end + 1 : body.size();
         if (st.empty()) continue;
 
@@ -2032,9 +2052,26 @@ static bool eval_pac_script(const std::string &script, std::string v_url, std::s
     return false;
 }
 
-static bool fetch_pac_url(const WCHAR *pac_url, std::string &body_out)
+static bool read_guest_wstr_u8(const WCHAR *w, std::string &out)
 {
-    std::string u = u8(pac_url);
+    if (!w) return false;
+    std::vector<WCHAR> tmp;
+    constexpr size_t MAX_CHARS = 32768; /* 64 KiB WCHAR cap */
+    for (size_t i = 0; i < MAX_CHARS; i++) {
+        if (!tt_mem_readable(w + i, sizeof(WCHAR))) return false;
+        WCHAR ch = 0;
+        memcpy(&ch, w + i, sizeof(WCHAR));
+        if (ch == 0) {
+            out = u8(tmp.data(), (int)tmp.size());
+            return true;
+        }
+        tmp.push_back(ch);
+    }
+    return false;
+}
+
+static bool fetch_pac_url(const std::string &u, std::string &body_out)
+{
     tt_url_parts p;
     if (!tt_url_split(u.c_str(), u.size(), p) || !p.authority || p.host[1] == p.host[0]) return false;
     std::string scheme = u.substr(p.scheme[0], p.scheme[1] - p.scheme[0]);
@@ -2092,7 +2129,8 @@ static bool fetch_pac_url(const WCHAR *pac_url, std::string &body_out)
 static WINAPI BOOL tt_WinHttpGetProxyForUrl(void *h, const WCHAR *url, void *opts, void *info)
 {
     if (!get(h, K_SESSION)) return FALSE;
-    if (!url || !*url || !opts || !info ||
+    std::string u;
+    if (!read_guest_wstr_u8(url, u) || u.empty() || !opts || !info ||
         !tt_mem_readable(opts, sizeof(AUTOPROXY_OPTIONS)) ||
         !tt_mem_writable(info, sizeof(PROXY_INFO))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -2114,12 +2152,12 @@ static WINAPI BOOL tt_WinHttpGetProxyForUrl(void *h, const WCHAR *url, void *opt
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if ((o->dwFlags & F_CONFIG_URL) && (!o->lpszAutoConfigUrl || !*o->lpszAutoConfigUrl)) {
+    std::string pac_u;
+    if ((o->dwFlags & F_CONFIG_URL) && (!read_guest_wstr_u8(o->lpszAutoConfigUrl, pac_u) || pac_u.empty())) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
 
-    std::string u = u8(url);
     tt_url_parts p;
     if (!tt_url_split(u.c_str(), u.size(), p) || !p.authority || p.host[1] == p.host[0]) {
         tt_set_last_error(12005 /* ERROR_WINHTTP_INVALID_URL */);
@@ -2134,7 +2172,7 @@ static WINAPI BOOL tt_WinHttpGetProxyForUrl(void *h, const WCHAR *url, void *opt
 
     if (o->dwFlags & F_CONFIG_URL) {
         std::string pac_body;
-        if (!fetch_pac_url(o->lpszAutoConfigUrl, pac_body)) {
+        if (!fetch_pac_url(pac_u, pac_body)) {
             tt_set_last_error(12167 /* ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT */);
             return FALSE;
         }
@@ -2175,8 +2213,13 @@ static WINAPI BOOL tt_WinHttpGetProxyForUrl(void *h, const WCHAR *url, void *opt
             while (k < dir.size() && (unsigned char)dir[k] <= ' ') k++;
             std::string px = dir.substr(k);
             if (!px.empty()) {
+                WCHAR *pxw = wdup(px);
+                if (!pxw) {
+                    tt_set_last_error(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+                    return FALSE;
+                }
                 pi->dwAccessType = 3 /* WINHTTP_ACCESS_TYPE_NAMED_PROXY */;
-                pi->lpszProxy = wdup(px);
+                pi->lpszProxy = pxw;
                 pi->lpszProxyBypass = nullptr;
                 tt_set_last_error(0);
                 return TRUE;

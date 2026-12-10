@@ -1105,7 +1105,13 @@ static std::u16string url_percent_encode_u16(const WCHAR *s, size_t len) {
         WCHAR ch = s[i];
         if (ch <= 0x20 || ch >= 0x7F || ch == '<' || ch == '>' || ch == '"' || ch == '{' ||
             ch == '}' || ch == '|' || ch == '\\' || ch == '^' || ch == '`') {
-            std::string utf8 = utf16_to_utf8(&ch, 1);
+            std::string utf8;
+            if (ch >= 0xD800 && ch <= 0xDBFF && i + 1 < len && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF) {
+                utf8 = utf16_to_utf8(&s[i], 2);
+                ++i;
+            } else {
+                utf8 = utf16_to_utf8(&ch, 1);
+            }
             for (unsigned char b : utf8) {
                 out.push_back(u'%');
                 out.push_back((char16_t)kHex[(b >> 4) & 0xFu]);

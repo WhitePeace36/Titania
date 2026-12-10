@@ -1220,7 +1220,10 @@ static WINAPI int tt_WSCSetApplicationCategory(const WCHAR *path, DWORD pl, cons
 static WINAPI int tt_WSCGetApplicationCategory(const WCHAR *path, DWORD pl, const WCHAR *extra, DWORD el, DWORD *cat, int *err)
 {
     (void)extra; (void)el;
-    if (!path || !pl || !cat) { if (err) *err = WSAEINVAL; set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    auto set_err = [&](int e) { if (err && user_writable(err, sizeof *err)) *err = e; };
+    if (!path || !pl || !cat || !user_readable(path, sizeof(WCHAR)) || !user_writable(cat, sizeof *cat)) {
+        set_err(WSAEINVAL); set_wsa(WSAEINVAL); return SOCKET_ERROR;
+    }
     *cat = 0;
     return 0;
 }
@@ -1229,12 +1232,13 @@ static WINAPI int tt_WSCEnumProtocols32(int *protos, WSAPROTOCOL_INFOW_ *buf, DW
 static WINAPI int tt_WSCGetProviderInfo(WS_GUID *id, int type, BYTE *info, size_t *size, DWORD flags, int *err)
 {
     static const WS_GUID msafd = { 0xE70F1AA0, 0xAB8B, 0x11CF, { 0x8C, 0xA3, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92 } };
-    if (!id) { if (err) *err = WSAEFAULT; return SOCKET_ERROR; }
-    if (!guid_eq(id, msafd)) { if (err) *err = WSANO_RECOVERY; return SOCKET_ERROR; }
-    if (!size || flags) { if (err) *err = WSAEINVAL; return SOCKET_ERROR; }
+    auto set_err = [&](int e) { if (err && user_writable(err, sizeof *err)) *err = e; };
+    if (!id || !user_readable(id, sizeof *id)) { set_err(WSAEFAULT); return SOCKET_ERROR; }
+    if (!guid_eq(id, msafd)) { set_err(WSANO_RECOVERY); return SOCKET_ERROR; }
+    if (!size || !user_writable(size, sizeof *size) || flags) { set_err(WSAEINVAL); return SOCKET_ERROR; }
     size_t need = type == 0 ? sizeof(DWORD) : type == 1 ? 8 + sizeof(void *) : 0;
-    if (!need) { if (err) *err = WSAEINVAL; return SOCKET_ERROR; }
-    if (!info || *size < need) { *size = need; if (err) *err = WSAEFAULT; return SOCKET_ERROR; }
+    if (!need) { set_err(WSAEINVAL); return SOCKET_ERROR; }
+    if (!info || *size < need || !user_writable(info, need)) { *size = need; set_err(WSAEFAULT); return SOCKET_ERROR; }
     memset(info, 0, need);
     *size = need;
     return 0;

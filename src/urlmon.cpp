@@ -404,6 +404,7 @@ TT_GUID(CLSID_HttpProtocol_um, 0x79EAC9E2, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xA
 TT_GUID(CLSID_HttpsProtocol_um, 0x79EAC9E5, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(CLSID_FileProtocol_um, 0x79EAC9E7, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(IID_IMoniker_, 0x0000000F, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_ISequentialStream_, 0x0C733A30, 0x2A1C, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
 TT_GUID(IID_IStream_, 0x0000000C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IUri_, 0xA39EE748, 0x6A27, 0x4817, 0xA6, 0xF2, 0x13, 0x91, 0x4B, 0xEF, 0x58, 0x90);
 TT_GUID(IID_IUriPriv_, 0x50295B0C, 0x6B79, 0x4935, 0xAE, 0xD8, 0x05, 0xD8, 0x0E, 0xC8, 0x6A, 0x60);
@@ -3288,7 +3289,7 @@ class UrlBindStream final : public tt::Com<UrlBindStream, IStream_um> {
 public:
     explicit UrlBindStream(IStream_um *inner) : inner_(inner) {}
     ~UrlBindStream() { if (inner_) inner_->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IStream_ }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IStream_, &IID_ISequentialStream_ }); }
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
     {
         ULONG got = 0;
@@ -3622,6 +3623,7 @@ public:
                 stg.tymed = TYMED_ISTREAM_;
                 stg.h = stm;
                 bsc->OnDataAvailable(0x1 | 0x4 | 0x8 /* FIRST | LAST | FULLYAVAILABLE */, got, &fe, &stg);
+                bind->set_result(CLSID_FileProtocol_um, S_OK);
                 bsc->OnStopBinding(S_OK, nullptr);
                 bind->Release();
                 bsc->Release();
@@ -3749,6 +3751,7 @@ public:
             if (aborted || overflow || read_err) {
                 HRESULT err = aborted ? (HRESULT)0x80004004 : (overflow ? E_OUTOFMEMORY_ : INET_E_DOWNLOAD_FAILURE_);
                 if (bsc) {
+                    bind->set_result(proto_clsid, (DWORD)err);
                     bsc->OnStopBinding(err, nullptr);
                     bind->Release();
                     bsc->Release();
@@ -3759,6 +3762,7 @@ public:
             HANDLE hMem = ga(0x0002 /* GMEM_MOVEABLE */, body.empty() ? 1 : body.size());
             if (!hMem) {
                 if (bsc) {
+                    bind->set_result(proto_clsid, (DWORD)E_OUTOFMEMORY_);
                     bsc->OnStopBinding(E_OUTOFMEMORY_, nullptr);
                     bind->Release();
                     bsc->Release();
@@ -3770,6 +3774,7 @@ public:
                 if (!ptr) {
                     gf(hMem);
                     if (bsc) {
+                        bind->set_result(proto_clsid, (DWORD)E_OUTOFMEMORY_);
                         bsc->OnStopBinding(E_OUTOFMEMORY_, nullptr);
                         bind->Release();
                         bsc->Release();
@@ -3806,6 +3811,7 @@ public:
             if (bsc) {
                 bsc->OnProgress((ULONG)body.size(), (ULONG)body.size(), 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
                 if (bind->is_aborted()) {
+                    bind->set_result(proto_clsid, (DWORD)0x80004004);
                     bsc->OnStopBinding((HRESULT)0x80004004, nullptr);
                     bind->Release();
                     bsc->Release();
@@ -3818,6 +3824,7 @@ public:
                 stg.tymed = TYMED_ISTREAM_;
                 stg.h = stm;
                 bsc->OnDataAvailable(0x1 | 0x4 | 0x8, (DWORD)body.size(), &fe, &stg);
+                bind->set_result(proto_clsid, S_OK);
                 bsc->OnStopBinding(S_OK, nullptr);
                 bind->Release();
                 bsc->Release();

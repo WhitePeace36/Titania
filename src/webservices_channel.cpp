@@ -3110,6 +3110,7 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
 
     /* Marshal input parameters into a temporary struct buffer if input body is WS_STRUCT_TYPE */
     std::vector<uint8_t> inBodyBuf;
+    uint8_t inZeroDummy = 0;
     const void *inBodyPtr = nullptr;
     ULONG inBodySz = 0;
     if (SUCCEEDED(hr) && operation->inputMessageDescription && operation->inputMessageDescription->bodyElementDescription) {
@@ -3154,7 +3155,7 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
                             }
                         }
                     }
-                    inBodyPtr = inBodyBuf.data();
+                    inBodyPtr = inBodyBuf.empty() ? &inZeroDummy : inBodyBuf.data();
                     inBodySz = (ULONG)inBodyBuf.size();
                 }
             }
