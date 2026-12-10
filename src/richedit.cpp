@@ -3529,7 +3529,7 @@ const re_ITextServicesVtbl ts_vtbl = {
 
 /* ================================================================== OLE / TOM implementation */
 
-static constexpr HRESULT E_CO_RELEASED = (HRESULT)0x800401FD; /* CO_E_RELEASED */
+static constexpr HRESULT E_CO_RELEASED = (HRESULT)0x800401FF; /* CO_E_RELEASED */
 static constexpr HRESULT E_ACCESS_DENIED_ = (HRESULT)0x80070005;
 static constexpr HRESULT E_DISP_UNKNOWNNAME = (HRESULT)0x80020006;
 

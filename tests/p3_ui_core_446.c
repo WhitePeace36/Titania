@@ -511,10 +511,14 @@ static void test_comctl32(HWND parent)
     typedef HANDLE (WINAPI *cmru_t)(const MRUINFOW_ *);
     typedef int (WINAPI *amru_t)(HANDLE, LPCWSTR);
     typedef int (WINAPI *emru_t)(HANDLE, int, void *, UINT);
+    typedef void (WINAPI *fmru_t)(HANDLE);
     cmru_t pCmru = (cmru_t)GetProcAddress(cc, "CreateMRUListW");
+    fmru_t pFmru = (fmru_t)GetProcAddress(cc, "FreeMRUList");
     amru_t pAmru = (amru_t)GetProcAddress(cc, "AddMRUStringW");
     emru_t pEmru = (emru_t)GetProcAddress(cc, "EnumMRUListW");
-    MRUINFOW_ mi = { sizeof(mi), 4, 0, NULL, NULL, NULL };
+    MRUINFOW_ mi_null = { sizeof(mi_null), 4, 0, NULL, NULL, NULL };
+    CHECK(!pCmru || pCmru(&mi_null) == NULL, "CreateMRUListW NULL key/subkey");
+    MRUINFOW_ mi = { sizeof(mi), 4, 0, HKEY_CURRENT_USER, L"Software\\TitaniaTest_p3_ui_core_446_MRU", NULL };
     HANDLE hmru = pCmru ? pCmru(&mi) : NULL;
     CHECK(hmru != NULL, "CreateMRUListW");
     if (hmru && pAmru && pEmru) {
@@ -524,6 +528,8 @@ static void test_comctl32(HWND parent)
         WCHAR buf[64] = {0};
         CHECK(pEmru(hmru, 0, buf, 64) > 0 && wcscmp(buf, L"second.txt") == 0, "EnumMRUListW item 0");
     }
+    if (hmru && pFmru) pFmru(hmru);
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaTest_p3_ui_core_446_MRU");
     CHECK(pRcn && pRcn(L"SysListView32"), "RegisterClassNameW");
 
     /* Drag list + LBItemFromPt (POINT by value ABI check!) */

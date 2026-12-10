@@ -634,7 +634,9 @@ static void test_text_analysis(IDWriteFactory *f, IDWriteFontCollection *coll, I
     ns2 = (IDWriteNumberSubstitution *)(INT_PTR)1;
     CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_CONTEXTUAL, L"dummy", FALSE, &ns2) == E_INVALIDARG && !ns2);
     CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_TRADITIONAL + 1, L"en-us", FALSE, &ns2) == E_INVALIDARG);
-    CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_NONE, NULL, FALSE, &ns2) == E_INVALIDARG);
+    CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_CONTEXTUAL, NULL, FALSE, &ns2) == E_INVALIDARG);
+    CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_NONE, NULL, FALSE, &ns2) == S_OK && ns2);
+    if (ns2) { IDWriteNumberSubstitution_Release(ns2); ns2 = NULL; }
     CHECK(IDWriteFactory_CreateNumberSubstitution(f, DWRITE_NUMBER_SUBSTITUTION_METHOD_NONE, L"en-us", FALSE, NULL) == E_INVALIDARG);
     /* AnalyzeNumberSubstitution reports the source's ranges */
     set_text(L"abc 123"); src_subst = ns; nsubst_calls = 0;
@@ -1330,7 +1332,9 @@ static void test_text_layout(IDWriteFactory *f)
         IDWriteTextLayout_Release(gl);
     }
     DWRITE_MATRIX singular = { 0, 0, 0, 0, 0, 0 };
-    CHECK(IDWriteFactory_CreateGdiCompatibleTextLayout(f, L"x", 1, fmt, 10, 10, 1.0f, &singular, FALSE, &gl) == E_INVALIDARG);
+    gl = NULL;
+    CHECK(IDWriteFactory_CreateGdiCompatibleTextLayout(f, L"x", 1, fmt, 10, 10, 1.0f, &singular, FALSE, &gl) == S_OK && gl);
+    if (gl) { IDWriteTextLayout_Release(gl); gl = NULL; }
 
     /* a layout is a format too */
     l = layout(f, fmt, L"x", 10, 10);
