@@ -1119,7 +1119,11 @@ UChar32 map_case(const tt_nls_locale *l, bool upper, UChar32 c)
         if (upper && c == 'i') return 0x130;
         if (!upper && c == 'I') return 0x131;
     }
-    return upper ? u_toupper(c) : u_tolower(c);
+    UChar32 r = upper ? u_toupper(c) : u_tolower(c);
+    /* Windows' non-linguistic tables (l_intl.nls) hold only the mappings that lead back: U+00B5, U+0131, U+03C2 and
+     * their like have none. Bug: they were folded, so a final sigma equalled a sigma in object names and CompareStringOrdinal. */
+    if (!l && r != c && (upper ? u_tolower(r) : u_toupper(r)) != c) return c;
+    return r;
 }
 /* per-character case mapping: lengths never change, as on Windows */
 void case_map(const tt_nls_locale *l, bool upper, WCHAR *s, int n)
@@ -1171,6 +1175,13 @@ WCHAR tt_upcase16(WCHAR c)
     return r;
 }
 WINAPI WCHAR tt_upcase16_ms(WCHAR c) { return tt_upcase16(c); }
+WINAPI WCHAR tt_downcase16_ms(WCHAR c)
+{
+    if (c >= 0xD800 && c <= 0xDFFF) return c;
+    WCHAR r = c;
+    tt_nls_case(nullptr, false, &c, 1, &r, 1);
+    return r;
+}
 int tt_nls_case(const tt_nls_locale *l, bool upper, const WCHAR *s, int len, WCHAR *out, int outlen)
 {
     if (len < 0) len = (int)tt_wcslen(s);

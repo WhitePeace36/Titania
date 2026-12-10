@@ -674,14 +674,6 @@ static WINAPI BOOLEAN tt_RtlCreateUnicodeStringFromAsciiz(UNICODE_STRING *s, con
     s->Buffer = b; s->Length = (USHORT)((got - 1) * 2); s->MaximumLength = (USHORT)(l * 2);
     return TRUE;
 }
-/* Unicode upper case of one character: CharUpperW with the character in the low word */
-static WCHAR up(WCHAR c)
-{
-    typedef WCHAR *(WINAPI *cu_t)(WCHAR *);
-    static cu_t cu;
-    if (!cu) cu = (cu_t)tt_builtin_lookup("user32", "CharUpperW");
-    return cu ? (WCHAR)(ULONG_PTR)cu((WCHAR *)(ULONG_PTR)c) : (c >= 'a' && c <= 'z' ? (WCHAR)(c - 32) : c);
-}
 static WINAPI NTSTATUS tt_RtlUpcaseUnicodeString(UNICODE_STRING *dst, const UNICODE_STRING *src, BOOLEAN alloc)
 {
     if (!dst || !src) return ST_INVALID_PARAMETER;
@@ -691,7 +683,7 @@ static WINAPI NTSTATUS tt_RtlUpcaseUnicodeString(UNICODE_STRING *dst, const UNIC
         if (!b) return ST_NO_MEMORY;
         dst->Buffer = b; dst->MaximumLength = (USHORT)(len + 2);
     } else if (dst->MaximumLength < len) return ST_BUFFER_OVERFLOW;
-    for (USHORT i = 0; i < len / 2; i++) dst->Buffer[i] = up(src->Buffer[i]);
+    for (USHORT i = 0; i < len / 2; i++) dst->Buffer[i] = tt_upcase16_hot(src->Buffer[i]);
     dst->Length = len;
     return ST_SUCCESS;
 }
@@ -700,7 +692,7 @@ static WINAPI NTSTATUS tt_RtlHashUnicodeString(const UNICODE_STRING *s, BOOLEAN 
 {
     if (!s || !out || alg > 1) return ST_INVALID_PARAMETER;
     ULONG h = 0;
-    for (USHORT i = 0; i < s->Length / 2; i++) h = h * 65599 + (ci ? up(s->Buffer[i]) : s->Buffer[i]);
+    for (USHORT i = 0; i < s->Length / 2; i++) h = h * 65599 + (ci ? tt_upcase16_hot(s->Buffer[i]) : s->Buffer[i]);
     *out = h;
     return ST_SUCCESS;
 }

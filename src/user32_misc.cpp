@@ -1,5 +1,6 @@
 /* user32_misc.cpp: message box policy, atoms, window stations, properties, hit-testing, children embedded across processes, character functions, DeferWindowPos and thread info (split from user32.cpp) */
 #include "user32_internal.h"
+#include "nls.h"
 #include <errno.h>
 #include <limits.h>
 #include <math.h>
@@ -1165,8 +1166,8 @@ static WINAPI BOOL tt_UnionRect(RECT *d, const RECT *a, const RECT *b)
     d->right = a->right > b->right ? a->right : b->right; d->bottom = a->bottom > b->bottom ? a->bottom : b->bottom;
     return TRUE;
 }
-static WINAPI DWORD tt_CharLowerBuffW(LPWSTR s, DWORD n) { for (DWORD i = 0; i < n; i++) s[i] = (WCHAR)towlower(s[i]); return n; }
-static WINAPI DWORD tt_CharUpperBuffW(LPWSTR s, DWORD n) { for (DWORD i = 0; i < n; i++) s[i] = (WCHAR)towupper(s[i]); return n; }
+static WINAPI DWORD tt_CharLowerBuffW(LPWSTR s, DWORD n) { for (DWORD i = 0; i < n; i++) s[i] = tt_downcase16_hot(s[i]); return n; }
+static WINAPI DWORD tt_CharUpperBuffW(LPWSTR s, DWORD n) { for (DWORD i = 0; i < n; i++) s[i] = tt_upcase16_hot(s[i]); return n; }
 static WINAPI LPWSTR tt_CharNextW(LPCWSTR s) { return (LPWSTR)(*s ? s + 1 : s); }
 static WINAPI BOOL tt_IsCharAlphaW(WCHAR c) { return iswalpha(c); }
 static WINAPI BOOL tt_IsCharAlphaNumericW(WCHAR c) { return iswalnum(c); }

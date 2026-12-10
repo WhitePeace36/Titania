@@ -3093,23 +3093,6 @@ TT_EXPORTS("psapi", psapi_more, { "GetMappedFileNameW", (void *)tt_K32GetMappedF
 
 /* ------------------------------------------------------------------ ordinal string search */
 
-/* Windows' ordinal ignore-case is the Unicode uppercase mapping (RtlUpcaseUnicodeChar), independent
- * of any locale: towupper in the "C.UTF-8" locale object gives it (the process locale may be "C") */
-static WCHAR upcase(WCHAR c)
-{
-    if (c < 0x80) return (WCHAR)(c >= 'a' && c <= 'z' ? c - 32 : c);
-    static locale_t loc;
-    locale_t l = __atomic_load_n(&loc, __ATOMIC_ACQUIRE);
-    if (!l) {
-        locale_t n = newlocale(LC_CTYPE_MASK, "C.UTF-8", (locale_t)0);
-        if (!n) return c;
-        locale_t expected = NULL;
-        if (!__atomic_compare_exchange_n(&loc, &expected, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { freelocale(n); n = expected; }
-        l = n;
-    }
-    wint_t u = towupper_l(c, l);
-    return u <= 0xFFFF ? (WCHAR)u : c;
-}
 /* FIND_STARTSWITH 0x100000, FIND_ENDSWITH 0x200000, FIND_FROMSTART 0x400000, FIND_FROMEND 0x800000 */
 static WINAPI int tt_FindStringOrdinal(DWORD flags, const WCHAR *src, int ns, const WCHAR *val, int nv, BOOL ci)
 {
@@ -3121,7 +3104,7 @@ static WINAPI int tt_FindStringOrdinal(DWORD flags, const WCHAR *src, int ns, co
     if (!mode) mode = 0x400000;
     tt_set_last_error(0);
     if (nv > ns) return -1;
-    auto at = [&](int i) { for (int k = 0; k < nv; k++) { WCHAR a = src[i + k], b = val[k]; if (ci ? upcase(a) != upcase(b) : a != b) return false; } return true; };
+    auto at = [&](int i) { for (int k = 0; k < nv; k++) { WCHAR a = src[i + k], b = val[k]; if (a != b && (!ci || tt_upcase16(a) != tt_upcase16(b))) return false; } return true; };
     switch (mode) {
     case 0x100000: return at(0) ? 0 : -1;
     case 0x200000: return at(ns - nv) ? ns - nv : -1;

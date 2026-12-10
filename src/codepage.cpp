@@ -17,6 +17,7 @@
  * the best-fit differences.
  */
 #include "codepage.h"
+#include "nls.h"
 #include <atomic>
 #include <ctype.h>
 #include <strings.h>
@@ -568,7 +569,7 @@ static __attribute__((noinline)) acp_ctype *build_acp_ctype()
         if (b < 0x80) w = (WCHAR)b;   /* UTF-8: ASCII only */
         c->cls[b] = (u_isalpha(w) ? 1 : 0) | (u_isupper(w) ? 2 : 0) | (u_islower(w) ? 4 : 0) | (u_isdigit(w) ? 8 : 0);
         for (int k = 0; k < 2; k++) {
-            WCHAR m = (WCHAR)(k ? u_tolower(w) : u_toupper(w)), back; char o[4];
+            WCHAR m = k ? tt_downcase16_hot(w) : tt_upcase16(w), back; char o[4];
             if (m == w || tt_utf16_to_mb(tt_acp, &m, 1, o, 4) != 1) continue;
             if (tt_mb_to_utf16(tt_acp, o, 1, &back, 1) != 1 || back != m) continue;   /* only a real mapping, no best fit */
             (k ? c->lo : c->up)[b] = (uint8_t)o[0];

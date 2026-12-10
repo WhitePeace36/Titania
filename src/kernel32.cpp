@@ -7,6 +7,7 @@
 #include <emmintrin.h>
 #include "kernel32_internal.h"
 #include "module_lookup.h"
+#include "nls.h"
 #include "timezones.h"
 #include <signal.h>
 /* ------------------------------------------------------------------ last error */
@@ -813,33 +814,12 @@ static WINAPI int tt_WideCharToMultiByte(UINT cp, DWORD flags, LPCWSTR w, int wl
 
 /* the locale functions live in nls.cpp */
 
-/* Unicode case mapping, independent of the process locale (which may be "C", where towupper only
- * maps ASCII): the "C.UTF-8" locale object. Before, LCMapString, CompareString(NORM_IGNORECASE) and
- * CharUpper/LowerW left letters such as U+00E9 alone. */
-static locale_t utf8_locale_slow()
-{
-    static locale_t loc;
-    locale_t l = __atomic_load_n(&loc, __ATOMIC_ACQUIRE);
-    if (l) return l;
-    locale_t n = newlocale(LC_CTYPE_MASK, "C.UTF-8", (locale_t)0);
-    if (!n) return (locale_t)0;
-    locale_t expected = (locale_t)0;
-    if (!__atomic_compare_exchange_n(&loc, &expected, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { freelocale(n); n = expected; }
-    return n;
-}
-static WCHAR uni_case(WCHAR c, bool upper)
-{
-    if (c < 0x80) return upper ? (WCHAR)(c >= 'a' && c <= 'z' ? c - 32 : c) : (WCHAR)(c >= 'A' && c <= 'Z' ? c + 32 : c);
-    locale_t l = utf8_locale_slow();
-    wint_t r = !l ? c : upper ? towupper_l(c, l) : towlower_l(c, l);
-    return r <= 0xFFFF ? (WCHAR)r : c;
-}
 static int wcsncmp_ci(const WCHAR *a, int la, const WCHAR *b, int lb, bool ci)
 {
     int n = la < lb ? la : lb;
     for (int i = 0; i < n; i++) {
         WCHAR x = a[i], y = b[i];
-        if (ci) { x = uni_case(x, true); y = uni_case(y, true); }   /* bug: lower case; Windows compares RtlUpcaseUnicodeChar ('_' < 'a') */
+        if (ci && x != y) { x = tt_upcase16_hot(x); y = tt_upcase16_hot(y); }   /* bug: lower case; Windows compares RtlUpcaseUnicodeChar ('_' < 'a') */
         if (x != y) return x < y ? -1 : 1;
     }
     return la < lb ? -1 : la > lb;
@@ -852,10 +832,10 @@ static WINAPI int tt_CompareStringOrdinal(LPCWSTR a, int la, LPCWSTR b, int lb, 
     return wcsncmp_ci(a, la, b, lb, ci) + 2;
 }
 /* ntdll's single-character case mapping (CompareStringOrdinal's ignore-case is RtlUpcaseUnicodeChar) */
-static WINAPI WCHAR tt_RtlUpcaseUnicodeChar(WCHAR c) { return uni_case(c, true); }
-static WINAPI WCHAR tt_RtlDowncaseUnicodeChar(WCHAR c) { return uni_case(c, false); }
-static WINAPI LPWSTR tt_CharUpperW(LPWSTR s) { if ((uintptr_t)s >> 16) { for (WCHAR *p = s; *p; p++) *p = uni_case(*p, true); return s; } return (LPWSTR)(uintptr_t)uni_case((WCHAR)(uintptr_t)s, true); }
-static WINAPI LPWSTR tt_CharLowerW(LPWSTR s) { if ((uintptr_t)s >> 16) { for (WCHAR *p = s; *p; p++) *p = uni_case(*p, false); return s; } return (LPWSTR)(uintptr_t)uni_case((WCHAR)(uintptr_t)s, false); }
+static WINAPI WCHAR tt_RtlUpcaseUnicodeChar(WCHAR c) { return tt_upcase16_hot(c); }
+static WINAPI WCHAR tt_RtlDowncaseUnicodeChar(WCHAR c) { return tt_downcase16_hot(c); }
+static WINAPI LPWSTR tt_CharUpperW(LPWSTR s) { if ((uintptr_t)s >> 16) { for (WCHAR *p = s; *p; p++) *p = tt_upcase16_hot(*p); return s; } return (LPWSTR)(uintptr_t)tt_upcase16_hot((WCHAR)(uintptr_t)s); }
+static WINAPI LPWSTR tt_CharLowerW(LPWSTR s) { if ((uintptr_t)s >> 16) { for (WCHAR *p = s; *p; p++) *p = tt_downcase16_hot(*p); return s; } return (LPWSTR)(uintptr_t)tt_downcase16_hot((WCHAR)(uintptr_t)s); }
 /* the ANSI code page's case pairs (a single character when the high word is 0) */
 static WINAPI LPSTR tt_CharUpperA(LPSTR s) { if ((uintptr_t)s >> 16) { tt_acp_case(s, strlen(s), true); return s; } return (LPSTR)(uintptr_t)tt_acp_upper((unsigned char)(uintptr_t)s); }
 static WINAPI LPSTR tt_CharLowerA(LPSTR s) { if ((uintptr_t)s >> 16) { tt_acp_case(s, strlen(s), false); return s; } return (LPSTR)(uintptr_t)tt_acp_lower((unsigned char)(uintptr_t)s); }

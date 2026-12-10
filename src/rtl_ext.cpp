@@ -27,11 +27,7 @@ WCHAR wup(WCHAR c)
 }
 WCHAR wdown(WCHAR c)
 {
-    if (c < 0x80) return c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c;
-    if (c >= 0xD800 && c <= 0xDFFF) return c;
-    WCHAR r = c;
-    tt_nls_case(nullptr, false, &c, 1, &r, 1);
-    return r;
+    return tt_downcase16_hot(c);
 }
 /* RtlUpperChar maps only ASCII a-z on Windows (every code page) */
 inline unsigned char aup(unsigned char c) { return c >= 'a' && c <= 'z' ? (unsigned char)(c - 32) : c; }
@@ -224,7 +220,8 @@ static WINAPI LONG tt_RtlCompareUnicodeStrings(const WCHAR *a, SIZE_T la, const 
 {
     SIZE_T n = la < lb ? la : lb;
     for (SIZE_T i = 0; i < n; i++) {
-        WCHAR x = ci ? wup(a[i]) : a[i], y = ci ? wup(b[i]) : b[i];
+        WCHAR x = a[i], y = b[i];
+        if (ci && x != y) { x = tt_upcase16_hot(x); y = tt_upcase16_hot(y); }
         if (x != y) return (LONG)x - (LONG)y;
     }
     return (LONG)(la - lb);
@@ -232,8 +229,10 @@ static WINAPI LONG tt_RtlCompareUnicodeStrings(const WCHAR *a, SIZE_T la, const 
 static WINAPI BOOLEAN tt_RtlPrefixUnicodeString(const UNICODE_STRING *a, const UNICODE_STRING *b, BOOLEAN ci)
 {
     if (a->Length > b->Length) return FALSE;
-    for (USHORT i = 0; i < a->Length / 2; i++)
-        if (ci ? wup(a->Buffer[i]) != wup(b->Buffer[i]) : a->Buffer[i] != b->Buffer[i]) return FALSE;
+    for (USHORT i = 0; i < a->Length / 2; i++) {
+        WCHAR x = a->Buffer[i], y = b->Buffer[i];
+        if (x != y && (!ci || tt_upcase16_hot(x) != tt_upcase16_hot(y))) return FALSE;
+    }
     return TRUE;
 }
 static WINAPI NTSTATUS tt_RtlInitUnicodeStringEx(UNICODE_STRING *s, const WCHAR *src)
@@ -283,7 +282,7 @@ static WINAPI NTSTATUS tt_RtlFindCharInUnicodeString(ULONG flags, const UNICODE_
 static WINAPI BOOLEAN tt_RtlEqualComputerName(const UNICODE_STRING *a, const UNICODE_STRING *b)
 {
     if (a->Length != b->Length) return FALSE;
-    for (USHORT i = 0; i < a->Length / 2; i++) if (wup(a->Buffer[i]) != wup(b->Buffer[i])) return FALSE;
+    for (USHORT i = 0; i < a->Length / 2; i++) if (a->Buffer[i] != b->Buffer[i] && tt_upcase16_hot(a->Buffer[i]) != tt_upcase16_hot(b->Buffer[i])) return FALSE;
     return TRUE;
 }
 

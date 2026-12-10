@@ -36,7 +36,7 @@ int tt_nls_compare(const tt_nls_locale *l, DWORD flags, const WCHAR *a, int la, 
  * when out is too small; out may be NULL with outlen 0 to query). memcmp/strcmp of two keys orders
  * like tt_nls_compare with the same flags. */
 int tt_nls_sortkey(const tt_nls_locale *l, DWORD flags, const WCHAR *s, int len, BYTE *out, int outlen);
-/* locale-aware case mapping (LCMAP_LINGUISTIC_CASING semantics): returns the length, -1 if it does not fit */
+/* case mapping: a locale's (LCMAP_LINGUISTIC_CASING semantics), l NULL: Windows' non-linguistic table; returns the length, -1 if it does not fit */
 int tt_nls_case(const tt_nls_locale *l, bool upper, const WCHAR *s, int len, WCHAR *out, int outlen);
 /* RtlUpcaseUnicodeChar's mapping of one UTF-16 unit: locale independent, surrogates map to themselves. The one
  * helper for native name compares (object names, directory order, environment names). */
@@ -45,6 +45,9 @@ WCHAR tt_upcase16(WCHAR c);
  * prologue saves no xmm6-15 */
 WINAPI WCHAR tt_upcase16_ms(WCHAR c);
 static inline WCHAR tt_upcase16_hot(WCHAR c) { return c < 0x80 ? (c >= 'a' && c <= 'z' ? (WCHAR)(c - 32) : c) : tt_upcase16_ms(c); }
+/* RtlDowncaseUnicodeChar's mapping, the same way */
+WINAPI WCHAR tt_downcase16_ms(WCHAR c);
+static inline WCHAR tt_downcase16_hot(WCHAR c) { return c < 0x80 ? (c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c) : tt_downcase16_ms(c); }
 
 /* the day and month names the C runtime and msvcp use: day 0 = Sunday */
 const WCHAR *tt_nls_day(const tt_nls_locale *l, int day, bool abbrev);
