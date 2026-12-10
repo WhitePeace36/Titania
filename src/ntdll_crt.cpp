@@ -1,0 +1,197 @@
+/*
+ * ntdll's own character functions. ntdll exports a C-runtime subset and the loader serves most of it from
+ * msvcrt, but ntdll has no locale: its classification is a fixed Latin-1 table, its wide case mapping is
+ * ASCII (towlower: Latin-1), and its wide compares return the difference of the folded units. Programs that
+ * import these from ntdll (native-API tools, drivers' user-mode halves, anti-cheat) see these results on Windows.
+ *
+ *   wide    iswctype iswalnum iswalpha iswdigit iswgraph iswlower iswprint iswspace iswxdigit towlower towupper
+ *           _wcsicmp _wcsnicmp _wcslwr _wcsupr _wcslwr_s _wcsupr_s
+ *   narrow  isalnum isalpha iscntrl isdigit isgraph islower isprint ispunct isspace isupper isxdigit
+ *           tolower toupper _stricmp _strcmpi _strnicmp _memicmp _strlwr _strupr _strlwr_s _strupr_s
+ */
+#include "titania.h"
+#include "nls.h"
+#include <stdint.h>
+#include <string.h>
+
+namespace {
+
+enum : unsigned short { UPPER = 0x1, LOWER = 0x2, DIGIT = 0x4, SPACE = 0x8, PUNCT = 0x10, CNTRL = 0x20, BLANK = 0x40, XDIGIT = 0x80, ALPHA = 0x100 };
+
+/* C1 type of a Latin-1 code point as ntdll reports it; everything above 0xff has no type */
+constexpr unsigned short latin1_type(unsigned c)
+{
+    if (c == '\t') return CNTRL | SPACE | BLANK;
+    if (c >= 0x0a && c <= 0x0d) return CNTRL | SPACE;
+    if (c < 0x20 || (c >= 0x7f && c <= 0x9f)) return CNTRL;
+    if (c == ' ' || c == 0xa0) return SPACE | BLANK;
+    if (c >= '0' && c <= '9') return DIGIT | XDIGIT;
+    if (c >= 'A' && c <= 'Z') return ALPHA | UPPER | (c <= 'F' ? XDIGIT : 0);
+    if (c >= 'a' && c <= 'z') return ALPHA | LOWER | (c <= 'f' ? XDIGIT : 0);
+    if (c == 0xb2 || c == 0xb3 || c == 0xb9) return PUNCT | DIGIT;   /* superscript digits */
+    if (c == 0xd7 || c == 0xf7 || c < 0xc0) return PUNCT;            /* multiplication and division signs */
+    return ALPHA | (c < 0xdf ? UPPER : LOWER);
+}
+
+struct TypeTable {
+    unsigned short t[256];
+    constexpr TypeTable() : t{} { for (unsigned i = 0; i < 256; i++) t[i] = latin1_type(i); }
+};
+constexpr TypeTable g_types;
+
+inline unsigned short wtype(WCHAR c) { return c < 256 ? g_types.t[c] : 0; }
+/* the narrow functions classify ASCII only, and a tab is not a blank there (isprint('\t') is 0) */
+inline unsigned short ctype(int c) { return (unsigned)c < 0x80 ? (c == '\t' ? CNTRL | SPACE : g_types.t[c]) : 0; }
+
+inline WCHAR rd16(const WCHAR *p) { WCHAR c; memcpy(&c, p, sizeof c); return c; }
+inline void wr16(WCHAR *p, WCHAR c) { memcpy(p, &c, sizeof c); }
+inline int ascii_lower(WCHAR c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+
+typedef WINAPI WCHAR (*ansi_char_fn)(char **);
+typedef WINAPI LONG (*upcase_mb_fn)(char *, DWORD, DWORD *, const WCHAR *, DWORD);
+
+}  // namespace
+
+static CDECL int tt_iswctype(WCHAR c, WORD mask) { return wtype(c) & mask; }
+static CDECL int tt_iswalpha(WCHAR c) { return wtype(c) & (ALPHA | UPPER | LOWER); }
+static CDECL int tt_iswalnum(WCHAR c) { return wtype(c) & (ALPHA | UPPER | LOWER | DIGIT); }
+static CDECL int tt_iswgraph(WCHAR c) { return wtype(c) & (ALPHA | UPPER | LOWER | DIGIT | PUNCT); }
+static CDECL int tt_iswprint(WCHAR c) { return wtype(c) & (ALPHA | UPPER | LOWER | DIGIT | PUNCT | BLANK); }
+static CDECL int tt_iswdigit(WCHAR c) { return wtype(c) & DIGIT; }
+static CDECL int tt_iswlower(WCHAR c) { return wtype(c) & LOWER; }
+static CDECL int tt_iswspace(WCHAR c) { return wtype(c) & SPACE; }
+static CDECL int tt_iswxdigit(WCHAR c) { return wtype(c) & XDIGIT; }
+
+static CDECL int tt_isalnum(int c) { return ctype(c) & (DIGIT | UPPER | LOWER); }
+static CDECL int tt_isalpha(int c) { return ctype(c) & (UPPER | LOWER); }
+static CDECL int tt_iscntrl(int c) { return ctype(c) & CNTRL; }
+static CDECL int tt_isdigit(int c) { return ctype(c) & DIGIT; }
+static CDECL int tt_isgraph(int c) { return ctype(c) & (DIGIT | PUNCT | UPPER | LOWER); }
+static CDECL int tt_islower(int c) { return ctype(c) & LOWER; }
+static CDECL int tt_isprint(int c) { return ctype(c) & (DIGIT | BLANK | PUNCT | UPPER | LOWER); }
+static CDECL int tt_ispunct(int c) { return ctype(c) & PUNCT; }
+static CDECL int tt_isspace(int c) { return ctype(c) & SPACE; }
+static CDECL int tt_isupper(int c) { return ctype(c) & UPPER; }
+static CDECL int tt_isxdigit(int c) { return ctype(c) & XDIGIT; }
+
+/* only the low byte decides, the rest of the int is kept (tolower(0x141) is 0x161) */
+static CDECL int tt_tolower(int c) { return (char)c >= 'A' && (char)c <= 'Z' ? c + 32 : c; }
+
+/* The int holds one character of the ANSI code page (lead byte in the low byte, as it lies in memory);
+ * the result is its upper case in that code page, two bytes as lead << 8 | trail. */
+static CDECL int tt_toupper(int c)
+{
+    if ((unsigned)c < 0x80) return c >= 'a' && c <= 'z' ? c - 32 : c;
+    static void *s_wide, *s_up;
+    ansi_char_fn to_wide = (ansi_char_fn)tt_cached_builtin(&s_wide, "ntdll", "RtlAnsiCharToUnicodeChar");
+    upcase_mb_fn up_mb = (upcase_mb_fn)tt_cached_builtin(&s_up, "ntdll", "RtlUpcaseUnicodeToMultiByteN");
+    if (!to_wide || !up_mb) return c;
+    char in[sizeof c + 1] = {}, out[2] = {}, *p = in;
+    memcpy(in, &c, sizeof c);
+    WCHAR wc = to_wide(&p);
+    DWORD len = 0;
+    if (up_mb(out, sizeof out, &len, &wc, sizeof wc) < 0 || !len) return c;
+    return len == 2 ? ((unsigned char)out[0] << 8) | (unsigned char)out[1] : (unsigned char)out[0];
+}
+
+static CDECL WCHAR tt_towlower(WCHAR c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 0xc0 && c <= 0xde && c != 0xd7) ? c + 32 : c;
+}
+static CDECL WCHAR tt_towupper(WCHAR c)
+{
+    return tt_upcase16_hot(c);   /* RtlUpcaseUnicodeChar's mapping */
+}
+
+static CDECL int tt__wcsicmp(const WCHAR *a, const WCHAR *b)
+{
+    for (;; a++, b++) { int x = ascii_lower(rd16(a)), y = ascii_lower(rd16(b)); if (x != y || !x) return x - y; }
+}
+static CDECL int tt__wcsnicmp(const WCHAR *a, const WCHAR *b, size_t n)
+{
+    for (; n; n--, a++, b++) { int x = ascii_lower(rd16(a)), y = ascii_lower(rd16(b)); if (x != y || !x) return x - y; }
+    return 0;
+}
+static CDECL WCHAR *tt__wcslwr(WCHAR *s)
+{
+    if (s) for (WCHAR *p = s, c; (c = rd16(p)); p++) if (c >= 'A' && c <= 'Z') wr16(p, c + 32);
+    return s;
+}
+static CDECL WCHAR *tt__wcsupr(WCHAR *s)
+{
+    if (s) for (WCHAR *p = s, c; (c = rd16(p)); p++) if (c >= 'a' && c <= 'z') wr16(p, c - 32);
+    return s;
+}
+/* the _s forms: no terminator within len empties the string, EINVAL (22); len 0: nothing is written */
+static CDECL int tt__wcslwr_s(WCHAR *s, size_t len)
+{
+    if (!s || !len) return 22;
+    size_t n = 0;
+    while (n < len && rd16(s + n)) n++;
+    if (n == len) { wr16(s, 0); return 22; }
+    tt__wcslwr(s);
+    return 0;
+}
+static CDECL int tt__wcsupr_s(WCHAR *s, size_t len)
+{
+    if (!s || !len) return 22;
+    size_t n = 0;
+    while (n < len && rd16(s + n)) n++;
+    if (n == len) { wr16(s, 0); return 22; }
+    tt__wcsupr(s);
+    return 0;
+}
+
+/* narrow compares and case mapping: ASCII only, whatever setlocale said (msvcrt's follow the locale) */
+static inline int lower8(unsigned char c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+static CDECL int tt__memicmp(const void *a, const void *b, size_t n)
+{
+    const unsigned char *x = (const unsigned char *)a, *y = (const unsigned char *)b;
+    for (; n; n--, x++, y++) if (int d = lower8(*x) - lower8(*y)) return d;
+    return 0;
+}
+/* the difference on 64-bit, its sign on 32-bit (as Windows' ntdll) */
+static CDECL int tt__strnicmp(const char *a, const char *b, size_t n)
+{
+    for (; n; n--, a++, b++) {
+        int x = lower8((unsigned char)*a), y = lower8((unsigned char)*b);
+        if (x != y) return sizeof(void *) > sizeof(int) ? x - y : x > y ? 1 : -1;
+        if (!x) return 0;
+    }
+    return 0;
+}
+static CDECL int tt__stricmp(const char *a, const char *b) { return tt__strnicmp(a, b, (size_t)-1); }
+static CDECL int tt__strcmpi(const char *a, const char *b) { return tt__strnicmp(a, b, (size_t)-1); }
+static CDECL char *tt__strlwr(char *s)
+{
+    for (char *p = s; *p; p++) if (*p >= 'A' && *p <= 'Z') *p += 32;
+    return s;
+}
+static CDECL char *tt__strupr(char *s)
+{
+    for (char *p = s; *p; p++) if (*p >= 'a' && *p <= 'z') *p -= 32;
+    return s;
+}
+static CDECL int tt__strlwr_s(char *s, size_t len)
+{
+    if (!s || !len) return 22;
+    if (strnlen(s, len) == len) { *s = 0; return 22; }
+    tt__strlwr(s);
+    return 0;
+}
+static CDECL int tt__strupr_s(char *s, size_t len)
+{
+    if (!s || !len) return 22;
+    if (strnlen(s, len) == len) { *s = 0; return 22; }
+    tt__strupr(s);
+    return 0;
+}
+
+TT_EXPORTS("ntdll", ntdll_crt,
+    TT_X(iswctype), TT_X(iswalpha), TT_X(iswdigit), TT_X(iswlower), TT_X(iswspace), TT_X(iswxdigit),
+    TT_X(isalnum), TT_X(isalpha), TT_X(iscntrl), TT_X(isdigit), TT_X(isgraph), TT_X(islower), TT_X(isprint),
+    TT_X(ispunct), TT_X(isspace), TT_X(isupper), TT_X(isxdigit), TT_X(tolower), TT_X(toupper),
+    TT_X(towlower), TT_X(towupper), TT_X(_wcsicmp), TT_X(_wcsnicmp), TT_X(_wcslwr), TT_X(_wcsupr),
+    TT_X(iswalnum), TT_X(iswgraph), TT_X(iswprint), TT_X(_wcslwr_s), TT_X(_wcsupr_s),
+    TT_X(_stricmp), TT_X(_strcmpi), TT_X(_strnicmp), TT_X(_memicmp), TT_X(_strlwr), TT_X(_strupr),
+    TT_X(_strlwr_s), TT_X(_strupr_s))
