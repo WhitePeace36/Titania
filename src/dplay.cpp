@@ -54,6 +54,12 @@ static const GUID IID_IDirectPlay3A_     = { 0x133efe41, 0x32dc, 0x11d0, { 0x9c,
 static const GUID IID_IDirectPlay4_      = { 0x0ab1c530, 0x4745, 0x11d1, { 0xa7,0xa1,0x00,0x00,0xf8,0x03,0xab,0xfc } };
 static const GUID IID_IDirectPlay4A_     = { 0x0ab1c531, 0x4745, 0x11d1, { 0xa7,0xa1,0x00,0x00,0xf8,0x03,0xab,0xfc } };
 static const GUID DPSPGUID_TCPIP_        = { 0x36e95ee0, 0x8577, 0x11cf, { 0x96,0x0c,0x00,0x80,0xc7,0x53,0x4e,0x82 } };
+static const GUID DPSPGUID_IPX_          = { 0x685bc400, 0x9d2c, 0x11cf, { 0xa9,0xcd,0x00,0xaa,0x00,0x68,0x86,0xe3 } };
+static const GUID DPSPGUID_MODEM_        = { 0x44eaa760, 0xcb68, 0x11cf, { 0x9c,0x4e,0x00,0xa0,0xc9,0x05,0x42,0x5e } };
+static const GUID DPSPGUID_SERIAL_       = { 0x0f1d6860, 0x88d9, 0x11cf, { 0x9c,0x4e,0x00,0xa0,0xc9,0x05,0x42,0x5e } };
+static const GUID DPAID_TotalSize_       = { 0x1318f560, 0x912c, 0x11d0, { 0x9d,0xaa,0x00,0xa0,0xc9,0x0a,0x43,0xcb } };
+static const GUID DPAID_ServiceProvider_ = { 0x07d916c0, 0xe0af, 0x11cf, { 0x9c,0x4e,0x00,0xa0,0xc9,0x05,0x42,0x5e } };
+static const GUID GUID_NULL_             = { 0, 0, 0, { 0,0,0,0,0,0,0,0 } };
 
 static const GUID CLSID_DirectPlayLobby_ = { 0x2fe8f810, 0xb2a5, 0x11d0, { 0xa7,0x87,0x00,0x00,0xf8,0x03,0xab,0xfc } };
 static const GUID IID_IDirectPlayLobby_  = { 0xaf465c71, 0x9588, 0x11cf, { 0xa0,0x20,0x00,0xaa,0x00,0x61,0x57,0xac } };
@@ -104,6 +110,7 @@ constexpr HRESULT make_hr(int sev, int fac, int code) { return (HRESULT)(((uint3
 constexpr HRESULT DP_OK_                   = S_OK;
 constexpr HRESULT DPERR_ALREADYINITIALIZED_= make_hr(1, 0x877, 5);
 constexpr HRESULT DPERR_BUFFERTOOSMALL_    = make_hr(1, 0x877, 30);
+constexpr HRESULT DPERR_INVALIDFLAGS_      = make_hr(1, 0x877, 120);
 constexpr HRESULT DPERR_INVALIDOBJECT_     = make_hr(1, 0x877, 130);
 constexpr HRESULT DPERR_INVALIDPLAYER_     = make_hr(1, 0x877, 150);
 constexpr HRESULT DPERR_INVALIDGROUP_      = make_hr(1, 0x877, 155);
@@ -1311,8 +1318,13 @@ static HRESULT WINAPI dp4_EnumGroupPlayers(DP4Obj *, DWORD, GUID *, void *, void
 static HRESULT WINAPI dp4_EnumGroups(DP4Obj *, GUID *, void *, void *, DWORD) { return DP_OK_; }
 static HRESULT WINAPI dp4_EnumPlayers(DP4Obj *, GUID *, void *, void *, DWORD) { return DP_OK_; }
 static HRESULT WINAPI dp4_EnumSessions(DP4Obj *, void *, DWORD, void *, void *, DWORD) { return DP_OK_; }
-static HRESULT WINAPI dp4_GetCaps(DP4Obj *, DPCAPS_ *pcaps, DWORD)
+static HRESULT WINAPI dp4_GetCaps(DP4Obj *s, DPCAPS_ *pcaps, DWORD flags)
 {
+    if (flags & ~1u /* DPGETCAPS_GUARANTEED */) return DPERR_INVALIDFLAGS_;
+    {
+        std::lock_guard<std::mutex> l(s->mtx);
+        if (!s->initialized) return DPERR_UNINITIALIZED_;
+    }
     if (!pcaps || !tt_mem_writable(pcaps, sizeof(DPCAPS_))) return E_POINTER;
     DWORD sz = 0;
     memcpy(&sz, pcaps, sizeof(DWORD));
@@ -1446,25 +1458,56 @@ static HRESULT WINAPI dp4_SetSessionDesc(DP4Obj *s, const void *desc, DWORD) { r
 static HRESULT WINAPI dp4_AddGroupToGroup(DP4Obj *, DWORD, DWORD) { return DP_OK_; }
 static HRESULT WINAPI dp4_CreateGroupInGroup(DP4Obj *s, DWORD, DWORD *pid, void *n, void *d, DWORD sz, DWORD f) { return dp4_CreateGroup(s, pid, n, d, sz, f); }
 static HRESULT WINAPI dp4_DelGroupFromGroup(DP4Obj *, DWORD, DWORD) { return DP_OK_; }
-static HRESULT dp4_enum_conn_impl(bool unicode, void *cb, void *ctx)
+static HRESULT dp4_enum_conn_impl(bool unicode, void *cb, void *ctx, DWORD dwFlags)
 {
+    constexpr DWORD DPCONNECTION_DIRECTPLAY_      = 0x00000001u;
+    constexpr DWORD DPCONNECTION_DIRECTPLAYLOBBY_ = 0x00000002u;
     if (!cb) return E_INVALIDARG;
+    if (dwFlags & ~(DPCONNECTION_DIRECTPLAY_ | DPCONNECTION_DIRECTPLAYLOBBY_))
+        return DPERR_INVALIDFLAGS_;
+    if (dwFlags != 0 && !(dwFlags & DPCONNECTION_DIRECTPLAY_))
+        return DP_OK_;
     /* Invoke guest callback with zero locks held */
     struct DPNAME_ { DWORD dwSize, dwFlags; const void *shortName, *longName; };
-    static const char k_nameA[] = "Internet TCP/IP Connection For DirectPlay";
-    static const char16_t k_nameW[] = u"Internet TCP/IP Connection For DirectPlay";
-    DPNAME_ nm = { sizeof(DPNAME_), 0, unicode ? (const void *)k_nameW : (const void *)k_nameA,
-                   unicode ? (const void *)k_nameW : (const void *)k_nameA };
-    BYTE dummy_addr[16] = {};
+    struct SpEntry { const GUID *guid; const char *nameA; const char16_t *nameW; };
+    static const SpEntry k_sps[] = {
+        { &DPSPGUID_TCPIP_,  "Internet TCP/IP Connection For DirectPlay", u"Internet TCP/IP Connection For DirectPlay" },
+        { &DPSPGUID_IPX_,    "IPX Connection For DirectPlay",             u"IPX Connection For DirectPlay" },
+        { &DPSPGUID_MODEM_,  "Modem Connection For DirectPlay",           u"Modem Connection For DirectPlay" },
+        { &DPSPGUID_SERIAL_, "Serial Connection For DirectPlay",          u"Serial Connection For DirectPlay" },
+    };
     typedef BOOL (WINAPI *EnumConnCb)(const GUID *, void *, DWORD, const DPNAME_ *, DWORD, void *);
-    ((EnumConnCb)cb)(&DPSPGUID_TCPIP_, dummy_addr, sizeof(dummy_addr), &nm, 0, ctx);
+    for (const SpEntry &sp : k_sps) {
+        DPNAME_ nm = { sizeof(DPNAME_), 0,
+                       unicode ? (const void *)sp.nameW : (const void *)sp.nameA,
+                       unicode ? (const void *)sp.nameW : (const void *)sp.nameA };
+        /* Standard 80-byte compound address: DPAID_TotalSize(4) + DPAID_ServiceProvider(16) + GUID_NULL(0) */
+        BYTE conn[80] = {};
+        DWORD total_sz = 80, sz4 = 4, sz16 = 16, sz0 = 0;
+        BYTE *p = conn;
+        memcpy(p, &DPAID_TotalSize_, 16);       p += 16;
+        memcpy(p, &sz4, 4);                     p += 4;
+        memcpy(p, &total_sz, 4);                p += 4;
+        memcpy(p, &DPAID_ServiceProvider_, 16); p += 16;
+        memcpy(p, &sz16, 4);                    p += 4;
+        memcpy(p, sp.guid, 16);                 p += 16;
+        memcpy(p, &GUID_NULL_, 16);             p += 16;
+        memcpy(p, &sz0, 4);                     p += 4;
+        if (!((EnumConnCb)cb)(sp.guid, conn, sizeof(conn), &nm, DPCONNECTION_DIRECTPLAY_, ctx))
+            break;
+    }
     return DP_OK_;
 }
-static HRESULT WINAPI dp4_EnumConnectionsW(DP4Obj *, const GUID *, void *cb, void *ctx, DWORD) { return dp4_enum_conn_impl(true, cb, ctx); }
-static HRESULT WINAPI dp4a_EnumConnectionsA(void *, const GUID *, void *cb, void *ctx, DWORD) { return dp4_enum_conn_impl(false, cb, ctx); }
+static HRESULT WINAPI dp4_EnumConnectionsW(DP4Obj *, const GUID *, void *cb, void *ctx, DWORD dwFlags) { return dp4_enum_conn_impl(true, cb, ctx, dwFlags); }
+static HRESULT WINAPI dp4a_EnumConnectionsA(void *, const GUID *, void *cb, void *ctx, DWORD dwFlags) { return dp4_enum_conn_impl(false, cb, ctx, dwFlags); }
 static HRESULT WINAPI dp4_EnumGroupsInGroup(DP4Obj *, DWORD, GUID *, void *, void *, DWORD) { return DP_OK_; }
 static HRESULT WINAPI dp4_GetGroupConnSettings(DP4Obj *, DWORD, DWORD, void *, DWORD *p) { if (p && tt_mem_writable(p, 4)) *p = 0; return DP_OK_; }
-static HRESULT WINAPI dp4_InitConnection(DP4Obj *s, void *, DWORD) { return dp4_Initialize(s, &DPSPGUID_TCPIP_); }
+static HRESULT WINAPI dp4_InitConnection(DP4Obj *s, void *conn, DWORD flags)
+{
+    if (!conn) return E_INVALIDARG;
+    if (flags != 0) return DPERR_INVALIDFLAGS_;
+    return dp4_Initialize(s, &DPSPGUID_TCPIP_);
+}
 static HRESULT WINAPI dp4_SecureOpen(DP4Obj *s, const void *d, DWORD f, const void *, const void *) { return dp4_Open(s, d, f); }
 static HRESULT WINAPI dp4_SendChat(DP4Obj *, DWORD, DWORD, DWORD, void *) { return DP_OK_; }
 static HRESULT WINAPI dp4_SetGroupConnSettings(DP4Obj *, DWORD, DWORD, void *) { return DP_OK_; }
@@ -1698,7 +1741,40 @@ static HRESULT WINAPI dpl_RunApplication(DPLobbyObj *, DWORD, DWORD *, void *, H
 static HRESULT WINAPI dpl_SendLobbyMsg(DPLobbyObj *, DWORD, DWORD, void *, DWORD) { return DPERR_NOTLOBBIED_; }
 static HRESULT WINAPI dpl_SetConnSettings(DPLobbyObj *, DWORD, DWORD, void *) { return DPERR_NOTLOBBIED_; }
 static HRESULT WINAPI dpl_SetLobbyMsgEvent(DPLobbyObj *, DWORD, DWORD, HANDLE) { return DPERR_NOTLOBBIED_; }
-static HRESULT WINAPI dpl_CreateCompoundAddr(DPLobbyObj *, const void *, DWORD, void *, DWORD *p) { if (p && tt_mem_writable(p, 4)) *p = 0; return DP_OK_; }
+static HRESULT WINAPI dpl_CreateCompoundAddr(DPLobbyObj *, const void *elems_raw, DWORD count, void *addr, DWORD *psz)
+{
+    if (!psz || !tt_mem_writable(psz, sizeof(DWORD))) return E_INVALIDARG;
+    if (!elems_raw || count == 0 || count > 256u) return E_INVALIDARG;
+    struct DPCOMPOUNDADDRESSELEMENT_ { GUID guidDataType; DWORD dwDataSize; void *lpData; };
+    if (!tt_mem_readable(elems_raw, (size_t)count * sizeof(DPCOMPOUNDADDRESSELEMENT_))) return E_INVALIDARG;
+    const auto *elems = (const DPCOMPOUNDADDRESSELEMENT_ *)elems_raw;
+    uint64_t need = 24ull; /* DPAID_TotalSize chunk (16 + 4 + 4) */
+    for (DWORD i = 0; i < count; ++i) {
+        if (elems[i].dwDataSize > 0x100000u) return E_INVALIDARG;
+        if (elems[i].dwDataSize > 0 && (!elems[i].lpData || !tt_mem_readable(elems[i].lpData, elems[i].dwDataSize)))
+            return E_INVALIDARG;
+        need += 20ull + (uint64_t)elems[i].dwDataSize;
+        if (need > 0x100000ull) return E_INVALIDARG;
+    }
+    DWORD have = *psz;
+    *psz = (DWORD)need;
+    if (!addr || have < (DWORD)need) return DPERR_BUFFERTOOSMALL_;
+    if (!tt_mem_writable(addr, (size_t)need)) return E_INVALIDARG;
+    BYTE *p = (BYTE *)addr;
+    DWORD sz4 = 4, total = (DWORD)need;
+    memcpy(p, &DPAID_TotalSize_, 16); p += 16;
+    memcpy(p, &sz4, 4);               p += 4;
+    memcpy(p, &total, 4);             p += 4;
+    for (DWORD i = 0; i < count; ++i) {
+        memcpy(p, &elems[i].guidDataType, 16); p += 16;
+        memcpy(p, &elems[i].dwDataSize, 4);    p += 4;
+        if (elems[i].dwDataSize > 0) {
+            memcpy(p, elems[i].lpData, elems[i].dwDataSize);
+            p += elems[i].dwDataSize;
+        }
+    }
+    return DP_OK_;
+}
 static HRESULT WINAPI dpl_ConnectEx(DPLobbyObj *, DWORD, const GUID *, void **pp, void *) { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return DPERR_NOTLOBBIED_; }
 static HRESULT WINAPI dpl_RegApp(DPLobbyObj *, DWORD, void *) { return DP_OK_; }
 static HRESULT WINAPI dpl_UnregApp(DPLobbyObj *, DWORD, const GUID *) { return DP_OK_; }

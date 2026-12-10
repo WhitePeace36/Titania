@@ -4772,9 +4772,16 @@ static HRESULT WINAPI tt_avifil32_DllUnregisterServer(void) { return S_OK; }
 
 /* ================================================================== Lifecycle exports */
 
+static thread_local LONG tl_avifile_ole_inits = 0;
+
 static void WINAPI tt_AVIFileInit(void)
 {
     __atomic_add_fetch(&g_init_count, 1, __ATOMIC_ACQ_REL);
+    typedef HRESULT (WINAPI *ole_init_fn)(void *);
+    ole_init_fn fn = (ole_init_fn)tt_builtin_lookup("ole32", "OleInitialize");
+    if (fn && fn(nullptr) >= 0) {
+        tl_avifile_ole_inits++;
+    }
 }
 
 static void WINAPI tt_AVIFileExit(void)
@@ -4783,6 +4790,12 @@ static void WINAPI tt_AVIFileExit(void)
     while (cur > 0) {
         if (__atomic_compare_exchange_n(&g_init_count, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
             break;
+    }
+    if (tl_avifile_ole_inits > 0) {
+        tl_avifile_ole_inits--;
+        typedef void (WINAPI *ole_uninit_fn)(void);
+        ole_uninit_fn fn = (ole_uninit_fn)tt_builtin_lookup("ole32", "OleUninitialize");
+        if (fn) fn();
     }
 }
 

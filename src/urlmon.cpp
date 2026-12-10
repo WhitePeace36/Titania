@@ -1462,10 +1462,6 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u)
                 if (canon) host = u16_lower_ascii(host);
                 has_host = !host.empty();
             }
-
-            /* Hierarchical http/https/ftp require non-empty host */
-            if (!has_host && (scheme_id == URL_SCHEME_HTTP_ || scheme_id == URL_SCHEME_HTTPS_ || scheme_id == URL_SCHEME_FTP_))
-                return E_INVALIDARG_;
         }
 
         std::u16string pq = rest.substr(auth_end);
@@ -3826,9 +3822,16 @@ HRESULT combine_uris_impl(IUri_ *base, IUri_ *rel, DWORD dwCombineFlags, IUri_ *
     DWORD def_port = 0;
     bool has_def_port = default_port_for_scheme(sid, &def_port);
 
+    std::u16string b_abs;
+    bool b_has_slashes = false;
+    if (b_has_scheme && (iuri_get_str(base, Uri_PROPERTY_ABSOLUTE_URI_, b_abs) || iuri_get_str(base, Uri_PROPERTY_DISPLAY_URI_, b_abs))) {
+        if (b_abs.size() >= b_scheme.size() + 3 && b_abs.compare(b_scheme.size(), 3, u"://") == 0)
+            b_has_slashes = true;
+    }
+
     std::u16string out;
     if (b_has_scheme) { out += t_scheme; out.push_back(':'); }
-    bool use_slashes = t_has_host || (b_has_scheme && sid == URL_SCHEME_FILE_);
+    bool use_slashes = t_has_host || b_has_slashes || (b_has_scheme && sid == URL_SCHEME_FILE_);
     if (use_slashes) {
         out += u"//";
         if (t_has_user || t_has_pass) {
@@ -5104,8 +5107,10 @@ static WINAPI HRESULT tt_CreateURLMonikerEx(ttcom::IMoniker *pMkCtx, const WCHAR
         if (FAILED(hr) || !final_uri) return FAILED(hr) ? hr : MK_E_SYNTAX_;
     }
 
-    *ppmk = new UrlMoniker(final_uri);
+    UrlMoniker *mk = new (std::nothrow) UrlMoniker(final_uri);
     final_uri->Release();
+    if (!mk) return E_OUTOFMEMORY;
+    *ppmk = mk;
     return S_OK;
 }
 
@@ -5136,8 +5141,10 @@ static WINAPI HRESULT tt_CreateURLMonikerEx2(ttcom::IMoniker *pMkCtx, IUri_ *pUr
         final_uri->AddRef();
     }
 
-    *ppmk = new UrlMoniker(final_uri);
+    UrlMoniker *mk = new (std::nothrow) UrlMoniker(final_uri);
     final_uri->Release();
+    if (!mk) return E_OUTOFMEMORY;
+    *ppmk = mk;
     return S_OK;
 }
 

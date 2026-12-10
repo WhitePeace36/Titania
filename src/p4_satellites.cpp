@@ -14,6 +14,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "com_moniker.h"
 #include "oleauto.h"
 #include "wmi_internal.h"
 #include <ctype.h>
@@ -396,6 +397,9 @@ TT_GUID(IID_ISMTPTransport_,       0x83303520, 0x4182, 0x11d1, 0xaa, 0x67, 0x00,
 TT_GUID(IID_IPOP3Transport_,       0x20eec340, 0x430f, 0x11d1, 0xaa, 0x68, 0x00, 0x60, 0xb0, 0xec, 0x02, 0x7b);
 TT_GUID(IID_IIMAPTransport_,       0x74fe62f4, 0x814f, 0x11d1, 0x8a, 0x7e, 0x00, 0xc0, 0x4f, 0xb9, 0x51, 0xf3);
 TT_GUID(IID_INNTPTransport_,       0x4a16043f, 0x676d, 0x11d2, 0x99, 0x4e, 0x00, 0xc0, 0x4f, 0xa3, 0x09, 0xd4);
+TT_GUID(IID_IInternetProtocolRoot_,0x79eac9e3, 0xbaf9, 0x11ce, 0x8c, 0x82, 0x00, 0xaa, 0x00, 0x4b, 0xa9, 0x0b);
+TT_GUID(IID_IInternetProtocol_,    0x79eac9e4, 0xbaf9, 0x11ce, 0x8c, 0x82, 0x00, 0xaa, 0x00, 0x4b, 0xa9, 0x0b);
+TT_GUID(IID_IInternetProtocolInfo_,0x79eac9ec, 0xbaf9, 0x11ce, 0x8c, 0x82, 0x00, 0xaa, 0x00, 0x4b, 0xa9, 0x0b);
 TT_GUID(IID_IClassFactory_,        0x00000001, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 
 struct SatFileTime { DWORD dwLowDateTime; DWORD dwHighDateTime; };
@@ -2090,6 +2094,210 @@ static HRESULT create_inetcomm_service(const GUID &iid, void **ppv)
     return hr;
 }
 
+static bool u16_starts_with_ci(const std::u16string &s, const char *pfx)
+{
+    size_t n = strlen(pfx);
+    if (s.size() < n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        char16_t c = s[i];
+        if (c >= 'A' && c <= 'Z') c = (char16_t)(c + ('a' - 'A'));
+        if (c != (char16_t)(unsigned char)pfx[i]) return false;
+    }
+    return true;
+}
+
+static bool sat_read_u16(LPCWSTR ws, std::u16string &out, size_t max_chars = 32768)
+{
+    out.clear();
+    if (!ws) return false;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(ws, max_chars, &len)) return false;
+    out.assign((const char16_t *)ws, len);
+    return true;
+}
+
+struct IInternetProtocol_sat : tt::IUnknown {
+    virtual HRESULT WINAPI Start(LPCWSTR szUrl, void *pOIProtSink, void *pOIBindInfo, DWORD grfPI, ULONG_PTR dwReserved) = 0;
+    virtual HRESULT WINAPI Continue(void *pProtocolData) = 0;
+    virtual HRESULT WINAPI Abort(HRESULT hrReason, DWORD dwOptions) = 0;
+    virtual HRESULT WINAPI Terminate(DWORD dwOptions) = 0;
+    virtual HRESULT WINAPI Suspend() = 0;
+    virtual HRESULT WINAPI Resume() = 0;
+    virtual HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) = 0;
+    virtual HRESULT WINAPI Seek(int64_t dlibMove, DWORD dwOrigin, uint64_t *plibNewPosition) = 0;
+    virtual HRESULT WINAPI LockRequest(DWORD dwOptions) = 0;
+    virtual HRESULT WINAPI UnlockRequest() = 0;
+};
+
+struct IInternetProtocolInfo_sat : tt::IUnknown {
+    virtual HRESULT WINAPI ParseUrl(LPCWSTR pwzUrl, DWORD ParseAction, DWORD dwParseFlags, LPWSTR pwzResult, DWORD cchResult, DWORD *pcchResult, DWORD dwReserved) = 0;
+    virtual HRESULT WINAPI CombineUrl(LPCWSTR pwzBaseUrl, LPCWSTR pwzRelativeUrl, DWORD dwCombineFlags, LPWSTR pwzResult, DWORD cchResult, DWORD *pcchResult, DWORD dwReserved) = 0;
+    virtual HRESULT WINAPI CompareUrl(LPCWSTR pwzUrl1, LPCWSTR pwzUrl2, DWORD dwCompareFlags) = 0;
+    virtual HRESULT WINAPI QueryInfo(LPCWSTR pwzUrl, DWORD QueryOption, DWORD dwQueryFlags, void *pBuffer, DWORD cbBuffer, DWORD *pcbBuf, DWORD dwReserved) = 0;
+};
+
+struct MimeHtmlProtocolImpl {
+    static constexpr HRESULT INET_E_USE_DEFAULT_PROTOCOLHANDLER_ = (HRESULT)0x800C0011;
+    std::atomic<ULONG> ref_{1};
+    tt::IUnknown *outer_;
+
+    struct InnerUnk final : tt::IUnknown {
+        MimeHtmlProtocolImpl *owner_;
+        explicit InnerUnk(MimeHtmlProtocolImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+            HRESULT err = E_POINTER;
+            const GUID *piid = sat_probe_qi(riid, ppv, &err);
+            if (!piid) return err;
+            if (*piid == IID_IUnknown) {
+                owner_->ref_.fetch_add(1);
+                *ppv = static_cast<tt::IUnknown *>(this);
+                return S_OK;
+            }
+            if (*piid == IID_IInternetProtocolRoot_ || *piid == IID_IInternetProtocol_) {
+                if (owner_->outer_) owner_->outer_->AddRef(); else owner_->ref_.fetch_add(1);
+                *ppv = static_cast<IInternetProtocol_sat *>(&owner_->proto_);
+                return S_OK;
+            }
+            if (*piid == IID_IInternetProtocolInfo_) {
+                if (owner_->outer_) owner_->outer_->AddRef(); else owner_->ref_.fetch_add(1);
+                *ppv = static_cast<IInternetProtocolInfo_sat *>(&owner_->info_);
+                return S_OK;
+            }
+            *ppv = nullptr;
+            return E_NOINTERFACE;
+        }
+        ULONG WINAPI AddRef() override { return owner_->ref_.fetch_add(1) + 1; }
+        ULONG WINAPI Release() override {
+            ULONG r = owner_->ref_.fetch_sub(1) - 1;
+            if (r == 0) delete owner_;
+            return r;
+        }
+    };
+
+    struct ProtoIface final : IInternetProtocol_sat {
+        MimeHtmlProtocolImpl *owner_;
+        explicit ProtoIface(MimeHtmlProtocolImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+            return owner_->outer_ ? owner_->outer_->QueryInterface(riid, ppv) : owner_->inner_.QueryInterface(riid, ppv);
+        }
+        ULONG WINAPI AddRef() override { return owner_->outer_ ? owner_->outer_->AddRef() : owner_->inner_.AddRef(); }
+        ULONG WINAPI Release() override { return owner_->outer_ ? owner_->outer_->Release() : owner_->inner_.Release(); }
+        HRESULT WINAPI Start(LPCWSTR, void *, void *, DWORD, ULONG_PTR) override { return (HRESULT)0x800C0005; /* INET_E_RESOURCE_NOT_FOUND */ }
+        HRESULT WINAPI Continue(void *) override { return S_OK; }
+        HRESULT WINAPI Abort(HRESULT, DWORD) override { return S_OK; }
+        HRESULT WINAPI Terminate(DWORD) override { return S_OK; }
+        HRESULT WINAPI Suspend() override { return E_NOTIMPL; }
+        HRESULT WINAPI Resume() override { return E_NOTIMPL; }
+        HRESULT WINAPI Read(void *, ULONG, ULONG *pcbRead) override {
+            if (pcbRead && tt_mem_writable(pcbRead, sizeof(ULONG))) *pcbRead = 0;
+            return S_FALSE;
+        }
+        HRESULT WINAPI Seek(int64_t, DWORD, uint64_t *plibNewPosition) override {
+            if (plibNewPosition && tt_mem_writable(plibNewPosition, sizeof(uint64_t))) *plibNewPosition = 0;
+            return E_NOTIMPL;
+        }
+        HRESULT WINAPI LockRequest(DWORD) override { return S_OK; }
+        HRESULT WINAPI UnlockRequest() override { return S_OK; }
+    };
+
+    struct InfoIface final : IInternetProtocolInfo_sat {
+        MimeHtmlProtocolImpl *owner_;
+        explicit InfoIface(MimeHtmlProtocolImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+            return owner_->outer_ ? owner_->outer_->QueryInterface(riid, ppv) : owner_->inner_.QueryInterface(riid, ppv);
+        }
+        ULONG WINAPI AddRef() override { return owner_->outer_ ? owner_->outer_->AddRef() : owner_->inner_.AddRef(); }
+        ULONG WINAPI Release() override { return owner_->outer_ ? owner_->outer_->Release() : owner_->inner_.Release(); }
+        HRESULT WINAPI ParseUrl(LPCWSTR pwzUrl, DWORD ParseAction, DWORD, LPWSTR pwzResult, DWORD cchResult, DWORD *pcchResult, DWORD) override {
+            if (pcchResult && !tt_mem_writable(pcchResult, sizeof(DWORD))) return E_POINTER;
+            if (ParseAction == 1 /* PARSE_CANONICALIZE */) return INET_E_USE_DEFAULT_PROTOCOLHANDLER_;
+            if (ParseAction == 17 /* PARSE_SECURITY_DOMAIN */) return E_FAIL;
+            if (ParseAction == 3 /* PARSE_SECURITY_URL */) {
+                std::u16string url;
+                if (!sat_read_u16(pwzUrl, url)) return E_INVALIDARG;
+                if (!u16_starts_with_ci(url, "mhtml:")) return E_FAIL;
+                std::u16string inner = url.substr(6);
+                if (u16_starts_with_ci(inner, "mhtml:")) return E_FAIL;
+                size_t bang = inner.find('!');
+                if (bang != std::u16string::npos) inner.resize(bang);
+                if (u16_starts_with_ci(inner, "file://") && !u16_starts_with_ci(inner, "file:///")) {
+                    std::u16string tail = inner.substr(7);
+                    for (char16_t &c : tail) if (c == '\\') c = '/';
+                    if (tail.size() >= 2 && ((tail[0] >= 'A' && tail[0] <= 'Z') || (tail[0] >= 'a' && tail[0] <= 'z')) && tail[1] == ':')
+                        inner = u"file:///" + tail;
+                    else
+                        inner = u"file://" + tail;
+                }
+                if (pcchResult) *pcchResult = (DWORD)(inner.size() + 1);
+                if (!pwzResult || cchResult <= inner.size()) return S_FALSE;
+                if (!tt_mem_writable(pwzResult, (inner.size() + 1) * sizeof(WCHAR))) return E_POINTER;
+                memcpy(pwzResult, inner.c_str(), (inner.size() + 1) * sizeof(WCHAR));
+                return S_OK;
+            }
+            return INET_E_USE_DEFAULT_PROTOCOLHANDLER_;
+        }
+        HRESULT WINAPI CombineUrl(LPCWSTR pwzBaseUrl, LPCWSTR pwzRelativeUrl, DWORD, LPWSTR pwzResult, DWORD cchResult, DWORD *pcchResult, DWORD) override {
+            if (pcchResult && !tt_mem_writable(pcchResult, sizeof(DWORD))) return E_POINTER;
+            std::u16string base, rel;
+            if (!sat_read_u16(pwzBaseUrl, base) || !sat_read_u16(pwzRelativeUrl, rel)) return E_INVALIDARG;
+            if (!u16_starts_with_ci(base, "mhtml:")) {
+                if (pcchResult) *pcchResult = 0;
+                return E_FAIL;
+            }
+            std::u16string base_doc = u"mhtml:" + base.substr(6);
+            size_t bang = base_doc.find('!');
+            if (bang != std::u16string::npos) base_doc.resize(bang);
+            std::u16string res;
+            if (rel.empty()) {
+                res = base_doc;
+            } else if (u16_starts_with_ci(rel, "mhtml:")) {
+                std::u16string tail = rel.substr(6);
+                if (tail.find('!') != std::u16string::npos) res = u"mhtml:" + tail;
+                else res = tail;
+            } else {
+                res = base_doc + u"!x-usc:" + rel;
+            }
+            if (!pwzResult || cchResult <= res.size()) {
+                if (pcchResult) *pcchResult = 0;
+                return E_FAIL;
+            }
+            if (!tt_mem_writable(pwzResult, (res.size() + 1) * sizeof(WCHAR))) return E_POINTER;
+            memcpy(pwzResult, res.c_str(), (res.size() + 1) * sizeof(WCHAR));
+            if (pcchResult) *pcchResult = (DWORD)res.size();
+            return S_OK;
+        }
+        HRESULT WINAPI CompareUrl(LPCWSTR, LPCWSTR, DWORD) override { return INET_E_USE_DEFAULT_PROTOCOLHANDLER_; }
+        HRESULT WINAPI QueryInfo(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD *, DWORD) override { return INET_E_USE_DEFAULT_PROTOCOLHANDLER_; }
+    };
+
+    InnerUnk   inner_;
+    ProtoIface proto_;
+    InfoIface  info_;
+
+    explicit MimeHtmlProtocolImpl(tt::IUnknown *outer) : outer_(outer), inner_(this), proto_(this), info_(this) {}
+};
+
+static HRESULT create_mime_html_protocol_agg(tt::IUnknown *pOuter, const GUID &riid, void **ppv)
+{
+    HRESULT err = E_POINTER;
+    const GUID *piid = sat_probe_qi(riid, ppv, &err);
+    if (!piid) return err;
+    *ppv = nullptr;
+    if (pOuter) {
+        if (!(*piid == IID_IUnknown)) return (HRESULT)0x80040110; /* CLASS_E_NOAGGREGATION */
+        if (!sat_stream_vtable_ok(pOuter, 2)) return E_INVALIDARG;
+    }
+    MimeHtmlProtocolImpl *obj = new (std::nothrow) MimeHtmlProtocolImpl(pOuter);
+    if (!obj) return E_OUTOFMEMORY;
+    if (pOuter) {
+        *ppv = static_cast<tt::IUnknown *>(&obj->inner_);
+        return S_OK;
+    }
+    HRESULT hr = obj->inner_.QueryInterface(*piid, ppv);
+    obj->inner_.Release();
+    return hr;
+}
+
 static HRESULT create_inetcomm_object(const GUID &clsid, const GUID &riid, void **ppv)
 {
     HRESULT err = E_POINTER;
@@ -2097,6 +2305,9 @@ static HRESULT create_inetcomm_object(const GUID &clsid, const GUID &riid, void 
     if (!piid) return err;
     *ppv = nullptr;
     if (!is_known_inetcomm_clsid(clsid)) return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
+    if (clsid == CLSID_MimeHtmlProtocol_) {
+        return create_mime_html_protocol_agg(nullptr, *piid, ppv);
+    }
     if (clsid == CLSID_IVirtualStream_) {
         VirtualStreamImpl *s = new (std::nothrow) VirtualStreamImpl();
         if (!s) return E_OUTOFMEMORY;
@@ -2173,6 +2384,7 @@ struct GenericClassFactory final : IClassFactory_sat {
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
     HRESULT WINAPI CreateInstance(tt::IUnknown *pOuter, const GUID &riid, void **ppv) override {
+        if (clsid_ == CLSID_MimeHtmlProtocol_) return create_mime_html_protocol_agg(pOuter, riid, ppv);
         if (pOuter) return (HRESULT)0x80040110; /* CLASS_E_NOAGGREGATION */
         return fn_(clsid_, riid, ppv);
     }
@@ -2972,7 +3184,7 @@ TT_COM_CLASS(IRangeList,          CLSID_IRangeList_,          create_inetcomm_fo
 TT_COM_CLASS(ISMTPTransport,      CLSID_ISMTPTransport_,      create_inetcomm_for<&CLSID_ISMTPTransport_>)
 TT_COM_CLASS(ISMTPTransport2,     CLSID_ISMTPTransport2_,     create_inetcomm_for<&CLSID_ISMTPTransport2_>)
 TT_COM_CLASS(IVirtualStream,      CLSID_IVirtualStream_,      create_inetcomm_for<&CLSID_IVirtualStream_>)
-TT_COM_CLASS(MimeHtmlProtocol,    CLSID_MimeHtmlProtocol_,    create_inetcomm_for<&CLSID_MimeHtmlProtocol_>)
+TT_COM_CLASS_AGG(MimeHtmlProtocol, CLSID_MimeHtmlProtocol_, create_mime_html_protocol_agg)
 TT_COM_CLASS(StillImage,          CLSID_StillImage_,          [](const GUID &riid, void **ppv){ return create_still_image(CLSID_StillImage_, riid, ppv); })
 TT_COM_CLASS(WiaDevMgr,           CLSID_WiaDevMgr_,           create_wia_devmgr)
 
@@ -3883,11 +4095,55 @@ static WINAPI HRESULT tt_MimeGetAddressFormatW(void *pAdrTable, void *hAddress, 
 
 static WINAPI HRESULT tt_MimeOleObjectFromMoniker(DWORD dwBindCtx, void *pmkOriginal, void *pBindCtx, const GUID *riid, void **ppvObject, void **ppmkNew)
 {
-    (void)dwBindCtx; (void)pBindCtx;
-    if (ppmkNew && tt_mem_writable(ppmkNew, sizeof(void *))) *ppmkNew = nullptr;
-    if (!pmkOriginal || !riid || !ppvObject || !tt_mem_writable(ppvObject, sizeof(void *))) return E_INVALIDARG;
+    (void)dwBindCtx;
+    if (ppmkNew) {
+        if (!tt_mem_writable(ppmkNew, sizeof(void *))) return E_POINTER;
+        *ppmkNew = nullptr;
+    }
+    if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(void *))) return E_POINTER;
     *ppvObject = nullptr;
-    return (HRESULT)0x800401E4; /* MK_E_SYNTAX */
+    if (!pmkOriginal || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    if (!sat_stream_vtable_ok(pmkOriginal, 20)) return E_INVALIDARG;
+
+    WCHAR *disp = nullptr;
+    HRESULT hr = ((ttcom::IMoniker *)pmkOriginal)->GetDisplayName((ttcom::IBindCtx *)pBindCtx, nullptr, &disp);
+    if (FAILED(hr) || !disp) return FAILED(hr) ? hr : E_FAIL;
+
+    std::u16string orig;
+    bool ok_str = sat_read_u16(disp, orig);
+    auto cofree = sat_api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
+    if (cofree) cofree(disp);
+    if (!ok_str) return E_INVALIDARG;
+
+    std::u16string mhtml_url;
+    if (u16_starts_with_ci(orig, "mhtml:")) {
+        mhtml_url = orig;
+    } else if (u16_starts_with_ci(orig, "file:///")) {
+        std::u16string tail = orig.substr(8);
+        for (char16_t &c : tail) if (c == '/') c = '\\';
+        mhtml_url = u"mhtml:file://" + tail;
+    } else if (u16_starts_with_ci(orig, "file://")) {
+        std::u16string tail = orig.substr(7);
+        for (char16_t &c : tail) if (c == '/') c = '\\';
+        mhtml_url = u"mhtml:file://" + tail;
+    } else {
+        mhtml_url = u"mhtml:" + orig;
+    }
+
+    auto create_url_mon = sat_api<HRESULT (WINAPI *)(void *, const WCHAR *, void **)>("urlmon", "CreateURLMoniker");
+    if (!create_url_mon) return (HRESULT)0x8000FFFF; /* E_UNEXPECTED */
+    void *new_mk = nullptr;
+    hr = create_url_mon(nullptr, (const WCHAR *)mhtml_url.c_str(), &new_mk);
+    if (FAILED(hr) || !new_mk) return FAILED(hr) ? hr : (HRESULT)0x800401E4;
+
+    hr = create_inetcomm_object(CLSID_IMimeMessage_, *riid, ppvObject);
+    if (FAILED(hr)) {
+        ((tt::IUnknown *)new_mk)->Release();
+        return hr;
+    }
+    if (ppmkNew) *ppmkNew = new_mk;
+    else ((tt::IUnknown *)new_mk)->Release();
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_inetcomm_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)

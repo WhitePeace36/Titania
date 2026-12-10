@@ -1325,11 +1325,28 @@ Node *new_task_tree(void)
 
 struct TaskDefinition final : Part<TaskDefinition, ITaskDefinition_> {
     static const GUID &iid() { return IID_ITaskDefinition_; }
+    TriggerCollection *triggers_ = nullptr;
     explicit TaskDefinition(Node *task) : Part(task, "") { node_unref(task); }   /* adopts the tree's reference */
+    ~TaskDefinition() { if (triggers_) triggers_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return part_qi(iid, out, { &IID_IDispatch_, &IID_ITaskDefinition_ }); }
     HRESULT WINAPI get_RegistrationInfo(IRegistrationInfo_ **out) override { if (!out) return E_POINTER; *out = new RegistrationInfo(p.root, "RegistrationInfo/"); return S_OK; }
     HRESULT WINAPI put_RegistrationInfo(IRegistrationInfo_ *v) override { return copy_part(v, p.root, "RegistrationInfo"); }
-    HRESULT WINAPI get_Triggers(ITriggerCollection_ **out) override { if (!out) return E_POINTER; *out = new TriggerCollection(p.root, ""); return S_OK; }
+    HRESULT WINAPI get_Triggers(ITriggerCollection_ **out) override
+    {
+        if (!out) return E_POINTER;
+        TriggerCollection *tc = nullptr;
+        {
+            tt::ScopedLock l(tree_lock);
+            if (!triggers_) {
+                triggers_ = new (std::nothrow) TriggerCollection(p.root, "");
+                if (!triggers_) { *out = nullptr; return E_OUTOFMEMORY; }
+            }
+            tc = triggers_;
+        }
+        tc->AddRef();
+        *out = tc;
+        return S_OK;
+    }
     HRESULT WINAPI put_Triggers(ITriggerCollection_ *v) override
     {
         PartRef *sp;
@@ -1897,7 +1914,10 @@ HRESULT ts::register_task(const std::string &base, const std::string &name, Node
     if (logon < 0 || logon > 6) return E_INVALIDARG;
     if (!valid_sddl(sd)) return E_INVALIDARG;
     std::string n = name;
-    if (n.empty()) n = new_guid();   /* no name: Windows names the task after a new GUID */
+    if (n.empty()) {
+        if (base != "\\") return E_INVALIDARG;
+        n = new_guid();   /* no name: Windows names the task after a new GUID (root folder only) */
+    }
     std::vector<std::string> p;
     if (HRESULT hr = split_path(base, n, &p)) return hr;
     if (p.empty()) return E_ACCESSDENIED_;
