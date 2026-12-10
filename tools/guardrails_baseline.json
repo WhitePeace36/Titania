@@ -1408,9 +1408,6 @@
     "src/user32_input.cpp": [
       "tt_GetClipCursor"
     ],
-    "src/user32_misc.cpp": [
-      "tt_CharNextW"
-    ],
     "src/user32_msg.cpp": [
       "tt_TitaniaDmabufTest",
       "tt_TitaniaWlTestCompose"
