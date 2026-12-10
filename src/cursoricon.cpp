@@ -1020,6 +1020,20 @@ bool tt_cursoricon_pixels(HICON h, std::vector<uint32_t> &premul, int *w, int *h
     pthread_mutex_unlock(&icons_lock);
     return ok;
 }
+/* IDI_APPLICATION (the system's "some application" icon, or a CopyImage/LoadImage copy of it):
+ * wlhints.cpp leaves the desktop entry's icon instead of sending this stock picture (rev-590 M3) */
+bool tt_cursoricon_is_application(HICON h)
+{
+    uintptr_t v = (uintptr_t)h;
+    if (v == 32512) return true;
+    if (v < ICON_BASE || (v - ICON_BASE) % 4) return false;
+    size_t i = (v - ICON_BASE) / 4;
+    pthread_mutex_lock(&icons_lock);
+    icon_obj *o = i < icons.size() ? icons[i] : nullptr;
+    bool app = o && o->is_icon && !o->module && o->res_id == 32512;
+    pthread_mutex_unlock(&icons_lock);
+    return app;
+}
 uint64_t tt_cursoricon_epoch(void) { return icon_epoch.load(std::memory_order_acquire); }
 uint64_t tt_cursoricon_gen(HCURSOR c)
 {

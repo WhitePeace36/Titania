@@ -45,7 +45,7 @@ static tt_wl_icon_image scaled(const tt_wl_icon_image &s, int d)
     }
     return r;
 }
-HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int cy, UINT flags);   /* cursoricon.cpp */
+bool tt_cursoricon_is_application(HICON h);   /* cursoricon.cpp */
 /* the images for the toplevel from its icons (none: the default icon) */
 static std::vector<tt_wl_icon_image> icon_images(tt_window *w)
 {
@@ -56,7 +56,7 @@ static std::vector<tt_wl_icon_image> icon_images(tt_window *w)
     for (HICON h : { big, small }) {
         src_image s;
         /* the system's "some application" picture says less than the program's desktop entry */
-        if (h && h == tt_cursoricon_load(nullptr, (LPCWSTR)32512 /* IDI_APPLICATION */, 1, 0, 0, 0x8040 /* LR_SHARED | LR_DEFAULTSIZE */)) continue;
+        if (h && tt_cursoricon_is_application(h)) continue;
         if (h && tt_cursoricon_pixels(h, s.px, &s.w, &s.h) && s.w <= 1024 && s.h <= 1024) {
             tt_wl_icon_image q = squared(s);
             bool dup = false;

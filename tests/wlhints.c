@@ -982,6 +982,16 @@ static void test_icon_wayland(void)
     CHECK(hints(plain, 2) >= 1 && (DWORD)hints(plain, 0x118) == 0xFF102030);
     SETICON(plain, ICON_SMALL, NULL);                        /* back to the default icon: one more request */
     CHECK(hints(plain, 2) == 0 && hints(plain, 3) == 2);
+    /* rev-590 M3: IDI_APPLICATION (including CopyImage small2 and unshared LoadImage) stays skipped */
+    SETICON(plain, ICON_BIG, LoadIconW(NULL, MAKEINTRESOURCEW(32512)));
+    CHECK(hints(plain, 2) == 0);
+    SETICON(plain, ICON_BIG, NULL);
+    HICON app16 = (HICON)LoadImageW(NULL, MAKEINTRESOURCEW(32512), IMAGE_ICON, 16, 16, 0);
+    CHECK(app16 != NULL);
+    SETICON(plain, ICON_SMALL, app16);
+    CHECK(hints(plain, 2) == 0);
+    SETICON(plain, ICON_SMALL, NULL);
+    DestroyIcon(app16);
     DestroyWindow(plain); DestroyWindow(h);
     CHECK(hints(h, 2) == -1);
     CHECK(hints(NULL, 0x20) == sets);                        /* the images went with their windows */
