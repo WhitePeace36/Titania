@@ -217,11 +217,16 @@ bool show_bar(HWND h, int bar, bool show)
     return true;
 }
 
-int set_info(HWND h, int bar, const SCROLLINFO_ *si, BOOL redraw_now)
+int set_info(HWND h, int bar, const SCROLLINFO_ *arg, BOOL redraw_now)
 {
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
-    if (!si || (si->fMask & ~(SIF_ALL | SIF_DISABLENOSCROLL | SIF_RETURNPREV)) || (si->cbSize != sizeof *si && si->cbSize != sizeof *si - 4)) return 0;
+    if (!arg) return 0;
+    SCROLLINFO_ copy = {}, *si = &copy;   /* program memory is read without sb_lock: a fault would leave it locked */
+    const UINT size = arg->cbSize;
+    if (size != sizeof copy && size != sizeof copy - 4) return 0;
+    memcpy(&copy, arg, size);
+    if (si->fMask & ~(SIF_ALL | SIF_DISABLENOSCROLL | SIF_RETURNPREV)) return 0;
     int ret, action = 0;   /* 1 refresh, 2 hide, 4 show */
     UINT new_flags;
     bool enable_window = false, disable_window = false;
@@ -402,13 +407,19 @@ static BOOL get_info(HWND h, int bar, SCROLLINFO_ *si)
     if (!si || (si->fMask & ~(SIF_ALL | SIF_DISABLENOSCROLL | SIF_RETURNPREV)) || (si->cbSize != sizeof *si && si->cbSize != sizeof *si - 4)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
-    std::lock_guard<std::mutex> l(sb_lock);
-    sb_info *s = info_of(h, bar, false);
-    if (!s) { tt_set_last_error(1447 /* ERROR_NO_SCROLLBARS */); return FALSE; }
+    sb_info now, *s = &now;
+    int track_pos;
+    {
+        std::lock_guard<std::mutex> l(sb_lock);
+        sb_info *i = info_of(h, bar, false);
+        if (!i) { tt_set_last_error(1447 /* ERROR_NO_SCROLLBARS */); return FALSE; }
+        now = *i;
+        track_pos = track.hwnd == h && track.bar == bar && track.hit == HIT_THUMB ? track.val : now.pos;
+    }
     if (si->fMask & SIF_RANGE) { si->nMin = s->min; si->nMax = s->max; }
     if (si->fMask & SIF_PAGE) si->nPage = (UINT)s->page;
     if (si->fMask & SIF_POS) si->nPos = s->pos;
-    if ((si->fMask & SIF_TRACKPOS) && si->cbSize == sizeof *si) si->nTrackPos = track.hwnd == h && track.bar == bar && track.hit == HIT_THUMB ? track.val : s->pos;
+    if ((si->fMask & SIF_TRACKPOS) && si->cbSize == sizeof *si) si->nTrackPos = track_pos;
     return (si->fMask & SIF_ALL) != 0;
 }
 static WINAPI BOOL tt_GetScrollInfo(HWND h, int bar, SCROLLINFO_ *si)
@@ -439,10 +450,13 @@ static WINAPI BOOL tt_SetScrollRange(HWND h, int bar, int lo, int hi, BOOL redra
 static BOOL get_range(HWND h, int bar, int *lo, int *hi)
 {
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    std::lock_guard<std::mutex> l(sb_lock);
-    sb_info *s = info_of(h, bar, false);
-    if (lo) *lo = s ? s->min : 0;   /* no state yet: 0..0 */
-    if (hi) *hi = s ? s->max : 0;
+    int min = 0, max = 0;   /* no state yet: 0..0 */
+    {
+        std::lock_guard<std::mutex> l(sb_lock);
+        if (sb_info *s = info_of(h, bar, false)) { min = s->min; max = s->max; }
+    }
+    if (lo) *lo = min;
+    if (hi) *hi = max;
     return TRUE;
 }
 static WINAPI BOOL tt_GetScrollRange(HWND h, int bar, int *lo, int *hi)
