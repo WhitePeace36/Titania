@@ -40,6 +40,9 @@ XH_GUID(IID_ISequentialStream_, 0x0c733a30, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0x
 XH_GUID(IID_XMLHTTPRequest, 0xed8c108d, 0x4349, 0x11d2, 0x91, 0xa4, 0x00, 0xc0, 0x4f, 0x79, 0x69, 0xe8);
 XH_GUID(IID_ServerXMLHTTPRequest, 0x2e9196bf, 0x13ba, 0x4dd4, 0x91, 0xca, 0x6c, 0x57, 0x1f, 0x28, 0x14, 0x95);
 XH_GUID(IID_ServerXMLHTTPRequest2, 0x2e01311b, 0xc322, 0x4b0a, 0xbd, 0x77, 0xb9, 0x0c, 0xfd, 0xc8, 0xdc, 0xe7);
+XH_GUID(IID_IObjectSafety_, 0xcb5bdc81, 0x93c1, 0x11cf, 0x8f, 0x20, 0x00, 0x80, 0x5f, 0x2c, 0xd0, 0x64);
+XH_GUID(IID_IObjectWithSite_, 0xfc4801a3, 0x2ba9, 0x11cf, 0xa2, 0x29, 0x00, 0xaa, 0x00, 0x3d, 0x73, 0x52);
+XH_GUID(IID_ISupportErrorInfo_, 0xdf0b3d60, 0x548f, 0x101b, 0x8e, 0x65, 0x08, 0x00, 0x2b, 0x2b, 0xd1, 0x19);
 static const GUID GUID_NULL_ = {};
 
 #define M virtual HRESULT WINAPI
@@ -55,6 +58,17 @@ struct IServerXMLHTTPRequest2 : IXMLHTTPRequest {
     M setProxy(int, VARIANT, VARIANT) = 0; M setProxyCredentials(BSTR, BSTR) = 0;
 };
 struct ISequentialStream_ : IUnknown { M Read(void *, ULONG, ULONG *) = 0; M Write(const void *, ULONG, ULONG *) = 0; };
+struct IObjectSafety_ : IUnknown {
+    M GetInterfaceSafetyOptions(const GUID &, DWORD *, DWORD *) = 0;
+    M SetInterfaceSafetyOptions(const GUID &, DWORD, DWORD) = 0;
+};
+struct IObjectWithSite_ : IUnknown {
+    M SetSite(IUnknown *) = 0;
+    M GetSite(const GUID &, void **) = 0;
+};
+struct ISupportErrorInfo_ : IUnknown {
+    M InterfaceSupportsErrorInfo(const GUID &) = 0;
+};
 #undef M
 
 bool same(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
@@ -142,9 +156,80 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     LONG url_codepage = 65001;         /* SXH_OPTION_URL_CODEPAGE */
     bool escape_percent = false;       /* SXH_OPTION_ESCAPE_PERCENT_IN_URL */
     std::string proxy;                 /* "": environment/system, "-": direct */
+    DWORD safety_opts = 0;
+    IUnknown *site = NULL;
+
+    struct SafetyTearOff final : IObjectSafety_ {
+        HttpRequest *owner;
+        explicit SafetyTearOff(HttpRequest *o) : owner(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner->AddRef(); }
+        ULONG WINAPI Release() override { return owner->Release(); }
+        HRESULT WINAPI GetInterfaceSafetyOptions(const GUID &riid, DWORD *supported, DWORD *enabled) override
+        {
+            if (!supported || !enabled) return E_POINTER;
+            if (!same(riid, IID_IDispatch_) && !same(riid, IID_XMLHTTPRequest)) { *supported = 0; *enabled = 0; return E_NOINTERFACE; }
+            tt::ScopedLock l(owner->mu);
+            *supported = 0x0b; /* INTERFACESAFE_FOR_UNTRUSTED_CALLER | INTERFACESAFE_FOR_UNTRUSTED_DATA | INTERFACE_USES_SECURITY_MANAGER */
+            *enabled = owner->safety_opts;
+            return S_OK;
+        }
+        HRESULT WINAPI SetInterfaceSafetyOptions(const GUID &riid, DWORD mask, DWORD enabled) override
+        {
+            if (!same(riid, IID_IDispatch_) && !same(riid, IID_XMLHTTPRequest)) return E_NOINTERFACE;
+            if (mask & ~0x0bu) return E_FAIL;
+            tt::ScopedLock l(owner->mu);
+            owner->safety_opts = (owner->safety_opts & ~mask) | (enabled & mask);
+            return S_OK;
+        }
+    } safety_to{ this };
+
+    struct SiteTearOff final : IObjectWithSite_ {
+        HttpRequest *owner;
+        explicit SiteTearOff(HttpRequest *o) : owner(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner->AddRef(); }
+        ULONG WINAPI Release() override { return owner->Release(); }
+        HRESULT WINAPI SetSite(IUnknown *s) override
+        {
+            if (s) s->AddRef();
+            IUnknown *old = NULL;
+            { tt::ScopedLock l(owner->mu); old = owner->site; owner->site = s; }
+            if (old) old->Release();
+            return S_OK;
+        }
+        HRESULT WINAPI GetSite(const GUID &riid, void **out) override
+        {
+            if (!out) return E_POINTER;
+            *out = NULL;
+            IUnknown *s = NULL;
+            { tt::ScopedLock l(owner->mu); s = owner->site; if (s) s->AddRef(); }
+            if (!s) return E_FAIL;
+            HRESULT hr = s->QueryInterface(riid, out);
+            s->Release();
+            return hr;
+        }
+    } site_to{ this };
+
+    struct ErrorInfoTearOff final : ISupportErrorInfo_ {
+        HttpRequest *owner;
+        explicit ErrorInfoTearOff(HttpRequest *o) : owner(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner->AddRef(); }
+        ULONG WINAPI Release() override { return owner->Release(); }
+        HRESULT WINAPI InterfaceSupportsErrorInfo(const GUID &riid) override
+        {
+            if (same(riid, IID_XMLHTTPRequest) ||
+                (owner->server && (same(riid, IID_ServerXMLHTTPRequest) || same(riid, IID_ServerXMLHTTPRequest2))))
+                return S_OK;
+            return S_FALSE;
+        }
+    } err_to{ this };
+
     HttpRequest(bool srv, int ver) : server(srv), version(ver) {}
     ~HttpRequest()
     {
+        if (site) site->Release();
         pthread_cond_destroy(&sink_cv);
         pthread_cond_destroy(&done_cv);
         pthread_mutex_destroy(&mu);
@@ -155,6 +240,9 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         if (!out) return E_POINTER;
         if (same(iid, IID_IUnknown_) || same(iid, IID_IDispatch_) || same(iid, IID_XMLHTTPRequest) ||
             (server && (same(iid, IID_ServerXMLHTTPRequest) || same(iid, IID_ServerXMLHTTPRequest2)))) { AddRef(); *out = this; return S_OK; }
+        if (!server && same(iid, IID_IObjectSafety_)) { AddRef(); *out = static_cast<IObjectSafety_ *>(&safety_to); return S_OK; }
+        if (same(iid, IID_IObjectWithSite_)) { AddRef(); *out = static_cast<IObjectWithSite_ *>(&site_to); return S_OK; }
+        if (same(iid, IID_ISupportErrorInfo_)) { AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&err_to); return S_OK; }
         *out = NULL;
         return E_NOINTERFACE;
     }

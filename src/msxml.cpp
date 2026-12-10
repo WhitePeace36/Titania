@@ -1380,6 +1380,90 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
     HRESULT WINAPI get__newEnum(IUnknown **out) override { if (out) *out = NULL; return E_NOTIMPL; }
 };
 
+/* <?xml ...?> processing instruction pseudo-attributes (version, encoding, standalone) */
+struct PiAttrMap final : IXMLDOMNamedNodeMap {
+    LONG refs = 1;
+    xmlNodePtr pi;
+    LONG pos = 0;
+    NodeImpl<IXMLDOMNode> *owner;
+    PiAttrMap(xmlNodePtr p, NodeImpl<IXMLDOMNode> *o) : pi(p), owner(o) { o->AddRef(); }
+    Document *cur_doc() const { return owner->doc; }
+    static std::vector<std::pair<std::string, std::string>> parse_pseudo(xmlNodePtr p)
+    {
+        std::vector<std::pair<std::string, std::string>> res;
+        if (!p || !p->content) return res;
+        std::string d((const char *)p->content);
+        for (size_t i = 0; i < d.size();) {
+            while (i < d.size() && strchr(" \t\r\n", d[i])) i++;
+            if (i >= d.size()) break;
+            size_t eq = d.find('=', i);
+            if (eq == std::string::npos) break;
+            std::string name = d.substr(i, eq - i);
+            while (!name.empty() && strchr(" \t\r\n", name.back())) name.pop_back();
+            size_t q = eq + 1;
+            while (q < d.size() && strchr(" \t\r\n", d[q])) q++;
+            if (q >= d.size() || (d[q] != '"' && d[q] != '\'')) break;
+            size_t end = d.find(d[q], q + 1);
+            if (end == std::string::npos) break;
+            res.push_back({ std::move(name), d.substr(q + 1, end - (q + 1)) });
+            i = end + 1;
+        }
+        return res;
+    }
+    IXMLDOMNode *make_attr_locked(const std::string &name, const std::string &val)
+    {
+        Document *d = cur_doc();
+        xmlAttrPtr a = xmlNewDocProp(d->xdoc, X(name), X(val));
+        if (!a) return NULL;
+        d->detached.insert((xmlNodePtr)a);
+        return wrap((xmlNodePtr)a, d);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (same(iid, IID_IUnknown_) || same(iid, IID_IDispatch_) || same(iid, IID_NamedNodeMap)) { AddRef(); *out = this; return S_OK; }
+        *out = NULL; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) { LOCK; owner->Release(); delete this; } return (ULONG)r; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (n) *n = 0; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **t) override { if (t) *t = NULL; return E_NOTIMPL; }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    HRESULT WINAPI getNamedItem(BSTR name, IXMLDOMNode **out) override
+    {
+        LOCK; if (!out) return E_INVALIDARG;
+        *out = NULL;
+        std::string n = utf8(name);
+        for (const auto &kv : parse_pseudo(pi)) {
+            if (kv.first == n) { *out = make_attr_locked(kv.first, kv.second); return *out ? S_OK : E_OUTOFMEMORY; }
+        }
+        return S_FALSE;
+    }
+    HRESULT WINAPI setNamedItem(IXMLDOMNode *, IXMLDOMNode **out) override { if (out) *out = NULL; return E_FAIL; }
+    HRESULT WINAPI removeNamedItem(BSTR, IXMLDOMNode **out) override { if (out) *out = NULL; return E_FAIL; }
+    HRESULT WINAPI get_item(LONG i, IXMLDOMNode **out) override
+    {
+        LOCK; if (!out) return E_INVALIDARG;
+        *out = NULL;
+        auto items = parse_pseudo(pi);
+        if (i < 0 || (size_t)i >= items.size()) return S_FALSE;
+        *out = make_attr_locked(items[(size_t)i].first, items[(size_t)i].second);
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI get_length(LONG *n) override { LOCK; if (!n) return E_INVALIDARG; *n = (LONG)parse_pseudo(pi).size(); return S_OK; }
+    HRESULT WINAPI getQualifiedItem(BSTR name, BSTR uri, IXMLDOMNode **out) override
+    {
+        if (!out || !name) return E_INVALIDARG;
+        if (uri && *uri) { *out = NULL; return S_FALSE; }
+        return getNamedItem(name, out);
+    }
+    HRESULT WINAPI removeQualifiedItem(BSTR, BSTR, IXMLDOMNode **out) override { if (out) *out = NULL; return E_FAIL; }
+    HRESULT WINAPI nextNode(IXMLDOMNode **out) override { LOCK; HRESULT hr = get_item(pos, out); if (hr == S_OK) pos++; return hr; }
+    HRESULT WINAPI reset() override { LOCK; pos = 0; return S_OK; }
+    HRESULT WINAPI get__newEnum(IUnknown **out) override { if (out) *out = NULL; return E_NOTIMPL; }
+};
+
 struct ParseError final : IXMLDOMParseError2 {
     LONG refs = 1, code, line, pos; std::string reason, src, url;
     ParseError(LONG c, LONG l, LONG p, const std::string &r, const std::string &s, const std::string &u) : code(c), line(l), pos(p), reason(r), src(s), url(u) {}
@@ -1856,9 +1940,16 @@ template <class I> HRESULT WINAPI NodeImpl<I>::get_attributes(IXMLDOMNamedNodeMa
 {
     LOCK;
     if (!out) return E_INVALIDARG;
-    if (node->type != XML_ELEMENT_NODE) { *out = NULL; return S_FALSE; }
-    *out = new AttrMap(node, (NodeImpl<IXMLDOMNode> *)this);
-    return S_OK;
+    if (node->type == XML_ELEMENT_NODE) {
+        *out = new AttrMap(node, (NodeImpl<IXMLDOMNode> *)this);
+        return S_OK;
+    }
+    if (node->type == XML_PI_NODE && node->name && !strcmp((const char *)node->name, "xml")) {
+        *out = new PiAttrMap(node, (NodeImpl<IXMLDOMNode> *)this);
+        return S_OK;
+    }
+    *out = NULL;
+    return S_FALSE;
 }
 template <class I> HRESULT WINAPI NodeImpl<I>::get_ownerDocument(IXMLDOMDocument **out)
 {
@@ -3236,22 +3327,27 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
         if (!d) return E_FAIL;
         /* the <?xml?> declaration node is no part of the schema */
         if (is_xml_decl(d->children)) { xmlNodePtr pi = d->children; xmlUnlinkNode(pi); xmlFreeNode(pi); }
-        xmlSchemaParserCtxtPtr pc = xmlSchemaNewDocParserCtxt(d);
-        xmlSchemaPtr sc = NULL;
-        if (pc) {
-            xmlSchemaSetParserStructuredErrors(pc, [](void *, xml_error_arg) {}, NULL);
-            /* xs:import/xs:include of local files, relative to the schema's location */
-            PolicyScope ps(import_policy());
-            sc = xmlSchemaParse(pc);
-            xmlSchemaFreeParserCtxt(pc);
-        }
-        if (!sc) { xmlFreeDoc(d); return E_FAIL; }
-        /* the schema's targetNamespace must be the namespace it is added for */
         xmlNodePtr root = xmlDocGetRootElement(d);
-        xmlChar *tns = root ? xmlGetProp(root, (const xmlChar *)"targetNamespace") : NULL;
-        bool match = u == (tns ? (const char *)tns : "");
-        xmlFree(tns);
-        if (!match) { xmlSchemaFree(sc); xmlFreeDoc(d); return E_FAIL; }
+        bool is_xdr = ver < 6 && root && root->type == XML_ELEMENT_NODE && root->name &&
+                      !strcmp((const char *)root->name, "Schema") && root->ns && root->ns->href &&
+                      !strcmp((const char *)root->ns->href, "urn:schemas-microsoft-com:xml-data");
+        xmlSchemaPtr sc = NULL;
+        if (!is_xdr) {
+            xmlSchemaParserCtxtPtr pc = xmlSchemaNewDocParserCtxt(d);
+            if (pc) {
+                xmlSchemaSetParserStructuredErrors(pc, [](void *, xml_error_arg) {}, NULL);
+                /* xs:import/xs:include of local files, relative to the schema's location */
+                PolicyScope ps(import_policy());
+                sc = xmlSchemaParse(pc);
+                xmlSchemaFreeParserCtxt(pc);
+            }
+            if (!sc) { xmlFreeDoc(d); return E_FAIL; }
+            /* the schema's targetNamespace must be the namespace it is added for */
+            xmlChar *tns = root ? xmlGetProp(root, (const xmlChar *)"targetNamespace") : NULL;
+            bool match = u == (tns ? (const char *)tns : "");
+            xmlFree(tns);
+            if (!match) { xmlSchemaFree(sc); xmlFreeDoc(d); return E_FAIL; }
+        }
         if (Entry *e = find(u)) { free_entry(*e); e->doc = d; e->schema = sc; }
         else entries.push_back({ u, d, sc });
         return S_OK;
@@ -3260,8 +3356,23 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
     {
         if (ver >= 6) return E_NOTIMPL;   /* 6.0: neither get nor remove */
         if (!out) return E_POINTER;
+        LOCK;
         *out = NULL;
-        return E_NOTIMPL;                 /* no node object for a compiled schema */
+        Entry *e = find(utf8(uri));
+        if (!e || !e->doc) return S_OK;
+        xmlDocPtr copy = xmlCopyDoc(e->doc, 1);
+        if (!copy) return E_OUTOFMEMORY;
+        Document *nd = new Document();
+        nd->set_version(ver, false);
+        nd->replace(copy);
+        xmlNodePtr root = xmlDocGetRootElement(copy);
+        if (root) {
+            *out = wrap(root, nd);
+            nd->Release();   /* wrapper holds a ref on nd */
+        } else {
+            *out = (IXMLDOMNode *)nd;
+        }
+        return S_OK;
     }
     HRESULT WINAPI remove(BSTR uri) override
     {
@@ -3289,11 +3400,15 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
         if (o == this) return S_OK;
         for (Entry &e : o->entries) {
             xmlDocPtr d = xmlCopyDoc(e.doc, 1);
-            xmlSchemaParserCtxtPtr pc = d ? xmlSchemaNewDocParserCtxt(d) : NULL;
-            PolicyScope ps(import_policy());
-            xmlSchemaPtr sc = pc ? xmlSchemaParse(pc) : NULL;
-            if (pc) xmlSchemaFreeParserCtxt(pc);
-            if (!sc) { if (d) xmlFreeDoc(d); return E_FAIL; }
+            if (!d) return E_OUTOFMEMORY;
+            xmlSchemaPtr sc = NULL;
+            if (e.schema) {
+                xmlSchemaParserCtxtPtr pc = xmlSchemaNewDocParserCtxt(d);
+                PolicyScope ps(import_policy());
+                sc = pc ? xmlSchemaParse(pc) : NULL;
+                if (pc) xmlSchemaFreeParserCtxt(pc);
+                if (!sc) { xmlFreeDoc(d); return E_FAIL; }
+            }
             if (Entry *m = find(e.uri)) { free_entry(*m); m->doc = d; m->schema = sc; }
             else entries.push_back({ e.uri, d, sc });
         }
@@ -3339,7 +3454,7 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
         xmlNodePtr root = n->type == XML_DOCUMENT_NODE ? xmlDocGetRootElement((xmlDocPtr)n) : n;
         if (!root) return 1;
         Entry *e = find(root->ns && root->ns->href ? (const char *)root->ns->href : "");
-        if (!e) return 1;
+        if (!e || !e->schema) return 1;
         xmlSchemaValidCtxtPtr vc = xmlSchemaNewValidCtxt(e->schema);
         if (!vc) return (LONG)E_OUTOFMEMORY;
         ValidationMsg m;
@@ -3468,6 +3583,31 @@ bool tt_msxml_doc_bytes(IUnknown *u, std::string *out)
     tt::ScopedLock lock_(msx::msx_lock);
     msx::Document *d = msx::our_document(u);
     return d && d->save_bytes(out);
+}
+bool tt_msxml_xslt_transform(const std::string &xml_bytes, const std::string &xsl_bytes, std::string *out_utf8)
+{
+    if (!out_utf8) return false;
+    out_utf8->clear();
+    tt::ScopedLock lock_(msx::msx_lock);
+    if (!msx::xslt_load()) return false;
+    xmlDocPtr xdoc = xmlReadMemory(xml_bytes.data(), (int)xml_bytes.size(), "input.xml", NULL,
+                                   XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+    if (!xdoc) return false;
+    xmlDocPtr sdoc = xmlReadMemory(xsl_bytes.data(), (int)xsl_bytes.size(), "style.xsl", NULL,
+                                   XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+    if (!sdoc) { xmlFreeDoc(xdoc); return false; }
+    HRESULT hr = S_OK;
+    xsltStylesheetPtr st = msx::xslt_compile((xmlNodePtr)sdoc, &hr);
+    xmlFreeDoc(sdoc);
+    if (!st) { xmlFreeDoc(xdoc); return false; }
+    BSTR b = NULL;
+    hr = msx::xslt_transform(st, (xmlNodePtr)xdoc, { false, false, false, false, 0 }, {}, &b, NULL);
+    msx::xslt.free_style(st);
+    xmlFreeDoc(xdoc);
+    if (hr < 0 || !b) { if (b) tt_SysFreeString(b); return false; }
+    *out_utf8 = msx::utf8(b);
+    tt_SysFreeString(b);
+    return true;
 }
 
 /* ------------------------------------------------------------------ class registration */
