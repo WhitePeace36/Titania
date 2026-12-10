@@ -12,6 +12,7 @@
  * from the installer. A server that dies (a crashing action) fails the action, not the install.
  */
 #include "msi.h"
+#include "com_server.h"
 #include <algorithm>
 #include <poll.h>
 #include <unordered_set>
@@ -434,6 +435,7 @@ int ca_server_main(void *rd, void *wr)
     typedef BOOL (WINAPI *shi_t)(void *, DWORD, DWORD);
     k32<shi_t>("SetHandleInformation")(rd, 1 /* HANDLE_FLAG_INHERIT */, 0);
     k32<shi_t>("SetHandleInformation")(wr, 1, 0);
+    tt_com_mta_hold mta;   /* the custom action server is a COM process */
     srv_rd = rd; srv_wr = wr; srv_up = true;
     record_host_release = release_host_record;
     typedef void *(WINAPI *ll_t)(const WCHAR *);

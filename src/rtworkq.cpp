@@ -15,6 +15,7 @@
  */
 #include "rtworkq.h"
 #include "mmcss.h"
+#include "com_server.h"
 #include <pthread.h>
 #include <limits.h>
 #include <deque>
@@ -835,6 +836,7 @@ HRESULT tt_rtwq_startup(void)
         }
         int prev = startup_count++;
         if (prev == 0) {
+            tt_com_mta_usage(1);   /* to the last shutdown: work queue callbacks are in the MTA */
             platform_lock_count++;
             if (!platform_starting_up) {
                 platform_starting_up = true;
@@ -917,6 +919,7 @@ HRESULT tt_rtwq_shutdown(void)
         platform_shutting_down = false;
         pthread_cond_broadcast(&platform_cv);
     }
+    tt_com_mta_usage(-1);
     return S_OK;
 }
 

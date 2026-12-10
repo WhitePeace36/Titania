@@ -12,6 +12,7 @@
  */
 #include "msi.h"
 #include "cab.h"
+#include "com_server.h"
 #include <algorithm>
 #include <errno.h>
 #include <fcntl.h>
@@ -2564,6 +2565,7 @@ static WORD pe_machine(const ustr &path)
 
 static UINT run_dll(Package *p, const ustr &dll_path, const ustr &entry, bool ignore)
 {
+    tt_com_mta_hold mta;   /* (also for MsiDoAction outside an installation) */
     /* a DLL of the other architecture runs in a custom action server of its architecture */
     WORD machine = pe_machine(dll_path);
     if ((machine == 0x14C || machine == 0x8664) && machine != (TT_64 ? 0x8664 : 0x14C)) {
@@ -3192,6 +3194,7 @@ UINT install_package(const ustr &path, const ustr &cmdline)
 {
     /* the log header names the image of the process that installs (SysWOW64 for a 32-bit msiexec) */
     log_begin();
+    tt_com_mta_hold mta;   /* custom actions run in a COM process on Windows: the MTA is there, their own CoInitialize is the thread's first */
     UINT r = install_package_run(path, cmdline);
     log_end(r);
     return r;

@@ -25,6 +25,7 @@
  */
 #include "winrt.h"
 #include "joystick.h"
+#include "com_server.h"
 #include <dirent.h>
 #include <limits.h>
 #include <string>
@@ -1372,6 +1373,7 @@ void init()
     HANDLE t = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(
         nullptr, 0, [](void *p) WINAPI -> DWORD {
             auto wait = api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
+            tt_com_mta_hold mta;   /* the program's event handlers run here */
             for (;;) {
                 if (wait((HANDLE)p, INFINITE) != 0) break;
                 reconcile();

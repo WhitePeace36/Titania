@@ -33,6 +33,7 @@ static WINAPI HRESULT tt_MFUnlockPlatform(void) { return tt_rtwq_unlock_platform
 /* ================================================================== attributes */
 
 #include "mf_attr.h"
+#include "com_server.h"
 using namespace tt_mfattr;
 
 namespace {
@@ -617,6 +618,7 @@ struct ThreadWork { void (*fn)(void *); void *ctx; };
 WINAPI DWORD thread_thunk(void *p)
 {
     ThreadWork *w = (ThreadWork *)p;
+    tt_com_mta_hold mta;   /* it calls the program's callbacks */
     w->fn(w->ctx);
     delete w;
     return 0;

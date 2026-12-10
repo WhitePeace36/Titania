@@ -21,6 +21,7 @@
 #include "titania.h"
 #include "msi.h"
 #include "cab.h"
+#include "com_server.h"
 #include <algorithm>
 #include <atomic>
 #include <dirent.h>
@@ -1988,6 +1989,7 @@ BOOL register_section(Inf *h, const ustr &section, bool unreg, file_cb cb, void 
 {
     INFCONTEXT c;
     if (!find_first(h, section, nullptr, &c)) return TRUE;
+    tt_ole_scope ole;
     typedef HANDLE (WINAPI *ll_t)(const WCHAR *, HANDLE, DWORD);
     typedef void *(WINAPI *gpa_t)(HANDLE, const char *);
     typedef BOOL (WINAPI *fl_t)(HANDLE);

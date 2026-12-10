@@ -37,6 +37,7 @@
 #include "wasapi_com.h"
 #include "audio_be.h"
 #include "mmcss.h"
+#include "com_server.h"
 #include <initializer_list>
 #include <errno.h>
 #include <limits.h>
@@ -198,6 +199,7 @@ struct {
 
 DWORD WINAPI notify_main(void *)
 {
+    tt_com_mta_hold mta;   /* callbacks make a new device enumerator */
     pthread_mutex_lock(&nq.lock);
     for (;;) {
         while (!nq.head) { nq.busy = false; pthread_cond_broadcast(&nq.cond); pthread_cond_wait(&nq.cond, &nq.lock); }

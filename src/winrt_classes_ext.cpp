@@ -10,6 +10,7 @@
  * are never held across guest COM callbacks.
  */
 #include "winrt.h"
+#include "com_server.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -3631,6 +3632,7 @@ struct ThreadPoolWorkCtx {
 static WINAPI DWORD tp_worker_proc(void *param)
 {
     auto *ctx = static_cast<ThreadPoolWorkCtx *>(param);
+    static tt_com_mta_hold mta;   /* Windows' thread pool threads are in the MTA, and keep it */
     HRESULT hr = ctx->handler->Invoke(ctx->action);
     ctx->handler->Release();
     ctx->action->Complete(hr);

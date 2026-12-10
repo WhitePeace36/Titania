@@ -20,6 +20,7 @@
  */
 #include "dshow.h"
 #include "com_server.h"
+#include <optional>
 #include <deque>
 #include <math.h>
 
@@ -255,6 +256,7 @@ public:
     BasicVideo bv_{ this, this };
     VideoWindow vw_{ this, this };
     GraphMediaFilter mf_{ this, this };
+    std::optional<tt_com_mta_hold> mta_;   /* CLSID_FilterGraph's worker thread keeps the MTA: filters make objects on their streaming threads */
     std::vector<Entry> filters_;     /* in order of addition */
     IReferenceClock_ *clock_ = nullptr;
     bool clock_chosen_ = false;      /* the application set a clock (or none) */
@@ -1227,6 +1229,15 @@ HRESULT create_filter_graph(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
     Graph *g = new Graph();
+    g->mta_.emplace();
+    HRESULT hr = g->QueryInterface(iid, out);
+    g->Release();
+    return hr;
+}
+static HRESULT create_filter_graph_no_thread(const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    Graph *g = new Graph();
     HRESULT hr = g->QueryInterface(iid, out);
     g->Release();
     return hr;
@@ -1306,7 +1317,7 @@ static WINAPI HRESULT tt_quartz_DllGetClassObject(const GUID *clsid, const GUID 
 static WINAPI HRESULT tt_quartz_DllRegisterServer(void) { return S_OK; }
 
 TT_COM_CLASS(FilterGraph, CLSID_FilterGraph, ds::create_filter_graph)
-TT_COM_CLASS(FilterGraphNoThread, CLSID_FilterGraphNoThread, ds::create_filter_graph)
+TT_COM_CLASS(FilterGraphNoThread, CLSID_FilterGraphNoThread, ds::create_filter_graph_no_thread)
 
 TT_EXPORTS("quartz", quartz, TT_X(AMGetErrorTextA), TT_X(AMGetErrorTextW), TT_X(AmpFactorToDB), TT_X(DBToAmpFactor),
     { "DllCanUnloadNow", (void *)tt_quartz_DllCanUnloadNow }, { "DllGetClassObject", (void *)tt_quartz_DllGetClassObject },

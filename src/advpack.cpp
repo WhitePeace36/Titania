@@ -18,6 +18,7 @@
  */
 #include "titania.h"
 #include "msi.h"
+#include "com_server.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -1342,6 +1343,7 @@ LONG do_ocx_reg(HANDLE hmod, bool do_reg, const ustr &flags, const ustr &param)
     bool call_inst = (fl.find(u'i') != ustr::npos || fl.find(u'n') != ustr::npos);
 
     LONG hr = HR_S_OK;
+    tt_ole_scope ole;
     if (call_reg) {
         reg_fn_t fn = (reg_fn_t)get_proc(hmod, do_reg ? "DllRegisterServer" : "DllUnregisterServer");
         if (!fn) return HR_E_FAIL;
