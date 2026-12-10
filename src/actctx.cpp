@@ -53,11 +53,24 @@ namespace {
 struct sxs_asm { std::string name, version, dir; std::vector<std::string> files; };
 struct sxs_set { bool resolved = false; unsigned gen = 0; std::vector<sxs_asm> asms; };
 struct actctx { DWORD magic; LONG refs; WCHAR *source; bool zombie; char *manifest; size_t manifest_len; sxs_set *sxs; };
-struct act_frame { actctx *ctx; ULONG_PTR cookie; };
+/* What the TEB shows of the thread's stack of activated contexts, Windows' layout: TEB.ActivationContextStackPointer
+ * -> ACTIVATION_CONTEXT_STACK.ActiveFrame -> RTL_ACTIVATION_CONTEXT_STACK_FRAME (Previous, ActivationContext, Flags).
+ * Programs and Microsoft's DLLs read it directly (bug: the pointer stayed NULL). */
+struct act_rtl_frame { act_rtl_frame *Previous; void *ActivationContext; ULONG Flags; };
+struct act_teb_stack { act_rtl_frame *ActiveFrame; LIST_ENTRY FrameListCache; ULONG Flags, NextCookieSequenceNumber, StackId; };
+struct act_frame { actctx *ctx; ULONG_PTR cookie; act_rtl_frame rtl; };
 }
 #define ACTCTX_MAGIC 0x58544341u   /* "ACTX" */
 static __thread act_frame act_stack[64];
 static __thread int act_depth;
+static __thread act_teb_stack act_teb;
+/* after every push and pop: the TEB's view follows act_stack */
+static void act_publish(void)
+{
+    act_teb.ActiveFrame = act_depth ? &act_stack[act_depth - 1].rtl : nullptr;
+    act_teb.FrameListCache.Flink = act_teb.FrameListCache.Blink = &act_teb.FrameListCache;
+    *(void **)(tt_teb() + (TT_64 ? 0x2c8 : 0x1a8)) = &act_teb;   /* TEB.ActivationContextStackPointer */
+}
 static ULONG_PTR next_cookie = 0x1000;
 
 /* the live contexts: a handle is looked up, never dereferenced first (a probe of the memory cost
@@ -667,7 +680,9 @@ static WINAPI BOOL tt_ActivateActCtx(HANDLE h, ULONG_PTR *cookie)
     if (h && h != INVALID_HANDLE_VALUE && !c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (act_depth >= 64) { ctx_release(c); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     ULONG_PTR k = __atomic_add_fetch(&next_cookie, 1, __ATOMIC_RELAXED);
-    act_stack[act_depth++] = { c, k };
+    act_stack[act_depth] = { c, k, { act_depth ? &act_stack[act_depth - 1].rtl : nullptr, c, 8 /* heap allocated: not a caller's frame */ } };
+    act_depth++;
+    act_publish();
     *cookie = k;
     return TRUE;
 }
@@ -679,6 +694,7 @@ static WINAPI BOOL tt_DeactivateActCtx(DWORD flags, ULONG_PTR cookie)
     while (i >= 0 && act_stack[i].cookie != cookie) i--;
     if (i < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     while (act_depth > i) { act_depth--; ctx_release(act_stack[act_depth].ctx); }
+    act_publish();
     return TRUE;
 }
 static WINAPI BOOL tt_GetCurrentActCtx(HANDLE *h)
@@ -890,6 +906,7 @@ static WINAPI void tt_RtlFreeThreadActivationContextStack(void)
         act_depth--;
         ctx_release(act_stack[act_depth].ctx);
     }
+    act_teb.ActiveFrame = nullptr;
 }
 
 #ifdef __x86_64__
