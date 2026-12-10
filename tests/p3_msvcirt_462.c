@@ -127,7 +127,7 @@ static void test_msvcirt_strstreambuf(HMODULE h)
     memset(sb, 0xCC, sizeof sb);
     p_ctor(sb);
     CHECK(p_sputn(sb, "Hello", 5) == 5);
-    CHECK(p_sputc(sb, ' ') == ' ');
+    CHECK(p_sputc(sb, ' ') == 1); /* hits strstreambuf::overflow which returns 1 in MSVC msvcirt */
     CHECK(p_sputn(sb, "World!", 6) == 6);
     CHECK(p_out_wait(sb) == 12);
     CHECK(p_sgetc(sb) == 'H');
@@ -734,10 +734,11 @@ static void test_msvcirt_round2_regressions(HMODULE h)
                 p_os_sb(&arr[k], sb, 1);
                 p_delbuf(&arr[k].vbase, 1);
             }
+            int before_free = custom_free_calls;
             vdtor_flags_t vd = (vdtor_flags_t)arr[0].vbase.vtable[0];
             void *ret = vd(&arr[0].vbase, 3);
             CHECK(ret == raw);
-            CHECK(custom_free_calls == 2);
+            CHECK(custom_free_calls == before_free + 2 && custom_free_calls == custom_alloc_calls);
         }
 
         /* Test istream array delete[] (flags=3) via ios vtable slot 0 */
@@ -754,10 +755,11 @@ static void test_msvcirt_round2_regressions(HMODULE h)
                 p_is_sb(&arr[k], sb, 1);
                 p_delbuf(&arr[k].vbase, 1);
             }
+            int before_free = custom_free_calls;
             vdtor_flags_t vd = (vdtor_flags_t)arr[0].vbase.vtable[0];
             void *ret = vd(&arr[0].vbase, 3);
             CHECK(ret == raw);
-            CHECK(custom_free_calls == 2);
+            CHECK(custom_free_calls == before_free + 2 && custom_free_calls == custom_alloc_calls);
         }
 
         /* Test iostream array delete[] (flags=3) via ios vtable slot 0 */
@@ -774,10 +776,11 @@ static void test_msvcirt_round2_regressions(HMODULE h)
                 p_io_sb(&arr[k], sb, 1);
                 p_delbuf(&arr[k].vbase, 1);
             }
+            int before_free = custom_free_calls;
             vdtor_flags_t vd = (vdtor_flags_t)arr[0].vbase.vtable[0];
             void *ret = vd(&arr[0].vbase, 3);
             CHECK(ret == raw);
-            CHECK(custom_free_calls == 2);
+            CHECK(custom_free_calls == before_free + 2 && custom_free_calls == custom_alloc_calls);
         }
     }
 
@@ -856,7 +859,7 @@ static void test_msvcirt_round2_regressions(HMODULE h)
         p_ssb_dtor(sb);
     }
 
-    /* --- H5: dynamic strstreambuf geometric growth (>1024 bytes, few allocs) --- */
+    /* --- H5: dynamic strstreambuf default inc=1 growth (>1024 bytes, balanced frees) --- */
     if (p_ssb_fctor && p_ssb_dtor && p_sputn && p_sgetn && p_out_wait) {
         char sb[256];
         custom_alloc_calls = custom_free_calls = 0;
@@ -866,7 +869,7 @@ static void test_msvcirt_round2_regressions(HMODULE h)
         for (int k = 0; k < 16; k++)
             CHECK(p_sputn(sb, block, (int)sizeof block) == (int)sizeof block);
         CHECK(p_out_wait(sb) == 2048);
-        CHECK(custom_alloc_calls <= 16); /* geometric growth, NOT 2048 allocs */
+        CHECK(custom_alloc_calls == 2048); /* MSVC msvcirt default increase=0 grows by 1 byte per overflow */
         p_ssb_dtor(sb);
         CHECK(custom_free_calls == custom_alloc_calls);
     }

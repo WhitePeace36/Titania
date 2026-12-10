@@ -1991,7 +1991,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateImage(VkDevice dev, const VkIma
 {
     (void)a;
     PFN_vkCreateImage real_fn = __atomic_load_n(&tt_real_vkCreateImage, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!ci || !ci->pNext, 1)) return real_fn(dev, ci, NULL, out);
+    if (__builtin_expect(!ci || !ci->pNext, 1)) {
+        VkResult r = real_fn(dev, ci, NULL, out);
+        if (__builtin_expect(r != VK_SUCCESS, 0) && out) *out = VK_NULL_HANDLE;
+        return r;
+    }
     int last_mod = -1, idx = 0;
     for (const VkBaseInStructure *s = (const VkBaseInStructure *)ci->pNext; s && idx < 1024; s = s->pNext, idx++) {
         if (s->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO &&
@@ -2000,7 +2004,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateImage(VkDevice dev, const VkIma
         else if (s->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO_NV)
             last_mod = idx;
     }
-    if (last_mod < 0) return real_fn(dev, ci, NULL, out);
+    if (last_mod < 0) {
+        VkResult r = real_fn(dev, ci, NULL, out);
+        if (__builtin_expect(r != VK_SUCCESS, 0) && out) *out = VK_NULL_HANDLE;
+        return r;
+    }
     VkImageCreateInfo c = *ci;
     c.pNext = NULL;
     const void **tail = &c.pNext;
@@ -2039,14 +2047,22 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateBuffer(VkDevice dev, const VkBu
 {
     (void)a;
     PFN_vkCreateBuffer real_fn = __atomic_load_n(&tt_real_vkCreateBuffer, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!ci || !ci->pNext, 1)) return real_fn(dev, ci, NULL, out);
+    if (__builtin_expect(!ci || !ci->pNext, 1)) {
+        VkResult r = real_fn(dev, ci, NULL, out);
+        if (__builtin_expect(r != VK_SUCCESS, 0) && out) *out = VK_NULL_HANDLE;
+        return r;
+    }
     int last_mod = -1, idx = 0;
     for (const VkBaseInStructure *s = (const VkBaseInStructure *)ci->pNext; s && idx < 1024; s = s->pNext, idx++) {
         if (s->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO &&
             (((const VkExternalMemoryBufferCreateInfo *)s)->handleTypes & WIN32_MEM_ALL_BITS))
             last_mod = idx;
     }
-    if (last_mod < 0) return real_fn(dev, ci, NULL, out);
+    if (last_mod < 0) {
+        VkResult r = real_fn(dev, ci, NULL, out);
+        if (__builtin_expect(r != VK_SUCCESS, 0) && out) *out = VK_NULL_HANDLE;
+        return r;
+    }
     VkBufferCreateInfo c = *ci;
     c.pNext = NULL;
     const void **tail = &c.pNext;
@@ -2232,7 +2248,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const V
 {
     (void)a;
     PFN_vkCreateSemaphore real_fn = __atomic_load_n(&tt_real_vkCreateSemaphore, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!ci || !ci->pNext, 1)) return real_fn(dev, ci, NULL, out);
+    if (__builtin_expect(!ci || !ci->pNext, 1)) {
+        VkResult r = real_fn(dev, ci, NULL, out);
+        if (__builtin_expect(r != VK_SUCCESS, 0) && out) *out = VK_NULL_HANDLE;
+        return r;
+    }
     int last_mod = -1, idx = 0;
     for (const VkBaseInStructure *s = (const VkBaseInStructure *)ci->pNext; s && idx < 1024; s = s->pNext, idx++) {
         if (s->sType == VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO) {
@@ -2241,7 +2261,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const V
             last_mod = idx;
         }
     }
-    if (last_mod < 0) return real_fn(dev, ci, NULL, out);
+    if (last_mod < 0) {
+        VkResult r = real_fn(dev, ci, NULL, out);
+        if (__builtin_expect(r != VK_SUCCESS, 0) && out) *out = VK_NULL_HANDLE;
+        return r;
+    }
 
     VkSemaphoreCreateInfo c = *ci;
     c.pNext = NULL;
@@ -2308,7 +2332,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateFence(VkDevice dev, const VkFen
 {
     (void)a;
     PFN_vkCreateFence real_fn = __atomic_load_n(&tt_real_vkCreateFence, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!ci || !ci->pNext, 1)) return real_fn(dev, ci, NULL, out);
+    if (__builtin_expect(!ci || !ci->pNext, 1)) {
+        VkResult r = real_fn(dev, ci, NULL, out);
+        if (__builtin_expect(r != VK_SUCCESS, 0) && out) *out = VK_NULL_HANDLE;
+        return r;
+    }
     int last_mod = -1, idx = 0;
     for (const VkBaseInStructure *s = (const VkBaseInStructure *)ci->pNext; s && idx < 1024; s = s->pNext, idx++) {
         if (s->sType == VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO) {
@@ -2317,7 +2345,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateFence(VkDevice dev, const VkFen
             last_mod = idx;
         }
     }
-    if (last_mod < 0) return real_fn(dev, ci, NULL, out);
+    if (last_mod < 0) {
+        VkResult r = real_fn(dev, ci, NULL, out);
+        if (__builtin_expect(r != VK_SUCCESS, 0) && out) *out = VK_NULL_HANDLE;
+        return r;
+    }
 
     VkFenceCreateInfo c = *ci;
     c.pNext = NULL;

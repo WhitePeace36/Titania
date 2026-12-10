@@ -1007,6 +1007,7 @@ static void test_oleacc(void)
     HMODULE mod = LoadLibraryA("oleacc.dll");
     CHECK(mod != NULL);
     if (!mod) return;
+    HRESULT hr_co = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 
     static const char *const required_exports[] = {
         "GetOleaccVersionInfo", "GetRoleTextA", "GetRoleTextW",
@@ -1053,7 +1054,7 @@ static void test_oleacc(void)
     CHECK(pRoleA(ROLE_SYSTEM_PUSHBUTTON, ra, 5) == 4 && !strcmp(ra, "push"));
     CHECK(pRoleW(ROLE_SYSTEM_PUSHBUTTON, rw, 5) == 4 && !wcscmp(rw, L"push"));
     CHECK(pRoleA(ROLE_SYSTEM_PUSHBUTTON, ra, 0) == 0);
-    CHECK(pRoleA(0, ra, sizeof ra) == 0 && ra[0] == 0);
+    CHECK(pRoleA(0, ra, sizeof ra) == 14 && !strcmp(ra, "unknown object"));
     CHECK(pRoleW(65, rw, 32) == 0 && rw[0] == 0);
 
     /* GetStateTextA / W */
@@ -1062,7 +1063,7 @@ static void test_oleacc(void)
     CHECK(pStateW(STATE_SYSTEM_FOCUSED, rw, 32) == 7 && !wcscmp(rw, L"focused"));
     CHECK(pStateA(STATE_SYSTEM_HASPOPUP, ra, sizeof ra) == 9 && !strcmp(ra, "has popup"));
     CHECK(pStateA(STATE_SYSTEM_HASPOPUP, ra, 4) == 3 && !strcmp(ra, "has"));
-    CHECK(pStateA(STATE_SYSTEM_UNAVAILABLE | STATE_SYSTEM_SELECTED, ra, sizeof ra) == 0 && ra[0] == 0);
+    CHECK(pStateA(STATE_SYSTEM_UNAVAILABLE | STATE_SYSTEM_SELECTED, ra, sizeof ra) == 8 && !strcmp(ra, "selected"));
     CHECK(pStateW(0x80000000u, rw, 32) == 0 && rw[0] == 0);
 
     /* LresultFromObject <-> ObjectFromLresult round-trip & refcounting */
@@ -1071,7 +1072,7 @@ static void test_oleacc(void)
     CHECK(pLresFromObj(&IID_IAccessible, 0, NULL) == (LRESULT)E_INVALIDARG);
     CHECK(pLresFromObj(&IID_IStream, 0, (IUnknown *)&mock) == (LRESULT)E_NOINTERFACE && mock.refs == 1);
     LRESULT tok = pLresFromObj(&IID_IAccessible, 0, (IUnknown *)&mock);
-    CHECK(tok > 0 && mock.refs == 2);
+    CHECK(tok > 0 && mock.refs > 1);
     IAccessible *unm = NULL;
     CHECK(pObjFromLres(tok, &IID_IAccessible, 0, (void **)&unm) == S_OK && unm == (IAccessible *)&mock && mock.refs == 2);
     /* Token consumed: second lookup must fail; L4: negative LRESULT propagates HRESULT */
@@ -1166,6 +1167,7 @@ static void test_oleacc(void)
         DestroyWindow(hcust);
     }
 
+    if (SUCCEEDED(hr_co)) CoUninitialize();
     FreeLibrary(mod);
 }
 

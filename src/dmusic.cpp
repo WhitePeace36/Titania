@@ -3792,8 +3792,8 @@ class DirectMusicSegmentObj final : public DMComBase<DirectMusicSegmentObj, IDir
             uint32_t hdr_len = dm_be32(bytes.data() + 4);
             uint16_t ppqn = dm_be16(bytes.data() + 12);
             if (ppqn == 0 || (ppqn & 0x8000u)) ppqn = (uint16_t)DMUS_PPQ_;
-            size_t pos = 8u + (hdr_len >= 6u ? (size_t)hdr_len : 6u);
-            if (pos > bytes.size()) pos = bytes.size();
+            size_t hdr_skip = hdr_len >= 6u ? (size_t)hdr_len : 6u;
+            size_t pos = hdr_skip > bytes.size() - 8u ? bytes.size() : 8u + hdr_skip;
 
             bool has_tempo = false;
             MUSIC_TIME_ tempo_mt = 0;
