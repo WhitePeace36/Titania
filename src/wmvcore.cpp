@@ -1199,6 +1199,7 @@ public:
     HRESULT WINAPI GetStream(DWORD i, IWMStreamConfig_ **config) override
     {
         if (!config) return E_INVALIDARG;
+        *config = nullptr;
         tt::ScopedLock l(c_->lock);
         if (i >= c_->streams.size()) return E_INVALIDARG;
         *config = new StreamConfig(c_->streams[i]);
@@ -1207,6 +1208,7 @@ public:
     HRESULT WINAPI GetStreamByNumber(WORD n, IWMStreamConfig_ **config) override
     {
         if (!config) return E_INVALIDARG;
+        *config = nullptr;
         tt::ScopedLock l(c_->lock);
         WmStream *s = c_->by_number(n);
         if (!s) return NS_E_NO_STREAM;
@@ -1553,8 +1555,8 @@ public:
     HRESULT WINAPI GetNextSample(WORD stream, INSSBuffer_ **sample, QWORD *time, QWORD *duration, DWORD *flags, DWORD *output, WORD *stream_out) override
     {
         if (!sample || !time || !duration || !flags) return E_INVALIDARG;
-        if (!stream && !output && !stream_out) return E_INVALIDARG;   /* the caller would not know what it got */
         *sample = nullptr;
+        if (!stream && !output && !stream_out) return E_INVALIDARG;   /* the caller would not know what it got */
         RawSample r;
         OutFmt f = {};
         AllocBox *app_box = nullptr;
@@ -1648,6 +1650,7 @@ public:
     HRESULT WINAPI GetAllocateForOutput(DWORD o, IWMReaderAllocatorEx_ **a) override
     {
         if (!a) return E_INVALIDARG;
+        *a = nullptr;
         AllocBox *b = nullptr;
         {
             tt::ScopedLock l(core_.lock);
@@ -1686,6 +1689,7 @@ public:
     HRESULT WINAPI GetAllocateForStream(DWORD n, IWMReaderAllocatorEx_ **a) override
     {
         if (!a) return E_INVALIDARG;
+        *a = nullptr;
         AllocBox *b = nullptr;
         {
             tt::ScopedLock l(core_.lock);

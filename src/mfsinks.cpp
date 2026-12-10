@@ -433,6 +433,7 @@ public:
     HRESULT WINAPI GetPresentationClock(IMFPresentationClock_ **clock) override
     {
         if (!clock) return E_POINTER;
+        *clock = nullptr;
         ComRef<IMFPresentationClock_> snap;
         {
             tt::ScopedLock l(lock_);
@@ -562,6 +563,7 @@ ULONG WINAPI StreamSink::Release() { return sink->Release(); }
 HRESULT WINAPI StreamSink::GetMediaSink(IMFMediaSink_ **out)
 {
     if (!out) return E_POINTER;
+    *out = nullptr;
     tt::ScopedLock l(sink->lock_);
     if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
     sink->grab_ref();
@@ -571,6 +573,7 @@ HRESULT WINAPI StreamSink::GetMediaSink(IMFMediaSink_ **out)
 HRESULT WINAPI StreamSink::GetMediaTypeHandler(IMFMediaTypeHandler_ **out)
 {
     if (!out) return E_POINTER;
+    *out = nullptr;
     tt::ScopedLock l(sink->lock_);
     if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
     *out = new TypeHandler(sink);

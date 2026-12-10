@@ -2440,6 +2440,7 @@ class XmlElemObj final : public IXMLElement_ {
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
             if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+            *out = nullptr;
             const GUID *piid = tt_refiid_ptr(iid);
             if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
             if (*piid == IID_IDispatch_ || *piid == IID_IXMLElement2_) {
@@ -3122,6 +3123,7 @@ class XmlDocumentObj final : public IXMLDocument_ {
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
             if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+            *out = nullptr;
             const GUID *piid = tt_refiid_ptr(iid);
             if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
             if (*piid == IID_IDispatch_ || *piid == IID_IXMLDocument2_) {

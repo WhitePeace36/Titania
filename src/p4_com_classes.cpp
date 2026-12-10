@@ -1068,8 +1068,8 @@ public:
     HRESULT WINAPI GetChildContainer(const WCHAR *pwszContainer, IDxDiagContainer_ **ppInstance) override
     {
         if (!ppInstance || !tt_mem_writable(ppInstance, sizeof(IDxDiagContainer_ *))) return E_INVALIDARG;
-        if (!pwszContainer) return E_INVALIDARG;
         *ppInstance = nullptr;
+        if (!pwszContainer) return E_INVALIDARG;
         std::u16string path;
         if (!safe_read_wstr(pwszContainer, &path, false)) return E_INVALIDARG;
         if (path.empty()) {
@@ -5015,8 +5015,8 @@ public:
     HRESULT WINAPI GetCustomErrorObject(ULONG ulRecordNum, const GUID &riid, IUnknown **ppObject) override
     {
         if (!ppObject || !tt_mem_writable(ppObject, sizeof(IUnknown *))) return E_INVALIDARG;
-        if (!tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID))) return E_INVALIDARG;
         *ppObject = nullptr;
+        if (!tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID))) return E_INVALIDARG;
         ComBox<IUnknown> custom;
         pthread_mutex_lock(&mu_);
         if (ulRecordNum >= recs_.size()) { pthread_mutex_unlock(&mu_); return DB_E_BADRECORDNUM_; }
@@ -5098,8 +5098,8 @@ public:
     HRESULT WINAPI GetRowset(const GUID &riid, IUnknown **rowset) override
     {
         if (!rowset || !tt_mem_writable(rowset, sizeof(IUnknown *))) return E_INVALIDARG;
-        if (!tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID))) return E_INVALIDARG;
         *rowset = nullptr;
+        if (!tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID))) return E_INVALIDARG;
         pthread_mutex_lock(&mu_); ComBox<IUnknown> b = rowset_; pthread_mutex_unlock(&mu_);
         if (!b || !b->ptr) return E_UNEXPECTED_;
         return b->ptr->QueryInterface(riid, reinterpret_cast<void **>(rowset));
@@ -7389,6 +7389,7 @@ public:
     {
         std::u16string k; if (!safe_read_wstr(nm, &k, true)) return E_INVALIDARG;
         if (!out || !tt_mem_writable(out, sizeof(WCHAR *))) return E_POINTER;
+        *out = nullptr;
         HANDLE hk = nullptr; bool ro = false; std::shared_ptr<SpDataKeyNode> nd;
         if (!get_backing(&hk, &ro, &nd)) return E_HANDLE_;
         if (hk) {
@@ -7466,6 +7467,7 @@ public:
     {
         std::u16string k; if (!safe_read_wstr(sub, &k, false) || k.empty()) return E_INVALIDARG;
         if (!pp || !tt_mem_writable(pp, sizeof(ISpDataKey_ *))) return E_POINTER;
+        *pp = nullptr;
         HANDLE hk = nullptr; bool ro = false; std::shared_ptr<SpDataKeyNode> nd;
         if (!get_backing(&hk, &ro, &nd)) return E_HANDLE_;
         if (hk) {
@@ -7495,6 +7497,7 @@ public:
     {
         std::u16string k; if (!safe_read_wstr(sub, &k, false) || k.empty()) return E_INVALIDARG;
         if (!pp || !tt_mem_writable(pp, sizeof(ISpDataKey_ *))) return E_POINTER;
+        *pp = nullptr;
         HANDLE hk = nullptr; bool ro = false; std::shared_ptr<SpDataKeyNode> nd;
         if (!get_backing(&hk, &ro, &nd)) return E_HANDLE_;
         if (hk) {
@@ -8066,6 +8069,7 @@ public:
         pthread_mutex_unlock(&mu_);
         if (!init) return SPERR_UNINITIALIZED_;
         if (!out || !tt_mem_writable(out, sizeof(WCHAR *))) return E_POINTER;
+        *out = nullptr;
         WCHAR *p = alloc_cotask_wstr(u);
         if (!p) return E_OUTOFMEMORY;
         *out = p;
@@ -8080,6 +8084,7 @@ public:
         pthread_mutex_unlock(&mu_);
         if (!init) return SPERR_UNINITIALIZED_;
         if (!pp || !tt_mem_writable(pp, sizeof(ISpDataKey_ *))) return E_POINTER;
+        *pp = nullptr;
         if (synth) { /* no backing registry key: in-memory category key */
             auto *o = new (std::nothrow) SpDataKeyObj(std::make_shared<SpDataKeyNode>());
             *pp = o;
@@ -8167,6 +8172,7 @@ public:
         pthread_mutex_unlock(&mu_);
         if (!init) return SPERR_UNINITIALIZED_;
         if (!out || !tt_mem_writable(out, sizeof(WCHAR *))) return E_POINTER;
+        *out = nullptr;
         if (!u.empty()) {
             WCHAR *p = alloc_cotask_wstr(u);
             if (!p) return E_OUTOFMEMORY;
@@ -8420,6 +8426,7 @@ public:
         pthread_mutex_unlock(&mu_);
         if (!init) return SPERR_UNINITIALIZED_;
         if (!out || !tt_mem_writable(out, sizeof(WCHAR *))) return E_POINTER;
+        *out = nullptr;
         WCHAR *p = alloc_cotask_wstr(t);
         if (!p) return E_OUTOFMEMORY;
         *out = p;
@@ -8433,6 +8440,7 @@ public:
         pthread_mutex_unlock(&mu_);
         if (!init) return SPERR_UNINITIALIZED_;
         if (!pp || !tt_mem_writable(pp, sizeof(ISpObjectTokenCategory_ *))) return E_POINTER;
+        *pp = nullptr;
         if (c.empty()) return SPERR_INVALID_REGISTRY_KEY_;
         auto *cat = new (std::nothrow) SpObjectTokenCategoryObj();
         if (!cat) return E_OUTOFMEMORY;

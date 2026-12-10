@@ -549,6 +549,7 @@ static WINAPI BOOL tt_TitaniaWlTestHold(HWND h, BOOL hold)
  * region's rectangle count (-1: the whole surface) of a layered / region window */
 static WINAPI BOOL tt_TitaniaWlTestCompose(HWND h, int x, int y, DWORD *argb, DWORD *mult, int *input_rects)
 {
+    if (!argb || !mult) return FALSE;
     tt_window *w = test_hooks_on() ? tt_window_get(h) : nullptr;
     uint32_t a = 0, m = 0;
     if (!w || !w->wl || !tt_wl_test_compose(w->wl, x, y, &a, &m, input_rects)) return FALSE;
@@ -702,12 +703,12 @@ static WINAPI int tt_TitaniaDmabufTest(int what, const void *table, UINT size, c
     if (what == 5) { tt_window *w = tt_window_get((HWND)(uintptr_t)size); return w ? tt_wl_remote_blocked(w) : -1; }
     if (what == 6) return tt_xp_owner_sndbuf((HWND)(uintptr_t)size, (int)na) ? 0 : -1;
     if (what == 7) return tt_xp_explicit_sync() && tt_wl_syncobj_available();
-    if ((what != 1 && what != 3) || size > TT_XP_MAX_FORMATS || (what == 1 && (max < 0 || (UINT)max < na)) || (what == 3 && !b)) return -1;
+    if ((what != 1 && what != 3) || size > TT_XP_MAX_FORMATS || (size && !table) || (what == 1 && (max < 0 || (UINT)max < na)) || (what == 3 && !b)) return -1;
     static tt_xp_formats f;
     static pthread_mutex_t l = PTHREAD_MUTEX_INITIALIZER;
     tt::ScopedLock lock(l);
     f.count = size;
-    if (size) memcpy(f.f, table, size * sizeof f.f[0]);
+    if (size && table) memcpy(f.f, table, size * sizeof f.f[0]);
     if (what == 3) { uint64_t sw[2]; memcpy(sw, b, sizeof sw); return tt_xp_suboptimal(&f, nb, (const uint64_t *)a, na, sw[0], sw[1] != 0); }
     uint32_t nscan = 0;
     uint32_t n = tt_xp_pick_modifiers(&f, nb, (const uint64_t *)a, na, (uint64_t *)out, &nscan);

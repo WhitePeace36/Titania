@@ -1076,6 +1076,7 @@ public:
     HRESULT WINAPI GetMixFormat(WAVEFORMATEX **out) override
     {
         if (!out) return E_POINTER;
+        *out = nullptr;
         MixFmt m = mix_format();
         WAVEFORMATEXTENSIBLE *wf = make_float_format(m.rate, m.channels, m.mask);
         if (!wf) return E_OUTOFMEMORY;
@@ -1193,6 +1194,7 @@ public:
     HRESULT WINAPI GetCurrentSharedModeEnginePeriod(WAVEFORMATEX **wf, UINT32 *period) override
     {
         if (!wf || !period) return E_POINTER;
+        *wf = nullptr;
         MixFmt m = mix_format();
         WAVEFORMATEXTENSIBLE *x = make_float_format(m.rate, m.channels, m.mask);
         if (!x) return E_OUTOFMEMORY;
@@ -3030,7 +3032,8 @@ public:
     HRESULT WINAPI OpenPropertyStore(DWORD access, IPropertyStore **out) override
     {
         if (!out) return E_POINTER;
-        if (access > 2 /* STGM_READWRITE */) return E_INVALIDARG;   /* *out untouched (Windows; Wine's propstore.c; bug: S_OK) */
+        *out = nullptr;
+        if (access > 2 /* STGM_READWRITE */) return E_INVALIDARG;
         *out = new PropertyStore(d_);
         return S_OK;
     }

@@ -2244,6 +2244,7 @@ public:
     HRESULT WINAPI GetChildren(SAFEARRAY **sa_out) override
     {
         if (!sa_out || !tt_mem_writable(sa_out, sizeof *sa_out)) return E_POINTER;
+        *sa_out = nullptr;
         SAFEARRAY *sa = sa_create_vec(VT_UNKNOWN, 0, (ULONG)children_.size());
         if (!sa) return E_OUTOFMEMORY;
         for (size_t i = 0; i < children_.size(); ++i) {
@@ -2946,6 +2947,7 @@ public:
     HRESULT WINAPI CreateTreeWalker(IUIAutomationCondition_ *cond, IUIAutomationTreeWalker_ **w) override
     {
         if (!w || !tt_mem_writable(w, sizeof *w)) return E_POINTER;
+        *w = nullptr;
         if (!cond) return E_INVALIDARG;
         *w = new ComTreeWalker(cond);
         return S_OK;
@@ -3013,6 +3015,7 @@ public:
     HRESULT WINAPI CreateAndCondition(IUIAutomationCondition_ *c1, IUIAutomationCondition_ *c2, IUIAutomationCondition_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        *out = nullptr;
         if (!c1 || !c2) return E_INVALIDARG;
         *out = new ComAndCondition({ c1, c2 });
         return S_OK;
@@ -3045,6 +3048,7 @@ public:
     HRESULT WINAPI CreateAndConditionFromNativeArray(IUIAutomationCondition_ **arr, int cnt, IUIAutomationCondition_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        *out = nullptr;
         size_t bytes = 0;
         if (cnt < 0 || cnt > 256 ||
             (cnt > 0 && (__builtin_mul_overflow((size_t)cnt, sizeof(void *), &bytes) || !arr || !tt_mem_readable(arr, bytes))))
@@ -3057,6 +3061,7 @@ public:
     HRESULT WINAPI CreateOrCondition(IUIAutomationCondition_ *c1, IUIAutomationCondition_ *c2, IUIAutomationCondition_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        *out = nullptr;
         if (!c1 || !c2) return E_INVALIDARG;
         *out = new ComOrCondition({ c1, c2 });
         return S_OK;
@@ -3089,6 +3094,7 @@ public:
     HRESULT WINAPI CreateOrConditionFromNativeArray(IUIAutomationCondition_ **arr, int cnt, IUIAutomationCondition_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        *out = nullptr;
         size_t bytes = 0;
         if (cnt < 0 || cnt > 256 ||
             (cnt > 0 && (__builtin_mul_overflow((size_t)cnt, sizeof(void *), &bytes) || !arr || !tt_mem_readable(arr, bytes))))
@@ -3101,6 +3107,7 @@ public:
     HRESULT WINAPI CreateNotCondition(IUIAutomationCondition_ *c, IUIAutomationCondition_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        *out = nullptr;
         if (!c) return E_INVALIDARG;
         *out = new ComNotCondition(c);
         return S_OK;
