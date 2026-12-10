@@ -1692,7 +1692,7 @@ int tt_spawn_query(HANDLE h, DWORD *pid, DWORD *ppid, DWORD *status)
         process_finish(o, false);
     tt_obj_lock(o);
     *pid = (DWORD)o->u.process.pid;
-    *ppid = o->u.process.pid == getpid() ? (DWORD)tt_parent_pid() : (DWORD)o->u.process.ppid;
+    *ppid = tt_process_is_self(o) ? (DWORD)tt_parent_pid() : (DWORD)o->u.process.ppid;
     *status = o->u.process.exited ? o->u.process.status : STILL_ACTIVE_;
     tt_obj_unlock(o);
     return 0;
