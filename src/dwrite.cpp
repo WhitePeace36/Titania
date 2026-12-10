@@ -1948,13 +1948,11 @@ struct Factory final : tt::Com<Factory, IDWriteFactory3> {
         if (!out) return E_INVALIDARG;
         *out = NULL;
         if (!l) return E_INVALIDARG;
-        l->AddRef();
-        bool reg_ok = false;
         {
             tt::ScopedLock g(lock);
-            reg_ok = has_loader(collection_loaders, l);
+            if (!has_loader(collection_loaders, l)) return E_INVALIDARG;
         }
-        if (!reg_ok) { l->Release(); return E_INVALIDARG; }
+        l->AddRef();
         IDWriteFontFileEnumerator *en = NULL;
         HRESULT hr = l->CreateEnumeratorFromKey(this, key, size, &en);
         l->Release();
