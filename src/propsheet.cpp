@@ -24,6 +24,7 @@
  */
 #include "ui.h"
 #include <algorithm>
+#include <unordered_set>
 #include <vector>
 
 using namespace tt_ui;
@@ -73,7 +74,17 @@ struct page {
     std::u16string title, header_title, header_sub;
     PROPSHEETPAGE_ *p() { return (PROPSHEETPAGE_ *)psp.data(); }
 };
-page *page_of(void *h) { page *p = (page *)h; return p && p->magic == PAGE_MAGIC ? p : nullptr; }
+pthread_mutex_t g_pages_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<void *> g_pages;
+
+page *page_of(void *h)
+{
+    if (!h) return nullptr;
+    tt::ScopedLock l(g_pages_lock);
+    if (g_pages.find(h) == g_pages.end()) return nullptr;
+    page *p = (page *)h;
+    return p->magic == PAGE_MAGIC ? p : nullptr;
+}
 
 std::u16string res_string(HINSTANCE inst, const void *s, bool ansi)
 {
@@ -152,11 +163,19 @@ page *create_page(const PROPSHEETPAGE_ *src, bool ansi)
     }
     if ((p->dwFlags & PSP_USEREFPARENT) && src->dwSize > offsetof(PROPSHEETPAGE_, pcRefParent) && p->pcRefParent) (*p->pcRefParent)++;
     if ((p->dwFlags & PSP_USECALLBACK) && p->pfnCallback) ((page_cb_t)p->pfnCallback)(nullptr, PSPCB_ADDREF, p);
+    {
+        tt::ScopedLock l(g_pages_lock);
+        g_pages.insert(pg);
+    }
     return pg;
 }
 void destroy_page(page *pg)
 {
     if (!pg) return;
+    {
+        tt::ScopedLock l(g_pages_lock);
+        if (g_pages.erase(pg) == 0) return;
+    }
     PROPSHEETPAGE_ *p = pg->p();
     if ((p->dwFlags & PSP_USECALLBACK) && p->pfnCallback) ((page_cb_t)p->pfnCallback)(nullptr, PSPCB_RELEASE, p);
     if ((p->dwFlags & PSP_USEREFPARENT) && p->dwSize > offsetof(PROPSHEETPAGE_, pcRefParent) && p->pcRefParent) (*p->pcRefParent)--;
@@ -410,6 +429,7 @@ void remove_page(sheet *s, int i)
     if (s->active > i) s->active--;
     else if (was_active) s->active = s->pages.empty() ? -1 : std::min(s->active, (int)s->pages.size() - 1);
     if (s->active >= 0 && s->tab) send(s->tab, 0x130C, (WPARAM)s->active, 0);
+    if (s->pages.empty() && !s->modeless) s->ended = true;
     if (sp.own) destroy_page(sp.pg);
 }
 
@@ -528,7 +548,17 @@ INT_PTR WINAPI sheet_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         enable(item(h, IDC_APPLY_BUTTON), false);
         if (s->wizard) wizard_buttons(s, PSWIZB_BACK | PSWIZB_NEXT);
         s->initializing = false;
-        if (!set_cur_sel(s, s->start, false) && !s->pages.empty()) set_cur_sel(s, 0, false);
+        int try_idx = s->start;
+        while (!s->pages.empty()) {
+            if (try_idx < 0 || try_idx >= (int)s->pages.size()) try_idx = 0;
+            if (set_cur_sel(s, try_idx, false)) break;
+            /* Page dialog creation failed (e.g. bad control class): drop failed page */
+            remove_page(s, try_idx);
+        }
+        if (s->active < 0 && !s->modeless) {
+            s->ended = true;
+            s->result = 0;
+        }
         if ((s->h.dwFlags & PSH_USECALLBACK) && s->h.pfnCallback) ((sheet_cb_t)s->h.pfnCallback)(h, PSCB_INITIALIZED, 0);
         return TRUE;
     }
@@ -779,13 +809,22 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
     UI("user32", CreateDialogIndirectParamW, HWND (WINAPI *)(HINSTANCE, const void *, HWND, DLGPROC_, LPARAM));
     HWND h = CreateDialogIndirectParamW_(hdr->hInstance, t.w.data(), s->parent, sheet_proc, (LPARAM)s);
     if (!h) { for (sheet_page &sp : s->pages) if (sp.own) destroy_page(sp.pg); delete s; return -1; }
+    if (!s->modeless && s->ended) {
+        UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
+        INT_PTR ret = s->result;
+        DestroyWindow_(h);
+        delete s;
+        return ret;
+    }
     show(h, true);
     if (s->modeless) return (INT_PTR)h;
-    /* modal: the owner is disabled while the sheet runs */
+    /* modal: the owner is disabled while the sheet runs (never disable the desktop window) */
+    UI("user32", GetDesktopWindow, HWND (WINAPI *)(void));
     UI("user32", GetMessageW, BOOL (WINAPI *)(MSG *, HWND, UINT, UINT));
     UI("user32", PostQuitMessage, void (WINAPI *)(int));
     UI("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
-    if (s->parent) enable(s->parent, false);
+    HWND owner = (s->parent && s->parent != GetDesktopWindow_()) ? s->parent : nullptr;
+    if (owner) enable(owner, false);
     MSG msg = {};
     BOOL r = TRUE;
     while (win_alive(h) && !s->ended && (r = GetMessageW_(&msg, nullptr, 0, 0)) > 0) {
@@ -793,7 +832,7 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
     }
     if (r == 0) PostQuitMessage_((int)msg.wParam);
     INT_PTR ret = r < 0 ? -1 : s->result;
-    if (s->parent) enable(s->parent, true);
+    if (owner) enable(owner, true);
     DestroyWindow_(h);
     delete s;
     return ret;
