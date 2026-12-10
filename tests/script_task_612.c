@@ -103,6 +103,7 @@ static void test_xmllite(void)
             { "<a attr1=\"val &#12a;\"/>",  (HRESULT)0xC00CEE22 },
             { "<a attr1=\"val &#xg;\"/>",   (HRESULT)0xC00CEE27 },
             { "<a attr1=\"val &#x12g;\"/>", (HRESULT)0xC00CEE22 },
+            { "<a attr1=\"val&#X41;\"/>",    (HRESULT)0xC00CEE28 },
             { "<a attr1=\"attr<value\"/>",  (HRESULT)0xC00CEE26 },
         };
         for (size_t i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); i++) {
@@ -211,6 +212,14 @@ static void test_mstask(void)
         if (cur) {
             CHECK(IPersistFile_Load(pf, cur, STGM_READ) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND),
                   "Load unsaved curfile returns ERROR_FILE_NOT_FOUND");
+            /* Save Copy As (fRemember=FALSE) must not clear IsDirty or register cur_file */
+            WCHAR copy_path[MAX_PATH];
+            GetTempPathW(MAX_PATH, copy_path);
+            wcscat(copy_path, L"tt612_save_copy.job");
+            DeleteFileW(copy_path);
+            CHECK(IPersistFile_Save(pf, copy_path, FALSE) == S_OK, "Save(copy, FALSE) succeeds");
+            CHECK(IPersistFile_IsDirty(pf) == S_OK, "Save(copy, FALSE) keeps IsDirty S_OK");
+            DeleteFileW(copy_path);
             CHECK(IPersistFile_Save(pf, NULL, FALSE) == S_OK, "Save(NULL) creates job file");
             CHECK(IPersistFile_IsDirty(pf) == S_FALSE, "IsDirty cleared after Save");
             CHECK(IPersistFile_Load(pf, cur, STGM_READ) == S_OK, "Load after Save returns S_OK");
@@ -218,6 +227,10 @@ static void test_mstask(void)
                   "Save(existing_curfile) returns ERROR_FILE_EXISTS");
             CoTaskMemFree(cur);
         }
+        /* Wild non-NULL REFIID must fail cleanly with E_INVALIDARG */
+        void *bad_out = (void *)(uintptr_t)0xdeadbeef;
+        CHECK(ITask_QueryInterface(task, (REFIID)(uintptr_t)0xdeadbeef, &bad_out) == E_INVALIDARG && bad_out == NULL,
+              "ITask QI wild REFIID returns E_INVALIDARG");
         IPersistFile_Release(pf);
     }
 
@@ -383,6 +396,37 @@ static const IActiveScriptSiteVtbl kSiteVtbl = {
 };
 static IActiveScriptSite g_site = { (IActiveScriptSiteVtbl *)&kSiteVtbl };
 
+/* Foreign guest IDispatchEx object for H1 type-confusion regression check */
+static HRESULT WINAPI fdx_QI(IDispatchEx *d, REFIID riid, void **out)
+{
+    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IDispatch) || IsEqualGUID(riid, &IID_IDispatchEx)) {
+        *out = d;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI fdx_AddRef(IDispatchEx *d) { (void)d; return 2; }
+static ULONG WINAPI fdx_Release(IDispatchEx *d) { (void)d; return 1; }
+static HRESULT WINAPI fdx_GetTypeInfoCount(IDispatchEx *d, UINT *n) { (void)d; *n = 0; return S_OK; }
+static HRESULT WINAPI fdx_GetTypeInfo(IDispatchEx *d, UINT i, LCID l, ITypeInfo **t) { (void)d; (void)i; (void)l; *t = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI fdx_GetIDsOfNames(IDispatchEx *d, REFIID r, LPOLESTR *n, UINT c, LCID l, DISPID *id) { (void)d; (void)r; (void)n; (void)c; (void)l; (void)id; return DISP_E_UNKNOWNNAME; }
+static HRESULT WINAPI fdx_Invoke(IDispatchEx *d, DISPID id, REFIID r, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, UINT *ae) { (void)d; (void)id; (void)r; (void)l; (void)f; (void)p; (void)res; (void)e; (void)ae; return DISP_E_MEMBERNOTFOUND; }
+static HRESULT WINAPI fdx_GetDispID(IDispatchEx *d, BSTR n, DWORD f, DISPID *id) { (void)d; (void)n; (void)f; *id = -1; return DISP_E_UNKNOWNNAME; }
+static HRESULT WINAPI fdx_InvokeEx(IDispatchEx *d, DISPID id, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, IServiceProvider *sp) { (void)d; (void)id; (void)l; (void)f; (void)p; (void)res; (void)e; (void)sp; return DISP_E_MEMBERNOTFOUND; }
+static HRESULT WINAPI fdx_DeleteByName(IDispatchEx *d, BSTR n, DWORD f) { (void)d; (void)n; (void)f; return S_OK; }
+static HRESULT WINAPI fdx_DeleteByID(IDispatchEx *d, DISPID id) { (void)d; (void)id; return S_OK; }
+static HRESULT WINAPI fdx_GetProps(IDispatchEx *d, DISPID id, DWORD f, DWORD *p) { (void)d; (void)id; (void)f; *p = 0; return DISP_E_MEMBERNOTFOUND; }
+static HRESULT WINAPI fdx_GetName(IDispatchEx *d, DISPID id, BSTR *n) { (void)d; (void)id; *n = NULL; return DISP_E_MEMBERNOTFOUND; }
+static HRESULT WINAPI fdx_GetNext(IDispatchEx *d, DWORD f, DISPID id, DISPID *nid) { (void)d; (void)f; (void)id; *nid = -1; return S_FALSE; }
+static HRESULT WINAPI fdx_GetParent(IDispatchEx *d, IUnknown **u) { (void)d; *u = NULL; return E_NOTIMPL; }
+
+static const IDispatchExVtbl kForeignDispExVtbl = {
+    fdx_QI, fdx_AddRef, fdx_Release, fdx_GetTypeInfoCount, fdx_GetTypeInfo, fdx_GetIDsOfNames, fdx_Invoke,
+    fdx_GetDispID, fdx_InvokeEx, fdx_DeleteByName, fdx_DeleteByID, fdx_GetProps, fdx_GetName, fdx_GetNext, fdx_GetParent
+};
+static IDispatchEx g_foreign_dispex = { (IDispatchExVtbl *)&kForeignDispExVtbl };
+
 static void test_jscript(void)
 {
     IActiveScript *sc = NULL;
@@ -479,8 +523,117 @@ static void test_jscript(void)
             CHECK(ITypeInfo_GetTypeComp(ti, &tc2) == S_OK && tc2 == tc1, "JS GetTypeComp == QI");
             if (tc2) ITypeComp_Release(tc2);
             if (tc1) ITypeComp_Release(tc1);
+            /* H4: ReleaseFuncDesc(NULL) is a safe no-op */
+            ITypeInfo_ReleaseFuncDesc(ti, NULL);
+            /* H5: GetIDsOfNames initializes all memids[1..] to -1 */
+            LPOLESTR qnames[2] = { L"Foo", L"extra" };
+            MEMBERID qids[2] = { 123, 456 };
+            CHECK(ITypeInfo_GetIDsOfNames(ti, qnames, 2, qids) == S_OK && qids[0] > 0 && qids[1] == -1,
+                  "ITypeInfo::GetIDsOfNames initializes trailing memids");
+            /* M2: wild non-NULL REFIID rejected cleanly */
+            void *bad_ti = (void *)(uintptr_t)0xdeadbeef;
+            CHECK(ITypeInfo_QueryInterface(ti, (REFIID)(uintptr_t)0xdeadbeef, &bad_ti) == E_INVALIDARG && bad_ti == NULL,
+                  "ITypeInfo QI wild REFIID");
             ITypeInfo_Release(ti);
         }
+        /* H1: foreign IDispatchEx assigned to Foo.prototype must not cause type confusion on new Foo() */
+        BSTR bfoo = SysAllocString(L"Foo");
+        DISPID fid = -1;
+        if (SUCCEEDED(IDispatchEx_GetDispID(sdex, bfoo, 0, &fid))) {
+            DISPPARAMS dp0 = { 0 };
+            VARIANT fv;
+            VariantInit(&fv);
+            if (SUCCEEDED(IDispatchEx_InvokeEx(sdex, fid, 0, DISPATCH_PROPERTYGET, &dp0, &fv, NULL, NULL)) &&
+                V_VT(&fv) == VT_DISPATCH && V_DISPATCH(&fv)) {
+                IDispatchEx *fdex = NULL;
+                if (SUCCEEDED(IDispatch_QueryInterface(V_DISPATCH(&fv), &IID_IDispatchEx, (void **)&fdex)) && fdex) {
+                    BSTR bproto = SysAllocString(L"prototype");
+                    DISPID pid = -1;
+                    if (SUCCEEDED(IDispatchEx_GetDispID(fdex, bproto, fdexNameEnsure, &pid))) {
+                        VARIANT pv;
+                        VariantInit(&pv);
+                        V_VT(&pv) = VT_DISPATCH;
+                        V_DISPATCH(&pv) = (IDispatch *)&g_foreign_dispex;
+                        DISPID putid = DISPID_PROPERTYPUT;
+                        DISPPARAMS pdp = { &pv, &putid, 1, 1 };
+                        CHECK(IDispatchEx_InvokeEx(fdex, pid, 0, DISPATCH_PROPERTYPUT, &pdp, NULL, NULL, NULL) == S_OK,
+                              "assign foreign IDispatchEx to Foo.prototype");
+                    }
+                    SysFreeString(bproto);
+                    IDispatchEx_Release(fdex);
+                }
+            }
+            VariantClear(&fv);
+        }
+        SysFreeString(bfoo);
+        VARIANT nfv;
+        VariantInit(&nfv);
+        CHECK(ASP_ParseScriptText(parse, L"new Foo()", NULL, NULL, NULL, 0, 0, SCRIPTTEXT_ISEXPRESSION, &nfv, NULL) == S_OK &&
+              V_VT(&nfv) == VT_DISPATCH && V_DISPATCH(&nfv) != NULL, "new Foo() with foreign prototype safe");
+        VariantClear(&nfv);
+
+        /* M6 + L3: InvokeEx with pdp=NULL & DISPATCH_METHOD|PROPERTYGET, and formal param binding */
+        CHECK(ASP_ParseScriptText(parse, L"function add2(x, y) { return x + y; } function ret9() { return 9; }",
+                NULL, NULL, NULL, 0, 0, 0, NULL, NULL) == S_OK, "JS add2/ret9 decl");
+        BSTR br9 = SysAllocString(L"ret9");
+        DISPID r9id = -1;
+        if (SUCCEEDED(IDispatchEx_GetDispID(sdex, br9, 0, &r9id))) {
+            VARIANT r9v;
+            VariantInit(&r9v);
+            CHECK(IDispatchEx_InvokeEx(sdex, r9id, 0, DISPATCH_METHOD | DISPATCH_PROPERTYGET, NULL, &r9v, NULL, NULL) == S_OK &&
+                  V_VT(&r9v) == VT_I4 && V_I4(&r9v) == 9, "InvokeEx METHOD|PROPERTYGET with pdp=NULL invokes function");
+            VariantClear(&r9v);
+        }
+        SysFreeString(br9);
+        BSTR badd = SysAllocString(L"add2");
+        DISPID addid = -1;
+        if (SUCCEEDED(IDispatchEx_GetDispID(sdex, badd, 0, &addid))) {
+            VARIANT args[2], res;
+            VariantInit(&args[0]); VariantInit(&args[1]); VariantInit(&res);
+            V_VT(&args[0]) = VT_I4; V_I4(&args[0]) = 30; /* y */
+            V_VT(&args[1]) = VT_I4; V_I4(&args[1]) = 12; /* x */
+            DISPPARAMS dp2 = { args, NULL, 2, 0 };
+            CHECK(IDispatchEx_InvokeEx(sdex, addid, 0, DISPATCH_METHOD, &dp2, &res, NULL, NULL) == S_OK &&
+                  V_VT(&res) == VT_I4 && V_I4(&res) == 42, "JS formal param binding add2(12, 30) == 42");
+            VariantClear(&res);
+        }
+        SysFreeString(badd);
+
+        /* H2/H3/M3/L2: recursion depth guard, empty parens, overflow double->R8, unclosed block comment */
+        VARIANT ev;
+        VariantInit(&ev);
+        CHECK(ASP_ParseScriptText(parse, L"()", NULL, NULL, NULL, 0, 0, SCRIPTTEXT_ISEXPRESSION, &ev, NULL) == S_OK, "JS () no OOB");
+        VariantClear(&ev);
+        CHECK(ASP_ParseScriptText(parse, L"(   )", NULL, NULL, NULL, 0, 0, SCRIPTTEXT_ISEXPRESSION, &ev, NULL) == S_OK, "JS ( ) no OOB");
+        VariantClear(&ev);
+        CHECK(ASP_ParseScriptText(parse, L"2000000000 + 2000000000", NULL, NULL, NULL, 0, 0, SCRIPTTEXT_ISEXPRESSION, &ev, NULL) == S_OK &&
+              V_VT(&ev) == VT_R8 && V_R8(&ev) == 4000000000.0, "JS out-of-range int32 promoted to VT_R8");
+        VariantClear(&ev);
+        CHECK(ASP_ParseScriptText(parse, L"/* unclosed comment", NULL, NULL, NULL, 0, 0, 0, NULL, NULL) == S_OK, "JS unclosed /* safe");
+        CHECK(FAILED(ASP_ParseScriptText(parse, L"function rec() { rec(); } rec();", NULL, NULL, NULL, 0, 0, 0, NULL, NULL)),
+              "JS infinite recursion capped cleanly without stack overflow");
+
+        /* H5: Math.max with bogus rgvarg must not fault */
+        VARIANT mm;
+        VariantInit(&mm);
+        if (SUCCEEDED(ASP_ParseScriptText(parse, L"Math.max", NULL, NULL, NULL, 0, 0, SCRIPTTEXT_ISEXPRESSION, &mm, NULL)) &&
+            V_VT(&mm) == VT_DISPATCH && V_DISPATCH(&mm)) {
+            DISPPARAMS bad_dp = { (VARIANT *)(uintptr_t)0xdeadbeef, NULL, 1, 0 };
+            VARIANT mr;
+            VariantInit(&mr);
+            CHECK(IDispatch_Invoke(V_DISPATCH(&mm), DISPID_VALUE, &IID_NULL, 0, DISPATCH_METHOD, &bad_dp, &mr, NULL, NULL) == S_OK,
+                  "Math.max ignores unreadable rgvarg cleanly");
+            VariantClear(&mr);
+        }
+        VariantClear(&mm);
+
+        /* M2: wild non-NULL REFIID on ActiveScript and ScriptDispatch */
+        void *bad_as = (void *)(uintptr_t)0xdeadbeef;
+        CHECK(IActiveScript_QueryInterface(sc, (REFIID)(uintptr_t)0xdeadbeef, &bad_as) == E_INVALIDARG && bad_as == NULL,
+              "ActiveScript QI wild REFIID");
+        bad_as = (void *)(uintptr_t)0xdeadbeef;
+        CHECK(IDispatchEx_QueryInterface(sdex, (REFIID)(uintptr_t)0xdeadbeef, &bad_as) == E_INVALIDARG && bad_as == NULL,
+              "ScriptDispatch QI wild REFIID");
         IDispatchEx_Release(sdex);
     }
 
