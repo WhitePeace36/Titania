@@ -36,7 +36,6 @@ TT_GUID(IID_IImageList_u32,         0x46eb5926, 0x582e, 0x4017, 0x9f, 0xdf, 0xe8
 TT_GUID(IID_IImageList2_u32,        0x192b9d83, 0x50fc, 0x457b, 0x90, 0xa0, 0x2b, 0x82, 0xa8, 0xb5, 0xda, 0xe1);
 TT_GUID(IID_IExtractIconW_u32,      0x000214fa, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IDropSource_u32,        0x00000121, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
-TT_GUID(IID_IContextMenu_u32,       0x000214e4, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IOleWindow_u32,         0x00000114, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IShellView_u32,         0x000214e3, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IShellPropSheetExt_u32, 0x000214e9, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
@@ -106,19 +105,6 @@ struct CSFV_u32 {
 };
 static_assert(sizeof(CSFV_u32) == (TT_64 ? 56 : 28));
 
-struct DEFCONTEXTMENU_u32 {
-    HWND hwnd;
-    tt::IUnknown *pcmcb;
-    const void *pidlFolder;
-    tt::IUnknown *psf;
-    UINT cidl;
-    const void **apidl;
-    tt::IUnknown *punkAssociationInfo;
-    UINT cKeys;
-    const HKEY *aKeys;
-};
-static_assert(sizeof(DEFCONTEXTMENU_u32) == (TT_64 ? 72 : 36));
-
 struct SHFOLDERCUSTOMSETTINGS_u32 {
     DWORD dwSize;
     DWORD dwMask;
@@ -185,18 +171,6 @@ struct OPENFILENAMEW_u32 {
     void *pvReserved;
     DWORD dwReserved;
     DWORD FlagsEx;
-};
-
-struct CMINVOKECOMMANDINFO_u32 {
-    DWORD cbSize;
-    DWORD fMask;
-    HWND hwnd;
-    const char *lpVerb;
-    const char *lpParameters;
-    const char *lpDirectory;
-    int nShow;
-    DWORD dwHotKey;
-    HANDLE hIcon;
 };
 
 struct FOLDERSETTINGS_u32 {
@@ -302,12 +276,6 @@ struct IDropSource_u32 : tt::IUnknown {
     virtual HRESULT WINAPI GiveFeedback(DWORD dwEffect) = 0;
 };
 
-struct IContextMenu_u32 : tt::IUnknown {
-    virtual HRESULT WINAPI QueryContextMenu(HANDLE hmenu, UINT indexMenu, UINT idCmdFirst, UINT idCmdLast, UINT uFlags) = 0;
-    virtual HRESULT WINAPI InvokeCommand(CMINVOKECOMMANDINFO_u32 *pici) = 0;
-    virtual HRESULT WINAPI GetCommandString(UINT_PTR idCmd, UINT uType, UINT *pReserved, char *pszName, UINT cchMax) = 0;
-};
-
 struct IOleWindow_u32 : tt::IUnknown {
     virtual HRESULT WINAPI GetWindow(HWND *phwnd) = 0;
     virtual HRESULT WINAPI ContextSensitiveHelp(BOOL fEnterMode) = 0;
@@ -346,11 +314,6 @@ struct IEnumAssocHandlers_u32 : tt::IUnknown {
     virtual HRESULT WINAPI Next(ULONG celt, IAssocHandler_u32 **rgelt, ULONG *pceltFetched) = 0;
 };
 
-struct IContextMenuCB_u32 : tt::IUnknown {
-    virtual HRESULT WINAPI CallBack(tt::IUnknown *psf, HWND hwndOwner, tt::IUnknown *pdtobj, UINT uMsg, WPARAM wParam, LPARAM lParam) = 0;
-};
-
-typedef HRESULT (WINAPI *LPFNDFMCALLBACK_u32)(tt::IUnknown *psf, HWND hwnd, tt::IUnknown *pdtobj, UINT uMsg, WPARAM wParam, LPARAM lParam);
 typedef LONG (WINAPI *CPLAPPLET_u32)(HWND hwndCPl, UINT uMsg, LPARAM lParam1, LPARAM lParam2);
 
 /* ------------------------------------------------------------------ helpers */
@@ -729,50 +692,6 @@ public:
         return S_OK;
     }
     HRESULT WINAPI GiveFeedback(DWORD) override { return (HRESULT)0x00040102 /* DRAGDROP_S_USEDEFAULTCURSORS */; }
-};
-
-/* ---- Default IContextMenu for CDefFolderMenu_Create2 & SHCreateDefaultContextMenu ---- */
-class DefaultContextMenuImpl final : public tt::Com<DefaultContextMenuImpl, IContextMenu_u32> {
-    HWND hwnd_;
-    tt::IUnknown *psf_;
-    LPFNDFMCALLBACK_u32 cb_fn_;
-    IContextMenuCB_u32 *cb_obj_;
-public:
-    DefaultContextMenuImpl(HWND hwnd, tt::IUnknown *psf, LPFNDFMCALLBACK_u32 fn, IContextMenuCB_u32 *cb)
-        : hwnd_(hwnd), psf_(psf), cb_fn_(fn), cb_obj_(cb)
-    {
-        if (psf_) psf_->AddRef();
-        if (cb_obj_) cb_obj_->AddRef();
-    }
-    ~DefaultContextMenuImpl()
-    {
-        if (psf_) psf_->Release();
-        if (cb_obj_) cb_obj_->Release();
-    }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IContextMenu_u32 }); }
-    HRESULT WINAPI QueryContextMenu(HANDLE hmenu, UINT indexMenu, UINT idCmdFirst, UINT idCmdLast, UINT uFlags) override
-    {
-        if (!hmenu) return E_INVALIDARG;
-        (void)indexMenu; (void)idCmdLast; (void)uFlags;
-        if (cb_fn_) cb_fn_(psf_, hwnd_, nullptr, 1 /* DFM_MERGECONTEXTMENU */, uFlags, 0);
-        if (cb_obj_) cb_obj_->CallBack(psf_, hwnd_, nullptr, 1, uFlags, 0);
-        (void)idCmdFirst;
-        return S_OK; /* 0 items added */
-    }
-    HRESULT WINAPI InvokeCommand(CMINVOKECOMMANDINFO_u32 *pici) override
-    {
-        if (!pici || !tt_mem_readable(pici, sizeof(CMINVOKECOMMANDINFO_u32)) ||
-            pici->cbSize < sizeof(CMINVOKECOMMANDINFO_u32))
-            return E_INVALIDARG;
-        if (cb_fn_) return cb_fn_(psf_, hwnd_, nullptr, 2 /* DFM_INVOKECOMMAND */, (WPARAM)(uintptr_t)pici->lpVerb, (LPARAM)pici->lpParameters);
-        if (cb_obj_) return cb_obj_->CallBack(psf_, hwnd_, nullptr, 2, (WPARAM)(uintptr_t)pici->lpVerb, (LPARAM)pici->lpParameters);
-        return E_NOTIMPL;
-    }
-    HRESULT WINAPI GetCommandString(UINT_PTR, UINT, UINT *, char *pszName, UINT cchMax) override
-    {
-        if (pszName && cchMax && tt_mem_writable(pszName, 1)) pszName[0] = 0;
-        return E_NOTIMPL;
-    }
 };
 
 /* ---- IShellView for SHCreateShellFolderView / SHCreateShellFolderViewEx ---- */
@@ -1375,33 +1294,6 @@ static UINT merge_menus_impl(HANDLE hmDst, HANDLE hmSrc, UINT uInsert, UINT uIDA
 static WINAPI UINT tt_Shell_MergeMenus(HANDLE hmDst, HANDLE hmSrc, UINT uInsert, UINT uIDAdjust, UINT uIDAdjustMax, ULONG uFlags)
 {
     return merge_menus_impl(hmDst, hmSrc, uInsert, uIDAdjust, uIDAdjustMax, uFlags, 0);
-}
-
-static WINAPI HRESULT tt_CDefFolderMenu_Create2(const void *pidlFolder, HWND hwnd, UINT cidl, const void **apidl,
-                                                tt::IUnknown *psf, LPFNDFMCALLBACK_u32 lpfn, UINT nKeys, const HKEY *ahkeys,
-                                                IContextMenu_u32 **ppcm)
-{
-    (void)pidlFolder; (void)cidl; (void)apidl; (void)nKeys; (void)ahkeys;
-    if (!ppcm || !tt_mem_writable(ppcm, sizeof(*ppcm))) return E_POINTER;
-    *ppcm = nullptr;
-    if (psf && !tt_mem_readable(psf, sizeof(void *))) return E_INVALIDARG;
-    *ppcm = new DefaultContextMenuImpl(hwnd, psf, lpfn, nullptr);
-    return S_OK;
-}
-
-static WINAPI HRESULT tt_SHCreateDefaultContextMenu(const DEFCONTEXTMENU_u32 *pdcm, const GUID *riid, void **ppv)
-{
-    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
-    *ppv = nullptr;
-    if (!pdcm || !riid || !tt_mem_readable(pdcm, sizeof(*pdcm)) || !tt_mem_readable(riid, sizeof(GUID)))
-        return E_INVALIDARG;
-    if (pdcm->psf && !tt_mem_readable(pdcm->psf, sizeof(void *))) return E_INVALIDARG;
-    if (pdcm->pcmcb && !tt_mem_readable(pdcm->pcmcb, sizeof(void *))) return E_INVALIDARG;
-    IContextMenuCB_u32 *cb = (IContextMenuCB_u32 *)pdcm->pcmcb;
-    auto *cm = new DefaultContextMenuImpl(pdcm->hwnd, pdcm->psf, nullptr, cb);
-    HRESULT hr = cm->QueryInterface(*riid, ppv);
-    cm->Release();
-    return hr;
 }
 
 static WINAPI void *tt_SHFind_InitMenuPopup(HANDLE hmenu, HWND hwndOwner, UINT idCmdFirst, UINT idCmdLast)
@@ -2514,7 +2406,7 @@ TT_EXPORTS("shell32", shell32_ui,
     TT_X(SHUpdateImageA), TT_X(SHUpdateImageW), TT_X(SHHandleUpdateImage), TT_X(ExtractVersionResource16W),
     TT_X(DAD_SetDragImage), TT_X(DAD_DragEnterEx), TT_X(DAD_DragMove), TT_X(DAD_DragLeave),
     TT_X(DAD_ShowDragImage), TT_X(DAD_AutoScroll), TT_X(SHDoDragDrop),
-    TT_X(Shell_MergeMenus), TT_X(CDefFolderMenu_Create2), TT_X(SHCreateDefaultContextMenu), TT_X(SHFind_InitMenuPopup),
+    TT_X(Shell_MergeMenus), TT_X(SHFind_InitMenuPopup),
     TT_X(SHCreateShellFolderView), TT_X(SHCreateShellFolderViewEx), TT_X(SHShellFolderView_Message), TT_X(SHLimitInputEdit),
     TT_X(SHCreatePropSheetExtArray), TT_X(SHAddFromPropSheetExtArray),
     TT_X(SHReplaceFromPropSheetExtArray), TT_X(SHDestroyPropSheetExtArray),

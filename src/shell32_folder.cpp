@@ -40,6 +40,7 @@ TT_GUID(KF_Documents_, 0xfdd39ad0, 0x238f, 0x46af, 0xad, 0xb4, 0x6c, 0x85, 0x48,
 TT_GUID(IID_IFileSystemBindData_, 0x01e18d10, 0x4d8b, 0x11d2, 0x85, 0x5d, 0x00, 0x60, 0x08, 0x05, 0x93, 0x67);
 TT_GUID(IID_IContextMenu_, 0x000214e4, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IContextMenu2_, 0x000214f4, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IContextMenu3_, 0xbcfce0a0, 0xec17, 0x11d0, 0x8d, 0x10, 0x00, 0xa0, 0xc9, 0x0f, 0x27, 0x19);
 TT_GUID(IID_IShellView_, 0x000214e3, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 
 static_assert(sizeof(STRRET_s32) == (sizeof(void *) == 8 ? 272 : 264), "STRRET");
@@ -984,7 +985,7 @@ public:
             auto fn = TT_BUILTIN_FN("shell32", SHCreateShellFolderView, HRESULT, const void *, void **);
             return fn ? fn(&c, out) : E_FAIL;
         }
-        if (riid == IID_IContextMenu_ || riid == IID_IContextMenu2_) return context_menu(hwnd, 0, nullptr, riid, out);
+        if (is_menu(riid)) return context_menu(hwnd, 0, nullptr, riid, out);
         return E_NOINTERFACE;
     }
 
@@ -1016,8 +1017,8 @@ public:
     {
         if (!out || !can_write(out, sizeof(*out))) return E_INVALIDARG;
         *out = nullptr;
-        if (n ? !valid_array(n, pidls) : riid != IID_IContextMenu_) return E_INVALIDARG;
-        if (riid == IID_IContextMenu_ || riid == IID_IContextMenu2_) return context_menu(hwnd, n, pidls, riid, out);
+        if (n ? !valid_array(n, pidls) : !is_menu(riid)) return E_INVALIDARG;
+        if (is_menu(riid)) return context_menu(hwnd, n, pidls, riid, out);
         if (riid == IID_IDataObject_s32) {
             auto fn = TT_BUILTIN_FN("shell32", SHCreateDataObject, HRESULT, const void *, UINT, const void **, tt::IUnknown *, const GUID *, void **);
             return fn ? fn(abs().data(), n, pidls, nullptr, &riid, out) : E_FAIL;
@@ -1124,6 +1125,7 @@ private:
         for (UINT i = 0; i < n; i++) if (!pidl_size(pidls[i])) return false;
         return true;
     }
+    static bool is_menu(const GUID &riid) { return riid == IID_IContextMenu_ || riid == IID_IContextMenu2_ || riid == IID_IContextMenu3_; }
     static Pidl last_of(const Pidl &p)
     {
         const uint8_t *l = last_item(p.data());

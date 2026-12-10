@@ -1,0 +1,470 @@
+/*
+ * shell32: the shell's context menu, for items of a folder (open, cut, copy, paste, delete, properties) and for the
+ * folder itself (paste, properties): SHCreateDefaultContextMenu, CDefFolderMenu_Create2 and through them
+ * IShellFolder::GetUIObjectOf / CreateViewObject.
+ *
+ * Files travel over the OLE clipboard: the items' data object with "Preferred DropEffect" (cut = move), pasted with
+ * SHFileOperation from its CF_HDROP.
+ */
+#include "shell32_ns.h"
+
+#include <string.h>
+
+TT_GUID(IID_IContextMenu_, 0x000214e4, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IContextMenu2_, 0x000214f4, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IContextMenu3_, 0xbcfce0a0, 0xec17, 0x11d0, 0x8d, 0x10, 0x00, 0xa0, 0xc9, 0x0f, 0x27, 0x19);
+TT_GUID(IID_IShellExtInit_, 0x000214e8, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IObjectWithSite_, 0xfc4801a3, 0x2ba9, 0x11cf, 0xa2, 0x29, 0x00, 0xaa, 0x00, 0x3d, 0x73, 0x52);
+
+struct CMINVOKECOMMANDINFO_ {
+    DWORD cbSize, fMask;
+    HWND hwnd;
+    const char *lpVerb, *lpParameters, *lpDirectory;
+    int nShow;
+    DWORD dwHotKey;
+    HANDLE hIcon;
+};
+static_assert(sizeof(CMINVOKECOMMANDINFO_) == (TT_64 ? 56 : 36));
+struct DEFCONTEXTMENU_ {
+    HWND hwnd;
+    tt::IUnknown *pcmcb;
+    const void *pidlFolder;
+    IShellFolder_s32 *psf;
+    UINT cidl;
+    const void **apidl;
+    tt::IUnknown *punkAssociationInfo;
+    UINT cKeys;
+    const void *aKeys;
+};
+static_assert(sizeof(DEFCONTEXTMENU_) == (TT_64 ? 72 : 36));
+struct QCMINFO_ { HANDLE hmenu; UINT indexMenu, idCmdFirst, idCmdLast; const void *pIdMap; };
+static_assert(sizeof(QCMINFO_) == (TT_64 ? 32 : 20));
+struct SHELLEXECUTEINFOW_ {
+    DWORD cbSize; ULONG fMask; HWND hwnd; const WCHAR *lpVerb, *lpFile, *lpParameters, *lpDirectory; int nShow;
+    void *hInstApp; const void *lpIDList; const WCHAR *lpClass; HANDLE hkeyClass; DWORD dwHotKey; HANDLE hIcon, hProcess;
+};
+static_assert(sizeof(SHELLEXECUTEINFOW_) == (TT_64 ? 112 : 60));
+#if !TT_64
+#pragma pack(push, 1)   /* shellapi.h: packed on 32-bit Windows */
+#endif
+struct SHFILEOPSTRUCTW_ {
+    HWND hwnd; UINT wFunc; const WCHAR *pFrom, *pTo; WORD fFlags; BOOL fAnyOperationsAborted; void *hNameMappings; const WCHAR *lpszProgressTitle;
+};
+#if !TT_64
+#pragma pack(pop)
+#endif
+static_assert(sizeof(SHFILEOPSTRUCTW_) == (TT_64 ? 56 : 30));
+
+/* interfaces called on, or by, program objects: not in an anonymous namespace */
+struct IContextMenu3_ : tt::IUnknown {
+    virtual HRESULT WINAPI QueryContextMenu(HANDLE hmenu, UINT indexMenu, UINT idCmdFirst, UINT idCmdLast, UINT uFlags) = 0;
+    virtual HRESULT WINAPI InvokeCommand(CMINVOKECOMMANDINFO_ *pici) = 0;
+    virtual HRESULT WINAPI GetCommandString(UINT_PTR idCmd, UINT uType, UINT *pReserved, char *pszName, UINT cchMax) = 0;
+    virtual HRESULT WINAPI HandleMenuMsg(UINT, WPARAM, LPARAM) = 0;
+    virtual HRESULT WINAPI HandleMenuMsg2(UINT, WPARAM, LPARAM, LRESULT *) = 0;
+};
+struct IShellExtInit_ : tt::IUnknown {
+    virtual HRESULT WINAPI Initialize(const void *pidlFolder, IDataObject_s32 *data, HANDLE progid) = 0;
+};
+struct IObjectWithSite_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetSite(tt::IUnknown *site) = 0;
+    virtual HRESULT WINAPI GetSite(const GUID &riid, void **out) = 0;
+};
+struct IContextMenuCB_ : tt::IUnknown {
+    virtual HRESULT WINAPI CallBack(IShellFolder_s32 *psf, HWND hwnd, IDataObject_s32 *data, UINT msg, WPARAM w, LPARAM l) = 0;
+};
+typedef HRESULT (WINAPI *LPFNDFMCALLBACK_)(IShellFolder_s32 *psf, HWND hwnd, IDataObject_s32 *data, UINT msg, WPARAM w, LPARAM l);
+
+namespace {
+
+using tt_shell::Pidl;
+using tt_shell::Loc;
+using tt_shell::Ns;
+
+enum : UINT { ID_OPEN = 0, ID_DELETE = 17, ID_PROPERTIES = 19, ID_CUT = 24, ID_COPY = 25, ID_PASTE = 26, ID_CALLBACK = 64, ID_NONE = ~0u };
+enum : DWORD { EFFECT_COPY = 1, EFFECT_MOVE = 2, EFFECT_LINK = 4 };
+enum : DWORD { CAN_COPY = 1, CAN_MOVE = 2, CAN_DELETE = 0x20, HAS_PROPERTIES = 0x40 };   /* SFGAO_* */
+constexpr WORD CF_HDROP_ = 15;
+
+/* the verbs with Windows' own command ids, and the DFM_CMD_* a callback knows them by */
+struct Verb { UINT id; const char *name; const char16_t *text; WPARAM dfm; };
+const Verb verbs[] = {
+    { ID_OPEN, "open", u"&Open", 0 },
+    { ID_CUT, "cut", u"Cu&t", (WPARAM)-2 },
+    { ID_COPY, "copy", u"&Copy", (WPARAM)-3 },
+    { ID_PASTE, "paste", u"&Paste", (WPARAM)-7 },
+    { ID_DELETE, "delete", u"&Delete", (WPARAM)-1 },
+    { ID_PROPERTIES, "properties", u"P&roperties", (WPARAM)-5 },
+};
+const Verb *verb_of(UINT_PTR id)
+{
+    for (const Verb &v : verbs) if (v.id == id) return &v;
+    return nullptr;
+}
+
+FORMATETC_s32 format_of(WORD cf) { return { cf, nullptr, 1 /* DVASPECT_CONTENT */, -1, 1 /* TYMED_HGLOBAL */ }; }
+WORD drop_effect_format()
+{
+    auto fn = TT_BUILTIN_FN("user32", RegisterClipboardFormatW, UINT, const WCHAR *);
+    return fn ? (WORD)fn((const WCHAR *)u"Preferred DropEffect") : 0;
+}
+
+class ContextMenu final : public tt::Com<ContextMenu, IContextMenu3_> {
+    HWND hwnd_;
+    IShellFolder_s32 *psf_;
+    Pidl folder_;               /* empty = ask psf_ */
+    std::vector<Pidl> items_;
+    LPFNDFMCALLBACK_ cb_fn_;
+    IContextMenuCB_ *cb_obj_;
+    IDataObject_s32 *data_ = nullptr;   /* the items', for the callback */
+    UINT cb_count_ = 0;                 /* commands the callback added */
+    tt::IUnknown *site_ = nullptr;
+
+    struct ExtInit final : IShellExtInit_ {
+        ContextMenu *o;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return o->AddRef(); }
+        ULONG WINAPI Release() override { return o->Release(); }
+        HRESULT WINAPI Initialize(const void *, IDataObject_s32 *, HANDLE) override { return E_NOTIMPL; }
+    } ext_init_;
+    struct Site final : IObjectWithSite_ {
+        ContextMenu *o;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return o->AddRef(); }
+        ULONG WINAPI Release() override { return o->Release(); }
+        HRESULT WINAPI SetSite(tt::IUnknown *site) override
+        {
+            if (site) site->AddRef();
+            if (tt::IUnknown *old = __atomic_exchange_n(&o->site_, site, __ATOMIC_ACQ_REL)) old->Release();
+            return S_OK;
+        }
+        HRESULT WINAPI GetSite(const GUID &riid, void **out) override
+        {
+            if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_POINTER;
+            *out = nullptr;
+            return o->site_ ? o->site_->QueryInterface(riid, out) : E_FAIL;
+        }
+    } object_site_;
+
+public:
+    ContextMenu(HWND hwnd, IShellFolder_s32 *psf, Pidl folder, std::vector<Pidl> items, LPFNDFMCALLBACK_ fn, IContextMenuCB_ *cb)
+        : hwnd_(hwnd), psf_(psf), folder_(std::move(folder)), items_(std::move(items)), cb_fn_(fn), cb_obj_(cb)
+    {
+        ext_init_.o = object_site_.o = this;
+        if (!psf_ && !folder_.empty()) psf_ = tt_shell::new_folder(folder_);
+        else if (psf_) psf_->AddRef();
+        if (cb_obj_) cb_obj_->AddRef();
+    }
+    ~ContextMenu()
+    {
+        if (site_) site_->Release();
+        if (data_) data_->Release();
+        if (psf_) psf_->Release();
+        if (cb_obj_) cb_obj_->Release();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_POINTER;
+        if (iid == IID_IShellExtInit_) { *out = &ext_init_; AddRef(); return S_OK; }
+        if (iid == IID_IObjectWithSite_) { *out = &object_site_; AddRef(); return S_OK; }
+        return qi(iid, out, { &IID_IContextMenu_, &IID_IContextMenu2_, &IID_IContextMenu3_ });
+    }
+
+    HRESULT WINAPI QueryContextMenu(HANDLE menu, UINT index, UINT first, UINT last, UINT flags) override
+    {
+        auto insert = TT_BUILTIN_FN("user32", InsertMenuW, BOOL, HANDLE, UINT, UINT, UINT_PTR, const WCHAR *);
+        auto set_default = TT_BUILTIN_FN("user32", SetMenuDefaultItem, BOOL, HANDLE, UINT, UINT);
+        if (!menu || !insert) return E_INVALIDARG;
+        const DWORD can = attributes();
+        UINT end = 0, group = 0;   /* one past the last id used; the group of the last line */
+        auto add = [&](UINT id, UINT in_group) {
+            if (first > last || id > last - first) return;
+            if (group && group != in_group && insert(menu, index, 0xC00 /* MF_BYPOSITION | MF_SEPARATOR */, 0, nullptr) && index != ~0u) index++;
+            group = in_group;
+            if (!insert(menu, index, 0x400 /* MF_BYPOSITION */, first + id, (const WCHAR *)verb_of(id)->text)) return;
+            if (index != ~0u) index++;
+            if (id + 1 > end) end = id + 1;
+        };
+        const bool rest = !(flags & 1 /* CMF_DEFAULTONLY */);
+        if (!items_.empty() && !(flags & 8 /* CMF_NOVERBS */)) {
+            add(ID_OPEN, 1);
+            if (set_default && end) set_default(menu, first + ID_OPEN, FALSE);
+        }
+        if (rest && cb()) {
+            QCMINFO_ q = { menu, index, first + ID_CALLBACK, last, nullptr };
+            if (first <= last && last - first >= ID_CALLBACK && ask(1 /* DFM_MERGECONTEXTMENU */, flags, (LPARAM)&q) >= 0 && q.idCmdFirst > first + ID_CALLBACK) {
+                index = q.indexMenu;
+                cb_count_ = q.idCmdFirst - first - ID_CALLBACK;
+                end = ID_CALLBACK + cb_count_;
+                group = 2;
+            }
+        }
+        if (rest && !items_.empty()) {
+            if (can & CAN_MOVE) add(ID_CUT, 3);
+            if (can & CAN_COPY) add(ID_COPY, 3);
+        }
+        wstr to;
+        if (rest && target(to) && clipboard_has_files()) add(ID_PASTE, 3);
+        if (rest && !items_.empty() && (can & CAN_DELETE)) add(ID_DELETE, 4);
+        if (rest && (can & HAS_PROPERTIES)) add(ID_PROPERTIES, 5);
+        return (HRESULT)(end & 0xFFFF);
+    }
+
+    HRESULT WINAPI InvokeCommand(CMINVOKECOMMANDINFO_ *ci) override
+    {
+        if (!ci || !tt_shell::can_read(ci, sizeof *ci) || ci->cbSize < sizeof *ci) return E_INVALIDARG;
+        UINT id = ID_NONE;
+        if ((uintptr_t)ci->lpVerb < 0x10000) id = (UINT)(uintptr_t)ci->lpVerb;
+        else {
+            size_t n;
+            if (!tt_safe_cstrnlen(ci->lpVerb, 256, &n)) return E_INVALIDARG;
+            for (const Verb &v : verbs) if (!strcasecmp(v.name, ci->lpVerb)) id = v.id;
+        }
+        if (cb() && id >= ID_CALLBACK && id - ID_CALLBACK < cb_count_)
+            return ask(2 /* DFM_INVOKECOMMAND */, id - ID_CALLBACK, (LPARAM)ci->lpParameters);
+        const Verb *v = id == ID_NONE ? nullptr : verb_of(id);
+        if (!v || (items_.empty() && id != ID_PASTE && id != ID_PROPERTIES)) return E_INVALIDARG;
+        if (cb() && v->dfm) {
+            HRESULT hr = ask(2 /* DFM_INVOKECOMMAND */, v->dfm, (LPARAM)ci->lpParameters);
+            if (hr != S_FALSE && hr != E_NOTIMPL) return hr;   /* else: the default */
+        }
+        HWND hwnd = ci->hwnd ? ci->hwnd : hwnd_;
+        switch (id) {
+        case ID_OPEN: return open(hwnd, ci->fMask, ci->nShow);
+        case ID_CUT: return attributes() & CAN_MOVE ? to_clipboard(hwnd, EFFECT_MOVE) : E_FAIL;
+        case ID_COPY: return attributes() & CAN_COPY ? to_clipboard(hwnd, EFFECT_COPY | EFFECT_LINK) : E_FAIL;
+        case ID_PASTE: return paste(hwnd);
+        case ID_DELETE: return remove(hwnd);
+        case ID_PROPERTIES: return properties(hwnd);
+        }
+        return E_INVALIDARG;
+    }
+
+    HRESULT WINAPI GetCommandString(UINT_PTR id, UINT type, UINT *, char *name, UINT size) override
+    {
+        const Verb *v = verb_of(id);
+        const bool wide = type & 4 /* GCS_UNICODE */;
+        switch (type & ~4u) {
+        case 2 /* GCS_VALIDATE */: return v ? S_OK : S_FALSE;
+        case 0 /* GCS_VERB */: break;
+        default: return E_NOTIMPL;   /* help texts */
+        }
+        size_t n = v ? strlen(v->name) + 1 : 0, unit = wide ? 2 : 1;
+        if (!v || !name || size < n || !tt_shell::can_write(name, n * unit)) return E_INVALIDARG;
+        for (size_t i = 0; i < n; i++)
+            if (wide) ((WCHAR *)name)[i] = (unsigned char)v->name[i];
+            else name[i] = v->name[i];
+        return S_OK;
+    }
+    HRESULT WINAPI HandleMenuMsg(UINT, WPARAM, LPARAM) override { return E_NOTIMPL; }
+    HRESULT WINAPI HandleMenuMsg2(UINT, WPARAM, LPARAM, LRESULT *) override { return E_NOTIMPL; }
+
+private:
+    bool cb() const { return cb_fn_ || cb_obj_; }
+    HRESULT ask(UINT msg, WPARAM w, LPARAM l)
+    {
+        if (!data_ && !items_.empty()) data_ = data_object(hwnd_);
+        return cb_fn_ ? cb_fn_(psf_, hwnd_, data_, msg, w, l) : cb_obj_->CallBack(psf_, hwnd_, data_, msg, w, l);
+    }
+
+    std::vector<const void *> pointers() const
+    {
+        std::vector<const void *> p;
+        for (const Pidl &i : items_) p.push_back(i.data());
+        return p;
+    }
+    /* what can be done with all the items, or with the folder */
+    DWORD attributes() const
+    {
+        ULONG a = CAN_COPY | CAN_MOVE | CAN_DELETE | HAS_PROPERTIES;
+        auto p = pointers();
+        return psf_ && psf_->GetAttributesOf((UINT)p.size(), p.data(), &a) >= 0 ? a : 0;
+    }
+    const Pidl &folder()
+    {
+        IPersistFolder2_s32 *pf = nullptr;
+        if (folder_.empty() && psf_ && psf_->QueryInterface(IID_IPersistFolder2_s32, (void **)&pf) >= 0 && pf) {
+            void *p = nullptr;
+            if (pf->GetCurFolder(&p) >= 0 && p) {
+                folder_ = tt_shell::pidl_copy(p);
+                if (auto fn = TT_BUILTIN_FN("ole32", CoTaskMemFree, void, void *)) fn(p);
+            }
+            pf->Release();
+        }
+        return folder_;
+    }
+    Loc item(size_t i) { return tt_shell::walk(Loc(), tt_shell::pidl_concat(folder(), items_[i].data()).data()); }
+    /* where paste goes: the first item, or the folder */
+    bool target(wstr &path)
+    {
+        Loc l = items_.empty() ? tt_shell::walk(Loc(), folder().data()) : item(0);
+        return l.dir && l.fs_path(path);
+    }
+    /* the items' paths, each with its terminator, and one more; "" = not all of them are files */
+    wstr file_list()
+    {
+        wstr all;
+        for (size_t i = 0; i < items_.size(); i++) {
+            Loc l = item(i);
+            if (l.kind != Ns::Fs || !l.file) return wstr();
+            all.append(l.path.c_str(), l.path.size() + 1);
+        }
+        all += u'\0';
+        return all;
+    }
+    IDataObject_s32 *data_object(HWND hwnd) const
+    {
+        auto p = pointers();
+        IDataObject_s32 *d = nullptr;
+        return psf_ && psf_->GetUIObjectOf(hwnd, (UINT)p.size(), p.data(), IID_IDataObject_s32, nullptr, (void **)&d) >= 0 ? d : nullptr;
+    }
+
+    HRESULT open(HWND hwnd, DWORD mask, int show)
+    {
+        auto exec = TT_BUILTIN_FN("shell32", ShellExecuteExW, BOOL, SHELLEXECUTEINFOW_ *);
+        auto err = TT_BUILTIN_FN("kernel32", GetLastError, DWORD);
+        HRESULT hr = exec ? S_OK : E_FAIL;
+        for (const Pidl &i : items_) {
+            Pidl abs = tt_shell::pidl_concat(folder(), i.data());
+            SHELLEXECUTEINFOW_ se = {};
+            se.cbSize = sizeof se;
+            se.fMask = 4 /* SEE_MASK_IDLIST */ | (mask & 0x400 /* CMIC_MASK_FLAG_NO_UI */);
+            se.hwnd = hwnd;
+            se.lpIDList = abs.data();
+            se.nShow = show ? show : 1;
+            if (abs.empty() || !exec || !exec(&se)) hr = (HRESULT)(0x80070000u | (err ? err() & 0xFFFF : 2));
+        }
+        return hr;
+    }
+    HRESULT to_clipboard(HWND hwnd, DWORD effect)
+    {
+        auto set = TT_BUILTIN_FN("ole32", OleSetClipboard, HRESULT, IDataObject_s32 *);
+        auto alloc = TT_BUILTIN_FN("kernel32", GlobalAlloc, HANDLE, UINT, SIZE_T);
+        auto free_ = TT_BUILTIN_FN("kernel32", GlobalFree, HANDLE, HANDLE);
+        IDataObject_s32 *d = set && alloc && free_ ? data_object(hwnd) : nullptr;
+        if (!d) return E_FAIL;
+        FORMATETC_s32 f = format_of(drop_effect_format());
+        STGMEDIUM_s32 m = { 1 /* TYMED_HGLOBAL */, alloc(0 /* GMEM_FIXED */, sizeof effect), nullptr };
+        HRESULT hr = m.hGlobal ? S_OK : E_OUTOFMEMORY;
+        if (m.hGlobal) {
+            memcpy(m.hGlobal, &effect, sizeof effect);
+            hr = d->SetData(&f, &m, TRUE);
+            if (hr < 0) free_(m.hGlobal);
+        }
+        if (hr >= 0) hr = set(d);
+        d->Release();
+        return hr;
+    }
+    static bool clipboard_has_files()
+    {
+        auto has = TT_BUILTIN_FN("user32", IsClipboardFormatAvailable, BOOL, UINT);
+        return has && has(CF_HDROP_);
+    }
+    HRESULT paste(HWND hwnd)
+    {
+        wstr to, from;
+        if (!target(to)) return E_FAIL;
+        to += u'\0';
+        auto get = TT_BUILTIN_FN("ole32", OleGetClipboard, HRESULT, IDataObject_s32 **);
+        auto set = TT_BUILTIN_FN("ole32", OleSetClipboard, HRESULT, IDataObject_s32 *);
+        auto release = TT_BUILTIN_FN("ole32", ReleaseStgMedium, void, STGMEDIUM_s32 *);
+        auto lock = TT_BUILTIN_FN("kernel32", GlobalLock, void *, HANDLE);
+        auto unlock = TT_BUILTIN_FN("kernel32", GlobalUnlock, BOOL, HANDLE);
+        auto size = TT_BUILTIN_FN("kernel32", GlobalSize, SIZE_T, HANDLE);
+        auto query = TT_BUILTIN_FN("shell32", DragQueryFileW, UINT, HANDLE, UINT, WCHAR *, UINT);
+        auto op = TT_BUILTIN_FN("shell32", SHFileOperationW, int, SHFILEOPSTRUCTW_ *);
+        IDataObject_s32 *d = nullptr;
+        HRESULT hr = get && set && release && lock && unlock && size && query && op ? get(&d) : E_FAIL;
+        if (hr < 0 || !d) return hr < 0 ? hr : E_FAIL;
+        FORMATETC_s32 f = format_of(CF_HDROP_);
+        STGMEDIUM_s32 m = {};
+        if (d->GetData(&f, &m) >= 0) {
+            std::vector<WCHAR> name;
+            for (UINT i = 0, n = query(m.hGlobal, ~0u, nullptr, 0); i < n; i++) {
+                name.resize(query(m.hGlobal, i, nullptr, 0) + 1);
+                query(m.hGlobal, i, name.data(), (UINT)name.size());
+                if (name[0]) from.append(name.data(), name.size());
+            }
+            release(&m);
+        }
+        DWORD effect = EFFECT_COPY;
+        f = format_of(drop_effect_format());
+        m = {};
+        if (!from.empty() && d->GetData(&f, &m) >= 0) {
+            const void *p = size(m.hGlobal) >= sizeof effect ? lock(m.hGlobal) : nullptr;
+            if (p) { memcpy(&effect, p, sizeof effect); unlock(m.hGlobal); }
+            release(&m);
+        }
+        d->Release();
+        if (from.empty()) return S_OK;   /* nothing to paste */
+        from += u'\0';
+        const bool move = (effect & EFFECT_MOVE) && !(effect & EFFECT_COPY);
+        SHFILEOPSTRUCTW_ o = {};
+        o.hwnd = hwnd;
+        o.wFunc = move ? 1 /* FO_MOVE */ : 2 /* FO_COPY */;
+        o.pFrom = from.c_str();
+        o.pTo = to.c_str();
+        o.fFlags = 0x40 /* FOF_ALLOWUNDO */;
+        if (op(&o)) return E_FAIL;
+        if (move && !o.fAnyOperationsAborted) set(nullptr);   /* what was cut is pasted once */
+        return S_OK;
+    }
+    HRESULT remove(HWND hwnd)
+    {
+        wstr from = attributes() & CAN_DELETE ? file_list() : wstr();
+        auto op = TT_BUILTIN_FN("shell32", SHFileOperationW, int, SHFILEOPSTRUCTW_ *);
+        if (from.empty() || !op) return E_FAIL;
+        SHFILEOPSTRUCTW_ o = {};
+        o.hwnd = hwnd;
+        o.wFunc = 3 /* FO_DELETE */;
+        o.pFrom = from.c_str();
+        o.fFlags = 0x40 /* FOF_ALLOWUNDO */;
+        return op(&o) ? E_FAIL : S_OK;
+    }
+    HRESULT properties(HWND hwnd)
+    {
+        auto fn = TT_BUILTIN_FN("shell32", SHObjectProperties, BOOL, HWND, DWORD, const WCHAR *, const WCHAR *);
+        Loc l = items_.empty() ? tt_shell::walk(Loc(), folder().data()) : item(0);
+        wstr p;
+        return fn && l.fs_path(p) && fn(hwnd, 2 /* SHOP_FILEPATH */, p.c_str(), nullptr) ? S_OK : E_FAIL;
+    }
+};
+
+HRESULT make_menu(HWND hwnd, const void *folder, UINT n, const void **pidls, IShellFolder_s32 *psf, LPFNDFMCALLBACK_ fn, IContextMenuCB_ *cb,
+                  const GUID &riid, void **out)
+{
+    if (psf && !tt_shell::can_read(psf, sizeof(void *))) return E_INVALIDARG;
+    if (cb && !tt_shell::can_read(cb, sizeof(void *))) return E_INVALIDARG;
+    Pidl dir = tt_shell::pidl_copy(folder);
+    if (folder && dir.empty()) return E_INVALIDARG;
+    size_t bytes = 0;
+    if (n && (!pidls || !tt::checked_mul((size_t)n, sizeof(void *), &bytes) || !tt_shell::can_read(pidls, bytes))) return E_INVALIDARG;
+    std::vector<Pidl> items;
+    for (UINT i = 0; i < n; i++) {
+        items.push_back(tt_shell::pidl_copy(pidls[i]));
+        if (items.back().empty()) return E_INVALIDARG;
+    }
+    auto *m = new ContextMenu(hwnd, psf, std::move(dir), std::move(items), fn, cb);
+    HRESULT hr = m->QueryInterface(riid, out);
+    m->Release();
+    return hr;
+}
+
+} // namespace
+
+static WINAPI HRESULT tt_CDefFolderMenu_Create2(const void *folder, HWND hwnd, UINT n, const void **pidls, IShellFolder_s32 *psf, LPFNDFMCALLBACK_ fn,
+                                                UINT, const HANDLE *, void **out)
+{
+    if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    return make_menu(hwnd, folder, n, pidls, psf, fn, nullptr, IID_IContextMenu_, out);
+}
+static WINAPI HRESULT tt_SHCreateDefaultContextMenu(const DEFCONTEXTMENU_ *d, const GUID *riid, void **out)
+{
+    if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    if (!d || !riid || !tt_shell::can_read(d, sizeof(*d)) || !tt_shell::can_read(riid, sizeof(GUID))) return E_INVALIDARG;
+    return make_menu(d->hwnd, d->pidlFolder, d->cidl, d->apidl, d->psf, nullptr, (IContextMenuCB_ *)d->pcmcb, *riid, out);
+}
+
+TT_EXPORTS("shell32", shell32_menu, TT_X(CDefFolderMenu_Create2), TT_X(SHCreateDefaultContextMenu))

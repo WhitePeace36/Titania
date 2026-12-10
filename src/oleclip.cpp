@@ -273,6 +273,7 @@ public:
     HRESULT WINAPI GetData(FORMATETC_ *f, STGMEDIUM_ *m) override
     {
         if (!m) return E_INVALIDARG;
+        *m = {};   /* a medium that was not filled may be released all the same */
         DWORD ty; HRESULT hr = check(f, &ty);
         if (hr < 0) return hr;
         if (!open_clipboard()) return CLIPBRD_E_CANT_OPEN;
