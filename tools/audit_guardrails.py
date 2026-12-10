@@ -48,6 +48,40 @@ recurring across new code:
        COM vtable slots inside anonymous namespaces (`namespace { ... }`),
        which GCC `-O2` IPA devirtualization can unconditionally devirtualize
        and crash on guest-implemented COM objects.
+ 11. refguid-null-ub:
+       Flags `TT_EXPORTS`-registered `WINAPI` functions taking `const GUID &` /
+       `REFIID` / `REFGUID` / `REFCLSID` directly instead of `const GUID *`
+       (GCC optimizes away NULL checks on C++ references as UB), and flags
+       custom `QueryInterface(const GUID &riid, ...)` overrides that compare or
+       dereference `riid` directly without `tt_refiid_ptr(riid)`.
+ 12. fake-ok-null-out:
+       Flags COM methods / `WINAPI` functions whose entire body unconditionally
+       zeroes an output pointer (`*out = nullptr` / `*pp = NULL`) and returns
+       `S_OK` / `TRUE` without ever producing a non-NULL value.
+ 13. unchecked-winapi-deref:
+       Flags `TT_EXPORTS`-registered `WINAPI` functions (outside CRT) that
+       dereference a pointer parameter (`*p`, `p->`, `strlen(p)`, `wcslen(p)`,
+       `memcpy(..., p, ...)`, `strcmp(p, ...)`, etc.) before any NULL/probe
+       guard on that parameter.
+ 14. globallock-bounds:
+       Flags `GlobalLock`/`tt_GlobalLock`/`tt_global_lock` followed by `memcpy`
+       or typed struct dereference (`*(T *)`, `p->`) in the same function when
+       `GlobalSize`/`tt_GlobalSize`/`tt_global_size` is never called.
+ 15. com-release-under-lock:
+       Flags COM `->Release()` or `->AddRef()` calls inside a `tt::ScopedLock`
+       scope or between `pthread_mutex_lock` and `pthread_mutex_unlock`
+       (lock-held re-entrancy / deadlock hazard).
+ 16. host-ctype-locale:
+       Flags host glibc `towlower`/`towupper` calls in `src/` outside CRT and
+       NLS/codepage implementation files (use `tt_upcase16_hot` /
+       `tt_downcase16_hot` for Windows UTF-16 case folding).
+ 17. ftruncate-mmap-sigbus:
+       Flags `memfd_create`/`shm_open` paired with `ftruncate` in the same
+       function without `tt_fd_fill` or `posix_fallocate` (tmpfs-full SIGBUS).
+ 18. extern-c-braceless-trap:
+       Flags `#ifdef __cplusplus` / `extern "C"` / `#endif` without `{` when
+       followed by 2+ consecutive function declarations (subsequent
+       declarations silently lose `extern "C"` linkage).
 
 Usage:
   python3 -I tools/audit_guardrails.py [--obj build] [--strict]
@@ -55,7 +89,9 @@ Usage:
 """
 
 import argparse
+from functools import lru_cache
 import glob
+import json
 import os
 import re
 import shutil
@@ -244,10 +280,11 @@ def strip_comments_preserve_lines(text: str) -> str:
     """Replace C/C++ comments with spaces while preserving newlines and string literals."""
     def _repl(m: re.Match) -> str:
         s = m.group(0)
-        if s.startswith("//"):
-            return " " * len(s)
-        if s.startswith("/*"):
-            return re.sub(r"[^\n]", " ", s)
+        c0 = s[0]
+        if c0 == "/":
+            if s[1] == "/" or "\n" not in s:
+                return " " * len(s)
+            return "\n".join(" " * len(p) for p in s.split("\n"))
         return s
     return _COMMENT_OR_STR_RE.sub(_repl, text)
 
@@ -256,12 +293,12 @@ def strip_string_literals_preserve_lines(code: str) -> str:
     """Replace contents inside C/C++ string & char literals with spaces (preserving quotes and newlines)."""
     def _repl(m: re.Match) -> str:
         s = m.group(0)
-        if s.startswith("//") or s.startswith("/*"):
+        if s[0] == "/":
             return s
-        # Keep surrounding quotes, replace interior characters except newlines with spaces
         q = s[0]
-        inner = re.sub(r"[^\n]", " ", s[1:-1])
-        return q + inner + q
+        if "\n" not in s:
+            return q + " " * (len(s) - 2) + q
+        return q + "\n".join(" " * len(p) for p in s[1:-1].split("\n")) + q
     return _COMMENT_OR_STR_RE.sub(_repl, code)
 
 
@@ -634,14 +671,95 @@ def _split_top_level_args(arg_text: str) -> List[str]:
     return args
 
 
+@dataclass
+class _FuncDef:
+    name: str
+    params: str
+    hdr: str
+    start_pos: int
+    start_line: int
+    body_start: int  # index of opening '{'
+    body_end: int    # index right after matching '}'
+
+
+_SKIP_FUNC_NAMES = frozenset((
+    "if", "for", "while", "switch", "catch", "sizeof", "alignof", "decltype",
+))
+
+_FUNC_DEF_RE = re.compile(
+    r'^[ \t]*(?:(?:extern[ \t]+"C"|__attribute__[ \t]*\(\((?:[^()]|\([^()]*\))*\)\)|'
+    r'\[\[[^\]]*\]\]|[\w:*&<>]+)[ \t]+)+[*&]*([A-Za-z_~][\w:~]*)[ \t]*\(([^;{}]*)\)'
+    r'(?:[ \t]*(?:const|override|final|noexcept))*\s*\{',
+    re.MULTILINE,
+)
+
+_ENCLOSING_CLASS_RE = re.compile(
+    r'\b(?:struct|class)\s+([A-Za-z_][\w:]*)(?:\s+final)?(?:\s*:[^{;]*)?$'
+)
+
+
+def _enclosing_class_name(no_str: str, pos: int) -> str:
+    """Best-effort innermost enclosing struct/class name for `pos` in comment/string-stripped code."""
+    depth = 0
+    cur = pos
+    while cur > 0:
+        open_i = no_str.rfind("{", 0, cur)
+        if open_i < 0:
+            return ""
+        close_i = no_str.rfind("}", open_i + 1, cur)
+        if close_i >= 0:
+            depth += 1
+            cur = close_i
+        else:
+            if depth == 0:
+                hdr = no_str[max(0, open_i - 240):open_i]
+                cut = max(hdr.rfind(";"), hdr.rfind("{"), hdr.rfind("}"))
+                if cut >= 0:
+                    hdr = hdr[cut + 1:]
+                m = _ENCLOSING_CLASS_RE.search(hdr.strip())
+                if m:
+                    return m.group(1)
+            else:
+                depth -= 1
+            cur = open_i
+    return ""
+
+
+def _qualify_func_name(no_str: str, fn: _FuncDef) -> str:
+    """Return `ClassName::Method` for inline class methods, else `fn.name`."""
+    if "::" in fn.name:
+        return fn.name
+    cls = _enclosing_class_name(no_str, fn.start_pos)
+    return f"{cls}::{fn.name}" if cls else fn.name
+
+
+def strip_comments_and_strings_preserve_lines(text: str) -> str:
+    """Single-pass comment + string/char literal stripper preserving newlines."""
+    def _repl(m: re.Match) -> str:
+        s = m.group(0)
+        c0 = s[0]
+        if c0 == "/":
+            if s[1] == "/" or "\n" not in s:
+                return " " * len(s)
+            return "\n".join(" " * len(p) for p in s.split("\n"))
+        if "\n" not in s:
+            return c0 + " " * (len(s) - 2) + c0
+        return c0 + "\n".join(" " * len(p) for p in s[1:-1].split("\n")) + c0
+    return _COMMENT_OR_STR_RE.sub(_repl, text)
+
+
 class CodeCache:
-    """Lazy raw, comment-stripped, and string-stripped file cache."""
+    """Lazy raw, comment-stripped, string-stripped, export, and function cache."""
 
     def __init__(self, files: Sequence[Tuple[str, str]]):
+        self._files = list(files)
         self._absp = dict(files)
         self._raw: Dict[str, str] = {}
         self._stripped: Dict[str, str] = {}
         self._no_strings: Dict[str, str] = {}
+        self._funcs: Dict[str, List[_FuncDef]] = {}
+        self._tt_export_blocks: Optional[List[Tuple[str, str, int, str]]] = None
+        self._exported_syms: Optional[Set[str]] = None
 
     def raw(self, rel: str) -> str:
         s = self._raw.get(rel)
@@ -661,9 +779,88 @@ class CodeCache:
     def stripped_no_strings(self, rel: str) -> str:
         s = self._no_strings.get(rel)
         if s is None:
-            s = strip_string_literals_preserve_lines(self.stripped(rel))
+            st = self._stripped.get(rel)
+            if st is not None:
+                s = strip_string_literals_preserve_lines(st)
+            else:
+                s = strip_comments_and_strings_preserve_lines(self.raw(rel))
             self._no_strings[rel] = s
         return s
+
+    def functions(self, rel: str) -> List[_FuncDef]:
+        fns = self._funcs.get(rel)
+        if fns is None:
+            no_str = self.stripped_no_strings(rel)
+            fns = []
+            cur_pos = 0
+            cur_line = 1
+            for m in _FUNC_DEF_RE.finditer(no_str):
+                name = m.group(1)
+                if name in _SKIP_FUNC_NAMES:
+                    continue
+                pos = m.start()
+                cur_line += no_str.count("\n", cur_pos, pos)
+                cur_pos = pos
+                brace_pos = m.end() - 1
+                end_pos = _extract_balanced_braces(no_str, brace_pos)
+                fns.append(_FuncDef(
+                    name=name,
+                    params=m.group(2),
+                    hdr=m.group(0),
+                    start_pos=pos,
+                    start_line=cur_line,
+                    body_start=brace_pos,
+                    body_end=end_pos,
+                ))
+            self._funcs[rel] = fns
+        return fns
+
+    def tt_export_blocks(self) -> List[Tuple[str, str, int, str]]:
+        """Return [(rel, dll_lower, start_pos, comment_stripped_block)] for all TT_EXPORTS blocks."""
+        if self._tt_export_blocks is None:
+            blocks: List[Tuple[str, str, int, str]] = []
+            for rel, _ in self._files:
+                if not rel.startswith("src/"):
+                    continue
+                raw = self.raw(rel)
+                if "TT_EXPORTS" not in raw:
+                    continue
+                cached_st = self._stripped.get(rel)
+                src_text = cached_st if cached_st is not None else raw
+                macros: Optional[Dict[str, str]] = None
+                for m in _TT_EXPORTS_START_RE.finditer(src_text):
+                    if m.group(1):
+                        dll = m.group(1).lower()
+                    else:
+                        if macros is None:
+                            macros = dict(re.findall(r'#\s*define\s+(\w+)\s+"([^"]+)"', src_text))
+                        dll = macros.get(m.group(2), "").lower()
+                    if dll.endswith(".dll"):
+                        dll = dll[:-4]
+                    open_p = src_text.find("(", m.start())
+                    end_p = _extract_balanced_parens(src_text, open_p)
+                    blk = src_text[m.start():end_p]
+                    if cached_st is None and ("/*" in blk or "//" in blk):
+                        blk = strip_comments_preserve_lines(blk)
+                    blocks.append((rel, dll, m.start(), blk))
+            self._tt_export_blocks = blocks
+        return self._tt_export_blocks
+
+    def exported_symbols(self) -> Set[str]:
+        if self._exported_syms is None:
+            syms: Set[str] = set()
+            xre = re.compile(
+                r'\bTT_X\(\s*([A-Za-z_]\w*)\s*\)|'
+                r'\{\s*"[^"]+"\s*,\s*(?:\(\s*void\s*\*\s*\)\s*)?&?\s*([A-Za-z_][\w:]*)\s*\}'
+            )
+            for _, _, _, blk in self.tt_export_blocks():
+                for xm in xre.finditer(blk):
+                    sym = ("tt_" + xm.group(1)) if xm.group(1) else xm.group(2)
+                    if sym not in ("nullptr", "NULL"):
+                        syms.add(sym)
+                        syms.add(sym.split("::")[-1])
+            self._exported_syms = syms
+        return self._exported_syms
 
 
 def check_cond_monotonic(files: Sequence[Tuple[str, str]], cache: CodeCache) -> List[Finding]:
@@ -921,6 +1118,9 @@ _SIZEOF_EQ_SIZEOF_RE = re.compile(
 _IF_PREFIX_RE = re.compile(r"\bif(?:\s+constexpr)?\s*\([^;{}]*$")
 
 
+_SIZEOF_FAST_RE = re.compile(r"(?:==|!=)\s*sizeof\b")
+
+
 def check_sizeof_type_discrim(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
     findings: List[Finding] = []
     for rel, _ in files:
@@ -928,7 +1128,7 @@ def check_sizeof_type_discrim(files: Sequence[Tuple[str, str]], cache: "CodeCach
         if "sizeof" not in raw:
             continue
         # Fast pre-scan before stripping comments
-        if not _SIZEOF_EQ_SIZEOF_RE.search(raw):
+        if not _SIZEOF_FAST_RE.search(raw) or not _SIZEOF_EQ_SIZEOF_RE.search(raw):
             continue
         code = cache.stripped(rel)
         for m in _SIZEOF_EQ_SIZEOF_RE.finditer(code):
@@ -1050,8 +1250,6 @@ def check_exports_and_loader(files: Sequence[Tuple[str, str]], cache: "CodeCache
     findings: List[Finding] = []
 
     for rel, _ in files:
-        raw = cache.raw(rel)
-
         if rel == "src/loader_builtin.cpp":
             code = cache.stripped(rel)
             if "tt_check_exports" not in code:
@@ -1071,36 +1269,25 @@ def check_exports_and_loader(files: Sequence[Tuple[str, str]], cache: "CodeCache
                     message="src/loader_builtin.cpp missing ntdll `Zw*` -> `Nt*` alias synthesis",
                 ))
 
-        if "TT_EXPORTS" not in raw:
+    for rel, dll, start_pos, blk in cache.tt_export_blocks():
+        if "nullptr" not in blk and "NULL" not in blk and "0" not in blk:
             continue
-        if "nullptr" not in raw and "NULL" not in raw and "0" not in raw:
-            continue
-        code = cache.stripped(rel)
-        macros = dict(re.findall(r'#\s*define\s+(\w+)\s+"([^"]+)"', code))
-        for m in _TT_EXPORTS_START_RE.finditer(code):
-            dll = (m.group(1) or macros.get(m.group(2), "")).lower()
-            if dll.endswith(".dll"):
-                dll = dll[:-4]
-            open_paren = code.find("(", m.start())
-            end = _extract_balanced_parens(code, open_paren)
-            blk = code[m.start():end]
-            if "nullptr" not in blk and "NULL" not in blk and "0" not in blk:
+        src_text = cache.raw(rel)
+        for nm in _NULL_EXPORT_RE.finditer(blk):
+            exp_name = nm.group(1)
+            if (rel, dll, exp_name) in EXPORT_TOMBSTONE_ALLOWLIST:
                 continue
-            for nm in _NULL_EXPORT_RE.finditer(blk):
-                exp_name = nm.group(1)
-                if (rel, dll, exp_name) in EXPORT_TOMBSTONE_ALLOWLIST:
-                    continue
-                line = _line_no(code, m.start() + nm.start())
-                findings.append(Finding(
-                    check="export-table-null-and-loader",
-                    path=rel,
-                    line=line,
-                    key=f"{dll}!{exp_name}",
-                    message=(
-                        f"null function pointer in TT_EXPORTS({dll!r}): `{exp_name}` "
-                        "(only explicitly allowlisted tombstones may register nullptr)"
-                    ),
-                ))
+            line = _line_no(src_text, start_pos + nm.start())
+            findings.append(Finding(
+                check="export-table-null-and-loader",
+                path=rel,
+                line=line,
+                key=f"{dll}!{exp_name}",
+                message=(
+                    f"null function pointer in TT_EXPORTS({dll!r}): `{exp_name}` "
+                    "(only explicitly allowlisted tombstones may register nullptr)"
+                ),
+            ))
 
     return findings
 
@@ -1179,19 +1366,26 @@ _COM_DIRECT_BASE_RE = re.compile(r"\b(?:tt::)?(?:IUnknown|IInspectable|IDispatch
 _TT_COM_WRAPPER_RE = re.compile(r"\b(?:tt::)?Com\s*<[^>]*>")
 
 
+_BRACE_RE = re.compile(r"[{}]")
+
+
 def _extract_balanced_braces(text: str, open_idx: int) -> int:
     """Given index of '{' in comment/string-stripped code, return index right after matching '}'."""
-    i = open_idx + 1
-    n = len(text)
+    close_pos = text.find("}", open_idx + 1)
+    if close_pos < 0:
+        return len(text)
+    next_open = text.find("{", open_idx + 1, close_pos)
+    if next_open < 0:
+        return close_pos + 1
     depth = 1
-    while i < n and depth > 0:
-        ch = text[i]
-        if ch == "{":
+    for m in _BRACE_RE.finditer(text, next_open):
+        if m.group(0) == "{":
             depth += 1
-        elif ch == "}":
+        else:
             depth -= 1
-        i += 1
-    return i
+            if depth == 0:
+                return m.end()
+    return len(text)
 
 
 def _flatten_class_top_level(class_body: str) -> str:
@@ -1312,11 +1506,600 @@ def check_anon_ns_com_interface(files: Sequence[Tuple[str, str]], cache: "CodeCa
 
 
 # ---------------------------------------------------------------------------
+# Check 11: REFGUID/const GUID & NULL UB in TT_EXPORTS WINAPI & QueryInterface
+# ---------------------------------------------------------------------------
+
+_REFGUID_PARAM_RE = re.compile(
+    r'\b(?:REFIID|REFGUID|REFCLSID)\b|'
+    r'\b(?:const\s+)?(?:(?:::\s*)?(?:GUID|IID|CLSID))\s*(?:const\s*)?&'
+)
+_REFGUID_PNAME_RE = re.compile(
+    r'(?:\b(?:REFIID|REFGUID|REFCLSID)\b|'
+    r'\b(?:const\s+)?(?:(?:::\s*)?(?:GUID|IID|CLSID))\s*(?:const\s*)?&)\s*([A-Za-z_]\w*)'
+)
+_EXPORT_WINAPI_RE = re.compile(r'\b(?:WINAPI|__stdcall|APIENTRY|STDAPI|STDAPICALLTYPE)\b')
+
+
+@lru_cache(maxsize=512)
+def _qi_direct_re(pname: str) -> re.Pattern:
+    return re.compile(
+        rf'(?:'
+        rf'(?<!\.)(?<!->)\b{pname}\s*(?:==|!=)|'
+        rf'(?:==|!=)\s*{pname}\b|'
+        rf'\b(?:IsEqualGUID|IsEqualIID|IsEqualCLSID|InlineIsEqualGUID|memcmp)\s*\([^;{{}}]*\b{pname}\b|'
+        rf'(?<!\.)(?<!->)\b{pname}\s*\.\s*Data[1-4]\b'
+        rf')'
+    )
+
+
+def check_refguid_null_ub(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    exp_syms = cache.exported_symbols()
+
+    for rel, _ in files:
+        if not rel.endswith((".cpp", ".h")) or not rel.startswith("src/"):
+            continue
+        raw = cache.raw(rel)
+        if "GUID" not in raw and "IID" not in raw and "CLSID" not in raw:
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        for fn in cache.functions(rel):
+            if not _REFGUID_PARAM_RE.search(fn.params):
+                continue
+            bare = fn.name.split("::")[-1]
+            # 11a: TT_EXPORTS-registered WINAPI function taking REFGUID/const GUID &
+            if (fn.name in exp_syms or bare in exp_syms) and _EXPORT_WINAPI_RE.search(fn.hdr):
+                m_ref = _REFGUID_PARAM_RE.search(fn.params)
+                ref_ty = " ".join(m_ref.group(0).split()) if m_ref else "const GUID &"
+                findings.append(Finding(
+                    check="refguid-null-ub",
+                    path=rel,
+                    line=fn.start_line,
+                    key=f"export:{fn.name}",
+                    message=(
+                        f"TT_EXPORTS WINAPI `{fn.name}` takes `{ref_ty}` by C++ reference "
+                        "(GCC optimizes away NULL checks as UB; accept `const GUID *` instead)"
+                    ),
+                ))
+            # 11b: custom QueryInterface(const GUID &riid, ...) directly comparing/dereferencing riid
+            if bare == "QueryInterface":
+                pm = _REFGUID_PNAME_RE.search(fn.params)
+                if not pm:
+                    continue
+                pname = pm.group(1)
+                body = no_str[fn.body_start:fn.body_end]
+                if "tt_refiid_ptr" in body or pname not in body:
+                    continue
+                if _qi_direct_re(pname).search(body):
+                    qual = _qualify_func_name(no_str, fn)
+                    findings.append(Finding(
+                        check="refguid-null-ub",
+                        path=rel,
+                        line=fn.start_line,
+                        key=f"qi:{qual}",
+                        message=(
+                            f"custom `QueryInterface` `{qual}` compares/dereferences `{pname}` "
+                            f"directly without `tt_refiid_ptr({pname})` (NULL guest riid is UB under GCC -O2)"
+                        ),
+                    ))
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 12: Fake-success stubs returning S_OK/TRUE with unconditional *out = NULL
+# ---------------------------------------------------------------------------
+
+_FAKE_OK_WINAPI_RE = re.compile(r'\b(?:WINAPI|__stdcall|STDMETHODCALLTYPE|APIENTRY|STDAPI|STDAPICALLTYPE)\b')
+_FAKE_OK_RET_RE = re.compile(r'\breturn\s+(?:S_OK|TRUE)\s*;')
+_FAKE_OK_WORK_RE = re.compile(r'\b(?:for|while|switch|do|new|delete)\b|->')
+_FAKE_OK_CALL_RE = re.compile(r'\b([A-Za-z_]\w*)\s*\(')
+_FAKE_OK_ASSIGN_RE = re.compile(
+    r'(?:^|[;{}])\s*(?:if\s*\([^;{}]*\)\s*)?(\*?\s*[A-Za-z_]\w*(?:\[\d+\])?)\s*=(?!=)\s*([^;]+);'
+)
+_FAKE_OK_ALL_EQ_RE = re.compile(r'(?<![=!<>+\-*/&|^])=(?!=)')
+_FAKE_OK_ALLOWED_CALLS = frozenset((
+    "if", "else", "sizeof", "alignof", "decltype", "return", "void",
+    "static_cast", "reinterpret_cast", "const_cast",
+    "tt_mem_writable", "tt_mem_readable",
+    "tt_probe_write", "tt_probe_read",
+    "tt_probe_write_u32", "tt_probe_write_u64", "tt_probe_write_ptr",
+    "probe_write", "probe_out_ptr", "safe_write_range", "safe_write",
+    "tt_set_last_error", "SetLastError",
+    "TT_TRACE", "tt_trace", "TT_LOG", "tt_log",
+))
+
+
+def check_fake_ok_null_out(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if not rel.endswith(".cpp") or not rel.startswith("src/"):
+            continue
+        raw = cache.raw(rel)
+        if ("S_OK" not in raw and "TRUE" not in raw) or ("nullptr" not in raw and "NULL" not in raw):
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        for fn in cache.functions(rel):
+            if "*" not in fn.params or not _FAKE_OK_WINAPI_RE.search(fn.hdr):
+                continue
+            body = no_str[fn.body_start + 1:fn.body_end - 1]
+            if len(body) > 450:
+                continue
+            if not _FAKE_OK_RET_RE.search(body):
+                continue
+            if _FAKE_OK_WORK_RE.search(body):
+                continue
+            if any(cm.group(1) not in _FAKE_OK_ALLOWED_CALLS for cm in _FAKE_OK_CALL_RE.finditer(body)):
+                continue
+            assigns = list(_FAKE_OK_ASSIGN_RE.finditer(body))
+            all_eq = len(_FAKE_OK_ALL_EQ_RE.findall(body))
+            if not assigns or len(assigns) != all_eq:
+                continue
+            null_out_param = ""
+            non_zero = False
+            for am in assigns:
+                lhs = am.group(1).strip()
+                rhs = am.group(2).strip()
+                if rhs not in ("nullptr", "NULL", "0", "FALSE", "false", "{}"):
+                    non_zero = True
+                    break
+                pm = re.match(r'^\*\s*([A-Za-z_]\w*)$', lhs)
+                if pm and rhs in ("nullptr", "NULL") and re.search(rf'\*\s*{pm.group(1)}\b', fn.params):
+                    null_out_param = pm.group(1)
+            if null_out_param and not non_zero:
+                qual = _qualify_func_name(no_str, fn)
+                findings.append(Finding(
+                    check="fake-ok-null-out",
+                    path=rel,
+                    line=fn.start_line,
+                    key=qual,
+                    message=(
+                        f"fake-success stub `{qual}` unconditionally zeroes `*{null_out_param}` "
+                        "and returns `S_OK`/`TRUE` without producing a non-NULL value"
+                    ),
+                ))
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 13: Unchecked pointer dereference in TT_EXPORTS WINAPI functions
+# ---------------------------------------------------------------------------
+
+_PTR_PARAM_RE = re.compile(r'\*\s*(?:const\s+|restrict\s+|__restrict\s+)*([A-Za-z_]\w*)\s*(?:,|$)')
+_CRT_DEREF_SKIP_PREFIXES = ("msvcrt", "vcruntime", "crt_")
+_SIZEOF_PREFIX_RE = re.compile(r'\b(?:sizeof|alignof|decltype)\s*\(\s*$')
+
+
+_ANY_DEREF_RE = re.compile(
+    r'(?<![A-Za-z0-9_)\]])\*\s*([A-Za-z_]\w*)\b|'
+    r'\*\s*\([^;{}()]+\*\s*\)\s*([A-Za-z_]\w*)\b|'
+    r'(?<!\.)(?<!->)\b([A-Za-z_]\w*)\s*->|'
+    r'\b(strlen|wcslen|strcmp|strncmp|stricmp|strcasecmp|_stricmp|'
+    r'wcscmp|wcsncmp|strcpy|wcscpy|strcat|wcscat|memcpy|memmove|memcmp|memset)\s*\(([^;{}()]+)\)'
+)
+_TWO_ARG_DEREF_FUNCS = frozenset((
+    "strcmp", "strncmp", "stricmp", "strcasecmp", "_stricmp",
+    "wcscmp", "wcsncmp", "strcpy", "wcscpy", "strcat", "wcscat",
+    "memcpy", "memmove", "memcmp",
+))
+_IDENT_ONLY_RE = re.compile(r'^\s*([A-Za-z_]\w*)\s*$')
+
+
+_GUARD_COND_CALL_RE = re.compile(
+    r'\b(?:if|while|for|tt_probe_\w+|tt_peek_\w+|tt_safe_\w+|tt_mem_readable|tt_mem_writable|'
+    r'probe_\w+|safe_\w+|TT_PROBE_\w+)\s*\(([^;{}]+)(?:\)|$)'
+)
+_GUARD_EXPR_ID_RE = re.compile(
+    r'(?<!\.)(?<!->)\b([A-Za-z_]\w*)\s*(?:!=|==)\s*(?:nullptr|NULL|0)\b|'
+    r'\b(?:nullptr|NULL|0)\s*(?:!=|==)\s*([A-Za-z_]\w*)\b|'
+    r'(?:!\s*)?(?<!\.)(?<!->)\b([A-Za-z_]\w*)\s*(?:\?|&&|\|\|)|'
+    r'(?<!\.)(?<!->)\b([A-Za-z_]\w*)\s*=(?!=)'
+)
+_BARE_IDENT_RE = re.compile(r'(?<!\.)(?<!->)\b([A-Za-z_]\w*)\b')
+
+
+def _is_param_guarded(pre: str, pn: str) -> bool:
+    """Return True if pointer parameter `pn` has a NULL/probe/branch/reassignment guard in `pre`."""
+    if pn not in pre:
+        return False
+    for m in _GUARD_COND_CALL_RE.finditer(pre):
+        grp = m.group(1)
+        if pn in grp and any(im.group(1) == pn for im in _BARE_IDENT_RE.finditer(grp)):
+            return True
+    for m in _GUARD_EXPR_ID_RE.finditer(pre):
+        if pn in m.groups():
+            return True
+    return False
+
+
+def check_unchecked_winapi_deref(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    exp_syms = cache.exported_symbols()
+
+    for rel, _ in files:
+        if not rel.endswith(".cpp") or not rel.startswith("src/"):
+            continue
+        base = os.path.basename(rel)
+        if base.startswith(_CRT_DEREF_SKIP_PREFIXES):
+            continue
+        raw = cache.raw(rel)
+        if "WINAPI" not in raw and "__stdcall" not in raw and "STDAPI" not in raw:
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        for fn in cache.functions(rel):
+            bare = fn.name.split("::")[-1]
+            if (fn.name not in exp_syms and bare not in exp_syms) or not _EXPORT_WINAPI_RE.search(fn.hdr):
+                continue
+            if "*" not in fn.params:
+                continue
+            pnames = [pm.group(1) for pm in _PTR_PARAM_RE.finditer(fn.params)]
+            if not pnames:
+                continue
+            pset = set(pnames)
+            body = no_str[fn.body_start + 1:fn.body_end - 1]
+            first_deref: Dict[str, Tuple[int, str]] = {}
+            for dm in _ANY_DEREF_RE.finditer(body):
+                g1, g2, g3, g4, g5 = dm.groups()
+                if g1 is not None:
+                    if g1 not in pset or g1 in first_deref:
+                        continue
+                    pre = body[:dm.start()]
+                    if _SIZEOF_PREFIX_RE.search(pre):
+                        continue
+                    sp = pre.rstrip()
+                    if sp and (sp[-1].isalnum() or sp[-1] in "_)]"):
+                        continue
+                    first_deref[g1] = (dm.start(), dm.group(0).strip())
+                elif g2 is not None:
+                    if g2 not in pset or g2 in first_deref:
+                        continue
+                    pre = body[:dm.start()]
+                    if _SIZEOF_PREFIX_RE.search(pre):
+                        continue
+                    first_deref[g2] = (dm.start(), dm.group(0).strip())
+                elif g3 is not None:
+                    if g3 not in pset or g3 in first_deref:
+                        continue
+                    first_deref[g3] = (dm.start(), dm.group(0).strip())
+                elif g4 is not None:
+                    args = g5.split(",")
+                    check_args = args[:2] if g4 in _TWO_ARG_DEREF_FUNCS else args[:1]
+                    for arg in check_args:
+                        am = _IDENT_ONLY_RE.match(arg)
+                        if am:
+                            pn = am.group(1)
+                            if pn in pset and pn not in first_deref:
+                                first_deref[pn] = (dm.start(), f"{g4}({pn}")
+                if len(first_deref) == len(pset):
+                    break
+            if not first_deref:
+                continue
+            for pn in pnames:
+                hit = first_deref.get(pn)
+                if not hit:
+                    continue
+                pos, expr = hit
+                if _is_param_guarded(body[:pos], pn):
+                    continue
+                line = fn.start_line + no_str.count("\n", fn.start_pos, fn.body_start + 1 + pos)
+                findings.append(Finding(
+                    check="unchecked-winapi-deref",
+                    path=rel,
+                    line=line,
+                    key=fn.name,
+                    message=(
+                        f"exported WINAPI `{fn.name}` dereferences pointer parameter `{pn}` "
+                        f"(`{expr}`) before any NULL/probe guard"
+                    ),
+                ))
+                break
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 14: GlobalLock dereference/memcpy without GlobalSize bounds check
+# ---------------------------------------------------------------------------
+
+_GLOBALLOCK_RE = re.compile(r'\b(?:(?:tt_)?GlobalLock|(?:tt_)?global_lock)\s*\(')
+_GLOBALSIZE_RE = re.compile(r'\b(?:(?:tt_)?GlobalSize|(?:tt_)?global_size)\b')
+_GLOBALLOCK_USE_RE = re.compile(r'\bmemcpy\s*\(|->|\*\s*\([^;{}()]+\*\s*\)')
+
+
+def check_globallock_bounds(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if not rel.endswith(".cpp") or not rel.startswith("src/"):
+            continue
+        if rel == "src/kernel32_heap.cpp":
+            continue
+        raw = cache.raw(rel)
+        if "GlobalLock" not in raw and "global_lock" not in raw:
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        for fn in cache.functions(rel):
+            body = no_str[fn.body_start + 1:fn.body_end - 1]
+            gm = _GLOBALLOCK_RE.search(body)
+            if not gm:
+                continue
+            if _GLOBALSIZE_RE.search(body):
+                continue
+            if _GLOBALLOCK_USE_RE.search(body[gm.end():]):
+                qual = _qualify_func_name(no_str, fn)
+                line = _line_no(no_str, fn.body_start + 1 + gm.start())
+                findings.append(Finding(
+                    check="globallock-bounds",
+                    path=rel,
+                    line=line,
+                    key=qual,
+                    message=(
+                        f"in `{qual}`: `GlobalLock` followed by `memcpy`/struct dereference "
+                        "without checking `GlobalSize` in the same function (heap OOB risk)"
+                    ),
+                ))
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 15: COM ->Release() / ->AddRef() called while holding a lock
+# ---------------------------------------------------------------------------
+
+_LOCK_FAST_RE = re.compile(r'\b(?:(?:tt::)?ScopedLock\b|pthread_mutex_lock\s*\()')
+_COM_REF_FAST_RE = re.compile(r'->\s*(?:Release|AddRef)\s*\(\s*\)')
+_LOCK_REF_TOK_RE = re.compile(
+    r'\{|\}|'
+    r'\b(?:tt::)?ScopedLock\s+([A-Za-z_]\w*)\s*(?=[({])|'
+    r'\b([A-Za-z_]\w*)\s*\.\s*(unlock|lock)\s*\(\s*\)|'
+    r'\bpthread_mutex_(lock|unlock)\s*\(|'
+    r'([A-Za-z_]\w*(?:\s*\[[^\]]*\])?)\s*->\s*(Release|AddRef)\s*\(\s*\)'
+)
+
+
+def check_com_release_under_lock(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if not rel.endswith((".cpp", ".h")) or not rel.startswith("src/"):
+            continue
+        raw = cache.raw(rel)
+        if not (("ScopedLock" in raw or "pthread_mutex_lock" in raw) and ("Release" in raw or "AddRef" in raw)):
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        for fn in cache.functions(rel):
+            body = no_str[fn.body_start:fn.body_end]
+            if not (_LOCK_FAST_RE.search(body) and _COM_REF_FAST_RE.search(body)):
+                continue
+            depth = 0
+            # Each entry: [decl_depth, var_name, unlocked_at_depth_or_None]
+            scoped: List[List[object]] = []
+            mutex_held = False
+            mutex_unlock_depth: Optional[int] = None
+            for tm in _LOCK_REF_TOK_RE.finditer(body):
+                tok = tm.group(0)
+                if tok == "{":
+                    depth += 1
+                elif tok == "}":
+                    scoped = [s for s in scoped if int(s[0]) < depth]
+                    for s in scoped:
+                        if s[2] is not None and int(s[2]) >= depth:
+                            s[2] = None
+                    if mutex_unlock_depth is not None and mutex_unlock_depth >= depth:
+                        mutex_held = True
+                        mutex_unlock_depth = None
+                    depth -= 1
+                elif tm.group(1):
+                    scoped.append([depth, tm.group(1), None])
+                elif tm.group(2):
+                    vname, op = tm.group(2), tm.group(3)
+                    for s in reversed(scoped):
+                        if s[1] == vname:
+                            s[2] = depth if op == "unlock" else None
+                            break
+                elif tm.group(4):
+                    if tm.group(4) == "lock":
+                        mutex_held = True
+                        mutex_unlock_depth = None
+                    else:
+                        if mutex_held:
+                            mutex_held = False
+                            mutex_unlock_depth = depth
+                else:
+                    obj, meth = tm.group(5), tm.group(6)
+                    if obj == "this" and meth == "AddRef":
+                        continue
+                    if mutex_held or any(s[2] is None for s in scoped):
+                        qual = _qualify_func_name(no_str, fn)
+                        line = _line_no(no_str, fn.body_start + tm.start())
+                        findings.append(Finding(
+                            check="com-release-under-lock",
+                            path=rel,
+                            line=line,
+                            key=qual,
+                            message=(
+                                f"in `{qual}`: COM `{obj}->{meth}()` called while holding lock "
+                                "(drop lock before Release/AddRef to prevent re-entrancy deadlocks)"
+                            ),
+                        ))
+                        break
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 16: Host glibc towlower/towupper outside CRT/NLS/codepage files
+# ---------------------------------------------------------------------------
+
+_HOST_CTYPE_RE = re.compile(r'\b(towlower|towupper)\s*\(')
+
+
+def _is_crt_or_locale_file(rel: str) -> bool:
+    base = os.path.basename(rel)
+    return (
+        base.startswith("msvcrt_")
+        or base == "msvcrt.cpp"
+        or base.startswith("crt_")
+        or base == "nls.cpp"
+        or base.startswith("codepage")
+    )
+
+
+def check_host_ctype_locale(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if not rel.startswith("src/") or _is_crt_or_locale_file(rel):
+            continue
+        raw = cache.raw(rel)
+        if "towlower" not in raw and "towupper" not in raw:
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        seen_in_file: Set[Tuple[str, str]] = set()
+        for m in _HOST_CTYPE_RE.finditer(no_str):
+            sym = m.group(1)
+            fn, _ = find_enclosing_function(no_str, m.start())
+            if (fn, sym) in seen_in_file:
+                continue
+            seen_in_file.add((fn, sym))
+            findings.append(Finding(
+                check="host-ctype-locale",
+                path=rel,
+                line=_line_no(no_str, m.start()),
+                key=f"{fn}:{sym}",
+                message=(
+                    f"in `{fn}`: host glibc `{sym}()` depends on host LC_CTYPE locale "
+                    "(use `tt_upcase16_hot` / `tt_downcase16_hot` for Windows UTF-16 case folding)"
+                ),
+            ))
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 17: memfd_create/shm_open + ftruncate without tt_fd_fill/posix_fallocate
+# ---------------------------------------------------------------------------
+
+_SHM_CREATE_RE = re.compile(r'\b(?:memfd_create|shm_open)\s*\(')
+_FTRUNCATE_RE = re.compile(r'\bftruncate\s*\(')
+_FD_FILL_RE = re.compile(r'\b(?:tt_fd_fill|posix_fallocate)\s*\(')
+
+
+def check_ftruncate_mmap_sigbus(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if not rel.endswith((".cpp", ".h")) or not rel.startswith("src/"):
+            continue
+        raw = cache.raw(rel)
+        if ("memfd_create" not in raw and "shm_open" not in raw) or "ftruncate" not in raw:
+            continue
+        no_str = cache.stripped_no_strings(rel)
+        for fn in cache.functions(rel):
+            body = no_str[fn.body_start + 1:fn.body_end - 1]
+            if _SHM_CREATE_RE.search(body) and _FTRUNCATE_RE.search(body) and not _FD_FILL_RE.search(body):
+                qual = _qualify_func_name(no_str, fn)
+                findings.append(Finding(
+                    check="ftruncate-mmap-sigbus",
+                    path=rel,
+                    line=fn.start_line,
+                    key=qual,
+                    message=(
+                        f"in `{qual}`: `memfd_create`/`shm_open` paired with `ftruncate` without "
+                        "`tt_fd_fill`/`posix_fallocate` (can SIGBUS when tmpfs is full)"
+                    ),
+                ))
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 18: Braceless `#ifdef __cplusplus / extern "C" / #endif` trap
+# ---------------------------------------------------------------------------
+
+_EXTERN_C_BRACELESS_RE = re.compile(
+    r'#\s*(?:ifdef\s+__cplusplus|if\s+defined\s*\(\s*__cplusplus\s*\))\s*\n'
+    r'\s*extern\s+"C"\s*\n'
+    r'\s*#\s*endif\b[^\n]*\n'
+)
+_DECL_NAME_RE = re.compile(r'([A-Za-z_]\w*)\s*\([^()]*\)\s*(?:__attribute__\s*\(\(.*?\)\)\s*)*;\s*$')
+
+
+def check_extern_c_braceless_trap(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if not rel.endswith((".h", ".hpp", ".inc", ".cpp")):
+            continue
+        raw = cache.raw(rel)
+        if 'extern "C"' not in raw:
+            continue
+        code = cache.stripped(rel)
+        for m in _EXTERN_C_BRACELESS_RE.finditer(code):
+            tail = code[m.end():]
+            decls: List[str] = []
+            buf = ""
+            for line in tail.splitlines():
+                s = line.strip()
+                if not s:
+                    if decls or buf:
+                        break
+                    continue
+                if s.startswith("#") or "{" in s or "}" in s:
+                    break
+                if not buf and re.match(r'^(?:typedef|struct|class|enum|union|using|namespace|template)\b', s):
+                    break
+                buf = (buf + " " + s).strip()
+                if ";" in buf:
+                    # One or more semicolon-terminated statements on this line
+                    for part in buf.split(";"):
+                        p = part.strip()
+                        if not p:
+                            continue
+                        dm = _DECL_NAME_RE.search(p + ";")
+                        if dm:
+                            decls.append(dm.group(1))
+                        else:
+                            # Non-function declaration breaks the consecutive function decl run
+                            decls.append("")
+                    buf = ""
+                    if decls and decls[-1] == "":
+                        decls.pop()
+                        break
+            if len(decls) >= 2:
+                findings.append(Finding(
+                    check="extern-c-braceless-trap",
+                    path=rel,
+                    line=_line_no(code, m.start()),
+                    key=decls[1],
+                    message=(
+                        f'braceless `#ifdef __cplusplus / extern "C" / #endif` followed by '
+                        f'{len(decls)} consecutive declarations (`{decls[0]}`, `{decls[1]}`, ...): '
+                        f'`{decls[1]}` silently loses `extern "C"` linkage (use `extern "C" {{ ... }}`)'
+                    ),
+                ))
+    return findings
+
+
+# ---------------------------------------------------------------------------
 # Baseline matching & runner
 # ---------------------------------------------------------------------------
 
-def apply_source_baseline(findings: List[Finding]) -> Tuple[List[Finding], List[Finding], List[Tuple[str, str, str]]]:
+def load_baseline_file(root: str) -> Dict[Tuple[str, str, str], str]:
+    """Load optional `tools/guardrails_baseline.json` tracked burn-down baseline."""
+    path = os.path.join(root, "tools", "guardrails_baseline.json")
+    if not os.path.isfile(path):
+        return {}
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    out: Dict[Tuple[str, str, str], str] = {}
+    for chk, by_path in data.items():
+        if chk.startswith("_") or not isinstance(by_path, dict):
+            continue
+        for rel, keys in by_path.items():
+            for key in keys:
+                out[(chk, rel, key)] = "tracked pre-existing burn-down baseline"
+    return out
+
+
+def apply_source_baseline(
+    findings: List[Finding],
+    extra_baseline: Optional[Dict[Tuple[str, str, str], str]] = None,
+) -> Tuple[List[Finding], List[Finding], List[Tuple[str, str, str]]]:
     """Partition findings into (violations, baselined_hits, unused_baseline_keys)."""
+    merged: Dict[Tuple[str, str, str], str] = dict(SOURCE_BASELINE)
+    if extra_baseline:
+        merged.update(extra_baseline)
+
     used_keys: Set[Tuple[str, str, str]] = set()
     violations: List[Finding] = []
     baselined: List[Finding] = []
@@ -1326,15 +2109,15 @@ def apply_source_baseline(findings: List[Finding]) -> Tuple[List[Finding], List[
             baselined.append(f)
             continue
         bkey = (f.check, f.path, f.key)
-        if bkey in SOURCE_BASELINE:
+        if bkey in merged:
             f.baselined = True
-            f.baseline_note = SOURCE_BASELINE[bkey]
+            f.baseline_note = merged[bkey]
             used_keys.add(bkey)
             baselined.append(f)
         else:
             violations.append(f)
 
-    stale = sorted(k for k in SOURCE_BASELINE.keys() if k not in used_keys)
+    stale = sorted(k for k in merged.keys() if k not in used_keys)
     return violations, baselined, stale
 
 
@@ -1364,9 +2147,18 @@ def run_audit(
     all_findings.extend(check_exports_and_loader(files, cache))
     all_findings.extend(check_no_win_linux_sched(files, cache))
     all_findings.extend(check_anon_ns_com_interface(files, cache))
+    all_findings.extend(check_refguid_null_ub(files, cache))
+    all_findings.extend(check_fake_ok_null_out(files, cache))
+    all_findings.extend(check_unchecked_winapi_deref(files, cache))
+    all_findings.extend(check_globallock_bounds(files, cache))
+    all_findings.extend(check_com_release_under_lock(files, cache))
+    all_findings.extend(check_host_ctype_locale(files, cache))
+    all_findings.extend(check_ftruncate_mmap_sigbus(files, cache))
+    all_findings.extend(check_extern_c_braceless_trap(files, cache))
 
     if apply_baseline:
-        violations, baselined, stale = apply_source_baseline(all_findings)
+        extra = load_baseline_file(root)
+        violations, baselined, stale = apply_source_baseline(all_findings, extra)
     else:
         violations = all_findings
         baselined = []
@@ -1456,9 +2248,63 @@ def run_self_test() -> int:
                '    virtual void run() = 0;\n'
                '};\n'
                'struct GoodImpl final : tt_good_com::IGoodCom {\n'
+               '    HRESULT WINAPI QueryInterface(const GUID &riid, void **out) override {\n'
+               '        const GUID *p = tt_refiid_ptr(riid);\n'
+               '        if (!p || !out) return E_POINTER;\n'
+               '        if (*p == IID_IUnknown) { AddRef(); *out = this; return S_OK; }\n'
+               '        *out = nullptr; return E_NOINTERFACE;\n'
+               '    }\n'
                '    HRESULT WINAPI Ping() override { return 0; }\n'
                '};\n'
                '}\n')
+        # Clean tests for checks 11..18
+        _write(clean_root, "src/good_guardrails_new.cpp",
+               'static WINAPI HRESULT tt_GoodGuidFn(const GUID *iid, void **out) {\n'
+               '    if (!iid || !out) return E_POINTER;\n'
+               '    *out = new int(1);\n'
+               '    return S_OK;\n'
+               '}\n'
+               'static WINAPI HRESULT tt_GoodStubNotImpl(void **out) {\n'
+               '    if (!out) return E_POINTER;\n'
+               '    *out = nullptr;\n'
+               '    return E_NOTIMPL;\n'
+               '}\n'
+               'static WINAPI int tt_GoodDerefFn(const char *s, int *out) {\n'
+               '    if (!s || !out) return 0;\n'
+               '    *out = (int)strlen(s);\n'
+               '    return 1;\n'
+               '}\n'
+               'static void good_globallock(void *h) {\n'
+               '    size_t sz = GlobalSize(h);\n'
+               '    if (sz < 16) return;\n'
+               '    void *p = GlobalLock(h);\n'
+               '    if (p) { char buf[16]; memcpy(buf, p, 16); }\n'
+               '}\n'
+               'static void good_unlock_release(pthread_mutex_t *mu, tt::IUnknown *u) {\n'
+               '    tt::IUnknown *drop = nullptr;\n'
+               '    { tt::ScopedLock lk(*mu); drop = u; }\n'
+               '    if (drop) drop->Release();\n'
+               '    tt::ScopedLock lk2(*mu);\n'
+               '    lk2.unlock();\n'
+               '    if (u) u->Release();\n'
+               '}\n'
+               'static void good_case(uint16_t c) { (void)tt_downcase16_hot(c); }\n'
+               'static int good_shm(size_t sz) {\n'
+               '    int fd = memfd_create("ok", 0);\n'
+               '    if (fd >= 0 && !tt_fd_fill(fd, sz)) { close(fd); return -1; }\n'
+               '    return fd;\n'
+               '}\n'
+               'TT_EXPORTS("kernel32", good_new_tab, TT_X(GoodGuidFn), TT_X(GoodStubNotImpl), TT_X(GoodDerefFn))\n')
+        _write(clean_root, "src/msvcrt_str.cpp",
+               'static uint16_t crt_lower(uint16_t c) { return (uint16_t)towlower(c); }\n')
+        _write(clean_root, "include/good_extern_c.h",
+               '#ifdef __cplusplus\nextern "C" {\n#endif\n'
+               'bool fn_one(int a);\n'
+               'bool fn_two(int b);\n'
+               '#ifdef __cplusplus\n}\n#endif\n'
+               '#ifdef __cplusplus\nextern "C"\n#endif\n'
+               'bool single_decl_ok(int x);\n\n'
+               'bool after_blank_line_ok(int y);\n')
 
         v, _, _, _ = run_audit(clean_root, None, False, apply_baseline=False)
         expect(len(v) == 0, f"clean synthetic tree (incl. M4 string literal & H3 dual-clock RT wait) has 0 findings (got {len(v)}: {[f.check for f in v]})")
@@ -1536,6 +2382,73 @@ def run_self_test() -> int:
                '    virtual HRESULT WINAPI Next() { return 0; }\n'
                '};\n'
                '}\n')
+        # Check 11 violations (TT_EXPORTS WINAPI taking REFIID/const GUID &, and custom QI without tt_refiid_ptr)
+        _write(bad_root, "src/bad_refguid.cpp",
+               'static WINAPI HRESULT tt_BadGuidExport(const GUID &iid, void **out) {\n'
+               '    if (!out) return E_POINTER; *out = nullptr; return E_NOINTERFACE;\n'
+               '}\n'
+               'struct BadQiObj {\n'
+               '    HRESULT WINAPI QueryInterface(const GUID &riid, void **out) override {\n'
+               '        if (!out) return E_POINTER;\n'
+               '        if (riid == IID_IUnknown) { *out = this; return S_OK; }\n'
+               '        *out = nullptr; return E_NOINTERFACE;\n'
+               '    }\n'
+               '};\n'
+               'TT_EXPORTS("ole32", bad_guid_tab, TT_X(BadGuidExport))\n')
+        # Check 12 violation (fake-success stub unconditionally zeroing *out and returning S_OK)
+        _write(bad_root, "src/bad_fake_ok.cpp",
+               'struct BadStream {\n'
+               '    HRESULT WINAPI GetFilter(void **ppFilter) {\n'
+               '        if (!ppFilter) return E_POINTER;\n'
+               '        *ppFilter = nullptr;\n'
+               '        return S_OK;\n'
+               '    }\n'
+               '};\n')
+        # Check 13 violations (unchecked pointer deref in TT_EXPORTS WINAPI)
+        _write(bad_root, "src/bad_deref.cpp",
+               'static WINAPI int tt_BadStrlenApi(const char *name) {\n'
+               '    return (int)strlen(name);\n'
+               '}\n'
+               'static WINAPI int tt_BadArrowApi(struct Foo *f) {\n'
+               '    return f->val;\n'
+               '}\n'
+               'TT_EXPORTS("ws2_32", bad_deref_tab, TT_X(BadStrlenApi), TT_X(BadArrowApi))\n')
+        # Check 14 violation (GlobalLock followed by memcpy without GlobalSize)
+        _write(bad_root, "src/bad_globallock.cpp",
+               'static void bad_read_hglobal(void *h, void *dst) {\n'
+               '    void *p = GlobalLock(h);\n'
+               '    if (p) memcpy(dst, p, 32);\n'
+               '}\n')
+        # Check 15 violations (COM Release under ScopedLock and AddRef under pthread_mutex_lock)
+        _write(bad_root, "src/bad_lock_com.cpp",
+               'struct BadLockHost {\n'
+               '    void drop_item(pthread_mutex_t *mu, tt::IUnknown *u) {\n'
+               '        tt::ScopedLock lk(*mu);\n'
+               '        if (u) u->Release();\n'
+               '    }\n'
+               '    void grab_item(pthread_mutex_t *mu, tt::IUnknown *u) {\n'
+               '        pthread_mutex_lock(mu);\n'
+               '        if (u) u->AddRef();\n'
+               '        pthread_mutex_unlock(mu);\n'
+               '    }\n'
+               '};\n')
+        # Check 16 violation (host glibc towlower outside CRT/NLS/codepage)
+        _write(bad_root, "src/bad_ctype.cpp",
+               'static uint16_t bad_fold(uint16_t c) { return (uint16_t)towlower(c); }\n')
+        # Check 17 violation (memfd_create + ftruncate without tt_fd_fill/posix_fallocate)
+        _write(bad_root, "src/bad_shm.cpp",
+               'static int bad_memfd(size_t sz) {\n'
+               '    int fd = memfd_create("bad", 0);\n'
+               '    if (fd >= 0) ftruncate(fd, sz);\n'
+               '    return fd;\n'
+               '}\n')
+        # Check 18 violation (braceless extern "C" followed by 2 consecutive declarations)
+        _write(bad_root, "include/bad_extern_c.h",
+               '#ifdef __cplusplus\n'
+               'extern "C"\n'
+               '#endif\n'
+               'bool tt_inserted_decl(int fd, size_t sz);\n'
+               'bool tt_peek_word_lost(const size_t *addr, size_t *out);\n')
 
         bv, _, _, _ = run_audit(bad_root, None, False, apply_baseline=False)
         by_check: Dict[str, List[Finding]] = {}
@@ -1592,6 +2505,52 @@ def run_self_test() -> int:
             and any("IBadDerived" in f.message for f in c10)
             and any("BadFinal" in f.message for f in c10),
             f"check 10 catches anon-ns COM interface, transitive derived interface, and final COM class (got {[f.message for f in c10]})",
+        )
+        c11 = by_check.get("refguid-null-ub", [])
+        expect(
+            len(c11) == 2
+            and any("tt_BadGuidExport" in f.message for f in c11)
+            and any("BadQiObj::QueryInterface" in f.message for f in c11),
+            f"check 11 catches TT_EXPORTS WINAPI const GUID& and custom QueryInterface without tt_refiid_ptr (got {[f.message for f in c11]})",
+        )
+        c12 = by_check.get("fake-ok-null-out", [])
+        expect(
+            len(c12) == 1 and "BadStream::GetFilter" in c12[0].message,
+            f"check 12 catches fake-OK *out=nullptr stub (got {[f.message for f in c12]})",
+        )
+        c13 = by_check.get("unchecked-winapi-deref", [])
+        expect(
+            len(c13) == 2
+            and any("tt_BadStrlenApi" in f.message for f in c13)
+            and any("tt_BadArrowApi" in f.message for f in c13),
+            f"check 13 catches unchecked strlen(p) and p-> derefs in TT_EXPORTS WINAPI (got {[f.message for f in c13]})",
+        )
+        c14 = by_check.get("globallock-bounds", [])
+        expect(
+            len(c14) == 1 and "bad_read_hglobal" in c14[0].message,
+            f"check 14 catches GlobalLock + memcpy without GlobalSize (got {[f.message for f in c14]})",
+        )
+        c15 = by_check.get("com-release-under-lock", [])
+        expect(
+            len(c15) == 2
+            and any("drop_item" in f.message and "Release" in f.message for f in c15)
+            and any("grab_item" in f.message and "AddRef" in f.message for f in c15),
+            f"check 15 catches COM Release under ScopedLock and AddRef under pthread_mutex_lock (got {[f.message for f in c15]})",
+        )
+        c16 = by_check.get("host-ctype-locale", [])
+        expect(
+            len(c16) == 1 and "towlower" in c16[0].message,
+            f"check 16 catches host glibc towlower outside CRT/NLS/codepage (got {[f.message for f in c16]})",
+        )
+        c17 = by_check.get("ftruncate-mmap-sigbus", [])
+        expect(
+            len(c17) == 1 and "bad_memfd" in c17[0].message,
+            f"check 17 catches memfd_create + ftruncate without tt_fd_fill/posix_fallocate (got {[f.message for f in c17]})",
+        )
+        c18 = by_check.get("extern-c-braceless-trap", [])
+        expect(
+            len(c18) == 1 and "tt_peek_word_lost" in c18[0].message,
+            f"check 18 catches braceless extern \"C\" followed by 2 consecutive declarations (got {[f.message for f in c18]})",
         )
 
         # Unit check for L1 canonical symbol normalization & H2 nested __attribute__
@@ -1697,6 +2656,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.strict:
         if baselined:
+            by_chk: Dict[str, int] = {}
+            for f in baselined:
+                by_chk[f.check] = by_chk.get(f.check, 0) + 1
+            print(f"\nBaseline-allowlisted summary ({len(baselined)} total):")
+            for chk, cnt in sorted(by_chk.items()):
+                print(f"  {chk}: {cnt}")
             print(f"\nBaseline-allowlisted items ({len(baselined)}):")
             for f in baselined:
                 loc = f"{f.path}:{f.line}" if f.line else f.path

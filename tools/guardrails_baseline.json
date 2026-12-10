@@ -1,0 +1,1584 @@
+{
+  "_comment": "Tracked pre-existing burn-down baseline on 957b06e0 for guardrails checks 11-18. Remove entries as findings are fixed; `tools/audit_guardrails.py --no-obj --strict` reports stale entries.",
+  "com-release-under-lock": {
+    "src/atl.cpp": [
+      "AxHostWindow::AttachControl",
+      "tt_AtlAxGetControl",
+      "tt_AtlAxGetHost"
+    ],
+    "src/audio.cpp": [
+      "AudioClient::GetService",
+      "post_device_event",
+      "post_volume_event",
+      "session_notify"
+    ],
+    "src/combase_winrt_co_ext.cpp": [
+      "lookup_ref_error"
+    ],
+    "src/coremessaging.cpp": [
+      "DispatcherQueueImpl::request_shutdown",
+      "create_dq_controller_impl"
+    ],
+    "src/d3drm.cpp": [
+      "D3DRMAnimation::GetFrame",
+      "D3DRMAnimationSet::AddAnimation",
+      "D3DRMAnimationSet::GetAnimations",
+      "D3DRMFace::GetMaterial",
+      "D3DRMFace::GetTexture",
+      "D3DRMFrame::add_light",
+      "D3DRMFrame::add_visual",
+      "D3DRMFrame::get_lights",
+      "D3DRMLight::GetEnableFrame",
+      "D3DRMMesh::Clone",
+      "D3DRMMesh::GetGroupMaterial",
+      "D3DRMMesh::GetGroupTexture",
+      "D3DRMMesh::SetGroupMaterial",
+      "D3DRMMesh::SetGroupTexture",
+      "D3DRMMeshBuilder::add_faces_impl",
+      "I1::GetCamera",
+      "I1::GetDevice",
+      "I2::CreateFace",
+      "I2::GetFace",
+      "I2::GetFaces",
+      "I2::GetMaterial",
+      "I2::GetSceneBackgroundDepth",
+      "I2::GetTexture",
+      "I2::GetVisuals",
+      "I3::GetMaterialOverride",
+      "I3::GetSurface",
+      "I3::GetVisuals"
+    ],
+    "src/dinput.cpp": [
+      "DevShellT::Initialize"
+    ],
+    "src/dshow_base.cpp": [
+      "BaseFilter::FindPin",
+      "BaseFilter::GetSyncSource",
+      "BaseFilter::JoinFilterGraph",
+      "BaseFilter::QueryFilterInfo",
+      "BaseFilter::SetSyncSource",
+      "BasePin::ConnectedTo",
+      "BasePin::Disconnect",
+      "InputPin::Disconnect",
+      "InputPin::ReceiveConnection",
+      "MemInput::GetAllocator",
+      "MemInput::NotifyAllocator",
+      "OutputPin::Connect",
+      "OutputPin::Disconnect"
+    ],
+    "src/dshow_classes.cpp": [
+      "DeviceEnumMoniker::Clone",
+      "DeviceEnumMoniker::Next",
+      "SystemDeviceEnumImpl::CreateClassEnumerator"
+    ],
+    "src/dshow_render.cpp": [
+      "AllocNotify::AdviseSurfaceAllocator",
+      "AllocNotify::AllocateSurfaceHelper",
+      "AllocNotify::SetD3DDevice",
+      "AudioRenderer::close",
+      "AudioRenderer::connected",
+      "VideoRenderer::disconnected",
+      "VideoRenderer::present",
+      "VideoRenderer::upload"
+    ],
+    "src/dsound.cpp": [
+      "Buffer::GetObjectInPath"
+    ],
+    "src/dsound_ds.cpp": [
+      "DSound::CreateSoundBuffer"
+    ],
+    "src/dsound_fx.cpp": [
+      "DmoInPlace::Clone",
+      "DmoObject::Flush",
+      "DmoObject::ProcessInput",
+      "DmoObject::ProcessOutput",
+      "DmoObject::SetInputType",
+      "dmo_attach"
+    ],
+    "src/dwrite_fontset.cpp": [
+      "FontFaceReference::ensure_file"
+    ],
+    "src/dxcore.cpp": [
+      "DXCoreAdapterFactoryImpl::GetAdapterByLuid",
+      "DXCoreAdapterListImpl::GetAdapter"
+    ],
+    "src/fusion.cpp": [
+      "ApplicationContextImpl::GetContextNameObject",
+      "AssemblyEnumImpl::Clone",
+      "AssemblyEnumImpl::GetNextAssembly",
+      "tt_CreateAssemblyEnum"
+    ],
+    "src/mf_dxva_ifaces.cpp": [
+      "MediaSourceExtension::AddSourceBuffer",
+      "MediaSourceExtension::GetSourceBuffer",
+      "MetadataProvider::GetMFMetadata",
+      "TimedText::AddTrack",
+      "TimedTextCueList::AddDataCue",
+      "TimedTextCueList::AddTextCue",
+      "TimedTextCueList::GetCueById",
+      "TimedTextCueList::GetCueByIndex",
+      "TimedTextCueList::GetCueByOriginalId"
+    ],
+    "src/mf_ext.cpp": [
+      "AggregateSource::CreatePresentationDescriptor",
+      "AggregateSource::should_forward",
+      "CredentialCache::GetCredential",
+      "CredentialCache::SetGood",
+      "TranscodeProfile::get"
+    ],
+    "src/mf_ext_asf.cpp": [
+      "AsfSink::GetStreamSinkById",
+      "AsfSink::GetStreamSinkByIndex",
+      "AsfTypeHandler::GetCurrentMediaType",
+      "ContentInfo::GetEncodingConfigurationPropertyStore",
+      "ContentInfo::profile",
+      "Multiplexer::End",
+      "Profile::GetStream",
+      "Profile::GetStreamByNumber",
+      "Profile::GetStreamPrioritization",
+      "Profile::clone",
+      "Profile::streams",
+      "StreamConfig::GetMediaType",
+      "StreamConfig::clone",
+      "StreamConfig::set_type_owned",
+      "StreamConfig::snapshot"
+    ],
+    "src/mf_video_classes.cpp": [
+      "ByteStreamHandler::get_resolver",
+      "H264EncoderMFT::GetInputCurrentType",
+      "H264EncoderMFT::GetOutputCurrentType",
+      "SchemeHandler::get_resolver"
+    ],
+    "src/mfbuffer.cpp": [
+      "Allocator::SetDirectXManager",
+      "Allocator::lock_all",
+      "Tracking::Invoke"
+    ],
+    "src/mfdxgi.cpp": [
+      "DxgiIface::SetUnknown",
+      "tt_MFLockDXGIDeviceManager",
+      "tt_MFUnlockDXGIDeviceManager"
+    ],
+    "src/mfengine.cpp": [
+      "Engine::GetStreamAttribute",
+      "Engine::GetStreamSelection",
+      "Engine::SetStreamSelection",
+      "Engine::UpdateVideoStream",
+      "Engine::apply_streams",
+      "Engine::build_graph",
+      "Engine::load",
+      "Engine::session_event",
+      "Engine::set_source"
+    ],
+    "src/mfformat.cpp": [
+      "EvrVideoMixer::GetInputStreamAttributes",
+      "EvrVideoMixer::ProcessInput",
+      "EvrVideoMixer::SetInputType",
+      "EvrVideoPresenter::GetCurrentMediaType",
+      "EvrVideoPresenter::ProcessMessage"
+    ],
+    "src/mfplat.cpp": [
+      "Collection::AddElement",
+      "Collection::InsertElementAt",
+      "EventQueue::QueueEvent",
+      "Sample::AddBuffer",
+      "Sample::ConvertToContiguousBuffer"
+    ],
+    "src/mfplay.cpp": [
+      "MediaItem::GetMetadata",
+      "MediaItem::GetNumberOfStreams",
+      "MediaItem::GetObject",
+      "MediaItem::GetPresentationAttribute",
+      "MediaItem::GetStreamAttribute",
+      "MediaItem::GetStreamSelection",
+      "MediaItem::SetStreamSelection",
+      "MediaItem::inspect_streams",
+      "MediaPlayer::GetDuration",
+      "MediaPlayer::GetIdealVideoSize",
+      "MediaPlayer::GetMediaItem",
+      "MediaPlayer::GetNativeVideoSize",
+      "MediaPlayer::GetPosition",
+      "MediaPlayer::GetSupportedRates",
+      "MediaPlayer::UpdateVideo",
+      "MediaPlayer::apply_audio_controls",
+      "MediaPlayer::apply_rate_control",
+      "MediaPlayer::apply_video_controls",
+      "MediaPlayer::build_session_for_item",
+      "MediaPlayer::do_clear_item",
+      "MediaPlayer::do_frame_step",
+      "MediaPlayer::do_pause",
+      "MediaPlayer::do_play",
+      "MediaPlayer::do_rate",
+      "MediaPlayer::do_seek",
+      "MediaPlayer::do_session_event",
+      "MediaPlayer::do_set_item",
+      "MediaPlayer::do_stop",
+      "MediaPlayer::ensure_props",
+      "MediaPlayer::fire_event",
+      "WaveMediaSource::CreatePresentationDescriptor",
+      "WaveMediaSource::Pause",
+      "WaveMediaSource::Shutdown",
+      "WaveMediaSource::Start",
+      "WaveMediaSource::Stop",
+      "WaveMediaSource::read_next_sample",
+      "WaveMediaStream::GetMediaSource",
+      "WaveMediaStream::GetStreamDescriptor"
+    ],
+    "src/mfreader.cpp": [
+      "SourceReader::SetCurrentMediaType",
+      "SourceReader::SetNativeMediaType"
+    ],
+    "src/mfsession.cpp": [
+      "Node::GetObject",
+      "Node::SetObject",
+      "PresentationClock::AddClockStateSink",
+      "PresentationClock::GetTimeSource",
+      "PresentationClock::RemoveClockStateSink",
+      "PresentationClock::SetTimeSource",
+      "PresentationClock::notify",
+      "SampleCopierMFT::GetInputCurrentType",
+      "SampleCopierMFT::GetOutputAvailableType",
+      "SampleCopierMFT::GetOutputCurrentType",
+      "SampleCopierMFT::ProcessInput",
+      "SampleCopierMFT::SetOutputType",
+      "SequencerSource::CreatePresentationDescriptor",
+      "SequencerSource::Pause",
+      "SequencerSource::Shutdown",
+      "SequencerSource::Start",
+      "SequencerSource::Stop",
+      "SequencerSource::get_presentation_context",
+      "SequencerSource::update_topology",
+      "Session::GetClock",
+      "Session::GetFullTopology",
+      "Session::SetTopology",
+      "Session::on_event",
+      "SessionServices::GetService",
+      "SimpleTypeHandler::SetCurrentMediaType",
+      "StandardQualityManager::NotifyPresentationClock",
+      "StandardQualityManager::NotifyTopology",
+      "Topology::AddNode",
+      "Topology::Clear",
+      "Topology::CloneFrom",
+      "Topology::GetNodeByID",
+      "Topology::RemoveNode"
+    ],
+    "src/mfsinks.cpp": [
+      "ArchiveMediaSink::BeginFinalize",
+      "ArchiveMediaSink::GetPresentationClock",
+      "ArchiveMediaSink::SetPresentationClock",
+      "ArchiveMediaSink::write_sample",
+      "ArchiveStreamSink::GetMediaSink",
+      "ArchiveStreamSink::PlaceMarker",
+      "ArchiveStreamSink::ProcessSample",
+      "ArchiveTypeHandler::GetCurrentMediaType",
+      "ArchiveTypeHandler::GetMediaTypeByIndex",
+      "Grabber::acquire_cb",
+      "Grabber::render",
+      "Sink::GetPresentationClock",
+      "Sink::QueryInterface",
+      "Sink::SetPresentationClock",
+      "Sink::presenter",
+      "SinkActivate::DetachObject",
+      "SinkActivate::ShutdownObject",
+      "StreamSink::GetMediaSink",
+      "StreamSink::PlaceMarker",
+      "StreamSink::ProcessSample",
+      "TypeHandler::GetMajorType",
+      "TypeHandler::SetCurrentMediaType"
+    ],
+    "src/mfsource.cpp": [
+      "MediaSource::GetSourceAttributes",
+      "MediaSource::GetStreamAttributes",
+      "MediaSource::Start",
+      "SourceStream::RequestSample",
+      "SourceStream::acquire_source",
+      "SyncResolveCallback::Invoke",
+      "TypeHandler::GetCurrentMediaType",
+      "TypeHandler::SetCurrentMediaType",
+      "create_file_job",
+      "try_local_bytestream_handlers",
+      "try_local_scheme_handlers"
+    ],
+    "src/mftransform.cpp": [
+      "MftActivate::ActivateObject",
+      "Transform::GetOutputAvailableType",
+      "Transform::ProcessInput",
+      "Transform::ProcessOutput",
+      "Transform::SetInputType",
+      "Transform::SetOutputType",
+      "enumerate",
+      "unregister_local"
+    ],
+    "src/mfwriter.cpp": [
+      "FinalizeWait::Invoke",
+      "Writer::Flush",
+      "Writer::GetServiceForStream",
+      "Writer::SetInputMediaType",
+      "Writer::WriteSample",
+      "Writer::finish",
+      "Writer::place_params",
+      "Writer::set_target",
+      "Writer::worker"
+    ],
+    "src/mmdevapi.cpp": [
+      "Listener::OnDefaultDeviceChanged"
+    ],
+    "src/msctf.cpp": [
+      "CompartmentMgrImpl::ClearCompartment",
+      "CompartmentMgrImpl::GetCompartment",
+      "DocumentMgrImpl::EnumContexts",
+      "DocumentMgrImpl::GetBase",
+      "DocumentMgrImpl::GetTop",
+      "DocumentMgrImpl::Push",
+      "KeystrokeMgrTearOff::SimulatePreservedKey",
+      "KeystrokeMgrTearOff::dispatch_key",
+      "LangBarItemMgrImpl::EnumItems",
+      "LangBarItemMgrImpl::GetItem",
+      "LangBarItemMgrImpl::GetItems",
+      "LangBarItemMgrImpl::clear_addins_for_clsid",
+      "SinkTable::snapshot",
+      "ThreadMgrImpl::GetFocus",
+      "get_global_comp_mgr"
+    ],
+    "src/netprofm.cpp": [
+      "on_change"
+    ],
+    "src/oleaut32_ext.cpp": [
+      "CreateTypeInfo2Impl::AddRefTypeInfo",
+      "CreateTypeLib2Impl::CreateTypeInfo",
+      "FontPoint::EnumConnections",
+      "FontPoint::snapshot"
+    ],
+    "src/oleaut32_typelib.cpp": [
+      "TypeInfoImpl::build_disp"
+    ],
+    "src/oleclip.cpp": [
+      "clip_wndproc",
+      "tt_OleFlushClipboard",
+      "tt_OleSetClipboard"
+    ],
+    "src/oledrag.cpp": [
+      "target_of",
+      "tt_RegisterDragDrop"
+    ],
+    "src/orpc.cpp": [
+      "serve"
+    ],
+    "src/p123_com_classes.cpp": [
+      "SharedPropertyGroupManagerObj::CreatePropertyGroup",
+      "SharedPropertyGroupManagerObj::get_Group",
+      "SharedPropertyGroupObj::CreateProperty",
+      "SharedPropertyGroupObj::CreatePropertyByPosition",
+      "SharedPropertyGroupObj::get_Property",
+      "SharedPropertyGroupObj::get_PropertyByPosition",
+      "VariantEnumObj::Clone",
+      "XmlDocumentObj::get_root",
+      "XmlElemObj::addChild",
+      "XmlElemObj::get_children",
+      "XmlElemObj::get_text"
+    ],
+    "src/p2_launcher_ui_classes.cpp": [
+      "Mgr2TearOff::CreateAnimationVectorVariable",
+      "UIAnimationManagerImpl::AbandonAllStoryboards",
+      "UIAnimationManagerImpl::CreateAnimationVariable",
+      "UIAnimationManagerImpl::CreateStoryboard",
+      "UIAnimationManagerImpl::FinishAllStoryboards",
+      "UIAnimationManagerImpl::GetStatus",
+      "UIAnimationManagerImpl::GetStoryboardFromTag",
+      "UIAnimationManagerImpl::GetVariableFromTag",
+      "UIAnimationManagerImpl::Update",
+      "UIAnimationStoryboardImpl::Abandon",
+      "UIAnimationStoryboardImpl::Finish",
+      "UIAnimationStoryboardImpl::Schedule",
+      "UIAnimationStoryboardImpl::update_at",
+      "UIAnimationVariableImpl::GetCurrentStoryboard"
+    ],
+    "src/p2_web_mshtml_classes.cpp": [
+      "HtmlPopupObj::get_document"
+    ],
+    "src/p2_web_script_classes.cpp": [
+      "SAXXMLReaderObj::putProperty",
+      "ScriptModuleCollectionObj::Add",
+      "ScriptModuleCollectionObj::get_Item",
+      "ScriptModuleCollectionObj::get__NewEnum"
+    ],
+    "src/p3_com_sat.cpp": [
+      "RoPropertySetImpl::GetView",
+      "RoPropertySetImpl::Lookup"
+    ],
+    "src/p4_com_classes.cpp": [
+      "ADOCommandObj::put_ActiveConnection",
+      "SpResourceManagerObj::GetObject"
+    ],
+    "src/qedit.cpp": [
+      "Grabber::receive",
+      "GrabberImpl::SetCallback"
+    ],
+    "src/quartz.cpp": [
+      "Graph::AddFilter",
+      "Graph::AddSourceFilter",
+      "Graph::Connect",
+      "Graph::FindFilterByName",
+      "Graph::ReconnectEx",
+      "Graph::RemoveFilter",
+      "Graph::RenderFile",
+      "Graph::SetDefaultSyncSource",
+      "GraphMediaFilter::GetSyncSource",
+      "Seeking::GetCapabilities",
+      "Seeking::GetCurrentPosition",
+      "Seeking::GetDuration",
+      "Seeking::GetStopPosition",
+      "Seeking::SetPositions",
+      "Seeking::SetRate",
+      "find_iface"
+    ],
+    "src/rtworkq.cpp": [
+      "tt_rtwq_register_platform_events",
+      "tt_rtwq_shutdown",
+      "tt_rtwq_startup"
+    ],
+    "src/shell32_pidl.cpp": [
+      "get_or_create_temp_prop_store"
+    ],
+    "src/shell32_ui.cpp": [
+      "tt_SHAddFromPropSheetExtArray",
+      "tt_SHReplaceFromPropSheetExtArray"
+    ],
+    "src/shell_ext.cpp": [
+      "tt_SHGetPropertyStoreForWindow"
+    ],
+    "src/uiautomation.cpp": [
+      "acquire_node",
+      "acquire_node_from_com_element"
+    ],
+    "src/video_device_handles.cpp": [
+      "VideoDeviceHandles::device"
+    ],
+    "src/wgi.cpp": [
+      "Dev::ff_motor",
+      "add_handler",
+      "fire",
+      "from_controller",
+      "list_view",
+      "reconcile"
+    ],
+    "src/wgi_ff.cpp": [
+      "AsyncOp::get_Completed",
+      "Motor::LoadEffectAsync"
+    ],
+    "src/wic.cpp": [
+      "Converter::Initialize"
+    ],
+    "src/winrt_net.cpp": [
+      "CompletedAsyncObj::get_Completed",
+      "EndpointPairObj::get_LocalHostName",
+      "EndpointPairObj::get_RemoteHostName",
+      "on_network_status_change"
+    ],
+    "src/wmi.cpp": [
+      "HiPerfEnum::AddObjects",
+      "HiPerfEnum::GetObjects",
+      "Refresher::Refresh",
+      "Refresher::add_enum",
+      "Refresher::add_object_by_path",
+      "Refresher::add_object_by_template",
+      "Refresher::add_refresher",
+      "Services::GetObjectAsync"
+    ],
+    "src/wmvcore.cpp": [
+      "SyncReader::GetNextSample",
+      "SyncReader::SetAllocateForOutput",
+      "SyncReader::SetAllocateForStream"
+    ]
+  },
+  "fake-ok-null-out": {
+    "src/combase_winrt_co_ext.cpp": [
+      "ActivatableClassRegistrationImpl::get_Attributes",
+      "MatchingRestrictedError::GetHelpFile",
+      "MatchingRestrictedError::GetSource"
+    ],
+    "src/dmusic.cpp": [
+      "DirectMusicTrackObj::InitPlay"
+    ],
+    "src/dshow_classes.cpp": [
+      "AMDirectDrawStreamImpl::GetFormat",
+      "AMMultiMediaStreamImpl::GetEndOfStreamEventHandle",
+      "DeviceMonikerImpl::Enum",
+      "WindowsMediaPlayerImpl::get_currentMedia"
+    ],
+    "src/hlink.cpp": [
+      "ExtServHttpTearoff::OnResponse"
+    ],
+    "src/hnetcfg.cpp": [
+      "UPnPNAT::get_DynamicPortMappingCollection",
+      "UPnPNAT::get_StaticPortMappingCollection"
+    ],
+    "src/mapi32.cpp": [
+      "IPropDataImpl::GetLastError",
+      "IPropDataImpl::HrAddObjProps"
+    ],
+    "src/mscms.cpp": [
+      "tt_ColorCplLoadAssociationList"
+    ],
+    "src/ole32_ext.cpp": [
+      "ClassMoniker::Enum",
+      "ObjrefMoniker::Enum"
+    ],
+    "src/ole32_moniker.cpp": [
+      "MonikerBase::Enum",
+      "PointerMoniker::Enum"
+    ],
+    "src/oleaut32_ext.cpp": [
+      "CreateTypeInfoView::GetMops",
+      "DispTypeInfoImpl::GetMops",
+      "tt_GetAltMonthNames"
+    ],
+    "src/oleaut32_typelib.cpp": [
+      "TypeInfoImpl::GetMops"
+    ],
+    "src/p123_com_classes.cpp": [
+      "NewMonikerObj::Enum",
+      "PackagerMonikerObj::Enum"
+    ],
+    "src/p2_launcher_ui_classes.cpp": [
+      "ActiveIMMAppImpl::GetDefaultIMEWnd"
+    ],
+    "src/p2_web_ifaces.cpp": [
+      "SchemaAttributeObj::get_scope",
+      "SchemaElementObj::get_scope"
+    ],
+    "src/p2_web_mshtml_classes.cpp": [
+      "Doc3Sub::getElementById",
+      "Doc3Sub::get_parentDocument",
+      "DwnBindInfoObj::GetBindString",
+      "HtmlDocumentObj::elementFromPoint",
+      "HtmlElementObj::get_offsetParent",
+      "HtmlElementObj::get_parentElement",
+      "HtmlElementObj::get_parentTextEdit",
+      "ImgCtxObj::GetPalette"
+    ],
+    "src/p4_com_classes.cpp": [
+      "ADORecordsetObj::get_ActiveCommand",
+      "DHTMLEditObj::get_DOM",
+      "DataLinksObj::PromptNew",
+      "SearchResultObj::get_RootCategories",
+      "SearchResultObj::get_Updates",
+      "SearchResultObj::get_Warnings",
+      "SpeechVoiceTearOff::get_AudioOutput",
+      "SpeechVoiceTearOff::get_AudioOutputStream",
+      "SpeechVoiceTearOff::get_Voice"
+    ],
+    "src/p4_satellites.cpp": [
+      "PStoreImpl::ReadAccessRuleset",
+      "WiaDevMgrImpl::RegisterEventCallbackInterface"
+    ],
+    "src/shell32_fs.cpp": [
+      "ClassMonikerImpl::Enum"
+    ],
+    "src/uiautomation.cpp": [
+      "ComElement::GetCachedParent",
+      "ComElement::GetCachedPatternAs",
+      "ComElement::GetCurrentPatternAs",
+      "ComElement::get_CurrentLabeledBy",
+      "HwndFragmentTearOff::GetEmbeddedFragmentRoots",
+      "HwndFragmentTearOff::get_FragmentRoot",
+      "UiaHwndHostProvider::GetPatternProvider",
+      "UiaHwndHostProvider::get_HostRawElementProvider",
+      "UiaIAccessibleProvider::GetPatternProvider"
+    ],
+    "src/urlmon.cpp": [
+      "UrlMoniker::Enum"
+    ],
+    "src/wgi.cpp": [
+      "Battery::TryGetBatteryReport",
+      "ControllerPart::get_User"
+    ],
+    "src/winrt.cpp": [
+      "RestrictedError::GetHelpFile",
+      "RestrictedError::GetSource",
+      "RestrictedTearOff::GetReference"
+    ],
+    "src/winrt_net.cpp": [
+      "DataPlanStatusObj::get_DataLimitInMegabytes",
+      "DataPlanStatusObj::get_DataPlanUsage",
+      "DataPlanStatusObj::get_InboundBitsPerSecond",
+      "DataPlanStatusObj::get_MaxTransferSizeInMegabytes",
+      "DataPlanStatusObj::get_NextBillingCycle",
+      "DataPlanStatusObj::get_OutboundBitsPerSecond",
+      "Profile2::get_ServiceProviderGuid",
+      "Profile2::get_WwanConnectionProfileDetails"
+    ],
+    "src/wmvcore.cpp": [
+      "Profile::GetStreamPrioritization"
+    ]
+  },
+  "ftruncate-mmap-sigbus": {
+    "src/file_map.cpp": [
+      "create_file_mapping_u8"
+    ],
+    "src/loader.cpp": [
+      "relay_alloc_slot"
+    ],
+    "src/loader_builtin.cpp": [
+      "tt_loader::make_stub"
+    ],
+    "src/ntdll_alpc_ext.cpp": [
+      "tt_NtAlpcCreatePortSection"
+    ],
+    "src/xembed.cpp": [
+      "tt_xembed_test_raw"
+    ]
+  },
+  "globallock-bounds": {
+    "src/clipboard.cpp": [
+      "global_from"
+    ],
+    "src/gdi.cpp": [
+      "tt_CreateBrushIndirect"
+    ],
+    "src/kernelbase_p3_ext.cpp": [
+      "begin_update_resource_impl"
+    ],
+    "src/ole32_lockbytes.cpp": [
+      "HGlobalLockBytes::ReadAt",
+      "HGlobalLockBytes::WriteAt"
+    ],
+    "src/ole32_ole1.cpp": [
+      "os_to_medium"
+    ]
+  },
+  "host-ctype-locale": {
+    "src/combobox.cpp": [
+      "tt_combobox_class_proc:towlower"
+    ],
+    "src/comctl32.cpp": [
+      "tt_comctl32_register:towlower"
+    ],
+    "src/crypto.cpp": [
+      "wieq:towlower"
+    ],
+    "src/kernel32_ext.cpp": [
+      "tt_GetBinaryTypeW:towlower"
+    ],
+    "src/profile.cpp": [
+      "to_int:towlower"
+    ],
+    "src/shell32_folder.cpp": [
+      "icmp:towlower"
+    ],
+    "src/shelllink.cpp": [
+      "SetPath:towlower"
+    ],
+    "src/syslink.cpp": [
+      "attr:towlower"
+    ],
+    "src/wic_codecs.cpp": [
+      "MatchesMimeType:towlower"
+    ],
+    "src/wic_meta.cpp": [
+      "parse_elem:towlower",
+      "wic_short_name_to_guid:towlower"
+    ]
+  },
+  "refguid-null-ub": {
+    "src/amd_gpu.cpp": [
+      "qi:Factory::QueryInterface"
+    ],
+    "src/atl.cpp": [
+      "qi:AxHostWindow::QueryInterface"
+    ],
+    "src/audio.cpp": [
+      "qi:Activator::QueryInterface",
+      "qi:AudioClient::QueryInterface",
+      "qi:Clock2::QueryInterface",
+      "qi:Clock::QueryInterface",
+      "qi:Endpoint::QueryInterface",
+      "qi:MMDevice::QueryInterface",
+      "qi:SessionControl::QueryInterface"
+    ],
+    "src/avifil32.cpp": [
+      "qi:AviClassFactory::QueryInterface",
+      "qi:AviFileImpl::QueryInterface",
+      "qi:AviGetFrameImpl::QueryInterface",
+      "qi:AviStreamImpl::QueryInterface",
+      "qi:CompressedStreamImpl::QueryInterface",
+      "qi:EditableStreamImpl::QueryInterface",
+      "qi:MemoryStreamImpl::QueryInterface",
+      "qi:TmpFileImpl::QueryInterface"
+    ],
+    "src/com_runtime.cpp": [
+      "qi:RunningObjectTable::QueryInterface"
+    ],
+    "src/combase_internal_ext.cpp": [
+      "qi:AggIdHandler::QueryInterface",
+      "qi:StdIdentityHandler::QueryInterface"
+    ],
+    "src/combase_winrt_co_ext.cpp": [
+      "qi:ActivatableClassRegistrationImpl::QueryInterface",
+      "qi:AggStdMarshalInner::QueryInterface",
+      "qi:CatalogHelperImpl::QueryInterface",
+      "qi:DeactivationCookieImpl::QueryInterface",
+      "qi:MatchingRestrictedError::QueryInterface"
+    ],
+    "src/d2d1.cpp": [
+      "qi:Factory::QueryInterface"
+    ],
+    "src/d2d1_effect.cpp": [
+      "qi:Effect::QueryInterface"
+    ],
+    "src/d2d1_geom.cpp": [
+      "qi:StrokeStyle::QueryInterface"
+    ],
+    "src/d2d1_internal.h": [
+      "qi:Bitmap::QueryInterface",
+      "qi:ColorContext::QueryInterface",
+      "qi:CommandList::QueryInterface",
+      "qi:GradientStops::QueryInterface",
+      "qi:Layer::QueryInterface",
+      "qi:Realization::QueryInterface",
+      "qi:StateBlock::QueryInterface"
+    ],
+    "src/d2d1_mesh.cpp": [
+      "qi:Mesh::QueryInterface"
+    ],
+    "src/d3dcompiler_link.cpp": [
+      "export:tt_D3DReflectLibrary",
+      "qi:LinkingNode::QueryInterface",
+      "qi:Module::QueryInterface",
+      "qi:ModuleInstance::QueryInterface"
+    ],
+    "src/dcomp.cpp": [
+      "qi:Surface::QueryInterface",
+      "qi:SwapChain::QueryInterface"
+    ],
+    "src/ddraw.cpp": [
+      "export:tt_DirectDrawCreateEx",
+      "export:tt_ddraw_DllGetClassObject",
+      "qi:Clipper::QueryInterface",
+      "qi:D3D3Iface::QueryInterface",
+      "qi:D3D7Iface::QueryInterface",
+      "qi:DDFactory::QueryInterface",
+      "qi:Device7::QueryInterface",
+      "qi:Palette::QueryInterface",
+      "qi:SurfIface::QueryInterface"
+    ],
+    "src/dinput.cpp": [
+      "qi:DevShellT::QueryInterface",
+      "qi:DeviceT::QueryInterface",
+      "qi:JoyConfig8::QueryInterface"
+    ],
+    "src/dshow_base.cpp": [
+      "qi:BaseFilter::QueryInterface",
+      "qi:BasePin::QueryInterface",
+      "qi:Sample::QueryInterface"
+    ],
+    "src/dsound.cpp": [
+      "qi:Buffer::QueryInterface",
+      "qi:BufferConfig::QueryInterface",
+      "qi:BufferConfigDmObj::QueryInterface"
+    ],
+    "src/dsound_capture.cpp": [
+      "qi:CaptureBuffer::QueryInterface",
+      "qi:DSoundCapture::QueryInterface",
+      "qi:FullDuplex::QueryInterface"
+    ],
+    "src/dsound_internal.h": [
+      "qi:DSound::QueryInterface"
+    ],
+    "src/dwrite.cpp": [
+      "qi:FontFamilyObj::QueryInterface"
+    ],
+    "src/dxcore.cpp": [
+      "qi:DXCoreAdapterFactoryImpl::QueryInterface",
+      "qi:DXCoreAdapterImpl::QueryInterface",
+      "qi:DXCoreAdapterListImpl::QueryInterface"
+    ],
+    "src/dxva2.cpp": [
+      "qi:ProcessorService::QueryInterface"
+    ],
+    "src/explorer.cpp": [
+      "qi:DesktopDispatch::QueryInterface",
+      "qi:Factory::QueryInterface"
+    ],
+    "src/hlink.cpp": [
+      "qi:ExtensionServicesObj::QueryInterface",
+      "qi:StdHlink::QueryInterface"
+    ],
+    "src/mapi32.cpp": [
+      "qi:IPropDataImpl::QueryInterface",
+      "qi:MapiAdviseSinkWrapper::QueryInterface",
+      "qi:MapiDefaultMalloc::QueryInterface",
+      "qi:MapiMemoryStream::QueryInterface",
+      "qi:MapiProgressWrapper::QueryInterface"
+    ],
+    "src/marshal.cpp": [
+      "export:tt_CoGetInterfaceAndReleaseStream",
+      "export:tt_CoGetMarshalSizeMax",
+      "export:tt_CoGetPSClsid",
+      "export:tt_CoGetStandardMarshal",
+      "export:tt_CoMarshalInterThreadInterfaceInStream",
+      "export:tt_CoMarshalInterface",
+      "export:tt_CoRegisterPSClsid",
+      "export:tt_CoUnmarshalInterface",
+      "qi:FtmInner::QueryInterface"
+    ],
+    "src/mf_dxva_ifaces.cpp": [
+      "qi:QualityAdvise::QueryInterface",
+      "qi:RealTimeClient::QueryInterface"
+    ],
+    "src/mf_ext.cpp": [
+      "qi:TranscodeSinkActivate::QueryInterface"
+    ],
+    "src/mf_ext_asf.cpp": [
+      "qi:AsfSink::QueryInterface"
+    ],
+    "src/mfbuffer.cpp": [
+      "export:tt_MFCreateVideoSampleAllocator",
+      "export:tt_MFCreateVideoSampleAllocatorEx"
+    ],
+    "src/mfdxgi.cpp": [
+      "export:tt_MFCreateDXGISurfaceBuffer",
+      "qi:DxgiBuffer::QueryInterface"
+    ],
+    "src/mfengine.cpp": [
+      "qi:ClassFactory::QueryInterface",
+      "qi:Engine::QueryInterface"
+    ],
+    "src/mfplat.cpp": [
+      "qi:LegacyBuffer::QueryInterface",
+      "qi:MediaType::QueryInterface"
+    ],
+    "src/mfsession.cpp": [
+      "export:tt_MFGetService",
+      "qi:PresentationClock::QueryInterface",
+      "qi:PresentationClock::Rate::QueryInterface",
+      "qi:Session::QueryInterface",
+      "qi:SystemTimeSource::QueryInterface",
+      "qi:Topology::QueryInterface"
+    ],
+    "src/mfsinks.cpp": [
+      "export:tt_MFCreateVideoRenderer",
+      "qi:ClockSink::QueryInterface",
+      "qi:Services::QueryInterface",
+      "qi:Sink::QueryInterface",
+      "qi:StreamSink::QueryInterface"
+    ],
+    "src/mfsource.cpp": [
+      "qi:FileStream::QueryInterface",
+      "qi:MediaSource::QueryInterface",
+      "qi:StreamByteStream::QueryInterface"
+    ],
+    "src/mftransform.cpp": [
+      "export:tt_MFTRegisterLocal",
+      "export:tt_MFTRegisterLocalByCLSID",
+      "qi:Transform::QueryInterface"
+    ],
+    "src/misc.cpp": [
+      "export:tt_CoGetCallContext",
+      "export:tt_CoGetObject",
+      "export:tt_CoGetObjectContext",
+      "qi:CallContext::QueryInterface",
+      "qi:CallingProcess::QueryInterface",
+      "qi:ComContext::QueryInterface"
+    ],
+    "src/mmdevapi.cpp": [
+      "qi:Listener::QueryInterface",
+      "qi:MediaDeviceFactory::QueryInterface"
+    ],
+    "src/msctf.cpp": [
+      "qi:CompartmentImpl::QueryInterface",
+      "qi:ContextImpl::QueryInterface",
+      "qi:DocumentMgrImpl::QueryInterface",
+      "qi:InputProcessorProfilesImpl::QueryInterface",
+      "qi:LangBarItemMgrImpl::QueryInterface",
+      "qi:ThreadMgrImpl::QueryInterface"
+    ],
+    "src/netprofm.cpp": [
+      "export:tt_netprofm_DllGetClassObject",
+      "qi:Container::QueryInterface",
+      "qi:CostManager::QueryInterface",
+      "qi:Manager::QueryInterface"
+    ],
+    "src/ole32_comcat.cpp": [
+      "qi:CategoryMgr::QueryInterface",
+      "qi:ResetEvent::QueryInterface"
+    ],
+    "src/ole32_ext.cpp": [
+      "qi:ClassMoniker::QueryInterface",
+      "qi:DataCache::QueryInterface",
+      "qi:DefaultHandler::QueryInterface",
+      "qi:EnumStatData::QueryInterface",
+      "qi:FormatEtcEnum::QueryInterface",
+      "qi:ObjrefMoniker::QueryInterface"
+    ],
+    "src/ole32_git.cpp": [
+      "qi:Git::QueryInterface"
+    ],
+    "src/ole32_lockbytes.cpp": [
+      "qi:HGlobalLockBytes::QueryInterface"
+    ],
+    "src/ole32_moniker.cpp": [
+      "qi:MonikerBase::QueryInterface"
+    ],
+    "src/ole32_ole1.cpp": [
+      "qi:FillLockBytes::QueryInterface"
+    ],
+    "src/ole32_propset.cpp": [
+      "qi:PropSetStg::QueryInterface"
+    ],
+    "src/ole32_storage.cpp": [
+      "qi:Storage::QueryInterface"
+    ],
+    "src/oleaut32.cpp": [
+      "qi:ErrorInfoImpl::QueryInterface"
+    ],
+    "src/oleaut32_ext.cpp": [
+      "qi:CreateTypeInfo2Impl::QueryInterface",
+      "qi:CreateTypeLib2Impl::QueryInterface",
+      "qi:DispTypeInfoImpl::QueryInterface",
+      "qi:FontPoint::QueryInterface",
+      "qi:OleFontImpl::QueryInterface",
+      "qi:OlePictureImpl::QueryInterface"
+    ],
+    "src/oleaut32_record.cpp": [
+      "export:tt_GetRecordInfoFromGuids",
+      "qi:RecordInfo::QueryInterface"
+    ],
+    "src/oleaut32_typelib.cpp": [
+      "qi:StdDispInner::QueryInterface",
+      "qi:TypeCompImpl::QueryInterface",
+      "qi:TypeInfoImpl::QueryInterface",
+      "qi:TypeLibImpl::QueryInterface"
+    ],
+    "src/oledrag.cpp": [
+      "qi:DragHelper::QueryInterface"
+    ],
+    "src/orpc.cpp": [
+      "qi:ChannelBase::QueryInterface"
+    ],
+    "src/p123_com_classes.cpp": [
+      "qi:NewMonikerObj::QueryInterface",
+      "qi:PackageObj::QueryInterface",
+      "qi:StdOleLinkObj::QueryInterface",
+      "qi:XmlDocumentObj::QueryInterface"
+    ],
+    "src/p2_web_ifaces.cpp": [
+      "qi:AuthenticateExObj::QueryInterface",
+      "qi:BindCallbackRedirectObj::QueryInterface",
+      "qi:BindHostObj::QueryInterface",
+      "qi:BindProtocolObj::QueryInterface",
+      "qi:BindStatusCallbackExObj::QueryInterface",
+      "qi:DSOControlObj::QueryInterface",
+      "qi:DispatchVariantEnum::QueryInterface",
+      "qi:GetBindHandleObj::QueryInterface",
+      "qi:HostSecurityManagerObj::QueryInterface",
+      "qi:HttpNegotiate2Obj::QueryInterface",
+      "qi:HttpSecurityObj::QueryInterface",
+      "qi:MXNamespacePrefixesObj::QueryInterface",
+      "qi:MXSchemaDeclHandlerObj::QueryInterface",
+      "qi:MXWriterDTDObj::QueryInterface",
+      "qi:MXWriterDeclObj::QueryInterface",
+      "qi:MXWriterErrorObj::QueryInterface",
+      "qi:MXWriterLexicalObj::QueryInterface",
+      "qi:MXWriterVBContentObj::QueryInterface",
+      "qi:MXXMLFilterObj::QueryInterface",
+      "qi:MonikerPropObj::QueryInterface",
+      "qi:ParseErrorCollectionObj::QueryInterface",
+      "qi:ProtocolBindingObj::QueryInterface",
+      "qi:SAXEntityResolverObj::QueryInterface",
+      "qi:SAXLocatorObj::QueryInterface",
+      "qi:SAXXMLFilterObj::QueryInterface",
+      "qi:SchemaAnyObj::QueryInterface",
+      "qi:SchemaAttributeGroupObj::QueryInterface",
+      "qi:SchemaAttributeObj::QueryInterface",
+      "qi:SchemaComplexTypeObj::QueryInterface",
+      "qi:SchemaElementObj::QueryInterface",
+      "qi:SchemaIdentityConstraintObj::QueryInterface",
+      "qi:SchemaItemCollectionObj::QueryInterface",
+      "qi:SchemaModelGroupObj::QueryInterface",
+      "qi:SchemaNotationObj::QueryInterface",
+      "qi:SchemaObj::QueryInterface",
+      "qi:SchemaStringCollectionObj::QueryInterface",
+      "qi:SoftDistExtObj::QueryInterface",
+      "qi:StandaloneSAXAttributes::QueryInterface",
+      "qi:StringVariantEnum::QueryInterface",
+      "qi:UriBuilderFactoryObj::QueryInterface",
+      "qi:VBSAXAttributesWrapper::QueryInterface",
+      "qi:VBSAXXMLFilterObj::QueryInterface",
+      "qi:VBSAXXMLReaderObj::QueryInterface",
+      "qi:WinInetHttpInfoObj::QueryInterface",
+      "qi:WinInetHttpTimeoutsObj::QueryInterface",
+      "qi:XMLHTTPRequest3CallbackObj::QueryInterface"
+    ],
+    "src/p2_web_mshtml_classes.cpp": [
+      "qi:CUriObj::QueryInterface",
+      "qi:DwnBindInfoObj::QueryInterface",
+      "qi:GenericWebObj::QueryInterface",
+      "qi:HtmlDocumentObj::QueryInterface",
+      "qi:HtmlElementObj::QueryInterface",
+      "qi:HtmlLoadOptionsObj::QueryInterface",
+      "qi:HtmlPopupObj::QueryInterface",
+      "qi:ImgCtxObj::QueryInterface",
+      "qi:PersistentZoneIdentifierObj::QueryInterface",
+      "qi:PropertyPageObj::QueryInterface",
+      "qi:ProtocolObj::QueryInterface"
+    ],
+    "src/p2_web_script_classes.cpp": [
+      "qi:ActiveScriptEngineObj::QueryInterface",
+      "qi:DictionaryObj::QueryInterface",
+      "qi:DriveCollectionObj::QueryInterface",
+      "qi:DriveObj::QueryInterface",
+      "qi:EmptyDispatchObj::QueryInterface",
+      "qi:FileCollectionObj::QueryInterface",
+      "qi:FileObj::QueryInterface",
+      "qi:FileSystemObjectObj::QueryInterface",
+      "qi:FileTextStreamObj::QueryInterface",
+      "qi:FolderCollectionObj::QueryInterface",
+      "qi:FolderObj::QueryInterface",
+      "qi:FreeThreadedXMLHTTP60Obj::QueryInterface",
+      "qi:HHCtrlObj::QueryInterface",
+      "qi:ITSProtocolObj::QueryInterface",
+      "qi:ITStorageObj::QueryInterface",
+      "qi:MSITStoreObj::QueryInterface",
+      "qi:MXNamespaceManagerObj::QueryInterface",
+      "qi:MXWriterObj::QueryInterface",
+      "qi:MatchCollectionObj::QueryInterface",
+      "qi:MatchObj::QueryInterface",
+      "qi:NeutralWordBreakerObj::QueryInterface",
+      "qi:RegExpObj::QueryInterface",
+      "qi:SAXAttributesObj::QueryInterface",
+      "qi:SAXXMLReaderObj::QueryInterface",
+      "qi:ScriptControlObj::QueryInterface",
+      "qi:ScriptEncoderObj::QueryInterface",
+      "qi:ScriptErrorObj::QueryInterface",
+      "qi:ScriptModuleCollectionObj::QueryInterface",
+      "qi:ScriptModuleObj::QueryInterface",
+      "qi:ScriptProcedureCollectionObj::QueryInterface",
+      "qi:ScriptProcedureObj::QueryInterface",
+      "qi:ScriptletTypeLibObj::QueryInterface",
+      "qi:SubMatchesObj::QueryInterface",
+      "qi:VariantEnum::QueryInterface",
+      "qi:WshCollectionObj::QueryInterface",
+      "qi:WshEnvironmentObj::QueryInterface",
+      "qi:WshExecObj::QueryInterface",
+      "qi:WshNetworkObj::QueryInterface",
+      "qi:WshShellObj::QueryInterface",
+      "qi:WshShortcutObj::QueryInterface",
+      "qi:XMLParserObj::QueryInterface",
+      "qi:XMLViewObj::QueryInterface"
+    ],
+    "src/p3_com_sat.cpp": [
+      "qi:DtcDispenserImpl::QueryInterface",
+      "qi:DtcOptionsImpl::QueryInterface",
+      "qi:DtcTransactionImpl::QueryInterface",
+      "qi:MetaDataImportImpl::QueryInterface",
+      "qi:MtxDispenserManagerImpl::QueryInterface",
+      "qi:MtxHolderImpl::QueryInterface",
+      "qi:RoBufferMarshalerImpl::QueryInterface",
+      "qi:RoMetaDataDispenserImpl::QueryInterface",
+      "qi:RoPropertySetImpl::QueryInterface",
+      "qi:RoPropertySetSerializerImpl::QueryInterface",
+      "qi:RoPropertySetViewImpl::QueryInterface"
+    ],
+    "src/p4_com_classes.cpp": [
+      "qi:ADOCommandObj::QueryInterface",
+      "qi:ADOConnectionObj::QueryInterface",
+      "qi:ADOParameterObj::QueryInterface",
+      "qi:ADORecordObj::QueryInterface",
+      "qi:ADORecordsetObj::QueryInterface",
+      "qi:ADOStreamObj::QueryInterface",
+      "qi:AutomaticUpdatesObj::QueryInterface",
+      "qi:AutomaticUpdatesSettingsObj::QueryInterface",
+      "qi:D3DX8Obj::QueryInterface",
+      "qi:DHTMLEditObj::QueryInterface",
+      "qi:DataConvertObj::QueryInterface",
+      "qi:DataInitializeObj::QueryInterface",
+      "qi:DataLinksObj::QueryInterface",
+      "qi:DirectX8Obj::QueryInterface",
+      "qi:DisplaySpecifierObj::QueryInterface",
+      "qi:DownloadResultObj::QueryInterface",
+      "qi:DsObjectPickerObj::QueryInterface",
+      "qi:DxDiagContainerObj::QueryInterface",
+      "qi:DxDiagProviderObj::QueryInterface",
+      "qi:EnumUserIdentityObj::QueryInterface",
+      "qi:ExtendedErrorInfoObj::QueryInterface",
+      "qi:GameExplorerObj::QueryInterface",
+      "qi:GameStatisticsMgrObj::QueryInterface",
+      "qi:GameStatisticsObj::QueryInterface",
+      "qi:GenericDmoMftObj::QueryInterface",
+      "qi:InstallationResultObj::QueryInterface",
+      "qi:MMCVersionInfoObj::QueryInterface",
+      "qi:MsdasqlEnumeratorObj::QueryInterface",
+      "qi:MsdasqlObj::QueryInterface",
+      "qi:RealTimeStylusObj::QueryInterface",
+      "qi:RowPositionObj::QueryInterface",
+      "qi:SearchResultObj::QueryInterface",
+      "qi:SimpleErrorInfoObj::QueryInterface",
+      "qi:SpDataKeyObj::QueryInterface",
+      "qi:SpMMAudioObj::QueryInterface",
+      "qi:SpObjectTokenCategoryObj::QueryInterface",
+      "qi:SpObjectTokenEnumObj::QueryInterface",
+      "qi:SpObjectTokenObj::QueryInterface",
+      "qi:SpResourceManagerObj::QueryInterface",
+      "qi:SpSharedRecognizerObj::QueryInterface",
+      "qi:SpStreamObj::QueryInterface",
+      "qi:SpVoiceObj::QueryInterface",
+      "qi:SystemInformationObj::QueryInterface",
+      "qi:TTSEngineComObj::QueryInterface",
+      "qi:UpdateDownloaderObj::QueryInterface",
+      "qi:UpdateInstallerObj::QueryInterface",
+      "qi:UpdateSearcherObj::QueryInterface",
+      "qi:UpdateSessionObj::QueryInterface",
+      "qi:UserIdentityManagerObj::QueryInterface",
+      "qi:UserIdentityObj::QueryInterface",
+      "qi:WindowsUpdateAgentInfoObj::QueryInterface"
+    ],
+    "src/p4_satellites.cpp": [
+      "qi:GenericClassFactory::QueryInterface",
+      "qi:InetCommObject::QueryInterface",
+      "qi:MimeAllocatorImpl::QueryInterface",
+      "qi:MimeMessageImpl::QueryInterface",
+      "qi:PStoreImpl::QueryInterface",
+      "qi:StillImageImpl::QueryInterface",
+      "qi:VirtualStreamImpl::QueryInterface",
+      "qi:WiaDevMgrImpl::QueryInterface"
+    ],
+    "src/propsys.cpp": [
+      "qi:PropertyChangeArrayImpl::QueryInterface",
+      "qi:SimplePropertyChange::QueryInterface"
+    ],
+    "src/quartz.cpp": [
+      "qi:Graph::QueryInterface"
+    ],
+    "src/rpcproxy.cpp": [
+      "export:tt_IUnknown_QueryInterface_Proxy",
+      "export:tt_NdrDllGetClassObject",
+      "export:tt_rpc_cstd_buf_IsIIDSupported",
+      "export:tt_rpc_cstd_buf_QueryInterface"
+    ],
+    "src/rtworkq.cpp": [
+      "qi:AsyncResult::QueryInterface",
+      "qi:MmcssOp::QueryInterface"
+    ],
+    "src/shcore_ext.cpp": [
+      "qi:CompletedBoolOp::QueryInterface",
+      "qi:CompletedBufOp::QueryInterface",
+      "qi:CompletedU32Op::QueryInterface",
+      "qi:MemWinRtBuffer::QueryInterface",
+      "qi:PositionedInputStream::QueryInterface",
+      "qi:PositionedOutputStream::QueryInterface",
+      "qi:RandomAccessStreamObj::QueryInterface",
+      "qi:StreamOverRas::QueryInterface",
+      "qi:SyncCompletedWaiter::QueryInterface"
+    ],
+    "src/shdocvw.cpp": [
+      "qi:InternetShortcut::QueryInterface"
+    ],
+    "src/shell32_folder.cpp": [
+      "qi:ShellFolderImpl::QueryInterface"
+    ],
+    "src/shell32_menu.cpp": [
+      "qi:ContextMenu::QueryInterface"
+    ],
+    "src/shell32_pidl.cpp": [
+      "qi:ShellItem2Impl::QueryInterface"
+    ],
+    "src/shell_ext.cpp": [
+      "export:tt_RoGetAgileReference",
+      "qi:AgileRef::QueryInterface",
+      "qi:TaskMalloc::QueryInterface"
+    ],
+    "src/shelllink.cpp": [
+      "qi:ShellLink::QueryInterface"
+    ],
+    "src/shlwapi.cpp": [
+      "export:tt_QISearch",
+      "qi:DummyStream::QueryInterface",
+      "qi:Stream::QueryInterface"
+    ],
+    "src/shlwapi_assoc.cpp": [
+      "export:tt_AssocCreate"
+    ],
+    "src/shlwapi_ext.cpp": [
+      "qi:PropertyBag::QueryInterface",
+      "qi:WrapperStream::QueryInterface"
+    ],
+    "src/shlwapi_misc.cpp": [
+      "qi:ThreadRef::QueryInterface"
+    ],
+    "src/shlwapi_stream.cpp": [
+      "qi:FileStream::QueryInterface"
+    ],
+    "src/taskschd.cpp": [
+      "export:tt_taskschd_DllGetClassObject"
+    ],
+    "src/uiautomation.cpp": [
+      "qi:UiaNode::QueryInterface",
+      "qi:UiaPatternObj::QueryInterface",
+      "qi:UiaReserved::QueryInterface",
+      "qi:UiaTextRangeObj::QueryInterface"
+    ],
+    "src/urlmon.cpp": [
+      "qi:InternetSession::QueryInterface",
+      "qi:MediaTypeClassBagImpl::QueryInterface",
+      "qi:UrlMoniker::QueryInterface",
+      "qi:UrlMonikerUriContainer::QueryInterface"
+    ],
+    "src/wgi.cpp": [
+      "qi:CustomControllerWrap::QueryInterface",
+      "qi:Factory::QueryInterface",
+      "qi:FactoryManager::QueryInterface",
+      "qi:GameBarFactory::QueryInterface",
+      "qi:GamepadObj::QueryInterface",
+      "qi:HeadsetObj::QueryInterface",
+      "qi:Iterator::QueryInterface",
+      "qi:ProviderObj::QueryInterface",
+      "qi:RawObj::QueryInterface",
+      "qi:View::QueryInterface"
+    ],
+    "src/wgi_ff.cpp": [
+      "qi:AsyncOp::QueryInterface",
+      "qi:Effect::QueryInterface",
+      "qi:EffectFactory::QueryInterface"
+    ],
+    "src/wic.cpp": [
+      "export:tt_WICConvertBitmapSource",
+      "export:tt_WICCreateBitmapFromSection",
+      "export:tt_WICCreateBitmapFromSectionEx",
+      "qi:WicStream::QueryInterface"
+    ],
+    "src/wic_codecs.cpp": [
+      "qi:DdsDecoderTearoff::QueryInterface",
+      "qi:DdsFrame::QueryInterface",
+      "qi:Decoder::QueryInterface",
+      "qi:Frame::QueryInterface"
+    ],
+    "src/wic_meta.cpp": [
+      "qi:BlockReader::QueryInterface"
+    ],
+    "src/windows_storage.cpp": [
+      "qi:CompletedOpenReadOp::QueryInterface",
+      "qi:InMemoryRasFactory::QueryInterface",
+      "qi:InMemoryRasObj::QueryInterface",
+      "qi:RandomAccessStreamRefObj::QueryInterface",
+      "qi:RasRefFactory::QueryInterface",
+      "qi:RasWithContentTypeObj::QueryInterface"
+    ],
+    "src/winmm_wave.cpp": [
+      "qi:MixerEvents::QueryInterface"
+    ],
+    "src/winrt.cpp": [
+      "qi:RestrictedError::QueryInterface"
+    ],
+    "src/winrt_net.cpp": [
+      "qi:CompletedAsyncObj::QueryInterface",
+      "qi:ConnectionProfileObj::QueryInterface",
+      "qi:EndpointPairFactory::QueryInterface",
+      "qi:HostNameFactory::QueryInterface",
+      "qi:HostNameObj::QueryInterface",
+      "qi:NetworkInformationFactory::QueryInterface",
+      "qi:ObjIterator::QueryInterface",
+      "qi:ObjView::QueryInterface",
+      "qi:StrView::QueryInterface"
+    ],
+    "src/wmi.cpp": [
+      "qi:Refresher::QueryInterface",
+      "qi:Services::QueryInterface"
+    ],
+    "src/wmvcore.cpp": [
+      "qi:AsyncReader::QueryInterface",
+      "qi:Editor::QueryInterface",
+      "qi:StreamConfig::QueryInterface",
+      "qi:SyncReader::QueryInterface"
+    ],
+    "src/xaudio2_fx.cpp": [
+      "qi:FxXapo::QueryInterface",
+      "qi:Reverb::QueryInterface",
+      "qi:VolumeMeter::QueryInterface",
+      "qi:XapoParams::QueryInterface"
+    ],
+    "src/xaudio2_hrtf.cpp": [
+      "qi:HrtfApo::QueryInterface",
+      "qi:HrtfParams::QueryInterface"
+    ],
+    "src/xaudio2_voice.cpp": [
+      "qi:XAudio2::QueryInterface",
+      "qi:XAudio2Ext::QueryInterface"
+    ]
+  },
+  "unchecked-winapi-deref": {
+    "src/crypt_cert.cpp": [
+      "tt_CertVerifyCRLTimeValidity",
+      "tt_CertVerifyTimeValidity",
+      "tt_CertVerifyValidityNesting"
+    ],
+    "src/d2d1.cpp": [
+      "tt_D2D1MakeRotateMatrix",
+      "tt_D2D1MakeSkewMatrix"
+    ],
+    "src/dpa.cpp": [
+      "tt_DSA_GetItem"
+    ],
+    "src/file.cpp": [
+      "tt_CreatePipe",
+      "tt_GetFileInformationByHandle",
+      "tt_GetFileSizeEx"
+    ],
+    "src/file_path.cpp": [
+      "tt_FindFirstFileA",
+      "tt_FindFirstFileW"
+    ],
+    "src/gdiplus_brush.cpp": [
+      "tt_GdipRotateLineTransform",
+      "tt_GdipRotatePathGradientTransform",
+      "tt_GdipScaleLineTransform",
+      "tt_GdipScalePathGradientTransform",
+      "tt_GdipTranslateLineTransform",
+      "tt_GdipTranslatePathGradientTransform"
+    ],
+    "src/gdiplus_metafile.cpp": [
+      "tt_GdipConvertToEmfPlusToFile",
+      "tt_GdipConvertToEmfPlusToStream"
+    ],
+    "src/hid.cpp": [
+      "tt_HidD_GetAttributes",
+      "tt_HidD_GetHidGuid",
+      "tt_HidD_GetPreparsedData",
+      "tt_HidP_GetCaps",
+      "tt_HidP_GetData",
+      "tt_HidP_GetExtendedAttributes",
+      "tt_HidP_GetLinkCollectionNodes",
+      "tt_HidP_GetScaledUsageValue",
+      "tt_HidP_GetUsageValue",
+      "tt_HidP_GetUsageValueArray",
+      "tt_HidP_GetUsages",
+      "tt_HidP_GetUsagesEx",
+      "tt_HidP_InitializeReportForID",
+      "tt_HidP_SetData",
+      "tt_HidP_SetUsages",
+      "tt_HidP_UnsetUsages"
+    ],
+    "src/kernel32.cpp": [
+      "tt_CompareFileTime",
+      "tt_FileTimeToLocalFileTime",
+      "tt_FileTimeToSystemTime",
+      "tt_GetSystemTimeAsFileTime",
+      "tt_GetSystemTimePreciseAsFileTime",
+      "tt_QueryInterruptTime",
+      "tt_QueryPerformanceCounter",
+      "tt_QueryPerformanceFrequency",
+      "tt_QueryProcessCycleTime",
+      "tt_QueryThreadCycleTime",
+      "tt_RtlCopyMemory",
+      "tt_RtlFillMemory",
+      "tt_RtlInitUnicodeString",
+      "tt_RtlMoveMemory",
+      "tt_RtlZeroMemory",
+      "tt_SystemTimeToFileTime"
+    ],
+    "src/kernel32_ext.cpp": [
+      "tt_GetCurrentThreadStackLimits",
+      "tt_InitializeProcThreadAttributeList",
+      "tt_K32GetModuleBaseNameA",
+      "tt_K32GetModuleFileNameExA",
+      "tt_K32GetModuleFileNameExW"
+    ],
+    "src/kernel32_more.cpp": [
+      "tt_RtlInitString"
+    ],
+    "src/kernel32_sysinfo.cpp": [
+      "tt_GetUserNameA",
+      "tt_GetUserNameW",
+      "tt_GetVersionExA",
+      "tt_GetVersionExW",
+      "tt_RtlGetVersion"
+    ],
+    "src/loader_api.cpp": [
+      "tt_ResolveDelayLoadedAPI",
+      "tt_RtlGetUnloadEventTraceEx"
+    ],
+    "src/mfformat.cpp": [
+      "tt_MFCopyImage"
+    ],
+    "src/mssign32.cpp": [
+      "tt_PvkPrivateKeyAcquireContextFromMemoryA"
+    ],
+    "src/ndr_ext.cpp": [
+      "tt_NdrProxyInitialize",
+      "tt_NdrXmitOrRepAsBufferSize",
+      "tt_NdrXmitOrRepAsFree",
+      "tt_NdrXmitOrRepAsMarshall",
+      "tt_NdrXmitOrRepAsUnmarshall",
+      "tt_rpc_ndr_sbuf_Initialize"
+    ],
+    "src/ntdll.cpp": [
+      "tt_RtlAppendUnicodeStringToString",
+      "tt_RtlAppendUnicodeToString",
+      "tt_RtlCompareUnicodeString",
+      "tt_RtlCopyUnicodeString",
+      "tt_RtlCreateUnicodeString",
+      "tt_RtlEqualUnicodeString",
+      "tt_RtlInitAnsiString"
+    ],
+    "src/ntdll_ldr.cpp": [
+      "tt_LdrProcessRelocationBlock"
+    ],
+    "src/ntdll_sec_ext.cpp": [
+      "tt_RtlGetControlSecurityDescriptor",
+      "tt_RtlGetDaclSecurityDescriptor",
+      "tt_RtlGetGroupSecurityDescriptor",
+      "tt_RtlGetOwnerSecurityDescriptor",
+      "tt_RtlGetSaclSecurityDescriptor",
+      "tt_RtlSetDaclSecurityDescriptor",
+      "tt_RtlSetGroupSecurityDescriptor",
+      "tt_RtlSetOwnerSecurityDescriptor",
+      "tt_RtlSetSaclSecurityDescriptor"
+    ],
+    "src/oleaut32.cpp": [
+      "tt_SafeArrayAllocDescriptorEx",
+      "tt_SafeArrayGetElement",
+      "tt_SafeArrayPtrOfIndex",
+      "tt_SafeArrayPutElement",
+      "tt_SysReAllocStringLen",
+      "tt_VarR8FromI4",
+      "tt_VariantTimeToDosDateTime"
+    ],
+    "src/oleaut32_num.cpp": [
+      "tt_VarI4FromDec"
+    ],
+    "src/p4_satellites.cpp": [
+      "tt_wminet_BeginEnumeration",
+      "tt_wminet_BeginMethodEnumeration",
+      "tt_wminet_Delete",
+      "tt_wminet_EndMethodEnumeration",
+      "tt_wminet_Get",
+      "tt_wminet_GetMethod",
+      "tt_wminet_GetMethodQualifierSet",
+      "tt_wminet_GetNames",
+      "tt_wminet_GetObjectText",
+      "tt_wminet_GetPropertyQualifierSet",
+      "tt_wminet_Next",
+      "tt_wminet_NextMethod",
+      "tt_wminet_Put",
+      "tt_wminet_QualifierSet_Get"
+    ],
+    "src/pipe.cpp": [
+      "tt_GetNamedPipeClientSessionId"
+    ],
+    "src/process_env.cpp": [
+      "tt_GetStartupInfoA"
+    ],
+    "src/process_suspend.cpp": [
+      "tt_GetExitCodeThread"
+    ],
+    "src/rtl.cpp": [
+      "tt_RtlClearAllBits",
+      "tt_RtlInitializeBitMap",
+      "tt_RtlNumberOfClearBits",
+      "tt_RtlRandomEx",
+      "tt_RtlSetAllBits"
+    ],
+    "src/rtl_ext.cpp": [
+      "tt_RtlAppendAsciizToString",
+      "tt_RtlAppendStringToString",
+      "tt_RtlCompareString",
+      "tt_RtlCopyString",
+      "tt_RtlEqualComputerName",
+      "tt_RtlEqualString",
+      "tt_RtlFindCharInUnicodeString",
+      "tt_RtlInitAnsiStringEx",
+      "tt_RtlInitUnicodeStringEx",
+      "tt_RtlPrefixString",
+      "tt_RtlPrefixUnicodeString",
+      "tt_RtlUpperString"
+    ],
+    "src/rtl_tree.cpp": [
+      "tt_RtlDeleteElementGenericTable",
+      "tt_RtlDeleteElementGenericTableAvl",
+      "tt_RtlDeleteElementGenericTableAvlEx",
+      "tt_RtlEnumerateGenericTable",
+      "tt_RtlEnumerateGenericTableAvl",
+      "tt_RtlEnumerateGenericTableWithoutSplaying",
+      "tt_RtlEnumerateGenericTableWithoutSplayingAvl",
+      "tt_RtlGetElementGenericTable",
+      "tt_RtlGetElementGenericTableAvl",
+      "tt_RtlInitializeGenericTable",
+      "tt_RtlInitializeGenericTableAvl",
+      "tt_RtlInsertElementGenericTableFull",
+      "tt_RtlInsertElementGenericTableFullAvl",
+      "tt_RtlIsGenericTableEmpty",
+      "tt_RtlLookupElementGenericTable",
+      "tt_RtlLookupElementGenericTableFull",
+      "tt_RtlLookupElementGenericTableFullAvl",
+      "tt_RtlLookupFirstMatchingElementGenericTableAvl",
+      "tt_RtlNumberGenericTableElements",
+      "tt_RtlNumberGenericTableElementsAvl",
+      "tt_RtlRbInsertNodeEx",
+      "tt_RtlRbRemoveNode"
+    ],
+    "src/schannel.cpp": [
+      "tt_FreeCredentialsHandle"
+    ],
+    "src/security_aclapi.cpp": [
+      "tt_MakeAbsoluteSD"
+    ],
+    "src/security_sd.cpp": [
+      "tt_LookupAccountSidA"
+    ],
+    "src/setupapi_inf.cpp": [
+      "tt_SetupGetFieldCount"
+    ],
+    "src/shlwapi_stream.cpp": [
+      "tt_IStream_Read",
+      "tt_IStream_Reset",
+      "tt_IStream_Size",
+      "tt_IStream_Write"
+    ],
+    "src/shlwapi_ui.cpp": [
+      "tt_SHRegisterClassA",
+      "tt_SHRegisterClassW",
+      "tt_SHUnregisterClassesA",
+      "tt_SHUnregisterClassesW"
+    ],
+    "src/sync.cpp": [
+      "tt_EnterCriticalSection",
+      "tt_InitOnceBeginInitialize",
+      "tt_InitOnceComplete",
+      "tt_InitOnceExecuteOnce",
+      "tt_InitOnceInitialize",
+      "tt_InitializeConditionVariable",
+      "tt_InitializeCriticalSection",
+      "tt_InitializeCriticalSectionAndSpinCount",
+      "tt_InitializeCriticalSectionEx",
+      "tt_InitializeSListHead",
+      "tt_InitializeSRWLock",
+      "tt_InterlockedPushEntrySList",
+      "tt_InterlockedPushListSListEx",
+      "tt_LeaveCriticalSection",
+      "tt_SetCriticalSectionSpinCount",
+      "tt_TryEnterCriticalSection"
+    ],
+    "src/user32_display.cpp": [
+      "tt_EnumDisplaySettingsA"
+    ],
+    "src/user32_geom.cpp": [
+      "tt_AdjustWindowRectEx",
+      "tt_ClientToScreen",
+      "tt_GetClientRect",
+      "tt_GetWindowRect",
+      "tt_ScreenToClient"
+    ],
+    "src/user32_input.cpp": [
+      "tt_GetClipCursor"
+    ],
+    "src/user32_msg.cpp": [
+      "tt_TitaniaWlTestCompose"
+    ],
+    "src/wic.cpp": [
+      "tt_WICMapSchemaToName"
+    ],
+    "src/ws2_32_dns.cpp": [
+      "tt_gethostbyaddr"
+    ]
+  }
+}
