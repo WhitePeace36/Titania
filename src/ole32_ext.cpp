@@ -20,6 +20,7 @@
 #include "com_moniker.h"
 #include "orpc.h"
 #include "ndr.h"
+#include <new>
 #include <pthread.h>
 #include <string.h>
 #include <string>
@@ -331,6 +332,13 @@ struct UnkBox {
         }
     }
 };
+/* Non-composite (atomic) monikers return S_OK with *out = NULL per MSDN IMoniker::Enum. */
+static HRESULT enum_atomic_moniker(IEnumMoniker **out, HRESULT null_hr)
+{
+    if (!out || !tt_mem_writable(out, sizeof *out)) return null_hr;
+    *out = nullptr;
+    return S_OK;
+}
 struct METAFILEPICT_ { LONG mm, xExt, yExt; HANDLE hMF; };
 inline void release_med_full(STGMEDIUM_ &m)
 {
@@ -392,11 +400,13 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown_e || iid == IID_IPersist_e || iid == IID_IPersistStream_e || iid == IID_IMoniker_e || iid == CLSID_ClassMoniker_) {
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IUnknown_e || *piid == IID_IPersist_e || *piid == IID_IPersistStream_e || *piid == IID_IMoniker_e || *piid == CLSID_ClassMoniker_) {
             AddRef(); *out = static_cast<IMoniker *>(this); return S_OK;
         }
-        if (iid == IID_IROTData_) { AddRef(); *out = static_cast<IROTData *>(this); return S_OK; }
+        if (*piid == IID_IROTData_) { AddRef(); *out = static_cast<IROTData *>(this); return S_OK; }
         *out = nullptr;
         return E_NOINTERFACE;
     }
@@ -471,7 +481,7 @@ public:
         if (only_not_generic) return (HRESULT)0x800401E2; /* MK_E_NEEDGENERIC */
         return api<HRESULT (WINAPI *)(IMoniker *, IMoniker *, IMoniker **)>("ole32", "CreateGenericComposite")(this, right, out);
     }
-    HRESULT WINAPI Enum(BOOL, IEnumMoniker **out) override { if (!out) return E_INVALIDARG; *out = nullptr; return S_OK; }
+    HRESULT WINAPI Enum(BOOL, IEnumMoniker **out) override { return enum_atomic_moniker(out, E_INVALIDARG); }
     HRESULT WINAPI IsEqual(IMoniker *other) override
     {
         if (!other) return S_FALSE;
@@ -562,8 +572,10 @@ public:
     ~ObjrefMoniker() { if (obj_) obj_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown_e || iid == IID_IPersist_e || iid == IID_IPersistStream_e || iid == IID_IMoniker_e) {
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IUnknown_e || *piid == IID_IPersist_e || *piid == IID_IPersistStream_e || *piid == IID_IMoniker_e) {
             AddRef(); *out = this; return S_OK;
         }
         *out = nullptr;
@@ -631,7 +643,7 @@ public:
         if (only_not_generic) return (HRESULT)0x800401EA;
         return api<HRESULT (WINAPI *)(IMoniker *, IMoniker *, IMoniker **)>("ole32", "CreateGenericComposite")(this, right, out);
     }
-    HRESULT WINAPI Enum(BOOL, IEnumMoniker **out) override { if (!out) return E_POINTER; *out = nullptr; return S_OK; }
+    HRESULT WINAPI Enum(BOOL, IEnumMoniker **out) override { return enum_atomic_moniker(out, E_POINTER); }
     HRESULT WINAPI IsEqual(IMoniker *other) override
     {
         if (!other) return S_FALSE;
@@ -735,8 +747,10 @@ public:
     explicit FormatEtcEnum(std::vector<FORMATETC_> items, size_t pos = 0) : items_(std::move(items)), pos_(pos) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown_e || iid == IID_IEnumFORMATETC_e) { AddRef(); *out = this; return S_OK; }
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IUnknown_e || *piid == IID_IEnumFORMATETC_e) { AddRef(); *out = this; return S_OK; }
         *out = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -776,8 +790,10 @@ public:
     explicit EnumStatData(std::vector<STATDATA_> items, size_t pos = 0) : items_(std::move(items)), pos_(pos) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown_e || iid == IID_IEnumSTATDATA_e) { AddRef(); *out = this; return S_OK; }
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IUnknown_e || *piid == IID_IEnumSTATDATA_e) { AddRef(); *out = this; return S_OK; }
         *out = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -862,7 +878,7 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
     DataCacheInner inner_;
     DataCacheSink sink_;
     GUID clsid_;
-    IStorage *stg_ = nullptr;
+    UnkBox *stg_ = nullptr;
     UnkBox *running_data_ = nullptr;
     DWORD next_conn_ = 2;
     bool dirty_ = false;
@@ -1249,7 +1265,7 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
     /* Reload a discarded slot on demand from stg_ (caller does NOT hold lock_) */
     MedBox *ensure_slot_box(DWORD aspect, WORD cf_filter, SIZE_ *ext_out)
     {
-        IStorage *stg_ref = nullptr;
+        UnkBox *stg_box = nullptr;
         std::u16string sname;
         bool is_contents = false;
         DWORD slot_conn = 0;
@@ -1264,8 +1280,8 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
                     return s.box;
                 }
                 if (stg_ && !s.stream_name.empty()) {
-                    stg_ref = stg_;
-                    stg_ref->AddRef();
+                    stg_box = stg_;
+                    stg_box->add_ref();
                     sname = s.stream_name;
                     is_contents = s.is_contents;
                     slot_conn = s.conn;
@@ -1273,7 +1289,8 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
                 }
             }
         }
-        if (!stg_ref) return nullptr;
+        if (!stg_box) return nullptr;
+        IStorage *stg_ref = static_cast<IStorage *>(stg_box->ptr);
         IStream *stm = nullptr;
         MedBox *nb = nullptr;
         SIZE_ ext = { 0, 0 };
@@ -1286,7 +1303,7 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
             }
             stm->Release();
         }
-        stg_ref->Release();
+        stg_box->release();
         if (!nb) return nullptr;
         MedBox *ret = nullptr;
         {
@@ -1327,17 +1344,19 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
 
     HRESULT inner_qi(const GUID &iid, void **out)
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown_e) {
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IUnknown_e) {
             if (outer_) { inner_.AddRef(); *out = &inner_; return S_OK; }
             AddRef(); *out = static_cast<IOleCache2_ *>(this); return S_OK;
         }
         void *iface = nullptr;
-        if (iid == IID_IOleCache_e || iid == IID_IOleCache2_e) iface = static_cast<IOleCache2_ *>(this);
-        else if (iid == IID_IDataObject_e) iface = static_cast<IDataObject_ *>(this);
-        else if (iid == IID_IViewObject_e || iid == IID_IViewObject2_e) iface = static_cast<IViewObject2_ *>(this);
-        else if (iid == IID_IPersist_e || iid == IID_IPersistStorage_e) iface = static_cast<IPersistStorage_ *>(this);
-        else if (iid == IID_IOleCacheControl_e) iface = static_cast<IOleCacheControl_ *>(this);
+        if (*piid == IID_IOleCache_e || *piid == IID_IOleCache2_e) iface = static_cast<IOleCache2_ *>(this);
+        else if (*piid == IID_IDataObject_e) iface = static_cast<IDataObject_ *>(this);
+        else if (*piid == IID_IViewObject_e || *piid == IID_IViewObject2_e) iface = static_cast<IViewObject2_ *>(this);
+        else if (*piid == IID_IPersist_e || *piid == IID_IPersistStorage_e) iface = static_cast<IPersistStorage_ *>(this);
+        else if (*piid == IID_IOleCacheControl_e) iface = static_cast<IOleCacheControl_ *>(this);
         if (iface) { AddRef(); *out = iface; return S_OK; }
         *out = nullptr;
         return E_NOINTERFACE;
@@ -1355,7 +1374,7 @@ public:
     {
         OnStop();
         for (auto &s : slots_) if (s.box) s.box->release();
-        if (stg_) stg_->Release();
+        if (stg_) stg_->release();
         if (view_sink_) view_sink_->release();
     }
 
@@ -1720,15 +1739,17 @@ public:
     HRESULT WINAPI InitNew(IStorage *stg) override
     {
         if (!stg) return E_INVALIDARG;
+        UnkBox *nb = new (std::nothrow) UnkBox{ 1, stg };
+        if (!nb) return E_OUTOFMEMORY;
         stg->AddRef();
-        IStorage *old = nullptr;
+        UnkBox *old = nullptr;
         {
             tt::ScopedLock l(lock_);
             old = stg_;
-            stg_ = stg;
+            stg_ = nb;
             dirty_ = true;
         }
-        if (old) old->Release();
+        if (old) old->release();
         return S_OK;
     }
     HRESULT WINAPI Load(IStorage *stg) override
@@ -1800,8 +1821,13 @@ public:
             en->Release();
         }
 
+        UnkBox *nb = new (std::nothrow) UnkBox{ 1, stg };
+        if (!nb) {
+            for (auto &s : loaded) if (s.box) s.box->release();
+            return E_OUTOFMEMORY;
+        }
         stg->AddRef();
-        IStorage *old = nullptr;
+        UnkBox *old = nullptr;
         UnkBox *run_box = nullptr;
         std::vector<MedBox *> drops;
         std::vector<DWORD> old_dconns;
@@ -1809,7 +1835,7 @@ public:
         {
             tt::ScopedLock l(lock_);
             old = stg_;
-            stg_ = stg;
+            stg_ = nb;
             for (auto &s : slots_) {
                 if (s.box) drops.push_back(s.box);
                 if (s.dadvise_conn) old_dconns.push_back(s.dadvise_conn);
@@ -1851,7 +1877,7 @@ public:
             run_box->release();
         }
         for (auto *dm : drops) dm->release();
-        if (old) old->Release();
+        if (old) old->release();
         if (loaded_aspects) notify_view(loaded_aspects);
         return S_OK;
     }
@@ -1890,7 +1916,7 @@ public:
                     if (write_stream_all(stm, hdr, sizeof hdr) &&
                         (payload.empty() || write_stream_all(stm, payload.data(), payload.size()))) {
                         tt::ScopedLock l(lock_);
-                        if (fSameAsLoad || stg == stg_) {
+                        if (fSameAsLoad || (stg_ && stg == static_cast<IStorage *>(stg_->ptr))) {
                             for (auto &s : slots_) if (s.conn == it.conn) { s.stream_name.assign((const char16_t *)name); s.is_contents = false; break; }
                         }
                     }
@@ -1909,27 +1935,29 @@ public:
     HRESULT WINAPI SaveCompleted(IStorage *stg) override
     {
         if (stg) {
+            UnkBox *nb = new (std::nothrow) UnkBox{ 1, stg };
+            if (!nb) return E_OUTOFMEMORY;
             stg->AddRef();
-            IStorage *old = nullptr;
+            UnkBox *old = nullptr;
             {
                 tt::ScopedLock l(lock_);
                 old = stg_;
-                stg_ = stg;
+                stg_ = nb;
                 dirty_ = false;
             }
-            if (old) old->Release();
+            if (old) old->release();
         }
         return S_OK;
     }
     HRESULT WINAPI HandsOffStorage() override
     {
-        IStorage *old = nullptr;
+        UnkBox *old = nullptr;
         {
             tt::ScopedLock l(lock_);
             old = stg_;
             stg_ = nullptr;
         }
-        if (old) old->Release();
+        if (old) old->release();
         return S_OK;
     }
 
@@ -2007,8 +2035,10 @@ ULONG WINAPI DataCacheInner::Release() { return o->inner_release(); }
 
 HRESULT WINAPI DataCacheSink::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    if (iid == IID_IUnknown_e || iid == IID_IAdviseSink_e) { *out = this; AddRef(); return S_OK; }
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
+    if (*piid == IID_IUnknown_e || *piid == IID_IAdviseSink_e) { *out = this; AddRef(); return S_OK; }
     *out = nullptr;
     return E_NOINTERFACE;
 }
@@ -2112,15 +2142,17 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown_e || iid == IID_IOleObject_e) { AddRef(); *out = static_cast<IOleObject_ *>(this); return S_OK; }
-        if (iid == IID_IRunnableObject_e) { AddRef(); *out = static_cast<IRunnableObject_ *>(this); return S_OK; }
-        if (iid == IID_IPersist_e || iid == IID_IPersistStorage_e) { AddRef(); *out = static_cast<IPersistStorage_ *>(this); return S_OK; }
-        if (iid == IID_IDataObject_e) { AddRef(); *out = static_cast<IDataObject_ *>(this); return S_OK; }
-        if (iid == IID_IViewObject_e || iid == IID_IViewObject2_e) { AddRef(); *out = static_cast<IViewObject2_ *>(this); return S_OK; }
-        if (iid == IID_IOleCache_e || iid == IID_IOleCache2_e) { AddRef(); *out = static_cast<IOleCache2_ *>(this); return S_OK; }
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IUnknown_e || *piid == IID_IOleObject_e) { AddRef(); *out = static_cast<IOleObject_ *>(this); return S_OK; }
+        if (*piid == IID_IRunnableObject_e) { AddRef(); *out = static_cast<IRunnableObject_ *>(this); return S_OK; }
+        if (*piid == IID_IPersist_e || *piid == IID_IPersistStorage_e) { AddRef(); *out = static_cast<IPersistStorage_ *>(this); return S_OK; }
+        if (*piid == IID_IDataObject_e) { AddRef(); *out = static_cast<IDataObject_ *>(this); return S_OK; }
+        if (*piid == IID_IViewObject_e || *piid == IID_IViewObject2_e) { AddRef(); *out = static_cast<IViewObject2_ *>(this); return S_OK; }
+        if (*piid == IID_IOleCache_e || *piid == IID_IOleCache2_e) { AddRef(); *out = static_cast<IOleCache2_ *>(this); return S_OK; }
         if (UnkBox *d = snap_box(delegate_)) {
-            HRESULT hr = d->ptr->QueryInterface(iid, out);
+            HRESULT hr = d->ptr->QueryInterface(*piid, out);
             d->release();
             return hr;
         }

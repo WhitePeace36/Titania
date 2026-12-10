@@ -350,14 +350,13 @@ static inline bool probe_com_ptr(const void *p)
     return probe_com_vtable(p, 3);
 }
 
-static inline bool probe_qi_args(const GUID &iid, void **out, HRESULT *fail_hr)
+static inline bool probe_qi_args(const GUID *p, void **out, HRESULT *fail_hr)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) {
         *fail_hr = E_POINTER;
         return false;
     }
     *out = nullptr;
-    const GUID *p = tt_refiid_ptr(iid);
     if (!p || !tt_mem_readable(p, sizeof(GUID))) {
         *fail_hr = E_INVALIDARG;
         return false;
@@ -785,8 +784,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IEnumVARIANT_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IEnumVARIANT_) {
             AddRef();
             *out = static_cast<IEnumVARIANT_ *>(this);
             return S_OK;
@@ -1231,13 +1231,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IDictionary_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IDictionary_) {
             AddRef();
             *out = static_cast<IDictionary_ *>(this);
             return S_OK;
         }
-        if (iid == IID_IProvideClassInfo_) {
+        if (*riid == IID_IProvideClassInfo_) {
             AddRef();
             *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
@@ -1697,13 +1698,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_ITextStream_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_ITextStream_) {
             AddRef();
             *out = static_cast<ITextStream_ *>(this);
             return S_OK;
         }
-        if (iid == IID_IProvideClassInfo_) {
+        if (*riid == IID_IProvideClassInfo_) {
             AddRef();
             *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
@@ -2157,13 +2159,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IDrive_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IDrive_) {
             AddRef();
             *out = static_cast<IDrive_ *>(this);
             return S_OK;
         }
-        if (iid == IID_IProvideClassInfo_) {
+        if (*riid == IID_IProvideClassInfo_) {
             AddRef();
             *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
@@ -2312,13 +2315,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IDriveCollection_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IDriveCollection_) {
             AddRef();
             *out = static_cast<IDriveCollection_ *>(this);
             return S_OK;
         }
-        if (iid == IID_IProvideClassInfo_) {
+        if (*riid == IID_IProvideClassInfo_) {
             AddRef();
             *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
@@ -2397,13 +2401,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IFile_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IFile_) {
             AddRef();
             *out = static_cast<IFile_ *>(this);
             return S_OK;
         }
-        if (iid == IID_IProvideClassInfo_) {
+        if (*riid == IID_IProvideClassInfo_) {
             AddRef();
             *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
@@ -2554,13 +2559,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IFileCollection_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IFileCollection_) {
             AddRef();
             *out = static_cast<IFileCollection_ *>(this);
             return S_OK;
         }
-        if (iid == IID_IProvideClassInfo_) {
+        if (*riid == IID_IProvideClassInfo_) {
             AddRef();
             *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
@@ -2622,13 +2628,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IFolderCollection_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IFolderCollection_) {
             AddRef();
             *out = static_cast<IFolderCollection_ *>(this);
             return S_OK;
         }
-        if (iid == IID_IProvideClassInfo_) {
+        if (*riid == IID_IProvideClassInfo_) {
             AddRef();
             *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
@@ -2770,13 +2777,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IFolder_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IFolder_) {
             AddRef();
             *out = static_cast<IFolder_ *>(this);
             return S_OK;
         }
-        if (iid == IID_IProvideClassInfo_) {
+        if (*riid == IID_IProvideClassInfo_) {
             AddRef();
             *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
@@ -2939,13 +2947,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IFileSystem_ || iid == IID_IFileSystem3_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IFileSystem_ || *riid == IID_IFileSystem3_) {
             AddRef();
             *out = static_cast<IFileSystem3_ *>(this);
             return S_OK;
         }
-        if (iid == IID_IProvideClassInfo_) {
+        if (*riid == IID_IProvideClassInfo_) {
             AddRef();
             *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
@@ -3253,13 +3262,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IScriptEncoder_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IScriptEncoder_) {
             AddRef();
             *out = static_cast<IScriptEncoder_ *>(this);
             return S_OK;
         }
-        if (iid == IID_IProvideClassInfo_) {
+        if (*riid == IID_IProvideClassInfo_) {
             AddRef();
             *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
@@ -3422,13 +3432,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IWshCollection_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IWshCollection_) {
             AddRef();
             *out = static_cast<IWshCollection_ *>(this);
             return S_OK;
         }
-        if (iid == IID_IProvideClassInfo_) {
+        if (*riid == IID_IProvideClassInfo_) {
             AddRef();
             *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
@@ -3535,13 +3546,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IWshEnvironment_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IWshEnvironment_) {
             AddRef();
             *out = static_cast<IWshEnvironment_ *>(this);
             return S_OK;
         }
-        if (iid == IID_IProvideClassInfo_) {
+        if (*riid == IID_IProvideClassInfo_) {
             AddRef();
             *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
@@ -3640,13 +3652,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IWshExec_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IWshExec_) {
             AddRef();
             *out = static_cast<IWshExec_ *>(this);
             return S_OK;
         }
-        if (iid == IID_IProvideClassInfo_) {
+        if (*riid == IID_IProvideClassInfo_) {
             AddRef();
             *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
@@ -3734,13 +3747,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IWshShortcut_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IWshShortcut_) {
             AddRef();
             *out = static_cast<IWshShortcut_ *>(this);
             return S_OK;
         }
-        if (iid == IID_IProvideClassInfo_) {
+        if (*riid == IID_IProvideClassInfo_) {
             AddRef();
             *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
@@ -3973,14 +3987,15 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ ||
-            iid == IID_IWshShell_ || iid == IID_IWshShell2_ || iid == IID_IWshShell3_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ ||
+            *riid == IID_IWshShell_ || *riid == IID_IWshShell2_ || *riid == IID_IWshShell3_) {
             AddRef();
             *out = static_cast<IWshShell3_ *>(this);
             return S_OK;
         }
-        if (iid == IID_IProvideClassInfo_) {
+        if (*riid == IID_IProvideClassInfo_) {
             AddRef();
             *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
@@ -4294,13 +4309,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IWshNetwork_ || iid == IID_IWshNetwork2_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IWshNetwork_ || *riid == IID_IWshNetwork2_) {
             AddRef();
             *out = static_cast<IWshNetwork2_ *>(this);
             return S_OK;
         }
-        if (iid == IID_IProvideClassInfo_) {
+        if (*riid == IID_IProvideClassInfo_) {
             AddRef();
             *out = static_cast<IProvideClassInfo_ *>(&pci_);
             return S_OK;
@@ -4488,8 +4504,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_ISubMatches_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_ISubMatches_) {
             AddRef();
             *out = static_cast<ISubMatches_ *>(this);
             return S_OK;
@@ -4552,9 +4569,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
         /* IMatch is an exact vtable prefix of IMatch2 (Value, FirstIndex, Length) */
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IMatch_ || iid == IID_IMatch2_) {
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IMatch_ || *riid == IID_IMatch2_) {
             AddRef();
             *out = static_cast<IMatch2_ *>(this);
             return S_OK;
@@ -4611,9 +4629,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
         /* IMatchCollection and IMatchCollection2 have identical vtables */
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IMatchCollection_ || iid == IID_IMatchCollection2_) {
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IMatchCollection_ || *riid == IID_IMatchCollection2_) {
             AddRef();
             *out = static_cast<IMatchCollection2_ *>(this);
             return S_OK;
@@ -4839,13 +4858,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IRegExp2_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IRegExp2_) {
             AddRef();
             *out = static_cast<IRegExp2_ *>(this);
             return S_OK;
         }
-        if (iid == IID_IRegExp_) {
+        if (*riid == IID_IRegExp_) {
             AddRef();
             *out = static_cast<IRegExp_ *>(&v1_);
             return S_OK;
@@ -8733,8 +8753,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IScriptProcedure_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IScriptProcedure_) {
             AddRef(); *out = static_cast<IScriptProcedure_ *>(this); return S_OK;
         }
         return E_NOINTERFACE;
@@ -8776,8 +8797,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IScriptProcedureColl_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IScriptProcedureColl_) {
             AddRef(); *out = static_cast<IScriptProcedureCollection_ *>(this); return S_OK;
         }
         return E_NOINTERFACE;
@@ -8824,12 +8846,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IScriptModule_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IScriptModule_) {
             AddRef(); *out = static_cast<IScriptModule_ *>(this); return S_OK;
         }
         return E_NOINTERFACE;
     }
+    void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_type_info_count(n); }
@@ -8908,8 +8932,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IScriptModuleColl_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IScriptModuleColl_) {
             AddRef(); *out = static_cast<IScriptModuleCollection_ *>(this); return S_OK;
         }
         return E_NOINTERFACE;
@@ -8931,14 +8956,20 @@ public:
         std::vector<ScriptModuleObj *> snap;
         pthread_mutex_lock(&mu_);
         snap = mods_;
-        for (ScriptModuleObj *m : snap) m->AddRef();
+        for (ScriptModuleObj *m : snap) m->addref_internal();
         pthread_mutex_unlock(&mu_);
         std::vector<VARIANT> vars;
         for (ScriptModuleObj *m : snap) {
             VARIANT v; tt_VariantInit(&v); v.vt = VT_DISPATCH; v.pdispVal = m;
             vars.push_back(v);
         }
-        *pp = new VariantEnum(std::move(vars));
+        auto *en = new (std::nothrow) VariantEnum(std::move(vars));
+        if (!en) {
+            for (ScriptModuleObj *m : snap) m->Release();
+            *pp = nullptr;
+            return E_OUTOFMEMORY;
+        }
+        *pp = en;
         return S_OK;
     }
     HRESULT WINAPI get_Item(VARIANT Index, IScriptModule_ **ppmod) override
@@ -8953,7 +8984,7 @@ public:
             if (!safe_read_wstr(v.bstrVal, &nm, false)) return E_INVALIDARG;
             pthread_mutex_lock(&mu_);
             for (ScriptModuleObj *m : mods_) {
-                if (ascii_ieq(m->name(), nm)) { found = m; found->AddRef(); break; }
+                if (ascii_ieq(m->name(), nm)) { found = m; found->addref_internal(); break; }
             }
             pthread_mutex_unlock(&mu_);
         } else {
@@ -8961,7 +8992,7 @@ public:
             if (variant_to_i4(&v, &idx) < 0) return E_INVALIDARG;
             /* 1-based index in MSScriptControl */
             pthread_mutex_lock(&mu_);
-            if (idx >= 1 && (size_t)idx <= mods_.size()) { found = mods_[(size_t)(idx - 1)]; found->AddRef(); }
+            if (idx >= 1 && (size_t)idx <= mods_.size()) { found = mods_[(size_t)(idx - 1)]; found->addref_internal(); }
             pthread_mutex_unlock(&mu_);
         }
         if (!found) return CTL_E_SUBSCRIPT_RANGE_;
@@ -8997,7 +9028,7 @@ public:
         ScriptModuleObj *m = new (std::nothrow) ScriptModuleObj(std::move(nm));
         if (!m) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
         mods_.push_back(m);
-        m->AddRef();
+        m->addref_internal();
         *ppmod = m;
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -9014,8 +9045,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IScriptError_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IScriptError_) {
             AddRef(); *out = static_cast<IScriptError_ *>(this); return S_OK;
         }
         return E_NOINTERFACE;
@@ -9150,8 +9182,8 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
         const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IConnectionPoint_) {
             AddRef(); *out = static_cast<IConnectionPoint_SC_ *>(this); return S_OK;
         }
@@ -9511,8 +9543,8 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
         const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IScriptControl_) {
             AddRef(); *out = static_cast<IScriptControl_ *>(this); return S_OK;
         }
@@ -10099,23 +10131,24 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
         if (reader_owned_) {
-            if (iid == IID_IUnknown || iid == IID_ISAXAttributes_) {
+            if (*riid == IID_IUnknown || *riid == IID_ISAXAttributes_) {
                 AddRef(); *out = static_cast<ISAXAttributes_ *>(&sax_); return S_OK;
             }
             return E_NOINTERFACE;
         }
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IMXAttributes_) {
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IMXAttributes_) {
             AddRef(); *out = static_cast<IMXAttributes_ *>(this); return S_OK;
         }
-        if (iid == IID_IDispatchEx_) {
+        if (*riid == IID_IDispatchEx_) {
             AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_); return S_OK;
         }
-        if (iid == IID_ISAXAttributes_) {
+        if (*riid == IID_ISAXAttributes_) {
             AddRef(); *out = static_cast<ISAXAttributes_ *>(&sax_); return S_OK;
         }
-        return tt_p2_web_create_vbsax_attributes(this, iid, out);
+        return tt_p2_web_create_vbsax_attributes(this, *riid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -10453,14 +10486,15 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_ISAXXMLReader_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_ISAXXMLReader_) {
             AddRef(); *out = static_cast<ISAXXMLReader_ *>(this); return S_OK;
         }
-        if (iid == IID_IMXReaderControl_) {
+        if (*riid == IID_IMXReaderControl_) {
             AddRef(); *out = static_cast<IMXReaderControl_ *>(&ctrl_); return S_OK;
         }
-        return tt_p2_web_sax_reader_qi(this, iid, out);
+        return tt_p2_web_sax_reader_qi(this, *riid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -10926,17 +10960,18 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IMXWriter_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IMXWriter_) {
             AddRef(); *out = static_cast<IMXWriter_ *>(this); return S_OK;
         }
-        if (iid == IID_IDispatchEx_) {
+        if (*riid == IID_IDispatchEx_) {
             AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_); return S_OK;
         }
-        if (iid == IID_ISAXContentHandler_) {
+        if (*riid == IID_ISAXContentHandler_) {
             AddRef(); *out = static_cast<ISAXContentHandler_ *>(&ch_); return S_OK;
         }
-        return tt_p2_web_mx_writer_qi(this, iid, out);
+        return tt_p2_web_mx_writer_qi(this, *riid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -11169,11 +11204,12 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IMXNamespaceManager_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IMXNamespaceManager_) {
             AddRef(); *out = static_cast<IMXNamespaceManager_ *>(this); return S_OK;
         }
-        if (iid == IID_IDispatch_ || iid == IID_IVBMXNamespaceManager_) {
+        if (*riid == IID_IDispatch_ || *riid == IID_IVBMXNamespaceManager_) {
             AddRef(); *out = static_cast<IVBMXNamespaceManager_ *>(&vb_); return S_OK;
         }
         return E_NOINTERFACE;
@@ -11302,8 +11338,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IXMLNodeSource_ || iid == IID_IXMLParser_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IXMLNodeSource_ || *riid == IID_IXMLParser_) {
             AddRef(); *out = static_cast<IXMLParser_ *>(this); return S_OK;
         }
         return E_NOINTERFACE;
@@ -11435,8 +11472,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IPersist_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IPersist_) {
             AddRef(); *out = static_cast<IPersist_ *>(this); return S_OK;
         }
         return E_NOINTERFACE;
@@ -11473,11 +11511,12 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IXMLHTTPRequest2_ || iid == IID_IXMLHTTPRequest3_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IXMLHTTPRequest2_ || *riid == IID_IXMLHTTPRequest3_) {
             AddRef(); *out = static_cast<IXMLHTTPRequest3_ *>(this); return S_OK;
         }
-        return tt_p2_web_xhr_callback_qi(this, iid, out);
+        return tt_p2_web_xhr_callback_qi(this, *riid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -11623,8 +11662,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IITStorage_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IITStorage_) {
             AddRef(); *out = static_cast<IITStorage_ *>(this); return S_OK;
         }
         return E_NOINTERFACE;
@@ -11656,8 +11696,8 @@ class ITSProtocolObj final : public IInternetProtocol_ {
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
             HRESULT hr = S_OK;
-            if (!probe_qi_args(iid, out, &hr)) return hr;
             const GUID *riid = tt_refiid_ptr(iid);
+            if (!probe_qi_args(riid, out, &hr)) return hr;
             if (*riid == IID_IUnknown) {
                 AddRef(); *out = static_cast<IUnknown *>(this); return S_OK;
             }
@@ -11722,8 +11762,8 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
         const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IClassFactory_) {
             AddRef(); *out = static_cast<IClassFactory_P2_ *>(this); return S_OK;
         }
@@ -11734,8 +11774,8 @@ public:
     HRESULT WINAPI CreateInstance(IUnknown *outer, const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
         const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
         if (outer && !probe_com_ptr(outer)) return E_INVALIDARG;
         if (outer && !(*riid == IID_IUnknown)) return CLASS_E_NOAGGREGATION_;
         auto *obj = new (std::nothrow) ITSProtocolObj(outer);
@@ -11769,8 +11809,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IParseDisplayName_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IParseDisplayName_) {
             AddRef(); *out = static_cast<IParseDisplayName_ *>(this); return S_OK;
         }
         return E_NOINTERFACE;
@@ -11825,11 +11866,12 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IHHCtrl_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IHHCtrl_) {
             AddRef(); *out = static_cast<IHHCtrl_ *>(this); return S_OK;
         }
-        if (iid == IID_IObjectSafety_) {
+        if (*riid == IID_IObjectSafety_) {
             AddRef(); *out = static_cast<IObjectSafety_ *>(&safety_to_); return S_OK;
         }
         return E_NOINTERFACE;
@@ -11876,8 +11918,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IGenScriptletTLib_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IGenScriptletTLib_) {
             AddRef(); *out = static_cast<IGenScriptletTLib_ *>(this); return S_OK;
         }
         return E_NOINTERFACE;
@@ -12138,8 +12181,8 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
         const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IDispatchEx_) {
             AddRef(); *out = static_cast<IDispatchEx_ *>(this); return S_OK;
         }
@@ -12251,8 +12294,8 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
         const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
         if (*riid == IID_IUnknown || *riid == IID_IClassFactory_) {
             AddRef(); *out = static_cast<IClassFactory_P2_ *>(this); return S_OK;
         }
@@ -12263,9 +12306,9 @@ public:
     HRESULT WINAPI CreateInstance(IUnknown *outer, const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (outer) return CLASS_E_NOAGGREGATION_;
         const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (outer) return CLASS_E_NOAGGREGATION_;
         auto *obj = new (std::nothrow) ScriptletObj(members_);
         if (!obj) return E_OUTOFMEMORY;
         hr = obj->QueryInterface(*riid, out);
@@ -12462,8 +12505,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
-        if (!probe_qi_args(iid, out, &hr)) return hr;
-        if (iid == IID_IUnknown || iid == IID_IWordBreaker_) {
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IWordBreaker_) {
             AddRef(); *out = static_cast<IWordBreaker_ *>(this); return S_OK;
         }
         return E_NOINTERFACE;

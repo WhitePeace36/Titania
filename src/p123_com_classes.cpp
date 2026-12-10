@@ -2217,6 +2217,7 @@ class SimpleXmlTypeInfoObj final : public ITypeInfo {
     GUID iid_;
     const XmlTypeInfoMember *members_;
     size_t count_;
+    std::u16string mops_;
 public:
     SimpleXmlTypeInfoObj(const GUID &iid, const XmlTypeInfoMember *m, size_t c) : iid_(iid), members_(m), count_(c) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -2269,7 +2270,16 @@ public:
     HRESULT WINAPI GetRefTypeInfo(HREFTYPE, ITypeInfo **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI AddressOfMember(MEMBERID, int, void **) override { return E_NOTIMPL; }
     HRESULT WINAPI CreateInstance(IUnknown *, const GUID &, void **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetMops(MEMBERID, BSTR *p) override { if (p && tt_mem_writable(p, sizeof(BSTR))) *p = nullptr; return S_OK; }
+    HRESULT WINAPI GetMops(MEMBERID, BSTR *p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_INVALIDARG;
+        if (!mops_.empty()) {
+            *p = alloc_bstr_u16(mops_);
+            return *p ? S_OK : E_OUTOFMEMORY;
+        }
+        *p = nullptr;
+        return S_OK;
+    }
     HRESULT WINAPI GetContainingTypeLib(ITypeLib **p, UINT *) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
     void WINAPI ReleaseTypeAttr(TYPEATTR *p) override { delete p; }
     void WINAPI ReleaseFuncDesc(FUNCDESC *) override {}
@@ -2594,6 +2604,7 @@ public:
         }
         return E_NOINTERFACE;
     }
+    void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
@@ -2769,7 +2780,7 @@ public:
         {
             ScopedLock lk(&mu_);
             snap = children_;
-            for (XmlElemObj *c : snap) c->AddRef();
+            for (XmlElemObj *c : snap) c->addref_internal();
         }
         if (snap.empty()) return S_FALSE;
         auto *col = new (std::nothrow) XmlElemCollectionObj(snap);
@@ -2796,7 +2807,7 @@ public:
                 t = text_;
             } else {
                 kids = children_;
-                for (XmlElemObj *c : kids) c->AddRef();
+                for (XmlElemObj *c : kids) c->addref_internal();
             }
         }
         for (XmlElemObj *c : kids) {
@@ -3251,19 +3262,20 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         *out = nullptr;
-        if (iid == IID_IUnknown || iid == IID_IDispatch_ || iid == IID_IXMLDocument_) {
+        if (*piid == IID_IUnknown || *piid == IID_IDispatch_ || *piid == IID_IXMLDocument_) {
             AddRef();
             *out = static_cast<IXMLDocument_ *>(this);
             return S_OK;
         }
-        if (iid == IID_IXMLDocument2_) {
+        if (*piid == IID_IXMLDocument2_) {
             AddRef();
             *out = static_cast<IXMLDocument2_ *>(&doc2_);
             return S_OK;
         }
-        if (iid == IID_IPersist_ || iid == IID_IPersistStream_ || iid == IID_IPersistStreamInit_) {
+        if (*piid == IID_IPersist_ || *piid == IID_IPersistStream_ || *piid == IID_IPersistStreamInit_) {
             AddRef();
             *out = static_cast<IPersistStreamInit_ *>(&persist_);
             return S_OK;
@@ -3356,7 +3368,7 @@ public:
         *p = nullptr;
         ScopedLock lk(&mu_);
         if (!root_) return E_FAIL;
-        root_->AddRef();
+        root_->addref_internal();
         *p = root_;
         return S_OK;
     }
@@ -4792,6 +4804,14 @@ static HRESULT create_df_marshal(const GUID &iid, void **out)
 }
 
 /* 8.2 PackagerMoniker */
+/* Non-composite (atomic) monikers return S_OK with *ppenumMoniker = NULL per MSDN IMoniker::Enum. */
+static HRESULT enum_atomic_moniker_p123(void **ppenumMoniker)
+{
+    if (!ppenumMoniker || !tt_mem_writable(ppenumMoniker, sizeof(void *))) return E_POINTER;
+    *ppenumMoniker = nullptr;
+    return S_OK;
+}
+
 class PackagerMonikerObj final : public IMoniker_ {
     LONG refs_ = 1;
     std::u16string name_;
@@ -4851,9 +4871,7 @@ public:
     }
     HRESULT WINAPI Enum(BOOL, void **ppenumMoniker) override
     {
-        if (!ppenumMoniker || !tt_mem_writable(ppenumMoniker, sizeof(void *))) return E_POINTER;
-        *ppenumMoniker = nullptr;
-        return S_OK;
+        return enum_atomic_moniker_p123(ppenumMoniker);
     }
     HRESULT WINAPI IsEqual(IMoniker_ *pmkOther) override
     {
@@ -5047,15 +5065,16 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         *out = nullptr;
-        if (iid == IID_IUnknown || iid == IID_IOleObject_) {
+        if (*piid == IID_IUnknown || *piid == IID_IOleObject_) {
             AddRef(); *out = static_cast<IOleObject_ *>(this); return S_OK;
         }
-        if (iid == IID_IOleLink_) {
+        if (*piid == IID_IOleLink_) {
             AddRef(); *out = static_cast<IOleLink_ *>(&link_); return S_OK;
         }
-        if (iid == IID_IPersist_ || iid == IID_IPersistStorage_) {
+        if (*piid == IID_IPersist_ || *piid == IID_IPersistStorage_) {
             AddRef(); *out = static_cast<IPersistStorage_ *>(&persist_); return S_OK;
         }
         return E_NOINTERFACE;
@@ -5578,9 +5597,7 @@ public:
     }
     HRESULT WINAPI Enum(BOOL, void **ppenumMoniker) override
     {
-        if (!ppenumMoniker || !tt_mem_writable(ppenumMoniker, sizeof(void *))) return E_POINTER;
-        *ppenumMoniker = nullptr;
-        return S_OK;
+        return enum_atomic_moniker_p123(ppenumMoniker);
     }
     HRESULT WINAPI IsEqual(IMoniker_ *pmkOther) override
     {
@@ -5812,6 +5829,7 @@ public:
     {
         return safe_qi_single(this, iid, out, { &IID_IDispatch_, &IID_ISharedProperty_ });
     }
+    void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
@@ -5890,6 +5908,7 @@ public:
     {
         return safe_qi_single(this, iid, out, { &IID_IDispatch_, &IID_ISharedPropertyGroup_ });
     }
+    void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
@@ -5977,13 +5996,13 @@ public:
         auto it = by_pos_.find(index);
         if (it != by_pos_.end()) {
             if (exists) *exists = VARIANT_TRUE;
-            it->second->AddRef();
+            it->second->addref_internal();
             *property = it->second;
             return S_OK;
         }
         auto *sp = new (std::nothrow) SharedPropertyObj();
         if (!sp) return E_OUTOFMEMORY;
-        sp->AddRef();
+        sp->addref_internal();
         by_pos_[index] = sp;
         *property = sp;
         return S_OK;
@@ -5995,7 +6014,7 @@ public:
         ScopedLock lk(&mu_);
         auto it = by_pos_.find(index);
         if (it == by_pos_.end()) return E_FAIL;
-        it->second->AddRef();
+        it->second->addref_internal();
         *property = it->second;
         return S_OK;
     }
@@ -6014,13 +6033,13 @@ public:
         auto it = by_name_.find(s);
         if (it != by_name_.end()) {
             if (exists) *exists = VARIANT_TRUE;
-            it->second->AddRef();
+            it->second->addref_internal();
             *property = it->second;
             return S_OK;
         }
         auto *sp = new (std::nothrow) SharedPropertyObj();
         if (!sp) return E_OUTOFMEMORY;
-        sp->AddRef();
+        sp->addref_internal();
         by_name_[s] = sp;
         *property = sp;
         return S_OK;
@@ -6035,7 +6054,7 @@ public:
         ScopedLock lk(&mu_);
         auto it = by_name_.find(s);
         if (it == by_name_.end()) return E_FAIL;
-        it->second->AddRef();
+        it->second->addref_internal();
         *property = it->second;
         return S_OK;
     }
@@ -6140,13 +6159,13 @@ public:
         auto it = m.find(s);
         if (it != m.end()) {
             if (exists) *exists = VARIANT_TRUE;
-            it->second->AddRef();
+            it->second->addref_internal();
             *group = it->second;
             return S_OK;
         }
         auto *g = new (std::nothrow) SharedPropertyGroupObj();
         if (!g) return E_OUTOFMEMORY;
-        g->AddRef();
+        g->addref_internal();
         m[s] = g;
         *group = g;
         return S_OK;
@@ -6162,7 +6181,7 @@ public:
         auto &m = spm_map();
         auto it = m.find(s);
         if (it == m.end()) return E_FAIL;
-        it->second->AddRef();
+        it->second->addref_internal();
         *group = it->second;
         return S_OK;
     }
@@ -6396,15 +6415,16 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         *out = nullptr;
-        if (iid == IID_IUnknown || iid == IID_IOleObject_) {
+        if (*piid == IID_IUnknown || *piid == IID_IOleObject_) {
             AddRef(); *out = static_cast<IOleObject_ *>(this); return S_OK;
         }
-        if (iid == IID_IPersist_ || iid == IID_IPersistStorage_) {
+        if (*piid == IID_IPersist_ || *piid == IID_IPersistStorage_) {
             AddRef(); *out = static_cast<IPersistStorage_ *>(&pstg_); return S_OK;
         }
-        if (iid == IID_IPersistFile_) {
+        if (*piid == IID_IPersistFile_) {
             AddRef(); *out = static_cast<IPersistFile_ *>(&pfile_); return S_OK;
         }
         return E_NOINTERFACE;
