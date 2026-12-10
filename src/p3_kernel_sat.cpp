@@ -11,6 +11,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "proclist.h"
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
@@ -148,6 +149,49 @@ void build_default_user_sid(BYTE sid[28])
     memcpy(sid + 8, sub, sizeof(sub));
 }
 
+/* The processes a program can see (proclist.h) as a chain of TS_SYS_PROCESS_INFORMATION, each with its image's name
+ * behind it, in one LocalAlloc block that starts with `head` bytes per process. NULL: out of memory. */
+BYTE *ts_process_list(size_t head, TS_SYS_PROCESS_INFORMATION_ **first, ULONG *count)
+{
+    struct item { tt_procinfo p; DWORD handles; ULONG threads; WCHAR *name; size_t name_len, size; };
+    std::vector<item> items;
+    size_t total = 0;
+    for (tt_procinfo &p : tt_visible_processes()) {
+        item it{};
+        it.threads = (ULONG)tt_process_threads(p, &it.handles).size();
+        size_t sl = p.image.find_last_of("\\/");
+        it.name = tt_u2w(p.image.c_str() + (sl == std::string::npos ? 0 : sl + 1), -1);
+        it.name_len = it.name ? tt_wcslen(it.name) : 0;
+        it.size = (sizeof(TS_SYS_PROCESS_INFORMATION_) + (it.name_len + 1) * 2 + 7) & ~(size_t)7;
+        it.p = std::move(p);
+        total += it.size;
+        items.push_back(std::move(it));
+    }
+    head = (head * items.size() + 7) & ~(size_t)7;
+    BYTE *mem = (BYTE *)tt_local_alloc(head + total, true), *at = mem + head;
+    *first = mem ? (TS_SYS_PROCESS_INFORMATION_ *)at : nullptr;
+    *count = (ULONG)items.size();
+    for (item &it : items) {
+        if (mem) {
+            auto *proc = (TS_SYS_PROCESS_INFORMATION_ *)at;
+            WCHAR *nm = (WCHAR *)(proc + 1);
+            proc->NextEntryOffset = &it == &items.back() ? 0 : (ULONG)it.size;
+            proc->NumberOfThreads = it.threads;
+            proc->UniqueProcessId = it.p.pid;
+            proc->InheritedFromUniqueProcessId = it.p.ppid;
+            proc->HandleCount = it.handles;
+            proc->SessionId = it.p.session;
+            proc->ImageName.Length = (USHORT)(it.name_len * 2);
+            proc->ImageName.MaximumLength = (USHORT)(it.name_len * 2 + 2);
+            proc->ImageName.Buffer = nm;
+            if (it.name) memcpy(nm, it.name, it.name_len * 2);
+            at += it.size;
+        }
+        free(it.name);
+    }
+    return mem;
+}
+
 } /* anonymous namespace */
 
 static WINAPI BOOLEAN tt_WinStationEnumerateW(HANDLE hServer, SESSIONIDW_ **ppSessionIds, DWORD *pCount)
@@ -188,31 +232,19 @@ static WINAPI BOOLEAN tt_WinStationGetAllProcesses(HANDLE hServer, ULONG Level, 
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    typedef DWORD (WINAPI *gpid_t)(void);
-    static void *s;
-    auto gpid = (gpid_t)tt_cached_builtin(&s, "kernel32", "GetCurrentProcessId");
-    DWORD pid = gpid ? gpid() : (DWORD)getpid();
-
-    static const char16_t img[] = u"process.exe";
-    size_t total = sizeof(TS_ALL_PROCESSES_INFO_) + sizeof(TS_SYS_PROCESS_INFORMATION_) + 28 + sizeof(img);
-    BYTE *mem = (BYTE *)tt_local_alloc(total, true);
+    TS_SYS_PROCESS_INFORMATION_ *proc;
+    ULONG n;
+    BYTE *mem = ts_process_list(sizeof(TS_ALL_PROCESSES_INFO_) + 28, &proc, &n);   /* the entries, then their SIDs */
     if (!mem) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     auto *info = (TS_ALL_PROCESSES_INFO_ *)mem;
-    auto *proc = (TS_SYS_PROCESS_INFORMATION_ *)(mem + sizeof(TS_ALL_PROCESSES_INFO_));
-    BYTE *sid  = mem + sizeof(TS_ALL_PROCESSES_INFO_) + sizeof(TS_SYS_PROCESS_INFORMATION_);
-    WCHAR *nm  = (WCHAR *)(sid + 28);
-    build_default_user_sid(sid);
-    memcpy(nm, img, sizeof(img));
-    proc->NumberOfThreads = 1;
-    proc->UniqueProcessId = pid;
-    proc->SessionId = tt_session_id();
-    proc->ImageName.Length = (USHORT)(sizeof(img) - 2);
-    proc->ImageName.MaximumLength = (USHORT)sizeof(img);
-    proc->ImageName.Buffer = nm;
-    info->pTsProcessInfo = proc;
-    info->SizeOfSid = 28;
-    info->pSid = sid;
-    *pNumberOfProcesses = 1;
+    for (ULONG i = 0; i < n; i++, proc = (TS_SYS_PROCESS_INFORMATION_ *)((BYTE *)proc + proc->NextEntryOffset)) {
+        BYTE *sid = (BYTE *)(info + n) + 28 * i;
+        build_default_user_sid(sid);
+        info[i].pTsProcessInfo = proc;
+        info[i].SizeOfSid = 28;
+        info[i].pSid = sid;
+    }
+    *pNumberOfProcesses = n;
     *ppProcessList = info;
     return TRUE;
 }
@@ -587,24 +619,9 @@ static WINAPI BOOLEAN tt_WinStationEnumerateProcesses(HANDLE hServer, void **ppP
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    typedef DWORD (WINAPI *gpid_t)(void);
-    static void *s_;
-    auto gpid = (gpid_t)tt_cached_builtin(&s_, "kernel32", "GetCurrentProcessId");
-    DWORD pid = gpid ? gpid() : (DWORD)getpid();
-    static const char16_t img[] = u"process.exe";
-    size_t total = sizeof(TS_SYS_PROCESS_INFORMATION_) + sizeof(img);
-    BYTE *mem = (BYTE *)tt_local_alloc(total, true);
-    if (!mem) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
-    auto *proc = (TS_SYS_PROCESS_INFORMATION_ *)mem;
-    WCHAR *nm = (WCHAR *)(mem + sizeof(TS_SYS_PROCESS_INFORMATION_));
-    memcpy(nm, img, sizeof(img));
-    proc->NextEntryOffset = 0;
-    proc->NumberOfThreads = 1;
-    proc->UniqueProcessId = pid;
-    proc->SessionId = tt_session_id();
-    proc->ImageName.Length = (USHORT)(sizeof(img) - 2);
-    proc->ImageName.MaximumLength = (USHORT)sizeof(img);
-    proc->ImageName.Buffer = nm;
+    TS_SYS_PROCESS_INFORMATION_ *proc;
+    ULONG n;
+    if (!ts_process_list(0, &proc, &n)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     *ppProcessBuffer = proc;
     return TRUE;
 }

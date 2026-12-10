@@ -945,7 +945,6 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool 
  * in the global one; a service or its CreateProcess child (session 0, tt_session0) has "x", "Local\x" and "Global\x"
  * in the global directory, so a client's "Global\x" meets a service's "x". "Session\<n>\" of a session that does not exist (here: all but 0 and 1) is
  * ERROR_PATH_NOT_FOUND. Names and prefixes are case-sensitive (kernel32 sets no OBJ_CASE_INSENSITIVE).
- * (Services still report session 1 from ProcessIdToSessionId/TokenSessionId/the PEB; only the namespace is session 0's.)
  * Bug (topic 265): every prefix was one namespace, so OpenMutex("Global\x") opened the program's own "x". */
 static char *ns_canon(const char *name, DWORD *err)
 {

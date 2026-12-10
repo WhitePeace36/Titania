@@ -649,7 +649,7 @@ static void discover_affected_apps(const SessionSnapshot &snap, std::vector<Disc
 
         da.info.ApplicationType = RM_APP_CONSOLE;
         da.info.AppStatus = same_alive ? RM_STATUS_RUNNING : RM_STATUS_STOPPED;
-        da.info.TSSessionId = 1;
+        da.info.TSSessionId = tt_process_session(pid);
         da.info.bRestartable = da.is_self ? FALSE : TRUE;
 
         std::u16string empty_svc;

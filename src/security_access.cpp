@@ -817,7 +817,7 @@ bool tt_spawn_session0(void)
     if (!tt_session0) return false;
     if (!spawn_token) return true;
     tt::ScopedLock l(spawn_token->lock);
-    return !spawn_token->session1;
+    return !spawn_token->other_session;
 }
 /* the elevation a token blob gives its process: 1, 0, -1 (not a blob) */
 int tt_token_blob_elevated(const uint8_t *blob, uint32_t size)

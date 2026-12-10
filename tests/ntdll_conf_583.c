@@ -563,7 +563,7 @@ static void check_winsta(DWORD want)
     if (!enum_procs || !all || !free_mem) return;
     TS_PROC_ *p = NULL; struct { TS_PROC_ *p; DWORD n; void *sid; } *l = NULL; ULONG n = 0;
     CHECK(enum_procs(NULL, (void **)&p) && p && p->Pid == GetCurrentProcessId() && p->SessionId == want, "WinStationEnumerateProcesses %lu", p ? (unsigned long)p->SessionId : 99);
-    CHECK(all(NULL, 0, &n, (void **)&l) && l && n == 1 && l->p->Pid == GetCurrentProcessId() && l->p->SessionId == want, "WinStationGetAllProcesses %lu", l ? (unsigned long)l->p->SessionId : 99);
+    CHECK(all(NULL, 0, &n, (void **)&l) && l && n >= 1 && l->p->Pid == GetCurrentProcessId() && l->p->SessionId == want, "WinStationGetAllProcesses %lu", l ? (unsigned long)l->p->SessionId : 99);
     if (p) free_mem(p);
     if (l) free_mem(l);
 }

@@ -1074,7 +1074,7 @@ static void test_satellites(void)
         CHECK(fEnum(NULL, &sids, &scnt) && sids && scnt == 1, "WinStationEnumerateW");
         if (sids) fFree(sids);
         void *plist = NULL; ULONG pcnt = 0;
-        CHECK(fAll(NULL, 0, &pcnt, &plist) && plist && pcnt == 1, "WinStationGetAllProcesses");
+        CHECK(fAll(NULL, 0, &pcnt, &plist) && plist && pcnt >= 1, "WinStationGetAllProcesses");
         if (plist) fFree(plist);
         BYTE sidbuf[64] = {0}; DWORD ssz = sizeof(sidbuf);
         CHECK(fSid(NULL, GetCurrentProcessId(), 0, sidbuf, &ssz) && ssz == 28, "WinStationGetProcessSid");

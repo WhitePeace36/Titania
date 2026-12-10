@@ -9,6 +9,7 @@
  * AdjustTokenPrivileges reports ERROR_NOT_ALL_ASSIGNED for privileges a token does not hold.
  */
 #include "security_internal.h"
+#include "proclist.h"
 #include <sys/random.h>
 #include <time.h>
 
@@ -271,7 +272,7 @@ token *token_copy(token *src, DWORD kind)
     t->nprivs = src->nprivs; memcpy(t->p, src->p, sizeof t->p);
     t->deny_only = src->deny_only; t->nrestrict = src->nrestrict; t->restrict_sids = src->restrict_sids;
     t->filtered = src->filtered; t->elevated = src->elevated; t->owner_admins = src->owner_admins; t->group = src->group; t->il = src->il;
-    t->session1 = src->session1;
+    t->other_session = src->other_session;
     if (src->dacl) t->dacl = new std::vector<BYTE>(*src->dacl);
     return t;
 }
@@ -469,9 +470,9 @@ static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
             tt_set_last_error(ERROR_ACCESS_DENIED);
             return FALSE;
         }
-        /* a service's view of another process: the console session's, as ProcessIdToSessionId says (a launcher service
-         * checks the token's session before CreateProcessAsUser) */
-        if (tt_session0 && r->u.process.pid != getpid()) { tk = token_copy(tk, tk->kind); tk->session1 = true; }
+        /* a service's view of a program, or a program's of a service: the other session's, as ProcessIdToSessionId says (a
+         * launcher service checks the token's session before CreateProcessAsUser) */
+        if (tt_process_session((DWORD)r->u.process.pid) != tt_session_id()) { tk = token_copy(tk, tk->kind); tk->other_session = true; }
     }
     *t = token_handle(tk, access);
     if (tk != process_token()) token_unref(tk);
@@ -729,7 +730,7 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
         }
         return TRUE;
     }
-    case 12: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = tk->session1 ? 1 : tt_session_id(); return TRUE; }       /* TokenSessionId: a session-0 process's console-session token says 1 */
+    case 12: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = token_session(tk); return TRUE; }       /* TokenSessionId: a session-0 process's console-session token says 1 */
     case 17: { DWORD *v = (DWORD *)reserve(o, 8, 4); if (v) { v[0] = 0x3e7; v[1] = 0; } return TRUE; }   /* TokenOrigin */
     case 18: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = tk->elevated ? 2 : 3; return TRUE; }   /* TokenElevationType: Full / Limited (an admin under UAC) */
     case 19: {   /* TokenLinkedToken: the other half of the split token, at SecurityIdentification; a primary token for a
@@ -737,7 +738,7 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
         HANDLE *v = (HANDLE *)reserve(o, sizeof(HANDLE));
         if (v) {   /* a fresh token: privilege changes of this one do not carry over */
             token *n = token_new(tt_session0 ? KIND_PRIMARY : imp_kind(1));
-            n->elevated = !tk->elevated; n->session1 = tk->session1;
+            n->elevated = !tk->elevated; n->other_session = tk->other_session;
             n->nprivs = n->elevated ? MAX_PRIVS : STANDARD_PRIVS;
             for (int i = 0; i < n->nprivs; i++) { n->p[i].luid = privs[i].luid; n->p[i].attrs = privs[i].attrs; }
             n->group = none_group_sid();
@@ -769,7 +770,7 @@ static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD l
     if (tk.fail()) return FALSE;
     /* the DWORD classes programs ask most (elevation checks), without token_info's frame */
     if (cls == 18 || cls == 20 || cls == 8 || cls == 12) {
-        DWORD v = cls == 18 ? (tk->elevated ? 2 : 3) : cls == 20 ? tk->elevated : cls == 8 ? (tk->kind >> 8 & 0xFF) : tk->session1 ? 1 : tt_session_id();
+        DWORD v = cls == 18 ? (tk->elevated ? 2 : 3) : cls == 20 ? tk->elevated : cls == 8 ? (tk->kind >> 8 & 0xFF) : token_session(tk.t);
         if (ret) *ret = 4;
         if (!info || len < 4) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         *(DWORD *)info = v;
@@ -861,7 +862,7 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         if (!info) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         if (!tt_session0) { tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return FALSE; }
         DWORD s; memcpy(&s, info, sizeof s);
-        tt::ScopedLock l(tk->lock); tk->session1 = s != 0;
+        tt::ScopedLock l(tk->lock); tk->other_session = s != 0;
         return TRUE;
     }
     case 1: case 2: case 3: case 7: case 8: case 9: case 10: case 11: case 13: case 14: case 15: case 16: case 18: case 20: case 21: case 22: case 23:
@@ -1184,7 +1185,7 @@ static WINAPI NTSTATUS_S tt_NtCompareTokens(HANDLE h1, HANDLE h2, BOOLEAN *equal
                 ((t1->deny_only & 0x80000000u) == (t2->deny_only & 0x80000000u)) &&
                 (t1->elevated == t2->elevated) &&
                 (token_il(t1) == token_il(t2)) &&
-                (t1->session1 == t2->session1) &&
+                (t1->other_session == t2->other_session) &&
                 (t1->nprivs == t2->nprivs) &&
                 ((t1->nrestrict != 0) == (t2->nrestrict != 0));
     if (same) {
