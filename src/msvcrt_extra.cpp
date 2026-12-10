@@ -37,7 +37,6 @@ L1(int, _iswprint_l, iswprint, int (CDECL *)(WCHAR), WCHAR) L1(int, _iswpunct_l,
 L1(int, _iswspace_l, iswspace, int (CDECL *)(WCHAR), WCHAR) L1(int, _iswupper_l, iswupper, int (CDECL *)(WCHAR), WCHAR)
 L1(int, _iswxdigit_l, iswxdigit, int (CDECL *)(WCHAR), WCHAR) L1(int, _tolower_l, tolower, int (CDECL *)(int), int)
 L1(int, _toupper_l, toupper, int (CDECL *)(int), int)
-static CDECL int tt__isctype_l(int c, int mask, void *loc) { (void)loc; CRT(_isctype, int (CDECL *)(int, int)); return _isctype_(c, mask); }
 static CDECL int tt_isctype(int c, int mask) { CRT(_isctype, int (CDECL *)(int, int)); return _isctype_(c, mask); }
 
 /* ================================================================== files */
@@ -717,7 +716,7 @@ static int adjust_fdiv;                                                 /* no Pe
 
 TT_EXPORTS("msvcrt", msvcrt_extra,
     TT_X(_iswalpha_l), TT_X(_iswcntrl_l), TT_X(_iswdigit_l), TT_X(_iswlower_l), TT_X(_iswprint_l), TT_X(_iswpunct_l), TT_X(_iswspace_l),
-    TT_X(_iswupper_l), TT_X(_iswxdigit_l), TT_X(_tolower_l), TT_X(_toupper_l), TT_X(_isctype_l),
+    TT_X(_iswupper_l), TT_X(_iswxdigit_l), TT_X(_tolower_l), TT_X(_toupper_l), 
     TT_X(isctype),
     TT_X(_stat32), TT_X(_wstat32), TT_X(_stat32i64), TT_X(_wstat32i64), TT_X(_stat64i32), TT_X(_wstat64i32),
     /* msvcrt.dll's names: x64 _stat = _stat64i32, _stati64 = _stat64; x86 _stat = _stat32, _stati64 = _stat32i64 */

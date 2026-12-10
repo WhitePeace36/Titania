@@ -1,4 +1,5 @@
 /* msvcrt_str.cpp: narrow and wide (UTF-16) strings (split from msvcrt.cpp) */
+#include "crt_locale.h"
 #include "msvcrt_internal.h"
 #include <limits.h>
 #include <sys/syscall.h>
@@ -91,19 +92,21 @@ static CDECL int tt_tolower(int c) { return tolower(c); }
 static CDECL int tt_toupper(int c) { return toupper(c); }
 static CDECL int tt__tolower(int c) { return c - 'A' + 'a'; }
 static CDECL int tt__toupper(int c) { return c - 'a' + 'A'; }
-CDECL int tt_crt::tt_isalpha(int c) { return isalpha(c); }
-CDECL int tt_crt::tt_isdigit(int c) { return isdigit(c); }
-CDECL int tt_crt::tt_isalnum(int c) { return isalnum(c); }
-CDECL int tt_crt::tt_isspace(int c) { return isspace(c); }
-CDECL int tt_crt::tt_isupper(int c) { return isupper(c); }
-CDECL int tt_crt::tt_islower(int c) { return islower(c); }
-CDECL int tt_crt::tt_isxdigit(int c) { return isxdigit(c); }
-static CDECL int tt_ispunct(int c) { return ispunct(c); }
+/* c is the program's: the host tables hold -128..255, anything else is in no class (as the UCRT; bug: read past the table) */
+#define CT_OK(c) ((unsigned)((c) + 128) < 384u)
+CDECL int tt_crt::tt_isalpha(int c) { return CT_OK(c) ? isalpha(c) : 0; }
+CDECL int tt_crt::tt_isdigit(int c) { return CT_OK(c) ? isdigit(c) : 0; }
+CDECL int tt_crt::tt_isalnum(int c) { return CT_OK(c) ? isalnum(c) : 0; }
+CDECL int tt_crt::tt_isspace(int c) { return CT_OK(c) ? isspace(c) : 0; }
+CDECL int tt_crt::tt_isupper(int c) { return CT_OK(c) ? isupper(c) : 0; }
+CDECL int tt_crt::tt_islower(int c) { return CT_OK(c) ? islower(c) : 0; }
+CDECL int tt_crt::tt_isxdigit(int c) { return CT_OK(c) ? isxdigit(c) : 0; }
+static CDECL int tt_ispunct(int c) { return CT_OK(c) ? ispunct(c) : 0; }
 static CDECL int tt__ispunct_l(int c, void *loc) { (void)loc; if (c == -1 || c < -128 || c > 255) return 0; return ispunct((unsigned char)c); }
-CDECL int tt_crt::tt_isprint(int c) { return isprint(c); }
-CDECL int tt_crt::tt_isgraph(int c) { return isgraph(c); }
-CDECL int tt_crt::tt_iscntrl(int c) { return iscntrl(c); }
-static CDECL int tt_isblank(int c) { return isblank(c); }
+CDECL int tt_crt::tt_isprint(int c) { return CT_OK(c) ? isprint(c) : 0; }
+CDECL int tt_crt::tt_isgraph(int c) { return CT_OK(c) ? isgraph(c) : 0; }
+CDECL int tt_crt::tt_iscntrl(int c) { return CT_OK(c) ? iscntrl(c) : 0; }
+static CDECL int tt_isblank(int c) { return CT_OK(c) ? isblank(c) : 0; }
 static CDECL int tt__isblank_l(int c, void *loc) { (void)loc; if (c == -1 || c < -128 || c > 255) return 0; return isblank((unsigned char)c); }
 static CDECL int tt__iswblank_l(WCHAR c, void *loc) { (void)loc; return c == ' ' || c == '\t'; }
 static CDECL int tt_iswalpha(WCHAR c);
@@ -129,9 +132,13 @@ static CDECL WCHAR tt_towctrans(WCHAR c, unsigned short cat)
     }
     return c;
 }
-static CDECL int tt__isctype(int c, int m) { int r = 0; if (isupper(c)) r |= 1; if (islower(c)) r |= 2; if (isdigit(c)) r |= 4; if (isspace(c)) r |= 8; if (ispunct(c)) r |= 0x10; if (iscntrl(c)) r |= 0x20; if (c == ' ') r |= 0x40; if (isxdigit(c)) r |= 0x80; if (isalpha(c)) r |= 0x100; return r & m; }
+static int ctype_c(int c, int m) { int r = 0; if (isupper(c)) r |= 1; if (islower(c)) r |= 2; if (isdigit(c)) r |= 4; if (isspace(c)) r |= 8; if (ispunct(c)) r |= 0x10; if (iscntrl(c)) r |= 0x20; if (c == ' ') r |= 0x40; if (isxdigit(c)) r |= 0x80; if (isalpha(c)) r |= 0x100; return r & m; }
 static WORD ctype_tab[257];
-__attribute__((constructor)) static void ctype_init(void) { for (int c = 0; c < 256; c++) ctype_tab[c + 1] = (WORD)tt__isctype(c, 0x1FF); }
+__attribute__((constructor)) static void ctype_init(void) { for (int c = 0; c < 256; c++) ctype_tab[c + 1] = (WORD)ctype_c(c, 0x1FF); }
+/* _isctype: the locale's table (lead bytes included). c comes from the program: outside EOF..255 it is in no class.
+   shortcut: a double-byte character passed as (lead << 8 | trail) is in no class either; Windows asks GetStringTypeA. */
+static CDECL int tt__isctype(int c, int m) { return c < -1 || c > 255 ? 0 : crt_pctype_of(nullptr)[c] & m; }
+static CDECL int tt__isctype_l(int c, int m, void *loc) { return c < -1 || c > 255 ? 0 : crt_pctype_of(loc)[c] & m; }
 WORD *tt_crt::ctype_ptr = ctype_tab + 1;
 /* _pwctype: the wide classes of U+0000..U+00FF (Unicode, as msvcrt.dll's table) */
 static WORD wctype_tab[257];
@@ -1130,7 +1137,7 @@ TT_EXPORTS("msvcrt", crt_str, TT_X(wcsncat_s), TT_X(__p__pctype), TT_X(__p__pwct
     TT_X(isspace), TT_X(isupper), TT_X(islower), TT_X(isxdigit), TT_X(ispunct), TT_X(_ispunct_l), TT_X(isprint), TT_X(isgraph), TT_X(iscntrl), TT_X(isblank), TT_X(_isblank_l),
     TT_X(_isctype), TT_X(strtol), TT_X(strtoul), TT_X(_strtoi64), TT_X(_strtoui64), TT_X(strtoll), TT_X(strtoull), TT_X(atoi), TT_X(atol),
     TT_X(atoll), TT_X(_atoi64), TT_X(abs), TT_X(labs), TT_X(llabs), TT_X(_abs64), TT_X(div), TT_X(ldiv), TT_X(srand), TT_X(rand), TT_X(rand_s),
-    TT_X(getenv), TT_X(getenv_s), TT_X(_dupenv_s), TT_X(_wgetenv_s), TT_X(_wdupenv_s), TT_X(_wputenv), TT_X(_wputenv_s), TT_X(_wgetenv), TT_X(_putenv), TT_X(_putenv_s), TT_X(qsort), TT_X(qsort_s), TT_X(bsearch),
+    TT_X(_isctype_l), TT_X(getenv), TT_X(getenv_s), TT_X(_dupenv_s), TT_X(_wgetenv_s), TT_X(_wdupenv_s), TT_X(_wputenv), TT_X(_wputenv_s), TT_X(_wgetenv), TT_X(_putenv), TT_X(_putenv_s), TT_X(qsort), TT_X(qsort_s), TT_X(bsearch),
     { "wcslen", (void *)tt_crt_wcslen }, TT_X(wcsnlen), TT_X(wcscmp), TT_X(wcsncmp), TT_X(_wcsicmp), TT_X(_wcsnicmp), TT_X(wcscpy), TT_X(wcsncpy),
     TT_X(wcscat), TT_X(wcsncat), TT_X(wcscpy_s), TT_X(wcscat_s), TT_X(wcsncpy_s), TT_X(wcschr), TT_X(wcsrchr), TT_X(wcsstr), TT_X(wcspbrk),
     TT_X(wcsspn), TT_X(wcscspn), TT_X(_wcsdup), TT_X(wcstok), TT_X(wcstok_s), TT_X(wmemcpy), TT_X(wmemmove), TT_X(wmemset), TT_X(wmemcmp),

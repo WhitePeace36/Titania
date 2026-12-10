@@ -27,6 +27,7 @@ const char *crt_decimal_point(void *locale);                    /* LC_NUMERIC's 
  * code page table, 65001 (UTF-8), or 0 for the "C" locale, whose bytes are U+0000..U+00FF (as Windows'
  * CRT; when the ANSI code page is UTF-8 the "C" locale is UTF-8 too) */
 unsigned crt_ctype_cp(void *locale);
+const unsigned short *crt_pctype_of(void *locale);                /* LC_CTYPE's class table, valid for -1..255 */
 unsigned crt_time_cp(void *locale);                             /* LC_TIME's code page (narrow strftime) */
 /* one character in that encoding: the bytes it took (0 for the NUL), -1 invalid, -2 cut off (n too small) */
 int crt_mb_char(unsigned cp, const char *s, size_t n, WCHAR *w);

@@ -504,6 +504,7 @@ static CDECL unsigned tt____lc_collate_cp_func(void) { return current()->lc_coll
 static CDECL WCHAR **tt____lc_locale_name_func(void) { return current()->locale_name; }
 static CDECL unsigned *tt____lc_handle_func(void) { return current()->lcid; }
 static CDECL const WORD *tt___pctype_func(void) { return current()->pctype; }
+const unsigned short *crt_pctype_of(void *locale) { return crt_locinfo_of(locale)->pctype; }
 
 /* ================================================================== collation */
 namespace {

@@ -3,7 +3,9 @@
  * The UCRT entry points come through the mingw headers; msvcrt.dll's own exports (its legacy printf,
  * its 32-bit time functions on x86) through GetProcAddress. Bugs found by the review are named next
  * to their checks. */
+#include <ctype.h>
 #include <direct.h>
+#include <locale.h>
 #include <errno.h>
 #include <fenv.h>
 #include <float.h>
@@ -851,6 +853,29 @@ static void test_strftime_ranges(void)
     uset(uold); mset(mold);
 }
 
+/* _isctype reads the locale's table and, like the is* functions, takes any int (bug: values past the table were
+ * read from the host's ctype table; UTF-8 lead bytes had no _LEADBYTE) */
+static void test_ctype_ranges(void)
+{
+    HMODULE um = LoadLibraryA("ucrtbase.dll");
+    int (__cdecl *isct)(int, int) = (void *)GetProcAddress(um, "_isctype");
+    int (__cdecl *isct_l)(int, int, _locale_t) = (void *)GetProcAddress(um, "_isctype_l");
+    char *(__cdecl *usetlocale)(int, const char *) = (void *)GetProcAddress(um, "setlocale");
+    int (__cdecl *ualpha)(int) = (void *)GetProcAddress(um, "isalpha");
+    if (!isct || !isct_l || !usetlocale || !ualpha) { CHECK(!"ucrtbase ctype"); return; }
+    static const int wild[] = { -2, -129, 256, 0x7fffffff, (int)0x80000000, 1 << 20 };
+    for (unsigned i = 0; i < sizeof wild / sizeof wild[0]; i++)
+        CHECK(!isct(wild[i], ~0) && !isct_l(wild[i], ~0, NULL) && !ualpha(wild[i]) && !isspace(wild[i]) && !isdigit(wild[i]) && !ispunct(wild[i]) && !isupper(wild[i]));
+    CHECK(isct('a', _ALPHA) && isct('a', _LOWER) == _LOWER && !isct('a', _UPPER) && isct('7', _DIGIT | _HEX) == (_DIGIT | _HEX) && !isct(-1, ~0));
+    CHECK(!isct(0xC4, ~0));
+    if (usetlocale(LC_ALL, ".utf8")) {
+        CHECK(isct(0xC2, ~0) == _LEADBYTE && isct(0xF4, ~0) == _LEADBYTE && !isct(0xC1, ~0) && !isct(0xF5, ~0) && !isct(0x80, ~0) && isct('a', _LOWER));
+        CHECK(isct_l(0xC4, _LEADBYTE, NULL) == _LEADBYTE);
+        usetlocale(LC_ALL, "C");
+    } else CHECK(!"setlocale(.utf8)");
+    CHECK(!isct(0xC2, ~0));
+}
+
 int main(void)
 {
     test_exports();
@@ -866,6 +891,7 @@ int main(void)
     test_env();
     test_strnset_s();
     test_strftime_ranges();
+    test_ctype_ranges();
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("CRTCONF OK\n");
     return 0;
