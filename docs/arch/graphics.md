@@ -384,7 +384,9 @@ the reverse, so `CreateProcess` works across architectures; .NET IL-only images 
   Enter+Leave 12.3 -> 6.7 ns).
 - Unimplemented stdcall imports pop their arguments (`ret N`): the sizes come from Wine's .spec
   files (`gen/gen_stub_args.py` -> `src/stub_args.inc`). What every stub returns (both arches):
-  the function's failure by return type (`gen/gen_stub_returns.py` -> `src/stub_returns.inc`).
+  the function's failure by return type (`gen/gen_stub_returns.py` -> `src/stub_returns.inc`). The rows are
+  the exports the built runtimes do not resolve (`titania --resolve`), so regenerating needs `build/` and
+  `build32/`; `make audit-guardrails` runs the generator's `--check` and fails on a stale table.
 - msvcrt's x86 exception helpers (`src/msvcrt_eh32.cpp`) for programs linked against the system
   msvcrt.dll: `_except_handler3/4`, `_local_unwind2/4`, `__CxxFrameHandler3`, `_CxxThrowException`,
   rethrow, `type_info`. After a catch block the function's saved ESP is put back, as MSVC's

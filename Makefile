@@ -893,8 +893,13 @@ check-cc:
 	[ $$r = 0 ] || { grep '^MISMATCH' $(BUILD)/ccaudit.log || tail -5 $(BUILD)/ccaudit.log; echo "check-cc: failed, see $(BUILD)/ccaudit.log"; exit 1; }
 .PHONY: check-cc
 # audit-guardrails: mechanical regression checks (tools/audit_guardrails.py); passes --obj $(BUILD) on non-sanitizer x86_64 builds
+# ... and that src/stub_returns.inc matches what the two built runtimes leave as stubs (needs build/, build32/, a Wine tree)
+WINE_SRC ?= $(HOME)/Projects/titania-deps/wine-upstream/src
 audit-guardrails:
 	python3 -I tools/audit_guardrails.py $(if $(and $(filter x86_64,$(ARCH)),$(if $(SAN),,1),$(wildcard $(BUILD)/sync.o)),--obj $(BUILD),--no-obj)
+	@if [ -x build/titania ] && [ -x build32/titania ] && [ -d $(WINE_SRC)/dlls ]; then \
+		python3 -I gen/gen_stub_returns.py --check $(WINE_SRC) src/stub_returns.inc build/titania build32/titania; \
+	else echo "SKIPPED: stub table check (src/stub_returns.inc): needs build/titania, build32/titania and WINE_SRC=$(WINE_SRC)"; fi
 .PHONY: audit-guardrails
 check: runtime test-bins check-tlb
 	@r=0; TITANIA_TEST_BUILD=$(BUILD) TITANIA_TEST_JOBS=$(TEST_JOBS) $(if $(TT_QUIET),TITANIA_TEST_QUIET=1 )./tests/run_tests.sh || r=1; \
