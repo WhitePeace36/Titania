@@ -53,11 +53,22 @@ pthread_mutex_t g_nls_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static inline WCHAR upcase_w(WCHAR c)
 {
-    if (c < 0x80) return (c >= 'a' && c <= 'z') ? (WCHAR)(c - 32) : c;
-    if (c >= 0xD800 && c <= 0xDFFF) return c;
-    WCHAR r = c;
-    tt_nls_case(nullptr, true, &c, 1, &r, 1);
-    return r;
+    return tt_upcase16(c);
+}
+
+/* A destination that is too small gets the characters that fit whole, as RtlUnicodeToMultiByteN (bug: the bytes were
+ * cut at dstlen, which could leave a lone lead byte of a double-byte code page). Returns the bytes written. */
+static DWORD cp_wcstombs_whole(const cp_table *t, const WCHAR *src, DWORD src_wchars, char *dst, DWORD dstlen)
+{
+    DWORD at = 0;
+    for (DWORD i = 0; i < src_wchars; i++) {
+        char one[8];
+        int n = tt_cp_wcstombs(t, 0, src + i, 1, one, (int)sizeof one, nullptr, nullptr);
+        if (n <= 0 || at + (DWORD)n > dstlen) break;
+        memcpy(dst + at, one, (size_t)n);
+        at += (DWORD)n;
+    }
+    return at;
 }
 
 /* Custom CPTABLEINFO conversions (Windows .nls format) */
@@ -137,6 +148,7 @@ static DWORD custom_wc_to_mb(const CPTABLEINFO_ *info, char *dst, DWORD dstlen,
         if ((DWORD)full <= dstlen) return (DWORD)tt_utf16_to_utf8(src, (int)src_wchars, dst, (int)dstlen);
         std::vector<char> tmp((size_t)full);
         tt_utf16_to_utf8(src, (int)src_wchars, tmp.data(), full);
+        while (dstlen && ((unsigned char)tmp[dstlen] & 0xC0) == 0x80) dstlen--;   /* whole characters only */
         if (dstlen) memcpy(dst, tmp.data(), dstlen);
         return dstlen;
     }
@@ -151,10 +163,7 @@ static DWORD custom_wc_to_mb(const CPTABLEINFO_ *info, char *dst, DWORD dstlen,
         if (full <= 0) return 0;
         if (!dst) return (DWORD)full;
         if ((DWORD)full <= dstlen) return (DWORD)tt_cp_wcstombs(t, 0, src, (int)src_wchars, dst, (int)dstlen, nullptr, nullptr);
-        std::vector<char> tmp((size_t)full);
-        tt_cp_wcstombs(t, 0, src, (int)src_wchars, tmp.data(), full, nullptr, nullptr);
-        if (dstlen) memcpy(dst, tmp.data(), dstlen);
-        return dstlen;
+        return cp_wcstombs_whole(t, src, src_wchars, dst, dstlen);
     }
     DWORD out = 0;
     if (info->DBCSCodePage) {
@@ -233,6 +242,7 @@ static DWORD cp_wc_to_mb(UINT cp, char *dst, DWORD dstlen, const WCHAR *src, DWO
         if ((DWORD)full <= dstlen) return (DWORD)tt_utf16_to_utf8(src, (int)src_wchars, dst, (int)dstlen);
         std::vector<char> tmp((size_t)full);
         tt_utf16_to_utf8(src, (int)src_wchars, tmp.data(), full);
+        while (dstlen && ((unsigned char)tmp[dstlen] & 0xC0) == 0x80) dstlen--;   /* whole characters only */
         if (dstlen) memcpy(dst, tmp.data(), dstlen);
         return dstlen;
     }
@@ -247,10 +257,7 @@ static DWORD cp_wc_to_mb(UINT cp, char *dst, DWORD dstlen, const WCHAR *src, DWO
     if (full <= 0) return 0;
     if (!dst) return (DWORD)full;
     if ((DWORD)full <= dstlen) return (DWORD)tt_cp_wcstombs(t, 0, src, (int)src_wchars, dst, (int)dstlen, nullptr, nullptr);
-    std::vector<char> tmp((size_t)full);
-    tt_cp_wcstombs(t, 0, src, (int)src_wchars, tmp.data(), full, nullptr, nullptr);
-    if (dstlen) memcpy(dst, tmp.data(), dstlen);
-    return dstlen;
+    return cp_wcstombs_whole(t, src, src_wchars, dst, dstlen);
 }
 
 static NTSTATUS convert_ustr_to_mb_string(STRING_ *dst, const UNICODE_STRING *src, BOOLEAN alloc,
@@ -292,7 +299,10 @@ static NTSTATUS convert_ustr_to_mb_string(STRING_ *dst, const UNICODE_STRING *sr
         DWORD fit = nul_terminate ? (DWORD)(d.MaximumLength - 1u) : (DWORD)d.MaximumLength;
         if (!d.Buffer) return ST_ACCESS_VIOLATION;
         if (probe_dst && !tt_probe_write_range(d.Buffer, d.MaximumLength, &st)) return st;
-        if (fit) fit = cp_wc_to_mb(cp, d.Buffer, fit, u.Buffer, u.Length / 2, upcase);
+        /* Length is what the buffer holds (MaximumLength, less the terminator); a double-byte character that did not
+         * fit whole leaves zeros, never a lone lead byte */
+        DWORD got = fit ? cp_wc_to_mb(cp, d.Buffer, fit, u.Buffer, u.Length / 2, upcase) : 0;
+        memset(d.Buffer + got, 0, fit - got);
         if (nul_terminate) d.Buffer[fit] = 0;
         dst->Length = (USHORT)fit;
         return ret;

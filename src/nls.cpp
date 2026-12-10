@@ -1162,6 +1162,15 @@ int put_out(const ustr &s, WCHAR *d, int dl)
 }
 } // namespace
 
+WCHAR tt_upcase16(WCHAR c)
+{
+    if (c < 0x80) return c >= 'a' && c <= 'z' ? (WCHAR)(c - 32) : c;
+    if (c >= 0xD800 && c <= 0xDFFF) return c;
+    WCHAR r = c;
+    tt_nls_case(nullptr, true, &c, 1, &r, 1);
+    return r;
+}
+WINAPI WCHAR tt_upcase16_ms(WCHAR c) { return tt_upcase16(c); }
 int tt_nls_case(const tt_nls_locale *l, bool upper, const WCHAR *s, int len, WCHAR *out, int outlen)
 {
     if (len < 0) len = (int)tt_wcslen(s);

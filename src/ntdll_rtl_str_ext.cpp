@@ -101,11 +101,7 @@ static bool probe_ustr_read(const UNICODE_STRING *us, UNICODE_STRING *out, NTSTA
 
 static inline WCHAR upcase_w(WCHAR c)
 {
-    if (c < 0x80) return ascii_up(c);
-    if (c >= 0xD800 && c <= 0xDFFF) return c;
-    WCHAR r = c;
-    tt_nls_case(nullptr, true, &c, 1, &r, 1);
-    return r;
+    return tt_upcase16(c);
 }
 
 /* ================================================================== Boot Status Data (BSD) */

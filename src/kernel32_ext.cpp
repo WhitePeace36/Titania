@@ -2506,7 +2506,7 @@ bool wer_same_block(const wer_entry &a, const wer_entry &b) { return a.block && 
 bool wer_same_name(const std::u16string &a, const std::u16string &b)   /* paths: case-insensitive */
 {
     if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); i++) if (towupper(a[i]) != towupper(b[i])) return false;
+    for (size_t i = 0; i < a.size(); i++) if (tt_upcase16(a[i]) != tt_upcase16(b[i])) return false;
     return true;
 }
 bool wer_same_file(const wer_entry &a, const wer_entry &b) { return !a.block && wer_same_name(a.name, b.name); }

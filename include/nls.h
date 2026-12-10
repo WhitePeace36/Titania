@@ -38,6 +38,13 @@ int tt_nls_compare(const tt_nls_locale *l, DWORD flags, const WCHAR *a, int la, 
 int tt_nls_sortkey(const tt_nls_locale *l, DWORD flags, const WCHAR *s, int len, BYTE *out, int outlen);
 /* locale-aware case mapping (LCMAP_LINGUISTIC_CASING semantics): returns the length, -1 if it does not fit */
 int tt_nls_case(const tt_nls_locale *l, bool upper, const WCHAR *s, int len, WCHAR *out, int outlen);
+/* RtlUpcaseUnicodeChar's mapping of one UTF-16 unit: locale independent, surrogates map to themselves. The one
+ * helper for native name compares (object names, directory order, environment names). */
+WCHAR tt_upcase16(WCHAR c);
+/* the same for WINAPI code that runs per character: ASCII inline, the rest behind an ms_abi call so the caller's
+ * prologue saves no xmm6-15 */
+WINAPI WCHAR tt_upcase16_ms(WCHAR c);
+static inline WCHAR tt_upcase16_hot(WCHAR c) { return c < 0x80 ? (c >= 'a' && c <= 'z' ? (WCHAR)(c - 32) : c) : tt_upcase16_ms(c); }
 
 /* the day and month names the C runtime and msvcp use: day 0 = Sunday */
 const WCHAR *tt_nls_day(const tt_nls_locale *l, int day, bool abbrev);

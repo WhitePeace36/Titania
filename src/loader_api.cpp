@@ -1,5 +1,6 @@
 /* loader_api.cpp: the kernel32/ntdll module APIs: LoadLibrary, GetModuleHandle, GetProcAddress, resources, Ldr* (split from loader.cpp) */
 #include "loader_internal.h"
+#include "nls.h"
 #include "fingerprint.h"
 
 /* ------------------------------------------------------------------ kernel32 module exports */
@@ -1361,7 +1362,7 @@ static RES_ENTRY *res_find(const res_ctx &c, DWORD dir_off, LPCWSTR id, bool *fa
             for (size_t k = 0; k < len; k++) {
                 uint16_t ch = 0;
                 if (!tt_peek_u16(id + k, &ch)) { if (faulted) *faulted = true; return NULL; }
-                if (towupper(s[1 + k]) != towupper(ch)) { eq = false; break; }
+                if (tt_upcase16(s[1 + k]) != tt_upcase16(ch)) { eq = false; break; }
             }
             if (eq) return &e[i];
         } else if (!(e[i].Name & 0x80000000) && (e[i].Name & 0xFFFF) == (uintptr_t)id) return &e[i];

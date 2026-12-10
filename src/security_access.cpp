@@ -1,5 +1,6 @@
 /* security_access.cpp: access checks, restricted tokens, LSA, the ntdll token calls, ETW, the exports (split from security.cpp) */
 #include "security_internal.h"
+#include "nls.h"
 #include <errno.h>
 #include <sys/mman.h>
 
@@ -621,7 +622,7 @@ BOOL logon_user_u16(const std::u16string &user_in, bool has_dom, const std::u16s
             if (get_comp && get_comp(cbuf, clen) && *clen == dname.size()) {
                 bool eq = true;
                 for (DWORD i = 0; i < *clen; i++) {
-                    if (towlower((wint_t)cbuf[i]) != towlower((wint_t)dname[i])) { eq = false; break; }
+                    if (tt_upcase16(cbuf[i]) != tt_upcase16(dname[i])) { eq = false; break; }
                 }
                 if (eq) dom_ok = true;
             }

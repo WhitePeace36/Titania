@@ -89,11 +89,7 @@ static_assert(sizeof(PRIV_SET_1_) == 20, "PRIVILEGE_SET(1) layout");
 
 static inline WCHAR upcase_w(WCHAR c)
 {
-    if (c < 0x80) return (c >= 'a' && c <= 'z') ? (WCHAR)(c - 32) : c;
-    if (c >= 0xD800 && c <= 0xDFFF) return c;
-    WCHAR r = c;
-    tt_nls_case(nullptr, true, &c, 1, &r, 1);
-    return r;
+    return tt_upcase16(c);
 }
 
 static bool probe_acl_write(ACL_ *acl, NTSTATUS *st)

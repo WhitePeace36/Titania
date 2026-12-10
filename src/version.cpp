@@ -8,6 +8,7 @@
  * converts strings into the spare half of the buffer, as Windows does.
  */
 #include "titania.h"
+#include "nls.h"
 #include "fingerprint.h"
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -356,7 +357,7 @@ bool key_eq(const view &v, const std::u16string &want)
     for (size_t i = 0; i < v.key_len; i++) {
         char16_t kc;
         memcpy(&kc, v.key + i * 2, 2);
-        if (towlower(kc) != towlower(want[i])) return false;
+        if (tt_upcase16(kc) != tt_upcase16(want[i])) return false;
     }
     return true;
 }

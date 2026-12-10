@@ -18,6 +18,7 @@
  * Parsed files are cached per path and revalidated by size and mtime.
  */
 #include "titania.h"
+#include "nls.h"
 #include "codepage.h"
 #include <sys/stat.h>
 #include <wctype.h>
@@ -70,7 +71,7 @@ static ws trim(const ws &s)
 static bool ieq(const ws &a, const ws &b)
 {
     if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); i++) if (towlower(a[i]) != towlower(b[i])) return false;
+    for (size_t i = 0; i < a.size(); i++) if (tt_upcase16(a[i]) != tt_upcase16(b[i])) return false;
     return true;
 }
 static ws from_w(const WCHAR *s) { return s ? ws((const char16_t *)s) : ws(); }

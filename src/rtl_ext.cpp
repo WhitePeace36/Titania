@@ -23,11 +23,7 @@ struct STRING_ { USHORT Length, MaximumLength; TT_PAD64(pad) char *Buffer; };
  * (locale independent; surrogates and unassigned units map to themselves) */
 WCHAR wup(WCHAR c)
 {
-    if (c < 0x80) return c >= 'a' && c <= 'z' ? (WCHAR)(c - 32) : c;
-    if (c >= 0xD800 && c <= 0xDFFF) return c;
-    WCHAR r = c;
-    tt_nls_case(nullptr, true, &c, 1, &r, 1);
-    return r;
+    return tt_upcase16(c);
 }
 WCHAR wdown(WCHAR c)
 {

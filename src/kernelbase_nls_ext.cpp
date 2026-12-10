@@ -267,10 +267,7 @@ static bool u16_to_acp(const std::u16string &w, std::string &out)
 
 static WCHAR fold_wchar_upper(WCHAR c)
 {
-    if (c < 0x80) return (c >= 'a' && c <= 'z') ? (WCHAR)(c - 32) : c;
-    WCHAR out = c;
-    if (tt_nls_case(nullptr, true, &c, 1, &out, 1) > 0) return out;
-    return c;
+    return tt_upcase16(c);
 }
 
 /* Guest-heap-safe registry helpers (NEVER pass host stack pointers to Reg* APIs). */

@@ -4210,7 +4210,7 @@ static WINAPI LONG tt_RegConnectRegistryW(LPCWSTR machine, HANDLE k, HANDLE *out
         WCHAR me[64]; DWORD n = 64;
         if (!((gcn_t)tt_builtin_lookup("kernel32", "GetComputerNameW"))(me, &n)) return ERROR_BAD_NETPATH;
         size_t i = 0;
-        for (; m[i] && me[i] && towupper(m[i]) == towupper(me[i]); i++) {}
+        for (; m[i] && me[i] && tt_upcase16(m[i]) == tt_upcase16(me[i]); i++) {}
         if (m[i] || me[i]) return ERROR_BAD_NETPATH;
     }
     tt::ScopedLock l(reg.lock);

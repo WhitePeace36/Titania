@@ -13,6 +13,7 @@
 #include "titania.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
+#include "nls.h"
 #include <algorithm>
 #include <stdio.h>
 #include <string>
@@ -1026,7 +1027,7 @@ bool res_id_matches(const ResView &rv, const RES_ENTRY_ &e, ULONG_PTR target, bo
         for (size_t i = 0; i < len; i++) {
             uint16_t ch = 0;
             if (!tt_peek_u16(w + i, &ch)) { *faulted = true; return false; }
-            if (towupper(s[1 + i]) != towupper(ch)) return false;
+            if (tt_upcase16(s[1 + i]) != tt_upcase16(ch)) return false;
         }
         return true;
     }

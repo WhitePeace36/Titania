@@ -22,6 +22,7 @@
  *     User-table atoms are pinned (never deleted), as on Windows.
  */
 #include "titania.h"
+#include "nls.h"
 bool tt_pid_alive(pid_t pid);   /* hbroker.cpp */
 #include <errno.h>
 #include <fcntl.h>
@@ -72,21 +73,7 @@ static bool ok_or_error(NTST s) { if (s) tt_set_last_error(win32_error(s)); retu
 
 /* Windows' case-insensitive atom match: the Unicode uppercase mapping (RtlUpcaseUnicodeChar),
  * independent of the process locale */
-static WCHAR upcase(WCHAR c)
-{
-    if (c < 0x80) return (WCHAR)(c >= 'a' && c <= 'z' ? c - 32 : c);
-    static locale_t loc;
-    locale_t l = __atomic_load_n(&loc, __ATOMIC_ACQUIRE);
-    if (!l) {
-        locale_t n = newlocale(LC_CTYPE_MASK, "C.UTF-8", (locale_t)0);
-        if (!n) return (WCHAR)towupper(c);
-        locale_t expected = NULL;
-        if (!__atomic_compare_exchange_n(&loc, &expected, n, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { freelocale(n); n = expected; }
-        l = n;
-    }
-    wint_t u = towupper_l(c, l);
-    return u <= 0xFFFF ? (WCHAR)u : c;
-}
+static WCHAR upcase(WCHAR c) { return tt_upcase16(c); }   /* (bug: the host's towupper_l, glibc's table instead of Windows') */
 static bool same_name(const char16_t *a, const char16_t *b, size_t n)
 {
     for (size_t i = 0; i < n; i++) if (a[i] != b[i] && upcase(a[i]) != upcase(b[i])) return false;
