@@ -1091,34 +1091,13 @@ static void test_stream_unlock(void)
 /* An unwind that a nearer one ends: P { __try { fclose(closed); } __except (1) { } }, whose invalid-parameter handler
  * is Q { __try { raise } __finally { return; } }. Q returns into fclose, which still holds its locks and releases them
  * (bug: the unwind to P had dropped them up front, so that released them twice). Then fclose, left by a jump out of
- * the handler: the stream has no buffer but says so (bug: the next fputc wrote through NULL). */
+ * the handler: the stream has no buffer but says so (bug: the next fputc wrote through NULL). The first on i386 only:
+ * on x64 an exception does not pass the runtime's frames (docs/arch/process.md, Limitation). */
 static FILE *p_stream;
+#ifdef __i386__
 static int q_ran, p_closed;
-__attribute__((used)) void q_raise(void) { q_ran++; RaiseException(0xE0000589, 0, 0, NULL); }
-__attribute__((used)) void p_body(void) { p_closed = fclose(p_stream); }
-#ifdef __x86_64__
-extern char p_except[], q_after[];
-__attribute__((used)) EXCEPTION_DISPOSITION p_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, void *dc)
-{
-    (void)ctx; (void)dc;
-    if (!(rec->ExceptionFlags & 6) && rec->ExceptionCode == 0xE0000589) RtlUnwind(frame, p_except, rec, (void *)1);
-    return ExceptionContinueSearch;
-}
-__attribute__((used)) EXCEPTION_DISPOSITION q_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, void *dc)
-{
-    (void)ctx; (void)dc;
-    if (rec->ExceptionFlags & 6) RtlUnwind(frame, q_after, NULL, NULL);
-    return ExceptionContinueSearch;
-}
-int p_call(void); void q_call(void);
-__asm__(".text\n"
-    ".globl p_call\n.def p_call; .scl 2; .type 32; .endef\n.seh_proc p_call\np_call:\n"
-    "\tsubq $40, %rsp\n\t.seh_stackalloc 40\n\t.seh_endprologue\n\t.seh_handler p_handler, @except, @unwind\n"
-    "\tcall p_body\n\txorl %eax, %eax\np_except:\n\taddq $40, %rsp\n\tret\n\t.seh_endproc\n"
-    ".globl q_call\n.def q_call; .scl 2; .type 32; .endef\n.seh_proc q_call\nq_call:\n"
-    "\tsubq $40, %rsp\n\t.seh_stackalloc 40\n\t.seh_endprologue\n\t.seh_handler q_handler, @except, @unwind\n"
-    "\tcall q_raise\nq_after:\n\tnop\n\taddq $40, %rsp\n\tret\n\t.seh_endproc\n");
-#else
+static void q_raise(void) { q_ran++; RaiseException(0xE0000589, 0, 0, NULL); }
+static void p_body(void) { p_closed = fclose(p_stream); }
 struct pq_frame { void *next; void *handler; void *jb[5]; int at_unwind; };
 static EXCEPTION_DISPOSITION __cdecl pq_handler(EXCEPTION_RECORD *rec, void *fr, CONTEXT *ctx, void *disp)
 {
@@ -1142,8 +1121,8 @@ static __attribute__((noinline)) int pq_call(void (*fn)(void), int at_unwind)
 }
 static int p_call(void) { return pq_call(p_body, 0); }
 static void q_call(void) { pq_call(q_raise, 1); }
-#endif
 static void __cdecl q_invalid(const wchar_t *e, const wchar_t *f, const wchar_t *file, unsigned line, uintptr_t r) { (void)e; (void)f; (void)file; (void)line; (void)r; q_call(); }
+#endif
 static DWORD WINAPI open_use_close(void *arg)
 {
     (void)arg;
@@ -1200,6 +1179,7 @@ static void test_closed_descriptor(void)
 static void test_superseded_unwind(void)
 {
     static char buf[512];
+#ifdef __i386__
     p_stream = fopen("lock589.txt", "w+b");
     CHECK(p_stream != NULL);
     if (!p_stream) return;
@@ -1209,7 +1189,7 @@ static void test_superseded_unwind(void)
     _set_invalid_parameter_handler(NULL);
     CHECK(!caught && q_ran == 1 && p_closed == EOF);
     for (int i = 0; i < 3; i++) { other_thread_uses_stdio(__LINE__); CHECK(open_use_close(NULL) == 1); }
-
+#endif
     FILE *f = p_stream = fopen("lock589.txt", "w+b");
     setvbuf(f, buf, _IOFBF, sizeof buf);
     _close(_fileno(f));

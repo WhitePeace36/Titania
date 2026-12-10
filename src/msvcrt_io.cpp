@@ -618,6 +618,7 @@ static CDECL int64_t tt__lseeki64(int fd, int64_t off, int whence) { IoLock l(fd
 static CDECL LONG tt__lseek(int fd, LONG off, int whence)
 {
     IoLock l(fd);
+    if (fd_closed(fd, l.i)) return fail_pmt(EBADF_);
     int64_t cur = lseek_locked(l.i, 0, 1);
     if (cur < 0) return -1;
     int64_t r = lseek_locked(l.i, off, whence);
