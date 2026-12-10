@@ -133,11 +133,12 @@ static void take_locked(afd_poll *p, DWORD status, std::vector<afd_poll *> &out)
 {
     if (!p->linked) return;
     p->linked = false; p->status = status;
-    if (p->prev) p->prev->next = p->next; else polls = p->next;
+    /* publish finishing before unlinking polls so afd_cancel's lock-free polls check cannot race ahead of wait_finishing */
+    finishing_begin();
+    if (p->prev) p->prev->next = p->next; else __atomic_store_n(&polls, p->next, __ATOMIC_RELEASE);
     if (p->next) p->next->prev = p->prev;
     for (size_t i = 0; i < p->n; i++) unlink_ent(&p->e[i]);
     if (p->deadline) next_deadline_locked();
-    finishing_begin();   /* under afd_lock: every poll taken into out is balanced by afd_finish */
     out.push_back(p);
 }
 static void free_poll(afd_poll *p)
