@@ -1504,9 +1504,36 @@ static HRESULT WINAPI dp4_EnumGroupsInGroup(DP4Obj *, DWORD, GUID *, void *, voi
 static HRESULT WINAPI dp4_GetGroupConnSettings(DP4Obj *, DWORD, DWORD, void *, DWORD *p) { if (p && tt_mem_writable(p, 4)) *p = 0; return DP_OK_; }
 static HRESULT WINAPI dp4_InitConnection(DP4Obj *s, void *conn, DWORD flags)
 {
-    if (!conn) return E_INVALIDARG;
+    if (!conn || !tt_mem_readable(conn, 20)) return E_INVALIDARG;
     if (flags != 0) return DPERR_INVALIDFLAGS_;
-    return dp4_Initialize(s, &DPSPGUID_TCPIP_);
+    GUID sp_guid = DPSPGUID_TCPIP_;
+    GUID hdr_type{};
+    DWORD hdr_sz = 0;
+    memcpy(&hdr_type, conn, 16);
+    memcpy(&hdr_sz, (const BYTE *)conn + 16, 4);
+    if (guid_eq(hdr_type, DPAID_TotalSize_) && hdr_sz == 4 && tt_mem_readable(conn, 24)) {
+        DWORD total_sz = 0;
+        memcpy(&total_sz, (const BYTE *)conn + 20, 4);
+        if (total_sz >= 24 && total_sz <= 0x100000u && tt_mem_readable(conn, total_sz)) {
+            std::vector<BYTE> snap(total_sz);
+            memcpy(snap.data(), conn, total_sz);
+            size_t off = 24;
+            while (off + 20 <= snap.size()) {
+                GUID ctype{};
+                DWORD csz = 0;
+                memcpy(&ctype, snap.data() + off, 16);
+                memcpy(&csz, snap.data() + off + 16, 4);
+                off += 20;
+                if (csz > snap.size() - off) break;
+                if (guid_eq(ctype, DPAID_ServiceProvider_) && csz == sizeof(GUID)) {
+                    memcpy(&sp_guid, snap.data() + off, sizeof(GUID));
+                    break;
+                }
+                off += csz;
+            }
+        }
+    }
+    return dp4_Initialize(s, &sp_guid);
 }
 static HRESULT WINAPI dp4_SecureOpen(DP4Obj *s, const void *d, DWORD f, const void *, const void *) { return dp4_Open(s, d, f); }
 static HRESULT WINAPI dp4_SendChat(DP4Obj *, DWORD, DWORD, DWORD, void *) { return DP_OK_; }
@@ -1746,8 +1773,12 @@ static HRESULT WINAPI dpl_CreateCompoundAddr(DPLobbyObj *, const void *elems_raw
     if (!psz || !tt_mem_writable(psz, sizeof(DWORD))) return E_INVALIDARG;
     if (!elems_raw || count == 0 || count > 256u) return E_INVALIDARG;
     struct DPCOMPOUNDADDRESSELEMENT_ { GUID guidDataType; DWORD dwDataSize; void *lpData; };
-    if (!tt_mem_readable(elems_raw, (size_t)count * sizeof(DPCOMPOUNDADDRESSELEMENT_))) return E_INVALIDARG;
-    const auto *elems = (const DPCOMPOUNDADDRESSELEMENT_ *)elems_raw;
+    size_t elem_bytes = 0;
+    if (!tt::checked_mul((size_t)count, sizeof(DPCOMPOUNDADDRESSELEMENT_), &elem_bytes))
+        return E_INVALIDARG;
+    if (!tt_mem_readable(elems_raw, elem_bytes)) return E_INVALIDARG;
+    std::vector<DPCOMPOUNDADDRESSELEMENT_> elems(count);
+    memcpy(elems.data(), elems_raw, elem_bytes);
     uint64_t need = 24ull; /* DPAID_TotalSize chunk (16 + 4 + 4) */
     for (DWORD i = 0; i < count; ++i) {
         if (elems[i].dwDataSize > 0x100000u) return E_INVALIDARG;

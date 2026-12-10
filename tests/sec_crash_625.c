@@ -183,6 +183,7 @@ static void test_dplayx(void)
         /* InitializeConnection slot 38 */
         typedef HRESULT (WINAPI *PFN_InitConn)(void *, void *, DWORD);
         CHECK(((PFN_InitConn)dpv[38])(dp, NULL, 1) == E_INVALIDARG, "InitializeConnection(NULL, 1) -> E_INVALIDARG");
+        CHECK(((PFN_InitConn)dpv[38])(dp, (void *)(uintptr_t)0xdeadbeefu, 0) == E_INVALIDARG, "InitializeConnection(bad ptr, 0) -> E_INVALIDARG");
         CHECK(((PFN_InitConn)dpv[38])(dp, addr_buf, 1) == DPERR_INVALIDFLAGS_, "InitializeConnection(addr, 1) -> DPERR_INVALIDFLAGS");
         CHECK(((PFN_InitConn)dpv[38])(dp, addr_buf, 0) == S_OK, "InitializeConnection(addr, 0) -> S_OK");
         CHECK(((PFN_InitConn)dpv[38])(dp, addr_buf, 0) == DPERR_ALREADYINITIALIZED_, "InitializeConnection second -> DPERR_ALREADYINITIALIZED");
@@ -258,6 +259,22 @@ static void test_inetcomm(void)
         }
         hr = IClassFactory_CreateInstance(cf, (IUnknown *)(uintptr_t)0xdeadbeefu, &k_IID_IInternetProtocol, (void **)&proto);
         CHECK(hr == CLASS_E_NOAGGREGATION, "MimeHtmlProtocol agg non-IUnknown -> CLASS_E_NOAGGREGATION");
+        hr = IClassFactory_CreateInstance(cf, (IUnknown *)(uintptr_t)0xdeadbeefu, &IID_IUnknown, (void **)&unk);
+        CHECK(hr == E_INVALIDARG, "MimeHtmlProtocol agg bad outer -> E_INVALIDARG");
+        /* 3-slot IUnknown-only vtable sitting at end of a page before a PAGE_NOACCESS guard page */
+        BYTE *pg = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (pg) {
+            DWORD oldp = 0;
+            VirtualProtect(pg + 4096, 4096, PAGE_NOACCESS, &oldp);
+            IUnknownVtbl *edge_vtbl = (IUnknownVtbl *)(pg + 4096 - sizeof(IUnknownVtbl));
+            *edge_vtbl = k_mock_outer_vtbl;
+            MockOuter edge_outer = { edge_vtbl, 5 };
+            unk = NULL;
+            hr = IClassFactory_CreateInstance(cf, (IUnknown *)&edge_outer, &IID_IUnknown, (void **)&unk);
+            CHECK(hr == S_OK && unk != NULL, "MimeHtmlProtocol agg with 3-slot IUnknown vtable at page edge");
+            if (unk) IUnknown_Release(unk);
+            VirtualFree(pg, 0, MEM_RELEASE);
+        }
         IClassFactory_Release(cf);
     }
 
@@ -431,8 +448,11 @@ static HRESULT WINAPI mdmo_disc(void *self, DWORD idx) { (void)self; (void)idx; 
 static HRESULT WINAPI mdmo_alloc(void *self) { (void)self; return g_dmo_alloc_hr; }
 static HRESULT WINAPI mdmo_free(void *self) { (void)self; g_dmo_free++; return (HRESULT)0xdeadbeef; }
 static HRESULT WINAPI mdmo_status(void *self, DWORD idx, DWORD *fl) { (void)self; (void)idx; *fl = 1; return S_OK; }
-static HRESULT WINAPI mdmo_proc_in(void *self, DWORD idx, void *b, DWORD f, LONGLONG t, LONGLONG l) { (void)self; (void)idx; (void)b; (void)f; (void)t; (void)l; return S_OK; }
-static HRESULT WINAPI mdmo_proc_out(void *self, DWORD f, DWORD c, void *b, DWORD *s) { (void)self; (void)f; (void)c; (void)b; if (s) *s = 0; return S_OK; }
+static DWORD g_dmo_in_flags = 0;
+static LONGLONG g_dmo_in_tlen = -1;
+static DWORD g_dmo_po_flags = 0;
+static HRESULT WINAPI mdmo_proc_in(void *self, DWORD idx, void *b, DWORD f, LONGLONG t, LONGLONG l) { (void)self; (void)idx; (void)b; (void)t; g_dmo_in_flags = f; g_dmo_in_tlen = l; return S_OK; }
+static HRESULT WINAPI mdmo_proc_out(void *self, DWORD f, DWORD c, void *b, DWORD *s) { (void)self; (void)c; (void)b; g_dmo_po_flags = f; if (s) *s = 0; return S_OK; }
 static HRESULT WINAPI mdmo_lock(void *self, LONG b) { (void)self; (void)b; return S_OK; }
 
 static const void *const k_mdmo_vtbl[] = {
@@ -514,6 +534,10 @@ static void test_dmowrapper(void)
             hr = ((PFN_FindPin)fv[10])(flt, L"in0", &in_pin);
             CHECK(hr == S_OK && in_pin != NULL, "FindPin(in0)");
             if (in_pin) {
+                /* EndOfStream while State_Stopped -> VFW_E_WRONG_STATE (0x80040227) */
+                typedef HRESULT (WINAPI *PFN_Eos)(void *);
+                void **pv = *(void ***)in_pin;
+                CHECK(((PFN_Eos)pv[14])(in_pin) == (HRESULT)0x80040227, "IPin::EndOfStream while stopped -> VFW_E_WRONG_STATE");
                 hr = IUnknown_QueryInterface((IUnknown *)in_pin, &k_IID_IMemInputPin, &mem_in);
                 CHECK(hr == S_OK && mem_in != NULL, "QI IMemInputPin on in0");
                 if (mem_in) {
@@ -527,7 +551,6 @@ static void test_dmowrapper(void)
                         void **av = *(void ***)alloc;
                         CHECK(((PFN_SetProps)av[3])(alloc, &req, &act) == S_OK, "IMemAllocator::SetProperties");
                     }
-                    IUnknown_Release((IUnknown *)mem_in);
                 }
                 IUnknown_Release((IUnknown *)in_pin);
             }
@@ -547,9 +570,26 @@ static void test_dmowrapper(void)
                 CHECK(((PFN_GetBuf)av[7])(alloc, &smp, NULL, NULL, 0) == (HRESULT)0x80040211, "Input allocator NOT committed by Pause()");
                 CHECK(((PFN_Commit)av[5])(alloc) == S_OK, "Commit input allocator");
                 CHECK(((PFN_GetBuf)av[7])(alloc, &smp, NULL, NULL, 0) == S_OK && smp != NULL, "GetBuffer succeeds without hanging");
+                if (smp && mem_in) {
+                    typedef HRESULT (WINAPI *PFN_SetTime)(void *, LONGLONG *, LONGLONG *);
+                    typedef HRESULT (WINAPI *PFN_SetLen)(void *, LONG);
+                    typedef HRESULT (WINAPI *PFN_Receive)(void *, void *);
+                    void **sv = *(void ***)smp;
+                    void **mv = *(void ***)mem_in;
+                    LONGLONG t0 = 1000;
+                    ((PFN_SetTime)sv[6])(smp, &t0, NULL);
+                    ((PFN_SetLen)sv[12])(smp, 16);
+                    g_dmo_in_flags = 0;
+                    g_dmo_in_tlen = -1;
+                    g_dmo_po_flags = 0;
+                    CHECK(((PFN_Receive)mv[6])(mem_in, smp) == S_OK, "IMemInputPin::Receive -> S_OK");
+                    CHECK((g_dmo_in_flags & 0x6u) == 0x6u && g_dmo_in_tlen == 1, "ProcessInput sets TIME|TIMELENGTH on VFW_S_NO_STOP_TIME");
+                    CHECK(g_dmo_po_flags == 1u, "ProcessOutput passes DMO_PROCESS_OUTPUT_DISCARD_WHEN_NO_BUFFER");
+                }
                 if (smp) IUnknown_Release((IUnknown *)smp);
                 IUnknown_Release((IUnknown *)alloc);
             }
+            if (mem_in) IUnknown_Release((IUnknown *)mem_in);
 
             /* Stop calls IMediaObject::Flush() and FreeStreamingResources() */
             g_dmo_flush = 0;

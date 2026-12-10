@@ -451,6 +451,20 @@ static inline bool sat_stream_vtable_ok(const void *pStm, size_t slot)
     return tt_peek_ptr((const char *)vptr + slot * sizeof(void *), &fn) && fn && tt_peek_u8(fn, &b);
 }
 
+static inline bool sat_unk_vtable_ok(const void *pUnk)
+{
+    void *vptr = nullptr;
+    if (!pUnk || !tt_peek_ptr(pUnk, &vptr) || !vptr) return false;
+    if (!tt_mem_readable(vptr, 3 * sizeof(void *))) return false;
+    for (size_t slot = 0; slot < 3; ++slot) {
+        void *fn = nullptr;
+        uint8_t b = 0;
+        if (!tt_peek_ptr((const char *)vptr + slot * sizeof(void *), &fn) || !fn || !tt_peek_u8(fn, &b))
+            return false;
+    }
+    return true;
+}
+
 struct VirtualStreamImpl final : IStream_sat {
     std::atomic<ULONG> ref_{1};
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
@@ -2285,7 +2299,7 @@ static HRESULT create_mime_html_protocol_agg(tt::IUnknown *pOuter, const GUID &r
     *ppv = nullptr;
     if (pOuter) {
         if (!(*piid == IID_IUnknown)) return (HRESULT)0x80040110; /* CLASS_E_NOAGGREGATION */
-        if (!sat_stream_vtable_ok(pOuter, 2)) return E_INVALIDARG;
+        if (!sat_unk_vtable_ok(pOuter)) return E_INVALIDARG;
     }
     MimeHtmlProtocolImpl *obj = new (std::nothrow) MimeHtmlProtocolImpl(pOuter);
     if (!obj) return E_OUTOFMEMORY;

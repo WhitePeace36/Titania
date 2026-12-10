@@ -5281,7 +5281,7 @@ public:
         LONG max_sz = sample_->GetSize();
         if (max_sz < 0 || cbLength > (DWORD)max_sz) return E_INVALIDARG;
         len_ = cbLength;
-        return sample_->SetActualDataLength((LONG)cbLength);
+        return S_OK;
     }
     HRESULT WINAPI GetMaxLength(DWORD *pcbMaxLength) override
     {
@@ -5321,6 +5321,8 @@ public:
     bool flushing_ = false;
     bool eos_ = false;
     bool stopping_ = false;
+    uint32_t snap_inflight_ = 0;
+    pthread_mutex_t state_lock_ = PTHREAD_MUTEX_INITIALIZER;
 
     DmoWrapperFilter() : SafeBaseFilter(CLSID_DMOWrapperFilter) {}
 
@@ -5330,15 +5332,18 @@ public:
         IMemInputPin_ *input;
         IMemAllocator_ *alloc;
     };
-    /* Copies raw output pin pointers under lock_ (without calling guest AddRef under lock_),
-     * then acquires COM refs outside lock_ only when caller holds non-stopped state so
-     * Disconnect() cannot race. */
+    /* Lock order: state_lock_ -> stream_lock_ -> lock_.
+     * Copies raw output pin pointers under lock_ while bumping snap_inflight_,
+     * acquires COM refs outside lock_ (avoiding re-entrancy deadlocks), then
+     * decrements snap_inflight_ and wakes any DmoOutPin::Disconnect() draining
+     * before it releases detached pin/allocator refs. */
     std::vector<OutPinSnap> snap_outputs(DWORD *out_count)
     {
         std::vector<OutPinSnap> res;
         DWORD nout = 0;
         {
             tt::ScopedLock l(lock_);
+            snap_inflight_++;
             for (ds::BasePin *p : pins_) {
                 if (p->dir_ == PINDIR_OUTPUT) {
                     auto *op = static_cast<ds::OutputPin *>(p);
@@ -5350,6 +5355,10 @@ public:
             if (s.peer) s.peer->AddRef();
             if (s.input) s.input->AddRef();
             if (s.alloc) s.alloc->AddRef();
+        }
+        {
+            tt::ScopedLock l(lock_);
+            if (--snap_inflight_ == 0) pthread_cond_broadcast(&cond_);
         }
         if (out_count) *out_count = nout;
         return res;
@@ -5364,13 +5373,59 @@ public:
         snaps.clear();
     }
 
-    /* Override Stop/Pause/Run directly: DmoWrapperFilter must NOT commit/decommit
-     * its input pin allocator (upstream owns that allocator), must propagate
-     * AllocateStreamingResources() failures without changing state, and must
+    /* Helper called with state_lock_ held by Pause() and Run(). */
+    HRESULT pause_locked()
+    {
+        {
+            tt::ScopedLock l(lock_);
+            if (!dmo_ && !inner_unk_) return E_FAIL;
+            if (state_ == State_Paused) return S_OK;
+            if (state_ != State_Stopped) {
+                state_ = State_Paused;
+                pthread_cond_broadcast(&cond_);
+                return S_OK;
+            }
+        }
+        HRESULT hr = with_dmo([](IMediaObject_ *mo) { return mo->AllocateStreamingResources(); });
+        if (hr < 0) return hr;
+        /* Commit output allocators before exposing State_Paused so an immediate
+         * Receive() sees committed output allocators; roll back on failure. */
+        std::vector<OutPinSnap> outs = snap_outputs(nullptr);
+        size_t committed = 0;
+        HRESULT commit_hr = S_OK;
+        for (; committed < outs.size(); ++committed) {
+            if (outs[committed].alloc) {
+                commit_hr = outs[committed].alloc->Commit();
+                if (commit_hr < 0) break;
+            }
+        }
+        if (commit_hr < 0) {
+            for (size_t j = 0; j < committed; ++j)
+                if (outs[j].alloc) outs[j].alloc->Decommit();
+            release_snaps(outs);
+            with_dmo([](IMediaObject_ *mo) { mo->FreeStreamingResources(); return S_OK; });
+            return commit_hr;
+        }
+        {
+            tt::ScopedLock l(lock_);
+            state_ = State_Paused;
+            stopping_ = false;
+            flushing_ = false;
+            eos_ = false;
+            pthread_cond_broadcast(&cond_);
+        }
+        release_snaps(outs);
+        return S_OK;
+    }
+
+    /* Override Stop/Pause/Run directly: serialize transitions under state_lock_,
+     * do NOT commit/decommit input pin allocator (upstream owns it), propagate
+     * AllocateStreamingResources()/Commit() failures without changing state, and
      * call Flush() + FreeStreamingResources() on Stop() after synchronizing with
      * any in-flight Receive() via stream_lock_. */
     HRESULT WINAPI Stop() override
     {
+        tt::ScopedLock sl(state_lock_);
         {
             tt::ScopedLock l(lock_);
             if (!dmo_ && !inner_unk_) return E_FAIL;
@@ -5379,8 +5434,6 @@ public:
             flushing_ = false;
             eos_ = false;
         }
-        /* state_ is still Paused/Running here so Disconnect() returns VFW_E_NOT_STOPPED
-         * while we snapshot & decommit output allocators outside lock_. */
         std::vector<OutPinSnap> outs = snap_outputs(nullptr);
         for (auto &s : outs) if (s.alloc) s.alloc->Decommit();
         release_snaps(outs);
@@ -5403,34 +5456,12 @@ public:
     }
     HRESULT WINAPI Pause() override
     {
-        {
-            tt::ScopedLock l(lock_);
-            if (!dmo_ && !inner_unk_) return E_FAIL;
-            if (state_ == State_Paused) return S_OK;
-            if (state_ != State_Stopped) {
-                state_ = State_Paused;
-                pthread_cond_broadcast(&cond_);
-                return S_OK;
-            }
-        }
-        HRESULT hr = with_dmo([](IMediaObject_ *mo) { return mo->AllocateStreamingResources(); });
-        if (hr < 0) return hr;
-        {
-            tt::ScopedLock l(lock_);
-            state_ = State_Paused;
-            stopping_ = false;
-            flushing_ = false;
-            eos_ = false;
-            pthread_cond_broadcast(&cond_);
-        }
-        /* state_ is now State_Paused so Disconnect() cannot race while committing output allocators. */
-        std::vector<OutPinSnap> outs = snap_outputs(nullptr);
-        for (auto &s : outs) if (s.alloc) s.alloc->Commit();
-        release_snaps(outs);
-        return S_OK;
+        tt::ScopedLock sl(state_lock_);
+        return pause_locked();
     }
     HRESULT WINAPI Run(REFERENCE_TIME start) override
     {
+        tt::ScopedLock sl(state_lock_);
         bool need_pause = false;
         {
             tt::ScopedLock l(lock_);
@@ -5439,7 +5470,7 @@ public:
             need_pause = (state_ == State_Stopped);
         }
         if (need_pause) {
-            HRESULT hr = Pause();
+            HRESULT hr = pause_locked();
             if (hr < 0) return hr;
         }
         {
@@ -5453,6 +5484,7 @@ public:
     HRESULT drain_outputs(const std::vector<OutPinSnap> &outs, DWORD nout)
     {
         if (nout == 0) return S_OK;
+        constexpr DWORD DMO_PROCESS_OUTPUT_DISCARD_WHEN_NO_BUFFER_ = 0x00000001u;
         constexpr DWORD DMO_OUTPUT_DATA_BUFFERF_SYNCPOINT_  = 0x00000001u;
         constexpr DWORD DMO_OUTPUT_DATA_BUFFERF_TIME_       = 0x00000002u;
         constexpr DWORD DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH_ = 0x00000004u;
@@ -5484,15 +5516,15 @@ public:
 
             DWORD status = 0;
             HRESULT po_hr = with_dmo([&](IMediaObject_ *mo) {
-                return mo->ProcessOutput(0, nout, bufs.data(), &status);
+                return mo->ProcessOutput(DMO_PROCESS_OUTPUT_DISCARD_WHEN_NO_BUFFER_, nout, bufs.data(), &status);
             });
 
             bool more = false;
             HRESULT deliver_hr = S_OK;
             if (po_hr >= 0) {
                 for (DWORD i = 0; i < nout; ++i) {
-                    if (bufs[i].dwStatus & DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE_) more = true;
                     if (!samples[i] || !wrappers[i] || !outs[i].input) continue;
+                    if (bufs[i].dwStatus & DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE_) more = true;
                     DWORD out_len = wrappers[i]->length();
                     if (out_len == 0) continue;
                     samples[i]->SetActualDataLength((LONG)out_len);
@@ -5502,6 +5534,8 @@ public:
                         REFERENCE_TIME t1 = (bufs[i].dwStatus & DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH_)
                             ? (t0 + bufs[i].rtTimelength) : (t0 + 1);
                         samples[i]->SetTime(&t0, (bufs[i].dwStatus & DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH_) ? &t1 : nullptr);
+                    } else {
+                        samples[i]->SetTime(nullptr, nullptr);
                     }
                     HRESULT rhr = outs[i].input->Receive(samples[i]);
                     if (rhr != S_OK && deliver_hr == S_OK) deliver_hr = rhr;
@@ -5560,11 +5594,9 @@ public:
         REFERENCE_TIME t0 = 0, t1 = 0, tlen = 0;
         if (sample->IsSyncPoint() == S_OK) in_flags |= DMO_INPUT_DATA_BUFFERF_SYNCPOINT_;
         HRESULT thr = sample->GetTime(&t0, &t1);
-        if (thr == S_OK) {
+        if (thr == S_OK || thr == (HRESULT)0x00040270 /* VFW_S_NO_STOP_TIME */) {
             in_flags |= DMO_INPUT_DATA_BUFFERF_TIME_ | DMO_INPUT_DATA_BUFFERF_TIMELENGTH_;
             tlen = t1 - t0;
-        } else if (thr == (HRESULT)0x00040270 /* VFW_S_NO_STOP_TIME */) {
-            in_flags |= DMO_INPUT_DATA_BUFFERF_TIME_;
         }
 
         hr = with_dmo([&](IMediaObject_ *mo) {
@@ -5616,6 +5648,7 @@ public:
         DWORD in_idx = 0, nout = 0;
         {
             tt::ScopedLock l(lock_);
+            if (state_ == State_Stopped || stopping_) { pthread_mutex_unlock(&stream_lock_); return VFW_E_WRONG_STATE; }
             if (flushing_) { pthread_mutex_unlock(&stream_lock_); return S_FALSE; }
             if (eos_) { pthread_mutex_unlock(&stream_lock_); return S_OK; }
             eos_ = true;
@@ -5670,7 +5703,7 @@ public:
         old_dmo.reset();
         if (iu) iu->Release();
     }
-    ~DmoWrapperFilter() { destroy(); }
+    ~DmoWrapperFilter() { destroy(); pthread_mutex_destroy(&state_lock_); }
 
     HRESULT query_extra(const GUID &iid, void **out) override
     {
@@ -5785,8 +5818,14 @@ public:
         DWORD sz = 0, align = 0;
         HRESULT hr = wrapper_->with_dmo([&](IMediaObject_ *mo) { return mo->GetOutputSizeInfo(stream_idx_, &sz, &align); });
         p->cBuffers = 1;
-        p->cbBuffer = (hr >= 0 && sz > 0) ? (LONG)sz : (mt_.lSampleSize ? (LONG)mt_.lSampleSize : 16384);
-        p->cbAlign = (hr >= 0 && align > 0) ? (LONG)align : 1;
+        LONG cb = 16384;
+        if (hr >= 0 && sz > 0)
+            cb = (LONG)(sz > (DWORD)INT32_MAX ? (DWORD)INT32_MAX : sz);
+        else if (mt_.lSampleSize > 0)
+            cb = (LONG)(mt_.lSampleSize > (ULONG)INT32_MAX ? (ULONG)INT32_MAX : mt_.lSampleSize);
+        if (cb < 16384) cb = 16384;
+        p->cbBuffer = cb;
+        p->cbAlign = (hr >= 0 && align > 0) ? (LONG)(align > (DWORD)INT32_MAX ? (DWORD)INT32_MAX : align) : 1;
         p->cbPrefix = 0;
     }
     HRESULT on_connect(IPin_ *peer) override
@@ -5802,12 +5841,29 @@ public:
     }
     HRESULT WINAPI Disconnect() override
     {
-        HRESULT hr = ds::OutputPin::Disconnect();
-        if (hr == S_OK) {
-            AM_MEDIA_TYPE empty{};
-            wrapper_->with_dmo([&](IMediaObject_ *mo) { return mo->SetOutputType(stream_idx_, &empty, 2 /* DMO_SET_TYPEF_CLEAR */); });
+        IMemAllocator_ *alloc = nullptr;
+        IMemInputPin_ *input = nullptr;
+        IPin_ *peer = nullptr;
+        {
+            tt::ScopedLock l(wrapper_->lock_);
+            if (wrapper_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
+            if (!peer_) return S_FALSE;
+            alloc = alloc_; alloc_ = nullptr;
+            input = input_; input_ = nullptr;
+            peer = peer_; peer_ = nullptr;
+            ds::mt_free(&mt_); memset(&mt_, 0, sizeof(mt_));
+            on_disconnect();
+            /* Wait for any snap_outputs() that observed the old pointers to finish AddRef()
+             * before releasing them outside lock_. */
+            while (wrapper_->snap_inflight_ > 0)
+                pthread_cond_wait(&wrapper_->cond_, &wrapper_->lock_);
         }
-        return hr;
+        if (alloc) { alloc->Decommit(); alloc->Release(); }
+        if (input) input->Release();
+        peer->Release();
+        AM_MEDIA_TYPE empty{};
+        wrapper_->with_dmo([&](IMediaObject_ *mo) { return mo->SetOutputType(stream_idx_, &empty, 2 /* DMO_SET_TYPEF_CLEAR */); });
+        return S_OK;
     }
     HRESULT query_extra(const GUID &iid, void **out) override
     {
