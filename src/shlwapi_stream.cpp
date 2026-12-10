@@ -380,9 +380,9 @@ static WINAPI HRESULT tt_SHReadDataBlockList(IStream_ *s, DBH **list)
         hr = s->Read(&size, sizeof size, &got);
         if (FAILED(hr) || got != sizeof size || !size) break;
         if (size > 0xffff) {
-            uint64_t pos;
-            if (SUCCEEDED(s->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos)) && pos >= 4)
-                s->Seek((int64_t)(pos - 4), 0 /* STREAM_SEEK_SET */, nullptr);
+            uint64_t pos = 0;
+            if (SUCCEEDED(s->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos)))
+                s->Seek(pos >= 4 ? (int64_t)(pos - 4) : 0, 0 /* STREAM_SEEK_SET */, nullptr);
             break;
         }
         if (size < sizeof(DBH)) continue;

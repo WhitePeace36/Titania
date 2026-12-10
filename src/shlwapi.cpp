@@ -161,13 +161,115 @@ static WINAPI WCHAR *tt_StrFormatKBSizeW(LONGLONG n, WCHAR *buf, UINT cap)
 }
 
 /* wnsprintf / wsprintf: the CRT formatter with a size limit (wsprintf: 1024 characters) */
-typedef int (WINAPI *vsnw_t)(WCHAR *, size_t, const WCHAR *, uint64_t *);   /* a Windows va_list points at the arguments */
-typedef int (WINAPI *vsna_t)(char *, size_t, const char *, uint64_t *);
+typedef int (CDECL *vsnw_t)(WCHAR *, size_t, const WCHAR *, uint64_t *);   /* a Windows va_list points at the arguments */
+typedef int (CDECL *vsna_t)(char *, size_t, const char *, uint64_t *);
+static WCHAR acp_byte_to_wchar(unsigned char b)
+{
+    typedef BOOL (WINAPI *lead_t)(BYTE);
+    typedef int (WINAPI *mb2wc_t)(UINT, DWORD, const char *, int, WCHAR *, int);
+    static void *lead_slot_, *mb_slot_;
+    lead_t const is_lead = (lead_t)tt_cached_builtin(&lead_slot_, "kernel32", "IsDBCSLeadByte");
+    mb2wc_t const mb2wc = (mb2wc_t)tt_cached_builtin(&mb_slot_, "kernel32", "MultiByteToWideChar");
+    if (is_lead && is_lead(b)) return 0;
+    WCHAR wc = 0;
+    char ch = (char)b;
+    if (mb2wc && mb2wc(0 /* CP_ACP */, 0, &ch, 1, &wc, 1) > 0) return wc;
+    return (WCHAR)b;
+}
 static WINAPI int tt_wvnsprintfW(WCHAR *buf, int cap, const WCHAR *fmt, uint64_t *ap)
 {
     static void *f_slot_; vsnw_t const f = (vsnw_t)tt_cached_builtin(&f_slot_, "msvcrt", "_vsnwprintf");
     if (!buf || cap <= 0 || !fmt) return -1;
-    int r = f(buf, (size_t)cap, fmt, ap);
+    bool has_narrow_char = false;
+    if (ap) {
+        for (const WCHAR *p = fmt; *p; p++) {
+            if (*p != '%') continue;
+            if (p[1] == '%') { p++; continue; }
+            const WCHAR *q = p + 1;
+            while (*q == '-' || *q == '+' || *q == ' ' || *q == '#' || *q == '0') q++;
+            if (*q == '*') q++; else while (*q >= '0' && *q <= '9') q++;
+            if (*q == '.') { q++; if (*q == '*') q++; else while (*q >= '0' && *q <= '9') q++; }
+            bool is_h = false, is_lw = false;
+            for (;;) {
+                if (*q == 'h') { is_h = true; q++; }
+                else if (*q == 'l' || *q == 'w') { is_lw = true; q++; }
+                else if (*q == 'I') { q++; if ((q[0] == '3' && q[1] == '2') || (q[0] == '6' && q[1] == '4')) q += 2; }
+                else if (*q == 'j' || *q == 'z' || *q == 't' || *q == 'L' || *q == 'T') q++;
+                else break;
+            }
+            if ((*q == 'C' && !is_lw) || (*q == 'c' && is_h)) { has_narrow_char = true; break; }
+            p = *q ? q : q - 1;
+        }
+    }
+    int r;
+    if (!has_narrow_char) {
+        r = f(buf, (size_t)cap, fmt, ap);
+    } else {
+        /* wsprintfW/wnsprintfW convert narrow %C/%hc using CP_ACP rather than CRT "C" locale. */
+        std::vector<WCHAR> fmt2;
+        std::vector<uint8_t> args2;
+        const uint8_t *src = (const uint8_t *)ap;
+        constexpr size_t kSlot = sizeof(void *);
+        auto copy_arg = [&](size_t bytes) {
+            size_t off = args2.size();
+            args2.resize(off + bytes);
+            memcpy(args2.data() + off, src, bytes);
+            src += bytes;
+        };
+        for (const WCHAR *p = fmt; *p; ) {
+            if (*p != '%') { fmt2.push_back(*p++); continue; }
+            if (p[1] == '%') { fmt2.push_back('%'); fmt2.push_back('%'); p += 2; continue; }
+            const WCHAR *spec_start = p;
+            const WCHAR *q = p + 1;
+            while (*q == '-' || *q == '+' || *q == ' ' || *q == '#' || *q == '0') q++;
+            if (*q == '*') { copy_arg(kSlot); q++; } else while (*q >= '0' && *q <= '9') q++;
+            if (*q == '.') { q++; if (*q == '*') { copy_arg(kSlot); q++; } else while (*q >= '0' && *q <= '9') q++; }
+            const WCHAR *len_start = q;
+            bool is_h = false, is_lw = false, is_64 = false;
+            for (;;) {
+                if (*q == 'h') { is_h = true; q++; }
+                else if (*q == 'l') {
+                    if (q[1] == 'l') { is_64 = true; q += 2; } else { is_lw = true; q++; }
+                } else if (*q == 'w') { is_lw = true; q++; }
+                else if (*q == 'I') {
+                    q++;
+                    if (q[0] == '6' && q[1] == '4') { is_64 = true; q += 2; }
+                    else if (q[0] == '3' && q[1] == '2') q += 2;
+                } else if (*q == 'j') { is_64 = true; q++; }
+                else if (*q == 'z' || *q == 't' || *q == 'L' || *q == 'T') q++;
+                else break;
+            }
+            WCHAR conv = *q;
+            if (!conv) { fmt2.insert(fmt2.end(), spec_start, q); p = q; break; }
+            if ((conv == 'C' && !is_lw) || (conv == 'c' && is_h)) {
+                uint32_t raw = 0;
+                memcpy(&raw, src, sizeof(raw));
+                src += kSlot;
+                uint64_t wval = acp_byte_to_wchar((unsigned char)(raw & 0xFFu));
+                size_t off = args2.size();
+                args2.resize(off + kSlot);
+                memcpy(args2.data() + off, &wval, kSlot);
+                fmt2.insert(fmt2.end(), spec_start, len_start);
+                fmt2.push_back('l');
+                fmt2.push_back('c');
+            } else {
+                bool is_flt = (conv == 'e' || conv == 'E' || conv == 'f' || conv == 'F' ||
+                               conv == 'g' || conv == 'G' || conv == 'a' || conv == 'A');
+                bool is_int = (conv == 'd' || conv == 'i' || conv == 'u' || conv == 'o' ||
+                               conv == 'x' || conv == 'X');
+                bool takes_arg = is_flt || is_int || conv == 'c' || conv == 'C' ||
+                                 conv == 's' || conv == 'S' || conv == 'p' || conv == 'n' || conv == 'Z';
+                if (takes_arg) {
+                    size_t arg_sz = (TT_64 || is_flt || (is_int && is_64)) ? 8 : 4;
+                    copy_arg(arg_sz);
+                }
+                fmt2.insert(fmt2.end(), spec_start, q + 1);
+            }
+            p = q + 1;
+        }
+        fmt2.push_back(0);
+        r = f(buf, (size_t)cap, fmt2.data(), args2.empty() ? ap : (uint64_t *)args2.data());
+    }
     if (r < 0 || r >= cap) { buf[cap - 1] = 0; return -1; }
     return r;
 }

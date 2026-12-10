@@ -683,7 +683,10 @@ static HRESULT parse_below(const Loc &base, const wstr &name, void *pbc, Pidl &o
             wstr rest = drive_root(name.substr(pos)), dir;
             bool drive = l.kind == Ns::Computer;
             if (!plain_path(rest) || (drive && !is_drive(rest))) return E_INVALIDARG;
-            if (!drive && !l.fs_path(dir)) return HR_FILE_NOT_FOUND;
+            if (!drive && !l.fs_path(dir))
+                return (l.kind == Ns::Virtual && l.guid == CLSID_Network_)
+                    ? (HRESULT)0x80070043 /* HRESULT_FROM_WIN32(ERROR_BAD_NET_NAME) */
+                    : HR_FILE_NOT_FOUND;
             Pidl p;
             HRESULT hr = parse_path(full_path(drive ? rest : join(dir, rest)), pbc, p);
             if (hr >= 0 && (p = below(p, dir)).size() <= 2) hr = E_INVALIDARG;

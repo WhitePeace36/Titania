@@ -89,6 +89,7 @@ TT_GUID(CLSID_WMAsfReader,            0x187463a0, 0x5bb7, 0x11d3, 0xac, 0xbe, 0x
 
 /* qcap (8) */
 TT_GUID(CLSID_AVICo,                  0xd76e2820, 0x1563, 0x11cf, 0xac, 0x98, 0x00, 0xaa, 0x00, 0x4c, 0x0f, 0xa9);
+TT_GUID(CLSID_AVIMIDIRender,          0x07b65360, 0xc445, 0x11ce, 0xaf, 0xde, 0x00, 0xaa, 0x00, 0x6c, 0x14, 0xf4);
 TT_GUID(CLSID_AudioRecord,            0xe30629d2, 0x27e5, 0x11ce, 0x87, 0x5d, 0x00, 0x60, 0x8c, 0xb7, 0x80, 0x66);
 TT_GUID(CLSID_AviDest,                0xe2510970, 0xf137, 0x11ce, 0x8b, 0x67, 0x00, 0xaa, 0x00, 0xa3, 0xf1, 0xa6);
 TT_GUID(CLSID_CaptureGraphBuilder,    0xbf87b6e0, 0x8c27, 0x11d0, 0xb3, 0xf0, 0x00, 0xaa, 0x00, 0x37, 0x61, 0xc5);
@@ -2081,13 +2082,15 @@ public:
                         if (friendly.empty()) friendly = inst;
                     }
                 } else {
-                    std::u16string tail = ds_prefix ? inst.substr(ds_off) : inst;
-                    for (const auto &d : ds_devs) {
-                        if (!d.name.empty() && (u16_ieq(tail, d.name.c_str()) || u16_ieq(inst, d.name.c_str()))) {
-                            matched_ds = true;
-                            ds_guid = d.guid;
-                            friendly = u"DirectSound: " + d.name;
-                            break;
+                    if (ds_prefix) {
+                        std::u16string tail = inst.substr(ds_off);
+                        for (const auto &d : ds_devs) {
+                            if (!d.name.empty() && u16_ieq(tail, d.name.c_str())) {
+                                matched_ds = true;
+                                ds_guid = d.guid;
+                                friendly = u"DirectSound: " + d.name;
+                                break;
+                            }
                         }
                     }
                     if (!matched_ds && u16_ieq(inst, u"Default DirectSound Device")) {
@@ -2106,6 +2109,138 @@ public:
                     props.push_back({ u"FriendlyName", VT_BSTR, inst, 0 });
                     props.push_back({ u"CLSID", VT_BSTR, guid_to_u16(CLSID_AudioRender), 0 });
                     props.push_back({ u"WaveOutId", VT_I4, {}, -1 });
+                } else {
+                    struct WO_CAPS { WORD wMid, wPid; UINT ver; WCHAR szPname[32]; DWORD fmt; WORD ch, rsv; DWORD sup; };
+                    typedef UINT (WINAPI *num_t)(void);
+                    typedef UINT (WINAPI *caps_t)(UINT_PTR, WO_CAPS *, UINT);
+                    typedef UINT (WINAPI *msg_t)(HANDLE, UINT, DWORD_PTR, DWORD_PTR);
+                    auto fn_num = (num_t)tt_builtin_lookup("winmm", "waveOutGetNumDevs");
+                    auto fn_caps = (caps_t)tt_builtin_lookup("winmm", "waveOutGetDevCapsW");
+                    auto fn_msg = (msg_t)tt_builtin_lookup("winmm", "waveOutMessage");
+                    bool is_wave_ep = inst.size() > 5 && u16_ieq(inst.substr(0, 5), u"wave:");
+                    std::u16string ep_want = is_wave_ep ? inst.substr(5) : std::u16string();
+                    UINT n = fn_num ? fn_num() : 0;
+                    for (UINT i = 0; i < n && i < 64 && fn_caps; ++i) {
+                        WO_CAPS caps{};
+                        if (fn_caps((UINT_PTR)i, &caps, sizeof(caps)) != 0) continue;
+                        caps.szPname[31] = 0;
+                        std::u16string pname((const char16_t *)caps.szPname);
+                        bool match = !is_wave_ep && u16_ieq(inst, pname.c_str());
+                        if (!match && is_wave_ep && fn_msg) {
+                            WCHAR ep[256] = {};
+                            if (fn_msg((HANDLE)(uintptr_t)i, 0x0811 /* DRV_QUERYFUNCTIONINSTANCEID */,
+                                       (DWORD_PTR)ep, sizeof(ep)) == 0) {
+                                ep[255] = 0;
+                                std::u16string eps((const char16_t *)ep);
+                                size_t pos = eps.find(u'}');
+                                if (pos != std::u16string::npos && pos + 2 <= eps.size() &&
+                                    u16_ieq(ep_want, eps.substr(pos + 2).c_str()))
+                                    match = true;
+                            }
+                        }
+                        if (match) {
+                            target = CLSID_AudioRender;
+                            props.push_back({ u"FriendlyName", VT_BSTR, pname, 0 });
+                            props.push_back({ u"CLSID", VT_BSTR, guid_to_u16(CLSID_AudioRender), 0 });
+                            props.push_back({ u"WaveOutId", VT_I4, {}, (LONG)i });
+                            break;
+                        }
+                    }
+                }
+            } else if (is_cm && cat == CLSID_AudioInputDeviceCategory) {
+                struct WI_CAPS { WORD wMid, wPid; UINT ver; WCHAR szPname[32]; DWORD fmt; WORD ch, rsv; };
+                typedef UINT (WINAPI *num_t)(void);
+                typedef UINT (WINAPI *caps_t)(UINT_PTR, WI_CAPS *, UINT);
+                typedef UINT (WINAPI *msg_t)(HANDLE, UINT, DWORD_PTR, DWORD_PTR);
+                auto fn_num = (num_t)tt_builtin_lookup("winmm", "waveInGetNumDevs");
+                auto fn_caps = (caps_t)tt_builtin_lookup("winmm", "waveInGetDevCapsW");
+                auto fn_msg = (msg_t)tt_builtin_lookup("winmm", "waveInMessage");
+                bool is_wave_ep = inst.size() > 5 && u16_ieq(inst.substr(0, 5), u"wave:");
+                std::u16string ep_want = is_wave_ep ? inst.substr(5) : std::u16string();
+                UINT n = fn_num ? fn_num() : 0;
+                for (UINT i = 0; i < n && i < 64 && fn_caps; ++i) {
+                    WI_CAPS caps{};
+                    if (fn_caps((UINT_PTR)i, &caps, sizeof(caps)) != 0) continue;
+                    caps.szPname[31] = 0;
+                    std::u16string pname((const char16_t *)caps.szPname);
+                    bool match = !is_wave_ep && u16_ieq(inst, pname.c_str());
+                    if (!match && is_wave_ep && fn_msg) {
+                        WCHAR ep[256] = {};
+                        if (fn_msg((HANDLE)(uintptr_t)i, 0x0811 /* DRV_QUERYFUNCTIONINSTANCEID */,
+                                   (DWORD_PTR)ep, sizeof(ep)) == 0) {
+                            ep[255] = 0;
+                            std::u16string eps((const char16_t *)ep);
+                            size_t pos = eps.find(u'}');
+                            if (pos != std::u16string::npos && pos + 2 <= eps.size() &&
+                                u16_ieq(ep_want, eps.substr(pos + 2).c_str()))
+                                match = true;
+                        }
+                    }
+                    if (match) {
+                        target = CLSID_AudioRecord;
+                        props.push_back({ u"FriendlyName", VT_BSTR, pname, 0 });
+                        props.push_back({ u"CLSID", VT_BSTR, guid_to_u16(CLSID_AudioRecord), 0 });
+                        props.push_back({ u"WaveInId", VT_I4, {}, (LONG)i });
+                        break;
+                    }
+                }
+            } else if (is_cm && cat == CLSID_MidiRendererCategory) {
+                if (u16_ieq(inst, u"Default MidiOut Device")) {
+                    target = CLSID_AVIMIDIRender;
+                    props.push_back({ u"FriendlyName", VT_BSTR, inst, 0 });
+                    props.push_back({ u"CLSID", VT_BSTR, guid_to_u16(CLSID_AVIMIDIRender), 0 });
+                    props.push_back({ u"MidiOutId", VT_I4, {}, -1 });
+                } else {
+                    struct MO_CAPS { WORD wMid, wPid; UINT ver; WCHAR szPname[32]; WORD tech, voices, notes, mask; DWORD sup; };
+                    typedef UINT (WINAPI *num_t)(void);
+                    typedef UINT (WINAPI *caps_t)(UINT_PTR, MO_CAPS *, UINT);
+                    auto fn_num = (num_t)tt_builtin_lookup("winmm", "midiOutGetNumDevs");
+                    auto fn_caps = (caps_t)tt_builtin_lookup("winmm", "midiOutGetDevCapsW");
+                    UINT n = fn_num ? fn_num() : 0;
+                    for (UINT i = 0; i < n && i < 64 && fn_caps; ++i) {
+                        MO_CAPS caps{};
+                        if (fn_caps((UINT_PTR)i, &caps, sizeof(caps)) != 0) continue;
+                        caps.szPname[31] = 0;
+                        std::u16string pname((const char16_t *)caps.szPname);
+                        if (u16_ieq(inst, pname.c_str())) {
+                            target = CLSID_AVIMIDIRender;
+                            props.push_back({ u"FriendlyName", VT_BSTR, pname, 0 });
+                            props.push_back({ u"CLSID", VT_BSTR, guid_to_u16(CLSID_AVIMIDIRender), 0 });
+                            props.push_back({ u"MidiOutId", VT_I4, {}, (LONG)i });
+                            break;
+                        }
+                    }
+                }
+            } else if (is_cm && cat == CLSID_VideoCompressorCategory && inst.size() == 4) {
+                struct ICINFO_P {
+                    DWORD dwSize, fccType, fccHandler, dwFlags, dwVersion, dwVersionICM;
+                    WCHAR szName[16], szDescription[128], szDriver[128];
+                };
+                typedef BOOL (WINAPI *icinfo_t)(DWORD, DWORD, ICINFO_P *);
+                auto fn_icinfo = (icinfo_t)tt_builtin_lookup("msvfw32", "ICInfo");
+                if (fn_icinfo) {
+                    for (DWORD idx = 0; idx < 256; ++idx) {
+                        ICINFO_P info{};
+                        info.dwSize = sizeof(info);
+                        if (!fn_icinfo(0x63646976u /* 'vidc' */, idx, &info)) break;
+                        char16_t fcc[5] = {
+                            (char16_t)(info.fccHandler & 0xFFu),
+                            (char16_t)((info.fccHandler >> 8) & 0xFFu),
+                            (char16_t)((info.fccHandler >> 16) & 0xFFu),
+                            (char16_t)((info.fccHandler >> 24) & 0xFFu),
+                            0
+                        };
+                        if (u16_ieq(inst, fcc)) {
+                            info.szDescription[127] = 0;
+                            std::u16string desc((const char16_t *)info.szDescription);
+                            if (desc.empty()) desc = fcc;
+                            target = CLSID_AVICo;
+                            props.push_back({ u"FriendlyName", VT_BSTR, desc, 0 });
+                            props.push_back({ u"CLSID", VT_BSTR, guid_to_u16(CLSID_AVICo), 0 });
+                            props.push_back({ u"FccHandler", VT_BSTR, fcc, 0 });
+                            break;
+                        }
+                    }
                 }
             }
         } else if (s.size() >= 88 && u16_ieq(s.substr(0, 12), u"@device:dmo:")) {

@@ -95,7 +95,7 @@ HRESULT return_string(DWORD flags, const wstr &s, WCHAR *out, DWORD *len)
         if (flags & ASSOCF_NOTRUNCATE) { if (*len) out[0] = 0; }
         else put(out, s.c_str(), s.size(), *len);
         *len = need;
-        return E_POINTER;
+        return (flags & ASSOCF_NOTRUNCATE) ? E_POINTER : (HRESULT)0x8007007A /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */;
     }
     put(out, s.c_str(), s.size(), need);
     *len = need;

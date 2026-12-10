@@ -143,27 +143,34 @@ static bool reg_str(HANDLE root, const std::u16string &sub, const char16_t *name
 }
 /* the verb a class runs: the one asked for, else the shell key's default (the first of a list that
  * exists), else "open", else the first verb (Windows' order) */
-static bool class_verb(HANDLE root, const std::u16string &base, const std::u16string &verb, std::u16string *cmd)
+static bool class_verb(HANDLE root, const std::u16string &base, const std::u16string &verb, std::u16string *cmd,
+                       std::u16string *verb_key_out = nullptr)
 {
     tt_reg_system reg_sys_;   /* the system's own lookup (titania.h) */
     std::u16string shell = base.empty() ? u"shell" : base + u"\\shell";
-    if (!verb.empty()) return reg_str(root, shell + u"\\" + verb + u"\\command", nullptr, cmd);
+    auto try_v = [&](const std::u16string &v) -> bool {
+        std::u16string vk = shell + u"\\" + v;
+        if (!reg_str(root, vk + u"\\command", nullptr, cmd)) return false;
+        if (verb_key_out) *verb_key_out = std::move(vk);
+        return true;
+    };
+    if (!verb.empty()) return try_v(verb);
     std::u16string def;
     if (reg_str(root, shell, nullptr, &def))
         for (size_t s = 0; s < def.size();) {
             size_t e = def.find_first_of(u", ", s);
             if (e == std::u16string::npos) e = def.size();
-            if (e > s && reg_str(root, shell + u"\\" + def.substr(s, e - s) + u"\\command", nullptr, cmd)) return true;
+            if (e > s && try_v(def.substr(s, e - s))) return true;
             s = e + 1;
         }
-    if (reg_str(root, shell + u"\\open\\command", nullptr, cmd)) return true;
+    if (try_v(u"open")) return true;
     HANDLE k;
     if (adv<rok_t>("RegOpenKeyExW")(root, (LPCWSTR)shell.c_str(), 0, 0x20019, &k)) return false;
     bool found = false;
     for (DWORD i = 0; !found; i++) {
         WCHAR name[256]; DWORD n = 256;
         if (adv<rek_t>("RegEnumKeyExW")(k, i, name, &n, nullptr, nullptr, nullptr, nullptr)) break;
-        found = reg_str(root, shell + u"\\" + std::u16string((const char16_t *)name) + u"\\command", nullptr, cmd);
+        found = try_v(std::u16string((const char16_t *)name));
     }
     adv<rck_t>("RegCloseKey")(k);
     return found;
@@ -201,7 +208,11 @@ static void split_params(const std::u16string &p, std::vector<std::u16string> *o
 /* HKCR, which is Windows' merged view of HKCU\Software\Classes over HKLM\Software\Classes (src/registry.cpp; review F5:
  * per-user protocol and file type registrations, as Discord, Epic or a per-user browser make them) */
 static bool cr_str(const std::u16string &sub, const char16_t *name, std::u16string *out) { return reg_str(HKCR_, sub, name, out); }
-static bool cr_verb(const std::u16string &cls, const std::u16string &verb, std::u16string *cmd) { return class_verb(HKCR_, cls, verb, cmd); }
+static bool cr_verb(const std::u16string &cls, const std::u16string &verb, std::u16string *cmd,
+                    std::u16string *verb_key_out = nullptr)
+{
+    return class_verb(HKCR_, cls, verb, cmd, verb_key_out);
+}
 
 /* what the directives of a verb's command stand for */
 struct ArgCtx { std::u16string file, params, dir; int show; };
@@ -422,6 +433,132 @@ static int program_class(const std::u16string &c)
     for (int i = 0; i < 5; i++) if (ieq(c, names[i]) || ieq(c, program_exts[i])) return i + 1;
     return 0;
 }
+static HANDLE WINAPI dde_shlexec_cb(UINT, UINT, HANDLE, HANDLE, HANDLE, HANDLE, ULONG_PTR, ULONG_PTR)
+{
+    return nullptr;
+}
+static std::u16string default_dde_app(const std::u16string &cmd)
+{
+    size_t i = 0;
+    while (i < cmd.size() && (cmd[i] == u' ' || cmd[i] == u'\t')) i++;
+    std::u16string exe;
+    if (i < cmd.size() && cmd[i] == u'"') {
+        size_t j = cmd.find(u'"', i + 1);
+        exe = (j == std::u16string::npos) ? cmd.substr(i + 1) : cmd.substr(i + 1, j - i - 1);
+    } else {
+        size_t j = cmd.find_first_of(u" \t", i);
+        exe = (j == std::u16string::npos) ? cmd.substr(i) : cmd.substr(i, j - i);
+    }
+    size_t sl = exe.find_last_of(u"\\/");
+    if (sl != std::u16string::npos) exe = exe.substr(sl + 1);
+    size_t dot = exe.rfind(u'.');
+    if (dot != std::u16string::npos) exe.resize(dot);
+    return exe;
+}
+static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb_key,
+                           const std::u16string &cmd, const ArgCtx &a, const std::u16string &verb)
+{
+    std::u16string dde_exec;
+    if (verb_key.empty() || !reg_str(verb_root, verb_key + u"\\ddeexec", nullptr, &dde_exec) || dde_exec.empty())
+        return run_command(e, cmd, a, verb);
+
+    std::u16string dde_app, dde_topic, dde_ifexec;
+    reg_str(verb_root, verb_key + u"\\ddeexec\\application", nullptr, &dde_app);
+    reg_str(verb_root, verb_key + u"\\ddeexec\\topic", nullptr, &dde_topic);
+    bool has_ifexec = reg_str(verb_root, verb_key + u"\\ddeexec\\ifexec", nullptr, &dde_ifexec) && !dde_ifexec.empty();
+    if (dde_app.empty()) dde_app = default_dde_app(cmd);
+    if (dde_topic.empty()) dde_topic = u"System";
+
+    typedef UINT (WINAPI *dde_init_t)(DWORD *, void *, DWORD, DWORD);
+    typedef BOOL (WINAPI *dde_uninit_t)(DWORD);
+    typedef HANDLE (WINAPI *dde_cstr_t)(DWORD, const char *, int);
+    typedef BOOL (WINAPI *dde_fstr_t)(DWORD, HANDLE);
+    typedef HANDLE (WINAPI *dde_conn_t)(DWORD, HANDLE, HANDLE, void *);
+    typedef BOOL (WINAPI *dde_disc_t)(HANDLE);
+    typedef HANDLE (WINAPI *dde_xact_t)(BYTE *, DWORD, HANDLE, HANDLE, UINT, UINT, DWORD, DWORD *);
+    auto fn_init = (dde_init_t)tt_builtin_lookup("user32", "DdeInitializeA");
+    auto fn_uninit = (dde_uninit_t)tt_builtin_lookup("user32", "DdeUninitialize");
+    auto fn_cstr = (dde_cstr_t)tt_builtin_lookup("user32", "DdeCreateStringHandleA");
+    auto fn_fstr = (dde_fstr_t)tt_builtin_lookup("user32", "DdeFreeStringHandle");
+    auto fn_conn = (dde_conn_t)tt_builtin_lookup("user32", "DdeConnect");
+    auto fn_disc = (dde_disc_t)tt_builtin_lookup("user32", "DdeDisconnect");
+    auto fn_xact = (dde_xact_t)tt_builtin_lookup("user32", "DdeClientTransaction");
+    if (!fn_init || !fn_uninit || !fn_cstr || !fn_fstr || !fn_conn || !fn_disc || !fn_xact)
+        return run_command(e, cmd, a, verb);
+
+    DWORD inst = 0;
+    if (fn_init(&inst, (void *)dde_shlexec_cb, 0x00000010u /* APPCMD_CLIENTONLY */, 0) != 0)
+        return 30; /* SE_ERR_DDEFAIL */
+
+    tt::U8 app8((const WCHAR *)dde_app.c_str());
+    tt::U8 top8((const WCHAR *)dde_topic.c_str());
+    HANDLE hsz_app = fn_cstr(inst, app8.c_str(), 1004 /* CP_WINANSI */);
+    HANDLE hsz_top = fn_cstr(inst, top8.c_str(), 1004 /* CP_WINANSI */);
+    auto send_exec = [&](HANDLE hconv, const std::u16string &tpl) -> bool {
+        std::u16string formatted = argify(tpl, a);
+        tt::U8 msg8((const WCHAR *)formatted.c_str());
+        DWORD res = 0;
+        HANDLE hret = fn_xact((BYTE *)msg8.c_str(), (DWORD)strlen(msg8.c_str()) + 1,
+                              hconv, nullptr, 0, 0x4050u /* XTYP_EXECUTE */, 5000, &res);
+        return hret != nullptr;
+    };
+
+    HANDLE hconv = (hsz_app && hsz_top) ? fn_conn(inst, hsz_app, hsz_top, nullptr) : nullptr;
+    if (hconv) {
+        bool ok = send_exec(hconv, dde_exec);
+        fn_disc(hconv);
+        fn_fstr(inst, hsz_app);
+        fn_fstr(inst, hsz_top);
+        fn_uninit(inst);
+        return ok ? 42 : 30;
+    }
+
+    /* No running DDE server yet: launch command, wait for idle, then connect and execute. */
+    SEIW e2 = *e;
+    e2.fMask |= SEE_MASK_NOCLOSEPROCESS;
+    e2.hProcess = nullptr;
+    int r = run_command(&e2, cmd, a, verb);
+    if (r <= 32) {
+        if (hsz_app) fn_fstr(inst, hsz_app);
+        if (hsz_top) fn_fstr(inst, hsz_top);
+        fn_uninit(inst);
+        return r;
+    }
+
+    HANDLE hproc = e2.hProcess;
+    if (hproc) {
+        typedef DWORD (WINAPI *wfii_t)(HANDLE, DWORD);
+        typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
+        typedef void (WINAPI *sleep_t)(DWORD);
+        auto fn_wfii = (wfii_t)tt_builtin_lookup("user32", "WaitForInputIdle");
+        auto fn_wfso = k32<wfso_t>("WaitForSingleObject");
+        auto fn_sleep = k32<sleep_t>("Sleep");
+        if (fn_wfii) fn_wfii(hproc, 5000);
+        for (int tries = 0; tries < 60 && !hconv && hsz_app && hsz_top; ++tries) {
+            hconv = fn_conn(inst, hsz_app, hsz_top, nullptr);
+            if (hconv) break;
+            if (fn_wfso && fn_wfso(hproc, 0) == 0 /* WAIT_OBJECT_0 */) break;
+            if (fn_sleep) fn_sleep(25);
+        }
+    }
+
+    bool ok = false;
+    if (hconv) {
+        ok = send_exec(hconv, has_ifexec ? dde_ifexec : dde_exec);
+        fn_disc(hconv);
+    }
+    if (hsz_app) fn_fstr(inst, hsz_app);
+    if (hsz_top) fn_fstr(inst, hsz_top);
+    fn_uninit(inst);
+    if (ok) {
+        if (e->fMask & SEE_MASK_NOCLOSEPROCESS) e->hProcess = hproc;
+        else if (hproc) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(hproc);
+        return 42;
+    }
+    if (hproc) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(hproc);
+    e->hProcess = nullptr;
+    return 30; /* SE_ERR_DDEFAIL */
+}
 static int shell_execute(SEIW *e)
 {
     /* no file name: the item lpIDList names (SEE_MASK_IDLIST / INVOKEIDLIST; audit2 3.5: "open the install folder"
@@ -487,17 +624,28 @@ static int shell_execute(SEIW *e)
     a.file = url ? encode_url(file) : file;
     /* the class: given (SEE_MASK_CLASSNAME/CLASSKEY), the URL's scheme, or the extension's ProgID
      * with the extension key itself as the fallback; HKCU\Software\Classes first */
-    std::u16string cmd;
+    std::u16string cmd, verb_key;
+    HANDLE verb_root = HKCR_;
     bool found = false;
     int prog = 0;
-    if (ckey) found = e->hkeyClass && class_verb(e->hkeyClass, u"", verb, &cmd);
-    else if (cls) { found = !cname.empty() && cr_verb(cname, verb, &cmd); if (!found && !url) prog = program_class(cname); }
-    else if (url) found = cr_verb(scheme_of(file), verb, &cmd);
-    else {
+    if (ckey) {
+        verb_root = e->hkeyClass;
+        found = e->hkeyClass && class_verb(e->hkeyClass, u"", verb, &cmd, &verb_key);
+    } else if (cls) {
+        if (!cname.empty()) {
+            std::u16string progid;
+            found = (cr_str(cname, nullptr, &progid) && !progid.empty() && cr_verb(progid, verb, &cmd, &verb_key)) ||
+                    cr_verb(cname, verb, &cmd, &verb_key);
+        }
+        if (!found && !url) prog = program_class(cname);
+    } else if (url) {
+        found = cr_verb(scheme_of(file), verb, &cmd, &verb_key);
+    } else {
         for (int i = 0; i < 5; i++) if (ieq(ext, program_exts[i])) prog = i + 1;
         if (!prog && !ext.empty()) {
             std::u16string progid;
-            found = (cr_str(ext, nullptr, &progid) && !progid.empty() && cr_verb(progid, verb, &cmd)) || cr_verb(ext, verb, &cmd);
+            found = (cr_str(ext, nullptr, &progid) && !progid.empty() && cr_verb(progid, verb, &cmd, &verb_key)) ||
+                    cr_verb(ext, verb, &cmd, &verb_key);
         }
     }
     if (prog) {   /* programs run as Windows processes; a Windows Installer package in msiexec.exe /i */
@@ -506,7 +654,7 @@ static int shell_execute(SEIW *e)
         if (!a.params.empty()) c += u" " + a.params;
         return run_command(e, c, a, verb, true);   /* the parameters as given: no directives, no expansion (review R1) */
     }
-    if (found) return run_command(e, cmd, a, verb);
+    if (found) return run_dde_command(e, verb_root, verb_key, cmd, a, verb);
     /* nothing registered: a URL scheme without a class, a class the program named or a verb other than
      * opening is Windows' "no association" (review F3); a document opens in the desktop's handler */
     if (url || cls || (!verb.empty() && !ieq(verb, "open") && !ieq(verb, "explore") && !ieq(verb, "edit"))) return 31;
@@ -521,7 +669,7 @@ static WINAPI BOOL tt_ShellExecuteExW(SEIW *e)
     e->hProcess = nullptr;
     int r = shell_execute(e);
     e->hInstApp = (HINSTANCE)(intptr_t)r;
-    if (r <= 32) { tt_set_last_error(r == 2 ? 2 : 1155 /* ERROR_NO_ASSOCIATION */); return FALSE; }
+    if (r <= 32) { tt_set_last_error(r == 2 ? 2 : r == 30 ? 1156 /* ERROR_DDE_FAIL */ : 1155 /* ERROR_NO_ASSOCIATION */); return FALSE; }
     return TRUE;
 }
 static WINAPI HINSTANCE tt_ShellExecuteW(HWND h, LPCWSTR op, LPCWSTR file, LPCWSTR par, LPCWSTR dir, int show)
