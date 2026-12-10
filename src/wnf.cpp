@@ -117,7 +117,7 @@ page *map_page()
         struct stat st;
         if (!fstat(fd, &st) && st.st_uid == getuid() && !(st.st_mode & 077) && ((size_t)st.st_size >= sizeof(page) || !ftruncate(fd, sizeof(page))))
             p = mmap(NULL, sizeof(page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        close(fd);   /* (the mapping keeps it; the session flock goes with the fd: a sweep may unlink the name, never the mapping) */
+        if (p == MAP_FAILED) close(fd);   /* (else open for good: its flock says the page is in use, xwindow.cpp's sweep) */
     }
     if (p != MAP_FAILED) {
         /* a table of another layout (another Titania version in the session): not ours to read; a private page */

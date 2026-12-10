@@ -8,7 +8,7 @@
  * D3D11), and it treats a window it cannot use as a fatal error.
  *
  * Titania keeps window state in the owning process (no server). What is shared:
- *   - the HWND table (/dev/shm/titania-<uid>-hwnd, per pid namespace: tt_session_shm_name): index -> owner pid, thread,
+ *   - the HWND table (/dev/shm/titania-<uid>-p<prefix>-hwnd, per prefix and pid namespace: tt_session_shm_name): index -> owner pid, thread,
  *     generation. HWND values are allocated from it, so they are unique in the session and
  *     IsWindow/GetWindowThreadProcessId on another process's window need no round trip;
  *   - queries (GetClientRect, styles, visibility, ...): asked from the owner through its handle
@@ -139,9 +139,11 @@ const int RESERVED_DESKTOP = 4;   /* GetDesktopWindow() is 0x10010 in every proc
  * live slots: the HWND table handed the index of a live window out again and the owner's next CreateWindow
  * replaced it (windows vanished: IsWindow false, ERROR_INVALID_WINDOW_HANDLE right after creation), while
  * pid 3 there was a kernel thread here and its slots were never freed. Processes of different pid namespaces
- * cannot signal each other either, so they share no HWNDs. The first namespace keeps the plain name. Without
- * a /proc of this namespace nothing is shared (bug: the plain name, which is the first namespace's). The
- * tables of namespaces that are gone are removed (from the first namespace, which sees every process). */
+ * cannot signal each other either, so they share no HWNDs. The first namespace's has no namespace in its name. Without
+ * a /proc of this namespace nothing is shared (bug: the plain name, which is the first namespace's). And one per prefix,
+ * as a prefix is a machine of its own (bug: EnumWindows gave windows, and process ids, of the other prefixes' programs,
+ * processes that do not exist). The tables of namespaces that are gone and of prefixes nothing runs in are removed
+ * (from the first namespace, which sees every process). */
 static void sweep_stale_tables(void);
 bool tt_session_shm_name(char *out, size_t n, const char *what, uint64_t *cookie)
 {
@@ -149,8 +151,10 @@ bool tt_session_shm_name(char *out, size_t n, const char *what, uint64_t *cookie
     if (ns <= 1 || !c) return false;
     if (cookie) *cookie = c;
     /* the first pid namespace has the fixed inode 0xEFFFFFFC (PROC_PID_INIT_INO) */
-    if (ns == 0xEFFFFFFCull) { snprintf(out, n, "/titania-%u-%s", (unsigned)getuid(), what); sweep_stale_tables(); }
-    else snprintf(out, n, "/titania-%u-pidns%llu-%s", (unsigned)getuid(), (unsigned long long)ns, what);
+    char pns[32] = "";
+    if (ns == 0xEFFFFFFCull) sweep_stale_tables();
+    else snprintf(pns, sizeof pns, "pidns%llu-", (unsigned long long)ns);
+    snprintf(out, n, "/titania-%u-%sp%016llx-%s", (unsigned)getuid(), pns, (unsigned long long)tt_prefix_hash(), what);
     return true;
 }
 /* A session table: opened (made when missing) with a shared flock held for the process's lifetime, so a sweep
@@ -170,7 +174,15 @@ int tt_session_shm_open(const char *name)
     }
     return -1;
 }
-/* /dev/shm/titania-<uid>-pidns<ino>-*: removed when no process of ours lives in that namespace any more and
+/* (dfd: /dev/shm) (unlinked under the lock: a new user reopens) */
+static void remove_unused_table(int dfd, const char *name)
+{
+    int fd = openat(dfd, name, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return;
+    if (!flock(fd, LOCK_EX | LOCK_NB)) unlinkat(dfd, name, 0);
+    close(fd);
+}
+/* /dev/shm/titania-<uid>-p<prefix>-*: removed when nobody holds the table's flock. /dev/shm/titania-<uid>-pidns<ino>-*: removed when no process of ours lives in that namespace any more and
  * nobody holds the table's flock (users of older builds hold none; they are seen in /proc unless not dumpable);
  * once per process, from the first namespace only */
 static void sweep_stale_tables(void)
@@ -178,10 +190,15 @@ static void sweep_stale_tables(void)
     static int done;
     if (__atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL)) return;
     char pre[48]; int pl = snprintf(pre, sizeof pre, "titania-%u-pidns", (unsigned)getuid());
+    char own[24]; snprintf(own, sizeof own, "p%016llx-", (unsigned long long)tt_prefix_hash());
     std::vector<unsigned long long> cand;
     if (DIR *d = opendir("/dev/shm")) {
         while (struct dirent *e = readdir(d)) {
-            if (strncmp(e->d_name, pre, (size_t)pl)) continue;
+            if (strncmp(e->d_name, pre, (size_t)pl)) {   /* pl - 5: past "titania-<uid>-" */
+                const char *t = e->d_name + pl - 5;
+                if (!strncmp(e->d_name, pre, (size_t)pl - 5) && *t == 'p' && strspn(t + 1, "0123456789abcdef") == 16 && t[17] == '-' && strncmp(t, own, 18)) remove_unused_table(dirfd(d), e->d_name);
+                continue;
+            }
             unsigned long long ino = strtoull(e->d_name + pl, NULL, 10);
             bool seen = false; for (auto c : cand) seen |= c == ino;
             if (ino && !seen) cand.push_back(ino);
@@ -205,10 +222,7 @@ static void sweep_stale_tables(void)
             char want[64]; int wl = snprintf(want, sizeof want, "%s%llu-", pre, ino);
             while (struct dirent *e = readdir(d)) {
                 if (strncmp(e->d_name, want, (size_t)wl)) continue;
-                int fd = openat(dirfd(d), e->d_name, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
-                if (fd < 0) continue;
-                if (!flock(fd, LOCK_EX | LOCK_NB)) unlinkat(dirfd(d), e->d_name, 0);   /* (unlinked under the lock: a new user reopens) */
-                close(fd);
+                remove_unused_table(dirfd(d), e->d_name);
             }
             closedir(d);
         }

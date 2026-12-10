@@ -196,11 +196,11 @@
 ## Windows of other processes
 
 - **Windows of other processes** (`src/xwindow.cpp`, `include/xwindow.h`): HWND values come from
-  a session-wide table in `/dev/shm/titania-<uid>-hwnd` (`-pidns<inode>-hwnd` outside the first pid namespace;
-  none without a /proc of the namespace) (index in the low word, generation in the high word, owner pid, a tag of
+  a table per prefix in `/dev/shm/titania-<uid>-p<prefix hash>-hwnd` (`-pidns<inode>-p<prefix hash>-hwnd` outside the first
+  pid namespace; none without a /proc of the namespace) (index in the low word, generation in the high word, owner pid, a tag of
   its start time and thread per slot; slot 0 holds the namespace instance, boot id and pid 1's start time, and a
   table inherited from a dead namespace with the same inode has its dead owners' slots freed when opened; the
-  first namespace removes the tables of namespaces that are gone), so an HWND names one window in every process and a
+  first namespace removes the tables of namespaces that are gone and of prefixes no process runs in), so an HWND names one window in every process and a
   stale handle never reaches the window that reused its slot. `IsWindow` and
   `GetWindowThreadProcessId` on another process's window read the table; `GetClientRect`,
   `GetWindowRect`, `ClientToScreen`, styles, visibility, `GetParent` and `MonitorFromWindow` ask

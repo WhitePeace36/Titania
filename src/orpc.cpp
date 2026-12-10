@@ -103,6 +103,12 @@ bool tt_tmp_private_dir(const char *name, char *out, size_t n)
 static char run_buf[400];
 static int run_state;   /* 0 not looked at, 1 usable, 2 refused */
 static pthread_mutex_t run_lock = PTHREAD_MUTEX_INITIALIZER;
+uint64_t tt_prefix_hash(void)
+{
+    uint64_t h = 1469598103934665603ull;
+    for (const char *p = tt_prefix ? tt_prefix : ""; *p; p++) h = (h ^ (unsigned char)*p) * 1099511628211ull;
+    return h;
+}
 /* <XDG_RUNTIME_DIR>/titania-<prefix hash>; without XDG_RUNTIME_DIR <TMPDIR or /tmp>/titania-<uid>/<prefix hash>.
  * Every level we make must be a private directory: in a shared /tmp another user could have made the
  * predictable name first or planted symlinks in it (review 103 F6). "": none is safe. */
@@ -112,8 +118,7 @@ const char *tt_prefix_run_dir(void)
     tt::ScopedLock l(run_lock);
     if (run_state) return run_state == 1 ? run_buf : "";
     const char *rt = getenv("XDG_RUNTIME_DIR");
-    uint64_t h = 1469598103934665603ull;
-    for (const char *p = tt_prefix ? tt_prefix : ""; *p; p++) h = (h ^ (unsigned char)*p) * 1099511628211ull;
+    uint64_t h = tt_prefix_hash();
     char b[400] = "";
     bool ok;
     if (rt && *rt) {
