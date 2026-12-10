@@ -1742,6 +1742,7 @@ run "shfileop (SHFileOperation: delete/rename/copy/move rules, FOF_FILESONLY, RE
 # review 227 H1: the $HOME guard, against a fake home only (a regression loses that, never the real one): HOME as its
 # real path, then through the alias home -> var/home (the Fedora Atomic layout); the prefix stays TITANIA_PREFIX
 run "shfileop guard (\$HOME, its ancestors and their linked spellings are never deleted or moved; fake HOME)" "SHFILEOP GUARD OK" sh -c "G='$PWD/$B/titania-test-home'; rm -rf \"\$G\" && mkdir -p \"\$G/var/home/u\" && echo canary > \"\$G/var/home/u/canary.txt\" && ln -s var/home \"\$G/home\" && for h in \"\$G/var/home/u\" \"\$G/home/u\"; do o=\$(HOME=\"\$h\" TITANIA_STRICT=1 XDG_DATA_HOME='$PWD/$B/titania-test-trash-guard' ../titania shfileop.exe guard \"Z:\$G\" 2>&1); echo \"\$o\"; echo \"\$o\" | grep -q '^SHFILEOP GUARD PASS' || exit 1; [ -f \"\$G/var/home/u/canary.txt\" ] || exit 1; done; echo SHFILEOP GUARD OK"
+run "delguard_590 (deletes that must not reach the user's files: cmd rd/del, DelNode, scrrun, SHFileOperation; [ ] and host names in FindFirstFile)" "DELGUARD OK" sh ../../tests/delguard_590.sh "$PWD/$B"
 par_group ""
 # ShellExecute opens documents and URLs in the desktop's handler: a stand-in xdg-open that logs its
 # arguments comes first on PATH (the tests never start the real one)
