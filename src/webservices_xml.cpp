@@ -5725,7 +5725,8 @@ static HRESULT write_struct_content(WS_XML_WRITER *writer, const WS_STRUCT_DESCR
             const WS_XML_STRING *itemNs = f->itemNs ? f->itemNs : (f->ns ? f->ns : &emptyNs);
             for (ULONG k = 0; k < count && arrPtr; ++k) {
                 WS_ELEMENT_DESCRIPTION ed{ (WS_XML_STRING *)itemLoc, (WS_XML_STRING *)itemNs, f->type, f->typeDescription };
-                WS_WRITE_OPTION wopt = itemPtr ? WS_WRITE_NILLABLE_POINTER : WS_WRITE_REQUIRED_VALUE;
+                WS_WRITE_OPTION wopt = itemPtr ? WS_WRITE_NILLABLE_POINTER
+                    : (f->type == WS_WSZ_TYPE ? WS_WRITE_REQUIRED_POINTER : WS_WRITE_REQUIRED_VALUE);
                 HRESULT hr = write_element_internal(writer, &ed, wopt, (const BYTE *)arrPtr + (size_t)k * slotSz, slotSz, error, recDepth + 1);
                 if (FAILED(hr)) return hr;
             }
@@ -5862,7 +5863,10 @@ static HRESULT write_content_value(WS_XML_WRITER *writer, WS_TYPE type, const vo
                     ULONG fsz = (uf->field.options & WS_FIELD_POINTER) ? (ULONG)sizeof(void *) : ws_type_size(uf->field.type, uf->field.typeDescription);
                     if (!field_in_bounds(ud->size, uf->field.offset, fsz)) return E_INVALIDARG;
                     WS_ELEMENT_DESCRIPTION ed{ uf->field.localName, uf->field.ns, uf->field.type, uf->field.typeDescription };
-                    WS_WRITE_OPTION wopt = (uf->field.options & WS_FIELD_POINTER) ? WS_WRITE_REQUIRED_POINTER : WS_WRITE_REQUIRED_VALUE;
+                    bool isPtr = ((uf->field.options & WS_FIELD_POINTER) != 0) || uf->field.type == WS_WSZ_TYPE;
+                    WS_WRITE_OPTION wopt = isPtr
+                        ? ((uf->field.options & WS_FIELD_NILLABLE) ? WS_WRITE_NILLABLE_POINTER : WS_WRITE_REQUIRED_POINTER)
+                        : ((uf->field.options & WS_FIELD_NILLABLE) ? WS_WRITE_NILLABLE_VALUE : WS_WRITE_REQUIRED_VALUE);
                     return write_element_internal(writer, &ed, wopt, (const BYTE *)src + uf->field.offset, fsz, error, recDepth + 1);
                 }
             }
