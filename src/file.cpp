@@ -567,6 +567,7 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
         if (a && !(a & 1 /* FILE_READ_DATA */)) { TT_TRACE("ReadFile(%p): handle without read access (%#x)\n", h, a); if (nread) *nread = 0; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     }
     if (ov) tt_overlapped_start(ov);
+    if (__builtin_expect(!ov && o->u.file.overlapped, 0) && fd > 2 && seekable(o.get(), fd)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* (no file pointer) */
     bool seek = ov && seekable(o.get(), fd);
     if (o->u.file.unbuffered && unbuffered_misaligned(fd, ov, n)) { if (nread) *nread = 0; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (io_locked(o.get(), fd, ov, seek, n, false, key)) { if (nread) *nread = 0; tt_set_last_error(ERROR_LOCK_VIOLATION); return FALSE; }
@@ -594,7 +595,11 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     if (ov && eof) { tt_set_last_error(o->u.file.overlapped ? 997 /* ERROR_IO_PENDING: completes with EOF (Windows 8+) */ : 38 /* ERROR_HANDLE_EOF */); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov) { return file_read(h, buf, n, nread, ov, 0); }
+static WINAPI BOOL tt_ReadFile(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov) 
+{
+    if (nread) *nread = 0;   /* also when it fails, as on Windows */
+    return file_read(h, buf, n, nread, ov, 0);
+}
 /* TITANIA_IO_URING=wfail + TITANIA_TEST_HOOKS=1 (as uring.cpp's): a regular file's write stops halfway, its rest fails
  * with ENOSPC */
 static bool sync_wfail_hook(void)
@@ -643,6 +648,7 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
         if (a && !(a & 6 /* FILE_WRITE_DATA | FILE_APPEND_DATA */)) { TT_TRACE("WriteFile(%p): handle without write access (%#x)\n", h, a); if (written) *written = 0; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     }
     if (ov) tt_overlapped_start(ov);
+    if (__builtin_expect(!ov && o->u.file.overlapped, 0) && fd > 2 && seekable(o.get(), fd)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* (no file pointer) */
     bool seek = ov && fd > 2 && seekable(o.get(), fd);
     if (o->u.file.unbuffered && unbuffered_misaligned(fd, ov, n)) { if (written) *written = 0; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (io_locked(o.get(), fd, ov, seek, n, true, key)) { if (written) *written = 0; tt_set_last_error(ERROR_LOCK_VIOLATION); return FALSE; }
@@ -671,7 +677,11 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
     if (pend) { if (written) *written = 0; tt_set_last_error(997 /* ERROR_IO_PENDING */); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERLAPPED *ov) { return file_write(h, buf, n, written, ov, 0); }
+static WINAPI BOOL tt_WriteFile(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERLAPPED *ov) 
+{
+    if (written) *written = 0;
+    return file_write(h, buf, n, written, ov, 0);
+}
 /* ReadFileEx/WriteFileEx: the completion routine runs as an APC in the calling thread's next
  * alertable wait (it used to be called before ReadFileEx returned); hEvent is the program's.
  * Files: io_uring when available (uring.cpp), else a positioned transfer now and the APC. A
@@ -976,13 +986,15 @@ static WINAPI NTSTATUS tt_NtWriteFile(HANDLE h, HANDLE ev, void *apc, void *apc_
         if (!file_probe_read_range(key, sizeof *key, &pst)) return pst;
         memcpy(&key_val, key, sizeof key_val);
     }
-    if (len && !file_probe_read_range(buf, len, &pst)) return pst;
     if (NTSTATUS est = nt_file_validate_event(ev, eobj)) return est;
+    if (eobj) tt_event_reset(eobj.get());
+    if (len && !file_probe_read_range(buf, len, &pst))   /* (a file's driver finds it out, not the system call) */
+        return fobj->type == TT_OBJ_FILE && !fobj->u.file.pipe && !fobj->u.file.sock ? (NTSTATUS)0xC00000E8 /* STATUS_INVALID_USER_BUFFER */ : pst;
+    if (has_off && off_val < -2) return (NTSTATUS)0xC000000D;
     OVERLAPPED ov; DWORD done = 0;
     NTSTATUS zs;
     if (!len && nt_comm_zero(fobj.get(), io, eobj.get(), has_off, off_val, true, &zs)) return zs;
     if (nt_asynchronous(fobj)) return nt_file_async(h, fobj.get(), eobj.get(), apc, apc_ctx, io, (void *)buf, len, has_off, off_val, key_val, true);
-    if (eobj) tt_event_reset(eobj.get());
     if (has_off && off_val == -1 && fobj->type == TT_OBJ_FILE && fobj->u.file.fd > 2) lseek(fobj->u.file.fd, 0, SEEK_END);
     OVERLAPPED *pov = nt_offset(has_off, off_val, &ov);
     tt::SyncIoBlock sb(io);
@@ -1011,6 +1023,7 @@ static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_c
     }
     if (len && !tt_probe_write_range(buf, len, &pst)) return pst;
     if (NTSTATUS est = nt_file_validate_event(ev, eobj)) return est;
+    if (has_off && off_val < 0 && off_val != -2 && fobj->type == TT_OBJ_FILE && !fobj->u.file.comm && !fobj->u.file.pipe && !fobj->u.file.sock) return (NTSTATUS)0xC000000D;
     OVERLAPPED ov; DWORD done = 0;
     NTSTATUS zs;
     if (!len && nt_comm_zero(fobj.get(), io, eobj.get(), has_off, off_val, false, &zs)) return zs;
