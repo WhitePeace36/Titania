@@ -198,7 +198,8 @@ extern "C" WINAPI HRESULT tt_VariantClear(VARIANT *v)
         default: break;
         }
     }
-    memset(v, 0, sizeof *v);
+    bool keep_array_payload = !(v->vt & VT_BYREF) && (v->vt & VT_ARRAY);
+    if (!keep_array_payload) memset(v, 0, sizeof *v);
     v->vt = VT_EMPTY;
     return S_OK;
 }
@@ -578,8 +579,10 @@ static WINAPI HRESULT tt_SafeArrayDestroy(SAFEARRAY *psa)
 static WINAPI SAFEARRAY *tt_SafeArrayCreateEx(VARTYPE vt, UINT dims, const SAFEARRAYBOUND *bounds, void *extra)
 {
     ULONG rsize = 0;
-    if (vt == VT_RECORD) {   /* records: the element size of the IRecordInfo in extra */
-        if (!extra || ((IRecordInfo *)extra)->GetSize(&rsize) < 0 || !rsize) return NULL;
+    if (vt == VT_RECORD) {   /* records: Win32 ignores GetSize's HRESULT and uses the returned size */
+        if (!extra) return NULL;
+        ((IRecordInfo *)extra)->GetSize(&rsize);
+        if (!rsize) return NULL;
     }
     if (!bounds || (!vt_elemsize(vt) && !rsize)) return NULL;
     SAFEARRAY *psa;
@@ -749,7 +752,7 @@ static WINAPI HRESULT tt_SafeArrayCopyData(SAFEARRAY *src, SAFEARRAY *dst)
     for (USHORT i = 0; i < src->cDims; i++) if (src->rgsabound[i].cElements != dst->rgsabound[i].cElements) return E_INVALIDARG;
     size_t bytes = 0;
     if (!sa_bytes(src, src->rgsabound[0].cElements, &bytes)) return E_INVALIDARG;
-    sa_clear_elements(dst);
+    if (!(dst->fFeatures & FADF_RECORD)) sa_clear_elements(dst);
     ULONG64 n = sa_count(src);
     if (!n) return S_OK;
     if (!src->pvData || !dst->pvData) return E_INVALIDARG;

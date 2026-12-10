@@ -2761,7 +2761,8 @@ namespace {
 struct CtlTypeDesc {
     VARTYPE vt = VT_EMPTY;
     HREFTYPE hreftype = 0;
-    std::vector<CtlTypeDesc> inner; /* 1 element for VT_PTR / VT_SAFEARRAY */
+    std::vector<CtlTypeDesc> inner; /* 1 element for VT_PTR / VT_SAFEARRAY / VT_CARRAY */
+    std::vector<SAFEARRAYBOUND> bounds; /* dimensions for VT_CARRAY */
 
     static CtlTypeDesc from_td(const TYPEDESC *td, int depth = 0)
     {
@@ -2781,13 +2782,15 @@ struct CtlTypeDesc {
         } else if (out.vt == VT_USERDEFINED) {
             out.hreftype = td->hreftype;
         } else if (out.vt == VT_CARRAY) {
-            /* Preserve element type as pointer to avoid invalid inline CARRAY in MSFT writer */
-            out.vt = VT_PTR;
-            if (td->lpadesc) out.inner.push_back(from_td(&td->lpadesc->tdescElem, depth + 1));
-            else {
+            if (td->lpadesc && td->lpadesc->cDims > 0) {
+                out.inner.push_back(from_td(&td->lpadesc->tdescElem, depth + 1));
+                USHORT nd = td->lpadesc->cDims > 64 ? 64 : td->lpadesc->cDims;
+                out.bounds.assign(td->lpadesc->rgbounds, td->lpadesc->rgbounds + nd);
+            } else {
                 CtlTypeDesc v;
                 v.vt = VT_VOID;
                 out.inner.push_back(v);
+                out.bounds.push_back(SAFEARRAYBOUND{ 1, 0 });
             }
         }
         return out;
@@ -2849,6 +2852,19 @@ static bool ctl_build_td(const CtlTypeDesc &src, TYPEDESC *dst, int depth = 0)
         sub->vt = VT_VOID;
         return true;
     }
+    if (src.vt == VT_CARRAY) {
+        size_t nd = src.bounds.empty() ? 1 : src.bounds.size();
+        size_t sz = sizeof(ARRAYDESC) + (nd - 1) * sizeof(SAFEARRAYBOUND);
+        ARRAYDESC *ad = (ARRAYDESC *)tt_heap_alloc(sz, true);
+        if (!ad) return false;
+        dst->lpadesc = ad;
+        ad->cDims = (USHORT)nd;
+        if (!src.bounds.empty()) memcpy(ad->rgbounds, src.bounds.data(), nd * sizeof(SAFEARRAYBOUND));
+        else ad->rgbounds[0] = SAFEARRAYBOUND{ 1, 0 };
+        if (!src.inner.empty()) return ctl_build_td(src.inner[0], &ad->tdescElem, depth + 1);
+        ad->tdescElem.vt = VT_VOID;
+        return true;
+    }
     if (src.vt == VT_USERDEFINED) dst->hreftype = src.hreftype;
     return true;
 }
@@ -2859,6 +2875,10 @@ static void ctl_free_td(TYPEDESC *td, int depth = 0)
         ctl_free_td(td->lptdesc, depth + 1);
         tt_heap_free(td->lptdesc);
         td->lptdesc = nullptr;
+    } else if (td->vt == VT_CARRAY && td->lpadesc) {
+        ctl_free_td(&td->lpadesc->tdescElem, depth + 1);
+        tt_heap_free(td->lpadesc);
+        td->lpadesc = nullptr;
     }
 }
 struct CtlVar {
@@ -2884,12 +2904,12 @@ static void ctl_put16(std::vector<uint8_t> &v, uint16_t x)
     v.resize(p + 2);
     memcpy(v.data() + p, &x, 2);
 }
-static int32_t ctl_encode_td(std::vector<uint8_t> &seg_td, const CtlTypeDesc &td, int depth = 0)
+static int32_t ctl_encode_td(std::vector<uint8_t> &seg_td, std::vector<uint8_t> &seg_arr, const CtlTypeDesc &td, int depth = 0)
 {
     VARTYPE b = (VARTYPE)(td.vt & VT_TYPEMASK);
     if (depth > 16) return (int32_t)(0x80000000u | (uint32_t)VT_VOID);
     if (b == VT_PTR || b == VT_SAFEARRAY) {
-        int32_t sub = !td.inner.empty() ? ctl_encode_td(seg_td, td.inner[0], depth + 1)
+        int32_t sub = !td.inner.empty() ? ctl_encode_td(seg_td, seg_arr, td.inner[0], depth + 1)
                                         : (int32_t)(0x80000000u | (uint32_t)VT_VOID);
         int32_t off = (int32_t)seg_td.size();
         ctl_put16(seg_td, b);
@@ -2905,10 +2925,26 @@ static int32_t ctl_encode_td(std::vector<uint8_t> &seg_td, const CtlTypeDesc &td
         return off;
     }
     if (b == VT_CARRAY) {
+        int32_t elem = !td.inner.empty() ? ctl_encode_td(seg_td, seg_arr, td.inner[0], depth + 1)
+                                         : (int32_t)(0x80000000u | (uint32_t)VT_VOID);
+        USHORT nd = td.bounds.empty() ? 1 : (USHORT)(td.bounds.size() > 64 ? 64 : td.bounds.size());
+        int32_t aoff = (int32_t)seg_arr.size();
+        ctl_put32(seg_arr, elem);
+        ctl_put16(seg_arr, nd);
+        ctl_put16(seg_arr, (uint16_t)(nd * 8u));
+        if (td.bounds.empty()) {
+            ctl_put32(seg_arr, 1);
+            ctl_put32(seg_arr, 0);
+        } else {
+            for (USHORT k = 0; k < nd; k++) {
+                ctl_put32(seg_arr, (int32_t)td.bounds[k].cElements);
+                ctl_put32(seg_arr, (int32_t)td.bounds[k].lLbound);
+            }
+        }
         int32_t off = (int32_t)seg_td.size();
-        ctl_put16(seg_td, VT_PTR);
+        ctl_put16(seg_td, VT_CARRAY);
         ctl_put16(seg_td, 0);
-        ctl_put32(seg_td, (int32_t)(0x80000000u | (uint32_t)VT_VOID));
+        ctl_put32(seg_td, aoff);
         return off;
     }
     return (int32_t)(0x80000000u | (uint32_t)b);
@@ -2940,7 +2976,7 @@ struct CreateTypeInfoView final : ITypeInfo2 {
     HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **) override { return (HRESULT)0x800288BD; }
     HRESULT WINAPI GetMops(MEMBERID memid, BSTR *out) override;
     HRESULT WINAPI GetContainingTypeLib(ITypeLib **out, UINT *idx) override;
-    void WINAPI ReleaseTypeAttr(TYPEATTR *p) override { if (p) tt_heap_free(p); }
+    void WINAPI ReleaseTypeAttr(TYPEATTR *p) override { if (p) { ctl_free_td(&p->tdescAlias); tt_heap_free(p); } }
     void WINAPI ReleaseFuncDesc(FUNCDESC *p) override;
     void WINAPI ReleaseVarDesc(VARDESC *p) override { if (p) tt_heap_free(p); }
     /* ITypeInfo2 */
@@ -3345,26 +3381,87 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
 HRESULT WINAPI CreateTypeInfoView::QueryInterface(const GUID &iid, void **out) { return parent->QueryInterface(iid, out); }
 ULONG WINAPI CreateTypeInfoView::AddRef() { return parent->AddRef(); }
 ULONG WINAPI CreateTypeInfoView::Release() { return parent->Release(); }
+static void ctl_td_layout(CreateTypeInfoView *view, int syskind, const CtlTypeDesc &td, ULONG *out_size, WORD *out_align, int depth = 0)
+{
+    ULONG ptr_sz = (syskind == 3 /* SYS_WIN64 */) ? 8u : 4u;
+    *out_size = 0; *out_align = 0;
+    if (depth > 16) return;
+    switch (td.vt & VT_TYPEMASK) {
+    case VT_I1: case VT_UI1: *out_size = 1; *out_align = 1; break;
+    case VT_I2: case VT_UI2: case VT_BOOL: *out_size = 2; *out_align = 2; break;
+    case VT_I4: case VT_UI4: case VT_R4: case VT_ERROR: case VT_INT: case VT_UINT: case VT_HRESULT:
+        *out_size = 4; *out_align = 4; break;
+    case VT_R8: case VT_CY: case VT_DATE: case VT_I8: case VT_UI8:
+        *out_size = 8; *out_align = 4; break;
+    case VT_DECIMAL: *out_size = 16; *out_align = 4; break;
+    case VT_VARIANT: *out_size = (ptr_sz == 8u) ? 24u : 16u; *out_align = 4; break;
+    case VT_BSTR: case VT_DISPATCH: case VT_UNKNOWN: case VT_PTR: case VT_SAFEARRAY: case VT_LPSTR: case VT_LPWSTR:
+        *out_size = ptr_sz; *out_align = 4; break;
+    case VT_VOID: *out_size = 0; *out_align = 0; break;
+    case VT_CARRAY: {
+        ULONG es = 0; WORD ea = 0;
+        if (!td.inner.empty()) ctl_td_layout(view, syskind, td.inner[0], &es, &ea, depth + 1);
+        uint64_t total = es;
+        for (const SAFEARRAYBOUND &b : td.bounds) {
+            if (b.cElements > 0 && total > 0xFFFFFFFFull / b.cElements) { total = 0; break; }
+            total *= b.cElements;
+        }
+        *out_size = (ULONG)total;
+        *out_align = ea;
+        break;
+    }
+    case VT_USERDEFINED: {
+        if (view) {
+            ITypeInfo *ref = nullptr;
+            if (view->GetRefTypeInfo(td.hreftype, &ref) >= 0 && ref) {
+                TYPEATTR *ra = nullptr;
+                if (ref->GetTypeAttr(&ra) >= 0 && ra) {
+                    *out_size = ra->cbSizeInstance;
+                    *out_align = ra->cbAlignment;
+                    ref->ReleaseTypeAttr(ra);
+                }
+                ref->Release();
+            }
+        }
+        break;
+    }
+    default: break;
+    }
+}
+static int ctl_lib_syskind(CreateTypeInfo2Impl *ti);
+
 HRESULT WINAPI CreateTypeInfoView::GetTypeAttr(TYPEATTR **out)
 {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
     TYPEATTR *ta = (TYPEATTR *)tt_heap_alloc(sizeof(TYPEATTR), true);
     if (!ta) return E_OUTOFMEMORY;
-    tt::ScopedLock l(parent->lock);
-    ta->guid = parent->guid;
-    ta->typekind = parent->tkind;
-    ta->cFuncs = (WORD)parent->funcs.size();
-    ta->cVars = (WORD)parent->vars.size();
-    ta->cImplTypes = (WORD)parent->impls.size();
-    ta->wMajorVerNum = parent->major;
-    ta->wMinorVerNum = parent->minor;
-    ta->wTypeFlags = parent->flags;
-    ta->cbAlignment = parent->align;
-    ta->cbSizeInstance = (parent->tkind == 3 || parent->tkind == 4) ? (ULONG)sizeof(void *) : 0;
-    ta->tdescAlias.vt = parent->alias_td.vt;
-    ta->memidConstructor = -1;
-    ta->memidDestructor = -1;
+    int tkind = 0;
+    CtlTypeDesc alias_copy;
+    {
+        tt::ScopedLock l(parent->lock);
+        ta->guid = parent->guid;
+        ta->typekind = tkind = parent->tkind;
+        ta->cFuncs = (WORD)parent->funcs.size();
+        ta->cVars = (WORD)parent->vars.size();
+        ta->cImplTypes = (WORD)parent->impls.size();
+        ta->wMajorVerNum = parent->major;
+        ta->wMinorVerNum = parent->minor;
+        ta->wTypeFlags = parent->flags;
+        ta->cbAlignment = parent->align;
+        alias_copy = parent->alias_td;
+        ta->memidConstructor = -1;
+        ta->memidDestructor = -1;
+    }
+    int sk = ctl_lib_syskind(parent);
+    if (tkind == 3 /* TKIND_INTERFACE */ || tkind == 4 /* TKIND_DISPATCH */) {
+        ta->cbSizeInstance = (sk == 3 /* SYS_WIN64 */) ? 8u : 4u;
+    } else if (tkind == 6 /* TKIND_ALIAS */) {
+        ctl_td_layout(this, sk, alias_copy, &ta->cbSizeInstance, &ta->cbAlignment);
+        if (!ctl_build_td(alias_copy, &ta->tdescAlias)) { ReleaseTypeAttr(ta); return E_OUTOFMEMORY; }
+    } else {
+        ta->tdescAlias.vt = alias_copy.vt;
+    }
     *out = ta;
     return S_OK;
 }
@@ -3650,7 +3747,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
             return a;
         };
 
-        std::vector<uint8_t> seg_impinfo, seg_impfiles, seg_reftab, seg_guid, seg_name, seg_str, seg_td, seg_cd;
+        std::vector<uint8_t> seg_impinfo, seg_impfiles, seg_reftab, seg_guid, seg_name, seg_str, seg_td, seg_arr, seg_cd;
         uint32_t nnames = 0, nchars = 0;
 
         auto add_guid = [&](const GUID &g) -> int32_t {
@@ -3780,7 +3877,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
                 uint16_t rec_len = (uint16_t)(24 + nopt_dw * 4 + (has_defs ? nargs * 4 : 0) + nargs * 12);
                 int32_t fk = (f.funckind & 7) | ((f.invkind & 0xF) << 3) | ((f.callconv & 0xF) << 8) | (has_defs ? 0x1000 : 0);
                 ctl_put32(recs, (int32_t)rec_len);
-                ctl_put32(recs, ctl_encode_td(seg_td, f.ret_td));
+                ctl_put32(recs, ctl_encode_td(seg_td, seg_arr, f.ret_td));
                 ctl_put32(recs, (int32_t)f.flags);
                 ctl_put16(recs, (uint16_t)f.oVft);
                 ctl_put16(recs, 0);
@@ -3800,7 +3897,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
                 }
                 for (uint16_t pi = 0; pi < nargs; pi++) {
                     const auto &p = f.params[pi];
-                    ctl_put32(recs, ctl_encode_td(seg_td, p.td));
+                    ctl_put32(recs, ctl_encode_td(seg_td, seg_arr, p.td));
                     ctl_put32(recs, add_name(p.name));
                     ctl_put32(recs, (int32_t)p.flags);
                 }
@@ -3815,7 +3912,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
                 else if (v.helpctx != 0) nopt_dw = 1;
                 uint16_t rec_len = (uint16_t)(20 + nopt_dw * 4);
                 ctl_put32(recs, (int32_t)rec_len);
-                ctl_put32(recs, ctl_encode_td(seg_td, v.td));
+                ctl_put32(recs, ctl_encode_td(seg_td, seg_arr, v.td));
                 ctl_put32(recs, (int32_t)v.flags);
                 ctl_put16(recs, (uint16_t)v.varkind);
                 ctl_put16(recs, 0);
@@ -3836,14 +3933,31 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
             }
 
             uint8_t *ti = seg_ti.data() + i * 0x64;
-            int32_t kind_word = (t->tkind & 0xF) | ((t->align & 0x1F) << 11);
+            ULONG inst_size = (t->tkind == 3 || t->tkind == 4) ? ((syskind == 3 /* SYS_WIN64 */) ? 8u : 4u) : 0u;
+            WORD ti_align = t->align;
+            if (t->tkind == 6 /* TKIND_ALIAS */) {
+                if (t->alias_td.vt == VT_USERDEFINED) {
+                    /* Resolve local hreftype directly without re-locking lib->lock */
+                    if ((t->alias_td.hreftype & 1u) == 0) {
+                        size_t ref_i = t->alias_td.hreftype / 0x64u;
+                        if (ref_i < types.size()) {
+                            CreateTypeInfo2Impl *rt = types[ref_i];
+                            inst_size = (rt->tkind == 3 || rt->tkind == 4) ? ((syskind == 3) ? 8u : 4u) : 0u;
+                            ti_align = rt->align;
+                        }
+                    }
+                } else {
+                    ctl_td_layout(nullptr, syskind, t->alias_td, &inst_size, &ti_align);
+                }
+            }
+            int32_t kind_word = (t->tkind & 0xF) | ((ti_align & 0x1F) << 11);
             int32_t cel = (int32_t)((t->funcs.size() & 0xFFFF) | ((t->vars.size() & 0xFFFF) << 16));
             int32_t ver = (int32_t)((uint32_t)t->major | ((uint32_t)t->minor << 16));
             int32_t neg1 = -1;
             int32_t dt1 = -1;
             uint16_t nimpl = 0;
             if (t->tkind == 6 /* TKIND_ALIAS */) {
-                dt1 = ctl_encode_td(seg_td, t->alias_td);
+                dt1 = ctl_encode_td(seg_td, seg_arr, t->alias_td);
             } else if (t->tkind == 5 /* TKIND_COCLASS */ && !t->impls.empty()) {
                 dt1 = (int32_t)seg_reftab.size();
                 nimpl = (uint16_t)std::min<size_t>(t->impls.size(), 0xFFFFu);
@@ -3873,6 +3987,8 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
             uint16_t vft = (uint16_t)(t->funcs.size() * sizeof(void *));
             memcpy(ti + 0x4C, &nimpl, 2);
             memcpy(ti + 0x4E, &vft, 2);
+            int32_t sz32 = (int32_t)inst_size;
+            memcpy(ti + 0x50, &sz32, 4);
             memcpy(ti + 0x54, &dt1, 4);
         }
 
@@ -3947,6 +4063,7 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
         write_seg(7 /* S_NAME */, seg_name);
         write_seg(8 /* S_STRING */, seg_str);
         write_seg(9 /* S_TYPEDESC */, seg_td);
+        write_seg(10 /* S_ARRAYDESC */, seg_arr);
         write_seg(11 /* S_CUSTDATA */, seg_cd);
 
         char *u = tt_w2u(file_path.c_str(), -1);
@@ -3961,6 +4078,21 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
         return ok ? S_OK : (HRESULT)0x80028029;
     }
 };
+
+static int ctl_lib_syskind(CreateTypeInfo2Impl *ti)
+{
+    CreateTypeLib2Impl *lib = nullptr;
+    {
+        tt::ScopedLock l(ti->lock);
+        lib = ti->owner;
+        if (lib && !lib->try_addref()) lib = nullptr;
+    }
+    if (!lib) return 1 /* SYS_WIN32 */;
+    int sk = 1;
+    { tt::ScopedLock ll(lib->lock); sk = lib->syskind; }
+    lib->Release();
+    return sk;
+}
 
 HRESULT WINAPI CreateTypeInfoView::GetDocumentation(MEMBERID memid, BSTR *pName, BSTR *pDoc, DWORD *pHelp, BSTR *pHelpFile)
 {

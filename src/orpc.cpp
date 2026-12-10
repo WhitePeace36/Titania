@@ -739,7 +739,7 @@ void oneway(DWORD pid, uint32_t type, uint64_t oid, uint32_t method, uint32_t au
 struct ProxyMgr;
 /* an interface of a proxy/stub DLL: ndr_itf is the DLL's proxy (aggregated by the manager), ndr_buf its IRpcProxyBuffer */
 struct ProxyItf { void **vtbl; ProxyMgr *mgr; const Iface *desc; GUID iid; void *ndr_itf = nullptr; tt::IUnknown *ndr_buf = nullptr; };
-struct ProxyMgr { void **vtbl; LONG refs; DWORD pid; uint64_t oid; pthread_mutex_t lock; std::vector<ProxyItf *> itfs; };
+struct ProxyMgr { void **vtbl; LONG refs; DWORD pid; uint64_t oid; long apt; pthread_mutex_t lock; std::vector<ProxyItf *> itfs; };
 pthread_mutex_t prox_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<ProxyMgr *> proxies;   /* under prox_lock */
 
@@ -914,7 +914,15 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
         for (const ObjRef &ref : exported) unexport_ref(ref, self->mgr->pid);
     else st = rpc(self->mgr->pid, w, M_CALL, self->mgr->oid, self->iid, idx, 0, &h, &r, nullptr);
     if (own_buf) { if (w.b.capacity() <= (1u << 20)) w.b.swap(tc->buf); tc->buf_busy = false; }
-    if (err < 0) return (uintptr_t)(intptr_t)err;
+    if (err < 0) {
+        for (uint16_t i = 0; i < m.n; i++) {   /* out-only pointers come back cleared */
+            const Param &p = m.p[i];
+            if (!p.in && p.out && p.t->kind == K_PTR && p.t->sub && *(void **)(args + p.off) &&
+                tt_mem_writable(*(void **)(args + p.off), p.t->sub->mem))
+                memset(*(void **)(args + p.off), 0, p.t->sub->mem);
+        }
+        return (uintptr_t)(intptr_t)err;
+    }
     if (st < 0) {
         for (uint16_t i = 0; i < m.n; i++) {   /* out-only pointers come back cleared */
             const Param &p = m.p[i];
@@ -1472,9 +1480,9 @@ void serve(Conn &c, DWORD client)
 
 namespace {
 __thread long export_apt_override = -2;   /* set while a class object is exported for its registering apartment */
-ProxyMgr *find_proxy_locked(DWORD pid, uint64_t oid)
+ProxyMgr *find_proxy_locked(DWORD pid, uint64_t oid, long apt)
 {
-    for (ProxyMgr *m : proxies) if (m->pid == pid && m->oid == oid) return m;
+    for (ProxyMgr *m : proxies) if (m->pid == pid && m->oid == oid && m->apt == apt) return m;
     return nullptr;
 }
 }
@@ -1553,34 +1561,38 @@ void own_qi(void *a) { OwnQi &q = *(OwnQi *)a; q.hr = q.u->QueryInterface(q.iid,
 HRESULT orpc::import_itf(const ObjRef &ref, const GUID &iid, void **out, DWORD from)
 {
     *out = nullptr;
+    long cur_apt = tt_com_apartment();
     if (ref.pid == (DWORD)getpid()) {   /* our own object came back */
         pthread_mutex_lock(&exp_lock);
         Export *e = find_export_locked(ref.oid);
         if (!e) { pthread_mutex_unlock(&exp_lock); return CO_E_OBJNOTCONNECTED_; }
-        hold_locked(e);
-        OwnQi q{ e->identity, iid, out, E_NOINTERFACE };
-        pthread_mutex_unlock(&exp_lock);
-        /* bug (review 103 F7): QueryInterface ran under exp_lock, on this thread whatever the object's
-         * apartment: now outside the lock, in its apartment */
-        HRESULT hr = run_in(e->apt, own_qi, &q);
-        if (hr >= 0) hr = q.hr;
-        pthread_mutex_lock(&exp_lock);
-        if (!(ref.flags & (REF_NOREF | REF_TABLE)) && !e->disconnected) {
-            DWORD bucket = (ref.flags & REF_UNCLAIMED) ? 0 : (ref.flags & REF_SENDER) ? from : (DWORD)getpid();
-            int32_t &r = refs_of(e, bucket);
-            if (r > 0) { r--; e->total--; }   /* the reference the data carried; the hold keeps total above 0 */
+        if (e->apt == cur_apt) {
+            hold_locked(e);
+            OwnQi q{ e->identity, iid, out, E_NOINTERFACE };
+            pthread_mutex_unlock(&exp_lock);
+            /* bug (review 103 F7): QueryInterface ran under exp_lock, on this thread whatever the object's
+             * apartment: now outside the lock, in its apartment */
+            HRESULT hr = run_in(e->apt, own_qi, &q);
+            if (hr >= 0) hr = q.hr;
+            pthread_mutex_lock(&exp_lock);
+            if (!(ref.flags & (REF_NOREF | REF_TABLE)) && !e->disconnected) {
+                DWORD bucket = (ref.flags & REF_UNCLAIMED) ? 0 : (ref.flags & REF_SENDER) ? from : (DWORD)getpid();
+                int32_t &r = refs_of(e, bucket);
+                if (r > 0) { r--; e->total--; }   /* the reference the data carried; the hold keeps total above 0 */
+            }
+            unhold_locked(e);
+            return hr;
         }
-        unhold_locked(e);
-        return hr;
+        pthread_mutex_unlock(&exp_lock);
     }
     ProxyMgr *m;
     bool fresh = false;
     {
         tt::ScopedLock l(prox_lock);
-        m = find_proxy_locked(ref.pid, ref.oid);
+        m = find_proxy_locked(ref.pid, ref.oid, cur_apt);
         if (m) mgr_addref(m);
         else if (!(ref.flags & REF_NOREF)) {
-            m = new ProxyMgr{ ident_vtbl, 1, ref.pid, ref.oid, PTHREAD_MUTEX_INITIALIZER, {} };
+            m = new ProxyMgr{ ident_vtbl, 1, ref.pid, ref.oid, cur_apt, PTHREAD_MUTEX_INITIALIZER, {} };
             proxies.push_back(m);
             fresh = true;
         }
@@ -1926,6 +1938,19 @@ HRESULT tt_orpc_export_class(tt::IUnknown *obj, const GUID &iid, DWORD dest, lon
     export_apt_override = apt;
     HRESULT hr = export_itf(obj, iid, dest, out);
     export_apt_override = -2;
+    return hr;
+}
+
+/* Cross-apartment in-process typelib/PSOAInterface proxy via ORPC loopback */
+HRESULT tt_orpc_wrap_inproc(tt::IUnknown *itf, long src_apt, const GUID &iid, void **out)
+{
+    const orpc::Iface *d = orpc::lookup(iid);
+    if (!d || !d->proxyable) return E_NOINTERFACE;
+    orpc::ObjRef ref;
+    HRESULT hr = tt_orpc_export_class(itf, iid, 0, src_apt, &ref);
+    if (hr < 0) return hr;
+    hr = orpc::import_itf(ref, iid, out);
+    if (hr < 0) orpc::drop_ref(ref);
     return hr;
 }
 

@@ -241,8 +241,8 @@ public:
     HRESULT WINAPI Enum(BOOL, IEnumMoniker **out) override { return enum_atomic_moniker_m(out, E_INVALIDARG); }
     HRESULT WINAPI Reduce(IBindCtx *bc, DWORD, IMoniker **left, IMoniker **out) override
     {
-        (void)left;
-        if (!bc || !out) return E_INVALIDARG;
+        (void)bc; (void)left;
+        if (!out) return E_INVALIDARG;
         this->AddRef();
         *out = static_cast<IMoniker *>(this);
         return MK_S_REDUCED_TO_SELF;
@@ -526,6 +526,14 @@ public:
         if (!left) return E_INVALIDARG;
         return left->BindToObject(bc, nullptr, IID_IOleItemContainer, (void **)c);
     }
+    static DWORD item_bind_speed(IBindCtx *bc)
+    {
+        BIND_OPTS3 o = {};
+        o.cbStruct = sizeof o;
+        if (!bc || bc->GetBindOptions(&o) < 0 || o.dwTickCountDeadline == 0)
+            return 1 /* BINDSPEED_INDEFINITE */;
+        return o.dwTickCountDeadline < 2500 ? 3 /* BINDSPEED_IMMEDIATE */ : 2 /* BINDSPEED_MODERATE */;
+    }
     HRESULT WINAPI BindToObject(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
     {
         if (!out) return E_INVALIDARG;
@@ -534,10 +542,7 @@ public:
         IOleItemContainer *c;
         HRESULT hr = container(bc, left, &c);
         if (hr < 0) return hr;
-        BIND_OPTS3 o = {};
-        o.cbStruct = sizeof o;
-        bc->GetBindOptions(&o);
-        hr = c->GetObject((WCHAR *)item.c_str(), o.dwTickCountDeadline ? 1 /* BINDSPEED_MODERATE */ : 3 /* INDEFINITE */, bc, iid, out);
+        hr = c->GetObject((WCHAR *)item.c_str(), item_bind_speed(bc), bc, iid, out);
         c->Release();
         return hr;
     }
@@ -585,8 +590,12 @@ public:
         IOleItemContainer *c;
         HRESULT hr = container(bc, left, &c);
         if (hr < 0) return hr;
-        hr = c->ParseDisplayName(bc, name, eaten, out);
+        IParseDisplayName *pdn = nullptr;
+        hr = c->GetObject((WCHAR *)item.c_str(), item_bind_speed(bc), bc, IID_IParseDisplayName, (void **)&pdn);
         c->Release();
+        if (hr < 0 || !pdn) return hr;
+        hr = pdn->ParseDisplayName(bc, name, eaten, out);
+        pdn->Release();
         return hr;
     }
     HRESULT get_comparison_data(BYTE *data, ULONG max, ULONG *got)
@@ -755,6 +764,11 @@ public:
         CompositeMoniker *c = new CompositeMoniker();
         for (size_t i = 0; i + 1 < parts.size(); i++) { parts[i]->AddRef(); c->parts.push_back(parts[i]); }
         return c;
+    }
+    HRESULT WINAPI Reduce(IBindCtx *bc, DWORD how, IMoniker **left, IMoniker **out) override
+    {
+        if (!bc || !out) return E_INVALIDARG;
+        return MonikerBase<CompositeMoniker>::Reduce(bc, how, left, out);
     }
     HRESULT WINAPI BindToObject(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
     {

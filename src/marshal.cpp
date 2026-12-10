@@ -115,6 +115,17 @@ void safe_release(tt::IUnknown *u)
     tt_seh_guard(release_thunk, u, av_filter, nullptr, &code);
 }
 
+}   /* namespace */
+extern HRESULT tt_orpc_wrap_inproc(tt::IUnknown *itf, long src_apt, const GUID &iid, void **out);
+static WINAPI HRESULT tt_CoGetPSClsid(const GUID *iid, GUID *clsid);
+namespace {
+bool is_typelib_ps(const GUID &iid)
+{
+    static const GUID CLSID_PSOAInterface_m = { 0x00020424, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+    static const GUID CLSID_PSDispatch_m    = { 0x00020420, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+    GUID ps{};
+    return tt_CoGetPSClsid(&iid, &ps) >= 0 && (ps == CLSID_PSOAInterface_m || ps == CLSID_PSDispatch_m);
+}
 HRESULT wrap_cross_apt_proxy(tt::IUnknown *itf, long src_apt, const GUID &iid, void **out);
 
 class StdMarshal final : public tt::Com<StdMarshal, IMarshal_> {
@@ -153,6 +164,7 @@ public:
             if (hr < 0) orpc::drop_ref(d.ref);
             return hr;
         }
+        if (apt > 0 && apt == cur_apt && is_typelib_ps(iid)) orpc::prepare_apartment();
         tt::IUnknown *itf = nullptr;
         HRESULT hr = src->QueryInterface(iid, (void **)&itf);
         if (hr < 0) return hr;
@@ -552,25 +564,30 @@ struct InprocProxyManager {
 HRESULT wrap_cross_apt_proxy(tt::IUnknown *itf, long src_apt, const GUID &iid, void **out)
 {
     long dst_apt = tt_com_apartment();
-    if (src_apt >= 0 && dst_apt >= 0 && src_apt != dst_apt &&
-        (iid == IID_IUnknown || iid == IID_IClassFactory_m)) {
-        tt::IUnknown *got = nullptr;
-        HRESULT hr = itf->QueryInterface(iid, (void **)&got);
-        if (hr < 0 || !got) return hr < 0 ? hr : E_NOINTERFACE;
-        IClassFactory_m *cf_ref = nullptr;
-        if (iid == IID_IClassFactory_m) {
-            got->AddRef();
-            cf_ref = static_cast<IClassFactory_m *>(got);
+    if (src_apt >= 0 && dst_apt >= 0 && src_apt != dst_apt) {
+        if (iid == IID_IUnknown || iid == IID_IClassFactory_m) {
+            tt::IUnknown *got = nullptr;
+            HRESULT hr = itf->QueryInterface(iid, (void **)&got);
+            if (hr < 0 || !got) return hr < 0 ? hr : E_NOINTERFACE;
+            IClassFactory_m *cf_ref = nullptr;
+            if (iid == IID_IClassFactory_m) {
+                got->AddRef();
+                cf_ref = static_cast<IClassFactory_m *>(got);
+            }
+            auto *pm = new (std::nothrow) InprocProxyManager(got, cf_ref, src_apt);
+            if (!pm) {
+                if (cf_ref) cf_ref->Release();
+                got->Release();
+                return E_OUTOFMEMORY;
+            }
+            hr = pm->qi(iid, out);
+            pm->release();
+            return hr;
         }
-        auto *pm = new (std::nothrow) InprocProxyManager(got, cf_ref, src_apt);
-        if (!pm) {
-            if (cf_ref) cf_ref->Release();
-            got->Release();
-            return E_OUTOFMEMORY;
+        if (is_typelib_ps(iid)) {
+            HRESULT phr = tt_orpc_wrap_inproc(itf, src_apt, iid, out);
+            if (phr >= 0) return phr;
         }
-        hr = pm->qi(iid, out);
-        pm->release();
-        return hr;
     }
     return itf->QueryInterface(iid, out);
 }
@@ -1081,7 +1098,6 @@ static WINAPI HRESULT tt_CoMarshalInterface(IStream_ *st, const GUID *iid, tt::I
     tt::IUnknown *probe = nullptr;
     HRESULT hr = unk->QueryInterface(local_iid, (void **)&probe);   /* E_NOINTERFACE before anything is written */
     if (hr < 0) return hr;
-    probe->Release();
     IMarshal_ *m = marshaller_for(unk);
     ObjrefCustom h = { OBJREF_SIGNATURE, OBJREF_CUSTOM, local_iid, {}, 0, 0 };
     hr = m->GetUnmarshalClass(local_iid, unk, ctx, pvctx, flags, &h.clsid);
@@ -1089,6 +1105,7 @@ static WINAPI HRESULT tt_CoMarshalInterface(IStream_ *st, const GUID *iid, tt::I
     if (hr >= 0) hr = write_all(st, &h, sizeof h);
     if (hr >= 0) hr = m->MarshalInterface(st, local_iid, unk, ctx, pvctx, flags);
     m->Release();
+    probe->Release();
     if (hr < 0) return hr;
     uint64_t end = tell(st);
     h.size = (end >= start && end - start >= sizeof h) ? (DWORD)(end - start - sizeof h) : 0;   /* the size goes in once the data is written */

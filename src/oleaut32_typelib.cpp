@@ -886,6 +886,32 @@ HRESULT WINAPI TypeInfoImpl::GetTypeAttr(TYPEATTR **out)
     a->cbSizeVft = vft; a->cbAlignment = t->align; a->wTypeFlags = flags;
     if (iface_view) a->wTypeFlags = (WORD)(flags | TYPEFLAG_FOLEAUTOMATION);
     a->wMajorVerNum = t->major; a->wMinorVerNum = t->minor;
+    if (kind == TKIND_ALIAS) {
+        if (TT_64 && lib->L.syskind == 1 /* SYS_WIN32 */) {
+            VARTYPE avt = (VARTYPE)(t->alias.vt & VT_TYPEMASK);
+            if (avt == VT_BSTR || avt == VT_DISPATCH || avt == VT_UNKNOWN || avt == VT_PTR ||
+                avt == VT_SAFEARRAY || avt == VT_LPSTR || avt == VT_LPWSTR) {
+                a->cbSizeInstance = sizeof(void *);
+                a->cbAlignment = sizeof(void *);
+            } else if (avt == VT_VARIANT) {
+                a->cbSizeInstance = sizeof(VARIANT);
+                a->cbAlignment = sizeof(void *);
+            } else if (avt == VT_R8 || avt == VT_CY || avt == VT_DATE || avt == VT_I8 || avt == VT_UI8 || avt == VT_DECIMAL) {
+                a->cbAlignment = sizeof(void *);
+            } else if (avt == VT_USERDEFINED) {
+                ITypeInfo *ref = nullptr;
+                TYPEATTR *ra = nullptr;
+                if (GetRefTypeInfo(t->alias.hreftype, &ref) >= 0 && ref) {
+                    if (ref->GetTypeAttr(&ra) >= 0 && ra) {
+                        a->cbSizeInstance = ra->cbSizeInstance;
+                        a->cbAlignment = ra->cbAlignment;
+                        ref->ReleaseTypeAttr(ra);
+                    }
+                    ref->Release();
+                }
+            }
+        }
+    }
     uint8_t *p = (uint8_t *)a + al(sizeof(TYPEATTR));
     td_copy(a->tdescAlias, t->alias, p);
     *out = a;
@@ -1561,6 +1587,7 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
         }
         return DISP_E_MEMBERNOTFOUND;
     }
+    if (id >= 0 && (f->flags & 1 /* FUNCFLAG_FRESTRICTED */)) return DISP_E_MEMBERNOTFOUND;
     if (ti->kind == TKIND_DISPATCH || f->funckind == FUNC_DISPATCH) {   /* a dispinterface: through the object's IDispatch */
         IDispatch *d = nullptr;
         if (((tt::IUnknown *)inst)->QueryInterface(IID_IDispatch_, (void **)&d) < 0 || !d) return DISP_E_MEMBERNOTFOUND;
@@ -2044,7 +2071,7 @@ static WINAPI HRESULT tt_DispGetParam(DISPPARAMS *dp, UINT pos, VARTYPE vt, VARI
     }
     if (!res) { if (argerr) *argerr = 0; return E_INVALIDARG; }
     HRESULT hr = tt_VariantChangeType(res, &dp->rgvarg[idx], 0, vt);
-    if ((hr == DISP_E_TYPEMISMATCH || hr == DISP_E_OVERFLOW) && argerr) *argerr = (UINT)idx;
+    if ((hr == DISP_E_TYPEMISMATCH || hr == DISP_E_OVERFLOW || hr == DISP_E_BADVARTYPE) && argerr) *argerr = (UINT)idx;
     return hr;
 }
 
