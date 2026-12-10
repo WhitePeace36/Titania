@@ -688,7 +688,7 @@ _SKIP_FUNC_NAMES = frozenset((
 
 _FUNC_DEF_RE = re.compile(
     r'^[ \t]*(?:(?:extern[ \t]+"C"|__attribute__[ \t]*\(\((?:[^()]|\([^()]*\))*\)\)|'
-    r'\[\[[^\]]*\]\]|[\w:*&<>]+)[ \t]+)+[*&]*([A-Za-z_~][\w:~]*)[ \t]*\(([^;{}]*)\)'
+    r'\[\[[^\]]*\]\]|[\w:*&<>]+)(?:[ \t]+(?:\n[ \t]*)?|\n[ \t]*))+[*&]*([A-Za-z_~][\w:~]*)[ \t]*\(([^;{}]*)\)'
     r'(?:[ \t]*(?:const|override|final|noexcept))*\s*\{',
     re.MULTILINE,
 )
@@ -825,8 +825,7 @@ class CodeCache:
                 raw = self.raw(rel)
                 if "TT_EXPORTS" not in raw:
                     continue
-                cached_st = self._stripped.get(rel)
-                src_text = cached_st if cached_st is not None else raw
+                src_text = self.stripped(rel)
                 macros: Optional[Dict[str, str]] = None
                 for m in _TT_EXPORTS_START_RE.finditer(src_text):
                     if m.group(1):
@@ -840,8 +839,6 @@ class CodeCache:
                     open_p = src_text.find("(", m.start())
                     end_p = _extract_balanced_parens(src_text, open_p)
                     blk = src_text[m.start():end_p]
-                    if cached_st is None and ("/*" in blk or "//" in blk):
-                        blk = strip_comments_preserve_lines(blk)
                     blocks.append((rel, dll, m.start(), blk))
             self._tt_export_blocks = blocks
         return self._tt_export_blocks
@@ -1591,7 +1588,9 @@ def check_refguid_null_ub(files: Sequence[Tuple[str, str]], cache: "CodeCache") 
 
 _FAKE_OK_WINAPI_RE = re.compile(r'\b(?:WINAPI|__stdcall|STDMETHODCALLTYPE|APIENTRY|STDAPI|STDAPICALLTYPE)\b')
 _FAKE_OK_RET_RE = re.compile(r'\breturn\s+(?:S_OK|TRUE)\s*;')
-_FAKE_OK_WORK_RE = re.compile(r'\b(?:for|while|switch|do|new|delete)\b|->')
+_FAKE_OK_WORK_RE = re.compile(
+    r'\b(?:for|while|switch|do|new|delete)\b|->|\+\+|--|[+\-*/%&|^]=|<<=|>>='
+)
 _FAKE_OK_CALL_RE = re.compile(r'\b([A-Za-z_]\w*)\s*\(')
 _FAKE_OK_ASSIGN_RE = re.compile(
     r'(?:^|[;{}])\s*(?:if\s*\([^;{}]*\)\s*)?(\*?\s*[A-Za-z_]\w*(?:\[\d+\])?)\s*=(?!=)\s*([^;]+);'
@@ -1643,7 +1642,9 @@ def check_fake_ok_null_out(files: Sequence[Tuple[str, str]], cache: "CodeCache")
                     non_zero = True
                     break
                 pm = re.match(r'^\*\s*([A-Za-z_]\w*)$', lhs)
-                if pm and rhs in ("nullptr", "NULL") and re.search(rf'\*\s*{pm.group(1)}\b', fn.params):
+                if pm and rhs in ("nullptr", "NULL") and re.search(
+                    rf'\*\s*(?:const\s+|restrict\s+|__restrict\s+)*{pm.group(1)}\b', fn.params
+                ):
                     null_out_param = pm.group(1)
             if null_out_param and not non_zero:
                 qual = _qualify_func_name(no_str, fn)
@@ -1664,9 +1665,29 @@ def check_fake_ok_null_out(files: Sequence[Tuple[str, str]], cache: "CodeCache")
 # Check 13: Unchecked pointer dereference in TT_EXPORTS WINAPI functions
 # ---------------------------------------------------------------------------
 
-_PTR_PARAM_RE = re.compile(r'\*\s*(?:const\s+|restrict\s+|__restrict\s+)*([A-Za-z_]\w*)\s*(?:,|$)')
+_PTR_TYPEDEF_RE = (
+    r'\b(?:const\s+)?(?:'
+    r'LP(?:C?(?:STR|WSTR|TSTR|OLESTR|VOID|BYTE|CHAR|WCHAR|CH|WCH|WORD|DWORD|BOOL|INT|UINT|LONG|ULONG|'
+    r'RECT|POINT|SIZE|MSG|GUID|CLSID|IID|HANDLE|HWND|HMODULE|SYSTEMTIME|FILETIME|OVERLAPPED|'
+    r'SECURITY_ATTRIBUTES|CRITICAL_SECTION|STARTUPINFO[AW]?|PROCESS_INFORMATION|'
+    r'WNDCLASS(?:EX)?[AW]?|LOGFONT[AW]?|TEXTMETRIC[AW]?|BITMAPINFO(?:HEADER)?|WAVEFORMATEX|'
+    r'PAINTSTRUCT|MEMORYSTATUS(?:EX)?|SYSTEM_INFO|LARGE_INTEGER|ULARGE_INTEGER|'
+    r'WIN32_FIND_DATA[AW]?|OSVERSIONINFO[AW]?|BY_HANDLE_FILE_INFORMATION|DCB|COMMTIMEOUTS|'
+    r'WSADATA|SOCKADDR|HOSTENT|OFSTRUCT|DEVMODE[AW]?|VARIANT|PROPVARIANT|STGMEDIUM|FORMATETC|'
+    r'STATSTG|SAFEARRAY|UNKNOWN|DISPATCH|SIZE_T|THREAD_START_ROUTINE))'
+    r'|P(?:C?(?:VOID|BYTE|CHAR|UCHAR|WCHAR|STR|WSTR|TSTR|WORD|DWORD|BOOL|INT|UINT|LONG|ULONG|'
+    r'LONGLONG|ULONGLONG|DWORD_PTR|UINT_PTR|SIZE_T|HANDLE|HWND|HMODULE|RECT|POINT|SIZE|MSG|'
+    r'GUID|CLSID|IID|LARGE_INTEGER|ULARGE_INTEGER|UNICODE_STRING|ANSI_STRING|'
+    r'OBJECT_ATTRIBUTES|IO_STATUS_BLOCK|CLIENT_ID|CONTEXT|EXCEPTION_RECORD|'
+    r'RTL_CRITICAL_SECTION|SID|ACL|SECURITY_DESCRIPTOR))'
+    r')_?\b'
+)
+_PTR_PARAM_RE = re.compile(
+    rf'(?:\*|{_PTR_TYPEDEF_RE})\s*(?:const\s+|restrict\s+|__restrict\s+)*([A-Za-z_]\w*)\s*(?:,|$)'
+)
 _CRT_DEREF_SKIP_PREFIXES = ("msvcrt", "vcruntime", "crt_")
 _SIZEOF_PREFIX_RE = re.compile(r'\b(?:sizeof|alignof|decltype)\s*\(\s*$')
+_UNARY_STAR_KW_RE = re.compile(r'\b(?:return|else|do|delete|throw|co_return|case)$')
 
 
 _ANY_DEREF_RE = re.compile(
@@ -1674,19 +1695,19 @@ _ANY_DEREF_RE = re.compile(
     r'\*\s*\([^;{}()]+\*\s*\)\s*([A-Za-z_]\w*)\b|'
     r'(?<!\.)(?<!->)\b([A-Za-z_]\w*)\s*->|'
     r'\b(strlen|wcslen|strcmp|strncmp|stricmp|strcasecmp|_stricmp|'
-    r'wcscmp|wcsncmp|strcpy|wcscpy|strcat|wcscat|memcpy|memmove|memcmp|memset)\s*\(([^;{}()]+)\)'
+    r'wcscmp|wcsncmp|strcpy|wcscpy|strcat|wcscat|memcpy|memmove|memcmp|memset)\s*\('
 )
 _TWO_ARG_DEREF_FUNCS = frozenset((
     "strcmp", "strncmp", "stricmp", "strcasecmp", "_stricmp",
     "wcscmp", "wcsncmp", "strcpy", "wcscpy", "strcat", "wcscat",
     "memcpy", "memmove", "memcmp",
 ))
-_IDENT_ONLY_RE = re.compile(r'^\s*([A-Za-z_]\w*)\s*$')
+_IDENT_ONLY_RE = re.compile(r'^\s*(?:\([^;{}()]*\*\s*\)\s*)*([A-Za-z_]\w*)\s*$')
 
 
-_GUARD_COND_CALL_RE = re.compile(
+_GUARD_COND_CALL_START_RE = re.compile(
     r'\b(?:if|while|for|tt_probe_\w+|tt_peek_\w+|tt_safe_\w+|tt_mem_readable|tt_mem_writable|'
-    r'probe_\w+|safe_\w+|TT_PROBE_\w+)\s*\(([^;{}]+)(?:\)|$)'
+    r'probe_\w+|safe_\w+|TT_PROBE_\w+)\s*\('
 )
 _GUARD_EXPR_ID_RE = re.compile(
     r'(?<!\.)(?<!->)\b([A-Za-z_]\w*)\s*(?:!=|==)\s*(?:nullptr|NULL|0)\b|'
@@ -1701,8 +1722,10 @@ def _is_param_guarded(pre: str, pn: str) -> bool:
     """Return True if pointer parameter `pn` has a NULL/probe/branch/reassignment guard in `pre`."""
     if pn not in pre:
         return False
-    for m in _GUARD_COND_CALL_RE.finditer(pre):
-        grp = m.group(1)
+    for m in _GUARD_COND_CALL_START_RE.finditer(pre):
+        open_idx = m.end() - 1
+        end_idx = _extract_balanced_parens(pre, open_idx)
+        grp = pre[m.end():end_idx - 1] if (end_idx > m.end() and pre[end_idx - 1] == ")") else pre[m.end():end_idx]
         if pn in grp and any(im.group(1) == pn for im in _BARE_IDENT_RE.finditer(grp)):
             return True
     for m in _GUARD_EXPR_ID_RE.finditer(pre):
@@ -1722,14 +1745,14 @@ def check_unchecked_winapi_deref(files: Sequence[Tuple[str, str]], cache: "CodeC
         if base.startswith(_CRT_DEREF_SKIP_PREFIXES):
             continue
         raw = cache.raw(rel)
-        if "WINAPI" not in raw and "__stdcall" not in raw and "STDAPI" not in raw:
+        if "WINAPI" not in raw and "__stdcall" not in raw and "STDAPI" not in raw and "APIENTRY" not in raw:
             continue
         no_str = cache.stripped_no_strings(rel)
         for fn in cache.functions(rel):
             bare = fn.name.split("::")[-1]
             if (fn.name not in exp_syms and bare not in exp_syms) or not _EXPORT_WINAPI_RE.search(fn.hdr):
                 continue
-            if "*" not in fn.params:
+            if "*" not in fn.params and "P" not in fn.params:
                 continue
             pnames = [pm.group(1) for pm in _PTR_PARAM_RE.finditer(fn.params)]
             if not pnames:
@@ -1738,7 +1761,7 @@ def check_unchecked_winapi_deref(files: Sequence[Tuple[str, str]], cache: "CodeC
             body = no_str[fn.body_start + 1:fn.body_end - 1]
             first_deref: Dict[str, Tuple[int, str]] = {}
             for dm in _ANY_DEREF_RE.finditer(body):
-                g1, g2, g3, g4, g5 = dm.groups()
+                g1, g2, g3, g4 = dm.groups()
                 if g1 is not None:
                     if g1 not in pset or g1 in first_deref:
                         continue
@@ -1746,7 +1769,7 @@ def check_unchecked_winapi_deref(files: Sequence[Tuple[str, str]], cache: "CodeC
                     if _SIZEOF_PREFIX_RE.search(pre):
                         continue
                     sp = pre.rstrip()
-                    if sp and (sp[-1].isalnum() or sp[-1] in "_)]"):
+                    if sp and (sp[-1].isalnum() or sp[-1] in "_)]") and not _UNARY_STAR_KW_RE.search(sp):
                         continue
                     first_deref[g1] = (dm.start(), dm.group(0).strip())
                 elif g2 is not None:
@@ -1761,7 +1784,9 @@ def check_unchecked_winapi_deref(files: Sequence[Tuple[str, str]], cache: "CodeC
                         continue
                     first_deref[g3] = (dm.start(), dm.group(0).strip())
                 elif g4 is not None:
-                    args = g5.split(",")
+                    call_end = _extract_balanced_parens(body, dm.end() - 1)
+                    inner = body[dm.end():call_end - 1] if call_end > dm.end() else ""
+                    args = _split_top_level_args(inner)
                     check_args = args[:2] if g4 in _TWO_ARG_DEREF_FUNCS else args[:1]
                     for arg in check_args:
                         am = _IDENT_ONLY_RE.match(arg)
@@ -1801,7 +1826,81 @@ def check_unchecked_winapi_deref(files: Sequence[Tuple[str, str]], cache: "CodeC
 
 _GLOBALLOCK_RE = re.compile(r'\b(?:(?:tt_)?GlobalLock|(?:tt_)?global_lock)\s*\(')
 _GLOBALSIZE_RE = re.compile(r'\b(?:(?:tt_)?GlobalSize|(?:tt_)?global_size)\b')
-_GLOBALLOCK_USE_RE = re.compile(r'\bmemcpy\s*\(|->|\*\s*\([^;{}()]+\*\s*\)')
+_GLOBALALLOC_RE = re.compile(r'\b(?:(?:tt_)?Global(?:Re)?Alloc|(?:tt_)?global_(?:re)?alloc)\s*\(')
+_GLOBALLOCK_MEMFN_RE = re.compile(
+    r'\b(?:memcpy|memmove|memcmp|memset|strcpy|wcscpy|strlen|wcslen)\s*\('
+)
+_GLOBALLOCK_ASSIGN_RE = re.compile(
+    r'(?:^|[;{},(])\s*(?:[\w:*&<> \t]+?\s+)?[*&]*([A-Za-z_]\w*)\s*=(?!=)\s*([^;]+);'
+)
+_CAST_PREFIX_RE = re.compile(
+    r'^(?:\s*(?:\([^;{}()]+\)|(?:static_cast|reinterpret_cast|const_cast)\s*<[^>]+>\s*\()\s*)*'
+)
+
+
+def _globallock_var_derefed(body: str, gm: re.Match) -> bool:
+    """Return True if the pointer returned by `gm` (GlobalLock) is dereferenced or passed to mem/str ops."""
+    pre = body[:gm.start()]
+    cut = max(pre.rfind(";"), pre.rfind("{"), pre.rfind("}"))
+    stmt_pre = pre[cut + 1:]
+    eqs = list(re.finditer(r'(?<![=!<>])=(?!=)', stmt_pre))
+    locked_var = ""
+    if eqs:
+        lhs_m = re.search(r'\b([A-Za-z_]\w*)\s*$', stmt_pre[:eqs[-1].start()])
+        if lhs_m:
+            locked_var = lhs_m.group(1)
+
+    if not locked_var:
+        call_end = _extract_balanced_parens(body, gm.end() - 1)
+        after = body[call_end:].lstrip()
+        while after.startswith(")"):
+            after = after[1:].lstrip()
+        if after.startswith("->") or after.startswith("["):
+            return True
+        if _GLOBALLOCK_MEMFN_RE.search(stmt_pre) or re.search(
+            r'(?<![A-Za-z0-9_)\]])\*\s*(?:\([^;{}()]+\*\s*\)\s*)?$', stmt_pre.rstrip()
+        ):
+            return True
+        return False
+
+    tail = body[gm.end():]
+    tracked: Set[str] = {locked_var}
+    for am in _GLOBALLOCK_ASSIGN_RE.finditer(tail):
+        dst_var, rhs = am.group(1), am.group(2).strip()
+        stripped_rhs = _CAST_PREFIX_RE.sub("", rhs).lstrip("(").strip()
+        vm = re.match(r'^([A-Za-z_]\w*)\b', stripped_rhs)
+        if vm and vm.group(1) in tracked:
+            after = stripped_rhs[vm.end():].lstrip()
+            if not after.startswith("("):
+                tracked.add(dst_var)
+
+    vpat = "|".join(re.escape(v) for v in tracked)
+    if re.search(rf'(?<!\.)(?<!->)\b(?:{vpat})\s*(?:->|\[)', tail):
+        return True
+    if re.search(
+        rf'(?:\([^;{{}}()]*\*\s*\)\s*(?:{vpat})\s*\)|'
+        rf'(?:static_cast|reinterpret_cast|const_cast)\s*<[^>]+>\s*\(\s*(?:{vpat})\s*\))\s*(?:->|\[)',
+        tail,
+    ):
+        return True
+    for dm in re.finditer(
+        rf'(?<![A-Za-z0-9_)\]])\*\s*(?:\([^;{{}}()]+\*\s*\)\s*)?(?:{vpat})\b',
+        tail,
+    ):
+        dpre = tail[:dm.start()]
+        if _SIZEOF_PREFIX_RE.search(dpre):
+            continue
+        dsp = dpre.rstrip()
+        if dsp and (dsp[-1].isalnum() or dsp[-1] in "_)]") and not _UNARY_STAR_KW_RE.search(dsp):
+            continue
+        return True
+    v_ident_re = re.compile(rf'(?<!\.)(?<!->)\b(?:{vpat})\b')
+    for mm in _GLOBALLOCK_MEMFN_RE.finditer(tail):
+        cend = _extract_balanced_parens(tail, mm.end() - 1)
+        inner = tail[mm.end():cend - 1] if cend > mm.end() else ""
+        if v_ident_re.search(inner):
+            return True
+    return False
 
 
 def check_globallock_bounds(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
@@ -1817,24 +1916,23 @@ def check_globallock_bounds(files: Sequence[Tuple[str, str]], cache: "CodeCache"
         no_str = cache.stripped_no_strings(rel)
         for fn in cache.functions(rel):
             body = no_str[fn.body_start + 1:fn.body_end - 1]
-            gm = _GLOBALLOCK_RE.search(body)
-            if not gm:
+            if _GLOBALSIZE_RE.search(body) or _GLOBALALLOC_RE.search(body):
                 continue
-            if _GLOBALSIZE_RE.search(body):
-                continue
-            if _GLOBALLOCK_USE_RE.search(body[gm.end():]):
-                qual = _qualify_func_name(no_str, fn)
-                line = _line_no(no_str, fn.body_start + 1 + gm.start())
-                findings.append(Finding(
-                    check="globallock-bounds",
-                    path=rel,
-                    line=line,
-                    key=qual,
-                    message=(
-                        f"in `{qual}`: `GlobalLock` followed by `memcpy`/struct dereference "
-                        "without checking `GlobalSize` in the same function (heap OOB risk)"
-                    ),
-                ))
+            for gm in _GLOBALLOCK_RE.finditer(body):
+                if _globallock_var_derefed(body, gm):
+                    qual = _qualify_func_name(no_str, fn)
+                    line = _line_no(no_str, fn.body_start + 1 + gm.start())
+                    findings.append(Finding(
+                        check="globallock-bounds",
+                        path=rel,
+                        line=line,
+                        key=qual,
+                        message=(
+                            f"in `{qual}`: `GlobalLock` followed by `memcpy`/struct dereference "
+                            "without checking `GlobalSize` in the same function (heap OOB risk)"
+                        ),
+                    ))
+                    break
     return findings
 
 
@@ -1869,7 +1967,7 @@ def check_com_release_under_lock(files: Sequence[Tuple[str, str]], cache: "CodeC
             depth = 0
             # Each entry: [decl_depth, var_name, unlocked_at_depth_or_None]
             scoped: List[List[object]] = []
-            mutex_held = False
+            mutex_lock_depth: Optional[int] = None
             mutex_unlock_depth: Optional[int] = None
             for tm in _LOCK_REF_TOK_RE.finditer(body):
                 tok = tm.group(0)
@@ -1881,8 +1979,11 @@ def check_com_release_under_lock(files: Sequence[Tuple[str, str]], cache: "CodeC
                         if s[2] is not None and int(s[2]) >= depth:
                             s[2] = None
                     if mutex_unlock_depth is not None and mutex_unlock_depth >= depth:
-                        mutex_held = True
-                        mutex_unlock_depth = None
+                        if mutex_lock_depth is not None and mutex_lock_depth < mutex_unlock_depth:
+                            mutex_unlock_depth = None
+                        else:
+                            mutex_lock_depth = None
+                            mutex_unlock_depth = None
                     depth -= 1
                 elif tm.group(1):
                     scoped.append([depth, tm.group(1), None])
@@ -1894,16 +1995,19 @@ def check_com_release_under_lock(files: Sequence[Tuple[str, str]], cache: "CodeC
                             break
                 elif tm.group(4):
                     if tm.group(4) == "lock":
-                        mutex_held = True
+                        if mutex_lock_depth is None or mutex_unlock_depth is not None:
+                            mutex_lock_depth = depth
+                        else:
+                            mutex_lock_depth = min(mutex_lock_depth, depth)
                         mutex_unlock_depth = None
                     else:
-                        if mutex_held:
-                            mutex_held = False
+                        if mutex_lock_depth is not None and mutex_unlock_depth is None:
                             mutex_unlock_depth = depth
                 else:
                     obj, meth = tm.group(5), tm.group(6)
                     if obj == "this" and meth == "AddRef":
                         continue
+                    mutex_held = mutex_lock_depth is not None and mutex_unlock_depth is None
                     if mutex_held or any(s[2] is None for s in scoped):
                         qual = _qualify_func_name(no_str, fn)
                         line = _line_no(no_str, fn.body_start + tm.start())
@@ -2012,7 +2116,9 @@ _EXTERN_C_BRACELESS_RE = re.compile(
     r'\s*extern\s+"C"\s*\n'
     r'\s*#\s*endif\b[^\n]*\n'
 )
-_DECL_NAME_RE = re.compile(r'([A-Za-z_]\w*)\s*\([^()]*\)\s*(?:__attribute__\s*\(\(.*?\)\)\s*)*;\s*$')
+_DECL_NAME_RE = re.compile(
+    r'([A-Za-z_]\w*)\s*\((?:[^()]|\([^()]*\))*\)\s*(?:__attribute__\s*\(\((?:[^()]|\([^()]*\))*\)\)\s*)*;\s*$'
+)
 
 
 def check_extern_c_braceless_trap(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
@@ -2040,8 +2146,10 @@ def check_extern_c_braceless_trap(files: Sequence[Tuple[str, str]], cache: "Code
                     break
                 buf = (buf + " " + s).strip()
                 if ";" in buf:
-                    # One or more semicolon-terminated statements on this line
-                    for part in buf.split(";"):
+                    parts = buf.split(";")
+                    buf = parts[-1].strip()
+                    broke = False
+                    for part in parts[:-1]:
                         p = part.strip()
                         if not p:
                             continue
@@ -2049,11 +2157,9 @@ def check_extern_c_braceless_trap(files: Sequence[Tuple[str, str]], cache: "Code
                         if dm:
                             decls.append(dm.group(1))
                         else:
-                            # Non-function declaration breaks the consecutive function decl run
-                            decls.append("")
-                    buf = ""
-                    if decls and decls[-1] == "":
-                        decls.pop()
+                            broke = True
+                            break
+                    if broke:
                         break
             if len(decls) >= 2:
                 findings.append(Finding(
@@ -2269,9 +2375,20 @@ def run_self_test() -> int:
                '    *out = nullptr;\n'
                '    return E_NOTIMPL;\n'
                '}\n'
-               'static WINAPI int tt_GoodDerefFn(const char *s, int *out) {\n'
-               '    if (!s || !out) return 0;\n'
-               '    *out = (int)strlen(s);\n'
+               'struct GoodMutatingStream {\n'
+               '    int m_count;\n'
+               '    unsigned m_flags;\n'
+               '    HRESULT WINAPI ResetAndZero(void **out) {\n'
+               '        if (!out) return E_POINTER;\n'
+               '        m_count++;\n'
+               '        m_flags |= 1;\n'
+               '        *out = nullptr;\n'
+               '        return S_OK;\n'
+               '    }\n'
+               '};\n'
+               'static WINAPI int tt_GoodDerefFn(const char *s, int *out, LPCWSTR ws) {\n'
+               '    if (!s || !out || !ws) return 0;\n'
+               '    *out = (int)strlen(s) + (int)wcslen(ws);\n'
                '    return 1;\n'
                '}\n'
                'static void good_globallock(void *h) {\n'
@@ -2280,13 +2397,34 @@ def run_self_test() -> int:
                '    void *p = GlobalLock(h);\n'
                '    if (p) { char buf[16]; memcpy(buf, p, 16); }\n'
                '}\n'
-               'static void good_unlock_release(pthread_mutex_t *mu, tt::IUnknown *u) {\n'
+               'static void *good_globalalloc_producer(const void *src, size_t n) {\n'
+               '    void *h = GlobalAlloc(0x42, n);\n'
+               '    if (!h) return nullptr;\n'
+               '    void *p = GlobalLock(h);\n'
+               '    if (p) memcpy(p, src, n);\n'
+               '    GlobalUnlock(h);\n'
+               '    return h;\n'
+               '}\n'
+               'static void good_globallock_unrelated_arrow(void *h, struct Med *med) {\n'
+               '    void *p = GlobalLock(h);\n'
+               '    if (!p) return;\n'
+               '    med->tymed = 1;\n'
+               '    pass_ptr(p);\n'
+               '    GlobalUnlock(h);\n'
+               '}\n'
+               'static void good_unlock_release(pthread_mutex_t *mu, tt::IUnknown *u, int cond) {\n'
                '    tt::IUnknown *drop = nullptr;\n'
                '    { tt::ScopedLock lk(*mu); drop = u; }\n'
                '    if (drop) drop->Release();\n'
                '    tt::ScopedLock lk2(*mu);\n'
                '    lk2.unlock();\n'
                '    if (u) u->Release();\n'
+               '    if (cond) {\n'
+               '        pthread_mutex_lock(mu);\n'
+               '        drop = u;\n'
+               '        pthread_mutex_unlock(mu);\n'
+               '    }\n'
+               '    if (drop) drop->Release();\n'
                '}\n'
                'static void good_case(uint16_t c) { (void)tt_downcase16_hot(c); }\n'
                'static int good_shm(size_t sz) {\n'
@@ -2294,7 +2432,7 @@ def run_self_test() -> int:
                '    if (fd >= 0 && !tt_fd_fill(fd, sz)) { close(fd); return -1; }\n'
                '    return fd;\n'
                '}\n'
-               'TT_EXPORTS("kernel32", good_new_tab, TT_X(GoodGuidFn), TT_X(GoodStubNotImpl), TT_X(GoodDerefFn))\n')
+               'TT_EXPORTS("kernel32", good_new_tab, /* ok :) */ TT_X(GoodGuidFn), TT_X(GoodStubNotImpl), TT_X(GoodDerefFn))\n')
         _write(clean_root, "src/msvcrt_str.cpp",
                'static uint16_t crt_lower(uint16_t c) { return (uint16_t)towlower(c); }\n')
         _write(clean_root, "include/good_extern_c.h",
@@ -2304,7 +2442,9 @@ def run_self_test() -> int:
                '#ifdef __cplusplus\n}\n#endif\n'
                '#ifdef __cplusplus\nextern "C"\n#endif\n'
                'bool single_decl_ok(int x);\n\n'
-               'bool after_blank_line_ok(int y);\n')
+               'bool after_blank_line_ok(int y);\n'
+               '#ifdef __cplusplus\nextern "C"\n#endif\n'
+               'int var_breaks_run; void after_var_1(void); void after_var_2(void);\n')
 
         v, _, _, _ = run_audit(clean_root, None, False, apply_baseline=False)
         expect(len(v) == 0, f"clean synthetic tree (incl. M4 string literal & H3 dual-clock RT wait) has 0 findings (got {len(v)}: {[f.check for f in v]})")
@@ -2354,11 +2494,12 @@ def run_self_test() -> int:
                'std::vector<float> *Engine::process_mix(Voice *v) {\n'
                '    std::vector<float> scratch(64); (void)v; return nullptr;\n'
                '}\n')
-        # Check 8 violations (both nullptr and M2 `(void *)0`)
+        # Check 8 violations (both nullptr, M2 `(void *)0`, and unmatched `)` inside comment in TT_EXPORTS)
         _write(bad_root, "src/bad_exports.cpp",
-               'TT_EXPORTS("kernel32", bad_tab, { "OopsNull", nullptr })\n')
+               'TT_EXPORTS("kernel32", bad_tab, /* note :) */ { "OopsNull", nullptr })\n')
         _write(bad_root, "src/bad_exports_zero.cpp",
-               'TT_EXPORTS("kernel32", bad_tab2, { "OopsZero", (void *)0 })\n')
+               'TT_EXPORTS("kernel32", bad_tab2, // 1) legacy comment\n'
+               '    { "OopsZero", (void *)0 })\n')
         # Check 9 violations (Linux scheduling mutations in process_thread.cpp / avrt.cpp)
         _write(bad_root, "src/process_thread.cpp",
                'static void bad_prio(int tid) {\n'
@@ -2395,7 +2536,7 @@ def run_self_test() -> int:
                '    }\n'
                '};\n'
                'TT_EXPORTS("ole32", bad_guid_tab, TT_X(BadGuidExport))\n')
-        # Check 12 violation (fake-success stub unconditionally zeroing *out and returning S_OK)
+        # Check 12 violations (fake-success stub unconditionally zeroing *out and returning S_OK, incl. L3 `void **const`)
         _write(bad_root, "src/bad_fake_ok.cpp",
                'struct BadStream {\n'
                '    HRESULT WINAPI GetFilter(void **ppFilter) {\n'
@@ -2403,8 +2544,13 @@ def run_self_test() -> int:
                '        *ppFilter = nullptr;\n'
                '        return S_OK;\n'
                '    }\n'
+               '    HRESULT WINAPI GetConstFilter(void **const ppOut) {\n'
+               '        if (!ppOut) return E_POINTER;\n'
+               '        *ppOut = nullptr;\n'
+               '        return S_OK;\n'
+               '    }\n'
                '};\n')
-        # Check 13 violations (unchecked pointer deref in TT_EXPORTS WINAPI)
+        # Check 13 violations (unchecked pointer derefs: strlen, arrow, H3 return *p / else *p / memset(sizeof) / braceless if, L2 typedef/APIENTRY, L4 multi-line header)
         _write(bad_root, "src/bad_deref.cpp",
                'static WINAPI int tt_BadStrlenApi(const char *name) {\n'
                '    return (int)strlen(name);\n'
@@ -2412,14 +2558,57 @@ def run_self_test() -> int:
                'static WINAPI int tt_BadArrowApi(struct Foo *f) {\n'
                '    return f->val;\n'
                '}\n'
-               'TT_EXPORTS("ws2_32", bad_deref_tab, TT_X(BadStrlenApi), TT_X(BadArrowApi))\n')
-        # Check 14 violation (GlobalLock followed by memcpy without GlobalSize)
+               'static WINAPI int tt_BadReturnStarApi(int *p) {\n'
+               '    return *p;\n'
+               '}\n'
+               'static WINAPI int tt_BadElseStarApi(int flag, int *p) {\n'
+               '    if (flag) return 0;\n'
+               '    else *p = 1;\n'
+               '    return 1;\n'
+               '}\n'
+               'static WINAPI int tt_BadMemsetSizeofApi(struct Foo *out) {\n'
+               '    memset(out, 0, sizeof(*out));\n'
+               '    return 1;\n'
+               '}\n'
+               'static WINAPI int tt_BadMemcpySizeofApi(struct Foo *out) {\n'
+               '    struct Foo tmp{};\n'
+               '    memcpy(out, &tmp, sizeof(tmp));\n'
+               '    return 1;\n'
+               '}\n'
+               'static WINAPI int tt_BadBracelessIfApi(int x, struct Foo *p) {\n'
+               '    if (x) log_ptr(p);\n'
+               '    return p->v;\n'
+               '}\n'
+               'static WINAPI int tt_BadTypedefPtrApi(LPCWSTR ws) {\n'
+               '    return (int)wcslen(ws);\n'
+               '}\n'
+               'static WINAPI int\n'
+               'tt_BadMultiLineHdrApi(int *p) {\n'
+               '    return *p;\n'
+               '}\n'
+               'TT_EXPORTS("ws2_32", bad_deref_tab, TT_X(BadStrlenApi), TT_X(BadArrowApi), '
+               'TT_X(BadReturnStarApi), TT_X(BadElseStarApi), TT_X(BadMemsetSizeofApi), '
+               'TT_X(BadMemcpySizeofApi), TT_X(BadBracelessIfApi), TT_X(BadTypedefPtrApi), '
+               'TT_X(BadMultiLineHdrApi))\n')
+        _write(bad_root, "src/bad_apientry.cpp",
+               'static int APIENTRY tt_BadApiEntryFn(LPDWORD out) {\n'
+               '    *out = 42;\n'
+               '    return 1;\n'
+               '}\n'
+               'TT_EXPORTS("kernel32", bad_ae_tab, TT_X(BadApiEntryFn))\n')
+        # Check 14 violations (GlobalLock followed by memcpy or cast-alias deref without GlobalSize)
         _write(bad_root, "src/bad_globallock.cpp",
                'static void bad_read_hglobal(void *h, void *dst) {\n'
                '    void *p = GlobalLock(h);\n'
                '    if (p) memcpy(dst, p, 32);\n'
+               '}\n'
+               'static int bad_alias_hglobal(void *h) {\n'
+               '    void *p = GlobalLock(h);\n'
+               '    if (!p) return 0;\n'
+               '    struct Foo *f = (struct Foo *)p;\n'
+               '    return f->val;\n'
                '}\n')
-        # Check 15 violations (COM Release under ScopedLock and AddRef under pthread_mutex_lock)
+        # Check 15 violations (ScopedLock Release, pthread_mutex_lock AddRef, and H1 early-exit unlock restores outer lock)
         _write(bad_root, "src/bad_lock_com.cpp",
                'struct BadLockHost {\n'
                '    void drop_item(pthread_mutex_t *mu, tt::IUnknown *u) {\n'
@@ -2429,6 +2618,12 @@ def run_self_test() -> int:
                '    void grab_item(pthread_mutex_t *mu, tt::IUnknown *u) {\n'
                '        pthread_mutex_lock(mu);\n'
                '        if (u) u->AddRef();\n'
+               '        pthread_mutex_unlock(mu);\n'
+               '    }\n'
+               '    void early_exit_still_locked(pthread_mutex_t *mu, tt::IUnknown *u, int err) {\n'
+               '        pthread_mutex_lock(mu);\n'
+               '        if (err) { pthread_mutex_unlock(mu); return; }\n'
+               '        if (u) u->Release();\n'
                '        pthread_mutex_unlock(mu);\n'
                '    }\n'
                '};\n')
@@ -2442,13 +2637,23 @@ def run_self_test() -> int:
                '    if (fd >= 0) ftruncate(fd, sz);\n'
                '    return fd;\n'
                '}\n')
-        # Check 18 violation (braceless extern "C" followed by 2 consecutive declarations)
+        # Check 18 violations (consecutive decls, M1 fn-ptr param, M1 same-line decls, M1 trailing unfinished decl)
         _write(bad_root, "include/bad_extern_c.h",
                '#ifdef __cplusplus\n'
                'extern "C"\n'
                '#endif\n'
                'bool tt_inserted_decl(int fd, size_t sz);\n'
-               'bool tt_peek_word_lost(const size_t *addr, size_t *out);\n')
+               'bool tt_peek_word_lost(const size_t *addr, size_t *out);\n\n'
+               '#ifdef __cplusplus\n'
+               'extern "C"\n'
+               '#endif\n'
+               'void fn_with_cb(void (*cb)(int));\n'
+               'void fn_after_cb_lost(int x);\n\n'
+               '#ifdef __cplusplus\n'
+               'extern "C"\n'
+               '#endif\n'
+               'void same_line_a(void); void same_line_b(\n'
+               '    int y);\n')
 
         bv, _, _, _ = run_audit(bad_root, None, False, apply_baseline=False)
         by_check: Dict[str, List[Finding]] = {}
@@ -2515,27 +2720,37 @@ def run_self_test() -> int:
         )
         c12 = by_check.get("fake-ok-null-out", [])
         expect(
-            len(c12) == 1 and "BadStream::GetFilter" in c12[0].message,
-            f"check 12 catches fake-OK *out=nullptr stub (got {[f.message for f in c12]})",
+            len(c12) == 2
+            and any("BadStream::GetFilter" in f.message for f in c12)
+            and any("BadStream::GetConstFilter" in f.message for f in c12),
+            f"check 12 (L3) catches fake-OK *out=nullptr stubs incl. void **const (got {[f.message for f in c12]})",
         )
         c13 = by_check.get("unchecked-winapi-deref", [])
+        c13_keys = {f.key for f in c13}
+        expected_c13 = {
+            "tt_BadStrlenApi", "tt_BadArrowApi", "tt_BadReturnStarApi",
+            "tt_BadElseStarApi", "tt_BadMemsetSizeofApi", "tt_BadMemcpySizeofApi",
+            "tt_BadBracelessIfApi", "tt_BadTypedefPtrApi", "tt_BadMultiLineHdrApi",
+            "tt_BadApiEntryFn",
+        }
         expect(
-            len(c13) == 2
-            and any("tt_BadStrlenApi" in f.message for f in c13)
-            and any("tt_BadArrowApi" in f.message for f in c13),
-            f"check 13 catches unchecked strlen(p) and p-> derefs in TT_EXPORTS WINAPI (got {[f.message for f in c13]})",
+            c13_keys == expected_c13,
+            f"check 13 (H3+L2+L4) catches all unchecked deref patterns (expected {sorted(expected_c13)}, got {sorted(c13_keys)})",
         )
         c14 = by_check.get("globallock-bounds", [])
         expect(
-            len(c14) == 1 and "bad_read_hglobal" in c14[0].message,
-            f"check 14 catches GlobalLock + memcpy without GlobalSize (got {[f.message for f in c14]})",
+            len(c14) == 2
+            and any("bad_read_hglobal" in f.message for f in c14)
+            and any("bad_alias_hglobal" in f.message for f in c14),
+            f"check 14 (H2) catches GlobalLock + memcpy and alias deref without GlobalSize (got {[f.message for f in c14]})",
         )
         c15 = by_check.get("com-release-under-lock", [])
         expect(
-            len(c15) == 2
+            len(c15) == 3
             and any("drop_item" in f.message and "Release" in f.message for f in c15)
-            and any("grab_item" in f.message and "AddRef" in f.message for f in c15),
-            f"check 15 catches COM Release under ScopedLock and AddRef under pthread_mutex_lock (got {[f.message for f in c15]})",
+            and any("grab_item" in f.message and "AddRef" in f.message for f in c15)
+            and any("early_exit_still_locked" in f.message and "Release" in f.message for f in c15),
+            f"check 15 (H1) catches COM Release/AddRef under ScopedLock, pthread_mutex_lock, and post-early-exit unlock (got {[f.message for f in c15]})",
         )
         c16 = by_check.get("host-ctype-locale", [])
         expect(
@@ -2548,9 +2763,51 @@ def run_self_test() -> int:
             f"check 17 catches memfd_create + ftruncate without tt_fd_fill/posix_fallocate (got {[f.message for f in c17]})",
         )
         c18 = by_check.get("extern-c-braceless-trap", [])
+        c18_keys = {f.key for f in c18}
         expect(
-            len(c18) == 1 and "tt_peek_word_lost" in c18[0].message,
-            f"check 18 catches braceless extern \"C\" followed by 2 consecutive declarations (got {[f.message for f in c18]})",
+            c18_keys == {"tt_peek_word_lost", "fn_after_cb_lost", "same_line_b"},
+            f"check 18 (M1) catches consecutive, fn-ptr param, and split same-line decls (got {sorted(c18_keys)})",
+        )
+
+        # 2b. L1: Baseline loading/matching self-test (exact match, line-shift stability, new violation, stale entry)
+        base_root = os.path.join(tmp, "baseline_test")
+        _write(base_root, "src/loader_builtin.cpp",
+               'int tt_check_exports(void) { return 0; }\n'
+               'void *lookup(const char *func) { if (!strncmp(func, "Zw", 2)) return nullptr; return nullptr; }\n')
+        _write(base_root, "src/base_case.cpp",
+               'static void fn_baselined(void *h, void *dst) {\n'
+               '    void *p = GlobalLock(h);\n'
+               '    if (p) memcpy(dst, p, 16);\n'
+               '}\n'
+               'static void fn_new(void *h, void *dst) {\n'
+               '    void *p = GlobalLock(h);\n'
+               '    if (p) memcpy(dst, p, 16);\n'
+               '}\n')
+        _write(base_root, "tools/guardrails_baseline.json", json.dumps({
+            "globallock-bounds": {
+                "src/base_case.cpp": ["fn_baselined", "fn_stale_gone"],
+            },
+        }))
+        bv1, bb1, bs1, _ = run_audit(base_root, None, False, apply_baseline=True)
+        expect(
+            len(bv1) == 1 and bv1[0].key == "fn_new"
+            and len(bb1) == 1 and bb1[0].key == "fn_baselined"
+            and ("globallock-bounds", "src/base_case.cpp", "fn_stale_gone") in bs1
+            and ("globallock-bounds", "src/base_case.cpp", "fn_baselined") not in bs1,
+            f"L1 baseline matching separates baselined, new violation, and stale entry (v={[f.key for f in bv1]}, b={[f.key for f in bb1]})",
+        )
+        # Shift fn_baselined down by 10 lines and remove fn_new -> 0 violations, still 1 baselined
+        _write(base_root, "src/base_case.cpp",
+               "\n" * 10 +
+               'static void fn_baselined(void *h, void *dst) {\n'
+               '    void *p = GlobalLock(h);\n'
+               '    if (p) memcpy(dst, p, 16);\n'
+               '}\n')
+        bv2, bb2, bs2, _ = run_audit(base_root, None, False, apply_baseline=True)
+        expect(
+            len(bv2) == 0 and len(bb2) == 1 and bb2[0].key == "fn_baselined"
+            and ("globallock-bounds", "src/base_case.cpp", "fn_stale_gone") in bs2,
+            f"L1 baseline key survives line shifts with 0 new violations (v={[f.key for f in bv2]}, b={[f.key for f in bb2]})",
         )
 
         # Unit check for L1 canonical symbol normalization & H2 nested __attribute__

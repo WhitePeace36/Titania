@@ -1,5 +1,5 @@
 {
-  "_comment": "Tracked pre-existing burn-down baseline on 957b06e0 for guardrails checks 11-18. Remove entries as findings are fixed; `tools/audit_guardrails.py --no-obj --strict` reports stale entries.",
+  "_comment": "Tracked pre-existing burn-down baseline on 1ade537b for guardrails checks 11-18. Remove entries as findings are fixed; `tools/audit_guardrails.py --no-obj --strict` reports stale entries.",
   "com-release-under-lock": {
     "src/atl.cpp": [
       "AxHostWindow::AttachControl",
@@ -8,7 +8,6 @@
     ],
     "src/audio.cpp": [
       "AudioClient::GetService",
-      "post_device_event",
       "post_volume_event",
       "session_notify"
     ],
@@ -16,8 +15,7 @@
       "lookup_ref_error"
     ],
     "src/coremessaging.cpp": [
-      "DispatcherQueueImpl::request_shutdown",
-      "create_dq_controller_impl"
+      "DispatcherQueueImpl::request_shutdown"
     ],
     "src/d3drm.cpp": [
       "D3DRMAnimation::GetFrame",
@@ -48,9 +46,6 @@
       "I3::GetSurface",
       "I3::GetVisuals"
     ],
-    "src/dinput.cpp": [
-      "DevShellT::Initialize"
-    ],
     "src/dshow_base.cpp": [
       "BaseFilter::FindPin",
       "BaseFilter::GetSyncSource",
@@ -68,8 +63,7 @@
     ],
     "src/dshow_classes.cpp": [
       "DeviceEnumMoniker::Clone",
-      "DeviceEnumMoniker::Next",
-      "SystemDeviceEnumImpl::CreateClassEnumerator"
+      "DeviceEnumMoniker::Next"
     ],
     "src/dshow_render.cpp": [
       "AllocNotify::AdviseSurfaceAllocator",
@@ -105,8 +99,7 @@
     "src/fusion.cpp": [
       "ApplicationContextImpl::GetContextNameObject",
       "AssemblyEnumImpl::Clone",
-      "AssemblyEnumImpl::GetNextAssembly",
-      "tt_CreateAssemblyEnum"
+      "AssemblyEnumImpl::GetNextAssembly"
     ],
     "src/mf_dxva_ifaces.cpp": [
       "MediaSourceExtension::AddSourceBuffer",
@@ -315,7 +308,6 @@
       "Writer::GetServiceForStream",
       "Writer::SetInputMediaType",
       "Writer::WriteSample",
-      "Writer::finish",
       "Writer::place_params",
       "Writer::set_target",
       "Writer::worker"
@@ -343,6 +335,9 @@
     "src/netprofm.cpp": [
       "on_change"
     ],
+    "src/ole32_ext.cpp": [
+      "DataCache::ensure_slot_box"
+    ],
     "src/oleaut32_ext.cpp": [
       "CreateTypeInfo2Impl::AddRefTypeInfo",
       "CreateTypeLib2Impl::CreateTypeInfo",
@@ -354,8 +349,7 @@
     ],
     "src/oleclip.cpp": [
       "clip_wndproc",
-      "tt_OleFlushClipboard",
-      "tt_OleSetClipboard"
+      "tt_OleFlushClipboard"
     ],
     "src/oledrag.cpp": [
       "target_of",
@@ -393,11 +387,7 @@
       "UIAnimationStoryboardImpl::update_at",
       "UIAnimationVariableImpl::GetCurrentStoryboard"
     ],
-    "src/p2_web_mshtml_classes.cpp": [
-      "HtmlPopupObj::get_document"
-    ],
     "src/p2_web_script_classes.cpp": [
-      "SAXXMLReaderObj::putProperty",
       "ScriptModuleCollectionObj::Add",
       "ScriptModuleCollectionObj::get_Item",
       "ScriptModuleCollectionObj::get__NewEnum"
@@ -405,10 +395,6 @@
     "src/p3_com_sat.cpp": [
       "RoPropertySetImpl::GetView",
       "RoPropertySetImpl::Lookup"
-    ],
-    "src/p4_com_classes.cpp": [
-      "ADOCommandObj::put_ActiveConnection",
-      "SpResourceManagerObj::GetObject"
     ],
     "src/qedit.cpp": [
       "Grabber::receive",
@@ -424,6 +410,7 @@
       "Graph::RenderFile",
       "Graph::SetDefaultSyncSource",
       "GraphMediaFilter::GetSyncSource",
+      "GraphObjectWithSite::GetSite",
       "Seeking::GetCapabilities",
       "Seeking::GetCurrentPosition",
       "Seeking::GetDuration",
@@ -482,8 +469,7 @@
       "Refresher::add_enum",
       "Refresher::add_object_by_path",
       "Refresher::add_object_by_template",
-      "Refresher::add_refresher",
-      "Services::GetObjectAsync"
+      "Refresher::add_refresher"
     ],
     "src/wmvcore.cpp": [
       "SyncReader::GetNextSample",
@@ -630,21 +616,9 @@
     ]
   },
   "globallock-bounds": {
-    "src/clipboard.cpp": [
-      "global_from"
-    ],
-    "src/gdi.cpp": [
-      "tt_CreateBrushIndirect"
-    ],
-    "src/kernelbase_p3_ext.cpp": [
-      "begin_update_resource_impl"
-    ],
     "src/ole32_lockbytes.cpp": [
       "HGlobalLockBytes::ReadAt",
       "HGlobalLockBytes::WriteAt"
-    ],
-    "src/ole32_ole1.cpp": [
-      "os_to_medium"
     ]
   },
   "host-ctype-locale": {
@@ -686,15 +660,6 @@
     ],
     "src/atl.cpp": [
       "qi:AxHostWindow::QueryInterface"
-    ],
-    "src/audio.cpp": [
-      "qi:Activator::QueryInterface",
-      "qi:AudioClient::QueryInterface",
-      "qi:Clock2::QueryInterface",
-      "qi:Clock::QueryInterface",
-      "qi:Endpoint::QueryInterface",
-      "qi:MMDevice::QueryInterface",
-      "qi:SessionControl::QueryInterface"
     ],
     "src/avifil32.cpp": [
       "qi:AviClassFactory::QueryInterface",
@@ -762,13 +727,10 @@
       "qi:Palette::QueryInterface",
       "qi:SurfIface::QueryInterface"
     ],
-    "src/dinput.cpp": [
-      "qi:DevShellT::QueryInterface",
-      "qi:DeviceT::QueryInterface",
-      "qi:JoyConfig8::QueryInterface"
+    "src/dshow.h": [
+      "qi:InnerUnk::QueryInterface"
     ],
     "src/dshow_base.cpp": [
-      "qi:BaseFilter::QueryInterface",
       "qi:BasePin::QueryInterface",
       "qi:Sample::QueryInterface"
     ],
@@ -820,7 +782,10 @@
       "export:tt_CoMarshalInterface",
       "export:tt_CoRegisterPSClsid",
       "export:tt_CoUnmarshalInterface",
-      "qi:FtmInner::QueryInterface"
+      "qi:FtmInner::QueryInterface",
+      "qi:Ole32PSFactoryBuffer::QueryInterface",
+      "qi:Ole32ProxyBuffer::QueryInterface",
+      "qi:Ole32StubBuffer::QueryInterface"
     ],
     "src/mf_dxva_ifaces.cpp": [
       "qi:QualityAdvise::QueryInterface",
@@ -881,10 +846,6 @@
       "qi:CallingProcess::QueryInterface",
       "qi:ComContext::QueryInterface"
     ],
-    "src/mmdevapi.cpp": [
-      "qi:Listener::QueryInterface",
-      "qi:MediaDeviceFactory::QueryInterface"
-    ],
     "src/msctf.cpp": [
       "qi:CompartmentImpl::QueryInterface",
       "qi:ContextImpl::QueryInterface",
@@ -905,7 +866,7 @@
     ],
     "src/ole32_ext.cpp": [
       "qi:ClassMoniker::QueryInterface",
-      "qi:DataCache::QueryInterface",
+      "qi:DataCacheSink::QueryInterface",
       "qi:DefaultHandler::QueryInterface",
       "qi:EnumStatData::QueryInterface",
       "qi:FormatEtcEnum::QueryInterface",
@@ -1147,9 +1108,6 @@
       "qi:PropertyChangeArrayImpl::QueryInterface",
       "qi:SimplePropertyChange::QueryInterface"
     ],
-    "src/quartz.cpp": [
-      "qi:Graph::QueryInterface"
-    ],
     "src/rpcproxy.cpp": [
       "export:tt_IUnknown_QueryInterface_Proxy",
       "export:tt_NdrDllGetClassObject",
@@ -1224,18 +1182,6 @@
       "qi:UrlMoniker::QueryInterface",
       "qi:UrlMonikerUriContainer::QueryInterface"
     ],
-    "src/wgi.cpp": [
-      "qi:CustomControllerWrap::QueryInterface",
-      "qi:Factory::QueryInterface",
-      "qi:FactoryManager::QueryInterface",
-      "qi:GameBarFactory::QueryInterface",
-      "qi:GamepadObj::QueryInterface",
-      "qi:HeadsetObj::QueryInterface",
-      "qi:Iterator::QueryInterface",
-      "qi:ProviderObj::QueryInterface",
-      "qi:RawObj::QueryInterface",
-      "qi:View::QueryInterface"
-    ],
     "src/wgi_ff.cpp": [
       "qi:AsyncOp::QueryInterface",
       "qi:Effect::QueryInterface",
@@ -1290,20 +1236,6 @@
       "qi:Editor::QueryInterface",
       "qi:StreamConfig::QueryInterface",
       "qi:SyncReader::QueryInterface"
-    ],
-    "src/xaudio2_fx.cpp": [
-      "qi:FxXapo::QueryInterface",
-      "qi:Reverb::QueryInterface",
-      "qi:VolumeMeter::QueryInterface",
-      "qi:XapoParams::QueryInterface"
-    ],
-    "src/xaudio2_hrtf.cpp": [
-      "qi:HrtfApo::QueryInterface",
-      "qi:HrtfParams::QueryInterface"
-    ],
-    "src/xaudio2_voice.cpp": [
-      "qi:XAudio2::QueryInterface",
-      "qi:XAudio2Ext::QueryInterface"
     ]
   },
   "unchecked-winapi-deref": {
@@ -1326,7 +1258,9 @@
     ],
     "src/file_path.cpp": [
       "tt_FindFirstFileA",
-      "tt_FindFirstFileW"
+      "tt_FindFirstFileW",
+      "tt_GetCurrentDirectoryW",
+      "tt_GetLongPathNameW"
     ],
     "src/gdiplus_brush.cpp": [
       "tt_GdipRotateLineTransform",
@@ -1339,24 +1273,6 @@
     "src/gdiplus_metafile.cpp": [
       "tt_GdipConvertToEmfPlusToFile",
       "tt_GdipConvertToEmfPlusToStream"
-    ],
-    "src/hid.cpp": [
-      "tt_HidD_GetAttributes",
-      "tt_HidD_GetHidGuid",
-      "tt_HidD_GetPreparsedData",
-      "tt_HidP_GetCaps",
-      "tt_HidP_GetData",
-      "tt_HidP_GetExtendedAttributes",
-      "tt_HidP_GetLinkCollectionNodes",
-      "tt_HidP_GetScaledUsageValue",
-      "tt_HidP_GetUsageValue",
-      "tt_HidP_GetUsageValueArray",
-      "tt_HidP_GetUsages",
-      "tt_HidP_GetUsagesEx",
-      "tt_HidP_InitializeReportForID",
-      "tt_HidP_SetData",
-      "tt_HidP_SetUsages",
-      "tt_HidP_UnsetUsages"
     ],
     "src/kernel32.cpp": [
       "tt_CompareFileTime",
@@ -1380,6 +1296,7 @@
       "tt_GetCurrentThreadStackLimits",
       "tt_InitializeProcThreadAttributeList",
       "tt_K32GetModuleBaseNameA",
+      "tt_K32GetModuleBaseNameW",
       "tt_K32GetModuleFileNameExA",
       "tt_K32GetModuleFileNameExW"
     ],
@@ -1394,6 +1311,8 @@
       "tt_RtlGetVersion"
     ],
     "src/loader_api.cpp": [
+      "tt_GetModuleFileNameA",
+      "tt_GetModuleFileNameW",
       "tt_ResolveDelayLoadedAPI",
       "tt_RtlGetUnloadEventTraceEx"
     ],
@@ -1466,6 +1385,8 @@
       "tt_GetNamedPipeClientSessionId"
     ],
     "src/process_env.cpp": [
+      "tt_GetEnvironmentVariableA",
+      "tt_GetEnvironmentVariableW",
       "tt_GetStartupInfoA"
     ],
     "src/process_suspend.cpp": [
@@ -1476,7 +1397,8 @@
       "tt_RtlInitializeBitMap",
       "tt_RtlNumberOfClearBits",
       "tt_RtlRandomEx",
-      "tt_RtlSetAllBits"
+      "tt_RtlSetAllBits",
+      "tt_RtlUniform"
     ],
     "src/rtl_ext.cpp": [
       "tt_RtlAppendAsciizToString",
@@ -1491,6 +1413,9 @@
       "tt_RtlPrefixString",
       "tt_RtlPrefixUnicodeString",
       "tt_RtlUpperString"
+    ],
+    "src/rtl_path.cpp": [
+      "tt_RtlGetCurrentDirectory_U"
     ],
     "src/rtl_tree.cpp": [
       "tt_RtlDeleteElementGenericTable",
@@ -1510,7 +1435,6 @@
       "tt_RtlLookupElementGenericTable",
       "tt_RtlLookupElementGenericTableFull",
       "tt_RtlLookupElementGenericTableFullAvl",
-      "tt_RtlLookupFirstMatchingElementGenericTableAvl",
       "tt_RtlNumberGenericTableElements",
       "tt_RtlNumberGenericTableElementsAvl",
       "tt_RtlRbInsertNodeEx",
@@ -1518,6 +1442,10 @@
     ],
     "src/schannel.cpp": [
       "tt_FreeCredentialsHandle"
+    ],
+    "src/security.cpp": [
+      "tt_CopySid",
+      "tt_DuplicateTokenEx"
     ],
     "src/security_aclapi.cpp": [
       "tt_MakeAbsoluteSD"
@@ -1536,9 +1464,7 @@
     ],
     "src/shlwapi_ui.cpp": [
       "tt_SHRegisterClassA",
-      "tt_SHRegisterClassW",
-      "tt_SHUnregisterClassesA",
-      "tt_SHUnregisterClassesW"
+      "tt_SHRegisterClassW"
     ],
     "src/sync.cpp": [
       "tt_EnterCriticalSection",
@@ -1571,7 +1497,11 @@
     "src/user32_input.cpp": [
       "tt_GetClipCursor"
     ],
+    "src/user32_misc.cpp": [
+      "tt_CharNextW"
+    ],
     "src/user32_msg.cpp": [
+      "tt_TitaniaDmabufTest",
       "tt_TitaniaWlTestCompose"
     ],
     "src/wic.cpp": [
