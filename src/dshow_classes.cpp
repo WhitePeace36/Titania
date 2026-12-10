@@ -1123,10 +1123,10 @@ static HRESULT build_filter_data_blob(const REGFILTER2_ *prf2, std::vector<BYTE>
     return S_OK;
 }
 
-static HRESULT parse_filter_data_blob(const BYTE *data, ULONG cb, REGFILTER2_ **out)
+static HRESULT parse_filter_data_blob(const BYTE *data, ULONG cb, BYTE **out_slot)
 {
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!out_slot || !tt_mem_writable(out_slot, sizeof(*out_slot))) return E_POINTER;
+    *out_slot = nullptr;
     if (!data || cb < 16 || !tt_mem_readable(data, cb)) return E_INVALIDARG;
 
     DWORD ver = read_le32(data + 0);
@@ -1186,7 +1186,7 @@ static HRESULT parse_filter_data_blob(const BYTE *data, ULONG cb, REGFILTER2_ **
         return true;
     };
     size_t sz = sizeof(REGFILTER2_);
-    size_t pins_off = 0, types_off = 0, meds_off = 0, guids_off = 0, sz_part = 0, total = 0;
+    size_t pins_off = 0, types_off = 0, meds_off = 0, guids_off = 0, slot_off = 0, sz_part = 0, total = 0;
     if (!align_up(sz, alignof(REGFILTERPINS2_), &pins_off) ||
         !tt::checked_mul((size_t)cPins, sizeof(REGFILTERPINS2_), &sz_part) ||
         !tt::checked_add(pins_off, sz_part, &sz))
@@ -1201,7 +1201,10 @@ static HRESULT parse_filter_data_blob(const BYTE *data, ULONG cb, REGFILTER2_ **
         return E_OUTOFMEMORY;
     if (!align_up(sz, alignof(GUID), &guids_off) ||
         !tt::checked_mul(total_guids, sizeof(GUID), &sz_part) ||
-        !tt::checked_add(guids_off, sz_part, &total))
+        !tt::checked_add(guids_off, sz_part, &sz))
+        return E_OUTOFMEMORY;
+    if (!align_up(sz, alignof(REGFILTER2_ *), &slot_off) ||
+        !tt::checked_add(slot_off, sizeof(REGFILTER2_ *), &total))
         return E_OUTOFMEMORY;
 
     BYTE *block = (BYTE *)tt_heap_alloc(total, true);
@@ -1258,7 +1261,9 @@ static HRESULT parse_filter_data_blob(const BYTE *data, ULONG cb, REGFILTER2_ **
             memcpy(&meds[mi++], data + mOff, sizeof(REGPINMEDIUM_));
         }
     }
-    *out = rf;
+    auto **slot = (REGFILTER2_ **)(block + slot_off);
+    *slot = rf;
+    *out_slot = (BYTE *)slot;
     return S_OK;
 }
 
@@ -1375,12 +1380,7 @@ public:
     }
 
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
-    {
-        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
-        return (ULONG)r;
-    }
+    ULONG WINAPI Release() override;
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1496,7 +1496,7 @@ public:
     std::u16string display_name_;
     std::vector<PropEntry> props_;
     pthread_mutex_t bag_lock_ = PTHREAD_MUTEX_INITIALIZER;
-    MemPropertyBag *bag_ = nullptr; /* weak pointer cleared by ~MemPropertyBag() */
+    MemPropertyBag *bag_ = nullptr; /* weak pointer cleared by MemPropertyBag::Release() before delete */
     DeviceMonikerParse parse_{ this };
 
     DeviceMonikerImpl() = default;
@@ -1563,10 +1563,30 @@ public:
                 *out = static_cast<IPropertyBag_ *>(bag);
                 return S_OK;
             }
-            bag = new (std::nothrow) MemPropertyBag(props_, this);
-            if (!bag) { pthread_mutex_unlock(&bag_lock_); return E_OUTOFMEMORY; }
-            bag_ = bag;
             pthread_mutex_unlock(&bag_lock_);
+
+            /* Take owner reference outside bag_lock_ so aggregated outer_->AddRef() never runs
+             * while holding bag_lock_. MemPropertyBag adopts this reference on success. */
+            AddRef();
+            bool adopted = false;
+            pthread_mutex_lock(&bag_lock_);
+            bag = bag_;
+            if (bag && bag->try_addref()) {
+                pthread_mutex_unlock(&bag_lock_);
+                Release();
+                *out = static_cast<IPropertyBag_ *>(bag);
+                return S_OK;
+            }
+            bag = new (std::nothrow) MemPropertyBag(props_, this);
+            if (bag) {
+                bag_ = bag;
+                adopted = true;
+            }
+            pthread_mutex_unlock(&bag_lock_);
+            if (!adopted) {
+                Release();
+                return E_OUTOFMEMORY;
+            }
             *out = static_cast<IPropertyBag_ *>(bag);
             return S_OK;
         }
@@ -1664,17 +1684,23 @@ HRESULT WINAPI DeviceMonikerParse::ParseDisplayName(ttcom::IBindCtx *bc, WCHAR *
     return owner_->ParseDisplayName(bc, nullptr, name, eaten, out);
 }
 
+/* Adopts an existing AddRef on owner (if non-null) taken by caller outside bag_lock_. */
 MemPropertyBag::MemPropertyBag(std::vector<PropEntry> init, DeviceMonikerImpl *owner)
     : props_(std::move(init)), owner_(owner)
 {
-    if (owner_) owner_->AddRef();
+}
+ULONG WINAPI MemPropertyBag::Release()
+{
+    LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+    if (!r) {
+        if (owner_) owner_->clear_bag(this);
+        delete this;
+    }
+    return (ULONG)r;
 }
 MemPropertyBag::~MemPropertyBag()
 {
-    if (owner_) {
-        owner_->clear_bag(this);
-        owner_->Release();
-    }
+    if (owner_) owner_->Release();
     pthread_mutex_destroy(&lock_);
 }
 
@@ -1841,9 +1867,14 @@ static void collect_vfw_video_compressors(const GUID &cat, std::vector<DeviceMon
             0
         };
         std::u16string fcc_s(fcc, 4);
+        auto bounded_u16 = [](const WCHAR *buf, size_t cap) -> std::u16string {
+            size_t len = 0;
+            while (len < cap && buf[len]) ++len;
+            return std::u16string((const char16_t *)buf, len);
+        };
         std::u16string friendly;
-        if (info.szDescription[0]) friendly.assign((const char16_t *)info.szDescription);
-        else if (info.szName[0]) friendly.assign((const char16_t *)info.szName);
+        if (info.szDescription[0]) friendly = bounded_u16(info.szDescription, sizeof(info.szDescription) / sizeof(info.szDescription[0]));
+        else if (info.szName[0]) friendly = bounded_u16(info.szName, sizeof(info.szName) / sizeof(info.szName[0]));
         else friendly = fcc_s;
         std::u16string disp = u"@device:cm:" + cat_s + u"\\" + fcc_s;
         std::u16string cls_s = guid_to_u16(CLSID_AVICo);
@@ -2368,7 +2399,6 @@ public:
 class FilterDataTearOff final : public IAMFilterData_ {
 public:
     FilterMapper2Impl *owner_;
-    REGFILTER2_ *last_parsed_ = nullptr;
     explicit FilterDataTearOff(FilterMapper2Impl *o) : owner_(o) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
@@ -2377,14 +2407,11 @@ public:
     {
         if (!ppRegFilter2 || !tt_mem_writable(ppRegFilter2, sizeof(*ppRegFilter2))) return E_POINTER;
         *ppRegFilter2 = nullptr;
-        REGFILTER2_ *parsed = nullptr;
-        HRESULT hr = parse_filter_data_blob(rgbFilterData, cb, &parsed);
-        if (hr < 0) return hr;
         /* Windows IAMFilterData::ParseFilterData returns a pointer to a REGFILTER2* slot so
-         * callers read `*(REGFILTER2 **)ppRegFilter2` and free it with CoTaskMemFree. */
-        last_parsed_ = parsed;
-        *ppRegFilter2 = (BYTE *)&last_parsed_;
-        return S_OK;
+         * callers read `*(REGFILTER2 **)ppRegFilter2` and free it with CoTaskMemFree.
+         * The slot lives at the tail of the single CoTaskMemAlloc block, so releasing
+         * IAMFilterData or parsing multiple blobs concurrently never invalidates or clobbers it. */
+        return parse_filter_data_blob(rgbFilterData, cb, ppRegFilter2);
     }
     HRESULT WINAPI CreateFilterData(const REGFILTER2_ *prf2, BYTE **prgbFilterData, ULONG *pcb) override
     {
@@ -4887,7 +4914,6 @@ public:
     DmoWrapperMediaObjectTearOff mo_tearoff_{ this };
     DmoWrapperResizerPropsTearOff rp_tearoff_{ this };
     tt::IUnknown *inner_unk_ = nullptr; /* non-delegating IUnknown when DMO is aggregated */
-    IMediaObject_ *agg_mo_ = nullptr;   /* cached IMediaObject* from inner_unk_ (ref balanced on outer) */
     std::shared_ptr<IMediaObject_> dmo_;
     std::shared_ptr<IWMResizerProps_> rp_;
     GUID dmo_clsid_ = GUID_NULL_;
@@ -4896,18 +4922,16 @@ public:
     void destroy() override
     {
         tt::IUnknown *iu = nullptr;
-        IMediaObject_ *amo = nullptr;
+        std::shared_ptr<IMediaObject_> old_dmo;
+        std::shared_ptr<IWMResizerProps_> old_rp;
         {
             tt::ScopedLock l(lock_);
             iu = inner_unk_; inner_unk_ = nullptr;
-            amo = agg_mo_; agg_mo_ = nullptr;
-            rp_.reset();
-            dmo_.reset();
+            old_rp = std::move(rp_);
+            old_dmo = std::move(dmo_);
         }
-        if (amo) {
-            controlling_unknown()->AddRef();
-            amo->Release();
-        }
+        old_rp.reset();
+        old_dmo.reset();
         if (iu) iu->Release();
     }
     ~DmoWrapperFilter() { destroy(); }
@@ -4981,21 +5005,22 @@ HRESULT WINAPI DmoWrapperInitTearOff::Init(const GUID &clsid, const GUID &catego
     /* Windows DMOWrapperFilter creates the DMO aggregated with its controlling IUnknown
      * and IID_IUnknown, falling back to non-aggregated creation if CLASS_E_NOAGGREGATION. */
     tt::IUnknown *inner_unk = nullptr;
-    IMediaObject_ *agg_mo = nullptr;
     std::shared_ptr<IMediaObject_> mo;
     std::shared_ptr<IWMResizerProps_> rp;
-    IMediaObject_ *active_mo = nullptr;
+    DWORD nin = 0, nout = 0;
 
     HRESULT hr = co_create_agg_via_ole32(c, owner_->controlling_unknown(), IID_IUnknown, (void **)&inner_unk);
     if (hr >= 0 && inner_unk) {
-        hr = inner_unk->QueryInterface(IID_IMediaObject_, (void **)&agg_mo);
-        if (hr < 0 || !agg_mo) {
+        IMediaObject_ *tmp_mo = nullptr;
+        hr = inner_unk->QueryInterface(IID_IMediaObject_, (void **)&tmp_mo);
+        if (hr < 0 || !tmp_mo) {
             inner_unk->Release();
             return hr < 0 ? hr : E_NOINTERFACE;
         }
-        /* Balance outer AddRef from aggregated QI to prevent circular lifetime lock. */
-        owner_->controlling_unknown()->Release();
-        active_mo = agg_mo;
+        tmp_mo->GetStreamCount(&nin, &nout);
+        /* Release temporary interface pointer immediately (balances outer AddRef from aggregated QI
+         * while owner_ is alive; destroy() then only needs inner_unk_->Release()). */
+        tmp_mo->Release();
     } else if (hr == CLASS_E_NOAGGREGATION) {
         IMediaObject_ *raw_mo = nullptr;
         hr = co_create_agg_via_ole32(c, nullptr, IID_IMediaObject_, (void **)&raw_mo);
@@ -5004,41 +5029,42 @@ HRESULT WINAPI DmoWrapperInitTearOff::Init(const GUID &clsid, const GUID &catego
         IWMResizerProps_ *raw_rp = nullptr;
         if (mo->QueryInterface(IID_IWMResizerProps_, (void **)&raw_rp) >= 0 && raw_rp)
             rp = make_com_shared(raw_rp, false);
-        active_mo = mo.get();
+        mo->GetStreamCount(&nin, &nout);
     } else {
         return hr < 0 ? hr : E_FAIL;
     }
 
-    DWORD nin = 0, nout = 0;
-    active_mo->GetStreamCount(&nin, &nout);
     if (nin > 16) nin = 16;
     if (nout > 16) nout = 16;
 
+    bool already_init = false;
     {
         tt::ScopedLock l(owner_->lock_);
         if (owner_->dmo_ || owner_->inner_unk_) {
-            if (agg_mo) { owner_->controlling_unknown()->AddRef(); agg_mo->Release(); }
-            if (inner_unk) inner_unk->Release();
-            return E_UNEXPECTED;
+            already_init = true;
+        } else {
+            owner_->inner_unk_ = inner_unk;
+            owner_->dmo_ = std::move(mo);
+            owner_->rp_ = std::move(rp);
+            owner_->dmo_clsid_ = c;
+            ds::BasePin *first_in = nullptr;
+            for (DWORD i = 0; i < nin; ++i) {
+                WCHAR nm[16];
+                nm[0] = 'i'; nm[1] = 'n'; nm[2] = (WCHAR)('0' + (i % 10)); nm[3] = 0;
+                auto *ip = new GenericInPin(owner_, nm);
+                if (!first_in) first_in = ip;
+                owner_->pins_.push_back(ip);
+            }
+            for (DWORD i = 0; i < nout; ++i) {
+                WCHAR nm[16];
+                nm[0] = 'o'; nm[1] = 'u'; nm[2] = 't'; nm[3] = (WCHAR)('0' + (i % 10)); nm[4] = 0;
+                owner_->pins_.push_back(new GenericOutPin(owner_, nm, first_in));
+            }
         }
-        owner_->inner_unk_ = inner_unk;
-        owner_->agg_mo_ = agg_mo;
-        owner_->dmo_ = std::move(mo);
-        owner_->rp_ = std::move(rp);
-        owner_->dmo_clsid_ = c;
-        ds::BasePin *first_in = nullptr;
-        for (DWORD i = 0; i < nin; ++i) {
-            WCHAR nm[16];
-            nm[0] = 'i'; nm[1] = 'n'; nm[2] = (WCHAR)('0' + (i % 10)); nm[3] = 0;
-            auto *ip = new GenericInPin(owner_, nm);
-            if (!first_in) first_in = ip;
-            owner_->pins_.push_back(ip);
-        }
-        for (DWORD i = 0; i < nout; ++i) {
-            WCHAR nm[16];
-            nm[0] = 'o'; nm[1] = 'u'; nm[2] = 't'; nm[3] = (WCHAR)('0' + (i % 10)); nm[4] = 0;
-            owner_->pins_.push_back(new GenericOutPin(owner_, nm, first_in));
-        }
+    }
+    if (already_init) {
+        if (inner_unk) inner_unk->Release();
+        return E_UNEXPECTED;
     }
     return S_OK;
 }

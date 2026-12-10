@@ -1297,10 +1297,14 @@ HRESULT Position::CanSeekBackward(LONG *v)
 
 HRESULT GraphObjectWithSite::SetSite(tt::IUnknown *pUnkSite)
 {
-    tt::ScopedLock l(g->lock_);
     if (pUnkSite) pUnkSite->AddRef();
-    if (g->site_) g->site_->Release();
-    g->site_ = pUnkSite;
+    tt::IUnknown *old = nullptr;
+    {
+        tt::ScopedLock l(g->lock_);
+        old = g->site_;
+        g->site_ = pUnkSite;
+    }
+    if (old) old->Release();
     return S_OK;
 }
 HRESULT GraphObjectWithSite::GetSite(const GUID &riid, void **ppvSite)
