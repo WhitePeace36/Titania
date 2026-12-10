@@ -9,6 +9,7 @@
  */
 #include "wmi_internal.h"
 #include "com_moniker.h"
+#include <new>
 #include <pthread.h>
 #include <string>
 #include <vector>
@@ -400,7 +401,8 @@ public:
         if (!out) return E_POINTER;
         std::vector<VARIANT> copy(items_.size());
         for (size_t i = 0; i < items_.size(); i++) { tt_VariantInit(&copy[i]); tt_VariantCopy(&copy[i], &items_[i]); }
-        *out = new VariantEnum(std::move(copy), pos_);
+        *out = new (std::nothrow) VariantEnum(std::move(copy), pos_);
+        if (!*out) { for (auto &v : copy) tt_VariantClear(&v); return E_OUTOFMEMORY; }
         return S_OK;
     }
 };
@@ -550,21 +552,25 @@ public:
     HRESULT WINAPI get__NewEnum(tt::IUnknown **unk) override
     {
         if (!unk) return E_POINTER;
+        *unk = nullptr;
         std::vector<VARIANT> items;
         if (ctx_ && SUCCEEDED(ctx_->BeginEnumeration(0))) {
             BSTR nm = nullptr; VARIANT v;
             while (ctx_->Next(0, &nm, &v) == S_OK) {
                 tt_VariantClear(&v);
                 if (nm) {
-                    VARIANT dv; tt_VariantInit(&dv); dv.vt = VT_DISPATCH;
-                    dv.pdispVal = new SWbemNamedValue(ctx_, nm);
-                    items.push_back(dv);
+                    auto *nv = new (std::nothrow) SWbemNamedValue(ctx_, nm);
                     tt_SysFreeString(nm); nm = nullptr;
+                    if (!nv) { ctx_->EndEnumeration(); for (auto &it : items) tt_VariantClear(&it); return E_OUTOFMEMORY; }
+                    VARIANT dv; tt_VariantInit(&dv); dv.vt = VT_DISPATCH;
+                    dv.pdispVal = nv;
+                    items.push_back(dv);
                 }
             }
             ctx_->EndEnumeration();
         }
-        *unk = new VariantEnum(std::move(items));
+        *unk = new (std::nothrow) VariantEnum(std::move(items));
+        if (!*unk) { for (auto &it : items) tt_VariantClear(&it); return E_OUTOFMEMORY; }
         return S_OK;
     }
     HRESULT WINAPI Item(BSTR name, LONG flags, ISWbemNamedValue **val) override
@@ -576,8 +582,8 @@ public:
         HRESULT hr = ctx_->GetValue(name, 0, &v);
         tt_VariantClear(&v);
         if (FAILED(hr)) return hr;
-        *val = new SWbemNamedValue(ctx_, name);
-        return S_OK;
+        *val = new (std::nothrow) SWbemNamedValue(ctx_, name);
+        return *val ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_Count(LONG *count) override
     {
@@ -599,8 +605,8 @@ public:
         if (!ctx_) return WBEM_E_FAILED;
         HRESULT hr = ctx_->SetValue(name, 0, val);
         if (FAILED(hr)) return hr;
-        *out = new SWbemNamedValue(ctx_, name);
-        return S_OK;
+        *out = new (std::nothrow) SWbemNamedValue(ctx_, name);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI Remove(BSTR name, LONG flags) override
     {
@@ -616,9 +622,9 @@ public:
         IWbemContext *copy = nullptr;
         HRESULT hr = ctx_->Clone(&copy);
         if (FAILED(hr) || !copy) return FAILED(hr) ? hr : WBEM_E_FAILED;
-        *out = new SWbemNamedValueSet(copy);
+        *out = new (std::nothrow) SWbemNamedValueSet(copy);
         copy->Release();
-        return S_OK;
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI DeleteAll() override { return ctx_ ? ctx_->DeleteAll() : S_OK; }
 };
@@ -733,20 +739,24 @@ public:
     HRESULT WINAPI get__NewEnum(tt::IUnknown **unk) override
     {
         if (!unk) return E_POINTER;
+        *unk = nullptr;
         std::vector<VARIANT> items;
         if (SUCCEEDED(qset_->BeginEnumeration(0))) {
             BSTR nm = nullptr;
             while (qset_->Next(0, &nm, nullptr, nullptr) == S_OK) {
                 if (nm) {
-                    VARIANT v; tt_VariantInit(&v); v.vt = VT_DISPATCH;
-                    v.pdispVal = new SWbemQualifier(qset_, nm);
-                    items.push_back(v);
+                    auto *q = new (std::nothrow) SWbemQualifier(qset_, nm);
                     tt_SysFreeString(nm); nm = nullptr;
+                    if (!q) { qset_->EndEnumeration(); for (auto &it : items) tt_VariantClear(&it); return E_OUTOFMEMORY; }
+                    VARIANT v; tt_VariantInit(&v); v.vt = VT_DISPATCH;
+                    v.pdispVal = q;
+                    items.push_back(v);
                 }
             }
             qset_->EndEnumeration();
         }
-        *unk = new VariantEnum(std::move(items));
+        *unk = new (std::nothrow) VariantEnum(std::move(items));
+        if (!*unk) { for (auto &it : items) tt_VariantClear(&it); return E_OUTOFMEMORY; }
         return S_OK;
     }
     HRESULT WINAPI Item(BSTR name, LONG flags, ISWbemQualifier **q) override
@@ -755,8 +765,8 @@ public:
         *q = nullptr;
         HRESULT hr = qset_->Get(name, 0, nullptr, nullptr);
         if (FAILED(hr)) return hr;
-        *q = new SWbemQualifier(qset_, name);
-        return S_OK;
+        *q = new (std::nothrow) SWbemQualifier(qset_, name);
+        return *q ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_Count(LONG *count) override
     {
@@ -773,7 +783,7 @@ public:
     {
         if (!name || !val) return WBEM_E_INVALID_PARAMETER;
         HRESULT hr = qset_->Put(name, val, 0);
-        if (SUCCEEDED(hr) && out) *out = new SWbemQualifier(qset_, name);
+        if (SUCCEEDED(hr) && out) { *out = new (std::nothrow) SWbemQualifier(qset_, name); if (!*out) return E_OUTOFMEMORY; }
         return hr;
     }
     HRESULT WINAPI Remove(BSTR name, LONG) override { return qset_->Delete(name); }
@@ -846,9 +856,9 @@ public:
         IWbemQualifierSet *qs = nullptr;
         HRESULT hr = obj_->GetPropertyQualifierSet(name_, &qs);
         if (FAILED(hr) || !qs) return FAILED(hr) ? hr : WBEM_E_FAILED;
-        *quals = new SWbemQualifierSet(qs);
+        *quals = new (std::nothrow) SWbemQualifierSet(qs);
         qs->Release();
-        return S_OK;
+        return *quals ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_IsArray(VARIANT_BOOL *is_array) override
     {
@@ -911,20 +921,24 @@ public:
     HRESULT WINAPI get__NewEnum(tt::IUnknown **unk) override
     {
         if (!unk) return E_POINTER;
+        *unk = nullptr;
         std::vector<VARIANT> items;
         if (SUCCEEDED(obj_->BeginEnumeration(WBEM_FLAG_NONSYSTEM_ONLY))) {
             BSTR nm = nullptr;
             while (obj_->Next(0, &nm, nullptr, nullptr, nullptr) == S_OK) {
                 if (nm) {
-                    VARIANT v; tt_VariantInit(&v); v.vt = VT_DISPATCH;
-                    v.pdispVal = new SWbemProperty(obj_, nm);
-                    items.push_back(v);
+                    auto *p = new (std::nothrow) SWbemProperty(obj_, nm);
                     tt_SysFreeString(nm); nm = nullptr;
+                    if (!p) { obj_->EndEnumeration(); for (auto &it : items) tt_VariantClear(&it); return E_OUTOFMEMORY; }
+                    VARIANT v; tt_VariantInit(&v); v.vt = VT_DISPATCH;
+                    v.pdispVal = p;
+                    items.push_back(v);
                 }
             }
             obj_->EndEnumeration();
         }
-        *unk = new VariantEnum(std::move(items));
+        *unk = new (std::nothrow) VariantEnum(std::move(items));
+        if (!*unk) { for (auto &it : items) tt_VariantClear(&it); return E_OUTOFMEMORY; }
         return S_OK;
     }
     HRESULT WINAPI Item(BSTR name, LONG flags, ISWbemProperty **prop) override
@@ -933,8 +947,8 @@ public:
         *prop = nullptr;
         HRESULT hr = obj_->Get(name, 0, nullptr, nullptr, nullptr);
         if (FAILED(hr)) return hr;
-        *prop = new SWbemProperty(obj_, name);
-        return S_OK;
+        *prop = new (std::nothrow) SWbemProperty(obj_, name);
+        return *prop ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_Count(LONG *count) override
     {
@@ -952,7 +966,7 @@ public:
         if (prop) *prop = nullptr;
         VARIANT v; tt_VariantInit(&v); v.vt = VT_NULL;
         HRESULT hr = obj_->Put(name, 0, &v, cim | (is_array ? CIM_FLAG_ARRAY : 0));
-        if (SUCCEEDED(hr) && prop) *prop = new SWbemProperty(obj_, name);
+        if (SUCCEEDED(hr) && prop) { *prop = new (std::nothrow) SWbemProperty(obj_, name); if (!*prop) return E_OUTOFMEMORY; }
         return hr;
     }
     HRESULT WINAPI Remove(BSTR name, LONG flags) override
@@ -1071,8 +1085,8 @@ public:
     HRESULT WINAPI SetAsClass() override { is_class_ = true; is_singleton_ = false; return S_OK; }
     HRESULT WINAPI get_IsSingleton(VARIANT_BOOL *v) override { if (!v) return E_POINTER; *v = is_singleton_ ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
     HRESULT WINAPI SetAsSingleton() override { is_singleton_ = true; is_class_ = false; return S_OK; }
-    HRESULT WINAPI get_Keys(ISWbemNamedValueSet **k) override { if (!k) return E_POINTER; *k = new SWbemNamedValueSet(); return S_OK; }
-    HRESULT WINAPI get_Security_(ISWbemSecurity **s) override { if (!s) return E_POINTER; *s = new SWbemSecurity(); return S_OK; }
+    HRESULT WINAPI get_Keys(ISWbemNamedValueSet **k) override { if (!k) return E_POINTER; *k = new (std::nothrow) SWbemNamedValueSet(); return *k ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_Security_(ISWbemSecurity **s) override { if (!s) return E_POINTER; *s = new (std::nothrow) SWbemSecurity(); return *s ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI get_Locale(BSTR *v) override { if (!v) return E_POINTER; *v = bstr(locale_); return S_OK; }
     HRESULT WINAPI put_Locale(BSTR v) override { locale_ = v ? (const char16_t *)v : u""; return S_OK; }
     HRESULT WINAPI get_Authority(BSTR *v) override { if (!v) return E_POINTER; *v = bstr(auth_); return S_OK; }
@@ -1183,9 +1197,9 @@ public:
         IWbemClassObject *c = nullptr;
         HRESULT hr = obj_->Clone(&c);
         if (FAILED(hr) || !c) return FAILED(hr) ? hr : WBEM_E_FAILED;
-        *out = new SWbemObject(c);
+        *out = new (std::nothrow) SWbemObject(c);
         c->Release();
-        return S_OK;
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetObjectText_(LONG flags, BSTR *text) override { return obj_->GetObjectText(flags, text); }
     HRESULT WINAPI SpawnDerivedClass_(LONG flags, ISWbemObject **out) override
@@ -1195,9 +1209,9 @@ public:
         IWbemClassObject *c = nullptr;
         HRESULT hr = obj_->SpawnDerivedClass(flags, &c);
         if (FAILED(hr) || !c) return FAILED(hr) ? hr : WBEM_E_FAILED;
-        *out = new SWbemObject(c);
+        *out = new (std::nothrow) SWbemObject(c);
         c->Release();
-        return S_OK;
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI SpawnInstance_(LONG flags, ISWbemObject **out) override
     {
@@ -1206,9 +1220,9 @@ public:
         IWbemClassObject *c = nullptr;
         HRESULT hr = obj_->SpawnInstance(flags, &c);
         if (FAILED(hr) || !c) return FAILED(hr) ? hr : WBEM_E_FAILED;
-        *out = new SWbemObject(c);
+        *out = new (std::nothrow) SWbemObject(c);
         c->Release();
-        return S_OK;
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI CompareTo_(IDispatch *other, LONG flags, VARIANT_BOOL *res) override
     {
@@ -1233,15 +1247,15 @@ public:
         IWbemQualifierSet *qs = nullptr;
         HRESULT hr = obj_->GetQualifierSet(&qs);
         if (FAILED(hr) || !qs) return FAILED(hr) ? hr : WBEM_E_FAILED;
-        *q = new SWbemQualifierSet(qs);
+        *q = new (std::nothrow) SWbemQualifierSet(qs);
         qs->Release();
-        return S_OK;
+        return *q ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_Properties_(ISWbemPropertySet **p) override
     {
         if (!p) return E_POINTER;
-        *p = new SWbemPropertySet(obj_);
-        return S_OK;
+        *p = new (std::nothrow) SWbemPropertySet(obj_);
+        return *p ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_Methods_(ISWbemMethodSet **m) override;
     HRESULT WINAPI get_Derivation_(VARIANT *arr) override
@@ -1252,14 +1266,14 @@ public:
     HRESULT WINAPI get_Path_(ISWbemObjectPath **path) override
     {
         if (!path) return E_POINTER;
-        *path = new SWbemObjectPath(obj_);
-        return S_OK;
+        *path = new (std::nothrow) SWbemObjectPath(obj_);
+        return *path ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_Security_(ISWbemSecurity **sec) override
     {
         if (!sec) return E_POINTER;
-        *sec = new SWbemSecurity();
-        return S_OK;
+        *sec = new (std::nothrow) SWbemSecurity();
+        return *sec ? S_OK : E_OUTOFMEMORY;
     }
 };
 
@@ -1311,7 +1325,7 @@ public:
         IWbemClassObject *in = nullptr;
         HRESULT hr = obj_->GetMethod(name_, 0, &in, nullptr);
         if (FAILED(hr)) return hr;
-        if (in) { *in_params = new SWbemObject(in); in->Release(); }
+        if (in) { *in_params = new (std::nothrow) SWbemObject(in); in->Release(); if (!*in_params) return E_OUTOFMEMORY; }
         return S_OK;
     }
     HRESULT WINAPI get_OutParameters(ISWbemObject **out_params) override
@@ -1321,7 +1335,7 @@ public:
         IWbemClassObject *out = nullptr;
         HRESULT hr = obj_->GetMethod(name_, 0, nullptr, &out);
         if (FAILED(hr)) return hr;
-        if (out) { *out_params = new SWbemObject(out); out->Release(); }
+        if (out) { *out_params = new (std::nothrow) SWbemObject(out); out->Release(); if (!*out_params) return E_OUTOFMEMORY; }
         return S_OK;
     }
     HRESULT WINAPI get_Qualifiers_(ISWbemQualifierSet **quals) override
@@ -1331,9 +1345,9 @@ public:
         IWbemQualifierSet *qs = nullptr;
         HRESULT hr = obj_->GetMethodQualifierSet(name_, &qs);
         if (FAILED(hr) || !qs) return FAILED(hr) ? hr : WBEM_E_FAILED;
-        *quals = new SWbemQualifierSet(qs);
+        *quals = new (std::nothrow) SWbemQualifierSet(qs);
         qs->Release();
-        return S_OK;
+        return *quals ? S_OK : E_OUTOFMEMORY;
     }
 };
 
@@ -1370,20 +1384,24 @@ public:
     HRESULT WINAPI get__NewEnum(tt::IUnknown **unk) override
     {
         if (!unk) return E_POINTER;
+        *unk = nullptr;
         std::vector<VARIANT> items;
         if (SUCCEEDED(obj_->BeginMethodEnumeration(0))) {
             BSTR nm = nullptr;
             while (obj_->NextMethod(0, &nm, nullptr, nullptr) == S_OK) {
                 if (nm) {
-                    VARIANT v; tt_VariantInit(&v); v.vt = VT_DISPATCH;
-                    v.pdispVal = new SWbemMethod(obj_, nm);
-                    items.push_back(v);
+                    auto *m = new (std::nothrow) SWbemMethod(obj_, nm);
                     tt_SysFreeString(nm); nm = nullptr;
+                    if (!m) { obj_->EndMethodEnumeration(); for (auto &it : items) tt_VariantClear(&it); return E_OUTOFMEMORY; }
+                    VARIANT v; tt_VariantInit(&v); v.vt = VT_DISPATCH;
+                    v.pdispVal = m;
+                    items.push_back(v);
                 }
             }
             obj_->EndMethodEnumeration();
         }
-        *unk = new VariantEnum(std::move(items));
+        *unk = new (std::nothrow) VariantEnum(std::move(items));
+        if (!*unk) { for (auto &it : items) tt_VariantClear(&it); return E_OUTOFMEMORY; }
         return S_OK;
     }
     HRESULT WINAPI Item(BSTR name, LONG flags, ISWbemMethod **method) override
@@ -1392,8 +1410,8 @@ public:
         *method = nullptr;
         HRESULT hr = obj_->GetMethod(name, 0, nullptr, nullptr);
         if (FAILED(hr)) return hr;
-        *method = new SWbemMethod(obj_, name);
-        return S_OK;
+        *method = new (std::nothrow) SWbemMethod(obj_, name);
+        return *method ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_Count(LONG *count) override
     {
@@ -1411,8 +1429,8 @@ public:
 HRESULT WINAPI SWbemObject::get_Methods_(ISWbemMethodSet **m)
 {
     if (!m) return E_POINTER;
-    *m = new SWbemMethodSet(obj_);
-    return S_OK;
+    *m = new (std::nothrow) SWbemMethodSet(obj_);
+    return *m ? S_OK : E_OUTOFMEMORY;
 }
 
 /* ------------------------------------------------------------------ ISWbemObjectSet */
@@ -1466,14 +1484,18 @@ public:
     HRESULT WINAPI get__NewEnum(tt::IUnknown **unk) override
     {
         if (!unk) return E_POINTER;
+        *unk = nullptr;
         std::vector<VARIANT> items;
         items.reserve(objs_.size());
         for (IWbemClassObject *o : objs_) {
+            auto *so = new (std::nothrow) SWbemObject(o);
+            if (!so) { for (auto &it : items) tt_VariantClear(&it); return E_OUTOFMEMORY; }
             VARIANT v; tt_VariantInit(&v); v.vt = VT_DISPATCH;
-            v.pdispVal = new SWbemObject(o);
+            v.pdispVal = so;
             items.push_back(v);
         }
-        *unk = new VariantEnum(std::move(items));
+        *unk = new (std::nothrow) VariantEnum(std::move(items));
+        if (!*unk) { for (auto &it : items) tt_VariantClear(&it); return E_OUTOFMEMORY; }
         return S_OK;
     }
     HRESULT WINAPI Item(BSTR path, LONG flags, ISWbemObject **obj) override
@@ -1486,8 +1508,8 @@ public:
             if (SUCCEEDED(o->Get((LPCWSTR)u"__RELPATH", 0, &v, nullptr, nullptr)) && v.vt == VT_BSTR && v.bstrVal) {
                 if (ieq_u16(target, (const char16_t *)v.bstrVal)) {
                     tt_VariantClear(&v);
-                    *obj = new SWbemObject(o);
-                    return S_OK;
+                    *obj = new (std::nothrow) SWbemObject(o);
+                    return *obj ? S_OK : E_OUTOFMEMORY;
                 }
             }
             tt_VariantClear(&v);
@@ -1495,14 +1517,14 @@ public:
         return WBEM_E_NOT_FOUND;
     }
     HRESULT WINAPI get_Count(LONG *count) override { if (!count) return E_POINTER; *count = (LONG)objs_.size(); return S_OK; }
-    HRESULT WINAPI get_Security_(ISWbemSecurity **sec) override { if (!sec) return E_POINTER; *sec = new SWbemSecurity(); return S_OK; }
+    HRESULT WINAPI get_Security_(ISWbemSecurity **sec) override { if (!sec) return E_POINTER; *sec = new (std::nothrow) SWbemSecurity(); return *sec ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI ItemIndex(LONG idx, ISWbemObject **obj) override
     {
         if (!obj) return E_POINTER;
         *obj = nullptr;
         if (idx < 0 || (size_t)idx >= objs_.size()) return WBEM_E_NOT_FOUND;
-        *obj = new SWbemObject(objs_[(size_t)idx]);
-        return S_OK;
+        *obj = new (std::nothrow) SWbemObject(objs_[(size_t)idx]);
+        return *obj ? S_OK : E_OUTOFMEMORY;
     }
 };
 
@@ -1609,9 +1631,9 @@ public:
         HRESULT hr = svc_->GetObject(path, flags & ~WBEM_FLAG_RETURN_IMMEDIATELY, ctx, &co, nullptr);
         if (ctx) ctx->Release();
         if (FAILED(hr) || !co) return FAILED(hr) ? hr : WBEM_E_NOT_FOUND;
-        *obj = new SWbemObject(co);
+        *obj = new (std::nothrow) SWbemObject(co);
         co->Release();
-        return S_OK;
+        return *obj ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetAsync(IDispatch *, BSTR, LONG, IDispatch *, IDispatch *) override { return E_NOTIMPL; }
     HRESULT WINAPI Delete(BSTR path, LONG flags, IDispatch *nvs) override
@@ -1631,9 +1653,9 @@ public:
         HRESULT hr = svc_->CreateInstanceEnum(cls, flags, ctx, &en);
         if (ctx) ctx->Release();
         if (FAILED(hr) || !en) return FAILED(hr) ? hr : WBEM_E_FAILED;
-        *set = new SWbemObjectSet(en);
+        *set = new (std::nothrow) SWbemObjectSet(en);
         en->Release();
-        return S_OK;
+        return *set ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI InstancesOfAsync(IDispatch *, BSTR, LONG, IDispatch *, IDispatch *) override { return E_NOTIMPL; }
     HRESULT WINAPI SubclassesOf(BSTR, LONG, IDispatch *, ISWbemObjectSet **s) override { if (s) *s = nullptr; return E_NOTIMPL; }
@@ -1649,9 +1671,9 @@ public:
         if (ctx) ctx->Release();
         if (wql != lang) tt_SysFreeString(wql);
         if (FAILED(hr) || !en) return FAILED(hr) ? hr : WBEM_E_FAILED;
-        *set = new SWbemObjectSet(en);
+        *set = new (std::nothrow) SWbemObjectSet(en);
         en->Release();
-        return S_OK;
+        return *set ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI ExecQueryAsync(IDispatch *, BSTR, BSTR, LONG, IDispatch *, IDispatch *) override { return E_NOTIMPL; }
     HRESULT WINAPI AssociatorsOf(BSTR, BSTR, BSTR, BSTR, BSTR, VARIANT_BOOL, VARIANT_BOOL, BSTR, BSTR, LONG, IDispatch *, ISWbemObjectSet **s) override { if (s) *s = nullptr; return E_NOTIMPL; }
@@ -1662,7 +1684,7 @@ public:
     HRESULT WINAPI ExecNotificationQueryAsync(IDispatch *, BSTR, BSTR, LONG, IDispatch *, IDispatch *) override { return E_NOTIMPL; }
     HRESULT WINAPI ExecMethod(BSTR, BSTR, IDispatch *, LONG, IDispatch *, ISWbemObject **o) override { if (o) *o = nullptr; return WBEM_E_METHOD_NOT_IMPLEMENTED; }
     HRESULT WINAPI ExecMethodAsync(IDispatch *, BSTR, BSTR, IDispatch *, LONG, IDispatch *, IDispatch *) override { return E_NOTIMPL; }
-    HRESULT WINAPI get_Security_(ISWbemSecurity **sec) override { if (!sec) return E_POINTER; *sec = new SWbemSecurity(); return S_OK; }
+    HRESULT WINAPI get_Security_(ISWbemSecurity **sec) override { if (!sec) return E_POINTER; *sec = new (std::nothrow) SWbemSecurity(); return *sec ? S_OK : E_OUTOFMEMORY; }
 };
 
 /* ------------------------------------------------------------------ ISWbemLocator */
@@ -1717,11 +1739,11 @@ public:
         tt_SysFreeString(bfull);
         loc->Release();
         if (FAILED(hr) || !svc) return FAILED(hr) ? hr : WBEM_E_FAILED;
-        *out = new SWbemServices(svc);
+        *out = new (std::nothrow) SWbemServices(svc);
         svc->Release();
-        return S_OK;
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI get_Security_(ISWbemSecurity **sec) override { if (!sec) return E_POINTER; *sec = new SWbemSecurity(); return S_OK; }
+    HRESULT WINAPI get_Security_(ISWbemSecurity **sec) override { if (!sec) return E_POINTER; *sec = new (std::nothrow) SWbemSecurity(); return *sec ? S_OK : E_OUTOFMEMORY; }
 };
 
 /* ------------------------------------------------------------------ CLSID_WinMGMTS (IParseDisplayName for "winmgmts:") */
@@ -1770,7 +1792,8 @@ public:
             wp->Release();
         }
 
-        SWbemLocator *loc = new SWbemLocator();
+        SWbemLocator *loc = new (std::nothrow) SWbemLocator();
+        if (!loc) return E_OUTOFMEMORY;
         BSTR bsrv = srv.empty() ? nullptr : bstr(srv);
         BSTR bns = ns.empty() ? nullptr : bstr(ns);
         ISWbemServices *svc = nullptr;
@@ -1807,7 +1830,9 @@ template <class T>
 HRESULT create_wbemdisp(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
-    T *o = new T();
+    *out = nullptr;
+    T *o = new (std::nothrow) T();
+    if (!o) return E_OUTOFMEMORY;
     HRESULT hr = o->QueryInterface(iid, out);
     o->Release();
     return hr;

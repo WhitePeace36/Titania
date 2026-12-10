@@ -48,6 +48,7 @@
 #include <algorithm>
 #include <limits>
 #include <map>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -4566,7 +4567,8 @@ public:
     {
         if (!psiRoot) return E_POINTER;
         psiRoot->AddRef();
-        ComBox *cb = new ComBox(psiRoot);
+        ComBox *cb = new (std::nothrow) ComBox(psiRoot);
+        if (!cb) { psiRoot->Release(); return E_OUTOFMEMORY; }
         std::u16string name = item_display_name(psiRoot, 0 /* SIGDN_NORMALDISPLAY */);
         HANDLE hti = tv_insert(nullptr, name);
         bool expand = (grfRootStyle & 0x0002u /* NSTCRS_EXPANDED */) != 0;
@@ -4666,7 +4668,9 @@ public:
             if (it) { it->AddRef(); roots.push_back(it); }
             b->unpin();
         }
-        *ppsiaRootItems = new NstcItemArrayImpl(std::move(roots));
+        auto *arr = new (std::nothrow) NstcItemArrayImpl(std::move(roots));
+        if (!arr) { for (auto *it : roots) if (it) it->Release(); return E_OUTOFMEMORY; }
+        *ppsiaRootItems = arr;
         return S_OK;
     }
     HRESULT WINAPI SetItemState(IShellItem_ *psi, DWORD mask, DWORD flags) override
@@ -4722,7 +4726,9 @@ public:
             if (it) { it->AddRef(); sel.push_back(it); }
             b->unpin();
         }
-        *psiaItems = new NstcItemArrayImpl(std::move(sel));
+        auto *arr = new (std::nothrow) NstcItemArrayImpl(std::move(sel));
+        if (!arr) { for (auto *it : sel) if (it) it->Release(); return E_OUTOFMEMORY; }
+        *psiaItems = arr;
         return S_OK;
     }
     HRESULT WINAPI GetItemCustomState(IShellItem_ *psi, int32_t *piState) override
@@ -6679,7 +6685,8 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
         HRESULT WINAPI SetSite(tt::IUnknown *pSite) override
         {
             if (pSite) pSite->AddRef();
-            ComBox *nb = pSite ? new ComBox(pSite) : nullptr;
+            ComBox *nb = pSite ? new (std::nothrow) ComBox(pSite) : nullptr;
+            if (pSite && !nb) { pSite->Release(); return E_OUTOFMEMORY; }
             pthread_mutex_lock(&owner_->mu_);
             ComBox *old = owner_->site_;
             owner_->site_ = nb;
@@ -7111,7 +7118,8 @@ class NewMenuImpl final : public IShellExtInit_p2 {
         HRESULT WINAPI SetSite(tt::IUnknown *pSite) override
         {
             if (pSite) pSite->AddRef();
-            ComBox *nb = pSite ? new ComBox(pSite) : nullptr;
+            ComBox *nb = pSite ? new (std::nothrow) ComBox(pSite) : nullptr;
+            if (pSite && !nb) { pSite->Release(); return E_OUTOFMEMORY; }
             pthread_mutex_lock(&owner_->mu_);
             ComBox *old = owner_->site_;
             owner_->site_ = nb;
@@ -8522,9 +8530,9 @@ public:
         if (!probe_out_ptr((void **)ppid)) return E_POINTER;
         LONG idx = -1;
         if (!var_to_long(&index, &idx) || idx < 0 || idx > (LONG)verbs_.size()) return S_OK; /* *ppid = nullptr */
-        if (idx == (LONG)verbs_.size()) *ppid = new ShellVerbImpl(u"");
-        else *ppid = new ShellVerbImpl(verbs_[(size_t)idx]);
-        return S_OK;
+        if (idx == (LONG)verbs_.size()) *ppid = new (std::nothrow) ShellVerbImpl(u"");
+        else *ppid = new (std::nothrow) ShellVerbImpl(verbs_[(size_t)idx]);
+        return *ppid ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI _NewEnum(tt::IUnknown **ppunk) override { if (probe_out_ptr((void **)ppunk)) *ppunk = nullptr; return E_NOTIMPL; }
 };
@@ -8605,9 +8613,9 @@ public:
             pf->Release();
         } else hr = E_FAIL;
         if (hr < 0) { sl->Release(); return hr; }
-        *ppid = new ShellLinkDualImpl(sl);
+        *ppid = new (std::nothrow) ShellLinkDualImpl(sl);
         sl->Release();
-        return S_OK;
+        return *ppid ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_GetFolder(IDispatch **ppid) override { if (probe_out_ptr((void **)ppid)) *ppid = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI get_IsLink(VARIANT_BOOL *pb) override
@@ -8641,8 +8649,8 @@ public:
     HRESULT WINAPI Verbs(FolderItemVerbs_p2 **ppfic) override
     {
         if (!probe_out_ptr((void **)ppfic)) return E_POINTER;
-        *ppfic = new ShellVerbsImpl();
-        return S_OK;
+        *ppfic = new (std::nothrow) ShellVerbsImpl();
+        return *ppfic ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI InvokeVerb(VARIANT) override { return S_OK; }
     HRESULT WINAPI InvokeVerbEx(VARIANT, VARIANT) override { return S_OK; }
@@ -8685,10 +8693,21 @@ class ShellFolderItemsImpl final : public FolderItems3_p2 {
             }
             ULONG got = 0;
             while (got < celt && pos_ < owner_->entries_.size()) {
-                const Entry &e = owner_->entries_[pos_++];
+                const Entry &e = owner_->entries_[pos_];
+                auto *item = new (std::nothrow) ShellFolderItemImpl(owner_->parent_, e.path, e.name, e.is_dir);
+                if (!item) {
+                    for (ULONG j = 0; j < got; j++) {
+                        if (rgVar[j].pdispVal) rgVar[j].pdispVal->Release();
+                        memset(&rgVar[j], 0, sizeof(VARIANT));
+                    }
+                    pos_ -= got;
+                    if (pFetched) *pFetched = 0;
+                    return E_OUTOFMEMORY;
+                }
+                pos_++;
                 memset(&rgVar[got], 0, sizeof(VARIANT));
                 rgVar[got].vt = 9 /* VT_DISPATCH */;
-                rgVar[got].pdispVal = new ShellFolderItemImpl(owner_->parent_, e.path, e.name, e.is_dir);
+                rgVar[got].pdispVal = item;
                 got++;
             }
             if (pFetched) *pFetched = got;
@@ -8704,7 +8723,8 @@ class ShellFolderItemsImpl final : public FolderItems3_p2 {
         HRESULT WINAPI Clone(IEnumVARIANT_p2 **pp) override
         {
             if (!probe_out_ptr((void **)pp)) return E_POINTER;
-            EnumImpl *e = new EnumImpl(owner_);
+            EnumImpl *e = new (std::nothrow) EnumImpl(owner_);
+            if (!e) return E_OUTOFMEMORY;
             e->pos_ = pos_;
             *pp = e;
             return S_OK;
@@ -8783,8 +8803,8 @@ public:
         if (var_to_long(v, &idx)) {
             if (idx < 0 || (size_t)idx >= entries_.size()) return S_FALSE;
             const Entry &e = entries_[(size_t)idx];
-            *ppid = new ShellFolderItemImpl(parent_, e.path, e.name, e.is_dir);
-            return S_OK;
+            *ppid = new (std::nothrow) ShellFolderItemImpl(parent_, e.path, e.name, e.is_dir);
+            return *ppid ? S_OK : E_OUTOFMEMORY;
         }
         if (v->vt == 8 /* VT_BSTR */ && v->bstrVal) {
             std::u16string rel;
@@ -8799,24 +8819,24 @@ public:
             if (a == 0xFFFFFFFFu) return S_FALSE;
             size_t sep = rel.find_last_of(u"\\/");
             std::u16string nm = (sep == std::u16string::npos) ? rel : rel.substr(sep + 1);
-            *ppid = new ShellFolderItemImpl(parent_, full, nm, (a & 0x10u) != 0);
-            return S_OK;
+            *ppid = new (std::nothrow) ShellFolderItemImpl(parent_, full, nm, (a & 0x10u) != 0);
+            return *ppid ? S_OK : E_OUTOFMEMORY;
         }
         return S_FALSE;
     }
     HRESULT WINAPI _NewEnum(tt::IUnknown **ppunk) override
     {
         if (!probe_out_ptr((void **)ppunk)) return E_POINTER;
-        *ppunk = new EnumImpl(this);
-        return S_OK;
+        *ppunk = new (std::nothrow) EnumImpl(this);
+        return *ppunk ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI InvokeVerbEx(VARIANT, VARIANT) override { return S_OK; }
     HRESULT WINAPI Filter(LONG, BSTR) override { return S_OK; }
     HRESULT WINAPI get_Verbs(FolderItemVerbs_p2 **ppfic) override
     {
         if (!probe_out_ptr((void **)ppfic)) return E_POINTER;
-        *ppfic = new ShellVerbsImpl();
-        return S_OK;
+        *ppfic = new (std::nothrow) ShellVerbsImpl();
+        return *ppfic ? S_OK : E_OUTOFMEMORY;
     }
 };
 
@@ -8865,8 +8885,8 @@ public:
     HRESULT WINAPI Items(FolderItems_p2 **ppid) override
     {
         if (!probe_out_ptr((void **)ppid)) return E_POINTER;
-        *ppid = new ShellFolderItemsImpl(this, path_);
-        return S_OK;
+        *ppid = new (std::nothrow) ShellFolderItemsImpl(this, path_);
+        return *ppid ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI ParseName(BSTR bName, FolderItem_p2 **ppid) override
     {
@@ -8883,8 +8903,8 @@ public:
         if (a == 0xFFFFFFFFu) return S_FALSE;
         size_t sep = rel.find_last_of(u"\\/");
         std::u16string nm = (sep == std::u16string::npos) ? rel : rel.substr(sep + 1);
-        *ppid = new ShellFolderItemImpl(this, full, nm, (a & 0x10u) != 0);
-        return S_OK;
+        *ppid = new (std::nothrow) ShellFolderItemImpl(this, full, nm, (a & 0x10u) != 0);
+        return *ppid ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI NewFolder(BSTR, VARIANT) override { return E_NOTIMPL; }
     HRESULT WINAPI MoveHere(VARIANT, VARIANT) override { return E_NOTIMPL; }
@@ -8898,8 +8918,8 @@ public:
     HRESULT WINAPI get_Self(FolderItem_p2 **ppfi) override
     {
         if (!probe_out_ptr((void **)ppfi)) return E_POINTER;
-        *ppfi = new ShellFolderItemImpl(this, path_, title_, true);
-        return S_OK;
+        *ppfi = new (std::nothrow) ShellFolderItemImpl(this, path_, title_, true);
+        return *ppfi ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_OfflineStatus(LONG *pul) override { if (!probe_write(pul)) return E_POINTER; *pul = -1; return S_OK; }
     HRESULT WINAPI Synchronize() override { return S_OK; }
@@ -9007,23 +9027,23 @@ public:
         LONG csidl = -1;
         if (var_to_long(v, &csidl)) {
             if (csidl == 0x0A /* ssfBITBUCKET */) {
-                *p = new ShellFolderDispImpl(this, u"::{645FF040-5081-101B-9F08-00AA002F954E}", u"Recycle Bin");
-                return S_OK;
+                *p = new (std::nothrow) ShellFolderDispImpl(this, u"::{645FF040-5081-101B-9F08-00AA002F954E}", u"Recycle Bin");
+                return *p ? S_OK : E_OUTOFMEMORY;
             }
             if (csidl == 0x11 /* ssfDRIVES */) {
-                *p = new ShellFolderDispImpl(this, u"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", u"This PC");
-                return S_OK;
+                *p = new (std::nothrow) ShellFolderDispImpl(this, u"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", u"This PC");
+                return *p ? S_OK : E_OUTOFMEMORY;
             }
             if (csidl == 0x03 /* ssfCONTROLS */) {
-                *p = new ShellFolderDispImpl(this, u"::{26EE0668-A00A-44D7-9371-BEB064C98683}", u"Control Panel");
-                return S_OK;
+                *p = new (std::nothrow) ShellFolderDispImpl(this, u"::{26EE0668-A00A-44D7-9371-BEB064C98683}", u"Control Panel");
+                return *p ? S_OK : E_OUTOFMEMORY;
             }
             auto sgfp = (HRESULT (WINAPI *)(HWND, int, HANDLE, DWORD, WCHAR *))tt_builtin_lookup("shell32", "SHGetFolderPathW");
             WCHAR buf[1024] = {};
             if (sgfp && sgfp(nullptr, (int)csidl, nullptr, 0, buf) == S_OK && buf[0]) {
                 std::u16string path((const char16_t *)buf);
-                *p = new ShellFolderDispImpl(this, path, title_from_path(path));
-                return S_OK;
+                *p = new (std::nothrow) ShellFolderDispImpl(this, path, title_from_path(path));
+                return *p ? S_OK : E_OUTOFMEMORY;
             }
             return S_FALSE;
         }
@@ -9041,8 +9061,8 @@ public:
                 if (a == 0xFFFFFFFFu || !(a & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */)) return S_FALSE;
                 while (s.size() > 3 && (s.back() == u'\\' || s.back() == u'/')) s.pop_back();
             }
-            *p = new ShellFolderDispImpl(this, s, title_from_path(s));
-            return S_OK;
+            *p = new (std::nothrow) ShellFolderDispImpl(this, s, title_from_path(s));
+            return *p ? S_OK : E_OUTOFMEMORY;
         }
         return S_FALSE;
     }

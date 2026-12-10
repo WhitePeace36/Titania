@@ -21,6 +21,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <cmath>
+#include <new>
 #include <cpuid.h>
 #include <dirent.h>
 #include <errno.h>
@@ -1931,8 +1932,8 @@ public:
         pthread_mutex_lock(&lock_);
         std::vector<entry> snap = entries_;
         pthread_mutex_unlock(&lock_);
-        *copy = new Context(std::move(snap));
-        return S_OK;
+        *copy = new (std::nothrow) Context(std::move(snap));
+        return *copy ? S_OK : WBEM_E_OUT_OF_MEMORY;
     }
     HRESULT WINAPI GetNames(LONG flags, SAFEARRAY **names) override
     {
@@ -2159,8 +2160,8 @@ public:
             o_.quals_init = true;
         }
         pthread_mutex_unlock(&lock_);
-        *q = new QualifierSet(this, "");
-        return S_OK;
+        *q = new (std::nothrow) QualifierSet(this, "");
+        return *q ? S_OK : WBEM_E_OUT_OF_MEMORY;
     }
     HRESULT WINAPI Get(LPCWSTR name, LONG flags, VARIANT *val, LONG *type, LONG *flavor) override
     {
@@ -2339,8 +2340,8 @@ public:
         }
         std::string canonical = p->name;
         pthread_mutex_unlock(&lock_);
-        *q = new QualifierSet(this, std::move(canonical));
-        return S_OK;
+        *q = new (std::nothrow) QualifierSet(this, std::move(canonical));
+        return *q ? S_OK : WBEM_E_OUT_OF_MEMORY;
     }
     HRESULT WINAPI Clone(IWbemClassObject **copy) override
     {
@@ -2348,8 +2349,8 @@ public:
         pthread_mutex_lock(&lock_);
         object c = o_;
         pthread_mutex_unlock(&lock_);
-        *copy = new ClassObject(std::move(c));
-        return S_OK;
+        *copy = new (std::nothrow) ClassObject(std::move(c));
+        return *copy ? S_OK : WBEM_E_OUT_OF_MEMORY;
     }
     HRESULT WINAPI GetObjectText(LONG flags, BSTR *text) override
     {
@@ -2396,8 +2397,8 @@ public:
         d.superclass = o_.cls;
         d.genus = WBEM_GENUS_CLASS;
         pthread_mutex_unlock(&lock_);
-        *o = new ClassObject(std::move(d));
-        return S_OK;
+        *o = new (std::nothrow) ClassObject(std::move(d));
+        return *o ? S_OK : WBEM_E_OUT_OF_MEMORY;
     }
     HRESULT WINAPI SpawnInstance(LONG flags, IWbemClassObject **o) override
     {
@@ -2406,8 +2407,8 @@ public:
         object inst = o_;
         inst.genus = WBEM_GENUS_INSTANCE;
         pthread_mutex_unlock(&lock_);
-        *o = new ClassObject(std::move(inst));
-        return S_OK;
+        *o = new (std::nothrow) ClassObject(std::move(inst));
+        return *o ? S_OK : WBEM_E_OUT_OF_MEMORY;
     }
     HRESULT WINAPI CompareTo(LONG flags, IWbemClassObject *other) override
     {
@@ -2999,7 +3000,17 @@ public:
         if (!objs || !returned) return WBEM_E_INVALID_PARAMETER;
         if (err_ != S_OK) { *returned = 0; return err_; }
         ULONG n = 0;
-        while (n < count && pos_ < objs_.size()) objs[n++] = new ClassObject(objs_[pos_++]);
+        while (n < count && pos_ < objs_.size()) {
+            auto *co = new (std::nothrow) ClassObject(objs_[pos_]);
+            if (!co) {
+                for (ULONG j = 0; j < n; j++) { objs[j]->Release(); objs[j] = nullptr; }
+                pos_ -= n;
+                *returned = 0;
+                return WBEM_E_OUT_OF_MEMORY;
+            }
+            objs[n++] = co;
+            pos_++;
+        }
         *returned = n;
         return n == count ? S_OK : WBEM_S_FALSE;
     }
@@ -3018,7 +3029,14 @@ public:
             std::vector<IWbemClassObject *> batch;
             batch.reserve(count < objs_.size() - pos_ ? count : objs_.size() - pos_);
             while (n < count && pos_ < objs_.size()) {
-                batch.push_back(new ClassObject(objs_[pos_++]));
+                auto *co = new (std::nothrow) ClassObject(objs_[pos_]);
+                if (!co) {
+                    for (auto *p : batch) p->Release();
+                    pos_ -= n;
+                    return WBEM_E_OUT_OF_MEMORY;
+                }
+                batch.push_back(co);
+                pos_++;
                 n++;
             }
             if (!batch.empty()) {
@@ -3034,7 +3052,9 @@ public:
     HRESULT WINAPI Clone(IEnumWbemClassObject **e) override
     {
         if (!e) return WBEM_E_INVALID_PARAMETER;
-        Enumerator *c = err_ != S_OK ? new Enumerator(err_) : new Enumerator(objs_);
+        *e = nullptr;
+        Enumerator *c = err_ != S_OK ? new (std::nothrow) Enumerator(err_) : new (std::nothrow) Enumerator(objs_);
+        if (!c) return WBEM_E_OUT_OF_MEMORY;
         c->pos_ = pos_;
         *e = c;
         return S_OK;
@@ -3399,13 +3419,18 @@ public:
         if (!has_root && !ns_.empty()) full = ns_ + "\\" + n;
         bool c2 = ieq(full, "root\\cimv2");
         if (!valid_namespace(full)) {
-            if (semisync) { *res = new CallResult(WBEM_E_INVALID_NAMESPACE, nullptr, nullptr); return S_OK; }
+            if (semisync) {
+                *res = new (std::nothrow) CallResult(WBEM_E_INVALID_NAMESPACE, nullptr, nullptr);
+                return *res ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            }
             return WBEM_E_INVALID_NAMESPACE;
         }
-        Services *s = new Services(c2, c2 ? "ROOT\\CIMV2" : full);
+        Services *s = new (std::nothrow) Services(c2, c2 ? "ROOT\\CIMV2" : full);
+        if (!s) return WBEM_E_OUT_OF_MEMORY;
         if (semisync) {
-            *res = new CallResult(S_OK, nullptr, s);
+            *res = new (std::nothrow) CallResult(S_OK, nullptr, s);
             s->Release();
+            if (!*res) return WBEM_E_OUT_OF_MEMORY;
         } else {
             *out = s;
         }
@@ -3429,9 +3454,9 @@ public:
         ClassObject *co = nullptr;
         HRESULT hr = resolve_object_path(path, &co);
         if (semisync) {
-            *res = new CallResult(hr, co, nullptr, SUCCEEDED(hr) ? u16(u8(path)) : std::u16string{});
+            *res = new (std::nothrow) CallResult(hr, co, nullptr, SUCCEEDED(hr) ? u16(u8(path)) : std::u16string{});
             if (co) co->Release();
-            return S_OK;
+            return *res ? S_OK : WBEM_E_OUT_OF_MEMORY;
         }
         if (hr == S_OK && obj) *obj = co;
         else if (co) co->Release();
@@ -3476,8 +3501,12 @@ public:
     }
     HRESULT WINAPI PutClass(IWbemClassObject *, LONG flags, IWbemContext *, IWbemCallResult **res) override
     {
-        if (res) *res = (flags & WBEM_FLAG_RETURN_IMMEDIATELY) ? new CallResult(WBEM_E_ACCESS_DENIED, nullptr, nullptr) : nullptr;
-        return (res && (flags & WBEM_FLAG_RETURN_IMMEDIATELY)) ? S_OK : WBEM_E_ACCESS_DENIED;
+        if (res && (flags & WBEM_FLAG_RETURN_IMMEDIATELY)) {
+            *res = new (std::nothrow) CallResult(WBEM_E_ACCESS_DENIED, nullptr, nullptr);
+            return *res ? S_OK : WBEM_E_OUT_OF_MEMORY;
+        }
+        if (res) *res = nullptr;
+        return WBEM_E_ACCESS_DENIED;
     }
     HRESULT WINAPI PutClassAsync(IWbemClassObject *, LONG, IWbemContext *, IWbemObjectSink *sink) override
     {
@@ -3487,8 +3516,12 @@ public:
     }
     HRESULT WINAPI DeleteClass(BSTR, LONG flags, IWbemContext *, IWbemCallResult **res) override
     {
-        if (res) *res = (flags & WBEM_FLAG_RETURN_IMMEDIATELY) ? new CallResult(WBEM_E_ACCESS_DENIED, nullptr, nullptr) : nullptr;
-        return (res && (flags & WBEM_FLAG_RETURN_IMMEDIATELY)) ? S_OK : WBEM_E_ACCESS_DENIED;
+        if (res && (flags & WBEM_FLAG_RETURN_IMMEDIATELY)) {
+            *res = new (std::nothrow) CallResult(WBEM_E_ACCESS_DENIED, nullptr, nullptr);
+            return *res ? S_OK : WBEM_E_OUT_OF_MEMORY;
+        }
+        if (res) *res = nullptr;
+        return WBEM_E_ACCESS_DENIED;
     }
     HRESULT WINAPI DeleteClassAsync(BSTR, LONG, IWbemContext *, IWbemObjectSink *sink) override
     {
@@ -3499,8 +3532,11 @@ public:
     HRESULT WINAPI CreateClassEnum(BSTR, LONG flags, IWbemContext *, IEnumWbemClassObject **e) override
     {
         if (!e) return WBEM_E_INVALID_PARAMETER;
-        if (flags & WBEM_FLAG_RETURN_IMMEDIATELY) { *e = new Enumerator(WBEM_E_NOT_SUPPORTED); return S_OK; }
         *e = nullptr;
+        if (flags & WBEM_FLAG_RETURN_IMMEDIATELY) {
+            *e = new (std::nothrow) Enumerator(WBEM_E_NOT_SUPPORTED);
+            return *e ? S_OK : WBEM_E_OUT_OF_MEMORY;
+        }
         return E_NOTIMPL;
     }
     HRESULT WINAPI CreateClassEnumAsync(BSTR, LONG, IWbemContext *, IWbemObjectSink *sink) override
@@ -3511,8 +3547,12 @@ public:
     }
     HRESULT WINAPI PutInstance(IWbemClassObject *, LONG flags, IWbemContext *, IWbemCallResult **res) override
     {
-        if (res) *res = (flags & WBEM_FLAG_RETURN_IMMEDIATELY) ? new CallResult(WBEM_E_ACCESS_DENIED, nullptr, nullptr) : nullptr;
-        return (res && (flags & WBEM_FLAG_RETURN_IMMEDIATELY)) ? S_OK : WBEM_E_ACCESS_DENIED;
+        if (res && (flags & WBEM_FLAG_RETURN_IMMEDIATELY)) {
+            *res = new (std::nothrow) CallResult(WBEM_E_ACCESS_DENIED, nullptr, nullptr);
+            return *res ? S_OK : WBEM_E_OUT_OF_MEMORY;
+        }
+        if (res) *res = nullptr;
+        return WBEM_E_ACCESS_DENIED;
     }
     HRESULT WINAPI PutInstanceAsync(IWbemClassObject *, LONG, IWbemContext *, IWbemObjectSink *sink) override
     {
@@ -3522,8 +3562,12 @@ public:
     }
     HRESULT WINAPI DeleteInstance(BSTR, LONG flags, IWbemContext *, IWbemCallResult **res) override
     {
-        if (res) *res = (flags & WBEM_FLAG_RETURN_IMMEDIATELY) ? new CallResult(WBEM_E_ACCESS_DENIED, nullptr, nullptr) : nullptr;
-        return (res && (flags & WBEM_FLAG_RETURN_IMMEDIATELY)) ? S_OK : WBEM_E_ACCESS_DENIED;
+        if (res && (flags & WBEM_FLAG_RETURN_IMMEDIATELY)) {
+            *res = new (std::nothrow) CallResult(WBEM_E_ACCESS_DENIED, nullptr, nullptr);
+            return *res ? S_OK : WBEM_E_OUT_OF_MEMORY;
+        }
+        if (res) *res = nullptr;
+        return WBEM_E_ACCESS_DENIED;
     }
     HRESULT WINAPI DeleteInstanceAsync(BSTR, LONG, IWbemContext *, IWbemObjectSink *sink) override
     {
@@ -3559,7 +3603,10 @@ public:
         query q = parse_wql(t);
         if (!q.ok) {
             TT_TRACE("wmi: cannot parse query\n");
-            if (flags & WBEM_FLAG_RETURN_IMMEDIATELY) { *e = new Enumerator(WBEM_E_INVALID_QUERY); return S_OK; }
+            if (flags & WBEM_FLAG_RETURN_IMMEDIATELY) {
+                *e = new (std::nothrow) Enumerator(WBEM_E_INVALID_QUERY);
+                return *e ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            }
             return WBEM_E_INVALID_QUERY;
         }
         return run(q, flags, e);
@@ -3838,9 +3885,9 @@ public:
         *stub = nullptr;
         IWbemObjectSink *sink = nullptr;
         if (SUCCEEDED(object->QueryInterface(IID_IWbemObjectSink, (void **)&sink)) && sink) {
-            *stub = new SinkStub(sink);
+            *stub = new (std::nothrow) SinkStub(sink);
             sink->Release();
-            return S_OK;
+            return *stub ? S_OK : WBEM_E_OUT_OF_MEMORY;
         }
         object->AddRef();
         *stub = object;
@@ -3850,8 +3897,8 @@ public:
     {
         (void)flags;
         if (!sink || !stub || reserved != nullptr) return WBEM_E_INVALID_PARAMETER;
-        *stub = new SinkStub(sink);
-        return S_OK;
+        *stub = new (std::nothrow) SinkStub(sink);
+        return *stub ? S_OK : WBEM_E_OUT_OF_MEMORY;
     }
 };
 
@@ -4254,8 +4301,8 @@ public:
         bool cimv2 = ieq(ns, "root\\cimv2");
         if (!valid_namespace(ns))
             return WBEM_E_INVALID_NAMESPACE;
-        *out = new Services(cimv2, cimv2 ? "ROOT\\CIMV2" : ns);
-        return S_OK;
+        *out = new (std::nothrow) Services(cimv2, cimv2 ? "ROOT\\CIMV2" : ns);
+        return *out ? S_OK : WBEM_E_OUT_OF_MEMORY;
     }
 };
 

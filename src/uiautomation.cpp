@@ -32,6 +32,7 @@ extern HWND tt_user_focus_window(void);
 #include <string.h>
 #include <wchar.h>
 #include <algorithm>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -1375,7 +1376,8 @@ HRESULT WINAPI HwndFragmentTearOff::Navigate(int direction, IRawElementProviderF
         return E_INVALIDARG;
     }
     if (!target || target == h || !is_valid_hwnd(target)) return S_OK;
-    UiaHwndHostProvider *hp = new UiaHwndHostProvider(target);
+    UiaHwndHostProvider *hp = new (std::nothrow) UiaHwndHostProvider(target);
+    if (!hp) return E_OUTOFMEMORY;
     HRESULT hr = hp->QueryInterface(IID_IRawElementProviderFragment_, (void **)pRetVal);
     hp->Release();
     return hr;
@@ -2370,7 +2372,9 @@ public:
     HRESULT WINAPI Clone(IUIAutomationCacheRequest_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        ComCacheRequest *c = new ComCacheRequest();
+        *out = nullptr;
+        ComCacheRequest *c = new (std::nothrow) ComCacheRequest();
+        if (!c) return E_OUTOFMEMORY;
         c->props = props;
         c->patterns = patterns;
         c->scope = scope;
@@ -2561,7 +2565,8 @@ public:
         if (!cond) return E_INVALIDARG;
         std::vector<IUIAutomationElement_ *> res;
         collect_matches(hnode_, scope, cond, false, 0, res);
-        *found = new ComElementArray(std::move(res));
+        *found = new (std::nothrow) ComElementArray(std::move(res));
+        if (!*found) { for (auto *e : res) if (e) e->Release(); return E_OUTOFMEMORY; }
         return S_OK;
     }
     HRESULT WINAPI FindFirstBuildCache(int scope, IUIAutomationCondition_ *cond, IUIAutomationCacheRequest_ *, IUIAutomationElement_ **found) override { return FindFirst(scope, cond, found); }
@@ -2628,8 +2633,8 @@ public:
     HRESULT WINAPI GetCachedChildren(IUIAutomationElementArray_ **c) override
     {
         if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER;
-        *c = new ComElementArray({});
-        return S_OK;
+        *c = new (std::nothrow) ComElementArray({});
+        return *c ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_CurrentProcessId(int *r) override { return get_int_prop(PROP_ProcessId, r); }
     HRESULT WINAPI get_CurrentControlType(int *r) override { return get_int_prop(PROP_ControlType, r, CT_Custom); }
@@ -2702,20 +2707,20 @@ public:
     HRESULT WINAPI get_CurrentControllerFor(IUIAutomationElementArray_ **r) override
     {
         if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
-        *r = new ComElementArray({});
-        return S_OK;
+        *r = new (std::nothrow) ComElementArray({});
+        return *r ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_CurrentDescribedBy(IUIAutomationElementArray_ **r) override
     {
         if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
-        *r = new ComElementArray({});
-        return S_OK;
+        *r = new (std::nothrow) ComElementArray({});
+        return *r ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_CurrentFlowsTo(IUIAutomationElementArray_ **r) override
     {
         if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
-        *r = new ComElementArray({});
-        return S_OK;
+        *r = new (std::nothrow) ComElementArray({});
+        return *r ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_CurrentProviderDescription(BSTR *r) override { return get_bstr_prop(PROP_ProviderDescription, r); }
     /* Cached getters delegate to Current */
@@ -2867,7 +2872,7 @@ class CUIAutomationImpl final : public tt::Com<CUIAutomationImpl, IUIAutomation2
         bool disc = false;
         snapshot_node_provider(n, &p, &sub->root_hwnd, &disc);
         if (p) {
-            sub->root_prov_holder = new ProviderHolder(p);
+            sub->root_prov_holder = new (std::nothrow) ProviderHolder(p);
             p->Release();
         }
         n->Release();
@@ -2949,8 +2954,8 @@ public:
         if (!w || !tt_mem_writable(w, sizeof *w)) return E_POINTER;
         *w = nullptr;
         if (!cond) return E_INVALIDARG;
-        *w = new ComTreeWalker(cond);
-        return S_OK;
+        *w = new (std::nothrow) ComTreeWalker(cond);
+        return *w ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_ControlViewWalker(IUIAutomationTreeWalker_ **w) override
     {
@@ -2990,35 +2995,35 @@ public:
     HRESULT WINAPI CreateCacheRequest(IUIAutomationCacheRequest_ **r) override
     {
         if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
-        *r = new ComCacheRequest();
-        return S_OK;
+        *r = new (std::nothrow) ComCacheRequest();
+        return *r ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI CreateTrueCondition(IUIAutomationCondition_ **c) override
     {
         if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER;
-        *c = new ComBoolCondition(TRUE);
-        return S_OK;
+        *c = new (std::nothrow) ComBoolCondition(TRUE);
+        return *c ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI CreateFalseCondition(IUIAutomationCondition_ **c) override
     {
         if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER;
-        *c = new ComBoolCondition(FALSE);
-        return S_OK;
+        *c = new (std::nothrow) ComBoolCondition(FALSE);
+        return *c ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI CreatePropertyCondition(int pid, VARIANT v, IUIAutomationCondition_ **c) override { return CreatePropertyConditionEx(pid, v, PCF_None, c); }
     HRESULT WINAPI CreatePropertyConditionEx(int pid, VARIANT v, int fl, IUIAutomationCondition_ **c) override
     {
         if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER;
-        *c = new ComPropCondition(pid, v, fl);
-        return S_OK;
+        *c = new (std::nothrow) ComPropCondition(pid, v, fl);
+        return *c ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI CreateAndCondition(IUIAutomationCondition_ *c1, IUIAutomationCondition_ *c2, IUIAutomationCondition_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
         if (!c1 || !c2) return E_INVALIDARG;
-        *out = new ComAndCondition({ c1, c2 });
-        return S_OK;
+        *out = new (std::nothrow) ComAndCondition({ c1, c2 });
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI CreateAndConditionFromArray(SAFEARRAY *sa, IUIAutomationCondition_ **out) override
     {
@@ -3041,9 +3046,9 @@ public:
             }
             sa_unaccess(sa);
         }
-        *out = new ComAndCondition(v);
+        *out = new (std::nothrow) ComAndCondition(v);
         for (auto *ci : v) ci->Release();
-        return S_OK;
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI CreateAndConditionFromNativeArray(IUIAutomationCondition_ **arr, int cnt, IUIAutomationCondition_ **out) override
     {
@@ -3055,16 +3060,16 @@ public:
             return E_INVALIDARG;
         std::vector<IUIAutomationCondition_ *> v((size_t)cnt);
         if (cnt > 0) memcpy(v.data(), arr, bytes);
-        *out = new ComAndCondition(std::move(v));
-        return S_OK;
+        *out = new (std::nothrow) ComAndCondition(std::move(v));
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI CreateOrCondition(IUIAutomationCondition_ *c1, IUIAutomationCondition_ *c2, IUIAutomationCondition_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
         if (!c1 || !c2) return E_INVALIDARG;
-        *out = new ComOrCondition({ c1, c2 });
-        return S_OK;
+        *out = new (std::nothrow) ComOrCondition({ c1, c2 });
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI CreateOrConditionFromArray(SAFEARRAY *sa, IUIAutomationCondition_ **out) override
     {
@@ -3087,9 +3092,9 @@ public:
             }
             sa_unaccess(sa);
         }
-        *out = new ComOrCondition(v);
+        *out = new (std::nothrow) ComOrCondition(v);
         for (auto *ci : v) ci->Release();
-        return S_OK;
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI CreateOrConditionFromNativeArray(IUIAutomationCondition_ **arr, int cnt, IUIAutomationCondition_ **out) override
     {
@@ -3101,21 +3106,22 @@ public:
             return E_INVALIDARG;
         std::vector<IUIAutomationCondition_ *> v((size_t)cnt);
         if (cnt > 0) memcpy(v.data(), arr, bytes);
-        *out = new ComOrCondition(std::move(v));
-        return S_OK;
+        *out = new (std::nothrow) ComOrCondition(std::move(v));
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI CreateNotCondition(IUIAutomationCondition_ *c, IUIAutomationCondition_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
         if (!c) return E_INVALIDARG;
-        *out = new ComNotCondition(c);
-        return S_OK;
+        *out = new (std::nothrow) ComNotCondition(c);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI AddAutomationEventHandler(int eventId, IUIAutomationElement_ *el, int scope, IUIAutomationCacheRequest_ *, IUIAutomationEventHandler_ *handler) override
     {
         if (!el || !handler) return E_INVALIDARG;
-        UiaEventSub *sub = new UiaEventSub();
+        UiaEventSub *sub = new (std::nothrow) UiaEventSub();
+        if (!sub) return E_OUTOFMEMORY;
         sub->event_id = eventId;
         sub->scope = scope;
         sub->com_ev_handler = handler;
@@ -3161,7 +3167,8 @@ public:
         if (!el || !handler || cnt < 0 || cnt > 512 ||
             (cnt > 0 && (__builtin_mul_overflow((size_t)cnt, sizeof(int), &bytes) || !props || !tt_mem_readable(props, bytes))))
             return E_INVALIDARG;
-        UiaEventSub *sub = new UiaEventSub();
+        UiaEventSub *sub = new (std::nothrow) UiaEventSub();
+        if (!sub) return E_OUTOFMEMORY;
         sub->event_id = EVT_AutomationPropertyChanged;
         sub->scope = scope;
         if (cnt > 0) { sub->prop_ids.resize((size_t)cnt); memcpy(sub->prop_ids.data(), props, bytes); }
@@ -3225,7 +3232,8 @@ public:
     HRESULT WINAPI AddStructureChangedEventHandler(IUIAutomationElement_ *el, int scope, IUIAutomationCacheRequest_ *, IUIAutomationStructureChangedEventHandler_ *handler) override
     {
         if (!el || !handler) return E_INVALIDARG;
-        UiaEventSub *sub = new UiaEventSub();
+        UiaEventSub *sub = new (std::nothrow) UiaEventSub();
+        if (!sub) return E_OUTOFMEMORY;
         sub->event_id = EVT_StructureChanged;
         sub->scope = scope;
         sub->com_struct_handler = handler;
@@ -3268,7 +3276,8 @@ public:
     HRESULT WINAPI AddFocusChangedEventHandler(IUIAutomationCacheRequest_ *, IUIAutomationFocusChangedEventHandler_ *handler) override
     {
         if (!handler) return E_INVALIDARG;
-        UiaEventSub *sub = new UiaEventSub();
+        UiaEventSub *sub = new (std::nothrow) UiaEventSub();
+        if (!sub) return E_OUTOFMEMORY;
         sub->event_id = EVT_AutomationFocusChanged;
         sub->scope = Scope_Subtree;
         sub->com_focus_handler = handler;
@@ -3664,7 +3673,8 @@ static WINAPI LRESULT tt_UiaReturnRawElementProvider(HWND hwnd, WPARAM wParam, L
     if ((LONG)lParam != (LONG)UiaRootObjectId_ || !elprov || !tt_mem_readable(elprov, sizeof(void *)))
         return 0;
 
-    ProviderHolder *holder = new ProviderHolder(elprov);
+    ProviderHolder *holder = new (std::nothrow) ProviderHolder(elprov);
+    if (!holder) return 0;
 
     ProviderHolder *evicted = nullptr;
     LRESULT tok = 0;
@@ -3692,8 +3702,8 @@ static WINAPI HRESULT tt_UiaHostProviderFromHwnd(HWND hwnd, IRawElementProviderS
     if (!elprov || !tt_mem_writable(elprov, sizeof *elprov)) return E_INVALIDARG;
     *elprov = nullptr;
     if (!is_valid_hwnd(hwnd)) return E_INVALIDARG;
-    *elprov = new UiaHwndHostProvider(hwnd);
-    return S_OK;
+    *elprov = new (std::nothrow) UiaHwndHostProvider(hwnd);
+    return *elprov ? S_OK : E_OUTOFMEMORY;
 }
 
 static WINAPI HRESULT tt_UiaProviderFromIAccessible(IAccessible_uia_ *acc, LONG child_id, DWORD flags, IRawElementProviderSimple_ **elprov)
@@ -3702,8 +3712,8 @@ static WINAPI HRESULT tt_UiaProviderFromIAccessible(IAccessible_uia_ *acc, LONG 
     *elprov = nullptr;
     if (!acc || !tt_mem_readable(acc, sizeof(void *))) return E_INVALIDARG;
     if (flags != UIA_PFIA_DEFAULT_ && flags != UIA_PFIA_UNWRAP_BRIDGE_) return E_INVALIDARG;
-    *elprov = new UiaIAccessibleProvider(acc, child_id);
-    return S_OK;
+    *elprov = new (std::nothrow) UiaIAccessibleProvider(acc, child_id);
+    return *elprov ? S_OK : E_OUTOFMEMORY;
 }
 
 static WINAPI BOOL tt_UiaHasServerSideProvider(HWND hwnd)
@@ -4241,7 +4251,8 @@ static WINAPI HRESULT tt_UiaAddEvent(void *huianode, int event_id, UiaEventCallb
         if (!node) return E_INVALIDARG;
     }
 
-    UiaEventSub *sub = new UiaEventSub();
+    UiaEventSub *sub = new (std::nothrow) UiaEventSub();
+    if (!sub) { if (node) node->Release(); return E_OUTOFMEMORY; }
     sub->event_id = event_id;
     sub->scope = scope;
     sub->c_callback = callback;
@@ -4263,8 +4274,13 @@ static WINAPI HRESULT tt_UiaAddEvent(void *huianode, int event_id, UiaEventCallb
         bool disc = false;
         snapshot_node_provider(node, &p, &sub->root_hwnd, &disc);
         if (p) {
-            sub->root_prov_holder = new ProviderHolder(p);
+            sub->root_prov_holder = new (std::nothrow) ProviderHolder(p);
             p->Release();
+            if (!sub->root_prov_holder) {
+                node->Release();
+                delete sub;
+                return E_OUTOFMEMORY;
+            }
         }
         node->Release();
     }
@@ -4645,7 +4661,8 @@ static WINAPI HRESULT tt_UiaGetPatternProvider(void *huianode, int pattern_id, v
     }
     if (hr < 0) return hr;
     if (!pat_unk) return S_OK;
-    auto *obj = new UiaPatternObj(pattern_id, pat_unk);
+    auto *obj = new (std::nothrow) UiaPatternObj(pattern_id, pat_unk);
+    if (!obj) { pat_unk->Release(); return E_OUTOFMEMORY; }
     *phobj = static_cast<void *>(obj);
     return S_OK;
 }
@@ -5070,7 +5087,8 @@ static WINAPI HRESULT tt_uia_DllGetClassObject(const GUID *rclsid, const GUID *r
     memcpy(&c, rclsid, sizeof c);
     memcpy(&i, riid, sizeof i);
     if (c == CLSID_CUIAutomation_ || c == CLSID_CUIAutomation8_) {
-        UiaClassFactory *cf = new UiaClassFactory(c == CLSID_CUIAutomation8_);
+        UiaClassFactory *cf = new (std::nothrow) UiaClassFactory(c == CLSID_CUIAutomation8_);
+        if (!cf) return E_OUTOFMEMORY;
         HRESULT hr = cf->QueryInterface(i, ppv);
         cf->Release();
         return hr;

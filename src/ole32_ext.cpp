@@ -777,8 +777,8 @@ public:
     HRESULT WINAPI Clone(IEnumFORMATETC_ **out) override
     {
         if (!out) return E_POINTER;
-        *out = new FormatEtcEnum(items_, pos_);
-        return S_OK;
+        *out = new (std::nothrow) FormatEtcEnum(items_, pos_);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
 };
 
@@ -817,8 +817,8 @@ public:
     HRESULT WINAPI Clone(IEnumSTATDATA_ **out) override
     {
         if (!out) return E_POINTER;
-        *out = new EnumStatData(items_, pos_);
-        return S_OK;
+        *out = new (std::nothrow) EnumStatData(items_, pos_);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
 };
 
@@ -1494,8 +1494,8 @@ public:
                 v.push_back(bm);
             }
         }
-        *out = new EnumStatData(std::move(v));
-        return S_OK;
+        *out = new (std::nothrow) EnumStatData(std::move(v));
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI InitCache(IDataObject_ *d) override { return UpdateCache(d, 0, nullptr); }
     HRESULT WINAPI SetData(FORMATETC_ *fmt, STGMEDIUM_ *med, BOOL release) override
@@ -1581,7 +1581,13 @@ public:
             if (!f.tymed) f.tymed = 1;
             if (d->GetData(&f, &m) >= 0) {
                 SIZE_ ext = extent_of_med(m);
-                MedBox *nb = new MedBox{ 1, m };
+                MedBox *nb = new (std::nothrow) MedBox{ 1, m };
+                if (!nb) {
+                    release_med_full(m);
+                    for (auto *dm : drops) dm->release();
+                    if (changed_aspects) notify_view(changed_aspects);
+                    return E_OUTOFMEMORY;
+                }
                 bool placed = false;
                 {
                     tt::ScopedLock l(lock_);
@@ -1662,8 +1668,8 @@ public:
         tt::ScopedLock l(lock_);
         std::vector<FORMATETC_> v;
         for (const auto &s : slots_) v.push_back(s.fmt);
-        *out = new FormatEtcEnum(std::move(v));
-        return S_OK;
+        *out = new (std::nothrow) FormatEtcEnum(std::move(v));
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     /* the cache takes no data advises (Windows: OLE_E_ADVISENOTSUPPORTED), so no connection can be a known one */
     HRESULT WINAPI DAdvise(FORMATETC_ *, DWORD, tt::IUnknown *, DWORD *) override { return (HRESULT)0x80040003; }
@@ -1694,7 +1700,8 @@ public:
     HRESULT WINAPI SetAdvise(DWORD aspects, DWORD advf, tt::IUnknown *sink) override
     {
         if (sink) sink->AddRef();
-        UnkBox *nb = sink ? new UnkBox{ 1, sink } : nullptr;
+        UnkBox *nb = sink ? new (std::nothrow) UnkBox{ 1, sink } : nullptr;
+        if (sink && !nb) { sink->Release(); return E_OUTOFMEMORY; }
         UnkBox *old = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -1967,7 +1974,8 @@ public:
         if (!d) return E_INVALIDARG;
         OnStop();
         d->AddRef();
-        UnkBox *run_box = new UnkBox{ 2, d }; /* 1 for running_data_, 1 local across DAdvise loop */
+        UnkBox *run_box = new (std::nothrow) UnkBox{ 2, d }; /* 1 for running_data_, 1 local across DAdvise loop */
+        if (!run_box) { d->Release(); return E_OUTOFMEMORY; }
         UnkBox *old_box = nullptr;
         std::vector<DWORD> old_conns;
         std::vector<std::tuple<DWORD, FORMATETC_, DWORD>> snap;
@@ -2166,7 +2174,8 @@ public:
     HRESULT WINAPI SetClientSite(tt::IUnknown *s) override
     {
         if (s) s->AddRef();
-        UnkBox *nb = s ? new UnkBox{ 1, s } : nullptr;
+        UnkBox *nb = s ? new (std::nothrow) UnkBox{ 1, s } : nullptr;
+        if (s && !nb) { s->Release(); return E_OUTOFMEMORY; }
         UnkBox *old = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -2233,7 +2242,8 @@ public:
             tt::IUnknown *raw = nullptr;
             api<HRESULT (WINAPI *)(void **)>("ole32", "CreateOleAdviseHolder")((void **)&raw);
             if (!raw) return E_OUTOFMEMORY;
-            UnkBox *nb = new UnkBox{ 1, raw };
+            UnkBox *nb = new (std::nothrow) UnkBox{ 1, raw };
+            if (!nb) { raw->Release(); return E_OUTOFMEMORY; }
             UnkBox *drop = nullptr;
             {
                 tt::ScopedLock l(lock_);
@@ -2283,7 +2293,8 @@ public:
         else hr = api<HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance")(
             &clsid_, nullptr, 5 /* INPROC | LOCAL */, &IID_IUnknown_e, (void **)&d);
         if (hr < 0 || !d) return hr < 0 ? hr : E_FAIL;
-        UnkBox *nb = new UnkBox{ 1, d };
+        UnkBox *nb = new (std::nothrow) UnkBox{ 1, d };
+        if (!nb) { d->Release(); return E_OUTOFMEMORY; }
         UnkBox *drop = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -2982,15 +2993,15 @@ static WINAPI HRESULT tt_CreateClassMoniker(const GUID *clsid, IMoniker **out)
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!clsid) return E_INVALIDARG;
-    *out = new ClassMoniker(*clsid);
-    return S_OK;
+    *out = new (std::nothrow) ClassMoniker(*clsid);
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 static WINAPI HRESULT tt_CreateObjrefMoniker(tt::IUnknown *u, IMoniker **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
-    *out = new ObjrefMoniker(u);
-    return S_OK;
+    *out = new (std::nothrow) ObjrefMoniker(u);
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 static WINAPI HRESULT tt_MonikerCommonPrefixWith(IMoniker *a, IMoniker *b, IMoniker **out)
 {
@@ -3013,7 +3024,8 @@ static WINAPI HRESULT tt_CreateDataCache(tt::IUnknown *outer, const GUID *clsid,
     *out = nullptr;
     if (!iid) return E_INVALIDARG;
     if (outer && !(*iid == IID_IUnknown_e)) return E_INVALIDARG;
-    DataCache *dc = new DataCache(clsid ? *clsid : CLSID_NULL_e, outer);
+    DataCache *dc = new (std::nothrow) DataCache(clsid ? *clsid : CLSID_NULL_e, outer);
+    if (!dc) return E_OUTOFMEMORY;
     if (outer) {
         *out = dc->inner_unk();
         return S_OK;
@@ -3029,7 +3041,8 @@ static WINAPI HRESULT tt_OleCreateDefaultHandler(const GUID *clsid, tt::IUnknown
     *out = nullptr;
     if (!clsid || !iid) return E_INVALIDARG;
     if (outer && !(*iid == IID_IUnknown_e)) return CLASS_E_NOAGGREGATION_;
-    DefaultHandler *h = new DefaultHandler(*clsid, nullptr);
+    DefaultHandler *h = new (std::nothrow) DefaultHandler(*clsid, nullptr);
+    if (!h) return E_OUTOFMEMORY;
     HRESULT hr = h->QueryInterface(*iid, out);
     h->Release();
     return hr;
@@ -3042,7 +3055,8 @@ static WINAPI HRESULT tt_OleCreateEmbeddingHelper(const GUID *clsid, tt::IUnknow
     *out = nullptr;
     if (!clsid || !iid) return E_INVALIDARG;
     if (outer && !(*iid == IID_IUnknown_e)) return CLASS_E_NOAGGREGATION_;
-    DefaultHandler *h = new DefaultHandler(*clsid, cf);
+    DefaultHandler *h = new (std::nothrow) DefaultHandler(*clsid, cf);
+    if (!h) return E_OUTOFMEMORY;
     HRESULT hr = h->QueryInterface(*iid, out);
     h->Release();
     return hr;
@@ -3055,7 +3069,8 @@ static WINAPI HRESULT tt_OleCreateFromData(IDataObject_ *src, const GUID *iid, D
     *out = nullptr;
     if (!src || !iid || !stg) return E_INVALIDARG;
     /* Try static handler backed by DataCache populated from src */
-    DefaultHandler *h = new DefaultHandler(CLSID_NULL_e, nullptr);
+    DefaultHandler *h = new (std::nothrow) DefaultHandler(CLSID_NULL_e, nullptr);
+    if (!h) return E_OUTOFMEMORY;
     HRESULT hr = h->InitNew(stg);
     if (hr >= 0 && site) h->SetClientSite(site);
     if (hr >= 0) {
@@ -3086,7 +3101,8 @@ static WINAPI HRESULT tt_OleCreateLink(IMoniker *mk, const GUID *iid, DWORD rend
     if (!out) return E_INVALIDARG;
     *out = nullptr;
     if (!mk || !iid || !stg) return E_INVALIDARG;
-    DefaultHandler *h = new DefaultHandler(CLSID_NULL_e, nullptr);
+    DefaultHandler *h = new (std::nothrow) DefaultHandler(CLSID_NULL_e, nullptr);
+    if (!h) return E_OUTOFMEMORY;
     HRESULT hr = h->InitNew(stg);
     if (hr >= 0 && site) h->SetClientSite(site);
     if (hr >= 0) {
@@ -3231,8 +3247,8 @@ static WINAPI HRESULT tt_OleRegEnumFormatEtc(const GUID *clsid, DWORD dir, IEnum
         }
     }
     api<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey")(hk);
-    *out = new FormatEtcEnum(std::move(list));
-    return S_OK;
+    *out = new (std::nothrow) FormatEtcEnum(std::move(list));
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 
 /* ================================================================== OLESTREAM <-> IStorage */
