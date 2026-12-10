@@ -662,6 +662,19 @@ static void test_ole_font_picture_typelib(void)
         LPOLESTR nm = L"AddBias";
         MEMBERID mid = -1;
         CHECK(ITypeInfo_GetIDsOfNames(dti, &nm, 1, &mid) == S_OK && mid == 100, "CreateDispTypeInfo GetIDsOfNames");
+        TYPEATTR *ta = NULL;
+        ITypeInfo *ifc = NULL;
+        HREFTYPE ref = 9;
+        CHECK(ITypeInfo_GetTypeAttr(dti, &ta) == S_OK && ta->typekind == TKIND_COCLASS && ta->cImplTypes == 1 && !ta->cFuncs, "CreateDispTypeInfo gives a coclass");
+        if (ta) ITypeInfo_ReleaseTypeAttr(dti, ta);
+        CHECK(ITypeInfo_GetRefTypeOfImplType(dti, 0, &ref) == S_OK && ref == 0, "its interface's HREFTYPE");
+        CHECK(ITypeInfo_GetRefTypeOfImplType(dti, 1, &ref) == TYPE_E_ELEMENTNOTFOUND, "only one interface");
+        CHECK(ITypeInfo_GetRefTypeInfo(dti, ref, &ifc) == S_OK && ifc, "its interface");
+        if (ifc) {
+            CHECK(ITypeInfo_GetTypeAttr(ifc, &ta) == S_OK && ta->typekind == TKIND_INTERFACE && ta->cFuncs, "the interface has the methods");
+            ITypeInfo_ReleaseTypeAttr(ifc, ta);
+            ITypeInfo_Release(ifc);
+        }
         CalcObj obj = { &g_calc_vtbl, 50 };
         VARIANT args[2];
         VariantInit(&args[0]); VariantInit(&args[1]);

@@ -2356,12 +2356,15 @@ struct DispMethodCopy {
     VARTYPE vtReturn;
 };
 
+/* CreateDispTypeInfo gives a coclass whose only interface (HREFTYPE 0) has the methods; names and calls go through to it */
 struct DispTypeInfoImpl final : ITypeInfo {
     LONG refs = 1;
     LCID lcid;
     std::vector<DispMethodCopy> methods;
+    DispTypeInfoImpl *iface = nullptr;   /* the coclass's interface (a reference); null: this is the interface */
 
     explicit DispTypeInfoImpl(LCID l) : lcid(l) {}
+    ~DispTypeInfoImpl() { if (iface) iface->Release(); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2385,7 +2388,8 @@ struct DispTypeInfoImpl final : ITypeInfo {
         TYPEATTR *ta = (TYPEATTR *)tt_heap_alloc(sizeof(TYPEATTR), true);
         if (!ta) return E_OUTOFMEMORY;
         ta->lcid = lcid;
-        ta->typekind = 3 /* TKIND_INTERFACE */;
+        ta->typekind = iface ? 5 /* TKIND_COCLASS */ : 3 /* TKIND_INTERFACE */;
+        ta->cImplTypes = iface ? 1 : 0;
         ta->cFuncs = (WORD)methods.size();
         ta->cbAlignment = sizeof(void *);
         ta->memidConstructor = -1;
@@ -2422,6 +2426,7 @@ struct DispTypeInfoImpl final : ITypeInfo {
     HRESULT WINAPI GetVarDesc(UINT, VARDESC **out) override { if (out) *out = nullptr; return (HRESULT)0x8002802B; }
     HRESULT WINAPI GetNames(MEMBERID memid, BSTR *rgbstrNames, UINT cMaxNames, UINT *pcNames) override
     {
+        if (iface) return iface->GetNames(memid, rgbstrNames, cMaxNames, pcNames);
         if (!rgbstrNames || !pcNames) return E_INVALIDARG;
         *pcNames = 0;
         for (const auto &m : methods) {
@@ -2438,10 +2443,22 @@ struct DispTypeInfoImpl final : ITypeInfo {
         }
         return (HRESULT)0x8002802B;
     }
-    HRESULT WINAPI GetRefTypeOfImplType(UINT, HREFTYPE *) override { return (HRESULT)0x8002802B; }
-    HRESULT WINAPI GetImplTypeFlags(UINT, INT *) override { return (HRESULT)0x8002802B; }
+    HRESULT WINAPI GetRefTypeOfImplType(UINT idx, HREFTYPE *ref) override
+    {
+        if (!ref) return E_INVALIDARG;
+        if (!iface || idx) return (HRESULT)0x8002802B;
+        *ref = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI GetImplTypeFlags(UINT idx, INT *flags) override
+    {
+        if (!flags) return E_INVALIDARG;
+        *flags = 0;
+        return iface && !idx ? S_OK : (HRESULT)0x8002802B;
+    }
     HRESULT WINAPI GetIDsOfNames(WCHAR **rgszNames, UINT cNames, MEMBERID *pMemId) override
     {
+        if (iface) return iface->GetIDsOfNames(rgszNames, cNames, pMemId);
         if (!rgszNames || !pMemId || !cNames) return E_INVALIDARG;
         for (UINT i = 0; i < cNames; i++) pMemId[i] = -1;
         for (const auto &m : methods) {
@@ -2460,8 +2477,9 @@ struct DispTypeInfoImpl final : ITypeInfo {
         return DISP_E_UNKNOWNNAME;
     }
     HRESULT WINAPI Invoke(void *pvInstance, MEMBERID memid, WORD wFlags, DISPPARAMS *pDispParams,
-                          VARIANT *pVarResult, EXCEPINFO *, UINT *puArgErr) override
+                          VARIANT *pVarResult, EXCEPINFO *ei, UINT *puArgErr) override
     {
+        if (iface) return iface->Invoke(pvInstance, memid, wFlags, pDispParams, pVarResult, ei, puArgErr);
         if (!pvInstance || !pDispParams) return E_INVALIDARG;
         if (pDispParams->cArgs && !pDispParams->rgvarg) return E_INVALIDARG;
         for (const auto &m : methods) {
@@ -2545,6 +2563,7 @@ struct DispTypeInfoImpl final : ITypeInfo {
     }
     HRESULT WINAPI GetDocumentation(MEMBERID memid, BSTR *pBstrName, BSTR *pBstrDoc, DWORD *pdwHelp, BSTR *pBstrHelp) override
     {
+        if (iface && memid != -1) return iface->GetDocumentation(memid, pBstrName, pBstrDoc, pdwHelp, pBstrHelp);
         if (pBstrName) *pBstrName = nullptr;
         if (pBstrDoc) *pBstrDoc = nullptr;
         if (pdwHelp) *pdwHelp = 0;
@@ -2559,7 +2578,15 @@ struct DispTypeInfoImpl final : ITypeInfo {
         return (HRESULT)0x8002802B;
     }
     HRESULT WINAPI GetDllEntry(MEMBERID, int, BSTR *, BSTR *, WORD *) override { return (HRESULT)0x800288BD; }
-    HRESULT WINAPI GetRefTypeInfo(HREFTYPE, ITypeInfo **) override { return (HRESULT)0x8002802B; }
+    HRESULT WINAPI GetRefTypeInfo(HREFTYPE ref, ITypeInfo **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (!iface || ref) return (HRESULT)0x8002802B;
+        iface->AddRef();
+        *out = iface;
+        return S_OK;
+    }
     HRESULT WINAPI AddressOfMember(MEMBERID, int, void **) override { return (HRESULT)0x800288BD; }
     HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **) override { return (HRESULT)0x800288BD; }
     HRESULT WINAPI GetMops(MEMBERID, BSTR *out) override { if (out) *out = nullptr; return S_OK; }
@@ -2601,7 +2628,10 @@ static WINAPI HRESULT tt_CreateDispTypeInfo(INTERFACEDATA_ *pidata, LCID lcid, I
         }
         ti->methods.push_back(std::move(c));
     }
-    *pptinfo = ti;
+    DispTypeInfoImpl *coclass = new (std::nothrow) DispTypeInfoImpl(lcid);
+    if (!coclass) { ti->Release(); return E_OUTOFMEMORY; }
+    coclass->iface = ti;
+    *pptinfo = coclass;
     return S_OK;
 }
 
