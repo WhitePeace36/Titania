@@ -481,6 +481,8 @@ static void test_empty_and_events(void)
         CHECK(idx == 0 && !found);
         CHECK_HR(IVectorView_Gamepad_GetMany(v, 1, 1, NULL, &n), E_POINTER);
         CHECK_HR(IVectorView_Gamepad_GetMany(v, 1, 0, NULL, &n), E_BOUNDS);
+        CHECK_HR(IVectorView_Gamepad_GetMany(v, 0, 1, &g, &n), E_BOUNDS);
+        CHECK(n == 0);
         IVectorView_Gamepad_Release(v);
     }
     CHECK_HR(IGamepadStatics_add_GamepadAdded(pads, NULL, &t_pad_added), E_INVALIDARG);

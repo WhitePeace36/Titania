@@ -312,7 +312,7 @@ public:
     {
         if (!n || (cap && !out)) return E_POINTER;
         *n = 0;
-        if (start > items.size()) return E_BOUNDS;
+        if (start >= items.size()) return E_BOUNDS;
         UINT32 k = 0;
         for (; k < cap && start + k < items.size(); k++) (out[k] = items[start + k])->AddRef();
         *n = k;
