@@ -520,7 +520,47 @@ static void test_connect_refused(void)
         so_err = 0; el = sizeof so_err;
         CHECK(!getsockopt(c, SOL_SOCKET, SO_ERROR, (char *)&so_err, &el) && so_err == WSAECONNREFUSED);
     }
-    closesocket(c); closesocket(closed); CloseHandle(ev); CloseHandle(afd);
+    closesocket(c);
+    /* (d) F1: ConnectEx on refused port racing with AFD poll and getsockopt(SO_ERROR) never yields false success */
+    if (pConnectEx) {
+        HANDLE ev2 = CreateEventW(NULL, TRUE, FALSE, NULL);
+        for (int i = 0; i < 16; i++) {
+            c = socket(AF_INET, SOCK_STREAM, 0);
+            struct sockaddr_in bsa2 = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+            CHECK(!bind(c, (struct sockaddr *)&bsa2, sizeof bsa2));
+            ResetEvent(ev); ResetEvent(ev2);
+            CHECK(poll1(afd, ev2, NULL, &io, c, POLL_CONNECT | POLL_CONNECT_ERR, MAXLONGLONG, FALSE, &out) == PENDING);
+            OVERLAPPED ov = { 0 }; ov.hEvent = ev;
+            CHECK(!pConnectEx(c, (struct sockaddr *)&sa, sizeof sa, NULL, 0, NULL, &ov) && WSAGetLastError() == WSA_IO_PENDING);
+            so_err = 0; el = sizeof so_err;
+            if (i & 1) {
+                CHECK(!getsockopt(c, SOL_SOCKET, SO_ERROR, (char *)&so_err, &el));
+                CHECK(so_err == 0 || so_err == WSAECONNREFUSED);
+            } else {
+                int nf = now_(c, POLL_CONNECT | POLL_CONNECT_ERR);
+                CHECK(nf == 0 || nf == POLL_CONNECT_ERR);
+            }
+            DWORD tr = 0;
+            CHECK(!GetOverlappedResult((HANDLE)c, &ov, &tr, TRUE) && (NTSTATUS)ov.Internal == (NTSTATUS)0xC0000236);
+            CHECK(!WaitForSingleObject(ev2, 5000) && !io.Status && out.count == 1 && out.e[0].flags == POLL_CONNECT_ERR && out.e[0].status == (int)0xC0000236);
+            so_err = 0; el = sizeof so_err;
+            CHECK(!getsockopt(c, SOL_SOCKET, SO_ERROR, (char *)&so_err, &el) && so_err == WSAECONNREFUSED);
+            closesocket(c);
+        }
+        CloseHandle(ev2);
+    }
+    /* (e) F1: blocking connect() on refused port racing with AFD poll never yields false success */
+    for (int i = 0; i < 16; i++) {
+        c = socket(AF_INET, SOCK_STREAM, 0);
+        ResetEvent(ev);
+        CHECK(poll1(afd, ev, NULL, &io, c, POLL_CONNECT | POLL_CONNECT_ERR, MAXLONGLONG, FALSE, &out) == PENDING);
+        CHECK(connect(c, (struct sockaddr *)&sa, sizeof sa) == SOCKET_ERROR && WSAGetLastError() == WSAECONNREFUSED);
+        CHECK(!WaitForSingleObject(ev, 5000) && !io.Status && out.count == 1 && out.e[0].flags == POLL_CONNECT_ERR && out.e[0].status == (int)0xC0000236);
+        so_err = 0; el = sizeof so_err;
+        CHECK(!getsockopt(c, SOL_SOCKET, SO_ERROR, (char *)&so_err, &el) && so_err == WSAECONNREFUSED);
+        closesocket(c);
+    }
+    closesocket(closed); CloseHandle(ev); CloseHandle(afd);
 }
 /* H3 + M2 + M4 + L2/L3/L11/L13 regression tests */
 static DWORD WINAPI delayed_send(void *p) { Sleep(50); send(*(SOCKET *)p, "q", 1, 0); return 0; }
@@ -551,6 +591,7 @@ static void test_parity_fixes(void)
     /* M4: OVERLAPPED used as IO_STATUS_BLOCK without hEvent wakes GetOverlappedResult(..., TRUE) */
     tcp_pair(&a, &b);
     OVERLAPPED ov = { 0 };
+    ov.Internal = (ULONG_PTR)PENDING;
     CHECK(poll1(afd, NULL, NULL, (IO_STATUS_BLOCK *)&ov, a, POLL_READ, MAXLONGLONG, FALSE, &out) == PENDING);
     HANDLE th = CreateThread(NULL, 0, delayed_send, &b, 0, NULL);
     DWORD tr = 0;
