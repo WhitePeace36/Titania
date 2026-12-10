@@ -8,6 +8,7 @@
  */
 #include "oaidl.h"
 #include "istream.h"
+#include "snap_enum.h"
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -1052,6 +1053,8 @@ struct OleFontDispTearOff final : IDispatch {
 
 TT_GUID(IID_IConnectionPointContainer_, 0xB196B284, 0xBAB4, 0x101A, 0xB6, 0x9C, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07);
 TT_GUID(IID_IConnectionPoint_,   0xB196B286, 0xBAB4, 0x101A, 0xB6, 0x9C, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07);
+TT_GUID(IID_IEnumConnections_, 0xB196B287, 0xBAB4, 0x101A, 0xB6, 0x9C, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07);
+TT_GUID(IID_IEnumConnectionPoints_, 0xB196B285, 0xBAB4, 0x101A, 0xB6, 0x9C, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07);
 TT_GUID(IID_IFontEventsDisp_,    0x4EF6100A, 0xAF88, 0x11D0, 0x98, 0x46, 0x00, 0xC0, 0x4F, 0xC2, 0x99, 0x93);
 TT_GUID(IID_IPropertyNotifySink_, 0x9BFBBC02, 0xEFF1, 0x101A, 0x84, 0xED, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07);
 /* one connection point of a font (its container's lifetime); sinks are called without the lock held */
@@ -1069,7 +1072,7 @@ struct FontPoint final : IConnectionPoint_ {
     HRESULT WINAPI GetConnectionPointContainer(tt::IUnknown **cpc) override;
     HRESULT WINAPI Advise(tt::IUnknown *sink, DWORD *cookie) override;
     HRESULT WINAPI Unadvise(DWORD cookie) override;
-    HRESULT WINAPI EnumConnections(tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI EnumConnections(tt::IUnknown **out) override;
 };
 struct FontPoints final : IConnectionPointContainer_ {
     OleFontImpl *o = nullptr;
@@ -1077,7 +1080,7 @@ struct FontPoints final : IConnectionPointContainer_ {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    HRESULT WINAPI EnumConnectionPoints(tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI EnumConnectionPoints(tt::IUnknown **out) override;
     HRESULT WINAPI FindConnectionPoint(const GUID &iid, IConnectionPoint_ **cp) override;
 };
 
@@ -1353,6 +1356,24 @@ HRESULT WINAPI FontPoint::Unadvise(DWORD cookie)
     s->Release();
     return S_OK;
 }
+HRESULT WINAPI FontPoint::EnumConnections(tt::IUnknown **out)
+{
+    if (!out) return E_POINTER;
+    std::vector<tt_snap::CONNECTDATA_> v;
+    {
+        tt::ScopedLock l(o->lock);
+        for (auto &s : sinks) { s.second->AddRef(); v.push_back({ s.second, s.first }); }
+    }
+    *out = new tt_snap::SnapEnum<tt_snap::CONNECTDATA_>(v, &IID_IEnumConnections_);
+    for (auto &c : v) c.unk->Release();
+    return S_OK;
+}
+HRESULT WINAPI FontPoints::EnumConnectionPoints(tt::IUnknown **out)
+{
+    if (!out) return E_POINTER;
+    *out = new tt_snap::SnapEnum<tt::IUnknown *>({ &events, &notify }, &IID_IEnumConnectionPoints_);
+    return S_OK;
+}
 HRESULT WINAPI FontPoints::QueryInterface(const GUID &iid, void **out) { return o->QueryInterface(iid, out); }
 ULONG WINAPI FontPoints::AddRef() { return o->AddRef(); }
 ULONG WINAPI FontPoints::Release() { return o->Release(); }
@@ -1370,6 +1391,7 @@ void OleFontImpl::changed(LONG dispid)
 {
     static const char16_t *const names[] = { u"Name", nullptr, u"Size", u"Bold", u"Italic", u"Underline", u"Strikethrough", u"Weight", u"Charset" };
     static const GUID null_iid = {};
+    AddRef();   /* a sink may drop the program's last reference */
     for (tt::IUnknown *u : points.events.snapshot()) {   /* FontChanged(PropertyName) */
         VARIANT arg; tt_VariantInit(&arg);
         arg.vt = VT_BSTR;
@@ -1380,6 +1402,7 @@ void OleFontImpl::changed(LONG dispid)
         u->Release();
     }
     for (tt::IUnknown *u : points.notify.snapshot()) { ((IPropertyNotifySink_ *)u)->OnChanged(dispid); u->Release(); }
+    Release();
 }
 HRESULT WINAPI OleFontDispTearOff::QueryInterface(const GUID &iid, void **out) { return o->QueryInterface(iid, out); }
 ULONG WINAPI OleFontDispTearOff::AddRef() { return o->AddRef(); }
