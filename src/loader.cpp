@@ -5091,6 +5091,7 @@ void tt_process_attach_module(tt_module *m)
 
 void tt_process_attach_all(void)
 {
+    tt_actctx_thread_init();   /* the first thread */
     pthread_mutex_lock(&tt_loader_lock);
     /* Snapshot & pin module refs before invoking DllMain/TLS callbacks: tt_loader_lock is recursive,
      * so a DllMain calling LoadLibrary+FreeLibrary could otherwise unlink and free m or m->next mid-walk. */
@@ -5116,6 +5117,7 @@ void tt_process_attach_all(void)
 void tt_thread_attach_all(tt_thread *t, DWORD reason)
 {
     (void)t;
+    if (reason == DLL_THREAD_ATTACH) tt_actctx_thread_init();
     pthread_mutex_lock(&tt_loader_lock);
     /* Snapshot & pin module refs before invoking DllMain/TLS callbacks: tt_loader_lock is recursive,
      * so a callback calling FreeLibrary could otherwise unlink and free m or m->next mid-walk.
@@ -5167,6 +5169,7 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
     loader_mirror_leave();
     for (tt_module *m : snap) release_module(m);
     pthread_mutex_unlock(&tt_loader_lock);
+    if (reason == DLL_THREAD_DETACH) tt_actctx_thread_exit();
 }
 
 /* ExitProcess (LdrShutdownProcess): every attached module, in reverse initialisation order, gets its TLS

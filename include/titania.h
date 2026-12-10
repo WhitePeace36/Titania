@@ -1092,6 +1092,8 @@ void *tt_local_alloc(size_t n, bool zero);       /* LocalAlloc memory (freed wit
 void tt_process_attach_all(void);
 void tt_process_attach_module(tt_module *m);
 void tt_thread_attach_all(tt_thread *t, DWORD reason);
+void tt_actctx_thread_init(void);   /* actctx.cpp: TEB.ActivationContextStackPointer for the calling thread, at its start */
+void tt_actctx_thread_exit(void);
 void tt_tls_alloc_for_thread(tt_thread *t);
 void *tt_builtin_lookup(const char *dll, const char *func);
 #ifdef __cplusplus

@@ -29,6 +29,7 @@ struct tt_fiber {
     size_t alloc_size;            /* 0 for a converted thread (its stack is not ours) */
     void (WINAPI *proc)(void *);
     void **fls;                   /* FLS values while not running */
+    void *actctx;                 /* its stack of activation contexts (actctx.cpp); a converted thread's: set while not running */
     uint32_t magic;
 };
 constexpr uint32_t FIBER_MAGIC = 0x52424946;   /* "FIBR" */
@@ -38,6 +39,8 @@ extern "C" void tt_fiber_trampoline(void);
 extern "C" void *tt_seh_guard_swap(void *top);   /* seh.cpp, x64 */
 extern void **tt_fls_swap(void **values);
 extern void tt_fls_destroy(void **values);
+extern void *tt_actctx_fiber_new(void), *tt_actctx_fiber_switch(void *to);   /* actctx.cpp */
+extern void tt_actctx_fiber_free(void *state);
 
 /* rdi: where to store the old stack pointer, rsi: the new one. Frame: [rsp] MXCSR, [rsp+4] x87 CW,
  * then r15, r14, r13, r12, rbx, rbp, return address. */
@@ -165,7 +168,7 @@ static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags,
     if (mem == MAP_FAILED) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     mprotect(mem, 4096, PROT_NONE);                          /* guard page */
     tt_fiber *f = (tt_fiber *)calloc(1, sizeof *f);
-    if (!f) { munmap(mem, size); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (!f || !(f->actctx = tt_actctx_fiber_new())) { free(f); munmap(mem, size); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     f->param = param; f->proc = proc; f->magic = FIBER_MAGIC;
     f->dealloc = mem; f->alloc_size = size;
     f->stack_limit = mem + 4096; f->stack_base = mem + size;
@@ -200,6 +203,7 @@ static WINAPI void tt_SwitchToFiber(void *target)
     from->dealloc = TEB_FIELD(void *, TEB_DeallocationStack);
     from->fls = tt_fls_swap(to->fls);
     to->fls = NULL;
+    from->actctx = tt_actctx_fiber_switch(to->actctx);
     TEB_FIELD(void *, TEB_StackBase) = to->stack_base; TEB_FIELD(void *, TEB_StackLimit) = to->stack_limit;
     TEB_FIELD(void *, TEB_DeallocationStack) = to->dealloc;
     tt_thread *t = tt_current();
@@ -253,7 +257,10 @@ static WINAPI void tt_DeleteFiber(void *fiber)
     if (f->fls) tt_fls_destroy(f->fls);   /* FLS callbacks run for the deleted fiber's values */
     tt::kill_magic(f->magic);
     tt_pe_stack_gone(f->stack_limit, f->stack_base);   /* SetThreadContexts pending on its stack (process.cpp) */
-    if (f->alloc_size) munmap(f->dealloc, f->alloc_size);
+    if (f->alloc_size) {   /* (a converted thread's activation contexts are in that thread) */
+        tt_actctx_fiber_free(f->actctx);
+        munmap(f->dealloc, f->alloc_size);
+    }
     free(f);
 }
 

@@ -56,20 +56,60 @@ struct actctx { DWORD magic; LONG refs; WCHAR *source; bool zombie; char *manife
 /* What the TEB shows of the thread's stack of activated contexts, Windows' layout: TEB.ActivationContextStackPointer
  * -> ACTIVATION_CONTEXT_STACK.ActiveFrame -> RTL_ACTIVATION_CONTEXT_STACK_FRAME (Previous, ActivationContext, Flags).
  * Programs and Microsoft's DLLs read it directly (bug: the pointer stayed NULL). */
-struct act_rtl_frame { act_rtl_frame *Previous; void *ActivationContext; ULONG Flags; };
-struct act_teb_stack { act_rtl_frame *ActiveFrame; LIST_ENTRY FrameListCache; ULONG Flags, NextCookieSequenceNumber, StackId; };
-struct act_frame { actctx *ctx; ULONG_PTR cookie; act_rtl_frame rtl; };
+struct RTL_ACTCTX_FRAME_ { RTL_ACTCTX_FRAME_ *Previous; void *ActivationContext; ULONG Flags; };
+struct ACTCTX_STACK_ { RTL_ACTCTX_FRAME_ *ActiveFrame; LIST_ENTRY FrameListCache; ULONG Flags, NextCookieSequenceNumber, StackId; };
+static_assert(sizeof(RTL_ACTCTX_FRAME_) == (TT_64 ? 24 : 12) && offsetof(RTL_ACTCTX_FRAME_, ActivationContext) == (TT_64 ? 8 : 4) &&
+              offsetof(RTL_ACTCTX_FRAME_, Flags) == (TT_64 ? 16 : 8), "RTL_ACTIVATION_CONTEXT_STACK_FRAME");
+static_assert(sizeof(ACTCTX_STACK_) == (TT_64 ? 40 : 24) && offsetof(ACTCTX_STACK_, FrameListCache) == (TT_64 ? 8 : 4) &&
+              offsetof(ACTCTX_STACK_, Flags) == (TT_64 ? 24 : 12) && offsetof(ACTCTX_STACK_, StackId) == (TT_64 ? 32 : 20), "ACTIVATION_CONTEXT_STACK");
+/* shown: the frame the TEB's chain holds for this entry: rtl, or the caller's own frame (the "unsafe fast" calls) */
+struct act_frame { actctx *ctx; ULONG_PTR cookie; RTL_ACTCTX_FRAME_ rtl; RTL_ACTCTX_FRAME_ *shown; };
 }
 #define ACTCTX_MAGIC 0x58544341u   /* "ACTX" */
-static __thread act_frame act_stack[64];
-static __thread int act_depth;
-static __thread act_teb_stack act_teb;
+/* one per thread (act_own), and one per fiber CreateFiber made, as on Windows: act_cur is the running fiber's, NULL
+ * for the thread's own (bug: a fiber's activations stayed active in the fiber switched to) */
+struct act_state { act_frame stack[64]; int depth; ACTCTX_STACK_ teb; };
+static __thread act_state act_own, *act_cur;
+static inline act_state &act(void) { return act_cur ? *act_cur : act_own; }
+#define act_stack (act().stack)
+#define act_depth (act().depth)
+#define act_teb (act().teb)
+#define TEB_ACT_STACK (*(void **)(tt_teb() + (TT_64 ? 0x2c8 : 0x1a8)))   /* TEB.ActivationContextStackPointer */
 /* after every push and pop: the TEB's view follows act_stack */
 static void act_publish(void)
 {
-    act_teb.ActiveFrame = act_depth ? &act_stack[act_depth - 1].rtl : nullptr;
+    act_teb.ActiveFrame = act_depth ? act_stack[act_depth - 1].shown : nullptr;
     act_teb.FrameListCache.Flink = act_teb.FrameListCache.Blink = &act_teb.FrameListCache;
-    *(void **)(tt_teb() + (TT_64 ? 0x2c8 : 0x1a8)) = &act_teb;   /* TEB.ActivationContextStackPointer */
+    TEB_ACT_STACK = &act_teb;
+}
+/* loader.cpp, at a thread's start and end: every thread has the (empty) stack from its start, as on Windows, where
+ * code reads ActivationContextStackPointer->ActiveFrame without a check; the block lives in the thread's TLS, so
+ * the TEB stops pointing at it when the thread ends */
+void tt_actctx_thread_init(void) { act_publish(); }
+static WINAPI void tt_RtlFreeThreadActivationContextStack(void);
+static void ctx_release(actctx *c);
+void tt_actctx_thread_exit(void)
+{
+    tt_RtlFreeThreadActivationContextStack();
+    if (act_cur) { act_cur = nullptr; tt_RtlFreeThreadActivationContextStack(); }   /* ended in a fiber: the thread's own too */
+    TEB_ACT_STACK = nullptr;
+}
+/* fiber.cpp */
+void *tt_actctx_fiber_new(void) { return calloc(1, sizeof(act_state)); }
+void *tt_actctx_fiber_switch(void *to)   /* returns what is left */
+{
+    act_state *from = &act();
+    act_cur = (act_state *)to;
+    act_publish();
+    return from;
+}
+void tt_actctx_fiber_free(void *state)
+{
+    act_state *s = (act_state *)state;
+    if (!s) return;
+    if (act_cur == s) { act_cur = nullptr; act_publish(); }   /* (ConvertFiberToThread, then DeleteFiber of that fiber) */
+    while (s->depth > 0) ctx_release(s->stack[--s->depth].ctx);
+    free(s);
 }
 static ULONG_PTR next_cookie = 0x1000;
 
@@ -680,7 +720,8 @@ static WINAPI BOOL tt_ActivateActCtx(HANDLE h, ULONG_PTR *cookie)
     if (h && h != INVALID_HANDLE_VALUE && !c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (act_depth >= 64) { ctx_release(c); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     ULONG_PTR k = __atomic_add_fetch(&next_cookie, 1, __ATOMIC_RELAXED);
-    act_stack[act_depth] = { c, k, { act_depth ? &act_stack[act_depth - 1].rtl : nullptr, c, 8 /* heap allocated: not a caller's frame */ } };
+    act_stack[act_depth] = { c, k, { act_depth ? act_stack[act_depth - 1].shown : nullptr, c, 8 /* heap allocated: not a caller's frame */ }, nullptr };
+    act_stack[act_depth].shown = &act_stack[act_depth].rtl;
     act_depth++;
     act_publish();
     *cookie = k;
@@ -915,24 +956,12 @@ static WINAPI void tt_RtlFreeThreadActivationContextStack(void)
 #define TT_ACTCTX_FASTCALL __attribute__((fastcall))
 #endif
 
-struct RTL_ACTCTX_FRAME_ {
-    RTL_ACTCTX_FRAME_ *Previous;
-    void *ActivationContext;
-    ULONG Flags;
-};
 struct RTL_CALLER_ACTCTX_FRAME_ {
     SIZE_T Size;
     ULONG Format;
     TT_PAD64(p0)
     RTL_ACTCTX_FRAME_ Frame;
     void *Extra1, *Extra2, *Extra3, *Extra4;
-};
-struct ACTCTX_STACK_ {
-    RTL_ACTCTX_FRAME_ *ActiveFrame;
-    LIST_ENTRY FrameListCache;
-    ULONG Flags;
-    ULONG NextCookieSequenceNumber;
-    ULONG StackId;
 };
 
 static NTSTATUS actctx_err_to_nt(DWORD err)
@@ -1005,11 +1034,14 @@ static TT_ACTCTX_FASTCALL RTL_ACTCTX_FRAME_ *tt_RtlActivateActivationContextUnsa
     if (!ext || !tt_probe_write_range(&ext->Frame, sizeof(ext->Frame), &pst)) return nullptr;
     ULONG_PTR cookie = 0;
     DWORD saved = tt_get_last_error();
-    tt_ActivateActCtx((HANDLE)h, &cookie);
+    BOOL ok = tt_ActivateActCtx((HANDLE)h, &cookie);
     tt_set_last_error(saved);
-    ext->Frame.Previous = (RTL_ACTCTX_FRAME_ *)cookie;
+    /* the caller's frame is the one the TEB's chain shows, flags 0 (not Titania's own with "heap allocated"); only
+     * Frame is written: in the basic format the structure ends after it */
+    ext->Frame.Previous = ok && act_depth > 1 ? act_stack[act_depth - 2].shown : nullptr;
     ext->Frame.ActivationContext = h;
     ext->Frame.Flags = 0;
+    if (ok && act_depth) { act_stack[act_depth - 1].shown = &ext->Frame; act_publish(); }
     return &ext->Frame;
 }
 
@@ -1017,7 +1049,8 @@ static TT_ACTCTX_FASTCALL void tt_RtlDeactivateActivationContextUnsafeFast(RTL_C
 {
     NTSTATUS pst = 0;
     if (!ext || !tt_probe_read_range(&ext->Frame, sizeof(ext->Frame), &pst)) return;
-    ULONG_PTR cookie = (ULONG_PTR)ext->Frame.Previous;
+    ULONG_PTR cookie = 0;
+    for (int i = act_depth - 1; i >= 0 && !cookie; i--) if (act_stack[i].shown == &ext->Frame) cookie = act_stack[i].cookie;
     DWORD saved = tt_get_last_error();
     tt_DeactivateActCtx(0, cookie);
     tt_set_last_error(saved);
