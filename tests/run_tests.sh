@@ -1940,6 +1940,7 @@ run "user32_mag_desk_ime_562 (Wave U32-3: 55 user32 exports — 13 Magnification
 run "game_p0_563 (Topic 563: Black Ops Cold War exact-length NtQuery*, ARC Raiders/THE FINALS manual PE with PAGE_NOACCESS gap resources+exports, OpenSSL prefix cert.pem)" "GAME_P0_563 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania game_p0_563.exe
 run "user32_shell_legacy_564 (Wave U32-4: final 58 user32 exports -> 100.0% — Shell/Caps/Ghost/Frost/BSDR/Clipboard/Queue/CSR/Menus/Drawing/DDE/Sound/Display/OneCore)" "USER32_SHELL_LEGACY_564 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania user32_shell_legacy_564.exe
 run "runtime_av_605 (Topic 605: 14 runtime AV & RIP=0 fixes across crypt32, secur32, ws2_32, wininet, urlmon, webservices, version, shcore, propsys, fiber, opengl)" "RUNTIME_AV_605 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania runtime_av_605.exe
+run "guardrail_burndown_608 (Topic 608 guardrail burndown: GlobalLock bounds, NULL-GUID WINAPI exports, live file symlink RO-clear fallback, CreateFileMapping tt_fd_fill & INI hex parse)" "GUARDRAIL_BURNDOWN_608 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania guardrail_burndown_608.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
