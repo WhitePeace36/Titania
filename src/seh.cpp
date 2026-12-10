@@ -1709,6 +1709,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
         }
         if (rec->ExceptionFlags & EXCEPTION_STACK_INVALID) break;
         if (!next.Rip) {
+            if (seh_guard *g = guard_for(rec, orig, next.Rsp, level, region.count)) guard_catch(g, rec, orig, start);
             if (level > 0) {
                 --level;
                 if (dstack_p1_step(level, &ctx, &collided, &rec->ExceptionFlags, &nested_limit))
