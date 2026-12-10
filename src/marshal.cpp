@@ -428,6 +428,223 @@ HRESULT read_header(IStream_ *st, ObjrefCustom *h)
 TT_COM_CLASS(InProcFreeMarshaler, CLSID_InProcFreeMarshaler_, create_ftm)
 TT_COM_CLASS(StdMarshal, CLSID_StdMarshal_, create_std)
 
+/* ---- standard ole32 IPSFactoryBuffer (CLSID_PSFactoryBuffer = {00000320-...}) ---- */
+namespace tt_marshal_ps {
+struct IRpcStubBuffer_m : tt::IUnknown {
+    virtual HRESULT WINAPI Connect(tt::IUnknown *server) = 0;
+    virtual void WINAPI Disconnect() = 0;
+    virtual HRESULT WINAPI Invoke(void *msg, tt::IUnknown *channel) = 0;
+    virtual IRpcStubBuffer_m *WINAPI IsIIDSupported(const GUID &iid) = 0;
+    virtual ULONG WINAPI CountRefs() = 0;
+    virtual HRESULT WINAPI DebugServerQueryInterface(void **ppv) = 0;
+    virtual void WINAPI DebugServerRelease(void *pv) = 0;
+};
+struct IRpcProxyBuffer_m : tt::IUnknown {
+    virtual HRESULT WINAPI Connect(tt::IUnknown *channel) = 0;
+    virtual void WINAPI Disconnect() = 0;
+};
+struct IPSFactoryBuffer_m : tt::IUnknown {
+    virtual HRESULT WINAPI CreateProxy(tt::IUnknown *outer, const GUID &iid, void **proxy, void **ppv) = 0;
+    virtual HRESULT WINAPI CreateStub(const GUID &iid, tt::IUnknown *server, void **stub) = 0;
+};
+} // namespace tt_marshal_ps
+
+namespace {
+using namespace tt_marshal_ps;
+TT_GUID(CLSID_PSFactoryBuffer_, 0x00000320, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IPSFactoryBuffer_m, 0xD5F569D0, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
+TT_GUID(IID_IRpcStubBuffer_m,   0xD5F56AFC, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
+TT_GUID(IID_IRpcProxyBuffer_m,  0xD5F56A34, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
+TT_GUID(IID_ISequentialStream_m, 0x0C733A30, 0x2A1C, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
+
+bool is_ole32_std_iid(const GUID &g)
+{
+    if (g == IID_ISequentialStream_m) return true;
+    static const BYTE ole_tail[8] = { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 };
+    if (g.d2 != 0 || g.d3 != 0 || memcmp(g.d4, ole_tail, 8) != 0) return false;
+    switch (g.d1) {
+    case 0x00000001: /* IClassFactory */
+    case 0x00000003: /* IMarshal */
+    case 0x0000000A: /* ILockBytes */
+    case 0x0000000B: /* IStorage */
+    case 0x0000000C: /* IStream */
+    case 0x0000000D: /* IEnumSTATSTG */
+    case 0x0000000E: /* IBindCtx */
+    case 0x0000000F: /* IMoniker */
+    case 0x00000010: /* IRunningObjectTable */
+    case 0x00000019: /* IExternalConnection */
+    case 0x00000100: /* IEnumUnknown */
+    case 0x00000101: /* IEnumString */
+    case 0x00000102: /* IEnumMoniker */
+    case 0x00000103: /* IEnumFORMATETC */
+    case 0x00000105: /* IEnumSTATDATA */
+    case 0x00000109: /* IPersistStream */
+    case 0x0000010A: /* IPersistStorage */
+    case 0x0000010B: /* IPersistFile */
+    case 0x0000010C: /* IPersist */
+    case 0x0000010D: /* IViewObject */
+    case 0x0000010E: /* IDataObject */
+    case 0x0000010F: /* IAdviseSink */
+    case 0x00000112: /* IOleObject */
+    case 0x00000114: /* IOleWindow */
+    case 0x00000116: /* IOleInPlaceFrame */
+    case 0x00000118: /* IOleClientSite */
+    case 0x00000119: /* IOleInPlaceSite */
+    case 0x0000011B: /* IOleContainer */
+    case 0x00000121: /* IDropSource */
+    case 0x00000122: /* IDropTarget */
+    case 0x00000126: /* IRunnableObject */
+    case 0x00000127: /* IViewObject2 */
+    case 0x00000131: /* IRemUnknown */
+    case 0x00000143: /* IRemUnknown2 */
+        return true;
+    default:
+        return false;
+    }
+}
+
+class Ole32StubBuffer final : public IRpcStubBuffer_m {
+    LONG refs_ = 1;
+    GUID iid_;
+    tt::IUnknown *server_ = nullptr;
+public:
+    Ole32StubBuffer(const GUID &iid, tt::IUnknown *srv) : iid_(iid), server_(srv) {}
+    ~Ole32StubBuffer() { Disconnect(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_IRpcStubBuffer_m) { *out = this; AddRef(); return S_OK; }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI Connect(tt::IUnknown *srv) override
+    {
+        if (!srv) return E_INVALIDARG;
+        tt::IUnknown *obj = nullptr;
+        HRESULT hr = srv->QueryInterface(iid_, (void **)&obj);
+        tt::IUnknown *old = __atomic_exchange_n(&server_, hr >= 0 ? obj : nullptr, __ATOMIC_ACQ_REL);
+        if (old) old->Release();
+        return hr;
+    }
+    void WINAPI Disconnect() override
+    {
+        tt::IUnknown *old = __atomic_exchange_n(&server_, (tt::IUnknown *)nullptr, __ATOMIC_ACQ_REL);
+        if (old) old->Release();
+    }
+    HRESULT WINAPI Invoke(void *, tt::IUnknown *) override { return E_NOTIMPL; }
+    IRpcStubBuffer_m *WINAPI IsIIDSupported(const GUID &iid) override
+    {
+        if (iid == iid_) { AddRef(); return this; }
+        return nullptr;
+    }
+    ULONG WINAPI CountRefs() override { return __atomic_load_n(&server_, __ATOMIC_ACQUIRE) ? 1u : 0u; }
+    HRESULT WINAPI DebugServerQueryInterface(void **ppv) override
+    {
+        if (!ppv) return E_POINTER;
+        *ppv = __atomic_load_n(&server_, __ATOMIC_ACQUIRE);
+        return *ppv ? S_OK : (HRESULT)0x8000FFFF;
+    }
+    void WINAPI DebugServerRelease(void *) override {}
+};
+
+class Ole32ProxyBuffer;
+struct Ole32ProxyIface final : tt::IUnknown {
+    Ole32ProxyBuffer *owner;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+};
+class Ole32ProxyBuffer final : public IRpcProxyBuffer_m {
+    LONG refs_ = 1;
+    GUID iid_;
+    tt::IUnknown *outer_;
+    tt::IUnknown *channel_ = nullptr;
+public:
+    Ole32ProxyIface iface;
+    Ole32ProxyBuffer(tt::IUnknown *outer, const GUID &iid) : iid_(iid), outer_(outer ? outer : this)
+    {
+        iface.owner = this;
+    }
+    ~Ole32ProxyBuffer() { Disconnect(); }
+    tt::IUnknown *ctrl() const { return outer_; }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_IRpcProxyBuffer_m) { *out = this; AddRef(); return S_OK; }
+        if (iid == iid_) { *out = &iface; outer_->AddRef(); return S_OK; }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI Connect(tt::IUnknown *chan) override
+    {
+        if (!chan) return E_INVALIDARG;
+        chan->AddRef();
+        tt::IUnknown *old = __atomic_exchange_n(&channel_, chan, __ATOMIC_ACQ_REL);
+        if (old) old->Release();
+        return S_OK;
+    }
+    void WINAPI Disconnect() override
+    {
+        tt::IUnknown *old = __atomic_exchange_n(&channel_, (tt::IUnknown *)nullptr, __ATOMIC_ACQ_REL);
+        if (old) old->Release();
+    }
+};
+HRESULT WINAPI Ole32ProxyIface::QueryInterface(const GUID &iid, void **out) { return owner->ctrl()->QueryInterface(iid, out); }
+ULONG WINAPI Ole32ProxyIface::AddRef() { return owner->ctrl()->AddRef(); }
+ULONG WINAPI Ole32ProxyIface::Release() { return owner->ctrl()->Release(); }
+
+class Ole32PSFactoryBuffer final : public IPSFactoryBuffer_m {
+    LONG refs_ = 1;
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown || iid == IID_IPSFactoryBuffer_m) { *out = this; AddRef(); return S_OK; }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI CreateProxy(tt::IUnknown *outer, const GUID &iid, void **proxy, void **ppv) override
+    {
+        if (!proxy || !ppv) return E_POINTER;
+        *proxy = nullptr; *ppv = nullptr;
+        if (!is_ole32_std_iid(iid)) return E_NOINTERFACE;
+        Ole32ProxyBuffer *p = new Ole32ProxyBuffer(outer, iid);
+        *proxy = static_cast<IRpcProxyBuffer_m *>(p);
+        *ppv = &p->iface;
+        p->ctrl()->AddRef();
+        return S_OK;
+    }
+    HRESULT WINAPI CreateStub(const GUID &iid, tt::IUnknown *server, void **stub) override
+    {
+        if (!stub) return E_POINTER;
+        *stub = nullptr;
+        if (!is_ole32_std_iid(iid)) return E_NOINTERFACE;
+        tt::IUnknown *obj = nullptr;
+        if (server) {
+            HRESULT hr = server->QueryInterface(iid, (void **)&obj);
+            if (hr < 0) return hr;
+        }
+        *stub = static_cast<IRpcStubBuffer_m *>(new Ole32StubBuffer(iid, obj));
+        return S_OK;
+    }
+};
+
+HRESULT create_ole32_psfactory(const GUID &iid, void **out)
+{
+    Ole32PSFactoryBuffer *f = new Ole32PSFactoryBuffer();
+    HRESULT hr = f->QueryInterface(iid, out);
+    f->Release();
+    return hr;
+}
+}   /* namespace */
+TT_COM_CLASS(PSFactoryBuffer, CLSID_PSFactoryBuffer_, create_ole32_psfactory)
+
 static WINAPI HRESULT tt_CoGetMarshalSizeMax(ULONG *size, const GUID &iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags)
 {
     if (!size) return E_POINTER;
@@ -583,8 +800,10 @@ static WINAPI HRESULT tt_CoGetPSClsid(const GUID &iid, GUID *clsid)
     getv_t getv = (getv_t)tt_builtin_lookup("advapi32", "RegGetValueW");
     DWORD size = sizeof value;
     if (!getv || getv((HANDLE)(LONG_PTR)(LONG)0x80000000 /* HKEY_CLASSES_ROOT */, wpath, nullptr, 0x2 /* RRF_RT_REG_SZ */, nullptr, value, &size)
-        || !parse_guid(value, clsid))
+        || !parse_guid(value, clsid)) {
+        if (is_ole32_std_iid(iid)) { *clsid = CLSID_PSFactoryBuffer_; return S_OK; }
         return REGDB_E_IIDNOTREG;
+    }
     return S_OK;
 }
 

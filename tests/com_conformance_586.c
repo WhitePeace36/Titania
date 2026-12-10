@@ -1339,6 +1339,50 @@ static void test_regfree(void)
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\CLSID\\{59800002-1234-4321-0102-030405060708}");
 }
 
+typedef struct { const IUnknownVtbl *lpVtbl; LONG refs; } PsTestUnk;
+static HRESULT WINAPI pst_qi(IUnknown *iface, REFIID iid, void **out)
+{
+    PsTestUnk *u = (PsTestUnk *)iface;
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IClassFactory)) { u->refs++; *out = u; return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI pst_addref(IUnknown *iface) { return (ULONG)++((PsTestUnk *)iface)->refs; }
+static ULONG WINAPI pst_release(IUnknown *iface) { return (ULONG)--((PsTestUnk *)iface)->refs; }
+static const IUnknownVtbl g_pst_vtbl = { pst_qi, pst_addref, pst_release };
+
+static void test_std_psfactory(void)
+{
+    static const GUID clsid_psfb = { 0x00000320, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+    CLSID clsid = { 0 };
+    CHECK(CoGetPSClsid(&IID_IUnknown, &clsid) == REGDB_E_IIDNOTREG);
+    CHECK(CoGetPSClsid(&IID_IClassFactory, &clsid) == S_OK && IsEqualCLSID(&clsid, &clsid_psfb));
+    IPSFactoryBuffer *psfb = NULL;
+    CHECK(CoGetClassObject(&clsid, CLSCTX_INPROC_SERVER, NULL, &IID_IPSFactoryBuffer, (void **)&psfb) == S_OK && psfb != NULL);
+    if (!psfb) return;
+
+    /* CreateProxy with outer unknown */
+    PsTestUnk outer = { &g_pst_vtbl, 1 };
+    IRpcProxyBuffer *proxy = NULL;
+    void *itf = NULL;
+    CHECK(IPSFactoryBuffer_CreateProxy(psfb, (IUnknown *)&outer, &IID_IClassFactory, &proxy, &itf) == S_OK && proxy != NULL && itf != NULL);
+    CHECK(outer.refs == 2);
+    if (itf) CHECK(IUnknown_Release((IUnknown *)itf) == 1 && outer.refs == 1);
+    if (proxy) CHECK(IRpcProxyBuffer_Release(proxy) == 0);
+
+    /* CreateStub + Disconnect + Release */
+    PsTestUnk srv = { &g_pst_vtbl, 1 };
+    IRpcStubBuffer *stub = NULL;
+    CHECK(IPSFactoryBuffer_CreateStub(psfb, &IID_IClassFactory, (IUnknown *)&srv, &stub) == S_OK && stub != NULL);
+    CHECK(srv.refs == 2);
+    if (stub) {
+        CHECK(IRpcStubBuffer_CountRefs(stub) == 1);
+        IRpcStubBuffer_Disconnect(stub);
+        CHECK(srv.refs == 1 && IRpcStubBuffer_CountRefs(stub) == 0);
+        CHECK(IRpcStubBuffer_Release(stub) == 0);
+    }
+    IPSFactoryBuffer_Release(psfb);
+}
+
 int main(void)
 {
     /* before anything makes an apartment; each gives back what it takes */
@@ -1355,6 +1399,7 @@ int main(void)
     wait_pump(CreateThread(NULL, 0, no_apartment_thread, NULL, 0, NULL));   /* before anything makes an MTA */
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     test_regfree();
+    test_std_psfactory();
     test_varcmp();
     test_variant_review();
     test_stgmedium_null();

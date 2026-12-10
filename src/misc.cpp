@@ -950,11 +950,14 @@ public:
 };
 }
 
-/* the class factory of a builtin class; CoGetClassObject/CoCreateInstance live in com_runtime.cpp */
+/* the class factory (or IPSFactoryBuffer for proxy/stub classes) of a builtin class;
+ * CoGetClassObject/CoCreateInstance live in com_runtime.cpp */
+static constexpr GUID IID_IPSFactoryBuffer_m = { 0xD5F569D0, 0x593B, 0x101A, { 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A } };
 HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out)
 {
     tt_com_class *cls = com_find(clsid);
     if (!cls) { *out = nullptr; return REGDB_E_CLASSNOTREG; }
+    if (iid == IID_IPSFactoryBuffer_m) return cls->create(iid, out);
     ClassFactory *f = new ClassFactory(cls);
     HRESULT hr = f->QueryInterface(iid, out);
     f->Release();
