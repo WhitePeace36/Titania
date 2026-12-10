@@ -1695,14 +1695,15 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
     pid_t pid; int pidfd;
     if (DWORD e = rw_target(p, 0x10 /* PROCESS_VM_READ */, &pid, &pidfd)) return set_error_ret(e, FALSE);
     if (!n) { if (done) *done = 0; return TRUE; }
-    if (!buf || !tt_mem_writable(buf, n)) { if (done) *done = 0; return set_error_ret(998 /* ERROR_NOACCESS */, FALSE); }
+    if (!buf) { if (done) *done = 0; return set_error_ret(998 /* ERROR_NOACCESS */, FALSE); }
     bool self = !pid;
     if (self) pid = getpid();
-    else if (!still_there(pidfd)) return set_error_ret(ERROR_PARTIAL_COPY, FALSE);
+    else if (!still_there(pidfd)) { if (done) *done = 0; return set_error_ret(ERROR_PARTIAL_COPY, FALSE); }
     struct iovec l = { buf, n }, r = { (void *)addr, n };
     ssize_t got = process_vm_readv(pid, &l, 1, &r, 1, 0);
     if (got != (ssize_t)n && self && tt_lazy_export_dir(addr, n)) got = process_vm_readv(pid, &l, 1, &r, 1, 0);
-    if (got < 0 && errno == EPERM) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+    if (got < 0 && errno == EPERM) { if (done) *done = 0; return set_error_ret(ERROR_ACCESS_DENIED, FALSE); }
+    if (got < 0 && errno == EFAULT && !tt_mem_writable(buf, n)) { if (done) *done = 0; return set_error_ret(998 /* ERROR_NOACCESS */, FALSE); }
     /* still there after the read: the pid was that process's all along (a pid is not reused before its process has
      * ended); ended meanwhile: what was read may be another process's (review 145 (d)) */
     if (!self && !still_there(pidfd)) { if (done) *done = 0; return set_error_ret(ERROR_PARTIAL_COPY, FALSE); }

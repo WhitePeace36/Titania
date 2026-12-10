@@ -1962,7 +1962,8 @@ bool tt_dbg_aedebug_launch(void)
     if (tt_dbg_on) return false;
     static LONG in_ae = 0;
     if (__atomic_exchange_n(&in_ae, 1, __ATOMIC_ACQ_REL)) return false;
-    struct ClearGuard { LONG *p; ~ClearGuard() { __atomic_store_n(p, 0, __ATOMIC_RELEASE); } } cg{ &in_ae };
+    DWORD saved_err = tt_get_last_error();
+    struct ClearGuard { LONG *p; DWORD err; ~ClearGuard() { tt_set_last_error(err); __atomic_store_n(p, 0, __ATOMIC_RELEASE); } } cg{ &in_ae, saved_err };
 
     typedef UINT (WINAPI *gem_t)(void);
     if (auto gem = (gem_t)tt_builtin_lookup("kernel32", "GetErrorMode")) {
@@ -2039,7 +2040,7 @@ bool tt_dbg_aedebug_launch(void)
     HANDLE ev = cev(&sa, TRUE, FALSE, NULL);
     if (!ev) return false;
 
-    /* Safe formatting: substitute up to 2 integer placeholders (%ld/%lu/%d/%u/%x/%X/%Id/%Iu) with (pid, ev). */
+    /* Safe formatting: substitute up to 2 integer/pointer placeholders (%ld/%lu/%d/%u/%x/%X/%p/%P/%Id/%Iu/%I64d/%I64u/%I32d) with (pid, ev). */
     uint64_t vals[2] = { (uint64_t)gpid(), (uint64_t)(uintptr_t)ev };
     int arg_i = 0;
     std::vector<WCHAR> cmd;
@@ -2048,11 +2049,16 @@ bool tt_dbg_aedebug_launch(void)
         if (src[i] == u'%') {
             if (src[i + 1] == u'%') { cmd.push_back(u'%'); i += 2; continue; }
             size_t j = i + 1;
-            while (src[j] == u'l' || src[j] == u'h' || src[j] == u'I' || src[j] == u'z') j++;
+            while (src[j] == u'l' || src[j] == u'h' || src[j] == u'I' || src[j] == u'z') {
+                if (src[j] == u'I' && ((src[j + 1] == u'6' && src[j + 2] == u'4') || (src[j + 1] == u'3' && src[j + 2] == u'2')))
+                    j += 3;
+                else
+                    j++;
+            }
             WCHAR sp = src[j];
-            if (arg_i < 2 && (sp == u'd' || sp == u'i' || sp == u'u' || sp == u'x' || sp == u'X')) {
+            if (arg_i < 2 && (sp == u'd' || sp == u'i' || sp == u'u' || sp == u'x' || sp == u'X' || sp == u'p' || sp == u'P')) {
                 char num[32];
-                const char *fmt = (sp == u'x') ? "%llx" : (sp == u'X') ? "%llX" : (sp == u'u') ? "%llu" : "%lld";
+                const char *fmt = (sp == u'x' || sp == u'p') ? "%llx" : (sp == u'X' || sp == u'P') ? "%llX" : (sp == u'u') ? "%llu" : "%lld";
                 int n = snprintf(num, sizeof(num), fmt, (unsigned long long)vals[arg_i++]);
                 for (int k = 0; k < n; k++) cmd.push_back((WCHAR)(unsigned char)num[k]);
                 i = j + 1;

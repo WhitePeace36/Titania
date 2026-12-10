@@ -510,14 +510,14 @@ void remember_known_sec(tt_object *obj, const std::string &dll, bool wow64)
     if (!known_secs_map) known_secs_map = new std::unordered_map<tt_object *, known_sec_meta>();
     (*known_secs_map)[obj] = { st.st_dev, st.st_ino, std::move(wp) };
 }
-void record_image_view_meta(tt_object *sec_obj, void *base, size_t size)
+void record_image_view_meta_impl(tt_object *sec_obj, int fd, void *base, size_t size)
 {
-    if (!sec_obj || !base || !size) return;
+    if (!base || !size || fd < 0) return;
     struct stat fst;
-    bool fst_ok = sec_obj->u.mapping.fd >= 0 && fstat(sec_obj->u.mapping.fd, &fst) == 0;
+    bool fst_ok = fstat(fd, &fst) == 0;
     std::u16string wp;
     bool from_known = false;
-    if (fst_ok) {
+    if (sec_obj && fst_ok) {
         tt::ScopedLock lk(image_view_meta_lock);
         if (known_secs_map) {
             auto it = known_secs_map->find(sec_obj);
@@ -530,9 +530,9 @@ void record_image_view_meta(tt_object *sec_obj, void *base, size_t size)
     dev_t dev = 0; ino_t ino = 0; bool has_file = false;
     if (from_known) {
         has_file = win_path_stat(wp, &dev, &ino);
-    } else if (sec_obj->u.mapping.fd >= 0) {
+    } else {
         std::string upath;
-        if (tt_fd_path(sec_obj->u.mapping.fd, &upath) && strncmp(upath.c_str(), "/memfd:", 7) != 0 &&
+        if (tt_fd_path(fd, &upath) && strncmp(upath.c_str(), "/memfd:", 7) != 0 &&
             strncmp(upath.c_str(), "/dev/", 5) != 0) {
             char *w = tt_unix_to_win(upath.c_str());
             if (w) {
@@ -554,6 +554,11 @@ void record_image_view_meta(tt_object *sec_obj, void *base, size_t size)
         else i++;
     }
     image_views_meta->push_back({ base, size, std::move(wp), dev, ino, has_file });
+}
+void record_image_view_meta(tt_object *sec_obj, void *base, size_t size)
+{
+    if (!sec_obj) return;
+    record_image_view_meta_impl(sec_obj, sec_obj->u.mapping.fd, base, size);
 }
 void forget_image_view_meta(const void *base)
 {
@@ -602,13 +607,16 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
         if (!need) need = 0x4 /* SECTION_MAP_READ */;
         if ((granted & need) != need) return ST_ACCESS_DENIED;
     }
+    if (!*size && total - offset > (uint64_t)(SIZE_MAX - 0xFFFF)) return ST_NO_MEMORY;
+    if (*size > SIZE_MAX - 0xFFF) return ST_NO_MEMORY;
     SIZE_T n = *size ? *size : (SIZE_T)(total - offset);
     if ((uintptr_t)*base > tt_max_app_address() || (*base && n > tt_max_app_address() - (uintptr_t)*base + 1)) return ST_INVALID_PARAMETER_3;   /* beyond user space */
     if (pid) {
         uint64_t rbase = (uint64_t)(uintptr_t)*base;
         uint64_t rsize = (uint64_t)*size;
+        uint64_t rhi = hi_limit ? (uint64_t)hi_limit : (TT_64 ? 0ULL : (uint64_t)tt_max_app_address());
         NTSTATUS st = tt_hbroker_vm_map_view(pid, o->u.mapping.fd, total, o->u.mapping.prot, offset,
-                                             &rbase, &rsize, (uint64_t)commit, (uint64_t)hi_limit,
+                                             &rbase, &rsize, (uint64_t)commit, rhi,
                                              alloc_type, prot, access);
         if (st == ST_SUCCESS || st == ST_IMAGE_NOT_AT_BASE) {
             *base = (void *)(uintptr_t)rbase;
@@ -627,7 +635,7 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
         const uint8_t *b = (const uint8_t *)p;
         if (mapped_sz >= 0x40) {
             uint32_t pe = 0; memcpy(&pe, b + 0x3C, 4);
-            if ((size_t)pe + 56 <= mapped_sz) {
+            if (mapped_sz >= 56 && pe <= mapped_sz - 56) {
                 uint16_t magic = 0; memcpy(&magic, b + pe + 24, 2);
                 uint64_t ib = 0;
                 if (magic == 0x20B) memcpy(&ib, b + pe + 24 + 24, 8); else { uint32_t v; memcpy(&v, b + pe + 24 + 28, 4); ib = v; }
@@ -1037,11 +1045,22 @@ static NTSTATUS nt_map_view_of_section_ex_impl(HANDLE sec, HANDLE process, void 
         tt::Ref o = tt::handle(sec, 0);
         if (!o) return trace(ST_INVALID_HANDLE);
         if (o->type != TT_OBJ_MAPPING) return trace(ST_OBJECT_TYPE_MISMATCH);
-        if (NTSTATUS st = process_status(process)) return trace(st);
+        pid_t rpid = 0;
+        if (NTSTATUS st = alloc_target(process, &rpid)) return trace(st);
         uint64_t off = (uint64_t)off_val;
-        uint64_t msz = __atomic_load_n(&o->u.mapping.size, __ATOMIC_ACQUIRE);
-        SIZE_T n = page_up(local_size ? local_size : (msz > off ? msz - off : 0));
         uintptr_t lo = (uintptr_t)req.LowestStartingAddress, hi = req.HighestEndingAddress ? (uintptr_t)req.HighestEndingAddress : tt_max_app_address();
+        if (rpid) {
+            if (lo) return trace(ST_NOT_SUPPORTED);
+            NTSTATUS st = map_view(sec, process, &local_base, off, &local_size, alloc_type, prot, hi);
+            if (st == ST_SUCCESS || st == ST_IMAGE_NOT_AT_BASE) {
+                memcpy(base, &local_base, sizeof local_base);
+                memcpy(size, &local_size, sizeof local_size);
+            }
+            return trace(st);
+        }
+        uint64_t msz = __atomic_load_n(&o->u.mapping.size, __ATOMIC_ACQUIRE);
+        if (!local_size && msz > off && msz - off > (uint64_t)(SIZE_MAX - 0xFFFF)) return trace(ST_NO_MEMORY);
+        SIZE_T n = page_up(local_size ? local_size : (msz > off ? (SIZE_T)(msz - off) : 0));
         SIZE_T align = 0x10000;
         for (int tries = 0;; tries++) {   /* another thread may take the gap first */
             uintptr_t at = tt_vm_find(n, lo, hi, align, false);
@@ -1086,6 +1105,7 @@ static WINAPI NTSTATUS tt_NtUnmapViewOfSectionEx(HANDLE process, void *addr, ULO
 }
 void tt_known_sec_forget(tt_object *obj) { forget_known_sec(obj); }
 void tt_image_view_meta_record(tt_object *sec_obj, void *base, size_t size) { record_image_view_meta(sec_obj, base, size); }
+void tt_image_view_meta_record_fd(int fd, void *base, size_t size) { record_image_view_meta_impl(nullptr, fd, base, size); }
 void tt_image_view_meta_forget(const void *base) { forget_image_view_meta(base); }
 /* Lookup canonical Windows path for a mapped SEC_IMAGE view (e.g. \KnownDlls\* or NtCreateSection(SEC_IMAGE)),
  * verifying the region is still a live MEM_IMAGE view at the recorded AllocationBase. */

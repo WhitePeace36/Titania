@@ -66,6 +66,7 @@ void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t
     size_t img_size = ((size_t)l.image_size + 0xFFF) & ~(size_t)0xFFF;
     if ((off & 0xFFFF) || off >= img_size) { *err = (off & 0xFFFF) ? 1132 : ERROR_INVALID_PARAMETER; return NULL; }
     size_t avail = img_size - (size_t)off;
+    if (req_len > SIZE_MAX - 0xFFF) { *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     size_t view_sz = req_len ? std::min(avail, (((size_t)req_len + 0xFFF) & ~(size_t)0xFFF)) : avail;
     if (!view_sz) { *err = ERROR_INVALID_PARAMETER; return NULL; }
     /* address space from the runtime's allocator (kernel32.cpp): the preferred base when it is free (and off==0),
@@ -77,7 +78,7 @@ void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t
         base = (uint8_t *)tt_vm_map(want, view_sz, PROT_READ | PROT_WRITE, 0);
         if (!base) { *err = 487; return NULL; }
     } else {
-        if (!off && !(l.image_base & 0xFFFF) && l.image_base >= 0x10000 && l.image_base + view_sz - 1 <= cap)
+        if (!off && !(l.image_base & 0xFFFF) && l.image_base >= 0x10000 && l.image_base <= cap && view_sz - 1 <= cap - l.image_base)
             base = (uint8_t *)tt_vm_map((void *)(uintptr_t)l.image_base, view_sz, PROT_READ | PROT_WRITE, 0);
         if (!base && hi_limit && hi_limit < tt_max_app_address()) {
             for (int tries = 0; tries < 8 && !base; tries++) {
@@ -407,10 +408,11 @@ void *tt_map_view_raw(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec, tt_
     auto fail = [&](DWORD e) -> void * { if (err_out) *err_out = e; return NULL; };
     if (err_out) *err_out = 0;
     if (fd < 0) return fail(ERROR_INVALID_HANDLE);
+    if (sec_size > UINT64_MAX - 0xFFF) return fail(ERROR_NOT_ENOUGH_MEMORY);
+    uint64_t limit = (sec_size + 0xFFF) & ~(uint64_t)0xFFF;
     if (!(sec_prot & 0x1000000 /* SEC_IMAGE */)) {
         if (off & 0xFFFF) return fail(1132 /* ERROR_MAPPED_ALIGNMENT */);
-        uint64_t total = sec_size, limit = (total + 0xFFF) & ~(uint64_t)0xFFF;
-        if (off >= total || (n && ((uint64_t)n > limit - off))) return fail(ERROR_ACCESS_DENIED);
+        if (off >= sec_size || (n && ((uint64_t)n > limit - off))) return fail(ERROR_ACCESS_DENIED);
     }
     if (!n) {
         if (off >= sec_size) return fail(ERROR_ACCESS_DENIED);
@@ -418,6 +420,7 @@ void *tt_map_view_raw(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec, tt_
         if (rest > (uint64_t)(SIZE_MAX - 0xFFFF)) return fail(ERROR_NOT_ENOUGH_MEMORY);
         n = (SIZE_T)rest;
     }
+    if (n > SIZE_MAX - 0xFFF) return fail(ERROR_NOT_ENOUGH_MEMORY);
     {
         extern uintptr_t tt_max_app_address(void);
         uintptr_t max = tt_max_app_address();
@@ -433,14 +436,20 @@ void *tt_map_view_raw(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec, tt_
     else if (access & 0x1 /* FILE_MAP_COPY */) { flags = MAP_PRIVATE; prot |= PROT_WRITE; }
     if (access & 0x20 /* FILE_MAP_EXECUTE */) prot |= PROT_EXEC;
     if (sec_prot & 0x1000000 /* SEC_IMAGE */) {
-        if ((off & 0xFFFF) || off >= sec_size || (n && (uint64_t)n > ((sec_size + 0xFFF) & ~(uint64_t)0xFFF) - off))
+        if ((off & 0xFFFF) || off >= sec_size || (n && (uint64_t)n > limit - off))
             return fail((off & 0xFFFF) ? 1132 : ERROR_INVALID_PARAMETER);
         DWORD err = 0;
         void *v = map_image_view(fd, addr, off, n, hi_limit, &err);
         if (!v) return fail(err);
-        if (sec_obj && !off) {
-            extern void tt_image_view_meta_record(tt_object *sec_obj, void *base, size_t size);
-            tt_image_view_meta_record(sec_obj, v, (size_t)((sec_size + 0xFFF) & ~(uint64_t)0xFFF));
+        if (!off) {
+            size_t view_sz = (size_t)std::min<uint64_t>(limit - off, ((uint64_t)n + 0xFFF) & ~(uint64_t)0xFFF);
+            if (sec_obj) {
+                extern void tt_image_view_meta_record(tt_object *sec_obj, void *base, size_t size);
+                tt_image_view_meta_record(sec_obj, v, view_sz);
+            } else {
+                extern void tt_image_view_meta_record_fd(int fd, void *base, size_t size);
+                tt_image_view_meta_record_fd(fd, v, view_sz);
+            }
         }
         if (sec_prot & 0x400000 /* SEC_NO_CHANGE */) {
             extern void tt_memory_mark_no_change(void *alloc_base);

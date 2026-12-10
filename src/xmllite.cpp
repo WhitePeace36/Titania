@@ -706,23 +706,27 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
         return S_OK;
     }
 
-    /* XML Namespaces QName: NCName (':' NCName)? — no leading/trailing/multiple ':' */
+    /* XML Namespaces QName: NCName (':' NCName)? — no leading/trailing/multiple ':', LocalPart starts with NCNameStartChar */
     HRESULT read_qname(std::u16string &out)
     {
         out.clear();
         if (pos_ >= buf_.size() || !is_xml_name_start(buf_[pos_]) || buf_[pos_] == u':')
             return NC_E_QNAMECHARACTER_;
         out.push_back(next_ch());
-        bool seen_colon = false;
+        bool seen_colon = false, expect_local_start = false;
         while (pos_ < buf_.size() && is_xml_name_char(buf_[pos_])) {
             char16_t c = next_ch();
             if (c == u':') {
                 if (seen_colon) return NC_E_QNAMECOLON_;
                 seen_colon = true;
+                expect_local_start = true;
+            } else if (expect_local_start) {
+                if (!is_xml_name_start(c)) return NC_E_QNAMECHARACTER_;
+                expect_local_start = false;
             }
             out.push_back(c);
         }
-        if (seen_colon && out.back() == u':') return NC_E_QNAMECHARACTER_;
+        if (expect_local_start) return NC_E_QNAMECHARACTER_;
         return S_OK;
     }
 

@@ -241,23 +241,45 @@ static void test_actctx_sxs(void)
         CHECK(FindActCtxSectionGuid(FIND_ACTCTX_SECTION_KEY_RETURN_ASSEMBLY_METADATA, NULL,
                                     ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &clsid_clr, &d1),
               "FindActCtxSectionGuid(clrClass) failed: %lu", GetLastError());
-        if (d1.lpData && d1.ulLength >= 100) {
+        if (d1.lpData && d1.ulLength >= 120 && d1.lpSectionBase) {
             const BYTE *b = (const BYTE *)d1.lpData;
-            ULONG clr_len = 0, clr_off = 0;
+            ULONG name_len = 0, name_off = 0, clr_len = 0, clr_off = 0;
+            memcpy(&name_len, b + 76, 4);
+            memcpy(&name_off, b + 80, 4);
             memcpy(&clr_len, b + 92, 4);
             memcpy(&clr_off, b + 96, 4);
-            CHECK(clr_len >= 40 && clr_off > 0 && clr_off + clr_len <= d1.ulLength,
+            const WCHAR *com_mod = (const WCHAR *)((const BYTE *)d1.lpSectionBase + name_off);
+            CHECK(name_len == 22 && lstrcmpW(com_mod, L"MSCOREE.DLL") == 0,
+                  "clrClass comclass module mismatch len=%lu", name_len);
+            CHECK(clr_off == 120 && clr_len >= 44 && clr_off + clr_len <= d1.ulLength,
                   "clrClass sub-record invalid len=%lu off=%lu", clr_len, clr_off);
+            if (clr_off == 120 && clr_len >= 44) {
+                const BYTE *cd = b + clr_off;
+                ULONG csz = 0, cres1 = 0, cmlen = 0, cmoff = 0;
+                memcpy(&csz, cd + 0, 4);
+                memcpy(&cres1, cd + 8, 4);
+                memcpy(&cmlen, cd + 12, 4);
+                memcpy(&cmoff, cd + 16, 4);
+                const WCHAR *clr_mod = (const WCHAR *)((const BYTE *)d1.lpSectionBase + cmoff);
+                CHECK(csz == 44 && cres1 == 2 && cmlen == 22 && lstrcmpW(clr_mod, L"mscoree.dll") == 0,
+                      "clrclass_data ABI mismatch sz=%lu res1=%lu mlen=%lu", csz, cres1, cmlen);
+            }
             CHECK(d1.AssemblyMetadata.lpInformation != NULL && d1.AssemblyMetadata.lpSectionBase != NULL,
                   "clrClass AssemblyMetadata missing");
             if (d1.AssemblyMetadata.lpInformation && d1.AssemblyMetadata.lpSectionBase) {
+                const struct strsec_hdr_t *ash = (const struct strsec_hdr_t *)d1.AssemblyMetadata.lpSectionBase;
+                CHECK(ash->magic == 0x64487353u && ash->size == 44,
+                      "AssemblyMetadata section header magic=0x%lx size=%lu", ash->magic, ash->size);
                 const BYTE *ai = (const BYTE *)d1.AssemblyMetadata.lpInformation;
-                ULONG id_len = 0, id_off = 0;
+                ULONG id_len = 0, id_off = 0, ai_sz = 0, ai_flags = 0;
+                memcpy(&ai_sz, ai + 0, 4);
+                memcpy(&ai_flags, ai + 4, 4);
                 memcpy(&id_len, ai + 8, 4);
                 memcpy(&id_off, ai + 12, 4);
                 const WCHAR *idw = (const WCHAR *)((const BYTE *)d1.AssemblyMetadata.lpSectionBase + id_off);
-                CHECK(id_len > 0 && lstrcmpW(idw, L"comtest,type=\"win32\",version=\"1.0.0.0\"") == 0,
-                      "AssemblyMetadata encoded_id mismatch");
+                CHECK(ai_sz == 112 && (ai_flags & 1u) != 0 && id_len > 0 &&
+                      lstrcmpW(idw, L"comtest,type=\"win32\",version=\"1.0.0.0\"") == 0,
+                      "AssemblyMetadata encoded_id/hdr mismatch sz=%lu flags=%lu", ai_sz, ai_flags);
             }
         }
 
@@ -494,11 +516,12 @@ static void test_xmllite_reader(void)
 
     int nt = -1;
     CHECK(xml_read_first(pCreate, "<?pi:pi?>", &nt) == (HRESULT)0xC00CEE63L, "<?pi:pi?> expected NC_E_NAMECOLON");
-    CHECK(xml_read_first(pCreate, "<?:pi ?>", &nt) == (HRESULT)0xC00CEE26L, "<?:pi ?> expected WC_E_PI");
-    CHECK(xml_read_first(pCreate, "<?-pi ?>", &nt) == (HRESULT)0xC00CEE26L, "<?-pi ?> expected WC_E_PI");
+    CHECK(xml_read_first(pCreate, "<?:pi ?>", &nt) == (HRESULT)0xC00CEE4AL, "<?:pi ?> expected WC_E_PI");
+    CHECK(xml_read_first(pCreate, "<?-pi ?>", &nt) == (HRESULT)0xC00CEE4AL, "<?-pi ?> expected WC_E_PI");
     CHECK(xml_read_first(pCreate, "<?pi data?>", &nt) == S_OK && nt == 7 /* ProcessingInstruction */,
           "<?pi data?> expected S_OK + PI (nt=%d)", nt);
     CHECK(xml_read_first(pCreate, "<:a/>", &nt) == (HRESULT)0xC00CEE61L, "<:a/> expected NC_E_QNAMECHARACTER");
+    CHECK(xml_read_first(pCreate, "<a:1/>", &nt) == (HRESULT)0xC00CEE61L, "<a:1/> expected NC_E_QNAMECHARACTER");
     CHECK(xml_read_first(pCreate, "<a:b:c/>", &nt) == (HRESULT)0xC00CEE62L, "<a:b:c/> expected NC_E_QNAMECOLON");
     CHECK(xml_read_first(pCreate, "</a>", &nt) == (HRESULT)0xC00CEE61L, "</a> expected NC_E_QNAMECHARACTER");
     FreeLibrary(hm);

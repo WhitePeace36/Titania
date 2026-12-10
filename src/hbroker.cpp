@@ -657,8 +657,17 @@ bool serve(int c, bool need_pidfd)
             if (fd < 0) { err = ERROR_INVALID_HANDLE; a.ntst = 0xC0000008u; break; }
             hb_vm_map mm; memcpy(&mm, m.path + sizeof q, sizeof mm);
             if (mm.commit != (uint64_t)(SIZE_T)mm.commit) { err = ERROR_INVALID_PARAMETER; a.ntst = 0xC000000Du; break; }
+            if (mm.offset >= mm.sec_size) { err = ERROR_INVALID_PARAMETER; a.ntst = 0xC000001Fu /* STATUS_INVALID_VIEW_SIZE */; break; }
+            if (q.size > (uint64_t)(SIZE_MAX - 0xFFF) || (!q.size && mm.sec_size - mm.offset > (uint64_t)(SIZE_MAX - 0xFFFF))) {
+                err = ERROR_NOT_ENOUGH_MEMORY; a.ntst = 0xC0000017u /* STATUS_NO_MEMORY */; break;
+            }
+            uintptr_t hi_lim = (hi && hi < (uint64_t)tt_max_app_address()) ? (uintptr_t)hi : 0;
+            void *rsec = ((mm.sec_prot & 0x4000000u /* SEC_RESERVE */) && !(mm.sec_prot & 0x1000000u /* SEC_IMAGE */))
+                       ? tt_memory_section_new(mm.sec_size) : NULL;
             DWORD merr = 0;
-            void *p = tt_map_view_raw(fd, mm.sec_size, mm.sec_prot, NULL, NULL, mm.access, mm.offset, (SIZE_T)q.size, addr, (uintptr_t)hi, &merr);
+            void *p = tt_map_view_raw(fd, mm.sec_size, mm.sec_prot, rsec, NULL, mm.access, mm.offset, (SIZE_T)q.size, addr, hi_lim, &merr);
+            bool used_rsec = (rsec != NULL);
+            if (rsec) tt_memory_section_put(rsec);
             if (!p) {
                 err = merr ? merr : ERROR_NOT_ENOUGH_MEMORY;
                 a.ntst = merr == 193 ? 0xC000007Bu /* STATUS_INVALID_IMAGE_FORMAT */
@@ -669,9 +678,21 @@ bool serve(int c, bool need_pidfd)
                        : 0xC000000Du;
                 break;
             }
-            if ((mm.alloc_type & 0x400000u) || (mm.sec_prot & 0x400000u)) tt_memory_mark_no_change(p);
             SIZE_T req_n = (SIZE_T)q.size ? (SIZE_T)q.size : (SIZE_T)(mm.sec_size - mm.offset);
             SIZE_T mapped_sz = (req_n + 0xFFF) & ~(SIZE_T)0xFFF;
+            if (hi && ((uint64_t)(uintptr_t)p > hi || (uint64_t)mapped_sz - 1 > hi - (uint64_t)(uintptr_t)p)) {
+                tt_unmap_view_local(p, true);
+                err = ERROR_NOT_ENOUGH_MEMORY;
+                a.ntst = 0xC0000017u /* STATUS_NO_MEMORY */;
+                break;
+            }
+            if ((mm.alloc_type & 0x400000u) || (mm.sec_prot & 0x400000u)) tt_memory_mark_no_change(p);
+            if (used_rsec && mm.commit > 0) {
+                SIZE_T csz = mm.commit < (uint64_t)mapped_sz ? (SIZE_T)mm.commit : mapped_sz;
+                DWORD acc = mm.view_prot & 0xFF, cp = acc == 0x08 ? 0x04 : acc == 0x80 ? 0x40 : acc;
+                DWORD cerr = 0;
+                tt_virtual_alloc(p, csz, 0x1000 /* MEM_COMMIT */, cp, &cerr);
+            }
             a.addr = (uint64_t)(uintptr_t)p;
             a.size = (uint64_t)mapped_sz;
             a.ntst = 0;
@@ -681,7 +702,7 @@ bool serve(int c, bool need_pidfd)
                 } else if (mapped_sz >= 0x40) {
                     const uint8_t *b = (const uint8_t *)p;
                     uint32_t pe = 0; memcpy(&pe, b + 0x3C, 4);
-                    if ((size_t)pe + 56 <= mapped_sz) {
+                    if (mapped_sz >= 56 && pe <= mapped_sz - 56) {
                         uint16_t magic = 0; memcpy(&magic, b + pe + 24, 2);
                         uint64_t ib = 0;
                         if (magic == 0x20B) memcpy(&ib, b + pe + 24 + 24, 8);

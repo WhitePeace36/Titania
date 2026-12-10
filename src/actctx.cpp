@@ -54,7 +54,7 @@ namespace {
 /* a resolved dependency: where its files are and which names it redirects */
 struct sxs_asm { std::string name, version, dir, manifest; std::vector<std::string> files; };
 /* registration-free COM/CLR/windowClass & assembly info: what FindActCtxSection* and QueryActCtxW hand out */
-struct sxs_class { GUID clsid; tt_sxs_class info; ULONG roster = 1; std::vector<std::string> progids; std::vector<BYTE> data; uint32_t sec_off = 0, sec_len = 0; };
+struct sxs_class { GUID clsid; tt_sxs_class info; ULONG roster = 1; bool is_clr = false; std::vector<std::string> progids; std::vector<BYTE> data; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_proxy { GUID iid, proxy; ULONG roster = 1; std::vector<BYTE> data; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_surrogate { GUID clsid; ULONG roster = 1; std::vector<BYTE> data; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_wndclass { std::string orig, low, redir, dll; ULONG roster = 1; };
@@ -62,7 +62,6 @@ struct sxs_wc_loc { uint32_t off = 0, len = 0; ULONG roster = 1; };
 struct sxs_asm_info { std::string encoded_id, manifest_win, dir_win; ULONG file_count = 0; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_set {
     bool resolved = false;
-    unsigned gen = 0;
     std::string root_manifest_win, app_dir_win;
     std::vector<std::string> own_files;
     std::vector<sxs_asm> asms;
@@ -622,10 +621,10 @@ static DWORD olemisc_of(const std::string &list)
 }
 /* the records FindActCtxSectionGuid returns: offsets count from the record, which is also the section's base */
 struct comclass_redirect { ULONG size, flags; DWORD model; GUID clsid, alias, clsid2, tlbid; ULONG name_len, name_offset, progid_len, progid_offset, clr_len, clr_offset; DWORD misc[5]; };
-struct clrclass_redirect { ULONG size; DWORD res; ULONG mod_len, mod_off; DWORD res2; ULONG name_len, name_off, ver_len, ver_off; };
+struct clrclass_redirect { ULONG size; DWORD res[2]; ULONG mod_len, mod_off; ULONG name_len, name_off, ver_len, ver_off; DWORD res2[2]; };
 struct clrsurrogate_redirect { ULONG size; DWORD res; GUID clsid; ULONG ver_offset, ver_len, name_offset, name_len; };
 struct proxy_redirect { ULONG size; DWORD mask; GUID iid; ULONG methods; GUID tlbid, base; ULONG name_len, name_offset; };
-struct sxs_asm_info_hdr {
+struct alignas(8) sxs_asm_info_hdr {
     ULONG size, flags;
     ULONG encoded_id_len, encoded_id_off;
     ULONG manifest_path_type, manifest_path_len, manifest_path_off;
@@ -633,15 +632,22 @@ struct sxs_asm_info_hdr {
     uint64_t manifest_last_write;
     ULONG policy_path_type, policy_path_len, policy_path_off, pad1;
     uint64_t policy_last_write;
-    ULONG metadata_roster, manifest_ver_major, manifest_ver_minor, policy_ver_major, policy_ver_minor;
+    ULONG metadata_roster, unused2;
+    ULONG manifest_ver_major, manifest_ver_minor, policy_ver_major, policy_ver_minor;
     ULONG asm_dir_len, asm_dir_off;
-    ULONG pad2[4];
+    ULONG file_count;
+    ULONG pad2[3];
 };
 static_assert(sizeof(comclass_redirect) == 120 && sizeof(proxy_redirect) == 68, "the records' Windows layout");
-static_assert(sizeof(clrclass_redirect) == 36 && offsetof(clrclass_redirect, name_len) == 20 && offsetof(clrclass_redirect, ver_off) == 32, "clrclass_redirect ABI");
+static_assert(sizeof(clrclass_redirect) == 44 && offsetof(clrclass_redirect, mod_len) == 12 && offsetof(clrclass_redirect, mod_off) == 16 &&
+              offsetof(clrclass_redirect, name_len) == 20 && offsetof(clrclass_redirect, ver_off) == 32 &&
+              offsetof(clrclass_redirect, res2) == 36, "clrclass_redirect ABI");
 static_assert(sizeof(clrsurrogate_redirect) == 40 && offsetof(clrsurrogate_redirect, ver_offset) == 24 && offsetof(clrsurrogate_redirect, name_len) == 36, "clrsurrogate_redirect ABI");
-static_assert(offsetof(sxs_asm_info_hdr, encoded_id_len) == 8 && offsetof(sxs_asm_info_hdr, encoded_id_off) == 12 &&
-              offsetof(sxs_asm_info_hdr, manifest_path_len) == 20 && offsetof(sxs_asm_info_hdr, manifest_path_off) == 24, "sxs_asm_info_hdr ABI");
+static_assert(sizeof(sxs_asm_info_hdr) == 112 &&
+              offsetof(sxs_asm_info_hdr, encoded_id_len) == 8 && offsetof(sxs_asm_info_hdr, encoded_id_off) == 12 &&
+              offsetof(sxs_asm_info_hdr, manifest_path_len) == 20 && offsetof(sxs_asm_info_hdr, manifest_path_off) == 24 &&
+              offsetof(sxs_asm_info_hdr, asm_dir_len) == 88 && offsetof(sxs_asm_info_hdr, asm_dir_off) == 92 &&
+              offsetof(sxs_asm_info_hdr, file_count) == 96, "sxs_asm_info_hdr ABI");
 template <class T> struct sxs_str_field { std::string text; ULONG T::*length; ULONG T::*offset; };
 template <class T> static std::vector<BYTE> sxs_record(T rec, std::initializer_list<sxs_str_field<T>> strings)
 {
@@ -671,6 +677,7 @@ static void add_class(sxs_set &set, const GUID &clsid, const xmlNode *n, const s
     sxs_class c;
     c.clsid = clsid;
     c.roster = roster;
+    c.is_clr = is_clr;
     c.info.file = dll;
     std::string path = (dir.empty() || dll.empty()) ? "" : child_ci(dir, dll);
     if (!path.empty()) c.info.file = path;
@@ -694,27 +701,39 @@ static void add_class(sxs_set &set, const GUID &clsid, const xmlNode *n, const s
     const DWORD *m = c.info.misc;
     const DWORD order[5] = { m[0], m[2], m[3], m[1], m[4] };   /* default, content, thumbnail, icon, docprint */
     memcpy(r.misc, order, sizeof r.misc);
-    c.data = sxs_record<comclass_redirect>(r, {
-        { dll, &comclass_redirect::name_len, &comclass_redirect::name_offset },
-        { c.info.progid, &comclass_redirect::progid_len, &comclass_redirect::progid_offset },
-    });
     if (is_clr) {
+        /* Windows/Wine layout for <clrClass>: comclass_redirect (120) -> clrclass_redirect (44+strings) -> progid.
+         * comclass_redirect::name_offset -> L"MSCOREE.DLL" and clrclass_redirect::mod_off -> L"mscoree.dll"
+         * are patched to lpSectionBase-relative offsets in build_sxs_sections(). */
         clrclass_redirect cr = {};
         cr.size = sizeof cr;
+        cr.res[0] = 0;
+        cr.res[1] = 2;
         std::vector<BYTE> csub = sxs_record<clrclass_redirect>(cr, {
             { attr(n, "name"), &clrclass_redirect::name_len, &clrclass_redirect::name_off },
             { attr(n, "runtimeVersion"), &clrclass_redirect::ver_len, &clrclass_redirect::ver_off },
         });
-        /* SxsLookupClrGuid checks clr_len >= 40; pad sub-record to at least 40 bytes on 4-byte boundary. */
-        if (csub.size() < 40) csub.resize(40, 0);
-        size_t off = (c.data.size() + 3u) & ~(size_t)3u;
-        c.data.resize(off + csub.size(), 0);
-        memcpy(c.data.data() + off, csub.data(), csub.size());
-        comclass_redirect hdr_c;
-        memcpy(&hdr_c, c.data.data(), sizeof hdr_c);
-        hdr_c.clr_len = (ULONG)csub.size();
-        hdr_c.clr_offset = (ULONG)off;
-        memcpy(c.data.data(), &hdr_c, sizeof hdr_c);
+        size_t clr_off = sizeof(comclass_redirect);
+        r.clr_offset = (ULONG)clr_off;
+        r.clr_len = (ULONG)csub.size();
+        c.data.assign(clr_off + csub.size(), 0);
+        memcpy(c.data.data() + clr_off, csub.data(), csub.size());
+        if (!c.info.progid.empty()) {
+            int pn = tt_utf8_to_utf16(c.info.progid.c_str(), -1, nullptr, 0);
+            if (pn > 0) {
+                std::vector<WCHAR> pw((size_t)pn);
+                tt_utf8_to_utf16(c.info.progid.c_str(), -1, pw.data(), pn);
+                r.progid_len = (ULONG)(pn - 1) * 2;
+                r.progid_offset = (ULONG)c.data.size();
+                c.data.insert(c.data.end(), (BYTE *)pw.data(), (BYTE *)(pw.data() + pn));
+            }
+        }
+        memcpy(c.data.data(), &r, sizeof r);
+    } else {
+        c.data = sxs_record<comclass_redirect>(r, {
+            { dll, &comclass_redirect::name_len, &comclass_redirect::name_offset },
+            { c.info.progid, &comclass_redirect::progid_len, &comclass_redirect::progid_offset },
+        });
     }
     set.classes.push_back(std::move(c));
 }
@@ -906,7 +925,9 @@ static ULONG sxs_str_hash(const WCHAR *w, size_t wn)
 static void build_sxs_sections(sxs_set &set)
 {
     auto append_pad4 = [](std::vector<BYTE> &buf, const void *src, size_t n) -> uint32_t {
+        if (buf.size() > UINT32_MAX - 3u) return 0;
         size_t off = (buf.size() + 3u) & ~(size_t)3u;
+        if (n > (size_t)UINT32_MAX - off) return 0;
         buf.resize(off + n, 0);
         if (n) memcpy(buf.data() + off, src, n);
         return (uint32_t)off;
@@ -924,17 +945,34 @@ static void build_sxs_sections(sxs_set &set)
         std::vector<BYTE> &sec = set.class_sec;
         size_t hdr_end = sizeof(sxs_guidsection_hdr) + set.classes.size() * sizeof(sxs_guid_index);
         sec.assign(hdr_end, 0);
+        bool any_clr = false;
+        for (const sxs_class &c : set.classes) if (c.is_clr) { any_clr = true; break; }
+        ULONG mscoree_up_len = 0, mscoree_lo_len = 0;
+        uint32_t mscoree_up_off = any_clr ? append_u16(sec, "MSCOREE.DLL", &mscoree_up_len) : 0;
+        uint32_t mscoree_lo_off = any_clr ? append_u16(sec, "mscoree.dll", &mscoree_lo_len) : 0;
         std::vector<sxs_guid_index> idx(set.classes.size());
         for (size_t i = 0; i < set.classes.size(); i++) {
             sxs_class &c = set.classes[i];
             c.sec_off = append_pad4(sec, c.data.data(), c.data.size());
             c.sec_len = (uint32_t)c.data.size();
-            /* comclass_redirect::name_offset is relative to lpSectionBase (Windows SxS ABI),
+            /* comclass_redirect::name_offset and clrclass_redirect::mod_off are relative to lpSectionBase,
              * whereas progid_offset / clr_offset are relative to the record itself */
             if (c.sec_len >= sizeof(comclass_redirect)) {
                 comclass_redirect hdr_c;
                 memcpy(&hdr_c, sec.data() + c.sec_off, sizeof hdr_c);
-                if (hdr_c.name_len && hdr_c.name_offset) {
+                if (c.is_clr) {
+                    hdr_c.name_len = mscoree_up_len;
+                    hdr_c.name_offset = mscoree_up_off;
+                    memcpy(sec.data() + c.sec_off, &hdr_c, sizeof hdr_c);
+                    if (hdr_c.clr_offset <= c.sec_len && hdr_c.clr_len >= sizeof(clrclass_redirect) &&
+                        hdr_c.clr_len <= c.sec_len - hdr_c.clr_offset) {
+                        clrclass_redirect cr;
+                        memcpy(&cr, sec.data() + c.sec_off + hdr_c.clr_offset, sizeof cr);
+                        cr.mod_len = mscoree_lo_len;
+                        cr.mod_off = mscoree_lo_off;
+                        memcpy(sec.data() + c.sec_off + hdr_c.clr_offset, &cr, sizeof cr);
+                    }
+                } else if (hdr_c.name_len && hdr_c.name_offset) {
                     hdr_c.name_offset += c.sec_off;
                     memcpy(sec.data() + c.sec_off, &hdr_c, sizeof hdr_c);
                 }
@@ -1118,22 +1156,39 @@ static void build_sxs_sections(sxs_set &set)
     }
     if (!set.asm_infos.empty()) {
         std::vector<BYTE> &sec = set.asm_info_sec;
-        sec.clear();
+        size_t hdr_end = sizeof(sxs_strsection_hdr) + set.asm_infos.size() * sizeof(sxs_strsection_entry);
+        sec.assign(hdr_end, 0);
+        std::vector<sxs_strsection_entry> idx(set.asm_infos.size());
         for (size_t i = 0; i < set.asm_infos.size(); i++) {
             sxs_asm_info &ai = set.asm_infos[i];
-            size_t rec_off = (sec.size() + 3u) & ~(size_t)3u;
+            WCHAR *kw = ai.encoded_id.empty() ? nullptr : tt_u2w(ai.encoded_id.c_str(), -1);
+            size_t kwn = kw ? tt_wcslen(kw) : 0;
+            ULONG kh = kw ? sxs_str_hash(kw, kwn) : 0;
+            uint32_t key_off = kw ? append_pad4(sec, kw, (kwn + 1) * sizeof(WCHAR)) : 0;
+            free(kw);
+            size_t rec_off = (sec.size() + 7u) & ~(size_t)7u;
             sec.resize(rec_off + sizeof(sxs_asm_info_hdr), 0);
             sxs_asm_info_hdr h = {};
             h.size = sizeof h;
+            h.flags = (i == 0) ? 1u /* ROOT_ASSEMBLY */ : 0u;
             h.metadata_roster = (ULONG)(i + 1);
+            h.file_count = ai.file_count;
             h.encoded_id_off = append_u16(sec, ai.encoded_id, &h.encoded_id_len);
             h.manifest_path_type = ai.manifest_win.empty() ? 1u /* NONE */ : 2u /* WIN32_FILE */;
             h.manifest_path_off = append_u16(sec, ai.manifest_win, &h.manifest_path_len);
             h.asm_dir_off = append_u16(sec, ai.dir_win, &h.asm_dir_len);
             memcpy(sec.data() + rec_off, &h, sizeof h);
             ai.sec_off = (uint32_t)rec_off;
-            ai.sec_len = (uint32_t)(sec.size() - rec_off);
+            ai.sec_len = (uint32_t)sizeof(sxs_asm_info_hdr);
+            idx[i] = { kh, key_off, (ULONG)(kwn * sizeof(WCHAR)), ai.sec_off, ai.sec_len, (ULONG)(i + 1) };
         }
+        sxs_strsection_hdr sh = {};
+        sh.magic = 0x64487353u;   /* "SsHd" */
+        sh.size = sizeof sh;
+        sh.count = (ULONG)set.asm_infos.size();
+        sh.index_offset = sizeof sh;
+        memcpy(sec.data(), &sh, sizeof sh);
+        memcpy(sec.data() + sizeof sh, idx.data(), idx.size() * sizeof(sxs_strsection_entry));
     }
 }
 /* Records retired by tt_sxs_flush stay alive so lpData previously returned by FindActCtxSectionGuid never dangles (under sxs_lock). */
@@ -1230,9 +1285,9 @@ static const sxs_set &process_sxs()
 }
 static const sxs_set &ctx_sxs(actctx *c)
 {
-    if (!c->sxs) c->sxs = new sxs_set();
+    if (!c->sxs) c->sxs = new (std::nothrow) sxs_set();
+    if (!c->sxs) { static const sxs_set empty; return empty; }
     if (!c->sxs->resolved) {
-        c->sxs->gen = sxs_generation;
         static const WCHAR none[1] = { 0 };
         tt::U8 src(c->source ? c->source : none);
         char *u = tt_win_to_unix(src.c_str());
@@ -1367,12 +1422,14 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
         }
     }
     actctx *c = (actctx *)calloc(1, sizeof *c);
+    if (!c) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     c->magic = ACTCTX_MAGIC; c->refs = 1;
-    if (from_module) c->manifest = module_manifest(mod, resname ? resname : (LPCWSTR)(uintptr_t)1, &c->manifest_len);
-    else c->manifest = file_manifest(source, resname, &c->manifest_len);
     size_t n = tt_wcslen(source);
     c->source = (WCHAR *)malloc((n + 1) * 2);
+    if (!c->source) { free(c); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     memcpy(c->source, source, (n + 1) * 2);
+    if (from_module) c->manifest = module_manifest(mod, resname ? resname : (LPCWSTR)(uintptr_t)1, &c->manifest_len);
+    else c->manifest = file_manifest(source, resname, &c->manifest_len);
     /* Resolve eagerly while dependent manifest files still exist on disk (Windows parses at CreateActCtx time). */
     pthread_mutex_lock(&sxs_lock);
     ctx_sxs(c);
@@ -1528,28 +1585,29 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
         if (written) *written = need;
         if (!buf || size < need) { ctx_release(c); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         memset(buf, 0, need);
-        auto *info = (ACTCTX_DETAILED_INFO_ *)buf;
-        info->ulFormatVersion = 1;
-        info->ulAssemblyCount = asm_count;
+        ACTCTX_DETAILED_INFO_ info = {};
+        info.ulFormatVersion = 1;
+        info.ulAssemblyCount = asm_count;
         BYTE *tail = (BYTE *)buf + sizeof(ACTCTX_DETAILED_INFO_);
         if (!w_rm.empty()) {
-            info->ulRootManifestPathType = 2 /* ACTIVATION_CONTEXT_PATH_TYPE_WIN32_FILE */;
-            info->ulRootManifestPathChars = (DWORD)(w_rm.size() - 1);
-            info->lpRootManifestPath = (LPCWSTR)tail;
+            info.ulRootManifestPathType = 2 /* ACTIVATION_CONTEXT_PATH_TYPE_WIN32_FILE */;
+            info.ulRootManifestPathChars = (DWORD)(w_rm.size() - 1);
+            info.lpRootManifestPath = (LPCWSTR)tail;
             memcpy(tail, w_rm.data(), w_rm.size() * sizeof(WCHAR));
             tail += w_rm.size() * sizeof(WCHAR);
         } else {
-            info->ulRootManifestPathType = 1 /* ACTIVATION_CONTEXT_PATH_TYPE_NONE */;
+            info.ulRootManifestPathType = 1 /* ACTIVATION_CONTEXT_PATH_TYPE_NONE */;
         }
-        info->ulRootConfigurationPathType = 1 /* NONE */;
+        info.ulRootConfigurationPathType = 1 /* NONE */;
         if (!w_ad.empty()) {
-            info->ulAppDirPathType = 2 /* WIN32_FILE */;
-            info->ulAppDirPathChars = (DWORD)(w_ad.size() - 1);
-            info->lpAppDirPath = (LPCWSTR)tail;
+            info.ulAppDirPathType = 2 /* WIN32_FILE */;
+            info.ulAppDirPathChars = (DWORD)(w_ad.size() - 1);
+            info.lpAppDirPath = (LPCWSTR)tail;
             memcpy(tail, w_ad.data(), w_ad.size() * sizeof(WCHAR));
         } else {
-            info->ulAppDirPathType = 1 /* NONE */;
+            info.ulAppDirPathType = 1 /* NONE */;
         }
+        memcpy(buf, &info, sizeof info);
         ctx_release(c);
         return TRUE;
     }
@@ -1574,31 +1632,32 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
         if (written) *written = need;
         if (!buf || size < need) { ctx_release(c); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         memset(buf, 0, need);
-        auto *info = (ACTCTX_ASM_DETAILED_INFO_ *)buf;
-        info->ulMetadataSatelliteRosterIndex = idx;
-        info->ulFileCount = ai.file_count;
+        ACTCTX_ASM_DETAILED_INFO_ info = {};
+        info.ulMetadataSatelliteRosterIndex = idx;
+        info.ulFileCount = ai.file_count;
         BYTE *tail = (BYTE *)buf + sizeof(ACTCTX_ASM_DETAILED_INFO_);
         if (!w_id.empty()) {
-            info->ulEncodedAssemblyIdentityLength = (DWORD)((w_id.size() - 1) * sizeof(WCHAR));
-            info->lpAssemblyEncodedAssemblyIdentity = (LPCWSTR)tail;
+            info.ulEncodedAssemblyIdentityLength = (DWORD)((w_id.size() - 1) * sizeof(WCHAR));
+            info.lpAssemblyEncodedAssemblyIdentity = (LPCWSTR)tail;
             memcpy(tail, w_id.data(), w_id.size() * sizeof(WCHAR));
             tail += w_id.size() * sizeof(WCHAR);
         }
         if (!w_mp.empty()) {
-            info->ulManifestPathType = 2 /* WIN32_FILE */;
-            info->ulManifestPathLength = (DWORD)((w_mp.size() - 1) * sizeof(WCHAR));
-            info->lpAssemblyManifestPath = (LPCWSTR)tail;
+            info.ulManifestPathType = 2 /* WIN32_FILE */;
+            info.ulManifestPathLength = (DWORD)((w_mp.size() - 1) * sizeof(WCHAR));
+            info.lpAssemblyManifestPath = (LPCWSTR)tail;
             memcpy(tail, w_mp.data(), w_mp.size() * sizeof(WCHAR));
             tail += w_mp.size() * sizeof(WCHAR);
         } else {
-            info->ulManifestPathType = 1 /* NONE */;
+            info.ulManifestPathType = 1 /* NONE */;
         }
-        info->ulPolicyPathType = 1 /* NONE */;
+        info.ulPolicyPathType = 1 /* NONE */;
         if (!w_ad.empty()) {
-            info->ulAssemblyDirectoryNameLength = (DWORD)((w_ad.size() - 1) * sizeof(WCHAR));
-            info->lpAssemblyDirectoryName = (LPCWSTR)tail;
+            info.ulAssemblyDirectoryNameLength = (DWORD)((w_ad.size() - 1) * sizeof(WCHAR));
+            info.lpAssemblyDirectoryName = (LPCWSTR)tail;
             memcpy(tail, w_ad.data(), w_ad.size() * sizeof(WCHAR));
         }
+        memcpy(buf, &info, sizeof info);
         ctx_release(c);
         return TRUE;
     }
