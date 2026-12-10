@@ -560,6 +560,7 @@ struct shadow_buf {   /* malloc'd, not zero-filled: only shadow_valid is ever re
 };
 static thread_local shadow_buf shadow;
 static thread_local RECT shadow_valid;
+static thread_local bool shadow_overwrite;
 bool gdi_begin(gdi_dc *dc, gdi_view *v, const RECT *need, bool overwrite)
 {
     if (!dc || dc->kind == 3 || dc->kind == 4) return false;
@@ -573,6 +574,7 @@ bool gdi_begin(gdi_dc *dc, gdi_view *v, const RECT *need, bool overwrite)
     if (r.right < r.left) r.right = r.left;
     if (r.bottom < r.top) r.bottom = r.top;
     shadow_valid = r;
+    shadow_overwrite = overwrite;
     if (r.right > r.left && !overwrite) bitmap_to32(b, r.left, r.top, r.right - r.left, r.bottom - r.top, shadow.px + (size_t)r.top * b->w + r.left, b->w);
     v->px = shadow.px; v->pitch = b->w; v->w = b->w; v->h = b->h;
     return true;
@@ -588,7 +590,7 @@ void gdi_end(gdi_dc *dc, const RECT *changed)
     r.left = std::max<LONG>(r.left, 0); r.top = std::max<LONG>(r.top, 0); r.right = std::min<LONG>(r.right, b->w); r.bottom = std::min<LONG>(r.bottom, b->h);
     if (r.left >= r.right || r.top >= r.bottom) return;
     if (!b->argb() && shadow.n >= (unsigned long long)b->w * b->h)
-        bitmap_from32(b, r.left, r.top, r.right - r.left, r.bottom - r.top, shadow.px + (size_t)r.top * b->w + r.left, b->w);
+        bitmap_from32(b, r.left, r.top, r.right - r.left, r.bottom - r.top, shadow.px + (size_t)r.top * b->w + r.left, b->w, !shadow_overwrite);
     gdi_touched(dc, &r);
 }
 /* surface pixels changed without a view: presentation and SetBoundsRect */
@@ -749,7 +751,7 @@ void gdi_paint_pixel(gdi_view *v, pixman_region32_t *clip, const gdi_paint *p, i
     uint32_t c;
     if (!brush_px(p, x, y, &c)) return;
     uint32_t *px = v->px + (long)y * v->pitch + x;
-    *px = rop2(p->rop2, c, *px);
+    *px = p->rop2 == 13 ? c : rop2(p->rop2, c, *px);
 }
 
 /* ------------------------------------------------------------------ SelectObject */

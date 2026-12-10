@@ -69,7 +69,7 @@ static inline bool brush_px(const gdi_paint *p, int x, int y, uint32_t *out)
 }
 
 /* defined in one file of the gdi.cpp group and used by the others */
-void bitmap_from32(gdi_bitmap *b, int x, int y, int w, int h, const uint32_t *in, long ipitch);
+void bitmap_from32(gdi_bitmap *b, int x, int y, int w, int h, const uint32_t *in, long ipitch, bool preserve = false);
 uint32_t bitmap_repr(const gdi_bitmap *b, uint32_t px);
 void bitmap_to32(const gdi_bitmap *b, int x, int y, int w, int h, uint32_t *out, long opitch);
 extern gdi_bitmap *default_bitmap;

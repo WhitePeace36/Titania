@@ -15,8 +15,9 @@ static BOOL fill_region_dev(gdi_dc *dc, const pixman_region32_t *dev_rgn, gdi_pa
     int n; pixman_box32_t *b = pixman_region32_rectangles(&clip, &n);
     pixman_box32_t *e = pixman_region32_extents(&clip);
     RECT ch = { e->x1, e->y1, e->x2, e->y2 };
+    bool overwrite = n == 1 && p->solid && p->rop2 == 13;
     gdi_view v;
-    if (!n || !gdi_begin(dc, &v, &ch)) { pixman_region32_fini(&clip); return TRUE; }
+    if (!n || !gdi_begin(dc, &v, &ch, overwrite)) { pixman_region32_fini(&clip); return TRUE; }
     for (int i = 0; i < n; i++) gdi_paint_box(&v, &clip, p, b[i].x1, b[i].y1, b[i].x2, b[i].y2);
     pixman_region32_fini(&clip);
     gdi_end(dc, &ch);
@@ -415,7 +416,7 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
             }
             if (r3 == 0xCC) { memcpy(row, S, (size_t)cnt * 4); continue; }
             if (!has_pat && !src) {   /* BLACKNESS, WHITENESS, DSTINVERT, ... */
-                for (int k = 0; k < cnt; k++) row[k] = rop3(r3, 0, 0, row[k]);
+                for (int k = 0; k < cnt; k++) row[k] = rop3(r3, 0, 0, reads_dst ? row[k] : 0);
                 continue;
             }
             if (!has_pat && S) {   /* the common source rops, one loop each (on all 32 bits, as Windows) */
@@ -432,14 +433,14 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
             if (has_pat && pat.solid) {
                 uint32_t P = pat.color;
                 if (r3 == 0xF0) { for (int k = 0; k < cnt; k++) row[k] = P; continue; }
-                if (S) for (int k = 0; k < cnt; k++) row[k] = rop3(r3, P, S[k], row[k]);
-                else for (int k = 0; k < cnt; k++) row[k] = rop3(r3, P, 0, row[k]);
+                if (S) for (int k = 0; k < cnt; k++) row[k] = rop3(r3, P, S[k], reads_dst ? row[k] : 0);
+                else for (int k = 0; k < cnt; k++) row[k] = rop3(r3, P, 0, reads_dst ? row[k] : 0);
                 continue;
             }
             for (int k = 0; k < cnt; k++) {
                 uint32_t P = 0;
                 if (has_pat) { uint32_t c; P = brush_px(&pat, x0 + k, yy, &c) ? c : 0; }
-                row[k] = rop3(r3, P, S ? S[k] : 0, row[k]);
+                row[k] = rop3(r3, P, S ? S[k] : 0, reads_dst ? row[k] : 0);
             }
         }
     }

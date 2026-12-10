@@ -469,6 +469,27 @@ static void test_dib_masks(void)
     RECT r = { 3, 3, 4, 4 };
     HBRUSH red = CreateSolidBrush(RGB(0xFF, 0, 0));
     CHECK(FillRect(dc, &r, red) && (px[15] & 0xFFFFFF) == 0x0000FF);
+    /* GetDIBits into a dirty buffer, SetDIBits, FillRect/PatBlt/SetPixel overwrite stale unmasked/low bits */
+    struct { BITMAPINFOHEADER h; DWORD masks[3]; } bi_rgbx = { { sizeof bi.h, 4, -4, 1, 32, BI_BITFIELDS }, { 0xFF, 0xFF00, 0xFF0000 } };
+    struct { BITMAPINFOHEADER h; DWORD masks[3]; } bi_rgb = { { sizeof bi.h, 4, -4, 1, 32, BI_RGB }, { 0, 0, 0 } };
+    DWORD dirty[16], src_px[16];
+    for (int i = 0; i < 16; i++) { std[i] = (i & 1) ? 0x00102030 : 0x00000000; src_px[i] = 0x00102030; }
+    memset(dirty, 0xFF, sizeof dirty);
+    dirty[0] = 0xFF000000; dirty[1] = 0xFF302010;
+    CHECK(GetDIBits(dc2, rgb, 0, 4, dirty, (BITMAPINFO *)&bi_rgbx, DIB_RGB_COLORS) == 4);
+    CHECK(dirty[0] == 0x00000000 && dirty[1] == 0x00302010 && dirty[14] == 0x00000000 && dirty[15] == 0x00302010);
+    for (int i = 0; i < 16; i++) px[i] = 0xFF302010;
+    CHECK(SetDIBits(dc, bgr, 0, 4, src_px, (BITMAPINFO *)&bi_rgb, DIB_RGB_COLORS) == 4);
+    CHECK(px[0] == 0x00302010 && px[15] == 0x00302010);
+    for (int i = 0; i < 16; i++) px[i] = 0xFF302010;
+    HBRUSH same_br = CreateSolidBrush(RGB(0x10, 0x20, 0x30));
+    RECT fr = { 1, 1, 3, 3 };
+    CHECK(FillRect(dc, &fr, same_br));
+    CHECK(px[5] == 0x00302010 && px[10] == 0x00302010 && px[0] == 0xFF302010 && px[15] == 0xFF302010);
+    CHECK(SetPixel(dc, 0, 0, RGB(0x10, 0x20, 0x30)) == RGB(0x10, 0x20, 0x30));
+    CHECK(px[0] == 0x00302010 && px[1] == 0xFF302010);
+    px[15] = 0xFF000000;
+    CHECK(PatBlt(dc, 3, 3, 1, 1, BLACKNESS) && px[15] == 0x00000000 && px[14] == 0xFF302010);
     /* what is not drawn keeps the bits that the 8 bits per channel of the drawing do not have */
     for (int i = 0; i < 16; i++) px[i] = 0xFF102030;
     HPEN pen = CreatePen(PS_SOLID, 1, RGB(0xFF, 0, 0));
@@ -485,7 +506,20 @@ static void test_dib_masks(void)
     CHECK(BitBlt(dc2, 0, 0, 4, 4, dc, 0, 0, SRCCOPY) && !memcmp(ten[0], ten[1], 64));
     CHECK(BitBlt(dc2, 1, 1, 2, 2, dc, 0, 0, SRCCOPY) && ten[1][5] == 0x15555555 && ten[1][10] == 0x1555555A && ten[1][4] == 0x15555559);
     CHECK(MoveToEx(dc, 0, 0, NULL) && LineTo(dc, 4, 4) && ten[0][5] == 0x3FF00000 && ten[0][1] == 0x15555556);
-    DeleteObject(red); DeleteDC(dc); DeleteDC(dc2); DeleteObject(bgr); DeleteObject(rgb); DeleteObject(pen); DeleteObject(b10[0]); DeleteObject(b10[1]);
+    /* 10-bit GetDIBits into dirty buffer, SetDIBits, and FillRect clear stale low/unmasked bits */
+    for (int i = 0; i < 16; i++) { std[i] = (i & 1) ? 0x00FFFFFF : 0x00000000; src_px[i] = 0x00000000; }
+    memset(dirty, 0xFF, sizeof dirty);
+    dirty[0] = 0xC0000002;
+    CHECK(GetDIBits(dc2, rgb, 0, 4, dirty, (BITMAPINFO *)&bi, DIB_RGB_COLORS) == 4);
+    CHECK(dirty[0] == 0x00000000 && dirty[1] == 0x3FFFFFFF);
+    for (int i = 0; i < 16; i++) ten[0][i] = 0xC0000002;
+    CHECK(SetDIBits(dc, b10[0], 0, 4, src_px, (BITMAPINFO *)&bi_rgb, DIB_RGB_COLORS) == 4);
+    CHECK(ten[0][0] == 0x00000000 && ten[0][15] == 0x00000000);
+    for (int i = 0; i < 16; i++) ten[0][i] = 0xC0000002;
+    HBRUSH blk_br = CreateSolidBrush(RGB(0, 0, 0));
+    CHECK(FillRect(dc, &fr, blk_br));
+    CHECK(ten[0][5] == 0x00000000 && ten[0][10] == 0x00000000 && ten[0][0] == 0xC0000002 && ten[0][15] == 0xC0000002);
+    DeleteObject(blk_br); DeleteObject(same_br); DeleteObject(red); DeleteDC(dc); DeleteDC(dc2); DeleteObject(bgr); DeleteObject(rgb); DeleteObject(pen); DeleteObject(b10[0]); DeleteObject(b10[1]);
 }
 int main(void)
 {

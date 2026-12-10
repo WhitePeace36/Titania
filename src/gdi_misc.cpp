@@ -120,7 +120,7 @@ static WINAPI COLORREF tt_SetPixel(HDC h, int x, int y, COLORREF c)
     int px = (int)rnd(dx) + dc->origin.x, py = (int)rnd(dy) + dc->origin.y;
     RECT ch = { px, py, px + 1, py + 1 };
     gdi_view v;
-    if (!gdi_begin(dc, &v, &ch)) return 0xFFFFFFFF;
+    if (!gdi_begin(dc, &v, &ch, true)) return 0xFFFFFFFF;
     pixman_region32_t clip; gdi_clip_region(dc, &clip);
     gdi_paint p; p.color = gdi_dc_pixel(dc, c, false); p.rop2 = 13;
     bool in = pixman_region32_contains_point(&clip, px, py, nullptr);

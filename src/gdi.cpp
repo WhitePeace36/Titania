@@ -471,7 +471,7 @@ void tt_gdi::bitmap_to32(const gdi_bitmap *b, int x, int y, int w, int h, uint32
         }
     }
 }
-void tt_gdi::bitmap_from32(gdi_bitmap *b, int x, int y, int w, int h, const uint32_t *in, long ipitch)
+void tt_gdi::bitmap_from32(gdi_bitmap *b, int x, int y, int w, int h, const uint32_t *in, long ipitch, bool preserve)
 {
     if (w <= 0 || h <= 0) return;
     bool r565 = false, custom16 = b->bpp == 16 && b->bitfields && !std_16_masks(b->masks, &r565);
@@ -486,9 +486,11 @@ void tt_gdi::bitmap_from32(gdi_bitmap *b, int x, int y, int w, int h, const uint
                 uint8_t *d = row + (long)x * 4;
                 for (int c = 0; c < w; c++, d += 4) {
                     uint32_t p = s[c], px;
-                    /* a pixel that was not drawn keeps what 8 bits per channel cannot hold: the low bits of 10, the bits of no mask */
-                    memcpy(&px, d, 4);
-                    if (!((masks_to32(b->masks, px) ^ p) & (b->masks[3] ? ~0u : 0xFFFFFF))) continue;
+                    if (preserve) {
+                        /* a pixel that was not drawn keeps what 8 bits per channel cannot hold: the low bits of 10, the bits of no mask */
+                        memcpy(&px, d, 4);
+                        if (!((masks_to32(b->masks, px) ^ p) & (b->masks[3] ? ~0u : 0xFFFFFF))) continue;
+                    }
                     px = mask_pack8((p >> 24) & 0xFF, b->masks[3]) | mask_pack8((p >> 16) & 0xFF, b->masks[0]) |
                                   mask_pack8((p >> 8) & 0xFF, b->masks[1]) | mask_pack8(p & 0xFF, b->masks[2]);
                     memcpy(d, &px, 4);
