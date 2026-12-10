@@ -14,6 +14,7 @@
  *    functions go through ms_abi wrappers (the compiler saves/restores those registers).
  */
 #include "msvcrt_internal.h"
+#include "crt_locale.h"
 #include <limits.h>
 /* ------------------------------------------------------------------ errno / locks / startup */
 
@@ -21,14 +22,15 @@
  * own "errno = 0; strtod(...); if (errno)" sees exactly what the call set (copying the host value
  * into a separate variable on every _errno() call handed programs stale errors from unrelated calls). */
 static CDECL int *tt__errno(void) { return &errno; }
-static CDECL int tt__get_errno(int *e) { if (!e) return EINVAL; *e = errno; return 0; }   /* NULL: EINVAL, no handler, errno kept */
+int tt_crt::crt_einval(int e) { tt_crt_invalid_parameter(); errno = e; return e; }
+static CDECL int tt__get_errno(int *e) { if (!e) { tt_crt_invalid_parameter(); return EINVAL; } *e = errno; return 0; }   /* NULL: errno is kept */
 static CDECL int tt__set_errno(int e) { errno = e; return 0; }
 static __thread ULONG crt_doserrno;
 extern "C" ULONG *tt_crt_doserrno(void) { return &crt_doserrno; }
 static CDECL ULONG *tt___doserrno(void) { return &crt_doserrno; }
 static CDECL int tt__get_doserrno(ULONG *e)
 {
-    if (!e) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    if (!e) { tt_crt_invalid_parameter(); return EINVAL; }   /* errno is kept */
     *e = crt_doserrno;
     return 0;
 }
@@ -151,7 +153,7 @@ static CDECL int tt___getmainargs(int *argc, char ***argv, char ***env, int glob
 }
 static CDECL int tt___wgetmainargs(int *argc, WCHAR ***argv, WCHAR ***env, int glob, void *si)
 {
-    (void)si; build_args(); env_init(true);
+    (void)si; build_args(); env_init(false); env_init(true);   /* msvcrt.dll has _environ in a wmain program too */
     pthread_mutex_lock(&args_lock); parse_args(false, glob != 0); pthread_mutex_unlock(&args_lock);
     *argc = crt_argc; *argv = crt_wargv; *env = crt_wenviron; return 0;
 }
@@ -172,8 +174,8 @@ static double crt_math_error(int type, const char *name, double arg1, double arg
     switch (type) {
     case 1: /* _DOMAIN */ errno = EDOM; break;
     case 2: /* _SING */
-    case 3: /* _OVERFLOW */
-    case 4: /* _UNDERFLOW */ errno = ERANGE; break;
+    case 3: /* _OVERFLOW */ errno = ERANGE; break;
+    case 4: /* _UNDERFLOW: reported to the handler only */ errno = saved_errno; break;
     default: break;
     }
     return ex.retval;
@@ -193,7 +195,7 @@ static CDECL void tt__amsg_exit(int n)
     if (fn) fn(255);
     tt_exit_process(255);
 }
-static CDECL char ***tt___p__environ(void) { env_init(false); return &crt_environ; }
+static CDECL char ***tt___p__environ(void) { if (!crt_environ) env_init(false); return &crt_environ; }   /* UCRT programs come here for every use of environ */
 static CDECL WCHAR ***tt___p__wenviron(void) { return &crt_wenviron; }
 static CDECL int *tt___p___argc(void) { build_args(); return &crt_argc; }
 static CDECL char ***tt___p___argv(void) { build_args(); return &crt_argv; }
@@ -252,7 +254,7 @@ static CDECL char ***tt___p___initenv(void) { env_init(false); return &crt_inite
 static CDECL WCHAR ***tt___p___winitenv(void) { return &crt_winitenv; }
 static CDECL int *tt___p___mb_cur_max(void) { return &mb_cur_max_var; }
 /* _get_environ/_get_wenviron: the current environment block pointer */
-static CDECL int tt__get_environ(char ***p) { if (!p) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } env_init(false); *p = crt_environ; return 0; }
+static CDECL int tt__get_environ(char ***p) { if (!p) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } if (!crt_environ) env_init(false); *p = crt_environ; return 0; }
 static CDECL int tt__get_wenviron(WCHAR ***p) { if (!p) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; } *p = crt_wenviron; return 0; }
 static int crt_error_mode; /* _OUT_TO_DEFAULT = 0 */
 static CDECL int tt__set_error_mode(int m)
@@ -385,6 +387,7 @@ static CDECL int tt__register_onexit_function(onexit_table *t, vfn f)
 {
     if (!t) return -1;
     if (!f) return 0;
+    (void)*(vfn *volatile *)&t->last;   /* a bad table faults here, not with the lock held */
     pthread_mutex_lock(&onexit_table_lock);
     if (t->last == t->end) {
         size_t used = t->first ? (size_t)(t->last - t->first) : 0;
@@ -402,6 +405,7 @@ static CDECL int tt__register_onexit_function(onexit_table *t, vfn f)
 static CDECL int tt__execute_onexit_table(onexit_table *t)
 {
     if (!t) return -1;
+    (void)*(vfn *volatile *)&t->last;
     for (;;) {
         pthread_mutex_lock(&onexit_table_lock);
         if (!t->first || t->last <= t->first) {
@@ -444,7 +448,7 @@ static void *claim_sig_handler(int sig)
 }
 static CDECL int tt_raise(int sig)
 {
-    if (sig < 0 || sig >= 32) { errno = EINVAL; return -1; }
+    if (sig < 0 || sig >= 32) { crt_einval(); return -1; }
     void *h = claim_sig_handler(sig);
     if (h == (void *)1) return 0; /* SIG_IGN */
     if (!h) { /* SIG_DFL */
@@ -686,8 +690,8 @@ static CDECL size_t tt___strncnt(const char *s, size_t n) { size_t i = 0; while 
 static CDECL int tt_wmemmove_s(WCHAR *d, size_t dn, const WCHAR *s, size_t n)
 {
     if (!n) return 0;
-    if (!d || !s) return EINVAL;
-    if (n > dn) return ERANGE;
+    if (!d || !s) return crt_einval();
+    if (n > dn) return crt_einval(ERANGE);
     memmove(d, s, n * sizeof(WCHAR));
     return 0;
 }
@@ -716,7 +720,7 @@ static CDECL WCHAR *tt__wgetdcwd(int drive, WCHAR *b, int n)
 }
 static int wcstombs_s_l(size_t *conv, char *d, size_t dn, const WCHAR *s, size_t n, void *loc)
 {
-    if (!s) { if (conv) *conv = 0; return d && dn ? (d[0] = 0, EINVAL) : EINVAL; }
+    if (!s) { if (conv) *conv = 0; if (d && dn) d[0] = 0; return crt_einval(); }
     unsigned cp = crt_ctype_cp(loc);
     std::string u; std::vector<size_t> starts;   /* the locale's encoding (bug: always UTF-8) */
     for (const WCHAR *p = s; *p; p++) {
@@ -763,21 +767,21 @@ static bool asc_format(const ms_tm *t, char *b)
 }
 static __thread char asc_buf[26];
 static __thread WCHAR wasc_buf[26];
-static CDECL char *tt_asctime(const ms_tm *t) { if (!asc_format(t, asc_buf)) { errno = EINVAL; return NULL; } return asc_buf; }
+static CDECL char *tt_asctime(const ms_tm *t) { if (!asc_format(t, asc_buf)) { crt_einval(); return NULL; } return asc_buf; }
 static CDECL WCHAR *tt__wasctime(const ms_tm *t)
 {
     char b[26];
-    if (!asc_format(t, b)) { errno = EINVAL; return NULL; }
+    if (!asc_format(t, b)) { crt_einval(); return NULL; }
     for (int i = 0; i < 26; i++) wasc_buf[i] = (unsigned char)b[i];
     return wasc_buf;
 }
 template <class C> static int asctime_s_impl(C *buf, size_t n, const ms_tm *t)
 {
-    if (!buf || !n) { errno = EINVAL; return CRT_EINVAL; }
+    if (!buf || !n) return crt_einval();
     buf[0] = 0;
-    if (n < 26) { errno = 34 /* ERANGE */; return 34; }
+    if (n < 26) return crt_einval(34 /* ERANGE */);
     char b[26];
-    if (!asc_format(t, b)) { errno = EINVAL; return CRT_EINVAL; }
+    if (!asc_format(t, b)) return crt_einval();
     for (int i = 0; i < 26; i++) buf[i] = (unsigned char)b[i];
     return 0;
 }
@@ -789,11 +793,12 @@ static CDECL WCHAR *tt__wctime64(const int64_t *t) { ms_tm *m = tt__localtime64(
 static CDECL WCHAR *tt__wctime32(const int32_t *t) { ms_tm *m = tt__localtime32(t); return m ? tt__wasctime(m) : NULL; }
 template <class C> static int ctime_s_impl(C *buf, size_t n, const int64_t *t, int64_t max)
 {
-    if (!buf || !n) { errno = EINVAL; return CRT_EINVAL; }
+    if (!buf || !n) return crt_einval();
     buf[0] = 0;
-    if (n < 26) { errno = 34; return 34; }
+    if (n < 26) return crt_einval(34 /* ERANGE */);
     ms_tm m;
-    if (!t || !crt_time_conv(*t, max, true, &m)) { errno = EINVAL; return CRT_EINVAL; }
+    if (!t) return crt_einval();
+    if (!crt_time_conv(*t, max, true, &m)) { errno = EINVAL; return CRT_EINVAL; }
     return asctime_s_impl(buf, n, &m);
 }
 static CDECL int tt__ctime64_s(char *b, size_t n, const int64_t *t) { return ctime_s_impl(b, n, t, MAX_TIME64); }
@@ -828,11 +833,13 @@ static double math_check2(const char *name, double x, double y, double r, int sa
     return r;
 }
 #define M1(n) static CDECL double tt_m_##n(double x) { int s = errno; double r = n(x); return math_check1(#n, x, r, s); }
+/* C99 functions: errno (the host's EDOM and ERANGE, not for an underflow), no _matherr */
+#define MC1(n) static CDECL double tt_m_##n(double x) { int s = errno; double r = n(x); if (r == 0.0 && errno == ERANGE) errno = s; return r; }
 #define M2(n) static CDECL double tt_m_##n(double x, double y) { int s = errno; double r = n(x, y); return math_check2(#n, x, y, r, s); }
 #define M1F(n) static CDECL float tt_m_##n(float x) { int s = errno; float r = n(x); return (float)math_check1(#n, (double)x, (double)r, s); }
 #define M2F(n) static CDECL float tt_m_##n(float x, float y) { int s = errno; float r = n(x, y); return (float)math_check2(#n, (double)x, (double)y, (double)r, s); }
-M1(sin) M1(cos) M1(tan) M1(asin) M1(acos) M1(atan) M1(sinh) M1(cosh) M1(tanh) M1(asinh) M1(acosh) M1(atanh)
-M1(exp) M1(exp2) M1(expm1) M1(log) M1(log10) M1(log2) M1(log1p) M1(sqrt) M1(cbrt) M1(floor) M1(ceil) M1(round) M1(trunc)
+M1(sin) M1(cos) M1(tan) M1(asin) M1(acos) M1(atan) M1(sinh) M1(cosh) M1(tanh) M1(asinh) MC1(acosh) MC1(atanh)
+M1(exp) MC1(exp2) M1(expm1) M1(log) M1(log10) M1(log2) MC1(log1p) M1(sqrt) M1(cbrt) M1(floor) M1(ceil) M1(round) M1(trunc)
 M1(fabs) M1(rint) M1(nearbyint) M1(erf) M1(erfc) M1(tgamma) M1(lgamma) M1(logb)
 M2(pow) M2(atan2) M2(fmod) M2(hypot) M2(fmin) M2(fmax) M2(copysign) M2(remainder) M2(nextafter) M2(fdim)
 M1F(sinf) M1F(cosf) M1F(tanf) M1F(asinf) M1F(acosf) M1F(atanf) M1F(expf) M1F(exp2f) M1F(logf) M1F(log10f) M1F(log2f)
@@ -906,7 +913,7 @@ static CDECL double tt__copysign(double x, double y) { return copysign(x, y); }
 static CDECL double tt__chgsign(double x) { return -x; }
 static CDECL double tt__hypot(double x, double y) { return hypot(x, y); }
 static CDECL float tt__hypotf(float x, float y) { return hypotf(x, y); }
-static CDECL double tt__logb(double x) { return logb(x); }
+static CDECL double tt__logb(double x) { int s = errno; double r = logb(x); return math_check1("_logb", x, r, s); }
 static CDECL double tt__nextafter(double x, double y) { return nextafter(x, y); }
 static CDECL int tt__fdclass(float x);
 static CDECL int tt__dclass(double x) { return fpclassify(x) == FP_NAN ? 2 : fpclassify(x) == FP_INFINITE ? 1 : fpclassify(x) == FP_ZERO ? 0 : fpclassify(x) == FP_SUBNORMAL ? -2 : -1; }
@@ -921,18 +928,18 @@ static CDECL int tt__dpcomp(double x, double y) { return x < y ? 1 : x == y ? 2 
 static CDECL int tt__fdpcomp(float x, float y) { return tt__dpcomp(x, y); }
 static double crt_huge = HUGE_VAL;
 
-/* ---- smaller msvcrt.dll exports Wine has and Titania lacked (src/msvcrt.cpp's ctype: the "C" table in every
- * locale, so the _l forms are the plain functions) ---- */
-static CDECL int tt__isalnum_l(int c, void *) { return tt_isalnum(c); }
-static CDECL int tt__isalpha_l(int c, void *) { return tt_isalpha(c); }
-static CDECL int tt__iscntrl_l(int c, void *) { return tt_iscntrl(c); }
-static CDECL int tt__isdigit_l(int c, void *) { return tt_isdigit(c); }
-static CDECL int tt__isgraph_l(int c, void *) { return tt_isgraph(c); }
-static CDECL int tt__islower_l(int c, void *) { return tt_islower(c); }
-static CDECL int tt__isprint_l(int c, void *) { return tt_isprint(c); }
-static CDECL int tt__isspace_l(int c, void *) { return tt_isspace(c); }
-static CDECL int tt__isupper_l(int c, void *) { return tt_isupper(c); }
-static CDECL int tt__isxdigit_l(int c, void *) { return tt_isxdigit(c); }
+/* ---- smaller msvcrt.dll exports Wine has and Titania lacked; the _l forms read the given locale's class table
+ * (masks: msvcrt_str.cpp) ---- */
+static CDECL int tt__isalnum_l(int c, void *l) { return crt_ctype(crt_pctype_of(l), c, 0x107); }
+static CDECL int tt__isalpha_l(int c, void *l) { return crt_ctype(crt_pctype_of(l), c, 0x103); }
+static CDECL int tt__iscntrl_l(int c, void *l) { return crt_ctype(crt_pctype_of(l), c, 0x20); }
+static CDECL int tt__isdigit_l(int c, void *l) { return crt_ctype(crt_pctype_of(l), c, 4); }
+static CDECL int tt__isgraph_l(int c, void *l) { return crt_ctype(crt_pctype_of(l), c, 0x117); }
+static CDECL int tt__islower_l(int c, void *l) { return crt_ctype(crt_pctype_of(l), c, 2); }
+static CDECL int tt__isprint_l(int c, void *l) { return crt_ctype(crt_pctype_of(l), c, 0x157); }
+static CDECL int tt__isspace_l(int c, void *l) { return crt_ctype(crt_pctype_of(l), c, 8); }
+static CDECL int tt__isupper_l(int c, void *l) { return crt_ctype(crt_pctype_of(l), c, 1); }
+static CDECL int tt__isxdigit_l(int c, void *l) { return crt_ctype(crt_pctype_of(l), c, 0x80); }
 static CDECL int tt__iswalnum_l(WCHAR c, void *) { return tt_iswalnum(c); }
 static CDECL int tt__iswgraph_l(WCHAR c, void *) { return tt_iswgraph(c); }
 static CDECL int tt__iswctype_l(WCHAR c, WORD m, void *) { return tt_iswctype(c, m); }
@@ -955,10 +962,11 @@ template <class C> static int strnset_s(C *s, size_t size, C c, size_t n)
     if (!s && !size && !n) return 0;
     if (!s || !size) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
     /* Windows fills while it looks for the terminator, so an unterminated buffer is left filled behind the emptied s[0] */
+    auto get = [s](size_t k) { C v; memcpy(&v, s + k, sizeof v); return v; };   /* a caller's wide string may be unaligned */
     size_t i = 0;
-    for (; i < size - 1 && i < n; i++) { if (!s[i]) return 0; s[i] = c; }
-    for (; i < size; i++) if (!s[i]) return 0;
-    s[0] = 0; tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL;
+    for (; i < size - 1 && i < n; i++) { if (!get(i)) return 0; memcpy(s + i, &c, sizeof c); }
+    for (; i < size; i++) if (!get(i)) return 0;
+    memset(s, 0, sizeof(C)); tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL;
 }
 static CDECL int tt__strnset_s(char *s, size_t size, int c, size_t n) { return strnset_s<char>(s, size, (char)c, n); }
 static CDECL int tt__wcsnset_s(WCHAR *s, size_t size, WCHAR c, size_t n) { return strnset_s<WCHAR>(s, size, c, n); }
@@ -1388,15 +1396,15 @@ static CDECL int32_t *tt___timezone(void) { return &crt_timezone; }
 static CDECL int32_t *tt___daylight(void) { return &crt_daylight; }
 static CDECL int32_t *tt___dstbias(void) { return &crt_dstbias; }
 static CDECL char **tt___tzname(void) { return crt_tzname; }
-static CDECL int tt__get_timezone(int32_t *v) { if (!v) { errno = EINVAL; return EINVAL; } *v = crt_timezone; return 0; }
-static CDECL int tt__get_daylight(int32_t *v) { if (!v) { errno = EINVAL; return EINVAL; } *v = crt_daylight; return 0; }
-static CDECL int tt__get_dstbias(int32_t *v) { if (!v) { errno = EINVAL; return EINVAL; } *v = crt_dstbias; return 0; }
+static CDECL int tt__get_timezone(int32_t *v) { if (!v) return crt_einval(); *v = crt_timezone; return 0; }
+static CDECL int tt__get_daylight(int32_t *v) { if (!v) return crt_einval(); *v = crt_daylight; return 0; }
+static CDECL int tt__get_dstbias(int32_t *v) { if (!v) return crt_einval(); *v = crt_dstbias; return 0; }
 static CDECL int tt__get_tzname(size_t *ret, char *buf, size_t n, int i)
 {
     /* the UCRT's order of checks: the buffer is emptied before the index is looked at */
-    if (!buf != !n) { errno = EINVAL; return EINVAL; }
+    if (!buf != !n) return crt_einval();
     if (buf) buf[0] = 0;
-    if (!ret || i < 0 || i > 1) { errno = EINVAL; return EINVAL; }
+    if (!ret || i < 0 || i > 1) return crt_einval();
     size_t l = strlen(crt_tzname[i]) + 1;
     *ret = l;
     if (!buf) return 0;
@@ -1439,4 +1447,8 @@ TT_EXPORTS("msvcrt", crt_nls, TT_X(__crtCompareStringA), TT_X(__crtCompareString
     TT_X(__crtGetLocaleInfoW), TT_X(__crtGetStringTypeW))
 /* the UCRT has none of them */
 TT_EXPORTS("ucrtbase", crt_nls_ucrt, { "__crtCompareStringA", nullptr }, { "__crtLCMapStringA", nullptr }, { "__crtCompareStringW", nullptr },
-    { "__crtLCMapStringW", nullptr }, { "__crtGetLocaleInfoW", nullptr }, { "__crtGetStringTypeW", nullptr })
+    { "__crtLCMapStringW", nullptr }, { "__crtGetLocaleInfoW", nullptr }, { "__crtGetStringTypeW", nullptr },
+#ifdef __x86_64__
+    { "_longjmpex", nullptr }, { "_set_SSE2_enable", nullptr },
+#endif
+    { "__p__timezone", nullptr }, { "__p__daylight", nullptr }, { "__p__dstbias", nullptr })

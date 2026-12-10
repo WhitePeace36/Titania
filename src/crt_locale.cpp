@@ -31,6 +31,8 @@ static DWORD crt_lc_handle[6];
 static unsigned int crt_setlc_active;
 static unsigned int crt_unguarded_readlc_active;
 
+namespace tt_crt { int crt_einval(int e = EINVAL); CDECL int tt_iswctype(WCHAR c, WORD m); }   /* msvcrt.cpp */
+using tt_crt::crt_einval;
 namespace {
 struct crt_refcount { char *locale; WCHAR *wlocale; int32_t *refcount, *wrefcount; };   /* Windows long: 32 bits */
 struct crt_lconv {
@@ -44,6 +46,29 @@ struct crt_lconv {
 struct crt_mbcinfo { int32_t refcount; int mbcodepage, ismbcodepage; unsigned short mbulinfo[6]; unsigned char mbctype[257], mbcasemap[256]; const WCHAR *mblocalename; };
 crt_mbcinfo utf8_mbc = { 1, 65001, 1, { 0 }, { 0 }, { 0 }, nullptr };
 }
+
+/* msvcrt.dll's threadlocinfo (its headers let programs read it; the UCRT's fields lie elsewhere) */
+struct ms_locinfo {
+    int32_t refcount;
+    unsigned lc_codepage, lc_collate_cp;
+    uint32_t lc_handle[6];
+    struct { unsigned short language, country, codepage; } lc_id[6];
+    crt_refcount lc_category[6];
+    int lc_clike, mb_cur_max;
+    int32_t *lconv_intl_refcount, *lconv_num_refcount, *lconv_mon_refcount;
+    crt_lconv *lconv;
+    int32_t *ctype1_refcount;
+    unsigned short *ctype1;
+    const unsigned short *pctype;
+    const unsigned char *pclmap, *pcumap;
+    crt_lc_time_data *lc_time_curr;
+};
+TT_ASSERT64(offsetof(ms_locinfo, lc_category) == 0x48 && offsetof(ms_locinfo, pctype) == 0x140, "msvcrt threadlocinfo layout");
+/* A _locale_t of msvcrt.dll points at v. It starts 32 bytes into a cache line, behind the magic: what a program
+ * passes is told from a UCRT locinfo (a crt_locinfo, or the program's copy of one) without reading another page. */
+struct alignas(64) ms_locinfo_tagged { uint64_t magic[4]; ms_locinfo v; };
+constexpr uint64_t MS_LOCINFO_MAGIC = 0x6f666e69636f6c54ull;
+static_assert(offsetof(ms_locinfo_tagged, v) == 32);
 
 struct crt_locinfo {
     /* __crt_locale_data_public */
@@ -68,6 +93,8 @@ struct crt_locinfo {
     unsigned lcid[6];
     crt_lconv lc;
     char *key;
+    int32_t ctype1_ref;
+    ms_locinfo_tagged ms;
 };
 struct crt_locale_struct { crt_locinfo *locinfo; crt_mbcinfo *mbcinfo; };
 TT_ASSERT64(offsetof(crt_locinfo, lc_category) == 0x20, "UCRT __crt_locale_data layout");
@@ -160,6 +187,21 @@ crt_lc_time_data *time_block(const std::vector<std::string> &u8strs, void *(*all
     d->ww_caltype = 1; d->refcount = 1;
     return d;
 }
+/* pclmap, pcumap: a code page's bytes in lower or upper case (cp 0: the "C" locale's), from index -128 as in the UCRT */
+const unsigned char *case_map(unsigned cp, bool upper)
+{
+    unsigned char *m = (unsigned char *)malloc(128 + 256);
+    if (!m) return nullptr;
+    m += 128;
+    for (int c = 0; c < 256; c++) {
+        char ch = (char)c, out[4]; WCHAR w;
+        m[c] = (unsigned char)(c >= 0x80 ? c : upper ? (c >= 'a' && c <= 'z' ? c - 32 : c) : (c >= 'A' && c <= 'Z' ? c + 32 : c));
+        if (c >= 0x80 && cp && !tt_crt_cp_lead(cp, (unsigned char)c) && crt_mb_char(cp, &ch, 1, &w) == 1 && tt_nls_case(nullptr, upper, &w, 1, &w, 1) == 1
+            && crt_wc_char(cp, w, out) == 1) m[c] = (unsigned char)out[0];
+        if (c >= 0x80) m[c - 256] = m[c];
+    }
+    return m;
+}
 
 /* the "C" locale's code page: 0 (bytes = U+0000..U+00FF, ___lc_codepage_func() 0, as Windows' CRT) unless
  * the ANSI code page is UTF-8 (bug: always UTF-8, while argv, fopen and the A functions use the ANSI code page) */
@@ -200,27 +242,31 @@ crt_locinfo *intern(const cat_spec *spec)   /* spec[1..5] */
     UINT ccp = li->cp[CRT_LC_CTYPE];
     bool dbcs = (ccp == 932 || ccp == 936 || ccp == 949 || ccp == 950 || ccp == 1361);
     bool utf8 = ct && ccp == 65001;   /* a UTF-8 locale: 0xC2..0xF4 start a sequence and are nothing else, the other high bytes nothing at all */
-    if (dbcs || utf8) {
+    li->pctype = tt_crt_pctype();
+    li->pclmap = case_map(0, false); li->pcumap = case_map(0, true);
+    if (ct) {
         unsigned short *tab = (unsigned short *)malloc(257 * sizeof(unsigned short));
         if (tab) {
             memcpy(tab, tt_crt_pctype() - 1, 257 * sizeof(unsigned short));
-            for (int c = 0; c < 256; c++)
-                if (utf8) { if (c >= 0x80) tab[c + 1] = c >= 0xC2 && c <= 0xF4 ? 0x8000 : 0; }
-                else if (tt_crt_cp_lead(ccp, (unsigned char)c)) tab[c + 1] |= 0x8000; /* _LEADBYTE */
+            for (int c = 0x80; c < 256; c++) {
+                char ch = (char)c; WCHAR w;
+                if (utf8) tab[c + 1] = c >= 0xC2 && c <= 0xF4 ? 0x8000 : 0;
+                else if (tt_crt_cp_lead(ccp, (unsigned char)c)) tab[c + 1] = 0x8000;   /* _LEADBYTE */
+                else tab[c + 1] = crt_mb_char(ccp, &ch, 1, &w) == 1 ? (unsigned short)(tt_crt::tt_iswctype(w, 0xffff) & 0x1ff) : 0;
+            }
             li->ctype1 = tab;
             li->pctype = tab + 1;
-        } else {
-            li->pctype = tt_crt_pctype();
         }
-    } else {
-        li->pctype = tt_crt_pctype();
+        if (!utf8) { li->pclmap = case_map(ccp, false); li->pcumap = case_map(ccp, true); }
     }
     li->lc_codepage = ccp;
     li->mb_cur_max = !ct ? 1 : ccp == 65001 ? 4 : dbcs ? 2 : 1;
     li->lc_clike = !ct;
     li->lc_collate_cp = li->cp[CRT_LC_COLLATE];
     li->lc_time_cp = li->cp[CRT_LC_TIME];
-    li->lconv_intl_refcount = li->lconv_num_refcount = li->lconv_mon_refcount = li->ctype1_refcount = &immortal;
+    li->lconv_intl_refcount = li->lconv_num_refcount = li->lconv_mon_refcount = &immortal;
+    li->ctype1_refcount = li->ctype1 ? &li->ctype1_ref : nullptr;
+    li->ctype1_ref = 1;
     /* localeconv: numbers from LC_NUMERIC, money from LC_MONETARY */
     crt_lconv &c = li->lc;
     const tt_nls_locale *nl = li->cat[CRT_LC_NUMERIC], *ml = li->cat[CRT_LC_MONETARY];
@@ -247,11 +293,34 @@ crt_locinfo *intern(const cat_spec *spec)   /* spec[1..5] */
     c.n_sign_posn = ml ? (char)info_int(ml, 0x53) : def_val;
     li->lconv = &li->lc;
     li->lc_time_curr = time_block(time_strings(li->cat[CRT_LC_TIME]), malloc);
+    ms_locinfo &m = li->ms.v;
+    li->ms.magic[0] = MS_LOCINFO_MAGIC;
+    m.refcount = 1; m.lc_codepage = li->lc_codepage; m.lc_collate_cp = li->lc_collate_cp; m.lc_clike = li->lc_clike; m.mb_cur_max = li->mb_cur_max;
+    for (int i = 0; i < 6; i++) {
+        m.lc_handle[i] = li->lcid[i];
+        m.lc_id[i] = { (unsigned short)li->lcid[i], (unsigned short)li->lcid[i], (unsigned short)li->cp[i] };
+        m.lc_category[i] = li->lc_category[i];
+    }
+    m.lconv_intl_refcount = li->lconv_intl_refcount; m.lconv_num_refcount = li->lconv_num_refcount; m.lconv_mon_refcount = li->lconv_mon_refcount;
+    m.lconv = li->lconv; m.ctype1_refcount = li->ctype1_refcount; m.ctype1 = li->ctype1; m.pctype = li->pctype;
+    m.pclmap = li->pclmap; m.pcumap = li->pcumap; m.lc_time_curr = li->lc_time_curr;
     interned.push_back(li);
     return li;
 }
 
 std::atomic<crt_locinfo *> c_locinfo, global_locinfo;
+/* crt_pctype_fast follows the global locale until a thread gets its own (then NULL for good: every is*() asks
+   current()). Locale data is interned and never freed, so a reader may keep a table it loaded. */
+static std::atomic<bool> per_thread_used;
+static pthread_mutex_t pctype_fast_lock = PTHREAD_MUTEX_INITIALIZER;
+static void pctype_fast_refresh(void)
+{
+    pthread_mutex_lock(&pctype_fast_lock);   /* the global locale is read under the lock: the last refresh wins */
+    crt_locinfo *g = global_locinfo.load(std::memory_order_acquire);
+    if (!g) g = c_locinfo.load(std::memory_order_acquire);
+    __atomic_store_n(&crt_pctype_fast, g && !per_thread_used.load(std::memory_order_acquire) ? g->pctype : nullptr, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&pctype_fast_lock);
+}
 void sync_legacy_globals(const crt_locinfo *li);
 crt_locinfo *c_locale()
 {
@@ -261,6 +330,7 @@ crt_locinfo *c_locale()
         li = intern(spec);
         c_locinfo.store(li, std::memory_order_release);
         if (!global_locinfo.load(std::memory_order_acquire)) sync_legacy_globals(li);
+        pctype_fast_refresh();
     }
     return li;
 }
@@ -288,6 +358,7 @@ void set_current(crt_locinfo *li)
     else {
         global_locinfo.store(li, std::memory_order_release);
         sync_legacy_globals(li);
+        pctype_fast_refresh();
     }
 }
 
@@ -337,7 +408,13 @@ void spec_from(const crt_locinfo *li, cat_spec *spec)
 }
 } // namespace
 
-crt_locinfo *crt_locinfo_of(void *locale) { return locale ? ((crt_locale_struct *)locale)->locinfo : current(); }
+crt_locinfo *crt_locinfo_of(void *locale)
+{
+    if (!locale) return current();
+    char *p = (char *)((crt_locale_struct *)locale)->locinfo;
+    if (((uintptr_t)p & 63) == 32 && *(uint64_t *)(p - 32) == MS_LOCINFO_MAGIC) p -= offsetof(crt_locinfo, ms) + 32;
+    return (crt_locinfo *)p;
+}
 const tt_nls_locale *crt_category(crt_locinfo *li, int cat) { return li->cat[cat]; }
 const char *crt_decimal_point(void *locale) { return crt_locinfo_of(locale)->lconv->decimal_point; }
 const crt_lc_time_data *crt_time_data(void *locale) { return crt_locinfo_of(locale)->lc_time_curr; }
@@ -346,7 +423,7 @@ const crt_lc_time_data *crt_time_data(void *locale) { return crt_locinfo_of(loca
 
 static CDECL char *tt_setlocale(int cat, const char *s)
 {
-    if (cat < 0 || cat > 5) { errno = EINVAL; return nullptr; }
+    if (cat < 0 || cat > 5) { crt_einval(); return nullptr; }
     crt_locinfo *cur = current();
     if (!s) return cur->lc_category[cat].locale;
     __atomic_add_fetch(&crt_setlc_active, 1, __ATOMIC_ACQ_REL);
@@ -392,11 +469,11 @@ static CDECL unsigned int tt____setlc_active_func(void) { return __atomic_load_n
 static CDECL unsigned int *tt____unguarded_readlc_active_add_func(void) { return &crt_unguarded_readlc_active; }
 static CDECL WCHAR *tt__wsetlocale(int cat, const WCHAR *s)
 {
-    if (cat < 0 || cat > 5) { errno = EINVAL; return nullptr; }
+    if (cat < 0 || cat > 5) { crt_einval(); return nullptr; }
     if (s) { std::string a = u8(s); if (!tt_setlocale(cat, a.c_str())) return nullptr; }
     return current()->lc_category[cat].wlocale;
 }
-static void *make_locale(int cat, const char *s)
+static crt_locale_struct *make_locale(int cat, const char *s)
 {
     if (cat < 0 || cat > 5 || !s) { errno = EINVAL; return nullptr; }
     cat_spec spec[6];
@@ -406,19 +483,27 @@ static void *make_locale(int cat, const char *s)
     l->locinfo = intern(spec); l->mbcinfo = &utf8_mbc;
     return l;
 }
-static CDECL void *tt__create_locale(int cat, const char *s) { return make_locale(cat, s); }
-static CDECL void *tt__wcreate_locale(int cat, const WCHAR *s) { if (!s) { errno = EINVAL; return nullptr; } std::string a = u8(s); return make_locale(cat, a.c_str()); }
+/* msvcrt.dll's: the same object with its own view of the locale data */
+static void *ms_locale(crt_locale_struct *l) { if (l) l->locinfo = (crt_locinfo *)&l->locinfo->ms.v; return l; }
+static CDECL void *ucrt__create_locale(int cat, const char *s) { return make_locale(cat, s); }
+static CDECL void *tt__create_locale(int cat, const char *s) { return ms_locale(make_locale(cat, s)); }
+static crt_locale_struct *wmake_locale(int cat, const WCHAR *s) { if (!s) { errno = EINVAL; return nullptr; } std::string a = u8(s); return make_locale(cat, a.c_str()); }
+static CDECL void *ucrt__wcreate_locale(int cat, const WCHAR *s) { return wmake_locale(cat, s); }
+static CDECL void *tt__wcreate_locale(int cat, const WCHAR *s) { return ms_locale(wmake_locale(cat, s)); }
 static CDECL void tt__free_locale(void *l) { if (l) tt_heap_free(l); }
-static CDECL void *tt__get_current_locale(void)
+static crt_locale_struct *current_locale(void)
 {
     crt_locale_struct *l = (crt_locale_struct *)tt_heap_alloc(sizeof *l, false);
     if (l) { l->locinfo = current(); l->mbcinfo = &utf8_mbc; }
     return l;
 }
+static CDECL void *ucrt__get_current_locale(void) { return current_locale(); }
+static CDECL void *tt__get_current_locale(void) { return ms_locale(current_locale()); }
 /* _ENABLE_PER_THREAD_LOCALE 1, _DISABLE_PER_THREAD_LOCALE 2, *_GLOBAL 0x100 / 0x200, -1 resets to the default */
 static CDECL int tt__configthreadlocale(int mode)
 {
     int old = per_thread() ? 1 : 2;
+    if (mode == 1 || mode == 0x100) { per_thread_used.store(true, std::memory_order_release); pctype_fast_refresh(); }
     switch (mode) {
     case 0: break;
     case 1: if (!per_thread()) thread_locinfo = global(); thread_mode = 1; break;
@@ -426,7 +511,7 @@ static CDECL int tt__configthreadlocale(int mode)
     case 0x100: default_per_thread = 1; break;
     case 0x200: default_per_thread = 0; break;
     case -1: thread_mode = 0; default_per_thread = 0; break;
-    default: errno = EINVAL; return -1;
+    default: crt_einval(); return -1;
     }
     return old;
 }
@@ -505,6 +590,7 @@ static CDECL WCHAR **tt____lc_locale_name_func(void) { return current()->locale_
 static CDECL unsigned *tt____lc_handle_func(void) { return current()->lcid; }
 static CDECL const WORD *tt___pctype_func(void) { return current()->pctype; }
 const unsigned short *crt_pctype_of(void *locale) { return crt_locinfo_of(locale)->pctype; }
+const unsigned short *crt_pctype_fast;
 
 /* ================================================================== collation */
 namespace {
@@ -544,7 +630,7 @@ int wascii_icmp(const WCHAR *a, const WCHAR *b, size_t n)
 size_t wcsnlen_(const WCHAR *s, size_t n) { size_t i = 0; while (i < n && s[i]) i++; return i; }
 int coll_a(const char *a, const char *b, size_t n, bool ci, void *loc)
 {
-    if (!a || !b) { errno = EINVAL; return NLSCMPERROR; }
+    if (!a || !b) { crt_einval(); return NLSCMPERROR; }
     crt_locinfo *li = crt_locinfo_of(loc);
     const tt_nls_locale *l = li->cat[CRT_LC_COLLATE];
     if (!l) return ci ? ascii_icmp(a, b, n) : strncmp(a, b, n);
@@ -555,7 +641,7 @@ int coll_a(const char *a, const char *b, size_t n, bool ci, void *loc)
 }
 int coll_w(const WCHAR *a, const WCHAR *b, size_t n, bool ci, void *loc)
 {
-    if (!a || !b) { errno = EINVAL; return NLSCMPERROR; }
+    if (!a || !b) { crt_einval(); return NLSCMPERROR; }
     const tt_nls_locale *l = crt_locinfo_of(loc)->cat[CRT_LC_COLLATE];
     if (!l) {
         if (ci) return wascii_icmp(a, b, n);
@@ -601,7 +687,7 @@ static size_t xfrm(void *d, size_t n, const WCHAR *w, int wn, const tt_nls_local
 }
 static CDECL size_t tt__strxfrm_l(char *d, const char *s, size_t n, void *loc)
 {
-    if (!s || (n && !d) || n > INT_MAX) { errno = EINVAL; return INT_MAX; }
+    if (!s || (n && !d) || n > INT_MAX) { crt_einval(); return INT_MAX; }
     crt_locinfo *li = crt_locinfo_of(loc);
     const tt_nls_locale *l = li->cat[CRT_LC_COLLATE];
     size_t len = strlen(s);
@@ -612,7 +698,7 @@ static CDECL size_t tt__strxfrm_l(char *d, const char *s, size_t n, void *loc)
 static CDECL size_t tt_strxfrm(char *d, const char *s, size_t n) { return tt__strxfrm_l(d, s, n, nullptr); }
 static CDECL size_t tt__wcsxfrm_l(WCHAR *d, const WCHAR *s, size_t n, void *loc)
 {
-    if (!s || (n && !d) || n > INT_MAX) { errno = EINVAL; return INT_MAX; }
+    if (!s || (n && !d) || n > INT_MAX) { crt_einval(); return INT_MAX; }
     const tt_nls_locale *l = crt_locinfo_of(loc)->cat[CRT_LC_COLLATE];
     size_t len = tt_wcslen(s);
     if (!l) { if (len < n) memcpy(d, s, (len + 1) * sizeof(WCHAR)); else if (n) errno = ERANGE; return len; }
@@ -637,9 +723,9 @@ static CDECL WCHAR tt__towupper_l(WCHAR c, void *l) { return wcase(c, true, l); 
 static CDECL WCHAR tt__towlower_l(WCHAR c, void *l) { return wcase(c, false, l); }
 static int wcs_case(WCHAR *s, size_t n, bool upper, void *loc, bool secure)
 {
-    if (!s) { errno = EINVAL; return EINVAL; }
+    if (!s) return crt_einval();
     size_t len = secure ? wcsnlen_(s, n) : tt_wcslen(s);
-    if (secure && len >= n) { s[0] = 0; errno = EINVAL; return EINVAL; }
+    if (secure && len >= n) { s[0] = 0; return crt_einval(); }
     for (size_t i = 0; i < len; i++) s[i] = wcase(s[i], upper, loc);
     return 0;
 }
@@ -855,6 +941,7 @@ static CDECL float ucrt_wcstof(const WCHAR *s, WCHAR **e) { return c99_wcsto<flo
 static CDECL float ucrt__wcstof_l(const WCHAR *s, WCHAR **e, void *l) { return c99_wcsto<float>(s, e, l); }
 static CDECL double ucrt__wtof(const WCHAR *s) { return c99_wcsto<double>(s, nullptr, nullptr); }
 static CDECL double ucrt__wtof_l(const WCHAR *s, void *l) { return c99_wcsto<double>(s, nullptr, l); }
+TT_EXPORTS("ucrtbase", ucrt_locale, { "_create_locale", (void *)ucrt__create_locale }, { "_wcreate_locale", (void *)ucrt__wcreate_locale }, { "_get_current_locale", (void *)ucrt__get_current_locale })
 TT_EXPORTS("ucrtbase", ucrt_strtod,
     { "strtod", (void *)ucrt_strtod }, { "_strtod_l", (void *)ucrt__strtod_l }, { "strtof", (void *)ucrt_strtof }, { "_strtof_l", (void *)ucrt__strtof_l },
     { "strtold", (void *)ucrt_strtod }, { "_strtold_l", (void *)ucrt__strtod_l }, { "atof", (void *)ucrt_atof }, { "_atof_l", (void *)ucrt__atof_l },
@@ -889,19 +976,22 @@ static CDECL void *tt__W_Gettnames(void) { return tt__Gettnames(); }
 extern "C" void tt_crt_invalid_parameter(void);   /* msvcrt.cpp */
 namespace {
 struct TimeOut {
-    std::string o; bool bad = false;
+    std::string &o; bool c_form; bool bad = false;   /* c_form: the "C" locale's own block (%c, %r) */
     bool fail() { if (!bad) { bad = true; tt_crt_invalid_parameter(); errno = EINVAL; } return false; }
     bool check(bool ok) { return ok || fail(); }
     /* v in [lo, hi], zero-padded to width (0: as short as it is) */
-    bool num(int v, int width, int lo, int hi)
+    bool num(long long v, int width, int lo, int hi)
     {
         if (v < lo || v > hi) return fail();
-        char b[16]; snprintf(b, sizeof b, "%0*d", width, v); o += b; return true;
+        char b[24]; int i = sizeof b;   /* v >= 0: every lo is; by hand, snprintf was most of strftime's time */
+        do { b[--i] = (char)('0' + v % 10); v /= 10; } while (v);
+        while ((int)sizeof b - i < width) b[--i] = '0';
+        o.append(b + i, sizeof b - (size_t)i); return true;
     }
     bool str(const char *s) { if (s) o += s; return true; }
 };
 }
-static bool leap_year(int y) { return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0; }
+static bool leap_year(long long y) { return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0; }
 /* a Windows date/time picture (M/d/yyyy, HH:mm:ss): a run longer than the longest form prints the extra letters */
 static bool picture(TimeOut &t, const char *p, const struct tm *h, const crt_lc_time_data *td, bool c99)
 {
@@ -933,8 +1023,8 @@ static bool picture(TimeOut &t, const char *p, const struct tm *h, const crt_lc_
         case 'y':
             if (run == 1) { t.o += c; break; }
             if (!(ok = t.check(c99 ? h->tm_year >= -1900 && h->tm_year <= 8099 : h->tm_year >= 0))) break;
-            if (run <= 3) { t.o.append(run - 2, c); ok = t.num((h->tm_year + 1900) % 100, 2, 0, 99); }
-            else { t.o.append(run - 4, c); ok = t.num(h->tm_year + 1900, 4, 0, 9999); }
+            if (run <= 3) { t.o.append(run - 2, c); ok = t.num((h->tm_year + 1900LL) % 100, 2, 0, 99); }
+            else { t.o.append(run - 4, c); ok = t.num(h->tm_year + 1900LL, 4, 0, 9999); }
             break;
         case 'h':
             if (!(ok = t.check(h->tm_hour >= 0 && h->tm_hour <= 23))) break;
@@ -964,7 +1054,8 @@ static bool is_c_time(const crt_lc_time_data *td)
 }
 static bool format_one(TimeOut &t, char c, bool alt, const struct tm *h, const crt_lc_time_data *td, bool c99)
 {
-    int year = h->tm_year + 1900, w2 = alt ? 0 : 2;
+    long long year = h->tm_year + 1900LL;   /* a hostile tm_year must not overflow */
+    int w2 = alt ? 0 : 2;
     switch (c) {
     case 'a': return t.check(h->tm_wday >= 0 && h->tm_wday <= 6) && t.str(td->wday_abbr[h->tm_wday]);
     case 'A': return t.check(h->tm_wday >= 0 && h->tm_wday <= 6) && t.str(td->wday[h->tm_wday]);
@@ -972,7 +1063,7 @@ static bool format_one(TimeOut &t, char c, bool alt, const struct tm *h, const c
     case 'B': return t.check(h->tm_mon >= 0 && h->tm_mon <= 11) && t.str(td->month[h->tm_mon]);
     case 'p': return t.check(h->tm_hour >= 0 && h->tm_hour <= 23) && t.str(td->ampm[h->tm_hour >= 12]);
     case 'c':
-        if (c99 && !alt && is_c_time(td)) {   /* "%a %b %e %T %Y" */
+        if (c99 && !alt && t.c_form) {   /* "%a %b %e %T %Y" */
             if (!format_one(t, 'a', false, h, td, c99)) return false;
             t.o += ' '; if (!format_one(t, 'b', false, h, td, c99)) return false;
             t.o += ' '; if (!format_one(t, 'e', false, h, td, c99)) return false;
@@ -985,7 +1076,7 @@ static bool format_one(TimeOut &t, char c, bool alt, const struct tm *h, const c
     case 'x': return picture(t, alt ? td->ww_ldatefmt : td->ww_sdatefmt, h, td, c99);
     case 'X': return picture(t, td->ww_timefmt, h, td, c99);
     case 'r':
-        if (!is_c_time(td)) return picture(t, td->ww_timefmt, h, td, c99);
+        if (!t.c_form) return picture(t, td->ww_timefmt, h, td, c99);
         if (!t.check(h->tm_hour >= 0 && h->tm_hour <= 23) || !t.num((h->tm_hour + 11) % 12 + 1, w2, 1, 12)) return false;
         t.o += ':'; if (!t.num(h->tm_min, w2, 0, 59)) return false;
         t.o += ':'; if (!t.num(h->tm_sec, w2, 0, 60)) return false;
@@ -1010,7 +1101,8 @@ static bool format_one(TimeOut &t, char c, bool alt, const struct tm *h, const c
         if (!t.check(year >= 0 && year <= 9999)) return false;
         [[fallthrough]];
     case 'V': {   /* ISO 8601 week and its year */
-        int iy = year, days = h->tm_yday - (h->tm_wday ? h->tm_wday : 7) + 4;
+        if (!t.check(h->tm_wday >= 0 && h->tm_wday <= 6) || !t.check(h->tm_yday >= 0 && h->tm_yday <= 365)) return false;
+        long long iy = year; int days = h->tm_yday - (h->tm_wday ? h->tm_wday : 7) + 4;
         if (days < 0) { iy--; days += 365 + leap_year(iy); }
         else if (days >= 365 + leap_year(iy)) { days -= 365 + leap_year(iy); iy++; }
         if (c == 'G') return t.num(iy, 4, 0, 9999);
@@ -1051,26 +1143,23 @@ static bool format_one(TimeOut &t, char c, bool alt, const struct tm *h, const c
     }
 }
 /* c99: the UCRT's conversions (%C %D %e %F %g %G %h %n %r %R %t %T %u %V); msvcrt.dll refuses them with
- * EINVAL (Wine's msvcrt time test, Windows-verified). The struct is only needed by conversions that read it
- * ("copy" formats without one). */
-size_t crt_format_time(char *out, size_t cap, const char *fmt, const struct tm *h, const crt_lc_time_data *td, bool c99)
+ * EINVAL (Wine's msvcrt time test, Windows-verified). Every conversion needs the struct, %% too; only a format
+ * without one works with h == NULL. own_block: td is a locale's own block, not one a program built (the "C"
+ * locale's has its own %c and %r; Windows value for a _Gettnames copy of it unverified: taken as "picture"). */
+bool crt_format_time(std::string &out, const char *fmt, const struct tm *h, const crt_lc_time_data *td, bool c99, bool own_block)
 {
-    if (!out || !fmt || !cap) { errno = EINVAL; return 0; }
-    if (!td) td = crt_time_data(nullptr);
-    TimeOut t;
+    if (!td) { td = crt_time_data(nullptr); own_block = true; }
+    TimeOut t{ out, own_block && is_c_time(td) };
     for (const char *p = fmt; *p; p++) {
         if (*p != '%') { t.o += *p; continue; }
         bool alt = p[1] == '#';
         if (alt) p++;
         char c = *++p;
         if (c99 && (c == 'E' || c == 'O') && p[1]) c = *++p;   /* C99 modifiers: no alternative forms on Windows */
-        bool ok = c && (c99 || !strchr("CDeFgGhnrRtTuV", c)) && (h || c == '%' || c == 'n' || c == 't');
-        if (!ok) t.fail(); else ok = format_one(t, c, alt, h, td, c99);
-        if (!ok) { out[0] = 0; return 0; }
+        if (!c || !h || (!c99 && strchr("CDeFgGhnrRtTuV", c))) return t.fail();
+        if (!format_one(t, c, alt, h, td, c99)) return false;
     }
-    if (t.o.size() + 1 > cap) { errno = ERANGE; out[0] = 0; return 0; }
-    memcpy(out, t.o.c_str(), t.o.size() + 1);
-    return t.o.size();
+    return true;
 }
 
 TT_EXPORTS("msvcrt", crt_locale,

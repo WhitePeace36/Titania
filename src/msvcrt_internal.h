@@ -37,6 +37,7 @@ static const int64_t MAX_TIME32 = 0x7fffd27fLL;         /* _MAX__TIME32_T: 2038-
 extern "C" void tt_crt_invalid_parameter(void);
 
 namespace tt_crt {
+int crt_einval(int e = EINVAL);   /* a parameter the CRT validates: the invalid-parameter handler, then errno; returns e */
 /* defined in one file of the msvcrt.cpp group and used by the others */
 bool crt_device(const char *p);
 /* errno at the CRT boundary: Windows' values (ENOTEMPTY 41, ENAMETOOLONG 38, EILSEQ 42, ...), never the host's */
@@ -88,6 +89,7 @@ extern WCHAR **crt_wenviron, **crt_winitenv;
 void env_init(bool wide);
 char *env_dup_a(const char *n);     /* malloc'd copy of the value, NULL when unset */
 WCHAR *env_dup_w(const WCHAR *n);
+WCHAR *env_dup_for(const WCHAR *name, bool wide);   /* the runtime's own readers: from the caller's kind of table */
 CDECL int u8_chdir(const char *p);
 CDECL char *u8_getcwd(char *b, int n);
 CDECL int u8_putenv(const char *s);

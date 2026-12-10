@@ -1,5 +1,6 @@
 /* msvcrt_str.cpp: narrow and wide (UTF-16) strings (split from msvcrt.cpp) */
 #include "crt_locale.h"
+#include "nls.h"
 #include "msvcrt_internal.h"
 #include <limits.h>
 #include <sys/syscall.h>
@@ -92,23 +93,24 @@ static CDECL int tt_tolower(int c) { return tolower(c); }
 static CDECL int tt_toupper(int c) { return toupper(c); }
 static CDECL int tt__tolower(int c) { return c - 'A' + 'a'; }
 static CDECL int tt__toupper(int c) { return c - 'a' + 'A'; }
-/* c is the program's: the host tables hold -128..255, anything else is in no class (as the UCRT; bug: read past the table) */
-#define CT_OK(c) ((unsigned)((c) + 128) < 384u)
-CDECL int tt_crt::tt_isalpha(int c) { return CT_OK(c) ? isalpha(c) : 0; }
-CDECL int tt_crt::tt_isdigit(int c) { return CT_OK(c) ? isdigit(c) : 0; }
-CDECL int tt_crt::tt_isalnum(int c) { return CT_OK(c) ? isalnum(c) : 0; }
-CDECL int tt_crt::tt_isspace(int c) { return CT_OK(c) ? isspace(c) : 0; }
-CDECL int tt_crt::tt_isupper(int c) { return CT_OK(c) ? isupper(c) : 0; }
-CDECL int tt_crt::tt_islower(int c) { return CT_OK(c) ? islower(c) : 0; }
-CDECL int tt_crt::tt_isxdigit(int c) { return CT_OK(c) ? isxdigit(c) : 0; }
-static CDECL int tt_ispunct(int c) { return CT_OK(c) ? ispunct(c) : 0; }
-static CDECL int tt__ispunct_l(int c, void *loc) { (void)loc; if (c == -1 || c < -128 || c > 255) return 0; return ispunct((unsigned char)c); }
-CDECL int tt_crt::tt_isprint(int c) { return CT_OK(c) ? isprint(c) : 0; }
-CDECL int tt_crt::tt_isgraph(int c) { return CT_OK(c) ? isgraph(c) : 0; }
-CDECL int tt_crt::tt_iscntrl(int c) { return CT_OK(c) ? iscntrl(c) : 0; }
-static CDECL int tt_isblank(int c) { return CT_OK(c) ? isblank(c) : 0; }
-static CDECL int tt__isblank_l(int c, void *loc) { (void)loc; if (c == -1 || c < -128 || c > 255) return 0; return isblank((unsigned char)c); }
-static CDECL int tt__iswblank_l(WCHAR c, void *loc) { (void)loc; return c == ' ' || c == '\t'; }
+/* The classes come from LC_CTYPE's table (isalpha(0xE4) is true under German_Germany.1252), behind the window
+   check of crt_ctype: c is the program's. Masks: _UPPER 1 _LOWER 2 _DIGIT 4 _SPACE 8 _PUNCT 0x10 _CONTROL 0x20
+   _BLANK 0x40 _HEX 0x80 _ALPHA 0x100. */
+static inline int ct(int c, int m) { return crt_ctype(crt_pctype_cur(), c, m); }
+CDECL int tt_crt::tt_isalpha(int c) { return ct(c, 0x103); }
+CDECL int tt_crt::tt_isdigit(int c) { return ct(c, 4); }
+CDECL int tt_crt::tt_isalnum(int c) { return ct(c, 0x107); }
+CDECL int tt_crt::tt_isspace(int c) { return ct(c, 8); }
+CDECL int tt_crt::tt_isupper(int c) { return ct(c, 1); }
+CDECL int tt_crt::tt_islower(int c) { return ct(c, 2); }
+CDECL int tt_crt::tt_isxdigit(int c) { return ct(c, 0x80); }
+static CDECL int tt_ispunct(int c) { return ct(c, 0x10); }
+static CDECL int tt__ispunct_l(int c, void *loc) { return crt_ctype(crt_pctype_of(loc), c, 0x10); }
+CDECL int tt_crt::tt_isprint(int c) { return ct(c, 0x157); }
+CDECL int tt_crt::tt_isgraph(int c) { return ct(c, 0x117); }
+CDECL int tt_crt::tt_iscntrl(int c) { return ct(c, 0x20); }
+static CDECL int tt_isblank(int c) { return c == '\t' ? 0x40 : ct(c, 0x40); }   /* the tab is no _BLANK in the "C" table */
+static CDECL int tt__isblank_l(int c, void *loc) { return crt_ctype(crt_pctype_of(loc), c, 0x40); }   /* not the tab (Wine's ucrtbase misc test) */
 static CDECL int tt_iswalpha(WCHAR c);
 static CDECL int tt___iswcsym(WCHAR c) { return tt_iswalnum(c) || c == '_'; }
 static CDECL int tt___iswcsymf(WCHAR c) { return tt_iswalpha(c) || c == '_'; }
@@ -137,8 +139,8 @@ static WORD ctype_tab[257];
 __attribute__((constructor)) static void ctype_init(void) { for (int c = 0; c < 256; c++) ctype_tab[c + 1] = (WORD)ctype_c(c, 0x1FF); }
 /* _isctype: the locale's table (lead bytes included). c comes from the program: outside EOF..255 it is in no class.
    shortcut: a double-byte character passed as (lead << 8 | trail) is in no class either; Windows asks GetStringTypeA. */
-static CDECL int tt__isctype(int c, int m) { return c < -1 || c > 255 ? 0 : crt_pctype_of(nullptr)[c] & m; }
-static CDECL int tt__isctype_l(int c, int m, void *loc) { return c < -1 || c > 255 ? 0 : crt_pctype_of(loc)[c] & m; }
+static CDECL int tt__isctype(int c, int m) { return ct(c, m); }
+static CDECL int tt__isctype_l(int c, int m, void *loc) { return crt_ctype(crt_pctype_of(loc), c, m); }
 WORD *tt_crt::ctype_ptr = ctype_tab + 1;
 /* _pwctype: the wide classes of U+0000..U+00FF (Unicode, as msvcrt.dll's table) */
 static WORD wctype_tab[257];
@@ -211,8 +213,39 @@ WCHAR **tt_crt::crt_wenviron, **tt_crt::crt_winitenv;
 
 static size_t env_len(const char *s) { return strlen(s); }
 static size_t env_len(const WCHAR *s) { return wcslen16(s); }
-static bool env_name_eq(const char *e, const char *n, size_t l) { return !strncasecmp(e, n, l) && e[l] == '='; }
-static bool env_name_eq(const WCHAR *e, const WCHAR *n, size_t l) { return !tt__wcsnicmp(e, n, l) && e[l] == '='; }
+/* the Unicode case rule of the process environment (the host's towlower knows ASCII only) */
+static WCHAR env_up(WCHAR c)
+{
+    if (c < 0x80) return c >= 'a' && c <= 'z' ? (WCHAR)(c - 32) : c;
+    tt_nls_case(nullptr, true, &c, 1, &c, 1);
+    return c;
+}
+/* names compare without case: ASCII inline, anything else as characters of the ANSI code page (Windows:
+   _mbsnbicoll), in fixed buffers because the caller holds crt_env_lock */
+[[gnu::noinline]] static bool env_name_eq_acp(const char *e, const char *n, size_t l)
+{
+    WCHAR a[256], b[256];
+    if (l > 255 || strnlen(e, l) < l) return false;
+    int na = tt_mb_to_utf16(tt_acp, e, (int)l, a, 256), nb = tt_mb_to_utf16(tt_acp, n, (int)l, b, 256);
+    if (na <= 0 || na != nb) return false;
+    for (int i = 0; i < na; i++) if (env_up(a[i]) != env_up(b[i])) return false;
+    return true;
+}
+static bool env_name_eq(const char *e, const char *n, size_t l)
+{
+    for (size_t i = 0; i < l; i++) {
+        unsigned char x = (unsigned char)e[i], y = (unsigned char)n[i];
+        if (x == y) { if (!x) return false; continue; }
+        if ((x | y) & 0x80) return e[l] == '=' && env_name_eq_acp(e, n, l);
+        if ((x | 0x20) != (y | 0x20) || (x | 0x20) < 'a' || (x | 0x20) > 'z') return false;
+    }
+    return e[l] == '=';
+}
+static bool env_name_eq(const WCHAR *e, const WCHAR *n, size_t l)
+{
+    for (size_t i = 0; i < l; i++) if (!e[i] || (e[i] != n[i] && env_up(e[i]) != env_up(n[i]))) return false;
+    return e[l] == '=';
+}
 static char *env_from_u8(const char *s, char *) { return tt_u2a(s, -1, tt_acp); }
 static WCHAR *env_from_u8(const char *s, WCHAR *) { return tt_u2w(s, -1); }
 template <class C> static C *env_dup(const C *s)
@@ -226,12 +259,16 @@ template <class C> static ssize_t env_find(const CrtEnv<C> &t, const C *name, si
     for (size_t i = 0; i < t.n; i++) if (env_name_eq(t.v[i], name, l)) return (ssize_t)i;
     return -1;
 }
-/* the table from n UTF-8 "name=value" strings (entries that cannot be converted are left out) */
+/* the table from n UTF-8 "name=value" strings (entries that cannot be converted are left out, and the
+   "=C:=C:\dir" drive entries as in Windows' CRT) */
 template <class C> static void env_fill(CrtEnv<C> &t, char **u8, size_t n)
 {
     t.v = (C **)calloc(n + 1, sizeof(C *)); t.n = 0;
     if (!t.v) return;
-    for (size_t i = 0; i < n; i++) if (C *e = env_from_u8(u8[i], (C *)nullptr)) t.v[t.n++] = e;
+    for (size_t i = 0; i < n; i++) {
+        if (u8[i][0] == '=') continue;
+        if (C *e = env_from_u8(u8[i], (C *)nullptr)) t.v[t.n++] = e;
+    }
     t.init = t.v;
 }
 /* caller holds crt_env_lock: make the table if it does not exist, from the process environment as it is now
@@ -256,19 +293,13 @@ void tt_crt::env_init(bool wide)
     if (wide) env_ensure(env_w); else env_ensure(env_a);
     env_publish();
 }
-/* Windows frees a replaced or deleted entry at once, and programs that still hold the getenv pointer get away
-   with it there. Here the last few stay allocated (bounded: a variable set in a loop does not grow), and setting
-   a value back gives the earlier pointer again. */
+/* Windows frees a replaced or deleted entry at once, and programs that still hold the getenv pointer mostly get
+   away with it there (the heap block stays readable). Here the last few stay allocated (bounded: a variable set
+   in a loop does not grow). */
 template <class C> static void env_retire(CrtEnv<C> &t, C *s)
 {
     free(t.old[t.old_at]); t.old[t.old_at] = s;
     t.old_at = (t.old_at + 1) % (sizeof t.old / sizeof t.old[0]);
-}
-template <class C> static C *env_revive(CrtEnv<C> &t, C *e)
-{
-    size_t b = (env_len(e) + 1) * sizeof(C);
-    for (C *&o : t.old) if (o && env_len(o) + 1 == b / sizeof(C) && !memcmp(o, e, b)) { C *r = o; o = nullptr; free(e); return r; }
-    return e;
 }
 /* caller holds crt_env_lock; e ("name=value", name l characters, malloc'd) is consumed; an empty value deletes */
 template <class C> static bool env_store(CrtEnv<C> &t, C *e, size_t l)
@@ -286,10 +317,9 @@ template <class C> static bool env_store(CrtEnv<C> &t, C *e, size_t l)
         if (i >= 0) { env_retire(t, t.v[i]); memmove(t.v + i, t.v + i + 1, (t.n - (size_t)i) * sizeof(C *)); t.n--; }
         return true;
     }
-    e = env_revive(t, e);
     if (i >= 0) { env_retire(t, t.v[i]); t.v[i] = e; return true; }
     C **g = (C **)realloc(t.v, (t.n + 2) * sizeof(C *));
-    if (!g) { env_retire(t, e); return false; }
+    if (!g) { free(e); return false; }
     t.v = g; g[t.n++] = e; g[t.n] = nullptr;
     return true;
 }
@@ -307,10 +337,11 @@ static int env_put_u8(const char *s, bool wide)
         ok = wide ? env_ensure(env_w) : env_ensure(env_a);
         char *a = env_a.v ? tt_u2a(s, -1, tt_acp) : nullptr;
         WCHAR *w = env_w.v ? tt_u2w(s, -1) : nullptr;
+        if ((env_a.v && !a) || (env_w.v && !w)) ok = false;   /* a table that exists must get the entry */
         if (a) { size_t l = 0; while (a[l] && a[l] != '=') l++; ok = env_store(env_a, a, l) && ok; }
         if (w) { size_t l = 0; while (w[l] && w[l] != '=') l++; ok = env_store(env_w, w, l) && ok; }
         env_publish();
-        tt_env_set(name, eq[1] ? eq + 1 : NULL);
+        if (ok) tt_env_set(name, eq[1] ? eq + 1 : NULL);   /* the tables first, then the process environment */
     }
     free(name);
     if (!ok) { errno = ENOMEM; return -1; }
@@ -329,8 +360,28 @@ template <class C> static C *env_value(CrtEnv<C> &t, const C *name, bool dup)
     if (i < 0) return nullptr;
     return dup ? env_dup(t.v[i] + l + 1) : t.v[i] + l + 1;
 }
-char *tt_crt::env_dup_a(const char *n) { return n ? env_value(env_a, n, true) : nullptr; }
-WCHAR *tt_crt::env_dup_w(const WCHAR *n) { return n ? env_value(env_w, n, true) : nullptr; }
+char *tt_crt::env_dup_a(const char *n)
+{
+    char *v = n ? env_value(env_a, n, true) : nullptr;
+    if (tt_debug && n) tt_trace_env("getenv_s", n, __builtin_return_address(0), v);
+    return v;
+}
+WCHAR *tt_crt::env_dup_w(const WCHAR *n)
+{
+    WCHAR *v = n ? env_value(env_w, n, true) : nullptr;
+    if (tt_debug && n) { char *a = tt_w2u(n, -1); tt_trace_env("_wgetenv_s", a ? a : "", __builtin_return_address(0), v); free(a); }
+    return v;
+}
+/* the runtime's own readers (PATH, ComSpec, TMP, TZ): a copy, so another thread's _putenv cannot free it, and from
+   the caller's kind of table, so a narrow function does not create _wenviron */
+WCHAR *tt_crt::env_dup_for(const WCHAR *name, bool wide)
+{
+    if (wide) return env_value(env_w, name, true);
+    char *n = tt_w2a(name, -1, tt_acp), *v = n ? env_value(env_a, n, true) : nullptr;
+    WCHAR *w = v ? tt_a2w(v, -1, tt_acp) : nullptr;
+    free(n); free(v);
+    return w;
+}
 static CDECL char *tt_getenv(const char *n)
 {
     if (!n) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
@@ -416,11 +467,74 @@ static CDECL int tt__wputenv_s(const WCHAR *n, const WCHAR *v)
 /* qsort/bsearch with ms_abi comparators */
 typedef int (CDECL *cmp_fn)(const void *, const void *);
 typedef int (CDECL *cmp_s_fn)(void *, const void *, const void *);
-static int qs_tramp(const void *a, const void *b, void *f) { return ((cmp_fn)f)(a, b); }
-struct qs_s { cmp_s_fn f; void *ctx; };
-static int qs_s_tramp(const void *a, const void *b, void *p) { struct qs_s *s = ((qs_s*)p); return s->f(s->ctx, a, b); }
-static CDECL void tt_qsort(void *b, size_t n, size_t sz, cmp_fn f) { qsort_r(b, n, sz, qs_tramp, (void *)f); }
-static CDECL void tt_qsort_s(void *b, size_t n, size_t sz, cmp_s_fn f, void *ctx) { struct qs_s s = { f, ctx }; qsort_r(b, n, sz, qs_s_tramp, &s); }
+static void qs_swap(char *a, char *b, size_t sz)
+{
+    if (a == b) return;
+    for (; sz >= 8; sz -= 8, a += 8, b += 8) { uint64_t x, y; memcpy(&x, a, 8); memcpy(&y, b, 8); memcpy(a, &y, 8); memcpy(b, &x, 8); }
+    for (; sz; sz--, a++, b++) { char x = *a; *a = *b; *b = x; }
+}
+/* Windows' qsort: which elements meet, and so the order of equal ones, is what programs see (a sort that is not
+ * stable; Wine's test_qsort_s lists the comparisons). Selection sort up to 8 elements, otherwise median of three
+ * and a partition that leaves the pivot's equals out; the larger part waits on the stack. No allocation and no
+ * state of its own: the comparator may leave by longjmp. cmp(a, b) calls the program. */
+template <class Cmp> static inline void qs_sort(char *base, size_t n, size_t sz, Cmp cmp)
+{
+    if (n < 2) return;
+    struct { char *lo, *hi; } stack[8 * sizeof(size_t)];
+    int depth = 0;
+    char *lo = base, *hi = base + (n - 1) * sz;
+    for (;;) {
+        size_t count = (size_t)(hi - lo) / sz + 1;
+        if (count <= 8) {
+            for (char *end = hi; end > lo; end -= sz) {
+                char *max = lo;
+                for (char *p = lo + sz; p <= end; p += sz) if (cmp(p, max) > 0) max = p;
+                qs_swap(max, end, sz);
+            }
+        } else {
+            char *mid = lo + count / 2 * sz, *l = lo, *h = hi;
+            if (cmp(lo, mid) > 0) qs_swap(lo, mid, sz);
+            if (cmp(lo, hi) > 0) qs_swap(lo, hi, sz);
+            if (cmp(mid, hi) > 0) qs_swap(mid, hi, sz);
+            for (;;) {
+                do l += sz; while (l <= hi && l != mid && cmp(l, mid) <= 0);
+                if (l == mid) do l += sz; while (l <= hi && cmp(l, mid) <= 0);
+                do h -= sz; while (h > mid && cmp(h, mid) > 0);
+                if (h < l) break;
+                qs_swap(l, h, sz);
+                if (mid == h) mid = l;
+            }
+            /* the elements equal to the pivot around h are in place */
+            h += sz;
+            if (h > mid) do h -= sz; while (h > mid && cmp(h, mid) == 0);
+            if (h <= mid) do h -= sz; while (h > lo && cmp(h, mid) == 0);
+            bool left = lo < h, right = l < hi;
+            if (left && right) {   /* the smaller part first: the stack stays logarithmic */
+                if (h - lo >= hi - l) { stack[depth++] = { lo, h }; lo = l; }
+                else { stack[depth++] = { l, hi }; hi = h; }
+                continue;
+            }
+            if (left) { hi = h; continue; }
+            if (right) { lo = l; continue; }
+        }
+        if (!depth--) return;
+        lo = stack[depth].lo; hi = stack[depth].hi;
+    }
+}
+static bool qs_args_ok(const void *b, size_t n, size_t sz, bool f)
+{
+    if ((b || !n) && sz && f) return true;
+    crt_einval();
+    return false;
+}
+static CDECL void tt_qsort(void *b, size_t n, size_t sz, cmp_fn f)
+{
+    if (qs_args_ok(b, n, sz, f)) qs_sort((char *)b, n, sz, [f](const void *x, const void *y) { return f(x, y); });
+}
+static CDECL void tt_qsort_s(void *b, size_t n, size_t sz, cmp_s_fn f, void *ctx)
+{
+    if (qs_args_ok(b, n, sz, f)) qs_sort((char *)b, n, sz, [f, ctx](const void *x, const void *y) { return f(ctx, x, y); });
+}
 static CDECL void *tt_bsearch(const void *k, const void *b, size_t n, size_t sz, cmp_fn f)
 {
     size_t lo = 0, hi = n;
@@ -603,6 +717,7 @@ static WORD wide_mask(WCHAR c) {
     int saved = errno;   /* the first lookup loads ICU: errno stays the caller's (bug: wcstol(L"\xa0 42") left errno 2) */
     gst(1 /* CT_CTYPE1 */, &c, 1, &t);
     errno = saved;
+    t = (WORD)((t & ~0x40) | (c == 0x3000 || c == 0xfeff ? 0x40 : 0));   /* the CRT's blanks are fewer than C1_BLANK */
     __atomic_store_n(&wide_cache[c], (WORD)(t | 0x8000), __ATOMIC_RELAXED);
     return t & 0x1ff;
 }
@@ -618,6 +733,7 @@ static CDECL int tt_iswprint(WCHAR c) { return c == ' ' || (wide_mask(c) & 0x117
 CDECL int tt_crt::tt_iswgraph(WCHAR c) { return wide_mask(c) & 0x117; }
 static CDECL int tt_iswcntrl(WCHAR c) { return wide_mask(c) & 0x20; }
 static CDECL int tt_iswblank(WCHAR c) { return c == '\t' || (wide_mask(c) & 0x40); }
+static CDECL int tt__iswblank_l(WCHAR c, void *) { return tt_iswblank(c); }
 static CDECL int tt_iswascii(WCHAR c) { return c < 0x80; }
 static CDECL int tt___isascii(int c) { return (unsigned)c < 0x80; }
 CDECL int tt_crt::tt_iswctype(WCHAR c, WORD m) { return wide_mask(c) & m; }
@@ -731,7 +847,7 @@ CDECL uint64_t tt_crt::ucrt_wcstoull_l(const WCHAR *s, WCHAR **e, int b, void *)
  * the UCRT's (and the _l forms) clamp with ERANGE */
 template <class T> static T wto_wrap(const WCHAR *s)
 {
-    if (!s) { errno = EINVAL; return 0; }
+    if (!s) { crt_einval(); return 0; }
     while (tt_iswspace(rd16(s))) s++;
     WCHAR ch = rd16(s);
     bool neg = ch == '-';
@@ -753,7 +869,7 @@ CDECL int64_t tt_crt::ucrt__wtoi64(const WCHAR *s) { return wto_signed<int64_t>(
 /* narrow atoi/atol: msvcrt.dll wraps ("4294967296" is 0), the UCRT and _atoi_l/_atol_l clamp */
 template <class T> static T ato_wrap(const char *s)
 {
-    if (!s) { errno = EINVAL; return 0; }
+    if (!s) { crt_einval(); return 0; }
     while (*s == ' ' || (*s >= '\t' && *s <= '\r')) s++;
     bool neg = *s == '-';
     if (*s == '-' || *s == '+') s++;

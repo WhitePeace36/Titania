@@ -19,6 +19,20 @@ template <class F> F k32(const char *n) { return (F)tt_builtin_lookup("kernel32"
 
 constexpr size_t EFCVT_TLS_CAP = 1024;
 
+/* infinity and NaN: the CRT takes their names for digits, rounds them at n characters ("1#QNAN" at 2: "1$") and
+   pads them with zeros */
+int cvt_special(char *buf, size_t bufsz, double number, int n, int *decpt)
+{
+    const char *name = isinf(number) ? "1#INF" : signbit(number) ? "1#IND" : "1#QNAN";   /* the negative quiet NaN is the indefinite one */
+    size_t len = strlen(name), want = n > 0 ? (size_t)n : 0;
+    if (want >= bufsz) { buf[0] = 0; tt_crt_invalid_parameter(); errno = ERANGE; return ERANGE; }
+    *decpt = 1;
+    for (size_t i = 0; i < want; i++) buf[i] = i < len ? name[i] : '0';
+    buf[want] = 0;
+    if (want && want < len && name[want] >= '5') buf[want - 1]++;
+    return 0;
+}
+
 int ecvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, int *sign)
 {
     if (!buf || !decpt || !sign || bufsz == 0) {
@@ -35,22 +49,7 @@ int ecvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, i
         return ERANGE;
     }
     *sign = signbit(number) ? 1 : 0;
-    if (isnan(number)) {
-        const char *s = "1#QNAN";
-        size_t l = strlen(s);
-        if (l >= bufsz) { buf[0] = 0; tt_crt_invalid_parameter(); errno = ERANGE; return ERANGE; }
-        memcpy(buf, s, l + 1);
-        *decpt = 1;
-        return 0;
-    }
-    if (isinf(number)) {
-        const char *s = "1#INF";
-        size_t l = strlen(s);
-        if (l >= bufsz) { buf[0] = 0; tt_crt_invalid_parameter(); errno = ERANGE; return ERANGE; }
-        memcpy(buf, s, l + 1);
-        *decpt = 1;
-        return 0;
-    }
+    if (!isfinite(number)) return cvt_special(buf, bufsz, number, want, decpt);
     double mag = fabs(number);
     if (mag == 0.0) {
         *decpt = 0;
@@ -114,14 +113,7 @@ int fcvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, i
         return EINVAL;
     }
     *sign = signbit(number) ? 1 : 0;
-    if (isnan(number) || isinf(number)) {
-        const char *s = isnan(number) ? "1#QNAN" : "1#INF";
-        size_t l = strlen(s);
-        if (l >= bufsz) { buf[0] = 0; tt_crt_invalid_parameter(); errno = ERANGE; return ERANGE; }
-        memcpy(buf, s, l + 1);
-        *decpt = 1;
-        return 0;
-    }
+    if (!isfinite(number)) return cvt_special(buf, bufsz, number, ndigits > 1000 ? 1000 : ndigits + 1, decpt);
     double mag = fabs(number);
     if (ndigits < 0) {
         /* Round directly at 10^(-ndigits) without intermediate integer rounding or signed overflow on -INT_MIN */
@@ -139,13 +131,13 @@ int fcvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, i
         int e = ep ? atoi(ep + 1) : 0;
         int64_t int_digits = (int64_t)e + 1;
         if (int_digits < (int64_t)cut) {
-            *decpt = 0;
+            *decpt = (int)int_digits;
             buf[0] = 0;
             return 0;
         }
         if (int_digits == (int64_t)cut) {
             if (!sci_rounds_up_half(ebuf, ep ? ep : ebuf + elen)) {
-                *decpt = 0;
+                *decpt = (int)int_digits;
                 buf[0] = 0;
                 return 0;
             }
@@ -219,10 +211,11 @@ int fcvt_impl(char *buf, size_t bufsz, double number, int ndigits, int *decpt, i
         if (fnz < frac_part.size()) {
             dp = -(int)fnz;
             out = frac_part.substr(fnz);
-        } else {
-            dp = 0;
-            out = frac_part; /* all zeros (e.g. 0.000) */
-        }
+        } else if (mag != 0.0) {   /* rounded away: no digits, the number's own exponent */
+            char ebuf[64];
+            snprintf(ebuf, sizeof ebuf, "%.17e", mag);
+            dp = atoi(strchr(ebuf, 'e') + 1) + 1;
+        } else out = frac_part;    /* 0.000 */
     }
     if (out.size() >= bufsz) {
         if (secure) {

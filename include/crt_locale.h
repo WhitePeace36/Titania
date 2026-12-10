@@ -11,12 +11,15 @@
 struct tt_nls_locale;
 struct crt_locinfo;
 
-/* the UCRT's __crt_lc_time_data: what _Gettnames returns and _Strftime takes */
+/* the UCRT's __crt_lc_time_data: what _Gettnames returns and _Strftime takes. msvcrt.dll's own block has an
+ * LCID before ww_caltype; its _Gettnames hands out this layout too (its _Strftime reads only the narrow half). */
 struct crt_lc_time_data {
     char *wday_abbr[7], *wday[7], *month_abbr[12], *month[12], *ampm[2], *ww_sdatefmt, *ww_ldatefmt, *ww_timefmt;
     int ww_caltype; int32_t refcount;   /* Windows long: 32 bits */
     WCHAR *W_wday_abbr[7], *W_wday[7], *W_month_abbr[12], *W_month[12], *W_ampm[2], *W_ww_sdatefmt, *W_ww_ldatefmt, *W_ww_timefmt, *W_ww_locale_name;
 };
+
+static_assert(offsetof(crt_lc_time_data, W_wday_abbr) == 43 * sizeof(void *) + 8 && sizeof(crt_lc_time_data) == 87 * sizeof(void *) + 8, "__crt_lc_time_data");
 
 enum { CRT_LC_ALL, CRT_LC_COLLATE, CRT_LC_CTYPE, CRT_LC_MONETARY, CRT_LC_NUMERIC, CRT_LC_TIME };
 
@@ -28,6 +31,16 @@ const char *crt_decimal_point(void *locale);                    /* LC_NUMERIC's 
  * CRT; when the ANSI code page is UTF-8 the "C" locale is UTF-8 too) */
 unsigned crt_ctype_cp(void *locale);
 const unsigned short *crt_pctype_of(void *locale);                /* LC_CTYPE's class table, valid for -1..255 */
+/* the calling thread's table for is*(): one pointer load while no thread has a locale of its own
+ * (crt_pctype_fast is NULL before the first locale exists and once _configthreadlocale made one per-thread) */
+extern const unsigned short *crt_pctype_fast;
+static inline const unsigned short *crt_pctype_cur(void)
+{
+    const unsigned short *p = __atomic_load_n(&crt_pctype_fast, __ATOMIC_RELAXED);
+    return __builtin_expect(p != nullptr, 1) ? p : crt_pctype_of(nullptr);
+}
+/* c comes from the program: outside EOF..255 it is in no class (the UCRT's window; Wine's _isctype test) */
+static inline int crt_ctype(const unsigned short *tab, int c, int mask) { return (unsigned)c + 1u <= 256u ? tab[c] & mask : 0; }
 unsigned crt_time_cp(void *locale);                             /* LC_TIME's code page (narrow strftime) */
 /* one character in that encoding: the bytes it took (0 for the NUL), -1 invalid, -2 cut off (n too small) */
 int crt_mb_char(unsigned cp, const char *s, size_t n, WCHAR *w);
@@ -42,6 +55,6 @@ const crt_lc_time_data *crt_time_data(void *locale);            /* LC_TIME's nam
 /* strtod in the locale (its decimal point instead of '.') */
 double crt_strtod(const char *s, char **end, void *locale);
 float crt_strtof(const char *s, char **end, void *locale);
-/* a strftime conversion with the names and pictures of td (NULL: the current LC_TIME); *h is a
- * host struct tm; returns the UTF-8 length, 0 (errno EINVAL/ERANGE) when it does not fit */
-size_t crt_format_time(char *out, size_t cap, const char *fmt, const struct tm *h, const crt_lc_time_data *td, bool c99);
+/* strftime with the names and pictures of td (NULL: the current LC_TIME) into out (UTF-8); *h is a host
+ * struct tm; false: a field out of range or an unknown conversion (handler called, errno EINVAL) */
+bool crt_format_time(std::string &out, const char *fmt, const struct tm *h, const crt_lc_time_data *td, bool c99, bool own_block);

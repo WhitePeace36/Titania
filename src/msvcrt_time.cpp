@@ -60,7 +60,9 @@ static void tz_name(char *dst, const WCHAR *src)
 }
 static void tz_read_locked(void)
 {
-    char *e = tt_env_get("TZ");
+    WCHAR *we = env_dup_for((const WCHAR *)u"TZ", false);   /* the CRT's table, as getenv (order: crt_tz_lock, crt_env_lock) */
+    char *e = we ? tt_w2u(we, -1) : nullptr;
+    free(we);
     if (e && *e) {
         crt_tz_env = true;
         snprintf(crt_tzname0, sizeof crt_tzname0, "%.3s", e);
@@ -138,7 +140,7 @@ static void tm_from_ms(const ms_tm *m, struct tm *h, bool local, char tz_buf[64]
         tz_snap s = tz_snapshot(true, m->tm_isdst != 0);
         memcpy(tz_buf, s.name, 64);
         h->tm_zone = tz_buf;
-        h->tm_gmtoff = -(long)(s.timezone + (m->tm_isdst ? s.dstbias : 0));
+        h->tm_gmtoff = -(long)(s.timezone + (m->tm_isdst > 0 ? s.dstbias : 0));   /* only a positive flag adds the bias (Windows value unverified) */
     } else h->tm_zone = "UTC";
 }
 /* Times are __time64_t internally. 32-bit Linux has a 32-bit time_t here, so the calendar is
@@ -260,16 +262,17 @@ ms_tm *tt_crt::crt_time_conv(int64_t t, int64_t max, bool local, ms_tm *out)
 }
 static int crt_time_conv_s(ms_tm *o, const int64_t *t, int64_t max, bool local)
 {
-    if (!o) { errno = EINVAL; return CRT_EINVAL; }
-    if (!t || *t < 0 || *t > max) { memset(o, 0xFF, sizeof *o); errno = EINVAL; return CRT_EINVAL; }
+    if (!o) return crt_einval();
+    if (!t) { memset(o, 0xFF, sizeof *o); return crt_einval(); }
+    if (*t < 0 || *t > max) { memset(o, 0xFF, sizeof *o); errno = EINVAL; return CRT_EINVAL; }
     if (local) local_breakdown(*t, o); else gm_breakdown(*t, o);
     return 0;
 }
-CDECL ms_tm *tt_crt::tt__localtime64(const int64_t *t) { if (!t) { errno = EINVAL; return NULL; } return crt_time_conv(*t, MAX_TIME64, true, &tm_buf); }
-static CDECL ms_tm *tt__gmtime64(const int64_t *t) { if (!t) { errno = EINVAL; return NULL; } return crt_time_conv(*t, MAX_TIME64, false, &tm_buf); }
+CDECL ms_tm *tt_crt::tt__localtime64(const int64_t *t) { if (!t) { crt_einval(); return NULL; } return crt_time_conv(*t, MAX_TIME64, true, &tm_buf); }
+static CDECL ms_tm *tt__gmtime64(const int64_t *t) { if (!t) { crt_einval(); return NULL; } return crt_time_conv(*t, MAX_TIME64, false, &tm_buf); }
 static CDECL int tt__gmtime64_s(ms_tm *o, const int64_t *t) { return crt_time_conv_s(o, t, MAX_TIME64, false); }
-CDECL ms_tm *tt_crt::tt__localtime32(const int32_t *t) { if (!t) { errno = EINVAL; return NULL; } return crt_time_conv(*t, MAX_TIME32, true, &tm_buf); }
-static CDECL ms_tm *tt__gmtime32(const int32_t *t) { if (!t) { errno = EINVAL; return NULL; } return crt_time_conv(*t, MAX_TIME32, false, &tm_buf); }
+CDECL ms_tm *tt_crt::tt__localtime32(const int32_t *t) { if (!t) { crt_einval(); return NULL; } return crt_time_conv(*t, MAX_TIME32, true, &tm_buf); }
+static CDECL ms_tm *tt__gmtime32(const int32_t *t) { if (!t) { crt_einval(); return NULL; } return crt_time_conv(*t, MAX_TIME32, false, &tm_buf); }
 static CDECL int tt__gmtime32_s(ms_tm *o, const int32_t *t) { int64_t v = t ? *t : -1; return crt_time_conv_s(o, t ? &v : NULL, MAX_TIME32, false); }
 /* the fields as a count of seconds from 1970 (any out-of-range field carries over), normalised back */
 static int64_t fields_to_utc(const ms_tm *t)
@@ -282,7 +285,7 @@ static int64_t fields_to_utc(const ms_tm *t)
  * are summer time, 0 standard time, < 0 "find out". Results before 1970 or past max are -1. */
 static int64_t crt_mktime(ms_tm *t, int64_t max, bool local)
 {
-    if (!t) { errno = EINVAL; return -1; }
+    if (!t) { crt_einval(); return -1; }
     int64_t f = fields_to_utc(t), r = f;
     tz_snap s = {};
     if (local) s = tz_snapshot();
@@ -310,43 +313,57 @@ static CDECL int64_t tt__mktime64(ms_tm *t) { return crt_mktime(t, MAX_TIME64, t
 static CDECL int32_t tt__mktime32(ms_tm *t) { return (int32_t)crt_mktime(t, MAX_TIME32, true); }
 static CDECL int64_t tt__mkgmtime64(ms_tm *t) { return crt_mktime(t, MAX_TIME64, false); }
 static CDECL int32_t tt__mkgmtime32(ms_tm *t) { return (int32_t)crt_mktime(t, MAX_TIME32, false); }
-/* strftime with the LC_TIME names and pictures of td (NULL: the current locale's); c99: the UCRT */
-static size_t format_time(char *b, size_t n, const char *f, const ms_tm *t, const crt_lc_time_data *td, bool c99)
+/* strftime with the LC_TIME names and pictures of td (NULL: the current locale's) as UTF-8; c99: the UCRT */
+static bool format_time(std::string &out, const char *f, const ms_tm *t, const crt_lc_time_data *td, bool c99, bool own)
 {
-    if (!b || !f || !n) { errno = EINVAL; return 0; }
     char tz_buf[64];
     struct tm h; if (t) tm_from_ms(t, &h, true, tz_buf);
-    return crt_format_time(b, n, f, t ? &h : nullptr, td, c99);
+    return crt_format_time(out, f, t ? &h : nullptr, td, c99, own);
 }
-/* the narrow forms: format and result in LC_TIME's code page (the engine works in UTF-8; bug: UTF-8 out) */
-static size_t format_time_cp(char *b, size_t n, const char *f, const ms_tm *t, const crt_lc_time_data *td, bool c99, void *loc)
+/* buffer, size and format: the UCRT calls the invalid-parameter handler (Wine's source; Windows value
+ * unverified), msvcrt.dll only sets errno (Wine's msvcrt time test) */
+static bool time_args_ok(bool args, bool c99)
 {
+    if (args) return true;
+    if (c99) crt_einval(); else errno = EINVAL;
+    return false;
+}
+static bool is_ascii(const char *s, size_t n) { unsigned char x = 0; for (size_t i = 0; i < n; i++) x |= (unsigned char)s[i]; return x < 0x80; }
+/* the narrow forms: format and result in LC_TIME's code page (the engine works in UTF-8) */
+static size_t format_time_cp(char *b, size_t n, const char *f, const ms_tm *t, const crt_lc_time_data *td, bool c99, void *loc, bool own = true)
+{
+    if (b && n) b[0] = 0;
+    if (!time_args_ok(b && n && f, c99)) return 0;
     unsigned cp = crt_time_cp(loc);
-    if (cp == 65001 || !b || !f || !n) return format_time(b, n, f, t, td, c99);
-    std::u16string wf = crt_to_wide(cp, f, strlen(f));
-    char *fu = tt_w2u((const WCHAR *)wf.c_str(), -1), out[4096];
-    size_t r = format_time(out, sizeof out, fu ? fu : "", t, td, c99);
-    free(fu);
-    if (!r) { b[0] = 0; return 0; }
-    std::u16string wo((size_t)tt_utf8_to_utf16(out, (int)r, nullptr, 0), u'\0');
-    if (!wo.empty()) tt_utf8_to_utf16(out, (int)r, (WCHAR *)wo.data(), (int)wo.size());
-    std::string a = crt_to_narrow(cp, (const WCHAR *)wo.data(), wo.size());
-    if (a.size() + 1 > n) { b[0] = 0; errno = ERANGE; return 0; }
-    memcpy(b, a.c_str(), a.size() + 1);
-    return a.size();
+    std::string fu, out;
+    if (cp != 65001 && !is_ascii(f, strlen(f))) {
+        std::u16string wf = crt_to_wide(cp, f, strlen(f));
+        char *u = tt_w2u((const WCHAR *)wf.c_str(), -1);
+        if (u) fu = u;
+        free(u);
+        f = fu.c_str();
+    }
+    if (!format_time(out, f, t, td, c99, own)) return 0;
+    if (cp != 65001 && !is_ascii(out.data(), out.size())) {
+        std::u16string wo((size_t)tt_utf8_to_utf16(out.data(), (int)out.size(), nullptr, 0), u'\0');
+        if (!wo.empty()) tt_utf8_to_utf16(out.data(), (int)out.size(), (WCHAR *)wo.data(), (int)wo.size());
+        out = crt_to_narrow(cp, (const WCHAR *)wo.data(), wo.size());
+    }
+    if (out.size() + 1 > n) { errno = ERANGE; return 0; }
+    memcpy(b, out.c_str(), out.size() + 1);
+    return out.size();
 }
 /* cp: the code page of td's narrow strings (65001: the locale's own block; a _Gettnames copy: LC_TIME's) */
-static size_t wformat_time(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, const crt_lc_time_data *td, bool c99, unsigned cp = 65001)
+static size_t wformat_time(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, const crt_lc_time_data *td, bool c99, unsigned cp = 65001, bool own = true)
 {
-    if (!b || !f || !n) { errno = EINVAL; return 0; }
-    char out[4096];
-    std::string fa = crt_to_narrow(cp, f, tt_wcslen(f));
-    size_t r = format_time(out, sizeof out, fa.c_str(), t, td, c99);
-    if (!r) { b[0] = 0; return 0; }
-    std::u16string w = crt_to_wide(cp, out, r);
-    if (w.size() + 1 > n) { b[0] = 0; errno = ERANGE; return 0; }
+    if (b && n) memset(b, 0, 2);
+    if (!time_args_ok(b && n && f, c99)) return 0;
+    std::string fa = crt_to_narrow(cp, f, tt_wcslen(f)), out;
+    if (!format_time(out, fa.c_str(), t, td, c99, own)) return 0;
+    std::u16string w = crt_to_wide(cp, out.data(), out.size());
+    if (w.size() + 1 > n) { errno = ERANGE; return 0; }
     memcpy(b, w.data(), w.size() * 2);
-    b[w.size()] = 0;
+    memset(b + w.size(), 0, 2);
     return w.size();
 }
 static CDECL size_t tt_strftime(char *b, size_t n, const char *f, const ms_tm *t) { return format_time_cp(b, n, f, t, nullptr, false, nullptr); }
@@ -382,33 +399,60 @@ TT_EXPORTS("ucrtbase", ucrt_strftime, { "strftime", (void *)ucrt_strftime }, { "
 namespace {
 struct TimeDataU8 {
     crt_lc_time_data d;
+    char fixed[2048];
+    std::string arena;   /* instead of fixed for longer strings: std::put_time comes here per value */
     explicit TimeDataU8(const crt_lc_time_data *s)
     {
         memset(&d, 0, sizeof d);
-        char **dst = d.wday_abbr; WCHAR *const *src = s->W_wday_abbr;   /* 7+7+12+12+2+3 pointers, same order in both halves */
-        for (int i = 0; i < count; i++) dst[i] = src[i] ? tt_w2u(src[i], -1) : nullptr;
+        if (fill(s, fixed, fixed + sizeof fixed)) return;
+        size_t total = 0;
+        for (int i = 0; i < count; i++) if (WCHAR *w = s->W_wday_abbr[i]) total += (tt_wcslen(w) + 1) * 3;
+        arena.resize(total);
+        fill(s, arena.data(), arena.data() + total);
     }
-    ~TimeDataU8() { char **dst = d.wday_abbr; for (int i = 0; i < count; i++) free(dst[i]); }
+    bool fill(const crt_lc_time_data *s, char *p, char *end)
+    {
+        char **dst = d.wday_abbr; WCHAR *const *src = s->W_wday_abbr;   /* 7+7+12+12+2+3 pointers, same order in both halves */
+        for (int i = 0; i < count; i++) {
+            const WCHAR *w = src[i];
+            if (!w) continue;
+            char *q = p;
+            while (q < end && *w && *w < 0x80) *q++ = (char)*w++;   /* names are mostly ASCII */
+            if (q < end && !*w) *q++ = 0;
+            else { int l = tt_utf16_to_utf8(src[i], -1, p, (int)(end - p)); if (l <= 0) return false; q = p + l; }   /* no room */
+            q[-1] = 0; dst[i] = p; p = q;
+        }
+        return true;
+    }
     TimeDataU8(const TimeDataU8 &) = delete;
     enum { count = 7 + 7 + 12 + 12 + 2 + 3 };
 };
 static_assert(offsetof(crt_lc_time_data, ww_caltype) == TimeDataU8::count * sizeof(char *), "narrow strings of __crt_lc_time_data");
 static_assert(offsetof(crt_lc_time_data, W_ww_locale_name) - offsetof(crt_lc_time_data, W_wday_abbr) == TimeDataU8::count * sizeof(WCHAR *), "wide strings of __crt_lc_time_data");
 }
-/* msvcrt.dll (and msvcr*): the block's narrow strings */
-static CDECL size_t tt__Strftime(char *b, size_t n, const char *f, const ms_tm *t, void *lc) { return format_time(b, n, f, t, (const crt_lc_time_data *)lc, true); }
-static CDECL size_t tt__Wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, void *lc) { return wformat_time(b, n, f, t, (const crt_lc_time_data *)lc, true, lc ? crt_time_cp(nullptr) : 65001); }
+/* msvcrt.dll (and msvcr*): the block's narrow strings. A caller's block never counts as the "C" locale's. */
+static CDECL size_t tt__Strftime(char *b, size_t n, const char *f, const ms_tm *t, void *lc)
+{
+    if (b && n) b[0] = 0;
+    if (!time_args_ok(b && n && f, false)) return 0;
+    std::string out;
+    if (!format_time(out, f, t, (const crt_lc_time_data *)lc, true, false)) return 0;
+    if (out.size() + 1 > n) { errno = ERANGE; return 0; }
+    memcpy(b, out.c_str(), out.size() + 1);
+    return out.size();
+}
+static CDECL size_t tt__Wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, void *lc) { return wformat_time(b, n, f, t, (const crt_lc_time_data *)lc, true, lc ? crt_time_cp(nullptr) : 65001, false); }
 static CDECL size_t ucrt__Strftime(char *b, size_t n, const char *f, const ms_tm *t, void *lc)
 {
     if (!lc) return format_time_cp(b, n, f, t, nullptr, true, nullptr);
     TimeDataU8 td((const crt_lc_time_data *)lc);
-    return format_time_cp(b, n, f, t, &td.d, true, nullptr);
+    return format_time_cp(b, n, f, t, &td.d, true, nullptr, false);
 }
 static CDECL size_t ucrt__Wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, void *lc)
 {
     if (!lc) return wformat_time(b, n, f, t, nullptr, true);
     TimeDataU8 td((const crt_lc_time_data *)lc);
-    return wformat_time(b, n, f, t, &td.d, true);
+    return wformat_time(b, n, f, t, &td.d, true, 65001, false);
 }
 TT_EXPORTS("ucrtbase", ucrt_Strftime, { "_Strftime", (void *)ucrt__Strftime }, { "_Wcsftime", (void *)ucrt__Wcsftime })
 
