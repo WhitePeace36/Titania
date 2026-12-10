@@ -7789,6 +7789,19 @@ static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr
                     if (lp != std::u16string::npos && script_trim(lhs.substr(lp + 1, lhs.size() - lp - 2)).empty())
                         lhs = script_trim(lhs.substr(0, lp));
                 }
+                auto is_valid_member_base = [](const std::u16string &be) -> bool {
+                    if (be.empty()) return false;
+                    int par_depth = 0;
+                    bool in_q = false;
+                    for (char16_t c : be) {
+                        if (c == u'"') { in_q = !in_q; continue; }
+                        if (in_q) continue;
+                        if (c == u'(') { par_depth++; continue; }
+                        if (c == u')') { if (par_depth > 0) par_depth--; else return false; continue; }
+                        if (par_depth == 0 && (c == u' ' || c == u'\t' || c == u',' || c == u';')) return false;
+                    }
+                    return !in_q && par_depth == 0;
+                };
                 size_t dot = lhs.find_last_of(u'.');
                 bool is_member_lhs = false;
                 std::u16string base_expr, pnm;
@@ -7797,21 +7810,7 @@ static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr
                     pnm = script_trim(lhs.substr(dot + 1));
                     bool valid_pnm = !pnm.empty() && script_is_ident_start(pnm[0]);
                     for (char16_t c : pnm) if (!script_is_ident_char(c)) { valid_pnm = false; break; }
-                    bool valid_base = !base_expr.empty();
-                    int par_depth = 0;
-                    bool in_q = false;
-                    for (char16_t c : base_expr) {
-                        if (c == u'"') { in_q = !in_q; continue; }
-                        if (in_q) continue;
-                        if (c == u'(') { par_depth++; continue; }
-                        if (c == u')') { if (par_depth > 0) par_depth--; else { valid_base = false; break; } continue; }
-                        if (par_depth == 0 && (c == u' ' || c == u'\t' || c == u',' || c == u';')) {
-                            valid_base = false;
-                            break;
-                        }
-                    }
-                    if (in_q || par_depth != 0) valid_base = false;
-                    is_member_lhs = valid_pnm && valid_base;
+                    is_member_lhs = valid_pnm && is_valid_member_base(base_expr);
                 }
                 if (is_member_lhs) {
                     VARIANT base, vv;
@@ -7877,7 +7876,7 @@ static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr
                         std::u16string prop_e = tdot != std::u16string::npos ? script_trim(target.substr(tdot + 1)) : target;
                         bool valid_p = !prop_e.empty() && script_is_ident_start(prop_e[0]);
                         for (char16_t c : prop_e) if (!script_is_ident_char(c)) { valid_p = false; break; }
-                        if (valid_p && (tdot == std::u16string::npos || !base_e.empty())) {
+                        if (valid_p && (tdot == std::u16string::npos || is_valid_member_base(base_e))) {
                             VARIANT vv;
                             tt_VariantInit(&vv);
                             HRESULT hr = script_eval_expr(scope, st, rhs, &vv, depth + 1);
@@ -9821,6 +9820,7 @@ class ScriptControlObj final : public IScriptControl_ {
         pthread_mutex_lock(&mu_);
         eng = engine_; engine_ = nullptr;
         prs = parse_; parse_ = nullptr;
+        language_.clear();
         pthread_mutex_unlock(&mu_);
         if (prs) prs->Release();
         if (eng) { eng->Close(); eng->Release(); }
@@ -9902,7 +9902,6 @@ public:
         if (!safe_read_wstr(v, &s, true)) return E_INVALIDARG;
         if (s.empty()) {
             detach_engine();
-            pthread_mutex_lock(&mu_); language_.clear(); pthread_mutex_unlock(&mu_);
             return S_OK;
         }
         std::u16string canon = s;

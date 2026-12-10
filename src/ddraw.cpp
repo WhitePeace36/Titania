@@ -787,7 +787,7 @@ struct Clipper final : public IClip {
     bool initialized = true;
     std::vector<RECT> rects;
     bool has_list = false;
-    ~Clipper() { magic = 0; }
+    ~Clipper() { __atomic_store_n(&magic, 0u, __ATOMIC_RELEASE); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
@@ -803,7 +803,8 @@ struct Clipper final : public IClip {
 void *g_clip_vptr;
 bool clipper_valid(const Clipper *c)
 {
-    return c && g_clip_vptr && tt_mem_readable(c, sizeof(Clipper)) && *(void *const *)c == g_clip_vptr && c->magic == 0x434C4950u;
+    return c && g_clip_vptr && tt_mem_readable(c, sizeof(Clipper)) && *(void *const *)c == g_clip_vptr &&
+           __atomic_load_n(&c->magic, __ATOMIC_ACQUIRE) == 0x434C4950u;
 }
 Clipper *to_clipper(void *p) { return clipper_valid((const Clipper *)p) ? (Clipper *)p : nullptr; }
 
@@ -1239,14 +1240,7 @@ void surface_free_one(Surface *s)
             Surface *c = s->attached[i];
             bool was_flip_link = !(c->desc.caps.dwCaps & DDSCAPS_ZBUFFER);
             c->parents.erase(std::remove(c->parents.begin(), c->parents.end(), s), c->parents.end());
-            if (was_flip_link) {
-                for (size_t k = c->attached.size(); k-- > 0;)
-                    if (!c->attached_ver[k] && c->attached[k]->root == s->root) {
-                        c->attached.erase(c->attached.begin() + (long)k);
-                        c->attached_ver.erase(c->attached_ver.begin() + (long)k);
-                    }
-                clear_manual_flip_caps_if_unlinked(c);
-            }
+            if (was_flip_link) clear_manual_flip_caps_if_unlinked(c);
             explicit_children.push_back(c);
         }
     s->attached.clear(); s->attached_ver.clear();
@@ -1270,6 +1264,19 @@ void surface_destroy(Surface *root)
 {
     std::vector<Surface *> all;
     complex_members(root, all);
+    /* Unlink implicit links from any explicit flip children back into this complex chain BEFORE freeing members. */
+    for (Surface *m : all) {
+        for (size_t i = 0; i < m->attached.size(); i++) {
+            if (!m->attached_ver[i]) continue;
+            Surface *x = m->attached[i];
+            if (x->desc.caps.dwCaps & DDSCAPS_ZBUFFER) continue;
+            for (size_t k = x->attached.size(); k-- > 0;)
+                if (!x->attached_ver[k] && x->attached[k]->root == root) {
+                    x->attached.erase(x->attached.begin() + (long)k);
+                    x->attached_ver.erase(x->attached_ver.begin() + (long)k);
+                }
+        }
+    }
     /* the members' links to each other go first; their explicit attachments (z-buffers) stay to be released */
     for (Surface *c : all)
         for (size_t i = c->attached.size(); i-- > 0;)
@@ -1719,7 +1726,7 @@ HRESULT SurfIface::AddAttachedSurface(void *p)
         size_t flip_idx = s->attached.size();
         for (size_t i = 0; i < s->attached.size(); i++)
             if (!(s->attached[i]->desc.caps.dwCaps & DDSCAPS_ZBUFFER)) { flip_idx = i; break; }
-        if (flip_idx == s->attached.size()) return DDERR_CANNOTATTACHSURFACE;
+        if (flip_idx == s->attached.size() || s->attached_ver[flip_idx] != 0) return DDERR_CANNOTATTACHSURFACE;
         Surface *nxt = s->attached[flip_idx];
         s->attached[flip_idx] = a;
         s->attached_ver[flip_idx] = ver;
