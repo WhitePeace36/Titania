@@ -489,7 +489,7 @@ static void test_ole32(HMODULE ole)
         CHECK(pProc() != 0, "CoGetCurrentProcess returned 0");
         GUID g1 = {0}, g2 = {0};
         CHECK(pLtid(&g1) == S_OK && pLtid(&g2) == S_OK && IsEqualGUID(&g1, &g2) && !IsEqualGUID(&g1, &GUID_NULL), "LogicalThreadId failed");
-        CHECK(pEnCC(NULL) == S_OK && pDisCC(NULL) == S_OK && pDisCC(NULL) == CO_E_NOTINITIALIZED, "CallCancellation failed");
+        CHECK(pEnCC(NULL) == S_OK && pDisCC(NULL) == S_OK && pDisCC(NULL) == (HRESULT)0x80010140 /* CO_E_CANCEL_DISABLED */, "CallCancellation failed");
         DummyUnk du = { &du_vtbl, 1 };
         IUnknown *old = NULL, *got_ctx = NULL;
         CHECK(pSw((IUnknown *)&du, &old) == S_OK && old == NULL, "CoSwitchCallContext 1 failed");
