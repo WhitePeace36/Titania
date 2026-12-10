@@ -1328,6 +1328,11 @@ template <class C> static void *alloc_per_conn_str(const std::string &s)
     }
 }
 
+static bool valid_per_conn_option(DWORD opt)
+{
+    return (opt >= 1 && opt <= 5) || (opt >= 7 && opt <= 11);
+}
+
 template <class C> static BOOL query_per_conn_option(inet *s, void *buf, DWORD *len)
 {
     if (!buf || *len < sizeof(PerConnOptionList_)) {
@@ -1348,6 +1353,17 @@ template <class C> static BOOL query_per_conn_option(inet *s, void *buf, DWORD *
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    /* Validate all option codes before allocating any output strings (no leak on partial failure). */
+    std::vector<PerConnOption_> opts(list.dwOptionCount);
+    if (arr_bytes) memcpy(opts.data(), list.pOptions, arr_bytes);
+    for (DWORD i = 0; i < list.dwOptionCount; i++) {
+        if (!valid_per_conn_option(opts[i].dwOption)) {
+            list.dwOptionError = i;
+            memcpy(buf, &list, sizeof list);
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    }
     DWORD flags = 1, autodisc = 0, reload = 0;
     std::string proxy, bypass, auto_url, sec_url, detect_url;
     PerConnFileTime_ detect_ft = { 0, 0 };
@@ -1366,35 +1382,49 @@ template <class C> static BOOL query_per_conn_option(inet *s, void *buf, DWORD *
         detect_ft = g_per_conn.last_detect_time;
         pthread_mutex_unlock(&g_per_conn.mu);
     }
+    std::vector<void *> allocs;
+    auto put_str = [&](PerConnOption_ &o, const std::string &src) -> bool {
+        void *p = alloc_per_conn_str<C>(src);
+        if (!src.empty() && !p) return false;
+        if (p) allocs.push_back(p);
+        o.Value.pszValue = p;
+        return true;
+    };
     for (DWORD i = 0; i < list.dwOptionCount; i++) {
-        PerConnOption_ &o = list.pOptions[i];
+        PerConnOption_ &o = opts[i];
+        bool ok = true;
         switch (o.dwOption) {
         case 1: /* INTERNET_PER_CONN_FLAGS */
         case 11: /* INTERNET_PER_CONN_FLAGS_UI */
             o.Value.dwValue = flags; break;
         case 2: /* INTERNET_PER_CONN_PROXY_SERVER */
-            o.Value.pszValue = alloc_per_conn_str<C>(proxy); break;
+            ok = put_str(o, proxy); break;
         case 3: /* INTERNET_PER_CONN_PROXY_BYPASS */
-            o.Value.pszValue = alloc_per_conn_str<C>(bypass); break;
+            ok = put_str(o, bypass); break;
         case 4: /* INTERNET_PER_CONN_AUTOCONFIG_URL */
-            o.Value.pszValue = alloc_per_conn_str<C>(auto_url); break;
+            ok = put_str(o, auto_url); break;
         case 5: /* INTERNET_PER_CONN_AUTODISCOVERY_FLAGS */
             o.Value.dwValue = autodisc; break;
         case 7: /* INTERNET_PER_CONN_AUTOCONFIG_SECONDARY_URL */
-            o.Value.pszValue = alloc_per_conn_str<C>(sec_url); break;
+            ok = put_str(o, sec_url); break;
         case 8: /* INTERNET_PER_CONN_AUTOCONFIG_RELOAD_DELAY_MINS */
             o.Value.dwValue = reload; break;
         case 9: /* INTERNET_PER_CONN_AUTOCONFIG_LAST_DETECT_TIME */
             o.Value.ftValue = detect_ft; break;
         case 10: /* INTERNET_PER_CONN_AUTOCONFIG_LAST_DETECT_URL */
-            o.Value.pszValue = alloc_per_conn_str<C>(detect_url); break;
+            ok = put_str(o, detect_url); break;
         default:
+            ok = false; break;
+        }
+        if (!ok) {
+            for (void *p : allocs) tt_heap_free(p);
             list.dwOptionError = i;
             memcpy(buf, &list, sizeof list);
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
     }
+    if (arr_bytes) memcpy(list.pOptions, opts.data(), arr_bytes);
     list.dwOptionError = 0;
     memcpy(buf, &list, sizeof list);
     *len = (DWORD)sizeof(PerConnOptionList_);
@@ -1419,33 +1449,53 @@ template <class C> static BOOL set_per_conn_option(inet *s, void *buf, DWORD len
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    auto read_str = [](const void *p) -> std::string {
-        if (!p) return "";
-        if constexpr (sizeof(C) == 1) return a8((const char *)p);
-        else return u8((const WCHAR *)p);
-    };
+    /* Probe/decode all strings and validate all options BEFORE acquiring any mutex or mutating state. */
+    struct ParsedOpt { PerConnOption_ o; std::string str; };
+    std::vector<ParsedOpt> parsed(list.dwOptionCount);
+    for (DWORD i = 0; i < list.dwOptionCount; i++) {
+        memcpy(&parsed[i].o, (const uint8_t *)list.pOptions + (size_t)i * sizeof(PerConnOption_), sizeof(PerConnOption_));
+        DWORD opt = parsed[i].o.dwOption;
+        if (!valid_per_conn_option(opt)) {
+            list.dwOptionError = i;
+            memcpy(buf, &list, sizeof list);
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        if (opt == 2 || opt == 3 || opt == 4 || opt == 7 || opt == 10) {
+            const void *p = parsed[i].o.Value.pszValue;
+            bool ok = (sizeof(C) == 1)
+                ? safe_a8((const char *)p, parsed[i].str)
+                : safe_u8((const WCHAR *)p, parsed[i].str);
+            if (!ok) {
+                list.dwOptionError = i;
+                memcpy(buf, &list, sizeof list);
+                tt_set_last_error(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+        }
+    }
     pthread_mutex_t *mu = s ? &s->mu : &g_per_conn.mu;
     pthread_mutex_lock(mu);
     for (DWORD i = 0; i < list.dwOptionCount; i++) {
-        const PerConnOption_ &o = list.pOptions[i];
+        const PerConnOption_ &o = parsed[i].o;
         switch (o.dwOption) {
         case 1: case 11:
             if (s) s->per_conn_flags = o.Value.dwValue; else g_per_conn.flags = o.Value.dwValue;
             break;
         case 2:
-            if (s) s->proxy = read_str(o.Value.pszValue); else g_per_conn.proxy = read_str(o.Value.pszValue);
+            if (s) s->proxy = std::move(parsed[i].str); else g_per_conn.proxy = std::move(parsed[i].str);
             break;
         case 3:
-            if (s) s->bypass = read_str(o.Value.pszValue); else g_per_conn.bypass = read_str(o.Value.pszValue);
+            if (s) s->bypass = std::move(parsed[i].str); else g_per_conn.bypass = std::move(parsed[i].str);
             break;
         case 4:
-            if (s) s->autoconfig_url = read_str(o.Value.pszValue); else g_per_conn.autoconfig_url = read_str(o.Value.pszValue);
+            if (s) s->autoconfig_url = std::move(parsed[i].str); else g_per_conn.autoconfig_url = std::move(parsed[i].str);
             break;
         case 5:
             if (s) s->autodiscovery_flags = o.Value.dwValue; else g_per_conn.autodiscovery_flags = o.Value.dwValue;
             break;
         case 7:
-            if (s) s->autoconfig_secondary_url = read_str(o.Value.pszValue); else g_per_conn.secondary_url = read_str(o.Value.pszValue);
+            if (s) s->autoconfig_secondary_url = std::move(parsed[i].str); else g_per_conn.secondary_url = std::move(parsed[i].str);
             break;
         case 8:
             if (s) s->autoconfig_reload_mins = o.Value.dwValue; else g_per_conn.reload_mins = o.Value.dwValue;
@@ -1455,14 +1505,10 @@ template <class C> static BOOL set_per_conn_option(inet *s, void *buf, DWORD len
             else g_per_conn.last_detect_time = o.Value.ftValue;
             break;
         case 10:
-            if (s) s->autoconfig_last_detect_url = read_str(o.Value.pszValue); else g_per_conn.last_detect_url = read_str(o.Value.pszValue);
+            if (s) s->autoconfig_last_detect_url = std::move(parsed[i].str); else g_per_conn.last_detect_url = std::move(parsed[i].str);
             break;
         default:
-            pthread_mutex_unlock(mu);
-            list.dwOptionError = i;
-            memcpy(buf, &list, sizeof list);
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
-            return FALSE;
+            break;
         }
     }
     pthread_mutex_unlock(mu);

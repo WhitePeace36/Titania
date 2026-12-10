@@ -4588,6 +4588,17 @@ static WINAPI HRESULT tt_CopyStgMedium(const STGMEDIUM_ *pcstgmedSrc, STGMEDIUM_
     return S_OK;
 }
 
+static bool probe_unk_slot(const void *unk, size_t slot)
+{
+    if (!unk || !tt_mem_readable(unk, sizeof(void *))) return false;
+    void *vt = nullptr;
+    memcpy(&vt, unk, sizeof vt);
+    if (!vt || !tt_mem_readable(vt, (slot + 1) * sizeof(void *))) return false;
+    void *fn = nullptr;
+    memcpy(&fn, (const uint8_t *)vt + slot * sizeof(void *), sizeof fn);
+    return fn != nullptr && tt_mem_readable(fn, 1);
+}
+
 static WINAPI void tt_ReleaseBindInfo(BINDINFO_ *pbindinfo)
 {
     if (!pbindinfo || !tt_mem_readable(pbindinfo, sizeof(ULONG))) return;
@@ -4615,11 +4626,7 @@ static WINAPI void tt_ReleaseBindInfo(BINDINFO_ *pbindinfo)
     if (sz >= offsetof(BINDINFO_, pUnk) + sizeof(tt::IUnknown *)) {
         tt::IUnknown *unk = nullptr;
         memcpy(&unk, &pbindinfo->pUnk, sizeof unk);
-        if (unk && tt_mem_readable(unk, sizeof(void *))) {
-            void *vt = nullptr;
-            memcpy(&vt, unk, sizeof vt);
-            if (vt && tt_mem_readable(vt, 3 * sizeof(void *))) unk->Release();
-        }
+        if (probe_unk_slot(unk, 2)) unk->Release();
     }
     memset(pbindinfo, 0, sz);
     memcpy(&pbindinfo->cbSize, &sz, sizeof sz);
@@ -4697,10 +4704,7 @@ static WINAPI HRESULT tt_CopyBindInfo(const BINDINFO_ *pcbiSrc, BINDINFO_ *pbiDe
         tt::IUnknown *src_unk = nullptr;
         memcpy(&src_unk, sb + offsetof(BINDINFO_, pUnk), sizeof src_unk);
         if (src_unk) {
-            void *vt = nullptr;
-            if (!tt_mem_readable(src_unk, sizeof(void *))) { tt_ReleaseBindInfo(pbiDest); return E_INVALIDARG_; }
-            memcpy(&vt, src_unk, sizeof vt);
-            if (!vt || !tt_mem_readable(vt, 3 * sizeof(void *))) { tt_ReleaseBindInfo(pbiDest); return E_INVALIDARG_; }
+            if (!probe_unk_slot(src_unk, 1)) { tt_ReleaseBindInfo(pbiDest); return E_INVALIDARG_; }
             src_unk->AddRef();
             memcpy(&pbiDest->pUnk, &src_unk, sizeof src_unk);
         }
