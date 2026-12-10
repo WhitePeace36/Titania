@@ -805,13 +805,14 @@ public:
 
     HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) override
     {
+        if (!rgVar) return E_POINTER;
         if (pCeltFetched) {
             if (!tt_mem_writable(pCeltFetched, sizeof(ULONG))) return E_POINTER;
             *pCeltFetched = 0;
         }
         if (celt == 0) return S_OK;
         size_t bytes = 0;
-        if (!rgVar || !tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !tt_mem_writable(rgVar, bytes))
+        if (!tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !tt_mem_writable(rgVar, bytes))
             return E_POINTER;
 
         /* Snapshot raw VARIANTs under lock? No — items_ is immutable once constructed, only pos_ mutates! */
@@ -7416,6 +7417,28 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 for (auto &a : args) tt_VariantClear(&a);
                 return S_OK;
             }
+            if (vbs && script_ieq(callee, u"getref") && args.size() == 1) {
+                std::u16string fn_name;
+                if (args[0].vt == VT_BSTR) safe_read_wstr(args[0].bstrVal, &fn_name, false);
+                fn_name = script_trim(fn_name);
+                for (auto &a : args) tt_VariantClear(&a);
+                if (fn_name.empty()) return E_INVALIDARG;
+                if (scope) {
+                    VARIANT existing;
+                    tt_VariantInit(&existing);
+                    if (scope->get_member(fn_name, &existing) && existing.vt == VT_DISPATCH && existing.pdispVal) {
+                        *out = existing;
+                        return S_OK;
+                    }
+                    tt_VariantClear(&existing);
+                }
+                auto *ref = new (std::nothrow) ScriptDispatchObj(st, u"Function");
+                if (!ref) return E_OUTOFMEMORY;
+                ref->set_proc(fn_name + u"()", {}, false);
+                out->vt = VT_DISPATCH;
+                out->pdispVal = static_cast<IDispatch *>(ref);
+                return S_OK;
+            }
             if (callee == u"CollectGarbage") {
                 for (auto &a : args) tt_VariantClear(&a);
                 return S_OK;
@@ -7534,13 +7557,30 @@ static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr
     }
 
     if (vbs) {
-        /* VBScript line-oriented scanner */
+        /* VBScript line-oriented scanner (also splitting top-level ':' statement separators) */
         std::vector<std::u16string> lines;
+        auto push_vbs_line = [&](const std::u16string &raw) {
+            bool in_q = false;
+            size_t seg = 0;
+            for (size_t i = 0; i < raw.size(); i++) {
+                char16_t c = raw[i];
+                if (c == '"') { in_q = !in_q; continue; }
+                if (!in_q && c == '\'') {
+                    lines.push_back(raw.substr(seg, i - seg));
+                    return;
+                }
+                if (!in_q && c == ':') {
+                    lines.push_back(raw.substr(seg, i - seg));
+                    seg = i + 1;
+                }
+            }
+            lines.push_back(raw.substr(seg));
+        };
         size_t pos = 0;
         while (pos <= code.size()) {
             size_t nl = code.find_first_of(u"\r\n", pos);
-            if (nl == std::u16string::npos) { lines.push_back(code.substr(pos)); break; }
-            lines.push_back(code.substr(pos, nl - pos));
+            if (nl == std::u16string::npos) { push_vbs_line(code.substr(pos)); break; }
+            push_vbs_line(code.substr(pos, nl - pos));
             if (code[nl] == '\r' && nl + 1 < code.size() && code[nl + 1] == '\n') pos = nl + 2;
             else pos = nl + 1;
         }
@@ -9215,27 +9255,28 @@ public:
     }
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return E_NOTIMPL; }
 
-    HRESULT WINAPI get__NewEnum(IUnknown **pp) override
+    HRESULT WINAPI get__NewEnum(IUnknown **pp) override;
+    size_t count_internal()
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-        std::vector<ScriptModuleObj *> snap;
         pthread_mutex_lock(&mu_);
-        snap = mods_;
-        for (ScriptModuleObj *m : snap) m->addref_internal();
+        size_t n = mods_.size();
         pthread_mutex_unlock(&mu_);
-        std::vector<VARIANT> vars;
-        for (ScriptModuleObj *m : snap) {
-            VARIANT v; tt_VariantInit(&v); v.vt = VT_DISPATCH; v.pdispVal = m;
-            vars.push_back(v);
+        return n;
+    }
+    void snapshot_slice(size_t start, ULONG celt, std::vector<ScriptModuleObj *> *out)
+    {
+        pthread_mutex_lock(&mu_);
+        if (start < mods_.size()) {
+            size_t avail = mods_.size() - start;
+            size_t take = avail < (size_t)celt ? avail : (size_t)celt;
+            out->reserve(take);
+            for (size_t i = 0; i < take; i++) {
+                ScriptModuleObj *m = mods_[start + i];
+                m->addref_internal();
+                out->push_back(m);
+            }
         }
-        auto *en = new (std::nothrow) VariantEnum(std::move(vars));
-        if (!en) {
-            for (ScriptModuleObj *m : snap) m->Release();
-            *pp = nullptr;
-            return E_OUTOFMEMORY;
-        }
-        *pp = en;
-        return S_OK;
+        pthread_mutex_unlock(&mu_);
     }
     HRESULT WINAPI get_Item(VARIANT Index, IScriptModule_ **ppmod) override
     {
@@ -9299,6 +9340,113 @@ public:
         return S_OK;
     }
 };
+
+class ScriptModuleEnum final : public IEnumVARIANT_ {
+    LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    ScriptModuleCollectionObj *coll_ = nullptr;
+    size_t pos_ = 0;
+
+    ~ScriptModuleEnum()
+    {
+        if (coll_) coll_->Release();
+        pthread_mutex_destroy(&mu_);
+    }
+public:
+    ScriptModuleEnum(ScriptModuleCollectionObj *coll, size_t start_pos) : coll_(coll), pos_(start_pos)
+    {
+        if (coll_) coll_->AddRef();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IEnumVARIANT_) {
+            AddRef();
+            *out = static_cast<IEnumVARIANT_ *>(this);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) override
+    {
+        if (!rgVar) return E_POINTER;
+        if (pCeltFetched) {
+            if (!tt_mem_writable(pCeltFetched, sizeof(ULONG))) return E_POINTER;
+            *pCeltFetched = 0;
+        }
+        if (celt == 0) return S_OK;
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !tt_mem_writable(rgVar, bytes))
+            return E_POINTER;
+
+        pthread_mutex_lock(&mu_);
+        size_t start = pos_;
+        std::vector<ScriptModuleObj *> batch;
+        coll_->snapshot_slice(start, celt, &batch);
+        pos_ = start + batch.size();
+        pthread_mutex_unlock(&mu_);
+
+        for (size_t i = 0; i < batch.size(); i++) {
+            tt_VariantInit(&rgVar[i]);
+            rgVar[i].vt = VT_DISPATCH;
+            rgVar[i].pdispVal = static_cast<IDispatch *>(batch[i]);
+        }
+        if (pCeltFetched) *pCeltFetched = (ULONG)batch.size();
+        return (batch.size() == (size_t)celt) ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG celt) override
+    {
+        pthread_mutex_lock(&mu_);
+        size_t total = coll_->count_internal();
+        size_t avail = (pos_ < total) ? (total - pos_) : 0;
+        if ((size_t)celt <= avail) {
+            pos_ += celt;
+            pthread_mutex_unlock(&mu_);
+            return S_OK;
+        }
+        pos_ = total;
+        pthread_mutex_unlock(&mu_);
+        return S_FALSE;
+    }
+    HRESULT WINAPI Reset() override
+    {
+        pthread_mutex_lock(&mu_);
+        pos_ = 0;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI Clone(IEnumVARIANT_ **ppEnum) override
+    {
+        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
+        *ppEnum = nullptr;
+        pthread_mutex_lock(&mu_);
+        size_t cur = pos_;
+        pthread_mutex_unlock(&mu_);
+        auto *cl = new (std::nothrow) ScriptModuleEnum(coll_, cur);
+        if (!cl) return E_OUTOFMEMORY;
+        *ppEnum = cl;
+        return S_OK;
+    }
+};
+
+HRESULT WINAPI ScriptModuleCollectionObj::get__NewEnum(IUnknown **pp)
+{
+    if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+    *pp = nullptr;
+    auto *en = new (std::nothrow) ScriptModuleEnum(this, 0);
+    if (!en) return E_OUTOFMEMORY;
+    *pp = en;
+    return S_OK;
+}
 
 class ScriptErrorObj final : public IScriptError_ {
     LONG refs_ = 1;

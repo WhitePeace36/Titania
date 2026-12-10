@@ -412,15 +412,32 @@ public:
         for (auto &i : items) { wic_pv_clear(&i.schema); wic_pv_clear(&i.id); wic_pv_clear(&i.value); }
         items.clear();
     }
+    void init_defaults()
+    {
+        if (fmt == GUID_MetadataFormatChunktIME) {
+            auto add_w = [&](const char *name, PROPVARIANT v) {
+                wic_item it; memset(&it, 0, sizeof it);
+                WCHAR w[32]; int k = 0; for (; name[k] && k < 31; k++) w[k] = (WCHAR)name[k]; w[k] = 0;
+                it.id = wic_pv_wstr(w); it.value = v; items.push_back(it);
+            };
+            add_w("Year", wic_pv_ui(VT_UI2, 0)); add_w("Month", wic_pv_ui(VT_UI1, 1));
+            add_w("Day", wic_pv_ui(VT_UI1, 1)); add_w("Hour", wic_pv_ui(VT_UI1, 0));
+            add_w("Minute", wic_pv_ui(VT_UI1, 0)); add_w("Second", wic_pv_ui(VT_UI1, 0));
+        }
+    }
     HRESULT load_stream(IStream_ *s, const GUID *pv, DWORD opts)
     {
-        if (!s) return E_INVALIDARG;
+        persist_opts = opts;
+        vendor = pv ? *pv : GUID_VendorMicrosoft;
+        clear_items();
+        if (!s) {
+            if (stream) { stream->Release(); stream = nullptr; }
+            init_defaults();
+            return S_OK;
+        }
         s->AddRef();
         if (stream) stream->Release();
-        stream = s;
-        persist_opts = opts;
-        vendor = pv ? *pv : GUID{};
-        clear_items();
+        stream = (opts & 0x00010000u /* WICPersistOptionNoCacheStream */) ? (s->Release(), nullptr) : s;
         /* Read from current stream position up to 16 MiB cap (untrusted input) */
         std::vector<BYTE> buf;
         BYTE tmp[4096];
@@ -1424,11 +1441,14 @@ static const MetaHandlerDef meta_handlers[] = {
 
 static MetaReader *make_handler(const MetaHandlerDef *h)
 {
-    MetaReader *r = new MetaReader();
+    MetaReader *r = new (std::nothrow) MetaReader();
+    if (!r) return nullptr;
     r->fmt = *h->fmt;
     r->clsid = *h->clsid;
     r->has_clsid = true;
     r->is_writer = h->writer;
+    r->vendor = GUID_VendorMicrosoft;
+    if (!h->writer) r->init_defaults();
     return r;
 }
 
@@ -1666,6 +1686,7 @@ HRESULT wic_create_metadata_reader_from_container(const GUID *container, const G
         found = &meta_handlers[0];   /* Unknown */
     }
     MetaReader *r = make_handler(found);
+    if (!r) return E_OUTOFMEMORY;
     HRESULT hr = r->load_stream(s, vendor, opts & 0xffffu);
     if (FAILED(hr)) { r->Release(); return hr; }
     *out = r;
@@ -1686,7 +1707,9 @@ HRESULT wic_create_metadata_writer(const GUID *fmt, const GUID *vendor, DWORD op
             if (h.writer && *h.clsid == CLSID_WICUnknownMetadataWriter) { found = &h; break; }
     }
     if (!found) return WINCODEC_ERR_COMPONENTNOTFOUND;
-    *out = make_handler(found);
+    MetaReader *w = make_handler(found);
+    if (!w) return E_OUTOFMEMORY;
+    *out = w;
     return S_OK;
 }
 
@@ -1700,6 +1723,7 @@ HRESULT wic_create_metadata_writer_from_reader(IWICMetadataReader_ *r, const GUI
     IWICMetadataWriter_ *w = nullptr;
     hr = wic_create_metadata_writer(&fmt, vendor, 0, &w);
     if (FAILED(hr)) return hr;
+    if (fmt != GUID_MetadataFormatUnknown) static_cast<MetaReader *>(w)->fmt = fmt;
     UINT cnt = 0;
     if (SUCCEEDED(r->GetCount(&cnt))) {
         for (UINT i = 0; i < cnt; i++) {

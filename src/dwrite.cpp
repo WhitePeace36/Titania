@@ -372,6 +372,7 @@ void build_system(void)
         for (int fi : std::vector<int>(c->families[target].fonts)) {
             FontEntry e = c->fonts[fi];
             e.family = W(wf); e.family_idx = fam_idx;
+            e.full_name = (e.weight == 400 && e.style == 0 && e.stretch == 5) ? e.family : (e.family + u" " + e.face_name);
             alias.fonts.push_back((int)c->fonts.size());
             c->fonts.push_back(e);
         }

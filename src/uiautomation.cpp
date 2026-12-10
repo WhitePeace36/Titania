@@ -669,17 +669,21 @@ static DWORD uia_current_pid()
     return fn ? fn() : (DWORD)getpid();
 }
 
-static BSTR format_provider_description(HWND hwnd, const WCHAR *raw_desc)
+static BSTR format_provider_description(HWND hwnd, const WCHAR *raw_desc,
+                                 const WCHAR *raw_nc = nullptr, const WCHAR *raw_hwnd = nullptr)
 {
-    std::u16string desc;
-    if (raw_desc) {
-        size_t len = 0;
-        if (tt_safe_wcsnlen(raw_desc, 1024, &len) && len > 0)
-            desc.assign(reinterpret_cast<const char16_t *>(raw_desc), len);
-    }
+    auto clean_desc = [](const WCHAR *raw, const char16_t *fallback) -> std::u16string {
+        std::u16string d;
+        if (raw) {
+            size_t len = 0;
+            if (tt_safe_wcsnlen(raw, 1024, &len) && len > 0)
+                d.assign(reinterpret_cast<const char16_t *>(raw), len);
+        }
+        return d.empty() ? std::u16string(fallback) : d;
+    };
+    std::u16string desc = clean_desc(raw_desc, u"Provider");
     if (desc.size() >= 5 && desc.compare(0, 5, u"[pid:") == 0)
         return tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(desc.data()), (UINT)desc.size());
-    if (desc.empty()) desc = u"Provider";
     DWORD pid = 0;
     if (hwnd) {
         typedef DWORD (WINAPI *gwtp_t)(HWND, DWORD *);
@@ -696,7 +700,11 @@ static BSTR format_provider_description(HWND hwnd, const WCHAR *raw_desc)
     if (hwnd) {
         out += u"Main:";
         out += desc;
-        out += u" (unmanaged:titania);Nonclient:Nonclient (unmanaged:titania);Hwnd(parent link):Hwnd (unmanaged:titania)]";
+        out += u" (unmanaged:titania);Nonclient:";
+        out += clean_desc(raw_nc, u"Nonclient");
+        out += u" (unmanaged:titania);Hwnd(parent link):";
+        out += clean_desc(raw_hwnd, u"Hwnd");
+        out += u" (unmanaged:titania)]";
     } else {
         out += u"Main(parent link):";
         out += desc;
@@ -732,6 +740,13 @@ HRESULT sa_put_elem(SAFEARRAY *psa, LONG *idx, void *val)
     typedef HRESULT (WINAPI *fn_t)(SAFEARRAY *, LONG *, void *);
     static void *s_;
     auto fn = (fn_t)tt_cached_builtin(&s_, "oleaut32", "SafeArrayPutElement");
+    return fn ? fn(psa, idx, val) : E_FAIL;
+}
+HRESULT sa_get_elem(SAFEARRAY *psa, LONG *idx, void *val)
+{
+    typedef HRESULT (WINAPI *fn_t)(SAFEARRAY *, LONG *, void *);
+    static void *s_;
+    auto fn = (fn_t)tt_cached_builtin(&s_, "oleaut32", "SafeArrayGetElement");
     return fn ? fn(psa, idx, val) : E_FAIL;
 }
 HRESULT sa_get_lbound(SAFEARRAY *psa, UINT dim, LONG *out)
@@ -1044,13 +1059,23 @@ class UiaNode final : public tt::IUnknown {
 public:
     LONG refs_ = 1;
     ProviderHolder *prov_holder = nullptr;
+    ProviderHolder *nc_holder = nullptr;
+    ProviderHolder *hwnd_holder = nullptr;
     HWND hwnd = nullptr;
+    HWND nav_parent_hwnd = nullptr;
+    int nav_parent_layer = -1;
     uint64_t uid = 0;
     bool disconnected = false;
+    bool prov_is_base_hwnd = false;
 
-    UiaNode(IRawElementProviderSimple_ *p, HWND h) : hwnd(h)
+    UiaNode(IRawElementProviderSimple_ *p, HWND h,
+            IRawElementProviderSimple_ *nc_p = nullptr, IRawElementProviderSimple_ *hw_p = nullptr,
+            bool is_base_hwnd = false)
+        : hwnd(h), prov_is_base_hwnd(is_base_hwnd)
     {
-        if (p) prov_holder = new ProviderHolder(p);
+        if (p) prov_holder = new (std::nothrow) ProviderHolder(p);
+        if (nc_p) nc_holder = new (std::nothrow) ProviderHolder(nc_p);
+        if (hw_p) hwnd_holder = new (std::nothrow) ProviderHolder(hw_p);
         pthread_mutex_lock(&g_uia_lock);
         uid = g_next_node_id++;
         g_live_nodes.insert(this);
@@ -1059,12 +1084,10 @@ public:
 
     ~UiaNode()
     {
-        /* Caller (Release / tt_UiaNodeRelease) has already erased from g_live_nodes and released prov_holder */
-        if (prov_holder) {
-            ProviderHolder *old = prov_holder;
-            prov_holder = nullptr;
-            old->release();
-        }
+        /* Caller (Release / tt_UiaNodeRelease) has already erased from g_live_nodes and released holders */
+        if (prov_holder) { ProviderHolder *o = prov_holder; prov_holder = nullptr; o->release(); }
+        if (nc_holder) { ProviderHolder *o = nc_holder; nc_holder = nullptr; o->release(); }
+        if (hwnd_holder) { ProviderHolder *o = hwnd_holder; hwnd_holder = nullptr; o->release(); }
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1080,22 +1103,72 @@ public:
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
-        ProviderHolder *old = nullptr;
+        ProviderHolder *old = nullptr, *old_nc = nullptr, *old_hw = nullptr;
         pthread_mutex_lock(&g_uia_lock);
         LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         if (r == 0) {
             g_live_nodes.erase(this);
-            old = prov_holder;
-            prov_holder = nullptr;
+            old = prov_holder; prov_holder = nullptr;
+            old_nc = nc_holder; nc_holder = nullptr;
+            old_hw = hwnd_holder; hwnd_holder = nullptr;
         }
         pthread_mutex_unlock(&g_uia_lock);
         if (r == 0) {
             if (old) old->release();
+            if (old_nc) old_nc->release();
+            if (old_hw) old_hw->release();
             delete this;
         }
         return (ULONG)r;
     }
 };
+
+IRawElementProviderSimple_ *invoke_provider_callback(HWND hwnd, int prov_type)
+{
+    UiaProviderCallback_ cb = nullptr;
+    pthread_mutex_lock(&g_uia_lock);
+    cb = g_provider_callback;
+    pthread_mutex_unlock(&g_uia_lock);
+    if (!cb || !hwnd) return nullptr;
+    SAFEARRAY *sa = cb(hwnd, prov_type);
+    if (!sa) return nullptr;
+    tt::IUnknown *unk = nullptr;
+    LONG idx = 0;
+    IRawElementProviderSimple_ *res = nullptr;
+    if (sa_get_elem(sa, &idx, &unk) == S_OK && unk) {
+        unk->QueryInterface(IID_IRawElementProviderSimple_, (void **)&res);
+        unk->Release();
+    }
+    sa_destroy(sa);
+    return res;
+}
+
+void snapshot_node_extra_providers(UiaNode *node, IRawElementProviderSimple_ **out_nc,
+                                   IRawElementProviderSimple_ **out_hw, HWND *out_parent_hwnd, int *out_parent_layer)
+{
+    if (out_nc) *out_nc = nullptr;
+    if (out_hw) *out_hw = nullptr;
+    if (out_parent_hwnd) *out_parent_hwnd = nullptr;
+    if (out_parent_layer) *out_parent_layer = -1;
+    if (!node) return;
+    ProviderHolder *hn = nullptr, *hh = nullptr;
+    pthread_mutex_lock(&g_uia_lock);
+    if (!node->disconnected) {
+        if (out_nc && node->nc_holder) { hn = node->nc_holder; hn->add_ref(); }
+        if (out_hw && node->hwnd_holder) { hh = node->hwnd_holder; hh->add_ref(); }
+    }
+    if (out_parent_hwnd) *out_parent_hwnd = node->nav_parent_hwnd;
+    if (out_parent_layer) *out_parent_layer = node->nav_parent_layer;
+    pthread_mutex_unlock(&g_uia_lock);
+    if (hn) {
+        if (hn->prov) { hn->prov->AddRef(); *out_nc = hn->prov; }
+        hn->release();
+    }
+    if (hh) {
+        if (hh->prov) { hh->prov->AddRef(); *out_hw = hh->prov; }
+        hh->release();
+    }
+}
 
 UiaNode *acquire_node(void *huianode)
 {
@@ -1792,41 +1865,100 @@ bool eval_condition(void *huianode, const UiaCondition_ *cond, int depth)
 }
 
 /* Navigate one step from a HUIANODE, returning a newly AddRef'd HUIANODE or nullptr */
+static void *try_frag_nav(IRawElementProviderSimple_ *p, int dir, HWND parent_hwnd, int parent_layer)
+{
+    if (!p) return nullptr;
+    IRawElementProviderFragment_ *frag = nullptr;
+    if (p->QueryInterface(IID_IRawElementProviderFragment_, (void **)&frag) != S_OK || !frag) return nullptr;
+    IRawElementProviderFragment_ *next_frag = nullptr;
+    HRESULT hr = frag->Navigate(dir, &next_frag);
+    frag->Release();
+    if (hr != S_OK || !next_frag) return nullptr;
+    IRawElementProviderSimple_ *next_simple = nullptr;
+    hr = next_frag->QueryInterface(IID_IRawElementProviderSimple_, (void **)&next_simple);
+    next_frag->Release();
+    if (hr != S_OK || !next_simple) return nullptr;
+    void *out_node = nullptr;
+    tt_UiaNodeFromProvider(next_simple, &out_node);
+    next_simple->Release();
+    if (out_node && parent_hwnd && parent_layer >= 0) {
+        UiaNode *un = static_cast<UiaNode *>(out_node);
+        pthread_mutex_lock(&g_uia_lock);
+        un->nav_parent_hwnd = parent_hwnd;
+        un->nav_parent_layer = parent_layer;
+        pthread_mutex_unlock(&g_uia_lock);
+    }
+    return out_node;
+}
+
 void *navigate_one_step(void *huianode, int dir)
 {
     UiaNode *node = acquire_node(huianode);
     if (!node) return nullptr;
-    IRawElementProviderSimple_ *prov = nullptr;
-    HWND hwnd = nullptr;
+    IRawElementProviderSimple_ *prov = nullptr, *nc_p = nullptr, *hw_p = nullptr;
+    HWND hwnd = nullptr, parent_hwnd = nullptr;
+    int parent_layer = -1;
     bool disc = false;
     snapshot_node_provider(node, &prov, &hwnd, &disc);
+    snapshot_node_extra_providers(node, &nc_p, &hw_p, &parent_hwnd, &parent_layer);
+    bool prov_is_hw = node->prov_is_base_hwnd;
     node->Release();
-    if (disc) { if (prov) prov->Release(); return nullptr; }
+    if (disc) {
+        if (prov) prov->Release();
+        if (nc_p) nc_p->Release();
+        if (hw_p) hw_p->Release();
+        return nullptr;
+    }
 
-    IRawElementProviderFragment_ *frag = nullptr;
-    if (prov && prov->QueryInterface(IID_IRawElementProviderFragment_, (void **)&frag) == S_OK && frag) {
-        IRawElementProviderFragment_ *next_frag = nullptr;
-        HRESULT hr = frag->Navigate(dir, &next_frag);
-        frag->Release();
-        if (hr == S_OK && next_frag) {
-            IRawElementProviderSimple_ *next_simple = nullptr;
-            hr = next_frag->QueryInterface(IID_IRawElementProviderSimple_, (void **)&next_simple);
-            next_frag->Release();
-            if (prov) prov->Release();
-            if (hr == S_OK && next_simple) {
-                void *out_node = nullptr;
-                tt_UiaNodeFromProvider(next_simple, &out_node);
-                next_simple->Release();
-                return out_node;
+    void *res = nullptr;
+    if ((dir == Nav_FirstChild || dir == Nav_LastChild) && (hw_p || nc_p)) {
+        IRawElementProviderSimple_ *layers[3] = {
+            hw_p ? hw_p : (prov_is_hw ? prov : nullptr),
+            nc_p,
+            prov_is_hw ? nullptr : prov
+        };
+        if (dir == Nav_FirstChild) {
+            for (int L = 0; L < 3 && !res; ++L) res = try_frag_nav(layers[L], Nav_FirstChild, hwnd, L);
+        } else {
+            for (int L = 2; L >= 0 && !res; --L) res = try_frag_nav(layers[L], Nav_LastChild, hwnd, L);
+        }
+        if (prov) prov->Release();
+        if (nc_p) nc_p->Release();
+        if (hw_p) hw_p->Release();
+        if (res) return res;
+    } else {
+        res = try_frag_nav(prov, dir, (dir == Nav_NextSibling || dir == Nav_PreviousSibling) ? parent_hwnd : nullptr,
+                           (dir == Nav_NextSibling || dir == Nav_PreviousSibling) ? parent_layer : -1);
+        if (prov) prov->Release();
+        if (nc_p) nc_p->Release();
+        if (hw_p) hw_p->Release();
+        if (res) return res;
+
+        /* Cross multi-provider sibling layer boundary (Hwnd -> Nonclient -> Main, or reverse) */
+        if ((dir == Nav_NextSibling || dir == Nav_PreviousSibling) && parent_hwnd && parent_layer >= 0 && is_valid_hwnd(parent_hwnd)) {
+            int step = (dir == Nav_NextSibling) ? 1 : -1;
+            int child_dir = (dir == Nav_NextSibling) ? Nav_FirstChild : Nav_LastChild;
+            for (int L = parent_layer + step; L >= 0 && L <= 2 && !res; L += step) {
+                IRawElementProviderSimple_ *lp = nullptr;
+                if (L == 0) lp = invoke_provider_callback(parent_hwnd, 0 /* ProviderType_BaseHwnd */);
+                else if (L == 1) lp = invoke_provider_callback(parent_hwnd, 2 /* ProviderType_NonClientArea */);
+                else {
+                    lp = query_hwnd_server_provider(parent_hwnd);
+                    if (!lp) lp = invoke_provider_callback(parent_hwnd, 1 /* ProviderType_Proxy */);
+                }
+                if (lp) {
+                    res = try_frag_nav(lp, child_dir, parent_hwnd, L);
+                    lp->Release();
+                }
             }
-            return nullptr;
+            if (res) return res;
         }
     }
-    if (prov) prov->Release();
 
     /* Fallback to HWND tree if we have an HWND */
     if (hwnd && is_valid_hwnd(hwnd)) {
-        UiaHwndHostProvider *hp = new UiaHwndHostProvider(hwnd);
+        UiaHwndHostProvider *hp = new (std::nothrow) UiaHwndHostProvider(hwnd);
+        if (!hp) return nullptr;
         IRawElementProviderFragment_ *hfrag = nullptr;
         void *out_node = nullptr;
         if (hp->QueryInterface(IID_IRawElementProviderFragment_, (void **)&hfrag) == S_OK && hfrag) {
@@ -3777,14 +3909,23 @@ static WINAPI HRESULT tt_UiaNodeFromHandle(HWND hwnd, void **huianode)
     *huianode = nullptr;
     if (!is_valid_hwnd(hwnd)) return E_INVALIDARG;
 
-    IRawElementProviderSimple_ *prov = query_hwnd_server_provider(hwnd);
-    if (!prov) {
-        HRESULT hr = tt_UiaHostProviderFromHwnd(hwnd, &prov);
-        if (hr < 0 || !prov) return hr < 0 ? hr : E_FAIL;
+    IRawElementProviderSimple_ *main_p = query_hwnd_server_provider(hwnd);
+    if (!main_p) main_p = invoke_provider_callback(hwnd, 1 /* ProviderType_Proxy */);
+    IRawElementProviderSimple_ *hwnd_p = invoke_provider_callback(hwnd, 0 /* ProviderType_BaseHwnd */);
+    IRawElementProviderSimple_ *nc_p = invoke_provider_callback(hwnd, 2 /* ProviderType_NonClientArea */);
+    if (!main_p && !hwnd_p) {
+        HRESULT hr = tt_UiaHostProviderFromHwnd(hwnd, &hwnd_p);
+        if (hr < 0 || !hwnd_p) {
+            if (nc_p) nc_p->Release();
+            return hr < 0 ? hr : E_FAIL;
+        }
     }
 
-    UiaNode *node = new (std::nothrow) UiaNode(prov, hwnd);
-    prov->Release();
+    UiaNode *node = new (std::nothrow) UiaNode(main_p ? main_p : hwnd_p, hwnd,
+                                               nc_p, main_p ? hwnd_p : nullptr, !main_p);
+    if (main_p) main_p->Release();
+    if (hwnd_p) hwnd_p->Release();
+    if (nc_p) nc_p->Release();
     if (!node) return E_OUTOFMEMORY;
     *huianode = static_cast<void *>(node);
     return S_OK;
@@ -3803,7 +3944,7 @@ static WINAPI BOOL tt_UiaNodeRelease(void *huianode)
 {
     if (!huianode) return FALSE;
     UiaNode *cand = static_cast<UiaNode *>(huianode);
-    ProviderHolder *old = nullptr;
+    ProviderHolder *old = nullptr, *old_nc = nullptr, *old_hw = nullptr;
     bool found = false;
     bool destroy = false;
     pthread_mutex_lock(&g_uia_lock);
@@ -3811,8 +3952,9 @@ static WINAPI BOOL tt_UiaNodeRelease(void *huianode)
         found = true;
         if (__atomic_sub_fetch(&cand->refs_, 1, __ATOMIC_ACQ_REL) == 0) {
             g_live_nodes.erase(cand);
-            old = cand->prov_holder;
-            cand->prov_holder = nullptr;
+            old = cand->prov_holder; cand->prov_holder = nullptr;
+            old_nc = cand->nc_holder; cand->nc_holder = nullptr;
+            old_hw = cand->hwnd_holder; cand->hwnd_holder = nullptr;
             destroy = true;
         }
     }
@@ -3820,6 +3962,8 @@ static WINAPI BOOL tt_UiaNodeRelease(void *huianode)
     if (!found) return FALSE;
     if (destroy) {
         if (old) old->release();
+        if (old_nc) old_nc->release();
+        if (old_hw) old_hw->release();
         delete cand;
     }
     return TRUE;
@@ -3857,26 +4001,45 @@ static WINAPI HRESULT tt_UiaGetPropertyValue(void *huianode, int prop_id, VARIAN
     UiaNode *node = acquire_node(huianode);
     if (!node) return E_INVALIDARG;
 
-    IRawElementProviderSimple_ *prov = nullptr;
+    IRawElementProviderSimple_ *prov = nullptr, *nc_p = nullptr, *hw_p = nullptr;
     HWND hwnd = nullptr;
     bool disc = false;
     snapshot_node_provider(node, &prov, &hwnd, &disc);
+    if (prop_id == PROP_ProviderDescription)
+        snapshot_node_extra_providers(node, &nc_p, &hw_p, nullptr, nullptr);
     uint64_t uid = node->uid;
     node->Release();
 
     if (disc) {
         if (prov) prov->Release();
+        if (nc_p) nc_p->Release();
+        if (hw_p) hw_p->Release();
         return UIA_E_ELEMENTNOTAVAILABLE_;
     }
 
     VARIANT res = {};
     HRESULT hr = get_provider_property(prov, hwnd, prop_id, &res);
     if (hr == S_OK && prop_id == PROP_ProviderDescription) {
-        BSTR formatted = format_provider_description(hwnd, res.vt == VT_BSTR ? res.bstrVal : nullptr);
+        VARIANT nc_v = {}, hw_v = {};
+        tt_VariantInit(&nc_v);
+        tt_VariantInit(&hw_v);
+        if (nc_p) nc_p->GetPropertyValue(PROP_ProviderDescription, &nc_v);
+        if (hw_p) hw_p->GetPropertyValue(PROP_ProviderDescription, &hw_v);
+        BSTR formatted = format_provider_description(hwnd,
+                                                     res.vt == VT_BSTR ? res.bstrVal : nullptr,
+                                                     nc_v.vt == VT_BSTR ? nc_v.bstrVal : nullptr,
+                                                     hw_v.vt == VT_BSTR ? hw_v.bstrVal : nullptr);
+        tt_VariantClear(&nc_v);
+        tt_VariantClear(&hw_v);
         tt_VariantClear(&res);
+        if (nc_p) nc_p->Release();
+        if (hw_p) hw_p->Release();
         if (!formatted) { if (prov) prov->Release(); return E_OUTOFMEMORY; }
         res.vt = VT_BSTR;
         res.bstrVal = formatted;
+    } else {
+        if (nc_p) nc_p->Release();
+        if (hw_p) hw_p->Release();
     }
     if (hr == S_OK && res.vt == VT_EMPTY && prop_id == PROP_RuntimeId) {
         SAFEARRAY *sa = nullptr;
@@ -4204,6 +4367,14 @@ static WINAPI HRESULT tt_UiaDisconnectProvider(IRawElementProviderSimple_ *elpro
             n->prov_holder = nullptr;
             n->disconnected = true;
         }
+        if (n->nc_holder && n->nc_holder->prov == elprov) {
+            to_release.push_back(n->nc_holder);
+            n->nc_holder = nullptr;
+        }
+        if (n->hwnd_holder && n->hwnd_holder->prov == elprov) {
+            to_release.push_back(n->hwnd_holder);
+            n->hwnd_holder = nullptr;
+        }
     }
     for (auto &kv : g_events) {
         if (kv.second && kv.second->root_prov_holder && kv.second->root_prov_holder->prov == elprov) {
@@ -4225,10 +4396,9 @@ static WINAPI HRESULT tt_UiaDisconnectAllProviders(void)
         if (e.holder) to_release.push_back(e.holder);
     g_lres_table.clear();
     for (UiaNode *n : g_live_nodes) {
-        if (n->prov_holder) {
-            to_release.push_back(n->prov_holder);
-            n->prov_holder = nullptr;
-        }
+        if (n->prov_holder) { to_release.push_back(n->prov_holder); n->prov_holder = nullptr; }
+        if (n->nc_holder) { to_release.push_back(n->nc_holder); n->nc_holder = nullptr; }
+        if (n->hwnd_holder) { to_release.push_back(n->hwnd_holder); n->hwnd_holder = nullptr; }
         n->disconnected = true;
     }
     for (auto &kv : g_events) {

@@ -3079,6 +3079,17 @@ static XmlElemObj *build_xml_elem(xmlNodePtr node)
             el->set_attr_direct(ak, av16);
         }
         for (xmlNodePtr c = node->children; c; c = c->next) {
+            if (c->type == XML_PI_NODE) {
+                std::u16string ptag = c->name ? ascii_upper_u16(utf8_to_u16((const char *)c->name, strlen((const char *)c->name))) : u"";
+                auto *pi = new (std::nothrow) XmlElemObj(5 /* XMLELEMTYPE_PI */, ptag);
+                if (pi) { el->append_child_owned(pi); pi->Release(); }
+                if (c->content && c->content[0]) {
+                    std::u16string ptxt = utf8_to_u16((const char *)c->content, strlen((const char *)c->content));
+                    auto *tx = new (std::nothrow) XmlElemObj(1 /* XMLELEMTYPE_TEXT */, u"");
+                    if (tx) { tx->set_text_direct(ptxt); el->append_child_owned(tx); tx->Release(); }
+                }
+                continue;
+            }
             XmlElemObj *ce = build_xml_elem(c);
             if (ce) { el->append_child_owned(ce); ce->Release(); }
         }

@@ -1181,7 +1181,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             std::string s = variant_string(type);
             static const char *const names[] = { "", "element", "attribute", "text", "cdatasection", "entityreference", "", "processinginstruction", "comment", "", "", "documentfragment" };
             t.vt = VT_I4; t.lVal = 0;
-            for (int i = 1; i < 12; i++) if (s == names[i]) t.lVal = i;
+            for (int i = 1; i < 12; i++) if (names[i][0] && !strcasecmp(s.c_str(), names[i])) t.lVal = i;
         }
         std::string n = utf8(name), u = utf8(uri);
         LOCK;

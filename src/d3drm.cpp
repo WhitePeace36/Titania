@@ -3942,7 +3942,6 @@ public:
     HRESULT init_impl(tt::IUnknown *dev, tt::IUnknown *cam, DWORD x, DWORD y, DWORD w, DWORD h)
     {
         if (!dev || !cam) return D3DRMERR_BADOBJECT_;
-        if (!w || !h) return D3DRMERR_BADVALUE_;
         ComBox<tt::IUnknown> nc = retain_com(cam), nd, od, oc;
         if (!nc) return E_OUTOFMEMORY;
         bool attached_dev = false;
