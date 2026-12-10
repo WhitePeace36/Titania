@@ -3750,13 +3750,17 @@ public:
         ULONG_PTR total = 0;
         for (int iter = 0; iter < 1024; iter++) {
             ULONG_PTR got = 0;
-            ULONG_PTR *rgh = nullptr;
+            ULONG_PTR hrow_buf[64] = {};
+            ULONG_PTR *rgh = hrow_buf;
             HRESULT hr = loc->GetRowsAt(0, ch, 1, &first_bm, (intptr_t)total, 64, &got, &rgh);
-            if (hr < 0 || got == 0) break;
+            if (hr < 0 || got == 0) {
+                if (rgh && rgh != hrow_buf) tt_heap_free(rgh);
+                break;
+            }
             total += got;
             if (rgh) {
                 loc->ReleaseRows(got, rgh, nullptr, nullptr, nullptr);
-                tt_heap_free(rgh);
+                if (rgh != hrow_buf) tt_heap_free(rgh);
             }
             if (hr == DB_S_ENDOFROWSET_ || got < 64) break;
         }

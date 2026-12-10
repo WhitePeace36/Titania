@@ -626,13 +626,43 @@ public:
         DWORD n;
         HRESULT hr = get32((IStream *)stm, &n);
         if (hr < 0) return hr;
-        if (!n || n > 0xFFFFF) return E_INVALIDARG;
+        if (n > 0xFFFFF) return E_INVALIDARG;
         count = n;
         return S_OK;
     }
     HRESULT WINAPI Save(void *stm, BOOL) override { return put32((IStream *)stm, count); }
+    HRESULT WINAPI GetSizeMax(ULONGLONG *n) override { if (!n) return E_POINTER; *n = 20; return S_OK; }
     HRESULT WINAPI BindToObject(IBindCtx *, IMoniker *, const GUID &, void **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI BindToStorage(IBindCtx *, IMoniker *, const GUID &, void **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI ComposeWith(IMoniker *right, BOOL only_not_generic, IMoniker **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (!right) return E_INVALIDARG;
+        if (only_not_generic) return MK_E_NEEDGENERIC;
+        return make_composite(static_cast<IMoniker *>(this), right, out);
+    }
+    HRESULT WINAPI CommonPrefixWith(IMoniker *other, IMoniker **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (!other) return E_INVALIDARG;
+        AntiMoniker *o = ours<AntiMoniker>(other);
+        if (!o) return MK_E_NOPREFIX;
+        if (count == o->count) { AddRef(); *out = static_cast<IMoniker *>(this); return MK_S_US; }
+        if (count < o->count) { AddRef(); *out = static_cast<IMoniker *>(this); return MK_S_ME; }
+        other->AddRef(); *out = other; return MK_S_HIM;
+    }
+    HRESULT WINAPI RelativePathTo(IMoniker *other, IMoniker **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (!other) return E_INVALIDARG;
+        other->AddRef();
+        *out = other;
+        return MK_S_HIM;
+    }
+    HRESULT WINAPI GetTimeOfLastChange(IBindCtx *, IMoniker *, void *) override { return E_NOTIMPL; }
     HRESULT WINAPI IsEqual(IMoniker *other) override
     {
         if (!other) return E_INVALIDARG;

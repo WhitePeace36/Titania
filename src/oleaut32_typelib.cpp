@@ -775,7 +775,36 @@ HRESULT TypeLibImpl::ref_info(HREFTYPE h, ITypeInfo **out, int depth)
     LCID lcid = (LCID)rd.i32(fi + 4);
     uint32_t ver = (uint32_t)rd.i32(fi + 8);
     ITypeLib *other = nullptr;
-    HRESULT hr = libid == L.guid ? (AddRef(), other = this, S_OK) : load_reg_typelib(libid, (WORD)ver, (WORD)(ver >> 16), lcid, &other);
+    HRESULT hr = S_OK;
+    if (libid == L.guid) {
+        AddRef();
+        other = this;
+    } else {
+        WORD ma = (WORD)ver, mi = (WORD)(ver >> 16);
+        {
+            tt::ScopedLock l(cache_lock);
+            TypeLibImpl *fallback = nullptr;
+            for (TypeLibImpl *c = cache_head; c; c = c->next) {
+                if (!(c->L.guid == libid) || c->L.major != ma || c->L.minor != mi) continue;
+                if (c->L.lcid == lcid) {
+                    LONG r = __atomic_load_n(&c->refs, __ATOMIC_ACQUIRE);
+                    while (r > 0 && !__atomic_compare_exchange_n(&c->refs, &r, r + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+                    if (r > 0) { other = c; break; }
+                } else if (!fallback && __atomic_load_n(&c->refs, __ATOMIC_ACQUIRE) > 0) {
+                    fallback = c;
+                }
+            }
+            if (!other && fallback) {
+                LONG r = __atomic_load_n(&fallback->refs, __ATOMIC_ACQUIRE);
+                while (r > 0 && !__atomic_compare_exchange_n(&fallback->refs, &r, r + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+                if (r > 0) other = fallback;
+            }
+        }
+        if (!other) {
+            hr = load_reg_typelib(libid, ma, mi, lcid, &other);
+            if (hr == TYPE_E_LIBNOTREGISTERED) hr = TYPE_E_CANTLOADLIBRARY;
+        }
+    }
     if (hr < 0) return hr;
     if (flags & 0x10000) {   /* oGuid: the type's GUID */
         GUID g;
@@ -1440,7 +1469,16 @@ HRESULT resolve(ITypeInfo *owner, const TYPEDESC &td, RType &r, int depth = 0, I
     ref->Release();
     return hr;
 }
-struct Slot { VARIANT v, tmp; tt::IUnknown *qi; };
+struct Slot {
+    VARIANT v, tmp;
+    tt::IUnknown *qi;
+    tt::IUnknown *iface_cell;
+    tt::IUnknown *iface_in;
+    tt::IUnknown **iface_wb;
+    bool iface_in_flag;
+    bool iface_out_flag;
+    bool iface_want_disp;
+};
 /* the IUnknown in v (by value or by reference; empty and null: none) */
 bool unk_of(const VARIANT *v, tt::IUnknown **u)
 {
@@ -1459,7 +1497,7 @@ HRESULT change(VARIANT *dst, const VARIANT *src, VARTYPE vt)
     return tt_VariantChangeType(dst, src, 0, vt);
 }
 /* one argument of the parameter type td from the caller's sv */
-HRESULT coerce(ITypeInfo *owner, const TYPEDESC &td, VARIANT *sv, Slot &s, VARTYPE &vt, bool own)
+HRESULT coerce(ITypeInfo *owner, const TYPEDESC &td, USHORT pflags, VARIANT *sv, Slot &s, VARTYPE &vt, bool own)
 {
     RType r;
     HRESULT hr;
@@ -1486,7 +1524,35 @@ HRESULT coerce(ITypeInfo *owner, const TYPEDESC &td, VARIANT *sv, Slot &s, VARTY
                 s.v.byref = rs->rec.pvRecord;
                 return S_OK;
             }
-            if (sv->vt == (VT_BYREF | want) || (r.iface && (sv->vt == (VT_BYREF | VT_UNKNOWN) || sv->vt == (VT_BYREF | VT_DISPATCH)))) { s.v.byref = sv->byref; return S_OK; }
+            if (r.iface && (sv->vt == (VT_BYREF | VT_UNKNOWN) || sv->vt == (VT_BYREF | VT_DISPATCH))) {
+                bool same_iid = (r.iid == IID_IUnknown && sv->vt == (VT_BYREF | VT_UNKNOWN)) ||
+                                (r.iid == IID_IDispatch_ && sv->vt == (VT_BYREF | VT_DISPATCH));
+                if (same_iid) { s.v.byref = sv->byref; return S_OK; }
+                /* Bridge IFoo ** when caller passed IUnknown** or IDispatch**: QI to r.iid before call so
+                 * a marshaled IUnknown proxy (3-slot ident_vtbl) is never called through a derived vtable. */
+                if (!sv->byref || !tt_mem_writable(sv->byref, sizeof(void *))) return DISP_E_TYPEMISMATCH;
+                bool is_out = (pflags & PARAMFLAG_FOUT) != 0;
+                bool is_in = (pflags & PARAMFLAG_FIN) != 0 || !is_out;
+                tt::IUnknown **caller_pp = (tt::IUnknown **)sv->byref;
+                if (is_in) {
+                    tt::IUnknown *orig = *caller_pp;
+                    if (orig) {
+                        void *orig_vt = nullptr;
+                        if (!tt_mem_readable(orig, sizeof(void *))) return DISP_E_TYPEMISMATCH;
+                        memcpy(&orig_vt, orig, sizeof orig_vt);
+                        if (!orig_vt || !tt_mem_readable(orig_vt, 3 * sizeof(void *))) return DISP_E_TYPEMISMATCH;
+                        if (orig->QueryInterface(r.iid, (void **)&s.iface_cell) < 0) return DISP_E_TYPEMISMATCH;
+                        s.iface_in = s.iface_cell;
+                    }
+                }
+                s.iface_wb = caller_pp;
+                s.iface_in_flag = is_in;
+                s.iface_out_flag = is_out;
+                s.iface_want_disp = (sv->vt == (VT_BYREF | VT_DISPATCH));
+                s.v.byref = &s.iface_cell;
+                return S_OK;
+            }
+            if (sv->vt == (VT_BYREF | want)) { s.v.byref = sv->byref; return S_OK; }
             if (sv->vt == (VT_BYREF | VT_VARIANT) && sv->pvarVal && sv->pvarVal->vt == want) {
                 s.v.byref = want == VT_DECIMAL ? (void *)&sv->pvarVal->decVal : (void *)&sv->pvarVal->llVal;
                 return S_OK;
@@ -1631,7 +1697,18 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
     IRecordInfo *rv_rec = nullptr;   /* a record retval's type (rv.rec.pvRecord: its memory) */
     bool rv_variant = false, has_rv = false;
     HRESULT hr = S_OK;
-    for (size_t a = 0; a < np; a++) { tt_VariantInit(&sl[a].v); tt_VariantInit(&sl[a].tmp); sl[a].qi = nullptr; ptrs[a] = &sl[a].v; }
+    for (size_t a = 0; a < np; a++) {
+        tt_VariantInit(&sl[a].v);
+        tt_VariantInit(&sl[a].tmp);
+        sl[a].qi = nullptr;
+        sl[a].iface_cell = nullptr;
+        sl[a].iface_in = nullptr;
+        sl[a].iface_wb = nullptr;
+        sl[a].iface_in_flag = false;
+        sl[a].iface_out_flag = false;
+        sl[a].iface_want_disp = false;
+        ptrs[a] = &sl[a].v;
+    }
     for (size_t a = 0; a < np && hr >= 0; a++) {
         const Param &p = f->params[a];
         Slot &s = sl[a];
@@ -1665,7 +1742,7 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
             else if (p.flags & (PARAMFLAG_FOPT | PARAMFLAG_FHASDEFAULT)) { missing.vt = VT_ERROR; missing.scode = DISP_E_PARAMNOTFOUND; sv = &missing; }
             else { hr = DISP_E_PARAMNOTOPTIONAL; break; }
         }
-        if ((hr = coerce(ti, p.td, sv, s, vts[a], omitted)) < 0 && argerr && src[a] >= 0) *argerr = (UINT)src[a];
+        if ((hr = coerce(ti, p.td, p.flags, sv, s, vts[a], omitted)) < 0 && argerr && src[a] >= 0) *argerr = (UINT)src[a];
     }
     if (hr >= 0) {
         RType rt;
@@ -1680,7 +1757,36 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
             if (hr >= 0 && (rvt == VT_LPWSTR || rvt == VT_LPSTR)) hr = DISP_E_BADVARTYPE;
         } else if (f->ret.vt == VT_HRESULT) rvt = VT_ERROR;
         VARIANT out; tt_VariantInit(&out);
-        if (hr >= 0) hr = tt_DispCallFunc(inst, (ULONG_PTR)(USHORT)f->oVft, f->callconv, rvt, (UINT)np, vts.data(), ptrs.data(), &out);
+        bool called = false;
+        if (hr >= 0) {
+            called = true;
+            hr = tt_DispCallFunc(inst, (ULONG_PTR)(USHORT)f->oVft, f->callconv, rvt, (UINT)np, vts.data(), ptrs.data(), &out);
+        }
+        if (called) {
+            for (Slot &s : sl) {
+                if (!s.iface_wb) continue;
+                if (s.iface_cell == s.iface_in) {
+                    if (s.iface_in) s.iface_in->Release();
+                } else {
+                    if (s.iface_out_flag) {
+                        if (s.iface_in_flag && *s.iface_wb) (*s.iface_wb)->Release();
+                        *s.iface_wb = nullptr;
+                        if (s.iface_cell) {
+                            const GUID &back_iid = s.iface_want_disp ? IID_IDispatch_ : IID_IUnknown;
+                            tt::IUnknown *wb = nullptr;
+                            if (s.iface_cell->QueryInterface(back_iid, (void **)&wb) >= 0 && wb) *s.iface_wb = wb;
+                            else { s.iface_cell->AddRef(); *s.iface_wb = s.iface_cell; }
+                            s.iface_cell->Release();
+                        }
+                    } else if (s.iface_cell) {
+                        s.iface_cell->Release();
+                    }
+                }
+                s.iface_in = nullptr;
+                s.iface_cell = nullptr;
+                s.iface_wb = nullptr;
+            }
+        }
         if (hr >= 0 && f->ret.vt == VT_HRESULT) {
             if (out.scode < 0) {   /* the method failed: DISP_E_EXCEPTION with its error (and error object) */
                 fill_excepinfo(ei, out.scode);
@@ -1703,7 +1809,11 @@ HRESULT TypeInfoImpl::invoke(void *inst, MEMBERID id, WORD wflags, DISPPARAMS *d
         rv_rec->RecordDestroy(rv.rec.pvRecord);   /* review 164 F6: what a failed callee left in it, too */
         rv_rec->Release();
     }
-    for (Slot &s : sl) { tt_VariantClear(&s.tmp); if (s.qi) s.qi->Release(); }
+    for (Slot &s : sl) {
+        tt_VariantClear(&s.tmp);
+        if (s.qi) s.qi->Release();
+        if (s.iface_in) s.iface_in->Release();
+    }
     return hr;
 }
 
