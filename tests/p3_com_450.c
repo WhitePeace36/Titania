@@ -591,9 +591,14 @@ static void test_ole32(HMODULE ole)
             IOleCache *cache = NULL;
             CHECK(pCDC(NULL, &GUID_NULL, &IID_IOleCache, (void **)&cache) == S_OK && cache, "CreateDataCache failed");
             if (cache) {
+                /* Windows Cache() format/tymed rules: CF_TEXT+HGLOBAL -> CACHE_S_FORMATETC_NOTSUPPORTED (still cached);
+                 * unsupported tymed -> DV_E_TYMED; CF_DIB+HGLOBAL -> S_OK; duplicate -> CACHE_S_SAMECACHE */
                 FORMATETC fe = { CF_TEXT, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
-                DWORD conn = 0;
-                CHECK(cache->lpVtbl->Cache(cache, &fe, 0, &conn) == S_OK && conn != 0, "DataCache::Cache failed");
+                FORMATETC fe_bad = { CF_TEXT, NULL, DVASPECT_CONTENT, -1, TYMED_ISTREAM };
+                DWORD conn = 0, conn2 = 0;
+                CHECK(cache->lpVtbl->Cache(cache, &fe_bad, 0, &conn2) == DV_E_TYMED, "DataCache::Cache bad tymed -> DV_E_TYMED");
+                CHECK(cache->lpVtbl->Cache(cache, &fe, 0, &conn) == CACHE_S_FORMATETC_NOTSUPPORTED && conn != 0, "DataCache::Cache CF_TEXT -> CACHE_S_FORMATETC_NOTSUPPORTED");
+                CHECK(cache->lpVtbl->Cache(cache, &fe, 0, &conn2) == CACHE_S_SAMECACHE && conn2 == conn, "DataCache::Cache duplicate -> CACHE_S_SAMECACHE");
                 HGLOBAL hg = GlobalAlloc(GHND, 16);
                 strcpy((char *)GlobalLock(hg), "hello_cache");
                 GlobalUnlock(hg);
@@ -601,6 +606,9 @@ static void test_ole32(HMODULE ole)
                 med.tymed = TYMED_HGLOBAL;
                 med.hGlobal = hg;
                 CHECK(cache->lpVtbl->SetData(cache, &fe, &med, TRUE) == S_OK, "DataCache::SetData failed");
+                /* Uncached aspect -> OLE_E_BLANK */
+                FORMATETC fe_icon = { CF_TEXT, NULL, DVASPECT_ICON, -1, TYMED_HGLOBAL };
+                CHECK(cache->lpVtbl->SetData(cache, &fe_icon, &med, FALSE) == OLE_E_BLANK, "DataCache::SetData uncached aspect -> OLE_E_BLANK");
                 IDataObject *dobj = NULL;
                 CHECK(cache->lpVtbl->QueryInterface(cache, &IID_IDataObject, (void **)&dobj) == S_OK && dobj, "DataCache QI IDataObject failed");
                 if (dobj) {
@@ -614,26 +622,102 @@ static void test_ole32(HMODULE ole)
                     }
                     dobj->lpVtbl->Release(dobj);
                 }
-                /* H3: DataCache copy_med with TYMED_ISTREAM must AddRef so independent ReleaseStgMedium is safe */
-                IStream *cstm = NULL;
-                if (CreateStreamOnHGlobal(NULL, TRUE, &cstm) == S_OK && cstm) {
-                    FORMATETC fe_stm = { CF_UNICODETEXT, NULL, DVASPECT_CONTENT, -1, TYMED_ISTREAM };
-                    STGMEDIUM ms = {0};
-                    ms.tymed = TYMED_ISTREAM;
-                    ms.pstm = cstm;
-                    CHECK(cache->lpVtbl->SetData(cache, &fe_stm, &ms, FALSE) == S_OK, "DataCache::SetData TYMED_ISTREAM failed");
-                    IDataObject *dobj2 = NULL;
-                    if (cache->lpVtbl->QueryInterface(cache, &IID_IDataObject, (void **)&dobj2) == S_OK && dobj2) {
-                        STGMEDIUM out_stm = {0};
-                        CHECK(dobj2->lpVtbl->GetData(dobj2, &fe_stm, &out_stm) == S_OK && out_stm.tymed == TYMED_ISTREAM && out_stm.pstm == cstm,
-                              "DataCache::GetData TYMED_ISTREAM failed");
-                        ReleaseStgMedium(&out_stm);
-                        dobj2->lpVtbl->Release(dobj2);
+                /* IPersistStorage Save/Load round-trip (\002OlePres000) + DiscardCache reload + HandsOffStorage */
+                IStorage *pstg = NULL;
+                IPersistStorage *ps = NULL;
+                if (StgCreateDocfile(NULL, STGM_READWRITE | STGM_CREATE | STGM_SHARE_EXCLUSIVE | STGM_DELETEONRELEASE, 0, &pstg) == S_OK &&
+                    cache->lpVtbl->QueryInterface(cache, &IID_IPersistStorage, (void **)&ps) == S_OK) {
+                    CHECK(ps->lpVtbl->Save(ps, pstg, TRUE) == S_OK, "DataCache::Save failed");
+                    CHECK(ps->lpVtbl->SaveCompleted(ps, NULL) == S_OK, "DataCache::SaveCompleted failed");
+                    ps->lpVtbl->Release(ps);
+                    /* Load into a fresh DataCache and test DiscardCache reload vs HandsOffStorage */
+                    IOleCache2 *c2 = NULL;
+                    IPersistStorage *ps2 = NULL;
+                    IDataObject *d2 = NULL;
+                    if (pCDC(NULL, &GUID_NULL, &IID_IOleCache2, (void **)&c2) == S_OK && c2) {
+                        c2->lpVtbl->QueryInterface(c2, &IID_IPersistStorage, (void **)&ps2);
+                        c2->lpVtbl->QueryInterface(c2, &IID_IDataObject, (void **)&d2);
+                        CHECK(ps2 && ps2->lpVtbl->Load(ps2, pstg) == S_OK, "DataCache::Load failed");
+                        CHECK(c2->lpVtbl->DiscardCache(c2, DISCARDCACHE_NOSAVE) == S_OK, "DataCache::DiscardCache failed");
+                        STGMEDIUM rm = {0};
+                        CHECK(d2 && d2->lpVtbl->GetData(d2, &fe, &rm) == S_OK && rm.tymed == TYMED_HGLOBAL, "DataCache reload after DiscardCache failed");
+                        if (rm.hGlobal) ReleaseStgMedium(&rm);
+                        CHECK(ps2->lpVtbl->HandsOffStorage(ps2) == S_OK, "DataCache::HandsOffStorage failed");
+                        CHECK(c2->lpVtbl->DiscardCache(c2, DISCARDCACHE_NOSAVE) == S_OK, "DataCache::DiscardCache 2 failed");
+                        CHECK(d2->lpVtbl->GetData(d2, &fe, &rm) == OLE_E_BLANK, "DataCache GetData after HandsOff+Discard -> OLE_E_BLANK");
+                        if (d2) d2->lpVtbl->Release(d2);
+                        if (ps2) ps2->lpVtbl->Release(ps2);
+                        c2->lpVtbl->Release(c2);
                     }
-                    ReleaseStgMedium(&ms); /* releases caller's ref; cache still holds its own ref until Uncache/Release */
+                    pstg->lpVtbl->Release(pstg);
                 }
                 CHECK(cache->lpVtbl->Uncache(cache, conn) == S_OK, "DataCache::Uncache failed");
                 cache->lpVtbl->Release(cache);
+            }
+            /* Aggregation + CONTENTS DIB stream loading + GetExtent */
+            {
+                DummyUnk agg_outer = { &du_vtbl, 1 };
+                IUnknown *bad_out = NULL;
+                CHECK(pCDC((IUnknown *)&agg_outer, &GUID_NULL, &IID_IOleCache2, (void **)&bad_out) == E_INVALIDARG,
+                      "CreateDataCache agg non-IUnknown -> E_INVALIDARG");
+                IUnknown *inner = NULL;
+                IOleCache *oc = NULL;
+                CHECK(pCDC((IUnknown *)&agg_outer, &GUID_NULL, &IID_IUnknown, (void **)&inner) == S_OK && inner != NULL,
+                      "CreateDataCache agg IUnknown");
+                if (inner) {
+                    CHECK(inner->lpVtbl->QueryInterface(inner, &IID_IOleCache, (void **)&oc) == S_OK && oc != NULL && (IUnknown *)oc != inner,
+                          "CreateDataCache agg QI distinct pointer");
+                    CHECK(agg_outer.refs == 2, "CreateDataCache agg QI AddRefs outer");
+                    if (oc) oc->lpVtbl->Release(oc);
+                    CHECK(agg_outer.refs == 1, "CreateDataCache agg Release balances outer");
+                    inner->lpVtbl->Release(inner);
+                }
+                /* CONTENTS DIB stream load */
+                static const GUID clsid_dib = { 0x00000316, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+                IStorage *dstg = NULL;
+                if (StgCreateDocfile(NULL, STGM_READWRITE | STGM_CREATE | STGM_SHARE_EXCLUSIVE | STGM_DELETEONRELEASE, 0, &dstg) == S_OK) {
+                    dstg->lpVtbl->SetClass(dstg, &clsid_dib);
+                    IStream *cstm = NULL;
+                    if (dstg->lpVtbl->CreateStream(dstg, L"CONTENTS", STGM_READWRITE | STGM_SHARE_EXCLUSIVE | STGM_CREATE, 0, 0, &cstm) == S_OK) {
+                        BYTE bmp[58];
+                        memset(bmp, 0, sizeof bmp);
+                        bmp[0] = 'B'; bmp[1] = 'M';
+                        *(DWORD *)(bmp + 14) = 40;   /* biSize */
+                        *(LONG *)(bmp + 18) = 2;     /* biWidth */
+                        *(LONG *)(bmp + 22) = 1;     /* biHeight */
+                        *(WORD *)(bmp + 26) = 1;     /* biPlanes */
+                        *(WORD *)(bmp + 28) = 24;    /* biBitCount */
+                        *(LONG *)(bmp + 38) = 200;   /* biXPelsPerMeter -> 2*100000/200 = 1000 */
+                        *(LONG *)(bmp + 42) = 400;   /* biYPelsPerMeter -> 1*100000/400 = 250 */
+                        ULONG wr = 0;
+                        cstm->lpVtbl->Write(cstm, bmp, sizeof bmp, &wr);
+                        cstm->lpVtbl->Release(cstm);
+                    }
+                    IPersistStorage *dps = NULL;
+                    IViewObject2 *dvo = NULL;
+                    IDataObject *ddo = NULL;
+                    if (pCDC(NULL, &GUID_NULL, &IID_IPersistStorage, (void **)&dps) == S_OK && dps) {
+                        CHECK(dps->lpVtbl->Load(dps, dstg) == S_OK, "DataCache::Load CONTENTS DIB failed");
+                        GUID got_cls = {0};
+                        CHECK(dps->lpVtbl->GetClassID(dps, &got_cls) == S_OK && IsEqualGUID(&got_cls, &clsid_dib), "DataCache::Load CLSID mismatch");
+                        if (dps->lpVtbl->QueryInterface(dps, &IID_IViewObject2, (void **)&dvo) == S_OK && dvo) {
+                            SIZEL ext = {0, 0};
+                            CHECK(dvo->lpVtbl->GetExtent(dvo, DVASPECT_CONTENT, -1, NULL, &ext) == S_OK && ext.cx == 1000 && ext.cy == 250,
+                                  "DataCache CONTENTS DIB GetExtent = %ldx%ld", (long)ext.cx, (long)ext.cy);
+                            dvo->lpVtbl->Release(dvo);
+                        }
+                        if (dps->lpVtbl->QueryInterface(dps, &IID_IDataObject, (void **)&ddo) == S_OK && ddo) {
+                            FORMATETC df = { CF_DIB, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+                            STGMEDIUM dm = {0};
+                            CHECK(ddo->lpVtbl->GetData(ddo, &df, &dm) == S_OK && dm.tymed == TYMED_HGLOBAL && GlobalSize(dm.hGlobal) == sizeof(BYTE) * 44,
+                                  "DataCache CONTENTS DIB GetData failed");
+                            if (dm.hGlobal) ReleaseStgMedium(&dm);
+                            ddo->lpVtbl->Release(ddo);
+                        }
+                        dps->lpVtbl->Release(dps);
+                    }
+                    dstg->lpVtbl->Release(dstg);
+                }
             }
             IOleObject *oo = NULL;
             CHECK(pODH(&GUID_NULL, NULL, &IID_IOleObject, (void **)&oo) == S_OK && oo, "OleCreateDefaultHandler failed");

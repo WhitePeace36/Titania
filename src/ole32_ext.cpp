@@ -23,6 +23,7 @@
 #include <pthread.h>
 #include <string.h>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 #include <sys/syscall.h>
@@ -78,6 +79,13 @@ struct IEnumSTATDATA_ : tt::IUnknown {
     virtual HRESULT WINAPI Skip(ULONG celt) = 0;
     virtual HRESULT WINAPI Reset() = 0;
     virtual HRESULT WINAPI Clone(IEnumSTATDATA_ **ppenum) = 0;
+};
+struct IAdviseSink_ : tt::IUnknown {
+    virtual void WINAPI OnDataChange(FORMATETC_ *fmt, STGMEDIUM_ *med) = 0;
+    virtual void WINAPI OnViewChange(DWORD aspect, LONG lindex) = 0;
+    virtual void WINAPI OnRename(IMoniker *mk) = 0;
+    virtual void WINAPI OnSave() = 0;
+    virtual void WINAPI OnClose() = 0;
 };
 struct IDataObject_ : tt::IUnknown {
     virtual HRESULT WINAPI GetData(FORMATETC_ *fmt, STGMEDIUM_ *med) = 0;
@@ -224,6 +232,7 @@ TT_GUID(IID_IPersistStorage_e, 0x0000010a, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x0
 TT_GUID(IID_IPersistFile_e, 0x0000010b, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IMoniker_e, 0x0000000f, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IDataObject_e, 0x0000010e, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IAdviseSink_e, 0x0000010f, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IEnumFORMATETC_e, 0x00000103, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IEnumSTATDATA_e, 0x00000105, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IViewObject_e, 0x0000010d, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
@@ -259,7 +268,12 @@ constexpr HRESULT MK_S_REDUCED_TO_SELF_ = (HRESULT)0x000401E2;
 constexpr HRESULT OLE_E_BLANK_ = (HRESULT)0x80040007;
 constexpr HRESULT OLE_E_NOCONNECTION_ = (HRESULT)0x80040004;
 constexpr HRESULT DV_E_FORMATETC_ = (HRESULT)0x80040064;
+constexpr HRESULT DV_E_TYMED_ = (HRESULT)0x80040069;
+constexpr HRESULT CACHE_S_FORMATETC_NOTSUPPORTED_ = (HRESULT)0x00040170;
+constexpr HRESULT CACHE_S_SAMECACHE_ = (HRESULT)0x00040171;
 constexpr HRESULT CACHE_E_NOCACHE_UPDATED_ = (HRESULT)0x80040170;
+constexpr HRESULT E_ABORT_ = (HRESULT)0x80004004;
+TT_GUID(CLSID_Picture_Dib_, 0x00000316, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 constexpr HRESULT CLASS_E_NOAGGREGATION_ = (HRESULT)0x80040110;
 constexpr HRESULT E_UNEXPECTED_ = (HRESULT)0x8000FFFF;
 constexpr HRESULT RPC_E_INVALID_HEADER_ = (HRESULT)0x80010111;
@@ -797,18 +811,68 @@ struct CacheSlot {
     FORMATETC_ fmt;
     DWORD advf;
     MedBox *box;
+    SIZE_ extent;
+    std::u16string stream_name; /* non-empty when reloadable from stg_ */
+    bool is_contents;           /* loaded from CONTENTS (CF_DIB) stream */
+    DWORD dadvise_conn;         /* active DAdvise connection while OnRun */
+};
+
+struct METAFILEPICT_dc {
+    LONG mm;
+    LONG xExt;
+    LONG yExt;
+    HANDLE hMF;
+};
+struct BITMAPINFOHEADER_dc {
+    DWORD biSize;
+    LONG biWidth, biHeight;
+    WORD biPlanes, biBitCount;
+    DWORD biCompression, biSizeImage;
+    LONG biXPelsPerMeter, biYPelsPerMeter;
+    DWORD biClrUsed, biClrImportant;
+};
+static_assert(sizeof(BITMAPINFOHEADER_dc) == 40, "BITMAPINFOHEADER_dc");
+
+class DataCache;
+
+struct DataCacheInner final : tt::IUnknown {
+    DataCache *o;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+};
+
+struct DataCacheSink final : IAdviseSink_ {
+    DataCache *o;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    void WINAPI OnDataChange(FORMATETC_ *fmt, STGMEDIUM_ *med) override;
+    void WINAPI OnViewChange(DWORD, LONG) override {}
+    void WINAPI OnRename(IMoniker *) override {}
+    void WINAPI OnSave() override {}
+    void WINAPI OnClose() override {}
 };
 
 class DataCache final : public IOleCache2_, public IDataObject_, public IViewObject2_, public IPersistStorage_, public IOleCacheControl_ {
     LONG refs_ = 1;
+    tt::IUnknown *outer_ = nullptr; /* controlling unknown when aggregated, else nullptr */
+    DataCacheInner inner_;
+    DataCacheSink sink_;
     GUID clsid_;
     IStorage *stg_ = nullptr;
+    IDataObject_ *running_data_ = nullptr;
     DWORD next_conn_ = 1;
     bool dirty_ = false;
     std::vector<CacheSlot> slots_;
     UnkBox *view_sink_ = nullptr;
     DWORD view_aspects_ = 0, view_advf_ = 0;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+
+    friend struct DataCacheInner;
+    friend struct DataCacheSink;
+
+    static constexpr size_t MAX_PRES_BYTES = 64u << 20;
 
     static bool copy_med(const STGMEDIUM_ &src, STGMEDIUM_ &dst)
     {
@@ -877,61 +941,397 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         }
     }
 
+    static HRESULT validate_cache_fmt(const FORMATETC_ &fmt)
+    {
+        if (fmt.cfFormat == 0) {
+            /* wildcard/default presentation format */
+            if (fmt.tymed == 0 || (fmt.tymed & (1 | 16 | 32 | 64))) return S_OK;
+            return DV_E_TYMED_;
+        }
+        if ((fmt.cfFormat == 3 /* CF_METAFILEPICT */ && fmt.tymed == 32 /* TYMED_MFPICT */) ||
+            (fmt.cfFormat == 2 /* CF_BITMAP */       && fmt.tymed == 16 /* TYMED_GDI */) ||
+            (fmt.cfFormat == 8 /* CF_DIB */          && fmt.tymed == 1  /* TYMED_HGLOBAL */) ||
+            (fmt.cfFormat == 14 /* CF_ENHMETAFILE */ && fmt.tymed == 64 /* TYMED_ENHMF */))
+            return S_OK;
+        if (fmt.tymed == 1 /* TYMED_HGLOBAL */) return CACHE_S_FORMATETC_NOTSUPPORTED_;
+        return DV_E_TYMED_;
+    }
+
+    static bool is_pres_fmt(WORD cf) { return cf == 0 || cf == 2 || cf == 3 || cf == 8 || cf == 14; }
+
+    static bool read_stream_all(IStream *stm, std::vector<uint8_t> &out)
+    {
+        out.clear();
+        uint8_t chunk[8192];
+        for (;;) {
+            ULONG got = 0;
+            HRESULT hr = stm->Read(chunk, sizeof chunk, &got);
+            if (hr < 0) return false;
+            if (!got) break;
+            if (out.size() + got > MAX_PRES_BYTES) return false;
+            out.insert(out.end(), chunk, chunk + got);
+            if (got < sizeof chunk) break;
+        }
+        return true;
+    }
+
+    static bool write_stream_all(IStream *stm, const void *buf, size_t len)
+    {
+        const uint8_t *p = (const uint8_t *)buf;
+        while (len > 0) {
+            ULONG chunk = len > 0x100000u ? 0x100000u : (ULONG)len;
+            ULONG wr = 0;
+            if (stm->Write(p, chunk, &wr) < 0 || wr != chunk) return false;
+            p += chunk;
+            len -= chunk;
+        }
+        return true;
+    }
+
+    static SIZE_ extent_of_med(const STGMEDIUM_ &med)
+    {
+        SIZE_ sz = { 0, 0 };
+        if (med.tymed == 32 /* TYMED_MFPICT */ && med.u.hMetaFilePict) {
+            void *p = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(med.u.hMetaFilePict);
+            if (p) {
+                METAFILEPICT_dc mfp;
+                memcpy(&mfp, p, sizeof mfp);
+                api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(med.u.hMetaFilePict);
+                if (mfp.xExt > 0 && mfp.yExt > 0) { sz.cx = mfp.xExt; sz.cy = mfp.yExt; }
+            }
+        }
+        return sz;
+    }
+
+    static bool load_contents_dib(IStream *stm, MedBox **box_out, SIZE_ *ext_out)
+    {
+        std::vector<uint8_t> raw;
+        if (!read_stream_all(stm, raw) || raw.size() < 14 + sizeof(BITMAPINFOHEADER_dc)) return false;
+        if (raw[0] != 'B' || raw[1] != 'M') return false;
+        size_t dib_sz = raw.size() - 14;
+        BITMAPINFOHEADER_dc bih;
+        memcpy(&bih, raw.data() + 14, sizeof bih);
+        if (bih.biSize < sizeof(BITMAPINFOHEADER_dc) || bih.biSize > dib_sz) return false;
+        LONG orig_xppm = bih.biXPelsPerMeter, orig_yppm = bih.biYPelsPerMeter;
+        int64_t w = bih.biWidth < 0 ? -(int64_t)bih.biWidth : (int64_t)bih.biWidth;
+        int64_t h = bih.biHeight < 0 ? -(int64_t)bih.biHeight : (int64_t)bih.biHeight;
+        HDC hdc = api<HDC (WINAPI *)(HWND)>("user32", "GetDC")(nullptr);
+        int logpx = hdc ? api<int (WINAPI *)(HDC, int)>("gdi32", "GetDeviceCaps")(hdc, 88 /* LOGPIXELSX */) : 96;
+        int logpy = hdc ? api<int (WINAPI *)(HDC, int)>("gdi32", "GetDeviceCaps")(hdc, 90 /* LOGPIXELSY */) : 96;
+        if (hdc) api<int (WINAPI *)(HWND, HDC)>("user32", "ReleaseDC")(nullptr, hdc);
+        if (logpx <= 0) logpx = 96;
+        if (logpy <= 0) logpy = 96;
+        auto muldiv = api<int (WINAPI *)(int, int, int)>("kernel32", "MulDiv");
+        if (orig_xppm == 0 || orig_yppm == 0) {
+            bih.biXPelsPerMeter = muldiv(logpx, 10000, 254);
+            bih.biYPelsPerMeter = muldiv(logpy, 10000, 254);
+            ext_out->cx = (LONG)((w * 2540) / logpx);
+            ext_out->cy = (LONG)((h * 2540) / logpy);
+        } else {
+            ext_out->cx = orig_xppm > 0 ? (LONG)muldiv((int)w, 100000, orig_xppm) : (LONG)((w * 2540) / logpx);
+            ext_out->cy = orig_yppm > 0 ? (LONG)muldiv((int)h, 100000, orig_yppm) : (LONG)((h * 2540) / logpy);
+        }
+        HANDLE hg = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042 /* GHND */, dib_sz);
+        if (!hg) return false;
+        void *dp = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(hg);
+        if (!dp) { api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(hg); return false; }
+        memcpy(dp, raw.data() + 14, dib_sz);
+        memcpy(dp, &bih, sizeof bih);
+        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(hg);
+        STGMEDIUM_ m{};
+        m.tymed = 1 /* TYMED_HGLOBAL */;
+        m.u.hGlobal = hg;
+        *box_out = new MedBox{ 1, m };
+        return true;
+    }
+
+    static bool load_pres_stream(IStream *stm, FORMATETC_ *fmt_out, DWORD *advf_out, SIZE_ *ext_out, MedBox **box_out)
+    {
+        std::vector<uint8_t> raw;
+        if (!read_stream_all(stm, raw)) return false;
+        size_t pos = 0;
+        auto rd32 = [&](uint32_t &v) -> bool {
+            if (raw.size() - pos < 4) return false;
+            memcpy(&v, raw.data() + pos, 4);
+            pos += 4;
+            return true;
+        };
+        uint32_t cf_len = 0;
+        if (!rd32(cf_len)) return false;
+        WORD cf = 0;
+        if (cf_len == 0xFFFFFFFFu) {
+            uint32_t cfv = 0;
+            if (!rd32(cfv)) return false;
+            cf = (WORD)cfv;
+        } else if (cf_len == 0) {
+            cf = 0;
+        } else {
+            if (cf_len > raw.size() - pos) return false;
+            pos += cf_len;
+        }
+        uint32_t td_sz = 0;
+        if (!rd32(td_sz) || td_sz < 4 || (size_t)(td_sz - 4) > raw.size() - pos) return false;
+        pos += (size_t)(td_sz - 4);
+        uint32_t aspect = 0, lidx = 0, advf = 0, rsv = 0, w = 0, h = 0, data_sz = 0;
+        if (!rd32(aspect) || !rd32(lidx) || !rd32(advf) || !rd32(rsv) || !rd32(w) || !rd32(h) || !rd32(data_sz))
+            return false;
+        if ((size_t)data_sz > raw.size() - pos) return false;
+        const uint8_t *payload = raw.data() + pos;
+
+        STGMEDIUM_ m{};
+        DWORD tymed = 1;
+        if (cf == 3 /* CF_METAFILEPICT */) {
+            tymed = 32;
+            HANDLE hmf = api<HANDLE (WINAPI *)(UINT, const void *)>("gdi32", "SetMetaFileBitsEx")(data_sz, payload);
+            if (!hmf) return false;
+            HANDLE hg = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042, sizeof(METAFILEPICT_dc));
+            if (!hg) { api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteMetaFile")(hmf); return false; }
+            void *dp = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(hg);
+            if (dp) {
+                METAFILEPICT_dc mfp = { 8 /* MM_ANISOTROPIC */, (LONG)w, (LONG)h, hmf };
+                memcpy(dp, &mfp, sizeof mfp);
+                api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(hg);
+            }
+            m.tymed = 32;
+            m.u.hMetaFilePict = hg;
+        } else if (cf == 14 /* CF_ENHMETAFILE */) {
+            tymed = 64;
+            HANDLE hemf = api<HANDLE (WINAPI *)(UINT, const void *)>("gdi32", "SetEnhMetaFileBits")(data_sz, payload);
+            if (!hemf) return false;
+            m.tymed = 64;
+            m.u.hEnhMetaFile = hemf;
+        } else {
+            tymed = 1;
+            HANDLE hg = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042, data_sz ? data_sz : 1);
+            if (!hg) return false;
+            void *dp = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(hg);
+            if (dp && data_sz) memcpy(dp, payload, data_sz);
+            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(hg);
+            m.tymed = 1;
+            m.u.hGlobal = hg;
+        }
+        *fmt_out = { cf, nullptr, aspect, (LONG)lidx, tymed };
+        *advf_out = advf;
+        *ext_out = { (LONG)w, (LONG)h };
+        *box_out = new MedBox{ 1, m };
+        return true;
+    }
+
+    static bool extract_med_bytes(const STGMEDIUM_ &med, std::vector<uint8_t> &out, SIZE_ &ext)
+    {
+        out.clear();
+        if (med.tymed == 32 /* TYMED_MFPICT */ && med.u.hMetaFilePict) {
+            void *p = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(med.u.hMetaFilePict);
+            if (!p) return false;
+            METAFILEPICT_dc mfp;
+            memcpy(&mfp, p, sizeof mfp);
+            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(med.u.hMetaFilePict);
+            if (!mfp.hMF) return false;
+            if (mfp.xExt > 0 && mfp.yExt > 0) { ext.cx = mfp.xExt; ext.cy = mfp.yExt; }
+            UINT sz = api<UINT (WINAPI *)(HANDLE, UINT, void *)>("gdi32", "GetMetaFileBitsEx")(mfp.hMF, 0, nullptr);
+            if (!sz || sz > MAX_PRES_BYTES) return false;
+            out.resize(sz);
+            return api<UINT (WINAPI *)(HANDLE, UINT, void *)>("gdi32", "GetMetaFileBitsEx")(mfp.hMF, sz, out.data()) == sz;
+        }
+        if (med.tymed == 64 /* TYMED_ENHMF */ && med.u.hEnhMetaFile) {
+            UINT sz = api<UINT (WINAPI *)(HANDLE, UINT, void *)>("gdi32", "GetEnhMetaFileBits")(med.u.hEnhMetaFile, 0, nullptr);
+            if (!sz || sz > MAX_PRES_BYTES) return false;
+            out.resize(sz);
+            return api<UINT (WINAPI *)(HANDLE, UINT, void *)>("gdi32", "GetEnhMetaFileBits")(med.u.hEnhMetaFile, sz, out.data()) == sz;
+        }
+        if (med.tymed == 1 /* TYMED_HGLOBAL */ && med.u.hGlobal) {
+            SIZE_T sz = api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(med.u.hGlobal);
+            if (sz > MAX_PRES_BYTES) return false;
+            void *p = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(med.u.hGlobal);
+            if (!p && sz) return false;
+            out.resize(sz);
+            if (sz) memcpy(out.data(), p, sz);
+            if (p) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(med.u.hGlobal);
+            return true;
+        }
+        return false;
+    }
+
+    /* Reload a discarded slot on demand from stg_ (caller does NOT hold lock_) */
+    MedBox *ensure_slot_box(DWORD aspect, WORD cf_filter, SIZE_ *ext_out)
+    {
+        IStorage *stg_ref = nullptr;
+        std::u16string sname;
+        bool is_contents = false;
+        DWORD slot_conn = 0;
+        {
+            tt::ScopedLock l(lock_);
+            for (const auto &s : slots_) {
+                if (!(s.fmt.dwAspect & aspect)) continue;
+                if (cf_filter && s.fmt.cfFormat != cf_filter) continue;
+                if (s.box) {
+                    s.box->add_ref();
+                    if (ext_out) *ext_out = s.extent;
+                    return s.box;
+                }
+                if (stg_ && !s.stream_name.empty()) {
+                    stg_ref = stg_;
+                    stg_ref->AddRef();
+                    sname = s.stream_name;
+                    is_contents = s.is_contents;
+                    slot_conn = s.conn;
+                    break;
+                }
+            }
+        }
+        if (!stg_ref) return nullptr;
+        IStream *stm = nullptr;
+        MedBox *nb = nullptr;
+        SIZE_ ext = { 0, 0 };
+        if (stg_ref->OpenStream((const WCHAR *)sname.c_str(), nullptr, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, 0, &stm) >= 0 && stm) {
+            if (is_contents) {
+                load_contents_dib(stm, &nb, &ext);
+            } else {
+                FORMATETC_ tmpf{}; DWORD tmpa = 0;
+                load_pres_stream(stm, &tmpf, &tmpa, &ext, &nb);
+            }
+            stm->Release();
+        }
+        stg_ref->Release();
+        if (!nb) return nullptr;
+        MedBox *ret = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            for (auto &s : slots_) {
+                if (s.conn == slot_conn) {
+                    if (!s.box) {
+                        s.box = nb;
+                        s.extent = ext;
+                        nb = nullptr;
+                    }
+                    ret = s.box;
+                    ret->add_ref();
+                    if (ext_out) *ext_out = s.extent;
+                    break;
+                }
+            }
+        }
+        if (nb) nb->release();
+        return ret;
+    }
+
+    void notify_view(DWORD aspect)
+    {
+        UnkBox *sb = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (view_sink_ && (view_aspects_ & aspect)) {
+                sb = view_sink_;
+                sb->add_ref();
+            }
+        }
+        if (sb) {
+            static_cast<IAdviseSink_ *>(sb->ptr)->OnViewChange(aspect, -1);
+            sb->release();
+        }
+    }
+
+    HRESULT inner_qi(const GUID &iid, void **out)
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IUnknown_e) {
+            if (outer_) { inner_.AddRef(); *out = &inner_; return S_OK; }
+            AddRef(); *out = static_cast<IOleCache2_ *>(this); return S_OK;
+        }
+        void *iface = nullptr;
+        if (iid == IID_IOleCache_e || iid == IID_IOleCache2_e) iface = static_cast<IOleCache2_ *>(this);
+        else if (iid == IID_IDataObject_e) iface = static_cast<IDataObject_ *>(this);
+        else if (iid == IID_IViewObject_e || iid == IID_IViewObject2_e) iface = static_cast<IViewObject2_ *>(this);
+        else if (iid == IID_IPersist_e || iid == IID_IPersistStorage_e) iface = static_cast<IPersistStorage_ *>(this);
+        else if (iid == IID_IOleCacheControl_e) iface = static_cast<IOleCacheControl_ *>(this);
+        if (iface) { AddRef(); *out = iface; return S_OK; }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG inner_addref() { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG inner_release() { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+
 public:
-    explicit DataCache(const GUID &c) : clsid_(c) {}
+    explicit DataCache(const GUID &c, tt::IUnknown *outer = nullptr) : outer_(outer), clsid_(c)
+    {
+        inner_.o = this;
+        sink_.o = this;
+    }
     ~DataCache()
     {
+        OnStop();
         for (auto &s : slots_) if (s.box) s.box->release();
         if (stg_) stg_->Release();
         if (view_sink_) view_sink_->release();
     }
 
+    tt::IUnknown *inner_unk() { return &inner_; }
+
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IUnknown_e || iid == IID_IOleCache_e || iid == IID_IOleCache2_e) { AddRef(); *out = static_cast<IOleCache2_ *>(this); return S_OK; }
-        if (iid == IID_IDataObject_e) { AddRef(); *out = static_cast<IDataObject_ *>(this); return S_OK; }
-        if (iid == IID_IViewObject_e || iid == IID_IViewObject2_e) { AddRef(); *out = static_cast<IViewObject2_ *>(this); return S_OK; }
-        if (iid == IID_IPersist_e || iid == IID_IPersistStorage_e) { AddRef(); *out = static_cast<IPersistStorage_ *>(this); return S_OK; }
-        if (iid == IID_IOleCacheControl_e) { AddRef(); *out = static_cast<IOleCacheControl_ *>(this); return S_OK; }
-        *out = nullptr;
-        return E_NOINTERFACE;
+        return outer_ ? outer_->QueryInterface(iid, out) : inner_qi(iid, out);
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI AddRef() override { return outer_ ? outer_->AddRef() : inner_addref(); }
+    ULONG WINAPI Release() override { return outer_ ? outer_->Release() : inner_release(); }
 
     /* IOleCache / IOleCache2 */
     HRESULT WINAPI Cache(FORMATETC_ *fmt, DWORD advf, DWORD *conn) override
     {
         if (!fmt) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
-        for (auto &s : slots_) {
-            if (s.fmt.cfFormat == fmt->cfFormat && s.fmt.dwAspect == fmt->dwAspect && s.fmt.lindex == fmt->lindex) {
-                if (conn) *conn = s.conn;
-                return (HRESULT)0x00040171; /* CACHE_S_SAMECACHE */
+        if (conn) *conn = 0;
+        HRESULT vhr = validate_cache_fmt(*fmt);
+        if (vhr < 0) return vhr;
+        DWORD new_conn = 0;
+        IDataObject_ *run_d = nullptr;
+        FORMATETC_ reg_fmt = *fmt;
+        reg_fmt.ptd = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            for (auto &s : slots_) {
+                bool cf_match = (s.fmt.cfFormat == fmt->cfFormat) ||
+                                (fmt->cfFormat == 0 && is_pres_fmt(s.fmt.cfFormat)) ||
+                                (s.fmt.cfFormat == 0 && is_pres_fmt(fmt->cfFormat));
+                if (cf_match && s.fmt.dwAspect == fmt->dwAspect && s.fmt.lindex == fmt->lindex) {
+                    if (conn) *conn = s.conn;
+                    return CACHE_S_SAMECACHE_;
+                }
+            }
+            new_conn = next_conn_++;
+            CacheSlot cs{};
+            cs.conn = new_conn;
+            cs.fmt = reg_fmt;
+            cs.advf = advf;
+            slots_.push_back(cs);
+            dirty_ = true;
+            if (running_data_ && !(advf & 0x08 /* ADVFCACHE_NOHANDLER */)) {
+                run_d = running_data_;
+                run_d->AddRef();
             }
         }
-        DWORD id = next_conn_++;
-        CacheSlot cs{};
-        cs.conn = id;
-        cs.fmt = *fmt;
-        cs.fmt.ptd = nullptr;
-        cs.advf = advf;
-        cs.box = nullptr;
-        slots_.push_back(cs);
-        dirty_ = true;
-        if (conn) *conn = id;
-        return S_OK;
+        if (run_d) {
+            DWORD dconn = 0;
+            if (run_d->DAdvise(&reg_fmt, advf, &sink_, &dconn) >= 0) {
+                tt::ScopedLock l(lock_);
+                for (auto &s : slots_) if (s.conn == new_conn) { s.dadvise_conn = dconn; break; }
+            }
+            run_d->Release();
+        }
+        if (conn) *conn = new_conn;
+        return vhr;
     }
     HRESULT WINAPI Uncache(DWORD conn) override
     {
         MedBox *drop = nullptr;
+        IDataObject_ *run_d = nullptr;
+        DWORD dconn = 0;
         bool found = false;
         {
             tt::ScopedLock l(lock_);
             for (size_t i = 0; i < slots_.size(); i++) {
                 if (slots_[i].conn == conn) {
                     drop = slots_[i].box;
+                    dconn = slots_[i].dadvise_conn;
+                    if (dconn && running_data_) { run_d = running_data_; run_d->AddRef(); }
                     slots_.erase(slots_.begin() + (long)i);
                     dirty_ = true;
                     found = true;
@@ -940,6 +1340,7 @@ public:
             }
         }
         if (!found) return OLE_E_NOCONNECTION_;
+        if (run_d) { run_d->DUnadvise(dconn); run_d->Release(); }
         if (drop) drop->release();
         return S_OK;
     }
@@ -954,6 +1355,13 @@ public:
             sd.advf = s.advf;
             sd.dwConnection = s.conn;
             v.push_back(sd);
+            if (s.is_contents && s.fmt.cfFormat == 8 /* CF_DIB */) {
+                STATDATA_ bm{};
+                bm.formatetc = { 2 /* CF_BITMAP */, nullptr, s.fmt.dwAspect, s.fmt.lindex, 16 /* TYMED_GDI */ };
+                bm.advf = s.advf;
+                bm.dwConnection = s.conn;
+                v.push_back(bm);
+            }
         }
         *out = new EnumStatData(std::move(v));
         return S_OK;
@@ -962,30 +1370,44 @@ public:
     HRESULT WINAPI SetData(FORMATETC_ *fmt, STGMEDIUM_ *med, BOOL release) override
     {
         if (!fmt || !med) return E_INVALIDARG;
+        MedBox *drop = nullptr;
+        bool matched = false;
+        SIZE_ ext = extent_of_med(*med);
+        {
+            tt::ScopedLock l(lock_);
+            for (auto &s : slots_) {
+                bool cf_match = (s.fmt.cfFormat == fmt->cfFormat) ||
+                                (s.fmt.cfFormat == 0 && is_pres_fmt(fmt->cfFormat));
+                if (cf_match && s.fmt.dwAspect == fmt->dwAspect) { matched = true; break; }
+            }
+        }
+        if (!matched) return OLE_E_BLANK_;
         STGMEDIUM_ copied{};
         if (!release && !copy_med(*med, copied)) return E_OUTOFMEMORY;
         MedBox *nb = new MedBox{ 1, release ? *med : copied };
-        MedBox *drop = nullptr;
+        matched = false;
         {
             tt::ScopedLock l(lock_);
-            CacheSlot *target = nullptr;
             for (auto &s : slots_) {
-                if (s.fmt.cfFormat == fmt->cfFormat && s.fmt.dwAspect == fmt->dwAspect) { target = &s; break; }
+                bool cf_match = (s.fmt.cfFormat == fmt->cfFormat) ||
+                                (s.fmt.cfFormat == 0 && is_pres_fmt(fmt->cfFormat));
+                if (cf_match && s.fmt.dwAspect == fmt->dwAspect) {
+                    if (s.fmt.cfFormat == 0 && fmt->cfFormat) {
+                        s.fmt.cfFormat = fmt->cfFormat;
+                        s.fmt.tymed = fmt->tymed;
+                    }
+                    drop = s.box;
+                    s.box = nb;
+                    if (ext.cx || ext.cy) s.extent = ext;
+                    dirty_ = true;
+                    matched = true;
+                    break;
+                }
             }
-            if (!target) {
-                CacheSlot cs{};
-                cs.conn = next_conn_++;
-                cs.fmt = *fmt;
-                cs.fmt.ptd = nullptr;
-                cs.box = nullptr;
-                slots_.push_back(cs);
-                target = &slots_.back();
-            }
-            drop = target->box;
-            target->box = nb;
-            dirty_ = true;
         }
+        if (!matched) { nb->release(); return OLE_E_BLANK_; }
         if (drop) drop->release();
+        notify_view(fmt->dwAspect);
         return S_OK;
     }
     HRESULT WINAPI UpdateCache(IDataObject_ *d, DWORD, void *) override
@@ -998,12 +1420,14 @@ public:
         }
         if (snap.empty()) return S_OK;
         bool any = false;
+        DWORD changed_aspects = 0;
         std::vector<MedBox *> drops;
         for (auto &it : snap) {
             STGMEDIUM_ m{};
             FORMATETC_ f = it.second;
             if (!f.tymed) f.tymed = 1;
             if (d->GetData(&f, &m) >= 0) {
+                SIZE_ ext = extent_of_med(m);
                 MedBox *nb = new MedBox{ 1, m };
                 bool placed = false;
                 {
@@ -1012,9 +1436,11 @@ public:
                         if (s.conn == it.first) {
                             if (s.box) drops.push_back(s.box);
                             s.box = nb;
+                            if (ext.cx || ext.cy) s.extent = ext;
                             dirty_ = true;
                             placed = true;
                             any = true;
+                            changed_aspects |= s.fmt.dwAspect;
                             break;
                         }
                     }
@@ -1023,6 +1449,7 @@ public:
             }
         }
         for (auto *dm : drops) dm->release();
+        if (changed_aspects) notify_view(changed_aspects);
         return any ? S_OK : CACHE_E_NOCACHE_UPDATED_;
     }
     HRESULT WINAPI DiscardCache(DWORD) override
@@ -1041,17 +1468,7 @@ public:
     {
         if (!fmt || !med) return E_INVALIDARG;
         memset(med, 0, sizeof *med);
-        MedBox *found = nullptr;
-        {
-            tt::ScopedLock l(lock_);
-            for (const auto &s : slots_) {
-                if (s.box && s.fmt.cfFormat == fmt->cfFormat && (s.fmt.dwAspect & fmt->dwAspect)) {
-                    found = s.box;
-                    found->add_ref();
-                    break;
-                }
-            }
-        }
+        MedBox *found = ensure_slot_box(fmt->dwAspect, fmt->cfFormat, nullptr);
         if (!found) return OLE_E_BLANK_;
         bool ok = copy_med(found->med, *med);
         found->release();
@@ -1063,7 +1480,7 @@ public:
         if (!fmt) return E_INVALIDARG;
         tt::ScopedLock l(lock_);
         for (const auto &s : slots_)
-            if (s.box && s.fmt.cfFormat == fmt->cfFormat && (s.fmt.dwAspect & fmt->dwAspect)) return S_OK;
+            if ((s.box || (stg_ && !s.stream_name.empty())) && s.fmt.cfFormat == fmt->cfFormat && (s.fmt.dwAspect & fmt->dwAspect)) return S_OK;
         return DV_E_FORMATETC_;
     }
     HRESULT WINAPI GetCanonicalFormatEtc(FORMATETC_ *in, FORMATETC_ *out) override
@@ -1089,17 +1506,25 @@ public:
     HRESULT WINAPI EnumDAdvise(void **out) override { if (out) *out = nullptr; return (HRESULT)0x80040003; }
 
     /* IViewObject / IViewObject2 */
-    HRESULT WINAPI Draw(DWORD aspect, LONG, void *, void *, HDC, HDC hdc, const RECT_ *bounds, const RECT_ *, BOOL (WINAPI *)(ULONG_PTR), ULONG_PTR) override
+    HRESULT WINAPI Draw(DWORD aspect, LONG, void *, void *, HDC, HDC hdc, const RECT_ *bounds, const RECT_ *, BOOL (WINAPI *pfnContinue)(ULONG_PTR), ULONG_PTR dwContinue) override
     {
         if (!hdc || !bounds) return E_INVALIDARG;
-        tt::ScopedLock l(lock_);
-        for (const auto &s : slots_) {
-            if (s.box && (s.fmt.dwAspect & aspect)) return S_OK;
-        }
-        return OLE_E_BLANK_;
+        MedBox *found = ensure_slot_box(aspect, 0, nullptr);
+        if (!found) return OLE_E_BLANK_;
+        found->release();
+        if (pfnContinue && !pfnContinue(dwContinue)) return E_ABORT_;
+        return S_OK;
     }
     HRESULT WINAPI GetColorSet(DWORD, LONG, void *, void *, HDC, void **out) override { if (out) *out = nullptr; return S_FALSE; }
-    HRESULT WINAPI Freeze(DWORD, LONG, void *, DWORD *out) override { if (out) *out = 1; return S_OK; }
+    HRESULT WINAPI Freeze(DWORD aspect, LONG, void *, DWORD *out) override
+    {
+        if (!out) return E_POINTER;
+        MedBox *found = ensure_slot_box(aspect, 0, nullptr);
+        if (!found) { *out = 0; return OLE_E_BLANK_; }
+        found->release();
+        *out = 1;
+        return S_OK;
+    }
     HRESULT WINAPI Unfreeze(DWORD) override { return S_OK; }
     HRESULT WINAPI SetAdvise(DWORD aspects, DWORD advf, tt::IUnknown *sink) override
     {
@@ -1131,11 +1556,16 @@ public:
         }
         return S_OK;
     }
-    HRESULT WINAPI GetExtent(DWORD, LONG, void *, SIZE_ *sz) override
+    HRESULT WINAPI GetExtent(DWORD aspect, LONG, void *, SIZE_ *sz) override
     {
         if (!sz) return E_POINTER;
         sz->cx = 0; sz->cy = 0;
-        return OLE_E_BLANK_;
+        SIZE_ ext = { 0, 0 };
+        MedBox *found = ensure_slot_box(aspect, 0, &ext);
+        if (!found) return OLE_E_BLANK_;
+        found->release();
+        *sz = ext;
+        return S_OK;
     }
 
     /* IPersistStorage */
@@ -1158,20 +1588,131 @@ public:
     HRESULT WINAPI Load(IStorage *stg) override
     {
         if (!stg) return E_INVALIDARG;
+        STATSTG st{};
+        if (stg->Stat(&st, STATFLAG_NONAME) >= 0 && !(st.clsid == CLSID_NULL_e)) {
+            tt::ScopedLock l(lock_);
+            clsid_ = st.clsid;
+        }
+        std::vector<CacheSlot> loaded;
+        DWORD loaded_aspects = 0;
+        DWORD conn_id = 1;
+
+        IEnumSTATSTG *en = nullptr;
+        if (stg->EnumElements(0, nullptr, 0, &en) >= 0 && en) {
+            STATSTG el{};
+            while (en->Next(1, &el, nullptr) == S_OK) {
+                if (el.pwcsName && el.type == 2 /* STGTY_STREAM */) {
+                    const WCHAR *nm = el.pwcsName;
+                    static const WCHAR pfx[] = { 2, 'O', 'l', 'e', 'P', 'r', 'e', 's', 0 };
+                    static const WCHAR wcontents[] = { 'C', 'O', 'N', 'T', 'E', 'N', 'T', 'S', 0 };
+                    bool is_pres = true;
+                    for (int k = 0; k < 8; k++) if (nm[k] != pfx[k]) { is_pres = false; break; }
+                    bool is_cont = !is_pres;
+                    if (is_cont) {
+                        for (int k = 0; k < 9; k++) if (nm[k] != wcontents[k]) { is_cont = false; break; }
+                    }
+                    if (is_pres) {
+                        IStream *stm = nullptr;
+                        if (stg->OpenStream(nm, nullptr, 0x10 /* STGM_READ | STGM_SHARE_EXCLUSIVE */, 0, &stm) >= 0 && stm) {
+                            FORMATETC_ f{}; DWORD advf = 0; SIZE_ ext = { 0, 0 }; MedBox *mb = nullptr;
+                            if (load_pres_stream(stm, &f, &advf, &ext, &mb)) {
+                                CacheSlot cs{};
+                                cs.conn = conn_id++;
+                                cs.fmt = f;
+                                cs.advf = advf;
+                                cs.box = mb;
+                                cs.extent = ext;
+                                cs.stream_name.assign((const char16_t *)nm);
+                                loaded_aspects |= f.dwAspect;
+                                loaded.push_back(std::move(cs));
+                            }
+                            stm->Release();
+                        }
+                    } else if (is_cont) {
+                        IStream *stm = nullptr;
+                        if (stg->OpenStream(nm, nullptr, 0x10, 0, &stm) >= 0 && stm) {
+                            MedBox *mb = nullptr; SIZE_ ext = { 0, 0 };
+                            if (load_contents_dib(stm, &mb, &ext)) {
+                                CacheSlot cs{};
+                                cs.conn = conn_id++;
+                                cs.fmt = { 8 /* CF_DIB */, nullptr, 1 /* DVASPECT_CONTENT */, -1, 1 /* TYMED_HGLOBAL */ };
+                                cs.advf = 0;
+                                cs.box = mb;
+                                cs.extent = ext;
+                                cs.stream_name.assign((const char16_t *)nm);
+                                cs.is_contents = true;
+                                loaded_aspects |= 1;
+                                loaded.push_back(std::move(cs));
+                            }
+                            stm->Release();
+                        }
+                    }
+                }
+                if (el.pwcsName) co_free(el.pwcsName);
+                el = {};
+            }
+            en->Release();
+        }
+
         stg->AddRef();
         IStorage *old = nullptr;
+        std::vector<MedBox *> drops;
         {
             tt::ScopedLock l(lock_);
             old = stg_;
             stg_ = stg;
+            for (auto &s : slots_) if (s.box) drops.push_back(s.box);
+            slots_.swap(loaded);
+            next_conn_ = conn_id;
             dirty_ = false;
         }
+        for (auto *dm : drops) dm->release();
         if (old) old->Release();
+        if (loaded_aspects) notify_view(loaded_aspects);
         return S_OK;
     }
     HRESULT WINAPI Save(IStorage *stg, BOOL) override
     {
         if (!stg) return E_INVALIDARG;
+        struct SaveItem { DWORD conn; FORMATETC_ fmt; DWORD advf; SIZE_ extent; MedBox *box; };
+        std::vector<SaveItem> items;
+        {
+            tt::ScopedLock l(lock_);
+            for (const auto &s : slots_) {
+                if (s.box) {
+                    s.box->add_ref();
+                    items.push_back({ s.conn, s.fmt, s.advf, s.extent, s.box });
+                }
+            }
+        }
+        unsigned idx = 0;
+        for (auto &it : items) {
+            std::vector<uint8_t> payload;
+            SIZE_ ext = it.extent;
+            if (extract_med_bytes(it.box->med, payload, ext)) {
+                WCHAR name[16] = { 2, 'O', 'l', 'e', 'P', 'r', 'e', 's',
+                                   (WCHAR)('0' + (idx / 100) % 10),
+                                   (WCHAR)('0' + (idx / 10) % 10),
+                                   (WCHAR)('0' + idx % 10), 0 };
+                IStream *stm = nullptr;
+                if (stg->CreateStream(name, 0x1012 /* STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, 0, &stm) >= 0 && stm) {
+                    uint32_t hdr[10] = {
+                        0xFFFFFFFFu, (uint32_t)it.fmt.cfFormat,
+                        4u,
+                        it.fmt.dwAspect, (uint32_t)it.fmt.lindex, it.advf, 0u,
+                        (uint32_t)ext.cx, (uint32_t)ext.cy, (uint32_t)payload.size()
+                    };
+                    if (write_stream_all(stm, hdr, sizeof hdr) &&
+                        (payload.empty() || write_stream_all(stm, payload.data(), payload.size()))) {
+                        tt::ScopedLock l(lock_);
+                        for (auto &s : slots_) if (s.conn == it.conn) { s.stream_name.assign((const char16_t *)name); s.is_contents = false; break; }
+                    }
+                    stm->Release();
+                    idx++;
+                }
+            }
+            it.box->release();
+        }
         dirty_ = false;
         return S_OK;
     }
@@ -1202,9 +1743,65 @@ public:
     }
 
     /* IOleCacheControl */
-    HRESULT WINAPI OnRun(IDataObject_ *) override { return S_OK; }
-    HRESULT WINAPI OnStop() override { return S_OK; }
+    HRESULT WINAPI OnRun(IDataObject_ *d) override
+    {
+        if (!d) return E_INVALIDARG;
+        OnStop();
+        std::vector<std::tuple<DWORD, FORMATETC_, DWORD>> snap;
+        {
+            tt::ScopedLock l(lock_);
+            d->AddRef();
+            running_data_ = d;
+            for (const auto &s : slots_)
+                if (!(s.advf & 0x08 /* ADVFCACHE_NOHANDLER */)) snap.push_back({ s.conn, s.fmt, s.advf });
+        }
+        for (auto &it : snap) {
+            DWORD dconn = 0;
+            FORMATETC_ f = std::get<1>(it);
+            if (d->DAdvise(&f, std::get<2>(it), &sink_, &dconn) >= 0) {
+                tt::ScopedLock l(lock_);
+                for (auto &s : slots_) if (s.conn == std::get<0>(it)) { s.dadvise_conn = dconn; break; }
+            }
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI OnStop() override
+    {
+        IDataObject_ *d = nullptr;
+        std::vector<DWORD> conns;
+        {
+            tt::ScopedLock l(lock_);
+            d = running_data_;
+            running_data_ = nullptr;
+            for (auto &s : slots_) {
+                if (s.dadvise_conn) { conns.push_back(s.dadvise_conn); s.dadvise_conn = 0; }
+            }
+        }
+        if (d) {
+            for (DWORD c : conns) d->DUnadvise(c);
+            d->Release();
+        }
+        return S_OK;
+    }
 };
+
+HRESULT WINAPI DataCacheInner::QueryInterface(const GUID &iid, void **out) { return o->inner_qi(iid, out); }
+ULONG WINAPI DataCacheInner::AddRef() { return o->inner_addref(); }
+ULONG WINAPI DataCacheInner::Release() { return o->inner_release(); }
+
+HRESULT WINAPI DataCacheSink::QueryInterface(const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (iid == IID_IUnknown_e || iid == IID_IAdviseSink_e) { *out = this; AddRef(); return S_OK; }
+    *out = nullptr;
+    return E_NOINTERFACE;
+}
+ULONG WINAPI DataCacheSink::AddRef() { return 1; }
+ULONG WINAPI DataCacheSink::Release() { return 1; }
+void WINAPI DataCacheSink::OnDataChange(FORMATETC_ *fmt, STGMEDIUM_ *med)
+{
+    if (fmt && med) o->SetData(fmt, med, FALSE);
+}
 
 /* ================================================================== DefaultHandler (OleCreateDefaultHandler / EmbeddingHelper) */
 
@@ -2167,8 +2764,12 @@ static WINAPI HRESULT tt_CreateDataCache(tt::IUnknown *outer, const GUID *clsid,
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!iid) return E_INVALIDARG;
-    if (outer && !(*iid == IID_IUnknown_e)) return CLASS_E_NOAGGREGATION_;
-    DataCache *dc = new DataCache(clsid ? *clsid : CLSID_NULL_e);
+    if (outer && !(*iid == IID_IUnknown_e)) return E_INVALIDARG;
+    DataCache *dc = new DataCache(clsid ? *clsid : CLSID_NULL_e, outer);
+    if (outer) {
+        *out = dc->inner_unk();
+        return S_OK;
+    }
     HRESULT hr = dc->QueryInterface(*iid, out);
     dc->Release();
     return hr;
