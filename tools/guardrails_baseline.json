@@ -35,25 +35,6 @@
     "src/netprofm.cpp": [
       "on_change"
     ],
-    "src/ole32_ext.cpp": [
-      "DataCache::ensure_slot_box"
-    ],
-    "src/p123_com_classes.cpp": [
-      "SharedPropertyGroupManagerObj::CreatePropertyGroup",
-      "SharedPropertyGroupManagerObj::get_Group",
-      "SharedPropertyGroupObj::CreateProperty",
-      "SharedPropertyGroupObj::CreatePropertyByPosition",
-      "SharedPropertyGroupObj::get_Property",
-      "SharedPropertyGroupObj::get_PropertyByPosition",
-      "XmlDocumentObj::get_root",
-      "XmlElemObj::get_children",
-      "XmlElemObj::get_text"
-    ],
-    "src/p2_web_script_classes.cpp": [
-      "ScriptModuleCollectionObj::Add",
-      "ScriptModuleCollectionObj::get_Item",
-      "ScriptModuleCollectionObj::get__NewEnum"
-    ],
     "src/quartz.cpp": [
       "Graph::AddFilter",
       "Graph::FindFilterByName",
@@ -81,28 +62,9 @@
     "src/mscms.cpp": [
       "tt_ColorCplLoadAssociationList"
     ],
-    "src/ole32_ext.cpp": [
-      "ClassMoniker::Enum",
-      "ObjrefMoniker::Enum"
-    ],
     "src/ole32_moniker.cpp": [
       "MonikerBase::Enum",
       "PointerMoniker::Enum"
-    ],
-    "src/p123_com_classes.cpp": [
-      "NewMonikerObj::Enum",
-      "PackagerMonikerObj::Enum",
-      "SimpleXmlTypeInfoObj::GetMops"
-    ],
-    "src/p4_com_classes.cpp": [
-      "ADORecordsetObj::get_ActiveCommand",
-      "DHTMLEditObj::get_DOM",
-      "DataLinksObj::PromptNew",
-      "SearchResultObj::get_RootCategories",
-      "SearchResultObj::get_Updates",
-      "SearchResultObj::get_Warnings",
-      "SpeechVoiceTearOff::get_AudioOutput",
-      "SpeechVoiceTearOff::get_AudioOutputStream"
     ],
     "src/shell32_fs.cpp": [
       "ClassMonikerImpl::Enum"
@@ -150,14 +112,6 @@
       "qi:CallingProcess::QueryInterface",
       "qi:ComContext::QueryInterface"
     ],
-    "src/ole32_ext.cpp": [
-      "qi:ClassMoniker::QueryInterface",
-      "qi:DataCacheSink::QueryInterface",
-      "qi:DefaultHandler::QueryInterface",
-      "qi:EnumStatData::QueryInterface",
-      "qi:FormatEtcEnum::QueryInterface",
-      "qi:ObjrefMoniker::QueryInterface"
-    ],
     "src/ole32_git.cpp": [
       "qi:Git::QueryInterface"
     ],
@@ -181,104 +135,6 @@
     ],
     "src/orpc.cpp": [
       "qi:ChannelBase::QueryInterface"
-    ],
-    "src/p123_com_classes.cpp": [
-      "qi:PackageObj::QueryInterface",
-      "qi:StdOleLinkObj::QueryInterface",
-      "qi:XmlDocumentObj::QueryInterface"
-    ],
-    "src/p2_web_script_classes.cpp": [
-      "qi:DictionaryObj::QueryInterface",
-      "qi:DriveCollectionObj::QueryInterface",
-      "qi:DriveObj::QueryInterface",
-      "qi:FileCollectionObj::QueryInterface",
-      "qi:FileObj::QueryInterface",
-      "qi:FileSystemObjectObj::QueryInterface",
-      "qi:FileTextStreamObj::QueryInterface",
-      "qi:FolderCollectionObj::QueryInterface",
-      "qi:FolderObj::QueryInterface",
-      "qi:FreeThreadedXMLHTTP60Obj::QueryInterface",
-      "qi:HHCtrlObj::QueryInterface",
-      "qi:ITStorageObj::QueryInterface",
-      "qi:MSITStoreObj::QueryInterface",
-      "qi:MXNamespaceManagerObj::QueryInterface",
-      "qi:MXWriterObj::QueryInterface",
-      "qi:MatchCollectionObj::QueryInterface",
-      "qi:MatchObj::QueryInterface",
-      "qi:NeutralWordBreakerObj::QueryInterface",
-      "qi:RegExpObj::QueryInterface",
-      "qi:SAXAttributesObj::QueryInterface",
-      "qi:SAXXMLReaderObj::QueryInterface",
-      "qi:ScriptEncoderObj::QueryInterface",
-      "qi:ScriptErrorObj::QueryInterface",
-      "qi:ScriptModuleCollectionObj::QueryInterface",
-      "qi:ScriptModuleObj::QueryInterface",
-      "qi:ScriptProcedureCollectionObj::QueryInterface",
-      "qi:ScriptProcedureObj::QueryInterface",
-      "qi:ScriptletTypeLibObj::QueryInterface",
-      "qi:SubMatchesObj::QueryInterface",
-      "qi:VariantEnum::QueryInterface",
-      "qi:WshCollectionObj::QueryInterface",
-      "qi:WshEnvironmentObj::QueryInterface",
-      "qi:WshExecObj::QueryInterface",
-      "qi:WshNetworkObj::QueryInterface",
-      "qi:WshShellObj::QueryInterface",
-      "qi:WshShortcutObj::QueryInterface",
-      "qi:XMLParserObj::QueryInterface",
-      "qi:XMLViewObj::QueryInterface"
-    ],
-    "src/p4_com_classes.cpp": [
-      "qi:ADOCommandObj::QueryInterface",
-      "qi:ADOConnectionObj::QueryInterface",
-      "qi:ADOParameterObj::QueryInterface",
-      "qi:ADORecordObj::QueryInterface",
-      "qi:ADORecordsetObj::QueryInterface",
-      "qi:ADOStreamObj::QueryInterface",
-      "qi:AutomaticUpdatesObj::QueryInterface",
-      "qi:AutomaticUpdatesSettingsObj::QueryInterface",
-      "qi:D3DX8Obj::QueryInterface",
-      "qi:DHTMLEditObj::QueryInterface",
-      "qi:DataConvertObj::QueryInterface",
-      "qi:DataInitializeObj::QueryInterface",
-      "qi:DataLinksObj::QueryInterface",
-      "qi:DirectX8Obj::QueryInterface",
-      "qi:DisplaySpecifierObj::QueryInterface",
-      "qi:DownloadResultObj::QueryInterface",
-      "qi:DsObjectPickerObj::QueryInterface",
-      "qi:DxDiagContainerObj::QueryInterface",
-      "qi:DxDiagProviderObj::QueryInterface",
-      "qi:EnumUserIdentityObj::QueryInterface",
-      "qi:ExtendedErrorInfoObj::QueryInterface",
-      "qi:GameExplorerObj::QueryInterface",
-      "qi:GameStatisticsMgrObj::QueryInterface",
-      "qi:GameStatisticsObj::QueryInterface",
-      "qi:GenericDmoMftObj::QueryInterface",
-      "qi:InstallationResultObj::QueryInterface",
-      "qi:MMCVersionInfoObj::QueryInterface",
-      "qi:MsdasqlEnumeratorObj::QueryInterface",
-      "qi:MsdasqlObj::QueryInterface",
-      "qi:RealTimeStylusObj::QueryInterface",
-      "qi:RowPositionObj::QueryInterface",
-      "qi:SearchResultObj::QueryInterface",
-      "qi:SimpleErrorInfoObj::QueryInterface",
-      "qi:SpDataKeyObj::QueryInterface",
-      "qi:SpMMAudioObj::QueryInterface",
-      "qi:SpObjectTokenCategoryObj::QueryInterface",
-      "qi:SpObjectTokenEnumObj::QueryInterface",
-      "qi:SpObjectTokenObj::QueryInterface",
-      "qi:SpResourceManagerObj::QueryInterface",
-      "qi:SpSharedRecognizerObj::QueryInterface",
-      "qi:SpStreamObj::QueryInterface",
-      "qi:SpVoiceObj::QueryInterface",
-      "qi:SystemInformationObj::QueryInterface",
-      "qi:TTSEngineComObj::QueryInterface",
-      "qi:UpdateDownloaderObj::QueryInterface",
-      "qi:UpdateInstallerObj::QueryInterface",
-      "qi:UpdateSearcherObj::QueryInterface",
-      "qi:UpdateSessionObj::QueryInterface",
-      "qi:UserIdentityManagerObj::QueryInterface",
-      "qi:UserIdentityObj::QueryInterface",
-      "qi:WindowsUpdateAgentInfoObj::QueryInterface"
     ],
     "src/rtworkq.cpp": [
       "qi:AsyncResult::QueryInterface",
