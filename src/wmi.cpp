@@ -976,10 +976,28 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_b(o, "IndexingEnabled", true);
         add_s(o, "Status", "OK");
         out.push_back(o);
+    } else if (ieq(cls, "Win32_LocalTime")) {
+        time_t now = time(nullptr);
+        struct tm tm = {};
+        localtime_r(&now, &tm);
+        object o; o.cls = "Win32_LocalTime";
+        add_i(o, "Day", tm.tm_mday, CIM_UINT32);
+        add_i(o, "DayOfWeek", tm.tm_wday, CIM_UINT32);
+        add_i(o, "Hour", tm.tm_hour, CIM_UINT32);
+        add_i(o, "Milliseconds", 0, CIM_UINT32);
+        add_i(o, "Minute", tm.tm_min, CIM_UINT32);
+        add_i(o, "Month", tm.tm_mon + 1, CIM_UINT32);
+        add_i(o, "Quarter", tm.tm_mon / 3 + 1, CIM_UINT32);
+        add_i(o, "Second", tm.tm_sec, CIM_UINT32);
+        add_i(o, "WeekInMonth", (tm.tm_mday - 1) / 7 + 1, CIM_UINT32);
+        add_i(o, "Year", tm.tm_year + 1900, CIM_UINT32);
+        out.push_back(o);
     } else if (ieq(cls, "Win32_Service") || ieq(cls, "Win32_PnPEntity") || ieq(cls, "Win32_StartupCommand") ||
                ieq(cls, "Win32_QuickFixEngineering") || ieq(cls, "Win32_Battery") || ieq(cls, "Win32_PnPSignedDriver") ||
                ieq(cls, "Win32_MotherboardDevice") || ieq(cls, "Win32_USBController") || ieq(cls, "Win32_USBHub") ||
                ieq(cls, "Win32_TimeZone") || ieq(cls, "Win32_PageFileUsage") || ieq(cls, "Win32_UserAccount") ||
+               ieq(cls, "Win32_CacheMemory") || ieq(cls, "Win32_DisplayControllerConfiguration") ||
+               ieq(cls, "SoftwareLicensingProduct") ||
                ieq(cls, "Win32_PerfFormattedData_PerfOS_Processor") || ieq(cls, "Win32_PerfFormattedData_PerfOS_Memory")) {
         /* known CIMV2 classes without instances here */
     } else { object unk; out.push_back(std::move(unk)); }   /* marker: unknown class */
@@ -2806,19 +2824,74 @@ public:
     }
 };
 
+/* ------------------------------------------------------------------ IClientSecurity subobject */
+
+class ClientSecurity final : public IClientSecurity {
+    tt::IUnknown *owner_;
+    DWORD authn_svc_ = 10;   /* RPC_C_AUTHN_WINNT */
+    DWORD authz_svc_ = 0;    /* RPC_C_AUTHZ_NONE */
+    DWORD authn_lvl_ = 2;    /* RPC_C_AUTHN_LEVEL_CONNECT */
+    DWORD imp_lvl_ = 3;      /* RPC_C_IMP_LEVEL_IMPERSONATE */
+    DWORD caps_ = 0;
+public:
+    explicit ClientSecurity(tt::IUnknown *owner) : owner_(owner) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+    ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+    ULONG WINAPI Release() override { return owner_->Release(); }
+    HRESULT WINAPI QueryBlanket(tt::IUnknown *proxy, DWORD *authn_svc, DWORD *authz_svc, WCHAR **princ, DWORD *authn_lvl, DWORD *imp_lvl, void **auth_info, DWORD *caps) override
+    {
+        if (!proxy) return E_INVALIDARG;
+        if (authn_svc) *authn_svc = authn_svc_;
+        if (authz_svc) *authz_svc = authz_svc_;
+        if (princ) *princ = nullptr;
+        if (authn_lvl) *authn_lvl = authn_lvl_;
+        if (imp_lvl) *imp_lvl = imp_lvl_;
+        if (auth_info) *auth_info = nullptr;
+        if (caps) *caps = caps_;
+        return S_OK;
+    }
+    HRESULT WINAPI SetBlanket(tt::IUnknown *proxy, DWORD authn_svc, DWORD authz_svc, WCHAR *princ, DWORD authn_lvl, DWORD imp_lvl, void *auth_info, DWORD caps) override
+    {
+        (void)princ; (void)auth_info;
+        if (!proxy) return E_INVALIDARG;
+        if (authn_svc != 0xFFFFFFFFu) authn_svc_ = authn_svc;
+        if (authz_svc != 0xFFFFFFFFu) authz_svc_ = authz_svc;
+        if (authn_lvl != 0) authn_lvl_ = authn_lvl;
+        if (imp_lvl != 0) imp_lvl_ = imp_lvl;
+        caps_ = caps;
+        return S_OK;
+    }
+    HRESULT WINAPI CopyProxy(tt::IUnknown *proxy, tt::IUnknown **copy) override
+    {
+        if (!proxy || !copy) return E_INVALIDARG;
+        *copy = proxy;
+        proxy->AddRef();
+        return S_OK;
+    }
+};
+
 /* ------------------------------------------------------------------ IEnumWbemClassObject */
 
 class Enumerator final : public tt::Com<Enumerator, IEnumWbemClassObject> {
     std::vector<object> objs_;
     size_t pos_ = 0;
+    HRESULT err_ = S_OK;   /* non-S_OK for deferred semi-sync errors */
+    ClientSecurity sec_{ static_cast<IEnumWbemClassObject *>(this) };
 public:
     explicit Enumerator(std::vector<object> o) : objs_(std::move(o)) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumWbemClassObject }); }
+    explicit Enumerator(HRESULT err) : err_(err) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == IID_IClientSecurity) { *out = static_cast<IClientSecurity *>(&sec_); AddRef(); return S_OK; }
+        return qi(iid, out, { &IID_IEnumWbemClassObject });
+    }
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
     HRESULT WINAPI Next(LONG timeout, ULONG count, IWbemClassObject **objs, ULONG *returned) override
     {
         (void)timeout;
         if (!objs || !returned) return WBEM_E_INVALID_PARAMETER;
+        if (err_ != S_OK) { *returned = 0; return err_; }
         ULONG n = 0;
         while (n < count && pos_ < objs_.size()) objs[n++] = new ClassObject(objs_[pos_++]);
         *returned = n;
@@ -2829,6 +2902,11 @@ public:
         if (!sink) return WBEM_E_INVALID_PARAMETER;
         com_hold<Enumerator> self(this);
         sink->AddRef();
+        if (err_ != S_OK) {
+            sink->SetStatus(WBEM_STATUS_COMPLETE, err_, nullptr, nullptr);
+            sink->Release();
+            return S_OK;
+        }
         ULONG n = 0;
         if (count > 0 && pos_ < objs_.size()) {
             std::vector<IWbemClassObject *> batch;
@@ -2850,16 +2928,27 @@ public:
     HRESULT WINAPI Clone(IEnumWbemClassObject **e) override
     {
         if (!e) return WBEM_E_INVALID_PARAMETER;
-        Enumerator *c = new Enumerator(objs_); c->pos_ = pos_; *e = c;
+        Enumerator *c = err_ != S_OK ? new Enumerator(err_) : new Enumerator(objs_);
+        c->pos_ = pos_;
+        *e = c;
         return S_OK;
     }
     HRESULT WINAPI Skip(LONG, ULONG count) override
     {
+        if (err_ != S_OK) return err_;
         size_t left = objs_.size() - pos_;
         pos_ += count < left ? count : left;
         return count <= left ? S_OK : WBEM_S_FALSE;
     }
 };
+
+static bool valid_namespace(const std::string &ns)
+{
+    return ieq(ns, "root") || ieq(ns, "root\\cimv2") || ieq(ns, "root\\default") ||
+           ieq(ns, "root\\wmi") || ieq(ns, "root\\SecurityCenter") || ieq(ns, "root\\SecurityCenter2") ||
+           ieq(ns, "root\\cimv2\\security\\microsofttpm") || ieq(ns, "root\\standardcimv2") ||
+           ieq(ns, "root\\microsoft\\windows\\defender") || ieq(ns, "root\\microsoft\\windows\\storage");
+}
 
 /* ------------------------------------------------------------------ IWbemServices */
 
@@ -2869,6 +2958,7 @@ class Services final : public tt::Com<Services, IWbemServices> {
     std::string ns_;
     pthread_mutex_t async_lock_;
     std::vector<async_op *> active_ops_;
+    ClientSecurity sec_{ static_cast<IWbemServices *>(this) };
 
     HRESULT run_assoc(const query &q, std::vector<object> &out)
     {
@@ -2999,6 +3089,9 @@ class Services final : public tt::Com<Services, IWbemServices> {
         } else if (ieq(ns_, "root\\microsoft\\windows\\defender")) {
             if (!ieq(q.cls, "MSFT_MpComputerStatus") && !ieq(q.cls, "MSFT_MpPreference"))
                 return WBEM_E_INVALID_CLASS;
+        } else if (ieq(ns_, "root\\microsoft\\windows\\storage")) {
+            if (!ieq(q.cls, "MSFT_PhysicalDisk"))
+                return WBEM_E_INVALID_CLASS;
         } else {
             return WBEM_E_INVALID_CLASS;
         }
@@ -3028,11 +3121,14 @@ class Services final : public tt::Com<Services, IWbemServices> {
         }
         return S_OK;
     }
-    HRESULT run(const query &q, IEnumWbemClassObject **e)
+    HRESULT run(const query &q, LONG flags, IEnumWbemClassObject **e)
     {
         std::vector<object> out;
         HRESULT hr = run_objects(q, out);
-        if (hr != S_OK) return hr;
+        if (hr != S_OK) {
+            if (flags & WBEM_FLAG_RETURN_IMMEDIATELY) { *e = new Enumerator(hr); return S_OK; }
+            return hr;
+        }
         *e = new Enumerator(std::move(out));
         return S_OK;
     }
@@ -3174,7 +3270,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IClientSecurity) { *out = nullptr; return E_NOINTERFACE; }   /* in-process: CoSetProxyBlanket succeeds anyway */
+        if (iid == IID_IClientSecurity) { *out = static_cast<IClientSecurity *>(&sec_); AddRef(); return S_OK; }
         return qi(iid, out, { &IID_IWbemServices });
     }
     HRESULT WINAPI OpenNamespace(BSTR ns, LONG flags, IWbemContext *, IWbemServices **out, IWbemCallResult **res) override
@@ -3192,12 +3288,7 @@ public:
         bool has_root = ieq(n, "root") || (n.size() > 5 && ieq(n.substr(0, 5), "root\\"));
         if (!has_root && !ns_.empty()) full = ns_ + "\\" + n;
         bool c2 = ieq(full, "root\\cimv2");
-        bool ok = c2 || ieq(full, "root") || ieq(full, "root\\wmi") ||
-                  ieq(full, "root\\SecurityCenter") || ieq(full, "root\\SecurityCenter2") ||
-                  ieq(full, "root\\cimv2\\security\\microsofttpm") ||
-                  ieq(full, "root\\standardcimv2") ||
-                  ieq(full, "root\\microsoft\\windows\\defender");
-        if (!ok) {
+        if (!valid_namespace(full)) {
             if (semisync) { *res = new CallResult(WBEM_E_INVALID_NAMESPACE, nullptr, nullptr); return S_OK; }
             return WBEM_E_INVALID_NAMESPACE;
         }
@@ -3295,7 +3386,13 @@ public:
         sink->AddRef(); sink->SetStatus(WBEM_STATUS_COMPLETE, WBEM_E_ACCESS_DENIED, nullptr, nullptr); sink->Release();
         return S_OK;
     }
-    HRESULT WINAPI CreateClassEnum(BSTR, LONG, IWbemContext *, IEnumWbemClassObject **e) override { if (e) *e = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateClassEnum(BSTR, LONG flags, IWbemContext *, IEnumWbemClassObject **e) override
+    {
+        if (!e) return WBEM_E_INVALID_PARAMETER;
+        if (flags & WBEM_FLAG_RETURN_IMMEDIATELY) { *e = new Enumerator(WBEM_E_NOT_SUPPORTED); return S_OK; }
+        *e = nullptr;
+        return E_NOTIMPL;
+    }
     HRESULT WINAPI CreateClassEnumAsync(BSTR, LONG, IWbemContext *, IWbemObjectSink *sink) override
     {
         if (!sink) return WBEM_E_INVALID_PARAMETER;
@@ -3324,13 +3421,13 @@ public:
         sink->AddRef(); sink->SetStatus(WBEM_STATUS_COMPLETE, WBEM_E_ACCESS_DENIED, nullptr, nullptr); sink->Release();
         return S_OK;
     }
-    HRESULT WINAPI CreateInstanceEnum(BSTR cls, LONG, IWbemContext *, IEnumWbemClassObject **e) override
+    HRESULT WINAPI CreateInstanceEnum(BSTR cls, LONG flags, IWbemContext *, IEnumWbemClassObject **e) override
     {
         if (!e || !cls) return WBEM_E_INVALID_PARAMETER;
         *e = nullptr;
         query q; q.cls = u8(cls);
         TT_TRACE("wmi: instances of %s\n", q.cls.c_str());
-        return run(q, e);
+        return run(q, flags, e);
     }
     HRESULT WINAPI CreateInstanceEnumAsync(BSTR cls, LONG flags, IWbemContext *, IWbemObjectSink *sink) override
     {
@@ -3342,16 +3439,20 @@ public:
         deliver_async(sink, flags, hr, std::move(objs));
         return S_OK;
     }
-    HRESULT WINAPI ExecQuery(BSTR lang, BSTR text, LONG, IWbemContext *, IEnumWbemClassObject **e) override
+    HRESULT WINAPI ExecQuery(BSTR lang, BSTR text, LONG flags, IWbemContext *, IEnumWbemClassObject **e) override
     {
-        if (!e || !text) return WBEM_E_INVALID_PARAMETER;
+        if (!e || !lang || !*lang || !text || !*text) return WBEM_E_INVALID_PARAMETER;
         *e = nullptr;
-        if (lang && !ieq(u8(lang), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
+        if (!ieq(u8(lang), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
         std::string t = u8(text);
         TT_TRACE("wmi: %s\n", t.c_str());
         query q = parse_wql(t);
-        if (!q.ok) { TT_TRACE("wmi: cannot parse query\n"); return WBEM_E_INVALID_QUERY; }
-        return run(q, e);
+        if (!q.ok) {
+            TT_TRACE("wmi: cannot parse query\n");
+            if (flags & WBEM_FLAG_RETURN_IMMEDIATELY) { *e = new Enumerator(WBEM_E_INVALID_QUERY); return S_OK; }
+            return WBEM_E_INVALID_QUERY;
+        }
+        return run(q, flags, e);
     }
     HRESULT WINAPI ExecQueryAsync(BSTR lang, BSTR text, LONG flags, IWbemContext *, IWbemObjectSink *sink) override
     {
@@ -3760,11 +3861,7 @@ public:
         while (!ns.empty() && ns.back() == '\\') ns.pop_back();
         TT_TRACE("wmi: connect %s\n", ns.c_str());
         bool cimv2 = ieq(ns, "root\\cimv2");
-        if (!cimv2 && !ieq(ns, "root\\wmi") && !ieq(ns, "root\\SecurityCenter2") &&
-            !ieq(ns, "root\\SecurityCenter") && !ieq(ns, "root") &&
-            !ieq(ns, "root\\cimv2\\security\\microsofttpm") &&
-            !ieq(ns, "root\\standardcimv2") &&
-            !ieq(ns, "root\\microsoft\\windows\\defender"))
+        if (!valid_namespace(ns))
             return WBEM_E_INVALID_NAMESPACE;
         *out = new Services(cimv2, cimv2 ? "ROOT\\CIMV2" : ns);
         return S_OK;

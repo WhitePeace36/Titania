@@ -305,6 +305,12 @@ struct IEnumWbemClassObject : tt::IUnknown {
     virtual HRESULT WINAPI Skip(LONG timeout, ULONG count) = 0;
 };
 
+struct IClientSecurity : tt::IUnknown {
+    virtual HRESULT WINAPI QueryBlanket(tt::IUnknown *proxy, DWORD *authn_svc, DWORD *authz_svc, WCHAR **princ, DWORD *authn_lvl, DWORD *imp_lvl, void **auth_info, DWORD *caps) = 0;
+    virtual HRESULT WINAPI SetBlanket(tt::IUnknown *proxy, DWORD authn_svc, DWORD authz_svc, WCHAR *princ, DWORD authn_lvl, DWORD imp_lvl, void *auth_info, DWORD caps) = 0;
+    virtual HRESULT WINAPI CopyProxy(tt::IUnknown *proxy, tt::IUnknown **copy) = 0;
+};
+
 struct IWbemServices : tt::IUnknown {
     virtual HRESULT WINAPI OpenNamespace(BSTR ns, LONG f, IWbemContext *ctx, IWbemServices **out, IWbemCallResult **res) = 0;
     virtual HRESULT WINAPI CancelAsyncCall(IWbemObjectSink *sink) = 0;
