@@ -1691,8 +1691,11 @@ static DWORD rw_target(HANDLE p, DWORD need, pid_t *pid, int *pidfd)
 static bool still_there(int pidfd) { pollfd x = { pidfd, POLLIN, 0 }; return pidfd < 0 || poll(&x, 1, 0) == 0; }   /* (readable: it ended, its pid may be another's) */
 static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, SIZE_T n, SIZE_T *done)
 {
+    if (done && !tt_mem_writable(done, sizeof(*done))) return set_error_ret(998 /* ERROR_NOACCESS */, FALSE);
     pid_t pid; int pidfd;
     if (DWORD e = rw_target(p, 0x10 /* PROCESS_VM_READ */, &pid, &pidfd)) return set_error_ret(e, FALSE);
+    if (!n) { if (done) *done = 0; return TRUE; }
+    if (!buf || !tt_mem_writable(buf, n)) { if (done) *done = 0; return set_error_ret(998 /* ERROR_NOACCESS */, FALSE); }
     bool self = !pid;
     if (self) pid = getpid();
     else if (!still_there(pidfd)) return set_error_ret(ERROR_PARTIAL_COPY, FALSE);

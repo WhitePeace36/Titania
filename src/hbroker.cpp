@@ -53,6 +53,7 @@ bool tt_pid_alive(pid_t pid);
 uint64_t tt_pidns_id(void);
 bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);   /* process.cpp */
 extern bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer, uint32_t via, int *redirect, uint64_t *asked);   /* xwindow.cpp */
+void tt_memory_mark_no_change(void *alloc_base);   /* kernel32_vm.cpp */
 extern bool tt_xembed_serve_info(uint32_t child, void *out, size_t n);
 uintptr_t tt_max_app_address(void);   /* kernel32.cpp */
 extern bool tt_xembed_asked(uint32_t child, uint32_t parent);   /* xembed.cpp */
@@ -68,6 +69,8 @@ enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, 
 struct hb_tt { uint32_t il, arg; };
 /* HB_VM: m.handle the call (TT_VM_*), m.access the runtime's machine, m.flags 4 (PINFO): connect fast, 8: a query (call); the request and the answer in m.path */
 struct hb_vm { uint64_t addr, size, hi; uint32_t type, prot, old, err, il, ntst; tt_vm_mbi mbi; };
+struct hb_vm_map { uint64_t sec_size, offset, commit; uint32_t sec_prot, alloc_type, view_prot, access; };
+static_assert(sizeof(hb_vm_map) == 40 && sizeof(hb_vm) + sizeof(hb_vm_map) <= 1024, "one layout for 32- and 64-bit processes");
 struct hb_msg {
     uint32_t op, handle, flags, access;   /* flags: 1 inheritable, 2 close the source (GET) */
     int32_t status;                       /* reply: 0 or a Win32 error */
@@ -648,6 +651,51 @@ bool serve(int c, bool need_pidfd)
                 at = next;
             }
             memcpy(r.path + sizeof a, &reg, sizeof reg);
+            break;
+        }
+        case TT_VM_MAP_VIEW: {
+            if (fd < 0) { err = ERROR_INVALID_HANDLE; a.ntst = 0xC0000008u; break; }
+            hb_vm_map mm; memcpy(&mm, m.path + sizeof q, sizeof mm);
+            if (mm.commit != (uint64_t)(SIZE_T)mm.commit) { err = ERROR_INVALID_PARAMETER; a.ntst = 0xC000000Du; break; }
+            DWORD merr = 0;
+            void *p = tt_map_view_raw(fd, mm.sec_size, mm.sec_prot, NULL, NULL, mm.access, mm.offset, (SIZE_T)q.size, addr, (uintptr_t)hi, &merr);
+            if (!p) {
+                err = merr ? merr : ERROR_NOT_ENOUGH_MEMORY;
+                a.ntst = merr == 193 ? 0xC000007Bu /* STATUS_INVALID_IMAGE_FORMAT */
+                       : merr == 1132 ? 0xC0000220u /* STATUS_MAPPED_ALIGNMENT */
+                       : merr == 487 ? 0xC0000018u /* STATUS_CONFLICTING_ADDRESSES */
+                       : merr == ERROR_ACCESS_DENIED ? 0xC0000022u
+                       : merr == ERROR_NOT_ENOUGH_MEMORY ? 0xC0000017u
+                       : 0xC000000Du;
+                break;
+            }
+            if ((mm.alloc_type & 0x400000u) || (mm.sec_prot & 0x400000u)) tt_memory_mark_no_change(p);
+            SIZE_T req_n = (SIZE_T)q.size ? (SIZE_T)q.size : (SIZE_T)(mm.sec_size - mm.offset);
+            SIZE_T mapped_sz = (req_n + 0xFFF) & ~(SIZE_T)0xFFF;
+            a.addr = (uint64_t)(uintptr_t)p;
+            a.size = (uint64_t)mapped_sz;
+            a.ntst = 0;
+            if (mm.sec_prot & 0x1000000u /* SEC_IMAGE */) {
+                if (mm.offset > 0) {
+                    a.ntst = 0x40000003u /* STATUS_IMAGE_NOT_AT_BASE */;
+                } else if (mapped_sz >= 0x40) {
+                    const uint8_t *b = (const uint8_t *)p;
+                    uint32_t pe = 0; memcpy(&pe, b + 0x3C, 4);
+                    if ((size_t)pe + 56 <= mapped_sz) {
+                        uint16_t magic = 0; memcpy(&magic, b + pe + 24, 2);
+                        uint64_t ib = 0;
+                        if (magic == 0x20B) memcpy(&ib, b + pe + 24 + 24, 8);
+                        else { uint32_t v = 0; memcpy(&v, b + pe + 24 + 28, 4); ib = v; }
+                        if (ib != (uint64_t)(uintptr_t)p) a.ntst = 0x40000003u;
+                    }
+                }
+            }
+            break;
+        }
+        case TT_VM_UNMAP_VIEW: {
+            bool ok = tt_unmap_view_local(addr, false);
+            a.ntst = ok ? 0u : 0xC0000019u /* STATUS_NOT_MAPPED_VIEW */;
+            err = ok ? 0 : 487 /* ERROR_INVALID_ADDRESS */;
             break;
         }
         default: err = ERROR_INVALID_PARAMETER;
@@ -1264,6 +1312,61 @@ NTSTATUS tt_hbroker_vm_region(pid_t pid, uint64_t addr, tt_vm_region *out_region
     if (a.err) return tt_vm_status(a.err, TT_VM_REGION);
     if (out_region) memcpy(out_region, r.path + sizeof a, sizeof *out_region);
     return 0;
+}
+
+/* Remote NtMapViewOfSection via handle broker (passes section fd over SCM_RIGHTS). */
+NTSTATUS tt_hbroker_vm_map_view(pid_t pid, int fd, uint64_t sec_size, DWORD sec_prot, uint64_t offset,
+                                uint64_t *base, uint64_t *size, uint64_t commit, uint64_t hi,
+                                DWORD alloc_type, DWORD view_prot, DWORD access)
+{
+    if (fd < 0) return (NTSTATUS)0xC0000008;
+    hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_MAP_VIEW; m.access = TT_64 ? 0x8664u : 0x14Cu;
+    hb_vm q = {}; q.addr = base ? *base : 0; q.size = size ? *size : 0; q.hi = hi; q.il = tt_process_il();
+    static const int claim = test_delay("TITANIA_TEST_HB_CLAIM_IL");
+    if (claim) q.il = (uint32_t)claim;
+    hb_vm_map mm = {};
+    mm.sec_size = sec_size; mm.offset = offset; mm.commit = commit;
+    mm.sec_prot = sec_prot; mm.alloc_type = alloc_type; mm.view_prot = view_prot; mm.access = access;
+    memcpy(m.path, &q, sizeof q);
+    memcpy(m.path + sizeof q, &mm, sizeof mm);
+    hb_msg r; int rfd;
+    DWORD err = (DWORD)call(pid, m, fd, &r, &rfd);
+    if (rfd >= 0) close(rfd);
+    tt_hb_vm_noanswer = err == ERROR_INVALID_HANDLE || err == 109 /* ERROR_BROKEN_PIPE */ || err == 1460 || err == ERROR_NOT_SUPPORTED;
+    if (err) {
+        if (err == ERROR_INVALID_HANDLE || err == 109 || err == 1460) err = ERROR_ACCESS_DENIED;
+        return tt_vm_status(err, TT_VM_MAP_VIEW);
+    }
+    hb_vm a; memcpy(&a, r.path, sizeof a);
+    NTSTATUS st = (NTSTATUS)a.ntst;
+    if (st == 0 || st == (NTSTATUS)0x40000003 /* STATUS_IMAGE_NOT_AT_BASE */) {
+        if (base) *base = a.addr;
+        if (size) *size = a.size;
+        return st;
+    }
+    if (a.ntst) return st;
+    return a.err ? tt_vm_status(a.err, TT_VM_MAP_VIEW) : 0;
+}
+
+/* Remote NtUnmapViewOfSection via handle broker. */
+NTSTATUS tt_hbroker_vm_unmap_view(pid_t pid, uint64_t addr)
+{
+    hb_msg m = {}; m.op = HB_VM; m.handle = TT_VM_UNMAP_VIEW; m.access = TT_64 ? 0x8664u : 0x14Cu;
+    hb_vm q = {}; q.addr = addr; q.il = tt_process_il();
+    static const int claim = test_delay("TITANIA_TEST_HB_CLAIM_IL");
+    if (claim) q.il = (uint32_t)claim;
+    memcpy(m.path, &q, sizeof q);
+    hb_msg r; int rfd;
+    DWORD err = (DWORD)call(pid, m, -1, &r, &rfd);
+    if (rfd >= 0) close(rfd);
+    tt_hb_vm_noanswer = err == ERROR_INVALID_HANDLE || err == 109 /* ERROR_BROKEN_PIPE */ || err == 1460 || err == ERROR_NOT_SUPPORTED;
+    if (err) {
+        if (err == ERROR_INVALID_HANDLE || err == 109 || err == 1460) err = ERROR_ACCESS_DENIED;
+        return tt_vm_status(err, TT_VM_UNMAP_VIEW);
+    }
+    hb_vm a; memcpy(&a, r.path, sizeof a);
+    if (a.ntst) return (NTSTATUS)a.ntst;
+    return a.err ? tt_vm_status(a.err, TT_VM_UNMAP_VIEW) : 0;
 }
 
 /* a process setting in process pid (TT_VM_PINFO) */

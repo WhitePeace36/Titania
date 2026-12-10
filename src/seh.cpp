@@ -1111,12 +1111,15 @@ static bool check_resource_write(const EXCEPTION_RECORD *rec)
 
 static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep)
 {
+    if (ep && ep->ExceptionRecord && (ep->ExceptionRecord->ExceptionFlags & 0x10u /* EXCEPTION_NESTED_CALL */)) return 0;
     if (ep && check_resource_write(ep->ExceptionRecord)) return -1 /* EXCEPTION_CONTINUE_EXECUTION */;
     /* a debugger attached (ProcessDebugPort): EXCEPTION_CONTINUE_SEARCH without the program's filter, so the exception
      * reaches the debugger as its second chance (as Windows' UnhandledExceptionFilter) */
     if (tt_dbg_on) return 0;
     LONG r = call_top_filter(ep);
-    return r != 0 /* EXCEPTION_CONTINUE_SEARCH */ ? r : 1 /* EXCEPTION_EXECUTE_HANDLER */;
+    if (r != 0 /* EXCEPTION_CONTINUE_SEARCH */) return r;
+    if (tt_dbg_aedebug_launch() && tt_dbg_on) return 0;
+    return 1 /* EXCEPTION_EXECUTE_HANDLER */;
 }
 
 static LONG call_veh(veh **list, EXCEPTION_RECORD *rec, CONTEXT *ctx)
@@ -1217,11 +1220,20 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
             if (retriable_continue(ctx, retriable, orig_rip, orig_rsp)) return;
             tt_RtlRestoreContext(ctx, NULL);
         }
-    } else if (call_top_filter(&ep) == -1) {
-        tt_nosuspend = region; tt_ns_blocked = blocked;
-        if (retriable_continue(ctx, retriable, orig_rip, orig_rsp)) return;
-        continue_execution(ctx, rec);
-    }   /* EXCEPTION_CONTINUE_EXECUTION */
+    } else {
+        LONG tf = call_top_filter(&ep);
+        if (tf == -1) {
+            tt_nosuspend = region; tt_ns_blocked = blocked;
+            if (retriable_continue(ctx, retriable, orig_rip, orig_rsp)) return;
+            continue_execution(ctx, rec);
+        } else if (tf == 0 && tt_dbg_aedebug_launch() && tt_dbg_on) {
+            if (tt_dbg_exception(rec, ctx, false, false)) {
+                tt_nosuspend = region; tt_ns_blocked = blocked;
+                if (retriable_continue(ctx, retriable, orig_rip, orig_rsp)) return;
+                tt_RtlRestoreContext(ctx, NULL);
+            }
+        }
+    }   /* EXCEPTION_CONTINUE_EXECUTION / AeDebug attach */
     tt::module_loc loc = tt::locate_module_by_addr(rec->ExceptionAddress);
     char by[128]; raise_caller(rec, ctx, by, sizeof by);
     const char *cname = tt_seh_code_name(rec->ExceptionCode);

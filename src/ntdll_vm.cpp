@@ -567,14 +567,15 @@ void forget_image_view_meta(const void *base)
     }
 }
 
-NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE_T *size, ULONG alloc_type, ULONG prot)
+NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE_T *size, ULONG alloc_type, ULONG prot, uintptr_t hi_limit = 0, SIZE_T commit = 0)
 {
     if (!base || !size) return ST_ACCESS_VIOLATION;
     if (is_pseudo_handle(sec, true)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref o = tt::handle(sec, 0);
     if (!o) return ST_INVALID_HANDLE;
     if (o->type != TT_OBJ_MAPPING) return ST_OBJECT_TYPE_MISMATCH;
-    if (NTSTATUS st = process_status(process)) return st;
+    pid_t pid = 0;
+    if (NTSTATUS st = alloc_target(process, &pid)) return st;
     if (offset & 0xFFFF || ((uintptr_t)*base & 0xFFFF)) return ST_MAPPED_ALIGNMENT;
     /* Windows accepts SEC_NO_CHANGE (self-remapping protectors), MEM_DIFFERENT_IMAGE_BASE_OK, MEM_DOS_LIM, SEC_LARGE_PAGES */
     if (alloc_type & ~(0x2000u /* MEM_RESERVE */ | 0x100000u /* MEM_TOP_DOWN */ | SEC_NO_CHANGE | MEM_DIFF_BASE_OK |
@@ -591,28 +592,56 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     } else if (prot == 0x10 || prot == 0x20 || prot == 0x40 || prot == 0x80) {
         access = 0x20 /* FILE_MAP_EXECUTE */;
     }
+    DWORD granted = tt_handle_access(sec);
+    if (granted) {
+        DWORD need = 0;
+        if (access & 0x2 /* FILE_MAP_WRITE */) need |= 0x2 /* SECTION_MAP_WRITE */;
+        if (access & 0x4 /* FILE_MAP_READ */) need |= 0x4 /* SECTION_MAP_READ */;
+        if ((access & 0x1 /* FILE_MAP_COPY */) && !(access & 0x2)) need |= 0x4 /* SECTION_MAP_READ */;
+        if (access & 0x20 /* FILE_MAP_EXECUTE */) need |= 0x8 /* SECTION_MAP_EXECUTE */;
+        if (!need) need = 0x4 /* SECTION_MAP_READ */;
+        if ((granted & need) != need) return ST_ACCESS_DENIED;
+    }
     SIZE_T n = *size ? *size : (SIZE_T)(total - offset);
     if ((uintptr_t)*base > tt_max_app_address() || (*base && n > tt_max_app_address() - (uintptr_t)*base + 1)) return ST_INVALID_PARAMETER_3;   /* beyond user space */
-    API(mv, "kernel32", MapViewOfFileEx, void *(WINAPI *MapViewOfFileEx_t)(HANDLE, DWORD, DWORD, DWORD, SIZE_T, void *));
-    KeepLastError keep;
-    void *p = mv(sec, access, (DWORD)(offset >> 32), (DWORD)offset, n, *base);
-    if (!p) { DWORD e = tt_get_last_error(); return e == 193 /* ERROR_BAD_EXE_FORMAT */ ? ST_INVALID_IMAGE_FORMAT : from_error(e); }
+    if (pid) {
+        uint64_t rbase = (uint64_t)(uintptr_t)*base;
+        uint64_t rsize = (uint64_t)*size;
+        NTSTATUS st = tt_hbroker_vm_map_view(pid, o->u.mapping.fd, total, o->u.mapping.prot, offset,
+                                             &rbase, &rsize, (uint64_t)commit, (uint64_t)hi_limit,
+                                             alloc_type, prot, access);
+        if (st == ST_SUCCESS || st == ST_IMAGE_NOT_AT_BASE) {
+            *base = (void *)(uintptr_t)rbase;
+            *size = (SIZE_T)rsize;
+        }
+        return st;
+    }
+    DWORD err = 0;
+    void *p = tt_map_view_raw(o->u.mapping.fd, total, o->u.mapping.prot, o->u.mapping.rsec, o.get(), access, offset, n, *base, *base ? 0 : hi_limit, &err);
+    if (!p) return err == 193 /* ERROR_BAD_EXE_FORMAT */ ? ST_INVALID_IMAGE_FORMAT : from_error(err);
     if ((alloc_type & SEC_NO_CHANGE) || (o->u.mapping.prot & SEC_NO_CHANGE)) tt_memory_mark_no_change(p);
-    SIZE_T mapped_sz = (o->u.mapping.prot & SEC_IMAGE) ? page_up(total) : page_up(n);
+    SIZE_T mapped_sz = page_up(n);
     *base = p; *size = mapped_sz;
-    if (o->u.mapping.prot & SEC_IMAGE) {   /* an image view away from its preferred base: STATUS_IMAGE_NOT_AT_BASE */
+    if (o->u.mapping.prot & SEC_IMAGE) {   /* an image view away from its preferred base (or offset > 0): STATUS_IMAGE_NOT_AT_BASE */
+        if (offset > 0) return ST_IMAGE_NOT_AT_BASE;
         const uint8_t *b = (const uint8_t *)p;
-        uint32_t pe; memcpy(&pe, b + 0x3C, 4);
-        uint16_t magic; memcpy(&magic, b + pe + 24, 2);
-        uint64_t ib = 0;
-        if (magic == 0x20B) memcpy(&ib, b + pe + 24 + 24, 8); else { uint32_t v; memcpy(&v, b + pe + 24 + 28, 4); ib = v; }
-        if (ib != (uint64_t)(uintptr_t)p) return ST_IMAGE_NOT_AT_BASE;
+        if (mapped_sz >= 0x40) {
+            uint32_t pe = 0; memcpy(&pe, b + 0x3C, 4);
+            if ((size_t)pe + 56 <= mapped_sz) {
+                uint16_t magic = 0; memcpy(&magic, b + pe + 24, 2);
+                uint64_t ib = 0;
+                if (magic == 0x20B) memcpy(&ib, b + pe + 24 + 24, 8); else { uint32_t v; memcpy(&v, b + pe + 24 + 28, 4); ib = v; }
+                if (ib != (uint64_t)(uintptr_t)p) return ST_IMAGE_NOT_AT_BASE;
+            }
+        }
     }
     return ST_SUCCESS;
 }
 NTSTATUS unmap_view(HANDLE process, void *addr)
 {
-    if (NTSTATUS st = process_status(process)) return st;
+    pid_t pid = 0;
+    if (NTSTATUS st = alloc_target(process, &pid)) return st;
+    if (pid) return tt_hbroker_vm_unmap_view(pid, (uintptr_t)addr);
     return tt_unmap_view_local(addr, false) ? ST_SUCCESS : ST_NOT_MAPPED_VIEW;
 }
 /* the file a mapped address shows in /proc/self/maps, as stat() identifies it (false: not file-backed, or
@@ -949,18 +978,22 @@ static WINAPI NTSTATUS tt_NtMapViewOfSection(HANDLE sec, HANDLE process, void **
     memcpy(&local_size, size, sizeof local_size);
     void *want = local_base;
     SIZE_T wsz = local_size;
+    uintptr_t hi = 0;
     NTSTATUS st = (inherit != 1 && inherit != 2) ? ST_INVALID_PARAMETER_8 :
-                  (zero_bits > 21 && zero_bits < 0x10000) ? ST_INVALID_PARAMETER :
-                  map_view(sec, process, &local_base, (uint64_t)off_val, &local_size, alloc_type, prot);
+                  !zero_bits_limit(zero_bits, &hi) ? ST_INVALID_PARAMETER :
+                  map_view(sec, process, &local_base, (uint64_t)off_val, &local_size, alloc_type, prot, hi, commit);
     /* CommitSize: the first pages of a SEC_RESERVE section's view come out committed (up to the view's size; other
      * sections' views are all committed anyway). Bug, review 247 M2: ignored, they stayed reserved. */
     if (st == ST_SUCCESS || st == ST_IMAGE_NOT_AT_BASE) {
         if (st == ST_SUCCESS && commit) {
-            tt::Ref o = tt::handle(sec, TT_OBJ_MAPPING);
-            if (o && o->u.mapping.rsec) {
-                DWORD acc = prot & 0xFF, cp = acc == 0x08 ? 0x04 : acc == 0x80 ? 0x40 : acc;   /* write-copy: commit as read-write */
-                DWORD err = 0;
-                tt_virtual_alloc(local_base, commit < local_size ? commit : local_size, 0x1000 /* MEM_COMMIT */, cp, &err);
+            pid_t cpid = 0;
+            if (alloc_target(process, &cpid) == 0 && cpid == 0) {
+                tt::Ref o = tt::handle(sec, TT_OBJ_MAPPING);
+                if (o && o->u.mapping.rsec) {
+                    DWORD acc = prot & 0xFF, cp = acc == 0x08 ? 0x04 : acc == 0x80 ? 0x40 : acc;   /* write-copy: commit as read-write */
+                    DWORD err = 0;
+                    tt_virtual_alloc(local_base, commit < local_size ? commit : local_size, 0x1000 /* MEM_COMMIT */, cp, &err);
+                }
             }
         }
         memcpy(base, &local_base, sizeof local_base);

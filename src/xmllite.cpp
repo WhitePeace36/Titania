@@ -217,6 +217,9 @@ constexpr HRESULT WC_E_PI_                  = (HRESULT)0xC00CEE4A;
 constexpr HRESULT WC_E_UNDECLAREDENTITY_    = (HRESULT)0xC00CEE47;
 constexpr HRESULT WC_E_UNIQUEATTRIBUTE_     = (HRESULT)0xC00CEE3C;
 constexpr HRESULT WC_E_DTDPROHIBITED_       = (HRESULT)0xC00CEE4F;
+constexpr HRESULT NC_E_QNAMECHARACTER_      = (HRESULT)0xC00CEE61;
+constexpr HRESULT NC_E_QNAMECOLON_          = (HRESULT)0xC00CEE62;
+constexpr HRESULT NC_E_NAMECOLON_           = (HRESULT)0xC00CEE63;
 constexpr HRESULT NC_E_UNDECLAREDPREFIX_    = (HRESULT)0xC00CEE65;
 constexpr HRESULT SC_E_MAXELEMENTDEPTH_     = (HRESULT)0xC00CEE81;
 constexpr HRESULT WR_E_NONWHITESPACE_       = (HRESULT)0xC00CEF01;
@@ -703,6 +706,26 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
         return S_OK;
     }
 
+    /* XML Namespaces QName: NCName (':' NCName)? — no leading/trailing/multiple ':' */
+    HRESULT read_qname(std::u16string &out)
+    {
+        out.clear();
+        if (pos_ >= buf_.size() || !is_xml_name_start(buf_[pos_]) || buf_[pos_] == u':')
+            return NC_E_QNAMECHARACTER_;
+        out.push_back(next_ch());
+        bool seen_colon = false;
+        while (pos_ < buf_.size() && is_xml_name_char(buf_[pos_])) {
+            char16_t c = next_ch();
+            if (c == u':') {
+                if (seen_colon) return NC_E_QNAMECOLON_;
+                seen_colon = true;
+            }
+            out.push_back(c);
+        }
+        if (seen_colon && out.back() == u':') return NC_E_QNAMECHARACTER_;
+        return S_OK;
+    }
+
     HRESULT decode_entity(std::u16string &out)
     {
         /* Assumes '&' already consumed */
@@ -1117,9 +1140,11 @@ public:
             }
             if (match_lit(u"<?")) {
                 advance_n(2);
+                if (pos_ < buf_.size() && buf_[pos_] == u':') { set_nt(XMLNODE_None); return fail_with(WC_E_PI_); }
                 std::u16string target;
                 HRESULT hr = read_name(target);
                 if (FAILED(hr)) { set_nt(XMLNODE_None); return fail_with(WC_E_PI_); }
+                if (target.find(u':') != std::u16string::npos) { set_nt(XMLNODE_None); return fail_with(NC_E_NAMECOLON_); }
                 std::string low = u16_to_ascii_lower(target);
                 if (low == "xml") {
                     if (target != u"xml") { set_nt(XMLNODE_None); return fail_with(WC_E_PI_); }
@@ -1164,9 +1189,10 @@ public:
                 return S_OK;
             }
             if (match_lit(u"</")) {
+                if (elem_stack_.empty() && !saw_root_) { set_nt(XMLNODE_None); return fail_with(NC_E_QNAMECHARACTER_); }
                 advance_n(2);
                 std::u16string qname;
-                HRESULT hr = read_name(qname);
+                HRESULT hr = read_qname(qname);
                 if (FAILED(hr)) { set_nt(XMLNODE_None); return fail_with(hr); }
                 skip_ws();
                 if (peek() != '>') { set_nt(XMLNODE_None); return fail_with(WC_E_GREATERTHAN_); }
@@ -1200,7 +1226,7 @@ public:
             }
 
             std::u16string qname;
-            HRESULT hr = read_name(qname);
+            HRESULT hr = read_qname(qname);
             if (FAILED(hr)) { set_nt(XMLNODE_None); return fail_with(hr); }
 
             size_t ns_base = ns_stack_.size();
@@ -1215,7 +1241,7 @@ public:
 
                 Attr a;
                 a.line = line_; a.col = col_;
-                hr = read_name(a.qname);
+                hr = read_qname(a.qname);
                 if (FAILED(hr)) { set_nt(XMLNODE_None); return fail_with(hr); }
                 split_qname(a.qname, a.prefix, a.local);
                 skip_ws();

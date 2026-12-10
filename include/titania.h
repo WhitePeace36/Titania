@@ -1651,13 +1651,20 @@ void tt_crt_thread_module_release(tt_thread *t);   /* misc.cpp: a _beginthread[e
 struct tt_vm_mbi { uint64_t base, alloc_base, size; uint32_t alloc_prot, state, protect, type; };
 /* MEMORY_REGION_INFORMATION of either runtime (32/64-bit cross-arch safe layout) */
 struct tt_vm_region { uint64_t alloc_base, region_size, commit_size; uint32_t alloc_prot, region_type; };
-enum { TT_VM_ALLOC = 1, TT_VM_FREE = 2, TT_VM_PROTECT = 3, TT_VM_QUERY = 4, TT_VM_HCOUNT = 5, TT_VM_IL = 6, TT_VM_GEN = 7, TT_VM_PINFO = 8, TT_VM_MAPPED_NAME = 9, TT_VM_REGION = 10, TT_VM_CREATE_THREAD = 11 };   /* IL: the process's integrity RID in *out */
+enum { TT_VM_ALLOC = 1, TT_VM_FREE = 2, TT_VM_PROTECT = 3, TT_VM_QUERY = 4, TT_VM_HCOUNT = 5, TT_VM_IL = 6, TT_VM_GEN = 7, TT_VM_PINFO = 8, TT_VM_MAPPED_NAME = 9, TT_VM_REGION = 10, TT_VM_CREATE_THREAD = 11, TT_VM_MAP_VIEW = 12, TT_VM_UNMAP_VIEW = 13 };   /* IL: the process's integrity RID in *out */
 #ifdef __cplusplus
 /* TEB-free local mapped filename lookup (NT path, e.g. \Device\HarddiskVolume1\...): 0 or NTSTATUS */
 NTSTATUS tt_local_mapped_filename(const void *addr, std::u16string *out);
 /* Remote NtQueryVirtualMemory(MemoryMappedFilenameInformation / MemoryRegionInformation) via handle broker */
 NTSTATUS tt_hbroker_vm_mapped_name(pid_t pid, uint64_t addr, std::string *out_utf8);
 NTSTATUS tt_hbroker_vm_region(pid_t pid, uint64_t addr, struct tt_vm_region *out_region);
+NTSTATUS tt_hbroker_vm_map_view(pid_t pid, int fd, uint64_t sec_size, DWORD sec_prot, uint64_t offset,
+                                uint64_t *base, uint64_t *size, uint64_t commit, uint64_t hi,
+                                DWORD alloc_type, DWORD view_prot, DWORD access);
+NTSTATUS tt_hbroker_vm_unmap_view(pid_t pid, uint64_t addr);
+void *tt_map_view_raw(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec, tt_object *sec_obj,
+                      DWORD access, uint64_t off, SIZE_T n, void *addr, uintptr_t hi_limit, DWORD *err_out);
+bool tt_unmap_view_local(const void *p, bool exact_base);
 #endif
 /* another process's settings (PINFO): sets (set) or reads its value of a process information class in process pid; d: the
  * value, 24 bytes in and out (tt_process_info_serve, ntdll.cpp, has the layouts). The caller checked its handle's rights,
@@ -1829,6 +1836,7 @@ bool tt_dbg_output(const char *a, const WCHAR *w);   /* OutputDebugString to a d
 bool tt_dbg_query(HANDLE h, bool *debugged, bool *only_this);
 bool tt_dbg_inherited(DWORD create_flags);
 bool tt_dbg_created(DWORD pid, HANDLE hproc, DWORD create_flags);
+bool tt_dbg_aedebug_launch(void);   /* JIT AeDebug launch on unhandled exception; true if event signaled */
 void tt_freeze_others(void);          /* process.cpp: every other program thread stops (a debug event), apart from the suspend counts */
 void tt_unfreeze(void);
 void tt_thread_initial_context(tt_thread *t, CONTEXT *c);   /* as a new thread shows at RtlUserThreadStart */

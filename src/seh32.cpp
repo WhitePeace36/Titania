@@ -218,10 +218,13 @@ static bool check_resource_write(const EXCEPTION_RECORD *rec)
 
 static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep)
 {
+    if (ep && ep->ExceptionRecord && (ep->ExceptionRecord->ExceptionFlags & 0x10u /* EXCEPTION_NESTED_CALL */)) return 0;
     if (ep && check_resource_write(ep->ExceptionRecord)) return -1 /* EXCEPTION_CONTINUE_EXECUTION */;
     if (tt_dbg_on) return 0;   /* a debugger: EXCEPTION_CONTINUE_SEARCH, its second chance (seh.cpp) */
     LONG r = call_top_filter(ep);
-    return r != 0 /* EXCEPTION_CONTINUE_SEARCH */ ? r : 1 /* EXCEPTION_EXECUTE_HANDLER */;
+    if (r != 0 /* EXCEPTION_CONTINUE_SEARCH */) return r;
+    if (tt_dbg_aedebug_launch() && tt_dbg_on) return 0;
+    return 1 /* EXCEPTION_EXECUTE_HANDLER */;
 }
 
 /* ------------------------------------------------------------------ contexts */
@@ -360,7 +363,11 @@ static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *
     EXCEPTION_POINTERS ep = { rec, ctx };
     if (check_resource_write(rec)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); }
     if (tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); } }   /* the debugger's second chance (seh.cpp) */
-    else if (call_top_filter(&ep) == -1) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); }   /* EXCEPTION_CONTINUE_EXECUTION */
+    else {
+        LONG tf = call_top_filter(&ep);
+        if (tf == -1) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); }   /* EXCEPTION_CONTINUE_EXECUTION */
+        else if (tf == 0 && tt_dbg_aedebug_launch() && tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); } }
+    }
     tt::module_loc loc = tt::locate_module_by_addr(rec->ExceptionAddress);
     struct dl_find_object ho;   /* a fault of the runtime's own code (fault_handler) names the host object */
     if (!loc.found && (uintptr_t)rec->ExceptionAddress >= 0x10000 && _dl_find_object(rec->ExceptionAddress, &ho) == 0 && ho.dlfo_link_map) {

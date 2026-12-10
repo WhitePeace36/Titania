@@ -666,6 +666,7 @@ static void rthread_end_seen(tt_object *t)
     if (t->u.thread.byid) {   /* a thread of another process (its thread pidfd): query its exit code briefly if peer is alive */
         DWORD code = t->u.thread.exit_code;
         tt_object *p = t->u.thread.proc;
+        if (p) tt_spawn_sync_obj(p);   /* sync exited/status if [t, p] arrived in that epoll order */
         if (p && __atomic_load_n(&p->u.process.exited, __ATOMIC_ACQUIRE)) {
             code = p->u.process.status;
         } else if (p && t->u.thread.tid &&

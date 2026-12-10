@@ -14,6 +14,7 @@
 uintptr_t tt_max_app_address(void);
 void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags);   /* kernel32.cpp */
 void tt_vm_unmap(void *addr, size_t size);
+uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down);   /* kernel32_vm.cpp */
 int tt_builtin_image_view_fill(uint8_t *base, size_t size);   /* loader.cpp */
 void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base, uint8_t flags);   /* kernel32_vm.cpp */
 namespace {
@@ -58,69 +59,105 @@ struct image_view { uint8_t *base; size_t size; };
 std::vector<image_view> image_views;
 pthread_mutex_t image_views_lock = PTHREAD_MUTEX_INITIALIZER;
 
-void *map_image_view(int fd, void *want, DWORD *err)
+void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t hi_limit, DWORD *err)
 {
     pe_layout l; std::vector<uint8_t> hdr;
     if (!pe_layout_of(fd, &l, hdr)) { *err = 193; return NULL; }
-    size_t size = ((size_t)l.image_size + 0xFFF) & ~(size_t)0xFFF;
-    /* address space from the runtime's allocator (kernel32.cpp): the preferred base when it is free, else the
-     * next free place on the allocation granularity, as Windows places views */
+    size_t img_size = ((size_t)l.image_size + 0xFFF) & ~(size_t)0xFFF;
+    if ((off & 0xFFFF) || off >= img_size) { *err = (off & 0xFFFF) ? 1132 : ERROR_INVALID_PARAMETER; return NULL; }
+    size_t avail = img_size - (size_t)off;
+    size_t view_sz = req_len ? std::min(avail, (((size_t)req_len + 0xFFF) & ~(size_t)0xFFF)) : avail;
+    if (!view_sz) { *err = ERROR_INVALID_PARAMETER; return NULL; }
+    /* address space from the runtime's allocator (kernel32.cpp): the preferred base when it is free (and off==0),
+     * else the next free place on the allocation granularity, honoring hi_limit (zero_bits) if set */
     uint8_t *base = NULL;
+    uintptr_t cap = (hi_limit && hi_limit < tt_max_app_address()) ? hi_limit : tt_max_app_address();
     if (want) {
         if ((uintptr_t)want & 0xFFFF) { *err = 1132 /* ERROR_MAPPED_ALIGNMENT */; return NULL; }
-        base = (uint8_t *)tt_vm_map(want, size, PROT_READ | PROT_WRITE, 0);
+        base = (uint8_t *)tt_vm_map(want, view_sz, PROT_READ | PROT_WRITE, 0);
         if (!base) { *err = 487; return NULL; }
     } else {
-        if (!(l.image_base & 0xFFFF) && l.image_base >= 0x10000 && l.image_base + size - 1 <= tt_max_app_address())
-            base = (uint8_t *)tt_vm_map((void *)(uintptr_t)l.image_base, size, PROT_READ | PROT_WRITE, 0);
-        if (!base) base = (uint8_t *)tt_vm_map(NULL, size, PROT_READ | PROT_WRITE, 0);
+        if (!off && !(l.image_base & 0xFFFF) && l.image_base >= 0x10000 && l.image_base + view_sz - 1 <= cap)
+            base = (uint8_t *)tt_vm_map((void *)(uintptr_t)l.image_base, view_sz, PROT_READ | PROT_WRITE, 0);
+        if (!base && hi_limit && hi_limit < tt_max_app_address()) {
+            for (int tries = 0; tries < 8 && !base; tries++) {
+                uintptr_t at = tt_vm_find(view_sz, 0, cap, 0x10000, false);
+                if (at == (uintptr_t)-1) break;
+                if (!at) { *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+                base = (uint8_t *)tt_vm_map((void *)at, view_sz, PROT_READ | PROT_WRITE, 0);
+                if (!base && errno != EEXIST) { *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+            }
+        }
+        if (!base) {
+            base = (uint8_t *)tt_vm_map(NULL, view_sz, PROT_READ | PROT_WRITE, 0);
+            if (base && hi_limit && (uintptr_t)base + view_sz - 1 > cap) {
+                tt_vm_unmap(base, view_sz);
+                base = NULL;
+            }
+        }
         if (!base) { *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     }
     uint32_t pe; memcpy(&pe, &hdr[0x3C], 4);
     uint16_t nsec, ohsize; memcpy(&nsec, &hdr[pe + 6], 2); memcpy(&ohsize, &hdr[pe + 20], 2);
-    size_t hbytes = std::min<size_t>(std::max<size_t>(l.headers, (size_t)pe + 24 + ohsize + (size_t)nsec * 40), size);
-    if (pread(fd, base, hbytes, 0) < 0) { tt_vm_unmap(base, size); *err = 30 /* ERROR_READ_FAULT */; return NULL; }
-    const uint8_t *sh = hdr.data() + pe + 24 + ohsize;
-    for (uint16_t i = 0; i < nsec; i++, sh += 40) {
-        uint32_t vsize, va, rsize, rptr;
-        memcpy(&vsize, sh + 8, 4); memcpy(&va, sh + 12, 4); memcpy(&rsize, sh + 16, 4); memcpy(&rptr, sh + 20, 4);
-        uint32_t n = vsize ? std::min(vsize, rsize) : rsize;
-        if (!rptr || !n || va >= size) continue;
-        if (n > size - va) n = (uint32_t)(size - va);
-        if (pread(fd, base + va, n, rptr) < 0) { tt_vm_unmap(base, size); *err = 30 /* ERROR_READ_FAULT */; return NULL; }
-    }
-    /* Windows/Wine contract: NtMapViewOfSection(SEC_IMAGE) maps the image at the alternate base
-     * WITHOUT pre-relocating PE .reloc entries and returns STATUS_IMAGE_NOT_AT_BASE (0x40000003),
-     * signalling the loader / manual PE mapper to apply local base fixups once (pre-relocating here
-     * caused callers honoring STATUS_IMAGE_NOT_AT_BASE to double-relocate every pointer). */
-    {   /* a view of a builtin's system32 file: its thunks' table from its directory (loader.cpp, review 216 M2) */
-        if (tt_builtin_image_view_fill(base, size) < 0) { tt_vm_unmap(base, size); *err = 193 /* ERROR_BAD_EXE_FORMAT */; return NULL; }
+    auto fill_image = [&](uint8_t *dst) -> bool {
+        size_t hbytes = std::min<size_t>(std::max<size_t>(l.headers, (size_t)pe + 24 + ohsize + (size_t)nsec * 40), img_size);
+        if (pread(fd, dst, hbytes, 0) < 0) { *err = 30 /* ERROR_READ_FAULT */; return false; }
+        const uint8_t *sh = hdr.data() + pe + 24 + ohsize;
+        for (uint16_t i = 0; i < nsec; i++, sh += 40) {
+            uint32_t vsize, va, rsize, rptr;
+            memcpy(&vsize, sh + 8, 4); memcpy(&va, sh + 12, 4); memcpy(&rsize, sh + 16, 4); memcpy(&rptr, sh + 20, 4);
+            uint32_t n = vsize ? std::min(vsize, rsize) : rsize;
+            if (!rptr || !n || va >= img_size) continue;
+            if (n > img_size - va) n = (uint32_t)(img_size - va);
+            if (pread(fd, dst + va, n, rptr) < 0) { *err = 30 /* ERROR_READ_FAULT */; return false; }
+        }
+        /* Windows/Wine contract: NtMapViewOfSection(SEC_IMAGE) maps the image at the alternate base
+         * WITHOUT pre-relocating PE .reloc entries and returns STATUS_IMAGE_NOT_AT_BASE (0x40000003). */
+        if (tt_builtin_image_view_fill(dst, img_size) < 0) { *err = 193 /* ERROR_BAD_EXE_FORMAT */; return false; }
+        return true;
+    };
+    if (!off && view_sz == img_size) {
+        if (!fill_image(base)) { tt_vm_unmap(base, view_sz); return NULL; }
+    } else {
+        /* Non-zero offset or partial image view: materialize full image transiently and copy requested slice. */
+        uint8_t *tmp = (uint8_t *)mmap(NULL, img_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (tmp == MAP_FAILED) { tt_vm_unmap(base, view_sz); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+        bool ok = fill_image(tmp);
+        if (ok) memcpy(base, tmp + off, view_sz);
+        munmap(tmp, img_size);
+        if (!ok) { tt_vm_unmap(base, view_sz); return NULL; }
     }
     /* protections: an image with sections below the page size is one copy-on-write executable block, as on Windows.
      * Tag SEC_IMAGE view regions with flags=8 atomically on registration so tt_memory_claim_view never claims them
      * (only image_view_take owns SEC_IMAGE unmapping). */
     if (l.align < 0x1000) {
-        mprotect(base, size, PROT_READ | PROT_WRITE | PROT_EXEC);
-        tt_memory_register_flags(base, size, 0x80, 0x1000000 /* MEM_IMAGE */, base, 8);
+        mprotect(base, view_sz, PROT_READ | PROT_WRITE | PROT_EXEC);
+        tt_memory_register_flags(base, view_sz, 0x80, 0x1000000 /* MEM_IMAGE */, base, 8);
     } else {
+        mprotect(base, view_sz, PROT_READ);
+        tt_memory_register_flags(base, view_sz, 0x02, 0x1000000 /* MEM_IMAGE */, base, 8);
+        size_t v_lo = (size_t)off, v_hi = v_lo + view_sz;
+        auto apply_slice = [&](size_t s_lo, size_t s_hi, int p) {
+            size_t a = std::max(s_lo, v_lo), b = std::min(s_hi, v_hi);
+            if (b <= a) return;
+            mprotect(base + (a - v_lo), b - a, p ? p : PROT_NONE);
+            tt_memory_register_flags(base + (a - v_lo), b - a, win_prot_of(p), 0x1000000, base, 8);
+        };
         size_t hsize = ((size_t)l.headers + 0xFFF) & ~(size_t)0xFFF;
         if (!hsize) hsize = 0x1000;
-        mprotect(base, hsize, PROT_READ);
-        tt_memory_register_flags(base, hsize, 0x02, 0x1000000, base, 8);
-        sh = hdr.data() + pe + 24 + ohsize;
+        apply_slice(0, std::min(hsize, img_size), PROT_READ);
+        const uint8_t *sh = hdr.data() + pe + 24 + ohsize;
         for (uint16_t i = 0; i < nsec; i++, sh += 40) {
             uint32_t vsize, va, rsize, ch;
             memcpy(&vsize, sh + 8, 4); memcpy(&va, sh + 12, 4); memcpy(&rsize, sh + 16, 4); memcpy(&ch, sh + 36, 4);
             size_t len = ((size_t)(vsize ? vsize : rsize) + 0xFFF) & ~(size_t)0xFFF;
-            if (va & 0xFFF || va >= size || !len) continue;
-            if (len > size - va) len = size - va;
-            int p = section_prot_of(ch);
-            mprotect(base + va, len, p ? p : PROT_NONE);
-            tt_memory_register_flags(base + va, len, win_prot_of(p), 0x1000000, base, 8);
+            if (va & 0xFFF || va >= img_size || !len) continue;
+            if (len > img_size - va) len = img_size - va;
+            apply_slice(va, va + len, section_prot_of(ch));
         }
     }
     tt::ScopedLock lk(image_views_lock);
-    image_views.push_back({ base, size });
+    image_views.push_back({ base, view_sz });
     return base;
 }
 /* the base and extent of a SEC_IMAGE view containing p (or starting at p when exact_base is true),
@@ -363,42 +400,95 @@ static TT_TRACE_NI WINAPI HANDLE tt_CreateFileMappingW(HANDLE f, void *sa, DWORD
     if (__builtin_expect(tt_debug, 0)) tt_trace_obj("CreateFileMappingW", n, (size_t)-1, 0, h, tt_get_last_error(), false, true, __builtin_return_address(0));
     return h;
 }
+/* TEB-free view mapping core (used by MapViewOfFileEx, NtMapViewOfSection, and hbroker TT_VM_MAP_VIEW). */
+void *tt_map_view_raw(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec, tt_object *sec_obj,
+                      DWORD access, uint64_t off, SIZE_T n, void *addr, uintptr_t hi_limit, DWORD *err_out)
+{
+    auto fail = [&](DWORD e) -> void * { if (err_out) *err_out = e; return NULL; };
+    if (err_out) *err_out = 0;
+    if (fd < 0) return fail(ERROR_INVALID_HANDLE);
+    if (!(sec_prot & 0x1000000 /* SEC_IMAGE */)) {
+        if (off & 0xFFFF) return fail(1132 /* ERROR_MAPPED_ALIGNMENT */);
+        uint64_t total = sec_size, limit = (total + 0xFFF) & ~(uint64_t)0xFFF;
+        if (off >= total || (n && ((uint64_t)n > limit - off))) return fail(ERROR_ACCESS_DENIED);
+    }
+    if (!n) {
+        if (off >= sec_size) return fail(ERROR_ACCESS_DENIED);
+        uint64_t rest = sec_size - off;
+        if (rest > (uint64_t)(SIZE_MAX - 0xFFFF)) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        n = (SIZE_T)rest;
+    }
+    {
+        extern uintptr_t tt_max_app_address(void);
+        uintptr_t max = tt_max_app_address();
+        if (addr && ((uintptr_t)addr > max || n > max - (uintptr_t)addr + 1)) return fail(ERROR_INVALID_PARAMETER);
+    }
+    if (!(sec_prot & 0x1000000 /* SEC_IMAGE */)) {
+        DWORD sp = sec_prot & 0xFF;
+        bool sec_write = sp == 0x04 || sp == 0x40, sec_exec = sp >= 0x20;
+        if (((access & 0x2) && !sec_write) || ((access & 0x20) && (access & 0x7) && !sec_exec)) return fail(ERROR_ACCESS_DENIED);
+    }
+    int prot = PROT_READ, flags = MAP_SHARED;
+    if (access & 0x2 /* FILE_MAP_WRITE */) prot |= PROT_WRITE;
+    else if (access & 0x1 /* FILE_MAP_COPY */) { flags = MAP_PRIVATE; prot |= PROT_WRITE; }
+    if (access & 0x20 /* FILE_MAP_EXECUTE */) prot |= PROT_EXEC;
+    if (sec_prot & 0x1000000 /* SEC_IMAGE */) {
+        if ((off & 0xFFFF) || off >= sec_size || (n && (uint64_t)n > ((sec_size + 0xFFF) & ~(uint64_t)0xFFF) - off))
+            return fail((off & 0xFFFF) ? 1132 : ERROR_INVALID_PARAMETER);
+        DWORD err = 0;
+        void *v = map_image_view(fd, addr, off, n, hi_limit, &err);
+        if (!v) return fail(err);
+        if (sec_obj && !off) {
+            extern void tt_image_view_meta_record(tt_object *sec_obj, void *base, size_t size);
+            tt_image_view_meta_record(sec_obj, v, (size_t)((sec_size + 0xFFF) & ~(uint64_t)0xFFF));
+        }
+        if (sec_prot & 0x400000 /* SEC_NO_CHANGE */) {
+            extern void tt_memory_mark_no_change(void *alloc_base);
+            tt_memory_mark_no_change(v);
+        }
+        return v;
+    }
+    extern void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags);
+    extern void tt_vm_unmap(void *addr, size_t size);
+    if ((uintptr_t)addr & 0xFFFF) return fail(1132 /* ERROR_MAPPED_ALIGNMENT */);
+    void *space = NULL;
+    if (!addr && hi_limit && hi_limit < tt_max_app_address()) {
+        extern uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down);
+        for (int tries = 0; tries < 8 && !space; tries++) {
+            uintptr_t at = tt_vm_find(n, 0, hi_limit, 0x10000, false);
+            if (at == (uintptr_t)-1) break;
+            if (!at) return fail(ERROR_NOT_ENOUGH_MEMORY);
+            space = tt_vm_map((void *)at, n, PROT_NONE, 0);
+            if (!space && errno != EEXIST) return fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
+    }
+    if (!space) {
+        space = tt_vm_map(addr, n, PROT_NONE, 0);
+        if (space && !addr && hi_limit && (uintptr_t)space + n - 1 > hi_limit) {
+            tt_vm_unmap(space, n);
+            return fail(ERROR_NOT_ENOUGH_MEMORY);
+        }
+    }
+    if (!space) return fail(errno == EEXIST ? 487 /* ERROR_INVALID_ADDRESS */ : errno == EINVAL ? ERROR_INVALID_PARAMETER : ERROR_NOT_ENOUGH_MEMORY);
+    bool reserve = rsec != nullptr;
+    void *p = mmap(space, n, reserve ? PROT_NONE : prot, flags | MAP_FIXED, fd, (off_t)off);
+    if (p == MAP_FAILED) { int e = errno; tt_vm_unmap(space, n); return fail(tt_errno_to_win(e)); }
+    DWORD wp = flags == MAP_PRIVATE ? 0x08 : (prot & PROT_WRITE) ? 0x04 : 0x02;
+    if (prot & PROT_EXEC) wp = wp == 0x08 ? 0x80 : wp == 0x04 ? 0x40 : 0x20;
+    if (reserve) tt_memory_register_reserved(p, (n + 0xFFF) & ~0xFFFul, wp, rsec, off);
+    else tt_memory_register(p, (n + 0xFFF) & ~0xFFFul, wp, 0x40000 /* MEM_MAPPED */, p);
+    if (sec_prot & 0x400000 /* SEC_NO_CHANGE */) {
+        extern void tt_memory_mark_no_change(void *alloc_base);
+        tt_memory_mark_no_change(p);
+    }
+    if (tt_debug > 1) TT_TRACE("MapViewOfFile -> %p (%#zx)\n", p, (size_t)n);
+    return p;
+}
 static WINAPI void *tt_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T n, void *addr)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_MAPPING);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
-    off_t off = ((off_t)hi << 32) | lo;
-    /* (not an image section): the offset on the 64 KiB allocation granularity (ERROR_MAPPED_ALIGNMENT), the view
-     * inside the section (ERROR_ACCESS_DENIED: STATUS_INVALID_VIEW_SIZE), as NtMapViewOfSection (ntdll_vm.cpp
-     * map_view). Bug: an offset on a page but off the granularity was mapped, an offset past the end made a size of
-     * 2^64 - x with a view size of 0, and a view past the end of the section was mapped: touching it beyond the
-     * file's last page took the program down (SIGBUS). (Pagefile-backed sections round up to pages.) */
-    uint64_t sec_size = __atomic_load_n(&o->u.mapping.size, __ATOMIC_ACQUIRE);
-    if (!(o->u.mapping.prot & 0x1000000 /* SEC_IMAGE */)) {
-        if (off & 0xFFFF) { tt_set_last_error(1132 /* ERROR_MAPPED_ALIGNMENT */); return NULL; }
-        uint64_t total = sec_size, limit = (total + 0xFFF) & ~(uint64_t)0xFFF;
-        if ((uint64_t)off >= total || (n && ((uint64_t)n > limit - (uint64_t)off))) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
-    }
-    if (!n) {
-        /* the rest of the section: more than the address space holds (a 32-bit program, a section past 4 GiB) is
-         * ERROR_NOT_ENOUGH_MEMORY (bug: the size was cut to its low 32 bits, a smaller view than asked) */
-        uint64_t rest = sec_size - (uint64_t)off;
-        if (rest > (uint64_t)(SIZE_MAX - 0xFFFF)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-        n = (SIZE_T)rest;
-    }
-    {   /* Bug: a view address beyond user space was tried like any other. Windows: STATUS_INVALID_PARAMETER_3 */
-        extern uintptr_t tt_max_app_address(void);
-        uintptr_t max = tt_max_app_address();
-        if (addr && ((uintptr_t)addr > max || n > max - (uintptr_t)addr + 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    }
-    /* the view's protection within the section's: FILE_MAP_WRITE needs a read-write section, FILE_MAP_EXECUTE an
-     * executable one; FILE_MAP_COPY and FILE_MAP_READ any (bug: a PAGE_READONLY section of a file opened for
-     * writing gave writable shared views, a non-executable one executable views) */
-    if (!(o->u.mapping.prot & 0x1000000 /* SEC_IMAGE */)) {
-        DWORD sp = o->u.mapping.prot & 0xFF;
-        bool sec_write = sp == 0x04 || sp == 0x40, sec_exec = sp >= 0x20;
-        if (((access & 0x2) && !sec_write) || ((access & 0x20) && (access & 0x7) && !sec_exec)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
-    }
+    uint64_t off = ((uint64_t)hi << 32) | lo;
     DWORD granted = tt_handle_access(h);   /* a handle opened/duplicated with tracked rights maps only what it may */
     if (granted) {
         DWORD need = 0;
@@ -412,52 +502,10 @@ static WINAPI void *tt_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD l
             return NULL;
         }
     }
-    int prot = PROT_READ, flags = MAP_SHARED;
-    /* FILE_MAP_WRITE wins over FILE_MAP_COPY (0x1, also part of FILE_MAP_ALL_ACCESS): copy-on-write
-     * only when write access is not requested */
-    if (access & 0x2 /* FILE_MAP_WRITE */) prot |= PROT_WRITE;
-    else if (access & 0x1 /* FILE_MAP_COPY */) { flags = MAP_PRIVATE; prot |= PROT_WRITE; }
-    if (access & 0x20 /* FILE_MAP_EXECUTE */) prot |= PROT_EXEC;
-    if (o->u.mapping.prot & 0x1000000 /* SEC_IMAGE */) {   /* the whole image, from offset 0 */
-        if (off || n > o->u.mapping.size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-        DWORD err = 0;
-        void *v = map_image_view(o->u.mapping.fd, addr, &err);
-        if (!v) { tt_set_last_error(err); return NULL; }
-        extern void tt_image_view_meta_record(tt_object *sec_obj, void *base, size_t size);
-        tt_image_view_meta_record(o.get(), v, (size_t)((o->u.mapping.size + 0xFFF) & ~(uint64_t)0xFFF));
-        if (o->u.mapping.prot & 0x400000 /* SEC_NO_CHANGE */) {
-            extern void tt_memory_mark_no_change(void *alloc_base);
-            tt_memory_mark_no_change(v);
-        }
-        return v;
-    }
-    /* address space from the runtime's allocator (kernel32.cpp: bottom-up from low addresses, as Windows places
-     * views; on the 64 KiB allocation granularity, Chromium rounds down to find them), the file over it.
-     * Bug: an address off the granularity was mapped; Windows: ERROR_MAPPED_ALIGNMENT. */
-    extern void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags);
-    extern void tt_vm_unmap(void *addr, size_t size);
-    if ((uintptr_t)addr & 0xFFFF) { tt_set_last_error(1132 /* ERROR_MAPPED_ALIGNMENT */); return NULL; }
-    void *space = tt_vm_map(addr, n, PROT_NONE, 0);
-    if (!space) { tt_set_last_error(errno == EEXIST ? 487 /* ERROR_INVALID_ADDRESS */ : errno == EINVAL ? ERROR_INVALID_PARAMETER : ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    /* a SEC_RESERVE section: the view's pages start reserved (no access) until VirtualAlloc(MEM_COMMIT) commits them,
-     * those the section has committed already excepted (kernel32_vm.cpp tt_memory_register_reserved). Bug: they came
-     * out committed. */
-    bool reserve = o->u.mapping.rsec != nullptr;
-    void *p = mmap(space, n, reserve ? PROT_NONE : prot, flags | MAP_FIXED, o->u.mapping.fd, off);
-    if (p == MAP_FAILED) { int e = errno; tt_vm_unmap(space, n); errno = e; }
-    if (p == MAP_FAILED) { tt_set_last_error(tt_errno_to_win(errno)); return NULL; }
-    /* the view's protection as Windows reports it and commits its pages: FILE_MAP_EXECUTE executable, FILE_MAP_COPY
-     * write-copy (bug, review 247 H1: PAGE_READWRITE/PAGE_READONLY for all, so a SEC_RESERVE view's pages came out
-     * without execute access: .NET's double-mapped JIT code faulted) */
-    DWORD wp = flags == MAP_PRIVATE ? 0x08 : (prot & PROT_WRITE) ? 0x04 : 0x02;
-    if (prot & PROT_EXEC) wp = wp == 0x08 ? 0x80 : wp == 0x04 ? 0x40 : 0x20;
-    if (reserve) tt_memory_register_reserved(p, (n + 0xFFF) & ~0xFFFul, wp, o->u.mapping.rsec, (uint64_t)off);
-    else tt_memory_register(p, (n + 0xFFF) & ~0xFFFul, wp, 0x40000 /* MEM_MAPPED */, p);
-    if (o->u.mapping.prot & 0x400000 /* SEC_NO_CHANGE */) {
-        extern void tt_memory_mark_no_change(void *alloc_base);
-        tt_memory_mark_no_change(p);
-    }
-    if (tt_debug > 1) TT_TRACE("MapViewOfFile -> %p (%#zx)\n", p, (size_t)n);
+    uint64_t sec_size = __atomic_load_n(&o->u.mapping.size, __ATOMIC_ACQUIRE);
+    DWORD err = 0;
+    void *p = tt_map_view_raw(o->u.mapping.fd, sec_size, o->u.mapping.prot, o->u.mapping.rsec, o.get(), access, off, n, addr, 0, &err);
+    if (!p) tt_set_last_error(err);
     return p;
 }
 static WINAPI void *tt_MapViewOfFile(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T n) { return tt_MapViewOfFileEx(h, access, hi, lo, n, NULL); }

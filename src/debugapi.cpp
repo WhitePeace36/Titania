@@ -1954,6 +1954,131 @@ static WINAPI LONG_PTR tt_TitaniaDebugTest(int op, ULONG_PTR a, const char *s)
     return -1;
 }
 
+/* JIT post-mortem debugger (HKLM\Software\Microsoft\Windows NT\CurrentVersion\AeDebug):
+ * when Auto == "1" and SEM_NOGPFAULTERRORBOX is clear, creates an inheritable event, formats
+ * the Debugger command line with (pid, event), launches it, and waits on {event, hProcess}. */
+bool tt_dbg_aedebug_launch(void)
+{
+    if (tt_dbg_on) return false;
+    static LONG in_ae = 0;
+    if (__atomic_exchange_n(&in_ae, 1, __ATOMIC_ACQ_REL)) return false;
+    struct ClearGuard { LONG *p; ~ClearGuard() { __atomic_store_n(p, 0, __ATOMIC_RELEASE); } } cg{ &in_ae };
+
+    typedef UINT (WINAPI *gem_t)(void);
+    if (auto gem = (gem_t)tt_builtin_lookup("kernel32", "GetErrorMode")) {
+        if (gem() & 0x0002u /* SEM_NOGPFAULTERRORBOX */) return false;
+    }
+
+    typedef LONG (WINAPI *ropen_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *rquery_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *rclose_t)(HANDLE);
+    auto ropen = (ropen_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+    auto rquery = (rquery_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+    auto rclose = (rclose_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    if (!ropen || !rquery || !rclose) return false;
+
+    static const char16_t k_key[] = u"Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug";
+    static const char16_t k_auto[] = u"Auto";
+    static const char16_t k_dbg[] = u"Debugger";
+    HANDLE hkey = NULL;
+    if (ropen((HANDLE)(LONG_PTR)(int32_t)0x80000002u /* HKLM */, (const WCHAR *)k_key, 0, 0x20019u /* KEY_READ */, &hkey) != 0 || !hkey)
+        return false;
+
+    WCHAR auto_val[16] = {};
+    DWORD type = 0, cb = sizeof(auto_val);
+    bool auto_on = (rquery(hkey, (const WCHAR *)k_auto, NULL, &type, (BYTE *)auto_val, &cb) == 0 &&
+                    (type == 1 /* REG_SZ */ || type == 2 /* REG_EXPAND_SZ */) &&
+                    cb >= sizeof(WCHAR) && auto_val[0] == u'1');
+    WCHAR dbg_tpl[1024] = {};
+    DWORD dbg_type = 0, dbg_cb = sizeof(dbg_tpl) - sizeof(WCHAR);
+    bool have_dbg = auto_on &&
+                    (rquery(hkey, (const WCHAR *)k_dbg, NULL, &dbg_type, (BYTE *)dbg_tpl, &dbg_cb) == 0 &&
+                     (dbg_type == 1 || dbg_type == 2) && dbg_cb >= sizeof(WCHAR) && dbg_tpl[0]);
+    rclose(hkey);
+    if (!have_dbg) return false;
+    dbg_tpl[std::min<size_t>(dbg_cb / sizeof(WCHAR), (sizeof(dbg_tpl) / sizeof(WCHAR)) - 1)] = 0;
+
+    std::vector<WCHAR> tpl;
+    if (dbg_type == 2 /* REG_EXPAND_SZ */) {
+        typedef DWORD (WINAPI *exp_t)(const WCHAR *, WCHAR *, DWORD);
+        if (auto exp = (exp_t)tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsW")) {
+            DWORD need = exp(dbg_tpl, NULL, 0);
+            if (need > 0 && need <= 4096) {
+                tpl.resize(need, 0);
+                if (!exp(dbg_tpl, tpl.data(), need)) tpl.clear();
+            }
+        }
+    }
+    const WCHAR *src = tpl.empty() ? dbg_tpl : tpl.data();
+
+    struct AE_SEC_ATTR { DWORD len; void *sd; BOOL inherit; };
+    struct AE_STARTUPINFOW {
+        DWORD cb; WCHAR *res, *desk, *title;
+        DWORD x, y, xs, ys, xc, yc, fill, flags;
+        WORD show, cbRes2; BYTE *lpRes2;
+        HANDLE hIn, hOut, hErr;
+    };
+    struct AE_PROC_INFO { HANDLE hProc, hThread; DWORD pid, tid; };
+    static_assert(sizeof(AE_SEC_ATTR) == (TT_64 ? 24 : 12), "SECURITY_ATTRIBUTES ABI");
+    static_assert(sizeof(AE_STARTUPINFOW) == (TT_64 ? 104 : 68), "STARTUPINFOW ABI");
+    static_assert(sizeof(AE_PROC_INFO) == (TT_64 ? 24 : 16), "PROCESS_INFORMATION ABI");
+
+    typedef HANDLE (WINAPI *cev_t)(void *, BOOL, BOOL, const WCHAR *);
+    typedef DWORD (WINAPI *gpid_t)(void);
+    typedef BOOL (WINAPI *cpw_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *);
+    typedef DWORD (WINAPI *wfmo_t)(DWORD, const HANDLE *, BOOL, DWORD);
+    typedef BOOL (WINAPI *ch_t)(HANDLE);
+    auto cev = (cev_t)tt_builtin_lookup("kernel32", "CreateEventW");
+    auto gpid = (gpid_t)tt_builtin_lookup("kernel32", "GetCurrentProcessId");
+    auto cpw = (cpw_t)tt_builtin_lookup("kernel32", "CreateProcessW");
+    auto wfmo = (wfmo_t)tt_builtin_lookup("kernel32", "WaitForMultipleObjects");
+    auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+    if (!cev || !gpid || !cpw || !wfmo || !ch) return false;
+
+    AE_SEC_ATTR sa = { sizeof(sa), NULL, TRUE };
+    HANDLE ev = cev(&sa, TRUE, FALSE, NULL);
+    if (!ev) return false;
+
+    /* Safe formatting: substitute up to 2 integer placeholders (%ld/%lu/%d/%u/%x/%X/%Id/%Iu) with (pid, ev). */
+    uint64_t vals[2] = { (uint64_t)gpid(), (uint64_t)(uintptr_t)ev };
+    int arg_i = 0;
+    std::vector<WCHAR> cmd;
+    cmd.reserve(256);
+    for (size_t i = 0; src[i]; ) {
+        if (src[i] == u'%') {
+            if (src[i + 1] == u'%') { cmd.push_back(u'%'); i += 2; continue; }
+            size_t j = i + 1;
+            while (src[j] == u'l' || src[j] == u'h' || src[j] == u'I' || src[j] == u'z') j++;
+            WCHAR sp = src[j];
+            if (arg_i < 2 && (sp == u'd' || sp == u'i' || sp == u'u' || sp == u'x' || sp == u'X')) {
+                char num[32];
+                const char *fmt = (sp == u'x') ? "%llx" : (sp == u'X') ? "%llX" : (sp == u'u') ? "%llu" : "%lld";
+                int n = snprintf(num, sizeof(num), fmt, (unsigned long long)vals[arg_i++]);
+                for (int k = 0; k < n; k++) cmd.push_back((WCHAR)(unsigned char)num[k]);
+                i = j + 1;
+                continue;
+            }
+        }
+        cmd.push_back(src[i++]);
+    }
+    cmd.push_back(0);
+
+    AE_STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    AE_PROC_INFO pi = {};
+    if (!cpw(NULL, cmd.data(), NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+        ch(ev);
+        return false;
+    }
+
+    HANDLE wait_h[2] = { ev, pi.hProc };
+    DWORD wr = wfmo(2, wait_h, FALSE, 0xFFFFFFFFu /* INFINITE */);
+    ch(ev);
+    ch(pi.hThread);
+    ch(pi.hProc);
+    return wr == 0 /* WAIT_OBJECT_0 */;
+}
+
 TT_EXPORTS("kernel32", debugapi_k32, TT_X(TitaniaDebugTest),
     TT_X(WaitForDebugEvent), TT_X(WaitForDebugEventEx), TT_X(ContinueDebugEvent), TT_X(DebugActiveProcess),
     TT_X(DebugActiveProcessStop), TT_X(DebugSetProcessKillOnExit), TT_X(DebugBreakProcess))
