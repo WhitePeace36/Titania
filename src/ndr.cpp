@@ -464,11 +464,13 @@ uint32_t Eng::full_id(void *p, bool *first)
  * nothing is dereferenced or allocated in between (rpcrt4:ndr_marshall "rpup_char_onstack"). */
 static bool same_slot(const uint8_t *target, uint8_t attr)
 {
-    return !(attr & (FC_POINTER_DEREF | FC_SIMPLE_POINTER)) && *target >= FC_RP && *target <= FC_FP;
+    /* an interface pointer likewise: the slot holds the interface itself, not a pointer to one (review 586 M8) */
+    return !(attr & (FC_POINTER_DEREF | FC_SIMPLE_POINTER)) && ((*target >= FC_RP && *target <= FC_FP) || *target == FC_IP);
 }
 /* the pointer at slot (the pointer field's address) described at f (FC_RP .. FC_FP). top: a parameter's own
- * pointer: its referent follows at once and a ref pointer has no id on the wire. */
-void Eng::pointer(uint8_t *slot, const uint8_t *f, bool top)
+ * pointer: its referent follows at once and a ref pointer has no id on the wire. referent: a pointer another pointer
+ * points at, marshalled like a parameter's (no ref id) but with memory of its own to free. */
+void Eng::pointer(uint8_t *slot, const uint8_t *f, bool top, bool referent)
 {
     if (err) return;
     uint8_t kind = f[0], attr = f[1];
@@ -478,8 +480,9 @@ void Eng::pointer(uint8_t *slot, const uint8_t *f, bool top)
     if (mode == M_FREE) {
         if (!p) return;
         if (kind == FC_FP && full) { if (full->freed.count(p)) return; full->freed[p] = 1; }
+        /* same slot: the inner pointer owns (and frees) the memory; Windows visits nothing under FC_DONT_FREE */
+        if (same_slot(target, attr)) { if (!(attr & FC_DONT_FREE)) pointee(slot, target, attr); return; }
         pointee(slot, target, attr);
-        if (same_slot(target, attr)) return;   /* the inner pointer owned (and freed) the memory */
         if (!(attr & FC_DONT_FREE) && !top) { release(p); *(void **)slot = nullptr; }
         return;
     }
@@ -487,7 +490,7 @@ void Eng::pointer(uint8_t *slot, const uint8_t *f, bool top)
         bool first = true;
         if (kind == FC_RP) {
             if (!p) { fail(RPC_X_NULL_REF_POINTER); return; }
-            if (!top) { align(4); uint32_t id = 0x20000 + 4 * ++unique_ids; put(&id, 4); }
+            if (!top && !referent) { align(4); uint32_t id = 0x20000 + 4 * ++unique_ids; put(&id, 4); }
         } else {
             uint32_t id = 0;
             if (p) id = kind == FC_FP ? full_id(p, &first) : 0x20000 + 4 * ++unique_ids;
@@ -501,7 +504,7 @@ void Eng::pointer(uint8_t *slot, const uint8_t *f, bool top)
         return;
     }
     uint32_t id = 1;
-    if (kind != FC_RP || !top) { align(4); get(&id, 4); }
+    if (kind != FC_RP || !(top || referent)) { align(4); get(&id, 4); }
     if (err) return;
     if (!id) {
         if (kind == FC_RP) { fail(RPC_X_NULL_REF_POINTER); return; }
@@ -526,7 +529,11 @@ static size_t str_len(const uint8_t *s, uint32_t cs);
 void Eng::unmarshal_pointee(uint8_t *slot, const uint8_t *target, uint8_t attr, uint8_t kind, uint32_t id)
 {
     if (err) return;
-    if (same_slot(target, attr)) { pointee(slot, target, attr); return; }
+    if (same_slot(target, attr)) {
+        pointee(slot, target, attr);
+        if (kind == FC_FP && full && !err) full->ptrs[id] = { *(void **)slot, target };   /* a later reference to the id aliases it */
+        return;
+    }
     void *p = must_alloc ? nullptr : *(void **)slot;
     /* the caller's memory is reused only where the request described it: a pointer field the request did not send
      * (another union arm, say) holds no memory of the caller's (review 153 H1) */
@@ -562,13 +569,16 @@ void Eng::pointee(uint8_t *slot, const uint8_t *target, uint8_t attr)
 {
     uint8_t *p = *(uint8_t **)slot;
     if (!stack_ok()) return;
-    if (same_slot(target, attr)) { walk(slot, target); return; }
-    record_cap(p, 0xFFFFFFFFu);   /* client: a referent of the caller's the reply may write into */
+    bool same = same_slot(target, attr);
+    if (!same) record_cap(p, 0xFFFFFFFFu);   /* client: a referent of the caller's the reply may write into */
     std::vector<Deferred> local, *outer = defer;
     defer = &local;
     /* simple: the referent follows inline; a base type or (unsized) string */
-    if ((attr & FC_SIMPLE_POINTER) && base_wire_size(*target)) base(p, *target);
+    /* same slot: under the local list, so the inner referent follows its id at once as on Windows (review 586 M7a) */
+    if (same) { if (*target == FC_IP) iface(slot, target, true); else pointer(slot, target, false, true); }
+    else if ((attr & FC_SIMPLE_POINTER) && base_wire_size(*target)) base(p, *target);
     else if (attr & FC_POINTER_DEREF && *target == FC_IP) iface(p, target, true);
+    else if (*target >= FC_RP && *target <= FC_FP) pointer(p, target, false, true);
     else walk(p, target);
     run_deferred(local);
     defer = outer;

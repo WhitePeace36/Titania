@@ -124,3 +124,5 @@ struct IRecordInfo : tt::IUnknown {
 extern "C" WINAPI HRESULT tt_GetRecordInfoFromTypeInfo(ITypeInfo *ti, IRecordInfo **out);
 bool tt_record_fits(IRecordInfo *src, ITypeInfo *dti, IRecordInfo *dri = nullptr);   /* oleaut32_record.cpp (review 164 F4) */
 extern "C" WINAPI ULONG tt_LHashValOfNameSysA(int syskind, LCID lcid, const char *s);   /* oleaut32_hash.cpp */
+bool tt_oa_vt_valid(VARTYPE vt);   /* a type VariantClear accepts (oleaut32.cpp) */
+extern "C" WINAPI HRESULT tt_VariantCopyInd(VARIANT *dst, const VARIANT *src);

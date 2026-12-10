@@ -88,7 +88,7 @@ struct Eng {
     void walk(uint8_t *mem, const uint8_t *f);
     void base(uint8_t *mem, uint8_t fc);
     void range(uint8_t *mem, const uint8_t *f);
-    void pointer(uint8_t *slot, const uint8_t *f, bool top);
+    void pointer(uint8_t *slot, const uint8_t *f, bool top, bool referent = false);
     void pointee(uint8_t *slot, const uint8_t *target, uint8_t attr);
     void unmarshal_pointee(uint8_t *slot, const uint8_t *target, uint8_t attr, uint8_t kind, uint32_t id);
     void run_deferred(std::vector<Deferred> &list);

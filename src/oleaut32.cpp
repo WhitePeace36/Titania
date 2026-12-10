@@ -175,12 +175,11 @@ bool tt_oa_vt_valid(VARTYPE vt)
     if (b == 15 || !(b < VT_VOID || b == VT_RECORD || b == VT_CLSID)) return false;
     return !((vt & (VT_BYREF | VT_ARRAY)) && b <= VT_NULL);
 }
-static inline bool vt_valid(VARTYPE vt) { return tt_oa_vt_valid(vt); }
 
 extern "C" WINAPI HRESULT tt_VariantClear(VARIANT *v)
 {
     if (!v) return E_INVALIDARG;
-    if (!vt_valid(v->vt)) return DISP_E_BADVARTYPE;
+    if (!tt_oa_vt_valid(v->vt)) return DISP_E_BADVARTYPE;
     if (!(v->vt & VT_BYREF)) {
         if (v->vt & VT_ARRAY) { if (v->parray) { HRESULT hr = tt_SafeArrayDestroy(v->parray); if (hr < 0) return hr; } }
         else switch (v->vt) {
@@ -206,9 +205,9 @@ extern "C" WINAPI HRESULT tt_VariantCopy(VARIANT *dst, const VARIANT *src)
 {
     if (!dst || !src) return E_INVALIDARG;
     /* Windows checks the source type first, also for src == dst; VT_CLSID can be cleared but not copied */
-    if ((src->vt & VT_TYPEMASK) == VT_CLSID || !vt_valid(src->vt)) return DISP_E_BADVARTYPE;
+    if ((src->vt & VT_TYPEMASK) == VT_CLSID || !tt_oa_vt_valid(src->vt)) return DISP_E_BADVARTYPE;
     if (dst == src) return S_OK;
-    if (!vt_valid(dst->vt)) return DISP_E_BADVARTYPE;   /* a destination that cannot be cleared: before any copy is made */
+    if (!tt_oa_vt_valid(dst->vt)) return DISP_E_BADVARTYPE;   /* a destination that cannot be cleared: before any copy is made */
     VARIANT tmp = *src;
     if (!(src->vt & VT_BYREF)) {
         if (src->vt & VT_ARRAY) { if (src->parray) { HRESULT hr = tt_SafeArrayCopy(src->parray, &tmp.parray); if (hr < 0) return hr; } }
@@ -219,32 +218,36 @@ extern "C" WINAPI HRESULT tt_VariantCopy(VARIANT *dst, const VARIANT *src)
         default: break;
         }
     }
-    tt_VariantClear(dst);
+    HRESULT hr = tt_VariantClear(dst);   /* e.g. DISP_E_ARRAYISLOCKED: the destination stays */
+    if (hr < 0) { if (!(tmp.vt & VT_BYREF)) tt_VariantClear(&tmp); return hr; }
     *dst = tmp;
     return S_OK;
 }
 /* VariantCopyInd: like VariantCopy, but a VT_BYREF source is dereferenced */
-static HRESULT variant_copy_ind(VARIANT *dst, const VARIANT *src, int depth)
+static HRESULT variant_copy_ind(VARIANT *dst, const VARIANT *src)
 {
     if (!dst || !src) return E_INVALIDARG;
     if (!(src->vt & VT_BYREF)) return tt_VariantCopy(dst, src);
-    if (depth >= 32) return E_INVALIDARG;
     VARIANT v; tt_VariantInit(&v);
     VARTYPE vt = src->vt & ~VT_BYREF;
     /* by-ref sources are checked more loosely than VariantCopy's and fail with E_INVALIDARG (vartest IsValidVariantCopyIndVT) */
     VARTYPE b = vt & VT_TYPEMASK;
     if (!(vt & VT_ARRAY) && vt != VT_RECORD && (b <= VT_NULL || b == 15 || b >= VT_VOID || (vt & (VT_VECTOR | VT_RESERVED))))
         return E_INVALIDARG;
-    if (!vt_valid(dst->vt)) return DISP_E_BADVARTYPE;
+    if (!tt_oa_vt_valid(dst->vt)) return DISP_E_BADVARTYPE;
     if (vt == VT_RECORD) { v.vt = VT_RECORD; v.rec = src->rec; return tt_VariantCopy(dst, &v); }
     if (!src->byref) return E_INVALIDARG;
-    if (vt == VT_VARIANT) return variant_copy_ind(dst, src->pvarVal, depth + 1);
+    if (vt == VT_VARIANT) {   /* one level only: Windows refuses a by-ref variant behind a by-ref variant (vartest.c:1143) */
+        if (src->pvarVal->vt == (VT_VARIANT | VT_BYREF)) return E_INVALIDARG;
+        return variant_copy_ind(dst, src->pvarVal);
+    }
     v.vt = vt;
     if (vt & VT_ARRAY) {   /* any element type: the array describes itself */
         SAFEARRAY *copy = nullptr;
         HRESULT hr = tt_SafeArrayCopy(*(SAFEARRAY **)src->byref, &copy);
         if (hr < 0) return hr;
-        tt_VariantClear(dst);
+        hr = tt_VariantClear(dst);
+        if (hr < 0) { if (copy) tt_SafeArrayDestroy(copy); return hr; }
         dst->vt = vt; dst->parray = copy;
         return S_OK;
     }
@@ -259,7 +262,7 @@ static HRESULT variant_copy_ind(VARIANT *dst, const VARIANT *src, int depth)
     }
     return tt_VariantCopy(dst, &v);   /* deep copy of the referenced value */
 }
-static WINAPI HRESULT tt_VariantCopyInd(VARIANT *dst, const VARIANT *src) { return variant_copy_ind(dst, src, 0); }
+extern "C" WINAPI HRESULT tt_VariantCopyInd(VARIANT *dst, const VARIANT *src) { return variant_copy_ind(dst, src); }
 
 /* numeric view of a variant: integers stay exact in i64, everything else goes through double */
 struct num { bool is_int; int64_t i; double d; };
@@ -297,7 +300,7 @@ static HRESULT to_num(const VARIANT *v, num *n)
     case VT_UI1: n->i = v->bVal; break;
     case VT_I2: n->i = v->iVal; break;
     case VT_UI2: n->i = v->uiVal; break;
-    case VT_BOOL: n->i = v->boolVal ? -1 : 0; break;
+    case VT_BOOL: n->i = v->boolVal; break;   /* the value as it is; only DECIMAL and BSTR normalise it */
     case VT_I4: case VT_INT: case VT_ERROR: n->i = v->lVal; break;
     case VT_UI4: case VT_UINT: n->i = v->ulVal; break;
     case VT_I8: n->i = v->llVal; break;
@@ -362,14 +365,20 @@ HRESULT tt_ole_dec_from_i8(LONGLONG v, DECIMAL_ *o);
 extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *src, LCID lcid, USHORT flags, VARTYPE vt)
 {
     if (!dst || !src) return E_INVALIDARG;
+    /* Windows validates both types before it copies anything (review 586 M4) */
+    if (vt == VT_CLSID || !tt_oa_vt_valid(src->vt) || !tt_oa_vt_valid(vt)) return DISP_E_BADVARTYPE;
+    if ((src->vt & VT_BYREF) && !src->byref) return DISP_E_TYPEMISMATCH;
     VARIANT s; tt_VariantInit(&s);
     HRESULT hr = tt_VariantCopyInd(&s, src);                     /* also makes dst == src safe */
     if (hr < 0) return hr;
     VARIANT r; tt_VariantInit(&r); r.vt = vt;
-    if (s.vt == vt) { tt_VariantClear(dst); *dst = s; return S_OK; }
+    if (s.vt == vt) { hr = tt_VariantClear(dst); if (hr < 0) tt_VariantClear(&s); else *dst = s; return hr; }
     if (vt & (VT_BYREF | VT_ARRAY | VT_VECTOR)) { tt_VariantClear(&s); return DISP_E_TYPEMISMATCH; }
     if (s.vt == VT_NULL) { tt_VariantClear(&s); return vt == VT_NULL ? S_OK : DISP_E_TYPEMISMATCH; }
     num n; int64_t i = 0;
+    /* Bool to an integer truncates its 16 bits sign-extended, without a range check (VarUI4FromBool(TRUE) == 0xFFFFFFFF) */
+    bool int_target = (vt >= VT_I1 && vt <= VT_UINT) || vt == VT_I2 || vt == VT_I4;
+    if (s.vt == VT_BOOL && int_target) { r.llVal = s.boolVal; vt = VT_EMPTY; }
     switch (vt) {
     case VT_EMPTY: break;
     case VT_NULL: hr = DISP_E_TYPEMISMATCH; break;
@@ -394,7 +403,7 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
     case VT_DECIMAL:
         if (s.vt == VT_BSTR) { hr = tt_ole_dec_from_str(s.bstrVal, lcid, &r.decVal); if (hr == E_INVALIDARG) hr = DISP_E_TYPEMISMATCH; }
         else if (s.vt == VT_CY) { BSTR t = nullptr; if ((hr = tt_ole_bstr_from_cy(s.cyVal, 0x409, &t)) >= 0) { hr = tt_ole_dec_from_str(t, 0x409, &r.decVal); tt_SysFreeString(t); } }
-        else if ((hr = to_num(&s, &n)) >= 0) hr = n.is_int ? tt_ole_dec_from_i8(n.i, &r.decVal) : tt_ole_dec_from_r8(n.d, &r.decVal);
+        else if ((hr = to_num(&s, &n)) >= 0) hr = n.is_int ? tt_ole_dec_from_i8(s.vt == VT_BOOL && n.i ? -1 : n.i, &r.decVal) : tt_ole_dec_from_r8(n.d, &r.decVal);
         r.vt = VT_DECIMAL;
         break;
     case VT_CY:
@@ -420,11 +429,12 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
             if (hr < 0) hr = DISP_E_TYPEMISMATCH;
         } else hr = DISP_E_TYPEMISMATCH;
         break;
-    default: hr = vt_valid(vt) ? DISP_E_TYPEMISMATCH : DISP_E_BADVARTYPE;
+    default: hr = tt_oa_vt_valid(vt) ? DISP_E_TYPEMISMATCH : DISP_E_BADVARTYPE;
     }
     tt_VariantClear(&s);
     if (hr < 0) return hr;
-    tt_VariantClear(dst);
+    hr = tt_VariantClear(dst);
+    if (hr < 0) { tt_VariantClear(&r); return hr; }
     *dst = r;
     return S_OK;
 }

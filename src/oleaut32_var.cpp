@@ -96,7 +96,6 @@ WINAPI UINT tt_SysStringByteLen(BSTR s);
 WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *src, LCID lcid, USHORT flags, VARTYPE vt);
 }
 
-bool tt_oa_vt_valid(VARTYPE vt);   /* oleaut32.cpp */
 namespace {
 
 constexpr double DATE_MIN_EXCL = -657435.0;  /* 100-01-01 is -657434.0; -657434.999.. is valid */
@@ -552,26 +551,29 @@ BSTR bstr_from_ascii_num(const char *buf, LCID lcid)
     return b;
 }
 
-/* Dereference VT_BYREF and VT_DISPATCH (up to a bounded depth) for VarAdd/VarCmp/etc. */
-HRESULT variant_resolve(const VARIANT *src, VARIANT *out, LCID lcid = 0x409)
+/* An operator's operand as a plain value in *out: VT_DISPATCH through its default member, arrays and every type flag
+ * refused by type before the value is looked at (the Wine tests pass VT_ARRAY|VT_BSTR with a BSTR in the union, which
+ * must never be walked as a SAFEARRAY): DISP_E_TYPEMISMATCH for an array, else DISP_E_BADVARTYPE (vartest.c VarSub).
+ * deref_byref: the operators that read through a lone VT_BYREF. VarPow/VarDiv/VarIdiv/VarImp are shown to by the
+ * Wine tests (Windows crashes on a null pointer there); VarCat/VarMod/VarRound keep it until observed on Windows. */
+HRESULT variant_resolve(const VARIANT *src, VARIANT *out, bool deref_byref = false)
 {
     if (!src || !out) return E_INVALIDARG;
     tt_VariantInit(out);
-    /* No operator takes an array, and Windows says so before it looks at the value: the Wine tests pass
-     * VT_ARRAY|VT_BSTR with a BSTR in the union, which must never be walked as a SAFEARRAY. */
-    /* Nor a by-ref operand: Windows does not dereference here but fails (vartest.c VarSub/VarAdd/... matrices: every
-     * extra flag is DISP_E_BADVARTYPE, an array DISP_E_TYPEMISMATCH). */
     if (src->vt & VT_ARRAY) return DISP_E_TYPEMISMATCH;   /* wins over every other flag */
-    if ((src->vt & VT_BYREF) || !tt_oa_vt_valid(src->vt)) return DISP_E_BADVARTYPE;
+    bool byref = src->vt & VT_BYREF;
+    if ((byref && !deref_byref) || !tt_oa_vt_valid(src->vt)) return DISP_E_BADVARTYPE;
     /* type only: no operator reads these values, and Windows fails by type without touching the pointer
      * (vartest.c test_VarMod passes VT_UNKNOWN/VT_RECORD with a number in the union) */
-    if (src->vt == VT_UNKNOWN || src->vt == VT_RECORD) { out->vt = src->vt; return S_OK; }
-    auto vci = oa_api<HRESULT (WINAPI *)(VARIANT *, const VARIANT *)>("oleaut32", "VariantCopyInd");
-    HRESULT hr = vci ? vci(out, src) : tt_VariantCopy(out, src);
+    VARTYPE b = src->vt & VT_TYPEMASK;
+    if (b == VT_UNKNOWN || b == VT_RECORD) { out->vt = b; return S_OK; }
+    HRESULT hr = byref ? tt_VariantCopyInd(out, src) : tt_VariantCopy(out, src);
     if (hr < 0) return hr;
+    /* a by-ref VARIANT may hold an array or an unlisted type: the same refusal */
+    if (byref && (out->vt & VT_ARRAY)) { tt_VariantClear(out); return DISP_E_TYPEMISMATCH; }
     for (int depth = 0; depth < 8 && out->vt == VT_DISPATCH; depth++) {
         VARIANT next;
-        hr = disp_get_default(out->pdispVal, lcid, &next);
+        hr = disp_get_default(out->pdispVal, 0x409, &next);
         tt_VariantClear(out);
         if (hr < 0) return hr;
         *out = next;
@@ -1975,9 +1977,9 @@ static WINAPI HRESULT tt_VarCat(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
 {
     if (!pvarLeft || !pvarRight || !pvarResult) return E_INVALIDARG;
     VARIANT l, r;
-    HRESULT hr = variant_resolve(pvarLeft, &l);
+    HRESULT hr = variant_resolve(pvarLeft, &l, true);
     if (hr < 0) return hr;
-    hr = variant_resolve(pvarRight, &r);
+    hr = variant_resolve(pvarRight, &r, true);
     if (hr < 0) { tt_VariantClear(&l); return hr; }
 
     VARIANT res; tt_VariantInit(&res);
@@ -2012,10 +2014,17 @@ static WINAPI HRESULT tt_VarCat(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
     return var_commit(pvarResult, res);
 }
 
+/* Null with an object is Null without asking the object for its value (vartest.c test_VarSub) */
+static bool null_beside_object(const VARIANT *l, const VARIANT *r)
+{
+    return (l->vt == VT_NULL && r->vt == VT_DISPATCH) || (l->vt == VT_DISPATCH && r->vt == VT_NULL);
+}
+
 static WINAPI HRESULT tt_VarAdd(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *pvarResult)
 {
     if (!pvarLeft || !pvarRight || !pvarResult) return E_INVALIDARG;
     VARIANT l, r;
+    if (null_beside_object(pvarLeft, pvarRight)) { l.vt = VT_NULL; return var_commit(pvarResult, l); }
     HRESULT hr = variant_resolve(pvarLeft, &l);
     if (hr < 0) return hr;
     hr = variant_resolve(pvarRight, &r);
@@ -2134,6 +2143,7 @@ static WINAPI HRESULT tt_VarSub(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
 {
     if (!pvarLeft || !pvarRight || !pvarResult) return E_INVALIDARG;
     VARIANT l, r;
+    if (null_beside_object(pvarLeft, pvarRight)) { l.vt = VT_NULL; return var_commit(pvarResult, l); }
     HRESULT hr = variant_resolve(pvarLeft, &l);
     if (hr < 0) return hr;
     hr = variant_resolve(pvarRight, &r);
@@ -2321,9 +2331,9 @@ static WINAPI HRESULT tt_VarDiv(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
 {
     if (!pvarLeft || !pvarRight || !pvarResult) return E_INVALIDARG;
     VARIANT l, r;
-    HRESULT hr = variant_resolve(pvarLeft, &l);
+    HRESULT hr = variant_resolve(pvarLeft, &l, true);
     if (hr < 0) return hr;
-    hr = variant_resolve(pvarRight, &r);
+    hr = variant_resolve(pvarRight, &r, true);
     if (hr < 0) { tt_VariantClear(&l); return hr; }
 
     VARIANT res; tt_VariantInit(&res);
@@ -2371,9 +2381,9 @@ static WINAPI HRESULT tt_VarIdiv(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT 
 {
     if (!pvarLeft || !pvarRight || !pvarResult) return E_INVALIDARG;
     VARIANT l, r;
-    HRESULT hr = variant_resolve(pvarLeft, &l);
+    HRESULT hr = variant_resolve(pvarLeft, &l, true);
     if (hr < 0) return hr;
-    hr = variant_resolve(pvarRight, &r);
+    hr = variant_resolve(pvarRight, &r, true);
     if (hr < 0) { tt_VariantClear(&l); return hr; }
 
     VARIANT res; tt_VariantInit(&res);
@@ -2415,9 +2425,9 @@ static WINAPI HRESULT tt_VarMod(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
 {
     if (!pvarLeft || !pvarRight || !pvarResult) return E_INVALIDARG;
     VARIANT l, r;
-    HRESULT hr = variant_resolve(pvarLeft, &l);
+    HRESULT hr = variant_resolve(pvarLeft, &l, true);
     if (hr < 0) return hr;
-    hr = variant_resolve(pvarRight, &r);
+    hr = variant_resolve(pvarRight, &r, true);
     if (hr < 0) { tt_VariantClear(&l); return hr; }
 
     VARIANT res; tt_VariantInit(&res);
@@ -2458,9 +2468,9 @@ static WINAPI HRESULT tt_VarPow(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
 {
     if (!pvarLeft || !pvarRight || !pvarResult) return E_INVALIDARG;
     VARIANT l, r;
-    HRESULT hr = variant_resolve(pvarLeft, &l);
+    HRESULT hr = variant_resolve(pvarLeft, &l, true);
     if (hr < 0) return hr;
-    hr = variant_resolve(pvarRight, &r);
+    hr = variant_resolve(pvarRight, &r, true);
     if (hr < 0) { tt_VariantClear(&l); return hr; }
 
     VARIANT res; tt_VariantInit(&res);
@@ -2658,7 +2668,7 @@ static WINAPI HRESULT tt_VarRound(VARIANT *pvarIn, int cDecimals, VARIANT *pvarR
 {
     if (!pvarIn || !pvarResult || cDecimals < 0) return E_INVALIDARG;
     VARIANT s;
-    HRESULT hr = variant_resolve(pvarIn, &s);
+    HRESULT hr = variant_resolve(pvarIn, &s, true);
     if (hr < 0) return hr;
 
     VARIANT res; tt_VariantInit(&res);
@@ -2706,6 +2716,9 @@ static WINAPI HRESULT tt_VarRound(VARIANT *pvarIn, int cDecimals, VARIANT *pvarR
 static WINAPI HRESULT tt_VarNot(VARIANT *pvarIn, VARIANT *pvarResult)
 {
     if (!pvarIn || !pvarResult) return E_INVALIDARG;
+    /* VarNot's own codes for a flagged operand (vartest.c:3064-3090, review 586 M2) */
+    if (pvarIn->vt & ~VT_TYPEMASK)
+        return ((pvarIn->vt & VT_TYPEMASK) == VT_CLSID || !tt_oa_vt_valid(pvarIn->vt)) ? DISP_E_BADVARTYPE : DISP_E_TYPEMISMATCH;
     VARIANT s;
     HRESULT hr = variant_resolve(pvarIn, &s);
     if (hr < 0) return hr;
@@ -2746,9 +2759,9 @@ static HRESULT var_bit_op(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *pvarRe
 {
     if (!pvarLeft || !pvarRight || !pvarResult) return E_INVALIDARG;
     VARIANT l, r;
-    HRESULT hr = variant_resolve(pvarLeft, &l);
+    HRESULT hr = variant_resolve(pvarLeft, &l, op == BIT_IMP);
     if (hr < 0) return hr;
-    hr = variant_resolve(pvarRight, &r);
+    hr = variant_resolve(pvarRight, &r, op == BIT_IMP);
     if (hr < 0) { tt_VariantClear(&l); return hr; }
 
     VARIANT res; tt_VariantInit(&res);
