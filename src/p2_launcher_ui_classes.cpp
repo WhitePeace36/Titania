@@ -6259,65 +6259,92 @@ public:
     HRESULT WINAPI PerformOperations() override
     {
         std::vector<QueuedOp> ops;
+        DWORD op_flags = 0;
+        HWND owner = nullptr;
         pthread_mutex_lock(&mu_);
         ops.swap(queue_);
+        op_flags = flags_;
+        owner = owner_;
         aborted_ = FALSE;
         pthread_mutex_unlock(&mu_);
 
-        auto fn_copy = lookup_api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL)>("kernel32", "CopyFileW");
-        auto fn_move = lookup_api<BOOL (WINAPI *)(const WCHAR *, const WCHAR *, DWORD)>("kernel32", "MoveFileExW");
-        auto fn_del  = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
-        auto fn_rmd  = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "RemoveDirectoryW");
+        /* Route copy/move/rename/delete through SHFileOperationW so IFileOperation inherits recursive
+         * folder operations, Recycle Bin (FOF_ALLOWUNDO / FOFX_RECYCLEONDELETE), symlink safety,
+         * and all tt_host_protected / drive-root / mount-point guards (rev-590 L6). */
+#if defined(__i386__)
+#pragma pack(push, 1)
+#endif
+        struct SHFILEOPSTRUCTW_ {
+            HWND hwnd;
+            UINT wFunc;
+            const WCHAR *pFrom;
+            const WCHAR *pTo;
+            WORD fFlags;
+            BOOL fAnyOperationsAborted;
+            void *hNameMappings;
+            const WCHAR *lpszProgressTitle;
+        };
+#if defined(__i386__)
+#pragma pack(pop)
+        static_assert(sizeof(SHFILEOPSTRUCTW_) == 30 && offsetof(SHFILEOPSTRUCTW_, fAnyOperationsAborted) == 18);
+#else
+        static_assert(sizeof(SHFILEOPSTRUCTW_) == 56 && offsetof(SHFILEOPSTRUCTW_, fAnyOperationsAborted) == 36);
+#endif
+        auto fn_shfo = lookup_api<int (WINAPI *)(SHFILEOPSTRUCTW_ *)>("shell32", "SHFileOperationW");
         auto fn_mkd  = lookup_api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW");
-        auto fn_attr = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
         auto fn_cf   = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
         auto fn_ch   = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
 
+        BOOL any_aborted = FALSE;
+        auto run_shfo = [&](UINT func, const std::u16string &src, const std::u16string *dst) -> HRESULT {
+            if (!fn_shfo) return E_FAIL;
+            if (src.empty() || src.find_first_of(u"*?") != std::u16string::npos) return E_INVALIDARG;
+            if (dst && (dst->empty() || dst->find_first_of(u"*?") != std::u16string::npos)) return E_INVALIDARG;
+            std::u16string from = src;
+            from.push_back(0);   /* SHFileOperationW expects double-NUL terminated lists */
+            std::u16string to;
+            if (dst) { to = *dst; to.push_back(0); }
+            WORD fl = (WORD)((op_flags & 0xFFFFu) | 0x0004u /* FOF_SILENT */ | 0x0010u /* FOF_NOCONFIRMATION */ |
+                             0x0200u /* FOF_NOCONFIRMMKDIR */ | 0x0400u /* FOF_NOERRORUI */);
+            if (op_flags & 0x00080000u /* FOFX_RECYCLEONDELETE */) fl |= 0x0040u /* FOF_ALLOWUNDO */;
+            if (func == 1u /* FO_MOVE */ || func == 2u /* FO_COPY */) fl |= 0x0001u /* FOF_MULTIDESTFILES */;
+            SHFILEOPSTRUCTW_ s = {};
+            s.hwnd = owner;
+            s.wFunc = func;
+            s.pFrom = reinterpret_cast<const WCHAR *>(from.c_str());
+            s.pTo = dst ? reinterpret_cast<const WCHAR *>(to.c_str()) : nullptr;
+            s.fFlags = fl;
+            int r = fn_shfo(&s);
+            if (s.fAnyOperationsAborted) any_aborted = TRUE;
+            if (r == 0) return S_OK;
+            if (r == 0x74 /* DE_ROOTDIR */ || r == 5 /* ERROR_ACCESS_DENIED */) return E_ACCESSDENIED_;
+            if (r == 0x7C /* DE_INVALIDFILES */ || r == 2 /* ERROR_FILE_NOT_FOUND */) return HRESULT_ERROR_FILE_NOT_FOUND_;
+            return hresult_from_win32_err((DWORD)r);
+        };
+
         HRESULT final_hr = S_OK;
         for (auto &op : ops) {
-            if (op.kind == OP_COPY) {
+            if (op.kind == OP_COPY || op.kind == OP_MOVE) {
                 std::u16string sp, dp;
                 if (!extract_item_path(op.src, sp) || !extract_item_path(op.dst_folder, dp)) { final_hr = E_FAIL; break; }
                 std::u16string leaf = op.name.empty() ? path_leaf(sp) : op.name;
                 if (leaf.empty()) { final_hr = E_INVALIDARG; break; }
                 std::u16string target = path_join(dp, leaf);
-                if (!fn_copy || !fn_copy((const WCHAR *)sp.c_str(), (const WCHAR *)target.c_str(), FALSE)) {
-                    final_hr = fn_copy ? last_err_hr() : E_FAIL;
-                    break;
-                }
-            } else if (op.kind == OP_MOVE) {
-                std::u16string sp, dp;
-                if (!extract_item_path(op.src, sp) || !extract_item_path(op.dst_folder, dp)) { final_hr = E_FAIL; break; }
-                std::u16string leaf = op.name.empty() ? path_leaf(sp) : op.name;
-                if (leaf.empty()) { final_hr = E_INVALIDARG; break; }
-                std::u16string target = path_join(dp, leaf);
-                if (!fn_move || !fn_move((const WCHAR *)sp.c_str(), (const WCHAR *)target.c_str(), 1u | 2u /* REPLACE | COPY_ALLOWED */)) {
-                    final_hr = fn_move ? last_err_hr() : E_FAIL;
-                    break;
-                }
+                final_hr = run_shfo(op.kind == OP_COPY ? 2u /* FO_COPY */ : 1u /* FO_MOVE */, sp, &target);
+                if (final_hr < 0) break;
             } else if (op.kind == OP_RENAME) {
                 std::u16string sp;
                 if (!extract_item_path(op.src, sp)) { final_hr = E_FAIL; break; }
                 std::u16string par = path_parent(sp);
                 if (par.empty()) { final_hr = E_INVALIDARG; break; }
                 std::u16string target = path_join(par, op.name);
-                if (!fn_move || !fn_move((const WCHAR *)sp.c_str(), (const WCHAR *)target.c_str(), 1u /* REPLACE_EXISTING */)) {
-                    final_hr = fn_move ? last_err_hr() : E_FAIL;
-                    break;
-                }
+                final_hr = run_shfo(4u /* FO_RENAME */, sp, &target);
+                if (final_hr < 0) break;
             } else if (op.kind == OP_DELETE) {
                 std::u16string sp;
                 if (!extract_item_path(op.src, sp)) { final_hr = E_FAIL; break; }
-                DWORD a = fn_attr ? fn_attr((const WCHAR *)sp.c_str()) : 0xFFFFFFFFu;
-                if (a == 0xFFFFFFFFu) { final_hr = HRESULT_ERROR_FILE_NOT_FOUND_; break; }
-                BOOL is_dir = (a & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) != 0;
-                BOOL ok = is_dir
-                    ? (fn_rmd && fn_rmd((const WCHAR *)sp.c_str()))
-                    : (fn_del && fn_del((const WCHAR *)sp.c_str()));
-                if (!ok) {
-                    final_hr = ((is_dir ? (fn_rmd != nullptr) : (fn_del != nullptr)) ? last_err_hr() : E_FAIL);
-                    break;
-                }
+                final_hr = run_shfo(3u /* FO_DELETE */, sp, nullptr);
+                if (final_hr < 0) break;
             } else if (op.kind == OP_NEW) {
                 std::u16string dp;
                 if (!extract_item_path(op.dst_folder, dp)) { final_hr = E_FAIL; break; }
@@ -6337,7 +6364,7 @@ public:
                 }
             }
         }
-        if (final_hr < 0) {
+        if (final_hr < 0 || any_aborted) {
             pthread_mutex_lock(&mu_);
             aborted_ = TRUE;
             pthread_mutex_unlock(&mu_);

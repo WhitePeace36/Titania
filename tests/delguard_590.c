@@ -74,10 +74,24 @@ static void test_cmd(void)
     }
     /* nothing is not the current directory (keep) */
     static const char *const blank[] = {
-        "rd /s /q \"\"", "rd /s /q \" \"", "rd /s /q \"%NOPE%\"", "rd /s /q \"...\"", "del /q /f \"\"", "del /q /f \"%NOPE%\"", "del /s /q /f \" \"",
+        "rd /s /q \"\"", "rd /s /q \" \"", "rd /s /q \"%NOPE%\"", "rd /s /q \"...\"",
+        "del /q /f \"\"", "del /q /f \"%NOPE%\"", "del /s /q /f \" \"", "del /q /f \"...\"", "del /q /f \". .\"", "del /s /q /f \"...\"",
         "rd /s /q \"@\\up\\a\\over\"", "del /s /q /f \"@\\up\\a\\over\\*\"",   /* host names that would lead out of it */
     };
     for (size_t i = 0; i < sizeof blank / sizeof *blank; i++) { bat(blank[i]); canaries(__LINE__, blank[i]); }
+
+    /* rev-590 follow-up: rd /s must not clear FILE_ATTRIBUTE_READONLY on a host-protected subdirectory before tt_host_protected runs */
+    CHECK(SetFileAttributesA(in("var\\home\\u"), FILE_ATTRIBUTE_READONLY));
+    bat("rd /s /q \"@\\var\\home\"");
+    CHECK((GetFileAttributesA(in("var\\home\\u")) & FILE_ATTRIBUTE_READONLY) != 0);
+    SetFileAttributesA(in("var\\home\\u"), FILE_ATTRIBUTE_NORMAL);
+    canaries(__LINE__, "rd /s on parent of read-only $HOME");
+    /* and rd /s still removes a normal read-only tree */
+    tree("go");
+    CHECK(SetFileAttributesA(in("go\\f.txt"), FILE_ATTRIBUTE_READONLY));
+    CHECK(SetFileAttributesA(in("go\\sub"), FILE_ATTRIBUTE_READONLY));
+    CHECK(SetFileAttributesA(in("go"), FILE_ATTRIBUTE_READONLY));
+    CHECK(bat("rd /s /q T:\\go") == 0 && !here("go"));
 
     /* what programs do in their own folders goes on */
     tree("go"); CHECK(bat("rd /s /q \"%NOPE%T:\\go\"") == 0 && !here("go"));
@@ -176,6 +190,15 @@ static void test_fileop(void)
     CHECK(hf != INVALID_HANDLE_VALUE);
     if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
     CHECK(shop(FO_DELETE, "\\\\.\\T:\\go", NULL) == 0 && !here("go"));
+    /* rev-590 follow-up (L2): SHFileOperation FO_DELETE unlinks a file symlink without clearing the target's read-only attribute */
+    put("keep\\ro_shfo.txt");
+    CHECK(SetFileAttributesA(in("keep\\ro_shfo.txt"), FILE_ATTRIBUTE_READONLY));
+    CreateDirectoryA(in("go"), NULL);
+    CHECK(CreateSymbolicLinkA(in("go\\lnk"), "..\\keep\\ro_shfo.txt", SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE));
+    CHECK(shop(FO_DELETE, "T:\\go", NULL) == 0 && !here("go"));
+    CHECK((GetFileAttributesA(in("keep\\ro_shfo.txt")) & FILE_ATTRIBUTE_READONLY) != 0);
+    SetFileAttributesA(in("keep\\ro_shfo.txt"), FILE_ATTRIBUTE_NORMAL);
+    DeleteFileA(in("keep\\ro_shfo.txt"));
     canaries(__LINE__, "SHFileOperation");
 }
 
@@ -210,15 +233,25 @@ static void test_delnode(void)
 DEFINE_GUID(CLSID_Fso, 0x0D43FE01, 0xF093, 0x11CF, 0x89, 0x40, 0x00, 0xA0, 0xC9, 0x05, 0x42, 0x28);
 DEFINE_GUID(IID_Fso3, 0x2A0B9D10, 0x4B87, 0x11D3, 0xA9, 0x7A, 0x00, 0x10, 0x4B, 0x36, 0x5C, 0x9F);
 static IUnknown *fso;
-static HRESULT delete_folder(const char *path)
+static HRESULT delete_file_fso(const char *path, VARIANT_BOOL force)
 {
     WCHAR w[MAX_PATH * 2];
     MultiByteToWideChar(CP_ACP, 0, path, -1, w, MAX_PATH * 2);
     BSTR b = SysAllocString(w);
-    HRESULT hr = ((HRESULT (WINAPI *)(void *, BSTR, VARIANT_BOOL))(*(void ***)fso)[24])(fso, b, VARIANT_TRUE);   /* IFileSystem::DeleteFolder */
+    HRESULT hr = ((HRESULT (WINAPI *)(void *, BSTR, VARIANT_BOOL))(*(void ***)fso)[23])(fso, b, force);   /* IFileSystem::DeleteFile */
     SysFreeString(b);
     return hr;
 }
+static HRESULT delete_folder_force(const char *path, VARIANT_BOOL force)
+{
+    WCHAR w[MAX_PATH * 2];
+    MultiByteToWideChar(CP_ACP, 0, path, -1, w, MAX_PATH * 2);
+    BSTR b = SysAllocString(w);
+    HRESULT hr = ((HRESULT (WINAPI *)(void *, BSTR, VARIANT_BOOL))(*(void ***)fso)[24])(fso, b, force);   /* IFileSystem::DeleteFolder */
+    SysFreeString(b);
+    return hr;
+}
+static HRESULT delete_folder(const char *path) { return delete_folder_force(path, VARIANT_TRUE); }
 static void test_scrrun(void)
 {
     const HRESULT none = (HRESULT)0x800A004C;   /* path not found */
@@ -230,11 +263,28 @@ static void test_scrrun(void)
     CHECK(delete_folder(in("keep/")) == none); canaries(__LINE__, "DeleteFolder keep/");
     CHECK(delete_folder("T:\\") == none); canaries(__LINE__, "DeleteFolder T:\\");
     CHECK(FAILED(delete_folder("T:"))); canaries(__LINE__, "DeleteFolder T:");
+    /* rev-590 follow-up: 6-char \\?\T: and \\.\T: verbatim drive roots (without trailing \) must also be refused */
+    CHECK(FAILED(delete_folder("\\\\?\\T:"))); canaries(__LINE__, "DeleteFolder \\\\?\\T:");
+    CHECK(FAILED(delete_folder("\\\\.\\T:"))); canaries(__LINE__, "DeleteFolder \\\\.\\T:");
+    CHECK(FAILED(delete_folder("\\\\?\\T:\\"))); canaries(__LINE__, "DeleteFolder \\\\?\\T:\\");
+    CHECK(FAILED(delete_folder("\\\\.\\T:\\"))); canaries(__LINE__, "DeleteFolder \\\\.\\T:\\");
     CHECK(FAILED(delete_folder(in("var\\home\\u")))); canaries(__LINE__, "DeleteFolder $HOME");
     CHECK(FAILED(delete_folder("T:\\var"))); canaries(__LINE__, "DeleteFolder above $HOME");
     CHECK(FAILED(delete_folder("C:\\users\\ttguard"))); canaries(__LINE__, "DeleteFolder of a profile");
     CHECK(FAILED(delete_folder(in("canary.txt")))); canaries(__LINE__, "DeleteFolder of a file");
     delete_folder(in("up\\a\\over")); canaries(__LINE__, "DeleteFolder over");
+    /* L5: Force flag on DeleteFile and DeleteFolder (and symlink target RO bit preservation) */
+    put("ro_fso.txt");
+    CHECK(SetFileAttributesA(in("ro_fso.txt"), FILE_ATTRIBUTE_READONLY));
+    CHECK(FAILED(delete_file_fso(in("ro_fso.txt"), VARIANT_FALSE)) && here("ro_fso.txt"));
+    CHECK(CreateSymbolicLinkA(in("ro_fso_lnk"), "ro_fso.txt", SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE));
+    CHECK(delete_file_fso(in("ro_fso_lnk"), VARIANT_TRUE) == S_OK && !here("ro_fso_lnk"));
+    CHECK((GetFileAttributesA(in("ro_fso.txt")) & FILE_ATTRIBUTE_READONLY) != 0);
+    CHECK(delete_file_fso(in("ro_fso.txt"), VARIANT_TRUE) == S_OK && !here("ro_fso.txt"));
+    tree("go");
+    CHECK(SetFileAttributesA(in("go\\f.txt"), FILE_ATTRIBUTE_READONLY));
+    CHECK(FAILED(delete_folder_force(in("go"), VARIANT_FALSE)) && here("go\\f.txt"));
+    CHECK(delete_folder_force(in("go"), VARIANT_TRUE) == S_OK && !here("go"));
     /* a tree goes, its link to another folder as a link */
     tree("go");
     CHECK(CreateSymbolicLinkA(in("go\\lnk"), "..\\keep", SYMBOLIC_LINK_FLAG_DIRECTORY | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE));
@@ -242,6 +292,41 @@ static void test_scrrun(void)
     CHECK(CreateSymbolicLinkA(in("lnk"), "keep", SYMBOLIC_LINK_FLAG_DIRECTORY | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE));
     CHECK(delete_folder("T:\\lnk") == S_OK && !here("lnk")); canaries(__LINE__, "DeleteFolder of a link");
     IUnknown_Release(fso);
+    CoUninitialize();
+}
+
+/* L6: IFileOperation routes through SHFileOperationW (refuses $HOME / drive roots, safely deletes non-empty trees with links) */
+DEFINE_GUID(CLSID_FileOp590, 0x3ad05575, 0x8857, 0x4850, 0x92, 0x77, 0x11, 0xb8, 0x5b, 0xdb, 0x8e, 0x09);
+DEFINE_GUID(IID_IFileOp590,  0x947aab5f, 0x0a5c, 0x4c13, 0xb4, 0xd6, 0x4b, 0xf7, 0x83, 0x6f, 0xc9, 0xf8);
+DEFINE_GUID(IID_IShellIt590, 0x43826d1e, 0xe718, 0x42ee, 0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe);
+static HRESULT ifo_delete(const char *path)
+{
+    HRESULT (WINAPI *pCreateItem)(LPCWSTR, void *, REFIID, void **) =
+        (void *)GetProcAddress(LoadLibraryA("shell32.dll"), "SHCreateItemFromParsingName");
+    if (!pCreateItem) return E_FAIL;
+    IUnknown *fo = NULL, *si = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_FileOp590, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOp590, (void **)&fo);
+    if (hr != S_OK || !fo) return hr;
+    WCHAR w[MAX_PATH * 2];
+    MultiByteToWideChar(CP_ACP, 0, path, -1, w, MAX_PATH * 2);
+    hr = pCreateItem(w, NULL, &IID_IShellIt590, (void **)&si);
+    if (hr == S_OK && si) {
+        /* IFileOperation vtable: 18 = DeleteItem, 21 = PerformOperations */
+        hr = ((HRESULT (WINAPI *)(void *, void *, void *))(*(void ***)fo)[18])(fo, si, NULL);
+        if (hr == S_OK) hr = ((HRESULT (WINAPI *)(void *))(*(void ***)fo)[21])(fo);
+        IUnknown_Release(si);
+    }
+    IUnknown_Release(fo);
+    return hr;
+}
+static void test_ifileop(void)
+{
+    CoInitialize(NULL);
+    CHECK(FAILED(ifo_delete(in("var\\home\\u")))); canaries(__LINE__, "IFileOperation DeleteItem $HOME");
+    CHECK(FAILED(ifo_delete("T:\\"))); canaries(__LINE__, "IFileOperation DeleteItem T:\\");
+    tree("go");
+    CHECK(CreateSymbolicLinkA(in("go\\lnk"), "..\\keep", SYMBOLIC_LINK_FLAG_DIRECTORY | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE));
+    CHECK(ifo_delete(in("go")) == S_OK && !here("go")); canaries(__LINE__, "IFileOperation DeleteItem tree with link");
     CoUninitialize();
 }
 
@@ -262,6 +347,7 @@ int main(int argc, char **argv)
     test_fileop();
     test_delnode();
     test_scrrun();
+    test_ifileop();
     if (!fails) printf("DELGUARD PASS\n");
     return fails != 0;
 }

@@ -1085,7 +1085,6 @@ bool remove_tree(const ws &d)
     for (const FindData &f : find(d + u"\\*")) {
         ws p = d + u"\\" + ws((const char16_t *)f.name);
         if ((f.attr & 0x10) && !(f.attr & 0x400)) {
-            if (f.attr & 0x01) SetFileAttributesW_()(W(p), f.attr & ~0x01u);
             ok &= remove_tree(p);
         } else if (f.attr & 0x10) {
             ok &= RemoveDirectoryW_()(W(p)) != 0;
@@ -1094,7 +1093,10 @@ bool remove_tree(const ws &d)
             else ok = false;
         }
     }
-    return RemoveDirectoryW_()(W(d)) && ok;
+    if (!ok) return false;
+    DWORD a = attrs(d);
+    if (a != ~0u && (a & 0x01)) SetFileAttributesW_()(W(d), a & ~0x01u);
+    return RemoveDirectoryW_()(W(d)) != 0;
 }
 int b_rd(const ws &rest, const IO &io)
 {
@@ -1156,7 +1158,7 @@ int b_del(const ws &rest, const IO &io)
     }
     if (names.empty()) return syntax_error(io);
     for (ws n : names) {
-        if (n.find_first_not_of(u' ') == ws::npos) { fail(io, u"Could Not Find " + n + u"\n"); continue; }   /* not the current directory */
+        if (n != u"." && n != u".." && n.find_first_not_of(u" .") == ws::npos) { fail(io, u"Could Not Find " + n + u"\n"); continue; }   /* not the current directory */
         ws full = full_path(n), dir, pat;
         if (is_dir(full)) { dir = full + u"\\"; pat = u"*"; }
         else { dir = dir_of(full); pat = full.substr(dir.size()); }

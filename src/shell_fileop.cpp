@@ -168,7 +168,7 @@ static WINAPI BOOL tt_GetDiskFreeSpaceA(LPCSTR root, DWORD *a, DWORD *b, DWORD *
  *   one of them or a mount point inside the tree either (ERROR_ACCESS_DENIED).
  * - FOF_NOCOPYSECURITYATTRIBS: copies never take the source's security descriptor (they inherit, as Explorer's copies
  *   do); with the flag a moved item drops its own descriptor too. Progress UI (FOF_SILENT, titles): none.
- * IFileOperation is not implemented (CLSID_FileOperation is not registered). */
+ * IFileOperation routes its file operations through SHFileOperationW (src/p2_launcher_ui_classes.cpp). */
 #if defined(__i386__)
 #pragma pack(push, 1)   /* shellapi.h: pshpack1 on 32-bit (fAnyOperationsAborted at offset 18) */
 #endif
@@ -517,10 +517,15 @@ static DWORD delete_item(op_state &o, const ws &p, DWORD a)
         tt_shortcuts_changed_unix(nullptr);
         return K().RemoveDirectoryW(W(p)) ? 0 : fail(o, p, last_error());
     }
-    if (a != NO_ATTR && (a & FA_RO)) K().SetFileAttributesW(W(p), a & ~FA_RO);
+    /* links unlink directly without clearing the target's read-only bit (review 590 L2) */
     if (K().DeleteFileW(W(p))) return 0;
     DWORD e = last_error();
-    if (a != NO_ATTR && (a & FA_RO)) K().SetFileAttributesW(W(p), a);
+    if (a != NO_ATTR && (a & FA_RO)) {
+        K().SetFileAttributesW(W(p), a & ~FA_RO);
+        if (K().DeleteFileW(W(p))) return 0;
+        e = last_error();
+        K().SetFileAttributesW(W(p), a);
+    }
     return fail(o, p, e);
 }
 /* TITANIA_TRASH=0 (the process environment or the host's): no Recycle Bin anywhere */
@@ -841,7 +846,9 @@ static DWORD move_item(op_state &o, const ws &src, DWORD a, ws target, bool top)
         ta = attrs(target);
         std::string ut = ux(target);
         if (ta == NO_ATTR && dir_link(ut)) unlink(ut.c_str());   /* a dangling link: the rename would not replace it (L7) */
-        if (ta != NO_ATTR && !(ta & FA_DIR) && (ta & FA_RO)) K().SetFileAttributesW(W(target), ta & ~FA_RO);
+        struct stat tst;
+        if (ta != NO_ATTR && !(ta & FA_DIR) && (ta & FA_RO) && (lstat(ut.c_str(), &tst) || !S_ISLNK(tst.st_mode)))
+            K().SetFileAttributesW(W(target), ta & ~FA_RO);
     }
     if (dir || link) tt_shortcuts_changed_unix(nullptr);
     if (K().MoveFileExW(W(src), W(target), (dir || link ? 0 : 2 /* COPY_ALLOWED */) | (attrs(target) != NO_ATTR ? 1 /* REPLACE_EXISTING */ : 0))) {
