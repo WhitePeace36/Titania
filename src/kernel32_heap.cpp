@@ -259,13 +259,17 @@ static xchunk *xh_grow(xheap *h, size_t need)
 {
     if (need > (size_t)-1 / 2 || h->fixed) return NULL;
     static constexpr size_t XSEG_MAX_GROW = 0xFD0000;   /* Windows max subheap grow size */
-    size_t want = need + XSEG + XFENCE, sz = (want + 0xFFFF) & ~(size_t)0xFFFF;
+    size_t want = need + XSEG + XFENCE, min_sz = (want + 0xFFFF) & ~(size_t)0xFFFF;
     size_t g = h->next_grow ? h->next_grow : XSEG_MIN;
-    if (sz < g) sz = g;
+    size_t sz = min_sz < g ? g : min_sz;
     DWORD err = 0;
     xseg *s = (xseg *)tt_virtual_alloc(NULL, sz, MEM_RESERVE | MEM_COMMIT, xh_prot(h->flags), &err);
+    if (!s && sz > min_sz) {
+        sz = min_sz;
+        s = (xseg *)tt_virtual_alloc(NULL, sz, MEM_RESERVE | MEM_COMMIT, xh_prot(h->flags), &err);
+    }
     if (!s) return NULL;
-    if (!h->is_process) h->next_grow = g < XSEG_MAX_GROW / 2 ? g * 2 : XSEG_MAX_GROW;
+    if (!h->is_process && sz >= g) h->next_grow = g < XSEG_MAX_GROW / 2 ? g * 2 : XSEG_MAX_GROW;
     s->size = sz;   /* after the first segment, which stays the list's head */
     s->prev = &h->seg0; s->next = h->seg0.next;
     if (s->next) s->next->prev = s;
@@ -946,7 +950,7 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
     pthread_mutex_init(&h->inner, NULL);
     h->flags = flags; h->fixed = maximum != 0; h->is_process = is_process;
     h->seg0.size = XHEAP_HDR + area + XFENCE;   /* (a fixed heap's segment may be mapped a little longer) */
-    h->keep = sz;   /* the first segment's size: an empty segment up to it may stay as the spare */
+    h->keep = sz < XSEG_MIN ? XSEG_MIN : sz;   /* retain up to at least 1 MiB as the spare segment */
     h->next_grow = XSEG_MIN;
     if (is_process) {
         lfh_state *lfh = (lfh_state *)mmap(NULL, (sizeof(lfh_state) + 4095u) & ~(size_t)4095u,

@@ -444,13 +444,13 @@ void *tt_map_view_raw(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec, tt_
         DWORD sp = sec_prot & 0xFF;
         bool sec_write = sp == 0x04 || sp == 0x40, sec_exec = sp >= 0x20;
         bool need_write = wp == 0x04 || wp == 0x40;
-        bool need_exec = wp == 0x10 || wp == 0x20 || wp == 0x40 || wp == 0x80;
+        bool need_exec = wp == 0x20 || wp == 0x40 || wp == 0x80;
         if ((need_write && !sec_write) || (need_exec && !sec_exec)) return fail(ERROR_ACCESS_DENIED);
     }
     int flags = (wp == 0x08 || wp == 0x80) ? MAP_PRIVATE : MAP_SHARED;
     int prot = wp == 0x01 ? PROT_NONE : PROT_READ;
     if (wp == 0x04 || wp == 0x08 || wp == 0x40 || wp == 0x80) prot |= PROT_WRITE;
-    if (wp == 0x10 || wp == 0x20 || wp == 0x40 || wp == 0x80) prot |= PROT_EXEC;
+    if (wp == 0x20 || wp == 0x40 || wp == 0x80) prot |= PROT_EXEC;
     if (sec_prot & 0x1000000 /* SEC_IMAGE */) {
         if ((off & 0xFFFF) || off >= sec_size || (n && (uint64_t)n > limit - off))
             return fail((off & 0xFFFF) ? 1132 : ERROR_INVALID_PARAMETER);
