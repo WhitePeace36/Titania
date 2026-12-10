@@ -817,7 +817,7 @@ static void appbar_screen_size(int *w_out, int *h_out)
     *w_out = w;
     *h_out = h;
 }
-static void appbar_adjust_rect_locked(HWND self, UINT edge, RECT &rc, int w, int h)
+static void appbar_adjust_rect_locked(HWND self, UINT edge, RECT &rc, int w, int h, bool set_pos)
 {
     LONG bw = rc.right - rc.left;
     LONG bh = rc.bottom - rc.top;
@@ -828,27 +828,27 @@ static void appbar_adjust_rect_locked(HWND self, UINT edge, RECT &rc, int w, int
         if (e.hWnd == self) break;
         if (!e.positioned || !tt_window_get(e.hWnd)) continue;
         if (edge == 0 /* ABE_LEFT */) {
-            if (e.edge == 0 && e.rc.right > rc.left) { rc.left = e.rc.right; rc.right = rc.left + bw; }
+            if (e.edge == 0 && e.rc.right > rc.left) { rc.left = e.rc.right; if (set_pos) rc.right = rc.left + bw; }
             else if (e.edge == 1 && e.rc.bottom > rc.top) rc.top = e.rc.bottom;
             else if (e.edge == 3 && e.rc.top < rc.bottom) rc.bottom = e.rc.top;
         } else if (edge == 2 /* ABE_RIGHT */) {
-            if (e.edge == 2 && e.rc.left < rc.right) { rc.right = e.rc.left; rc.left = rc.right - bw; }
+            if (e.edge == 2 && e.rc.left < rc.right) { rc.right = e.rc.left; if (set_pos) rc.left = rc.right - bw; }
             else if (e.edge == 1 && e.rc.bottom > rc.top) rc.top = e.rc.bottom;
             else if (e.edge == 3 && e.rc.top < rc.bottom) rc.bottom = e.rc.top;
         } else if (edge == 1 /* ABE_TOP */) {
-            if (e.edge == 1 && e.rc.bottom > rc.top) { rc.top = e.rc.bottom; rc.bottom = rc.top + bh; }
+            if (e.edge == 1 && e.rc.bottom > rc.top) { rc.top = e.rc.bottom; if (set_pos) rc.bottom = rc.top + bh; }
             else if (e.edge == 0 && e.rc.right > rc.left) rc.left = e.rc.right;
             else if (e.edge == 2 && e.rc.left < rc.right) rc.right = e.rc.left;
         } else if (edge == 3 /* ABE_BOTTOM */) {
-            if (e.edge == 3 && e.rc.top < rc.bottom) { rc.bottom = e.rc.top; rc.top = rc.bottom - bh; }
+            if (e.edge == 3 && e.rc.top < rc.bottom) { rc.bottom = e.rc.top; if (set_pos) rc.top = rc.bottom - bh; }
             else if (e.edge == 0 && e.rc.right > rc.left) rc.left = e.rc.right;
             else if (e.edge == 2 && e.rc.left < rc.right) rc.right = e.rc.left;
         }
     }
     rc.left = std::clamp<LONG>(rc.left, 0, w);
-    rc.right = std::clamp<LONG>(rc.right, rc.left, w);
+    rc.right = std::clamp<LONG>(rc.right, set_pos ? rc.left : 0, w);
     rc.top = std::clamp<LONG>(rc.top, 0, h);
-    rc.bottom = std::clamp<LONG>(rc.bottom, rc.top, h);
+    rc.bottom = std::clamp<LONG>(rc.bottom, set_pos ? rc.top : 0, h);
 }
 static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
 {
@@ -903,16 +903,17 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
         if (!d || !tt_mem_writable(d, sizeof(APPBARDATA_)) || d->cbSize < sizeof(APPBARDATA_)) return 0;
         int w, h;
         appbar_screen_size(&w, &h);
+        bool set_pos = (msg == 3 /* ABM_SETPOS */);
         RECT rc = d->rc;
         rc.left = std::clamp<LONG>(rc.left, 0, w);
-        rc.right = std::clamp<LONG>(rc.right, rc.left, w);
+        rc.right = std::clamp<LONG>(rc.right, set_pos ? rc.left : 0, w);
         rc.top = std::clamp<LONG>(rc.top, 0, h);
-        rc.bottom = std::clamp<LONG>(rc.bottom, rc.top, h);
+        rc.bottom = std::clamp<LONG>(rc.bottom, set_pos ? rc.top : 0, h);
         std::vector<std::pair<HWND, UINT>> notify;
         {
             tt::ScopedLock l(appbar_lock);
-            appbar_adjust_rect_locked(d->hWnd, d->uEdge, rc, w, h);
-            if (msg == 3 /* ABM_SETPOS */) {
+            appbar_adjust_rect_locked(d->hWnd, d->uEdge, rc, w, h, set_pos);
+            if (set_pos) {
                 bool found = false, changed = false;
                 for (auto &e : appbar_list) {
                     if (e.hWnd == d->hWnd) {
@@ -1728,7 +1729,7 @@ HRESULT WINAPI AgileProxy::QueryInterface(const GUID &iid, void **out)
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return (HRESULT)0x80004003;
     if (*piid == IID_IUnknown_s) { AddRef(); *out = this; return 0; }
-    return (HRESULT)0x80004002;
+    return owner->obj->QueryInterface(*piid, out);
 }
 ULONG WINAPI AgileProxy::Release()
 {

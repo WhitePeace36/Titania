@@ -8400,28 +8400,38 @@ static bool var_to_long(const VARIANT *v, LONG *out)
     case 17 /* VT_UI1 */: *out = (LONG)v->bVal; return true;
     case 18 /* VT_UI2 */: *out = (LONG)v->uiVal; return true;
     case 19 /* VT_UI4 */: *out = (LONG)v->ulVal; return true;
-    case 20 /* VT_I8 */: *out = (LONG)v->llVal; return true;
-    case 21 /* VT_UI8 */: *out = (LONG)v->ullVal; return true;
+    case 20 /* VT_I8 */:
+        if (v->llVal < (-2147483647LL - 1) || v->llVal > 2147483647LL) return false;
+        *out = (LONG)v->llVal; return true;
+    case 21 /* VT_UI8 */:
+        if (v->ullVal > 2147483647ULL) return false;
+        *out = (LONG)v->ullVal; return true;
     case 22 /* VT_INT */: *out = (LONG)v->intVal; return true;
     case 23 /* VT_UINT */: *out = (LONG)v->uintVal; return true;
-    case 0x4000 | 2 /* VT_BYREF|VT_I2 */:
+    case 0x4000 | 2 /* VT_BYREF|VT_I2 */: {
         if (!v->byref || !tt_mem_readable(v->byref, sizeof(SHORT))) return false;
-        *out = *(const SHORT *)v->byref; return true;
-    case 0x4000 | 3 /* VT_BYREF|VT_I4 */:
+        SHORT tmp; memcpy(&tmp, v->byref, sizeof(tmp)); *out = tmp; return true;
+    }
+    case 0x4000 | 3 /* VT_BYREF|VT_I4 */: {
         if (!v->byref || !tt_mem_readable(v->byref, sizeof(LONG))) return false;
-        *out = *(const LONG *)v->byref; return true;
-    case 0x4000 | 16 /* VT_BYREF|VT_I1 */:
+        LONG tmp; memcpy(&tmp, v->byref, sizeof(tmp)); *out = tmp; return true;
+    }
+    case 0x4000 | 16 /* VT_BYREF|VT_I1 */: {
         if (!v->byref || !tt_mem_readable(v->byref, 1)) return false;
-        *out = (LONG)*(const signed char *)v->byref; return true;
-    case 0x4000 | 17 /* VT_BYREF|VT_UI1 */:
+        signed char tmp; memcpy(&tmp, v->byref, 1); *out = (LONG)tmp; return true;
+    }
+    case 0x4000 | 17 /* VT_BYREF|VT_UI1 */: {
         if (!v->byref || !tt_mem_readable(v->byref, 1)) return false;
-        *out = (LONG)*(const BYTE *)v->byref; return true;
-    case 0x4000 | 18 /* VT_BYREF|VT_UI2 */:
+        BYTE tmp; memcpy(&tmp, v->byref, 1); *out = (LONG)tmp; return true;
+    }
+    case 0x4000 | 18 /* VT_BYREF|VT_UI2 */: {
         if (!v->byref || !tt_mem_readable(v->byref, sizeof(USHORT))) return false;
-        *out = (LONG)*(const USHORT *)v->byref; return true;
-    case 0x4000 | 19 /* VT_BYREF|VT_UI4 */:
+        USHORT tmp; memcpy(&tmp, v->byref, sizeof(tmp)); *out = (LONG)tmp; return true;
+    }
+    case 0x4000 | 19 /* VT_BYREF|VT_UI4 */: {
         if (!v->byref || !tt_mem_readable(v->byref, sizeof(ULONG))) return false;
-        *out = (LONG)*(const ULONG *)v->byref; return true;
+        ULONG tmp; memcpy(&tmp, v->byref, sizeof(tmp)); *out = (LONG)tmp; return true;
+    }
     default: return false;
     }
 }
@@ -8945,9 +8955,14 @@ public:
 
 class ShellFolderDispImpl final : public Folder3_p2 {
     LONG refs_ = 1;
+    IDispatch *app_ = nullptr;
     std::u16string path_;
     std::u16string title_;
-    ~ShellFolderDispImpl() = default;
+    ~ShellFolderDispImpl()
+    {
+        IDispatch *a = __atomic_load_n(&app_, __ATOMIC_ACQUIRE);
+        if (a) a->Release();
+    }
 public:
     ShellFolderDispImpl(std::u16string path, std::u16string title)
         : path_(std::move(path)), title_(std::move(title)) {}
@@ -8974,8 +8989,21 @@ public:
     HRESULT WINAPI get_Application(IDispatch **ppid) override
     {
         if (!probe_out_ptr((void **)ppid)) return E_POINTER;
-        *ppid = create_shell_dispatch_p2();
-        return *ppid ? S_OK : E_OUTOFMEMORY;
+        IDispatch *a = __atomic_load_n(&app_, __ATOMIC_ACQUIRE);
+        if (!a) {
+            IDispatch *created = create_shell_dispatch_p2();
+            if (!created) return E_OUTOFMEMORY;
+            IDispatch *expected = nullptr;
+            if (__atomic_compare_exchange_n(&app_, &expected, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                a = created;
+            } else {
+                created->Release();
+                a = expected;
+            }
+        }
+        a->AddRef();
+        *ppid = a;
+        return S_OK;
     }
     HRESULT WINAPI get_Parent(IDispatch **ppid) override { if (probe_out_ptr((void **)ppid)) *ppid = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI get_ParentFolder(Folder_p2 **ppsf) override { if (probe_out_ptr((void **)ppsf)) *ppsf = nullptr; return E_NOTIMPL; }
