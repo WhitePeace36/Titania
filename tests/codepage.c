@@ -1252,7 +1252,10 @@ static int test_awmsg(UINT cp, WCHAR ch)
         WNDCLASSA dca = { 0 }; WNDCLASSW dcw = { 0 };
         CHECK(GetClassInfoA(NULL, "#32770", &dca) && dca.lpfnWndProc == (WNDPROC)GetProcAddress(GetModuleHandleA("user32.dll"), "DefDlgProcA"));
         CHECK(GetClassInfoW(NULL, L"#32770", &dcw) && dcw.lpfnWndProc == (WNDPROC)GetProcAddress(GetModuleHandleA("user32.dll"), "DefDlgProcW"));
-        /* Auto-registered unknown classes expose GetProcAddress-identical DefWindowProcA/W in-image thunks */
+        /* a class with DefWindowProcA/W as its procedure shows GetProcAddress' address */
+        WNDCLASSA uca = { .lpfnWndProc = DefWindowProcA, .hInstance = inst, .lpszClassName = "AwAutoHelperA_375" };
+        WNDCLASSW ucw = { .lpfnWndProc = DefWindowProcW, .hInstance = inst, .lpszClassName = L"AwAutoHelperW_375" };
+        CHECK(RegisterClassA(&uca) && RegisterClassW(&ucw));
         HWND uka = CreateWindowExA(0, "AwAutoHelperA_375", "a", WS_OVERLAPPED, 0, 0, 10, 10, NULL, NULL, inst, NULL);
         HWND ukw = CreateWindowExW(0, L"AwAutoHelperW_375", L"w", WS_OVERLAPPED, 0, 0, 10, 10, NULL, NULL, inst, NULL);
         CHECK(uka && (WNDPROC)GetWindowLongPtrA(uka, GWLP_WNDPROC) == (WNDPROC)GetProcAddress(GetModuleHandleA("user32.dll"), "DefWindowProcA"));

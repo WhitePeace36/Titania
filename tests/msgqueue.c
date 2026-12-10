@@ -564,8 +564,8 @@ static void test_posted_mousemove(void)
     CHECK(n == 3);
 }
 /* a thread's message queue goes when the thread ends without windows (bug: never freed, ~240 KB each;
- * review 85), as soon as no other thread uses it (review 99 L1: a 2 s wall-time grace instead). A thread
- * with a window keeps it. */
+ * review 85), as soon as no other thread uses it (review 99 L1: a 2 s wall-time grace instead). Its windows
+ * go with the thread, so one with a window keeps no queue either. */
 static DWORD WINAPI queue_user(void *p) { MSG m; PeekMessageW(&m, NULL, 0, 0, PM_NOREMOVE); if (p) CreateWindowW(L"QTest", L"", 0, 0, 0, 1, 1, NULL, NULL, NULL, NULL); return 0; }
 static DWORD WINAPI queue_none(void *p) { (void)p; return 0; }
 static void run_thread(LPTHREAD_START_ROUTINE f, void *arg) { HANDLE t = CreateThread(NULL, 0, f, arg, 0, NULL); WaitForSingleObject(t, 5000); CloseHandle(t); }
@@ -581,9 +581,9 @@ static void test_queue_freed(void)
     if (!queues || queues() < 0) { printf("note: no test hooks, queue release not checked\n"); return; }
     int n0 = queues();
     for (int i = 0; i < 40; i++) run_thread(queue_user, NULL);
-    run_thread(queue_user, (void *)1);   /* this one keeps its window, and with it its queue */
+    run_thread(queue_user, (void *)1);   /* its window goes with it */
     run_thread(queue_none, NULL);
-    CHECK(queues() == n0 + 1);           /* freed at once: nobody else used them */
+    CHECK(queues() == n0);               /* freed at once: nobody else used them */
     /* the reply of a SendMessageCallback goes to a sender that ended without ever having a queue: it is
      * dropped, no queue is made for the dead thread (review 99 L1: a fresh ~240 KB queue that nothing freed) */
     int n1 = queues();
