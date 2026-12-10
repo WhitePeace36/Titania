@@ -961,6 +961,7 @@ public:
     HRESULT WINAPI Enum(IEnumSTATPROPSTG_ **out) override
     {
         if (!out) return E_INVALIDARG;
+        *out = nullptr;
         tt::ScopedLock l(lock);
         PropEnum *e = new (std::nothrow) PropEnum();
         if (!e) return E_OUTOFMEMORY;

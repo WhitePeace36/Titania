@@ -1850,9 +1850,9 @@ struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
                     std::vector<uint8_t> copy = *data;
                     auto fd = open_face_memory(std::move(copy), 0);
                     if (fd) {
-                        uint32_t id = gdi_mem_loader.add(data);
                         auto *ff = new (std::nothrow) FontFile();
                         if (!ff) return E_OUTOFMEMORY;
+                        uint32_t id = gdi_mem_loader.add(data);
                         ff->key.resize(sizeof id);
                         memcpy(ff->key.data(), &id, sizeof id);
                         ff->loader = tt::ComPtr<IDWriteFontFileLoader>(&gdi_mem_loader);
