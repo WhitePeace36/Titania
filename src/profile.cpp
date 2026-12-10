@@ -456,7 +456,7 @@ static BOOL write_section(const ws &sec, const WCHAR *list, const ws &file)
 static UINT to_int(const ws &v, int def, bool found)
 {
     if (!found) return (UINT)def;
-    long long n = 0; size_t i = 0; bool neg = false;
+    unsigned long long n = 0; size_t i = 0; bool neg = false;
     if (i < v.size() && (v[i] == u'-' || v[i] == u'+')) neg = v[i++] == u'-';
     if (i + 1 < v.size() && v[i] == u'0' && (v[i + 1] == u'x' || v[i + 1] == u'X')) {
         for (i += 2; i < v.size(); i++) {
@@ -466,7 +466,7 @@ static UINT to_int(const ws &v, int def, bool found)
             else break;
         }
     } else for (; i < v.size() && v[i] >= u'0' && v[i] <= u'9'; i++) n = n * 10 + (v[i] - u'0');
-    return (UINT)(neg ? -n : n);
+    return (UINT)(neg ? (0ull - n) : n);
 }
 
 /* ------------------------------------------------------------------ exports: Unicode */

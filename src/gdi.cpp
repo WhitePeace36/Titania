@@ -250,6 +250,20 @@ static bool dib_packed_fits(const void *p, size_t avail, UINT usage)
     unsigned long long bits_bytes = stride * (unsigned long long)ah;
     return bits_bytes <= (unsigned long long)(avail - info_size);
 }
+HGDIOBJ tt_gdi::create_dib_pattern_brush_hglobal(void *g, UINT usage)
+{
+    /* (bug: the handle was used as the pointer, which only a GMEM_FIXED one is) */
+    void *p = g ? tt_global_lock(g) : nullptr;
+    if (!p) return nullptr;
+    size_t gsz = 0;
+    HGDIOBJ br = nullptr;
+    if (tt_global_size(g, &gsz) && dib_packed_fits(p, gsz, usage))
+        br = tt_CreateDIBPatternBrushPt(p, usage);
+    else
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    tt_global_unlock(g);
+    return br;
+}
 static WINAPI HGDIOBJ tt_CreateBrushIndirect(const LOGBRUSH_ *lb)
 {
     if (!lb) return nullptr;
@@ -258,20 +272,7 @@ static WINAPI HGDIOBJ tt_CreateBrushIndirect(const LOGBRUSH_ *lb)
     case 1: ensure_stock(); return gdi_add(new_brush(1, 0, 0));
     case 2: return tt_CreateHatchBrush((int)lb->lbHatch, lb->lbColor);
     case 3: return tt_CreatePatternBrush((HGDIOBJ)lb->lbHatch);
-    case 5: {   /* BS_DIBPATTERN: an HGLOBAL with a packed DIB */
-        /* (bug: the handle was used as the pointer, which only a GMEM_FIXED one is) */
-        void *g = (void *)lb->lbHatch, *p = tt_global_lock(g);
-        if (!p) return nullptr;
-        size_t gsz = 0;
-        UINT usage = lb->lbColor & 0xFFFF;
-        HGDIOBJ br = nullptr;
-        if (tt_global_size(g, &gsz) && dib_packed_fits(p, gsz, usage))
-            br = tt_CreateDIBPatternBrushPt(p, usage);
-        else
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
-        tt_global_unlock(g);
-        return br;
-    }
+    case 5: return create_dib_pattern_brush_hglobal((void *)lb->lbHatch, lb->lbColor & 0xFFFF);   /* BS_DIBPATTERN */
     case 6: return tt_CreateDIBPatternBrushPt((const void *)lb->lbHatch, lb->lbColor & 0xFFFF);
     }
     return tt_CreateSolidBrush(lb->lbColor);

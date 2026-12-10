@@ -29,12 +29,7 @@ static WINAPI UINT tt_SetSystemPaletteUse(HDC h, UINT use)
 static WINAPI UINT tt_GetSystemPaletteUse(HDC h) { (void)h; gdi_guard g; return system_palette_use; }
 static WINAPI HGDIOBJ tt_CreateDIBPatternBrush(HANDLE mem, UINT usage)
 {
-    typedef void *(WINAPI *lock_t)(HANDLE); typedef BOOL (WINAPI *unlock_t)(HANDLE);
-    void *p = mem ? ((lock_t)tt_builtin_lookup("kernel32", "GlobalLock"))(mem) : nullptr;
-    if (!p) return nullptr;
-    HGDIOBJ br = tt_CreateDIBPatternBrushPt(p, usage);
-    ((unlock_t)tt_builtin_lookup("kernel32", "GlobalUnlock"))(mem);
-    return br;
+    return create_dib_pattern_brush_hglobal(mem, usage);
 }
 static WINAPI BOOL tt_FixBrushOrgEx(HDC h, int x, int y, POINT *old)
 {

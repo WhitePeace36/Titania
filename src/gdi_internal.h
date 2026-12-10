@@ -91,6 +91,7 @@ bool dib_parse(const BIH *bi, UINT usage, gdi_dc *dc, bool allow_rle, dib_info *
 void dib_to_view(const dib_info &d, const void *bits, gdi_bitmap *out);
 uint32_t gdi_new_pal_id();
 BOOL blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, double sx, double sy, double sw, double sh, DWORD rop, int mode);
+HGDIOBJ create_dib_pattern_brush_hglobal(void *g, UINT usage);
 WINAPI HGDIOBJ tt_CreateDIBPatternBrushPt(const void *packed, UINT usage);
 WINAPI HGDIOBJ tt_CreateSolidBrush(COLORREF c);
 WINAPI BOOL tt_DeleteObject(HGDIOBJ h);

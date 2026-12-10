@@ -93,25 +93,12 @@ struct HGlobalLockBytes final : ILockBytes_ {
         if (off + n < off) return STG_E_MEDIUMFULL_;
         size_t actual = 0;
         if (!tt_global_size(hg, &actual)) return STG_E_MEDIUMFULL_;
-        uint64_t cur = size < actual ? size : actual;
-        if (off + n > cur) {
-            uint64_t old = cur;
-            if (off + n > size) {
-                if (HRESULT hr = resize(off + n)) return hr;
-            } else {
-                void *h = tt_global_realloc(hg, (size_t)(off + n), 0x0002 /* GMEM_MOVEABLE */);
-                if (!h) return STG_E_MEDIUMFULL_;
-                hg = h;
-            }
-            if (off > old) {   /* the gap between the old end and the write reads as zeros */
-                BYTE *p = (BYTE *)tt_global_lock(hg);
-                if (p) {
-                    size_t gap_sz = 0;
-                    if (tt_global_size(hg, &gap_sz) && off <= gap_sz)
-                        memset(p + old, 0, (size_t)(off - old));
-                    tt_global_unlock(hg);
-                }
-            }
+        if (actual < size) size = actual;
+        uint64_t gap_start = off;
+        if (off + n > size) {
+            uint64_t old = size;
+            if (HRESULT hr = resize(off + n)) return hr;
+            if (off > old) gap_start = old;
         }
         BYTE *p = (BYTE *)tt_global_lock(hg);
         if (!p) return STG_E_MEDIUMFULL_;
@@ -120,6 +107,7 @@ struct HGlobalLockBytes final : ILockBytes_ {
             tt_global_unlock(hg);
             return STG_E_MEDIUMFULL_;
         }
+        if (gap_start < off) memset(p + gap_start, 0, (size_t)(off - gap_start));
         memcpy(p + off, buf, n);
         tt_global_unlock(hg);
         if (put) *put = n;
