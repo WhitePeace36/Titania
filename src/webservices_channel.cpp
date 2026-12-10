@@ -2782,7 +2782,7 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
 
     if (listener->channelBinding == WS_UDP_CHANNEL_BINDING) {
         /* Share dup of UDP socket */
-        int dupFd = dup(lfd);
+        int dupFd = fcntl(lfd, F_DUPFD_CLOEXEC, 0);
         release_acceptor();
         if (dupFd < 0) return WS_E_OTHER;
         channel->sockFd = dupFd;

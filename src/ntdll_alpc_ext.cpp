@@ -15,6 +15,7 @@
 #include "ntdll_alpc_internal.h"
 #include <algorithm>
 #include <cstring>
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -267,7 +268,7 @@ static WINAPI NTSTATUS tt_NtAlpcCreatePortSection(HANDLE port_h, ULONG flags, HA
         if (req_sz == 0 || req_sz > sr->u.mapping.size || req_sz > (uint64_t)MAX_ALPC_SECTION_BYTES)
             return ST_INVALID_PARAMETER;
         actual_sz = (SIZE_T)req_sz;
-        sec_fd = dup(sr->u.mapping.fd);
+        sec_fd = fcntl(sr->u.mapping.fd, F_DUPFD_CLOEXEC, 0);
         if (sec_fd < 0) return ST_NO_MEMORY;
     } else {
         if (section_size == 0 || section_size > MAX_ALPC_SECTION_BYTES) return ST_INVALID_PARAMETER;
@@ -341,7 +342,7 @@ static WINAPI NTSTATUS tt_NtAlpcCreateSectionView(HANDLE port_h, ULONG flags, AL
         if (it == ch->sections.end()) return ST_INVALID_HANDLE;
         map_sz = attr.ViewSize ? attr.ViewSize : it->second.size;
         if (map_sz == 0 || map_sz > it->second.size) return ST_INVALID_PARAMETER;
-        dup_fd = dup(it->second.fd);
+        dup_fd = fcntl(it->second.fd, F_DUPFD_CLOEXEC, 0);
         if (dup_fd < 0) return ST_NO_MEMORY;
     }
 

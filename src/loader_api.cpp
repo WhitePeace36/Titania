@@ -675,7 +675,7 @@ static FARPROC manual_pe_get_proc_address(HMODULE h, LPCSTR name, bool *valid_pe
             if (cmp < 0) hi = mid - 1; else lo = mid + 1;
         }
     } else {
-        DWORD ord = (DWORD)(uintptr_t)name;
+        DWORD ord = (DWORD)((uintptr_t)name & 0xFFFFu);
         if (ord && ord >= ed.Base && ord - ed.Base < ed.NumberOfFunctions) idx = ord - ed.Base;
     }
     if (idx == (DWORD)-1 || idx >= ed.NumberOfFunctions) return NULL;

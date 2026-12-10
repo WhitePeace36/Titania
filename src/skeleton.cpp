@@ -89,7 +89,7 @@ std::string find_ci(int dfd, const std::string &name, bool pattern)
         struct stat st;
         if (!fstatat(dfd, name.c_str(), &st, 0)) return name;   /* the usual case: no directory scan */
     }
-    int d2 = dup(dfd);
+    int d2 = fcntl(dfd, F_DUPFD_CLOEXEC, 0);
     if (d2 < 0) return "";
     DIR *d = fdopendir(d2);
     if (!d) { close(d2); return ""; }
@@ -127,7 +127,7 @@ bool lasting_error(int e) { return e == EACCES || e == EPERM || e == EROFS; }
 /* the directory of the first n components, opened (-1: missing); create: missing ones made */
 int open_dir(int root, const std::vector<std::string> &c, size_t n, bool create, bool *failed)
 {
-    int fd = dup(root);
+    int fd = fcntl(root, F_DUPFD_CLOEXEC, 0);
     for (size_t i = 0; i < n && fd >= 0; i++) {
         bool pat = is_pattern(c[i]);
         std::string have = find_ci(fd, c[i], pat);
@@ -189,7 +189,7 @@ int present(int root, const tt_skel_entry &e, std::string *have)
         }
     }
     /* why not: the path as the start walks it, never through a link */
-    fd = dup(root);
+    fd = fcntl(root, F_DUPFD_CLOEXEC, 0);
     for (size_t i = 0; i < c.size() && fd >= 0; i++) {
         std::string name = find_ci(fd, c[i], is_pattern(c[i]));
         struct stat st;

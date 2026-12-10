@@ -163,8 +163,7 @@ TT_GUID(IID_TitaniaFontFaceRef, 0x7469746e, 0x6466, 0x7265, 0x66, 0x00, 0x64, 0x
 std::atomic<const void *> font_face_ref_vtable{ nullptr };
 
 struct FontFaceReference final : tt::Com<FontFaceReference, IDWriteFontFaceReference> {
-    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    tt::ComPtr<IDWriteFontFile> file;
+    std::atomic<IDWriteFontFile *> file{ nullptr };
     std::string unix_path;
     UINT32 index = 0;
     int sims = 0;
@@ -177,8 +176,7 @@ struct FontFaceReference final : tt::Com<FontFaceReference, IDWriteFontFaceRefer
     }
     ~FontFaceReference()
     {
-        file = tt::ComPtr<IDWriteFontFile>();
-        pthread_mutex_destroy(&lock);
+        if (IDWriteFontFile *f = file.load(std::memory_order_relaxed)) f->Release();
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -188,21 +186,21 @@ struct FontFaceReference final : tt::Com<FontFaceReference, IDWriteFontFaceRefer
 
     tt::ComPtr<IDWriteFontFile> ensure_file()
     {
-        {
-            tt::ScopedLock g(lock);
-            if (file) return file;
+        IDWriteFontFile *f = file.load(std::memory_order_acquire);
+        if (!f) {
+            if (unix_path.empty()) return {};
+            IDWriteFontFile *lf = dwrite_local_file(unix_path);
+            if (!lf) return {};
+            IDWriteFontFile *expected = nullptr;
+            if (file.compare_exchange_strong(expected, lf, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                f = lf;
+            } else {
+                lf->Release();
+                f = expected;
+            }
         }
-        if (unix_path.empty()) return {};
-        IDWriteFontFile *lf = dwrite_local_file(unix_path);
-        if (!lf) return {};
-        tt::ComPtr<IDWriteFontFile> cand(lf);
-        tt::ComPtr<IDWriteFontFile> out;
-        {
-            tt::ScopedLock g(lock);
-            if (!file) file = cand;
-            out = file;
-        }
-        return out;
+        f->AddRef();
+        return tt::ComPtr<IDWriteFontFile>(f);
     }
 
     HRESULT WINAPI CreateFontFace(IDWriteFontFace3 **fontface) override
@@ -898,7 +896,7 @@ HRESULT dwrite_create_font_face_ref(IDWriteFontFile *file, const std::string &un
     *out = NULL;
     if ((!file && unix_path.empty()) || (sims & ~3) != 0) return E_INVALIDARG;
     auto *r = new FontFaceReference();
-    if (file) { file->AddRef(); r->file = tt::ComPtr<IDWriteFontFile>(file); }
+    if (file) { file->AddRef(); r->file.store(file, std::memory_order_relaxed); }
     r->unix_path = unix_path;
     r->index = index;
     r->sims = sims;

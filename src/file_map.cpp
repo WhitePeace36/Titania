@@ -316,7 +316,7 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
         bool grows = (prot & 0xFF) == 0x04 || (prot & 0xFF) == 0x40;
         if (!size && !st.st_size) { tt_set_last_error(1006 /* ERROR_FILE_INVALID */); free(pn); return NULL; }
         if (size > (uint64_t)st.st_size && !grows) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); free(pn); return NULL; }
-        fd = dup(f->u.file.fd);
+        fd = fcntl(f->u.file.fd, F_DUPFD_CLOEXEC, 0);
         if (fd < 0) { tt_set_last_error(tt_errno_to_win(errno)); free(pn); return NULL; }
         if (!size) size = st.st_size;
         else if (size > (uint64_t)st.st_size && ftruncate(fd, (off_t)size)) {

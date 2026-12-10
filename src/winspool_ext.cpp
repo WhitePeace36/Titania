@@ -1593,7 +1593,7 @@ static BOOL set_printer_impl(HANDLE hp, DWORD level, const void *info, DWORD cmd
         break;
     }
     case 4: /* PRINTER_CONTROL_SET_STATUS */
-        if (level == 0) d.status = (DWORD)(ULONG_PTR)info;
+        if (level == 0) d.status = (DWORD)((ULONG_PTR)info & 0xFFFFFFFFu);
         break;
     default: tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }

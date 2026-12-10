@@ -319,7 +319,7 @@ static WINAPI BOOL tt_CertRegisterPhysicalStore(const void *sys_store, DWORD fla
         std::vector<WCHAR> wprov = u2w(std::string(info->pszOpenStoreProvider, prov_slen));
         rset(hk, (const WCHAR *)u"OpenStoreProvider", 0, 1, (const BYTE *)wprov.data(), (DWORD)(wprov.size() * 2));
     } else if (info->pszOpenStoreProvider) {
-        DWORD pid = (DWORD)(uintptr_t)info->pszOpenStoreProvider;
+        DWORD pid = (DWORD)((uintptr_t)info->pszOpenStoreProvider & 0xFFFFu);
         rset(hk, (const WCHAR *)u"OpenStoreProvider", 0, 4, (const BYTE *)&pid, sizeof(DWORD));
     }
     if (info->OpenParameters.cbData > 0) {

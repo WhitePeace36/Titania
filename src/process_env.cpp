@@ -662,12 +662,20 @@ static bool migrate_copy(int from, const char *name, int to, mode_t mode)
     unlinkat(to, tmp, 0);   /* our own temporary file */
     return false;
 }
+static DIR *dup_opendir(int fd)
+{
+    int d = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (d < 0) return nullptr;
+    DIR *r = fdopendir(d);
+    if (!r) close(d);
+    return r;
+}
 static int migrate_dir(int from, int to, const std::string &rel, int depth)
 {
     static const char *const exempt[] = { "catroot", "catroot2", "driverstore", "drivers/etc", "logfiles", "spool" };
     /* what the target has, case-folded (a counterpart under another case counts: resolve_ci finds it) */
     std::vector<std::pair<std::string, std::string>> have;   /* folded, as it is */
-    if (DIR *td = fdopendir(dup(to))) {
+    if (DIR *td = dup_opendir(to)) {
         while (struct dirent *te = readdir(td)) { std::string x = te->d_name; for (char &c : x) c = (char)tolower((unsigned char)c); have.push_back({ x, te->d_name }); }
         closedir(td);
     }
@@ -678,7 +686,7 @@ static int migrate_dir(int from, int to, const std::string &rel, int depth)
         auto it = std::lower_bound(have.begin(), have.end(), std::make_pair(low, std::string()));
         return it != have.end() && it->first == low ? &it->second : nullptr;
     };
-    DIR *d = fdopendir(dup(from));
+    DIR *d = dup_opendir(from);
     if (!d) return 0;
     int copied = 0;
     while (struct dirent *de = readdir(d)) {
@@ -873,7 +881,7 @@ static bool wine_kept_name(const std::string &n)
 /* merges the twin directory tfd (tpath) into Wine's kfd (kpath); rel: the path below SysWOW64 ("" or "sub/") */
 static void twin_merge_dir(int tfd, int kfd, const std::string &tpath, const std::string &kpath, const std::string &rel, int depth, twin_merge &m)
 {
-    DIR *td = fdopendir(dup(tfd));
+    DIR *td = dup_opendir(tfd);
     if (!td) return;
     std::vector<std::string> names;
     while (struct dirent *te = readdir(td)) if (strcmp(te->d_name, ".") && strcmp(te->d_name, "..")) names.push_back(te->d_name);
@@ -881,7 +889,7 @@ static void twin_merge_dir(int tfd, int kfd, const std::string &tpath, const std
     /* Wine's entries by their lowercase name; of two case variants (a case-sensitive file system) the first read:
      * the twin's file meets that one, the other is never touched */
     std::unordered_map<std::string, std::string> have;
-    if (DIR *kd = fdopendir(dup(kfd))) {
+    if (DIR *kd = dup_opendir(kfd)) {
         while (struct dirent *ke = readdir(kd)) {
             std::string l = ke->d_name;
             for (char &c : l) c = (char)tolower((unsigned char)c);

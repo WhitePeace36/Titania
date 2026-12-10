@@ -2704,8 +2704,8 @@ static WINAPI void tt_UnMapSLFixArray(DWORD count, DWORD *segptrs)
     for (DWORD i = 0; i < count; i++) tt_UnMapLS(segptrs[i]);
 }
 
-static WINAPI DWORD tt_MapHModuleLS(HMODULE hmod) { return (DWORD)(uintptr_t)hmod; }
-static WINAPI HMODULE tt_MapHModuleSL(DWORD hmod16) { return (HMODULE)(uintptr_t)hmod16; }
+static WINAPI DWORD tt_MapHModuleLS(HMODULE hmod) { return tt_MapLS(hmod); }
+static WINAPI HMODULE tt_MapHModuleSL(DWORD hmod16) { return (HMODULE)tt_MapSL(hmod16); }
 
 static WINAPI DWORD tt_AllocSLCallback(void *fn, void *target)
 {

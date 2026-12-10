@@ -1587,7 +1587,7 @@ static HANDLE begin_update_resource_impl(const std::u16string &wpath, BOOL delet
     std::string path(unix_path);
     free(unix_path);
 
-    int fd = open(path.c_str(), O_RDONLY);
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return nullptr; }
     struct stat st{};
     if (fstat(fd, &st) != 0) { DWORD e = tt_errno_to_win(errno); close(fd); tt_set_last_error(e); return nullptr; }
@@ -1874,7 +1874,7 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
     /* Atomic write via temp sibling file + EINTR-retrying write + rename (C2). */
     std::string tmp_path = ctx->unix_path + ".rsrc_tmp." + std::to_string((unsigned long)getpid()) + "." +
                            std::to_string((uintptr_t)ctx);
-    int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+    int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     if (fd < 0) {
         delete ctx;
         tt_set_last_error(ERROR_ACCESS_DENIED);

@@ -884,7 +884,7 @@ static WINAPI BOOL tt_SetMagnificationDesktopMagnifierOffsetsDWMUpdated(const vo
             g_mag_xoff = (int)pt.x;
             g_mag_yoff = (int)pt.y;
         } else {
-            g_mag_dwm_offset_flags = (DWORD)(uintptr_t)pOffsets;
+            g_mag_dwm_offset_flags = (DWORD)((uintptr_t)pOffsets & 0xFFFFu);
         }
         g_mag_dwm_offset_gen++;
     }

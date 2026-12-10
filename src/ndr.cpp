@@ -734,7 +734,8 @@ void Eng::user_marshal_data(uint8_t *mem, const uint8_t *f)
     if (mode == M_MARSHAL) {
         if (dry) {
             if (!q.size) { fail(RPC_S_INTERNAL_ERROR); return; }
-            ULONG start = (ULONG)(uintptr_t)m->Buffer;
+            if ((uintptr_t)m->Buffer > UINT32_MAX) { fail(RPC_X_BAD_STUB_DATA); return; }
+            ULONG start = (ULONG)((uintptr_t)m->Buffer & 0xFFFFFFFFu);
             UmCall uc = { &q, &cb, start, nullptr, mem, 0, nullptr, 0 };
             if (!tt_seh_guard(um_call_tramp, &uc, nullptr, nullptr, &code)) { fail(code ? code : RPC_X_BAD_STUB_DATA); return; }
             if (uc.out_size < start) { fail(RPC_S_INTERNAL_ERROR); return; }

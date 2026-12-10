@@ -231,9 +231,14 @@ void rb_sweep()
         int fd = open(sub.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0) continue;
         if (!flock(fd, LOCK_EX | LOCK_NB)) {   /* its run is gone: what it saved cannot be restored any more */
-            if (DIR *in = fdopendir(dup(fd))) {
-                while (struct dirent *f = readdir(in)) if (f->d_type != DT_DIR) unlinkat(fd, f->d_name, 0);
-                closedir(in);
+            int dfd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+            if (dfd >= 0) {
+                if (DIR *in = fdopendir(dfd)) {
+                    while (struct dirent *f = readdir(in)) if (f->d_type != DT_DIR) unlinkat(fd, f->d_name, 0);
+                    closedir(in);
+                } else {
+                    close(dfd);
+                }
             }
             rmdir(sub.c_str());
         }

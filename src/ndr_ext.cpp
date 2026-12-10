@@ -191,10 +191,11 @@ DWORD eng_buffersize_err(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_
     } else {
         e.walk(mem, fmt);
     }
-    ULONG new_len = (ULONG)(uintptr_t)m->Buffer;
+    uintptr_t end_off = (uintptr_t)m->Buffer;
     m->Buffer = saved_buf;
     if (e.err) return e.err;
-    m->BufferLength = new_len;
+    if (end_off > UINT32_MAX) return RPC_X_BAD_STUB_DATA;
+    m->BufferLength = (ULONG)(end_off & 0xFFFFFFFFu);
     return 0;
 }
 
