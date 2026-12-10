@@ -445,7 +445,28 @@ static void test_mstask(void)
             if (comp) CoTaskMemFree(comp);
             void *task = NULL;
             CHECK(ts->vtbl->NewWorkItem(ts, L"Job441", &CLSID_CTask, &IID_ITask, &task) == S_OK && task != NULL, "NewWorkItem");
-            if (task) ((IClassFac *)task)->vtbl->Release(task);
+            if (task) {
+                static const GUID IID_IPersistFile_ = { 0x0000010B, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+                typedef struct {
+                    HRESULT (WINAPI *QueryInterface)(void *, const GUID *, void **);
+                    ULONG   (WINAPI *AddRef)(void *);
+                    ULONG   (WINAPI *Release)(void *);
+                    HRESULT (WINAPI *GetClassID)(void *, GUID *);
+                    HRESULT (WINAPI *IsDirty)(void *);
+                    HRESULT (WINAPI *Load)(void *, LPCOLESTR, DWORD);
+                    HRESULT (WINAPI *Save)(void *, LPCOLESTR, BOOL);
+                    HRESULT (WINAPI *SaveCompleted)(void *, LPCOLESTR);
+                    HRESULT (WINAPI *GetCurFile)(void *, LPOLESTR *);
+                } IPersistFileVtbl_;
+                typedef struct { IPersistFileVtbl_ *vtbl; } IPersistFile_;
+                IPersistFile_ *pf = NULL;
+                CHECK(((IClassFac *)task)->vtbl->QueryInterface(task, &IID_IPersistFile_, (void **)&pf) == S_OK && pf != NULL, "QI IPersistFile");
+                if (pf) {
+                    CHECK(pf->vtbl->Save(pf, NULL, TRUE) == S_OK, "IPersistFile::Save");
+                    pf->vtbl->Release(pf);
+                }
+                ((IClassFac *)task)->vtbl->Release(task);
+            }
             CHECK(ts->vtbl->IsOfType(ts, L"Job441", &IID_ITask) == S_OK, "IsOfType");
             CHECK(ts->vtbl->Delete(ts, L"Job441") == S_OK, "Delete work item");
             ts->vtbl->Release(ts);
