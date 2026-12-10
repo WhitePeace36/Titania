@@ -461,12 +461,16 @@ ULONG BasePin::AddRef() { return filter_->AddRef(); }
 ULONG BasePin::Release() { return filter_->Release(); }
 HRESULT BasePin::Disconnect()
 {
-    tt::ScopedLock l(filter_->lock_);
-    if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
-    if (!peer_) return S_FALSE;
-    peer_->Release(); peer_ = nullptr;
-    mt_free(&mt_); memset(&mt_, 0, sizeof mt_);
-    on_disconnect();
+    IPin_ *peer = nullptr;
+    {
+        tt::ScopedLock l(filter_->lock_);
+        if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
+        if (!peer_) return S_FALSE;
+        peer = peer_; peer_ = nullptr;
+        mt_free(&mt_); memset(&mt_, 0, sizeof mt_);
+        on_disconnect();
+    }
+    peer->Release();
     return S_OK;
 }
 HRESULT BasePin::ConnectedTo(IPin_ **pin)
@@ -525,33 +529,35 @@ HRESULT OutputPin::try_connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
 HRESULT OutputPin::Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
 {
     if (!receiver) return E_POINTER;
-    tt::ScopedLock l(filter_->lock_);
-    if (peer_) return VFW_E_ALREADY_CONNECTED;
-    if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
-    PIN_DIRECTION d;
-    if (receiver->QueryDirection(&d) >= 0 && d != PINDIR_INPUT) return VFW_E_INVALID_DIRECTION;
-    if (mt && !(mt->majortype == GUID_NULL_) && !(mt->subtype == GUID_NULL_) && !(mt->formattype == GUID_NULL_))
-        return try_connect(receiver, mt);
-    HRESULT last = VFW_E_NO_ACCEPTABLE_TYPES;
-    for (int i = 0;; i++) {
-        AM_MEDIA_TYPE t = {};
-        if (get_type(i, &t) != S_OK) { mt_free(&t); break; }
-        HRESULT hr = mt_match(mt, &t) ? try_connect(receiver, &t) : VFW_E_TYPE_NOT_ACCEPTED;
-        mt_free(&t);
-        if (hr >= 0) return hr;
-    }
     IEnumMediaTypes_ *e = nullptr;
-    if (receiver->EnumMediaTypes(&e) >= 0 && e) {
-        AM_MEDIA_TYPE *t;
-        ULONG got;
-        while (e->Next(1, &t, &got) == S_OK && got == 1) {
-            HRESULT hr = mt_match(mt, t) && check_type(t) == S_OK ? try_connect(receiver, t) : VFW_E_TYPE_NOT_ACCEPTED;
-            mt_delete(t);
-            if (hr >= 0) { e->Release(); return hr; }
+    HRESULT res = VFW_E_NO_ACCEPTABLE_TYPES;
+    {
+        tt::ScopedLock l(filter_->lock_);
+        if (peer_) return VFW_E_ALREADY_CONNECTED;
+        if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
+        PIN_DIRECTION d;
+        if (receiver->QueryDirection(&d) >= 0 && d != PINDIR_INPUT) return VFW_E_INVALID_DIRECTION;
+        if (mt && !(mt->majortype == GUID_NULL_) && !(mt->subtype == GUID_NULL_) && !(mt->formattype == GUID_NULL_))
+            return try_connect(receiver, mt);
+        for (int i = 0;; i++) {
+            AM_MEDIA_TYPE t = {};
+            if (get_type(i, &t) != S_OK) { mt_free(&t); break; }
+            HRESULT hr = mt_match(mt, &t) ? try_connect(receiver, &t) : VFW_E_TYPE_NOT_ACCEPTED;
+            mt_free(&t);
+            if (hr >= 0) return hr;
         }
-        e->Release();
+        if (receiver->EnumMediaTypes(&e) >= 0 && e) {
+            AM_MEDIA_TYPE *t;
+            ULONG got;
+            while (e->Next(1, &t, &got) == S_OK && got == 1) {
+                HRESULT hr = mt_match(mt, t) && check_type(t) == S_OK ? try_connect(receiver, t) : VFW_E_TYPE_NOT_ACCEPTED;
+                mt_delete(t);
+                if (hr >= 0) { res = hr; break; }
+            }
+        }
     }
-    return last;
+    if (e) e->Release();
+    return res;
 }
 HRESULT OutputPin::on_connect(IPin_ *peer)
 {
@@ -577,12 +583,23 @@ HRESULT OutputPin::on_connect(IPin_ *peer)
 }
 HRESULT OutputPin::Disconnect()
 {
-    tt::ScopedLock l(filter_->lock_);
-    if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
-    if (!peer_) return S_FALSE;
-    if (alloc_) { alloc_->Decommit(); alloc_->Release(); alloc_ = nullptr; }
-    if (input_) { input_->Release(); input_ = nullptr; }
-    return BasePin::Disconnect();
+    IMemAllocator_ *alloc = nullptr;
+    IMemInputPin_ *input = nullptr;
+    IPin_ *peer = nullptr;
+    {
+        tt::ScopedLock l(filter_->lock_);
+        if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
+        if (!peer_) return S_FALSE;
+        alloc = alloc_; alloc_ = nullptr;
+        input = input_; input_ = nullptr;
+        peer = peer_; peer_ = nullptr;
+        mt_free(&mt_); memset(&mt_, 0, sizeof mt_);
+        on_disconnect();
+    }
+    if (alloc) { alloc->Decommit(); alloc->Release(); }
+    if (input) input->Release();
+    peer->Release();
+    return S_OK;
 }
 
 HRESULT MemInput::QueryInterface(const GUID &iid, void **out) { return pin_->QueryInterface(iid, out); }
@@ -658,11 +675,20 @@ HRESULT InputPin::ReceiveConnection(IPin_ *connector, const AM_MEDIA_TYPE *mt)
 }
 HRESULT InputPin::Disconnect()
 {
-    tt::ScopedLock l(filter_->lock_);
-    if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
-    if (!peer_) return S_FALSE;
-    if (alloc_) { alloc_->Release(); alloc_ = nullptr; }
-    return BasePin::Disconnect();
+    IMemAllocator_ *alloc = nullptr;
+    IPin_ *peer = nullptr;
+    {
+        tt::ScopedLock l(filter_->lock_);
+        if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
+        if (!peer_) return S_FALSE;
+        alloc = alloc_; alloc_ = nullptr;
+        peer = peer_; peer_ = nullptr;
+        mt_free(&mt_); memset(&mt_, 0, sizeof mt_);
+        on_disconnect();
+    }
+    if (alloc) alloc->Release();
+    peer->Release();
+    return S_OK;
 }
 HRESULT InputPin::EndOfStream() { return filter_->end_of_stream(this); }
 HRESULT InputPin::BeginFlush() { return filter_->begin_flush(this); }
@@ -812,14 +838,17 @@ HRESULT BaseFilter::QueryFilterInfo(FILTER_INFO *info)
 }
 HRESULT BaseFilter::JoinFilterGraph(IFilterGraph_ *graph, const WCHAR *name)
 {
-    tt::ScopedLock l(lock_);
-    graph_ = graph;
     IMediaEventSink_ *sink = nullptr;
-    if (graph && graph->QueryInterface(IID_IMediaEventSink, (void **)&sink) >= 0 && sink) sink->Release();   /* weak, like graph_ */
-    pthread_mutex_lock(&sink_lock_);
-    sink_ = sink;
-    pthread_mutex_unlock(&sink_lock_);
-    wcopy(name_, 128, name);
+    if (graph && graph->QueryInterface(IID_IMediaEventSink, (void **)&sink) < 0) sink = nullptr;
+    {
+        tt::ScopedLock l(lock_);
+        graph_ = graph;
+        pthread_mutex_lock(&sink_lock_);
+        sink_ = sink;
+        pthread_mutex_unlock(&sink_lock_);
+        wcopy(name_, 128, name);
+    }
+    if (sink) sink->Release();   /* weak, like graph_ */
     return S_OK;
 }
 

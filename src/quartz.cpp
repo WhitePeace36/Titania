@@ -421,18 +421,23 @@ public:
     HRESULT WINAPI RemoveFilter(IBaseFilter_ *filter) override
     {
         if (!filter) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        for (size_t i = 0; i < filters_.size(); i++) {
-            if (filters_[i].f != filter) continue;
-            if (state_ != State_Stopped) filter->Stop();
-            disconnect_all(filter);
-            filter->JoinFilterGraph(nullptr, nullptr);
-            filters_.erase(filters_.begin() + (long)i);
-            version_++;
-            filter->Release();
-            return S_OK;
+        bool found = false;
+        {
+            tt::ScopedLock l(lock_);
+            for (size_t i = 0; i < filters_.size(); i++) {
+                if (filters_[i].f != filter) continue;
+                if (state_ != State_Stopped) filter->Stop();
+                disconnect_all(filter);
+                filter->JoinFilterGraph(nullptr, nullptr);
+                filters_.erase(filters_.begin() + (long)i);
+                version_++;
+                found = true;
+                break;
+            }
         }
-        return E_FAIL;
+        if (!found) return E_FAIL;
+        filter->Release();
+        return S_OK;
     }
     HRESULT WINAPI EnumFilters(IEnumFilters_ **out) override
     {
@@ -468,19 +473,22 @@ public:
     HRESULT WINAPI ReconnectEx(IPin_ *pin, const AM_MEDIA_TYPE *mt) override
     {
         if (!pin) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
         IPin_ *peer = nullptr;
-        if (pin->ConnectedTo(&peer) < 0 || !peer) return VFW_E_NOT_CONNECTED;
-        PIN_DIRECTION d;
-        pin->QueryDirection(&d);
-        IPin_ *out = d == PINDIR_OUTPUT ? pin : peer, *in = d == PINDIR_OUTPUT ? peer : pin;
-        AM_MEDIA_TYPE cur = {};
-        out->ConnectionMediaType(&cur);
-        out->Disconnect(); in->Disconnect();
-        HRESULT hr = out->Connect(in, mt ? mt : &cur);
-        if (hr < 0 && mt) hr = out->Connect(in, &cur);
-        mt_free(&cur);
+        HRESULT hr;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
+            if (pin->ConnectedTo(&peer) < 0 || !peer) return VFW_E_NOT_CONNECTED;
+            PIN_DIRECTION d;
+            pin->QueryDirection(&d);
+            IPin_ *out = d == PINDIR_OUTPUT ? pin : peer, *in = d == PINDIR_OUTPUT ? peer : pin;
+            AM_MEDIA_TYPE cur = {};
+            out->ConnectionMediaType(&cur);
+            out->Disconnect(); in->Disconnect();
+            hr = out->Connect(in, mt ? mt : &cur);
+            if (hr < 0 && mt) hr = out->Connect(in, &cur);
+            mt_free(&cur);
+        }
         peer->Release();
         return hr;
     }
@@ -492,11 +500,13 @@ public:
     }
     HRESULT WINAPI SetDefaultSyncSource() override
     {
-        tt::ScopedLock l(lock_);
         IReferenceClock_ *c = nullptr;
         HRESULT hr = create_system_clock(IID_IReferenceClock, (void **)&c);
         if (hr < 0) return hr;
-        hr = set_clock(c);
+        {
+            tt::ScopedLock l(lock_);
+            hr = set_clock(c);
+        }
         c->Release();
         return hr;
     }
@@ -618,48 +628,55 @@ public:
     HRESULT WINAPI Connect(IPin_ *out, IPin_ *in) override
     {
         if (!out || !in) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
-        PIN_DIRECTION d;
-        if (out->QueryDirection(&d) < 0 || d != PINDIR_OUTPUT || in->QueryDirection(&d) < 0 || d != PINDIR_INPUT) return VFW_E_INVALID_DIRECTION;
-        if (is_connected(out) || is_connected(in)) return VFW_E_ALREADY_CONNECTED;
-        if (out->Connect(in, nullptr) >= 0) { version_++; return S_OK; }
-        /* try intermediate filters already in the graph before creating a splitter */
-        IBaseFilter_ *fo = pin_filter(out), *fi = pin_filter(in);
-        for (size_t idx = 0; idx < filters_.size(); idx++) {
-            IBaseFilter_ *mid = filters_[idx].f;
-            if (!mid || mid == fo || mid == fi) continue;
-            std::vector<IPin_ *> ins = filter_pins(mid, PINDIR_INPUT);
-            for (auto *ip : ins) {
-                if (is_connected(ip)) continue;
-                if (out->Connect(ip, nullptr) < 0) continue;
-                std::vector<IPin_ *> outs = filter_pins(mid, PINDIR_OUTPUT);
-                for (auto *op : outs) {
-                    if (!is_connected(op) && op->Connect(in, nullptr) >= 0) {
-                        release_all(outs);
-                        release_all(ins);
-                        version_++;
-                        return S_OK;
-                    }
-                }
-                release_all(outs);
-                out->Disconnect();
-                ip->Disconnect();
-            }
-            release_all(ins);
-        }
-        /* through the splitter/decoder */
         IBaseFilter_ *f = nullptr;
-        if (add_new(create_ffmpeg_splitter, DSW("Splitter"), &f) < 0) return VFW_E_CANNOT_CONNECT;
-        if (connect_to_filter(out, f, nullptr) >= 0) {
-            std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
-            for (auto *o : outs)
-                if (o->Connect(in, nullptr) >= 0) { release_all(outs); f->Release(); return S_OK; }
-            release_all(outs);
+        HRESULT res = VFW_E_CANNOT_CONNECT;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
+            PIN_DIRECTION d;
+            if (out->QueryDirection(&d) < 0 || d != PINDIR_OUTPUT || in->QueryDirection(&d) < 0 || d != PINDIR_INPUT) return VFW_E_INVALID_DIRECTION;
+            if (is_connected(out) || is_connected(in)) return VFW_E_ALREADY_CONNECTED;
+            if (out->Connect(in, nullptr) >= 0) { version_++; return S_OK; }
+            /* try intermediate filters already in the graph before creating a splitter */
+            IBaseFilter_ *fo = pin_filter(out), *fi = pin_filter(in);
+            for (size_t idx = 0; idx < filters_.size(); idx++) {
+                IBaseFilter_ *mid = filters_[idx].f;
+                if (!mid || mid == fo || mid == fi) continue;
+                std::vector<IPin_ *> ins = filter_pins(mid, PINDIR_INPUT);
+                for (auto *ip : ins) {
+                    if (is_connected(ip)) continue;
+                    if (out->Connect(ip, nullptr) < 0) continue;
+                    std::vector<IPin_ *> outs = filter_pins(mid, PINDIR_OUTPUT);
+                    for (auto *op : outs) {
+                        if (!is_connected(op) && op->Connect(in, nullptr) >= 0) {
+                            release_all(outs);
+                            release_all(ins);
+                            version_++;
+                            return S_OK;
+                        }
+                    }
+                    release_all(outs);
+                    out->Disconnect();
+                    ip->Disconnect();
+                }
+                release_all(ins);
+            }
+            /* through the splitter/decoder */
+            if (add_new(create_ffmpeg_splitter, DSW("Splitter"), &f) < 0) return VFW_E_CANNOT_CONNECT;
+            if (connect_to_filter(out, f, nullptr) >= 0) {
+                std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
+                for (auto *o : outs)
+                    if (o->Connect(in, nullptr) >= 0) { res = S_OK; break; }
+                release_all(outs);
+            }
+            if (res < 0) {
+                disconnect_all(f);
+                remove_new(f);
+                f = nullptr;
+            }
         }
-        disconnect_all(f);
-        remove_new(f);
-        return VFW_E_CANNOT_CONNECT;
+        if (f) f->Release();
+        return res;
     }
     HRESULT WINAPI Render(IPin_ *out) override
     {
@@ -689,7 +706,6 @@ public:
     {
         if (!file || !filter) return E_POINTER;
         *filter = nullptr;
-        tt::ScopedLock l(lock_);
         IBaseFilter_ *f = nullptr;
         HRESULT hr = create_async_reader(IID_IBaseFilter, (void **)&f);
         if (hr < 0) return hr;
@@ -702,15 +718,18 @@ public:
     {
         (void)playlist;
         if (!file) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
         IBaseFilter_ *src = nullptr;
-        HRESULT hr = AddSourceFilter(file, file, &src);
-        if (hr < 0) return hr;
-        RenderResult r;
-        render_outputs(src, &r, 0);
-        hr = result_of(r);
-        if (hr < 0) { disconnect_all(src); RemoveFilter(src); }
+        HRESULT hr;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
+            hr = AddSourceFilter(file, file, &src);
+            if (hr < 0) return hr;
+            RenderResult r;
+            render_outputs(src, &r, 0);
+            hr = result_of(r);
+            if (hr < 0) { disconnect_all(src); RemoveFilter(src); }
+        }
         src->Release();
         return hr;
     }
@@ -920,19 +939,25 @@ public:
 
 template <class I> I *find_iface(Graph *g, const GUID &iid)
 {
-    tt::ScopedLock l(g->lock_);
-    I *first = nullptr;
-    for (auto &e : g->filters_) {
-        I *i = nullptr;
-        if (e.f->QueryInterface(iid, (void **)&i) < 0 || !i) continue;
-        std::vector<IPin_ *> ins = filter_pins(e.f, PINDIR_INPUT);
-        bool conn = false;
-        for (auto *p : ins) conn = conn || is_connected(p);
-        release_all(ins);
-        if (conn) { if (first) first->Release(); return i; }
-        if (!first) first = i; else i->Release();
+    I *found = nullptr;
+    std::vector<I *> to_release;
+    {
+        tt::ScopedLock l(g->lock_);
+        I *first = nullptr;
+        for (auto &e : g->filters_) {
+            I *i = nullptr;
+            if (e.f->QueryInterface(iid, (void **)&i) < 0 || !i) continue;
+            std::vector<IPin_ *> ins = filter_pins(e.f, PINDIR_INPUT);
+            bool conn = false;
+            for (auto *p : ins) conn = conn || is_connected(p);
+            release_all(ins);
+            if (conn) { if (first) to_release.push_back(first); found = i; break; }
+            if (!first) first = i; else to_release.push_back(i);
+        }
+        if (!found) found = first;
     }
-    return first;
+    for (auto *x : to_release) x->Release();
+    return found;
 }
 
 /* ---- IMediaControl ---- */
@@ -1077,11 +1102,15 @@ HRESULT MediaEvent::GetNotifyFlags(LONG *flags)
 HRESULT Seeking::GetCapabilities(DWORD *caps)
 {
     if (!caps) return E_POINTER;
-    tt::ScopedLock l(g->lock_);
-    std::vector<IMediaSeeking_ *> s = g->seekers();
-    DWORD c = s.empty() ? 0 : 0xFFFFFFFF;
-    for (auto *x : s) { DWORD v = 0; if (x->GetCapabilities(&v) >= 0) c &= v; else c = 0; x->Release(); }
-    *caps = c;
+    std::vector<IMediaSeeking_ *> s;
+    {
+        tt::ScopedLock l(g->lock_);
+        s = g->seekers();
+        DWORD c = s.empty() ? 0 : 0xFFFFFFFF;
+        for (auto *x : s) { DWORD v = 0; if (x->GetCapabilities(&v) >= 0) c &= v; else c = 0; }
+        *caps = c;
+    }
+    for (auto *x : s) x->Release();
     return S_OK;
 }
 HRESULT Seeking::CheckCapabilities(DWORD *caps)
@@ -1109,45 +1138,57 @@ HRESULT Seeking::SetTimeFormat(const GUID *fmt)
 HRESULT Seeking::GetDuration(LONGLONG *d)
 {
     if (!d) return E_POINTER;
-    tt::ScopedLock l(g->lock_);
-    std::vector<IMediaSeeking_ *> s = g->seekers();
-    if (s.empty()) return E_NOTIMPL;
+    std::vector<IMediaSeeking_ *> s;
     HRESULT ret = E_NOTIMPL;
-    *d = 0;
-    for (auto *x : s) { LONGLONG v; if (x->GetDuration(&v) >= 0) { if (v > *d) *d = v; ret = S_OK; } x->Release(); }
+    {
+        tt::ScopedLock l(g->lock_);
+        s = g->seekers();
+        if (s.empty()) return E_NOTIMPL;
+        *d = 0;
+        for (auto *x : s) { LONGLONG v; if (x->GetDuration(&v) >= 0) { if (v > *d) *d = v; ret = S_OK; } }
+    }
+    for (auto *x : s) x->Release();
     return ret;
 }
 HRESULT Seeking::GetStopPosition(LONGLONG *stop)
 {
     if (!stop) return E_POINTER;
-    tt::ScopedLock l(g->lock_);
-    std::vector<IMediaSeeking_ *> s = g->seekers();
+    std::vector<IMediaSeeking_ *> s;
     HRESULT ret = E_NOTIMPL;
-    *stop = 0;
-    for (auto *x : s) { LONGLONG v; if (x->GetStopPosition(&v) >= 0) { if (v > *stop) *stop = v; ret = S_OK; } x->Release(); }
+    {
+        tt::ScopedLock l(g->lock_);
+        s = g->seekers();
+        *stop = 0;
+        for (auto *x : s) { LONGLONG v; if (x->GetStopPosition(&v) >= 0) { if (v > *stop) *stop = v; ret = S_OK; } }
+    }
+    for (auto *x : s) x->Release();
     return ret;
 }
 HRESULT Seeking::GetCurrentPosition(LONGLONG *cur)
 {
     if (!cur) return E_POINTER;
-    tt::ScopedLock l(g->lock_);
-    if (g->state_ == State_Stopped && g->resume_pos_ >= 0) { *cur = g->resume_pos_; return S_OK; }
-    LONGLONG pos;
-    if (g->clock_) {   /* (stream time is negative until the start a run schedules slightly ahead) */
-        REFERENCE_TIME st = g->stream_time();
-        pos = g->seg_start_ + (st > 0 ? (LONGLONG)(st * g->rate_) : 0);
+    std::vector<IMediaSeeking_ *> s;
+    {
+        tt::ScopedLock l(g->lock_);
+        if (g->state_ == State_Stopped && g->resume_pos_ >= 0) { *cur = g->resume_pos_; return S_OK; }
+        LONGLONG pos;
+        if (g->clock_) {   /* (stream time is negative until the start a run schedules slightly ahead) */
+            REFERENCE_TIME st = g->stream_time();
+            pos = g->seg_start_ + (st > 0 ? (LONGLONG)(st * g->rate_) : 0);
+        }
+        else {   /* no clock: what the renderers' upstream has delivered */
+            pos = g->seg_start_;
+            s = g->seekers();
+            for (auto *x : s) { LONGLONG v; if (x->GetCurrentPosition(&v) >= 0 && v > pos) pos = v; }
+        }
+        LONGLONG stop = 0;
+        bool complete;
+        { tt::ScopedLock e(g->ev_lock_); complete = g->complete_; }
+        if (GetStopPosition(&stop) >= 0 && stop > 0 && (pos > stop || complete)) pos = stop;
+        if (pos < 0) pos = 0;
+        *cur = pos;
     }
-    else {   /* no clock: what the renderers' upstream has delivered */
-        pos = g->seg_start_;
-        std::vector<IMediaSeeking_ *> s = g->seekers();
-        for (auto *x : s) { LONGLONG v; if (x->GetCurrentPosition(&v) >= 0 && v > pos) pos = v; x->Release(); }
-    }
-    LONGLONG stop = 0;
-    bool complete;
-    { tt::ScopedLock e(g->ev_lock_); complete = g->complete_; }
-    if (GetStopPosition(&stop) >= 0 && stop > 0 && (pos > stop || complete)) pos = stop;
-    if (pos < 0) pos = 0;
-    *cur = pos;
+    for (auto *x : s) x->Release();
     return S_OK;
 }
 HRESULT Seeking::ConvertTimeFormat(LONGLONG *target, const GUID *tf, LONGLONG src, const GUID *sf)
@@ -1162,42 +1203,45 @@ HRESULT Seeking::SetPositions(LONGLONG *cur, DWORD cf, LONGLONG *stop, DWORD sf)
     DWORD cpos = cf & AM_SEEKING_PositioningBitsMask, spos = sf & AM_SEEKING_PositioningBitsMask;
     if ((cpos && !cur) || (spos && !stop)) return E_POINTER;
     if (cpos == AM_SEEKING_IncrementalPositioning) return E_INVALIDARG;
-    tt::ScopedLock l(g->lock_);
-    std::vector<IMediaSeeking_ *> s = g->seekers();
-    if (s.empty()) return E_NOTIMPL;
-    LONGLONG newcur = 0;
-    if (cpos) {
-        LONGLONG now = 0;
-        if (cpos == AM_SEEKING_RelativePositioning) GetCurrentPosition(&now);
-        newcur = cpos == AM_SEEKING_RelativePositioning ? now + *cur : *cur;
-        if (newcur < 0) newcur = 0;
-    }
-    LONGLONG newstop = 0;
-    if (spos) {
-        LONGLONG st = 0;
-        if (spos == AM_SEEKING_RelativePositioning) GetStopPosition(&st);
-        newstop = spos == AM_SEEKING_RelativePositioning ? st + *stop : spos == AM_SEEKING_IncrementalPositioning ? newcur + *stop : *stop;
-    }
-    FILTER_STATE was = g->state_;
-    if (cpos && was == State_Running) g->pause();
+    std::vector<IMediaSeeking_ *> s;
     HRESULT ret = E_FAIL;
-    for (auto *x : s) {
-        LONGLONG c = newcur, st = newstop;
-        HRESULT hr = x->SetPositions(cpos ? &c : nullptr, cpos ? (DWORD)AM_SEEKING_AbsolutePositioning : 0, spos ? &st : nullptr, spos ? (DWORD)AM_SEEKING_AbsolutePositioning : 0);
-        if (hr >= 0) ret = S_OK; else if (ret < 0) ret = hr;
-        x->Release();
+    {
+        tt::ScopedLock l(g->lock_);
+        s = g->seekers();
+        if (s.empty()) return E_NOTIMPL;
+        LONGLONG newcur = 0;
+        if (cpos) {
+            LONGLONG now = 0;
+            if (cpos == AM_SEEKING_RelativePositioning) GetCurrentPosition(&now);
+            newcur = cpos == AM_SEEKING_RelativePositioning ? now + *cur : *cur;
+            if (newcur < 0) newcur = 0;
+        }
+        LONGLONG newstop = 0;
+        if (spos) {
+            LONGLONG st = 0;
+            if (spos == AM_SEEKING_RelativePositioning) GetStopPosition(&st);
+            newstop = spos == AM_SEEKING_RelativePositioning ? st + *stop : spos == AM_SEEKING_IncrementalPositioning ? newcur + *stop : *stop;
+        }
+        FILTER_STATE was = g->state_;
+        if (cpos && was == State_Running) g->pause();
+        for (auto *x : s) {
+            LONGLONG c = newcur, st = newstop;
+            HRESULT hr = x->SetPositions(cpos ? &c : nullptr, cpos ? (DWORD)AM_SEEKING_AbsolutePositioning : 0, spos ? &st : nullptr, spos ? (DWORD)AM_SEEKING_AbsolutePositioning : 0);
+            if (hr >= 0) ret = S_OK; else if (ret < 0) ret = hr;
+        }
+        if (cpos && ret >= 0) {
+            g->seg_start_ = newcur;
+            g->pause_stream_ = 0;
+            if (g->state_ == State_Stopped) g->resume_pos_ = newcur;
+            else g->reset_completion();
+        }
+        if (cpos && was == State_Running) g->run(-1);
+        if (ret >= 0) {
+            if (cpos && (cf & AM_SEEKING_ReturnTime)) *cur = newcur;
+            if (spos && (sf & AM_SEEKING_ReturnTime)) *stop = newstop;
+        }
     }
-    if (cpos && ret >= 0) {
-        g->seg_start_ = newcur;
-        g->pause_stream_ = 0;
-        if (g->state_ == State_Stopped) g->resume_pos_ = newcur;
-        else g->reset_completion();
-    }
-    if (cpos && was == State_Running) g->run(-1);
-    if (ret >= 0) {
-        if (cpos && (cf & AM_SEEKING_ReturnTime)) *cur = newcur;
-        if (spos && (sf & AM_SEEKING_ReturnTime)) *stop = newstop;
-    }
+    for (auto *x : s) x->Release();
     return ret;
 }
 HRESULT Seeking::GetPositions(LONGLONG *cur, LONGLONG *stop)
@@ -1217,20 +1261,25 @@ HRESULT Seeking::GetAvailable(LONGLONG *early, LONGLONG *late)
 HRESULT Seeking::SetRate(double rate)
 {
     if (rate <= 0) return E_INVALIDARG;
-    tt::ScopedLock l(g->lock_);
-    std::vector<IMediaSeeking_ *> s = g->seekers();
-    if (s.empty()) return E_NOTIMPL;
+    std::vector<IMediaSeeking_ *> s, s2;
     HRESULT ret = S_OK;
-    FILTER_STATE was = g->state_;
-    LONGLONG pos = 0;
-    GetCurrentPosition(&pos);
-    if (was == State_Running) g->pause();
-    for (auto *x : s) { HRESULT hr = x->SetRate(rate); if (hr < 0) ret = hr; x->Release(); }
-    if (ret >= 0) {
-        g->rate_ = rate;
-        if (was != State_Stopped) { s = g->seekers(); for (auto *x : s) { LONGLONG p = pos; x->SetPositions(&p, AM_SEEKING_AbsolutePositioning, nullptr, 0); x->Release(); } g->seg_start_ = pos; g->pause_stream_ = 0; }
+    {
+        tt::ScopedLock l(g->lock_);
+        s = g->seekers();
+        if (s.empty()) return E_NOTIMPL;
+        FILTER_STATE was = g->state_;
+        LONGLONG pos = 0;
+        GetCurrentPosition(&pos);
+        if (was == State_Running) g->pause();
+        for (auto *x : s) { HRESULT hr = x->SetRate(rate); if (hr < 0) ret = hr; }
+        if (ret >= 0) {
+            g->rate_ = rate;
+            if (was != State_Stopped) { s2 = g->seekers(); for (auto *x : s2) { LONGLONG p = pos; x->SetPositions(&p, AM_SEEKING_AbsolutePositioning, nullptr, 0); } g->seg_start_ = pos; g->pause_stream_ = 0; }
+        }
+        if (was == State_Running) g->run(-1);
     }
-    if (was == State_Running) g->run(-1);
+    for (auto *x : s) x->Release();
+    for (auto *x : s2) x->Release();
     return ret;
 }
 HRESULT Seeking::GetRate(double *rate)

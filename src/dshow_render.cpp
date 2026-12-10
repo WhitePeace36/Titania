@@ -507,12 +507,14 @@ public:
     }
     void disconnected() override
     {
+        IDirect3DSurface9_ *old_staging = nullptr;
         {
             tt::ScopedLock p(present_lock_);
             ap_connected_ = false;
             if (alloc9_ && surfaces_) { alloc9_->TerminateDevice(alloc_id_); surfaces_ = 0; }
-            if (staging_) { staging_->Release(); staging_ = nullptr; }
+            old_staging = staging_; staging_ = nullptr;
         }
+        if (old_staging) old_staging->Release();
         tt::ScopedLock l(frame_lock_);
         frame_.clear();
         have_next_ = false;
@@ -696,22 +698,24 @@ public:
     void present()
     {
         IDirect3DSurface9_ *surf = nullptr;
-        tt::ScopedLock p(present_lock_);
-        DWORD n = surfaces_;
-        if (!alloc9_ || !n || !dev_) return;   /* no device (between a reset and ChangeD3DDevice): the frame is skipped */
-        DWORD idx = next_surface_++ % n;
-        if (alloc9_->GetSurface(alloc_id_, idx, 0, &surf) < 0 || !surf) return;
-        upload(surf);
-        VMR9PresentationInfo pi = {};
-        pi.dwFlags = 1 /* VMR9Sample_SyncPoint */ | 8 /* VMR9Sample_TimeValid */;
-        pi.lpSurf = surf;
         {
-            tt::ScopedLock l(frame_lock_);
-            pi.rtStart = frame_start_; pi.rtEnd = frame_end_;
-            pi.szAspectRatio = { arx_, ary_ };
-            pi.rcSrc = { 0, 0, w_, h_ }; pi.rcDst = { 0, 0, w_, h_ };
+            tt::ScopedLock p(present_lock_);
+            DWORD n = surfaces_;
+            if (!alloc9_ || !n || !dev_) return;   /* no device (between a reset and ChangeD3DDevice): the frame is skipped */
+            DWORD idx = next_surface_++ % n;
+            if (alloc9_->GetSurface(alloc_id_, idx, 0, &surf) < 0 || !surf) return;
+            upload(surf);
+            VMR9PresentationInfo pi = {};
+            pi.dwFlags = 1 /* VMR9Sample_SyncPoint */ | 8 /* VMR9Sample_TimeValid */;
+            pi.lpSurf = surf;
+            {
+                tt::ScopedLock l(frame_lock_);
+                pi.rtStart = frame_start_; pi.rtEnd = frame_end_;
+                pi.szAspectRatio = { arx_, ary_ };
+                pi.rcSrc = { 0, 0, w_, h_ }; pi.rcDst = { 0, 0, w_, h_ };
+            }
+            if (presenter_) presenter_->PresentImage(alloc_id_, &pi);
         }
-        if (presenter_) presenter_->PresentImage(alloc_id_, &pi);
         surf->Release();
     }
     static void copy_rows(BYTE *dst, INT pitch, const uint8_t *src, LONG w, LONG h, bool opaque)
@@ -728,29 +732,36 @@ public:
         D3DSURFACE_DESC_ d = {};
         if (surf->GetDesc(&d) < 0) return;
         if (d.Format != D3DFMT_X8R8G8B8 && d.Format != D3DFMT_A8R8G8B8) return;
-        tt::ScopedLock l(frame_lock_);
-        if (frame_.empty()) return;
-        LONG w = (LONG)d.Width < w_ ? (LONG)d.Width : w_, h = (LONG)d.Height < h_ ? (LONG)d.Height : h_;
-        D3DLOCKED_RECT_ lr;
-        /* lockable surfaces directly; render targets and textures in the default pool through a staging surface */
-        if (d.Pool != D3DPOOL_DEFAULT && surf->LockRect(&lr, nullptr, 0) >= 0) {
-            copy_rows((BYTE *)lr.pBits, lr.Pitch, frame_.data(), w, h, true);
-            surf->UnlockRect();
-            return;
+        IDirect3DSurface9_ *old_staging = nullptr;
+        {
+            tt::ScopedLock l(frame_lock_);
+            if (frame_.empty()) return;
+            LONG w = (LONG)d.Width < w_ ? (LONG)d.Width : w_, h = (LONG)d.Height < h_ ? (LONG)d.Height : h_;
+            D3DLOCKED_RECT_ lr;
+            /* lockable surfaces directly; render targets and textures in the default pool through a staging surface */
+            if (d.Pool != D3DPOOL_DEFAULT && surf->LockRect(&lr, nullptr, 0) >= 0) {
+                copy_rows((BYTE *)lr.pBits, lr.Pitch, frame_.data(), w, h, true);
+                surf->UnlockRect();
+                return;
+            }
+            if (!dev_) return;
+            if (staging_) {
+                D3DSURFACE_DESC_ sd = {};
+                staging_->GetDesc(&sd);
+                if (sd.Width != d.Width || sd.Height != d.Height || sd.Format != d.Format) { old_staging = staging_; staging_ = nullptr; }
+            }
+            if (!staging_ && dev_->CreateOffscreenPlainSurface(d.Width, d.Height, d.Format, D3DPOOL_SYSTEMMEM, &staging_, nullptr) < 0) staging_ = nullptr;
+            if (staging_ && staging_->LockRect(&lr, nullptr, 0) >= 0) {
+                copy_rows((BYTE *)lr.pBits, lr.Pitch, frame_.data(), w, h, true);
+                staging_->UnlockRect();
+                if (dev_->UpdateSurface(staging_, nullptr, surf, nullptr) < 0 && surf->LockRect(&lr, nullptr, 0) >= 0) {
+                    /* a surface UpdateSurface cannot write (not in the default pool): lock it */
+                    copy_rows((BYTE *)lr.pBits, lr.Pitch, frame_.data(), w, h, true);
+                    surf->UnlockRect();
+                }
+            }
         }
-        if (!dev_) return;
-        if (staging_) {
-            D3DSURFACE_DESC_ sd = {};
-            staging_->GetDesc(&sd);
-            if (sd.Width != d.Width || sd.Height != d.Height || sd.Format != d.Format) { staging_->Release(); staging_ = nullptr; }
-        }
-        if (!staging_ && dev_->CreateOffscreenPlainSurface(d.Width, d.Height, d.Format, D3DPOOL_SYSTEMMEM, &staging_, nullptr) < 0) { staging_ = nullptr; return; }
-        if (staging_->LockRect(&lr, nullptr, 0) < 0) return;
-        copy_rows((BYTE *)lr.pBits, lr.Pitch, frame_.data(), w, h, true);
-        staging_->UnlockRect();
-        if (dev_->UpdateSurface(staging_, nullptr, surf, nullptr) >= 0) return;
-        /* a surface UpdateSurface cannot write (not in the default pool): lock it */
-        if (surf->LockRect(&lr, nullptr, 0) >= 0) { copy_rows((BYTE *)lr.pBits, lr.Pitch, frame_.data(), w, h, true); surf->UnlockRect(); }
+        if (old_staging) old_staging->Release();
     }
     bool connected_() { return in_->connected(); }
     static constexpr GUID IID_IVMRImagePresenter9_ = { 0x69188c61, 0x12a3, 0x40f0, { 0x8f, 0xfc, 0x34, 0x2e, 0x7b, 0x43, 0x3f, 0xd7 } };
@@ -1292,28 +1303,34 @@ HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, I
 {
     if (!info || !n || !s) return E_POINTER;
     if (!*n || !info->dwWidth || !info->dwHeight) return E_INVALIDARG;
-    tt::ScopedLock p(r->present_lock_);
-    IDirect3DDevice9_ *dev = r->dev_;
-    if (!dev) return E_FAIL;
-    UINT fmt = info->Format ? info->Format : D3DFMT_X8R8G8B8;
-    for (DWORD i = 0; i < *n; i++) {
-        HRESULT hr;
-        s[i] = nullptr;
-        if (info->dwFlags & VMR9AllocFlag_TextureSurface) {
-            IDirect3DTexture9_ *t = nullptr;
-            hr = dev->CreateTexture(info->dwWidth, info->dwHeight, 1, (info->dwFlags & VMR9AllocFlag_3DRenderTarget) ? 1 /* D3DUSAGE_RENDERTARGET */ : 0,
-                                    fmt, info->Pool, &t, nullptr);
-            if (hr >= 0) { hr = t->GetSurfaceLevel(0, &s[i]); t->Release(); }
-        } else if (info->dwFlags & VMR9AllocFlag_3DRenderTarget)
-            hr = dev->CreateRenderTarget(info->dwWidth, info->dwHeight, fmt, 0, 0, TRUE, &s[i], nullptr);
-        else hr = dev->CreateOffscreenPlainSurface(info->dwWidth, info->dwHeight, fmt, info->Pool, &s[i], nullptr);
-        if (hr < 0) {
-            for (DWORD j = 0; j < i; j++) { s[j]->Release(); s[j] = nullptr; }
+    std::vector<tt::IUnknown *> to_release;
+    HRESULT res = S_OK;
+    {
+        tt::ScopedLock p(r->present_lock_);
+        IDirect3DDevice9_ *dev = r->dev_;
+        if (!dev) return E_FAIL;
+        UINT fmt = info->Format ? info->Format : D3DFMT_X8R8G8B8;
+        for (DWORD i = 0; i < *n; i++) {
+            HRESULT hr;
             s[i] = nullptr;
-            return hr;
+            if (info->dwFlags & VMR9AllocFlag_TextureSurface) {
+                IDirect3DTexture9_ *t = nullptr;
+                hr = dev->CreateTexture(info->dwWidth, info->dwHeight, 1, (info->dwFlags & VMR9AllocFlag_3DRenderTarget) ? 1 /* D3DUSAGE_RENDERTARGET */ : 0,
+                                        fmt, info->Pool, &t, nullptr);
+                if (hr >= 0) { hr = t->GetSurfaceLevel(0, &s[i]); to_release.push_back(t); }
+            } else if (info->dwFlags & VMR9AllocFlag_3DRenderTarget)
+                hr = dev->CreateRenderTarget(info->dwWidth, info->dwHeight, fmt, 0, 0, TRUE, &s[i], nullptr);
+            else hr = dev->CreateOffscreenPlainSurface(info->dwWidth, info->dwHeight, fmt, info->Pool, &s[i], nullptr);
+            if (hr < 0) {
+                for (DWORD j = 0; j < i; j++) { to_release.push_back(s[j]); s[j] = nullptr; }
+                s[i] = nullptr;
+                res = hr;
+                break;
+            }
         }
     }
-    return S_OK;
+    for (tt::IUnknown *u : to_release) u->Release();
+    return res;
 }
 HRESULT AllocNotify::NotifyEvent(LONG code, LONG_PTR p1, LONG_PTR p2) { r->notify(code, p1, p2); return S_OK; }
 
@@ -1485,10 +1502,16 @@ public:
     }
     void close()
     {
-        tt::ScopedLock l(dev_lock_);
-        if (buf_) { buf_->Stop(); buf_->Release(); buf_ = nullptr; }
-        if (ds_) { ds_->Release(); ds_ = nullptr; }
-        if (wo_) { mm_.waveOutReset(wo_); reclaim(true); mm_.waveOutClose(wo_); wo_ = nullptr; }
+        IDirectSoundBuffer_ *old_buf = nullptr;
+        IDirectSound_ *old_ds = nullptr;
+        {
+            tt::ScopedLock l(dev_lock_);
+            if (buf_) { buf_->Stop(); old_buf = buf_; buf_ = nullptr; }
+            old_ds = ds_; ds_ = nullptr;
+            if (wo_) { mm_.waveOutReset(wo_); reclaim(true); mm_.waveOutClose(wo_); wo_ = nullptr; }
+        }
+        if (old_buf) old_buf->Release();
+        if (old_ds) old_ds->Release();
     }
     HRESULT connected(const AM_MEDIA_TYPE *mt) override
     {
@@ -1498,33 +1521,38 @@ public:
         if (!bps || bps > 0x0FFFFFFFull) return VFW_E_TYPE_NOT_ACCEPTED;
         /* normalize nAvgBytesPerSec from nSamplesPerSec * nBlockAlign so 0 or undersized values never cause SIGFPE */
         wf_.nAvgBytesPerSec = (DWORD)bps;
-        tt::ScopedLock l(dev_lock_);
-        if (dsound_) {
-            typedef HRESULT (WINAPI *create_t)(const GUID *, IDirectSound_ **, tt::IUnknown *);
-            create_t create = (create_t)tt_builtin_lookup("dsound", "DirectSoundCreate");
-            if (!create || create(nullptr, &ds_, nullptr) < 0) { ds_ = nullptr; return VFW_E_NO_AUDIO_HARDWARE; }
-            typedef HWND (WINAPI *desk_t)(void);
-            desk_t desk = (desk_t)tt_builtin_lookup("user32", "GetDesktopWindow");
-            ds_->SetCooperativeLevel(desk ? desk() : nullptr, 1 /* DSSCL_NORMAL */);
-            uint64_t min_buf = (uint64_t)wf_.nBlockAlign * 16;
-            size_ = (DWORD)(bps < min_buf ? min_buf : bps);   /* >= 16 frames and exact multiple of nBlockAlign */
-            DSBUFFERDESC_ d = {};
-            d.dwSize = sizeof d;
-            d.dwFlags = 0x10000 /* GETCURRENTPOSITION2 */ | 0x80 /* CTRLVOLUME */ | 0x40 /* CTRLPAN */ | 0x8000 /* GLOBALFOCUS */;
-            d.dwBufferBytes = size_;
-            d.lpwfxFormat = &wf_;
-            if (ds_->CreateSoundBuffer(&d, &buf_, nullptr) < 0) { buf_ = nullptr; ds_->Release(); ds_ = nullptr; return VFW_E_NO_AUDIO_HARDWARE; }
-            reset_buffer();
-        } else {
+        IDirectSound_ *failed_ds = nullptr;
+        HRESULT res = S_OK;
+        {
+            tt::ScopedLock l(dev_lock_);
+            if (dsound_) {
+                typedef HRESULT (WINAPI *create_t)(const GUID *, IDirectSound_ **, tt::IUnknown *);
+                create_t create = (create_t)tt_builtin_lookup("dsound", "DirectSoundCreate");
+                if (!create || create(nullptr, &ds_, nullptr) < 0) { ds_ = nullptr; return VFW_E_NO_AUDIO_HARDWARE; }
+                typedef HWND (WINAPI *desk_t)(void);
+                desk_t desk = (desk_t)tt_builtin_lookup("user32", "GetDesktopWindow");
+                ds_->SetCooperativeLevel(desk ? desk() : nullptr, 1 /* DSSCL_NORMAL */);
+                uint64_t min_buf = (uint64_t)wf_.nBlockAlign * 16;
+                size_ = (DWORD)(bps < min_buf ? min_buf : bps);   /* >= 16 frames and exact multiple of nBlockAlign */
+                DSBUFFERDESC_ d = {};
+                d.dwSize = sizeof d;
+                d.dwFlags = 0x10000 /* GETCURRENTPOSITION2 */ | 0x80 /* CTRLVOLUME */ | 0x40 /* CTRLPAN */ | 0x8000 /* GLOBALFOCUS */;
+                d.dwBufferBytes = size_;
+                d.lpwfxFormat = &wf_;
+                if (ds_->CreateSoundBuffer(&d, &buf_, nullptr) < 0) { buf_ = nullptr; failed_ds = ds_; ds_ = nullptr; res = VFW_E_NO_AUDIO_HARDWARE; }
+                else reset_buffer();
+            } else {
 #define L(fn) mm_.fn = (decltype(mm_.fn))tt_builtin_lookup("winmm", #fn)
-            L(waveOutOpen); L(waveOutClose); L(waveOutPrepareHeader); L(waveOutUnprepareHeader); L(waveOutWrite); L(waveOutPause);
-            L(waveOutRestart); L(waveOutReset); L(waveOutSetVolume);
+                L(waveOutOpen); L(waveOutClose); L(waveOutPrepareHeader); L(waveOutUnprepareHeader); L(waveOutWrite); L(waveOutPause);
+                L(waveOutRestart); L(waveOutReset); L(waveOutSetVolume);
 #undef L
-            if (!mm_.waveOutOpen || mm_.waveOutOpen(&wo_, 0xFFFFFFFF /* WAVE_MAPPER */, &wf_, 0, 0, 0 /* CALLBACK_NULL */)) { wo_ = nullptr; return VFW_E_NO_AUDIO_HARDWARE; }
-            mm_.waveOutPause(wo_);
+                if (!mm_.waveOutOpen || mm_.waveOutOpen(&wo_, 0xFFFFFFFF /* WAVE_MAPPER */, &wf_, 0, 0, 0 /* CALLBACK_NULL */)) { wo_ = nullptr; return VFW_E_NO_AUDIO_HARDWARE; }
+                mm_.waveOutPause(wo_);
+            }
+            if (res >= 0) apply_volume();
         }
-        apply_volume();
-        return S_OK;
+        if (failed_ds) failed_ds->Release();
+        return res;
     }
     void disconnected() override { close(); }
     void reset_buffer()

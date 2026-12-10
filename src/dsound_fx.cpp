@@ -566,14 +566,18 @@ struct DmoState {
 
 void dmo_attach(DmoState *d, const BYTE *wfx, size_t n, unsigned mix_rate)
 {
-    tt::ScopedLock l(d->m);
-    WAVEFORMATEX f = {};
-    memcpy(&f, wfx, n < sizeof f ? n : sizeof f);
-    f.cbSize = 0;
-    if (d->held) { d->held->Release(); d->held = nullptr; }
-    d->in = d->out = f;
-    d->mix_rate = mix_rate;
-    d->in_set = d->out_set = d->attached = true;
+    IMediaBuffer *old_held = nullptr;
+    {
+        tt::ScopedLock l(d->m);
+        WAVEFORMATEX f = {};
+        memcpy(&f, wfx, n < sizeof f ? n : sizeof f);
+        f.cbSize = 0;
+        old_held = d->held; d->held = nullptr;
+        d->in = d->out = f;
+        d->mix_rate = mix_rate;
+        d->in_set = d->out_set = d->attached = true;
+    }
+    if (old_held) old_held->Release();
 }
 void dmo_detach(DmoState *d)
 {
@@ -642,19 +646,23 @@ public:
         }
         if (!mt) return E_POINTER;
         if (!st->acceptable(mt)) return DMO_E_TYPE_NOT_ACCEPTED;
-        tt::ScopedLock l(st->m);
-        WAVEFORMATEX f;
-        memcpy(&f, mt->pbFormat, sizeof f);
-        f.cbSize = 0;
-        if (st->attached) return memcmp(&f, &st->in, sizeof f) ? DMO_E_TYPE_NOT_ACCEPTED : S_OK;   /* only the buffer's format */
-        if (flags & DMO_SET_TYPEF_TEST_ONLY) return S_OK;
-        if (st->held) { st->held->Release(); st->held = nullptr; }
-        if (st->out_set && memcmp(&st->out, &f, sizeof f)) { st->out_set = false; st->out = {}; }   /* no longer the same format */
-        st->in = f; st->in_set = true;
-        pthread_mutex_t *dl = st->core->dev_lock();
-        if (dl) pthread_mutex_lock(dl);
-        st->core->configure(f.nSamplesPerSec, f.nChannels);
-        if (dl) pthread_mutex_unlock(dl);
+        IMediaBuffer *old_held = nullptr;
+        {
+            tt::ScopedLock l(st->m);
+            WAVEFORMATEX f;
+            memcpy(&f, mt->pbFormat, sizeof f);
+            f.cbSize = 0;
+            if (st->attached) return memcmp(&f, &st->in, sizeof f) ? DMO_E_TYPE_NOT_ACCEPTED : S_OK;   /* only the buffer's format */
+            if (flags & DMO_SET_TYPEF_TEST_ONLY) return S_OK;
+            old_held = st->held; st->held = nullptr;
+            if (st->out_set && memcmp(&st->out, &f, sizeof f)) { st->out_set = false; st->out = {}; }   /* no longer the same format */
+            st->in = f; st->in_set = true;
+            pthread_mutex_t *dl = st->core->dev_lock();
+            if (dl) pthread_mutex_lock(dl);
+            st->core->configure(f.nSamplesPerSec, f.nChannels);
+            if (dl) pthread_mutex_unlock(dl);
+        }
+        if (old_held) old_held->Release();
         return S_OK;
     }
     HRESULT WINAPI SetOutputType(DWORD i, const DMO_MEDIA_TYPE *mt, DWORD flags) override
@@ -712,15 +720,19 @@ public:
     HRESULT WINAPI SetInputMaxLatency(DWORD, REFERENCE_TIME) override { return E_NOTIMPL; }
     HRESULT WINAPI Flush() override
     {
-        tt::ScopedLock l(st->m);
-        if (st->held) { st->held->Release(); st->held = nullptr; }
-        if (st->in_set) {   /* drops the effect's tail */
-            pthread_mutex_t *dl = st->core->dev_lock();
-            if (dl) pthread_mutex_lock(dl);
-            unsigned r = st->attached && st->mix_rate ? st->mix_rate : st->in.nSamplesPerSec;
-            st->core->configure(r, st->in.nChannels);
-            if (dl) pthread_mutex_unlock(dl);
+        IMediaBuffer *old_held = nullptr;
+        {
+            tt::ScopedLock l(st->m);
+            old_held = st->held; st->held = nullptr;
+            if (st->in_set) {   /* drops the effect's tail */
+                pthread_mutex_t *dl = st->core->dev_lock();
+                if (dl) pthread_mutex_lock(dl);
+                unsigned r = st->attached && st->mix_rate ? st->mix_rate : st->in.nSamplesPerSec;
+                st->core->configure(r, st->in.nChannels);
+                if (dl) pthread_mutex_unlock(dl);
+            }
         }
+        if (old_held) old_held->Release();
         return S_OK;
     }
     HRESULT WINAPI Discontinuity(DWORD i) override { return i ? DMO_E_INVALIDSTREAMINDEX : S_OK; }
@@ -758,24 +770,28 @@ public:
         if (count != 1) return E_INVALIDARG;
         if (!bufs) return E_POINTER;
         bufs[0].dwStatus = 0;
-        tt::ScopedLock l(st->m);
-        if (!st->in_set || !st->out_set) return DMO_E_TYPE_NOT_SET;
-        if (!st->held) return S_FALSE;   /* no input: no output */
-        if (!bufs[0].pBuffer) return E_POINTER;
-        BYTE *src, *dst; DWORD slen, dlen, dmax;
-        if (st->held->GetBufferAndLength(&src, &slen) != S_OK || bufs[0].pBuffer->GetBufferAndLength(&dst, &dlen) != S_OK ||
-            bufs[0].pBuffer->GetMaxLength(&dmax) != S_OK || dmax < dlen)
-            return E_FAIL;
-        DWORD block = st->in.nBlockAlign, left = slen > st->held_pos ? slen - st->held_pos : 0;
-        DWORD n = dmax - dlen < left ? dmax - dlen : left;
-        n -= n % block;
-        if (!n && left >= block) { bufs[0].dwStatus = DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE; return S_FALSE; }   /* no room */
-        memcpy(dst + dlen, src + st->held_pos, n);
-        st->run(dst + dlen, n);
-        bufs[0].pBuffer->SetLength(dlen + n);
-        st->held_pos += n;
-        if (slen - st->held_pos < block) { st->held->Release(); st->held = nullptr; }   /* used up (a partial frame is dropped) */
-        else bufs[0].dwStatus = DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE;
+        IMediaBuffer *done_held = nullptr;
+        {
+            tt::ScopedLock l(st->m);
+            if (!st->in_set || !st->out_set) return DMO_E_TYPE_NOT_SET;
+            if (!st->held) return S_FALSE;   /* no input: no output */
+            if (!bufs[0].pBuffer) return E_POINTER;
+            BYTE *src, *dst; DWORD slen, dlen, dmax;
+            if (st->held->GetBufferAndLength(&src, &slen) != S_OK || bufs[0].pBuffer->GetBufferAndLength(&dst, &dlen) != S_OK ||
+                bufs[0].pBuffer->GetMaxLength(&dmax) != S_OK || dmax < dlen)
+                return E_FAIL;
+            DWORD block = st->in.nBlockAlign, left = slen > st->held_pos ? slen - st->held_pos : 0;
+            DWORD n = dmax - dlen < left ? dmax - dlen : left;
+            n -= n % block;
+            if (!n && left >= block) { bufs[0].dwStatus = DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE; return S_FALSE; }   /* no room */
+            memcpy(dst + dlen, src + st->held_pos, n);
+            st->run(dst + dlen, n);
+            bufs[0].pBuffer->SetLength(dlen + n);
+            st->held_pos += n;
+            if (slen - st->held_pos < block) { done_held = st->held; st->held = nullptr; }   /* used up (a partial frame is dropped) */
+            else bufs[0].dwStatus = DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE;
+        }
+        if (done_held) done_held->Release();
         return S_OK;
     }
     HRESULT WINAPI Lock(LONG) override { return S_OK; }
@@ -806,12 +822,17 @@ public:
         if (hr != S_OK) return hr;
         IMediaObject *mo = nullptr;
         o->QueryInterface(IID_IMediaObject_, (void **)&mo);
-        tt::ScopedLock l(st->m);
-        if (mo && st->in_set) {   /* the types carry over */
+        bool in_set, out_set;
+        WAVEFORMATEX in_fmt;
+        {
+            tt::ScopedLock l(st->m);
+            in_set = st->in_set; out_set = st->out_set; in_fmt = st->in;
+        }
+        if (mo && in_set) {   /* the types carry over */
             DMO_MEDIA_TYPE mt;
-            if (DmoState::fill(&mt, st->in) == S_OK) {
+            if (DmoState::fill(&mt, in_fmt) == S_OK) {
                 mo->SetInputType(0, &mt, 0);
-                if (st->out_set) mo->SetOutputType(0, &mt, 0);
+                if (out_set) mo->SetOutputType(0, &mt, 0);
                 tt_heap_free(mt.pbFormat);
             }
         }
