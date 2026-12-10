@@ -1609,38 +1609,39 @@ static_assert(sizeof(((CONTEXT *)0)->FltSave) == sizeof(WOW64_CONTEXT_::Extended
 static DWORD wow64_flags_from_amd64(DWORD f)
 {
     DWORD wf = 0x00010000u;   /* CONTEXT_i386 */
-    if (f & 0x01u) wf |= 0x01u;
-    if (f & 0x02u) wf |= 0x02u;
-    if (f & 0x04u) wf |= 0x04u;
-    if (f & 0x08u) wf |= 0x28u;   /* CONTEXT_FLOATING_POINT | CONTEXT_EXTENDED_REGISTERS */
-    if (f & 0x10u) wf |= 0x10u;   /* CONTEXT_DEBUG_REGISTERS */
+    DWORD parts = (f & 0x00100000u) ? (f & 0x3Fu) : 0;
+    if (parts & 0x01u) wf |= 0x01u;
+    if (parts & 0x02u) wf |= 0x03u;   /* i386 Ebp lives in CONTEXT_CONTROL (0x01), AMD64 Rbp in CONTEXT_INTEGER (0x02) */
+    if (parts & 0x04u) wf |= 0x04u;
+    if (parts & 0x08u) wf |= 0x28u;   /* CONTEXT_FLOATING_POINT | CONTEXT_EXTENDED_REGISTERS */
+    if (parts & 0x10u) wf |= 0x10u;   /* CONTEXT_DEBUG_REGISTERS */
     return wf;
 }
 static void widen_wow64_to_amd64(CONTEXT *dst, const WOW64_CONTEXT_ &src)
 {
     DWORD f = dst->ContextFlags;
-    if (f & 0x10u) {   /* CONTEXT_DEBUG_REGISTERS */
+    DWORD parts = (f & 0x00100000u) ? (f & 0x3Fu) : 0;
+    if (parts & 0x10u) {   /* CONTEXT_DEBUG_REGISTERS */
         dst->Dr0 = src.Dr0; dst->Dr1 = src.Dr1; dst->Dr2 = src.Dr2;
         dst->Dr3 = src.Dr3; dst->Dr6 = src.Dr6; dst->Dr7 = src.Dr7;
     }
-    if (f & 0x01u) {   /* CONTEXT_CONTROL */
+    if (parts & 0x01u) {   /* CONTEXT_CONTROL */
         dst->SegCs = 0x23u;
         dst->SegSs = 0x2Bu;
         dst->EFlags = src.EFlags;
-        dst->Rbp = src.Ebp;
         dst->Rip = src.Eip;
         dst->Rsp = src.Esp;
     }
-    if (f & 0x02u) {   /* CONTEXT_INTEGER */
+    if (parts & 0x02u) {   /* CONTEXT_INTEGER */
         dst->Rax = src.Eax; dst->Rbx = src.Ebx; dst->Rcx = src.Ecx;
-        dst->Rdx = src.Edx; dst->Rsi = src.Esi; dst->Rdi = src.Edi;
+        dst->Rdx = src.Edx; dst->Rbp = src.Ebp; dst->Rsi = src.Esi; dst->Rdi = src.Edi;
         dst->R8 = dst->R9 = dst->R10 = dst->R11 = dst->R12 = dst->R13 = dst->R14 = dst->R15 = 0;
     }
-    if (f & 0x04u) {   /* CONTEXT_SEGMENTS */
+    if (parts & 0x04u) {   /* CONTEXT_SEGMENTS */
         dst->SegDs = (WORD)src.SegDs; dst->SegEs = (WORD)src.SegEs;
         dst->SegFs = (WORD)src.SegFs; dst->SegGs = (WORD)src.SegGs;
     }
-    if (f & 0x08u) {   /* CONTEXT_FLOATING_POINT */
+    if (parts & 0x08u) {   /* CONTEXT_FLOATING_POINT */
         memcpy(&dst->FltSave, src.ExtendedRegisters, sizeof dst->FltSave);
         dst->MxCsr = dst->FltSave.MxCsr;
     }

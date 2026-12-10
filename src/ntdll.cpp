@@ -2312,7 +2312,7 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         ULONG need = (ULONG)sizeof(UNICODE_STRING) + byte_len;
         if (ret) memcpy(ret, &need, sizeof need);
         if (len < need || !b) return ST_BUFFER_TOO_SMALL;
-        UNICODE_STRING us;
+        UNICODE_STRING us = {};
         us.Length = (USHORT)byte_len;
         us.MaximumLength = (USHORT)byte_len;
         us.Buffer = (WCHAR *)(b + sizeof(UNICODE_STRING));

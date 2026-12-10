@@ -61,6 +61,10 @@ static void test_cpuset_ex(void)
     /* Bad qlen -> STATUS_INVALID_PARAMETER (0xC000000D) */
     st = pQsiEx(175, &proc_null, 3, buf, sizeof(buf), &got);
     CHECK(st == (NTSTATUS_)0xC000000D);
+
+    /* Unreadable query pointer with qlen == sizeof(HANDLE) -> STATUS_ACCESS_VIOLATION (0xC0000005) */
+    st = pQsiEx(175, NULL, sizeof(HANDLE), buf, sizeof(buf), &got);
+    CHECK(st == (NTSTATUS_)0xC0000005);
 }
 
 /* ---- 2. CoD Cold War: TaskDialogIndirect multi-button dialog ---- */
@@ -71,6 +75,8 @@ struct td_ctx {
     int got_destroyed;
     int btn_clicks;
     int vetoed_once;
+    int bad_radio_notified;
+    int verify_notified;
     int found_safe_mode;
     int found_default_settings;
     int found_ignore;
@@ -113,10 +119,15 @@ static HRESULT CALLBACK td_callback(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
             if (ctx->btn_default_hwnd) SendMessageW(ctx->btn_default_hwnd, BM_CLICK, 0, 0);
         } else if (ctx->mode == 1) {
             SendMessageW(hwnd, TDM_CLICK_RADIO_BUTTON, 201, 0);
+            SendMessageW(hwnd, TDM_CLICK_RADIO_BUTTON, 9999, 0); /* invalid radio ID: must be no-op */
             SendMessageW(hwnd, TDM_CLICK_VERIFICATION, FALSE, FALSE);
             SendMessageW(hwnd, TDM_CLICK_BUTTON, 103, 0);
         } else if (ctx->mode == 2) {
+            SendMessageW(hwnd, TDM_CLICK_VERIFICATION, TRUE, FALSE); /* no verify checkbox: must be no-op */
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
+        } else if (ctx->mode == 3) {
+            /* Re-entrancy: TDN_BUTTON_CLICKED(101) clicks 103 inside callback; final button must stay 103 */
+            SendMessageW(hwnd, TDM_CLICK_BUTTON, 101, 0);
         }
     } else if (msg == TDN_BUTTON_CLICKED) {
         ctx->btn_clicks++;
@@ -124,6 +135,14 @@ static HRESULT CALLBACK td_callback(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
             ctx->vetoed_once = 1;
             return S_FALSE;
         }
+        if (ctx->mode == 3 && (int)wp == 101) {
+            SendMessageW(hwnd, TDM_CLICK_BUTTON, 103, 0);
+            return S_OK;
+        }
+    } else if (msg == TDN_RADIO_BUTTON_CLICKED) {
+        if ((int)wp == 9999) ctx->bad_radio_notified = 1;
+    } else if (msg == TDN_VERIFICATION_CLICKED) {
+        ctx->verify_notified++;
     } else if (msg == TDN_DESTROYED) {
         ctx->got_destroyed = 1;
     }
@@ -197,9 +216,9 @@ static void test_task_dialog(void)
     pressed = 0; radio = 0; verify = TRUE;
     hr = pTdi(&cfg, &pressed, &radio, &verify);
     CHECK(hr == S_OK && pressed == 103 && radio == 201 && verify == FALSE);
-    CHECK(ctx1.got_destroyed == 1);
+    CHECK(ctx1.bad_radio_notified == 0 && ctx1.got_destroyed == 1);
 
-    /* Mode 2: Command links + TDF_ALLOW_DIALOG_CANCELLATION -> WM_CLOSE returns IDCANCEL */
+    /* Mode 2: Command links + TDF_ALLOW_DIALOG_CANCELLATION -> WM_CLOSE returns IDCANCEL, no-verify ignores TDM_CLICK_VERIFICATION */
     static const TASKDIALOG_BUTTON cmd_btns[2] = {
         { 301, L"Safe Mode\nRecommended settings" },
         { 302, L"Ignore\nKeep current settings" },
@@ -215,9 +234,18 @@ static void test_task_dialog(void)
     cfg2.pButtons = cmd_btns;
     cfg2.pfCallback = td_callback;
     cfg2.lpCallbackData = (LONG_PTR)&ctx2;
+    pressed = 0; verify = FALSE;
+    hr = pTdi(&cfg2, &pressed, NULL, &verify);
+    CHECK(hr == S_OK && pressed == IDCANCEL && verify == FALSE && ctx2.verify_notified == 0 && ctx2.got_destroyed == 1);
+
+    /* Mode 3: Re-entrant TDM_CLICK_BUTTON(103) inside TDN_BUTTON_CLICKED(101) -> final button must be 103 */
+    struct td_ctx ctx3;
+    memset(&ctx3, 0, sizeof ctx3);
+    ctx3.mode = 3;
+    cfg.lpCallbackData = (LONG_PTR)&ctx3;
     pressed = 0;
-    hr = pTdi(&cfg2, &pressed, NULL, NULL);
-    CHECK(hr == S_OK && pressed == IDCANCEL && ctx2.got_destroyed == 1);
+    hr = pTdi(&cfg, &pressed, NULL, NULL);
+    CHECK(hr == S_OK && pressed == 103 && ctx3.got_destroyed == 1);
 }
 
 /* ---- 3. AION 2: NtQueryInformationThread cls 1, 23, 38 ---- */
@@ -269,6 +297,10 @@ static void test_thread_info(void)
     CHECK(us->Length == want_bytes && us->MaximumLength == want_bytes);
     CHECK(us->Buffer == (WCHAR *)(nbuf + sizeof(USTR_)));
     CHECK(memcmp(us->Buffer, want_name, want_bytes) == 0);
+#ifdef __x86_64__
+    /* Verify x64 UNICODE_STRING padding bytes (4..7) are zeroed, not leaked stack */
+    CHECK(nbuf[4] == 0 && nbuf[5] == 0 && nbuf[6] == 0 && nbuf[7] == 0);
+#endif
 
     /* Clear thread description -> empty UNICODE_STRING */
     CHECK(pStd(cur, NULL) == S_OK);

@@ -927,7 +927,7 @@ static std::u16string td_load_str(HINSTANCE inst, const WCHAR *s)
         return n > 0 ? std::u16string((const char16_t *)buf, (size_t)n) : std::u16string();
     }
     size_t n = 0;
-    if (!tt_safe_wcsnlen(s, 32768, &n)) return {};
+    if (!tt_safe_wcsnlen(s, 32767, &n)) return {};
     return std::u16string((const char16_t *)s, n);
 }
 
@@ -948,6 +948,7 @@ static void td_finish_button(td_state *st, HWND h, int td_id)
 {
     if (!st || st->ended) return;
     if (td_notify(st, h, TD_TDN_BUTTON_CLICKED, (WPARAM)td_id, 0) == 1 /* S_FALSE */) return;
+    if (st->ended) return;
     st->result_btn = td_id;
     st->ended = true;
     typedef BOOL (WINAPI *ed_t)(HWND, INT_PTR);
@@ -984,6 +985,7 @@ static void td_layout(HWND dlg, td_state *st)
 
     HANDLE font = (HANDLE)td_send(dlg, 0x0031 /* WM_GETFONT */, 0, 0);
     HDC dc = pGdc(dlg);
+    if (!dc) return;
     HANDLE oldf = (font && pSo) ? pSo(dc, font) : nullptr;
 
     int fh = 15;
@@ -995,16 +997,20 @@ static void td_layout(HWND dlg, td_state *st)
         oh = std::max<int>((int)(r.bottom - r.top), fh);
     };
 
-    int std_bw = 80, n_std = 0, n_cmd = 0;
+    int std_bw = 80, std_bh = 26, n_std = 0, n_cmd = 0;
     for (const auto &b : st->btns) {
         if (b.cmdlink) { n_cmd++; continue; }
         n_std++;
         RECT r = { 0, 0, 0, 0 };
-        pDt(dc, (const WCHAR *)b.text.c_str(), -1, &r, 0x0400 | 0x0020 /* DT_SINGLELINE */);
+        UINT dt_flags = 0x0400u | (b.text.find(u'\n') == std::u16string::npos ? 0x0020u /* DT_SINGLELINE */ : 0u);
+        pDt(dc, (const WCHAR *)b.text.c_str(), -1, &r, dt_flags);
         std_bw = std::max(std_bw, (int)(r.right - r.left) + 28);
-        fh = std::max(fh, (int)(r.bottom - r.top));
+        int h_btn = (int)(r.bottom - r.top);
+        if (dt_flags & 0x0020u) fh = std::max(fh, h_btn);
+        std_bh = std::max(std_bh, h_btn + 12);
     }
     int bh = std::max(fh + 12, 26);
+    std_bh = std::max(std_bh, bh);
     int std_row_w = n_std ? (n_std * std_bw + (n_std - 1) * gap) : 0;
     int cw = std::max(maxw, std_row_w + 2 * margin);
     int inner_w = cw - 2 * margin;
@@ -1052,10 +1058,10 @@ static void td_layout(HWND dlg, td_state *st)
         int bx = cw - margin - std_row_w;
         for (auto &b : st->btns) {
             if (b.cmdlink || !b.hwnd) continue;
-            pSwp(b.hwnd, nullptr, bx, y, std_bw, bh, 0x14);
+            pSwp(b.hwnd, nullptr, bx, y, std_bw, std_bh, 0x14);
             bx += std_bw + gap;
         }
-        y += bh + margin;
+        y += std_bh + margin;
     } else {
         y += margin - gap;
     }
@@ -1191,14 +1197,17 @@ static INT_PTR WINAPI td_dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         td_state *st = get_st(h);
         if (!st) return TRUE;
         int want_id = (int)wp;
+        int found = -1;
         for (size_t i = 0; i < st->radios.size(); i++) {
-            bool match = (st->radios[i].td_id == want_id);
-            if (st->radios[i].hwnd) td_send(st->radios[i].hwnd, 0x00F1 /* BM_SETCHECK */, match ? 1 : 0, 0);
-            if (match) {
-                st->selected_radio_idx = (int)i;
-                st->result_radio = want_id;
-            }
+            if (st->radios[i].td_id == want_id) { found = (int)i; break; }
         }
+        if (found < 0) return TRUE;
+        for (size_t i = 0; i < st->radios.size(); i++) {
+            bool match = ((int)i == found);
+            if (st->radios[i].hwnd) td_send(st->radios[i].hwnd, 0x00F1 /* BM_SETCHECK */, match ? 1 : 0, 0);
+        }
+        st->selected_radio_idx = found;
+        st->result_radio = want_id;
         td_notify(st, h, TD_TDN_RADIO_BUTTON_CLICKED, (WPARAM)want_id, 0);
         return TRUE;
     }
@@ -1222,7 +1231,7 @@ static INT_PTR WINAPI td_dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
     case TD_TDM_CLICK_VERIFICATION: {
         td_state *st = get_st(h);
-        if (!st) return TRUE;
+        if (!st || !st->has_verify) return TRUE;
         st->result_verify = (wp != 0) ? TRUE : FALSE;
         if (st->verify_hwnd) {
             td_send(st->verify_hwnd, 0x00F1 /* BM_SETCHECK */, st->result_verify ? 1 : 0, 0);
@@ -1313,8 +1322,8 @@ static WINAPI LONG tt_TaskDialogIndirect(const TASKDIALOGCONFIG_ *c, int *button
 
     WORD next_dyn_id = 0xE000;
     std::vector<WORD> used_ids;
-    auto alloc_cid = [&](int td_id) -> WORD {
-        if (td_id > 0 && td_id < 0xE000) {
+    auto alloc_cid = [&](int td_id, bool for_radio) -> WORD {
+        if (td_id > 0 && td_id < 0xE000 && (!for_radio || (td_id != 1 && td_id != 2))) {
             WORD w = (WORD)td_id;
             if (std::find(used_ids.begin(), used_ids.end(), w) == used_ids.end()) {
                 used_ids.push_back(w);
@@ -1331,7 +1340,7 @@ static WINAPI LONG tt_TaskDialogIndirect(const TASKDIALOGCONFIG_ *c, int *button
         TASKDIALOG_BUTTON_ tb = {};
         memcpy(&tb, &st.cfg.buttons[i], sizeof tb);
         std::u16string txt = td_load_str(st.cfg.inst, tb.text);
-        st.btns.push_back({ tb.id, alloc_cid(tb.id), std::move(txt), use_cmdlinks, nullptr });
+        st.btns.push_back({ tb.id, alloc_cid(tb.id, false), std::move(txt), use_cmdlinks, nullptr });
     }
     static const struct { DWORD flag; int id; const char16_t *label; } common_tbl[] = {
         { TD_TDCBF_OK, 1, u"OK" },
@@ -1343,16 +1352,16 @@ static WINAPI LONG tt_TaskDialogIndirect(const TASKDIALOGCONFIG_ *c, int *button
     };
     for (const auto &cb_ent : common_tbl) {
         if (st.cfg.common_buttons & cb_ent.flag)
-            st.btns.push_back({ cb_ent.id, alloc_cid(cb_ent.id), cb_ent.label, false, nullptr });
+            st.btns.push_back({ cb_ent.id, alloc_cid(cb_ent.id, false), cb_ent.label, false, nullptr });
     }
     if (st.btns.empty())
-        st.btns.push_back({ 1, alloc_cid(1), u"OK", false, nullptr });
+        st.btns.push_back({ 1, alloc_cid(1, false), u"OK", false, nullptr });
 
     for (UINT i = 0; i < st.cfg.cRadioButtons; i++) {
         TASKDIALOG_BUTTON_ rb = {};
         memcpy(&rb, &st.cfg.radio_buttons[i], sizeof rb);
         std::u16string txt = td_load_str(st.cfg.inst, rb.text);
-        st.radios.push_back({ rb.id, alloc_cid(rb.id), std::move(txt), false, nullptr });
+        st.radios.push_back({ rb.id, alloc_cid(rb.id, true), std::move(txt), false, nullptr });
     }
 
     st.default_btn_idx = 0;
@@ -1424,7 +1433,7 @@ static WINAPI LONG tt_TaskDialogIndirect(const TASKDIALOGCONFIG_ *c, int *button
         td_put_item(tpl, 0x0003u /* BS_AUTOCHECKBOX */ | 0x00010000u | 0x00020000u, TD_ID_VERIFY, 0x80, st.verify_text.c_str());
     for (size_t i = 0; i < st.btns.size(); i++) {
         DWORD bs = 0x00010000u /* WS_TABSTOP */ | (i == 0 ? 0x00020000u /* WS_GROUP */ : 0u);
-        if (st.btns[i].text.find(u'\n') != std::u16string::npos) bs |= 0x2000u /* BS_MULTILINE */;
+        if (st.btns[i].cmdlink || st.btns[i].text.find(u'\n') != std::u16string::npos) bs |= 0x2000u /* BS_MULTILINE */;
         td_put_item(tpl, bs, st.btns[i].ctrl_id, 0x80, st.btns[i].text.c_str());
     }
 
