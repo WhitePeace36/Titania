@@ -342,6 +342,18 @@ static WNDPROC class_proc_for(const tt_class *c, bool want)
 /* dual: a system class, both kinds (set before the class can be found: review 99 L5, a window made by
  * another thread in between took the class kind instead of its creating API's) */
 /* fixed: a system class's own kind (0 ANSI, 1 Unicode; -1: the procedure's) */
+/* The class keeps its menu name in both kinds, GetClassLongPtrA/W and GetClassInfo answer the matching one
+ * (Wine user32:class test_class_name; bug: not kept, the answer was NULL). A replaced name is not freed: the
+ * program may still hold the pointer it was given. */
+static void class_set_menu(tt_class *c, const void *name, bool unicode)
+{
+    if (!((ULONG_PTR)name >> 16)) { c->menu_w = (WCHAR *)name; c->menu_a = (char *)name; return; }
+    WCHAR *mw = unicode ? nullptr : tt::A16((const char *)name).release();
+    if (unicode) { size_t n = (std::char_traits<char16_t>::length((const char16_t *)name) + 1) * sizeof(WCHAR); mw = (WCHAR *)malloc(n); if (mw) memcpy(mw, name, n); }
+    char *ma = unicode ? tt::A8((const WCHAR *)name).release() : strdup((const char *)name);
+    if (!mw || !ma) { free(mw); free(ma); return; }
+    c->menu_w = mw; c->menu_a = ma;
+}
 ATOM tt_user32::register_class(const WNDCLASSEXW *wc, bool unicode, bool dual, int fixed)
 {
     /* a procedure handle (GetWindowLongPtr of the other kind) names the procedure and its kind, which is
@@ -359,6 +371,7 @@ ATOM tt_user32::register_class(const WNDCLASSEXW *wc, bool unicode, bool dual, i
     c->inst = wc->hInstance; c->icon = wc->hIcon; c->cursor = wc->hCursor; c->background = wc->hbrBackground; c->icon_sm = wc->hIconSm;
     c->unicode = fixed >= 0 ? fixed != 0 : kind; c->dual = dual;
     c->extra = ((uint8_t*)calloc(1, c->cls_extra + 8));
+    class_set_menu(c, wc->lpszMenuName, unicode);
     c->next = classes; classes = c;
     pthread_mutex_unlock(&win_lock);
     return c->atom;
@@ -399,7 +412,7 @@ static WINAPI BOOL tt_GetClassInfoExW(HINSTANCE i, const void *n, WNDCLASSEXW *w
     if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
     WNDCLASSEXW out; memcpy(&out, wc, sizeof out);
     out.style = c->style; out.lpfnWndProc = class_proc_for(c, true); out.cbClsExtra = c->cls_extra; out.cbWndExtra = c->wnd_extra; out.hInstance = c->inst;
-    out.hIcon = c->icon; out.hCursor = c->cursor; out.hbrBackground = c->background; out.lpszMenuName = NULL; out.lpszClassName = n; out.hIconSm = c->icon_sm;
+    out.hIcon = c->icon; out.hCursor = c->cursor; out.hbrBackground = c->background; out.lpszMenuName = c->menu_w; out.lpszClassName = (LPCWSTR)n; out.hIconSm = c->icon_sm;
     memcpy(wc, &out, sizeof out);
     return TRUE;
 }
@@ -421,7 +434,10 @@ static WINAPI BOOL tt_GetClassInfoExA(HINSTANCE i, const void *n, WNDCLASSEXW *w
     tt_class *c = find_or_system_class(n, false);
     if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
     WNDCLASSEXW out; memcpy(&out, wc, sizeof out);
+    /* every field, as the W function (bug: cbClsExtra, icons, background, both names were left as the caller had them) */
     out.lpfnWndProc = class_proc_for(c, false); out.style = c->style; out.hInstance = c->inst; out.cbWndExtra = c->wnd_extra; out.hCursor = c->cursor;
+    out.cbClsExtra = c->cls_extra; out.hIcon = c->icon; out.hbrBackground = c->background; out.hIconSm = c->icon_sm;
+    out.lpszMenuName = (LPCWSTR)c->menu_a; out.lpszClassName = (LPCWSTR)n;
     memcpy(wc, &out, sizeof out);
     return TRUE;
 }
@@ -432,7 +448,7 @@ static WINAPI BOOL tt_GetClassInfoA(HINSTANCE i, const void *n, void *wcp)
     tt_class *c = find_or_system_class(n, false);
     if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
     (void)i;
-    wca w = { c->style, class_proc_for(c, false), c->cls_extra, c->wnd_extra, c->inst, c->icon, c->cursor, c->background, NULL, (LPCSTR)n };
+    wca w = { c->style, class_proc_for(c, false), c->cls_extra, c->wnd_extra, c->inst, c->icon, c->cursor, c->background, c->menu_a, (LPCSTR)n };
     memcpy(wcp, &w, sizeof w);
     return TRUE;
 }
@@ -495,7 +511,7 @@ static ULONG_PTR get_class_long(HWND h, int idx, int size, bool unicode = true)
     case -18: return (ULONG_PTR)c->wnd_extra;    /* GCL_CBWNDEXTRA */
     case -20: return (ULONG_PTR)c->cls_extra;    /* GCL_CBCLSEXTRA */
     case -32: return c->atom;                    /* GCW_ATOM */
-    case -8: return 0;                           /* GCLP_MENUNAME: not kept */
+    case -8: return unicode ? (ULONG_PTR)c->menu_w : (ULONG_PTR)c->menu_a;   /* GCLP_MENUNAME */
     default: tt_set_last_error(1413); return 0;
     }
 }
@@ -523,7 +539,7 @@ static ULONG_PTR set_class_long(HWND h, int idx, LONG_PTR v, int size, bool unic
         break;
     }
     case -16: c->inst = (HINSTANCE)v; break;
-    case -8: break;
+    case -8: class_set_menu(c, (const void *)v, unicode); break;
     default: tt_set_last_error(1413); return 0;   /* GCL_CBWNDEXTRA etc. cannot be set */
     }
     return o;

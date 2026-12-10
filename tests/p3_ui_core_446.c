@@ -742,6 +742,21 @@ static void test_gdi32(HWND hwnd)
         }
     }
 
+    /* 585: any dmSize from dmFields on is taken and the result is cut at the same field (Wine gdi32:dc) */
+    if (pC2dw) {
+        dma.dmSize = 44; dma.dmFields = 0x12345678;
+        dmw = pC2dw(&dma);
+        CHECK(dmw != NULL && dmw->dmSize == 76 && dmw->dmFields == 0x12345678, "GdiConvertToDevmodeW dmSize 44");
+        if (dmw) HeapFree(GetProcessHeap(), 0, dmw);
+        dma.dmFields = 0; dma.dmSize = 1024;
+        dmw = pC2dw(&dma);
+        CHECK(dmw != NULL && dmw->dmSize == sizeof(DEVMODEW) && dmw->dmPelsWidth == 1920, "GdiConvertToDevmodeW dmSize 1024");
+        if (dmw) HeapFree(GetProcessHeap(), 0, dmw);
+        dma.dmSize = 0; SetLastError(0xdeadbeef);
+        CHECK(pC2dw(&dma) == NULL && GetLastError() == 0xdeadbeef, "GdiConvertToDevmodeW dmSize 0");
+        dma.dmSize = sizeof(dma);
+    }
+
     /* H3 regression: GetFontFileInfo takes SIZE_T* needed (8 bytes on x64) */
     {
         typedef BOOL (WINAPI *gffi_t)(DWORD, DWORD, void *, SIZE_T, SIZE_T *);

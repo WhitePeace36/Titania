@@ -203,9 +203,10 @@ inline int string_width(HWND h, HANDLE font, const std::u16string &s)
 }
 
 /* per-window control state behind the window's extra bytes (cbWndExtra = sizeof(void *)) */
-template <class T> inline T *ctl_get(HWND h) { tt_window *w = tt_window_get(h); return w && w->extra ? *(T **)w->extra : nullptr; }
-template <class T> inline T *ctl_attach(HWND h) { tt_window *w = tt_window_get(h); if (!w || !w->extra) return nullptr; T *t = new T(); *(T **)w->extra = t; return t; }
-template <class T> inline void ctl_detach(HWND h) { tt_window *w = tt_window_get(h); if (!w || !w->extra) return; delete *(T **)w->extra; *(T **)w->extra = nullptr; }
+/* ctl_attached: the slot holds the control's pointer; before that its bytes are whatever a superclass procedure stored */
+template <class T> inline T *ctl_get(HWND h) { tt_window *w = tt_window_get(h); return w && w->extra && w->ctl_attached ? *(T **)w->extra : nullptr; }
+template <class T> inline T *ctl_attach(HWND h) { tt_window *w = tt_window_get(h); if (!w || !w->extra) return nullptr; T *t = new T(); *(T **)w->extra = t; w->ctl_attached = true; return t; }
+template <class T> inline void ctl_detach(HWND h) { tt_window *w = tt_window_get(h); if (!w || !w->extra || !w->ctl_attached) return; delete *(T **)w->extra; *(T **)w->extra = nullptr; }
 inline UINT_PTR set_timer(HWND h, UINT_PTR id, UINT ms) { UI("user32", SetTimer, UINT_PTR (WINAPI *)(HWND, UINT_PTR, UINT, void *)); return SetTimer_(h, id, ms, nullptr); }
 inline void kill_timer(HWND h, UINT_PTR id) { UI("user32", KillTimer, BOOL (WINAPI *)(HWND, UINT_PTR)); KillTimer_(h, id); }
 inline DWORD exstyle_of(HWND h) { tt_window *w = tt_window_get(h); return w ? w->exstyle : 0; }

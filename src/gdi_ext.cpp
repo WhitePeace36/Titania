@@ -498,7 +498,10 @@ static WINAPI void *tt_GdiConvertToDevmodeW(const void *dmA_ptr)
     };
     static_assert(sizeof(DEVMODEA_) == 156 && sizeof(DEVMODEW_) == 220, "DEVMODE layout");
     const DEVMODEA_ *a = (const DEVMODEA_ *)dmA_ptr;
-    if (!a || !tt_mem_readable(a, 68) || a->dmSize < 68) return nullptr;
+    /* Windows takes any dmSize from the end of dmDriverExtra on (40) and answers a DEVMODEW cut at the same field:
+     * dmSize grows by the 32 extra bytes of each name present (Wine gdi32:dc test_GdiConvertToDevmodeW) */
+    const size_t min_a = offsetof(DEVMODEA_, dmFields), form_end = offsetof(DEVMODEA_, dmFormName) + 32;
+    if (!a || !tt_mem_readable(a, min_a) || a->dmSize < min_a) return nullptr;
     size_t avail = std::min<size_t>(a->dmSize, sizeof(DEVMODEA_));
     if (!tt_mem_readable(a, avail)) return nullptr;
     typedef HANDLE (WINAPI *gph_t)(void);
@@ -507,43 +510,27 @@ static WINAPI void *tt_GdiConvertToDevmodeW(const void *dmA_ptr)
     auto pGph = g_fn<gph_t>(&s1, "kernel32", "GetProcessHeap");
     auto pHa = g_fn<ha_t>(&s2, "kernel32", "HeapAlloc");
     if (!pGph || !pHa) return nullptr;
-    size_t total = sizeof(DEVMODEW_) + a->dmDriverExtra;
+    size_t wsize = avail + 32 + (avail >= form_end ? 32 : 0);
+    /* room for a whole DEVMODEW so the field stores below stay inside the block whatever dmSize is */
+    size_t total = std::max(wsize, sizeof(DEVMODEW_)) + a->dmDriverExtra;
     DEVMODEW_ *w = (DEVMODEW_ *)pHa(pGph(), 8 /* HEAP_ZERO_MEMORY */, total);
     if (!w) return nullptr;
     std::u16string dev = acp_to_u16(std::string(a->dmDeviceName, strnlen(a->dmDeviceName, 32)).c_str());
     size_t dc = std::min(dev.size(), (size_t)31);
     if (dc) memcpy(w->dmDeviceName, dev.data(), dc * sizeof(WCHAR));
-    w->dmSpecVersion = a->dmSpecVersion;
-    w->dmDriverVersion = a->dmDriverVersion;
-    w->dmSize = sizeof(DEVMODEW_);
-    w->dmDriverExtra = a->dmDriverExtra;
-    w->dmFields = a->dmFields;
-    w->dmOrientation = a->dmOrientation; w->dmPaperSize = a->dmPaperSize;
-    w->dmPaperLength = a->dmPaperLength; w->dmPaperWidth = a->dmPaperWidth;
-    w->dmScale = a->dmScale; w->dmCopies = a->dmCopies;
-    w->dmDefaultSource = a->dmDefaultSource; w->dmPrintQuality = a->dmPrintQuality;
-    w->dmColor = a->dmColor; w->dmDuplex = a->dmDuplex;
-    w->dmYResolution = a->dmYResolution; w->dmTTOption = a->dmTTOption;
-    if (avail >= offsetof(DEVMODEA_, dmCollate) + sizeof(int16_t))
-        w->dmCollate = a->dmCollate;
-    if (avail >= offsetof(DEVMODEA_, dmFormName) + 32) {
-        std::u16string fm = acp_to_u16(std::string(a->dmFormName, strnlen(a->dmFormName, 32)).c_str());
-        size_t fc = std::min(fm.size(), (size_t)31);
-        if (fc) memcpy(w->dmFormName, fm.data(), fc * sizeof(WCHAR));
-    }
-    if (avail >= offsetof(DEVMODEA_, dmDisplayFrequency) + 4) {
-        w->dmLogPixels = a->dmLogPixels;
-        w->dmBitsPerPel = a->dmBitsPerPel; w->dmPelsWidth = a->dmPelsWidth;
-        w->dmPelsHeight = a->dmPelsHeight; w->dmDisplayFlags = a->dmDisplayFlags;
-        w->dmDisplayFrequency = a->dmDisplayFrequency;
-    }
-    if (avail >= sizeof(DEVMODEA_)) {
-        w->dmICMMethod = a->dmICMMethod; w->dmICMIntent = a->dmICMIntent;
-        w->dmMediaType = a->dmMediaType; w->dmDitherType = a->dmDitherType;
-        w->dmPanningWidth = a->dmPanningWidth; w->dmPanningHeight = a->dmPanningHeight;
+    /* the fields between the two names have the same layout in both: copy what dmSize covers */
+    memcpy(&w->dmSpecVersion, &a->dmSpecVersion, std::min(avail, (size_t)offsetof(DEVMODEA_, dmFormName)) - 32);
+    w->dmSize = (WORD)wsize;
+    if (avail >= form_end) {
+        if (a->dmFields & 0x10000 /* DM_FORMNAME */) {
+            std::u16string fm = acp_to_u16(std::string(a->dmFormName, strnlen(a->dmFormName, 32)).c_str());
+            size_t fc = std::min(fm.size(), (size_t)31);
+            if (fc) memcpy(w->dmFormName, fm.data(), fc * sizeof(WCHAR));
+        }
+        memcpy(&w->dmLogPixels, &a->dmLogPixels, avail - offsetof(DEVMODEA_, dmLogPixels));
     }
     if (a->dmDriverExtra > 0 && tt_mem_readable((const char *)a + a->dmSize, a->dmDriverExtra))
-        memcpy((char *)w + sizeof(DEVMODEW_), (const char *)a + a->dmSize, a->dmDriverExtra);
+        memcpy((char *)w + wsize, (const char *)a + a->dmSize, a->dmDriverExtra);   /* private data follows dmSize */
     return w;
 }
 

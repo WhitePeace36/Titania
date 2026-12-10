@@ -422,16 +422,21 @@ void static_paint(HWND h, stat_ *s)
 }
 LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
+    if (m == WM_NCCREATE_) {
+        /* from here on the program can no longer reach the control's slot (Windows: ERROR_INVALID_INDEX) */
+        tt_window *w0 = tt_window_get(h);
+        if (w0 && w0->extra) w0->extra_private = true;
+    }
     ctl_ref<stat_> sr(state<stat_>(h));
     stat_ *s = sr.get();
     if (!s && m != WM_NCCREATE_) return def(h, m, wp, lp);
     int t = (int)(style_of(h) & SS_TYPEMASK);
     switch (m) {
     case WM_NCCREATE_: {
+        tt_window *w = tt_window_get(h);
         s = attach<stat_>(h);
         struct cs_ { void *param; HINSTANCE inst; void *menu; HWND parent; int cy, cx, y, x; LONG style; const WCHAR *name; const WCHAR *cls; DWORD ex; };
         const cs_ *cs = (const cs_ *)lp;
-        tt_window *w = tt_window_get(h);
         if (s && cs && w && w->unicode) static_load_image(h, s, cs->inst, cs->name);
         else if (s && cs && w && (ULONG_PTR)cs->name >> 16) {   /* an ANSI window (DialogBox*A): "\xFF" + id or a name */
             const unsigned char *a = (const unsigned char *)cs->name;

@@ -815,20 +815,12 @@ static inline const char *cp_next(const cp_table *t, const char *s)
 }
 static inline const char *cp_prev(const cp_table *t, const char *start, const char *ptr)
 {
-    if (!start) return nullptr;
-    /* a byte may be a lead or a trail byte: only walking from the start tells (and the walk stops
-     * at a NUL); without lead bytes that is the first NUL before ptr - 1, else ptr - 1 */
-    if (!t || t->maxchar == 1) {   /* O(1) unless a NUL lies before (bug: a walk from start on every call) */
-        if (start + 1 >= ptr) return start;
-        const char *z = (const char *)memchr(start, 0, (size_t)(ptr - 1 - start));
-        return z ? z : ptr - 1;
-    }
-    while (*start && start < ptr) {
-        const char *next = cp_next(t, start);
-        if (next >= ptr) break;
-        start = next;
-    }
-    return start;
+    /* Windows looks backwards only and never reads from start (Wine user32:wsprintf test_CharPrevA: a NULL or
+     * wild start gives ptr - 1, a NUL before ptr is not a stop, ptr <= start gives ptr): the byte two back
+     * being a lead byte makes the previous character two bytes */
+    if (ptr <= start) return ptr;
+    if (t && t->maxchar == 2 && ptr >= start + 2 && tt_cp_lead(t, (unsigned char)ptr[-2])) return ptr - 2;
+    return ptr - 1;
 }
 const char *tt_cp_next_char(unsigned cp, const char *s) { return cp_next(conv_table(cp), s); }
 static WINAPI LPSTR tt_CharNextA(LPCSTR s) { return (LPSTR)cp_next(tt_acp_table, s); }
@@ -857,9 +849,15 @@ static BOOL oem_conv(const void *s, void *d, DWORD n, bool to_oem, bool wide)
          * Windows writes it (bug: cut at n bytes, the second character and the NUL missing) */
         int lim = (int)n;
         if (wide) { const cp_table *ot = tt_cp_is_utf8(tt_oemcp) ? nullptr : tt_cp_find(tt_oemcp); lim = (int)n * (ot ? ot->maxchar : 3); }
-        if (wn > 0) { int k = tt_utf16_to_mb(tt_oemcp, w, wn, (char *)d, lim); (void)k; }
+        /* CharToOem*W writes '_' for what the OEM code page lacks (Wine user32:text test_CharToOem_OemToChar) */
+        const cp_table *ot = wide ? conv_table(tt_oemcp) : nullptr;
+        if (wn > 0 && ot) tt_cp_wcstombs(ot, 0, w, wn, (char *)d, lim, "_", nullptr);
+        else if (wn > 0) tt_utf16_to_mb(tt_oemcp, w, wn, (char *)d, lim);
     } else {
-        wn = tt_mb_to_utf16(tt_oemcp, (const char *)s, (int)n, w, (int)n);
+        /* OemToChar*W gives the glyphs of the control codes (01 is U+263A), the A functions do not */
+        const cp_table *ot = wide ? conv_table(tt_oemcp) : nullptr;
+        wn = ot ? tt_cp_mbstowcs(ot, MB_USEGLYPHCHARS, (const char *)s, (int)n, w, (int)n)
+                : tt_mb_to_utf16(tt_oemcp, (const char *)s, (int)n, w, (int)n);
         if (wn > 0) {
             if (wide) memcpy(d, w, (size_t)wn * sizeof(WCHAR));
             else tt_utf16_to_mb(tt_acp, w, wn, (char *)d, (int)n);

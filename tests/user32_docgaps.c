@@ -245,6 +245,95 @@ static void test_endtask(const char *self)
     end_child(self, "slow", 7);    /* closes a little later: not terminated */
 }
 
+/* 585 (Wine user32 conformance): the class menu name in both kinds, a STATIC's private slot, SetWindowLong
+ * storing 4 bytes, GetMenuItemInfo with a bitmap item, DrawTextEx with a bad DC */
+static LRESULT CALLBACK super_static(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    WNDCLASSW st; GetClassInfoW(NULL, L"static", &st);
+    if (m == WM_NCCREATE) {   /* before the control has seen the window the slot is the program's */
+        SetLastError(0xdeadbeef);
+        CHECK(SetWindowLongA(h, 0, 1) == 0 && GetLastError() == 0xdeadbeef);
+        CHECK(GetWindowLongA(h, 0) == 1);
+    }
+    return CallWindowProcW(st.lpfnWndProc, h, m, wp, lp);
+}
+static void test_585(void)
+{
+    WNDCLASSEXW wx = { sizeof wx }; WNDCLASSEXA ax = { sizeof ax }; WNDCLASSA ca;
+    wx.lpfnWndProc = DefWindowProcW; wx.hInstance = GetModuleHandleW(NULL); wx.lpszClassName = L"docgaps585"; wx.lpszMenuName = L"menu name";
+    wx.cbWndExtra = 16; wx.cbClsExtra = 4;
+    CHECK(RegisterClassExW(&wx));
+    HWND h = CreateWindowExW(0, L"docgaps585", NULL, WS_POPUP, 0, 0, 10, 10, NULL, NULL, wx.hInstance, NULL);
+    CHECK(h != NULL);
+    const char *na = (const char *)GetClassLongPtrA(h, GCLP_MENUNAME);
+    const WCHAR *nw = (const WCHAR *)GetClassLongPtrW(h, GCLP_MENUNAME);
+    CHECK(na && !strcmp(na, "menu name")); CHECK(nw && !wcscmp(nw, L"menu name"));
+    CHECK(SetClassLongPtrA(h, GCLP_MENUNAME, (LONG_PTR)"nameA"));
+    na = (const char *)GetClassLongPtrA(h, GCLP_MENUNAME); nw = (const WCHAR *)GetClassLongPtrW(h, GCLP_MENUNAME);
+    CHECK(na && !strcmp(na, "nameA")); CHECK(nw && !wcscmp(nw, L"nameA"));
+    SetClassLongPtrW(h, GCLP_MENUNAME, (LONG_PTR)MAKEINTRESOURCEW(7));
+    CHECK(GetClassLongPtrA(h, GCLP_MENUNAME) == 7 && GetClassLongPtrW(h, GCLP_MENUNAME) == 7);
+    SetClassLongPtrW(h, GCLP_MENUNAME, (LONG_PTR)L"nameW");
+    memset(&ax, 0x55, sizeof ax); ax.cbSize = sizeof ax;
+    CHECK(GetClassInfoExA(wx.hInstance, "docgaps585", &ax) && ax.lpszMenuName && !strcmp(ax.lpszMenuName, "nameW") && ax.cbClsExtra == 4
+          && ax.hIcon == NULL && ax.hbrBackground == NULL && ax.hIconSm == NULL && !strcmp(ax.lpszClassName, "docgaps585"));
+    CHECK(GetClassInfoA(wx.hInstance, "docgaps585", &ca) && ca.lpszMenuName && !strcmp(ca.lpszMenuName, "nameW"));
+    CHECK(GetClassInfoExW(wx.hInstance, L"docgaps585", &wx) && wx.lpszMenuName && !wcscmp(wx.lpszMenuName, L"nameW"));
+
+    /* SetWindowLong stores one LONG: its neighbour stays; a bad index fails with ERROR_INVALID_INDEX */
+    SetWindowLongA(h, 4, 0x11111111); SetWindowLongA(h, 0, 0x22222222);
+    CHECK(GetWindowLongA(h, 4) == 0x11111111 && GetWindowLongA(h, 0) == 0x22222222);
+    SetWindowLongW(h, 12, 0x33333333);
+    CHECK(GetWindowLongW(h, 12) == 0x33333333);
+    FAILS_WITH(SetWindowLongA(h, 14, 1), ERROR_INVALID_INDEX);
+    FAILS_WITH(SetWindowLongPtrW(h, 16, 1), ERROR_INVALID_INDEX);
+    FAILS_WITH(GetWindowLongA(h, 16), ERROR_INVALID_INDEX);
+    DestroyWindow(h);
+
+    WNDCLASSW st, sc = { 0 };
+    CHECK(GetClassInfoW(NULL, L"static", &st) && st.cbWndExtra >= (int)sizeof(LONG));
+    sc = st; sc.lpfnWndProc = super_static; sc.lpszClassName = L"docgaps585s"; sc.cbWndExtra = st.cbWndExtra + 4; sc.hInstance = GetModuleHandleW(NULL);
+    CHECK(RegisterClassW(&sc));
+    h = CreateWindowExW(0, L"docgaps585s", L"x", WS_POPUP, 0, 0, 10, 10, NULL, NULL, sc.hInstance, NULL);
+    CHECK(h != NULL);
+    FAILS_WITH(GetWindowLongA(h, 0), ERROR_INVALID_INDEX);
+    FAILS_WITH(SetWindowLongA(h, 0, 1), ERROR_INVALID_INDEX);
+    FAILS_WITH(SetWindowLongPtrW(h, 0, 1), ERROR_INVALID_INDEX);
+    SetWindowLongA(h, st.cbWndExtra, 4);
+    CHECK(GetWindowLongA(h, st.cbWndExtra) == 4);
+    CHECK(SendMessageW(h, WM_GETTEXTLENGTH, 0, 0) == 1);   /* the control still works */
+    DestroyWindow(h);
+
+    HMENU m = CreateMenu(); HBITMAP hb = CreateBitmap(1, 1, 1, 1, NULL);
+    char buf[16] = "zz"; MENUITEMINFOA mi = { sizeof mi };
+    CHECK(AppendMenuA(m, MF_BITMAP, 5, (const char *)hb) && AppendMenuA(m, MF_STRING, 6, "abc") && AppendMenuA(m, MF_SEPARATOR, 0, NULL));
+    mi.fMask = MIIM_TYPE; mi.dwTypeData = buf; mi.cch = sizeof buf;
+    CHECK(GetMenuItemInfoA(m, 0, TRUE, &mi) && (mi.fType & MFT_BITMAP) && mi.dwTypeData == (char *)hb && mi.cch == 0 && mi.hbmpItem == hb);
+    CHECK(!strcmp(buf, "zz"));                              /* nothing written through the caller's buffer */
+    mi.fMask = MIIM_TYPE | MIIM_STRING; mi.dwTypeData = buf; mi.cch = sizeof buf;
+    FAILS_WITH(GetMenuItemInfoA(m, 1, TRUE, &mi), ERROR_INVALID_PARAMETER);
+    mi.fMask = MIIM_STRING; mi.dwTypeData = buf; mi.cch = 3;
+    CHECK(GetMenuItemInfoA(m, 1, TRUE, &mi) && mi.cch == 2 && !strcmp(buf, "ab"));
+    mi.dwTypeData = NULL; mi.cch = 0;
+    CHECK(GetMenuItemInfoA(m, 1, TRUE, &mi) && mi.cch == 3);
+    mi.fMask = MIIM_TYPE | MIIM_STATE; mi.dwTypeData = buf; mi.cch = sizeof buf;
+    CHECK(GetMenuItemInfoA(m, 2, TRUE, &mi) && (mi.fType & MFT_SEPARATOR) && mi.dwTypeData == NULL && mi.cch == 0 && (mi.fState & MFS_GRAYED) == MFS_GRAYED);
+    /* a system button (bitmap 1 to 6) stays last */
+    CHECK(AppendMenuA(m, MF_BITMAP, SC_CLOSE, (const char *)HBMMENU_MBAR_CLOSE) && AppendMenuA(m, MF_STRING, 9, "late"));
+    CHECK(GetMenuItemCount(m) == 5 && GetMenuItemID(m, 3) == 9 && GetMenuItemID(m, 4) == SC_CLOSE);
+    DestroyMenu(m); DeleteObject(hb);
+
+    RECT rc = { 0, 0, 10, 10 }; DRAWTEXTPARAMS dp = { 0 }; HDC dc = GetDC(NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(DrawTextExW((HDC)(ULONG_PTR)0xdeadbeef, (WCHAR *)(ULONG_PTR)0xdeadbeef, 100000, &rc, 0, NULL) == 0 && GetLastError() == 0xdeadbeef);
+    CHECK(DrawTextExW((HDC)(ULONG_PTR)0xdeadbeef, NULL, -1, (RECT *)(ULONG_PTR)0xdeadbeef, DT_CALCRECT, NULL) == 0);
+    dp.cbSize = (UINT)-1; dp.uiLengthDrawn = 1337;
+    CHECK(DrawTextExW(dc, (WCHAR *)L"x", 0, &rc, DT_CALCRECT, &dp) != 0);       /* a count of 0: the line height, before the size check */
+    CHECK(DrawTextExW(dc, (WCHAR *)L"", -1, &rc, DT_CALCRECT, &dp) == 0 && dp.uiLengthDrawn == 1337);
+    CHECK(DrawTextExW(dc, NULL, -1, &rc, 0, NULL) == 0);
+    ReleaseDC(NULL, dc);
+}
+
 int main(int argc, char **argv)
 {
     WNDCLASSW wc = { 0 };
@@ -269,6 +358,7 @@ int main(int argc, char **argv)
     G(UnregisterPointerInputTarget) G(RegisterPointerInputTargetEx) G(UnregisterPointerInputTargetEx)
     G(SetProcessRestrictionExemption) G(SetWindowsHookExAW) G(SoundSentry)
 
+    test_585();
     test_popup();
     test_polygon();
     test_feedback();

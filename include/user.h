@@ -26,6 +26,7 @@ typedef struct tt_class {
     bool unicode;
     bool dual;                 /* a system control class: both kinds, a window takes its creating API's (user32.cpp) */
     uint8_t *extra;
+    WCHAR *menu_w; char *menu_a;   /* lpszMenuName in both kinds (the same value for a resource ID); lives as long as the class */
     struct tt_class *next;
 } tt_class;
 
@@ -90,6 +91,8 @@ typedef struct tt_window {
     bool cfg_maximized;                  /* last maximized state confirmed by a compositor configure */
     bool tiled;                          /* compositor tiled/snapped state (IsWindowArranged) */
     bool has_normal_rect;                /* normal_rect holds the saved floating rect */
+    bool extra_private;                  /* extra's first pointer is the control's own: Get/SetWindowLong refuse it (STATIC) */
+    bool ctl_attached;                   /* a builtin control's state pointer is in extra (controls_ref.h); before that the bytes are the program's */
     RECT normal_rect;
     uint32_t lw_key, ulw_key;
     pixman_region32_t *wrgn;

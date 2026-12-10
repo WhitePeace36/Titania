@@ -180,9 +180,20 @@ static WINAPI BOOL tt_DestroyMenu(HMENU h)
     free_menu_claimed(m);
     return TRUE;
 }
+/* Where a new item really goes: before the system buttons at the end of a bar (bitmaps HBMMENU_SYSTEM 1 to
+ * HBMMENU_MBAR_CLOSE_D 6 stay rightmost on Windows, whatever their ID: Wine user32:menu test_InsertMenu) */
+static size_t insert_at(const menu *m, size_t at)
+{
+    while (at > 0 && (INT_PTR)m->items[at - 1].bmp >= 1 && (INT_PTR)m->items[at - 1].bmp <= 6) at--;
+    return at;
+}
 static bool insert_flags(menu *m, UINT pos, UINT flags, UINT_PTR id, const WCHAR *text)
 {
     item it;
+    /* as Windows turns the old flags into an item: a string item without text is a separator, a separator is
+     * grayed and disabled */
+    if (!(flags & (MF_BITMAP_ | MF_OWNERDRAW_ | MF_SEPARATOR_)) && !text) flags |= MF_SEPARATOR_;
+    if (flags & MF_SEPARATOR_) flags |= 0x3;   /* MF_GRAYED | MF_DISABLED */
     it.type = flags & MF_TYPEMASK_; it.state = flags & MF_STATEMASK_ & ~0x80u;
     if (flags & MF_POPUP_) { it.sub = get_menu((HMENU)id); if (it.sub) it.sub->popup = true; }
     else it.id = (UINT)id;
@@ -192,9 +203,9 @@ static bool insert_flags(menu *m, UINT pos, UINT flags, UINT_PTR id, const WCHAR
     size_t at = m->items.size();
     if (pos != (UINT)-1) {
         if (flags & MF_BYPOSITION_) at = pos < m->items.size() ? pos : m->items.size();
-        else { menu *o; int k; if (find_item(m, pos, false, &o, &k)) { if (o != m) { o->items.insert(o->items.begin() + k, it); return true; } at = (size_t)k; } }
+        else { menu *o; int k; if (find_item(m, pos, false, &o, &k)) { if (o != m) { o->items.insert(o->items.begin() + (long)insert_at(o, (size_t)k), it); return true; } at = (size_t)k; } }
     }
-    m->items.insert(m->items.begin() + (long)at, it);
+    m->items.insert(m->items.begin() + (long)insert_at(m, at), it);
     return true;
 }
 static WINAPI BOOL tt_AppendMenuW(HMENU h, UINT flags, UINT_PTR id, LPCWSTR text)
@@ -347,27 +358,49 @@ static void set_info(item *i, const MII *mi, bool ansi)
     if (f & MIIM_CHECKMARKS_) { i->checked = mi->hbmpChecked; i->unchecked = mi->hbmpUnchecked; }
     if (f & MIIM_DATA_) i->data = mi->dwItemData;
     if (f & MIIM_BITMAP_) i->bmp = mi->hbmpItem;
+    if (!i->has_text && !(i->type & MF_OWNERDRAW_) && !i->bmp) i->type |= MF_SEPARATOR_;   /* nothing to show: a separator, as on Windows */
 }
+/* What Windows answers (Wine user32:menu test_menu_iteminfo, win32u get_menu_item_info): MIIM_TYPE excludes the
+ * newer STRING/FTYPE/BITMAP bits; with it a bitmap item answers the bitmap in dwTypeData and hbmpItem, an
+ * owner-drawn item or separator NULL, both with cch 0 and nothing written through the caller's pointer (bug: the
+ * text was copied through whatever dwTypeData held, a bitmap handle after an earlier call). A text that was
+ * never set gives an empty string; cch is the length copied, or the whole length when no buffer was given */
 static BOOL get_info(const item *i, MII *mi, bool ansi)
 {
     UINT f = mi->fMask;
-    if (f & (MIIM_TYPE_ | MIIM_FTYPE_)) mi->fType = i->type;
+    const UINT type_mask = 0x6B64;   /* MENUITEMINFO type bits: STRING BITMAP OWNERDRAW breaks SEPARATOR RADIOCHECK RIGHT* */
+    if (f & MIIM_TYPE_) {
+        if (f & (MIIM_STRING_ | MIIM_FTYPE_ | MIIM_BITMAP_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        mi->fType = i->type & type_mask;
+        INT_PTR magic = (INT_PTR)i->bmp;   /* HBMMENU_*: -1 and 1..11 are no real bitmaps */
+        if (i->bmp && !(magic >= -1 && magic < 12)) mi->fType |= MF_BITMAP_;
+        mi->hbmpItem = i->bmp;
+        if (mi->fType & MF_BITMAP_) { mi->dwTypeData = (LPWSTR)i->bmp; mi->cch = 0; }
+        else if (mi->fType & (MF_OWNERDRAW_ | MF_SEPARATOR_)) { mi->dwTypeData = nullptr; mi->cch = 0; }
+    }
+    if (f & (MIIM_TYPE_ | MIIM_STRING_)) {
+        bool buf = mi->dwTypeData && mi->cch;
+        if (!i->has_text) {
+            if (buf) { if (ansi) *(char *)mi->dwTypeData = 0; else *mi->dwTypeData = 0; }
+            mi->cch = 0;
+        } else {
+            std::string a; if (ansi) { tt::A8 s((const WCHAR *)i->text.c_str()); a = s.c_str(); }
+            UINT len = ansi ? (UINT)a.size() : (UINT)i->text.size();
+            if (buf) {
+                UINT n = len < mi->cch - 1 ? len : mi->cch - 1;
+                if (ansi) { memcpy(mi->dwTypeData, a.data(), n); ((char *)mi->dwTypeData)[n] = 0; }
+                else { memcpy(mi->dwTypeData, i->text.data(), (size_t)n * 2); mi->dwTypeData[n] = 0; }
+                mi->cch = n;
+            } else mi->cch = len;
+        }
+    }
+    if (f & MIIM_FTYPE_) mi->fType = i->type & type_mask;
     if (f & MIIM_STATE_) mi->fState = i->state;
     if (f & MIIM_ID_) mi->wID = i->id;
     if (f & MIIM_SUBMENU_) mi->hSubMenu = menu_handle(i->sub);
     if (f & MIIM_CHECKMARKS_) { mi->hbmpChecked = i->checked; mi->hbmpUnchecked = i->unchecked; }
     if (f & MIIM_DATA_) mi->dwItemData = i->data;
     if (f & MIIM_BITMAP_) mi->hbmpItem = i->bmp;
-    if ((f & (MIIM_STRING_ | MIIM_TYPE_)) && !(i->type & (MF_BITMAP_ | MF_SEPARATOR_ | MF_OWNERDRAW_))) {
-        std::string a; if (ansi) { tt::A8 s((const WCHAR *)i->text.c_str()); a = s.c_str(); }
-        UINT len = ansi ? (UINT)a.size() : (UINT)i->text.size();
-        if (mi->dwTypeData && mi->cch) {
-            UINT n = len < mi->cch - 1 ? len : mi->cch - 1;
-            if (ansi) { memcpy(mi->dwTypeData, a.data(), n); ((char *)mi->dwTypeData)[n] = 0; }
-            else { memcpy(mi->dwTypeData, i->text.data(), (size_t)n * 2); mi->dwTypeData[n] = 0; }
-        }
-        mi->cch = len;
-    }
     return TRUE;
 }
 /* MENUITEMINFO: Windows takes the current size and the pre-Windows 2000 one without hbmpItem (80/72 bytes, 48/44 on
@@ -389,7 +422,7 @@ static BOOL mii_get(HMENU h, UINT pos, BOOL bypos, MII *mi, bool ansi)
     menu *m = get_menu(h);
     item *i = m ? find_item(m, pos, bypos) : nullptr;
     if (!i) { tt_set_last_error(1456); return FALSE; }
-    get_info(i, &t, ansi);
+    if (!get_info(i, &t, ansi)) return FALSE;
     t.cbSize = mi->cbSize;
     memcpy(mi, &t, mi->cbSize);
     return TRUE;
@@ -406,7 +439,7 @@ static WINAPI BOOL tt_InsertMenuItemW(HMENU h, UINT pos, BOOL bypos, const MII *
     menu *o = m; int k;
     if (bypos) at = pos < m->items.size() ? pos : m->items.size();
     else if (find_item(m, pos, false, &o, &k)) at = (size_t)k;
-    o->items.insert(o->items.begin() + (long)at, it);
+    o->items.insert(o->items.begin() + (long)insert_at(o, at), it);
     return TRUE;
 }
 static WINAPI BOOL tt_InsertMenuItemA(HMENU h, UINT pos, BOOL bypos, const MII *mi_)
@@ -420,7 +453,7 @@ static WINAPI BOOL tt_InsertMenuItemA(HMENU h, UINT pos, BOOL bypos, const MII *
     size_t at = bypos ? (pos < m->items.size() ? pos : m->items.size()) : m->items.size();
     menu *o = m; int k;
     if (!bypos && find_item(m, pos, false, &o, &k)) at = (size_t)k;
-    o->items.insert(o->items.begin() + (long)at, it);
+    o->items.insert(o->items.begin() + (long)insert_at(o, at), it);
     return TRUE;
 }
 static WINAPI BOOL tt_SetMenuItemInfoW(HMENU h, UINT pos, BOOL bypos, const MII *mi)

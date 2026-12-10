@@ -1956,12 +1956,18 @@ std::u16string expand_tabs(const std::u16string &s, int tabchars)
 }
 static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, void *params)
 {
-    (void)params;
-    if (!str || !rc) return 0;
-    std::u16string text = n < 0 ? std::u16string((const char16_t *)str) : std::u16string((const char16_t *)str, (size_t)n);
+    /* Windows' order (Wine user32:text test_DrawTextCalcRect): with a bad DC nothing else is looked at (wild
+     * string and rectangle pointers are fine, the last error stays), a count of 0 on a non-empty string answers
+     * the line height, then a DRAWTEXTPARAMS of the wrong size fails */
+    if (!str) return 0;
     TEXTMETRICW_ tm;
-    if (!tt_GetTextMetricsW(h, &tm)) return 0;
+    DWORD le = tt_get_last_error();
+    if (!tt_GetTextMetricsW(h, &tm)) { tt_set_last_error(le); return 0; }
     int lh = tm.tmHeight + ((fmt & 0x2000 /* DT_EXTERNALLEADING */) ? tm.tmExternalLeading : 0);
+    if (!rc) return 0;
+    if (str[0] && n == 0) return lh;
+    if (params && *(const UINT *)params != 20 /* sizeof(DRAWTEXTPARAMS) */) return 0;
+    std::u16string text = n < 0 ? std::u16string((const char16_t *)str) : std::u16string((const char16_t *)str, (size_t)n);
     int tabchars = (fmt & DT_TABSTOP) ? (int)((fmt >> 8) & 0xFF) : 8;
     if (tabchars <= 0) tabchars = 8;
     int maxw = rc->right - rc->left;

@@ -69,7 +69,7 @@ template <class T>
 inline T *ctl_state(HWND h)
 {
     tt_window *w = tt_window_get(h);
-    return w && w->extra ? *(T **)w->extra : nullptr;
+    return w && w->extra && w->ctl_attached ? *(T **)w->extra : nullptr;
 }
 
 template <class T>
@@ -83,9 +83,12 @@ inline T *ctl_attach(HWND h)
 {
     tt_window *w = tt_window_get(h);
     if (!w || !w->extra) return nullptr;
-    if (*(T **)w->extra) return *(T **)w->extra;
+    /* what a superclass procedure stored in the slot before the control saw the window is no state pointer
+     * (bug: it was taken for one: SetWindowLong(h, 0, 1) in a superclass's WM_NCCREATE crashed the control) */
+    if (w->ctl_attached && *(T **)w->extra) return *(T **)w->extra;
     T *s = new T();
     *(T **)w->extra = s;
+    w->ctl_attached = true;
     return s;
 }
 
@@ -93,7 +96,7 @@ template <class T>
 inline void ctl_detach(HWND h)
 {
     tt_window *w = tt_window_get(h);
-    if (!w || !w->extra) return;
+    if (!w || !w->extra || !w->ctl_attached) return;
     T *s = *(T **)w->extra;
     *(T **)w->extra = nullptr;
     if (s) {

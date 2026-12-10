@@ -509,6 +509,14 @@ static WINAPI BOOL tt_SetWindowPlacement(HWND h, const WINDOWPLACEMENT_ *p)
     return TRUE;
 }
 
+/* idx names size bytes of the window's extra memory that the program may touch. A STATIC keeps its own pointer
+ * in front once its procedure has seen the window: index 0 is ERROR_INVALID_INDEX there (Wine user32:static
+ * test_window_extra_data) */
+static bool extra_ok(const tt_window *w, int idx, size_t size)
+{
+    if (idx < 0 || (int64_t)idx + (int64_t)size > (int64_t)w->cls->wnd_extra) return false;
+    return !(w->extra_private && (size_t)idx < sizeof(void *));
+}
 static WINAPI LONG_PTR tt_GetWindowLongPtrW(HWND h, int idx)
 {
     tt_window *w = tt_window_get(h);
@@ -534,8 +542,8 @@ static WINAPI LONG_PTR tt_GetWindowLongPtrW(HWND h, int idx)
     case GWL_EXSTYLE: return (LONG)w->exstyle;
     case GWLP_USERDATA: return w->userdata;
     default:
-        if (idx >= 0 && (int64_t)idx + (int64_t)sizeof(LONG_PTR) <= (int64_t)w->cls->wnd_extra) { LONG_PTR v = 0; memcpy(&v, w->extra + idx, sizeof(LONG_PTR)); return v; }
-        if (idx >= 0 && (int64_t)idx + 4 <= (int64_t)w->cls->wnd_extra) { LONG v = 0; memcpy(&v, w->extra + idx, sizeof(LONG)); return v; }
+        if (extra_ok(w, idx, sizeof(LONG_PTR))) { LONG_PTR v = 0; memcpy(&v, w->extra + idx, sizeof(LONG_PTR)); return v; }
+        if (extra_ok(w, idx, 4)) { LONG v = 0; memcpy(&v, w->extra + idx, sizeof(LONG)); return v; }
         tt_set_last_error(1413); return 0;
     }
 }
@@ -543,7 +551,7 @@ static WINAPI LONG_PTR tt_GetWindowLongPtrW(HWND h, int idx)
  * installed it, as on Windows: typed characters reach it as UTF-16 or in the ANSI code page (bug: the
  * window kept its creating API's kind, an SetWindowLongPtrW subclass of an ANSI-made EDIT got ANSI
  * bytes, an SetWindowLongPtrA subclass of a runtime-made one UTF-16 codes) */
-LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode)
+LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, unsigned size)
 {
     tt_window *w = tt_window_get(h);
     if (!w && tt_xwin_owner(h, NULL)) {
@@ -624,8 +632,10 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode)
     }
     case GWLP_USERDATA: w->userdata = v; break;
     default:
-        if (idx >= 0 && (int64_t)idx + (int64_t)sizeof(LONG_PTR) <= (int64_t)w->cls->wnd_extra) memcpy(w->extra + idx, &v, sizeof(LONG_PTR));
-        else if (idx >= 0 && (int64_t)idx + 4 <= (int64_t)w->cls->wnd_extra) { LONG lv = (LONG)v; memcpy(w->extra + idx, &lv, sizeof(LONG)); }
+        /* SetWindowLong stores 4 bytes (bug: 8 on x64, the neighbouring LONG was zeroed); a bad index is an error */
+        if (size == sizeof(LONG_PTR) && extra_ok(w, idx, sizeof(LONG_PTR))) memcpy(w->extra + idx, &v, sizeof(LONG_PTR));
+        else if (extra_ok(w, idx, 4)) { LONG lv = (LONG)v; memcpy(w->extra + idx, &lv, sizeof(LONG)); }
+        else { tt_set_last_error(1413 /* ERROR_INVALID_INDEX */); return 0; }
         break;
     }
     return old;
@@ -643,8 +653,8 @@ static WINAPI LONG_PTR tt_GetWindowLongPtrA(HWND h, int idx)
 static WINAPI LONG tt_GetWindowLongA(HWND h, int idx) { return (LONG)tt_GetWindowLongPtrA(h, idx); }
 static WINAPI LONG_PTR tt_SetWindowLongPtrA(HWND h, int idx, LONG_PTR v) { return set_window_long(h, idx, v, false); }
 static WINAPI LONG tt_GetWindowLongW(HWND h, int i) { return (LONG)tt_GetWindowLongPtrW(h, i); }
-static WINAPI LONG tt_SetWindowLongW(HWND h, int i, LONG v) { return (LONG)set_window_long(h, i, v, true); }
-static WINAPI LONG tt_SetWindowLongA(HWND h, int i, LONG v) { return (LONG)set_window_long(h, i, v, false); }
+static WINAPI LONG tt_SetWindowLongW(HWND h, int i, LONG v) { return (LONG)set_window_long(h, i, v, true, 4); }
+static WINAPI LONG tt_SetWindowLongA(HWND h, int i, LONG v) { return (LONG)set_window_long(h, i, v, false, 4); }
 
 TT_EXPORTS("user32", user32_geom, TT_X(ShowOwnedPopups), TT_X(SetWindowTextW), TT_X(SetWindowTextA), TT_X(GetWindowTextW), TT_X(GetWindowTextA), TT_X(GetWindowTextLengthW),
     TT_X(GetWindowTextLengthA), TT_X(GetWindowRect), TT_X(GetClientRect), TT_X(ClientToScreen), TT_X(ScreenToClient), TT_X(MapWindowPoints),

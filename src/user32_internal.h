@@ -415,7 +415,7 @@ void set_active(tt_window *w);
 HWND set_capture(HWND h);
 void set_key_state(uint8_t vk, bool down);
 void set_title(tt_window *w, const WCHAR *t);
-LONG_PTR set_window_long(HWND h, int idx, LONG_PTR v, bool unicode);
+LONG_PTR set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, unsigned size = sizeof(LONG_PTR));   /* size: 4 for SetWindowLong */
 void set_zorder(tt_window *w, HWND after);
 extern int show_cursor_count;
 bool shown_on_screen(const tt_window *w);

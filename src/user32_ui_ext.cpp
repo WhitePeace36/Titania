@@ -968,7 +968,8 @@ static WINAPI DWORD tt_OemKeyScan(WORD wOemChar)
     if (!pM2w || !pVks || !pMvk) return (DWORD)-1;
     char ch = (char)(wOemChar & 0xFF);
     WCHAR wc = 0;
-    if (pM2w(1 /* CP_OEMCP */, 0, &ch, 1, &wc, 1) != 1) return (DWORD)-1;
+    /* as OemToCharBuffW converts: the control codes are glyphs and have no key (Wine user32:input test_OemKeyScan) */
+    if (pM2w(1 /* CP_OEMCP */, 0x1 | 0x4 /* MB_PRECOMPOSED | MB_USEGLYPHCHARS */, &ch, 1, &wc, 1) != 1) return (DWORD)-1;
     SHORT vk = pVks(wc);
     if (vk == -1) return (DWORD)-1;
     UINT sc = pMvk((UINT)(vk & 0xFF), 0 /* MAPVK_VK_TO_VSC */);

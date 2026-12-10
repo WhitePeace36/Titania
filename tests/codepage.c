@@ -346,12 +346,18 @@ static void test_charnext(void)
     CHECK(CharPrevExA(932, s, s + 1, 0) == s);
     CHECK(CharPrevExA(932, s, s, 0) == s);
     CHECK(CharPrevExA(1252, s, s + 3, 0) == s + 2);
-    CHECK(CharPrevExA(932, NULL, s, 0) == NULL);
-    /* the walk stops at a NUL */
+    /* Windows only looks backwards (Wine user32:wsprintf test_CharPrevA): start is never read, a NUL is no stop */
+    CHECK(CharPrevExA(932, NULL, s + 1, 0) == s);
+    CHECK(CharPrevExA(0, (const char *)1, s + 1, 0) == s);
+    CHECK(CharPrevExA(0, s, NULL, 0) == NULL);
+    CHECK(CharPrevExA(0, s + 1, s, 0) == s);             /* ptr before start: ptr */
     static const char z[] = "ab\0cd";
-    CHECK(CharPrevA(z, z + 5) == z + 2);
+    CHECK(CharPrevA(z, z + 5) == z + 4);
     CHECK(CharPrevA(z, z + 2) == z + 1);
-    CHECK(CharPrevExA(936, z, z + 5, 0) == z + 2);
+    CHECK(CharPrevExA(936, z, z + 5, 0) == z + 4);
+    static const char d[] = "\xa1" "A\xa1" "B\xa1\0C";  /* lead byte two back, even before a NUL: two bytes */
+    CHECK(CharPrevExA(936, d, d + 6, 0) == d + 4);
+    CHECK(CharPrevExA(936, d, d + 3, 0) == d + 2);
     /* a trail byte that looks like a lead byte: 82 82 is one character, 82 is the next lead */
     static const char t[] = "\x82\x82\x82\xa0";
     CHECK(CharPrevExA(932, t, t + 2, 0) == t);
@@ -708,8 +714,10 @@ static int test_ansi(UINT cp, const char *arg)
         strcpy(a, "\xe4x"); CHECK(CharToOemA(a, b) && !strcmp(b, "\x84x"));
         CHECK(OemToCharA(b, a) && !strcmp(a, "\xe4x"));
         strcpy(a, "\xe4\xe9"); CHECK(CharToOemBuffA(a, a, 1) && !memcmp(a, "\x84\xe9", 2));   /* in place, one byte */
-        CHECK(CharToOemW(L"\x00e4\x20ac", b) && !strcmp(b, "\x84?"));                       /* no euro sign in 850 */
+        CHECK(CharToOemW(L"\x00e4\x20ac", b) && !strcmp(b, "\x84_"));                       /* no euro sign in 850: '_' from the W function */
         WCHAR wo[4]; CHECK(OemToCharBuffW("\x84", wo, 1) && wo[0] == 0xe4);
+        CHECK(OemToCharBuffW("\x01", wo, 1) && wo[0] == 0x263a);                           /* glyphs for control codes, W only */
+        char ao[4] = { 0 }; CHECK(OemToCharBuffA("\x01", ao, 1) && ao[0] == 1);
         SetLastError(0xdeadbeef);
         CHECK(!CharToOemA(NULL, b) && GetLastError() == ERROR_INVALID_PARAMETER);
     }
