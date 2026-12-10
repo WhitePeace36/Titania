@@ -1027,10 +1027,11 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
         HANDLE hbm = nullptr;
         if (bih.biSize >= sizeof(BITMAPINFOHEADER_dc) && bih.biSize <= sz) {
             size_t clr = 0;
-            if (bih.biClrUsed) clr = (size_t)bih.biClrUsed * 4u;
+            bool clr_ok = true;
+            if (bih.biClrUsed) clr_ok = tt::checked_mul((size_t)bih.biClrUsed, (size_t)4u, &clr);
             else if (bih.biBitCount <= 8) clr = ((size_t)1u << bih.biBitCount) * 4u;
             else if (bih.biCompression == 3 /* BI_BITFIELDS */ && bih.biSize == 40) clr = 12u;
-            if (clr <= sz - bih.biSize) {
+            if (clr_ok && clr <= sz - bih.biSize) {
                 HDC hdc = create_dc(nullptr);
                 if (hdc) {
                     hbm = create_dib(hdc, p, 4 /* CBM_INIT */, p + bih.biSize + clr, p, 0 /* DIB_RGB_COLORS */);
@@ -1495,16 +1496,13 @@ public:
         }
         if (!matched) return OLE_E_BLANK_;
         STGMEDIUM_ stored{};
-        bool took_ownership = false;
+        bool converted_dib = false;
         if (fmt->cfFormat == 2 /* CF_BITMAP */ && med->tymed == 16 /* TYMED_GDI */ && med->u.hBitmap) {
             HANDLE dib = dib_from_bitmap(med->u.hBitmap);
             if (dib) {
                 stored.tymed = 1 /* TYMED_HGLOBAL */;
                 stored.u.hGlobal = dib;
-                if (release) {
-                    api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(med);
-                    took_ownership = true;
-                }
+                converted_dib = true;
             }
         }
         if (!stored.tymed) {
@@ -1516,7 +1514,7 @@ public:
         }
         MedBox *nb = new (std::nothrow) MedBox{ 1, stored };
         if (!nb) {
-            if (!release || took_ownership) api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&stored);
+            if (!release || converted_dib) api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(&stored);
             return E_OUTOFMEMORY;
         }
         matched = false;
@@ -1540,8 +1538,9 @@ public:
                 }
             }
         }
-        if (!matched) { if (release && !took_ownership) delete nb; else nb->release(); return OLE_E_BLANK_; }
+        if (!matched) { if (release && !converted_dib) delete nb; else nb->release(); return OLE_E_BLANK_; }
         if (drop) drop->release();
+        if (release && converted_dib) api<void (WINAPI *)(STGMEDIUM_ *)>("ole32", "ReleaseStgMedium")(med);
         notify_view(fmt->dwAspect);
         return S_OK;
     }

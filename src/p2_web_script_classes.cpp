@@ -5267,7 +5267,8 @@ public:
     }
     static FUNCDESC *alloc_dispatch_funcdesc(int idx)
     {
-        auto *fd = new FUNCDESC{};
+        auto *fd = new (std::nothrow) FUNCDESC{};
+        if (!fd) return nullptr;
         fd->memid = (MEMBERID)(0x60000000 + idx);
         fd->funckind = 4 /* FUNC_DISPATCH */;
         fd->invkind = 1 /* INVOKE_FUNC */;
@@ -5495,7 +5496,9 @@ public:
     HRESULT WINAPI GetTypeAttr(TYPEATTR **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
-        auto *a = new TYPEATTR{};
+        *pp = nullptr;
+        auto *a = new (std::nothrow) TYPEATTR{};
+        if (!a) return E_OUTOFMEMORY;
         a->guid = IID_IScriptTypeInfo_;
         a->lcid = lcid_;
         a->memidConstructor = -1;
@@ -6611,6 +6614,9 @@ static HRESULT script_invoke_host_global(const std::shared_ptr<ScriptRuntimeStat
             }
             return script_raise_error(st, sc, s_src, has_src, s_desc, has_desc, s_help, ei.dwHelpContext);
         }
+        if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
+        if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
+        if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
         return hr;
     }
     return S_OK;
@@ -6706,6 +6712,9 @@ static HRESULT script_put_host_global(const std::shared_ptr<ScriptRuntimeState> 
             if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
             return script_raise_error(st, sc, s_src, has_src, s_desc, has_desc, s_help, ei.dwHelpContext);
         }
+        if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
+        if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
+        if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
         return hr;
     }
     return S_OK;
@@ -7620,15 +7629,37 @@ static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr
                         lhs = script_trim(lhs.substr(0, lp));
                 }
                 size_t dot = lhs.find_last_of(u'.');
+                bool is_member_lhs = false;
+                std::u16string base_expr, pnm;
                 if (dot != std::u16string::npos && dot > 0 && dot + 1 < lhs.size()) {
+                    base_expr = script_trim(lhs.substr(0, dot));
+                    pnm = script_trim(lhs.substr(dot + 1));
+                    bool valid_pnm = !pnm.empty() && script_is_ident_start(pnm[0]);
+                    for (char16_t c : pnm) if (!script_is_ident_char(c)) { valid_pnm = false; break; }
+                    bool valid_base = !base_expr.empty();
+                    int par_depth = 0;
+                    bool in_q = false;
+                    for (char16_t c : base_expr) {
+                        if (c == u'"') { in_q = !in_q; continue; }
+                        if (in_q) continue;
+                        if (c == u'(') { par_depth++; continue; }
+                        if (c == u')') { if (par_depth > 0) par_depth--; else { valid_base = false; break; } continue; }
+                        if (par_depth == 0 && (c == u' ' || c == u'\t' || c == u',' || c == u';')) {
+                            valid_base = false;
+                            break;
+                        }
+                    }
+                    if (in_q || par_depth != 0) valid_base = false;
+                    is_member_lhs = valid_pnm && valid_base;
+                }
+                if (is_member_lhs) {
                     VARIANT base, vv;
                     tt_VariantInit(&base);
                     tt_VariantInit(&vv);
                     HRESULT hr = script_eval_expr(scope, st, rhs, &vv, depth + 1);
                     if (FAILED(hr)) { tt_VariantClear(&vv); return hr; }
-                    if (SUCCEEDED(script_eval_expr(scope, st, lhs.substr(0, dot), &base, depth + 1)) &&
-                        base.vt == VT_DISPATCH && base.pdispVal) {
-                        std::u16string pnm = script_trim(lhs.substr(dot + 1));
+                    if (SUCCEEDED(script_eval_expr(scope, st, base_expr, &base, depth + 1)) &&
+                        base.vt == VT_DISPATCH && base.pdispVal && probe_com_vtable(base.pdispVal, 7)) {
                         IDispatchEx_ *dex = nullptr;
                         WORD pf = is_set_stmt ? DISPATCH_PROPERTYPUTREF_ : DISPATCH_PROPERTYPUT_;
                         DISPID putid = -3 /* DISPID_PROPERTYPUT */;

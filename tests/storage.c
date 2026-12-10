@@ -1749,16 +1749,26 @@ static void test_monikers(void)
     IMoniker *plain = NULL;
     CreateFileMoniker(path(L"plain.zzqq"), &plain);
     if (plain) { CHECK_HR(BindMoniker(plain, 0, &IID_IUnknown, (void **)&obj), MK_E_INVALIDEXTENSION); IMoniker_Release(plain); }
-    /* BindToStorage: the compound file itself */
+    /* BindToStorage: default bind ctx lacks STGM_SHARE_* (STG_E_INVALIDFLAG),
+     * explicit share flags open the compound file itself. */
     IMoniker *sm = NULL;
     CreateFileMoniker(path(L"ole.stg"), &sm);
     if (sm) {
         IStorage *stg = NULL;
-        CHECK_HR(IMoniker_BindToStorage(sm, bc, NULL, &IID_IStorage, (void **)&stg), S_OK);
-        if (stg) {
-            CHECK_HR(ReadClassStg(stg, &c), S_OK);
-            CHECK(IsEqualGUID(&c, &CLSID_TestDoc));
-            IStorage_Release(stg);
+        CHECK_HR(IMoniker_BindToStorage(sm, bc, NULL, &IID_IStorage, (void **)&stg), STG_E_INVALIDFLAG);
+        CHECK(!stg);
+        IBindCtx *sbc = NULL;
+        CHECK_HR(CreateBindCtx(0, &sbc), S_OK);
+        if (sbc) {
+            BIND_OPTS bo = { sizeof(bo), 0, STGM_READ | STGM_SHARE_DENY_WRITE, 0 };
+            CHECK_HR(IBindCtx_SetBindOptions(sbc, &bo), S_OK);
+            CHECK_HR(IMoniker_BindToStorage(sm, sbc, NULL, &IID_IStorage, (void **)&stg), S_OK);
+            if (stg) {
+                CHECK_HR(ReadClassStg(stg, &c), S_OK);
+                CHECK(IsEqualGUID(&c, &CLSID_TestDoc));
+                IStorage_Release(stg);
+            }
+            IBindCtx_Release(sbc);
         }
         IMoniker_Release(sm);
     }

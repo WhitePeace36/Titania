@@ -729,7 +729,7 @@ static void test_msxml_old_and_msi(void)
             CHECK(doc->lpVtbl->get_root(doc, &root) == S_OK && root != NULL);
             if (root) {
                 BSTR tag = NULL;
-                CHECK(root->lpVtbl->get_tagName(root, &tag) == S_OK && tag && wcscmp(tag, L"root") == 0);
+                CHECK(root->lpVtbl->get_tagName(root, &tag) == S_OK && tag && wcscmp(tag, L"ROOT") == 0);
                 SysFreeString(tag);
                 BSTR aid = SysAllocString(L"id");
                 VARIANT av; VariantInit(&av);
