@@ -337,6 +337,19 @@ SOURCE_BASELINE: Dict[Tuple[str, str, str], str] = {
         "Verified-safe macro: TT_COLD_FN callee has noinline/cold/used and full caller-saved + memory clobbers",
     ("inline-asm-call-clobbers", "src/vcruntime.cpp", "peek_word"):
         "Verified-safe helper: calls pure-asm tt_peek_word (not guest/C++ code) with explicit memory clobber; intentionally inline to avoid XMM6-15 spills",
+    # Check 20: Verified Windows/Wine parity sites where *out MUST remain untouched on E_INVALIDARG
+    ("com-outparam-stale-on-fail", "src/audio.cpp", "MMDevice::OpenPropertyStore:out"):
+        "Verified Windows/Wine parity: IMMDevice::OpenPropertyStore leaves *ppProperties untouched on invalid stgmAccess (E_INVALIDARG)",
+    ("com-outparam-stale-on-fail", "src/fusion.cpp", "tt_CreateAssemblyNameObject:ppAssemblyNameObj"):
+        "Verified Windows/Wine parity: CreateAssemblyNameObject leaves *ppAssemblyNameObj untouched on E_INVALIDARG (fusion Wine conformance)",
+    ("com-outparam-stale-on-fail", "src/fusion.cpp", "tt_CreateAssemblyEnum:pEnum"):
+        "Verified Windows/Wine parity: CreateAssemblyEnum leaves *pEnum untouched on E_INVALIDARG (fusion Wine conformance)",
+    ("com-outparam-stale-on-fail", "src/p4_com_classes.cpp", "DxDiagContainerObj::GetChildContainer:ppInstance"):
+        "Verified Windows/Wine parity: IDxDiagContainer::GetChildContainer leaves *ppInstance untouched on E_INVALIDARG",
+    ("com-outparam-stale-on-fail", "src/urlmon.cpp", "tt_CreateAsyncBindCtxEx:ppBC"):
+        "Verified Windows/Wine parity: CreateAsyncBindCtxEx leaves *ppBC untouched on E_INVALIDARG (urlmon Wine conformance)",
+    ("com-outparam-stale-on-fail", "src/urlmon.cpp", "tt_CreateAsyncBindCtx:ppBC"):
+        "Verified Windows/Wine parity: CreateAsyncBindCtx leaves *ppBC untouched on E_INVALIDARG (urlmon Wine conformance)",
 }
 
 # Verified intentional nullptr tombstones in TT_EXPORTS (hiding msvcrt exports from ucrtbase)
