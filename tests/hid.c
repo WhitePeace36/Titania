@@ -416,6 +416,8 @@ static void test_hidd(void)
     HIDD_ATTRIBUTES a = { sizeof a };
     CHECK(HidD_GetAttributes(h, &a) && a.VendorID == 0x054c && a.ProductID == 0x0ce6 && a.VersionNumber == 0x0100 && a.Size == sizeof a);
     SetLastError(0xdeadbeef);
+    CHECK(!HidD_GetAttributes(h, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
     CHECK(!HidD_GetAttributes(INVALID_HANDLE_VALUE, &a) && GetLastError() == ERROR_INVALID_HANDLE);
     HANDLE file = CreateFileW(L"hid_test.tmp", GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
     SetLastError(0xdeadbeef);
@@ -442,7 +444,13 @@ static void test_hidd(void)
 
     /* HidD_GetPreparsedData / HidD_FreePreparsedData */
     PHIDP_PREPARSED_DATA pp = NULL;
+    SetLastError(0xdeadbeef);
+    CHECK(!HidD_GetPreparsedData(h, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(HidD_GetPreparsedData(h, &pp) && pp && !memcmp(pp, "HidP KDR", 8));
+    SetLastError(0xdeadbeef);
+    CHECK(!HidD_FreePreparsedData((PHIDP_PREPARSED_DATA)(intptr_t)-1) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!HidD_FreePreparsedData(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
     CHECK(!HidD_GetPreparsedData(file, &pp) && GetLastError() == ERROR_INVALID_FUNCTION);
     CHECK(HidD_FreePreparsedData(pp));
@@ -692,6 +700,16 @@ static void test_hidp(void)
     CHECK(caps.NumberOutputButtonCaps == 1 && caps.NumberOutputValueCaps == 0 && caps.NumberOutputDataIndices == 4);
     CHECK(caps.NumberFeatureButtonCaps == 0 && caps.NumberFeatureValueCaps == 1 && caps.NumberFeatureDataIndices == 1);
     CHECK(HidP_GetCaps((PHIDP_PREPARSED_DATA)junk, &caps) == HIDP_STATUS_INVALID_PREPARSED_DATA);
+    CHECK(HidP_GetCaps(NULL, &caps) == HIDP_STATUS_INVALID_PREPARSED_DATA);
+    CHECK(HidP_GetCaps((PHIDP_PREPARSED_DATA)(intptr_t)-1, &caps) == HIDP_STATUS_INVALID_PREPARSED_DATA);
+    CHECK(HidP_GetCaps(pp, NULL) == (NTSTATUS)0xC000000D);
+    {
+        ULONG uv = 0; LONG sv = 0;
+        CHECK(HidP_GetUsageValue(HidP_Input, 1, 0, 0x30, &uv, pp, NULL, 5) == HIDP_STATUS_INVALID_REPORT_LENGTH);
+        CHECK(HidP_GetUsageValue(HidP_Input, 1, 0, 0x30, NULL, pp, junk, 5) == (NTSTATUS)0xC000000D);
+        CHECK(HidP_GetScaledUsageValue(HidP_Input, 1, 0, 0x30, &sv, pp, NULL, 5) == HIDP_STATUS_INVALID_REPORT_LENGTH);
+        CHECK(HidP_GetScaledUsageValue(HidP_Input, 1, 0, 0x30, NULL, pp, junk, 5) == (NTSTATUS)0xC000000D);
+    }
 
     /* HidP_GetButtonCaps */
     HIDP_BUTTON_CAPS bc[4]; USHORT n = 4;

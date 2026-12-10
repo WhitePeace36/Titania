@@ -420,7 +420,29 @@ struct Filter {
     UCHAR report_id = 0;
 };
 
-bool pp_valid(const void *p) { return p && !memcmp(((const Preparsed *)p)->magic, "HidP KDR", 8); }
+bool safe_read_range(const void *p, size_t n)
+{
+    if (!p) return false;
+    if (!n) return true;
+    uintptr_t start = (uintptr_t)p;
+    if (n > ~(uintptr_t)0 - start) return false;
+    uintptr_t end = start + n - 1;
+    uint8_t b = 0;
+    for (uintptr_t cur = start; ; ) {
+        if (!tt_peek_u8((const void *)cur, &b)) return false;
+        uintptr_t next = (cur | 0xFFFu) + 1;
+        if (next <= cur || next > end) break;
+        cur = next;
+    }
+    return tt_peek_u8((const void *)end, &b);
+}
+
+bool pp_valid(const void *p)
+{
+    if (!safe_read_range(p, 8)) return false;
+    if (memcmp(((const Preparsed *)p)->magic, "HidP KDR", 8) != 0) return false;
+    return safe_read_range(p, offsetof(Preparsed, caps));
+}
 
 NTSTATUS caps_range(void *pd, int type, ULONG report_len, ValueCaps **b, ValueCaps **e)
 {
@@ -542,6 +564,7 @@ template <typename F> void each_pressed(const ValueCaps *c, const uint8_t *repor
 static WINAPI NTSTATUS tt_HidP_GetCaps(void *pd, HIDP_CAPS *caps)
 {
     if (!pp_valid(pd)) return HIDP_INVALID_PREPARSED_DATA;
+    if (!caps) return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
     Preparsed *p = (Preparsed *)pd;
     memset(caps, 0, sizeof *caps);
     caps->Usage = p->usage; caps->UsagePage = p->usage_page;
@@ -573,9 +596,8 @@ static void fill_range(CapsRange *r, const ValueCaps *c)
 }
 static WINAPI NTSTATUS tt_HidP_GetSpecificButtonCaps(int type, USAGE page, USHORT coll, USAGE usage, HIDP_BUTTON_CAPS *caps, USHORT *count, void *pd)
 {
-    Filter f; f.buttons = true; f.usage_page = page | USAGE_ANY; f.collection = coll; f.usage = usage | USAGE_ANY;
-    if (!page) f.usage_page = USAGE_ANY;
-    if (!usage) f.usage = USAGE_ANY;
+    if (!count || (*count && !caps)) return (NTSTATUS)0xC000000D;
+    Filter f; f.buttons = true; f.usage_page = page ? page : USAGE_ANY; f.collection = coll; f.usage = usage ? usage : USAGE_ANY;
     return enum_caps(pd, type, 0, f, count, [&](const ValueCaps *c) {
         HIDP_BUTTON_CAPS *d = caps++;
         memset(d, 0, sizeof *d);
@@ -591,6 +613,7 @@ static WINAPI NTSTATUS tt_HidP_GetButtonCaps(int type, HIDP_BUTTON_CAPS *caps, U
 { return tt_HidP_GetSpecificButtonCaps(type, 0, 0, 0, caps, count, pd); }
 static WINAPI NTSTATUS tt_HidP_GetSpecificValueCaps(int type, USAGE page, USHORT coll, USAGE usage, HIDP_VALUE_CAPS *caps, USHORT *count, void *pd)
 {
+    if (!count || (*count && !caps)) return (NTSTATUS)0xC000000D;
     Filter f; f.values = true; f.usage_page = page ? page : USAGE_ANY; f.collection = coll; f.usage = usage ? usage : USAGE_ANY;
     return enum_caps(pd, type, 0, f, count, [&](const ValueCaps *c) {
         HIDP_VALUE_CAPS *d = caps++;
@@ -615,6 +638,7 @@ static WINAPI NTSTATUS tt_HidP_GetValueCaps(int type, HIDP_VALUE_CAPS *caps, USH
 static WINAPI NTSTATUS tt_HidP_GetLinkCollectionNodes(HIDP_LINK_COLLECTION_NODE *nodes, ULONG *len, void *pd)
 {
     if (!pp_valid(pd)) return HIDP_INVALID_PREPARSED_DATA;
+    if (!len || (*len && !nodes)) return (NTSTATUS)0xC000000D;
     Preparsed *p = (Preparsed *)pd;
     ULONG cap = *len, n = *len = p->number_link_collection_nodes;
     if (cap < n) return HIDP_BUFFER_TOO_SMALL;
@@ -639,15 +663,17 @@ static NTSTATUS read_value(const ValueCaps *c, USAGE usage, const uint8_t *repor
 }
 static WINAPI NTSTATUS tt_HidP_GetUsageValue(int type, USAGE page, USHORT coll, USAGE usage, ULONG *value, void *pd, char *report, ULONG len)
 {
-    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
+    if (!value) return (NTSTATUS)0xC000000D;
     Filter f; f.values = true; f.usage_page = page; f.collection = coll; f.usage = usage; f.report_id = (UCHAR)report[0];
     USHORT count = 1;
     return enum_caps(pd, type, len, f, &count, [&](const ValueCaps *c) { uint32_t v = 0; NTSTATUS s = read_value(c, usage, (uint8_t *)report, len, &v); *value = v; return s; });
 }
 static WINAPI NTSTATUS tt_HidP_GetScaledUsageValue(int type, USAGE page, USHORT coll, USAGE usage, LONG *value, void *pd, char *report, ULONG len)
 {
+    if (!value) return (NTSTATUS)0xC000000D;
     *value = 0;
-    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
     Filter f; f.values = true; f.usage_page = page; f.collection = coll; f.usage = usage; f.report_id = (UCHAR)report[0];
     USHORT count = 1;
     return enum_caps(pd, type, len, f, &count, [&](const ValueCaps *c) {
@@ -664,7 +690,8 @@ static WINAPI NTSTATUS tt_HidP_GetScaledUsageValue(int type, USAGE page, USHORT 
 }
 static WINAPI NTSTATUS tt_HidP_GetUsageValueArray(int type, USAGE page, USHORT coll, USAGE usage, char *buf, USHORT buf_len, void *pd, char *report, ULONG len)
 {
-    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
+    if (buf_len && !buf) return (NTSTATUS)0xC000000D;
     Filter f; f.values = true; f.array = true; f.usage_page = page; f.collection = coll; f.usage = usage; f.report_id = (UCHAR)report[0];
     USHORT count = 1;
     return enum_caps(pd, type, len, f, &count, [&](const ValueCaps *c) {
@@ -683,14 +710,14 @@ static NTSTATUS write_value(const ValueCaps *c, USAGE usage, uint8_t *report, UL
 }
 static WINAPI NTSTATUS tt_HidP_SetUsageValue(int type, USAGE page, USHORT coll, USAGE usage, ULONG value, void *pd, char *report, ULONG len)
 {
-    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
     Filter f; f.values = true; f.usage_page = page; f.collection = coll; f.usage = usage; f.report_id = (UCHAR)report[0];
     USHORT count = 1;
     return enum_caps(pd, type, len, f, &count, [&](const ValueCaps *c) { return write_value(c, usage, (uint8_t *)report, len, value); });
 }
 static WINAPI NTSTATUS tt_HidP_SetScaledUsageValue(int type, USAGE page, USHORT coll, USAGE usage, LONG value, void *pd, char *report, ULONG len)
 {
-    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
     Filter f; f.values = true; f.usage_page = page; f.collection = coll; f.usage = usage; f.report_id = (UCHAR)report[0];
     USHORT count = 1;
     return enum_caps(pd, type, len, f, &count, [&](const ValueCaps *c) {
@@ -706,7 +733,8 @@ static WINAPI NTSTATUS tt_HidP_SetScaledUsageValue(int type, USAGE page, USHORT 
 }
 static WINAPI NTSTATUS tt_HidP_SetUsageValueArray(int type, USAGE page, USHORT coll, USAGE usage, char *buf, USHORT buf_len, void *pd, char *report, ULONG len)
 {
-    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
+    if (buf_len && !buf) return (NTSTATUS)0xC000000D;
     Filter f; f.values = true; f.array = true; f.usage_page = page; f.collection = coll; f.usage = usage; f.report_id = (UCHAR)report[0];
     USHORT count = 1;
     return enum_caps(pd, type, len, f, &count, [&](const ValueCaps *c) {
@@ -719,7 +747,8 @@ static WINAPI NTSTATUS tt_HidP_SetUsageValueArray(int type, USAGE page, USHORT c
 
 static WINAPI NTSTATUS tt_HidP_GetUsages(int type, USAGE page, USHORT coll, USAGE *usages, ULONG *n, void *pd, char *report, ULONG len)
 {
-    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
+    if (!n || (*n && !usages)) return (NTSTATUS)0xC000000D;
     Filter f; f.buttons = true; f.usage_page = page; f.collection = coll; f.report_id = (UCHAR)report[0];
     USHORT limit = 0xffff;
     ULONG cap = *n, got = 0;
@@ -733,7 +762,8 @@ static WINAPI NTSTATUS tt_HidP_GetUsages(int type, USAGE page, USHORT coll, USAG
 }
 static WINAPI NTSTATUS tt_HidP_GetUsagesEx(int type, USHORT coll, USAGE_AND_PAGE *usages, ULONG *n, void *pd, char *report, ULONG len)
 {
-    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
+    if (!n || (*n && !usages)) return (NTSTATUS)0xC000000D;
     Filter f; f.buttons = true; f.collection = coll; f.report_id = (UCHAR)report[0];
     USHORT limit = 0xffff;
     ULONG cap = *n, got = 0;
@@ -774,7 +804,8 @@ static NTSTATUS set_button(const ValueCaps *c, USAGE usage, uint8_t *report, ULO
 }
 static WINAPI NTSTATUS tt_HidP_SetUsages(int type, USAGE page, USHORT coll, USAGE *usages, ULONG *n, void *pd, char *report, ULONG len)
 {
-    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
+    if (!n || (*n && !usages)) return (NTSTATUS)0xC000000D;
     bool found = false;
     for (ULONG i = 0; i < *n; i++) {
         Filter f; f.buttons = true; f.usage_page = page; f.collection = coll; f.usage = usages[i]; f.report_id = (UCHAR)report[0];
@@ -786,7 +817,8 @@ static WINAPI NTSTATUS tt_HidP_SetUsages(int type, USAGE page, USHORT coll, USAG
 }
 static WINAPI NTSTATUS tt_HidP_UnsetUsages(int type, USAGE page, USHORT coll, USAGE *usages, ULONG *n, void *pd, char *report, ULONG len)
 {
-    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
+    if (!n || (*n && !usages)) return (NTSTATUS)0xC000000D;
     bool found = false;
     for (ULONG i = 0; i < *n; i++) {
         Filter f; f.buttons = true; f.usage_page = page; f.collection = coll; f.usage = usages[i]; f.report_id = (UCHAR)report[0];
@@ -817,7 +849,7 @@ static WINAPI ULONG tt_HidP_MaxDataListLength(int type, void *pd)
 }
 static WINAPI NTSTATUS tt_HidP_InitializeReportForID(int type, UCHAR id, void *pd, char *report, ULONG len)
 {
-    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
     ValueCaps *c, *e;
     NTSTATUS st = caps_range(pd, type, len, &c, &e);
     if (st != HIDP_SUCCESS) return st;
@@ -829,7 +861,8 @@ static WINAPI NTSTATUS tt_HidP_InitializeReportForID(int type, UCHAR id, void *p
 }
 static WINAPI NTSTATUS tt_HidP_GetData(int type, HIDP_DATA *data, ULONG *n, void *pd, char *report, ULONG len)
 {
-    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
+    if (!n || (*n && !data)) return (NTSTATUS)0xC000000D;
     Filter f; f.report_id = (UCHAR)report[0];
     USHORT limit = 0xffff;
     ULONG cap = *n, got = 0;
@@ -860,7 +893,8 @@ static WINAPI NTSTATUS tt_HidP_GetData(int type, HIDP_DATA *data, ULONG *n, void
 }
 static WINAPI NTSTATUS tt_HidP_SetData(int type, HIDP_DATA *data, ULONG *n, void *pd, char *report, ULONG len)
 {
-    if (!len) return HIDP_INVALID_REPORT_LENGTH;
+    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
+    if (!n || (*n && !data)) return (NTSTATUS)0xC000000D;
     ULONG i;
     NTSTATUS st = HIDP_SUCCESS;
     for (i = 0; i < *n; i++) {
@@ -892,6 +926,7 @@ static WINAPI NTSTATUS tt_HidP_SetData(int type, HIDP_DATA *data, ULONG *n, void
 }
 static WINAPI NTSTATUS tt_HidP_UsageListDifference(USAGE *prev, USAGE *cur, USAGE *brk, USAGE *make, ULONG len)
 {
+    if (len && (!prev || !cur || !brk || !make)) return (NTSTATUS)0xC000000D;
     auto has = [len](const USAGE *l, USAGE u) { for (ULONG i = 0; i < len && l[i]; i++) if (l[i] == u) return true; return false; };
     ULONG nb = 0, nm = 0;
     for (ULONG i = 0; i < len && prev[i]; i++) if (!has(cur, prev[i])) brk[nb++] = prev[i];
@@ -918,7 +953,7 @@ static WINAPI NTSTATUS tt_HidP_GetExtendedAttributes(int type, USHORT index, voi
         if (caps_used(c) && index >= c->data_index_min && index <= c->data_index_max) break;
     if (c == e) return HIDP_DATA_INDEX_NOT_FOUND;
     const ULONG head = offsetof(HIDP_EXTENDED_ATTRIBUTES, Data);
-    if (!len || *len < head) return HIDP_BUFFER_TOO_SMALL;
+    if (!len || *len < head || !a) return HIDP_BUFFER_TOO_SMALL;
     unsigned n = 0;
     while (n < 4 && c->unknown_tokens[n * 2]) n++;
     unsigned fit = std::min<unsigned>(n, (*len - head) / sizeof(HIDP_UNKNOWN_TOKEN));
@@ -1126,6 +1161,7 @@ static uint32_t fnv(const char *s) { uint32_t h = 2166136261u; for (; *s; s++) h
 
 static tt_hid_dev *scan_one(const char *sysname)
 {
+    if (!exists(std::string(root_dev) + "/" + sysname)) return nullptr;
     std::string cls = std::string(root_sys) + "/" + sysname;
     char real[PATH_MAX];
     if (!realpath((cls + "/device").c_str(), real)) return nullptr;
@@ -1231,7 +1267,8 @@ int tt_hid_refresh(void)
     probes.reserve(names.size());
     for (auto &n : names) {
         char real[PATH_MAX];
-        if (realpath((std::string(root_sys) + "/" + n + "/device").c_str(), real))
+        if (exists(std::string(root_dev) + "/" + n) &&
+            realpath((std::string(root_sys) + "/" + n + "/device").c_str(), real))
             probes.push_back({ n, real });
     }
     std::vector<bool> seen;
@@ -1662,11 +1699,12 @@ static BOOL hidd_ioctl(HANDLE file, DWORD code, void *in, DWORD in_len, void *ou
 static WINAPI void tt_HidD_GetHidGuid(GUID *g)
 {
     static const GUID hid = { 0x4D1E55B2, 0xF16F, 0x11CF, { 0x88, 0xCB, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30 } };
-    *g = hid;
+    if (g) *g = hid;
 }
 struct HIDD_ATTRIBUTES { ULONG Size; USHORT VendorID, ProductID, VersionNumber; };
 static WINAPI BOOLEAN tt_HidD_GetAttributes(HANDLE file, HIDD_ATTRIBUTES *a)
 {
+    if (!a) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::Ref o = hid_handle(file);
     if (!o) return FALSE;
     tt_hid_dev *d = tt_hid_get(o->u.file.hid->dev);
@@ -1675,6 +1713,7 @@ static WINAPI BOOLEAN tt_HidD_GetAttributes(HANDLE file, HIDD_ATTRIBUTES *a)
 }
 static WINAPI BOOLEAN tt_HidD_GetPreparsedData(HANDLE file, void **pd)
 {
+    if (!pd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::Ref o = hid_handle(file);
     if (!o) return FALSE;
     tt_hid_coll *c = &tt_hid_get(o->u.file.hid->dev)->coll[o->u.file.hid->coll];
@@ -1708,14 +1747,14 @@ static WINAPI BOOLEAN tt_HidD_GetMsGenreDescriptor(HANDLE f, void *b, ULONG n) {
 struct HIDD_CONFIGURATION { void *cookie; HID_DRIVER_CONFIG cfg; };
 static WINAPI BOOLEAN tt_HidD_GetConfiguration(HANDLE f, HIDD_CONFIGURATION *c, ULONG n)
 {
-    if (n != sizeof *c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!c || n != sizeof *c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!hidd_ioctl(f, IOCTL_HID_GET_DRIVER_CONFIG, NULL, 0, &c->cfg, sizeof c->cfg)) return FALSE;
     c->cookie = (void *)&tt_HidD_GetConfiguration;   /* hid.dll's mark: Set takes only what Get filled */
     return TRUE;
 }
 static WINAPI BOOLEAN tt_HidD_SetConfiguration(HANDLE f, HIDD_CONFIGURATION *c, ULONG n)
 {
-    if (n != sizeof *c || c->cookie != (void *)&tt_HidD_GetConfiguration || c->cfg.Size != sizeof c->cfg) {
+    if (!c || n != sizeof *c || c->cookie != (void *)&tt_HidD_GetConfiguration || c->cfg.Size != sizeof c->cfg) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
     return hidd_ioctl(f, IOCTL_HID_SET_DRIVER_CONFIG, &c->cfg, sizeof c->cfg, NULL, 0);
