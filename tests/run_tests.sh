@@ -10,30 +10,42 @@
 #                                    in $B/test-logs/), one line of skipped tests and the counts; all in test-logs/run.log
 #   TITANIA_TEST_ONLY=regex ...      run only the run() tests whose name matches (grep -E), e.g. 'hello|^crt ', with
 #                                    only their setup and skips (want/picked below; make check-affected computes it)
+#   TITANIA_TEST_MAYBE_NONE=1 ...    a filter that selects nothing is no failure (make check-affected: a change may have
+#                                    no test on this architecture)
 #   TITANIA_TEST_JOBS=N ...          N tests at a time (default 1: serial); docs/arch/testing.md "Parallel test runner"
 cd "$(dirname "$0")/.." || exit 1
 B=${TITANIA_TEST_BUILD:-build}; T=$B/tests; RT=$B/titania   # build32: the 32-bit runtime and tests
 PAD32=; [ "$B" = build32 ] && PAD32=1   # tests/fake_pad.py writes the 32-bit input_event layout
 pass=0; fail=0; skip=0
-# quiet mode: the runner runs again in the foreground with its whole output in $LOGS/run.log (never as an async
-# job: a non-interactive shell starts those with SIGINT/SIGQUIT ignored, for every test); a background reader
-# passes on only failures, skips and the counts
+# One run per build directory (two would share its test-logs): this shell holds the lock and runs the runner again in
+# the foreground (never as an async job: a non-interactive shell starts those with SIGINT/SIGQUIT ignored, for every
+# test). Only this shell has the lock's descriptor, so that it ends with it, however it ends; the inner run then goes too.
+# Quiet mode: the inner run's output goes to $LOGS/run.log and a background reader passes on only failures, skips and
+# the counts.
 LOGS=$PWD/$B/test-logs
-if [ -n "$TITANIA_TEST_QUIET" ] && [ "$TITANIA_TEST_QUIET" != 0 ] && [ -z "$TT_QUIET_RUN" ]; then
-    mkdir -p "$LOGS" && rm -f "$LOGS"/*.log "$LOGS/.reader" && : >"$LOGS/run.log" || exit 1
-    { tail -n +1 -s 0.2 -f "$LOGS/run.log" & echo $! >"$LOGS/.reader"; } | awk -v rl="$B/test-logs/run.log" '
+if [ -z "$TT_RUN_LOCKED" ]; then
+    mkdir -p "$LOGS" && exec 9>"$LOGS/.lock" || exit 1
+    flock -n 9 || { echo "run_tests.sh: another test run is using $LOGS (one at a time per build directory)" >&2; exit 3; }
+    export TT_RUN_LOCKED=1
+    if [ -z "$TITANIA_TEST_QUIET" ] || [ "$TITANIA_TEST_QUIET" = 0 ]; then
+        setpriv --pdeathsig TERM sh tests/run_tests.sh "$@" 9>&-
+        exit $?
+    fi
+    rm -f "$LOGS"/*.log "$LOGS/.pipe" && : >"$LOGS/run.log" && mkfifo "$LOGS/.pipe" || exit 1
+    tail --pid=$$ -n +1 -s 0.2 -f "$LOGS/run.log" >"$LOGS/.pipe" 9>&- &
+    tailpid=$!
+    awk -v rl="$B/test-logs/run.log" '
         /^  FAIL  / { print; f = 1; fflush(); next }
         /^  SKIP  / { n = substr($0, 9); sub(/ \(.*/, "", n); sk = sk (sk == "" ? "" : ", ") n; f = 0; next }
         /^== [0-9]+ passed, / { if (sk != "") print "  SKIP  " sk " (why: " rl ")"; print; f = 0; fflush(); next }
         /^(ERROR|WARNING): / { print; f = 0; fflush(); next }
         f && /^        / { print; fflush(); next }
-        { f = 0 }' &
-    qa=$!
-    stop_reader() { i=0; while [ ! -s "$LOGS/.reader" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
-        kill "$(cat "$LOGS/.reader")" 2>/dev/null; wait $qa; rm -f "$LOGS/.reader"; }
-    trap 'stop_reader; exit 130' INT TERM
-    TT_QUIET_RUN=1 sh tests/run_tests.sh "$@" >"$LOGS/run.log" 2>&1; rc=$?
-    sleep 0.5; stop_reader   # the reader drains the last lines first
+        { f = 0 }' <"$LOGS/.pipe" 9>&- &
+    awkpid=$!
+    trap 'kill $tailpid $awkpid 2>/dev/null; exit 130' INT TERM
+    TT_QUIET_RUN=1 setpriv --pdeathsig TERM sh tests/run_tests.sh "$@" >"$LOGS/run.log" 2>&1 9>&-; rc=$?
+    sleep 0.5   # the reader drains the last lines first
+    kill $tailpid; wait $awkpid
     [ $rc = 0 ] || echo "   full output: $LOGS/run.log"
     exit $rc
 fi
@@ -1919,5 +1931,5 @@ par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
 echo "== $pass passed, $fail failed, $skip skipped"
 # a filter that matches nothing is a mistake, not a pass
-if [ -n "$TITANIA_TEST_ONLY" ] && [ $((pass + fail + skip)) -eq 0 ]; then echo "TITANIA_TEST_ONLY selected no test"; exit 2; fi
+if [ -n "$TITANIA_TEST_ONLY" ] && [ -z "$TITANIA_TEST_MAYBE_NONE" ] && [ $((pass + fail + skip)) -eq 0 ]; then echo "TITANIA_TEST_ONLY selected no test"; exit 2; fi
 [ $fail -eq 0 ]

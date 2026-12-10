@@ -933,7 +933,7 @@ CA_QUIET := $(if $(filter command line,$(origin QUIET)),$(filter-out 0,$(QUIET))
 check-affected: check-tlb
 	@sel=$$(python3 -I tests/affected.py --base '$(BASE)') || exit 1; [ "$$sel" = NONE ] && exit 0; \
 	$(MAKE) --no-print-directory $(if $(CA_QUIET),QUIET=1) runtime test-bins || exit 1; [ "$$sel" = FULL ] && sel=; \
-	r=0; TITANIA_TEST_BUILD=$(BUILD) TITANIA_TEST_JOBS=$(TEST_JOBS) TITANIA_TEST_ONLY="$$sel" $(if $(CA_QUIET),TITANIA_TEST_QUIET=1 )./tests/run_tests.sh || r=1; \
+	r=0; TITANIA_TEST_BUILD=$(BUILD) TITANIA_TEST_JOBS=$(TEST_JOBS) TITANIA_TEST_ONLY="$$sel" TITANIA_TEST_MAYBE_NONE=1 $(if $(CA_QUIET),TITANIA_TEST_QUIET=1 )./tests/run_tests.sh || r=1; \
 	[ -n "$$sel" ] || $(MAKE) --no-print-directory check-cc || r=1; exit $$r
 check32-affected:
 	$(MAKE) ARCH=i386 TEST_JOBS=$(TEST_JOBS) check-affected
