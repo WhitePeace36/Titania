@@ -694,8 +694,9 @@ static WINAPI BOOL tt_SetConsoleTitleW(const WCHAR *t)
 }
 static WINAPI BOOL tt_SetConsoleTitleA(const char *t)
 {
-    if (!t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::vector<WCHAR> w = from_ansi(t, strlen(t));
+    size_t len = 0;
+    if (!t || !tt_safe_cstrnlen(t, 65536, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::vector<WCHAR> w = from_ansi(t, len);
     w.push_back(0);
     return tt_SetConsoleTitleW(w.data());
 }

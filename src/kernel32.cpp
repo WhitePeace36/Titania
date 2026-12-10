@@ -846,8 +846,8 @@ static WINAPI WCHAR tt_RtlDowncaseUnicodeChar(WCHAR c) { return tt_downcase16_ho
 static WINAPI LPWSTR tt_CharUpperW(LPWSTR s) { if ((uintptr_t)s >> 16) { for (WCHAR *p = s; *p; p++) *p = tt_upcase16_hot(*p); return s; } return (LPWSTR)(uintptr_t)tt_upcase16_hot((WCHAR)(uintptr_t)s); }
 static WINAPI LPWSTR tt_CharLowerW(LPWSTR s) { if ((uintptr_t)s >> 16) { for (WCHAR *p = s; *p; p++) *p = tt_downcase16_hot(*p); return s; } return (LPWSTR)(uintptr_t)tt_downcase16_hot((WCHAR)(uintptr_t)s); }
 /* the ANSI code page's case pairs (a single character when the high word is 0) */
-static WINAPI LPSTR tt_CharUpperA(LPSTR s) { if ((uintptr_t)s >> 16) { tt_acp_case(s, strlen(s), true); return s; } return (LPSTR)(uintptr_t)tt_acp_upper((unsigned char)(uintptr_t)s); }
-static WINAPI LPSTR tt_CharLowerA(LPSTR s) { if ((uintptr_t)s >> 16) { tt_acp_case(s, strlen(s), false); return s; } return (LPSTR)(uintptr_t)tt_acp_lower((unsigned char)(uintptr_t)s); }
+static WINAPI LPSTR tt_CharUpperA(LPSTR s) { if ((uintptr_t)s >> 16) { size_t len = 0; if (tt_safe_cstrnlen(s, 0x1000000, &len)) tt_acp_case(s, len, true); return s; } return (LPSTR)(uintptr_t)tt_acp_upper((unsigned char)(uintptr_t)s); }
+static WINAPI LPSTR tt_CharLowerA(LPSTR s) { if ((uintptr_t)s >> 16) { size_t len = 0; if (tt_safe_cstrnlen(s, 0x1000000, &len)) tt_acp_case(s, len, false); return s; } return (LPSTR)(uintptr_t)tt_acp_lower((unsigned char)(uintptr_t)s); }
 
 /* The lstr functions run under an exception handler on Windows: a string that cannot be read has length 0, a copy
  * from or to memory that cannot be used returns NULL (ERROR_INVALID_PARAMETER) instead of raising the access

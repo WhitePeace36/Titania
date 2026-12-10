@@ -1367,7 +1367,9 @@ static WINAPI int tt_GetClipboardFormatNameA(UINT fmt, LPSTR buf, int n)
     WCHAR w[256];
     if (!tt_GetClipboardFormatNameW(fmt, w, 256) || !buf || n <= 0) return 0;
     tt_utf16_to_acp(w, -1, buf, n);
-    return (int)strlen(buf);
+    size_t len = 0;
+    tt_safe_strnlen(buf, 1, (size_t)n, &len);
+    return (int)len;
 }
 static WINAPI DWORD tt_GetClipboardSequenceNumber(void) { tt::ScopedLock l(clip_lock); apply_foreign(); return clip_seq; }
 static WINAPI HWND tt_GetClipboardOwner(void) { tt::ScopedLock l(clip_lock); apply_foreign(); return clip_owner; }

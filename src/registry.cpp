@@ -4413,9 +4413,11 @@ static WINAPI LONG tt_RegSetValueA(HANDLE k, LPCSTR sub, DWORD t, LPCSTR d, DWOR
     TT_REG_CALL_ARGS(str_ok(sub) && str_ok(d));
     (void)l;
     if (t != REG_SZ || !d) return ERROR_INVALID_PARAMETER;
+    size_t dl = 0;
+    if (!tt_safe_cstrnlen(d, 0x1000000, &dl)) return ERROR_NOACCESS;
     u16 s = from_a(sub);
     HANDLE h; LONG r = open_key(k, sub ? s.c_str() : nullptr, true, &h, nullptr, false, KEY_SET); if (r) return r;
-    r = set_value(h, nullptr, t, (const BYTE *)d, (DWORD)strlen(d) + 1, true); tt_handle_close(h); return r;
+    r = set_value(h, nullptr, t, (const BYTE *)d, (DWORD)dl + 1, true); tt_handle_close(h); return r;
 }
 static WINAPI LONG tt_RegSetKeyValueW(HANDLE k, LPCWSTR sub, LPCWSTR n, DWORD t, const void *d, DWORD l)
 {

@@ -2157,7 +2157,11 @@ static WINAPI int tt_DrawTextExA(HDC h, LPSTR s, int n, RECT *rc, UINT fmt, DRAW
     TEXTMETRICW_ tm;
     if (!tt_GetTextMetricsW(h, &tm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (!n || (!s && n > 0)) return 0;
-    if (n < 0) n = s ? (int)strlen(s) : 0;
+    if (n < 0) {
+        size_t sl = 0;
+        if (s && !tt_safe_cstrnlen(s, 0x1000000, &sl)) return 0;
+        n = s ? (int)sl : 0;
+    }
     int wn = n ? tt_acp_to_utf16(s, n, nullptr, 0) : 0;
     if (wn < 0) wn = 0;
     std::u16string w((size_t)wn + 5, u'\0');   /* DT_MODIFYSTRING adds up to four characters */

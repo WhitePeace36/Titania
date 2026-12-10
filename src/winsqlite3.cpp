@@ -3677,7 +3677,9 @@ static WINAPI int tt_sqlite3_win32_set_directory8(DWORD type, const char *zValue
     char *new_win = nullptr;
     char *new_host = nullptr;
     if (zValue && zValue[0]) {
-        new_win = sqlite_dup_bytes(zValue, strlen(zValue) + 1);
+        size_t zlen = 0;
+        if (!tt_safe_cstrnlen(zValue, 65536, &zlen)) return SQLITE_ERROR_;
+        new_win = sqlite_dup_bytes(zValue, zlen + 1);
         if (!new_win) return SQLITE_NOMEM_;
         std::string unix_dir = translate_sqlite_path_utf8(zValue);
         new_host = sqlite_dup_bytes(unix_dir.c_str(), unix_dir.size() + 1);

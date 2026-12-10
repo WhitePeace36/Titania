@@ -441,8 +441,8 @@ static WINAPI BOOL tt_Str_SetPtrA(char **dst, const char *src)
     if (!dst) return FALSE;
     char *n = nullptr;
     if (src) {
-        size_t len = strlen(src), bytes = 0;
-        if (!tt::checked_add(len, (size_t)1, &bytes)) return FALSE;
+        size_t len = 0, bytes = 0;
+        if (!tt_safe_cstrnlen(src, 0x1000000, &len) || !tt::checked_add(len, (size_t)1, &bytes)) return FALSE;
         n = (char *)mem_alloc(bytes);
         if (!n) return FALSE;
         memcpy(n, src, bytes);
@@ -464,12 +464,17 @@ static WINAPI int tt_Str_GetPtrW(const WCHAR *src, WCHAR *dst, int n)
 }
 static WINAPI int tt_Str_GetPtrA(const char *src, char *dst, int n)
 {
-    if (!dst) return src ? (int)strlen(src) + 1 : 0;
+    if (!dst) {
+        if (!src) return 0;
+        size_t len = 0;
+        return tt_safe_cstrnlen(src, 0x1000000, &len) ? (int)len + 1 : 0;
+    }
     if (n <= 0) return 0;
     if (!src) { dst[0] = 0; return 0; }
-    int len = (int)strlen(src); if (len > n - 1) len = n - 1;
-    memcpy(dst, src, (size_t)len); dst[len] = 0;
-    return len;
+    size_t len = 0;
+    if (!tt_safe_strnlen(src, 1, (size_t)(n - 1), &len)) { dst[0] = 0; return 0; }
+    memcpy(dst, src, len); dst[len] = 0;
+    return (int)len;
 }
 
 TT_EXPORTS("comctl32", comctl32_dpa,

@@ -181,7 +181,7 @@ static WINAPI int tt_wvnsprintfA(char *buf, int cap, const char *fmt, uint64_t *
 static CDECL int tt_wnsprintfW(WCHAR *buf, int cap, const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt_wvnsprintfW(buf, cap, fmt, (uint64_t *)ap); tt_va_end(ap); return r; }
 static CDECL int tt_wnsprintfA(char *buf, int cap, const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt_wvnsprintfA(buf, cap, fmt, (uint64_t *)ap); tt_va_end(ap); return r; }
 static WINAPI int tt_wvsprintfW(WCHAR *buf, const WCHAR *fmt, uint64_t *ap) { if (!buf || !fmt) return 0; int r = tt_wvnsprintfW(buf, 1024, fmt, ap); return r < 0 ? (int)tt_wcslen(buf) : r; }
-static WINAPI int tt_wvsprintfA(char *buf, const char *fmt, uint64_t *ap) { if (!buf || !fmt) return 0; int r = tt_wvnsprintfA(buf, 1024, fmt, ap); return r < 0 ? (int)strlen(buf) : r; }
+static WINAPI int tt_wvsprintfA(char *buf, const char *fmt, uint64_t *ap) { if (!buf || !fmt) return 0; int r = tt_wvnsprintfA(buf, 1024, fmt, ap); if (r >= 0) return r; size_t len = 0; tt_safe_strnlen(buf, 1, 1024, &len); return (int)len; }
 static CDECL int tt_wsprintfW(WCHAR *buf, const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt_wvsprintfW(buf, fmt, (uint64_t *)ap); tt_va_end(ap); return r; }
 static CDECL int tt_wsprintfA(char *buf, const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = tt_wvsprintfA(buf, fmt, (uint64_t *)ap); tt_va_end(ap); return r; }
 

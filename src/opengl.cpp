@@ -1351,7 +1351,8 @@ static const gl_func *gl_find(const char *name)
 }
 static WINAPI void *tt_wglGetProcAddress(const char *name)
 {
-    if (!name || !gl_ready()) return nullptr;
+    size_t len = 0;
+    if (!name || !tt_safe_strnlen(name, 1, 256, &len) || len == 0 || len >= 256 || !gl_ready()) return nullptr;
     for (auto &e : wgl_ext) if (!strcmp(e.name, name)) return e.fn;
     const gl_func *f = gl_find(name);
     return f && *f->host != (void *)gl_noop ? f->thunk : nullptr;

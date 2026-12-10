@@ -102,8 +102,9 @@ static WINAPI HANDLE tt_FindFirstVolumeA(char *out, DWORD n)
     HANDLE h = tt_FindFirstVolumeW(w, 64);
     if (h == INVALID_HANDLE_VALUE) return h;
     char *u = tt_w2acp(w, -1);
-    if (!out || n <= strlen(u)) { free(u); tt_FindVolumeClose(h); tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); return INVALID_HANDLE_VALUE; }
-    strcpy(out, u); free(u);
+    size_t ulen = u ? strlen(u) : 0;
+    if (!u || !out || n <= ulen || !tt_mem_writable(out, ulen + 1)) { free(u); tt_FindVolumeClose(h); tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); return INVALID_HANDLE_VALUE; }
+    memcpy(out, u, ulen + 1); free(u);
     return h;
 }
 static WINAPI BOOL tt_FindNextVolumeA(HANDLE h, char *out, DWORD n)
@@ -111,8 +112,9 @@ static WINAPI BOOL tt_FindNextVolumeA(HANDLE h, char *out, DWORD n)
     WCHAR w[64];
     if (!tt_FindNextVolumeW(h, w, 64)) return FALSE;
     char *u = tt_w2acp(w, -1);
-    if (!out || n <= strlen(u)) { free(u); tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); return FALSE; }
-    strcpy(out, u); free(u);
+    size_t ulen = u ? strlen(u) : 0;
+    if (!u || !out || n <= ulen || !tt_mem_writable(out, ulen + 1)) { free(u); tt_set_last_error(ERROR_FILENAME_EXCED_RANGE_); return FALSE; }
+    memcpy(out, u, ulen + 1); free(u);
     return TRUE;
 }
 /* the mount points of a volume: one drive letter each, as a double-NUL-terminated list */
@@ -276,8 +278,8 @@ namespace { struct STRING_ { USHORT Length, MaximumLength; char *Buffer; }; stru
 static WINAPI void tt_RtlInitString(STRING_ *s, const char *src)
 {
     if (!s) return;
-    size_t n = src ? strlen(src) : 0;
-    if (n > 0xFFFE) n = 0xFFFE;
+    size_t n = 0;
+    if (src) tt_safe_strnlen(src, 1, 0xFFFE, &n);
     s->Length = (USHORT)n; s->MaximumLength = src ? (USHORT)(n + 1) : 0; s->Buffer = (char *)src;
 }
 static WINAPI void tt_RtlSetLastWin32Error(DWORD e) { tt_set_last_error(e); }

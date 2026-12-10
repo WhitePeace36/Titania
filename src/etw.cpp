@@ -2449,9 +2449,10 @@ static WINAPI ULONG tt_WmiSetSingleItemW(HANDLE h, const WCHAR *name, ULONG id, 
 }
 static WINAPI ULONG tt_WmiDevInstToInstanceNameA(char *out, ULONG out_len, char *devinst, ULONG idx)
 {
-    if (!devinst) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    size_t dl = 0;
+    if (!devinst || !tt_safe_cstrnlen(devinst, 65536, &dl)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     char tmp[32]; int n = snprintf(tmp, sizeof tmp, "_%lu", (unsigned long)idx);
-    size_t dl = strlen(devinst), need = dl + (size_t)n + 1;
+    size_t need = dl + (size_t)n + 1;
     if (!out || out_len < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (ULONG)need; }
     memcpy(out, devinst, dl); memcpy(out + dl, tmp, (size_t)n + 1);
     return (ULONG)need;

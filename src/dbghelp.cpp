@@ -4053,14 +4053,19 @@ static WINAPI void tt_WinDbgExtensionDllInit(void *ext_apis, WORD major, WORD mi
 static WINAPI DWORD tt_UnDecorateSymbolName(const char *name, char *out, DWORD n, DWORD flags)
 {
     (void)flags;
-    if (!name || !out || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    if (!name || !out || !n || !tt_safe_cstrnlen(name, 65536, nullptr)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    size_t rlen = 0;
     if (name[0] == '?') {
         typedef char *(CDECL *und_t)(char *, const char *, int, void *, void *, unsigned short);
         und_t und = (und_t)tt_builtin_lookup("msvcrt", "__unDName");
-        if (und && und(out, name, (int)n, nullptr, nullptr, (unsigned short)flags)) return (DWORD)strlen(out);
+        if (und && und(out, name, (int)n, nullptr, nullptr, (unsigned short)flags)) {
+            tt_safe_strnlen(out, 1, (size_t)n, &rlen);
+            return (DWORD)rlen;
+        }
     }
     snprintf(out, n, "%s", name);
-    return (DWORD)strlen(out);
+    tt_safe_strnlen(out, 1, (size_t)n, &rlen);
+    return (DWORD)rlen;
 }
 static WINAPI DWORD tt_UnDecorateSymbolNameW(const WCHAR *name, WCHAR *out, DWORD n, DWORD flags)
 {

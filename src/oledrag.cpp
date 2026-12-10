@@ -687,7 +687,11 @@ static WINAPI LONG tt_TitaniaInjectDrag(int kind, HWND top, int x, int y, const 
 {
     const char *e = getenv("TITANIA_TEST_HOOKS");
     if (!e || e[0] != '1') return -2;
-    if (kind == 4) { if (mime_out) strcpy(mime_out, test_offer.last_mime.c_str()); return (LONG)test_offer.last_effect; }
+    if (kind == 4) {
+        size_t mlen = test_offer.last_mime.size() + 1;
+        if (mime_out && tt_mem_writable(mime_out, mlen)) memcpy(mime_out, test_offer.last_mime.c_str(), mlen);
+        return (LONG)test_offer.last_effect;
+    }
     if (kind == 5) return test_offer.finished ? (LONG)test_offer.finish_effect : -1;
     if (kind == 0) {
         test_offer = fake_offer();

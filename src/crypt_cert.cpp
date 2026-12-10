@@ -122,26 +122,34 @@ static WINAPI BOOL tt_CertVerifyValidityNesting(const CERT_INFO *s, const CERT_I
     if (!s || !i) return FALSE;
     return tt_CertVerifyTimeValidity(&s->NotBefore, i) == 0 && tt_CertVerifyTimeValidity(&s->NotAfter, i) == 0;
 }
+static bool oid_eq(const char *a, const char *b, size_t blen)
+{
+    size_t alen = 0;
+    return a && tt_safe_cstrnlen(a, 4096, &alen) && alen == blen && !memcmp(a, b, blen);
+}
 static WINAPI EXT *tt_CertFindExtension(const char *oid, DWORD n, EXT *exts)
 {
-    if (!oid || (n && !exts)) return (EXT *)(intptr_t)fail(E_INVALIDARG_);
-    for (DWORD i = 0; i < n; i++) if (exts[i].pszObjId && !strcmp(exts[i].pszObjId, oid)) return &exts[i];
+    size_t olen = 0;
+    if (!oid || !tt_safe_cstrnlen(oid, 4096, &olen) || (n && !exts)) return (EXT *)(intptr_t)fail(E_INVALIDARG_);
+    for (DWORD i = 0; i < n; i++) if (oid_eq(exts[i].pszObjId, oid, olen)) return &exts[i];
     tt_set_last_error(E_NOT_FOUND);
     return nullptr;
 }
 static WINAPI ATTR *tt_CertFindAttribute(const char *oid, DWORD n, ATTR *a)
 {
-    if (!oid || (n && !a)) return (ATTR *)(intptr_t)fail(E_INVALIDARG_);
-    for (DWORD i = 0; i < n; i++) if (a[i].pszObjId && !strcmp(a[i].pszObjId, oid)) return &a[i];
+    size_t olen = 0;
+    if (!oid || !tt_safe_cstrnlen(oid, 4096, &olen) || (n && !a)) return (ATTR *)(intptr_t)fail(E_INVALIDARG_);
+    for (DWORD i = 0; i < n; i++) if (oid_eq(a[i].pszObjId, oid, olen)) return &a[i];
     tt_set_last_error(E_NOT_FOUND);
     return nullptr;
 }
 static WINAPI RDN_ATTR *tt_CertFindRDNAttr(const char *oid, NAME_INFO *ni)
 {
-    if (!oid || !ni) return (RDN_ATTR *)(intptr_t)fail(E_INVALIDARG_);
+    size_t olen = 0;
+    if (!oid || !tt_safe_cstrnlen(oid, 4096, &olen) || !ni) return (RDN_ATTR *)(intptr_t)fail(E_INVALIDARG_);
     for (DWORD i = 0; i < ni->cRDN; i++)
         for (DWORD k = 0; k < ni->rgRDN[i].cRDNAttr; k++)
-            if (ni->rgRDN[i].rgRDNAttr[k].pszObjId && !strcmp(ni->rgRDN[i].rgRDNAttr[k].pszObjId, oid)) return &ni->rgRDN[i].rgRDNAttr[k];
+            if (oid_eq(ni->rgRDN[i].rgRDNAttr[k].pszObjId, oid, olen)) return &ni->rgRDN[i].rgRDNAttr[k];
     tt_set_last_error(E_NOT_FOUND);
     return nullptr;
 }

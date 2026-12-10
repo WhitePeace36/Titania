@@ -2016,7 +2016,11 @@ static WINAPI BOOL tt_GetStringTypeExA(DWORD lcid, DWORD type, const char *s, in
     bool ok = false;
     unsigned cp = lcid_ansi_cp(lcid, &ok);
     if (!ok) return FALSE;
-    if (n < 0) n = (int)strlen(s) + 1;
+    if (n < 0) {
+        size_t sl = 0;
+        if (!tt_safe_cstrnlen(s, 0x1000000, &sl)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        n = (int)sl + 1;
+    }
     int wn = tt_mb_to_utf16(cp, s, n, nullptr, 0);
     if (wn <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     WCHAR wstack[256];

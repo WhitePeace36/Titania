@@ -985,9 +985,11 @@ static WINAPI BOOL tt_ImmRegisterWordW(void *hkl, LPCWSTR lpszReading, DWORD dwS
 
 static WINAPI BOOL tt_ImmRegisterWordA(void *hkl, LPCSTR lpszReading, DWORD dwStyle, LPCSTR lpszRegister)
 {
-    if (!lpszRegister || !lpszRegister[0]) return FALSE;
-    std::u16string rd = lpszReading ? from_acp(lpszReading, (int)strlen(lpszReading)) : u"";
-    std::u16string wd = from_acp(lpszRegister, (int)strlen(lpszRegister));
+    size_t rlen = 0, wlen = 0;
+    if (!lpszRegister || !tt_safe_cstrnlen(lpszRegister, 65536, &wlen) || !wlen) return FALSE;
+    if (lpszReading && !tt_safe_cstrnlen(lpszReading, 65536, &rlen)) return FALSE;
+    std::u16string rd = lpszReading ? from_acp(lpszReading, (int)rlen) : u"";
+    std::u16string wd = from_acp(lpszRegister, (int)wlen);
     return tt_ImmRegisterWordW(hkl, lpszReading ? (LPCWSTR)rd.c_str() : nullptr, dwStyle, (LPCWSTR)wd.c_str());
 }
 
@@ -1010,9 +1012,11 @@ static WINAPI BOOL tt_ImmUnregisterWordW(void *hkl, LPCWSTR lpszReading, DWORD d
 
 static WINAPI BOOL tt_ImmUnregisterWordA(void *hkl, LPCSTR lpszReading, DWORD dwStyle, LPCSTR lpszUnregister)
 {
-    if (!lpszUnregister) return FALSE;
-    std::u16string rd = lpszReading ? from_acp(lpszReading, (int)strlen(lpszReading)) : u"";
-    std::u16string wd = from_acp(lpszUnregister, (int)strlen(lpszUnregister));
+    size_t rlen = 0, wlen = 0;
+    if (!lpszUnregister || !tt_safe_cstrnlen(lpszUnregister, 65536, &wlen)) return FALSE;
+    if (lpszReading && !tt_safe_cstrnlen(lpszReading, 65536, &rlen)) return FALSE;
+    std::u16string rd = lpszReading ? from_acp(lpszReading, (int)rlen) : u"";
+    std::u16string wd = from_acp(lpszUnregister, (int)wlen);
     return tt_ImmUnregisterWordW(hkl, lpszReading ? (LPCWSTR)rd.c_str() : nullptr, dwStyle, (LPCWSTR)wd.c_str());
 }
 
@@ -1047,9 +1051,12 @@ static WINAPI UINT tt_ImmEnumRegisterWordW(void *hkl, REGWORDENUMW_ lpfnEnumProc
 static WINAPI UINT tt_ImmEnumRegisterWordA(void *hkl, REGWORDENUMA_ lpfnEnumProc, LPCSTR lpszReading, DWORD dwStyle, LPCSTR lpszRegister, void *lpData)
 {
     if (!lpfnEnumProc) return 0;
+    size_t rlen = 0, wlen = 0;
+    if (lpszReading && !tt_safe_cstrnlen(lpszReading, 65536, &rlen)) return 0;
+    if (lpszRegister && !tt_safe_cstrnlen(lpszRegister, 65536, &wlen)) return 0;
     DWORD kl = (DWORD)(uintptr_t)hkl;
-    std::u16string rd = lpszReading ? from_acp(lpszReading, (int)strlen(lpszReading)) : u"";
-    std::u16string wd = lpszRegister ? from_acp(lpszRegister, (int)strlen(lpszRegister)) : u"";
+    std::u16string rd = lpszReading ? from_acp(lpszReading, (int)rlen) : u"";
+    std::u16string wd = lpszRegister ? from_acp(lpszRegister, (int)wlen) : u"";
     std::vector<reg_word> matches;
     {
         tt::ScopedLock l(imm_lock);
@@ -1306,9 +1313,11 @@ static WINAPI void *tt_ImmInstallIMEW(LPCWSTR lpszIMEFileName, LPCWSTR lpszLayou
 }
 static WINAPI void *tt_ImmInstallIMEA(LPCSTR lpszIMEFileName, LPCSTR lpszLayoutText)
 {
-    if (!lpszIMEFileName || !lpszIMEFileName[0]) return nullptr;
-    std::u16string fn = from_acp(lpszIMEFileName, (int)strlen(lpszIMEFileName));
-    std::u16string lt = lpszLayoutText ? from_acp(lpszLayoutText, (int)strlen(lpszLayoutText)) : fn;
+    size_t fnlen = 0, ltlen = 0;
+    if (!lpszIMEFileName || !tt_safe_cstrnlen(lpszIMEFileName, 65536, &fnlen) || !fnlen) return nullptr;
+    if (lpszLayoutText && !tt_safe_cstrnlen(lpszLayoutText, 65536, &ltlen)) return nullptr;
+    std::u16string fn = from_acp(lpszIMEFileName, (int)fnlen);
+    std::u16string lt = lpszLayoutText ? from_acp(lpszLayoutText, (int)ltlen) : fn;
     return tt_ImmInstallIMEW((LPCWSTR)fn.c_str(), (LPCWSTR)lt.c_str());
 }
 

@@ -63,8 +63,10 @@ static WINAPI int tt_LoadStringA(HINSTANCE inst, UINT id, LPSTR buf, int n)
     if (!s || !len) { buf[0] = 0; return 0; }
     std::u16string w((const char16_t *)s, (size_t)len);
     int r = tt_utf16_to_acp((const WCHAR *)w.c_str(), -1, buf, n);
-    if (r <= 0) { buf[n - 1] = 0; return (int)strlen(buf); }
-    return (int)strlen(buf);
+    if (r <= 0) buf[n - 1] = 0;
+    size_t out_len = 0;
+    tt_safe_strnlen(buf, 1, (size_t)n, &out_len);
+    return (int)out_len;
 }
 
 /* ------------------------------------------------------------------ accelerators */

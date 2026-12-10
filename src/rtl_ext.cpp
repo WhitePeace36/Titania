@@ -171,8 +171,10 @@ static WINAPI NTSTATUS tt_RtlAppendAsciizToString(STRING_ *dst, const char *src)
 {
     if (!dst) return ST_INVALID_PARAMETER;
     if (!src) return ST_SUCCESS;
-    size_t n = strlen(src);
-    if (n + dst->Length > dst->MaximumLength) return ST_BUFFER_TOO_SMALL;
+    size_t avail = dst->MaximumLength >= dst->Length ? (size_t)(dst->MaximumLength - dst->Length) : 0;
+    size_t n = 0;
+    if (!tt_safe_strnlen(src, 1, avail + 1, &n)) return ST_ACCESS_VIOLATION;
+    if (n > avail) return ST_BUFFER_TOO_SMALL;
     if (n && !dst->Buffer) return ST_INVALID_PARAMETER;
     if (n) memmove(dst->Buffer + dst->Length, src, n);
     dst->Length = (USHORT)(dst->Length + n);
@@ -182,7 +184,8 @@ static WINAPI NTSTATUS tt_RtlInitAnsiStringEx(STRING_ *s, const char *src)
 {
     if (!s) return ST_INVALID_PARAMETER;
     if (src) {
-        size_t n = strlen(src);
+        size_t n = 0;
+        if (!tt_safe_strnlen(src, 1, 0xFFFF, &n)) return ST_ACCESS_VIOLATION;
         if (n > 0xFFFE) return ST_NAME_TOO_LONG;
         s->Length = (USHORT)n; s->MaximumLength = (USHORT)(n + 1);
     } else s->Length = s->MaximumLength = 0;
