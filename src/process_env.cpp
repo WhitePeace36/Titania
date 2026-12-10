@@ -1579,6 +1579,7 @@ static WINAPI DWORD tt_GetEnvironmentVariableA(LPCSTR name, LPSTR buf, DWORD siz
     if (!tt_au_same(v, tt_acp)) { char *a = tt_u2a(v, -1, tt_acp); free(v); v = a; }   /* ASCII needs no copy */
     DWORD n = (DWORD)strlen(v);
     if (n + 1 > size) { free(v); return n + 1; }
+    if (!buf) { free(v); tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     memcpy(buf, v, n + 1); free(v);
     return n;
 }
@@ -1592,6 +1593,7 @@ static WINAPI DWORD tt_GetEnvironmentVariableW(LPCWSTR name, LPWSTR buf, DWORD s
     WCHAR *w = tt_u2w(v, -1); free(v);
     DWORD n = (DWORD)tt_wcslen(w);
     if (n + 1 > size) { free(w); return n + 1; }
+    if (!buf) { free(w); tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     memcpy(buf, w, (n + 1) * 2); free(w);
     return n;
 }
@@ -1804,6 +1806,7 @@ static WINAPI LPWSTR tt_GetCommandLineW(void) { return tt_cmdline_w; }
 typedef struct { DWORD cb; LPSTR lpReserved, lpDesktop, lpTitle; DWORD dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags; WORD wShowWindow, cbReserved2; BYTE *lpReserved2; HANDLE hStdInput, hStdOutput, hStdError; } STARTUPINFOA;
 static WINAPI void tt_GetStartupInfoA(STARTUPINFOA *si)
 {
+    if (!si) return;
     memset(si, 0, sizeof *si); si->cb = sizeof *si; si->wShowWindow = 1;
     si->hStdInput = tt_std_handle(0); si->hStdOutput = tt_std_handle(1); si->hStdError = tt_std_handle(2);
     if (tt_spawn_info && tt_spawn_info->size >= sizeof(tt_spawn_shared) && tt_spawn_info->reserved2_size) {

@@ -557,12 +557,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IHlink_hl) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IUnknown || *piid == IID_IHlink_hl) {
             AddRef();
             *out = static_cast<IHlink_hl *>(this);
             return S_OK;
         }
-        if (iid == IID_IPersist_hl || iid == IID_IPersistStream_hl) {
+        if (*piid == IID_IPersist_hl || *piid == IID_IPersistStream_hl) {
             *out = new StdHlinkPersist(this);
             return S_OK;
         }
@@ -1638,6 +1640,8 @@ class ExtensionServicesObj final : public tt::Com<ExtensionServicesObj, tt::IUnk
     bool has_username_ = false;
     std::u16string password_;
     bool has_password_ = false;
+    std::u16string resp_headers_;
+    bool has_resp_headers_ = false;
 
     ExtServAuthTearoff auth_;
     ExtServHttpTearoff http_;
@@ -1690,22 +1694,24 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-        if (iid == IID_IUnknown) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IUnknown) {
             AddRef();
             *out = static_cast<tt::IUnknown *>(this);
             return S_OK;
         }
-        if (iid == IID_IExtensionServices_hl) {
+        if (*piid == IID_IExtensionServices_hl) {
             outer_->AddRef();
             *out = static_cast<IExtensionServices_hl *>(&ext_);
             return S_OK;
         }
-        if (iid == IID_IAuthenticate_hl) {
+        if (*piid == IID_IAuthenticate_hl) {
             outer_->AddRef();
             *out = static_cast<IAuthenticate_hl *>(&auth_);
             return S_OK;
         }
-        if (iid == IID_IHttpNegotiate_hl) {
+        if (*piid == IID_IHttpNegotiate_hl) {
             outer_->AddRef();
             *out = static_cast<IHttpNegotiate_hl *>(&http_);
             return S_OK;
@@ -1766,8 +1772,19 @@ HRESULT WINAPI ExtServHttpTearoff::BeginningTransaction(const WCHAR *szURL, cons
 HRESULT WINAPI ExtServHttpTearoff::OnResponse(DWORD dwResponseCode, const WCHAR *szResponseHeaders, const WCHAR *szRequestHeaders, WCHAR **pszAdditionalRequestHeaders)
 {
     (void)dwResponseCode; (void)szResponseHeaders; (void)szRequestHeaders;
-    if (pszAdditionalRequestHeaders && tt_mem_writable(pszAdditionalRequestHeaders, sizeof(WCHAR *)))
+    if (!pszAdditionalRequestHeaders || !tt_mem_writable(pszAdditionalRequestHeaders, sizeof(WCHAR *)))
+        return S_OK;
+    pthread_mutex_lock(&owner_->lock_);
+    bool hh = owner_->has_resp_headers_;
+    std::u16string h = owner_->resp_headers_;
+    pthread_mutex_unlock(&owner_->lock_);
+    if (hh) {
+        WCHAR *h_dup = co_dup_u16(h);
+        if (!h_dup) { *pszAdditionalRequestHeaders = nullptr; return E_OUTOFMEMORY_; }
+        *pszAdditionalRequestHeaders = h_dup;
+    } else {
         *pszAdditionalRequestHeaders = nullptr;
+    }
     return S_OK;
 }
 

@@ -1024,11 +1024,33 @@ static WINAPI void tt_SHChangeNotify(LONG ev, UINT flags, const void *a, const v
 
 /* SHGetPropertyStoreForWindow: real per-HWND IPropertyStore backed by propsys!PSCreateMemoryPropertyStore */
 TT_GUID(IID_IPropertyStore_sh, 0x886d8eeb, 0x8cf2, 0x4446, 0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99);
+struct PropStoreBox {
+    LONG refs = 1;
+    tt::IUnknown *p;
+    explicit PropStoreBox(tt::IUnknown *u) : p(u) {}
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void unpin()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (p) p->Release();
+            delete this;
+        }
+    }
+};
+class PropStoreRef {
+    PropStoreBox *b_ = nullptr;
+public:
+    PropStoreRef() = default;
+    explicit PropStoreRef(PropStoreBox *b) : b_(b) {}
+    PropStoreRef(const PropStoreRef &) = delete;
+    PropStoreRef &operator=(const PropStoreRef &) = delete;
+    ~PropStoreRef() { if (b_) b_->unpin(); }
+};
 struct win_prop_entry {
     HWND hwnd;
     tt_window *win;   /* nullptr: another process' window */
     DWORD thread;     /* that window's thread */
-    tt::IUnknown *store;
+    PropStoreBox *store;
 };
 static DWORD win_prop_thread(HWND h)   /* 0 = there is no such window */
 {
@@ -1036,6 +1058,7 @@ static DWORD win_prop_thread(HWND h)   /* 0 = there is no such window */
     return fn ? fn(h, nullptr) : 0;
 }
 static pthread_mutex_t win_prop_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Raw PropStoreBox* entries so process exit never runs COM Release() from a global destructor. */
 static std::vector<win_prop_entry> win_prop_stores;
 /* drops the stores of other processes' windows that are gone: nobody tells us when they go */
 static void win_prop_drop_gone()
@@ -1046,7 +1069,7 @@ static void win_prop_drop_gone()
         for (const win_prop_entry &e : win_prop_stores) if (!e.win) foreign.push_back(e);
     }
     for (const win_prop_entry &e : foreign) if (win_prop_thread(e.hwnd) != e.thread) gone.push_back(e);
-    std::vector<tt::IUnknown *> dead;
+    std::vector<PropStoreBox *> dead;
     {
         tt::ScopedLock l(win_prop_lock);
         for (const win_prop_entry &g : gone)
@@ -1057,7 +1080,7 @@ static void win_prop_drop_gone()
                     break;
                 }
     }
-    for (tt::IUnknown *d : dead) d->Release();
+    for (PropStoreBox *d : dead) d->unpin();
 }
 static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, void **out)
 {
@@ -1073,8 +1096,8 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
     const DWORD thread = w ? 0 : win_prop_thread(h);
     win_prop_drop_gone();
 
-    tt::IUnknown *store = nullptr;
-    std::vector<tt::IUnknown *> dead;
+    PropStoreBox *store = nullptr;
+    std::vector<PropStoreBox *> dead;
     {
         tt::ScopedLock l(win_prop_lock);
         for (size_t i = 0; i < win_prop_stores.size();) {
@@ -1085,17 +1108,16 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
             }
             if (win_prop_stores[i].hwnd == h && win_prop_stores[i].win == w) {
                 store = win_prop_stores[i].store;
-                store->AddRef();
+                store->pin();
             }
             i++;
         }
     }
-    for (tt::IUnknown *d : dead) d->Release();
+    for (PropStoreBox *d : dead) d->unpin();
 
     if (store) {
-        HRESULT hr = store->QueryInterface(*iid, out);
-        store->Release();
-        return hr;
+        PropStoreRef ref(store);
+        return store->p->QueryInterface(*iid, out);
     }
 
     typedef HRESULT (WINAPI *pscreate_t)(const GUID *, void **);
@@ -1114,6 +1136,13 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
         return hr;
     }
 
+    PropStoreBox *new_box = new (std::nothrow) PropStoreBox(created);
+    if (!new_box) {
+        ((tt::IUnknown *)iface)->Release();
+        created->Release();
+        return E_OUTOFMEMORY;
+    }
+
     bool alive = false;
     {
         tt::ScopedLock l(win_prop_lock);
@@ -1122,28 +1151,27 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
             for (const win_prop_entry &e : win_prop_stores) {
                 if (e.hwnd == h && e.win == w) {
                     store = e.store;
-                    store->AddRef();
+                    store->pin();
                     break;
                 }
             }
             if (!store) {
-                win_prop_stores.push_back({ h, w, thread, created });
-                created = nullptr;   /* ownership transferred to table */
+                win_prop_stores.push_back({ h, w, thread, new_box });
+                new_box = nullptr;   /* ownership transferred to table */
             }
         }
     }
     if (!alive) {
         ((tt::IUnknown *)iface)->Release();
-        if (created) created->Release();
+        if (new_box) new_box->unpin();
         return (HRESULT)0x80070578;
     }
     if (store) {
         /* another thread raced and cached first: discard ours and QI the winning store */
         ((tt::IUnknown *)iface)->Release();
-        if (created) created->Release();
-        hr = store->QueryInterface(*iid, out);
-        store->Release();
-        return hr;
+        if (new_box) new_box->unpin();
+        PropStoreRef ref(store);
+        return store->p->QueryInterface(*iid, out);
     }
     *out = iface;
     return 0;
@@ -1219,7 +1247,14 @@ TT_GUID(IID_IMalloc_, 0x00000002, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
 TT_GUID(IID_IUnknown_s, 0, 0, 0, 0xC0, 0, 0, 0, 0, 0, 0, 0x46);
 struct TaskMalloc final : IMalloc_ {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
-    { if (!out) return (HRESULT)0x80004003; if (iid == IID_IUnknown_s || iid == IID_IMalloc_) { *out = this; return 0; } *out = nullptr; return (HRESULT)0x80004002; }
+    {
+        if (!out) return (HRESULT)0x80004003;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return (HRESULT)0x80004003; }
+        if (*piid == IID_IUnknown_s || *piid == IID_IMalloc_) { *out = this; return 0; }
+        *out = nullptr;
+        return (HRESULT)0x80004002;
+    }
     ULONG WINAPI AddRef() override { return 2; }   /* a static object */
     ULONG WINAPI Release() override { return 1; }
     void *WINAPI Alloc(SIZE_T n) override { auto fn = TT_BUILTIN_FN("ole32", CoTaskMemAlloc, void *, SIZE_T); return fn ? fn(n) : nullptr; }
@@ -1352,7 +1387,9 @@ struct AgileRef final : IAgileReference_ {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return (HRESULT)0x80004003;
-        if (iid == IID_IUnknown_s || iid == IID_IAgileReference_ || iid == IID_IAgileObject_s) { AddRef(); *out = this; return 0; }
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return (HRESULT)0x80004003; }
+        if (*piid == IID_IUnknown_s || *piid == IID_IAgileReference_ || *piid == IID_IAgileObject_s) { AddRef(); *out = this; return 0; }
         *out = nullptr; return (HRESULT)0x80004002;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -2974,7 +3011,7 @@ extern "C" void tt_shell_window_destroyed(HWND h)
             else i++;
         }
     }
-    std::vector<tt::IUnknown *> dead_stores;
+    std::vector<PropStoreBox *> dead_stores;
     {
         tt::ScopedLock l(win_prop_lock);
         for (size_t i = 0; i < win_prop_stores.size();) {
@@ -2986,7 +3023,7 @@ extern "C" void tt_shell_window_destroyed(HWND h)
             }
         }
     }
-    for (tt::IUnknown *s : dead_stores) s->Release();
+    for (PropStoreBox *s : dead_stores) s->unpin();
 
     std::vector<paint_anim *> dead_anims;
     {

@@ -21,6 +21,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
+#include <new>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -1109,22 +1110,46 @@ public:
 /* ------------------------------------------------------------------ IApplicationContext */
 
 class ApplicationContextImpl final : public tt::Com<ApplicationContextImpl, IApplicationContext_> {
+    struct NameBox {
+        LONG refs = 1;
+        IAssemblyName_ *p;
+        explicit NameBox(IAssemblyName_ *u) : p(u) {}
+        void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+        void unpin()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                if (p) p->Release();
+                delete this;
+            }
+        }
+    };
+    class NameRef {
+        NameBox *b_ = nullptr;
+    public:
+        NameRef() = default;
+        explicit NameRef(NameBox *b) : b_(b) {}
+        NameRef(const NameRef &o) : b_(o.b_) { if (b_) b_->pin(); }
+        NameRef(NameRef &&o) noexcept : b_(o.b_) { o.b_ = nullptr; }
+        NameRef &operator=(const NameRef &o) { if (this != &o) { if (o.b_) o.b_->pin(); reset(); b_ = o.b_; } return *this; }
+        NameRef &operator=(NameRef &&o) noexcept { if (this != &o) { reset(); b_ = o.b_; o.b_ = nullptr; } return *this; }
+        ~NameRef() { reset(); }
+        void reset() { NameBox *old = b_; b_ = nullptr; if (old) old->unpin(); }
+        explicit operator bool() const { return b_ != nullptr; }
+        NameBox *operator->() const { return b_; }
+    };
     struct Entry {
         std::u16string key;
         ByteBuf data;
         DWORD flags = 0;
     };
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    IAssemblyName_ *name_ = nullptr;
+    NameRef name_;
     std::vector<Entry> props_;
 public:
-    explicit ApplicationContextImpl(IAssemblyName_ *name) : name_(name)
-    {
-        if (name_) name_->AddRef();
-    }
+    ApplicationContextImpl() = default;
     ~ApplicationContextImpl()
     {
-        if (name_) name_->Release();
+        name_.reset();
         pthread_mutex_destroy(&lock_);
     }
 
@@ -1136,22 +1161,31 @@ public:
     HRESULT WINAPI SetContextNameObject(IAssemblyName_ *pName) override
     {
         if (pName && !tt_mem_readable(pName, sizeof(void *))) return E_POINTER;
-        if (pName) pName->AddRef();
+        NameRef next;
+        if (pName) {
+            pName->AddRef();
+            NameBox *raw = new (std::nothrow) NameBox(pName);
+            if (!raw) { pName->Release(); return E_OUTOFMEMORY; }
+            next = NameRef(raw);
+        }
+        NameRef old;
         pthread_mutex_lock(&lock_);
-        IAssemblyName_ *old = name_;
-        name_ = pName;
+        old = std::move(name_);
+        name_ = std::move(next);
         pthread_mutex_unlock(&lock_);
-        if (old) old->Release();
+        old.reset();
         return S_OK;
     }
 
     HRESULT WINAPI GetContextNameObject(IAssemblyName_ **ppName) override
     {
         if (!ppName || !tt_mem_writable(ppName, sizeof(void *))) return E_INVALIDARG;
+        NameRef cur;
         pthread_mutex_lock(&lock_);
-        IAssemblyName_ *n = name_;
-        if (n) n->AddRef();
+        cur = name_;
         pthread_mutex_unlock(&lock_);
+        IAssemblyName_ *n = cur ? cur->p : nullptr;
+        if (n) n->AddRef();
         wr_ptr(ppName, n);
         return S_OK;
     }
@@ -2900,19 +2934,18 @@ public:
         if (!ppName || !tt_mem_writable(ppName, sizeof(void *))) return E_INVALIDARG;
         if (pvReserved != nullptr || dwFlags != 0) return E_INVALIDARG;
 
+        size_t pos;
         pthread_mutex_lock(&lock_);
         if (idx_ >= items_.size()) {
             pthread_mutex_unlock(&lock_);
             wr_ptr(ppName, nullptr);
             return S_FALSE;
         }
-        AssemblyNameImpl *src = items_[idx_++];
-        src->AddRef();
+        pos = idx_++;
         pthread_mutex_unlock(&lock_);
 
-        /* Yield an independent finalized clone so Reset()/Clone() and caller state stay isolated. */
-        AssemblyNameImpl *yielded = src->clone_internal(true);
-        src->Release();
+        /* items_ is immutable for this enumerator's lifetime; yield an independent finalized clone. */
+        AssemblyNameImpl *yielded = items_[pos]->clone_internal(true);
         if (!yielded) {
             wr_ptr(ppName, nullptr);
             return E_OUTOFMEMORY;
@@ -2935,11 +2968,13 @@ public:
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
 
         pthread_mutex_lock(&lock_);
+        size_t pos = idx_;
+        pthread_mutex_unlock(&lock_);
+
+        /* items_ is immutable for this enumerator's lifetime; AddRef outside lock_. */
         std::vector<AssemblyNameImpl *> copy;
         copy.reserve(items_.size());
         for (auto *n : items_) { n->AddRef(); copy.push_back(n); }
-        size_t pos = idx_;
-        pthread_mutex_unlock(&lock_);
 
         auto *cl = new (std::nothrow) AssemblyEnumImpl(std::move(copy), pos);
         if (!cl) {
@@ -3693,8 +3728,12 @@ static WINAPI HRESULT tt_CreateApplicationContext(IAssemblyName_ *pName, IApplic
     if (!ppCtx || !tt_mem_writable(ppCtx, sizeof(void *))) return E_INVALIDARG;
     if (pName && !tt_mem_readable(pName, sizeof(void *))) return E_POINTER;
 
-    auto *ctx = new (std::nothrow) ApplicationContextImpl(pName);
+    auto *ctx = new (std::nothrow) ApplicationContextImpl();
     if (!ctx) return E_OUTOFMEMORY;
+    if (pName) {
+        HRESULT hr = ctx->SetContextNameObject(pName);
+        if (hr < 0) { ctx->Release(); return hr; }
+    }
     wr_ptr(ppCtx, static_cast<IApplicationContext_ *>(ctx));
     return S_OK;
 }

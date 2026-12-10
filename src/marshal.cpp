@@ -687,8 +687,10 @@ struct Ftm {
 HRESULT WINAPI FtmInner::QueryInterface(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
-    if (iid == IID_IUnknown) { *out = this; AddRef(); return S_OK; }
-    if (iid == IID_IMarshal_) { *out = &ftm->marshal; ftm->marshal.AddRef(); return S_OK; }
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid) { *out = nullptr; return E_POINTER; }
+    if (*piid == IID_IUnknown) { *out = this; AddRef(); return S_OK; }
+    if (*piid == IID_IMarshal_) { *out = &ftm->marshal; ftm->marshal.AddRef(); return S_OK; }
     *out = nullptr;
     return E_NOINTERFACE;
 }
@@ -873,7 +875,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IRpcStubBuffer_m) { *out = this; AddRef(); return S_OK; }
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IUnknown || *piid == IID_IRpcStubBuffer_m) { *out = this; AddRef(); return S_OK; }
         *out = nullptr;
         return E_NOINTERFACE;
     }
@@ -927,8 +931,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IRpcProxyBuffer_m) { *out = this; AddRef(); return S_OK; }
-        if (iid == iid_) { *out = &iface; outer_->AddRef(); return S_OK; }
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IUnknown || *piid == IID_IRpcProxyBuffer_m) { *out = this; AddRef(); return S_OK; }
+        if (*piid == iid_) { *out = &iface; outer_->AddRef(); return S_OK; }
         *out = nullptr;
         return E_NOINTERFACE;
     }
@@ -969,7 +975,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IPSFactoryBuffer_m) { *out = this; AddRef(); return S_OK; }
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IUnknown || *piid == IID_IPSFactoryBuffer_m) { *out = this; AddRef(); return S_OK; }
         *out = nullptr;
         return E_NOINTERFACE;
     }

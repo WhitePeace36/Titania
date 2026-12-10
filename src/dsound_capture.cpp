@@ -108,9 +108,11 @@ public:
     {
         if (!out) return E_INVALIDARG;
         *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_INVALIDARG;
         tt::IUnknown *r = nullptr;
-        if (iid == IID_IUnknown || iid == IID_IDirectSoundCaptureBuffer || iid == IID_IDirectSoundCaptureBuffer8) r = this;
-        else if (iid == IID_IDirectSoundNotify) r = &notify_if;
+        if (*piid == IID_IUnknown || *piid == IID_IDirectSoundCaptureBuffer || *piid == IID_IDirectSoundCaptureBuffer8) r = this;
+        else if (*piid == IID_IDirectSoundNotify) r = &notify_if;
         if (!r) return E_NOINTERFACE;
         r->AddRef();
         *out = r;
@@ -243,9 +245,11 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IDirectSoundCapture) { AddRef(); *out = this; return S_OK; }
-        if (iid == IID_IUnknown) { tt::IUnknown *u = owner ? duplex_unknown(owner) : &unk_; u->AddRef(); *out = u; return S_OK; }
-        if (owner) return duplex_qi(owner, iid, out);
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IDirectSoundCapture) { AddRef(); *out = this; return S_OK; }
+        if (*piid == IID_IUnknown) { tt::IUnknown *u = owner ? duplex_unknown(owner) : &unk_; u->AddRef(); *out = u; return S_OK; }
+        if (owner) return duplex_qi(owner, *piid, out);
         *out = nullptr;
         return E_NOINTERFACE;
     }
@@ -336,10 +340,12 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (ds && (iid == IID_IDirectSound || iid == IID_IDirectSound8)) return ds->QueryInterface(iid, out);
-        if (dsc && iid == IID_IDirectSoundCapture) return dsc->QueryInterface(iid, out);
-        if (iid == IID_IUnknown) { unk_.AddRef(); *out = &unk_; return S_OK; }
-        if (iid == IID_IDirectSoundFullDuplex) { AddRef(); *out = this; return S_OK; }
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_INVALIDARG; }
+        if (ds && (*piid == IID_IDirectSound || *piid == IID_IDirectSound8)) return ds->QueryInterface(*piid, out);
+        if (dsc && *piid == IID_IDirectSoundCapture) return dsc->QueryInterface(*piid, out);
+        if (*piid == IID_IUnknown) { unk_.AddRef(); *out = &unk_; return S_OK; }
+        if (*piid == IID_IDirectSoundFullDuplex) { AddRef(); *out = this; return S_OK; }
         *out = nullptr;
         return E_NOINTERFACE;
     }

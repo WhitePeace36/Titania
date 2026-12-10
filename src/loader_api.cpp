@@ -257,9 +257,9 @@ static WINAPI void *tt_RtlGetUnloadEventTrace(void) { return unload_events; }
 static WINAPI void tt_RtlGetUnloadEventTraceEx(ULONG **size, ULONG **count, void **trace)
 {
     static ULONG element_size = sizeof(unload_event_), element_count = UNLOAD_EVENTS;
-    *size = &element_size;
-    *count = &element_count;
-    *trace = &unload_events_ptr;
+    if (size) *size = &element_size;
+    if (count) *count = &element_count;
+    if (trace) *trace = &unload_events_ptr;
 }
 
 /* the last reference is gone: DLL_PROCESS_DETACH (TLS callbacks, DllMain), then the module leaves the
@@ -1051,6 +1051,7 @@ static WINAPI void *tt_DelayLoadFailureHook(LPCSTR dll, LPCSTR proc)
 static WINAPI void *tt_ResolveDelayLoadedAPI(void *base, const delay_desc *d, delay_hook_t dll_hook, delay_sys_hook_t sys_hook, void **thunk, ULONG flags)
 {
     (void)flags;
+    if (!base || !d || !thunk) return nullptr;
     uint8_t *b = (uint8_t *)base;
     void **iat = (void **)(b + d->iat);
     const ULONG_PTR *names = (const ULONG_PTR *)(b + d->int_);
@@ -1106,6 +1107,7 @@ static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
     size_t n = tt_wcslen(path);
     DWORD r = (DWORD)n;
     if (!size) r = 0;
+    else if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); r = 0; }
     else if (n >= size) { memcpy(buf, path, (size - 1) * 2); buf[size - 1] = 0; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); r = size; }
     else memcpy(buf, path, (n + 1) * 2);
     free(path);
@@ -1183,6 +1185,7 @@ static WINAPI DWORD tt_GetModuleFileNameA(HMODULE h, LPSTR buf, DWORD size)
     char *s = tt_w2acp(w, -1);
     size_t l = strlen(s);
     if (!size) { free(s); return 0; }
+    if (!buf) { free(s); tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (l >= size) { memcpy(buf, s, size - 1); buf[size - 1] = 0; free(s); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return size; }
     memcpy(buf, s, l + 1); free(s);
     return (DWORD)l;

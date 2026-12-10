@@ -32,8 +32,11 @@ ID2D1Factory *factory_iface(Factory *f) { return f; }
 
 HRESULT WINAPI Factory::QueryInterface(const GUID &iid, void **out)
 {
-    if (out && iid == IID_ID2D1Multithread) { *out = static_cast<ID2D1Multithread *>(new Multithread(this)); return S_OK; }
-    return qi(iid, out, { &IID_ID2D1Factory, &IID_ID2D1Factory1, &IID_ID2D1Factory2 });
+    if (!out) return E_POINTER;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid) { *out = nullptr; return E_POINTER; }
+    if (*piid == IID_ID2D1Multithread) { *out = static_cast<ID2D1Multithread *>(new Multithread(this)); return S_OK; }
+    return qi(*piid, out, { &IID_ID2D1Factory, &IID_ID2D1Factory1, &IID_ID2D1Factory2 });
 }
 
 UINT system_dpi()
@@ -584,11 +587,13 @@ static WINAPI HRESULT tt_D2D1CreateDeviceContext(tt::IUnknown *surface, const D2
 }
 static WINAPI void tt_D2D1MakeRotateMatrix(FLOAT angle, D2D1_POINT_2F c, D2D1_MATRIX_3X2_F *m)
 {
+    if (!m) return;
     float a = angle * 3.14159265358979f / 180, s = sinf(a), co = cosf(a);
     *m = { co, s, -s, co, c.x - c.x * co + c.y * s, c.y - c.x * s - c.y * co };
 }
 static WINAPI void tt_D2D1MakeSkewMatrix(FLOAT ax, FLOAT ay, D2D1_POINT_2F c, D2D1_MATRIX_3X2_F *m)
 {
+    if (!m) return;
     float tx = tanf(ax * 3.14159265358979f / 180), ty = tanf(ay * 3.14159265358979f / 180);
     *m = { 1, ty, tx, 1, -c.y * tx, -c.x * ty };
 }

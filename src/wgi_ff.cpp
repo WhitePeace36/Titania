@@ -164,8 +164,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid_in, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid_in == IID_IAsyncInfo) { AddRef(); *out = static_cast<IAsyncInfo *>(&info_); return S_OK; }
-        return qi(iid_in, out, { &IID_IInspectable, &IID_IAgileObject, &iid() });
+        const GUID *piid = tt_refiid_ptr(iid_in);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IAsyncInfo) { AddRef(); *out = static_cast<IAsyncInfo *>(&info_); return S_OK; }
+        return qi(*piid, out, { &IID_IInspectable, &IID_IAgileObject, &iid() });
     }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &iid(), &IID_IAsyncInfo }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override
@@ -177,22 +179,30 @@ public:
     /* a null handler is accepted and uses up the one assignment, as WRL's and C++/WinRT's operations do */
     HRESULT WINAPI put_Completed(IAsyncOpHandler *h) override
     {
+        if (closed()) return E_ILLEGAL_METHOD_CALL;
+        if (h) h->AddRef();
+        HRESULT hr = S_OK;
         {
             tt::ScopedLock l(lock_);
-            if (closed()) return E_ILLEGAL_METHOD_CALL;
-            if (handler_set_) return E_ILLEGAL_DELEGATE_ASSIGNMENT;   /* a handler can be set once */
-            handler_set_ = true;
-            if (h) (handler_ = h)->AddRef();
+            if (closed()) hr = E_ILLEGAL_METHOD_CALL;
+            else if (handler_set_) hr = E_ILLEGAL_DELEGATE_ASSIGNMENT;   /* a handler can be set once */
+            else { handler_set_ = true; handler_ = h; }
         }
+        if (hr != S_OK) { if (h) h->Release(); return hr; }
         if (h) h->Invoke(static_cast<IAsyncOp *>(this), status());
         return S_OK;
     }
     HRESULT WINAPI get_Completed(IAsyncOpHandler **h) override
     {
         if (!h) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (closed()) return E_ILLEGAL_METHOD_CALL;
-        if ((*h = handler_)) handler_->AddRef();
+        IAsyncOpHandler *cur = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (closed()) return E_ILLEGAL_METHOD_CALL;
+            cur = handler_;
+        }
+        if (cur) cur->AddRef();
+        *h = cur;
         return S_OK;
     }
     HRESULT WINAPI GetResults(void *v) override
@@ -335,13 +345,15 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
         void *typed = type == T_CONSTANT ? (void *)static_cast<IConstantForceEffect *>(&constant)
                     : type == T_RAMP ? (void *)static_cast<IRampForceEffect *>(&ramp)
                     : type == T_PERIODIC ? (void *)static_cast<IPeriodicForceEffect *>(&periodic)
                     : (void *)static_cast<IConditionForceEffect *>(&condition);
-        if (iid == typed_iid()) { AddRef(); *out = typed; return S_OK; }
-        if (iid == IID_TtWgiEffect) { AddRef(); *out = this; return S_OK; }
-        return qi(iid, out, { &IID_IInspectable, &IID_IAgileObject, &IID_IForceFeedbackEffect });
+        if (*piid == typed_iid()) { AddRef(); *out = typed; return S_OK; }
+        if (*piid == IID_TtWgiEffect) { AddRef(); *out = this; return S_OK; }
+        return qi(*piid, out, { &IID_IInspectable, &IID_IAgileObject, &IID_IForceFeedbackEffect });
     }
     const GUID &typed_iid() const
     {
@@ -697,8 +709,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override   /* a static object: references do not matter */
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject || iid == IID_IActivationFactory) *out = static_cast<tt::IActivationFactory *>(this);
-        else if (kind_iid() && iid == *kind_iid()) *out = static_cast<IKindFactory *>(&kinds);
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == IID_IActivationFactory) *out = static_cast<tt::IActivationFactory *>(this);
+        else if (kind_iid() && *piid == *kind_iid()) *out = static_cast<IKindFactory *>(&kinds);
         else { *out = nullptr; return E_NOINTERFACE; }
         return S_OK;
     }

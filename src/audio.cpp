@@ -45,6 +45,7 @@
 #include <sys/random.h>
 #include <sys/syscall.h>
 #include <math.h>
+#include <new>
 #include <string>
 #include <vector>
 #include <time.h>
@@ -301,6 +302,33 @@ struct Device {
     UINT64 want_until = 0;
 };
 
+template <class T> struct AudioComBox {
+    LONG refs = 1;
+    T *p;
+    explicit AudioComBox(T *u) : p(u) {}
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void unpin()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (p) p->Release();
+            delete this;
+        }
+    }
+};
+template <class T> class AudioComRef {
+    AudioComBox<T> *b_ = nullptr;
+public:
+    AudioComRef() = default;
+    explicit AudioComRef(AudioComBox<T> *b) : b_(b) {}
+    AudioComRef(const AudioComRef &o) : b_(o.b_) { if (b_) b_->pin(); }
+    AudioComRef(AudioComRef &&o) noexcept : b_(o.b_) { o.b_ = nullptr; }
+    AudioComRef &operator=(const AudioComRef &o) { if (this != &o) { if (o.b_) o.b_->pin(); reset(); b_ = o.b_; } return *this; }
+    AudioComRef &operator=(AudioComRef &&o) noexcept { if (this != &o) { reset(); b_ = o.b_; o.b_ = nullptr; } return *this; }
+    ~AudioComRef() { reset(); }
+    void reset() { AudioComBox<T> *old = b_; b_ = nullptr; if (old) old->unpin(); }
+    AudioComBox<T> *operator->() const { return b_; }
+};
+
 struct Backend {
     pthread_mutex_t init_lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;    /* device lists and callback lists */
@@ -311,7 +339,8 @@ struct Backend {
     std::string default_name[2];
     std::vector<Device *> devs[2];                       /* never freed: interfaces keep pointers */
     Device *def[2];
-    std::vector<std::pair<Device *, IAudioEndpointVolumeCallback *>> vol_cbs;
+    /* Raw AudioComBox* entries so process exit never runs COM Release() from a global destructor. */
+    std::vector<std::pair<Device *, AudioComBox<IAudioEndpointVolumeCallback> *>> vol_cbs;
     std::vector<IMMNotificationClient *> dev_cbs;
 } be;
 
@@ -884,6 +913,7 @@ bool vol_ok(float v) { return v >= 0.0f && v <= 1.0f; }
  * and NULL mean the process's default session). Session volume is shared by all its streams.
  * Sessions live as long as the process, like on Windows; they are never freed. */
 class AudioClient;
+class SessionControl;
 struct Session {
     Device *dev;
     GUID guid;
@@ -893,8 +923,8 @@ struct Session {
     int state = AudioSessionStateInactive;
     std::u16string display, icon;
     GUID grouping = {};
-    std::vector<AudioClient *> clients;          /* guarded by sess_lock */
-    std::vector<IAudioSessionEvents *> events;   /* guarded by sess_lock, AddRef'd */
+    std::vector<AudioClient *> clients;                        /* guarded by sess_lock */
+    std::vector<AudioComBox<IAudioSessionEvents> *> events;    /* guarded by sess_lock, raw boxed */
     Session() { for (float &v : chvol) v = 1.0f; }
 };
 pthread_mutex_t sess_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -923,11 +953,12 @@ template <class F> void session_notify(Session *s, F f)
         if (s->events.empty()) return;
     }
     notify_post([s, f]() {
-        std::vector<IAudioSessionEvents *> cbs;
+        std::vector<AudioComRef<IAudioSessionEvents>> cbs;
         pthread_mutex_lock(&sess_lock);
-        for (auto *c : s->events) { c->AddRef(); cbs.push_back(c); }
+        cbs.reserve(s->events.size());
+        for (auto *b : s->events) { b->pin(); cbs.emplace_back(b); }
         pthread_mutex_unlock(&sess_lock);
-        for (auto *c : cbs) { f(c); c->Release(); }
+        for (auto &b : cbs) f(b->p);
     });
 }
 void session_volume_changed(Session *s, const GUID *ctx)
@@ -1690,7 +1721,7 @@ public:
     }
     bool rate_adjust() const { return rate_adjust_; }
     IAudioClockAdjustment *clock_adjust() { AddRef(); return &adjust_; }
-    tt::IUnknown *session_ctl_ = nullptr;   /* GetService(IAudioSessionControl): one object per client (lock_) */
+    SessionControl *session_ctl_ = nullptr;   /* GetService(IAudioSessionControl): one object per client (lock_) */
 private:
     /* per-channel peaks of frames that went to (or came from) the device: IAudioMeterInformation */
     /* Measured while a meter exists and for a grace time after one was last created, read or released:
@@ -2299,6 +2330,7 @@ class SessionControl final : public tt::Com<SessionControl, IAudioSessionControl
     LONG refs_ = 1;
 public:
     explicit SessionControl(Session *s, AudioClient *owner = nullptr) : s_(s), owner_(owner) { if (owner_) owner_->AddRef(); }
+    void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
@@ -2363,21 +2395,23 @@ public:
         if (!cb) return E_POINTER;
         notify_start();
         cb->AddRef();
+        auto *box = new (std::nothrow) AudioComBox<IAudioSessionEvents>(cb);
+        if (!box) { cb->Release(); return E_OUTOFMEMORY; }
         tt::ScopedLock l(sess_lock);
-        s_->events.push_back(cb);
+        s_->events.push_back(box);
         return S_OK;
     }
     HRESULT WINAPI UnregisterAudioSessionNotification(IAudioSessionEvents *cb) override
     {
         if (!cb) return E_POINTER;
-        IAudioSessionEvents *found = nullptr;
+        AudioComBox<IAudioSessionEvents> *found = nullptr;
         {
             tt::ScopedLock l(sess_lock);
             for (size_t i = 0; i < s_->events.size(); i++)
-                if (s_->events[i] == cb) { found = cb; s_->events.erase(s_->events.begin() + i); break; }
+                if (s_->events[i]->p == cb) { found = s_->events[i]; s_->events.erase(s_->events.begin() + i); break; }
         }
         if (!found) return E_NOTFOUND;
-        found->Release();
+        found->unpin();
         return S_OK;
     }
     HRESULT WINAPI GetSessionIdentifier(LPWSTR *id) override { return identifier(id, false); }
@@ -2489,9 +2523,9 @@ HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
     }
     else if (iid == IID_IAudioSessionControl) {   /* the same object every time (IAudioSessionControl2 only through it) */
         tt::ScopedLock l(lock_);
-        if (session_ctl_) session_ctl_->AddRef();
+        if (session_ctl_) session_ctl_->addref_internal();
         else session_ctl_ = new SessionControl(session_, this);
-        *out = session_ctl_;
+        *out = static_cast<IAudioSessionControl2 *>(session_ctl_);
         return S_OK;
     }
     else {
@@ -2532,9 +2566,9 @@ void post_volume_event(Device *d, const GUID &ctx)
         if (!any) return;
     }
     notify_post([d, ctx]() {
-        std::vector<IAudioEndpointVolumeCallback *> cbs;
+        std::vector<AudioComRef<IAudioEndpointVolumeCallback>> cbs;
         pthread_mutex_lock(&be.lock);
-        for (auto &p : be.vol_cbs) if (p.first == d) { p.second->AddRef(); cbs.push_back(p.second); }
+        for (auto &p : be.vol_cbs) if (p.first == d) { p.second->pin(); cbs.emplace_back(p.second); }
         pthread_mutex_unlock(&be.lock);
         unsigned char buf[sizeof(AUDIO_VOLUME_NOTIFICATION_DATA) + 32 * sizeof(float)];
         auto *n = (AUDIO_VOLUME_NOTIFICATION_DATA *)buf;
@@ -2545,7 +2579,7 @@ void post_volume_event(Device *d, const GUID &ctx)
         n->fMasterVolume = scalar_of(vol_max(d->vol));
         for (unsigned c = 0; c < d->vol.channels; c++) n->afChannelVolumes[c] = scalar_of(d->vol.v[c]);
         pthread_mutex_unlock(&be.vlock);
-        for (auto *c : cbs) { c->OnNotify(n); c->Release(); }
+        for (auto &b : cbs) b->p->OnNotify(n);
     });
 }
 
@@ -2618,21 +2652,23 @@ public:
         if (!cb) return E_POINTER;
         notify_start();
         cb->AddRef();
+        auto *box = new (std::nothrow) AudioComBox<IAudioEndpointVolumeCallback>(cb);
+        if (!box) { cb->Release(); return E_OUTOFMEMORY; }
         tt::ScopedLock l(be.lock);
-        be.vol_cbs.emplace_back(d_, cb);
+        be.vol_cbs.emplace_back(d_, box);
         return S_OK;
     }
     HRESULT WINAPI UnregisterControlChangeNotify(IAudioEndpointVolumeCallback *cb) override
     {
         if (!cb) return E_POINTER;
-        IAudioEndpointVolumeCallback *found = nullptr;
+        AudioComBox<IAudioEndpointVolumeCallback> *found = nullptr;
         {
             tt::ScopedLock l(be.lock);
             for (size_t i = 0; i < be.vol_cbs.size(); i++)
-                if (be.vol_cbs[i].first == d_ && be.vol_cbs[i].second == cb) { found = cb; be.vol_cbs.erase(be.vol_cbs.begin() + i); break; }
+                if (be.vol_cbs[i].first == d_ && be.vol_cbs[i].second->p == cb) { found = be.vol_cbs[i].second; be.vol_cbs.erase(be.vol_cbs.begin() + i); break; }
         }
         if (!found) return E_INVALIDARG;
-        found->Release();
+        found->unpin();
         return S_OK;
     }
     HRESULT WINAPI GetChannelCount(UINT *n) override { if (!n) return E_POINTER; tt::ScopedLock l(be.vlock); *n = d_->vol.channels; return S_OK; }

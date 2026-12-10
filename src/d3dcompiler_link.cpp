@@ -1900,13 +1900,15 @@ struct ModuleInstance final : tt::Com<ModuleInstance, ID3D11ModuleInstance_> {
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (iid == IID_TT_ModuleInstanceImpl_) {
-            if (!out) return E_POINTER;
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_TT_ModuleInstanceImpl_) {
             AddRef();
             *out = this;
             return S_OK;
         }
-        return qi(iid, out, { &IID_ID3D11ModuleInstance_ });
+        return qi(*piid, out, { &IID_ID3D11ModuleInstance_ });
     }
 
     static bool binding_matches_kind(UINT bind_type, int kind)
@@ -2014,13 +2016,15 @@ struct Module final : tt::Com<Module, ID3D11Module_> {
     std::shared_ptr<ModuleData> data;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (iid == IID_TT_ModuleImpl_) {
-            if (!out) return E_POINTER;
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_TT_ModuleImpl_) {
             AddRef();
             *out = this;
             return S_OK;
         }
-        return qi(iid, out, { &IID_ID3D11Module_ });
+        return qi(*piid, out, { &IID_ID3D11Module_ });
     }
     HRESULT WINAPI CreateInstance(const char *ns, ID3D11ModuleInstance_ **out) override
     {
@@ -2539,13 +2543,15 @@ struct LinkingNode final : tt::Com<LinkingNode, ID3D11LinkingNode_> {
     std::shared_ptr<FlgNodeData> data;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (iid == IID_TT_LinkingNodeImpl_) {
-            if (!out) return E_POINTER;
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_TT_LinkingNodeImpl_) {
             AddRef();
             *out = this;
             return S_OK;
         }
-        return qi(iid, out, { &IID_ID3D11LinkingNode_ });
+        return qi(*piid, out, { &IID_ID3D11LinkingNode_ });
     }
 };
 

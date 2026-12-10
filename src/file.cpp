@@ -1087,6 +1087,7 @@ static WINAPI BOOL tt_GetFileSizeEx(HANDLE h, LONGLONG *sz)
     if (fd < 0) return FALSE;
     struct stat st; int r = fstat(fd, &st);
     if (r) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    if (!sz) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *sz = st.st_size;
     return TRUE;
 }
@@ -1295,6 +1296,7 @@ static WINAPI BOOL tt_GetFileInformationByHandle(HANDLE h, BY_HANDLE_FILE_INFORM
     if (fd < 0) return FALSE;
     struct stat st; struct timespec birth;
     if (tt_stat_birth(fd, "", AT_EMPTY_PATH, &st, &birth)) { tt_set_last_error(tt_path_error(o->u.file.path, errno)); return FALSE; }
+    if (!fi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD rp = o->u.file.link == TT_FILE_LINK ? tt_file_link_stat(o.get(), &st) : 0;   /* the link itself */
     fi->dwFileAttributes = attrs_from_stat(&st, o->u.file.path) | rp;
     unix_to_ft(&birth, &fi->ftCreationTime); unix_to_ft(&st.st_atim, &fi->ftLastAccessTime); unix_to_ft(&st.st_mtim, &fi->ftLastWriteTime);
@@ -1430,6 +1432,7 @@ static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, D
 static WINAPI BOOL tt_CreatePipe(HANDLE *r, HANDLE *w, void *sa, DWORD sz)
 {
     (void)sz;
+    if (!r || !w) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     int fds[2];
     if (pipe2(fds, O_CLOEXEC)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
     *r = tt_handle_alloc_sa(file_obj(fds[0], NULL), sa); *w = tt_handle_alloc_sa(file_obj(fds[1], NULL), sa);

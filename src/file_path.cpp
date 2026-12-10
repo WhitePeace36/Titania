@@ -337,6 +337,7 @@ static WINAPI DWORD tt_GetCurrentDirectoryW(DWORD n, LPWSTR buf)
     if (!l) return 0;
     WCHAR *w = tt_u2w(tmp, -1); l = (DWORD)tt_wcslen(w);
     if (l >= n) { free(w); return l + 1; }
+    if (!buf) { free(w); tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     memcpy(buf, w, (l + 1) * 2); free(w);
     return l;
 }
@@ -552,7 +553,15 @@ static WINAPI DWORD tt_GetFullPathNameW(LPCWSTR in, DWORD n, LPWSTR buf, LPWSTR 
     if (tt_debug > 1 && r && r < n) { char *a = tt_w2u(in, -1), *b = tt_w2u(buf, -1); TT_TRACE("GetFullPathNameW(%s, %u) -> %s\n", a, n, b); free(a); free(b); }
     return r;
 }
-static WINAPI DWORD tt_GetLongPathNameW(LPCWSTR s, LPWSTR d, DWORD n) { DWORD l = (DWORD)tt_wcslen(s); if (l >= n) return l + 1; memmove(d, s, (l + 1) * 2); return l; }
+static WINAPI DWORD tt_GetLongPathNameW(LPCWSTR s, LPWSTR d, DWORD n)
+{
+    if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    DWORD l = (DWORD)tt_wcslen(s);
+    if (l >= n) return l + 1;
+    if (!d) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    memmove(d, s, (l + 1) * 2);
+    return l;
+}
 static WINAPI DWORD tt_GetShortPathNameW(LPCWSTR s, LPWSTR d, DWORD n) { return tt_GetLongPathNameW(s, d, n); }
 static WINAPI DWORD tt_GetLongPathNameA(LPCSTR s, LPSTR d, DWORD n) { return copy_out_u8(s, d, n); }   /* already in the caller's code page */
 /* drives: C: (drive_c), Z: (the host's /) and every prefix dosdevices/<letter>: link that leads to a directory */
@@ -933,6 +942,7 @@ static tt_object *find_open(const char *wpat)
 }
 static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
 {
+    if (!fd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     tt::AU u8pat(pat, tt_file_cp());
     char name[NAME_MAX + 1]; struct stat st;
     bool dev;
@@ -947,6 +957,7 @@ static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
 }
 static WINAPI HANDLE tt_FindFirstFileW(LPCWSTR pat, WIN32_FIND_DATAW *fd)
 {
+    if (!fd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     tt::U8 u8pat(pat);
     char name[NAME_MAX + 1]; struct stat st;
     bool dev;

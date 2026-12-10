@@ -21,6 +21,7 @@
  */
 #include "user.h"
 #include "com.h"
+#include <new>
 #include <string>
 #include <vector>
 #include <unistd.h>
@@ -84,8 +85,32 @@ namespace {
 constexpr DWORD MK_LBUTTON = 1, TYMED_HGLOBAL = 1, DVASPECT_CONTENT = 1;
 constexpr DWORD DROPEFFECT_COPY = 1, DROPEFFECT_MOVE = 2;
 
+struct DropBox {
+    LONG refs = 1;
+    IDropTarget_ *p;
+    explicit DropBox(IDropTarget_ *u) : p(u) {}
+    void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void unpin()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (p) p->Release();
+            delete this;
+        }
+    }
+};
+class DropRef {
+    DropBox *b_ = nullptr;
+public:
+    DropRef() = default;
+    explicit DropRef(DropBox *b) : b_(b) {}
+    DropRef(const DropRef &) = delete;
+    DropRef &operator=(const DropRef &) = delete;
+    ~DropRef() { if (b_) b_->unpin(); }
+};
+
 pthread_mutex_t drop_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
-std::vector<std::pair<HWND, IDropTarget_ *>> drop_targets;
+/* Raw DropBox* entries so process exit never runs COM Release() from a global destructor. */
+std::vector<std::pair<HWND, DropBox *>> drop_targets;
 
 DWORD current_tid() { return api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId")(); }
 /* pure read-only lookup for tt-wayland (no Win32 TEB/SEH: never call PE COM AddRef/Release here) */
@@ -106,9 +131,17 @@ HWND find_target_hwnd(HWND h)
 IDropTarget_ *target_of(HWND h, HWND *found)
 {
     for (int depth = 0; h && depth < 64; depth++) {
+        DropBox *box = nullptr;
         {
             tt::ScopedLock l(drop_lock);
-            for (auto &d : drop_targets) if (d.first == h) { d.second->AddRef(); if (found) *found = h; return d.second; }
+            for (auto &d : drop_targets) if (d.first == h) { box = d.second; box->pin(); break; }
+        }
+        if (box) {
+            DropRef ref(box);
+            IDropTarget_ *t = box->p;
+            t->AddRef();
+            if (found) *found = h;
+            return t;
         }
         tt_window *w = tt_window_get(h);
         if (!w || !(w->style & 0x40000000 /* WS_CHILD */)) break;
@@ -591,24 +624,32 @@ static WINAPI HRESULT tt_RegisterDragDrop(HWND h, tt::IUnknown *target)
     {
         tt::ScopedLock l(drop_lock);
         for (auto &d : drop_targets) if (d.first == h) return DRAGDROP_E_ALREADYREGISTERED;
-        target->AddRef();
-        drop_targets.push_back({ h, (IDropTarget_ *)target });
     }
+    target->AddRef();
+    DropBox *box = new (std::nothrow) DropBox((IDropTarget_ *)target);
+    if (!box) { target->Release(); return E_OUTOFMEMORY; }
+    bool dup = false;
+    {
+        tt::ScopedLock l(drop_lock);
+        for (auto &d : drop_targets) if (d.first == h) { dup = true; break; }
+        if (!dup) drop_targets.push_back({ h, box });
+    }
+    if (dup) { box->unpin(); return DRAGDROP_E_ALREADYREGISTERED; }
     api<BOOL (WINAPI *)(HWND, const WCHAR *, HANDLE)>("user32", "SetPropW")(h, ole_drop_prop, (HANDLE)target);
     return S_OK;
 }
 static WINAPI HRESULT tt_RevokeDragDrop(HWND h)
 {
     bool valid = tt_window_get(h) != nullptr;
-    IDropTarget_ *t = nullptr;
+    DropBox *b = nullptr;
     {
         tt::ScopedLock l(drop_lock);
-        for (size_t k = 0; k < drop_targets.size(); k++) if (drop_targets[k].first == h) { t = drop_targets[k].second; drop_targets.erase(drop_targets.begin() + (long)k); break; }
+        for (size_t k = 0; k < drop_targets.size(); k++) if (drop_targets[k].first == h) { b = drop_targets[k].second; drop_targets.erase(drop_targets.begin() + (long)k); break; }
     }
     if (valid) api<HANDLE (WINAPI *)(HWND, const WCHAR *)>("user32", "RemovePropW")(h, ole_drop_prop);
-    if (!valid) { if (t) t->Release(); return DRAGDROP_E_INVALIDHWND; }
-    if (!t) return DRAGDROP_E_NOTREGISTERED;
-    t->Release();
+    if (!valid) { if (b) b->unpin(); return DRAGDROP_E_INVALIDHWND; }
+    if (!b) return DRAGDROP_E_NOTREGISTERED;
+    b->unpin();
     return S_OK;
 }
 static WINAPI HRESULT tt_DoDragDrop(IDataObject_ *data, IDropSource_ *source, DWORD ok, DWORD *effect)
@@ -706,8 +747,11 @@ struct DragHelper final : tt::Com<DragHelper, IDragSourceHelper2_> {
     DragHelper() { target.o = this; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_IDropTargetHelper_) { AddRef(); *out = static_cast<IDropTargetHelper_ *>(&target); return S_OK; }
-        return qi(iid, out, { &IID_IDragSourceHelper_, &IID_IDragSourceHelper2_ });
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IDropTargetHelper_) { AddRef(); *out = static_cast<IDropTargetHelper_ *>(&target); return S_OK; }
+        return qi(*piid, out, { &IID_IDragSourceHelper_, &IID_IDragSourceHelper2_ });
     }
     /* the image goes with the data object to its DoDragDrop; the bitmap is ours (deleted) on success */
     HRESULT WINAPI InitializeFromBitmap(SHDRAGIMAGE_ *img, IDataObject_ *data) override

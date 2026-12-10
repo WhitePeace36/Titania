@@ -38,6 +38,7 @@ extern "C" WINAPI UINT tt_SysStringByteLen(BSTR s) { return s ? *(const DWORD *)
 extern "C" WINAPI UINT tt_SysStringLen(BSTR s) { return tt_SysStringByteLen(s) / 2; }
 static WINAPI INT tt_SysReAllocStringLen(BSTR *old, const WCHAR *s, UINT n)
 {
+    if (!old) return FALSE;
     BSTR b = tt_SysAllocStringLen(s, n);   /* s may point into *old */
     if (!b) return FALSE;
     tt_SysFreeString(*old); *old = b;
@@ -133,8 +134,8 @@ static WINAPI INT tt_VariantTimeToDosDateTime(DATE v, USHORT *dd, USHORT *dt)
 {
     SYSTEMTIME_ st;
     if (!tt_VariantTimeToSystemTime(v, &st) || st.wYear < 1980 || st.wYear > 2107) return FALSE;
-    *dd = (USHORT)(((st.wYear - 1980) << 9) | (st.wMonth << 5) | st.wDay);
-    *dt = (USHORT)((st.wHour << 11) | (st.wMinute << 5) | (st.wSecond / 2));
+    if (dd) *dd = (USHORT)(((st.wYear - 1980) << 9) | (st.wMonth << 5) | st.wDay);
+    if (dt) *dt = (USHORT)((st.wHour << 11) | (st.wMinute << 5) | (st.wSecond / 2));
     return TRUE;
 }
 
@@ -462,7 +463,7 @@ static WINAPI HRESULT tt_VarBstrFromI8(LONGLONG x, LCID l, ULONG f, BSTR *o) { (
 static WINAPI HRESULT tt_VarBstrFromUI4(ULONG x, LCID l, ULONG f, BSTR *o) { (void)l; (void)f; VARIANT v; tt_VariantInit(&v); v.vt = VT_UI4; v.ulVal = x; return bstr_from(v, o); }
 static WINAPI HRESULT tt_VarBstrFromR8(double x, LCID l, ULONG f, BSTR *o) { (void)l; (void)f; VARIANT v; tt_VariantInit(&v); v.vt = VT_R8; v.dblVal = x; return bstr_from(v, o); }
 static WINAPI HRESULT tt_VarBstrFromBool(VARIANT_BOOL x, LCID l, ULONG f, BSTR *o) { (void)l; VARIANT v; tt_VariantInit(&v); v.vt = VT_BOOL; v.boolVal = x; VARIANT r; tt_VariantInit(&r); HRESULT hr = tt_VariantChangeType(&r, &v, (USHORT)f, VT_BSTR); if (hr >= 0) *o = r.bstrVal; return hr; }
-static WINAPI HRESULT tt_VarR8FromI4(LONG x, double *o) { *o = x; return S_OK; }
+static WINAPI HRESULT tt_VarR8FromI4(LONG x, double *o) { if (!o) return E_INVALIDARG; *o = x; return S_OK; }
 static WINAPI HRESULT tt_VarI4FromR8(double x, LONG *o) { num n = { false, 0, x }; int64_t i; HRESULT hr = num_to_int(n, INT32_MIN, INT32_MAX, &i); if (hr >= 0) *o = (LONG)i; return hr; }
 
 /* ------------------------------------------------------------------ SAFEARRAY */
@@ -523,6 +524,7 @@ static WINAPI HRESULT tt_SafeArrayAllocDescriptor(UINT dims, SAFEARRAY **out)
 }
 static WINAPI HRESULT tt_SafeArrayAllocDescriptorEx(VARTYPE vt, UINT dims, SAFEARRAY **out)
 {
+    if (!out) return E_INVALIDARG;
     HRESULT hr = tt_SafeArrayAllocDescriptor(dims, out);
     if (hr < 0) return hr;
     (*out)->fFeatures = vt_features(vt);
@@ -683,6 +685,7 @@ static HRESULT sa_offset(SAFEARRAY *psa, const LONG *idx, ULONG64 *off)
 }
 static WINAPI HRESULT tt_SafeArrayPtrOfIndex(SAFEARRAY *psa, LONG *idx, void **out)
 {
+    if (!psa) return E_INVALIDARG;
     ULONG64 off; HRESULT hr = sa_offset(psa, idx, &off);
     if (hr < 0) return hr;
     if (!out) return E_INVALIDARG;
@@ -691,6 +694,7 @@ static WINAPI HRESULT tt_SafeArrayPtrOfIndex(SAFEARRAY *psa, LONG *idx, void **o
 }
 static WINAPI HRESULT tt_SafeArrayPutElement(SAFEARRAY *psa, LONG *idx, void *val)
 {
+    if (!psa) return E_INVALIDARG;
     ULONG64 off; HRESULT hr = sa_offset(psa, idx, &off);
     if (hr < 0) return hr;
     uint8_t *cell = (uint8_t *)psa->pvData + off;
@@ -709,11 +713,13 @@ static WINAPI HRESULT tt_SafeArrayPutElement(SAFEARRAY *psa, LONG *idx, void *va
         *(IUnknown **)cell = u;
         return S_OK;
     }
+    if (!val) return E_INVALIDARG;
     memcpy(cell, val, psa->cbElements);
     return S_OK;
 }
 static WINAPI HRESULT tt_SafeArrayGetElement(SAFEARRAY *psa, LONG *idx, void *out)
 {
+    if (!psa) return E_INVALIDARG;
     ULONG64 off; HRESULT hr = sa_offset(psa, idx, &off);
     if (hr < 0) return hr;
     if (!out) return E_INVALIDARG;
@@ -894,17 +900,19 @@ struct ErrorInfoImpl final : IErrorInfo {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IErrorInfo_) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = NULL; return E_POINTER; }
+        if (*piid == IID_IUnknown || *piid == IID_IErrorInfo_) {
             AddRef();
             *out = static_cast<IErrorInfo *>(this);
             return S_OK;
         }
-        if (iid == IID_ICreateErrorInfo_) {
+        if (*piid == IID_ICreateErrorInfo_) {
             AddRef();
             *out = static_cast<ICreateErrorInfo_ *>(&create_tear);
             return S_OK;
         }
-        if (iid == IID_ISupportErrorInfo_) {
+        if (*piid == IID_ISupportErrorInfo_) {
             AddRef();
             *out = static_cast<ISupportErrorInfo_ *>(&support_tear);
             return S_OK;

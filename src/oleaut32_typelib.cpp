@@ -80,6 +80,7 @@ struct Type {
     int kind = 0, index = 0; GUID guid{}; WORD flags = 0, major = 0, minor = 0, vft = 0, align = 0; ULONG size = 0;
     TYPEDESC alias{}; const WCHAR *name = nullptr, *doc = nullptr; DWORD helpctx = 0, helpstrctx = 0; int32_t cust = -1;
     USHORT hash = 0;   /* the stored hash of the name (the low word of LHashValOfNameSys) */
+    std::u16string mops;
     std::vector<Func> funcs; std::vector<Var> vars; std::vector<Impl> impls;
 };
 struct Lib {
@@ -488,8 +489,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_ITypeComp) { AddRef(); *out = this; return S_OK; }
-        return owner->QueryInterface(iid, out);   /* the type library or type info it belongs to */
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_ITypeComp) { AddRef(); *out = this; return S_OK; }
+        return owner->QueryInterface(*piid, out);   /* the type library or type info it belongs to */
     }
     ULONG WINAPI AddRef() override { return owner->AddRef(); }
     ULONG WINAPI Release() override { return owner->Release(); }
@@ -537,7 +540,16 @@ public:
     HRESULT WINAPI GetRefTypeInfo(HREFTYPE h, ITypeInfo **out) override;
     HRESULT WINAPI AddressOfMember(MEMBERID, int, void **pp) override { if (pp) *pp = nullptr; return kind == TKIND_MODULE ? TYPE_E_DLLFUNCTIONNOTFOUND : TYPE_E_BADMODULEKIND; }
     HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override;
-    HRESULT WINAPI GetMops(MEMBERID, BSTR *m) override { if (!m) return E_INVALIDARG; *m = nullptr; return S_OK; }
+    HRESULT WINAPI GetMops(MEMBERID, BSTR *m) override
+    {
+        if (!m || !tt_mem_writable(m, sizeof(BSTR))) return E_INVALIDARG;
+        if (!t->mops.empty()) {
+            *m = tt_SysAllocStringLen((const WCHAR *)t->mops.c_str(), (UINT)t->mops.size());
+            return *m ? S_OK : E_OUTOFMEMORY;
+        }
+        *m = nullptr;
+        return S_OK;
+    }
     HRESULT WINAPI GetContainingTypeLib(ITypeLib **tl, UINT *idx) override;
     void WINAPI ReleaseTypeAttr(TYPEATTR *a) override { tt_heap_free(a); }
     void WINAPI ReleaseFuncDesc(FUNCDESC *f) override;
@@ -594,7 +606,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_ITypeLib || iid == IID_ITypeLib2) { AddRef(); *out = this; return S_OK; }
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IUnknown || *piid == IID_ITypeLib || *piid == IID_ITypeLib2) { AddRef(); *out = this; return S_OK; }
         *out = nullptr; return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -780,8 +794,10 @@ TypeInfoImpl::TypeInfoImpl(TypeLibImpl *l, Type *ty, bool iv) : lib(l), t(ty), i
 HRESULT WINAPI TypeInfoImpl::QueryInterface(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
-    if (iid == IID_IUnknown || iid == IID_ITypeInfo || iid == IID_ITypeInfo2 || iid == IID_TitaniaTypeInfo) { AddRef(); *out = this; return S_OK; }
-    if (iid == IID_ITypeComp) { AddRef(); *out = &comp; return S_OK; }
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid) { *out = nullptr; return E_POINTER; }
+    if (*piid == IID_IUnknown || *piid == IID_ITypeInfo || *piid == IID_ITypeInfo2 || *piid == IID_TitaniaTypeInfo) { AddRef(); *out = this; return S_OK; }
+    if (*piid == IID_ITypeComp) { AddRef(); *out = &comp; return S_OK; }
     *out = nullptr; return E_NOINTERFACE;
 }
 /* a type info lives as long as its library */
@@ -794,9 +810,9 @@ TypeInfoImpl *TypeInfoImpl::iface() { return dual_disp() ? lib->ifaces[(size_t)t
 void TypeInfoImpl::build_disp()
 {
     if (__builtin_expect(__atomic_load_n(&disp_state, __ATOMIC_ACQUIRE), 1)) return;
-    tt::ScopedLock l(lib->lock);
-    if (disp_state) return;
+    /* Walk the immutable base-interface chain without holding lib->lock so cross-library COM calls never invert locks. */
     std::vector<TypeInfoImpl *> chain;   /* from this interface to the root */
+    std::vector<ITypeInfo *> local_held;
     ITypeInfo *cur = iface();
     cur->AddRef();
     for (int depth = 0; cur && depth < MAX_DEPTH; depth++) {
@@ -805,7 +821,7 @@ void TypeInfoImpl::build_disp()
         cur = nullptr;
         if (!o) break;
         if (o->lib == lib) o->Release();   /* (a reference to our own library would keep it alive for ever) */
-        else held.push_back(o);           /* keeps the other library alive */
+        else local_held.push_back(o);      /* keeps the other library alive */
         o = o->iface();
         chain.push_back(o);
         HREFTYPE h;
@@ -813,9 +829,16 @@ void TypeInfoImpl::build_disp()
         if (!o->t->impls.empty() && o->GetRefTypeOfImplType(0, &h) >= 0 && o->GetRefTypeInfo(h, &b) >= 0) cur = b;
     }
     if (cur) cur->Release();
-    for (size_t k = chain.size(); k-- > 0;)
-        for (size_t i = 0; i < chain[k]->t->funcs.size(); i++) disp.push_back(DispFunc{ chain[k], i });
-    __atomic_store_n(&disp_state, 1, __ATOMIC_RELEASE);
+    {
+        tt::ScopedLock l(lib->lock);
+        if (!disp_state) {
+            held.swap(local_held);
+            for (size_t k = chain.size(); k-- > 0;)
+                for (size_t i = 0; i < chain[k]->t->funcs.size(); i++) disp.push_back(DispFunc{ chain[k], i });
+            __atomic_store_n(&disp_state, 1, __ATOMIC_RELEASE);
+        }
+    }
+    for (ITypeInfo *h : local_held) h->Release();
 }
 
 /* ------------------------------------------------------------------ descriptions (one heap block each) */
@@ -2063,8 +2086,10 @@ public:
 HRESULT WINAPI StdDispInner::QueryInterface(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
-    if (iid == IID_IUnknown) { AddRef(); *out = this; return S_OK; }
-    if (iid == IID_IDispatch_) { o->AddRef(); *out = static_cast<IDispatch *>(o); return S_OK; }
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid) { *out = nullptr; return E_POINTER; }
+    if (*piid == IID_IUnknown) { AddRef(); *out = this; return S_OK; }
+    if (*piid == IID_IDispatch_) { o->AddRef(); *out = static_cast<IDispatch *>(o); return S_OK; }
     *out = nullptr;
     return E_NOINTERFACE;
 }

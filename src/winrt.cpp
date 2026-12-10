@@ -197,7 +197,7 @@ struct RestrictedTearOff final : IRestrictedErrorInfo_ {
 struct RestrictedError final : IErrorInfo_ {
     LONG refs = 1;
     HRESULT hr = 0;
-    std::u16string desc, restricted;
+    std::u16string desc, restricted, source, help_file, ref_token;
     tt::IUnknown *language = nullptr;         /* RoOriginateLanguageException's exception object */
     IRestrictedErrorInfo_ *app = nullptr;     /* SetRestrictedErrorInfo: the program's object */
     RestrictedTearOff tear;
@@ -205,8 +205,10 @@ struct RestrictedError final : IErrorInfo_ {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_IErrorInfo_ || iid == IID_IAgileObject) { AddRef(); *out = static_cast<IErrorInfo_ *>(this); return S_OK; }
-        if (iid == IID_IRestrictedErrorInfo_) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IUnknown || *piid == IID_IErrorInfo_ || *piid == IID_IAgileObject) { AddRef(); *out = static_cast<IErrorInfo_ *>(this); return S_OK; }
+        if (*piid == IID_IRestrictedErrorInfo_) {
             if (app) { app->AddRef(); *out = app; return S_OK; }
             AddRef(); *out = &tear; return S_OK;
         }
@@ -221,7 +223,7 @@ struct RestrictedError final : IErrorInfo_ {
         return (ULONG)r;
     }
     HRESULT WINAPI GetGUID(GUID *g) override { if (!g) return E_INVALIDARG; memset(g, 0, sizeof *g); return S_OK; }
-    HRESULT WINAPI GetSource(BSTR_ *s) override { if (!s) return E_INVALIDARG; *s = nullptr; return S_OK; }
+    HRESULT WINAPI GetSource(BSTR_ *s) override { if (!s) return E_INVALIDARG; *s = source.empty() ? nullptr : bstr(source); return S_OK; }
     HRESULT WINAPI GetDescription(BSTR_ *d) override
     {
         if (!d) return E_INVALIDARG;
@@ -237,7 +239,7 @@ struct RestrictedError final : IErrorInfo_ {
         *d = bstr(restricted.empty() ? desc : restricted);
         return S_OK;
     }
-    HRESULT WINAPI GetHelpFile(BSTR_ *f) override { if (!f) return E_INVALIDARG; *f = nullptr; return S_OK; }
+    HRESULT WINAPI GetHelpFile(BSTR_ *f) override { if (!f) return E_INVALIDARG; *f = help_file.empty() ? nullptr : bstr(help_file); return S_OK; }
     HRESULT WINAPI GetHelpContext(DWORD *c) override { if (!c) return E_INVALIDARG; *c = 0; return S_OK; }
 };
 HRESULT WINAPI RestrictedTearOff::QueryInterface(const GUID &iid, void **out) { return outer->QueryInterface(iid, out); }
@@ -249,7 +251,7 @@ HRESULT WINAPI RestrictedTearOff::GetErrorDetails(BSTR_ *d, HRESULT *e, BSTR_ *r
     *d = bstr(outer->desc); *e = outer->hr; *r = bstr(outer->restricted); *sid = nullptr;
     return S_OK;
 }
-HRESULT WINAPI RestrictedTearOff::GetReference(BSTR_ *ref) { if (!ref) return E_POINTER; *ref = nullptr; return S_OK; }
+HRESULT WINAPI RestrictedTearOff::GetReference(BSTR_ *ref) { if (!ref) return E_POINTER; *ref = outer->ref_token.empty() ? nullptr : bstr(outer->ref_token); return S_OK; }
 
 void set_error_slot(tt::IUnknown *u) { api<HRESULT (WINAPI *)(ULONG, tt::IUnknown *)>("ole32", "SetErrorInfo")(0, u); }
 /* the message is cut at 512 characters (Windows' limit) */

@@ -87,14 +87,20 @@ static WINAPI int tt_MulDiv(int a, int b, int c)
 static WINAPI void tt_GetCurrentThreadStackLimits(ULONG_PTR *low, ULONG_PTR *high)
 {
     tt_thread *t = tt_current();
-    if (t && t->stack_base && t->stack_limit) { *low = (ULONG_PTR)t->stack_limit; *high = (ULONG_PTR)t->stack_base; return; }
+    if (t && t->stack_base && t->stack_limit) {
+        if (low) *low = (ULONG_PTR)t->stack_limit;
+        if (high) *high = (ULONG_PTR)t->stack_base;
+        return;
+    }
     pthread_attr_t a; void *addr; size_t sz;
     if (!pthread_getattr_np(pthread_self(), &a) && !pthread_attr_getstack(&a, &addr, &sz)) {
-        *low = (ULONG_PTR)addr; *high = (ULONG_PTR)addr + sz;
+        if (low) *low = (ULONG_PTR)addr;
+        if (high) *high = (ULONG_PTR)addr + sz;
         pthread_attr_destroy(&a);
         return;
     }
-    *low = *high = 0;
+    if (low) *low = 0;
+    if (high) *high = 0;
 }
 /* the stack kept for the handlers of an overflow (kernel32_vm.cpp stack_room): it only grows */
 static WINAPI BOOL tt_SetThreadStackGuarantee(ULONG *size)
@@ -145,7 +151,7 @@ static WINAPI void tt_GetCurrentProcessorNumberEx(PROCESSOR_NUMBER_ *p) { if (p)
 struct attr_list { DWORD count, used; struct { DWORD_PTR attr; void *value; SIZE_T size; } a[1]; };
 static WINAPI BOOL tt_InitializeProcThreadAttributeList(attr_list *l, DWORD count, DWORD flags, SIZE_T *size)
 {
-    SIZE_T need = sizeof(attr_list) + (count ? count - 1 : 0) * sizeof(l->a[0]);
+    SIZE_T need = sizeof(attr_list) + (count ? count - 1 : 0) * sizeof(attr_list::a[0]);
     if (flags || !size) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (!l || *size < need) { *size = need; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
     l->count = count; l->used = 0;
@@ -1376,6 +1382,7 @@ static WINAPI DWORD tt_K32GetModuleBaseNameW(HANDLE p, HMODULE h, WCHAR *buf, DW
     if (!found) return set_error_ret(ERROR_MOD_NOT_FOUND, 0);
     size_t l = name.size();
     if (!len) return 0;
+    if (!buf) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
     if (l >= len) l = len - 1;
     memcpy(buf, name.c_str(), l * 2); buf[l] = 0;
     return (DWORD)l;
@@ -1384,6 +1391,7 @@ static WINAPI DWORD tt_K32GetModuleBaseNameA(HANDLE p, HMODULE h, char *buf, DWO
 {
     WCHAR w[256]; DWORD n = tt_K32GetModuleBaseNameW(p, h, w, 256);
     if (!n || !len) return 0;
+    if (!buf) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
     char *u = tt_w2acp(w, -1); size_t l = strlen(u); if (l >= len) l = len - 1;
     memcpy(buf, u, l); buf[l] = 0; free(u);
     return (DWORD)l;
@@ -1398,6 +1406,7 @@ static WINAPI DWORD tt_K32GetModuleFileNameExW(HANDLE p, HMODULE h, WCHAR *buf, 
         if (!img) return set_error_ret(ERROR_ACCESS_DENIED, 0);
         size_t n = tt_wcslen(img);
         if (!len) { free(img); return 0; }
+        if (!buf) { free(img); return set_error_ret(ERROR_INVALID_PARAMETER, 0); }
         if (n >= len) n = len - 1;
         memcpy(buf, img, n * 2); buf[n] = 0; free(img);
         return (DWORD)n;
@@ -1413,6 +1422,7 @@ static WINAPI DWORD tt_K32GetModuleFileNameExA(HANDLE p, HMODULE h, char *buf, D
     if (pid && pid != (DWORD)getpid() && !h) {
         WCHAR w[1024]; DWORD n = tt_K32GetModuleFileNameExW(p, NULL, w, 1024);
         if (!n || !len) return 0;
+        if (!buf) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
         char *u = tt_w2acp(w, -1); size_t l = strlen(u); if (l >= len) l = len - 1;
         memcpy(buf, u, l); buf[l] = 0; free(u);
         return (DWORD)l;

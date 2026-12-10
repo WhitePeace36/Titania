@@ -48,7 +48,12 @@
  * IKsPropertySet is answered honestly: no property sets (no EAX), as on Windows since Vista.
  */
 #include "dsound_internal.h"
+#include <sched.h>
 namespace tt_ds {
+namespace {
+LONG g_fx_getobj_inflight[64] = {};
+inline size_t fx_inflight_slot(const void *p) { return ((uintptr_t)p >> 4) & 63u; }
+}
 
 /* ------------------------------------------------------------------ kernel32 */
 
@@ -675,12 +680,14 @@ HRESULT WINAPI Buffer::QueryInterface(const GUID &iid, void **out)
 {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid) return E_INVALIDARG;
     tt::IUnknown *r = nullptr;
-    if (iid == IID_IUnknown || iid == IID_IDirectSoundBuffer || (iid == IID_IDirectSoundBuffer8 && !primary)) r = this;
-    else if (iid == IID_IDirectSoundNotify && !primary && (flags & DSBCAPS_CTRLPOSITIONNOTIFY)) r = &notify_if;
-    else if (iid == IID_IDirectSound3DBuffer && !primary && (flags & DSBCAPS_CTRL3D)) r = &b3d_if;
-    else if (iid == IID_IDirectSound3DListener && primary && (flags & DSBCAPS_CTRL3D)) r = &lis_if;
-    else if (iid == IID_IKsPropertySet) r = &ks_if;
+    if (*piid == IID_IUnknown || *piid == IID_IDirectSoundBuffer || (*piid == IID_IDirectSoundBuffer8 && !primary)) r = this;
+    else if (*piid == IID_IDirectSoundNotify && !primary && (flags & DSBCAPS_CTRLPOSITIONNOTIFY)) r = &notify_if;
+    else if (*piid == IID_IDirectSound3DBuffer && !primary && (flags & DSBCAPS_CTRL3D)) r = &b3d_if;
+    else if (*piid == IID_IDirectSound3DListener && primary && (flags & DSBCAPS_CTRL3D)) r = &lis_if;
+    else if (*piid == IID_IKsPropertySet) r = &ks_if;
     if (!r) return E_NOINTERFACE;
     r->AddRef();
     *out = r;
@@ -972,6 +979,10 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         fx.swap(slots);
         for (FxSlot &s : old) s.core->set_lock(nullptr);
     }
+    if (!old.empty()) {
+        size_t slot = fx_inflight_slot(this);
+        while (__atomic_load_n(&g_fx_getobj_inflight[slot], __ATOMIC_ACQUIRE) != 0) sched_yield();
+    }
     for (FxSlot &s : old) { if (s.core->dmo) dmo_detach(s.core->dmo); s.obj->Release(); }
     return hr;
 }
@@ -990,15 +1001,22 @@ HRESULT WINAPI Buffer::AcquireResources(DWORD aflags, DWORD count, DWORD *result
 HRESULT WINAPI Buffer::GetObjectInPath(const GUID &obj, DWORD index, const GUID &iid, void **out)
 {
     if (!out) return DSERR_INVALIDPARAM;
+    const GUID *pobj = tt_refiid_ptr(obj);
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!pobj || !piid) { *out = nullptr; return DSERR_INVALIDPARAM; }
+    size_t slot = fx_inflight_slot(this);
+    __atomic_add_fetch(&g_fx_getobj_inflight[slot], 1, __ATOMIC_ACQ_REL);
     tt::IUnknown *found = nullptr;
     {
         tt::ScopedLock l(dev->lock);
         DWORD k = 0;
         for (FxSlot &s : fx)
-            if ((obj == GUID_All_Objects || s.clsid == obj) && k++ == index) { found = s.obj; found->AddRef(); break; }
+            if ((*pobj == GUID_All_Objects || s.clsid == *pobj) && k++ == index) { found = s.obj; break; }
     }
+    if (found) found->AddRef();
+    __atomic_sub_fetch(&g_fx_getobj_inflight[slot], 1, __ATOMIC_ACQ_REL);
     if (!found) return DSERR_OBJECTNOTFOUND;
-    HRESULT hr = found->QueryInterface(iid, out);
+    HRESULT hr = found->QueryInterface(*piid, out);
     found->Release();
     return hr;
 }
@@ -1069,11 +1087,14 @@ struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_IDirectMusicObject_ds) {
+        if (!out) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER; }
+        if (*piid == IID_IDirectMusicObject_ds) {
             *out = static_cast<IDirectMusicObject_ds *>(new BufferConfigDmObj(this));
             return S_OK;
         }
-        return qi(iid, out, { &IID_IPersistStream_ds, &IID_IPersist_ds });
+        return qi(*piid, out, { &IID_IPersistStream_ds, &IID_IPersist_ds });
     }
     HRESULT WINAPI GetClassID(GUID *clsid) override
     {
@@ -1177,8 +1198,11 @@ BufferConfigDmObj::BufferConfigDmObj(BufferConfig *o) : outer(o) { outer->AddRef
 BufferConfigDmObj::~BufferConfigDmObj() { outer->Release(); }
 HRESULT WINAPI BufferConfigDmObj::QueryInterface(const GUID &iid, void **out)
 {
-    if (out && iid == IID_IDirectMusicObject_ds) { AddRef(); *out = this; return S_OK; }
-    return outer->QueryInterface(iid, out);
+    if (!out) return E_POINTER;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid) { *out = nullptr; return E_POINTER; }
+    if (*piid == IID_IDirectMusicObject_ds) { AddRef(); *out = this; return S_OK; }
+    return outer->QueryInterface(*piid, out);
 }
 HRESULT WINAPI BufferConfigDmObj::GetDescriptor(DMUS_OBJECTDESC_ds *d) { return outer->get_desc(d); }
 HRESULT WINAPI BufferConfigDmObj::SetDescriptor(DMUS_OBJECTDESC_ds *d) { return outer->set_desc(d); }
