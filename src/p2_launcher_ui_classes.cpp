@@ -4675,16 +4675,16 @@ public:
         ComBox *found = nullptr;
         pthread_mutex_lock(&mu_);
         if (idx >= 0 && idx < (int)nodes_.size()) {
-            if (nstcgi == 3 /* NSTCGNI_CHILD */) {
+            if (nstcgi == 5 /* NSTCGNI_CHILD */) {
                 for (size_t i = 0; i < nodes_.size(); i++) {
                     if (nodes_[i].parent == idx) { found = nodes_[i].box; break; }
                 }
-            } else if (nstcgi == 2 /* NSTCGNI_PARENT */ && nodes_[idx].parent >= 0) {
+            } else if (nstcgi == 4 /* NSTCGNI_PARENT */ && nodes_[idx].parent >= 0) {
                 found = nodes_[nodes_[idx].parent].box;
             } else if (nstcgi == 0 /* NSTCGNI_NEXT */) {
                 for (size_t i = (size_t)idx + 1; i < nodes_.size(); i++)
                     if (nodes_[i].parent == nodes_[idx].parent) { found = nodes_[i].box; break; }
-            } else if (nstcgi == 1 /* NSTCGNI_PREV */) {
+            } else if (nstcgi == 2 /* NSTCGNI_PREV */) {
                 for (int i = idx - 1; i >= 0; i--)
                     if (nodes_[i].parent == nodes_[idx].parent) { found = nodes_[i].box; break; }
             }
@@ -6776,7 +6776,7 @@ public:
         if (cw) {
             int w = prc->right - prc->left, h = prc->bottom - prc->top;
             DWORD st = 0x40000000u /* WS_CHILD */ | 0x10000000u /* WS_VISIBLE */ | 0x04000000u | 0x02000000u;
-            if (!(opts & 0x00000080 /* EBO_NOBORDER */)) st |= 0x00800000u /* WS_BORDER */;
+            if (!(opts & 0x00000040 /* EBO_NOBORDER */)) st |= 0x00800000u /* WS_BORDER */;
             hw = cw(0, cls, (const WCHAR *)u"", st, prc->left, prc->top, w, h, hwndParent, nullptr, nullptr, nullptr);
             if (hw && swl) swl(hw, -21 /* GWLP_USERDATA */, (LONG_PTR)this);
         }
