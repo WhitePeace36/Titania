@@ -24,12 +24,19 @@ typedef NTSTATUS (WINAPI *ntqsiex_t)(int, void *, ULONG, void *, ULONG, ULONG *)
 
 #ifdef _WIN64
 
-/* ------------------------------------------------------------------ (a) faulting LanguageHandler */
+/* ------------------------------------------------------------------ (a) faulting LanguageHandler
+ * Tests both:
+ *  (a1) Windows NestedFrame scoping: inner handler faults on first call, sees EXCEPTION_NESTED_CALL (0x10)
+ *       on second call and returns ExceptionContinueSearch; outer handler above NestedFrame sees 0x10 cleared.
+ *  (a2) Runaway guard: blindly-faulting handler that ignores EXCEPTION_NESTED_CALL (e.g. handler on
+ *       PAGE_NOACCESS) is bounded cleanly at 2 calls and propagates to outer handler without stack overflow. */
 static volatile LONG a_lang_calls;
+static volatile LONG a_lang_saw_nested;
 static volatile LONG a_outer_calls;
 static volatile DWORD a_outer_code;
 static volatile DWORD a_outer_flags;
 static volatile ULONG_PTR a_outer_addr;
+static volatile int a_blind_mode;
 static volatile int *a_noaccess;
 
 extern char outer_seh_resume[];
@@ -47,7 +54,11 @@ EXCEPTION_DISPOSITION faulting_lang_handler(EXCEPTION_RECORD *rec, void *frame, 
     (void)frame; (void)ctx; (void)dc;
     if (rec->ExceptionFlags & EXCEPTION_UNWINDING) return ExceptionContinueSearch;
     LONG n = InterlockedIncrement(&a_lang_calls);
-    if (n > 8) return ExceptionContinueSearch; /* safety guard against runaway */
+    if (rec->ExceptionFlags & 0x10u /* EXCEPTION_NESTED_CALL */) {
+        InterlockedIncrement(&a_lang_saw_nested);
+        if (!a_blind_mode) return ExceptionContinueSearch;
+    }
+    if (n > 8) return ExceptionContinueSearch; /* safety guard against runaway on broken builds */
     /* Fault inside LanguageHandler on PAGE_NOACCESS */
     *(volatile int *)a_noaccess = 0x1234;
     return ExceptionContinueSearch;
@@ -96,17 +107,31 @@ static void test_nested_faulting_handler(void)
     a_noaccess = (volatile int *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
     CHECK(a_noaccess != NULL, "VirtualAlloc PAGE_NOACCESS failed");
     if (!a_noaccess) return;
-    a_lang_calls = 0;
-    a_outer_calls = 0;
-    a_outer_code = 0;
-    a_outer_flags = 0;
-    a_outer_addr = 0;
+
+    /* (a1) Handler honoring EXCEPTION_NESTED_CALL: inner sees 0x10 on nested pass, outer sees 0x10 cleared */
+    a_blind_mode = 0;
+    a_lang_calls = 0; a_lang_saw_nested = 0;
+    a_outer_calls = 0; a_outer_code = 0; a_outer_flags = 0; a_outer_addr = 0;
     outer_seh_frame();
-    CHECK(a_lang_calls == 1, "faulting_lang_handler called %ld times (want 1)", (long)a_lang_calls);
-    CHECK(a_outer_calls == 1, "outer_lang_handler called %ld times (want 1)", (long)a_outer_calls);
-    CHECK(a_outer_code == EXCEPTION_ACCESS_VIOLATION, "outer code=%#lx", (unsigned long)a_outer_code);
-    CHECK((a_outer_flags & 0x10u) != 0, "outer missing EXCEPTION_NESTED_CALL flags=%#lx", (unsigned long)a_outer_flags);
-    CHECK(a_outer_addr == (ULONG_PTR)a_noaccess, "outer addr=%p want=%p", (void *)a_outer_addr, (const void *)a_noaccess);
+    CHECK(a_lang_calls == 2, "a1 faulting_lang_handler called %ld times (want 2)", (long)a_lang_calls);
+    CHECK(a_lang_saw_nested == 1, "a1 inner handler did not see EXCEPTION_NESTED_CALL (%ld)", (long)a_lang_saw_nested);
+    CHECK(a_outer_calls == 1, "a1 outer_lang_handler called %ld times (want 1)", (long)a_outer_calls);
+    CHECK(a_outer_code == EXCEPTION_ACCESS_VIOLATION, "a1 outer code=%#lx", (unsigned long)a_outer_code);
+    CHECK((a_outer_flags & 0x10u) == 0, "a1 outer unexpectedly had EXCEPTION_NESTED_CALL flags=%#lx", (unsigned long)a_outer_flags);
+    CHECK(a_outer_addr == (ULONG_PTR)a_noaccess, "a1 outer addr=%p want=%p", (void *)a_outer_addr, (const void *)a_noaccess);
+
+    /* (a2) Blindly-faulting handler ignoring EXCEPTION_NESTED_CALL: bounded cleanly at 2 calls, no overflow */
+    a_blind_mode = 1;
+    a_lang_calls = 0; a_lang_saw_nested = 0;
+    a_outer_calls = 0; a_outer_code = 0; a_outer_flags = 0; a_outer_addr = 0;
+    outer_seh_frame();
+    CHECK(a_lang_calls == 2, "a2 blind faulting_lang_handler called %ld times (want 2)", (long)a_lang_calls);
+    CHECK(a_lang_saw_nested == 1, "a2 blind inner handler saw nested %ld times (want 1)", (long)a_lang_saw_nested);
+    CHECK(a_outer_calls == 1, "a2 outer_lang_handler called %ld times (want 1)", (long)a_outer_calls);
+    CHECK(a_outer_code == EXCEPTION_ACCESS_VIOLATION, "a2 outer code=%#lx", (unsigned long)a_outer_code);
+    CHECK((a_outer_flags & 0x10u) == 0, "a2 outer unexpectedly had EXCEPTION_NESTED_CALL flags=%#lx", (unsigned long)a_outer_flags);
+    CHECK(a_outer_addr == (ULONG_PTR)a_noaccess, "a2 outer addr=%p want=%p", (void *)a_outer_addr, (const void *)a_noaccess);
+
     VirtualFree((void *)a_noaccess, 0, MEM_RELEASE);
 }
 

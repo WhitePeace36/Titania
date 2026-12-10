@@ -835,50 +835,55 @@ static bool unwind_step(DWORD type, CONTEXT *ctx, CONTEXT *out, DISPATCHER_CONTE
  * static TLS):
  *   tag 0: plain CONTEXT * (resume, consolidate target)
  *   tag 1: unwind_frame * pushed by RtlUnwindEx / guard_catch around an unwind LanguageHandler; holds that
- *          frame's CONTEXT + DISPATCHER_CONTEXT (collided unwind) and caller CONTEXT (nested fault before
- *          ScopeIndex advances)
- *   tag 2: dispatch_frame * pushed by Phase-1 dispatch_exception; Phase-2 RtlUnwindEx pops raise_ctx
- *          (faulting frame), while a nested Phase-1 exception inside dc.LanguageHandler pops p1_resume
- *          (&next, caller above dc) and sets EXCEPTION_NESTED_CALL instead of re-entering dc infinitely. */
+ *          frame's CONTEXT + DISPATCHER_CONTEXT (collided unwind, matching Windows RtlpUnwindHandler)
+ *   tag 2: dispatch_frame * pushed by Phase-1 dispatch_exception; matches Windows x64 NestedFrame semantics:
+ *          normal nested Phase-1 resumes at raise_ctx with EXCEPTION_NESTED_CALL up through nested_frame
+ *          (preserving _set_se_translator & same-function nested __try), and if a LanguageHandler entered
+ *          with EXCEPTION_NESTED_CALL already set faults again, jumps to p1_caller to stop infinite recursion. */
 #define MAX_NEST 64
 static __thread CONTEXT *dstack[MAX_NEST];
-struct unwind_frame { CONTEXT ctx; DISPATCHER_CONTEXT *dc; CONTEXT *caller; DWORD start_scope; };
-struct dispatch_frame { CONTEXT raise_ctx; CONTEXT *p1_resume; };
+struct unwind_frame { CONTEXT ctx; DISPATCHER_CONTEXT *dc; };
+struct dispatch_frame { CONTEXT raise_ctx; CONTEXT *p1_caller; DWORD64 nested_frame; bool nested_in; };
 static_assert(alignof(CONTEXT) >= 4 && offsetof(unwind_frame, ctx) == 0 && offsetof(dispatch_frame, raise_ctx) == 0, "dstack tags bits 0..1");
 static inline CONTEXT *dstack_ctx(int i) { return (CONTEXT *)((uintptr_t)dstack[i] & ~(uintptr_t)3); }
 static inline DISPATCHER_CONTEXT *dstack_dc(int i)
 {
     return ((uintptr_t)dstack[i] & 3) == 1 ? ((unwind_frame *)dstack_ctx(i))->dc : NULL;
 }
-static inline void dstack_p1_step(int i, CONTEXT *out_ctx, DISPATCHER_CONTEXT **out_collided, DWORD *out_flags)
+/* Pop dstack[i] during Phase-1 dispatch. Returns true when runaway nested recursion skipped past a
+ * faulting LanguageHandler to p1_caller (caller must prune lower nested dstack entries below ctx.Rsp). */
+static inline bool dstack_p1_step(int i, CONTEXT *out_ctx, DISPATCHER_CONTEXT **out_collided, DWORD *out_flags, DWORD64 *nested_limit)
 {
     uintptr_t raw = (uintptr_t)dstack[i];
     if ((raw & 3) == 2) {
         dispatch_frame *df = (dispatch_frame *)(raw & ~(uintptr_t)3);
-        if (df->p1_resume) {
-            *out_ctx = *df->p1_resume;
-            *out_collided = NULL;
+        *out_collided = NULL;
+        if (df->nested_frame) {
+            if (df->nested_in && df->p1_caller) {
+                /* LanguageHandler was already entered with EXCEPTION_NESTED_CALL and faulted again
+                 * without checking the flag (e.g. handler code on PAGE_NOACCESS): jump above it. */
+                *out_ctx = *df->p1_caller;
+                *out_flags &= ~EXCEPTION_NESTED_CALL;
+                *nested_limit = 0;
+                return true;
+            }
+            *out_ctx = df->raise_ctx;
             *out_flags |= EXCEPTION_NESTED_CALL;
-            return;
+            if (df->nested_frame > *nested_limit) *nested_limit = df->nested_frame;
+            return false;
         }
         *out_ctx = df->raise_ctx;
-        *out_collided = NULL;
-        return;
+        return false;
     }
     if ((raw & 3) == 1) {
         unwind_frame *uf = (unwind_frame *)(raw & ~(uintptr_t)3);
-        if (uf->caller && uf->dc && uf->dc->ScopeIndex == uf->start_scope) {
-            *out_ctx = *uf->caller;
-            *out_collided = NULL;
-            *out_flags |= EXCEPTION_NESTED_CALL;
-            return;
-        }
         *out_ctx = uf->ctx;
         *out_collided = uf->dc;
-        return;
+        return false;
     }
     *out_ctx = *(CONTEXT *)raw;
     *out_collided = NULL;
+    return false;
 }
 /* A walk that reached a running unwind's frame through the dispatcher stack (an exception raised by a termination
  * handler) goes on in that frame from the unwind's scope index, with its handler and data: phase 1 searches only
@@ -1419,7 +1424,7 @@ static void __attribute__((noreturn)) guard_catch(seh_guard *g, EXCEPTION_RECORD
         if (dc.LanguageHandler) {
             dc.TargetIp = 0;
             dc.ContextRecord = &ctx;
-            unwind_frame frame = { ctx, &dc, &next, dc.ScopeIndex };   /* resume point for collided/nested walks from the handler */
+            unwind_frame frame = { ctx, &dc };   /* resume point for a collided unwind */
             ddepth = level;
             if (ddepth < MAX_NEST) dstack[ddepth++] = (CONTEXT *)((uintptr_t)&frame.ctx | 1);
             unwind_calls_left((uintptr_t)dc.EstablisherFrame);
@@ -1567,11 +1572,12 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
     if (resume && ddepth < MAX_NEST) dstack[ddepth++] = resume;   /* dropped with the frames below it (RtlRestoreContext) */
     int start = ddepth;   /* (a guard's phase 2 goes from the fault through 'resume', as nested walks do) */
     /* private copy: handlers may hand 'orig' to RtlUnwindEx as its scratch ContextRecord;
-     * Phase-2 RtlUnwindEx pops df.raise_ctx while a nested Phase-1 exception inside dc.LanguageHandler
-     * pops df.p1_resume (&next, caller above dc) with EXCEPTION_NESTED_CALL. */
+     * tag 2 tracks Windows x64 NestedFrame + runaway guard for nested Phase-1 exceptions. */
     dispatch_frame df;
     df.raise_ctx = *orig;
-    df.p1_resume = NULL;
+    df.p1_caller = NULL;
+    df.nested_frame = 0;
+    df.nested_in = false;
     if (ddepth < MAX_NEST) dstack[ddepth++] = (CONTEXT *)((uintptr_t)&df | 2);
     CONTEXT ctx = *orig, next;
     /* A fault of host code: the host frames come first. A tt_seh_guard among them (host code only between the fault and
@@ -1583,24 +1589,39 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
         ctx = *resume;
     }
     DISPATCHER_CONTEXT *collided = NULL;   /* a running unwind's frame comes next */
+    DWORD64 nested_limit = 0;              /* highest NestedFrame EstablisherFrame (EXCEPTION_NESTED_CALL scope) */
     for (size_t steps = walk_limit(); steps; steps--) {
         DISPATCHER_CONTEXT dc = { 0 };
         bool ok_ = unwind_step(UNW_FLAG_EHANDLER, &ctx, &next, &dc);
         if (tt_debug > 1) tt_log("  p1 pc=%#llx ok=%d frame=%#llx handler=%p\n", (unsigned long long)ctx.Rip, ok_, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
         if (!ok_) {
             if (seh_guard *g = guard_for(rec, orig, ctx.Rsp, level, region.count)) guard_catch(g, rec, orig, start);   /* a builtin's tt_seh_guard */
-            if (level > 0) { --level; dstack_p1_step(level, &ctx, &collided, &rec->ExceptionFlags); continue; }   /* nested raise inside a handler */
+            if (level > 0) {
+                --level;
+                if (dstack_p1_step(level, &ctx, &collided, &rec->ExceptionFlags, &nested_limit))
+                    while (level > 0 && on_this_stack((uintptr_t)dstack_ctx(level - 1)) && (uintptr_t)dstack_ctx(level - 1) < ctx.Rsp) level--;
+                continue;
+            }
             break;
         }
         if (!stack_ok(dc.EstablisherFrame)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
+        /* Clear EXCEPTION_NESTED_CALL once the walk moves strictly above NestedFrame (Windows RtlDispatchException). */
+        if (nested_limit && dc.EstablisherFrame > nested_limit) {
+            rec->ExceptionFlags &= ~EXCEPTION_NESTED_CALL;
+            nested_limit = 0;
+        }
         take_collided(&dc, collided);
         collided = NULL;
         while (dc.LanguageHandler) {
             /* the frame's caller's context, as on Windows (RtlDispatchException passes the context it unwound to) */
             dc.ContextRecord = &next;
-            df.p1_resume = &next;
+            df.p1_caller = &next;
+            df.nested_frame = dc.EstablisherFrame;
+            df.nested_in = (rec->ExceptionFlags & EXCEPTION_NESTED_CALL) != 0;
             EXCEPTION_DISPOSITION r = dc.LanguageHandler(rec, (void *)dc.EstablisherFrame, orig, &dc);
-            df.p1_resume = NULL;
+            df.p1_caller = NULL;
+            df.nested_frame = 0;
+            df.nested_in = false;
             if (r == ExceptionContinueExecution) { tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
                 if (rec->ExceptionFlags & EXCEPTION_NONCONTINUABLE) {
                     EXCEPTION_RECORD nr = { (DWORD)STATUS_NONCONTINUABLE_EXCEPTION, EXCEPTION_NONCONTINUABLE, rec, rec->ExceptionAddress, 0, { 0 } };
@@ -1636,13 +1657,27 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
                 if (!stack_ok(dc.EstablisherFrame)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
                 continue;
             }
-            if (r != ExceptionContinueSearch && r != ExceptionNestedException)
+            if (r == ExceptionNestedException) {
+                rec->ExceptionFlags |= EXCEPTION_NESTED_CALL;
+                if (dc.EstablisherFrame > nested_limit) nested_limit = dc.EstablisherFrame;
+                break;
+            }
+            if (r != ExceptionContinueSearch)
                 tt_log("exception handler returned invalid disposition %d\n", r);
+            if (nested_limit && dc.EstablisherFrame >= nested_limit) {
+                rec->ExceptionFlags &= ~EXCEPTION_NESTED_CALL;
+                nested_limit = 0;
+            }
             break;
         }
         if (rec->ExceptionFlags & EXCEPTION_STACK_INVALID) break;
         if (!next.Rip) {
-            if (level > 0) { --level; dstack_p1_step(level, &ctx, &collided, &rec->ExceptionFlags); continue; }
+            if (level > 0) {
+                --level;
+                if (dstack_p1_step(level, &ctx, &collided, &rec->ExceptionFlags, &nested_limit))
+                    while (level > 0 && on_this_stack((uintptr_t)dstack_ctx(level - 1)) && (uintptr_t)dstack_ctx(level - 1) < ctx.Rsp) level--;
+                continue;
+            }
             break;
         }
         ctx = next;
@@ -1761,7 +1796,7 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
             dc.TargetIp = (DWORD64)target_ip;
             dc.ContextRecord = context;
             dc.HistoryTable = history;
-            unwind_frame frame = { *context, &dc, &next, dc.ScopeIndex };   /* resume point for collided/nested unwind */
+            unwind_frame frame = { *context, &dc };   /* resume point for a collided unwind */
             ddepth = level;
             if (ddepth < MAX_NEST) dstack[ddepth++] = (CONTEXT *)((uintptr_t)&frame.ctx | 1);
             unwind_calls_left((uintptr_t)dc.EstablisherFrame);
