@@ -15,6 +15,8 @@
  */
 #include "http.h"
 #include "crypt_int.h"
+#include <openssl/evp.h>
+#include <openssl/x509.h>
 #include <atomic>
 #include <unordered_map>
 #include <unistd.h>
@@ -1265,9 +1267,67 @@ static void fill_security_info(SECURITY_INFO &si, const tt_http_tls &t)
     put_ascii(si.szHash, sha384 ? "SHA384" : sha256 ? "SHA256" : si.aiHash ? "SHA1" : "");
     put_ascii(si.szExchange, ecdhe ? "ECDHE" : dhe ? "DH" : si.aiExch ? "RSA" : "");
 }
+struct SEC_CHANNEL_BINDINGS_ {
+    DWORD dwInitiatorAddrType;
+    DWORD cbInitiatorLength;
+    DWORD dwInitiatorOffset;
+    DWORD dwAcceptorAddrType;
+    DWORD cbAcceptorLength;
+    DWORD dwAcceptorOffset;
+    DWORD cbApplicationDataLength;
+    DWORD dwApplicationDataOffset;
+};
+static_assert(sizeof(SEC_CHANNEL_BINDINGS_) == 32, "SEC_CHANNEL_BINDINGS ABI");
+struct SEC_PKG_BINDINGS_ {
+    DWORD BindingsLength;
+    SEC_CHANNEL_BINDINGS_ *Bindings;
+};
+static_assert(sizeof(SEC_PKG_BINDINGS_) == (TT_64 ? 16 : 8), "SecPkgContext_Bindings ABI");
+
 static BOOL query_tls(whandle *h, DWORD opt, void *buf, DWORD *len)
 {
     if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE; }
+    if (opt == 108 /* WINHTTP_OPTION_SERVER_CBT */) {
+        tt_http_tls t;
+        if (!h->req || !h->req->started || !tt_http_tls_peer(h->req, t) || t.certs.empty()) {
+            tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE);
+            return FALSE;
+        }
+        const EVP_MD *md = EVP_sha256();
+        const unsigned char *der = (const unsigned char *)t.certs[0].data();
+        if (X509 *x = d2i_X509(nullptr, &der, (long)t.certs[0].size())) {
+            int md_nid = NID_undef;
+            if (X509_get_signature_info(x, &md_nid, nullptr, nullptr, nullptr)) {
+                if (md_nid == NID_sha384) md = EVP_sha384();
+                else if (md_nid == NID_sha512) md = EVP_sha512();
+            }
+            X509_free(x);
+        }
+        unsigned char digest[EVP_MAX_MD_SIZE];
+        unsigned int dlen = 0;
+        if (!EVP_Digest(t.certs[0].data(), t.certs[0].size(), digest, &dlen, md, nullptr) || !dlen) {
+            tt_set_last_error(ERROR_WINHTTP(175) /* SECURE_FAILURE */);
+            return FALSE;
+        }
+        static const char prefix[] = "tls-server-end-point:";
+        const DWORD prefix_len = sizeof(prefix) - 1;
+        const DWORD app_len = prefix_len + dlen;
+        const DWORD need = (DWORD)(sizeof(SEC_PKG_BINDINGS_) + sizeof(SEC_CHANNEL_BINDINGS_) + app_len);
+        if (!buf || *len < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        uint8_t *out = (uint8_t *)buf;
+        SEC_PKG_BINDINGS_ hdr{};
+        hdr.BindingsLength = (DWORD)(sizeof(SEC_CHANNEL_BINDINGS_) + app_len);
+        hdr.Bindings = (SEC_CHANNEL_BINDINGS_ *)(out + sizeof(SEC_PKG_BINDINGS_));
+        SEC_CHANNEL_BINDINGS_ cb{};
+        cb.cbApplicationDataLength = app_len;
+        cb.dwApplicationDataOffset = sizeof(SEC_CHANNEL_BINDINGS_);
+        memcpy(out, &hdr, sizeof hdr);
+        memcpy(out + sizeof(SEC_PKG_BINDINGS_), &cb, sizeof cb);
+        memcpy(out + sizeof(SEC_PKG_BINDINGS_) + sizeof(SEC_CHANNEL_BINDINGS_), prefix, prefix_len);
+        memcpy(out + sizeof(SEC_PKG_BINDINGS_) + sizeof(SEC_CHANNEL_BINDINGS_) + prefix_len, digest, dlen);
+        *len = need;
+        return TRUE;
+    }
     DWORD need = opt == 32 ? sizeof(CERTIFICATE_INFO) : opt == 36 ? 4 : opt == 151 ? sizeof(SECURITY_INFO) : sizeof(void *);
     if (!buf || *len < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     tt_http_tls t;
@@ -1334,7 +1394,7 @@ static WINAPI BOOL tt_WinHttpQueryOption(void *hh, DWORD opt, void *buf, DWORD *
     case 73: return dword(16);   /* MAX_CONNS_PER_SERVER */
     case 134: return dword(0);   /* HTTP_PROTOCOL_USED: HTTP/1.1 */
     case 0x1000: return put_wstring(h->user, buf, len);   /* USERNAME */
-    case 78: case 147: case 32: case 36: case 151: return query_tls(h.get(), opt, buf, len);   /* SERVER_CERT_CONTEXT, _CHAIN_CONTEXT, SECURITY_CERTIFICATE_STRUCT, _KEY_BITNESS, _INFO */
+    case 78: case 108: case 147: case 32: case 36: case 151: return query_tls(h.get(), opt, buf, len);   /* SERVER_CERT_CONTEXT, _CBT, _CHAIN_CONTEXT, SECURITY_CERTIFICATE_STRUCT, _KEY_BITNESS, _INFO */
     }
     TT_TRACE("WinHttpQueryOption(%p, %u): not supported\n", hh, opt);
     tt_set_last_error(ERROR_WINHTTP_INVALID_OPTION);

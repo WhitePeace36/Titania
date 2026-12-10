@@ -215,6 +215,7 @@ public:
         if (n != 1 && !fetched) return E_INVALIDARG;
         ULONG k = 0;
         for (; k < n && pos_ < l_.size(); k++, pos_++) out[k] = new Elem(l_[pos_]);
+        for (ULONG j = k; j < n; j++) out[j] = nullptr;
         if (fetched) *fetched = k;
         return k == n ? S_OK : S_FALSE;
     }
@@ -372,14 +373,14 @@ void on_change(void *)
 }
 
 class Manager;
-class CostManager final : public tt::Com<CostManager, INetworkCostManager> {
+class CostManager final : public INetworkCostManager {
     tt::IUnknown *outer_;
 public:
-    explicit CostManager(tt::IUnknown *o) : outer_(o) { o->AddRef(); }
-    ~CostManager() { outer_->Release(); }
+    explicit CostManager(tt::IUnknown *o) : outer_(o) {}
+    ULONG WINAPI AddRef() override { return outer_->AddRef(); }
+    ULONG WINAPI Release() override { return outer_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (iid == IID_INetworkCostManager) { if (!out) return E_POINTER; AddRef(); *out = this; return S_OK; }
         return outer_->QueryInterface(iid, out);
     }
     HRESULT WINAPI GetCost(DWORD *cost, void *) override { if (!cost) return E_POINTER; *cost = 1 /* NLM_CONNECTION_COST_UNRESTRICTED */; return S_OK; }
@@ -398,12 +399,25 @@ public:
 };
 
 class Container;
-class Point final : public tt::Com<Point, IConnectionPoint> {
+class Point final : public IConnectionPoint {
     tt::IUnknown *outer_; int kind_;
 public:
-    Point(tt::IUnknown *o, int kind) : outer_(o), kind_(kind) { o->AddRef(); }
-    ~Point() { outer_->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IConnectionPoint_nlm }); }
+    Point(tt::IUnknown *o, int kind) : outer_(o), kind_(kind) {}
+    ULONG WINAPI AddRef() override { return outer_->AddRef(); }
+    ULONG WINAPI Release() override { return outer_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p) { *out = nullptr; return E_INVALIDARG; }
+        if (*p == IID_IUnknown || *p == IID_IConnectionPoint_nlm) {
+            AddRef();
+            *out = static_cast<IConnectionPoint *>(this);
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
     HRESULT WINAPI GetConnectionInterface(GUID *iid) override { if (!iid) return E_POINTER; *iid = *event_iids[kind_]; return S_OK; }
     HRESULT WINAPI GetConnectionPointContainer(IConnectionPointContainer **out) override
     {
@@ -451,42 +465,52 @@ public:
         return S_OK;
     }
 };
-class Container final : public tt::Com<Container, IConnectionPointContainer> {
+class Container final : public IConnectionPointContainer {
     tt::IUnknown *outer_;
+    Point pts_[EV_KINDS];
 public:
-    explicit Container(tt::IUnknown *o) : outer_(o) { o->AddRef(); }
-    ~Container() { outer_->Release(); }
+    explicit Container(tt::IUnknown *o)
+        : outer_(o), pts_{ Point(o, EV_LIST), Point(o, EV_NETWORK), Point(o, EV_CONNECTION), Point(o, EV_COST) } {}
+    ULONG WINAPI AddRef() override { return outer_->AddRef(); }
+    ULONG WINAPI Release() override { return outer_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (iid == IID_IConnectionPointContainer_nlm) { if (!out) return E_POINTER; AddRef(); *out = this; return S_OK; }
         return outer_->QueryInterface(iid, out);
     }
     HRESULT WINAPI EnumConnectionPoints(tt::IUnknown **out) override
     {
         if (!out) return E_POINTER;
         std::vector<tt::IUnknown *> v;
-        for (int k = 0; k < EV_KINDS; k++) v.push_back(new Point(outer_, k));
+        for (int k = 0; k < EV_KINDS; k++) v.push_back(&pts_[k]);
         *out = new SnapEnum<tt::IUnknown *>(v, &IID_IEnumConnectionPoints_nlm);
-        for (tt::IUnknown *p : v) p->Release();
         return S_OK;
     }
     HRESULT WINAPI FindConnectionPoint(const GUID &iid, IConnectionPoint **out) override
     {
         if (!out) return E_POINTER;
         *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p) return E_INVALIDARG;
         for (int k = 0; k < EV_KINDS; k++)
-            if (iid == *event_iids[k]) { *out = new Point(outer_, k); return S_OK; }
+            if (*p == *event_iids[k]) { pts_[k].AddRef(); *out = &pts_[k]; return S_OK; }
         return CONNECT_E_NOCONNECTION;
     }
 };
 
 class Manager final : public tt::Com<Manager, INetworkListManager> {
+    /* Windows embeds CPC, CostManager, and all ConnectionPoints on Manager so they share one refcount and identity */
+    Container cpc_;
+    CostManager cost_mgr_;
 public:
+    Manager() : cpc_(this), cost_mgr_(this) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (out && iid == IID_IConnectionPointContainer_nlm) { *out = static_cast<IConnectionPointContainer *>(new Container(this)); return S_OK; }
-        if (out && iid == IID_INetworkCostManager) { *out = static_cast<INetworkCostManager *>(new CostManager(this)); return S_OK; }
-        return qi(iid, out, { &IID_IDispatch_nlm, &IID_INetworkListManager });
+        if (!out) return E_POINTER;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p) { *out = nullptr; return E_INVALIDARG; }
+        if (*p == IID_IConnectionPointContainer_nlm) { AddRef(); *out = static_cast<IConnectionPointContainer *>(&cpc_); return S_OK; }
+        if (*p == IID_INetworkCostManager) { AddRef(); *out = static_cast<INetworkCostManager *>(&cost_mgr_); return S_OK; }
+        return qi(*p, out, { &IID_IDispatch_nlm, &IID_INetworkListManager });
     }
     DISPATCH_STUBS
     HRESULT WINAPI GetNetworks(int flags, IEnumNetworks **out) override

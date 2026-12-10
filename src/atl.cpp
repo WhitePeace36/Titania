@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <ctype.h>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -727,11 +728,18 @@ TT_COM_CLASS(atl_registrar, CLSID_Registrar_, create_registrar);
 
 pthread_mutex_t g_ax_lock = PTHREAD_MUTEX_INITIALIZER;
 struct AxHostRecord {
-    tt::IUnknown *host = nullptr;
-    tt::IUnknown *control = nullptr;
+    std::shared_ptr<tt::IUnknown> host;
+    std::shared_ptr<tt::IUnknown> control;
 };
 std::map<HWND, AxHostRecord> g_ax_hosts;
 bool g_ax_win_inited = false;
+
+std::shared_ptr<tt::IUnknown> make_ax_com_ref(tt::IUnknown *u)
+{
+    if (!u) return {};
+    u->AddRef();
+    return std::shared_ptr<tt::IUnknown>(u, [](tt::IUnknown *p) { p->Release(); });
+}
 
 class AxHostWindow final : public tt::Com<AxHostWindow, IAxWinHostWindow_> {
     struct ClientSiteImpl final : IOleClientSite_ {
@@ -829,24 +837,19 @@ public:
             ole->SetClientSite(static_cast<IOleClientSite_ *>(&client_site_));
             ole->Release();
         }
-        tt::IUnknown *old_host = nullptr;
-        tt::IUnknown *old_ctrl = nullptr;
+        if (!hWnd) return S_FALSE;
+        auto new_host = make_ax_com_ref(static_cast<tt::IUnknown *>(this));
+        auto new_ctrl = make_ax_com_ref(pUnkControl);
+        std::shared_ptr<tt::IUnknown> old_host;
+        std::shared_ptr<tt::IUnknown> old_ctrl;
         {
             tt::ScopedLock lk(g_ax_lock);
             auto &rec = g_ax_hosts[hWnd];
-            if (rec.host != static_cast<tt::IUnknown *>(this)) {
-                old_host = rec.host;
-                AddRef();
-                rec.host = static_cast<tt::IUnknown *>(this);
-            }
-            if (rec.control != pUnkControl) {
-                old_ctrl = rec.control;
-                pUnkControl->AddRef();
-                rec.control = pUnkControl;
-            }
+            old_host = std::move(rec.host);
+            old_ctrl = std::move(rec.control);
+            rec.host = std::move(new_host);
+            rec.control = std::move(new_ctrl);
         }
-        if (old_ctrl) old_ctrl->Release();
-        if (old_host) old_host->Release();
         return S_OK;
     }
     HRESULT WINAPI QueryControl(const GUID &riid, void **ppvObject) override
@@ -874,17 +877,83 @@ public:
     }
 };
 
+struct CREATESTRUCTW_ {
+    void *lpCreateParams;
+    HINSTANCE hInstance;
+    HMENU hMenu;
+    HWND hwndParent;
+    int cy, cx, y, x;
+    LONG style;
+    const WCHAR *lpszName;
+    const WCHAR *lpszClass;
+    DWORD dwExStyle;
+};
+static_assert(sizeof(CREATESTRUCTW_) == (TT_64 ? 80 : 48), "CREATESTRUCTW ABI");
+static_assert(offsetof(CREATESTRUCTW_, lpszName) == (TT_64 ? 56 : 36), "CREATESTRUCTW.lpszName ABI");
+
+UINT g_wm_atl_get_host = 0;
+UINT g_wm_atl_get_control = 0;
+
+void ensure_atl_msgs()
+{
+    if (__atomic_load_n(&g_wm_atl_get_host, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&g_wm_atl_get_control, __ATOMIC_ACQUIRE))
+        return;
+    typedef UINT (WINAPI *rwm_t)(const WCHAR *);
+    static void *s;
+    auto rwm = (rwm_t)tt_cached_builtin(&s, "user32", "RegisterWindowMessageW");
+    if (!rwm) return;
+    static const WCHAR m_host[] = { 'W','M','_','A','T','L','G','E','T','H','O','S','T',0 };
+    static const WCHAR m_ctrl[] = { 'W','M','_','A','T','L','G','E','T','C','O','N','T','R','O','L',0 };
+    UINT h = rwm(m_host);
+    UINT c = rwm(m_ctrl);
+    if (h) __atomic_store_n(&g_wm_atl_get_host, h, __ATOMIC_RELEASE);
+    if (c) __atomic_store_n(&g_wm_atl_get_control, c, __ATOMIC_RELEASE);
+}
+
 static WINAPI LRESULT atl_ax_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (msg == 0x0001 /* WM_CREATE */ && lp && tt_mem_readable((const void *)lp, sizeof(CREATESTRUCTW_))) {
+        CREATESTRUCTW_ cs;
+        memcpy(&cs, (const void *)lp, sizeof cs);
+        if (cs.lpszName && tt_mem_readable(cs.lpszName, sizeof(WCHAR)) && cs.lpszName[0]) {
+            auto *host = new AxHostWindow(hwnd);
+            host->CreateControlEx(cs.lpszName, hwnd, nullptr, nullptr, IID_IUnknown, nullptr);
+            host->Release();
+        }
+    }
+    ensure_atl_msgs();
+    UINT wm_host = __atomic_load_n(&g_wm_atl_get_host, __ATOMIC_ACQUIRE);
+    UINT wm_ctrl = __atomic_load_n(&g_wm_atl_get_control, __ATOMIC_ACQUIRE);
+    if (wm_host && msg == wm_host) {
+        std::shared_ptr<tt::IUnknown> host;
+        {
+            tt::ScopedLock lk(g_ax_lock);
+            auto it = g_ax_hosts.find(hwnd);
+            if (it != g_ax_hosts.end()) host = it->second.host;
+        }
+        if (host) host->AddRef();
+        return (LRESULT)host.get();
+    }
+    if (wm_ctrl && msg == wm_ctrl) {
+        std::shared_ptr<tt::IUnknown> ctrl;
+        {
+            tt::ScopedLock lk(g_ax_lock);
+            auto it = g_ax_hosts.find(hwnd);
+            if (it != g_ax_hosts.end()) ctrl = it->second.control;
+        }
+        if (ctrl) ctrl->AddRef();
+        return (LRESULT)ctrl.get();
+    }
     if (msg == 0x0082 /* WM_NCDESTROY */) {
-        tt::IUnknown *ctrl = nullptr;
-        tt::IUnknown *host = nullptr;
+        std::shared_ptr<tt::IUnknown> ctrl;
+        std::shared_ptr<tt::IUnknown> host;
         {
             tt::ScopedLock lk(g_ax_lock);
             auto it = g_ax_hosts.find(hwnd);
             if (it != g_ax_hosts.end()) {
-                ctrl = it->second.control;
-                host = it->second.host;
+                ctrl = std::move(it->second.control);
+                host = std::move(it->second.host);
                 g_ax_hosts.erase(it);
             }
         }
@@ -894,9 +963,7 @@ static WINAPI LRESULT atl_ax_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 ole->SetClientSite(nullptr);
                 ole->Release();
             }
-            ctrl->Release();
         }
-        if (host) host->Release();
     }
     typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
     static void *slot_;
@@ -1692,22 +1759,23 @@ static WINAPI BOOL tt_AtlAxWinInit(void)
     static const WCHAR cls2[] = { 'A','t','l','A','x','W','i','n','L','i','c',0 };
     WNDCLASSEXW_ wc = {};
     wc.cbSize = sizeof(wc);
-    wc.style = 0x4008u /* CS_GLOBALCLASS | CS_DBLCLKS */;
+    wc.style = 0x4000u /* CS_GLOBALCLASS */;
     wc.lpfnWndProc = atl_ax_wndproc;
     wc.lpszClassName = cls1;
     rcx(&wc);
     wc.lpszClassName = cls2;
     rcx(&wc);
+    ensure_atl_msgs();
     g_ax_win_inited = true;
     return TRUE;
 }
 
 static WINAPI HRESULT tt_AtlAxAttachControl(tt::IUnknown *pControl, HWND hWnd, tt::IUnknown **ppUnkContainer)
 {
-    if (!pControl || !hWnd) return E_INVALIDARG;
+    if (!pControl) return E_INVALIDARG;
     auto *host = new AxHostWindow(hWnd);
     HRESULT hr = host->AttachControl(pControl, hWnd);
-    if (hr == S_OK && ppUnkContainer) {
+    if ((hr == S_OK || hr == S_FALSE) && ppUnkContainer) {
         host->AddRef();
         *ppUnkContainer = static_cast<tt::IUnknown *>(host);
     }
@@ -1739,11 +1807,15 @@ static WINAPI HRESULT tt_AtlAxGetControl(HWND hWnd, tt::IUnknown **pp)
 {
     if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
     *pp = nullptr;
-    tt::ScopedLock lk(g_ax_lock);
-    auto it = g_ax_hosts.find(hWnd);
-    if (it == g_ax_hosts.end() || !it->second.control) return E_FAIL;
-    it->second.control->AddRef();
-    *pp = it->second.control;
+    std::shared_ptr<tt::IUnknown> ctrl;
+    {
+        tt::ScopedLock lk(g_ax_lock);
+        auto it = g_ax_hosts.find(hWnd);
+        if (it != g_ax_hosts.end()) ctrl = it->second.control;
+    }
+    if (!ctrl) return E_FAIL;
+    ctrl->AddRef();
+    *pp = ctrl.get();
     return S_OK;
 }
 
@@ -1751,11 +1823,15 @@ static WINAPI HRESULT tt_AtlAxGetHost(HWND hWnd, tt::IUnknown **pp)
 {
     if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
     *pp = nullptr;
-    tt::ScopedLock lk(g_ax_lock);
-    auto it = g_ax_hosts.find(hWnd);
-    if (it == g_ax_hosts.end() || !it->second.host) return E_FAIL;
-    it->second.host->AddRef();
-    *pp = it->second.host;
+    std::shared_ptr<tt::IUnknown> host;
+    {
+        tt::ScopedLock lk(g_ax_lock);
+        auto it = g_ax_hosts.find(hWnd);
+        if (it != g_ax_hosts.end()) host = it->second.host;
+    }
+    if (!host) return E_FAIL;
+    host->AddRef();
+    *pp = host.get();
     return S_OK;
 }
 

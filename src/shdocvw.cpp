@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <pthread.h>
 #include <string>
@@ -51,10 +52,45 @@
 #define ERROR_INVALID_WINDOW_HANDLE 1400
 #endif
 
+namespace tt_shdocvw_com {
+struct IOleClientSite_wb : tt::IUnknown {
+    virtual HRESULT WINAPI SaveObject() = 0;
+    virtual HRESULT WINAPI GetMoniker(DWORD, DWORD, void **) = 0;
+    virtual HRESULT WINAPI GetContainer(void **) = 0;
+    virtual HRESULT WINAPI ShowObject() = 0;
+    virtual HRESULT WINAPI OnShowWindow(BOOL) = 0;
+    virtual HRESULT WINAPI RequestNewObjectLayout() = 0;
+};
+struct IOleObject_wb : tt::IUnknown {
+    virtual HRESULT WINAPI SetClientSite(IOleClientSite_wb *pClientSite) = 0;
+    virtual HRESULT WINAPI GetClientSite(IOleClientSite_wb **ppClientSite) = 0;
+    virtual HRESULT WINAPI SetHostNames(LPCWSTR szContainerApp, LPCWSTR szContainerObj) = 0;
+    virtual HRESULT WINAPI Close(DWORD dwSaveOption) = 0;
+    virtual HRESULT WINAPI SetMoniker(DWORD dwWhichMoniker, void *pmk) = 0;
+    virtual HRESULT WINAPI GetMoniker(DWORD dwAssign, DWORD dwWhichMoniker, void **ppmk) = 0;
+    virtual HRESULT WINAPI InitFromData(void *pDataObject, BOOL fCreation, DWORD dwReserved) = 0;
+    virtual HRESULT WINAPI GetClipboardData(DWORD dwReserved, void **ppDataObject) = 0;
+    virtual HRESULT WINAPI DoVerb(LONG iVerb, void *lpmsg, IOleClientSite_wb *pActiveSite, LONG lindex, HWND hwndParent, const void *lprcPosRect) = 0;
+    virtual HRESULT WINAPI EnumVerbs(void **ppEnumOleVerb) = 0;
+    virtual HRESULT WINAPI Update() = 0;
+    virtual HRESULT WINAPI IsUpToDate() = 0;
+    virtual HRESULT WINAPI GetUserClassID(GUID *pClsid) = 0;
+    virtual HRESULT WINAPI GetUserType(DWORD dwFormOfType, WCHAR **pszUserType) = 0;
+    virtual HRESULT WINAPI SetExtent(DWORD dwDrawAspect, const void *psizel) = 0;
+    virtual HRESULT WINAPI GetExtent(DWORD dwDrawAspect, void *psizel) = 0;
+    virtual HRESULT WINAPI Advise(void *pAdvSink, DWORD *pdwConnection) = 0;
+    virtual HRESULT WINAPI Unadvise(DWORD dwConnection) = 0;
+    virtual HRESULT WINAPI EnumAdvise(void **ppenumAdvise) = 0;
+    virtual HRESULT WINAPI GetMiscStatus(DWORD dwAspect, DWORD *pdwStatus) = 0;
+    virtual HRESULT WINAPI SetColorScheme(void *pLogpal) = 0;
+};
+} /* namespace tt_shdocvw_com */
+
 namespace {
 
 TT_GUID(CLSID_WebBrowser_,        0x8856f961, 0x340a, 0x11d0, 0xa9, 0x6b, 0x00, 0xc0, 0x4f, 0xd7, 0x05, 0xa2);
 TT_GUID(CLSID_WebBrowser_V1_,     0xeab22ac3, 0x30c1, 0x11cf, 0xa7, 0xeb, 0x00, 0x00, 0xc0, 0x5b, 0xae, 0x0b);
+TT_GUID(IID_IOleObject_wb_,       0x00000112, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_InternetExplorer_,  0x0002df01, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_InternetShortcut_,  0xfbf23b40, 0xe3f0, 0x101b, 0x84, 0x88, 0x00, 0xaa, 0x00, 0x3e, 0x56, 0xf8);
 TT_GUID(CLSID_CUrlHistory_,       0x3c374a40, 0xbae4, 0x11cf, 0xbf, 0x7d, 0x00, 0xaa, 0x00, 0x69, 0x46, 0xee);
@@ -627,7 +663,14 @@ static WINAPI HRESULT tt_shdocvw_DllGetClassObject(const GUID *rclsid, const GUI
         HMODULE h = gm ? gm(ieframe_w) : nullptr;
         if (h && gp) {
             auto fn = (dllgco_fn)gp(h, "DllGetClassObject");
-            if (fn) return fn(rclsid, riid, ppv);
+            if (fn) {
+                HRESULT hr = fn(rclsid, riid, ppv);
+                if (SUCCEEDED(hr)) return hr;
+            }
+        }
+        if (*rclsid == CLSID_WebBrowser_ || *rclsid == CLSID_WebBrowser_V1_) {
+            HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+            return tt_com_builtin_class_object(*rclsid, *riid, ppv);
         }
     }
 
@@ -907,6 +950,131 @@ static WINAPI void tt_InstallReg_RunDLL(HWND hwnd, HINSTANCE handle, LPCSTR cmdl
     }
     if (unregister) tt_shdocvw_DllUnregisterServer();
     else tt_shdocvw_DllRegisterServer();
+}
+
+namespace {
+class WebBrowserObj final : public tt::Com<WebBrowserObj, tt_shdocvw_com::IOleObject_wb> {
+    GUID clsid_;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    std::shared_ptr<tt_shdocvw_com::IOleClientSite_wb> site_;
+    LONG cx_ = 0, cy_ = 0;
+public:
+    explicit WebBrowserObj(const GUID &clsid) : clsid_(clsid) {}
+    ~WebBrowserObj()
+    {
+        site_.reset();
+        pthread_mutex_destroy(&lock_);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p) { *out = nullptr; return E_INVALIDARG; }
+        if (*p == IID_IUnknown || *p == IID_IOleObject_wb_) {
+            AddRef();
+            *out = static_cast<tt_shdocvw_com::IOleObject_wb *>(this);
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI SetClientSite(tt_shdocvw_com::IOleClientSite_wb *pClientSite) override
+    {
+        std::shared_ptr<tt_shdocvw_com::IOleClientSite_wb> next;
+        if (pClientSite) {
+            pClientSite->AddRef();
+            next = std::shared_ptr<tt_shdocvw_com::IOleClientSite_wb>(
+                pClientSite, [](tt_shdocvw_com::IOleClientSite_wb *x) { x->Release(); });
+        }
+        std::shared_ptr<tt_shdocvw_com::IOleClientSite_wb> old;
+        pthread_mutex_lock(&lock_);
+        old = std::move(site_);
+        site_ = std::move(next);
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetClientSite(tt_shdocvw_com::IOleClientSite_wb **ppClientSite) override
+    {
+        if (!ppClientSite || !tt_mem_writable(ppClientSite, sizeof(*ppClientSite))) return E_POINTER;
+        std::shared_ptr<tt_shdocvw_com::IOleClientSite_wb> s;
+        pthread_mutex_lock(&lock_);
+        s = site_;
+        pthread_mutex_unlock(&lock_);
+        if (s) s->AddRef();
+        *ppClientSite = s.get();
+        return S_OK;
+    }
+    HRESULT WINAPI SetHostNames(LPCWSTR, LPCWSTR) override { return S_OK; }
+    HRESULT WINAPI Close(DWORD) override { return S_OK; }
+    HRESULT WINAPI SetMoniker(DWORD, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetMoniker(DWORD, DWORD, void **ppmk) override { if (ppmk) *ppmk = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI InitFromData(void *, BOOL, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetClipboardData(DWORD, void **pp) override { if (pp) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI DoVerb(LONG, void *, tt_shdocvw_com::IOleClientSite_wb *, LONG, HWND, const void *) override { return S_OK; }
+    HRESULT WINAPI EnumVerbs(void **pp) override { if (pp) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI Update() override { return S_OK; }
+    HRESULT WINAPI IsUpToDate() override { return S_OK; }
+    HRESULT WINAPI GetUserClassID(GUID *pClsid) override
+    {
+        if (!pClsid || !tt_mem_writable(pClsid, sizeof(GUID))) return E_POINTER;
+        *pClsid = clsid_;
+        return S_OK;
+    }
+    HRESULT WINAPI GetUserType(DWORD, WCHAR **psz) override { if (psz) *psz = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI SetExtent(DWORD, const void *psizel) override
+    {
+        if (!psizel || !tt_mem_readable(psizel, 8)) return E_POINTER;
+        LONG sz[2]; memcpy(sz, psizel, 8);
+        pthread_mutex_lock(&lock_); cx_ = sz[0]; cy_ = sz[1]; pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetExtent(DWORD, void *psizel) override
+    {
+        if (!psizel || !tt_mem_writable(psizel, 8)) return E_POINTER;
+        LONG sz[2];
+        pthread_mutex_lock(&lock_); sz[0] = cx_; sz[1] = cy_; pthread_mutex_unlock(&lock_);
+        memcpy(psizel, sz, 8);
+        return S_OK;
+    }
+    HRESULT WINAPI Advise(void *, DWORD *pdw) override { if (pdw) *pdw = 0; return E_NOTIMPL; }
+    HRESULT WINAPI Unadvise(DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI EnumAdvise(void **pp) override { if (pp) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetMiscStatus(DWORD, DWORD *pdw) override
+    {
+        if (!pdw || !tt_mem_writable(pdw, sizeof(DWORD))) return E_POINTER;
+        *pdw = 0x20191u; /* OLEMISC_RECOMPOSEONRESIZE | CANTLINKINSIDE | INSIDEOUT | ACTIVATEWHENVISIBLE | SETCLIENTSITEFIRST */
+        return S_OK;
+    }
+    HRESULT WINAPI SetColorScheme(void *) override { return E_NOTIMPL; }
+};
+
+HRESULT create_web_browser(const GUID &iid, void **out)
+{
+    WebBrowserObj *obj = new (std::nothrow) WebBrowserObj(CLSID_WebBrowser_);
+    if (!obj) return E_OUTOFMEMORY;
+    HRESULT hr = obj->QueryInterface(iid, out);
+    obj->Release();
+    return hr;
+}
+HRESULT create_web_browser_v1(const GUID &iid, void **out)
+{
+    WebBrowserObj *obj = new (std::nothrow) WebBrowserObj(CLSID_WebBrowser_V1_);
+    if (!obj) return E_OUTOFMEMORY;
+    HRESULT hr = obj->QueryInterface(iid, out);
+    obj->Release();
+    return hr;
+}
+} /* anonymous namespace */
+
+TT_COM_CLASS(WebBrowser, CLSID_WebBrowser_, create_web_browser)
+TT_COM_CLASS(WebBrowserV1, CLSID_WebBrowser_V1_, create_web_browser_v1)
+
+void tt_com_register_progid(const char *progid, const GUID *clsid);
+__attribute__((constructor)) static void shdocvw_register_progids()
+{
+    tt_com_register_progid("Shell.Explorer", &CLSID_WebBrowser_);
+    tt_com_register_progid("Shell.Explorer.2", &CLSID_WebBrowser_);
+    tt_com_register_progid("Shell.Explorer.1", &CLSID_WebBrowser_V1_);
 }
 
 TT_EXPORTS("shdocvw", shdocvw,

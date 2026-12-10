@@ -369,8 +369,120 @@ public:
     HRESULT WINAPI GetSizeMax(uint64_t *pcbSize) override;
 };
 
+class StdHlink;
+
+TT_GUID(IID_IBindStatusCallback_hl, 0x79EAC9C1, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
+
+class HlinkAsyncBSC final : public tt::Com<HlinkAsyncBSC, IBindStatusCallback_hl> {
+    pthread_mutex_t cb_lock_ = PTHREAD_MUTEX_INITIALIZER;
+    StdHlink *hlink_ = nullptr;
+    std::shared_ptr<IHlinkBrowseContext_hl> bc_ctx_;
+    std::shared_ptr<IBindStatusCallback_hl> inner_;
+    std::shared_ptr<ttcom::IMoniker> mk_;
+    std::shared_ptr<IHlinkSite_hl> site_;
+    DWORD site_data_ = 0;
+    DWORD grf_ = 0;
+    std::u16string loc_;
+    bool has_loc_ = false;
+    std::u16string fn_;
+    bool has_fn_ = false;
+    bool active_ = false;
+
+    std::shared_ptr<IBindStatusCallback_hl> snap_inner()
+    {
+        pthread_mutex_lock(&cb_lock_);
+        std::shared_ptr<IBindStatusCallback_hl> p = inner_;
+        pthread_mutex_unlock(&cb_lock_);
+        return p;
+    }
+
+public:
+    HlinkAsyncBSC(StdHlink *hl, IHlinkBrowseContext_hl *bc, IBindStatusCallback_hl *inner,
+                  ttcom::IMoniker *mk, std::shared_ptr<IHlinkSite_hl> site, DWORD site_data,
+                  DWORD grf, std::u16string loc, bool has_loc, std::u16string fn, bool has_fn);
+    ~HlinkAsyncBSC();
+    void detach();
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p) { *out = nullptr; return E_INVALIDARG_; }
+        if (*p == IID_IUnknown || *p == IID_IBindStatusCallback_hl) {
+            AddRef();
+            *out = static_cast<IBindStatusCallback_hl *>(this);
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI OnStartBinding(DWORD dwReserved, tt::IUnknown *pib) override
+    {
+        auto in = snap_inner();
+        return in ? in->OnStartBinding(dwReserved, pib) : S_OK;
+    }
+    HRESULT WINAPI GetPriority(LONG *pnPriority) override
+    {
+        auto in = snap_inner();
+        return in ? in->GetPriority(pnPriority) : E_NOTIMPL;
+    }
+    HRESULT WINAPI OnLowResource(DWORD reserved) override
+    {
+        auto in = snap_inner();
+        return in ? in->OnLowResource(reserved) : S_OK;
+    }
+    HRESULT WINAPI OnProgress(ULONG p, ULONG pm, ULONG st, const WCHAR *txt) override
+    {
+        auto in = snap_inner();
+        return in ? in->OnProgress(p, pm, st, txt) : S_OK;
+    }
+    HRESULT WINAPI OnStopBinding(HRESULT hresult, const WCHAR *szError) override;
+    HRESULT WINAPI GetBindInfo(DWORD *grfBINDF, void *pbindinfo) override
+    {
+        auto in = snap_inner();
+        return in ? in->GetBindInfo(grfBINDF, pbindinfo) : S_OK;
+    }
+    HRESULT WINAPI OnDataAvailable(DWORD grfBSCF, DWORD dwSize, FORMATETC_hl *pfe, STGMEDIUM_hl *pmed) override
+    {
+        auto in = snap_inner();
+        return in ? in->OnDataAvailable(grfBSCF, dwSize, pfe, pmed) : S_OK;
+    }
+    HRESULT WINAPI OnObjectAvailable(const GUID &riid, tt::IUnknown *punk) override
+    {
+        std::shared_ptr<IBindStatusCallback_hl> in;
+        std::shared_ptr<IHlinkBrowseContext_hl> bc;
+        std::shared_ptr<ttcom::IMoniker> mk;
+        DWORD grf = 0;
+        std::u16string loc, fn;
+        bool hl = false, hf = false;
+        {
+            pthread_mutex_lock(&cb_lock_);
+            in = inner_;
+            bc = bc_ctx_;
+            mk = mk_;
+            grf = grf_; loc = loc_; hl = has_loc_; fn = fn_; hf = has_fn_;
+            pthread_mutex_unlock(&cb_lock_);
+        }
+        if (in) in->OnObjectAvailable(riid, punk);
+        if (punk) {
+            IHlinkTarget_hl *tgt = nullptr;
+            if (SUCCEEDED(punk->QueryInterface(IID_IHlinkTarget_hl, (void **)&tgt)) && tgt) {
+                if (bc) tgt->SetBrowseContext(bc.get());
+                tgt->Navigate(grf, hl ? (const WCHAR *)loc.c_str() : nullptr);
+                tgt->Release();
+            }
+            if (bc) {
+                bc->OnNavigateHlink(grf, mk.get(), hl ? (const WCHAR *)loc.c_str() : nullptr,
+                                    hf ? (const WCHAR *)fn.c_str() : nullptr, nullptr);
+            }
+        }
+        return S_OK;
+    }
+};
+
 class StdHlink final : public tt::Com<StdHlink, IHlink_hl> {
     friend class StdHlinkPersist;
+    friend class HlinkAsyncBSC;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::shared_ptr<IHlinkSite_hl> site_;
     DWORD site_data_ = 0;
@@ -384,6 +496,14 @@ class StdHlink final : public tt::Com<StdHlink, IHlink_hl> {
     std::u16string params_;
     bool has_params_ = false;
     bool absolute_ = false;
+    bool async_nav_ = false;
+
+    void clear_async_nav()
+    {
+        pthread_mutex_lock(&lock_);
+        async_nav_ = false;
+        pthread_mutex_unlock(&lock_);
+    }
 
     HRESULT resolve_absolute_moniker(ttcom::IMoniker **out)
     {
@@ -708,6 +828,10 @@ public:
                             IHlinkBrowseContext_hl *pihlbc) override
     {
         pthread_mutex_lock(&lock_);
+        if (async_nav_) {
+            pthread_mutex_unlock(&lock_);
+            return (HRESULT)0x8000FFFF; /* E_UNEXPECTED */
+        }
         std::shared_ptr<IHlinkSite_hl> site = site_;
         DWORD sd = site_data_;
         std::u16string loc = location_;
@@ -746,19 +870,38 @@ public:
         }
 
         if (mk) {
-            ttcom::IBindCtx *bc = pibc;
+            /* Windows creates its own bind context with an internal IBindStatusCallback wrapper for BindToObject */
+            ttcom::IBindCtx *bc = nullptr;
             bool own_bc = false;
-            if (!bc) {
-                auto cbc = api_hl<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>("ole32", "CreateBindCtx");
-                if (cbc && SUCCEEDED(cbc(0, &bc)) && bc) own_bc = true;
+            auto cbc = api_hl<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>("ole32", "CreateBindCtx");
+            if (cbc && SUCCEEDED(cbc(0, &bc)) && bc) {
+                own_bc = true;
+            } else {
+                bc = pibc;
             }
             if (bc) {
-                if (pibsc) {
-                    auto rbsc = api_hl<HRESULT (WINAPI *)(ttcom::IBindCtx *, IBindStatusCallback_hl *, IBindStatusCallback_hl **, DWORD)>("urlmon", "RegisterBindStatusCallback");
-                    if (rbsc) rbsc(bc, pibsc, nullptr, 0);
-                }
+                HlinkAsyncBSC *wrapper = new HlinkAsyncBSC(this, pihlbc, pibsc, mk, site, sd, grfHLNF, loc, hl, fn, hf);
+                auto rbsc = api_hl<HRESULT (WINAPI *)(ttcom::IBindCtx *, IBindStatusCallback_hl *, IBindStatusCallback_hl **, DWORD)>("urlmon", "RegisterBindStatusCallback");
+                if (rbsc) rbsc(bc, wrapper, nullptr, 0);
+
+                pthread_mutex_lock(&lock_);
+                async_nav_ = true;
+                pthread_mutex_unlock(&lock_);
+
                 tt::IUnknown *bound = nullptr;
                 hr = mk->BindToObject(bc, nullptr, IID_IUnknown, (void **)&bound);
+                if (hr == (HRESULT)0x000401E8 /* MK_S_ASYNCHRONOUS */) {
+                    if (bound) bound->Release();
+                    if (own_bc) bc->Release();
+                    wrapper->Release();
+                    mk->Release();
+                    return (HRESULT)0x000401E8;
+                }
+
+                wrapper->detach();
+                wrapper->Release();
+                clear_async_nav();
+
                 if (SUCCEEDED(hr) && bound) {
                     IHlinkTarget_hl *tgt = nullptr;
                     if (SUCCEEDED(bound->QueryInterface(IID_IHlinkTarget_hl, (void **)&tgt)) && tgt) {
@@ -767,7 +910,7 @@ public:
                         tgt->Release();
                     }
                     bound->Release();
-                } else {
+                } else if (FAILED(hr)) {
                     /* Fallback: BindToStorage for URL monikers that yield an IStream */
                     tt::IUnknown *stm = nullptr;
                     HRESULT shr = mk->BindToStorage(bc, nullptr, IID_IUnknown, (void **)&stm);
@@ -820,6 +963,73 @@ public:
 
 StdHlinkPersist::StdHlinkPersist(StdHlink *owner) : owner_(owner) { owner_->AddRef(); }
 StdHlinkPersist::~StdHlinkPersist() { owner_->Release(); }
+
+HlinkAsyncBSC::HlinkAsyncBSC(StdHlink *hl, IHlinkBrowseContext_hl *bc, IBindStatusCallback_hl *inner,
+                             ttcom::IMoniker *mk, std::shared_ptr<IHlinkSite_hl> site, DWORD site_data,
+                             DWORD grf, std::u16string loc, bool has_loc, std::u16string fn, bool has_fn)
+    : hlink_(hl), bc_ctx_(make_com_ref_hl(bc)), inner_(make_com_ref_hl(inner)), mk_(make_com_ref_hl(mk)),
+      site_(std::move(site)), site_data_(site_data), grf_(grf),
+      loc_(std::move(loc)), has_loc_(has_loc), fn_(std::move(fn)), has_fn_(has_fn), active_(true)
+{
+    if (hlink_) hlink_->AddRef();
+}
+
+void HlinkAsyncBSC::detach()
+{
+    StdHlink *hl = nullptr;
+    std::shared_ptr<IHlinkBrowseContext_hl> bc;
+    std::shared_ptr<IBindStatusCallback_hl> in;
+    std::shared_ptr<ttcom::IMoniker> mk;
+    std::shared_ptr<IHlinkSite_hl> site;
+    bool was_active = false;
+    {
+        pthread_mutex_lock(&cb_lock_);
+        hl = hlink_; hlink_ = nullptr;
+        bc = std::move(bc_ctx_);
+        in = std::move(inner_);
+        mk = std::move(mk_);
+        site = std::move(site_);
+        was_active = active_;
+        active_ = false;
+        pthread_mutex_unlock(&cb_lock_);
+    }
+    if (was_active && hl) hl->clear_async_nav();
+    if (hl) hl->Release();
+}
+
+HlinkAsyncBSC::~HlinkAsyncBSC()
+{
+    detach();
+    pthread_mutex_destroy(&cb_lock_);
+}
+
+HRESULT WINAPI HlinkAsyncBSC::OnStopBinding(HRESULT hresult, const WCHAR *szError)
+{
+    StdHlink *hl = nullptr;
+    std::shared_ptr<IHlinkBrowseContext_hl> bc;
+    std::shared_ptr<IBindStatusCallback_hl> in;
+    std::shared_ptr<ttcom::IMoniker> mk;
+    std::shared_ptr<IHlinkSite_hl> site;
+    DWORD sd = 0;
+    bool was_active = false;
+    {
+        pthread_mutex_lock(&cb_lock_);
+        hl = hlink_; hlink_ = nullptr;
+        bc = std::move(bc_ctx_);
+        in = std::move(inner_);
+        mk = std::move(mk_);
+        site = std::move(site_);
+        sd = site_data_;
+        was_active = active_;
+        active_ = false;
+        pthread_mutex_unlock(&cb_lock_);
+    }
+    if (was_active && hl) hl->clear_async_nav();
+    HRESULT hr = in ? in->OnStopBinding(hresult, szError) : S_OK;
+    if (site) site->OnNavigationComplete(sd, 0, hresult, nullptr);
+    if (hl) hl->Release();
+    return hr;
+}
 
 HRESULT WINAPI StdHlinkPersist::QueryInterface(const GUID &iid, void **out)
 {
