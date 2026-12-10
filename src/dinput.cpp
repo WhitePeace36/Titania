@@ -110,6 +110,10 @@ TT_GUID(GUID_Key, 0x55728220, 0xD33C, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54
 TT_GUID(GUID_POV, 0xA36D02F2, 0xC9F3, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
 TT_GUID(GUID_SysMouse, 0x6F1D2B60, 0xD5A0, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
 TT_GUID(GUID_SysKeyboard, 0x6F1D2B61, 0xD5A0, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(GUID_SysMouseEm, 0x6F1D2B80, 0xD5A0, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(GUID_SysMouseEm2, 0x6F1D2B81, 0xD5A0, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(GUID_SysKeyboardEm, 0x6F1D2B82, 0xD5A0, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(GUID_SysKeyboardEm2, 0x6F1D2B83, 0xD5A0, 0x11CF, 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
 TT_GUID(GUID_ConstantForce, 0x13541C20, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35);
 TT_GUID(GUID_RampForce, 0x13541C21, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35);
 TT_GUID(GUID_Square, 0x13541C22, 0x8E33, 0x11D0, 0x9A, 0xD0, 0x00, 0xA0, 0xC9, 0xA0, 0x6E, 0x35);
@@ -376,6 +380,7 @@ struct Device {
     bool have_format = false;
     DWORD data_size = 0;
     std::vector<BYTE> state;
+    std::vector<DWORD> unmatched_povs;        /* optional DIDFT_POV offsets not backed by a device POV */
     bool relative = false;                    /* DIPROP_AXISMODE */
     bool raw_cal = false;                     /* DIPROP_CALIBRATIONMODE */
     DWORD buffer_size = 0;
@@ -555,18 +560,21 @@ void Device::put(int obj, DWORD value, bool rel_delta)
 void Device::fill_neutral_state(void *data, DWORD size) const
 {
     memset(data, 0, size);
-    if (d.kind != JOY) return;
     BYTE *b = (BYTE *)data;
-    for (const dobj &o : objs) {
-        if (o.ofs < 0) continue;
-        if (o.type & DIDFT_POV) {
-            if ((size_t)o.ofs + 4 <= size) *(DWORD *)(b + o.ofs) = 0xFFFFFFFF;
-        } else if ((o.type & DIDFT_AXIS) && !relative) {
-            LONG mid = raw_cal ? (LONG)(((int64_t)o.raw_min + o.raw_max) / 2)
-                               : (LONG)llround(o.lmin + 0.5 * ((double)o.lmax - o.lmin));
-            if ((size_t)o.ofs + 4 <= size) *(LONG *)(b + o.ofs) = mid;
+    if (d.kind == JOY) {
+        for (const dobj &o : objs) {
+            if (o.ofs < 0) continue;
+            if (o.type & DIDFT_POV) {
+                if ((size_t)o.ofs + 4 <= size) { uint32_t c = 0xFFFFFFFFu; memcpy(b + o.ofs, &c, 4); }
+            } else if ((o.type & DIDFT_AXIS) && !relative) {
+                LONG mid = raw_cal ? (LONG)(((int64_t)o.raw_min + o.raw_max) / 2)
+                                   : (LONG)llround(o.lmin + 0.5 * ((double)o.lmax - o.lmin));
+                if ((size_t)o.ofs + 4 <= size) memcpy(b + o.ofs, &mid, 4);
+            }
         }
     }
+    for (DWORD ofs : unmatched_povs)
+        if ((size_t)ofs + 4 <= size) { uint32_t c = 0xFFFFFFFFu; memcpy(b + ofs, &c, 4); }
 }
 /* state when acquiring: what is held/positioned right now */
 void Device::sync_state_locked()
@@ -713,18 +721,22 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER_;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_POINTER_;
+        const GUID &riid = *piid;
         bool wide = sizeof(C) == 2;
-        if (iid == IID_IUnknown) {
+        if (riid == IID_IUnknown) {
             void *u = __atomic_load_n(&v_->w, __ATOMIC_ACQUIRE);
             if (!u) u = __atomic_load_n(&v_->a, __ATOMIC_ACQUIRE);
             *out = u;
             ((tt::IUnknown *)u)->AddRef();
             return S_OK;
         }
-        bool is_w = iid == IID_IDirectInputDeviceW || iid == IID_IDirectInputDevice2W || iid == IID_IDirectInputDevice7W || iid == IID_IDirectInputDevice8W;
-        bool is_a = iid == IID_IDirectInputDeviceA || iid == IID_IDirectInputDevice2A || iid == IID_IDirectInputDevice7A || iid == IID_IDirectInputDevice8A;
-        bool is8 = iid == IID_IDirectInputDevice8W || iid == IID_IDirectInputDevice8A;
-        if ((is8 && v_->version < 0x800) || (!is8 && (is_w || is_a) && v_->version >= 0x800)) { *out = nullptr; return E_NOINTERFACE; }
+        bool is_w = riid == IID_IDirectInputDeviceW || riid == IID_IDirectInputDevice2W || riid == IID_IDirectInputDevice7W || riid == IID_IDirectInputDevice8W;
+        bool is_a = riid == IID_IDirectInputDeviceA || riid == IID_IDirectInputDevice2A || riid == IID_IDirectInputDevice7A || riid == IID_IDirectInputDevice8A;
+        bool is8 = riid == IID_IDirectInputDevice8W || riid == IID_IDirectInputDevice8A;
+        if ((is8 && v_->version < 0x800) || (!is8 && (is_w || is_a) && v_->version >= 0x800)) return E_NOINTERFACE;
         if (is_w || is_a) {
             if (is_w == wide) { AddRef(); *out = this; return S_OK; }
             void *res = is_w
@@ -734,7 +746,6 @@ public:
             *out = res;
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { v_->addref(); return (ULONG)v_->refs; }
@@ -1070,6 +1081,8 @@ public:
                 dv->fill_neutral_state(data, size);
             } else {
                 memcpy(data, dv->state.data(), size);
+                for (DWORD ofs : dv->unmatched_povs)
+                    if ((size_t)ofs + 4 <= size) { uint32_t c = 0xFFFFFFFFu; memcpy((BYTE *)data + ofs, &c, 4); }
                 if (dv->relative)                                 /* relative axes report the motion since the last call */
                     for (dobj &o : dv->objs) if ((o.type & DIDFT_AXIS) && o.ofs >= 0) *(LONG *)&dv->state[(size_t)o.ofs] = 0;
             }
@@ -1110,6 +1123,7 @@ public:
         pthread_mutex_lock(&di_lock);
         if (dv->is_acquired) { pthread_mutex_unlock(&di_lock); return DIERR_ACQUIRED; }
         std::vector<int> map(dv->objs.size(), -1);
+        std::vector<DWORD> new_unmatched_povs;
         HRESULT hr = DI_OK;
         for (DWORD k = 0; k < f->dwNumObjs && !hr; k++) {
             const DIOBJECTDATAFORMAT_ &e = f->rgodf[k];
@@ -1134,11 +1148,18 @@ public:
                 if ((uint64_t)e.dwOfs + oneed > f->dwDataSize || (oneed == 4 && (e.dwOfs & 3))) { hr = DIERR_INVALIDPARAM; break; }
                 map[(size_t)found] = (int)e.dwOfs;
             } else if (!(e.dwType & DIDFT_OPTIONAL)) hr = DIERR_INVALIDPARAM;
+            else if (e.dwType & DIDFT_POV) new_unmatched_povs.push_back(e.dwOfs);
         }
         if (!hr) {
             for (size_t i = 0; i < dv->objs.size(); i++) dv->objs[i].ofs = map[i];
             dv->data_size = f->dwDataSize;
             dv->state.assign(f->dwDataSize, 0);
+            for (const dobj &o : dv->objs)
+                if (o.ofs >= 0 && (o.type & DIDFT_POV) && (size_t)o.ofs + 4 <= f->dwDataSize) {
+                    uint32_t c = 0xFFFFFFFFu;
+                    memcpy(&dv->state[(size_t)o.ofs], &c, 4);
+                }
+            dv->unmatched_povs = std::move(new_unmatched_povs);
             dv->have_format = true;
             if (f->dwFlags & DIDF_RELAXIS) dv->relative = true;
             else if (f->dwFlags & DIDF_ABSAXIS) dv->relative = false;
@@ -1205,13 +1226,21 @@ public:
         fill_instance(d, v_->d, v_->version);
         return DI_OK;
     }
-    HRESULT WINAPI RunControlPanel(HWND, DWORD flags) override { return flags ? DIERR_INVALIDPARAM : DI_OK; }
+    HRESULT WINAPI RunControlPanel(HWND h, DWORD flags) override
+    {
+        typedef BOOL (WINAPI *iswin_t)(HWND);
+        if (h && !((iswin_t)tt_builtin_lookup("user32", "IsWindow"))(h)) return E_HANDLE_;
+        return flags ? DIERR_INVALIDPARAM : DI_OK;
+    }
     HRESULT WINAPI Initialize(HINSTANCE inst, DWORD ver, const GUID *g) override
     {
         if (!inst) return DIERR_INVALIDPARAM;
         if (!ver) return DIERR_NOTINITIALIZED;
-        if (!g || !(*g == v_->d.instance || *g == v_->d.product)) return DIERR_DEVICENOTREG;
-        return DI_OK;
+        if (!g) return E_POINTER_;
+        if (*g == v_->d.instance || *g == v_->d.product) return DI_OK;
+        if (v_->d.kind == MOUSE && (*g == GUID_SysMouse || *g == GUID_SysMouseEm || *g == GUID_SysMouseEm2)) return DI_OK;
+        if (v_->d.kind == KBD && (*g == GUID_SysKeyboard || *g == GUID_SysKeyboardEm || *g == GUID_SysKeyboardEm2)) return DI_OK;
+        return DIERR_DEVICENOTREG;
     }
     HRESULT WINAPI CreateEffect(const GUID *g, const DIEFFECT_ *e, IDirectInputEffect **out, tt::IUnknown *outer) override;
     HRESULT WINAPI EnumEffects(enum_effects_cb<C> cb, void *ctx, DWORD type) override;
@@ -1739,11 +1768,31 @@ template <class C> HRESULT WINAPI DeviceT<C>::SendForceFeedbackCommand(DWORD cmd
 
 /* ------------------------------------------------------------------ IDirectInput8 / IDirectInput7 */
 namespace {
+struct DInput;
+void *new_joyconfig(DInput *s);
+void delete_joyconfig(void *p);
+bool valid_hwnd(HWND h)
+{
+    typedef BOOL (WINAPI *iswin_t)(HWND);
+    auto fn = (iswin_t)tt_builtin_lookup("user32", "IsWindow");
+    return fn && fn(h);
+}
 struct DInput {
+    struct InnerUnk final : public tt::IUnknown {
+        DInput *s_;
+        explicit InnerUnk(DInput *s) : s_(s) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+        ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&s_->refs, 1, __ATOMIC_ACQ_REL); }
+        ULONG WINAPI Release() override;
+    };
     LONG refs = 1;
+    bool di8 = false;
     DWORD version = 0;
+    tt::IUnknown *outer = nullptr;                /* non-owning controlling unknown when aggregated */
+    InnerUnk inner{this};
     void *w8 = nullptr, *a8 = nullptr, *w7 = nullptr, *a7 = nullptr;
     void *jc = nullptr;                           /* IDirectInputJoyConfig8 */
+    explicit DInput(bool v8, tt::IUnknown *o = nullptr) : di8(v8), outer(o) {}
 };
 bool type_matches8(const dev_desc &d, DWORD type)
 {
@@ -1762,15 +1811,35 @@ const dev_desc *find_desc(const std::vector<dev_desc> &all, const GUID &g)
     for (const dev_desc &d : all) if (d.kind == JOY && d.product == g) return &d;
     return nullptr;
 }
+bool lookup_desc(const std::vector<dev_desc> &all, const GUID &g, dev_desc *out)
+{
+    if (const dev_desc *d = find_desc(all, g)) { if (out) *out = *d; return true; }
+    if (g == GUID_SysMouseEm || g == GUID_SysMouseEm2) {
+        if (out) { *out = desc_mouse(); out->instance = out->product = g; }
+        return true;
+    }
+    if (g == GUID_SysKeyboardEm || g == GUID_SysKeyboardEm2) {
+        if (out) { *out = desc_keyboard(); out->instance = out->product = g; }
+        return true;
+    }
+    return false;
+}
 
 template <class C, class I> class DInputBase : public I {
 protected:
     DInput *s_;
 public:
     explicit DInputBase(DInput *s) : s_(s) {}
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&s_->refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override { return s_->outer ? s_->outer->AddRef() : s_->inner.AddRef(); }
+    ULONG WINAPI Release() override { return s_->outer ? s_->outer->Release() : s_->inner.Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER_;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *out = nullptr; return E_POINTER_; }
+        if (s_->outer) return s_->outer->QueryInterface(*piid, out);
+        return s_->inner.QueryInterface(*piid, out);
+    }
     HRESULT create_device(const GUID *g, IDirectInputDevice8T<C> **out, tt::IUnknown *outer, bool di8)
     {
         if (!out) return E_POINTER_;
@@ -1780,9 +1849,9 @@ public:
         if (!s_->version) return DIERR_NOTINITIALIZED;
         ensure_joy_listener();
         std::vector<dev_desc> all = all_devices();
-        const dev_desc *d = find_desc(all, *g);
-        if (!d) return DIERR_DEVICENOTREG;
-        Device *v = make_device(*d, di8 ? 0x800 : (s_->version >= 0x800 ? 0x700 : s_->version));
+        dev_desc d;
+        if (!lookup_desc(all, *g, &d)) return DIERR_DEVICENOTREG;
+        Device *v = make_device(d, di8 ? 0x800 : (s_->version >= 0x800 ? 0x700 : s_->version));
         DeviceT<C> *t = new DeviceT<C>(v);
         if (sizeof(C) == 2) v->w = (DeviceT<WCHAR> *)(void *)t; else v->a = (DeviceT<char> *)(void *)t;
         *out = t;
@@ -1811,7 +1880,7 @@ public:
         if (!g) return E_POINTER_;
         if (!s_->version) return DIERR_NOTINITIALIZED;
         std::vector<dev_desc> all = all_devices();
-        if (find_desc(all, *g)) return DI_OK;
+        if (lookup_desc(all, *g, nullptr)) return DI_OK;
         return DIERR_DEVICENOTREG;
     }
     HRESULT find_device(const GUID *cls, const C *name, GUID *out)
@@ -1833,7 +1902,12 @@ public:
     HRESULT WINAPI CreateDevice(const GUID *g, IDirectInputDevice8T<C> **out, tt::IUnknown *outer) override { return this->create_device(g, out, outer, true); }
     HRESULT WINAPI EnumDevices(DWORD type, enum_devices_cb<C> cb, void *ctx, DWORD flags) override { return this->enum_devices(type, cb, ctx, flags, true); }
     HRESULT WINAPI GetDeviceStatus(const GUID *g) override { return this->device_status(g); }
-    HRESULT WINAPI RunControlPanel(HWND, DWORD flags) override { if (flags) return DIERR_INVALIDPARAM; return this->s_->version ? DI_OK : DIERR_NOTINITIALIZED; }
+    HRESULT WINAPI RunControlPanel(HWND h, DWORD flags) override
+    {
+        if (h && !valid_hwnd(h)) return E_HANDLE_;
+        if (flags) return DIERR_INVALIDPARAM;
+        return this->s_->version ? DI_OK : DIERR_NOTINITIALIZED;
+    }
     HRESULT WINAPI Initialize(HINSTANCE inst, DWORD ver) override
     {
         if (!inst) return DIERR_INVALIDPARAM;
@@ -1854,7 +1928,12 @@ public:
     HRESULT WINAPI CreateDevice(const GUID *g, IDirectInputDevice8T<C> **out, tt::IUnknown *outer) override { return this->create_device(g, out, outer, false); }
     HRESULT WINAPI EnumDevices(DWORD type, enum_devices_cb<C> cb, void *ctx, DWORD flags) override { return this->enum_devices(type, cb, ctx, flags, false); }
     HRESULT WINAPI GetDeviceStatus(const GUID *g) override { return this->device_status(g); }
-    HRESULT WINAPI RunControlPanel(HWND, DWORD flags) override { if (flags) return DIERR_INVALIDPARAM; return this->s_->version ? DI_OK : DIERR_NOTINITIALIZED; }
+    HRESULT WINAPI RunControlPanel(HWND h, DWORD flags) override
+    {
+        if (h && !valid_hwnd(h)) return E_HANDLE_;
+        if (flags) return DIERR_INVALIDPARAM;
+        return this->s_->version ? DI_OK : DIERR_NOTINITIALIZED;
+    }
     HRESULT WINAPI Initialize(HINSTANCE inst, DWORD ver) override
     {
         if (!inst) return DIERR_INVALIDPARAM;
@@ -1879,11 +1958,9 @@ public:
     }
 };
 
-void *new_joyconfig(DInput *s);
-void delete_joyconfig(void *p);
-template <class C, class I> ULONG WINAPI DInputBase<C, I>::Release()
+ULONG WINAPI DInput::InnerUnk::Release()
 {
-    DInput *s = s_;                                       /* `this` is one of the objects deleted below */
+    DInput *s = s_;
     LONG r = __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL);
     if (!r) {
         delete (DInput8T<WCHAR> *)s->w8; delete (DInput8T<char> *)s->a8;
@@ -1893,27 +1970,28 @@ template <class C, class I> ULONG WINAPI DInputBase<C, I>::Release()
     }
     return (ULONG)r;
 }
-template <class C, class I> HRESULT WINAPI DInputBase<C, I>::QueryInterface(const GUID &iid, void **out)
+HRESULT WINAPI DInput::InnerUnk::QueryInterface(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER_;
     *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid) return E_POINTER_;
+    const GUID &riid = *piid;
     void **slot = nullptr; int which = -1;
-    if (iid == IID_IDirectInput8W) { slot = &s_->w8; which = 0; }
-    else if (iid == IID_IDirectInput8A) { slot = &s_->a8; which = 1; }
-    else if (iid == IID_IDirectInputW || iid == IID_IDirectInput2W || iid == IID_IDirectInput7W) { slot = &s_->w7; which = 2; }
-    else if (iid == IID_IDirectInputA || iid == IID_IDirectInput2A || iid == IID_IDirectInput7A) { slot = &s_->a7; which = 3; }
-    else if (iid == IID_IUnknown) { AddRef(); *out = this; return S_OK; }
-    else if (iid == IID_IDirectInputJoyConfig8) {
-        if (!__atomic_load_n(&s_->w8, __ATOMIC_ACQUIRE) && !__atomic_load_n(&s_->a8, __ATOMIC_ACQUIRE)) return E_NOINTERFACE;
+    if (riid == IID_IUnknown) { AddRef(); *out = this; return S_OK; }
+    if (riid == IID_IDirectInput8W) { slot = &s_->w8; which = 0; }
+    else if (riid == IID_IDirectInput8A) { slot = &s_->a8; which = 1; }
+    else if (riid == IID_IDirectInputW || riid == IID_IDirectInput2W || riid == IID_IDirectInput7W) { slot = &s_->w7; which = 2; }
+    else if (riid == IID_IDirectInputA || riid == IID_IDirectInput2A || riid == IID_IDirectInput7A) { slot = &s_->a7; which = 3; }
+    else if (riid == IID_IDirectInputJoyConfig8) {
+        if (!s_->di8) return E_NOINTERFACE;
         void *jc = lazy_slot(&s_->jc, [&]() { return new_joyconfig(s_); }, delete_joyconfig);
-        AddRef();
+        ((tt::IUnknown *)jc)->AddRef();
         *out = jc;
         return S_OK;
     }
     if (!slot) return E_NOINTERFACE;
-    bool v8 = __atomic_load_n(&s_->w8, __ATOMIC_ACQUIRE) || __atomic_load_n(&s_->a8, __ATOMIC_ACQUIRE);
-    bool v7 = __atomic_load_n(&s_->w7, __ATOMIC_ACQUIRE) || __atomic_load_n(&s_->a7, __ATOMIC_ACQUIRE);   /* one object is either DirectInput8 or DirectInput 1-7 */
-    if ((which < 2 && v7) || (which >= 2 && v8)) return E_NOINTERFACE;
+    if ((which < 2 && !s_->di8) || (which >= 2 && s_->di8)) return E_NOINTERFACE;
     void *res = lazy_slot(slot, [&]() -> void * {
         if (which == 0) return new DInput8T<WCHAR>(s_);
         if (which == 1) return new DInput8T<char>(s_);
@@ -1925,20 +2003,19 @@ template <class C, class I> HRESULT WINAPI DInputBase<C, I>::QueryInterface(cons
         else if (which == 2) delete (DInput7T<WCHAR> *)p;
         else delete (DInput7T<char> *)p;
     });
-    AddRef();
+    ((tt::IUnknown *)res)->AddRef();
     *out = res;
     return S_OK;
 }
 
 /* an uninitialised object answering the given IID (DirectInput8Create, CoCreateInstance) */
-HRESULT new_dinput(const GUID &iid, void **out, bool di8)
+HRESULT new_dinput(const GUID &iid, void **out, bool di8, tt::IUnknown *outer = nullptr)
 {
-    DInput *s = new DInput();
-    void *first;
-    if (di8) { s->w8 = new DInput8T<WCHAR>(s); first = s->w8; }
-    else { s->w7 = new DInput7T<WCHAR>(s); first = s->w7; }
-    HRESULT hr = ((tt::IUnknown *)first)->QueryInterface(iid, out);
-    ((tt::IUnknown *)first)->Release();
+    if (!out) return E_POINTER_;
+    if (outer && !(iid == IID_IUnknown)) return DIERR_NOAGGREGATION;
+    DInput *s = new DInput(di8, outer);
+    HRESULT hr = s->inner.QueryInterface(iid, out);
+    s->inner.Release();
     return hr;
 }
 HRESULT com_dinput8(const GUID &iid, void **out) { return new_dinput(iid, out, true); }
@@ -1966,11 +2043,14 @@ public:
     {
         if (!out) return E_POINTER_;
         *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_POINTER_;
+        const GUID &riid = *piid;
         int want = -1;
-        if (iid == IID_IUnknown) want = __atomic_load_n(&s_->face[1], __ATOMIC_ACQUIRE) ? 1 : W;
-        else if (s_->di8) { if (iid == IID_IDirectInputDevice8W) want = 1; else if (iid == IID_IDirectInputDevice8A) want = 0; }
-        else if (iid == IID_IDirectInputDeviceW || iid == IID_IDirectInputDevice2W || iid == IID_IDirectInputDevice7W) want = 1;
-        else if (iid == IID_IDirectInputDeviceA || iid == IID_IDirectInputDevice2A || iid == IID_IDirectInputDevice7A) want = 0;
+        if (riid == IID_IUnknown) want = __atomic_load_n(&s_->face[1], __ATOMIC_ACQUIRE) ? 1 : W;
+        else if (s_->di8) { if (riid == IID_IDirectInputDevice8W) want = 1; else if (riid == IID_IDirectInputDevice8A) want = 0; }
+        else if (riid == IID_IDirectInputDeviceW || riid == IID_IDirectInputDevice2W || riid == IID_IDirectInputDevice7W) want = 1;
+        else if (riid == IID_IDirectInputDeviceA || riid == IID_IDirectInputDevice2A || riid == IID_IDirectInputDevice7A) want = 0;
         if (want < 0) return E_NOINTERFACE;
         void *res = lazy_slot(&s_->face[want], [&]() -> void * {
             return want ? (void *)new DevShellT<WCHAR>(s_) : (void *)new DevShellT<char>(s_);
@@ -2035,7 +2115,7 @@ public:
     HRESULT WINAPI SetCooperativeLevel(HWND h, DWORD f) override FWD(SetCooperativeLevel(h, f))
     HRESULT WINAPI GetObjectInfo(DIDEVICEOBJECTINSTANCE_T<C> *o, DWORD obj, DWORD how) override FWD(GetObjectInfo(o, obj, how))
     HRESULT WINAPI GetDeviceInfo(DIDEVICEINSTANCE_T<C> *d) override FWD(GetDeviceInfo(d))
-    HRESULT WINAPI RunControlPanel(HWND h, DWORD f) override FWD(RunControlPanel(h, f))
+    HRESULT WINAPI RunControlPanel(HWND h, DWORD f) override { if (h && !valid_hwnd(h)) return E_HANDLE_; FWD(RunControlPanel(h, f)) }
     HRESULT WINAPI CreateEffect(const GUID *g, const DIEFFECT_ *e, IDirectInputEffect **o, tt::IUnknown *u) override FWD(CreateEffect(g, e, o, u))
     HRESULT WINAPI EnumEffects(enum_effects_cb<C> cb, void *ctx, DWORD t) override FWD(EnumEffects(cb, ctx, t))
     HRESULT WINAPI GetEffectInfo(DIEFFECTINFO_T<C> *e, const GUID *g) override FWD(GetEffectInfo(e, g))
@@ -2169,11 +2249,14 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER_;
-        if (iid == IID_IDirectInputJoyConfig8) { AddRef(); *out = this; return S_OK; }
-        return ((tt::IUnknown *)(s_->w8 ? s_->w8 : s_->a8))->QueryInterface(iid, out);
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_POINTER_;
+        if (s_->outer) return s_->outer->QueryInterface(*piid, out);
+        return s_->inner.QueryInterface(*piid, out);
     }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&s_->refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { return ((tt::IUnknown *)(s_->w8 ? s_->w8 : s_->a8))->Release(); }
+    ULONG WINAPI AddRef() override { return s_->outer ? s_->outer->AddRef() : s_->inner.AddRef(); }
+    ULONG WINAPI Release() override { return s_->outer ? s_->outer->Release() : s_->inner.Release(); }
     HRESULT WINAPI Acquire() override { return DIERR_INSUFFICIENTPRIVS; }
     HRESULT WINAPI Unacquire() override { return DI_OK; }
     HRESULT WINAPI SetCooperativeLevel(HWND, DWORD flags) override
@@ -2302,12 +2385,24 @@ TT_COM_CLASS(DirectInput, CLSID_DirectInput, com_dinput7)
 TT_COM_CLASS(DirectInputDevice8, CLSID_DirectInputDevice8, com_didevice8)
 TT_COM_CLASS(DirectInputDevice, CLSID_DirectInputDevice, com_didevice7)
 
+static bool di7_iid_ok(const GUID &g)
+{
+    return g == IID_IDirectInputA || g == IID_IDirectInputW ||
+           g == IID_IDirectInput2A || g == IID_IDirectInput2W ||
+           g == IID_IDirectInput7A || g == IID_IDirectInput7W;
+}
 static WINAPI HRESULT tt_DirectInput8Create(HINSTANCE inst, DWORD ver, const GUID *iid, void **out, tt::IUnknown *outer)
 {
+    if (!iid) return E_POINTER_;
+    if (outer) {
+        if (!(*iid == IID_IUnknown)) return DIERR_NOAGGREGATION;
+        if (!out) return E_POINTER_;
+        *out = nullptr;
+        return new_dinput(IID_IUnknown, out, true, outer);
+    }
+    if (!(*iid == IID_IDirectInput8A || *iid == IID_IDirectInput8W)) return DIERR_NOINTERFACE;
     if (!out) return E_POINTER_;
-    if (!iid || !(*iid == IID_IDirectInput8A || *iid == IID_IDirectInput8W || *iid == IID_IUnknown)) { *out = nullptr; return DIERR_NOINTERFACE; }
     *out = nullptr;
-    if (outer) return DIERR_NOAGGREGATION;
     tt::IUnknown *u = nullptr;
     HRESULT hr = new_dinput(*iid, (void **)&u, true);
     if (hr) return hr;
@@ -2321,9 +2416,15 @@ static WINAPI HRESULT tt_DirectInput8Create(HINSTANCE inst, DWORD ver, const GUI
 }
 static HRESULT dinput_create7(HINSTANCE inst, DWORD ver, const GUID &iid, void **out, tt::IUnknown *outer)
 {
+    if (outer) {
+        if (!(iid == IID_IUnknown)) return DIERR_NOAGGREGATION;
+        if (!out) return E_POINTER_;
+        *out = nullptr;
+        return new_dinput(IID_IUnknown, out, false, outer);
+    }
+    if (!di7_iid_ok(iid)) return DIERR_NOINTERFACE;
     if (!out) return E_POINTER_;
     *out = nullptr;
-    if (outer) return DIERR_NOAGGREGATION;
     tt::IUnknown *u = nullptr;
     HRESULT hr = new_dinput(iid, (void **)&u, false);
     if (hr) return DIERR_NOINTERFACE;
@@ -2337,14 +2438,13 @@ static HRESULT dinput_create7(HINSTANCE inst, DWORD ver, const GUID &iid, void *
 }
 static WINAPI HRESULT tt_DirectInputCreateEx(HINSTANCE inst, DWORD ver, const GUID *iid, void **out, tt::IUnknown *outer)
 {
-    if (!out) return E_POINTER_;
-    if (!iid) { *out = nullptr; return DIERR_NOINTERFACE; }
+    if (!iid) return E_POINTER_;
     return dinput_create7(inst, ver, *iid, out, outer);
 }
 static WINAPI HRESULT tt_DirectInputCreateW(HINSTANCE inst, DWORD ver, void **out, tt::IUnknown *outer)
-{ return dinput_create7(inst, ver, ver >= 0x700 ? IID_IDirectInput7W : IID_IDirectInputW, out, outer); }
+{ return dinput_create7(inst, ver, outer ? IID_IUnknown : (ver >= 0x700 ? IID_IDirectInput7W : IID_IDirectInputW), out, outer); }
 static WINAPI HRESULT tt_DirectInputCreateA(HINSTANCE inst, DWORD ver, void **out, tt::IUnknown *outer)
-{ return dinput_create7(inst, ver, ver >= 0x700 ? IID_IDirectInput7A : IID_IDirectInputA, out, outer); }
+{ return dinput_create7(inst, ver, outer ? IID_IUnknown : (ver >= 0x700 ? IID_IDirectInput7A : IID_IDirectInputA), out, outer); }
 
 /* c_dfDIJoystick, which dinput8 exports through GetdfDIJoystick */
 static const DIOBJECTDATAFORMAT_ df_joystick_objs[] = {

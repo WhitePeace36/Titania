@@ -14,6 +14,7 @@
 /* dinput.dll's creators: the SDK header declares them only for DIRECTINPUT_VERSION < 0x800 */
 HRESULT WINAPI DirectInputCreateA(HINSTANCE, DWORD, IDirectInputA **, IUnknown *);
 HRESULT WINAPI DirectInputCreateW(HINSTANCE, DWORD, IDirectInputW **, IUnknown *);
+HRESULT WINAPI DirectInputCreateEx(HINSTANCE, DWORD, REFIID, LPVOID *, IUnknown *);
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
 #define CHECK_HR(e, want) do { HRESULT h_ = (e); if (h_ != (HRESULT)(want)) { printf("FAIL line %d: %s = %#lx, want %#lx\n", __LINE__, #e, (unsigned long)h_, (unsigned long)(want)); fails++; } } while (0)
@@ -743,6 +744,18 @@ static void test_joystick(IDirectInput8A *di)
     DestroyWindow(hwnd);
 }
 
+typedef struct { const IUnknownVtbl *lpVtbl; LONG refs; int qi_calls; } TestOuterUnk;
+static HRESULT WINAPI test_outer_qi(IUnknown *u, REFIID iid, void **p)
+{
+    ((TestOuterUnk *)u)->qi_calls++;
+    if (p) *p = NULL;
+    (void)iid;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI test_outer_ar(IUnknown *u) { return (ULONG)InterlockedIncrement(&((TestOuterUnk *)u)->refs); }
+static ULONG WINAPI test_outer_rel(IUnknown *u) { return (ULONG)InterlockedDecrement(&((TestOuterUnk *)u)->refs); }
+static const IUnknownVtbl test_outer_vtbl = { test_outer_qi, test_outer_ar, test_outer_rel };
+
 static void test_dinput7(void)
 {
     IDirectInputA *d7 = NULL;
@@ -781,10 +794,99 @@ static void test_dinput7(void)
     IDirectInputW *dw7 = NULL;
     CHECK_HR(DirectInputCreateW(inst, 0x0500, &dw7, NULL), DI_OK);
     if (dw7) {
+        void *out = (void *)0xdeadbeef;
+        CHECK_HR(IDirectInput_QueryInterface(dw7, NULL, &out), E_POINTER);
+        CHECK(out == NULL);
+        CHECK_HR(IDirectInput_RunControlPanel(dw7, (HWND)0xdeadbeef, 0), E_HANDLE);
+        CHECK_HR(IDirectInput_RunControlPanel(dw7, (HWND)0xdeadbeef, 1), E_HANDLE);
+        /* Emulated system mouse/keyboard aliases (GUID_SysMouseEm / GUID_SysKeyboardEm) */
+        static const GUID em_guids[4] = {
+            { 0x6F1D2B80, 0xD5A0, 0x11CF, { 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 } },
+            { 0x6F1D2B81, 0xD5A0, 0x11CF, { 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 } },
+            { 0x6F1D2B82, 0xD5A0, 0x11CF, { 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 } },
+            { 0x6F1D2B83, 0xD5A0, 0x11CF, { 0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00 } },
+        };
+        for (int i = 0; i < 4; i++) {
+            IDirectInputDeviceW *ed = NULL;
+            CHECK_HR(IDirectInput_GetDeviceStatus(dw7, &em_guids[i]), DI_OK);
+            CHECK_HR(IDirectInput_CreateDevice(dw7, &em_guids[i], &ed, NULL), DI_OK);
+            if (ed) {
+                DIDEVICEINSTANCEW dii = { sizeof dii };
+                CHECK_HR(IDirectInputDevice_GetDeviceInfo(ed, &dii), DI_OK);
+                CHECK(IsEqualGUID(&dii.guidInstance, &em_guids[i]));
+                CHECK_HR(IDirectInputDevice_QueryInterface(ed, NULL, &out), E_POINTER);
+                CHECK_HR(IDirectInputDevice_RunControlPanel(ed, (HWND)0xdeadbeef, 0), E_HANDLE);
+                IDirectInputDevice_Release(ed);
+            }
+        }
+        /* Unmatched optional POV overlapping keys in SetDataFormat must fill 0xFFFFFFFF in GetDeviceState */
+        IDirectInputDeviceW *kbd = NULL;
+        CHECK_HR(IDirectInput_CreateDevice(dw7, &GUID_SysKeyboard, &kbd, NULL), DI_OK);
+        if (kbd) {
+            DIOBJECTDATAFORMAT objs[2] = {
+                { &GUID_Key, 0, DIDFT_BUTTON | DIDFT_ANYINSTANCE, 0 },
+                { &GUID_POV, 0, DIDFT_OPTIONAL | DIDFT_POV | DIDFT_ANYINSTANCE, 0 },
+            };
+            DIDATAFORMAT df = { sizeof df, sizeof(DIOBJECTDATAFORMAT), DIDF_ABSAXIS, 4, 2, objs };
+            BYTE st[4] = { 1, 2, 3, 4 };
+            CHECK_HR(IDirectInputDevice_SetDataFormat(kbd, &df), DI_OK);
+            CHECK_HR(IDirectInputDevice_Acquire(kbd), DI_OK);
+            CHECK_HR(IDirectInputDevice_GetDeviceState(kbd, sizeof st, st), DI_OK);
+            CHECK(st[0] == 0xFF && st[1] == 0xFF && st[2] == 0xFF && st[3] == 0xFF);
+            IDirectInputDevice_Unacquire(kbd);
+            IDirectInputDevice_Release(kbd);
+        }
         enum_stop_calls = 0;
         CHECK_HR(IDirectInput_EnumDevices(dw7, 0, count_devices_w, NULL, 0), DI_OK);
         CHECK(enum_stop_calls == 1);
         IDirectInput_Release(dw7);
+    }
+    /* DirectInputCreateEx: IID_IUnknown rejected without aggregation and *out left untouched */
+    {
+        void *sentinel = (void *)0xdeadbeef;
+        CHECK_HR(DirectInputCreateEx(inst, 0x0300, &IID_IUnknown, NULL, NULL), DIERR_NOINTERFACE);
+        CHECK_HR(DirectInputCreateEx(inst, 0x0300, &IID_IUnknown, &sentinel, NULL), DIERR_NOINTERFACE);
+        CHECK(sentinel == (void *)0xdeadbeef);
+        CHECK_HR(DirectInputCreateEx(inst, 0x0300, &IID_IDirectInput8W, &sentinel, NULL), DIERR_NOINTERFACE);
+        CHECK(sentinel == (void *)0xdeadbeef);
+        CHECK_HR(DirectInputCreateEx(inst, 0x0300, NULL, &sentinel, NULL), E_POINTER);
+    }
+    /* COM aggregation via DirectInputCreateW / DirectInputCreateEx / DirectInput8Create */
+    {
+        TestOuterUnk outer = { &test_outer_vtbl, 1, 0 };
+        IDirectInputW *agg = NULL;
+        CHECK_HR(DirectInputCreateW(inst, 0x0300, &agg, (IUnknown *)&outer), DI_OK);
+        CHECK(agg != NULL);
+        if (agg) {
+            IDirectInputW *di = NULL;
+            void *dummy = NULL;
+            CHECK_HR(IUnknown_QueryInterface((IUnknown *)agg, &IID_IDirectInputW, (void **)&di), S_OK);
+            CHECK(di != NULL);
+            if (di) {
+                /* Non-delegating QI for a non-IUnknown interface AddRefs outer (refs 1 -> 2) */
+                CHECK(outer.refs == 2);
+                /* Aggregated inner interfaces delegate AddRef/Release/QI to outer */
+                CHECK(IDirectInput_AddRef(di) == 3 && outer.refs == 3);
+                CHECK(IDirectInput_Release(di) == 2 && outer.refs == 2);
+                CHECK_HR(IDirectInput_QueryInterface(di, &GUID_bogus, &dummy), E_NOINTERFACE);
+                CHECK(outer.qi_calls == 1);
+                /* Aggregated object starts uninitialized until Initialize is called */
+                CHECK_HR(IDirectInput_RunControlPanel(di, NULL, 0), DIERR_NOTINITIALIZED);
+                CHECK_HR(IDirectInput_Initialize(di, inst, 0x0300), DI_OK);
+                CHECK_HR(IDirectInput_RunControlPanel(di, NULL, 0), DI_OK);
+                CHECK(IDirectInput_Release(di) == 1 && outer.refs == 1);
+            }
+            CHECK(IUnknown_Release((IUnknown *)agg) == 0);
+        }
+        void *agg2 = NULL;
+        CHECK_HR(DirectInputCreateEx(inst, 0x0700, &IID_IUnknown, &agg2, (IUnknown *)&outer), DI_OK);
+        CHECK(agg2 != NULL);
+        if (agg2) IUnknown_Release((IUnknown *)agg2);
+        CHECK_HR(DirectInputCreateEx(inst, 0x0700, &IID_IDirectInput7W, &agg2, (IUnknown *)&outer), DIERR_NOAGGREGATION);
+        void *agg8 = NULL;
+        CHECK_HR(DirectInput8Create(inst, DIRECTINPUT_VERSION, &IID_IUnknown, &agg8, (IUnknown *)&outer), DI_OK);
+        CHECK(agg8 != NULL);
+        if (agg8) IUnknown_Release((IUnknown *)agg8);
     }
 }
 

@@ -17,6 +17,14 @@ typedef LONGLONG REFERENCE_TIME;
 struct GUID { DWORD d1; WORD d2, d3; BYTE d4[8]; };
 static_assert(sizeof(GUID) == 16);
 inline bool operator==(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
+/* Hide &iid from GCC's nonnull-reference optimization so COM QueryInterface
+ * implementations can safely reject C callers passing a NULL REFIID. */
+inline const GUID *tt_refiid_ptr(const GUID &iid)
+{
+    const GUID *p = &iid;
+    __asm__("" : "+r"(p));
+    return p;
+}
 #define TT_GUID(name, a, b, c, d0, d1, d2, d3, d4, d5, d6, d7) \
     inline constexpr GUID name = { a, b, c, { d0, d1, d2, d3, d4, d5, d6, d7 } }
 
@@ -93,9 +101,12 @@ protected:
     HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
     {
         if (!out) return E_POINTER;
-        bool match = iid == IID_IUnknown;
-        for (const GUID *g : iids) match = match || iid == *g;
-        if (!match) { *out = nullptr; return E_NOINTERFACE; }
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_POINTER;
+        bool match = *piid == IID_IUnknown;
+        for (const GUID *g : iids) match = match || *piid == *g;
+        if (!match) return E_NOINTERFACE;
         AddRef();
         *out = static_cast<I *>(this);
         return S_OK;
