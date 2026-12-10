@@ -212,8 +212,10 @@ static void test_service_config_store(void)
     HTTP_SERVICE_CONFIG_URLACL_SET set = { 0 };
     set.KeyDesc.pUrlPrefix = url;
     set.ParamDesc.pStringSecurityDescriptor = sddl;
+    HKEY before = NULL;   /* (a prefix that ran this test before has the key) */
+    if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\HTTP\\Parameters\\UrlAclInfo", 0, KEY_READ, &before)) RegCloseKey(before);
     CHECK(HttpDeleteServiceConfiguration(NULL, HttpServiceConfigUrlAclInfo, &set, sizeof set, NULL) == ERROR_FILE_NOT_FOUND);
-    {
+    if (!before) {
         HKEY chk = NULL;
         LONG r = RegOpenKeyExW(HKEY_LOCAL_MACHINE,
                                L"SYSTEM\\CurrentControlSet\\Services\\HTTP\\Parameters\\UrlAclInfo",
