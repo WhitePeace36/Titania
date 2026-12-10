@@ -143,7 +143,8 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
         const char *dn = de->d_name;
         if (dn[0] == '.' && (dn[1] == '\0' || (dn[1] == '.' && dn[2] == '\0'))) continue;
         size_t dl = strlen(dn);
-        if (!matched && tt_name_eq(dn, dl, comp, cl)) {
+        std::string folded = tt_name_fold(dn, dl);
+        if (!matched && folded == low) {
             size_t rl = dl <= NAME_MAX ? dl : NAME_MAX;
             memcpy(out_comp, dn, rl);
             out_comp[rl] = '\0';
@@ -155,7 +156,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
                 cacheable = false;
                 if (matched) break;
             } else {
-                names.emplace(tt_name_fold(dn, dl), std::string(dn, dl));
+                names.emplace(std::move(folded), std::string(dn, dl));
             }
         } else if (matched) {
             break;
