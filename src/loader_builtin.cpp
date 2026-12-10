@@ -13,6 +13,16 @@ void tt_register_image_procs(tt_image_proc_table *t) { t->next = image_proc_tabl
 static bool test_hooks;
 __attribute__((constructor(101))) static void read_test_hooks(void) { const char *e = getenv("TITANIA_TEST_HOOKS"); test_hooks = e && e[0] == '1'; }
 bool tt_loader::hidden_export(const char *n) { return !test_hooks && !strncmp(n, "Titania", 7); }
+/* msvcrt.dll exports these on i386 only (mingw's x64 import library defines them itself); the UCRT and msvcr7x share its tables */
+bool tt_loader::i386_only_export(const char *lname, const char *n)
+{
+#ifdef __x86_64__
+    return !strcmp(lname, "msvcrt") && (!strncmp(n, "__p__", 5) || !strcmp(n, "_adjust_fdiv") || !strcmp(n, "_longjmpex"));
+#else
+    (void)lname; (void)n;
+    return false;
+#endif
+}
 /* Module-private lifecycle / COM / driver entry points and per-DLL Wine exports: must NEVER resolve via
  * cross-DLL group fallback or bleed into another DLL's synthetic PE EAT (e.g. version.dll!DllRegisterServer ->
  * softpub.dll, or ntdll!wine_get_version -> kernel32.dll, or kernel32!wine_get_unix_file_name -> kernelbase.dll). */
@@ -1013,6 +1023,7 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
     if (!strcmp(lname, "crtdll")) {
         if (void *d = tt_crtdll_data_lookup(func)) return d;
     }
+    if (i386_only_export(lname, func)) return NULL;
     /* the DLL's own tables first, then its group host's: two DLLs of a group may export one name, each
      * its own object (bug: which one a DLL got depended on constructor (link) order) */
     /* The UCRT (ucrtbase and its api-ms-win-crt-* sets) shares msvcrt's tables; where it behaves

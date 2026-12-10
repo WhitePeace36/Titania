@@ -759,6 +759,7 @@ static void scan_table_only(const char *lname, const char *table_dll, dir_scratc
              * deduplication so they suppress fallback-table entries of the same name. */
             if (e->name[0] == '#' || wine_internal_name(e->name) || !strncmp(e->name, "Titania", 7)) continue;
             if (foreign && is_per_dll_export(e->name)) continue;
+            if (i386_only_export(lname, e->name)) continue;
             if (keep && !keep(e->name)) continue;
             if (e->fn && !is_code(e->fn) && !is_inimage_data_export(lname, e->name)) continue;
             sc.ex[sc.n++] = e;

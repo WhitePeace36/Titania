@@ -221,6 +221,12 @@ EXPORT_TOMBSTONE_ALLOWLIST: Set[Tuple[str, str, str]] = {
     ("src/msvcrt.cpp", "ucrtbase", "__crtLCMapStringW"),
     ("src/msvcrt.cpp", "ucrtbase", "__crtGetLocaleInfoW"),
     ("src/msvcrt.cpp", "ucrtbase", "__crtGetStringTypeW"),
+    # i386-only or msvcrt.dll-only (Wine ucrtbase.spec)
+    ("src/msvcrt.cpp", "ucrtbase", "_longjmpex"),
+    ("src/msvcrt.cpp", "ucrtbase", "_set_SSE2_enable"),
+    ("src/msvcrt.cpp", "ucrtbase", "__p__timezone"),
+    ("src/msvcrt.cpp", "ucrtbase", "__p__daylight"),
+    ("src/msvcrt.cpp", "ucrtbase", "__p__dstbias"),
 }
 
 
