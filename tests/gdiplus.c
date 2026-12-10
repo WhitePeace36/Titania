@@ -2662,7 +2662,7 @@ static void test_path_iter(void)
     EXPECT(GdipPathIterNextSubpath(e, &r, &s, &en, &cl), Ok);
     CHECK(r == 1 && s == 0 && en == 0 && cl == FALSE);
     EXPECT(GdipPathIterNextPathType(e, &r, &t, &s, &en), Ok);
-    CHECK(r == 0);
+    CHECK(r == 1 && s == 0 && en == 0);
     EXPECT(GdipPathIterNextMarker(e, &r, &s, &en), Ok);
     CHECK(r == 0);
     GdipDeletePathIter(e);

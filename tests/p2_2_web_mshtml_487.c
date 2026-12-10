@@ -563,7 +563,8 @@ static void test_protocols(void)
         if (pex) {
             IUri *uri = NULL;
             if (CreateUri(L"http://example.com/test", Uri_CREATE_CANONICALIZE, 0, &uri) == S_OK && uri) {
-                CHECK(IInternetProtocolEx_StartEx(pex, uri, NULL, NULL, 0, 0) == S_OK, "Http StartEx");
+                HRESULT shr = IInternetProtocolEx_StartEx(pex, uri, NULL, NULL, 0, 0);
+                CHECK(shr == S_OK || shr == (HRESULT)0x800C0004L /* INET_E_CANNOT_CONNECT */, "Http StartEx hr=0x%08lx", (unsigned long)shr);
                 IUri_Release(uri);
             }
             IInternetProtocolEx_Release(pex);

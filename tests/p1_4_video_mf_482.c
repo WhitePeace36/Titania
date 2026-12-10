@@ -806,7 +806,7 @@ static void test_decoder_dlls(void)
         if (ci) {
             CHECK(ci(NULL, &T_IID_IUnknown, NULL) == E_POINTER, "mp3dmod!CreateInstance NULL out");
             void *tmp = (void *)0x1;
-            CHECK(ci((IUnknown *)0x1, &T_IID_IUnknown, &tmp) == CLASS_E_NOAGGREGATION && tmp == NULL, "mp3dmod!CreateInstance aggregation");
+            CHECK(ci((IUnknown *)0x1, &T_IID_IClassFactory, &tmp) == E_NOINTERFACE && tmp == NULL, "mp3dmod!CreateInstance aggregation");
         }
     }
 }

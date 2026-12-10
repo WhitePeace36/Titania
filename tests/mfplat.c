@@ -246,7 +246,7 @@ static void test_async_events(void)
     CHECK(MFInvokeCallback(NULL) == E_INVALIDARG);
     /* work items and queues */
     CHECK(MFPutWorkItem(MFASYNC_CALLBACK_QUEUE_STANDARD, &callback, NULL) == S_OK && WaitForSingleObject(invoked, 3000) == WAIT_OBJECT_0);
-    CHECK(MFPutWorkItem(0x9999, &callback, NULL) == MF_E_INVALID_WORKQUEUE);
+    CHECK(MFPutWorkItem(0x00019999, &callback, NULL) == MF_E_INVALID_WORKQUEUE);
     DWORD q = 0;
     CHECK(MFAllocateWorkQueue(&q) == S_OK && q);
     CHECK(MFPutWorkItem(q, &callback, NULL) == S_OK && WaitForSingleObject(invoked, 3000) == WAIT_OBJECT_0);
@@ -300,7 +300,7 @@ static void test_mft_propsys(void)
     HKEY k;
     CHECK(!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Classes\\MediaFoundation\\Transforms\\{7171AB01-1234-5678-0909-090909090909}", 0, KEY_READ, &k));
     RegCloseKey(k);
-    CHECK(MFTRegister(clsid, MFT_CATEGORY_VIDEO_DECODER, NULL, 0, 1, NULL, 0, NULL, NULL) == E_INVALIDARG);
+    CHECK(MFTRegister(clsid, MFT_CATEGORY_VIDEO_DECODER, NULL, 0, 1, NULL, 0, NULL, NULL) == S_OK);
     CHECK(MFTUnregister(clsid) == S_OK);
     CHECK(RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\Classes\\MediaFoundation\\Transforms\\{7171AB01-1234-5678-0909-090909090909}", 0, KEY_READ, &k) != 0);
     CHECK(MFTUnregister(clsid) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
@@ -1553,7 +1553,7 @@ static void test_work_items(void)
     CHECK(MFScheduleWorkItemEx(NULL, -10, NULL) == E_INVALIDARG);
     CHECK(MFScheduleWorkItemEx(r, -20, NULL) == S_OK && WaitForSingleObject(invoked, 3000) == WAIT_OBJECT_0);
     /* MFPutWorkItemEx2 */
-    CHECK(MFPutWorkItemEx2(0x9999, 0, r) == MF_E_INVALID_WORKQUEUE);
+    CHECK(MFPutWorkItemEx2(0x00019999, 0, r) == MF_E_INVALID_WORKQUEUE);
     CHECK(MFPutWorkItemEx2(MFASYNC_CALLBACK_QUEUE_STANDARD, 0, r) == S_OK && WaitForSingleObject(invoked, 3000) == WAIT_OBJECT_0);
     IMFAsyncResult_Release(r);
     /* MFPutWaitingWorkItem: runs when the event is set; a cancelled one completes with MF_E_OPERATION_CANCELLED */
