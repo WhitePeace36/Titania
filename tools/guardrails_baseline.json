@@ -3,10 +3,5 @@
   "com-release-under-lock": {},
   "fake-ok-null-out": {},
   "refguid-null-ub": {},
-  "unchecked-winapi-deref": {
-    "src/user32_msg.cpp": [
-      "tt_TitaniaDmabufTest",
-      "tt_TitaniaWlTestCompose"
-    ]
-  }
+  "unchecked-winapi-deref": {}
 }
