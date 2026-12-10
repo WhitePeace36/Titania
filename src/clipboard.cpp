@@ -24,6 +24,7 @@
  *  - Without a Wayland seat (headless) the clipboard is the process's own.
  */
 #include "user.h"
+#include "xwindow.h"
 #include <png.h>
 #include <string>
 #include <vector>
@@ -839,8 +840,7 @@ void tt_clip_thread_exit(tt_thread *t)
     if (t->tid && __atomic_load_n(&clip_open_tid, __ATOMIC_ACQUIRE) == (DWORD)t->tid) tt_CloseClipboard();
     if (!__atomic_load_n(&clip_owner, __ATOMIC_ACQUIRE) && __atomic_load_n(&clip_owner_thread, __ATOMIC_ACQUIRE) != t) return;
     tt::ScopedLock l(clip_lock);
-    tt_window *ow = clip_owner ? tt_window_get(clip_owner) : nullptr;
-    if (clip_owner_thread == t || (ow && ow->thread == t)) { clip_owner = nullptr; clip_owner_thread = nullptr; }
+    if (clip_owner_thread == t || (clip_owner && !tt_window_get(clip_owner) && !tt_xwin_owner(clip_owner, nullptr))) { clip_owner = nullptr; clip_owner_thread = nullptr; }
 }
 static WINAPI BOOL tt_EmptyClipboard(void)
 {

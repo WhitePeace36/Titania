@@ -4,6 +4,7 @@
  * are posted into the owner's queue, so WndProcs always run on the right thread.
  */
 #include "user32_internal.h"
+#include "nls.h"
 
 /* ------------------------------------------------------------------ message queues */
 
@@ -300,7 +301,7 @@ static bool class_named(const tt_class *c, const class_key &k)
 {
     if (k.atom && c->atom == k.atom) return true;
     size_t i = 0;
-    while (k.name[i] && towlower(k.name[i]) == towlower(c->name[i])) i++;
+    while (k.name[i] && tt_downcase16_hot(k.name[i]) == tt_downcase16_hot(c->name[i])) i++;
     return !k.name[i] && !c->name[i];
 }
 /* Windows' order: the module's own class, then one made with CS_GLOBALCLASS, then a system class */
@@ -339,9 +340,9 @@ WNDPROC tt_user32::dual_proc(WNDPROC p, bool unicode)
 }
 tt_class *tt_user32::find_or_system_class(const class_key &k, bool any, tt_class *copy)
 {
-    auto find = [&](bool any) {
+    auto find = [&](bool any_module) {
         pthread_mutex_lock(&win_lock);
-        tt_class *c = find_class(k, any);
+        tt_class *c = find_class(k, any_module);
         if (c) *copy = *c;
         pthread_mutex_unlock(&win_lock);
         return c;
@@ -404,20 +405,20 @@ static bool class_set_menu(tt_class *c, const void *name, bool unicode)
 /* Unregistered classes, taken again by the next registration (registering and unregistering in a loop leaked them).
  * Their structs stay classes for good: a window being destroyed or a walk without win_lock may still look at one. */
 static tt_class *class_pool;
+static ATOM class_atom_last = 0xBFFF;   /* the last one given, and the last tt_class::serial; win_lock */
+static unsigned class_serial;
 /* a struct for a class of that name, its atom set; NULL: no memory or no atom left. A name keeps its atom while
  * anything remembers it (next_atom++ wrapped to 0, "failed", after 16384 registrations). win_lock held */
 static tt_class *class_alloc(const WCHAR *name)
 {
-    static ATOM last = 0xBFFF;
-    static unsigned serial;
     tt_class **pp = &class_pool;
     while (*pp && wcscmp_ci((*pp)->name, name)) pp = &(*pp)->next;
     ATOM atom = *pp ? (*pp)->atom : 0;
     for (tt_class *c = classes; c && !atom; c = c->next) if (!wcscmp_ci(c->name, name)) atom = c->atom;   /* another module's */
     if (!*pp) pp = &class_pool;
     for (int tries = 0; !atom && tries < 0x4000; tries++) {
-        last = last == 0xFFFF ? 0xC000 : (ATOM)(last + 1);
-        atom = last;
+        class_atom_last = class_atom_last == 0xFFFF ? 0xC000 : (ATOM)(class_atom_last + 1);
+        atom = class_atom_last;
         for (tt_class *list : { classes, class_pool }) for (tt_class *c = list; c; c = c->next) if (c->atom == atom) { atom = 0; break; }
     }
     if (!atom) return nullptr;
@@ -425,7 +426,7 @@ static tt_class *class_alloc(const WCHAR *name)
     if (c) { *pp = c->next; memset((void *)c, 0, sizeof *c); }
     else if (!(c = (tt_class *)calloc(1, sizeof *c))) return nullptr;
     memcpy(c->name, name, sizeof c->name);
-    c->atom = atom; c->serial = ++serial;
+    c->atom = atom; c->serial = ++class_serial;
     return c;
 }
 #define MAX_CLASS_EXTRA 0x100000   /* bytes of cbClsExtra/cbWndExtra: more is a garbage value */

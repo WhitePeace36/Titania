@@ -97,6 +97,19 @@ static lb_ref lb_get(HWND h)
     if (it == lb_map.end()) return {};
     return lb_ref(it->second);
 }
+void tt_listbox_forget(HWND h)
+{
+    listbox *b = nullptr;
+    {
+        std::lock_guard<std::mutex> l(lb_lock);
+        auto it = lb_map.find(h);
+        if (it == lb_map.end()) return;
+        b = it->second;
+        b->dead = true;
+        lb_map.erase(it);
+    }
+    tt::ctl_release(b);
+}
 static bool lb_alive(HWND h, const listbox *b)
 {
     if (!b || b->dead) return false;
@@ -589,16 +602,7 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         std::vector<lb_item> old;
         old.swap(b->items);
         HWND hw = b->hwnd, par = b->parent; UINT id = b->id; bool od = owner_draw(b);
-        listbox *drop = nullptr;
-        {
-            std::lock_guard<std::mutex> l(lb_lock);
-            auto it = lb_map.find(h);
-            if (it != lb_map.end() && it->second == b) {
-                lb_map.erase(it);
-                drop = b;
-            }
-        }
-        tt::ctl_release(drop);
+        tt_listbox_forget(h);
         for (int i = 0; i < (int)old.size(); i++) delete_notify_item(hw, par, id, od, i, old[i].data);
         tt_scroll_forget(h);
         return 0;
@@ -629,7 +633,7 @@ WNDPROC tt_system_class_proc(const WCHAR *name, int *wnd_extra, UINT *style, int
     if (WNDPROC p = tt_stdctrl_class_proc(name, wnd_extra, style)) return p;
     if (WNDPROC p = tt_combobox_class_proc(name, wnd_extra, style)) return p;
     /* RichEdit: loading riched20/msftedit/riched32 registers the classes; this covers windows created
-     * before (unknown classes would otherwise become plain DefWindowProc windows) */
+     * before */
     extern WNDPROC tt_richedit_class_proc(const WCHAR *, int *, UINT *);  /* richedit.cpp */
     /* RichEdit's kind goes by the class name as on Windows (RichEdit20A / RichEdit: ANSI, RichEdit20W /
      * RICHEDIT50W: Unicode), not by the creating API (review 99 N2: an ANSI-made RichEdit20W answered

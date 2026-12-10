@@ -30,6 +30,7 @@
 #define HIWORD_(l) ((WORD)(((ULONG_PTR)(l) >> 16) & 0xFFFF))
 #define MAKELONG_(a, b) ((LONG)(((WORD)(a)) | ((DWORD)((WORD)(b))) << 16))
 
+void tt_combo_forget(HWND h);
 namespace {
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
@@ -714,9 +715,7 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (c->parent) return send(c->parent, m, wp, lp);
         break;
     case 0x0082: {                                                      /* WM_NCDESTROY */
-        pthread_mutex_lock(&combos_lock);
-        for (Combo **pp = &combos; *pp; pp = &(*pp)->next) if (*pp == c) { *pp = c->next; break; }
-        pthread_mutex_unlock(&combos_lock);
+        tt_combo_forget(h);
         tt::ctl_detach<Combo>(h);
         break;
     }
@@ -725,6 +724,12 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 }
 
 }   /* namespace */
+
+void tt_combo_forget(HWND h)
+{
+    tt::ScopedLock l(combos_lock);
+    for (Combo **pp = &combos; *pp; pp = &(*pp)->next) if ((*pp)->hwnd == h) { *pp = (*pp)->next; break; }
+}
 
 /* what a program reads as these classes' procedure: thunks in user32's image (include/titania.h) */
 TT_IMAGE_PROCS("user32", wndproc_combobox, (void *)combo_proc)

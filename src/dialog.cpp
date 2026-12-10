@@ -818,6 +818,8 @@ bool tt_dialog_template_valid(const void *tpl, size_t limit)
     return parse_template(tpl, limit, &d, nullptr);
 }
 
+void tt_dialog_forget(HWND h) { cleanup_dialog(h); }
+
 /* the "#32770" dialog class for controls.cpp's tt_system_class_proc */
 WNDPROC tt_dialog_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
 {

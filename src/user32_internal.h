@@ -250,6 +250,9 @@ typedef struct { const void *cls, *title; HANDLE owner; int x, y, cx, cy; DWORD 
 /* declared inside functions that are tt_user32::name now (a block-scope extern there would name tt_user32::x) */
 extern void *tt_session_page(const char *name, int *fd_out);   /* file_lock.cpp: ours only, a whole page */
 extern void tt_scroll_forget(HWND);
+extern void tt_listbox_forget(HWND);   /* controls.cpp, combobox.cpp, dialog.cpp: the window went without a WM_NCDESTROY */
+extern void tt_combo_forget(HWND);
+extern void tt_dialog_forget(HWND);
 extern pthread_mutex_t tt_wrgn_lock;
 extern void tt_gl_window_destroyed(HWND, bool);
 extern void tt_gdi_window_destroyed(tt_window *);

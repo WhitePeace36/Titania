@@ -1,5 +1,6 @@
 /* user32_window.cpp: WinEvent hooks, CreateWindow, update regions, DestroyWindow, ShowWindow, the window tree, FindWindow and EnumWindows (split from user32.cpp) */
 #include "user32_internal.h"
+#include "nls.h"
 
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
 extern "C" void tt_shell_window_destroyed(HWND h);
@@ -223,7 +224,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     tt_class cls_now;
     tt_class *cls = find_or_system_class(class_key(cls_name, unicode, inst), true, &cls_now);
     if (!cls) {
-        if (tt_debug) { class_key k(cls_name, unicode); TT_TRACE("CreateWindow: no class %s\n", tt_w2u(k.name, -1)); }
+        if (tt_debug) { class_key k(cls_name, unicode); TT_TRACE("CreateWindow: no class %s\n", tt::U8(k.name).c_str()); }
         tt_set_last_error(1407 /* ERROR_CANNOT_FIND_WND_CLASS */); return NULL;
     }
     if ((style & (WS_CHILD | WS_POPUP)) == WS_CHILD && !parent) { tt_set_last_error(1406 /* ERROR_TLW_WITH_WSCHILD */); return NULL; }
@@ -653,7 +654,10 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     }
     if (messages) call_wndproc(w, WM_NCDESTROY, 0, 0);
     bool uncover = w->visible && (tt_is_child(w));
-    __atomic_store_n(&w->destroyed, true, __ATOMIC_SEQ_CST);   /* before the focus, active and pointer window are looked at below (focus_event, pointer_motion) */
+    /* Set before the focus, active and pointer window are looked at below (focus_event, pointer_motion). The first one
+     * takes the window apart: a thread that ends and one that destroys the parent may both get here. */
+    if (__atomic_exchange_n(&w->destroyed, true, __ATOMIC_SEQ_CST)) return TRUE;
+    if (!messages) { tt_listbox_forget(h); tt_combo_forget(h); tt_dialog_forget(h); }   /* no WM_NCDESTROY told them */
     if (uncover) redraw_parent_area(w, w->rect);   /* its place shows the parent again */
     pthread_mutex_lock(&upd_lock);
     if (w->update) { pixman_region32_fini(w->update); delete w->update; w->update = NULL; }
@@ -1055,7 +1059,7 @@ static bool title_match(tt_window *w, const void *title, bool unicode)
     }
     return true;
 }
-int tt_user32::wcscmp_ci(const WCHAR *a, const WCHAR *b) { for (; *a && towlower(*a) == towlower(*b); a++, b++) {} return towlower(*a) - towlower(*b); }
+int tt_user32::wcscmp_ci(const WCHAR *a, const WCHAR *b) { for (; *a && tt_downcase16_hot(*a) == tt_downcase16_hot(*b); a++, b++) {} return tt_downcase16_hot(*a) - tt_downcase16_hot(*b); }
 /* FindWindowEx: children of parent (NULL or the desktop: top-level windows; HWND_MESSAGE: message-only
  * windows) after 'after' in z-order */
 /* FindWindowEx: children of parent (NULL or the desktop: top-level windows; HWND_MESSAGE: message-only

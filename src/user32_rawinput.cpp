@@ -332,8 +332,8 @@ void tt_user_thread_exit(tt_thread *t)
         __atomic_compare_exchange_n(&tt_block_input_owner_tid, &owner, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
     }
     free(rib_buf); rib_buf = nullptr; rib_cap = 0;
-    { extern void tt_clip_thread_exit(tt_thread *); tt_clip_thread_exit(t); }
     windows_thread_exit(t);
+    { extern void tt_clip_thread_exit(tt_thread *); tt_clip_thread_exit(t); }   /* (a viewer window of this thread is gone and gets no message) */
     tt_xm_thread_exit();   /* its connections to other processes */
     wehooks_thread_exit(t);   /* its WinEvent hooks */
     kbd_thread_exit(t);
