@@ -2858,11 +2858,12 @@ public:
         if (authz_svc != 0xFFFFFFFFu) authz_svc_ = authz_svc;
         if (authn_lvl != 0) authn_lvl_ = authn_lvl;
         if (imp_lvl != 0) imp_lvl_ = imp_lvl;
-        caps_ = caps;
+        if (caps != 0x800u /* EOAC_DEFAULT */) caps_ = caps;
         return S_OK;
     }
     HRESULT WINAPI CopyProxy(tt::IUnknown *proxy, tt::IUnknown **copy) override
     {
+        if (copy) *copy = nullptr;
         if (!proxy || !copy) return E_INVALIDARG;
         *copy = proxy;
         proxy->AddRef();
@@ -2883,8 +2884,11 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IClientSecurity) { *out = static_cast<IClientSecurity *>(&sec_); AddRef(); return S_OK; }
-        return qi(iid, out, { &IID_IEnumWbemClassObject });
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IClientSecurity) { *out = static_cast<IClientSecurity *>(&sec_); AddRef(); return S_OK; }
+        return qi(*piid, out, { &IID_IEnumWbemClassObject });
     }
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
     HRESULT WINAPI Next(LONG timeout, ULONG count, IWbemClassObject **objs, ULONG *returned) override
@@ -3270,8 +3274,11 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IClientSecurity) { *out = static_cast<IClientSecurity *>(&sec_); AddRef(); return S_OK; }
-        return qi(iid, out, { &IID_IWbemServices });
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IClientSecurity) { *out = static_cast<IClientSecurity *>(&sec_); AddRef(); return S_OK; }
+        return qi(*piid, out, { &IID_IWbemServices });
     }
     HRESULT WINAPI OpenNamespace(BSTR ns, LONG flags, IWbemContext *, IWbemServices **out, IWbemCallResult **res) override
     {
@@ -3669,12 +3676,15 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IWbemConfigureRefresher) {
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IWbemConfigureRefresher) {
             AddRef();
             *out = static_cast<IWbemConfigureRefresher *>(&cfg_);
             return S_OK;
         }
-        return qi(iid, out, { &IID_IWbemRefresher });
+        return qi(*piid, out, { &IID_IWbemRefresher });
     }
 
     HRESULT add_object_by_path(IWbemServices *ns, LPCWSTR path, LONG flags, IWbemContext *ctx, IWbemClassObject **out, LONG *id)

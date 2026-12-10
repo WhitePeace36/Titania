@@ -1624,7 +1624,9 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
     {
         if (w > 0x7fffffffu || h > 0x7fffffffu) return E_OUTOFMEMORY;
         const auto &g = gdi32();
-        if (!g.CreateCompatibleDC || !g.SetGraphicsMode || !g.GetCurrentObject || !g.CreateDIBSection) return E_FAIL;
+        if (!g.CreateCompatibleDC || !g.SetGraphicsMode || !g.GetCurrentObject || !g.CreateDIBSection ||
+            !g.SelectObject || !g.DeleteObject || !g.DeleteDC)
+            return E_FAIL;
         memdc = g.CreateCompatibleDC(ref_dc);
         if (!memdc) return E_OUTOFMEMORY;
         g.SetGraphicsMode(memdc, 2 /* GM_ADVANCED */);
@@ -1662,7 +1664,10 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
             if (ndib) g.DeleteObject(ndib);
             return E_OUTOFMEMORY;
         }
-        g.SelectObject(memdc, ndib);
+        if (!g.SelectObject(memdc, ndib)) {
+            g.DeleteObject(ndib);
+            return E_FAIL;
+        }
         if (dib) g.DeleteObject(dib);
         dib = ndib;
         bits = (uint32_t *)nbits;
@@ -1688,13 +1693,15 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
         if (blackbox) *blackbox = a->bounds;
         uint32_t sr = color & 0xFF, sg = (color >> 8) & 0xFF, sb = (color >> 16) & 0xFF;
         for (const GlyphBitmap &g : a->glyphs) {
-            int x0 = std::max(0, g.x), y0 = std::max(0, g.y);
-            int x1 = std::min((int)sz.cx, g.x + g.w), y1 = std::min((int)sz.cy, g.y + g.h);
-            for (int py = y0; py < y1; py++) {
+            int64_t x0 = std::max<int64_t>(0, (int64_t)g.x);
+            int64_t y0 = std::max<int64_t>(0, (int64_t)g.y);
+            int64_t x1 = std::min<int64_t>((int64_t)sz.cx, (int64_t)g.x + (int64_t)g.w);
+            int64_t y1 = std::min<int64_t>((int64_t)sz.cy, (int64_t)g.y + (int64_t)g.h);
+            for (int64_t py = y0; py < y1; py++) {
                 uint32_t *dst = bits + (size_t)py * (size_t)sz.cx;
-                const uint8_t *src = g.a.data() + (size_t)(py - g.y) * (size_t)g.w;
-                for (int px = x0; px < x1; px++) {
-                    uint32_t al = src[px - g.x];
+                const uint8_t *src = g.a.data() + (size_t)(py - (int64_t)g.y) * (size_t)g.w;
+                for (int64_t px = x0; px < x1; px++) {
+                    uint32_t al = src[(size_t)(px - (int64_t)g.x)];
                     if (!al) continue;
                     uint32_t d = dst[px];
                     uint32_t db = d & 0xFF, dg = (d >> 8) & 0xFF, dr = (d >> 16) & 0xFF;
