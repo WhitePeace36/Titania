@@ -2003,6 +2003,40 @@ static void test_conformance_regressions(void)
                         if (u1) IUnknown_Release(u1);
                         IXMLDOMNode_Release(item);
                     }
+                    /* R1: adopting a cached PI pseudo-attribute into another doc and releasing that doc must not UAF */
+                    {
+                        IXMLDOMNode *vnode = NULL;
+                        BSTR vq = SysAllocString(L"version");
+                        CHECK(IXMLDOMNamedNodeMap_getNamedItem(map, vq, &vnode) == S_OK && vnode != NULL);
+                        if (vnode) {
+                            IXMLDOMAttribute *vattr = NULL;
+                            CHECK(IXMLDOMNode_QueryInterface(vnode, &IID_IXMLDOMAttribute, (void **)&vattr) == S_OK && vattr != NULL);
+                            IXMLDOMDocument2 *d2 = new_doc(&clsid_doc30);
+                            if (vattr && d2) {
+                                IXMLDOMElement *e2 = NULL;
+                                CHECK(load_str(d2, L"<r/>") == S_OK && IXMLDOMDocument2_get_documentElement(d2, &e2) == S_OK && e2 != NULL);
+                                if (e2) {
+                                    IXMLDOMAttribute *old_a = (IXMLDOMAttribute *)(uintptr_t)0xdeadbeef;
+                                    CHECK(IXMLDOMElement_setAttributeNode(e2, vattr, &old_a) == S_OK && old_a == NULL);
+                                    if (old_a) IXMLDOMAttribute_Release(old_a);
+                                    IXMLDOMElement_Release(e2);
+                                }
+                            }
+                            if (vattr) IXMLDOMAttribute_Release(vattr);
+                            IXMLDOMNode_Release(vnode);
+                            if (d2) IXMLDOMDocument2_Release(d2);
+                            /* doc2 destroyed and freed the adopted xmlAttrPtr; re-querying doc1's PiAttrMap must mint a fresh attr */
+                            IXMLDOMNode *vnode2 = NULL;
+                            CHECK(IXMLDOMNamedNodeMap_getNamedItem(map, vq, &vnode2) == S_OK && vnode2 != NULL);
+                            if (vnode2) {
+                                VARIANT vv; VariantInit(&vv);
+                                CHECK(IXMLDOMNode_get_nodeValue(vnode2, &vv) == S_OK && vv.vt == VT_BSTR && beq(vv.bstrVal, L"1.0"));
+                                VariantClear(&vv);
+                                IXMLDOMNode_Release(vnode2);
+                            }
+                        }
+                        SysFreeString(vq);
+                    }
                     IXMLDOMNamedNodeMap_Release(map);
                 }
                 IXMLDOMProcessingInstruction_Release(pi);

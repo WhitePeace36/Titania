@@ -678,6 +678,16 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     xmlDocPtr xdoc;
     std::unordered_set<xmlNodePtr> detached;   /* root unlinked subtrees only, freed with the document */
     std::unordered_map<xmlNodePtr, std::vector<std::pair<std::string, xmlAttrPtr>>> pi_attrs; /* cached PI pseudo-attributes */
+    void erase_detached(xmlNodePtr n)
+    {
+        if (!n) return;
+        detached.erase(n);
+        if (!pi_attrs.empty() && n->type == XML_ATTRIBUTE_NODE) {
+            for (auto &kv : pi_attrs)
+                for (auto &e : kv.second)
+                    if ((xmlNodePtr)e.second == n) e.second = NULL;
+        }
+    }
     std::vector<xmlDocPtr> retired;       /* documents replaced by a later load (wrappers may still point into them) */
     bool async = true, validate_on_parse = true, resolve = false, preserve_ws = false;
     std::string sel_ns, sel_lang = "XPath", url;
@@ -754,7 +764,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         xmlNodePtr n = unwrap_locked(ep.ptr);
         if (!n || n->type != XML_ELEMENT_NODE) return E_INVALIDARG;
         if (n->doc != xdoc) n = xmlDocCopyNode(n, xdoc, 1);
-        else { xmlUnlinkNode(n); detached.erase(n); }
+        else { xmlUnlinkNode(n); erase_detached(n); }
         xmlNodePtr old = xmlDocSetRootElement(xdoc, n);
         if (old) track_detached(old);
         return S_OK;
@@ -985,7 +995,7 @@ template <class I> void NodeImpl<I>::destroy()
     if (d) d->Release();
 }
 template <class I> void NodeImpl<I>::track_detached(xmlNodePtr c) { if (c) doc->detached.insert(c); }
-template <class I> void NodeImpl<I>::untrack_detached(xmlNodePtr c) { if (c) doc->detached.erase(c); }
+template <class I> void NodeImpl<I>::untrack_detached(xmlNodePtr c) { if (c) doc->erase_detached(c); }
 template <class I> void NodeImpl<I>::detach(xmlNodePtr c) { xmlUnlinkNode(c); track_detached(c); }
 
 static NodeImpl<IXMLDOMNode> *unwrap_impl_locked(IXMLDOMNode *n);
@@ -1152,7 +1162,7 @@ struct Element : NodeImpl<IXMLDOMElement> {
         xmlAttrPtr old = find_attr(node, qname(a));
         if (out) *out = old ? (IXMLDOMAttribute *)wrap((xmlNodePtr)old, doc) : NULL;
         if (old) { xmlUnlinkNode((xmlNodePtr)old); track_detached((xmlNodePtr)old); }
-        if (src_doc) src_doc->detached.erase(a);
+        if (src_doc) src_doc->erase_detached(a);
         untrack_detached(a);
         if (a->doc != node->doc) xmlDOMWrapAdoptNode(NULL, a->doc, a, node->doc, node, 0);
         /* link the attribute at the end of the property list */
@@ -1419,7 +1429,7 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
         Document *d = cur_doc();
         auto &vec = d->pi_attrs[pi];
         for (auto &e : vec) {
-            if (e.first == name && e.second && !e.second->parent && d->detached.count((xmlNodePtr)e.second)) {
+            if (e.first == name && e.second && d->detached.count((xmlNodePtr)e.second) && !e.second->parent) {
                 xmlChar *cur = xmlNodeGetContent((xmlNodePtr)e.second);
                 bool same_val = cur && strcmp((const char *)cur, val.c_str()) == 0;
                 if (cur) xmlFree(cur);
@@ -1995,7 +2005,7 @@ template <class I> HRESULT NodeImpl<I>::insert_locked(IXMLDOMNode *child_probed,
     if (c->type == XML_DOCUMENT_FRAG_NODE) {
         /* a fragment inserts its children; the empty fragment stays with its document */
         while (xmlNodePtr k = c->children) {
-            if (src_doc) src_doc->detached.erase(k);
+            if (src_doc) src_doc->erase_detached(k);
             untrack_detached(k);
             xmlUnlinkNode(k);
             if (k->doc != node->doc) xmlDOMWrapAdoptNode(NULL, k->doc, k, node->doc, node, 0);
@@ -2003,7 +2013,7 @@ template <class I> HRESULT NodeImpl<I>::insert_locked(IXMLDOMNode *child_probed,
             if (src_doc != doc) rebind_subtree(k, doc, old_docs);
         }
     } else {
-        if (src_doc) src_doc->detached.erase(c);
+        if (src_doc) src_doc->erase_detached(c);
         untrack_detached(c);
         xmlUnlinkNode(c);
         if (c->doc != node->doc) xmlDOMWrapAdoptNode(NULL, c->doc, c, node->doc, node, 0);
