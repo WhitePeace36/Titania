@@ -264,7 +264,12 @@ bool storage_write(const char *path, const std::vector<std::pair<ustr, const std
     int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return false;
     size_t done = 0;
-    while (done < img.v.size()) { ssize_t w = write(fd, img.v.data() + done, img.v.size() - done); if (w <= 0) break; done += (size_t)w; }
+    while (done < img.v.size()) {
+        ssize_t w = write(fd, img.v.data() + done, img.v.size() - done);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) break;
+        done += (size_t)w;
+    }
     close(fd);
     if (done != img.v.size() || rename(tmp.c_str(), path)) { unlink(tmp.c_str()); return false; }
     return true;

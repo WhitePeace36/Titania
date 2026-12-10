@@ -89,10 +89,17 @@ bool pe_for_this_arch(const std::string &path)
     int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return false;
     uint8_t h[0x40]; uint8_t pe[6];
-    bool ok = pread(fd, h, sizeof h, 0) == (ssize_t)sizeof h && h[0] == 'M' && h[1] == 'Z';
+    ssize_t r;
+    do { r = pread(fd, h, sizeof h, 0); } while (r < 0 && errno == EINTR);
+    bool ok = r == (ssize_t)sizeof h && h[0] == 'M' && h[1] == 'Z';
     uint32_t off = 0;
     if (ok) memcpy(&off, h + 0x3C, 4);
-    ok = ok && off < (1u << 28) && pread(fd, pe, sizeof pe, off) == (ssize_t)sizeof pe && !memcmp(pe, "PE\0\0", 4);
+    if (ok && off < (1u << 28)) {
+        do { r = pread(fd, pe, sizeof pe, off); } while (r < 0 && errno == EINTR);
+        ok = r == (ssize_t)sizeof pe && !memcmp(pe, "PE\0\0", 4);
+    } else {
+        ok = false;
+    }
     uint16_t machine = 0;
     if (ok) memcpy(&machine, pe + 4, 2);
     close(fd);
@@ -481,7 +488,8 @@ void tt_anticheat_name_prepare(void)
     char name[16] = "";
     int fd = open("/proc/thread-self/comm", O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
-        ssize_t n = read(fd, name, sizeof name - 1);
+        ssize_t n;
+        do { n = read(fd, name, sizeof name - 1); } while (n < 0 && errno == EINTR);
         close(fd);
         if (n > 0 && name[n - 1] == '\n') name[n - 1] = 0;
     }

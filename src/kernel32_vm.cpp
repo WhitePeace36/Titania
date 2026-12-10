@@ -3070,7 +3070,9 @@ void tt_address_space_init(const char *exe, char **argv)
     uintptr_t min_addr = 0x10000;
     int fd = open("/proc/sys/vm/mmap_min_addr", O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
-        char b[32]; ssize_t r = read(fd, b, sizeof b - 1); close(fd);
+        char b[32]; ssize_t r;
+        do { r = read(fd, b, sizeof b - 1); } while (r < 0 && errno == EINTR);
+        close(fd);
         if (r > 0) { b[r] = 0; uintptr_t v = up64k(strtoul(b, NULL, 10)); if (v > min_addr) min_addr = v; }
     }
     {   /* 2 MiB, or what a small stack limit leaves (growing past RLIMIT_STACK is a fault) */
@@ -3233,7 +3235,12 @@ static void leave_legacy_layout(char **argv)
     }
     char c = '0';
     int fd = open("/proc/sys/vm/legacy_va_layout", O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) { if (read(fd, &c, 1) != 1) c = '0'; close(fd); }
+    if (fd >= 0) {
+        ssize_t r;
+        do { r = read(fd, &c, 1); } while (r < 0 && errno == EINTR);
+        if (r != 1) c = '0';
+        close(fd);
+    }
     if (c != '0') tt_log("vm.legacy_va_layout is set: about a third of this 32-bit program's address space cannot be used\n");
 }
 /* Host libraries a program brings in later take its address space when they are mapped after the reservation
@@ -3248,19 +3255,25 @@ static void preload_host_libraries(void)
     typedef int (*enum_t)(const char *, uint32_t *, void *);
     if (enum_t e = (enum_t)dlsym(vk, "vkEnumerateInstanceExtensionProperties")) { uint32_t n = 0; e(NULL, &n, NULL); }   /* loads the drivers */
 }
+static ssize_t pread_eintr(int fd, void *buf, size_t n, off_t off)
+{
+    ssize_t r;
+    do { r = pread(fd, buf, n, off); } while (r < 0 && errno == EINTR);
+    return r;
+}
 /* the program's import table names a graphics DLL (read from the file: nothing is mapped yet) */
 static bool imports_graphics(int fd)
 {
     uint8_t h[0x40]; uint8_t nt[24 + 240]; 
-    if (pread(fd, h, sizeof h, 0) != (ssize_t)sizeof h) return false;
+    if (pread_eintr(fd, h, sizeof h, 0) != (ssize_t)sizeof h) return false;
     uint32_t pe = *(uint32_t *)(h + 0x3C);
-    if (pread(fd, nt, sizeof nt, pe) < 24 + 0x70) return false;
+    if (pread_eintr(fd, nt, sizeof nt, pe) < 24 + 0x70) return false;
     unsigned nsec = *(uint16_t *)(nt + 6), ohsz = *(uint16_t *)(nt + 20);
     bool plus = *(uint16_t *)(nt + 24) == 0x20B;
     uint32_t imp_rva = *(uint32_t *)(nt + 24 + (plus ? 112 : 96) + 8), imp_size = *(uint32_t *)(nt + 24 + (plus ? 112 : 96) + 12);
     if (!imp_rva || nsec > 96 || *(uint32_t *)(nt + 24 + (plus ? 108 : 92)) < 2) return false;   /* NumberOfRvaAndSizes */
     uint8_t sec[96 * 40];
-    if (pread(fd, sec, nsec * 40, pe + 24 + ohsz) != (ssize_t)(nsec * 40)) return false;
+    if (pread_eintr(fd, sec, nsec * 40, pe + 24 + ohsz) != (ssize_t)(nsec * 40)) return false;
     auto off = [&](uint32_t rva) -> off_t {
         for (unsigned i = 0; i < nsec; i++) {
             uint32_t va = *(uint32_t *)(sec + i * 40 + 12), raw = *(uint32_t *)(sec + i * 40 + 16), ptr = *(uint32_t *)(sec + i * 40 + 20);
@@ -3272,9 +3285,9 @@ static bool imports_graphics(int fd)
     for (uint32_t i = 0; i < 512 && (i + 1) * 20 <= (imp_size ? imp_size : 512 * 20); i++) {
         uint8_t d[20]; char name[32] = "";
         off_t o = off(imp_rva + i * 20);
-        if (o < 0 || pread(fd, d, 20, o) != 20 || !*(uint32_t *)(d + 12)) break;
+        if (o < 0 || pread_eintr(fd, d, 20, o) != 20 || !*(uint32_t *)(d + 12)) break;
         off_t no = off(*(uint32_t *)(d + 12));
-        if (no < 0 || pread(fd, name, sizeof name - 1, no) <= 0) continue;
+        if (no < 0 || pread_eintr(fd, name, sizeof name - 1, no) <= 0) continue;
         for (const char *g : gfx) if (!strncasecmp(name, g, strlen(g))) return true;
     }
     return false;
@@ -3287,13 +3300,13 @@ void tt_address_space_init(const char *exe, char **argv)
     int fd = laa ? -1 : open(exe, O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
         uint8_t h[0x40]; uint32_t pe = 0; uint8_t fh[24];
-        if (pread(fd, h, sizeof h, 0) == (ssize_t)sizeof h && h[0] == 'M' && h[1] == 'Z' && (pe = *(uint32_t *)(h + 0x3C), true) &&
-            pread(fd, fh, sizeof fh, pe) == (ssize_t)sizeof fh && !memcmp(fh, "PE\0\0", 4))
+        if (pread_eintr(fd, h, sizeof h, 0) == (ssize_t)sizeof h && h[0] == 'M' && h[1] == 'Z' && (pe = *(uint32_t *)(h + 0x3C), true) &&
+            pread_eintr(fd, fh, sizeof fh, pe) == (ssize_t)sizeof fh && !memcmp(fh, "PE\0\0", 4))
             laa = *(uint16_t *)(fh + 4 + 18) & 0x20;   /* IMAGE_FILE_LARGE_ADDRESS_AWARE */
         /* a GUI program: most engines load their renderer through a DLL of their own or by name, which the
          * program's import table does not show */
         uint16_t subsystem = 0;
-        bool gui = pe && pread(fd, &subsystem, 2, (off_t)pe + 24 + 68) == 2 && subsystem == 2;   /* IMAGE_SUBSYSTEM_WINDOWS_GUI */
+        bool gui = pe && pread_eintr(fd, &subsystem, 2, (off_t)pe + 24 + 68) == 2 && subsystem == 2;   /* IMAGE_SUBSYSTEM_WINDOWS_GUI */
         const char *pre = getenv("TITANIA_PRELOAD_GPU");
         if (!laa && (pre ? !strcmp(pre, "1") : gui || imports_graphics(fd))) preload_host_libraries();
         close(fd);

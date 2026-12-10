@@ -6208,6 +6208,7 @@ class DirectMusicLoaderObj final : public DMComBase<DirectMusicLoaderObj, IDirec
         size_t got = 0;
         while (got < out.size()) {
             ssize_t r = read(fd, out.data() + got, out.size() - got);
+            if (r < 0 && errno == EINTR) continue;
             if (r <= 0) break;
             got += (size_t)r;
         }

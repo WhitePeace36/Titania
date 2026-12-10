@@ -165,8 +165,14 @@ static bool copy_file(const std::string &from, const std::string &to, mode_t mod
     char buf[65536];
     while (ok) {
         ssize_t n = read(in, buf, sizeof buf);
+        if (n < 0 && errno == EINTR) continue;
         if (n <= 0) { ok = n == 0; break; }
-        for (ssize_t done = 0; ok && done < n;) { ssize_t w = write(out, buf + done, (size_t)(n - done)); if (w <= 0) ok = false; else done += w; }
+        for (ssize_t done = 0; ok && done < n;) {
+            ssize_t w = write(out, buf + done, (size_t)(n - done));
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) ok = false;
+            else done += w;
+        }
     }
     if (ok) {
         /* the copy is the file as it was: times and the DOS attributes, security etc. (xattrs) too (bug, review 182

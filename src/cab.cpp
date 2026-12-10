@@ -5,6 +5,7 @@
  * src/lzx.cpp, one frame per block.
  */
 #include "cab.h"
+#include <errno.h>
 #include <unistd.h>
 #include <zlib.h>
 #include <algorithm>
@@ -15,6 +16,7 @@ void tt_cab_from_fd(tt_cab &c, int fd, uint64_t base)
         uint8_t *p = (uint8_t *)buf;
         while (n) {
             ssize_t r = pread(fd, p, n, (off_t)(base + off));
+            if (r < 0 && errno == EINTR) continue;
             if (r <= 0) return false;
             p += r; n -= (size_t)r; off += (uint64_t)r;
         }
@@ -51,7 +53,7 @@ std::string latin1_to_utf8(const std::string &s)
 bool tt_cab::open()
 {
     uint8_t h[36];
-    if (!read || !read(0, h, sizeof h) || memcmp(h, "MSCF", 4)) { error = "not a cabinet"; return false; }
+    if (!this->read || !this->read(0, h, sizeof h) || memcmp(h, "MSCF", 4)) { error = "not a cabinet"; return false; }
     size = rd32(h + 8);
     uint32_t files_off = rd32(h + 16);
     uint16_t nfolders = rd16(h + 26), nfiles = rd16(h + 28);
@@ -61,7 +63,7 @@ bool tt_cab::open()
     uint16_t res_header = 0;
     if (flags & 4 /* cfhdrRESERVE_PRESENT */) {
         uint8_t r[4];
-        if (!read(off, r, 4)) { error = "truncated header"; return false; }
+        if (!this->read(off, r, 4)) { error = "truncated header"; return false; }
         res_header = rd16(r); res_folder = r[2]; res_data = r[3];
         off += 4 + res_header;
     }
@@ -71,7 +73,7 @@ bool tt_cab::open()
     folders.resize(nfolders);
     for (auto &f : folders) {
         uint8_t r[8];
-        if (!read(off, r, 8)) { error = "truncated folder table"; return false; }
+        if (!this->read(off, r, 8)) { error = "truncated folder table"; return false; }
         f.data_off = rd32(r); f.ndata = rd16(r + 4); f.comp = rd16(r + 6);
         off += 8 + res_folder;
     }
@@ -79,7 +81,7 @@ bool tt_cab::open()
     files.resize(nfiles);
     for (auto &f : files) {
         uint8_t r[16];
-        if (!read(off, r, 16)) { error = "truncated file table"; return false; }
+        if (!this->read(off, r, 16)) { error = "truncated file table"; return false; }
         f.size = rd32(r); f.offset = rd32(r + 4); f.folder = rd16(r + 8); f.date = rd16(r + 10); f.time = rd16(r + 12); f.attribs = rd16(r + 14);
         off += 16;
         if (!read_sz(*this, off, f.name)) { error = "truncated file name"; return false; }
@@ -125,12 +127,12 @@ bool tt_cab::extract(const std::function<bool(size_t, const uint8_t *, size_t, b
         std::vector<bool> done(list.size());
         for (uint16_t b = 0; b < fo.ndata && ok && next < list.size() && pos < need_end; b++) {
             uint8_t dh[8];
-            if (!read(off, dh, 8)) { error = "truncated data block"; ok = false; break; }
+            if (!this->read(off, dh, 8)) { error = "truncated data block"; ok = false; break; }
             uint16_t clen = rd16(dh + 4), ulen = rd16(dh + 6);
             off += 8 + res_data;
             if (!ulen) { error = "data block continues in the next cabinet (not supported)"; ok = false; break; }
             in.resize(clen);
-            if (!read(off, in.data(), clen)) { error = "truncated data block"; ok = false; break; }
+            if (!this->read(off, in.data(), clen)) { error = "truncated data block"; ok = false; break; }
             off += clen;
             const uint8_t *data;
             if (type == 0) {

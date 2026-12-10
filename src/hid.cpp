@@ -1143,7 +1143,8 @@ static bool read_text(const std::string &path, char *out, size_t n)
 {
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
-    ssize_t r = read(fd, out, n - 1);
+    ssize_t r;
+    do { r = read(fd, out, n - 1); } while (r < 0 && errno == EINTR);
     close(fd);
     if (r < 0) return false;
     out[r] = 0;
@@ -1226,7 +1227,12 @@ static tt_hid_dev *scan_one(const char *sysname)
     int fd = open((dev + "/report_descriptor").c_str(), O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
         uint8_t buf[4096]; ssize_t r;
-        while ((r = read(fd, buf, sizeof buf)) > 0) desc.insert(desc.end(), buf, buf + r);
+        for (;;) {
+            r = read(fd, buf, sizeof buf);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            desc.insert(desc.end(), buf, buf + r);
+        }
         close(fd);
     }
     int ntop = hid_top_collections(desc.data(), desc.size(), &d->numbered);
@@ -1465,7 +1471,8 @@ void tt_hid_release(tt_object *o)
     if (h->th_started) {
         pthread_mutex_lock(&h->m); h->stop = true; pthread_mutex_unlock(&h->m);
         uint64_t one = 1;
-        if (write(h->stop_fd, &one, 8) != 8) {}
+        ssize_t w;
+        do { w = write(h->stop_fd, &one, 8); } while (w < 0 && errno == EINTR);
         pthread_join(h->th, NULL);
     }
     for (auto &p : h->pending) tt_overlapped_complete(o, p.ov, ST_CANCELLED, 0, false);
@@ -1653,7 +1660,11 @@ static BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, void *out,
                           : code == IOCTL_HID_GET_INPUT_REPORT ? HIDIOCGINPUT(L) : HIDIOCSOUTPUT(L);
         if (get) memset(b + 1, 0, L - 1);
         int r = ioctl(h->fd, req, b);
-        if (r < 0 && errno == ENOTTY && code == IOCTL_HID_SET_OUTPUT_REPORT) r = (int)write(h->fd, b, L);   /* kernels before 5.11 */
+        if (r < 0 && errno == ENOTTY && code == IOCTL_HID_SET_OUTPUT_REPORT) {
+            ssize_t w;
+            do { w = write(h->fd, b, L); } while (w < 0 && errno == EINTR);
+            r = (int)w;   /* kernels before 5.11 */
+        }
         if (r < 0) { DWORD e = errno == ENOTTY || errno == EINVAL ? 1 /* ERROR_INVALID_FUNCTION */ : xfer_errno(errno); TT_TRACE("hid: ioctl %#x: %s\n", code, strerror(errno)); tt_set_last_error(e); return FALSE; }
         if (get && !h->numbered) b[0] = 0;
         *ret = get ? L : 0;

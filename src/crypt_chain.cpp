@@ -14,6 +14,7 @@
 #include "authroot_certs.h"
 #include "http.h"
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <openssl/rand.h>
@@ -467,8 +468,13 @@ fetch_result fetch_root_file(const std::string &url0, uint64_t deadline, std::ve
     int fd = open(u, O_RDONLY | O_CLOEXEC);
     free(u);
     if (fd < 0) return FETCH_FAILED;
-    BYTE buf[4096]; ssize_t got;
-    while ((got = read(fd, buf, sizeof buf)) > 0 && out.size() <= MAX) out.insert(out.end(), buf, buf + got);
+    BYTE buf[4096]; ssize_t got = 0;
+    while (out.size() <= MAX) {
+        got = read(fd, buf, sizeof buf);
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) break;
+        out.insert(out.end(), buf, buf + got);
+    }
     close(fd);
     return got == 0 && out.size() <= MAX ? FETCH_OK : FETCH_FAILED;
 }

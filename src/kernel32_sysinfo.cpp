@@ -568,7 +568,8 @@ static bool proc_stat_times(const char *path, uint64_t *utime, uint64_t *stime, 
     char buf[1024];
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
-    ssize_t n = read(fd, buf, sizeof buf - 1);
+    ssize_t n;
+    do { n = read(fd, buf, sizeof buf - 1); } while (n < 0 && errno == EINTR);
     close(fd);
     if (n <= 0) return false;
     buf[n] = 0;

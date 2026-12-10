@@ -156,7 +156,14 @@ bool write_missing_at(int dfd, const std::string &name, const char *data, size_t
     unlinkat(dfd, tmp, 0);   /* ours, left by a process of this pid that died */
     int fd = openat(dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) return lasting_error(errno);
-    bool ok = write(fd, data, len) == (ssize_t)len;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, (const char *)data + off, len - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    bool ok = off == len;
     if (close(fd)) ok = false;
     /* never over a file another process made meanwhile: link fails with EEXIST then */
     if (ok && linkat(dfd, tmp, dfd, name.c_str(), 0) && errno != EEXIST) {
@@ -214,7 +221,8 @@ void tt_skeleton_prefix_init(const char *prefix)
     std::string have(stamp.size() + 1, 0);
     int sfd = open(sp.c_str(), O_RDONLY | O_CLOEXEC);
     if (sfd >= 0) {
-        ssize_t r = read(sfd, &have[0], have.size());
+        ssize_t r;
+        do { r = read(sfd, &have[0], have.size()); } while (r < 0 && errno == EINTR);
         close(sfd);
         if (r == (ssize_t)stamp.size() && !memcmp(have.data(), stamp.data(), stamp.size())) return;
     }
@@ -327,7 +335,10 @@ int tt_check_prefix_main(int argc, char **argv, int ai)
     std::string have(stamp.size() + 1, 0);
     ssize_t r = -1;
     int sfd = open(stamp_path(tt_prefix).c_str(), O_RDONLY | O_CLOEXEC);
-    if (sfd >= 0) { r = read(sfd, &have[0], have.size()); close(sfd); }
+    if (sfd >= 0) {
+        do { r = read(sfd, &have[0], have.size()); } while (r < 0 && errno == EINTR);
+        close(sfd);
+    }
     bool files_current = r == (ssize_t)stamp.size() && !memcmp(have.data(), stamp.data(), stamp.size());
     bool reg_current = tt_reg_skeleton_check(report);
     printf("files: %s; registry: %s\n", files_current ? "up to date" : "not yet brought up to date (the next start does it)",

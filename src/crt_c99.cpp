@@ -239,7 +239,8 @@ int raw_byte()
     bool tty = !tcgetattr(0, &old);
     if (tty) { raw = old; raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO); raw.c_cc[VMIN] = 1; raw.c_cc[VTIME] = 0; tcsetattr(0, TCSANOW, &raw); }
     unsigned char c = 0;
-    ssize_t n = read(0, &c, 1);
+    ssize_t n;
+    do { n = read(0, &c, 1); } while (n < 0 && errno == EINTR);
     if (tty) tcsetattr(0, TCSANOW, &old);
     return n == 1 ? (c == '\n' ? '\r' : c) : -1;
 }
@@ -249,7 +250,8 @@ void put_utf8(unsigned cp)
     if (cp < 0x80) { b[0] = (char)cp; k = 1; }
     else if (cp < 0x800) { b[0] = (char)(0xC0 | cp >> 6); b[1] = (char)(0x80 | (cp & 0x3F)); k = 2; }
     else { b[0] = (char)(0xE0 | cp >> 12); b[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); b[2] = (char)(0x80 | (cp & 0x3F)); k = 3; }
-    if (write(con_out(), b, (size_t)k) < 0) {}
+    ssize_t w;
+    do { w = write(con_out(), b, (size_t)k); } while (w < 0 && errno == EINTR);
 }
 }
 static CDECL int tt__ungetch(int c)
@@ -282,15 +284,28 @@ static CDECL unsigned short tt__getwch(void)
     for (int i = 1; i < len; i++) { int d = raw_byte(); if (d < 0) return 0xFFFF; cp = cp << 6 | ((unsigned)d & 0x3F); }
     return cp > 0xFFFF ? (unsigned short)0xFFFD : (unsigned short)cp;
 }
-static CDECL int tt__putch(int c) { unsigned char b = (unsigned char)c; return write(con_out(), &b, 1) == 1 ? (c & 0xFF) : -1; }
+static CDECL int tt__putch(int c)
+{
+    unsigned char b = (unsigned char)c;
+    ssize_t w;
+    do { w = write(con_out(), &b, 1); } while (w < 0 && errno == EINTR);
+    return w == 1 ? (c & 0xFF) : -1;
+}
 static CDECL unsigned short tt__putwch(unsigned short c) { put_utf8(c); return c; }
 static CDECL int tt__getche(void) { int c = tt__getch_conio(); if (c >= 0) tt__putch(c); return c; }
 static CDECL unsigned short tt__getwche(void) { unsigned short c = tt__getwch(); if (c != 0xFFFF) tt__putwch(c); return c; }
 static CDECL int tt__cputs(const char *s)
 {
     if (!s) { fail(EINVAL_); return -1; }
-    size_t n = strlen(s);
-    return write(con_out(), s, n) == (ssize_t)n ? 0 : -1;
+    size_t n = strlen(s), off = 0;
+    int fd = con_out();
+    while (off < n) {
+        ssize_t w = write(fd, s + off, n - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return -1;
+        off += (size_t)w;
+    }
+    return 0;
 }
 static CDECL int tt__cputws(const WCHAR *s)
 {

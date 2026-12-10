@@ -4601,7 +4601,22 @@ int tt_xp_test(HWND hwnd, int what)
             s->sync = true; im[0].release = tl; im[0].free_ = false; im[0].point = 7; im[0].watched = 7;
             bool quiet = say(XP_RELEASE, 0, 6) && read(ev, &v, sizeof v) < 0 && so_wait(tdrm, &tl, &p7, 1, 0) == -1;   /* not for another present's answer */
             pollfd pe = { ev, POLLIN, 0 };
-            if (quiet && say(XP_RELEASE, 0, 7) && im[0].free_ && poll(&pe, 1, 1000) == 1 && so_wait(tdrm, &tl, &p7, 1, 0) == 0 && so_wait(tdrm, &tl, &p8, 1, 0) == -1) r |= 512;
+            bool fired = quiet && say(XP_RELEASE, 0, 7) && im[0].free_;
+            int pr = 0;
+            if (fired) {
+                struct timespec ts = {};
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                int64_t end_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + 1000;
+                for (;;) {
+                    clock_gettime(CLOCK_MONOTONIC, &ts);
+                    int rem = (int)(end_ms - ((int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000));
+                    if (rem < 0) rem = 0;
+                    pr = poll(&pe, 1, rem);
+                    if (pr < 0 && errno == EINTR) continue;
+                    break;
+                }
+            }
+            if (fired && pr == 1 && so_wait(tdrm, &tl, &p7, 1, 0) == 0 && so_wait(tdrm, &tl, &p8, 1, 0) == -1) r |= 512;
             im[0].release = 0;
         } else r |= 512;   /* no render node, or a kernel without DRM_IOCTL_SYNCOBJ_EVENTFD: nothing is ever registered */
         so_destroy(tdrm, tl);

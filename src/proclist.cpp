@@ -121,7 +121,16 @@ static bool write_entry(const std::string &f, const char *suffix, const tt_proci
     std::string tmp = f + suffix;   /* only ever ours: the name is the process's identity, the suffix says who writes it */
     unlink(tmp.c_str());
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-    bool ok = fd >= 0 && write(fd, data.data(), data.size()) == (ssize_t)data.size();
+    bool ok = fd >= 0;
+    if (ok) {
+        size_t off = 0;
+        while (off < data.size()) {
+            ssize_t w = write(fd, data.data() + off, data.size() - off);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) { ok = false; break; }
+            off += (size_t)w;
+        }
+    }
     ok = ok && !(replace ? rename(tmp.c_str(), f.c_str()) : renameat2(AT_FDCWD, tmp.c_str(), AT_FDCWD, f.c_str(), RENAME_NOREPLACE));
     if (!ok) {
         bool there = fd >= 0 && errno == EEXIST;   /* (no replacing: the child was faster) */
@@ -195,7 +204,8 @@ static bool read_entry(DWORD pid, uint64_t start, tt_procinfo &out)
     std::string data;
     if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size < (1 << 20)) {
         data.resize((size_t)st.st_size);
-        ssize_t n = read(fd, data.data(), data.size());
+        ssize_t n;
+        do { n = read(fd, data.data(), data.size()); } while (n < 0 && errno == EINTR);
         data.resize(n > 0 ? (size_t)n : 0);
     }
     close(fd);
@@ -440,7 +450,8 @@ static pid_t thread_group(DWORD tid)
     snprintf(path, sizeof path, "/proc/%u/status", (unsigned)tid);
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
-    ssize_t n = read(fd, buf, sizeof buf - 1);
+    ssize_t n;
+    do { n = read(fd, buf, sizeof buf - 1); } while (n < 0 && errno == EINTR);
     close(fd);
     if (n <= 0) return 0;
     buf[n] = 0;

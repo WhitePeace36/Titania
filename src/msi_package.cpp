@@ -2557,9 +2557,12 @@ static WORD pe_machine(const ustr &path)
     uint32_t pe = 0;
     uint8_t sig[6];
     WORD m = 0;
-    if (pread(fd, h, sizeof h, 0) == (ssize_t)sizeof h && h[0] == 'M' && h[1] == 'Z') {
+    ssize_t r;
+    do { r = pread(fd, h, sizeof h, 0); } while (r < 0 && errno == EINTR);
+    if (r == (ssize_t)sizeof h && h[0] == 'M' && h[1] == 'Z') {
         memcpy(&pe, h + 0x3C, 4);
-        if (pread(fd, sig, 6, pe) == 6 && !memcmp(sig, "PE\0\0", 4)) m = (WORD)(sig[4] | sig[5] << 8);
+        do { r = pread(fd, sig, 6, pe); } while (r < 0 && errno == EINTR);
+        if (r == 6 && !memcmp(sig, "PE\0\0", 4)) m = (WORD)(sig[4] | sig[5] << 8);
     }
     close(fd);
     return m;

@@ -11,10 +11,12 @@
  * when the console is in line mode, as on Windows; WriteConsoleInput injects records.
  */
 #include "titania.h"
+#include <errno.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/ioctl.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 #include <deque>
 #include <mutex>
@@ -199,11 +201,34 @@ bool pump(int timeout_ms)
     if (pr > 0 && (pf.revents & POLLIN)) {
         char buf[256];
         ssize_t n;
-        while ((n = read(0, buf, sizeof buf)) > 0) pending.append(buf, (size_t)n);
+        for (;;) {
+            n = read(0, buf, sizeof buf);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            pending.append(buf, (size_t)n);
+        }
     }
     bool lone_esc = pending.size() == 1 && pending[0] == 0x1B;
     if (lone_esc) {                                                       /* ESC: a key unless a sequence follows within 30 ms */
-        if (poll(&pf, 1, 30) > 0) { char buf[64]; ssize_t n = read(0, buf, sizeof buf); if (n > 0) pending.append(buf, (size_t)n); }
+        struct timespec dl = {};
+        clock_gettime(CLOCK_MONOTONIC, &dl);
+        int64_t end_ms = (int64_t)dl.tv_sec * 1000 + dl.tv_nsec / 1000000 + 30;
+        int ep;
+        for (;;) {
+            struct timespec now = {};
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            int rem = (int)(end_ms - ((int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000));
+            if (rem < 0) rem = 0;
+            ep = poll(&pf, 1, rem);
+            if (ep < 0 && errno == EINTR) continue;
+            break;
+        }
+        if (ep > 0) {
+            char buf[64];
+            ssize_t n;
+            do { n = read(0, buf, sizeof buf); } while (n < 0 && errno == EINTR);
+            if (n > 0) pending.append(buf, (size_t)n);
+        }
     }
     parse_pending(true);
     window_event_if_resized();

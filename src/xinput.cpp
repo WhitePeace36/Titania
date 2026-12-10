@@ -307,7 +307,8 @@ void run_rumble_jobs(const std::vector<RumbleJob> &jobs)
         if (stop) {
             if (j.ff_id >= 0) {
                 struct input_event e = {}; e.type = EV_FF; e.code = (uint16_t)j.ff_id; e.value = 0;
-                (void)!write(j.fd, &e, sizeof e);
+                ssize_t w;
+                do { w = write(j.fd, &e, sizeof e); } while (w < 0 && errno == EINTR);
             }
         } else {
             struct ff_effect fe = {};
@@ -322,7 +323,8 @@ void run_rumble_jobs(const std::vector<RumbleJob> &jobs)
             } else {
                 new_id = fe.id;
                 struct input_event e = {}; e.type = EV_FF; e.code = (uint16_t)fe.id; e.value = 1;
-                (void)!write(j.fd, &e, sizeof e);
+                ssize_t w;
+                do { w = write(j.fd, &e, sizeof e); } while (w < 0 && errno == EINTR);
             }
         }
         pthread_mutex_lock(&xi.lock);
@@ -412,10 +414,15 @@ bool probe_synthetic(Pad &p)
     UINT64 deadline = now_ms() + 3000;
     while (hdr.size() < 4096 && (hdr.size() < 4 || hdr.compare(hdr.size() - 4, 4, "end\n"))) {
         struct pollfd pf = { p.fd, POLLIN, 0 };
-        if (now_ms() > deadline) return false;
-        if (poll(&pf, 1, 100) <= 0) continue;
+        UINT64 now = now_ms();
+        if (now > deadline) return false;
+        int rem = (int)std::min<UINT64>(100, deadline - now);
+        int pr = poll(&pf, 1, rem);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr <= 0) continue;
         char c;
-        ssize_t r = read(p.fd, &c, 1);
+        ssize_t r;
+        do { r = read(p.fd, &c, 1); } while (r < 0 && errno == EINTR);
         if (r == 1) hdr += c;
         else if (r == 0) usleep(10000);   /* writer not connected yet */
         else if (errno != EAGAIN) return false;
@@ -490,7 +497,9 @@ void open_device(const std::string &path)
 int ff_write(int fd, int code, int value)
 {
     struct input_event ev = {}; ev.type = EV_FF; ev.code = (uint16_t)code; ev.value = value;
-    return write(fd, &ev, sizeof ev) == (ssize_t)sizeof ev ? 0 : -errno;
+    ssize_t w;
+    do { w = write(fd, &ev, sizeof ev); } while (w < 0 && errno == EINTR);
+    return w == (ssize_t)sizeof ev ? 0 : -errno;
 }
 /* No lock held: evdev FF_GAIN write and close() (which flushes FF effects in the kernel driver)
  * must not run while holding xi.lock. */

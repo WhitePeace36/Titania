@@ -192,13 +192,16 @@ static bool validate_pe_fd(int fd)
     struct stat st{};
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 64) return false;
     BYTE dos[64];
-    if (pread(fd, dos, sizeof dos, 0) != (ssize_t)sizeof dos) return false;
+    ssize_t r;
+    do { r = pread(fd, dos, sizeof dos, 0); } while (r < 0 && errno == EINTR);
+    if (r != (ssize_t)sizeof dos) return false;
     if (dos[0] != 'M' || dos[1] != 'Z') return false;
     uint32_t e_lfanew = 0;
     memcpy(&e_lfanew, dos + 60, 4);
     if (e_lfanew < 64 || (uint64_t)e_lfanew + 26 > (uint64_t)st.st_size) return false;
     BYTE pe[26];
-    if (pread(fd, pe, sizeof pe, (off_t)e_lfanew) != (ssize_t)sizeof pe) return false;
+    do { r = pread(fd, pe, sizeof pe, (off_t)e_lfanew); } while (r < 0 && errno == EINTR);
+    if (r != (ssize_t)sizeof pe) return false;
     if (pe[0] != 'P' || pe[1] != 'E' || pe[2] != 0 || pe[3] != 0) return false;
     uint16_t machine = 0, opt_magic = 0;
     memcpy(&machine, pe + 4, 2);

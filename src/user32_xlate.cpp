@@ -319,7 +319,11 @@ bool tt_user32::queue_sent(tt_thread *t, tt_sent *s)
     if (drop) sent_free_unwaited(drop);
     __atomic_or_fetch(&q->changed, (uint32_t)QS_SENDMESSAGE_, __ATOMIC_RELEASE);
     tt_thread_wake_msg(t);
-    if (__atomic_load_n(&q->xwaiting, __ATOMIC_SEQ_CST)) { uint64_t one = 1; ssize_t k = write(q->xwait_fd1 - 1, &one, sizeof one); (void)k; }   /* it waits for another process */
+    if (__atomic_load_n(&q->xwaiting, __ATOMIC_SEQ_CST)) {
+        uint64_t one = 1;
+        ssize_t k;
+        do { k = write(q->xwait_fd1 - 1, &one, sizeof one); } while (k < 0 && errno == EINTR);
+    }   /* it waits for another process */
     return true;
 }
 /* the receiving thread is hung (SMTO_ABORTIFHUNG, IsHungAppWindow): a message sent to it has waited 5 s */

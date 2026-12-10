@@ -2443,7 +2443,10 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         const char *tail = "): process terminated (STATUS_STACK_BUFFER_OVERRUN)\n";
         while (*tail) *p++ = *tail++;
         int fd = tt_process::tt_log_fd_cached();
-        if (fd >= 0 && fd != 2 && write(fd, msg, (size_t)(p - msg)) < 0) {}
+        if (fd >= 0 && fd != 2) {
+            ssize_t w;
+            do { w = write(fd, msg, (size_t)(p - msg)); } while (w < 0 && errno == EINTR);
+        }
         if (write(2, msg, (size_t)(p - msg)) < 0) { /* nothing to do */ }
         extern int tt_relay_ring_on;
         if (__atomic_load_n(&tt_relay_ring_on, __ATOMIC_ACQUIRE)) {   /* async-signal-safe relay dump */

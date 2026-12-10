@@ -214,7 +214,12 @@ bool file_load(const std::string &path, std::vector<cred_rec> *out)
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return errno == ENOENT;
     std::string data; char buf[65536]; ssize_t k;
-    while ((k = read(fd, buf, sizeof buf)) > 0) data.append(buf, (size_t)k);
+    for (;;) {
+        k = read(fd, buf, sizeof buf);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) break;
+        data.append(buf, (size_t)k);
+    }
     close(fd);
     if (data.empty()) return true;
     if (data.size() < 32 || memcmp(data.data(), "TTCR", 4)) { file_set_aside(path, "is not a credential store"); return access(path.c_str(), F_OK) != 0; }

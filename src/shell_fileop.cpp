@@ -686,7 +686,14 @@ static DWORD trash_item(op_state &o, const ws &p)
     time_t now = time(nullptr); struct tm tm; localtime_r(&now, &tm);
     char date[64]; strftime(date, sizeof date, "%Y-%m-%dT%H:%M:%S", &tm);
     body += "\nDeletionDate="; body += date; body += "\n";
-    bool ok = write(fd, body.data(), body.size()) == (ssize_t)body.size();
+    size_t off = 0;
+    while (off < body.size()) {
+        ssize_t w = write(fd, body.data() + off, body.size() - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    bool ok = off == body.size();
     close(fd);
     char *wt = ok ? tt_unix_to_win((t + "/files/" + name).c_str()) : nullptr;
     WCHAR *w = wt ? tt_u2w(("\\\\?\\" + std::string(wt)).c_str(), -1) : nullptr;   /* (the name may end in a dot) */

@@ -387,7 +387,12 @@ struct Ui {
         if (fd >= 0) {
             char b[4096];
             ssize_t n;
-            while ((n = read(fd, b, sizeof b)) > 0) buf.append(b, (size_t)n);
+            for (;;) {
+                n = read(fd, b, sizeof b);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) break;
+                buf.append(b, (size_t)n);
+            }
             size_t nl;
             while ((nl = buf.find('\n')) != std::string::npos) {
                 model.feed(buf.substr(0, nl));
@@ -403,7 +408,12 @@ struct Ui {
             if (r == child) {
                 if (fd >= 0) {   /* what it wrote before it ended */
                     char b[4096]; ssize_t n;
-                    while ((n = read(fd, b, sizeof b)) > 0) buf.append(b, (size_t)n);
+                    for (;;) {
+                        n = read(fd, b, sizeof b);
+                        if (n < 0 && errno == EINTR) continue;
+                        if (n <= 0) break;
+                        buf.append(b, (size_t)n);
+                    }
                     size_t nl;
                     while ((nl = buf.find('\n')) != std::string::npos) { model.feed(buf.substr(0, nl)); buf.erase(0, nl + 1); }
                 }

@@ -301,7 +301,8 @@ void steam_sig_forward(int sig)
         int fd = open(steam_children_path, O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
             char buf[2048];
-            ssize_t n = read(fd, buf, sizeof buf - 1);
+            ssize_t n;
+            do { n = read(fd, buf, sizeof buf - 1); } while (n < 0 && errno == EINTR);
             close(fd);
             if (n > 0) {
                 if (n == (ssize_t)(sizeof buf - 1)) while (n > 0 && buf[n - 1] >= '0' && buf[n - 1] <= '9') n--;

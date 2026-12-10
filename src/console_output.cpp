@@ -14,10 +14,12 @@
  *    shows one on the terminal's alternate screen and switches back.
  */
 #include "titania.h"
+#include <errno.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sys/ioctl.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 #include <string>
 #include <vector>
@@ -95,7 +97,12 @@ void flush(Buffer *b, const std::string &out)
 {
     if (b != active || b->fd < 0 || out.empty()) return;
     size_t off = 0;
-    while (off < out.size()) { ssize_t r = write(b->fd, out.data() + off, out.size() - off); if (r <= 0) break; off += (size_t)r; }
+    while (off < out.size()) {
+        ssize_t r = write(b->fd, out.data() + off, out.size() - off);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        off += (size_t)r;
+    }
 }
 /* redraw cells (x0..x1 on rows y0..y1, inclusive) and put the cursor back */
 void draw(Buffer *b, int x0, int y0, int x1, int y1)
@@ -136,13 +143,28 @@ bool query_cursor(int fd, int *x, int *y)
     raw.c_cc[VMIN] = 0; raw.c_cc[VTIME] = 0;
     tcsetattr(0, TCSANOW, &raw);
     bool ok = false;
-    if (write(fd, "\033[6n", 4) == 4) {
+    ssize_t wr;
+    do { wr = write(fd, "\033[6n", 4); } while (wr < 0 && errno == EINTR);
+    if (wr == 4) {
         std::string got;
         for (int tries = 0; tries < 20; tries++) {
             struct pollfd pf = { 0, POLLIN, 0 };
-            if (poll(&pf, 1, 10) <= 0) { if (got.find('R') != std::string::npos) break; continue; }
+            struct timespec ts = {};
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            int64_t end_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + 10;
+            int pr;
+            for (;;) {
+                clock_gettime(CLOCK_MONOTONIC, &ts);
+                int rem = (int)(end_ms - ((int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000));
+                if (rem < 0) rem = 0;
+                pr = poll(&pf, 1, rem);
+                if (pr < 0 && errno == EINTR) continue;
+                break;
+            }
+            if (pr <= 0) { if (got.find('R') != std::string::npos) break; continue; }
             char buf[64];
-            ssize_t n = read(0, buf, sizeof buf);
+            ssize_t n;
+            do { n = read(0, buf, sizeof buf); } while (n < 0 && errno == EINTR);
             if (n > 0) got.append(buf, (size_t)n);
             size_t e = got.find("\033["), r = e == std::string::npos ? e : got.find('R', e);
             if (r != std::string::npos) {
@@ -631,7 +653,13 @@ static WINAPI BOOL tt_SetConsoleActiveScreenBuffer(HANDLE h)
     Buffer *was = active;
     active = b;
     if (b->primary) show_primary(b);
-    else { if ((!was || was->primary) && b->fd >= 0 && write(b->fd, "\033[?1049h", 8) < 0) {} draw_all(b); }
+    else {
+        if ((!was || was->primary) && b->fd >= 0) {
+            ssize_t w;
+            do { w = write(b->fd, "\033[?1049h", 8); } while (w < 0 && errno == EINTR);
+        }
+        draw_all(b);
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_SetConsoleScreenBufferSize(HANDLE h, COORD_ size)
@@ -688,7 +716,13 @@ static WINAPI BOOL tt_SetConsoleTitleW(const WCHAR *t)
         std::string out = "\033]0;";
         for (size_t i = 0; i < n; i++) if (t[i] >= 0x20) utf8(out, t[i]);
         out += "\007";
-        if (write(fd, out.data(), out.size()) < 0) {}
+        size_t off = 0;
+        while (off < out.size()) {
+            ssize_t w = write(fd, out.data() + off, out.size() - off);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) break;
+            off += (size_t)w;
+        }
     }
     return TRUE;
 }

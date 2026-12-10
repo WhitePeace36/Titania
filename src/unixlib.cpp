@@ -70,7 +70,9 @@ static bool ntdll_class_ok(const std::string &d)
     unsigned char id[EI_NIDENT];
     int fd = open((d + "/ntdll.so").c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
-    bool ok = read(fd, id, sizeof id) == (ssize_t)sizeof id && !memcmp(id, ELFMAG, SELFMAG) && id[EI_CLASS] == (TT_64 ? ELFCLASS64 : ELFCLASS32);
+    ssize_t n;
+    do { n = read(fd, id, sizeof id); } while (n < 0 && errno == EINTR);
+    bool ok = n == (ssize_t)sizeof id && !memcmp(id, ELFMAG, SELFMAG) && id[EI_CLASS] == (TT_64 ? ELFCLASS64 : ELFCLASS32);
     close(fd);
     return ok;
 }

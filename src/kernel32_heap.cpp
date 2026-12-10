@@ -2338,7 +2338,12 @@ static ULONGLONG mapped_bytes(uintptr_t lo, uintptr_t hi)
     unsigned long pages = 0;
     char buf[64];
     int fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) { ssize_t n = read(fd, buf, sizeof buf - 1); close(fd); if (n > 0) { buf[n] = 0; pages = strtoul(buf, NULL, 10); } }
+    if (fd >= 0) {
+        ssize_t n;
+        do { n = read(fd, buf, sizeof buf - 1); } while (n < 0 && errno == EINTR);
+        close(fd);
+        if (n > 0) { buf[n] = 0; pages = strtoul(buf, NULL, 10); }
+    }
     ULONGLONG total = (ULONGLONG)pages * 4096;
     {   /* the pools' reservation is address space the program can still have */
         uint64_t reserved = __atomic_load_n(&vm_free_bytes, __ATOMIC_RELAXED);

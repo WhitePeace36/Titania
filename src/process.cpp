@@ -1644,7 +1644,9 @@ static bool same_bytes(int fd, const struct stat &st, const struct stat &me)
     static char a[1 << 16], b[1 << 16];   /* (once, before any other thread) */
     bool same = true;
     for (off_t off = 0; same && off < st.st_size;) {
-        ssize_t x = pread(fd, a, sizeof a, off), y = pread(sf, b, sizeof b, off);
+        ssize_t x, y;
+        do { x = pread(fd, a, sizeof a, off); } while (x < 0 && errno == EINTR);
+        do { y = pread(sf, b, sizeof b, off); } while (y < 0 && errno == EINTR);
         same = x > 0 && x == y && !memcmp(a, b, (size_t)x);
         off += x > 0 ? x : 0;
     }
@@ -1736,7 +1738,9 @@ static void run_in_other_runtime(char **argv, const char *exe)
 {
     int fd = open(exe, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
-    uint8_t h[1024]; ssize_t n = read(fd, h, sizeof h); close(fd);
+    uint8_t h[1024]; ssize_t n;
+    do { n = read(fd, h, sizeof h); } while (n < 0 && errno == EINTR);
+    close(fd);
     if (n < 0x40 || h[0] != 'M' || h[1] != 'Z') return;
     uint32_t pe = *(uint32_t *)(h + 0x3C);
     if (pe + 24 + 0xE0 > (uint32_t)n || memcmp(h + pe, "PE\0\0", 4)) return;

@@ -233,7 +233,14 @@ bool read_small(const std::string &path, std::string &out, size_t max = 1 << 20)
     bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && (size_t)st.st_size <= max;
     if (ok) {
         out.resize((size_t)st.st_size);
-        ok = pread(fd, out.data(), out.size(), 0) == (ssize_t)out.size();
+        size_t got = 0;
+        while (got < out.size()) {
+            ssize_t r = pread(fd, out.data() + got, out.size() - got, (off_t)got);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        ok = got == out.size();
     }
     close(fd);
     return ok;
@@ -313,7 +320,10 @@ int apphost_kind(const uint8_t *base, const std::string &path, std::string &rc)
     /* the bundle header (src/native/corehost/bundle/header.cpp): major, minor, file count, the bundle id (a 7-bit-encoded
      * length and UTF-8), then from version 2 the deps.json and runtimeconfig.json locations (offset, size) and flags */
     unsigned char h[12 + 5 + 255 + 40];
-    ssize_t got = !fstat(fd, &st) && S_ISREG(st.st_mode) && off < st.st_size ? pread(fd, h, sizeof h, off) : -1;
+    ssize_t got = -1;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && off < st.st_size) {
+        do { got = pread(fd, h, sizeof h, off); } while (got < 0 && errno == EINTR);
+    }
     if (got >= 17) {   /* bug (review 135 F4): a header near the end of the file was read past what pread returned */
         uint32_t major;
         memcpy(&major, h, 4);

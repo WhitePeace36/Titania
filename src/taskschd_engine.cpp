@@ -21,6 +21,7 @@
 #include "proclist.h"
 #include <fcntl.h>
 #include <poll.h>
+#include <time.h>
 #include <sys/file.h>
 #include <sys/random.h>
 #include <sys/socket.h>
@@ -553,8 +554,11 @@ std::string boot_id(void)
 {
     char b[64] = "";
     int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
-    ssize_t n = fd >= 0 ? read(fd, b, sizeof b - 1) : -1;
-    if (fd >= 0) close(fd);
+    ssize_t n = -1;
+    if (fd >= 0) {
+        do { n = read(fd, b, sizeof b - 1); } while (n < 0 && errno == EINTR);
+        close(fd);
+    }
     std::string r(b, n > 0 ? (size_t)n : 0);
     while (!r.empty() && isspace((unsigned char)r.back())) r.pop_back();
     return r;
@@ -565,13 +569,23 @@ bool first_in(const std::string &path, const std::string &id)
     if (id.empty()) return false;
     char b[128] = "";
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    ssize_t n = fd >= 0 ? read(fd, b, sizeof b - 1) : -1;
-    if (fd >= 0) close(fd);
+    ssize_t n = -1;
+    if (fd >= 0) {
+        do { n = read(fd, b, sizeof b - 1); } while (n < 0 && errno == EINTR);
+        close(fd);
+    }
     if (n > 0 && std::string(b, (size_t)n) == id) return false;
     std::string tmp = path + ".tt";
     fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return false;
-    bool ok = write(fd, id.data(), id.size()) == (ssize_t)id.size();
+    size_t off = 0;
+    while (off < id.size()) {
+        ssize_t w = write(fd, id.data() + off, id.size() - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    bool ok = off == id.size();
     close(fd);
     return ok && !rename(tmp.c_str(), path.c_str());
 }
@@ -636,8 +650,22 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
         for (Pending &p : pending) if (p.due < wake) wake = p.due;
         int ms = running.empty() ? (int)std::max<time_t>(0, wake - now) * 1000 : 100;
         pollfd p = { listen_fd, POLLIN, 0 };
-        if (poll(&p, 1, std::min(ms, 2000)) > 0) {
-            int c = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
+        int timeout = std::min(ms, 2000);
+        struct timespec ts = {};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        int64_t end_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + timeout;
+        int pr;
+        for (;;) {
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            int rem = (int)(end_ms - ((int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000));
+            if (rem < 0) rem = 0;
+            pr = poll(&p, 1, rem);
+            if (pr < 0 && errno == EINTR) continue;
+            break;
+        }
+        if (pr > 0) {
+            int c;
+            do { c = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);
             if (c >= 0) { serve(c); close(c); }
         }
         now = time(nullptr);
@@ -891,7 +919,12 @@ bool confirm(const std::string &q)
 {
     say(q); flush_out();
     std::string line; char c;
-    while (read(0, &c, 1) == 1 && c != '\n') line += c;
+    for (;;) {
+        ssize_t r = read(0, &c, 1);
+        if (r < 0 && errno == EINTR) continue;
+        if (r != 1 || c == '\n') break;
+        line += c;
+    }
     while (!line.empty() && isspace((unsigned char)line.back())) line.pop_back();
     say("\n");
     return !strcasecmp(line.c_str(), "y") || !strcasecmp(line.c_str(), "yes");

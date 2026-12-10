@@ -1303,7 +1303,11 @@ static __attribute__((noinline, cold)) void thread_wake_fd(tt_thread *t)
 {
     __atomic_add_fetch(&t->msg_wake_busy, 1, __ATOMIC_SEQ_CST);
     int f = __atomic_load_n(&t->msg_wake_fd1, __ATOMIC_SEQ_CST);
-    if (f) { uint64_t one = 1; (void)!write(f - 1, &one, sizeof one); }
+    if (f) {
+        uint64_t one = 1;
+        ssize_t w;
+        do { w = write(f - 1, &one, sizeof one); } while (w < 0 && errno == EINTR);
+    }
     __atomic_sub_fetch(&t->msg_wake_busy, 1, __ATOMIC_SEQ_CST);
 }
 void tt_thread_wake(tt_thread *t)

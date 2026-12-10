@@ -248,7 +248,14 @@ static bool image_cache_map(const char *path, const struct stat *st, const uint8
         if (t < 0) return false;
         bool ok = ftruncate(t, (off_t)size) == 0;
         size_t fsize = (size_t)st->st_size;
-        if (ok && hdr) ok = pwrite(t, file, hdr < fsize ? hdr : fsize, 0) > 0;
+        if (ok && hdr) {
+            size_t hlen = hdr < fsize ? hdr : fsize;
+            for (size_t done = 0; ok && done < hlen; ) {
+                ssize_t w = pwrite(t, file + done, hlen - done, (off_t)done);
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) ok = false; else done += (size_t)w;
+            }
+        }
         for (int i = 0; ok && i < nsec; i++) {
             size_t len = secs[i].len;
             if (!len || secs[i].off >= fsize || secs[i].va >= size) continue;
@@ -256,6 +263,7 @@ static bool image_cache_map(const char *path, const struct stat *st, const uint8
             if (len > size - secs[i].va) len = size - secs[i].va;
             for (size_t done = 0; ok && done < len; ) {
                 ssize_t w = pwrite(t, file + secs[i].off + done, len - done, (off_t)(secs[i].va + done));
+                if (w < 0 && errno == EINTR) continue;
                 if (w <= 0) ok = false; else done += (size_t)w;
             }
         }
@@ -282,7 +290,8 @@ static bool image_cache_map(const char *path, const struct stat *st, const uint8
 static off_t pe_mapped_length(int fd, off_t size)
 {
     uint8_t h[4096];
-    ssize_t n = pread(fd, h, sizeof h, 0);
+    ssize_t n;
+    do { n = pread(fd, h, sizeof h, 0); } while (n < 0 && errno == EINTR);
     if (n < 0x40 || h[0] != 'M' || h[1] != 'Z') return size;
     uint32_t pe; memcpy(&pe, h + 0x3c, 4);
     if ((uint64_t)pe + 24 > (uint64_t)n || memcmp(h + pe, "PE\0\0", 4)) return size;

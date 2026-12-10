@@ -2257,7 +2257,8 @@ static WINAPI HRESULT tt_CoGetModuleType(const WCHAR *pwszFile, int *pModuleType
     }
 
     BYTE dos[64] = {};
-    ssize_t r = pread(fd, dos, sizeof(dos), 0);
+    ssize_t r;
+    do { r = pread(fd, dos, sizeof(dos), 0); } while (r < 0 && errno == EINTR);
     if (r != (ssize_t)sizeof(dos) || dos[0] != 'M' || dos[1] != 'Z') {
         close(fd);
         return HR_ERROR_BAD_EXE_FORMAT_;
@@ -2269,7 +2270,7 @@ static WINAPI HRESULT tt_CoGetModuleType(const WCHAR *pwszFile, int *pModuleType
         return HR_ERROR_BAD_EXE_FORMAT_;
     }
     BYTE pe_hdr[6] = {};
-    r = pread(fd, pe_hdr, sizeof(pe_hdr), (off_t)pe_off);
+    do { r = pread(fd, pe_hdr, sizeof(pe_hdr), (off_t)pe_off); } while (r < 0 && errno == EINTR);
     close(fd);
     if (r != (ssize_t)sizeof(pe_hdr) || pe_hdr[0] != 'P' || pe_hdr[1] != 'E' || pe_hdr[2] != 0 || pe_hdr[3] != 0)
         return HR_ERROR_BAD_EXE_FORMAT_;

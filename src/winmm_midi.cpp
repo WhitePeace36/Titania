@@ -273,7 +273,9 @@ DWORD WINAPI render_thread(void *)
             uint32_t avg = g.rate * 8; memcpy(h + 28, &avg, 4);
             h[32] = 8; h[34] = 32;
             memcpy(h + 36, "data\xFF\xFF\xFF\xFF", 8);
-            if (write(dump, h, 44) != 44) { close(dump); dump = -1; }
+            ssize_t w;
+            do { w = write(dump, h, 44); } while (w < 0 && errno == EINTR);
+            if (w != 44) { close(dump); dump = -1; }
         }
     }
     uint32_t vol_cur = g.volume.load();   /* midiOutSetVolume: from here on its events, applied at their frames */
@@ -295,7 +297,9 @@ DWORD WINAPI render_thread(void *)
         if (frames > g.rate * 60.0) frames = g.rate * 60.0;   /* a long idle stop: at most a minute (a debug file) */
         for (uint64_t left = frames > 0 ? (uint64_t)frames : 0; left && dump >= 0;) {
             uint32_t k = left < 512 ? (uint32_t)left : 512;
-            if (write(dump, zero, (size_t)k * 8) < 0) { close(dump); dump = -1; }
+            ssize_t w;
+            do { w = write(dump, zero, (size_t)k * 8); } while (w < 0 && errno == EINTR);
+            if (w < 0) { close(dump); dump = -1; }
             left -= k;
         }
     };
@@ -492,7 +496,9 @@ DWORD WINAPI render_thread(void *)
         uint64_t dt = tt_monotonic_100ns() - t0;   /* the dump (a debug aid) is not counted */
         if (dump >= 0) {
             if (silent) memset(out, 0, (size_t)room * 8);
-            if (write(dump, out, (size_t)room * 8) < 0) { close(dump); dump = -1; }
+            ssize_t w;
+            do { w = write(dump, out, (size_t)room * 8); } while (w < 0 && errno == EINTR);
+            if (w < 0) { close(dump); dump = -1; }
         }
         ss.render->ReleaseBuffer(room, silent && dump < 0 ? 2 /* AUDCLNT_BUFFERFLAGS_SILENT */ : 0);
         written += room;

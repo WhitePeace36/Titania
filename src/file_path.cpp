@@ -598,7 +598,8 @@ static UINT unix_drive_type(const char *u)
         snprintf(sys, sizeof sys, "/sys/dev/block/%u:%u/%sremovable", major(st.st_dev), minor(st.st_dev), up ? "../" : "");
         int fd = open(sys, O_RDONLY | O_CLOEXEC);
         if (fd < 0) continue;
-        ssize_t n = read(fd, val, sizeof val - 1);
+        ssize_t n;
+        do { n = read(fd, val, sizeof val - 1); } while (n < 0 && errno == EINTR);
         close(fd);
         if (n > 0 && val[0] == '1') return 2;
         if (n > 0) break;

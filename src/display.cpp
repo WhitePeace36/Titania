@@ -7,6 +7,7 @@
 #include "user.h"
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/ioctl.h>
@@ -27,7 +28,12 @@ static size_t read_file(const std::string &path, void *buf, size_t n)
     if (fd < 0) return 0;
     size_t got = 0;
     ssize_t r;
-    while (got < n && (r = read(fd, (char *)buf + got, n - got)) > 0) got += (size_t)r;
+    while (got < n) {
+        r = read(fd, (char *)buf + got, n - got);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        got += (size_t)r;
+    }
     close(fd);
     return got;
 }

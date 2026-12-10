@@ -94,8 +94,19 @@ void count(entry *e, int byte, int d)
     if (!before && e->cnt[byte]) lk(e->fd, F_OFD_SETLK, F_RDLCK, byte);
     else if (before && !e->cnt[byte]) lk(e->fd, F_OFD_SETLK, F_UNLCK, byte);
 }
-bool pending(entry *e) { content c = {}; return pread(e->fd, &c, sizeof c, 0) == (ssize_t)sizeof c && c.magic == MAGIC && c.delete_pending; }
-void set_pending(entry *e, bool on) { content c = { MAGIC, (uint8_t)on, {} }; if (pwrite(e->fd, &c, sizeof c, 0) != (ssize_t)sizeof c) {} }
+bool pending(entry *e)
+{
+    content c = {};
+    ssize_t r;
+    do { r = pread(e->fd, &c, sizeof c, 0); } while (r < 0 && errno == EINTR);
+    return r == (ssize_t)sizeof c && c.magic == MAGIC && c.delete_pending;
+}
+void set_pending(entry *e, bool on)
+{
+    content c = { MAGIC, (uint8_t)on, {} };
+    ssize_t w;
+    do { w = pwrite(e->fd, &c, sizeof c, 0); } while (w < 0 && errno == EINTR);
+}
 
 /* the process' entry for a file, its guard taken (share_lock held); NULL when no lock file can be
  * made (no runtime directory): then nothing is enforced, as before */
@@ -386,7 +397,9 @@ bool tt_share_path_delete_pending(dev_t dev, ino_t ino)
     int fd = open(lock_path(dev, ino).c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return false;
     content c = {};
-    bool r = pread(fd, &c, sizeof c, 0) == (ssize_t)sizeof c && c.magic == MAGIC && c.delete_pending && others(fd, B_OPEN);
+    ssize_t n;
+    do { n = pread(fd, &c, sizeof c, 0); } while (n < 0 && errno == EINTR);
+    bool r = n == (ssize_t)sizeof c && c.magic == MAGIC && c.delete_pending && others(fd, B_OPEN);
     close(fd);
     return r;
 }

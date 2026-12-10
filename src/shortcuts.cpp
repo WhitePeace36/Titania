@@ -66,7 +66,13 @@ bool read_file(const std::string &p, std::string &out, size_t max = 16u << 20)
     out.clear();
     char b[65536];
     ssize_t n;
-    while ((n = read(fd, b, sizeof b)) > 0) { out.append(b, (size_t)n); if (out.size() > max) break; }
+    for (;;) {
+        n = read(fd, b, sizeof b);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        out.append(b, (size_t)n);
+        if (out.size() > max) break;
+    }
     close(fd);
     return n >= 0;
 }

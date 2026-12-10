@@ -153,7 +153,15 @@ int tt_wl_test_dmabuf_feedback(const void *table, uint32_t size, const void *sca
     static dmabuf_fb f;   /* one test at a time */
     int fd = memfd_create("titania-dmabuf-test", MFD_CLOEXEC);
     if (fd < 0) return -1;
-    if (size && write(fd, table, size) != (ssize_t)size) { close(fd); return -1; }
+    if (size) {
+        size_t off = 0;
+        while (off < size) {
+            ssize_t w = write(fd, (const char *)table + off, size - off);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) { close(fd); return -1; }
+            off += (size_t)w;
+        }
+    }
     dfb_table(&f, NULL, fd, size);
     struct wl_array a = { nscan, nscan, (void *)scan }, b = { nrest, nrest, (void *)rest };
     dfb_tranche_formats(&f, NULL, &a); dfb_tranche_flags(&f, NULL, ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT); dfb_tranche_done(&f, NULL);

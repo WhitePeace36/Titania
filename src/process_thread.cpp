@@ -32,7 +32,11 @@ __attribute__((constructor)) static void process_thread_startup_init(void)
      * fails the kernel's default stays (50 us); too early for a trace */
     if (getenv("EAC_LAUNCHERDIR")) {
         int fd = open("/proc/self/timerslack_ns", O_WRONLY | O_CLOEXEC);
-        if (fd >= 0) { (void)!write(fd, "1000", 4); close(fd); }
+        if (fd >= 0) {
+            ssize_t w;
+            do { w = write(fd, "1000", 4); } while (w < 0 && errno == EINTR);
+            close(fd);
+        }
         return;
     }
     prctl(PR_SET_TIMERSLACK, 1000UL, 0, 0, 0);
@@ -361,7 +365,8 @@ int tt_process_is_32bit(HANDLE h)
     unsigned char hdr[5] = {};
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
-    ssize_t n = read(fd, hdr, 5);
+    ssize_t n;
+    do { n = read(fd, hdr, 5); } while (n < 0 && errno == EINTR);
     close(fd);
     if (n != 5 || tt_spawn_ended(h)) return -1;
     w = hdr[4] == 1 /* ELFCLASS32 */ ? 2 : 1;

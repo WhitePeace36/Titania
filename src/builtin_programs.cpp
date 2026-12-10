@@ -355,7 +355,8 @@ bool file_is_stub(const char *path, const char *file, bool dll)
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     std::vector<uint8_t> b(0x10000);
-    ssize_t r = pread(fd, b.data(), b.size(), 0);
+    ssize_t r;
+    do { r = pread(fd, b.data(), b.size(), 0); } while (r < 0 && errno == EINTR);
     close(fd);
     return r > 0 && stub_of(b.data(), (size_t)r, file, dll);
 }
@@ -373,7 +374,8 @@ bool write_file(const char *path, const std::vector<uint8_t> &want, const char *
         int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         if (fd < 0) return true;
         std::vector<uint8_t> have(want.size() + 0x10000);
-        ssize_t r = read(fd, have.data(), have.size());
+        ssize_t r;
+        do { r = read(fd, have.data(), have.size()); } while (r < 0 && errno == EINTR);
         close(fd);
         if (r == (ssize_t)want.size() && !memcmp(have.data(), want.data(), want.size())) return true;
         if (r < 0 || !stub_of(have.data(), (size_t)r, file, dll)) return true;
@@ -384,7 +386,14 @@ bool write_file(const char *path, const std::vector<uint8_t> &want, const char *
     unlink(tmp);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0755);
     if (fd < 0) return false;
-    bool ok = write(fd, want.data(), want.size()) == (ssize_t)want.size();
+    size_t off = 0;
+    while (off < want.size()) {
+        ssize_t w = write(fd, want.data() + off, want.size() - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    bool ok = off == want.size();
     if (close(fd)) ok = false;
     if (!ok) { unlink(tmp); return false; }
     if (!ours) return place_new(tmp, path);
@@ -417,7 +426,14 @@ bool write_missing(const char *path, const uint8_t *b, size_t n)
     unlink(tmp);
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0) return false;
-    bool ok = write(fd, b, n) == (ssize_t)n;
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = write(fd, b + off, n - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    bool ok = off == n;
     close(fd);
     return ok ? place_new(tmp, path) : (unlink(tmp), false);
 }
@@ -469,7 +485,8 @@ bool file_is_image(const char *path)
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     uint8_t b[0x200];
-    ssize_t r = pread(fd, b, sizeof b, 0);
+    ssize_t r;
+    do { r = pread(fd, b, sizeof b, 0); } while (r < 0 && errno == EINTR);
     close(fd);
     return r > 0 && image_nt_off(b, (size_t)r);
 }
@@ -489,7 +506,12 @@ bool write_image(const char *path, const std::vector<uint8_t> &want)
         if (fd < 0) return true;
         std::vector<uint8_t> have(want.size() + 1);
         size_t got = 0;
-        for (ssize_t r; got < have.size() && (r = read(fd, have.data() + got, have.size() - got)) > 0; ) got += (size_t)r;
+        while (got < have.size()) {
+            ssize_t r = read(fd, have.data() + got, have.size() - got);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
         close(fd);
         if (got == want.size() && !memcmp(have.data(), want.data(), want.size())) return true;
         static const uint8_t zero[0x1000] = {};
@@ -509,7 +531,15 @@ bool write_image(const char *path, const std::vector<uint8_t> &want)
     static const uint8_t zero[0x1000] = {};
     for (size_t at = 0; ok && at < want.size(); at += 0x1000) {
         size_t n = std::min<size_t>(0x1000, want.size() - at);
-        if (memcmp(want.data() + at, zero, n)) ok = pwrite(fd, want.data() + at, n, (off_t)at) == (ssize_t)n;
+        if (memcmp(want.data() + at, zero, n)) {
+            size_t off = 0;
+            while (off < n) {
+                ssize_t w = pwrite(fd, want.data() + at + off, n - off, (off_t)(at + off));
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) { ok = false; break; }
+                off += (size_t)w;
+            }
+        }
     }
     /* Avoid sequential per-file fsync() across ~125 generated prefix stubs: atomic temp+rename
      * keeps readers consistent, and any power-loss empty/partial file is regenerated above. */
@@ -542,7 +572,8 @@ void tt_builtin_programs_install(const char *prefix)
     if (key[0]) {
         int fd = open(stamp, O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
-            ssize_t r = read(fd, have, sizeof have - 1);
+            ssize_t r;
+            do { r = read(fd, have, sizeof have - 1); } while (r < 0 && errno == EINTR);
             close(fd);
             if (r > 0) { have[r] = 0; if (!strcmp(have, key)) return; }
         }
@@ -612,7 +643,8 @@ void tt_builtin_images_install(const char *prefix)
     if (key[0]) {
         int fd = open(stamp, O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
-            ssize_t r = read(fd, have, sizeof have - 1);
+            ssize_t r;
+            do { r = read(fd, have, sizeof have - 1); } while (r < 0 && errno == EINTR);
             close(fd);
             if (r > 0) { have[r] = 0; if (!strcmp(have, key)) return; }
         }

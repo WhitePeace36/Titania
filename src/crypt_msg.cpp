@@ -1165,7 +1165,12 @@ LONG tt_authenticode_check_file(const char *unix_path, const unsigned char *cons
         if (fstat(fd, &st) || st.st_size > (off_t)1 << 31) { close(fd); return (LONG)0x80092003; }
         f.resize((size_t)st.st_size);
         size_t got = 0;
-        while (got < f.size()) { ssize_t r = read(fd, f.data() + got, f.size() - got); if (r <= 0) break; got += (size_t)r; }
+        while (got < f.size()) {
+            ssize_t r = read(fd, f.data() + got, f.size() - got);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
         close(fd);
         if (got != f.size()) return (LONG)0x80092003;
     }

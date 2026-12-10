@@ -1670,7 +1670,8 @@ struct MapiMemoryStream final : IStream_ {
         ULONG got = 0;
         HRESULT hr = S_OK;
         if (fd_ >= 0) {
-            ssize_t r = pread(fd_, pv, cb, (off_t)pos_);
+            ssize_t r;
+            do { r = pread(fd_, pv, cb, (off_t)pos_); } while (r < 0 && errno == EINTR);
             if (r < 0) hr = (HRESULT)0x8003001E; /* STG_E_READFAULT */
             else if (r > 0) { got = (ULONG)r; pos_ += (size_t)r; }
         } else {
@@ -1692,7 +1693,8 @@ struct MapiMemoryStream final : IStream_ {
         ULONG put = 0;
         HRESULT hr = S_OK;
         if (fd_ >= 0) {
-            ssize_t w = pwrite(fd_, pv, cb, (off_t)pos_);
+            ssize_t w;
+            do { w = pwrite(fd_, pv, cb, (off_t)pos_); } while (w < 0 && errno == EINTR);
             if (w < 0) hr = (HRESULT)0x8003001D; /* STG_E_WRITEFAULT */
             else if (w > 0) { put = (ULONG)w; pos_ += (size_t)w; }
         } else {

@@ -23,7 +23,8 @@ struct pe_layout { uint32_t image_size, headers, align; uint64_t image_base; boo
 bool pe_layout_of(int fd, pe_layout *l, std::vector<uint8_t> &hdr)
 {
     hdr.assign(4096, 0);
-    ssize_t n = pread(fd, hdr.data(), hdr.size(), 0);
+    ssize_t n;
+    do { n = pread(fd, hdr.data(), hdr.size(), 0); } while (n < 0 && errno == EINTR);
     if (n < 0x40 || hdr[0] != 'M' || hdr[1] != 'Z') return false;
     uint32_t pe; memcpy(&pe, &hdr[0x3C], 4);
     /* the signature, the file header and the smallest optional header must lie in what was read (review 75 F2:
@@ -102,7 +103,9 @@ void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t
     uint16_t nsec, ohsize; memcpy(&nsec, &hdr[pe + 6], 2); memcpy(&ohsize, &hdr[pe + 20], 2);
     auto fill_image = [&](uint8_t *dst) -> bool {
         size_t hbytes = std::min<size_t>(std::max<size_t>(l.headers, (size_t)pe + 24 + ohsize + (size_t)nsec * 40), img_size);
-        if (pread(fd, dst, hbytes, 0) < 0) { *err = 30 /* ERROR_READ_FAULT */; return false; }
+        ssize_t r;
+        do { r = pread(fd, dst, hbytes, 0); } while (r < 0 && errno == EINTR);
+        if (r < 0) { *err = 30 /* ERROR_READ_FAULT */; return false; }
         const uint8_t *sh = hdr.data() + pe + 24 + ohsize;
         for (uint16_t i = 0; i < nsec; i++, sh += 40) {
             uint32_t vsize, va, rsize, rptr;
@@ -110,7 +113,8 @@ void *map_image_view(int fd, void *want, uint64_t off, SIZE_T req_len, uintptr_t
             uint32_t n = vsize ? std::min(vsize, rsize) : rsize;
             if (!rptr || !n || va >= img_size) continue;
             if (n > img_size - va) n = (uint32_t)(img_size - va);
-            if (pread(fd, dst + va, n, rptr) < 0) { *err = 30 /* ERROR_READ_FAULT */; return false; }
+            do { r = pread(fd, dst + va, n, rptr); } while (r < 0 && errno == EINTR);
+            if (r < 0) { *err = 30 /* ERROR_READ_FAULT */; return false; }
         }
         /* Windows/Wine contract: NtMapViewOfSection(SEC_IMAGE) maps the image at the alternate base
          * WITHOUT pre-relocating PE .reloc entries and returns STATUS_IMAGE_NOT_AT_BASE (0x40000003). */

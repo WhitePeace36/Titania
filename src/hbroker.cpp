@@ -895,7 +895,8 @@ uint64_t read_start(pid_t pid, bool *unknown = nullptr)
     int fd = open(p, O_RDONLY | O_CLOEXEC);
     if (unknown) *unknown = fd < 0 && shortage(errno);
     if (fd < 0) return 0;
-    ssize_t n = read(fd, buf, sizeof buf - 1);
+    ssize_t n;
+    do { n = read(fd, buf, sizeof buf - 1); } while (n < 0 && errno == EINTR);
     close(fd);
     if (n <= 0) return 0;
     buf[n] = 0;
@@ -985,7 +986,8 @@ bool tt_pid_alive(pid_t pid)
     snprintf(p, sizeof p, "/proc/%d/stat", (int)pid);
     int fd = open(p, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return shortage(errno);
-    ssize_t n = read(fd, buf, sizeof buf - 1);
+    ssize_t n;
+    do { n = read(fd, buf, sizeof buf - 1); } while (n < 0 && errno == EINTR);
     close(fd);
     if (n <= 0) return false;
     buf[n] = 0;
@@ -1007,7 +1009,12 @@ uint64_t tt_ns_cookie(void)
     uint64_t st1 = read_start(1);
     char boot[64] = "";
     int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) { ssize_t n = read(fd, boot, sizeof boot - 1); if (n > 0) boot[n] = 0; close(fd); }
+    if (fd >= 0) {
+        ssize_t n;
+        do { n = read(fd, boot, sizeof boot - 1); } while (n < 0 && errno == EINTR);
+        if (n > 0) boot[n] = 0;
+        close(fd);
+    }
     if (!st1 || !boot[0]) return 0;
     c = 0xcbf29ce484222325ull;
     for (const char *q = boot; *q; q++) { c ^= (uint8_t)*q; c *= 0x100000001b3ull; }
