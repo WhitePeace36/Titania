@@ -573,9 +573,9 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     if (o && o->u.file.pipe) return tt_pipe_io(h, o.get(), buf, n, nread, ov, false);   /* named pipe ends (pipe.cpp) */
     if (o && o->u.file.fd < 0) {
         extern bool tt_mailslot_any(void);
-        extern bool tt_mailslot_read_win32(tt_object *o, void *buf, DWORD n, DWORD *nread, BOOL *ok_out);
+        extern bool tt_mailslot_read_win32(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ov, BOOL *ok_out);
         BOOL mres = FALSE;
-        if (tt_mailslot_any() && tt_mailslot_read_win32(o.get(), buf, n, nread, &mres)) return mres;
+        if (tt_mailslot_any() && tt_mailslot_read_win32(o.get(), buf, n, nread, ov, &mres)) return mres;
     }
     if (fd < 0) return FALSE;
     if (o->u.file.sock) return tt_sock_file_io(o.get(), buf, n, nread, ov, false) == 1;
@@ -660,9 +660,9 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
     if (o->u.file.pipe) return tt_pipe_io(h, o.get(), (void *)buf, n, written, ov, true);   /* named pipe ends (pipe.cpp) */
     if (o->u.file.fd < 0) {
         extern bool tt_mailslot_any(void);
-        extern bool tt_mailslot_write_win32(tt_object *o, const void *buf, DWORD n, DWORD *written, BOOL *ok_out);
+        extern bool tt_mailslot_write_win32(tt_object *o, const void *buf, DWORD n, DWORD *written, void *ov, BOOL *ok_out);
         BOOL mres = FALSE;
-        if (tt_mailslot_any() && tt_mailslot_write_win32(o.get(), buf, n, written, &mres)) return mres;
+        if (tt_mailslot_any() && tt_mailslot_write_win32(o.get(), buf, n, written, ov, &mres)) return mres;
     }
     if (fd < 0) return FALSE;
     if (o->u.file.sock) return tt_sock_file_io(o.get(), (void *)buf, n, written, ov, true) == 1;

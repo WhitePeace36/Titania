@@ -27,6 +27,7 @@
 #include <deque>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits>
 #include <limits.h>
 #include <map>
 #include <new>
@@ -1127,6 +1128,12 @@ static WINAPI BOOL tt_BackupWrite(HANDLE hfile, BYTE *buf, DWORD to_write, DWORD
  *    ReadFile/WriteFile, NtReadFile/NtWriteFile, NtQuery/SetInformationFile.
  * ============================================================================ */
 
+struct mailslot_iosb {
+    union { NTSTATUS Status; void *Pointer; };
+    ULONG_PTR Information;
+};
+static_assert(sizeof(mailslot_iosb) == (TT_64 ? 16 : 8), "IO_STATUS_BLOCK ABI");
+
 struct mailslot_pending {
     void *buf;
     ULONG len;
@@ -1263,6 +1270,12 @@ void tt_mailslot_destroy_obj(tt_object *o)
         c->server_alive = false;
         cancelled.swap(c->pending_reads);
         for (auto &pr : cancelled) {
+            if (pr.iosb && tt_mem_writable(pr.iosb, sizeof(mailslot_iosb))) {
+                mailslot_iosb pio = {};
+                pio.Status = (NTSTATUS)0xC0000120; /* STATUS_CANCELLED */
+                pio.Information = 0;
+                memcpy(pr.iosb, &pio, sizeof pio);
+            }
             if (pr.slot_obj) {
                 tt_obj_lock(pr.slot_obj);
                 if (__atomic_sub_fetch(&pr.slot_obj->nt_busy, 1, __ATOMIC_ACQ_REL) == 0)
@@ -1338,12 +1351,6 @@ static HANDLE create_mailslot_common(const std::string &key, DWORD max_msg_size,
     return h;
 }
 
-struct mailslot_iosb {
-    union { NTSTATUS Status; void *Pointer; };
-    ULONG_PTR Information;
-};
-static_assert(sizeof(mailslot_iosb) == (TT_64 ? 16 : 8), "IO_STATUS_BLOCK ABI");
-
 } // namespace
 
 NTSTATUS tt_mailslot_create_nt(HANDLE *out, ULONG access, const std::u16string &name, ULONG oa_attrs,
@@ -1415,30 +1422,39 @@ static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_c
                                    DWORD *done, bool nt, void *iosb_ptr, tt_object *ev)
 {
     if (!mh->is_server) return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
+    if (nt && ev) tt_event_reset(ev);
     pthread_mutex_lock(&c->mu);
     if (c->msgs.empty()) {
         if (nt && c->async_server) {
-            if (ev) { tt_event_reset(ev); __atomic_add_fetch(&ev->refs, 1, __ATOMIC_ACQ_REL); }
+            if (ev) __atomic_add_fetch(&ev->refs, 1, __ATOMIC_ACQ_REL);
             __atomic_add_fetch(&o->nt_busy, 1, __ATOMIC_RELEASE);
             c->pending_reads.push_back({ buf, len, iosb_ptr, ev, o });
             pthread_mutex_unlock(&c->mu);
             return (NTSTATUS)0x00000103; /* STATUS_PENDING */
         }
         int64_t to = c->read_timeout;
-        if (to == -1) {
+        if (to == -1 || to == INT64_MIN) {
             while (c->msgs.empty() && c->server_alive)
                 pthread_cond_wait(&c->cv, &c->mu);
         } else if (to != 0) {
             uint64_t mag_100ns = (to < 0) ? (uint64_t)(-(to + 1)) + 1ull : (uint64_t)to;
-            uint64_t ns = mag_100ns * 100ull;
+            uint64_t add_sec = mag_100ns / 10000000ull;
+            uint64_t add_ns = (mag_100ns % 10000000ull) * 100ull;
             struct timespec dl;
             clock_gettime(CLOCK_MONOTONIC, &dl);
-            uint64_t total_ns = (uint64_t)dl.tv_nsec + (ns % 1000000000ull);
-            dl.tv_sec += (time_t)(ns / 1000000000ull + total_ns / 1000000000ull);
-            dl.tv_nsec = (long)(total_ns % 1000000000ull);
-            while (c->msgs.empty() && c->server_alive) {
-                int rc = pthread_cond_clockwait(&c->cv, &c->mu, CLOCK_MONOTONIC, &dl);
-                if (rc == ETIMEDOUT) break;
+            uint64_t total_ns = (uint64_t)dl.tv_nsec + add_ns;
+            add_sec += total_ns / 1000000000ull;
+            uint64_t max_sec = (uint64_t)std::numeric_limits<time_t>::max();
+            if ((uint64_t)dl.tv_sec >= max_sec || add_sec >= max_sec - (uint64_t)dl.tv_sec) {
+                while (c->msgs.empty() && c->server_alive)
+                    pthread_cond_wait(&c->cv, &c->mu);
+            } else {
+                dl.tv_sec = (time_t)((uint64_t)dl.tv_sec + add_sec);
+                dl.tv_nsec = (long)(total_ns % 1000000000ull);
+                while (c->msgs.empty() && c->server_alive) {
+                    int rc = pthread_cond_clockwait(&c->cv, &c->mu, CLOCK_MONOTONIC, &dl);
+                    if (rc != 0 && rc != EINTR) break;
+                }
             }
         }
     }
@@ -1480,8 +1496,9 @@ static NTSTATUS mailslot_write_core(mailslot_handle *mh, mailslot_core *c, const
         pthread_mutex_unlock(&c->mu);
         return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
     }
-    tt_object *wake_ev = nullptr;
-    if (!c->pending_reads.empty()) {
+    std::vector<tt_object *> wake_evs;
+    bool delivered = false;
+    while (!c->pending_reads.empty()) {
         mailslot_pending pr = c->pending_reads.front();
         c->pending_reads.pop_front();
         NTSTATUS pst = 0;
@@ -1490,9 +1507,8 @@ static NTSTATUS mailslot_write_core(mailslot_handle *mh, mailslot_core *c, const
             if (len && pr.buf && tt_mem_writable(pr.buf, len)) memcpy(pr.buf, buf, len);
             pst = 0;
             pinfo = len;
+            delivered = true;
         } else {
-            const BYTE *bp = (const BYTE *)buf;
-            c->msgs.emplace_back(bp, bp + len);
             pst = (NTSTATUS)0xC0000023; /* STATUS_BUFFER_TOO_SMALL */
             pinfo = 0;
         }
@@ -1508,14 +1524,16 @@ static NTSTATUS mailslot_write_core(mailslot_handle *mh, mailslot_core *c, const
                 tt_obj_wake_locked(pr.slot_obj);
             tt_obj_unlock(pr.slot_obj);
         }
-        wake_ev = pr.ev;
-    } else {
+        if (pr.ev) wake_evs.push_back(pr.ev);
+        if (delivered) break;
+    }
+    if (!delivered) {
         const BYTE *bp = (const BYTE *)buf;
         c->msgs.emplace_back(bp, bp + len);
         pthread_cond_signal(&c->cv);
     }
     pthread_mutex_unlock(&c->mu);
-    if (wake_ev) { tt_event_set(wake_ev); tt_object_release(wake_ev); }
+    for (tt_object *wev : wake_evs) { tt_event_set(wev); tt_object_release(wev); }
     if (done) *done = len;
     if (nt && iosb_ptr) {
         mailslot_iosb io = {};
@@ -1541,28 +1559,34 @@ static DWORD mailslot_nt_to_win32(NTSTATUS st)
 
 } // namespace
 
-bool tt_mailslot_read_win32(tt_object *o, void *buf, DWORD n, DWORD *nread, BOOL *ok_out)
+bool tt_mailslot_read_win32(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ov, BOOL *ok_out)
 {
     mailslot_core *c = nullptr;
     mailslot_handle *mh = mailslot_lookup(o, &c);
     if (!mh) return false;
-    NTSTATUS st = mailslot_read_core(o, mh, c, buf, n, nread, false, nullptr, nullptr);
+    if (ov) tt_overlapped_start(ov);
+    DWORD got = 0;
+    NTSTATUS st = mailslot_read_core(o, mh, c, buf, n, &got, false, nullptr, nullptr);
     mailslot_core_release(c);
-    if (st == 0) { *ok_out = TRUE; return true; }
+    if (ov) tt_overlapped_complete(o, ov, (DWORD)st, st == 0 ? got : 0, st == 0);
+    if (st == 0) { if (nread) *nread = got; *ok_out = TRUE; return true; }
     if (nread) *nread = 0;
     tt_set_last_error(mailslot_nt_to_win32(st));
     *ok_out = FALSE;
     return true;
 }
 
-bool tt_mailslot_write_win32(tt_object *o, const void *buf, DWORD n, DWORD *written, BOOL *ok_out)
+bool tt_mailslot_write_win32(tt_object *o, const void *buf, DWORD n, DWORD *written, void *ov, BOOL *ok_out)
 {
     mailslot_core *c = nullptr;
     mailslot_handle *mh = mailslot_lookup(o, &c);
     if (!mh) return false;
-    NTSTATUS st = mailslot_write_core(mh, c, buf, n, written, false, nullptr, nullptr);
+    if (ov) tt_overlapped_start(ov);
+    DWORD sent = 0;
+    NTSTATUS st = mailslot_write_core(mh, c, buf, n, &sent, false, nullptr, nullptr);
     mailslot_core_release(c);
-    if (st == 0) { *ok_out = TRUE; return true; }
+    if (ov) tt_overlapped_complete(o, ov, (DWORD)st, st == 0 ? sent : 0, st == 0);
+    if (st == 0) { if (written) *written = sent; *ok_out = TRUE; return true; }
     if (written) *written = 0;
     tt_set_last_error(mailslot_nt_to_win32(st));
     *ok_out = FALSE;
@@ -1699,6 +1723,11 @@ static WINAPI BOOL tt_SetMailslotInfo(HANDLE h, DWORD timeout)
     mailslot_handle *mh = o ? mailslot_lookup(o.get(), &c) : nullptr;
     if (!mh) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if (!mh->is_server) {
+        mailslot_core_release(c);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     pthread_mutex_lock(&c->mu);
