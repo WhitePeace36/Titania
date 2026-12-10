@@ -535,6 +535,8 @@ static WINAPI BOOL tt_CryptVerifyCertificateSignature(ULONG_PTR prov, DWORD enc,
 static BOOL hash_out(const EVP_MD *md, const BYTE *d, size_t n, BYTE *out, DWORD *len)
 {
     if (!len || (n && !d)) return fail(E_INVALIDARG_);
+    if (!tt_mem_writable(len, sizeof *len)) return fail(E_ACCESS_VIOLATION);
+    if (n && !tt_mem_readable(d, n)) return fail(E_ACCESS_VIOLATION);
     BYTE h[EVP_MAX_MD_SIZE]; unsigned l = 0;
     if (!md || EVP_Digest(d, n, h, &l, md, NULL) != 1) return fail(NTE_BAD_ALGID_);
     return put_bytes(h, l, out, len);
@@ -570,8 +572,10 @@ static WINAPI BOOL tt_CryptHashToBeSigned(ULONG_PTR prov, DWORD enc, const BYTE 
     (void)prov;
     if ((enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);
     if (!len) return fail(E_INVALIDARG_);
+    if (!tt_mem_writable(len, sizeof *len)) return fail(E_ACCESS_VIOLATION);
     if (!d && n) return fail(E_ACCESS_VIOLATION);
     if (!n || !d) return fail(E_ASN1_EOD);
+    if (!tt_mem_readable(d, n)) return fail(E_ACCESS_VIOLATION);
     tlv t, tbs, alg, sig, oid_tlv; DWORD err;
     if (!der_read(d, n, t, &err)) return fail(err);
     if (t.tag != 0x30) return fail(E_ASN1_BADTAG);
