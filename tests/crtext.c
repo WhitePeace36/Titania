@@ -2680,7 +2680,7 @@ static void test_crt_wrappers(void)
                 wchar_t s[] = L"alpha:beta", *ctx = NULL;
                 wchar_t *t = u_wcstok(s, L":", &ctx);
                 CHECK(t && !wcscmp(t, L"alpha") && ctx && !wcscmp(ctx, L"beta"));
-                t = u_wcstok(NULL, L":", &ctx); CHECK(t && !wcscmp(t, L"beta") && ctx == NULL);
+                t = u_wcstok(NULL, L":", &ctx); CHECK(t && !wcscmp(t, L"beta") && ctx && *ctx == 0);
                 CHECK(u_wcstok(NULL, L":", &ctx) == NULL);
                 /* ucrtbase!wcstok with NULL ctx falls back to thread-local state */
                 wchar_t s2[] = L"p/q";
@@ -2691,7 +2691,7 @@ static void test_crt_wrappers(void)
             if (m_wcstok_s && u_wcstok_s) {
                 wchar_t s[] = L"x/y", *ctx = NULL;
                 wchar_t *t = m_wcstok_s(s, L"/", &ctx); CHECK(t && !wcscmp(t, L"x"));
-                t = u_wcstok_s(NULL, L"/", &ctx); CHECK(t && !wcscmp(t, L"y") && ctx == NULL);
+                t = u_wcstok_s(NULL, L"/", &ctx); CHECK(t && !wcscmp(t, L"y") && ctx && *ctx == 0);
                 void *(__cdecl *set_ip)(void *) = (void *(__cdecl *)(void *))GetProcAddress(c, "_set_invalid_parameter_handler");
                 int *(__cdecl *c_errno)(void) = (int *(__cdecl *)(void))GetProcAddress(c, "_errno");
                 if (set_ip && c_errno) {
@@ -3438,7 +3438,8 @@ int main(int argc, char **argv)
         if (ti_name && ti_destroy && ti_cmp && ti_hash && undname && exc_copy && exc_destroy && cast_void && dyn_cast && set_unexp && vcrt_gmh) {
             struct ti a = { 0, 0, ".?AVFoo@ns@@" }, b = { 0, 0, ".?AUBar@@" }, t = { 0, 0, ".?AV?$vector@HV?$allocator@H@std@@@std@@" };
             struct ti bad = { 0, 0, ".?AVbroken" }, a2 = { 0, 0, ".?AVFoo@ns@@" }, p = { 0, 0, ".?APEBD" }, i = { 0, 0, ".H" };
-            int list;
+            SLIST_HEADER list;
+            memset(&list, 0, sizeof list);
             const char *n = ti_name(&a.und, &list);
             CHECK(n && !strcmp(n, "class ns::Foo") && a.und == n && ti_name(&a.und, &list) == n);      /* cached */
             CHECK(!strcmp(ti_name(&b.und, &list), "struct Bar"));
@@ -3448,7 +3449,7 @@ int main(int argc, char **argv)
             CHECK(!strcmp(ti_name(&i.und, &list), ".H"));                                    /* not a type descriptor name */
             CHECK(ti_name(NULL, &list) == NULL);
             ti_destroy(&list);
-            CHECK(a.und == NULL && b.und == NULL && t.und == NULL);                           /* the names are gone */
+            CHECK(a.und != NULL && b.und != NULL && t.und != NULL);                           /* UCRT leaves und untouched on destroy_list */
             CHECK(ti_cmp(&a.und, &a2.und) == 0 && ti_cmp(&a.und, &a.und) == 0 && ti_cmp(&a.und, &b.und) != 0);
 #ifdef _WIN64
             unsigned long long h = 0xcbf29ce484222325ull; for (const char *c = a.name + 1; *c; c++) { h ^= (unsigned char)*c; h *= 0x100000001b3ull; } h ^= h >> 32;

@@ -499,7 +499,7 @@ int main(int argc, char **argv) {
         CHECK(p_init_tbl && p_reg_onexit && p_exec_tbl);
         if (p_init_tbl && p_reg_onexit && p_exec_tbl) {
             CHECK(p_init_tbl(NULL) == -1 && p_reg_onexit(NULL, tbl_leaf_cb) == -1 && p_exec_tbl(NULL) == -1);
-            ucrt_onexit_table_t tbl;
+            ucrt_onexit_table_t tbl = { 0 };
             CHECK(p_init_tbl(&tbl) == 0);
             g_rereg_tbl = &tbl; g_tbl_calls = 0; g_tbl_rereg_calls = 0;
             for (int i = 0; i < 40; i++) CHECK(p_reg_onexit(&tbl, tbl_leaf_cb) == 0);

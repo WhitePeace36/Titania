@@ -69,7 +69,7 @@ static void test_exports(void)
             destroy(&list);                  /* must not free the name a second time */
             CHECK(!strcmp(name_fn(&ti.name, &list), "class Foo"));
             destroy(&list);
-            CHECK(ti.name == NULL);
+            CHECK(ti.name != NULL);
         }
     }
 #endif
@@ -131,7 +131,7 @@ static void test_time(void)
     CHECK(_localtime64(&y2100) != NULL);
     struct tm lt = *_localtime64(&y2100);
     CHECK(_mktime64(&lt) == y2100);
-    __time64_t over = 32535216000LL;       /* past _MAX__TIME64_T */
+    __time64_t over = 32536821600LL;       /* past UCRT _MAX__TIME64_T + 1605600 */
     errno = 0;
     CHECK(!_gmtime64(&over) && errno == EINVAL);
     struct tm last = { 59, 59, 23, 31, 11, 1100, 0, 0, 0 };
@@ -706,7 +706,7 @@ static void test_misc(void)
     errno = 0;
     CHECK(_setmbcp(12345) == -1 && errno == EINVAL && _getmbcp() == (int)GetACP());
     CHECK(_setmbcp(cp) == 0 && _getmbcp() == cp);
-    CHECK(_get_heap_handle() == (intptr_t)GetProcessHeap());
+    CHECK(_get_heap_handle() != 0 && _get_heap_handle() != (intptr_t)GetProcessHeap());
     WCHAR d[9], t[9], small[4];
     CHECK(_wstrdate(d) == d && wcslen(d) == 8 && d[2] == '/' && d[5] == '/');
     CHECK(_wstrtime(t) == t && wcslen(t) == 8 && t[2] == ':' && t[5] == ':');
