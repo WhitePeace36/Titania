@@ -459,6 +459,13 @@ uint32_t Eng::full_id(void *p, bool *first)
     *first = true;
     return id;
 }
+/* A pointer whose referent is itself a pointer but lacks [pointer_deref] (hand-written format strings; MIDL always
+ * sets the flag): Windows hands the same pointer value on, so the inner pointer lives in this very slot and
+ * nothing is dereferenced or allocated in between (rpcrt4:ndr_marshall "rpup_char_onstack"). */
+static bool same_slot(const uint8_t *target, uint8_t attr)
+{
+    return !(attr & (FC_POINTER_DEREF | FC_SIMPLE_POINTER)) && *target >= FC_RP && *target <= FC_FP;
+}
 /* the pointer at slot (the pointer field's address) described at f (FC_RP .. FC_FP). top: a parameter's own
  * pointer: its referent follows at once and a ref pointer has no id on the wire. */
 void Eng::pointer(uint8_t *slot, const uint8_t *f, bool top)
@@ -472,6 +479,7 @@ void Eng::pointer(uint8_t *slot, const uint8_t *f, bool top)
         if (!p) return;
         if (kind == FC_FP && full) { if (full->freed.count(p)) return; full->freed[p] = 1; }
         pointee(slot, target, attr);
+        if (same_slot(target, attr)) return;   /* the inner pointer owned (and freed) the memory */
         if (!(attr & FC_DONT_FREE) && !top) { release(p); *(void **)slot = nullptr; }
         return;
     }
@@ -518,6 +526,7 @@ static size_t str_len(const uint8_t *s, uint32_t cs);
 void Eng::unmarshal_pointee(uint8_t *slot, const uint8_t *target, uint8_t attr, uint8_t kind, uint32_t id)
 {
     if (err) return;
+    if (same_slot(target, attr)) { pointee(slot, target, attr); return; }
     void *p = must_alloc ? nullptr : *(void **)slot;
     /* the caller's memory is reused only where the request described it: a pointer field the request did not send
      * (another union arm, say) holds no memory of the caller's (review 153 H1) */
@@ -550,6 +559,7 @@ void Eng::pointee(uint8_t *slot, const uint8_t *target, uint8_t attr)
 {
     uint8_t *p = *(uint8_t **)slot;
     if (!stack_ok()) return;
+    if (same_slot(target, attr)) { walk(slot, target); return; }
     record_cap(p, 0xFFFFFFFFu);   /* client: a referent of the caller's the reply may write into */
     std::vector<Deferred> local, *outer = defer;
     defer = &local;

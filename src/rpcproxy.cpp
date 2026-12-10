@@ -218,7 +218,7 @@ WINAPI ULONG tt_rpc_ndr_cstd_buf2_Release(IRpcStubBuffer_ *This, IPSFactoryBuffe
 /* the dispatch-table entry of a delegating stub for the base interface's methods */
 WINAPI void tt_rpc_ndr_fwd_fn(IRpcStubBuffer_ *This, IRpcChannelBuffer_ *channel, void *msg, DWORD *phase)
 {
-    if (phase) *phase = 1;   /* STUB_CALL_SERVER */
+    (void)phase;   /* Windows leaves *pdwStubPhase alone: rpcrt4:cstub passes 0x12345678 */
     IRpcStubBuffer_ *base = This ? delegating(This)->base_stub : nullptr;
     HRESULT hr = base ? base->lpVtbl->Invoke(base, (RPCOLEMESSAGE_ *)msg, channel) : HR_PROCNUM_OUT_OF_RANGE;
     if (hr < 0) ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_builtin_lookup("kernel32", "RaiseException"))((DWORD)hr, 0, 0, nullptr);
