@@ -303,6 +303,22 @@ void tt_imm_on_text_input(const char16_t *preedit, int cbegin, int cend, const c
     /* in the order of input: text committed after a key that is still queued comes after that key */
     if (!tt_post_thread_call_input(w->thread, apply, e)) delete e;
 }
+/* the default IME window, when it exists, is not one of the program's */
+bool tt_imm_thread_has_window(void)
+{
+    DWORD tid = current_tid();
+    if (thread_disabled(tid)) return false;   /* (no IME there) */
+    HWND ime = nullptr;
+    { tt::ScopedLock l(imm_lock); auto it = ime_windows.find(tid); if (it != ime_windows.end()) ime = it->second; }
+    return tt_thread_has_window(ime);
+}
+/* user32: w is activated, on its own thread: IMM initialises COM there (misc.cpp) */
+void tt_imm_window_active(tt_window *w)
+{
+    if (!tt_com_imm_entered() && w->thread == tt_ensure_thread() && !thread_disabled(current_tid())) tt_com_imm_enter();
+}
+/* user32: one of the thread's windows is gone */
+void tt_imm_window_destroyed(void) { if (tt_com_imm_entered() && !tt_imm_thread_has_window()) tt_com_imm_leave(); }
 /* user32's SetFocus: WM_IME_SETCONTEXT to both windows; text-input follows the new focus */
 void tt_imm_focus_changed(HWND old_focus, HWND new_focus)
 {
@@ -311,6 +327,7 @@ void tt_imm_focus_changed(HWND old_focus, HWND new_focus)
     bool open = false;
     if (c) { tt::ScopedLock l(imm_lock); open = c->open; }
     tt_window *top = new_focus ? tt_window_get(api<HWND (WINAPI *)(HWND, UINT)>("user32", "GetAncestor")(new_focus, 2)) : nullptr;
+    if (tt_window *w = new_focus ? tt_window_get(new_focus) : nullptr) tt_imm_window_active(w);
     if (top) tt_wl_text_input_enable(top->wl, c && open && !thread_disabled(current_tid()));
     if (c) { send(new_focus, WM_IME_SETCONTEXT, TRUE, (LPARAM)ISC_SHOWUIALL); report_cursor(new_focus); }
 }
@@ -1483,8 +1500,9 @@ static WINAPI BOOL tt_ImmProcessKey(HWND hWnd, void *hKL, UINT vKey, LPARAM lKey
 
 static WINAPI BOOL tt_ImmSetActiveContext(HWND hWnd, void *himc, BOOL fFlag)
 {
-    (void)himc;
+    if (himc && fFlag && !ctx_of(himc)) { tt_set_last_error(6 /* ERROR_INVALID_HANDLE */); return FALSE; }
     if (hWnd && !tt_window_get(hWnd)) return FALSE;
+    tt_com_imm_enter();
     if (hWnd) send(hWnd, WM_IME_SETCONTEXT, fFlag ? 1 : 0, (LPARAM)ISC_SHOWUIALL);
     return TRUE;
 }

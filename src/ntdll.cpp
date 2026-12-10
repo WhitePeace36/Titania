@@ -5667,6 +5667,7 @@ void tt_thread_shutdown_detach(tt_thread *t)
     extern void tt_fls_thread_exit(tt_thread *t);
     tt_fls_thread_exit(t);
     tt_thread_attach_all(t, 3 /* DLL_THREAD_DETACH */);
+    { extern void tt_com_thread_exit(void); tt_com_thread_exit(); }   /* ole32's: the thread leaves its COM apartment */
 }
 static WINAPI void tt_LdrShutdownThread(void)
 {

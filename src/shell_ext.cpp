@@ -1264,40 +1264,6 @@ static WINAPI HRESULT tt_StringFromCLSID(const GUID *g, WCHAR **out)
     *out = s;
     return 0;
 }
-/* IInitializeSpy: registered and released via a mutex-protected table (never pointer-mangled cookies) */
-static pthread_mutex_t spy_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<std::pair<uint64_t, tt::IUnknown *>> init_spies;
-static uint64_t init_spy_next = 1;
-static WINAPI HRESULT tt_CoRegisterInitializeSpy(tt::IUnknown *spy, uint64_t *cookie)
-{
-    if (!spy || !cookie) return E_INVALIDARG_;
-    spy->AddRef();
-    uint64_t c;
-    {
-        tt::ScopedLock l(spy_lock);
-        c = init_spy_next++;
-        init_spies.push_back({ c, spy });
-    }
-    *cookie = c;
-    return 0;
-}
-static WINAPI HRESULT tt_CoRevokeInitializeSpy(uint64_t cookie)
-{
-    tt::IUnknown *spy = nullptr;
-    {
-        tt::ScopedLock l(spy_lock);
-        for (size_t i = 0; i < init_spies.size(); i++) {
-            if (init_spies[i].first == cookie) {
-                spy = init_spies[i].second;
-                init_spies.erase(init_spies.begin() + (long)i);
-                break;
-            }
-        }
-    }
-    if (!spy) return E_INVALIDARG_;
-    spy->Release();
-    return 0;
-}
 struct IForegroundTransfer_ : tt::IUnknown {
     virtual HRESULT WINAPI AllowForegroundTransfer(void *reserved) = 0;
 };
@@ -4028,7 +3994,7 @@ TT_EXPORTS("shell32", shell_ext,
     TT_X(SetCurrentProcessExplicitAppUserModelID), TT_X(GetCurrentProcessExplicitAppUserModelID))
 TT_EXPORTS("ole32", ole32_ext,
     TT_X(CoGetMalloc), TT_X(ReleaseStgMedium), TT_X(OleDuplicateData),
-    TT_X(StringFromCLSID), TT_X(CoRegisterInitializeSpy), TT_X(CoRevokeInitializeSpy), TT_X(CoAllowSetForegroundWindow),
+    TT_X(StringFromCLSID), TT_X(CoAllowSetForegroundWindow),
     TT_X(RoGetAgileReference))
 TT_EXPORTS("uxtheme", uxtheme,
     TT_X(OpenThemeData), TT_X(OpenThemeDataEx), TT_X(OpenThemeDataForDpi), TT_X(CloseThemeData), TT_X(IsThemeActive), TT_X(IsAppThemed), TT_X(SetWindowTheme),

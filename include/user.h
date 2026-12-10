@@ -322,6 +322,14 @@ void tt_wl_text_input_enable(struct tt_wl_window *ww, bool on);                 
 void tt_wl_text_input_cursor(struct tt_wl_window *ww, int x, int y, int w, int h);   /* surface coordinates */
 void tt_imm_on_text_input(const char16_t *preedit, int cbegin, int cend, const char16_t *commit, unsigned del_before, unsigned del_after);
 void tt_imm_focus_changed(HWND old_focus, HWND new_focus);
+/* IMM's implicit COM apartment (misc.cpp): a thread enters it as its first window is activated, leaves it with its last */
+void tt_imm_window_active(tt_window *w);
+void tt_imm_window_destroyed(void);
+bool tt_com_imm_entered(void);
+void tt_com_imm_enter(void);
+void tt_com_imm_leave(void);
+bool tt_imm_thread_has_window(void);
+bool tt_thread_has_window(HWND except);   /* user32_window.cpp: a window of the calling thread other than except */
 bool tt_window_set_popup(HWND h, HWND owner, bool on);   /* user32: a combo box list as an xdg_popup and back */
 /* OLE drag and drop (oledrag.cpp) over wl_data_device (wayland.cpp), with the clipboard's MIME mapping */
 std::vector<std::pair<UINT, std::string>> tt_clip_formats_of_mimes(const std::vector<std::string> &mimes);   /* format, MIME to read */

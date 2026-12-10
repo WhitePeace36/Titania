@@ -7,6 +7,7 @@
 #include <linux/fs.h>
 #include "hid.h"
 #include "com.h"
+#include "com_server.h"
 #include "com_moniker.h"
 #include "orpc.h"
 #include "istream.h"
@@ -496,10 +497,8 @@ void tt_ole_tls_cleanup(void *tls)
     TEB_FIELD(void *, TEB_ReservedForOle) = nullptr;
     free(cur);
 }
-static WINAPI LONG tt_CoInitializeEx(void *r, DWORD m)
+static LONG enter_apartment(int want, DWORD m)
 {
-    (void)r;
-    int want = (m & 2 /* COINIT_APARTMENTTHREADED */) ? APT_STA : APT_MTA;
     if (com_init) {
         if ((com_apt == APT_MTA) != (want == APT_MTA)) return (LONG)0x80010106;   /* RPC_E_CHANGED_MODE */
         com_init++;
@@ -507,7 +506,7 @@ static WINAPI LONG tt_CoInitializeEx(void *r, DWORD m)
         return S_FALSE;
     }
     com_init = 1;
-    if (want == APT_MTA) { com_apt = APT_MTA; __atomic_add_fetch(&mta_users, 1, __ATOMIC_ACQ_REL); }
+    if (want == APT_MTA) { com_apt = APT_MTA; tt_com_mta_usage(1); }
     else com_apt = __atomic_exchange_n(&main_sta_taken, true, __ATOMIC_ACQ_REL) ? APT_STA : APT_MAINSTA;
     if (OleTls *o = ole_tls(true)) {
         o->flags = (o->flags & ~(OLETLS_APARTMENTTHREADED | OLETLS_MULTITHREADED | OLETLS_DISABLE_OLE1DDE)) |
@@ -515,6 +514,84 @@ static WINAPI LONG tt_CoInitializeEx(void *r, DWORD m)
         o->com_inits = 1;
     }
     return S_OK;
+}
+/* IInitializeSpy: what a thread registered here is told about its CoInitializeEx and CoUninitialize calls */
+namespace tt_misc_com {
+struct IInitializeSpy : tt::IUnknown {
+    virtual HRESULT WINAPI PreInitialize(DWORD coinit, DWORD refs) = 0;
+    virtual HRESULT WINAPI PostInitialize(HRESULT hr, DWORD coinit, DWORD refs) = 0;
+    virtual HRESULT WINAPI PreUninitialize(DWORD refs) = 0;
+    virtual HRESULT WINAPI PostUninitialize(DWORD refs) = 0;
+};
+}
+using tt_misc_com::IInitializeSpy;
+TT_GUID(IID_IInitializeSpy, 0x00000034, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+struct init_spy { init_spy *next; DWORD id; IInitializeSpy *spy; };
+static __thread init_spy *init_spies;   /* the newest first */
+/* calls fn for each spy of a snapshot: a spy may register and revoke spies */
+template <class F> static void tell_spies(F fn)
+{
+    if (!init_spies) [[likely]] return;
+    std::vector<IInitializeSpy *> v;
+    for (init_spy *s = init_spies; s; s = s->next) { s->spy->AddRef(); v.push_back(s->spy); }
+    for (IInitializeSpy *s : v) { fn(s); s->Release(); }
+}
+static WINAPI HRESULT tt_CoRegisterInitializeSpy(tt::IUnknown *spy, uint64_t *cookie)
+{
+    if (!spy || !cookie) return E_INVALIDARG;
+    IInitializeSpy *s = nullptr;
+    HRESULT hr = spy->QueryInterface(IID_IInitializeSpy, (void **)&s);
+    if (hr < 0) return hr;
+    DWORD id = 0;   /* the lowest free one */
+    for (init_spy *e = init_spies; e;) if (e->id == id) { id++; e = init_spies; } else e = e->next;
+    init_spies = new init_spy{ init_spies, id, s };
+    *cookie = (uint64_t)(DWORD)syscall(SYS_gettid) << 32 | id;
+    return S_OK;
+}
+static WINAPI HRESULT tt_CoRevokeInitializeSpy(uint64_t cookie)
+{
+    if ((DWORD)(cookie >> 32) != (DWORD)syscall(SYS_gettid)) return E_INVALIDARG;   /* only its own thread's */
+    for (init_spy **p = &init_spies; *p; p = &(*p)->next) if ((*p)->id == (DWORD)cookie) {
+        init_spy *e = *p;
+        *p = e->next;
+        e->spy->Release();
+        delete e;
+        return S_OK;
+    }
+    return E_INVALIDARG;
+}
+/* The apartment IMM makes. On Windows the first window of a thread that gets the focus activates the thread's input
+ * context, and imm32 initialises COM as an STA on it: a program can create objects there without CoInitialize. The
+ * program does not notice: its first own CoInitialize still returns S_OK, CoInitializeEx(COINIT_MULTITHREADED) ends
+ * IMM's apartment and succeeds, and the apartment goes with the thread's last window. */
+enum : uint8_t { IMM_ENTERED = 1, IMM_CREATED = 2, IMM_CAN_FREE = 4 /* com_init still counts IMM's call */, IMM_BROKEN = 8 /* the MTA took over */ };
+static __thread uint8_t imm_apt;
+static WINAPI void tt_CoUninitialize(void);
+bool tt_com_imm_entered(void) { return imm_apt & IMM_ENTERED; }
+void tt_com_imm_leave(void)
+{
+    if ((imm_apt & (IMM_ENTERED | IMM_BROKEN)) != IMM_ENTERED) return;
+    bool uninit = (imm_apt & (IMM_CREATED | IMM_CAN_FREE)) == (IMM_CREATED | IMM_CAN_FREE);
+    imm_apt = 0;
+    if (uninit) tt_CoUninitialize();
+}
+static WINAPI LONG tt_CoInitializeEx(void *r, DWORD m)
+{
+    (void)r;
+    int want = (m & 2 /* COINIT_APARTMENTTHREADED */) ? APT_STA : APT_MTA;
+    tell_spies([&](IInitializeSpy *s) { s->PreInitialize(m, (DWORD)com_init); });
+    if ((imm_apt & IMM_CREATED) && want == APT_MTA && com_init == 1 && com_apt != APT_MTA) { tt_com_imm_leave(); imm_apt = IMM_BROKEN; }
+    LONG hr = enter_apartment(want, m);
+    if ((imm_apt & IMM_CREATED) && hr == S_FALSE && com_init == 2) hr = S_OK;
+    if (hr >= 0) imm_apt |= IMM_CAN_FREE;
+    tell_spies([&](IInitializeSpy *s) { hr = s->PostInitialize(hr, m, (DWORD)com_init); });
+    return hr;
+}
+void tt_com_imm_enter(void)
+{
+    if (imm_apt & (IMM_ENTERED | IMM_BROKEN)) return;
+    imm_apt |= IMM_ENTERED;
+    if (tt_CoInitializeEx(nullptr, 2) >= 0) imm_apt |= IMM_CREATED;
 }
 static WINAPI LONG tt_CoInitialize(void *r) { return tt_CoInitializeEx(r, 2); }
 void tt_com_revoke_apartment(long apt);                   /* com_runtime.cpp */
@@ -526,22 +603,43 @@ long tt_com_apartment(void)
     return com_init || __atomic_load_n(&mta_users, __ATOMIC_ACQUIRE) ? 0 : -1;
 }
 namespace { void reset_sta_context(); }
-static WINAPI void tt_CoUninitialize(void)
+static void leave_apartment(void)
 {
     if (!com_init) return;
     OleTls *o = ole_tls(false);
     if (o && o->com_inits) o->com_inits--;
     if (--com_init) return;
+    if (o) o->ole_inits = 0;   /* OleInitialize ends with the apartment */
     { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
     if (tt::IUnknown *mf = com_msg_filter) { com_msg_filter = nullptr; mf->Release(); }
     if (o) o->flags &= ~(OLETLS_APARTMENTTHREADED | OLETLS_MULTITHREADED | OLETLS_DISABLE_OLE1DDE);   /* the block stays, as on Windows */
-    if (com_apt == APT_MTA) { if (!__atomic_sub_fetch(&mta_users, 1, __ATOMIC_ACQ_REL)) tt_com_revoke_apartment(0); }
+    if (com_apt == APT_MTA) tt_com_mta_usage(-1);
     else {
         tt_com_revoke_apartment((long)syscall(SYS_gettid));
         if (com_apt == APT_MAINSTA) __atomic_store_n(&main_sta_taken, false, __ATOMIC_RELEASE);
         reset_sta_context();
     }
     com_apt = -1;
+}
+static WINAPI void tt_CoUninitialize(void)
+{
+    tell_spies([](IInitializeSpy *s) { s->PreUninitialize((DWORD)com_init); });
+    leave_apartment();
+    if (!com_init) imm_apt &= (uint8_t)~IMM_CAN_FREE;
+    else if (com_init == 1 && (imm_apt & IMM_CREATED) && !tt_imm_thread_has_window()) tt_com_imm_leave();
+    tell_spies([](IInitializeSpy *s) { s->PostUninitialize((DWORD)com_init); });
+}
+/* a thread that ends in an apartment leaves it, as ole32 does it at DLL_THREAD_DETACH: an MTA thread would keep the
+ * MTA for ever, and a later thread with its id would find its class registrations */
+void tt_com_thread_exit(void)
+{
+    imm_apt = 0;
+    if (com_init) { com_init = 1; leave_apartment(); }
+    while (init_spy *e = init_spies) { init_spies = e->next; e->spy->Release(); delete e; }
+}
+void tt_com_mta_usage(int d)
+{
+    if (!__atomic_add_fetch(&mta_users, d, __ATOMIC_ACQ_REL)) tt_com_revoke_apartment(0);
 }
 /* CoIncrementMTAUsage keeps the MTA alive for threads that never call CoInitializeEx */
 struct mta_cookie { DWORD magic; };
@@ -551,7 +649,7 @@ static WINAPI LONG tt_CoIncrementMTAUsage(void **cookie)
     mta_cookie *c = (mta_cookie *)tt_heap_alloc(sizeof *c, false);
     if (!c) return E_OUTOFMEMORY;
     c->magic = 0x4d544143;
-    __atomic_add_fetch(&mta_users, 1, __ATOMIC_ACQ_REL);
+    tt_com_mta_usage(1);
     *cookie = c;
     return S_OK;
 }
@@ -561,7 +659,7 @@ static WINAPI LONG tt_CoDecrementMTAUsage(void *cookie)
     if (!c || c->magic != 0x4d544143) return E_INVALIDARG;
     tt::kill_magic(c->magic);
     tt_heap_free(c);
-    if (!__atomic_sub_fetch(&mta_users, 1, __ATOMIC_ACQ_REL)) tt_com_revoke_apartment(0);
+    tt_com_mta_usage(-1);
     return S_OK;
 }
 /* the calling thread's apartment; an uninitialised thread is in the implicit MTA when one exists */
@@ -639,7 +737,7 @@ struct ComContext final : IComThreadingInfo_, IContextCallback_, IObjContext_ {
     {
         bool held = in_slot;
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) { delete this; return 0; }
+        if (!r) { if (apt) delete this; return 0; }   /* (a program's Release too many does not free the MTA's) */
         return (ULONG)r - held;
     }
     void leave_slot() { in_slot = false; Release(); }
@@ -670,7 +768,7 @@ struct ComContext final : IComThreadingInfo_, IContextCallback_, IObjContext_ {
         *type = a == APT_STA || a == APT_MAINSTA ? 1 /* THDTYPE_PROCESSMESSAGES */ : 0 /* THDTYPE_BLOCKMESSAGES */;
         return S_OK;
     }
-    HRESULT WINAPI GetCurrentLogicalThreadId(GUID *id) override { if (!id) return E_POINTER; *id = tt_com_logical_tid(); return S_OK; }
+    HRESULT WINAPI GetCurrentLogicalThreadId(GUID *id) override { if (!id) return E_INVALIDARG; *id = tt_com_logical_tid(); return S_OK; }
     HRESULT WINAPI SetCurrentLogicalThreadId(const GUID &id) override { tt_com_logical_tid() = id; return S_OK; }
 };
 ComContext mta_context(0);
@@ -713,12 +811,14 @@ HRESULT WINAPI ComContext::ContextCallback(HRESULT (WINAPI *cb)(void *), void *p
         HRESULT hr = orpc::call_sta(apt, ContextCall::run, &c);
         if (hr < 0) return hr;
     } else {   /* from an STA into the MTA: Windows calls on this thread, in the MTA for the time being */
-        int was = com_apt;
-        com_apt = APT_MTA;
-        __atomic_add_fetch(&mta_users, 1, __ATOMIC_ACQ_REL);
+        int was = com_apt, init = com_init;
+        uint8_t imm = imm_apt;
+        com_apt = APT_MTA; com_init = 1; imm_apt = 0;
+        tt_com_mta_usage(1);
         ContextCall::run(&c);
-        com_apt = was;
-        if (!__atomic_sub_fetch(&mta_users, 1, __ATOMIC_ACQ_REL)) tt_com_revoke_apartment(0);
+        bool in = com_init && com_apt == APT_MTA;   /* the callback may have called CoUninitialize */
+        com_apt = was; com_init = init; imm_apt = imm;
+        if (in) tt_com_mta_usage(-1);
     }
     return c.hr;
 }
@@ -1115,7 +1215,7 @@ static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID
 }
 
 TT_EXPORTS("ole32", ole32,
-    TT_X(CoInitializeEx), TT_X(CoInitialize), TT_X(CoUninitialize), TT_X(OleInitialize), TT_X(OleUninitialize),
+    TT_X(CoInitializeEx), TT_X(CoInitialize), TT_X(CoUninitialize), TT_X(CoRegisterInitializeSpy), TT_X(CoRevokeInitializeSpy), TT_X(OleInitialize), TT_X(OleUninitialize),
     TT_X(CoIncrementMTAUsage), TT_X(CoDecrementMTAUsage), TT_X(CoTaskMemAlloc), TT_X(CoTaskMemRealloc), TT_X(CoTaskMemFree), TT_X(CoCreateGuid),
     TT_X(StringFromGUID2), TT_X(CLSIDFromString), { "IIDFromString", (void *)tt_CLSIDFromString },
     TT_X(CoInitializeSecurity), TT_X(CoSetProxyBlanket), TT_X(CoRegisterMessageFilter), TT_X(CoGetCallContext), TT_X(CoImpersonateClient),

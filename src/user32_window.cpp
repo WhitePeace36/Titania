@@ -638,7 +638,14 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     win_unlink(w);
     pthread_mutex_unlock(&win_lock);
     tt_xwin_free(h);
+    tt_imm_window_destroyed();
     return TRUE;
+}
+bool tt_thread_has_window(HWND except)
+{
+    tt_thread *t = tt_ensure_thread();
+    FOR_WINDOWS(c) if (c->thread == t && !c->destroyed && !c->message_only && c->hwnd != except) return true;
+    return false;
 }
 WINAPI BOOL tt_user32::tt_DestroyWindow(HWND h)
 {
@@ -742,7 +749,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         bool focus = !(hooked(WH_CBT_) && focus_hwnd != h && call_hooks(WH_CBT_, HCBT_SETFOCUS_, (WPARAM)h, (LPARAM)focus_hwnd));
         if (focus && focus_hwnd && !tt_window_get(focus_hwnd)) tt_xembed_take_focus(focus_hwnd);   /* an embedded child of another process had it */
         set_active(w);
-        if (focus) focus_hwnd = h;
+        if (focus) { focus_hwnd = h; tt_imm_window_active(w); }
         if (!w->wl) tt_wnf_foreground(true);   /* no compositor to decide (with one, its keyboard focus does: tt_user_on_focus) */
         call_wndproc(w, WM_ACTIVATEAPP, TRUE, 0);
         call_wndproc(w, WM_NCACTIVATE, TRUE, 0);

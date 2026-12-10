@@ -562,7 +562,7 @@ static void focus_event(tt_window *w, bool focused)
         if (!back) queue_post(w->thread, keep, WM_SETFOCUS, 0, 0);
         /* a clip or hidden cursor set while inactive takes effect now (on the window's thread, which owns that state). Not
          * on deactivation: the compositor ends the constraint itself then, and an unlock from here would warp the pointer */
-        if (!tt_post_thread_call(w->thread, [](void *) { update_pointer_mode(); }, NULL))
+        if (!tt_post_thread_call(w->thread, [](void *p) { if (tt_window *a = tt_window_get((HWND)p)) tt_imm_window_active(a); update_pointer_mode(); }, w->hwnd))
             TT_TRACE("user32: focus pointer-mode update dropped (queue full)\n");
     }
     else {
