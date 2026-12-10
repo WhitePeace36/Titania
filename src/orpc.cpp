@@ -436,7 +436,14 @@ struct Drop { Export *e; };
 void drop_export_now(void *arg)
 {
     Export *e = (Export *)arg;
-    for (ExportItf *x : e->itfs) { if (x->stub) x->stub->Release(); x->itf->Release(); delete x; }
+    for (ExportItf *x : e->itfs) {
+        if (x->stub) {
+            ((void (WINAPI *)(tt::IUnknown *))(*(void ***)x->stub)[4])(x->stub); /* IRpcStubBuffer::Disconnect */
+            x->stub->Release();
+        }
+        x->itf->Release();
+        delete x;
+    }
     e->identity->Release();
     delete e;
 }
@@ -1220,6 +1227,7 @@ void exec_ndr(CallJob &j)
     if (j.idx < 3) { j.st = RPC_S_PROCNUM_OUT_OF_RANGE_; return; }
     /* references of the call's own: pinned under exp_lock, AddRef'd unlocked (apartment_ended waits for pins) */
     tt::IUnknown *stub = nullptr, *itf = nullptr;
+    bool disconnect_stub = false;
     pthread_t self = pthread_self();
     {
         tt::ScopedLock l(exp_lock);
@@ -1254,18 +1262,24 @@ void exec_ndr(CallJob &j)
         if (existing) {
             existing->AddRef();
             unpin_export(j.e, self);
+            ((void (WINAPI *)(tt::IUnknown *))(*(void ***)s)[4])(s); /* IRpcStubBuffer::Disconnect */
             s->Release();
             s->Release();
             stub = existing;
         } else {
-            if (release_extra) s->Release();
+            if (release_extra) { s->Release(); disconnect_stub = true; }
             stub = s;
         }
     }
     /* the request: NDR is aligned to 8 in memory (the message buffer's payload starts at a multiple of 8) */
     size_t n = (size_t)(r.e - r.p);
     void *req = ndr_buffer(n);
-    if (!req) { stub->Release(); j.st = E_OUTOFMEMORY; return; }
+    if (!req) {
+        if (disconnect_stub) ((void (WINAPI *)(tt::IUnknown *))(*(void ***)stub)[4])(stub);
+        stub->Release();
+        j.st = E_OUTOFMEMORY;
+        return;
+    }
     memcpy(req, r.p, n);
     r.p = r.e;
     RPCOLEMESSAGE_ msg = {};
@@ -1287,6 +1301,7 @@ void exec_ndr(CallJob &j)
     HRESULT hr = nia.hr;
     tt_com_call_client = outer;
     tt_com_call_impersonating = outer_imp;
+    if (disconnect_stub) ((void (WINAPI *)(tt::IUnknown *))(*(void ***)stub)[4])(stub);
     stub->Release();
     w.peer = j.client;
     if (hr >= 0) {

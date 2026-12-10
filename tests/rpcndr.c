@@ -961,6 +961,132 @@ static PROCESS_INFORMATION spawn(const char *exe, const char *args)
     return pi;
 }
 
+/* CStdStubBuffer2 binary layout, in-place proxy/stub vtable init, and Release semantics (rpcrt4:cstub) */
+static int g_cstub_rel_count, g_cstub_base_connect_count;
+static void *g_cstub_base_connect_seen;
+static const GUID IID_CstubPlain = { 0x6E310001, 0x1234, 0x4567, { 0x89,0xAB,0xCD,0xEF,0x01,0x23,0x45,0x67 } };
+static const GUID IID_CstubDeleg = { 0x6E310002, 0x1234, 0x4567, { 0x89,0xAB,0xCD,0xEF,0x01,0x23,0x45,0x67 } };
+static const GUID IID_CstubBase  = { 0x6E310003, 0x1234, 0x4567, { 0x89,0xAB,0xCD,0xEF,0x01,0x23,0x45,0x67 } };
+
+static HRESULT WINAPI cstub_srv_qi(IUnknown *This, REFIID iid, void **out) { *out = This; return S_OK; }
+static ULONG WINAPI cstub_srv_addref(IUnknown *This) { (void)This; return 2; }
+static ULONG WINAPI cstub_srv_release(IUnknown *This) { (void)This; g_cstub_rel_count++; return 0; }
+static IUnknownVtbl g_cstub_srv_vtbl = { cstub_srv_qi, cstub_srv_addref, cstub_srv_release };
+
+static HRESULT WINAPI cstub_base_connect(IRpcStubBuffer *This, IUnknown *obj)
+{
+    (void)This;
+    g_cstub_base_connect_count++;
+    g_cstub_base_connect_seen = *(void **)obj;
+    return S_OK;
+}
+static IRpcStubBufferVtbl g_cstub_fake_base_vtbl = {
+    NULL, NULL, NULL, cstub_base_connect, NULL, NULL, NULL, NULL, NULL, NULL
+};
+
+typedef struct { const void *pInfo; const GUID *piid; void *Vtbl[5]; } CstubProxyVtbl;
+typedef struct { const GUID *piid; const void *pServerInfo; ULONG DispatchTableCount; const void *pDispatchTable; } CstubStubHdr;
+typedef struct { CstubStubHdr header; IRpcStubBufferVtbl Vtbl; } CstubStubVtbl;
+typedef struct {
+    void *const *pProxyVtblList;
+    CstubStubVtbl *const *pStubVtblList;
+    const char *const *pNamesArray;
+    const GUID **pDelegatedIIDs;
+    void *pIIDLookupRtn;
+    USHORT TableSize, TableVersion;
+    const GUID **pAsyncIIDLookup;
+    LONG_PTR Filler2, Filler3, Filler4;
+} CstubProxyFileInfo;
+typedef struct { const void *lpVtbl; LONG RefCount; const CstubProxyFileInfo **pProxyFileList; LONG Filler1; } CstubPSFactory;
+
+static CstubPSFactory g_cstub_psf;
+static ULONG WINAPI cstub_plain_release(IRpcStubBuffer *This) {
+    typedef ULONG (WINAPI *rel_t)(IRpcStubBuffer *, IPSFactoryBuffer *);
+    HMODULE h = GetModuleHandleA("rpcrt4.dll");
+    return ((rel_t)GetProcAddress(h, "NdrCStdStubBuffer_Release"))(This, (IPSFactoryBuffer *)&g_cstub_psf);
+}
+static ULONG WINAPI cstub_deleg_release(IRpcStubBuffer *This) {
+    typedef ULONG (WINAPI *rel_t)(IRpcStubBuffer *, IPSFactoryBuffer *);
+    HMODULE h = GetModuleHandleA("rpcrt4.dll");
+    return ((rel_t)GetProcAddress(h, "NdrCStdStubBuffer2_Release"))(This, (IPSFactoryBuffer *)&g_cstub_psf);
+}
+
+static void test_cstub_layout(void)
+{
+    HMODULE rpcrt4 = LoadLibraryA("rpcrt4.dll");
+    CHECK(rpcrt4 != NULL);
+    if (!rpcrt4) return;
+    typedef HRESULT (WINAPI *gco_t)(REFCLSID, REFIID, void **, const CstubProxyFileInfo **, const GUID *, CstubPSFactory *);
+    gco_t gco = (gco_t)GetProcAddress(rpcrt4, "NdrDllGetClassObject");
+    CHECK(gco != NULL);
+    if (!gco) return;
+
+    static CstubProxyVtbl pv0 = { NULL, &IID_CstubPlain, { NULL, NULL, NULL, (void *)(LONG_PTR)-1, NULL } };
+    static CstubProxyVtbl pv1 = { NULL, &IID_CstubDeleg, { (void *)(uintptr_t)0x1234, (void *)(uintptr_t)0x1234, (void *)(uintptr_t)0x1234, NULL, NULL } };
+    static CstubStubVtbl sv0 = { { &IID_CstubPlain, NULL, 5, NULL }, { NULL, NULL, cstub_plain_release, NULL, NULL, NULL, NULL, NULL, NULL, NULL } };
+    static CstubStubVtbl sv1 = { { &IID_CstubDeleg, NULL, 5, NULL }, { NULL, NULL, cstub_deleg_release, NULL, NULL, NULL, NULL, NULL, NULL, NULL } };
+    static void *const pvl[2] = { &pv0, &pv1 };
+    static CstubStubVtbl *const svl[2] = { &sv0, &sv1 };
+    static const char *const names[2] = { "ICstubPlain", "ICstubDeleg" };
+    static const GUID *deleg_iids[2] = { NULL, &IID_CstubBase };
+    static const CstubProxyFileInfo pfi = { pvl, svl, names, deleg_iids, NULL, 2, 2, NULL, 0, 0, 0 };
+    static const CstubProxyFileInfo *pf_list[2] = { &pfi, NULL };
+
+    memset(&g_cstub_psf, 0, sizeof g_cstub_psf);
+    IPSFactoryBuffer *psf = NULL;
+    CHECK_EQ(gco(&IID_CstubPlain, &IID_IPSFactoryBuffer, (void **)&psf, pf_list, &IID_CstubPlain, &g_cstub_psf), S_OK);
+    CHECK(psf != NULL);
+    if (!psf) return;
+
+    /* 1. Stub vtable entries match rpcrt4 exports; delegating stub overrides Connect/Disconnect/CountRefs */
+    CHECK((void *)sv0.Vtbl.QueryInterface == (void *)GetProcAddress(rpcrt4, "CStdStubBuffer_QueryInterface"));
+    CHECK((void *)sv0.Vtbl.Connect == (void *)GetProcAddress(rpcrt4, "CStdStubBuffer_Connect"));
+    CHECK((void *)sv1.Vtbl.QueryInterface == (void *)GetProcAddress(rpcrt4, "CStdStubBuffer_QueryInterface"));
+    CHECK(sv1.Vtbl.Connect != NULL && (void *)sv1.Vtbl.Connect != (void *)GetProcAddress(rpcrt4, "CStdStubBuffer_Connect"));
+
+    /* 2. Proxy vtables patched in place; CreateProxy returns iface pointing straight at pv.Vtbl */
+    CHECK(pv1.Vtbl[0] == GetProcAddress(rpcrt4, "IUnknown_QueryInterface_Proxy"));
+    CHECK(pv1.Vtbl[1] == GetProcAddress(rpcrt4, "IUnknown_AddRef_Proxy"));
+    CHECK(pv1.Vtbl[2] == GetProcAddress(rpcrt4, "IUnknown_Release_Proxy"));
+    CHECK(pv0.Vtbl[3] != NULL && pv0.Vtbl[4] != NULL);
+    CHECK(pv1.Vtbl[3] != NULL && pv1.Vtbl[4] != NULL);
+
+    IRpcProxyBuffer *proxy = NULL;
+    IUnknown *iface = NULL;
+    CHECK_EQ(IPSFactoryBuffer_CreateProxy(psf, NULL, &IID_CstubPlain, &proxy, (void **)&iface), S_OK);
+    CHECK(*(void **)iface == (void *)pv0.Vtbl);
+    IUnknown_Release(iface);
+    IRpcProxyBuffer_Release(proxy);
+
+    /* 3. NdrCStdStubBuffer_Release does not call Disconnect */
+    IUnknownVtbl *srv_vtbl = &g_cstub_srv_vtbl;
+    IUnknown *srv = (IUnknown *)&srv_vtbl;
+    IRpcStubBuffer *stub0 = NULL;
+    CHECK_EQ(IPSFactoryBuffer_CreateStub(psf, &IID_CstubPlain, srv, &stub0), S_OK);
+    g_cstub_rel_count = 0;
+    IRpcStubBuffer_Release(stub0);
+    CHECK_EQ(g_cstub_rel_count, 0);
+
+    /* 4. CStdStubBuffer2 binary layout: ((void**)pstub)[-1] = base_stub, ((void**)pstub)[-2] = lpForwardingVtbl */
+    IRpcStubBuffer *stub1 = NULL;
+    CHECK_EQ(IPSFactoryBuffer_CreateStub(psf, &IID_CstubDeleg, srv, &stub1), S_OK);
+    IRpcStubBufferVtbl *fake_base_vtbl = &g_cstub_fake_base_vtbl;
+    void *orig_base = ((void **)stub1)[-1];
+    void *orig_fwd  = ((void **)stub1)[-2];
+    ((void **)stub1)[-1] = &fake_base_vtbl;
+    ((void **)stub1)[-2] = (void *)(uintptr_t)0xbeefcafe;
+    g_cstub_base_connect_count = 0;
+    g_cstub_base_connect_seen = NULL;
+    CHECK_EQ(IRpcStubBuffer_Connect(stub1, srv), S_OK);
+    CHECK_EQ(g_cstub_base_connect_count, 1);
+    CHECK(g_cstub_base_connect_seen == (void *)(uintptr_t)0xbeefcafe);
+    ((void **)stub1)[-1] = orig_base;
+    ((void **)stub1)[-2] = orig_fwd;
+    IRpcStubBuffer_Disconnect(stub1);
+    IRpcStubBuffer_Release(stub1);
+    IPSFactoryBuffer_Release(psf);
+}
+
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);   /* the failures before a crash */
@@ -994,7 +1120,7 @@ int main(int argc, char **argv)
     }
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
 
-    if (!cross) test_in_process();
+    if (!cross) { test_in_process(); test_cstub_layout(); }
 
     /* bug (stale endpoint mapper entries): a dead registrant's entry was used when its process id had been
      * reused (always so in a fresh pid namespace); registered first, so a lookup meets it before the server's */

@@ -92,9 +92,53 @@ void guid_text(const GUID &g, WCHAR *out)
 
 /* ================================================================== stubs */
 
-/* a stub for an interface whose base is not IUnknown: the base's methods go to the base's own stub */
-struct DelegatingStub { IRpcStubBuffer_ *base_stub; CStdStubBuffer_ stub; };
+/* a stub for an interface whose base is not IUnknown (Windows CStdStubBuffer2 binary layout):
+ *   ((void **)pstub)[-2] = lpForwardingVtbl (passed as IUnknown* to base_stub->Connect)
+ *   ((void **)pstub)[-1] = base_stub (base interface's IRpcStubBuffer*)
+ *   pstub                = CStdStubBuffer */
+struct DelegatingStub {
+    const void *const *lpForwardingVtbl;
+    IRpcStubBuffer_ *base_stub;
+    CStdStubBuffer_ stub;
+};
+static_assert(offsetof(DelegatingStub, base_stub) + sizeof(void *) == offsetof(DelegatingStub, stub), "CStdStubBuffer2 base_stub");
+static_assert(offsetof(DelegatingStub, lpForwardingVtbl) + 2 * sizeof(void *) == offsetof(DelegatingStub, stub), "CStdStubBuffer2 lpForwardingVtbl");
+static_assert(offsetof(DelegatingStub, stub) + offsetof(CStdStubBuffer_, pvServerObject) == (TT_64 ? 32 : 16), "tt_stub_fwd_entry");
 static DelegatingStub *delegating(IRpcStubBuffer_ *s) { return (DelegatingStub *)((char *)s - offsetof(DelegatingStub, stub)); }
+
+/* forwarding object vtable for CStdStubBuffer2: base_stub calls methods on &d->lpForwardingVtbl,
+ * which forward slots >= 3 to d->stub.pvServerObject with it as `this` */
+extern "C" char tt_stub_fwd_thunks[];
+#if TT_64
+asm(".text\n.p2align 4\n.globl tt_stub_fwd_thunks\ntt_stub_fwd_thunks:\n"
+    ".set i, 0\n.rept 1024\n.p2align 4\nmovl $i, %eax\njmp tt_stub_fwd_entry\n.set i, i+1\n.endr\n"
+    ".p2align 4\ntt_stub_fwd_entry:\n"
+    "movq 32(%rcx), %r10\ntestq %r10, %r10\njz 1f\nmovq %r10, %rcx\nmovq (%r10), %r10\njmp *(%r10,%rax,8)\n"
+    "1: jmp tt_ndr_fwd_none\n");
+#else
+asm(".text\n.p2align 4\n.globl tt_stub_fwd_thunks\ntt_stub_fwd_thunks:\n"
+    ".set i, 0\n.rept 1024\n.p2align 4\nmovl $i, %eax\njmp tt_stub_fwd_entry\n.set i, i+1\n.endr\n"
+    ".p2align 4\ntt_stub_fwd_entry:\n"
+    "movl 4(%esp), %ecx\nmovl 16(%ecx), %ecx\ntestl %ecx, %ecx\njz 1f\nmovl %ecx, 4(%esp)\nmovl (%ecx), %ecx\njmp *(%ecx,%eax,4)\n"
+    "1: jmp tt_ndr_fwd_none\n");
+#endif
+static WINAPI HRESULT stub_fwd_qi(tt::IUnknown *This, const GUID &, void **out) { if (!out) return E_POINTER; *out = This; return S_OK; }
+static WINAPI ULONG stub_fwd_addref(tt::IUnknown *) { return 1; }
+static WINAPI ULONG stub_fwd_release(tt::IUnknown *) { return 0; }
+static const void *const *get_stub_fwd_vtbl()
+{
+    static const struct StubFwdVtbl {
+        const void *slots[1024];
+        StubFwdVtbl()
+        {
+            slots[0] = (const void *)stub_fwd_qi;
+            slots[1] = (const void *)stub_fwd_addref;
+            slots[2] = (const void *)stub_fwd_release;
+            for (unsigned i = 3; i < 1024; i++) slots[i] = tt_stub_fwd_thunks + 16 * i;
+        }
+    } vtbl;
+    return vtbl.slots;
+}
 
 extern "C" {
 WINAPI HRESULT tt_rpc_cstd_buf_QueryInterface(IRpcStubBuffer_ *This, const GUID &iid, void **out)
@@ -196,7 +240,7 @@ WINAPI ULONG tt_rpc_ndr_cstd_buf_Release(IRpcStubBuffer_ *This, IPSFactoryBuffer
     CStdStubBuffer_ *s = (CStdStubBuffer_ *)This;
     LONG r = __atomic_sub_fetch(&s->RefCount, 1, __ATOMIC_ACQ_REL);
     if (!r) {
-        tt_rpc_cstd_buf_Disconnect(This);
+        /* Windows NdrCStdStubBuffer_Release does not call Disconnect (caller Disconnects first) */
         if (factory) factory->lpVtbl->Release(factory);
         free(s);
     }
@@ -208,7 +252,6 @@ WINAPI ULONG tt_rpc_ndr_cstd_buf2_Release(IRpcStubBuffer_ *This, IPSFactoryBuffe
     DelegatingStub *d = delegating(This);
     LONG r = __atomic_sub_fetch(&d->stub.RefCount, 1, __ATOMIC_ACQ_REL);
     if (!r) {
-        tt_rpc_cstd_buf_Disconnect(This);
         if (d->base_stub) d->base_stub->lpVtbl->Release(d->base_stub);
         if (factory) factory->lpVtbl->Release(factory);
         free(d);
@@ -229,7 +272,7 @@ static WINAPI HRESULT deleg_connect(IRpcStubBuffer_ *This, tt::IUnknown *server)
 {
     HRESULT hr = tt_rpc_cstd_buf_Connect(This, server);
     IRpcStubBuffer_ *base = delegating(This)->base_stub;
-    if (hr >= 0 && base) hr = base->lpVtbl->Connect(base, ((CStdStubBuffer_ *)This)->pvServerObject);
+    if (hr >= 0 && base) hr = base->lpVtbl->Connect(base, (tt::IUnknown *)&delegating(This)->lpForwardingVtbl);
     return hr;
 }
 static WINAPI void deleg_disconnect(IRpcStubBuffer_ *This)
@@ -243,12 +286,7 @@ static WINAPI ULONG deleg_countrefs(IRpcStubBuffer_ *This)
     IRpcStubBuffer_ *base = delegating(This)->base_stub;
     return tt_rpc_cstd_buf_CountRefs(This) + (base ? base->lpVtbl->CountRefs(base) : 0);
 }
-static const IRpcStubBufferVtbl_ std_stub_vtbl = { tt_rpc_cstd_buf_QueryInterface, tt_rpc_cstd_buf_AddRef, nullptr, tt_rpc_cstd_buf_Connect,
-    tt_rpc_cstd_buf_Disconnect, tt_rpc_cstd_buf_Invoke, tt_rpc_cstd_buf_IsIIDSupported, tt_rpc_cstd_buf_CountRefs,
-    tt_rpc_cstd_buf_DebugServerQueryInterface, tt_rpc_cstd_buf_DebugServerRelease };
-static const IRpcStubBufferVtbl_ deleg_stub_vtbl = { tt_rpc_cstd_buf_QueryInterface, tt_rpc_cstd_buf_AddRef, nullptr, deleg_connect,
-    deleg_disconnect, tt_rpc_cstd_buf_Invoke, tt_rpc_cstd_buf_IsIIDSupported, deleg_countrefs,
-    tt_rpc_cstd_buf_DebugServerQueryInterface, tt_rpc_cstd_buf_DebugServerRelease };
+/* stub vtable templates are filled dynamically from rpcrt4 exports inside init_factory */
 
 /* the stub of `iid` from the proxy/stub DLL registered for it (a delegating stub's base) */
 static HRESULT create_registered_stub(const GUID &iid, tt::IUnknown *server, IRpcStubBuffer_ **out)
@@ -296,29 +334,29 @@ WINAPI void stubless_unsupported(void)
 {
     ((void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_builtin_lookup("kernel32", "RaiseException"))(RPC_S_CANNOT_SUPPORT, 0, 0, nullptr);
 }
-/* the proxy vtable a stubless interface uses: allocated per StdProxy (not globally cached, so unloading
- * and reloading a proxy DLL never leaves stale pointers in a process-wide table) */
-void **stubless_vtable(void **vt, ULONG count, bool has_info, bool delegated, void ***owned_out)
+/* patch a proxy vtable in place during NdrDllGetClassObject (as Windows does, so callers see the
+ * populated vtable and CreateProxy's interface pointer points straight to it without a heap copy) */
+void patch_proxy_vtbl(void **vt, ULONG count, bool has_info, bool delegated, void *qi_exp, void *ar_exp, void *rel_exp)
 {
-    *owned_out = nullptr;
     void **methods = vt + 1;
-    bool stubless = false;
-    for (ULONG i = 3; i < count; i++) if (methods[i] == (void *)(LONG_PTR)-1 || !methods[i]) stubless = true;
-    if (!stubless) return methods;
-    if (count > 1024) return nullptr;
-    void **c = (void **)calloc(count + 2, sizeof(void *));
-    if (!c) return nullptr;
-    c[0] = has_info ? vt[-1] : nullptr;   /* MIDL_STUBLESS_PROXY_INFO */
-    c[1] = vt[0];                         /* the IID */
-    for (ULONG i = 0; i < count; i++) {
-        void *f = methods[i];
-        if (i >= 3 && f == (void *)(LONG_PTR)-1) f = has_info && vt[-1] ? tt_ndr_thunk(i) : (void *)stubless_unsupported;   /* no format: nothing to interpret */
-        if (i >= 3 && !f) f = delegated ? tt_ndr_fwd_thunk(i) : (void *)stubless_unsupported;   /* a base method: to the base's proxy */
-        if (!f) { free(c); return nullptr; }
-        c[2 + i] = f;
+    typedef BOOL (WINAPI *vp_t)(void *, SIZE_T, DWORD, DWORD *);
+    vp_t vp = (vp_t)tt_builtin_lookup("kernel32", "VirtualProtect");
+    DWORD old_prot = 0;
+    bool prot = vp && count && vp(methods, (SIZE_T)count * sizeof(void *), 0x04 /* PAGE_READWRITE */, &old_prot);
+    void *iunk[3] = { qi_exp, ar_exp, rel_exp };
+    for (ULONG i = 0; i < count && i < 3; i++) {
+        if (delegated || !methods[i] || methods[i] == (void *)(LONG_PTR)-1) methods[i] = iunk[i];
     }
-    *owned_out = c;
-    return c + 2;
+    for (ULONG i = 3; i < count; i++) {
+        void *f = methods[i];
+        if (f == (void *)(LONG_PTR)-1) {
+            methods[i] = (has_info && vt[-1] && i < 1024) ? tt_ndr_thunk(i) : (void *)stubless_unsupported;
+        } else if (!f) {
+            if (delegated) methods[i] = i < 1024 ? tt_ndr_fwd_thunk(i) : (void *)stubless_unsupported;
+            else methods[i] = (has_info && vt[-1] && i < 1024) ? tt_ndr_thunk(i) : (void *)stubless_unsupported;
+        }
+    }
+    if (prot && old_prot != 0x04) { DWORD dummy = 0; vp(methods, (SIZE_T)count * sizeof(void *), old_prot, &dummy); }
 }
 struct IRpcProxyBufferVtbl_ {
     HRESULT (WINAPI *QueryInterface)(void *, const GUID &, void **);
@@ -455,9 +493,16 @@ static WINAPI HRESULT psf_create_stub(IPSFactoryBuffer_ *This, const GUID &iid, 
     if (info->pDelegatedIIDs && info->pDelegatedIIDs[index]) {
         DelegatingStub *d = (DelegatingStub *)calloc(1, sizeof *d);
         if (!d) { if (obj) obj->Release(); return E_OUTOFMEMORY; }
+        d->lpForwardingVtbl = get_stub_fwd_vtbl();
+        d->stub.lpVtbl = &vt->Vtbl;
+        d->stub.RefCount = 1;
+        d->stub.pvServerObject = obj;
+        d->stub.pPSFactory = This;
         /* a base without a MIDL proxy/stub DLL (IDispatch of a dual interface: PSDispatch): no base stub, the client's
          * delegated proxy calls the base interface itself (review 153 H5) */
-        HRESULT hr = create_registered_stub(*info->pDelegatedIIDs[index], obj, &d->base_stub);
+        HRESULT hr = create_registered_stub(*info->pDelegatedIIDs[index],
+                                            obj ? (tt::IUnknown *)&d->lpForwardingVtbl : nullptr,
+                                            &d->base_stub);
         if (hr < 0) { TT_TRACE("rpcproxy: no stub for the base {%08x-...} (%08x): its methods go through it\n", info->pDelegatedIIDs[index]->d1, (unsigned)hr); d->base_stub = nullptr; }
         s = &d->stub;
     } else {
@@ -486,14 +531,24 @@ static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *ou
     if (*piid != iid) return RPC_E_UNEXPECTED_;
     ULONG count = info->pStubVtblList[index]->header.DispatchTableCount;
     bool delegated = info->pDelegatedIIDs && info->pDelegatedIIDs[index];
-    void **owned_vtbl = nullptr;
-    methods = stubless_vtable(vt, count, info->TableVersion > 1, delegated, &owned_vtbl);
-    if (!methods) return E_OUTOFMEMORY;
+    bool needs_patch = false;
+    for (ULONG i = 3; i < count; i++) if (methods[i] == (void *)(LONG_PTR)-1 || !methods[i]) { needs_patch = true; break; }
+    if (needs_patch) {
+        typedef HMODULE (WINAPI *gmha_t)(const char *);
+        typedef void *(WINAPI *gpa_t)(HMODULE, const char *);
+        HMODULE hm = ((gmha_t)tt_builtin_lookup("kernel32", "GetModuleHandleA"))("rpcrt4.dll");
+        gpa_t gpa = (gpa_t)tt_builtin_lookup("kernel32", "GetProcAddress");
+        auto exp = [&](const char *n, void *fb) -> void * { void *r = (hm && gpa) ? gpa(hm, n) : nullptr; return r ? r : fb; };
+        patch_proxy_vtbl(vt, count, info->TableVersion > 1, delegated,
+                         exp("IUnknown_QueryInterface_Proxy", (void *)tt_IUnknown_QueryInterface_Proxy),
+                         exp("IUnknown_AddRef_Proxy", (void *)tt_IUnknown_AddRef_Proxy),
+                         exp("IUnknown_Release_Proxy", (void *)tt_IUnknown_Release_Proxy));
+    }
     StdProxy *p = (StdProxy *)calloc(1, sizeof *p);
-    if (!p) { free(owned_vtbl); return E_OUTOFMEMORY; }
+    if (!p) return E_OUTOFMEMORY;
     p->lpVtbl = &proxy_vtbl;
     p->PVtbl = methods;
-    p->owned_vtbl = owned_vtbl;
+    p->owned_vtbl = nullptr;
     p->refs = 1;
     p->piid = piid;
     p->outer = outer ? outer : (tt::IUnknown *)p;
@@ -520,19 +575,67 @@ static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *ou
 }
 static const IPSFactoryBufferVtbl_ psf_vtbl = { psf_qi, psf_addref, psf_release, psf_create_proxy, psf_create_stub };
 
-/* the DLL's stub vtables leave the methods it does not define (all but Release when delegating) to us */
+/* the DLL's stub and proxy vtables leave unfilled methods to us: populate them with rpcrt4's exported
+ * entry points (synthetic PE thunks) so GetProcAddress comparisons and CreateProxy vtable pointers match Windows */
 static void init_factory(CStdPSFactoryBuffer_ *f, const ProxyFileInfo_ **list)
 {
     f->lpVtbl = &psf_vtbl;
     f->pProxyFileList = list;
-    for (; *list; list++)
+    typedef HMODULE (WINAPI *gmha_t)(const char *);
+    typedef HMODULE (WINAPI *lla_t)(const char *);
+    typedef void *(WINAPI *gpa_t)(HMODULE, const char *);
+    typedef BOOL (WINAPI *vp_t)(void *, SIZE_T, DWORD, DWORD *);
+    HMODULE hm = ((gmha_t)tt_builtin_lookup("kernel32", "GetModuleHandleA"))("rpcrt4.dll");
+    if (!hm) hm = ((lla_t)tt_builtin_lookup("kernel32", "LoadLibraryA"))("rpcrt4.dll");
+    gpa_t gpa = (gpa_t)tt_builtin_lookup("kernel32", "GetProcAddress");
+    vp_t vp = (vp_t)tt_builtin_lookup("kernel32", "VirtualProtect");
+    auto exp = [&](const char *n, void *fb) -> void * { void *r = (hm && gpa) ? gpa(hm, n) : nullptr; return r ? r : fb; };
+
+    void *std_exp[10] = {
+        exp("CStdStubBuffer_QueryInterface", (void *)tt_rpc_cstd_buf_QueryInterface),
+        exp("CStdStubBuffer_AddRef", (void *)tt_rpc_cstd_buf_AddRef),
+        nullptr,
+        exp("CStdStubBuffer_Connect", (void *)tt_rpc_cstd_buf_Connect),
+        exp("CStdStubBuffer_Disconnect", (void *)tt_rpc_cstd_buf_Disconnect),
+        exp("CStdStubBuffer_Invoke", (void *)tt_rpc_cstd_buf_Invoke),
+        exp("CStdStubBuffer_IsIIDSupported", (void *)tt_rpc_cstd_buf_IsIIDSupported),
+        exp("CStdStubBuffer_CountRefs", (void *)tt_rpc_cstd_buf_CountRefs),
+        exp("CStdStubBuffer_DebugServerQueryInterface", (void *)tt_rpc_cstd_buf_DebugServerQueryInterface),
+        exp("CStdStubBuffer_DebugServerRelease", (void *)tt_rpc_cstd_buf_DebugServerRelease),
+    };
+    void *deleg_exp[10] = {
+        std_exp[0], std_exp[1], nullptr,
+        (void *)deleg_connect, (void *)deleg_disconnect,
+        std_exp[5], std_exp[6],
+        (void *)deleg_countrefs,
+        std_exp[8], std_exp[9],
+    };
+    void *qi_exp  = exp("IUnknown_QueryInterface_Proxy", (void *)tt_IUnknown_QueryInterface_Proxy);
+    void *ar_exp  = exp("IUnknown_AddRef_Proxy", (void *)tt_IUnknown_AddRef_Proxy);
+    void *rel_exp = exp("IUnknown_Release_Proxy", (void *)tt_IUnknown_Release_Proxy);
+
+    for (; *list; list++) {
         for (int i = 0; i < (*list)->TableSize; i++) {
             bool deleg = (*list)->pDelegatedIIDs && (*list)->pDelegatedIIDs[i];
-            void **dst = (void **)&(*list)->pStubVtblList[i]->Vtbl;
-            void *const *src = (void *const *)(deleg ? &deleg_stub_vtbl : &std_stub_vtbl);
-            for (size_t k = 0; k < sizeof(IRpcStubBufferVtbl_) / sizeof(void *); k++)
-                if (!dst[k]) dst[k] = src[k];
+            if ((*list)->pStubVtblList && (*list)->pStubVtblList[i]) {
+                void **dst = (void **)&(*list)->pStubVtblList[i]->Vtbl;
+                void *const *src = deleg ? deleg_exp : std_exp;
+                DWORD old_prot = 0;
+                bool prot = vp && vp(dst, sizeof(IRpcStubBufferVtbl_), 0x04, &old_prot);
+                for (size_t k = 0; k < sizeof(IRpcStubBufferVtbl_) / sizeof(void *); k++)
+                    if (!dst[k]) dst[k] = src[k];
+                if (prot && old_prot != 0x04) { DWORD dummy = 0; vp(dst, sizeof(IRpcStubBufferVtbl_), old_prot, &dummy); }
+            }
+            if ((*list)->pProxyVtblList && (*list)->pProxyVtblList[i] &&
+                (*list)->pStubVtblList && (*list)->pStubVtblList[i]) {
+                void **vt = (void **)(*list)->pProxyVtblList[i];
+                bool has_info = (*list)->TableVersion > 1;
+                if (has_info) vt++;
+                ULONG count = (*list)->pStubVtblList[i]->header.DispatchTableCount;
+                patch_proxy_vtbl(vt, count, has_info, deleg, qi_exp, ar_exp, rel_exp);
+            }
         }
+    }
 }
 
 static WINAPI HRESULT tt_NdrDllGetClassObject(const GUID &clsid, const GUID &iid, void **out, const ProxyFileInfo_ **list, const GUID *dll_clsid,
