@@ -806,8 +806,16 @@ static void drop_input(const MSG *m)
         return;
     }
 }
+static inline bool msg_hwnd_valid(HWND h)
+{
+    return !h || thread_filter(h) || tt_window_get(h) || tt_xwin_owner(h, NULL);
+}
 static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND h, UINT a, UINT b, UINT flags)
 {
+    if (__builtin_expect(h != NULL, 0) && !msg_hwnd_valid(h)) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
     /* the program's structure is written last, without the queue lock: a wild pointer faults in the program instead
      * of leaving the lock taken for good (Wine user32:msg peeks with NULL) */
     MSG msg, *m = &msg;
@@ -832,19 +840,11 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND 
         return TRUE;
     }
 }
-static inline bool msg_hwnd_valid(HWND h)
-{
-    return !h || thread_filter(h) || tt_window_get(h) || tt_xwin_owner(h, NULL);
-}
 WINAPI TT_NOSP BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, UINT flags)
 {
-    if (__builtin_expect(h != NULL, 0) && !msg_hwnd_valid(h)) {
-        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-        return FALSE;
-    }
     tt_thread *me = tt_current();
     struct tt_msgq *q = me ? __atomic_load_n(&me->msgq, __ATOMIC_ACQUIRE) : NULL;
-    if (__builtin_expect(q && q != &dead_queue && !paint_batch, 1)) {
+    if (__builtin_expect(!h && q && q != &dead_queue && !paint_batch, 1)) {
         uint32_t qs = flags >> 16;
         uint32_t mask = qs ? qs : 0xFFFF;
         if (mask & QS_POSTMESSAGE_) mask |= QS_ALLPOSTMESSAGE_ | QS_TIMER_ | QS_HOTKEY_;
