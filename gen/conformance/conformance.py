@@ -231,7 +231,7 @@ def cmd_run(a):
             n[r['status']] += 1
             if why:
                 reg.append(key)
-                print('WORSE     %s: %s  %s' % (key, why, r['note']), flush=True)
+                print('%-9s %s: %s  %s' % ('WORSE' if old else 'NEW', key, why, r['note']), flush=True)
             elif better(old, r, fl):
                 fix.append(key)
                 print('better    %s: %s' % (key, better(old, r, fl)), flush=True)

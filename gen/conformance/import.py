@@ -8,7 +8,7 @@ Takes every dlls/*/tests and programs/*/tests, and what building them needs: the
 .spec files the import libraries are made of. Paths are Wine's. Wine's include/wine/test.h is left out:
 Titania's own (tests/conformance/include/wine/test.h) takes its place.
 """
-import os, re, shutil, subprocess, sys
+import filecmp, os, re, shutil, subprocess, sys
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -125,11 +125,15 @@ def main():
                     files.append(p)
                 else:
                     unresolved.add(name)
-    shutil.rmtree(DEST, ignore_errors=True)
-    for f in seen:
+    for where, _, names in os.walk(DEST):   # no longer there
+        for n in names:
+            if os.path.relpath(os.path.join(where, n), DEST) not in seen:
+                os.unlink(os.path.join(where, n))
+    for f in seen:      # only what changed, so that only that is compiled again
         to = os.path.join(DEST, f)
-        os.makedirs(os.path.dirname(to), exist_ok=True)
-        shutil.copyfile(os.path.join(wine, f), to)
+        if not (os.path.isfile(to) and filecmp.cmp(os.path.join(wine, f), to, shallow=False)):
+            os.makedirs(os.path.dirname(to), exist_ok=True)
+            shutil.copyfile(os.path.join(wine, f), to)
     with open(os.path.join(wine, 'VERSION')) as f:
         version = f.read().split()[-1]
     commit = subprocess.run(['git', '-C', wine, 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()

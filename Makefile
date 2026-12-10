@@ -946,6 +946,8 @@ check32-affected:
 CONFORMANCE := python3 -I gen/conformance/conformance.py
 CONFORMANCE_JOBS ?= $(or $(patsubst -j%,%,$(filter -j%,$(MAKEFLAGS))),4)
 CONFORMANCE_MAKE = $(MAKE) --no-print-directory -k -f $(BUILD)/conformance/rules.mk WIDL=$(WIDL)
+# brings the runtime up to date, but never starts a whole build of it
+CONFORMANCE_RUNTIME = if [ -x $(BUILD)/titania ]; then $(MAKE) --no-print-directory runtime > /dev/null; else echo "no $(BUILD)/titania: build it first"; exit 1; fi
 conformance-bins:
 	@mkdir -p $(BUILD)/conformance
 	@python3 -I gen/conformance/mk.py $(ARCH) $(BUILD)/conformance $(DLL)
@@ -955,7 +957,7 @@ ifeq ($(DLL),)
 	@echo 'make conformance DLL="ntdll user32" [UNIT=rtl] [ARCH=i386]; DLL=changed: what your change can affect; DLL=all: the whole suite (an hour)'
 	@exit 2
 else
-	@+$(MAKE) --no-print-directory runtime > /dev/null
+	@+$(CONFORMANCE_RUNTIME)
 	@+sel="$(if $(filter changed,$(DLL)),$$($(CONFORMANCE) select --base '$(BASE)'),$(DLL))" || exit 1; \
 	if [ -z "$$sel" ]; then echo "conformance: no test to run"; exit 0; fi; \
 	bins=$$(for s in $$sel; do echo "$${s%%:*}"; done | sort -u); \
@@ -968,7 +970,7 @@ conformance-doc:
 	@$(CONFORMANCE) table
 # which exports the tests call (docs/conformance/<dll>.txt): runs the tests of DLL (or all) with a call counter
 conformance-coverage:
-	@+$(MAKE) --no-print-directory runtime > /dev/null
+	@+$(CONFORMANCE_RUNTIME)
 	@+$(MAKE) --no-print-directory conformance-bins
 	@python3 -I gen/conformance/coverage.py run $(ARCH) $(BUILD) -j $(CONFORMANCE_JOBS) $(or $(DLL),all)
 	@python3 -I gen/conformance/coverage.py report $(ARCH) $(BUILD) $(filter-out all,$(DLL))
