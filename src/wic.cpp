@@ -1362,9 +1362,55 @@ typedef BOOL (WINAPI *readfile_fn)(HANDLE, void *, DWORD, DWORD *, void *);
 typedef BOOL (WINAPI *setfp_fn)(HANDLE, int64_t, int64_t *, DWORD);
 typedef BOOL (WINAPI *getfs_fn)(HANDLE, int64_t *);
 
-class Factory final : public tt::Com<Factory, IWICImagingFactory2_> {
+class Factory final : public tt::Com<Factory, IWICComponentFactory_> {
 public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICImagingFactory, &IID_IWICImagingFactory2 }); }
+    struct Factory2Sub final : IWICImagingFactory2_ {
+        Factory *outer;
+        explicit Factory2Sub(Factory *o) : outer(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return outer->QueryInterface(iid, o); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI CreateDecoderFromFilename(const WCHAR *a, const GUID *b, DWORD c, DWORD d, IWICBitmapDecoder_ **e) override { return outer->CreateDecoderFromFilename(a, b, c, d, e); }
+        HRESULT WINAPI CreateDecoderFromStream(IStream_ *a, const GUID *b, DWORD c, IWICBitmapDecoder_ **d) override { return outer->CreateDecoderFromStream(a, b, c, d); }
+        HRESULT WINAPI CreateDecoderFromFileHandle(ULONG_PTR a, const GUID *b, DWORD c, IWICBitmapDecoder_ **d) override { return outer->CreateDecoderFromFileHandle(a, b, c, d); }
+        HRESULT WINAPI CreateComponentInfo(const GUID *a, IWICComponentInfo_ **b) override { return outer->CreateComponentInfo(a, b); }
+        HRESULT WINAPI CreateDecoder(const GUID *a, const GUID *b, IWICBitmapDecoder_ **c) override { return outer->CreateDecoder(a, b, c); }
+        HRESULT WINAPI CreateEncoder(const GUID *a, const GUID *b, IWICBitmapEncoder_ **c) override { return outer->CreateEncoder(a, b, c); }
+        HRESULT WINAPI CreatePalette(IWICPalette_ **a) override { return outer->CreatePalette(a); }
+        HRESULT WINAPI CreateFormatConverter(IWICFormatConverter_ **a) override { return outer->CreateFormatConverter(a); }
+        HRESULT WINAPI CreateBitmapScaler(IWICBitmapScaler_ **a) override { return outer->CreateBitmapScaler(a); }
+        HRESULT WINAPI CreateBitmapClipper(IWICBitmapClipper_ **a) override { return outer->CreateBitmapClipper(a); }
+        HRESULT WINAPI CreateBitmapFlipRotator(IWICBitmapFlipRotator_ **a) override { return outer->CreateBitmapFlipRotator(a); }
+        HRESULT WINAPI CreateStream(IWICStream_ **a) override { return outer->CreateStream(a); }
+        HRESULT WINAPI CreateColorContext(IWICColorContext_ **a) override { return outer->CreateColorContext(a); }
+        HRESULT WINAPI CreateColorTransformer(IWICColorTransform_ **a) override { return outer->CreateColorTransformer(a); }
+        HRESULT WINAPI CreateBitmap(UINT a, UINT b, const GUID *c, DWORD d, IWICBitmap_ **e) override { return outer->CreateBitmap(a, b, c, d, e); }
+        HRESULT WINAPI CreateBitmapFromSource(IWICBitmapSource_ *a, DWORD b, IWICBitmap_ **c) override { return outer->CreateBitmapFromSource(a, b, c); }
+        HRESULT WINAPI CreateBitmapFromSourceRect(IWICBitmapSource_ *a, UINT b, UINT c, UINT d, UINT e, IWICBitmap_ **f) override { return outer->CreateBitmapFromSourceRect(a, b, c, d, e, f); }
+        HRESULT WINAPI CreateBitmapFromMemory(UINT a, UINT b, const GUID *c, UINT d, UINT e, BYTE *f, IWICBitmap_ **g) override { return outer->CreateBitmapFromMemory(a, b, c, d, e, f, g); }
+        HRESULT WINAPI CreateBitmapFromHBITMAP(HANDLE a, HANDLE b, DWORD c, IWICBitmap_ **d) override { return outer->CreateBitmapFromHBITMAP(a, b, c, d); }
+        HRESULT WINAPI CreateBitmapFromHICON(HICON a, IWICBitmap_ **b) override { return outer->CreateBitmapFromHICON(a, b); }
+        HRESULT WINAPI CreateComponentEnumerator(DWORD a, DWORD b, IEnumUnknown_ **c) override { return outer->CreateComponentEnumerator(a, b, c); }
+        HRESULT WINAPI CreateFastMetadataEncoderFromDecoder(IWICBitmapDecoder_ *a, IWICFastMetadataEncoder_ **b) override { return outer->CreateFastMetadataEncoderFromDecoder(a, b); }
+        HRESULT WINAPI CreateFastMetadataEncoderFromFrameDecode(IWICBitmapFrameDecode_ *a, IWICFastMetadataEncoder_ **b) override { return outer->CreateFastMetadataEncoderFromFrameDecode(a, b); }
+        HRESULT WINAPI CreateQueryWriter(const GUID *a, const GUID *b, IWICMetadataQueryWriter_ **c) override { return outer->CreateQueryWriter(a, b, c); }
+        HRESULT WINAPI CreateQueryWriterFromReader(IWICMetadataQueryReader_ *a, const GUID *b, IWICMetadataQueryWriter_ **c) override { return outer->CreateQueryWriterFromReader(a, b, c); }
+        HRESULT WINAPI CreateImageEncoder(tt::IUnknown *device, tt::IUnknown **e) override
+        {
+            if (!device || !e) return E_INVALIDARG;
+            *e = nullptr;
+            return WINCODEC_ERR_UNSUPPORTEDOPERATION;   /* needs Direct2D */
+        }
+    };
+    Factory2Sub fac2{this};
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
+    {
+        if (!o) return E_POINTER;
+        if (iid == IID_IWICImagingFactory2) {
+            AddRef(); *o = static_cast<IWICImagingFactory2_ *>(&fac2); return S_OK;
+        }
+        return qi(iid, o, { &IID_IWICImagingFactory, &IID_IWICComponentFactory });
+    }
     HRESULT WINAPI CreateDecoderFromFilename(const WCHAR *name, const GUID *vendor, DWORD access, DWORD opt, IWICBitmapDecoder_ **d) override
     {
         if (!name || !d) return E_INVALIDARG;
@@ -1584,6 +1630,8 @@ public:
             IWICComponentInfo_ *info;
             if (wic_create_component_info(CLSID_WICDefaultFormatConverter, &info) == S_OK) items.push_back(info);
         }
+        if (types & (WICMetadataReader | WICMetadataWriter))
+            wic_enum_metadata_handlers(types, items);
         if (types & WICPixelFormat) {
             const wic_pf *pfs = wic_pf_list(&n);
             for (size_t i = 1; i < n; i++) {
@@ -1632,11 +1680,33 @@ public:
         *w = qw;
         return S_OK;
     }
-    HRESULT WINAPI CreateImageEncoder(tt::IUnknown *device, tt::IUnknown **e) override
+    HRESULT WINAPI CreateMetadataReader(const GUID *fmt, const GUID *vendor, DWORD opts, IStream_ *s, IWICMetadataReader_ **r) override
     {
-        if (!device || !e) return E_INVALIDARG;
-        *e = nullptr;
-        return WINCODEC_ERR_UNSUPPORTEDOPERATION;   /* needs Direct2D */
+        return wic_create_metadata_reader(fmt, vendor, opts, s, r);
+    }
+    HRESULT WINAPI CreateMetadataReaderFromContainer(const GUID *fmt, const GUID *vendor, DWORD opts, IStream_ *s, IWICMetadataReader_ **r) override
+    {
+        return wic_create_metadata_reader_from_container(fmt, vendor, opts, s, r);
+    }
+    HRESULT WINAPI CreateMetadataWriter(const GUID *fmt, const GUID *vendor, DWORD opts, IWICMetadataWriter_ **w) override
+    {
+        return wic_create_metadata_writer(fmt, vendor, opts, w);
+    }
+    HRESULT WINAPI CreateMetadataWriterFromReader(IWICMetadataReader_ *r, const GUID *vendor, IWICMetadataWriter_ **w) override
+    {
+        return wic_create_metadata_writer_from_reader(r, vendor, w);
+    }
+    HRESULT WINAPI CreateQueryReaderFromBlockReader(IWICMetadataBlockReader_ *br, IWICMetadataQueryReader_ **qr) override
+    {
+        return wic_query_reader_from_block_reader(br, qr);
+    }
+    HRESULT WINAPI CreateQueryWriterFromBlockWriter(IWICMetadataBlockWriter_ *bw, IWICMetadataQueryWriter_ **qw) override
+    {
+        return wic_query_writer_from_block_writer(bw, qw);
+    }
+    HRESULT WINAPI CreateEncoderPropertyBag(PROPBAG2_ *opts, UINT count, IPropertyBag2_ **bag) override
+    {
+        return wic_create_property_bag_from_pb2(opts, count, bag);
     }
 };
 
@@ -1656,7 +1726,7 @@ HRESULT create_converter_class(const GUID &iid, void **out)
 }
 }
 
-HRESULT wic_create_factory(IWICImagingFactory2_ **out) { return create_factory(IID_IWICImagingFactory, (void **)out); }
+HRESULT wic_create_factory(IWICImagingFactory2_ **out) { return create_factory(IID_IWICImagingFactory2, (void **)out); }
 
 TT_COM_CLASS(wic_factory, CLSID_WICImagingFactory, create_factory)
 TT_COM_CLASS(wic_factory2, CLSID_WICImagingFactory2, create_factory)
@@ -1664,7 +1734,7 @@ TT_COM_CLASS(wic_converter, CLSID_WICDefaultFormatConverter, create_converter_cl
 TT_COM_CLASS(wic_converter_hc, CLSID_WICFormatConverterHighColor, create_converter_class)
 
 /* ===================================================================== exports */
-static WINAPI HRESULT tt_WICCreateImagingFactory_Proxy(UINT sdk, IWICImagingFactory2_ **out)
+static WINAPI HRESULT tt_WICCreateImagingFactory_Proxy(UINT sdk, IWICImagingFactory_ **out)
 {
     (void)sdk;
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;

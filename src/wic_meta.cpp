@@ -7,6 +7,7 @@
  */
 #include "wic.h"
 #include "nls.h"
+#include "com_server.h"
 #include <algorithm>
 #include <wctype.h>
 
@@ -275,14 +276,167 @@ public:
     }
 };
 
-class MetaReader final : public tt::Com<MetaReader, IWICMetadataReader_> {
+class MetaReader final : public tt::Com<MetaReader, IWICMetadataWriter_> {
 public:
-    GUID fmt;
+    struct PersistSub final : IWICPersistStream_ {
+        MetaReader *outer;
+        explicit PersistSub(MetaReader *o) : outer(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return outer->QueryInterface(iid, o); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetClassID(GUID *c) override { if (!c) return E_INVALIDARG; *c = outer->clsid; return S_OK; }
+        HRESULT WINAPI IsDirty() override { return S_FALSE; }
+        HRESULT WINAPI Load(IStream_ *s) override { return LoadEx(s, nullptr, 0); }
+        HRESULT WINAPI Save(IStream_ *s, BOOL clear) override { return SaveEx(s, 0, clear); }
+        HRESULT WINAPI GetSizeMax(uint64_t *sz) override { if (!sz) return E_INVALIDARG; *sz = 0; return S_OK; }
+        HRESULT WINAPI LoadEx(IStream_ *s, const GUID *vendor, DWORD opts) override { return outer->load_stream(s, vendor, opts); }
+        HRESULT WINAPI SaveEx(IStream_ *s, DWORD opts, BOOL clear) override { (void)s; (void)opts; (void)clear; return S_OK; }
+    };
+    struct StreamProvSub final : IWICStreamProvider_ {
+        MetaReader *outer;
+        explicit StreamProvSub(MetaReader *o) : outer(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return outer->QueryInterface(iid, o); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetStream(IStream_ **s) override
+        {
+            if (!s) return E_INVALIDARG;
+            *s = nullptr;
+            if (!outer->stream) return WINCODEC_ERR_STREAMNOTAVAILABLE;
+            outer->stream->AddRef(); *s = outer->stream;
+            return S_OK;
+        }
+        HRESULT WINAPI GetPersistOptions(DWORD *opts) override
+        {
+            if (!opts) return E_INVALIDARG;
+            *opts = outer->persist_opts;
+            return S_OK;
+        }
+        HRESULT WINAPI GetPreferredVendorGUID(GUID *g) override
+        {
+            if (!g) return E_INVALIDARG;
+            *g = outer->vendor;
+            return S_OK;
+        }
+        HRESULT WINAPI RefreshStream() override { return S_OK; }
+    };
+    PersistSub persist{this};
+    StreamProvSub stream_prov{this};
+    GUID fmt = {};
+    GUID clsid = {};
+    bool has_clsid = false;
+    bool is_writer = false;
+    IStream_ *stream = nullptr;
+    DWORD persist_opts = 0;
+    GUID vendor = {};
     std::vector<wic_item> items;
-    ~MetaReader() { for (auto &i : items) { wic_pv_clear(&i.schema); wic_pv_clear(&i.id); wic_pv_clear(&i.value); } }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICMetadataReader }); }
+    ~MetaReader()
+    {
+        if (stream) stream->Release();
+        for (auto &i : items) { wic_pv_clear(&i.schema); wic_pv_clear(&i.id); wic_pv_clear(&i.value); }
+    }
+    void clear_items()
+    {
+        for (auto &i : items) { wic_pv_clear(&i.schema); wic_pv_clear(&i.id); wic_pv_clear(&i.value); }
+        items.clear();
+    }
+    HRESULT load_stream(IStream_ *s, const GUID *pv, DWORD opts)
+    {
+        if (!s) return E_INVALIDARG;
+        s->AddRef();
+        if (stream) stream->Release();
+        stream = s;
+        persist_opts = opts;
+        vendor = pv ? *pv : GUID{};
+        clear_items();
+        /* Read from current stream position up to 16 MiB cap (untrusted input) */
+        std::vector<BYTE> buf;
+        BYTE tmp[4096];
+        constexpr size_t kMaxMetaBytes = 16u << 20;
+        for (;;) {
+            ULONG got = 0;
+            HRESULT hr = s->Read(tmp, sizeof tmp, &got);
+            if (FAILED(hr) || !got) break;
+            if (got > sizeof tmp) got = sizeof tmp;
+            size_t take = std::min<size_t>(got, kMaxMetaBytes - buf.size());
+            buf.insert(buf.end(), tmp, tmp + take);
+            if (buf.size() >= kMaxMetaBytes || hr == S_FALSE) break;
+        }
+        const BYTE *p = buf.data(); size_t n = buf.size();
+        auto be32 = [](const BYTE *q) -> uint32_t { return ((uint32_t)q[0] << 24) | ((uint32_t)q[1] << 16) | ((uint32_t)q[2] << 8) | q[3]; };
+        auto be16 = [](const BYTE *q) -> uint16_t { return (uint16_t)(((uint16_t)q[0] << 8) | q[1]); };
+        auto add_w = [&](const char *name, PROPVARIANT v) {
+            wic_item it; memset(&it, 0, sizeof it);
+            WCHAR w[32]; int k = 0; for (; name[k] && k < 31; k++) w[k] = (WCHAR)name[k]; w[k] = 0;
+            it.id = wic_pv_wstr(w); it.value = v; items.push_back(it);
+        };
+        if (fmt == GUID_MetadataFormatChunktEXt) {
+            const BYTE *d = p; size_t len = n;
+            if (n >= 12 && !memcmp(p + 4, "tEXt", 4)) {
+                uint32_t clen = be32(p);
+                if ((uint64_t)clen + 12 <= n) { d = p + 8; len = clen; }
+            }
+            const BYTE *z = len ? (const BYTE *)memchr(d, 0, len) : nullptr;
+            if (z) {
+                wic_item it; memset(&it, 0, sizeof it);
+                it.id = wic_pv_str((const char *)d, (size_t)(z - d));
+                it.value = wic_pv_str((const char *)z + 1, len - (size_t)(z - d) - 1);
+                items.push_back(it);
+            }
+        } else if (fmt == GUID_MetadataFormatChunkgAMA) {
+            const BYTE *d = (n >= 16 && !memcmp(p + 4, "gAMA", 4)) ? p + 8 : p;
+            size_t len = (d == p) ? n : n - 8;
+            if (len >= 4) add_w("ImageGamma", wic_pv_ui(VT_UI4, be32(d)));
+        } else if (fmt == GUID_MetadataFormatChunktIME) {
+            const BYTE *d = (n >= 19 && !memcmp(p + 4, "tIME", 4)) ? p + 8 : p;
+            size_t len = (d == p) ? n : n - 8;
+            if (len >= 7) {
+                add_w("Year", wic_pv_ui(VT_UI2, be16(d))); add_w("Month", wic_pv_ui(VT_UI1, d[2]));
+                add_w("Day", wic_pv_ui(VT_UI1, d[3])); add_w("Hour", wic_pv_ui(VT_UI1, d[4]));
+                add_w("Minute", wic_pv_ui(VT_UI1, d[5])); add_w("Second", wic_pv_ui(VT_UI1, d[6]));
+            }
+        } else if (fmt == GUID_MetadataFormatChunksRGB) {
+            const BYTE *d = (n >= 13 && !memcmp(p + 4, "sRGB", 4)) ? p + 8 : p;
+            size_t len = (d == p) ? n : n - 8;
+            if (len >= 1) add_w("RenderingIntent", wic_pv_ui(VT_UI1, d[0]));
+        } else if (fmt == GUID_MetadataFormatChunkcHRM) {
+            const BYTE *d = (n >= 44 && !memcmp(p + 4, "cHRM", 4)) ? p + 8 : p;
+            size_t len = (d == p) ? n : n - 8;
+            if (len >= 32) {
+                static const char *const names[] = { "WhitePointX", "WhitePointY", "RedX", "RedY", "GreenX", "GreenY", "BlueX", "BlueY" };
+                for (int i = 0; i < 8; i++) add_w(names[i], wic_pv_ui(VT_UI4, be32(d + 4 * i)));
+            }
+        } else if (fmt == GUID_MetadataFormatUnknown) {
+            if (n) {
+                wic_item it; memset(&it, 0, sizeof it);
+                it.value = wic_pv_blob(VT_BLOB, p, n);
+                items.push_back(it);
+            }
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
+    {
+        if (!o) return E_POINTER;
+        if (iid == IID_WicIPersist || iid == IID_WicIPersistStream || iid == IID_IWICPersistStream) {
+            AddRef(); *o = static_cast<IWICPersistStream_ *>(&persist); return S_OK;
+        }
+        if (iid == IID_IWICStreamProvider) {
+            AddRef(); *o = static_cast<IWICStreamProvider_ *>(&stream_prov); return S_OK;
+        }
+        if (is_writer && iid == IID_IWICMetadataWriter) {
+            AddRef(); *o = static_cast<IWICMetadataWriter_ *>(this); return S_OK;
+        }
+        return qi(iid, o, { &IID_IWICMetadataReader });
+    }
     HRESULT WINAPI GetMetadataFormat(GUID *g) override { if (!g) return E_INVALIDARG; *g = fmt; return S_OK; }
-    HRESULT WINAPI GetMetadataHandlerInfo(void **info) override { if (!info) return E_INVALIDARG; *info = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetMetadataHandlerInfo(void **info) override
+    {
+        if (!info) return E_INVALIDARG;
+        *info = nullptr;
+        if (!has_clsid) return WINCODEC_ERR_COMPONENTNOTFOUND;
+        return wic_create_component_info(clsid, (IWICComponentInfo_ **)info);
+    }
     HRESULT WINAPI GetCount(UINT *n) override { if (!n) return E_INVALIDARG; *n = (UINT)items.size(); return S_OK; }
     HRESULT WINAPI GetValueByIndex(UINT i, PROPVARIANT *schema, PROPVARIANT *id, PROPVARIANT *val) override
     {
@@ -315,6 +469,59 @@ public:
     {
         if (!e) return E_INVALIDARG;
         *e = new EnumItems(this, &items);
+        return S_OK;
+    }
+    HRESULT WINAPI SetValue(const PROPVARIANT *schema, const PROPVARIANT *id, const PROPVARIANT *val) override
+    {
+        if (!id || !val) return E_INVALIDARG;
+        PROPVARIANT cs = {}, ci = {}, cv = {};
+        HRESULT hr = S_OK;
+        if (schema) hr = wic_pv_copy(&cs, schema);
+        if (SUCCEEDED(hr)) hr = wic_pv_copy(&ci, id);
+        if (SUCCEEDED(hr)) hr = wic_pv_copy(&cv, val);
+        if (FAILED(hr)) { wic_pv_clear(&cs); wic_pv_clear(&ci); wic_pv_clear(&cv); return hr; }
+        for (auto &i : items) {
+            if (schema && schema->vt != VT_EMPTY && i.schema.vt != VT_EMPTY && !wic_pv_equal(*schema, i.schema)) continue;
+            if (wic_pv_equal(*id, i.id)) {
+                wic_pv_clear(&i.schema); wic_pv_clear(&i.id); wic_pv_clear(&i.value);
+                i.schema = cs; i.id = ci; i.value = cv;
+                return S_OK;
+            }
+        }
+        items.push_back({ cs, ci, cv });
+        return S_OK;
+    }
+    HRESULT WINAPI SetValueByIndex(UINT idx, const PROPVARIANT *schema, const PROPVARIANT *id, const PROPVARIANT *val) override
+    {
+        if (idx >= items.size() || !id || !val) return E_INVALIDARG;
+        PROPVARIANT cs = {}, ci = {}, cv = {};
+        HRESULT hr = S_OK;
+        if (schema) hr = wic_pv_copy(&cs, schema);
+        if (SUCCEEDED(hr)) hr = wic_pv_copy(&ci, id);
+        if (SUCCEEDED(hr)) hr = wic_pv_copy(&cv, val);
+        if (FAILED(hr)) { wic_pv_clear(&cs); wic_pv_clear(&ci); wic_pv_clear(&cv); return hr; }
+        wic_pv_clear(&items[idx].schema); wic_pv_clear(&items[idx].id); wic_pv_clear(&items[idx].value);
+        items[idx] = { cs, ci, cv };
+        return S_OK;
+    }
+    HRESULT WINAPI RemoveValue(const PROPVARIANT *schema, const PROPVARIANT *id) override
+    {
+        if (!id) return E_INVALIDARG;
+        for (size_t k = 0; k < items.size(); k++) {
+            if (schema && schema->vt != VT_EMPTY && items[k].schema.vt != VT_EMPTY && !wic_pv_equal(*schema, items[k].schema)) continue;
+            if (wic_pv_equal(*id, items[k].id)) {
+                wic_pv_clear(&items[k].schema); wic_pv_clear(&items[k].id); wic_pv_clear(&items[k].value);
+                items.erase(items.begin() + k);
+                return S_OK;
+            }
+        }
+        return WINCODEC_ERR_PROPERTYNOTFOUND;
+    }
+    HRESULT WINAPI RemoveValueByIndex(UINT idx) override
+    {
+        if (idx >= items.size()) return E_INVALIDARG;
+        wic_pv_clear(&items[idx].schema); wic_pv_clear(&items[idx].id); wic_pv_clear(&items[idx].value);
+        items.erase(items.begin() + idx);
         return S_OK;
     }
 };
@@ -412,10 +619,15 @@ static HRESULT parse_elem(const char16_t *&p, QElem &e)
 class QueryReader final : public tt::Com<QueryReader, IWICMetadataQueryReader_> {
 public:
     GUID container;
-    std::vector<IWICMetadataReader_ *> blocks;   /* root: the blocks; nested: one reader */
+    IWICMetadataBlockReader_ *block_reader = nullptr;
+    std::vector<IWICMetadataReader_ *> blocks;   /* root: the blocks (if !block_reader); nested: one reader */
     bool nested = false;
     std::u16string location = u"/";
-    ~QueryReader() { for (auto *b : blocks) b->Release(); }
+    ~QueryReader()
+    {
+        if (block_reader) block_reader->Release();
+        for (auto *b : blocks) b->Release();
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICMetadataQueryReader }); }
     HRESULT WINAPI GetContainerFormat(GUID *g) override { if (!g) return E_INVALIDARG; *g = container; return S_OK; }
     HRESULT WINAPI GetLocation(UINT cch, WCHAR *s, UINT *actual) override
@@ -430,57 +642,90 @@ public:
         r->AddRef(); q->blocks.push_back(r); q->nested = true; q->location = loc;
         return q;
     }
-    /* the n-th nested reader among items (or root blocks) whose format has this short name */
-    static IWICMetadataReader_ *find_reader(const std::vector<IWICMetadataReader_ *> &list, const std::u16string &name, int index)
+    std::vector<IWICMetadataReader_ *> snapshot_root_blocks() const
+    {
+        std::vector<IWICMetadataReader_ *> out;
+        if (block_reader) {
+            UINT cnt = 0;
+            if (SUCCEEDED(block_reader->GetCount(&cnt))) {
+                for (UINT i = 0; i < cnt; i++) {
+                    IWICMetadataReader_ *r = nullptr;
+                    if (SUCCEEDED(block_reader->GetReaderByIndex(i, &r)) && r) out.push_back(r);
+                }
+            }
+        } else {
+            for (auto *b : blocks) { b->AddRef(); out.push_back(b); }
+        }
+        return out;
+    }
+    /* returns an AddRef'd reader matching short name + index */
+    static IWICMetadataReader_ *find_reader_ref(const std::vector<IWICMetadataReader_ *> &list, const std::u16string &name, int index)
     {
         GUID g;
         if (!wic_short_name_to_guid((const WCHAR *)name.c_str(), name.size(), &g)) return nullptr;
         int k = 0;
-        for (auto *r : list) { GUID f; r->GetMetadataFormat(&f); if (f == g && k++ == index) return r; }
+        for (auto *r : list) {
+            GUID f = {};
+            r->GetMetadataFormat(&f);
+            if (f == g && k++ == index) { r->AddRef(); return r; }
+        }
         return nullptr;
     }
-    static std::vector<IWICMetadataReader_ *> children(IWICMetadataReader_ *r)
+    static std::vector<IWICMetadataReader_ *> children_ref(IWICMetadataReader_ *r)
     {
         std::vector<IWICMetadataReader_ *> out;
         UINT n = 0; r->GetCount(&n);
         for (UINT i = 0; i < n; i++) {
             PROPVARIANT v; memset(&v, 0, sizeof v);
             if (r->GetValueByIndex(i, nullptr, nullptr, &v) == S_OK) {
-                if (IWICMetadataReader_ *c = as_reader(v)) out.push_back(c);   /* kept alive by r's item */
+                if (IWICMetadataReader_ *c = as_reader(v)) { c->AddRef(); out.push_back(c); }
                 wic_pv_clear(&v);
             }
         }
         return out;
+    }
+    static void release_all(std::vector<IWICMetadataReader_ *> &list)
+    {
+        for (auto *r : list) r->Release();
+        list.clear();
     }
     HRESULT WINAPI GetMetadataByName(const WCHAR *wname, PROPVARIANT *out) override
     {
         if (!wname) return E_INVALIDARG;
         const char16_t *p = (const char16_t *)wname;
         if (*p != '/') return WINCODEC_ERR_PROPERTYNOTSUPPORTED;
-        IWICMetadataReader_ *cur = nested ? blocks[0] : nullptr;
+        IWICMetadataReader_ *cur = nullptr;
+        if (nested && !blocks.empty()) { cur = blocks[0]; cur->AddRef(); }
         std::u16string loc = nested ? location : u"";
+        HRESULT result = WINCODEC_ERR_INVALIDQUERYREQUEST;
         while (*p == '/') {
             p++;
             QElem e;
             HRESULT hr = parse_elem(p, e);
-            if (FAILED(hr)) { wic_pv_clear(&e.id); return hr; }
-            if (*p && *p != '/') { wic_pv_clear(&e.id); return WINCODEC_ERR_INVALIDQUERYREQUEST; }
+            if (FAILED(hr)) { wic_pv_clear(&e.id); result = hr; break; }
+            if (*p && *p != '/') { wic_pv_clear(&e.id); result = WINCODEC_ERR_INVALIDQUERYREQUEST; break; }
             bool last = !*p;
             if (!cur) {
                 /* root: a block by short name */
-                IWICMetadataReader_ *r = e.is_id ? nullptr : find_reader(blocks, e.name, e.index);
+                auto roots = snapshot_root_blocks();
+                IWICMetadataReader_ *r = e.is_id ? nullptr : find_reader_ref(roots, e.name, e.index);
+                release_all(roots);
                 wic_pv_clear(&e.id);
-                if (!r) return WINCODEC_ERR_PROPERTYNOTFOUND;
+                if (!r) { result = WINCODEC_ERR_PROPERTYNOTFOUND; break; }
                 loc += u"/" + (e.has_index ? u"[" + std::u16string(1, (char16_t)('0' + e.index)) + u"]" : u"") + e.name;
                 cur = r;
-                if (last) { if (out) *out = wic_pv_unknown(make_nested(r, loc)); return S_OK; }
+                if (last) { if (out) *out = wic_pv_unknown(make_nested(r, loc)); result = S_OK; break; }
                 continue;
             }
             if (!e.is_id) {
-                if (IWICMetadataReader_ *c = find_reader(children(cur), e.name, e.index)) {
+                auto ch = children_ref(cur);
+                IWICMetadataReader_ *c = find_reader_ref(ch, e.name, e.index);
+                release_all(ch);
+                if (c) {
                     loc += u"/" + e.name;
+                    cur->Release();
                     cur = c;
-                    if (last) { if (out) *out = wic_pv_unknown(make_nested(c, loc)); return S_OK; }
+                    if (last) { if (out) *out = wic_pv_unknown(make_nested(c, loc)); result = S_OK; break; }
                     continue;
                 }
                 e.id = wic_pv_wstr((const WCHAR *)e.name.c_str());
@@ -489,43 +734,47 @@ public:
             hr = cur->GetValue(nullptr, &e.id, &v);
             std::u16string idq = id_to_query(e.id);
             wic_pv_clear(&e.id);
-            if (FAILED(hr)) return hr;
+            if (FAILED(hr)) { result = hr; break; }
             IWICMetadataReader_ *c = as_reader(v);
             if (last) {
                 if (c) { if (out) *out = wic_pv_unknown(make_nested(c, loc + u"/" + idq)); wic_pv_clear(&v); }
                 else if (out) *out = v;
                 else wic_pv_clear(&v);
-                return S_OK;
+                result = S_OK;
+                break;
             }
-            if (!c) { wic_pv_clear(&v); return WINCODEC_ERR_PROPERTYNOTFOUND; }
+            if (!c) { wic_pv_clear(&v); result = WINCODEC_ERR_PROPERTYNOTFOUND; break; }
             c->AddRef(); wic_pv_clear(&v);
             loc += u"/" + idq;
+            cur->Release();
             cur = c;
-            c->Release();   /* owned by its parent reader's item */
         }
-        return WINCODEC_ERR_INVALIDQUERYREQUEST;
+        if (cur) cur->Release();
+        return result;
     }
     HRESULT WINAPI GetEnumerator(IEnumString_ **e) override
     {
         if (!e) return E_INVALIDARG;
         EnumStrings *en = new EnumStrings();
         if (!nested) {
+            auto roots = snapshot_root_blocks();
             std::vector<std::pair<GUID, int>> seen;
-            for (auto *b : blocks) {
-                GUID f; b->GetMetadataFormat(&f);
+            for (auto *b : roots) {
+                GUID f = {}; b->GetMetadataFormat(&f);
                 int k = 0; for (auto &s : seen) if (s.first == f) k = ++s.second;
                 if (!k) seen.push_back({ f, 0 });
                 std::u16string n = u"/";
                 if (k) { n += u"["; n += (char16_t)('0' + k); n += u"]"; }
                 en->s.push_back(n + short_name(f));
             }
+            release_all(roots);
         } else {
             IWICMetadataReader_ *r = blocks[0];
             UINT n = 0; r->GetCount(&n);
             for (UINT i = 0; i < n; i++) {
                 PROPVARIANT id, v; memset(&id, 0, sizeof id); memset(&v, 0, sizeof v);
                 if (r->GetValueByIndex(i, nullptr, &id, &v) != S_OK) continue;
-                if (IWICMetadataReader_ *c = as_reader(v)) { GUID f; c->GetMetadataFormat(&f); en->s.push_back(u"/" + short_name(f)); }
+                if (IWICMetadataReader_ *c = as_reader(v)) { GUID f = {}; c->GetMetadataFormat(&f); en->s.push_back(u"/" + short_name(f)); }
                 else en->s.push_back(u"/" + id_to_query(id));
                 wic_pv_clear(&id); wic_pv_clear(&v);
             }
@@ -751,4 +1000,414 @@ IWICMetadataReader_ *wic_parse_ifd(const BYTE *tiff, size_t n, size_t off, bool 
     size_t byte_cap = n < (MAX_META_BYTES - 65536) / 4 ? n * 4 + 65536 : MAX_META_BYTES;
     ifd_budget budget{ byte_cap, 8192 };
     return parse_ifd(tiff, n, off, le, fmt, 0, budget);
+}
+
+/* ===================================================================== metadata handlers & component info */
+namespace {
+static HRESULT copy_ascii_meta(const char *s, UINT cch, WCHAR *out, UINT *actual)
+{
+    WCHAR w[256];
+    size_t i = 0;
+    for (; s[i] && i + 1 < 256; i++) w[i] = (WCHAR)(unsigned char)s[i];
+    w[i] = 0;
+    return wic_copy_string(w, cch, out, actual);
+}
+
+struct MetaPatDef {
+    const GUID *container;
+    uint64_t pos;
+    UINT len;
+    const BYTE *pat;
+    const BYTE *mask;
+    uint64_t data_off;
+};
+
+struct MetaHandlerDef {
+    const GUID *clsid;
+    const GUID *fmt;
+    const char *name;
+    bool writer;
+    const GUID *const *containers;
+    UINT ncontainers;
+    const MetaPatDef *pats;
+    UINT npats;
+};
+
+static const BYTE pat_text_b[8] = { 0, 0, 0, 0, 't', 'E', 'X', 't' };
+static const BYTE pat_gama_b[8] = { 0, 0, 0, 0, 'g', 'A', 'M', 'A' };
+static const BYTE pat_chrm_b[8] = { 0, 0, 0, 0, 'c', 'H', 'R', 'M' };
+static const BYTE pat_hist_b[8] = { 0, 0, 0, 0, 'h', 'I', 'S', 'T' };
+static const BYTE pat_time_b[8] = { 0, 0, 0, 0, 't', 'I', 'M', 'E' };
+static const BYTE pat_srgb_b[8] = { 0, 0, 0, 0, 's', 'R', 'G', 'B' };
+static const BYTE pat_iccp_b[8] = { 0, 0, 0, 0, 'i', 'C', 'C', 'P' };
+static const BYTE pat_png_m[8]  = { 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff };
+static const BYTE pat_gif_lsd_b[6] = { 'G', 'I', 'F', '8', '9', 'a' };
+static const BYTE pat_gif_lsd_m[6] = { 0xff, 0xff, 0xff, 0xff, 0, 0xff };
+static const BYTE pat_gif_imd_b[1] = { 0x2c };
+static const BYTE pat_gif_gce_b[2] = { 0x21, 0xf9 };
+static const BYTE pat_gif_ape_b[2] = { 0x21, 0xff };
+static const BYTE pat_gif_cmt_b[2] = { 0x21, 0xfe };
+static const BYTE pat_app1_b[6]    = { 'E', 'x', 'i', 'f', 0, 0 };
+static const BYTE pat_ff_m[6]      = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+static const BYTE pat_xmp_s_b[1]   = { 0 };
+static const BYTE pat_xmp_s_m[1]   = { 0 };
+
+static const GUID *const c_png[] = { &GUID_ContainerFormatPng };
+static const GUID *const c_gif[] = { &GUID_ContainerFormatGif };
+static const GUID *const c_ifd[] = { &GUID_ContainerFormatTiff, &GUID_MetadataFormatApp1 };
+static const GUID *const c_exif[] = { &GUID_MetadataFormatIfd, &GUID_MetadataFormatApp1 };
+static const GUID *const c_app1[] = { &GUID_ContainerFormatJpeg };
+static const GUID *const c_xmp_struct[] = { &GUID_MetadataFormatXMP, &GUID_MetadataFormatXMPStruct };
+
+static const MetaPatDef p_text[] = { { &GUID_ContainerFormatPng, 0, 8, pat_text_b, pat_png_m, 0 } };
+static const MetaPatDef p_gama[] = { { &GUID_ContainerFormatPng, 0, 8, pat_gama_b, pat_png_m, 0 } };
+static const MetaPatDef p_chrm[] = { { &GUID_ContainerFormatPng, 0, 8, pat_chrm_b, pat_png_m, 0 } };
+static const MetaPatDef p_hist[] = { { &GUID_ContainerFormatPng, 0, 8, pat_hist_b, pat_png_m, 0 } };
+static const MetaPatDef p_time[] = { { &GUID_ContainerFormatPng, 0, 8, pat_time_b, pat_png_m, 0 } };
+static const MetaPatDef p_srgb[] = { { &GUID_ContainerFormatPng, 0, 8, pat_srgb_b, pat_png_m, 0 } };
+static const MetaPatDef p_iccp[] = { { &GUID_ContainerFormatPng, 0, 8, pat_iccp_b, pat_png_m, 0 } };
+static const MetaPatDef p_lsd[]  = { { &GUID_ContainerFormatGif, 0, 6, pat_gif_lsd_b, pat_gif_lsd_m, 0 } };
+static const MetaPatDef p_imd[]  = { { &GUID_ContainerFormatGif, 0, 1, pat_gif_imd_b, pat_ff_m, 0 } };
+static const MetaPatDef p_gce[]  = { { &GUID_ContainerFormatGif, 0, 2, pat_gif_gce_b, pat_ff_m, 0 } };
+static const MetaPatDef p_ape[]  = { { &GUID_ContainerFormatGif, 0, 2, pat_gif_ape_b, pat_ff_m, 0 } };
+static const MetaPatDef p_cmt[]  = { { &GUID_ContainerFormatGif, 0, 2, pat_gif_cmt_b, pat_ff_m, 0 } };
+static const MetaPatDef p_app1[] = { { &GUID_ContainerFormatJpeg, 0, 6, pat_app1_b, pat_ff_m, 0 } };
+static const MetaPatDef p_xmp_struct[] = { { &GUID_MetadataFormatXMP, 0, 1, pat_xmp_s_b, pat_xmp_s_m, 0 } };
+
+static const MetaHandlerDef meta_handlers[] = {
+    { &CLSID_WICUnknownMetadataReader,    &GUID_MetadataFormatUnknown,    "Unknown Metadata Reader",     false, nullptr, 0, nullptr, 0 },
+    { &CLSID_WICLSDMetadataReader,        &GUID_MetadataFormatLSD,        "LSD Metadata Reader",         false, c_gif, 1, p_lsd, 1 },
+    { &CLSID_WICIMDMetadataReader,        &GUID_MetadataFormatIMD,        "IMD Metadata Reader",         false, c_gif, 1, p_imd, 1 },
+    { &CLSID_WICGCEMetadataReader,        &GUID_MetadataFormatGCE,        "GCE Metadata Reader",         false, c_gif, 1, p_gce, 1 },
+    { &CLSID_WICAPEMetadataReader,        &GUID_MetadataFormatAPE,        "APE Metadata Reader",         false, c_gif, 1, p_ape, 1 },
+    { &CLSID_WICGifCommentMetadataReader, &GUID_MetadataFormatGifComment, "GIF Comment Metadata Reader", false, c_gif, 1, p_cmt, 1 },
+    { &CLSID_WICPngTextMetadataReader,    &GUID_MetadataFormatChunktEXt,  "PNG tEXt Metadata Reader",    false, c_png, 1, p_text, 1 },
+    { &CLSID_WICPngGamaMetadataReader,    &GUID_MetadataFormatChunkgAMA,  "PNG gAMA Metadata Reader",    false, c_png, 1, p_gama, 1 },
+    { &CLSID_WICPngChrmMetadataReader,    &GUID_MetadataFormatChunkcHRM,  "PNG cHRM Metadata Reader",    false, c_png, 1, p_chrm, 1 },
+    { &CLSID_WICPngHistMetadataReader,    &GUID_MetadataFormatChunkhIST,  "PNG hIST Metadata Reader",    false, c_png, 1, p_hist, 1 },
+    { &CLSID_WICPngTimeMetadataReader,    &GUID_MetadataFormatChunktIME,  "PNG tIME Metadata Reader",    false, c_png, 1, p_time, 1 },
+    { &CLSID_WICPngSrgbMetadataReader,    &GUID_MetadataFormatChunksRGB,  "PNG sRGB Metadata Reader",    false, c_png, 1, p_srgb, 1 },
+    { &CLSID_WICPngIccpMetadataReader,    &GUID_MetadataFormatChunkiCCP,  "PNG iCCP Metadata Reader",    false, c_png, 1, p_iccp, 1 },
+    { &CLSID_WICIfdMetadataReader,        &GUID_MetadataFormatIfd,        "IFD Metadata Reader",         false, c_ifd, 2, nullptr, 0 },
+    { &CLSID_WICGpsMetadataReader,        &GUID_MetadataFormatGps,        "GPS Metadata Reader",         false, c_exif, 2, nullptr, 0 },
+    { &CLSID_WICExifMetadataReader,       &GUID_MetadataFormatExif,       "EXIF Metadata Reader",        false, c_exif, 2, nullptr, 0 },
+    { &CLSID_WICApp1MetadataReader,       &GUID_MetadataFormatApp1,       "APP1 Metadata Reader",        false, c_app1, 1, p_app1, 1 },
+    { &CLSID_WICXMPMetadataReader,        &GUID_MetadataFormatXMP,        "XMP Metadata Reader",         false, c_png, 1, nullptr, 0 },
+    { &CLSID_WICXMPStructMetadataReader,  &GUID_MetadataFormatXMPStruct,  "XMP Struct Metadata Reader",  false, c_xmp_struct, 2, p_xmp_struct, 1 },
+    { &CLSID_WICUnknownMetadataWriter,    &GUID_MetadataFormatUnknown,    "Unknown Metadata Writer",     true,  nullptr, 0, nullptr, 0 },
+    { &CLSID_WICIfdMetadataWriter,        &GUID_MetadataFormatIfd,        "IFD Metadata Writer",         true,  c_ifd, 2, nullptr, 0 },
+    { &CLSID_WICGpsMetadataWriter,        &GUID_MetadataFormatGps,        "GPS Metadata Writer",         true,  c_exif, 2, nullptr, 0 },
+    { &CLSID_WICExifMetadataWriter,       &GUID_MetadataFormatExif,       "EXIF Metadata Writer",        true,  c_exif, 2, nullptr, 0 },
+    { &CLSID_WICApp1MetadataWriter,       &GUID_MetadataFormatApp1,       "APP1 Metadata Writer",        true,  c_app1, 1, nullptr, 0 },
+    { &CLSID_WICPngTextMetadataWriter,    &GUID_MetadataFormatChunktEXt,  "PNG tEXt Metadata Writer",    true,  c_png, 1, nullptr, 0 },
+};
+
+static MetaReader *make_handler(const MetaHandlerDef *h)
+{
+    MetaReader *r = new MetaReader();
+    r->fmt = *h->fmt;
+    r->clsid = *h->clsid;
+    r->has_clsid = true;
+    r->is_writer = h->writer;
+    return r;
+}
+
+template <class D, class I> class MetaInfoBase : public tt::Com<D, I> {
+public:
+    const MetaHandlerDef *h;
+    explicit MetaInfoBase(const MetaHandlerDef *hd) : h(hd) {}
+    HRESULT WINAPI GetComponentType(DWORD *t) override { if (!t) return E_INVALIDARG; *t = h->writer ? WICMetadataWriter : WICMetadataReader; return S_OK; }
+    HRESULT WINAPI GetCLSID(GUID *g) override { if (!g) return E_INVALIDARG; *g = *h->clsid; return S_OK; }
+    HRESULT WINAPI GetSigningStatus(DWORD *s) override { if (!s) return E_INVALIDARG; *s = 1; return S_OK; }
+    HRESULT WINAPI GetAuthor(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii_meta("Microsoft", cch, s, a); }
+    HRESULT WINAPI GetVendorGUID(GUID *g) override { if (!g) return E_INVALIDARG; *g = GUID_VendorMicrosoft; return S_OK; }
+    HRESULT WINAPI GetVersion(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii_meta("1.0.0.0", cch, s, a); }
+    HRESULT WINAPI GetSpecVersion(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii_meta("1.0.0.0", cch, s, a); }
+    HRESULT WINAPI GetFriendlyName(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii_meta(h->name, cch, s, a); }
+    HRESULT WINAPI GetMetadataFormat(GUID *g) override { if (!g) return E_INVALIDARG; *g = *h->fmt; return S_OK; }
+    HRESULT WINAPI GetContainerFormats(UINT count, GUID *fmts, UINT *actual) override
+    {
+        if (!actual || (count && !fmts)) return E_INVALIDARG;
+        if (!fmts) { *actual = h->ncontainers; return S_OK; }
+        UINT k = std::min(count, h->ncontainers);
+        for (UINT i = 0; i < k; i++) fmts[i] = *h->containers[i];
+        *actual = k;
+        return S_OK;
+    }
+    HRESULT WINAPI GetDeviceManufacturer(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii_meta("", cch, s, a); }
+    HRESULT WINAPI GetDeviceModels(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii_meta("", cch, s, a); }
+    HRESULT WINAPI DoesRequireFullStream(BOOL *r) override { if (!r) return E_INVALIDARG; *r = FALSE; return S_OK; }
+    HRESULT WINAPI DoesSupportPadding(BOOL *r) override { if (!r) return E_INVALIDARG; *r = FALSE; return S_OK; }
+    HRESULT WINAPI DoesRequireFixedSize(BOOL *r) override { if (!r) return E_INVALIDARG; *r = FALSE; return S_OK; }
+};
+
+class MetadataReaderInfo final : public MetaInfoBase<MetadataReaderInfo, IWICMetadataReaderInfo_> {
+public:
+    using MetaInfoBase::MetaInfoBase;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
+    {
+        return qi(iid, o, { &IID_IWICComponentInfo, &IID_IWICMetadataHandlerInfo, &IID_IWICMetadataReaderInfo });
+    }
+    HRESULT WINAPI GetPatterns(const GUID *container, UINT size, WICMetadataPattern *p, UINT *count, UINT *actual) override
+    {
+        if (!container || !count || !actual) return E_INVALIDARG;
+        UINT cnt = 0;
+        uint64_t total = 0;
+        for (UINT i = 0; i < h->npats; i++) {
+            if (*h->pats[i].container != *container) continue;
+            cnt++;
+            total += sizeof(WICMetadataPattern) + 2ull * h->pats[i].len;
+        }
+        if (!cnt) return WINCODEC_ERR_COMPONENTNOTFOUND;
+        if (total > 0xffffffffull) return WIC_E_OVERFLOW;
+        *count = cnt;
+        *actual = (UINT)total;
+        if (!p) return S_OK;
+        if (size < total) return WINCODEC_ERR_INSUFFICIENTBUFFER;
+        BYTE *extra = (BYTE *)(p + cnt);
+        UINT idx = 0;
+        for (UINT i = 0; i < h->npats; i++) {
+            if (*h->pats[i].container != *container) continue;
+            p[idx].Position = h->pats[i].pos;
+            p[idx].Length = h->pats[i].len;
+            p[idx].Pattern = extra;
+            memcpy(extra, h->pats[i].pat, h->pats[i].len);
+            extra += h->pats[i].len;
+            p[idx].Mask = extra;
+            memcpy(extra, h->pats[i].mask, h->pats[i].len);
+            extra += h->pats[i].len;
+            p[idx].DataOffset = h->pats[i].data_off;
+            idx++;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI MatchesPattern(const GUID *container, IStream_ *s, BOOL *r) override
+    {
+        if (!container || !s || !r) return E_INVALIDARG;
+        *r = FALSE;
+        uint64_t saved = 0, np = 0;
+        s->Seek(0, 1, &saved);
+        for (UINT i = 0; i < h->npats; i++) {
+            if (*h->pats[i].container != *container) continue;
+            const MetaPatDef &pd = h->pats[i];
+            if (pd.len > 64) continue;
+            BYTE buf[64];
+            if (FAILED(s->Seek((int64_t)(saved + pd.pos), 0, &np))) continue;
+            ULONG got = 0;
+            if (FAILED(s->Read(buf, pd.len, &got)) || got < pd.len) continue;
+            bool ok = true;
+            for (UINT k = 0; k < pd.len; k++) if ((buf[k] & pd.mask[k]) != (pd.pat[k] & pd.mask[k])) { ok = false; break; }
+            if (ok) { *r = TRUE; break; }
+        }
+        s->Seek((int64_t)saved, 0, &np);
+        return S_OK;
+    }
+    HRESULT WINAPI CreateInstance(IWICMetadataReader_ **r) override
+    {
+        if (!r) return E_INVALIDARG;
+        *r = make_handler(h);
+        return S_OK;
+    }
+};
+
+class MetadataWriterInfo final : public MetaInfoBase<MetadataWriterInfo, IWICMetadataWriterInfo_> {
+public:
+    using MetaInfoBase::MetaInfoBase;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
+    {
+        return qi(iid, o, { &IID_IWICComponentInfo, &IID_IWICMetadataHandlerInfo, &IID_IWICMetadataWriterInfo });
+    }
+    HRESULT WINAPI GetHeader(const GUID *container, UINT size, WICMetadataHeader *hdr, UINT *actual) override
+    {
+        (void)size; (void)hdr;
+        if (!container || !actual) return E_INVALIDARG;
+        return WINCODEC_ERR_COMPONENTNOTFOUND;
+    }
+    HRESULT WINAPI CreateInstance(IWICMetadataWriter_ **w) override
+    {
+        if (!w) return E_INVALIDARG;
+        *w = make_handler(h);
+        return S_OK;
+    }
+};
+
+template <size_t I> static HRESULT meta_handler_class(const GUID &iid, void **out)
+{
+    MetaReader *r = make_handler(&meta_handlers[I]);
+    HRESULT hr = r->QueryInterface(iid, out);
+    r->Release();
+    return hr;
+}
+}
+
+TT_COM_CLASS(wic_meta_unknown_r,  CLSID_WICUnknownMetadataReader,    meta_handler_class<0>)
+TT_COM_CLASS(wic_meta_lsd_r,      CLSID_WICLSDMetadataReader,        meta_handler_class<1>)
+TT_COM_CLASS(wic_meta_imd_r,      CLSID_WICIMDMetadataReader,        meta_handler_class<2>)
+TT_COM_CLASS(wic_meta_gce_r,      CLSID_WICGCEMetadataReader,        meta_handler_class<3>)
+TT_COM_CLASS(wic_meta_ape_r,      CLSID_WICAPEMetadataReader,        meta_handler_class<4>)
+TT_COM_CLASS(wic_meta_gifcmt_r,   CLSID_WICGifCommentMetadataReader, meta_handler_class<5>)
+TT_COM_CLASS(wic_meta_pngtext_r,  CLSID_WICPngTextMetadataReader,    meta_handler_class<6>)
+TT_COM_CLASS(wic_meta_pnggama_r,  CLSID_WICPngGamaMetadataReader,    meta_handler_class<7>)
+TT_COM_CLASS(wic_meta_pngchrm_r,  CLSID_WICPngChrmMetadataReader,    meta_handler_class<8>)
+TT_COM_CLASS(wic_meta_pnghist_r,  CLSID_WICPngHistMetadataReader,    meta_handler_class<9>)
+TT_COM_CLASS(wic_meta_pngtime_r,  CLSID_WICPngTimeMetadataReader,    meta_handler_class<10>)
+TT_COM_CLASS(wic_meta_pngsrgb_r,  CLSID_WICPngSrgbMetadataReader,    meta_handler_class<11>)
+TT_COM_CLASS(wic_meta_pngiccp_r,  CLSID_WICPngIccpMetadataReader,    meta_handler_class<12>)
+TT_COM_CLASS(wic_meta_ifd_r,      CLSID_WICIfdMetadataReader,        meta_handler_class<13>)
+TT_COM_CLASS(wic_meta_gps_r,      CLSID_WICGpsMetadataReader,        meta_handler_class<14>)
+TT_COM_CLASS(wic_meta_exif_r,     CLSID_WICExifMetadataReader,       meta_handler_class<15>)
+TT_COM_CLASS(wic_meta_app1_r,     CLSID_WICApp1MetadataReader,       meta_handler_class<16>)
+TT_COM_CLASS(wic_meta_xmp_r,      CLSID_WICXMPMetadataReader,        meta_handler_class<17>)
+TT_COM_CLASS(wic_meta_xmps_r,     CLSID_WICXMPStructMetadataReader,  meta_handler_class<18>)
+TT_COM_CLASS(wic_meta_unknown_w,  CLSID_WICUnknownMetadataWriter,    meta_handler_class<19>)
+TT_COM_CLASS(wic_meta_ifd_w,      CLSID_WICIfdMetadataWriter,        meta_handler_class<20>)
+TT_COM_CLASS(wic_meta_gps_w,      CLSID_WICGpsMetadataWriter,        meta_handler_class<21>)
+TT_COM_CLASS(wic_meta_exif_w,     CLSID_WICExifMetadataWriter,       meta_handler_class<22>)
+TT_COM_CLASS(wic_meta_app1_w,     CLSID_WICApp1MetadataWriter,       meta_handler_class<23>)
+TT_COM_CLASS(wic_meta_pngtext_w,  CLSID_WICPngTextMetadataWriter,    meta_handler_class<24>)
+
+HRESULT wic_create_metadata_handler_info(const GUID &clsid, IWICComponentInfo_ **out)
+{
+    if (!out) return E_INVALIDARG;
+    *out = nullptr;
+    for (const auto &h : meta_handlers) {
+        if (*h.clsid == clsid) {
+            if (h.writer) *out = new MetadataWriterInfo(&h);
+            else *out = new MetadataReaderInfo(&h);
+            return S_OK;
+        }
+    }
+    return WINCODEC_ERR_COMPONENTNOTFOUND;
+}
+
+void wic_enum_metadata_handlers(DWORD types, std::vector<tt::IUnknown *> &items)
+{
+    for (const auto &h : meta_handlers) {
+        if (!(types & (h.writer ? WICMetadataWriter : WICMetadataReader))) continue;
+        IWICComponentInfo_ *info = nullptr;
+        if (wic_create_component_info(*h.clsid, &info) == S_OK && info) items.push_back(info);
+    }
+}
+
+HRESULT wic_create_metadata_reader(const GUID *fmt, const GUID *vendor, DWORD opts, IStream_ *s, IWICMetadataReader_ **out)
+{
+    if (!fmt || !out) return E_INVALIDARG;
+    *out = nullptr;
+    const MetaHandlerDef *found = nullptr;
+    for (const auto &h : meta_handlers)
+        if (!h.writer && *h.fmt == *fmt) { found = &h; break; }
+    if (!found) {
+        if (opts & WICMetadataCreationFailUnknown) return WINCODEC_ERR_COMPONENTNOTFOUND;
+        found = &meta_handlers[0];   /* CLSID_WICUnknownMetadataReader */
+    }
+    MetaReader *r = make_handler(found);
+    if (s) {
+        HRESULT hr = r->load_stream(s, vendor, opts & 0xffffu);
+        if (FAILED(hr)) { r->Release(); return hr; }
+    }
+    *out = r;
+    return S_OK;
+}
+
+HRESULT wic_create_metadata_reader_from_container(const GUID *container, const GUID *vendor, DWORD opts, IStream_ *s, IWICMetadataReader_ **out)
+{
+    if (!container || !s || !out) return E_INVALIDARG;
+    *out = nullptr;
+    uint64_t saved = 0, np = 0;
+    s->Seek(0, 1, &saved);
+    const MetaHandlerDef *found = nullptr;
+    for (const auto &h : meta_handlers) {
+        if (h.writer || !h.npats) continue;
+        for (UINT i = 0; i < h.npats; i++) {
+            if (*h.pats[i].container != *container) continue;
+            const MetaPatDef &pd = h.pats[i];
+            if (pd.len > 64) continue;
+            BYTE buf[64];
+            if (FAILED(s->Seek((int64_t)(saved + pd.pos), 0, &np))) continue;
+            ULONG got = 0;
+            if (FAILED(s->Read(buf, pd.len, &got)) || got < pd.len) continue;
+            bool ok = true;
+            for (UINT k = 0; k < pd.len; k++) if ((buf[k] & pd.mask[k]) != (pd.pat[k] & pd.mask[k])) { ok = false; break; }
+            if (ok) { found = &h; break; }
+        }
+        if (found) break;
+    }
+    s->Seek((int64_t)saved, 0, &np);
+    if (!found) {
+        if (opts & WICMetadataCreationFailUnknown) return WINCODEC_ERR_COMPONENTNOTFOUND;
+        found = &meta_handlers[0];   /* Unknown */
+    }
+    MetaReader *r = make_handler(found);
+    HRESULT hr = r->load_stream(s, vendor, opts & 0xffffu);
+    if (FAILED(hr)) { r->Release(); return hr; }
+    *out = r;
+    return S_OK;
+}
+
+HRESULT wic_create_metadata_writer(const GUID *fmt, const GUID *vendor, DWORD opts, IWICMetadataWriter_ **out)
+{
+    (void)vendor;
+    if (!fmt || !out) return E_INVALIDARG;
+    *out = nullptr;
+    const MetaHandlerDef *found = nullptr;
+    for (const auto &h : meta_handlers)
+        if (h.writer && *h.fmt == *fmt) { found = &h; break; }
+    if (!found) {
+        if (opts & WICMetadataCreationFailUnknown) return WINCODEC_ERR_COMPONENTNOTFOUND;
+        for (const auto &h : meta_handlers)
+            if (h.writer && *h.clsid == CLSID_WICUnknownMetadataWriter) { found = &h; break; }
+    }
+    if (!found) return WINCODEC_ERR_COMPONENTNOTFOUND;
+    *out = make_handler(found);
+    return S_OK;
+}
+
+HRESULT wic_create_metadata_writer_from_reader(IWICMetadataReader_ *r, const GUID *vendor, IWICMetadataWriter_ **out)
+{
+    if (!r || !out) return E_INVALIDARG;
+    *out = nullptr;
+    GUID fmt = {};
+    HRESULT hr = r->GetMetadataFormat(&fmt);
+    if (FAILED(hr)) return hr;
+    IWICMetadataWriter_ *w = nullptr;
+    hr = wic_create_metadata_writer(&fmt, vendor, 0, &w);
+    if (FAILED(hr)) return hr;
+    UINT cnt = 0;
+    if (SUCCEEDED(r->GetCount(&cnt))) {
+        for (UINT i = 0; i < cnt; i++) {
+            PROPVARIANT sc = {}, id = {}, val = {};
+            if (SUCCEEDED(r->GetValueByIndex(i, &sc, &id, &val))) {
+                w->SetValue(&sc, &id, &val);
+                wic_pv_clear(&sc); wic_pv_clear(&id); wic_pv_clear(&val);
+            }
+        }
+    }
+    *out = w;
+    return S_OK;
+}
+
+HRESULT wic_query_reader_from_block_reader(IWICMetadataBlockReader_ *br, IWICMetadataQueryReader_ **out)
+{
+    if (!br || !out) return E_INVALIDARG;
+    *out = nullptr;
+    GUID container = {};
+    HRESULT hr = br->GetContainerFormat(&container);
+    if (FAILED(hr)) return hr;
+    QueryReader *q = new QueryReader();
+    q->container = container;
+    br->AddRef();
+    q->block_reader = br;
+    *out = q;
+    return S_OK;
+}
+
+HRESULT wic_query_writer_from_block_writer(IWICMetadataBlockWriter_ *bw, IWICMetadataQueryWriter_ **out)
+{
+    if (!bw || !out) return E_INVALIDARG;
+    *out = nullptr;
+    GUID container = {};
+    HRESULT hr = bw->GetContainerFormat(&container);
+    if (FAILED(hr)) return hr;
+    *out = wic_query_writer(container);
+    return S_OK;
 }

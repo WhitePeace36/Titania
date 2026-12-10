@@ -41,13 +41,16 @@ struct WICRect { INT X, Y, Width, Height; };
 #define WINCODEC_ERR_BADSTREAMDATA ((HRESULT)0x88982f70)
 #define WINCODEC_ERR_STREAMWRITE ((HRESULT)0x88982f71)
 #define WINCODEC_ERR_STREAMREAD ((HRESULT)0x88982f72)
+#define WINCODEC_ERR_STREAMNOTAVAILABLE ((HRESULT)0x88982f73)
 #define WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT ((HRESULT)0x88982f80)
 #define WINCODEC_ERR_UNSUPPORTEDOPERATION ((HRESULT)0x88982f81)
 #define WINCODEC_ERR_INSUFFICIENTBUFFER ((HRESULT)0x88982f8c)
 #define WINCODEC_ERR_PROPERTYUNEXPECTEDTYPE ((HRESULT)0x88982f8e)
 #define WINCODEC_ERR_INVALIDQUERYREQUEST ((HRESULT)0x88982f90)
 #define WINCODEC_ERR_UNEXPECTEDMETADATATYPE ((HRESULT)0x88982f91)
+#define WINCODEC_ERR_REQUESTONLYVALIDATMETADATAROOT ((HRESULT)0x88982f92)
 #define WINCODEC_ERR_INVALIDQUERYCHARACTER ((HRESULT)0x88982f93)
+enum { WICMetadataCreationFailUnknown = 0x10000 };
 #define WIC_HR_WIN32(e) ((HRESULT)(0x80070000u | ((e) & 0xffff)))
 #define STG_E_MEDIUMFULL_ ((HRESULT)0x80030070)
 #define E_ACCESSDENIED_ ((HRESULT)0x80070005)
@@ -262,6 +265,12 @@ struct IWICPersistStream_ : tt::IUnknown {
     virtual HRESULT WINAPI GetSizeMax(uint64_t *size) = 0;
     virtual HRESULT WINAPI LoadEx(IStream_ *s, const GUID *vendor, DWORD opts) = 0;
     virtual HRESULT WINAPI SaveEx(IStream_ *s, DWORD opts, BOOL clear_dirty) = 0;
+};
+struct IWICStreamProvider_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetStream(IStream_ **s) = 0;
+    virtual HRESULT WINAPI GetPersistOptions(DWORD *opts) = 0;
+    virtual HRESULT WINAPI GetPreferredVendorGUID(GUID *vendor) = 0;
+    virtual HRESULT WINAPI RefreshStream() = 0;
 };
 struct IWICBitmapCodecInfo_ : IWICComponentInfo_ {
     virtual HRESULT WINAPI GetContainerFormat(GUID *g) = 0;
@@ -531,6 +540,14 @@ bool wic_query_writer_items(IWICMetadataQueryWriter_ *w, std::vector<std::pair<s
 IWICMetadataReader_ *wic_parse_ifd(const BYTE *tiff, size_t n, size_t ifd_off, bool le, const GUID &fmt);
 HRESULT wic_guid_to_short_name(const GUID &g, UINT cch, WCHAR *name, UINT *actual);
 bool wic_short_name_to_guid(const WCHAR *name, size_t len, GUID *out);
+HRESULT wic_create_metadata_handler_info(const GUID &clsid, IWICComponentInfo_ **out);
+void wic_enum_metadata_handlers(DWORD types, std::vector<tt::IUnknown *> &items);
+HRESULT wic_create_metadata_reader(const GUID *fmt, const GUID *vendor, DWORD opts, IStream_ *s, IWICMetadataReader_ **out);
+HRESULT wic_create_metadata_reader_from_container(const GUID *container, const GUID *vendor, DWORD opts, IStream_ *s, IWICMetadataReader_ **out);
+HRESULT wic_create_metadata_writer(const GUID *fmt, const GUID *vendor, DWORD opts, IWICMetadataWriter_ **out);
+HRESULT wic_create_metadata_writer_from_reader(IWICMetadataReader_ *r, const GUID *vendor, IWICMetadataWriter_ **out);
+HRESULT wic_query_reader_from_block_reader(IWICMetadataBlockReader_ *br, IWICMetadataQueryReader_ **out);
+HRESULT wic_query_writer_from_block_writer(IWICMetadataBlockWriter_ *bw, IWICMetadataQueryWriter_ **out);
 
 /* ---- codecs (src/wic_codecs.cpp) ---- */
 struct wic_pattern { const BYTE *bytes; UINT len; };   /* at offset 0, mask all ones */
@@ -551,6 +568,7 @@ bool wic_codec_matches(const wic_codec *c, const BYTE *head, size_t n);
 HRESULT wic_create_component_info(const GUID &clsid, IWICComponentInfo_ **out);
 struct wic_bag_prop { const char *name; USHORT vt; double def; };
 HRESULT wic_create_property_bag(const wic_bag_prop *props, UINT n, IPropertyBag2_ **out);
+HRESULT wic_create_property_bag_from_pb2(const PROPBAG2_ *opts, UINT n, IPropertyBag2_ **out);
 bool wic_property_bag_get(IPropertyBag2_ *bag, const char *name, PROPVARIANT *v);
 
 /* ---- decoder/encoder backends (src/wic_codecs.cpp, src/wic_formats.cpp) ---- */

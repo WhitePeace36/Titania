@@ -57,14 +57,13 @@ public:
     {
         (void)log;
         if (!pp || !vals) return E_INVALIDARG;
-        HRESULT res = S_OK;
         for (ULONG i = 0; i < n; i++) {
             Prop *p = find(pp[i].pstrName);
-            if (!p) { if (errs) errs[i] = E_FAIL; res = E_FAIL; continue; }
+            if (!p) return E_FAIL;
             vals[i] = p->v;
             if (errs) errs[i] = S_OK;
         }
-        return res;
+        return S_OK;
     }
     HRESULT WINAPI Write(ULONG n, PROPBAG2_ *pp, VARIANT_ *vals) override
     {
@@ -73,29 +72,8 @@ public:
             Prop *p = find(pp[i].pstrName);
             if (!p) return E_FAIL;
             const VARIANT_ &v = vals[i];
-            if (v.vt == p->vt) { p->v = v; continue; }
-            /* numeric coercions between the scalar types the codecs use */
-            double d;
-            switch (v.vt) {
-            case VT_R4: d = v.fltVal; break;
-            case VT_R8: d = v.dblVal; break;
-            case VT_UI1: d = (BYTE)v.uhVal; break;
-            case VT_I1: d = (int8_t)v.uhVal; break;
-            case VT_UI2: d = (uint16_t)v.uhVal; break;
-            case VT_I2: d = (int16_t)v.uhVal; break;
-            case VT_UI4: case VT_UINT: d = (uint32_t)v.uhVal; break;
-            case VT_I4: case VT_INT: d = (int32_t)v.uhVal; break;
-            case VT_BOOL: d = v.boolVal ? 1 : 0; break;
-            default: return WINCODEC_ERR_PROPERTYUNEXPECTEDTYPE;
-            }
-            PROPVARIANT nv; memset(&nv, 0, sizeof nv); nv.vt = p->vt;
-            switch (p->vt) {
-            case VT_R4: nv.fltVal = (float)d; break;
-            case VT_R8: nv.dblVal = d; break;
-            case VT_BOOL: nv.boolVal = d ? -1 : 0; break;
-            default: nv.uhVal = (uint64_t)(int64_t)d; break;
-            }
-            p->v = nv;
+            if (v.vt != p->vt) return WINCODEC_ERR_PROPERTYUNEXPECTEDTYPE;
+            p->v = v;
         }
         return S_OK;
     }
@@ -103,7 +81,8 @@ public:
     HRESULT WINAPI GetPropertyInfo(ULONG first, ULONG n, PROPBAG2_ *pp, ULONG *got) override
     {
         if (!pp || !got) return E_INVALIDARG;
-        if (first >= props.size() || first + n > props.size()) return E_INVALIDARG;
+        if (!n && !first) { *got = 0; return S_OK; }
+        if (first >= props.size() || n > props.size() - first) return WINCODEC_ERR_VALUEOUTOFRANGE;
         for (ULONG i = 0; i < n; i++) {
             const Prop &p = props[first + i];
             memset(&pp[i], 0, sizeof pp[i]);
@@ -134,6 +113,23 @@ HRESULT wic_create_property_bag(const wic_bag_prop *props, UINT n, IPropertyBag2
         default: p.v.uhVal = (uint64_t)(int64_t)props[i].def; break;
         }
         b->props.push_back(p);
+    }
+    *out = b;
+    return S_OK;
+}
+HRESULT wic_create_property_bag_from_pb2(const PROPBAG2_ *opts, UINT n, IPropertyBag2_ **out)
+{
+    if (!out || (n && !opts)) return E_INVALIDARG;
+    *out = nullptr;
+    PropBag *b = new PropBag();
+    for (UINT i = 0; i < n; i++) {
+        if (!opts[i].pstrName) { b->Release(); return E_INVALIDARG; }
+        PropBag::Prop p;
+        p.name = (const char16_t *)opts[i].pstrName;
+        p.vt = opts[i].vt;
+        memset(&p.v, 0, sizeof p.v);
+        p.v.vt = p.vt;
+        b->props.push_back(std::move(p));
     }
     *out = b;
     return S_OK;
@@ -1448,10 +1444,10 @@ public:
     {
         if (!actual || (count && !fmts)) return E_INVALIDARG;
         UINT n = 0; while (c->formats[n]) n++;
-        *actual = n;
-        if (!fmts) return S_OK;
-        if (count < n) return WINCODEC_ERR_INSUFFICIENTBUFFER;
-        for (UINT i = 0; i < n; i++) fmts[i] = *c->formats[i];
+        if (!fmts) { *actual = n; return S_OK; }
+        UINT k = std::min(count, n);
+        for (UINT i = 0; i < k; i++) fmts[i] = *c->formats[i];
+        *actual = k;
         return S_OK;
     }
     HRESULT WINAPI GetColorManagementVersion(UINT cch, WCHAR *s, UINT *a) override { return copy_ascii("1.0.0.0", cch, s, a); }
@@ -1530,29 +1526,54 @@ public:
     {
         if (!actual || (count && !fmts)) return E_INVALIDARG;
         size_t n; const wic_pf *l = wic_pf_list(&n);
-        UINT k = 0;
-        for (size_t i = 0; i < n; i++) if (l[i].flags & PF_CONVERT) { if (fmts && k < count) fmts[k] = *l[i].guid; k++; }
-        *actual = k;
-        return fmts && count < k ? WINCODEC_ERR_INSUFFICIENTBUFFER : S_OK;
+        UINT k = 0, copied = 0;
+        for (size_t i = 0; i < n; i++) if (l[i].flags & PF_CONVERT) {
+            if (fmts && copied < count) fmts[copied++] = *l[i].guid;
+            k++;
+        }
+        *actual = fmts ? copied : k;
+        return S_OK;
     }
     HRESULT WINAPI CreateInstance(IWICFormatConverter_ **c) override { return wic_create_converter(c); }
 };
+}
+
+static pthread_mutex_t g_ci_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<std::pair<GUID, IWICComponentInfo_ *>> &ci_cache()
+{
+    static auto *c = new std::vector<std::pair<GUID, IWICComponentInfo_ *>>();
+    return *c;
 }
 
 HRESULT wic_create_component_info(const GUID &clsid, IWICComponentInfo_ **out)
 {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
+    GUID key = clsid;
+    if (key == CLSID_WICPngDecoder1 || key == CLSID_WICPngDecoder2) key = CLSID_WICPngDecoder;
+    tt::ScopedLock l(g_ci_cache_lock);
+    for (auto &e : ci_cache())
+        if (e.first == key) { e.second->AddRef(); *out = e.second; return S_OK; }
+    IWICComponentInfo_ *fresh = nullptr;
     for (const wic_codec &c : codecs)
-        if (*c.clsid == clsid) {
+        if (*c.clsid == key) {
             if (c.available && !c.available()) break;
-            if (c.encoder) *out = new EncoderInfo(&c); else *out = new DecoderInfo(&c);
-            return S_OK;
+            if (c.encoder) fresh = new EncoderInfo(&c); else fresh = new DecoderInfo(&c);
+            break;
         }
-    if (clsid == CLSID_WICPngDecoder1 || clsid == CLSID_WICPngDecoder2) { *out = new DecoderInfo(&codecs[0]); return S_OK; }
-    if (clsid == CLSID_WICDefaultFormatConverter) { *out = new ConverterInfo(); return S_OK; }
-    if (const wic_pf *pf = wic_pf_find(clsid)) if (pf->bpp) { *out = new PixelFormatInfo(pf); return S_OK; }
-    return WINCODEC_ERR_COMPONENTNOTFOUND;
+    if (!fresh && key == CLSID_WICDefaultFormatConverter) fresh = new ConverterInfo();
+    if (!fresh) {
+        if (const wic_pf *pf = wic_pf_find(key)) if (pf->bpp) fresh = new PixelFormatInfo(pf);
+    }
+    if (!fresh) {
+        HRESULT hr = wic_create_metadata_handler_info(key, &fresh);
+        if (FAILED(hr)) return hr;
+    }
+    if (!fresh) return WINCODEC_ERR_COMPONENTNOTFOUND;
+    ci_cache().push_back({ key, fresh });   /* cache owns 1 ref so singleton identity persists */
+    fresh->AddRef();
+    *out = fresh;
+    return S_OK;
 }
 
 std::shared_ptr<wic_bytes> wic_decoder_bytes(IWICBitmapDecoder_ *d)
