@@ -274,12 +274,59 @@ struct IWMMetadataEditor_ : tt::IUnknown {
 struct IWMMetadataEditor2_ : IWMMetadataEditor_ {
     virtual HRESULT WINAPI OpenEx(const WCHAR *path, DWORD access, DWORD share) = 0;
 };
+struct IWMWriter_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetProfileByID(const GUID &guidProfile) = 0;
+    virtual HRESULT WINAPI SetProfile(IWMProfile_ *pProfile) = 0;
+    virtual HRESULT WINAPI SetOutputFilename(const WCHAR *pwszFilename) = 0;
+    virtual HRESULT WINAPI GetInputCount(DWORD *pcInputs) = 0;
+    virtual HRESULT WINAPI GetInputProps(DWORD dwInputNum, IWMMediaProps_ **ppInput) = 0;
+    virtual HRESULT WINAPI SetInputProps(DWORD dwInputNum, IWMMediaProps_ *pInput) = 0;
+    virtual HRESULT WINAPI GetInputFormatCount(DWORD dwInputNumber, DWORD *pcFormats) = 0;
+    virtual HRESULT WINAPI GetInputFormat(DWORD dwInputNumber, DWORD dwFormatNumber, IWMMediaProps_ **pProps) = 0;
+    virtual HRESULT WINAPI BeginWriting() = 0;
+    virtual HRESULT WINAPI EndWriting() = 0;
+    virtual HRESULT WINAPI AllocateSample(DWORD dwSampleSize, INSSBuffer_ **ppSample) = 0;
+    virtual HRESULT WINAPI WriteSample(DWORD dwInputNum, QWORD cnsSampleTime, DWORD dwFlags, INSSBuffer_ *pSample) = 0;
+    virtual HRESULT WINAPI Flush() = 0;
+};
+struct IWMWriterAdvanced_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetSinkCount(DWORD *pcSinks) = 0;
+    virtual HRESULT WINAPI GetSink(DWORD dwSinkNum, tt::IUnknown **ppSink) = 0;
+    virtual HRESULT WINAPI AddSink(tt::IUnknown *pSink) = 0;
+    virtual HRESULT WINAPI RemoveSink(tt::IUnknown *pSink) = 0;
+    virtual HRESULT WINAPI WriteStreamSample(WORD wStreamNum, QWORD cnsSampleTime, DWORD msSampleSendTime, QWORD cnsSampleDuration, DWORD dwFlags, INSSBuffer_ *pSample) = 0;
+    virtual HRESULT WINAPI SetLiveSource(BOOL fIsLiveSource) = 0;
+    virtual HRESULT WINAPI IsRealTime(BOOL *pfRealTime) = 0;
+    virtual HRESULT WINAPI GetWriterTime(QWORD *pCurrentTime) = 0;
+    virtual HRESULT WINAPI GetStatistics(WORD wStreamNum, void *pStats) = 0;
+    virtual HRESULT WINAPI SetSyncTolerance(DWORD msWindow) = 0;
+    virtual HRESULT WINAPI GetSyncTolerance(DWORD *pmsWindow) = 0;
+};
+struct IWMWriterAdvanced2_ : IWMWriterAdvanced_ {
+    virtual HRESULT WINAPI GetInputSetting(DWORD dwInputNum, const WCHAR *pszName, int *pType, BYTE *pValue, WORD *pcbLength) = 0;
+    virtual HRESULT WINAPI SetInputSetting(DWORD dwInputNum, const WCHAR *pszName, int Type, const BYTE *pValue, WORD cbLength) = 0;
+};
+struct IWMWriterAdvanced3_ : IWMWriterAdvanced2_ {
+    virtual HRESULT WINAPI GetStatisticsEx(WORD wStreamNum, void *pStats) = 0;
+    virtual HRESULT WINAPI SetNonBlocking() = 0;
+};
+struct IWMWriterPreprocess_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetMaxPreprocessingPasses(DWORD input, DWORD flags, DWORD *passes) = 0;
+    virtual HRESULT WINAPI SetNumPreprocessingPasses(DWORD input, DWORD flags, DWORD passes) = 0;
+    virtual HRESULT WINAPI BeginPreprocessingPass(DWORD input, DWORD flags) = 0;
+    virtual HRESULT WINAPI PreprocessSample(DWORD input, QWORD sample_time, DWORD flags, INSSBuffer_ *sample) = 0;
+    virtual HRESULT WINAPI EndPreprocessingPass(DWORD input, DWORD flags) = 0;
+};
 
 #define WM_IID(name, a) TT_GUID(name, a, 0x2b2b, 0x11d3, 0xb3, 0x6b, 0x00, 0xc0, 0x4f, 0x61, 0x08, 0xff)
 WM_IID(IID_IWMReaderCallback, 0x96406bd8); WM_IID(IID_IWMReaderCallbackAdvanced, 0x96406beb);
 WM_IID(IID_IWMStreamConfig, 0x96406bdc); WM_IID(IID_IWMProfile, 0x96406bdb); WM_IID(IID_IWMMediaProps, 0x96406bce);
 WM_IID(IID_IWMOutputMediaProps, 0x96406bd7); WM_IID(IID_IWMMetadataEditor, 0x96406bd9); WM_IID(IID_IWMReader, 0x96406bd6);
 WM_IID(IID_IWMReaderAdvanced, 0x96406bea); WM_IID(IID_IWMHeaderInfo, 0x96406bda);
+WM_IID(IID_IWMWriter, 0x96406bd4); WM_IID(IID_IWMWriterAdvanced, 0x96406be3);
+TT_GUID(IID_IWMWriterAdvanced2, 0x962dc1ec, 0xc046, 0x4db8, 0x9c, 0xc7, 0x26, 0xce, 0xae, 0x50, 0x08, 0x17);
+TT_GUID(IID_IWMWriterAdvanced3, 0x2cd6492d, 0x7c37, 0x4e76, 0x9d, 0x3b, 0x59, 0x26, 0x11, 0x83, 0xa2, 0x2e);
+TT_GUID(IID_IWMWriterPreprocess, 0xfc54a285, 0x38c4, 0x45b5, 0xaa, 0x23, 0x85, 0xb9, 0xf7, 0xcb, 0x42, 0x4b);
 TT_GUID(IID_IWMStatusCallback, 0x6d7cdc70, 0x9888, 0x11d3, 0x8e, 0xdc, 0x00, 0xc0, 0x4f, 0x61, 0x09, 0xcf);
 TT_GUID(IID_IWMProfile2, 0x07e72d33, 0xd94e, 0x4be7, 0x88, 0x43, 0x60, 0xae, 0x5f, 0xf7, 0xe5, 0xf5);
 TT_GUID(IID_IWMProfile3, 0x00ef96cc, 0xa461, 0x4546, 0x8b, 0xcd, 0xc9, 0xa2, 0x8f, 0x0e, 0x06, 0xf5);
@@ -2113,6 +2160,163 @@ public:
     }
 };
 
+class Writer final : public tt::Com<Writer, IWMWriter_> {
+    WmCore core_;
+    HeaderInfo header_{ this, &core_ };
+    bool live_ = false;
+    bool writing_ = false;
+    DWORD sync_tol_ = 3000;
+    std::vector<tt::IUnknown *> sinks_;
+    IWMProfile_ *profile_ = nullptr;
+
+    class Advanced final : public TearOff<IWMWriterAdvanced3_> {
+        Writer *w_;
+    public:
+        explicit Advanced(Writer *w) : TearOff(w), w_(w) {}
+        HRESULT WINAPI GetSinkCount(DWORD *pc) override
+        {
+            if (!pc || !tt_mem_writable(pc, sizeof(*pc))) return E_POINTER;
+            tt::ScopedLock l(w_->core_.lock);
+            *pc = (DWORD)w_->sinks_.size();
+            return S_OK;
+        }
+        HRESULT WINAPI GetSink(DWORD idx, tt::IUnknown **pp) override
+        {
+            if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
+            *pp = nullptr;
+            tt::IUnknown *s = nullptr;
+            {
+                tt::ScopedLock l(w_->core_.lock);
+                if (idx >= w_->sinks_.size()) return E_INVALIDARG;
+                s = w_->sinks_[idx];
+            }
+            if (s) s->AddRef();
+            *pp = s;
+            return S_OK;
+        }
+        HRESULT WINAPI AddSink(tt::IUnknown *s) override
+        {
+            if (!s || !tt_mem_readable(s, sizeof(void *))) return E_INVALIDARG;
+            s->AddRef();
+            tt::ScopedLock l(w_->core_.lock);
+            w_->sinks_.push_back(s);
+            return S_OK;
+        }
+        HRESULT WINAPI RemoveSink(tt::IUnknown *s) override
+        {
+            if (!s) return E_INVALIDARG;
+            tt::IUnknown *removed = nullptr;
+            {
+                tt::ScopedLock l(w_->core_.lock);
+                for (auto it = w_->sinks_.begin(); it != w_->sinks_.end(); ++it) {
+                    if (*it == s) { removed = *it; w_->sinks_.erase(it); break; }
+                }
+            }
+            if (!removed) return E_INVALIDARG;
+            removed->Release();
+            return S_OK;
+        }
+        HRESULT WINAPI WriteStreamSample(WORD, QWORD, DWORD, QWORD, DWORD, INSSBuffer_ *s) override
+        {
+            if (!s) return E_INVALIDARG;
+            tt::ScopedLock l(w_->core_.lock);
+            return w_->writing_ ? S_OK : NS_E_INVALID_REQUEST;
+        }
+        HRESULT WINAPI SetLiveSource(BOOL f) override { tt::ScopedLock l(w_->core_.lock); w_->live_ = f != 0; return S_OK; }
+        HRESULT WINAPI IsRealTime(BOOL *f) override { if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER; tt::ScopedLock l(w_->core_.lock); *f = w_->live_; return S_OK; }
+        HRESULT WINAPI GetWriterTime(QWORD *t) override { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; *t = 0; return S_OK; }
+        HRESULT WINAPI GetStatistics(WORD, void *st) override { if (!st) return E_POINTER; return E_NOTIMPL; }
+        HRESULT WINAPI SetSyncTolerance(DWORD ms) override { tt::ScopedLock l(w_->core_.lock); w_->sync_tol_ = ms; return S_OK; }
+        HRESULT WINAPI GetSyncTolerance(DWORD *ms) override { if (!ms || !tt_mem_writable(ms, sizeof(*ms))) return E_POINTER; tt::ScopedLock l(w_->core_.lock); *ms = w_->sync_tol_; return S_OK; }
+        HRESULT WINAPI GetInputSetting(DWORD, const WCHAR *, int *, BYTE *, WORD *) override { return E_NOTIMPL; }
+        HRESULT WINAPI SetInputSetting(DWORD, const WCHAR *, int, const BYTE *, WORD) override { return E_NOTIMPL; }
+        HRESULT WINAPI GetStatisticsEx(WORD, void *st) override { if (!st) return E_POINTER; return E_NOTIMPL; }
+        HRESULT WINAPI SetNonBlocking() override { return S_OK; }
+    } adv_{ this };
+
+    class Preprocess final : public TearOff<IWMWriterPreprocess_> {
+    public:
+        using TearOff::TearOff;
+        HRESULT WINAPI GetMaxPreprocessingPasses(DWORD, DWORD, DWORD *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return S_OK; }
+        HRESULT WINAPI SetNumPreprocessingPasses(DWORD, DWORD, DWORD) override { return E_NOTIMPL; }
+        HRESULT WINAPI BeginPreprocessingPass(DWORD, DWORD) override { return E_NOTIMPL; }
+        HRESULT WINAPI PreprocessSample(DWORD, QWORD, DWORD, INSSBuffer_ *) override { return E_NOTIMPL; }
+        HRESULT WINAPI EndPreprocessingPass(DWORD, DWORD) override { return E_NOTIMPL; }
+    } pre_{ this };
+
+public:
+    ~Writer()
+    {
+        std::vector<tt::IUnknown *> old_sinks;
+        IWMProfile_ *old_prof = nullptr;
+        {
+            tt::ScopedLock l(core_.lock);
+            old_sinks.swap(sinks_);
+            old_prof = profile_;
+            profile_ = nullptr;
+        }
+        for (tt::IUnknown *s : old_sinks) if (s) s->Release();
+        if (old_prof) old_prof->Release();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+        GUID g{};
+        memcpy(&g, p, sizeof(GUID));
+        if (g == IID_IUnknown || g == IID_IWMWriter) { AddRef(); *out = static_cast<IWMWriter_ *>(this); return S_OK; }
+        if (g == IID_IWMWriterAdvanced || g == IID_IWMWriterAdvanced2 || g == IID_IWMWriterAdvanced3) { AddRef(); *out = static_cast<IWMWriterAdvanced3_ *>(&adv_); return S_OK; }
+        if (g == IID_IWMWriterPreprocess) { AddRef(); *out = static_cast<IWMWriterPreprocess_ *>(&pre_); return S_OK; }
+        if (g == IID_IWMHeaderInfo || g == IID_IWMHeaderInfo2 || g == IID_IWMHeaderInfo3) { AddRef(); *out = static_cast<IWMHeaderInfo3_ *>(&header_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI SetProfileByID(const GUID &) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetProfile(IWMProfile_ *p) override
+    {
+        if (!p || !tt_mem_readable(p, sizeof(void *))) return E_INVALIDARG;
+        p->AddRef();
+        IWMProfile_ *old = nullptr;
+        { tt::ScopedLock l(core_.lock); old = profile_; profile_ = p; }
+        if (old) old->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI SetOutputFilename(const WCHAR *fn) override { if (!fn) return E_INVALIDARG; return S_OK; }
+    HRESULT WINAPI GetInputCount(DWORD *pc) override
+    {
+        if (!pc || !tt_mem_writable(pc, sizeof(*pc))) return E_POINTER;
+        IWMProfile_ *p = nullptr;
+        { tt::ScopedLock l(core_.lock); p = profile_; }
+        if (!p) return NS_E_INVALID_REQUEST;
+        *pc = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI GetInputProps(DWORD, IWMMediaProps_ **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER; *pp = nullptr; return NS_E_INVALID_REQUEST; }
+    HRESULT WINAPI SetInputProps(DWORD, IWMMediaProps_ *) override { return NS_E_INVALID_REQUEST; }
+    HRESULT WINAPI GetInputFormatCount(DWORD, DWORD *pc) override { if (!pc || !tt_mem_writable(pc, sizeof(*pc))) return E_POINTER; *pc = 0; return NS_E_INVALID_REQUEST; }
+    HRESULT WINAPI GetInputFormat(DWORD, DWORD, IWMMediaProps_ **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER; *pp = nullptr; return NS_E_INVALID_REQUEST; }
+    HRESULT WINAPI BeginWriting() override { tt::ScopedLock l(core_.lock); writing_ = true; return S_OK; }
+    HRESULT WINAPI EndWriting() override { tt::ScopedLock l(core_.lock); if (!writing_) return NS_E_INVALID_REQUEST; writing_ = false; return S_OK; }
+    HRESULT WINAPI AllocateSample(DWORD sz, INSSBuffer_ **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
+        *pp = nullptr;
+        if (sz > 64u * 1024u * 1024u) return E_OUTOFMEMORY;
+        auto *b = new (std::nothrow) Buffer(sz);
+        if (!b) return E_OUTOFMEMORY;
+        *pp = b;
+        return S_OK;
+    }
+    HRESULT WINAPI WriteSample(DWORD, QWORD, DWORD, INSSBuffer_ *s) override
+    {
+        if (!s) return E_INVALIDARG;
+        tt::ScopedLock l(core_.lock);
+        return writing_ ? S_OK : NS_E_INVALID_REQUEST;
+    }
+    HRESULT WINAPI Flush() override { return S_OK; }
+};
+
 }   /* namespace */
 
 /* ================================================================== exports */
@@ -2143,9 +2347,13 @@ static WINAPI HRESULT tt_WMCreateEditor(IWMMetadataEditor_ **out)
     *out = new Editor;
     return S_OK;
 }
-/* no writer, indexer, sinks or license backup */
-static WINAPI HRESULT tt_WMCreateWriter(tt::IUnknown *, void **out) { if (!out) return E_INVALIDARG; *out = nullptr; TT_FIXME("wmvcore: WMCreateWriter\n"); return E_NOTIMPL; }
-static WINAPI HRESULT tt_WMCreateWriterPriv(void **out) { if (!out) return E_INVALIDARG; *out = nullptr; return E_NOTIMPL; }
+static WINAPI HRESULT tt_WMCreateWriter(tt::IUnknown *, IWMWriter_ **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+    *out = new (std::nothrow) Writer;
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+static WINAPI HRESULT tt_WMCreateWriterPriv(IWMWriter_ **out) { return tt_WMCreateWriter(nullptr, out); }
 static WINAPI HRESULT tt_WMCreateIndexer(void **out) { if (!out) return E_INVALIDARG; *out = nullptr; return E_NOTIMPL; }
 static WINAPI HRESULT tt_WMCreateWriterFileSink(void **out) { if (!out) return E_INVALIDARG; *out = nullptr; return E_NOTIMPL; }
 static WINAPI HRESULT tt_WMCreateWriterNetworkSink(void **out) { if (!out) return E_INVALIDARG; *out = nullptr; return E_NOTIMPL; }

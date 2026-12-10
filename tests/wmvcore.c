@@ -310,11 +310,12 @@ static void test_api(void)
         CHECK_HR(IWMMetadataEditor_Flush(ed), NS_E_INVALID_REQUEST);
         CHECK_HR(IWMMetadataEditor_Release(ed), 0);
     }
-    /* no writer */
+    /* writer */
     {
-        IWMWriter *w = (IWMWriter *)0xdeadbeef;
-        CHECK_HR(pWMCreateWriter(NULL, &w), E_NOTIMPL);
-        CHECK(!w);
+        IWMWriter *w = NULL;
+        CHECK_HR(pWMCreateWriter(NULL, &w), S_OK);
+        CHECK(w != NULL);
+        if (w) CHECK_HR(IWMWriter_Release(w), 0);
         CHECK_HR(pWMCreateWriter(NULL, NULL), E_INVALIDARG);
     }
     /* URL helpers (Windows results from Wine's tests) */
