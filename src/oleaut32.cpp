@@ -752,12 +752,11 @@ static WINAPI HRESULT tt_SafeArrayCopyData(SAFEARRAY *src, SAFEARRAY *dst)
     for (USHORT i = 0; i < src->cDims; i++) if (src->rgsabound[i].cElements != dst->rgsabound[i].cElements) return E_INVALIDARG;
     size_t bytes = 0;
     if (!sa_bytes(src, src->rgsabound[0].cElements, &bytes)) return E_INVALIDARG;
-    if (!(dst->fFeatures & FADF_RECORD)) sa_clear_elements(dst);
+    if (!((src->fFeatures & FADF_RECORD) && (dst->fFeatures & FADF_RECORD) && sa_rec(src))) sa_clear_elements(dst);
     ULONG64 n = sa_count(src);
     if (!n) return S_OK;
     if (!src->pvData || !dst->pvData) return E_INVALIDARG;
     if ((src->fFeatures & FADF_RECORD) && sa_rec(src)) {
-        memset(dst->pvData, 0, bytes);
         for (ULONG64 i = 0; i < n; i++) {
             HRESULT hr = sa_rec(src)->RecordCopy((uint8_t *)src->pvData + i * src->cbElements, (uint8_t *)dst->pvData + i * src->cbElements);
             if (hr < 0) return hr;

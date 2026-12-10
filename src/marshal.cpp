@@ -164,7 +164,7 @@ public:
             if (hr < 0) orpc::drop_ref(d.ref);
             return hr;
         }
-        if (apt > 0 && apt == cur_apt && is_typelib_ps(iid)) orpc::prepare_apartment();
+        if (apt > 0 && apt == cur_apt) orpc::prepare_apartment();
         tt::IUnknown *itf = nullptr;
         HRESULT hr = src->QueryInterface(iid, (void **)&itf);
         if (hr < 0) return hr;

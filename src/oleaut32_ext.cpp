@@ -3411,7 +3411,9 @@ static void ctl_td_layout(CreateTypeInfoView *view, int syskind, const CtlTypeDe
         break;
     }
     case VT_USERDEFINED: {
-        if (view) {
+        static __thread int alias_depth = 0;
+        if (view && alias_depth < 16) {
+            alias_depth++;
             ITypeInfo *ref = nullptr;
             if (view->GetRefTypeInfo(td.hreftype, &ref) >= 0 && ref) {
                 TYPEATTR *ra = nullptr;
@@ -3422,6 +3424,7 @@ static void ctl_td_layout(CreateTypeInfoView *view, int syskind, const CtlTypeDe
                 }
                 ref->Release();
             }
+            alias_depth--;
         }
         break;
     }
@@ -3849,6 +3852,13 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
         int32_t lib_doc_off  = add_str(doc);
         int32_t lib_help_off = add_str(helpfile);
 
+        /* Snapshot {tkind, align} per type under each type's lock before the main loop */
+        std::vector<std::pair<int, WORD>> type_meta(types.size());
+        for (size_t i = 0; i < types.size(); i++) {
+            tt::ScopedLock tl(types[i]->lock);
+            type_meta[i] = { types[i]->tkind, types[i]->align };
+        }
+
         /* Build typeinfo descriptors (0x64 bytes each) and per-type member blobs */
         std::vector<uint8_t> seg_ti(types.empty() ? 4 : types.size() * 0x64, 0);
         std::vector<std::vector<uint8_t>> member_blobs(types.size());
@@ -3937,13 +3947,14 @@ struct CreateTypeLib2Impl final : ICreateTypeLib2_ {
             WORD ti_align = t->align;
             if (t->tkind == 6 /* TKIND_ALIAS */) {
                 if (t->alias_td.vt == VT_USERDEFINED) {
-                    /* Resolve local hreftype directly without re-locking lib->lock */
-                    if ((t->alias_td.hreftype & 1u) == 0) {
-                        size_t ref_i = t->alias_td.hreftype / 0x64u;
-                        if (ref_i < types.size()) {
-                            CreateTypeInfo2Impl *rt = types[ref_i];
-                            inst_size = (rt->tkind == 3 || rt->tkind == 4) ? ((syskind == 3) ? 8u : 4u) : 0u;
-                            ti_align = rt->align;
+                    /* Resolve local hreftype from locked snapshot */
+                    HREFTYPE href = t->alias_td.hreftype;
+                    if ((href & 1u) == 0 && ((href & ~3u) % 0x64u) == 0) {
+                        size_t ref_i = (href & ~3u) / 0x64u;
+                        if (ref_i < type_meta.size()) {
+                            int rkind = type_meta[ref_i].first;
+                            inst_size = (rkind == 3 || rkind == 4) ? ((syskind == 3) ? 8u : 4u) : 0u;
+                            ti_align = type_meta[ref_i].second;
                         }
                     }
                 } else {

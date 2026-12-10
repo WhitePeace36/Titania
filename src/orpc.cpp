@@ -914,19 +914,12 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
         for (const ObjRef &ref : exported) unexport_ref(ref, self->mgr->pid);
     else st = rpc(self->mgr->pid, w, M_CALL, self->mgr->oid, self->iid, idx, 0, &h, &r, nullptr);
     if (own_buf) { if (w.b.capacity() <= (1u << 20)) w.b.swap(tc->buf); tc->buf_busy = false; }
-    if (err < 0) {
+    if (st < 0) {
         for (uint16_t i = 0; i < m.n; i++) {   /* out-only pointers come back cleared */
             const Param &p = m.p[i];
             if (!p.in && p.out && p.t->kind == K_PTR && p.t->sub && *(void **)(args + p.off) &&
                 tt_mem_writable(*(void **)(args + p.off), p.t->sub->mem))
                 memset(*(void **)(args + p.off), 0, p.t->sub->mem);
-        }
-        return (uintptr_t)(intptr_t)err;
-    }
-    if (st < 0) {
-        for (uint16_t i = 0; i < m.n; i++) {   /* out-only pointers come back cleared */
-            const Param &p = m.p[i];
-            if (!p.in && p.out && p.t->kind == K_PTR && *(void **)(args + p.off)) memset(*(void **)(args + p.off), 0, p.t->sub->mem);
         }
         return (uintptr_t)(intptr_t)st;
     }
@@ -1949,9 +1942,7 @@ HRESULT tt_orpc_wrap_inproc(tt::IUnknown *itf, long src_apt, const GUID &iid, vo
     orpc::ObjRef ref;
     HRESULT hr = tt_orpc_export_class(itf, iid, 0, src_apt, &ref);
     if (hr < 0) return hr;
-    hr = orpc::import_itf(ref, iid, out);
-    if (hr < 0) orpc::drop_ref(ref);
-    return hr;
+    return orpc::import_itf(ref, iid, out);
 }
 
 /* process exit: our publications and socket go */

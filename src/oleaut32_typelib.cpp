@@ -887,27 +887,34 @@ HRESULT WINAPI TypeInfoImpl::GetTypeAttr(TYPEATTR **out)
     if (iface_view) a->wTypeFlags = (WORD)(flags | TYPEFLAG_FOLEAUTOMATION);
     a->wMajorVerNum = t->major; a->wMinorVerNum = t->minor;
     if (kind == TKIND_ALIAS) {
-        if (TT_64 && lib->L.syskind == 1 /* SYS_WIN32 */) {
+        bool x32_on_64 = TT_64 && lib->L.syskind == 1 /* SYS_WIN32 */;
+        bool x64_on_32 = !TT_64 && lib->L.syskind == 3 /* SYS_WIN64 */;
+        if (x32_on_64 || x64_on_32) {
             VARTYPE avt = (VARTYPE)(t->alias.vt & VT_TYPEMASK);
             if (avt == VT_BSTR || avt == VT_DISPATCH || avt == VT_UNKNOWN || avt == VT_PTR ||
                 avt == VT_SAFEARRAY || avt == VT_LPSTR || avt == VT_LPWSTR) {
                 a->cbSizeInstance = sizeof(void *);
-                a->cbAlignment = sizeof(void *);
+                if (x32_on_64) a->cbAlignment = sizeof(void *);
             } else if (avt == VT_VARIANT) {
                 a->cbSizeInstance = sizeof(VARIANT);
-                a->cbAlignment = sizeof(void *);
-            } else if (avt == VT_R8 || avt == VT_CY || avt == VT_DATE || avt == VT_I8 || avt == VT_UI8 || avt == VT_DECIMAL) {
+                if (x32_on_64) a->cbAlignment = sizeof(void *);
+            } else if (x32_on_64 && (avt == VT_R8 || avt == VT_CY || avt == VT_DATE || avt == VT_I8 || avt == VT_UI8 || avt == VT_DECIMAL)) {
                 a->cbAlignment = sizeof(void *);
             } else if (avt == VT_USERDEFINED) {
-                ITypeInfo *ref = nullptr;
-                TYPEATTR *ra = nullptr;
-                if (GetRefTypeInfo(t->alias.hreftype, &ref) >= 0 && ref) {
-                    if (ref->GetTypeAttr(&ra) >= 0 && ra) {
-                        a->cbSizeInstance = ra->cbSizeInstance;
-                        a->cbAlignment = ra->cbAlignment;
-                        ref->ReleaseTypeAttr(ra);
+                static __thread int alias_depth = 0;
+                if (alias_depth < 16) {
+                    alias_depth++;
+                    ITypeInfo *ref = nullptr;
+                    TYPEATTR *ra = nullptr;
+                    if (GetRefTypeInfo(t->alias.hreftype, &ref) >= 0 && ref) {
+                        if (ref->GetTypeAttr(&ra) >= 0 && ra) {
+                            a->cbSizeInstance = ra->cbSizeInstance;
+                            a->cbAlignment = ra->cbAlignment;
+                            ref->ReleaseTypeAttr(ra);
+                        }
+                        ref->Release();
                     }
-                    ref->Release();
+                    alias_depth--;
                 }
             }
         }
