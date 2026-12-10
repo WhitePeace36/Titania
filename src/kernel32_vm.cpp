@@ -617,23 +617,25 @@ static bool guard_consume_locked(uintptr_t a)
  * The armed zone of a stack Titania made counts as the next guard (its overflow is tt_vm_fault's code 2). */
 /* Windows keeps max(TEB.GuaranteedStackBytes, 2 pages; 1 on i386) above the lowest page. The frames of Titania's
  * dispatcher are larger than the kernel's and ntdll's, so a stack that is not small keeps more (bug: the handlers
- * of an overflow did not fit, the process ended). */
-static uintptr_t stack_room(tt_thread *t, uintptr_t lo, uintptr_t hi)
+ * of an overflow did not fit, the process ended) - unless sp is far above (a probe down to the limit, as Wine's and
+ * Microsoft's tests make: the handlers run at sp). */
+static uintptr_t stack_room(tt_thread *t, uintptr_t lo, uintptr_t hi, uintptr_t sp)
 {
     uintptr_t room = (hi - lo) / 4, most = 0x7000, least = TT_64 ? 0x2000 : 0x1000, want = *(uint32_t *)(t->teb + TEB_GuaranteedStackBytes);
     if (room > most) room = most;
+    if (sp < lo || sp >= lo + room + 0x10000) room = least;
     if (room < least) room = least;
     if (room < want && want < hi - lo) room = want;
     return (room + 0xFFF) & ~(uintptr_t)0xFFF;
 }
-static int stack_grow_locked(tt_thread *t, uintptr_t a)
+static int stack_grow_locked(tt_thread *t, uintptr_t a, uintptr_t sp)
 {
     if (!t || !t->teb) return 0;
     uintptr_t page = a & ~(uintptr_t)0xFFF, next = page - 0x1000;
     uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), hi = *(uintptr_t *)(t->teb + TEB_StackBase);
     if (page < lo || page >= hi) return 0;
     if (next >= (uintptr_t)t->stack_guard && next < (uintptr_t)t->stack_guard_end) { *(uintptr_t *)(t->teb + TEB_StackLimit) = page; return 1; }
-    if (page < lo + 0x1000 + stack_room(t, lo, hi)) {
+    if (page < lo + 0x1000 + stack_room(t, lo, hi, sp)) {
         for (uintptr_t p = lo + 0x1000; p < page; p += 0x1000) {
             region_node *r = region_find((void *)p);
             if (!r || (r->r.state != MEM_RESERVE && !(r->r.state == MEM_COMMIT && (r->r.prot & 0x100)))) continue;
@@ -656,7 +658,7 @@ static int stack_grow_locked(tt_thread *t, uintptr_t a)
  * the program saw nothing wrong in its small stack). The stack is committed down to the touched page and the guard
  * set again below that. Asked by the fault handlers for host code only: the program's own code that skips its guard
  * gets the access violation, as on Windows. 0: not that; 1: go on; 2: go on, and the stack is at its end. */
-extern "C" int tt_vm_stack_host(tt_thread *t, void *addr)
+extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp)
 {
     if (!t || !t->teb || !__atomic_load_n(&vm_guards, __ATOMIC_RELAXED) || __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self()) return 0;
     uintptr_t page = (uintptr_t)addr & ~(uintptr_t)0xFFF, limit = *(uintptr_t *)(t->teb + TEB_StackLimit) & ~(uintptr_t)0xFFF;
@@ -669,7 +671,7 @@ extern "C" int tt_vm_stack_host(tt_thread *t, void *addr)
     if (n && g && n->r.state == MEM_RESERVE && g->r.state == MEM_COMMIT && (g->r.prot & 0x100) && n->r.alloc_base == g->r.alloc_base
         && mprotect((void *)page, limit - page, PROT_READ | PROT_WRITE) == 0) {
         region_set((uint8_t *)page, limit - page, 0x04 /* PAGE_READWRITE */, MEM_COMMIT);
-        done = stack_grow_locked(t, page) == 2 ? 2 : 1;
+        done = stack_grow_locked(t, page, sp) == 2 ? 2 : 1;
     }
     region_in_fault = false;
     mem_lock_leave();
@@ -786,7 +788,7 @@ static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD 
 /* _resetstkoflw on a stack the program reserved itself or a fiber's: the guard back above the room for the overflow */
 static int program_stack_guard_reset(tt_thread *t, uintptr_t lo, uintptr_t hi)
 {
-    uintptr_t sp = (uintptr_t)__builtin_frame_address(0), room = stack_room(t, lo, hi), guard = lo + room, flo;
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0), room = stack_room(t, lo, hi, lo), guard = lo + room, flo;
     if (on_fiber_stack(t, &flo))
         return sp >= lo + TT_FIBER_GUARD + 0x1000 && mprotect((void *)lo, TT_FIBER_GUARD, PROT_NONE) == 0;
     uintptr_t *limit = (uintptr_t *)(t->teb + TEB_StackLimit);
@@ -866,13 +868,13 @@ extern "C" void *tt_stack_zone_return(tt_thread *t, void **addr)
  *      STATUS_STACK_OVERFLOW instead
  *   0  anything else */
 static bool rview_fault(void *addr, int write);
-extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write)
+extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write, uintptr_t sp)
 {
     if (__atomic_load_n(&vm_guards, __ATOMIC_RELAXED) && __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) != pthread_self()) {
         mem_lock_enter();
         region_in_fault = true;
         bool g = guard_consume_locked((uintptr_t)addr), now_ok = false;
-        int grown = g ? stack_grow_locked(t, (uintptr_t)addr) : 0;
+        int grown = g ? stack_grow_locked(t, (uintptr_t)addr, sp) : 0;
         region_in_fault = false;
         if (!g) {   /* another thread took the guard off (its fault, VirtualProtect) between this fault and now */
             region_node *n = region_find(addr);

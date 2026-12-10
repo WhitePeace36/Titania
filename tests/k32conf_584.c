@@ -441,9 +441,9 @@ static void stack_growth(void)
 #define ON_STACK(stop) do { *dealloc = stack; tib->StackBase = top; tib->StackLimit = top; \
         r = call_on_stack(touch_down, (stop), top); limit = tib->StackLimit; \
         *dealloc = old_dealloc; tib->StackBase = old_base; tib->StackLimit = old_limit; } while (0)
-    ON_STACK(stack + 0x8000);
+    ON_STACK(stack + 0x4000);
     CHECK(r == 42);
-    CHECK((char *)limit <= stack + 0x8000 && (char *)limit > stack);
+    CHECK((char *)limit <= stack + 0x4000 && (char *)limit > stack);
     CHECK(VirtualQuery(top - 0x2000, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT && mbi.Protect == PAGE_READWRITE);
     CHECK(VirtualQuery((char *)limit - 0x1000, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT && mbi.Protect == (PAGE_READWRITE | PAGE_GUARD));
     CHECK(VirtualQuery(stack, &mbi, sizeof mbi) && mbi.State == MEM_RESERVE);

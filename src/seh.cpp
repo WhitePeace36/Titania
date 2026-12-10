@@ -1849,8 +1849,8 @@ extern "C" uintptr_t tt_peek_resume(uintptr_t pc);   /* kernel32.cpp: the inline
 extern __thread uintptr_t tt_peek_fault_addr;
 extern __thread int tt_peek_fault_vm;
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp: a base DLL's export directory, built on first access */
-extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write);   /* kernel32.cpp: guard pages, the end of the stack */
-extern "C" int tt_vm_stack_host(tt_thread *t, void *addr);   /* kernel32_vm.cpp */
+extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write, uintptr_t sp);   /* kernel32.cpp: guard pages, the end of the stack */
+extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp);   /* kernel32_vm.cpp */
 extern "C" void tt_stack_end_host(tt_thread *t, void *addr, void **slot);
 extern "C" bool tt_vm_fiber_guard_open(tt_thread *t, void *addr);
 extern "C" uintptr_t tt_stack_overflow_magic(void);
@@ -2131,7 +2131,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     void *fault_addr = si->si_addr;
     /* a guard page (PAGE_GUARD) or the end of the thread's stack: kernel32.cpp lifts the protection. That comes
      * first: a fault-safe read below then fails having used the guard up, as a probe of the Windows kernel does. */
-    int vm = sig == SIGSEGV && si->si_code == SEGV_ACCERR ? tt_vm_fault(si->si_addr, pe_thread ? tt_current() : NULL, (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0) : 0;
+    int vm = sig == SIGSEGV && si->si_code == SEGV_ACCERR ? tt_vm_fault(si->si_addr, pe_thread ? tt_current() : NULL, (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP]) : 0;
     if (sig == SIGSEGV && tt_lazy_export_dir(si->si_addr, 1)) return;   /* a base DLL's export directory, built now: the access runs again */
     if (vm == 3) return;
     bool stack_end = vm == 4;   /* a guard page like any other for the runtime's own accesses and probes */
@@ -2211,7 +2211,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         if (pe_thread && sig == SIGSEGV && si->si_code == SEGV_ACCERR) {
             /* the end of the stack: open what this code needs; the program gets the overflow when it is back there */
             tt_thread *t = tt_current();
-            int host = !vm ? tt_vm_stack_host(t, si->si_addr) : 0;
+            int host = !vm ? tt_vm_stack_host(t, si->si_addr, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP]) : 0;
             if (stack_end || host == 2 || (!vm && !host && tt_vm_fiber_guard_open(t, si->si_addr))) {
                 tt_stack_end_host(t, si->si_addr, program_return_slot(t, (DWORD64)uc->uc_mcontext.gregs[REG_RSP]));
                 return;
