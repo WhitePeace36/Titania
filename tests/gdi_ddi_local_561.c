@@ -43,14 +43,15 @@ static uintptr_t get_esp(void)
 #endif
 
 typedef struct _GDI_TABLE_ENTRY_T {
-    void *KernelData;
-    WORD  ProcessId;
-    WORD  Count;
-    WORD  Upper;
-    BYTE  Type;
-    BYTE  Flags;
-    void *UserData;
+    uint64_t KernelData;
+    WORD     ProcessId;
+    WORD     Count;
+    WORD     Upper;
+    BYTE     Type;
+    BYTE     Flags;
+    uint64_t UserData;
 } GDI_TABLE_ENTRY_T;
+_Static_assert(sizeof(GDI_TABLE_ENTRY_T) == 24, "GDI_TABLE_ENTRY_T WOW64/x64 size");
 
 static const char *const kAll74Exports[74] = {
     /* Group 1: GdiEntry1..12, 14..16 (15) */
@@ -720,7 +721,7 @@ int main(void)
 
     ESP_BEGIN();
     CHECK(pValHnd(locBr) && !pValHnd(NULL), "GdiValidateHandle");
-    HGDIOBJ truncated = (HGDIOBJ)((uintptr_t)locBr & 0xFFFFFu);
+    HGDIOBJ truncated = (HGDIOBJ)((uintptr_t)locBr & 0xFFFFu);
     CHECK(pFixUp(locBr) == locBr, "GdiFixUpHandle exact");
     CHECK(pFixUp(truncated) == locBr, "GdiFixUpHandle slot reconstruction got %p want %p",
           pFixUp(truncated), locBr);
@@ -748,9 +749,9 @@ int main(void)
     GDI_TABLE_ENTRY_T *tbl = (GDI_TABLE_ENTRY_T *)pQueryTbl();
     CHECK(tbl != NULL, "GdiQueryTable returned NULL");
     if (tbl) {
-        DWORD idx = (DWORD)((uintptr_t)locBr & 0xFFFFFu);
-        if (idx > 0 && idx < 4096) {
-            CHECK(tbl[idx].Type == OBJ_BRUSH, "GdiQueryTable[%lu].Type=%u want OBJ_BRUSH", idx, tbl[idx].Type);
+        DWORD idx = (DWORD)((uintptr_t)locBr & 0xFFFFu);
+        if (idx > 0 && idx < 0x10000u) {
+            CHECK(tbl[idx].Type == 0x10u, "GdiQueryTable[%lu].Type=0x%x want 0x10 (NTGDI_OBJ_BRUSH)", idx, tbl[idx].Type);
             CHECK(tbl[idx].ProcessId == (WORD)GetCurrentProcessId(), "GdiQueryTable pid mismatch");
         }
     }

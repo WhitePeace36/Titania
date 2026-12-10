@@ -61,7 +61,7 @@ static void test_gdi_shared_table(void)
     CHECK(rgn != NULL, "CreateRectRgn failed");
     UINT32 h = (UINT32)(uintptr_t)rgn;
     TEST_GDI_ENTRY *e = &tbl[h & 0xFFFFu];
-    CHECK(e->Object != 0, "region Object == 0");
+    CHECK(e->Object >= 0xFFFFF90000000000ull, "region Object=%#llx not synthetic kernel token", (unsigned long long)e->Object);
     CHECK(e->Unique == (USHORT)(h >> 16), "region Unique=%04x expected %04x", e->Unique, h >> 16);
     CHECK((e->Unique & 0x7Fu) == 0x04u, "region ExtType=%02x expected 04", e->Unique & 0x7Fu);
     CHECK((e->Unique & 0x80u) == 0u, "region StockFlag set");
@@ -71,7 +71,15 @@ static void test_gdi_shared_table(void)
     CHECK((e->LockCount >> 1) == 0, "region Count=%u", e->LockCount >> 1);
     CHECK((e->Unique >> 8) <= 127u, "region Gen=%u", e->Unique >> 8);
     DeleteObject(rgn);
-    CHECK(e->Unique == (USHORT)(h >> 16) && e->Object != 0, "deleted region entry cleared");
+    CHECK(e->Unique == (USHORT)(h >> 16) && e->Object >= 0xFFFFF90000000000ull, "deleted region entry cleared");
+
+    /* M2 + H3: GdiQueryTable matches PEB->GdiSharedHandleTable; GdiFixUpHandle handles new layout */
+    HMODULE gdi = GetModuleHandleA("gdi32.dll");
+    typedef void *(WINAPI *pGdiQueryTable_t)(void);
+    typedef HGDIOBJ (WINAPI *pGdiFixUpHandle_t)(HGDIOBJ);
+    pGdiQueryTable_t pQueryTbl = (pGdiQueryTable_t)(void *)GetProcAddress(gdi, "GdiQueryTable");
+    pGdiFixUpHandle_t pFixUp = (pGdiFixUpHandle_t)(void *)GetProcAddress(gdi, "GdiFixUpHandle");
+    if (pQueryTbl) CHECK(pQueryTbl() == tbl, "GdiQueryTable != PEB->GdiSharedHandleTable");
 
     HGDIOBJ sb = GetStockObject(WHITE_BRUSH);
     UINT32 hs = (UINT32)(uintptr_t)sb;
@@ -80,20 +88,53 @@ static void test_gdi_shared_table(void)
     CHECK((es->Unique & 0x7Fu) == 0x10u, "stock brush ExtType=%02x", es->Unique & 0x7Fu);
     CHECK((es->Unique & 0x80u) != 0u, "stock brush StockFlag not set");
     CHECK(es->Type == 0x10u, "stock brush Type=%02x", es->Type);
+    CHECK(es->ProcessId == 0u, "stock brush ProcessId=%u expected 0", es->ProcessId);
 
     HDC mdc = CreateCompatibleDC(NULL);
     UINT32 hm = (UINT32)(uintptr_t)mdc;
     TEST_GDI_ENTRY *em = &tbl[hm & 0xFFFFu];
     CHECK(em->Unique == (USHORT)(hm >> 16), "memdc Unique mismatch");
     CHECK((em->Unique & 0x7Fu) == 0x01u, "memdc ExtType=%02x", em->Unique & 0x7Fu);
-    DeleteDC(mdc);
+    if (pFixUp) {
+        CHECK(pFixUp((HGDIOBJ)(uintptr_t)(hm & 0xFFFFu)) == mdc, "GdiFixUpHandle(mdc index)");
+        CHECK(pFixUp((HGDIOBJ)(uintptr_t)(hm & 0x7FFFFFu)) == mdc, "GdiFixUpHandle(mdc index+ext)");
+        CHECK(pFixUp((HGDIOBJ)(uintptr_t)((hm & 0xFFFFu) | (0x10u << 16))) == NULL, "GdiFixUpHandle wrong ext");
+        CHECK(pFixUp((HGDIOBJ)(uintptr_t)((hm & 0xFFFFu) | (1u << 23))) == NULL, "GdiFixUpHandle non-stock with stock bit");
+        CHECK(pFixUp((HGDIOBJ)(uintptr_t)(hs & 0xFFFFFFu)) == sb, "GdiFixUpHandle(stock index+ext+stock)");
+    }
 
 #ifdef _WIN64
     HRGN rgn64 = CreateRectRgn(0, 0, 5, 5);
     HRGN hi = (HRGN)((ULONG_PTR)rgn64 | ((ULONG_PTR)0xDEADBEEFu << 32));
     CHECK(GetObjectType(hi) == OBJ_REGION, "GetObjectType(hi) == %lu", (unsigned long)GetObjectType(hi));
+    if (pFixUp) {
+        CHECK(pFixUp(hi) == rgn64, "GdiFixUpHandle(hi) did not canonicalize");
+        CHECK(pFixUp((HGDIOBJ)(((ULONG_PTR)rgn64 & 0x7FFFFFu) | ((ULONG_PTR)0xCAFEBABEu << 32))) == rgn64,
+              "GdiFixUpHandle(hi truncated) failed");
+    }
     CHECK(DeleteObject(hi), "DeleteObject(hi) failed");
+
+    /* M1: SelectObject / SelectPalette must store canonical handles (upper 32 bits cleared) */
+    HBRUSH br64 = CreateSolidBrush(RGB(1, 2, 3));
+    HBRUSH br_hi = (HBRUSH)((ULONG_PTR)br64 | ((ULONG_PTR)0xDEADBEEFu << 32));
+    HGDIOBJ old_br = SelectObject(mdc, br_hi);
+    CHECK(old_br != NULL, "SelectObject(hi brush) failed");
+    CHECK(GetCurrentObject(mdc, OBJ_BRUSH) == br64, "GetCurrentObject(OBJ_BRUSH) leaked upper 32 bits");
+    if (old_br) SelectObject(mdc, old_br);
+    DeleteObject(br_hi);
+
+    LOGPALETTE lp = { 0x300, 1, {{ 0, 0, 0, 0 }} };
+    HPALETTE pal64 = CreatePalette(&lp);
+    if (pal64) {
+        HPALETTE pal_hi = (HPALETTE)((ULONG_PTR)pal64 | ((ULONG_PTR)0xCAFEBABEu << 32));
+        HPALETTE old_pal = SelectPalette(mdc, pal_hi, FALSE);
+        CHECK(old_pal != NULL, "SelectPalette(hi pal) failed");
+        CHECK(GetCurrentObject(mdc, OBJ_PAL) == pal64, "GetCurrentObject(OBJ_PAL) leaked upper 32 bits");
+        if (old_pal) SelectPalette(mdc, old_pal, FALSE);
+        DeleteObject(pal_hi);
+    }
 #endif
+    DeleteDC(mdc);
 }
 
 typedef NTSTATUS (WINAPI *pNtUserBuildHwndList_t)(HANDLE, HWND, BOOLEAN, BOOLEAN, ULONG, ULONG, HWND *, ULONG *);
@@ -215,6 +256,9 @@ static void test_charprev_charnext(void)
     CHECK(CharNextA(NULL) == NULL, "CharNextA(NULL)");
 
     const WCHAR *ws = L"foobar";
+    CHECK(CharNextW(NULL) == NULL, "CharNextW(NULL)");
+    CHECK(CharNextW(ws) == ws + 1, "CharNextW normal");
+    CHECK(CharNextW(ws + 6) == ws + 6, "CharNextW NUL");
     CHECK(CharPrevW(ws, ws + 5) == ws + 4, "CharPrevW normal");
     CHECK(CharPrevW(ws + 1, ws) == ws, "CharPrevW cur<start");
     CHECK(CharPrevW(ws, NULL) == NULL, "CharPrevW cur==NULL");
@@ -324,9 +368,19 @@ static void test_user_gdi_conformance_regressions(void)
     pGFFD_t pGffd = (pGFFD_t)(void *)GetProcAddress(gdi, "GetFontFileData");
     if (pGfri && pGffi && pGffd) {
         HDC dc = CreateCompatibleDC(NULL);
+        /* M4: direct gdi32 entry points must probe invalid/read-only user pointers without faulting */
+        static const DWORD ro_ri[6] = { 24 };
+        CHECK(!pGfri(dc, (void *)(uintptr_t)1), "GetFontRealizationInfo(bad ptr) should fail");
+        CHECK(!pGfri(dc, (void *)ro_ri), "GetFontRealizationInfo(read-only ptr) should fail");
+        SetLastError(0);
+        CHECK(!pGffi(0, 0, NULL, 0, (SIZE_T *)(uintptr_t)1) && GetLastError() == ERROR_NOACCESS,
+              "GetFontFileInfo(bad needed) err=%lu", (unsigned long)GetLastError());
         struct { DWORD size, flags, cache_num, instance_id, file_count; WORD face_index, simulations; } ri = { sizeof(ri) };
         if (pGfri(dc, &ri) && ri.instance_id) {
             SIZE_T need = 0;
+            SetLastError(0);
+            CHECK(!pGffi(ri.instance_id, 0, (void *)(uintptr_t)1, 64, &need) && GetLastError() == ERROR_NOACCESS,
+                  "GetFontFileInfo(bad info) err=%lu", (unsigned long)GetLastError());
             CHECK(!pGffi(ri.instance_id, 0, NULL, 0, &need) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && need > 16,
                   "GetFontFileInfo size query");
             BYTE *ibuf = (BYTE *)calloc(1, need);
