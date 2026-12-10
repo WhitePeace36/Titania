@@ -10,6 +10,7 @@
 #include "nls.h"
 #include "com.h"
 #include "shell32_ns.h"
+#include <map>
 #include <string>
 #include <vector>
 #include <wctype.h>
@@ -110,11 +111,21 @@ static WINAPI void *tt_ILFindLastID(const void *pidl)
 }
 /* ================================================================== shell items */
 
+TT_GUID(IID_IUnknown_cd, 0x00000000, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IShellItem, 0x43826d1e, 0xe718, 0x42ee, 0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe);
 TT_GUID(IID_IModalWindow, 0xb4db1657, 0x70d7, 0x485e, 0x8e, 0x3e, 0x6f, 0xcb, 0x5a, 0x5c, 0x18, 0x02);
 TT_GUID(IID_IFileDialog, 0x42f85136, 0xdb7e, 0x439c, 0x85, 0xf1, 0xe4, 0x07, 0x5d, 0x13, 0x5f, 0xc8);
+TT_GUID(IID_IFileDialog2, 0x61744fc7, 0x85b5, 0x4791, 0xa9, 0xb0, 0x27, 0x22, 0x76, 0x30, 0x9b, 0x13);
 TT_GUID(IID_IFileOpenDialog, 0xd57c7288, 0xd4ad, 0x4768, 0xbe, 0x02, 0x9d, 0x96, 0x95, 0x32, 0xd9, 0x60);
 TT_GUID(IID_IFileSaveDialog, 0x84bccd23, 0x5fde, 0x4cdb, 0xae, 0xa4, 0xaf, 0x64, 0xb8, 0x3d, 0x78, 0xab);
+TT_GUID(IID_IFileDialogCustomize, 0xe6fdd21a, 0x163f, 0x4975, 0x9c, 0x8c, 0xa6, 0x9f, 0x1b, 0xa3, 0x70, 0x34);
+TT_GUID(IID_IFileDialogCustomizeAlt, 0x8016b7b3, 0x3d49, 0x4504, 0xa0, 0xaa, 0x2a, 0x37, 0x49, 0x4e, 0x60, 0x6f);
+TT_GUID(IID_IOleWindow_cd, 0x00000114, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IServiceProvider_cd, 0x6d5140c1, 0x7436, 0x11ce, 0x80, 0x34, 0x00, 0xaa, 0x00, 0x60, 0x09, 0xfa);
+TT_GUID(IID_IExplorerBrowserEvents_cd, 0x361bbdc7, 0xe6ee, 0x4e13, 0xbe, 0x58, 0x58, 0xe2, 0x24, 0x0c, 0x81, 0x0f);
+TT_GUID(IID_ICommDlgBrowser_cd, 0x000214f1, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_ICommDlgBrowser2_cd, 0x10339516, 0x2894, 0x11d2, 0x90, 0x39, 0x00, 0xc0, 0x4f, 0x8e, 0xeb, 0x3e);
+TT_GUID(IID_ICommDlgBrowser3_cd, 0xc8ad25a1, 0x3294, 0x41ee, 0x81, 0x65, 0x71, 0x17, 0x4b, 0xd0, 0x1c, 0x57);
 TT_GUID(CLSID_FileOpenDialog, 0xdc1c5a9c, 0xe88a, 0x4dde, 0xa5, 0xa1, 0x60, 0xf8, 0x2a, 0x20, 0xae, 0xf7);
 TT_GUID(CLSID_FileSaveDialog, 0xc0b4e2f3, 0xba21, 0x4773, 0x8d, 0xba, 0x33, 0x5e, 0xc9, 0x46, 0xeb, 0x8b);
 
@@ -185,6 +196,63 @@ struct IFileSaveDialog_ : IFileDialog_ {
     virtual HRESULT WINAPI SetCollectedProperties(void *list, BOOL append_default) = 0;
     virtual HRESULT WINAPI GetProperties(void **store) = 0;
     virtual HRESULT WINAPI ApplyProperties(IShellItem_ *si, void *store, HWND h, void *sink) = 0;
+};
+struct IFileDialog2_ : IFileDialog_ {
+    virtual HRESULT WINAPI SetCancelButtonLabel(const WCHAR *label) = 0;
+    virtual HRESULT WINAPI SetNavigationRoot(IShellItem_ *psi) = 0;
+};
+struct IFileDialogCustomize_ : tt::IUnknown {
+    virtual HRESULT WINAPI EnableOpenDropDown(DWORD id) = 0;
+    virtual HRESULT WINAPI AddMenu(DWORD id, const WCHAR *label) = 0;
+    virtual HRESULT WINAPI AddPushButton(DWORD id, const WCHAR *label) = 0;
+    virtual HRESULT WINAPI AddComboBox(DWORD id) = 0;
+    virtual HRESULT WINAPI AddRadioButtonList(DWORD id) = 0;
+    virtual HRESULT WINAPI AddCheckButton(DWORD id, const WCHAR *label, BOOL checked) = 0;
+    virtual HRESULT WINAPI AddEditBox(DWORD id, const WCHAR *text) = 0;
+    virtual HRESULT WINAPI AddSeparator(DWORD id) = 0;
+    virtual HRESULT WINAPI AddText(DWORD id, const WCHAR *text) = 0;
+    virtual HRESULT WINAPI SetControlLabel(DWORD id, const WCHAR *label) = 0;
+    virtual HRESULT WINAPI GetControlState(DWORD id, DWORD *state) = 0;
+    virtual HRESULT WINAPI SetControlState(DWORD id, DWORD state) = 0;
+    virtual HRESULT WINAPI GetEditBoxText(DWORD id, WCHAR **text) = 0;
+    virtual HRESULT WINAPI SetEditBoxText(DWORD id, const WCHAR *text) = 0;
+    virtual HRESULT WINAPI GetCheckButtonState(DWORD id, BOOL *checked) = 0;
+    virtual HRESULT WINAPI SetCheckButtonState(DWORD id, BOOL checked) = 0;
+    virtual HRESULT WINAPI AddControlItem(DWORD id, DWORD item_id, const WCHAR *label) = 0;
+    virtual HRESULT WINAPI RemoveControlItem(DWORD id, DWORD item_id) = 0;
+    virtual HRESULT WINAPI RemoveAllControlItems(DWORD id) = 0;
+    virtual HRESULT WINAPI GetControlItemState(DWORD id, DWORD item_id, DWORD *state) = 0;
+    virtual HRESULT WINAPI SetControlItemState(DWORD id, DWORD item_id, DWORD state) = 0;
+    virtual HRESULT WINAPI GetSelectedControlItem(DWORD id, DWORD *item_id) = 0;
+    virtual HRESULT WINAPI SetSelectedControlItem(DWORD id, DWORD item_id) = 0;
+    virtual HRESULT WINAPI StartVisualGroup(DWORD id, const WCHAR *label) = 0;
+    virtual HRESULT WINAPI EndVisualGroup() = 0;
+    virtual HRESULT WINAPI MakeProminent(DWORD id) = 0;
+    virtual HRESULT WINAPI SetControlItemText(DWORD id, DWORD item_id, const WCHAR *label) = 0;
+};
+struct IOleWindow_cd : tt::IUnknown {
+    virtual HRESULT WINAPI GetWindow(HWND *phwnd) = 0;
+    virtual HRESULT WINAPI ContextSensitiveHelp(BOOL fEnterMode) = 0;
+};
+struct IServiceProvider_cd : tt::IUnknown {
+    virtual HRESULT WINAPI QueryService(const GUID &guidService, const GUID &riid, void **ppv) = 0;
+};
+struct IExplorerBrowserEvents_cd : tt::IUnknown {
+    virtual HRESULT WINAPI OnNavigationPending(const void *pidl) = 0;
+    virtual HRESULT WINAPI OnViewCreated(tt::IUnknown *psv) = 0;
+    virtual HRESULT WINAPI OnNavigationComplete(const void *pidl) = 0;
+    virtual HRESULT WINAPI OnNavigationFailed(const void *pidl) = 0;
+};
+struct ICommDlgBrowser3_cd : tt::IUnknown {
+    virtual HRESULT WINAPI OnDefaultCommand(tt::IUnknown *shv) = 0;
+    virtual HRESULT WINAPI OnStateChange(tt::IUnknown *shv, ULONG uChange) = 0;
+    virtual HRESULT WINAPI IncludeObject(tt::IUnknown *shv, const void *pidl) = 0;
+    virtual HRESULT WINAPI Notify(tt::IUnknown *ppshv, DWORD dwNotifyType) = 0;
+    virtual HRESULT WINAPI GetDefaultMenuText(tt::IUnknown *ppshv, WCHAR *pszText, int cchMax) = 0;
+    virtual HRESULT WINAPI GetViewFlags(DWORD *pdwFlags) = 0;
+    virtual HRESULT WINAPI OnColumnClicked(tt::IUnknown *ppshv, int iColumn) = 0;
+    virtual HRESULT WINAPI GetCurrentFilter(WCHAR *pszFileSpec, int cchFileSpec) = 0;
+    virtual HRESULT WINAPI OnPreViewCreated(tt::IUnknown *ppshv) = 0;
 };
 
 extern void *tt_shell32_array_for_paths(const std::vector<wstr> &paths);   /* IShellItemArray; shell32_pidl.cpp */
@@ -408,25 +476,278 @@ static WINAPI void *tt_SHBrowseForFolderA(void *bi) { return browse((BROWSEINFO_
 namespace {
 enum : DWORD { FOS_PICKFOLDERS = 0x20, FOS_ALLOWMULTISELECT = 0x200, FOS_FORCEFILESYSTEM = 0x40, FOS_PATHMUSTEXIST = 0x800, FOS_NOCHANGEDIR = 0x8,
                FOS_OVERWRITEPROMPT = 0x2, FOS_FILEMUSTEXIST = 0x1000, FOS_NOREADONLYRETURN = 0x8000 };
+enum : DWORD { CDCS_INACTIVE = 0, CDCS_ENABLED = 1, CDCS_VISIBLE = 2, CDCS_ENABLEDVISIBLE = 3 };
 
-template <class Derived, class I> class DialogBase : public tt::Com<Derived, I> {
+enum class CtrlKind { OpenDropDown, Menu, PushButton, ComboBox, RadioButtonList, CheckButton, EditBox, Separator, Text, VisualGroup };
+struct CustomItem { wstr label; DWORD state = CDCS_ENABLEDVISIBLE; };
+struct CustomCtrl {
+    CtrlKind kind;
+    wstr label;
+    wstr text;
+    DWORD state = CDCS_ENABLEDVISIBLE;
+    BOOL checked = FALSE;
+    std::map<DWORD, CustomItem> items;
+    bool has_sel = false;
+    DWORD sel_item = 0;
+};
+
+struct HeadlessDlgState {
+    bool done = false;
+    bool ok = false;
+    HRESULT hr = HR_CANCELLED;
+};
+
+static LRESULT WINAPI headless_dlg_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    auto gwl = (LONG_PTR (WINAPI *)(HWND, int))tt_builtin_lookup("user32", "GetWindowLongPtrW");
+    auto def = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
+    HeadlessDlgState *st = gwl ? (HeadlessDlgState *)gwl(hwnd, -21 /* GWLP_USERDATA */) : nullptr;
+    if (st) {
+        if (msg == 0x0111 /* WM_COMMAND */) {
+            WORD id = (WORD)(wp & 0xFFFFu);
+            if (id == 1 /* IDOK */) { st->done = true; st->ok = true; st->hr = S_OK; return 0; }
+            if (id == 2 /* IDCANCEL */) { st->done = true; st->ok = false; st->hr = HR_CANCELLED; return 0; }
+        } else if (msg == 0x0010 /* WM_CLOSE */) {
+            st->done = true; st->ok = false; st->hr = HR_CANCELLED; return 0;
+        }
+    }
+    return def ? def(hwnd, msg, wp, lp) : 0;
+}
+
+template <class Derived, class I>
+class DialogBase : public I, public IFileDialogCustomize_, public IOleWindow_cd,
+                   public IServiceProvider_cd, public IExplorerBrowserEvents_cd, public ICommDlgBrowser3_cd {
 protected:
+    LONG refs_ = 1;
     bool save_;
     DWORD options_;
     std::vector<std::pair<wstr, wstr>> types_;
     UINT type_index_ = 0;
-    wstr folder_, default_folder_, name_, title_, ok_label_, default_ext_;
+    wstr folder_, default_folder_, name_, title_, ok_label_, cancel_label_, default_ext_;
     std::vector<wstr> results_;
     bool shown_ok_ = false;
+    bool showing_ = false;
+    HWND hwnd_ = nullptr;
+    HeadlessDlgState *active_state_ = nullptr;
     std::vector<std::pair<DWORD, IFileDialogEvents_ *>> events_;
     DWORD next_cookie_ = 1;
+    std::map<DWORD, CustomCtrl> ctrls_;
+    bool has_open_dropdown_ = false;
+    bool in_visual_group_ = false;
+
+    /* Embedded IFileDialog2 tear-off forwarding all IFileDialog methods to DialogBase */
+    struct FileDialog2View final : public IFileDialog2_ {
+        DialogBase *o;
+        explicit FileDialog2View(DialogBase *owner) : o(owner) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return static_cast<Derived *>(o)->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return o->AddRef(); }
+        ULONG WINAPI Release() override { return o->Release(); }
+        HRESULT WINAPI Show(HWND owner) override { return o->Show(owner); }
+        HRESULT WINAPI SetFileTypes(UINT n, const COMDLG_FILTERSPEC_ *s) override { return o->SetFileTypes(n, s); }
+        HRESULT WINAPI SetFileTypeIndex(UINT i) override { return o->SetFileTypeIndex(i); }
+        HRESULT WINAPI GetFileTypeIndex(UINT *i) override { return o->GetFileTypeIndex(i); }
+        HRESULT WINAPI Advise(IFileDialogEvents_ *ev, DWORD *c) override { return o->Advise(ev, c); }
+        HRESULT WINAPI Unadvise(DWORD c) override { return o->Unadvise(c); }
+        HRESULT WINAPI SetOptions(DWORD fos) override { return o->SetOptions(fos); }
+        HRESULT WINAPI GetOptions(DWORD *fos) override { return o->GetOptions(fos); }
+        HRESULT WINAPI SetDefaultFolder(IShellItem_ *si) override { return o->SetDefaultFolder(si); }
+        HRESULT WINAPI SetFolder(IShellItem_ *si) override { return o->SetFolder(si); }
+        HRESULT WINAPI GetFolder(IShellItem_ **si) override { return o->GetFolder(si); }
+        HRESULT WINAPI GetCurrentSelection(IShellItem_ **si) override { return o->GetCurrentSelection(si); }
+        HRESULT WINAPI SetFileName(const WCHAR *n) override { return o->SetFileName(n); }
+        HRESULT WINAPI GetFileName(WCHAR **n) override { return o->GetFileName(n); }
+        HRESULT WINAPI SetTitle(const WCHAR *t) override { return o->SetTitle(t); }
+        HRESULT WINAPI SetOkButtonLabel(const WCHAR *t) override { return o->SetOkButtonLabel(t); }
+        HRESULT WINAPI SetFileNameLabel(const WCHAR *l) override { return o->SetFileNameLabel(l); }
+        HRESULT WINAPI GetResult(IShellItem_ **si) override { return o->GetResult(si); }
+        HRESULT WINAPI AddPlace(IShellItem_ *si, int f) override { return o->AddPlace(si, f); }
+        HRESULT WINAPI SetDefaultExtension(const WCHAR *e) override { return o->SetDefaultExtension(e); }
+        HRESULT WINAPI Close(HRESULT hr) override { return o->Close(hr); }
+        HRESULT WINAPI SetClientGuid(const GUID &g) override { return o->SetClientGuid(g); }
+        HRESULT WINAPI ClearClientData() override { return o->ClearClientData(); }
+        HRESULT WINAPI SetFilter(void *f) override { return o->SetFilter(f); }
+        HRESULT WINAPI SetCancelButtonLabel(const WCHAR *label) override { o->cancel_label_ = label ? label : (const WCHAR *)u""; return S_OK; }
+        HRESULT WINAPI SetNavigationRoot(IShellItem_ *psi) override { return psi ? S_OK : E_INVALIDARG; }
+    } fd2_{ this };
+
+    static bool is_container(CtrlKind k)
+    {
+        return k == CtrlKind::OpenDropDown || k == CtrlKind::Menu || k == CtrlKind::ComboBox || k == CtrlKind::RadioButtonList;
+    }
+
+    HRESULT add_ctrl(DWORD id, CtrlKind kind, const WCHAR *label, const WCHAR *text = nullptr, BOOL checked = FALSE)
+    {
+        if (ctrls_.count(id)) return E_UNEXPECTED;
+        CustomCtrl c;
+        c.kind = kind;
+        if (label) c.label = label;
+        if (text) c.text = text;
+        c.checked = checked ? TRUE : FALSE;
+        ctrls_.emplace(id, std::move(c));
+        return S_OK;
+    }
+
+    HRESULT qi_common(const GUID &iid, void **out, const GUID &primary_iid)
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p) return E_INVALIDARG;
+        if (*p == IID_IUnknown_cd || *p == IID_IModalWindow || *p == IID_IFileDialog || *p == primary_iid) {
+            AddRef(); *out = static_cast<I *>(this); return S_OK;
+        }
+        if (*p == IID_IFileDialog2) {
+            AddRef(); *out = static_cast<IFileDialog2_ *>(&fd2_); return S_OK;
+        }
+        if (*p == IID_IFileDialogCustomize || *p == IID_IFileDialogCustomizeAlt) {
+            AddRef(); *out = static_cast<IFileDialogCustomize_ *>(this); return S_OK;
+        }
+        if (*p == IID_IOleWindow_cd) {
+            AddRef(); *out = static_cast<IOleWindow_cd *>(this); return S_OK;
+        }
+        if (*p == IID_IServiceProvider_cd) {
+            AddRef(); *out = static_cast<IServiceProvider_cd *>(this); return S_OK;
+        }
+        if (*p == IID_IExplorerBrowserEvents_cd) {
+            AddRef(); *out = static_cast<IExplorerBrowserEvents_cd *>(this); return S_OK;
+        }
+        if (*p == IID_ICommDlgBrowser_cd || *p == IID_ICommDlgBrowser2_cd || *p == IID_ICommDlgBrowser3_cd) {
+            AddRef(); *out = static_cast<ICommDlgBrowser3_cd *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    std::vector<IFileDialogEvents_ *> snap_events()
+    {
+        std::vector<IFileDialogEvents_ *> snap;
+        snap.reserve(events_.size());
+        for (auto &e : events_) { e.second->AddRef(); snap.push_back(e.second); }
+        return snap;
+    }
+
+    HRESULT show_headless(HWND owner, const std::vector<wstr> &exts)
+    {
+        typedef WORD (WINAPI *reg_t)(const void *);
+        typedef HWND (WINAPI *cw_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *);
+        typedef BOOL (WINAPI *dw_t)(HWND);
+        typedef LONG_PTR (WINAPI *swl_t)(HWND, int, LONG_PTR);
+        typedef BOOL (WINAPI *pm_t)(void *, HWND, UINT, UINT, UINT);
+        typedef BOOL (WINAPI *tm_t)(const void *);
+        typedef LRESULT (WINAPI *dm_t)(const void *);
+        typedef DWORD (WINAPI *mwmo_t)(DWORD, const HANDLE *, BOOL, DWORD, DWORD);
+        typedef DWORD (WINAPI *gtc_t)(void);
+        const WCHAR *cls = (const WCHAR *)u"TitaniaFileDialogHost";
+        static bool regged = false;
+        if (!regged) {
+            struct { UINT style; void *proc; int c, w; HANDLE inst, ico, cur, br; const WCHAR *menu, *name; } wc = {};
+            wc.proc = (void *)headless_dlg_wndproc;
+            wc.name = cls;
+            if (auto rfn = (reg_t)tt_builtin_lookup("user32", "RegisterClassW")) rfn(&wc);
+            regged = true;
+        }
+        auto cw = (cw_t)tt_builtin_lookup("user32", "CreateWindowExW");
+        auto dw = (dw_t)tt_builtin_lookup("user32", "DestroyWindow");
+        auto swl = (swl_t)tt_builtin_lookup("user32", "SetWindowLongPtrW");
+        auto pm = (pm_t)tt_builtin_lookup("user32", "PeekMessageW");
+        auto tm = (tm_t)tt_builtin_lookup("user32", "TranslateMessage");
+        auto dm = (dm_t)tt_builtin_lookup("user32", "DispatchMessageW");
+        auto mwmo = (mwmo_t)tt_builtin_lookup("user32", "MsgWaitForMultipleObjects");
+        auto gtc = (gtc_t)tt_builtin_lookup("kernel32", "GetTickCount");
+        if (!cw || !dw || !pm || !dm) return E_FAIL;
+
+        HWND w = cw(0, cls, title_.c_str(), 0x80000000u /* WS_POPUP */, 0, 0, 100, 100, owner, nullptr, nullptr, nullptr);
+        if (!w) return E_FAIL;
+        HeadlessDlgState st;
+        if (swl) swl(w, -21 /* GWLP_USERDATA */, (LONG_PTR)&st);
+        hwnd_ = w;
+        active_state_ = &st;
+
+        if (folder_.empty()) {
+            if (!default_folder_.empty()) folder_ = default_folder_;
+            else {
+                WCHAR cwd[1024] = {};
+                if (((DWORD (WINAPI *)(DWORD, WCHAR *))tt_builtin_lookup("kernel32", "GetCurrentDirectoryW"))(1024, cwd))
+                    folder_ = cwd;
+            }
+        }
+
+        auto evs = snap_events();
+        for (auto *ev : evs) {
+            ev->OnFolderChange(static_cast<IFileDialog_ *>(this));
+            ev->OnTypeChange(static_cast<IFileDialog_ *>(this));
+            ev->Release();
+        }
+
+        DWORD start_ms = gtc ? gtc() : 0;
+        HRESULT out_hr = HR_CANCELLED;
+        for (;;) {
+            struct { HWND h; UINT m; WPARAM wp; LPARAM lp; DWORD t; LONG x, y; } msg = {};
+            while (pm(&msg, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
+                if (msg.m == 0x0012 /* WM_QUIT */) { st.done = true; st.ok = false; st.hr = HR_CANCELLED; break; }
+                if (tm) tm(&msg);
+                dm(&msg);
+                if (st.done) break;
+            }
+            if (st.done) {
+                if (st.ok) {
+                    wstr base_dir = !folder_.empty() ? folder_ : default_folder_;
+                    wstr fname = name_;
+                    if (save_ && !(options_ & FOS_PICKFOLDERS) && !fname.empty() && !has_extension(name_part(fname))) {
+                        int fi = (int)type_index_ - 1;
+                        wstr ext = fi >= 0 && fi < (int)exts.size() && !exts[fi].empty() ? exts[fi] : default_ext_;
+                        if (!ext.empty() && (!default_ext_.empty() || !exts.empty())) fname += (const WCHAR *)u"." + ext;
+                    }
+                    wstr full;
+                    if (!fname.empty() && last_sep(fname) != wstr::npos) full = fname;
+                    else if (!base_dir.empty()) {
+                        full = base_dir;
+                        if (full.back() != '\\' && full.back() != '/') full.push_back('\\');
+                        full += fname;
+                    } else full = fname;
+                    results_.clear();
+                    if (!full.empty()) results_.push_back(full);
+                    shown_ok_ = !results_.empty();
+                    bool refused = false;
+                    auto ok_evs = snap_events();
+                    for (auto *ev : ok_evs) {
+                        if (ev->OnFileOk(static_cast<IFileDialog_ *>(this)) == S_FALSE) refused = true;
+                        ev->Release();
+                    }
+                    if (!refused) { out_hr = S_OK; break; }
+                    st.done = false; st.ok = false; shown_ok_ = false;
+                } else {
+                    out_hr = st.hr;
+                    break;
+                }
+            }
+            DWORD now_ms = gtc ? gtc() : start_ms + 2000;
+            if (now_ms - start_ms >= 2000) { out_hr = HR_CANCELLED; break; }
+            if (mwmo) mwmo(0, nullptr, FALSE, 25, 0x04FF /* QS_ALLINPUT */);
+        }
+        active_state_ = nullptr;
+        hwnd_ = nullptr;
+        dw(w);
+        return out_hr;
+    }
+
 public:
     explicit DialogBase(bool save) : save_(save), options_(save ? FOS_OVERWRITEPROMPT | FOS_NOREADONLYRETURN | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR | FOS_FORCEFILESYSTEM
                                                                  : FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR | FOS_FORCEFILESYSTEM) {}
-    ~DialogBase() { for (auto &e : events_) e.second->Release(); }
+    virtual ~DialogBase() { for (auto &e : events_) e.second->Release(); }
+
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete static_cast<Derived *>(this);
+        return (ULONG)r;
+    }
 
     HRESULT WINAPI Show(HWND owner) override
     {
+        if (showing_) return E_UNEXPECTED;
+        showing_ = true;
+        HRESULT ret = E_FAIL;
         for (;;) {
             tt_portal_request req;
             req.kind = (options_ & FOS_PICKFOLDERS) ? tt_portal_request::FOLDER : save_ ? tt_portal_request::SAVE : tt_portal_request::OPEN;
@@ -449,8 +770,11 @@ public:
             std::vector<std::string> paths;
             int chosen = -1;
             int r = tt_portal_choose(req, &paths, &chosen);
-            if (r == TT_PORTAL_CANCELLED) return HR_CANCELLED;
-            if (r != TT_PORTAL_OK) return E_FAIL;
+            if (r == TT_PORTAL_CANCELLED) { ret = HR_CANCELLED; break; }
+            if (r != TT_PORTAL_OK) {
+                ret = !events_.empty() ? show_headless(owner, exts) : E_FAIL;
+                break;
+            }
             if (chosen >= 0) type_index_ = (UINT)chosen + 1;
             results_.clear();
             for (auto &p : paths) results_.push_back(win_of(p));
@@ -464,10 +788,16 @@ public:
             shown_ok_ = true;
             /* OnFileOk may refuse the choice (S_FALSE): ask again */
             bool refused = false;
-            for (auto &e : events_) if (e.second->OnFileOk(static_cast<IFileDialog_ *>(this)) == S_FALSE) refused = true;
-            if (!refused) return S_OK;
+            auto evs = snap_events();
+            for (auto *ev : evs) {
+                if (ev->OnFileOk(static_cast<IFileDialog_ *>(this)) == S_FALSE) refused = true;
+                ev->Release();
+            }
+            if (!refused) { ret = S_OK; break; }
             shown_ok_ = false;
         }
+        showing_ = false;
+        return ret;
     }
     HRESULT WINAPI SetFileTypes(UINT n, const COMDLG_FILTERSPEC_ *specs) override
     {
@@ -526,16 +856,224 @@ public:
     }
     HRESULT WINAPI AddPlace(IShellItem_ *si, int) override { return si ? S_OK : E_INVALIDARG; }
     HRESULT WINAPI SetDefaultExtension(const WCHAR *ext) override { default_ext_ = ext ? ext : (const WCHAR *)u""; if (!default_ext_.empty() && default_ext_[0] == '.') default_ext_.erase(0, 1); return S_OK; }
-    HRESULT WINAPI Close(HRESULT) override { return S_OK; }
+    HRESULT WINAPI Close(HRESULT hr) override
+    {
+        if (active_state_) { active_state_->done = true; active_state_->ok = (hr == S_OK); active_state_->hr = hr; }
+        return S_OK;
+    }
     HRESULT WINAPI SetClientGuid(const GUID &) override { return S_OK; }
     HRESULT WINAPI ClearClientData() override { return S_OK; }
     HRESULT WINAPI SetFilter(void *) override { return S_OK; }
+
+    /* IFileDialogCustomize */
+    HRESULT WINAPI EnableOpenDropDown(DWORD id) override
+    {
+        if (has_open_dropdown_) return E_UNEXPECTED;
+        HRESULT hr = add_ctrl(id, CtrlKind::OpenDropDown, nullptr);
+        if (hr == S_OK) has_open_dropdown_ = true;
+        return hr;
+    }
+    HRESULT WINAPI AddMenu(DWORD id, const WCHAR *label) override { return add_ctrl(id, CtrlKind::Menu, label); }
+    HRESULT WINAPI AddPushButton(DWORD id, const WCHAR *label) override { return add_ctrl(id, CtrlKind::PushButton, label); }
+    HRESULT WINAPI AddComboBox(DWORD id) override { return add_ctrl(id, CtrlKind::ComboBox, nullptr); }
+    HRESULT WINAPI AddRadioButtonList(DWORD id) override { return add_ctrl(id, CtrlKind::RadioButtonList, nullptr); }
+    HRESULT WINAPI AddCheckButton(DWORD id, const WCHAR *label, BOOL checked) override { return add_ctrl(id, CtrlKind::CheckButton, label, nullptr, checked); }
+    HRESULT WINAPI AddEditBox(DWORD id, const WCHAR *text) override { return add_ctrl(id, CtrlKind::EditBox, nullptr, text); }
+    HRESULT WINAPI AddSeparator(DWORD id) override { return add_ctrl(id, CtrlKind::Separator, nullptr); }
+    HRESULT WINAPI AddText(DWORD id, const WCHAR *text) override { return add_ctrl(id, CtrlKind::Text, nullptr, text); }
+    HRESULT WINAPI SetControlLabel(DWORD id, const WCHAR *label) override
+    {
+        auto it = ctrls_.find(id);
+        if (it == ctrls_.end()) return E_FAIL;
+        it->second.label = label ? label : (const WCHAR *)u"";
+        return S_OK;
+    }
+    HRESULT WINAPI GetControlState(DWORD id, DWORD *state) override
+    {
+        if (!state) return E_POINTER;
+        auto it = ctrls_.find(id);
+        if (it == ctrls_.end()) return E_FAIL;
+        if (it->second.kind == CtrlKind::OpenDropDown) return E_NOTIMPL;
+        *state = it->second.state;
+        return S_OK;
+    }
+    HRESULT WINAPI SetControlState(DWORD id, DWORD state) override
+    {
+        auto it = ctrls_.find(id);
+        if (it == ctrls_.end()) return E_FAIL;
+        if (it->second.kind == CtrlKind::OpenDropDown) return E_NOTIMPL;
+        it->second.state = state;
+        return S_OK;
+    }
+    HRESULT WINAPI GetEditBoxText(DWORD id, WCHAR **text) override
+    {
+        if (!text) return E_POINTER;
+        *text = nullptr;
+        auto it = ctrls_.find(id);
+        if (it == ctrls_.end()) return E_FAIL;
+        if (it->second.kind != CtrlKind::EditBox) return E_NOINTERFACE;
+        *text = co_str(it->second.text);
+        return *text ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI SetEditBoxText(DWORD id, const WCHAR *text) override
+    {
+        auto it = ctrls_.find(id);
+        if (it == ctrls_.end()) return E_FAIL;
+        if (it->second.kind != CtrlKind::EditBox) return E_NOINTERFACE;
+        it->second.text = text ? text : (const WCHAR *)u"";
+        return S_OK;
+    }
+    HRESULT WINAPI GetCheckButtonState(DWORD id, BOOL *checked) override
+    {
+        if (!checked) return E_POINTER;
+        auto it = ctrls_.find(id);
+        if (it == ctrls_.end()) return E_FAIL;
+        if (it->second.kind != CtrlKind::CheckButton) return E_NOINTERFACE;
+        *checked = it->second.checked;
+        return S_OK;
+    }
+    HRESULT WINAPI SetCheckButtonState(DWORD id, BOOL checked) override
+    {
+        auto it = ctrls_.find(id);
+        if (it == ctrls_.end()) return E_FAIL;
+        if (it->second.kind != CtrlKind::CheckButton) return E_NOINTERFACE;
+        it->second.checked = checked ? TRUE : FALSE;
+        return S_OK;
+    }
+    HRESULT WINAPI AddControlItem(DWORD id, DWORD item_id, const WCHAR *label) override
+    {
+        auto it = ctrls_.find(id);
+        if (it == ctrls_.end()) return E_FAIL;
+        if (!is_container(it->second.kind)) return E_NOINTERFACE;
+        if (it->second.items.count(item_id)) return E_INVALIDARG;
+        CustomItem item;
+        if (label) item.label = label;
+        it->second.items.emplace(item_id, std::move(item));
+        return S_OK;
+    }
+    HRESULT WINAPI RemoveControlItem(DWORD id, DWORD item_id) override
+    {
+        auto it = ctrls_.find(id);
+        if (it == ctrls_.end()) return E_FAIL;
+        if (!is_container(it->second.kind)) return E_NOINTERFACE;
+        auto iit = it->second.items.find(item_id);
+        if (iit == it->second.items.end()) return E_INVALIDARG;
+        it->second.items.erase(iit);
+        if (it->second.has_sel && it->second.sel_item == item_id) it->second.has_sel = false;
+        return S_OK;
+    }
+    HRESULT WINAPI RemoveAllControlItems(DWORD id) override
+    {
+        auto it = ctrls_.find(id);
+        if (it == ctrls_.end()) return E_FAIL;
+        if (!is_container(it->second.kind)) return E_NOINTERFACE;
+        it->second.items.clear();
+        it->second.has_sel = false;
+        return S_OK;
+    }
+    HRESULT WINAPI GetControlItemState(DWORD id, DWORD item_id, DWORD *state) override
+    {
+        if (!state) return E_POINTER;
+        auto it = ctrls_.find(id);
+        if (it == ctrls_.end()) return E_FAIL;
+        if (!is_container(it->second.kind)) return E_NOINTERFACE;
+        auto iit = it->second.items.find(item_id);
+        if (iit == it->second.items.end()) return E_INVALIDARG;
+        *state = iit->second.state;
+        return S_OK;
+    }
+    HRESULT WINAPI SetControlItemState(DWORD id, DWORD item_id, DWORD state) override
+    {
+        auto it = ctrls_.find(id);
+        if (it == ctrls_.end()) return E_FAIL;
+        if (!is_container(it->second.kind)) return E_NOINTERFACE;
+        auto iit = it->second.items.find(item_id);
+        if (iit == it->second.items.end()) return E_INVALIDARG;
+        iit->second.state = state;
+        return S_OK;
+    }
+    HRESULT WINAPI GetSelectedControlItem(DWORD id, DWORD *item_id) override
+    {
+        if (!item_id) return E_POINTER;
+        auto it = ctrls_.find(id);
+        if (it == ctrls_.end()) return E_FAIL;
+        if (!is_container(it->second.kind) || it->second.kind == CtrlKind::Menu) return E_NOINTERFACE;
+        if (!it->second.has_sel) return E_FAIL;
+        *item_id = it->second.sel_item;
+        return S_OK;
+    }
+    HRESULT WINAPI SetSelectedControlItem(DWORD id, DWORD item_id) override
+    {
+        auto it = ctrls_.find(id);
+        if (it == ctrls_.end()) return E_FAIL;
+        if (!is_container(it->second.kind) || it->second.kind == CtrlKind::Menu) return E_NOINTERFACE;
+        if (!it->second.items.count(item_id)) return E_INVALIDARG;
+        it->second.has_sel = true;
+        it->second.sel_item = item_id;
+        return S_OK;
+    }
+    HRESULT WINAPI StartVisualGroup(DWORD id, const WCHAR *label) override
+    {
+        if (in_visual_group_) return E_UNEXPECTED;
+        HRESULT hr = add_ctrl(id, CtrlKind::VisualGroup, label);
+        if (hr == S_OK) in_visual_group_ = true;
+        return hr;
+    }
+    HRESULT WINAPI EndVisualGroup() override
+    {
+        if (!in_visual_group_) return E_UNEXPECTED;
+        in_visual_group_ = false;
+        return S_OK;
+    }
+    HRESULT WINAPI MakeProminent(DWORD id) override { return ctrls_.count(id) ? S_OK : E_FAIL; }
+    HRESULT WINAPI SetControlItemText(DWORD id, DWORD item_id, const WCHAR *label) override
+    {
+        auto it = ctrls_.find(id);
+        if (it == ctrls_.end()) return E_FAIL;
+        if (!is_container(it->second.kind)) return E_NOINTERFACE;
+        auto iit = it->second.items.find(item_id);
+        if (iit == it->second.items.end()) return E_INVALIDARG;
+        iit->second.label = label ? label : (const WCHAR *)u"";
+        return S_OK;
+    }
+
+    /* IOleWindow */
+    HRESULT WINAPI GetWindow(HWND *phwnd) override { if (!phwnd) return E_INVALIDARG; *phwnd = hwnd_; return S_OK; }
+    HRESULT WINAPI ContextSensitiveHelp(BOOL) override { return S_OK; }
+
+    /* IServiceProvider */
+    HRESULT WINAPI QueryService(const GUID &guidService, const GUID &riid, void **ppv) override
+    {
+        if (!ppv) return E_POINTER;
+        *ppv = nullptr;
+        const GUID *sg = tt_refiid_ptr(guidService);
+        if (!sg) return E_INVALIDARG;
+        if (*sg == IID_ICommDlgBrowser_cd /* SID_SExplorerBrowserFrame */) return static_cast<Derived *>(this)->QueryInterface(riid, ppv);
+        return E_NOTIMPL;
+    }
+
+    /* IExplorerBrowserEvents */
+    HRESULT WINAPI OnNavigationPending(const void *) override { return S_OK; }
+    HRESULT WINAPI OnViewCreated(tt::IUnknown *) override { return S_OK; }
+    HRESULT WINAPI OnNavigationComplete(const void *) override { return S_OK; }
+    HRESULT WINAPI OnNavigationFailed(const void *) override { return S_OK; }
+
+    /* ICommDlgBrowser / 2 / 3 */
+    HRESULT WINAPI OnDefaultCommand(tt::IUnknown *) override { return S_OK; }
+    HRESULT WINAPI OnStateChange(tt::IUnknown *, ULONG) override { return S_OK; }
+    HRESULT WINAPI IncludeObject(tt::IUnknown *, const void *) override { return S_OK; }
+    HRESULT WINAPI Notify(tt::IUnknown *, DWORD) override { return S_OK; }
+    HRESULT WINAPI GetDefaultMenuText(tt::IUnknown *, WCHAR *, int) override { return S_FALSE; }
+    HRESULT WINAPI GetViewFlags(DWORD *pdwFlags) override { if (!pdwFlags) return E_POINTER; *pdwFlags = 0; return S_OK; }
+    HRESULT WINAPI OnColumnClicked(tt::IUnknown *, int) override { return S_OK; }
+    HRESULT WINAPI GetCurrentFilter(WCHAR *psz, int cch) override { if (psz && cch > 0) psz[0] = 0; return S_OK; }
+    HRESULT WINAPI OnPreViewCreated(tt::IUnknown *) override { return S_OK; }
 };
 
 class OpenDialog final : public DialogBase<OpenDialog, IFileOpenDialog_> {
 public:
     OpenDialog() : DialogBase(false) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IModalWindow, &IID_IFileDialog, &IID_IFileOpenDialog }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi_common(iid, out, IID_IFileOpenDialog); }
     HRESULT WINAPI GetResults(IShellItemArray_ **out) override
     {
         if (!out) return E_INVALIDARG;
@@ -549,7 +1087,7 @@ public:
 class SaveDialog final : public DialogBase<SaveDialog, IFileSaveDialog_> {
 public:
     SaveDialog() : DialogBase(true) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IModalWindow, &IID_IFileDialog, &IID_IFileSaveDialog }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi_common(iid, out, IID_IFileSaveDialog); }
     HRESULT WINAPI SetSaveAsItem(IShellItem_ *si) override
     {
         if (!si) return E_INVALIDARG;
