@@ -283,6 +283,22 @@ static inline Fn lookup_fn(const char *dll, const char *name)
  * NEVER invokes guest AddRef/Release/VariantCopy/VariantClear while a lock is held and NEVER
  * races with concurrent replacement/Release (eliminates get+AddRef UAF races). */
 template <typename T>
+struct GuestRef {
+    LONG refs_ = 1;
+    T *ptr_ = nullptr;
+    explicit GuestRef(T *p) : ptr_(p) {} /* adopts caller's AddRef */
+    void grab() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    void drop()
+    {
+        if (__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL) == 0) {
+            T *p = ptr_;
+            delete this;
+            if (p) p->Release();
+        }
+    }
+};
+
+template <typename T>
 struct ComHolder {
     T *ptr;
     explicit ComHolder(T *p) : ptr(p) {} /* adopts caller's AddRef'd reference */
@@ -573,9 +589,11 @@ class CoclassTypeInfoObj final : public ITypeInfo {
     LONG refs_ = 1;
     GUID clsid_;
     std::u16string name_;
+    DWORD typekind_;
     ~CoclassTypeInfoObj() = default;
 public:
-    CoclassTypeInfoObj(const GUID &clsid, std::u16string name) : clsid_(clsid), name_(std::move(name)) {}
+    CoclassTypeInfoObj(const GUID &clsid, std::u16string name, DWORD typekind = 5 /* TKIND_COCLASS */)
+        : clsid_(clsid), name_(std::move(name)), typekind_(typekind) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
@@ -594,12 +612,13 @@ public:
     HRESULT WINAPI GetTypeAttr(TYPEATTR **ppTypeAttr) override
     {
         if (!ppTypeAttr || !tt_mem_writable(ppTypeAttr, sizeof(void *))) return E_INVALIDARG;
-        auto *a = new TYPEATTR{};
+        auto *a = new (std::nothrow) TYPEATTR{};
+        if (!a) return E_OUTOFMEMORY;
         a->guid = clsid_;
         a->lcid = 0;
         a->memidConstructor = -1;
         a->memidDestructor = -1;
-        a->typekind = 5 /* TKIND_COCLASS */;
+        a->typekind = typekind_;
         a->cbAlignment = 4;
         *ppTypeAttr = a;
         return S_OK;
@@ -692,8 +711,8 @@ public:
     HRESULT WINAPI GetClassInfo(ITypeInfo **ppTI) override
     {
         if (!ppTI || !tt_mem_writable(ppTI, sizeof(void *))) return E_POINTER;
-        *ppTI = new CoclassTypeInfoObj(*clsid_, ascii_to_u16(name_));
-        return S_OK;
+        *ppTI = new (std::nothrow) CoclassTypeInfoObj(*clsid_, ascii_to_u16(name_));
+        return *ppTI ? S_OK : E_OUTOFMEMORY;
     }
 };
 
@@ -3420,8 +3439,8 @@ public:
         if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
         *ti = nullptr;
         if (i != 0) return DISP_E_BADINDEX;
-        *ti = new CoclassTypeInfoObj(IID_IWshCollection_, ascii_to_u16("IWshCollection"));
-        return S_OK;
+        *ti = new (std::nothrow) CoclassTypeInfoObj(IID_IWshCollection_, ascii_to_u16("IWshCollection"), 4 /* TKIND_DISPATCH */);
+        return *ti ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
     {
@@ -3533,8 +3552,8 @@ public:
         if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
         *ti = nullptr;
         if (i != 0) return DISP_E_BADINDEX;
-        *ti = new CoclassTypeInfoObj(IID_IWshEnvironment_, ascii_to_u16("IWshEnvironment"));
-        return S_OK;
+        *ti = new (std::nothrow) CoclassTypeInfoObj(IID_IWshEnvironment_, ascii_to_u16("IWshEnvironment"), 4 /* TKIND_DISPATCH */);
+        return *ti ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
     {
@@ -3638,8 +3657,8 @@ public:
         if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
         *ti = nullptr;
         if (i != 0) return DISP_E_BADINDEX;
-        *ti = new CoclassTypeInfoObj(IID_IWshExec_, ascii_to_u16("IWshExec"));
-        return S_OK;
+        *ti = new (std::nothrow) CoclassTypeInfoObj(IID_IWshExec_, ascii_to_u16("IWshExec"), 4 /* TKIND_DISPATCH */);
+        return *ti ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
     {
@@ -3732,8 +3751,8 @@ public:
         if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
         *ti = nullptr;
         if (i != 0) return DISP_E_BADINDEX;
-        *ti = new CoclassTypeInfoObj(IID_IWshShortcut_, ascii_to_u16("IWshShortcut"));
-        return S_OK;
+        *ti = new (std::nothrow) CoclassTypeInfoObj(IID_IWshShortcut_, ascii_to_u16("IWshShortcut"), 4 /* TKIND_DISPATCH */);
+        return *ti ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
     {
@@ -3972,8 +3991,8 @@ public:
         if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
         *ti = nullptr;
         if (i != 0) return DISP_E_BADINDEX;
-        *ti = new CoclassTypeInfoObj(IID_IWshShell3_, ascii_to_u16("IWshShell3"));
-        return S_OK;
+        *ti = new (std::nothrow) CoclassTypeInfoObj(IID_IWshShell3_, ascii_to_u16("IWshShell3"), 4 /* TKIND_DISPATCH */);
+        return *ti ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
     {
@@ -4292,8 +4311,8 @@ public:
         if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
         *ti = nullptr;
         if (i != 0) return DISP_E_BADINDEX;
-        *ti = new CoclassTypeInfoObj(IID_IWshNetwork2_, ascii_to_u16("IWshNetwork2"));
-        return S_OK;
+        *ti = new (std::nothrow) CoclassTypeInfoObj(IID_IWshNetwork2_, ascii_to_u16("IWshNetwork2"), 4 /* TKIND_DISPATCH */);
+        return *ti ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
     {
@@ -7971,7 +7990,8 @@ public:
                 return E_INVALIDARG;
             }
         }
-        ScriptModuleObj *m = new ScriptModuleObj(std::move(nm));
+        ScriptModuleObj *m = new (std::nothrow) ScriptModuleObj(std::move(nm));
+        if (!m) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
         mods_.push_back(m);
         m->AddRef();
         *ppmod = m;
@@ -8228,21 +8248,29 @@ class ScriptControlObj final : public IScriptControl_ {
         HRESULT WINAPI SetClientSite(IUnknown *s) override
         {
             if (s && !probe_com_ptr(s)) return E_INVALIDARG;
-            if (s) s->AddRef();
+            GuestRef<IUnknown> *nr = nullptr;
+            if (s) {
+                nr = new (std::nothrow) GuestRef<IUnknown>(s);
+                if (!nr) return E_OUTOFMEMORY;
+                s->AddRef();
+            }
             pthread_mutex_lock(&p_->mu_);
-            IUnknown *old = p_->client_site_;
-            p_->client_site_ = s;
+            GuestRef<IUnknown> *old = p_->client_site_;
+            p_->client_site_ = nr;
             pthread_mutex_unlock(&p_->mu_);
-            if (old) old->Release();
+            if (old) old->drop();
             return S_OK;
         }
         HRESULT WINAPI GetClientSite(IUnknown **pp) override
         {
             if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
             pthread_mutex_lock(&p_->mu_);
-            IUnknown *s = p_->client_site_;
+            GuestRef<IUnknown> *snap = p_->client_site_;
+            if (snap) snap->grab();
             pthread_mutex_unlock(&p_->mu_);
+            IUnknown *s = snap ? snap->ptr_ : nullptr;
             if (s) s->AddRef();
+            if (snap) snap->drop();
             *pp = s;
             return S_OK;
         }
@@ -8315,6 +8343,7 @@ class ScriptControlObj final : public IScriptControl_ {
             if (!pCI || !tt_mem_writable(pCI, offsetof(CONTROLINFO_SC_, dwFlags))) return E_POINTER;
             pCI->hAccel = nullptr;
             pCI->cAccel = 0;
+            /* Windows msscript.ocx leaves pCI->dwFlags untouched (Wine msscript:msscript line 1352) */
             return S_OK;
         }
         HRESULT WINAPI OnMnemonic(void *) override { return E_NOTIMPL; }
@@ -8340,10 +8369,10 @@ class ScriptControlObj final : public IScriptControl_ {
             if (!ppCP || !tt_mem_writable(ppCP, sizeof(void *))) return E_POINTER;
             *ppCP = nullptr;
             const GUID *g = tt_refiid_ptr(riid);
-            if (!g) return E_INVALIDARG;
+            if (!g || !tt_mem_readable(g, sizeof(GUID))) return E_INVALIDARG;
             if (*g == IID_IPropertyNotifySink_ || *g == DIID_DScriptControlSource_) {
-                *ppCP = new ScriptConnPointObj(*g, this);
-                return S_OK;
+                *ppCP = new (std::nothrow) ScriptConnPointObj(*g, this);
+                return *ppCP ? S_OK : E_OUTOFMEMORY;
             }
             return CONNECT_E_NOCONNECTION_;
         }
@@ -8356,7 +8385,7 @@ class ScriptControlObj final : public IScriptControl_ {
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
-        HRESULT WINAPI QuickActivate(void *, void *) override { return S_OK; }
+        HRESULT WINAPI QuickActivate(void *, void *) override { return E_NOTIMPL; }
         HRESULT WINAPI SetContentExtent(const void *sz) override { return sz ? S_OK : E_POINTER; }
         HRESULT WINAPI GetContentExtent(void *sz) override { return compute_default_extent(1, sz); }
     };
@@ -8376,28 +8405,36 @@ class ScriptControlObj final : public IScriptControl_ {
         {
             if (aspects != 1 /* DVASPECT_CONTENT */) return DV_E_DVASPECT_;
             if (pAdvSink && !probe_com_ptr(pAdvSink)) return E_INVALIDARG;
-            if (pAdvSink) pAdvSink->AddRef();
+            GuestRef<IUnknown> *nr = nullptr;
+            if (pAdvSink) {
+                nr = new (std::nothrow) GuestRef<IUnknown>(pAdvSink);
+                if (!nr) return E_OUTOFMEMORY;
+                pAdvSink->AddRef();
+            }
             pthread_mutex_lock(&p_->mu_);
-            IUnknown *old = p_->adv_sink_;
+            GuestRef<IUnknown> *old = p_->adv_sink_;
             p_->adv_aspects_ = aspects;
             p_->adv_flags_ = advf;
-            p_->adv_sink_ = pAdvSink;
+            p_->adv_sink_ = nr;
             pthread_mutex_unlock(&p_->mu_);
-            if (old) old->Release();
+            if (old) old->drop();
             return S_OK;
         }
         HRESULT WINAPI GetAdvise(DWORD *pAspects, DWORD *pAdvf, IUnknown **ppAdvSink) override
         {
+            if (ppAdvSink && !tt_mem_writable(ppAdvSink, sizeof(void *))) return E_POINTER;
             pthread_mutex_lock(&p_->mu_);
             DWORD asp = p_->adv_aspects_;
             DWORD flg = p_->adv_flags_;
-            IUnknown *s = p_->adv_sink_;
+            GuestRef<IUnknown> *snap = ppAdvSink ? p_->adv_sink_ : nullptr;
+            if (snap) snap->grab();
             pthread_mutex_unlock(&p_->mu_);
             if (pAspects && tt_mem_writable(pAspects, sizeof(DWORD))) *pAspects = asp;
             if (pAdvf && tt_mem_writable(pAdvf, sizeof(DWORD))) *pAdvf = flg;
             if (ppAdvSink) {
-                if (!tt_mem_writable(ppAdvSink, sizeof(void *))) return E_POINTER;
+                IUnknown *s = snap ? snap->ptr_ : nullptr;
                 if (s) s->AddRef();
+                if (snap) snap->drop();
                 *ppAdvSink = s;
             }
             return S_OK;
@@ -8443,8 +8480,8 @@ class ScriptControlObj final : public IScriptControl_ {
     DWORD safety_ = 0;
     DWORD adv_aspects_ = 1 /* DVASPECT_CONTENT */;
     DWORD adv_flags_ = 0;
-    IUnknown *client_site_ = nullptr;
-    IUnknown *adv_sink_ = nullptr;
+    GuestRef<IUnknown> *client_site_ = nullptr;
+    GuestRef<IUnknown> *adv_sink_ = nullptr;
     ScriptModuleCollectionObj *mods_ = nullptr;
     ScriptErrorObj *err_ = nullptr;
     SafetyTearOff safety_to_{ this };
@@ -8458,8 +8495,8 @@ class ScriptControlObj final : public IScriptControl_ {
 
     ~ScriptControlObj()
     {
-        if (client_site_) client_site_->Release();
-        if (adv_sink_) adv_sink_->Release();
+        if (client_site_) client_site_->drop();
+        if (adv_sink_) adv_sink_->drop();
         if (mods_) mods_->Release();
         if (err_) err_->Release();
         pthread_mutex_destroy(&mu_);
@@ -10621,6 +10658,7 @@ public:
         HRESULT hr = S_OK;
         if (!probe_qi_args(iid, out, &hr)) return hr;
         const GUID *riid = tt_refiid_ptr(iid);
+        if (outer && !probe_com_ptr(outer)) return E_INVALIDARG;
         if (outer && !(*riid == IID_IUnknown)) return CLASS_E_NOAGGREGATION_;
         auto *obj = new (std::nothrow) ITSProtocolObj(outer);
         if (!obj) return E_OUTOFMEMORY;
@@ -10816,14 +10854,54 @@ struct WscInfo {
     std::vector<WscMember> members;
 };
 
+static int wsc_hex_val(char16_t c)
+{
+    if (c >= u'0' && c <= u'9') return (int)(c - u'0');
+    if (c >= u'a' && c <= u'f') return (int)(c - u'a' + 10);
+    if (c >= u'A' && c <= u'F') return (int)(c - u'A' + 10);
+    return -1;
+}
+
+static std::u16string wsc_percent_decode(const std::u16string &s)
+{
+    std::u16string out;
+    out.reserve(s.size());
+    std::string bytes;
+    auto flush_bytes = [&]() {
+        if (!bytes.empty()) {
+            out += utf8_to_u16(bytes);
+            bytes.clear();
+        }
+    };
+    for (size_t i = 0; i < s.size(); ) {
+        if (s[i] == u'%' && i + 2 < s.size()) {
+            int hi = wsc_hex_val(s[i + 1]), lo = wsc_hex_val(s[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                bytes.push_back((char)((hi << 4) | lo));
+                i += 3;
+                continue;
+            }
+        }
+        flush_bytes();
+        out.push_back(s[i++]);
+    }
+    flush_bytes();
+    return out;
+}
+
 static bool wsc_read_file(const std::u16string &url, std::string *out)
 {
     out->clear();
     std::u16string path = url;
-    if (path.size() >= 8 && ascii_ieq(path.substr(0, 8), u"file:///"))
+    bool is_file_url = false;
+    if (path.size() >= 8 && ascii_ieq(path.substr(0, 8), u"file:///")) {
         path = path.substr(8);
-    else if (path.size() >= 7 && ascii_ieq(path.substr(0, 7), u"file://"))
+        is_file_url = true;
+    } else if (path.size() >= 7 && ascii_ieq(path.substr(0, 7), u"file://")) {
         path = path.substr(7);
+        is_file_url = true;
+    }
+    if (is_file_url) path = wsc_percent_decode(path);
     for (char16_t &c : path) if (c == u'/') c = u'\\';
     auto create_f = lookup_fn<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
     auto read_f = lookup_fn<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
@@ -10851,26 +10929,52 @@ static std::string wsc_lower_ascii(const std::string &s)
     return r;
 }
 
+static size_t wsc_find_tag_end(const std::string &xml, size_t lt)
+{
+    char in_q = 0;
+    for (size_t i = lt + 1; i < xml.size(); ++i) {
+        char c = xml[i];
+        if (in_q) {
+            if (c == in_q) in_q = 0;
+        } else if (c == '"' || c == '\'') {
+            in_q = c;
+        } else if (c == '>') {
+            return i;
+        }
+    }
+    return std::string::npos;
+}
+
 static std::string wsc_get_attr(const std::string &tag, const char *attr_lower)
 {
-    std::string low = wsc_lower_ascii(tag);
-    size_t alen = strlen(attr_lower);
-    size_t pos = 0;
-    while ((pos = low.find(attr_lower, pos)) != std::string::npos) {
-        if (pos > 0) {
-            unsigned char prev = (unsigned char)low[pos - 1];
-            if (prev > ' ' && prev != '<') { pos += alen; continue; }
-        }
-        size_t i = pos + alen;
+    size_t i = 0;
+    if (i < tag.size() && tag[i] == '<') i++;
+    while (i < tag.size() && (unsigned char)tag[i] > ' ' && tag[i] != '>' && tag[i] != '/') i++;
+    while (i < tag.size()) {
         while (i < tag.size() && (unsigned char)tag[i] <= ' ') i++;
-        if (i >= tag.size() || tag[i] != '=') { pos += alen; continue; }
+        if (i >= tag.size() || tag[i] == '>' || tag[i] == '/') break;
+        size_t ns = i;
+        while (i < tag.size() && (unsigned char)tag[i] > ' ' && tag[i] != '=' && tag[i] != '>' && tag[i] != '/') i++;
+        std::string name = wsc_lower_ascii(tag.substr(ns, i - ns));
+        while (i < tag.size() && (unsigned char)tag[i] <= ' ') i++;
+        if (i >= tag.size() || tag[i] != '=') continue;
         i++;
         while (i < tag.size() && (unsigned char)tag[i] <= ' ') i++;
-        if (i >= tag.size() || (tag[i] != '"' && tag[i] != '\'')) { pos += alen; continue; }
-        char q = tag[i++];
-        size_t end = tag.find(q, i);
-        if (end == std::string::npos) return {};
-        return tag.substr(i, end - i);
+        if (i >= tag.size()) break;
+        std::string val;
+        if (tag[i] == '"' || tag[i] == '\'') {
+            char q = tag[i++];
+            size_t vs = i;
+            size_t end = tag.find(q, vs);
+            if (end == std::string::npos) return {};
+            val = tag.substr(vs, end - vs);
+            i = end + 1;
+        } else {
+            size_t vs = i;
+            while (i < tag.size() && (unsigned char)tag[i] > ' ' && tag[i] != '>' && tag[i] != '/') i++;
+            val = tag.substr(vs, i - vs);
+        }
+        if (name == attr_lower) return val;
     }
     return {};
 }
@@ -10878,42 +10982,60 @@ static std::string wsc_get_attr(const std::string &tag, const char *attr_lower)
 static void wsc_parse(const std::string &xml, WscInfo *info)
 {
     *info = WscInfo{};
-    std::string low = wsc_lower_ascii(xml);
-    size_t reg_pos = low.find("<registration");
-    if (reg_pos != std::string::npos) {
-        size_t reg_end = xml.find('>', reg_pos);
-        if (reg_end != std::string::npos) {
-            std::string tag = xml.substr(reg_pos, reg_end - reg_pos + 1);
+    bool got_reg = false;
+    bool in_public = false;
+    size_t pos = 0;
+    while (pos < xml.size()) {
+        size_t lt = xml.find('<', pos);
+        if (lt == std::string::npos) break;
+        if (xml.compare(lt, 4, "<!--") == 0) {
+            size_t end = xml.find("-->", lt + 4);
+            if (end == std::string::npos) break;
+            pos = end + 3;
+            continue;
+        }
+        if (xml.compare(lt, 9, "<![CDATA[") == 0) {
+            size_t end = xml.find("]]>", lt + 9);
+            if (end == std::string::npos) break;
+            pos = end + 3;
+            continue;
+        }
+        if (xml.compare(lt, 2, "<?") == 0) {
+            size_t end = xml.find("?>", lt + 2);
+            if (end == std::string::npos) break;
+            pos = end + 2;
+            continue;
+        }
+        size_t gt = wsc_find_tag_end(xml, lt);
+        if (gt == std::string::npos) break;
+        size_t i = lt + 1;
+        bool closing = false;
+        if (i < gt && xml[i] == '/') { closing = true; i++; }
+        size_t ns = i;
+        while (i < gt && (unsigned char)xml[i] > ' ' && xml[i] != '/') i++;
+        std::string tname = wsc_lower_ascii(xml.substr(ns, i - ns));
+        bool self_close = (!closing && gt > lt + 1 && xml[gt - 1] == '/');
+        if (!closing && tname == "registration" && !got_reg) {
+            std::string tag = xml.substr(lt, gt - lt + 1);
             info->description = wsc_get_attr(tag, "description");
             info->progid = wsc_get_attr(tag, "progid");
             info->version = wsc_get_attr(tag, "version");
             info->classid = wsc_get_attr(tag, "classid");
-        }
-    }
-    size_t pub_start = low.find("<public");
-    size_t pub_end = (pub_start != std::string::npos) ? low.find("</public", pub_start) : std::string::npos;
-    if (pub_start != std::string::npos && pub_end != std::string::npos) {
-        size_t pos = pub_start;
-        while (pos < pub_end) {
-            size_t lt = xml.find('<', pos);
-            if (lt == std::string::npos || lt >= pub_end) break;
-            size_t gt = xml.find('>', lt);
-            if (gt == std::string::npos || gt > pub_end) break;
+            got_reg = true;
+        } else if (tname == "public") {
+            if (closing) in_public = false;
+            else if (!self_close) in_public = true;
+        } else if (in_public && !closing && (tname == "method" || tname == "property")) {
             std::string tag = xml.substr(lt, gt - lt + 1);
-            std::string tlow = wsc_lower_ascii(tag);
-            bool is_method = tlow.compare(0, 7, "<method") == 0 && (tlow.size() > 7 && (unsigned char)tlow[7] <= ' ');
-            bool is_prop = tlow.compare(0, 9, "<property") == 0 && (tlow.size() > 9 && (unsigned char)tlow[9] <= ' ');
-            if (is_method || is_prop) {
-                std::string nm = wsc_get_attr(tag, "name");
-                if (!nm.empty()) {
-                    WscMember m;
-                    m.name = ascii_to_u16(nm.c_str());
-                    m.is_prop = is_prop;
-                    info->members.push_back(std::move(m));
-                }
+            std::string nm = wsc_get_attr(tag, "name");
+            if (!nm.empty()) {
+                WscMember m;
+                m.name = utf8_to_u16(nm);
+                m.is_prop = (tname == "property");
+                info->members.push_back(std::move(m));
             }
-            pos = gt + 1;
         }
+        pos = gt + 1;
     }
 }
 
@@ -10952,12 +11074,16 @@ public:
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, LCID, DISPID *ids) override
     {
         if (!names || !ids || n == 0) return E_INVALIDARG;
-        if (!tt_mem_readable(names, sizeof(WCHAR *)) || !tt_mem_writable(ids, sizeof(DISPID) * n)) return E_POINTER;
+        size_t names_bytes = 0, ids_bytes = 0;
+        if (!tt::checked_mul((size_t)n, sizeof(WCHAR *), &names_bytes) || !tt_mem_readable(names, names_bytes) ||
+            !tt::checked_mul((size_t)n, sizeof(DISPID), &ids_bytes) || !tt_mem_writable(ids, ids_bytes))
+            return E_POINTER;
         for (UINT i = 0; i < n; i++) ids[i] = -1;
         DISPID id = -1;
         HRESULT hr = GetDispID(names[0], 1u /* fdexNameCaseInsensitive */, &id);
-        if (hr >= 0) ids[0] = id;
-        return hr;
+        if (hr < 0) return hr;
+        ids[0] = id;
+        return (n > 1) ? DISP_E_UNKNOWNNAME : S_OK;
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID lcid, WORD wFlags, DISPPARAMS *pdp,
                           VARIANT *pvarRes, EXCEPINFO *pei, UINT *) override
@@ -10985,21 +11111,33 @@ public:
         const WscMember &m = members_[idx];
         if (!m.is_prop && (wFlags & DISPATCH_PROPERTYGET_) && !(wFlags & DISPATCH_METHOD_))
             return DISP_E_MEMBERNOTFOUND;
+        if (pvarRes && !tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
         if (m.is_prop && (wFlags & (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_))) {
-            if (!pdp || pdp->cArgs == 0 || !pdp->rgvarg) return DISP_E_BADPARAMCOUNT_;
+            if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS))) return DISP_E_BADPARAMCOUNT_;
+            if (pdp->cArgs == 0 || !pdp->rgvarg) return DISP_E_BADPARAMCOUNT_;
+            size_t vbytes = 0;
+            if (!tt::checked_mul((size_t)pdp->cArgs, sizeof(VARIANT), &vbytes) || !tt_mem_readable(pdp->rgvarg, vbytes))
+                return E_POINTER;
+            VARIANT copy;
+            tt_VariantInit(&copy);
+            HRESULT hr = tt_VariantCopy(&copy, &pdp->rgvarg[0]);
+            if (hr < 0) return hr;
+            VARIANT old;
             pthread_mutex_lock(&mu_);
-            tt_VariantClear(&prop_vals_[idx]);
-            tt_VariantCopy(&prop_vals_[idx], &pdp->rgvarg[0]);
+            old = prop_vals_[idx];
+            prop_vals_[idx] = copy;
             pthread_mutex_unlock(&mu_);
-            if (pvarRes && tt_mem_writable(pvarRes, sizeof(VARIANT))) tt_VariantInit(pvarRes);
+            tt_VariantClear(&old);
+            if (pvarRes) tt_VariantInit(pvarRes);
             return S_OK;
         }
-        if (pvarRes && tt_mem_writable(pvarRes, sizeof(VARIANT))) {
+        if (pvarRes) {
             tt_VariantInit(pvarRes);
             if (m.is_prop) {
                 pthread_mutex_lock(&mu_);
-                tt_VariantCopy(pvarRes, &prop_vals_[idx]);
+                HRESULT hr = tt_VariantCopy(pvarRes, &prop_vals_[idx]);
                 pthread_mutex_unlock(&mu_);
+                if (hr < 0) return hr;
             }
         }
         return S_OK;
@@ -11085,6 +11223,58 @@ static void scrobj_reg_delete_tree(const std::u16string &subkey)
     if (del_k) del_k(hkcr, reinterpret_cast<const WCHAR *>(subkey.c_str()));
 }
 
+static bool wsc_is_valid_braced_guid(const std::string &s)
+{
+    if (s.size() != 38 || s[0] != '{' || s[37] != '}') return false;
+    for (size_t i = 1; i < 37; ++i) {
+        if (i == 9 || i == 14 || i == 19 || i == 24) {
+            if (s[i] != '-') return false;
+        } else if (wsc_hex_val((unsigned char)s[i]) < 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool wsc_is_valid_progid(const std::string &s)
+{
+    if (s.empty() || s.size() > 128) return false;
+    unsigned char c0 = (unsigned char)s[0];
+    if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z'))) return false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        unsigned char c = (unsigned char)s[i];
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (!ok) return false;
+        if (c == '.' && i + 1 < s.size() && s[i + 1] == '.') return false;
+    }
+    std::string low = wsc_lower_ascii(s);
+    static const char *const kReserved[] = {
+        "clsid", "interface", "typelib", "appid", "component categories",
+        "mime", "protocols", "wow6432node", "sysfileassoc", "systemfileassociations",
+        "directory", "drive", "folder", "allfilesystemobjects", "unknown",
+        "applications", "installer", "licenses", "mediatype", "directshow",
+        "record", "file", "http", "https", "ftp", "mailto"
+    };
+    for (const char *r : kReserved) if (low == r) return false;
+    return true;
+}
+
+static bool wsc_is_valid_version(const std::string &s)
+{
+    if (s.empty() || s.size() > 32) return false;
+    unsigned char c0 = (unsigned char)s[0];
+    if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9'))) return false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        unsigned char c = (unsigned char)s[i];
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (!ok) return false;
+        if (c == '.' && i + 1 < s.size() && s[i + 1] == '.') return false;
+    }
+    return true;
+}
+
 static HRESULT scrobj_dll_install(BOOL bInstall, LPCWSTR pszCmdLine)
 {
     std::u16string cmd;
@@ -11094,11 +11284,13 @@ static HRESULT scrobj_dll_install(BOOL bInstall, LPCWSTR pszCmdLine)
     if (!wsc_read_file(cmd, &xml)) return E_FAIL;
     WscInfo info;
     wsc_parse(xml, &info);
-    if (info.classid.empty()) return E_FAIL;
-    std::u16string clsid = ascii_to_u16(info.classid.c_str());
-    std::u16string desc = ascii_to_u16(info.description.c_str());
-    std::u16string progid = ascii_to_u16(info.progid.c_str());
-    std::u16string ver = ascii_to_u16(info.version.c_str());
+    if (!wsc_is_valid_braced_guid(info.classid)) return E_FAIL;
+    if (!info.progid.empty() && !wsc_is_valid_progid(info.progid)) return E_INVALIDARG;
+    if (!info.version.empty() && !wsc_is_valid_version(info.version)) return E_INVALIDARG;
+    std::u16string clsid = utf8_to_u16(info.classid);
+    std::u16string desc = utf8_to_u16(info.description);
+    std::u16string progid = utf8_to_u16(info.progid);
+    std::u16string ver = utf8_to_u16(info.version);
     std::u16string ver_progid = (!progid.empty() && !ver.empty()) ? (progid + u"." + ver) : progid;
     std::u16string clsid_key = u"CLSID\\" + clsid;
     if (bInstall) {
@@ -11145,6 +11337,7 @@ static HRESULT scrobj_get_scriptlet_cf(const GUID &clsid, const GUID &iid, void 
     LONG r = query_v(hk, nullptr, nullptr, &type, reinterpret_cast<BYTE *>(url), &cb);
     close_k(hk);
     if (r != 0 || (type != 1u && type != 2u)) return CLASS_E_CLASSNOTAVAILABLE_;
+    if (cb > sizeof(url) - sizeof(WCHAR)) cb = sizeof(url) - sizeof(WCHAR);
     url[cb / sizeof(WCHAR)] = 0;
     std::string xml;
     if (!wsc_read_file(std::u16string(reinterpret_cast<const char16_t *>(url)), &xml))

@@ -282,9 +282,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         const GUID *riid = tt_refiid_ptr(iid);
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
-        if (!riid) return E_INVALIDARG;
+        if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
         if (*riid == IID_IMarshal_) {
             tt::IUnknown *ftm = __atomic_load_n(&ftm_, __ATOMIC_ACQUIRE);
             if (!ftm) {

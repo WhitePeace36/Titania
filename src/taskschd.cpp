@@ -1671,7 +1671,7 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
         }
         if (!created) return ERR_ALREADY_EXISTS;
         if (!sd.empty() && !set_folder_sd(join_path(p), sd)) { rollback_dirs(); return TS_HR_WIN32(5); }
-        if (out) *out = new TaskFolder(p);
+        if (out) *out = new TaskFolder(p, rooted);
         return S_OK;
     }
     HRESULT WINAPI DeleteFolder(BSTR name, LONG flags) override

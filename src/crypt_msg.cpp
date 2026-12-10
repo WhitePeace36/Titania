@@ -1346,6 +1346,15 @@ wvt_state *as_wvt(const void *h)
     for (wvt_state *s : *wvt_states) if (s == h) return s;
     return nullptr;
 }
+wvt_state *take_wvt(const void *h)
+{
+    tt::ScopedLock l(wvt_lock);
+    if (!h || !wvt_states) return nullptr;
+    for (auto it = wvt_states->begin(); it != wvt_states->end(); ++it) {
+        if (*it == h) { wvt_state *s = *it; wvt_states->erase(it); return s; }
+    }
+    return nullptr;
+}
 void free_prov_sgnrs(PROV_SGNR *sgnrs, DWORD count)
 {
     if (!sgnrs) return;
@@ -1391,7 +1400,7 @@ wvt_state *wvt_make_from_sig(HWND hwnd, const std::vector<unsigned char> &sig, v
     WINTRUST_DATA_ *wd = (WINTRUST_DATA_ *)data;
     if (wd && wd->cbStruct >= sizeof(WINTRUST_DATA_) && tt_mem_readable(wd, sizeof(WINTRUST_DATA_)))
         s->pSigSettings = wd->pSignatureSettings;
-    if (action) memcpy(&s->action, action, sizeof s->action);
+    if (action && tt_mem_readable(action, sizeof s->action)) memcpy(&s->action, action, sizeof s->action);
     s->pd.pgActionID = &s->action;
     s->pd.cdwTrustStepErrors = 38; s->pd.padwTrustStepErrors = s->steps;
     s->pd.dwSubjectChoice = subj_choice;
@@ -1517,13 +1526,16 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         return (LONG)0x80070057;
     }
     if (d->dwStateAction == 2 /* WTD_STATEACTION_CLOSE */) {
-        if (wvt_state *s = as_wvt(d->hWVTStateData)) wvt_free(s);
-        d->hWVTStateData = NULL;
+        if (wvt_state *s = take_wvt(d->hWVTStateData)) wvt_free(s);
+        if (tt_mem_writable(&d->hWVTStateData, sizeof(d->hWVTStateData)))
+            d->hWVTStateData = NULL;
+        /* Windows preserves LastError on WTD_STATEACTION_CLOSE (Wine wintrust:softpub line 867) */
         return 0;
     }
     auto finish = [&](LONG r, const std::vector<unsigned char> &sig_or_file, bool is_catalog,
                       const std::vector<unsigned char> *verified_signer_der) -> LONG {
-        if (d->dwStateAction == 1 /* WTD_STATEACTION_VERIFY */) {
+        if (d->dwStateAction == 1 /* WTD_STATEACTION_VERIFY */ &&
+            tt_mem_writable(&d->hWVTStateData, sizeof(d->hWVTStateData))) {
             wvt_state *s = is_catalog
                 ? wvt_make_from_sig(hwnd, sig_or_file, d, action, 2, verified_signer_der)
                 : wvt_make(hwnd, sig_or_file, d, action, verified_signer_der);

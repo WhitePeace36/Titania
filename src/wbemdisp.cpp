@@ -374,7 +374,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumVARIANT_ }); }
     HRESULT WINAPI Next(ULONG celt, VARIANT *rgvar, ULONG *fetched) override
     {
+        if (fetched && !tt_mem_writable(fetched, sizeof(ULONG))) return E_POINTER;
         if (!rgvar) { if (fetched) *fetched = 0; return S_FALSE; }
+        size_t cb = 0;
+        if (celt && (!tt::checked_mul((size_t)celt, sizeof(VARIANT), &cb) || !tt_mem_writable(rgvar, cb))) return E_POINTER;
         for (ULONG i = 0; i < celt; i++) tt_VariantInit(&rgvar[i]);
         ULONG n = 0;
         while (n < celt && pos_ < items_.size()) {

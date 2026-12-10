@@ -2060,14 +2060,14 @@ static WINAPI BOOL tt_SxsLookupClrGuid(DWORD flags, const GUID *clsid, HANDLE ac
         }
     }
     if (asm_ident.empty() && kd.AssemblyMetadata.lpInformation && kd.AssemblyMetadata.lpSectionBase &&
-        kd.AssemblyMetadata.ulSectionLength >= 28 &&
-        tt_mem_readable(kd.AssemblyMetadata.lpInformation, 28) &&
+        kd.AssemblyMetadata.ulSectionLength >= 16 &&
+        tt_mem_readable(kd.AssemblyMetadata.lpInformation, 16) &&
         tt_mem_readable(kd.AssemblyMetadata.lpSectionBase, kd.AssemblyMetadata.ulSectionLength)) {
         const uint8_t *ai = (const uint8_t *)kd.AssemblyMetadata.lpInformation;
         const uint8_t *sb = (const uint8_t *)kd.AssemblyMetadata.lpSectionBase;
         uint32_t id_len = 0, id_off = 0;
-        memcpy(&id_len, ai + 20, 4);
-        memcpy(&id_off, ai + 24, 4);
+        memcpy(&id_len, ai + 8, 4);  /* EncodedAssemblyIdentityLength */
+        memcpy(&id_off, ai + 12, 4); /* EncodedAssemblyIdentityOffset */
         if (id_len >= 2 && id_off <= kd.AssemblyMetadata.ulSectionLength &&
             id_len <= kd.AssemblyMetadata.ulSectionLength - id_off)
             copy_u16_bytes(asm_ident, sb + id_off, id_len);

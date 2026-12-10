@@ -4548,7 +4548,7 @@ public:
         const GUID *riid = tt_refiid_ptr(iid);
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
-        if (!riid) return E_INVALIDARG;
+        if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
         if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IADsOpenDSObject_) {
             AddRef(); *out = static_cast<IADsOpenDSObject_ *>(this); return S_OK;
         }
@@ -5435,7 +5435,7 @@ public:
         const GUID *riid = tt_refiid_ptr(iid);
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
-        if (!riid) return E_INVALIDARG;
+        if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
         if (*riid == IID_IUnknown || *riid == IID_IPersist_ || *riid == IID_IPersistStream_ || *riid == IID_IMoniker_ ||
             *riid == IID_NewMonikerObj_Private_) {
             AddRef(); *out = static_cast<IMoniker_ *>(this); return S_OK;
@@ -5478,7 +5478,7 @@ public:
             if (ss->Read(&p[0], plen, &got) < 0 || got != plen) return E_FAIL;
         }
         DWORD term = 0;
-        ss->Read(&term, sizeof(term), &got);
+        if (ss->Read(&term, sizeof(term), &got) < 0 || got != sizeof(term)) return E_FAIL;
         ScopedLock lk(&mu_);
         target_clsid_ = g;
         progid_ = std::move(p);
@@ -5517,7 +5517,7 @@ public:
         if (!ppvResult || !tt_mem_writable(ppvResult, sizeof(void *))) return E_POINTER;
         *ppvResult = nullptr;
         const GUID *riid = tt_refiid_ptr(riidResult);
-        if (!riid) return E_INVALIDARG;
+        if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
         GUID c = CLSID_NULL_;
         { ScopedLock lk(&mu_); c = target_clsid_; }
         if (c == CLSID_NULL_) return REGDB_E_CLASSNOTREG;
@@ -5598,7 +5598,15 @@ public:
     {
         if (!ppszDisplayName || !tt_mem_writable(ppszDisplayName, sizeof(WCHAR *))) return E_POINTER;
         std::u16string p;
-        { ScopedLock lk(&mu_); p = progid_; }
+        GUID g = CLSID_NULL_;
+        { ScopedLock lk(&mu_); p = progid_; g = target_clsid_; }
+        if (p.empty() && !(g == CLSID_NULL_)) {
+            char buf[48];
+            snprintf(buf, sizeof(buf), "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+                     (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
+                     g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
+            for (const char *q = buf; *q; ++q) p.push_back((char16_t)(unsigned char)*q);
+        }
         *ppszDisplayName = alloc_co_wstr(u"new:" + p);
         return *ppszDisplayName ? S_OK : E_OUTOFMEMORY;
     }
@@ -5678,7 +5686,7 @@ public:
         const GUID *riid = tt_refiid_ptr(iid);
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
-        if (!riid) return E_INVALIDARG;
+        if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
         if (*riid == IID_IUnknown || *riid == IID_IClassFactory_) {
             AddRef(); *out = static_cast<IClassFactory_ *>(this); return S_OK;
         }
@@ -5700,7 +5708,7 @@ public:
         *out = nullptr;
         if (outer) return CLASS_E_NOAGGREGATION_;
         const GUID *riid = tt_refiid_ptr(iid);
-        if (!riid) return E_INVALIDARG;
+        if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
         auto *obj = new (std::nothrow) NewMonikerObj();
         if (!obj) return E_OUTOFMEMORY;
         HRESULT hr = obj->QueryInterface(*riid, out);
@@ -6216,7 +6224,7 @@ class PackageObj final : public IOleObject_ {
             memcpy(&ascii_len, buf.data() + pos, 4); pos += 4;
             if (ascii_len > buf.size() - pos) return S_OK;
             std::string ascii_path((const char *)buf.data() + pos, ascii_len);
-            while (!ascii_path.empty() && ascii_path.back() == '\0') ascii_path.pop_back();
+            ascii_path.resize(strnlen(ascii_path.data(), ascii_path.size())); /* stop at the first NUL */
             pos += ascii_len;
             if (pos + 4 > buf.size()) return S_OK;
             uint32_t payload_len = 0;
@@ -6234,7 +6242,8 @@ class PackageObj final : public IOleObject_ {
                 if (tt::checked_mul((size_t)wchars, (size_t)2, &wbytes) && wbytes <= buf.size() - pos) {
                     wpath.resize(wchars);
                     if (wbytes) memcpy(&wpath[0], buf.data() + pos, wbytes);
-                    while (!wpath.empty() && wpath.back() == 0) wpath.pop_back();
+                    size_t z = wpath.find(u'\0'); /* stop at the first NUL: no truncation inside CreateFileW */
+                    if (z != std::u16string::npos) wpath.resize(z);
                 }
             }
             if (wpath.empty()) {
@@ -6244,26 +6253,43 @@ class PackageObj final : public IOleObject_ {
             /* Extract safe basename (no directory traversal) */
             size_t slash = wpath.find_last_of(u"\\/");
             std::u16string base = (slash == std::u16string::npos) ? wpath : wpath.substr(slash + 1);
-            if (base.empty() || base == u"." || base == u".." || base.find(u':') != std::u16string::npos) return S_OK;
+            if (base.empty() || base == u"." || base == u"..") return S_OK;
+            for (char16_t ch : base) {
+                if (ch < 0x20 || ch == u':' || ch == u'<' || ch == u'>' || ch == u'"' ||
+                    ch == u'|' || ch == u'?' || ch == u'*')
+                    return S_OK;
+            }
 
             auto get_tmp = api_fn<DWORD (WINAPI *)(DWORD, WCHAR *)>("kernel32", "GetTempPathW");
             auto create_f = api_fn<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
             auto write_f = api_fn<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
             auto close_h = api_fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-            if (get_tmp && create_f && write_f && close_h) {
+            auto del_f = api_fn<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
+            if (get_tmp && create_f && write_f && close_h && del_f) {
                 WCHAR tmpdir[512] = {};
                 DWORD n = get_tmp(512, tmpdir);
                 if (n > 0 && n < 512) {
                     std::u16string full((const char16_t *)tmpdir, n);
+                    if (full.back() != u'\\') full += u'\\';
                     full += base;
                     HANDLE hf = create_f((const WCHAR *)full.c_str(), 0x40000000u /* GENERIC_WRITE */, 0, nullptr,
                                          2 /* CREATE_ALWAYS */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
                     if (hf && hf != (HANDLE)(intptr_t)-1) {
-                        DWORD wr = 0;
-                        write_f(hf, payload, payload_len, &wr, nullptr);
+                        uint32_t done = 0;
+                        while (done < payload_len) { /* WriteFile may write partially */
+                            DWORD wr = 0;
+                            if (!write_f(hf, payload + done, payload_len - done, &wr, nullptr) || wr == 0) break;
+                            done += wr;
+                        }
                         close_h(hf);
-                        ScopedLock lk(&owner_->mu_);
-                        owner_->temp_file_ = std::move(full);
+                        if (done != payload_len) { del_f((const WCHAR *)full.c_str()); return S_OK; }
+                        std::u16string old;
+                        {
+                            ScopedLock lk(&owner_->mu_);
+                            old.swap(owner_->temp_file_);
+                            owner_->temp_file_ = full;
+                        }
+                        if (!old.empty() && old != full) del_f((const WCHAR *)old.c_str()); /* repeated Load */
                     }
                 }
             }

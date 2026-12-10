@@ -351,6 +351,9 @@ static void test_wbemdisp(void)
                                     CHECK(mhr == S_OK || mhr == S_FALSE, "wbemdisp: MethodSet Next hr=%#lx", mhr);
                                     if (mhr == S_FALSE) CHECK(mv.vt == VT_EMPTY && mgot == 0, "wbemdisp: MethodSet empty slot");
                                     VariantClear(&mv);
+                                    /* M3: celt*sizeof(VARIANT) overflow & unwritable fetched probe */
+                                    CHECK(IEnumVARIANT_Next(mev, 0x40000001u, &mv, &mgot) == E_POINTER, "wbemdisp: Next celt overflow -> E_POINTER");
+                                    CHECK(IEnumVARIANT_Next(mev, 1, &mv, (ULONG *)(uintptr_t)0x10) == E_POINTER, "wbemdisp: Next bad fetched -> E_POINTER");
                                     IEnumVARIANT_Release(mev);
                                 }
                                 IUnknown_Release(meu);
@@ -396,6 +399,9 @@ static void test_wmiutils(void)
     }
     IMultiQI *mqi = NULL;
     CHECK(IWbemPath_QueryInterface(path, &IID_IMultiQI, (void **)&mqi) == E_NOINTERFACE && !mqi, "wmiutils: QI IMultiQI -> E_NOINTERFACE");
+    /* H5: unmapped REFIID & unwritable out probe */
+    CHECK(IWbemPath_QueryInterface(path, (REFIID)(uintptr_t)0x10, (void **)&mqi) == E_INVALIDARG && !mqi, "wmiutils: QI bad REFIID -> E_INVALIDARG");
+    CHECK(IWbemPath_QueryInterface(path, &IID_IUnknown, (void **)(uintptr_t)0x10) == E_POINTER, "wmiutils: QI bad out -> E_POINTER");
     IWbemPath_Release(path);
 }
 
@@ -418,6 +424,45 @@ static void test_sxs(void)
         CHECK(!fn(0x20000, &CLSID_WscTest619_t, NULL, NULL, 0, &req) && GetLastError() == ERROR_NOT_FOUND, "sxs: missing CLR class");
         SetLastError(0);
         CHECK(!fn(0x10000, &CLSID_WscTest619_t, NULL, NULL, 0, &req) && GetLastError() == ERROR_NOT_FOUND, "sxs: missing CLR surrogate");
+
+        /* H1: SxsLookupClrGuid must return encoded assembly identity, not manifest file path */
+        WCHAR dir[MAX_PATH], mpath[MAX_PATH];
+        GetTempPathW(MAX_PATH, dir);
+        lstrcpyW(mpath, dir);
+        lstrcatW(mpath, L"sxs619.manifest");
+        static const char man_xml[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+            "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n"
+            "  <assemblyIdentity name=\"TestAsm619\" version=\"1.0.0.0\" type=\"win32\"/>\n"
+            "  <clrClass clsid=\"{61906190-1234-4567-89ab-cdef01234567}\" name=\"TestClass619\" runtimeVersion=\"v4.0.30319\"/>\n"
+            "</assembly>\n";
+        HANDLE hf = CreateFileW(mpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) {
+            DWORD wr = 0;
+            WriteFile(hf, man_xml, (DWORD)(sizeof(man_xml) - 1), &wr, NULL);
+            CloseHandle(hf);
+            ACTCTXW act; memset(&act, 0, sizeof(act));
+            act.cbSize = sizeof(act);
+            act.lpSource = mpath;
+            HANDLE hctx = CreateActCtxW(&act);
+            if (hctx != INVALID_HANDLE_VALUE) {
+                ULONG_PTR cookie = 0;
+                if (ActivateActCtx(hctx, &cookie)) {
+                    BYTE buf[1024]; memset(buf, 0, sizeof(buf));
+                    req = 0;
+                    BOOL ok = fn(0x20000, &CLSID_WscTest619_t, NULL, buf, sizeof(buf), &req);
+                    if (ok) {
+                        struct { DWORD cbSize, dwFlags; LPCWSTR pcwszRuntimeVersion, pcwszTypeName, pcwszAssemblyIdentity; } *gi = (void *)buf;
+                        CHECK(gi->pcwszAssemblyIdentity && wcsstr(gi->pcwszAssemblyIdentity, L"TestAsm619") &&
+                              !wcsstr(gi->pcwszAssemblyIdentity, L".manifest"),
+                              "sxs: H1 AssemblyIdentity must not be manifest path");
+                    }
+                    DeactivateActCtx(0, cookie);
+                }
+                ReleaseActCtx(hctx);
+            }
+            DeleteFileW(mpath);
+        }
     }
     FreeLibrary(hm);
 }
@@ -438,6 +483,10 @@ static void test_adsldp(void)
         BSTR prop = SysAllocString(L"noSuchProp");
         CHECK(ads->lpVtbl->Get(ads, prop, &v) == (HRESULT)0x8000500D, "adsldp: IADs::Get -> E_ADS_PROPERTY_NOT_FOUND");
         SysFreeString(prop);
+        /* H5: unmapped REFIID probe */
+        IUnknown *bad = NULL;
+        CHECK(ads->lpVtbl->QueryInterface(ads, (REFIID)(uintptr_t)0x10, (void **)&bad) == E_INVALIDARG && !bad,
+              "adsldp: QI bad REFIID -> E_INVALIDARG");
         ads->lpVtbl->Release(ads);
     }
 
@@ -495,6 +544,15 @@ static void test_comsvcs(void)
         CHECK(IMoniker_Hash(mk, &hash) == S_OK && hash == 0x20d04fe0u, "comsvcs: Hash=%#lx", hash);
         IUnknown *stg = NULL;
         CHECK(IMoniker_BindToStorage(mk, bc, NULL, &IID_IUnknown, (void **)&stg) == MK_E_NOSTORAGE && !stg, "comsvcs: BindToStorage -> MK_E_NOSTORAGE");
+        /* H5: unmapped REFIID probes on NewMoniker */
+        CHECK(IMoniker_QueryInterface(mk, (REFIID)(uintptr_t)0x10, (void **)&stg) == E_INVALIDARG && !stg, "comsvcs: NewMoniker QI bad REFIID");
+        CHECK(IMoniker_BindToObject(mk, bc, NULL, (REFIID)(uintptr_t)0x10, (void **)&stg) == E_INVALIDARG && !stg, "comsvcs: NewMoniker BindToObject bad REFIID");
+        /* L1: GetDisplayName on CLSID-parsed NewMoniker returns new:{GUID} */
+        LPOLESTR disp_nm = NULL;
+        CHECK(IMoniker_GetDisplayName(mk, bc, NULL, &disp_nm) == S_OK && disp_nm &&
+              _wcsicmp(disp_nm, L"new:{20d04fe0-3aea-1069-a2d8-08002b30309d}") == 0,
+              "comsvcs: L1 GetDisplayName for CLSID moniker");
+        if (disp_nm) CoTaskMemFree(disp_nm);
         IMoniker *inv = NULL;
         CHECK(IMoniker_Inverse(mk, &inv) == S_OK && inv, "comsvcs: Inverse");
         if (inv) {
@@ -528,6 +586,12 @@ static void test_comsvcs(void)
         CHECK(IUnknown_QueryInterface(cls_cf, &IID_IParseDisplayName, (void **)&cls_pdn2) == S_OK && cls_pdn2,
               "comsvcs: ClassFactory QI IParseDisplayName");
         if (cls_pdn2) IUnknown_Release(cls_pdn2);
+        /* H5: unmapped REFIID probes on NewMonikerClassObj */
+        IUnknown *bad = NULL;
+        CHECK(IUnknown_QueryInterface(cls_cf, (REFIID)(uintptr_t)0x10, (void **)&bad) == E_INVALIDARG && !bad,
+              "comsvcs: NewMonikerClass QI bad REFIID");
+        CHECK(IClassFactory_CreateInstance((IClassFactory *)cls_cf, NULL, (REFIID)(uintptr_t)0x10, (void **)&bad) == E_INVALIDARG && !bad,
+              "comsvcs: NewMonikerClass CreateInstance bad REFIID");
         IUnknown_Release(cls_cf);
     }
     IBindCtx_Release(bc);
@@ -680,6 +744,19 @@ static void test_scrobj(void)
                 dp.cArgs = 0; dp.rgvarg = NULL;
                 CHECK(IDispatchEx_InvokeEx(dex, pid, 0, DISPATCH_PROPERTYGET, &dp, &res, &ei, NULL) == S_OK &&
                       res.vt == VT_I4 && res.lVal == 42, "scrobj: prop GET");
+                /* H2: GetIDsOfNames overflow & n>1, InvokeEx unprobed pdp/rgvarg */
+                LPOLESTR nm2[2] = { b_ok, b_lc };
+                DISPID ids2[2] = { 0, 0 };
+                CHECK(IDispatchEx_GetIDsOfNames(dex, &IID_NULL, nm2, 0x40000001u, 0, ids2) == E_POINTER,
+                      "scrobj: H2 GetIDsOfNames n overflow -> E_POINTER");
+                CHECK(IDispatchEx_GetIDsOfNames(dex, &IID_NULL, nm2, 2, 0, ids2) == DISP_E_UNKNOWNNAME &&
+                      ids2[0] == id && ids2[1] == DISPID_UNKNOWN,
+                      "scrobj: H2 GetIDsOfNames n>1 -> DISP_E_UNKNOWNNAME");
+                CHECK(IDispatchEx_InvokeEx(dex, pid, 0, DISPATCH_PROPERTYPUT, (DISPPARAMS *)(uintptr_t)0x10, &res, &ei, NULL) == DISP_E_BADPARAMCOUNT,
+                      "scrobj: H2 InvokeEx bad pdp");
+                dp.cArgs = 1; dp.rgvarg = (VARIANT *)(uintptr_t)0x10;
+                CHECK(IDispatchEx_InvokeEx(dex, pid, 0, DISPATCH_PROPERTYPUT, &dp, &res, &ei, NULL) == E_POINTER,
+                      "scrobj: H2 InvokeEx bad rgvarg");
                 SysFreeString(b_ok); SysFreeString(b_lc); SysFreeString(b_pr);
                 IDispatchEx_Release(dex);
             }
@@ -693,6 +770,47 @@ static void test_scrobj(void)
           "scrobj: uninstalled CLSID key deleted");
     if (hk) RegCloseKey(hk);
     DeleteFileW(path);
+
+    /* H4: malicious .wsc with reserved progid="CLSID" or bogus classid must fail and never wipe HKCR\CLSID */
+    WCHAR bad_path[MAX_PATH];
+    lstrcpyW(bad_path, dir);
+    lstrcatW(bad_path, L"bad619.wsc");
+    static const char bad_wsc[] =
+        "<component><registration progid=\"CLSID\" classid=\"{61906190-1234-4567-89ab-cdef01234567}\"/></component>";
+    hf = CreateFileW(bad_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf != INVALID_HANDLE_VALUE) {
+        DWORD wr = 0; WriteFile(hf, bad_wsc, (DWORD)(sizeof(bad_wsc) - 1), &wr, NULL); CloseHandle(hf);
+    }
+    CHECK(FAILED(pDllInstall(TRUE, bad_path)), "scrobj: H4 reject reserved progid CLSID on install");
+    CHECK(FAILED(pDllInstall(FALSE, bad_path)), "scrobj: H4 reject reserved progid CLSID on uninstall");
+    hk = NULL;
+    CHECK(RegOpenKeyA(HKEY_CLASSES_ROOT, "CLSID", &hk) == ERROR_SUCCESS && hk, "scrobj: H4 HKCR\\CLSID intact");
+    if (hk) RegCloseKey(hk);
+    DeleteFileW(bad_path);
+
+    /* M5: comment skipping, quoted '>' & attribute hijack, and file:/// %20 URL decoding */
+    WCHAR sp_path[MAX_PATH], sp_url[MAX_PATH + 32];
+    lstrcpyW(sp_path, dir);
+    lstrcatW(sp_path, L"test 619.wsc");
+    static const char m5_wsc[] =
+        "<!-- <registration classid=\"{00000000-0000-0000-0000-000000000000}\"/> -->\n"
+        "<component>\n"
+        "  <registrationFoo classid=\"{11111111-1111-1111-1111-111111111111}\"/>\n"
+        "  <registration description=\"a > b classid='{22222222-2222-2222-2222-222222222222}'\" "
+        "progid=\"Test619M5\" classid=\"{61906190-1234-4567-89ab-cdef01234567}\"/>\n"
+        "  <public><method name=\"M5Ok\"/></public>\n"
+        "</component>\n";
+    hf = CreateFileW(sp_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf != INVALID_HANDLE_VALUE) {
+        DWORD wr = 0; WriteFile(hf, m5_wsc, (DWORD)(sizeof(m5_wsc) - 1), &wr, NULL); CloseHandle(hf);
+    }
+    lstrcpyW(sp_url, L"file:///");
+    lstrcatW(sp_url, dir);
+    lstrcatW(sp_url, L"test%20619.wsc");
+    CHECK(pDllInstall(TRUE, sp_url) == S_OK, "scrobj: M5 file:/// %%20 & comment/quote XML");
+    CHECK(pDllInstall(FALSE, sp_url) == S_OK, "scrobj: M5 uninstall");
+    DeleteFileW(sp_path);
+
     FreeLibrary(hm);
 }
 
@@ -717,7 +835,8 @@ static void check_pci_and_ti(IDispatch *disp, const GUID *expect, const char *la
     CHECK(IDispatch_GetTypeInfo(disp, 0, 0, &ti) == S_OK && ti, "%s: GetTypeInfo(0)", label);
     if (ti) {
         TYPEATTR *ta = NULL;
-        CHECK(ITypeInfo_GetTypeAttr(ti, &ta) == S_OK && ta && IsEqualGUID(&ta->guid, expect), "%s: TypeInfo GUID", label);
+        CHECK(ITypeInfo_GetTypeAttr(ti, &ta) == S_OK && ta && IsEqualGUID(&ta->guid, expect) && ta->typekind == TKIND_DISPATCH,
+              "%s: TypeInfo GUID & TKIND_DISPATCH", label);
         if (ta) ITypeInfo_ReleaseTypeAttr(ti, ta);
         ITypeInfo_Release(ti);
     }
@@ -757,6 +876,12 @@ static void test_wshom(void)
 }
 
 /* ---- 10. msscript.ocx ---- */
+typedef struct { IUnknown iface; LONG refs; } SiteRef_c;
+static HRESULT WINAPI siteref_qi(IUnknown *t, REFIID r, void **p) { (void)t; (void)r; *p = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI siteref_ar(IUnknown *t) { return (ULONG)InterlockedIncrement(&((SiteRef_c *)t)->refs); }
+static ULONG WINAPI siteref_rl(IUnknown *t) { return (ULONG)InterlockedDecrement(&((SiteRef_c *)t)->refs); }
+static const IUnknownVtbl g_siteref_vtbl = { siteref_qi, siteref_ar, siteref_rl };
+
 static void test_msscript(void)
 {
     IScriptCtrl_c *sc = NULL;
@@ -764,6 +889,7 @@ static void test_msscript(void)
           "msscript: ScriptControl");
     if (!sc) return;
 
+    SiteRef_c site = { { (IUnknownVtbl *)&g_siteref_vtbl }, 1 };
     IOleObject *oo = NULL;
     CHECK(sc->lpVtbl->QueryInterface(sc, &IID_IOleObject, (void **)&oo) == S_OK && oo, "msscript: QI IOleObject");
     if (oo) {
@@ -772,6 +898,12 @@ static void test_msscript(void)
         SIZEL ext = { 0, 0 };
         CHECK(IOleObject_GetExtent(oo, DVASPECT_CONTENT, &ext) == S_OK && ext.cx > 0 && ext.cy > 0, "msscript: GetExtent content");
         CHECK(IOleObject_GetExtent(oo, DVASPECT_THUMBNAIL, &ext) == DV_E_DVASPECT, "msscript: GetExtent thumbnail -> DV_E_DVASPECT");
+        /* H3: SetClientSite / GetClientSite refcount roundtrip via GuestRef */
+        IOleClientSite *got_site = NULL;
+        CHECK(IOleObject_SetClientSite(oo, (IOleClientSite *)&site.iface) == S_OK && site.refs == 2, "msscript: H3 SetClientSite");
+        CHECK(IOleObject_GetClientSite(oo, &got_site) == S_OK && got_site == (IOleClientSite *)&site.iface && site.refs == 3, "msscript: H3 GetClientSite");
+        if (got_site) IUnknown_Release((IUnknown *)got_site);
+        CHECK(IOleObject_SetClientSite(oo, NULL) == S_OK && site.refs == 1, "msscript: H3 clear ClientSite");
         IOleObject_Release(oo);
     }
     IPersistStreamInit *psi = NULL;
@@ -802,12 +934,18 @@ static void test_msscript(void)
         CHECK(IConnectionPointContainer_FindConnectionPoint(cpc, &DIID_DScriptControlSource_t, &cp) == S_OK && cp, "msscript: FindCP ScriptControlSource");
         if (cp) { IConnectionPoint_Release(cp); cp = NULL; }
         CHECK(IConnectionPointContainer_FindConnectionPoint(cpc, &IID_OuterTest619_t, &cp) == CONNECT_E_NOCONNECTION && !cp, "msscript: FindCP unknown");
+        /* H5: unmapped REFIID probe */
+        CHECK(IConnectionPointContainer_FindConnectionPoint(cpc, (REFIID)(uintptr_t)0x10, &cp) == E_INVALIDARG && !cp, "msscript: H5 FindCP bad REFIID");
         IConnectionPointContainer_Release(cpc);
     }
 
     IQuickActivate *qa = NULL;
     CHECK(sc->lpVtbl->QueryInterface(sc, &IID_IQuickActivate, (void **)&qa) == S_OK && qa, "msscript: QI IQuickActivate");
-    if (qa) IQuickActivate_Release(qa);
+    if (qa) {
+        /* M6: QuickActivate returns E_NOTIMPL instead of S_OK with uninit QACONTROL */
+        CHECK(IQuickActivate_QuickActivate(qa, NULL, NULL) == E_NOTIMPL, "msscript: M6 QuickActivate -> E_NOTIMPL");
+        IQuickActivate_Release(qa);
+    }
 
     IViewObjectEx *vo = NULL;
     CHECK(sc->lpVtbl->QueryInterface(sc, &IID_IViewObjectEx, (void **)&vo) == S_OK && vo, "msscript: QI IViewObjectEx");
@@ -816,6 +954,8 @@ static void test_msscript(void)
         CHECK(IViewObjectEx_GetViewStatus(vo, &vs) == S_OK && vs == VIEWSTATUS_OPAQUE, "msscript: GetViewStatus");
         CHECK(IViewObjectEx_SetAdvise(vo, DVASPECT_CONTENT, 0, NULL) == S_OK, "msscript: SetAdvise content");
         CHECK(IViewObjectEx_SetAdvise(vo, DVASPECT_ICON, 0, NULL) == DV_E_DVASPECT, "msscript: SetAdvise icon -> DV_E_DVASPECT");
+        /* H3: GetAdvise pointer probe & ref roundtrip */
+        CHECK(IViewObjectEx_GetAdvise(vo, NULL, NULL, (IAdviseSink **)(uintptr_t)0x10) == E_POINTER, "msscript: H3 GetAdvise bad out");
         IViewObjectEx_Release(vo);
     }
 
@@ -887,6 +1027,9 @@ static void test_itss(void)
     unk = (IUnknown *)(uintptr_t)0x1234;
     CHECK(IClassFactory_CreateInstance(cf, &outer, &IID_IInternetProtocol_t, (void **)&unk) == CLASS_E_NOAGGREGATION && !unk,
           "itss: aggregated non-IUnknown -> CLASS_E_NOAGGREGATION");
+    /* M4: unprobed outer pointer */
+    CHECK(IClassFactory_CreateInstance(cf, (IUnknown *)(uintptr_t)0x10, &IID_IUnknown, (void **)&unk) == E_INVALIDARG && !unk,
+          "itss: M4 bad outer -> E_INVALIDARG");
     IClassFactory_Release(cf);
 }
 
@@ -948,6 +1091,14 @@ static void test_wintrust(void)
     CHECK(pd != NULL && pd->hWndParent == NULL, "wintrust: missing file still yields prov_data with hWndParent=NULL");
     wtd.dwStateAction = WTD_STATEACTION_CLOSE;
     CHECK(WinVerifyTrust(NULL, &action, &wtd) == 0 && wtd.hWVTStateData == NULL, "wintrust: CLOSE missing file");
+
+    /* M1: unprobed action pointer must not crash on WTD_STATEACTION_VERIFY error path */
+    wtd.dwStateAction = WTD_STATEACTION_VERIFY;
+    wtd.hWVTStateData = NULL;
+    r = WinVerifyTrustEx(NULL, (GUID *)(uintptr_t)0x10, &wtd);
+    CHECK(r == (LONG)CRYPT_E_FILE_ERROR, "wintrust: M1 bad action ptr does not crash r=%#lx", r);
+    wtd.dwStateAction = WTD_STATEACTION_CLOSE;
+    CHECK(WinVerifyTrust(NULL, &action, &wtd) == 0 && wtd.hWVTStateData == NULL, "wintrust: M1 CLOSE after bad action");
 }
 
 int main(void)
