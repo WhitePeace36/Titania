@@ -31,7 +31,11 @@ static void lists(void)
 
     /* hostile lists: no path, no crash */
     static const BYTE cut[] = { 40, 0, 0x32, 0, 1, 2, 0, 0 };
-    CHECK(!SHGetPathFromIDListW((LPCITEMIDLIST)cut, path), "an item shorter than it claims: %ls", path);
+    BYTE *pages = VirtualAlloc(NULL, 0x2000, MEM_RESERVE, PAGE_NOACCESS);
+    VirtualAlloc(pages, 0x1000, MEM_COMMIT, PAGE_READWRITE);
+    memcpy(pages + 0x1000 - sizeof cut, cut, sizeof cut);
+    CHECK(!SHGetPathFromIDListW((LPCITEMIDLIST)(pages + 0x1000 - sizeof cut), path), "an item shorter than it claims: %ls", path);
+    VirtualFree(pages, 0, MEM_RELEASE);
     BYTE bad[128] = { 0 };
     p = ILCreateFromPathW(L"C:\\windows\\win.ini");
     if (!p) p = ILCreateFromPathW(L"C:\\windows\\system32");
@@ -628,6 +632,20 @@ static void links(void)
     CHECK(IPersistFile_Save(pf, NULL, TRUE) == S_OK && there(in_dir(L"r.lnk")) && !there(in_dir(L"sub\\r.lnk")), "save again");
     SetCurrentDirectoryW(cwd);
     RemoveDirectoryW(in_dir(L"sub"));
+    /* a list too long for the file is not in it */
+    BYTE *longlist = calloc(1, 80002);
+    LPITEMIDLIST got = NULL;
+    *(WORD *)longlist = *(WORD *)(longlist + 40000) = 40000;
+    longlist[2] = longlist[40002] = 0x77;
+    IShellLinkW_SetIDList(sl, (LPCITEMIDLIST)longlist);
+    CHECK(IPersistFile_Save(pf, in_dir(L"long.lnk"), TRUE) == S_OK && IPersistFile_Load(pf, in_dir(L"long.lnk"), 0) == S_OK, "a long list");
+    IShellLinkW_GetIDList(sl, &got);
+    CHECK(ILGetSize(got) < 65536, "a list of %u", ILGetSize(got));
+    ILFree(got);
+    free(longlist);
+    DeleteFileW(in_dir(L"long.lnk"));
+    IShellLinkW_SetPath(sl, L"C:\\windows");
+    CHECK(IPersistFile_Save(pf, in_dir(L"r.lnk"), TRUE) == S_OK, "save a short one");
     /* a file of nothing but extra blocks */
     HANDLE h = CreateFileW(in_dir(L"r.lnk"), GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
     DWORD *many = malloc(130000 * 8);
