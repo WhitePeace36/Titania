@@ -19,6 +19,7 @@
 #include "titania.h"
 #include "proclist.h"
 #include "fingerprint.h"
+#include <stddef.h>
 #include <algorithm>
 #include <ctype.h>
 #include <dirent.h>
@@ -489,6 +490,63 @@ static const perf_index_entry kPerfIndexTable[] = {
     { 1846, "Processor Information" },
     { 1848, "% Processor Utility" },
 };
+
+/* ---- HKEY_PERFORMANCE_DATA, _TEXT, _NLSTEXT (RegQueryValueEx, registry.cpp) ---- */
+/* winperf.h: alignas because i386 Linux aligns 64-bit fields to 4 */
+struct perf_data_block {
+    WCHAR Signature[4];
+    DWORD LittleEndian, Version, Revision, TotalByteLength, HeaderLength, NumObjectTypes;
+    LONG DefaultObject;
+    WORD SystemTime[8];
+    alignas(8) LONGLONG PerfTime;
+    LONGLONG PerfFreq, PerfTime100nSec;
+    DWORD SystemNameLength, SystemNameOffset;
+};
+static_assert(sizeof(perf_data_block) == 88 && offsetof(perf_data_block, PerfTime) == 56);
+
+/* "Counter [language]" and "Help [language]" start with that word, whatever follows */
+static bool perf_value_is(const char16_t *name, const char *word)
+{
+    for (; name && *word; name++, word++) if (*name > 0x7F || tolower(*name) != *word) return false;
+    return name != nullptr;
+}
+/* the index/name pairs of "Counter"; Titania has no explanation texts: "Help" holds the first and the last entry */
+static std::string perf_texts(bool help)
+{
+    std::string out;
+    auto add = [&](const std::string &index, const char *text) { out += index; out += '\0'; out += text; out += '\0'; };
+    add("1", "1847");
+    if (!help) for (const perf_index_entry &e : kPerfIndexTable) if (e.index > 1 && e.index < 1846) add(std::to_string(e.index), e.name);
+    add(help ? "1847" : "1846", "End Marker");
+    out += '\0';
+    return out;
+}
+/* the header a query for objects gets; the registry interface hands out no objects (pdh.dll and perflib v2 do) */
+static std::vector<BYTE> perf_block()
+{
+    typedef BOOL (WINAPI *name_t)(LPWSTR, DWORD *);
+    typedef BOOL (WINAPI *qpc_t)(LONGLONG *);
+    typedef void (WINAPI *time_t_)(LONGLONG *);
+    typedef BOOL (WINAPI *conv_t)(const LONGLONG *, WORD *);
+    WCHAR name[256] = {};
+    DWORD n = 255;
+    if (!((name_t)tt_builtin_lookup("kernel32", "GetComputerNameW"))(name, &n)) n = 0;
+    perf_data_block b = {};
+    memcpy(b.Signature, u"PERF", sizeof b.Signature);
+    b.LittleEndian = b.Version = b.Revision = 1;
+    b.SystemNameLength = (n + 1) * sizeof(WCHAR);
+    b.SystemNameOffset = sizeof b;
+    b.HeaderLength = b.TotalByteLength = (DWORD)((sizeof b + b.SystemNameLength + 7) & ~(size_t)7);
+    b.DefaultObject = 238;   /* Processor */
+    ((qpc_t)tt_builtin_lookup("kernel32", "QueryPerformanceFrequency"))(&b.PerfFreq);
+    ((qpc_t)tt_builtin_lookup("kernel32", "QueryPerformanceCounter"))(&b.PerfTime);
+    ((time_t_)tt_builtin_lookup("kernel32", "GetSystemTimeAsFileTime"))(&b.PerfTime100nSec);
+    ((conv_t)tt_builtin_lookup("kernel32", "FileTimeToSystemTime"))(&b.PerfTime100nSec, b.SystemTime);
+    std::vector<BYTE> out(b.TotalByteLength);
+    memcpy(out.data(), &b, sizeof b);
+    memcpy(out.data() + sizeof b, name, b.SystemNameLength);
+    return out;
+}
 
 /* ---- Counter catalog & Linux /proc samplers ---- */
 enum counter_kind {
@@ -3363,6 +3421,15 @@ static WINAPI DWORD tt_PlaTimeInfoToMilliSeconds(const void *tinfo)
     return 0;
 }
 
+/* The value `name` of a performance key; texts in ASCII (registry.cpp widens them). *type is REG_BINARY or REG_MULTI_SZ. */
+std::vector<BYTE> tt_perf_key_value(const char16_t *name, DWORD *type)
+{
+    bool counter = perf_value_is(name, "counter"), help = !counter && perf_value_is(name, "help");
+    *type = counter || help ? 7 /* REG_MULTI_SZ */ : 3 /* REG_BINARY */;
+    if (!counter && !help) return perf_block();
+    std::string t = perf_texts(help);
+    return std::vector<BYTE>(t.begin(), t.end());
+}
 TT_EXPORTS("pdh", pdh,
     { "PdhOpenQuery", (void *)tt_PdhOpenQueryW },
     TT_X(PdhOpenQueryW), TT_X(PdhOpenQueryA), TT_X(PdhOpenQueryH),

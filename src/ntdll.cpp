@@ -3292,6 +3292,8 @@ static WINAPI NTSTATUS_ tt_NtOpenKey(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
 static WINAPI NTSTATUS_ tt_NtDeleteKey(HANDLE k)
 {
     if (NTSTATUS_ st = key_ref(k)) return st;
+    extern DWORD tt_key_need(HANDLE k, DWORD rights);   /* registry.cpp */
+    if (DWORD e = tt_key_need(k, 0x10000 /* DELETE */)) return reg_status((LONG)e);
     FN(rdk, "advapi32", RegDeleteKeyW, LONG (WINAPI *RegDeleteKeyW_t)(HANDLE, const WCHAR *));
     static const WCHAR empty[1] = { 0 };
     return reg_status(rdk(k, empty));
