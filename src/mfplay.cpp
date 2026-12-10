@@ -267,16 +267,84 @@ static LONGLONG frames_to_100ns(uint64_t frames, DWORD rate)
 
 /* ================================================================== Pure RIFF/WAVE fallback IMFMediaSource */
 
+template <class T> struct ComBox {
+    LONG refs = 1;
+    T *ptr;
+    explicit ComBox(T *p) : ptr(p) {}
+    void grab() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void drop()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            T *p = ptr;
+            delete this;
+            if (p) p->Release();
+        }
+    }
+};
+
+template <class T> class ComRef {
+    ComBox<T> *b_ = nullptr;
+public:
+    ComRef() = default;
+    ComRef(const ComRef &o) : b_(o.b_) { if (b_) b_->grab(); }
+    ComRef(ComRef &&o) noexcept : b_(o.b_) { o.b_ = nullptr; }
+    ~ComRef() { if (b_) b_->drop(); }
+    ComRef &operator=(const ComRef &o)
+    {
+        if (this != &o) {
+            if (o.b_) o.b_->grab();
+            if (b_) b_->drop();
+            b_ = o.b_;
+        }
+        return *this;
+    }
+    ComRef &operator=(ComRef &&o) noexcept
+    {
+        if (this != &o) {
+            if (b_) b_->drop();
+            b_ = o.b_;
+            o.b_ = nullptr;
+        }
+        return *this;
+    }
+    static bool adopt(T *p, ComRef &out)
+    {
+        out.reset();
+        if (!p) return true;
+        ComBox<T> *b = new (std::nothrow) ComBox<T>(p);
+        if (!b) { p->Release(); return false; }
+        out.b_ = b;
+        return true;
+    }
+    static bool retain(T *p, ComRef &out)
+    {
+        out.reset();
+        if (!p) return true;
+        ComBox<T> *b = new (std::nothrow) ComBox<T>(p);
+        if (!b) return false;
+        p->AddRef();
+        out.b_ = b;
+        return true;
+    }
+    void swap(ComRef &o) noexcept { ComBox<T> *t = b_; b_ = o.b_; o.b_ = t; }
+    T *get() const { return b_ ? b_->ptr : nullptr; }
+    explicit operator bool() const { return b_ && b_->ptr; }
+    void reset() { if (b_) { ComBox<T> *t = b_; b_ = nullptr; t->drop(); } }
+    T *export_ref() const { T *p = get(); if (p) p->AddRef(); return p; }
+};
+
 class WaveMediaSource;
 class WaveMediaStream final : public EventGen<WaveMediaStream, IMFMediaStream_> {
 public:
     WaveMediaSource *src_;   /* owned by src_; AddRef/Release delegate to src_ (H3) */
-    IMFStreamDescriptor_ *sd_ = nullptr;
-    WaveMediaStream(WaveMediaSource *s, IMFStreamDescriptor_ *sd) : src_(s), sd_(sd)
+    ComRef<IMFStreamDescriptor_> sd_;
+    ComRef<IMFMediaEventQueue_> qref_;
+    WaveMediaStream(WaveMediaSource *s, IMFStreamDescriptor_ *sd) : src_(s)
     {
-        if (sd_) sd_->AddRef();
+        ComRef<IMFStreamDescriptor_>::retain(sd, sd_);
+        ComRef<IMFMediaEventQueue_>::retain(queue_, qref_);
     }
-    ~WaveMediaStream() { if (sd_) sd_->Release(); }
+    ~WaveMediaStream() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IMFMediaEventGenerator, &IID_IMFMediaStream });
@@ -293,8 +361,9 @@ class WaveMediaSource final : public EventGen<WaveMediaSource, IMFMediaSource_> 
 public:
     pthread_mutex_t io_lock_ = PTHREAD_MUTEX_INITIALIZER;   /* lock order: io_lock_ outside lock_ */
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    IMFByteStream_ *bs_ = nullptr;
-    IMFPresentationDescriptor_ *pd_ = nullptr;
+    ComRef<IMFByteStream_> bs_;
+    ComRef<IMFPresentationDescriptor_> pd_;
+    ComRef<IMFMediaEventQueue_> qref_;
     WaveMediaStream *stream_ = nullptr;
     QWORD data_off_ = 0;
     QWORD data_size_ = 0;
@@ -309,20 +378,24 @@ public:
     bool eos_sent_ = false;
     bool shutdown_ = false;
 
+    void grab_ref() { tt::Com<WaveMediaSource, IMFMediaSource_>::AddRef(); }
+
     WaveMediaSource(IMFByteStream_ *bs, IMFPresentationDescriptor_ *pd, IMFStreamDescriptor_ *sd,
                     QWORD data_off, QWORD data_size, DWORD rate, DWORD avg_bps, WORD block_align, LONGLONG duration)
-        : bs_(bs), pd_(pd), data_off_(data_off), data_size_(data_size),
+        : data_off_(data_off), data_size_(data_size),
           rate_(rate), avg_bps_(avg_bps), block_align_(block_align), duration_(duration)
     {
-        if (bs_) bs_->AddRef();
-        if (pd_) pd_->AddRef();
+        ComRef<IMFByteStream_>::retain(bs, bs_);
+        ComRef<IMFPresentationDescriptor_>::retain(pd, pd_);
+        ComRef<IMFMediaEventQueue_>::retain(queue_, qref_);
         stream_ = new WaveMediaStream(this, sd);
     }
     ~WaveMediaSource()
     {
         delete stream_; stream_ = nullptr;
-        if (pd_) { pd_->Release(); pd_ = nullptr; }
-        if (bs_) { bs_->Release(); bs_ = nullptr; }
+        pd_.reset();
+        bs_.reset();
+        qref_.reset();
         pthread_mutex_destroy(&lock_);
         pthread_mutex_destroy(&io_lock_);
     }
@@ -343,17 +416,14 @@ public:
     {
         if (!out) return E_POINTER;
         *out = nullptr;
-        IMFPresentationDescriptor_ *pd = nullptr;
+        ComRef<IMFPresentationDescriptor_> pd;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             pd = pd_;
-            if (pd) pd->AddRef();
         }
         if (!pd) return E_FAIL;
-        HRESULT hr = pd->Clone(out);
-        pd->Release();
-        return hr;
+        return pd.get()->Clone(out);
     }
     HRESULT WINAPI Start(IMFPresentationDescriptor_ *pd, const GUID *format, const PROPVARIANT *pos) override
     {
@@ -394,7 +464,7 @@ public:
             paused_ = false;
             eos_sent_ = false;
             st = stream_;
-            if (st) st->AddRef();
+            if (st) AddRef();   /* WaveMediaStream shares refcount with WaveMediaSource (this) */
         }
         if (st) {
             event_unk(first ? MENewStream : MEUpdatedStream, st);
@@ -416,7 +486,7 @@ public:
             cursor_ = 0;
             eos_sent_ = false;
             st = stream_;
-            if (st) st->AddRef();
+            if (st) AddRef();
         }
         event(MESourceStopped);
         if (st) { st->event(MEStreamStopped); st->Release(); }
@@ -431,7 +501,7 @@ public:
             if (!started_) return MF_E_INVALID_STATE_TRANSITION;
             paused_ = true;
             st = stream_;
-            if (st) st->AddRef();
+            if (st) AddRef();
         }
         event(MESourcePaused);
         if (st) { st->event(MEStreamPaused); st->Release(); }
@@ -439,9 +509,9 @@ public:
     }
     HRESULT WINAPI Shutdown() override
     {
-        IMFByteStream_ *bs = nullptr;
-        IMFMediaEventQueue_ *sq = nullptr;
-        IMFMediaEventQueue_ *stq = nullptr;
+        ComRef<IMFByteStream_> bs;
+        ComRef<IMFMediaEventQueue_> sq;
+        ComRef<IMFMediaEventQueue_> stq;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return S_OK;
@@ -449,112 +519,112 @@ public:
             started_ = false;
             ever_started_ = false;
             paused_ = false;
-            bs = bs_; bs_ = nullptr;
-            if (queue_) { sq = queue_; sq->AddRef(); }
-            if (stream_ && stream_->queue()) { stq = stream_->queue(); stq->AddRef(); }
+            bs.swap(bs_);
+            sq = qref_;
+            if (stream_) stq = stream_->qref_;
         }
-        if (stq) { stq->Shutdown(); stq->Release(); }
-        if (sq) { sq->Shutdown(); sq->Release(); }
-        if (bs) bs->Release();
+        if (stq) stq.get()->Shutdown();
+        if (sq) sq.get()->Shutdown();
         return S_OK;
     }
     HRESULT read_next_sample(tt::IUnknown *token)
     {
         constexpr QWORD MAX_WAVE_SAMPLE_BYTES = 1024u * 1024u;
-        tt::ScopedLock io_l(io_lock_);
-        IMFByteStream_ *bs = nullptr;
+        ComRef<IMFByteStream_> bs;
         WaveMediaStream *st = nullptr;
-        QWORD cur_pos = 0, off = 0, to_read = 0;
-        bool at_eos = false;
-        {
-            tt::ScopedLock l(lock_);
-            if (shutdown_) return MF_E_SHUTDOWN;
-            if (!started_) return MF_E_MEDIA_SOURCE_WRONGSTATE;
-            if (cursor_ >= data_size_) {
-                at_eos = !eos_sent_;
-                eos_sent_ = true;
-                st = stream_;
-                if (st) st->AddRef();
-            } else {
-                QWORD chunk_frames = rate_ / 20u;   /* ~50 ms per sample */
-                if (!chunk_frames) chunk_frames = 512;
-                QWORD max_frames = MAX_WAVE_SAMPLE_BYTES / (QWORD)block_align_;
-                if (!max_frames) max_frames = 1;
-                if (chunk_frames > max_frames) chunk_frames = max_frames;
-                QWORD chunk_bytes = chunk_frames * (QWORD)block_align_;
-                QWORD rem = data_size_ - cursor_;
-                to_read = rem < chunk_bytes ? rem : chunk_bytes;
-                if (block_align_ > 1) to_read -= (to_read % block_align_);
-                if (!to_read) {
-                    at_eos = !eos_sent_;
-                    eos_sent_ = true;
-                    cursor_ = data_size_;
-                } else {
-                    cur_pos = cursor_;
-                    off = data_off_ + cur_pos;
-                    bs = bs_;
-                    if (bs) bs->AddRef();
-                }
-                st = stream_;
-                if (st) st->AddRef();
-            }
-        }
-        if (!bs) {
-            if (at_eos) {
-                if (st) st->event(MEEndOfStream);
-                event(MEEndOfPresentation);
-            }
-            if (st) st->Release();
-            return S_OK;
-        }
         IMFMediaBuffer_ *buf = nullptr;
         IMFSample_ *smp = nullptr;
-        ULONG got = 0;
-        HRESULT hr = tt_mf_create_memory_buffer((DWORD)to_read, &buf);
-        if (hr >= 0) hr = tt_mf_create_sample(&smp);
-        if (hr >= 0) {
-            BYTE *dst = nullptr;
-            hr = buf->Lock(&dst, nullptr, nullptr);
-            if (hr >= 0) {
-                if (bs->SetCurrentPosition(off) < 0) {
-                    hr = E_FAIL;
-                } else {
-                    hr = bs->Read(dst, (ULONG)to_read, &got);
-                    if (hr >= 0 && got > (ULONG)to_read) hr = E_FAIL;
-                }
-                buf->Unlock();
-            }
-        }
-        bs->Release();
-        if (hr >= 0) {
-            ULONG usable = (block_align_ > 1) ? (got - (got % block_align_)) : got;
-            if (!usable) {
-                bool send_eos = false;
-                {
-                    tt::ScopedLock l(lock_);
-                    cursor_ = data_size_;
-                    send_eos = !eos_sent_;
+        HRESULT hr = S_OK;
+        {
+            tt::ScopedLock io_l(io_lock_);
+            QWORD cur_pos = 0, off = 0, to_read = 0;
+            bool at_eos = false;
+            {
+                tt::ScopedLock l(lock_);
+                if (shutdown_) return MF_E_SHUTDOWN;
+                if (!started_) return MF_E_MEDIA_SOURCE_WRONGSTATE;
+                if (cursor_ >= data_size_) {
+                    at_eos = !eos_sent_;
                     eos_sent_ = true;
+                    st = stream_;
+                    if (st) AddRef();
+                } else {
+                    QWORD chunk_frames = rate_ / 20u;   /* ~50 ms per sample */
+                    if (!chunk_frames) chunk_frames = 512;
+                    QWORD max_frames = MAX_WAVE_SAMPLE_BYTES / (QWORD)block_align_;
+                    if (!max_frames) max_frames = 1;
+                    if (chunk_frames > max_frames) chunk_frames = max_frames;
+                    QWORD chunk_bytes = chunk_frames * (QWORD)block_align_;
+                    QWORD rem = data_size_ - cursor_;
+                    to_read = rem < chunk_bytes ? rem : chunk_bytes;
+                    if (block_align_ > 1) to_read -= (to_read % block_align_);
+                    if (!to_read) {
+                        at_eos = !eos_sent_;
+                        eos_sent_ = true;
+                        cursor_ = data_size_;
+                    } else {
+                        cur_pos = cursor_;
+                        off = data_off_ + cur_pos;
+                        bs = bs_;
+                    }
+                    st = stream_;
+                    if (st) AddRef();
                 }
-                if (send_eos) {
+            }
+            if (!bs) {
+                if (at_eos) {
                     if (st) st->event(MEEndOfStream);
                     event(MEEndOfPresentation);
                 }
             } else {
-                {
-                    tt::ScopedLock l(lock_);
-                    if (cursor_ == cur_pos) cursor_ = cur_pos + usable;
+                ULONG got = 0;
+                hr = tt_mf_create_memory_buffer((DWORD)to_read, &buf);
+                if (hr >= 0) hr = tt_mf_create_sample(&smp);
+                if (hr >= 0) {
+                    BYTE *dst = nullptr;
+                    hr = buf->Lock(&dst, nullptr, nullptr);
+                    if (hr >= 0) {
+                        if (bs.get()->SetCurrentPosition(off) < 0) {
+                            hr = E_FAIL;
+                        } else {
+                            hr = bs.get()->Read(dst, (ULONG)to_read, &got);
+                            if (hr >= 0 && got > (ULONG)to_read) hr = E_FAIL;
+                        }
+                        buf->Unlock();
+                    }
                 }
-                buf->SetCurrentLength(usable);
-                smp->AddBuffer(buf);
-                LONGLONG pts = frames_to_100ns(cur_pos / (uint64_t)block_align_, rate_);
-                LONGLONG dur = frames_to_100ns((uint64_t)usable / (uint64_t)block_align_, rate_);
-                smp->SetSampleTime(pts);
-                smp->SetSampleDuration(dur);
-                if (token) smp->SetUnknown(MFSampleExtension_Token_mfp, token);
-                if (st) st->event_unk(MEMediaSample, smp);
+                if (hr >= 0) {
+                    ULONG usable = (block_align_ > 1) ? (got - (got % block_align_)) : got;
+                    if (!usable) {
+                        bool send_eos = false;
+                        {
+                            tt::ScopedLock l(lock_);
+                            cursor_ = data_size_;
+                            send_eos = !eos_sent_;
+                            eos_sent_ = true;
+                        }
+                        if (send_eos) {
+                            if (st) st->event(MEEndOfStream);
+                            event(MEEndOfPresentation);
+                        }
+                    } else {
+                        {
+                            tt::ScopedLock l(lock_);
+                            if (cursor_ == cur_pos) cursor_ = cur_pos + usable;
+                        }
+                        buf->SetCurrentLength(usable);
+                        smp->AddBuffer(buf);
+                        LONGLONG pts = frames_to_100ns(cur_pos / (uint64_t)block_align_, rate_);
+                        LONGLONG dur = frames_to_100ns((uint64_t)usable / (uint64_t)block_align_, rate_);
+                        smp->SetSampleTime(pts);
+                        smp->SetSampleDuration(dur);
+                        if (token) smp->SetUnknown(MFSampleExtension_Token_mfp, token);
+                        if (st) st->event_unk(MEMediaSample, smp);
+                    }
+                }
             }
         }
+        bs.reset();
         if (buf) buf->Release();
         if (smp) smp->Release();
         if (st) st->Release();
@@ -570,18 +640,21 @@ HRESULT WINAPI WaveMediaStream::GetMediaSource(IMFMediaSource_ **out)
     *out = nullptr;
     tt::ScopedLock l(src_->lock_);
     if (src_->shutdown_) return MF_E_SHUTDOWN;
+    src_->grab_ref();
     *out = src_;
-    src_->AddRef();
     return S_OK;
 }
 HRESULT WINAPI WaveMediaStream::GetStreamDescriptor(IMFStreamDescriptor_ **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
-    tt::ScopedLock l(src_->lock_);
-    if (src_->shutdown_) return MF_E_SHUTDOWN;
-    *out = sd_;
-    if (sd_) sd_->AddRef();
+    ComRef<IMFStreamDescriptor_> snap;
+    {
+        tt::ScopedLock l(src_->lock_);
+        if (src_->shutdown_) return MF_E_SHUTDOWN;
+        snap = sd_;
+    }
+    *out = snap.export_ref();
     return S_OK;
 }
 HRESULT WINAPI WaveMediaStream::RequestSample(tt::IUnknown *token) { return src_->read_next_sample(token); }
@@ -697,17 +770,19 @@ public:
     MediaPlayer *player_ = nullptr;   /* internal ref() only, never app_refs_ */
     std::u16string url_;
     bool has_url_ = false;
-    tt::IUnknown *orig_obj_ = nullptr;
-    IMFMediaSource_ *source_ = nullptr;
-    IMFPresentationDescriptor_ *pd_ = nullptr;
+    ComRef<tt::IUnknown> orig_obj_;
+    ComRef<IMFMediaSource_> source_;
+    ComRef<IMFPresentationDescriptor_> pd_;
     DWORD_PTR user_data_ = 0;
     bool has_start_ = false, has_stop_ = false;
     LONGLONG start_pos_ = 0, stop_pos_ = 0;
     DWORD characteristics_ = 0;
     LONGLONG duration_ = 0;
     UINT vw_ = 0, vh_ = 0, par_n_ = 1, par_d_ = 1;
-    std::vector<tt::IUnknown *> stream_sinks_;
-    IPropertyStore_mfp *metadata_ = nullptr;
+    std::vector<ComRef<tt::IUnknown>> stream_sinks_;
+    ComRef<IPropertyStore_mfp> metadata_;
+
+    void grab_ref() { tt::Com<MediaItem, IMediaItemInternal>::AddRef(); }
 
     MediaItem(MediaPlayer *p, const WCHAR *url, tt::IUnknown *orig_obj, IMFMediaSource_ *src,
               IMFPresentationDescriptor_ *pd, DWORD_PTR user_data);
@@ -823,9 +898,9 @@ public:
 
     DWORD options_ = 0;
     HWND hwnd_ = nullptr;
-    IMFPMediaPlayerCallback_ *callback_ = nullptr;
+    ComRef<IMFPMediaPlayerCallback_> callback_;
     PlayerPropertyStore prop_store_{ this };
-    IPropertyStore_mfp *props_ = nullptr;
+    ComRef<IPropertyStore_mfp> props_;
     bool mf_started_ = false;
     bool shutdown_ = false;
     bool worker_started_ = false;
@@ -836,13 +911,13 @@ public:
     unsigned gen_ = 0;
     int pending_set_count_ = 0;
     MediaItem *current_item_ = nullptr;
-    IMFMediaSession_ *session_ = nullptr;
-    IMFPresentationClock_ *clock_ = nullptr;
-    IMFSimpleAudioVolume_ *vol_ = nullptr;
-    IMFAudioStreamVolume_ *stream_vol_ = nullptr;
-    IMFRateControl_ *ratectl_ = nullptr;
-    IMFRateSupport_ *ratesup_ = nullptr;
-    IMFVideoDisplayControl_ *vdc_ = nullptr;
+    ComRef<IMFMediaSession_> session_;
+    ComRef<IMFPresentationClock_> clock_;
+    ComRef<IMFSimpleAudioVolume_> vol_;
+    ComRef<IMFAudioStreamVolume_> stream_vol_;
+    ComRef<IMFRateControl_> ratectl_;
+    ComRef<IMFRateSupport_> ratesup_;
+    ComRef<IMFVideoDisplayControl_> vdc_;
     bool topo_ready_ = false;
     bool session_started_ = false;
     bool session_paused_ = false;
@@ -859,9 +934,9 @@ public:
     std::deque<Cmd> cmds_;
 
     MediaPlayer(DWORD opts, IMFPMediaPlayerCallback_ *cb, HWND hwnd, bool mf_started)
-        : options_(opts), hwnd_(hwnd), callback_(cb), mf_started_(mf_started)
+        : options_(opts), hwnd_(hwnd), mf_started_(mf_started)
     {
-        if (callback_) callback_->AddRef();
+        ComRef<IMFPMediaPlayerCallback_>::retain(cb, callback_);
     }
     ~MediaPlayer()
     {
@@ -870,8 +945,8 @@ public:
         for (auto &e : effects_) if (e.effect) e.effect->Release();
         effects_.clear();
         if (current_item_) { current_item_->Release(); current_item_ = nullptr; }
-        if (props_) { props_->Release(); props_ = nullptr; }
-        if (callback_) { callback_->Release(); callback_ = nullptr; }
+        props_.reset();
+        callback_.reset();
         if (mf_started_) mfapi<HRESULT (WINAPI *)(void)>("mfplat", "MFShutdown")();
         pthread_cond_destroy(&cond_);
         pthread_mutex_destroy(&lock_);
@@ -942,21 +1017,20 @@ public:
     /* Fire callback unlocked; pin app_refs_ (C1), callback, and optional MediaItem across the call. */
     void fire_event(MFP_EVENT_HEADER_ *hdr, IMFPMediaItem_ *pin_item = nullptr)
     {
-        IMFPMediaPlayerCallback_ *cb = nullptr;
+        ComRef<IMFPMediaPlayerCallback_> cb;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_ || !callback_) return;
             if (!try_add_app_ref()) return;
             cb = callback_;
-            cb->AddRef();
             hdr->pMediaPlayer = this;
             hdr->eState = state_;
             hdr->pPropertyStore = nullptr;
         }
         if (pin_item) pin_item->AddRef();
-        cb->OnMediaPlayerEvent(hdr);
+        cb.get()->OnMediaPlayerEvent(hdr);
         if (pin_item) pin_item->Release();
-        cb->Release();
+        cb.reset();
         Release();   /* matches try_add_app_ref() */
     }
 
@@ -987,15 +1061,14 @@ public:
         teardown_session(true);
         /* Drain remaining commands and release callback_ on Shutdown to break COM cycles (M1). */
         std::deque<Cmd> drop_cmds;
-        IMFPMediaPlayerCallback_ *drop_cb = nullptr;
+        ComRef<IMFPMediaPlayerCallback_> drop_cb;
         {
             tt::ScopedLock l(lock_);
             drop_cmds.swap(cmds_);
-            drop_cb = callback_;
-            callback_ = nullptr;
+            drop_cb.swap(callback_);
         }
         for (auto &c : drop_cmds) release_cmd(c);
-        if (drop_cb) drop_cb->Release();
+        drop_cb.reset();
         pthread_mutex_lock(&lock_);
         worker_done_ = true;
         pthread_cond_broadcast(&cond_);
@@ -1080,25 +1153,25 @@ public:
 
     void teardown_session(bool clear_item_and_effects)
     {
-        IMFMediaSession_ *s = nullptr;
-        IMFPresentationClock_ *clk = nullptr;
-        IMFSimpleAudioVolume_ *v = nullptr;
-        IMFAudioStreamVolume_ *sv = nullptr;
-        IMFRateControl_ *rc = nullptr;
-        IMFRateSupport_ *rs = nullptr;
-        IMFVideoDisplayControl_ *vdc = nullptr;
+        ComRef<IMFMediaSession_> s;
+        ComRef<IMFPresentationClock_> clk;
+        ComRef<IMFSimpleAudioVolume_> v;
+        ComRef<IMFAudioStreamVolume_> sv;
+        ComRef<IMFRateControl_> rc;
+        ComRef<IMFRateSupport_> rs;
+        ComRef<IMFVideoDisplayControl_> vdc;
         MediaItem *old_item = nullptr;
         std::vector<EffectEntry> old_effects;
         {
             tt::ScopedLock l(lock_);
             gen_++;
-            s = session_; session_ = nullptr;
-            clk = clock_; clock_ = nullptr;
-            v = vol_; vol_ = nullptr;
-            sv = stream_vol_; stream_vol_ = nullptr;
-            rc = ratectl_; ratectl_ = nullptr;
-            rs = ratesup_; ratesup_ = nullptr;
-            vdc = vdc_; vdc_ = nullptr;
+            s.swap(session_);
+            clk.swap(clock_);
+            v.swap(vol_);
+            sv.swap(stream_vol_);
+            rc.swap(ratectl_);
+            rs.swap(ratesup_);
+            vdc.swap(vdc_);
             topo_ready_ = false;
             session_started_ = false;
             session_paused_ = false;
@@ -1108,104 +1181,89 @@ public:
                 old_effects.swap(effects_);
             }
         }
-        if (v) v->Release();
-        if (sv) sv->Release();
-        if (rc) rc->Release();
-        if (rs) rs->Release();
-        if (vdc) vdc->Release();
-        if (clk) clk->Release();
-        if (s) { s->Shutdown(); s->Release(); }
+        v.reset();
+        sv.reset();
+        rc.reset();
+        rs.reset();
+        vdc.reset();
+        clk.reset();
+        if (s) { s.get()->Shutdown(); s.reset(); }
         if (old_item) old_item->Release();
         for (auto &e : old_effects) if (e.effect) e.effect->Release();
     }
 
     void apply_audio_controls()
     {
-        IMFSimpleAudioVolume_ *v = nullptr;
-        IMFAudioStreamVolume_ *sv = nullptr;
+        ComRef<IMFSimpleAudioVolume_> v;
+        ComRef<IMFAudioStreamVolume_> sv;
         float vol = 1.0f, bal = 0.0f;
         BOOL mute = FALSE;
         {
             tt::ScopedLock l(lock_);
-            v = vol_; if (v) v->AddRef();
-            sv = stream_vol_; if (sv) sv->AddRef();
+            v = vol_;
+            sv = stream_vol_;
             vol = volume_;
             bal = balance_;
             mute = mute_;
         }
         if (v) {
-            v->SetMasterVolume(vol);
-            v->SetMute(mute);
-            v->Release();
+            v.get()->SetMasterVolume(vol);
+            v.get()->SetMute(mute);
         }
         if (sv) {
             UINT nch = 0;
-            if (sv->GetChannelCount(&nch) >= 0 && nch >= 2) {
+            if (sv.get()->GetChannelCount(&nch) >= 0 && nch >= 2) {
                 float left = bal > 0.0f ? (1.0f - bal) : 1.0f;
                 float right = bal < 0.0f ? (1.0f + bal) : 1.0f;
-                sv->SetChannelVolume(0, left);
-                sv->SetChannelVolume(1, right);
+                sv.get()->SetChannelVolume(0, left);
+                sv.get()->SetChannelVolume(1, right);
             }
-            sv->Release();
         }
     }
 
     void apply_rate_control()
     {
-        IMFRateControl_ *rc = nullptr;
+        ComRef<IMFRateControl_> rc;
         float r = 1.0f;
         {
             tt::ScopedLock l(lock_);
-            rc = ratectl_; if (rc) rc->AddRef();
+            rc = ratectl_;
             r = rate_;
         }
-        if (rc) {
-            rc->SetRate(FALSE, r);
-            rc->Release();
-        }
+        if (rc) rc.get()->SetRate(FALSE, r);
     }
 
     void apply_video_controls()
     {
-        IMFVideoDisplayControl_ *vdc = nullptr;
+        ComRef<IMFVideoDisplayControl_> vdc;
         MFVideoNormalizedRect_ rc = { 0.0f, 0.0f, 1.0f, 1.0f };
         DWORD ar = 1, border = 0;
         {
             tt::ScopedLock l(lock_);
-            vdc = vdc_; if (vdc) vdc->AddRef();
+            vdc = vdc_;
             rc = src_rect_;
             ar = ar_mode_;
             border = border_color_;
         }
         if (vdc) {
-            vdc->SetVideoPosition(&rc, nullptr);
-            vdc->SetAspectRatioMode(ar);
-            vdc->SetBorderColor(border);
-            vdc->Release();
+            vdc.get()->SetVideoPosition(&rc, nullptr);
+            vdc.get()->SetAspectRatioMode(ar);
+            vdc.get()->SetBorderColor(border);
         }
     }
 
     HRESULT build_session_for_item(MediaItem *item)
     {
-        IMFMediaSource_ *src = nullptr;
-        IMFPresentationDescriptor_ *pd = nullptr;
-        std::vector<tt::IUnknown *> custom_sinks;
+        ComRef<IMFMediaSource_> src;
+        ComRef<IMFPresentationDescriptor_> pd;
+        std::vector<ComRef<tt::IUnknown>> custom_sinks;
         {
             tt::ScopedLock l(item->lock_);
-            src = item->source_; if (src) src->AddRef();
-            pd = item->pd_; if (pd) pd->AddRef();
-            custom_sinks.reserve(item->stream_sinks_.size());
-            for (auto *cs : item->stream_sinks_) {
-                if (cs) cs->AddRef();
-                custom_sinks.push_back(cs);
-            }
+            src = item->source_;
+            pd = item->pd_;
+            custom_sinks = item->stream_sinks_;
         }
-        if (!src || !pd) {
-            if (src) src->Release();
-            if (pd) pd->Release();
-            for (auto *cs : custom_sinks) if (cs) cs->Release();
-            return E_FAIL;
-        }
+        if (!src || !pd) return E_FAIL;
         HWND hwnd = nullptr;
         unsigned gen = 0;
         {
@@ -1218,13 +1276,13 @@ public:
         HRESULT hr = mfapi<HRESULT (WINAPI *)(IMFTopology_ **)>("mf", "MFCreateTopology")(&topo);
         auto create_node = mfapi<HRESULT (WINAPI *)(DWORD, IMFTopologyNode_ **)>("mf", "MFCreateTopologyNode");
         DWORD n = 0;
-        if (hr >= 0) pd->GetStreamDescriptorCount(&n);
+        if (hr >= 0) pd.get()->GetStreamDescriptorCount(&n);
         bool connected = false;
         bool got_audio = false, got_video = false;
         for (DWORD i = 0; hr >= 0 && i < n; i++) {
             BOOL sel = FALSE;
             IMFStreamDescriptor_ *sd = nullptr;
-            if (pd->GetStreamDescriptorByIndex(i, &sel, &sd) < 0 || !sd) continue;
+            if (pd.get()->GetStreamDescriptorByIndex(i, &sel, &sd) < 0 || !sd) continue;
             if (!sel) { sd->Release(); continue; }
             GUID major = {};
             IMFMediaTypeHandler_ *th = nullptr;
@@ -1235,15 +1293,12 @@ public:
             tt::IUnknown *sink_obj = nullptr;
             if (i < custom_sinks.size() && custom_sinks[i]) {
                 IMFMediaSink_ *ms = nullptr;
-                if (custom_sinks[i]->QueryInterface(IID_IMFMediaSink, (void **)&ms) >= 0 && ms) {
+                if (custom_sinks[i].get()->QueryInterface(IID_IMFMediaSink, (void **)&ms) >= 0 && ms) {
                     IMFStreamSink_ *ss = nullptr;
                     if (ms->GetStreamSinkByIndex(0, &ss) >= 0 && ss) sink_obj = ss;
                     ms->Release();
                 }
-                if (!sink_obj) {
-                    sink_obj = custom_sinks[i];
-                    sink_obj->AddRef();
-                }
+                if (!sink_obj) sink_obj = custom_sinks[i].export_ref();
             } else if (guid_eq(major, MFMediaType_Audio) && !got_audio) {
                 IMFActivate_ *act = nullptr;
                 if (mfapi<HRESULT (WINAPI *)(IMFActivate_ **)>("mf", "MFCreateAudioRendererActivate")(&act) >= 0 && act) {
@@ -1261,8 +1316,8 @@ public:
             IMFTopologyNode_ *sn = nullptr, *on = nullptr;
             if (create_node(MF_TOPOLOGY_SOURCESTREAM_NODE, &sn) >= 0 &&
                 create_node(MF_TOPOLOGY_OUTPUT_NODE, &on) >= 0) {
-                sn->SetUnknown(MF_TOPONODE_SOURCE, src);
-                sn->SetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, pd);
+                sn->SetUnknown(MF_TOPONODE_SOURCE, src.get());
+                sn->SetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, pd.get());
                 sn->SetUnknown(MF_TOPONODE_STREAM_DESCRIPTOR, sd);
                 on->SetObject(sink_obj);
                 topo->AddNode(sn);
@@ -1275,7 +1330,7 @@ public:
             sink_obj->Release();
             sd->Release();
         }
-        for (auto *cs : custom_sinks) if (cs) cs->Release();
+        custom_sinks.clear();
 
         IMFMediaSession_ *s = nullptr;
         IMFPresentationClock_ *pc = nullptr;
@@ -1295,12 +1350,22 @@ public:
             }
         }
         if (topo) topo->Release();
-        pd->Release();
-        src->Release();
+        pd.reset();
+        src.reset();
         if (hr < 0) {
             if (pc) pc->Release();
             if (s) { s->Shutdown(); s->Release(); }
             return hr;
+        }
+        ComRef<IMFMediaSession_> s_ref, old_s;
+        ComRef<IMFPresentationClock_> pc_ref, old_pc;
+        if (!ComRef<IMFMediaSession_>::adopt(s, s_ref)) {
+            if (pc) pc->Release();
+            return E_OUTOFMEMORY;
+        }
+        if (pc && !ComRef<IMFPresentationClock_>::adopt(pc, pc_ref)) {
+            s_ref.get()->Shutdown();
+            return E_OUTOFMEMORY;
         }
         bool shut = false;
         {
@@ -1308,16 +1373,16 @@ public:
             if (shutdown_ || gen != gen_) {
                 shut = true;
             } else {
-                session_ = s;
-                clock_ = pc;
+                old_s.swap(session_); session_.swap(s_ref);
+                old_pc.swap(clock_); clock_.swap(pc_ref);
                 topo_ready_ = false;
                 session_started_ = false;
                 session_paused_ = false;
             }
         }
         if (shut) {
-            if (pc) pc->Release();
-            if (s) { s->Shutdown(); s->Release(); }
+            pc_ref.reset();
+            if (s_ref) s_ref.get()->Shutdown();
             return MF_E_SHUTDOWN;
         }
         return S_OK;
@@ -1338,7 +1403,7 @@ public:
             if (shutdown_) return;
             old_item = current_item_;
             current_item_ = item;
-            current_item_->AddRef();
+            current_item_->grab_ref();
             pos_ = start_pos;
             state_ = MFP_MEDIAPLAYER_STATE_STOPPED_;
         }
@@ -1376,7 +1441,7 @@ public:
         {
             tt::ScopedLock l(lock_);
             old_item = current_item_;
-            if (old_item) old_item->AddRef();
+            if (old_item) old_item->grab_ref();
         }
         teardown_session(false);
         MediaItem *drop = nullptr;
@@ -1398,16 +1463,15 @@ public:
 
     void do_play()
     {
-        IMFMediaSession_ *s = nullptr;
+        ComRef<IMFMediaSession_> s;
         MediaItem *item = nullptr;
         PROPVARIANT pv = {};
         {
             tt::ScopedLock l(lock_);
             if (shutdown_ || !current_item_) return;
             item = current_item_;
-            item->AddRef();
+            item->grab_ref();
             s = session_;
-            if (s) s->AddRef();
             if (!session_paused_) {
                 pv.vt = VT_I8;
                 pv.hVal = pos_;
@@ -1418,8 +1482,8 @@ public:
         }
         HRESULT hr = S_OK;
         if (s) {
-            hr = s->Start(&GUID_NULL_, &pv);
-            s->Release();
+            hr = s.get()->Start(&GUID_NULL_, &pv);
+            s.reset();
         }
         MFP_PLAY_EVENT_ ev = {};
         ev.header.eEventType = MFP_EVENT_TYPE_PLAY_;
@@ -1431,31 +1495,31 @@ public:
 
     void do_pause()
     {
-        IMFMediaSession_ *s = nullptr;
-        IMFPresentationClock_ *clk = nullptr;
+        ComRef<IMFMediaSession_> s;
+        ComRef<IMFPresentationClock_> clk;
         MediaItem *item = nullptr;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_ || !current_item_) return;
             item = current_item_;
-            item->AddRef();
-            s = session_; if (s) s->AddRef();
-            clk = clock_; if (clk) clk->AddRef();
+            item->grab_ref();
+            s = session_;
+            clk = clock_;
             state_ = MFP_MEDIAPLAYER_STATE_PAUSED_;
             session_paused_ = true;
         }
         LONGLONG cur = 0;
         if (clk) {
-            if (clk->GetTime(&cur) >= 0) {
+            if (clk.get()->GetTime(&cur) >= 0) {
                 tt::ScopedLock l(lock_);
                 pos_ = cur;
             }
-            clk->Release();
+            clk.reset();
         }
         HRESULT hr = S_OK;
         if (s) {
-            hr = s->Pause();
-            s->Release();
+            hr = s.get()->Pause();
+            s.reset();
         }
         MFP_PAUSE_EVENT_ ev = {};
         ev.header.eEventType = MFP_EVENT_TYPE_PAUSE_;
@@ -1467,15 +1531,15 @@ public:
 
     void do_stop()
     {
-        IMFMediaSession_ *s = nullptr;
+        ComRef<IMFMediaSession_> s;
         MediaItem *item = nullptr;
         LONGLONG start_pos = 0;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_ || !current_item_) return;
             item = current_item_;
-            item->AddRef();
-            s = session_; if (s) s->AddRef();
+            item->grab_ref();
+            s = session_;
         }
         {
             tt::ScopedLock l(item->lock_);
@@ -1492,8 +1556,8 @@ public:
         }
         HRESULT hr = S_OK;
         if (s) {
-            hr = s->Stop();
-            s->Release();
+            hr = s.get()->Stop();
+            s.reset();
         }
         MFP_STOP_EVENT_ ev = {};
         ev.header.eEventType = MFP_EVENT_TYPE_STOP_;
@@ -1505,17 +1569,17 @@ public:
 
     void do_seek(LONGLONG target)
     {
-        IMFMediaSession_ *s = nullptr;
+        ComRef<IMFMediaSession_> s;
         MediaItem *item = nullptr;
         bool playing = false;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_ || !current_item_) return;
             item = current_item_;
-            item->AddRef();
+            item->grab_ref();
             pos_ = target;
             playing = (state_ == MFP_MEDIAPLAYER_STATE_PLAYING_);
-            s = session_; if (s) s->AddRef();
+            s = session_;
             if (!playing) session_paused_ = false;   /* next Play() starts at new pos_ */
         }
         HRESULT hr = S_OK;
@@ -1523,9 +1587,9 @@ public:
             PROPVARIANT pv = {};
             pv.vt = VT_I8;
             pv.hVal = target;
-            hr = s->Start(&GUID_NULL_, &pv);
+            hr = s.get()->Start(&GUID_NULL_, &pv);
         }
-        if (s) s->Release();
+        s.reset();
         MFP_POSITION_SET_EVENT_ ev = {};
         ev.header.eEventType = MFP_EVENT_TYPE_POSITION_SET_;
         ev.header.hrEvent = hr;
@@ -1542,7 +1606,7 @@ public:
             if (shutdown_) return;
             rate_ = r;
             item = current_item_;
-            if (item) item->AddRef();
+            if (item) item->grab_ref();
         }
         apply_rate_control();
         MFP_RATE_SET_EVENT_ ev = {};
@@ -1557,20 +1621,20 @@ public:
     void do_frame_step()
     {
         MediaItem *item = nullptr;
-        IMFMediaSession_ *s = nullptr;
+        ComRef<IMFMediaSession_> s;
         bool was_playing = false;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_ || !current_item_) return;
             item = current_item_;
-            item->AddRef();
+            item->grab_ref();
             was_playing = (state_ == MFP_MEDIAPLAYER_STATE_PLAYING_);
             state_ = MFP_MEDIAPLAYER_STATE_PAUSED_;
             session_paused_ = true;
-            s = session_; if (s) s->AddRef();
+            s = session_;
         }
-        if (s && was_playing) s->Pause();
-        if (s) s->Release();
+        if (s && was_playing) s.get()->Pause();
+        s.reset();
         MFP_FRAME_STEP_EVENT_ ev = {};
         ev.header.eEventType = MFP_EVENT_TYPE_FRAME_STEP_;
         ev.header.hrEvent = S_OK;
@@ -1597,11 +1661,10 @@ public:
             UINT st = 0;
             ev->GetUINT32(MF_EVENT_TOPOLOGY_STATUS, &st);
             if (st != MF_TOPOSTATUS_READY) break;
-            IMFMediaSession_ *s = nullptr;
+            ComRef<IMFMediaSession_> s;
             {
                 tt::ScopedLock l(lock_);
                 s = session_;
-                if (s) s->AddRef();
             }
             if (!s) break;
             auto get_svc = mfapi<HRESULT (WINAPI *)(tt::IUnknown *, const GUID &, const GUID &, void **)>("mf", "MFGetService");
@@ -1610,38 +1673,35 @@ public:
             IMFRateControl_ *rc = nullptr;
             IMFRateSupport_ *rs = nullptr;
             IMFVideoDisplayControl_ *vdc = nullptr;
-            get_svc(s, MR_POLICY_VOLUME_SERVICE, IID_IMFSimpleAudioVolume, (void **)&v);
-            get_svc(s, MR_STREAM_VOLUME_SERVICE, IID_IMFAudioStreamVolume, (void **)&sv);
-            get_svc(s, MF_RATE_CONTROL_SERVICE, IID_IMFRateControl, (void **)&rc);
-            get_svc(s, MF_RATE_CONTROL_SERVICE, IID_IMFRateSupport, (void **)&rs);
-            get_svc(s, MR_VIDEO_RENDER_SERVICE, IID_IMFVideoDisplayControl, (void **)&vdc);
-            s->Release();
-            IMFSimpleAudioVolume_ *ov = nullptr;
-            IMFAudioStreamVolume_ *osv = nullptr;
-            IMFRateControl_ *orc = nullptr;
-            IMFRateSupport_ *ors = nullptr;
-            IMFVideoDisplayControl_ *ovdc = nullptr;
+            get_svc(s.get(), MR_POLICY_VOLUME_SERVICE, IID_IMFSimpleAudioVolume, (void **)&v);
+            get_svc(s.get(), MR_STREAM_VOLUME_SERVICE, IID_IMFAudioStreamVolume, (void **)&sv);
+            get_svc(s.get(), MF_RATE_CONTROL_SERVICE, IID_IMFRateControl, (void **)&rc);
+            get_svc(s.get(), MF_RATE_CONTROL_SERVICE, IID_IMFRateSupport, (void **)&rs);
+            get_svc(s.get(), MR_VIDEO_RENDER_SERVICE, IID_IMFVideoDisplayControl, (void **)&vdc);
+            s.reset();
+            ComRef<IMFSimpleAudioVolume_> v_ref, ov;
+            ComRef<IMFAudioStreamVolume_> sv_ref, osv;
+            ComRef<IMFRateControl_> rc_ref, orc;
+            ComRef<IMFRateSupport_> rs_ref, ors;
+            ComRef<IMFVideoDisplayControl_> vdc_ref, ovdc;
+            ComRef<IMFSimpleAudioVolume_>::adopt(v, v_ref);
+            ComRef<IMFAudioStreamVolume_>::adopt(sv, sv_ref);
+            ComRef<IMFRateControl_>::adopt(rc, rc_ref);
+            ComRef<IMFRateSupport_>::adopt(rs, rs_ref);
+            ComRef<IMFVideoDisplayControl_>::adopt(vdc, vdc_ref);
             {
                 tt::ScopedLock l(lock_);
                 if (!shutdown_) {
-                    ov = vol_; vol_ = v; v = nullptr;
-                    osv = stream_vol_; stream_vol_ = sv; sv = nullptr;
-                    orc = ratectl_; ratectl_ = rc; rc = nullptr;
-                    ors = ratesup_; ratesup_ = rs; rs = nullptr;
-                    ovdc = vdc_; vdc_ = vdc; vdc = nullptr;
+                    ov.swap(vol_); vol_.swap(v_ref);
+                    osv.swap(stream_vol_); stream_vol_.swap(sv_ref);
+                    orc.swap(ratectl_); ratectl_.swap(rc_ref);
+                    ors.swap(ratesup_); ratesup_.swap(rs_ref);
+                    ovdc.swap(vdc_); vdc_.swap(vdc_ref);
                     topo_ready_ = true;
                 }
             }
-            if (v) v->Release();
-            if (sv) sv->Release();
-            if (rc) rc->Release();
-            if (rs) rs->Release();
-            if (vdc) vdc->Release();
-            if (ov) ov->Release();
-            if (osv) osv->Release();
-            if (orc) orc->Release();
-            if (ors) ors->Release();
-            if (ovdc) ovdc->Release();
+            v_ref.reset(); sv_ref.reset(); rc_ref.reset(); rs_ref.reset(); vdc_ref.reset();
+            ov.reset(); osv.reset(); orc.reset(); ors.reset(); ovdc.reset();
             apply_audio_controls();
             apply_rate_control();
             apply_video_controls();
@@ -1657,7 +1717,7 @@ public:
                 session_started_ = false;
                 session_paused_ = false;
                 item = current_item_;
-                if (item) item->AddRef();
+                if (item) item->grab_ref();
             }
             MFP_PLAYBACK_ENDED_EVENT_ end_ev = {};
             end_ev.header.eEventType = MFP_EVENT_TYPE_PLAYBACK_ENDED_;
@@ -1729,41 +1789,44 @@ public:
 
     IPropertyStore_mfp *ensure_props()
     {
+        ComRef<IPropertyStore_mfp> snap;
         {
             tt::ScopedLock l(lock_);
-            if (props_) { props_->AddRef(); return props_; }
+            snap = props_;
         }
+        if (snap) return snap.export_ref();
         using ps_create_t = HRESULT (WINAPI *)(const GUID *, void **);
         auto create_ps = mfapi<ps_create_t>("propsys", "PSCreateMemoryPropertyStore");
         if (!create_ps) return nullptr;
         IPropertyStore_mfp *ps = nullptr;
         if (create_ps(&IID_IPropertyStore_mf, (void **)&ps) < 0 || !ps) return nullptr;
-        IPropertyStore_mfp *winner = nullptr;
+        ComRef<IPropertyStore_mfp> made;
+        if (!ComRef<IPropertyStore_mfp>::adopt(ps, made)) return nullptr;
         {
             tt::ScopedLock l(lock_);
-            if (!props_) { props_ = ps; ps = nullptr; }
-            winner = props_;
-            winner->AddRef();
+            if (!props_) props_.swap(made);
+            snap = props_;
         }
-        if (ps) ps->Release();
-        return winner;
+        return snap.export_ref();
     }
 
     /* ---- IUnknown ---- */
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (guid_eq(iid, IID_IUnknown) || guid_eq(iid, IID_IMFPMediaPlayer)) {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (guid_eq(*piid, IID_IUnknown) || guid_eq(*piid, IID_IMFPMediaPlayer)) {
             *out = static_cast<IMFPMediaPlayer_ *>(this);
             AddRef();
             return S_OK;
         }
-        if (guid_eq(iid, IID_IPropertyStore_mf)) {
+        if (guid_eq(*piid, IID_IPropertyStore_mf)) {
             *out = static_cast<IPropertyStore_mfp *>(&prop_store_);
             AddRef();
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL); }
@@ -1846,7 +1909,7 @@ public:
     HRESULT WINAPI GetPosition(const GUID *guidPositionType, PROPVARIANT *pvPositionValue) override
     {
         if (!guidPositionType || !pvPositionValue) return E_POINTER;
-        IMFPresentationClock_ *clk = nullptr;
+        ComRef<IMFPresentationClock_> clk;
         LONGLONG pos = 0;
         bool playing = false;
         {
@@ -1856,12 +1919,11 @@ public:
             if (!current_item_) return MF_E_INVALIDREQUEST;
             pos = pos_;
             playing = (state_ == MFP_MEDIAPLAYER_STATE_PLAYING_);
-            if (playing && clock_) { clk = clock_; clk->AddRef(); }
+            if (playing && clock_) clk = clock_;
         }
         if (clk) {
             LONGLONG t = 0;
-            if (clk->GetTime(&t) >= 0 && t >= 0) pos = t;
-            clk->Release();
+            if (clk.get()->GetTime(&t) >= 0 && t >= 0) pos = t;
         }
         memset(pvPositionValue, 0, sizeof *pvPositionValue);
         pvPositionValue->vt = VT_I8;
@@ -1878,7 +1940,7 @@ public:
             if (!guid_eq(*guidPositionType, GUID_NULL_)) return E_INVALIDARG;
             if (!current_item_) return MF_E_INVALIDREQUEST;
             item = current_item_;
-            item->AddRef();
+            item->grab_ref();
         }
         HRESULT hr = item->GetDuration(guidPositionType, pvDurationValue);
         item->Release();
@@ -1909,19 +1971,17 @@ public:
     HRESULT WINAPI GetSupportedRates(BOOL fForwardDirection, float *pflSlowestRate, float *pflFastestRate) override
     {
         if (!pflSlowestRate && !pflFastestRate) return E_POINTER;
-        IMFRateSupport_ *rs = nullptr;
+        ComRef<IMFRateSupport_> rs;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             rs = ratesup_;
-            if (rs) rs->AddRef();
         }
         if (rs) {
             int dir = fForwardDirection ? 0 : 1;
             HRESULT hr = S_OK;
-            if (pflSlowestRate) hr = rs->GetSlowestRate(dir, FALSE, pflSlowestRate);
-            if (hr >= 0 && pflFastestRate) hr = rs->GetFastestRate(dir, FALSE, pflFastestRate);
-            rs->Release();
+            if (pflSlowestRate) hr = rs.get()->GetSlowestRate(dir, FALSE, pflSlowestRate);
+            if (hr >= 0 && pflFastestRate) hr = rs.get()->GetFastestRate(dir, FALSE, pflFastestRate);
             return hr;
         }
         if (!fForwardDirection) return MF_E_REVERSE_UNSUPPORTED_;
@@ -2015,8 +2075,8 @@ public:
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
         if (!current_item_) return MF_E_NOT_FOUND;
+        current_item_->grab_ref();
         *ppIMFPMediaItem = current_item_;
-        current_item_->AddRef();
         return S_OK;
     }
     HRESULT WINAPI GetVolume(float *pflVolume) override
@@ -2078,17 +2138,17 @@ public:
     HRESULT WINAPI GetNativeVideoSize(SIZE *pszVideo, SIZE *pszARVideo) override
     {
         if (!pszVideo && !pszARVideo) return E_POINTER;
-        IMFVideoDisplayControl_ *vdc = nullptr;
+        ComRef<IMFVideoDisplayControl_> vdc;
         MediaItem *item = nullptr;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
-            vdc = vdc_; if (vdc) vdc->AddRef();
-            item = current_item_; if (item) item->AddRef();
+            vdc = vdc_;
+            item = current_item_; if (item) item->grab_ref();
         }
         if (vdc) {
-            HRESULT hr = vdc->GetNativeVideoSize(pszVideo, pszARVideo);
-            vdc->Release();
+            HRESULT hr = vdc.get()->GetNativeVideoSize(pszVideo, pszARVideo);
+            vdc.reset();
             if (hr >= 0) {
                 if (item) item->Release();
                 return hr;
@@ -2112,17 +2172,17 @@ public:
     HRESULT WINAPI GetIdealVideoSize(SIZE *pszMin, SIZE *pszMax) override
     {
         if (!pszMin && !pszMax) return E_POINTER;
-        IMFVideoDisplayControl_ *vdc = nullptr;
+        ComRef<IMFVideoDisplayControl_> vdc;
         MediaItem *item = nullptr;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
-            vdc = vdc_; if (vdc) vdc->AddRef();
-            item = current_item_; if (item) item->AddRef();
+            vdc = vdc_;
+            item = current_item_; if (item) item->grab_ref();
         }
         if (vdc) {
-            HRESULT hr = vdc->GetIdealVideoSize(pszMin, pszMax);
-            vdc->Release();
+            HRESULT hr = vdc.get()->GetIdealVideoSize(pszMin, pszMax);
+            vdc.reset();
             if (item) item->Release();
             return hr;
         }
@@ -2193,17 +2253,13 @@ public:
     }
     HRESULT WINAPI UpdateVideo() override
     {
-        IMFVideoDisplayControl_ *vdc = nullptr;
+        ComRef<IMFVideoDisplayControl_> vdc;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
-            vdc = vdc_; if (vdc) vdc->AddRef();
+            vdc = vdc_;
         }
-        if (vdc) {
-            HRESULT hr = vdc->RepaintVideo();
-            vdc->Release();
-            return hr;
-        }
+        if (vdc) return vdc.get()->RepaintVideo();
         return S_OK;
     }
     HRESULT WINAPI SetBorderColor(DWORD Clr) override
@@ -2273,7 +2329,7 @@ public:
     {
         DWORD cur_tid = ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentThreadId"))();
         std::deque<Cmd> drop_cmds;
-        IMFPMediaPlayerCallback_ *drop_cb = nullptr;
+        ComRef<IMFPMediaPlayerCallback_> drop_cb;
         bool need_direct_teardown = false;
         {
             tt::ScopedLock l(lock_);
@@ -2286,8 +2342,7 @@ public:
                     pthread_cond_broadcast(&cond_);
                 } else {
                     drop_cmds.swap(cmds_);
-                    drop_cb = callback_;
-                    callback_ = nullptr;
+                    drop_cb.swap(callback_);
                     need_direct_teardown = true;
                 }
             }
@@ -2300,7 +2355,7 @@ public:
         }
         if (need_direct_teardown) teardown_session(true);
         for (auto &c : drop_cmds) release_cmd(c);
-        if (drop_cb) drop_cb->Release();
+        drop_cb.reset();
         return S_OK;
     }
 };
@@ -2389,31 +2444,31 @@ HRESULT WINAPI SessionCallback::Invoke(IMFAsyncResult_ *r)
 /* ---- MediaItem methods ---- */
 MediaItem::MediaItem(MediaPlayer *p, const WCHAR *url, tt::IUnknown *orig_obj, IMFMediaSource_ *src,
                      IMFPresentationDescriptor_ *pd, DWORD_PTR user_data)
-    : player_(p), orig_obj_(orig_obj), source_(src), pd_(pd), user_data_(user_data)
+    : player_(p), user_data_(user_data)
 {
     self = this;
     player_->ref();
     if (url) { url_.assign((const char16_t *)url); has_url_ = true; }
-    if (orig_obj_) orig_obj_->AddRef();
-    if (source_) source_->AddRef();
-    if (pd_) pd_->AddRef();
+    ComRef<tt::IUnknown>::retain(orig_obj, orig_obj_);
+    ComRef<IMFMediaSource_>::retain(src, source_);
+    ComRef<IMFPresentationDescriptor_>::retain(pd, pd_);
 
     DWORD caps = 0;
-    if (source_ && source_->GetCharacteristics(&caps) >= 0)
+    if (source_ && source_.get()->GetCharacteristics(&caps) >= 0)
         characteristics_ = caps & (MFP_MEDIAITEM_IS_LIVE_ | MFP_MEDIAITEM_CAN_SEEK_ | MFP_MEDIAITEM_CAN_PAUSE_ | MFP_MEDIAITEM_HAS_SLOW_SEEK_);
 
     ULONGLONG dur = 0;
-    if (pd_ && pd_->GetUINT64(MF_PD_DURATION, &dur) >= 0) {
+    if (pd_ && pd_.get()->GetUINT64(MF_PD_DURATION, &dur) >= 0) {
         duration_ = (LONGLONG)dur;
     }
 
     DWORD n = 0;
-    if (pd_ && pd_->GetStreamDescriptorCount(&n) >= 0) {
-        stream_sinks_.resize(n, nullptr);
+    if (pd_ && pd_.get()->GetStreamDescriptorCount(&n) >= 0) {
+        stream_sinks_.resize(n);
         for (DWORD i = 0; i < n; i++) {
             BOOL sel = FALSE;
             IMFStreamDescriptor_ *sd = nullptr;
-            if (pd_->GetStreamDescriptorByIndex(i, &sel, &sd) < 0 || !sd) continue;
+            if (pd_.get()->GetStreamDescriptorByIndex(i, &sel, &sd) < 0 || !sd) continue;
             IMFMediaTypeHandler_ *th = nullptr;
             if (sd->GetMediaTypeHandler(&th) >= 0 && th) {
                 GUID major = {};
@@ -2442,25 +2497,23 @@ MediaItem::MediaItem(MediaPlayer *p, const WCHAR *url, tt::IUnknown *orig_obj, I
 
 MediaItem::~MediaItem()
 {
-    for (auto *s : stream_sinks_) if (s) s->Release();
     stream_sinks_.clear();
-    if (metadata_) { metadata_->Release(); metadata_ = nullptr; }
-    if (pd_) { pd_->Release(); pd_ = nullptr; }
+    metadata_.reset();
+    pd_.reset();
     if (source_) {
         /* Only shut down sources we created internally (not caller-owned IMFMediaSource objects) */
         bool caller_source = false;
         if (orig_obj_) {
             IMFMediaSource_ *ms = nullptr;
-            if (orig_obj_->QueryInterface(IID_IMFMediaSource, (void **)&ms) >= 0 && ms) {
-                caller_source = (ms == source_);
+            if (orig_obj_.get()->QueryInterface(IID_IMFMediaSource, (void **)&ms) >= 0 && ms) {
+                caller_source = (ms == source_.get());
                 ms->Release();
             }
         }
-        if (!caller_source) source_->Shutdown();
-        source_->Release();
-        source_ = nullptr;
+        if (!caller_source) source_.get()->Shutdown();
+        source_.reset();
     }
-    if (orig_obj_) { orig_obj_->Release(); orig_obj_ = nullptr; }
+    orig_obj_.reset();
     player_->unref();
     pthread_mutex_destroy(&lock_);
 }
@@ -2493,10 +2546,13 @@ HRESULT WINAPI MediaItem::GetObject(tt::IUnknown **ppIUnknown)
     if (!ppIUnknown) return E_POINTER;
     *ppIUnknown = nullptr;
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
-    tt::ScopedLock l(lock_);
-    if (!orig_obj_) return MF_E_NOT_FOUND;
-    *ppIUnknown = orig_obj_;
-    orig_obj_->AddRef();
+    ComRef<tt::IUnknown> snap;
+    {
+        tt::ScopedLock l(lock_);
+        snap = orig_obj_;
+    }
+    if (!snap) return MF_E_NOT_FOUND;
+    *ppIUnknown = snap.export_ref();
     return S_OK;
 }
 HRESULT WINAPI MediaItem::GetUserData(DWORD_PTR *pdwUserData)
@@ -2571,19 +2627,19 @@ HRESULT MediaItem::inspect_streams(const GUID &want_major, BOOL *pfHas, BOOL *pf
 {
     if (!pfHas && !pfSelected) return E_POINTER;
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
-    IMFPresentationDescriptor_ *pd = nullptr;
+    ComRef<IMFPresentationDescriptor_> pd;
     {
         tt::ScopedLock l(lock_);
-        pd = pd_; if (pd) pd->AddRef();
+        pd = pd_;
     }
     BOOL has = FALSE, sel_any = FALSE;
     if (pd) {
         DWORD n = 0;
-        pd->GetStreamDescriptorCount(&n);
+        pd.get()->GetStreamDescriptorCount(&n);
         for (DWORD i = 0; i < n; i++) {
             BOOL sel = FALSE;
             IMFStreamDescriptor_ *sd = nullptr;
-            if (pd->GetStreamDescriptorByIndex(i, &sel, &sd) < 0 || !sd) continue;
+            if (pd.get()->GetStreamDescriptorByIndex(i, &sel, &sd) < 0 || !sd) continue;
             IMFMediaTypeHandler_ *th = nullptr;
             if (sd->GetMediaTypeHandler(&th) >= 0 && th) {
                 GUID major = {};
@@ -2595,7 +2651,6 @@ HRESULT MediaItem::inspect_streams(const GUID &want_major, BOOL *pfHas, BOOL *pf
             }
             sd->Release();
         }
-        pd->Release();
     }
     if (pfHas) *pfHas = has;
     if (pfSelected) *pfSelected = sel_any;
@@ -2631,47 +2686,42 @@ HRESULT WINAPI MediaItem::GetNumberOfStreams(DWORD *pdwStreamCount)
 {
     if (!pdwStreamCount) return E_POINTER;
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
-    IMFPresentationDescriptor_ *pd = nullptr;
-    { tt::ScopedLock l(lock_); pd = pd_; if (pd) pd->AddRef(); }
+    ComRef<IMFPresentationDescriptor_> pd;
+    { tt::ScopedLock l(lock_); pd = pd_; }
     if (!pd) { *pdwStreamCount = 0; return S_OK; }
-    HRESULT hr = pd->GetStreamDescriptorCount(pdwStreamCount);
-    pd->Release();
-    return hr;
+    return pd.get()->GetStreamDescriptorCount(pdwStreamCount);
 }
 HRESULT WINAPI MediaItem::GetStreamSelection(DWORD dwStreamIndex, BOOL *pfEnabled)
 {
     if (!pfEnabled) return E_POINTER;
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
-    IMFPresentationDescriptor_ *pd = nullptr;
-    { tt::ScopedLock l(lock_); pd = pd_; if (pd) pd->AddRef(); }
+    ComRef<IMFPresentationDescriptor_> pd;
+    { tt::ScopedLock l(lock_); pd = pd_; }
     if (!pd) return E_INVALIDARG;
     IMFStreamDescriptor_ *sd = nullptr;
-    HRESULT hr = pd->GetStreamDescriptorByIndex(dwStreamIndex, pfEnabled, &sd);
+    HRESULT hr = pd.get()->GetStreamDescriptorByIndex(dwStreamIndex, pfEnabled, &sd);
     if (sd) sd->Release();
-    pd->Release();
     return hr;
 }
 HRESULT WINAPI MediaItem::SetStreamSelection(DWORD dwStreamIndex, BOOL fEnabled)
 {
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
-    IMFPresentationDescriptor_ *pd = nullptr;
-    { tt::ScopedLock l(lock_); pd = pd_; if (pd) pd->AddRef(); }
+    ComRef<IMFPresentationDescriptor_> pd;
+    { tt::ScopedLock l(lock_); pd = pd_; }
     if (!pd) return E_INVALIDARG;
-    HRESULT hr = fEnabled ? pd->SelectStream(dwStreamIndex) : pd->DeselectStream(dwStreamIndex);
-    pd->Release();
-    return hr;
+    return fEnabled ? pd.get()->SelectStream(dwStreamIndex) : pd.get()->DeselectStream(dwStreamIndex);
 }
 HRESULT WINAPI MediaItem::GetStreamAttribute(DWORD dwStreamIndex, const GUID *guidMFAttribute, PROPVARIANT *pvValue)
 {
     if (!guidMFAttribute || !pvValue) return E_POINTER;
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
-    IMFPresentationDescriptor_ *pd = nullptr;
-    { tt::ScopedLock l(lock_); pd = pd_; if (pd) pd->AddRef(); }
+    ComRef<IMFPresentationDescriptor_> pd;
+    { tt::ScopedLock l(lock_); pd = pd_; }
     if (!pd) return E_INVALIDARG;
     BOOL sel = FALSE;
     IMFStreamDescriptor_ *sd = nullptr;
-    HRESULT hr = pd->GetStreamDescriptorByIndex(dwStreamIndex, &sel, &sd);
-    pd->Release();
+    HRESULT hr = pd.get()->GetStreamDescriptorByIndex(dwStreamIndex, &sel, &sd);
+    pd.reset();
     if (hr < 0 || !sd) return hr < 0 ? hr : E_INVALIDARG;
     memset(pvValue, 0, sizeof *pvValue);
     hr = sd->GetItem(*guidMFAttribute, pvValue);
@@ -2682,13 +2732,11 @@ HRESULT WINAPI MediaItem::GetPresentationAttribute(const GUID *guidMFAttribute, 
 {
     if (!guidMFAttribute || !pvValue) return E_POINTER;
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
-    IMFPresentationDescriptor_ *pd = nullptr;
-    { tt::ScopedLock l(lock_); pd = pd_; if (pd) pd->AddRef(); }
+    ComRef<IMFPresentationDescriptor_> pd;
+    { tt::ScopedLock l(lock_); pd = pd_; }
     if (!pd) return E_FAIL;
     memset(pvValue, 0, sizeof *pvValue);
-    HRESULT hr = pd->GetItem(*guidMFAttribute, pvValue);
-    pd->Release();
-    return hr;
+    return pd.get()->GetItem(*guidMFAttribute, pvValue);
 }
 HRESULT WINAPI MediaItem::GetCharacteristics(DWORD *pCharacteristics)
 {
@@ -2701,37 +2749,33 @@ HRESULT WINAPI MediaItem::GetCharacteristics(DWORD *pCharacteristics)
 HRESULT WINAPI MediaItem::SetStreamSink(DWORD dwStreamIndex, tt::IUnknown *pMediaSink)
 {
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
-    if (pMediaSink) pMediaSink->AddRef();   /* outside lock_ (L1) */
-    tt::IUnknown *old = nullptr;
+    ComRef<tt::IUnknown> next, old;
+    if (!ComRef<tt::IUnknown>::retain(pMediaSink, next)) return E_OUTOFMEMORY;
     HRESULT hr = S_OK;
     {
         tt::ScopedLock l(lock_);
         if (dwStreamIndex >= stream_sinks_.size()) {
             hr = E_INVALIDARG;
         } else {
-            old = stream_sinks_[dwStreamIndex];
-            stream_sinks_[dwStreamIndex] = pMediaSink;
+            old.swap(stream_sinks_[dwStreamIndex]);
+            stream_sinks_[dwStreamIndex].swap(next);
         }
     }
-    if (hr < 0) {
-        if (pMediaSink) pMediaSink->Release();
-        return hr;
-    }
-    if (old) old->Release();
-    return S_OK;
+    return hr;
 }
 HRESULT WINAPI MediaItem::GetMetadata(IPropertyStore_mfp **ppMetadataStore)
 {
     if (!ppMetadataStore) return E_POINTER;
     *ppMetadataStore = nullptr;
     if (player_->is_shutdown()) return MF_E_SHUTDOWN;
+    ComRef<IPropertyStore_mfp> snap;
     {
         tt::ScopedLock l(lock_);
-        if (metadata_) {
-            *ppMetadataStore = metadata_;
-            metadata_->AddRef();
-            return S_OK;
-        }
+        snap = metadata_;
+    }
+    if (snap) {
+        *ppMetadataStore = snap.export_ref();
+        return S_OK;
     }
     using ps_create_t = HRESULT (WINAPI *)(const GUID *, void **);
     auto create_ps = mfapi<ps_create_t>("propsys", "PSCreateMemoryPropertyStore");
@@ -2739,18 +2783,14 @@ HRESULT WINAPI MediaItem::GetMetadata(IPropertyStore_mfp **ppMetadataStore)
     IPropertyStore_mfp *store = nullptr;
     HRESULT hr = create_ps(&IID_IPropertyStore_mf, (void **)&store);
     if (hr < 0 || !store) return hr < 0 ? hr : E_OUTOFMEMORY;
-    IPropertyStore_mfp *winner = nullptr;
+    ComRef<IPropertyStore_mfp> made;
+    if (!ComRef<IPropertyStore_mfp>::adopt(store, made)) return E_OUTOFMEMORY;
     {
         tt::ScopedLock l(lock_);
-        if (!metadata_) {
-            metadata_ = store;
-            store = nullptr;
-        }
-        winner = metadata_;
-        winner->AddRef();
+        if (!metadata_) metadata_.swap(made);
+        snap = metadata_;
     }
-    if (store) store->Release();
-    *ppMetadataStore = winner;
+    *ppMetadataStore = snap.export_ref();
     return S_OK;
 }
 

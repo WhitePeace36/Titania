@@ -257,10 +257,11 @@ struct PayloadExt { GUID id; WORD data_size; std::vector<BYTE> info; };
 
 class StreamConfig final : public Attributes<StreamConfig, IMFASFStreamConfig_> {
     WORD number_ = 0;
-    IMFMediaType_ *type_ = nullptr;
+    ObjRef<IMFMediaType_> *type_ = nullptr;
     std::vector<PayloadExt> exts_;
 public:
-    ~StreamConfig() { if (type_) type_->Release(); }
+    void grab_ref() { tt::Com<StreamConfig, IMFASFStreamConfig_>::AddRef(); }
+    ~StreamConfig() { if (type_) type_->drop(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IMFAttributes, &IID_IMFASFStreamConfig, &IID_TtAsfStreamConfig });
@@ -268,9 +269,16 @@ public:
     HRESULT WINAPI GetStreamType(GUID *type) override
     {
         if (!type) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (!type_) return MF_E_NOT_INITIALIZED;
-        return type_->GetGUID(MF_MT_MAJOR_TYPE, type);
+        ObjRef<IMFMediaType_> *t = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            t = type_;
+            if (t) t->grab();
+        }
+        if (!t) return MF_E_NOT_INITIALIZED;
+        HRESULT hr = t->ptr->GetGUID(MF_MT_MAJOR_TYPE, type);
+        t->drop();
+        return hr;
     }
     WORD WINAPI GetStreamNumber() override { tt::ScopedLock l(lock_); return number_; }
     HRESULT WINAPI SetStreamNumber(WORD n) override
@@ -283,10 +291,16 @@ public:
     HRESULT WINAPI GetMediaType(IMFMediaType_ **type) override
     {
         if (!type) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        *type = type_;
-        if (!type_) return MF_E_NOT_INITIALIZED;
-        type_->AddRef();
+        ObjRef<IMFMediaType_> *t = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            t = type_;
+            if (t) t->grab();
+        }
+        if (!t) { *type = nullptr; return MF_E_NOT_INITIALIZED; }
+        t->ptr->AddRef();
+        *type = t->ptr;
+        t->drop();
         return S_OK;
     }
     HRESULT WINAPI SetMediaType(IMFMediaType_ *type) override
@@ -295,9 +309,11 @@ public:
         IMFMediaType_ *copy = nullptr;
         HRESULT hr = clone_type(type, &copy);   /* the caller's type is read outside our lock */
         if (hr < 0) return hr;
-        IMFMediaType_ *old;
-        { tt::ScopedLock l(lock_); old = type_; type_ = copy; }
-        if (old) old->Release();
+        ObjRef<IMFMediaType_> *next = new (std::nothrow) ObjRef<IMFMediaType_>(copy);
+        if (!next) { copy->Release(); return E_OUTOFMEMORY; }
+        ObjRef<IMFMediaType_> *old;
+        { tt::ScopedLock l(lock_); old = type_; type_ = next; }
+        if (old) old->drop();
         return S_OK;
     }
     HRESULT WINAPI GetPayloadExtensionCount(WORD *n) override
@@ -344,14 +360,27 @@ public:
     }
     StreamConfig *clone()
     {
-        StreamConfig *c = new StreamConfig;
-        bool ok = true;
+        StreamConfig *c = new (std::nothrow) StreamConfig;
+        if (!c) return nullptr;
+        ObjRef<IMFMediaType_> *t = nullptr;
         {
             tt::ScopedLock l(lock_);
             c->items_ = items_;
             c->number_ = number_;
             c->exts_ = exts_;
-            if (type_ && clone_type(type_, &c->type_) < 0) ok = false;
+            t = type_;
+            if (t) t->grab();
+        }
+        bool ok = true;
+        if (t) {
+            IMFMediaType_ *ct = nullptr;
+            if (clone_type(t->ptr, &ct) < 0) {
+                ok = false;
+            } else {
+                c->type_ = new (std::nothrow) ObjRef<IMFMediaType_>(ct);
+                if (!c->type_) { ct->Release(); ok = false; }
+            }
+            t->drop();
         }
         if (!ok) { c->Release(); return nullptr; }
         return c;
@@ -359,18 +388,30 @@ public:
     /* snapshot for the header writer and the mux */
     void snapshot(WORD *number, IMFMediaType_ **type, std::vector<PayloadExt> *exts)
     {
-        tt::ScopedLock l(lock_);
-        *number = number_;
-        *type = type_;
-        if (type_) type_->AddRef();
-        if (exts) *exts = exts_;
+        ObjRef<IMFMediaType_> *t = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            *number = number_;
+            t = type_;
+            if (t) t->grab();
+            if (exts) *exts = exts_;
+        }
+        if (t) {
+            t->ptr->AddRef();
+            *type = t->ptr;
+            t->drop();
+        } else {
+            *type = nullptr;
+        }
     }
     void set_number_unchecked(WORD n) { tt::ScopedLock l(lock_); number_ = n; }
     void set_type_owned(IMFMediaType_ *t)
     {
-        IMFMediaType_ *old;
-        { tt::ScopedLock l(lock_); old = type_; type_ = t; }
-        if (old) old->Release();
+        ObjRef<IMFMediaType_> *next = t ? new (std::nothrow) ObjRef<IMFMediaType_>(t) : nullptr;
+        if (t && !next) { t->Release(); return; }
+        ObjRef<IMFMediaType_> *old;
+        { tt::ScopedLock l(lock_); old = type_; type_ = next; }
+        if (old) old->drop();
     }
     void add_ext(PayloadExt e) { tt::ScopedLock l(lock_); exts_.push_back(std::move(e)); }
 };
@@ -412,6 +453,7 @@ class MutualExclusion final : public tt::Com<MutualExclusion, IMFASFMutualExclus
     GUID type_ = {};
     std::vector<std::vector<WORD>> records_;
 public:
+    void grab_ref() { tt::Com<MutualExclusion, IMFASFMutualExclusion_>::AddRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFASFMutualExclusion }); }
     HRESULT WINAPI GetType(GUID *t) override { if (!t) return E_POINTER; tt::ScopedLock l(lock_); *t = type_; return S_OK; }
     HRESULT WINAPI SetType(const GUID &t) override { tt::ScopedLock l(lock_); type_ = t; return S_OK; }
@@ -461,11 +503,18 @@ public:
         *rec = (DWORD)records_.size() - 1;
         return S_OK;
     }
+    MutualExclusion *clone_me()
+    {
+        MutualExclusion *c = new (std::nothrow) MutualExclusion;
+        if (!c) return nullptr;
+        { tt::ScopedLock l(lock_); c->type_ = type_; c->records_ = records_; }
+        return c;
+    }
     HRESULT WINAPI Clone(IMFASFMutualExclusion_ **out) override
     {
         if (!out) return E_POINTER;
-        MutualExclusion *c = new MutualExclusion;
-        { tt::ScopedLock l(lock_); c->type_ = type_; c->records_ = records_; }
+        MutualExclusion *c = clone_me();
+        if (!c) return E_OUTOFMEMORY;
         *out = c;
         return S_OK;
     }
@@ -475,6 +524,7 @@ class StreamPrioritization final : public tt::Com<StreamPrioritization, IMFASFSt
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<std::pair<WORD, WORD>> streams_;
 public:
+    void grab_ref() { tt::Com<StreamPrioritization, IMFASFStreamPrioritization_>::AddRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFASFStreamPrioritization }); }
     HRESULT WINAPI GetStreamCount(DWORD *n) override { if (!n) return E_POINTER; tt::ScopedLock l(lock_); *n = (DWORD)streams_.size(); return S_OK; }
     HRESULT WINAPI GetStream(DWORD i, WORD *num, WORD *flags) override
@@ -500,22 +550,30 @@ public:
         streams_.erase(streams_.begin() + (long)i);
         return S_OK;
     }
+    StreamPrioritization *clone_me()
+    {
+        StreamPrioritization *c = new (std::nothrow) StreamPrioritization;
+        if (!c) return nullptr;
+        { tt::ScopedLock l(lock_); c->streams_ = streams_; }
+        return c;
+    }
     HRESULT WINAPI Clone(IMFASFStreamPrioritization_ **out) override
     {
         if (!out) return E_POINTER;
-        StreamPrioritization *c = new StreamPrioritization;
-        { tt::ScopedLock l(lock_); c->streams_ = streams_; }
+        StreamPrioritization *c = clone_me();
+        if (!c) return E_OUTOFMEMORY;
         *out = c;
         return S_OK;
     }
 };
 
 /* our copies of a program's mutual exclusion / prioritization (read through the interface, unlocked) */
-HRESULT copy_mutex(IMFASFMutualExclusion_ *src, IMFASFMutualExclusion_ **out)
+HRESULT copy_mutex(IMFASFMutualExclusion_ *src, MutualExclusion **out)
 {
     *out = nullptr;
     if (!src) return E_INVALIDARG;
-    MutualExclusion *m = new MutualExclusion;
+    MutualExclusion *m = new (std::nothrow) MutualExclusion;
+    if (!m) return E_OUTOFMEMORY;
     GUID t = {};
     DWORD n = 0;
     HRESULT hr = src->GetType(&t);
@@ -534,11 +592,12 @@ HRESULT copy_mutex(IMFASFMutualExclusion_ *src, IMFASFMutualExclusion_ **out)
     *out = m;
     return S_OK;
 }
-HRESULT copy_prio(IMFASFStreamPrioritization_ *src, IMFASFStreamPrioritization_ **out)
+HRESULT copy_prio(IMFASFStreamPrioritization_ *src, StreamPrioritization **out)
 {
     *out = nullptr;
     if (!src) return E_INVALIDARG;
-    StreamPrioritization *p = new StreamPrioritization;
+    StreamPrioritization *p = new (std::nothrow) StreamPrioritization;
+    if (!p) return E_OUTOFMEMORY;
     DWORD n = 0;
     HRESULT hr = src->GetStreamCount(&n);
     if (hr >= 0 && n > 0xFFFF) hr = E_INVALIDARG;
@@ -555,13 +614,14 @@ HRESULT copy_prio(IMFASFStreamPrioritization_ *src, IMFASFStreamPrioritization_ 
 /* ---------------------------------------------------------------- profile */
 class Profile final : public Attributes<Profile, IMFASFProfile_> {
     std::vector<StreamConfig *> streams_;
-    std::vector<IMFASFMutualExclusion_ *> mutexes_;
-    IMFASFStreamPrioritization_ *prio_ = nullptr;
+    std::vector<MutualExclusion *> mutexes_;
+    StreamPrioritization *prio_ = nullptr;
 public:
+    void grab_ref() { tt::Com<Profile, IMFASFProfile_>::AddRef(); }
     ~Profile()
     {
         for (StreamConfig *s : streams_) s->Release();
-        for (IMFASFMutualExclusion_ *m : mutexes_) m->Release();
+        for (MutualExclusion *m : mutexes_) m->Release();
         if (prio_) prio_->Release();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFASFProfile }); }
@@ -573,7 +633,7 @@ public:
         tt::ScopedLock l(lock_);
         if (i >= streams_.size()) return MF_E_INVALIDINDEX;
         if (num) *num = streams_[i]->GetStreamNumber();
-        if (out) { *out = streams_[i]; streams_[i]->AddRef(); }
+        if (out) { *out = streams_[i]; streams_[i]->grab_ref(); }
         return S_OK;
     }
     HRESULT WINAPI GetStreamByNumber(WORD num, IMFASFStreamConfig_ **out) override
@@ -581,7 +641,7 @@ public:
         if (!out) return E_POINTER;
         *out = nullptr;
         tt::ScopedLock l(lock_);
-        for (StreamConfig *s : streams_) if (s->GetStreamNumber() == num) { *out = s; s->AddRef(); return S_OK; }
+        for (StreamConfig *s : streams_) if (s->GetStreamNumber() == num) { *out = s; s->grab_ref(); return S_OK; }
         return MF_E_INVALIDSTREAMNUMBER;
     }
     HRESULT WINAPI SetStream(IMFASFStreamConfig_ *cfg) override
@@ -634,13 +694,13 @@ public:
         *out = nullptr;
         tt::ScopedLock l(lock_);
         if (i >= mutexes_.size()) return MF_E_INVALIDINDEX;
+        mutexes_[i]->grab_ref();
         *out = mutexes_[i];
-        (*out)->AddRef();
         return S_OK;
     }
     HRESULT WINAPI AddMutualExclusion(IMFASFMutualExclusion_ *m) override
     {
-        IMFASFMutualExclusion_ *c = nullptr;
+        MutualExclusion *c = nullptr;
         HRESULT hr = copy_mutex(m, &c);
         if (hr < 0) return hr;
         tt::ScopedLock l(lock_);
@@ -649,7 +709,7 @@ public:
     }
     HRESULT WINAPI RemoveMutualExclusion(DWORD i) override
     {
-        IMFASFMutualExclusion_ *gone;
+        MutualExclusion *gone;
         {
             tt::ScopedLock l(lock_);
             if (i >= mutexes_.size()) return MF_E_INVALIDINDEX;
@@ -671,22 +731,22 @@ public:
         tt::ScopedLock l(lock_);
         *out = prio_;
         if (!prio_) return MF_E_NOT_FOUND;
-        prio_->AddRef();
+        prio_->grab_ref();
         return S_OK;
     }
     HRESULT WINAPI AddStreamPrioritization(IMFASFStreamPrioritization_ *p) override
     {
-        IMFASFStreamPrioritization_ *c = nullptr;
+        StreamPrioritization *c = nullptr;
         HRESULT hr = copy_prio(p, &c);
         if (hr < 0) return hr;
-        IMFASFStreamPrioritization_ *old;
+        StreamPrioritization *old;
         { tt::ScopedLock l(lock_); old = prio_; prio_ = c; }
         if (old) old->Release();
         return S_OK;
     }
     HRESULT WINAPI RemoveStreamPrioritization() override
     {
-        IMFASFStreamPrioritization_ *old;
+        StreamPrioritization *old;
         { tt::ScopedLock l(lock_); old = prio_; prio_ = nullptr; }
         if (old) old->Release();
         return S_OK;
@@ -708,7 +768,8 @@ public:
     }
     Profile *clone()
     {
-        Profile *p = new Profile;
+        Profile *p = new (std::nothrow) Profile;
+        if (!p) return nullptr;
         bool ok = true;
         {
             tt::ScopedLock l(lock_);
@@ -719,13 +780,16 @@ public:
                 p->streams_.push_back(c);
             }
             if (ok) {
-                for (IMFASFMutualExclusion_ *m : mutexes_) {   /* ours: MutualExclusion objects */
-                    IMFASFMutualExclusion_ *c = nullptr;
-                    if (m->Clone(&c) < 0 || !c) { ok = false; break; }
+                for (MutualExclusion *m : mutexes_) {
+                    MutualExclusion *c = m->clone_me();
+                    if (!c) { ok = false; break; }
                     p->mutexes_.push_back(c);
                 }
             }
-            if (ok && prio_ && (prio_->Clone(&p->prio_) < 0 || !p->prio_)) ok = false;
+            if (ok && prio_) {
+                p->prio_ = prio_->clone_me();
+                if (!p->prio_) ok = false;
+            }
         }
         if (!ok) { p->Release(); return nullptr; }
         return p;
@@ -734,7 +798,7 @@ public:
     std::vector<StreamConfig *> streams()
     {
         tt::ScopedLock l(lock_);
-        for (StreamConfig *s : streams_) s->AddRef();
+        for (StreamConfig *s : streams_) s->grab_ref();
         return streams_;
     }
 };
@@ -932,19 +996,19 @@ class ContentInfo final : public tt::Com<ContentInfo, IMFASFContentInfo_> {
     Profile *profile_ = nullptr;
     FileProps fp_;
     QWORD header_size_ = 0;   /* the parsed or last generated header section (with the Data Object header) */
-    std::map<WORD, IPropertyStore_mfx *> stores_;
+    std::map<WORD, ObjRef<IPropertyStore_mfx> *> stores_;
 public:
     ~ContentInfo()
     {
         if (profile_) profile_->Release();
-        for (auto &s : stores_) s.second->Release();
+        for (auto &s : stores_) s.second->drop();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IMFASFContentInfo, &IID_TtAsfContentInfo });
     }
     /* ---- for the splitter, multiplexer, indexer and sinks */
-    Profile *profile() { tt::ScopedLock l(lock_); if (profile_) profile_->AddRef(); return profile_; }
+    Profile *profile() { tt::ScopedLock l(lock_); if (profile_) profile_->grab_ref(); return profile_; }
     FileProps props() { tt::ScopedLock l(lock_); return fp_; }
     QWORD header_size() { tt::ScopedLock l(lock_); return header_size_; }
     DWORD packet_size()
@@ -1295,19 +1359,39 @@ public:
         if (!out) return E_POINTER;
         *out = nullptr;
         if (stream > MAX_STREAM_NUMBER) return MF_E_INVALIDSTREAMNUMBER;
+        ObjRef<IPropertyStore_mfx> *ref = nullptr;
         {
             tt::ScopedLock l(lock_);
             auto it = stores_.find(stream);
-            if (it != stores_.end()) { *out = it->second; it->second->AddRef(); return S_OK; }
+            if (it != stores_.end()) { ref = it->second; ref->grab(); }
+        }
+        if (ref) {
+            ref->ptr->AddRef();
+            *out = ref->ptr;
+            ref->drop();
+            return S_OK;
         }
         IPropertyStore_mfx *s = nullptr;
         HRESULT hr = tt_mfx_create_property_store(&s);
         if (hr < 0) return hr;
-        tt::ScopedLock l(lock_);
-        auto ins = stores_.emplace(stream, s);
-        if (!ins.second) { s->Release(); s = ins.first->second; }   /* another thread made it first */
-        s->AddRef();
-        *out = s;
+        ObjRef<IPropertyStore_mfx> *made = new (std::nothrow) ObjRef<IPropertyStore_mfx>(s);
+        if (!made) { s->Release(); return E_OUTOFMEMORY; }
+        {
+            tt::ScopedLock l(lock_);
+            auto ins = stores_.emplace(stream, made);
+            if (ins.second) {
+                ref = made;
+                ref->grab();
+                made = nullptr;
+            } else {
+                ref = ins.first->second;
+                ref->grab();
+            }
+        }
+        if (made) made->drop();   /* another thread made it first; release strictly outside lock_ */
+        ref->ptr->AddRef();
+        *out = ref->ptr;
+        ref->drop();
         return S_OK;
     }
 };
@@ -2502,15 +2586,18 @@ HRESULT write_all(IMFByteStream_ *bs, const uint8_t *p, size_t n)
 /* one type per stream: the profile's */
 class AsfTypeHandler final : public tt::Com<AsfTypeHandler, IMFMediaTypeHandler_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    IMFMediaType_ *type_;
+    ObjRef<IMFMediaType_> *type_;
     GUID major_ = {}, sub_ = {};
 public:
-    explicit AsfTypeHandler(IMFMediaType_ *t) : type_(t)   /* takes the reference */
+    explicit AsfTypeHandler(IMFMediaType_ *t) : type_(t ? new (std::nothrow) ObjRef<IMFMediaType_>(t) : nullptr)   /* takes the reference */
     {
-        type_->GetGUID(MF_MT_MAJOR_TYPE, &major_);
-        type_->GetGUID(MF_MT_SUBTYPE, &sub_);
+        if (t && !type_) { t->Release(); return; }
+        if (type_) {
+            type_->ptr->GetGUID(MF_MT_MAJOR_TYPE, &major_);
+            type_->ptr->GetGUID(MF_MT_SUBTYPE, &sub_);
+        }
     }
-    ~AsfTypeHandler() { type_->Release(); }
+    ~AsfTypeHandler() { if (type_) type_->drop(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaTypeHandler }); }
     HRESULT WINAPI IsMediaTypeSupported(IMFMediaType_ *type, IMFMediaType_ **closest) override
     {
@@ -2536,17 +2623,26 @@ public:
         IMFMediaType_ *copy = nullptr;
         hr = clone_type(type, &copy);
         if (hr < 0) return hr;
-        IMFMediaType_ *old;
-        { tt::ScopedLock l(lock_); old = type_; type_ = copy; }
-        old->Release();
+        ObjRef<IMFMediaType_> *next = new (std::nothrow) ObjRef<IMFMediaType_>(copy);
+        if (!next) { copy->Release(); return E_OUTOFMEMORY; }
+        ObjRef<IMFMediaType_> *old;
+        { tt::ScopedLock l(lock_); old = type_; type_ = next; }
+        if (old) old->drop();
         return S_OK;
     }
     HRESULT WINAPI GetCurrentMediaType(IMFMediaType_ **out) override
     {
         if (!out) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        *out = type_;
-        type_->AddRef();
+        ObjRef<IMFMediaType_> *t = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            t = type_;
+            if (t) t->grab();
+        }
+        if (!t) { *out = nullptr; return MF_E_NOT_INITIALIZED; }
+        t->ptr->AddRef();
+        *out = t->ptr;
+        t->drop();
         return S_OK;
     }
     HRESULT WINAPI GetMajorType(GUID *major) override { if (!major) return E_POINTER; *major = major_; return S_OK; }
@@ -2704,11 +2800,14 @@ public:
     ContentInfo *content_info() { return ci_; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (iid == IID_IMFClockStateSink) { AddRef(); *out = &clock_sink_; return S_OK; }
-        if (iid == IID_IMFASFContentInfo) { AddRef(); *out = &ci_tearoff_; return S_OK; }
-        if (iid == IID_TtAsfContentInfo) { ci_->AddRef(); *out = ci_; return S_OK; }
-        return qi(iid, out, { &IID_IMFMediaSink, &IID_IMFFinalizableMediaSink });
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IMFClockStateSink) { AddRef(); *out = &clock_sink_; return S_OK; }
+        if (*piid == IID_IMFASFContentInfo) { AddRef(); *out = &ci_tearoff_; return S_OK; }
+        if (*piid == IID_TtAsfContentInfo) { ci_->AddRef(); *out = ci_; return S_OK; }
+        return qi(*piid, out, { &IID_IMFMediaSink, &IID_IMFFinalizableMediaSink });
     }
     HRESULT WINAPI GetCharacteristics(DWORD *caps) override
     {
@@ -2744,8 +2843,8 @@ public:
         HRESULT hr = ensure_locked();
         if (hr < 0 && hr != MF_E_NOT_INITIALIZED) return hr;
         if (i >= streams_.size()) return MF_E_INVALIDINDEX;
+        AddRef();   /* AsfStreamSink shares refcount with AsfSink (this) */
         *out = streams_[i];
-        streams_[i]->AddRef();
         return S_OK;
     }
     HRESULT WINAPI GetStreamSinkById(DWORD id, IMFStreamSink_ **out) override
@@ -2759,7 +2858,7 @@ public:
         for (AsfStreamSink *s : streams_) {
             DWORD sid = 0;
             s->GetIdentifier(&sid);
-            if (sid == id) { *out = s; s->AddRef(); return S_OK; }
+            if (sid == id) { AddRef(); *out = s; return S_OK; }
         }
         return MF_E_INVALIDSTREAMNUMBER;
     }

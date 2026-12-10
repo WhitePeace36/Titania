@@ -75,9 +75,15 @@ static bool probe_out_ptr(void **out)
     return out && tt_mem_writable(out, sizeof(*out));
 }
 
+static const GUID *probe_guid_ptr(const GUID &g)
+{
+    const GUID *p = tt_refiid_ptr(g);
+    return (p && tt_mem_readable(p, sizeof(GUID))) ? p : nullptr;
+}
+
 static bool probe_guid_ref(const GUID &g)
 {
-    return tt_mem_readable(&g, sizeof(GUID));
+    return probe_guid_ptr(g) != nullptr;
 }
 
 static bool read_wstr_opt(const WCHAR *s, std::u16string &out, size_t max_chars = MAX_WSTR_LEN)
@@ -264,19 +270,21 @@ protected:
     HRESULT agg_qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
     {
         if (!probe_out_ptr(out)) return E_POINTER;
-        if (!probe_guid_ref(iid)) { *out = nullptr; return E_INVALIDARG; }
+        *out = nullptr;
+        const GUID *piid = probe_guid_ptr(iid);
+        if (!piid) return E_INVALIDARG;
         if (owner_) {
-            if (iid == IID_IUnknown) return owner_->QueryInterface(iid, out);
+            if (*piid == IID_IUnknown) return owner_->QueryInterface(*piid, out);
             for (const GUID *g : iids) {
-                if (iid == *g) { owner_->AddRef(); *out = static_cast<I *>(this); return S_OK; }
+                if (*piid == *g) { owner_->AddRef(); *out = static_cast<I *>(this); return S_OK; }
             }
-            return owner_->QueryInterface(iid, out);
+            return owner_->QueryInterface(*piid, out);
         }
-        bool match = (iid == IID_IUnknown);
+        bool match = (*piid == IID_IUnknown);
         for (const GUID *g : iids) {
-            if (iid == *g) { match = true; break; }
+            if (*piid == *g) { match = true; break; }
         }
-        if (!match) { *out = nullptr; return E_NOINTERFACE; }
+        if (!match) return E_NOINTERFACE;
         AddRef();
         *out = static_cast<I *>(this);
         return S_OK;
@@ -722,9 +730,11 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!probe_out_ptr(out)) return E_POINTER;
-        if (!probe_guid_ref(iid)) { *out = nullptr; return E_INVALIDARG; }
-        if (iid == IID_IMFRealTimeClientEx) { AddRef(); *out = &ex_; return S_OK; }
-        return agg_qi(iid, out, { &IID_IMFRealTimeClient });
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IMFRealTimeClientEx) { AddRef(); *out = &ex_; return S_OK; }
+        return agg_qi(*piid, out, { &IID_IMFRealTimeClient });
     }
     HRESULT WINAPI RegisterThreads(DWORD task_index, const WCHAR *classname) override
     {
@@ -1092,6 +1102,7 @@ class TimedTextCue final : public tt::Com<TimedTextCue, IMFTimedTextCue_> {
     IMFTimedTextStyle_ *style_ = nullptr;
     std::vector<IMFTimedTextFormattedText_ *> lines_;
 public:
+    void grab_ref() { tt::Com<TimedTextCue, IMFTimedTextCue_>::AddRef(); }
     TimedTextCue(DWORD id, DWORD track_id, DWORD kind, double start, double dur,
                  const std::u16string &text, const BYTE *data, DWORD data_size)
         : id_(id), kind_(kind), start_(start), duration_(dur), track_id_(track_id)
@@ -1199,7 +1210,7 @@ public:
         *cue = nullptr;
         tt::ScopedLock l(lock_);
         if (index >= cues_.size()) return E_INVALIDARG;
-        cues_[index]->AddRef();
+        cues_[index]->grab_ref();
         *cue = cues_[index];
         return S_OK;
     }
@@ -1209,7 +1220,7 @@ public:
         *cue = nullptr;
         tt::ScopedLock l(lock_);
         for (auto *c : cues_) {
-            if (c->GetId() == id) { c->AddRef(); *cue = c; return S_OK; }
+            if (c->GetId() == id) { c->grab_ref(); *cue = c; return S_OK; }
         }
         return MF_E_NOT_FOUND;
     }
@@ -1222,7 +1233,7 @@ public:
         if (!read_wstr_opt(id, target)) return E_POINTER;
         tt::ScopedLock l(lock_);
         for (auto *c : cues_) {
-            if (c->original_id() == target) { c->AddRef(); *cue = c; return S_OK; }
+            if (c->original_id() == target) { c->grab_ref(); *cue = c; return S_OK; }
         }
         return MF_E_NOT_FOUND;
     }
@@ -1236,9 +1247,10 @@ public:
         if (!read_wstr_opt(text, txt)) return E_POINTER;
         tt::ScopedLock l(lock_);
         if (cues_.size() >= MAX_CUES_PER_TRACK) return E_OUTOFMEMORY;
-        TimedTextCue *c = new TimedTextCue(next_cue_id_++, track_id_, track_kind_, start, duration, txt, nullptr, 0);
+        TimedTextCue *c = new (std::nothrow) TimedTextCue(next_cue_id_++, track_id_, track_kind_, start, duration, txt, nullptr, 0);
+        if (!c) return E_OUTOFMEMORY;
         cues_.push_back(c);
-        if (cue) { c->AddRef(); *cue = c; }
+        if (cue) { c->grab_ref(); *cue = c; }
         return S_OK;
     }
     HRESULT WINAPI AddDataCue(double start, double duration, const BYTE *data, DWORD data_size, IMFTimedTextCue_ **cue) override
@@ -1251,9 +1263,10 @@ public:
         if (isnan(start) || isnan(duration) || start < 0.0 || duration < 0.0) return E_INVALIDARG;
         tt::ScopedLock l(lock_);
         if (cues_.size() >= MAX_CUES_PER_TRACK) return E_OUTOFMEMORY;
-        TimedTextCue *c = new TimedTextCue(next_cue_id_++, track_id_, 3 /* METADATA */, start, duration, u"", data, data_size);
+        TimedTextCue *c = new (std::nothrow) TimedTextCue(next_cue_id_++, track_id_, 3 /* METADATA */, start, duration, u"", data, data_size);
+        if (!c) return E_OUTOFMEMORY;
         cues_.push_back(c);
-        if (cue) { c->AddRef(); *cue = c; }
+        if (cue) { c->grab_ref(); *cue = c; }
         return S_OK;
     }
     HRESULT WINAPI RemoveCue(IMFTimedTextCue_ *cue) override
@@ -1289,6 +1302,7 @@ class TimedTextTrack final : public tt::Com<TimedTextTrack, IMFTimedTextTrack_> 
     DWORD ready_state_ = 2 /* LOADED */;
     TimedTextCueList *cues_;
 public:
+    void grab_ref() { tt::Com<TimedTextTrack, IMFTimedTextTrack_>::AddRef(); }
     TimedTextTrack(DWORD id, std::u16string label, std::u16string lang, DWORD kind, bool active)
         : id_(id), label_(std::move(label)), language_(std::move(lang)), kind_(kind), active_(active),
           cues_(new TimedTextCueList(id, kind)) {}
@@ -1501,9 +1515,10 @@ public:
             tt::ScopedLock l(lock_);
             if (tracks_.size() >= MAX_TRACKS) return E_OUTOFMEMORY;
             tid = next_track_id_++;
-            t = new TimedTextTrack(tid, std::move(lbl), std::move(lang), kind, false);
+            t = new (std::nothrow) TimedTextTrack(tid, std::move(lbl), std::move(lang), kind, false);
+            if (!t) return E_OUTOFMEMORY;
             tracks_.push_back(t);
-            t->AddRef();
+            t->grab_ref();
         }
         *track = t;
         if (ComRef<IMFTimedTextNotify_> *n = snap_notify()) {
@@ -1612,6 +1627,7 @@ class SourceBuffer final : public tt::Com<SourceBuffer, IMFSourceBuffer_> {
         return n;
     }
 public:
+    void grab_ref() { tt::Com<SourceBuffer, IMFSourceBuffer_>::AddRef(); }
     SourceBuffer(std::u16string mime, IMFSourceBufferNotify_ *notify)
         : mime_(std::move(mime)), notify_(notify ? new ComRef<IMFSourceBufferNotify_>(notify) : nullptr) {}
     ~SourceBuffer() { if (notify_) notify_->drop(); }
@@ -1852,7 +1868,8 @@ public:
         std::u16string mime;
         if (!read_wstr_opt(type, mime)) return E_POINTER;
         if (!mime_is_supported(mime)) return MF_E_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED_;
-        SourceBuffer *sb = new SourceBuffer(std::move(mime), notify);
+        SourceBuffer *sb = new (std::nothrow) SourceBuffer(std::move(mime), notify);
+        if (!sb) return E_OUTOFMEMORY;
         {
             tt::ScopedLock l(lock_);
             if (ready_state_ == 1 /* CLOSED */) {
@@ -1866,7 +1883,7 @@ public:
                 return E_OUTOFMEMORY;
             }
             bufs_.push_back(sb);
-            sb->AddRef();
+            sb->grab_ref();
         }
         *source_buffer = sb;
         return S_OK;
@@ -1913,7 +1930,7 @@ public:
     {
         tt::ScopedLock l(lock_);
         if (stream_index >= bufs_.size()) return nullptr;
-        bufs_[stream_index]->AddRef();
+        bufs_[stream_index]->grab_ref();
         return bufs_[stream_index];
     }
 };
@@ -2486,6 +2503,7 @@ class Metadata final : public tt::Com<Metadata, IMFMetadata_> {
     std::u16string lang_ = u"en-US";
     std::map<std::u16string, std::map<std::u16string, PROPVARIANT>> store_;
 public:
+    void grab_ref() { tt::Com<Metadata, IMFMetadata_>::AddRef(); }
     Metadata() { store_[lang_]; }
     ~Metadata()
     {
@@ -2628,12 +2646,13 @@ public:
             tt::ScopedLock l(lock_);
             auto it = by_stream_.find(identifier);
             if (it == by_stream_.end()) {
-                m = new Metadata;
+                m = new (std::nothrow) Metadata;
+                if (!m) return E_OUTOFMEMORY;
                 by_stream_[identifier] = m;
             } else {
                 m = it->second;
             }
-            m->AddRef();
+            m->grab_ref();
         }
         *metadata = m;
         return S_OK;
@@ -2798,9 +2817,11 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!probe_out_ptr(out)) return E_POINTER;
-        if (!probe_guid_ref(iid)) { *out = nullptr; return E_INVALIDARG; }
-        if (iid == IID_IMFQualityAdviseLimits) { AddRef(); *out = &limits_; return S_OK; }
-        return agg_qi(iid, out, { &IID_IMFQualityAdvise, &IID_IMFQualityAdvise2 });
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IMFQualityAdviseLimits) { AddRef(); *out = &limits_; return S_OK; }
+        return agg_qi(*piid, out, { &IID_IMFQualityAdvise, &IID_IMFQualityAdvise2 });
     }
     HRESULT WINAPI SetDropMode(DWORD mode) override
     {

@@ -25,6 +25,74 @@ using namespace tt_mfattr;
 constexpr HRESULT MF_E_NO_AUDIO_PLAYBACK_DEVICE = (HRESULT)0xC00D4E84, E_ABORT_ = (HRESULT)0x80004004;
 enum : DWORD { MEDIASINK_FIXED_STREAMS = 1, MEDIASINK_RATELESS = 4 };
 
+namespace {
+template <class T> struct ComBox {
+    LONG refs = 1;
+    T *ptr;
+    explicit ComBox(T *p) : ptr(p) {}
+    void grab() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void drop()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            T *p = ptr;
+            delete this;
+            if (p) p->Release();
+        }
+    }
+};
+
+template <class T> class ComRef {
+    ComBox<T> *b_ = nullptr;
+public:
+    ComRef() = default;
+    ComRef(const ComRef &o) : b_(o.b_) { if (b_) b_->grab(); }
+    ComRef(ComRef &&o) noexcept : b_(o.b_) { o.b_ = nullptr; }
+    ~ComRef() { if (b_) b_->drop(); }
+    ComRef &operator=(const ComRef &o)
+    {
+        if (this != &o) {
+            if (o.b_) o.b_->grab();
+            if (b_) b_->drop();
+            b_ = o.b_;
+        }
+        return *this;
+    }
+    ComRef &operator=(ComRef &&o) noexcept
+    {
+        if (this != &o) {
+            if (b_) b_->drop();
+            b_ = o.b_;
+            o.b_ = nullptr;
+        }
+        return *this;
+    }
+    static bool adopt(T *p, ComRef &out)
+    {
+        out.reset();
+        if (!p) return true;
+        ComBox<T> *b = new (std::nothrow) ComBox<T>(p);
+        if (!b) { p->Release(); return false; }
+        out.b_ = b;
+        return true;
+    }
+    static bool retain(T *p, ComRef &out)
+    {
+        out.reset();
+        if (!p) return true;
+        ComBox<T> *b = new (std::nothrow) ComBox<T>(p);
+        if (!b) return false;
+        p->AddRef();
+        out.b_ = b;
+        return true;
+    }
+    void swap(ComRef &o) noexcept { ComBox<T> *t = b_; b_ = o.b_; o.b_ = t; }
+    T *get() const { return b_ ? b_->ptr : nullptr; }
+    explicit operator bool() const { return b_ && b_->ptr; }
+    void reset() { if (b_) { ComBox<T> *t = b_; b_ = nullptr; t->drop(); } }
+    T *export_ref() const { T *p = get(); if (p) p->AddRef(); return p; }
+};
+}   /* namespace */
+
 TT_GUID(IID_IMFFinalizableMediaSink, 0xeaecb74a, 0x9a50, 0x42ce, 0x95, 0x41, 0x6a, 0x7f, 0x57, 0xaa, 0x4a, 0xd7);
 struct IMFFinalizableMediaSink_ : IMFMediaSink_ {
     virtual HRESULT WINAPI BeginFinalize(IMFAsyncCallback_ *cb, tt::IUnknown *state) = 0;
@@ -139,8 +207,8 @@ public:
     StreamSink stream_{ this };
     ClockSink clock_sink_{ this };
     Services services_{ this };
-    IMFPresentationClock_ *clock_ = nullptr;
-    IMFPresentationTimeSource_ *time_source_ = nullptr;   /* tear-off, made on first use (under lock_) */
+    ComRef<IMFPresentationClock_> clock_;
+    ComRef<IMFPresentationTimeSource_> time_source_;   /* tear-off, made on first use */
     IMFMediaType_ *current_ = nullptr;
     std::deque<Item> items_;
     enum State { STOPPED, RUNNING, PAUSED } state_ = STOPPED;
@@ -148,6 +216,8 @@ public:
     pthread_t presenter_tid_ = 0;
     int outstanding_ = 0;   /* sample requests not yet answered */
     tt_mf_ifaces::SinkExtState *ext_ = nullptr;
+
+    void grab_ref() { tt::Com<Sink, IMFMediaSink_>::AddRef(); }
 
     explicit Sink(Renderer *r) : r_(r)
     {
@@ -158,10 +228,11 @@ public:
     }
     ~Sink()
     {
-        clear(S_OK);
+        std::deque<Item> dropped = std::move(items_);
+        drop_items(dropped, S_OK);
         if (current_) current_->Release();
-        if (clock_) clock_->Release();
-        if (time_source_) time_source_->Release();
+        clock_.reset();
+        time_source_.reset();
         tt_mf_ifaces::delete_sink_ext_state(ext_);
         delete r_;
         pthread_cond_destroy(&cond_);
@@ -182,10 +253,10 @@ public:
         stream_.queue()->QueueEventParamVar(MEStreamSinkMarker, null, status, &i.context);
         prop_clear(&i.context);
     }
-    void clear(HRESULT marker_status)
+    void drop_items(std::deque<Item> &dropped, HRESULT marker_status)
     {
-        for (auto &i : items_) { if (i.sample) i.sample->Release(); else marker_done(i, marker_status); }
-        items_.clear();
+        for (auto &i : dropped) { if (i.sample) i.sample->Release(); else marker_done(i, marker_status); }
+        dropped.clear();
     }
     /* the presenter thread */
     static void presenter(void *p)
@@ -201,11 +272,10 @@ public:
                 pthread_cond_timedwait(&s->cond_, &s->lock_, &ts);
                 continue;
             }
-            IMFPresentationClock_ *clock = s->clock_;
+            ComRef<IMFPresentationClock_> clock = s->clock_;
             LONGLONG now = 0;
-            if (clock) clock->AddRef();
             pthread_mutex_unlock(&s->lock_);
-            if (clock) { clock->GetTime(&now); clock->Release(); }
+            if (clock) { clock.get()->GetTime(&now); clock.reset(); }
             pthread_mutex_lock(&s->lock_);
             if (s->items_.empty() || s->state_ != RUNNING || s->shutdown_) continue;
             if (!s->items_.front().sample) {   /* a marker: everything before it was rendered (and presented) */
@@ -235,11 +305,15 @@ public:
                 s->rendering_ = true;
                 pthread_mutex_unlock(&s->lock_);
                 s->r_->render(smp);
+                smp->Release();
                 pthread_mutex_lock(&s->lock_);
                 s->rendering_ = false;
                 if (s->shutdown_) pthread_cond_broadcast(&s->cond_);
+            } else {
+                pthread_mutex_unlock(&s->lock_);
+                smp->Release();
+                pthread_mutex_lock(&s->lock_);
             }
-            smp->Release();
             s->request_more();
         }
         s->thread_running_ = false;
@@ -253,31 +327,50 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        if (iid == IID_IMFClockStateSink) { *out = &clock_sink_; AddRef(); return S_OK; }
-        if (iid == IID_IMFGetService) { *out = &services_; AddRef(); return S_OK; }
-        if (iid == IID_IMFPresentationTimeSource && r_->time_source()) {
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IMFClockStateSink) { *out = &clock_sink_; AddRef(); return S_OK; }
+        if (*piid == IID_IMFGetService) { *out = &services_; AddRef(); return S_OK; }
+        if (*piid == IID_IMFPresentationTimeSource && r_->time_source()) {
             /* as the streaming audio renderer on Windows: a media session takes it as its clock's time source */
-            tt::ScopedLock l(lock_);
-            if (!time_source_) time_source_ = tt_mf_audio_time_source();
-            time_source_->AddRef();
-            *out = time_source_;
+            ComRef<IMFPresentationTimeSource_> ts;
+            {
+                tt::ScopedLock l(lock_);
+                ts = time_source_;
+            }
+            if (!ts) {
+                IMFPresentationTimeSource_ *raw = tt_mf_audio_time_source();
+                if (!raw) return E_OUTOFMEMORY;
+                ComRef<IMFPresentationTimeSource_> made;
+                if (!ComRef<IMFPresentationTimeSource_>::adopt(raw, made)) return E_OUTOFMEMORY;
+                {
+                    tt::ScopedLock l(lock_);
+                    if (!time_source_) time_source_.swap(made);
+                    ts = time_source_;
+                }
+            }
+            *out = ts.export_ref();
             return S_OK;
         }
-        if (iid == tt_mf_ifaces::IID_IMFMediaSinkPreroll ||
-            iid == tt_mf_ifaces::IID_IMFStreamingSinkConfig ||
-            iid == tt_mf_ifaces::IID_IMFRealTimeClient ||
-            iid == tt_mf_ifaces::IID_IMFRealTimeClientEx ||
-            iid == tt_mf_ifaces::IID_IMFQualityAdvise ||
-            iid == tt_mf_ifaces::IID_IMFQualityAdvise2 ||
-            iid == tt_mf_ifaces::IID_IMFQualityAdviseLimits ||
-            iid == tt_mf_ifaces::IID_IMFAudioPolicy ||
-            iid == tt_mf_ifaces::IID_IMFClockConsumer) {
-            tt::ScopedLock l(lock_);
-            if (!ext_) ext_ = tt_mf_ifaces::new_sink_ext_state(this);
-            return tt_mf_ifaces::qi_sink_ext(ext_, iid, out);
+        if (*piid == tt_mf_ifaces::IID_IMFMediaSinkPreroll ||
+            *piid == tt_mf_ifaces::IID_IMFStreamingSinkConfig ||
+            *piid == tt_mf_ifaces::IID_IMFRealTimeClient ||
+            *piid == tt_mf_ifaces::IID_IMFRealTimeClientEx ||
+            *piid == tt_mf_ifaces::IID_IMFQualityAdvise ||
+            *piid == tt_mf_ifaces::IID_IMFQualityAdvise2 ||
+            *piid == tt_mf_ifaces::IID_IMFQualityAdviseLimits ||
+            *piid == tt_mf_ifaces::IID_IMFAudioPolicy ||
+            *piid == tt_mf_ifaces::IID_IMFClockConsumer) {
+            tt_mf_ifaces::SinkExtState *ext = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                if (!ext_) ext_ = tt_mf_ifaces::new_sink_ext_state(this);
+                ext = ext_;
+            }
+            return tt_mf_ifaces::qi_sink_ext(ext, *piid, out);
         }
-        return qi(iid, out, { &IID_IMFMediaSink });
+        return qi(*piid, out, { &IID_IMFMediaSink });
     }
     HRESULT WINAPI GetCharacteristics(DWORD *caps) override
     {
@@ -324,15 +417,15 @@ public:
     }
     HRESULT WINAPI SetPresentationClock(IMFPresentationClock_ *clock) override
     {
-        IMFPresentationClock_ *old;
+        ComRef<IMFPresentationClock_> next, old;
+        if (!ComRef<IMFPresentationClock_>::retain(clock, next)) return E_OUTOFMEMORY;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
-            old = clock_;
-            clock_ = clock;
-            if (clock) clock->AddRef();
+            old.swap(clock_);
+            clock_.swap(next);
         }
-        if (old) { old->RemoveClockStateSink(&clock_sink_); old->Release(); }
+        if (old) { old.get()->RemoveClockStateSink(&clock_sink_); old.reset(); }
         if (clock) clock->AddClockStateSink(&clock_sink_);
         r_->clock_set(clock);
         return S_OK;
@@ -340,22 +433,26 @@ public:
     HRESULT WINAPI GetPresentationClock(IMFPresentationClock_ **clock) override
     {
         if (!clock) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        *clock = clock_;
-        if (!clock_) return MF_E_NO_CLOCK;
-        clock_->AddRef();
+        ComRef<IMFPresentationClock_> snap;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            snap = clock_;
+        }
+        if (!snap) { *clock = nullptr; return MF_E_NO_CLOCK; }
+        *clock = snap.export_ref();
         return S_OK;
     }
     HRESULT WINAPI Shutdown() override
     {
-        IMFPresentationClock_ *clock;
+        ComRef<IMFPresentationClock_> clock;
+        std::deque<Item> dropped;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             shutdown_ = true;
-            clear(E_ABORT_);
-            clock = clock_; clock_ = nullptr;
+            dropped = std::move(items_);
+            clock.swap(clock_);
             stream_.queue()->Shutdown();
             wake();
             bool self = has_presenter_tid_ && pthread_equal(pthread_self(), presenter_tid_);
@@ -363,7 +460,8 @@ public:
                 while (rendering_) pthread_cond_wait(&cond_, &lock_);
             }
         }
-        if (clock) { clock->RemoveClockStateSink(&clock_sink_); clock->Release(); }
+        drop_items(dropped, E_ABORT_);
+        if (clock) { clock.get()->RemoveClockStateSink(&clock_sink_); clock.reset(); }
         r_->shutdown();
         return S_OK;
     }
@@ -446,9 +544,18 @@ HRESULT WINAPI TypeHandler::GetMajorType(GUID *major)
 
 HRESULT WINAPI StreamSink::QueryInterface(const GUID &iid, void **out)
 {
-    if (out && iid == IID_IMFMediaTypeHandler) { *out = static_cast<IMFMediaTypeHandler_ *>(new TypeHandler(sink)); return S_OK; }
-    if (out && iid == IID_IMFGetService) return sink->QueryInterface(iid, out);
-    return qi(iid, out, { &IID_IMFMediaEventGenerator, &IID_IMFStreamSink });
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (*piid == IID_IMFMediaTypeHandler) {
+        TypeHandler *th = new (std::nothrow) TypeHandler(sink);
+        if (!th) return E_OUTOFMEMORY;
+        *out = static_cast<IMFMediaTypeHandler_ *>(th);
+        return S_OK;
+    }
+    if (*piid == IID_IMFGetService) return sink->QueryInterface(*piid, out);
+    return qi(*piid, out, { &IID_IMFMediaEventGenerator, &IID_IMFStreamSink });
 }
 ULONG WINAPI StreamSink::AddRef() { return sink->AddRef(); }
 ULONG WINAPI StreamSink::Release() { return sink->Release(); }
@@ -457,7 +564,8 @@ HRESULT WINAPI StreamSink::GetMediaSink(IMFMediaSink_ **out)
     if (!out) return E_POINTER;
     tt::ScopedLock l(sink->lock_);
     if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
-    *out = sink; sink->AddRef();
+    sink->grab_ref();
+    *out = sink;
     return S_OK;
 }
 HRESULT WINAPI StreamSink::GetMediaTypeHandler(IMFMediaTypeHandler_ **out)
@@ -471,15 +579,21 @@ HRESULT WINAPI StreamSink::GetMediaTypeHandler(IMFMediaTypeHandler_ **out)
 HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
 {
     if (!sample) return E_POINTER;
-    tt::ScopedLock l(sink->lock_);
-    if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
-    if (!sink->current_) return MF_E_INVALIDMEDIATYPE;
-    if (sink->state_ == Sink::STOPPED) return MF_E_INVALIDREQUEST;
-    if (sink->outstanding_) sink->outstanding_--;
     sample->AddRef();
-    sink->items_.push_back({ sample, {} });
-    sink->wake();
-    return S_OK;
+    HRESULT hr = S_OK;
+    {
+        tt::ScopedLock l(sink->lock_);
+        if (sink->shutdown_) hr = MF_E_STREAMSINK_REMOVED;
+        else if (!sink->current_) hr = MF_E_INVALIDMEDIATYPE;
+        else if (sink->state_ == Sink::STOPPED) hr = MF_E_INVALIDREQUEST;
+        else {
+            if (sink->outstanding_) sink->outstanding_--;
+            sink->items_.push_back({ sample, {} });
+            sink->wake();
+        }
+    }
+    if (hr < 0) sample->Release();
+    return hr;
 }
 HRESULT WINAPI StreamSink::PlaceMarker(DWORD type, const PROPVARIANT *value, const PROPVARIANT *context)
 {
@@ -503,16 +617,24 @@ HRESULT WINAPI StreamSink::PlaceMarker(DWORD type, const PROPVARIANT *value, con
 }
 HRESULT WINAPI StreamSink::Flush()
 {
-    tt::ScopedLock l(sink->lock_);
-    if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
-    sink->clear(E_ABORT_);
+    std::deque<Item> dropped;
+    {
+        tt::ScopedLock l(sink->lock_);
+        if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
+        dropped = std::move(sink->items_);
+    }
+    sink->drop_items(dropped, E_ABORT_);
     return S_OK;
 }
 
 HRESULT WINAPI ClockSink::QueryInterface(const GUID &iid, void **out)
 {
-    if (out && iid == IID_IMFClockStateSink) { *out = this; AddRef(); return S_OK; }
-    return sink->QueryInterface(iid, out);
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (*piid == IID_IMFClockStateSink) { *out = this; AddRef(); return S_OK; }
+    return sink->QueryInterface(*piid, out);
 }
 ULONG WINAPI ClockSink::AddRef() { return sink->AddRef(); }
 ULONG WINAPI ClockSink::Release() { return sink->Release(); }
@@ -531,14 +653,16 @@ HRESULT WINAPI ClockSink::OnClockStart(LONGLONG system, LONGLONG offset)
 }
 HRESULT WINAPI ClockSink::OnClockStop(LONGLONG)
 {
+    std::deque<Item> dropped;
     {
         tt::ScopedLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
         sink->state_ = Sink::STOPPED;
-        sink->clear(E_ABORT_);
+        dropped = std::move(sink->items_);
         sink->outstanding_ = 0;
         sink->stream_.event(MEStreamSinkStopped);
     }
+    sink->drop_items(dropped, E_ABORT_);
     sink->r_->clock_stop();
     return S_OK;
 }
@@ -580,8 +704,12 @@ HRESULT WINAPI ClockSink::OnClockSetRate(LONGLONG, float rate)
 }
 HRESULT WINAPI Services::QueryInterface(const GUID &iid, void **out)
 {
-    if (out && iid == IID_IMFGetService) { *out = this; AddRef(); return S_OK; }
-    return sink->QueryInterface(iid, out);
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (*piid == IID_IMFGetService) { *out = this; AddRef(); return S_OK; }
+    return sink->QueryInterface(*piid, out);
 }
 ULONG WINAPI Services::AddRef() { return sink->AddRef(); }
 ULONG WINAPI Services::Release() { return sink->Release(); }
@@ -643,34 +771,29 @@ class Grabber final : public Renderer {
 public:
     pthread_mutex_t cb_lock_ = PTHREAD_MUTEX_INITIALIZER;   /* the callback goes away at Shutdown */
     IMFMediaType_ *type_;
-    IMFSampleGrabberSinkCallback_ *cb_;
-    IMFSampleGrabberSinkCallback2_ *cb2_ = nullptr;
+    ComRef<IMFSampleGrabberSinkCallback_> cb_;
+    ComRef<IMFSampleGrabberSinkCallback2_> cb2_;
     bool ignore_clock_ = false;
     LONGLONG offset_ = 0;
     GUID major_ = {};
-    Grabber(IMFMediaType_ *t, IMFSampleGrabberSinkCallback_ *cb, IMFAttributes_ *attrs) : type_(t), cb_(cb)
+    Grabber(IMFMediaType_ *t, IMFSampleGrabberSinkCallback_ *cb, IMFAttributes_ *attrs) : type_(t)
     {
-        t->AddRef(); cb->AddRef();
-        cb->QueryInterface(IID_IMFSampleGrabberSinkCallback2, (void **)&cb2_);
+        t->AddRef();
+        ComRef<IMFSampleGrabberSinkCallback_>::retain(cb, cb_);
+        IMFSampleGrabberSinkCallback2_ *c2 = nullptr;
+        if (cb->QueryInterface(IID_IMFSampleGrabberSinkCallback2, (void **)&c2) >= 0 && c2)
+            ComRef<IMFSampleGrabberSinkCallback2_>::adopt(c2, cb2_);
         UINT v = 0;
         if (attrs && attrs->GetUINT32(MF_SAMPLEGRABBERSINK_IGNORE_CLOCK, &v) >= 0) ignore_clock_ = v != 0;
         ULONGLONG off = 0;
         if (attrs && attrs->GetUINT64(MF_SAMPLEGRABBERSINK_SAMPLE_TIME_OFFSET, &off) >= 0) offset_ = (LONGLONG)off;
         t->GetGUID(MF_MT_MAJOR_TYPE, &major_);
     }
-    ~Grabber() { type_->Release(); release_cb(); pthread_mutex_destroy(&cb_lock_); }
-    void release_cb()
-    {
-        if (cb_) cb_->Release();
-        if (cb2_) cb2_->Release();
-        cb_ = nullptr; cb2_ = nullptr;
-    }
-    IMFSampleGrabberSinkCallback_ *acquire_cb()
+    ~Grabber() { type_->Release(); cb_.reset(); cb2_.reset(); pthread_mutex_destroy(&cb_lock_); }
+    ComRef<IMFSampleGrabberSinkCallback_> acquire_cb()
     {
         tt::ScopedLock l(cb_lock_);
-        IMFSampleGrabberSinkCallback_ *c = cb_;
-        if (c) c->AddRef();
-        return c;
+        return cb_;
     }
     /* the application's (partial) type: every attribute it sets must match */
     bool supports(IMFMediaType_ *t) override
@@ -709,35 +832,34 @@ public:
         LONGLONG t = 0, d = 0;
         DWORD flags = 0;
         s->GetSampleTime(&t); s->GetSampleDuration(&d); s->GetSampleFlags(&flags);
-        IMFSampleGrabberSinkCallback2_ *c2 = nullptr;
-        IMFSampleGrabberSinkCallback_ *c1 = nullptr;
+        ComRef<IMFSampleGrabberSinkCallback2_> c2;
+        ComRef<IMFSampleGrabberSinkCallback_> c1;
         {
             tt::ScopedLock l(cb_lock_);
-            if (cb2_) { c2 = cb2_; c2->AddRef(); }
-            else if (cb_) { c1 = cb_; c1->AddRef(); }
+            if (cb2_) c2 = cb2_;
+            else if (cb_) c1 = cb_;
         }
-        if (c2) { c2->OnProcessSampleEx(major_, flags, t, d, p, len, s); c2->Release(); }
-        else if (c1) { c1->OnProcessSample(major_, flags, t, d, p, len); c1->Release(); }
+        if (c2) c2.get()->OnProcessSampleEx(major_, flags, t, d, p, len, s);
+        else if (c1) c1.get()->OnProcessSample(major_, flags, t, d, p, len);
         b->Unlock();
         b->Release();
     }
-    void clock_start(LONGLONG sys, LONGLONG off) override { if (auto *c = acquire_cb()) { c->OnClockStart(sys, off); c->Release(); } }
-    void clock_stop() override { if (auto *c = acquire_cb()) { c->OnClockStop(0); c->Release(); } }
-    void clock_pause() override { if (auto *c = acquire_cb()) { c->OnClockPause(0); c->Release(); } }
-    void clock_restart() override { if (auto *c = acquire_cb()) { c->OnClockRestart(0); c->Release(); } }
-    void clock_rate(float r) override { if (auto *c = acquire_cb()) { c->OnClockSetRate(0, r); c->Release(); } }
-    void clock_set(IMFPresentationClock_ *clk) override { if (auto *c = acquire_cb()) { c->OnSetPresentationClock(clk); c->Release(); } }
+    void clock_start(LONGLONG sys, LONGLONG off) override { if (auto c = acquire_cb()) c.get()->OnClockStart(sys, off); }
+    void clock_stop() override { if (auto c = acquire_cb()) c.get()->OnClockStop(0); }
+    void clock_pause() override { if (auto c = acquire_cb()) c.get()->OnClockPause(0); }
+    void clock_restart() override { if (auto c = acquire_cb()) c.get()->OnClockRestart(0); }
+    void clock_rate(float r) override { if (auto c = acquire_cb()) c.get()->OnClockSetRate(0, r); }
+    void clock_set(IMFPresentationClock_ *clk) override { if (auto c = acquire_cb()) c.get()->OnSetPresentationClock(clk); }
     void shutdown() override
     {
-        IMFSampleGrabberSinkCallback_ *c1 = nullptr;
-        IMFSampleGrabberSinkCallback2_ *c2 = nullptr;
+        ComRef<IMFSampleGrabberSinkCallback_> c1;
+        ComRef<IMFSampleGrabberSinkCallback2_> c2;
         {
             tt::ScopedLock l(cb_lock_);
-            c1 = cb_; c2 = cb2_;
-            cb_ = nullptr; cb2_ = nullptr;
+            c1.swap(cb_);
+            c2.swap(cb2_);
         }
-        if (c1) { c1->OnShutdown(); c1->Release(); }
-        if (c2) c2->Release();
+        if (c1) c1.get()->OnShutdown();
     }
 };
 
@@ -1525,7 +1647,8 @@ public:
     DWORD id_;
     GUID major_;
     bool video_;
-    IMFMediaType_ *current_ = nullptr;
+    ComRef<IMFMediaType_> current_;
+    ComRef<IMFMediaEventQueue_> qref_;
     ArchiveTypeHandler type_handler_{ this };
 #ifdef TT_HAVE_FFMPEG
     AVStream *av_st_ = nullptr;
@@ -1534,15 +1657,16 @@ public:
     ArchiveStreamSink(ArchiveMediaSink *s, size_t idx, DWORD id, const GUID &major, IMFMediaType_ *initial)
         : sink_(s), idx_(idx), id_(id), major_(major), video_(guid_eq(major, MFMediaType_Video))
     {
+        ComRef<IMFMediaEventQueue_>::retain(queue_, qref_);
         if (initial) {
-            tt_mf_create_media_type(&current_);
-            initial->CopyAllItems(current_);
+            IMFMediaType_ *mt = nullptr;
+            if (tt_mf_create_media_type(&mt) >= 0 && mt) {
+                initial->CopyAllItems(mt);
+                ComRef<IMFMediaType_>::adopt(mt, current_);
+            }
         }
     }
-    ~ArchiveStreamSink()
-    {
-        if (current_) current_->Release();
-    }
+    ~ArchiveStreamSink() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
@@ -1575,8 +1699,8 @@ public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t io_cond_ = PTHREAD_COND_INITIALIZER;
     ArchiveKind kind_;
-    IMFByteStream_ *bs_ = nullptr;
-    IMFPresentationClock_ *clock_ = nullptr;
+    ComRef<IMFByteStream_> bs_;
+    ComRef<IMFPresentationClock_> clock_;
     ArchiveClockSink clock_sink_{ this };
     std::vector<ArchiveStreamSink *> streams_;
     State state_ = STOPPED;
@@ -1584,6 +1708,7 @@ public:
     bool finalized_ = false;
     bool mux_active_ = false;
     bool destroying_ = false;
+    void grab_ref() { tt::Com<ArchiveMediaSink, IMFFinalizableMediaSink_>::AddRef(); }
     /* Exclusive FFmpeg / IMFByteStream I/O state (never hold lock_ across FFmpeg or COM callbacks) */
     bool io_busy_ = false;
     pthread_t io_tid_{};
@@ -1604,14 +1729,15 @@ public:
     bool trailer_written_ = false;
 #endif
 
-    ArchiveMediaSink(ArchiveKind kind, IMFByteStream_ *bs) : kind_(kind), bs_(bs)
+    ArchiveMediaSink(ArchiveKind kind, IMFByteStream_ *bs) : kind_(kind)
     {
-        if (bs_) bs_->AddRef();
+        ComRef<IMFByteStream_>::retain(bs, bs_);
     }
     ~ArchiveMediaSink()
     {
-        IMFPresentationClock_ *clock = nullptr;
-        IMFByteStream_ *bs = nullptr;
+        ComRef<IMFPresentationClock_> clock;
+        ComRef<IMFByteStream_> bs;
+        std::vector<ArchiveStreamSink *> streams;
 #ifdef TT_HAVE_FFMPEG
         AVFormatContext *fmt = nullptr;
         AVIOContext *io = nullptr;
@@ -1624,20 +1750,20 @@ public:
                 &fmt, &io
 #endif
             );
-            clock = clock_; clock_ = nullptr;
-            bs = bs_; bs_ = nullptr;
-            for (auto *s : streams_) delete s;
-            streams_.clear();
+            clock.swap(clock_);
+            bs.swap(bs_);
+            streams.swap(streams_);
         }
+        for (auto *s : streams) delete s;
         if (clock) {
             /* Guard against custom clocks invoking AddRef/Release inside RemoveClockStateSink at refs_ == 0 */
-            clock->RemoveClockStateSink(&clock_sink_);
-            clock->Release();
+            clock.get()->RemoveClockStateSink(&clock_sink_);
+            clock.reset();
         }
 #ifdef TT_HAVE_FFMPEG
         archive_free_ffmpeg(fmt, io);
 #endif
-        if (bs) bs->Release();
+        bs.reset();
         pthread_cond_destroy(&io_cond_);
         pthread_mutex_destroy(&lock_);
     }
@@ -1670,11 +1796,11 @@ public:
 #endif
 
     /* Pure RIFF/WAVE header writer (called with io_busy_ == true and lock_ NOT held; bs is pinned). */
-    HRESULT wav_ensure_header_unlocked(IMFByteStream_ *bs, const std::vector<IMFMediaType_ *> &types)
+    HRESULT wav_ensure_header_unlocked(IMFByteStream_ *bs, const std::vector<ComRef<IMFMediaType_>> &types)
     {
         if (wav_header_written_) return S_OK;
         if (!bs) return MF_E_SHUTDOWN;
-        IMFMediaType_ *mt = types.empty() ? nullptr : types[0];
+        IMFMediaType_ *mt = types.empty() ? nullptr : types[0].get();
         WORD tag = 0, ch = 0, ba = 0, bits = 0;
         DWORD rate = 0, avg_bps = 0;
         if (!archive_wave_params(mt, &tag, &ch, &rate, &avg_bps, &ba, &bits))
@@ -1721,7 +1847,7 @@ public:
         return S_OK;
     }
 
-    HRESULT wav_finalize_unlocked(IMFByteStream_ *bs, const std::vector<IMFMediaType_ *> &types)
+    HRESULT wav_finalize_unlocked(IMFByteStream_ *bs, const std::vector<ComRef<IMFMediaType_>> &types)
     {
         if (!bs) return S_OK;
         HRESULT hr = wav_ensure_header_unlocked(bs, types);
@@ -1771,20 +1897,19 @@ public:
         return hr;
     }
 
-    std::vector<IMFMediaEventQueue_ *> snapshot_queues_locked()
+    std::vector<ComRef<IMFMediaEventQueue_>> snapshot_queues_locked()
     {
-        std::vector<IMFMediaEventQueue_ *> qs;
+        std::vector<ComRef<IMFMediaEventQueue_>> qs;
         qs.reserve(streams_.size());
         for (auto *s : streams_) {
-            IMFMediaEventQueue_ *q = s->queue();
-            if (q) { q->AddRef(); qs.push_back(q); }
+            if (s->qref_) qs.push_back(s->qref_);
         }
         return qs;
     }
 
-    void release_io_and_cleanup(IMFByteStream_ *pinned_bs)
+    void release_io_and_cleanup(ComRef<IMFByteStream_> &pinned_bs)
     {
-        IMFByteStream_ *deferred_bs = nullptr;
+        ComRef<IMFByteStream_> deferred_bs;
 #ifdef TT_HAVE_FFMPEG
         AVFormatContext *fmt = nullptr;
         AVIOContext *io = nullptr;
@@ -1799,16 +1924,15 @@ public:
                     &fmt, &io
 #endif
                 );
-                deferred_bs = bs_;
-                bs_ = nullptr;
+                deferred_bs.swap(bs_);
             }
             pthread_cond_broadcast(&io_cond_);
         }
 #ifdef TT_HAVE_FFMPEG
         archive_free_ffmpeg(fmt, io);
 #endif
-        if (deferred_bs) deferred_bs->Release();
-        if (pinned_bs) pinned_bs->Release();
+        deferred_bs.reset();
+        pinned_bs.reset();
         Release();   /* matches AddRef taken when io_busy_ was acquired */
     }
 
@@ -1885,7 +2009,7 @@ public:
     }
 
     /* Called with io_busy_ == true and lock_ NOT held; bs is pinned. */
-    HRESULT ensure_muxer_unlocked(IMFByteStream_ *bs, const std::vector<IMFMediaType_ *> &types)
+    HRESULT ensure_muxer_unlocked(IMFByteStream_ *bs, const std::vector<ComRef<IMFMediaType_>> &types)
     {
         if (header_written_) return S_OK;
         if (!bs) return MF_E_SHUTDOWN;
@@ -1918,7 +2042,7 @@ public:
                 return E_OUTOFMEMORY;
             }
             s->av_st_ = st;
-            HRESULT hr = configure_av_stream(s, i < types.size() ? types[i] : nullptr, st);
+            HRESULT hr = configure_av_stream(s, i < types.size() ? types[i].get() : nullptr, st);
             if (hr < 0) {
                 for (auto *x : streams_) x->av_st_ = nullptr;
                 archive_free_ffmpeg(fmt, io);
@@ -1939,8 +2063,8 @@ public:
 
     HRESULT write_sample(ArchiveStreamSink *s, const ArchiveSampleData &data)
     {
-        IMFByteStream_ *bs = nullptr;
-        std::vector<IMFMediaType_ *> snap_types;
+        ComRef<IMFByteStream_> bs;
+        std::vector<ComRef<IMFMediaType_>> snap_types;
         {
             tt::ScopedLock l(lock_);
             while (io_busy_) {
@@ -1954,14 +2078,9 @@ public:
             io_busy_ = true;
             io_tid_ = pthread_self();
             bs = bs_;
-            bs->AddRef();
             AddRef();
             snap_types.reserve(streams_.size());
-            for (auto *st : streams_) {
-                IMFMediaType_ *mt = st->current_;
-                if (mt) mt->AddRef();
-                snap_types.push_back(mt);
-            }
+            for (auto *st : streams_) snap_types.push_back(st->current_);
         }
 
         HRESULT hr = S_OK;
@@ -1969,7 +2088,7 @@ public:
         DWORD len = (DWORD)data.bytes.size();
 
         if (kind_ == ARCHIVE_WAVE) {
-            hr = wav_ensure_header_unlocked(bs, snap_types);
+            hr = wav_ensure_header_unlocked(bs.get(), snap_types);
             if (hr >= 0) {
                 uint64_t new_data = wav_data_bytes_ + len;
                 uint64_t pad = new_data & 1u;
@@ -1977,13 +2096,13 @@ public:
                     (uint64_t)(wav_header_size_ - 8u) + new_data + pad > UINT32_MAX) {
                     hr = (HRESULT)0x80070216;
                 } else if (len) {
-                    hr = archive_bs_write_all(bs, p, len);
+                    hr = archive_bs_write_all(bs.get(), p, len);
                     if (hr >= 0) wav_data_bytes_ = new_data;
                 }
             }
         } else {
 #ifdef TT_HAVE_FFMPEG
-            HRESULT mhr = ensure_muxer_unlocked(bs, snap_types);
+            HRESULT mhr = ensure_muxer_unlocked(bs.get(), snap_types);
             if (mhr >= 0 && fmt_ && s->av_st_) {
                 AVPacket *pkt = av.av_packet_alloc();
                 if (!pkt || av.av_new_packet(pkt, (int)len) < 0) {
@@ -2011,7 +2130,7 @@ public:
                 }
             } else if (mhr == MF_E_TOPO_CODEC_NOT_FOUND && archive_is_elementary(kind_)) {
                 ULONG written = 0;
-                hr = len ? bs->Write(p, len, &written) : S_OK;
+                hr = len ? bs.get()->Write(p, len, &written) : S_OK;
                 if (hr >= 0 && written != len) hr = E_FAIL;
             } else {
                 hr = mhr < 0 ? mhr : MF_E_TOPO_CODEC_NOT_FOUND;
@@ -2020,7 +2139,7 @@ public:
             (void)s;
             if (archive_is_elementary(kind_)) {
                 ULONG written = 0;
-                hr = len ? bs->Write(p, len, &written) : S_OK;
+                hr = len ? bs.get()->Write(p, len, &written) : S_OK;
                 if (hr >= 0 && written != len) hr = E_FAIL;
             } else {
                 hr = MF_E_TOPO_CODEC_NOT_FOUND;
@@ -2032,7 +2151,7 @@ public:
             tt::ScopedLock l(lock_);
             mux_active_ = true;
         }
-        for (auto *mt : snap_types) if (mt) mt->Release();
+        snap_types.clear();
         release_io_and_cleanup(bs);
         return hr;
     }
@@ -2040,9 +2159,12 @@ public:
     /* ---- IMFMediaSink ---- */
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (guid_eq(iid, IID_IMFClockStateSink)) { *out = static_cast<IMFClockStateSink_ *>(&clock_sink_); AddRef(); return S_OK; }
-        return qi(iid, out, { &IID_IMFMediaSink, &IID_IMFFinalizableMediaSink });
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (guid_eq(*piid, IID_IMFClockStateSink)) { *out = static_cast<IMFClockStateSink_ *>(&clock_sink_); AddRef(); return S_OK; }
+        return qi(*piid, out, { &IID_IMFMediaSink, &IID_IMFFinalizableMediaSink });
     }
     HRESULT WINAPI GetCharacteristics(DWORD *caps) override
     {
@@ -2095,39 +2217,34 @@ public:
     }
     HRESULT WINAPI SetPresentationClock(IMFPresentationClock_ *clock) override
     {
-        IMFPresentationClock_ *old = nullptr, *add = nullptr;
+        ComRef<IMFPresentationClock_> next, old, add;
+        if (!ComRef<IMFPresentationClock_>::retain(clock, next)) return E_OUTOFMEMORY;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
-            if (clock_ == clock) return S_OK;
-            old = clock_;
-            clock_ = clock;
-            if (clock) {
-                clock->AddRef();   /* sink_'s reference */
-                clock->AddRef();   /* local reference across AddClockStateSink */
-                add = clock;
-            }
+            if (clock_.get() == clock) return S_OK;
+            old.swap(clock_);
+            clock_.swap(next);
+            add = clock_;
         }
-        if (old) { old->RemoveClockStateSink(&clock_sink_); old->Release(); }
+        if (old) { old.get()->RemoveClockStateSink(&clock_sink_); old.reset(); }
         HRESULT hr = S_OK;
         if (add) {
-            hr = add->AddClockStateSink(&clock_sink_);
+            hr = add.get()->AddClockStateSink(&clock_sink_);
             if (hr < 0) {
-                IMFPresentationClock_ *rollback = nullptr;
+                ComRef<IMFPresentationClock_> rollback;
                 {
                     tt::ScopedLock l(lock_);
-                    if (clock_ == add) { rollback = clock_; clock_ = nullptr; }
+                    if (clock_.get() == add.get()) rollback.swap(clock_);
                 }
-                if (rollback) rollback->Release();
             } else {
                 bool stale = false;
                 {
                     tt::ScopedLock l(lock_);
-                    stale = shutdown_ || clock_ != add;
+                    stale = shutdown_ || clock_.get() != add.get();
                 }
-                if (stale) add->RemoveClockStateSink(&clock_sink_);
+                if (stale) add.get()->RemoveClockStateSink(&clock_sink_);
             }
-            add->Release();
         }
         return hr;
     }
@@ -2135,18 +2252,21 @@ public:
     {
         if (!clock) return E_POINTER;
         *clock = nullptr;
-        tt::ScopedLock l(lock_);
-        if (shutdown_) return MF_E_SHUTDOWN;
-        if (!clock_) return MF_E_NO_CLOCK;
-        *clock = clock_;
-        clock_->AddRef();
+        ComRef<IMFPresentationClock_> snap;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            snap = clock_;
+        }
+        if (!snap) return MF_E_NO_CLOCK;
+        *clock = snap.export_ref();
         return S_OK;
     }
     HRESULT WINAPI Shutdown() override
     {
-        IMFPresentationClock_ *clock = nullptr;
-        IMFByteStream_ *bs = nullptr;
-        std::vector<IMFMediaEventQueue_ *> queues;
+        ComRef<IMFPresentationClock_> clock;
+        ComRef<IMFByteStream_> bs;
+        std::vector<ComRef<IMFMediaEventQueue_>> queues;
 #ifdef TT_HAVE_FFMPEG
         AVFormatContext *fmt = nullptr;
         AVIOContext *io = nullptr;
@@ -2155,7 +2275,7 @@ public:
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             shutdown_ = true;
-            clock = clock_; clock_ = nullptr;
+            clock.swap(clock_);
             queues = snapshot_queues_locked();
             if (io_busy_) {
                 if (pthread_equal(pthread_self(), io_tid_)) {
@@ -2168,7 +2288,7 @@ public:
                         &fmt, &io
 #endif
                     );
-                    bs = bs_; bs_ = nullptr;
+                    bs.swap(bs_);
                 }
             } else {
                 detach_muxer_locked(
@@ -2176,15 +2296,16 @@ public:
                     &fmt, &io
 #endif
                 );
-                bs = bs_; bs_ = nullptr;
+                bs.swap(bs_);
             }
         }
-        for (auto *q : queues) { q->Shutdown(); q->Release(); }
-        if (clock) { clock->RemoveClockStateSink(&clock_sink_); clock->Release(); }
+        for (const auto &q : queues) q.get()->Shutdown();
+        queues.clear();
+        if (clock) { clock.get()->RemoveClockStateSink(&clock_sink_); clock.reset(); }
 #ifdef TT_HAVE_FFMPEG
         archive_free_ffmpeg(fmt, io);
 #endif
-        if (bs) bs->Release();
+        bs.reset();
         return S_OK;
     }
 
@@ -2192,8 +2313,8 @@ public:
     HRESULT WINAPI BeginFinalize(IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
         if (!cb) return E_POINTER;
-        IMFByteStream_ *bs = nullptr;
-        std::vector<IMFMediaType_ *> snap_types;
+        ComRef<IMFByteStream_> bs;
+        std::vector<ComRef<IMFMediaType_>> snap_types;
         {
             tt::ScopedLock l(lock_);
             while (io_busy_) {
@@ -2206,21 +2327,16 @@ public:
             io_busy_ = true;
             io_tid_ = pthread_self();
             bs = bs_;
-            if (bs) bs->AddRef();
             if (kind_ == ARCHIVE_WAVE) {
                 snap_types.reserve(streams_.size());
-                for (auto *st : streams_) {
-                    IMFMediaType_ *mt = st->current_;
-                    if (mt) mt->AddRef();
-                    snap_types.push_back(mt);
-                }
+                for (auto *st : streams_) snap_types.push_back(st->current_);
             }
             AddRef();
         }
 
         HRESULT fin_hr = S_OK;
         if (kind_ == ARCHIVE_WAVE) {
-            fin_hr = wav_finalize_unlocked(bs, snap_types);
+            fin_hr = wav_finalize_unlocked(bs.get(), snap_types);
         } else {
 #ifdef TT_HAVE_FFMPEG
             if (fmt_ && header_written_ && !trailer_written_) {
@@ -2229,8 +2345,8 @@ public:
             }
 #endif
         }
-        if (bs) bs->Flush();
-        for (auto *mt : snap_types) if (mt) mt->Release();
+        if (bs) bs.get()->Flush();
+        snap_types.clear();
         release_io_and_cleanup(bs);
 
         IMFAsyncResult_ *res = nullptr;
@@ -2278,19 +2394,17 @@ HRESULT WINAPI ArchiveTypeHandler::GetMediaTypeByIndex(DWORD i, IMFMediaType_ **
 {
     if (!type) return E_POINTER;
     *type = nullptr;
-    IMFMediaType_ *cur = nullptr;
+    ComRef<IMFMediaType_> cur;
     {
         tt::ScopedLock l(stream_->sink_->lock_);
         if (stream_->sink_->shutdown_) return MF_E_SHUTDOWN;
         if (i > 0) return MF_E_NO_MORE_TYPES;
         cur = stream_->current_;
-        if (cur) cur->AddRef();
     }
     HRESULT hr = tt_mf_create_media_type(type);
-    if (hr < 0) { if (cur) cur->Release(); return hr; }
+    if (hr < 0) return hr;
     if (cur) {
-        cur->CopyAllItems(*type);
-        cur->Release();
+        cur.get()->CopyAllItems(*type);
     } else {
         (*type)->SetGUID(MF_MT_MAJOR_TYPE, stream_->major_);
         ArchiveKind kind = stream_->sink_->kind_;
@@ -2311,36 +2425,32 @@ HRESULT WINAPI ArchiveTypeHandler::SetCurrentMediaType(IMFMediaType_ *type)
     HRESULT hr = tt_mf_create_media_type(&copy);
     if (hr < 0) return hr;
     type->CopyAllItems(copy);
-    IMFMediaType_ *old = nullptr;
+    ComRef<IMFMediaType_> next, old;
+    if (!ComRef<IMFMediaType_>::adopt(copy, next)) return E_OUTOFMEMORY;
     {
         tt::ScopedLock l(stream_->sink_->lock_);
         if (stream_->sink_->shutdown_) { hr = MF_E_SHUTDOWN; }
         else if (stream_->sink_->finalized_ || stream_->sink_->mux_active_) { hr = MF_E_INVALIDREQUEST; }
         else {
-            old = stream_->current_;
-            stream_->current_ = copy;
-            copy = nullptr;
+            old.swap(stream_->current_);
+            stream_->current_.swap(next);
         }
     }
-    if (copy) copy->Release();
-    if (old) old->Release();
     return hr;
 }
 HRESULT WINAPI ArchiveTypeHandler::GetCurrentMediaType(IMFMediaType_ **type)
 {
     if (!type) return E_POINTER;
     *type = nullptr;
-    IMFMediaType_ *cur = nullptr;
+    ComRef<IMFMediaType_> cur;
     {
         tt::ScopedLock l(stream_->sink_->lock_);
         if (stream_->sink_->shutdown_) return MF_E_SHUTDOWN;
         if (!stream_->current_) return MF_E_NOT_INITIALIZED;
         cur = stream_->current_;
-        cur->AddRef();
     }
     HRESULT hr = tt_mf_create_media_type(type);
-    if (hr >= 0) cur->CopyAllItems(*type);
-    cur->Release();
+    if (hr >= 0) cur.get()->CopyAllItems(*type);
     return hr;
 }
 HRESULT WINAPI ArchiveTypeHandler::GetMajorType(GUID *major)
@@ -2354,13 +2464,16 @@ HRESULT WINAPI ArchiveTypeHandler::GetMajorType(GUID *major)
 
 HRESULT WINAPI ArchiveStreamSink::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    if (guid_eq(iid, IID_IMFMediaTypeHandler)) {
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (guid_eq(*piid, IID_IMFMediaTypeHandler)) {
         *out = static_cast<IMFMediaTypeHandler_ *>(&type_handler_);
         AddRef();
         return S_OK;
     }
-    return qi(iid, out, { &IID_IMFMediaEventGenerator, &IID_IMFStreamSink });
+    return qi(*piid, out, { &IID_IMFMediaEventGenerator, &IID_IMFStreamSink });
 }
 ULONG WINAPI ArchiveStreamSink::AddRef() { return sink_->AddRef(); }
 ULONG WINAPI ArchiveStreamSink::Release() { return sink_->Release(); }
@@ -2370,8 +2483,8 @@ HRESULT WINAPI ArchiveStreamSink::GetMediaSink(IMFMediaSink_ **out)
     *out = nullptr;
     tt::ScopedLock l(sink_->lock_);
     if (sink_->shutdown_) return MF_E_STREAMSINK_REMOVED;
+    sink_->grab_ref();
     *out = sink_;
-    sink_->AddRef();
     return S_OK;
 }
 HRESULT WINAPI ArchiveStreamSink::GetIdentifier(DWORD *id)
@@ -2432,18 +2545,15 @@ HRESULT WINAPI ArchiveStreamSink::ProcessSample(IMFSample_ *sample)
 
     hr = sink_->write_sample(this, data);
     if (hr >= 0) {
-        IMFMediaEventQueue_ *q = nullptr;
+        ComRef<IMFMediaEventQueue_> q;
         {
             tt::ScopedLock l(sink_->lock_);
-            if (!sink_->shutdown_ && !sink_->finalized_ && sink_->state_ == ArchiveMediaSink::RUNNING && queue_) {
-                q = queue_;
-                q->AddRef();
-            }
+            if (!sink_->shutdown_ && !sink_->finalized_ && sink_->state_ == ArchiveMediaSink::RUNNING && qref_)
+                q = qref_;
         }
         if (q) {
             static const GUID null = {};
-            q->QueueEventParamVar(MEStreamSinkRequestSample, null, S_OK, nullptr);
-            q->Release();
+            q.get()->QueueEventParamVar(MEStreamSinkRequestSample, null, S_OK, nullptr);
         }
     }
     return hr;
@@ -2457,17 +2567,16 @@ HRESULT WINAPI ArchiveStreamSink::PlaceMarker(DWORD type, const PROPVARIANT *val
         HRESULT hr = prop_copy(&ctx, context);
         if (hr < 0) return hr;
     }
-    IMFMediaEventQueue_ *q = nullptr;
+    ComRef<IMFMediaEventQueue_> q;
     HRESULT hr = S_OK;
     {
         tt::ScopedLock l(sink_->lock_);
         if (sink_->shutdown_) hr = MF_E_STREAMSINK_REMOVED;
-        else if (queue_) { q = queue_; q->AddRef(); }
+        else if (qref_) q = qref_;
     }
     if (q) {
         static const GUID null = {};
-        hr = q->QueueEventParamVar(MEStreamSinkMarker, null, S_OK, context ? &ctx : nullptr);
-        q->Release();
+        hr = q.get()->QueueEventParamVar(MEStreamSinkMarker, null, S_OK, context ? &ctx : nullptr);
     }
     if (context) prop_clear(&ctx);
     return hr;
@@ -2484,7 +2593,7 @@ ULONG WINAPI ArchiveClockSink::AddRef() { return sink_->destroying_ ? 1 : sink_-
 ULONG WINAPI ArchiveClockSink::Release() { return sink_->destroying_ ? 1 : sink_->Release(); }
 HRESULT WINAPI ArchiveClockSink::OnClockStart(LONGLONG, LONGLONG)
 {
-    std::vector<IMFMediaEventQueue_ *> qs;
+    std::vector<ComRef<IMFMediaEventQueue_>> qs;
     {
         tt::ScopedLock l(sink_->lock_);
         if (sink_->shutdown_) return MF_E_SHUTDOWN;
@@ -2492,16 +2601,15 @@ HRESULT WINAPI ArchiveClockSink::OnClockStart(LONGLONG, LONGLONG)
         qs = sink_->snapshot_queues_locked();
     }
     static const GUID null = {};
-    for (auto *q : qs) {
-        q->QueueEventParamVar(MEStreamSinkStarted, null, S_OK, nullptr);
-        for (int i = 0; i < 4; i++) q->QueueEventParamVar(MEStreamSinkRequestSample, null, S_OK, nullptr);
-        q->Release();
+    for (const auto &q : qs) {
+        q.get()->QueueEventParamVar(MEStreamSinkStarted, null, S_OK, nullptr);
+        for (int i = 0; i < 4; i++) q.get()->QueueEventParamVar(MEStreamSinkRequestSample, null, S_OK, nullptr);
     }
     return S_OK;
 }
 HRESULT WINAPI ArchiveClockSink::OnClockStop(LONGLONG)
 {
-    std::vector<IMFMediaEventQueue_ *> qs;
+    std::vector<ComRef<IMFMediaEventQueue_>> qs;
     {
         tt::ScopedLock l(sink_->lock_);
         if (sink_->shutdown_) return MF_E_SHUTDOWN;
@@ -2509,15 +2617,13 @@ HRESULT WINAPI ArchiveClockSink::OnClockStop(LONGLONG)
         qs = sink_->snapshot_queues_locked();
     }
     static const GUID null = {};
-    for (auto *q : qs) {
-        q->QueueEventParamVar(MEStreamSinkStopped, null, S_OK, nullptr);
-        q->Release();
-    }
+    for (const auto &q : qs)
+        q.get()->QueueEventParamVar(MEStreamSinkStopped, null, S_OK, nullptr);
     return S_OK;
 }
 HRESULT WINAPI ArchiveClockSink::OnClockPause(LONGLONG)
 {
-    std::vector<IMFMediaEventQueue_ *> qs;
+    std::vector<ComRef<IMFMediaEventQueue_>> qs;
     {
         tt::ScopedLock l(sink_->lock_);
         if (sink_->shutdown_) return MF_E_SHUTDOWN;
@@ -2525,15 +2631,13 @@ HRESULT WINAPI ArchiveClockSink::OnClockPause(LONGLONG)
         qs = sink_->snapshot_queues_locked();
     }
     static const GUID null = {};
-    for (auto *q : qs) {
-        q->QueueEventParamVar(MEStreamSinkPaused, null, S_OK, nullptr);
-        q->Release();
-    }
+    for (const auto &q : qs)
+        q.get()->QueueEventParamVar(MEStreamSinkPaused, null, S_OK, nullptr);
     return S_OK;
 }
 HRESULT WINAPI ArchiveClockSink::OnClockRestart(LONGLONG)
 {
-    std::vector<IMFMediaEventQueue_ *> qs;
+    std::vector<ComRef<IMFMediaEventQueue_>> qs;
     {
         tt::ScopedLock l(sink_->lock_);
         if (sink_->shutdown_) return MF_E_SHUTDOWN;
@@ -2541,16 +2645,15 @@ HRESULT WINAPI ArchiveClockSink::OnClockRestart(LONGLONG)
         qs = sink_->snapshot_queues_locked();
     }
     static const GUID null = {};
-    for (auto *q : qs) {
-        q->QueueEventParamVar(MEStreamSinkStarted, null, S_OK, nullptr);
-        for (int i = 0; i < 2; i++) q->QueueEventParamVar(MEStreamSinkRequestSample, null, S_OK, nullptr);
-        q->Release();
+    for (const auto &q : qs) {
+        q.get()->QueueEventParamVar(MEStreamSinkStarted, null, S_OK, nullptr);
+        for (int i = 0; i < 2; i++) q.get()->QueueEventParamVar(MEStreamSinkRequestSample, null, S_OK, nullptr);
     }
     return S_OK;
 }
 HRESULT WINAPI ArchiveClockSink::OnClockSetRate(LONGLONG, float rate)
 {
-    std::vector<IMFMediaEventQueue_ *> qs;
+    std::vector<ComRef<IMFMediaEventQueue_>> qs;
     {
         tt::ScopedLock l(sink_->lock_);
         if (sink_->shutdown_) return MF_E_SHUTDOWN;
@@ -2560,10 +2663,8 @@ HRESULT WINAPI ArchiveClockSink::OnClockSetRate(LONGLONG, float rate)
     PROPVARIANT pv = {};
     pv.vt = VT_R4;
     pv.fltVal = rate;
-    for (auto *q : qs) {
-        q->QueueEventParamVar(MEStreamSinkRateChanged, null, S_OK, &pv);
-        q->Release();
-    }
+    for (const auto &q : qs)
+        q.get()->QueueEventParamVar(MEStreamSinkRateChanged, null, S_OK, &pv);
     return S_OK;
 }
 

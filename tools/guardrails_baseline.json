@@ -80,36 +80,12 @@
       "AssemblyEnumImpl::Clone",
       "AssemblyEnumImpl::GetNextAssembly"
     ],
-    "src/mf_dxva_ifaces.cpp": [
-      "MediaSourceExtension::AddSourceBuffer",
-      "MediaSourceExtension::GetSourceBuffer",
-      "MetadataProvider::GetMFMetadata",
-      "TimedText::AddTrack",
-      "TimedTextCueList::AddDataCue",
-      "TimedTextCueList::AddTextCue",
-      "TimedTextCueList::GetCueById",
-      "TimedTextCueList::GetCueByIndex",
-      "TimedTextCueList::GetCueByOriginalId"
-    ],
     "src/mf_ext.cpp": [
       "AggregateSource::CreatePresentationDescriptor",
       "AggregateSource::should_forward",
       "CredentialCache::GetCredential",
       "CredentialCache::SetGood",
       "TranscodeProfile::get"
-    ],
-    "src/mf_ext_asf.cpp": [
-      "AsfSink::GetStreamSinkById",
-      "AsfSink::GetStreamSinkByIndex",
-      "AsfTypeHandler::GetCurrentMediaType",
-      "ContentInfo::GetEncodingConfigurationPropertyStore",
-      "ContentInfo::profile",
-      "Profile::GetStream",
-      "Profile::GetStreamByNumber",
-      "Profile::GetStreamPrioritization",
-      "Profile::streams",
-      "StreamConfig::GetMediaType",
-      "StreamConfig::snapshot"
     ],
     "src/mf_video_classes.cpp": [
       "ByteStreamHandler::get_resolver",
@@ -142,109 +118,8 @@
       "EventQueue::QueueEvent",
       "Sample::AddBuffer"
     ],
-    "src/mfplay.cpp": [
-      "MediaItem::GetMetadata",
-      "MediaItem::GetNumberOfStreams",
-      "MediaItem::GetObject",
-      "MediaItem::GetPresentationAttribute",
-      "MediaItem::GetStreamAttribute",
-      "MediaItem::GetStreamSelection",
-      "MediaItem::SetStreamSelection",
-      "MediaItem::inspect_streams",
-      "MediaPlayer::GetDuration",
-      "MediaPlayer::GetIdealVideoSize",
-      "MediaPlayer::GetMediaItem",
-      "MediaPlayer::GetNativeVideoSize",
-      "MediaPlayer::GetPosition",
-      "MediaPlayer::GetSupportedRates",
-      "MediaPlayer::UpdateVideo",
-      "MediaPlayer::apply_audio_controls",
-      "MediaPlayer::apply_rate_control",
-      "MediaPlayer::apply_video_controls",
-      "MediaPlayer::build_session_for_item",
-      "MediaPlayer::do_clear_item",
-      "MediaPlayer::do_frame_step",
-      "MediaPlayer::do_pause",
-      "MediaPlayer::do_play",
-      "MediaPlayer::do_rate",
-      "MediaPlayer::do_seek",
-      "MediaPlayer::do_session_event",
-      "MediaPlayer::do_set_item",
-      "MediaPlayer::do_stop",
-      "MediaPlayer::ensure_props",
-      "MediaPlayer::fire_event",
-      "WaveMediaSource::CreatePresentationDescriptor",
-      "WaveMediaSource::Pause",
-      "WaveMediaSource::Shutdown",
-      "WaveMediaSource::Start",
-      "WaveMediaSource::Stop",
-      "WaveMediaSource::read_next_sample",
-      "WaveMediaStream::GetMediaSource",
-      "WaveMediaStream::GetStreamDescriptor"
-    ],
     "src/mfreader.cpp": [
       "SourceReader::SetNativeMediaType"
-    ],
-    "src/mfsession.cpp": [
-      "Node::GetObject",
-      "Node::SetObject",
-      "PresentationClock::AddClockStateSink",
-      "PresentationClock::GetTimeSource",
-      "PresentationClock::SetTimeSource",
-      "PresentationClock::notify",
-      "SampleCopierMFT::GetInputCurrentType",
-      "SampleCopierMFT::GetOutputAvailableType",
-      "SampleCopierMFT::GetOutputCurrentType",
-      "SampleCopierMFT::ProcessInput",
-      "SampleCopierMFT::SetOutputType",
-      "SequencerSource::CreatePresentationDescriptor",
-      "SequencerSource::Pause",
-      "SequencerSource::Shutdown",
-      "SequencerSource::Start",
-      "SequencerSource::Stop",
-      "SequencerSource::get_presentation_context",
-      "SequencerSource::update_topology",
-      "Session::GetClock",
-      "Session::GetFullTopology",
-      "Session::SetTopology",
-      "Session::on_event",
-      "SessionServices::GetService",
-      "SimpleTypeHandler::SetCurrentMediaType",
-      "StandardQualityManager::NotifyPresentationClock",
-      "StandardQualityManager::NotifyTopology",
-      "Topology::AddNode",
-      "Topology::GetNodeByID"
-    ],
-    "src/mfsinks.cpp": [
-      "ArchiveMediaSink::BeginFinalize",
-      "ArchiveMediaSink::GetPresentationClock",
-      "ArchiveMediaSink::SetPresentationClock",
-      "ArchiveMediaSink::write_sample",
-      "ArchiveStreamSink::GetMediaSink",
-      "ArchiveStreamSink::PlaceMarker",
-      "ArchiveStreamSink::ProcessSample",
-      "ArchiveTypeHandler::GetCurrentMediaType",
-      "ArchiveTypeHandler::GetMediaTypeByIndex",
-      "Grabber::acquire_cb",
-      "Grabber::render",
-      "Sink::GetPresentationClock",
-      "Sink::QueryInterface",
-      "Sink::SetPresentationClock",
-      "Sink::presenter",
-      "StreamSink::GetMediaSink",
-      "StreamSink::ProcessSample"
-    ],
-    "src/mfsource.cpp": [
-      "MediaSource::GetSourceAttributes",
-      "MediaSource::GetStreamAttributes",
-      "SourceStream::RequestSample",
-      "SourceStream::acquire_source",
-      "SyncResolveCallback::Invoke",
-      "TypeHandler::GetCurrentMediaType",
-      "TypeHandler::SetCurrentMediaType",
-      "create_file_job",
-      "try_local_bytestream_handlers",
-      "try_local_scheme_handlers"
     ],
     "src/mftransform.cpp": [
       "MftActivate::ActivateObject",
@@ -638,15 +513,8 @@
       "qi:Ole32ProxyBuffer::QueryInterface",
       "qi:Ole32StubBuffer::QueryInterface"
     ],
-    "src/mf_dxva_ifaces.cpp": [
-      "qi:QualityAdvise::QueryInterface",
-      "qi:RealTimeClient::QueryInterface"
-    ],
     "src/mf_ext.cpp": [
       "qi:TranscodeSinkActivate::QueryInterface"
-    ],
-    "src/mf_ext_asf.cpp": [
-      "qi:AsfSink::QueryInterface"
     ],
     "src/mfdxgi.cpp": [
       "qi:DxgiBuffer::QueryInterface"
@@ -658,24 +526,6 @@
     "src/mfplat.cpp": [
       "qi:LegacyBuffer::QueryInterface",
       "qi:MediaType::QueryInterface"
-    ],
-    "src/mfsession.cpp": [
-      "qi:PresentationClock::QueryInterface",
-      "qi:PresentationClock::Rate::QueryInterface",
-      "qi:Session::QueryInterface",
-      "qi:SystemTimeSource::QueryInterface",
-      "qi:Topology::QueryInterface"
-    ],
-    "src/mfsinks.cpp": [
-      "qi:ClockSink::QueryInterface",
-      "qi:Services::QueryInterface",
-      "qi:Sink::QueryInterface",
-      "qi:StreamSink::QueryInterface"
-    ],
-    "src/mfsource.cpp": [
-      "qi:FileStream::QueryInterface",
-      "qi:MediaSource::QueryInterface",
-      "qi:StreamByteStream::QueryInterface"
     ],
     "src/mftransform.cpp": [
       "qi:Transform::QueryInterface"

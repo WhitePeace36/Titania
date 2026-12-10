@@ -34,22 +34,94 @@ TT_GUID(IID_TtByteCount, 0x7d1d4b62, 0x3c6e, 0x4f0a, 0x9b, 0x51, 0x0e, 0x2f, 0x6
 
 namespace {
 
+template <class T> struct ComBox {
+    LONG refs = 1;
+    T *ptr;
+    explicit ComBox(T *p) : ptr(p) {}
+    void grab() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void drop()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            T *p = ptr;
+            delete this;
+            if (p) p->Release();
+        }
+    }
+};
+
+template <class T> class ComRef {
+    ComBox<T> *b_ = nullptr;
+public:
+    ComRef() = default;
+    ComRef(const ComRef &o) : b_(o.b_) { if (b_) b_->grab(); }
+    ComRef(ComRef &&o) noexcept : b_(o.b_) { o.b_ = nullptr; }
+    ~ComRef() { if (b_) b_->drop(); }
+    ComRef &operator=(const ComRef &o)
+    {
+        if (this != &o) {
+            if (o.b_) o.b_->grab();
+            if (b_) b_->drop();
+            b_ = o.b_;
+        }
+        return *this;
+    }
+    ComRef &operator=(ComRef &&o) noexcept
+    {
+        if (this != &o) {
+            if (b_) b_->drop();
+            b_ = o.b_;
+            o.b_ = nullptr;
+        }
+        return *this;
+    }
+    static bool adopt(T *p, ComRef &out)
+    {
+        out.reset();
+        if (!p) return true;
+        ComBox<T> *b = new (std::nothrow) ComBox<T>(p);
+        if (!b) { p->Release(); return false; }
+        out.b_ = b;
+        return true;
+    }
+    static bool retain(T *p, ComRef &out)
+    {
+        out.reset();
+        if (!p) return true;
+        ComBox<T> *b = new (std::nothrow) ComBox<T>(p);
+        if (!b) return false;
+        p->AddRef();
+        out.b_ = b;
+        return true;
+    }
+    void swap(ComRef &o) noexcept { ComBox<T> *t = b_; b_ = o.b_; o.b_ = t; }
+    T *get() const { return b_ ? b_->ptr : nullptr; }
+    explicit operator bool() const { return b_ && b_->ptr; }
+    void reset() { if (b_) { ComBox<T> *t = b_; b_ = nullptr; t->drop(); } }
+    T *export_ref() const { T *p = get(); if (p) p->AddRef(); return p; }
+};
+
 class TypeHandler final : public tt::Com<TypeHandler, IMFMediaTypeHandler_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    std::vector<IMFMediaType_ *> types_;
-    IMFMediaType_ *current_ = nullptr;
+    std::vector<ComRef<IMFMediaType_>> types_;
+    ComRef<IMFMediaType_> current_;
 public:
-    TypeHandler(DWORD n, IMFMediaType_ **types) { for (DWORD i = 0; i < n; i++) { types_.push_back(types[i]); types[i]->AddRef(); } }
-    ~TypeHandler() { for (auto *t : types_) t->Release(); if (current_) current_->Release(); }
+    TypeHandler(DWORD n, IMFMediaType_ **types)
+    {
+        for (DWORD i = 0; i < n; i++) {
+            ComRef<IMFMediaType_> r;
+            if (ComRef<IMFMediaType_>::retain(types[i], r)) types_.push_back(std::move(r));
+        }
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaTypeHandler }); }
     HRESULT WINAPI IsMediaTypeSupported(IMFMediaType_ *type, IMFMediaType_ **closest) override
     {
         if (closest) *closest = nullptr;
         if (!type) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        for (auto *t : types_) {
+        std::vector<ComRef<IMFMediaType_>> snap;
+        { tt::ScopedLock l(lock_); snap = types_; }
+        for (const auto &t : snap) {
             DWORD f = 0;
-            if (t->IsEqual(type, &f) >= 0 && (f & 7) == 7) return S_OK;   /* major type, subtype and format data */
+            if (t.get()->IsEqual(type, &f) >= 0 && (f & 7) == 7) return S_OK;   /* major type, subtype and format data */
         }
         return MF_E_INVALIDMEDIATYPE;
     }
@@ -57,35 +129,49 @@ public:
     HRESULT WINAPI GetMediaTypeByIndex(DWORD i, IMFMediaType_ **type) override
     {
         if (!type) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (i >= types_.size()) return MF_E_NO_MORE_TYPES;
-        *type = types_[i]; (*type)->AddRef();
+        ComRef<IMFMediaType_> snap;
+        {
+            tt::ScopedLock l(lock_);
+            if (i >= types_.size()) return MF_E_NO_MORE_TYPES;
+            snap = types_[i];
+        }
+        *type = snap.export_ref();
         return S_OK;
     }
     HRESULT WINAPI SetCurrentMediaType(IMFMediaType_ *type) override
     {
         if (!type) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        type->AddRef();
-        if (current_) current_->Release();
-        current_ = type;
+        ComRef<IMFMediaType_> next, old;
+        if (!ComRef<IMFMediaType_>::retain(type, next)) return E_OUTOFMEMORY;
+        {
+            tt::ScopedLock l(lock_);
+            old.swap(current_);
+            current_.swap(next);
+        }
         return S_OK;
     }
     HRESULT WINAPI GetCurrentMediaType(IMFMediaType_ **type) override
     {
         if (!type) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (!current_) return MF_E_NOT_INITIALIZED;
-        *type = current_; current_->AddRef();
+        ComRef<IMFMediaType_> snap;
+        {
+            tt::ScopedLock l(lock_);
+            snap = current_;
+        }
+        if (!snap) return MF_E_NOT_INITIALIZED;
+        *type = snap.export_ref();
         return S_OK;
     }
     HRESULT WINAPI GetMajorType(GUID *major) override
     {
         if (!major) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        IMFMediaType_ *t = current_ ? current_ : types_.empty() ? nullptr : types_[0];
-        if (!t) return MF_E_ATTRIBUTENOTFOUND;
-        return t->GetGUID(MF_MT_MAJOR_TYPE, major);
+        ComRef<IMFMediaType_> snap;
+        {
+            tt::ScopedLock l(lock_);
+            snap = current_ ? current_ : (types_.empty() ? ComRef<IMFMediaType_>() : types_[0]);
+        }
+        if (!snap) return MF_E_ATTRIBUTENOTFOUND;
+        return snap.get()->GetGUID(MF_MT_MAJOR_TYPE, major);
     }
 };
 
@@ -111,10 +197,15 @@ public:
     HRESULT WINAPI GetStreamDescriptorByIndex(DWORD i, BOOL *selected, IMFStreamDescriptor_ **out) override
     {
         if (!selected || !out) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (i >= streams_.size()) return E_INVALIDARG;
-        *selected = streams_[i].selected;
-        *out = streams_[i].sd; (*out)->AddRef();
+        IMFStreamDescriptor_ *sd = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (i >= streams_.size()) return E_INVALIDARG;
+            *selected = streams_[i].selected;
+            sd = streams_[i].sd;   /* streams_ is immutable after construction */
+        }
+        sd->AddRef();
+        *out = sd;
         return S_OK;
     }
     HRESULT WINAPI SelectStream(DWORD i) override { tt::ScopedLock l(lock_); if (i >= streams_.size()) return E_INVALIDARG; streams_[i].selected = true; return S_OK; }
@@ -215,17 +306,23 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        if (iid == IID_IMFAttributes) { *out = static_cast<IMFAttributes_ *>(&attrs_); AddRef(); return S_OK; }
-        if (iid == tt_mf_ifaces::IID_IMFByteStreamBuffering ||
-            iid == tt_mf_ifaces::IID_IMFByteStreamTimeSeek ||
-            iid == tt_mf_ifaces::IID_IMFByteStreamCacheControl ||
-            iid == tt_mf_ifaces::IID_IMFSampleOutputStream) {
-            tt::ScopedLock l(lock_);
-            if (!ext_) ext_ = tt_mf_ifaces::new_bytestream_ext_state(this, this);
-            return tt_mf_ifaces::qi_bytestream_ext(ext_, iid, out);
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IMFAttributes) { *out = static_cast<IMFAttributes_ *>(&attrs_); AddRef(); return S_OK; }
+        if (*piid == tt_mf_ifaces::IID_IMFByteStreamBuffering ||
+            *piid == tt_mf_ifaces::IID_IMFByteStreamTimeSeek ||
+            *piid == tt_mf_ifaces::IID_IMFByteStreamCacheControl ||
+            *piid == tt_mf_ifaces::IID_IMFSampleOutputStream) {
+            tt_mf_ifaces::ByteStreamExtState *ext = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                if (!ext_) ext_ = tt_mf_ifaces::new_bytestream_ext_state(this, this);
+                ext = ext_;
+            }
+            return tt_mf_ifaces::qi_bytestream_ext(ext, *piid, out);
         }
-        return qi(iid, out, { &IID_IMFByteStream });
+        return qi(*piid, out, { &IID_IMFByteStream });
     }
     HRESULT WINAPI GetCapabilities(DWORD *caps) override
     {
@@ -384,17 +481,23 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        if (iid == IID_IMFAttributes) { *out = static_cast<IMFAttributes_ *>(&attrs_); AddRef(); return S_OK; }
-        if (iid == tt_mf_ifaces::IID_IMFByteStreamBuffering ||
-            iid == tt_mf_ifaces::IID_IMFByteStreamTimeSeek ||
-            iid == tt_mf_ifaces::IID_IMFByteStreamCacheControl ||
-            iid == tt_mf_ifaces::IID_IMFSampleOutputStream) {
-            tt::ScopedLock l(lock_);
-            if (!ext_) ext_ = tt_mf_ifaces::new_bytestream_ext_state(this, this);
-            return tt_mf_ifaces::qi_bytestream_ext(ext_, iid, out);
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IMFAttributes) { *out = static_cast<IMFAttributes_ *>(&attrs_); AddRef(); return S_OK; }
+        if (*piid == tt_mf_ifaces::IID_IMFByteStreamBuffering ||
+            *piid == tt_mf_ifaces::IID_IMFByteStreamTimeSeek ||
+            *piid == tt_mf_ifaces::IID_IMFByteStreamCacheControl ||
+            *piid == tt_mf_ifaces::IID_IMFSampleOutputStream) {
+            tt_mf_ifaces::ByteStreamExtState *ext = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                if (!ext_) ext_ = tt_mf_ifaces::new_bytestream_ext_state(this, this);
+                ext = ext_;
+            }
+            return tt_mf_ifaces::qi_bytestream_ext(ext, *piid, out);
         }
-        return qi(iid, out, { &IID_IMFByteStream });
+        return qi(*piid, out, { &IID_IMFByteStream });
     }
     HRESULT WINAPI GetCapabilities(DWORD *caps) override
     {
@@ -738,15 +841,15 @@ static void create_file_job(void *p)
     free(j->path);
     j->path = nullptr;
     IMFByteStream_ *drop = nullptr;
-    IMFAsyncResult_ *r;
-    {   /* once done is set, MFCancelCreateFile or MFEndCreateFile may free j: take r first */
+    /* j cannot be freed until j->done = true under create_lock, so taking a ref on j->r here is safe */
+    IMFAsyncResult_ *r = j->r;
+    r->AddRef();
+    {
         tt::ScopedLock l(create_lock);
-        j->done = true;
         if (j->cancelled) { drop = s; s = nullptr; hr = MF_E_OPERATION_CANCELLED_; }
         j->stream = s;
-        r = j->r;
-        r->AddRef();
         r->SetStatus(hr);
+        j->done = true;
     }
     if (drop) drop->Release();
     tt_mf_invoke(r);
@@ -918,17 +1021,17 @@ public:
     AVIOContext *io_ = nullptr;
     std::vector<SourceStream *> streams_;
     IMFPresentationDescriptor_ *pd_ = nullptr;
-    IMFAttributes_ *src_attrs_ = nullptr;
+    ComRef<IMFAttributes_> src_attrs_;
     tt::IUnknown *d3d_mgr_ = nullptr;
     tt_mf_ifaces::SourceExtState *ext_ = nullptr;
     bool demux_eof_ = false, rewind_ = false, worker_ = false, ended_ = false;
 
+    void grab_ref() { tt::Com<MediaSource, IOrigin>::AddRef(); }
     MediaSource() { self = this; }
     ~MediaSource()
     {
         for (auto *s : streams_) { s->clear(); s->Release(); }
         if (pd_) pd_->Release();
-        if (src_attrs_) src_attrs_->Release();
         if (d3d_mgr_) d3d_mgr_->Release();
         tt_mf_ifaces::delete_source_ext_state(ext_);
         tt_av_close(&fmt_, &io_);
@@ -1022,39 +1125,61 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        if (iid == tt_mf_ifaces::IID_IMFMediaSourceTopologyProvider ||
-            iid == tt_mf_ifaces::IID_IMFMetadataProvider) {
-            tt::ScopedLock l(lock_);
-            if (!ext_) ext_ = tt_mf_ifaces::new_source_ext_state(this, this);
-            return tt_mf_ifaces::qi_source_ext(ext_, iid, out);
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == tt_mf_ifaces::IID_IMFMediaSourceTopologyProvider ||
+            *piid == tt_mf_ifaces::IID_IMFMetadataProvider) {
+            tt_mf_ifaces::SourceExtState *ext = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                if (!ext_) ext_ = tt_mf_ifaces::new_source_ext_state(this, this);
+                ext = ext_;
+            }
+            return tt_mf_ifaces::qi_source_ext(ext, *piid, out);
         }
-        return qi(iid, out, { &IID_IMFMediaEventGenerator, &IID_IMFMediaSource, &tt_mf_ifaces::IID_IMFMediaSourceEx, &IID_TtMediaSource });
+        return qi(*piid, out, { &IID_IMFMediaEventGenerator, &IID_IMFMediaSource, &tt_mf_ifaces::IID_IMFMediaSourceEx, &IID_TtMediaSource });
     }
     HRESULT WINAPI GetSourceAttributes(IMFAttributes_ **attributes) override
     {
         if (!attributes || !tt_mem_writable(attributes, sizeof(*attributes))) return E_POINTER;
         *attributes = nullptr;
-        tt::ScopedLock l(lock_);
-        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
-        if (!src_attrs_) {
-            HRESULT hr = tt_mf_create_attributes(&src_attrs_);
-            if (hr < 0) return hr;
+        ComRef<IMFAttributes_> snap;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+            snap = src_attrs_;
         }
-        src_attrs_->AddRef();
-        *attributes = src_attrs_;
+        if (!snap) {
+            IMFAttributes_ *raw = nullptr;
+            HRESULT hr = tt_mf_create_attributes(&raw);
+            if (hr < 0) return hr;
+            ComRef<IMFAttributes_> made;
+            if (!ComRef<IMFAttributes_>::adopt(raw, made)) return E_OUTOFMEMORY;
+            {
+                tt::ScopedLock l(lock_);
+                if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+                if (!src_attrs_) src_attrs_.swap(made);
+                snap = src_attrs_;
+            }
+        }
+        *attributes = snap.export_ref();
         return S_OK;
     }
     HRESULT WINAPI GetStreamAttributes(DWORD streamid, IMFAttributes_ **attributes) override
     {
         if (!attributes || !tt_mem_writable(attributes, sizeof(*attributes))) return E_POINTER;
         *attributes = nullptr;
-        tt::ScopedLock l(lock_);
-        if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
-        SourceStream *s = by_id(streamid);
-        if (!s || !s->sd) return MF_E_INVALIDSTREAMNUMBER;
-        s->sd->AddRef();
-        *attributes = s->sd;
+        IMFStreamDescriptor_ *sd = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
+            SourceStream *s = by_id(streamid);
+            if (!s || !s->sd) return MF_E_INVALIDSTREAMNUMBER;
+            sd = s->sd;   /* immutable for the lifetime of MediaSource */
+        }
+        sd->AddRef();
+        *attributes = sd;
         return S_OK;
     }
     HRESULT WINAPI SetD3DManager(tt::IUnknown *manager) override
@@ -1255,7 +1380,7 @@ MediaSource *SourceStream::acquire_source()
 {
     tt::ScopedLock l(source_lock_);
     if (!source) return nullptr;
-    source->AddRef();
+    source->grab_ref();
     return source;
 }
 MediaSource *SourceStream::detach_source()
@@ -1278,6 +1403,8 @@ HRESULT WINAPI SourceStream::RequestSample(tt::IUnknown *token)
 {
     MediaSource *src = acquire_source();
     if (!src) return MF_E_SHUTDOWN;
+    if (token) token->AddRef();
+    bool pushed = false;
     HRESULT hr = S_OK;
     {
         tt::ScopedLock l(src->lock_);
@@ -1285,11 +1412,12 @@ HRESULT WINAPI SourceStream::RequestSample(tt::IUnknown *token)
         else if (!active || src->state_ == MediaSource::STOPPED) hr = MF_E_MEDIA_SOURCE_WRONGSTATE;
         else if (eos) hr = MF_E_END_OF_STREAM;
         else {
-            if (token) token->AddRef();
             requests.push_back(token);
+            pushed = true;
             src->kick();
         }
     }
+    if (token && !pushed) token->Release();
     src->Release();
     return hr;
 }
@@ -1327,12 +1455,12 @@ constexpr DWORD RES_DISABLE_LOCAL_PLUGINS = 0x40;
 
 struct LocalSchemeHandler {
     std::vector<WCHAR> scheme;   /* normalized without trailing ':' */
-    IMFActivate_ *activate;
+    ComRef<IMFActivate_> activate;
 };
 struct LocalByteStreamHandler {
     std::vector<WCHAR> ext;      /* e.g. ".foo" (may be empty) */
     std::vector<WCHAR> mime;     /* e.g. "video/x-foo" (may be empty) */
-    IMFActivate_ *activate;
+    ComRef<IMFActivate_> activate;
 };
 pthread_mutex_t local_handlers_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<LocalSchemeHandler> local_scheme_handlers;
@@ -1369,10 +1497,10 @@ public:
     HRESULT WINAPI GetParameters(DWORD *flags, DWORD *queue) override { (void)flags; (void)queue; return E_NOTIMPL; }
     HRESULT WINAPI Invoke(IMFAsyncResult_ *r) override
     {
+        if (r) r->AddRef();
         IMFAsyncResult_ *prev = nullptr;
         {
             tt::ScopedLock l(m_);
-            if (r) r->AddRef();
             prev = res_;
             res_ = r;
             done_ = true;
@@ -1455,7 +1583,7 @@ HRESULT try_local_bytestream_handlers(IMFByteStream_ *bs, const WCHAR *url, DWOR
         attrs->Release();
     }
 
-    std::vector<IMFActivate_ *> matches;
+    std::vector<ComRef<IMFActivate_>> matches;
     {
         tt::ScopedLock l(local_handlers_lock);
         for (size_t i = local_bytestream_handlers.size(); i-- > 0;) {
@@ -1466,7 +1594,7 @@ HRESULT try_local_bytestream_handlers(IMFByteStream_ *bs, const WCHAR *url, DWOR
                 if (wstr_ieq(h.ext.data(), h.ext.size(), ext, elen)) ok = true;
                 else if (elen > 1 && h.ext[0] != '.' && wstr_ieq(h.ext.data(), h.ext.size(), ext + 1, elen - 1)) ok = true;
             }
-            if (ok) { h.activate->AddRef(); matches.push_back(h.activate); }
+            if (ok) matches.push_back(h.activate);
         }
     }
 
@@ -1474,11 +1602,11 @@ HRESULT try_local_bytestream_handlers(IMFByteStream_ *bs, const WCHAR *url, DWOR
     bool have_pos = bs->GetCurrentPosition(&start_pos) >= 0;
     bool tried = false;
     HRESULT hr = MF_E_UNSUPPORTED_BYTESTREAM_TYPE;
-    for (IMFActivate_ *act : matches) {
+    for (const auto &act : matches) {
         if (hr < 0) {
             if (tried && have_pos) bs->SetCurrentPosition(start_pos);
             IMFByteStreamHandler_ *h = nullptr;
-            if (act->ActivateObject(IID_IMFByteStreamHandler, (void **)&h) >= 0 && h) {
+            if (act.get()->ActivateObject(IID_IMFByteStreamHandler, (void **)&h) >= 0 && h) {
                 tried = true;
                 SyncResolveCallback *cb = new SyncResolveCallback;
                 tt::IUnknown *cancel = nullptr;
@@ -1501,7 +1629,6 @@ HRESULT try_local_bytestream_handlers(IMFByteStream_ *bs, const WCHAR *url, DWOR
                 h->Release();
             }
         }
-        act->Release();
     }
     return hr;
 }
@@ -1515,23 +1642,21 @@ HRESULT try_local_scheme_handlers(const WCHAR *url, DWORD flags, tt::IUnknown *p
     size_t slen = 0;
     if (!extract_url_scheme(url, &scheme, &slen)) return MF_E_UNSUPPORTED_SCHEME;
 
-    std::vector<IMFActivate_ *> matches;
+    std::vector<ComRef<IMFActivate_>> matches;
     {
         tt::ScopedLock l(local_handlers_lock);
         for (size_t i = local_scheme_handlers.size(); i-- > 0;) {
             const auto &h = local_scheme_handlers[i];
-            if (wstr_ieq(h.scheme.data(), h.scheme.size(), scheme, slen)) {
-                h.activate->AddRef();
+            if (wstr_ieq(h.scheme.data(), h.scheme.size(), scheme, slen))
                 matches.push_back(h.activate);
-            }
         }
     }
 
     HRESULT hr = MF_E_UNSUPPORTED_SCHEME;
-    for (IMFActivate_ *act : matches) {
+    for (const auto &act : matches) {
         if (hr < 0) {
             IMFSchemeHandler_ *sh = nullptr;
-            if (act->ActivateObject(IID_IMFSchemeHandler, (void **)&sh) >= 0 && sh) {
+            if (act.get()->ActivateObject(IID_IMFSchemeHandler, (void **)&sh) >= 0 && sh) {
                 SyncResolveCallback *cb = new SyncResolveCallback;
                 tt::IUnknown *cancel = nullptr;
                 HRESULT bhr = sh->BeginCreateObject(url, flags, props, &cancel, cb, nullptr);
@@ -1564,7 +1689,6 @@ HRESULT try_local_scheme_handlers(const WCHAR *url, DWORD flags, tt::IUnknown *p
                 sh->Release();
             }
         }
-        act->Release();
     }
     return hr;
 }
@@ -1724,9 +1848,10 @@ static WINAPI HRESULT tt_MFRegisterLocalSchemeHandler(const WCHAR *scheme, IMFAc
     if (!scheme || !*scheme || !activate) return E_INVALIDARG;
     std::vector<WCHAR> norm = copy_wvec(scheme, true);
     if (norm.empty()) return E_INVALIDARG;
-    activate->AddRef();
+    ComRef<IMFActivate_> act;
+    if (!ComRef<IMFActivate_>::retain(activate, act)) return E_OUTOFMEMORY;
     tt::ScopedLock l(local_handlers_lock);
-    local_scheme_handlers.push_back({ std::move(norm), activate });
+    local_scheme_handlers.push_back({ std::move(norm), std::move(act) });
     return S_OK;
 }
 
@@ -1735,9 +1860,10 @@ static WINAPI HRESULT tt_MFRegisterLocalByteStreamHandler(const WCHAR *extension
     if (((!extension || !*extension) && (!mime || !*mime)) || !activate) return E_INVALIDARG;
     std::vector<WCHAR> e = copy_wvec(extension, false);
     std::vector<WCHAR> m = copy_wvec(mime, false);
-    activate->AddRef();
+    ComRef<IMFActivate_> act;
+    if (!ComRef<IMFActivate_>::retain(activate, act)) return E_OUTOFMEMORY;
     tt::ScopedLock l(local_handlers_lock);
-    local_bytestream_handlers.push_back({ std::move(e), std::move(m), activate });
+    local_bytestream_handlers.push_back({ std::move(e), std::move(m), std::move(act) });
     return S_OK;
 }
 
