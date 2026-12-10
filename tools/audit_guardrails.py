@@ -2014,6 +2014,53 @@ _LOCK_REF_TOK_RE = re.compile(
 )
 
 
+def _iter_under_lock(body: str, tok_re: re.Pattern):
+    """Yield token matches where group(5) fires while holding a ScopedLock or pthread_mutex_lock."""
+    depth = 0
+    # Each entry: [decl_depth, var_name, unlocked_at_depth_or_None]
+    scoped: List[List[object]] = []
+    mutex_lock_depth: Optional[int] = None
+    mutex_unlock_depth: Optional[int] = None
+    for tm in tok_re.finditer(body):
+        tok = tm.group(0)
+        if tok == "{":
+            depth += 1
+        elif tok == "}":
+            scoped = [s for s in scoped if int(s[0]) < depth]
+            for s in scoped:
+                if s[2] is not None and int(s[2]) >= depth:
+                    s[2] = None
+            if mutex_unlock_depth is not None and mutex_unlock_depth >= depth:
+                if mutex_lock_depth is not None and mutex_lock_depth < mutex_unlock_depth:
+                    mutex_unlock_depth = None
+                else:
+                    mutex_lock_depth = None
+                    mutex_unlock_depth = None
+            depth -= 1
+        elif tm.group(1):
+            scoped.append([depth, tm.group(1), None])
+        elif tm.group(2):
+            vname, op = tm.group(2), tm.group(3)
+            for s in reversed(scoped):
+                if s[1] == vname:
+                    s[2] = depth if op == "unlock" else None
+                    break
+        elif tm.group(4):
+            if tm.group(4) == "lock":
+                if mutex_lock_depth is None or mutex_unlock_depth is not None:
+                    mutex_lock_depth = depth
+                else:
+                    mutex_lock_depth = min(mutex_lock_depth, depth)
+                mutex_unlock_depth = None
+            else:
+                if mutex_lock_depth is not None and mutex_unlock_depth is None:
+                    mutex_unlock_depth = depth
+        else:
+            mutex_held = mutex_lock_depth is not None and mutex_unlock_depth is None
+            if mutex_held or any(s[2] is None for s in scoped):
+                yield tm
+
+
 def check_com_release_under_lock(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
     findings: List[Finding] = []
     for rel, _ in files:
@@ -2027,64 +2074,23 @@ def check_com_release_under_lock(files: Sequence[Tuple[str, str]], cache: "CodeC
             body = no_str[fn.body_start:fn.body_end]
             if not (_LOCK_FAST_RE.search(body) and _COM_REF_FAST_RE.search(body)):
                 continue
-            depth = 0
-            # Each entry: [decl_depth, var_name, unlocked_at_depth_or_None]
-            scoped: List[List[object]] = []
-            mutex_lock_depth: Optional[int] = None
-            mutex_unlock_depth: Optional[int] = None
-            for tm in _LOCK_REF_TOK_RE.finditer(body):
-                tok = tm.group(0)
-                if tok == "{":
-                    depth += 1
-                elif tok == "}":
-                    scoped = [s for s in scoped if int(s[0]) < depth]
-                    for s in scoped:
-                        if s[2] is not None and int(s[2]) >= depth:
-                            s[2] = None
-                    if mutex_unlock_depth is not None and mutex_unlock_depth >= depth:
-                        if mutex_lock_depth is not None and mutex_lock_depth < mutex_unlock_depth:
-                            mutex_unlock_depth = None
-                        else:
-                            mutex_lock_depth = None
-                            mutex_unlock_depth = None
-                    depth -= 1
-                elif tm.group(1):
-                    scoped.append([depth, tm.group(1), None])
-                elif tm.group(2):
-                    vname, op = tm.group(2), tm.group(3)
-                    for s in reversed(scoped):
-                        if s[1] == vname:
-                            s[2] = depth if op == "unlock" else None
-                            break
-                elif tm.group(4):
-                    if tm.group(4) == "lock":
-                        if mutex_lock_depth is None or mutex_unlock_depth is not None:
-                            mutex_lock_depth = depth
-                        else:
-                            mutex_lock_depth = min(mutex_lock_depth, depth)
-                        mutex_unlock_depth = None
-                    else:
-                        if mutex_lock_depth is not None and mutex_unlock_depth is None:
-                            mutex_unlock_depth = depth
-                else:
-                    obj, meth = tm.group(5), tm.group(6)
-                    if obj == "this" and meth == "AddRef":
-                        continue
-                    mutex_held = mutex_lock_depth is not None and mutex_unlock_depth is None
-                    if mutex_held or any(s[2] is None for s in scoped):
-                        qual = _qualify_func_name(no_str, fn)
-                        line = _line_no(no_str, fn.body_start + tm.start())
-                        findings.append(Finding(
-                            check="com-release-under-lock",
-                            path=rel,
-                            line=line,
-                            key=qual,
-                            message=(
-                                f"in `{qual}`: COM `{obj}->{meth}()` called while holding lock "
-                                "(drop lock before Release/AddRef to prevent re-entrancy deadlocks)"
-                            ),
-                        ))
-                        break
+            for tm in _iter_under_lock(body, _LOCK_REF_TOK_RE):
+                obj, meth = tm.group(5), tm.group(6)
+                if obj == "this" and meth == "AddRef":
+                    continue
+                qual = _qualify_func_name(no_str, fn)
+                line = _line_no(no_str, fn.body_start + tm.start())
+                findings.append(Finding(
+                    check="com-release-under-lock",
+                    path=rel,
+                    line=line,
+                    key=qual,
+                    message=(
+                        f"in `{qual}`: COM `{obj}->{meth}()` called while holding lock "
+                        "(drop lock before Release/AddRef to prevent re-entrancy deadlocks)"
+                    ),
+                ))
+                break
     return findings
 
 
@@ -2267,7 +2273,8 @@ _C19_OWNER_DISPATCHERS = frozenset((
     "tt_CallWindowProcW", "tt_CallWindowProcA",
 ))
 _C19_OWNER_GUARD_RE = re.compile(
-    r'->\s*tid\s*==|==\s*\w+->\s*tid\b|\bsame_input_queue\s*\(|\btt_cur_tid\s*\(|\bw\s*->\s*tid\b|\btt_thread_id\s*\('
+    r'->\s*thread\s*[!=]=|[!=]=\s*\w+->\s*thread\b|\btt_ensure_thread\s*\(|'
+    r'\bsame_input_queue\s*\(|->\s*tid\s*[!=]=|\bcurrent_tid\s*\(|\btt_thread_id\s*\('
 )
 _C19_LOCK_CALL_TOK_RE = re.compile(
     r'\{|\}|'
@@ -2349,64 +2356,24 @@ def check_xthread_wndproc_deadlock(files: Sequence[Tuple[str, str]], cache: "Cod
                         key=f"{qual}:call_wndproc",
                         message=(
                             f"in `{qual}`: direct `call_wndproc()` outside owner-thread dispatcher "
-                            "without owner-thread check (`->tid ==`, `same_input_queue`, `tt_cur_tid`)"
+                            "without owner-thread check (`w->thread == tt_ensure_thread()`, `same_input_queue`)"
                         ),
                     ))
 
             # (c) Blocking send_message / tt_SendMessage* / call_wndproc while holding a lock
             if has_lock and _LOCK_FAST_RE.search(body) and (_C19_SEND_CALL_RE.search(body) or _C19_CALL_WNDPROC_RE.search(body)):
-                depth = 0
-                scoped: List[List[object]] = []
-                mutex_lock_depth: Optional[int] = None
-                mutex_unlock_depth: Optional[int] = None
-                for tm in _C19_LOCK_CALL_TOK_RE.finditer(body):
-                    tok = tm.group(0)
-                    if tok == "{":
-                        depth += 1
-                    elif tok == "}":
-                        scoped = [s for s in scoped if int(s[0]) < depth]
-                        for s in scoped:
-                            if s[2] is not None and int(s[2]) >= depth:
-                                s[2] = None
-                        if mutex_unlock_depth is not None and mutex_unlock_depth >= depth:
-                            if mutex_lock_depth is not None and mutex_lock_depth < mutex_unlock_depth:
-                                mutex_unlock_depth = None
-                            else:
-                                mutex_lock_depth = None
-                                mutex_unlock_depth = None
-                        depth -= 1
-                    elif tm.group(1):
-                        scoped.append([depth, tm.group(1), None])
-                    elif tm.group(2):
-                        vname, op = tm.group(2), tm.group(3)
-                        for s in reversed(scoped):
-                            if s[1] == vname:
-                                s[2] = depth if op == "unlock" else None
-                                break
-                    elif tm.group(4):
-                        if tm.group(4) == "lock":
-                            if mutex_lock_depth is None or mutex_unlock_depth is not None:
-                                mutex_lock_depth = depth
-                            else:
-                                mutex_lock_depth = min(mutex_lock_depth, depth)
-                            mutex_unlock_depth = None
-                        else:
-                            if mutex_lock_depth is not None and mutex_unlock_depth is None:
-                                mutex_unlock_depth = depth
-                    elif tm.group(5):
-                        mutex_held = mutex_lock_depth is not None and mutex_unlock_depth is None
-                        if mutex_held or any(s[2] is None for s in scoped):
-                            findings.append(Finding(
-                                check="xthread-wndproc-deadlock",
-                                path=rel,
-                                line=_line_no(no_str, fn.body_start + tm.start()),
-                                key=f"{qual}:under_lock",
-                                message=(
-                                    f"in `{qual}`: blocking `{tm.group(5)}()` called while holding lock "
-                                    "(drop lock before calling into WndProc to prevent cross-thread deadlock)"
-                                ),
-                            ))
-                            break
+                for tm in _iter_under_lock(body, _C19_LOCK_CALL_TOK_RE):
+                    findings.append(Finding(
+                        check="xthread-wndproc-deadlock",
+                        path=rel,
+                        line=_line_no(no_str, fn.body_start + tm.start()),
+                        key=f"{qual}:under_lock",
+                        message=(
+                            f"in `{qual}`: blocking `{tm.group(5)}()` called while holding lock "
+                            "(drop lock before calling into WndProc to prevent cross-thread deadlock)"
+                        ),
+                    ))
+                    break
     return findings
 
 
@@ -2455,7 +2422,8 @@ def _c20_zero_re(pn: str) -> re.Pattern:
     return re.compile(
         rf'(?<!\w)\*\s*{pn}\s*=(?!=)\s*(?:nullptr|NULL|0|VK_NULL_HANDLE|\{{\s*\}}|\([^;]*\)\s*(?:nullptr|NULL|0))|'
         rf'\bmemset\s*\(\s*{pn}\s*,\s*0\b|'
-        rf'\b(?:probe_qi_args|safe_qi_single|qi_probe|zero_out|tt_zero_out)\s*\([^;{{}}]*\b{pn}\b'
+        rf'\b(?:wr_ptr|tt_poke_ptr)\s*\(\s*{pn}\s*,\s*(?:nullptr|NULL|0|VK_NULL_HANDLE)\b|'
+        rf'\b(?:probe_qi_args|safe_qi_single|qi_probe|probe_out_ptr|zero_out|tt_zero_out)\s*\([^;{{}}]*\b{pn}\b'
     )
 
 
@@ -2590,7 +2558,7 @@ def check_com_outparam_stale_on_fail(files: Sequence[Tuple[str, str]], cache: "C
 # Check 21: Unprobed user-mode out-param writes in tt_Nt* / tt_Zw*
 # ---------------------------------------------------------------------------
 
-_C21_NT_FN_RE = re.compile(r'^(?:tt_)?(?:Nt|Zw)[A-Z]\w*$')
+_C21_NT_FN_RE = re.compile(r'^tt_(?:Nt|Zw)[A-Z]\w*$')
 _C21_OUT_PTR_PARAM_RE = re.compile(
     r'(?:\*|\bP(?:VOID|BYTE|CHAR|UCHAR|WCHAR|WORD|DWORD|BOOL|INT|UINT|LONG|ULONG|'
     r'LONGLONG|ULONGLONG|DWORD_PTR|UINT_PTR|SIZE_T|HANDLE|LARGE_INTEGER|ULARGE_INTEGER|'
@@ -2642,7 +2610,7 @@ def check_unprobed_nt_outparam(files: Sequence[Tuple[str, str]], cache: "CodeCac
         has_wr_helper = bool(_C21_LOCAL_WR_DEF_RE.search(no_str))
         for fn in cache.functions(rel):
             bare = fn.name.split("::")[-1]
-            if not _C21_NT_FN_RE.match(bare) or not bare.startswith(("tt_Nt", "tt_Zw")):
+            if not _C21_NT_FN_RE.match(bare):
                 continue
             if "*" not in fn.params and "P" not in fn.params:
                 continue
@@ -2703,11 +2671,8 @@ def check_unprobed_nt_outparam(files: Sequence[Tuple[str, str]], cache: "CodeCac
 # Check 22: OVERLAPPED->Internal ordering & non-atomic completion stores
 # ---------------------------------------------------------------------------
 
-_C22_ASYNC_FILES = frozenset((
-    "src/file.cpp", "src/pipe.cpp", "src/iocp.cpp", "src/uring.cpp", "src/iphlpapi.cpp",
-))
 _C22_PENDING_VAL_RE = re.compile(
-    r'\b(?:0x0*103|259|ST_PENDING|S_PENDING|STATUS_PENDING|WSAEINPROGRESS|WSA_IO_PENDING)\b'
+    r'\b(?:0x0*103|259|ST_PENDING_?|S_PENDING|STATUS_PENDING|WSAEINPROGRESS|WSA_IO_PENDING)\b'
 )
 _C22_INTERNAL_STORE_RE = re.compile(
     r'__atomic_store_n\s*\(\s*&\s*([A-Za-z_][\w.>-]*)\s*->\s*Internal\s*,\s*([^,]+),|'
@@ -2718,14 +2683,10 @@ _C22_INTERNAL_HIGH_RE = re.compile(
 )
 
 
-def _c22_is_async_file(rel: str) -> bool:
-    return rel in _C22_ASYNC_FILES or (rel.startswith("src/ws2_32") and rel.endswith(".cpp"))
-
-
 def check_overlapped_pending_leak(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
     findings: List[Finding] = []
     for rel, _ in files:
-        if not _c22_is_async_file(rel):
+        if not rel.endswith(".cpp") or not rel.startswith("src/"):
             continue
         raw = cache.raw(rel)
         if "->Internal" not in raw:
@@ -2786,6 +2747,7 @@ _C23_CLOBBER_CALLS = frozenset((
     "close", "free", "munmap", "unlink", "TT_TRACE", "tt_log", "snprintf",
 ))
 _C23_PRIMARY_SYS_CALLS = frozenset(("close", "unlink", "munmap"))
+_C23_ERRNO_RE = re.compile(r'(?<!\.)(?<!->)\berrno\b')
 _C23_TOK_RE = re.compile(
     r'\b(else|case|default)\b|'
     r'\b(return|break|continue|goto)\b|'
@@ -2866,10 +2828,7 @@ def check_errno_after_cleanup(files: Sequence[Tuple[str, str]], cache: "CodeCach
                             if pre_c and pre_c[-1] not in ("{", "}", ";", ")"):
                                 last_clobber = None
                                 continue
-                            if pre_c.endswith("("):
-                                last_clobber = None
-                                continue
-                        if "errno" in inner and last_clobber is not None:
+                        if _C23_ERRNO_RE.search(inner) and last_clobber is not None:
                             qual = _qualify_func_name(no_str, fn)
                             findings.append(Finding(
                                 check="errno-after-cleanup",
@@ -3297,7 +3256,7 @@ def run_self_test() -> int:
                'static void good_notify(HWND h) { send_notify(h, WM_CAPTURECHANGED, 0, 0); }\n'
                'static void good_destroy_clip(HWND h) { send_message(h, WM_DESTROYCLIPBOARD, 0, 0); send_message(h, 0x0307, 0, 0); }\n'
                'static LRESULT tt_SendMessageW(HWND h, UINT m, WPARAM w, LPARAM l) { return send_message(h, WM_KILLFOCUS, w, l); }\n'
-               'static void good_owner_cw(tt_window *w) { if (w->tid == tt_cur_tid()) call_wndproc(w, 0x0005, 0, 0); }\n'
+               'static void good_owner_cw(tt_window *w) { if (w->thread == tt_ensure_thread()) call_wndproc(w, 0x0005, 0, 0); }\n'
                'static void dispatch_message(tt_window *w) { call_wndproc(w, 0x0005, 0, 0); }\n'
                'static void good_drop_lock_send(pthread_mutex_t *mu, HWND h) {\n'
                '    { tt::ScopedLock lk(*mu); }\n'
@@ -3311,6 +3270,19 @@ def run_self_test() -> int:
                '        const GUID *piid = tt_refiid_ptr(iid);\n'
                '        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;\n'
                '        return E_NOINTERFACE;\n'
+               '    }\n'
+               '    HRESULT WINAPI CreateWithWrPtr(int ok, void **out) {\n'
+               '        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;\n'
+               '        wr_ptr(out, nullptr);\n'
+               '        if (!ok) return E_INVALIDARG;\n'
+               '        wr_ptr(out, this);\n'
+               '        return S_OK;\n'
+               '    }\n'
+               '    HRESULT WINAPI GetWithProbeOut(int ok, void **out) {\n'
+               '        if (!probe_out_ptr((void **)out)) return E_POINTER;\n'
+               '        if (!ok) return E_INVALIDARG;\n'
+               '        *out = this;\n'
+               '        return S_OK;\n'
                '    }\n'
                '    HRESULT WINAPI CreateThing(int ok, void **out) {\n'
                '        if (!out) return E_POINTER;\n'
@@ -3339,9 +3311,10 @@ def run_self_test() -> int:
                '}\n'
                'static int good_errno_saved(const char *p, int fd) {\n'
                '    int r = mkdir(p, 0755);\n'
-               '    int e = errno;\n'
+               '    int saved_errno = errno;\n'
                '    close(fd);\n'
-               '    return r ? e : 0;\n'
+               '    tt_log("err=%d win=%u\\n", saved_errno, tt_errno_to_win(saved_errno));\n'
+               '    return r ? saved_errno : 0;\n'
                '}\n'
                'static int good_errno_primary_unlink(const char *p) {\n'
                '    if (unlink(p) != 0) return errno;\n'
