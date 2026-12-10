@@ -6,6 +6,7 @@
 #include <objbase.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <limits.h>
 #include <string.h>
 
 static int fails = 0;
@@ -57,6 +58,22 @@ static HRESULT CALLBACK dpa_load_cb(DPASTREAMINFO *info, IStream *stm, void *pv)
     return IStream_Read(stm, &info->pvItem, sizeof(void *), NULL);
 }
 
+static int g_dpa_skip_seen[4];
+static int g_dpa_skip_calls = 0;
+static HRESULT CALLBACK dpa_load_skip_cb(DPASTREAMINFO *info, IStream *stm, void *pv)
+{
+    (void)pv;
+    int pos = -1;
+    void *val = NULL;
+    if (FAILED(IStream_Read(stm, &pos, sizeof(int), NULL))) return E_FAIL;
+    if (FAILED(IStream_Read(stm, &val, sizeof(void *), NULL))) return E_FAIL;
+    if (g_dpa_skip_calls < 4) g_dpa_skip_seen[g_dpa_skip_calls] = info->iPos;
+    g_dpa_skip_calls++;
+    if (pos == 1) return S_FALSE;
+    info->pvItem = val;
+    return S_OK;
+}
+
 static void test_dpa(HMODULE hcc)
 {
     typedef HDPA (WINAPI *f_create)(int);
@@ -101,7 +118,7 @@ static void test_dpa(HMODULE hcc)
         HeapDestroy(hHeap);
     }
 
-    /* Invalid args */
+    /* Invalid args & bad DPA pointer probe (L1) */
     CHECK(pLoad(NULL, dpa_load_cb, NULL, NULL) == E_INVALIDARG, "DPA_LoadStream NULL args -> E_INVALIDARG");
     CHECK(pSave(NULL, dpa_save_cb, NULL, NULL) == E_INVALIDARG, "DPA_SaveStream NULL args -> E_INVALIDARG");
 
@@ -109,6 +126,7 @@ static void test_dpa(HMODULE hcc)
     HRESULT hr = CreateStreamOnHGlobal(NULL, TRUE, &stm);
     CHECK(hr == S_OK && stm != NULL, "CreateStreamOnHGlobal");
     if (!stm) return;
+    CHECK(pSave((HDPA)(ULONG_PTR)0x1234, dpa_save_cb, stm, NULL) == E_INVALIDARG, "DPA_SaveStream bad HDPA -> E_INVALIDARG");
 
     /* Truncated header -> E_FAIL + seek reset */
     BYTE short_hdr[11] = { 0 };
@@ -145,6 +163,16 @@ static void test_dpa(HMODULE hcc)
             CHECK(pGet(out, i) == (void *)(ULONG_PTR)(0x100 + i), "DPA_LoadStream item value matches");
         pDestroy(out);
     }
+
+    /* S_FALSE skip keeps info.iPos equal to inserted DPA index d->count (L1) */
+    IStream_Seek(stm, z, STREAM_SEEK_SET, NULL);
+    g_dpa_skip_calls = 0;
+    memset(g_dpa_skip_seen, -1, sizeof(g_dpa_skip_seen));
+    out = NULL;
+    CHECK(pLoad(&out, dpa_load_skip_cb, stm, NULL) == S_FALSE && out != NULL, "DPA_LoadStream S_FALSE skip");
+    CHECK(g_dpa_skip_seen[0] == 0 && g_dpa_skip_seen[1] == 1 && g_dpa_skip_seen[2] == 1 && g_dpa_skip_seen[3] == 2,
+          "DPA_LoadStream info.iPos tracks d->count across S_FALSE skips");
+    if (out) pDestroy(out);
     IStream_Release(stm);
 }
 
@@ -275,14 +303,37 @@ static void test_imagelist_colortable(HMODULE hcc)
     }
 }
 
+static int g_mru_bin_null_seen = 0;
+static int g_mru_bin_calls = 0;
+static int CALLBACK mru_bin_nonnull_cmp(const void *a, const void *b, UINT cb)
+{
+    g_mru_bin_calls++;
+    if (!a || !b) g_mru_bin_null_seen++;
+    return cb ? memcmp(a, b, cb) : 0;
+}
+
+static HANDLE g_mru_reent_h = NULL;
+static BOOL (WINAPI *g_mru_reent_del)(HANDLE, int) = NULL;
+static int g_mru_reent_deleted = 0;
+static int CALLBACK mru_reent_cmp(LPCSTR a, LPCSTR b)
+{
+    if (!g_mru_reent_deleted && g_mru_reent_h && g_mru_reent_del) {
+        g_mru_reent_deleted = 1;
+        g_mru_reent_del(g_mru_reent_h, 0);
+    }
+    return lstrcmpiA(a, b);
+}
+
 static void test_mru(HMODULE hcc)
 {
     typedef HANDLE (WINAPI *f_createA)(MY_MRUINFOA *);
     typedef HANDLE (WINAPI *f_createW)(MY_MRUINFOW *);
+    typedef HANDLE (WINAPI *f_createLazyA)(MY_MRUINFOA *, DWORD, DWORD, DWORD);
     typedef HANDLE (WINAPI *f_createLazyW)(MY_MRUINFOW *, DWORD, DWORD, DWORD);
     typedef void (WINAPI *f_free)(HANDLE);
     typedef int (WINAPI *f_addA)(HANDLE, LPCSTR);
     typedef int (WINAPI *f_enumA)(HANDLE, int, void *, UINT);
+    typedef int (WINAPI *f_enumW)(HANDLE, int, void *, UINT);
     typedef int (WINAPI *f_findA)(HANDLE, LPCSTR, int *);
     typedef BOOL (WINAPI *f_del)(HANDLE, int);
     typedef int (WINAPI *f_addD)(HANDLE, const void *, UINT);
@@ -294,15 +345,18 @@ static void test_mru(HMODULE hcc)
     f_enumA pEnumA = (f_enumA)(void *)GetProcAddress(hcc, (LPCSTR)154);
     f_findA pFindA = (f_findA)(void *)GetProcAddress(hcc, (LPCSTR)155);
     f_del pDel = (f_del)(void *)GetProcAddress(hcc, (LPCSTR)156);
+    f_createLazyA pLazyA = (f_createLazyA)(void *)GetProcAddress(hcc, (LPCSTR)157);
     f_addD pAddD = (f_addD)(void *)GetProcAddress(hcc, (LPCSTR)167);
     f_findD pFindD = (f_findD)(void *)GetProcAddress(hcc, (LPCSTR)169);
     f_createW pCreateW = (f_createW)(void *)GetProcAddress(hcc, (LPCSTR)400);
+    f_enumW pEnumW = (f_enumW)(void *)GetProcAddress(hcc, (LPCSTR)403);
     f_createLazyW pLazyW = (f_createLazyW)(void *)GetProcAddress(hcc, (LPCSTR)404);
 
-    CHECK(pCreateA && pFree && pAddA && pEnumA && pFindA && pDel && pAddD && pFindD && pCreateW && pLazyW, "All MRU ordinals exported");
+    CHECK(pCreateA && pFree && pAddA && pEnumA && pFindA && pDel && pLazyA && pAddD && pFindD && pCreateW && pEnumW && pLazyW, "All MRU ordinals exported (including #157/#404)");
     CHECK((void *)GetProcAddress(hcc, "CreateMRUListW") == (void *)pCreateW, "CreateMRUListW named == #400");
+    CHECK(GetProcAddress(hcc, "CreateMRUListLazyA") == NULL, "CreateMRUListLazyA ordinal-only");
     CHECK(GetProcAddress(hcc, "CreateMRUListLazyW") == NULL, "CreateMRUListLazyW ordinal-only");
-    if (!pCreateA || !pFree || !pAddA || !pEnumA || !pCreateW) return;
+    if (!pCreateA || !pFree || !pAddA || !pEnumA || !pCreateW || !pEnumW) return;
 
     pFree(NULL);
     CHECK(pFindD(NULL, NULL, 0, NULL) == -1, "FindMRUData(NULL) == -1");
@@ -341,9 +395,90 @@ static void test_mru(HMODULE hcc)
     CHECK(hmw != NULL, "CreateMRUListW cbSize=0 succeeds");
     if (hmw) pFree(hmw);
 
+    /* H1: #157/#404 ordinal-only entry points are callable */
+    if (pLazyA) {
+        MY_MRUINFOA mil = { sizeof(mil), 2, 0, hk, "SubLazyA", NULL };
+        HANDLE hl = pLazyA(&mil, 0, 0, 0);
+        CHECK(hl != NULL, "CreateMRUListLazyA (#157) callable");
+        if (hl) pFree(hl);
+    }
+    if (pLazyW) {
+        MY_MRUINFOW milw = { sizeof(milw), 2, 0, hk, L"SubLazyW", NULL };
+        HANDLE hlw = pLazyW(&milw, 0, 0, 0);
+        CHECK(hlw != NULL, "CreateMRUListLazyW (#404) callable");
+        if (hlw) pFree(hlw);
+    }
+
+    /* H3: Odd-sized REG_SZ MRU values in registry must not heap over-read */
+    HKEY hodd = NULL;
+    if (RegCreateKeyExW(hk, L"SubOdd", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hodd, NULL) == ERROR_SUCCESS) {
+        const WCHAR ord[] = L"ab";
+        const BYTE val_a[3] = { 'X', 0, 0 };
+        const BYTE val_b[3] = { 'A', 0, 'B' };
+        RegSetValueExW(hodd, L"MRUList", 0, REG_SZ, (const BYTE *)ord, sizeof(ord));
+        RegSetValueExW(hodd, L"a", 0, REG_SZ, val_a, sizeof(val_a));
+        RegSetValueExW(hodd, L"b", 0, REG_SZ, val_b, sizeof(val_b));
+        RegCloseKey(hodd);
+
+        MY_MRUINFOW mio = { sizeof(mio), 4, 0, hk, L"SubOdd", NULL };
+        HANDLE hmo = pCreateW(&mio);
+        CHECK(hmo != NULL, "CreateMRUListW loads odd-sized REG_SZ safely");
+        if (hmo) {
+            WCHAR wbuf[16] = { 0 };
+            CHECK(pEnumW(hmo, -1, NULL, 0) == 2, "Odd REG_SZ MRU has 2 items");
+            CHECK(pEnumW(hmo, 0, wbuf, 16) == 1 && wbuf[0] == L'X' && wbuf[1] == 0, "Odd REG_SZ {'X',0,0} reads as L\"X\"");
+            CHECK(pEnumW(hmo, 1, wbuf, 16) == 2 && wbuf[0] == L'A' && wbuf[1] == L'B' && wbuf[2] == 0, "Odd REG_SZ {'A',0,'B'} padded & NUL-terminated");
+            pFree(hmo);
+        }
+    }
+
+    /* H2: Re-entrant comparator deleting matched slot during AddMRUStringA must not corrupt order */
+    {
+        MY_MRUINFOA mir = { sizeof(mir), 2, 0, hk, "SubReent", mru_reent_cmp };
+        g_mru_reent_h = NULL;
+        g_mru_reent_del = pDel;
+        g_mru_reent_deleted = 0;
+        HANDLE hmr = pCreateA(&mir);
+        CHECK(hmr != NULL, "CreateMRUListA re-entrant test");
+        if (hmr) {
+            CHECK(pAddA(hmr, "First") == 0, "Re-entrant MRU add First");
+            g_mru_reent_h = hmr;
+            int s = pAddA(hmr, "First");
+            g_mru_reent_h = NULL;
+            char out[32] = "";
+            CHECK(s >= 0 && g_mru_reent_deleted == 1, "Re-entrant comparator deleted slot 0 during Add");
+            CHECK(pEnumA(hmr, -1, NULL, 0) == 1 && pEnumA(hmr, 0, out, sizeof(out)) == 5 && strcmp(out, "First") == 0,
+                  "Re-entrant MRU remains consistent with 1 valid item");
+            pFree(hmr);
+        }
+    }
+
+    /* M3: Binary MRU huge cbData rejected cleanly & cbData==0 passes non-NULL pointers to comparator */
+    {
+        MY_MRUINFOA mib = { sizeof(mib), 4, 1 /* MRU_BINARY */, hk, "SubBin", (int (CALLBACK *)(LPCSTR, LPCSTR))(void *)mru_bin_nonnull_cmp };
+        HANDLE hmb = pCreateA(&mib);
+        CHECK(hmb != NULL, "CreateMRUListA binary");
+        if (hmb) {
+            BYTE dummy[4] = { 1, 2, 3, 4 };
+            CHECK(pAddD(hmb, dummy, 0x7fffffffu) == -1, "AddMRUData rejects huge cbData without OOM abort");
+            CHECK(pFindD(hmb, dummy, 0x7fffffffu, NULL) == -1, "FindMRUData rejects huge cbData without OOM abort");
+            g_mru_bin_null_seen = 0;
+            g_mru_bin_calls = 0;
+            CHECK(pAddD(hmb, dummy, 0) == 0, "AddMRUData(cbData=0) succeeds");
+            CHECK(pFindD(hmb, dummy, 0, NULL) == 0, "FindMRUData(cbData=0) matches");
+            CHECK(g_mru_bin_calls > 0 && g_mru_bin_null_seen == 0, "Binary MRU comparator never receives NULL pointer when cbData==0");
+            pFree(hmb);
+        }
+    }
+
     RegCloseKey(hk);
     RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\TitaniaTest602MRU\\SubA");
     RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\TitaniaTest602MRU\\SubW");
+    RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\TitaniaTest602MRU\\SubLazyA");
+    RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\TitaniaTest602MRU\\SubLazyW");
+    RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\TitaniaTest602MRU\\SubOdd");
+    RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\TitaniaTest602MRU\\SubReent");
+    RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\TitaniaTest602MRU\\SubBin");
     RegDeleteKeyA(HKEY_CURRENT_USER, "Software\\TitaniaTest602MRU");
 }
 
@@ -371,6 +506,12 @@ static void test_edit_gethandle(void)
         SendMessageA(hm, WM_GETTEXT, sizeof(out), (LPARAM)out);
         CHECK(strcmp(out, "9234") == 0, "Direct edit of LocalLock buffer reflected in WM_GETTEXT");
         LocalFree(h1);
+        /* H5: Allocate another handle & send WM_GETTEXT before EM_SETHANDLE (must not UAF or double-free) */
+        HLOCAL h_other = LocalAlloc(LMEM_MOVEABLE | LMEM_ZEROINIT, 32);
+        CHECK(h_other != NULL, "LocalAlloc after freeing EM_GETHANDLE");
+        out[0] = 0;
+        SendMessageA(hm, WM_GETTEXT, sizeof(out), (LPARAM)out);
+        CHECK(strcmp(out, "9234") == 0, "WM_GETTEXT after LocalFree(h1) stays safe");
 
         HLOCAL h2 = LocalAlloc(LMEM_MOVEABLE | LMEM_ZEROINIT, 32);
         char *p2 = (char *)LocalLock(h2);
@@ -380,8 +521,19 @@ static void test_edit_gethandle(void)
         out[0] = 0;
         SendMessageA(hm, WM_GETTEXT, sizeof(out), (LPARAM)out);
         CHECK(strcmp(out, "replaced") == 0, "EM_SETHANDLE updates text");
+        if (h_other) CHECK(LocalFree(h_other) == NULL, "EM_SETHANDLE did not double-free caller handle");
     }
     DestroyWindow(hm);
+
+    /* H5: Read-only EM_GETHANDLE without EM_SETHANDLE must be freed on DestroyWindow (no leak) */
+    HWND hro = CreateWindowExA(0, "Edit", "readonly", WS_POPUP | ES_MULTILINE, 0, 0, 100, 50, NULL, NULL, NULL, NULL);
+    CHECK(hro != NULL, "Create read-only EM_GETHANDLE Edit");
+    if (hro) {
+        HLOCAL hr = (HLOCAL)SendMessageA(hro, EM_GETHANDLE, 0, 0);
+        CHECK(hr != NULL && LocalSize(hr) > 0, "Read-only EM_GETHANDLE valid before destroy");
+        DestroyWindow(hro);
+        if (hr) CHECK(LocalSize(hr) == 0, "WM_NCDESTROY frees EM_GETHANDLE buffer (no leak)");
+    }
 }
 
 static void test_static_32bpp_premult(void)
@@ -405,6 +557,14 @@ static void test_static_32bpp_premult(void)
             if (bm.bmBits) {
                 const BYTE *b = (const BYTE *)bm.bmBits;
                 CHECK(b[0] == 0x05 && b[1] == 0x09 && b[2] == 0x0e && b[3] == 0x44, "Premultiplied BGRA == 05 09 0e 44");
+            }
+            /* M1: Re-passing the same premultiplied HBITMAP to STM_SETIMAGE must not double-premultiply */
+            HBITMAP prev2 = (HBITMAP)SendMessageW(hs, STM_SETIMAGE, IMAGE_BITMAP, (LPARAM)cur);
+            HBITMAP cur2 = (HBITMAP)SendMessageW(hs, STM_GETIMAGE, IMAGE_BITMAP, 0);
+            CHECK(prev2 == cur && cur2 == cur, "STM_SETIMAGE with same premultiplied HBITMAP short-circuits");
+            if (bm.bmBits) {
+                const BYTE *b = (const BYTE *)bm.bmBits;
+                CHECK(b[0] == 0x05 && b[1] == 0x09 && b[2] == 0x0e && b[3] == 0x44, "Same-bitmap STM_SETIMAGE does not double-premultiply");
             }
         }
         DeleteObject(ddb);
@@ -500,6 +660,23 @@ static void test_tab_ownerdraw_extra(void)
         CHECK(ti.lParam == lp, "TCM_GETITEMA preserves high byte");
         DestroyWindow(ht);
     }
+
+    /* Case 4 (H4): extra == 0 must not overwrite past TCITEMHEADER on out-of-range TCM_GETITEM */
+    ht = CreateWindowExA(0, WC_TABCONTROLA, "", WS_CHILD | TCS_FIXEDWIDTH, 0, 0, 200, 80, par, NULL, NULL, NULL);
+    if (ht) {
+        CHECK(SendMessageA(ht, TCM_SETITEMEXTRA, 0, 0) == TRUE, "TCM_SETITEMEXTRA(0)");
+        struct { TCITEMHEADERA h; DWORD guard; } hdr;
+        memset(&hdr, 0, sizeof(hdr));
+        hdr.h.mask = TCIF_PARAM | TCIF_IMAGE;
+        hdr.h.iImage = 7;
+        hdr.guard = 0xCAFEBABEu;
+        CHECK(SendMessageA(ht, TCM_GETITEMA, 99, (LPARAM)&hdr) == FALSE, "Out-of-range TCM_GETITEMA returns FALSE");
+        CHECK(hdr.h.iImage == 0 && hdr.guard == 0xCAFEBABEu, "TCM_GETITEMA with extra==0 does not overwrite past TCITEMHEADER");
+        CHECK(SendMessageA(ht, TCM_INSERTITEMA, 0, (LPARAM)0x1234) == -1, "TCM_INSERTITEMA probes invalid pointer");
+        CHECK(SendMessageA(ht, TCM_GETITEMA, 0, (LPARAM)0x1234) == FALSE, "TCM_GETITEMA probes invalid pointer");
+        CHECK(SendMessageA(ht, TCM_SETITEMA, 0, (LPARAM)0x1234) == FALSE, "TCM_SETITEMA probes invalid pointer");
+        DestroyWindow(ht);
+    }
     DestroyWindow(par);
 }
 
@@ -566,6 +743,48 @@ static void test_monthcal(void)
         SendMessageA(hm, WM_LBUTTONUP, 0, MAKELPARAM(hi.pt.x, hi.pt.y));
         CHECK(g_mcn_selchange == 1 && g_mcn_select == 1, "Single-select LBUTTONUP sends MCN_SELCHANGE + MCN_SELECT");
     }
+
+    /* M2: Bad caller pointers across MCM_* must fail safely without crashing */
+    CHECK(SendMessageA(hm, MCM_HITTEST, 0, (LPARAM)0x1234) == MCHT_NOWHERE, "MCM_HITTEST bad ptr -> MCHT_NOWHERE");
+    CHECK(SendMessageA(hm, MCM_GETCURSEL, 0, (LPARAM)0x1234) == FALSE, "MCM_GETCURSEL bad ptr -> FALSE");
+    CHECK(SendMessageA(hm, MCM_SETCURSEL, 0, (LPARAM)0x1234) == FALSE, "MCM_SETCURSEL bad ptr -> FALSE");
+    CHECK(SendMessageA(hm, MCM_SETDAYSTATE, 3, (LPARAM)0x1234) == FALSE, "MCM_SETDAYSTATE bad ptr -> FALSE");
+    CHECK(SendMessageA(hm, MCM_GETMINREQRECT, 0, (LPARAM)0x1234) == FALSE, "MCM_GETMINREQRECT bad ptr -> FALSE");
+    CHECK(SendMessageA(hm, MCM_GETTODAY, 0, (LPARAM)0x1234) == FALSE, "MCM_GETTODAY bad ptr -> FALSE");
+    CHECK(SendMessageA(hm, MCM_SETTODAY, 0, (LPARAM)0x1234) == 0, "MCM_SETTODAY bad ptr safe");
+    CHECK(SendMessageA(hm, MCM_GETRANGE, 0, (LPARAM)0x1234) == 0, "MCM_GETRANGE bad ptr safe");
+    CHECK(SendMessageA(hm, MCM_SETRANGE, GDTR_MIN, (LPARAM)0x1234) == FALSE, "MCM_SETRANGE bad ptr -> FALSE");
+    CHECK(SendMessageA(hm, MCM_SIZERECTTOMIN, 0, (LPARAM)0x1234) == 0, "MCM_SIZERECTTOMIN bad ptr safe");
+#ifdef _WIN64
+    /* M2: 64-bit WPARAM must not truncate to (int)3 in MCM_SETDAYSTATE */
+    CHECK(SendMessageA(hm, MCM_SETDAYSTATE, ((WPARAM)1 << 32) | 3u, (LPARAM)states) == FALSE,
+          "MCM_SETDAYSTATE rejects 64-bit wp with high bits set");
+#endif
+    /* M2: MCM_SETFIRSTDAYOFWEEK must not 16-bit truncate 32768 to negative */
+    SendMessageA(hm, MCM_SETFIRSTDAYOFWEEK, 0, 32768);
+    LRESULT fdow = SendMessageA(hm, MCM_GETFIRSTDAYOFWEEK, 0, 0);
+    CHECK(LOWORD(fdow) == (32768 % 7) && HIWORD(fdow) == 1, "MCM_SETFIRSTDAYOFWEEK(32768) does not truncate to negative");
+
+    /* M2 + L3: Extreme month delta on title button navigation clamps cleanly without signed overflow */
+    SendMessageA(hm, MCM_SETMONTHDELTA, (WPARAM)INT_MAX, 0);
+    SendMessageA(hm, WM_LBUTTONDOWN, 0, MAKELPARAM(r.right - 8, 8));
+    SYSTEMTIME mr[2] = { { 0 }, { 0 } };
+    SendMessageA(hm, MCM_GETMONTHRANGE, GMR_VISIBLE, (LPARAM)mr);
+    CHECK(mr[0].wYear == 9999 && mr[0].wMonth == 12, "add_months INT_MAX delta clamps to 9999-12");
+    SendMessageA(hm, MCM_SETMONTHDELTA, (WPARAM)INT_MAX, 0);
+    SendMessageA(hm, WM_LBUTTONDOWN, 0, MAKELPARAM(8, 8));
+    SendMessageA(hm, MCM_GETMONTHRANGE, GMR_VISIBLE, (LPARAM)mr);
+    CHECK(mr[0].wYear == 1601 && mr[0].wMonth == 1, "add_months -INT_MAX delta clamps to 1601-01");
+
+    /* L3: MCM_SETRANGE enforced by MCM_SETCURSEL (except setting equal to current) */
+    SYSTEMTIME sel_d = { 0 }; sel_d.wYear = 2026; sel_d.wMonth = 6; sel_d.wDay = 10;
+    CHECK(SendMessageA(hm, MCM_SETCURSEL, 0, (LPARAM)&sel_d) == TRUE, "MCM_SETCURSEL 2026-06-10");
+    SYSTEMTIME rng[2] = { { 0 }, { 0 } };
+    rng[0].wYear = 2026; rng[0].wMonth = 6; rng[0].wDay = 15;
+    CHECK(SendMessageA(hm, MCM_SETRANGE, GDTR_MIN, (LPARAM)rng) == TRUE, "MCM_SETRANGE GDTR_MIN=2026-06-15");
+    CHECK(SendMessageA(hm, MCM_SETCURSEL, 0, (LPARAM)&sel_d) == TRUE, "MCM_SETCURSEL equal to current succeeds even below min");
+    SYSTEMTIME earlier = { 0 }; earlier.wYear = 2026; earlier.wMonth = 6; earlier.wDay = 12;
+    CHECK(SendMessageA(hm, MCM_SETCURSEL, 0, (LPARAM)&earlier) == FALSE, "MCM_SETCURSEL rejects new date below GDTR_MIN");
 
     DestroyWindow(hm);
     DestroyWindow(par);
