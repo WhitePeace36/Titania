@@ -2123,6 +2123,12 @@ static HRESULT create_std_font(const GUID &iid, void **out) { return tt_OleCreat
 static HRESULT create_std_picture(const GUID &iid, void **out) { return tt_OleCreatePictureIndirect(nullptr, &iid, TRUE, out); }
 TT_COM_CLASS(StdFont, CLSID_StdFont_, create_std_font)
 TT_COM_CLASS(StdPicture, CLSID_StdPicture_, create_std_picture)
+extern void tt_com_register_progid(const char *progid, const GUID *clsid);   /* misc.cpp */
+__attribute__((constructor)) static void std_progids(void)
+{
+    tt_com_register_progid("StdFont", &CLSID_StdFont_);
+    tt_com_register_progid("StdPicture", &CLSID_StdPicture_);
+}
 
 static WINAPI HRESULT tt_OleLoadPictureEx(IStream_ *lpstream, LONG lSize, BOOL fRunMode, const GUID *riid,
                                           DWORD xSizeDesired, DWORD ySizeDesired, DWORD dwFlags, void **lplpvObj)

@@ -164,7 +164,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_INVALIDARG;
-        if (iid == IID_IUnknown || iid == IID_IMoniker || iid == IID_IPersist || iid == IID_IPersistStream) {
+        if (iid == IID_IUnknown || iid == IID_IMoniker || iid == IID_IPersist || iid == IID_IPersistStream || iid == D::cls()) {   /* its own CLSID: how Windows' monikers know each other */
             this->AddRef(); *out = static_cast<IMoniker *>(this); return S_OK;
         }
         *out = nullptr;
@@ -1009,11 +1009,9 @@ HRESULT tt_class_moniker_parse(const std::u16string &name, ULONG *eaten, IMonike
  * otherwise a file path with optional "!item" parts. */
 static WINAPI HRESULT tt_MkParseDisplayName(IBindCtx *bc, const WCHAR *name, ULONG *eaten, IMoniker **out)
 {
-    if (!out || !eaten) return E_INVALIDARG;
+    if (!bc || !name || !name[0] || !eaten || !out) return E_INVALIDARG;   /* the outputs stay as they are */
     *out = nullptr; *eaten = 0;
-    if (!bc || !name) return E_INVALIDARG;
     ustr s = wz(name);
-    if (s.empty()) return MK_E_SYNTAX;
     if (s.size() > 6 && s[5] == u':' && (s[0] | 32) == u'c' && (s[1] | 32) == u'l' && (s[2] | 32) == u's' && (s[3] | 32) == u'i' && (s[4] | 32) == u'd')
         return tt_class_moniker_parse(s, eaten, out);
     /* ProgID prefix: at least 2 characters of [A-Za-z0-9._-] followed by ':' (excludes drive letters like "C:\...") */

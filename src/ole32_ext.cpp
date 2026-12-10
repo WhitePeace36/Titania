@@ -455,7 +455,7 @@ public:
         if (only_not_generic) return (HRESULT)0x800401E2; /* MK_E_NEEDGENERIC */
         return api<HRESULT (WINAPI *)(IMoniker *, IMoniker *, IMoniker **)>("ole32", "CreateGenericComposite")(this, right, out);
     }
-    HRESULT WINAPI Enum(BOOL, IEnumMoniker **out) override { if (!out) return E_POINTER; *out = nullptr; return S_OK; }
+    HRESULT WINAPI Enum(BOOL, IEnumMoniker **out) override { if (!out) return E_INVALIDARG; *out = nullptr; return S_OK; }
     HRESULT WINAPI IsEqual(IMoniker *other) override
     {
         if (!other) return S_FALSE;
@@ -484,7 +484,7 @@ public:
         *out = clsid_.d1;
         return S_OK;
     }
-    HRESULT WINAPI IsRunning(IBindCtx *, IMoniker *, IMoniker *) override { return S_FALSE; }
+    HRESULT WINAPI IsRunning(IBindCtx *, IMoniker *, IMoniker *) override { return E_NOTIMPL; }
     HRESULT WINAPI GetTimeOfLastChange(IBindCtx *, IMoniker *, void *) override { return MK_E_UNAVAILABLE_; }
     HRESULT WINAPI Inverse(IMoniker **out) override
     {

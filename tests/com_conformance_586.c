@@ -1258,6 +1258,87 @@ static void test_own_classes(void)
 }
 
 static void run_thread(LPTHREAD_START_ROUTINE fn, void *arg) { wait_pump(CreateThread(NULL, 0, fn, arg, 0, NULL)); }
+/* registration-free COM (topic 598): an activation context's manifest names classes, ProgIDs and proxies */
+static const CLSID clsid_free = { 0x59800001, 0x1234, 0x4321, { 1, 2, 3, 4, 5, 6, 7, 8 } }, clsid_gone = { 0x59800002, 0x1234, 0x4321, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+static const IID iid_free = { 0x59800003, 0x1234, 0x4321, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+static void test_regfree(void)
+{
+    static const char manifest[] =
+        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">"
+        "<assemblyIdentity version=\"1.0.0.0\" name=\"Titania.Test598\" type=\"win32\"/>"
+        "<file name=\"oleaut32.dll\"><comClass clsid=\"{59800001-1234-4321-0102-030405060708}\" progid=\"Titania.Free\" miscStatusIcon=\"recomposeonresize,static\" threadingModel=\"Both\">"
+        "<progid>Titania.Free.1</progid></comClass></file>"
+        "<file name=\"titania-no-such-598.dll\"><comClass clsid=\"{59800002-1234-4321-0102-030405060708}\"/></file>"
+        "<comInterfaceExternalProxyStub name=\"IFree\" iid=\"{59800003-1234-4321-0102-030405060708}\" proxyStubClsid32=\"{59800001-1234-4321-0102-030405060708}\"/>"
+        "</assembly>";
+    struct { ULONG size, flags; DWORD model; GUID clsid, alias, clsid2, tlbid; ULONG name_len, name_offset, progid_len, progid_offset; } *rec;
+    char path[MAX_PATH];
+    CLSID c;
+    WCHAR *id = NULL;
+    void *obj = NULL;
+    DWORD n, misc = 9;
+    ULONG_PTR cookie;
+    GetTempPathA(MAX_PATH, path);
+    strcat(path, "titania598.manifest");
+    HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    WriteFile(f, manifest, sizeof manifest - 1, &n, NULL);
+    CloseHandle(f);
+    ACTCTXA ac = { sizeof ac };
+    ac.lpSource = path;
+    HANDLE h = CreateActCtxA(&ac);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    CHECK(CLSIDFromProgID(L"Titania.Free", &c) == CO_E_CLASSSTRING);
+    CHECK(CoGetClassObject(&clsid_gone, CLSCTX_INPROC_SERVER, NULL, &IID_IUnknown, &obj) == REGDB_E_CLASSNOTREG);
+    CHECK(ActivateActCtx(h, &cookie));
+    CHECK(CLSIDFromProgID(L"titania.free", &c) == S_OK && IsEqualCLSID(&c, &clsid_free));
+    CHECK(CLSIDFromProgID(L"Titania.Free.1", &c) == S_OK && IsEqualCLSID(&c, &clsid_free));
+    CHECK(CLSIDFromString(L"Titania.Free", &c) == S_OK && IsEqualCLSID(&c, &clsid_free));
+    CHECK(IIDFromString(L"Titania.Free", &c) != S_OK);
+    CHECK(ProgIDFromCLSID(&clsid_free, &id) == S_OK && id && !lstrcmpW(id, L"Titania.Free"));
+    CoTaskMemFree(id);
+    CHECK(ProgIDFromCLSID(&clsid_gone, &id) == REGDB_E_CLASSNOTREG && !id);
+    CHECK(CoGetPSClsid(&iid_free, &c) == S_OK && IsEqualCLSID(&c, &clsid_free));
+    CHECK(CoGetPSClsid(&clsid_gone, &c) == REGDB_E_IIDNOTREG);
+    CHECK(OleRegGetMiscStatus(&clsid_free, DVASPECT_ICON, &misc) == S_OK && misc == (OLEMISC_RECOMPOSEONRESIZE | OLEMISC_STATIC));
+    CHECK(OleRegGetMiscStatus(&clsid_free, DVASPECT_CONTENT, &misc) == S_OK && misc == 0);
+    /* the manifest's DLL answers (oleaut32 does not know the class), or is missing */
+    CHECK(CoGetClassObject(&clsid_free, CLSCTX_INPROC_SERVER, NULL, &IID_IUnknown, &obj) == CLASS_E_CLASSNOTAVAILABLE);
+    CHECK(CoCreateInstance(&clsid_gone, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, &obj) == HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND) && !obj);
+    ACTCTX_SECTION_KEYED_DATA kd = { sizeof kd };
+    CHECK(FindActCtxSectionGuid(FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &clsid_free, &kd) && kd.hActCtx == h && kd.ulLength >= 120);
+    if (kd.lpData) {
+        rec = kd.lpData;
+        CHECK(rec->size == 120 && IsEqualGUID(&rec->clsid, &clsid_free) && rec->model == 4);
+        CHECK(!lstrcmpW((WCHAR *)((char *)kd.lpSectionBase + rec->name_offset), L"oleaut32.dll") && rec->name_len == 24);
+        CHECK(!lstrcmpW((WCHAR *)((char *)rec + rec->progid_offset), L"Titania.Free"));
+        ReleaseActCtx(kd.hActCtx);
+    }
+    memset(&kd, 0, sizeof kd); kd.cbSize = sizeof kd;
+    CHECK(FindActCtxSectionGuid(0, NULL, ACTIVATION_CONTEXT_SECTION_COM_INTERFACE_REDIRECTION, &iid_free, &kd));
+    SetLastError(0);
+    CHECK(!FindActCtxSectionGuid(0, NULL, ACTIVATION_CONTEXT_SECTION_COM_SERVER_REDIRECTION, &iid_free, &kd) && GetLastError() == ERROR_SXS_KEY_NOT_FOUND);
+    CHECK(DeactivateActCtx(0, cookie));
+    CHECK(CLSIDFromProgID(L"Titania.Free", &c) == CO_E_CLASSSTRING);
+    ReleaseActCtx(h);
+    DeleteFileA(path);
+
+    /* the registry: a ProgID's CurVer, a class's ProgID */
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Classes\\Titania.Doc\\CurVer", NULL, REG_SZ, L"Titania.Doc.2", sizeof L"Titania.Doc.2");
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Classes\\Titania.Doc.2\\CLSID", NULL, REG_SZ, L"{59800002-1234-4321-0102-030405060708}", 78);
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Classes\\Titania.Loop\\CurVer", NULL, REG_SZ, L"Titania.Loop", sizeof L"Titania.Loop");
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Classes\\CLSID\\{59800002-1234-4321-0102-030405060708}\\ProgID", NULL, REG_SZ, L"Titania.Doc.2", sizeof L"Titania.Doc.2");
+    CHECK(CLSIDFromProgID(L"Titania.Doc", &c) == S_OK && IsEqualCLSID(&c, &clsid_gone));
+    CHECK(CLSIDFromProgID(L"Titania.Loop", &c) == CO_E_CLASSSTRING && IsEqualCLSID(&c, &CLSID_NULL));
+    CHECK(ProgIDFromCLSID(&clsid_gone, &id) == S_OK && !lstrcmpW(id, L"Titania.Doc.2"));
+    CoTaskMemFree(id);
+    CHECK(CLSIDFromProgID(L"StdFont", &c) == S_OK && ProgIDFromCLSID(&c, &id) == S_OK && !lstrcmpW(id, L"StdFont"));
+    CoTaskMemFree(id);
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Titania.Doc");
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Titania.Doc.2");
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Titania.Loop");
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\CLSID\\{59800002-1234-4321-0102-030405060708}");
+}
+
 int main(void)
 {
     /* before anything makes an apartment; each gives back what it takes */
@@ -1273,6 +1354,7 @@ int main(void)
     run_thread(unmarshal_thread, NULL);
     wait_pump(CreateThread(NULL, 0, no_apartment_thread, NULL, 0, NULL));   /* before anything makes an MTA */
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    test_regfree();
     test_varcmp();
     test_variant_review();
     test_stgmedium_null();

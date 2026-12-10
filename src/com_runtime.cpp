@@ -822,7 +822,7 @@ public:
     ULONG WINAPI Release() override { return 1; }
     HRESULT WINAPI Register(DWORD flags, tt::IUnknown *obj, IMoniker *name, DWORD *cookie) override
     {
-        if (!obj || !name || !cookie) return E_INVALIDARG;
+        if (!obj || !name || !cookie || (flags & ~3u /* ROTFLAGS_REGISTRATIONKEEPSALIVE | ALLOWANYCLIENT */)) return E_INVALIDARG;
         return rot_register(flags, obj, name, display_of(name), cookie);
     }
     HRESULT WINAPI Revoke(DWORD cookie) override { return rot_revoke(cookie); }
