@@ -736,6 +736,7 @@ static WINAPI BOOL tt_CryptHashSessionKey(ULONG_PTR hh, ULONG_PTR hk, DWORD flag
     auto h = as_chash(hh);
     if (!h) return fail(ERROR_INVALID_PARAMETER);
     auto k = as_ckey(hk);
+    if (!k) return fail(ERROR_INVALID_PARAMETER);
     if (!k || k->pk || k->key.empty() || (k->algid & 0xE000u) != 0x6000u /* ALG_CLASS_DATA_ENCRYPT */)
         return fail(NTE_BAD_KEY);
     if (flags & ~1u /* CRYPT_LITTLE_ENDIAN */) return fail(NTE_BAD_FLAGS);
@@ -782,7 +783,7 @@ static WINAPI BOOL tt_CryptDuplicateHash(ULONG_PTR hh, DWORD *res, DWORD flags, 
 {
     (void)res; (void)flags;
     auto h = as_chash(hh);
-    if (!h || !out) return fail(NTE_BAD_HASH);
+    if (!h || !out) return fail(ERROR_INVALID_PARAMETER);
     capi_hash *n = new capi_hash(); n->algid = h->algid; n->hmac_key = h->hmac_key; n->has_hmac_key = h->has_hmac_key; n->prov = h->prov; n->prov_id = h->prov_id; if (n->prov) n->prov->refs.fetch_add(1, std::memory_order_relaxed); n->hmac_algid = h->hmac_algid; n->started = h->started;
     hasher *c = h->h.clone();
     std::swap(n->h.md, c->md); std::swap(n->h.mac, c->mac); n->h.type = c->type; n->h.done = c->done; memcpy(n->h.value, c->value, sizeof c->value); n->h.vlen = c->vlen;
@@ -914,7 +915,7 @@ static WINAPI BOOL sym_CryptDestroyKey(ULONG_PTR k) { return capi_destroy_key(k,
 static WINAPI BOOL sym_CryptGenKey(ULONG_PTR p, DWORD a, DWORD f, ULONG_PTR *k)
 {
     auto pv = as_prov(p);
-    if (!pv) return fail(ERROR_INVALID_HANDLE);
+    if (!pv) return fail(ERROR_INVALID_PARAMETER);
     if (!k) return fail(ERROR_INVALID_PARAMETER);
     *k = 0;
     if (a == 1 || a == 2) return fail(NTE_NOT_SUPPORTED);   /* AT_KEYEXCHANGE / AT_SIGNATURE: no key containers */
@@ -934,7 +935,7 @@ static WINAPI BOOL tt_CryptDeriveKey(ULONG_PTR p, DWORD a, ULONG_PTR hh, DWORD f
     auto pv = as_prov(p);
     auto h = as_chash(hh);
     BOOL r;
-    if (!pv) r = fail(ERROR_INVALID_HANDLE);
+    if (!pv) r = fail(ERROR_INVALID_PARAMETER);
     else if (!h) r = fail(NTE_BAD_HASH);
     else if (!k) r = fail(ERROR_INVALID_PARAMETER);
     else if (!sym_alg(a)) r = fail(NTE_BAD_ALGID);
@@ -964,10 +965,11 @@ static WINAPI BOOL sym_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD 
 {
     (void)f;
     auto k = as_ckey(kk);
-    if (!k || !sym_alg(k->algid)) return fail(NTE_BAD_KEY);
+    if (!k) return fail(ERROR_INVALID_PARAMETER);
+    if (!sym_alg(k->algid)) return fail(NTE_BAD_KEY);
     if (!l) return fail(ERROR_INVALID_PARAMETER);
     auto h = hh ? as_chash(hh) : capi_ref<capi_hash>();
-    if (hh && !h) return fail(NTE_BAD_HASH);
+    if (hh && !h) return fail(ERROR_INVALID_PARAMETER);
     unsigned b = sym_block(k->algid);
     DWORD n = *l;
     if (b && fin && n > UINT32_MAX - b) return fail(NTE_BAD_LEN_);
@@ -990,10 +992,11 @@ static WINAPI BOOL sym_CryptDecrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD 
 {
     (void)f;
     auto k = as_ckey(kk);
-    if (!k || !sym_alg(k->algid)) return fail(NTE_BAD_KEY);
+    if (!k) return fail(ERROR_INVALID_PARAMETER);
+    if (!sym_alg(k->algid)) return fail(NTE_BAD_KEY);
     if (!l || (!d && *l)) return fail(ERROR_INVALID_PARAMETER);
     auto h = hh ? as_chash(hh) : capi_ref<capi_hash>();
-    if (hh && !h) return fail(NTE_BAD_HASH);
+    if (hh && !h) return fail(ERROR_INVALID_PARAMETER);
     unsigned b = sym_block(k->algid);
     DWORD n = *l;
     if (b && n % b) return fail(NTE_BAD_DATA_);
@@ -1023,7 +1026,7 @@ static WINAPI BOOL sym_CryptExportKey(ULONG_PTR kk, ULONG_PTR e, DWORD t, DWORD 
 {
     (void)f;
     auto k = as_ckey(kk);
-    if (!k) return fail(NTE_BAD_KEY);
+    if (!k) return fail(ERROR_INVALID_PARAMETER);
     if (!l) return fail(ERROR_INVALID_PARAMETER);
     if (e) return fail(NTE_BAD_KEY);   /* SIMPLEBLOB needs an exchange key: none exist */
     if (t != 8 /* PLAINTEXTKEYBLOB */) return fail(NTE_BAD_TYPE);
@@ -1051,7 +1054,7 @@ static WINAPI BOOL sym_CryptGetKeyParam(ULONG_PTR kk, DWORD param, BYTE *d, DWOR
 {
     (void)f;
     auto k = as_ckey(kk);
-    if (!k) return fail(NTE_BAD_KEY);
+    if (!k) return fail(ERROR_INVALID_PARAMETER);
     if (!l) return fail(ERROR_INVALID_PARAMETER);
     DWORD v;
     switch (param) {

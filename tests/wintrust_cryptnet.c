@@ -1581,7 +1581,7 @@ static void test_cryptsp_capi(void)
         SetLastError(0);
         CHECK(!pHashKey((HCRYPTHASH)(ULONG_PTR)0x1234, skey, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "bogus hHash");
         SetLastError(0);
-        CHECK(!pHashKey(h_err, (HCRYPTKEY)(ULONG_PTR)0x1234, 0) && GetLastError() == (DWORD)NTE_BAD_KEY, "bogus hKey");
+        CHECK(!pHashKey(h_err, (HCRYPTKEY)(ULONG_PTR)0x1234, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "bogus hKey");
         SetLastError(0);
         CHECK(!pHashKey(h_err, skey, 2) && GetLastError() == (DWORD)NTE_BAD_FLAGS, "bad flags");
 

@@ -517,7 +517,7 @@ static WINAPI BOOL tt_CryptGetUserKey(ULONG_PTR h, DWORD spec, ULONG_PTR *out)
 {
     auto p = as_prov(h);
     if (out) *out = 0;
-    if (!p) return fail(ERROR_INVALID_HANDLE);
+    if (!p) return fail(ERROR_INVALID_PARAMETER);
     if (!out) return fail(ERROR_INVALID_PARAMETER);
     if (spec != AT_KEYEXCHANGE_ && spec != AT_SIGNATURE_) return fail(NTE_BAD_KEY);
     EVP_PKEY *pk = nullptr;
@@ -665,6 +665,7 @@ static WINAPI BOOL tt_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f
     if (bl < ml) { *l = ml; return fail(ERROR_MORE_DATA); }
     if (ml && !tt_mem_writable(d, ml)) return fail(ERROR_INVALID_PARAMETER);
     auto h = hh ? as_chash(hh) : capi_ref<capi_hash>();
+    if (hh && !h) return fail(ERROR_INVALID_PARAMETER);
     if (hh && (!h || !capi_start(h.get()) || !h->h.update(d, *l))) return fail(NTE_BAD_HASH);
     std::vector<BYTE> out;
     if (!rsa_op(k->pk, true, oaep, d, *l, out)) return fail(NTE_BAD_DATA_);
@@ -685,6 +686,7 @@ static WINAPI BOOL tt_CryptDecrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD f
     if (!rsa_op(k->pk, false, f & 0x40, in.data(), in.size(), out)) return fail(NTE_BAD_DATA_);
     memcpy(d, out.data(), out.size()); *l = (DWORD)out.size();
     auto h = hh ? as_chash(hh) : capi_ref<capi_hash>();
+    if (hh && !h) return fail(ERROR_INVALID_PARAMETER);
     if (hh && (!h || !capi_start(h.get()) || !h->h.update(d, *l))) return fail(NTE_BAD_HASH);
     return TRUE;
 }
@@ -725,7 +727,8 @@ static BOOL verify_sig(ULONG_PTR hh, const BYTE *sig, DWORD n, ULONG_PTR kk, DWO
     auto h = as_chash(hh);
     if (!h) return fail(ERROR_INVALID_PARAMETER);
     auto k = as_ckey(kk);
-    if (!k || !k->pk) return fail(NTE_BAD_KEY);
+    if (!k) return fail(ERROR_INVALID_PARAMETER);
+    if (!k->pk) return fail(NTE_BAD_KEY);
     if (!sig) return fail(ERROR_INVALID_PARAMETER);
     if (flags & ~(0x1 | 0x8)) return fail(NTE_BAD_FLAGS);
     if (n != (rsa_bits(k->pk) + 7) / 8) return fail(NTE_BAD_SIGNATURE__);
