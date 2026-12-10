@@ -2652,8 +2652,8 @@ static void test_builtin_addr_resolution(void)
         { nt,    "_chkstk" },           /* -norelay: always in Titania text */
 #endif
         { nt,    "NtClose" },
+        { nt,    "RtlCaptureContext" }, /* -norelay: kernel32 forwards to NTDLL.RtlCaptureContext */
         { k32,   "GetTickCount" },
-        { k32,   "RtlCaptureContext" }, /* -norelay: always in Titania text */
         { u32,   "GetSystemMetrics" },
         { xi,    "XInputGetState" },    /* family table TT_EXPORTS("xinput") -> xinput1_4.dll */
         { d3dc,  "D3DReflect" },        /* group-name table TT_EXPORTS("d3dcompiler") -> d3dcompiler_47.dll */
