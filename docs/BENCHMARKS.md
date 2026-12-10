@@ -67,6 +67,22 @@ One predicted branch per ReadFile/WriteFile: no change beyond noise. ASCII units
 per unit; units that are equal already are not folded. Other units come from tables filled 256 at a time on first use
 (256 KiB of zero pages until then) instead of an ICU or libc call each.
 
+## 2026-12-10: the process and thread lists anti-cheats and overlays poll (581)
+
+The processes of the prefix stay known between calls (a poll on the pidfd says each still runs) and publish their thread
+ids and handle count in a shared page: no `/proc` walk, no new object per `OpenProcess`. Five Titania processes and the
+host parent listed, x64, in a sandbox with few host processes, alternated (load 5-7), best of 5 rounds:
+
+| Call | main | now |
+|---|---|---|
+| OpenProcess of a child + CloseHandle | 1.7 us | 1.0 us |
+| OpenProcess, no process of that id | 0.70 us | 0.69 us |
+| OpenProcess, a host process that is none here (main opens it) | 25 us | 12 us |
+| CreateToolhelp32Snapshot(SNAPPROCESS) + walk | 103 us | 34 us |
+| CreateToolhelp32Snapshot(SNAPTHREAD) (main: own threads only) | 0.4 us | 34 us |
+| NtQuerySystemInformation(SystemProcessInformation) | 225 us | 37 us |
+| OpenThread of a child's thread + CloseHandle | 98 us | 81 us |
+
 ## 2026-12-09: the trap flag across system calls (577)
 
 The SIGSYS handler clears TF in the frame it returns to (one `and`); the `int 0x2e` exit tests the saved flags

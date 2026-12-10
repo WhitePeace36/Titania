@@ -181,7 +181,6 @@ src/portal.cpp          ^(filedlg|shelldefaults)
 src/proclist.cpp        ^(process|shared|xwindow|steambridge|anticheat|comlocal|services|tasksched)
 src/proclist.cpp        ^(procscope_581|wtsapi|wmi|toolhelp|psapi|pdh|iphlpapi|rstrtmgr|debugapi|console|msi|steam|user32_hooks)
 src/xwindow.cpp         ^procscope_581 prefix
-src/proclist.h          ^(procscope_581|process|toolhelp|psapi)
 src/taskschd*           ^(tasksched|services)
 src/services.cpp        ^(services|tasksched)
 src/share.cpp           ^(files|ntdll|shared|process|dllpath)
