@@ -880,40 +880,171 @@ static void *heap_alloc(size_t n) { return tt_heap_alloc(n, false); }
 static CDECL void *tt__Gettnames(void) { return time_block(time_strings(current()->cat[CRT_LC_TIME]), heap_alloc, current()->lc_time_cp); }
 static CDECL void *tt__W_Gettnames(void) { return tt__Gettnames(); }
 
-/* a Windows date/time picture (M/d/yyyy, HH:mm:ss) */
-static void picture(std::string &o, const char *p, const struct tm *h, const crt_lc_time_data *td)
+/* ---- strftime engine ----
+   Every field of the struct tm comes from the program: one outside its range is an invalid parameter (handler,
+   EINVAL, empty result) as in Microsoft's CRT, never an index into the name tables. */
+extern "C" void tt_crt_invalid_parameter(void);   /* msvcrt.cpp */
+namespace {
+struct TimeOut {
+    std::string o; bool bad = false;
+    bool fail() { if (!bad) { bad = true; tt_crt_invalid_parameter(); errno = EINVAL; } return false; }
+    bool check(bool ok) { return ok || fail(); }
+    /* v in [lo, hi], zero-padded to width (0: as short as it is) */
+    bool num(int v, int width, int lo, int hi)
+    {
+        if (v < lo || v > hi) return fail();
+        char b[16]; snprintf(b, sizeof b, "%0*d", width, v); o += b; return true;
+    }
+    bool str(const char *s) { if (s) o += s; return true; }
+};
+}
+static bool leap_year(int y) { return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0; }
+/* a Windows date/time picture (M/d/yyyy, HH:mm:ss): a run longer than the longest form prints the extra letters */
+static bool picture(TimeOut &t, const char *p, const struct tm *h, const crt_lc_time_data *td, bool c99)
 {
+    if (!p) return true;
     while (*p) {
         char c = *p;
-        if (c == '\'') {
-            for (p++; *p; p++) { if (*p == '\'') { if (p[1] == '\'') { o += '\''; p++; continue; } p++; break; } o += *p; }
-            continue;
-        }
-        int run = 0; while (p[run] == c) run++;
-        char b[16];
+        size_t run = 1; while (p[run] == c) run++;
+        bool ok = true;
         switch (c) {
+        case '\'':
+            if (run % 2 == 0) break;   /* pairs of quotes: nothing */
+            p += run; run = 0;
+            while (p[run] && p[run] != '\'') run++;
+            t.o.append(p, run);
+            if (p[run] == '\'') run++;
+            break;
         case 'd':
-            if (run <= 2) { snprintf(b, sizeof b, run == 1 ? "%d" : "%02d", h->tm_mday); o += b; }
-            else o += run == 3 ? td->wday_abbr[h->tm_wday] : td->wday[h->tm_wday];
+            if (run <= 2) { ok = t.num(h->tm_mday, run == 1 ? 0 : 2, 1, 31); break; }
+            if (!(ok = t.check(h->tm_wday >= 0 && h->tm_wday <= 6))) break;
+            if (run > 4) t.o.append(run - 4, c);
+            t.str(run == 3 ? td->wday_abbr[h->tm_wday] : td->wday[h->tm_wday]);
             break;
         case 'M':
-            if (run <= 2) { snprintf(b, sizeof b, run == 1 ? "%d" : "%02d", h->tm_mon + 1); o += b; }
-            else o += run == 3 ? td->month_abbr[h->tm_mon] : td->month[h->tm_mon];
+            if (run <= 2) { ok = t.num(h->tm_mon + 1, run == 1 ? 0 : 2, 1, 12); break; }
+            if (!(ok = t.check(h->tm_mon >= 0 && h->tm_mon <= 11))) break;
+            if (run > 4) t.o.append(run - 4, c);
+            t.str(run == 3 ? td->month_abbr[h->tm_mon] : td->month[h->tm_mon]);
             break;
         case 'y':
-            if (run <= 2) snprintf(b, sizeof b, run == 1 ? "%d" : "%02d", (h->tm_year + 1900) % 100);
-            else snprintf(b, sizeof b, "%d", h->tm_year + 1900);
-            o += b;
+            if (run == 1) { t.o += c; break; }
+            if (!(ok = t.check(c99 ? h->tm_year >= -1900 && h->tm_year <= 8099 : h->tm_year >= 0))) break;
+            if (run <= 3) { t.o.append(run - 2, c); ok = t.num((h->tm_year + 1900) % 100, 2, 0, 99); }
+            else { t.o.append(run - 4, c); ok = t.num(h->tm_year + 1900, 4, 0, 9999); }
             break;
-        case 'h': { int x = h->tm_hour % 12 ? h->tm_hour % 12 : 12; snprintf(b, sizeof b, run == 1 ? "%d" : "%02d", x); o += b; break; }
-        case 'H': snprintf(b, sizeof b, run == 1 ? "%d" : "%02d", h->tm_hour); o += b; break;
-        case 'm': snprintf(b, sizeof b, run == 1 ? "%d" : "%02d", h->tm_min); o += b; break;
-        case 's': snprintf(b, sizeof b, run == 1 ? "%d" : "%02d", h->tm_sec); o += b; break;
-        case 't': { const char *a = td->ampm[h->tm_hour >= 12]; if (run == 1) { if (*a) o += *a; } else o += a; break; }
-        case 'g': break;    /* the era: none for the Gregorian calendar */
-        default: o.append((size_t)run, c); break;
+        case 'h':
+            if (!(ok = t.check(h->tm_hour >= 0 && h->tm_hour <= 23))) break;
+            if (run > 2) t.o.append(run - 2, c);
+            ok = t.num((h->tm_hour + 11) % 12 + 1, run == 1 ? 0 : 2, 1, 12);
+            break;
+        case 'H': if (run > 2) t.o.append(run - 2, c); ok = t.num(h->tm_hour, run == 1 ? 0 : 2, 0, 23); break;
+        case 'm': if (run > 2) t.o.append(run - 2, c); ok = t.num(h->tm_min, run == 1 ? 0 : 2, 0, 59); break;
+        case 's': if (run > 2) t.o.append(run - 2, c); ok = t.num(h->tm_sec, run == 1 ? 0 : 2, 0, c99 ? 60 : 59); break;
+        case 'a': case 'A': case 't': {
+            if (!(ok = t.check(h->tm_hour >= 0 && h->tm_hour <= 23))) break;
+            const char *a = td->ampm[h->tm_hour >= 12];
+            if (c == 't' && run == 1) { if (a && *a) { size_t n = 1; while (((unsigned char)a[n] & 0xC0) == 0x80) n++; t.o.append(a, n); } } else t.str(a);   /* one (UTF-8) character */
+            break;
         }
+        default: t.o.append(run, c); break;
+        }
+        if (!ok) return false;
         p += run;
+    }
+    return true;
+}
+/* the "C" locale's block has these pictures and names (the UCRT prints %c and %r differently for it) */
+static bool is_c_time(const crt_lc_time_data *td)
+{
+    return td->ww_timefmt && td->ww_sdatefmt && td->wday_abbr[0] && !strcmp(td->ww_timefmt, "HH:mm:ss") && !strcmp(td->ww_sdatefmt, "MM/dd/yy") && !strcmp(td->wday_abbr[0], "Sun");
+}
+static bool format_one(TimeOut &t, char c, bool alt, const struct tm *h, const crt_lc_time_data *td, bool c99)
+{
+    int year = h->tm_year + 1900, w2 = alt ? 0 : 2;
+    switch (c) {
+    case 'a': return t.check(h->tm_wday >= 0 && h->tm_wday <= 6) && t.str(td->wday_abbr[h->tm_wday]);
+    case 'A': return t.check(h->tm_wday >= 0 && h->tm_wday <= 6) && t.str(td->wday[h->tm_wday]);
+    case 'b': case 'h': return t.check(h->tm_mon >= 0 && h->tm_mon <= 11) && t.str(td->month_abbr[h->tm_mon]);
+    case 'B': return t.check(h->tm_mon >= 0 && h->tm_mon <= 11) && t.str(td->month[h->tm_mon]);
+    case 'p': return t.check(h->tm_hour >= 0 && h->tm_hour <= 23) && t.str(td->ampm[h->tm_hour >= 12]);
+    case 'c':
+        if (c99 && !alt && is_c_time(td)) {   /* "%a %b %e %T %Y" */
+            if (!format_one(t, 'a', false, h, td, c99)) return false;
+            t.o += ' '; if (!format_one(t, 'b', false, h, td, c99)) return false;
+            t.o += ' '; if (!format_one(t, 'e', false, h, td, c99)) return false;
+            t.o += ' '; if (!format_one(t, 'T', false, h, td, c99)) return false;
+            t.o += ' '; return format_one(t, 'Y', false, h, td, c99);
+        }
+        if (!picture(t, alt ? td->ww_ldatefmt : td->ww_sdatefmt, h, td, c99)) return false;
+        t.o += ' ';
+        return picture(t, td->ww_timefmt, h, td, c99);
+    case 'x': return picture(t, alt ? td->ww_ldatefmt : td->ww_sdatefmt, h, td, c99);
+    case 'X': return picture(t, td->ww_timefmt, h, td, c99);
+    case 'r':
+        if (!is_c_time(td)) return picture(t, td->ww_timefmt, h, td, c99);
+        if (!t.check(h->tm_hour >= 0 && h->tm_hour <= 23) || !t.num((h->tm_hour + 11) % 12 + 1, w2, 1, 12)) return false;
+        t.o += ':'; if (!t.num(h->tm_min, w2, 0, 59)) return false;
+        t.o += ':'; if (!t.num(h->tm_sec, w2, 0, 60)) return false;
+        t.o += ' '; return t.str(td->ampm[h->tm_hour >= 12]);
+    case 'C': return t.check(year >= 0 && year <= 9999) && t.num(year / 100, w2, 0, 99);
+    case 'd': return t.num(h->tm_mday, w2, 1, 31);
+    case 'D':
+        if (!t.check(year >= 0 && year <= 9999) || !t.num(h->tm_mon + 1, w2, 1, 12)) return false;
+        t.o += '/'; if (!t.num(h->tm_mday, w2, 1, 31)) return false;
+        t.o += '/'; return t.num(year % 100, w2, 0, 99);
+    case 'e': {
+        size_t at = t.o.size();
+        if (!t.num(h->tm_mday, w2, 1, 31)) return false;
+        if (!alt && t.o[at] == '0') t.o[at] = ' ';
+        return true;
+    }
+    case 'F':
+        if (!t.num(year, alt ? 0 : 4, 0, 9999)) return false;
+        t.o += '-'; if (!t.num(h->tm_mon + 1, w2, 1, 12)) return false;
+        t.o += '-'; return t.num(h->tm_mday, w2, 1, 31);
+    case 'g': case 'G':
+        if (!t.check(year >= 0 && year <= 9999)) return false;
+        [[fallthrough]];
+    case 'V': {   /* ISO 8601 week and its year */
+        int iy = year, days = h->tm_yday - (h->tm_wday ? h->tm_wday : 7) + 4;
+        if (days < 0) { iy--; days += 365 + leap_year(iy); }
+        else if (days >= 365 + leap_year(iy)) { days -= 365 + leap_year(iy); iy++; }
+        if (c == 'G') return t.num(iy, 4, 0, 9999);
+        if (c == 'g') return t.num(iy % 100, 2, 0, 99);
+        return t.num(days / 7 + 1, w2, 0, 53);
+    }
+    case 'H': return t.num(h->tm_hour, w2, 0, 23);
+    case 'I': return t.check(h->tm_hour >= 0 && h->tm_hour <= 23) && t.num((h->tm_hour + 11) % 12 + 1, w2, 1, 12);
+    case 'j': return t.num(h->tm_yday + 1, alt ? 0 : 3, 1, 366);
+    case 'm': return t.num(h->tm_mon + 1, w2, 1, 12);
+    case 'M': return t.num(h->tm_min, w2, 0, 59);
+    case 'n': t.o += '\n'; return true;
+    case 'R': if (!t.num(h->tm_hour, w2, 0, 23)) return false; t.o += ':'; return t.num(h->tm_min, w2, 0, 59);
+    case 'S': return t.num(h->tm_sec, w2, 0, c99 ? 60 : 59);
+    case 't': t.o += '\t'; return true;
+    case 'T':
+        if (!t.num(h->tm_hour, w2, 0, 23)) return false;
+        t.o += ':'; if (!t.num(h->tm_min, w2, 0, 59)) return false;
+        t.o += ':'; return t.num(h->tm_sec, w2, 0, 60);
+    case 'u': return t.check(h->tm_wday >= 0 && h->tm_wday <= 6) && t.num(h->tm_wday ? h->tm_wday : 7, 0, 1, 7);
+    case 'w': return t.num(h->tm_wday, 0, 0, 6);
+    case 'U': case 'W': {
+        if (!t.check(h->tm_wday >= 0 && h->tm_wday <= 6) || !t.check(h->tm_yday >= 0 && h->tm_yday <= 365)) return false;
+        int d = c == 'U' ? h->tm_wday : (h->tm_wday + 6) % 7;
+        return t.num(h->tm_yday / 7 + (d <= h->tm_yday % 7), w2, 0, 53);
+    }
+    case 'y': return t.check(c99 ? year >= 0 && year <= 9999 : year >= 1900) && t.num(year % 100, w2, 0, 99);
+    case 'Y': return t.num(year, alt ? 0 : 4, 0, 9999);
+    case 'z':
+        if (c99) {   /* +hhmm east of UTC */
+            long off = h->tm_gmtoff; t.o += off < 0 ? '-' : '+'; if (off < 0) off = -off;
+            return t.num((int)(off / 3600), 2, 0, 99) && t.num((int)(off / 60 % 60), 2, 0, 59);
+        }
+        [[fallthrough]];   /* msvcrt.dll: %z is the zone's name, like %Z */
+    case 'Z': return t.str(h->tm_zone);
+    case '%': t.o += '%'; return true;
+    default: return t.fail();
     }
 }
 /* c99: the UCRT's conversions (%C %D %e %F %g %G %h %n %r %R %t %T %u %V); msvcrt.dll refuses them with
@@ -923,43 +1054,20 @@ size_t crt_format_time(char *out, size_t cap, const char *fmt, const struct tm *
 {
     if (!out || !fmt || !cap) { errno = EINVAL; return 0; }
     if (!td) td = crt_time_data(nullptr);
-    std::string o;
+    TimeOut t;
     for (const char *p = fmt; *p; p++) {
-        if (*p != '%') { o += *p; continue; }
+        if (*p != '%') { t.o += *p; continue; }
         bool alt = p[1] == '#';
         if (alt) p++;
         char c = *++p;
-        if (!c99 && c && strchr("CDeFgGhnrRtTuV", c)) { errno = EINVAL; out[0] = 0; return 0; }
-        if (!h && c != '%' && c != 'n' && c != 't') { errno = EINVAL; out[0] = 0; return 0; }
-        switch (c) {
-        case 'a': o += td->wday_abbr[h->tm_wday % 7]; break;
-        case 'A': o += td->wday[h->tm_wday % 7]; break;
-        case 'b': case 'h': o += td->month_abbr[h->tm_mon % 12]; break;
-        case 'B': o += td->month[h->tm_mon % 12]; break;
-        case 'p': o += td->ampm[h->tm_hour >= 12]; break;
-        case 'c': picture(o, alt ? td->ww_ldatefmt : td->ww_sdatefmt, h, td); o += ' '; picture(o, td->ww_timefmt, h, td); break;
-        case 'x': picture(o, alt ? td->ww_ldatefmt : td->ww_sdatefmt, h, td); break;
-        case 'X': picture(o, td->ww_timefmt, h, td); break;
-        case 'r': { char b[32]; strftime(b, sizeof b, alt ? "%-I:%M:%S" : "%I:%M:%S", h); o += b; o += ' '; o += td->ampm[h->tm_hour >= 12]; break; }
-        case 'z': if (c99) goto numeric; o += h->tm_zone ? h->tm_zone : ""; break;   /* msvcrt.dll: %z is the zone's name, like %Z */
-        case 'n': o += '\n'; break;
-        case 't': o += '\t'; break;
-        case '%': o += '%'; break;
-        case 'C': case 'd': case 'D': case 'e': case 'F': case 'g': case 'G': case 'H': case 'I': case 'j': case 'm': case 'M': case 'R':
-        case 'S': case 'T': case 'u': case 'U': case 'V': case 'w': case 'W': case 'y': case 'Y': case 'Z': numeric: {
-            /* the '#' flag drops leading zeros: glibc's '-' */
-            char spec[4] = { '%', 0, 0, 0 }, b[128];
-            if (alt && strchr("dHIjmMSUwWyY", c)) { spec[1] = '-'; spec[2] = c; } else spec[1] = c;
-            size_t n = strftime(b, sizeof b, spec, h);
-            o.append(b, n);
-            break;
-        }
-        default: errno = EINVAL; out[0] = 0; return 0;
-        }
+        if (c99 && (c == 'E' || c == 'O') && p[1]) c = *++p;   /* C99 modifiers: no alternative forms on Windows */
+        bool ok = c && (c99 || !strchr("CDeFgGhnrRtTuV", c)) && (h || c == '%' || c == 'n' || c == 't');
+        if (!ok) t.fail(); else ok = format_one(t, c, alt, h, td, c99);
+        if (!ok) { out[0] = 0; return 0; }
     }
-    if (o.size() + 1 > cap) { errno = ERANGE; out[0] = 0; return 0; }
-    memcpy(out, o.c_str(), o.size() + 1);
-    return o.size();
+    if (t.o.size() + 1 > cap) { errno = ERANGE; out[0] = 0; return 0; }
+    memcpy(out, t.o.c_str(), t.o.size() + 1);
+    return t.o.size();
 }
 
 TT_EXPORTS("msvcrt", crt_locale,

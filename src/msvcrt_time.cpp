@@ -376,9 +376,41 @@ TT_EXPORTS("ucrtbase", ucrt_ato, { "_wtoi", (void *)ucrt__wtoi }, { "_wtol", (vo
 TT_EXPORTS("ucrtbase", ucrt_strftime, { "strftime", (void *)ucrt_strftime }, { "wcsftime", (void *)ucrt_wcsftime },
     { "_strftime_l", (void *)ucrt__strftime_l }, { "_wcsftime_l", (void *)ucrt__wcsftime_l }, { "strncmp", (void *)ucrt_strncmp })
 
-/* the C++ library passes the time names it got from _Gettnames */
+/* _Strftime/_Wcsftime: the C++ library passes the time names it got from _Gettnames, or a block of its own. The
+   UCRT formats in wide characters and reads only the block's wide strings (a caller may leave the narrow ones NULL):
+   give the engine a UTF-8 view of them. */
+namespace {
+struct TimeDataU8 {
+    crt_lc_time_data d;
+    explicit TimeDataU8(const crt_lc_time_data *s)
+    {
+        memset(&d, 0, sizeof d);
+        char **dst = d.wday_abbr; WCHAR *const *src = s->W_wday_abbr;   /* 7+7+12+12+2+3 pointers, same order in both halves */
+        for (int i = 0; i < count; i++) dst[i] = src[i] ? tt_w2u(src[i], -1) : nullptr;
+    }
+    ~TimeDataU8() { char **dst = d.wday_abbr; for (int i = 0; i < count; i++) free(dst[i]); }
+    TimeDataU8(const TimeDataU8 &) = delete;
+    enum { count = 7 + 7 + 12 + 12 + 2 + 3 };
+};
+static_assert(offsetof(crt_lc_time_data, ww_caltype) == TimeDataU8::count * sizeof(char *), "narrow strings of __crt_lc_time_data");
+static_assert(offsetof(crt_lc_time_data, W_ww_locale_name) - offsetof(crt_lc_time_data, W_wday_abbr) == TimeDataU8::count * sizeof(WCHAR *), "wide strings of __crt_lc_time_data");
+}
+/* msvcrt.dll (and msvcr*): the block's narrow strings */
 static CDECL size_t tt__Strftime(char *b, size_t n, const char *f, const ms_tm *t, void *lc) { return format_time(b, n, f, t, (const crt_lc_time_data *)lc, true); }
 static CDECL size_t tt__Wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, void *lc) { return wformat_time(b, n, f, t, (const crt_lc_time_data *)lc, true, lc ? crt_time_cp(nullptr) : 65001); }
+static CDECL size_t ucrt__Strftime(char *b, size_t n, const char *f, const ms_tm *t, void *lc)
+{
+    if (!lc) return format_time_cp(b, n, f, t, nullptr, true, nullptr);
+    TimeDataU8 td((const crt_lc_time_data *)lc);
+    return format_time_cp(b, n, f, t, &td.d, true, nullptr);
+}
+static CDECL size_t ucrt__Wcsftime(WCHAR *b, size_t n, const WCHAR *f, const ms_tm *t, void *lc)
+{
+    if (!lc) return wformat_time(b, n, f, t, nullptr, true);
+    TimeDataU8 td((const crt_lc_time_data *)lc);
+    return wformat_time(b, n, f, t, &td.d, true);
+}
+TT_EXPORTS("ucrtbase", ucrt_Strftime, { "_Strftime", (void *)ucrt__Strftime }, { "_Wcsftime", (void *)ucrt__Wcsftime })
 
 /* msvcrt.dll's names without a size take 32-bit times on x86 (bug: they were the 64-bit functions
  * there, and time(&t32) wrote 8 bytes) */
