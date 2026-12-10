@@ -237,6 +237,48 @@ static void test_avifil32(void)
     CHECK(pStInfoA((void *)(uintptr_t)0xdeadbeef, si_buf, sizeof(si_buf)) == (HRESULT)0x8004406C,
           "AVIStreamInfoA(0xdeadbeef) -> AVIERR_BADHANDLE without crashing");
 
+    /* M4: sibling exports reject bogus non-NULL handles without crashing */
+    void *bogus = (void *)(uintptr_t)0xdeadbeef;
+    void *(WINAPI *pGfOpen)(void *, void *) = (void *)GetProcAddress(h, "AVIStreamGetFrameOpen");
+    void *(WINAPI *pGfGet)(void *, LONG) = (void *)GetProcAddress(h, "AVIStreamGetFrame");
+    HRESULT (WINAPI *pGfClose)(void *) = (void *)GetProcAddress(h, "AVIStreamGetFrameClose");
+    HRESULT (WINAPI *pPutClip)(void *) = (void *)GetProcAddress(h, "AVIPutFileOnClipboard");
+    HRESULT (WINAPI *pMakeFile)(void **, int, void **) = (void *)GetProcAddress(h, "AVIMakeFileFromStreams");
+    HRESULT (WINAPI *pMakeComp)(void **, void *, void *, void *) = (void *)GetProcAddress(h, "AVIMakeCompressedStream");
+    HRESULT (WINAPI *pCreateEd)(void **, void *) = (void *)GetProcAddress(h, "CreateEditableStream");
+    HRESULT (WINAPI *pEdClone)(void *, void **) = (void *)GetProcAddress(h, "EditStreamClone");
+    HRESULT (WINAPI *pEdSetNameA)(void *, LPCSTR) = (void *)GetProcAddress(h, "EditStreamSetNameA");
+    CHECK(pGfOpen && pGfGet && pGfClose && pPutClip && pMakeFile && pMakeComp && pCreateEd && pEdClone && pEdSetNameA,
+          "avifil32 sibling exports");
+    if (pGfOpen) CHECK(pGfOpen(bogus, NULL) == NULL, "AVIStreamGetFrameOpen(bogus) -> NULL");
+    if (pGfGet) CHECK(pGfGet(bogus, 0) == NULL, "AVIStreamGetFrame(bogus) -> NULL");
+    if (pGfClose) {
+        CHECK(pGfClose(NULL) == 0, "AVIStreamGetFrameClose(NULL) -> AVIERR_OK");
+        CHECK(pGfClose(bogus) == (HRESULT)0x8004406C, "AVIStreamGetFrameClose(bogus) -> AVIERR_BADHANDLE");
+    }
+    if (pPutClip) CHECK(pPutClip(bogus) == (HRESULT)0x8004406C, "AVIPutFileOnClipboard(bogus) -> AVIERR_BADHANDLE");
+    if (pMakeFile) {
+        void *af_out = NULL;
+        void *streams[1] = { bogus };
+        CHECK(pMakeFile(&af_out, 1, streams) == (HRESULT)0x8004406C && af_out == NULL,
+              "AVIMakeFileFromStreams(bogus) -> AVIERR_BADHANDLE");
+    }
+    if (pMakeComp) {
+        void *cs_out = NULL;
+        CHECK(pMakeComp(&cs_out, bogus, NULL, NULL) == (HRESULT)0x8004406C && cs_out == NULL,
+              "AVIMakeCompressedStream(bogus) -> AVIERR_BADHANDLE");
+    }
+    if (pCreateEd) {
+        void *ed_out = NULL;
+        CHECK(pCreateEd(&ed_out, bogus) == (HRESULT)0x8004406C && ed_out == NULL,
+              "CreateEditableStream(bogus) -> AVIERR_BADHANDLE");
+    }
+    if (pEdClone) {
+        void *ed_out = NULL;
+        CHECK(pEdClone(bogus, &ed_out) == (HRESULT)0x8004406C, "EditStreamClone(bogus) -> AVIERR_BADHANDLE");
+    }
+    if (pEdSetNameA) CHECK(pEdSetNameA(bogus, "x") == (HRESULT)0x8004406C, "EditStreamSetNameA(bogus) -> AVIERR_BADHANDLE");
+
     /* Minimal AVI with oversized RIFF & movi lengths (matching Wine avifil32:api) */
     BYTE avi[256];
     memset(avi, 0, sizeof(avi));
@@ -478,6 +520,7 @@ typedef struct {
     ULONG (WINAPI *Release)(void *);
     HRESULT (WINAPI *DataConvert)(void *, WORD, WORD, SIZE_T, SIZE_T *, void *, void *, SIZE_T, DWORD, DWORD *, BYTE, BYTE, DWORD);
     HRESULT (WINAPI *CanConvert)(void *, WORD, WORD);
+    HRESULT (WINAPI *GetConversionSize)(void *, WORD, WORD, SIZE_T *, SIZE_T *, void *);
 } DataConvertVtbl_;
 typedef struct { const DataConvertVtbl_ *lpVtbl; } DataConvert_;
 
@@ -523,15 +566,71 @@ static void test_oledb32(void)
     if (dst) SysFreeString(dst);
     SysFreeString(sb);
 
-    /* DBTYPE_VARIANT(VT_NULL) -> DBTYPE_BSTR */
+    /* DBTYPE_VARIANT(VT_NULL) -> DBTYPE_BSTR (M2: zeros dst and pcbDstLength) */
     VARIANT v;
     VariantInit(&v);
     V_VT(&v) = VT_NULL;
     dst = (BSTR)(uintptr_t)0x1234;
     dlen = 33;
     hr = dc->lpVtbl->DataConvert(dc, 12, 8, 0, &dlen, &v, &dst, sizeof(dst), 0, &dstat, 0, 0, 0);
-    CHECK(hr == S_OK && dstat == 3 && dlen == 33 && dst == (BSTR)(uintptr_t)0x1234,
-          "DataConvert(VARIANT VT_NULL -> BSTR) -> DBSTATUS_S_ISNULL");
+    CHECK(hr == S_OK && dstat == 3 && dlen == 0 && dst == NULL,
+          "DataConvert(VARIANT VT_NULL -> BSTR) -> DBSTATUS_S_ISNULL + zeroed dst/len");
+
+    /* M2: VT_I1 -> BSTR, fixed-length cbDstMaxLength ignored, GetConversionSize -> BSTR */
+    VariantInit(&v);
+    V_VT(&v) = VT_I1;
+    V_I1(&v) = -42;
+    dst = NULL;
+    hr = dc->lpVtbl->DataConvert(dc, 12, 8, 0, &dlen, &v, &dst, 1 /* ignored for fixed-length BSTR */, 0, &dstat, 0, 0, 0);
+    CHECK(hr == S_OK && dst != NULL && wcscmp(dst, L"-42") == 0,
+          "DataConvert(VARIANT VT_I1 -> BSTR, cbDstMaxLength=1)");
+    if (dst) SysFreeString(dst);
+
+    dlen = 0;
+    hr = dc->lpVtbl->GetConversionSize(dc, 3 /* DBTYPE_I4 */, 8 /* DBTYPE_BSTR */, NULL, &dlen, NULL);
+    CHECK(hr == S_OK && dlen == sizeof(BSTR), "GetConversionSize(I4 -> BSTR) == sizeof(BSTR)");
+
+    /* M1: DBTYPE_STR embedded NUL preservation + oversized length rejection */
+    const char emb[5] = { 'a', 'b', '\0', 'c', 'd' };
+    dst = NULL;
+    hr = dc->lpVtbl->DataConvert(dc, 129, 8, 5, &dlen, (void *)emb, &dst, sizeof(dst), 0, &dstat, 0, 0, 0);
+    CHECK(hr == S_OK && dst != NULL && SysStringLen(dst) == 5 &&
+          dst[0] == L'a' && dst[1] == L'b' && dst[2] == 0 && dst[3] == L'c' && dst[4] == L'd',
+          "DataConvert(DBTYPE_STR -> BSTR) preserves embedded NUL");
+    if (dst) SysFreeString(dst);
+
+    dst = NULL;
+    hr = dc->lpVtbl->DataConvert(dc, 129, 8, (SIZE_T)0x80000001u, &dlen, (void *)emb, &dst, sizeof(dst), 0, &dstat, 0, 0, 0);
+    CHECK(hr == E_INVALIDARG, "DataConvert(DBTYPE_STR oversized len) -> E_INVALIDARG");
+    hr = dc->lpVtbl->DataConvert(dc, 130, 8, ~(SIZE_T)0, &dlen, (void *)L"x", &dst, sizeof(dst), 0, &dstat, 0, 0, 0);
+    CHECK(hr == E_INVALIDARG, "DataConvert(DBTYPE_WSTR oversized len) -> E_INVALIDARG");
+
+    /* H5: unprobed sb - 4 at page boundary and oversized BSTR length prefix */
+    BYTE *guard = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(guard != NULL, "VirtualAlloc guard pages for BSTR probe test");
+    if (guard) {
+        DWORD old_prot = 0;
+        if (VirtualProtect(guard, 4096, PAGE_NOACCESS, &old_prot)) {
+            BSTR edge_bstr = (BSTR)(guard + 4096);
+            *(BSTR *)src = edge_bstr;
+            dst = NULL;
+            CHECK(dc->lpVtbl->DataConvert(dc, 8, 8, 0, &dlen, src, &dst, sizeof(dst), 0, &dstat, 0, 0, 0) == E_INVALIDARG,
+                  "DataConvert(DBTYPE_BSTR at guard page start) -> E_INVALIDARG");
+            VariantInit(&v);
+            V_VT(&v) = VT_BSTR;
+            V_BSTR(&v) = edge_bstr;
+            CHECK(dc->lpVtbl->DataConvert(dc, 12, 8, 0, &dlen, &v, &dst, sizeof(dst), 0, &dstat, 0, 0, 0) == E_INVALIDARG,
+                  "DataConvert(VARIANT VT_BSTR at guard page start) -> E_INVALIDARG");
+        }
+        /* Readable prefix claiming huge length past mapped page */
+        *(DWORD *)(guard + 4096) = 0x40000000u;
+        BSTR huge_bstr = (BSTR)(guard + 4100);
+        *(BSTR *)src = huge_bstr;
+        dst = NULL;
+        CHECK(dc->lpVtbl->DataConvert(dc, 8, 8, 0, &dlen, src, &dst, sizeof(dst), 0, &dstat, 0, 0, 0) == E_INVALIDARG,
+              "DataConvert(DBTYPE_BSTR with unreadable length) -> E_INVALIDARG");
+        VirtualFree(guard, 0, MEM_RELEASE);
+    }
 
     /* DBTYPE_DBTIMESTAMP -> DBTYPE_BSTR */
     DBTS_ ts = { 2013, 5, 14, 2, 4, 12, 3 };
@@ -566,8 +665,15 @@ static void test_ninput(void)
 }
 
 /* ================================================================== 9. INETCOMM */
-static const GUID CLSID_IMimeBody_ = { 0xfd853cdb, 0x7f86, 0x11d0, { 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4 } };
-static const GUID IID_IMimeBody_   = { 0xc558834c, 0x7f86, 0x11d0, { 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4 } };
+static const GUID CLSID_IMimeAllocator_  = { 0xfd853cdd, 0x7f86, 0x11d0, { 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4 } };
+static const GUID IID_IMimeAllocator_    = { 0xc5588351, 0x7f86, 0x11d0, { 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4 } };
+static const GUID CLSID_IMimeBody_       = { 0xfd853cdb, 0x7f86, 0x11d0, { 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4 } };
+static const GUID IID_IMimeBody_         = { 0xc558834c, 0x7f86, 0x11d0, { 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4 } };
+static const GUID IID_IMimePropertySet_  = { 0xfd853cd3, 0x7f86, 0x11d0, { 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4 } };
+static const GUID CLSID_IMimeMessage_    = { 0xfd853ce3, 0x7f86, 0x11d0, { 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4 } };
+static const GUID IID_IMimeMessage_      = { 0xfd853cd5, 0x7f86, 0x11d0, { 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4 } };
+static const GUID IID_IPersist_T         = { 0x0000010c, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+static const GUID IID_IPersistStreamInit_T = { 0x7fd52380, 0x4e07, 0x101b, { 0xae, 0x2d, 0x08, 0x00, 0x2b, 0x2e, 0xc7, 0x13 } };
 
 typedef struct { char szName[128]; HANDLE hCharset; UINT cpiWindows; UINT cpiInternet; DWORD dwReserved1; } INETCSETINFO_T;
 typedef struct { DWORD cbBoundaryStart, cbHeaderStart, cbBodyStart, cbBodyEnd; } BODYOFFSETS_T;
@@ -594,7 +700,13 @@ typedef struct {
     HRESULT (WINAPI *Save)(void *, void *, BOOL);
     HRESULT (WINAPI *GetSizeMax)(void *, ULARGE_INTEGER *);
     HRESULT (WINAPI *InitNew)(void *);
-    void *ps[19]; /* IMimePropertySet 19 methods */
+    void *ps1[10]; /* GetPropInfo..QueryProp */
+    HRESULT (WINAPI *GetCharset)(void *, HANDLE *);
+    HRESULT (WINAPI *SetCharset)(void *, HANDLE, DWORD);
+    void *GetParameters;
+    HRESULT (WINAPI *IsContentType)(void *, LPCSTR, LPCSTR);
+    HRESULT (WINAPI *BindToObject)(void *, REFIID, void **);
+    void *ps2[4]; /* Clone..EnumProps */
     HRESULT (WINAPI *IsType)(void *, DWORD);
     void *b1[2]; /* SetDisplayName, GetDisplayName */
     HRESULT (WINAPI *GetOffsets)(void *, BODYOFFSETS_T *);
@@ -603,6 +715,21 @@ typedef struct {
     HRESULT (WINAPI *GetHandle)(void *, HANDLE *);
 } MimeBodyVtbl_;
 typedef struct { const MimeBodyVtbl_ *lpVtbl; } MimeBody_;
+
+typedef struct {
+    HRESULT (WINAPI *QI)(void *, REFIID, void **);
+    ULONG (WINAPI *AddRef)(void *);
+    ULONG (WINAPI *Release)(void *);
+    HRESULT (WINAPI *GetClassID)(void *, GUID *);
+    HRESULT (WINAPI *IsDirty)(void *);
+    HRESULT (WINAPI *Load)(void *, void *);
+    HRESULT (WINAPI *Save)(void *, void *, BOOL);
+    HRESULT (WINAPI *GetSizeMax)(void *, ULARGE_INTEGER *);
+    HRESULT (WINAPI *InitNew)(void *);
+    void *mt1[7]; /* GetMessageSource..HandsOffStorage */
+    HRESULT (WINAPI *BindToObject)(void *, HANDLE, REFIID, void **);
+} MimeMsgVtbl_;
+typedef struct { const MimeMsgVtbl_ *lpVtbl; } MimeMsg_;
 
 typedef struct {
     HRESULT (WINAPI *QI)(void *, REFIID, void **);
@@ -641,17 +768,58 @@ static void test_inetcomm(void)
         CHECK(intl->lpVtbl->SetDefaultCharset(intl, h1251) == S_OK, "SetDefaultCharset(1251)");
         CHECK(intl->lpVtbl->GetDefaultCharset(intl, &hcur) == S_OK && hcur == h1251, "GetDefaultCharset returns updated value");
         CHECK(intl->lpVtbl->SetDefaultCharset(intl, hdef) == S_OK, "restore default charset");
+#ifdef _WIN64
+        /* L2: bogus upper-32-bit handle must not truncate to match valid charset handle */
+        HANDLE bad_hi = (HANDLE)((uintptr_t)h1252 | ((uintptr_t)1 << 32));
+        CHECK(intl->lpVtbl->GetCharsetInfo(intl, bad_hi, &info) == E_INVALIDARG,
+              "GetCharsetInfo rejects upper-32-bit bogus handle");
+#endif
+        void *qi_out = (void *)(uintptr_t)0x1234;
+        CHECK(intl->lpVtbl->QI(intl, NULL, &qi_out) == E_POINTER && qi_out == NULL,
+              "IMimeInternational::QI(NULL) -> E_POINTER");
         intl->lpVtbl->Release(intl);
     }
 
-    /* 9b. IMimeBody full vtable */
+    /* 9b. IMimeBody full vtable + H2/H3/H4/M3 */
     MimeBody_ *body = NULL;
     CHECK(CoCreateInstance(&CLSID_IMimeBody_, NULL, CLSCTX_INPROC_SERVER, &IID_IMimeBody_, (void **)&body) == S_OK && body != NULL,
           "CoCreateInstance(CLSID_IMimeBody)");
     if (body) {
         GUID clsid;
         CHECK(body->lpVtbl->GetClassID(body, NULL) == E_INVALIDARG, "IMimeBody::GetClassID(NULL) -> E_INVALIDARG");
-        CHECK(body->lpVtbl->GetClassID(body, &clsid) == S_OK && IsEqualGUID(&clsid, &IID_IMimeBody_), "IMimeBody::GetClassID == IID_IMimeBody");
+        CHECK(body->lpVtbl->GetClassID(body, &clsid) == S_OK && IsEqualGUID(&clsid, &CLSID_IMimeBody_), "IMimeBody::GetClassID == CLSID_IMimeBody");
+        /* H3: base-interface QI */
+        void *qi_ps = NULL, *qi_psi = NULL, *qi_p = NULL;
+        CHECK(body->lpVtbl->QI(body, &IID_IMimePropertySet_, &qi_ps) == S_OK && qi_ps != NULL, "IMimeBody::QI(IMimePropertySet)");
+        CHECK(body->lpVtbl->QI(body, &IID_IPersistStreamInit_T, &qi_psi) == S_OK && qi_psi != NULL, "IMimeBody::QI(IPersistStreamInit)");
+        CHECK(body->lpVtbl->QI(body, &IID_IPersist_T, &qi_p) == S_OK && qi_p != NULL, "IMimeBody::QI(IPersist)");
+        if (qi_ps) ((IUnknown *)qi_ps)->lpVtbl->Release((IUnknown *)qi_ps);
+        if (qi_psi) ((IUnknown *)qi_psi)->lpVtbl->Release((IUnknown *)qi_psi);
+        if (qi_p) ((IUnknown *)qi_p)->lpVtbl->Release((IUnknown *)qi_p);
+        /* H2: NULL/bad REFIID */
+        void *qi_bad = (void *)(uintptr_t)0x1234;
+        CHECK(body->lpVtbl->QI(body, NULL, &qi_bad) == E_POINTER && qi_bad == NULL, "IMimeBody::QI(NULL) -> E_POINTER");
+        /* H4: GetCharset/SetCharset */
+        HANDLE cs = (HANDLE)(uintptr_t)0x1234;
+        CHECK(body->lpVtbl->GetCharset(body, &cs) == (HRESULT)0x800CCE05 && cs == NULL, "IMimeBody::GetCharset initial -> MIME_E_NO_DATA");
+        CHECK(body->lpVtbl->SetCharset(body, (HANDLE)(uintptr_t)0x1001, 0) == S_OK, "IMimeBody::SetCharset");
+        CHECK(body->lpVtbl->GetCharset(body, &cs) == S_OK && cs == (HANDLE)(uintptr_t)0x1001, "IMimeBody::GetCharset after SetCharset");
+        /* M3: unprobed string in IsContentType + truncated stream vtable in Load */
+        CHECK(body->lpVtbl->IsContentType(body, (LPCSTR)(uintptr_t)0xdeadbeef, NULL) == E_INVALIDARG,
+              "IMimeBody::IsContentType(bogus) -> E_INVALIDARG");
+        BYTE *vt_guard = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (vt_guard) {
+            DWORD old_prot = 0;
+            if (VirtualProtect(vt_guard + 4096, 4096, PAGE_NOACCESS, &old_prot)) {
+                /* Place vtable at end of readable page: slot 0 readable, slot 3/4 unmapped */
+                void **trunc_vtbl = (void **)(vt_guard + 4096 - sizeof(void *));
+                trunc_vtbl[0] = (void *)vt_guard;
+                void *fake_stm = (void *)&trunc_vtbl;
+                CHECK(body->lpVtbl->Load(body, fake_stm) == E_INVALIDARG, "IMimeBody::Load(truncated vtable) -> E_INVALIDARG");
+                CHECK(body->lpVtbl->Save(body, fake_stm, FALSE) == E_INVALIDARG, "IMimeBody::Save(truncated vtable) -> E_INVALIDARG");
+            }
+            VirtualFree(vt_guard, 0, MEM_RELEASE);
+        }
         HANDLE hb = (HANDLE)(uintptr_t)0xdeadbeef;
         CHECK(body->lpVtbl->GetHandle(body, &hb) == (HRESULT)0x800CCE05 && hb == NULL, "IMimeBody::GetHandle -> MIME_E_NO_DATA + NULL");
         CHECK(body->lpVtbl->InitNew(body) == S_OK, "IMimeBody::InitNew");
@@ -662,10 +830,56 @@ static void test_inetcomm(void)
         body->lpVtbl->Release(body);
     }
 
-    /* 9c. IMimeAllocator extended vtable */
+    /* 9c. IMimeMessage H2/H3/M3 */
+    MimeMsg_ *msg = NULL;
+    CHECK(CoCreateInstance(&CLSID_IMimeMessage_, NULL, CLSCTX_INPROC_SERVER, &IID_IMimeMessage_, (void **)&msg) == S_OK && msg != NULL,
+          "CoCreateInstance(CLSID_IMimeMessage)");
+    if (msg) {
+        void *qi_psi = NULL, *qi_p = NULL, *bnd_ps = NULL, *qi_bad = (void *)(uintptr_t)0x1234;
+        CHECK(msg->lpVtbl->QI(msg, &IID_IPersistStreamInit_T, &qi_psi) == S_OK && qi_psi != NULL, "IMimeMessage::QI(IPersistStreamInit)");
+        CHECK(msg->lpVtbl->QI(msg, &IID_IPersist_T, &qi_p) == S_OK && qi_p != NULL, "IMimeMessage::QI(IPersist)");
+        CHECK(msg->lpVtbl->BindToObject(msg, NULL, &IID_IMimePropertySet_, &bnd_ps) == S_OK && bnd_ps != NULL,
+              "IMimeMessage::BindToObject(IMimePropertySet)");
+        CHECK(msg->lpVtbl->BindToObject(msg, NULL, NULL, &qi_bad) == E_POINTER && qi_bad == NULL,
+              "IMimeMessage::BindToObject(NULL IID) -> E_POINTER");
+        if (qi_psi) ((IUnknown *)qi_psi)->lpVtbl->Release((IUnknown *)qi_psi);
+        if (qi_p) ((IUnknown *)qi_p)->lpVtbl->Release((IUnknown *)qi_p);
+        if (bnd_ps) ((IUnknown *)bnd_ps)->lpVtbl->Release((IUnknown *)bnd_ps);
+        /* M3: truncated stream vtable in Load/Save */
+        BYTE *vt_guard = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (vt_guard) {
+            DWORD old_prot = 0;
+            if (VirtualProtect(vt_guard + 4096, 4096, PAGE_NOACCESS, &old_prot)) {
+                void **trunc_vtbl = (void **)(vt_guard + 4096 - sizeof(void *));
+                trunc_vtbl[0] = (void *)vt_guard;
+                void *fake_stm = (void *)&trunc_vtbl;
+                CHECK(msg->lpVtbl->Load(msg, fake_stm) == E_INVALIDARG, "IMimeMessage::Load(truncated vtable) -> E_INVALIDARG");
+                CHECK(msg->lpVtbl->Save(msg, fake_stm, FALSE) == E_INVALIDARG, "IMimeMessage::Save(truncated vtable) -> E_INVALIDARG");
+            }
+            VirtualFree(vt_guard, 0, MEM_RELEASE);
+        }
+        msg->lpVtbl->Release(msg);
+    }
+
+    /* 9d. IMimeAllocator H1 (exact IID 0xc5588351) + H2 (NULL/unwritable QI) */
     MimeAlloc_ *alloc = NULL;
-    if (pGetAlloc && pGetAlloc((void **)&alloc) == S_OK && alloc) {
+    CHECK(CoCreateInstance(&CLSID_IMimeAllocator_, NULL, CLSCTX_INPROC_SERVER, &IID_IMimeAllocator_, (void **)&alloc) == S_OK && alloc != NULL,
+          "CoCreateInstance(CLSID_IMimeAllocator, IID_IMimeAllocator 0xc5588351)");
+    if (alloc) {
+        void *alloc2 = NULL, *bad_out = (void *)(uintptr_t)0x1234;
+        CHECK(alloc->lpVtbl->QI(alloc, &IID_IMimeAllocator_, &alloc2) == S_OK && alloc2 != NULL,
+              "IMimeAllocator::QI(IID_IMimeAllocator)");
+        if (alloc2) ((IUnknown *)alloc2)->lpVtbl->Release((IUnknown *)alloc2);
+        CHECK(alloc->lpVtbl->QI(alloc, NULL, &bad_out) == E_POINTER && bad_out == NULL,
+              "IMimeAllocator::QI(NULL IID) -> E_POINTER");
+        CHECK(alloc->lpVtbl->QI(alloc, &IID_IMimeAllocator_, (void **)(uintptr_t)0xdeadbeef) == E_POINTER,
+              "IMimeAllocator::QI(unwritable ppv) -> E_POINTER");
         CHECK(alloc->lpVtbl->FreeParamInfoArray(alloc, 0, NULL, FALSE) == S_OK, "IMimeAllocator::FreeParamInfoArray");
+        alloc->lpVtbl->Release(alloc);
+    }
+    alloc = NULL;
+    if (pGetAlloc && pGetAlloc((void **)&alloc) == S_OK && alloc) {
+        CHECK(alloc->lpVtbl->FreeParamInfoArray(alloc, 0, NULL, FALSE) == S_OK, "MimeOleGetAllocator::FreeParamInfoArray");
         alloc->lpVtbl->Release(alloc);
     }
 }
