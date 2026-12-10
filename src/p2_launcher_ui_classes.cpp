@@ -6221,9 +6221,16 @@ public:
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI QueryCurrentDefault(const WCHAR *pszQuery, int32_t atQueryType, int32_t, WCHAR **ppszAssociation) override
     {
+        if (!ppszAssociation) return E_INVALIDARG;
         if (!probe_out_ptr((void **)ppszAssociation)) return E_POINTER;
         std::u16string q;
-        if (!probe_wstr_strict(pszQuery, q) || q.empty()) return E_INVALIDARG;
+        if (!probe_wstr_strict(pszQuery, q)) return E_INVALIDARG;
+        if (q.empty()) {
+            if (atQueryType == 2 /* AT_STARTMENUCLIENT */ || atQueryType == 3 /* AT_MIMETYPE */)
+                return (HRESULT)0x80070483 /* HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION) */;
+            return E_INVALIDARG;
+        }
+        if (atQueryType == 0 /* AT_FILEEXTENSION */ && q[0] != u'.') return E_INVALIDARG;
         std::u16string lq = to_lower_u16(q);
         pthread_mutex_lock(&mu_);
         auto it = assocs_.find({ atQueryType, lq });
@@ -6726,7 +6733,7 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
         HRESULT WINAPI UIActivateIO(BOOL fActivate, void *) override
         {
             pthread_mutex_lock(&owner_->mu_);
-            owner_->focused_ = (fActivate != 0) && owner_->view_ != nullptr;
+            if (fActivate && owner_->view_ != nullptr) owner_->focused_ = true;
             pthread_mutex_unlock(&owner_->mu_);
             return S_OK;
         }
@@ -6737,7 +6744,37 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
             pthread_mutex_unlock(&owner_->mu_);
             return f ? S_OK : E_FAIL;
         }
-        HRESULT WINAPI TranslateAcceleratorIO(void *) override { return E_FAIL; }
+        HRESULT WINAPI TranslateAcceleratorIO(void *pMsg) override
+        {
+            pthread_mutex_lock(&owner_->mu_);
+            bool has_view = (owner_->view_ != nullptr);
+            pthread_mutex_unlock(&owner_->mu_);
+            if (!has_view) return E_FAIL;
+            if (!pMsg || !tt_mem_readable(pMsg, sizeof(MSG_))) return E_INVALIDARG;
+            MSG_ msg{};
+            memcpy(&msg, pMsg, sizeof(msg));
+            if (msg.message == 0x0100 /* WM_KEYDOWN */) {
+                switch (msg.wParam) {
+                case 0x0D: /* VK_RETURN */
+                case 0x21: /* VK_PRIOR */
+                case 0x22: /* VK_NEXT */
+                case 0x23: /* VK_END */
+                case 0x24: /* VK_HOME */
+                case 0x25: /* VK_LEFT */
+                case 0x26: /* VK_UP */
+                case 0x27: /* VK_RIGHT */
+                case 0x28: /* VK_DOWN */
+                case 0x2E: /* VK_DELETE */
+                case 0x70: /* VK_F1 */
+                case 0x71: /* VK_F2 */
+                case 0x79: /* VK_F10 */
+                    return S_OK;
+                default:
+                    break;
+                }
+            }
+            return S_FALSE;
+        }
     };
     struct CpcTearOff final : public IConnectionPointContainer_p2 {
         ExplorerBrowserImpl *owner_;
@@ -8353,13 +8390,43 @@ static bool var_to_long(const VARIANT *v, LONG *out)
     switch (v->vt) {
     case 2 /* VT_I2 */: *out = v->iVal; return true;
     case 3 /* VT_I4 */: *out = v->lVal; return true;
+    case 4 /* VT_R4 */:
+        if (!(v->fltVal >= -2147483648.0f && v->fltVal < 2147483648.0f)) return false;
+        *out = (LONG)v->fltVal; return true;
+    case 5 /* VT_R8 */:
+        if (!(v->dblVal >= -2147483648.0 && v->dblVal <= 2147483647.0)) return false;
+        *out = (LONG)v->dblVal; return true;
+    case 16 /* VT_I1 */: *out = (LONG)(signed char)v->cVal; return true;
+    case 17 /* VT_UI1 */: *out = (LONG)v->bVal; return true;
     case 18 /* VT_UI2 */: *out = (LONG)v->uiVal; return true;
     case 19 /* VT_UI4 */: *out = (LONG)v->ulVal; return true;
+    case 20 /* VT_I8 */: *out = (LONG)v->llVal; return true;
+    case 21 /* VT_UI8 */: *out = (LONG)v->ullVal; return true;
     case 22 /* VT_INT */: *out = (LONG)v->intVal; return true;
     case 23 /* VT_UINT */: *out = (LONG)v->uintVal; return true;
+    case 0x4000 | 2 /* VT_BYREF|VT_I2 */:
+        if (!v->byref || !tt_mem_readable(v->byref, sizeof(SHORT))) return false;
+        *out = *(const SHORT *)v->byref; return true;
+    case 0x4000 | 3 /* VT_BYREF|VT_I4 */:
+        if (!v->byref || !tt_mem_readable(v->byref, sizeof(LONG))) return false;
+        *out = *(const LONG *)v->byref; return true;
+    case 0x4000 | 16 /* VT_BYREF|VT_I1 */:
+        if (!v->byref || !tt_mem_readable(v->byref, 1)) return false;
+        *out = (LONG)*(const signed char *)v->byref; return true;
+    case 0x4000 | 17 /* VT_BYREF|VT_UI1 */:
+        if (!v->byref || !tt_mem_readable(v->byref, 1)) return false;
+        *out = (LONG)*(const BYTE *)v->byref; return true;
+    case 0x4000 | 18 /* VT_BYREF|VT_UI2 */:
+        if (!v->byref || !tt_mem_readable(v->byref, sizeof(USHORT))) return false;
+        *out = (LONG)*(const USHORT *)v->byref; return true;
+    case 0x4000 | 19 /* VT_BYREF|VT_UI4 */:
+        if (!v->byref || !tt_mem_readable(v->byref, sizeof(ULONG))) return false;
+        *out = (LONG)*(const ULONG *)v->byref; return true;
     default: return false;
     }
 }
+
+static IDispatch *create_shell_dispatch_p2();
 
 static bool ends_with_lnk(const std::u16string &p)
 {
@@ -8779,6 +8846,23 @@ public:
             entries_.push_back({ std::move(full), n, (fd.attrs & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) != 0 });
         } while (fnf(h, &fd));
         fc(h);
+        auto lc_u16 = [](char16_t c) { return (c >= u'A' && c <= u'Z') ? (char16_t)(c + 32) : c; };
+        std::sort(entries_.begin(), entries_.end(), [&](const Entry &a, const Entry &b) {
+            if (a.is_dir != b.is_dir) return a.is_dir;
+            size_t n = std::min(a.name.size(), b.name.size());
+            for (size_t i = 0; i < n; ++i) {
+                char16_t ca = lc_u16(a.name[i]), cb = lc_u16(b.name[i]);
+                if (ca != cb) return ca < cb;
+            }
+            return a.name.size() < b.name.size();
+        });
+    }
+    bool dir_still_exists() const
+    {
+        if (dir_path_.empty() || dir_path_[0] == u':') return true;
+        auto gfa = (DWORD (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GetFileAttributesW");
+        DWORD a = gfa ? gfa((const WCHAR *)dir_path_.c_str()) : 0xFFFFFFFFu;
+        return a != 0xFFFFFFFFu && (a & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) != 0;
     }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -8797,7 +8881,7 @@ public:
     HRESULT WINAPI get_Count(LONG *plCount) override
     {
         if (!probe_write(plCount)) return E_POINTER;
-        *plCount = (LONG)entries_.size();
+        *plCount = dir_still_exists() ? (LONG)entries_.size() : 0;
         return S_OK;
     }
     HRESULT WINAPI get_Application(IDispatch **ppid) override
@@ -8815,6 +8899,7 @@ public:
         if (!probe_out_ptr((void **)ppid)) return E_POINTER;
         const VARIANT *v = unwrap_var(&index);
         if (!v || v->vt == 0 /* VT_EMPTY */) return E_NOTIMPL;
+        if (!dir_still_exists()) return S_FALSE;
         LONG idx = -1;
         if (var_to_long(v, &idx)) {
             if (idx < 0 || (size_t)idx >= entries_.size()) return S_FALSE;
@@ -8822,9 +8907,12 @@ public:
             *ppid = new (std::nothrow) ShellFolderItemImpl(parent_, e.path, e.name, e.is_dir);
             return *ppid ? S_OK : E_OUTOFMEMORY;
         }
-        if (v->vt == 8 /* VT_BSTR */ && v->bstrVal) {
+        BSTR bstr = nullptr;
+        if (v->vt == 8 /* VT_BSTR */) bstr = v->bstrVal;
+        else if (v->vt == (0x4000 | 8) && v->pbstrVal && tt_mem_readable(v->pbstrVal, sizeof(BSTR))) bstr = *v->pbstrVal;
+        if (bstr) {
             std::u16string rel;
-            if (!probe_wstr_strict(v->bstrVal, rel)) return E_INVALIDARG;
+            if (!probe_wstr_strict(bstr, rel)) return E_INVALIDARG;
             if (rel.empty() || rel.find(u"..") != std::u16string::npos || dir_path_.empty() || dir_path_[0] == u':')
                 return S_FALSE;
             std::u16string full = dir_path_;
@@ -8851,23 +8939,18 @@ public:
     HRESULT WINAPI get_Verbs(FolderItemVerbs_p2 **ppfic) override
     {
         if (!probe_out_ptr((void **)ppfic)) return E_POINTER;
-        *ppfic = new (std::nothrow) ShellVerbsImpl();
-        return *ppfic ? S_OK : E_OUTOFMEMORY;
+        return S_FALSE;
     }
 };
 
 class ShellFolderDispImpl final : public Folder3_p2 {
     LONG refs_ = 1;
-    IDispatch *app_;
     std::u16string path_;
     std::u16string title_;
-    ~ShellFolderDispImpl() { if (app_) app_->Release(); }
+    ~ShellFolderDispImpl() = default;
 public:
-    ShellFolderDispImpl(IDispatch *app, std::u16string path, std::u16string title)
-        : app_(app), path_(std::move(path)), title_(std::move(title))
-    {
-        if (app_) app_->AddRef();
-    }
+    ShellFolderDispImpl(std::u16string path, std::u16string title)
+        : path_(std::move(path)), title_(std::move(title)) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!probe_out_ptr(ppv)) return E_POINTER;
@@ -8891,10 +8974,8 @@ public:
     HRESULT WINAPI get_Application(IDispatch **ppid) override
     {
         if (!probe_out_ptr((void **)ppid)) return E_POINTER;
-        if (!app_) return E_FAIL;
-        app_->AddRef();
-        *ppid = app_;
-        return S_OK;
+        *ppid = create_shell_dispatch_p2();
+        return *ppid ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_Parent(IDispatch **ppid) override { if (probe_out_ptr((void **)ppid)) *ppid = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI get_ParentFolder(Folder_p2 **ppsf) override { if (probe_out_ptr((void **)ppsf)) *ppsf = nullptr; return E_NOTIMPL; }
@@ -9042,23 +9123,31 @@ public:
         if (!v) return S_FALSE;
         LONG csidl = -1;
         if (var_to_long(v, &csidl)) {
+            if (csidl == 0x04 /* ssfPRINTERS */) {
+                *p = new (std::nothrow) ShellFolderDispImpl(u"::{2227A280-3AEA-1069-A2DE-08002B30309D}", u"Printers");
+                return *p ? S_OK : E_OUTOFMEMORY;
+            }
             if (csidl == 0x0A /* ssfBITBUCKET */) {
-                *p = new (std::nothrow) ShellFolderDispImpl(this, u"::{645FF040-5081-101B-9F08-00AA002F954E}", u"Recycle Bin");
+                *p = new (std::nothrow) ShellFolderDispImpl(u"::{645FF040-5081-101B-9F08-00AA002F954E}", u"Recycle Bin");
                 return *p ? S_OK : E_OUTOFMEMORY;
             }
             if (csidl == 0x11 /* ssfDRIVES */) {
-                *p = new (std::nothrow) ShellFolderDispImpl(this, u"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", u"This PC");
+                *p = new (std::nothrow) ShellFolderDispImpl(u"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", u"This PC");
+                return *p ? S_OK : E_OUTOFMEMORY;
+            }
+            if (csidl == 0x12 /* ssfNETWORK */) {
+                *p = new (std::nothrow) ShellFolderDispImpl(u"::{208D2C60-3AEA-1069-A2D7-08002B30309D}", u"Network");
                 return *p ? S_OK : E_OUTOFMEMORY;
             }
             if (csidl == 0x03 /* ssfCONTROLS */) {
-                *p = new (std::nothrow) ShellFolderDispImpl(this, u"::{26EE0668-A00A-44D7-9371-BEB064C98683}", u"Control Panel");
+                *p = new (std::nothrow) ShellFolderDispImpl(u"::{26EE0668-A00A-44D7-9371-BEB064C98683}", u"Control Panel");
                 return *p ? S_OK : E_OUTOFMEMORY;
             }
             auto sgfp = (HRESULT (WINAPI *)(HWND, int, HANDLE, DWORD, WCHAR *))tt_builtin_lookup("shell32", "SHGetFolderPathW");
             WCHAR buf[1024] = {};
             if (sgfp && sgfp(nullptr, (int)csidl, nullptr, 0, buf) == S_OK && buf[0]) {
                 std::u16string path((const char16_t *)buf);
-                *p = new (std::nothrow) ShellFolderDispImpl(this, path, title_from_path(path));
+                *p = new (std::nothrow) ShellFolderDispImpl(path, title_from_path(path));
                 return *p ? S_OK : E_OUTOFMEMORY;
             }
             return S_FALSE;
@@ -9077,7 +9166,7 @@ public:
                 if (a == 0xFFFFFFFFu || !(a & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */)) return S_FALSE;
                 while (s.size() > 3 && (s.back() == u'\\' || s.back() == u'/')) s.pop_back();
             }
-            *p = new (std::nothrow) ShellFolderDispImpl(this, s, title_from_path(s));
+            *p = new (std::nothrow) ShellFolderDispImpl(s, title_from_path(s));
             return *p ? S_OK : E_OUTOFMEMORY;
         }
         return S_FALSE;
@@ -9159,6 +9248,11 @@ public:
     HRESULT WINAPI CanStartStopService(BSTR, VARIANT *ret) override { if (ret && probe_write(ret)) { memset(ret, 0, sizeof(*ret)); ret->vt = 11; ret->boolVal = 0; } return S_OK; }
     HRESULT WINAPI ShowBrowserBar(BSTR, VARIANT, VARIANT *ret) override { if (ret && probe_write(ret)) { memset(ret, 0, sizeof(*ret)); ret->vt = 11; ret->boolVal = 0; } return S_OK; }
 };
+
+static IDispatch *create_shell_dispatch_p2()
+{
+    return new (std::nothrow) ShellDispatchImpl();
+}
 
 struct IShellFolderViewDual_ : IDispatch {
     virtual HRESULT WINAPI get_Application(IDispatch **ppid) = 0;

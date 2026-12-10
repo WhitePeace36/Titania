@@ -982,7 +982,8 @@ public:
     }
     HRESULT WINAPI SetCurrentViewMode(UINT mode) override
     {
-        if (mode == 0 || mode == (UINT)-1) mode = 1;
+        if (mode == (UINT)-1) mode = 1 /* FVM_ICON */;
+        else if (mode < 1 /* FVM_FIRST */ || mode > 8 /* FVM_LAST */) return S_OK;
         fs_.ViewMode = mode;
         return S_OK;
     }

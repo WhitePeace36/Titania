@@ -111,6 +111,7 @@ static WINAPI BOOL tt_SHFreeShared(HANDLE m, DWORD pid)
 static WINAPI HANDLE tt_SHMapHandle(HANDLE h, DWORD from, DWORD to, DWORD access, DWORD options)
 {
     if (!h) return nullptr;   /* the last error stays */
+    if (!access) options |= DUPLICATE_SAME_ACCESS_;
     return map_handle(h, from, to, access, options);
 }
 

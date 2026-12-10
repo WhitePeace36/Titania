@@ -339,7 +339,30 @@ static WINAPI int tt_StrCmpA(const char *a, const char *b) { return locale_cmp(a
 static WINAPI int tt_StrCmpW(const WCHAR *a, const WCHAR *b) { return locale_cmp(a, b, -1, false); }
 static WINAPI int tt_StrCmpIA(const char *a, const char *b) { return locale_cmp(a, b, -1, true); }
 static WINAPI int tt_StrCmpIW(const WCHAR *a, const WCHAR *b) { return locale_cmp(a, b, -1, true); }
-static WINAPI int tt_StrCmpNA(const char *a, const char *b, int n) { return locale_cmp(a, b, n, false); }
+static WINAPI int tt_StrCmpNA(const char *a, const char *b, int n)
+{
+    if (!a || !b || n <= 0) return 0;
+    size_t lim = (size_t)(n - 1);
+    size_t la = 0;
+    while (la < lim && a[la]) la++;
+    size_t len = la + 1;
+    size_t lb = 0;
+    while (lb < len - 1 && b[lb]) lb++;
+    len = lb + 1;
+    /* preserve embedded NULs inside the len-byte slice so CompareStringW sees exact byte count */
+    wstr wx, wy;
+    auto to_w_n = [](const char *s, size_t cnt, wstr &out) {
+        if (!cnt) return;
+        int need = SHL_API("kernel32", MultiByteToWideChar, int, UINT, DWORD, const char *, int, WCHAR *, int)(0, 0, s, (int)cnt, nullptr, 0);
+        if (need <= 0) return;
+        out.resize((size_t)need);
+        SHL_API("kernel32", MultiByteToWideChar, int, UINT, DWORD, const char *, int, WCHAR *, int)(0, 0, s, (int)cnt, out.data(), need);
+    };
+    to_w_n(a, len, wx);
+    to_w_n(b, len, wy);
+    int r = compare_w(0, wx.c_str(), (int)wx.size(), wy.c_str(), (int)wy.size());
+    return r ? r - 2 : 0;
+}
 static WINAPI int tt_StrCmpNW(const WCHAR *a, const WCHAR *b, int n) { return bounded_cmp(a, b, n, false); }
 static WINAPI int tt_StrCmpNIA(const char *a, const char *b, int n) { return bounded_cmp(a, b, n, true); }
 static WINAPI int tt_StrCmpNIW(const WCHAR *a, const WCHAR *b, int n) { return bounded_cmp(a, b, n, true); }

@@ -73,6 +73,14 @@ static WINAPI int tt_StrCmpLogicalW(const WCHAR *a, const WCHAR *b)
         if (cmp(nullptr, flags, a, (int)ta, b, (int)tb, nullptr, nullptr, 0) != 2) break;   /* they differ before: the usual order */
         return za > zb ? -1 : 1;
     }
+    /* Windows collation sorts UTF-16 surrogates (e.g. supplementary emoji) after BMP digits/letters */
+    auto is_surr = [](WCHAR c) { return c >= 0xD800u && c <= 0xDFFFu; };
+    for (size_t k = 0; a[k] || b[k]; k++) {
+        if (a[k] == b[k]) continue;
+        bool sa = is_surr(a[k]), sb = is_surr(b[k]);
+        if (sa != sb && a[k] && b[k]) return sa ? 1 : -1;
+        break;
+    }
     return cmp(nullptr, flags, a, -1, b, -1, nullptr, nullptr, 0) - 2;
 }
 /* StrFormatByteSize / StrFormatKBSize as Explorer shows sizes: below 1024 "N bytes"; otherwise three
@@ -179,7 +187,9 @@ static WCHAR acp_byte_to_wchar(unsigned char b)
 static WINAPI int tt_wvnsprintfW(WCHAR *buf, int cap, const WCHAR *fmt, uint64_t *ap)
 {
     static void *f_slot_; vsnw_t const f = (vsnw_t)tt_cached_builtin(&f_slot_, "msvcrt", "_vsnwprintf");
-    if (!buf || cap <= 0 || !fmt) return -1;
+    if (!buf || !fmt) return -1;
+    if (cap < 0) { if (tt_mem_writable(buf, sizeof(WCHAR))) buf[0] = 0; return -1; }
+    if (cap == 0) return -1;
     bool has_narrow_char = false;
     if (ap) {
         for (const WCHAR *p = fmt; *p; p++) {
@@ -241,7 +251,7 @@ static WINAPI int tt_wvnsprintfW(WCHAR *buf, int cap, const WCHAR *fmt, uint64_t
             }
             WCHAR conv = *q;
             if (!conv) { fmt2.insert(fmt2.end(), spec_start, q); p = q; break; }
-            if ((conv == 'C' && !is_lw) || (conv == 'c' && is_h)) {
+            if ((conv == 'C' && !is_lw) || (conv == 'c' && is_h && !is_lw)) {
                 uint32_t raw = 0;
                 memcpy(&raw, src, sizeof(raw));
                 src += kSlot;
@@ -249,6 +259,11 @@ static WINAPI int tt_wvnsprintfW(WCHAR *buf, int cap, const WCHAR *fmt, uint64_t
                 size_t off = args2.size();
                 args2.resize(off + kSlot);
                 memcpy(args2.data() + off, &wval, kSlot);
+                fmt2.insert(fmt2.end(), spec_start, len_start);
+                fmt2.push_back('l');
+                fmt2.push_back('c');
+            } else if (conv == 'c' && is_h && is_lw) {
+                copy_arg(kSlot);
                 fmt2.insert(fmt2.end(), spec_start, len_start);
                 fmt2.push_back('l');
                 fmt2.push_back('c');
@@ -276,7 +291,9 @@ static WINAPI int tt_wvnsprintfW(WCHAR *buf, int cap, const WCHAR *fmt, uint64_t
 static WINAPI int tt_wvnsprintfA(char *buf, int cap, const char *fmt, uint64_t *ap)
 {
     static void *f_slot_; vsna_t const f = (vsna_t)tt_cached_builtin(&f_slot_, "msvcrt", "_vsnprintf");
-    if (!buf || cap <= 0 || !fmt) return -1;
+    if (!buf || !fmt) return -1;
+    if (cap < 0) { if (tt_mem_writable(buf, 1)) buf[0] = 0; return -1; }
+    if (cap == 0) return -1;
     int r = f(buf, (size_t)cap, fmt, ap);
     if (r < 0 || r >= cap) { buf[cap - 1] = 0; return -1; }
     return r;

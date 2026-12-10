@@ -784,8 +784,27 @@ struct APPBARDATA_ {
     LPARAM lParam;
 };
 static_assert(sizeof(APPBARDATA_) == (TT_64 ? 48 : 36), "APPBARDATA layout");
+struct AppBarEntry_ {
+    HWND hWnd;
+    UINT cb_msg;
+    UINT edge;
+    RECT rc;
+    bool positioned;
+};
 static pthread_mutex_t appbar_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<HWND> appbar_list;
+static std::vector<AppBarEntry_> appbar_list;
+static void appbar_notify_list(const std::vector<std::pair<HWND, UINT>> &notify)
+{
+    if (notify.empty()) return;
+    typedef BOOL (WINAPI *pm_t)(HWND, UINT, WPARAM, LPARAM);
+    static void *pm_slot_;
+    auto pPostMessageW = (pm_t)tt_cached_builtin(&pm_slot_, "user32", "PostMessageW");
+    if (!pPostMessageW) return;
+    for (const auto &p : notify) {
+        if (p.first && p.second && tt_window_get(p.first))
+            pPostMessageW(p.first, p.second, 1 /* ABN_POSCHANGED */, 0);
+    }
+}
 static void appbar_screen_size(int *w_out, int *h_out)
 {
     typedef int (WINAPI *gsm_t)(int);
@@ -798,6 +817,39 @@ static void appbar_screen_size(int *w_out, int *h_out)
     *w_out = w;
     *h_out = h;
 }
+static void appbar_adjust_rect_locked(HWND self, UINT edge, RECT &rc, int w, int h)
+{
+    LONG bw = rc.right - rc.left;
+    LONG bh = rc.bottom - rc.top;
+    if (bw < 0) bw = 0;
+    if (bh < 0) bh = 0;
+    /* Adjust against earlier-registered positioned appbars so bars never intersect */
+    for (const auto &e : appbar_list) {
+        if (e.hWnd == self) break;
+        if (!e.positioned || !tt_window_get(e.hWnd)) continue;
+        if (edge == 0 /* ABE_LEFT */) {
+            if (e.edge == 0 && e.rc.right > rc.left) { rc.left = e.rc.right; rc.right = rc.left + bw; }
+            else if (e.edge == 1 && e.rc.bottom > rc.top) rc.top = e.rc.bottom;
+            else if (e.edge == 3 && e.rc.top < rc.bottom) rc.bottom = e.rc.top;
+        } else if (edge == 2 /* ABE_RIGHT */) {
+            if (e.edge == 2 && e.rc.left < rc.right) { rc.right = e.rc.left; rc.left = rc.right - bw; }
+            else if (e.edge == 1 && e.rc.bottom > rc.top) rc.top = e.rc.bottom;
+            else if (e.edge == 3 && e.rc.top < rc.bottom) rc.bottom = e.rc.top;
+        } else if (edge == 1 /* ABE_TOP */) {
+            if (e.edge == 1 && e.rc.bottom > rc.top) { rc.top = e.rc.bottom; rc.bottom = rc.top + bh; }
+            else if (e.edge == 0 && e.rc.right > rc.left) rc.left = e.rc.right;
+            else if (e.edge == 2 && e.rc.left < rc.right) rc.right = e.rc.left;
+        } else if (edge == 3 /* ABE_BOTTOM */) {
+            if (e.edge == 3 && e.rc.top < rc.bottom) { rc.bottom = e.rc.top; rc.top = rc.bottom - bh; }
+            else if (e.edge == 0 && e.rc.right > rc.left) rc.left = e.rc.right;
+            else if (e.edge == 2 && e.rc.left < rc.right) rc.right = e.rc.left;
+        }
+    }
+    rc.left = std::clamp<LONG>(rc.left, 0, w);
+    rc.right = std::clamp<LONG>(rc.right, rc.left, w);
+    rc.top = std::clamp<LONG>(rc.top, 0, h);
+    rc.bottom = std::clamp<LONG>(rc.bottom, rc.top, h);
+}
 static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
 {
     APPBARDATA_ *d = (APPBARDATA_ *)data;
@@ -808,7 +860,7 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
     case 11 /* ABM_GETAUTOHIDEBAREX */:
         return 0;   /* NULL: no autohide bar on any edge */
     case 5 /* ABM_GETTASKBARPOS */: {
-        if (!d || d->cbSize < sizeof(APPBARDATA_)) return 0;
+        if (!d || !tt_mem_writable(d, sizeof(APPBARDATA_)) || d->cbSize < sizeof(APPBARDATA_)) return 0;
         int w, h;
         appbar_screen_size(&w, &h);
         int tb_h = std::min(40, std::max(1, h / 4));
@@ -820,34 +872,71 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
         return 1;
     }
     case 0 /* ABM_NEW */: {
-        if (!d || d->cbSize < sizeof(APPBARDATA_) || !d->hWnd || !tt_window_get(d->hWnd)) return 0;
+        if (!d || !tt_mem_readable(d, sizeof(APPBARDATA_)) || d->cbSize < sizeof(APPBARDATA_) || !d->hWnd || !tt_window_get(d->hWnd)) return 0;
         tt::ScopedLock l(appbar_lock);
-        if (std::find(appbar_list.begin(), appbar_list.end(), d->hWnd) != appbar_list.end()) return 0;
-        appbar_list.push_back(d->hWnd);
+        for (const auto &e : appbar_list) if (e.hWnd == d->hWnd) return 0;
+        appbar_list.push_back({ d->hWnd, d->uCallbackMessage, 0, { 0, 0, 0, 0 }, false });
         return 1;
     }
     case 1 /* ABM_REMOVE */: {
-        if (!d || d->cbSize < sizeof(APPBARDATA_)) return 0;
-        tt::ScopedLock l(appbar_lock);
-        auto it = std::find(appbar_list.begin(), appbar_list.end(), d->hWnd);
-        if (it != appbar_list.end()) appbar_list.erase(it);
+        if (!d || !tt_mem_readable(d, sizeof(APPBARDATA_)) || d->cbSize < sizeof(APPBARDATA_)) return 0;
+        std::vector<std::pair<HWND, UINT>> notify;
+        {
+            tt::ScopedLock l(appbar_lock);
+            for (auto it = appbar_list.begin(); it != appbar_list.end(); ++it) {
+                if (it->hWnd == d->hWnd) {
+                    bool was_pos = it->positioned;
+                    appbar_list.erase(it);
+                    if (was_pos) {
+                        for (const auto &e : appbar_list)
+                            if (e.positioned) notify.push_back({ e.hWnd, e.cb_msg });
+                    }
+                    break;
+                }
+            }
+        }
+        appbar_notify_list(notify);
         return 1;
     }
     case 2 /* ABM_QUERYPOS */:
     case 3 /* ABM_SETPOS */: {
-        if (!d || d->cbSize < sizeof(APPBARDATA_)) return 0;
+        if (!d || !tt_mem_writable(d, sizeof(APPBARDATA_)) || d->cbSize < sizeof(APPBARDATA_)) return 0;
         int w, h;
         appbar_screen_size(&w, &h);
-        d->rc.left = std::clamp<LONG>(d->rc.left, 0, w);
-        d->rc.right = std::clamp<LONG>(d->rc.right, d->rc.left, w);
-        d->rc.top = std::clamp<LONG>(d->rc.top, 0, h);
-        d->rc.bottom = std::clamp<LONG>(d->rc.bottom, d->rc.top, h);
+        RECT rc = d->rc;
+        rc.left = std::clamp<LONG>(rc.left, 0, w);
+        rc.right = std::clamp<LONG>(rc.right, rc.left, w);
+        rc.top = std::clamp<LONG>(rc.top, 0, h);
+        rc.bottom = std::clamp<LONG>(rc.bottom, rc.top, h);
+        std::vector<std::pair<HWND, UINT>> notify;
+        {
+            tt::ScopedLock l(appbar_lock);
+            appbar_adjust_rect_locked(d->hWnd, d->uEdge, rc, w, h);
+            if (msg == 3 /* ABM_SETPOS */) {
+                bool found = false, changed = false;
+                for (auto &e : appbar_list) {
+                    if (e.hWnd == d->hWnd) {
+                        changed = !e.positioned || e.edge != d->uEdge ||
+                                  e.rc.left != rc.left || e.rc.top != rc.top ||
+                                  e.rc.right != rc.right || e.rc.bottom != rc.bottom;
+                        e.edge = d->uEdge;
+                        e.rc = rc;
+                        e.positioned = true;
+                        found = true;
+                    } else if (found && changed && e.positioned) {
+                        notify.push_back({ e.hWnd, e.cb_msg });
+                    }
+                }
+            }
+        }
+        d->rc = rc;
+        appbar_notify_list(notify);
         return 1;
     }
     case 6 /* ABM_ACTIVATE */:
     case 9 /* ABM_WINDOWPOSCHANGED */:
     case 10 /* ABM_SETSTATE */:
-        return d && d->cbSize >= sizeof(APPBARDATA_) ? 1 : 0;
+        return d && tt_mem_readable(d, sizeof(APPBARDATA_)) && d->cbSize >= sizeof(APPBARDATA_) ? 1 : 0;
     default:
         return 0;
     }
@@ -1567,28 +1656,94 @@ using tt_shell_ext_com::IAgileReference_;
 TT_GUID(IID_IAgileReference_, 0xC03F6A43, 0x65A4, 0x9818, 0x98, 0x7E, 0xE0, 0xB8, 0x10, 0xD2, 0xA6, 0xF2);
 TT_GUID(IID_IAgileObject_s, 0x94EA2B94, 0xE9CC, 0x49E0, 0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90);
 TT_GUID(IID_INoMarshal_s, 0xECC8691B, 0xC1DB, 0x4DC0, 0x85, 0x5E, 0x65, 0xF6, 0xC5, 0x51, 0xAF, 0x49);
+struct AgileRef;
+struct AgileProxy final : tt::IUnknown {
+    LONG refs = 1;
+    AgileRef *owner;
+    explicit AgileProxy(AgileRef *o);
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override;
+};
 struct AgileRef final : IAgileReference_ {
-    LONG refs = 1; tt::IUnknown *obj;   /* owns the reference it is given */
-    explicit AgileRef(tt::IUnknown *o) : obj(o) {}
+    LONG refs = 1;
+    tt::IUnknown *obj;   /* owns the reference it is given */
+    long origin_apt;
+    DWORD origin_tid;
+    bool is_agile;
+    int options;
+    int marshaled = 0;
+    AgileRef(tt::IUnknown *o, long apt, DWORD tid, bool agile, int opts)
+        : obj(o), origin_apt(apt), origin_tid(tid), is_agile(agile), options(opts) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return (HRESULT)0x80004003;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return (HRESULT)0x80004003;
+        *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return (HRESULT)0x80004003; }
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return (HRESULT)0x80004003;
         if (*piid == IID_IUnknown_s || *piid == IID_IAgileReference_ || *piid == IID_IAgileObject_s) { AddRef(); *out = this; return 0; }
-        *out = nullptr; return (HRESULT)0x80004002;
+        return (HRESULT)0x80004002;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) { obj->Release(); delete this; } return (ULONG)r; }
-    HRESULT WINAPI Resolve(const GUID &iid, void **out) override { return obj->QueryInterface(iid, out); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+        if (!r) {
+            if (__atomic_load_n(&marshaled, __ATOMIC_ACQUIRE)) obj->Release();
+            obj->Release();
+            delete this;
+        }
+        return (ULONG)r;
+    }
+    HRESULT WINAPI Resolve(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return (HRESULT)0x80004003;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return (HRESULT)0x80004003;
+        long cur_apt = tt_com_apartment();
+        if (cur_apt < 0) return (HRESULT)0x800401F0; /* CO_E_NOTINITIALIZED */
+        DWORD cur_tid = tt_current() ? tt_current()->tid : 0;
+        if (!is_agile && options == 1 /* AGILEREFERENCE_DELAYEDMARSHAL */ && cur_tid != origin_tid) {
+            if (__atomic_exchange_n(&marshaled, 1, __ATOMIC_ACQ_REL) == 0)
+                obj->AddRef();
+        }
+        bool same_apt = is_agile || (origin_apt == 0 && cur_apt == 0) || (origin_apt > 0 && origin_apt == cur_apt);
+        if (same_apt || !(*piid == IID_IUnknown_s)) return obj->QueryInterface(*piid, out);
+        void *probe = nullptr;
+        HRESULT hr = obj->QueryInterface(*piid, &probe);
+        if (hr < 0 || !probe) return hr < 0 ? hr : (HRESULT)0x80004002;
+        ((tt::IUnknown *)probe)->Release();
+        AgileProxy *px = new (std::nothrow) AgileProxy(this);
+        if (!px) return (HRESULT)0x8007000E;
+        *out = static_cast<tt::IUnknown *>(px);
+        return 0;
+    }
 };
+AgileProxy::AgileProxy(AgileRef *o) : owner(o) { owner->AddRef(); }
+HRESULT WINAPI AgileProxy::QueryInterface(const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return (HRESULT)0x80004003;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return (HRESULT)0x80004003;
+    if (*piid == IID_IUnknown_s) { AddRef(); *out = this; return 0; }
+    return (HRESULT)0x80004002;
+}
+ULONG WINAPI AgileProxy::Release()
+{
+    LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+    if (!r) { AgileRef *o = owner; delete this; o->Release(); }
+    return (ULONG)r;
+}
 }
 static WINAPI HRESULT tt_RoGetAgileReference(int options, const GUID *iid, tt::IUnknown *unk, void **out)
 {
-    if (!out) return E_INVALIDARG_;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
     *out = nullptr;
-    if (!unk || !iid) return E_INVALIDARG_;
-    if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
+    if (!unk || !iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG_;
+    long apt = tt_com_apartment();
+    if (apt < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
     if (options != 0 /* AGILEREFERENCE_DEFAULT */ && options != 1 /* AGILEREFERENCE_DELAYEDMARSHAL */) return E_INVALIDARG_;
     void *probe = nullptr;
     if (unk->QueryInterface(*iid, &probe) < 0 || !probe) return (HRESULT)0x80004002;   /* E_NOINTERFACE */
@@ -1598,7 +1753,14 @@ static WINAPI HRESULT tt_RoGetAgileReference(int options, const GUID *iid, tt::I
         ((tt::IUnknown *)no_marshal)->Release(); obj->Release();
         return (HRESULT)0x80004021;   /* CO_E_NOT_SUPPORTED */
     }
-    AgileRef *ref = new (std::nothrow) AgileRef(obj);
+    bool is_agile = false;
+    void *agile_p = nullptr;
+    if (unk->QueryInterface(IID_IAgileObject_s, &agile_p) >= 0 && agile_p) {
+        is_agile = true;
+        ((tt::IUnknown *)agile_p)->Release();
+    }
+    DWORD tid = tt_current() ? tt_current()->tid : 0;
+    AgileRef *ref = new (std::nothrow) AgileRef(obj, apt, tid, is_agile, options);
     if (!ref) { obj->Release(); return (HRESULT)0x8007000E; }
     *out = static_cast<IAgileReference_ *>(ref);
     return 0;
@@ -3176,10 +3338,22 @@ static WINAPI HRESULT tt_EnableThemeDialogTexture(HWND w, DWORD f) { (void)f; re
 extern "C" void tt_shell_window_destroyed(HWND h)
 {
     if (!h) return;
+    std::vector<std::pair<HWND, UINT>> appbar_notify;
     {
         tt::ScopedLock l(appbar_lock);
-        appbar_list.erase(std::remove(appbar_list.begin(), appbar_list.end(), h), appbar_list.end());
+        for (auto it = appbar_list.begin(); it != appbar_list.end(); ++it) {
+            if (it->hWnd == h) {
+                bool was_pos = it->positioned;
+                appbar_list.erase(it);
+                if (was_pos) {
+                    for (const auto &e : appbar_list)
+                        if (e.positioned) appbar_notify.push_back({ e.hWnd, e.cb_msg });
+                }
+                break;
+            }
+        }
     }
+    appbar_notify_list(appbar_notify);
     {
         tt::ScopedLock l(shcn_lock);
         for (size_t i = 0; i < shcn_regs.size();) {
