@@ -213,6 +213,17 @@ static int wcsicmp_(const WCHAR *a, const WCHAR *b)
 }
 bool wic_pv_equal(const PROPVARIANT &a, const PROPVARIANT &b)
 {
+    if ((a.vt == VT_LPSTR && (b.vt == VT_LPWSTR || b.vt == VT_BSTR)) ||
+        ((a.vt == VT_LPWSTR || a.vt == VT_BSTR) && b.vt == VT_LPSTR)) {
+        const char *as = (const char *)(a.vt == VT_LPSTR ? a.pwszVal : b.pwszVal);
+        const WCHAR *ws = (a.vt == VT_LPSTR ? b.pwszVal : a.pwszVal);
+        if (!as || !ws) return !as && !ws;
+        WCHAR *w = tt_u2w(as, -1);
+        if (!w) return false;
+        bool eq = !wcsicmp_(w, ws);
+        free(w);
+        return eq;
+    }
     if (a.vt != b.vt) return false;
     switch (a.vt) {
     case VT_EMPTY: return true;

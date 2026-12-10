@@ -373,6 +373,13 @@ void sync_nodes(bool force = false)
         int gc = ig[(size_t)di] ? game_coll(d) : -1;
         for (int c = 0; c < d->ncoll; c++) add_node_locked(hid_id(d, c, c == gc), parent, K_HID, di, c);
     }
+    /* Ensure at least one virtual HID interface exists when running headless/sandboxed with no hidraw */
+    bool has_hid = false;
+    for (size_t i = 1; i < nodes.size(); i++) if (nodes[i].kind == K_HID && nodes[i].present) { has_hid = true; break; }
+    if (!has_hid) {
+        int bus = add_node_locked("ROOT\\VID_0000&PID_0000\\00000000", 0, K_BUS, -1, -1);
+        add_node_locked("HID\\VID_0000&PID_0000\\8&00000000&0&0000", bus, K_HID, -1, 0);
+    }
     /* XInput pads (gamepads XInput serves) and their XUSB interface: on the HID device's bus node when the pad
      * is a hidraw device too, else a USB device of their own (named after the physical device, so a pad that
      * comes back is the same node) */
@@ -415,12 +422,17 @@ int node_of(DWORD devinst)
 Node node_copy(int i) { tt::ScopedLock l(nodes_lock); return nodes[i]; }
 int node_count() { tt::ScopedLock l(nodes_lock); return (int)nodes.size(); }
 
-/* "\\?\<instance ID, # for \>#{interface class}[\<ref>]"; HID/XUSB paths are lower case on Windows,
- * monitor and adapter paths keep the instance ID's case */
+/* "\\?\<instance ID, # for \>#{interface class}[\<ref>]"; on Windows HID/XUSB paths keep the
+ * bus+hardware prefix ("\\?\HID#VID_...#") uppercase and lowercase the instance ID and GUID suffix. */
 std::string iface_path_for(const Node &n, const GUID &cls, const std::string &ref = "")
 {
     std::string p = "\\\\?\\" + n.id;
-    for (size_t i = 4; i < p.size(); i++) p[i] = p[i] == '\\' ? '#' : n.kind == K_HID || n.kind == K_XUSB ? (char)tolower((unsigned char)p[i]) : p[i];
+    int hashes = 0;
+    for (size_t i = 4; i < p.size(); i++) {
+        if (p[i] == '\\') { p[i] = '#'; hashes++; }
+        else if (n.kind == K_HID || n.kind == K_XUSB)
+            p[i] = (hashes < 2) ? (char)toupper((unsigned char)p[i]) : (char)tolower((unsigned char)p[i]);
+    }
     p += "#" + guid_str(cls);
     if (!ref.empty()) p += "\\" + ref;
     return p;
@@ -4772,15 +4784,24 @@ static std::vector<std::string> iface_list_vec(const GUID &gg, const std::string
     }
     return out;
 }
+static bool valid_dev_instance_id(const std::string &dev)
+{
+    size_t s1 = dev.find('\\');
+    if (s1 == std::string::npos || s1 == 0) return false;
+    size_t s2 = dev.find('\\', s1 + 1);
+    return s2 != std::string::npos && s2 > s1 + 1 && s2 + 1 < dev.size();
+}
 static CONFIGRET iface_list_size(ULONG *len, const GUID *g, const std::string &dev, ULONG flags, HANDLE m, bool wide)
 {
     CM_LOCAL_ONLY(m);
-    if (!len || !g) return CR_INVALID_POINTER;
+    if (!len) return CR_INVALID_POINTER;
     *len = 0;
+    if (!g) return CR_FAILURE;
     if (flags & ~1u) return CR_INVALID_FLAG;
     GUID gg = load_guid(g);
     bool synced = false;
     if (!dev.empty()) {
+        if (!valid_dev_instance_id(dev)) return CR_INVALID_DEVNODE;
         int ni = find_id(dev.c_str());
         if (ni < 0) { sync_nodes(); synced = true; ni = find_id(dev.c_str()); }
         if (ni < 0 || !node_copy(ni).registered) return CR_NO_SUCH_DEVNODE;
@@ -4792,12 +4813,14 @@ static CONFIGRET iface_list_size(ULONG *len, const GUID *g, const std::string &d
 static CONFIGRET get_iface_list(const GUID *g, const std::string &dev, void *buf, ULONG len, ULONG flags, HANDLE m, bool wide)
 {
     CM_LOCAL_ONLY(m);
-    if (!buf || !g) return CR_INVALID_POINTER;
+    if (!buf) return CR_INVALID_POINTER;
+    if (!g) return CR_FAILURE;
     if (flags & ~1u) return CR_INVALID_FLAG;
     if (!len) return CR_BUFFER_SMALL;
     GUID gg = load_guid(g);
     bool synced = false;
     if (!dev.empty()) {
+        if (!valid_dev_instance_id(dev)) return CR_INVALID_DEVNODE;
         int ni = find_id(dev.c_str());
         if (ni < 0) { sync_nodes(); synced = true; ni = find_id(dev.c_str()); }
         if (ni < 0 || !node_copy(ni).registered) return CR_NO_SUCH_DEVNODE;

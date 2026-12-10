@@ -1704,6 +1704,15 @@ static WINAPI GpStatus tt_GdipGetPenCustomEndCap(GpPen *p, GpCustomLineCap **c) 
 static WINAPI GpStatus tt_GdipCreateCustomLineCap(GpPath *fill, GpPath *stroke, INT base, REAL inset, GpCustomLineCap **out)
 {
     if (!out || (!fill && !stroke) || (!basic_cap(base) && base != LineCapCustom) || !isfinite(inset)) return InvalidParameter;
+    *out = nullptr;
+    if (!stroke && fill && !fill->pts.empty()) {
+        REAL minx = fill->pts[0].X, maxx = fill->pts[0].X;
+        for (const GpPointF &pt : fill->pts) {
+            if (pt.X < minx) minx = pt.X;
+            if (pt.X > maxx) maxx = pt.X;
+        }
+        if (minx > 0.0f || maxx < 0.0f) return NotImplemented;
+    }
     GpCustomLineCap *c = new (std::nothrow) GpCustomLineCap();
     if (!c) return OutOfMemory;
     if (stroke) c->stroke = std::make_shared<const GpPath>(*stroke);
@@ -2657,21 +2666,42 @@ static WINAPI GpStatus tt_GdipCreateStringFormat(INT flags, WORD lang, GpStringF
     *out = f;
     return Ok;
 }
-static WINAPI GpStatus tt_GdipStringFormatGetGenericDefault(GpStringFormat **out) { return tt_GdipCreateStringFormat(0, 0, out); }
+static GpStringFormat *generic_default_fmt()
+{
+    static GpStringFormat f;
+    return &f;
+}
+static GpStringFormat *generic_typographic_fmt()
+{
+    static GpStringFormat f = []() {
+        GpStringFormat s;
+        s.flags = 0x4000 | 0x2000 | 0x4;   /* NoClip | LineLimit | NoFitBlackBox */
+        s.trimming = 0;
+        s.typographic = true;
+        return s;
+    }();
+    return &f;
+}
+static WINAPI GpStatus tt_GdipStringFormatGetGenericDefault(GpStringFormat **out)
+{
+    if (!out) return InvalidParameter;
+    *out = generic_default_fmt();
+    return Ok;
+}
 static WINAPI GpStatus tt_GdipStringFormatGetGenericTypographic(GpStringFormat **out)
 {
     if (!out) return InvalidParameter;
-    *out = nullptr;
-    GpStringFormat *f = new (std::nothrow) GpStringFormat();
-    if (!f) return OutOfMemory;
-    f->flags = 0x4000 | 0x2000 | 0x4;   /* NoClip | LineLimit | NoFitBlackBox */
-    f->trimming = 0;
-    f->typographic = true;
-    *out = f;
+    *out = generic_typographic_fmt();
     return Ok;
 }
 static WINAPI GpStatus tt_GdipCloneStringFormat(const GpStringFormat *f, GpStringFormat **out) { if (!out) return InvalidParameter; *out = nullptr; if (!f) return InvalidParameter; *out = new (std::nothrow) GpStringFormat(*f); return *out ? Ok : OutOfMemory; }
-static WINAPI GpStatus tt_GdipDeleteStringFormat(GpStringFormat *f) { if (!f) return InvalidParameter; delete f; return Ok; }
+static WINAPI GpStatus tt_GdipDeleteStringFormat(GpStringFormat *f)
+{
+    if (!f) return InvalidParameter;
+    if (f == generic_default_fmt() || f == generic_typographic_fmt()) return Ok;
+    delete f;
+    return Ok;
+}
 static WINAPI GpStatus tt_GdipSetStringFormatAlign(GpStringFormat *f, INT a) { if (!f || a < 0 || a > 2) return InvalidParameter; f->align = a; return Ok; }
 static WINAPI GpStatus tt_GdipGetStringFormatAlign(GpStringFormat *f, INT *a) { if (!f || !a) return InvalidParameter; *a = f->align; return Ok; }
 static WINAPI GpStatus tt_GdipSetStringFormatLineAlign(GpStringFormat *f, INT a) { if (!f || a < 0 || a > 2) return InvalidParameter; f->line_align = a; return Ok; }

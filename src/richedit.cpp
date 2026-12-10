@@ -4034,9 +4034,9 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     }
     HRESULT WINAPI GetDuplicate(tt_tom::ITextRange_ **r) override
     {
+        if (!ed) return E_CO_RELEASED;
         if (!r) return E_INVALIDARG;
         *r = nullptr;
-        if (!ed) return E_CO_RELEASED;
         LONG lo, hi; get_bounds(lo, hi);
         *r = new (std::nothrow) TomRange(ed, false, lo, hi);
         return *r ? S_OK : E_OUTOFMEMORY;

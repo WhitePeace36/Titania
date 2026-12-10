@@ -624,8 +624,9 @@ void dash_figs(const GpPen *pen, REAL w, std::vector<Poly> &figs, std::vector<bo
     }
     if (pat.empty()) return;
     if (pat.size() & 1) { size_t k = pat.size(); for (size_t i = 0; i < k; i++) pat.push_back(pat[i]); }
+    REAL dw = w > 1.0f ? w : 1.0f;
     REAL total = 0;
-    for (REAL &v : pat) { v *= w; total += v; }
+    for (REAL &v : pat) { v *= dw; total += v; }
     if (!(total > 1e-3f)) return;
     std::vector<Poly> out;
     std::vector<bool> oc;
@@ -637,7 +638,7 @@ void dash_figs(const GpPen *pen, REAL w, std::vector<Poly> &figs, std::vector<bo
         size_t n = d.size(), segs = closed[f] ? n : n - 1;
         if (n < 2) continue;
         if (!budget) { out.push_back(d); oc.push_back(closed[f]); continue; }
-        double pos = fmod((double)pen->dash_offset * w, (double)total);
+        double pos = fmod((double)pen->dash_offset * dw, (double)total);
         if (pos < 0) pos += total;
         size_t k = 0;
         while (pos >= pat[k]) { pos -= pat[k]; k = (k + 1) % pat.size(); }
@@ -909,7 +910,7 @@ struct GpPathIterator {
     std::vector<GpPointF> pts;
     std::vector<BYTE> types;
     INT sub_pos = 0, mark_pos = 0;
-    INT cur_end = -1, type_pos = 0;   /* the current subpath's last point (-1: none) and the next type run's start */
+    INT cur_start = -1, cur_end = -1, type_pos = 0;   /* current subpath bounds (-1: none) and next type run's start */
     INT count() const { return (INT)pts.size(); }
 };
 static WINAPI GpStatus tt_GdipCreatePathIter(GpPathIterator **out, GpPath *p)
@@ -943,7 +944,7 @@ static WINAPI GpStatus tt_GdipPathIterRewind(GpPathIterator *it)
 {
     if (!it) return InvalidParameter;
     it->sub_pos = it->mark_pos = it->type_pos = 0;
-    it->cur_end = -1;
+    it->cur_start = it->cur_end = -1;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipPathIterNextSubpath(GpPathIterator *it, INT *res, INT *start, INT *end, BOOL *closed)
@@ -951,13 +952,13 @@ static WINAPI GpStatus tt_GdipPathIterNextSubpath(GpPathIterator *it, INT *res, 
     if (!it || !res || !start || !end || !closed) return InvalidParameter;
     INT n = it->count();
     if (!n) { *res = 0; return Ok; }   /* Windows: only the count for an empty iterator */
-    if (it->sub_pos >= n) { *res = *start = *end = 0; *closed = TRUE; it->cur_end = -1; return Ok; }
+    if (it->sub_pos >= n) { *res = *start = *end = 0; *closed = TRUE; it->cur_start = it->cur_end = -1; return Ok; }
     INT s = it->sub_pos, i = s + 1;
     while (i < n && (it->types[i] & PathPointTypePathTypeMask) != PathPointTypeStart) i++;
     *start = s; *end = i - 1; *res = i - s;
     *closed = (it->types[i - 1] & PathPointTypeCloseSubpath) != 0;
     it->sub_pos = i;
-    it->cur_end = i - 1; it->type_pos = s;
+    it->cur_start = s; it->cur_end = i - 1; it->type_pos = s;
     return Ok;
 }
 static void copy_range(const GpPathIterator *it, INT s, INT e, GpPath *p)
@@ -980,7 +981,12 @@ static WINAPI GpStatus tt_GdipPathIterNextPathType(GpPathIterator *it, INT *res,
 {
     if (!it || !res || !type || !start || !end) return InvalidParameter;
     INT s = it->type_pos;
-    if (it->cur_end < 0 || s >= it->cur_end) { *res = 0; return Ok; }
+    if (it->cur_end < 0 || s > it->cur_end) { *res = 0; return Ok; }
+    if (s == it->cur_end) {
+        if (s == it->cur_start) { *start = s; *end = s; *res = 1; it->type_pos = s + 1; return Ok; }
+        *res = 0;
+        return Ok;
+    }
     BYTE t = it->types[s + 1] & PathPointTypePathTypeMask;
     INT e = s + 1;
     while (e < it->cur_end && (it->types[e + 1] & PathPointTypePathTypeMask) == t) e++;
@@ -1059,7 +1065,7 @@ static WINAPI GpStatus tt_GdipWarpPath(GpPath *p, GpMatrix *m, const GpPointF *p
     }
     std::vector<Poly> figs;
     std::vector<bool> closed;
-    flatten(*p, m ? *m : GpMatrix(), safe_flatness(flatness), figs, &closed);
+    flatten(*p, GpMatrix(), safe_flatness(flatness), figs, &closed);
     for (Poly &f : figs)
         for (GpPointF &pt : f) {
             double u = (pt.X - x) / w, v = (pt.Y - y) / h;
@@ -1072,6 +1078,7 @@ static WINAPI GpStatus tt_GdipWarpPath(GpPath *p, GpMatrix *m, const GpPointF *p
                 pt.X = (REAL)((hm[0] * u + hm[1] * v + hm[2]) / d);
                 pt.Y = (REAL)((hm[3] * u + hm[4] * v + hm[5]) / d);
             }
+            if (m) pt = xf(*m, pt.X, pt.Y);
         }
     bool nf = p->newfig;
     *p = figs_to_path(figs, closed, p->fill);

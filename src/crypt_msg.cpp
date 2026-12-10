@@ -352,13 +352,15 @@ static WINAPI BOOL tt_CryptProtectData(DATA_BLOB_ *in, const WCHAR *desc, DATA_B
     EVP_CIPHER_CTX_free(c); OPENSSL_cleanse(key, 32);
     if (!ok) { tt_heap_free(b); tt_set_last_error(NTE_BAD_KEY_); return FALSE; }
     out->cbData = total; out->pbData = b;
+    tt_set_last_error(0 /* ERROR_SUCCESS */);
     return TRUE;
 }
 static WINAPI BOOL tt_CryptUnprotectData(DATA_BLOB_ *in, WCHAR **desc, DATA_BLOB_ *entropy, void *res, void *prompt, DWORD flags, DATA_BLOB_ *out)
 {
     (void)res; (void)prompt; (void)flags;
     unsigned char key[32];
-    if (!in || !out || !in->pbData || in->cbData < 36 || memcmp(in->pbData, "TTDP", 4)) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
+    if (!in || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!in->pbData || in->cbData < 36 || memcmp(in->pbData, "TTDP", 4)) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
     if (entropy && entropy->cbData && (!entropy->pbData || entropy->cbData > (DWORD)INT32_MAX)) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
     DWORD dl; memcpy(&dl, in->pbData + 4, 4);
     if (dl > in->cbData - 36 || dl > (DWORD)(INT32_MAX - 8)) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }

@@ -1133,7 +1133,12 @@ static const void *create_ctx(ctype t, DWORD enc, const BYTE *der, DWORD n)
 }
 static WINAPI const CERT_CONTEXT *tt_CertCreateCertificateContext(DWORD enc, const BYTE *der, DWORD n) { return (const CERT_CONTEXT *)create_ctx(CT_CERT, enc, der, n); }
 static WINAPI const CRL_CONTEXT *tt_CertCreateCRLContext(DWORD enc, const BYTE *der, DWORD n) { return (const CRL_CONTEXT *)create_ctx(CT_CRL, enc, der, n); }
-static WINAPI const CTL_CONTEXT *tt_CertCreateCTLContext(DWORD enc, const BYTE *der, DWORD n) { return (const CTL_CONTEXT *)create_ctx(CT_CTL, enc, der, n); }
+static WINAPI const CTL_CONTEXT *tt_CertCreateCTLContext(DWORD enc, const BYTE *der, DWORD n)
+{
+    const CTL_CONTEXT *ctx = (const CTL_CONTEXT *)create_ctx(CT_CTL, enc, der, n);
+    if (!ctx && (enc & 0x10001u)) tt_set_last_error(ERROR_INVALID_DATA);
+    return ctx;
+}
 static WINAPI const void *tt_CertCreateContext(DWORD type, DWORD enc, const BYTE *der, DWORD n, DWORD flags, void *para)
 {
     (void)flags; (void)para;

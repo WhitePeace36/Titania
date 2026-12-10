@@ -360,7 +360,7 @@ WINAPI void notification_unhook(ULONG_PTR) {}
 static WINAPI GpStatus tt_GdiplusStartup(ULONG_PTR *token, const StartupInput *in, StartupOutput *out)
 {
     if (!token || !in) return InvalidParameter;
-    if (in->GdiplusVersion < 1 || in->GdiplusVersion > 3) return UnsupportedGdiplusVersion;
+    if (in->GdiplusVersion < 1 || in->GdiplusVersion > 2) return UnsupportedGdiplusVersion;
     if (in->SuppressBackgroundThread && !out) return InvalidParameter;
     if (out) {
         out->NotificationHook = in->SuppressBackgroundThread ? (void *)notification_hook : nullptr;

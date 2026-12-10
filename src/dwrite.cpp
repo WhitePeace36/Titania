@@ -338,6 +338,35 @@ void build_system(void)
         }
         FcPatternDestroy(q);
         if (target < 0) continue;
+        /* Only alias "Segoe UI Emoji" when the target font actually has an OpenType CPAL color table */
+        if (!strcmp(wf, "Segoe UI Emoji")) {
+            bool has_cpal = false;
+            for (int fi : c->families[target].fonts) {
+                FILE *fp = fopen(c->fonts[fi].path.c_str(), "rb");
+                if (!fp) continue;
+                uint8_t hdr[12];
+                if (fread(hdr, 1, 12, fp) == 12) {
+                    uint32_t off = 0;
+                    if (!memcmp(hdr, "ttcf", 4)) {
+                        uint8_t o4[4];
+                        if (fread(o4, 1, 4, fp) == 4) off = ((uint32_t)o4[0] << 24) | ((uint32_t)o4[1] << 16) | ((uint32_t)o4[2] << 8) | o4[3];
+                        if (off && fseek(fp, (long)off, SEEK_SET) == 0 && fread(hdr, 1, 12, fp) != 12) off = ~0u;
+                    }
+                    if (off != ~0u) {
+                        uint16_t nt = (uint16_t)((hdr[4] << 8) | hdr[5]);
+                        if (nt > 256) nt = 256;
+                        for (uint16_t ti = 0; ti < nt; ti++) {
+                            uint8_t rec[16];
+                            if (fread(rec, 1, 16, fp) != 16) break;
+                            if (!memcmp(rec, "CPAL", 4)) { has_cpal = true; break; }
+                        }
+                    }
+                }
+                fclose(fp);
+                if (has_cpal) break;
+            }
+            if (!has_cpal) continue;
+        }
         FamilyEntry alias{ W(wf), {} };
         int fam_idx = (int)c->families.size();
         for (int fi : std::vector<int>(c->families[target].fonts)) {

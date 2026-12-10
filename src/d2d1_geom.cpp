@@ -647,12 +647,35 @@ struct StrokeStyle final : tt::Com<StrokeStyle, ID2D1StrokeStyle1> {
     UINT32 WINAPI GetLineJoin() override { return p.join; }
     FLOAT WINAPI GetDashOffset() override { return p.dash_offset; }
     UINT32 WINAPI GetDashStyle() override { return p.dash_style; }
-    UINT32 WINAPI GetDashesCount() override { return p.dash_style == D2D1_DASH_STYLE_CUSTOM ? (UINT32)p.dashes.size() : 0; }
+    UINT32 WINAPI GetDashesCount() override
+    {
+        switch (p.dash_style) {
+        case 1: return 2;
+        case 2: return 2;
+        case 3: return 4;
+        case 4: return 6;
+        case D2D1_DASH_STYLE_CUSTOM: return (UINT32)p.dashes.size();
+        default: return 0;
+        }
+    }
     void WINAPI GetDashes(FLOAT *d, UINT32 n) override
     {
         if (!d) return;
+        static const FLOAT d_dash[2] = { 2.0f, 2.0f };
+        static const FLOAT d_dot[2] = { 0.0f, 2.0f };
+        static const FLOAT d_dashdot[4] = { 2.0f, 2.0f, 0.0f, 2.0f };
+        static const FLOAT d_dashdotdot[6] = { 2.0f, 2.0f, 0.0f, 2.0f, 0.0f, 2.0f };
+        const FLOAT *src = nullptr;
         UINT32 have = GetDashesCount();
-        for (UINT32 i = 0; i < n; i++) d[i] = i < have ? p.dashes[i] : 0;
+        switch (p.dash_style) {
+        case 1: src = d_dash; break;
+        case 2: src = d_dot; break;
+        case 3: src = d_dashdot; break;
+        case 4: src = d_dashdotdot; break;
+        case D2D1_DASH_STYLE_CUSTOM: src = p.dashes.data(); break;
+        default: have = 0; break;
+        }
+        for (UINT32 i = 0; i < n; i++) d[i] = (i < have && src) ? src[i] : 0.0f;
     }
     UINT32 WINAPI GetStrokeTransformType() override { return p.transform_type; }
 };
@@ -670,11 +693,12 @@ HRESULT create_stroke_style(Factory *f, const D2D1_STROKE_STYLE_PROPERTIES1 &p, 
     *out = nullptr;
     if (p.startCap > 3 || p.endCap > 3 || p.dashCap > 3 || p.lineJoin > 3 || p.dashStyle > 5 || p.transformType > 2) return E_INVALIDARG;
     if (p.dashStyle == D2D1_DASH_STYLE_CUSTOM) { if (!dashes || !n) return E_INVALIDARG; }
-    else if (dashes || n) return E_INVALIDARG;
-    auto *s = new StrokeStyle(f);
+    else if (dashes) return E_INVALIDARG;
+    auto *s = new (std::nothrow) StrokeStyle(f);
+    if (!s) return E_OUTOFMEMORY;
     s->p.start_cap = p.startCap; s->p.end_cap = p.endCap; s->p.dash_cap = p.dashCap; s->p.join = p.lineJoin;
     s->p.miter_limit = p.miterLimit; s->p.dash_style = p.dashStyle; s->p.dash_offset = p.dashOffset; s->p.transform_type = p.transformType;
-    if (dashes) s->p.dashes.assign(dashes, dashes + n);
+    if (p.dashStyle == D2D1_DASH_STYLE_CUSTOM && dashes) s->p.dashes.assign(dashes, dashes + n);
     *out = s;
     return S_OK;
 }

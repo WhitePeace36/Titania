@@ -302,8 +302,8 @@ static WINAPI GpStatus tt_GdipSetPenCompoundArray(GpPen *p, const REAL *a, INT n
 static WINAPI GpStatus tt_GdipGetPenCompoundCount(GpPen *p, INT *n) { if (!p || !n) return InvalidParameter; *n = (INT)p->compound.size(); return Ok; }
 static WINAPI GpStatus tt_GdipGetPenCompoundArray(GpPen *p, REAL *a, INT n)
 {
-    if (!p || !a || n < 0 || (size_t)n > p->compound.size()) return InvalidParameter;
-    memcpy(a, p->compound.data(), (size_t)n * sizeof(REAL));
+    if (!p || !a || (n > 0 && (size_t)n > p->compound.size())) return InvalidParameter;
+    if (n > 0) memcpy(a, p->compound.data(), (size_t)n * sizeof(REAL));
     return Ok;
 }
 /* PenType: the brush types (SolidColor 0 .. LinearGradient 4) */

@@ -42,7 +42,8 @@ static bool paint_for_brush(gdi_dc *dc, HGDIOBJ hb, gdi_paint *p)
         return true;
     }
     HGDIOBJ old = dc->s.brush; int rop = dc->s.rop2;
-    dc->s.brush = hb; dc->s.rop2 = 13;
+    if (hb) dc->s.brush = hb;
+    dc->s.rop2 = 13;
     bool ok = gdi_brush_paint(dc, p);
     dc->s.brush = old; dc->s.rop2 = rop;
     return ok;

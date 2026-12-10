@@ -3879,8 +3879,18 @@ static WINAPI HRESULT tt_UiaGetPropertyValue(void *huianode, int prop_id, VARIAN
         res.bstrVal = formatted;
     }
     if (hr == S_OK && res.vt == VT_EMPTY && prop_id == PROP_RuntimeId) {
-        int ids[3] = { UiaAppendRuntimeId_, (int)getpid(), (int)(uid & 0x7FFFFFFFu) };
-        SAFEARRAY *sa = make_int_safearray(ids, 3);
+        SAFEARRAY *sa = nullptr;
+        if (prov) {
+            IRawElementProviderFragment_ *frag = nullptr;
+            if (prov->QueryInterface(IID_IRawElementProviderFragment_, (void **)&frag) == S_OK && frag) {
+                frag->GetRuntimeId(&sa);
+                frag->Release();
+            }
+        }
+        if (!sa) {
+            int ids[3] = { UiaAppendRuntimeId_, (int)getpid(), (int)(uid & 0x7FFFFFFFu) };
+            sa = make_int_safearray(ids, 3);
+        }
         if (sa) { res.vt = (VARTYPE)(VT_ARRAY | VT_I4); res.parray = sa; }
     }
     if (prov) prov->Release();
