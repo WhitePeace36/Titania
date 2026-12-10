@@ -927,11 +927,21 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
     DWORD need_acc = 0;
     switch (cls) {
     case 4: case 18: case 23: case 24: case 34: case 35: need_acc = 0x80u /* FILE_READ_ATTRIBUTES */; break;
-    case 5: case 6: case 7: case 8: case 9: case 14: case 16: case 17: case 48: case 59: need_acc = 0; break;
+    case 5: case 6: case 7: case 8: case 9: case 14: case 16: case 17: case 26: case 48: case 59: need_acc = 0; break;
     default: io->Information = 0; return io->Status = ST_INVALID_INFO_CLASS;
     }
     if (!file_access_ok(h, need_acc)) return ST_ACCESS_DENIED;
     io->Information = 0;
+    if (cls == 26 && o->u.file.fd < 0) {   /* FileMailslotQueryInformation */
+        extern bool tt_mailslot_any(void);
+        extern NTSTATUS tt_mailslot_query_info(tt_object *o, void *buf, ULONG len, ULONG_PTR *info_out);
+        if (tt_mailslot_any()) {
+            ULONG_PTR info = 0;
+            NTSTATUS_ st = (NTSTATUS_)tt_mailslot_query_info(o.get(), buf, len, &info);
+            io->Information = info;
+            return io->Status = st;
+        }
+    }
     if (o->u.file.pipe && (cls == 23 || cls == 24)) {   /* FilePipeInformation, FilePipeLocalInformation */
         ULONG_PTR info = 0;
         NTSTATUS_ st = tt_pipe_query_info(o.get(), cls, buf, len, &info);
@@ -1031,11 +1041,20 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
     case 10: case 13: case 64: case 65: need_acc = 0x10000u /* DELETE */; break;
     case 19: case 20: need_acc = 0x2u /* FILE_WRITE_DATA */; break;
     case 23: need_acc = 0x100u /* FILE_WRITE_ATTRIBUTES */; break;
-    case 14: case 43: need_acc = 0; break;
+    case 14: case 27: case 43: need_acc = 0; break;
     default: io->Information = 0; return io->Status = ST_INVALID_INFO_CLASS;
     }
     if (!file_access_ok(h, need_acc)) return ST_ACCESS_DENIED;
     io->Information = 0;
+    if (cls == 27 && o->u.file.fd < 0) {   /* FileMailslotSetInformation */
+        extern bool tt_mailslot_any(void);
+        extern NTSTATUS tt_mailslot_set_info(tt_object *o, const void *buf, ULONG len);
+        if (tt_mailslot_any()) {
+            NTSTATUS_ st = (NTSTATUS_)tt_mailslot_set_info(o.get(), buf, len);
+            if (st == ST_SUCCESS) { io->Information = 0; io->Status = ST_SUCCESS; }
+            return st;
+        }
+    }
     if (o->u.file.pipe && cls == 23) return io->Status = tt_pipe_set_info(o.get(), cls, (void *)buf, len);   /* FilePipeInformation */
     const uint8_t *b = (const uint8_t *)buf;
     switch (cls) {

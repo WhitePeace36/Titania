@@ -8,7 +8,6 @@
 #define PATH_API_A(name, body) static WINAPI BOOL u8_##name(LPCSTR p) { char *u = tt_win_to_unix(p); BOOL r = body; free(u); return r; }
 #define PATH_API_W(name) static WINAPI BOOL tt_##name##W(LPCWSTR p) { char *a = tt_w2u(p, -1); BOOL r = u8_##name(a); free(a); return r; }
 
-static BOOL set_err(int ok) { if (!ok) tt_set_last_error(tt_errno_to_win(errno)); return ok; }
 static int stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth = nullptr);
 /* share.cpp's view of attributes and directories */
 DWORD tt_file_attributes(const struct stat *st, const char *path) { return attrs_from_stat(st, path); }
@@ -59,8 +58,18 @@ static WINAPI BOOL u8_DeleteFile(LPCSTR p)
     char *u = tt_win_to_unix(p); BOOL r = delete_path(p, u, false); free(u); return r;
 }
 PATH_API_W(DeleteFile)
+static bool path_has_wildcards(const char *p)
+{
+    if (!p) return false;
+    if ((p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/') &&
+        (p[2] == '?' || p[2] == '.') && (p[3] == '\\' || p[3] == '/'))
+        p += 4;
+    return strpbrk(p, "*?") != nullptr;
+}
 static WINAPI BOOL u8_RemoveDirectory(LPCSTR p)
 {
+    if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    if (path_has_wildcards(p)) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
     if (device_refused(p, 267 /* ERROR_DIRECTORY: no directory */)) return FALSE;
     char *u = tt_win_to_unix(p); BOOL r = delete_path(p, u, true); free(u); return r;
 }
@@ -68,10 +77,13 @@ PATH_API_W(RemoveDirectory)
 static WINAPI BOOL u8_CreateDirectory(LPCSTR p, void *sa)
 {
     if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return FALSE; }
+    if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    if (path_has_wildcards(p)) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
     if (device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
     char *u = tt_win_to_unix(p);
+    if (!u || !*u) { free(u); tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     BOOL r = mkdir(u, 0755) == 0;
-    if (!r) tt_set_last_error(errno == EEXIST ? ERROR_ALREADY_EXISTS : tt_errno_to_win(errno));
+    if (!r) tt_set_last_error(errno == EEXIST ? ERROR_ALREADY_EXISTS : errno == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(errno));
     else tt_dir_created(u, sa);   /* the directory keeps what its descriptor says */
     free(u);
     return r;
@@ -353,7 +365,8 @@ static WINAPI BOOL u8_SetCurrentDirectory(LPCSTR p)
     char full[PATH_MAX * 2] = "";
     if (!TT_64) full_path(p, full, sizeof full);
     char *u = tt_win_to_unix(TT_64 || !full[0] ? p : full);
-    BOOL r = set_err(u && chdir(u) == 0);
+    BOOL r = u && chdir(u) == 0;
+    if (!r) tt_set_last_error(!u ? ERROR_PATH_NOT_FOUND : errno == ENOENT ? tt_path_error(u, errno) : tt_errno_to_win(errno));
     free(u);
     if (r && !TT_64 && full[0] && full[1] == ':') {
         size_t l = strlen(full);

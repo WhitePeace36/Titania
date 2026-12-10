@@ -426,7 +426,7 @@ int tt_utf7_wcstombs(const WCHAR *src, int srclen, char *dst, int dstlen)
         if (utf7_direct(*s)) { if (!put((char)*s++)) return -1; continue; }
         if (!put('+')) return -1;
         uint32_t bits = 0; int nbits = 0;
-        for (; s < e && !utf7_direct(*s); s++) {
+        for (; s < e && *s != '+' && !utf7_direct(*s); s++) {
             bits = bits << 16 | *s; nbits += 16;
             while (nbits >= 6) { nbits -= 6; if (!put(b64[(bits >> nbits) & 0x3F])) return -1; }
         }

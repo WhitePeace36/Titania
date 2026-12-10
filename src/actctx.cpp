@@ -58,6 +58,7 @@ struct sxs_class { GUID clsid; tt_sxs_class info; ULONG roster = 1; bool is_clr 
 struct sxs_proxy { GUID iid, proxy; ULONG roster = 1; std::vector<BYTE> data; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_surrogate { GUID clsid; ULONG roster = 1; std::vector<BYTE> data; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_wndclass { std::string orig, low, redir, dll; ULONG roster = 1; };
+struct sxs_typelib { GUID tlbid; std::string dll, helpdir; WORD langid = 0, flags = 0, major = 0, minor = 0; ULONG roster = 1; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_wc_loc { uint32_t off = 0, len = 0; ULONG roster = 1; };
 struct sxs_asm_info { std::string encoded_id, manifest_win, dir_win; ULONG file_count = 0; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_set {
@@ -70,7 +71,9 @@ struct sxs_set {
     std::vector<sxs_proxy> proxies;
     std::vector<sxs_surrogate> surrogates;
     std::vector<sxs_wndclass> wndclasses;
-    std::vector<BYTE> class_sec, proxy_sec, surrogate_sec, progid_sec, dll_sec, wndclass_sec, asm_info_sec;
+    std::vector<sxs_typelib> typelibs;
+    std::vector<BYTE> class_sec, proxy_sec, surrogate_sec, progid_sec, dll_sec, wndclass_sec, asm_info_sec, tlib_sec;
+    uint32_t tlib_names_off = 0, tlib_names_len = 0;
     std::unordered_map<std::string, uint32_t> progid_map;   /* lowercase progid -> offset in progid_sec */
     std::unordered_map<std::string, ULONG> progid_roster;   /* lowercase progid -> assembly roster index */
     std::unordered_map<std::string, sxs_wc_loc> dll_map;    /* lowercase dll -> entry in dll_sec */
@@ -110,9 +113,62 @@ static void act_publish(void)
 /* loader.cpp, at a thread's start and end: every thread has the (empty) stack from its start, as on Windows, where
  * code reads ActivationContextStackPointer->ActiveFrame without a check; the block lives in the thread's TLS, so
  * the TEB stops pointing at it when the thread ends */
-void tt_actctx_thread_init(void) { act_publish(); }
 static WINAPI void tt_RtlFreeThreadActivationContextStack(void);
 static void ctx_release(actctx *c);
+static ULONG_PTR next_cookie = 0x1000;
+static pthread_mutex_t inherit_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t inherit_count = 0;
+static std::unordered_map<uint64_t, actctx *> &inherit_map()
+{
+    static auto *m = new std::unordered_map<uint64_t, actctx *>;
+    return *m;
+}
+void tt_actctx_thread_prepare(uint64_t serial)
+{
+    actctx *c = act_depth ? act_stack[act_depth - 1].ctx : nullptr;
+    if (!c) return;
+    __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
+    actctx *old = nullptr;
+    pthread_mutex_lock(&inherit_lock);
+    auto &m = inherit_map();
+    auto it = m.find(serial);
+    if (it != m.end()) { old = it->second; it->second = c; }
+    else { m[serial] = c; __atomic_add_fetch(&inherit_count, 1, __ATOMIC_RELEASE); }
+    pthread_mutex_unlock(&inherit_lock);
+    if (old) ctx_release(old);
+}
+void tt_actctx_thread_cancel(uint64_t serial)
+{
+    if (!__atomic_load_n(&inherit_count, __ATOMIC_ACQUIRE)) return;
+    actctx *c = nullptr;
+    pthread_mutex_lock(&inherit_lock);
+    auto &m = inherit_map();
+    auto it = m.find(serial);
+    if (it != m.end()) { c = it->second; m.erase(it); __atomic_sub_fetch(&inherit_count, 1, __ATOMIC_RELEASE); }
+    pthread_mutex_unlock(&inherit_lock);
+    if (c) ctx_release(c);
+}
+void tt_actctx_thread_init(void)
+{
+    act_publish();
+    if (!__atomic_load_n(&inherit_count, __ATOMIC_ACQUIRE)) return;
+    tt_thread *t = tt_thread_has_teb() ? tt_current() : nullptr;
+    if (!t) return;
+    actctx *c = nullptr;
+    pthread_mutex_lock(&inherit_lock);
+    auto &m = inherit_map();
+    auto it = m.find(t->serial);
+    if (it != m.end()) { c = it->second; m.erase(it); __atomic_sub_fetch(&inherit_count, 1, __ATOMIC_RELEASE); }
+    pthread_mutex_unlock(&inherit_lock);
+    if (!c) return;
+    if (!act_stack) act_stack = (act_frame *)calloc(ACT_FRAMES, sizeof(act_frame));
+    if (!act_stack || act_depth >= ACT_FRAMES) { ctx_release(c); return; }
+    ULONG_PTR k = __atomic_add_fetch(&next_cookie, 1, __ATOMIC_RELAXED);
+    act_stack[act_depth] = { c, k, { act_depth ? act_stack[act_depth - 1].shown : nullptr, c, 8 }, nullptr };
+    act_stack[act_depth].shown = &act_stack[act_depth].rtl;
+    act_depth++;
+    act_publish();
+}
 void tt_actctx_thread_exit(void)
 {
     tt_RtlFreeThreadActivationContextStack();
@@ -128,11 +184,38 @@ void *tt_actctx_fiber_new(void)
     if (s) s->teb.FrameListCache.Flink = s->teb.FrameListCache.Blink = &s->teb.FrameListCache;
     return s;
 }
+void *tt_actctx_fiber_promote(void)
+{
+    act_state *s = (act_state *)calloc(1, sizeof(act_state));
+    if (!s) return nullptr;
+    s->stack = act_own.stack;
+    s->depth = act_own.depth;
+    s->teb = act_own.teb;
+    s->teb.FrameListCache.Flink = s->teb.FrameListCache.Blink = &s->teb.FrameListCache;
+    memset(&act_own, 0, sizeof act_own);
+    act_own.teb.FrameListCache.Flink = act_own.teb.FrameListCache.Blink = &act_own.teb.FrameListCache;
+    act_cur = s;
+    act_publish();
+    return s;
+}
+void tt_actctx_fiber_demote(void)
+{
+    act_state *s = act_cur;
+    if (!s) return;
+    act_cur = nullptr;
+    while (act_own.depth > 0) ctx_release(act_own.stack[--act_own.depth].ctx);
+    free(act_own.stack);
+    act_own.stack = s->stack;
+    act_own.depth = s->depth;
+    act_own.teb = s->teb;
+    free(s);
+    act_publish();
+}
 void *tt_actctx_fiber_switch(void *to)   /* returns what is left */
 {
     act_state *from = &act();
     act_cur = (act_state *)to;
-    TEB_ACT_STACK = &act_cur->teb;   /* up to date: every push and pop publishes */
+    TEB_ACT_STACK = act_cur ? &act_cur->teb : &act_own.teb;   /* up to date: every push and pop publishes */
     return from;
 }
 void tt_actctx_fiber_free(void *state)
@@ -144,7 +227,6 @@ void tt_actctx_fiber_free(void *state)
     free(s->stack);
     free(s);
 }
-static ULONG_PTR next_cookie = 0x1000;
 
 /* the live contexts: a handle is looked up, never dereferenced first (a probe of the memory cost
  * ~500 ns per Activate/Deactivate pair, and a readable block holding the magic passed) */
@@ -826,9 +908,22 @@ struct wndclass_redirect_data {
     ULONG module_len;
     ULONG module_offset;
 };
+struct tlibredirect_data {
+    ULONG size;
+    DWORD res;
+    ULONG name_len;
+    ULONG name_offset;
+    WORD langid;
+    WORD flags;
+    ULONG help_len;
+    ULONG help_offset;
+    WORD major_version;
+    WORD minor_version;
+};
 static_assert(sizeof(sxs_strsection_hdr) == 44 && sizeof(sxs_strsection_entry) == 24 &&
               sizeof(sxs_guidsection_hdr) == 40 && sizeof(sxs_guid_index) == 28 &&
-              sizeof(sxs_progid_redirect) == 12 && sizeof(wndclass_redirect_data) == 24, "SxS section ABI");
+              sizeof(sxs_progid_redirect) == 12 && sizeof(wndclass_redirect_data) == 24 &&
+              sizeof(tlibredirect_data) == 32, "SxS section ABI");
 
 static std::string encode_asm_identity(const xmlNode *ai)
 {
@@ -901,6 +996,34 @@ static void manifest_com(sxs_set &set, const char *xml, size_t len, const std::s
                     bool versioned = (ver_attr != "no");
                     std::string redir = (versioned && !asm_ver.empty()) ? (asm_ver + "!" + cls) : cls;
                     set.wndclasses.push_back({ cls, lower(cls.c_str()), std::move(redir), dll, roster });
+                }
+                for (const xmlNode *tl = child_el(f, "typelib"); tl; tl = child_el(f, "typelib", tl)) {
+                    if (!guid_of(attr(tl, "tlbid"), &g)) continue;
+                    sxs_typelib t;
+                    t.tlbid = g;
+                    t.dll = dll;
+                    t.helpdir = attr(tl, "helpdir");
+                    t.roster = roster;
+                    std::string ver = attr(tl, "version");
+                    unsigned maj = 0, min = 0;
+                    if (!ver.empty()) sscanf(ver.c_str(), "%x.%x", &maj, &min);
+                    t.major = (WORD)maj;
+                    t.minor = (WORD)min;
+                    std::string fl = attr(tl, "flags");
+                    for (size_t pos = 0; pos < fl.size(); ) {
+                        size_t comma = fl.find(',', pos);
+                        std::string tok = fl.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+                        size_t b = tok.find_first_not_of(" \t\r\n");
+                        size_t e = tok.find_last_not_of(" \t\r\n");
+                        tok = (b == std::string::npos) ? std::string() : lower(tok.substr(b, e - b + 1).c_str());
+                        if (tok == "restricted") t.flags |= 1u;
+                        else if (tok == "control") t.flags |= 2u;
+                        else if (tok == "hidden") t.flags |= 4u;
+                        else if (tok == "hasdiskimage") t.flags |= 8u;
+                        if (comma == std::string::npos) break;
+                        pos = comma + 1;
+                    }
+                    set.typelibs.push_back(std::move(t));
                 }
             }
             GUID g;
@@ -1196,6 +1319,60 @@ static void build_sxs_sections(sxs_set &set)
         memcpy(sec.data(), &sh, sizeof sh);
         memcpy(sec.data() + sizeof sh, idx.data(), idx.size() * sizeof(sxs_strsection_entry));
     }
+    if (!set.typelibs.empty()) {
+        std::vector<BYTE> &sec = set.tlib_sec;
+        size_t hdr_end = sizeof(sxs_guidsection_hdr) + set.typelibs.size() * sizeof(sxs_guid_index);
+        sec.assign(hdr_end, 0);
+        std::unordered_map<std::string, std::pair<uint32_t, ULONG>> name_map;
+        uint32_t names_off = (uint32_t)sec.size();
+        for (const sxs_typelib &tl : set.typelibs) {
+            std::string key = lower(tl.dll.c_str());
+            if (name_map.find(key) == name_map.end()) {
+                ULONG nlen = 0;
+                uint32_t noff = append_u16(sec, tl.dll, &nlen);
+                name_map[key] = { noff, nlen };
+            }
+        }
+        uint32_t names_len = (uint32_t)(sec.size() - names_off);
+        set.tlib_names_off = names_off;
+        set.tlib_names_len = names_len;
+        std::vector<sxs_guid_index> idx(set.typelibs.size());
+        for (size_t i = 0; i < set.typelibs.size(); i++) {
+            sxs_typelib &tl = set.typelibs[i];
+            auto it = name_map.find(lower(tl.dll.c_str()));
+            WCHAR *hw = tl.helpdir.empty() ? nullptr : tt_u2w(tl.helpdir.c_str(), -1);
+            size_t hwn = hw ? tt_wcslen(hw) : 0;
+            ULONG help_bytes = (ULONG)(hwn * sizeof(WCHAR));
+            ULONG total_len = (ULONG)sizeof(tlibredirect_data) + (hwn ? (help_bytes + (ULONG)sizeof(WCHAR)) : 0u);
+            size_t data_off = (sec.size() + 3u) & ~(size_t)3u;
+            sec.resize(data_off + total_len, 0);
+            tlibredirect_data rec = {};
+            rec.size = (ULONG)sizeof(tlibredirect_data);
+            rec.name_len = it != name_map.end() ? it->second.second : 0u;
+            rec.name_offset = it != name_map.end() ? it->second.first : 0u;
+            rec.langid = tl.langid;
+            rec.flags = tl.flags;
+            rec.help_len = help_bytes;
+            rec.help_offset = hwn ? (ULONG)sizeof(tlibredirect_data) : 0u;
+            rec.major_version = tl.major;
+            rec.minor_version = tl.minor;
+            memcpy(sec.data() + data_off, &rec, sizeof rec);
+            if (hw && hwn) memcpy(sec.data() + data_off + sizeof(tlibredirect_data), hw, (hwn + 1) * sizeof(WCHAR));
+            free(hw);
+            tl.sec_off = (uint32_t)data_off;
+            tl.sec_len = total_len;
+            idx[i] = { tl.tlbid, tl.sec_off, tl.sec_len, tl.roster };
+        }
+        sxs_guidsection_hdr hdr = {};
+        hdr.magic = 0x64487347u;   /* "GsHd" */
+        hdr.size = sizeof hdr;
+        hdr.count = (ULONG)set.typelibs.size();
+        hdr.index_offset = sizeof hdr;
+        hdr.names_offset = names_off;
+        hdr.names_len = names_len;
+        memcpy(sec.data(), &hdr, sizeof hdr);
+        memcpy(sec.data() + sizeof hdr, idx.data(), idx.size() * sizeof(sxs_guid_index));
+    }
 }
 /* Records retired by tt_sxs_flush stay alive so lpData previously returned by FindActCtxSectionGuid never dangles (under sxs_lock). */
 static std::vector<std::vector<BYTE>> &retired_sxs_records() { static auto *v = new std::vector<std::vector<BYTE>>; return *v; }
@@ -1212,6 +1389,7 @@ static void resolve_set(sxs_set &set, const char *xml, size_t len, const std::st
     if (!set.dll_sec.empty()) retired_sxs_records().push_back(std::move(set.dll_sec));
     if (!set.wndclass_sec.empty()) retired_sxs_records().push_back(std::move(set.wndclass_sec));
     if (!set.asm_info_sec.empty()) retired_sxs_records().push_back(std::move(set.asm_info_sec));
+    if (!set.tlib_sec.empty()) retired_sxs_records().push_back(std::move(set.tlib_sec));
     set.own_files.clear();
     set.asms.clear();
     set.asm_infos.clear();
@@ -1219,6 +1397,9 @@ static void resolve_set(sxs_set &set, const char *xml, size_t len, const std::st
     set.proxies.clear();
     set.surrogates.clear();
     set.wndclasses.clear();
+    set.typelibs.clear();
+    set.tlib_names_off = 0;
+    set.tlib_names_len = 0;
     set.progid_map.clear();
     set.progid_roster.clear();
     set.dll_map.clear();
@@ -1378,6 +1559,11 @@ static const sxs_proxy *find_proxy(const sxs_set &set, const GUID &iid)
 static const sxs_surrogate *find_surrogate(const sxs_set &set, const GUID &clsid)
 {
     for (const sxs_surrogate &s : set.surrogates) if (s.clsid == clsid) return &s;
+    return nullptr;
+}
+static const sxs_typelib *find_typelib(const sxs_set &set, const GUID &tlbid)
+{
+    for (const sxs_typelib &tl : set.typelibs) if (tl.tlbid == tlbid) return &tl;
     return nullptr;
 }
 bool tt_sxs_com_class(const GUID &clsid, tt_sxs_class *out)
@@ -1976,12 +2162,12 @@ static WINAPI BOOL tt_FindActCtxSectionGuid(DWORD flags, const void *ext, ULONG 
     if (!actctx_keyed_data_ok(flags, ext, data, &size)) return FALSE;
     GUID g;
     memcpy(&g, guid, sizeof g);
-    void *rec_data = nullptr, *sec_base = nullptr;
-    ULONG rec_len = 0, sec_len = 0, roster = 1;
+    void *rec_data = nullptr, *sec_base = nullptr, *glob_data = nullptr;
+    ULONG rec_len = 0, sec_len = 0, glob_len = 0, roster = 1;
     KEYED_DATA_ASM_META asm_meta = {};
     actctx *owner = nullptr;
     bool want_hactctx = size >= offsetof(KEYED_DATA, hActCtx) + sizeof(HANDLE) && (flags & FIND_ACTCTX_SECTION_KEY_RETURN_HACTCTX);
-    if (!ext && (id == 4 || id == 5 || id == 9)) {
+    if (!ext && (id == 4 || id == 5 || id == 6 || id == 9)) {
         tt::ScopedLock l(sxs_lock);
         sxs_search([&](const sxs_set &set) {
             if (id == 4) {
@@ -1991,6 +2177,8 @@ static WINAPI BOOL tt_FindActCtxSectionGuid(DWORD flags, const void *ext, ULONG 
                     rec_data = (void *)(set.class_sec.data() + c->sec_off);
                     rec_len = c->sec_len;
                     roster = c->roster;
+                    glob_data = sec_base;
+                    glob_len = 0;
                 }
             } else if (id == 5) {
                 if (const sxs_proxy *p = find_proxy(set, g); p && !set.proxy_sec.empty()) {
@@ -1999,6 +2187,16 @@ static WINAPI BOOL tt_FindActCtxSectionGuid(DWORD flags, const void *ext, ULONG 
                     rec_data = (void *)(set.proxy_sec.data() + p->sec_off);
                     rec_len = p->sec_len;
                     roster = p->roster;
+                }
+            } else if (id == 6) {
+                if (const sxs_typelib *tl = find_typelib(set, g); tl && !set.tlib_sec.empty()) {
+                    sec_base = (void *)set.tlib_sec.data();
+                    sec_len = (ULONG)set.tlib_sec.size();
+                    rec_data = (void *)(set.tlib_sec.data() + tl->sec_off);
+                    rec_len = tl->sec_len;
+                    roster = tl->roster;
+                    glob_data = (void *)(set.tlib_sec.data() + set.tlib_names_off);
+                    glob_len = set.tlib_names_len;
                 }
             } else if (const sxs_surrogate *s = find_surrogate(set, g); s && !set.surrogate_sec.empty()) {
                 sec_base = (void *)set.surrogate_sec.data();
@@ -2018,6 +2216,8 @@ static WINAPI BOOL tt_FindActCtxSectionGuid(DWORD flags, const void *ext, ULONG 
     out.ulDataFormatVersion = 1;
     out.lpData = rec_data;
     out.ulLength = rec_len;
+    out.lpSectionGlobalData = glob_data;
+    out.ulSectionGlobalDataLength = glob_len;
     out.lpSectionBase = sec_base;
     out.ulSectionTotalLength = sec_len;
     if (want_hactctx) out.hActCtx = (HANDLE)owner;

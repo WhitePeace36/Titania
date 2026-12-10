@@ -1279,16 +1279,6 @@ static WINAPI NTSTATUS tt_NtDeletePrivateNamespace(HANDLE h) { return tt_pns_del
 /* ================================================================== File / EA / Mailslot / Dirwatch / Scatter-Gather / Volume */
 
 namespace {
-struct mailslot_state {
-    std::u16string name;
-    ULONG max_msg_size;
-    int64_t read_timeout;
-    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    std::deque<std::vector<BYTE>> msgs;
-    ~mailslot_state() { pthread_mutex_destroy(&mu); }
-};
-void mailslot_destroy(void *p) { delete (mailslot_state *)p; }
-
 /* Extended attributes fallback map for filesystems without user.* xattr support (e.g. tmpfs) */
 pthread_mutex_t g_ea_lock = PTHREAD_MUTEX_INITIALIZER;
 struct EaKey { dev_t dev; ino_t ino; bool operator<(const EaKey &o) const { return dev < o.dev || (dev == o.dev && ino < o.ino); } };
@@ -1389,19 +1379,9 @@ static WINAPI NTSTATUS tt_NtCreateMailslotFile(HANDLE *out, ULONG access, const 
     if (!read_oa_name(oa, oa_copy, name, has_name, &st)) return st;
     if (!has_name) return ST_OBJECT_NAME_INVALID;
 
-    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-    if (!o) return ST_NO_MEMORY;
-    o->u.custom.kind = KIND_MAILSLOT;
-    o->u.custom.data = new (std::nothrow) mailslot_state{ std::move(name), max_msg_size, to, {}, {} };
-    if (!o->u.custom.data) { tt_object_release(o); return ST_NO_MEMORY; }
-    o->u.custom.destroy = mailslot_destroy;
-    HANDLE h = tt_handle_alloc_access(o, access ? access : 0x00120089u);
-    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
-    if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
-    IOSB_ io = { { ST_OK }, 2 /* FILE_CREATED */ };
-    memcpy(iosb, &io, sizeof io);
-    memcpy(out, &h, sizeof h);
-    return ST_OK;
+    extern NTSTATUS tt_mailslot_create_nt(HANDLE *out, ULONG access, const std::u16string &name, ULONG oa_attrs,
+                                          void *iosb_ptr, ULONG options, ULONG quota, ULONG max_msg_size, int64_t timeout);
+    return tt_mailslot_create_nt(out, access, name, oa_copy.Attributes, iosb, options, quota, max_msg_size, to);
 }
 
 static WINAPI NTSTATUS tt_NtNotifyChangeDirectoryFile(HANDLE h, HANDLE event, void *apc, void *apc_ctx,

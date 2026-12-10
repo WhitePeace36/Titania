@@ -1123,23 +1123,70 @@ static WINAPI BOOL tt_BackupWrite(HANDLE hfile, BYTE *buf, DWORD to_write, DWORD
 
 /* ============================================================================
  * 4. Mailslots (CreateMailslotA/W, GetMailslotInfo, SetMailslotInfo)
- *    Interoperable with NtCreateMailslotFile (src/ntdll_syscalls_ext.cpp)
+ *    Unified implementation shared with NtCreateMailslotFile, CreateFile,
+ *    ReadFile/WriteFile, NtReadFile/NtWriteFile, NtQuery/SetInformationFile.
  * ============================================================================ */
 
-static constexpr int KIND_MAILSLOT = 0x4D534C54; /* 'MSLT' */
+struct mailslot_pending {
+    void *buf;
+    ULONG len;
+    void *iosb;
+    tt_object *ev;
+    tt_object *slot_obj;
+};
 
-struct mailslot_state {
-    std::u16string name;
-    ULONG max_msg_size;
-    int64_t read_timeout; /* NT 100ns units: -1 == MAILSLOT_WAIT_FOREVER, 0 == 0ms, negative == relative ms */
+struct mailslot_core {
+    LONG refs = 1;
+    std::string key;
+    ULONG max_msg_size = 0;
+    ULONG quota = 0;
+    int64_t read_timeout = -1; /* NT 100ns units: -1 == MAILSLOT_WAIT_FOREVER, 0 == 0ms, negative == relative */
+    bool server_alive = true;
+    bool async_server = false;
+    bool from_nt_write = false;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv;
+    bool cv_init = false;
     std::deque<std::vector<BYTE>> msgs;
-    ~mailslot_state() { pthread_mutex_destroy(&mu); }
+    std::deque<mailslot_pending> pending_reads;
+
+    mailslot_core()
+    {
+        pthread_condattr_t attr;
+        if (pthread_condattr_init(&attr) == 0) {
+            pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+            cv_init = (pthread_cond_init(&cv, &attr) == 0);
+            pthread_condattr_destroy(&attr);
+        }
+        if (!cv_init) cv_init = (pthread_cond_init(&cv, nullptr) == 0);
+    }
+    ~mailslot_core()
+    {
+        if (cv_init) pthread_cond_destroy(&cv);
+        pthread_mutex_destroy(&mu);
+    }
+};
+
+struct mailslot_handle {
+    mailslot_core *core;
+    bool is_server;
 };
 
 static pthread_mutex_t g_mailslot_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<std::string, mailslot_state *> g_mailslots;
-static std::unordered_map<mailslot_state *, std::string> g_mailslot_by_ptr;
+static std::unordered_map<std::string, mailslot_core *> g_mailslots;
+static std::unordered_map<tt_object *, mailslot_handle *> g_mailslot_objs;
+static uint32_t g_mailslot_count = 0;
+
+static void mailslot_core_ref(mailslot_core *c)
+{
+    if (c) __atomic_add_fetch(&c->refs, 1, __ATOMIC_ACQ_REL);
+}
+
+static void mailslot_core_release(mailslot_core *c)
+{
+    if (c && __atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL) == 0)
+        delete c;
+}
 
 static int64_t ms_to_nt_timeout(DWORD ms)
 {
@@ -1157,62 +1204,453 @@ static DWORD nt_timeout_to_ms(int64_t to)
     return (ms >= 0xFFFFFFFFull) ? 0xFFFFFFFFu : (DWORD)ms;
 }
 
-static void k32_mailslot_destroy(void *p)
+static bool mailslot_extract_key(const std::string &raw, bool allow_nt, std::string &out)
 {
-    auto *m = (mailslot_state *)p;
-    if (!m) return;
-    {
-        tt::ScopedLock lk(g_mailslot_lock);
-        auto pit = g_mailslot_by_ptr.find(m);
-        if (pit != g_mailslot_by_ptr.end()) {
-            auto nit = g_mailslots.find(pit->second);
-            if (nit != g_mailslots.end() && nit->second == m) g_mailslots.erase(nit);
-            g_mailslot_by_ptr.erase(pit);
+    std::string low = to_lower_ascii(raw);
+    for (char &c : low) if (c == '/') c = '\\';
+    const char *prefixes_win[] = { "\\\\.\\mailslot\\", "\\\\?\\mailslot\\" };
+    const char *prefixes_nt[] = { "\\??\\mailslot\\", "\\device\\mailslot\\", "\\dosdevices\\mailslot\\" };
+    for (const char *p : prefixes_win) {
+        size_t n = strlen(p);
+        if (low.compare(0, n, p) == 0 && low.size() > n) { out = low.substr(n); return true; }
+    }
+    if (allow_nt) {
+        for (const char *p : prefixes_nt) {
+            size_t n = strlen(p);
+            if (low.compare(0, n, p) == 0 && low.size() > n) { out = low.substr(n); return true; }
         }
     }
-    delete m;
+    return false;
 }
 
-static HANDLE create_mailslot_impl(const std::u16string &nw, DWORD max_msg_size, DWORD read_timeout, void *sa)
+static mailslot_handle *mailslot_lookup(tt_object *o, mailslot_core **core_out)
 {
-    std::string u = u16_to_utf8(nw);
-    std::string low = to_lower_ascii(u);
-    if (low.compare(0, 13, "\\\\.\\mailslot\\") != 0 || low.size() <= 13) {
-        tt_set_last_error(ERROR_INVALID_NAME);
-        return INVALID_HANDLE_VALUE;
-    }
+    if (!o || !__atomic_load_n(&g_mailslot_count, __ATOMIC_ACQUIRE)) return nullptr;
+    tt::ScopedLock lk(g_mailslot_lock);
+    auto it = g_mailslot_objs.find(o);
+    if (it == g_mailslot_objs.end()) return nullptr;
+    if (core_out) { *core_out = it->second->core; mailslot_core_ref(*core_out); }
+    return it->second;
+}
 
-    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-    if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+} // namespace
 
-    mailslot_state *m = nullptr;
+bool tt_mailslot_any(void)
+{
+    return __atomic_load_n(&g_mailslot_count, __ATOMIC_ACQUIRE) != 0;
+}
+
+void tt_mailslot_destroy_obj(tt_object *o)
+{
+    if (!o || !__atomic_load_n(&g_mailslot_count, __ATOMIC_ACQUIRE)) return;
+    mailslot_handle *mh = nullptr;
     {
         tt::ScopedLock lk(g_mailslot_lock);
-        if (g_mailslots.count(low)) {
+        auto it = g_mailslot_objs.find(o);
+        if (it == g_mailslot_objs.end()) return;
+        mh = it->second;
+        g_mailslot_objs.erase(it);
+        __atomic_sub_fetch(&g_mailslot_count, 1, __ATOMIC_RELEASE);
+        if (mh->is_server && mh->core) {
+            auto nit = g_mailslots.find(mh->core->key);
+            if (nit != g_mailslots.end() && nit->second == mh->core) g_mailslots.erase(nit);
+        }
+    }
+    if (mh->is_server && mh->core) {
+        mailslot_core *c = mh->core;
+        std::deque<mailslot_pending> cancelled;
+        pthread_mutex_lock(&c->mu);
+        c->server_alive = false;
+        cancelled.swap(c->pending_reads);
+        for (auto &pr : cancelled) {
+            if (pr.slot_obj) {
+                tt_obj_lock(pr.slot_obj);
+                if (__atomic_sub_fetch(&pr.slot_obj->nt_busy, 1, __ATOMIC_ACQ_REL) == 0)
+                    tt_obj_wake_locked(pr.slot_obj);
+                tt_obj_unlock(pr.slot_obj);
+            }
+        }
+        pthread_cond_broadcast(&c->cv);
+        pthread_mutex_unlock(&c->mu);
+        for (auto &pr : cancelled) {
+            if (pr.ev) { tt_event_set(pr.ev); tt_object_release(pr.ev); }
+        }
+    }
+    mailslot_core_release(mh->core);
+    delete mh;
+}
+
+namespace {
+
+static HANDLE create_mailslot_common(const std::string &key, DWORD max_msg_size, DWORD quota, int64_t read_timeout,
+                                     bool async_server, bool from_nt_write, void *sa, DWORD access, ULONG oa_attrs,
+                                     NTSTATUS *nt_err)
+{
+    tt_object *o = tt_object_new(TT_OBJ_FILE);
+    if (!o) {
+        if (nt_err) *nt_err = (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */
+        else tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
+    o->u.file.fd = -1;
+    o->u.file.overlapped = async_server;
+
+    mailslot_core *c = new (std::nothrow) mailslot_core();
+    mailslot_handle *mh = new (std::nothrow) mailslot_handle{ c, true };
+    if (!c || !mh) {
+        delete mh;
+        delete c;
+        tt_object_release(o);
+        if (nt_err) *nt_err = (NTSTATUS)0xC0000017;
+        else tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
+    c->key = key;
+    c->max_msg_size = max_msg_size;
+    c->quota = quota;
+    c->read_timeout = read_timeout;
+    c->async_server = async_server;
+    c->from_nt_write = from_nt_write;
+
+    {
+        tt::ScopedLock lk(g_mailslot_lock);
+        if (g_mailslots.count(key)) {
+            delete mh;
+            delete c;
             tt_object_release(o);
-            tt_set_last_error(ERROR_ALREADY_EXISTS);
+            if (nt_err) *nt_err = (NTSTATUS)0xC0000035; /* STATUS_OBJECT_NAME_COLLISION */
+            else tt_set_last_error(ERROR_ALREADY_EXISTS);
             return INVALID_HANDLE_VALUE;
         }
-        m = new mailslot_state{ nw, max_msg_size, ms_to_nt_timeout(read_timeout), PTHREAD_MUTEX_INITIALIZER, {} };
-        g_mailslots[low] = m;
-        g_mailslot_by_ptr[m] = low;
+        g_mailslots[key] = c;
+        g_mailslot_objs[o] = mh;
+        __atomic_add_fetch(&g_mailslot_count, 1, __ATOMIC_RELEASE);
     }
 
-    o->u.custom.kind = KIND_MAILSLOT;
-    o->u.custom.data = m;
-    o->u.custom.destroy = k32_mailslot_destroy;
-    HANDLE h = tt_handle_alloc_sa(o, sa);
+    HANDLE h = access ? tt_handle_alloc_access(o, access) : tt_handle_alloc_sa(o, sa);
     if (!h) {
-        tt_object_release(o); /* invokes k32_mailslot_destroy -> removes from maps and frees m */
+        tt_object_release(o);
+        if (nt_err) *nt_err = (NTSTATUS)0xC0000017;
+        else tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (oa_attrs & 2u) tt_handle_set_flags(h, 1, 1);
+    return h;
+}
+
+struct mailslot_iosb {
+    union { NTSTATUS Status; void *Pointer; };
+    ULONG_PTR Information;
+};
+static_assert(sizeof(mailslot_iosb) == (TT_64 ? 16 : 8), "IO_STATUS_BLOCK ABI");
+
+} // namespace
+
+NTSTATUS tt_mailslot_create_nt(HANDLE *out, ULONG access, const std::u16string &name, ULONG oa_attrs,
+                               void *iosb_ptr, ULONG options, ULONG quota, ULONG max_msg_size, int64_t timeout)
+{
+    std::string key;
+    if (!mailslot_extract_key(u16_to_utf8(name), true, key))
+        return (NTSTATUS)0xC0000033; /* STATUS_OBJECT_NAME_INVALID */
+    bool async_server = (options & 0x30u /* FILE_SYNCHRONOUS_IO_ALERT | NONALERT */) == 0;
+    bool from_nt_write = (access & (0x40000000u /* GENERIC_WRITE */ | 0x10000000u /* GENERIC_ALL */ | 0x2u /* FILE_WRITE_DATA */)) != 0;
+    NTSTATUS nterr = 0;
+    HANDLE h = create_mailslot_common(key, max_msg_size, quota, timeout, async_server, from_nt_write, nullptr,
+                                      access ? access : 0x00120089u, oa_attrs, &nterr);
+    if (h == INVALID_HANDLE_VALUE) return nterr ? nterr : (NTSTATUS)0xC0000017;
+    mailslot_iosb io = {};
+    io.Status = 0;
+    io.Information = 2; /* FILE_CREATED */
+    memcpy(iosb_ptr, &io, sizeof io);
+    memcpy(out, &h, sizeof h);
+    return 0;
+}
+
+HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWORD disp, DWORD flags)
+{
+    (void)disp; (void)flags;
+    if (!subname || !*subname) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    std::string key = to_lower_ascii(subname);
+    for (char &c : key) if (c == '/') c = '\\';
+    mailslot_core *c = nullptr;
+    {
+        tt::ScopedLock lk(g_mailslot_lock);
+        auto it = g_mailslots.find(key);
+        if (it != g_mailslots.end()) { c = it->second; mailslot_core_ref(c); }
+    }
+    if (!c) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    if (!(share & 1u /* FILE_SHARE_READ */)) {
+        mailslot_core_release(c);
+        tt_set_last_error(32u /* ERROR_SHARING_VIOLATION */);
+        return INVALID_HANDLE_VALUE;
+    }
+    tt_object *o = tt_object_new(TT_OBJ_FILE);
+    mailslot_handle *mh = new (std::nothrow) mailslot_handle{ c, false };
+    if (!o || !mh) {
+        delete mh;
+        if (o) tt_object_release(o);
+        mailslot_core_release(c);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return INVALID_HANDLE_VALUE;
     }
+    o->u.file.fd = -1;
+    {
+        tt::ScopedLock lk(g_mailslot_lock);
+        g_mailslot_objs[o] = mh;
+        __atomic_add_fetch(&g_mailslot_count, 1, __ATOMIC_RELEASE);
+    }
+    HANDLE h = tt_handle_alloc_access(o, acc ? acc : 0x00120116u);
+    if (!h) {
+        tt_object_release(o);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
+    tt_set_last_error(0);
     return h;
+}
+
+namespace {
+
+static NTSTATUS mailslot_read_core(tt_object *o, mailslot_handle *mh, mailslot_core *c, void *buf, ULONG len,
+                                   DWORD *done, bool nt, void *iosb_ptr, tt_object *ev)
+{
+    if (!mh->is_server) return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
+    pthread_mutex_lock(&c->mu);
+    if (c->msgs.empty()) {
+        if (nt && c->async_server) {
+            if (ev) { tt_event_reset(ev); __atomic_add_fetch(&ev->refs, 1, __ATOMIC_ACQ_REL); }
+            __atomic_add_fetch(&o->nt_busy, 1, __ATOMIC_RELEASE);
+            c->pending_reads.push_back({ buf, len, iosb_ptr, ev, o });
+            pthread_mutex_unlock(&c->mu);
+            return (NTSTATUS)0x00000103; /* STATUS_PENDING */
+        }
+        int64_t to = c->read_timeout;
+        if (to == -1) {
+            while (c->msgs.empty() && c->server_alive)
+                pthread_cond_wait(&c->cv, &c->mu);
+        } else if (to != 0) {
+            uint64_t mag_100ns = (to < 0) ? (uint64_t)(-(to + 1)) + 1ull : (uint64_t)to;
+            uint64_t ns = mag_100ns * 100ull;
+            struct timespec dl;
+            clock_gettime(CLOCK_MONOTONIC, &dl);
+            uint64_t total_ns = (uint64_t)dl.tv_nsec + (ns % 1000000000ull);
+            dl.tv_sec += (time_t)(ns / 1000000000ull + total_ns / 1000000000ull);
+            dl.tv_nsec = (long)(total_ns % 1000000000ull);
+            while (c->msgs.empty() && c->server_alive) {
+                int rc = pthread_cond_clockwait(&c->cv, &c->mu, CLOCK_MONOTONIC, &dl);
+                if (rc == ETIMEDOUT) break;
+            }
+        }
+    }
+    if (c->msgs.empty()) {
+        pthread_mutex_unlock(&c->mu);
+        return (NTSTATUS)0xC00000B5; /* STATUS_IO_TIMEOUT */
+    }
+    if (c->msgs.front().size() > len) {
+        pthread_mutex_unlock(&c->mu);
+        return (NTSTATUS)0xC0000023; /* STATUS_BUFFER_TOO_SMALL */
+    }
+    std::vector<BYTE> msg = std::move(c->msgs.front());
+    c->msgs.pop_front();
+    pthread_mutex_unlock(&c->mu);
+    if (!msg.empty()) memcpy(buf, msg.data(), msg.size());
+    if (done) *done = (DWORD)msg.size();
+    if (nt && iosb_ptr) {
+        mailslot_iosb io = {};
+        io.Status = 0;
+        io.Information = (ULONG_PTR)msg.size();
+        memcpy(iosb_ptr, &io, sizeof io);
+        if (ev) tt_event_set(ev);
+    }
+    return 0;
+}
+
+static NTSTATUS mailslot_write_core(mailslot_handle *mh, mailslot_core *c, const void *buf, ULONG len,
+                                    DWORD *done, bool nt, void *iosb_ptr, tt_object *ev)
+{
+    if (mh->is_server)
+        return c->from_nt_write ? (NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */
+                                : (NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */;
+    pthread_mutex_lock(&c->mu);
+    if (!c->server_alive) {
+        pthread_mutex_unlock(&c->mu);
+        return (NTSTATUS)0xC0000034; /* STATUS_OBJECT_NAME_NOT_FOUND */
+    }
+    if (c->max_msg_size && len > c->max_msg_size) {
+        pthread_mutex_unlock(&c->mu);
+        return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
+    }
+    tt_object *wake_ev = nullptr;
+    if (!c->pending_reads.empty()) {
+        mailslot_pending pr = c->pending_reads.front();
+        c->pending_reads.pop_front();
+        NTSTATUS pst = 0;
+        ULONG_PTR pinfo = 0;
+        if (len <= pr.len) {
+            if (len && pr.buf && tt_mem_writable(pr.buf, len)) memcpy(pr.buf, buf, len);
+            pst = 0;
+            pinfo = len;
+        } else {
+            const BYTE *bp = (const BYTE *)buf;
+            c->msgs.emplace_back(bp, bp + len);
+            pst = (NTSTATUS)0xC0000023; /* STATUS_BUFFER_TOO_SMALL */
+            pinfo = 0;
+        }
+        if (pr.iosb && tt_mem_writable(pr.iosb, sizeof(mailslot_iosb))) {
+            mailslot_iosb pio = {};
+            pio.Status = pst;
+            pio.Information = pinfo;
+            memcpy(pr.iosb, &pio, sizeof pio);
+        }
+        if (pr.slot_obj) {
+            tt_obj_lock(pr.slot_obj);
+            if (__atomic_sub_fetch(&pr.slot_obj->nt_busy, 1, __ATOMIC_ACQ_REL) == 0)
+                tt_obj_wake_locked(pr.slot_obj);
+            tt_obj_unlock(pr.slot_obj);
+        }
+        wake_ev = pr.ev;
+    } else {
+        const BYTE *bp = (const BYTE *)buf;
+        c->msgs.emplace_back(bp, bp + len);
+        pthread_cond_signal(&c->cv);
+    }
+    pthread_mutex_unlock(&c->mu);
+    if (wake_ev) { tt_event_set(wake_ev); tt_object_release(wake_ev); }
+    if (done) *done = len;
+    if (nt && iosb_ptr) {
+        mailslot_iosb io = {};
+        io.Status = 0;
+        io.Information = (ULONG_PTR)len;
+        memcpy(iosb_ptr, &io, sizeof io);
+        if (ev) tt_event_set(ev);
+    }
+    return 0;
+}
+
+static DWORD mailslot_nt_to_win32(NTSTATUS st)
+{
+    switch ((DWORD)st) {
+    case 0xC00000B5u: return 121; /* ERROR_SEM_TIMEOUT */
+    case 0xC0000023u: return 122; /* ERROR_INSUFFICIENT_BUFFER */
+    case 0xC0000022u: return ERROR_ACCESS_DENIED;
+    case 0xC000000Du: return ERROR_INVALID_PARAMETER;
+    case 0xC0000034u: return ERROR_FILE_NOT_FOUND;
+    default: return ERROR_INVALID_FUNCTION;
+    }
+}
+
+} // namespace
+
+bool tt_mailslot_read_win32(tt_object *o, void *buf, DWORD n, DWORD *nread, BOOL *ok_out)
+{
+    mailslot_core *c = nullptr;
+    mailslot_handle *mh = mailslot_lookup(o, &c);
+    if (!mh) return false;
+    NTSTATUS st = mailslot_read_core(o, mh, c, buf, n, nread, false, nullptr, nullptr);
+    mailslot_core_release(c);
+    if (st == 0) { *ok_out = TRUE; return true; }
+    if (nread) *nread = 0;
+    tt_set_last_error(mailslot_nt_to_win32(st));
+    *ok_out = FALSE;
+    return true;
+}
+
+bool tt_mailslot_write_win32(tt_object *o, const void *buf, DWORD n, DWORD *written, BOOL *ok_out)
+{
+    mailslot_core *c = nullptr;
+    mailslot_handle *mh = mailslot_lookup(o, &c);
+    if (!mh) return false;
+    NTSTATUS st = mailslot_write_core(mh, c, buf, n, written, false, nullptr, nullptr);
+    mailslot_core_release(c);
+    if (st == 0) { *ok_out = TRUE; return true; }
+    if (written) *written = 0;
+    tt_set_last_error(mailslot_nt_to_win32(st));
+    *ok_out = FALSE;
+    return true;
+}
+
+bool tt_mailslot_read_nt(tt_object *o, tt_object *ev, void *iosb, void *buf, ULONG len, NTSTATUS *st_out)
+{
+    mailslot_core *c = nullptr;
+    mailslot_handle *mh = mailslot_lookup(o, &c);
+    if (!mh) return false;
+    *st_out = mailslot_read_core(o, mh, c, buf, len, nullptr, true, iosb, ev);
+    mailslot_core_release(c);
+    return true;
+}
+
+bool tt_mailslot_write_nt(tt_object *o, tt_object *ev, void *iosb, const void *buf, ULONG len, NTSTATUS *st_out)
+{
+    mailslot_core *c = nullptr;
+    mailslot_handle *mh = mailslot_lookup(o, &c);
+    if (!mh) return false;
+    *st_out = mailslot_write_core(mh, c, buf, len, nullptr, true, iosb, ev);
+    mailslot_core_release(c);
+    return true;
+}
+
+NTSTATUS tt_mailslot_query_info(tt_object *o, void *buf, ULONG len, ULONG_PTR *info_out)
+{
+    mailslot_core *c = nullptr;
+    mailslot_handle *mh = mailslot_lookup(o, &c);
+    if (!mh) return (NTSTATUS)0xC0000003; /* STATUS_INVALID_INFO_CLASS */
+    struct FILE_MAILSLOT_QUERY_INFO_ {
+        ULONG MaximumMessageSize;
+        ULONG MailslotQuota;
+        ULONG NextMessageSize;
+        ULONG MessagesAvailable;
+        int64_t ReadTimeout;
+    };
+    static_assert(sizeof(FILE_MAILSLOT_QUERY_INFO_) == 24, "FILE_MAILSLOT_QUERY_INFORMATION");
+    if (len < sizeof(FILE_MAILSLOT_QUERY_INFO_)) {
+        mailslot_core_release(c);
+        return (NTSTATUS)0xC0000004; /* STATUS_INFO_LENGTH_MISMATCH */
+    }
+    FILE_MAILSLOT_QUERY_INFO_ qi = {};
+    pthread_mutex_lock(&c->mu);
+    qi.MaximumMessageSize = c->max_msg_size;
+    qi.MailslotQuota = c->quota;
+    qi.NextMessageSize = c->msgs.empty() ? 0xFFFFFFFFu : (ULONG)c->msgs.front().size();
+    qi.MessagesAvailable = (ULONG)c->msgs.size();
+    qi.ReadTimeout = c->read_timeout;
+    pthread_mutex_unlock(&c->mu);
+    mailslot_core_release(c);
+    memcpy(buf, &qi, sizeof qi);
+    if (info_out) *info_out = sizeof qi;
+    return 0;
+}
+
+NTSTATUS tt_mailslot_set_info(tt_object *o, const void *buf, ULONG len)
+{
+    mailslot_core *c = nullptr;
+    mailslot_handle *mh = mailslot_lookup(o, &c);
+    if (!mh) return (NTSTATUS)0xC0000003; /* STATUS_INVALID_INFO_CLASS */
+    if (!mh->is_server) { mailslot_core_release(c); return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */ }
+    if (len < 8) { mailslot_core_release(c); return (NTSTATUS)0xC0000004; /* STATUS_INFO_LENGTH_MISMATCH */ }
+    int64_t to = 0;
+    memcpy(&to, buf, sizeof to);
+    pthread_mutex_lock(&c->mu);
+    c->read_timeout = to;
+    pthread_mutex_unlock(&c->mu);
+    mailslot_core_release(c);
+    return 0;
+}
+
+namespace {
+
+static HANDLE create_mailslot_impl(const std::u16string &nw, DWORD max_msg_size, DWORD read_timeout, void *sa)
+{
+    std::string key;
+    if (!mailslot_extract_key(u16_to_utf8(nw), false, key)) {
+        tt_set_last_error(ERROR_INVALID_NAME);
+        return INVALID_HANDLE_VALUE;
+    }
+    return create_mailslot_common(key, max_msg_size, 0, ms_to_nt_timeout(read_timeout), false, false, sa, 0, 0, nullptr);
 }
 
 static WINAPI HANDLE tt_CreateMailslotW(const WCHAR *name, DWORD max_msg_size, DWORD read_timeout, void *sa)
 {
-    if (!name) { tt_set_last_error(ERROR_INVALID_NAME); return INVALID_HANDLE_VALUE; }
+    if (!name) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
     std::u16string nw;
     if (!probe_copy_wstr(name, nw, 4096)) { tt_set_last_error(ERROR_NOACCESS); return INVALID_HANDLE_VALUE; }
     return create_mailslot_impl(nw, max_msg_size, read_timeout, sa);
@@ -1220,7 +1658,7 @@ static WINAPI HANDLE tt_CreateMailslotW(const WCHAR *name, DWORD max_msg_size, D
 
 static WINAPI HANDLE tt_CreateMailslotA(const char *name, DWORD max_msg_size, DWORD read_timeout, void *sa)
 {
-    if (!name) { tt_set_last_error(ERROR_INVALID_NAME); return INVALID_HANDLE_VALUE; }
+    if (!name) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
     std::string ns;
     if (!probe_copy_astr(name, ns, 4096)) { tt_set_last_error(ERROR_NOACCESS); return INVALID_HANDLE_VALUE; }
     tt::A16 w(ns.c_str());
@@ -1229,8 +1667,10 @@ static WINAPI HANDLE tt_CreateMailslotA(const char *name, DWORD max_msg_size, DW
 
 static WINAPI BOOL tt_GetMailslotInfo(HANDLE h, DWORD *max_msg, DWORD *next_size, DWORD *msg_count, DWORD *timeout)
 {
-    tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
-    if (!o || o->u.custom.kind != KIND_MAILSLOT || !o->u.custom.data) {
+    tt::Ref o = tt::handle(h, TT_OBJ_FILE);
+    mailslot_core *c = nullptr;
+    mailslot_handle *mh = o ? mailslot_lookup(o.get(), &c) : nullptr;
+    if (!mh) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
@@ -1238,28 +1678,33 @@ static WINAPI BOOL tt_GetMailslotInfo(HANDLE h, DWORD *max_msg, DWORD *next_size
         (next_size && !probe_write(next_size, sizeof(*next_size))) ||
         (msg_count && !probe_write(msg_count, sizeof(*msg_count))) ||
         (timeout && !probe_write(timeout, sizeof(*timeout)))) {
+        mailslot_core_release(c);
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    auto *m = (mailslot_state *)o->u.custom.data;
-    tt::ScopedLock lk(m->mu);
-    if (max_msg) *max_msg = m->max_msg_size;
-    if (next_size) *next_size = m->msgs.empty() ? (DWORD)-1 /* MAILSLOT_NO_MESSAGE */ : (DWORD)m->msgs.front().size();
-    if (msg_count) *msg_count = (DWORD)m->msgs.size();
-    if (timeout) *timeout = nt_timeout_to_ms(m->read_timeout);
+    pthread_mutex_lock(&c->mu);
+    if (max_msg) *max_msg = c->max_msg_size;
+    if (next_size) *next_size = c->msgs.empty() ? (DWORD)-1 /* MAILSLOT_NO_MESSAGE */ : (DWORD)c->msgs.front().size();
+    if (msg_count) *msg_count = (DWORD)c->msgs.size();
+    if (timeout) *timeout = nt_timeout_to_ms(c->read_timeout);
+    pthread_mutex_unlock(&c->mu);
+    mailslot_core_release(c);
     return TRUE;
 }
 
 static WINAPI BOOL tt_SetMailslotInfo(HANDLE h, DWORD timeout)
 {
-    tt::Ref o = tt::handle(h, TT_OBJ_CUSTOM);
-    if (!o || o->u.custom.kind != KIND_MAILSLOT || !o->u.custom.data) {
+    tt::Ref o = tt::handle(h, TT_OBJ_FILE);
+    mailslot_core *c = nullptr;
+    mailslot_handle *mh = o ? mailslot_lookup(o.get(), &c) : nullptr;
+    if (!mh) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    auto *m = (mailslot_state *)o->u.custom.data;
-    tt::ScopedLock lk(m->mu);
-    m->read_timeout = ms_to_nt_timeout(timeout);
+    pthread_mutex_lock(&c->mu);
+    c->read_timeout = ms_to_nt_timeout(timeout);
+    pthread_mutex_unlock(&c->mu);
+    mailslot_core_release(c);
     return TRUE;
 }
 

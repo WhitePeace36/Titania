@@ -431,10 +431,11 @@ void tt_cwd_publish(void)
         typedef WINAPI HANDLE (*create_fn)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
         create_fn create = (create_fn)tt_builtin_lookup("kernel32", "CreateFileW");
         DWORD keep = tt_get_last_error();
-        /* FILE_LIST_DIRECTORY | SYNCHRONIZE, shared for reading and writing but not for deletion, as Windows holds it */
-        HANDLE h = create ? create(w, 0x00100001, 3, NULL, 3 /* OPEN_EXISTING */, 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS */, NULL) : NULL;
+        /* FILE_TRAVERSE | SYNCHRONIZE, shared for reading and writing but not for deletion, as Windows holds it */
+        HANDLE h = create ? create(w, 0x00100020, 3, NULL, 3 /* OPEN_EXISTING */, 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS */, NULL) : NULL;
         tt_set_last_error(keep);
         if (h == (HANDLE)(LONG_PTR)-1) h = NULL;
+        if (h) tt_handle_set_access(h, 0x00100020u | 0x00800000u /* TT_ACCESS_TRACKED */);
         memcpy(buf, w, n * sizeof(WCHAR));
         if (slash) buf[n++] = '\\';
         buf[n] = 0;

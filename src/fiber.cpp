@@ -188,8 +188,8 @@ extern "C" void tt_fiber_trampoline(void);
 extern "C" void *tt_seh_guard_swap(void *top);   /* seh.cpp, x64 */
 extern void **tt_fls_swap(void **values);
 extern void tt_fls_destroy(void **values);
-extern void *tt_actctx_fiber_new(void), *tt_actctx_fiber_switch(void *to);   /* actctx.cpp */
-extern void tt_actctx_fiber_free(void *state);
+extern void *tt_actctx_fiber_new(void), *tt_actctx_fiber_promote(void), *tt_actctx_fiber_switch(void *to);   /* actctx.cpp */
+extern void tt_actctx_fiber_demote(void), tt_actctx_fiber_free(void *state);
 
 /* rdi: where to store the old stack pointer, rsi: the new one. Frame: [rsp] MXCSR, [rsp+4] x87 CW,
  * then r15, r14, r13, r12, rbx, rbp, return address. */
@@ -290,7 +290,12 @@ static WINAPI void *tt_ConvertThreadToFiberEx(void *param, DWORD flags)
     f->param = param; f->magic = FIBER_MAGIC;
     f->stack_base = TEB_FIELD(void *, TEB_StackBase); f->stack_limit = TEB_FIELD(void *, TEB_StackLimit);
     f->dealloc = TEB_FIELD(void *, TEB_DeallocationStack);
+    f->actctx = tt_actctx_fiber_promote();
+    if (!f->actctx) {
+        free(f); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
+    }
     if (!conv_fiber_register(f, tt_current(), (uintptr_t)__builtin_frame_address(0))) {
+        tt_actctx_fiber_demote();
         free(f); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
     }
     TEB_FIELD(tt_fiber *, TEB_FiberData) = f;
@@ -305,6 +310,8 @@ static WINAPI BOOL tt_ConvertFiberToThread(void)
     TEB_FIELD(BYTE, TEB_SameTebFlags) &= (BYTE)~4;
     TEB_FIELD(void *, TEB_FiberData) = NULL;
     if (!f->alloc_size) {
+        tt_actctx_fiber_demote();
+        f->actctx = nullptr;
         tt_thread *t = tt_current();
         pthread_mutex_lock(&conv_fiber_lock);
         tt_conv_stack *e = f->conv;
@@ -461,10 +468,8 @@ static WINAPI void tt_DeleteFiber(void *fiber)
         }
         pthread_mutex_unlock(&conv_fiber_lock);
     }
-    if (f->alloc_size) {   /* (a converted thread's activation contexts are in that thread's thread_local) */
-        tt_actctx_fiber_free(f->actctx);
-        munmap(f->dealloc, f->alloc_size);
-    }
+    if (f->actctx) tt_actctx_fiber_free(f->actctx);
+    if (f->alloc_size) munmap(f->dealloc, f->alloc_size);
     free(f);
     if (park) fiber_park_wake(park);
 }

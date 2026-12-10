@@ -17,6 +17,9 @@ void tt_file_object_destroy(tt_object *o)
 {
     if (o->type == TT_OBJ_FILE) {
         extern void tt_pipe_release(tt_object *o);
+        extern bool tt_mailslot_any(void);
+        extern void tt_mailslot_destroy_obj(tt_object *o);
+        if (o->u.file.fd < 0 && tt_mailslot_any()) tt_mailslot_destroy_obj(o);
         if (o->u.file.watch) tt_dirwatch_destroy(o);
         if (o->u.file.hid) tt_hid_release(o);   /* stops the reader before the fd closes */   /* completes a pending ReadDirectoryChangesW */
         if (o->u.file.xusb) tt_xusb_release(o);   /* unlists the handle, ends its waits */
@@ -158,6 +161,10 @@ HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD dis
     }
     if ((!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) && !strncasecmp(wpath + 4, "pipe\\", 5)) {
         return tt_pipe_open_client(wpath + 9, acc, flags);
+    }
+    if ((!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) && !strncasecmp(wpath + 4, "mailslot\\", 9)) {
+        extern HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWORD disp, DWORD flags);
+        return tt_mailslot_open_client(wpath + 13, acc, share, disp, flags);
     }
     /* "\\?\...#{ec87f1e3-...}" (xusb.cpp) first: the XUSB side of a HID pad is "\\?\hid#...&ig_00#...#{ec87f1e3-...}" */
     if (HANDLE xusb = tt_xusb_open(wpath, acc, flags)) return xusb;
@@ -564,6 +571,12 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     if (o && o->u.file.comm) return tt_comm_read(o.get(), buf, n, nread, ov);   /* serial ports: COMMTIMEOUTS (comm.cpp) */
     extern BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *ov, bool write);
     if (o && o->u.file.pipe) return tt_pipe_io(h, o.get(), buf, n, nread, ov, false);   /* named pipe ends (pipe.cpp) */
+    if (o && o->u.file.fd < 0) {
+        extern bool tt_mailslot_any(void);
+        extern bool tt_mailslot_read_win32(tt_object *o, void *buf, DWORD n, DWORD *nread, BOOL *ok_out);
+        BOOL mres = FALSE;
+        if (tt_mailslot_any() && tt_mailslot_read_win32(o.get(), buf, n, nread, &mres)) return mres;
+    }
     if (fd < 0) return FALSE;
     if (o->u.file.sock) return tt_sock_file_io(o.get(), buf, n, nread, ov, false) == 1;
     if (fd > 2 && !o->u.file.pipe) {
@@ -645,6 +658,12 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
     if (o->u.file.comm) return tt_comm_write(o.get(), buf, n, written, ov);
     extern BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *ov, bool write);
     if (o->u.file.pipe) return tt_pipe_io(h, o.get(), (void *)buf, n, written, ov, true);   /* named pipe ends (pipe.cpp) */
+    if (o->u.file.fd < 0) {
+        extern bool tt_mailslot_any(void);
+        extern bool tt_mailslot_write_win32(tt_object *o, const void *buf, DWORD n, DWORD *written, BOOL *ok_out);
+        BOOL mres = FALSE;
+        if (tt_mailslot_any() && tt_mailslot_write_win32(o.get(), buf, n, written, &mres)) return mres;
+    }
     if (fd < 0) return FALSE;
     if (o->u.file.sock) return tt_sock_file_io(o.get(), (void *)buf, n, written, ov, true) == 1;
     if (fd > 2 && !o->u.file.pipe) {   /* handle without write rights (metadata-only open or restricted duplicate) */
@@ -1010,6 +1029,12 @@ static WINAPI NTSTATUS tt_NtWriteFile(HANDLE h, HANDLE ev, void *apc, void *apc_
         return !bad_range && fobj->type == TT_OBJ_FILE && !fobj->u.file.pipe && !fobj->u.file.sock
             ? (NTSTATUS)0xC00000E8 /* STATUS_INVALID_USER_BUFFER */ : pst;
     }
+    if (fobj->type == TT_OBJ_FILE && fobj->u.file.fd < 0) {
+        extern bool tt_mailslot_any(void);
+        extern bool tt_mailslot_write_nt(tt_object *o, tt_object *ev, void *iosb, const void *buf, ULONG len, NTSTATUS *st_out);
+        NTSTATUS mst = 0;
+        if (tt_mailslot_any() && tt_mailslot_write_nt(fobj.get(), eobj.get(), io, buf, len, &mst)) return mst;
+    }
     if (has_off && off_val < -2 && fobj->type == TT_OBJ_FILE && !fobj->u.file.comm && !fobj->u.file.pipe && !fobj->u.file.sock) return (NTSTATUS)0xC000000D;
     OVERLAPPED ov; DWORD done = 0;
     NTSTATUS zs;
@@ -1043,6 +1068,12 @@ static WINAPI NTSTATUS tt_NtReadFile(HANDLE h, HANDLE ev, void *apc, void *apc_c
     }
     if (len && !tt_probe_write_range(buf, len, &pst)) return pst;
     if (NTSTATUS est = nt_file_validate_event(ev, eobj)) return est;
+    if (fobj->type == TT_OBJ_FILE && fobj->u.file.fd < 0) {
+        extern bool tt_mailslot_any(void);
+        extern bool tt_mailslot_read_nt(tt_object *o, tt_object *ev, void *iosb, void *buf, ULONG len, NTSTATUS *st_out);
+        NTSTATUS mst = 0;
+        if (tt_mailslot_any() && tt_mailslot_read_nt(fobj.get(), eobj.get(), io, buf, len, &mst)) return mst;
+    }
     if (has_off && off_val < 0 && off_val != -2 && fobj->type == TT_OBJ_FILE && !fobj->u.file.comm && !fobj->u.file.pipe && !fobj->u.file.sock) return (NTSTATUS)0xC000000D;
     OVERLAPPED ov; DWORD done = 0;
     NTSTATUS zs;

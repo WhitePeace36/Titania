@@ -938,7 +938,9 @@ static WINAPI LONG tt_MesIncrementalHandleReset(void *handle, void *state, MIDL_
 }
 static WINAPI LONG tt_MesEncodeFixedBufferHandleCreate(char *buf, ULONG buf_size, ULONG *encoded_size, void **phandle)
 {
-    if (!phandle || !buf || !encoded_size || ((uintptr_t)buf & 7u) || buf_size < 16) return RPC_S_INVALID_ARG;
+    if (!phandle || !buf) return RPC_S_INVALID_ARG;
+    if ((uintptr_t)buf & 7u) return 1784 /* RPC_X_INVALID_BUFFER */;
+    if (!encoded_size || buf_size < 16) return RPC_S_INVALID_ARG;
     MesHandle *h = new (std::nothrow) MesHandle{};
     if (!h) { *phandle = nullptr; return RPC_S_OUT_OF_MEMORY; }
     h->magic = MES_MAGIC;
@@ -1342,20 +1344,35 @@ static WINAPI LONG tt_NdrGetUserMarshalInfo(ULONG *pFlags, ULONG info_level, NDR
 {
     if (!pFlags || !info || !tt_mem_writable(info, sizeof(*info))) return RPC_S_INVALID_ARG;
     if (info_level != 1) return RPC_S_INVALID_ARG;
+    if (!tt_mem_readable(pFlags, sizeof(USER_MARSHAL_CB_))) return RPC_S_INVALID_ARG;
+    USER_MARSHAL_CB_ cb;
+    memcpy(&cb, pFlags, sizeof cb);
+    if (cb.Signature != 0x55535243u /* 'USRC' USER_MARSHAL_CB_SIGNATURE */ ||
+        !cb.pStubMsg || !tt_mem_readable(cb.pStubMsg, sizeof(MIDL_STUB_MESSAGE_)))
+        return RPC_S_INVALID_ARG;
+    MIDL_STUB_MESSAGE_ *sm = cb.pStubMsg;
     memset(info, 0, sizeof *info);
     info->InformationLevel = 1;
-    if (tt_mem_readable(pFlags, sizeof(USER_MARSHAL_CB_))) {
-        USER_MARSHAL_CB_ cb;
-        memcpy(&cb, pFlags, sizeof cb);
-        if (cb.Signature == 0x55535243u /* 'USRC' USER_MARSHAL_CB_SIGNATURE */ &&
-            cb.pStubMsg && tt_mem_readable(cb.pStubMsg, sizeof(MIDL_STUB_MESSAGE_))) {
-            MIDL_STUB_MESSAGE_ *sm = cb.pStubMsg;
+    info->Level1.pfnAllocate = sm->pfnAllocate;
+    info->Level1.pfnFree = sm->pfnFree;
+    info->Level1.pRpcChannelBuffer = sm->pRpcChannelBuffer;
+    if (cb.CBType == 1 /* USER_MARSHAL_CB_MARSHALL */ || cb.CBType == 2 /* USER_MARSHAL_CB_UNMARSHALL */) {
+        uint8_t *base = nullptr, *end = nullptr;
+        if (sm->RpcMsg && tt_mem_readable(sm->RpcMsg, sizeof(RPC_MESSAGE_)) && sm->RpcMsg->Buffer) {
+            base = (uint8_t *)sm->RpcMsg->Buffer;
+            end = base + sm->RpcMsg->BufferLength;
+        } else if (sm->BufferStart && sm->BufferEnd && sm->BufferEnd >= sm->BufferStart) {
+            base = sm->BufferStart;
+            end = sm->BufferEnd;
+        }
+        if (base) {
+            if (!sm->Buffer || sm->Buffer < base || sm->Buffer > end) return 1784 /* ERROR_INVALID_USER_BUFFER */;
+            info->Level1.Buffer = sm->Buffer;
+            info->Level1.BufferSize = (ULONG)(end - sm->Buffer);
+        } else {
             info->Level1.Buffer = sm->Buffer;
             info->Level1.BufferSize = (sm->BufferEnd && sm->Buffer && sm->BufferEnd >= sm->Buffer)
                 ? (ULONG)(sm->BufferEnd - sm->Buffer) : sm->BufferLength;
-            info->Level1.pfnAllocate = sm->pfnAllocate;
-            info->Level1.pfnFree = sm->pfnFree;
-            info->Level1.pRpcChannelBuffer = sm->pRpcChannelBuffer;
         }
     }
     return RPC_S_OK;
@@ -1364,9 +1381,25 @@ static WINAPI LONG tt_NdrGetUserMarshalInfo(ULONG *pFlags, ULONG info_level, NDR
 static WINAPI LONG tt_NdrMapCommAndFaultStatus(MIDL_STUB_MESSAGE_ *m, ULONG *comm, ULONG *fault, LONG status)
 {
     (void)m;
-    bool is_comm = (status == (LONG)RPC_S_SERVER_UNAVAILABLE || status == (LONG)RPC_S_CALL_FAILED ||
-                    status == (LONG)RPC_S_PROTOCOL_ERROR || status == (LONG)RPC_S_INVALID_BINDING ||
-                    status == (LONG)RPC_S_NO_ENDPOINT_FOUND);
+    bool is_comm = false;
+    switch ((ULONG)status) {
+    case 6 /* ERROR_INVALID_HANDLE */:
+    case 1702 /* RPC_S_INVALID_BINDING */:
+    case 1717 /* RPC_S_UNKNOWN_IF */:
+    case 1722 /* RPC_S_SERVER_UNAVAILABLE */:
+    case 1723 /* RPC_S_SERVER_TOO_BUSY */:
+    case 1727 /* RPC_S_CALL_FAILED_DNE */:
+    case 1728 /* RPC_S_PROTOCOL_ERROR */:
+    case 1730 /* RPC_S_UNSUPPORTED_TRANS_SYN */:
+    case 1732 /* RPC_S_UNSUPPORTED_TYPE */:
+    case 1745 /* RPC_S_PROCNUM_OUT_OF_RANGE */:
+    case 1753 /* EPT_S_NOT_REGISTERED */:
+    case 1820 /* RPC_S_COMM_FAILURE */:
+        is_comm = true;
+        break;
+    default:
+        break;
+    }
     if (is_comm) {
         if (comm) { *comm = (ULONG)status; return RPC_S_OK; }
     } else {
@@ -1454,6 +1487,7 @@ static WINAPI void tt_NdrProxyInitialize(void *This, RPC_MESSAGE_ *msg, MIDL_STU
         const GUID *piid = nullptr;
         IRpcChannelBuffer_ *chan = tt_ndr_proxy_channel(This, &piid);
         if (chan) {
+            chan->AddRef();
             sm->pRpcChannelBuffer = chan;
             chan->GetDestCtx(&sm->dwDestContext, &sm->pvDestContext);
         }
@@ -1494,8 +1528,10 @@ static WINAPI void tt_NdrProxySendReceive(void *This, MIDL_STUB_MESSAGE_ *sm)
 static WINAPI void tt_NdrProxyFreeBuffer(void *This, MIDL_STUB_MESSAGE_ *sm)
 {
     (void)This;
-    if (!sm || !sm->RpcMsg || !sm->pRpcChannelBuffer) return;
-    if (sm->RpcMsg->Buffer) sm->pRpcChannelBuffer->FreeBuffer(sm->RpcMsg);
+    if (!sm || !sm->pRpcChannelBuffer) return;
+    if (sm->RpcMsg && sm->RpcMsg->Buffer) sm->pRpcChannelBuffer->FreeBuffer(sm->RpcMsg);
+    sm->pRpcChannelBuffer->Release();
+    sm->pRpcChannelBuffer = nullptr;
     sm->Buffer = sm->BufferStart = sm->BufferEnd = nullptr;
 }
 

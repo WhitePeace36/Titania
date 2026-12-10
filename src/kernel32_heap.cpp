@@ -461,10 +461,17 @@ __attribute__((noinline)) static DWORD xh_free_locked(xheap *h, xchunk *c, void 
     xh_leave(h, taken);
     return 0;
 }
+static inline xheap *xh_chunk_heap(const void *p)
+{
+    size_t hw = 0;
+    if (!peek_inline((const size_t *)&xh_chunk(p)->heap, &hw)) return NULL;
+    return xheap_lookup((HANDLE)(uintptr_t)hw);
+}
 static inline DWORD xh_free(void *p)
 {
     xchunk *c = xh_chunk(p);
-    xheap *h = c->heap;
+    xheap *h = xh_chunk_heap(p);
+    if (__builtin_expect(!h, 0)) return ERROR_INVALID_PARAMETER;
     size_t sz = xh_csize(c);
     xh_tcache *t;
     if (sz < 16 * XTC_CLASSES && !h->fixed && !__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE)
@@ -482,8 +489,8 @@ static bool xh_resize_in_place(void *p, size_t n)
 {
     if (n > (size_t)-1 / 4) return false;
     xchunk *c = xh_chunk(p);
-    xheap *h = c->heap;
-    if (h->fixed && n > XFIXED_MAX) return false;
+    xheap *h = xh_chunk_heap(p);
+    if (!h || (h->fixed && n > XFIXED_MAX)) return false;
     size_t need = xh_need(n);
     xh_held taken = xh_enter(h);
     if (need > xh_csize(c)) {
@@ -1196,7 +1203,8 @@ static void *heap_realloc_status(void *p, size_t n, bool zero_new, DWORD *err)
         return q;
     }
     if (k == HEAP_PRIVATE) {                                        /* stays in its owning heap (private or process large) */
-        xheap *h = xh_chunk(p)->heap;
+        xheap *h = xh_chunk_heap(p);
+        if (!h) { *err = ERROR_INVALID_PARAMETER; return NULL; }
         size_t old = heap_hdr(p)[0];
         if (h->lfh && n <= LFH_MAX_SIZE) {                          /* process-heap large block shrinking into LFH */
             void *q = lfh_alloc_raw(h, n, false);

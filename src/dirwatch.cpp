@@ -38,7 +38,7 @@ enum : DWORD {
     NF_LAST_ACCESS = 0x20, NF_CREATION = 0x40, NF_SECURITY = 0x100,
     ACT_ADDED = 1, ACT_REMOVED = 2, ACT_MODIFIED = 3, ACT_RENAMED_OLD = 4, ACT_RENAMED_NEW = 5,
 };
-static const NTSTATUS ST_CANCELLED = (NTSTATUS)0xC0000120, ST_PENDING_ = 0x103;
+static const NTSTATUS ST_CANCELLED = (NTSTATUS)0xC0000120, ST_PENDING_ = 0x103, ST_NOTIFY_ENUM_DIR_ = 0x0000010C;
 static const size_t MAX_BUFFERED = 64 << 10;   /* bytes of records kept between requests */
 static const size_t MAX_SUBDIRS = 8192;
 
@@ -47,6 +47,7 @@ struct tt_dirwatch {
     int ino = -1;
     std::string root;
     bool subtree = false;
+    bool zero_buf = false;
     DWORD filter = 0;
     std::unordered_map<int, std::string> wds;   /* watch descriptor -> path relative to root ("" = root) */
     std::vector<std::pair<DWORD, std::u16string>> queue;
@@ -165,10 +166,6 @@ static void add_subdirs_unlocked(uint64_t id, const std::string &root, DWORD fil
         }
     }
 }
-static void upgrade_subtree_unlocked(uint64_t id, const std::string &root, DWORD filter)
-{
-    add_subdirs_unlocked(id, root, filter, { { "", 0 } }, false);
-}
 
 struct dw_completion {
     bool has = false;
@@ -208,28 +205,30 @@ static void deliver_locked(tt_dirwatch *w, dw_completion *comp, bool take_owner_
         pinned = true;
     }
     DWORD used = 0;
-    if (!w->overflow) {
+    bool enum_dir = w->overflow || w->zero_buf;
+    if (!enum_dir) {
         BYTE *b = (BYTE *)w->buf; DWORD *prev_next = nullptr;
         size_t i = 0;
         for (; i < w->queue.size(); i++) {
             const auto &[act, name] = w->queue[i];
-            DWORD sz = rec_size(name);
-            if (used + sz > w->len) break;
-            DWORD *r = (DWORD *)(b + used);
+            DWORD off = (used + 3u) & ~3u;
+            DWORD raw_sz = (DWORD)(12 + name.size() * 2);
+            if (off + raw_sz > w->len) break;
+            if (off > used) memset(b + used, 0, off - used);
+            DWORD *r = (DWORD *)(b + off);
             if (prev_next) *prev_next = (DWORD)((BYTE *)r - (BYTE *)prev_next);
             r[0] = 0; r[1] = act; r[2] = (DWORD)(name.size() * 2);
             memcpy(r + 3, name.data(), name.size() * 2);
-            memset((BYTE *)(r + 3) + name.size() * 2, 0, sz - 12 - name.size() * 2);
             prev_next = r;
-            used += sz;
+            used = off + raw_sz;
         }
-        if (i == 0) used = 0;   /* not even one fits: the caller has to rescan */
+        if (i == 0) { used = 0; enum_dir = true; }   /* not even one fits: the caller has to rescan */
         w->queue.erase(w->queue.begin(), i ? w->queue.begin() + i : w->queue.end());
     } else w->queue.clear();
     w->queued_bytes = 0;
     for (auto &q : w->queue) w->queued_bytes += rec_size(q.second);
     w->overflow = false;
-    finish_locked(w, 0, used, comp, pinned);
+    finish_locked(w, enum_dir ? ST_NOTIFY_ENUM_DIR_ : 0, used, comp, pinned);
 }
 
 struct apc_args { dw_cb cb; DWORD err, bytes; OVERLAPPED_ *ov; };
@@ -355,6 +354,10 @@ static void handle_events(tt_dirwatch *w, char *buf, ssize_t n, dw_completion *c
         auto it = w->wds.find(e->wd);
         if (e->mask & IN_IGNORED) { if (it != w->wds.end()) w->wds.erase(it); continue; }
         if (e->mask & IN_Q_OVERFLOW) { if (w->event) signal_locked(w); else { w->overflow = true; w->queue.clear(); w->queued_bytes = 0; } continue; }
+        if ((e->mask & IN_DELETE_SELF) && it != w->wds.end()) {
+            if (w->event) signal_locked(w);
+            continue;
+        }
         if (it == w->wds.end() || !e->len) continue;
         const std::string rel = it->second;
         bool dir = e->mask & IN_ISDIR;
@@ -382,7 +385,7 @@ static void handle_events(tt_dirwatch *w, char *buf, ssize_t n, dw_completion *c
             if (dir && w->subtree) new_dirs->emplace_back(rel.empty() ? std::string(e->name) : rel + "/" + e->name, 1);
         } else if (e->mask & IN_MODIFY) push_locked(w, ACT_MODIFIED, NF_SIZE | NF_LAST_WRITE, rel, e->name);
         else if (e->mask & IN_ATTRIB) push_locked(w, ACT_MODIFIED, NF_ATTRIBUTES | NF_SECURITY | NF_LAST_WRITE, rel, e->name);
-        else if (e->mask & IN_ACCESS) push_locked(w, ACT_MODIFIED, NF_LAST_ACCESS, rel, e->name);
+        else if ((e->mask & IN_ACCESS) && !dir) push_locked(w, ACT_MODIFIED, NF_LAST_ACCESS, rel, e->name);
     }
     deliver_locked(w, comp, true);
 }
@@ -438,7 +441,8 @@ static tt_dirwatch *watch_build(const char *root, bool subtree, DWORD filter)
     pthread_once(&once, start);
     int ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (ino < 0) return nullptr;
-    tt_dirwatch *w = new tt_dirwatch();
+    tt_dirwatch *w = new (std::nothrow) tt_dirwatch();
+    if (!w) { close(ino); return nullptr; }
     w->ino = ino; w->root = root; w->subtree = subtree; w->filter = filter;
     add_watches(w, "", 0);
     if (w->wds.empty()) { close(ino); delete w; return nullptr; }
@@ -500,6 +504,7 @@ static std::string dir_path(tt_object *o)
 static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL subtree, DWORD filter, DWORD *ret,
                                             OVERLAPPED_ *ov, dw_cb cb)
 {
+    if (!filter || (filter & ~0x17Fu) || (len && ((uintptr_t)buf & 3))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::Ref o = tt::handle(h, TT_OBJ_FILE);
     if (!o || o->u.file.fd < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!o->u.file.is_dir) { tt_set_last_error(ERROR_INVALID_FUNCTION); return FALSE; }
@@ -507,7 +512,6 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
         DWORD acc = tt_handle_access(h);
         if (acc && !(acc & 1 /* FILE_LIST_DIRECTORY */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     }
-    if (!filter || (filter & ~0x17Fu) || ((uintptr_t)buf & 3)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     uint32_t done = 0; DWORD sbytes = 0; NTSTATUS sstatus = 0;
     dw_completion comp;
     tt_dirwatch *discard = nullptr;
@@ -518,6 +522,7 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
         std::string root = dir_path(o.get());
         tt_dirwatch *nw = watch_build(root.c_str(), subtree, filter);
         if (!nw) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        nw->zero_buf = (len == 0);
         pthread_mutex_lock(&dw_lock);
         w = o->u.file.watch;
         if (!w) {
@@ -527,23 +532,6 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
             w = nw;
         } else {
             discard = nw;
-        }
-    }
-    if (w->filter != filter || w->subtree != !!subtree) {   /* Windows keeps the first call's settings; follow the newest */
-        DWORD old_filter = w->filter;
-        w->filter = filter;
-        if (!w->subtree && subtree) {
-            w->subtree = true;
-            if ((filter & NF_LAST_ACCESS) && !(old_filter & NF_LAST_ACCESS)) {
-                uint32_t mask = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_MODIFY | IN_ATTRIB |
-                                IN_DELETE_SELF | IN_ONLYDIR | IN_EXCL_UNLINK | IN_DONT_FOLLOW | IN_ACCESS;
-                inotify_add_watch(w->ino, w->root.c_str(), mask);
-            }
-            uint64_t wid = w->id;
-            std::string root = w->root;
-            pthread_mutex_unlock(&dw_lock);
-            upgrade_subtree_unlocked(wid, root, filter);
-            pthread_mutex_lock(&dw_lock);
         }
     }
     if (w->req) {
@@ -556,7 +544,6 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     if (!ov) { w->sync_done = &done; w->sync_bytes = &sbytes; w->sync_status = &sstatus; }
     else {
         if (!cb) tt_overlapped_start(ov);
-        ov->InternalHigh = 0;
         __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING_, __ATOMIC_RELEASE);
         tt_object *th = tt_current()->handle_obj;
         if (cb && th) { w->cb = cb; w->thread = th; __atomic_add_fetch(&th->refs, 1, __ATOMIC_ACQ_REL); }
@@ -567,7 +554,7 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
     complete_unlocked(comp);
     if (ov) return TRUE;   /* pending or already completed: the result arrives through the OVERLAPPED */
     while (!__atomic_load_n(&done, __ATOMIC_ACQUIRE)) syscall(SYS_futex, &done, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
-    if (sstatus) { tt_set_last_error(995); return FALSE; }
+    if (sstatus == ST_CANCELLED) { tt_set_last_error(995); return FALSE; }
     if (ret) *ret = sbytes;
     return TRUE;
 }
@@ -614,6 +601,7 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
         std::string root = dir_path(o.get());
         tt_dirwatch *nw = watch_build(root.c_str(), subtree != 0, filter);
         if (!nw) return (NTSTATUS)0xC0000017;
+        nw->zero_buf = (len == 0);
         pthread_mutex_lock(&dw_lock);
         w = o->u.file.watch;
         if (!w) {
@@ -623,23 +611,6 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
             w = nw;
         } else {
             discard = nw;
-        }
-    }
-    if (w->filter != filter || w->subtree != !!subtree) {
-        DWORD old_filter = w->filter;
-        w->filter = filter;
-        if (!w->subtree && subtree) {
-            w->subtree = true;
-            if ((filter & NF_LAST_ACCESS) && !(old_filter & NF_LAST_ACCESS)) {
-                uint32_t mask = IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_MOVED_TO | IN_MODIFY | IN_ATTRIB |
-                                IN_DELETE_SELF | IN_ONLYDIR | IN_EXCL_UNLINK | IN_DONT_FOLLOW | IN_ACCESS;
-                inotify_add_watch(w->ino, w->root.c_str(), mask);
-            }
-            uint64_t wid = w->id;
-            std::string root = w->root;
-            pthread_mutex_unlock(&dw_lock);
-            upgrade_subtree_unlocked(wid, root, filter);
-            pthread_mutex_lock(&dw_lock);
         }
     }
     if (w->req) {
@@ -686,14 +657,23 @@ static WINAPI BOOL tt_ReadDirectoryChangesExW(HANDLE h, void *buf, DWORD len, BO
     return tt_ReadDirectoryChangesW(h, buf, len, subtree, filter, ret, ov, cb);
 }
 
+extern DWORD tt_path_error(const char *unix_path, int e);   /* file.cpp */
+
 static WINAPI HANDLE tt_FindFirstChangeNotificationW(const WCHAR *path, BOOL subtree, DWORD filter)
 {
     HANDLE bad = (HANDLE)(LONG_PTR)-1;
-    if (!path || !filter) { tt_set_last_error(ERROR_INVALID_PARAMETER); return bad; }
+    if (!path) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return bad; }
+    if (!filter) { tt_set_last_error(ERROR_INVALID_PARAMETER); return bad; }
     tt::U8 p(path);
     char *up = tt_win_to_unix(p.c_str());
     struct stat st;
-    if (!up || stat(up, &st) || !S_ISDIR(st.st_mode)) { free(up); tt_set_last_error(ERROR_PATH_NOT_FOUND); return bad; }
+    if (!up || stat(up, &st)) {
+        DWORD err = up ? tt_path_error(up, errno) : ERROR_PATH_NOT_FOUND;
+        free(up);
+        tt_set_last_error(err);
+        return bad;
+    }
+    if (!S_ISDIR(st.st_mode)) { free(up); tt_set_last_error(267 /* ERROR_DIRECTORY */); return bad; }
     tt_dirwatch *w = watch_build(up, subtree, filter);
     free(up);
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return bad; }
@@ -714,7 +694,7 @@ static WINAPI HANDLE tt_FindFirstChangeNotificationW(const WCHAR *path, BOOL sub
 }
 static WINAPI HANDLE tt_FindFirstChangeNotificationA(const char *path, BOOL subtree, DWORD filter)
 {
-    if (!path) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (HANDLE)(LONG_PTR)-1; }
+    if (!path) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return (HANDLE)(LONG_PTR)-1; }
     tt::A16 w(path);
     return tt_FindFirstChangeNotificationW(w.c_str(), subtree, filter);
 }

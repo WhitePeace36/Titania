@@ -667,6 +667,7 @@ static tt_thread *thread_alloc(void)
     *(void **)(t->teb + TEB_Self) = t->teb;
     *(void **)(t->teb + TEB_Peb) = tt_peb;
     *(void **)(t->teb + TEB_ExceptionList) = (void *)-1;
+    *(void **)(t->teb + (TT_64 ? 0x20 : 0x10)) = (void *)(uintptr_t)0x1e00;   /* NT_TIB.Version / FiberData */
     *(void **)(t->teb + TEB_TlsExpansionSlots) = exp;
     *(void **)(t->teb + TEB_ReservedForOle) = NULL;   /* a pooled block may hold the last thread's */
     *(tt_thread **)(t->teb + 0x1FF8) = t;
@@ -681,6 +682,8 @@ static tt_thread *thread_alloc(void)
  * calls stay outside it) */
 static void thread_free_memory(tt_thread *t)
 {
+    extern void tt_actctx_thread_cancel(uint64_t serial);
+    tt_actctx_thread_cancel(t->serial);
     uint8_t *blk = t->teb - ALTSTACK_SIZE - SYSSTACK_TOTAL;
     free(*(void **)(t->teb + TEB_TlsExpansionSlots));
     free(*(void **)(t->teb + TEB_ReservedForOle));   /* ole32's SOleTlsData (src/misc.cpp) */
@@ -1243,6 +1246,7 @@ HANDLE tt_thread_create_internal(SIZE_T stack, DWORD (WINAPI *start)(void *), vo
     tt_thread *t = thread_alloc();
     if (!t) { TT_TRACE("CreateThread: thread_alloc failed (stack=%#zx)\n", (size_t)stack); tt_nosuspend_leave(); return fail(ERROR_NOT_ENOUGH_MEMORY); }
     t->start = start; t->win32_start = (void *)start; t->arg = arg;
+    { extern void tt_actctx_thread_prepare(uint64_t serial); tt_actctx_thread_prepare(t->serial); }
     /* a Linux thread inherits its creator's affinity: one Titania pinned is undone when this one starts */
     if (tt_thread *cur = tt_thread_has_teb() ? tt_current() : nullptr) t->affinity_applied = __atomic_load_n(&cur->affinity_applied, __ATOMIC_RELAXED);
     t->suspended = (flags & 4) != 0;   /* CREATE_SUSPENDED */
