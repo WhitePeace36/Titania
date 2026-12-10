@@ -3734,7 +3734,7 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
             if (!pbindinfo || !tt_mem_readable(pbindinfo, sizeof(ULONG))) return E_INVALIDARG_;
             ULONG cb = 0;
             memcpy(&cb, &pbindinfo->cbSize, sizeof cb);
-            if (cb == 0 || cb > sizeof(BINDINFO_) || !tt_mem_writable(pbindinfo, cb)) return E_INVALIDARG_;
+            if (cb < sizeof(ULONG) || cb > sizeof(BINDINFO_) || !tt_mem_writable(pbindinfo, cb)) return E_INVALIDARG_;
             memset(pbindinfo, 0, cb);
             memcpy(&pbindinfo->cbSize, &cb, sizeof cb);
             *grfBINDF = p->bindf_ | 0x00100000u /* BINDF_FROMURLMON */ | 0x00000040u /* BINDF_NEEDFILE */;
@@ -3847,10 +3847,10 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
 
     void exec_progress(ULONG code, const std::u16string &text)
     {
-        if (!bsc_) return;
+        if (stopped_ || !bsc_) return;
         ULONG out_code = (code == 22 /* BINDSTATUS_VERIFIEDMIMETYPEAVAILABLE */) ? 13 /* BINDSTATUS_MIMETYPEAVAILABLE */ : code;
         bsc_->OnProgress(0, 0, out_code, text.empty() ? (const WCHAR *)u"" : (const WCHAR *)text.c_str());
-        if (bind_->is_aborted() && !aborted_) {
+        if (bind_->is_aborted() && !aborted_ && proto_) {
             aborted_ = true;
             proto_->Abort((HRESULT)0x80004004, 0);
         }
@@ -3859,6 +3859,7 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
     void exec_data(DWORD bscf, ULONG prog, ULONG maxp)
     {
         (void)prog;
+        if (stopped_ || !proto_) return;
         if (!began_) {
             began_ = true;
             if (bsc_) bsc_->OnProgress(0, maxp, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_.c_str());
@@ -3866,14 +3867,15 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
         }
         BYTE chunk[4096];
         HRESULT rhr = S_OK;
-        for (int iters = 0; iters < 256; iters++) {
+        for (int iters = 0; iters < 16384 && proto_ && !stopped_; iters++) {
             ULONG got = 0;
             rhr = proto_->Read(chunk, sizeof chunk, &got);
-            if (got > 0 && got <= 0x4000000u && body_.size() <= 0x4000000u - got)
+            if (got > 0 && got <= sizeof(chunk) && body_.size() <= 0x4000000u - got)
                 body_.insert(body_.end(), chunk, chunk + got);
-            if (rhr == (HRESULT)0x8000000A /* E_PENDING */ || rhr == S_FALSE || FAILED(rhr) || got == 0)
+            if (rhr == (HRESULT)0x8000000A /* E_PENDING */ || rhr == S_FALSE || FAILED(rhr) || got == 0 || got > sizeof(chunk))
                 break;
         }
+        if (stopped_) return;
         bool is_last = (rhr == S_FALSE) || ((bscf & 0x4u) != 0);
         if (bsc_) {
             if (is_last)
@@ -3890,7 +3892,7 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
                 bsc_->OnDataAvailable(bscf, (DWORD)body_.size(), &fe, &stg);
                 stm->Release();
             }
-            if (bind_->is_aborted() && !aborted_) {
+            if (bind_->is_aborted() && !aborted_ && proto_) {
                 aborted_ = true;
                 proto_->Abort((HRESULT)0x80004004, 0);
             }
@@ -3904,7 +3906,12 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
         result_hr_ = hr;
         bind_->set_result(clsid_, (DWORD)hr);
         if (bsc_) bsc_->OnStopBinding(hr, res.empty() ? nullptr : (const WCHAR *)res.c_str());
-        proto_->Terminate(0);
+        IInternetProtocol_um *drop_proto = proto_;
+        proto_ = nullptr;
+        if (drop_proto) {
+            drop_proto->Terminate(0);
+            drop_proto->Release();
+        }
         pthread_mutex_lock(&mu_);
         done_ = true;
         pthread_cond_broadcast(&cv_);
@@ -3973,11 +3980,14 @@ public:
         pthread_mutex_lock(&mu_);
         if (q_.empty() && !done_) {
             struct timespec ts{};
-            clock_gettime(CLOCK_REALTIME, &ts);
+            clock_gettime(CLOCK_MONOTONIC, &ts);
             ts.tv_sec += timeout_ms / 1000;
             ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
             if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-            pthread_cond_timedwait(&cv_, &mu_, &ts);
+            while (q_.empty() && !done_) {
+                if (pthread_cond_clockwait(&cv_, &mu_, CLOCK_MONOTONIC, &ts) == ETIMEDOUT)
+                    break;
+            }
         }
         if (!q_.empty()) {
             t = std::move(q_.front());
@@ -3986,12 +3996,14 @@ public:
         }
         bool d = done_;
         pthread_mutex_unlock(&mu_);
-        if (!have) return !d ? false : true;
+        if (!have) return d;
         switch (t.kind) {
         case TK_SWITCH:
-            in_continue_ = true;
-            proto_->Continue(&t.pd);
-            in_continue_ = false;
+            if (!stopped_ && proto_) {
+                in_continue_ = true;
+                proto_->Continue(&t.pd);
+                in_continue_ = false;
+            }
             break;
         case TK_PROGRESS:
             exec_progress(t.code, t.text);

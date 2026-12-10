@@ -1427,7 +1427,7 @@ int tt_ws2::submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes)
         int a = attempt(s, op, &st);
         if (a == 2) { pthread_mutex_unlock(&s->m); set_wsa(WSA_IO_PENDING); return SOCKET_ERROR; }
         if (a == 1) {
-            if (selected(s) && (!s->ev || s->ev->sh || s->hwnd)) update_interest(s);
+            if (selected(s) && !s->deferred_reenable) update_interest(s);
             pthread_mutex_unlock(&s->m);
             int e = status_wsa(st);
             if (st && st != S_BUFFER_OVERFLOW) {   /* failed at once: no completion */
@@ -1831,7 +1831,7 @@ static void reenable_locked(tt_sock *s, LONG bits, bool consumed, bool call_upda
                 } else {
                     __atomic_thread_fence(__ATOMIC_SEQ_CST);
                 }
-                if (call_update && __atomic_load_n(&s->ev->wait_head, __ATOMIC_SEQ_CST) != nullptr)
+                if (__atomic_load_n(&s->ev->wait_head, __ATOMIC_SEQ_CST) != nullptr)
                     flush_deferred_locked(s);
             }
             return;
