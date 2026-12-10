@@ -92,20 +92,21 @@ DWORD misc_status(tt::IUnknown *obj, IOleObject **ole)
     if (obj->QueryInterface(IID_IOleObject, (void **)ole) >= 0 && *ole) (*ole)->GetMiscStatus(1 /* DVASPECT_CONTENT */, &st);
     return st;
 }
-/* the cache for OleCreate's rendering option */
+/* OleCreate's rendering option: the object runs and its picture is cached */
 HRESULT setup_cache(tt::IUnknown *obj, DWORD render, FORMATETC_ *fmt)
 {
     if (render == OLERENDER_NONE || render == OLERENDER_ASIS) return S_OK;
     if (render != OLERENDER_DRAW && render != OLERENDER_FORMAT) return E_INVALIDARG;
     if (render == OLERENDER_FORMAT && !fmt) return E_INVALIDARG;
+    HRESULT hr = api<HRESULT (WINAPI *)(tt::IUnknown *)>("ole32", "OleRun")(obj);
+    if (hr < 0) return hr;
     IOleCache *c = nullptr;
     if (obj->QueryInterface(IID_IOleCache, (void **)&c) < 0 || !c) return S_OK;   /* an object without a cache draws itself */
     FORMATETC_ f = { 0, nullptr, 1, -1, 0 };
-    if (render == OLERENDER_DRAW && fmt) { f.dwAspect = fmt->dwAspect ? fmt->dwAspect : 1; f.lindex = fmt->lindex; }
     DWORD conn = 0;
-    c->Cache(render == OLERENDER_FORMAT ? fmt : &f, 0, &conn);
+    hr = c->Cache(fmt ? fmt : &f, 2 /* ADVF_PRIMEFIRST */, &conn);
     c->Release();
-    return S_OK;
+    return hr;
 }
 
 /* a new object initialised on `stg` (InitNew) or loaded from it (Load), with the site set in the right order */
@@ -114,10 +115,13 @@ HRESULT make_object(const GUID &clsid, bool load, IStorage *stg, tt::IUnknown *s
     *obj_out = nullptr;
     tt::IUnknown *obj = nullptr;
     HRESULT hr = create(clsid, IID_IUnknown, (void **)&obj);
+    /* a stored object whose class is not here: the default handler shows its cached picture */
+    if (hr < 0 && load) hr = api<HRESULT (WINAPI *)(const GUID *, void *, const GUID *, void **)>("ole32", "OleCreateDefaultHandler")(&clsid, nullptr, &IID_IUnknown, (void **)&obj);
     if (hr < 0) return hr;
+    if (!load) stg->SetClass(clsid);   /* what OleLoad goes by */
     IOleObject *ole = nullptr;
-    DWORD misc = misc_status(obj, &ole);
-    bool site_first = site && ole && (misc & OLEMISC_SETCLIENTSITEFIRST);
+    DWORD misc = site ? misc_status(obj, &ole) : 0;
+    bool site_first = ole && (misc & OLEMISC_SETCLIENTSITEFIRST);
     if (site_first) ole->SetClientSite(site);
     IPersistStorage *ps = nullptr;
     hr = obj->QueryInterface(IID_IPersistStorage, (void **)&ps);
@@ -151,7 +155,6 @@ static WINAPI HRESULT tt_OleLoad(IStorage *stg, const GUID *iid, tt::IUnknown *s
     STATSTG st = {};
     HRESULT hr = stg->Stat(&st, STATFLAG_NONAME);
     if (hr < 0) return hr;
-    if (st.clsid == CLSID_NULL_) return (HRESULT)0x80040154;   /* REGDB_E_CLASSNOTREG: nothing to make */
     tt::IUnknown *obj;
     if ((hr = make_object(st.clsid, true, stg, site, &obj)) < 0) return hr;
     hr = obj->QueryInterface(*iid, out);

@@ -367,65 +367,7 @@ public:
     }
 };
 
-/* ------------------------------------------------------------------ IEnumSTATSTG */
-
-class StatEnum final : public tt::Com<StatEnum, IEnumSTATSTG> {
-    struct Item { ustr name; DWORD type; uint64_t size; uint64_t ctime, mtime; GUID clsid; DWORD state; };
-    std::shared_ptr<std::vector<Item>> items;
-    size_t at = 0;
-public:
-    static StatEnum *make(cfb::Tree *t, uint32_t n)
-    {
-        auto v = std::make_shared<std::vector<Item>>();
-        std::vector<uint32_t> k;
-        t->kids(n, k);
-        for (uint32_t c : k) {
-            cfb::Info in;
-            if (t->info(c, in) < 0) continue;
-            Item it = { in.name, in.type == cfb::T_STREAM ? STGTY_STREAM : STGTY_STORAGE, in.type == cfb::T_STREAM ? in.size : 0,
-                        in.ctime, in.mtime, {}, in.state };
-            memcpy(&it.clsid, in.clsid, 16);
-            v->push_back(it);
-        }
-        StatEnum *e = new StatEnum();
-        e->items = v;
-        return e;
-    }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumSTATSTG }); }
-    HRESULT WINAPI Next(ULONG n, STATSTG *out, ULONG *fetched) override
-    {
-        if (fetched) *fetched = 0;
-        if (!out || (n != 1 && !fetched)) return cfb::STG_E_INVALIDPOINTER;
-        ULONG k = 0;
-        for (; k < n && at < items->size(); k++, at++) {
-            const Item &it = (*items)[at];
-            STATSTG &s = out[k];
-            memset(&s, 0, sizeof s);
-            s.pwcsName = co_name(it.name);
-            s.type = it.type; s.cbSize = it.size;
-            s.ctime = ft(it.ctime); s.mtime = ft(it.mtime);
-            s.clsid = it.clsid; s.grfStateBits = it.state;
-        }
-        if (fetched) *fetched = k;
-        return k == n ? S_OK : S_FALSE;
-    }
-    HRESULT WINAPI Skip(ULONG n) override
-    {
-        size_t left = items->size() - at;
-        if (n > left) { at = items->size(); return S_FALSE; }
-        at += n;
-        return S_OK;
-    }
-    HRESULT WINAPI Reset() override { at = 0; return S_OK; }
-    HRESULT WINAPI Clone(IEnumSTATSTG **out) override
-    {
-        if (!out) return cfb::STG_E_INVALIDPOINTER;
-        StatEnum *e = new StatEnum();
-        e->items = items; e->at = at;
-        *out = e;
-        return S_OK;
-    }
-};
+IEnumSTATSTG *make_stat_enum(Storage *s);
 
 /* ------------------------------------------------------------------ IStorage */
 
@@ -454,6 +396,16 @@ public:
         if (mode & STGM_TRANSACTED) { me->ov.reset(new cfb::Overlay(e.tree, e.node)); vt = me->ov.get(); vn = 0; }
         else { vt = e.tree; vn = e.node; }
         if (!root) doc->open.push_back(&e);
+    }
+    /* references of its enumerators: they keep it open, but programs do not see them in the count */
+    LONG held = 0;
+    void hold() { __atomic_add_fetch(&held, 1, __ATOMIC_RELAXED); tt::Com<Storage, IStorage>::AddRef(); }
+    void unhold() { __atomic_sub_fetch(&held, 1, __ATOMIC_RELAXED); tt::Com<Storage, IStorage>::Release(); }
+    ULONG WINAPI Release() override
+    {
+        LONG h = __atomic_load_n(&held, __ATOMIC_RELAXED);
+        ULONG r = tt::Com<Storage, IStorage>::Release();
+        return r > (ULONG)h ? r - h : 0;
     }
     ~Storage()
     {
@@ -529,6 +481,7 @@ public:
         Lock l(doc);
         HRESULT hr = child_mode(m, false);
         if (hr < 0) return hr;
+        if (doc->simple && (m & STGM_CREATE)) return cfb::STG_E_INVALIDFLAG;
         uint32_t n;
         if ((hr = create_elem(name, m, cfb::T_STREAM, &n)) < 0) return hr;
         *out = new Stream(doc, child(n), m & ~STGM_CREATE);
@@ -776,7 +729,7 @@ public:
         Lock l(doc);
         if (!valid()) return cfb::STG_E_REVERTED;
         if (!can_read(mode)) return cfb::STG_E_ACCESSDENIED;
-        *out = StatEnum::make(vt, vn);
+        *out = make_stat_enum(this);
         return S_OK;
     }
     HRESULT WINAPI DestroyElement(const WCHAR *name) override
@@ -882,6 +835,78 @@ public:
         }
     }
 };
+
+/* ------------------------------------------------------------------ IEnumSTATSTG */
+
+/* Enumerates the storage as it is now, in directory order: the position is the name of the last element reported, so
+ * elements made or destroyed meanwhile come or go. It keeps the storage open, but not in the storage's count. */
+class StatEnum final : public tt::Com<StatEnum, IEnumSTATSTG> {
+    Storage *stg;
+    cfb::ustr last;      /* empty: at the start */
+    /* steps to the next element; false: no more */
+    bool step(const std::vector<uint32_t> &kids, cfb::Info &in)
+    {
+        auto at = std::partition_point(kids.begin(), kids.end(), [&](uint32_t c) { return stg->vt->info(c, in) >= 0 && cfb::name_cmp(in.name, last) <= 0; });
+        /* a damaged directory may be unsorted: names only ever go up, so that this ends */
+        for (; at != kids.end(); ++at) if (stg->vt->info(*at, in) >= 0 && cfb::name_cmp(in.name, last) > 0) { last = in.name; return true; }
+        return false;
+    }
+public:
+    explicit StatEnum(Storage *s) : stg(s) { stg->hold(); }
+    StatEnum(const StatEnum &o) : stg(o.stg), last(o.last) { stg->hold(); }
+    ~StatEnum() { stg->unhold(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumSTATSTG }); }
+    HRESULT WINAPI Next(ULONG n, STATSTG *out, ULONG *fetched) override
+    {
+        if (fetched) *fetched = 0;
+        if (!out || (n != 1 && !fetched)) return cfb::STG_E_INVALIDPOINTER;
+        Lock l(stg->doc);
+        if (!stg->valid()) return cfb::STG_E_REVERTED;
+        std::vector<uint32_t> kids;
+        HRESULT hr = stg->vt->kids(stg->vn, kids);
+        if (hr < 0) return hr;
+        ULONG k = 0;
+        cfb::Info in;
+        for (; k < n && step(kids, in); k++) {
+            STATSTG &s = out[k];
+            memset(&s, 0, sizeof s);
+            s.pwcsName = co_name(in.name);
+            s.type = in.type == cfb::T_STREAM ? STGTY_STREAM : STGTY_STORAGE;
+            s.cbSize = in.type == cfb::T_STREAM ? in.size : 0;
+            s.ctime = ft(in.ctime); s.mtime = ft(in.mtime);
+            memcpy(&s.clsid, in.clsid, 16);
+            s.grfStateBits = in.state;
+        }
+        if (fetched) *fetched = k;
+        if (k < n) memset(&out[k], 0, sizeof *out);
+        return k == n ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG n) override
+    {
+        Lock l(stg->doc);
+        if (!stg->valid()) return cfb::STG_E_REVERTED;
+        std::vector<uint32_t> kids;
+        HRESULT hr = stg->vt->kids(stg->vn, kids);
+        if (hr < 0) return hr;
+        cfb::Info in;
+        while (n && step(kids, in)) n--;
+        return n ? S_FALSE : S_OK;
+    }
+    HRESULT WINAPI Reset() override
+    {
+        Lock l(stg->doc);
+        if (!stg->valid()) return cfb::STG_E_REVERTED;
+        last.clear();
+        return S_OK;
+    }
+    HRESULT WINAPI Clone(IEnumSTATSTG **out) override
+    {
+        if (!out) return cfb::STG_E_INVALIDPOINTER;
+        *out = new StatEnum(*this);
+        return S_OK;
+    }
+};
+IEnumSTATSTG *make_stat_enum(Storage *s) { return new StatEnum(s); }
 
 Storage *as_ours(IStorage *s)
 {
@@ -1059,11 +1084,18 @@ static WINAPI HRESULT tt_StgCreateDocfile(const WCHAR *name, DWORD mode, DWORD r
 
 static WINAPI HRESULT tt_StgOpenStorage(const WCHAR *name, IStorage *priority, DWORD mode, SNB exclude, DWORD reserved, IStorage **out)
 {
-    (void)priority;
     if (!out) return cfb::STG_E_INVALIDPOINTER;
     *out = nullptr;
     if (reserved) return cfb::STG_E_INVALIDPARAMETER;
-    return open_docfile(name, mode, exclude, out);
+    if (!priority) return open_docfile(name, mode, exclude, out);
+    /* the file of an earlier STGM_PRIORITY open, which is closed by this */
+    STATSTG st = {};
+    HRESULT hr = priority->Stat(&st, 0 /* STATFLAG_DEFAULT */);
+    if (hr < 0) return hr;
+    ustr path = wstr(st.pwcsName ? st.pwcsName : name);
+    api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(st.pwcsName);
+    priority->Release();
+    return open_docfile((const WCHAR *)path.c_str(), mode, exclude, out);
 }
 
 static WINAPI HRESULT tt_StgCreateStorageEx(const WCHAR *name, DWORD mode, DWORD fmt, DWORD attrs, STGOPTIONS_ *opt, void *sd, const GUID *iid, void **out)
