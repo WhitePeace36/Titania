@@ -4319,10 +4319,13 @@ struct MD_THREAD_NAME { ULONG32 ThreadId; ULONG64 RvaOfThreadName; };
 struct MD_THREAD_INFO_LIST { ULONG32 SizeOfHeader, SizeOfEntry, NumberOfEntries; };
 struct MD_THREAD_INFO { ULONG32 ThreadId, DumpFlags, DumpError, ExitStatus; ULONG64 CreateTime, ExitTime, KernelTime, UserTime, StartAddress, Affinity; };
 struct MD_TOKEN_INFO_LIST { ULONG32 TokenListSize, TokenListEntries, ListHeaderSize, ElementHeaderSize; };
+struct MD_SYS_MEM_INFO { USHORT Revision, Flags; ULONG32 TimerResolution, PageSize, NumberOfPhysicalPages; uint8_t Rest[472]; };
 #pragma pack(pop)
 static_assert(sizeof(MD_MODULE) == 108 && sizeof(MD_THREAD) == 48 && sizeof(MD_SYSINFO) == 56 &&
               sizeof(MD_EXC_STREAM) == 168 && sizeof(MD_HEADER) == 32 && sizeof(MD_THREAD_NAME) == 12 &&
-              sizeof(MD_THREAD_INFO_LIST) == 12 && sizeof(MD_THREAD_INFO) == 64 && sizeof(MD_TOKEN_INFO_LIST) == 16);
+              sizeof(MD_THREAD_INFO_LIST) == 12 && sizeof(MD_THREAD_INFO) == 64 && sizeof(MD_TOKEN_INFO_LIST) == 16 &&
+              sizeof(MD_SYS_MEM_INFO) == 488 && offsetof(MD_SYS_MEM_INFO, PageSize) == 8 &&
+              offsetof(MD_SYS_MEM_INFO, NumberOfPhysicalPages) == 12);
 #pragma pack(push, 4)                                   /* the SDK packs these API structures to 4 too */
 struct MINIDUMP_EXCEPTION_INFORMATION_ { DWORD ThreadId; EXCEPTION_POINTERS *ExceptionPointers; BOOL ClientPointers; };
 struct MINIDUMP_USER_STREAM_ { ULONG32 Type; ULONG BufferSize; void *Buffer; };
@@ -4433,6 +4436,7 @@ void remote_threads(HANDLE p, DWORD pid, const MINIDUMP_EXCEPTION_INFORMATION_ *
 #else
         read_stack_remote(p, t, t.ctx.Esp, stack_base);
 #endif
+        /* shortcut: remote thread descriptions are omitted until hbroker HB_TTHREAD carries them */
         out.push_back(std::move(t));
     }
 }
@@ -4553,7 +4557,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
                 }
             } else {
                 alignas(16) CONTEXT c = {};
-                c.ContextFlags = TT_64 ? 0x10001Fu : 0x1003Fu;          /* CONTEXT_ALL */                     /* CONTEXT_FULL */
+                c.ContextFlags = TT_64 ? 0x10001Fu : 0x1003Fu;          /* CONTEXT_ALL */
                 if (api<sr_t>("kernel32", "SuspendThread")(h) == (DWORD)-1) { tt_handle_close(h); continue; }
                 bool got = api<gtc_t>("kernel32", "GetThreadContext")(h, &c);
                 t.ctx = c;
@@ -4695,18 +4699,16 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
     }
     /* SystemMemoryInfoStream (21) & ProcessVmCountersStream (22) */
     {
-        uint8_t smi[488] = {};
-        USHORT rev = 1;
-        ULONG32 page_sz = 4096;
+        MD_SYS_MEM_INFO smi = {};
+        smi.Revision = 1;
+        smi.PageSize = 4096;
         long phys = sysconf(_SC_PHYS_PAGES);
-        ULONG32 phys_pages = phys > 0 ? ((uint64_t)phys > 0xFFFFFFFFull ? 0xFFFFFFFFu : (ULONG32)(uint64_t)phys) : 0;
-        memcpy(smi + 0, &rev, 2);
-        memcpy(smi + 4, &page_sz, 4);
-        memcpy(smi + 8, &phys_pages, 4);
-        ULONG32 srva = w.add(smi, sizeof smi);
+        smi.NumberOfPhysicalPages = phys > 0 ? ((uint64_t)phys > 0xFFFFFFFFull ? 0xFFFFFFFFu : (ULONG32)(uint64_t)phys) : 0;
+        ULONG32 srva = w.add(&smi, sizeof smi);
         dirs.push_back({ 21 /* SystemMemoryInfoStream */, { (ULONG32)sizeof smi, srva } });
 
         uint8_t vmc[96] = {};
+        USHORT rev = 1;
         memcpy(vmc + 0, &rev, 2);
         ULONG32 vrva = w.add(vmc, sizeof vmc);
         dirs.push_back({ 22 /* ProcessVmCountersStream */, { (ULONG32)sizeof vmc, vrva } });

@@ -117,6 +117,7 @@ static HANDLE open_link(const char *up, DWORD rights, DWORD granted, DWORD share
     tt_object *o = file_obj(fd, up);
     o->u.file.access = rights;
     o->u.file.link = TT_FILE_LINK;
+    o->u.file.is_dir = dir;
     o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
     tt_set_last_error(disp == OPEN_ALWAYS ? ERROR_ALREADY_EXISTS : 0);
     return tt_handle_alloc_access(o, granted);
