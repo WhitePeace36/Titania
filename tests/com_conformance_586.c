@@ -1023,7 +1023,8 @@ static HRESULT WINAPI spy_postun(Spy *s, DWORD refs) { s->postun++; CHECK(refs +
 static DWORD WINAPI spy_thread(void *arg)
 {
     static const void *const vtbl[] = { spy_qi, spy_ref, spy_ref, spy_pre, spy_post, spy_preun, spy_postun };
-    Spy a = { vtbl }, b = { vtbl };
+    static Spy a, b;   /* released after the thread function returned */
+    a.vtbl = b.vtbl = vtbl;
     ULARGE_INTEGER ca, cb;
     CHECK(CoRegisterInitializeSpy(NULL, &ca) == E_INVALIDARG && CoRegisterInitializeSpy((IInitializeSpy *)&a, NULL) == E_INVALIDARG);
     CHECK(CoRegisterInitializeSpy((IInitializeSpy *)&a, &ca) == S_OK && ca.HighPart == GetCurrentThreadId() && ca.LowPart == 0);
