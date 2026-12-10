@@ -920,7 +920,9 @@ static void __attribute__((noreturn)) restore_context(CONTEXT *ctx, EXCEPTION_RE
     }
     if ((DWORD64)((int64_t)(safe_ctx.Rip << 16) >> 16) != safe_ctx.Rip) {
         /* Rip is no address: the iretq below would fault in the runtime's code. The program gets the access violation
-         * at that Rip with the context it asked for (assumed: Windows' exact record is not verified). */
+         * at that Rip with the context it asked for (assumed: Windows' exact record is not verified).
+         * shortcut: a handler that continues with the same bad Rip nests one dispatch per round (Windows loops flat),
+         * upgrade if a program is seen doing that. */
         EXCEPTION_RECORD av = {};
         av.ExceptionCode = (DWORD)STATUS_ACCESS_VIOLATION;
         av.ExceptionAddress = (void *)safe_ctx.Rip;
@@ -2034,6 +2036,7 @@ static void log_host_fault(int sig, const siginfo_t *si, DWORD64 pc, const char 
     }
     crash_write_line(tt_process::tt_log_fd_cached(), buf, p, /*dup_stderr=*/true);
 }
+static __thread bool ac_reported;   /* this thread had its one #AC exception */
 static void fault_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = ((ucontext_t*)ucv);
@@ -2046,9 +2049,9 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
      * A signal handler starts with the interrupted code's AC: off, before this one reads unaligned itself. */
     bool ac = sig == SIGBUS && si->si_code == BUS_ADRALN && (uc->uc_mcontext.gregs[REG_EFL] & 0x40000);
     if (uc->uc_mcontext.gregs[REG_EFL] & 0x40000) __builtin_ia32_writeeflags_u64(__builtin_ia32_readeflags_u64() & ~0x40000ull);
-    static __thread bool ac_reported;
     extern __thread sigjmp_buf *tt_unwind_guard;
-    if (ac && (ac_reported || tt_unwind_guard || host_exec_code(pc))) { uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x40000; return; }
+    /* 32-bit code (CS 0x23) gets none, as on Windows */
+    if (ac && (ac_reported || tt_unwind_guard || (uc->uc_mcontext.gregs[REG_CSGSFS] & 0xffffu) == 0x23u || host_exec_code(pc))) { uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x40000; return; }
     /* the stop handler's walk of libc's frames met a wrong unwind table (process.cpp);
      * memory faults only so SIGABRT is never swallowed by siglongjmp */
     if (tt_unwind_guard && (sig == SIGSEGV || sig == SIGBUS)) tt_real_siglongjmp(*tt_unwind_guard, 1);

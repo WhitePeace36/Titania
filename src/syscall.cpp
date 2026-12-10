@@ -1393,7 +1393,7 @@ void tt_self_context_leave(tt_self_context *self, uint64_t rax)
     }
     /* the call returns like every system call: through the instrumentation callback when one is set (r10 = where
      * the thread goes on), unlike NtContinue */
-    if (void *cb = __atomic_load_n(&tt_instr_callback, __ATOMIC_ACQUIRE)) { c->R10 = c->Rip; c->Rip = (DWORD64)(uintptr_t)cb; }
+    if (void *cb = __atomic_load_n(&tt_instr_callback, __ATOMIC_ACQUIRE)) { c->R10 = c->Rip; c->Rcx = c->Rip = (DWORD64)(uintptr_t)cb; }   /* rcx = where the syscall returns: the callback */
     tt_restore_context_step(c);
 }
 /* host code's system call made inside the SIGSYS handler: what goes on after it is pc, its result in rax (rcx and r11
