@@ -125,6 +125,7 @@ src/dwrite*             ^dwrite
 src/kbdlayout.cpp       ^(keyboard|codepage editchar|rawinput|window|dinput|ime|wlhints)
 src/hotkey.cpp          ^comctl32
 src/listview.cpp        ^comctl32
+src/monthcal.cpp        ^comctl32
 src/progress.cpp        ^comctl32
 src/syslink.cpp         ^comctl32
 src/tab.cpp             ^comctl32
