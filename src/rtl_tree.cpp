@@ -173,8 +173,9 @@ static WINAPI BOOLEAN tt_RtlIsGenericTableEmpty(GENERIC_TABLE *t) { return !t ||
 static WINAPI ULONG tt_RtlNumberGenericTableElements(GENERIC_TABLE *t) { return t ? t->NumberGenericTableElements : 0; }
 static WINAPI void *tt_RtlInsertElementGenericTableFull(GENERIC_TABLE *t, void *buf, ULONG size, BOOLEAN *isnew, SPLAY *parent, int res)
 {
-    if (!t || (size && !buf)) { if (isnew) *isnew = FALSE; return NULL; }
+    if (!t) { if (isnew) *isnew = FALSE; return NULL; }
     if (res == TableFoundNode) { if (isnew) *isnew = FALSE; return parent ? gdata(parent) : NULL; }
+    if (size && !buf) { if (isnew) *isnew = FALSE; return NULL; }
     if ((res == TableInsertAsLeft || res == TableInsertAsRight) && !parent) { if (isnew) *isnew = FALSE; return NULL; }
     if (size > 0xFFFFFFFFu - GENERIC_HEADER || !t->AllocateRoutine) { if (isnew) *isnew = FALSE; return NULL; }
     SPLAY *n = (SPLAY *)t->AllocateRoutine(t, GENERIC_HEADER + size);
@@ -433,8 +434,9 @@ static WINAPI BOOLEAN tt_RtlIsGenericTableEmptyAvl(AVL_TABLE *t) { return !t || 
 static WINAPI ULONG tt_RtlNumberGenericTableElementsAvl(AVL_TABLE *t) { return t ? t->NumberGenericTableElements : 0; }
 static WINAPI void *tt_RtlInsertElementGenericTableFullAvl(AVL_TABLE *t, void *buf, ULONG size, BOOLEAN *isnew, BLINKS *parent, int res)
 {
-    if (!t || (size && !buf)) { if (isnew) *isnew = FALSE; return NULL; }
+    if (!t) { if (isnew) *isnew = FALSE; return NULL; }
     if (res == TableFoundNode) { if (isnew) *isnew = FALSE; return parent ? adata(parent) : NULL; }
+    if (size && !buf) { if (isnew) *isnew = FALSE; return NULL; }
     if (res != TableEmptyTree && !parent) { if (isnew) *isnew = FALSE; return NULL; }
     if (size > 0xFFFFFFFFu - AVL_HEADER || !t->AllocateRoutine) { if (isnew) *isnew = FALSE; return NULL; }
     BLINKS *n = (BLINKS *)t->AllocateRoutine(t, AVL_HEADER + size);

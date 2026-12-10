@@ -1561,8 +1561,8 @@ class EndpointPairObj final : public tt::Com<EndpointPairObj, IEndpointPair> {
     std::u16string local_svc_, remote_svc_;
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
 public:
-    EndpointPairObj(IHostName *lh, HSTRING ls, IHostName *rh, HSTRING rs)
-        : local_host_(retain_com(lh)), remote_host_(retain_com(rh)), local_svc_(hstr_to_u16(ls)), remote_svc_(hstr_to_u16(rs))
+    EndpointPairObj(ComBox<IHostName> lh, HSTRING ls, ComBox<IHostName> rh, HSTRING rs)
+        : local_host_(std::move(lh)), remote_host_(std::move(rh)), local_svc_(hstr_to_u16(ls)), remote_svc_(hstr_to_u16(rs))
     {}
     ~EndpointPairObj()
     {
@@ -1621,7 +1621,10 @@ class EndpointPairFactory final : public tt::IActivationFactory {
         HRESULT WINAPI CreateEndpointPair(IHostName *lh, HSTRING ls, IHostName *rh, HSTRING rs, IEndpointPair **out) override
         {
             if (!out) return E_POINTER;
-            *out = new (std::nothrow) EndpointPairObj(lh, ls, rh, rs);
+            *out = nullptr;
+            ComBox<IHostName> lbox = retain_com(lh), rbox = retain_com(rh);
+            if ((lh && !lbox) || (rh && !rbox)) return E_OUTOFMEMORY;
+            *out = new (std::nothrow) EndpointPairObj(std::move(lbox), ls, std::move(rbox), rs);
             return *out ? S_OK : E_OUTOFMEMORY;
         }
     } factory_{ this };
@@ -2060,12 +2063,17 @@ static WINAPI HRESULT tt_CreateEndpointPairFromSockAddrs(const void *local_sa, c
     HSTRING lhs = nullptr, rhs = nullptr;
     if (!ls_u16.empty()) u16_to_hstr(ls_u16, &lhs);
     if (!rs_u16.empty()) u16_to_hstr(rs_u16, &rhs);
-    *out = new EndpointPairObj(lh, lhs, rh, rhs);
+    ComBox<IHostName> lbox = adopt_com(lh), rbox = adopt_com(rh);
+    HRESULT hr = S_OK;
+    if ((lh && !lbox) || (rh && !rbox)) {
+        hr = E_OUTOFMEMORY;
+    } else {
+        *out = new (std::nothrow) EndpointPairObj(std::move(lbox), lhs, std::move(rbox), rhs);
+        if (!*out) hr = E_OUTOFMEMORY;
+    }
     if (lhs) { auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString"); if (del) del(lhs); }
     if (rhs) { auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString"); if (del) del(rhs); }
-    if (lh) lh->Release();
-    if (rh) rh->Release();
-    return S_OK;
+    return hr;
 }
 
 static WINAPI HRESULT tt_CreateNetworkAdapterFromGuid(const GUID *id, INetworkAdapter **out)

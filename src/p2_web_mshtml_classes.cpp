@@ -2134,7 +2134,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             HRESULT err = E_NOINTERFACE;
             GUID giid{};
-        if (!probe_qi(tt_refiid_ptr(riid), ppvSite, &giid, &err)) return err;
+            if (!probe_qi(tt_refiid_ptr(riid), ppvSite, &giid, &err)) return err;
             pthread_mutex_lock(&o_->mu_);
             auto keep = o_->site_;
             pthread_mutex_unlock(&o_->mu_);
@@ -2186,11 +2186,10 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         explicit ConnPointSub(HtmlDocumentObj *o) : o_(o) {}
         HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
         {
-            const GUID *piid = tt_refiid_ptr(riid);
             HRESULT err = E_NOINTERFACE;
             GUID giid{};
-        if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-            if (*piid == IID_IUnknown || *piid == IID_IConnectionPoint_m) {
+            if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+            if (giid == IID_IUnknown || giid == IID_IConnectionPoint_m) {
                 AddRef(); *ppv = static_cast<IConnectionPoint_m *>(this); return S_OK;
             }
             return E_NOINTERFACE;
@@ -2898,7 +2897,7 @@ class HtmlPopupObj final : public IHTMLPopup_m {
         {
             HRESULT err = E_NOINTERFACE;
             GUID giid{};
-        if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+            if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
             pthread_mutex_lock(&o_->mu_);
             auto keep = o_->site_;
             pthread_mutex_unlock(&o_->mu_);
@@ -4332,7 +4331,7 @@ class DwnBindInfoObj final : public IInternetBindInfo_m {
         {
             HRESULT err = E_NOINTERFACE;
             GUID giid{};
-        if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+            if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
             pthread_mutex_lock(&o_->mu_); auto keep = o_->site_; pthread_mutex_unlock(&o_->mu_);
             return keep ? keep->QueryInterface(giid, ppv) : E_FAIL;
         }
@@ -4430,7 +4429,7 @@ class GenericWebObj final : public IDispatch {
         {
             HRESULT err = E_NOINTERFACE;
             GUID giid{};
-        if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+            if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
             pthread_mutex_lock(&o_->mu_); auto keep = o_->site_; pthread_mutex_unlock(&o_->mu_);
             return keep ? keep->QueryInterface(giid, ppv) : E_FAIL;
         }

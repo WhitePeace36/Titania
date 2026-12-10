@@ -5098,7 +5098,7 @@ HRESULT tt_p2_web_uri_qi(tt::IUnknown *owner, void *iuri_or_null, const GUID &ii
 {
     HRESULT hr = S_OK;
     GUID giid{};
-        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+    if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
     if (giid == IID_IUriBuilderFactory) {
         *out = static_cast<IUriBuilderFactory *>(new UriBuilderFactoryObj(owner, iuri_or_null));
         return S_OK;
@@ -5110,7 +5110,7 @@ HRESULT tt_p2_web_secmgr_qi(tt::IUnknown *owner, const WCHAR *origin_url, const 
 {
     HRESULT hr = S_OK;
     GUID giid{};
-        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+    if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
     if (giid == IID_IInternetHostSecurityManager) {
         *out = static_cast<IInternetHostSecurityManager *>(new HostSecurityManagerObj(owner, origin_url));
         return S_OK;
@@ -5132,7 +5132,7 @@ HRESULT tt_p2_web_moniker_proto_qi(tt::IUnknown *owner, const WCHAR *url, DWORD 
 {
     HRESULT hr = S_OK;
     GUID giid{};
-        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+    if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
     if (giid == IID_IBindHost) {
         *out = static_cast<IBindHost *>(new BindHostObj(owner));
         return S_OK;
@@ -5158,7 +5158,7 @@ HRESULT tt_p2_web_binding_qi(tt::IUnknown *owner, const WCHAR *url, DWORD status
 {
     HRESULT hr = S_OK;
     GUID giid{};
-        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+    if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
     if (giid == IID_IWinInetInfo || giid == IID_IWinInetHttpInfo) {
         *out = static_cast<IWinInetHttpInfo *>(new WinInetHttpInfoObj(owner, url, status_code, content_type, raw_headers));
         return S_OK;
@@ -5183,7 +5183,7 @@ HRESULT tt_p2_web_bsc_qi(tt::IUnknown *owner, DWORD bindf, const WCHAR *url,
 {
     HRESULT hr = S_OK;
     GUID giid{};
-        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+    if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
     if (giid == IID_IBindStatusCallbackEx) {
         *out = static_cast<IBindStatusCallbackEx *>(new BindStatusCallbackExObj(owner, bindf));
         return S_OK;
@@ -5222,7 +5222,7 @@ HRESULT tt_p2_web_create_vbsax_attributes(tt::IUnknown *owner, const GUID &iid, 
 {
     HRESULT hr = S_OK;
     GUID giid{};
-        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+    if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
     if (giid != IID_IVBSAXAttributes) return E_NOINTERFACE_;
     ISAXAttributes *sax = nullptr;
     if (!owner || owner->QueryInterface(IID_ISAXAttributes, reinterpret_cast<void **>(&sax)) < 0 || !sax)
@@ -5238,7 +5238,7 @@ HRESULT tt_p2_web_create_sax_locator(int32_t line, int32_t col, const WCHAR *pub
 {
     HRESULT hr = S_OK;
     GUID giid{};
-        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+    if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
     auto *loc = new SAXLocatorObj(nullptr, line, col, pub_id, sys_id);
     hr = loc->QueryInterface(giid, out);
     loc->Release();
@@ -5249,7 +5249,7 @@ HRESULT tt_p2_web_sax_reader_qi(tt::IUnknown *owner, const GUID &iid, void **out
 {
     HRESULT hr = S_OK;
     GUID giid{};
-        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+    if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
     if (giid == IID_IVBSAXXMLReader || giid == IID_IDispatch_) {
         ISAXXMLReader *sax = nullptr;
         if (owner->QueryInterface(IID_ISAXXMLReader, reinterpret_cast<void **>(&sax)) < 0 || !sax)
@@ -5476,7 +5476,7 @@ HRESULT tt_p2_web_mx_writer_qi(tt::IUnknown *owner, const GUID &iid, void **out)
 {
     HRESULT hr = S_OK;
     GUID giid{};
-        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+    if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
     if (giid == IID_IVBSAXContentHandler) {
         *out = static_cast<IVBSAXContentHandler *>(new MXWriterVBContentObj(owner));
         return S_OK;
@@ -5526,7 +5526,7 @@ HRESULT tt_p2_web_xhr_callback_qi(tt::IUnknown *owner, const GUID &iid, void **o
 {
     HRESULT hr = S_OK;
     GUID giid{};
-        if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+    if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
     if (giid == IID_IXMLHTTPRequest2Callback || giid == IID_IXMLHTTPRequest3Callback) {
         *out = static_cast<IXMLHTTPRequest3Callback *>(new XMLHTTPRequest3CallbackObj(owner));
         return S_OK;
