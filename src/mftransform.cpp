@@ -751,6 +751,13 @@ public:
 TT_GUID(IID_IMediaObject_mft, 0xd8ad0f58, 0x5494, 0x4102, 0x97, 0xc5, 0xec, 0x79, 0x8e, 0x59, 0xbc, 0xf4);
 TT_GUID(FORMAT_WaveFormatEx_mft, 0x05589f81, 0xc356, 0x11ce, 0xbf, 0x01, 0x00, 0xaa, 0x00, 0x55, 0x59, 0x5a);
 
+struct __attribute__((packed)) WFX_ {
+    WORD tag, ch;
+    DWORD sr, abps;
+    WORD ba, bps, cb;
+};
+static_assert(sizeof(WFX_) == 18, "WAVEFORMATEX ABI size");
+
 static HRESULT mf_to_dmo_mt(IMFMediaType_ *mt, DMO_MEDIA_TYPE_ *out)
 {
     if (!out) return S_OK;
@@ -774,15 +781,13 @@ static HRESULT mf_to_dmo_mt(IMFMediaType_ *mt, DMO_MEDIA_TYPE_ *out)
             typedef void *(WINAPI *cta_t)(size_t);
             auto pCta = (cta_t)tt_builtin_lookup("ole32", "CoTaskMemAlloc");
             if (pCta) {
-                struct WFX_ { WORD tag, ch; DWORD sr, abps; WORD ba, bps, cb; };
                 WFX_ *w = (WFX_ *)pCta(sizeof(WFX_));
-                if (w) {
-                    w->tag = guid_eq(out->subtype, MFAudioFormat_Float) ? 3 : guid_eq(out->subtype, MFAudioFormat_PCM) ? 1 : (WORD)out->subtype.d1;
-                    w->ch = (WORD)ch; w->sr = sr; w->abps = abps; w->ba = (WORD)ba; w->bps = (WORD)bps; w->cb = 0;
-                    out->formattype = FORMAT_WaveFormatEx_mft;
-                    out->cbFormat = sizeof(WFX_);
-                    out->pbFormat = (BYTE *)w;
-                }
+                if (!w) return E_OUTOFMEMORY;
+                w->tag = guid_eq(out->subtype, MFAudioFormat_Float) ? 3 : guid_eq(out->subtype, MFAudioFormat_PCM) ? 1 : (WORD)out->subtype.d1;
+                w->ch = (WORD)ch; w->sr = sr; w->abps = abps; w->ba = (WORD)ba; w->bps = (WORD)bps; w->cb = 0;
+                out->formattype = FORMAT_WaveFormatEx_mft;
+                out->cbFormat = sizeof(WFX_);
+                out->pbFormat = (BYTE *)w;
             }
         }
     }
@@ -801,8 +806,7 @@ static HRESULT dmo_to_mf_mt(const DMO_MEDIA_TYPE_ *dmt, IMFMediaType_ **out)
     mt->SetGUID(MF_MT_SUBTYPE, dmt->subtype);
     mt->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, dmt->bFixedSizeSamples ? 1 : 0);
     if (dmt->lSampleSize) mt->SetUINT32(MF_MT_SAMPLE_SIZE, dmt->lSampleSize);
-    if (guid_eq(dmt->formattype, FORMAT_WaveFormatEx_mft) && dmt->pbFormat && dmt->cbFormat >= 18 && tt_mem_readable(dmt->pbFormat, dmt->cbFormat)) {
-        struct WFX_ { WORD tag, ch; DWORD sr, abps; WORD ba, bps, cb; };
+    if (guid_eq(dmt->formattype, FORMAT_WaveFormatEx_mft) && dmt->pbFormat && dmt->cbFormat >= sizeof(WFX_) && tt_mem_readable(dmt->pbFormat, dmt->cbFormat)) {
         WFX_ w = {};
         memcpy(&w, dmt->pbFormat, sizeof(w));
         if (w.ch) mt->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, w.ch);
@@ -818,14 +822,23 @@ static HRESULT dmo_to_mf_mt(const DMO_MEDIA_TYPE_ *dmt, IMFMediaType_ **out)
 
 class Transform::DmoTearOff final : public tt::Com<DmoTearOff, IMediaObject_mft> {
     Transform *t_;
+    uintptr_t lock_owner_ = 0;
     LONG lock_depth_ = 0;
+    static uintptr_t self_tid()
+    {
+        uintptr_t id = (uintptr_t)pthread_self();
+        return id ? id : 1;
+    }
 public:
     explicit DmoTearOff(Transform *t) : t_(t) { t_->AddRef(); }
     ~DmoTearOff()
     {
-        while (__atomic_load_n(&lock_depth_, __ATOMIC_RELAXED) > 0) {
-            __atomic_sub_fetch(&lock_depth_, 1, __ATOMIC_RELAXED);
-            pthread_mutex_unlock(&t_->lock_);
+        uintptr_t me = self_tid();
+        if (__atomic_load_n(&lock_owner_, __ATOMIC_ACQUIRE) == me) {
+            while (lock_depth_ > 0) {
+                if (--lock_depth_ == 0) __atomic_store_n(&lock_owner_, (uintptr_t)0, __ATOMIC_RELEASE);
+                pthread_mutex_unlock(&t_->lock_);
+            }
         }
         t_->Release();
     }
@@ -961,6 +974,7 @@ public:
         BYTE *p = nullptr; DWORD len = 0;
         HRESULT hr = buf->GetBufferAndLength(&p, &len);
         if (hr < 0) return hr;
+        if (len && (!p || !tt_mem_readable(p, len))) return E_INVALIDARG;
         IMFSample_ *smp = nullptr;
         IMFMediaBuffer_ *mb = nullptr;
         hr = tt_mf_create_sample(&smp);
@@ -983,9 +997,10 @@ public:
     HRESULT WINAPI ProcessOutput(DWORD flags, DWORD n, DMO_OUTPUT_DATA_BUFFER_ *bufs, DWORD *status) override
     {
         (void)flags;
-        if (!bufs || !status) return E_POINTER;
+        if (!bufs || !status || !tt_mem_writable(status, sizeof(*status))) return E_POINTER;
         *status = 0;
         if (n != 1) return E_INVALIDARG;
+        if (!tt_mem_writable(bufs, sizeof(*bufs))) return E_POINTER;
         bufs[0].dwStatus = 0;
         if (!bufs[0].pBuffer) return S_FALSE;
         BYTE *dst = nullptr; DWORD cur = 0, maxl = 0;
@@ -1001,9 +1016,11 @@ public:
         if (ob.pSample->ConvertToContiguousBuffer(&sb) >= 0 && sb) {
             BYTE *sp = nullptr; DWORD slen = 0;
             if (sb->Lock(&sp, nullptr, &slen) >= 0) {
-                DWORD cp = slen < (maxl - cur) ? slen : (maxl - cur);
+                DWORD avail = maxl - cur;
+                DWORD cp = slen < avail ? slen : avail;
                 if (cp) memcpy(dst + cur, sp, cp);
                 bufs[0].pBuffer->SetLength(cur + cp);
+                if (slen > avail) bufs[0].dwStatus |= 0x01000000u; /* DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE */
                 sb->Unlock();
             }
             sb->Release();
@@ -1017,11 +1034,13 @@ public:
     }
     HRESULT WINAPI Lock(LONG lock) override
     {
+        uintptr_t me = self_tid();
         if (lock) {
             pthread_mutex_lock(&t_->lock_);
-            __atomic_add_fetch(&lock_depth_, 1, __ATOMIC_RELAXED);
-        } else if (__atomic_load_n(&lock_depth_, __ATOMIC_RELAXED) > 0) {
-            __atomic_sub_fetch(&lock_depth_, 1, __ATOMIC_RELAXED);
+            __atomic_store_n(&lock_owner_, me, __ATOMIC_RELEASE);
+            lock_depth_++;
+        } else if (__atomic_load_n(&lock_owner_, __ATOMIC_ACQUIRE) == me && lock_depth_ > 0) {
+            if (--lock_depth_ == 0) __atomic_store_n(&lock_owner_, (uintptr_t)0, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&t_->lock_);
         }
         return S_OK;

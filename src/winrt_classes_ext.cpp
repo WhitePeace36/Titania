@@ -7070,11 +7070,31 @@ public:
 };
 
 class DeploymentAsyncOpImpl final : public IAsyncOpProg_Deploy_ {
+    template <class T> struct CbBox {
+        T *p;
+        LONG refs;
+        static CbBox *make(T *obj)
+        {
+            if (!obj) return nullptr;
+            CbBox *b = new (std::nothrow) CbBox{ obj, 1 };
+            if (b) obj->AddRef();
+            return b;
+        }
+        void retain() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+        void release()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                if (p) p->Release();
+                delete this;
+            }
+        }
+    };
     LONG refs_ = 1;
     uint32_t id_;
     HRESULT ext_hr_;
-    IAsyncOpProgCompleted_Deploy_ *completed_ = nullptr;
-    tt::IUnknown *progress_ = nullptr;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    CbBox<IAsyncOpProgCompleted_Deploy_> *completed_ = nullptr;
+    CbBox<tt::IUnknown> *progress_ = nullptr;
     struct InfoTearOff final : IAsyncInfo_ {
         DeploymentAsyncOpImpl *outer = nullptr;
         HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
@@ -7091,8 +7111,9 @@ class DeploymentAsyncOpImpl final : public IAsyncOpProg_Deploy_ {
     } info_;
     ~DeploymentAsyncOpImpl()
     {
-        if (completed_) completed_->Release();
-        if (progress_) progress_->Release();
+        if (completed_) completed_->release();
+        if (progress_) progress_->release();
+        pthread_mutex_destroy(&mu_);
     }
 public:
     explicit DeploymentAsyncOpImpl(HRESULT ext_hr) : ext_hr_(ext_hr)
@@ -7121,29 +7142,49 @@ public:
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI put_Progress(tt::IUnknown *h) override
     {
-        if (h) h->AddRef();
-        if (progress_) progress_->Release();
-        progress_ = h;
+        CbBox<tt::IUnknown> *nb = h ? CbBox<tt::IUnknown>::make(h) : nullptr;
+        if (h && !nb) return E_OUTOFMEMORY;
+        CbBox<tt::IUnknown> *old = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            old = progress_;
+            progress_ = nb;
+        }
+        if (old) old->release();
         return S_OK;
     }
     HRESULT WINAPI get_Progress(tt::IUnknown **h) override
     {
         if (!probe_out_ptr((void **)h)) return E_POINTER;
-        *h = progress_;
-        if (progress_) progress_->AddRef();
+        CbBox<tt::IUnknown> *b = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            b = progress_;
+            if (b) b->retain();
+        }
+        if (b) {
+            b->p->AddRef();
+            *h = b->p;
+            b->release();
+        }
         return S_OK;
     }
     HRESULT WINAPI put_Completed(IAsyncOpProgCompleted_Deploy_ *h) override
     {
-        if (h) h->AddRef();
-        IAsyncOpProgCompleted_Deploy_ *old = completed_;
-        completed_ = h;
-        if (old) old->Release();
-        if (h) {
+        CbBox<IAsyncOpProgCompleted_Deploy_> *nb = h ? CbBox<IAsyncOpProgCompleted_Deploy_>::make(h) : nullptr;
+        if (h && !nb) return E_OUTOFMEMORY;
+        CbBox<IAsyncOpProgCompleted_Deploy_> *old = nullptr;
+        if (nb) nb->retain(); /* extra ref for Invoke outside mu_ */
+        {
+            tt::ScopedLock l(mu_);
+            old = completed_;
+            completed_ = nb;
+        }
+        if (old) old->release();
+        if (nb) {
             AddRef();
-            h->AddRef();
-            h->Invoke(this, 1 /* Completed */);
-            h->Release();
+            nb->p->Invoke(this, 1 /* Completed */);
+            nb->release();
             Release();
         }
         return S_OK;
@@ -7151,8 +7192,17 @@ public:
     HRESULT WINAPI get_Completed(IAsyncOpProgCompleted_Deploy_ **h) override
     {
         if (!probe_out_ptr((void **)h)) return E_POINTER;
-        *h = completed_;
-        if (completed_) completed_->AddRef();
+        CbBox<IAsyncOpProgCompleted_Deploy_> *b = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            b = completed_;
+            if (b) b->retain();
+        }
+        if (b) {
+            b->p->AddRef();
+            *h = b->p;
+            b->release();
+        }
         return S_OK;
     }
     HRESULT WINAPI GetResults(IDeploymentResult_pm_ **res) override

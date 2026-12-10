@@ -1404,7 +1404,9 @@ public:
     }
     HRESULT WINAPI SetRate(BOOL thin, float rate) override
     {
+        if (!(rate == rate)) return MF_E_UNSUPPORTED_RATE;
         if (rate < 0.0f) return MF_E_REVERSE_UNSUPPORTED_;
+        if (rate > 16.0f) return MF_E_UNSUPPORTED_RATE;
         tt::ScopedLock l(s->lock_);
         if (s->state_ == MediaSource::SHUTDOWN) return MF_E_SHUTDOWN;
         bool thin_changed = (s->thin_ != (thin != 0));

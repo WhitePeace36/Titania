@@ -715,6 +715,7 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
     struct StreamInfo {
         DWORD id = 0;
         BOOL selected = TRUE;
+        DWORD pd_index = 0;
         IMFStreamDescriptor_ *sd = nullptr;
         IMFMediaType_ *native = nullptr;
         MtBox *current = nullptr;
@@ -724,8 +725,7 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
     IMFMediaSource_ *source_ = nullptr;
     IMFPresentationDescriptor_ *pd_ = nullptr;
     std::vector<StreamInfo> streams_;
-    bool started_ = false;
-    bool shutdown_src_ = true;
+    bool shutdown_src_ = false;
 
     StreamInfo *stream_of(DWORD index, DWORD *out_idx = nullptr)
     {
@@ -765,9 +765,10 @@ public:
     {
         if (!src) return E_POINTER;
         static constexpr GUID kDisconnectOnShutdown = { 0x56b67165, 0x219e, 0x456d, { 0xa2, 0x2e, 0x2d, 0x30, 0x04, 0xc7, 0xfe, 0x56 } };
+        bool want_shutdown = true;
         UINT32 dis = 0;
         if (attrs && attrs->GetUINT32(kDisconnectOnShutdown, &dis) >= 0 && dis)
-            shutdown_src_ = false;
+            want_shutdown = false;
         source_ = src;
         source_->AddRef();
         HRESULT hr = source_->CreatePresentationDescriptor(&pd_);
@@ -781,6 +782,7 @@ public:
             if (pd_->GetStreamDescriptorByIndex(i, &sel, &sd) < 0 || !sd) continue;
             StreamInfo si;
             si.selected = sel;
+            si.pd_index = i;
             si.sd = sd;
             sd->GetStreamIdentifier(&si.id);
             IMFMediaTypeHandler_ *mth = nullptr;
@@ -796,6 +798,7 @@ public:
             }
             streams_.push_back(si);
         }
+        shutdown_src_ = want_shutdown;
         return S_OK;
     }
 
@@ -818,19 +821,27 @@ public:
     }
     HRESULT WINAPI SetStreamSelection(DWORD index, BOOL selected) override
     {
-        tt::ScopedLock l(lock_);
-        if (index == ALL_STREAMS) {
-            for (size_t i = 0; i < streams_.size(); i++) {
-                streams_[i].selected = selected ? TRUE : FALSE;
-                if (pd_) { if (selected) pd_->SelectStream((DWORD)i); else pd_->DeselectStream((DWORD)i); }
+        std::vector<DWORD> pd_indices;
+        {
+            tt::ScopedLock l(lock_);
+            if (index == ALL_STREAMS) {
+                pd_indices.reserve(streams_.size());
+                for (size_t i = 0; i < streams_.size(); i++) {
+                    streams_[i].selected = selected ? TRUE : FALSE;
+                    pd_indices.push_back(streams_[i].pd_index);
+                }
+            } else {
+                StreamInfo *s = stream_of(index);
+                if (!s) return MF_E_INVALIDSTREAMNUMBER;
+                s->selected = selected ? TRUE : FALSE;
+                pd_indices.push_back(s->pd_index);
             }
-            return S_OK;
         }
-        DWORD idx = 0;
-        StreamInfo *s = stream_of(index, &idx);
-        if (!s) return MF_E_INVALIDSTREAMNUMBER;
-        s->selected = selected ? TRUE : FALSE;
-        if (pd_) { if (selected) pd_->SelectStream(idx); else pd_->DeselectStream(idx); }
+        if (pd_) {
+            for (DWORD pi : pd_indices) {
+                if (selected) pd_->SelectStream(pi); else pd_->DeselectStream(pi);
+            }
+        }
         return S_OK;
     }
     HRESULT WINAPI GetNativeMediaType(DWORD index, DWORD mt_idx, IMFMediaType_ **type) override
@@ -964,11 +975,16 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
+        const GUID *psvc = tt_refiid_ptr(service), *piid = tt_refiid_ptr(iid);
+        if (!psvc || !tt_mem_readable(psvc, sizeof(GUID)) || !piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        GUID svc_g, iid_g;
+        memcpy(&svc_g, psvc, sizeof svc_g);
+        memcpy(&iid_g, piid, sizeof iid_g);
         if (index == MEDIASOURCE) {
-            if (service == GUID_NULL_) return source_->QueryInterface(iid, out);
+            if (svc_g == GUID_NULL_) return source_->QueryInterface(iid_g, out);
             IMFGetService_ *gs = nullptr;
             if (source_->QueryInterface(IID_IMFGetService, (void **)&gs) >= 0 && gs) {
-                HRESULT hr = gs->GetService(service, iid, out);
+                HRESULT hr = gs->GetService(svc_g, iid_g, out);
                 gs->Release();
                 return hr;
             }
@@ -978,7 +994,11 @@ public:
     }
     HRESULT WINAPI GetPresentationAttribute(DWORD index, const GUID &attr, PROPVARIANT *value) override
     {
-        if (!value) return E_POINTER;
+        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
+        const GUID *pattr = tt_refiid_ptr(attr);
+        if (!pattr || !tt_mem_readable(pattr, sizeof(GUID))) return E_INVALIDARG;
+        GUID attr_g;
+        memcpy(&attr_g, pattr, sizeof attr_g);
         /* pd_ and stream sd are immutable after init() */
         IMFAttributes_ *src_attr = nullptr;
         if (index == MEDIASOURCE) {
@@ -989,7 +1009,7 @@ public:
             src_attr = s->sd;
         }
         if (!src_attr) return MF_E_ATTRIBUTENOTFOUND;
-        return src_attr->GetItem(attr, value);
+        return src_attr->GetItem(attr_g, value);
     }
     HRESULT WINAPI SetNativeMediaType(DWORD index, IMFMediaType_ *type, DWORD *stream_flags) override
     {

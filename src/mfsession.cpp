@@ -154,7 +154,16 @@ public:
     ~Node()
     {
         for (size_t i = 0; i < outputs_.size(); i++) disconnect_output_impl((DWORD)i, false);
-        for (auto &l : inputs_) if (l.node && l.node->outputs_.size() > l.index && l.node->outputs_[l.index].node == this) { l.node->outputs_[l.index].node = nullptr; }
+        while (!inputs_.empty()) {
+            Link l = inputs_.back();
+            inputs_.pop_back();
+            if (!l.node) continue;
+            if (l.node->outputs_.size() > l.index && l.node->outputs_[l.index].node == this) {
+                l.node->outputs_[l.index].node = nullptr;
+                while (!l.node->outputs_.empty() && !l.node->outputs_.back().node) l.node->outputs_.pop_back();
+            }
+            l.node->Release();
+        }
         object_.reset();
         for (auto *t : in_pref_) if (t) t->Release();
         for (auto *t : out_pref_) if (t) t->Release();
@@ -196,8 +205,18 @@ public:
             if (outputs_[idx].node) disconnect_output_impl((DWORD)idx, true);
             else outputs_.pop_back();
         }
-        std::vector<Link> ins = inputs_;
-        for (auto &l : ins) if (l.node) l.node->disconnect_output(l.index);
+        while (!inputs_.empty()) {
+            size_t idx = inputs_.size() - 1;
+            Link l = inputs_[idx];
+            if (!l.node) { inputs_.pop_back(); continue; }
+            if (l.node->outputs_.size() > l.index && l.node->outputs_[l.index].node == this) {
+                l.node->disconnect_output(l.index);
+            } else {
+                inputs_[idx].node = nullptr;
+                while (!inputs_.empty() && !inputs_.back().node) inputs_.pop_back();
+                l.node->Release();
+            }
+        }
         Release();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -477,7 +496,7 @@ public:
             t->CopyAllItems(this);
             id_ = t->id_;
         }
-        for (auto *n : old_nodes) n->Release();
+        for (auto *n : old_nodes) { n->disconnect_all(); n->Release(); }
         return S_OK;
     }
     HRESULT WINAPI GetNodeByID(ULONGLONG id, IMFTopologyNode_ **node) override
@@ -2059,18 +2078,23 @@ HRESULT WINAPI SessionServices::GetService(const GUID &service, const GUID &iid,
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
+    const GUID *psvc = tt_refiid_ptr(service), *piid = tt_refiid_ptr(iid);
+    if (!psvc || !tt_mem_readable(psvc, sizeof(GUID)) || !piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    GUID svc_g, iid_g;
+    memcpy(&svc_g, psvc, sizeof svc_g);
+    memcpy(&iid_g, piid, sizeof iid_g);
     {
         tt::ScopedLock l(s->lock_);
         if (s->state_ == Session::SHUTDOWN) return MF_E_SHUTDOWN;
     }
-    if (service == MF_RATE_CONTROL_SERVICE) {
-        if (iid == IID_IMFRateControl) {
+    if (svc_g == MF_RATE_CONTROL_SERVICE) {
+        if (iid_g == IID_IMFRateControl) {
             SessionRate *r = new (std::nothrow) SessionRate(s);
             if (!r) return E_OUTOFMEMORY;
             *out = static_cast<IMFRateControl_ *>(r);
             return S_OK;
         }
-        if (iid == IID_IMFRateSupport) {
+        if (iid_g == IID_IMFRateSupport) {
             SessionRateSupport *rs = new (std::nothrow) SessionRateSupport(s);
             if (!rs) return E_OUTOFMEMORY;
             *out = static_cast<IMFRateSupport_ *>(rs);
@@ -2087,7 +2111,7 @@ HRESULT WINAPI SessionServices::GetService(const GUID &service, const GUID &iid,
     HRESULT hr = MF_E_UNSUPPORTED_SERVICE;
     for (const auto &k : sinks) {
         IMFGetService_ *gs = nullptr;
-        if (hr < 0 && k.get()->QueryInterface(IID_IMFGetService, (void **)&gs) >= 0) { hr = gs->GetService(service, iid, out); gs->Release(); if (hr < 0) hr = MF_E_UNSUPPORTED_SERVICE; }
+        if (hr < 0 && k.get()->QueryInterface(IID_IMFGetService, (void **)&gs) >= 0) { hr = gs->GetService(svc_g, iid_g, out); gs->Release(); if (hr < 0) hr = MF_E_UNSUPPORTED_SERVICE; }
     }
     if (hr < 0) {
         hr = tt_mf_ifaces::session_ext_get_service(s->ext_, this, service, iid, out);

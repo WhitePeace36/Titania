@@ -78,6 +78,7 @@ typedef struct {
     HRESULT (WINAPI *AddNode)(void *, void *);
     void *RemoveNode, *GetNodeCount, *GetNode;
     HRESULT (WINAPI *Clear)(void *);
+    HRESULT (WINAPI *CloneFrom)(void *, void *);
 } IMFTopologyVtbl_;
 
 typedef struct {
@@ -89,10 +90,28 @@ typedef struct {
 } IMFTransformVtbl_;
 
 typedef struct {
+    GUID majortype, subtype;
+    BOOL bFixedSizeSamples, bTemporalCompression;
+    ULONG lSampleSize;
+    GUID formattype;
+    void *pUnk;
+    ULONG cbFormat;
+    BYTE *pbFormat;
+} DMO_MT_;
+
+typedef struct {
     HRESULT (WINAPI *QI)(void *, const GUID *, void **);
     ULONG (WINAPI *AddRef)(void *);
     ULONG (WINAPI *Release)(void *);
     HRESULT (WINAPI *GetStreamCount)(void *, DWORD *, DWORD *);
+    void *GetInputStreamInfo, *GetOutputStreamInfo, *GetInputType;
+    HRESULT (WINAPI *GetOutputType)(void *, DWORD, DWORD, DMO_MT_ *);
+    void *SetInputType;
+    HRESULT (WINAPI *SetOutputType)(void *, DWORD, const DMO_MT_ *, DWORD);
+    void *GetInputCurrentType, *GetOutputCurrentType, *GetInputSizeInfo, *GetOutputSizeInfo;
+    void *GetInputMaxLatency, *SetInputMaxLatency, *Flush, *Discontinuity, *AllocateStreamingResources;
+    void *FreeStreamingResources, *GetInputStatus, *ProcessInput, *ProcessOutput;
+    HRESULT (WINAPI *Lock)(void *, LONG);
 } IMediaObjectVtbl_;
 
 static void test_mf_session_and_topology(void)
@@ -177,7 +196,23 @@ static void test_mf_session_and_topology(void)
         tv->Release(topo);
     }
 
-    /* 3. wmadec GetAttributes == E_NOTIMPL & mp3dmod IMediaObject */
+    /* 2b. Topology::CloneFrom disconnects old connected nodes (no ref-cycle leak) */
+    void *topo2 = NULL;
+    CHECK(pCtn(1, &n1) == S_OK && pCtn(0, &n2) == S_OK && pCt(&topo) == S_OK && pCt(&topo2) == S_OK);
+    if (n1 && n2 && topo && topo2) {
+        IMFTopologyNodeVtbl_ *v1 = *(IMFTopologyNodeVtbl_ **)n1;
+        IMFTopologyNodeVtbl_ *v2 = *(IMFTopologyNodeVtbl_ **)n2;
+        IMFTopologyVtbl_ *tv = *(IMFTopologyVtbl_ **)topo;
+        CHECK(tv->AddNode(topo, n1) == S_OK && tv->AddNode(topo, n2) == S_OK);
+        CHECK(v1->ConnectOutput(n1, 0, n2, 1) == S_OK);
+        CHECK(tv->CloneFrom(topo, topo2) == S_OK);
+        CHECK(v1->Release(n1) == 0);
+        CHECK(v2->Release(n2) == 0);
+        tv->Release(topo);
+        (*(IMFTopologyVtbl_ **)topo2)->Release(topo2);
+    }
+
+    /* 3. wmadec GetAttributes == E_NOTIMPL & mp3dmod IMediaObject (18-byte WAVEFORMATEX + Lock) */
     void *wma = NULL;
     HRESULT hr = CoCreateInstance(&kCLSID_CWMADecMediaObject, NULL, CLSCTX_INPROC_SERVER, &kIID_IMFTransform, &wma);
     if (hr == S_OK && wma) {
@@ -193,6 +228,24 @@ static void test_mf_session_and_topology(void)
         IMediaObjectVtbl_ *mv = *(IMediaObjectVtbl_ **)mp3;
         DWORD nin = 0, nout = 0;
         CHECK(mv->GetStreamCount(mp3, &nin, &nout) == S_OK && nin == 1 && nout == 1);
+        DMO_MT_ mt;
+        memset(&mt, 0, sizeof(mt));
+        static const GUID kAudio = { 0x73647561, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+        static const GUID kPcm   = { 0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+        static const GUID kWfx   = { 0x05589f81, 0xc356, 0x11ce, { 0xbf, 0x01, 0x00, 0xaa, 0x00, 0x55, 0x59, 0x5a } };
+        struct __attribute__((packed)) { WORD tag, ch; DWORD sr, abps; WORD ba, bps, cb; } wfx = {
+            1, 2, 44100, 176400, 4, 16, 0
+        };
+        mt.majortype = kAudio;
+        mt.subtype = kPcm;
+        mt.bFixedSizeSamples = TRUE;
+        mt.lSampleSize = 4;
+        mt.formattype = kWfx;
+        mt.cbFormat = sizeof(wfx);
+        mt.pbFormat = (BYTE *)&wfx;
+        HRESULT shr = mv->SetOutputType(mp3, 0, &mt, 1 /* DMO_SET_TYPEF_TEST_ONLY */);
+        CHECK(shr == S_OK || shr == (HRESULT)0x80040205 /* DMO_E_TYPE_NOT_ACCEPTED */);
+        CHECK(mv->Lock(mp3, 1) == S_OK && mv->Lock(mp3, 0) == S_OK && mv->Lock(mp3, 0) == S_OK);
         mv->Release(mp3);
     }
 
@@ -204,6 +257,7 @@ struct app_source {
     void **vtbl;
     LONG refs;
     void *pd;
+    int shutdown_calls;
 };
 static HRESULT WINAPI app_qi(void *self, const GUID *iid, void **out)
 {
@@ -226,7 +280,11 @@ static HRESULT WINAPI app_create_pd(void *self, void **out)
     if (s->pd) ((IUnknown *)s->pd)->lpVtbl->AddRef((IUnknown *)s->pd);
     return s->pd ? S_OK : E_FAIL;
 }
-static HRESULT WINAPI app_shutdown(void *self) { (void)self; return S_OK; }
+static HRESULT WINAPI app_shutdown(void *self)
+{
+    ((struct app_source *)self)->shutdown_calls++;
+    return S_OK;
+}
 
 static void test_mfreadwrite_app_source(void)
 {
@@ -248,7 +306,7 @@ static void test_mfreadwrite_app_source(void)
     vtbl[3] = (void *)app_stub; vtbl[4] = (void *)app_stub; vtbl[5] = (void *)app_stub; vtbl[6] = (void *)app_stub;
     vtbl[7] = (void *)app_get_chars; vtbl[8] = (void *)app_create_pd;
     vtbl[9] = (void *)app_stub; vtbl[10] = (void *)app_stub; vtbl[11] = (void *)app_shutdown;
-    struct app_source src = { vtbl, 1, pd };
+    struct app_source src = { vtbl, 1, pd, 0 };
 
     void *reader = NULL;
     CHECK(pCsrms(&src, NULL, &reader) == S_OK && reader != NULL);
@@ -259,6 +317,12 @@ static void test_mfreadwrite_app_source(void)
         ((IUnknown *)reader)->lpVtbl->Release((IUnknown *)reader);
     }
     if (pd) ((IUnknown *)pd)->lpVtbl->Release((IUnknown *)pd);
+
+    /* Failed GenericSourceReader::init() must NOT call source->Shutdown() */
+    struct app_source fail_src = { src.vtbl, 1, NULL, 0 };
+    void *fail_reader = (void *)0x1;
+    CHECK(pCsrms(&fail_src, NULL, &fail_reader) == E_FAIL && fail_reader == NULL);
+    CHECK(fail_src.shutdown_calls == 0);
 }
 
 /* 5. rtworkq: pending scheduled item refcount preserved on RtwqShutdown */
