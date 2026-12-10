@@ -451,7 +451,7 @@ static void test_serial_and_shared_queues(void)
     CHECK(wait_long(&ser_ran, 2) && ser_reentrant_ran == 1 && ser_overlap == 0);
     CHECK(wait_eq(&re_start.ref, 1) && wait_eq(&ser_re_tok.ref, 1));
 
-    /* Concurrent UnlockWorkQueue waits for running item and drops pending items */
+    /* Concurrent UnlockWorkQueue returns S_OK immediately and drains already-queued items (Windows/Wine parity) */
     ser_ran = ser_overlap = ser_bad_order = ser_next = 0;
     ser_gate = CreateEventW(NULL, TRUE, FALSE, NULL);
     ser_entered = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -464,17 +464,17 @@ static void test_serial_and_shared_queues(void)
     }
     CHECK(WaitForSingleObject(ser_entered, 5000) == WAIT_OBJECT_0);
     HANDLE th = CreateThread(NULL, 0, unlock_wq_thread, (void *)(UINT_PTR)sq, 0, NULL);
-    CHECK(WaitForSingleObject(th, 100) == WAIT_TIMEOUT);
-    CHECK(wait_eq(&ser_tokens[1].ref, 1) && wait_eq(&ser_tokens[2].ref, 1));
-    SetEvent(ser_gate);
     DWORD code = 1;
     CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &code) && code == S_OK);
     CloseHandle(th);
+    CHECK(pRtwqUnlockWorkQueue(sq) == RTWQ_E_INVALID_WORKQUEUE);
+    SetEvent(ser_gate);
+    CHECK(wait_long(&ser_ran, 3) && ser_overlap == 0 && ser_bad_order == 0);
+    CHECK(wait_eq(&ser_tokens[0].ref, 1) && wait_eq(&ser_tokens[1].ref, 1) && wait_eq(&ser_tokens[2].ref, 1));
     CloseHandle(ser_gate); CloseHandle(ser_entered);
     ser_gate = ser_entered = NULL;
-    CHECK(ser_ran == 1 && wait_eq(&ser_tokens[0].ref, 1));
-    CHECK(pRtwqUnlockWorkQueue(sq) == RTWQ_E_INVALID_WORKQUEUE);
-    /* And now mq's last lock (held by sq) was released too! */
+    /* And once sq finishes draining, mq's last lock (held by sq) is released too! */
+    Sleep(50);
     CHECK(pRtwqUnlockWorkQueue(mq) == RTWQ_E_INVALID_WORKQUEUE);
 
     /* Self-unlock from inside a serial queue callback must not deadlock */

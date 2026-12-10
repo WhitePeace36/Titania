@@ -1432,23 +1432,20 @@ static void test_work_queues(void)
     CHECK(MFLockWorkQueue(0x9999) == MF_E_INVALID_WORKQUEUE && MFUnlockWorkQueue(0x9999) == MF_E_INVALID_WORKQUEUE);
     CHECK(MFLockWorkQueue(0xFFFF0000) == MF_E_INVALID_WORKQUEUE);
 
-    /* the last unlock: waits for the running item, drops the pending ones (released, never called) */
+    /* the last unlock: returns S_OK immediately, rejects new items, and drains already-queued items (Windows/Wine rtworkq parity) */
     wq_reset();
     ResetEvent(wq_gate); ResetEvent(wq_entered);
     CHECK(MFPutWorkItem(q, &wq_callback, &units[0].iface) == S_OK);
     CHECK(WaitForSingleObject(wq_entered, 5000) == WAIT_OBJECT_0);
     CHECK(MFPutWorkItem(q, &wq_callback, &units[1].iface) == S_OK && MFPutWorkItem(q, &wq_callback, &units[2].iface) == S_OK);
     HANDLE th = CreateThread(NULL, 0, unlock_thread, (void *)(UINT_PTR)q, 0, NULL);
-    CHECK(WaitForSingleObject(th, 100) == WAIT_TIMEOUT);   /* item 0 still runs */
-    CHECK(units[1].ref == 1 && units[2].ref == 1);         /* already dropped */
-    SetEvent(wq_gate);
     DWORD code = 1;
     CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &code) && code == S_OK);
     CloseHandle(th);
-    CHECK(wq_ran == 1);
-    Sleep(100);
-    CHECK(wq_ran == 1 && wq_thread[1] == 0 && wq_thread[2] == 0);
     CHECK(MFPutWorkItem(q, &wq_callback, &units[3].iface) == MF_E_INVALID_WORKQUEUE && units[3].ref == 1);
+    SetEvent(wq_gate);
+    CHECK(wq_wait_ran(3));
+    CHECK(wq_thread[1] != 0 && wq_thread[2] != 0);
     CHECK(MFUnlockWorkQueue(q) == MF_E_INVALID_WORKQUEUE && MFLockWorkQueue(q) == MF_E_INVALID_WORKQUEUE);
     CHECK(MFPutWorkItem(q2, &wq_callback, &units[3].iface) == MF_E_INVALID_WORKQUEUE);
     CHECK(MFAllocateWorkQueue(&q2) == S_OK && q2 != q);   /* a freed id is not handed out again at once */
@@ -1472,18 +1469,18 @@ static void test_work_queues(void)
     CHECK(MFPutWorkItem(mq, &mt_callback, NULL) == S_OK && MFPutWorkItem(mq, &mt_callback, NULL) == S_OK);
     CHECK(wq_wait_ran(2) && mt_started == 2);
     CHECK(MFUnlockWorkQueue(mq) == S_OK && MFPutWorkItem(mq, &mt_callback, NULL) == MF_E_INVALID_WORKQUEUE);
-    /* its last unlock waits for a running item too */
+    /* its last unlock returns immediately, rejects new items, and lets the running item finish */
     wq_reset();
     ResetEvent(wq_gate); ResetEvent(wq_entered);
     CHECK(MFAllocateWorkQueueEx(MF_MULTITHREADED_WORKQUEUE, &mq) == S_OK);
     CHECK(MFPutWorkItem(mq, &wq_callback, &units[0].iface) == S_OK);
     CHECK(WaitForSingleObject(wq_entered, 5000) == WAIT_OBJECT_0);
     th = CreateThread(NULL, 0, unlock_thread, (void *)(UINT_PTR)mq, 0, NULL);
-    CHECK(WaitForSingleObject(th, 100) == WAIT_TIMEOUT);
-    SetEvent(wq_gate);
     code = 1;
-    CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &code) && code == S_OK && wq_ran == 1);
+    CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &code) && code == S_OK);
     CloseHandle(th);
+    SetEvent(wq_gate);
+    CHECK(wq_wait_ran(1));
     CHECK(MFPutWorkItem(mq, &wq_callback, &units[1].iface) == MF_E_INVALID_WORKQUEUE && units[1].ref == 1);
     /* the same on a standard queue never overlaps: the second only starts after the first gave up */
     wq_reset(); mt_started = 0; mt_timeout = 300;
