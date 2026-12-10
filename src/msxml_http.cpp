@@ -15,7 +15,6 @@
 #include <string>
 #include <vector>
 #include <deque>
-#include <memory>
 #include <new>
 #include <iconv.h>
 #include <errno.h>
@@ -159,8 +158,13 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     bool escape_percent = false;       /* SXH_OPTION_ESCAPE_PERCENT_IN_URL */
     std::string proxy;                 /* "": environment/system, "-": direct */
     DWORD safety_opts = 0;
-    struct SiteBox { IUnknown *p; ~SiteBox() { if (p) p->Release(); } };
-    std::shared_ptr<SiteBox> site;
+    struct SiteBox {
+        LONG refs;
+        IUnknown *p;
+        void add() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+        void drop() { if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) { if (p) p->Release(); delete this; } }
+    };
+    SiteBox *site = NULL;
 
     struct SafetyTearOff final : IObjectSafety_ {
         HttpRequest *owner;
@@ -195,24 +199,27 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         ULONG WINAPI Release() override { return owner->Release(); }
         HRESULT WINAPI SetSite(IUnknown *s) override
         {
-            std::shared_ptr<SiteBox> next;
+            SiteBox *next = NULL;
             if (s) {
+                next = new (std::nothrow) SiteBox{ 1, s };
+                if (!next) return E_OUTOFMEMORY;
                 s->AddRef();
-                next.reset(new (std::nothrow) SiteBox{ s });
-                if (!next) { s->Release(); return E_OUTOFMEMORY; }
             }
-            std::shared_ptr<SiteBox> old;
-            { tt::ScopedLock l(owner->mu); old = std::move(owner->site); owner->site = std::move(next); }
+            SiteBox *old = NULL;
+            { tt::ScopedLock l(owner->mu); old = owner->site; owner->site = next; }
+            if (old) old->drop();
             return S_OK;
         }
         HRESULT WINAPI GetSite(const GUID &riid, void **out) override
         {
             if (!out) return E_POINTER;
             *out = NULL;
-            std::shared_ptr<SiteBox> s;
-            { tt::ScopedLock l(owner->mu); s = owner->site; }
+            SiteBox *s = NULL;
+            { tt::ScopedLock l(owner->mu); s = owner->site; if (s) s->add(); }
             if (!s) return E_FAIL;
-            return s->p->QueryInterface(riid, out);
+            HRESULT hr = s->p->QueryInterface(riid, out);
+            s->drop();
+            return hr;
         }
     } site_to{ this };
 
@@ -234,7 +241,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     HttpRequest(bool srv, int ver) : server(srv), version(ver) {}
     ~HttpRequest()
     {
-        site.reset();
+        if (site) { site->drop(); site = NULL; }
         pthread_cond_destroy(&sink_cv);
         pthread_cond_destroy(&done_cv);
         pthread_mutex_destroy(&mu);

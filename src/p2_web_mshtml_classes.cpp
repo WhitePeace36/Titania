@@ -311,7 +311,8 @@ inline bool probe_qi(const GUID &riid, void **ppv, HRESULT *err)
         return false;
     }
     *ppv = nullptr;
-    if (!tt_mem_readable((const void *)&riid, sizeof(GUID))) {
+    const GUID *piid = tt_refiid_ptr(riid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) {
         *err = E_INVALIDARG;
         return false;
     }
