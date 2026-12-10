@@ -2600,6 +2600,10 @@ static void test_keys_588b(void)
             r = rtl_create(5, ok_p);
             CHECK(r == 0, "RtlCreateRegistryKey existing parent %lx", r);
             RegDeleteKeyW(k, L"rtlreg7");
+            WCHAR lead_p[] = L"\\Software\\Titania588b\\rtlreg7b";
+            r = rtl_create(5, lead_p);
+            CHECK(r == 0, "RtlCreateRegistryKey leading backslash %lx", r);
+            RegDeleteKeyW(k, L"rtlreg7b");
         }
     }
 

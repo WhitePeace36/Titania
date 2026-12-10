@@ -588,6 +588,8 @@ static NTSTATUS build_reg_path(ULONG rel, const WCHAR *path, std::u16string &out
         NTSTATUS pst = ST_SUCCESS;
         if (!probe_guest_wstr(path, &len, &pst)) return pst;
         out.append((const char16_t *)path, len);
+        if ((rel & 0xFFu) == RTL_REG_USER && !out.empty() && out[0] == u'\\')
+            out.erase(0, 1);
     }
     if (out.size() > 32767) return ST_INVALID_PARAMETER;
     return ST_SUCCESS;
