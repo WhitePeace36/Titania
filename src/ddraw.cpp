@@ -1209,6 +1209,7 @@ static void prune_dead_exclusive()
     if (w32.IsWindow && !w32.IsWindow(g_exclusive->hwnd)) {
         g_exclusive->coop &= ~DDSCL_EXCLUSIVE;
         g_exclusive->hwnd = nullptr;
+        g_exclusive->win_saved = false;
         g_exclusive = nullptr;
     }
 }

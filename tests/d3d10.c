@@ -248,9 +248,11 @@ static void test_shader_helpers(const char *dll)
     CHECK(in_sig(ps, sizeof ps, NULL) == E_INVALIDARG);
     CHECK(FAILED(disasm(NULL, 0, FALSE, NULL, &b)));
     CHECK(FAILED(compile(NULL, 0, NULL, NULL, NULL, "main", "ps_4_0", 0, &b, NULL)));
-    /* the effects framework is not there and says so */
-    void *fx = NULL;
-    CHECK(effect((void *)ps, sizeof ps, 0, NULL, NULL, &fx) == E_NOTIMPL && !fx);
+    /* the effects framework is not there and says so (NULL device is D3DERR_INVALIDCALL; non-NULL device is E_NOTIMPL) */
+    void *fx = (void *)1;
+    CHECK(effect((void *)ps, sizeof ps, 0, NULL, NULL, &fx) == (HRESULT)0x8876086c && !fx);
+    fx = (void *)1;
+    CHECK(effect((void *)ps, sizeof ps, 0, (void *)1, NULL, &fx) == E_NOTIMPL && !fx);
 }
 
 /* ---- Minimal ID3D10Effect C implementation for D3D10DisassembleEffect & D3DDisassemble10Effect ---- */

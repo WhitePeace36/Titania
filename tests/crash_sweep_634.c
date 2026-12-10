@@ -239,7 +239,7 @@ static void test_ddrawex_surface(void)
     if (!fac) return;
 
     IDirectDraw *dd = NULL;
-    hr = fac->lpVtbl->CreateDirectDraw(fac, NULL, GetDesktopWindow(), DDSCL_NORMAL, 0, NULL, &dd);
+    hr = fac->lpVtbl->CreateDirectDraw(fac, NULL, NULL, DDSCL_NORMAL, 0, NULL, &dd);
     CHECK(hr == DD_OK && dd != NULL, "CreateDirectDraw hr=%#lx", (unsigned long)hr);
     fac->lpVtbl->Release(fac);
     if (!dd) return;
