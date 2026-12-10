@@ -411,6 +411,24 @@ typedef struct MyIServiceProviderVtbl {
 
 typedef HRESULT (WINAPI *pfn_CreateAsyncBindCtx)(DWORD, IUnknown *, IUnknown *, IBindCtx **);
 typedef HRESULT (WINAPI *pfn_RevokeBindStatusCallback)(IBindCtx *, IUnknown *);
+typedef HRESULT (WINAPI *pfn_RegisterBindStatusCallback)(IBindCtx *, IUnknown *, IUnknown **, DWORD);
+
+/* H1: a guest object answering the public IID_IBindStatusCallbackHolder must never be downcast */
+static const GUID MY_IID_IBindStatusCallbackHolder = {0x79EAC9CC,0xBAF9,0x11CE,{0x8C,0x82,0x00,0xAA,0x00,0x4B,0xA9,0x0B}};
+static HRESULT WINAPI evilholder_QI(MyBsc *self, REFIID riid, void **out)
+{
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &MY_IID_IBindStatusCallback) ||
+        IsEqualIID(riid, &MY_IID_IBindStatusCallbackHolder)) {
+        self->refs++; *out = self; return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static void *evilholder_vtbl[11] = {
+    (void *)evilholder_QI, (void *)mybsc_AddRef, (void *)mybsc_Release,
+    (void *)mybsc_Stub, (void *)mybsc_Stub, (void *)mybsc_Stub, (void *)mybsc_Stub,
+    (void *)mybsc_Stub, (void *)mybsc_Stub, (void *)mybsc_Stub, (void *)mybsc_Stub
+};
 
 static void test_urlmon_holder(void)
 {
@@ -464,6 +482,31 @@ static void test_urlmon_holder(void)
         CHECK(hr == S_OK, "RevokeBindStatusCallback 2nd hr=%08lx", (unsigned long)hr);
         IBindCtx_Release(pbc);
     }
+
+    /* H1: foreign "_BSCB_Holder_" answering the public holder IID: Register returns it as the previous
+     * callback (via IBindStatusCallback), Revoke matches it by identity -- no type confusion. */
+    pfn_RegisterBindStatusCallback pRegister =
+        (pfn_RegisterBindStatusCallback)(void *)GetProcAddress(hurl, "RegisterBindStatusCallback");
+    CHECK(pRegister != NULL, "RegisterBindStatusCallback export");
+    IBindCtx *pbc2 = NULL;
+    if (pRegister && CreateBindCtx(0, &pbc2) == S_OK && pbc2) {
+        MyBsc evil = { evilholder_vtbl, 1 };
+        hr = IBindCtx_RegisterObjectParam(pbc2, (LPOLESTR)L"_BSCB_Holder_", (IUnknown *)&evil);
+        CHECK(hr == S_OK, "RegisterObjectParam(evil holder) hr=%08lx", (unsigned long)hr);
+        MyBsc bsc2 = { mybsc_vtbl, 1 };
+        IUnknown *prev = NULL;
+        hr = pRegister(pbc2, (IUnknown *)&bsc2, &prev, 0);
+        CHECK(hr == S_OK && prev == (IUnknown *)&evil,
+              "RegisterBindStatusCallback over foreign holder hr=%08lx prev=%p", (unsigned long)hr, (void *)prev);
+        if (prev) IUnknown_Release(prev);
+        hr = pRevoke(pbc2, (IUnknown *)&bsc2);
+        CHECK(hr == S_OK, "Revoke after foreign holder hr=%08lx", (unsigned long)hr);
+        hr = IBindCtx_RegisterObjectParam(pbc2, (LPOLESTR)L"_BSCB_Holder_", (IUnknown *)&evil);
+        hr = pRevoke(pbc2, (IUnknown *)&evil);
+        CHECK(hr == S_OK, "Revoke(foreign holder) hr=%08lx", (unsigned long)hr);
+        IBindCtx_Release(pbc2);
+        CHECK(evil.refs == 1, "foreign holder refs=%ld expected 1", evil.refs);
+    }
     FreeLibrary(hurl);
 }
 
@@ -474,12 +517,16 @@ static const GUID MY_IID_IDBProperties = {0x0C733A8A,0x2A1C,0x11CE,{0xAD,0xE5,0x
 static const GUID MY_CLSID_OLEDB_CONVERSIONLIBRARY = {0xC8B522D1,0x5CF3,0x11CE,{0xAD,0xE5,0x00,0xAA,0x00,0x44,0x77,0x3D}};
 static const GUID MY_IID_IDataConvert = {0x0C733A8D,0x2A1C,0x11CE,{0xAD,0xE5,0x00,0xAA,0x00,0x44,0x77,0x3D}};
 
+/* oledb.h layout: pack(8) on x64, pack(2) on i386 */
+#ifndef _WIN64
+#pragma pack(push, 2)
+#endif
 typedef struct {
+    LPOLESTR pwszDescription;
     DWORD dwPropertyID;
     DWORD dwFlags;
     VARTYPE vtType;
     VARIANT vValues;
-    LPOLESTR pwszDescription;
 } MY_DBPROPINFO;
 
 typedef struct {
@@ -487,6 +534,9 @@ typedef struct {
     ULONG cPropertyInfos;
     GUID guidPropertySet;
 } MY_DBPROPINFOSET;
+#ifndef _WIN64
+#pragma pack(pop)
+#endif
 
 typedef struct {
     HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
@@ -517,6 +567,13 @@ static void test_oledb32(void)
         hr = vt->GetPropertyInfo(props, 0, NULL, &cSets, &sets, &desc);
         CHECK(hr == S_OK && cSets >= 1 && sets != NULL && sets[0].cPropertyInfos >= 1 && desc != NULL,
               "MSDASQL GetPropertyInfo hr=%08lx cSets=%lu sets=%p", (unsigned long)hr, (unsigned long)cSets, (void *)sets);
+        /* H2: element [1] only lines up when DBPROPINFO is pack(2) on i386 (30-byte stride) */
+        if (sets && sets[0].rgPropertyInfos && sets[0].cPropertyInfos >= 2) {
+            MY_DBPROPINFO *pi = &sets[0].rgPropertyInfos[1];
+            CHECK(pi->dwPropertyID == 0xE9 /* DBPROP_INIT_CATALOG */ && pi->vtType == VT_BSTR &&
+                  pi->pwszDescription && wcscmp(pi->pwszDescription, L"Initial Catalog") == 0,
+                  "DBPROPINFO[1] layout id=%lx vt=%u", (unsigned long)pi->dwPropertyID, pi->vtType);
+        }
         if (sets) {
             if (sets[0].rgPropertyInfos) CoTaskMemFree(sets[0].rgPropertyInfos);
             CoTaskMemFree(sets);
@@ -559,6 +616,22 @@ static void test_oledb32(void)
         CHECK(hr == S_OK && dstat == 3 /* DBSTATUS_S_ISNULL */,
               "DataConvert VARIANT(VT_NULL) hr=%08lx dstat=%lu", (unsigned long)hr, (unsigned long)dstat);
 
+        /* H3: DBTYPE_VARIANT -> DBTYPE_VARIANT copies; VT_NULL source initializes *pDst / *pcbDstLength */
+        VARIANT vsrc, vdst; VariantInit(&vsrc); V_VT(&vsrc) = VT_I4; V_I4(&vsrc) = 42;
+        VariantInit(&vdst); dlen = 0; dstat = 99;
+        hr = vt->DataConvert(dc, 12, 12, sizeof(vsrc), &dlen, &vsrc, &vdst, sizeof(vdst), 0, &dstat, 0, 0, 0);
+        CHECK(hr == S_OK && dstat == 0 && V_VT(&vdst) == VT_I4 && V_I4(&vdst) == 42,
+              "DataConvert VARIANT->VARIANT hr=%08lx vt=%u", (unsigned long)hr, V_VT(&vdst));
+        VariantClear(&vdst);
+        V_VT(&vdst) = VT_I4; V_I4(&vdst) = 7; dlen = 77; dstat = 99;
+        hr = vt->DataConvert(dc, 12, 12, sizeof(vnull), &dlen, &vnull, &vdst, sizeof(vdst), 0, &dstat, 0, 0, 0);
+        CHECK(hr == S_OK && dstat == 3 && dlen == 0 && V_VT(&vdst) == VT_NULL,
+              "DataConvert VT_NULL->VARIANT hr=%08lx vt=%u dlen=%lu", (unsigned long)hr, V_VT(&vdst), (unsigned long)dlen);
+        BSTR bnull = (BSTR)(uintptr_t)0x1234; dlen = 77;
+        hr = vt->DataConvert(dc, 12, 8, sizeof(vnull), &dlen, &vnull, &bnull, sizeof(bnull), 0, &dstat, 0, 0, 0);
+        CHECK(hr == S_OK && dstat == 3 && dlen == 0 && bnull == NULL,
+              "DataConvert VT_NULL->BSTR hr=%08lx b=%p", (unsigned long)hr, (void *)bnull);
+
         /* Unsupported conversion -> DB_E_UNSUPPORTEDCONVERSION (0x80040E1D) */
         DWORD bad_dst = 0;
         hr = vt->DataConvert(dc, 13 /* DBTYPE_IUNKNOWN */, 3 /* DBTYPE_I4 */, 8, &dlen, &out_i4, &bad_dst, 4, 0, &dstat, 0, 0, 0);
@@ -576,10 +649,12 @@ typedef struct {
 } MY_BLOB;
 
 typedef struct {
-    DWORD vt;
+    DWORD vt; /* vt + wReserved1 */
+    WORD wReserved2, wReserved3;
     union {
         LPSTR pszVal;
         LPWSTR pwszVal;
+        struct { ULONG cElems; void *pElems; } ca; /* full PROPVARIANT size: 16 (i386) / 24 (x64) */
     };
 } MY_PROPVARIANT;
 
@@ -744,7 +819,8 @@ static void test_inetcomm(void)
             "Content-Transfer-Encoding: base64\r\n"
             "\r\n"
             "SGVsbG8=\r\n"
-            "--bnd615--\r\n";
+            "--bnd615\r\n"
+            "--bnd615--\r\n"; /* H6: empty trailing part */
         HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, sizeof(mime_raw) - 1);
         void *gp = GlobalLock(hg);
         memcpy(gp, mime_raw, sizeof(mime_raw) - 1);
@@ -786,6 +862,17 @@ static void test_inetcomm(void)
                 CHECK(hr == (HRESULT)0x800C013E /* MIME_E_NOT_FOUND */,
                       "missing header hr=%08lx", (unsigned long)hr);
                 bvt->Release(body);
+            }
+            /* H6: the empty part must not strip the opening delimiter's CRLF (inverted offsets) */
+            HANDLE hempty = NULL;
+            hr = vt->GetBody(msg, 4 /* IBL_NEXT */, hchild, &hempty);
+            CHECK(hr == S_OK && hempty != NULL, "GetBody(IBL_NEXT) empty part hr=%08lx", (unsigned long)hr);
+            if (hempty) {
+                DWORD off[4] = { 0, 0, 0, 0 }; /* BODYOFFSETS */
+                hr = vt->GetBodyOffsets(msg, hempty, off);
+                CHECK(hr == S_OK && off[0] < off[1] && off[1] <= off[2] && off[2] <= off[3],
+                      "empty part offsets hr=%08lx %lu/%lu/%lu/%lu", (unsigned long)hr,
+                      (unsigned long)off[0], (unsigned long)off[1], (unsigned long)off[2], (unsigned long)off[3]);
             }
         }
         vt->Release(msg);
@@ -1030,6 +1117,34 @@ typedef struct {
     HRESULT (WINAPI *GetVoices)(void *, BSTR, BSTR, IUnknown **);
 } MyISpeechVoiceVtbl;
 
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(void *);
+    ULONG   (WINAPI *Release)(void *);
+    void *dispatch[4];
+    HRESULT (WINAPI *get_Id)(void *, BSTR *);
+    HRESULT (WINAPI *get_DataKey)(void *, IUnknown **);
+    HRESULT (WINAPI *get_Category)(void *, IUnknown **);
+    HRESULT (WINAPI *GetDescription)(void *, LONG, BSTR *);
+    HRESULT (WINAPI *SetId)(void *, BSTR, BSTR, VARIANT_BOOL);
+} MyISpeechObjectTokenVtbl;
+
+/* H4: guest IEnumSpObjectTokens whose Item hands out a token with an unreadable vtable */
+typedef struct { void **vtbl; } MyFakeObj;
+static MyFakeObj g_badtok = { NULL };
+static HRESULT WINAPI fenum_QI(void *s, REFIID r, void **o) { (void)s; (void)r; *o = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI fenum_Ref(void *s) { (void)s; return 1; }
+static HRESULT WINAPI fenum_Next(void *s, ULONG n, void **t, ULONG *f) { (void)s; (void)n; (void)t; (void)f; return E_NOTIMPL; }
+static HRESULT WINAPI fenum_Skip(void *s, ULONG n) { (void)s; (void)n; return E_NOTIMPL; }
+static HRESULT WINAPI fenum_Reset(void *s) { (void)s; return E_NOTIMPL; }
+static HRESULT WINAPI fenum_Clone(void *s, void **o) { (void)s; (void)o; return E_NOTIMPL; }
+static HRESULT WINAPI fenum_Item(void *s, ULONG i, void **t) { (void)s; (void)i; *t = &g_badtok; return S_OK; }
+static HRESULT WINAPI fenum_GetCount(void *s, ULONG *c) { (void)s; *c = 1; return S_OK; }
+static void *fenum_vtbl[9] = {
+    (void *)fenum_QI, (void *)fenum_Ref, (void *)fenum_Ref, (void *)fenum_Next, (void *)fenum_Skip,
+    (void *)fenum_Reset, (void *)fenum_Clone, (void *)fenum_Item, (void *)fenum_GetCount
+};
+
 static void test_sapi(void)
 {
     /* SpDataKey registry backing */
@@ -1108,8 +1223,14 @@ static void test_sapi(void)
         ULONG cnt = 0;
         hr = vt->GetCount(eb, &cnt);
         CHECK(hr == (HRESULT)0x80045001, "EnumBuilder GetCount uninit hr=%08lx", (unsigned long)hr);
+        MyFakeObj fenum = { fenum_vtbl };
+        hr = vt->AddTokensFromTokenEnum(eb, &fenum);
+        CHECK(hr == (HRESULT)0x80045001, "AddTokensFromTokenEnum uninit hr=%08lx", (unsigned long)hr);
         hr = vt->SetAttribs(eb, NULL, NULL);
         CHECK(hr == S_OK, "EnumBuilder SetAttribs hr=%08lx", (unsigned long)hr);
+        /* H4: unreadable token vtable -> E_POINTER without calling its Release */
+        hr = vt->AddTokensFromTokenEnum(eb, &fenum);
+        CHECK(hr == E_POINTER, "AddTokensFromTokenEnum bad token hr=%08lx", (unsigned long)hr);
         void *arr[2] = { NULL, NULL };
         hr = vt->Next(eb, 2, arr, NULL);
         CHECK(hr == E_POINTER, "EnumBuilder Next(2, NULL) hr=%08lx", (unsigned long)hr);
@@ -1131,7 +1252,15 @@ static void test_sapi(void)
         void *st = NULL;
         hr = vt->QueryInterface(tok, &MY_IID_ISpeechObjectToken, &st);
         CHECK(hr == S_OK && st != NULL, "Token QI ISpeechObjectToken hr=%08lx", (unsigned long)hr);
-        if (st) IUnknown_Release((IUnknown *)st);
+        if (st) {
+            /* H5: an invalid non-NULL category BSTR is probed, not dereferenced */
+            MyISpeechObjectTokenVtbl *svt = *(MyISpeechObjectTokenVtbl **)st;
+            BSTR id = SysAllocString(L"bogus");
+            hr = svt->SetId(st, id, (BSTR)(uintptr_t)0x10, VARIANT_FALSE);
+            CHECK(hr == E_INVALIDARG, "ISpeechObjectToken::SetId bad category hr=%08lx", (unsigned long)hr);
+            SysFreeString(id);
+            IUnknown_Release((IUnknown *)st);
+        }
         vt->Release(tok);
     }
 
@@ -1156,6 +1285,8 @@ static void test_sapi(void)
         hr = vt->Speak(voice, L"<speak version='1.1' xml:lang='en-us'>hi</speak>", (1u << 3) | (1u << 8), NULL);
         CHECK(hr == (HRESULT)0x80045003 /* SPERR_UNSUPPORTED_FORMAT */,
               "SpVoice::Speak bad SSML hr=%08lx", (unsigned long)hr);
+        hr = vt->Speak(voice, L"<speak version='1.0' xml:lang='en-us'><prosody rate='fast'>hi</speak>", (1u << 3) | (1u << 8), NULL);
+        CHECK(hr == (HRESULT)0x80045003, "SpVoice::Speak unbalanced SSML hr=%08lx", (unsigned long)hr);
 
         void *sv = NULL;
         hr = vt->QueryInterface(voice, &MY_IID_ISpeechVoice, &sv);
@@ -1422,9 +1553,10 @@ static void test_avifil32(void)
             pFAdd(pf); ULONG fref = pFRel(pf);
             CHECK(fref == 2, "file refcount with open stream=%lu expected 2", (unsigned long)fref);
 
+            /* H8: every stream ref holds one file ref (Wine parity; no racy 0<->1 parent transition) */
             pSAdd(ps);
             pFAdd(pf); fref = pFRel(pf);
-            CHECK(fref == 2, "file refcount after stream AddRef=%lu expected 2", (unsigned long)fref);
+            CHECK(fref == 3, "file refcount after stream AddRef=%lu expected 3", (unsigned long)fref);
 
             pSRel(ps);
             pSRel(ps);
@@ -1435,6 +1567,26 @@ static void test_avifil32(void)
             CHECK(uref == (ULONG)-1, "extra AVIStreamRelease=%lu expected (ULONG)-1", (unsigned long)uref);
             pFAdd(pf); fref = pFRel(pf);
             CHECK(fref == 1, "file refcount after underflow=%lu expected 1", (unsigned long)fref);
+        }
+        /* H7: re-Load while a stream is held: the stream is detached (not freed) and stays releasable */
+        void *ps2 = NULL;
+        hr = pGetS(pf, &ps2, 0, 0);
+        CHECK(hr == S_OK && ps2 != NULL, "AVIFileGetStream before re-Load hr=%08lx", (unsigned long)hr);
+        IPersistFile *ipf = NULL;
+        if (ps2 && IUnknown_QueryInterface((IUnknown *)pf, &IID_IPersistFile, (void **)&ipf) == S_OK && ipf) {
+            WCHAR path_w[MAX_PATH];
+            MultiByteToWideChar(CP_ACP, 0, path_a, -1, path_w, MAX_PATH);
+            IPersistFile_Load(ipf, path_w, STGM_READ);
+            MY_AVISTREAMINFOA si2;
+            memset(&si2, 0, sizeof(si2));
+            pSInfo(ps2, &si2, sizeof(si2)); /* S_OK or an AVIERR; must not touch a freed stream */
+            IPersistFile_Release(ipf);
+        }
+        if (ps2) {
+            ULONG sref = pSRel(ps2);
+            CHECK(sref == 0, "detached stream Release=%lu expected 0", (unsigned long)sref);
+            pFAdd(pf); ULONG fref2 = pFRel(pf);
+            CHECK(fref2 == 1, "file refcount after detached stream Release=%lu expected 1", (unsigned long)fref2);
         }
         CHECK(pFRel(pf) == 0, "final AVIFileRelease");
     }

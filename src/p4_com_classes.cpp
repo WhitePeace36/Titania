@@ -341,7 +341,7 @@ static inline bool probe_qi_args(const GUID &iid, void **out, HRESULT *fail_hr)
         return false;
     }
     *out = nullptr;
-    if (!tt_mem_readable(&iid, sizeof(GUID))) {
+    if (!tt_mem_readable(tt_refiid_ptr(iid), sizeof(GUID))) {
         *fail_hr = E_INVALIDARG;
         return false;
     }
@@ -629,7 +629,7 @@ struct DispEntry { const char *name; DISPID id; };
 static HRESULT dispatch_get_ids(const DispEntry *tbl, size_t count, const GUID &iid,
                                 WCHAR **names, UINT n, DISPID *ids)
 {
-    if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
+    if (!tt_mem_readable(tt_refiid_ptr(iid), sizeof(GUID))) return E_INVALIDARG;
     if (n == 0) return S_OK;
     size_t name_bytes = 0, id_bytes = 0;
     if (!tt::checked_mul((size_t)n, sizeof(WCHAR *), &name_bytes) ||
@@ -764,7 +764,7 @@ public:
     ULONG WINAPI Release() override { return owner_->Release(); }
     HRESULT WINAPI GetInterfaceSafetyOptions(const GUID &riid, DWORD *sup, DWORD *en) override
     {
-        if (!tt_mem_readable(&riid, sizeof(GUID))) return E_INVALIDARG;
+        if (!tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID))) return E_INVALIDARG;
         if (!sup || !tt_mem_writable(sup, sizeof(DWORD)) || !en || !tt_mem_writable(en, sizeof(DWORD)))
             return E_POINTER;
         *sup = 0x3; /* INTERFACESAFE_FOR_UNTRUSTED_CALLER | INTERFACESAFE_FOR_UNTRUSTED_DATA */
@@ -773,7 +773,7 @@ public:
     }
     HRESULT WINAPI SetInterfaceSafetyOptions(const GUID &riid, DWORD mask, DWORD en) override
     {
-        if (!tt_mem_readable(&riid, sizeof(GUID))) return E_INVALIDARG;
+        if (!tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID))) return E_INVALIDARG;
         if (mask & ~0x3u) return E_FAIL;
         DWORD cur = __atomic_load_n(&enabled_, __ATOMIC_ACQUIRE);
         while (!__atomic_compare_exchange_n(&enabled_, &cur, (cur & ~mask) | (en & mask),
@@ -4043,7 +4043,7 @@ static HRESULT datainit_get_data_source(IUnknown *pUnkOuter, const WCHAR *initSt
 {
     if (pUnkOuter) return CLASS_E_NOAGGREGATION;
     if (!ppDataSource || !tt_mem_writable(ppDataSource, sizeof(IUnknown *))) return E_INVALIDARG;
-    if (!tt_mem_readable(&riid, sizeof(GUID))) return E_INVALIDARG;
+    if (!tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID))) return E_INVALIDARG;
     std::u16string s;
     if (!safe_read_wstr(initStr, &s, true)) return E_INVALIDARG;
     *ppDataSource = nullptr;
@@ -4064,7 +4064,7 @@ static HRESULT datainit_create_db_instance(const GUID &clsidProvider, IUnknown *
                                            const GUID &riid, IUnknown **ppDataSource)
 {
     if (pUnkOuter) return CLASS_E_NOAGGREGATION;
-    if (!tt_mem_readable(&clsidProvider, sizeof(GUID)) || !tt_mem_readable(&riid, sizeof(GUID))) return E_INVALIDARG;
+    if (!tt_mem_readable(tt_refiid_ptr(clsidProvider), sizeof(GUID)) || !tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID))) return E_INVALIDARG;
     if (!ppDataSource || !tt_mem_writable(ppDataSource, sizeof(IUnknown *))) return E_INVALIDARG;
     *ppDataSource = nullptr;
     return tt_com_create(clsidProvider, riid, reinterpret_cast<void **>(ppDataSource));
@@ -4073,7 +4073,7 @@ static HRESULT datainit_create_db_instance(const GUID &clsidProvider, IUnknown *
 static HRESULT datainit_create_db_instance_ex(const GUID &clsidProvider, IUnknown *pUnkOuter)
 {
     if (pUnkOuter) return CLASS_E_NOAGGREGATION;
-    if (!tt_mem_readable(&clsidProvider, sizeof(GUID))) return E_INVALIDARG;
+    if (!tt_mem_readable(tt_refiid_ptr(clsidProvider), sizeof(GUID))) return E_INVALIDARG;
     return E_NOTIMPL;
 }
 
@@ -4590,6 +4590,11 @@ public:
         };
         switch (wSrcType) {
         case 0: /* DBTYPE_EMPTY */ return finish();
+        case 12: { /* DBTYPE_VARIANT: probed deep copy */
+            HRESULT hr = safe_copy_variant_ind((const VARIANT *)pSrc, &v);
+            if (hr < 0) { if (pdbsDstStatus) *pdbsDstStatus = 1; return hr; }
+            return finish();
+        }
         case 16: /* DBTYPE_I1 */ if (!pSrc || !tt_mem_readable(pSrc, 1)) return E_INVALIDARG; v.vt = VT_I1; memcpy(&v.cVal, pSrc, 1); return finish();
         case 2:  /* DBTYPE_I2 */ if (!pSrc || !tt_mem_readable(pSrc, 2)) return E_INVALIDARG; v.vt = VT_I2; memcpy(&v.iVal, pSrc, 2); return finish();
         case 3:  /* DBTYPE_I4 */ if (!pSrc || !tt_mem_readable(pSrc, 4)) return E_INVALIDARG; v.vt = VT_I4; memcpy(&v.lVal, pSrc, 4); return finish();
@@ -4668,6 +4673,17 @@ public:
             VARIANT sv;
             memcpy(&sv, pSrc, sizeof(VARIANT));
             if (sv.vt == VT_NULL) {
+                if (wDstType == 12 /* DBTYPE_VARIANT */) {
+                    if (!pDst || !tt_mem_writable(pDst, sizeof(VARIANT))) return E_INVALIDARG;
+                    VARIANT nv;
+                    tt_VariantInit(&nv);
+                    nv.vt = VT_NULL;
+                    memcpy(pDst, &nv, sizeof(VARIANT));
+                } else if ((wDstType == 8 || (wDstType & 0x4000)) && pDst && tt_mem_writable(pDst, sizeof(void *))) {
+                    void *null_p = nullptr;
+                    memcpy(pDst, &null_p, sizeof(void *));
+                }
+                if (pcbDstLength) *pcbDstLength = 0;
                 if (pdbsDstStatus) *pdbsDstStatus = 3; /* DBSTATUS_S_ISNULL */
                 return S_OK;
             }
@@ -4720,7 +4736,7 @@ public:
             default: break;
             }
         }
-        if (wDstType == (0x4000 | 128) && (wSrcType == 128 || wSrcType == 12)) return S_OK;
+        if (wDstType == (0x4000 | 128) && wSrcType == 128) return S_OK;
         if (wDstType == 12 /* DBTYPE_VARIANT */) {
             switch (wSrcType) {
             case 0: case 2: case 3: case 4: case 5: case 6: case 7: case 8: case 11: case 12:
@@ -4850,7 +4866,7 @@ public:
     HRESULT WINAPI GetCustomErrorObject(ULONG ulRecordNum, const GUID &riid, IUnknown **ppObject) override
     {
         if (!ppObject || !tt_mem_writable(ppObject, sizeof(IUnknown *))) return E_INVALIDARG;
-        if (!tt_mem_readable(&riid, sizeof(GUID))) return E_INVALIDARG;
+        if (!tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID))) return E_INVALIDARG;
         *ppObject = nullptr;
         ComBox<IUnknown> custom;
         pthread_mutex_lock(&mu_);
@@ -4932,7 +4948,7 @@ public:
     HRESULT WINAPI GetRowset(const GUID &riid, IUnknown **rowset) override
     {
         if (!rowset || !tt_mem_writable(rowset, sizeof(IUnknown *))) return E_INVALIDARG;
-        if (!tt_mem_readable(&riid, sizeof(GUID))) return E_INVALIDARG;
+        if (!tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID))) return E_INVALIDARG;
         *rowset = nullptr;
         pthread_mutex_lock(&mu_); ComBox<IUnknown> b = rowset_; pthread_mutex_unlock(&mu_);
         if (!b || !b->ptr) return E_UNEXPECTED_;
@@ -4987,6 +5003,9 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
             *prg = nullptr;
             if (desc) *desc = nullptr;
 
+#if !TT_64
+#pragma pack(push, 2) /* oledb.h packs OLE DB structs to 2 on i386 */
+#endif
             struct DBPROPINFO_ {
                 WCHAR *pwszDescription;
                 DWORD dwPropertyID;
@@ -4999,6 +5018,11 @@ class MsdasqlObj final : public tt::Com<MsdasqlObj, IDBInitialize_> {
                 ULONG cPropertyInfos;
                 GUID guidPropertySet;
             };
+#if !TT_64
+#pragma pack(pop)
+#endif
+            static_assert(offsetof(DBPROPINFO_, vValues) == (TT_64 ? 24 : 14), "DBPROPINFO layout");
+            static_assert(sizeof(DBPROPINFO_) == (TT_64 ? 48 : 30), "DBPROPINFO size");
             static_assert(offsetof(DBPROPINFOSET_, cPropertyInfos) == (TT_64 ? 8 : 4), "DBPROPINFOSET layout");
             static_assert(sizeof(DBPROPINFOSET_) == (TT_64 ? 32 : 24), "DBPROPINFOSET size");
             static const GUID DBPROPSET_DBINIT_ = { 0xC8B522BC, 0x5CF3, 0x11CE, { 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D } };
@@ -5095,7 +5119,7 @@ public:
     HRESULT WINAPI GetSourcesRowset(IUnknown *pUnkOuter, const GUID &riid, ULONG, void *, IUnknown **pp) override
     {
         if (pUnkOuter) return CLASS_E_NOAGGREGATION;
-        if (!tt_mem_readable(&riid, sizeof(GUID))) return E_INVALIDARG;
+        if (!tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID))) return E_INVALIDARG;
         if (!pp || !tt_mem_writable(pp, sizeof(IUnknown *))) return E_INVALIDARG;
         *pp = nullptr;
         return E_NOTIMPL;
@@ -6318,7 +6342,7 @@ public:
     {
         std::u16string s;
         if (!safe_read_wstr(obj, &s, false)) return E_INVALIDARG;
-        if (!tt_mem_readable(&iid, sizeof(GUID)) || !out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        if (!tt_mem_readable(tt_refiid_ptr(iid), sizeof(GUID)) || !out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
         return E_FAIL;
     }
@@ -7191,7 +7215,8 @@ public:
             LONG err = sp_reg_query(hk, vn, &type, nullptr, &cb);
             if (err != 0) return sp_reg_err_to_hr(err);
             if (type != SP_REG_SZ_ && type != SP_REG_EXPAND_SZ_) return SPERR_NOT_FOUND_;
-            std::vector<BYTE> buf(cb + 4, 0);
+            if (cb > kMaxStreamBytes) return E_OUTOFMEMORY;
+            std::vector<BYTE> buf((size_t)cb + 4, 0);
             err = sp_reg_query(hk, vn, &type, buf.data(), &cb);
             if (err != 0) return sp_reg_err_to_hr(err);
             size_t chars = cb / 2;
@@ -7710,14 +7735,19 @@ public:
     HRESULT WINAPI AddTokensFromTokenEnum(IEnumSpObjectTokens_ *e) override
     {
         if (!e || !probe_com_ptr(e, 9)) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        bool init = initialized_;
+        pthread_mutex_unlock(&mu_);
+        if (!init) return SPERR_UNINITIALIZED_;
         ULONG count = 0;
         if (e->GetCount(&count) < 0) return S_OK;
         for (ULONG i = 0; i < count && i < 1024; i++) {
             ISpObjectToken_ *tok = nullptr;
             if (e->Item(i, &tok) >= 0 && tok) {
-                if (!probe_com_ptr(tok, 3)) { tok->Release(); return E_POINTER; }
-                AddTokens(1, &tok);
+                if (!probe_com_ptr(tok, 3)) return E_POINTER; /* unreadable vtable: cannot even Release */
+                HRESULT hr = AddTokens(1, &tok);
                 tok->Release();
+                if (hr < 0) return hr;
             }
         }
         return S_OK;
@@ -7839,9 +7869,9 @@ public:
         }
         cat_id_ = std::move(u);
         synthetic_voices_ = synth;
+        if (hk) key_.reset_key(hk, false);
         initialized_ = true;
         pthread_mutex_unlock(&mu_);
-        if (hk) key_.reset_key(hk, false);
         return S_OK;
     }
     HRESULT WINAPI GetId(WCHAR **out) override
@@ -7861,10 +7891,16 @@ public:
     {
         pthread_mutex_lock(&mu_);
         bool init = initialized_;
+        bool synth = synthetic_voices_;
         std::u16string u = cat_id_;
         pthread_mutex_unlock(&mu_);
         if (!init) return SPERR_UNINITIALIZED_;
         if (!pp || !tt_mem_writable(pp, sizeof(ISpDataKey_ *))) return E_POINTER;
+        if (synth) { /* no backing registry key: in-memory category key */
+            auto *o = new (std::nothrow) SpDataKeyObj(std::make_shared<SpDataKeyNode>());
+            *pp = o;
+            return o ? S_OK : E_OUTOFMEMORY;
+        }
         HANDLE root = nullptr; std::u16string sub;
         if (!sp_parse_reg_path(u, &root, &sub)) return SPERR_INVALID_REGISTRY_KEY_;
         HANDLE hk = nullptr;
@@ -8058,7 +8094,7 @@ class SpObjectTokenObj final : public tt::Com<SpObjectTokenObj, ISpObjectToken_>
         }
         HRESULT WINAPI SetId(BSTR id, BSTR cat, VARIANT_BOOL create) override
         {
-            return p_->SetId(cat && *cat ? cat : nullptr, id, create ? TRUE : FALSE);
+            return p_->SetId(cat, id, create ? TRUE : FALSE); /* SetId probes cat; empty == NULL */
         }
         HRESULT WINAPI GetAttribute(BSTR name, BSTR *val) override
         {
@@ -8185,10 +8221,10 @@ public:
         cat_id_ = std::move(c);
         tok_id_ = std::move(t);
         synthetic_ = synth;
-        initialized_ = true;
-        pthread_mutex_unlock(&mu_);
         if (synth) key_.reset_key(nullptr, false, sp_make_synthetic_voice_node());
         else key_.reset_key(hk, false);
+        initialized_ = true;
+        pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI GetId(WCHAR **out) override
@@ -8222,7 +8258,7 @@ public:
     }
     HRESULT WINAPI CreateInstance(IUnknown *outer, DWORD dwClsContext, const GUID &riid, void **out) override
     {
-        if (!tt_mem_readable(&riid, sizeof(GUID)) || !out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        if (!tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID)) || !out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
         pthread_mutex_lock(&mu_);
         bool init = initialized_;
@@ -8321,7 +8357,7 @@ public:
     }
     HRESULT WINAPI QueryService(const GUID &svc, const GUID &riid, void **out) override
     {
-        if (!tt_mem_readable(&svc, sizeof(GUID)) || !tt_mem_readable(&riid, sizeof(GUID))) return E_INVALIDARG;
+        if (!tt_mem_readable(tt_refiid_ptr(svc), sizeof(GUID)) || !tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID))) return E_INVALIDARG;
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
         ComBox<IUnknown> found;
@@ -8333,7 +8369,7 @@ public:
     }
     HRESULT WINAPI SetObject(const GUID &svc, IUnknown *unk) override
     {
-        if (!tt_mem_readable(&svc, sizeof(GUID))) return E_INVALIDARG;
+        if (!tt_mem_readable(tt_refiid_ptr(svc), sizeof(GUID))) return E_INVALIDARG;
         if (unk && !probe_com_ptr(unk)) return E_INVALIDARG;
         if (unk) unk->AddRef();
         ComBox<IUnknown> nb = adopt_com(unk), old;
@@ -8353,7 +8389,7 @@ public:
     }
     HRESULT WINAPI GetObject(const GUID &svc, const GUID &clsid, const GUID &iid, BOOL, void **out) override
     {
-        if (!tt_mem_readable(&svc, sizeof(GUID)) || !tt_mem_readable(&clsid, sizeof(GUID)) || !tt_mem_readable(&iid, sizeof(GUID)))
+        if (!tt_mem_readable(tt_refiid_ptr(svc), sizeof(GUID)) || !tt_mem_readable(tt_refiid_ptr(clsid), sizeof(GUID)) || !tt_mem_readable(tt_refiid_ptr(iid), sizeof(GUID)))
             return E_INVALIDARG;
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
@@ -8596,7 +8632,7 @@ public:
     HRESULT WINAPI SetBaseStream(IStream_ *s, const GUID &fmt, const WAVEFORMATEX_ *w) override
     {
         if (s && !probe_com_ptr(s)) return E_INVALIDARG;
-        if (!tt_mem_readable(&fmt, sizeof(GUID))) return E_INVALIDARG;
+        if (!tt_mem_readable(tt_refiid_ptr(fmt), sizeof(GUID))) return E_INVALIDARG;
         std::vector<uint8_t> blob;
         if (w && !read_wfx_blob(w, &blob)) return E_INVALIDARG;
         if (s) s->AddRef();
@@ -8805,7 +8841,7 @@ public:
     HRESULT WINAPI SetState(DWORD s, ULONGLONG) override { pthread_mutex_lock(&mu_); state_ = s; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI SetFormat(const GUID &g, const WAVEFORMATEX_ *w) override
     {
-        if (!tt_mem_readable(&g, sizeof(GUID))) return E_INVALIDARG;
+        if (!tt_mem_readable(tt_refiid_ptr(g), sizeof(GUID))) return E_INVALIDARG;
         std::vector<uint8_t> blob;
         if (!read_wfx_blob(w, &blob)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_); fmt_id_ = g; wfx_blob_ = std::move(blob); pthread_mutex_unlock(&mu_); return S_OK;
@@ -8950,11 +8986,11 @@ static void sp_apply_prosody_rate(const std::u16string &val, SPVSTATE_ *st)
     if (pct) v.pop_back();
     char *end = nullptr;
     double num = strtod(v.c_str(), &end);
-    if (!end || end == v.c_str()) return;
+    if (!end || end == v.c_str() || !isfinite(num)) return;
     double mult = pct ? (1.0 + num / 100.0) : num;
     if (!pct && num < 0.0) return; /* negative absolute rates ignored */
     if (mult <= 0.01) { st->RateAdj = -10; return; }
-    st->RateAdj = (LONG)lround(10.0 * log(mult) / log(3.0));
+    st->RateAdj = (LONG)lround(std::clamp(10.0 * log(mult) / log(3.0), -10.0, 10.0));
 }
 
 static void sp_apply_prosody_volume(const std::u16string &val, SPVSTATE_ *st)
@@ -8972,7 +9008,7 @@ static void sp_apply_prosody_volume(const std::u16string &val, SPVSTATE_ *st)
     if (pct) v.pop_back();
     char *end = nullptr;
     double num = strtod(v.c_str(), &end);
-    if (!end || end == v.c_str()) return;
+    if (!end || end == v.c_str() || !isfinite(num)) return;
     double cur = (double)st->Volume;
     double nv = cur;
     if (pct) {
@@ -8982,10 +9018,7 @@ static void sp_apply_prosody_volume(const std::u16string &val, SPVSTATE_ *st)
     } else {
         nv = num;
     }
-    long iv = lround(nv);
-    if (iv < 0) iv = 0;
-    if (iv > 100) iv = 100;
-    st->Volume = (ULONG)iv;
+    st->Volume = (ULONG)lround(std::clamp(nv, 0.0, 100.0)); /* clamp first: nv may be huge */
 }
 
 static void sp_apply_prosody_pitch(const std::u16string &val, SPVSTATE_ *st)
@@ -9002,10 +9035,11 @@ static void sp_apply_prosody_pitch(const std::u16string &val, SPVSTATE_ *st)
         v.pop_back();
         char *end = nullptr;
         double num = strtod(v.c_str(), &end);
-        if (!end || end == v.c_str()) return;
+        if (!end || end == v.c_str() || !isfinite(num)) return;
         double mult = 1.0 + num / 100.0;
         if (mult <= 0.01) { st->PitchAdj.MiddleAdj = -10; return; }
-        st->PitchAdj.MiddleAdj += (LONG)lround(24.0 * log2(mult));
+        double adj = (double)st->PitchAdj.MiddleAdj + 24.0 * log2(mult);
+        st->PitchAdj.MiddleAdj = (LONG)lround(std::clamp(adj, -10.0, 10.0));
     }
 }
 
@@ -9107,7 +9141,8 @@ static HRESULT sp_parse_ssml_or_text(const std::u16string &src, DWORD dwFlags, S
             bool self_close = (!closing && gt > pos + 1 && src[gt - 1] == '/');
 
             if (closing) {
-                if (!stack.empty() && stack.back().tag == tag) stack.pop_back();
+                if (stack.empty() || stack.back().tag != tag) return SPERR_UNSUPPORTED_FORMAT_; /* unbalanced */
+                stack.pop_back();
                 pos = gt + 1;
                 continue;
             }
@@ -9182,7 +9217,7 @@ static HRESULT sp_parse_ssml_or_text(const std::u16string &src, DWORD dwFlags, S
             }
         }
     }
-    if (!saw_speak) return SPERR_UNSUPPORTED_FORMAT_;
+    if (!saw_speak || !stack.empty()) return SPERR_UNSUPPORTED_FORMAT_;
     out->link();
     return S_OK;
 }
@@ -9274,6 +9309,50 @@ class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
                     if (hr >= 0 && res) { res->vt = VT_I4; res->lVal = vol; }
                     return hr;
                 }
+            }
+            if (id == 2 && (flags & 0x2u)) { /* Voice (get) */
+                IUnknown *v = nullptr;
+                HRESULT hr = get_Voice(&v);
+                if (hr < 0 || !v) return hr;
+                IDispatch *d = nullptr;
+                hr = v->QueryInterface(IID_IDispatch_, (void **)&d);
+                v->Release();
+                if (hr < 0) return hr;
+                if (res) { res->vt = VT_DISPATCH; res->pdispVal = d; } else d->Release();
+                return S_OK;
+            }
+            if (id == 2 && (flags & 0x8u)) { /* Voice (putref) */
+                if (!dp || !tt_mem_readable(dp, sizeof(DISPPARAMS)) || dp->cArgs < 1 || !dp->rgvarg ||
+                    !tt_mem_readable(dp->rgvarg, sizeof(VARIANT))) return DISP_E_BADPARAMCOUNT_;
+                VARIANT v;
+                HRESULT hr = safe_copy_variant_ind(&dp->rgvarg[0], &v);
+                if (hr < 0) return hr;
+                if (v.vt != VT_DISPATCH && v.vt != VT_UNKNOWN) { tt_VariantClear(&v); return DISP_E_TYPEMISMATCH; }
+                hr = putref_Voice(v.punkVal);
+                tt_VariantClear(&v);
+                return hr;
+            }
+            if (id == 12 && (flags & 0x1u)) { /* Speak(Text, [Flags]) -- rgvarg is reversed */
+                if (!dp || !tt_mem_readable(dp, sizeof(DISPPARAMS)) || dp->cArgs < 1 || dp->cArgs > 2 || !dp->rgvarg ||
+                    !tt_mem_readable(dp->rgvarg, dp->cArgs * sizeof(VARIANT))) return DISP_E_BADPARAMCOUNT_;
+                VARIANT vt, vf;
+                HRESULT hr = safe_copy_variant_ind(&dp->rgvarg[dp->cArgs - 1], &vt);
+                if (hr < 0) return hr;
+                DWORD fl = 0;
+                if (dp->cArgs == 2) {
+                    hr = safe_copy_variant_ind(&dp->rgvarg[0], &vf);
+                    if (hr < 0) { tt_VariantClear(&vt); return hr; }
+                    if (vf.vt == VT_I4 || vf.vt == VT_UI4) fl = (DWORD)vf.lVal;
+                    else if (vf.vt == VT_I2) fl = (DWORD)(LONG)vf.iVal;
+                    else hr = DISP_E_TYPEMISMATCH;
+                    tt_VariantClear(&vf);
+                }
+                if (hr >= 0 && vt.vt != VT_BSTR) hr = DISP_E_TYPEMISMATCH;
+                LONG num = 0;
+                if (hr >= 0) hr = Speak(vt.bstrVal, fl, &num);
+                tt_VariantClear(&vt);
+                if (hr >= 0 && res) { res->vt = VT_I4; res->lVal = num; }
+                return hr;
             }
             if (id == 14 && (flags & 0x1u)) return Pause();
             if (id == 15 && (flags & 0x1u)) return Resume();
@@ -9581,15 +9660,18 @@ public:
                 auto *site = new (std::nothrow) SpTTSEngineSiteObj(rate, vol, stm);
                 if (site) {
                     if (!parsed.frags.empty()) {
-                        eng->Speak(dwFlags & SPF_NLP_MASK_, fmt, &wfx, &parsed.frags[0],
-                                   static_cast<ISpTTSEngineSite_ *>(site));
+                        hr = eng->Speak(dwFlags & SPF_NLP_MASK_, fmt, &wfx, &parsed.frags[0],
+                                        static_cast<ISpTTSEngineSite_ *>(site));
                     }
                     site->Release();
+                } else {
+                    hr = E_OUTOFMEMORY;
                 }
                 eng->Release();
             }
             tok->Release();
         }
+        if (hr < 0) return hr;
         if (num) *num = n;
         return S_OK;
     }
@@ -9840,7 +9922,7 @@ public:
     }
     HRESULT WINAPI Speak(DWORD, const GUID &fmt, const WAVEFORMATEX_ *, const SPVTEXTFRAG_ *, ISpTTSEngineSite_ *site) override
     {
-        if (!tt_mem_readable(&fmt, sizeof(GUID))) return E_INVALIDARG;
+        if (!tt_mem_readable(tt_refiid_ptr(fmt), sizeof(GUID))) return E_INVALIDARG;
         if (!site || !probe_com_ptr(site)) return E_INVALIDARG;
         return S_OK;
     }

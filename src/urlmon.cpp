@@ -391,6 +391,8 @@ TT_GUID(IID_IBinding_, 0x79EAC9C0, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00,
 TT_GUID(IID_IBindStatusCallback_, 0x79EAC9C1, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(IID_IBindStatusCallbackEx_, 0xAAA74EF9, 0x8EE7, 0x4659, 0x88, 0xD9, 0xF8, 0xC5, 0x04, 0xDA, 0x73, 0xCC);
 TT_GUID(IID_IBindStatusCallbackHolder_, 0x79EAC9CC, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
+/* Private: only our BindStatusCallbackHolder answers it, so the downcast is never applied to a guest object */
+TT_GUID(IID_TT_BSCBHolderImpl_, 0x5c0e2b71, 0x9d3a, 0x4f61, 0xa8, 0x2e, 0x61, 0x5b, 0x5c, 0xb0, 0x11, 0x01);
 TT_GUID(IID_IServiceProvider_um, 0x6D5140C1, 0x7436, 0x11CE, 0x80, 0x34, 0x00, 0xAA, 0x00, 0x60, 0x09, 0xFA);
 TT_GUID(IID_IAuthenticate_um, 0x79EAC9D0, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(IID_IHttpNegotiate_um, 0x79EAC9D2, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
@@ -4892,9 +4894,9 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) return E_POINTER;
-        if (*piid == IID_IUnknown || *piid == IID_IBindStatusCallback_ ||
-            *piid == IID_IBindStatusCallbackEx_ || *piid == IID_IBindStatusCallbackHolder_) {
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IUnknown || *piid == IID_IBindStatusCallback_ || *piid == IID_IBindStatusCallbackEx_ ||
+            *piid == IID_IBindStatusCallbackHolder_ || *piid == IID_TT_BSCBHolderImpl_) {
             AddRef(); *out = static_cast<IBindStatusCallbackHolder_um *>(this); return S_OK;
         }
         if (*piid == IID_IServiceProvider_um) { AddRef(); *out = static_cast<IServiceProvider_um *>(&sp_tearoff_); return S_OK; }
@@ -4963,7 +4965,7 @@ static WINAPI HRESULT tt_RegisterBindStatusCallback(ttcom::IBindCtx *pBC, IBindS
     IBindStatusCallback_ *prev_bsc = nullptr;
     if (SUCCEEDED(pBC->GetObjectParam((WCHAR *)key, &prev)) && prev) {
         IBindStatusCallbackHolder_um *prev_holder = nullptr;
-        if (SUCCEEDED(prev->QueryInterface(IID_IBindStatusCallbackHolder_, (void **)&prev_holder)) && prev_holder) {
+        if (SUCCEEDED(prev->QueryInterface(IID_TT_BSCBHolderImpl_, (void **)&prev_holder)) && prev_holder) {
             if (ppBSCBPrev) {
                 auto *h = static_cast<BindStatusCallbackHolder *>(prev_holder);
                 if (h->callback()) { h->callback()->AddRef(); prev_bsc = h->callback(); }
@@ -4999,7 +5001,7 @@ static WINAPI HRESULT tt_RevokeBindStatusCallback(ttcom::IBindCtx *pBC, IBindSta
     if (FAILED(pBC->GetObjectParam((WCHAR *)key, &cur)) || !cur) return S_OK;
     bool match = false;
     IBindStatusCallbackHolder_um *holder = nullptr;
-    if (SUCCEEDED(cur->QueryInterface(IID_IBindStatusCallbackHolder_, (void **)&holder)) && holder) {
+    if (SUCCEEDED(cur->QueryInterface(IID_TT_BSCBHolderImpl_, (void **)&holder)) && holder) {
         auto *h = static_cast<BindStatusCallbackHolder *>(holder);
         match = (h->callback() && com_same_object(h->callback(), pBSCb)) || com_same_object(cur, pBSCb);
         holder->Release();

@@ -716,8 +716,10 @@ struct MIME_PROPVARIANT_ {
         WCHAR *pwszVal;
         ULONG ulVal;
         uint64_t pad;
+        struct { ULONG cElems; void *pElems; } ca; /* sizes the union like PROPVARIANT's CA* / BLOB members */
     };
 };
+static_assert(sizeof(MIME_PROPVARIANT_) == 8 + 2 * sizeof(void *), "PROPVARIANT is 16 (i386) / 24 (x64) bytes");
 
 struct MIME_FINDBODY_ {
     LPSTR pszPriType;
@@ -886,13 +888,20 @@ struct MimeSubStreamImpl final : IStream_sat {
         }
         return hr;
     }
-    HRESULT WINAPI Write(const void *, ULONG, ULONG *pcb) override { if (pcb) *pcb = 0; return (HRESULT)0x80030005; }
+    HRESULT WINAPI Write(const void *, ULONG, ULONG *pcb) override {
+        if (pcb && tt_mem_writable(pcb, sizeof(ULONG))) *pcb = 0;
+        return (HRESULT)0x80030005;
+    }
     HRESULT WINAPI Seek(LONGLONG dlibMove, DWORD dwOrigin, ULONGLONG *plibNew) override {
         if (plibNew && !tt_mem_writable(plibNew, sizeof(ULONGLONG))) return E_POINTER;
         pthread_mutex_lock(&mu_);
         int64_t base_off = dwOrigin == 0 ? 0 : (dwOrigin == 1 ? (int64_t)pos_ : (int64_t)size_);
-        if (dwOrigin > 2 || base_off + dlibMove < 0) { pthread_mutex_unlock(&mu_); return (HRESULT)0x80030019; }
-        pos_ = (uint64_t)(base_off + dlibMove);
+        int64_t next = 0;
+        if (dwOrigin > 2 || base_off < 0 || __builtin_add_overflow(base_off, (int64_t)dlibMove, &next) || next < 0) {
+            pthread_mutex_unlock(&mu_);
+            return (HRESULT)0x80030019;
+        }
+        pos_ = (uint64_t)next;
         if (plibNew) *plibNew = pos_;
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -1022,12 +1031,12 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
         if (in.vt == 31 /* VT_LPWSTR */) {
             if (!in.pwszVal) return E_INVALIDARG;
             size_t wlen = 0;
-            if (!tt_safe_wcsnlen(in.pwszVal, 1u << 20, &wlen)) return E_INVALIDARG;
+            if (!tt_safe_wcsnlen(in.pwszVal, 1u << 20, &wlen) || wlen >= (1u << 20)) return E_INVALIDARG; /* NUL must be in range */
             if (!mime_convert_bytes(1200, cpiDest, (const BYTE *)in.pwszVal, (wlen + 1) * 2, out)) return E_FAIL;
         } else if (in.vt == 30 /* VT_LPSTR */) {
             if (!in.pszVal) return E_INVALIDARG;
             size_t alen = 0;
-            if (!tt_safe_strnlen(in.pszVal, 1, 1u << 20, &alen)) return E_INVALIDARG;
+            if (!tt_safe_strnlen(in.pszVal, 1, 1u << 20, &alen) || alen >= (1u << 20)) return E_INVALIDARG;
             UINT src_cp = (cpiSource == 1200) ? tt_acp : cpiSource;
             if (!mime_convert_bytes(src_cp, cpiDest, (const BYTE *)in.pszVal, alen + 1, out)) return E_FAIL;
         } else {
@@ -1445,6 +1454,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         if (!found) return MIME_E_NOT_FOUND_;
         auto params = parse_params(hdr_val);
         if (params.empty()) return S_OK;
+        if (!pprgParam) { if (pcParams) *pcParams = (ULONG)params.size(); return S_OK; } /* count-only: no allocation */
         MIMEPARAMINFO_ *arr = (MIMEPARAMINFO_ *)tt_heap_alloc(sizeof(MIMEPARAMINFO_) * params.size(), true);
         if (!arr) return E_OUTOFMEMORY;
         for (size_t i = 0; i < params.size(); i++) {
@@ -1540,7 +1550,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
             uint64_t sz = 0;
             if (SUCCEEDED(src->Stat(&st, 1 /* STATFLAG_NONAME */))) sz = st.cbSize;
             ULONGLONG end_pos = 0;
-            if (SUCCEEDED(src->Seek(0, 2 /* STREAM_SEEK_END */, &end_pos)) && sz == 0) sz = end_pos;
+            if (sz == 0 && SUCCEEDED(src->Seek(0, 2 /* STREAM_SEEK_END */, &end_pos))) sz = end_pos;
             auto *sub = new (std::nothrow) MimeSubStreamImpl(src, sz);
             if (!sub) return E_OUTOFMEMORY;
             *pp = sub;
@@ -1562,13 +1572,17 @@ struct MimeBodyImpl final : IMimeBody_sat {
                 if (FAILED(hr) || got == 0) break;
             }
         }
-        std::vector<uint8_t> decoded;
-        if (cur_enc == 1 /* IET_BASE64 */) decoded = mime_decode_base64(raw.data(), raw.size());
-        else if (cur_enc == 3 /* IET_QP */) decoded = mime_decode_qp(raw.data(), raw.size());
-        else decoded = std::move(raw);
         std::vector<uint8_t> out;
-        if (ietEncoding == 1 /* IET_BASE64 */) out = mime_encode_base64(decoded.data(), decoded.size());
-        else out = std::move(decoded);
+        if (!src && (ietEncoding == cur_enc || ietEncoding == 10 /* IET_CURRENT */)) {
+            out = std::move(raw); /* loaded body: already in its current encoding */
+        } else {
+            std::vector<uint8_t> decoded;
+            if (cur_enc == 1 /* IET_BASE64 */) decoded = mime_decode_base64(raw.data(), raw.size());
+            else if (cur_enc == 3 /* IET_QP */) decoded = mime_decode_qp(raw.data(), raw.size());
+            else decoded = std::move(raw);
+            if (ietEncoding == 1 /* IET_BASE64 */) out = mime_encode_base64(decoded.data(), decoded.size());
+            else out = std::move(decoded);
+        }
         auto *vs = new (std::nothrow) VirtualStreamImpl();
         if (!vs) return E_OUTOFMEMORY;
         vs->buf_ = std::move(out);
@@ -1578,7 +1592,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
     HRESULT WINAPI SetData(DWORD ietEncoding, LPCSTR pszPriType, LPCSTR pszSubType, const GUID &riid, LPVOID pvObject) override {
         if (!pvObject) return E_INVALIDARG;
         const GUID *piid = tt_refiid_ptr(riid);
-        if (!piid) return E_INVALIDARG;
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         std::string pri, sub;
         if (pszPriType) {
             size_t len = 0;
@@ -1593,7 +1607,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         std::shared_ptr<std::pair<IStream_sat *, bool>> new_stm;
         if (*piid == IID_IStream_) {
             auto *s = static_cast<IStream_sat *>(pvObject);
-            if (!sat_stream_vtable_ok(s, 5)) return E_INVALIDARG;
+            if (!sat_stream_vtable_ok(s, 12 /* Stat, highest slot GetData calls */)) return E_INVALIDARG;
             s->AddRef();
             new_stm = adopt_stream(s);
         }
@@ -1753,8 +1767,9 @@ struct MimeMessageImpl final : IMimeMessage_sat {
             size_t next = text.find(delim, hdr_start);
             size_t part_end = (next == std::string::npos) ? text.size() : next;
             size_t body_end = part_end;
-            if (body_end >= 2 && text[body_end - 2] == '\r' && text[body_end - 1] == '\n') body_end -= 2;
-            else if (body_end >= 1 && text[body_end - 1] == '\n') body_end -= 1;
+            /* never strip into the opening delimiter's line ending (empty part) */
+            if (body_end >= hdr_start + 2 && text[body_end - 2] == '\r' && text[body_end - 1] == '\n') body_end -= 2;
+            else if (body_end >= hdr_start + 1 && text[body_end - 1] == '\n') body_end -= 1;
             size_t pbstart = hdr_start;
             size_t phend = find_hdr_end(text, hdr_start, body_end, &pbstart);
             auto *child = new (std::nothrow) MimeBodyImpl();
@@ -2004,6 +2019,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         for (size_t i = 1; i < bodies_.size(); i++) att.push_back(bodies_[i]->handle_);
         pthread_mutex_unlock(&mu_);
         if (att.empty()) return S_OK;
+        if (!pp) { if (pc) *pc = (ULONG)att.size(); return S_OK; } /* count-only: no allocation */
         HANDLE *arr = (HANDLE *)tt_heap_alloc(sizeof(HANDLE) * att.size(), false);
         if (!arr) return E_OUTOFMEMORY;
         memcpy(arr, att.data(), sizeof(HANDLE) * att.size());

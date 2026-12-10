@@ -1075,6 +1075,7 @@ DEC(dec_ocsp_basic_resp)
                 if (!rrs.expect(T_ENUM, en) || !d_u32_value(c, en, &rc)) return c.fail(rrs.err ? rrs.err : c.err);
                 if (rv) rv->dwCrlReasonCode = rc;
             }
+            if (rrv.err) return c.fail(rrv.err); /* truncated/corrupt optional [0] revocationReason */
         } else if (cs.tag == 0x82) {
             if (re) re->dwCertStatus = 2;
         } else return c.fail(E_ASN1_BADTAG);
@@ -1149,6 +1150,7 @@ bool e_oid(ectx &c, const char *oid, bytes &o)
     size_t olen = 0;
     if (!oid || !tt_safe_strnlen(oid, 1, 1024, &olen)) return c.fail(E_ACCESS_VIOLATION);
     if (!olen) { der_put(o, T_OID, nullptr, 0); return true; }
+    if (olen >= 1024) return c.fail(E_ASN1_BADARGS); /* unterminated within the probed range */
     if (!oid_encode(oid, v)) return c.fail(E_ASN1_BADARGS);   /* Windows: CRYPT_E_ASN1_ERROR family */
     der_put(o, T_OID, v);
     return true;
@@ -1186,9 +1188,9 @@ bytes e_bits_trim(const BITBLOB &b)
     if (b.cbData && !b.pbData) return der_wrap(T_BITS, bytes(1, 0));
     BITBLOB t = b;
     uint64_t total_bits = (uint64_t)b.cbData * 8ULL;
-    size_t bits = total_bits > b.cUnusedBits ? (size_t)(total_bits - b.cUnusedBits) : 0;
-    while (bits && !(b.pbData[(bits - 1) / 8] & (0x80 >> ((bits - 1) % 8)))) bits--;
-    t.cbData = (DWORD)((bits + 7) / 8); t.cUnusedBits = (DWORD)((uint64_t)t.cbData * 8ULL - bits);
+    uint64_t bits = total_bits > b.cUnusedBits ? total_bits - b.cUnusedBits : 0;
+    while (bits && !(b.pbData[(size_t)((bits - 1) / 8)] & (0x80 >> ((bits - 1) % 8)))) bits--;
+    t.cbData = (DWORD)((bits + 7ULL) / 8ULL); t.cUnusedBits = (DWORD)((uint64_t)t.cbData * 8ULL - bits);
     return e_bits(t);
 }
 bytes e_time(uint64_t ft, bool utc_only, bool *ok)
@@ -1366,6 +1368,7 @@ bool e_alt_entry(ectx &c, const ALT_ENTRY &e, bytes &o, DWORD idx)
     case 9: {
         bytes v; size_t olen = 0;
         if (e.pszRegisteredID && !tt_safe_strnlen(e.pszRegisteredID, 1, 1024, &olen)) return c.fail(E_ACCESS_VIOLATION);
+        if (olen >= 1024) return c.fail(E_ASN1_BADARGS); /* unterminated within the probed range */
         if (!oid_encode(e.pszRegisteredID ? e.pszRegisteredID : "", v)) return c.fail(E_ASN1_BADARGS);
         der_put(o, 0x88, v); return true;
     }
@@ -1930,9 +1933,9 @@ ENC(enc_ocsp_req, OCSP_REQ_INFO)
 ENCDECL(enc_ocsp_resp, OCSP_RESP_INFO)
 ENC(enc_ocsp_resp, OCSP_RESP_INFO)
 {
-    if (!blob_ok(c, s.Value)) return false;
-    bytes v = tagged(T_ENUM, der_int((int)s.dwStatus));
+    bytes v = tagged(T_ENUM, der_int((int64_t)s.dwStatus));
     if (s.pszObjId) {
+        if (!blob_ok(c, s.Value)) return false; /* Value only meaningful with responseBytes */
         bytes rb, seq;
         if (!e_oid(c, s.pszObjId, rb)) return false;
         der_put(rb, T_OCTETS, s.Value.pbData, s.Value.cbData);
@@ -1971,7 +1974,7 @@ ENC(enc_ocsp_basic_resp, OCSP_BASIC_RESP)
         else if (re.dwCertStatus == 1) {
             if (!re.pRevokedInfo || !tt_mem_readable(re.pRevokedInfo, sizeof(*re.pRevokedInfo))) return c.fail(E_ACCESS_VIOLATION);
             bytes rv = e_gentime(ft64(re.pRevokedInfo->RevocationDate));
-            if (re.pRevokedInfo->dwCrlReasonCode) der_put(rv, 0xA0, tagged(T_ENUM, der_int((int)re.pRevokedInfo->dwCrlReasonCode)));
+            if (re.pRevokedInfo->dwCrlReasonCode) der_put(rv, 0xA0, tagged(T_ENUM, der_int((int64_t)re.pRevokedInfo->dwCrlReasonCode)));
             der_put(r, 0xA1, rv);
         } else if (re.dwCertStatus == 2) { r.push_back(0x82); r.push_back(0); }
         else return c.fail(E_INVALIDARG_);
