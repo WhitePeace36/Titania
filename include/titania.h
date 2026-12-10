@@ -660,10 +660,10 @@ typedef struct tt_image_proc_table {
     struct tt_image_proc_table *next;
 } tt_image_proc_table;
 void tt_register_image_procs(tt_image_proc_table *t);
+bool tt_fd_fill(int fd, size_t size);   /* ftruncate to at least size with every page there: no SIGBUS when tmpfs is full (file_lock.cpp) */
 #ifdef __cplusplus
 extern "C"
 #endif
-bool tt_fd_fill(int fd, size_t size);   /* ftruncate to at least size with every page there: no SIGBUS when tmpfs is full (file_lock.cpp) */
 bool tt_peek_word(const size_t *addr, size_t *out);   /* one word that may be unmapped: false, no fault */
 /* two bytes that may be unreadable, inline: the load and where to resume go into the tt_peek_table
  * section the fault handlers search (tt_peek_resume, kernel32.cpp); async-signal-safe, so the fault
