@@ -461,6 +461,7 @@ void tt_token_thread_exit(tt_thread *t) { if (t && t->imp_token) set_thread_toke
 static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
 {
     if (!t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    token *tk = process_token();
     if (p != (HANDLE)(LONG_PTR)-1) {
         tt::Ref r = tt::handle(p, TT_OBJ_PROCESS);
         if (!r) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -468,8 +469,12 @@ static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
             tt_set_last_error(ERROR_ACCESS_DENIED);
             return FALSE;
         }
+        /* a service's view of another process: the console session's, as ProcessIdToSessionId says (a launcher service
+         * checks the token's session before CreateProcessAsUser) */
+        if (tt_session0 && r->u.process.pid != getpid()) { tk = token_copy(tk, tk->kind); tk->session1 = true; }
     }
-    *t = token_handle(process_token(), access);
+    *t = token_handle(tk, access);
+    if (tk != process_token()) token_unref(tk);
     if (!*t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return TRUE;
 }

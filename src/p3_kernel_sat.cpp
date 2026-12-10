@@ -205,7 +205,7 @@ static WINAPI BOOLEAN tt_WinStationGetAllProcesses(HANDLE hServer, ULONG Level, 
     memcpy(nm, img, sizeof(img));
     proc->NumberOfThreads = 1;
     proc->UniqueProcessId = pid;
-    proc->SessionId = 1;
+    proc->SessionId = tt_session_id();
     proc->ImageName.Length = (USHORT)(sizeof(img) - 2);
     proc->ImageName.MaximumLength = (USHORT)sizeof(img);
     proc->ImageName.Buffer = nm;
@@ -601,7 +601,7 @@ static WINAPI BOOLEAN tt_WinStationEnumerateProcesses(HANDLE hServer, void **ppP
     proc->NextEntryOffset = 0;
     proc->NumberOfThreads = 1;
     proc->UniqueProcessId = pid;
-    proc->SessionId = 1;
+    proc->SessionId = tt_session_id();
     proc->ImageName.Length = (USHORT)(sizeof(img) - 2);
     proc->ImageName.MaximumLength = (USHORT)sizeof(img);
     proc->ImageName.Buffer = nm;
