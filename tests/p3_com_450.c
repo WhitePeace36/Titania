@@ -306,7 +306,8 @@ static void test_rpcrt4(HMODULE rpc)
         acmp_t pACmp = (acmp_t)GetProcAddress(rpc, "RpcAsyncCompleteCall");
         CHECK(pAInit && pAStat && pAAbrt && pACmp, "RpcAsync* missing");
         if (pAInit && pAStat && pAAbrt && pACmp) {
-            unsigned char async_buf[256];
+            unsigned char async_buf[sizeof(void *) == 8 ? 112 : 68];   /* sizeof(RPC_ASYNC_STATE) */
+            CHECK(pAInit(async_buf, sizeof(async_buf) + 1) == ERROR_INVALID_PARAMETER, "a wrong size is refused");
             CHECK(pAInit(async_buf, sizeof(async_buf)) == RPC_S_OK, "RpcAsyncInitializeHandle failed");
             /* H9: I_RpcAsyncSetHandle must preserve msg.Handle and store async in ReservedForRuntime */
             typedef RPC_STATUS (WINAPI *iset_t)(PRPC_MESSAGE, void *);
@@ -321,7 +322,7 @@ static void test_rpcrt4(HMODULE rpc)
                       msg.ReservedForRuntime == async_buf && (msg.RpcFlags & 0x8000u),
                       "I_RpcAsyncSetHandle clobbered Handle or missed ReservedForRuntime/RPC_BUFFER_ASYNC");
             }
-            CHECK(pAStat(async_buf) == RPC_S_ASYNC_CALL_PENDING, "Expected ASYNC_CALL_PENDING");
+            CHECK(pAStat(async_buf) == RPC_S_INVALID_BINDING, "no call runs on the handle yet");
             CHECK(pAAbrt(async_buf, RPC_S_CALL_FAILED) == RPC_S_OK, "RpcAsyncAbortCall failed");
             CHECK(pAStat(async_buf) == RPC_S_CALL_FAILED, "Expected RPC_S_CALL_FAILED after abort");
             /* H9: 4-byte reply does not overflow into adjacent canary */

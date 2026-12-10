@@ -303,11 +303,11 @@ static int server(const char *name)
     snprintf(ep, sizeof ep, "\\pipe\\%s", name);
     CHECK_EQ(RpcServerUseProtseqEpA((RPC_CSTR)"ncalrpc", 10, (RPC_CSTR)name, NULL), RPC_S_OK);
     CHECK_EQ(RpcServerUseProtseqEpA((RPC_CSTR)"ncacn_np", 10, (RPC_CSTR)ep, NULL), RPC_S_OK);
-    CHECK_EQ(RpcServerUseProtseqA((RPC_CSTR)"ncalrpc", 10, NULL), RPC_S_OK);   /* a dynamic endpoint */
+    CHECK_EQ(RpcServerUseProtseqA((RPC_CSTR)"ncalrpc", 10, NULL), RPC_S_OK);   /* has an endpoint already: no second one */
     CHECK_EQ(RpcServerRegisterIf(s_rpcndr_plain_v1_0_s_ifspec, NULL, NULL), RPC_S_OK);
     RPC_BINDING_VECTOR *v = NULL;
     CHECK_EQ(RpcServerInqBindings(&v), RPC_S_OK);
-    CHECK(v && v->Count == 3);
+    CHECK(v && v->Count == 2);
     CHECK_EQ(RpcEpRegisterA(s_rpcndr_plain_v1_0_s_ifspec, v, NULL, (RPC_CSTR)"rpcndr test"), RPC_S_OK);
     CHECK_EQ(RpcBindingVectorFree(&v), RPC_S_OK);
     CHECK(!v);
@@ -786,6 +786,7 @@ typedef struct { ctx_t c; LONG r; } SlowArg;
 static DWORD WINAPI slow_thread(void *p) { SlowArg *a = p; a->r = Slow(a->c, 400); return 0; }
 static void plain_calls(RPC_BINDING_HANDLE h)
 {
+    CHECK_EQ(RpcMgmtIsServerListening(h), RPC_S_OK);   /* another process's server */
     CHECK_EQ(Add(h, 40, 2), 42);
     CHECK_EQ(Add(h, -5, -6), -11);
     LONG len = 0;
@@ -893,12 +894,12 @@ static void test_bindings(const char *name)
     CHECK_EQ(RpcStringBindingComposeA((RPC_CSTR)"not-a-uuid", (RPC_CSTR)"ncalrpc", NULL, NULL, NULL, &sb), RPC_S_INVALID_STRING_UUID);
     RPC_WSTR wsb = NULL;
     CHECK_EQ(RpcStringBindingComposeW(NULL, (RPC_WSTR)L"ncacn_np", (RPC_WSTR)L"\\\\.", (RPC_WSTR)L"\\pipe\\x", NULL, &wsb), RPC_S_OK);
-    CHECK(wsb && !wcscmp((wchar_t *)wsb, L"ncacn_np:\\\\.[\\pipe\\x]"));
+    CHECK(wsb && !wcscmp((wchar_t *)wsb, L"ncacn_np:\\\\\\\\.[\\\\pipe\\\\x]"));
     RpcStringFreeW(&wsb);
     CHECK_EQ(RpcStringBindingParseA((RPC_CSTR)"no colon", &obj, &ps, NULL, NULL, NULL), RPC_S_INVALID_STRING_BINDING);
 
     RPC_BINDING_HANDLE h = NULL;
-    CHECK_EQ(RpcBindingFromStringBindingA((RPC_CSTR)"ncacn_ip_tcp:host[80]", &h), RPC_S_PROTSEQ_NOT_SUPPORTED);
+    CHECK_EQ(RpcBindingFromStringBindingA((RPC_CSTR)"ncadg_ip_udp:host[80]", &h), RPC_S_PROTSEQ_NOT_SUPPORTED);
     CHECK_EQ(RpcBindingFromStringBindingA((RPC_CSTR)"bogus:[x]", &h), RPC_S_INVALID_RPC_PROTSEQ);
     CHECK_EQ(RpcBindingFromStringBindingA((RPC_CSTR)"ncalrpc:[x", &h), RPC_S_INVALID_STRING_BINDING);
     CHECK_EQ(RpcBindingFree(&h), RPC_S_INVALID_BINDING);
@@ -922,6 +923,7 @@ static void test_bindings(const char *name)
     /* an endpoint nobody listens on: the call raises RPC_S_SERVER_UNAVAILABLE; checked without a call */
     h = bind_to("ncalrpc", "rpcndr-nobody");
     CHECK_EQ(RpcEpResolveBinding(h, rpcndr_plain_v1_0_c_ifspec), RPC_S_OK);   /* has an endpoint already */
+    CHECK_EQ(RpcMgmtIsServerListening(h), RPC_S_SERVER_UNAVAILABLE);
     RpcBindingFree(&h);
 
     CHECK_EQ(RpcImpersonateClient(NULL), RPC_S_NO_CALL_ACTIVE);
@@ -930,7 +932,13 @@ static void test_bindings(const char *name)
     CHECK_EQ(RpcServerListen(1, 1, TRUE), RPC_S_NO_PROTSEQS_REGISTERED);
     CHECK_EQ(RpcServerUseProtseqEpA((RPC_CSTR)"ncalrpc", 1, (RPC_CSTR)name, NULL), RPC_S_DUPLICATE_ENDPOINT);   /* the server's */
     CHECK_EQ(RpcServerUseProtseqEpA((RPC_CSTR)"ncacn_np", 1, (RPC_CSTR)"nopipe", NULL), RPC_S_INVALID_ENDPOINT_FORMAT);
-    CHECK_EQ(RpcServerUseProtseqEpA((RPC_CSTR)"ncacn_ip_tcp", 1, (RPC_CSTR)"80", NULL), RPC_S_PROTSEQ_NOT_SUPPORTED);
+    CHECK_EQ(RpcServerUseProtseqEpA((RPC_CSTR)"ncadg_ip_udp", 1, (RPC_CSTR)"80", NULL), RPC_S_PROTSEQ_NOT_SUPPORTED);
+    CHECK_EQ(RpcServerUseProtseqEpA((RPC_CSTR)"ncacn_ip_tcp", 1, (RPC_CSTR)"70000", NULL), RPC_S_INVALID_ENDPOINT_FORMAT);
+    /* a backslash quotes in a string binding */
+    CHECK_EQ(RpcStringBindingParseA((RPC_CSTR)"ncacn_np:.[\\pipe\\a]", NULL, NULL, NULL, &ep, NULL), RPC_S_OK);
+    CHECK(!strcmp((char *)ep, "\\pipe\\a")); RpcStringFreeA(&ep);
+    CHECK_EQ(RpcStringBindingParseA((RPC_CSTR)"ncacn_np:.[\\pipe]", NULL, NULL, NULL, &ep, NULL), RPC_S_OK);
+    CHECK(!strcmp((char *)ep, "pipe")); RpcStringFreeA(&ep);
     /* not in mingw's headers: what RpcExcept(RpcExceptionFilter(RpcExceptionCode())) calls */
     static const char *filters[2] = { "RpcExceptionFilter", "I_RpcExceptionFilter" };
     for (int i = 0; i < 2; i++) {

@@ -1565,6 +1565,7 @@ static WINAPI uint64_t tt_NdrAsyncClientCall(const MIDL_STUB_DESC_ *desc, const 
     as->Reserved[0] = (LONG_PTR)r;
     as->Reserved[1] = RPC_S_OK;
     as->Reserved[2] = (LONG_PTR)sizeof(DWORD);
+    as->RuntimeInfo = as;
     tt_rpc_async_notify(as);
     return r;
 }
@@ -1593,6 +1594,7 @@ static WINAPI uint64_t tt_Ndr64AsyncClientCall(const MIDL_STUBLESS_PROXY_INFO_ *
     as->Reserved[0] = (LONG_PTR)r;
     as->Reserved[1] = RPC_S_OK;
     as->Reserved[2] = (LONG_PTR)sizeof(DWORD);
+    as->RuntimeInfo = as;
     tt_rpc_async_notify(as);
     return r;
 }
@@ -1613,6 +1615,7 @@ static __attribute__((cdecl)) uint32_t tt_NdrAsyncClientCall(const MIDL_STUB_DES
     as->Reserved[0] = (LONG_PTR)r;
     as->Reserved[1] = RPC_S_OK;
     as->Reserved[2] = (LONG_PTR)sizeof(DWORD);
+    as->RuntimeInfo = as;
     tt_rpc_async_notify(as);
     return r;
 }

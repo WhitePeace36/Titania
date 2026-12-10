@@ -146,6 +146,7 @@ static WINAPI int tt_I_RpcExceptionFilter(DWORD code)
     switch (code) {
     case 0xC0000005: case 0xC0000006: case 0x80000002: case 0xC000001D: case 0xC0000096:
     case 0xC00000FD: case 0x80000003: case 0xC0000194: case 0xC0000420:
+    case 0x80000001: case 0xC00000AA: case 0xC0000235:
         return 0;   /* EXCEPTION_CONTINUE_SEARCH */
     default:
         return 1;   /* EXCEPTION_EXECUTE_HANDLER */

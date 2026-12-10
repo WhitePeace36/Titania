@@ -1148,7 +1148,7 @@ struct ClientChannel final : ChannelBase {
         msg->Buffer = nullptr;
         msg->BufferLength = 0;
         Hdr h; Rd r;
-        HRESULT hr = rpc(pid, w, M_CALL, oid, iid, msg->ProcNum, AUX_NDR, &h, &r, nullptr);
+        HRESULT hr = rpc(pid, w, M_CALL, oid, iid, msg->ProcNum & ~0x8000u /* RPC_FLAGS_VALID_BIT of /Os proxies */, AUX_NDR, &h, &r, nullptr);
         if (hr < 0) return hr;
         int32_t fault = r.v<int32_t>();
         r.v<int32_t>();
