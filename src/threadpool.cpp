@@ -807,7 +807,8 @@ static void destroy_work(item_owner *o) { destroy_common(o); delete o; }
 static WINAPI item_owner *tt_CreateThreadpoolWork(TP_WORK_CALLBACK cb, void *ctx, const callback_env *env)
 {
     if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    item_owner *o = new item_owner();
+    item_owner *o = new (std::nothrow) item_owner();
+    if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     o->kind = 'W'; o->cb = (void *)cb; o->ctx = ctx; o->run = run_work; o->destroy = destroy_work;
     apply_env(o, env);
     return o;
@@ -887,7 +888,8 @@ static void destroy_timer(item_owner *o) { destroy_common(o); delete (tp_timer *
 static WINAPI tp_timer *tt_CreateThreadpoolTimer(TP_TIMER_CALLBACK cb, void *ctx, const callback_env *env)
 {
     if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    tp_timer *t = new tp_timer();
+    tp_timer *t = new (std::nothrow) tp_timer();
+    if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     t->owner.kind = 'T'; t->owner.cb = (void *)cb; t->owner.ctx = ctx; t->owner.run = run_timer; t->owner.destroy = destroy_timer;
     t->entry.owner = &t->owner;
     apply_env(&t->owner, env);
@@ -938,7 +940,8 @@ static void destroy_wait(item_owner *o)
 static WINAPI wait_state *tt_CreateThreadpoolWait(TP_WAIT_CALLBACK cb, void *ctx, const callback_env *env)
 {
     if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    wait_state *w = new wait_state();
+    wait_state *w = new (std::nothrow) wait_state();
+    if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     w->owner.kind = 'A'; w->owner.cb = (void *)cb; w->owner.ctx = ctx; w->owner.run = run_wait; w->owner.destroy = destroy_wait;
     apply_env(&w->owner, env);
     return w;
@@ -1180,7 +1183,8 @@ static WINAPI BOOL tt_BindIoCompletionCallback(HANDLE h, OVERLAPPED_COMPLETION f
 static WINAPI tp_pool *tt_CreateThreadpool(void *reserved)
 {
     (void)reserved;
-    tp_pool *p = new tp_pool();
+    tp_pool *p = new (std::nothrow) tp_pool();
+    if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     if (tt_main_module && tt_main_module->base) {   /* a new pool's workers get the program's stack sizes, as threads do */
         const uint8_t *mb = (const uint8_t *)tt_main_module->base, *oh = mb + *(const uint32_t *)(mb + 0x3C) + 24;
         bool pe64 = *(const uint16_t *)oh == 0x20B;
@@ -1188,7 +1192,8 @@ static WINAPI tp_pool *tt_CreateThreadpool(void *reserved)
         p->stack_commit = pe64 ? (SIZE_T)*(const uint64_t *)(oh + 80) : *(const uint32_t *)(oh + 76);
     }
     pthread_mutex_lock(&pools_lock);
-    if (!live_pools) live_pools = new std::vector<tp_pool *>();
+    if (!live_pools) live_pools = new (std::nothrow) std::vector<tp_pool *>();
+    if (!live_pools) { pthread_mutex_unlock(&pools_lock); delete p; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     live_pools->push_back(p);
     pthread_mutex_unlock(&pools_lock);
     return p;
@@ -1314,7 +1319,12 @@ static void close_claimed(item_owner *o, int claim)
     pthread_mutex_unlock(&o->lock);
     if (last) o->destroy(o);
 }
-static WINAPI cleanup_group *tt_CreateThreadpoolCleanupGroup(void) { return new cleanup_group(); }
+static WINAPI cleanup_group *tt_CreateThreadpoolCleanupGroup(void)
+{
+    cleanup_group *g = new (std::nothrow) cleanup_group();
+    if (!g) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    return g;
+}
 static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL cancel, void *ctx)
 {
     (void)ctx;
@@ -1479,14 +1489,21 @@ static void legacy_timer_free(void *p)
     delete q;
     if (done) { static Handle_fn se = k32<Handle_fn>("SetEvent"); se(done); }
 }
-static WINAPI HANDLE tt_CreateTimerQueue(void) { return (HANDLE)new timer_queue(); }
+static WINAPI HANDLE tt_CreateTimerQueue(void)
+{
+    timer_queue *q = new (std::nothrow) timer_queue();
+    if (!q) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    return (HANDLE)q;
+}
 static WINAPI BOOL tt_CreateTimerQueueTimer(HANDLE *out, HANDLE queue, WAITORTIMER cb, void *ctx, DWORD due, DWORD period, ULONG flags)
 {
     (void)flags;
     if (!out || !cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     timer_queue *q = queue ? (timer_queue *)queue : &default_queue;
-    legacy_timer *l = new legacy_timer{ nullptr, cb, ctx, q, false };
+    legacy_timer *l = new (std::nothrow) legacy_timer{ nullptr, cb, ctx, q, false };
+    if (!l) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     l->tp = tt_CreateThreadpoolTimer(legacy_timer_cb, l, nullptr);
+    if (!l->tp) { delete l; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     pthread_mutex_lock(&q->lock);
     if (q->deleting) {   /* a queue being deleted takes no timer (it would never go) */
         pthread_mutex_unlock(&q->lock);
@@ -1639,8 +1656,10 @@ static void WINAPI legacy_wait_cb(instance *in, void *ctx, wait_state *w, DWORD 
 static WINAPI BOOL tt_RegisterWaitForSingleObject(HANDLE *out, HANDLE h, WAITORTIMER cb, void *ctx, ULONG ms, ULONG flags)
 {
     if (!out || !cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    legacy_wait *l = new legacy_wait{ nullptr, cb, ctx };
+    legacy_wait *l = new (std::nothrow) legacy_wait{ nullptr, cb, ctx };
+    if (!l) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     l->w = tt_CreateThreadpoolWait(legacy_wait_cb, l, nullptr);
+    if (!l->w) { delete l; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     l->w->owner.legacy = l; l->w->owner.free_legacy = [](void *p) { delete (legacy_wait *)p; };
     l->w->repeat = !(flags & 0x8 /* WT_EXECUTEONLYONCE */); l->w->repeat_ms = ms;   /* before it is armed: no lock */
     HANDLE hl = (HANDLE)l;   /* before the arm: a signalled object runs the callback at once (as CreateTimerQueueTimer) */

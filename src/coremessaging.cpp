@@ -8,6 +8,7 @@
  *    and RegisterAppConstrainedChangeNotification / UnregisterAppConstrainedChangeNotification.
  */
 #include "winrt.h"
+#include <new>
 #include <pthread.h>
 #include <stdint.h>
 #include <string.h>
@@ -331,8 +332,9 @@ public:
     {
         AsyncHandlerNode *node = nullptr;
         if (handler) {
+            node = new (std::nothrow) AsyncHandlerNode{ 1, handler };
+            if (!node) return E_OUTOFMEMORY;
             handler->AddRef();
-            node = new AsyncHandlerNode{ 1, handler };
         }
         AsyncHandlerNode *to_invoke = nullptr;
         pthread_mutex_lock(&lock_);
@@ -568,8 +570,9 @@ public:
         if (!token) return E_POINTER;
         token->value = 0;
         if (!handler) return E_INVALIDARG;
+        HandlerNode *node = new (std::nothrow) HandlerNode{ 0, handler, 1 };
+        if (!node) return E_OUTOFMEMORY;
         handler->AddRef();
-        HandlerNode *node = new HandlerNode{ 0, handler, 1 };
         pthread_mutex_lock(&lock_);
         int64_t tok = next_tok_++;
         node->token = tok;
@@ -972,7 +975,8 @@ public:
         pthread_mutex_lock(&lock_);
         UINT_PTR tid = next_timer_id_++;
         pthread_mutex_unlock(&lock_);
-        DispatcherQueueTimerImpl *t = new DispatcherQueueTimerImpl(this, tid);
+        DispatcherQueueTimerImpl *t = new (std::nothrow) DispatcherQueueTimerImpl(this, tid);
+        if (!t) return E_OUTOFMEMORY;
         pthread_mutex_lock(&lock_);
         timers_.push_back(t);
         pthread_mutex_unlock(&lock_);
@@ -1018,8 +1022,9 @@ public:
         if (!token) return E_POINTER;
         token->value = 0;
         if (!handler) return E_INVALIDARG;
+        HandlerNode *node = new (std::nothrow) HandlerNode{ 0, handler, 1 };
+        if (!node) return E_OUTOFMEMORY;
         handler->AddRef();
-        HandlerNode *node = new HandlerNode{ 0, handler, 1 };
         pthread_mutex_lock(&lock_);
         int64_t tok = next_tok_++;
         node->token = tok;
@@ -1044,8 +1049,9 @@ public:
         if (!token) return E_POINTER;
         token->value = 0;
         if (!handler) return E_INVALIDARG;
+        HandlerNode *node = new (std::nothrow) HandlerNode{ 0, handler, 1 };
+        if (!node) return E_OUTOFMEMORY;
         handler->AddRef();
-        HandlerNode *node = new HandlerNode{ 0, handler, 1 };
         pthread_mutex_lock(&lock_);
         int64_t tok = next_tok_++;
         node->token = tok;
@@ -1704,7 +1710,8 @@ static WINAPI HRESULT tt_MsgBlobCreateShared(const void *data, DWORD size, void 
     *out = nullptr;
     if (size && (!data || !tt_mem_readable(data, size))) return E_INVALIDARG;
     if (size > 64u * 1024u * 1024u) return E_OUTOFMEMORY;
-    auto *b = new MsgSharedBuf();
+    auto *b = new (std::nothrow) MsgSharedBuf();
+    if (!b) return E_OUTOFMEMORY;
     if (size) b->data.assign((const BYTE *)data, (const BYTE *)data + size);
     pthread_mutex_lock(&g_msg_lock);
     g_msg_bufs.push_back(b);
@@ -1764,7 +1771,8 @@ static WINAPI HRESULT tt_MsgStringCreateShared(const WCHAR *str, DWORD cch, void
     if (cch > 32u * 1024u * 1024u) return E_OUTOFMEMORY;
     size_t bytes = (size_t)cch * sizeof(WCHAR);
     if (bytes && (!str || !tt_mem_readable(str, bytes))) return E_INVALIDARG;
-    auto *b = new MsgSharedBuf();
+    auto *b = new (std::nothrow) MsgSharedBuf();
+    if (!b) return E_OUTOFMEMORY;
     b->data.resize(bytes + sizeof(WCHAR), 0);
     if (bytes) memcpy(b->data.data(), str, bytes);
     pthread_mutex_lock(&g_msg_lock);

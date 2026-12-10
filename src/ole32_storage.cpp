@@ -446,7 +446,8 @@ public:
         *out = nullptr;
         Lock l(doc);
         if (!e.valid()) return cfb::STG_E_REVERTED;
-        Stream *s = new Stream(doc, e, mode);
+        Stream *s = new (std::nothrow) Stream(doc, e, mode);
+        if (!s) return E_OUTOFMEMORY;
         s->pos = pos;
         *out = s;
         return S_OK;
@@ -573,8 +574,8 @@ public:
         if (doc->simple && (m & STGM_CREATE)) return cfb::STG_E_INVALIDFLAG;
         uint32_t n;
         if ((hr = create_elem(name, m, cfb::T_STREAM, &n)) < 0) return hr;
-        *out = new Stream(doc, child(n), m & ~STGM_CREATE);
-        return S_OK;
+        *out = new (std::nothrow) Stream(doc, child(n), m & ~STGM_CREATE);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI OpenStream(const WCHAR *name, void *r1, DWORD m, DWORD r2, IStream **out) override
     {
@@ -592,8 +593,8 @@ public:
         cfb::Info in;
         if (vt->find(vn, nm, &n) < 0 || vt->info(n, in) < 0 || in.type != cfb::T_STREAM) return cfb::STG_E_FILENOTFOUND;
         if (doc->is_open(vt, n)) return cfb::STG_E_ACCESSDENIED;
-        *out = new Stream(doc, child(n), m);
-        return S_OK;
+        *out = new (std::nothrow) Stream(doc, child(n), m);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI CreateStorage(const WCHAR *name, DWORD m, DWORD r1, DWORD r2, IStorage **out) override
     {
@@ -607,8 +608,8 @@ public:
         if (hr < 0) return hr;
         uint32_t n;
         if ((hr = create_elem(name, m, cfb::T_STORAGE, &n)) < 0) return hr;
-        *out = new Storage(doc, child(n), m & ~STGM_CREATE, false);
-        return S_OK;
+        *out = new (std::nothrow) Storage(doc, child(n), m & ~STGM_CREATE, false);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI OpenStorage(const WCHAR *name, IStorage *priority, DWORD m, SNB exclude, DWORD r, IStorage **out) override
     {
@@ -630,7 +631,8 @@ public:
         if (doc->is_open(vt, n)) return cfb::STG_E_ACCESSDENIED;
         /* only a transacted child can open with parts left out: in direct mode that would destroy them (Windows: must be NULL) */
         if (exclude && !(m & STGM_TRANSACTED)) return cfb::STG_E_INVALIDPARAMETER;
-        Storage *s = new Storage(doc, child(n), m, false);
+        Storage *s = new (std::nothrow) Storage(doc, child(n), m, false);
+        if (!s) return E_OUTOFMEMORY;
         if (exclude) s->apply_exclude(exclude);
         *out = s;
         return S_OK;
@@ -999,9 +1001,10 @@ public:
     HRESULT WINAPI Clone(IEnumSTATSTG **out) override
     {
         if (!out) return cfb::STG_E_INVALIDPOINTER;
+        *out = nullptr;
         Lock l(stg->doc);   /* (last) */
-        *out = new StatEnum(*this);
-        return S_OK;
+        *out = new (std::nothrow) StatEnum(*this);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
 };
 IEnumSTATSTG *make_stat_enum(Storage *s) { return new StatEnum(s); }
@@ -1276,11 +1279,13 @@ static WINAPI HRESULT tt_StgCreateDocfileOnILockBytes(ILockBytes *lb, DWORD mode
     HRESULT hr = check_create_mode(mode);
     if (hr < 0) return hr;
     if (mode & STGM_DELETEONRELEASE) return cfb::STG_E_INVALIDFLAG;
-    std::unique_ptr<LockBytesBacking> b(new LockBytesBacking(lb));
+    std::unique_ptr<LockBytesBacking> b(new (std::nothrow) LockBytesBacking(lb));
+    if (!b) return E_OUTOFMEMORY;
     uint64_t n = 0;
     if ((hr = b->size(&n)) < 0) return hr;
     if (n && !(mode & (STGM_CREATE | STGM_CONVERT))) return cfb::STG_E_FILEALREADYEXISTS;
-    Doc *doc = new Doc();
+    Doc *doc = new (std::nothrow) Doc();
+    if (!doc) return E_OUTOFMEMORY;
     doc->bk = std::move(b);
     if ((hr = doc->file.create(doc->bk.get(), 3)) < 0) { doc->bk.reset(); delete doc; return hr; }
     *out = make_root(doc, mode);
@@ -1296,8 +1301,11 @@ static WINAPI HRESULT tt_StgOpenStorageOnILockBytes(ILockBytes *lb, IStorage *pr
     if (reserved) return cfb::STG_E_INVALIDPARAMETER;
     HRESULT hr = check_open_mode(mode);
     if (hr < 0) return hr;
-    Doc *doc = new Doc();
-    doc->bk.reset(new LockBytesBacking(lb));
+    Doc *doc = new (std::nothrow) Doc();
+    if (!doc) return E_OUTOFMEMORY;
+    LockBytesBacking *bk = new (std::nothrow) LockBytesBacking(lb);
+    if (!bk) { delete doc; return E_OUTOFMEMORY; }
+    doc->bk.reset(bk);
     return open_doc(doc, mode, exclude, out);
 }
 

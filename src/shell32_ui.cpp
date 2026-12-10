@@ -579,7 +579,12 @@ public:
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_Duplicate, void *, void *);
         void *dup = fn ? fn(himl_) : nullptr;
         if (!dup) return E_OUTOFMEMORY;
-        auto *c = new ImageListComImpl(dup, true);
+        auto *c = new (std::nothrow) ImageListComImpl(dup, true);
+        if (!c) {
+            auto destroy = TT_BUILTIN_FN("comctl32", ImageList_Destroy, BOOL, void *);
+            if (destroy) destroy(dup);
+            return E_OUTOFMEMORY;
+        }
         HRESULT hr = c->QueryInterface(riid, ppv);
         c->Release();
         return hr;
@@ -1382,7 +1387,8 @@ static WINAPI HRESULT tt_SHCreateFileExtractIconW(const WCHAR *pszFile, DWORD dw
     if (!pszFile || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
     wstr path;
     if (!safe_read_w(pszFile, path)) return E_INVALIDARG;
-    auto *ei = new FileExtractIconImpl(path);
+    auto *ei = new (std::nothrow) FileExtractIconImpl(path);
+    if (!ei) return E_OUTOFMEMORY;
     HRESULT hr = ei->QueryInterface(*riid, ppv);
     ei->Release();
     return hr;
@@ -1403,7 +1409,8 @@ static WINAPI HRESULT tt_SHGetImageList(int iImageList, const GUID *riid, void *
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
     void *himl = get_system_himl(iImageList);
     if (!himl) return E_INVALIDARG;
-    auto *obj = new ImageListComImpl(himl);
+    auto *obj = new (std::nothrow) ImageListComImpl(himl);
+    if (!obj) return E_OUTOFMEMORY;
     HRESULT hr = obj->QueryInterface(*riid, ppvObj);
     obj->Release();
     return hr;
@@ -1610,7 +1617,8 @@ static WINAPI HRESULT tt_SHDoDragDrop(HWND hwnd, tt::IUnknown *dtobj, IDropSourc
     if (!dtobj || !pdwEffect || !tt_mem_writable(pdwEffect, sizeof(*pdwEffect))) return E_INVALIDARG;
     IDropSource_u32 *owned = nullptr;
     if (!dsrc) {
-        owned = new DefaultDropSource();
+        owned = new (std::nothrow) DefaultDropSource();
+        if (!owned) return E_OUTOFMEMORY;
         dsrc = owned;
     }
     auto ddd = TT_BUILTIN_FN("ole32", DoDragDrop, HRESULT, tt::IUnknown *, IDropSource_u32 *, DWORD, DWORD *);
@@ -1704,8 +1712,8 @@ static WINAPI HRESULT tt_SHCreateShellFolderView(const SFV_CREATE_u32 *pcsfv, IS
     if (!pcsfv || !tt_mem_readable(pcsfv, sizeof(*pcsfv)) || pcsfv->cbSize != sizeof(SFV_CREATE_u32))
         return E_INVALIDARG;
     if (!pcsfv->pshf || !tt_mem_readable(pcsfv->pshf, sizeof(void *))) return (HRESULT)0x8000FFFF /* E_UNEXPECTED */;
-    *ppsv = new ShellFolderViewImpl(pcsfv->pshf);
-    return S_OK;
+    *ppsv = new (std::nothrow) ShellFolderViewImpl(pcsfv->pshf);
+    return *ppsv ? S_OK : E_OUTOFMEMORY;
 }
 
 static WINAPI HRESULT tt_SHCreateShellFolderViewEx(CSFV_u32 *pcsfv, IShellView_u32 **ppsv)
@@ -1715,8 +1723,8 @@ static WINAPI HRESULT tt_SHCreateShellFolderViewEx(CSFV_u32 *pcsfv, IShellView_u
     if (!pcsfv || !tt_mem_readable(pcsfv, sizeof(*pcsfv)) || (pcsfv->cbSize != 0 && pcsfv->cbSize < sizeof(CSFV_u32)))
         return E_INVALIDARG;
     if (!pcsfv->pshf || !tt_mem_readable(pcsfv->pshf, sizeof(void *))) return (HRESULT)0x8000FFFF /* E_UNEXPECTED */;
-    *ppsv = new ShellFolderViewImpl(pcsfv->pshf);
-    return S_OK;
+    *ppsv = new (std::nothrow) ShellFolderViewImpl(pcsfv->pshf);
+    return *ppsv ? S_OK : E_OUTOFMEMORY;
 }
 
 static WINAPI LRESULT tt_SHShellFolderView_Message(HWND hwndCabinet, UINT uMessage, LPARAM lParam)
@@ -1736,7 +1744,8 @@ static WINAPI HRESULT tt_SHLimitInputEdit(HWND hwndEdit, tt::IUnknown *psf)
 
 static WINAPI HANDLE tt_SHCreatePropSheetExtArray(HKEY hKey, const WCHAR *pszSubKey, UINT max_iface)
 {
-    auto *arr = new PropSheetExtArrayImpl();
+    auto *arr = new (std::nothrow) PropSheetExtArrayImpl();
+    if (!arr) return nullptr;
     auto register_arr = [&](PropSheetExtArrayImpl *a) -> HANDLE {
         tt::ScopedLock l(psxa_lock);
         psxa_live.insert(a);
@@ -1853,10 +1862,17 @@ static WINAPI HRESULT tt_SHAssocEnumHandlers(const WCHAR *pszExtra, int afFilter
         DWORD elen = 520, flen = 260;
         if (aqs(0, 2 /* ASSOCSTR_EXECUTABLE */, ext.c_str(), (const WCHAR *)u"open", exe, &elen) == S_OK && exe[0]) {
             aqs(0, 4 /* ASSOCSTR_FRIENDLYAPPNAME */, ext.c_str(), (const WCHAR *)u"open", friendly, &flen);
-            found.push_back(new AssocHandlerImpl(exe, friendly, true));
+            auto *ah = new (std::nothrow) AssocHandlerImpl(exe, friendly, true);
+            if (!ah) return E_OUTOFMEMORY;
+            found.push_back(ah);
         }
     }
-    *ppEnumHandler = new EnumAssocHandlersImpl(std::move(found));
+    auto *en = new (std::nothrow) EnumAssocHandlersImpl(std::move(found));
+    if (!en) {
+        for (auto *h : found) h->Release();
+        return E_OUTOFMEMORY;
+    }
+    *ppEnumHandler = en;
     return S_OK;
 }
 

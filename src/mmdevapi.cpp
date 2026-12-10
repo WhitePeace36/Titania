@@ -189,7 +189,8 @@ static WINAPI HRESULT tt_ActivateAudioInterfaceAsync(const WCHAR *path, const GU
 {
     if (op_out) *op_out = nullptr;
     if (!path || !iid || !handler || !op_out) return E_POINTER;
-    AsyncOp *op = new AsyncOp(path, *iid, handler);
+    AsyncOp *op = new (std::nothrow) AsyncOp(path, *iid, handler);
+    if (!op) return E_OUTOFMEMORY;
     if (params) {
         /* the activation runs later: keep a copy of the parameters (a blob, such as
          * AUDIOCLIENT_ACTIVATION_PARAMS, or a plain value) */
@@ -267,7 +268,8 @@ public:
         if (!out) return E_POINTER;
         *out = nullptr;
         if (outer) return CLASS_E_NOAGGREGATION;
-        auto *a = new AudioSesActivator();
+        auto *a = new (std::nothrow) AudioSesActivator();
+        if (!a) return E_OUTOFMEMORY;
         HRESULT hr = a->QueryInterface(iid, out);
         a->Release();
         return hr;
@@ -287,7 +289,8 @@ static WINAPI HRESULT tt_audioses_DllGetClassObject(const GUID *clsid, const GUI
     *out = nullptr;
     if (!clsid || !iid) return E_POINTER;
     if (!audioses_clsid_ok(*clsid)) return CLASS_E_CLASSNOTAVAILABLE;
-    auto *f = new AudioSesFactory();
+    auto *f = new (std::nothrow) AudioSesFactory();
+    if (!f) return E_OUTOFMEMORY;
     HRESULT hr = f->QueryInterface(*iid, out);
     f->Release();
     return hr;
@@ -391,7 +394,8 @@ static WINAPI DWORD tt_modMessage(UINT dev, UINT msg, DWORD_PTR user, DWORD_PTR 
         const MidiOpenDesc *d = (const MidiOpenDesc *)p1;
         if (!user || !d) return MMSYSERR_INVALPARAM_;
         if (dev >= api<UINT (WINAPI *)(void)>("winmm", "midiOutGetNumDevs")()) return MMSYSERR_BADDEVICEID_;
-        DrvMidi *m = new DrvMidi;
+        DrvMidi *m = new (std::nothrow) DrvMidi;
+        if (!m) return MMSYSERR_NOMEM_;
         m->desc = *d;
         m->flags = (DWORD)p2;
         /* stored before winmm's MOM_OPEN arrives: the program may send from its callback */
@@ -531,7 +535,11 @@ public:
             for (auto &h : handlers[flow]) { h.second->pin(); hs.push_back(h.second); }
         }
         if (hs.empty()) return S_OK;
-        ChangedArgs *args = new ChangedArgs(flow, role ? 1 : 0, interface_path(flow, id));
+        ChangedArgs *args = new (std::nothrow) ChangedArgs(flow, role ? 1 : 0, interface_path(flow, id));
+        if (!args) {
+            for (EvBox *b : hs) b->unpin();
+            return E_OUTOFMEMORY;
+        }
         for (EvBox *b : hs) { b->p->Invoke(nullptr, args); b->unpin(); }
         args->Release();
         return S_OK;

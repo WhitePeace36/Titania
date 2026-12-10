@@ -277,7 +277,12 @@ public:
     const ViewIids *ids;
     struct IterablePart final : Part<IIterable, View> {
         using Part::Part;
-        HRESULT WINAPI First(IIterator **v) override { if (!v) return E_POINTER; *v = new Iterator(o_); return S_OK; }
+        HRESULT WINAPI First(IIterator **v) override
+        {
+            if (!v) return E_POINTER;
+            *v = new (std::nothrow) Iterator(o_);
+            return *v ? S_OK : E_OUTOFMEMORY;
+        }
     } iterable{ this };
     explicit View(const ViewIids *i) : ids(i) {}
     ~View() { for (auto *p : items) p->Release(); }
@@ -619,10 +624,34 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IBatteryReport }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Devices.Power.BatteryReport", n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI get_ChargeRateInMilliwatts(IReferenceInt32 **v) override { if (!v) return E_POINTER; *v = rate != INT32_MIN ? new Int32Ref(rate) : nullptr; return S_OK; }
-    HRESULT WINAPI get_DesignCapacityInMilliwattHours(IReferenceInt32 **v) override { if (!v) return E_POINTER; *v = design != INT32_MIN ? new Int32Ref(design) : nullptr; return S_OK; }
-    HRESULT WINAPI get_FullChargeCapacityInMilliwattHours(IReferenceInt32 **v) override { if (!v) return E_POINTER; *v = full != INT32_MIN ? new Int32Ref(full) : nullptr; return S_OK; }
-    HRESULT WINAPI get_RemainingCapacityInMilliwattHours(IReferenceInt32 **v) override { if (!v) return E_POINTER; *v = remaining != INT32_MIN ? new Int32Ref(remaining) : nullptr; return S_OK; }
+    HRESULT WINAPI get_ChargeRateInMilliwatts(IReferenceInt32 **v) override
+    {
+        if (!v) return E_POINTER;
+        if (rate == INT32_MIN) { *v = nullptr; return S_OK; }
+        *v = new (std::nothrow) Int32Ref(rate);
+        return *v ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI get_DesignCapacityInMilliwattHours(IReferenceInt32 **v) override
+    {
+        if (!v) return E_POINTER;
+        if (design == INT32_MIN) { *v = nullptr; return S_OK; }
+        *v = new (std::nothrow) Int32Ref(design);
+        return *v ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI get_FullChargeCapacityInMilliwattHours(IReferenceInt32 **v) override
+    {
+        if (!v) return E_POINTER;
+        if (full == INT32_MIN) { *v = nullptr; return S_OK; }
+        *v = new (std::nothrow) Int32Ref(full);
+        return *v ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI get_RemainingCapacityInMilliwattHours(IReferenceInt32 **v) override
+    {
+        if (!v) return E_POINTER;
+        if (remaining == INT32_MIN) { *v = nullptr; return S_OK; }
+        *v = new (std::nothrow) Int32Ref(remaining);
+        return *v ? S_OK : E_OUTOFMEMORY;
+    }
     HRESULT WINAPI get_Status(INT32 *v) override { if (!v) return E_POINTER; *v = status; return S_OK; }
 };
 
@@ -781,7 +810,10 @@ public:
         HRESULT WINAPI get_SimpleHapticsControllers(IInspectable **v) override
         {
             if (!v) return E_POINTER;
-            *v = static_cast<IVectorView *>(new View(&vv_haptics));   /* no haptics (HID LampArray/haptic pages) */
+            *v = nullptr;
+            View *view = new (std::nothrow) View(&vv_haptics);   /* no haptics (HID LampArray/haptic pages) */
+            if (!view) return E_OUTOFMEMORY;
+            *v = static_cast<IVectorView *>(view);
             return S_OK;
         }
         HRESULT WINAPI get_NonRoamableId(HSTRING *v) override
@@ -819,7 +851,9 @@ public:
     HRESULT WINAPI get_ForceFeedbackMotors(IInspectable **v) override
     {
         if (!v) return E_POINTER;
-        View *view = new View(&vv_motor);
+        *v = nullptr;
+        View *view = new (std::nothrow) View(&vv_motor);
+        if (!view) return E_OUTOFMEMORY;
         if (IInspectable *m = dev->ff_motor()) view->items.push_back(m);
         *v = static_cast<IVectorView *>(view);
         return S_OK;

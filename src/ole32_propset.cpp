@@ -634,7 +634,10 @@ public:
     HRESULT WINAPI Clone(IEnumSTATPROPSTG_ **out) override
     {
         if (!out) return E_INVALIDARG;
-        PropEnum *e = new PropEnum(); e->items = items; e->at = at; *out = e; return S_OK;
+        *out = nullptr;
+        PropEnum *e = new (std::nothrow) PropEnum();
+        if (!e) return E_OUTOFMEMORY;
+        e->items = items; e->at = at; *out = e; return S_OK;
     }
 };
 
@@ -959,7 +962,8 @@ public:
     {
         if (!out) return E_INVALIDARG;
         tt::ScopedLock l(lock);
-        PropEnum *e = new PropEnum();
+        PropEnum *e = new (std::nothrow) PropEnum();
+        if (!e) return E_OUTOFMEMORY;
         e->items = std::make_shared<std::vector<PropEnum::Item>>();
         for (auto &p : props) {
             auto it = names.find(p.first);
@@ -1025,7 +1029,10 @@ public:
     HRESULT WINAPI Clone(IEnumSTATPROPSETSTG_ **out) override
     {
         if (!out) return E_INVALIDARG;
-        SetEnum *e = new SetEnum(); e->items = items; e->at = at; *out = e; return S_OK;
+        *out = nullptr;
+        SetEnum *e = new (std::nothrow) SetEnum();
+        if (!e) return E_OUTOFMEMORY;
+        e->items = items; e->at = at; *out = e; return S_OK;
     }
 };
 
@@ -1111,9 +1118,10 @@ public:
             }
         }
         if (hr < 0) return hr;
-        PropStg *p = new PropStg(s, sub, fmtid, flags, mode);
+        PropStg *p = new (std::nothrow) PropStg(s, sub, fmtid, flags, mode);
         s->Release();
         if (sub) sub->Release();
+        if (!p) return E_OUTOFMEMORY;
         if ((hr = p->load()) < 0 || !p->found) { p->Release(); return hr < 0 ? hr : cfb::STG_E_FILENOTFOUND; }
         *out = p;
         return S_OK;
@@ -1128,8 +1136,9 @@ public:
             IStream *s = nullptr;
             HRESULT hr = stg->OpenStream((const WCHAR *)name.c_str(), nullptr, STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, &s);
             if (hr < 0) return hr;
-            PropStg *p = new PropStg(s, nullptr, FMTID_DocSummaryInformation_, 0, STGM_READWRITE);
+            PropStg *p = new (std::nothrow) PropStg(s, nullptr, FMTID_DocSummaryInformation_, 0, STGM_READWRITE);
             s->Release();
+            if (!p) return E_OUTOFMEMORY;
             hr = p->load();
             if (hr >= 0) {
                 bool had = false;
@@ -1169,7 +1178,8 @@ public:
             if (g == FMTID_DocSummaryInformation_ && user) { s.fmtid = FMTID_UserDefinedProperties_; items->push_back(s); }
         }
         e->Release();
-        SetEnum *se = new SetEnum();
+        SetEnum *se = new (std::nothrow) SetEnum();
+        if (!se) return E_OUTOFMEMORY;
         se->items = items;
         *out = se;
         return S_OK;
@@ -1240,9 +1250,10 @@ static WINAPI HRESULT tt_StgOpenPropStg(tt::IUnknown *unk, const GUID *fmtid, DW
     IStream *s; IStorage *h;
     HRESULT hr = set_stream(unk, flags, false, &s, &h);
     if (hr < 0) return hr;
-    PropStg *p = new PropStg(s, h, *fmtid, flags & (PROPSETFLAG_NONSIMPLE | PROPSETFLAG_UNBUFFERED), STGM_READWRITE | STGM_SHARE_EXCLUSIVE);
+    PropStg *p = new (std::nothrow) PropStg(s, h, *fmtid, flags & (PROPSETFLAG_NONSIMPLE | PROPSETFLAG_UNBUFFERED), STGM_READWRITE | STGM_SHARE_EXCLUSIVE);
     s->Release();
     if (h) h->Release();
+    if (!p) return E_OUTOFMEMORY;
     if ((hr = p->load()) < 0) { p->Release(); return hr; }
     *out = static_cast<IPropertyStorage_ *>(p);
     return S_OK;

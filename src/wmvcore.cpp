@@ -1202,8 +1202,8 @@ public:
         *config = nullptr;
         tt::ScopedLock l(c_->lock);
         if (i >= c_->streams.size()) return E_INVALIDARG;
-        *config = new StreamConfig(c_->streams[i]);
-        return S_OK;
+        *config = new (std::nothrow) StreamConfig(c_->streams[i]);
+        return *config ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetStreamByNumber(WORD n, IWMStreamConfig_ **config) override
     {
@@ -1212,8 +1212,8 @@ public:
         tt::ScopedLock l(c_->lock);
         WmStream *s = c_->by_number(n);
         if (!s) return NS_E_NO_STREAM;
-        *config = new StreamConfig(*s);
-        return S_OK;
+        *config = new (std::nothrow) StreamConfig(*s);
+        return *config ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI RemoveStream(IWMStreamConfig_ *) override { return E_NOTIMPL; }
     HRESULT WINAPI RemoveStreamByNumber(WORD) override { return E_NOTIMPL; }
@@ -2439,28 +2439,28 @@ public:
 static WINAPI HRESULT tt_WMCreateSyncReader(tt::IUnknown *, DWORD, IWMSyncReader_ **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = new SyncReader;
-    return S_OK;
+    *out = new (std::nothrow) SyncReader;
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 static WINAPI HRESULT tt_WMCreateSyncReaderPriv(IWMSyncReader_ **out) { return tt_WMCreateSyncReader(nullptr, 0, out); }
 static WINAPI HRESULT tt_WMCreateReader(tt::IUnknown *, DWORD, IWMReader_ **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = new AsyncReader;
-    return S_OK;
+    *out = new (std::nothrow) AsyncReader;
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 static WINAPI HRESULT tt_WMCreateReaderPriv(IWMReader_ **out) { return tt_WMCreateReader(nullptr, 0, out); }
 static WINAPI HRESULT tt_WMCreateProfileManager(IWMProfileManager_ **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = new ProfileManager;
-    return S_OK;
+    *out = new (std::nothrow) ProfileManager;
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 static WINAPI HRESULT tt_WMCreateEditor(IWMMetadataEditor_ **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = new Editor;
-    return S_OK;
+    *out = new (std::nothrow) Editor;
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 static WINAPI HRESULT tt_WMCreateWriter(tt::IUnknown *, IWMWriter_ **out)
 {

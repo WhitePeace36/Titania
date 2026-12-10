@@ -2258,7 +2258,8 @@ static WINAPI HRESULT tt_CreateXmlReader(const GUID *riid, void **ppvObject, IMa
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
     GUID iid;
     memcpy(&iid, riid, sizeof iid);
-    XmlReaderObj *r = new XmlReaderObj(pMalloc);
+    XmlReaderObj *r = new (std::nothrow) XmlReaderObj(pMalloc);
+    if (!r) return E_OUTOFMEMORY_;
     HRESULT hr = r->QueryInterface(iid, ppvObject);
     r->Release();
     return hr;
@@ -2273,8 +2274,8 @@ static WINAPI HRESULT tt_CreateXmlReaderInputWithEncodingCodePage(tt::IUnknown *
     if (!pInputStream) return E_INVALIDARG_;
     std::u16string base;
     if (pwszBaseUri && !read_guest_wstr_xl(pwszBaseUri, base)) return E_INVALIDARG_;
-    *ppInput = new XmlReaderInputObj(pInputStream, pMalloc, nEncodingCodePage, std::u16string(), fEncodingHint, base);
-    return S_OK;
+    *ppInput = new (std::nothrow) XmlReaderInputObj(pInputStream, pMalloc, nEncodingCodePage, std::u16string(), fEncodingHint, base);
+    return *ppInput ? S_OK : E_OUTOFMEMORY_;
 }
 
 static WINAPI HRESULT tt_CreateXmlReaderInputWithEncodingName(tt::IUnknown *pInputStream, IMalloc_xl *pMalloc,
@@ -2288,8 +2289,8 @@ static WINAPI HRESULT tt_CreateXmlReaderInputWithEncodingName(tt::IUnknown *pInp
     if (pwszEncodingName && !read_guest_wstr_xl(pwszEncodingName, enc)) return E_INVALIDARG_;
     if (pwszBaseUri && !read_guest_wstr_xl(pwszBaseUri, base)) return E_INVALIDARG_;
     UINT cp = enc.empty() ? 0 : encoding_name_to_codepage(enc);
-    *ppInput = new XmlReaderInputObj(pInputStream, pMalloc, cp, enc, fEncodingHint, base);
-    return S_OK;
+    *ppInput = new (std::nothrow) XmlReaderInputObj(pInputStream, pMalloc, cp, enc, fEncodingHint, base);
+    return *ppInput ? S_OK : E_OUTOFMEMORY_;
 }
 
 static WINAPI HRESULT tt_CreateXmlWriter(const GUID *riid, void **ppvObject, IMalloc_xl *pMalloc)
@@ -2299,7 +2300,8 @@ static WINAPI HRESULT tt_CreateXmlWriter(const GUID *riid, void **ppvObject, IMa
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
     GUID iid;
     memcpy(&iid, riid, sizeof iid);
-    XmlWriterObj *w = new XmlWriterObj(pMalloc);
+    XmlWriterObj *w = new (std::nothrow) XmlWriterObj(pMalloc);
+    if (!w) return E_OUTOFMEMORY_;
     HRESULT hr = w->QueryInterface(iid, ppvObject);
     w->Release();
     return hr;
@@ -2312,8 +2314,8 @@ static WINAPI HRESULT tt_CreateXmlWriterOutputWithEncodingCodePage(tt::IUnknown 
     *ppOutput = nullptr;
     if (!pOutputStream) return E_INVALIDARG_;
     UINT cp = nEncodingCodePage ? nEncodingCodePage : 65001;
-    *ppOutput = new XmlWriterOutputObj(pOutputStream, pMalloc, cp, codepage_to_encoding_name(cp));
-    return S_OK;
+    *ppOutput = new (std::nothrow) XmlWriterOutputObj(pOutputStream, pMalloc, cp, codepage_to_encoding_name(cp));
+    return *ppOutput ? S_OK : E_OUTOFMEMORY_;
 }
 
 static WINAPI HRESULT tt_CreateXmlWriterOutputWithEncodingName(tt::IUnknown *pOutputStream, IMalloc_xl *pMalloc,
@@ -2325,8 +2327,8 @@ static WINAPI HRESULT tt_CreateXmlWriterOutputWithEncodingName(tt::IUnknown *pOu
     std::u16string enc;
     if (pwszEncodingName && !read_guest_wstr_xl(pwszEncodingName, enc)) return E_INVALIDARG_;
     UINT cp = enc.empty() ? 65001 : encoding_name_to_codepage(enc);
-    *ppOutput = new XmlWriterOutputObj(pOutputStream, pMalloc, cp, enc.empty() ? u"UTF-8" : enc);
-    return S_OK;
+    *ppOutput = new (std::nothrow) XmlWriterOutputObj(pOutputStream, pMalloc, cp, enc.empty() ? u"UTF-8" : enc);
+    return *ppOutput ? S_OK : E_OUTOFMEMORY_;
 }
 
 TT_EXPORTS("xmllite", xmllite,

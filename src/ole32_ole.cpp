@@ -271,7 +271,16 @@ public:
     }
     HRESULT WINAPI Skip(ULONG n) override { pos_ += n; if (pos_ > v_.size()) { pos_ = v_.size(); return S_FALSE; } return S_OK; }
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
-    HRESULT WINAPI Clone(IEnumOLEVERB_ **out) override { if (!out) return E_POINTER_; VerbEnum *e = new VerbEnum(v_); e->pos_ = pos_; *out = e; return S_OK; }
+    HRESULT WINAPI Clone(IEnumOLEVERB_ **out) override
+    {
+        if (!out) return E_POINTER_;
+        *out = nullptr;
+        VerbEnum *e = new (std::nothrow) VerbEnum(v_);
+        if (!e) return E_OUTOFMEMORY_;
+        e->pos_ = pos_;
+        *out = e;
+        return S_OK;
+    }
 };
 }
 static WINAPI HRESULT tt_OleRegEnumVerbs(const GUID *clsid, IEnumOLEVERB_ **out)
@@ -548,7 +557,16 @@ public:
     }
     HRESULT WINAPI Skip(ULONG n) override { pos_ += n; if (pos_ > v_.size()) { pos_ = v_.size(); return S_FALSE; } return S_OK; }
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
-    HRESULT WINAPI Clone(IEnumSTATDATA_ **out) override { if (!out) return E_POINTER_; StatEnum *e = new StatEnum(v_); e->pos_ = pos_; *out = e; return S_OK; }
+    HRESULT WINAPI Clone(IEnumSTATDATA_ **out) override
+    {
+        if (!out) return E_POINTER_;
+        *out = nullptr;
+        StatEnum *e = new (std::nothrow) StatEnum(v_);
+        if (!e) return E_OUTOFMEMORY_;
+        e->pos_ = pos_;
+        *out = e;
+        return S_OK;
+    }
 };
 constexpr DWORD ADVF_NODATA = 1, ADVF_PRIMEFIRST = 2, ADVF_ONLYONCE = 4;
 class DataAdviseHolder final : public tt::Com<DataAdviseHolder, IDataAdviseHolder_> {
@@ -586,7 +604,12 @@ public:
         for (size_t i = 0; i < s_.size(); i++) if (s_[i].dwConnection == conn) { IAdviseSink_ *k = s_[i].pAdvSink; s_.erase(s_.begin() + (long)i); k->Release(); return S_OK; }
         return OLE_E_NOCONNECTION;
     }
-    HRESULT WINAPI EnumAdvise(IEnumSTATDATA_ **out) override { if (!out) return E_INVALIDARG_; *out = new StatEnum(s_); return S_OK; }
+    HRESULT WINAPI EnumAdvise(IEnumSTATDATA_ **out) override
+    {
+        if (!out) return E_INVALIDARG_;
+        *out = new (std::nothrow) StatEnum(s_);
+        return *out ? S_OK : E_OUTOFMEMORY_;
+    }
     HRESULT WINAPI SendOnDataChange(IDataObject_ *data, DWORD reserved, DWORD advf) override
     {
         (void)reserved; (void)advf;
@@ -622,14 +645,29 @@ public:
         for (size_t i = 0; i < s_.size(); i++) if (s_[i].dwConnection == conn) { IAdviseSink_ *k = s_[i].pAdvSink; s_.erase(s_.begin() + (long)i); k->Release(); return S_OK; }
         return OLE_E_NOCONNECTION;
     }
-    HRESULT WINAPI EnumAdvise(IEnumSTATDATA_ **out) override { if (!out) return E_INVALIDARG_; *out = new StatEnum(s_); return S_OK; }
+    HRESULT WINAPI EnumAdvise(IEnumSTATDATA_ **out) override
+    {
+        if (!out) return E_INVALIDARG_;
+        *out = new (std::nothrow) StatEnum(s_);
+        return *out ? S_OK : E_OUTOFMEMORY_;
+    }
     HRESULT WINAPI SendOnRename(void *mk) override { if (!mk) return E_INVALIDARG_; each([&](IAdviseSink_ *k) { k->OnRename(mk); }); return S_OK; }
     HRESULT WINAPI SendOnSave() override { each([](IAdviseSink_ *k) { k->OnSave(); }); return S_OK; }
     HRESULT WINAPI SendOnClose() override { each([](IAdviseSink_ *k) { k->OnClose(); }); return S_OK; }
 };
 }
-static WINAPI HRESULT tt_CreateDataAdviseHolder(IDataAdviseHolder_ **out) { if (!out) return E_INVALIDARG_; *out = new DataAdviseHolder(); return S_OK; }
-static WINAPI HRESULT tt_CreateOleAdviseHolder(IOleAdviseHolder_ **out) { if (!out) return E_INVALIDARG_; *out = new OleAdviseHolder(); return S_OK; }
+static WINAPI HRESULT tt_CreateDataAdviseHolder(IDataAdviseHolder_ **out)
+{
+    if (!out) return E_INVALIDARG_;
+    *out = new (std::nothrow) DataAdviseHolder();
+    return *out ? S_OK : E_OUTOFMEMORY_;
+}
+static WINAPI HRESULT tt_CreateOleAdviseHolder(IOleAdviseHolder_ **out)
+{
+    if (!out) return E_INVALIDARG_;
+    *out = new (std::nothrow) OleAdviseHolder();
+    return *out ? S_OK : E_OUTOFMEMORY_;
+}
 
 /* ------------------------------------------------------------------ in-place menus, accelerators */
 namespace {

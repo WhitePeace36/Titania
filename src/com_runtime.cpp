@@ -18,6 +18,7 @@
  */
 #include "sxs_com.h"
 #include "titania.h"
+#include <new>
 #include "com.h"
 #include "orpc.h"
 #include "com_server.h"
@@ -611,7 +612,12 @@ public:
     }
     HRESULT WINAPI Skip(ULONG n) override { size_t left = items_.size() - pos_; if (n > left) { pos_ = items_.size(); return S_FALSE; } pos_ += n; return S_OK; }
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
-    HRESULT WINAPI Clone(IEnumMoniker **out) override { if (!out) return E_INVALIDARG; *out = new MonikerEnum(items_, pos_); return S_OK; }
+    HRESULT WINAPI Clone(IEnumMoniker **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = new (std::nothrow) MonikerEnum(items_, pos_);
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
 };
 
 /* a moniker's display name (CoTaskMem, or null when it has none) */
@@ -877,9 +883,9 @@ public:
         pthread_mutex_lock(&rot_lock);
         for (rot_entry &e : rot) if (!e.revoked && e.name) { e.in_use++; names.push_back(e.name); pinned.push_back(e.cookie); }
         pthread_mutex_unlock(&rot_lock);
-        *out = new MonikerEnum(names);                      /* AddRefs each name outside rot_lock while entries are pinned */
+        *out = new (std::nothrow) MonikerEnum(names);       /* AddRefs each name outside rot_lock while entries are pinned */
         rot_unpin(pinned);
-        return S_OK;
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
 };
 RunningObjectTable the_rot;
@@ -951,7 +957,12 @@ public:
     }
     HRESULT WINAPI Skip(ULONG n) override { size_t left = items_.size() - pos_; if (n > left) { pos_ = items_.size(); return S_FALSE; } pos_ += n; return S_OK; }
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
-    HRESULT WINAPI Clone(IEnumString **out) override { if (!out) return E_INVALIDARG; *out = new StringEnum(items_, pos_); return S_OK; }
+    HRESULT WINAPI Clone(IEnumString **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = new (std::nothrow) StringEnum(items_, pos_);
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
 };
 
 class BindCtx final : public tt::Com<BindCtx, IBindCtx> {
@@ -1074,12 +1085,13 @@ public:
     HRESULT WINAPI EnumObjectParam(IEnumString **out) override
     {
         if (!out) return E_POINTER;
+        *out = nullptr;
         std::vector<WCHAR *> keys;
         pthread_mutex_lock(&lock_);
         for (param &p : params_) if (!p.revoked) keys.push_back(p.key);
-        *out = new StringEnum(keys, 0);
+        *out = new (std::nothrow) StringEnum(keys, 0);
         pthread_mutex_unlock(&lock_);
-        return S_OK;
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI RevokeObjectParam(WCHAR *key) override
     {
@@ -1110,8 +1122,8 @@ static WINAPI HRESULT tt_CreateBindCtx(DWORD reserved, IBindCtx **out)
     if (!out) return E_INVALIDARG;
     *out = nullptr;
     if (reserved) return E_INVALIDARG;
-    *out = new BindCtx();
-    return S_OK;
+    *out = new (std::nothrow) BindCtx();
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 
 TT_EXPORTS("oleaut32", com_active, TT_X(RegisterActiveObject), TT_X(RevokeActiveObject), TT_X(GetActiveObject))

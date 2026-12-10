@@ -40,6 +40,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
+#include <new>
 
 extern void *tt_ntdll_rtl_user_thread_start(void);   /* loader.cpp */
 int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struct timespec *birth);   /* file.cpp */
@@ -1224,7 +1225,10 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
     ULONG fixed;
     switch (cls) { case 1: fixed = 64; break; case 2: fixed = 68; break; case 3: fixed = 94; break; case 12: fixed = 12; break; case 37: fixed = 104; break; case 38: fixed = 80; break; default: return io->Status = ST_INVALID_INFO_CLASS; }
     tt::ScopedLock l(dir_lock);
-    if (!dirs) dirs = new std::unordered_map<HANDLE, dir_cursor>();
+    if (!dirs) {
+        dirs = new (std::nothrow) std::unordered_map<HANDLE, dir_cursor>();
+        if (!dirs) return io->Status = ST_NO_MEMORY;
+    }
     dir_cursor &c = (*dirs)[tt_handle_untag(h)];   /* (bug: h|1 got a second cursor and started over) */
     bool first = !c.started;
     if (!c.started || restart) {
@@ -4055,7 +4059,8 @@ static WINAPI void tt_RtlFreeAnsiString(ANSI_STRING_ *s) { if (s && s->Buffer) {
 static WINAPI void tt_RtlInitAnsiString(ANSI_STRING_ *s, const char *src)
 {
     if (!s) return;
-    size_t n = src ? strlen(src) : 0;
+    size_t n = 0;
+    if (src) tt_safe_strnlen(src, 1, 0xFFFE, &n);
     s->Length = (USHORT)n; s->MaximumLength = (USHORT)(src ? n + 1 : 0); s->Buffer = (char *)src;
 }
 static WINAPI BOOLEAN tt_RtlCreateUnicodeString(UNICODE_STRING *s, const WCHAR *src)

@@ -1345,7 +1345,9 @@ struct FontFamilyObj final : tt::Com<FontFamilyObj, IDWriteFontFamily1> {
     HRESULT WINAPI GetMatchingFonts(int weight, int stretch, int style, IDWriteFontList **out) override
     {
         if (!out) return E_INVALIDARG;
-        auto *l = new FontListObj();
+        *out = NULL;
+        auto *l = new (std::nothrow) FontListObj();
+        if (!l) return E_OUTOFMEMORY;
         coll->AddRef(); l->coll = tt::ComPtr<IDWriteFontCollection>(coll.get()); l->data = data;
         /* best matches first */
         std::vector<std::pair<int64_t, int>> scored;
@@ -1477,7 +1479,8 @@ struct Collection final : tt::Com<Collection, IDWriteFontCollection1> {
         if (!family) return E_INVALIDARG;
         *family = NULL;
         if (i >= data->families.size()) return E_INVALIDARG;
-        auto *f = new FontFamilyObj();
+        auto *f = new (std::nothrow) FontFamilyObj();
+        if (!f) return E_OUTOFMEMORY;
         AddRef(); f->coll = tt::ComPtr<IDWriteFontCollection>(this); f->data = data; f->family = (int)i; f->fonts = data->families[i].fonts;
         *family = f;
         return S_OK;
@@ -1848,7 +1851,8 @@ struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
                     auto fd = open_face_memory(std::move(copy), 0);
                     if (fd) {
                         uint32_t id = gdi_mem_loader.add(data);
-                        auto *ff = new FontFile();
+                        auto *ff = new (std::nothrow) FontFile();
+                        if (!ff) return E_OUTOFMEMORY;
                         ff->key.resize(sizeof id);
                         memcpy(ff->key.data(), &id, sizeof id);
                         ff->loader = tt::ComPtr<IDWriteFontFileLoader>(&gdi_mem_loader);
@@ -1866,7 +1870,8 @@ struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
     {
         if (!t) return E_INVALIDARG;
         *t = NULL;
-        auto *rt = new BitmapRenderTarget();
+        auto *rt = new (std::nothrow) BitmapRenderTarget();
+        if (!rt) return E_OUTOFMEMORY;
         HRESULT hr = rt->init(dc, w, h);
         if (FAILED(hr)) { rt->Release(); return hr; }
         *t = static_cast<IDWriteBitmapRenderTarget *>(rt);
@@ -1992,7 +1997,8 @@ struct Factory final : tt::Com<Factory, IDWriteFactory3> {
         HRESULT hr = l->CreateEnumeratorFromKey(this, key, size, &en);
         l->Release();
         if (hr || !en) return hr ? hr : E_FAIL;
-        auto *data = new CollectionData();
+        auto *data = new (std::nothrow) CollectionData();
+        if (!data) { en->Release(); return E_OUTOFMEMORY; }
         BOOL more = FALSE;
         while (!en->MoveNext(&more) && more) {
             IDWriteFontFile *file = NULL;
@@ -2023,7 +2029,8 @@ struct Factory final : tt::Com<Factory, IDWriteFactory3> {
         }
         en->Release();
         data->group();
-        auto *c = new Collection();
+        auto *c = new (std::nothrow) Collection();
+        if (!c) { delete data; return E_OUTOFMEMORY; }
         c->data = data; c->owned = true;
         *out = c;
         return S_OK;
@@ -2122,7 +2129,12 @@ struct Factory final : tt::Com<Factory, IDWriteFactory3> {
         auto ff = as_font_file(files[0]);
         return make_face(files[0], ff ? ff->unix_path : std::string(), index, sims, face);
     }
-    HRESULT WINAPI CreateRenderingParams(IDWriteRenderingParams **p) override { if (!p) return E_INVALIDARG; *p = new RenderingParams(); return S_OK; }
+    HRESULT WINAPI CreateRenderingParams(IDWriteRenderingParams **p) override
+    {
+        if (!p) return E_INVALIDARG;
+        *p = new (std::nothrow) RenderingParams();
+        return *p ? S_OK : E_OUTOFMEMORY;
+    }
     HRESULT WINAPI CreateMonitorRenderingParams(void *monitor, IDWriteRenderingParams **p) override { (void)monitor; return CreateRenderingParams(p); }
     HRESULT WINAPI CreateCustomRenderingParams(FLOAT gamma, FLOAT contrast, FLOAT cleartype, int geometry, int mode, IDWriteRenderingParams **p) override
     { return custom_params(gamma, contrast, 1.0f, cleartype, geometry, mode, 0, 6, p); }
@@ -2148,7 +2160,13 @@ struct Factory final : tt::Com<Factory, IDWriteFactory3> {
     HRESULT WINAPI CreateTextFormat(const WCHAR *family, IDWriteFontCollection *c, int weight, int style, int stretch, FLOAT size, const WCHAR *locale, void **f) override
     { return dwrite_create_text_format(family, c, weight, style, stretch, size, locale, f); }
     HRESULT WINAPI CreateTypography(void **t) override { return dwrite_create_typography(t); }
-    HRESULT WINAPI GetGdiInterop(IDWriteGdiInterop **g) override { if (!g) return E_INVALIDARG; get_system_coll(); *g = new GdiInterop(); return S_OK; }
+    HRESULT WINAPI GetGdiInterop(IDWriteGdiInterop **g) override
+    {
+        if (!g) return E_INVALIDARG;
+        get_system_coll();
+        *g = new (std::nothrow) GdiInterop();
+        return *g ? S_OK : E_OUTOFMEMORY;
+    }
     HRESULT WINAPI CreateTextLayout(const WCHAR *s, UINT32 len, void *format, FLOAT w, FLOAT h, void **l) override
     { return dwrite_create_text_layout(s, len, format, w, h, 0, 1.0f, NULL, l); }
     HRESULT WINAPI CreateGdiCompatibleTextLayout(const WCHAR *s, UINT32 len, void *format, FLOAT w, FLOAT h, FLOAT ppd, const DWRITE_MATRIX_ *t, BOOL natural, void **l) override
@@ -2457,7 +2475,8 @@ static WINAPI HRESULT tt_DWriteCreateFactory(int type, const GUID *iid, void **o
     *out = NULL;
     if ((type != 0 && type != 1) || !iid) return E_INVALIDARG;
     get_system_coll();
-    Factory *f = new Factory();
+    Factory *f = new (std::nothrow) Factory();
+    if (!f) return E_OUTOFMEMORY;
     HRESULT hr = f->QueryInterface(*iid, out);
     f->Release();
     return hr;

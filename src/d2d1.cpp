@@ -35,7 +35,12 @@ HRESULT WINAPI Factory::QueryInterface(const GUID &iid, void **out)
     if (!out) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid) { *out = nullptr; return E_POINTER; }
-    if (*piid == IID_ID2D1Multithread) { *out = static_cast<ID2D1Multithread *>(new Multithread(this)); return S_OK; }
+    if (*piid == IID_ID2D1Multithread) {
+        auto *mt = new (std::nothrow) Multithread(this);
+        if (!mt) { *out = nullptr; return E_OUTOFMEMORY; }
+        *out = static_cast<ID2D1Multithread *>(mt);
+        return S_OK;
+    }
     return qi(*piid, out, { &IID_ID2D1Factory, &IID_ID2D1Factory1, &IID_ID2D1Factory2 });
 }
 
@@ -519,7 +524,9 @@ StateBlock *state_block_of(ID2D1DrawingStateBlock *b)
 HRESULT WINAPI Factory::CreateDrawingStateBlock(const D2D1_DRAWING_STATE_DESCRIPTION *d, IDWriteRenderingParams *p, ID2D1DrawingStateBlock **out)
 {
     if (!out) return E_POINTER;
-    auto *s = new StateBlock(this);
+    *out = nullptr;
+    auto *s = new (std::nothrow) StateBlock(this);
+    if (!s) return E_OUTOFMEMORY;
     s->SetDescription(d);
     s->SetTextRenderingParams(p);
     *out = s;
@@ -528,7 +535,9 @@ HRESULT WINAPI Factory::CreateDrawingStateBlock(const D2D1_DRAWING_STATE_DESCRIP
 HRESULT WINAPI Factory::CreateDrawingStateBlock1(const D2D1_DRAWING_STATE_DESCRIPTION1 *d, IDWriteRenderingParams *p, ID2D1DrawingStateBlock1 **out)
 {
     if (!out) return E_POINTER;
-    auto *s = new StateBlock(this);
+    *out = nullptr;
+    auto *s = new (std::nothrow) StateBlock(this);
+    if (!s) return E_OUTOFMEMORY;
     s->SetDescription1(d);
     s->SetTextRenderingParams(p);
     *out = s;
@@ -545,7 +554,8 @@ static WINAPI HRESULT tt_D2D1CreateFactory(UINT32 type, const GUID *iid, const D
     if (!out) return E_INVALIDARG;
     *out = nullptr;
     if (!iid || type > D2D1_FACTORY_TYPE_MULTI_THREADED) return E_INVALIDARG;
-    auto *f = new Factory(type == D2D1_FACTORY_TYPE_MULTI_THREADED);
+    auto *f = new (std::nothrow) Factory(type == D2D1_FACTORY_TYPE_MULTI_THREADED);
+    if (!f) return E_OUTOFMEMORY;
     HRESULT hr = f->QueryInterface(*iid, out);
     f->Release();
     return hr;
@@ -556,7 +566,8 @@ static WINAPI HRESULT tt_D2D1CreateDevice(tt::IUnknown *dxgi_device, const D2D1_
     *out = nullptr;
     if (!dxgi_device) return E_INVALIDARG;
     if (props && props->threadingMode > 1) return E_INVALIDARG;
-    auto *f = new Factory(props && props->threadingMode == 1);
+    auto *f = new (std::nothrow) Factory(props && props->threadingMode == 1);
+    if (!f) return E_OUTOFMEMORY;
     HRESULT hr = f->CreateDevice(dxgi_device, out);
     f->Release();
     return hr;

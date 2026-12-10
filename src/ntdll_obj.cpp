@@ -1134,7 +1134,8 @@ static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK ac
     }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) { dyn_ns_release_handle(dyn_link_id, false); return ST_NO_MEMORY; }
-    symlink_obj *so = new symlink_obj{ std::move(final_target), dyn_link_id };
+    symlink_obj *so = new (std::nothrow) symlink_obj{ std::move(final_target), dyn_link_id };
+    if (!so) { tt_object_release(o); dyn_ns_release_handle(dyn_link_id, false); return ST_NO_MEMORY; }
     o->u.custom.kind = SYMLINK_KIND; o->u.custom.data = so; o->u.custom.destroy = symlink_destroy;
     HANDLE h = tt_handle_alloc_access(o, map_symlink_access(access));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
@@ -1329,7 +1330,8 @@ static WINAPI NTSTATUS tt_NtOpenSymbolicLinkObject(HANDLE *out, ACCESS_MASK acce
     }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) { dyn_ns_release_handle(dyn_link_id, false); return ST_NO_MEMORY; }
-    symlink_obj *so = new symlink_obj{ std::move(target), dyn_link_id };
+    symlink_obj *so = new (std::nothrow) symlink_obj{ std::move(target), dyn_link_id };
+    if (!so) { tt_object_release(o); dyn_ns_release_handle(dyn_link_id, false); return ST_NO_MEMORY; }
     o->u.custom.kind = SYMLINK_KIND; o->u.custom.data = so; o->u.custom.destroy = symlink_destroy;
     HANDLE h = tt_handle_alloc_access(o, map_symlink_access(access));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
@@ -2098,8 +2100,10 @@ static WINAPI NTSTATUS tt_NtCreateKeyedEvent(HANDLE *out, ACCESS_MASK access, co
     char *cn = u ? tt_pns_translate(u, &err) : NULL;   /* the key every named object has (shobj.cpp) */
     if (err) return ST_OBJECT_PATH_NOT_FOUND;
     const char *name = cn ? cn : u.c_str();
-    keyed_event *k = new keyed_event();
+    keyed_event *k = new (std::nothrow) keyed_event();
+    if (!k) { free(cn); return ST_NO_MEMORY; }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) { delete k; free(cn); return ST_NO_MEMORY; }
     o->u.custom.kind = KEYED_KIND; o->u.custom.data = k; o->u.custom.destroy = keyed_destroy;
     DWORD rights = keyed_rights(access);
     if (name) {
@@ -2339,8 +2343,10 @@ static WINAPI NTSTATUS tt_NtOpenSession(HANDLE *out, ACCESS_MASK access, const O
 
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return ST_NO_MEMORY;
+    SessionObj *so = new (std::nothrow) SessionObj{ std::move(n), 0, 0 };
+    if (!so) { tt_object_release(o); return ST_NO_MEMORY; }
     o->u.custom.kind = SESSION_KIND;
-    o->u.custom.data = new SessionObj{ std::move(n), 0, 0 };
+    o->u.custom.data = so;
     o->u.custom.destroy = session_destroy;
     HANDLE h = tt_handle_alloc_access(o, map_session_access(access));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
@@ -2415,8 +2421,14 @@ static WINAPI NTSTATUS tt_NtAcquireProcessActivityReference(HANDLE *out, HANDLE 
         if (target_proc) tt_object_release(target_proc);
         return ST_NO_MEMORY;
     }
+    PactObj *po = new (std::nothrow) PactObj{ target_proc, activity_type };
+    if (!po) {
+        tt_object_release(o);
+        if (target_proc) tt_object_release(target_proc);
+        return ST_NO_MEMORY;
+    }
     o->u.custom.kind = PACT_KIND;
-    o->u.custom.data = new PactObj{ target_proc, activity_type };
+    o->u.custom.data = po;
     o->u.custom.destroy = pact_destroy;
     HANDLE h = tt_handle_alloc_access(o, 0x001F0001u);
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }

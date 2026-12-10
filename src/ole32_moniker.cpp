@@ -380,7 +380,8 @@ public:
                 if (k == ustr::npos) { base.clear(); break; }
                 base.resize(k);
             }
-            FileMoniker *m = new FileMoniker();
+            FileMoniker *m = new (std::nothrow) FileMoniker();
+            if (!m) return E_OUTOFMEMORY;
             m->anti = anti;
             m->path = base.empty() ? r->path : (r->path.size() && r->path[0] == u'\\') ? r->path : base + u"\\" + r->path;
             if (r->path.size() > 1 && r->path[1] == u':') m->path = r->path;
@@ -596,7 +597,9 @@ public:
     HRESULT WINAPI Clone(IEnumMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
-        MonikerEnum *e = new MonikerEnum();
+        *out = nullptr;
+        MonikerEnum *e = new (std::nothrow) MonikerEnum();
+        if (!e) return E_OUTOFMEMORY;
         for (IMoniker *m : list) { m->AddRef(); e->list.push_back(m); }
         e->at = at;
         *out = e;
@@ -692,7 +695,9 @@ public:
     HRESULT WINAPI Enum(BOOL forward, IEnumMoniker **out) override
     {
         if (!out) return E_INVALIDARG;
-        MonikerEnum *e = new MonikerEnum();
+        *out = nullptr;
+        MonikerEnum *e = new (std::nothrow) MonikerEnum();
+        if (!e) return E_OUTOFMEMORY;
         for (size_t i = 0; i < parts.size(); i++) { IMoniker *m = parts[forward ? i : parts.size() - 1 - i]; m->AddRef(); e->list.push_back(m); }
         *out = e;
         return S_OK;
@@ -847,7 +852,8 @@ static WINAPI HRESULT tt_CreateFileMoniker(const WCHAR *path, IMoniker **out)
     if (!out) return E_INVALIDARG;
     *out = nullptr;
     if (!path) return MK_E_SYNTAX;
-    FileMoniker *m = new FileMoniker();
+    FileMoniker *m = new (std::nothrow) FileMoniker();
+    if (!m) return E_OUTOFMEMORY;
     ustr p = wz(path);
     /* leading "..\" become the anti count */
     while (p.size() >= 3 && p[0] == u'.' && p[1] == u'.' && (p[2] == u'\\' || p[2] == u'/')) { m->anti++; p.erase(0, 3); }
@@ -861,7 +867,8 @@ static WINAPI HRESULT tt_CreateItemMoniker(const WCHAR *delim, const WCHAR *item
     if (!out) return E_INVALIDARG;
     *out = nullptr;
     if (!item) return E_INVALIDARG;
-    ItemMoniker *m = new ItemMoniker();
+    ItemMoniker *m = new (std::nothrow) ItemMoniker();
+    if (!m) return E_OUTOFMEMORY;
     m->delim = wz(delim); m->item = wz(item);
     *out = m;
     return S_OK;
@@ -949,8 +956,8 @@ public:
 static WINAPI HRESULT tt_CreatePointerMoniker(tt::IUnknown *obj, IMoniker **out)
 {
     if (!out) return E_POINTER;
-    *out = new PointerMoniker(obj);
-    return S_OK;
+    *out = new (std::nothrow) PointerMoniker(obj);
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 
 static WINAPI HRESULT tt_CreateGenericComposite(IMoniker *first, IMoniker *rest, IMoniker **out)
@@ -1061,12 +1068,14 @@ static WINAPI HRESULT tt_MkParseDisplayName(IBindCtx *bc, const WCHAR *name, ULO
     size_t at = path.size();
     if (at == s.size()) { *eaten = (ULONG)at; *out = m; return S_OK; }
     /* each "!item" is an item moniker; one composite of all parts (linear in the string) */
-    CompositeMoniker *comp = new CompositeMoniker();
+    CompositeMoniker *comp = new (std::nothrow) CompositeMoniker();
+    if (!comp) { m->Release(); return E_OUTOFMEMORY; }
     comp->parts.push_back(m);
     while (at < s.size()) {
         size_t e = s.find(u'!', at + 1);
         if (e == ustr::npos) e = s.size();
-        ItemMoniker *it = new ItemMoniker();
+        ItemMoniker *it = new (std::nothrow) ItemMoniker();
+        if (!it) { comp->Release(); return E_OUTOFMEMORY; }
         it->delim = u"!"; it->item = s.substr(at + 1, e - at - 1);
         comp->parts.push_back(it);
         at = e;

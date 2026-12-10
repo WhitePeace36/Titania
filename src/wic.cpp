@@ -722,7 +722,13 @@ public:
             if (writer || (wr && readers)) return WINCODEC_ERR_ALREADYLOCKED;
             if (wr) writer = true; else readers++;
         }
-        *out = new BitmapLock(this, r, wr);
+        BitmapLock *lk = new (std::nothrow) BitmapLock(this, r, wr);
+        if (!lk) {
+            tt::ScopedLock l(lock);
+            if (wr) writer = false; else readers--;
+            return E_OUTOFMEMORY;
+        }
+        *out = lk;
         return S_OK;
     }
     HRESULT WINAPI SetPalette(IWICPalette_ *p) override
@@ -1342,7 +1348,9 @@ public:
     HRESULT WINAPI Clone(IEnumUnknown_ **out) override
     {
         if (!out) return E_INVALIDARG;
-        EnumUnknown *e = new EnumUnknown();
+        *out = nullptr;
+        EnumUnknown *e = new (std::nothrow) EnumUnknown();
+        if (!e) return E_OUTOFMEMORY;
         for (auto *u : items) { u->AddRef(); e->items.push_back(u); }
         e->pos = pos; *out = e;
         return S_OK;
@@ -1546,12 +1554,12 @@ public:
     }
     HRESULT WINAPI CreatePalette(IWICPalette_ **p) override { return wic_create_palette(p); }
     HRESULT WINAPI CreateFormatConverter(IWICFormatConverter_ **c) override { return wic_create_converter(c); }
-    HRESULT WINAPI CreateBitmapScaler(IWICBitmapScaler_ **s) override { if (!s) return E_INVALIDARG; *s = new Scaler(); return S_OK; }
-    HRESULT WINAPI CreateBitmapClipper(IWICBitmapClipper_ **c) override { if (!c) return E_INVALIDARG; *c = new Clipper(); return S_OK; }
-    HRESULT WINAPI CreateBitmapFlipRotator(IWICBitmapFlipRotator_ **f) override { if (!f) return E_INVALIDARG; *f = new FlipRotator(); return S_OK; }
+    HRESULT WINAPI CreateBitmapScaler(IWICBitmapScaler_ **s) override { if (!s) return E_INVALIDARG; *s = new (std::nothrow) Scaler(); return *s ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI CreateBitmapClipper(IWICBitmapClipper_ **c) override { if (!c) return E_INVALIDARG; *c = new (std::nothrow) Clipper(); return *c ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI CreateBitmapFlipRotator(IWICBitmapFlipRotator_ **f) override { if (!f) return E_INVALIDARG; *f = new (std::nothrow) FlipRotator(); return *f ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI CreateStream(IWICStream_ **s) override { return wic_create_stream(s); }
     HRESULT WINAPI CreateColorContext(IWICColorContext_ **c) override { return wic_create_color_context(c); }
-    HRESULT WINAPI CreateColorTransformer(IWICColorTransform_ **t) override { if (!t) return E_INVALIDARG; *t = new ColorTransform(); return S_OK; }
+    HRESULT WINAPI CreateColorTransformer(IWICColorTransform_ **t) override { if (!t) return E_INVALIDARG; *t = new (std::nothrow) ColorTransform(); return *t ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI CreateBitmap(UINT w, UINT h, const GUID *fmt, DWORD opt, IWICBitmap_ **b) override
     {
         if (!fmt || !b) return E_INVALIDARG;
