@@ -80,6 +80,14 @@ struct IPersistStream_ : tt::IUnknown {
 
 } // namespace tt_shelllink_com
 
+struct IShellLinkDataList_ : tt::IUnknown {
+    virtual HRESULT WINAPI AddDataBlock(void *block) = 0;
+    virtual HRESULT WINAPI CopyDataBlock(DWORD sig, void **block) = 0;
+    virtual HRESULT WINAPI RemoveDataBlock(DWORD sig) = 0;
+    virtual HRESULT WINAPI GetFlags(DWORD *flags) = 0;
+    virtual HRESULT WINAPI SetFlags(DWORD flags) = 0;
+};
+
 namespace {
 using namespace tt_shelllink_com;
 
@@ -169,14 +177,6 @@ void to_a(char *dst, int cch, const tt_wstr &s)
     }
     dst[cch - 1] = 0;
 }
-
-struct IShellLinkDataList_ : tt::IUnknown {
-    virtual HRESULT WINAPI AddDataBlock(void *block) = 0;
-    virtual HRESULT WINAPI CopyDataBlock(DWORD sig, void **block) = 0;
-    virtual HRESULT WINAPI RemoveDataBlock(DWORD sig) = 0;
-    virtual HRESULT WINAPI GetFlags(DWORD *flags) = 0;
-    virtual HRESULT WINAPI SetFlags(DWORD flags) = 0;
-};
 
 class ShellLink;
 /* tear-off base: identity and reference count are the link's */
