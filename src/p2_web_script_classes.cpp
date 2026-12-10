@@ -9144,12 +9144,119 @@ public:
     }
 };
 
+struct ScriptHostState {
+    LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    GuestRef<IActiveScript_> *engine = nullptr;
+    GuestRef<IActiveScriptParse_> *parse = nullptr;
+    std::vector<std::pair<std::u16string, GuestRef<IUnknown> *>> items;
+
+    void addref() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    void release()
+    {
+        if (__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL) == 0) {
+            set_engine(nullptr, nullptr);
+            clear_items();
+            pthread_mutex_destroy(&mu_);
+            delete this;
+        }
+    }
+    void clear_items()
+    {
+        std::vector<std::pair<std::u16string, GuestRef<IUnknown> *>> old;
+        pthread_mutex_lock(&mu_);
+        old.swap(items);
+        pthread_mutex_unlock(&mu_);
+        for (auto &kv : old) if (kv.second) kv.second->drop();
+    }
+    void set_engine(IActiveScript_ *e, IActiveScriptParse_ *p)
+    {
+        GuestRef<IActiveScript_> *ne = nullptr;
+        if (e) { ne = new (std::nothrow) GuestRef<IActiveScript_>(e); if (ne) e->AddRef(); }
+        GuestRef<IActiveScriptParse_> *np = nullptr;
+        if (p) { np = new (std::nothrow) GuestRef<IActiveScriptParse_>(p); if (np) p->AddRef(); }
+        GuestRef<IActiveScript_> *oe = nullptr;
+        GuestRef<IActiveScriptParse_> *op = nullptr;
+        pthread_mutex_lock(&mu_);
+        oe = engine; engine = ne;
+        op = parse; parse = np;
+        pthread_mutex_unlock(&mu_);
+        if (op) op->drop();
+        if (oe) oe->drop();
+    }
+    IActiveScript_ *get_engine()
+    {
+        GuestRef<IActiveScript_> *g = nullptr;
+        pthread_mutex_lock(&mu_);
+        g = engine;
+        if (g) g->grab();
+        pthread_mutex_unlock(&mu_);
+        if (!g) return nullptr;
+        IActiveScript_ *e = g->ptr_;
+        e->AddRef();
+        g->drop();
+        return e;
+    }
+    IActiveScriptParse_ *get_parse()
+    {
+        GuestRef<IActiveScriptParse_> *g = nullptr;
+        pthread_mutex_lock(&mu_);
+        g = parse;
+        if (g) g->grab();
+        pthread_mutex_unlock(&mu_);
+        if (!g) return nullptr;
+        IActiveScriptParse_ *p = g->ptr_;
+        p->AddRef();
+        g->drop();
+        return p;
+    }
+    void set_item(const std::u16string &name, IUnknown *unk)
+    {
+        GuestRef<IUnknown> *gr = nullptr;
+        if (unk) { gr = new (std::nothrow) GuestRef<IUnknown>(unk); if (gr) unk->AddRef(); }
+        GuestRef<IUnknown> *old = nullptr;
+        pthread_mutex_lock(&mu_);
+        bool found = false;
+        for (auto &kv : items) {
+            if (ascii_ieq(kv.first, name)) {
+                old = kv.second;
+                kv.second = gr;
+                found = true;
+                break;
+            }
+        }
+        if (!found && gr) items.push_back({ name, gr });
+        pthread_mutex_unlock(&mu_);
+        if (old) old->drop();
+    }
+    IUnknown *find_item(const std::u16string &name)
+    {
+        GuestRef<IUnknown> *found = nullptr;
+        pthread_mutex_lock(&mu_);
+        for (auto &kv : items) {
+            if (ascii_ieq(kv.first, name) && kv.second) {
+                found = kv.second;
+                found->grab();
+                break;
+            }
+        }
+        pthread_mutex_unlock(&mu_);
+        if (!found) return nullptr;
+        IUnknown *u = found->ptr_;
+        u->AddRef();
+        found->drop();
+        return u;
+    }
+};
+
 class ScriptModuleObj final : public IScriptModule_ {
     LONG refs_ = 1;
     std::u16string name_;
-    ~ScriptModuleObj() = default;
+    ScriptHostState *host_ = nullptr;
+    ~ScriptModuleObj() { if (host_) host_->release(); }
 public:
-    explicit ScriptModuleObj(std::u16string nm = u"Global") : name_(std::move(nm)) {}
+    explicit ScriptModuleObj(std::u16string nm = u"Global", ScriptHostState *host = nullptr)
+        : name_(std::move(nm)), host_(host) { if (host_) host_->addref(); }
     const std::u16string &name() const { return name_; }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -9186,8 +9293,20 @@ public:
     HRESULT WINAPI get_CodeObject(IDispatch **ppdispObject) override
     {
         if (!ppdispObject || !tt_mem_writable(ppdispObject, sizeof(void *))) return E_POINTER;
+        *ppdispObject = nullptr;
+        if (host_) {
+            IActiveScript_ *eng = host_->get_engine();
+            if (eng) {
+                (void)eng->SetScriptState(2 /* SCRIPTSTATE_STARTED */);
+                const WCHAR *item_nm = ascii_ieq_cstr(name_, "Global") ? nullptr
+                    : reinterpret_cast<const WCHAR *>(name_.c_str());
+                HRESULT hr = eng->GetScriptDispatch(item_nm, ppdispObject);
+                eng->Release();
+                return hr;
+            }
+        }
         auto *obj = new (std::nothrow) EmptyDispatchObj();
-        if (!obj) { *ppdispObject = nullptr; return E_OUTOFMEMORY; }
+        if (!obj) return E_OUTOFMEMORY;
         *ppdispObject = obj;
         return S_OK;
     }
@@ -9202,7 +9321,20 @@ public:
     HRESULT WINAPI AddCode(BSTR Code) override
     {
         std::u16string c;
-        return safe_read_wstr(Code, &c, true) ? S_OK : E_INVALIDARG;
+        if (!safe_read_wstr(Code, &c, true)) return E_INVALIDARG;
+        if (host_) {
+            IActiveScriptParse_ *prs = host_->get_parse();
+            if (prs) {
+                const WCHAR *item_nm = ascii_ieq_cstr(name_, "Global") ? nullptr
+                    : reinterpret_cast<const WCHAR *>(name_.c_str());
+                HRESULT hr = prs->ParseScriptText(reinterpret_cast<const WCHAR *>(c.c_str()), item_nm,
+                                                  nullptr, nullptr, 0, 0, 0x2 /* SCRIPTTEXT_ISVISIBLE */,
+                                                  nullptr, nullptr);
+                prs->Release();
+                return hr;
+            }
+        }
+        return S_OK;
     }
     HRESULT WINAPI Eval(BSTR Expression, VARIANT *pvarResult) override
     {
@@ -9233,14 +9365,20 @@ public:
 class ScriptModuleCollectionObj final : public IScriptModuleCollection_ {
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    ScriptHostState *host_ = nullptr;
     std::vector<ScriptModuleObj *> mods_;
     ~ScriptModuleCollectionObj()
     {
         for (ScriptModuleObj *m : mods_) m->Release();
+        if (host_) host_->release();
         pthread_mutex_destroy(&mu_);
     }
 public:
-    ScriptModuleCollectionObj() { mods_.push_back(new ScriptModuleObj(u"Global")); }
+    explicit ScriptModuleCollectionObj(ScriptHostState *host = nullptr) : host_(host)
+    {
+        if (host_) host_->addref();
+        if (auto *g = new (std::nothrow) ScriptModuleObj(u"Global", host_)) mods_.push_back(g);
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -9327,10 +9465,12 @@ public:
         *ppmod = nullptr;
         std::u16string nm;
         if (!safe_read_wstr(Name, &nm, false) || nm.empty()) return E_INVALIDARG;
+        IUnknown *obj_unk = nullptr;
         if (Object) {
             VARIANT ov;
             if (deref_variant(Object, &ov) < 0) return E_INVALIDARG;
             if (ov.vt != VT_DISPATCH && ov.vt != VT_ERROR) return E_INVALIDARG;
+            if (ov.vt == VT_DISPATCH && ov.pdispVal) obj_unk = ov.pdispVal;
         }
         pthread_mutex_lock(&mu_);
         for (ScriptModuleObj *ex : mods_) {
@@ -9339,12 +9479,20 @@ public:
                 return E_INVALIDARG;
             }
         }
-        ScriptModuleObj *m = new (std::nothrow) ScriptModuleObj(std::move(nm));
+        ScriptModuleObj *m = new (std::nothrow) ScriptModuleObj(nm, host_);
         if (!m) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
         mods_.push_back(m);
         m->addref_internal();
         *ppmod = m;
         pthread_mutex_unlock(&mu_);
+        if (host_) {
+            if (obj_unk) host_->set_item(nm, obj_unk);
+            IActiveScript_ *eng = host_->get_engine();
+            if (eng) {
+                (void)eng->AddNamedItem(reinterpret_cast<const WCHAR *>(nm.c_str()), 0);
+                eng->Release();
+            }
+        }
         return S_OK;
     }
 };
@@ -9956,10 +10104,13 @@ class ScriptControlObj final : public IScriptControl_ {
         };
         LONG refs_ = 1;
         HWND hwnd_ = nullptr;
+        ScriptHostState *host_ = nullptr;
         ServiceProviderTearOff sp_to_{ this };
         SiteWindowTearOff win_to_{ this };
+        ~ScriptControlSiteObj() { if (host_) host_->release(); }
     public:
-        explicit ScriptControlSiteObj(HWND hwnd) : hwnd_(hwnd) {}
+        explicit ScriptControlSiteObj(HWND hwnd, ScriptHostState *host = nullptr)
+            : hwnd_(hwnd), host_(host) { if (host_) host_->addref(); }
         void set_hwnd(HWND hwnd) { __atomic_store_n(&hwnd_, hwnd, __ATOMIC_RELEASE); }
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
@@ -9985,10 +10136,24 @@ class ScriptControlObj final : public IScriptControl_ {
             *plcid = 0x0409;
             return S_OK;
         }
-        HRESULT WINAPI GetItemInfo(const WCHAR *, DWORD, IUnknown **ppi, ITypeInfo **pti) override
+        HRESULT WINAPI GetItemInfo(const WCHAR *pstrName, DWORD dwReturnMask, IUnknown **ppi, ITypeInfo **pti) override
         {
             if (ppi && tt_mem_writable(ppi, sizeof(void *))) *ppi = nullptr;
             if (pti && tt_mem_writable(pti, sizeof(void *))) *pti = nullptr;
+            std::u16string nm;
+            if (!pstrName || !safe_read_wstr(pstrName, &nm, false) || nm.empty())
+                return E_INVALIDARG;
+            if (host_) {
+                IUnknown *u = host_->find_item(nm);
+                if (u) {
+                    if ((dwReturnMask & 1u /* SCRIPTINFO_IUNKNOWN */) && ppi && tt_mem_writable(ppi, sizeof(void *))) {
+                        *ppi = u;
+                    } else {
+                        u->Release();
+                    }
+                    return S_OK;
+                }
+            }
             return (HRESULT)0x8002802B; /* TYPE_E_ELEMENTNOTFOUND */
         }
         HRESULT WINAPI GetDocVersionString(BSTR *pb) override
@@ -10019,6 +10184,7 @@ class ScriptControlObj final : public IScriptControl_ {
     DWORD adv_flags_ = 0;
     GuestRef<IUnknown> *client_site_ = nullptr;
     GuestRef<IUnknown> *adv_sink_ = nullptr;
+    ScriptHostState *host_ = nullptr;
     ScriptModuleCollectionObj *mods_ = nullptr;
     ScriptErrorObj *err_ = nullptr;
     SafetyTearOff safety_to_{ this };
@@ -10035,6 +10201,10 @@ class ScriptControlObj final : public IScriptControl_ {
         IActiveScript_ *eng = nullptr;
         IActiveScriptParse_ *prs = nullptr;
         ScriptControlSiteObj *old_site = nullptr;
+        if (host_) {
+            host_->set_engine(nullptr, nullptr);
+            host_->clear_items();
+        }
         pthread_mutex_lock(&mu_);
         eng = engine_; engine_ = nullptr;
         prs = parse_; parse_ = nullptr;
@@ -10053,10 +10223,14 @@ class ScriptControlObj final : public IScriptControl_ {
         if (adv_sink_) adv_sink_->drop();
         if (mods_) mods_->Release();
         if (err_) err_->Release();
+        if (host_) host_->release();
         pthread_mutex_destroy(&mu_);
     }
 public:
-    ScriptControlObj() : mods_(new ScriptModuleCollectionObj()), err_(new ScriptErrorObj()) {}
+    ScriptControlObj()
+        : host_(new (std::nothrow) ScriptHostState()),
+          mods_(new (std::nothrow) ScriptModuleCollectionObj(host_)),
+          err_(new (std::nothrow) ScriptErrorObj()) {}
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -10154,7 +10328,7 @@ public:
             os->SetInterfaceSafetyOptions(IID_IActiveScriptParse_, 1u, safe_sub ? 1u : 0u);
             os->Release();
         }
-        auto *site = new (std::nothrow) ScriptControlSiteObj(site_hwnd);
+        auto *site = new (std::nothrow) ScriptControlSiteObj(site_hwnd, host_);
         if (!site) { eng->Close(); eng->Release(); return E_OUTOFMEMORY; }
         hr = eng->SetScriptSite(site);
         if (FAILED(hr)) { site->Release(); eng->Close(); eng->Release(); return hr; }
@@ -10164,6 +10338,11 @@ public:
         if (FAILED(hr) || !prs) { site->Release(); eng->Close(); eng->Release(); return hr < 0 ? hr : E_NOINTERFACE; }
         hr = prs->InitNew();
         if (FAILED(hr)) { prs->Release(); site->Release(); eng->Close(); eng->Release(); return hr; }
+
+        if (host_) {
+            host_->clear_items();
+            host_->set_engine(eng, prs);
+        }
 
         IActiveScript_ *old_eng = nullptr;
         IActiveScriptParse_ *old_prs = nullptr;
@@ -10278,10 +10457,19 @@ public:
         return S_OK;
     }
     HRESULT WINAPI _AboutBox() override { return S_OK; }
-    HRESULT WINAPI AddObject(BSTR Name, IDispatch *Object, VARIANT_BOOL) override
+    HRESULT WINAPI AddObject(BSTR Name, IDispatch *Object, VARIANT_BOOL AddMembers) override
     {
         std::u16string nm;
         if (!safe_read_wstr(Name, &nm, false) || nm.empty() || !Object) return E_INVALIDARG;
+        if (host_) {
+            host_->set_item(nm, Object);
+            IActiveScript_ *eng = host_->get_engine();
+            if (eng) {
+                DWORD fl = 0x2u /* SCRIPTITEM_ISVISIBLE */ | (AddMembers ? 0x8u /* SCRIPTITEM_GLOBALMEMBERS */ : 0u);
+                (void)eng->AddNamedItem(reinterpret_cast<const WCHAR *>(nm.c_str()), fl);
+                eng->Release();
+            }
+        }
         return S_OK;
     }
     HRESULT WINAPI Reset() override { err_->Clear(); return S_OK; }

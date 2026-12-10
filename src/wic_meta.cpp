@@ -414,15 +414,18 @@ public:
     }
     void init_defaults()
     {
+        auto add_w = [&](const char *name, PROPVARIANT v) {
+            wic_item it; memset(&it, 0, sizeof it);
+            WCHAR w[32]; int k = 0; for (; name[k] && k < 31; k++) w[k] = (WCHAR)name[k]; w[k] = 0;
+            it.id = wic_pv_wstr(w); it.value = v; items.push_back(it);
+        };
         if (fmt == GUID_MetadataFormatChunktIME) {
-            auto add_w = [&](const char *name, PROPVARIANT v) {
-                wic_item it; memset(&it, 0, sizeof it);
-                WCHAR w[32]; int k = 0; for (; name[k] && k < 31; k++) w[k] = (WCHAR)name[k]; w[k] = 0;
-                it.id = wic_pv_wstr(w); it.value = v; items.push_back(it);
-            };
             add_w("Year", wic_pv_ui(VT_UI2, 0)); add_w("Month", wic_pv_ui(VT_UI1, 1));
             add_w("Day", wic_pv_ui(VT_UI1, 1)); add_w("Hour", wic_pv_ui(VT_UI1, 0));
             add_w("Minute", wic_pv_ui(VT_UI1, 0)); add_w("Second", wic_pv_ui(VT_UI1, 0));
+        } else if (fmt == GUID_MetadataFormatChunkbKGD) {
+            PROPVARIANT empty; memset(&empty, 0, sizeof empty);
+            add_w("BackgroundColor", empty);
         }
     }
     HRESULT load_stream(IStream_ *s, const GUID *pv, DWORD opts)
@@ -484,6 +487,33 @@ public:
                 add_w("Year", wic_pv_ui(VT_UI2, be16(d))); add_w("Month", wic_pv_ui(VT_UI1, d[2]));
                 add_w("Day", wic_pv_ui(VT_UI1, d[3])); add_w("Hour", wic_pv_ui(VT_UI1, d[4]));
                 add_w("Minute", wic_pv_ui(VT_UI1, d[5])); add_w("Second", wic_pv_ui(VT_UI1, d[6]));
+            }
+        } else if (fmt == GUID_MetadataFormatChunkbKGD) {
+            const BYTE *d = p;
+            size_t len = n;
+            if (n >= 12 && !memcmp(p + 4, "bKGD", 4)) {
+                size_t clen = be32(p);
+                d = p + 8;
+                len = (clen <= n - 8) ? clen : (n - 8);
+            }
+            if (len == 1) {
+                add_w("BackgroundColor", wic_pv_ui(VT_UI1, d[0]));
+            } else if (len == 2) {
+                add_w("BackgroundColor", wic_pv_ui(VT_UI2, be16(d)));
+            } else if (len >= 6) {
+                PROPVARIANT v; memset(&v, 0, sizeof v);
+                USHORT *arr = (USHORT *)co_alloc(3 * sizeof(USHORT));
+                if (arr) {
+                    arr[0] = (USHORT)be16(d);
+                    arr[1] = (USHORT)be16(d + 2);
+                    arr[2] = (USHORT)be16(d + 4);
+                    v.vt = VT_VECTOR | VT_UI2;
+                    v.blob.cbSize = 3;
+                    v.blob.pBlobData = (BYTE *)arr;
+                    add_w("BackgroundColor", v);
+                }
+            } else {
+                init_defaults();
             }
         } else if (fmt == GUID_MetadataFormatChunksRGB) {
             const BYTE *d = (n >= 13 && !memcmp(p + 4, "sRGB", 4)) ? p + 8 : p;
@@ -649,6 +679,8 @@ public:
     HRESULT WINAPI RemoveValueByIndex(UINT idx) override
     {
         if (idx >= items.size()) return E_INVALIDARG;
+        if (fmt == GUID_MetadataFormatChunktIME || fmt == GUID_MetadataFormatChunkbKGD)
+            return WINCODEC_ERR_UNSUPPORTEDOPERATION;
         wic_pv_clear(&items[idx].schema); wic_pv_clear(&items[idx].id); wic_pv_clear(&items[idx].value);
         items.erase(items.begin() + idx);
         return S_OK;
@@ -1377,6 +1409,8 @@ static const BYTE pat_hist_b[8] = { 0, 0, 0, 0, 'h', 'I', 'S', 'T' };
 static const BYTE pat_time_b[8] = { 0, 0, 0, 0, 't', 'I', 'M', 'E' };
 static const BYTE pat_srgb_b[8] = { 0, 0, 0, 0, 's', 'R', 'G', 'B' };
 static const BYTE pat_iccp_b[8] = { 0, 0, 0, 0, 'i', 'C', 'C', 'P' };
+static const BYTE pat_bkgd_b[8] = { 0, 0, 0, 0, 'b', 'K', 'G', 'D' };
+static const BYTE pat_app0_b[5] = { 'J', 'F', 'I', 'F', 0 };
 static const BYTE pat_png_m[8]  = { 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff };
 static const BYTE pat_gif_lsd_b[6] = { 'G', 'I', 'F', '8', '9', 'a' };
 static const BYTE pat_gif_lsd_m[6] = { 0xff, 0xff, 0xff, 0xff, 0, 0xff };
@@ -1403,6 +1437,8 @@ static const MetaPatDef p_hist[] = { { &GUID_ContainerFormatPng, 0, 8, pat_hist_
 static const MetaPatDef p_time[] = { { &GUID_ContainerFormatPng, 0, 8, pat_time_b, pat_png_m, 0 } };
 static const MetaPatDef p_srgb[] = { { &GUID_ContainerFormatPng, 0, 8, pat_srgb_b, pat_png_m, 0 } };
 static const MetaPatDef p_iccp[] = { { &GUID_ContainerFormatPng, 0, 8, pat_iccp_b, pat_png_m, 0 } };
+static const MetaPatDef p_bkgd[] = { { &GUID_ContainerFormatPng, 0, 8, pat_bkgd_b, pat_png_m, 0 } };
+static const MetaPatDef p_app0[] = { { &GUID_ContainerFormatJpeg, 0, 5, pat_app0_b, pat_ff_m, 0 } };
 static const MetaPatDef p_lsd[]  = { { &GUID_ContainerFormatGif, 0, 6, pat_gif_lsd_b, pat_gif_lsd_m, 0 } };
 static const MetaPatDef p_imd[]  = { { &GUID_ContainerFormatGif, 0, 1, pat_gif_imd_b, pat_ff_m, 0 } };
 static const MetaPatDef p_gce[]  = { { &GUID_ContainerFormatGif, 0, 2, pat_gif_gce_b, pat_ff_m, 0 } };
@@ -1437,6 +1473,21 @@ static const MetaHandlerDef meta_handlers[] = {
     { &CLSID_WICExifMetadataWriter,       &GUID_MetadataFormatExif,       "EXIF Metadata Writer",        true,  c_exif, 2, nullptr, 0 },
     { &CLSID_WICApp1MetadataWriter,       &GUID_MetadataFormatApp1,       "APP1 Metadata Writer",        true,  c_app1, 1, nullptr, 0 },
     { &CLSID_WICPngTextMetadataWriter,    &GUID_MetadataFormatChunktEXt,  "PNG tEXt Metadata Writer",    true,  c_png, 1, nullptr, 0 },
+    { &CLSID_WICPngBkgdMetadataReader,    &GUID_MetadataFormatChunkbKGD,  "PNG bKGD Metadata Reader",    false, c_png, 1, p_bkgd, 1 },
+    { &CLSID_WICPngBkgdMetadataWriter,    &GUID_MetadataFormatChunkbKGD,  "PNG bKGD Metadata Writer",    true,  c_png, 1, nullptr, 0 },
+    { &CLSID_WICPngGamaMetadataWriter,    &GUID_MetadataFormatChunkgAMA,  "PNG gAMA Metadata Writer",    true,  c_png, 1, nullptr, 0 },
+    { &CLSID_WICPngChrmMetadataWriter,    &GUID_MetadataFormatChunkcHRM,  "PNG cHRM Metadata Writer",    true,  c_png, 1, nullptr, 0 },
+    { &CLSID_WICPngHistMetadataWriter,    &GUID_MetadataFormatChunkhIST,  "PNG hIST Metadata Writer",    true,  c_png, 1, nullptr, 0 },
+    { &CLSID_WICPngTimeMetadataWriter,    &GUID_MetadataFormatChunktIME,  "PNG tIME Metadata Writer",    true,  c_png, 1, nullptr, 0 },
+    { &CLSID_WICPngSrgbMetadataWriter,    &GUID_MetadataFormatChunksRGB,  "PNG sRGB Metadata Writer",    true,  c_png, 1, nullptr, 0 },
+    { &CLSID_WICPngIccpMetadataWriter,    &GUID_MetadataFormatChunkiCCP,  "PNG iCCP Metadata Writer",    true,  c_png, 1, nullptr, 0 },
+    { &CLSID_WICLSDMetadataWriter,        &GUID_MetadataFormatLSD,        "LSD Metadata Writer",         true,  c_gif, 1, nullptr, 0 },
+    { &CLSID_WICIMDMetadataWriter,        &GUID_MetadataFormatIMD,        "IMD Metadata Writer",         true,  c_gif, 1, nullptr, 0 },
+    { &CLSID_WICGCEMetadataWriter,        &GUID_MetadataFormatGCE,        "GCE Metadata Writer",         true,  c_gif, 1, nullptr, 0 },
+    { &CLSID_WICAPEMetadataWriter,        &GUID_MetadataFormatAPE,        "APE Metadata Writer",         true,  c_gif, 1, nullptr, 0 },
+    { &CLSID_WICGifCommentMetadataWriter, &GUID_MetadataFormatGifComment, "GIF Comment Metadata Writer", true,  c_gif, 1, nullptr, 0 },
+    { &CLSID_WICApp0MetadataReader,       &GUID_MetadataFormatApp0,       "APP0 Metadata Reader",        false, c_app1, 1, p_app0, 1 },
+    { &CLSID_WICApp0MetadataWriter,       &GUID_MetadataFormatApp0,       "APP0 Metadata Writer",        true,  c_app1, 1, nullptr, 0 },
 };
 
 static MetaReader *make_handler(const MetaHandlerDef *h)
@@ -1448,7 +1499,7 @@ static MetaReader *make_handler(const MetaHandlerDef *h)
     r->has_clsid = true;
     r->is_writer = h->writer;
     r->vendor = GUID_VendorMicrosoft;
-    if (!h->writer) r->init_defaults();
+    r->init_defaults();
     return r;
 }
 
@@ -1621,6 +1672,21 @@ TT_COM_CLASS(wic_meta_gps_w,      CLSID_WICGpsMetadataWriter,        meta_handle
 TT_COM_CLASS(wic_meta_exif_w,     CLSID_WICExifMetadataWriter,       meta_handler_class<22>)
 TT_COM_CLASS(wic_meta_app1_w,     CLSID_WICApp1MetadataWriter,       meta_handler_class<23>)
 TT_COM_CLASS(wic_meta_pngtext_w,  CLSID_WICPngTextMetadataWriter,    meta_handler_class<24>)
+TT_COM_CLASS(wic_meta_pngbkgd_r,  CLSID_WICPngBkgdMetadataReader,    meta_handler_class<25>)
+TT_COM_CLASS(wic_meta_pngbkgd_w,  CLSID_WICPngBkgdMetadataWriter,    meta_handler_class<26>)
+TT_COM_CLASS(wic_meta_pnggama_w,  CLSID_WICPngGamaMetadataWriter,    meta_handler_class<27>)
+TT_COM_CLASS(wic_meta_pngchrm_w,  CLSID_WICPngChrmMetadataWriter,    meta_handler_class<28>)
+TT_COM_CLASS(wic_meta_pnghist_w,  CLSID_WICPngHistMetadataWriter,    meta_handler_class<29>)
+TT_COM_CLASS(wic_meta_pngtime_w,  CLSID_WICPngTimeMetadataWriter,    meta_handler_class<30>)
+TT_COM_CLASS(wic_meta_pngsrgb_w,  CLSID_WICPngSrgbMetadataWriter,    meta_handler_class<31>)
+TT_COM_CLASS(wic_meta_pngiccp_w,  CLSID_WICPngIccpMetadataWriter,    meta_handler_class<32>)
+TT_COM_CLASS(wic_meta_lsd_w,      CLSID_WICLSDMetadataWriter,        meta_handler_class<33>)
+TT_COM_CLASS(wic_meta_imd_w,      CLSID_WICIMDMetadataWriter,        meta_handler_class<34>)
+TT_COM_CLASS(wic_meta_gce_w,      CLSID_WICGCEMetadataWriter,        meta_handler_class<35>)
+TT_COM_CLASS(wic_meta_ape_w,      CLSID_WICAPEMetadataWriter,        meta_handler_class<36>)
+TT_COM_CLASS(wic_meta_gifcmt_w,   CLSID_WICGifCommentMetadataWriter, meta_handler_class<37>)
+TT_COM_CLASS(wic_meta_app0_r,     CLSID_WICApp0MetadataReader,       meta_handler_class<38>)
+TT_COM_CLASS(wic_meta_app0_w,     CLSID_WICApp0MetadataWriter,       meta_handler_class<39>)
 
 HRESULT wic_create_metadata_handler_info(const GUID &clsid, IWICComponentInfo_ **out)
 {

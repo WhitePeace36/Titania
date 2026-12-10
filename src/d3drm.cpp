@@ -832,8 +832,12 @@ public:
     HRESULT init_image(D3DRMIMAGE_ *img)
     {
         if (!img || !tt_mem_readable(img, sizeof(D3DRMIMAGE_))) return D3DRMERR_BADVALUE_;
-        if (img->width <= 0 || img->height <= 0 || (img->depth != 8 && img->depth != 16 && img->depth != 24 && img->depth != 32))
-            return D3DRMERR_BADVALUE_;
+        if (!img->buffer1) return D3DRMERR_BADVALUE_;
+        if (img->rgb) {
+            if (!img->red_mask || !img->green_mask || !img->blue_mask) return D3DRMERR_BADVALUE_;
+        } else {
+            if (!img->palette || !img->palette_size) return D3DRMERR_BADVALUE_;
+        }
         tt::ScopedLock l(st_.mu);
         image_ = img;
         return D3DRM_OK_;
@@ -4869,7 +4873,7 @@ public:
     }
     HRESULT create_texture(D3DRMIMAGE_ *img, void **out, bool v3)
     {
-        if (!probe_out_ptr(out)) return E_INVALIDARG;
+        if (!probe_out_ptr(out)) return D3DRMERR_BADVALUE_;
         *out = nullptr;
         auto *t = new (std::nothrow) D3DRMTexture();
         if (!t) return E_OUTOFMEMORY;
@@ -4880,7 +4884,7 @@ public:
     }
     HRESULT create_texture_from_surface(tt::IUnknown *surf, void **out, bool v3)
     {
-        if (!probe_out_ptr(out)) return E_INVALIDARG;
+        if (!probe_out_ptr(out)) return D3DRMERR_BADVALUE_;
         *out = nullptr;
         auto *t = new (std::nothrow) D3DRMTexture();
         if (!t) return E_OUTOFMEMORY;

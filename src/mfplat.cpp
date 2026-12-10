@@ -495,23 +495,40 @@ public:
 };
 
 class EventQueue final : public tt::Com<EventQueue, IMFMediaEventQueue_> {
+    static constexpr HRESULT MF_S_MULTIPLE_BEGIN_ = (HRESULT)0x000D36D8;
+    static constexpr HRESULT MF_E_MULTIPLE_SUBSCRIBERS_ = (HRESULT)0xC00D36DA;
     pthread_mutex_t m_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t c_ = PTHREAD_COND_INITIALIZER;
     std::vector<IMFMediaEvent_ *> events_;
+    std::vector<std::pair<IMFAsyncResult_ *, IMFMediaEvent_ *>> completed_;
     IMFAsyncResult_ *waiting_ = nullptr;   /* a BeginGetEvent that has no event yet */
+    IMFAsyncCallback_ *waiting_cb_ = nullptr;
+    tt::IUnknown *waiting_state_ = nullptr;
     bool shutdown_ = false;
     /* hand the first event to the pending BeginGetEvent (lock held); returns the result to invoke */
-    IMFAsyncResult_ *complete_locked()
+    IMFAsyncResult_ *complete_locked(IMFMediaEvent_ **overflow_drop = nullptr)
     {
         if (!waiting_ || events_.empty()) return nullptr;
         IMFAsyncResult_ *r = waiting_;
         waiting_ = nullptr;
-        tt_rtwq_set_async_object_take(r, events_.front());   /* the reference moves into the result */
+        waiting_cb_ = nullptr;
+        waiting_state_ = nullptr;
+        IMFMediaEvent_ *ev = events_.front();
         events_.erase(events_.begin());
+        if (completed_.size() >= 256) {
+            if (overflow_drop) *overflow_drop = completed_.front().second;
+            completed_.erase(completed_.begin());
+        }
+        completed_.push_back({ r, ev });   /* keep result->GetObject() == E_POINTER as on Windows */
         return r;
     }
 public:
-    ~EventQueue() { for (auto *e : events_) e->Release(); if (waiting_) waiting_->Release(); }
+    ~EventQueue()
+    {
+        for (auto *e : events_) e->Release();
+        for (auto &p : completed_) p.second->Release();
+        if (waiting_) waiting_->Release();
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaEventQueue }); }
     HRESULT WINAPI GetEvent(DWORD flags, IMFMediaEvent_ **ev) override
     {
@@ -532,14 +549,21 @@ public:
     HRESULT WINAPI BeginGetEvent(IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
         if (!cb) return E_INVALIDARG;
-        IMFAsyncResult_ *r;
+        IMFAsyncResult_ *r = nullptr;
+        IMFMediaEvent_ *ov = nullptr;
         {
             tt::ScopedLock l(m_);
             if (shutdown_) return MF_E_SHUTDOWN;
-            if (waiting_) return MF_E_MULTIPLE_BEGIN;
+            if (waiting_) {
+                if (waiting_cb_ == cb) return waiting_state_ == state ? MF_S_MULTIPLE_BEGIN_ : MF_E_MULTIPLE_BEGIN;
+                return MF_E_MULTIPLE_SUBSCRIBERS_;
+            }
             tt_rtwq_create_async_result(nullptr, cb, state, &waiting_);
-            r = complete_locked();
+            waiting_cb_ = cb;
+            waiting_state_ = state;
+            r = complete_locked(&ov);
         }
+        if (ov) ov->Release();
         if (r) tt_rtwq_invoke_callback_take(r);
         return S_OK;
     }
@@ -547,6 +571,17 @@ public:
     {
         if (!result || !ev) return E_POINTER;
         *ev = nullptr;
+        {
+            tt::ScopedLock l(m_);
+            for (auto it = completed_.begin(); it != completed_.end(); ++it) {
+                if (it->first == result) {
+                    *ev = it->second;
+                    completed_.erase(it);
+                    return S_OK;
+                }
+            }
+            if (shutdown_) return MF_E_SHUTDOWN;
+        }
         tt::IUnknown *o = nullptr;
         if (result->GetObject(&o) < 0 || !o) return E_INVALIDARG;
         HRESULT hr = o->QueryInterface(IID_IMFMediaEvent, (void **)ev);
@@ -558,6 +593,7 @@ public:
         if (!ev) return E_POINTER;
         ev->AddRef();
         IMFAsyncResult_ *r = nullptr;
+        IMFMediaEvent_ *ov = nullptr;
         bool shut = false;
         {
             tt::ScopedLock l(m_);
@@ -565,9 +601,10 @@ public:
             else {
                 events_.push_back(ev);
                 pthread_cond_broadcast(&c_);
-                r = complete_locked();
+                r = complete_locked(&ov);
             }
         }
+        if (ov) ov->Release();
         if (shut) { ev->Release(); return MF_E_SHUTDOWN; }
         if (r) tt_rtwq_invoke_callback_take(r);
         return S_OK;
@@ -596,7 +633,10 @@ public:
             if (shutdown_) return S_OK;
             shutdown_ = true;
             drop.swap(events_);
+            for (auto &p : completed_) drop.push_back(p.second);
+            completed_.clear();
             r = waiting_; waiting_ = nullptr;
+            waiting_cb_ = nullptr; waiting_state_ = nullptr;
             pthread_cond_broadcast(&c_);
         }
         for (auto *e : drop) e->Release();

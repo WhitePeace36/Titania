@@ -4280,7 +4280,43 @@ static WINAPI HRESULT tt_UiaFind(void *huianode, UiaFindParams_ *find_params, Ui
         }
         if (ch) tt_UiaNodeRelease(ch);
     };
+    auto node_has_runtime_id = [](UiaNode *n) -> bool {
+        if (!n) return false;
+        IRawElementProviderSimple_ *prov = nullptr;
+        HWND hwnd = nullptr;
+        bool disc = false;
+        snapshot_node_provider(n, &prov, &hwnd, &disc);
+        if (disc || !prov) { if (prov) prov->Release(); return false; }
+        bool has_id = false;
+        IRawElementProviderFragment_ *frag = nullptr;
+        if (prov->QueryInterface(IID_IRawElementProviderFragment_, (void **)&frag) == S_OK && frag) {
+            SAFEARRAY *sa = nullptr;
+            if (frag->GetRuntimeId(&sa) == S_OK && sa) {
+                if (tt_mem_readable(sa, sizeof(SAFEARRAY)) && sa->cDims == 1 && sa->rgsabound[0].cElements > 0)
+                    has_id = true;
+                sa_destroy(sa);
+            }
+            frag->Release();
+        }
+        prov->Release();
+        return has_id;
+    };
+
     dfs(dfs, huianode, 0);
+    /* Windows UiaFind quirk: if the starting fragment has no runtime ID,
+     * UiaFind cannot detect the subtree boundary and walks NextSibling at depth 0. */
+    if (!(fp.FindFirst && !matched.empty()) && !node_has_runtime_id(root)) {
+        void *sib = navigate_one_step(huianode, Nav_NextSibling);
+        int guard = 0;
+        while (sib && guard++ < 256) {
+            dfs(dfs, sib, 0);
+            if (fp.FindFirst && !matched.empty()) { tt_UiaNodeRelease(sib); sib = nullptr; break; }
+            void *next = navigate_one_step(sib, Nav_NextSibling);
+            tt_UiaNodeRelease(sib);
+            sib = next;
+        }
+        if (sib) tt_UiaNodeRelease(sib);
+    }
     root->Release();
 
     if (matched.empty()) return S_OK;

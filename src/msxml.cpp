@@ -760,6 +760,7 @@ template <class I> struct NodeImpl : I {
             LOCK;
             xmlNodePtr c = unwrap_locked(cp.ptr);
             if (!c || c->parent != node || c->type == XML_ATTRIBUTE_NODE) return E_INVALIDARG;
+            if (c->type == XML_DTD_NODE) return E_FAIL;
             detach(c);
         }
         if (out) { child->AddRef(); *out = child; }
@@ -1592,6 +1593,7 @@ static xmlNodePtr unwrap_locked(IXMLDOMNode *n)
 /* ---- node lists (live children or a static set) and the attribute map ---- */
 struct NodeList final : IXMLDOMSelection {
     LONG refs = 1; Document *doc = nullptr; NodeImpl<IXMLDOMNode> *owner = nullptr; std::vector<IXMLDOMNode *> items; bool live; LONG pos = 0;
+    bool live_started = false; xmlNodePtr live_next = nullptr;
     MsxCollDispExTearOff<NodeList> dispex_to{ this };
     explicit NodeList(Document *d) : doc(d), live(false) { d->AddRef(); }
     explicit NodeList(NodeImpl<IXMLDOMNode> *o) : owner(o), live(true) { o->AddRef(); }
@@ -1621,16 +1623,51 @@ struct NodeList final : IXMLDOMSelection {
         xmlNodePtr c = owner->node->children; while (c && i--) c = c->next;
         return c ? wrap(c, owner->doc) : NULL;
     }
+    xmlNodePtr live_peek_node()
+    {
+        if (!live_started) return owner->node->children;
+        if (!live_next) return NULL;
+        for (xmlNodePtr c = owner->node->children; c; c = c->next)
+            if (c == live_next) return c;
+        return NULL;
+    }
     HRESULT WINAPI get_item(LONG i, IXMLDOMNode **out) override { LOCK; if (!out) return E_INVALIDARG; *out = at(i); return *out ? S_OK : S_FALSE; }
     HRESULT WINAPI get_length(LONG *n) override { LOCK; if (!n) return E_INVALIDARG; *n = count(); return S_OK; }
-    HRESULT WINAPI nextNode(IXMLDOMNode **out) override { LOCK; if (!out) return E_INVALIDARG; *out = at(pos); if (*out) pos++; return *out ? S_OK : S_FALSE; }
-    HRESULT WINAPI reset() override { pos = 0; return S_OK; }
+    HRESULT WINAPI nextNode(IXMLDOMNode **out) override
+    {
+        LOCK;
+        if (!out) return E_INVALIDARG;
+        if (live) {
+            xmlNodePtr n = live_peek_node();
+            live_started = true;
+            if (!n) { live_next = nullptr; *out = NULL; return S_FALSE; }
+            live_next = n->next;
+            pos++;
+            *out = wrap(n, owner->doc);
+            return *out ? S_OK : E_OUTOFMEMORY;
+        }
+        *out = at(pos);
+        if (*out) pos++;
+        return *out ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI reset() override { LOCK; pos = 0; live_started = false; live_next = nullptr; return S_OK; }
     HRESULT WINAPI get__newEnum(IUnknown **out) override { if (out) *out = NULL; return E_NOTIMPL; }
     HRESULT WINAPI get_expr(BSTR *out) override { if (out) *out = NULL; return E_NOTIMPL; }
     HRESULT WINAPI put_expr(BSTR) override { return E_NOTIMPL; }
     HRESULT WINAPI get_context(IXMLDOMNode **out) override { if (out) *out = NULL; return E_NOTIMPL; }
     HRESULT WINAPI putref_context(IXMLDOMNode *) override { return E_NOTIMPL; }
-    HRESULT WINAPI peekNode(IXMLDOMNode **out) override { LOCK; if (!out) return E_INVALIDARG; *out = at(pos); return *out ? S_OK : S_FALSE; }
+    HRESULT WINAPI peekNode(IXMLDOMNode **out) override
+    {
+        LOCK;
+        if (!out) return E_INVALIDARG;
+        if (live) {
+            xmlNodePtr n = live_peek_node();
+            *out = n ? wrap(n, owner->doc) : NULL;
+            return *out ? S_OK : S_FALSE;
+        }
+        *out = at(pos);
+        return *out ? S_OK : S_FALSE;
+    }
     HRESULT WINAPI matches(IXMLDOMNode *, IXMLDOMNode **out) override { if (out) *out = NULL; return E_NOTIMPL; }
     HRESULT WINAPI removeNext(IXMLDOMNode **out) override { if (out) *out = NULL; return E_NOTIMPL; }
     HRESULT WINAPI removeAll() override { return E_NOTIMPL; }

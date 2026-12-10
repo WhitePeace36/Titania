@@ -1369,7 +1369,7 @@ public:
             while (s->packets.empty() && !demux_eof_) demux();
             if (s->packets.empty()) break;
             p = s->pop_packet();
-            if (req.thin && s->st && s->st->codecpar && s->st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && !(p->flags & AV_PKT_FLAG_KEY)) {
+            if ((req.thin || s->active_thin) && s->st && s->st->codecpar && s->st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && !(p->flags & AV_PKT_FLAG_KEY)) {
                 skipped = true;
                 av.av_packet_free(&p);
                 p = nullptr;

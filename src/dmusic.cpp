@@ -89,6 +89,7 @@ constexpr HRESULT DMUS_E_BUFFER_EMPTY_       = dm_hr(1, FAC_DMUS, 0x1135);
 constexpr HRESULT DMUS_E_BUFFER_FULL_        = dm_hr(1, FAC_DMUS, 0x1136);
 constexpr HRESULT DMUS_E_SYNTHINACTIVE_      = dm_hr(1, FAC_DMUS, 0x113D);
 constexpr HRESULT DMUS_E_ALREADY_INITED_     = dm_hr(1, FAC_DMUS, 0x1151);
+constexpr HRESULT DMUS_E_AUDIOPATHS_IN_USE_  = dm_hr(1, FAC_DMUS, 0x1227);
 constexpr HRESULT DMUS_E_NOT_FOUND_          = dm_hr(1, FAC_DMUS, 0x1161);
 constexpr HRESULT DMUS_E_NOT_INIT_           = dm_hr(1, FAC_DMUS, 0x1162);
 constexpr HRESULT DMUS_E_TYPE_UNSUPPORTED_   = dm_hr(1, FAC_DMUS, 0x1164);
@@ -4316,6 +4317,7 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
     PerfGraphTearOff graph_tearoff_;
     PerfOutputTool output_tool_;
     bool inited_ = false;
+    bool audiopaths_in_use_ = false;
     ComRef<IDirectMusic8_> dmusic_;
     ComRef<DMUnknown> dsound_;
     ComRef<IDirectMusicAudioPath_> default_ap_;
@@ -4362,6 +4364,7 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
         {
             std::lock_guard<std::mutex> l(mtx_);
             inited_ = false;
+            audiopaths_in_use_ = false;
             dm = std::move(dmusic_);
             ds = std::move(dsound_);
             ap = std::move(default_ap_);
@@ -4558,12 +4561,17 @@ public:
             if (dm.get()->CreatePort(&CLSID_DirectMusicSynth_, &pp, &def_port, nullptr) >= 0 && def_port) {
                 (void)def_port->Activate(TRUE);
                 (void)AddPort(def_port);
-                (void)AssignPChannelBlock(0, def_port, 1);
             }
         }
         if (dwDefaultPathType != 0) {
+            DWORD pc_count = clamped_pc ? clamped_pc : 64u;
+            if (def_port) {
+                for (DWORD pc = 0; pc < pc_count; ++pc)
+                    (void)AssignPChannel(pc, def_port, (pc / 16u) + 1u, pc % 16u);
+            }
+            { std::lock_guard<std::mutex> l(mtx_); audiopaths_in_use_ = true; }
             IDirectMusicAudioPath_ *path = nullptr;
-            if (CreateStandardAudioPath(dwDefaultPathType, clamped_pc ? clamped_pc : 64, TRUE, &path) == S_OK && path) {
+            if (CreateStandardAudioPath(dwDefaultPathType, pc_count, TRUE, &path) == S_OK && path) {
                 if (def_port) static_cast<DirectMusicAudioPathObj *>(path)->attach_port(def_port);
                 (void)SetDefaultAudioPath(path);
                 path->Release();
@@ -5001,6 +5009,10 @@ public:
     }
     HRESULT WINAPI AssignPChannelBlock(DWORD dwBlockNum, IDirectMusicPort_ *pPort, DWORD dwGroup) override
     {
+        {
+            std::lock_guard<std::mutex> l(mtx_);
+            if (audiopaths_in_use_) return DMUS_E_AUDIOPATHS_IN_USE_;
+        }
         if (dwBlockNum > 0x0FFFFFFFu) return E_INVALIDARG;
         for (DWORD i = 0; i < 16; i++) {
             HRESULT hr = AssignPChannel(dwBlockNum * 16 + i, pPort, dwGroup, i);
@@ -5016,6 +5028,7 @@ public:
         ComRef<IDirectMusicPort_> old;
         {
             std::lock_guard<std::mutex> l(mtx_);
+            if (audiopaths_in_use_) return DMUS_E_AUDIOPATHS_IN_USE_;
             auto it = pchannels_.find(dwPChannel);
             if (it != pchannels_.end()) old = std::move(it->second.port);
             if (next) pchannels_[dwPChannel] = { std::move(next), dwGroup, dwMChannel };

@@ -45,8 +45,20 @@ struct Stream {
     size_t packet_bytes = 0;
     bool queue_capped = false;
     bool demux_eof = false, flushed = false, eos = false, type_changed = false;
+    tt_mf_ifaces::ComRef<IMFTransform_> *dec_mft = nullptr;
     std::vector<tt_mf_ifaces::ComRef<IMFTransform_> *> transforms;
 };
+
+static const GUID *decoder_mft_clsid(const GUID &sub)
+{
+    if (guid_eq(sub, MFVideoFormat_H264)) return &CLSID_MSH264DecoderMFT;
+    if (guid_eq(sub, MFVideoFormat_HEVC)) return &CLSID_MSH265DecoderMFT;
+    if (guid_eq(sub, MFVideoFormat_WMV3)) return &CLSID_CWMVDecMediaObject;
+    if (guid_eq(sub, MFAudioFormat_AAC)) return &CLSID_MSAACDecMFT;
+    if (guid_eq(sub, MFAudioFormat_MP3)) return &CLSID_CMP3DecMediaObject;
+    if (guid_eq(sub, MFAudioFormat_WMAudioV8)) return &CLSID_CWMADecMediaObject;
+    return nullptr;
+}
 
 struct ReadRequest { DWORD stream, flags; bool flush; };   /* flush: an asynchronous Flush, run in order */
 
@@ -275,6 +287,7 @@ public:
             delete s.out;
             if (s.native) s.native->Release();
             if (s.current) s.current->Release();
+            if (s.dec_mft) s.dec_mft->drop();
             for (auto *t : s.transforms) t->drop();
         }
         tt_av_close(&fmt_, &io_);
@@ -374,6 +387,10 @@ public:
         (void)reserved;
         if (!type) return E_POINTER;
         IMFMediaType_ *drop = nullptr;
+        IMFMediaType_ *native_ref = nullptr, *cur_ref = nullptr;
+        tt_mf_ifaces::ComRef<IMFTransform_> *drop_mft = nullptr;
+        GUID nsub_saved = {};
+        bool want_dec_mft = false;
         HRESULT res = S_OK;
         {
             tt::ScopedLock l(lock_);
@@ -391,6 +408,8 @@ public:
                 tt_mf_create_media_type(&t);
                 type->CopyAllItems(t);
                 s->decode = false;
+                drop_mft = s->dec_mft;
+                s->dec_mft = nullptr;
             } else {
                 TtAvOut *o = new (std::nothrow) TtAvOut;
                 if (!o) return E_OUTOFMEMORY;
@@ -412,14 +431,48 @@ public:
                     delete s->out;
                     s->out = o;
                     s->decode = true;
+                    want_dec_mft = true;
+                    nsub_saved = nsub;
                 }
             }
             if (res >= 0) {
                 drop = s->current;
                 s->current = t;
+                if (want_dec_mft) {
+                    if (s->native && tt_mf_create_media_type(&native_ref) >= 0 && native_ref)
+                        s->native->CopyAllItems(native_ref);
+                    if (s->current && tt_mf_create_media_type(&cur_ref) >= 0 && cur_ref)
+                        s->current->CopyAllItems(cur_ref);
+                }
             }
         }
         if (drop) drop->Release();
+        if (drop_mft) drop_mft->drop();
+        if (res >= 0 && want_dec_mft && native_ref && cur_ref) {
+            if (const GUID *clsid = decoder_mft_clsid(nsub_saved)) {
+                IMFTransform_ *mft = nullptr;
+                if (tt_com_create(*clsid, IID_IMFTransform, (void **)&mft) >= 0 && mft) {
+                    if (mft->SetInputType(0, native_ref, 0) >= 0 && mft->SetOutputType(0, cur_ref, 0) >= 0) {
+                        auto *ref = tt_mf_ifaces::ComRef<IMFTransform_>::adopt(mft);
+                        tt_mf_ifaces::ComRef<IMFTransform_> *old_mft = nullptr;
+                        {
+                            tt::ScopedLock l(lock_);
+                            if (Stream *s = stream(index)) {
+                                old_mft = s->dec_mft;
+                                s->dec_mft = ref;
+                                ref = nullptr;
+                            }
+                        }
+                        if (ref) ref->drop();
+                        if (old_mft) old_mft->drop();
+                    } else {
+                        mft->Release();
+                    }
+                }
+            }
+        }
+        if (native_ref) native_ref->Release();
+        if (cur_ref) cur_ref->Release();
         return res;
     }
     HRESULT WINAPI SetCurrentPosition(const GUID &format, const PROPVARIANT &pos) override
@@ -534,6 +587,24 @@ public:
             HRESULT hr = ms->QueryInterface(*piid, out);
             ms->Release();
             return hr;
+        }
+        if (index != MEDIASOURCE) {
+            tt_mf_ifaces::ComRef<IMFTransform_> *ref = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                Stream *s = stream(index);
+                if (!s) return MF_E_INVALIDSTREAMNUMBER;
+                if (guid_eq(*psvc, GUID_NULL_r)) {
+                    if (s->dec_mft) ref = s->dec_mft;
+                    else if (!s->transforms.empty()) ref = s->transforms[0];
+                    if (ref) ref->grab();
+                }
+            }
+            if (ref) {
+                HRESULT hr = ref->ptr->QueryInterface(*piid, out);
+                ref->drop();
+                return hr;
+            }
         }
         return MF_E_UNSUPPORTED_SERVICE;
     }
@@ -678,17 +749,26 @@ public:
             memset(category, 0, sizeof(*category));
         }
         tt_mf_ifaces::ComRef<IMFTransform_> *ref = nullptr;
-        bool is_video = false;
+        bool is_video = false, is_dec = false;
         {
             tt::ScopedLock l(lock_);
             Stream *s = stream(stream_index);
             if (!s) return MF_E_INVALIDSTREAMNUMBER;
-            if (transform_index >= s->transforms.size()) return MF_E_INVALIDINDEX;
-            ref = s->transforms[transform_index];
-            ref->grab();
+            DWORD base = s->dec_mft ? 1u : 0u;
+            if (s->dec_mft && transform_index == 0) {
+                ref = s->dec_mft;
+                ref->grab();
+                is_dec = true;
+            } else if (transform_index >= base && (transform_index - base) < s->transforms.size()) {
+                ref = s->transforms[transform_index - base];
+                ref->grab();
+            } else {
+                return MF_E_INVALIDINDEX;
+            }
             is_video = s->video;
         }
-        if (category) *category = is_video ? MFT_CATEGORY_VIDEO_EFFECT : MFT_CATEGORY_AUDIO_EFFECT;
+        if (category) *category = is_dec ? (is_video ? MFT_CATEGORY_VIDEO_DECODER : MFT_CATEGORY_AUDIO_DECODER)
+                                         : (is_video ? MFT_CATEGORY_VIDEO_EFFECT : MFT_CATEGORY_AUDIO_EFFECT);
         ref->ptr->AddRef();
         *transform = ref->ptr;
         ref->drop();

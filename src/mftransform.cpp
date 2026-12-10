@@ -357,14 +357,19 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             }
             has_pending_ = true;
         }
-        if (info_->video) {   /* the stream's size differs from what the input type said */
+        if (info_->video) {   /* the stream's size differs from what the input/output type said */
             ULONGLONG fs = 0; geometry_->GetUINT64(MF_MT_FRAME_SIZE, &fs);
+            ULONGLONG ofs = 0;
+            bool out_matches = out_ && out_->GetUINT64(MF_MT_FRAME_SIZE, &ofs) >= 0 &&
+                (int)(ofs >> 32) == f->width && (int)(UINT)ofs == f->height;
             if ((int)(fs >> 32) != f->width || (int)(UINT)fs != f->height) {
                 geometry_->SetUINT64(MF_MT_FRAME_SIZE, (ULONGLONG)f->width << 32 | (UINT)f->height);
                 if (f->sample_aspect_ratio.num)
                     geometry_->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, (ULONGLONG)f->sample_aspect_ratio.num << 32 | (UINT)f->sample_aspect_ratio.den);
-                if (out_) { out_->Release(); out_ = nullptr; }
-                return MF_E_TRANSFORM_STREAM_CHANGE;
+                if (!out_matches) {
+                    if (out_) { out_->Release(); out_ = nullptr; }
+                    return MF_E_TRANSFORM_STREAM_CHANGE;
+                }
             }
         }
         if (!out_) return MF_E_TRANSFORM_TYPE_NOT_SET;
