@@ -3175,6 +3175,7 @@ static void test_hwnd_target(void)
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
+    HRESULT co_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     test_factory();
     if (!factory) { printf("D2D1 FAIL (no factory)\n"); return 1; }
     test_geometry();
@@ -3204,6 +3205,7 @@ int main(int argc, char **argv)
         }
     }
     ID2D1Factory_Release(factory);
+    if (SUCCEEDED(co_hr)) CoUninitialize();
     printf("%d checks, %d failures\n%s\n", checks, failures, failures ? "D2D1 FAIL" : "D2D1 OK");
     return failures ? 1 : 0;
 }

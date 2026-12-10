@@ -288,10 +288,10 @@ static void __cdecl frame_load_cb(IUnknown *obj, const GUID *guid, void *arg)
           "frame_load_cb args bad");
     g_load_cb_count++;
     if (guid && IsEqualGUID(guid, &T_IID_IDirect3DRMFrame)) {
-        /* IDirect3DRMFrame::GetVisuals (slot 45) */
+        /* IDirect3DRMFrame::GetVisuals (slot 32) */
         typedef HRESULT (WINAPI *get_vis_t)(void *, void **);
         IUnknown *arr = NULL;
-        HRESULT hr = ((get_vis_t *)(*(void ***)obj))[45](obj, (void **)&arr);
+        HRESULT hr = ((get_vis_t *)(*(void ***)obj))[32](obj, (void **)&arr);
         CHECK(hr == T_D3DRM_OK && arr != NULL, "Frame::GetVisuals hr=%#lx", (unsigned long)hr);
         if (arr) {
             typedef DWORD (WINAPI *get_sz_t)(void *);
@@ -312,26 +312,26 @@ static void __cdecl frame_load_cb(IUnknown *obj, const GUID *guid, void *arg)
 }
 
 /* Helpers for D3DRM vtable calls */
-static HRESULT d3drm_create_mb(void *rm, void **out) { typedef HRESULT (WINAPI *f)(void *, void **); return ((f *)(*(void ***)rm))[8](rm, out); }
-static HRESULT d3drm_create_frame(void *rm, void *parent, void **out) { typedef HRESULT (WINAPI *f)(void *, void *, void **); return ((f *)(*(void ***)rm))[6](rm, parent, out); }
+static HRESULT d3drm_create_mb(void *rm, void **out) { typedef HRESULT (WINAPI *f)(void *, void **); return ((f *)(*(void ***)rm))[6](rm, out); }
+static HRESULT d3drm_create_frame(void *rm, void *parent, void **out) { typedef HRESULT (WINAPI *f)(void *, void *, void **); return ((f *)(*(void ***)rm))[4](rm, parent, out); }
 static HRESULT d3drm_load(void *rm, void *src, void *oid, const GUID **iids, DWORD ni, DWORD fl, void *lcb, void *la, void *tcb, void *ta, void *pf)
-{ typedef HRESULT (WINAPI *f)(void *, void *, void *, const GUID **, DWORD, DWORD, void *, void *, void *, void *, void *); return ((f *)(*(void ***)rm))[39](rm, src, oid, iids, ni, fl, lcb, la, tcb, ta, pf); }
-static HRESULT obj_get_name(void *o, DWORD *sz, char *buf) { typedef HRESULT (WINAPI *f)(void *, DWORD *, char *); return ((f *)(*(void ***)o))[11](o, sz, buf); }
-static HRESULT mb_load(void *mb, void *src, void *oid, DWORD fl, void *cb, void *ctx) { typedef HRESULT (WINAPI *f)(void *, void *, void *, DWORD, void *, void *); return ((f *)(*(void ***)mb))[13](mb, src, oid, fl, cb, ctx); }
-static HRESULT mb_get_verts(void *mb, DWORD *vc, T_D3DVEC *v, DWORD *nc, T_D3DVEC *n, DWORD *fsz, DWORD *fd) { typedef HRESULT (WINAPI *f)(void *, DWORD *, T_D3DVEC *, DWORD *, T_D3DVEC *, DWORD *, DWORD *); return ((f *)(*(void ***)mb))[36](mb, vc, v, nc, n, fsz, fd); }
-static HRESULT mb_get_uv(void *mb, DWORD i, float *u, float *v) { typedef HRESULT (WINAPI *f)(void *, DWORD, float *, float *); return ((f *)(*(void ***)mb))[37](mb, i, u, v); }
-static int mb_get_fcount(void *mb) { typedef int (WINAPI *f)(void *); return ((f *)(*(void ***)mb))[43](mb); }
-static int mb_get_vcount(void *mb) { typedef int (WINAPI *f)(void *); return ((f *)(*(void ***)mb))[44](mb); }
-static HRESULT mb_create_mesh(void *mb, void **out) { typedef HRESULT (WINAPI *f)(void *, void **); return ((f *)(*(void ***)mb))[46](mb, out); }
-static unsigned mesh_group_count(void *m) { typedef unsigned (WINAPI *f)(void *); return ((f *)(*(void ***)m))[25](m); }
-static HRESULT mesh_get_group(void *m, LONG id, unsigned *vc, unsigned *fc, unsigned *vpf, DWORD *fdsz, unsigned *fd) { typedef HRESULT (WINAPI *f)(void *, LONG, unsigned *, unsigned *, unsigned *, DWORD *, unsigned *); return ((f *)(*(void ***)m))[26](m, id, vc, fc, vpf, fdsz, fd); }
-static DWORD mesh_group_color(void *m, LONG id) { typedef DWORD (WINAPI *f)(void *, LONG); return ((f *)(*(void ***)m))[28](m, id); }
-static HRESULT mesh_group_mat(void *m, LONG id, void **out) { typedef HRESULT (WINAPI *f)(void *, LONG, void **); return ((f *)(*(void ***)m))[31](m, id, out); }
-static HRESULT mesh_group_tex(void *m, LONG id, void **out) { typedef HRESULT (WINAPI *f)(void *, LONG, void **); return ((f *)(*(void ***)m))[32](m, id, out); }
-static float mat_get_power(void *m) { typedef float (WINAPI *f)(void *); return ((f *)(*(void ***)m))[16](m); }
-static HRESULT mat_get_spec(void *m, float *r, float *g, float *b) { typedef HRESULT (WINAPI *f)(void *, float *, float *, float *); return ((f *)(*(void ***)m))[17](m, r, g, b); }
-static HRESULT mat_get_emis(void *m, float *r, float *g, float *b) { typedef HRESULT (WINAPI *f)(void *, float *, float *, float *); return ((f *)(*(void ***)m))[18](m, r, g, b); }
-static HRESULT frame_load(void *fr, void *src, void *oid, DWORD fl, void *cb, void *ctx) { typedef HRESULT (WINAPI *f)(void *, void *, void *, DWORD, void *, void *); return ((f *)(*(void ***)fr))[55](fr, src, oid, fl, cb, ctx); }
+{ typedef HRESULT (WINAPI *f)(void *, void *, void *, const GUID **, DWORD, DWORD, void *, void *, void *, void *, void *); return ((f *)(*(void ***)rm))[33](rm, src, oid, iids, ni, fl, lcb, la, tcb, ta, pf); }
+static HRESULT obj_get_name(void *o, DWORD *sz, char *buf) { typedef HRESULT (WINAPI *f)(void *, DWORD *, char *); return ((f *)(*(void ***)o))[9](o, sz, buf); }
+static HRESULT mb_load(void *mb, void *src, void *oid, DWORD fl, void *cb, void *ctx) { typedef HRESULT (WINAPI *f)(void *, void *, void *, DWORD, void *, void *); return ((f *)(*(void ***)mb))[11](mb, src, oid, fl, cb, ctx); }
+static HRESULT mb_get_verts(void *mb, DWORD *vc, T_D3DVEC *v, DWORD *nc, T_D3DVEC *n, DWORD *fsz, DWORD *fd) { typedef HRESULT (WINAPI *f)(void *, DWORD *, T_D3DVEC *, DWORD *, T_D3DVEC *, DWORD *, DWORD *); return ((f *)(*(void ***)mb))[38](mb, vc, v, nc, n, fsz, fd); }
+static HRESULT mb_get_uv(void *mb, DWORD i, float *u, float *v) { typedef HRESULT (WINAPI *f)(void *, DWORD, float *, float *); return ((f *)(*(void ***)mb))[39](mb, i, u, v); }
+static int mb_get_fcount(void *mb) { typedef int (WINAPI *f)(void *); return ((f *)(*(void ***)mb))[45](mb); }
+static int mb_get_vcount(void *mb) { typedef int (WINAPI *f)(void *); return ((f *)(*(void ***)mb))[46](mb); }
+static HRESULT mb_create_mesh(void *mb, void **out) { typedef HRESULT (WINAPI *f)(void *, void **); return ((f *)(*(void ***)mb))[48](mb, out); }
+static unsigned mesh_group_count(void *m) { typedef unsigned (WINAPI *f)(void *); return ((f *)(*(void ***)m))[22](m); }
+static HRESULT mesh_get_group(void *m, LONG id, unsigned *vc, unsigned *fc, unsigned *vpf, DWORD *fdsz, unsigned *fd) { typedef HRESULT (WINAPI *f)(void *, LONG, unsigned *, unsigned *, unsigned *, DWORD *, unsigned *); return ((f *)(*(void ***)m))[23](m, id, vc, fc, vpf, fdsz, fd); }
+static DWORD mesh_group_color(void *m, LONG id) { typedef DWORD (WINAPI *f)(void *, LONG); return ((f *)(*(void ***)m))[25](m, id); }
+static HRESULT mesh_group_mat(void *m, LONG id, void **out) { typedef HRESULT (WINAPI *f)(void *, LONG, void **); return ((f *)(*(void ***)m))[28](m, id, out); }
+static HRESULT mesh_group_tex(void *m, LONG id, void **out) { typedef HRESULT (WINAPI *f)(void *, LONG, void **); return ((f *)(*(void ***)m))[29](m, id, out); }
+static float mat_get_power(void *m) { typedef float (WINAPI *f)(void *); return ((f *)(*(void ***)m))[14](m); }
+static HRESULT mat_get_spec(void *m, float *r, float *g, float *b) { typedef HRESULT (WINAPI *f)(void *, float *, float *, float *); return ((f *)(*(void ***)m))[15](m, r, g, b); }
+static HRESULT mat_get_emis(void *m, float *r, float *g, float *b) { typedef HRESULT (WINAPI *f)(void *, float *, float *, float *); return ((f *)(*(void ***)m))[16](m, r, g, b); }
+static HRESULT frame_load(void *fr, void *src, void *oid, DWORD fl, void *cb, void *ctx) { typedef HRESULT (WINAPI *f)(void *, void *, void *, DWORD, void *, void *); return ((f *)(*(void ***)fr))[35](fr, src, oid, fl, cb, ctx); }
 
 static void put_u16(BYTE **p, uint16_t v) { memcpy(*p, &v, 2); *p += 2; }
 static void put_u32(BYTE **p, uint32_t v) { memcpy(*p, &v, 4); *p += 4; }
@@ -900,6 +900,10 @@ static void test_d3d10_stateblock_and_effect(void)
 
     blob = NULL;
     hr = pCompileFX1(ok_fx, strlen(ok_fx), NULL, NULL, NULL, 0, 0, &blob, NULL);
+    if (hr == HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND)) {
+        printf("[skip] D3D10CompileEffectFromMemory skipped (no libvkd3d-utils for this arch)\n");
+        return;
+    }
     CHECK(hr == S_OK && blob != NULL && blob->vtbl->GetBufferSize(blob) > 0,
           "d3d10_1 CompileEffect(ok_fx) hr=%#lx blob=%p", (unsigned long)hr, blob);
     if (blob) blob->vtbl->Release(blob);
@@ -921,7 +925,7 @@ static void test_d3d10_stateblock_and_effect(void)
  * ============================================================================ */
 
 DEFINE_GUID(T_IID_IDXCoreAdapterFactory, 0x78ee5945, 0xc36e, 0x4b13, 0xa6, 0x69, 0x00, 0x5d, 0xd1, 0x1c, 0x0f, 0x06);
-DEFINE_GUID(T_IID_IDXCoreAdapter,        0xf0db4c7f, 0xfe5a, 0x42a2, 0xbd, 0x62, 0xf2, 0xa6, 0xbb, 0x6f, 0xc8, 0x02);
+DEFINE_GUID(T_IID_IDXCoreAdapter,        0xf0db4c7f, 0xfe5a, 0x42a2, 0xbd, 0x62, 0xf2, 0xa6, 0xcf, 0x6f, 0xc8, 0x3e);
 
 static void test_vulkan_and_luid(void)
 {
