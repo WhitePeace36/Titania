@@ -3334,7 +3334,6 @@ static WINAPI NTSTATUS_ tt_NtCreateKey(HANDLE *out, DWORD access, OBJECT_ATTRIBU
 static NTSTATUS_ nt_open_key_ex_impl(HANDLE *out, DWORD access, const OBJECT_ATTRIBUTES_ *oa, ULONG opts, bool probe_out, bool probe_oa)
 {
     TT_REG_CALL;
-    (void)opts;
     NTSTATUS pst = 0;
     if (probe_out) {
         if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (NTSTATUS_)pst;
@@ -3345,6 +3344,7 @@ static NTSTATUS_ nt_open_key_ex_impl(HANDLE *out, DWORD access, const OBJECT_ATT
     HANDLE root; std::u16string sub; tt_oa oac;
     NTSTATUS_ st = reg_path(oa, &root, sub, &oac, probe_oa);
     if (st) return st;
+    if (opts & ~0x1Fu) return ST_INVALID_PARAMETER;
     if (probe_out && !access) return ST_ACCESS_DENIED;
     HANDLE h = NULL;
     LONG e = root ? tt_reg_nt_key(root, sub.c_str(), NULL, 0, nt_key_access(access), oac.Attributes & 0x100 /* OBJ_OPENLINK */, false, NULL, &h, NULL)
@@ -3457,21 +3457,13 @@ static NTSTATUS_ nt_query_value_key_impl(HANDLE k, const UNICODE_STRING *name, i
         if (name && !read_host_us(name, n)) return ST_INVALID_PARAMETER;
     }
     if (NTSTATUS_ st = key_ref(k)) return st;
-    FN(rqv, "advapi32", RegQueryValueExW, LONG (WINAPI *RegQueryValueExW_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *));
-    std::u16string path = n;
-    tt_reg_counted_name(&path);
-    DWORD type = 0, size = 0;
-    LONG e = rqv(k, (const WCHAR *)path.c_str(), NULL, &type, NULL, &size);
-    if (e) return reg_status(e);
+    extern LONG tt_reg_nt_query_value(HANDLE h, const std::u16string &name, DWORD *type, std::vector<BYTE> *data, std::u16string *stored_name);
+    DWORD type = 0;
     std::vector<BYTE> data;
-    do {   /* (again when it grew in between) */
-        data.resize(size + 1);
-        size = (DWORD)data.size();
-        e = rqv(k, (const WCHAR *)path.c_str(), NULL, &type, data.data(), &size);
-    } while (e == 234 /* ERROR_MORE_DATA */);
+    std::u16string stored_name;
+    LONG e = tt_reg_nt_query_value(k, n, &type, &data, &stored_name);
     if (e) return reg_status(e);
-    data.resize(size);
-    return value_info(cls, n, type, data, buf, len, ret);
+    return value_info(cls, stored_name, type, data, buf, len, ret);
 }
 static WINAPI NTSTATUS_ tt_NtQueryValueKey(HANDLE k, UNICODE_STRING *name, int cls, void *buf, ULONG len, ULONG *ret)
 {

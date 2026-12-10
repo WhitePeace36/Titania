@@ -615,7 +615,10 @@ void apply(Key *root, const Op &op, bool live)
     switch (op.kind) {
     case OP_CREATE: break;
     case OP_CLASS: k->cls = op.val.name; break;
-    case OP_LINK: k->link = have_links = true; break;
+    case OP_LINK:
+        k->link = true;
+        if (live) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
+        break;
     case OP_SD:
         k->sd = op.val.data; k->sd_dyn = op.val.type != 0;
         if (live && !k->sd.empty()) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
@@ -670,7 +673,7 @@ std::string hive_path(int hive) { return std::string(tt_prefix) + (hive == 0 ? "
 std::string log_path(int hive) { return hive_path(hive) + ".log"; }
 
 /* read a hive file into root (offline when live == false: touches no globals or watches); its epoch */
-uint64_t load_text(Key *root, const char *path, bool live = false, bool *saw_sd = nullptr)
+uint64_t load_text(Key *root, const char *path, bool live = false, bool *saw_sd = nullptr, bool *saw_link = nullptr)
 {
     FILE *f = fopen(path, "r");
     if (!f) return 0;
@@ -719,7 +722,9 @@ uint64_t load_text(Key *root, const char *path, bool live = false, bool *saw_sd 
             const char *p = line + 8;
             cur->cls = wine_unescape(&p);
         } else if (!strcmp(line, "#link") && cur && ours) {
-            cur->link = have_links = true;
+            cur->link = true;
+            if (live) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
+            if (saw_link) *saw_link = true;
         } else if ((line[0] == '"' || (line[0] == '@' && line[1] == '=')) && cur) {   /* '@': Wine's default value */
             const char *p = line + 1;
             Value v; if (line[0] == '"') v.name = wine ? wine_unescape(&p) : unescape(&p);
@@ -878,6 +883,7 @@ void sync(Key *live, Key *fresh)
     live->vol = fresh->vol;
     live->cls = fresh->cls;
     live->link = fresh->link;
+    if (live->link) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
     if (live->sd != fresh->sd || live->sd_dyn != fresh->sd_dyn) { live->sd = fresh->sd; live->sd_dyn = fresh->sd_dyn; notify(live, NOTIFY_SECURITY); }
     if (!live->sd.empty()) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
     std::vector<u16> gone;
@@ -2734,7 +2740,7 @@ LONG locate(Key **p, const char16_t **sub, int view, bool open_link, PathBufs &b
         }
         resolve(*p, *sub, view, p, sub, bufs.view);
         if (moved && closed(*p, *sub)) return ERROR_ACCESS_DENIED;
-        if (!have_links || !*sub) return ERROR_SUCCESS;
+        if (!__atomic_load_n(&have_links, __ATOMIC_ACQUIRE) || !*sub) return ERROR_SUCCESS;
         Key *k = *p;
         const char16_t *s = *sub;
         do { auto c = next(s); k = c.empty() ? nullptr : child(k, c, false); } while (k && !k->link);
@@ -2797,7 +2803,7 @@ LONG find_key(Key *p, const char16_t *sub, int view, bool create, DWORD opt, Key
             const char16_t *nx = e;
             while (*nx == u'\\') nx++;
             /* a missing Wow6432Node inserted by the 32-bit view (e.g. HKCU\Software\Classes\Wow6432Node) is not a missing parent */
-            if (*nx && !comp_is({ s, (size_t)(e - s) }, "Wow6432Node")) parents++;
+            if (*nx && !(view == 32 && comp_is({ s, (size_t)(e - s) }, "Wow6432Node"))) parents++;
             s = nx;
         }
         if (parents) return ERROR_FILE_NOT_FOUND;
@@ -3391,7 +3397,7 @@ void set_class(Key *k, const u16 &cls)
     Value v; v.name = cls;
     record(OP_CLASS, k, &v);
 }
-void set_link(Key *k) { k->link = have_links = true; record(OP_LINK, k); }
+void set_link(Key *k) { k->link = true; __atomic_store_n(&have_links, true, __ATOMIC_RELEASE); record(OP_LINK, k); }
 void copy_into(Key *dst, const Key *src, bool vol)
 {
     if (!src->cls.empty() && dst->cls != src->cls) set_class(dst, src->cls);
@@ -3456,7 +3462,7 @@ bool save_tree(Key *k, const std::string &path, bool keep_vol)
     return ok;
 }
 /* a hive file into a private tree (safe outside reg.lock: touches no global state): ERROR_SUCCESS, ERROR_FILE_NOT_FOUND or ERROR_BADDB */
-LONG load_tree(const std::string &path, Key *root, bool *saw_sd = nullptr)
+LONG load_tree(const std::string &path, Key *root, bool *saw_sd = nullptr, bool *saw_link = nullptr)
 {
     FILE *f = fopen(path.c_str(), "r");
     if (!f) return ERROR_FILE_NOT_FOUND;
@@ -3464,7 +3470,7 @@ LONG load_tree(const std::string &path, Key *root, bool *saw_sd = nullptr)
     bool ours = fgets(head, sizeof head, f) && !strncmp(head, "TITANIA REGISTRY 1", 18);
     fclose(f);
     if (!ours) return 1009 /* ERROR_BADDB */;
-    load_text(root, path.c_str(), false, saw_sd);
+    load_text(root, path.c_str(), false, saw_sd, saw_link);
     return ERROR_SUCCESS;
 }
 
@@ -3645,14 +3651,15 @@ LONG load_app_key(const char16_t *file, HANDLE *out, DWORD options, DWORD reserv
     for (auto &m : mounts) if (!m.root->parent && m.file == path && !m.root->deleted) { *out = new_handle(m.root); return ERROR_SUCCESS; }
     Key *root = new Key;
     root->name = u"AppKey";
-    bool saw_sd = false;
-    LONG r = load_tree(path, root, &saw_sd);
+    bool saw_sd = false, saw_link = false;
+    LONG r = load_tree(path, root, &saw_sd, &saw_link);
     if (r == ERROR_FILE_NOT_FOUND) {   /* a new hive file */
         if (!save_tree(root, path, true)) { delete root; return errno == ENOENT ? ERROR_PATH_NOT_FOUND : ERROR_ACCESS_DENIED; }
         r = ERROR_SUCCESS;
     }
     if (r) { destroy(root); return r; }
     if (saw_sd) __atomic_store_n(&tt_reg_checks, true, __ATOMIC_RELEASE);
+    if (saw_link) __atomic_store_n(&have_links, true, __ATOMIC_RELEASE);
     mounts.push_back({ root, path, false });
     *out = new_handle(root);
     return ERROR_SUCCESS;
@@ -3920,6 +3927,23 @@ LONG tt_reg_enum_open(HANDLE h, DWORD index, HANDLE *out)
 }
 /* a counted name as the calls here take it (NAME_NUL) */
 void tt_reg_counted_name(u16 *n) { *n = path_of(*n); }
+/* NtQueryValueKey: one-lock lookup preserving the value's stored name case */
+LONG tt_reg_nt_query_value(HANDLE h, const u16 &name, DWORD *type, std::vector<uint8_t> *data, u16 *stored_name)
+{
+    TT_REG_CALL;
+    tt::ScopedLock l(reg.lock);
+    Cr cr;
+    Key *k = key_of(h, nullptr, &cr);
+    if (!k) return no_key();
+    if (LONG e = need(h, k, KEY_QUERY)) return e;
+    u16 path = path_of(name);
+    const Value *v = find_value(k, cr, path.c_str());
+    if (!v) return ERROR_FILE_NOT_FOUND;
+    if (type) *type = v->type;
+    if (data) *data = v->data;
+    if (stored_name) *stored_name = v->name;
+    return ERROR_SUCCESS;
+}
 /* NtQueryMultipleValueKey: several values at once, none changing in between */
 LONG tt_reg_query_values(HANDLE h, const std::vector<u16> &names, std::vector<DWORD> *types, std::vector<std::vector<uint8_t>> *data)
 {
@@ -4257,8 +4281,8 @@ std::string tt_fp::claim_mounted_device(char letter, const std::string &data)
 
 /* ------------------------------------------------------------------ exports */
 
-static WINAPI LONG tt_RegOpenKeyExW(HANDLE k, LPCWSTR sub, DWORD opt, DWORD sam, HANDLE *out) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(out)); return open_key(k, ssub.s, false, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam); }
-static WINAPI LONG tt_RegOpenKeyExA(HANDLE k, LPCSTR sub, DWORD opt, DWORD sam, HANDLE *out) { TT_REG_CALL_ARGS(str_ok(sub) && out_ok(out)); if (!k) return ERROR_INVALID_HANDLE; /* *out stays (the W function clears it) */ u16 s = from_a(sub); return open_key(k, sub ? s.c_str() : nullptr, false, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam); }
+static WINAPI LONG tt_RegOpenKeyExW(HANDLE k, LPCWSTR sub, DWORD opt, DWORD sam, HANDLE *out) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(out)); if (!out || (opt & ~0x1Fu)) return ERROR_INVALID_PARAMETER; return open_key(k, ssub.s, false, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam); }
+static WINAPI LONG tt_RegOpenKeyExA(HANDLE k, LPCSTR sub, DWORD opt, DWORD sam, HANDLE *out) { TT_REG_CALL_ARGS(str_ok(sub) && out_ok(out)); if (!k) return ERROR_INVALID_HANDLE; /* *out stays (the W function clears it) */ if (!out || (opt & ~0x1Fu)) return ERROR_INVALID_PARAMETER; u16 s = from_a(sub); return open_key(k, sub ? s.c_str() : nullptr, false, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam); }
 /* RegOpenKey without a subkey gives back the key it was passed (Windows) */
 static WINAPI LONG tt_RegOpenKeyW(HANDLE k, LPCWSTR sub, HANDLE *out)
 {

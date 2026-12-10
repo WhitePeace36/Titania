@@ -2551,14 +2551,35 @@ static void test_keys_588b(void)
     CHECK(!del(link), "delete it"); RegCloseKey(link);
     CHECK(!RegOpenKeyW(k, L"target", &k2), "the target stays"); RegCloseKey(k2);
 
-    /* L6: caller-supplied 0x10000 (internal OPT_NO_PARENTS) rejected by RegCreateKeyExW/A */
+    /* L6: caller-supplied 0x10000 (internal OPT_NO_PARENTS) rejected by RegCreateKeyExW/A, RegOpenKeyExW/A, NtOpenKeyEx */
     CHECK(RegCreateKeyExW(k, L"optbad", 0, NULL, 0x10000, KEY_ALL_ACCESS, NULL, &k2, NULL) == ERROR_INVALID_PARAMETER, "RegCreateKeyExW opt 0x10000");
     CHECK(RegCreateKeyExA(k, "optbad", 0, NULL, 0x10000, KEY_ALL_ACCESS, NULL, &k2, NULL) == ERROR_INVALID_PARAMETER, "RegCreateKeyExA opt 0x10000");
+    CHECK(RegOpenKeyExW(k, L"target", 0x10000, KEY_READ, &k2) == ERROR_INVALID_PARAMETER, "RegOpenKeyExW opt 0x10000");
+    CHECK(RegOpenKeyExA(k, "target", 0x10000, KEY_READ, &k2) == ERROR_INVALID_PARAMETER, "RegOpenKeyExA opt 0x10000");
+    {
+        LONG (WINAPI *open_ex)(HANDLE *, DWORD, OA588 *, ULONG) = (void *)GetProcAddress(nt, "NtOpenKeyEx");
+        if (open_ex) {
+            oa.root = k; oa.attrs = 0x40;
+            NAME("target");
+            h = NULL; r = open_ex(&h, KEY_READ, &oa, 0x10000);
+            CHECK(r == (LONG)0xC000000D && !h, "NtOpenKeyEx opt 0x10000 %lx", r);
+        }
+    }
 
-    /* L5: OPT_NO_PARENTS allows auto-inserted Wow6432Node under HKCU\Software\Classes, still rejects real missing parents */
+    /* L5: OPT_NO_PARENTS allows auto-inserted Wow6432Node under HKCU\Software\Classes in 32-bit view,
+     * still rejects missing Wow6432Node in 64-bit view and any other missing parents */
     {
         HKEY cls = NULL;
         if (!RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Classes", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &cls, NULL)) {
+            HKEY w64 = NULL;
+            if (RegOpenKeyExW(cls, L"Wow6432Node", 0, KEY_READ | KEY_WOW64_64KEY, &w64) == ERROR_FILE_NOT_FOUND) {
+                oa.root = cls; oa.attrs = 0x40;
+                NAME("Wow6432Node\\NoParent601");
+                h = NULL; r = create(&h, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &oa, 0, NULL, 0, NULL);
+                CHECK(r == (LONG)0xC0000034 && !h, "NtCreateKey 64-bit missing HKCU\\Software\\Classes\\Wow6432Node %lx", r);
+            } else if (w64) {
+                RegCloseKey(w64);
+            }
             oa.root = cls; oa.attrs = 0x40;
             NAME("CLSID");
             r = create(&h, KEY_ALL_ACCESS | KEY_WOW64_32KEY, &oa, 0, NULL, 0, NULL);
@@ -2570,9 +2591,35 @@ static void test_keys_588b(void)
             RegCloseKey(cls);
         }
         oa.root = k; oa.attrs = 0x40;
+        NAME("Wow6432Node\\Leaf601");
+        h = NULL; r = create(&h, KEY_ALL_ACCESS | KEY_WOW64_64KEY, &oa, 0, NULL, 0, NULL);
+        CHECK(r == (LONG)0xC0000034 && !h, "NtCreateKey 64-bit missing intermediate Wow6432Node %lx", r);
+        CHECK(RegOpenKeyExW(k, L"Wow6432Node", 0, KEY_READ | KEY_WOW64_64KEY, &k2) == ERROR_FILE_NOT_FOUND, "64-bit did not create Wow6432Node");
         NAME("NoParent588\\Wow6432Node");
         r = create(&h, KEY_ALL_ACCESS, &oa, 0, NULL, 0, NULL);
         CHECK(r == (LONG)0xC0000034, "NtCreateKey missing parent before leaf Wow6432Node %lx", r);
+    }
+
+    /* rev-588 follow-up: NtQueryValueKey KeyValueBasicInformation / KeyValueFullInformation preserves stored name case */
+    {
+        LONG (WINAPI *qvk)(HANDLE, US588 *, ULONG, void *, ULONG, ULONG *) = (void *)GetProcAddress(nt, "NtQueryValueKey");
+        if (qvk) {
+            DWORD val601 = 0x12345678u;
+            CHECK(!RegSetValueExW(k, L"MixedCase601", 0, REG_DWORD, (const BYTE *)&val601, sizeof val601), "set MixedCase601");
+            US588 qn = { 24, 24, L"mixedcase601" };
+            struct { ULONG title, type, nlen; WCHAR name[32]; } basic;
+            ULONG got = 0;
+            memset(&basic, 0, sizeof basic);
+            r = qvk(k, &qn, 0 /* KeyValueBasicInformation */, &basic, sizeof basic, &got);
+            CHECK(r == 0 && basic.type == REG_DWORD && basic.nlen == 24 && !memcmp(basic.name, L"MixedCase601", 24),
+                  "KeyValueBasicInformation stored case r=%lx nlen=%lu", r, basic.nlen);
+            struct { ULONG title, type, doff, dlen, nlen; WCHAR name[32]; } full;
+            memset(&full, 0, sizeof full);
+            r = qvk(k, &qn, 1 /* KeyValueFullInformation */, &full, sizeof full, &got);
+            CHECK(r == 0 && full.type == REG_DWORD && full.dlen == 4 && full.nlen == 24 && !memcmp(full.name, L"MixedCase601", 24),
+                  "KeyValueFullInformation stored case r=%lx nlen=%lu", r, full.nlen);
+            RegDeleteValueW(k, L"MixedCase601");
+        }
     }
 
     /* L7: RtlpNtCreateKey and RtlCreateRegistryKey require existing parent keys */
