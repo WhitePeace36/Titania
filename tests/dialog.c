@@ -475,7 +475,7 @@ static void test_reentrant_destroy_uaf(void)
     CHECK(end_destroy_cmd_seen == 1 && IsWindowEnabled(owner) && owner_enable_true_count == 1);
     owner_enable_true_count = 0;
     CHECK(DialogBoxIndirectParamW(inst, build_template(0), owner, end_and_destroy_init_dlg, 0) == 77);
-    CHECK(IsWindowEnabled(owner) && owner_enable_true_count == 0);
+    CHECK(IsWindowEnabled(owner) && owner_enable_true_count == 1);
     DestroyWindow(owner);
 
     /* Audit 1.14: BUTTON (BS_NOTIFY) and EDIT destroyed by parent inside BN_SETFOCUS/EN_SETFOCUS during WM_LBUTTONDOWN */

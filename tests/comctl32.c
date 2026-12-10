@@ -2489,11 +2489,11 @@ int main(void)
     norder = 0;
     CHECK(SendMessageW(w, WM_USER + 1, 5, 0) == 105 && norder == 1);   /* the original proc is back */
     DestroyWindow(w);
-    /* the window keeps its kind while subclassed and after (comctl32 installs and restores with the
-     * window's A/W API; bug: an ANSI window came back Unicode, its ANSI procedure got UTF-16 characters) */
+    /* Windows converts an ANSI window to Unicode while subclassed via SetWindowLongPtrW,
+     * and restores the original ANSI procedure on uninstall. */
     w = CreateWindowExA(0, "EDIT", "", 0, 0, 0, 10, 10, HWND_MESSAGE, NULL, NULL, NULL);
     CHECK(w && !IsWindowUnicode(w));
-    CHECK(SetWindowSubclass(w, sub1, 1, 11) && !IsWindowUnicode(w));
+    CHECK(SetWindowSubclass(w, sub1, 1, 11) && IsWindowUnicode(w));
     CHECK(RemoveWindowSubclass(w, sub1, 1) && !IsWindowUnicode(w));
     DestroyWindow(w);
     w = CreateWindowExW(0, L"EDIT", L"", 0, 0, 0, 10, 10, HWND_MESSAGE, NULL, NULL, NULL);

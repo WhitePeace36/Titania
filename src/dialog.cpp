@@ -610,8 +610,7 @@ INT_PTR modal_loop(HWND h, HWND owner)
         if (!IsDialogMessageW_(h, &m)) { TranslateMessage_(&m); DispatchMessageW_(&m); }
     }
     INT_PTR r = d->ended ? d->result : 1;
-    /* Only EndDialog re-enables the owner; exiting via WM_QUIT or DestroyWindow leaves owner disabled. */
-    if (d->ended && d->owner_disabled) {
+    if (d->owner_disabled) {
         HWND reenable = d->owner;
         d->owner_disabled = false;
         if (reenable && is_window(reenable)) enable_window(reenable, true);
