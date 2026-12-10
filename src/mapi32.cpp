@@ -1158,6 +1158,7 @@ struct IPropDataImpl final : IPropData_ {
     PFN_ALLOCATEMORE alloc_more_;
     PFN_FREEBUFFER free_;
     ULONG obj_access_ = 2; /* IPROP_READWRITE */
+    std::atomic<HRESULT> last_err_{S_OK};
     std::vector<Entry> props_;
 
     IPropDataImpl(PFN_ALLOCATEBUFFER a, PFN_ALLOCATEMORE m, PFN_FREEBUFFER f)
@@ -1202,7 +1203,7 @@ struct IPropDataImpl final : IPropData_ {
         (void)ulFlags;
         if (!lppMAPIError || !tt_mem_writable(lppMAPIError, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
         *lppMAPIError = nullptr;
-        if (SUCCEEDED(hResult)) return S_OK;
+        if (SUCCEEDED(hResult) || last_err_.load(std::memory_order_acquire) != hResult) return S_OK;
         struct MapiError_ { ULONG ulVersion; char *lpszError; char *lpszComponent; ULONG ulLowLevelError; ULONG ulContext; };
         LPVOID mem = nullptr;
         SCODE sc = alloc_((ULONG)sizeof(MapiError_), &mem);
@@ -1551,6 +1552,7 @@ struct IPropDataImpl final : IPropData_ {
             if (!tt_mem_writable(lppProblems, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
             *lppProblems = nullptr;
         }
+        if (!lpTags) return MAPI_E_INVALID_PARAMETER;
         std::vector<ULONG> tags;
         if (!read_tag_array(lpTags, tags)) return MAPI_E_INVALID_PARAMETER;
         pthread_mutex_lock(&mu_);

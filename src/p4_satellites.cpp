@@ -2658,7 +2658,7 @@ struct PStoreImpl final : IPStore_sat {
     }
     HRESULT WINAPI ReadAccessRuleset(DWORD, const GUID *, const GUID *, void **pp, DWORD) override {
         if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
-        return (HRESULT)0x800C0005; /* PST_E_ITEM_NO_EXIST */
+        return (HRESULT)0x800C0005; /* PST_E_TYPE_NO_EXISTS */
     }
     HRESULT WINAPI WriteAccessRuleset(DWORD, const GUID *, const GUID *, void *, DWORD) override { return S_OK; }
     HRESULT WINAPI EnumTypes(DWORD, DWORD, void **pp) override {
