@@ -620,7 +620,7 @@ static bool guard_consume_locked(uintptr_t a)
  * of an overflow did not fit, the process ended). */
 static uintptr_t stack_room(tt_thread *t, uintptr_t lo, uintptr_t hi)
 {
-    uintptr_t room = (hi - lo) / 4, most = 0x8000, least = TT_64 ? 0x2000 : 0x1000, want = *(uint32_t *)(t->teb + TEB_GuaranteedStackBytes);
+    uintptr_t room = (hi - lo) / 4, most = 0x7000, least = TT_64 ? 0x2000 : 0x1000, want = *(uint32_t *)(t->teb + TEB_GuaranteedStackBytes);
     if (room > most) room = most;
     if (room < least) room = least;
     if (room < want && want < hi - lo) room = want;

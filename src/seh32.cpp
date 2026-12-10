@@ -149,12 +149,19 @@ static WINAPI void tt_RtlSetUnhandledExceptionFilter(veh_fn f) { __atomic_store_
  * stayed 1 and every later call skipped the filter). The dispatcher's unhandled path goes through the same
  * guard (bug: it called the filter directly, so a filter calling UnhandledExceptionFilter ran twice). */
 static __thread uintptr_t top_filter_frame;   /* the running filter call's frame, 0: none */
+/* the lowest address code of this thread may run at: below StackLimit lies the room for the handlers of a stack
+ * overflow (64 KiB at most; bug: RtlUnwind in such a handler refused its frames, STATUS_INVALID_DISPOSITION) */
+static uintptr_t stack_low(void)
+{
+    uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_StackLimit), alloc = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack);
+    return alloc && alloc < lo && lo - alloc <= 0x10000 ? alloc : lo;
+}
 /* every jump that leaves frames (RtlRestoreContext/RtlUnwind targets, longjmp) reports its new stack pointer:
  * a filter call below it was left without returning (bug: the stale guard skipped the filter for every later
  * call deeper on the stack, which includes most real crashes) */
 static bool on_this_stack(uintptr_t a)
 {
-    uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_StackLimit), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
+    uintptr_t lo = stack_low(), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
     return !lo || !hi || (a >= lo && a < hi);
 }
 /* the most records the handler chain of this stack can have: the end of one that goes in circles (bug: 4096, which a
@@ -305,7 +312,7 @@ static EXCEPTION_REGISTRATION_RECORD *chain_head(void) { return *(EXCEPTION_REGI
 static void chain_set(EXCEPTION_REGISTRATION_RECORD *r) { *(EXCEPTION_REGISTRATION_RECORD **)(tt_teb() + TEB_ExceptionList) = r; }
 static bool frame_ok(EXCEPTION_REGISTRATION_RECORD *f)
 {
-    uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_StackLimit), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
+    uintptr_t lo = stack_low(), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
     uintptr_t a = (uintptr_t)f;
     return !(a & 3) && (!lo || !hi || (a >= lo && a + sizeof *f <= hi));
 }
