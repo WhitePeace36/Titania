@@ -690,9 +690,10 @@ BOOL notify(DWORD msg, Req &q)
     switch (msg) {
     case NIM_ADD_:
         if (found) break;   /* there already */
-        if (watcher_state <= 0) {   /* no notification area yet: still accept locally and tell when one appears */
+        if (watcher_state <= 0) {   /* no notification area: told when one appears */
             bool seen = false; for (HWND h : taskbar_waiters) seen |= h == q.hwnd;
             if (q.hwnd && !seen) taskbar_waiters.push_back(q.hwnd);
+            break;
         }
         reg.push_back({ q.hwnd, q.id, g, q.guid });
         ok = go = true;
@@ -712,11 +713,11 @@ BOOL notify(DWORD msg, Req &q)
 
 static WINAPI BOOL tt_Shell_NotifyIconW(DWORD msg, const NIDW *d)
 {
-    if (!d || !tt_mem_readable(d, sizeof(DWORD))) { tt_set_last_error((DWORD)E_FAIL); return FALSE; }
+    if (!d || !tt_mem_readable(d, offsetof(NIDW, uFlags))) { tt_set_last_error((DWORD)E_FAIL); return FALSE; }
     Req q = {};
     q.level = level_of<NIDW>(d->cbSize, 2);
     if (!q.level) {
-        if (!tt_mem_readable(d, offsetof(NIDW, uFlags))) { tt_set_last_error((DWORD)E_FAIL); return FALSE; }
+        if (msg != NIM_DELETE_) { tt_set_last_error((DWORD)E_FAIL); return FALSE; }
         q.level = 1;
     }
     q.hwnd = d->hWnd; q.id = d->uID;
@@ -746,11 +747,11 @@ static std::u16string a2w(const char *s, size_t max)
 }
 static WINAPI BOOL tt_Shell_NotifyIconA(DWORD msg, const NIDA *d)
 {
-    if (!d || !tt_mem_readable(d, sizeof(DWORD))) { tt_set_last_error((DWORD)E_FAIL); return FALSE; }
+    if (!d || !tt_mem_readable(d, offsetof(NIDA, uFlags))) { tt_set_last_error((DWORD)E_FAIL); return FALSE; }
     Req q = {};
     q.level = level_of<NIDA>(d->cbSize, 1);
     if (!q.level) {
-        if (!tt_mem_readable(d, offsetof(NIDA, uFlags))) { tt_set_last_error((DWORD)E_FAIL); return FALSE; }
+        if (msg != NIM_DELETE_) { tt_set_last_error((DWORD)E_FAIL); return FALSE; }
         q.level = 1;
     }
     q.hwnd = d->hWnd; q.id = d->uID;

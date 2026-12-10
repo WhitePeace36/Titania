@@ -460,7 +460,7 @@ bool resolve_map(HKEY mk, const ws &sec, const ws *key, IniMapTarget &out, bool 
 {
     if (is_subkey_sec) *is_subkey_sec = false;
     RegKey sk;
-    if (reg_open(mk, sec, K_READ | K_WOW64_64, sk) == 0) {
+    if (!sec.empty() && reg_open(mk, sec, K_READ | K_WOW64_64, sk) == 0) {
         if (is_subkey_sec) *is_subkey_sec = true;
         if (!key) return false;
         ws spec;
@@ -483,6 +483,40 @@ void reg_clear_all_values(HKEY root, const ws &subkey)
     std::vector<std::pair<ws, ws>> vals;
     reg_enum_values(k.h, vals, false);
     for (auto &kv : vals) reg_del_val(k.h, kv.first);
+}
+void collect_subkey_section(HKEY sk, const ws &sec, const ws &file, bool keys_only, std::vector<ws> &items)
+{
+    std::vector<ws> seen;
+    auto has_seen = [&](const ws &k) { for (auto &s : seen) if (ieq(s, k)) return true; return false; };
+    std::vector<std::pair<ws, ws>> mvals; reg_enum_values(sk, mvals, true);
+    bool has_def = false;
+    IniMapTarget def_t;
+    for (auto &kv : mvals) {
+        IniMapTarget t;
+        if (!parse_map_target(kv.second, t)) continue;
+        if (kv.first.empty()) { has_def = true; def_t = t; continue; }
+        seen.push_back(kv.first);
+        RegKey tk; ws v;
+        if (reg_open(t.root, t.subkey, K_READ, tk) == 0 && reg_get_sz(tk.h, &kv.first, v))
+            items.push_back(keys_only ? kv.first : (kv.first + u"=" + v));
+    }
+    if (has_def) {
+        RegKey tk;
+        if (reg_open(def_t.root, def_t.subkey, K_READ, tk) == 0) {
+            std::vector<std::pair<ws, ws>> dvals; reg_enum_values(tk.h, dvals, true);
+            for (auto &dv : dvals) if (!dv.first.empty() && !has_seen(dv.first)) {
+                seen.push_back(dv.first);
+                items.push_back(keys_only ? dv.first : (dv.first + u"=" + dv.second));
+            }
+        }
+    } else {
+        std::lock_guard<std::mutex> l(ini_lock);
+        ini_file &f = load_read(file);
+        int b, e; section_range(f, sec, &b, &e);
+        if (b >= 0) for (int i = b; i < e; i++)
+            if (f.lines[i].kind == 2 && (!keys_only || f.lines[i].has_eq) && !has_seen(f.lines[i].name))
+                items.push_back(keys_only ? f.lines[i].name : (f.lines[i].has_eq ? f.lines[i].name + u"=" + f.lines[i].value : f.lines[i].name));
+    }
 }
 }
 
@@ -522,9 +556,15 @@ static DWORD get_string(const ws *sec, const ws *key, const ws *def, ws *out, DW
                 return copy_value(d, out, size);
             }
         } else {
-            bool subsec = false;
+            RegKey sk;
+            if (!sec->empty() && reg_open(mk.h, *sec, K_READ | K_WOW64_64, sk) == 0) {
+                std::vector<ws> keys;
+                collect_subkey_section(sk.h, *sec, file, true, keys);
+                if (keys.empty()) { out->assign(size >= 2 ? 2 : size, u'\0'); return 0; }
+                return copy_keys(keys, out, size);
+            }
             IniMapTarget t;
-            if (resolve_map(mk.h, *sec, nullptr, t, &subsec)) {
+            if (resolve_map(mk.h, *sec, nullptr, t)) {
                 std::vector<ws> keys;
                 RegKey tk;
                 if (reg_open(t.root, t.subkey, K_READ, tk) == 0) {
@@ -583,7 +623,7 @@ static BOOL write_string(const ws *sec, const ws *key, const ws *val, const ws &
             }
         } else {
             RegKey sk;
-            if (reg_open(mk.h, *sec, K_READ | K_WOW64_64, sk) == 0) {
+            if (!sec->empty() && reg_open(mk.h, *sec, K_READ | K_WOW64_64, sk) == 0) {
                 std::vector<std::pair<ws, ws>> mvals;
                 reg_enum_values(sk.h, mvals, true);
                 bool has_def = false;
@@ -655,38 +695,9 @@ static DWORD get_section(const ws &sec, ws *out, DWORD size, const ws &file)
     RegKey mk;
     if (open_ini_map(file, mk)) {
         RegKey sk;
-        if (reg_open(mk.h, sec, K_READ | K_WOW64_64, sk) == 0) {
-            std::vector<ws> items, seen;
-            auto has_seen = [&](const ws &k) { for (auto &s : seen) if (ieq(s, k)) return true; return false; };
-            std::vector<std::pair<ws, ws>> mvals; reg_enum_values(sk.h, mvals, true);
-            bool has_def = false;
-            IniMapTarget def_t;
-            for (auto &kv : mvals) {
-                IniMapTarget t;
-                if (!parse_map_target(kv.second, t)) continue;
-                if (kv.first.empty()) { has_def = true; def_t = t; continue; }
-                seen.push_back(kv.first);
-                RegKey tk; ws v;
-                if (reg_open(t.root, t.subkey, K_READ, tk) == 0 && reg_get_sz(tk.h, &kv.first, v))
-                    items.push_back(kv.first + u"=" + v);
-            }
-            if (has_def) {
-                RegKey tk;
-                if (reg_open(def_t.root, def_t.subkey, K_READ, tk) == 0) {
-                    std::vector<std::pair<ws, ws>> dvals; reg_enum_values(tk.h, dvals, true);
-                    for (auto &dv : dvals) if (!dv.first.empty() && !has_seen(dv.first)) {
-                        seen.push_back(dv.first);
-                        items.push_back(dv.first + u"=" + dv.second);
-                    }
-                }
-            } else {
-                std::lock_guard<std::mutex> l(ini_lock);
-                ini_file &f = load_read(file);
-                int b, e; section_range(f, sec, &b, &e);
-                if (b >= 0) for (int i = b; i < e; i++)
-                    if (f.lines[i].kind == 2 && !has_seen(f.lines[i].name))
-                        items.push_back(f.lines[i].has_eq ? f.lines[i].name + u"=" + f.lines[i].value : f.lines[i].name);
-            }
+        if (!sec.empty() && reg_open(mk.h, sec, K_READ | K_WOW64_64, sk) == 0) {
+            std::vector<ws> items;
+            collect_subkey_section(sk.h, sec, file, false, items);
             tt_set_last_error(0);
             return copy_keys(items, out, size);
         }

@@ -152,46 +152,55 @@ HRESULT canonicalize(const WCHAR *in, ULONG flags, WStr &res)
     }
     size_t root = res.size();
 
-    /* Drive-relative paths like "C:", "C:.", "C:..", "C:..\", "C:...\" keep leading dots untouched */
+    /* Drive-relative paths: "C:", trailing-slash dot forms ("C:.\", "C:..\"), or DO_NOT_NORMALIZE_SEGMENTS stay untouched;
+     * bare dot forms ("C:.", "C:..", "C:...", "C:.\.") normalize to "C:\" when segment normalization is enabled. */
+    bool skip_norm = false;
     if (drive_rel && (pos == total || p[pos] == '.')) {
-        res.insert(res.end(), p + pos, p + total);
-        if ((flags & ENSURE_TRAILING_SLASH) && res.back() != '\\') res.push_back('\\');
-        return S_OK;
-    }
-
-    std::vector<WStr> segs;
-    bool trailing = total > pos && p[total - 1] == '\\';
-    bool popped_to_empty = false;
-    for (const WCHAR *s = p + pos; *s; ) {
-        const WCHAR *e = seg_end(s);
-        WStr seg(s, e);
-        if (seg.size() == 1 && seg[0] == '.') {
-            /* drop */
-        } else if (seg.size() == 2 && seg[0] == '.' && seg[1] == '.') {
-            if (!segs.empty()) {
-                segs.pop_back();
-                if (segs.empty() && root == 0) popped_to_empty = true;
-                else if (segs.empty() && is_unc_root && !*e) { res = { '\\' }; root = 1; }
-            } else if (is_unc_root && res.size() == 2 && !*e && total > pos + 2 && p[pos] == '\\') {
-                res = { '\\' }; root = 1;
-            }
+        if (pos == total || (flags & DO_NOT_NORMALIZE_SEGMENTS) || p[total - 1] == '\\') {
+            res.insert(res.end(), p + pos, p + total);
+            skip_norm = true;
         } else {
-            segs.push_back(seg);
+            bool dots_only = true;
+            for (size_t i = pos; i < total; i++) if (p[i] != '.' && p[i] != '\\') { dots_only = false; break; }
+            if (dots_only) { res.push_back('\\'); skip_norm = true; }
         }
-        if (!*e) break;
-        s = e + 1;
     }
-    if (popped_to_empty && root == 0 && !segs.empty()) { res.push_back('\\'); root = 1; }
-    for (size_t i = 0; i < segs.size(); i++) {
-        if (i) res.push_back('\\');
-        res.insert(res.end(), segs[i].begin(), segs[i].end());
-    }
-    if (trailing && !segs.empty()) res.push_back('\\');
-    else if (trailing && segs.empty() && is_unc_root && total >= pos + 2 && p[total - 2] == '\\' && (p[pos] == '.' || p[pos] == '\\')) res.push_back('\\');
 
-    if (!(flags & DO_NOT_NORMALIZE_SEGMENTS)) {            /* "a." -> "a", but keep "*." */
-        while (res.size() > root && res.back() == '.' && !(res.size() >= 2 && res[res.size() - 2] == '*')) res.pop_back();
-        if (res.size() == 2 && res[0] == ':' && res[1] == ':' && total > 2 && p[2] == '.') res.push_back('\\');
+    if (!skip_norm) {
+        std::vector<WStr> segs;
+        bool trailing = total > pos && p[total - 1] == '\\';
+        bool popped_to_empty = false;
+        for (const WCHAR *s = p + pos; *s; ) {
+            const WCHAR *e = seg_end(s);
+            WStr seg(s, e);
+            if (seg.size() == 1 && seg[0] == '.') {
+                /* drop */
+            } else if (seg.size() == 2 && seg[0] == '.' && seg[1] == '.') {
+                if (!segs.empty()) {
+                    segs.pop_back();
+                    if (segs.empty() && root == 0) popped_to_empty = true;
+                    else if (segs.empty() && is_unc_root && !*e) { res = { '\\' }; root = 1; }
+                } else if (is_unc_root && res.size() == 2 && !*e && total > pos + 2 && p[pos] == '\\') {
+                    res = { '\\' }; root = 1;
+                }
+            } else {
+                segs.push_back(seg);
+            }
+            if (!*e) break;
+            s = e + 1;
+        }
+        if (popped_to_empty && root == 0 && !segs.empty()) { res.push_back('\\'); root = 1; }
+        for (size_t i = 0; i < segs.size(); i++) {
+            if (i) res.push_back('\\');
+            res.insert(res.end(), segs[i].begin(), segs[i].end());
+        }
+        if (trailing && !segs.empty()) res.push_back('\\');
+        else if (trailing && segs.empty() && is_unc_root && total >= pos + 2 && p[total - 2] == '\\' && (p[pos] == '.' || p[pos] == '\\')) res.push_back('\\');
+
+        if (!(flags & DO_NOT_NORMALIZE_SEGMENTS)) {        /* "a." -> "a", but keep "*." */
+            while (res.size() > root && res.back() == '.' && !(res.size() >= 2 && res[res.size() - 2] == '*')) res.pop_back();
+            if (res.size() == 2 && res[0] == ':' && res[1] == ':' && total > 2 && p[2] == '.') res.push_back('\\');
+        }
     }
     if (res.empty()) res.push_back('\\');
     bool want_long = (flags & ENSURE_IS_EXTENDED_LENGTH_PATH) != 0;
@@ -441,8 +450,8 @@ static WINAPI HRESULT tt_PathCchRemoveFileSpec(WCHAR *path, size_t cch)
     if (n == cch) return E_INVALIDARG;
     long r = root_len(path);
     if (r < 0) r = 0;
-    /* the backslash after a UNC share is not part of the root here: "\\a\b\" -> "\\a\b" (but keep "\\" as root) */
-    if (r > 2 && path[r - 1] == '\\' && (is_unc(path) || is_prefixed_unc(path))) r--;
+    /* the backslash after a UNC share is not part of the root here: "\\a\b\" -> "\\a\b" (keep "\\" and "\\?\UNC\") */
+    if (r > (is_unc(path) ? 2 : 8) && path[r - 1] == '\\' && (is_unc(path) || is_prefixed_unc(path))) r--;
     if ((long)n <= r) return S_FALSE;
     long i = (long)n - 1;
     while (i >= r && path[i] != '\\') i--;

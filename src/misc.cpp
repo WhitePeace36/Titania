@@ -146,7 +146,8 @@ static bool valid_shell_tok(HANDLE tok)
 {
     if (!tok || tok == (HANDLE)(LONG_PTR)-1 || tok == (HANDLE)(LONG_PTR)-4 ||
         tok == (HANDLE)(LONG_PTR)-5 || tok == (HANDLE)(LONG_PTR)-6) return true;
-    return (bool)tt::handle(tok, TT_OBJ_CUSTOM);
+    tt::Ref r = tt::handle(tok, TT_OBJ_CUSTOM);
+    return r && r->u.custom.kind == 'K';
 }
 static WINAPI LONG tt_SHGetFolderPathW(HWND h, int csidl, HANDLE tok, DWORD f, LPWSTR path)
 {
@@ -341,7 +342,7 @@ static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, 
         if (memcmp(&k.id, id, sizeof(GUID)) != 0) continue;
         /* review 79 F6: the X64 program folders are not supported for 32-bit programs on 64-bit Windows (they use
          * %ProgramW6432%): the call fails */
-        if (sizeof(void *) == 4 && k.x64_only) break;
+        if (sizeof(void *) == 4 && k.x64_only) return E_FAIL;
         if (k.reg && shell_folder_value(false, k.reg, p, sizeof p)) found = true;
         else if (k.csidl >= 0) found = folder_path(k.csidl, p, sizeof p);
         else if (!strncmp(k.path, "USERPROFILE", 11)) { char *v = tt_env_get("USERPROFILE"); if (v) { snprintf(p, sizeof p, "%s%s", v, k.path + 11); free(v); found = true; } }

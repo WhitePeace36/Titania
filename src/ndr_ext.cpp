@@ -122,6 +122,8 @@ DWORD eng_marshal_err(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *
     BufferEndGuard bg(m);
     Eng e(m, M_MARSHAL);
     if (is_ptr_val) {
+        FullPtr fp;
+        e.full = &fp;
         e.unique_ids = 0xFFFFFFFFu;
         void *slot = mem;
         e.pointer((uint8_t *)&slot, fmt, true);
@@ -185,7 +187,6 @@ DWORD eng_buffersize_err(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_
     uint8_t *saved_buf = m->Buffer;
     m->Buffer = (uint8_t *)(uintptr_t)m->BufferLength;
     if (is_ptr_val) {
-        e.unique_ids = 0xFFFFFFFFu;
         void *slot = mem;
         e.pointer((uint8_t *)&slot, fmt, true);
     } else if (is_iface_val) {
@@ -261,7 +262,6 @@ void eng_free(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *fmt, boo
     if (!mem && !is_ptr_val && !is_iface_val) return;
     Eng e(m, M_FREE);
     if (is_ptr_val) {
-        e.unique_ids = 0xFFFFFFFFu;
         void *slot = mem;
         e.pointer((uint8_t *)&slot, fmt, true);
     } else if (is_iface_val) {
@@ -537,8 +537,9 @@ static void ptr_free_impl(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8
     if (attr & FC_DONT_FREE) return;
     if (f[0] == FC_FP && m->FullPtrXlatTables && !tt_NdrFullPointerFree(m->FullPtrXlatTables, mem)) return;
     const uint8_t *target = (attr & FC_SIMPLE_POINTER) ? f + 2 : f + 2 + rd_s16(f + 2);
-    if (!(attr & (FC_SIMPLE_POINTER | FC_POINTER_DEREF)) && *target >= FC_RP && *target <= FC_FP) {
-        ptr_free_impl(m, mem, target, depth + 1);
+    if (!(attr & (FC_SIMPLE_POINTER | FC_POINTER_DEREF)) && (*target == FC_IP || (*target >= FC_RP && *target <= FC_FP))) {
+        if (*target == FC_IP) eng_free(m, mem, target, false, true);
+        else ptr_free_impl(m, mem, target, depth + 1);
         return;
     }
     if (attr & FC_POINTER_DEREF) {
