@@ -97,12 +97,11 @@ static WINAPI void tt_GetCurrentThreadStackLimits(ULONG_PTR *low, ULONG_PTR *hig
     *low = *high = 0;
 }
 /* Windows reserves this much stack for stack-overflow handling; signals run on the alternate stack here */
-static thread_local ULONG stack_guarantee;
 static WINAPI BOOL tt_SetThreadStackGuarantee(ULONG *size)
 {
     if (!size) return FALSE;
-    ULONG old = stack_guarantee;
-    if (*size) stack_guarantee = *size;
+    ULONG *guarantee = (ULONG *)(tt_teb() + TEB_GuaranteedStackBytes), old = *guarantee;
+    if (*size) *guarantee = (*size + 0xFFF) & ~0xFFFu;
     *size = old;
     return TRUE;
 }

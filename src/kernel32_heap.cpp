@@ -164,13 +164,14 @@ static inline bool is_process_heap_handle(HANDLE h)
 /* This thread's call carries HEAP_NO_SERIALIZE: Windows takes no lock for it, so it does not wait for another
  * thread's HeapLock either (bug: it did; a program that then destroyed the heap freed it under the waiter). Only that
  * wait is skipped: the call and the HeapLock holder's own calls still exclude each other (h->inner), so the heap stays
- * whole, and without a HeapLock holder it serialises like any other. */
-static __thread bool heap_noser;
+ * whole, and without a HeapLock holder it serialises like any other.
+ * The frame of that call (heap_noser_call), 0: none; a jump out of it ends it (tt_seh_frames_left, seh.cpp). */
+__thread uintptr_t tt_heap_noser;
 enum xh_held { XH_LOCK = 1, XH_INNER = 2 };
 static __attribute__((noinline, cold)) xh_held xh_enter_held(xheap *h, pthread_t o)
 {
     if (o == pthread_self()) { pthread_mutex_lock(&h->inner); return XH_INNER; }
-    while (heap_noser && __atomic_load_n(&h->owner, __ATOMIC_ACQUIRE)) {
+    while (tt_heap_noser && __atomic_load_n(&h->owner, __ATOMIC_ACQUIRE)) {
         pthread_mutex_lock(&h->inner);
         if (__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE)) return XH_INNER;   /* HeapUnlock now waits for this call */
         pthread_mutex_unlock(&h->inner);
@@ -933,7 +934,7 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
         lfh_state *lfh = (lfh_state *)mmap(NULL, (sizeof(lfh_state) + 4095u) & ~(size_t)4095u,
                                            PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (lfh == MAP_FAILED) {
-            pthread_mutex_destroy(&h->lock);
+            pthread_mutex_destroy(&h->lock); pthread_mutex_destroy(&h->inner);
             tt_virtual_free(h, 0, MEM_RELEASE);
             return NULL;
         }
@@ -1005,7 +1006,7 @@ static void xheap_destroy(xheap *h)
     if (h->next_heap) h->next_heap->prev_heap = h->prev_heap; else heaps_last = h->prev_heap;
     for (xseg *s = h->seg0.next, *n; s; s = n) { n = s->next; tt_virtual_free(s, 0, MEM_RELEASE); }
     for (xseg *s = h->dead_segs, *n; s; s = n) { n = s->next; tt_virtual_free(s, 0, MEM_RELEASE); }
-    pthread_mutex_destroy(&h->lock);
+    pthread_mutex_destroy(&h->lock); pthread_mutex_destroy(&h->inner);
     tt_virtual_free(h, 0, MEM_RELEASE);   /* the heap itself */
     pthread_mutex_unlock(&heaps_lock);
     if (xh_tcache *t = xtc_p; t && t->h == h) { memset(t->bin, 0, sizeof t->bin); memset(t->n, 0, sizeof t->n); t->total = 0; t->h = NULL; }
@@ -1264,7 +1265,6 @@ __attribute__((noinline, cold)) static void heap_no_memory(HANDLE h, DWORD flags
     tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
     if (xheap *x = xheap_lookup(h)) flags |= x->flags;
     if (flags & HEAP_GENERATE_EXCEPTIONS_) {
-        heap_noser = false;   /* heap_noser_call may not be returned to */
         tt_RaiseException(0xC0000017 /* STATUS_NO_MEMORY */, 1 /* EXCEPTION_NONCONTINUABLE */, 0, NULL);
     }
 }
@@ -1278,17 +1278,17 @@ __attribute__((noinline)) static void *heap_alloc_other(HANDLE h, size_t n, bool
 static WINAPI void *tt_HeapAlloc(HANDLE h, DWORD flags, SIZE_T n);
 static WINAPI BOOL tt_HeapFree(HANDLE h, DWORD f, void *p);
 static WINAPI void *tt_HeapReAlloc(HANDLE h, DWORD flags, void *p, SIZE_T n);
-/* the calls with HEAP_NO_SERIALIZE, out of line: the same call with heap_noser set (see there)
+/* the calls with HEAP_NO_SERIALIZE, out of line: the same call with tt_heap_noser set (see there)
  * shortcut: HeapValidate and HeapCompact with the flag still wait for a HeapLock holder; give them the same detour
  * when a program is seen to need it. */
 /* only while some thread holds the heap by HeapLock: a program that passes the flag with every call pays one test */
 static inline bool heap_noser_needed(HANDLE h) { xheap *x = xheap_lookup(h); return x && __atomic_load_n(&x->owner, __ATOMIC_RELAXED) != 0; }
 static WINAPI __attribute__((noinline, cold)) void *heap_noser_call(HANDLE h, DWORD flags, void *p, SIZE_T n, int op)
 {
-    bool was = heap_noser;
-    heap_noser = true;
+    uintptr_t was = tt_heap_noser;
+    tt_heap_noser = (uintptr_t)__builtin_frame_address(0);
     void *r = op == 0 ? tt_HeapAlloc(h, flags & ~1u, n) : op == 1 ? (void *)(uintptr_t)tt_HeapFree(h, flags & ~1u, p) : tt_HeapReAlloc(h, flags & ~1u, p, n);
-    heap_noser = was;
+    tt_heap_noser = was;
     return r;
 }
 static WINAPI void *tt_HeapAlloc(HANDLE h, DWORD flags, SIZE_T n)

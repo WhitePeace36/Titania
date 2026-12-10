@@ -166,12 +166,12 @@ static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags,
     size = (size + 0xFFFF) & ~(size_t)0xFFFF;
     uint8_t *mem = (uint8_t *)tt_vm_mmap_user(size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
     if (mem == MAP_FAILED) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    mprotect(mem, 4096, PROT_NONE);                          /* guard page */
+    mprotect(mem, TT_FIBER_GUARD, PROT_NONE);                /* opened at its first touch, STATUS_STACK_OVERFLOW (kernel32_vm.cpp) */
     tt_fiber *f = (tt_fiber *)calloc(1, sizeof *f);
     if (!f || !(f->actctx = tt_actctx_fiber_new())) { free(f); munmap(mem, size); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     f->param = param; f->proc = proc; f->magic = FIBER_MAGIC;
     f->dealloc = mem; f->alloc_size = size;
-    f->stack_limit = mem + 4096; f->stack_base = mem + size;
+    f->stack_limit = mem + TT_FIBER_GUARD; f->stack_base = mem + size;
     /* the initial frame tt_fiber_switch pops: after its ret the stack is 16-byte aligned, as the
      * call in the trampoline needs */
 #ifdef __x86_64__

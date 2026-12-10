@@ -1014,6 +1014,9 @@ static bool on_this_stack(uintptr_t a)
     uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
     return !lo || !hi || (a >= lo && a < hi);
 }
+/* the most frames a walk of this stack can step through (each is 8 bytes at least): the end of one that goes in circles.
+ * (Bug: 4096, which a recursion that overflows its stack exceeds: its STATUS_STACK_OVERFLOW found no handler.) */
+static size_t walk_limit(void) { return (size_t)(*(uintptr_t *)(tt_teb() + TEB_StackBase) - *(uintptr_t *)(tt_teb() + TEB_DeallocationStack)) / 8 + 4096; }
 static bool frame_left(uintptr_t a, uintptr_t sp)
 {
     uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
@@ -1048,9 +1051,11 @@ static void unwind_locks_drop(uintptr_t sp)
         l.drop(l.obj);
     }
 }
+extern __thread uintptr_t tt_heap_noser;   /* kernel32_heap.cpp */
 extern "C" void tt_seh_frames_left(uintptr_t sp)
 {
     unwind_locks_drop(sp);
+    if (tt_heap_noser && frame_left(tt_heap_noser, sp)) tt_heap_noser = 0;
     uintptr_t f = top_filter_frame;
     if (f && frame_left(f, sp)) top_filter_frame = 0;
     /* guards whose frames the jump leaves (the program unwound or longjmp'ed out of a guarded call) */
@@ -1318,7 +1323,7 @@ static void __attribute__((noreturn)) guard_catch(seh_guard *g, EXCEPTION_RECORD
 {
     rec->ExceptionFlags |= EXCEPTION_UNWINDING;
     CONTEXT ctx = *orig;
-    for (int steps = 0; steps < 4096; steps++) {
+    for (size_t steps = walk_limit(); steps; steps--) {
         DISPATCHER_CONTEXT dc = { 0 };
         CONTEXT next;
         if (!unwind_step(UNW_FLAG_UHANDLER, &ctx, &next, &dc)) {
@@ -1464,7 +1469,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
         ctx = *resume;
     }
     DISPATCHER_CONTEXT *collided = NULL;   /* a running unwind's frame comes next */
-    for (int steps = 0; steps < 4096; steps++) {
+    for (size_t steps = walk_limit(); steps; steps--) {
         DISPATCHER_CONTEXT dc = { 0 };
         bool ok_ = unwind_step(UNW_FLAG_EHANDLER, &ctx, &next, &dc);
         if (tt_debug > 1) tt_log("  p1 pc=%#llx ok=%d frame=%#llx handler=%p\n", (unsigned long long)ctx.Rip, ok_, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
@@ -1612,14 +1617,13 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
     if (end_frame) {
         tt_thread *t = tt_current();
         if (t->sock_pins || (t->sio & 3)) tt_sock_unwound(t, (uintptr_t)end_frame);   /* Winsock calls below the target end */
-        unwind_locks_drop((uintptr_t)end_frame);   /* before the program's __finally blocks, which may wait for a thread that wants the lock */
         if (__builtin_expect(__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED) != NULL, 0)) tt_wait_unwound(t, (uintptr_t)end_frame);
     }
     *context = *captured;
     int level = ddepth;
     DISPATCHER_CONTEXT *collided = NULL;   /* the unwind this one collided with: its frame comes next */
     bool reached = false;
-    for (int steps = 0; steps < 4096; steps++) {
+    for (size_t steps = walk_limit(); steps; steps--) {
         DISPATCHER_CONTEXT dc = { 0 };
         CONTEXT next;
         bool ok_ = unwind_step(UNW_FLAG_UHANDLER, context, &next, &dc);
@@ -1649,6 +1653,10 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
             unwind_frame frame = { *context, &dc };   /* resume point for a collided unwind */
             ddepth = level;
             if (ddepth < MAX_NEST) dstack[ddepth++] = (CONTEXT *)((uintptr_t)&frame.ctx | 1);
+            /* the runtime's locks below this frame, as Windows' frames release theirs in turn: before the program's
+             * __finally block, which may wait for a thread that wants one. Not all of them up front: the block may
+             * end this unwind with its own to a nearer frame, and the frames above that stay live. */
+            unwind_locks_drop((uintptr_t)dc.EstablisherFrame);
             EXCEPTION_DISPOSITION r = dc.LanguageHandler(rec, (void *)dc.EstablisherFrame, context, &dc);
             ddepth = level;
             rec->ExceptionFlags &= ~(EXCEPTION_TARGET_UNWIND | EXCEPTION_COLLIDED_UNWIND);
@@ -1842,7 +1850,9 @@ extern __thread uintptr_t tt_peek_fault_addr;
 extern __thread int tt_peek_fault_vm;
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp: a base DLL's export directory, built on first access */
 extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write);   /* kernel32.cpp: guard pages, the end of the stack */
-extern "C" bool tt_vm_stack_host(tt_thread *t, void *addr);   /* kernel32_vm.cpp */
+extern "C" int tt_vm_stack_host(tt_thread *t, void *addr);   /* kernel32_vm.cpp */
+extern "C" void tt_stack_end_host(tt_thread *t, void *addr, void **slot);
+extern "C" bool tt_vm_fiber_guard_open(tt_thread *t, void *addr);
 extern "C" uintptr_t tt_stack_overflow_magic(void);
 extern "C" char tt_pe_ret_tramp[];
 extern "C" bool tt_pe_ret_apply(void *uc);
@@ -1883,7 +1893,7 @@ static void **program_return_slot(tt_thread *t, DWORD64 sp)
         ret_walk w = { NULL, 0 };
         _Unwind_Backtrace(ret_frame, &w);
         /* on this thread's stack, above the interrupted code's frames, and what it holds is a return into the program */
-        if (w.slot && (DWORD64)w.slot >= sp && (uint8_t *)w.slot < (uint8_t *)t->stack_base && !((DWORD64)w.slot & 7)) {
+        if (w.slot && (DWORD64)w.slot >= sp && (uint8_t *)w.slot < *(uint8_t **)(t->teb + TEB_StackBase) && !((DWORD64)w.slot & 7)) {
             if (program_code_addr((DWORD64)*w.slot) || *w.slot == (void *)tt_pe_ret_tramp) found = w.slot;
         }
     }
@@ -1918,20 +1928,6 @@ static bool unwind_chkstk64(ucontext_t *uc, DWORD64 pc)
     return true;
 }
 
-/* Fiber stacks (fiber.cpp) protect [dealloc, dealloc + 4096) with PROT_NONE without setting t->stack_guard.
- * Open that guard page on first overflow so the fiber's VEH/SEH handler gets STATUS_STACK_OVERFLOW. */
-static bool fiber_guard_open(tt_thread *t, void *fault_addr)
-{
-    if (!t || !t->teb) return false;
-    if (!*(void **)(t->teb + 0x20) || !(t->teb[0x17EE] & 4)) return false;   /* TEB_FiberData + TEB_SameTebFlags.HasFiberData (x64) */
-    uintptr_t dealloc = *(uintptr_t *)(t->teb + TEB_DeallocationStack);
-    uintptr_t limit = *(uintptr_t *)(t->teb + TEB_StackLimit);
-    bool on_thread_zone = t->stack_zone && (uintptr_t)t->stack_zone >= dealloc && (uintptr_t)t->stack_zone < limit;
-    if (on_thread_zone || !dealloc || (dealloc & 0xFFF) || limit != dealloc + 4096) return false;
-    if ((uintptr_t)fault_addr < dealloc || (uintptr_t)fault_addr >= limit) return false;
-    return mprotect((void *)dealloc, 4096, PROT_READ | PROT_WRITE) == 0;
-}
-
 /* Verify [addr, addr + len) is writable before populating fault_frame on the guest stack
  * (async-signal-safe). Probes one byte per 4 KiB page via tt_touch_write_byte (tt_peek_table);
  * if a page is PAGE_GUARD (vm == 1), the armed thread stack guard zone (vm == 2), or a fiber
@@ -1949,7 +1945,7 @@ static bool fault_frame_writable(uintptr_t addr, size_t len, tt_thread *t)
             bool retry = false;
             if (fvm == 1) retry = true;   /* PAGE_GUARD lifted by tt_vm_fault */
             else if (fvm == 2 && t && tt_stack_zone_open(t)) retry = true;
-            else if (fvm == 0 && t && fiber_guard_open(t, (void *)cur)) retry = true;
+            else if (fvm == 0 && t && tt_vm_fiber_guard_open(t, (void *)cur)) retry = true;
             if (!retry || !tt_touch_write_byte((void *)cur)) return false;
         }
         if ((cur | (uintptr_t)4095u) >= last) return true;
@@ -2144,16 +2140,16 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     bool chkstk_fault = false;
     if ((sig == SIGSEGV || sig == SIGBUS) && pe_thread
         && pc >= (DWORD64)(uintptr_t)tt___chkstk && pc < (DWORD64)(uintptr_t)tt___chkstk_end) {
-        if (vm == 1) return;   /* PAGE_GUARD lifted by tt_vm_fault: retry the probe */
+        if (vm == 1 && !stack_end) return;   /* PAGE_GUARD lifted by tt_vm_fault: retry the probe */
         tt_thread *t = tt_current();
         if (vm == 2) tt_stack_zone_open(t);
-        else if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && fiber_guard_open(t, fault_addr)) vm = 2;
+        else if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && tt_vm_fiber_guard_open(t, fault_addr)) vm = 2;
         if (unwind_chkstk64(uc, pc)) {
             pc = (DWORD64)uc->uc_mcontext.gregs[REG_RIP];
             if (pc == (DWORD64)(uintptr_t)tt_pe_ret_tramp && tt_pe_ret_apply(ucv))
                 pc = (DWORD64)uc->uc_mcontext.gregs[REG_RIP];
             chkstk_fault = true;
-            overflow_return = (vm == 2);
+            overflow_return = vm == 2 || stack_end;
         }
     }
     if (sig == SIGSEGV && pe_thread && pc && pc == tt_stack_overflow_magic()) {
@@ -2212,11 +2208,18 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     }
     if (!pe_thread || !known) {
         if (ac) { uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x40000; return; }   /* not the program's code: above */
-        if (vm == 2) {   /* the end of the stack: open what this code needs; the program gets the overflow when it is back there */
+        if (pe_thread && sig == SIGSEGV && si->si_code == SEGV_ACCERR) {
+            /* the end of the stack: open what this code needs; the program gets the overflow when it is back there */
             tt_thread *t = tt_current();
-            if (tt_stack_zone_host(t, si->si_addr, program_return_slot(t, (DWORD64)uc->uc_mcontext.gregs[REG_RSP]))) return;
-        } else if (vm) return;   /* the runtime's own code touched the page: the access goes through now */
-        if (pe_thread && sig == SIGSEGV && si->si_code == SEGV_ACCERR && tt_vm_stack_host(tt_current(), si->si_addr)) return;
+            int host = !vm ? tt_vm_stack_host(t, si->si_addr) : 0;
+            if (stack_end || host == 2 || (!vm && !host && tt_vm_fiber_guard_open(t, si->si_addr))) {
+                tt_stack_end_host(t, si->si_addr, program_return_slot(t, (DWORD64)uc->uc_mcontext.gregs[REG_RSP]));
+                return;
+            }
+            if (vm == 2 && tt_stack_zone_host(t, si->si_addr, program_return_slot(t, (DWORD64)uc->uc_mcontext.gregs[REG_RSP]))) return;
+            if (host) return;
+        }
+        if (vm == 1) return;   /* the runtime's own code touched the page: the access goes through now */
         /* the trap flag carried into the runtime's own code (a debugger stepped into an API) or a data breakpoint the
          * runtime touched: the step ends here, the code runs on (the program's next breakpoint stops it) */
         if (single_step && pe_thread) {
@@ -2310,7 +2313,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, 0xC0000409u);
         _exit((int)0xC0000409);
     }
-    if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && fiber_guard_open(tt_current(), fault_addr)) {
+    if (vm == 0 && sig == SIGSEGV && si->si_code == SEGV_ACCERR && tt_vm_fiber_guard_open(tt_current(), fault_addr)) {
         vm = 2; overflow_return = true;
     }
     if (vm == 2 && !overflow_return) tt_stack_zone_open(tt_current());   /* the program's own touch: the zone is the handlers' room */

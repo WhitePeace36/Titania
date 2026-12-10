@@ -612,17 +612,37 @@ static bool guard_consume_locked(uintptr_t a)
  * grows the stack instead of raising STATUS_GUARD_PAGE_VIOLATION: the page below becomes the new guard whatever
  * it was (reserved, or committed: a program that re-arms a guard on its stack), StackLimit moves down, the access
  * is retried. (Bug: the exception was raised, and its frame could not be written to the uncommitted stack.)
- * 1: grown. 2: no room for a new guard above the lowest page, which is never committed: StackLimit moves, the
- * program gets STATUS_STACK_OVERFLOW. 0: not this thread's stack, or the armed zone of a stack Titania made
- * (committed whole; its overflow is tt_vm_fault's code 2). */
+ * 1: grown. 2: the guard reached the room the stack keeps for its overflow (stack_room): that is committed, all but
+ * the lowest page, StackLimit moves there and the program gets STATUS_STACK_OVERFLOW. 0: not this thread's stack.
+ * The armed zone of a stack Titania made counts as the next guard (its overflow is tt_vm_fault's code 2). */
+/* Windows keeps max(TEB.GuaranteedStackBytes, 2 pages; 1 on i386) above the lowest page. The frames of Titania's
+ * dispatcher are larger than the kernel's and ntdll's, so a stack that is not small keeps more (bug: the handlers
+ * of an overflow did not fit, the process ended). */
+static uintptr_t stack_room(tt_thread *t, uintptr_t lo, uintptr_t hi)
+{
+    uintptr_t room = (hi - lo) / 4, most = 0x8000, least = TT_64 ? 0x2000 : 0x1000, want = *(uint32_t *)(t->teb + TEB_GuaranteedStackBytes);
+    if (room > most) room = most;
+    if (room < least) room = least;
+    if (room < want && want < hi - lo) room = want;
+    return (room + 0xFFF) & ~(uintptr_t)0xFFF;
+}
 static int stack_grow_locked(tt_thread *t, uintptr_t a)
 {
     if (!t || !t->teb) return 0;
     uintptr_t page = a & ~(uintptr_t)0xFFF, next = page - 0x1000;
     uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), hi = *(uintptr_t *)(t->teb + TEB_StackBase);
     if (page < lo || page >= hi) return 0;
-    if (next >= (uintptr_t)t->stack_guard && next < (uintptr_t)t->stack_guard_end) return 0;
-    if (next < lo + 0x1000) { *(uintptr_t *)(t->teb + TEB_StackLimit) = page; return 2; }
+    if (next >= (uintptr_t)t->stack_guard && next < (uintptr_t)t->stack_guard_end) { *(uintptr_t *)(t->teb + TEB_StackLimit) = page; return 1; }
+    if (page < lo + 0x1000 + stack_room(t, lo, hi)) {
+        for (uintptr_t p = lo + 0x1000; p < page; p += 0x1000) {
+            region_node *r = region_find((void *)p);
+            if (!r || (r->r.state != MEM_RESERVE && !(r->r.state == MEM_COMMIT && (r->r.prot & 0x100)))) continue;
+            DWORD pr = r->r.state == MEM_COMMIT ? r->r.prot & 0xFF : 0x04 /* PAGE_READWRITE */;
+            if (mprotect((void *)p, 4096, win_to_prot(pr)) == 0) region_set((uint8_t *)p, 4096, pr, MEM_COMMIT);
+        }
+        *(uintptr_t *)(t->teb + TEB_StackLimit) = lo + 0x1000;
+        return 2;
+    }
     region_node *n = region_find((void *)next);
     if (!n || (n->r.state != MEM_RESERVE && n->r.state != MEM_COMMIT)) return 0;
     DWORD prot = n->r.state == MEM_COMMIT ? (n->r.prot & 0xFF) | 0x100 : 0x104 /* PAGE_READWRITE | PAGE_GUARD */;
@@ -635,26 +655,25 @@ static int stack_grow_locked(tt_thread *t, uintptr_t a)
  * function may be larger than a page and then skips the guard, which no Windows API does (bug: a fatal host fault,
  * the program saw nothing wrong in its small stack). The stack is committed down to the touched page and the guard
  * set again below that. Asked by the fault handlers for host code only: the program's own code that skips its guard
- * gets the access violation, as on Windows. */
-extern "C" bool tt_vm_stack_host(tt_thread *t, void *addr)
+ * gets the access violation, as on Windows. 0: not that; 1: go on; 2: go on, and the stack is at its end. */
+extern "C" int tt_vm_stack_host(tt_thread *t, void *addr)
 {
-    if (!t || !t->teb || !__atomic_load_n(&vm_guards, __ATOMIC_RELAXED) || __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self()) return false;
+    if (!t || !t->teb || !__atomic_load_n(&vm_guards, __ATOMIC_RELAXED) || __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self()) return 0;
     uintptr_t page = (uintptr_t)addr & ~(uintptr_t)0xFFF, limit = *(uintptr_t *)(t->teb + TEB_StackLimit) & ~(uintptr_t)0xFFF;
     uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), hi = *(uintptr_t *)(t->teb + TEB_StackBase);
-    if (page < lo + 0x1000 || page >= limit || limit > hi) return false;
-    bool ok = false;
+    if (page < lo + 0x1000 || page >= limit || limit > hi) return 0;
+    int done = 0;
     mem_lock_enter();
     region_in_fault = true;
     region_node *n = region_find((void *)page), *g = region_find((void *)(limit - 1));
     if (n && g && n->r.state == MEM_RESERVE && g->r.state == MEM_COMMIT && (g->r.prot & 0x100) && n->r.alloc_base == g->r.alloc_base
         && mprotect((void *)page, limit - page, PROT_READ | PROT_WRITE) == 0) {
         region_set((uint8_t *)page, limit - page, 0x04 /* PAGE_READWRITE */, MEM_COMMIT);
-        stack_grow_locked(t, page);
-        ok = true;
+        done = stack_grow_locked(t, page) == 2 ? 2 : 1;
     }
     region_in_fault = false;
     mem_lock_leave();
-    return ok;
+    return done;
 }
 /* a probe that Windows makes in kernel mode or under an exception handler (IsBadReadPtr & co.) found addr
  * inaccessible: if that is a guard page, the probe has used the guard up, as on Windows, and still fails */
@@ -686,13 +705,20 @@ static bool vm_touches_pool(uintptr_t a, uintptr_t e);
 #define STACK_ZONE_SIZE 0xE000
 static uintptr_t so_magic;   /* atomic: a page without access; a return to it is the pending overflow */
 extern "C" uintptr_t tt_stack_overflow_magic(void) { return __atomic_load_n(&so_magic, __ATOMIC_RELAXED); }
+/* The runtime's code used up the end of a stack at addr: the overflow becomes pending at slot (above). */
+static bool so_pending(tt_thread *t) { size_t v; return t->so_slot && tt_peek_word((const size_t *)t->so_slot, &v) && v == tt_stack_overflow_magic(); }
+static void so_pend(tt_thread *t, void *addr, void **slot)
+{
+    /* a call that was left another way (an unwind, longjmp): its slot is below this touch, below the return this
+     * touch will take (a live one lies above every later call), or holds something else by now */
+    if (t->so_slot && ((uint8_t *)t->so_slot < (uint8_t *)addr || (slot && slot > t->so_slot) || !so_pending(t))) t->so_slot = NULL;
+    uintptr_t magic = tt_stack_overflow_magic();
+    if (slot && !t->so_slot && magic) { t->so_ret = *slot; t->so_addr = addr; t->so_slot = slot; *slot = (void *)magic; }
+}
+/* the same at the end of a stack the program reserved, or of a fiber's: nothing is left to open there */
+extern "C" void tt_stack_end_host(tt_thread *t, void *addr, void **slot) { if (t) so_pend(t, addr, slot); }
 void tt_stack_guard_arm(tt_thread *t, void *lo, size_t size)
 {
-    uint8_t *z = (uint8_t *)lo + STACK_ZONE_OFF;
-    if (size < 0x40000 || ((uintptr_t)lo & 0xFFF)) return;
-    /* only a stack the host mapped for this thread: the initial thread's "stack" reaches into reserved address space */
-    if (vm_touches_pool((uintptr_t)lo, (uintptr_t)lo + 0x10000)) return;
-    if ((uint8_t *)__builtin_frame_address(0) < (uint8_t *)lo + 0x20000 || (uint8_t *)__builtin_frame_address(0) >= (uint8_t *)lo + size) return;
     if (!__atomic_load_n(&so_magic, __ATOMIC_RELAXED)) {
         void *m = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         uintptr_t none = 0;
@@ -703,6 +729,11 @@ void tt_stack_guard_arm(tt_thread *t, void *lo, size_t size)
                 munmap(m, 4096);
         }
     }
+    uint8_t *z = (uint8_t *)lo + STACK_ZONE_OFF;
+    if (size < 0x40000 || ((uintptr_t)lo & 0xFFF)) return;
+    /* only a stack the host mapped for this thread: the initial thread's "stack" reaches into reserved address space */
+    if (vm_touches_pool((uintptr_t)lo, (uintptr_t)lo + 0x10000)) return;
+    if ((uint8_t *)__builtin_frame_address(0) < (uint8_t *)lo + 0x20000 || (uint8_t *)__builtin_frame_address(0) >= (uint8_t *)lo + size) return;
     if (mprotect(z, STACK_ZONE_SIZE, PROT_NONE) == 0) { t->stack_guard = t->stack_zone = z; t->stack_guard_end = z + STACK_ZONE_SIZE; t->so_slot = NULL; }
 }
 /* The thread ends: its stack goes back to glibc, which hands it to the next thread, a host thread perhaps
@@ -735,16 +766,52 @@ void tt_stack_guard_disarm(tt_thread *t)
         mem_lock_leave();
     }
 }
+/* The stack of a fiber CreateFiber made (fiber.cpp): TT_FIBER_GUARD bytes without access at its low end. */
+static bool on_fiber_stack(tt_thread *t, uintptr_t *lo)
+{
+    if (!t || !t->teb || !*(void **)(t->teb + (TT_64 ? 0x20 : 0x10)) || !(t->teb[TT_64 ? 0x17EE : 0xFCA] & 4)) return false;   /* TEB.FiberData, SameTebFlags.HasFiberData */
+    uintptr_t limit = *(uintptr_t *)(t->teb + TEB_StackLimit), z = (uintptr_t)t->stack_zone;
+    *lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack);
+    return *lo && !(*lo & 0xFFF) && limit == *lo + TT_FIBER_GUARD && !(z >= *lo && z < limit);
+}
+/* For the fault handlers: a touch of it opens all but the lowest page, the room for the overflow's handlers. */
+extern "C" bool tt_vm_fiber_guard_open(tt_thread *t, void *addr)
+{
+    uintptr_t lo, a = (uintptr_t)addr;
+    return on_fiber_stack(t, &lo) && a >= lo + 0x1000 && a < lo + TT_FIBER_GUARD
+        && mprotect((void *)(lo + 0x1000), TT_FIBER_GUARD - 0x1000, PROT_READ | PROT_WRITE) == 0;
+}
+extern "C" int tt_vm_program_prot(const void *addr);
+static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD *old);
+/* _resetstkoflw on a stack the program reserved itself or a fiber's: the guard back above the room for the overflow */
+static int program_stack_guard_reset(tt_thread *t, uintptr_t lo, uintptr_t hi)
+{
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0), room = stack_room(t, lo, hi), guard = lo + room, flo;
+    if (on_fiber_stack(t, &flo))
+        return sp >= lo + TT_FIBER_GUARD + 0x1000 && mprotect((void *)lo, TT_FIBER_GUARD, PROT_NONE) == 0;
+    uintptr_t *limit = (uintptr_t *)(t->teb + TEB_StackLimit);
+    if (*limit > lo + 0x1000 || tt_vm_program_prot((const void *)guard) < 0) return 1;   /* not used up, or never had a guard */
+    if (sp < guard + 0x2000) return 0;
+    DWORD old;
+    if (!tt_VirtualProtect((void *)guard, 0x1000, 0x104 /* PAGE_READWRITE | PAGE_GUARD */, &old)) return 0;
+    *limit = guard + 0x1000;
+    return 1;
+}
 /* _resetstkoflw: 1 when the guard is (again) in place; 0 while the stack pointer is still inside the zone */
 int tt_stack_guard_reset(void)
 {
     tt_thread *t = tt_current();
+    if (t && t->teb) {
+        uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), hi = *(uintptr_t *)(t->teb + TEB_StackBase);
+        uintptr_t sp = (uintptr_t)__builtin_frame_address(0), z = (uintptr_t)t->stack_zone;
+        if (sp >= lo && sp < hi && !(z >= lo && z < hi)) return program_stack_guard_reset(t, lo, hi);
+    }
     if (!t || (t->stack_guard && (uint8_t *)t->stack_guard_end == (uint8_t *)t->stack_zone + STACK_ZONE_SIZE)) return 1;
     uint8_t *lim = (uint8_t *)t->stack_zone;
     if (!lim) return 1;   /* no zone on this stack */
     if ((uint8_t *)__builtin_frame_address(0) < lim + STACK_ZONE_SIZE + 0x1000) return 0;
     if (t->so_slot) {   /* an overflow still pending for a call's return: the fresh guard replaces it (the slot may lie in the zone) */
-        if ((uint8_t *)t->so_slot > (uint8_t *)__builtin_frame_address(0) && *t->so_slot == (void *)tt_stack_overflow_magic()) *t->so_slot = t->so_ret;
+        if ((uint8_t *)t->so_slot > (uint8_t *)__builtin_frame_address(0) && so_pending(t)) *t->so_slot = t->so_ret;
         t->so_slot = NULL;
     }
     if (mprotect(lim, STACK_ZONE_SIZE, PROT_NONE) != 0) return 0;
@@ -757,7 +824,7 @@ extern "C" bool tt_stack_zone_open(tt_thread *t)
 {
     uint8_t *z = (uint8_t *)t->stack_guard, *e = (uint8_t *)t->stack_guard_end;
     if (t->so_slot) {   /* the overflow is reported here: not again when the runtime's call returns */
-        if (*t->so_slot == (void *)tt_stack_overflow_magic()) *t->so_slot = t->so_ret;
+        if (so_pending(t)) *t->so_slot = t->so_ret;
         t->so_slot = NULL;
     }
     t->stack_guard = NULL;
@@ -769,13 +836,9 @@ extern "C" bool tt_stack_zone_open(tt_thread *t)
 extern "C" bool tt_stack_zone_host(tt_thread *t, void *addr, void **slot)
 {
     uint8_t *page = (uint8_t *)((uintptr_t)addr & ~(uintptr_t)0xFFF), *e = (uint8_t *)t->stack_guard_end;
-    uintptr_t magic = tt_stack_overflow_magic();
     if (page < (uint8_t *)t->stack_guard || page >= e || mprotect(page, (size_t)(e - page), PROT_READ | PROT_WRITE) != 0) return false;
     t->stack_guard_end = page;
-    /* a call that was left another way (an unwind, longjmp): its slot is below this touch, below the return this
-     * touch will take (a live one lies above every later call), or holds something else by now */
-    if (t->so_slot && ((uint8_t *)t->so_slot < (uint8_t *)addr || (slot && slot > t->so_slot) || *t->so_slot != (void *)magic)) t->so_slot = NULL;
-    if (slot && !t->so_slot && magic) { t->so_ret = *slot; t->so_addr = addr; t->so_slot = slot; *slot = (void *)magic; }
+    so_pend(t, addr, slot);
     if (!t->so_slot && page <= (uint8_t *)t->stack_guard) t->stack_guard = NULL;   /* all of it used up, by host code alone */
     return true;
 }
@@ -788,7 +851,7 @@ extern "C" void *tt_stack_zone_return(tt_thread *t, void **addr)
     void *ret = t->so_ret;
     *addr = t->so_addr;
     t->so_slot = NULL;
-    tt_stack_zone_open(t);
+    if (t->stack_zone && (uint8_t *)*addr >= (uint8_t *)t->stack_zone && (uint8_t *)*addr < (uint8_t *)t->stack_zone + STACK_ZONE_SIZE) tt_stack_zone_open(t);
     return ret;
 }
 /* From the fault handlers (seh.cpp, seh32.cpp), before anything else, for an access fault at addr (t: the

@@ -501,6 +501,7 @@ static_assert(PEB_TlsBitmapHeaders >= PEB_TlsExpansionBitmapBits + 128, "the TLS
 #define TEB_TlsSlots          0x1480
 #define TEB_DbgSsReserved     0x16A0   /* PVOID[2]: [1] is the thread's debug object handle (DbgUi*) */
 #define TEB_ActivityId        0x1710   /* GUID: the thread's ETW activity ID */
+#define TEB_GuaranteedStackBytes 0x1748 /* SetThreadStackGuarantee */
 #define TEB_ReservedForOle    0x1758   /* SOleTlsData: ole32's per-thread block (apartment flags at +0x14) */
 #define TEB_TlsExpansionSlots 0x1780
 #else   /* 32-bit TEB, reached through %fs */
@@ -515,11 +516,14 @@ static_assert(PEB_TlsBitmapHeaders >= PEB_TlsExpansionBitmapBits + 128, "the TLS
 #define TEB_TlsSlots          0xE10
 #define TEB_DbgSsReserved     0xF20    /* PVOID[2]: [1] is the thread's debug object handle (DbgUi*) */
 #define TEB_ActivityId        0xF50
+#define TEB_GuaranteedStackBytes 0xF78
 #define TEB_ReservedForOle    0xF80    /* SOleTlsData (apartment flags at +0x0C) */
 #define TEB_TlsExpansionSlots 0xF94
 #endif
 #define TLS_MINIMUM_AVAILABLE 64
 #define TLS_EXPANSION_SLOTS   1024
+
+#define TT_FIBER_GUARD        0x8000   /* no access at the low end of a fiber's stack, up to StackLimit (fiber.cpp) */
 
 /* ---- host thread state ---- */
 struct tt_object;
