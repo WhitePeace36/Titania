@@ -26,6 +26,7 @@
 #include "titania.h"
 #include "proclist.h"
 #include <errno.h>
+#include <new>
 #include <fcntl.h>
 #include <poll.h>
 #include <pwd.h>
@@ -689,6 +690,8 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
     int slot = -1;
     if (!err) { for (int i = 0; i < NSLOTS && slot < 0; i++) if (!slot_used(n, i)) slot = i; if (slot < 0) err = ERROR_PIPE_BUSY_; }
     int inst = -1, ls = -1;
+    tt_object *o = nullptr;
+    tt_pipe *p = nullptr;
     if (!err) {
         inst = open((n->base + ".ns").c_str(), O_RDWR | O_CLOEXEC);
         std::string sp = sock_path(n, slot, (uint32_t)getpid());
@@ -697,8 +700,14 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
         sockaddr_un a;
         if (inst < 0 || !lk(inst, F_OFD_SETLK, F_RDLCK, 1 + slot) || ls < 0 || !fill_addr(a, sp) || bind(ls, (sockaddr *)&a, sizeof a) || listen(ls, 4))
             err = 1450;
+        else {
+            o = tt_object_new(TT_OBJ_FILE);
+            p = o ? new (std::nothrow) tt_pipe() : nullptr;
+            if (!p) err = ERROR_NOT_ENOUGH_MEMORY;
+        }
     }
     if (err) {
+        if (o) tt_object_release(o);
         if (inst >= 0) close(inst);
         if (ls >= 0) close(ls);
         if (!live_count(n)) unlink((n->base + ".ns").c_str());
@@ -713,10 +722,8 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
     s->gen = 0; s->out_size = out_size; s->in_size = in_size; s->sock_id = (uint32_t)getpid(); s->accepting = 0;
     bump(n);
     unguard(n);
-    tt_object *o = tt_object_new(TT_OBJ_FILE);
     o->u.file.fd = -1;
     o->u.file.overlapped = (open_mode & 0x40000000) != 0;
-    tt_pipe *p = new tt_pipe();
     p->n = n; p->slot = slot; p->inst_fd = inst; p->listen_fd = ls; p->sock_id = (uint32_t)getpid(); p->server = true; p->message = message;
     p->nowait = pipe_mode & 1; p->read_mode = message ? (pipe_mode & 2) : 0; p->name = name;
     o->u.file.pipe = p;

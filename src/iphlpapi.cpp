@@ -33,6 +33,7 @@
 #include <dirent.h>
 #include <algorithm>
 #include <map>
+#include <new>
 #include <set>
 #include <string>
 #include <vector>
@@ -2592,8 +2593,8 @@ static icmp_h *icmp_get(HANDLE h, int fam)
     if (!h || h == (HANDLE)(LONG_PTR)-1 || i->magic != ICMP_MAGIC || i->family != fam) return nullptr;
     return i;
 }
-static WINAPI HANDLE tt_IcmpCreateFile(void) { icmp_h *h = new icmp_h{ ICMP_MAGIC, AF_INET }; return (HANDLE)h; }
-static WINAPI HANDLE tt_Icmp6CreateFile(void) { icmp_h *h = new icmp_h{ ICMP_MAGIC, AF_INET6 }; return (HANDLE)h; }
+static WINAPI HANDLE tt_IcmpCreateFile(void) { icmp_h *h = new (std::nothrow) icmp_h{ ICMP_MAGIC, AF_INET }; if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; } return (HANDLE)h; }
+static WINAPI HANDLE tt_Icmp6CreateFile(void) { icmp_h *h = new (std::nothrow) icmp_h{ ICMP_MAGIC, AF_INET6 }; if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; } return (HANDLE)h; }
 static WINAPI BOOL tt_IcmpCloseHandle(HANDLE h)
 {
     icmp_h *i = (icmp_h *)h;

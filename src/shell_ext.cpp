@@ -2523,7 +2523,8 @@ static WINAPI HANDLE tt_BeginBufferedPaint(HDC target, const RECT *rc, int forma
     if (!target || !rc || !out || format < 0 || format > 3 || !pGetObjectType(target)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     int w = rc->right - rc->left, h = rc->bottom - rc->top;
     if (w <= 0 || h <= 0 || w > 32767 || h > 32767) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    paint_buffer *b = new paint_buffer{};
+    paint_buffer *b = new (std::nothrow) paint_buffer{};
+    if (!b) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     b->target = target; b->rc = *rc; b->w = w; b->h = h; b->format = format;
     if (pp && pp->pBlendFunction) { b->blend = true; b->bf = *pp->pBlendFunction; }
     if (pp && pp->prcExclude) { b->has_exclude = true; b->exclude = *pp->prcExclude; }

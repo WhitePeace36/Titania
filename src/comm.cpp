@@ -32,6 +32,7 @@
 #include <sys/sysmacros.h>
 #include <linux/serial.h>
 #include <string>
+#include <new>
 #include <vector>
 
 #ifndef BOTHER
@@ -777,7 +778,8 @@ static WINAPI BOOL tt_WaitCommEvent(HANDLE h, DWORD *mask, OVL *ov)
         if (!c->mask || c->wait) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
     *mask = 0;
-    comm_op *op = new comm_op{ OP_WAIT, nullptr, nullptr, 0 };
+    comm_op *op = new (std::nothrow) comm_op{ OP_WAIT, nullptr, nullptr, 0 };
+    if (!op) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     op->mask_out = mask;
     op->issuer = tt_issuer();
     DWORD n;

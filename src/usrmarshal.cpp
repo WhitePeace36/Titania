@@ -186,10 +186,12 @@ static ULONG wdtp_size_e(ULONG *flags, ULONG real_flags, ULONG start, tt::IUnkno
     ULONG s = align_len_checked(start, 3, err);
     return add_len_checked(s, 8ull + (uint64_t)n, err);
 }
-extern "C" WINAPI ULONG tt_WdtpInterfacePointer_UserSize(ULONG *flags, ULONG real_flags, ULONG start, tt::IUnknown *unk, const GUID &iid)
+extern "C" WINAPI ULONG tt_WdtpInterfacePointer_UserSize(ULONG *flags, ULONG real_flags, ULONG start, tt::IUnknown *unk, const GUID *iid)
 {
+    if (!unk) return start;
+    if (!iid || !tt_mem_readable(iid, sizeof(GUID))) { raise(RPC_X_NULL_REF_POINTER); return start; }
     DWORD err = 0;
-    ULONG sz = wdtp_size_e(flags, real_flags, start, unk, iid, &err);
+    ULONG sz = wdtp_size_e(flags, real_flags, start, unk, *iid, &err);
     if (err) raise(err);
     return sz;
 }
@@ -211,10 +213,12 @@ static void wdtp_marshal_w(ULONG *flags, ULONG real_flags, WireWrite &ww, tt::IU
     st->Release();
     ww.p += (size_t)size;
 }
-extern "C" WINAPI unsigned char *tt_WdtpInterfacePointer_UserMarshal(ULONG *flags, ULONG real_flags, unsigned char *buf, tt::IUnknown *unk, const GUID &iid)
+extern "C" WINAPI unsigned char *tt_WdtpInterfacePointer_UserMarshal(ULONG *flags, ULONG real_flags, unsigned char *buf, tt::IUnknown *unk, const GUID *iid)
 {
+    if (!unk) return buf;
+    if (!iid || !tt_mem_readable(iid, sizeof(GUID))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
     WireWrite ww = make_wire_write(flags, buf);
-    wdtp_marshal_w(flags, real_flags, ww, unk, iid);
+    wdtp_marshal_w(flags, real_flags, ww, unk, *iid);
     if (ww.err) raise(ww.err);
     return ww.p;
 }
@@ -241,10 +245,11 @@ static void wdtp_unmarshal_w(ULONG *flags, Wire &w, tt::IUnknown **unk, const GU
     *unk = got;
     if (old) old->Release();
 }
-extern "C" WINAPI unsigned char *tt_WdtpInterfacePointer_UserUnmarshal(ULONG *flags, unsigned char *buf, tt::IUnknown **unk, const GUID &iid)
+extern "C" WINAPI unsigned char *tt_WdtpInterfacePointer_UserUnmarshal(ULONG *flags, unsigned char *buf, tt::IUnknown **unk, const GUID *iid)
 {
+    if (!iid || !tt_mem_readable(iid, sizeof(GUID))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
     Wire w = make_wire(flags, buf);
-    wdtp_unmarshal_w(flags, w, unk, iid);
+    wdtp_unmarshal_w(flags, w, unk, *iid);
     if (w.err) raise(w.err);
     return w.p;
 }

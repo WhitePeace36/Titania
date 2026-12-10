@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #include <array>
 #include <algorithm>
+#include <new>
 #include <unordered_set>
 
 namespace {
@@ -610,7 +611,8 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet> {
         if (!values) return E_INVALIDARG;
         *values = NULL;
         if (!valid_prop_id(id)) return E_INVALIDARG;
-        auto *sl = new StringList();
+        auto *sl = new (std::nothrow) StringList();
+        if (!sl) return E_OUTOFMEMORY;
         std::unordered_set<ws> seen;
         for (const auto &e : entries) {
             for (const auto &kv : e->props[(size_t)id]) {
@@ -628,7 +630,8 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet> {
         *values = NULL;
         if (!valid_prop_id(id)) return E_INVALIDARG;
         auto prefs = split_locales(preferred_locales);
-        auto *sl = new StringList();
+        auto *sl = new (std::nothrow) StringList();
+        if (!sl) return E_OUTOFMEMORY;
         std::unordered_set<ws> seen;
         for (const auto &e : entries) {
             const auto &v = e->props[(size_t)id];
@@ -682,7 +685,8 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet> {
             scored.push_back({ s, i });
         }
         std::stable_sort(scored.begin(), scored.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
-        auto *fs = new FontSet();
+        auto *fs = new (std::nothrow) FontSet();
+        if (!fs) return E_OUTOFMEMORY;
         fs->entries.reserve(scored.size());
         for (const auto &p : scored) fs->entries.push_back(entries[p.second]);
         *fontset = fs;
@@ -700,7 +704,8 @@ struct FontSet final : tt::Com<FontSet, IDWriteFontSet> {
             if (!valid_prop_id(props[i].propertyId) || !props[i].propertyValue) return E_INVALIDARG;
             needed |= 1u << (unsigned)props[i].propertyId;
         }
-        auto *fs = new FontSet();
+        auto *fs = new (std::nothrow) FontSet();
+        if (!fs) return E_OUTOFMEMORY;
         for (const auto &e : entries) {
             uint32_t matched = 0;
             for (UINT32 i = 0; i < count; i++) {
@@ -865,7 +870,8 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder> {
     HRESULT WINAPI CreateFontSet(IDWriteFontSet **fontset) override
     {
         if (!fontset) return E_INVALIDARG;
-        auto *fs = new FontSet();
+        auto *fs = new (std::nothrow) FontSet();
+        if (!fs) { *fontset = NULL; return E_OUTOFMEMORY; }
         {
             tt::ScopedLock g(lock);
             fs->entries = entries;

@@ -31,6 +31,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <pthread.h>
+#include <new>
 #include <string>
 #include <sys/eventfd.h>
 #include <sys/file.h>
@@ -610,7 +611,8 @@ DWORD WINAPI listener_thread(void *)
         if (fd < 0) continue;
         struct ucred cr; socklen_t cl = sizeof cr;
         if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) || cr.uid != getuid()) { close(fd); continue; }   /* the same user only */
-        ConnArg *a = new ConnArg{ fd, (DWORD)cr.pid };
+        ConnArg *a = new (std::nothrow) ConnArg{ fd, (DWORD)cr.pid };
+        if (!a) { close(fd); continue; }
         HANDLE t = fn<ct_t>("kernel32", "CreateThread")(nullptr, 256 << 10, dispatcher_thread, a, 0, nullptr);
         if (!t) { close(fd); delete a; continue; }
         fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(t);

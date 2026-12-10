@@ -919,7 +919,7 @@ struct ThreadCancelState {
 struct VrfThreadState {
     uint32_t magic;
     DWORD tid;
-    long apartment;
+    int32_t apartment;
     int apt_type;
     int apt_qualifier;
     uint32_t service_domain_depth;

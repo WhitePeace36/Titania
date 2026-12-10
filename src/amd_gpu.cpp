@@ -32,6 +32,7 @@
 #include <sys/wait.h>
 #include <drm/drm.h>
 #include <drm/amdgpu_drm.h>
+#include <new>
 /* older kernel/libdrm uapi headers (Ubuntu 24.04) lack the newest ids: values from the kernel's amdgpu_drm.h */
 #ifndef AMDGPU_FAMILY_GC_12_0_0
 #define AMDGPU_FAMILY_GC_12_0_0 152
@@ -556,7 +557,12 @@ struct Factory final : IAmdExtD3DFactory {   /* one static object, as the driver
     {
         if (!out) return E_POINTER;
         *out = nullptr;
-        if (iid == IID_IAmdExtD3DShaderIntrinsics) { *out = static_cast<IAmdExtD3DShaderIntrinsics *>(new ShaderIntrinsics()); return S_OK; }
+        if (iid == IID_IAmdExtD3DShaderIntrinsics) {
+            auto *s = new (std::nothrow) ShaderIntrinsics();
+            if (!s) return E_OUTOFMEMORY;
+            *out = static_cast<IAmdExtD3DShaderIntrinsics *>(s);
+            return S_OK;
+        }
         if (iid == IID_IUnknown || iid == IID_IAmdExtD3DFactory) { *out = this; return S_OK; }
         return E_NOINTERFACE;
     }
@@ -579,7 +585,8 @@ static CDECL HRESULT tt_AmdExtD3DCreateInterface(tt::IUnknown *outer, const GUID
     if (!out || !iid) return E_POINTER;
     *out = nullptr;
     if (*iid == IID_IAmdExtFfxApi) {
-        auto *f = new amd_ifaces::FfxApi();
+        auto *f = new (std::nothrow) amd_ifaces::FfxApi();
+        if (!f) return E_OUTOFMEMORY;
         f->wmma_fp8 = device_wmma_fp8(outer);
         *out = static_cast<amd_ifaces::IAmdExtFfxApi *>(f);
         return S_OK;

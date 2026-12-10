@@ -318,7 +318,7 @@ struct SinkBox {
         }
     }
 };
-struct sink { int kind; SinkBox *box; DWORD cookie; long apt; };   /* apt: the subscriber's (tt_com_apartment) */
+struct sink { int kind; SinkBox *box; DWORD cookie; int32_t apt; };   /* apt: the subscriber's (tt_com_apartment) */
 pthread_mutex_t ev_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<sink> sinks;
 DWORD next_cookie = 1;
@@ -327,7 +327,7 @@ std::vector<tt_netlist_if> last;   /* what the sinks last heard */
 
 /* one event for the sinks of a kind */
 struct event { int what; GUID id; int c; };   /* what: 0 ConnectivityChanged, 1 NetworkAdded, 2 NetworkDeleted, 3 NetworkConnectivityChanged, 4 NetworkConnectionConnectivityChanged */
-struct delivery { SinkBox *box; DWORD cookie; int kind; long apt; std::vector<event> ev; };
+struct delivery { SinkBox *box; DWORD cookie; int kind; int32_t apt; std::vector<event> ev; };
 bool registered(DWORD cookie)
 {
     tt::ScopedLock l(ev_lock);
@@ -465,7 +465,7 @@ public:
         if (!s || !cookie) return E_POINTER;
         tt::IUnknown *p = nullptr;
         if (s->QueryInterface(*event_iids[kind_], (void **)&p) < 0 || !p) return CONNECT_E_CANNOTCONNECT;
-        long apt = tt_com_apartment();
+        int32_t apt = (int32_t)tt_com_apartment();
         if (apt > 0) orpc::prepare_apartment();   /* its thread receives the events through its message loop */
         SinkBox *box = new (std::nothrow) SinkBox(p);
         if (!box) { p->Release(); return E_OUTOFMEMORY; }

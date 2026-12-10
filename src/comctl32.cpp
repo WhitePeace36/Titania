@@ -19,6 +19,7 @@
 #include <memory>
 #include <algorithm>
 #include <climits>
+#include <new>
 
 typedef DWORD COLORREF;
 typedef LRESULT (WINAPI *WNDPROC_)(HWND, UINT, WPARAM, LPARAM);
@@ -195,7 +196,10 @@ static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id,
     std::shared_ptr<subclass_chain> fresh;
     {
         tt::ScopedLock lk(sub_lock);
-        if (!chains) chains = new std::unordered_map<HWND, std::shared_ptr<subclass_chain>>();
+        if (!chains) {
+            chains = new (std::nothrow) std::unordered_map<HWND, std::shared_ptr<subclass_chain>>();
+            if (!chains) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        }
         for (;;) {
             auto it = chains->find(h);
             if (it == chains->end()) {

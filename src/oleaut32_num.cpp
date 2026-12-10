@@ -199,7 +199,7 @@ bool ieq_prefix(const WCHAR *s, size_t n, const WCHAR *name)
     for (size_t i = 0; i < n; i++) if (tt_downcase16_hot(s[i]) != tt_downcase16_hot(name[i])) return false;
     return true;
 }
-struct tok { int kind; long num; int digits; WCHAR sep; };     /* kind: 0 number, 1 month (num 1-12), 2 AM, 3 PM */
+struct tok { int kind; int64_t num; int digits; WCHAR sep; };     /* kind: 0 number, 1 month (num 1-12), 2 AM, 3 PM */
 }
 
 /* VAR_TIMEVALUEONLY 1, VAR_DATEVALUEONLY 2 */
@@ -218,7 +218,7 @@ static WINAPI HRESULT tt_VarDateFromStr(const WCHAR *s, LCID lcid, ULONG flags, 
         if (space(*p) || *p == ',') { p++; continue; }
         if (nt == 16) return DISP_E_TYPEMISMATCH;
         if (*p >= '0' && *p <= '9') {
-            long v = 0; int nd = 0;
+            int64_t v = 0; int nd = 0;
             for (; *p >= '0' && *p <= '9'; p++, nd++) { if (nd > 9) return DISP_E_TYPEMISMATCH; v = v * 10 + (*p - '0'); }
             WCHAR sep = 0;
             if (*p == '/' || *p == '-' || *p == ':' || *p == '.' || (*p == ds && ds != ',')) sep = *p++;
@@ -238,8 +238,8 @@ static WINAPI HRESULT tt_VarDateFromStr(const WCHAR *s, LCID lcid, ULONG flags, 
         return DISP_E_TYPEMISMATCH;
     }
     /* time: the numbers joined by ':' (h:mm[:ss]), optionally followed by AM/PM */
-    long hh = 0, mi = 0, ss = 0; bool have_time = false, have_date = false;
-    long dn[3]; int dd[3]; int ndate = 0, month_name = 0, ampm = 0;
+    int64_t hh = 0, mi = 0, ss = 0; bool have_time = false, have_date = false;
+    int64_t dn[3]; int dd[3]; int ndate = 0, month_name = 0, ampm = 0;
     for (int i = 0; i < nt; i++) {
         if (t[i].kind == 0 && t[i].sep == ':') {
             if (have_time) return DISP_E_TYPEMISMATCH;
@@ -264,8 +264,8 @@ static WINAPI HRESULT tt_VarDateFromStr(const WCHAR *s, LCID lcid, ULONG flags, 
         hh = ampm == 3 ? (hh == 12 ? 12 : hh + 12) : (hh == 12 ? 0 : hh);
     }
     if (hh > 23 || mi > 59 || ss > 59) return DISP_E_TYPEMISMATCH;
-    long y = 1899, m = 12, d = 30;
-    auto year = [](long v, int digits) { return digits <= 2 ? (v <= 49 ? 2000 + v : 1900 + v) : v; };
+    int64_t y = 1899, m = 12, d = 30;
+    auto year = [](int64_t v, int digits) { return digits <= 2 ? (v <= 49 ? 2000 + v : 1900 + v) : v; };
     int ord = order[0] == '1' ? 1 : order[0] == '2' ? 2 : 0;
     SYSTEMTIME_ now_st = {}; api<void (WINAPI *)(SYSTEMTIME_ *)>("kernel32", "GetLocalTime")(&now_st);
     if (month_name) {
@@ -286,8 +286,8 @@ static WINAPI HRESULT tt_VarDateFromStr(const WCHAR *s, LCID lcid, ULONG flags, 
         if (ord == 1) { d = dn[0]; m = dn[1]; } else { m = dn[0]; d = dn[1]; }
     } else if (ndate == 1) return DISP_E_TYPEMISMATCH;
     if (!have_date && !have_time) return DISP_E_TYPEMISMATCH;
-    if (have_date && (m < 1 || m > 12 || d < 1 || y < 100 || y > 9999 || d > (long)month_days(y, (unsigned)m))) return DISP_E_TYPEMISMATCH;
-    double days = have_date && !(flags & 1) ? (double)(days_from_civil(y, (unsigned)m, (unsigned)d) - days_from_civil(1899, 12, 30)) : 0;
+    if (have_date && (m < 1 || m > 12 || d < 1 || y < 100 || y > 9999 || d > (int64_t)month_days((long)y, (unsigned)m))) return DISP_E_TYPEMISMATCH;
+    double days = have_date && !(flags & 1) ? (double)(days_from_civil((long)y, (unsigned)m, (unsigned)d) - days_from_civil(1899, 12, 30)) : 0;
     double frac = (flags & 2) ? 0 : (hh * 3600.0 + mi * 60.0 + ss) / 86400.0;
     *out = days >= 0 ? days + frac : days - frac;
     return S_OK;

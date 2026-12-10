@@ -33,6 +33,7 @@ bool tt_pid_alive(pid_t pid);   /* hbroker.cpp */
 #include <sys/syscall.h>
 #include <linux/futex.h>
 #include <unistd.h>
+#include <new>
 #include <wctype.h>
 #include <string>
 #include <unordered_map>
@@ -519,7 +520,9 @@ static WINAPI NTST tt_RtlCreateAtomTable(ULONG size, local_table **ret)
 {
     if (!ret) return ST_INVALID_PARAMETER;
     if (*ret) return size ? ST_INVALID_PARAMETER : ST_SUCCESS;
-    *ret = new local_table;
+    local_table *t = new (std::nothrow) local_table;
+    if (!t) return ST_NO_MEMORY;
+    *ret = t;
     return ST_SUCCESS;
 }
 static WINAPI NTST tt_RtlEmptyAtomTable(local_table *t, BOOLEAN pinned_too)

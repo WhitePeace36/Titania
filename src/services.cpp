@@ -30,6 +30,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -1698,7 +1699,8 @@ static WINAPI void *tt_LockServiceDatabase(HANDLE scm)
     std::string owner = (gun && gun(user, &ulen)) ? w8(user) : "Administrator";
     tt::ScopedLock l(scm_db_lock);
     if (active_db_lock) { tt_set_last_error(1055 /* ERROR_SERVICE_DATABASE_LOCKED */); return nullptr; }
-    auto *obj = new scm_lock_obj{ 0x4B434C53 };
+    auto *obj = new (std::nothrow) scm_lock_obj{ 0x4B434C53 };
+    if (!obj) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     active_db_lock = obj;
     active_db_lock_since = time(nullptr);
     active_db_lock_owner = std::move(owner);
