@@ -331,6 +331,39 @@ static std::u16string guid_to_u16(const GUID &g)
     return res;
 }
 
+static bool parse_guid_u16(const std::u16string &s, size_t off, GUID *out)
+{
+    if (!out || off > s.size() || s.size() - off < 38) return false;
+    if (s[off] != u'{' || s[off + 9] != u'-' || s[off + 14] != u'-' ||
+        s[off + 19] != u'-' || s[off + 24] != u'-' || s[off + 37] != u'}')
+        return false;
+    auto hex = [&](size_t pos, int n, uint32_t *val) -> bool {
+        uint32_t v = 0;
+        for (int i = 0; i < n; ++i) {
+            char16_t c = s[pos + (size_t)i];
+            uint32_t d = 0;
+            if (c >= u'0' && c <= u'9') d = (uint32_t)(c - u'0');
+            else if (c >= u'a' && c <= u'f') d = (uint32_t)(c - u'a' + 10);
+            else if (c >= u'A' && c <= u'F') d = (uint32_t)(c - u'A' + 10);
+            else return false;
+            v = (v << 4) | d;
+        }
+        *val = v;
+        return true;
+    };
+    uint32_t d1 = 0, d2 = 0, d3 = 0, b = 0;
+    if (!hex(off + 1, 8, &d1) || !hex(off + 10, 4, &d2) || !hex(off + 15, 4, &d3)) return false;
+    GUID g{};
+    g.d1 = (DWORD)d1; g.d2 = (WORD)d2; g.d3 = (WORD)d3;
+    static const size_t pos[8] = { 20, 22, 25, 27, 29, 31, 33, 35 };
+    for (int i = 0; i < 8; ++i) {
+        if (!hex(off + pos[i], 2, &b)) return false;
+        g.d4[i] = (BYTE)b;
+    }
+    *out = g;
+    return true;
+}
+
 static WCHAR *co_dup_u16(const std::u16string &s)
 {
     size_t bytes = 0;
@@ -1141,6 +1174,7 @@ struct FilterRegEntry {
     GUID in_sub;
     GUID out_major;
     GUID out_sub;
+    bool legacy = false;
 };
 
 static pthread_mutex_t g_reg_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1871,13 +1905,16 @@ public:
         std::u16string s;
         bool ok = safe_read_wstr(dn, 4096, &s);
         tt_heap_free(dn);
-        return (ok && s == display_name_) ? S_OK : S_FALSE;
+        return (ok && u16_ieq(s, display_name_.c_str())) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Hash(DWORD *h) override
     {
         if (!h || !tt_mem_writable(h, sizeof(*h))) return E_POINTER;
         DWORD v = 2166136261u;
-        for (char16_t c : display_name_) v = (v ^ (DWORD)c) * 16777619u;
+        for (char16_t c : display_name_) {
+            if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
+            v = (v ^ (DWORD)c) * 16777619u;
+        }
         *h = v;
         return S_OK;
     }
@@ -1913,7 +1950,46 @@ public:
         std::u16string s;
         if (!safe_read_wstr(name, 2048, &s)) return E_POINTER;
         if (eaten) *eaten = (ULONG)s.size();
-        auto *m = new (std::nothrow) DeviceMonikerImpl(category_, target_clsid_, s, props_);
+        GUID cat = category_;
+        GUID target = target_clsid_;
+        std::vector<PropEntry> props = props_;
+        bool is_cm = s.size() >= 11 && u16_ieq(s.substr(0, 11), u"@device:cm:");
+        bool is_sw = !is_cm && s.size() >= 11 && u16_ieq(s.substr(0, 11), u"@device:sw:");
+        if ((is_cm || is_sw) && s.size() > 50 && s[49] == u'\\' && parse_guid_u16(s, 11, &cat)) {
+            std::u16string inst = s.substr(50);
+            GUID parsed{};
+            props.clear();
+            if (inst.size() == 38 && parse_guid_u16(inst, 0, &parsed)) {
+                target = parsed;
+                std::u16string cls_s = guid_to_u16(target);
+                FilterRegEntry hit{};
+                bool found = false;
+                pthread_mutex_lock(&g_reg_lock);
+                seed_builtin_filters_locked();
+                for (const auto &e : g_reg_filters) {
+                    if (e.clsid == target && e.category == cat) { hit = e; found = true; break; }
+                }
+                pthread_mutex_unlock(&g_reg_lock);
+                std::u16string friendly = (found && !(is_cm && hit.legacy)) ? hit.name : cls_s;
+                props.push_back({ u"FriendlyName", VT_BSTR, friendly, 0 });
+                props.push_back({ u"CLSID", VT_BSTR, cls_s, 0 });
+                props.push_back({ u"Description", VT_BSTR, found ? hit.name : cls_s, 0 });
+                if (found) {
+                    std::vector<BYTE> fdata = make_filter_data_for_entry(hit);
+                    if (!fdata.empty())
+                        props.push_back({ u"FilterData", (VARTYPE)(VT_ARRAY | VT_UI1), {}, 0, std::move(fdata) });
+                }
+            } else if (!inst.empty()) {
+                props.push_back({ u"FriendlyName", VT_BSTR, inst, 0 });
+            }
+        } else if (s.size() >= 88 && u16_ieq(s.substr(0, 12), u"@device:dmo:")) {
+            GUID parsed_t{}, parsed_c{};
+            if (parse_guid_u16(s, 12, &parsed_t) && parse_guid_u16(s, 50, &parsed_c)) {
+                target = parsed_t;
+                cat = parsed_c;
+            }
+        }
+        auto *m = new (std::nothrow) DeviceMonikerImpl(cat, target, s, std::move(props));
         if (!m) return E_OUTOFMEMORY;
         *out = m;
         return S_OK;
@@ -2039,11 +2115,11 @@ public:
 };
 
 static DeviceMonikerImpl *make_filter_moniker(const GUID &cat, const GUID &target_clsid, const std::u16string &friendly,
-                                              std::vector<PropEntry> extra = {})
+                                              std::vector<PropEntry> extra = {}, bool is_cm = false)
 {
     std::u16string cat_s = guid_to_u16(cat);
     std::u16string cls_s = guid_to_u16(target_clsid);
-    std::u16string disp = u"@device:sw:" + cat_s + u"\\" + cls_s;
+    std::u16string disp = (is_cm ? u"@device:cm:" : u"@device:sw:") + cat_s + u"\\" + cls_s;
     std::vector<PropEntry> props;
     props.push_back({ u"FriendlyName", VT_BSTR, friendly, 0 });
     props.push_back({ u"CLSID", VT_BSTR, cls_s, 0 });
@@ -2220,7 +2296,8 @@ public:
                 if (!fdata.empty()) {
                     extra.push_back({ u"FilterData", (VARTYPE)(VT_ARRAY | VT_UI1), {}, 0, std::move(fdata) });
                 }
-                if (auto *m = make_filter_moniker(cat, e.clsid, e.name, std::move(extra))) list.push_back(m);
+                std::u16string friendly = e.legacy ? guid_to_u16(e.clsid) : e.name;
+                if (auto *m = make_filter_moniker(cat, e.clsid, friendly, std::move(extra), e.legacy)) list.push_back(m);
             }
         }
 
@@ -2744,8 +2821,8 @@ public:
         return found ? S_OK : HRESULT(0x80070002);
     }
 
-    HRESULT WINAPI RegisterFilter(const GUID &clsidFilter, const WCHAR *Name, ttcom::IMoniker **ppMoniker,
-                                  const GUID *pclsidCategory, const WCHAR *szInstance, const REGFILTER2_ *prf2) override
+    HRESULT register_filter_impl(const GUID &clsidFilter, const WCHAR *Name, ttcom::IMoniker **ppMoniker,
+                                 const GUID *pclsidCategory, const WCHAR *szInstance, const REGFILTER2_ *prf2, bool legacy)
     {
         (void)szInstance;
         if (ppMoniker) {
@@ -2766,6 +2843,7 @@ public:
         e.category = cat;
         e.name = nm;
         e.merit = 0x600000;
+        e.legacy = legacy;
         if (prf2) {
             if (!tt_mem_readable(prf2, sizeof(*prf2))) return E_POINTER;
             e.merit = prf2->dwMerit;
@@ -2834,10 +2912,16 @@ public:
         if (!replaced) g_reg_filters.push_back(e);
         pthread_mutex_unlock(&g_reg_lock);
         if (ppMoniker) {
-            *ppMoniker = make_filter_moniker(cat, f, nm);
+            *ppMoniker = make_filter_moniker(cat, f, legacy ? guid_to_u16(f) : nm, {}, legacy);
             if (!*ppMoniker) return E_OUTOFMEMORY;
         }
         return S_OK;
+    }
+
+    HRESULT WINAPI RegisterFilter(const GUID &clsidFilter, const WCHAR *Name, ttcom::IMoniker **ppMoniker,
+                                  const GUID *pclsidCategory, const WCHAR *szInstance, const REGFILTER2_ *prf2) override
+    {
+        return register_filter_impl(clsidFilter, Name, ppMoniker, pclsidCategory, szInstance, prf2, false);
     }
 
     HRESULT WINAPI EnumMatchingFilters(ttcom::IEnumMoniker **ppEnum, DWORD dwFlags, BOOL bExactMatch, DWORD dwMerit,
@@ -2929,7 +3013,7 @@ HRESULT WINAPI FilterMapper1TearOff::RegisterFilter(GUID clsid, const WCHAR *Nam
     REGFILTER2_ rf{};
     rf.dwVersion = 1;
     rf.dwMerit = dwMerit;
-    return owner_->RegisterFilter(clsid, Name, nullptr, &CLSID_LegacyAmFilterCategory, nullptr, &rf);
+    return owner_->register_filter_impl(clsid, Name, nullptr, &CLSID_LegacyAmFilterCategory, nullptr, &rf, true);
 }
 HRESULT WINAPI FilterMapper1TearOff::RegisterFilterInstance(GUID clsid, const WCHAR *, GUID *MRId)
 {

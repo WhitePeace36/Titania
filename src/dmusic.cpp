@@ -3151,11 +3151,9 @@ public:
         if (!probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
         if (!read_guid(riid, iid)) return E_POINTER;
-        if (guid_eq(iid, IID_IUnknown) || guid_eq(iid, IID_IDirectMusicTrack_) || guid_eq(iid, IID_IDirectMusicTrack8_)) {
+        bool has_dmt8 = (kind_ != DmTrackKind::Marker && kind_ != DmTrackKind::TimeSig);
+        if (guid_eq(iid, IID_IUnknown) || guid_eq(iid, IID_IDirectMusicTrack_) || (has_dmt8 && guid_eq(iid, IID_IDirectMusicTrack8_))) {
             AddRef(); *ppv = static_cast<IDirectMusicTrack8_ *>(this); return S_OK;
-        }
-        if (guid_eq(iid, IID_IDirectMusicObject_)) {
-            AddRef(); *ppv = static_cast<IDirectMusicObject_ *>(&dmobj_); return S_OK;
         }
         if (guid_eq(iid, IID_IPersistStream_) || guid_eq(iid, IID_IPersist_)) {
             AddRef(); *ppv = static_cast<DMPersistStream *>(&persist_); return S_OK;
@@ -4101,8 +4099,8 @@ public:
         if (!probe_out_ptr(ppv)) return E_POINTER;
         GUID iid = {};
         if (!read_guid(riid, iid)) return E_POINTER;
-        /* Note: DX7 IDirectMusicPerformance2 has different vtable slots than IDirectMusicPerformance8; return E_NOINTERFACE (matching Wine). */
-        if (guid_eq(iid, IID_IUnknown) || guid_eq(iid, IID_IDirectMusicPerformance_) || guid_eq(iid, IID_IDirectMusicPerformance8_)) {
+        if (guid_eq(iid, IID_IUnknown) || guid_eq(iid, IID_IDirectMusicPerformance_) ||
+            guid_eq(iid, IID_IDirectMusicPerformance2_) || guid_eq(iid, IID_IDirectMusicPerformance8_)) {
             AddRef(); *ppv = static_cast<IDirectMusicPerformance8_ *>(this); return S_OK;
         }
         if (guid_eq(iid, IID_IDirectMusicGraph_)) {

@@ -1069,7 +1069,14 @@ public:
         if (!ppInstance || !tt_mem_writable(ppInstance, sizeof(IDxDiagContainer_ *))) return E_INVALIDARG;
         *ppInstance = nullptr;
         std::u16string path;
-        if (!safe_read_wstr(pwszContainer, &path, false) || path.empty()) return E_INVALIDARG;
+        if (!safe_read_wstr(pwszContainer, &path, false)) return E_INVALIDARG;
+        if (path.empty()) {
+            if (node_->name.empty()) return E_INVALIDARG; /* root container rejects L"" */
+            auto *obj = new (std::nothrow) DxDiagContainerObj(node_);
+            if (!obj) return E_OUTOFMEMORY;
+            *ppInstance = obj;
+            return S_OK;
+        }
 
         std::shared_ptr<DxDiagNode> cur = node_;
         size_t pos = 0;

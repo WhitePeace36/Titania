@@ -1956,8 +1956,8 @@ static WINAPI HRESULT tt_DoOpenPipeStream(HANDLE pipe, LONG mode, ITextStream_sr
     *ret = nullptr;
     if (!pipe || pipe == (HANDLE)(LONG_PTR)-1) return E_INVALIDARG_;
     if (mode != 1 && mode != 2 && mode != 8) return E_INVALIDARG_;
-    *ret = new PipeTextStreamObj(pipe, mode);
-    return S_OK;
+    *ret = new (std::nothrow) PipeTextStreamObj(pipe, mode);
+    return *ret ? S_OK : E_OUTOFMEMORY_;
 }
 
 static WINAPI HRESULT tt_scrrun_DllCanUnloadNow()
