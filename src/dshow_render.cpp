@@ -428,8 +428,10 @@ public:
     pthread_mutex_t present_lock_;
     bool warned_mt_ = false;
 
-    VideoRenderer(const GUID &clsid, Kind k) : Renderer(clsid, k == KIND_VR ? DSW("Input") : k == KIND_EVR ? DSW("EVR Input0") : DSW("VMR Input0")), kind_(k),
-        mode_(VMRMode_Windowed)
+    VideoRenderer(const GUID &clsid, Kind k)
+        : Renderer(clsid, k == KIND_VR ? DSW("Input") : k == KIND_EVR ? DSW("EVR Input0") : DSW("VMR Input0"),
+                   k == KIND_VR ? DSW("In") : nullptr),
+          kind_(k), mode_(VMRMode_Windowed)
     {
         pthread_mutexattr_t a;
         pthread_mutexattr_init(&a);
@@ -1679,30 +1681,71 @@ public:
     HRESULT accept(const AM_MEDIA_TYPE *) override { return S_OK; }
 };
 
-template <class T> HRESULT make(T *f, const GUID &iid, void **out)
+template <class T> HRESULT make_agg(T *f, tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    HRESULT hr = f->QueryInterface(iid, out);
-    f->Release();
-    return hr;
+    return tt::finish_agg(f, outer, iid, out);
 }
 
 } // namespace
 
-HRESULT create_video_renderer(const GUID &iid, void **out) { if (!out) return E_POINTER; return make(new VideoRenderer(CLSID_VideoRenderer, KIND_VR), iid, out); }
-HRESULT create_vmr7(const GUID &iid, void **out) { if (!out) return E_POINTER; return make(new VideoRenderer(CLSID_VideoMixingRenderer, KIND_VMR7), iid, out); }
-HRESULT create_vmr9(const GUID &iid, void **out) { if (!out) return E_POINTER; return make(new VideoRenderer(CLSID_VideoMixingRenderer9, KIND_VMR9), iid, out); }
-HRESULT create_evr(const GUID &iid, void **out) { if (!out) return E_POINTER; return make(new VideoRenderer(CLSID_EnhancedVideoRenderer, KIND_EVR), iid, out); }
-HRESULT create_dsound_renderer(const GUID &iid, void **out) { if (!out) return E_POINTER; return make(new AudioRenderer(CLSID_DSoundRender, true), iid, out); }
-HRESULT create_waveout_renderer(const GUID &iid, void **out) { if (!out) return E_POINTER; return make(new AudioRenderer(CLSID_AudioRender, false), iid, out); }
-HRESULT create_null_renderer(const GUID &iid, void **out) { if (!out) return E_POINTER; return make(new NullRenderer(), iid, out); }
+static HRESULT create_video_renderer_agg(tt::IUnknown *outer, const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
+    return make_agg(new (std::nothrow) VideoRenderer(CLSID_VideoRenderer, KIND_VR), outer, iid, out);
+}
+static HRESULT create_vmr7_agg(tt::IUnknown *outer, const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
+    return make_agg(new (std::nothrow) VideoRenderer(CLSID_VideoMixingRenderer, KIND_VMR7), outer, iid, out);
+}
+static HRESULT create_vmr9_agg(tt::IUnknown *outer, const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
+    return make_agg(new (std::nothrow) VideoRenderer(CLSID_VideoMixingRenderer9, KIND_VMR9), outer, iid, out);
+}
+static HRESULT create_evr_agg(tt::IUnknown *outer, const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
+    return make_agg(new (std::nothrow) VideoRenderer(CLSID_EnhancedVideoRenderer, KIND_EVR), outer, iid, out);
+}
+static HRESULT create_dsound_renderer_agg(tt::IUnknown *outer, const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
+    return make_agg(new (std::nothrow) AudioRenderer(CLSID_DSoundRender, true), outer, iid, out);
+}
+static HRESULT create_waveout_renderer_agg(tt::IUnknown *outer, const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
+    return make_agg(new (std::nothrow) AudioRenderer(CLSID_AudioRender, false), outer, iid, out);
+}
+static HRESULT create_null_renderer_agg(tt::IUnknown *outer, const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
+    return make_agg(new (std::nothrow) NullRenderer(), outer, iid, out);
+}
+
+HRESULT create_video_renderer(const GUID &iid, void **out) { return create_video_renderer_agg(nullptr, iid, out); }
+HRESULT create_vmr7(const GUID &iid, void **out) { return create_vmr7_agg(nullptr, iid, out); }
+HRESULT create_vmr9(const GUID &iid, void **out) { return create_vmr9_agg(nullptr, iid, out); }
+HRESULT create_evr(const GUID &iid, void **out) { return create_evr_agg(nullptr, iid, out); }
+HRESULT create_dsound_renderer(const GUID &iid, void **out) { return create_dsound_renderer_agg(nullptr, iid, out); }
+HRESULT create_waveout_renderer(const GUID &iid, void **out) { return create_waveout_renderer_agg(nullptr, iid, out); }
+HRESULT create_null_renderer(const GUID &iid, void **out) { return create_null_renderer_agg(nullptr, iid, out); }
 
 } // namespace ds
 
-TT_COM_CLASS(VideoRenderer, CLSID_VideoRenderer, ds::create_video_renderer)
-TT_COM_CLASS(VideoRendererDefault, CLSID_VideoRendererDefault, ds::create_vmr7)
-TT_COM_CLASS(VideoMixingRenderer, CLSID_VideoMixingRenderer, ds::create_vmr7)
-TT_COM_CLASS(VideoMixingRenderer9, CLSID_VideoMixingRenderer9, ds::create_vmr9)
-TT_COM_CLASS(EnhancedVideoRenderer, CLSID_EnhancedVideoRenderer, ds::create_evr)
-TT_COM_CLASS(DSoundRender, CLSID_DSoundRender, ds::create_dsound_renderer)
-TT_COM_CLASS(AudioRender, CLSID_AudioRender, ds::create_waveout_renderer)
-TT_COM_CLASS(NullRenderer, CLSID_NullRenderer, ds::create_null_renderer)
+TT_COM_CLASS_AGG(VideoRenderer, CLSID_VideoRenderer, ds::create_video_renderer_agg)
+TT_COM_CLASS_AGG(VideoRendererDefault, CLSID_VideoRendererDefault, ds::create_vmr7_agg)
+TT_COM_CLASS_AGG(VideoMixingRenderer, CLSID_VideoMixingRenderer, ds::create_vmr7_agg)
+TT_COM_CLASS_AGG(VideoMixingRenderer9, CLSID_VideoMixingRenderer9, ds::create_vmr9_agg)
+TT_COM_CLASS_AGG(EnhancedVideoRenderer, CLSID_EnhancedVideoRenderer, ds::create_evr_agg)
+TT_COM_CLASS_AGG(DSoundRender, CLSID_DSoundRender, ds::create_dsound_renderer_agg)
+TT_COM_CLASS_AGG(AudioRender, CLSID_AudioRender, ds::create_waveout_renderer_agg)
+TT_COM_CLASS_AGG(NullRenderer, CLSID_NullRenderer, ds::create_null_renderer_agg)

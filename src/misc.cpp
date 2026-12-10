@@ -917,7 +917,7 @@ HRESULT tt_com_create(const GUID &clsid, const GUID &iid, void **out)
         return REGDB_E_CLASSNOTREG;
     }
     TT_TRACE("CoCreateInstance(%s)\n", c->name);
-    return c->create(iid, out);
+    return c->create_agg ? c->create_agg(nullptr, iid, out) : c->create(iid, out);
 }
 
 namespace tt_misc_com {
@@ -935,7 +935,13 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IClassFactory }); }
     HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
     {
-        if (outer) { *out = nullptr; return CLASS_E_NOAGGREGATION; }
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (cls_->create_agg) {
+            if (outer && !(iid == IID_IUnknown)) return E_NOINTERFACE;
+            return cls_->create_agg(outer, iid, out);
+        }
+        if (outer) return CLASS_E_NOAGGREGATION;
         return cls_->create(iid, out);
     }
     HRESULT WINAPI LockServer(BOOL) override { return S_OK; }

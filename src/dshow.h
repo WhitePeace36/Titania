@@ -573,9 +573,10 @@ public:
     BaseFilter *filter_;
     PIN_DIRECTION dir_;
     WCHAR name_[128];
+    WCHAR id_[128];
     IPin_ *peer_ = nullptr;
     AM_MEDIA_TYPE mt_ = {};
-    BasePin(BaseFilter *f, PIN_DIRECTION d, const WCHAR *name);
+    BasePin(BaseFilter *f, PIN_DIRECTION d, const WCHAR *name, const WCHAR *id = nullptr);
     virtual ~BasePin();
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
@@ -601,7 +602,7 @@ class OutputPin : public BasePin {
 public:
     IMemInputPin_ *input_ = nullptr;
     IMemAllocator_ *alloc_ = nullptr;
-    OutputPin(BaseFilter *f, const WCHAR *name) : BasePin(f, PINDIR_OUTPUT, name) {}
+    OutputPin(BaseFilter *f, const WCHAR *name, const WCHAR *id = nullptr) : BasePin(f, PINDIR_OUTPUT, name, id) {}
     HRESULT WINAPI Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt) override;
     HRESULT WINAPI ReceiveConnection(IPin_ *, const AM_MEDIA_TYPE *) override { return E_UNEXPECTED; }
     HRESULT WINAPI EndOfStream() override { return E_UNEXPECTED; }
@@ -640,7 +641,7 @@ public:
     MemInput mem_{ this };
     IMemAllocator_ *alloc_ = nullptr;
     bool readonly_ = false;
-    InputPin(BaseFilter *f, const WCHAR *name) : BasePin(f, PINDIR_INPUT, name) {}
+    InputPin(BaseFilter *f, const WCHAR *name, const WCHAR *id = nullptr) : BasePin(f, PINDIR_INPUT, name, id) {}
     ~InputPin();
     HRESULT WINAPI Connect(IPin_ *, const AM_MEDIA_TYPE *) override { return E_UNEXPECTED; }
     HRESULT WINAPI ReceiveConnection(IPin_ *connector, const AM_MEDIA_TYPE *mt) override;
@@ -651,10 +652,29 @@ public:
     HRESULT WINAPI NewSegment(REFERENCE_TIME start, REFERENCE_TIME stop, double rate) override;
     HRESULT query_extra(const GUID &iid, void **out) override;
     virtual bool uses_memory() { return true; }   /* exposes IMemInputPin */
+    virtual HRESULT allocator_requirements(ALLOCATOR_PROPERTIES *props) { (void)props; return E_NOTIMPL; }
 };
 
 class BaseFilter : public IBaseFilter_ {
+    struct InnerUnk final : tt::IUnknown {
+        BaseFilter *self_;
+        explicit InnerUnk(BaseFilter *s) : self_(s) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+        {
+            if (!out) return E_POINTER;
+            if (iid == IID_IUnknown) {
+                self_->inner_addref();
+                *out = static_cast<tt::IUnknown *>(this);
+                return S_OK;
+            }
+            return self_->inner_qi(iid, out);
+        }
+        ULONG WINAPI AddRef() override { return self_->inner_addref(); }
+        ULONG WINAPI Release() override { return self_->inner_release(); }
+    };
     LONG refs_ = 1;
+    tt::IUnknown *outer_ = nullptr;
+    InnerUnk inner_{ this };
 public:
     pthread_mutex_t lock_;                 /* recursive: state, pins */
     pthread_mutex_t stream_lock_;          /* streaming calls (Receive/EndOfStream) vs. flushes */
@@ -670,9 +690,16 @@ public:
     std::vector<BasePin *> pins_;
     explicit BaseFilter(const GUID &clsid);
     virtual ~BaseFilter();
+    void set_outer(tt::IUnknown *outer) { outer_ = outer; }
+    tt::IUnknown *outer() const { return outer_; }
+    tt::IUnknown *controlling_unknown() { return outer_ ? outer_ : static_cast<IBaseFilter_ *>(this); }
+    tt::IUnknown *inner_unknown() { return &inner_; }
+    ULONG inner_addref() { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG inner_release();
+    virtual HRESULT inner_qi(const GUID &iid, void **out);
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override;
+    ULONG WINAPI AddRef() override { return outer_ ? outer_->AddRef() : inner_addref(); }
+    ULONG WINAPI Release() override { return outer_ ? outer_->Release() : inner_release(); }
     HRESULT WINAPI GetClassID(GUID *clsid) override { if (!clsid) return E_POINTER; *clsid = clsid_; return S_OK; }
     HRESULT WINAPI Stop() override;
     HRESULT WINAPI Pause() override;
@@ -744,7 +771,7 @@ class Renderer;
 class RendererPin : public InputPin {
 public:
     Renderer *r_;
-    RendererPin(Renderer *r, const WCHAR *name);
+    RendererPin(Renderer *r, const WCHAR *name, const WCHAR *id = nullptr);
     HRESULT check_type(const AM_MEDIA_TYPE *mt) override;
     HRESULT get_type(int i, AM_MEDIA_TYPE *mt) override;
     HRESULT on_connect(IPin_ *peer) override;
@@ -765,7 +792,7 @@ public:
     bool flushing_ = false, eos_ = false, ready_ = false, complete_sent_ = false;
     bool rendering_ = false;     /* a Receive is between its wait and its render */
     REFERENCE_TIME last_end_ = 0;  /* stream time of the end of the last sample */
-    explicit Renderer(const GUID &clsid, const WCHAR *pin_name = DSW("In"));
+    explicit Renderer(const GUID &clsid, const WCHAR *pin_name = DSW("In"), const WCHAR *pin_id = nullptr);
     ~Renderer();
     HRESULT query_extra(const GUID &iid, void **out) override;
     HRESULT on_stop() override;

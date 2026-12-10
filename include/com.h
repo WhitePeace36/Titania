@@ -113,6 +113,83 @@ protected:
     }
 };
 
+/* Aggregatable COM base (CRTP — zero extra vtable slots, identical COM vtable layout to Com<Derived, I>).
+ * Derived defines `HRESULT inner_qi(const GUID &iid, void **out)`. When aggregated (`outer_ != nullptr`),
+ * the primary interface and any tear-offs delegating to it forward QI/AddRef/Release to `outer_`, while
+ * `inner_unknown()` exposes the non-delegating IUnknown with its own refcount. */
+template <class Derived, class I> class AggCom : public I {
+    struct InnerUnk final : tt::IUnknown {
+        AggCom *self_;
+        explicit InnerUnk(AggCom *s) : self_(s) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+        {
+            if (!out) return E_POINTER;
+            if (iid == IID_IUnknown) {
+                self_->inner_addref();
+                *out = static_cast<tt::IUnknown *>(this);
+                return S_OK;
+            }
+            return static_cast<Derived *>(self_)->inner_qi(iid, out);
+        }
+        ULONG WINAPI AddRef() override { return self_->inner_addref(); }
+        ULONG WINAPI Release() override { return self_->inner_release(); }
+    };
+    LONG refs_ = 1;
+    tt::IUnknown *outer_ = nullptr;
+    InnerUnk inner_{ this };
+public:
+    void set_outer(tt::IUnknown *outer) { outer_ = outer; }
+    tt::IUnknown *outer() const { return outer_; }
+    tt::IUnknown *controlling_unknown() { return outer_ ? outer_ : static_cast<I *>(this); }
+    tt::IUnknown *inner_unknown() { return &inner_; }
+    ULONG inner_addref() { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG inner_release()
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete static_cast<Derived *>(this);
+        return (ULONG)r;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (outer_) return outer_->QueryInterface(iid, out);
+        return static_cast<Derived *>(this)->inner_qi(iid, out);
+    }
+    ULONG WINAPI AddRef() override { return outer_ ? outer_->AddRef() : inner_addref(); }
+    ULONG WINAPI Release() override { return outer_ ? outer_->Release() : inner_release(); }
+protected:
+    HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
+    {
+        if (!out) return E_POINTER;
+        bool match = (!outer_ && iid == IID_IUnknown);
+        for (const GUID *g : iids) match = match || iid == *g;
+        if (!match) { *out = nullptr; return E_NOINTERFACE; }
+        AddRef();
+        *out = static_cast<I *>(this);
+        return S_OK;
+    }
+};
+
+/* Finish creating an aggregatable COM object (adopts `obj` whose initial inner refcount is 1). */
+template <class T>
+inline HRESULT finish_agg(T *obj, tt::IUnknown *outer, const GUID &iid, void **out)
+{
+    if (!out) { if (obj) obj->inner_release(); return E_POINTER; }
+    *out = nullptr;
+    if (!obj) return E_OUTOFMEMORY;
+    if (outer) {
+        if (!(iid == IID_IUnknown)) {
+            obj->inner_release();
+            return E_NOINTERFACE;
+        }
+        obj->set_outer(outer);
+        *out = obj->inner_unknown();
+        return S_OK;
+    }
+    HRESULT hr = obj->QueryInterface(iid, out);
+    obj->Release();
+    return hr;
+}
+
 /* owning pointer to a COM object (Release on destruction) */
 template <class T> class ComPtr {
     T *p_ = nullptr;
@@ -131,9 +208,19 @@ public:
 
 /* builtin COM class registry (CoCreateInstance / CoGetClassObject in ole32) */
 typedef HRESULT (*tt_com_factory)(const GUID &iid, void **out);
-struct tt_com_class { const GUID *clsid; tt_com_factory create; const char *name; tt_com_class *next; };
+typedef HRESULT (*tt_com_agg_factory)(tt::IUnknown *outer, const GUID &iid, void **out);
+struct tt_com_class {
+    const GUID *clsid;
+    tt_com_factory create;
+    const char *name;
+    tt_com_class *next;
+    tt_com_agg_factory create_agg = nullptr;
+};
 void tt_com_register(tt_com_class *c);
 HRESULT tt_com_create(const GUID &clsid, const GUID &iid, void **out);
 #define TT_COM_CLASS(tag, clsid, factory)                                                 \
-    static tt_com_class tt_cc_##tag = { &clsid, factory, #tag, nullptr };                 \
+    static tt_com_class tt_cc_##tag = { &clsid, factory, #tag, nullptr, nullptr };        \
+    __attribute__((constructor)) static void tt_ccreg_##tag(void) { tt_com_register(&tt_cc_##tag); }
+#define TT_COM_CLASS_AGG(tag, clsid, factory)                                             \
+    static tt_com_class tt_cc_##tag = { &clsid, nullptr, #tag, nullptr, factory };        \
     __attribute__((constructor)) static void tt_ccreg_##tag(void) { tt_com_register(&tt_cc_##tag); }

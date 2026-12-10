@@ -277,13 +277,15 @@ HRESULT FileSource::GetCurFile(WCHAR **file, AM_MEDIA_TYPE *mt)
 
 } // namespace
 
-HRESULT create_async_reader(const GUID &iid, void **out)
+static HRESULT create_async_reader_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
-    AsyncReaderFilter *f = new AsyncReaderFilter();
-    HRESULT hr = f->QueryInterface(iid, out);
-    f->Release();
-    return hr;
+    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
+    return tt::finish_agg(new (std::nothrow) AsyncReaderFilter(), outer, iid, out);
+}
+HRESULT create_async_reader(const GUID &iid, void **out)
+{
+    return create_async_reader_agg(nullptr, iid, out);
 }
 HRESULT async_reader_load(IBaseFilter_ *f, const WCHAR *file)
 {
@@ -967,19 +969,22 @@ HRESULT SplitSeeking::GetRate(double *r) { if (!r) return E_POINTER; tt::ScopedL
 
 } // namespace
 
-HRESULT create_ffmpeg_splitter(const GUID &iid, void **out)
+static HRESULT create_ffmpeg_splitter_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
-    Splitter *s = new Splitter();
-    HRESULT hr = s->QueryInterface(iid, out);
-    s->Release();
-    return hr;
+    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
+    return tt::finish_agg(new (std::nothrow) Splitter(), outer, iid, out);
+}
+HRESULT create_ffmpeg_splitter(const GUID &iid, void **out)
+{
+    return create_ffmpeg_splitter_agg(nullptr, iid, out);
 }
 #else
+static HRESULT create_ffmpeg_splitter_agg(tt::IUnknown *, const GUID &, void **out) { if (out) *out = nullptr; return REGDB_E_CLASSNOTREG; }
 HRESULT create_ffmpeg_splitter(const GUID &, void **out) { if (out) *out = nullptr; return REGDB_E_CLASSNOTREG; }
 #endif
 
 } // namespace ds
 
-TT_COM_CLASS(AsyncReader, CLSID_AsyncReader, ds::create_async_reader)
-TT_COM_CLASS(TtFFmpegSplitter, CLSID_TtFFmpegSplitter, ds::create_ffmpeg_splitter)
+TT_COM_CLASS_AGG(AsyncReader, CLSID_AsyncReader, ds::create_async_reader_agg)
+TT_COM_CLASS_AGG(TtFFmpegSplitter, CLSID_TtFFmpegSplitter, ds::create_ffmpeg_splitter_agg)

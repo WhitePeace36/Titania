@@ -456,8 +456,10 @@ static WINAPI HRESULT tt_CoCreateInstance(const GUID *clsid, tt::IUnknown *outer
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!clsid || !iid) return E_INVALIDARG;
-    if (outer && !(*iid == IID_IUnknown)) return CLASS_E_NOAGGREGATION;   /* an aggregate hands out its IUnknown */
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED;
+    /* Forward (outer, iid) to IClassFactory::CreateInstance: non-aggregatable classes return
+     * CLASS_E_NOAGGREGATION, while aggregatable classes (DirectShow, EVR, DMOs) return E_NOINTERFACE
+     * when outer != NULL && iid != IID_IUnknown. */
     return create_instance(*clsid, outer, ctx, *iid, out);
 }
 /* the runtime's own in-process objects (MFT activation), also on a thread without an apartment */

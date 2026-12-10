@@ -157,7 +157,7 @@ public:
     REFERENCE_TIME start_ = 0, end_ = 0;
     LONGLONG mstart_ = 0, mend_ = 0; bool mtime_ = false;
     AM_MEDIA_TYPE *mt_ = nullptr;
-    Sample(Allocator *a, BYTE *b, LONG n) : alloc_(a), buf_(b), size_(n) {}
+    Sample(Allocator *a, BYTE *b, LONG n) : alloc_(a), buf_(b), size_(n), actual_(n) {}
     ~Sample() { mt_delete(mt_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -246,10 +246,10 @@ public:
         if (size >= offsetof(AM_SAMPLE2_PROPERTIES, dwStreamId)) { start_ = pr.tStart; end_ = pr.tStop; }
         return S_OK;
     }
-    void reset() { flags_ = 0; actual_ = size_; mtime_ = false; mt_delete(mt_); mt_ = nullptr; }
+    void reset() { flags_ = 0; start_ = 0; end_ = 0; mtime_ = false; mt_delete(mt_); mt_ = nullptr; }
 };
 
-class Allocator final : public tt::Com<Allocator, IMemAllocator_> {
+class Allocator final : public tt::AggCom<Allocator, IMemAllocator_> {
 public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cond_ = PTHREAD_COND_INITIALIZER;
@@ -271,7 +271,7 @@ public:
                 return;
             }
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMemAllocator }); }
+    HRESULT inner_qi(const GUID &iid, void **out) { return qi(iid, out, { &IID_IMemAllocator }); }
     void free_buffers()
     {
         for (Sample *s : all_) delete s;
@@ -372,12 +372,11 @@ ULONG Sample::Release()
 } // namespace
 
 HRESULT create_mem_allocator(IMemAllocator_ **out) { *out = new Allocator(); return S_OK; }
-static HRESULT create_allocator_com(const GUID &iid, void **out)
+static HRESULT create_allocator_com(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    Allocator *a = new Allocator();
-    HRESULT hr = a->QueryInterface(iid, out);
-    a->Release();
-    return hr;
+    if (!out) return E_POINTER;
+    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
+    return tt::finish_agg(new (std::nothrow) Allocator(), outer, iid, out);
 }
 
 /* ================================================================== enumerators */
@@ -446,7 +445,11 @@ public:
 
 /* ================================================================== pins */
 
-BasePin::BasePin(BaseFilter *f, PIN_DIRECTION d, const WCHAR *name) : filter_(f), dir_(d) { wcopy(name_, 128, name); }
+BasePin::BasePin(BaseFilter *f, PIN_DIRECTION d, const WCHAR *name, const WCHAR *id) : filter_(f), dir_(d)
+{
+    wcopy(name_, 128, name);
+    wcopy(id_, 128, id ? id : name);
+}
 BasePin::~BasePin() { if (peer_) peer_->Release(); mt_free(&mt_); }
 HRESULT BasePin::QueryInterface(const GUID &iid, void **out)
 {
@@ -491,7 +494,7 @@ HRESULT BasePin::QueryPinInfo(PIN_INFO *info)
     return S_OK;
 }
 HRESULT BasePin::QueryDirection(PIN_DIRECTION *dir) { if (!dir) return E_POINTER; *dir = dir_; return S_OK; }
-HRESULT BasePin::QueryId(WCHAR **id) { if (!id) return E_POINTER; *id = co_wcsdup(name_); return S_OK; }
+HRESULT BasePin::QueryId(WCHAR **id) { if (!id) return E_POINTER; *id = co_wcsdup(id_); return S_OK; }
 HRESULT BasePin::QueryAccept(const AM_MEDIA_TYPE *mt) { if (!mt) return E_POINTER; return check_type(mt) == S_OK ? S_OK : S_FALSE; }
 HRESULT BasePin::EnumMediaTypes(IEnumMediaTypes_ **out)
 {
@@ -604,7 +607,11 @@ HRESULT MemInput::NotifyAllocator(IMemAllocator_ *alloc, BOOL readonly)
     pin_->readonly_ = readonly != 0;
     return S_OK;
 }
-HRESULT MemInput::GetAllocatorRequirements(ALLOCATOR_PROPERTIES *props) { (void)props; return E_NOTIMPL; }
+HRESULT MemInput::GetAllocatorRequirements(ALLOCATOR_PROPERTIES *props)
+{
+    if (!props) return E_POINTER;
+    return pin_->allocator_requirements(props);
+}
 HRESULT MemInput::Receive(IMediaSample_ *s)
 {
     if (!s) return E_POINTER;
@@ -679,17 +686,31 @@ BaseFilter::~BaseFilter()
     for (BasePin *p : pins_) delete p;
     if (clock_) clock_->Release();
 }
-ULONG BaseFilter::Release()
+ULONG BaseFilter::inner_release()
 {
     LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-    if (!r) { destroy(); delete this; }
+    if (!r) {
+        /* Guard against re-entrant AddRef/Release during teardown (e.g., releasing an aggregated DMO). */
+        __atomic_store_n(&refs_, 1, __ATOMIC_RELEASE);
+        destroy();
+        delete this;
+    }
     return (ULONG)r;
+}
+HRESULT BaseFilter::inner_qi(const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if ((!outer_ && iid == IID_IUnknown) || iid == IID_IPersist || iid == IID_IMediaFilter || iid == IID_IBaseFilter) {
+        AddRef();
+        *out = static_cast<IBaseFilter_ *>(this);
+        return S_OK;
+    }
+    return query_extra(iid, out);
 }
 HRESULT BaseFilter::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    if (iid == IID_IUnknown || iid == IID_IPersist || iid == IID_IMediaFilter || iid == IID_IBaseFilter) { AddRef(); *out = static_cast<IBaseFilter_ *>(this); return S_OK; }
-    return query_extra(iid, out);
+    if (outer_) return outer_->QueryInterface(iid, out);
+    return inner_qi(iid, out);
 }
 HRESULT BaseFilter::Stop()
 {
@@ -776,7 +797,7 @@ HRESULT BaseFilter::FindPin(const WCHAR *id, IPin_ **pin)
     if (!id || !pin) return E_POINTER;
     tt::ScopedLock l(lock_);
     for (BasePin *p : pins_)
-        if (weq(p->name_, id)) { *pin = p; p->AddRef(); return S_OK; }
+        if (weq(p->id_, id)) { *pin = p; p->AddRef(); return S_OK; }
     *pin = nullptr;
     return VFW_E_NOT_FOUND;
 }
@@ -815,13 +836,14 @@ IMediaSeeking_ *PassThruSeeking::up()
 
 /* ================================================================== renderer base */
 
-RendererPin::RendererPin(Renderer *r, const WCHAR *name) : InputPin(r, name), r_(r) {}
+RendererPin::RendererPin(Renderer *r, const WCHAR *name, const WCHAR *id) : InputPin(r, name, id), r_(r) {}
 HRESULT RendererPin::check_type(const AM_MEDIA_TYPE *mt) { return r_->accept(mt); }
 HRESULT RendererPin::get_type(int i, AM_MEDIA_TYPE *mt) { return r_->type_at(i, mt); }
 HRESULT RendererPin::on_connect(IPin_ *) { return r_->connected(&mt_); }
 void RendererPin::on_disconnect() { r_->disconnected(); }
 
-Renderer::Renderer(const GUID &clsid, const WCHAR *pin_name) : BaseFilter(clsid), in_(new RendererPin(this, pin_name)), seeking_(this, in_)
+Renderer::Renderer(const GUID &clsid, const WCHAR *pin_name, const WCHAR *pin_id)
+    : BaseFilter(clsid), in_(new RendererPin(this, pin_name, pin_id)), seeking_(this, in_)
 {
     pins_.push_back(in_);
 }
@@ -971,7 +993,7 @@ HRESULT Renderer::new_segment(InputPin *, REFERENCE_TIME, REFERENCE_TIME, double
 /* ================================================================== the system clock */
 
 namespace {
-class SystemClock final : public tt::Com<SystemClock, IReferenceClock_> {
+class SystemClock final : public tt::AggCom<SystemClock, IReferenceClock_> {
     struct Advise { DWORD_PTR id; REFERENCE_TIME due, period; HANDLE h; };
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cond_ = PTHREAD_COND_INITIALIZER;
@@ -1019,7 +1041,7 @@ public:
         pthread_mutex_unlock(&lock_);
         thread_join(thread_);
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IReferenceClock }); }
+    HRESULT inner_qi(const GUID &iid, void **out) { return qi(iid, out, { &IID_IReferenceClock }); }
     HRESULT WINAPI GetTime(REFERENCE_TIME *t) override
     {
         if (!t) return E_POINTER;
@@ -1053,16 +1075,18 @@ public:
 };
 } // namespace
 
-HRESULT create_system_clock(const GUID &iid, void **out)
+static HRESULT create_system_clock_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
-    SystemClock *c = new SystemClock();
-    HRESULT hr = c->QueryInterface(iid, out);
-    c->Release();
-    return hr;
+    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
+    return tt::finish_agg(new (std::nothrow) SystemClock(), outer, iid, out);
+}
+HRESULT create_system_clock(const GUID &iid, void **out)
+{
+    return create_system_clock_agg(nullptr, iid, out);
 }
 
 } // namespace ds
 
-TT_COM_CLASS(SystemClock, CLSID_SystemClock, ds::create_system_clock)
-TT_COM_CLASS(MemoryAllocator, CLSID_MemoryAllocator, ds::create_allocator_com)
+TT_COM_CLASS_AGG(SystemClock, CLSID_SystemClock, ds::create_system_clock_agg)
+TT_COM_CLASS_AGG(MemoryAllocator, CLSID_MemoryAllocator, ds::create_allocator_com)

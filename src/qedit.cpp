@@ -29,14 +29,14 @@ namespace {
 class Grabber;
 class GrabIn final : public InputPin {
 public:
-    explicit GrabIn(BaseFilter *f) : InputPin(f, DSW("Input")) {}
+    explicit GrabIn(BaseFilter *f) : InputPin(f, DSW("Input"), DSW("In")) {}
     HRESULT check_type(const AM_MEDIA_TYPE *mt) override;
     HRESULT on_connect(IPin_ *peer) override;
 };
 class GrabOut final : public OutputPin {
 public:
     PassThruSeeking seeking_;
-    GrabOut(BaseFilter *f, BasePin *in) : OutputPin(f, DSW("Output")), seeking_(f, in) {}
+    GrabOut(BaseFilter *f, BasePin *in) : OutputPin(f, DSW("Output"), DSW("Out")), seeking_(f, in) {}
     HRESULT check_type(const AM_MEDIA_TYPE *mt) override;
     HRESULT get_type(int i, AM_MEDIA_TYPE *mt) override;
     void buffer_props(ALLOCATOR_PROPERTIES *p) override;
@@ -256,15 +256,18 @@ HRESULT GrabberImpl::SetCallback(ISampleGrabberCB_ *cb, LONG which)
 
 } // namespace
 
-HRESULT create_sample_grabber(const GUID &iid, void **out)
+static HRESULT create_sample_grabber_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
-    Grabber *g = new Grabber();
-    HRESULT hr = g->QueryInterface(iid, out);
-    g->Release();
-    return hr;
+    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
+    return tt::finish_agg(new (std::nothrow) Grabber(), outer, iid, out);
+}
+
+HRESULT create_sample_grabber(const GUID &iid, void **out)
+{
+    return create_sample_grabber_agg(nullptr, iid, out);
 }
 
 } // namespace ds
 
-TT_COM_CLASS(SampleGrabber, CLSID_SampleGrabber, ds::create_sample_grabber)
+TT_COM_CLASS_AGG(SampleGrabber, CLSID_SampleGrabber, ds::create_sample_grabber_agg)
