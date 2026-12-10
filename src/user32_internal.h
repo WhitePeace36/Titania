@@ -308,14 +308,18 @@ BOOL destroy_window(tt_window *w, destroy_how how);
 bool drag_by_setwindowpos(tt_window *w);
 HWND embed_root(tt_window *w);
 void embed_sync(tt_window *w);
+HINSTANCE class_inst(HINSTANCE i);   /* the module a class or window belongs to: NULL names the exe */
 /* a class name or atom as the class list is searched by: made before win_lock is taken (it reads program memory) */
 struct class_key {
     ATOM atom = 0;
     WCHAR name[128];
-    class_key(const void *n, bool unicode) { if ((uintptr_t)n < 0x10000) atom = (ATOM)(uintptr_t)n; class_name_from(n, unicode, name); }
+    HINSTANCE inst;   /* the module whose own classes come first */
+    class_key(const void *n, bool unicode, HINSTANCE i = NULL) : inst(class_inst(i)) { if ((uintptr_t)n < 0x10000) atom = (ATOM)(uintptr_t)n; class_name_from(n, unicode, name); }
 };
-tt_class *find_class(const class_key &k);   /* win_lock held */
-tt_class *find_or_system_class(const void *name, bool unicode, tt_class *copy);   /* copy: the class as found, under win_lock */
+/* any: with another module's class when there is no better one (Windows: not found) */
+tt_class *find_class(const class_key &k, bool any);   /* win_lock held */
+tt_class *find_or_system_class(const class_key &k, bool any, tt_class *copy);   /* copy: the class as found, under win_lock */
+tt_class *find_class_of(const void *name, HINSTANCE inst, bool unicode, tt_class *copy);   /* (win32u_ext.cpp) */
 DWORD fix_exstyle(DWORD style, DWORD ex);
 bool foreign(HWND h, tt_xwin_info *i);
 void foreign_children(HWND parent, std::vector<xm_win> &out);

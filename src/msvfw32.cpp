@@ -3329,7 +3329,7 @@ static CDECL BOOL tt_MCIWndRegisterClass(void)
     auto get_mod = lookup_api<HINSTANCE (WINAPI *)(LPCWSTR)>("kernel32", "GetModuleHandleW");
     auto reg_cls = lookup_api<WORD (WINAPI *)(const void *)>("user32", "RegisterClassW");
     if (!reg_cls) return FALSE;
-    wc.style = 0x0008 /* CS_DBLCLKS */ | 0x0020 /* CS_OWNDC */;
+    wc.style = 0x4000 /* CS_GLOBALCLASS */ | 0x0008 /* CS_DBLCLKS */ | 0x0020 /* CS_OWNDC */;
     wc.lpfnWndProc = mciwnd_proc;
     wc.hInstance = get_mod ? get_mod(nullptr) : nullptr;
     wc.lpszClassName = (LPCWSTR)u"MCIWndClass";

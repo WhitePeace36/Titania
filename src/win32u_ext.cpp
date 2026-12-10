@@ -19,7 +19,7 @@
 #include <vector>
 
 extern "C" WINAPI BOOL tt_NtUserCallMsgFilter(void *msg, int code);
-namespace tt_user32 { tt_class *find_or_system_class(const void *name, bool unicode, tt_class *copy); }
+namespace tt_user32 { tt_class *find_class_of(const void *name, HINSTANCE inst, bool unicode, tt_class *copy); }
 
 namespace {
 using HGDIOBJ = HANDLE;
@@ -2467,12 +2467,12 @@ static WINAPI WORD tt_NtUserGetClassInfoEx(HINSTANCE instance, UNICODE_STRING *n
         W32_FN(BOOL, "user32", GetClassInfoExA, HINSTANCE, const char *, W32_WNDCLASSEXA *);
         if (!fn || !fn(instance, na_p, (W32_WNDCLASSEXA *)wc)) return 0;
         wc->lpszClassName = orig_cls;
-        return tt_user32::find_or_system_class(na_p, false, &c) ? c.atom : (is_atom ? (WORD)(uintptr_t)nw : 0);
+        return tt_user32::find_class_of(na_p, instance, false, &c) ? c.atom : (is_atom ? (WORD)(uintptr_t)nw : 0);
     }
     W32_FN(BOOL, "user32", GetClassInfoExW, HINSTANCE, const WCHAR *, W32_WNDCLASSEXW *);
     if (!fn || !fn(instance, nw, wc)) return 0;
     wc->lpszClassName = orig_cls;
-    return tt_user32::find_or_system_class(nw, true, &c) ? c.atom : (is_atom ? (WORD)(uintptr_t)nw : 0);
+    return tt_user32::find_class_of(nw, instance, true, &c) ? c.atom : (is_atom ? (WORD)(uintptr_t)nw : 0);
 }
 
 static WINAPI INT tt_NtUserGetClassName(HWND hwnd, BOOL real, UNICODE_STRING *name)

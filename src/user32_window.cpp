@@ -221,14 +221,14 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     /* cls_now: what the window takes from this registration of the class. Another thread may unregister it meanwhile,
      * and its struct then serves another class (bug: extra bytes of one, size and procedure of the other) */
     tt_class cls_now;
-    tt_class *cls = find_or_system_class(cls_name, unicode, &cls_now);
+    tt_class *cls = find_or_system_class(class_key(cls_name, unicode, inst), true, &cls_now);
     if (!cls) {
         /* system classes used by games/launchers for hidden helper windows */
         WNDPROC defproc = unicode ? pe_defproc(PE_DEFWND_W, tt_DefWindowProcW)
                                   : pe_defproc(PE_DEFWND_A, tt_DefWindowProcA);
         WNDCLASSEXW wc = { sizeof wc, 0, defproc, 0, 0, NULL, NULL, NULL, NULL, NULL, cls_name, NULL };
         if (!register_class(&wc, unicode)) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return NULL; }
-        cls = find_or_system_class(cls_name, unicode, &cls_now);
+        cls = find_or_system_class(class_key(cls_name, unicode, inst), true, &cls_now);
         if (!cls) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return NULL; }   /* unregistered meanwhile */
     }
     if ((style & (WS_CHILD | WS_POPUP)) == WS_CHILD && !parent) { tt_set_last_error(1406 /* ERROR_TLW_WITH_WSCHILD */); return NULL; }
@@ -1076,7 +1076,8 @@ static HWND find_window_ex(HWND parent, HWND after, const void *cls, const void 
     std::vector<HWND> list;
     class_key k(cls, unicode);
     pthread_mutex_lock(&win_lock);
-    tt_class *want = cls ? find_class(k) : nullptr;
+    tt_class *found = cls ? find_class(k, true) : nullptr;
+    const ATOM want = found ? found->atom : 0;   /* every class of that name */
     if (parent == HWND_MESSAGE) sorted_children(NULL, list, true);
     else if (top || tt_window_get(parent)) sorted_children(top ? NULL : parent, list);
     pthread_mutex_unlock(&win_lock);
@@ -1084,7 +1085,7 @@ static HWND find_window_ex(HWND parent, HWND after, const void *cls, const void 
     for (HWND h : list) {
         if (!started) { started = h == after; continue; }
         tt_window *w = tt_window_get(h);
-        if (w && (!cls || w->cls == want) && title_match(w, title, unicode)) return h;
+        if (w && (!cls || w->cls->atom == want) && title_match(w, title, unicode)) return h;
     }
     std::vector<xm_win> others;
     if (top) foreign_toplevels_ex(others, parent == HWND_MESSAGE);

@@ -25,6 +25,7 @@ typedef struct tt_class {
     HBRUSH background;
     bool unicode;
     bool system;               /* registered by Titania: a program cannot unregister it */
+    bool global;               /* registered with CS_GLOBALCLASS: every module's */
     bool gone;                 /* unregistered (win_lock) */
     unsigned serial;           /* of the registration: a struct is used again by later ones */
     bool dual;                 /* a system control class: both kinds, a window takes its creating API's (user32.cpp) */

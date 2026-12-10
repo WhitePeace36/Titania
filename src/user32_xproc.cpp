@@ -793,7 +793,7 @@ bool tt_user32::foreign_match(const xm_win &w, const void *cls, const void *titl
         WCHAR n[128];
         if ((uintptr_t)cls < 0x10000) {   /* an atom: ours names the class (the system classes' are the same everywhere) */
             class_key k(cls, unicode);
-            pthread_mutex_lock(&win_lock); tt_class *c = find_class(k); if (c) memcpy(n, c->name, sizeof n); pthread_mutex_unlock(&win_lock);
+            pthread_mutex_lock(&win_lock); tt_class *c = find_class(k, true); if (c) memcpy(n, c->name, sizeof n); pthread_mutex_unlock(&win_lock);
             if (!c) return false;
         } else class_name_from(cls, unicode, n);
         if (wcscmp_ci(n, w.cls.data())) return false;

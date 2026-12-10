@@ -295,42 +295,58 @@ void tt_user32::class_name_from(const void *name, bool unicode, WCHAR *out)
     else { tt_acp_to_utf16(((const char*)name), -1, out, 127); out[127] = 0; }   /* the ANSI code page */
 }
 
-tt_class *tt_user32::find_class(const class_key &k)
+HINSTANCE tt_user32::class_inst(HINSTANCE i) { return i || !tt_main_module ? i : (HINSTANCE)tt_main_module->base; }
+static bool class_named(const tt_class *c, const class_key &k)
 {
-    if (k.atom) for (tt_class *c = classes; c; c = c->next) if (c->atom == k.atom) return c;
-    const WCHAR *n = k.name;
+    if (k.atom && c->atom == k.atom) return true;
+    size_t i = 0;
+    while (k.name[i] && towlower(k.name[i]) == towlower(c->name[i])) i++;
+    return !k.name[i] && !c->name[i];
+}
+/* Windows' order: the module's own class, then one made with CS_GLOBALCLASS, then a system class */
+tt_class *tt_user32::find_class(const class_key &k, bool any)
+{
+    tt_class *global = NULL, *system = NULL, *other = NULL;
     for (tt_class *c = classes; c; c = c->next) {
-        size_t i = 0;
-        while (n[i] && towlower(n[i]) == towlower(c->name[i])) i++;
-        if (!n[i] && !c->name[i]) return c;
+        if (!class_named(c, k)) continue;
+        if (c->system) system = c;
+        else if (c->global) { if (!global) global = c; }
+        else if (c->inst == k.inst) return c;
+        else if (!other) other = c;
     }
-    return NULL;
+    return global ? global : system ? system : any ? other : NULL;
+}
+/* a class this one could not be told from: another module's, or a system class, may have the name */
+static bool class_taken(const class_key &k, bool global, bool system)   /* win_lock held */
+{
+    for (tt_class *c = classes; c; c = c->next)
+        if (c->system == system && class_named(c, k) && (system || (c->global == global && (global || c->inst == k.inst)))) return true;
+    return false;
 }
 
 /* system classes with a real window procedure (controls.cpp), registered on first use; kind: -1 both
  * (a window takes its creating API's), else the class's fixed kind (0 ANSI, 1 Unicode) */
 WNDPROC tt_system_class_proc(const WCHAR *name, int *wnd_extra, UINT *style, int *kind);
-tt_class *tt_user32::find_or_system_class(const void *name, bool unicode, tt_class *copy)
+tt_class *tt_user32::find_or_system_class(const class_key &k, bool any, tt_class *copy)
 {
-    class_key k(name, unicode);
-    pthread_mutex_lock(&win_lock);
-    tt_class *c = find_class(k);
-    if (c) *copy = *c;
-    pthread_mutex_unlock(&win_lock);
-    if (c || (uintptr_t)name < 0x10000) return c;
+    auto find = [&](bool any) {
+        pthread_mutex_lock(&win_lock);
+        tt_class *c = find_class(k, any);
+        if (c) *copy = *c;
+        pthread_mutex_unlock(&win_lock);
+        return c;
+    };
+    if (tt_class *c = find(false)) return c;
     const WCHAR *n = k.name;
     int extra = 0, kind = -1; UINT style = 0;
-    WNDPROC proc = tt_system_class_proc(n, &extra, &style, &kind);
-    if (!proc) return NULL;
-    if (is_builtin_proc((const void *)proc, tt_defdlgproc_w)) proc = pe_defproc(PE_DEFDLG_W, proc);
-    WNDCLASSEXW wc = { sizeof wc, style, proc, 0, extra, NULL, NULL, NULL, NULL, NULL, n, NULL };
-    register_class(&wc, true, kind < 0, kind);   /* fails harmlessly if another thread won the race */
-    pthread_mutex_lock(&win_lock);
-    c = find_class(k);
-    if (c) *copy = *c;
-    pthread_mutex_unlock(&win_lock);
-    return c;
+    if (WNDPROC proc = tt_system_class_proc(n, &extra, &style, &kind)) {
+        if (is_builtin_proc((const void *)proc, tt_defdlgproc_w)) proc = pe_defproc(PE_DEFDLG_W, proc);
+        WNDCLASSEXW wc = { sizeof wc, style, proc, 0, extra, NULL, NULL, NULL, NULL, NULL, n, NULL };
+        register_class(&wc, true, kind < 0, kind);   /* fails harmlessly if another thread won the race */
+    }
+    return find(any);
 }
+tt_class *tt_user32::find_class_of(const void *name, HINSTANCE inst, bool unicode, tt_class *copy) { return find_or_system_class(class_key(name, unicode, inst), true, copy); }
 /* a class procedure as a caller of kind want sees it: the system classes are both kinds (their A and W
  * procedures on Windows), an application's procedure of the other kind is a procedure handle */
 static WNDPROC class_proc_for(const tt_class *c, bool want)
@@ -385,6 +401,7 @@ static tt_class *class_alloc(const WCHAR *name)
     tt_class **pp = &class_pool;
     while (*pp && wcscmp_ci((*pp)->name, name)) pp = &(*pp)->next;
     ATOM atom = *pp ? (*pp)->atom : 0;
+    for (tt_class *c = classes; c && !atom; c = c->next) if (!wcscmp_ci(c->name, name)) atom = c->atom;   /* another module's */
     if (!*pp) pp = &class_pool;
     for (int tries = 0; !atom && tries < 0x4000; tries++) {
         last = last == 0xFFFF ? 0xC000 : (ATOM)(last + 1);
@@ -412,34 +429,35 @@ ATOM tt_user32::register_class(const WNDCLASSEXW *wc, bool unicode, bool dual, i
     if (proc_is_handle((const void *)proc) && !proc_from_handle((const void *)proc, &proc, &kind)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     proc = proc_in(proc);   /* a superclass of a system class: its procedure as GetClassInfo gave it */
     if (wc->cbClsExtra < 0 || wc->cbClsExtra > MAX_CLASS_EXTRA || wc->cbWndExtra < 0 || wc->cbWndExtra > MAX_CLASS_EXTRA) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    class_key k(wc->lpszClassName, unicode);
+    class_key k(wc->lpszClassName, unicode, wc->hInstance);
     menu_name mn;
     if (!menu_name_from(wc->lpszMenuName, unicode, &mn)) return 0;
+    const bool system = dual || fixed >= 0, global = wc->style & 0x4000 /* CS_GLOBALCLASS */;
     uint8_t *extra = (uint8_t *)calloc(1, (size_t)wc->cbClsExtra + 8);
     pthread_mutex_lock(&win_lock);
     tt_class *c = nullptr;
     DWORD err = 0;
-    if (find_class(k)) err = ERROR_CLASS_ALREADY_EXISTS;
+    if (class_taken(k, global, system)) err = ERROR_CLASS_ALREADY_EXISTS;
     else if (!extra) err = ERROR_NOT_ENOUGH_MEMORY;
     else if (!(c = class_alloc(k.name))) err = ERROR_NOT_ENOUGH_MEMORY;
     if (err) { pthread_mutex_unlock(&win_lock); menu_name_free(mn); free(extra); tt_set_last_error(err); return 0; }
     c->proc = proc; c->style = wc->style; c->cls_extra = wc->cbClsExtra; c->wnd_extra = wc->cbWndExtra;
-    c->inst = wc->hInstance; c->icon = wc->hIcon; c->cursor = wc->hCursor; c->background = wc->hbrBackground; c->icon_sm = wc->hIconSm;
-    c->unicode = fixed >= 0 ? fixed != 0 : kind; c->dual = dual; c->system = dual || fixed >= 0;
+    c->inst = system ? NULL : k.inst; c->icon = wc->hIcon; c->cursor = wc->hCursor; c->background = wc->hbrBackground; c->icon_sm = wc->hIconSm;
+    c->unicode = fixed >= 0 ? fixed != 0 : kind; c->dual = dual; c->system = system; c->global = global;
     c->extra = extra; c->menu_w = mn.w; c->menu_a = mn.a;
     c->next = classes; classes = c;
     pthread_mutex_unlock(&win_lock);
     return c->atom;
 }
-static BOOL unregister_class(const void *name, bool unicode)
+static BOOL unregister_class(const void *name, HINSTANCE inst, bool unicode)
 {
-    class_key k(name, unicode);
+    class_key k(name, unicode, inst);
     DWORD err = 0;
     menu_name mn;
     uint8_t *extra = nullptr;
     bool orphan = false;   /* a window of a terminated thread is left (one that ended took its windows along): nothing may be freed or used again */
     pthread_mutex_lock(&win_lock);
-    tt_class *c = find_class(k);
+    tt_class *c = find_class(k, false);
     if (!c || c->system) err = ERROR_CLASS_DOES_NOT_EXIST;
     else for (tt_window *w = win_first; w && !err; w = w->lnext) if (w->cls == c) {   /* (one being destroyed is linked until its end) */
         if (__atomic_load_n(&w->thread->finished, __ATOMIC_ACQUIRE)) orphan = true;
@@ -487,14 +505,13 @@ static WINAPI ATOM tt_RegisterClassA(const WNDCLASSW *w)
     WNDCLASSEXW e = { sizeof e, lw.style, lw.lpfnWndProc, lw.cbClsExtra, lw.cbWndExtra, lw.hInstance, lw.hIcon, lw.hCursor, lw.hbrBackground, lw.lpszMenuName, lw.lpszClassName, NULL };
     return register_class(&e, false);
 }
-static WINAPI BOOL tt_UnregisterClassW(const void *n, HINSTANCE i) { (void)i; return unregister_class(n, true); }
-static WINAPI BOOL tt_UnregisterClassA(const void *n, HINSTANCE i) { (void)i; return unregister_class(n, false); }
+static WINAPI BOOL tt_UnregisterClassW(const void *n, HINSTANCE i) { return unregister_class(n, i, true); }
+static WINAPI BOOL tt_UnregisterClassA(const void *n, HINSTANCE i) { return unregister_class(n, i, false); }
 static WINAPI BOOL tt_GetClassInfoExW(HINSTANCE i, const void *n, WNDCLASSEXW *wc)
 {
-    (void)i;
     if (!wc || !tt_mem_writable(wc, sizeof *wc)) { tt_set_last_error(wc ? 998 : ERROR_INVALID_PARAMETER); return FALSE; }
     tt_class copy;
-    const tt_class *c = find_or_system_class(n, true, &copy) ? &copy : nullptr;
+    const tt_class *c = find_or_system_class(class_key(n, true, i), !i, &copy) ? &copy : nullptr;
     if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
     WNDCLASSEXW out; memcpy(&out, wc, sizeof out);
     out.style = c->style; out.lpfnWndProc = class_proc_for(c, true); out.cbClsExtra = c->cls_extra; out.cbWndExtra = c->wnd_extra; out.hInstance = c->inst;
@@ -515,10 +532,9 @@ static WINAPI BOOL tt_GetClassInfoW(HINSTANCE i, const void *n, void *wcp)
 }
 static WINAPI BOOL tt_GetClassInfoExA(HINSTANCE i, const void *n, WNDCLASSEXW *wc)
 {
-    (void)i;
     if (!wc || !tt_mem_writable(wc, sizeof *wc)) { tt_set_last_error(wc ? 998 : ERROR_INVALID_PARAMETER); return FALSE; }
     tt_class copy;
-    const tt_class *c = find_or_system_class(n, false, &copy) ? &copy : nullptr;
+    const tt_class *c = find_or_system_class(class_key(n, false, i), !i, &copy) ? &copy : nullptr;
     if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
     WNDCLASSEXW out; memcpy(&out, wc, sizeof out);
     /* every field, as the W function (bug: cbClsExtra, icons, background, both names were left as the caller had them) */
@@ -533,9 +549,8 @@ static WINAPI BOOL tt_GetClassInfoA(HINSTANCE i, const void *n, void *wcp)
     struct wca { UINT style; WNDPROC proc; int cls_extra, wnd_extra; HINSTANCE inst; HICON icon; HCURSOR cursor; HBRUSH bg; LPCSTR menu, name; };
     if (!wcp || !tt_mem_writable(wcp, sizeof(wca))) { tt_set_last_error(wcp ? 998 : ERROR_INVALID_PARAMETER); return FALSE; }
     tt_class copy;
-    const tt_class *c = find_or_system_class(n, false, &copy) ? &copy : nullptr;
+    const tt_class *c = find_or_system_class(class_key(n, false, i), !i, &copy) ? &copy : nullptr;
     if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
-    (void)i;
     wca w = { c->style, class_proc_for(c, false), c->cls_extra, c->wnd_extra, c->inst, c->icon, c->cursor, c->background, c->menu_a, (LPCSTR)n };
     memcpy(wcp, &w, sizeof w);
     return TRUE;
