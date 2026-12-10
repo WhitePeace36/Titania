@@ -105,6 +105,7 @@ struct xheap {
     size_t sig;
     pthread_mutex_t lock;
     pthread_t owner; unsigned locks;   /* HeapLock: the holder and its count */
+    pthread_mutex_t inner;             /* while a thread holds the heap by HeapLock: its calls and the ones that pass it (heap_noser) */
     unsigned gen;                      /* this heap's number: a thread cache of a heap gone before is dropped */
     xheap *next_heap, *prev_heap;      /* every private heap, oldest first (GetProcessHeaps), under heaps_lock */
     xseg *spare;
@@ -160,12 +161,29 @@ static inline bool is_process_heap_handle(HANDLE h)
     xheap *ph = __atomic_load_n(&g_process_heap, __ATOMIC_ACQUIRE);
     return ph != NULL && h == (HANDLE)ph;
 }
-/* the heap's lock, unless this thread holds it by HeapLock: true when taken (xh_leave then releases it) */
-static inline bool xh_enter(xheap *h)
+/* This thread's call carries HEAP_NO_SERIALIZE: Windows takes no lock for it, so it does not wait for another
+ * thread's HeapLock either (bug: it did; a program that then destroyed the heap freed it under the waiter). Only that
+ * wait is skipped: the call and the HeapLock holder's own calls still exclude each other (h->inner), so the heap stays
+ * whole, and without a HeapLock holder it serialises like any other. */
+static __thread bool heap_noser;
+enum xh_held { XH_LOCK = 1, XH_INNER = 2 };
+static __attribute__((noinline, cold)) xh_held xh_enter_held(xheap *h, pthread_t o)
 {
-    if (__atomic_load_n(&h->owner, __ATOMIC_RELAXED) == pthread_self()) return false;
+    if (o == pthread_self()) { pthread_mutex_lock(&h->inner); return XH_INNER; }
+    while (heap_noser && __atomic_load_n(&h->owner, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&h->inner);
+        if (__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE)) return XH_INNER;   /* HeapUnlock now waits for this call */
+        pthread_mutex_unlock(&h->inner);
+    }
     pthread_mutex_lock(&h->lock);
-    return true;
+    return XH_LOCK;
+}
+/* the heap's lock (under HeapLock by this thread: the inner one); xh_leave releases what was taken */
+static inline xh_held xh_enter(xheap *h)
+{
+    if (pthread_t o = __atomic_load_n(&h->owner, __ATOMIC_RELAXED)) return xh_enter_held(h, o);
+    pthread_mutex_lock(&h->lock);
+    return XH_LOCK;
 }
 static __attribute__((noinline, cold)) void lfh_free_unlinked_slabs(lfh_slab *dead);
 static __attribute__((noinline, cold)) void xh_free_dead(xseg *s)
@@ -176,9 +194,9 @@ static __attribute__((noinline, cold)) void xh_free_dead(xseg *s)
         s = next;
     }
 }
-static inline void xh_leave(xheap *h, bool taken)
+static inline void xh_leave(xheap *h, xh_held taken)
 {
-    if (!taken) return;   /* HeapLock holder: keep dead segments/slabs queued until tt_HeapUnlock releases h->lock */
+    if (taken == XH_INNER) { pthread_mutex_unlock(&h->inner); return; }   /* dead segments/slabs stay queued until tt_HeapUnlock */
     xseg *dead = h->dead_segs;
     if (dead) h->dead_segs = NULL;
     lfh_slab *dead_lfh = h->dead_lfh_slabs;
@@ -341,7 +359,7 @@ static void xh_consolidate(xheap *h);
 __attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n)
 {
     unsigned b = xh_bin(need);
-    bool taken = xh_enter(h);
+    xh_held taken = xh_enter(h);
     xchunk *c = NULL;
     if (__atomic_load_n(&h->given, __ATOMIC_RELAXED)) xh_take_given(h);
     if (need < 1024 && (c = h->fast[need >> 4])) {   /* a freed chunk of this size, as it was */
@@ -430,7 +448,7 @@ static void xh_consolidate(xheap *h)
 }
 __attribute__((noinline)) static DWORD xh_free_locked(xheap *h, xchunk *c, void *p)
 {
-    bool taken = xh_enter(h);
+    xh_held taken = xh_enter(h);
     size_t exp = xheap_magic(p);
     if (!__atomic_compare_exchange_n(&((size_t *)p)[-1], &exp, (size_t)0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
         xh_leave(h, taken);
@@ -466,7 +484,7 @@ static bool xh_resize_in_place(void *p, size_t n)
     xheap *h = c->heap;
     if (h->fixed && n > XFIXED_MAX) return false;
     size_t need = xh_need(n);
-    bool taken = xh_enter(h);
+    xh_held taken = xh_enter(h);
     if (need > xh_csize(c)) {
         xchunk *nx = xh_next(c);
         if ((nx->size & XH_INUSE) && xh_csize(nx) && !xh_magic_of(nx)) {   /* freed: in this thread's cache or a fast list */
@@ -698,14 +716,13 @@ static __attribute__((noinline)) void *lfh_alloc_slow(xheap *h, unsigned ci, siz
 {
     lfh_state *lfh = h->lfh;
     lfh_class *c = &lfh->cls[ci];
-    bool heap_locked = false;
+    int heap_locked = 0;   /* xh_held */
     lfh_slab *dead = NULL;
 retry:
     if (__builtin_expect(__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE) != 0, 0) && !heap_locked)
         heap_locked = xh_enter(h);
     pthread_mutex_lock(&c->lock);
-    if (__builtin_expect(!heap_locked && __atomic_load_n(&h->owner, __ATOMIC_RELAXED) != 0
-                         && __atomic_load_n(&h->owner, __ATOMIC_RELAXED) != pthread_self(), 0)) {
+    if (__builtin_expect(!heap_locked && __atomic_load_n(&h->owner, __ATOMIC_RELAXED) != 0, 0)) {
         pthread_mutex_unlock(&c->lock);
         heap_locked = xh_enter(h);
         goto retry;
@@ -732,7 +749,7 @@ retry:
         if (s->used == s->capacity) lfh_avail_remove(c, s);
         pthread_mutex_unlock(&c->lock);
         if (__builtin_expect(dead != NULL, 0)) lfh_retire_slabs_ctx(h, dead, heap_locked);
-        if (heap_locked) xh_leave(h, true);
+        if (heap_locked) xh_leave(h, (xh_held)heap_locked);
         ((size_t *)p)[-2] = n;
         __atomic_store_n(&((size_t *)p)[-1], heap_magic(p), __ATOMIC_RELEASE);
         if (zero && !fresh) heap_zero(p, n);
@@ -745,7 +762,7 @@ retry:
     DWORD err = 0;
     lfh_slab *ns = (lfh_slab *)tt_virtual_alloc(NULL, LFH_SLAB_SIZE, MEM_RESERVE | MEM_COMMIT, 0x04 /* PAGE_READWRITE */, &err);
     if (!ns) {
-        if (heap_locked) xh_leave(h, true);
+        if (heap_locked) xh_leave(h, (xh_held)heap_locked);
         return NULL;
     }
     ns->heap = h;
@@ -774,7 +791,7 @@ retry:
         lfh_avail_push(c, ns);
         pthread_mutex_unlock(&c->lock);
     }
-    if (heap_locked) xh_leave(h, true);
+    if (heap_locked) xh_leave(h, (xh_held)heap_locked);
     return p;
 }
 
@@ -805,14 +822,13 @@ static __attribute__((noinline)) DWORD lfh_free_slow(xheap *h, void *p, unsigned
 {
     lfh_state *lfh = h->lfh;
     lfh_class *c = &lfh->cls[ci];
-    bool heap_locked = false;
+    int heap_locked = 0;   /* xh_held */
     lfh_slab *dead = NULL;
 retry:
     if (__builtin_expect(__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE) != 0, 0) && !heap_locked)
         heap_locked = xh_enter(h);
     pthread_mutex_lock(&c->lock);
-    if (__builtin_expect(!heap_locked && __atomic_load_n(&h->owner, __ATOMIC_RELAXED) != 0
-                         && __atomic_load_n(&h->owner, __ATOMIC_RELAXED) != pthread_self(), 0)) {
+    if (__builtin_expect(!heap_locked && __atomic_load_n(&h->owner, __ATOMIC_RELAXED) != 0, 0)) {
         pthread_mutex_unlock(&c->lock);
         heap_locked = xh_enter(h);
         goto retry;
@@ -821,14 +837,14 @@ retry:
         size_t exp = heap_magic(p);
         if (!__atomic_compare_exchange_n(&((size_t *)p)[-1], &exp, (size_t)0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
             pthread_mutex_unlock(&c->lock);
-            if (heap_locked) xh_leave(h, true);
+            if (heap_locked) xh_leave(h, (xh_held)heap_locked);
             return ERROR_INVALID_PARAMETER;
         }
     }
     lfh_return_slot_locked(c, p, &dead);
     pthread_mutex_unlock(&c->lock);
     if (__builtin_expect(dead != NULL, 0)) lfh_retire_slabs_ctx(h, dead, heap_locked);
-    if (heap_locked) xh_leave(h, true);
+    if (heap_locked) xh_leave(h, (xh_held)heap_locked);
     return 0;
 }
 
@@ -909,6 +925,7 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
     if (!h) { if (!is_process) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     /* (fresh memory: every field is zero) */
     pthread_mutex_init(&h->lock, NULL);
+    pthread_mutex_init(&h->inner, NULL);
     h->flags = flags; h->fixed = maximum != 0; h->is_process = is_process;
     h->seg0.size = XHEAP_HDR + area + XFENCE;   /* (a fixed heap's segment may be mapped a little longer) */
     h->keep = sz;   /* the first segment's size: an empty segment up to it may stay as the spare */
@@ -1246,7 +1263,10 @@ __attribute__((noinline, cold)) static void heap_no_memory(HANDLE h, DWORD flags
 {
     tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
     if (xheap *x = xheap_lookup(h)) flags |= x->flags;
-    if (flags & HEAP_GENERATE_EXCEPTIONS_) tt_RaiseException(0xC0000017 /* STATUS_NO_MEMORY */, 1 /* EXCEPTION_NONCONTINUABLE */, 0, NULL);
+    if (flags & HEAP_GENERATE_EXCEPTIONS_) {
+        heap_noser = false;   /* heap_noser_call may not be returned to */
+        tt_RaiseException(0xC0000017 /* STATUS_NO_MEMORY */, 1 /* EXCEPTION_NONCONTINUABLE */, 0, NULL);
+    }
 }
 __attribute__((noinline)) static void *heap_alloc_other(HANDLE h, size_t n, bool zero)
 {
@@ -1255,8 +1275,25 @@ __attribute__((noinline)) static void *heap_alloc_other(HANDLE h, size_t n, bool
     if (!x) return NULL;
     return x->lfh && n <= LFH_MAX_SIZE ? lfh_alloc(x, n, zero) : xh_alloc(x, n, zero);
 }
+static WINAPI void *tt_HeapAlloc(HANDLE h, DWORD flags, SIZE_T n);
+static WINAPI BOOL tt_HeapFree(HANDLE h, DWORD f, void *p);
+static WINAPI void *tt_HeapReAlloc(HANDLE h, DWORD flags, void *p, SIZE_T n);
+/* the calls with HEAP_NO_SERIALIZE, out of line: the same call with heap_noser set (see there)
+ * shortcut: HeapValidate and HeapCompact with the flag still wait for a HeapLock holder; give them the same detour
+ * when a program is seen to need it. */
+/* only while some thread holds the heap by HeapLock: a program that passes the flag with every call pays one test */
+static inline bool heap_noser_needed(HANDLE h) { xheap *x = xheap_lookup(h); return x && __atomic_load_n(&x->owner, __ATOMIC_RELAXED) != 0; }
+static WINAPI __attribute__((noinline, cold)) void *heap_noser_call(HANDLE h, DWORD flags, void *p, SIZE_T n, int op)
+{
+    bool was = heap_noser;
+    heap_noser = true;
+    void *r = op == 0 ? tt_HeapAlloc(h, flags & ~1u, n) : op == 1 ? (void *)(uintptr_t)tt_HeapFree(h, flags & ~1u, p) : tt_HeapReAlloc(h, flags & ~1u, p, n);
+    heap_noser = was;
+    return r;
+}
 static WINAPI void *tt_HeapAlloc(HANDLE h, DWORD flags, SIZE_T n)
 {
+    if (__builtin_expect(flags & 1 /* HEAP_NO_SERIALIZE */, 0) && __builtin_expect(heap_noser_needed(h), 0)) return heap_noser_call(h, flags, nullptr, n, 0);
     bool zero = (flags & HEAP_ZERO_MEMORY) || tt_proton_heap_zero;
     xheap *ph = __atomic_load_n(&g_process_heap, __ATOMIC_ACQUIRE);
     void *p = __builtin_expect(ph && h == (HANDLE)ph, 1)
@@ -1265,7 +1302,7 @@ static WINAPI void *tt_HeapAlloc(HANDLE h, DWORD flags, SIZE_T n)
     if (__builtin_expect(!p, 0)) heap_no_memory(h, flags);
     return p;
 }
-static WINAPI BOOL tt_HeapFree(HANDLE h, DWORD f, void *p) { (void)h; (void)f; if (__builtin_expect(__atomic_load_n(&g_heap_user_info_count, __ATOMIC_RELAXED) != 0 && p, 0)) heap_user_info_erase(p); DWORD e = heap_free_status(p); if (__builtin_expect(!e, 1)) return TRUE; tt_set_last_error(e); return FALSE; }
+static WINAPI BOOL tt_HeapFree(HANDLE h, DWORD f, void *p) { if (__builtin_expect(f & 1 /* HEAP_NO_SERIALIZE */, 0) && __builtin_expect(heap_noser_needed(h), 0)) return (BOOL)(uintptr_t)heap_noser_call(h, f, p, 0, 1); if (__builtin_expect(__atomic_load_n(&g_heap_user_info_count, __ATOMIC_RELAXED) != 0 && p, 0)) heap_user_info_erase(p); DWORD e = heap_free_status(p); if (__builtin_expect(!e, 1)) return TRUE; tt_set_last_error(e); return FALSE; }
 /* Outlined cold MS-ABI fallback for rare glibc/bad pointers so tt_HeapSize stays a 0-XMM-spill,
  * 0-stack-canary fast path with a single heap_classify/peek_inline. */
 static WINAPI __attribute__((noinline, cold)) SIZE_T ms_heap_size_slow(const void *p, size_t w)
@@ -1292,6 +1329,7 @@ static WINAPI __attribute__((no_stack_protector)) SIZE_T tt_HeapSize(HANDLE h, D
 }
 static WINAPI void *tt_HeapReAlloc(HANDLE h, DWORD flags, void *p, SIZE_T n)
 {
+    if (__builtin_expect(flags & 1 /* HEAP_NO_SERIALIZE */, 0) && __builtin_expect(heap_noser_needed(h), 0)) return heap_noser_call(h, flags, p, n, 2);
     if (!p) return tt_HeapAlloc(h, flags, n);
     bool zero = (flags & HEAP_ZERO_MEMORY) || tt_proton_heap_zero;
     if (flags & HEAP_REALLOC_IN_PLACE_ONLY) {
@@ -1318,7 +1356,7 @@ static WINAPI BOOL tt_HeapValidate(HANDLE h, DWORD f, const void *p)
     xheap *x = xheap_lookup(h);
     if (!x) return FALSE;
     if (!p) {
-        bool taken = xh_enter(x);
+        xh_held taken = xh_enter(x);
         xh_consolidate(x);
         bool ok = xh_check(x) && lfh_check(x);
         xh_leave(x, taken);
@@ -1377,7 +1415,7 @@ static WINAPI SIZE_T tt_HeapCompact(HANDLE h, DWORD f)
     xheap *x = xheap_lookup(h);
     if (!x) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     size_t best = 0;
-    bool taken = xh_enter(x);
+    xh_held taken = xh_enter(x);
     if (x->lfh) {
         lfh_state *lfh = x->lfh;
         lfh_slab *dead = NULL;
@@ -1430,8 +1468,8 @@ static void collect_one_heap_info(xheap *x, tt_heap_debug_info *out)
     /* Never block on x->lock while holding heaps_lock (Review 114 R1: a HeapLock holder
      * calling HeapCreate acquires x->lock -> heaps_lock). */
     bool owned = __atomic_load_n(&x->owner, __ATOMIC_RELAXED) == pthread_self();
-    bool locked = !owned && pthread_mutex_trylock(&x->lock) == 0;
-    if (owned || locked) {
+    pthread_mutex_t *l = owned ? &x->inner : &x->lock;
+    if (pthread_mutex_trylock(l) == 0) {
         committed = 0;
         for (xseg *s = &x->seg0; s; s = s->next) {
             committed += s->size;
@@ -1468,7 +1506,7 @@ static void collect_one_heap_info(xheap *x, tt_heap_debug_info *out)
                 pthread_mutex_unlock(&lfh->slabs_lock);
             }
         }
-        if (locked) pthread_mutex_unlock(&x->lock);
+        pthread_mutex_unlock(l);
     }
     *out = { (void *)x, x->flags, (USHORT)XHDR, allocated, committed, entries };
 }
@@ -1517,11 +1555,13 @@ static WINAPI BOOL tt_HeapUnlock(HANDLE h)
     if (x->flags & 1 /* HEAP_NO_SERIALIZE */) return TRUE;
     if (__atomic_load_n(&x->owner, __ATOMIC_RELAXED) != pthread_self()) { tt_set_last_error(ERROR_NOT_OWNER); return FALSE; }
     if (--x->locks) return TRUE;
+    pthread_mutex_lock(&x->inner);   /* a HEAP_NO_SERIALIZE call beside this HeapLock ends first */
     xseg *dead_segs = x->dead_segs;
     if (dead_segs) x->dead_segs = NULL;
     lfh_slab *dead_lfh = x->dead_lfh_slabs;
     if (dead_lfh) x->dead_lfh_slabs = NULL;
     __atomic_store_n(&x->owner, (pthread_t)0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&x->inner);
     tt_mutex_unlock_plain(&x->lock);
     if (__builtin_expect(dead_segs != NULL, 0)) xh_free_dead(dead_segs);
     if (__builtin_expect(dead_lfh != NULL, 0)) lfh_free_unlinked_slabs(dead_lfh);
@@ -1583,7 +1623,7 @@ static WINAPI BOOL tt_HeapWalk(HANDLE heap, PROCESS_HEAP_ENTRY_ *e)
     if (!e) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     xheap *h = xheap_lookup(heap);
     if (!h) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    bool taken = xh_enter(h);
+    xh_held taken = xh_enter(h);
     DWORD err = 0;
     if (!e->lpData) { xh_consolidate(h); xh_walk_region(h, &h->seg0, 0, e); }
     else if (xseg *s = xh_seg_of(h, e->lpData)) {
