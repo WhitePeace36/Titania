@@ -529,6 +529,22 @@ HICON from_file_data(const BYTE *d, size_t n, bool icon, int cx, int cy, UINT fl
 } // namespace
 
 /* LoadImage for IMAGE_ICON (1) and IMAGE_CURSOR (2); user32.cpp's LoadImageW calls this */
+std::vector<BYTE> tt_stock_icon(unsigned id, int w, int h);   /* stock_icon.cpp */
+/* a system icon (IDI_*) */
+static HICON stock_icon(WORD id, int cx, int cy, UINT flags)
+{
+    cx = std::clamp(cx ? cx : metric(11), 1, 1024); cy = std::clamp(cy ? cy : metric(12), 1, 1024);
+    if (flags & LR_SHARED) if (HICON h = find_shared(nullptr, (LPCWSTR)(uintptr_t)id, true, cx, cy)) return h;
+    std::vector<BYTE> img = tt_stock_icon(id, cx, cy);
+    HICON h = from_resource_bits(img.data(), (DWORD)img.size(), TRUE, cx, cy, flags);
+    if (icon_ref o = get_icon(h)) {
+        pthread_mutex_lock(&icons_lock);
+        o->res_id = id;
+        o->shared = flags & LR_SHARED;
+        pthread_mutex_unlock(&icons_lock);
+    }
+    return h;
+}
 HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int cy, UINT flags)
 {
     bool icon = type == 1;
@@ -561,6 +577,7 @@ HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int c
     HMODULE m = (HMODULE)inst;
     if (!m) {                                                  /* system icons and cursors: IDI_*, IDC_*, OIC_*, OCR_* */
         uintptr_t id = (uintptr_t)name;
+        if (icon && id >= 32512 && id <= 32518) return stock_icon((WORD)id, cx, cy, flags);
         if (id >= 32512 && id < 32700) return (HANDLE)id;
         tt_set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND_);
         return nullptr;
