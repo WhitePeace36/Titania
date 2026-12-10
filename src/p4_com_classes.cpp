@@ -4196,10 +4196,10 @@ public:
         pthread_mutex_lock(&mu_);
         if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
         if (row_count_ > 0) {
-            ADO_LONGPTR_ p = (row_pos_idx_ < 0 ? 0 : row_pos_idx_) + n;
-            if (p < 0) p = -1;
-            else if (p > row_count_) p = row_count_;
-            row_pos_idx_ = p;
+            ADO_LONGPTR_ base = row_pos_idx_ < 0 ? 0 : row_pos_idx_;
+            if (n > row_count_ - base) row_pos_idx_ = row_count_;
+            else if (n < -base) row_pos_idx_ = -1;
+            else row_pos_idx_ = base + n;
         }
         pthread_mutex_unlock(&mu_);
         return S_OK;

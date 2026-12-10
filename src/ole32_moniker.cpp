@@ -179,6 +179,8 @@ static HRESULT enum_atomic_moniker_m(IEnumMoniker **out, HRESULT null_hr)
 }
 
 /* the shared parts of our monikers (IMoniker = IPersistStream) */
+static __thread int moniker_cp_depth = 0;
+
 template <class D> class MonikerBase : public tt::Com<D, IMoniker> {
     struct ROTData final : IROTData_m {
         MonikerBase *owner;
@@ -268,8 +270,10 @@ public:
         *out = nullptr;
         if (!other) return E_INVALIDARG;
         if (this->IsEqual(other) == S_OK) { this->AddRef(); *out = static_cast<IMoniker *>(this); return MK_S_US; }
-        if (sys_of(other) == MKSYS_GENERICCOMPOSITE) {
+        if (sys_of(other) == MKSYS_GENERICCOMPOSITE && moniker_cp_depth < 32) {
+            moniker_cp_depth++;
             HRESULT hr = other->CommonPrefixWith(static_cast<IMoniker *>(this), out);
+            moniker_cp_depth--;
             if (hr == MK_S_ME) return MK_S_HIM;
             if (hr == MK_S_HIM) return MK_S_ME;
             return hr;
@@ -907,12 +911,31 @@ public:
         *out = nullptr;
         if (!other) return E_INVALIDARG;
         if (parts.size() < 2) return E_UNEXPECTED_;
+        if (moniker_cp_depth >= 32) return MK_E_NOPREFIX;
         std::vector<IMoniker *> b;
-        if (CompositeMoniker *oc = ours<CompositeMoniker>(other)) b = oc->parts;
-        else b.push_back(other);
+        std::vector<IMoniker *> owned_b;
+        if (CompositeMoniker *oc = ours<CompositeMoniker>(other)) {
+            b = oc->parts;
+        } else if (sys_of(other) == MKSYS_GENERICCOMPOSITE) {
+            IEnumMoniker *em = nullptr;
+            if (other->Enum(TRUE, &em) >= 0 && em) {
+                IMoniker *item = nullptr;
+                ULONG got = 0;
+                while (owned_b.size() < 256 && em->Next(1, &item, &got) == S_OK && got == 1 && item) {
+                    owned_b.push_back(item);
+                    b.push_back(item);
+                    item = nullptr;
+                }
+                em->Release();
+            }
+            if (b.empty()) b.push_back(other);
+        } else {
+            b.push_back(other);
+        }
         std::vector<IMoniker *> prefix;
         bool all_a = true, all_b = true;
         size_t i = 0;
+        moniker_cp_depth++;
         for (; i < parts.size() && i < b.size(); i++) {
             IMoniker *cp = nullptr;
             HRESULT hr = parts[i]->CommonPrefixWith(b[i], &cp);
@@ -923,6 +946,8 @@ public:
             if (hr == MK_S_HIM) { all_a = false; all_b = (i + 1 == b.size()); break; }
             all_a = false; all_b = false; break;
         }
+        moniker_cp_depth--;
+        for (IMoniker *m : owned_b) m->Release();
         if (i == parts.size() || i == b.size()) {
             if (i < parts.size()) all_a = false;
             if (i < b.size()) all_b = false;

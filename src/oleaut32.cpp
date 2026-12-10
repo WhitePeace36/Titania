@@ -671,6 +671,7 @@ static WINAPI HRESULT tt_SafeArrayGetVartype(SAFEARRAY *psa, VARTYPE *vt)
 {
     if (!psa || !vt) return E_INVALIDARG;
     if (psa->fFeatures & FADF_RECORD) *vt = VT_RECORD;
+    /* Windows (Wine safearray.c:740): FADF_HAVEIID without FADF_DISPATCH reports VT_UNKNOWN even when IID is IID_IDispatch */
     else if (psa->fFeatures & FADF_HAVEIID) *vt = (psa->fFeatures & FADF_DISPATCH) ? VT_DISPATCH : VT_UNKNOWN;
     else if (psa->fFeatures & FADF_HAVEVARTYPE) *vt = (VARTYPE)((DWORD *)psa)[-1];
     else return E_INVALIDARG;
@@ -824,7 +825,8 @@ static WINAPI HRESULT tt_SafeArrayCopy(SAFEARRAY *psa, SAFEARRAY **out)
     SAFEARRAY *n;
     HRESULT hr = tt_SafeArrayAllocDescriptor(psa->cDims, &n);
     if (hr < 0) return hr;
-    if (psa->fFeatures & (FADF_HAVEIID | FADF_RECORD)) memcpy((uint8_t *)n - 16, (uint8_t *)psa - 16, 16);
+    if (psa->fFeatures & FADF_HAVEIID) memcpy((uint8_t *)n - 16, (uint8_t *)psa - 16, 16);
+    else if (psa->fFeatures & FADF_RECORD) ((IRecordInfo **)n)[-1] = sa_rec(psa);
     else if (psa->fFeatures & FADF_HAVEVARTYPE) memcpy((uint8_t *)n - 4, (uint8_t *)psa - 4, 4);
     if ((psa->fFeatures & FADF_RECORD) && sa_rec(n)) sa_rec(n)->AddRef();
     n->fFeatures = psa->fFeatures & ~(FADF_STATIC | FADF_EMBEDDED | FADF_AUTO | FADF_FIXEDSIZE | FADF_CREATEVECTOR_);

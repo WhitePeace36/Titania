@@ -25,13 +25,13 @@ static WINAPI BOOL tt_SetWindowTextW(HWND h, LPCWSTR t)
 {
     static const WCHAR empty[1] = { 0 };
     if (!tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }   /* another process's: sent there */
-    if (t && !tt_mem_readable(t, sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (t && !tt_safe_cwcsnlen(t, 0x100000, NULL)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     return send_message_from(h, WM_SETTEXT, 0, (LPARAM)(t ? t : empty), 2) != 0;
 }
 static WINAPI BOOL tt_SetWindowTextA(HWND h, LPCSTR t)
 {
     if (!tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (t && !tt_mem_readable(t, 1)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (t && !tt_safe_cstrnlen(t, 0x100000, NULL)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     return send_message_from(h, WM_SETTEXT, 0, (LPARAM)(t ? t : ""), 1) != 0;
 }
 /* the stored title (DefWindowProc's WM_GETTEXT / WM_GETTEXTLENGTH) */
