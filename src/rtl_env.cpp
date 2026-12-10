@@ -53,19 +53,25 @@ bool find(const WCHAR *env, const char16_t *name, size_t n, ustring &value)
         if (e.size() > n && e[n] == u'=' && name_eq(e.data(), name, n)) { value = e.substr(n + 1); return true; }
     return false;
 }
-/* a block on the process heap: NULL when out of memory */
-WCHAR *alloc_block(const std::vector<ustring> &es)
+size_t block_bytes(const std::vector<ustring> &es)
 {
-    size_t chars = 1;
+    size_t chars = es.empty() ? 2 : 1;
     for (const ustring &e : es) chars += e.size() + 1;
-    if (es.empty()) chars = 2;
-    void *base = tt_heap_alloc(chars * 2, false);
-    if (!base) return NULL;
-    char16_t *p = (char16_t *)base;
+    return chars * sizeof(WCHAR);
+}
+void write_block(WCHAR *block, const std::vector<ustring> &es)   /* block: block_bytes(es) */
+{
+    char16_t *p = (char16_t *)block;
     for (const ustring &e : es) { memcpy(p, e.data(), e.size() * 2); p += e.size(); *p++ = 0; }
     *p++ = 0;
     if (es.empty()) *p = 0;
-    return (WCHAR *)base;
+}
+/* a block on the process heap: NULL when out of memory */
+WCHAR *alloc_block(const std::vector<ustring> &es)
+{
+    WCHAR *b = (WCHAR *)tt_heap_alloc(block_bytes(es), false);
+    if (b) write_block(b, es);
+    return b;
 }
 NTSTATUS free_block(WCHAR *env)
 {
@@ -99,18 +105,24 @@ static WINAPI NTSTATUS tt_RtlCreateEnvironment(BOOLEAN inherit, WCHAR **env)
 }
 static WINAPI NTSTATUS tt_RtlDestroyEnvironment(WCHAR *env) { return free_block(env); }
 
-/* the process environment becomes a copy of env; old: a block with the previous environment, for the caller
- * to destroy. On Windows env itself becomes the process's block and stays valid, and callers go on reading it
- * (bug: it was freed here, a crash in the caller), so it stays until the next set, which is when Windows hands
- * it back through old or frees it: at most one adopted block is outstanding.
+/* the process environment becomes a copy of env; old: a block with the previous environment, the caller's from then
+ * on. On Windows env itself becomes the process's block and stays valid, and callers go on reading it, so it stays
+ * until the next set, which hands it back through old or, without old, frees it (bug: freed in both cases, so a
+ * caller that destroyed the block it had set before freed it twice).
  * shortcut: the PEB's Environment is a copy, not env itself; upgrade when PEB blocks live on the process heap. */
 static pthread_mutex_t adopted_lock = PTHREAD_MUTEX_INITIALIZER;
 static WCHAR *adopted;
 static WINAPI NTSTATUS tt_RtlSetCurrentEnvironment(WCHAR *env, WCHAR **old)
 {
     if (!env) return ST_INVALID_PARAMETER;
+    tt::ScopedLock l(adopted_lock);   /* two sets do not interleave */
+    /* (its owner moved or freed it: not ours any more; checked before anything here is allocated in its place) */
+    WCHAR *last = adopted && tt_heap_size(adopted) != (size_t)-1 ? adopted : NULL;
     std::vector<ustring> prev = entries(NULL), next = entries(env);
-    if (old && !(*old = alloc_block(prev))) return ST_NO_MEMORY;
+    /* what old gets: the adopted block itself with today's variables, or a copy if they no longer fit in it */
+    bool back = old && last && (last == env || block_bytes(prev) <= tt_heap_size(last));
+    WCHAR *copy = NULL;
+    if (old && !back && !(copy = alloc_block(prev))) return ST_NO_MEMORY;
     std::vector<WCHAR> block;
     for (const ustring &e : next) {
         size_t eq = e.find(u'=', 1);
@@ -122,15 +134,11 @@ static WINAPI NTSTATUS tt_RtlSetCurrentEnvironment(WCHAR *env, WCHAR **old)
     if (block.size() == 1) block.push_back(0);
     API(ses, "kernel32", SetEnvironmentStringsW, BOOL (WINAPI *SetEnvironmentStringsW_t)(LPWSTR));
     KeepLastError keep;
-    if (!ses || !ses(block.data())) {
-        if (old) { free_block(*old); *old = NULL; }
-        return ST_NO_MEMORY;
-    }
-    pthread_mutex_lock(&adopted_lock);
-    WCHAR *last = adopted;
+    if (!ses || !ses(block.data())) { free_block(copy); return ST_NO_MEMORY; }
     adopted = env;
-    pthread_mutex_unlock(&adopted_lock);
-    if (last != env) free_block(last);
+    if (back && last != env) write_block(last, prev);
+    if (old) *old = back ? last : copy;
+    if (!back && last != env) free_block(last);
     return ST_SUCCESS;
 }
 
