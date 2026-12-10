@@ -210,6 +210,7 @@ IDWriteFontFace *face_for(IDWriteFontCollection *c, const ws &family, int weight
 
 struct EllipsisSign final : tt::Com<EllipsisSign, IDWriteInlineObject> {
     tt::ComPtr<IDWriteFontFace> face; FLOAT size = 12; UINT16 glyph = 0; FLOAT advance = 0, ascent = 0, descent = 0; int reading = 0;
+    ws locale;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteInlineObject }); }
     HRESULT WINAPI Draw(void *ctx, IDWriteTextRenderer *r, FLOAT x, FLOAT y, BOOL sideways, BOOL rtl, tt::IUnknown *effect) override
     {
@@ -219,7 +220,7 @@ struct EllipsisSign final : tt::Com<EllipsisSign, IDWriteInlineObject> {
         DWRITE_GLYPH_RUN_ run = { face.get(), size, 1, &glyph, &advance, &off, sideways, rtl ? 1u : 0u };
         static const WCHAR ell[] = { 0x2026, 0 };
         UINT16 cluster = 0;
-        DWRITE_GLYPH_RUN_DESCRIPTION_ desc = { NULL, ell, 1, &cluster, 0 };
+        DWRITE_GLYPH_RUN_DESCRIPTION_ desc = { (const WCHAR *)locale.c_str(), ell, 1, &cluster, 0 };
         return r->DrawGlyphRun(ctx, rtl ? x + advance : x, y + ascent, 0 /* NATURAL */, &run, &desc, effect);
     }
     HRESULT WINAPI GetMetrics(DWRITE_INLINE_OBJECT_METRICS_ *m) override
@@ -1291,7 +1292,7 @@ HRESULT dwrite_create_ellipsis_sign(void *format, void **out)
     FormatData d;
     if (!read_format((IDWriteTextFormat *)format, d)) return E_INVALIDARG;
     auto *e = new EllipsisSign();
-    e->size = d.size; e->reading = d.reading;
+    e->size = d.size; e->reading = d.reading; e->locale = d.locale;
     e->face = tt::ComPtr<IDWriteFontFace>(face_for(d.coll.get(), d.family, d.weight, d.style, d.stretch, 0x2026));
     if (e->face) {
         UINT32 cp = 0x2026;

@@ -1916,15 +1916,23 @@ struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
 
 /* ---- factory ---- */
 struct Factory final : tt::Com<Factory, IDWriteFactory3> {
-    std::vector<tt::IUnknown *> loaders;   /* registered file and collection loaders (AddRef'd outside lock) */
+    std::vector<tt::IUnknown *> collection_loaders;   /* registered collection loaders (AddRef'd outside lock) */
+    std::vector<tt::IUnknown *> file_loaders;         /* registered file loaders (AddRef'd outside lock) */
     tt::ComPtr<IDWriteFontDownloadQueue> download_queue;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     ~Factory()
     {
         download_queue = tt::ComPtr<IDWriteFontDownloadQueue>();
-        for (tt::IUnknown *l : loaders) l->Release();
-        loaders.clear();
+        for (tt::IUnknown *l : collection_loaders) l->Release();
+        collection_loaders.clear();
+        for (tt::IUnknown *l : file_loaders) l->Release();
+        file_loaders.clear();
         pthread_mutex_destroy(&lock);
+    }
+    static bool has_loader(const std::vector<tt::IUnknown *> &list, const tt::IUnknown *l)
+    {
+        for (tt::IUnknown *x : list) if (x == l) return true;
+        return false;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFactory, &IID_IDWriteFactory1, &IID_IDWriteFactory2, &IID_IDWriteFactory3 }); }
     HRESULT WINAPI GetSystemFontCollection(IDWriteFontCollection **c, BOOL check) override
@@ -1937,8 +1945,13 @@ struct Factory final : tt::Com<Factory, IDWriteFactory3> {
     }
     HRESULT WINAPI CreateCustomFontCollection(IDWriteFontCollectionLoader *l, const void *key, UINT32 size, IDWriteFontCollection **out) override
     {
-        if (!l || !out) return E_INVALIDARG;
+        if (!out) return E_INVALIDARG;
         *out = NULL;
+        if (!l) return E_INVALIDARG;
+        {
+            tt::ScopedLock g(lock);
+            if (!has_loader(collection_loaders, l)) return E_INVALIDARG;
+        }
         IDWriteFontFileEnumerator *en = NULL;
         HRESULT hr = l->CreateEnumeratorFromKey(this, key, size, &en);
         if (hr || !en) return hr ? hr : E_FAIL;
@@ -1978,28 +1991,28 @@ struct Factory final : tt::Com<Factory, IDWriteFactory3> {
         *out = c;
         return S_OK;
     }
-    HRESULT reg(tt::IUnknown *l)
+    HRESULT reg(std::vector<tt::IUnknown *> &list, tt::IUnknown *l)
     {
         if (!l) return E_INVALIDARG;
         l->AddRef();
         bool dup = false;
         {
             tt::ScopedLock g(lock);
-            for (tt::IUnknown *x : loaders) if (x == l) { dup = true; break; }
-            if (!dup) loaders.push_back(l);
+            dup = has_loader(list, l);
+            if (!dup) list.push_back(l);
         }
         if (dup) { l->Release(); return DWRITE_E_ALREADYREGISTERED; }
         return S_OK;
     }
-    HRESULT unreg(tt::IUnknown *l)
+    HRESULT unreg(std::vector<tt::IUnknown *> &list, tt::IUnknown *l)
     {
         tt::IUnknown *dropped = NULL;   /* release outside Factory::lock so app Release() cannot deadlock */
         {
             tt::ScopedLock g(lock);
-            for (size_t i = 0; i < loaders.size(); i++) {
-                if (loaders[i] == l) {
-                    dropped = loaders[i];
-                    loaders.erase(loaders.begin() + (long)i);
+            for (size_t i = 0; i < list.size(); i++) {
+                if (list[i] == l) {
+                    dropped = list[i];
+                    list.erase(list.begin() + (long)i);
                     break;
                 }
             }
@@ -2008,12 +2021,14 @@ struct Factory final : tt::Com<Factory, IDWriteFactory3> {
         dropped->Release();
         return S_OK;
     }
-    HRESULT WINAPI RegisterFontCollectionLoader(IDWriteFontCollectionLoader *l) override { return reg(l); }
-    HRESULT WINAPI UnregisterFontCollectionLoader(IDWriteFontCollectionLoader *l) override { return unreg(l); }
+    HRESULT WINAPI RegisterFontCollectionLoader(IDWriteFontCollectionLoader *l) override { return reg(collection_loaders, l); }
+    HRESULT WINAPI UnregisterFontCollectionLoader(IDWriteFontCollectionLoader *l) override { return unreg(collection_loaders, l); }
     HRESULT WINAPI CreateFontFileReference(const WCHAR *path, const FILETIME *t, IDWriteFontFile **f) override
     {
         (void)t;
-        if (!path || !f) return E_INVALIDARG;
+        if (!f) return E_INVALIDARG;
+        *f = NULL;
+        if (!path) return E_INVALIDARG;
         char *u = tt_w2u(path, -1), *x = tt_win_to_unix(u); free(u);
         std::string up = x ? x : ""; free(x);
         *f = up.empty() ? NULL : local_file(up);
@@ -2021,11 +2036,17 @@ struct Factory final : tt::Com<Factory, IDWriteFactory3> {
     }
     HRESULT WINAPI CreateCustomFontFileReference(const void *key, UINT32 size, IDWriteFontFileLoader *l, IDWriteFontFile **f) override
     {
-        if (!l || !f || (size && !key)) return E_INVALIDARG;
+        if (!f) return E_INVALIDARG;
+        *f = NULL;
+        if (!l || (size && !key)) return E_INVALIDARG;
         if (l == (IDWriteFontFileLoader *)&local_loader) {   /* the local loader's own keys */
             std::string up = key_to_unix(key, size);
             *f = up.empty() ? NULL : local_file(up);
             return *f ? S_OK : DWRITE_E_FILENOTFOUND;
+        }
+        if (l != (IDWriteFontFileLoader *)&gdi_mem_loader) {
+            tt::ScopedLock g(lock);
+            if (!has_loader(file_loaders, l)) return E_INVALIDARG;
         }
         auto *file = new FontFile();
         file->key.assign((const uint8_t *)key, (const uint8_t *)key + size);
@@ -2061,8 +2082,8 @@ struct Factory final : tt::Com<Factory, IDWriteFactory3> {
         *p = r;
         return S_OK;
     }
-    HRESULT WINAPI RegisterFontFileLoader(IDWriteFontFileLoader *l) override { return (l == (IDWriteFontFileLoader *)&local_loader || l == (IDWriteFontFileLoader *)&gdi_mem_loader) ? DWRITE_E_ALREADYREGISTERED : reg(l); }
-    HRESULT WINAPI UnregisterFontFileLoader(IDWriteFontFileLoader *l) override { return unreg(l); }
+    HRESULT WINAPI RegisterFontFileLoader(IDWriteFontFileLoader *l) override { return (l == (IDWriteFontFileLoader *)&local_loader || l == (IDWriteFontFileLoader *)&gdi_mem_loader) ? DWRITE_E_ALREADYREGISTERED : reg(file_loaders, l); }
+    HRESULT WINAPI UnregisterFontFileLoader(IDWriteFontFileLoader *l) override { return unreg(file_loaders, l); }
     HRESULT WINAPI CreateTextFormat(const WCHAR *family, IDWriteFontCollection *c, int weight, int style, int stretch, FLOAT size, const WCHAR *locale, void **f) override
     { return dwrite_create_text_format(family, c, weight, style, stretch, size, locale, f); }
     HRESULT WINAPI CreateTypography(void **t) override { return dwrite_create_typography(t); }
