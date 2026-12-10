@@ -463,9 +463,15 @@ static void process_params_fill(void)
     peb_env_sync();
 }
 
+struct dead_tid_entry { DWORD tid, code; };
+static dead_tid_entry dead_tid_ring[64];
+static unsigned dead_tid_pos;   /* tt_threads_lock */
+
 void tt_thread_list_add(tt_thread *t)
 {
     pthread_mutex_lock(&tt_threads_lock);
+    DWORD tid = (DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
+    if (tid) for (auto &e : dead_tid_ring) if (e.tid == tid) { e.tid = 0; break; }
     t->next = tt_threads; tt_threads = t;
     pthread_mutex_unlock(&tt_threads_lock);
 }
@@ -477,6 +483,15 @@ static tt_thread *ended_threads;   /* tt_threads_lock */
 void tt_process::thread_list_remove(tt_thread *t)
 {
     pthread_mutex_lock(&tt_threads_lock);
+    DWORD tid = (DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
+    if (tid) {
+        bool found = false;
+        for (auto &e : dead_tid_ring) if (e.tid == tid) { e.code = t->exit_code; found = true; break; }
+        if (!found) {
+            dead_tid_ring[dead_tid_pos & 63u] = { tid, t->exit_code };
+            dead_tid_pos++;
+        }
+    }
     for (tt_thread **pp = &tt_threads; *pp; pp = &(*pp)->next) if (*pp == t) {
         *pp = t->next;
         t->next = NULL;
@@ -484,6 +499,18 @@ void tt_process::thread_list_remove(tt_thread *t)
         break;
     }
     pthread_mutex_unlock(&tt_threads_lock);
+}
+
+bool tt_thread_dead_exit_code(DWORD tid, DWORD *code)
+{
+    if (!tid) return false;
+    bool ok = false;
+    pthread_mutex_lock(&tt_threads_lock);
+    for (const auto &e : dead_tid_ring) {
+        if (e.tid == tid) { if (code) *code = e.code; ok = true; break; }
+    }
+    pthread_mutex_unlock(&tt_threads_lock);
+    return ok;
 }
 /* The tt_thread itself: recycled when the last reference goes -- the host thread's (dropped once reap_threads has
  * joined it: threads ended by TerminateThread or ExitProcess, the main thread and adopted host threads keep theirs)

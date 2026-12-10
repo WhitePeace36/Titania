@@ -4600,7 +4600,7 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
     w.add(&hdr, sizeof hdr);
     std::vector<MD_DIR> dirs;
     bool want_thread_info = (type & 0x1000 /* MiniDumpWithThreadInfo */) != 0;
-    bool want_token = (type & 0x80000 /* MiniDumpWithTokenInformation */) != 0;
+    bool want_token = (type & 0x40000 /* MiniDumpWithTokenInformation */) != 0;
     int nstreams = 8 + (want_thread_info ? 1 : 0) + (want_token ? 1 : 0) + (exc ? 1 : 0) + (user ? (int)user->UserStreamCount : 0);
     ULONG32 dir_rva = w.add(std::vector<uint8_t>(sizeof(MD_DIR) * (size_t)nstreams).data(), sizeof(MD_DIR) * (size_t)nstreams);
     /* system info */

@@ -663,8 +663,14 @@ static void rthread_end_seen(tt_object *t)
     epoll_ctl(monitor_epoll, EPOLL_CTL_DEL, t->u.thread.end_fd, NULL);
     close(t->u.thread.end_fd);
     t->u.thread.end_fd = -1;
-    if (t->u.thread.byid) {   /* a thread of another process (its thread pidfd): its exit code is that process's business */
-        rthread_signal(t, t->u.thread.exit_code);
+    if (t->u.thread.byid) {   /* a thread of another process (its thread pidfd): query its exit code from the target broker */
+        DWORD code = t->u.thread.exit_code;
+        if (t->u.thread.proc && t->u.thread.tid) {
+            tt_rthread_info info = {}; DWORD out = 0;
+            if (!tt_hbroker_tthread(t->u.thread.proc->u.process.pid, t->u.thread.tid, TT_MT_INFO, 0, NULL, 0, 0, &out, &info, NULL, NULL) && info.ended)
+                code = info.exit_code;
+        }
+        rthread_signal(t, code);
         tt_object_release(t);
         return;
     }
