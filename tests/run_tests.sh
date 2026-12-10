@@ -1917,4 +1917,6 @@ par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
 echo "== $pass passed, $fail failed, $skip skipped"
+# a filter that matches nothing is a mistake, not a pass
+if [ -n "$TITANIA_TEST_ONLY" ] && [ $((pass + fail + skip)) -eq 0 ]; then echo "TITANIA_TEST_ONLY selected no test"; exit 2; fi
 [ $fail -eq 0 ]

@@ -914,6 +914,11 @@ audit-guardrails:
 		python3 -I gen/gen_stub_returns.py --check $(WINE_SRC) src/stub_returns.inc build/titania build32/titania; \
 	else echo "SKIPPED: stub table check (src/stub_returns.inc): needs build/titania, build32/titania and WINE_SRC=$(WINE_SRC)"; fi
 .PHONY: audit-guardrails
+# a filter given on the command line keeps its `$` (make would expand it and select nothing)
+ifeq ($(origin TITANIA_TEST_ONLY),command line)
+override TITANIA_TEST_ONLY := $(value TITANIA_TEST_ONLY)
+export TITANIA_TEST_ONLY
+endif
 check: runtime test-bins check-tlb
 	@r=0; TITANIA_TEST_BUILD=$(BUILD) TITANIA_TEST_JOBS=$(TEST_JOBS) $(if $(TT_QUIET),TITANIA_TEST_QUIET=1 )./tests/run_tests.sh || r=1; \
 	$(MAKE) --no-print-directory check-cc || r=1; exit $$r
