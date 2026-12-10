@@ -12,6 +12,7 @@
 #include "titania.h"
 #include "user.h"
 #include "com.h"
+#include "nls.h"
 #include <string>
 #include <vector>
 #include <unordered_map>
