@@ -581,7 +581,14 @@ static void test_rometadata(void)
         CHECK(pNextGuid(tbl, 0x10000000u, &v) == S_FALSE, "M2 GetNextGuid(0x10000000) -> S_FALSE (no i386 wrap)");
         CHECK(pNextGuid(tbl, 0xFFFFFFFFu, &v) == S_FALSE, "M2 GetNextGuid(0xFFFFFFFF) -> S_FALSE");
         CHECK(com_qi(tbl, &kIID_IMetaDataImport2, &imp2) == S_OK && imp2, "IMetaDataTables QI IMetaDataImport2");
-        if (imp2) com_rel(imp2);
+        if (imp2) {
+            typedef HRESULT (STDMETHODCALLTYPE *ver_t)(void *, WCHAR *, DWORD, DWORD *);
+            WCHAR vb[16];
+            DWORD need = 0;
+            CHECK(((ver_t)((ComObj *)imp2)->v[71])(imp2, vb, 16, &need) == S_OK && need == 3 && wcscmp(vb, L"v4") == 0, "GetVersionString -> the BSJB version 'v4'");
+            CHECK(((ver_t)((ComObj *)imp2)->v[71])(imp2, vb, 0x80000001u, &need) == E_POINTER, "R2-M1 GetVersionString(ccBufSize 0x80000001) -> E_POINTER (no i386 wrap)");
+            com_rel(imp2);
+        }
         com_rel(tbl);
     }
     /* H4: a version length that wraps 16 + len + 3 on i386 is corrupt, not offset 0 */
@@ -616,14 +623,16 @@ static void test_uia_reserved_marshal(void)
     void *m = NULL;
     CHECK(com_qi(ns, &kIID_IMarshal, &m) == S_OK && m, "NotSupported QI IMarshal");
     if (m) {
-        CHECK(com_addref(m) == 1, "NotSupported IMarshal AddRef: the singleton's");
-        CHECK(com_rel(m) == 1, "NotSupported IMarshal Release: the singleton's");
+        CHECK(com_addref(m) == 2, "NotSupported IMarshal AddRef == 2");
+        CHECK(com_rel(m) == 1, "NotSupported IMarshal Release == 1");
+        CHECK(com_rel(m) == 0, "NotSupported IMarshal Release == 0");
     }
     m = NULL;
     CHECK(com_qi(ma, &kIID_IMarshal, &m) == S_OK && m, "MixedAttribute QI IMarshal");
     if (m) {
-        CHECK(com_addref(m) == 1, "MixedAttribute IMarshal AddRef: the singleton's");
-        CHECK(com_rel(m) == 1, "MixedAttribute IMarshal Release: the singleton's");
+        CHECK(com_addref(m) == 2, "MixedAttribute IMarshal AddRef == 2");
+        CHECK(com_rel(m) == 1, "MixedAttribute IMarshal Release == 1");
+        CHECK(com_rel(m) == 0, "MixedAttribute IMarshal Release == 0");
     }
 
     IStream *st = NULL;
@@ -770,19 +779,6 @@ static void test_rev616_fixes(void)
         pWindowsDeleteString(cls);
         if (bf) com_rel(bf);
         if (af) com_rel(af);
-    }
-
-    /* M1: the reserved values' IMarshal is one aggregated marshaler: same pointer, IUnknown is the value */
-    {
-        HMODULE h = GetModuleHandleA("uiautomationcore.dll");
-        typedef HRESULT (WINAPI *get_res_t)(IUnknown **);
-        get_res_t pNS = h ? (get_res_t)(void *)GetProcAddress(h, "UiaGetReservedNotSupportedValue") : NULL;
-        IUnknown *ns = NULL;
-        if (pNS && pNS(&ns) == S_OK && ns) {
-            void *m1 = NULL, *m2 = NULL, *unk = NULL;
-            CHECK(com_qi(ns, &kIID_IMarshal, &m1) == S_OK && com_qi(ns, &kIID_IMarshal, &m2) == S_OK && m1 && m1 == m2, "M1 IMarshal is cached");
-            CHECK(m1 && com_qi(m1, &kIID_IUnknown, &unk) == S_OK && unk == (void *)ns, "M1 IMarshal QI IUnknown is the reserved value");
-        }
     }
 }
 

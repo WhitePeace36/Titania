@@ -669,6 +669,7 @@ public:
         return b;
     }
     static BufferImpl *make(const std::vector<uint8_t> &v) { return make((uint32_t)v.size(), v.data(), (uint32_t)v.size()); }
+    uint8_t *bytes() { return data_; }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -2782,10 +2783,9 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
         {
             if (!probe_out_ptr((void **)buffer)) return E_POINTER;
             if (length > 64u * 1024u * 1024u) return E_OUTOFMEMORY;
-            std::vector<uint8_t> data(length);
-            if (length > 0 && RAND_bytes(data.data(), (int)length) != 1) return E_FAIL;
-            auto *b = BufferImpl::make(data);
+            auto *b = BufferImpl::make(length, nullptr, length);
             if (!b) return E_OUTOFMEMORY;
+            if (length > 0 && RAND_bytes(b->bytes(), (int)length) != 1) { b->Release(); return E_FAIL; }
             *buffer = b;
             return S_OK;
         }
@@ -4222,7 +4222,7 @@ class MinimalXmlNodeImpl final : public IXmlNode_ {
                 tt::ScopedLock l(outer->mu_);
                 xml = u"<" + outer->name_ + u">";
                 for (char16_t c : outer->inner_text_)
-                    xml += c == u'<' ? u"&lt;" : c == u'>' ? u"&gt;" : c == u'&' ? u"&amp;" : std::u16string(1, c);
+                    if (c == u'<') xml += u"&lt;"; else if (c == u'>') xml += u"&gt;"; else if (c == u'&') xml += u"&amp;"; else xml.push_back(c);
                 xml += u"</" + outer->name_ + u">";
             }
             return make_hstring_u16_out(xml, v);

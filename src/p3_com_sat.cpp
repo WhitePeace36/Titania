@@ -3069,7 +3069,8 @@ struct MetaDataImportImpl final : IMetaDataImport2_ {
         DWORD need = (DWORD)(meta.version_len ? meta.version_len : sizeof dflt - 1) + 1;
         if (pccBufSize) { if (!tt_mem_writable(pccBufSize, sizeof(*pccBufSize))) return E_POINTER; *pccBufSize = need; }
         if (pwzBuf && ccBufSize > 0) {
-            if (!tt_mem_writable(pwzBuf, (size_t)ccBufSize * sizeof(WCHAR))) return E_POINTER;
+            size_t bytes = 0;   /* on i386 ccBufSize * 2 wraps (R2-M1) */
+            if (!tt::checked_mul((size_t)ccBufSize, sizeof(WCHAR), &bytes) || !tt_mem_writable(pwzBuf, bytes)) return E_POINTER;
             DWORD copy = (need <= ccBufSize) ? need - 1 : ccBufSize - 1;
             for (DWORD i = 0; i < copy; ++i) pwzBuf[i] = (WCHAR)(uint8_t)v[i];
             pwzBuf[copy] = 0;
