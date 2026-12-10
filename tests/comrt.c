@@ -1390,7 +1390,7 @@ static void test_param_iid(void)
 typedef struct { IUnknown iface; LONG refs; } test_spy;
 static HRESULT WINAPI spy_qi(IUnknown *u, REFIID iid, void **out)
 {
-    if (IsEqualGUID(iid, &IID_IUnknown)) { *out = u; IUnknown_AddRef(u); return S_OK; }
+    if ((IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IInitializeSpy))) { *out = u; IUnknown_AddRef(u); return S_OK; }
     *out = NULL; return E_NOINTERFACE;
 }
 static ULONG WINAPI spy_addref(IUnknown *u) { return InterlockedIncrement(&((test_spy *)u)->refs); }

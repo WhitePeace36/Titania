@@ -1,4 +1,4 @@
-/* COM enumerators over a snapshot: connection points, connections, VARIANTs */
+/* COM enumerators over a snapshot: connection points, connections, VARIANTs, GUIDs */
 #pragma once
 #include "com.h"
 #include "oleauto.h"
@@ -18,17 +18,18 @@ template <class Item> struct IEnumBase : tt::IUnknown {
 inline tt::IUnknown *unk_of(const CONNECTDATA_ &c) { return c.unk; }
 inline tt::IUnknown *unk_of(tt::IUnknown *u) { return u; }
 inline tt::IUnknown *unk_of(const VARIANT &v) { return v.pdispVal; }
+template <class T> tt::IUnknown *unk_of(const T &) { return nullptr; }   /* plain data: GUIDs, structures */
 template <class Item> struct SnapEnum final : tt::Com<SnapEnum<Item>, IEnumBase<Item>> {
     std::vector<Item> items; ULONG at = 0; const GUID *iid;
-    SnapEnum(const std::vector<Item> &v, const GUID *i) : items(v), iid(i) { for (const Item &x : items) unk_of(x)->AddRef(); }
-    ~SnapEnum() { for (const Item &x : items) unk_of(x)->Release(); }
+    SnapEnum(const std::vector<Item> &v, const GUID *i) : items(v), iid(i) { for (const Item &x : items) if (auto *u = unk_of(x)) u->AddRef(); }
+    ~SnapEnum() { for (const Item &x : items) if (auto *u = unk_of(x)) u->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &i, void **out) override { return this->qi(i, out, { iid }); }
     HRESULT WINAPI Next(ULONG n, Item *out, ULONG *got) override
     {
         if (!out) return E_POINTER;
         if (n != 1 && !got) return E_INVALIDARG;
         ULONG k = 0;
-        for (; k < n && at < items.size(); k++, at++) { out[k] = items[at]; unk_of(out[k])->AddRef(); }
+        for (; k < n && at < items.size(); k++, at++) { out[k] = items[at]; if (auto *u = unk_of(out[k])) u->AddRef(); }
         if (got) *got = k;
         return k == n ? S_OK : S_FALSE;
     }

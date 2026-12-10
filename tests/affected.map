@@ -347,6 +347,7 @@ src/kernel32_p3_ext.cpp ^(p3_kernel_453|kernelext|process|files|export_parity|bu
 tests/p3_kernel_453.c   ^p3_kernel_453\b
 src/ndr_ext.cpp         ^(com_conformance_586|p3_com_450|rpcrt4|rpcndr|comlocal|marshal|export_parity|builtin)\b
 src/rpcrt4_ext.cpp      ^(p3_com_450|rpcrt4|rpcndr|export_parity|builtin)\b
+src/snap_enum.h         ^(com_conformance_586|netprofm)\b
 src/ole32*.cpp          ^(com_conformance_586|comrt|marshal)\b
 src/ole32_ext.cpp       ^(com_conformance_586|ole_wave1_573|p3_com_450|comrt|comlocal|marshal|storage|oledrag|export_parity|builtin)\b
 src/combase_ext.cpp     ^(p3_com_450|comrt|comlocal|marshal|export_parity|builtin)\b

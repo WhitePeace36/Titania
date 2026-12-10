@@ -14,6 +14,7 @@
 #include <ctxtcall.h>
 #include <shlobj.h>
 #include <imm.h>
+#include <comcat.h>
 #include <rpcproxy.h>
 #include <setjmp.h>
 #include <stdio.h>
@@ -1191,6 +1192,61 @@ static void test_ndr_memsize(void)
     CHECK(NdrSimpleStructMemorySize(&sm, st) == 8 && sm.Buffer == wire + 12);
 }
 
+/* component categories in the registry, and the manual reset event class */
+static void test_own_classes(void)
+{
+    static const CLSID clsid_mgr = { 0x0002E005, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } }, clsid_mre = { 0x0000032C, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+    static const GUID iid_reg = { 0x0002E012, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } }, iid_info = { 0x0002E013, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+    static const CLSID cls = { 0x586c586c, 1, 2, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+    CATID cat = { 0x586d586d, 1, 2, { 1, 2, 3, 4, 5, 6, 7, 8 } }, req = { 0x586e586e, 1, 2, { 1, 2, 3, 4, 5, 6, 7, 8 } };
+    CATEGORYINFO ci = { cat, 0x409, L"Topic 586" }, one;
+    ICatRegister *cr = NULL;
+    ICatInformation *info = NULL;
+    IEnumGUID *eg = NULL;
+    IEnumCATEGORYINFO *ec = NULL;
+    GUID g;
+    WCHAR *desc = NULL;
+    ULONG n = 0, found = 0;
+    CHECK(CoCreateInstance(&clsid_mgr, NULL, CLSCTX_INPROC_SERVER, &iid_reg, (void **)&cr) == S_OK && cr);
+    if (!cr) return;
+    CHECK(ICatRegister_QueryInterface(cr, &iid_info, (void **)&info) == S_OK);
+    CHECK(ICatInformation_GetCategoryDesc(info, &cat, 0x409, &desc) == CAT_E_CATIDNOEXIST && !desc);
+    CHECK(ICatRegister_RegisterCategories(cr, 1, NULL) == E_INVALIDARG && ICatRegister_RegisterCategories(cr, 1, &ci) == S_OK);
+    CHECK(ICatInformation_GetCategoryDesc(info, &cat, 0x809, &desc) == S_OK && desc && !lstrcmpW(desc, L"Topic 586"));   /* English (UK): the language's */
+    CoTaskMemFree(desc);
+    desc = NULL;
+    CHECK(ICatInformation_GetCategoryDesc(info, &cat, 0x407, &desc) == CAT_E_NODESCRIPTION && !desc);
+    CHECK(ICatInformation_EnumCategories(info, 0x409, &ec) == S_OK);
+    while (ec && IEnumCATEGORYINFO_Next(ec, 1, &one, &n) == S_OK) if (IsEqualGUID(&one.catid, &cat)) found += !lstrcmpW(one.szDescription, L"Topic 586");
+    CHECK(found == 1);
+    if (ec) IEnumCATEGORYINFO_Release(ec);
+    CHECK(ICatInformation_IsClassOfCategories(info, &cls, 1, &cat, 0, NULL) == S_FALSE);
+    CHECK(ICatRegister_RegisterClassImplCategories(cr, &cls, 1, &cat) == S_OK);
+    CHECK(ICatInformation_IsClassOfCategories(info, &cls, 1, &cat, 0, NULL) == S_OK && ICatInformation_IsClassOfCategories(info, &cls, 1, &req, 0, NULL) == S_FALSE);
+    CHECK(ICatInformation_IsClassOfCategories(info, &cls, 1, NULL, 0, NULL) == E_POINTER);
+    CHECK(ICatInformation_EnumClassesOfCategories(info, 1, &cat, 0, NULL, &eg) == S_OK && IEnumGUID_Next(eg, 1, &g, &n) == S_OK && IsEqualGUID(&g, &cls) && IEnumGUID_Next(eg, 1, &g, &n) == S_FALSE);
+    if (eg) IEnumGUID_Release(eg);
+    CHECK(ICatInformation_EnumClassesOfCategories(info, 0, NULL, 0, NULL, &eg) == E_INVALIDARG);
+    /* what the class requires must be offered */
+    CHECK(ICatRegister_RegisterClassReqCategories(cr, &cls, 1, &req) == S_OK);
+    CHECK(ICatInformation_IsClassOfCategories(info, &cls, 1, &cat, 0, NULL) == S_FALSE && ICatInformation_IsClassOfCategories(info, &cls, 1, &cat, 1, &req) == S_OK && ICatInformation_IsClassOfCategories(info, &cls, 1, &cat, (ULONG)-1, NULL) == S_OK);
+    CHECK(ICatInformation_EnumReqCategoriesOfClass(info, (CLSID *)&cls, &eg) == S_OK && IEnumGUID_Next(eg, 1, &g, &n) == S_OK && IsEqualGUID(&g, &req));
+    if (eg) IEnumGUID_Release(eg);
+    CHECK(ICatRegister_UnRegisterClassReqCategories(cr, &cls, 1, &req) == S_OK && ICatRegister_UnRegisterClassImplCategories(cr, &cls, 1, &cat) == S_OK);
+    CHECK(ICatInformation_IsClassOfCategories(info, &cls, 1, &cat, 0, NULL) == S_FALSE);
+    CHECK(ICatRegister_UnRegisterCategories(cr, 1, &cat) == S_OK && ICatInformation_GetCategoryDesc(info, &cat, 0x409, &desc) == CAT_E_CATIDNOEXIST);
+    ICatInformation_Release(info);
+    CHECK(ICatRegister_Release(cr) == 0);
+    RegDeleteTreeA(HKEY_CLASSES_ROOT, "CLSID\\{586C586C-0001-0002-0102-030405060708}");
+
+    ISynchronize *sy = NULL;
+    CHECK(CoCreateInstance(&clsid_mre, NULL, CLSCTX_INPROC_SERVER, &IID_ISynchronize, (void **)&sy) == S_OK && sy);
+    if (!sy) return;
+    CHECK(ISynchronize_Wait(sy, 0, 5) == RPC_S_CALLPENDING && ISynchronize_Signal(sy) == S_OK && ISynchronize_Wait(sy, 0, 5) == S_OK && ISynchronize_Wait(sy, 0, 5) == S_OK);
+    CHECK(ISynchronize_Reset(sy) == S_OK && ISynchronize_Wait(sy, 0, 5) == RPC_S_CALLPENDING);
+    CHECK(ISynchronize_Release(sy) == 0);
+}
+
 static void run_thread(LPTHREAD_START_ROUTINE fn, void *arg) { wait_pump(CreateThread(NULL, 0, fn, arg, 0, NULL)); }
 int main(void)
 {
@@ -1221,6 +1277,7 @@ int main(void)
     test_font_picture();
     test_font_sinks();
     test_small();
+    test_own_classes();
     test_ndr_memsize();
     wait_pump(CreateThread(NULL, 0, dragdrop_thread, NULL, 0, NULL));
     test_ftm_clsid();
