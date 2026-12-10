@@ -3400,10 +3400,15 @@ static WINAPI BOOL tt_TryEnterCriticalSection(CRITICAL_SECTION *cs)
 
 /* the contended paths, out of line: the exports stay leaf functions (no stack realignment on i386, TT_COLD_FN).
  * Sleeping goes through ms_futex_wait (WINAPI) so spun acquires spill zero XMM6-15 registers. */
+/* LockSemaphore is the futex word here (0 free, 1 locked, 2 locked with waiters). Any other value was put there
+ * by the program; Windows would wait on it as an event handle and raises STATUS_INVALID_HANDLE for a bad one
+ * (bug: the thread slept forever on a word nobody wakes). */
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 TT_COLD_FN static TT_NOSP uintptr_t cs_enter_slow(uintptr_t csp, uintptr_t)
 {
     CRITICAL_SECTION *cs = (CRITICAL_SECTION *)csp;
     uint32_t *f = CS_FUTEX(cs), c = 0;
+    if (__builtin_expect(__atomic_load_n(f, __ATOMIC_RELAXED) > 2, 0)) tt_RaiseException(0xC0000008 /* STATUS_INVALID_HANDLE */, 1 /* EXCEPTION_NONCONTINUABLE */, 0, nullptr);
     /* Bounded time-calibrated spin before sleeping: respect SpinCount == 0 (zero spins),
      * and cap non-zero SpinCount (e.g. Win10 default 4000) to the calibrated wait_spin budget (~4 us)
      * instead of burning 60-160 us in raw uncalibrated pause loops on modern Skylake+/Zen4+ cores. */
