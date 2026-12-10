@@ -1488,11 +1488,14 @@ extern "C" ULONG tt_collect_process_heaps_info(tt_heap_debug_info *out, ULONG ma
     return total;
 }
 /* HeapLock: a heap's lock (process heap or private heap), held until HeapUnlock (nested on one thread);
- * the holder's own heap calls go through, other threads' wait. */
+ * the holder's own heap calls go through, other threads' wait. A HEAP_NO_SERIALIZE heap has no lock on Windows:
+ * both calls succeed and hold nothing (bug: other threads' calls waited for a lock the program was told is not
+ * there). */
 static WINAPI BOOL tt_HeapLock(HANDLE h)
 {
     xheap *x = xheap_lookup(h);
     if (!x) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (x->flags & 1 /* HEAP_NO_SERIALIZE */) return TRUE;
     pthread_t me = pthread_self();
     if (__atomic_load_n(&x->owner, __ATOMIC_RELAXED) == me) { x->locks++; return TRUE; }
     tt_mutex_lock_plain(&x->lock);
@@ -1511,6 +1514,7 @@ static WINAPI BOOL tt_HeapUnlock(HANDLE h)
 {
     xheap *x = xheap_lookup(h);
     if (!x) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (x->flags & 1 /* HEAP_NO_SERIALIZE */) return TRUE;
     if (__atomic_load_n(&x->owner, __ATOMIC_RELAXED) != pthread_self()) { tt_set_last_error(ERROR_NOT_OWNER); return FALSE; }
     if (--x->locks) return TRUE;
     xseg *dead_segs = x->dead_segs;
