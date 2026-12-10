@@ -978,7 +978,7 @@ public:
     {
         if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_POINTER;
         *ppenum = nullptr;
-        if (dwDirection != 1 /* DATADIR_GET */) return E_NOTIMPL;
+        if (dwDirection != 1 && dwDirection != 2 /* DATADIR_GET, DATADIR_SET */) return E_INVALIDARG;
         FORMATETC_s32 f = { cf_ida_, nullptr, 1 /* DVASPECT_CONTENT */, -1, 1 /* TYMED_HGLOBAL */ };
         std::vector<FORMATETC_s32> all{ f };
         tt::ScopedLock g(lock_);

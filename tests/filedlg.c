@@ -168,7 +168,7 @@ static void test_pidls_items(void)
     WCHAR path[MAX_PATH];
     CHECK(SHGetPathFromIDListW(p, path) && !_wcsicmp(path, dir));
     PIDLIST_ABSOLUTE q = ILClone(p);
-    CHECK(q && ILIsEqual(p, q) && ILFindLastID(q) == (PUITEMID_CHILD)q);
+    CHECK(q && ILIsEqual(p, q) && ILGetNext(ILFindLastID(q))->mkid.cb == 0);
     ILFree(q);
     CHECK(ILCreateFromPathW(L"C:\\no\\such\\dir") == NULL);
     CHECK(!SHGetPathFromIDListW(NULL, path));

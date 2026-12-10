@@ -62,8 +62,7 @@ struct IFileSystemBindData_s32 : tt::IUnknown {
 
 namespace tt_shell {
 
-constexpr HRESULT HR_FILE_NOT_FOUND = (HRESULT)0x80070002, HR_PATH_NOT_FOUND = (HRESULT)0x80070003,
-                  HR_CANCELLED = (HRESULT)0x800704C7;
+constexpr HRESULT HR_FILE_NOT_FOUND = (HRESULT)0x80070002, HR_CANCELLED = (HRESULT)0x800704C7;
 constexpr DWORD NO_ATTRS = 0xFFFFFFFFu, A_DIR = 0x10;
 enum : DWORD {
     SFGAO_CANCOPY = 1, SFGAO_CANMOVE = 2, SFGAO_CANLINK = 4, SFGAO_STORAGE = 8, SFGAO_CANRENAME = 0x10, SFGAO_CANDELETE = 0x20,
@@ -546,10 +545,7 @@ static HRESULT parse_path(const wstr &path, void *pbc, Pidl &out)
     if (bind_find_data(pbc, fd)) out = pidl_for_path(path, (fd.dwFileAttributes & A_DIR) != 0);
     else {
         DWORD fa = file_attrs(path);
-        if (fa == NO_ATTRS) {
-            DWORD e = last_error();
-            return e == 3 ? HR_PATH_NOT_FOUND : HR_FILE_NOT_FOUND;
-        }
+        if (fa == NO_ATTRS) return HR_FILE_NOT_FOUND;   /* for a missing folder on the way too */
         out = pidl_for_path(path);
     }
     return out.empty() ? E_INVALIDARG : S_OK;
@@ -918,6 +914,8 @@ public:
         if (!n) return E_INVALIDARG;
         Loc l = child(pidl);
         if (l.kind == Ns::Invalid) return E_INVALIDARG;
+        /* more than one item: the name that leads there from here is the whole path */
+        if (n > 2 && last_item(pidl) != pidl && (flags & SHGDN_FORPARSING)) flags &= ~SHGDN_INFOLDER;
         wstr s = last_name(l, n > 2 ? pidl : abs_.data(), flags);
         return dup_text(s, out) ? S_OK : E_OUTOFMEMORY;
     }
