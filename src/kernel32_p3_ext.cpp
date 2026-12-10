@@ -29,6 +29,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <map>
+#include <new>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -927,7 +928,8 @@ static WINAPI BOOL tt_BackupRead(HANDLE hfile, BYTE *buf, DWORD to_read, DWORD *
     if (!*ctx_ptr) {
         struct stat st{};
         if (fstat(fo->u.file.fd, &st) != 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-        ctx = new BackupStreamCtx{};
+        ctx = new (std::nothrow) BackupStreamCtx{};
+        if (!ctx) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         ctx->writing = false;
         ctx->total_file_size = (st.st_size > 0) ? (uint64_t)st.st_size : 0;
         ctx->refs = 2; /* 1 for registry, 1 for this call */
@@ -1054,7 +1056,8 @@ static WINAPI BOOL tt_BackupWrite(HANDLE hfile, BYTE *buf, DWORD to_write, DWORD
 
     BackupStreamCtx *ctx = nullptr;
     if (!*ctx_ptr) {
-        ctx = new BackupStreamCtx{};
+        ctx = new (std::nothrow) BackupStreamCtx{};
+        if (!ctx) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         ctx->writing = true;
         ctx->refs = 2; /* 1 for registry, 1 for this call */
         {
@@ -1725,7 +1728,12 @@ static WINAPI HRESULT tt_CreatePseudoConsole(DWORD size_coord, HANDLE input, HAN
         return (HRESULT)(0x80070000u | (tt_get_last_error() & 0xFFFFu));
     }
 
-    auto *pc = new PseudoConsoleObj{ HPCON_MAGIC, cols, rows, flags, din, dout };
+    auto *pc = new (std::nothrow) PseudoConsoleObj{ HPCON_MAGIC, cols, rows, flags, din, dout };
+    if (!pc) {
+        tt_handle_close(din);
+        tt_handle_close(dout);
+        return (HRESULT)0x8007000E;
+    }
     {
         tt::ScopedLock lk(g_hpcon_lock);
         g_hpcons.insert(pc);
@@ -1975,7 +1983,12 @@ static WINAPI BOOL tt_CreateUmsCompletionList(void **list_out)
     auto pCE = k32_fn<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>(&s_ce, "CreateEventW");
     HANDLE ev = pCE ? pCE(nullptr, TRUE, FALSE, nullptr) : nullptr;
     if (!ev) return FALSE;
-    auto *lst = new UmsCompletionList{};
+    auto *lst = new (std::nothrow) UmsCompletionList{};
+    if (!lst) {
+        tt_handle_close(ev);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     lst->event = ev;
     {
         tt::ScopedLock lk(g_ums_lock);
@@ -2069,7 +2082,12 @@ static WINAPI BOOL tt_CreateUmsThreadContext(void **ctx_out)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    auto *ctx = new UmsThreadCtx{};
+    auto *ctx = new (std::nothrow) UmsThreadCtx{};
+    if (!ctx) {
+        *ctx_out = nullptr;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
     {
         tt::ScopedLock lk(g_ums_lock);
         g_ums_ctxs.insert(ctx);
@@ -2861,7 +2879,11 @@ static WINAPI void *tt_I_ScRegisterDeviceNotification(HANDLE recipient, DEV_BROA
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    auto *n = new ScDevNotify{};
+    auto *n = new (std::nothrow) ScDevNotify{};
+    if (!n) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     n->magic = SC_DEVNOTIFY_MAGIC;
     n->recipient = recipient;
     n->flags = flags;

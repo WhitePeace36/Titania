@@ -19,6 +19,7 @@
 #include "com.h"
 #include "mf_d3d.h"
 #include "video_device_handles.h"
+#include <new>
 #include <pthread.h>
 #include <vector>
 
@@ -575,7 +576,9 @@ public:
             if (!tt_dxva2::probe_com_unk(rts[i])) return E_INVALIDARG;
             targets.push_back(rts[i]);
         }
-        *decoder = static_cast<tt_dxva2::IDirectXVideoDecoder_ *>(new tt_dxva2::VideoDecoder(this, g, vd, cfg, targets));
+        auto *d = new (std::nothrow) tt_dxva2::VideoDecoder(this, g, vd, cfg, targets);
+        if (!d) return E_OUTOFMEMORY;
+        *decoder = static_cast<tt_dxva2::IDirectXVideoDecoder_ *>(d);
         return S_OK;
     }
 };
@@ -658,8 +661,9 @@ public:
         memcpy(&vd, desc, sizeof(vd));
         if (!(g == DXVA2_VideoProcSoftwareDevice_) || !vd.SampleWidth || !vd.SampleHeight || !vd.Format)
             return E_INVALIDARG;
-        *proc = static_cast<tt_dxva2::IDirectXVideoProcessor_ *>(
-            new tt_dxva2::VideoProcessor(this, dev_, g, vd, rt, substreams));
+        auto *p = new (std::nothrow) tt_dxva2::VideoProcessor(this, dev_, g, vd, rt, substreams);
+        if (!p) return E_OUTOFMEMORY;
+        *proc = static_cast<tt_dxva2::IDirectXVideoProcessor_ *>(p);
         return S_OK;
     }
 };
@@ -768,7 +772,8 @@ static WINAPI HRESULT tt_DXVA2CreateDirect3DDeviceManager9(UINT *token, IDirect3
 {
     if (!token || !out) return E_POINTER;
     static const UINT seed = (UINT)(tt_qpc_100ns() / 10000) | 0x10000;   /* differs per process */
-    DeviceManager9 *m = new DeviceManager9(seed + __atomic_add_fetch(&next_token, 1, __ATOMIC_RELAXED));
+    DeviceManager9 *m = new (std::nothrow) DeviceManager9(seed + __atomic_add_fetch(&next_token, 1, __ATOMIC_RELAXED));
+    if (!m) { *out = nullptr; return E_OUTOFMEMORY; }
     *token = m->token;
     *out = m;
     return S_OK;
@@ -1179,7 +1184,12 @@ public:
         } else {
             if (!(*vp_guid == DXVA2_VideoProcSoftwareDevice_)) return E_INVALIDARG;
         }
-        *vp = new DxvahdVideoProcessor(this, sw_vp, max_streams);
+        auto *p = new (std::nothrow) DxvahdVideoProcessor(this, sw_vp, max_streams);
+        if (!p) {
+            if (has_plugin_ && cbs_.DestroyVideoProcessor && sw_vp) cbs_.DestroyVideoProcessor(sw_vp);
+            return E_OUTOFMEMORY;
+        }
+        *vp = p;
         return S_OK;
     }
 };
@@ -1482,7 +1492,13 @@ static WINAPI HRESULT tt_DXVAHD_CreateDevice(tt::IUnknown *d3d_dev, const DXVAHD
         hr = cbs.CreateDevice(d, &sw_dev);
         if (hr < 0) { tt_d3d::unk(d)->Release(); return hr; }
     }
-    *out = new DxvahdDevice((tt::IUnknown *)d, *desc, usage, plugin != nullptr, cbs, sw_dev);
+    auto *dev = new (std::nothrow) DxvahdDevice((tt::IUnknown *)d, *desc, usage, plugin != nullptr, cbs, sw_dev);
+    if (!dev) {
+        if (plugin && cbs.DestroyDevice && sw_dev) cbs.DestroyDevice(sw_dev);
+        tt_d3d::unk(d)->Release();
+        return E_OUTOFMEMORY;
+    }
+    *out = dev;
     return S_OK;
 }
 

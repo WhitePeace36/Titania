@@ -21,6 +21,7 @@
 #include <time.h>
 #include <deque>
 #include <map>
+#include <new>
 #include <vector>
 
 using namespace tt_mfattr;
@@ -681,7 +682,8 @@ public:
     {
         if (!type || !out) return E_POINTER;
         *out = nullptr;
-        StreamConfig *c = new StreamConfig;
+        StreamConfig *c = new (std::nothrow) StreamConfig;
+        if (!c) return E_OUTOFMEMORY;
         HRESULT hr = c->SetMediaType(type);
         if (hr < 0) { c->Release(); return hr; }
         *out = c;
@@ -722,7 +724,9 @@ public:
     HRESULT WINAPI CreateMutualExclusion(IMFASFMutualExclusion_ **out) override
     {
         if (!out) return E_POINTER;
-        *out = new MutualExclusion;
+        MutualExclusion *m = new (std::nothrow) MutualExclusion;
+        if (!m) { *out = nullptr; return E_OUTOFMEMORY; }
+        *out = m;
         return S_OK;
     }
     HRESULT WINAPI GetStreamPrioritization(IMFASFStreamPrioritization_ **out) override
@@ -754,7 +758,9 @@ public:
     HRESULT WINAPI CreateStreamPrioritization(IMFASFStreamPrioritization_ **out) override
     {
         if (!out) return E_POINTER;
-        *out = new StreamPrioritization;
+        StreamPrioritization *sp = new (std::nothrow) StreamPrioritization;
+        if (!sp) { *out = nullptr; return E_OUTOFMEMORY; }
+        *out = sp;
         return S_OK;
     }
     HRESULT WINAPI Clone(IMFASFProfile_ **out) override
@@ -2543,7 +2549,8 @@ public:
     HRESULT WINAPI BeginRead(BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
     {
         if (!cb) return E_INVALIDARG;
-        ReadResult *rr = new ReadResult;
+        ReadResult *rr = new (std::nothrow) ReadResult;
+        if (!rr) return E_OUTOFMEMORY;
         HRESULT read_hr = Read(buf, n, &rr->got);
         IMFAsyncResult_ *r = nullptr;
         HRESULT hr = tt_mf_create_async_result(rr, cb, state, &r);
@@ -2884,7 +2891,8 @@ public:
         ObjRef<IMFPresentationClock_> *next = nullptr;
         if (clock) {
             clock->AddRef();   /* guest AddRef strictly outside lock_ */
-            next = new ObjRef<IMFPresentationClock_>(clock);
+            next = new (std::nothrow) ObjRef<IMFPresentationClock_>(clock);
+            if (!next) { clock->Release(); return E_OUTOFMEMORY; }
             next->grab();      /* local ref across AddClockStateSink */
         }
         ObjRef<IMFPresentationClock_> *old = nullptr;
@@ -3150,7 +3158,8 @@ HRESULT tt_mfx_create_asf_sink_for_types(IMFByteStream_ *bs, IMFMediaType_ *vide
     WORD num = 1;
     for (IMFMediaType_ *t : { video, audio }) {
         if (!t || hr < 0) continue;
-        StreamConfig *c = new StreamConfig;
+        StreamConfig *c = new (std::nothrow) StreamConfig;
+        if (!c) return E_OUTOFMEMORY;
         hr = c->SetMediaType(t);
         c->set_number_unchecked(num++);
         if (hr >= 0) hr = p->add_stream(c);
@@ -3169,13 +3178,17 @@ HRESULT tt_mfx_create_asf_sink_for_types(IMFByteStream_ *bs, IMFMediaType_ *vide
 static WINAPI HRESULT tt_MFCreateASFContentInfo(IMFASFContentInfo_ **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = new ContentInfo;
+    ContentInfo *ci = new (std::nothrow) ContentInfo;
+    if (!ci) { *out = nullptr; return E_OUTOFMEMORY; }
+    *out = ci;
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateASFProfile(IMFASFProfile_ **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = new Profile;
+    Profile *p = new (std::nothrow) Profile;
+    if (!p) { *out = nullptr; return E_OUTOFMEMORY; }
+    *out = p;
     return S_OK;
 }
 /* every stream of the descriptor becomes a stream config (number: the stream identifier when it is a free
@@ -3184,7 +3197,8 @@ static WINAPI HRESULT tt_MFCreateASFProfileFromPresentationDescriptor(IMFPresent
 {
     if (!pd || !out) return E_INVALIDARG;
     *out = nullptr;
-    Profile *p = new Profile;
+    Profile *p = new (std::nothrow) Profile;
+    if (!p) return E_OUTOFMEMORY;
     HRESULT hr = pd->CopyAllItems(p);
     DWORD n = 0;
     if (hr >= 0) hr = pd->GetStreamDescriptorCount(&n);
@@ -3212,11 +3226,15 @@ static WINAPI HRESULT tt_MFCreateASFProfileFromPresentationDescriptor(IMFPresent
         StreamConfig *c = nullptr;
         if (hr >= 0) {
             used[num] = true;
-            c = new StreamConfig;
-            hr = sd->CopyAllItems(c);
-            if (hr >= 0) hr = c->SetMediaType(t);
-            c->set_number_unchecked(num);
-            if (hr >= 0) { hr = p->add_stream(c); c = nullptr; }
+            c = new (std::nothrow) StreamConfig;
+            if (!c) {
+                hr = E_OUTOFMEMORY;
+            } else {
+                hr = sd->CopyAllItems(c);
+                if (hr >= 0) hr = c->SetMediaType(t);
+                c->set_number_unchecked(num);
+                if (hr >= 0) { hr = p->add_stream(c); c = nullptr; }
+            }
         }
         if (c) c->Release();
         if (t) t->Release();
@@ -3241,25 +3259,33 @@ static WINAPI HRESULT tt_MFCreatePresentationDescriptorFromASFProfile(IMFASFProf
 static WINAPI HRESULT tt_MFCreateASFSplitter(IMFASFSplitter_ **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = new Splitter;
+    Splitter *s = new (std::nothrow) Splitter;
+    if (!s) { *out = nullptr; return E_OUTOFMEMORY; }
+    *out = s;
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateASFMultiplexer(IMFASFMultiplexer_ **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = new Multiplexer;
+    Multiplexer *m = new (std::nothrow) Multiplexer;
+    if (!m) { *out = nullptr; return E_OUTOFMEMORY; }
+    *out = m;
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateASFIndexer(IMFASFIndexer_ **out)
 {
     if (!out) return E_INVALIDARG;
-    *out = new Indexer;
+    Indexer *ix = new (std::nothrow) Indexer;
+    if (!ix) { *out = nullptr; return E_OUTOFMEMORY; }
+    *out = ix;
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateASFIndexerByteStream(IMFByteStream_ *content, QWORD index_offset, IMFByteStream_ **out)
 {
     if (!content || !out) return E_INVALIDARG;
-    *out = new IndexerByteStream(content, index_offset);
+    IndexerByteStream *ibs = new (std::nothrow) IndexerByteStream(content, index_offset);
+    if (!ibs) { *out = nullptr; return E_OUTOFMEMORY; }
+    *out = ibs;
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateASFStreamSelector(IMFASFProfile_ *profile, IMFASFStreamSelector_ **out)
@@ -3269,7 +3295,8 @@ static WINAPI HRESULT tt_MFCreateASFStreamSelector(IMFASFProfile_ *profile, IMFA
     Profile *p = nullptr;
     HRESULT hr = copy_profile(profile, &p);
     if (hr < 0) return hr;
-    StreamSelector *s = new StreamSelector;
+    StreamSelector *s = new (std::nothrow) StreamSelector;
+    if (!s) { p->Release(); return E_OUTOFMEMORY; }
     hr = s->init(p);
     p->Release();
     if (hr < 0) { s->Release(); return hr; }
@@ -3303,7 +3330,9 @@ static WINAPI HRESULT tt_MFCreateASFMediaSinkActivate(const WCHAR *file, IMFASFC
     Profile *p = nullptr;
     HRESULT hr = profile_of(ci, &p);
     if (hr < 0) return hr;
-    *out = new AsfSinkActivate(std::move(path), nullptr, p, false);
+    AsfSinkActivate *a = new (std::nothrow) AsfSinkActivate(std::move(path), nullptr, p, false);
+    if (!a) { if (p) p->Release(); return E_OUTOFMEMORY; }
+    *out = a;
     return S_OK;
 }
 static WINAPI HRESULT tt_MFCreateASFStreamingMediaSinkActivate(IMFActivate_ *bs_activate, IMFASFContentInfo_ *ci, IMFActivate_ **out)
@@ -3313,7 +3342,9 @@ static WINAPI HRESULT tt_MFCreateASFStreamingMediaSinkActivate(IMFActivate_ *bs_
     Profile *p = nullptr;
     HRESULT hr = profile_of(ci, &p);
     if (hr < 0) return hr;
-    *out = new AsfSinkActivate({}, bs_activate, p, true);
+    AsfSinkActivate *a = new (std::nothrow) AsfSinkActivate({}, bs_activate, p, true);
+    if (!a) { if (p) p->Release(); return E_OUTOFMEMORY; }
+    *out = a;
     return S_OK;
 }
 

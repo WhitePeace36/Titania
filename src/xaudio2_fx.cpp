@@ -1,5 +1,6 @@
 /* xaudio2_fx.cpp: the builtin XAPOs, xapofx, X3DAudio and the exports (split from xaudio2.cpp) */
 #include "xaudio2_internal.h"
+#include <new>
 
 namespace tt_xa2 {
 
@@ -98,7 +99,7 @@ public:
         if (!out) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IXAPOParameters) { *out = static_cast<IXAPOParameters *>(new XapoParams<VolumeMeter>(this)); return S_OK; }
+        if (*piid == IID_IXAPOParameters) { auto *p = new (std::nothrow) XapoParams<VolumeMeter>(this); if (!p) { *out = nullptr; return E_OUTOFMEMORY; } *out = static_cast<IXAPOParameters *>(p); return S_OK; }
         return qi(*piid, out, { &IID_IXAPO });
     }
     void locked() { tt::ScopedLock l(lock_); memset(peak_, 0, sizeof peak_); memset(rms_, 0, sizeof rms_); }
@@ -180,7 +181,7 @@ public:
         if (!out) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IXAPOParameters) { *out = static_cast<IXAPOParameters *>(new XapoParams<Reverb>(this)); return S_OK; }
+        if (*piid == IID_IXAPOParameters) { auto *p = new (std::nothrow) XapoParams<Reverb>(this); if (!p) { *out = nullptr; return E_OUTOFMEMORY; } *out = static_cast<IXAPOParameters *>(p); return S_OK; }
         return qi(*piid, out, { &IID_IXAPO });
     }
     void locked()
@@ -270,7 +271,7 @@ public:
         if (!out) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IXAPOParameters) { *out = static_cast<IXAPOParameters *>(new XapoParams<D>(static_cast<D *>(this))); return S_OK; }
+        if (*piid == IID_IXAPOParameters) { auto *p = new (std::nothrow) XapoParams<D>(static_cast<D *>(this)); if (!p) { *out = nullptr; return E_OUTOFMEMORY; } *out = static_cast<IXAPOParameters *>(p); return S_OK; }
         return this->qi(*piid, out, { &IID_IXAPO });
     }
     void set_params(const void *p, UINT32 n)
@@ -666,13 +667,17 @@ static WINAPI HRESULT tt_XAudio2CreateWithVersionInfo(IXAudio2 **out, UINT32 fla
 static WINAPI HRESULT tt_CreateAudioVolumeMeter(tt::IUnknown **out)
 {
     if (!out) return E_POINTER;
-    *out = new VolumeMeter(CLSID_AudioVolumeMeter_29);
+    auto *p = new (std::nothrow) VolumeMeter(CLSID_AudioVolumeMeter_29);
+    if (!p) { *out = nullptr; return E_OUTOFMEMORY; }
+    *out = p;
     return S_OK;
 }
 static WINAPI HRESULT tt_CreateAudioReverb(tt::IUnknown **out)
 {
     if (!out) return E_POINTER;
-    *out = new Reverb(CLSID_AudioReverb_29);
+    auto *p = new (std::nothrow) Reverb(CLSID_AudioReverb_29);
+    if (!p) { *out = nullptr; return E_OUTOFMEMORY; }
+    *out = p;
     return S_OK;
 }
 /* CreateFX of xaudio2_8/2_9: the xapofx effects and the 2.9 AudioVolumeMeter/AudioReverb by their CLSIDs. The

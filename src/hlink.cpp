@@ -10,6 +10,7 @@
 #include "com_moniker.h"
 #include <cstring>
 #include <memory>
+#include <new>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -565,7 +566,9 @@ public:
             return S_OK;
         }
         if (*piid == IID_IPersist_hl || *piid == IID_IPersistStream_hl) {
-            *out = new StdHlinkPersist(this);
+            StdHlinkPersist *p = new (std::nothrow) StdHlinkPersist(this);
+            if (!p) { *out = nullptr; return E_OUTOFMEMORY; }
+            *out = p;
             return S_OK;
         }
         *out = nullptr;
@@ -1265,7 +1268,9 @@ public:
         std::vector<std::pair<ULONG, std::u16string>> copy;
         copy.reserve(items_.size());
         for (const auto &e : items_) copy.emplace_back(e.hlid, e.friendly);
-        *ppienumhlitem = new EnumHlItemObj(std::move(copy), pos_);
+        auto *e = new (std::nothrow) EnumHlItemObj(std::move(copy), pos_);
+        if (!e) { *ppienumhlitem = nullptr; return E_OUTOFMEMORY; }
+        *ppienumhlitem = e;
         return S_OK;
     }
 };
@@ -1511,7 +1516,9 @@ public:
             }
             out.emplace_back(p.hlid, std::move(s));
         }
-        *ppienumhlitem = new EnumHlItemObj(std::move(out));
+        auto *e = new (std::nothrow) EnumHlItemObj(std::move(out));
+        if (!e) { *ppienumhlitem = nullptr; return E_OUTOFMEMORY; }
+        *ppienumhlitem = e;
         return S_OK;
     }
 
@@ -1559,7 +1566,8 @@ public:
         if (!ppiunkObj || !tt_mem_writable(ppiunkObj, sizeof(tt::IUnknown *))) return E_POINTER;
         *ppiunkObj = nullptr;
         if (piunkOuter) return CLASS_E_NOAGG_;
-        StdHlinkBrowseContext *c = new StdHlinkBrowseContext();
+        StdHlinkBrowseContext *c = new (std::nothrow) StdHlinkBrowseContext();
+        if (!c) return E_OUTOFMEMORY;
         pthread_mutex_lock(&lock_);
         c->has_bwinfo_ = has_bwinfo_;
         c->bwinfo_ = bwinfo_;
@@ -1851,7 +1859,8 @@ static WINAPI HRESULT tt_HlinkCreateFromMoniker(ttcom::IMoniker *pimkTrgt, const
     GUID iid;
     memcpy(&iid, riid, sizeof iid);
 
-    StdHlink *hl = new StdHlink();
+    StdHlink *hl = new (std::nothrow) StdHlink();
+    if (!hl) return E_OUTOFMEMORY;
     HRESULT hr = hl->SetMonikerReference(HLINKSETF_TARGET_ | HLINKSETF_LOCATION_, pimkTrgt, pwzLocation);
     if (SUCCEEDED(hr) && pwzFriendlyName) hr = hl->SetFriendlyName(pwzFriendlyName);
     if (SUCCEEDED(hr) && pihlsite) hr = hl->SetHlinkSite(pihlsite, dwSiteData);
@@ -1897,7 +1906,8 @@ static WINAPI HRESULT tt_HlinkCreateFromString(const WCHAR *pwzTarget, const WCH
         has_loc = true;
     }
 
-    StdHlink *hl = new StdHlink();
+    StdHlink *hl = new (std::nothrow) StdHlink();
+    if (!hl) return E_OUTOFMEMORY;
     HRESULT hr = hl->SetStringReference(HLINKSETF_TARGET_ | HLINKSETF_LOCATION_,
                                         has_tgt ? (const WCHAR *)tgt_s.c_str() : nullptr,
                                         has_loc ? (const WCHAR *)loc_s.c_str() : nullptr);
@@ -2286,7 +2296,8 @@ static WINAPI HRESULT tt_HlinkCreateExtensionServices(const WCHAR *pwzAdditional
     memcpy(&iid, riid, sizeof iid);
     if (piunkOuter && !(iid == IID_IUnknown)) return E_INVALIDARG_;
 
-    ExtensionServicesObj *obj = new ExtensionServicesObj(piunkOuter);
+    ExtensionServicesObj *obj = new (std::nothrow) ExtensionServicesObj(piunkOuter);
+    if (!obj) return E_OUTOFMEMORY;
     HRESULT hr = obj->set_headers(pwzAdditionalHeaders);
     if (SUCCEEDED(hr)) hr = obj->set_auth(phwnd, pszUsername, pszPassword);
     if (FAILED(hr)) {
@@ -2702,9 +2713,10 @@ static WINAPI HRESULT tt_hlink_DllGetClassObject(const GUID *rclsid, const GUID 
     memcpy(&iid, riid, sizeof iid);
 
     HlinkClassFactory *cf = nullptr;
-    if (clsid == CLSID_StdHlink_) cf = new HlinkClassFactory(make_std_hlink);
-    else if (clsid == CLSID_StdHlinkBrowseCtx_) cf = new HlinkClassFactory(make_std_browse_ctx);
+    if (clsid == CLSID_StdHlink_) cf = new (std::nothrow) HlinkClassFactory(make_std_hlink);
+    else if (clsid == CLSID_StdHlinkBrowseCtx_) cf = new (std::nothrow) HlinkClassFactory(make_std_browse_ctx);
     else return CLASS_E_CLASSNOTAVAIL_;
+    if (!cf) return E_OUTOFMEMORY;
 
     HRESULT hr = cf->QueryInterface(iid, ppv);
     cf->Release();

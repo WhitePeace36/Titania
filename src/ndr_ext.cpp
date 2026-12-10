@@ -13,6 +13,7 @@
  */
 #include "ndr_engine.h"
 #include "orpc.h"
+#include <new>
 #include <pthread.h>
 #include <string.h>
 #include <unordered_map>
@@ -684,7 +685,8 @@ static WINAPI void tt_NdrXmitOrRepAsFree(MIDL_STUB_MESSAGE_ *m, unsigned char *m
 static WINAPI void *tt_NdrFullPointerXlatInit(ULONG num_ptrs, ULONG xlat_side)
 {
     (void)num_ptrs;
-    FullPtrXlatImpl *t = new FullPtrXlatImpl;
+    FullPtrXlatImpl *t = new (std::nothrow) FullPtrXlatImpl;
+    if (!t) return nullptr;
     t->ref_to_ptr_table = &t->by_id;
     t->ptr_to_ref_table = &t->by_ptr;
     t->next_ref_id = 1;
@@ -894,7 +896,8 @@ static WINAPI NDR_SCONTEXT_ *tt_NdrServerContextNewUnmarshall(MIDL_STUB_MESSAGE_
 static WINAPI LONG tt_MesEncodeIncrementalHandleCreate(void *state, MIDL_ES_ALLOC_ alloc_fn, MIDL_ES_WRITE_ write_fn, void **phandle)
 {
     if (!phandle || !alloc_fn || !write_fn) return RPC_S_INVALID_ARG;
-    MesHandle *h = new MesHandle{};
+    MesHandle *h = new (std::nothrow) MesHandle{};
+    if (!h) { *phandle = nullptr; return RPC_S_OUT_OF_MEMORY; }
     h->magic = MES_MAGIC;
     h->style = MES_INCREMENTAL_HANDLE_;
     h->opcode = MES_ENCODE_;
@@ -908,7 +911,8 @@ static WINAPI LONG tt_MesEncodeIncrementalHandleCreate(void *state, MIDL_ES_ALLO
 static WINAPI LONG tt_MesDecodeIncrementalHandleCreate(void *state, MIDL_ES_READ_ read_fn, void **phandle)
 {
     if (!phandle || !read_fn) return RPC_S_INVALID_ARG;
-    MesHandle *h = new MesHandle{};
+    MesHandle *h = new (std::nothrow) MesHandle{};
+    if (!h) { *phandle = nullptr; return RPC_S_OUT_OF_MEMORY; }
     h->magic = MES_MAGIC;
     h->style = MES_INCREMENTAL_HANDLE_;
     h->opcode = MES_DECODE_;
@@ -935,7 +939,8 @@ static WINAPI LONG tt_MesIncrementalHandleReset(void *handle, void *state, MIDL_
 static WINAPI LONG tt_MesEncodeFixedBufferHandleCreate(char *buf, ULONG buf_size, ULONG *encoded_size, void **phandle)
 {
     if (!phandle || !buf || !encoded_size || ((uintptr_t)buf & 7u) || buf_size < 16) return RPC_S_INVALID_ARG;
-    MesHandle *h = new MesHandle{};
+    MesHandle *h = new (std::nothrow) MesHandle{};
+    if (!h) { *phandle = nullptr; return RPC_S_OUT_OF_MEMORY; }
     h->magic = MES_MAGIC;
     h->style = MES_FIXED_BUFFER_HANDLE_;
     h->opcode = MES_ENCODE_;
@@ -950,7 +955,8 @@ static WINAPI LONG tt_MesEncodeFixedBufferHandleCreate(char *buf, ULONG buf_size
 static WINAPI LONG tt_MesEncodeDynBufferHandleCreate(char **pbuf, ULONG *encoded_size, void **phandle)
 {
     if (!phandle || !pbuf || !encoded_size) return RPC_S_INVALID_ARG;
-    MesHandle *h = new MesHandle{};
+    MesHandle *h = new (std::nothrow) MesHandle{};
+    if (!h) { *phandle = nullptr; return RPC_S_OUT_OF_MEMORY; }
     h->magic = MES_MAGIC;
     h->style = MES_DYNAMIC_BUFFER_HANDLE_;
     h->opcode = MES_ENCODE_;
@@ -964,7 +970,8 @@ static WINAPI LONG tt_MesEncodeDynBufferHandleCreate(char **pbuf, ULONG *encoded
 static WINAPI LONG tt_MesDecodeBufferHandleCreate(char *buf, ULONG buf_size, void **phandle)
 {
     if (!phandle || !buf || ((uintptr_t)buf & 7u)) return RPC_S_INVALID_ARG;
-    MesHandle *h = new MesHandle{};
+    MesHandle *h = new (std::nothrow) MesHandle{};
+    if (!h) { *phandle = nullptr; return RPC_S_OUT_OF_MEMORY; }
     h->magic = MES_MAGIC;
     h->style = MES_FIXED_BUFFER_HANDLE_;
     h->opcode = MES_DECODE_;

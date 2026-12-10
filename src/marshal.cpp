@@ -15,6 +15,7 @@
 #include "istream.h"
 #include "orpc.h"
 #include "com_server.h"
+#include <new>
 #include <pthread.h>
 #include <string>
 #include <unistd.h>
@@ -641,7 +642,8 @@ struct FtmMarshal final : IMarshal_ {
     {
         if (!st || !pv) return E_INVALIDARG;
         if (ctx != MSHCTX_INPROC && ctx != MSHCTX_CROSSCTX) {
-            StdMarshal *std = new StdMarshal(nullptr);
+            StdMarshal *std = new (std::nothrow) StdMarshal(nullptr);
+            if (!std) return E_OUTOFMEMORY;
             HRESULT hr = std->MarshalInterface(st, iid, pv, ctx, pvctx, flags);
             std->Release();
             return hr;
@@ -989,7 +991,8 @@ public:
         *proxy = nullptr; *ppv = nullptr;
         void *const *vtbl = ole32_std_iid_vtbl(iid);
         if (!vtbl) return E_NOINTERFACE;
-        Ole32ProxyBuffer *p = new Ole32ProxyBuffer(outer, iid, vtbl);
+        Ole32ProxyBuffer *p = new (std::nothrow) Ole32ProxyBuffer(outer, iid, vtbl);
+        if (!p) return E_OUTOFMEMORY;
         *proxy = static_cast<IRpcProxyBuffer_m *>(p);
         *ppv = &p->iface;
         p->ctrl()->AddRef();
@@ -1005,7 +1008,9 @@ public:
             HRESULT hr = server->QueryInterface(iid, (void **)&obj);
             if (hr < 0) return hr;
         }
-        *stub = static_cast<IRpcStubBuffer_m *>(new Ole32StubBuffer(iid, obj));
+        auto *s = new (std::nothrow) Ole32StubBuffer(iid, obj);
+        if (!s) { if (obj) obj->Release(); return E_OUTOFMEMORY; }
+        *stub = static_cast<IRpcStubBuffer_m *>(s);
         return S_OK;
     }
 };
@@ -1103,7 +1108,9 @@ static WINAPI HRESULT tt_CoGetStandardMarshal(const GUID *iid, tt::IUnknown *unk
     if (!out) return E_INVALIDARG;
     *out = nullptr;
     if (!iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
-    *out = new StdMarshal(unk);
+    StdMarshal *m = new (std::nothrow) StdMarshal(unk);
+    if (!m) return E_OUTOFMEMORY;
+    *out = m;
     return S_OK;
 }
 static WINAPI HRESULT tt_CoCreateFreeThreadedMarshaler(tt::IUnknown *outer, tt::IUnknown **out)

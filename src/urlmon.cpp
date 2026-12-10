@@ -22,6 +22,7 @@
 #include "com_moniker.h"
 #include <map>
 #include <memory>
+#include <new>
 #include <pthread.h>
 #include <stddef.h>
 #include <string>
@@ -2330,7 +2331,9 @@ public:
         std::vector<std::u16string> copy = items_;
         size_t p = pos_;
         pthread_mutex_unlock(&lock_);
-        *ppenum = new StringEnum(std::move(copy), p);
+        auto *e = new (std::nothrow) StringEnum(std::move(copy), p);
+        if (!e) { *ppenum = nullptr; return E_OUTOFMEMORY_; }
+        *ppenum = e;
         return S_OK;
     }
 };
@@ -2507,7 +2510,9 @@ public:
         pthread_mutex_lock(&lock_);
         for (const auto &m : mappings_) if (m.zone == dwZone) list.push_back(m.pat);
         pthread_mutex_unlock(&lock_);
-        *ppenumString = new StringEnum(std::move(list));
+        auto *e = new (std::nothrow) StringEnum(std::move(list));
+        if (!e) return E_OUTOFMEMORY_;
+        *ppenumString = e;
         return S_OK;
     }
     HRESULT WINAPI ProcessUrlActionEx(const WCHAR *pwszUrl, DWORD dwAction, BYTE *pPolicy, DWORD cbPolicy,
@@ -3118,7 +3123,13 @@ public:
             for (auto &f : copy) if (f.ptd) tt_heap_free(f.ptd);
             return err;
         }
-        *ppenum = new FormatEnumerator(std::move(copy), p);
+        auto *e = new (std::nothrow) FormatEnumerator(std::move(copy), p);
+        if (!e) {
+            for (auto &f : copy) if (f.ptd) tt_heap_free(f.ptd);
+            *ppenum = nullptr;
+            return E_OUTOFMEMORY_;
+        }
+        *ppenum = e;
         return S_OK;
     }
 };
@@ -3385,7 +3396,12 @@ public:
             /* Notify registered IBindStatusCallback strictly outside any locks */
             IBindStatusCallback_ *bsc = get_bsc_from_bc(pbc);
             if (bsc) {
-                SimpleBinding *bind = new SimpleBinding();
+                SimpleBinding *bind = new (std::nothrow) SimpleBinding();
+                if (!bind) {
+                    bsc->Release();
+                    stm->Release();
+                    return E_OUTOFMEMORY_;
+                }
                 HRESULT sh = bsc->OnStartBinding(0, bind);
                 if (FAILED(sh) || bind->is_aborted()) {
                     HRESULT err = FAILED(sh) ? sh : (HRESULT)0x80004004 /* E_ABORT */;
@@ -3435,7 +3451,11 @@ public:
             IBindStatusCallback_ *bsc = get_bsc_from_bc(pbc);
             SimpleBinding *bind = nullptr;
             if (bsc) {
-                bind = new SimpleBinding();
+                bind = new (std::nothrow) SimpleBinding();
+                if (!bind) {
+                    bsc->Release();
+                    return E_OUTOFMEMORY_;
+                }
                 HRESULT sh = bsc->OnStartBinding(0, bind);
                 if (FAILED(sh) || bind->is_aborted()) {
                     HRESULT err = FAILED(sh) ? sh : (HRESULT)0x80004004;
@@ -4014,7 +4034,9 @@ static WINAPI HRESULT tt_CreateUri(const WCHAR *pwzURI, DWORD dwFlags, ULONG_PTR
     ParsedUri u;
     HRESULT hr = parse_uri(s, dwFlags, u);
     if (FAILED(hr)) return hr;
-    *ppURI = new UriObj(std::move(u));
+    auto *obj = new (std::nothrow) UriObj(std::move(u));
+    if (!obj) return E_OUTOFMEMORY_;
+    *ppURI = obj;
     return S_OK;
 }
 
@@ -4064,7 +4086,9 @@ static WINAPI HRESULT tt_CreateIUriBuilder(IUri_ *pIUri, DWORD dwFlags, ULONG_PT
     if (!ppIUriBuilder || !tt_mem_writable(ppIUriBuilder, sizeof(IUriBuilder_ *))) return E_INVALIDARG_;
     *ppIUriBuilder = nullptr;
     if (dwFlags != 0 || dwReserved != 0) return E_INVALIDARG_;
-    *ppIUriBuilder = new UriBuilderObj(pIUri);
+    auto *obj = new (std::nothrow) UriBuilderObj(pIUri);
+    if (!obj) return E_OUTOFMEMORY_;
+    *ppIUriBuilder = obj;
     return S_OK;
 }
 
@@ -4076,7 +4100,9 @@ static WINAPI HRESULT tt_CoInternetCreateSecurityManager(tt::IUnknown *pSP, IInt
     if (!ppSM || !tt_mem_writable(ppSM, sizeof(IInternetSecurityManager_ *))) return E_INVALIDARG_;
     *ppSM = nullptr;
     if (dwReserved != 0) return E_INVALIDARG_;
-    *ppSM = new SecurityManager();
+    auto *obj = new (std::nothrow) SecurityManager();
+    if (!obj) return E_OUTOFMEMORY_;
+    *ppSM = obj;
     return S_OK;
 }
 
@@ -4086,7 +4112,9 @@ static WINAPI HRESULT tt_CoInternetCreateZoneManager(tt::IUnknown *pSP, IInterne
     if (!ppZM || !tt_mem_writable(ppZM, sizeof(IInternetZoneManager_ *))) return E_INVALIDARG_;
     *ppZM = nullptr;
     if (dwReserved != 0) return E_INVALIDARG_;
-    *ppZM = new ZoneManager();
+    auto *obj = new (std::nothrow) ZoneManager();
+    if (!obj) return E_OUTOFMEMORY_;
+    *ppZM = obj;
     return S_OK;
 }
 
@@ -4591,7 +4619,13 @@ static WINAPI HRESULT tt_CreateFormatEnumerator(UINT cfmtetc, FORMATETC_ *rgfmte
         }
         items.push_back(f);
     }
-    *ppenumfmtetc = new FormatEnumerator(std::move(items));
+    auto *e = new (std::nothrow) FormatEnumerator(std::move(items));
+    if (!e) {
+        for (auto &it : items) if (it.ptd) tt_heap_free(it.ptd);
+        *ppenumfmtetc = nullptr;
+        return E_OUTOFMEMORY_;
+    }
+    *ppenumfmtetc = e;
     return S_OK;
 }
 

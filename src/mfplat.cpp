@@ -13,6 +13,7 @@
 #include "istream.h"
 #include <pthread.h>
 #include <math.h>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -259,7 +260,8 @@ public:
                 if (need > SIZE_MAX) return E_OUTOFMEMORY;
                 uint8_t *raw = (uint8_t *)calloc(1, (size_t)need);
                 if (!raw) return E_OUTOFMEMORY;
-                IMFMediaBuffer_ *b = new MemoryBuffer(raw, total, 15);
+                IMFMediaBuffer_ *b = new (std::nothrow) MemoryBuffer(raw, total, 15);
+                if (!b) { free(raw); return E_OUTOFMEMORY; }
                 HRESULT hr = CopyToBuffer(b);
                 if (hr < 0) { drop.push_back(b); res = hr; }
                 else {
@@ -387,14 +389,15 @@ HRESULT tt_mf_create_media_type(IMFMediaType_ **out) { if (!out) return E_POINTE
 HRESULT tt_mf_create_sample(IMFSample_ **out) { if (!out) return E_POINTER; *out = new Sample; return S_OK; }
 HRESULT tt_mf_create_memory_buffer(DWORD max, IMFMediaBuffer_ **out) { return create_memory_buffer(max, 15, out); }
 
-static WINAPI HRESULT tt_MFCreateAttributes(IMFAttributes_ **out, UINT size) { (void)size; if (!out) return E_POINTER; *out = new AttributeStore; return S_OK; }
+static WINAPI HRESULT tt_MFCreateAttributes(IMFAttributes_ **out, UINT size) { (void)size; if (!out) return E_POINTER; AttributeStore *a = new (std::nothrow) AttributeStore; if (!a) { *out = nullptr; return E_OUTOFMEMORY; } *out = a; return S_OK; }
 static WINAPI HRESULT tt_MFCreateMediaType(IMFMediaType_ **out) { return tt_mf_create_media_type(out); }
 static WINAPI HRESULT tt_MFCreateSample(IMFSample_ **out) { return tt_mf_create_sample(out); }
 static WINAPI HRESULT tt_MFCreateMemoryBuffer(DWORD max, IMFMediaBuffer_ **out) { return tt_mf_create_memory_buffer(max, out); }
 static WINAPI HRESULT tt_MFCreateTrackedSample(IMFTrackedSample_ **out)
 {
     if (!out) return E_POINTER;
-    Sample *s = new Sample;
+    Sample *s = new (std::nothrow) Sample;
+    if (!s) { *out = nullptr; return E_OUTOFMEMORY; }
     s->tracked_ = true;
     *out = &s->tracked_iface_;
     return S_OK;
@@ -617,7 +620,7 @@ static WINAPI HRESULT tt_MFCreateMediaEvent(MediaEventType type, const GUID *ext
     static const GUID null = {};
     return tt_mf_create_media_event(type, ext ? *ext : null, status, value, out);
 }
-static WINAPI HRESULT tt_MFCreateEventQueue(IMFMediaEventQueue_ **out) { if (!out) return E_INVALIDARG; *out = new EventQueue; return S_OK; }
+static WINAPI HRESULT tt_MFCreateEventQueue(IMFMediaEventQueue_ **out) { if (!out) return E_INVALIDARG; EventQueue *q = new (std::nothrow) EventQueue; if (!q) { *out = nullptr; return E_OUTOFMEMORY; } *out = q; return S_OK; }
 HRESULT tt_mf_create_event_queue(IMFMediaEventQueue_ **out) { return tt_MFCreateEventQueue(out); }
 HRESULT tt_mf_create_attributes(IMFAttributes_ **out) { return tt_MFCreateAttributes(out, 0); }
 HRESULT tt_mf_create_async_result(tt::IUnknown *obj, IMFAsyncCallback_ *cb, tt::IUnknown *state, IMFAsyncResult_ **out) { return tt_MFCreateAsyncResult(obj, cb, state, out); }
@@ -902,7 +905,9 @@ static WINAPI HRESULT tt_MFCreateLegacyMediaBufferOnMFMediaBuffer(IMFSample_ *sa
     DWORD max = 0;
     buf->GetMaxLength(&max);
     if (offset > max) return E_INVALIDARG;
-    *out = new LegacyBuffer(buf, offset);
+    LegacyBuffer *lb = new (std::nothrow) LegacyBuffer(buf, offset);
+    if (!lb) { *out = nullptr; return E_OUTOFMEMORY; }
+    *out = lb;
     return S_OK;
 }
 
@@ -995,7 +1000,9 @@ static WINAPI HRESULT tt_MFCreateMediaBufferWrapper(IMFMediaBuffer_ *buf, DWORD 
     if (hr < 0) return hr;
     DWORD bound = cur < max ? cur : max;
     if (offset > bound || len > bound - offset) return E_INVALIDARG;
-    *out = new BufferWrapper(buf, offset, len);
+    BufferWrapper *bw = new (std::nothrow) BufferWrapper(buf, offset, len);
+    if (!bw) return E_OUTOFMEMORY;
+    *out = bw;
     return S_OK;
 }
 
@@ -1524,7 +1531,9 @@ bool tt_mf_plugin_is_disabled(DWORD plugin_type, const GUID &clsid)
 static WINAPI HRESULT tt_MFGetPluginControl(IMFPluginControl_ **out)
 {
     if (!out) return E_POINTER;
-    *out = new PluginControl;
+    PluginControl *pc = new (std::nothrow) PluginControl;
+    if (!pc) { *out = nullptr; return E_OUTOFMEMORY; }
+    *out = pc;
     return S_OK;
 }
 
@@ -1673,7 +1682,13 @@ static WINAPI HRESULT tt_MFCreateD3D12SynchronizationObject(tt::IUnknown *device
         tt_d3d::unk(d3d12_dev)->Release();
         return hr < 0 ? hr : E_FAIL;
     }
-    D3D12SyncObject *obj = new D3D12SyncObject(d3d12_dev, ready_fence, release_fence);
+    D3D12SyncObject *obj = new (std::nothrow) D3D12SyncObject(d3d12_dev, ready_fence, release_fence);
+    if (!obj) {
+        tt_d3d::unk(ready_fence)->Release();
+        tt_d3d::unk(release_fence)->Release();
+        tt_d3d::unk(d3d12_dev)->Release();
+        return E_OUTOFMEMORY;
+    }
     hr = obj->QueryInterface(*riid, out);
     obj->Release();
     return hr;

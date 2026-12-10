@@ -9,6 +9,7 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -127,7 +128,12 @@ static WINAPI HANDLE tt_CreateTransaction(void *sa, void *uow, DWORD opts, DWORD
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return INVALID_HANDLE_VALUE;
     }
-    auto *t = new tx_state();
+    auto *t = new (std::nothrow) tx_state();
+    if (!t) {
+        tt_object_release(o);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
     t->state = 0;
     t->id = id;
     t->iso = iso;
@@ -321,7 +327,12 @@ static WINAPI HANDLE tt_CreateTransactionManager(void *sa, LPWSTR log_file_name,
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return INVALID_HANDLE_VALUE;
     }
-    auto *m = new tm_state();
+    auto *m = new (std::nothrow) tm_state();
+    if (!m) {
+        tt_object_release(o);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
     m->id = make_guid();
     m->log_id = make_guid();
     m->log_name = std::move(lname);
@@ -539,7 +550,12 @@ static WINAPI HANDLE tt_CreateResourceManager(void *sa, void *rm_id, DWORD creat
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return INVALID_HANDLE_VALUE;
     }
-    auto *r = new rm_state();
+    auto *r = new (std::nothrow) rm_state();
+    if (!r) {
+        tt_object_release(o);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
     r->id = id;
     r->tm_id = m->id;
     r->create_opts = create_opts;
@@ -743,7 +759,12 @@ static WINAPI HANDLE tt_CreateEnlistment(void *sa, HANDLE rm_handle, HANDLE tx_h
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return INVALID_HANDLE_VALUE;
     }
-    auto *e = new enlist_state();
+    auto *e = new (std::nothrow) enlist_state();
+    if (!e) {
+        tt_object_release(o);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
     e->id = make_guid();
     e->tm_id = r->tm_id;
     e->rm_id = r->id;

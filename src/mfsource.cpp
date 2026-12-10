@@ -15,6 +15,7 @@
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
 #include <deque>
+#include <new>
 #include "istream.h"
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -218,7 +219,8 @@ public:
         tt::ScopedLock l(lock_);
         std::vector<IMFStreamDescriptor_ *> sds;
         for (auto &e : streams_) sds.push_back(e.sd);
-        PresentationDescriptor *pd = new PresentationDescriptor((DWORD)sds.size(), sds.data());
+        PresentationDescriptor *pd = new (std::nothrow) PresentationDescriptor((DWORD)sds.size(), sds.data());
+        if (!pd) { *out = nullptr; return E_OUTOFMEMORY; }
         for (size_t i = 0; i < streams_.size(); i++) pd->streams_[i].selected = streams_[i].selected;
         CopyAllItems(pd);
         *out = pd;
@@ -600,7 +602,9 @@ std::vector<CreateFileJob *> create_jobs;
 static WINAPI HRESULT tt_MFCreateMFByteStreamOnStream(IStream_ *stream, IMFByteStream_ **out)
 {
     if (!stream || !out) return E_POINTER;
-    *out = new StreamByteStream(stream);
+    StreamByteStream *s = new (std::nothrow) StreamByteStream(stream);
+    if (!s) { *out = nullptr; return E_OUTOFMEMORY; }
+    *out = s;
     return S_OK;
 }
 
@@ -806,7 +810,9 @@ static WINAPI HRESULT tt_MFCreateMFByteStreamWrapper(IMFByteStream_ *stream, IMF
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!stream) return E_INVALIDARG;
-    *out = new ByteStreamWrapper(stream);
+    ByteStreamWrapper *w = new (std::nothrow) ByteStreamWrapper(stream);
+    if (!w) return E_OUTOFMEMORY;
+    *out = w;
     return S_OK;
 }
 
@@ -867,7 +873,10 @@ static WINAPI HRESULT tt_MFBeginCreateFile(DWORD access, DWORD mode, DWORD flags
     HRESULT hr = tt_mf_create_async_result(nullptr, cb, state, &r);
     if (hr < 0) return hr;
     size_t n = tt_wcslen(url) + 1;
-    CreateFileJob *j = new CreateFileJob{ r, nullptr, access, mode, flags, (WCHAR *)malloc(n * 2), false, false };
+    WCHAR *path = (WCHAR *)malloc(n * 2);
+    if (!path) { r->Release(); return E_OUTOFMEMORY; }
+    CreateFileJob *j = new (std::nothrow) CreateFileJob{ r, nullptr, access, mode, flags, path, false, false };
+    if (!j) { free(path); r->Release(); return E_OUTOFMEMORY; }
     memcpy(j->path, url, n * 2);
     {
         tt::ScopedLock l(create_lock);
@@ -2043,7 +2052,9 @@ void tt_mf_copy_local_handlers(bool schemes, void (*cb)(const WCHAR *, void *), 
 static WINAPI HRESULT tt_MFCreateSourceResolver(IMFSourceResolver_ **out)
 {
     if (!out) return E_POINTER;
-    *out = new SourceResolver;
+    SourceResolver *r = new (std::nothrow) SourceResolver;
+    if (!r) { *out = nullptr; return E_OUTOFMEMORY; }
+    *out = r;
     return S_OK;
 }
 static HRESULT create_resolver(const GUID &iid, void **out)

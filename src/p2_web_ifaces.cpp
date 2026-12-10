@@ -37,6 +37,7 @@
 #include <pthread.h>
 #include <ctype.h>
 #include <math.h>
+#include <new>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -359,7 +360,9 @@ public:
         auto items = items_;
         size_t pos = pos_;
         pthread_mutex_unlock(&mu_);
-        *ppEnum = new StringVariantEnum(std::move(items), pos);
+        auto *e = new (std::nothrow) StringVariantEnum(std::move(items), pos);
+        if (!e) { *ppEnum = nullptr; return E_OUTOFMEMORY_; }
+        *ppEnum = e;
         return S_OK;
     }
 };
@@ -441,7 +444,9 @@ public:
         std::vector<ComRef<IDispatch>> copy;
         copy.reserve(raw.size());
         for (auto *d : raw) copy.emplace_back(d, true);
-        *ppEnum = new DispatchVariantEnum(std::move(copy), pos);
+        auto *e = new (std::nothrow) DispatchVariantEnum(std::move(copy), pos);
+        if (!e) { *ppEnum = nullptr; return E_OUTOFMEMORY_; }
+        *ppEnum = e;
         return S_OK;
     }
 };
@@ -1077,7 +1082,9 @@ public:
         *ppb = nullptr;
         std::u16string u;
         if (!safe_read_wstr(szUrl, &u, false) || u.empty()) return E_INVALIDARG_;
-        *ppb = new ProtocolBindingObj(std::move(u));
+        auto *b = new (std::nothrow) ProtocolBindingObj(std::move(u));
+        if (!b) return E_OUTOFMEMORY_;
+        *ppb = b;
         return S_OK;
     }
 };
@@ -2151,7 +2158,9 @@ public:
             AddRef(); *out = static_cast<ISAXAttributes *>(this); return S_OK;
         }
         if (giid == IID_IDispatch_ || giid == IID_IVBSAXAttributes) {
-            *out = new VBSAXAttributesWrapper(this, this);
+            auto *w = new (std::nothrow) VBSAXAttributesWrapper(this, this);
+            if (!w) { *out = nullptr; return E_OUTOFMEMORY_; }
+            *out = w;
             return S_OK;
         }
         return E_NOINTERFACE_;
@@ -2287,7 +2296,9 @@ public:
     HRESULT WINAPI get__newEnum(IUnknown **ppUnk) override
     {
         if (!ppUnk || !tt_mem_writable(ppUnk, sizeof(void *))) return E_POINTER_;
-        *ppUnk = new StringVariantEnum(items_);
+        auto *e = new (std::nothrow) StringVariantEnum(items_);
+        if (!e) { *ppUnk = nullptr; return E_OUTOFMEMORY_; }
+        *ppUnk = e;
         return S_OK;
     }
 };
@@ -2384,7 +2395,9 @@ public:
         if (qn && !safe_read_bstr_ptr(qn, &q)) return E_INVALIDARG_;
         ComRef<StandaloneSAXAttributes> bag;
         if (oAttrs && probe_vtable(oAttrs, 19)) {
-            bag.reset(new StandaloneSAXAttributes(), false);
+            auto *sa = new (std::nothrow) StandaloneSAXAttributes();
+            if (!sa) return E_OUTOFMEMORY_;
+            bag.reset(sa, false);
             int32_t cnt = 0;
             if (oAttrs->get_length(&cnt) >= 0 && cnt > 0 && cnt < 4096) {
                 for (int32_t i = 0; i < cnt; i++) {
@@ -3861,7 +3874,9 @@ public:
     HRESULT WINAPI get__newEnum(IUnknown **ppunk) override
     {
         if (!ppunk || !tt_mem_writable(ppunk, sizeof(void *))) return E_POINTER_;
-        *ppunk = new StringVariantEnum(items_);
+        auto *e = new (std::nothrow) StringVariantEnum(items_);
+        if (!e) { *ppunk = nullptr; return E_OUTOFMEMORY_; }
+        *ppunk = e;
         return S_OK;
     }
 };
@@ -3940,7 +3955,9 @@ public:
         std::vector<ComRef<IDispatch>> disp;
         disp.reserve(items_.size());
         for (auto &e : items_) disp.emplace_back(static_cast<IDispatch *>(e.item.get()), true);
-        *ppunk = new DispatchVariantEnum(std::move(disp));
+        auto *e = new (std::nothrow) DispatchVariantEnum(std::move(disp));
+        if (!e) { *ppunk = nullptr; return E_OUTOFMEMORY_; }
+        *ppunk = e;
         return S_OK;
     }
 };
@@ -3979,7 +3996,9 @@ public:
     HRESULT WINAPI get_unhandledAttributes(IVBSAXAttributes **attributes) override
     {
         if (!attributes || !tt_mem_writable(attributes, sizeof(void *))) return E_POINTER_;
-        ComRef<StandaloneSAXAttributes> bag(new StandaloneSAXAttributes(), false);
+        auto *sa = new (std::nothrow) StandaloneSAXAttributes();
+        if (!sa) { *attributes = nullptr; return E_OUTOFMEMORY_; }
+        ComRef<StandaloneSAXAttributes> bag(sa, false);
         return bag->QueryInterface(IID_IVBSAXAttributes, reinterpret_cast<void **>(attributes));
     }
     HRESULT WINAPI writeAnnotation(IUnknown *annotationSink, VARIANT_BOOL *isWritten) override
@@ -4034,7 +4053,8 @@ public:
     HRESULT WINAPI get_types(ISchemaItemCollection **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
-        auto *col = new SchemaItemCollectionObj();
+        auto *col = new (std::nothrow) SchemaItemCollectionObj();
+        if (!col) { *out = nullptr; return E_OUTOFMEMORY_; }
         for (auto &t : model_->types) col->add(t->name, t->ns_uri, wrap_type(model_, t));
         *out = col;
         return S_OK;
@@ -4042,7 +4062,8 @@ public:
     HRESULT WINAPI get_elements(ISchemaItemCollection **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
-        auto *col = new SchemaItemCollectionObj();
+        auto *col = new (std::nothrow) SchemaItemCollectionObj();
+        if (!col) { *out = nullptr; return E_OUTOFMEMORY_; }
         for (auto &e : model_->elements) col->add(e->name, e->ns_uri, wrap_element(model_, e));
         *out = col;
         return S_OK;
@@ -4050,7 +4071,8 @@ public:
     HRESULT WINAPI get_attributes(ISchemaItemCollection **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
-        auto *col = new SchemaItemCollectionObj();
+        auto *col = new (std::nothrow) SchemaItemCollectionObj();
+        if (!col) { *out = nullptr; return E_OUTOFMEMORY_; }
         for (auto &a : model_->attributes) col->add(a->name, a->ns_uri, wrap_attr(model_, a));
         *out = col;
         return S_OK;
@@ -4058,7 +4080,8 @@ public:
     HRESULT WINAPI get_attributeGroups(ISchemaItemCollection **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
-        auto *col = new SchemaItemCollectionObj();
+        auto *col = new (std::nothrow) SchemaItemCollectionObj();
+        if (!col) { *out = nullptr; return E_OUTOFMEMORY_; }
         for (auto &g : model_->attr_groups) col->add(g->name, g->ns_uri, wrap_attr_group(model_, g));
         *out = col;
         return S_OK;
@@ -4066,7 +4089,8 @@ public:
     HRESULT WINAPI get_modelGroups(ISchemaItemCollection **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
-        auto *col = new SchemaItemCollectionObj();
+        auto *col = new (std::nothrow) SchemaItemCollectionObj();
+        if (!col) { *out = nullptr; return E_OUTOFMEMORY_; }
         for (auto &g : model_->model_groups) col->add(g->name, g->ns_uri, wrap_model_group(model_, g));
         *out = col;
         return S_OK;
@@ -4074,7 +4098,8 @@ public:
     HRESULT WINAPI get_notations(ISchemaItemCollection **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
-        auto *col = new SchemaItemCollectionObj();
+        auto *col = new (std::nothrow) SchemaItemCollectionObj();
+        if (!col) { *out = nullptr; return E_OUTOFMEMORY_; }
         for (auto &n : model_->notations) col->add(n->name, n->ns_uri, wrap_notation(model_, n));
         *out = col;
         return S_OK;
@@ -4082,7 +4107,9 @@ public:
     HRESULT WINAPI get_schemaLocations(ISchemaStringCollection **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
-        *out = new SchemaStringCollectionObj(model_->schema_locations);
+        auto *col = new (std::nothrow) SchemaStringCollectionObj(model_->schema_locations);
+        if (!col) { *out = nullptr; return E_OUTOFMEMORY_; }
+        *out = col;
         return S_OK;
     }
 };
@@ -4154,7 +4181,8 @@ public:
     HRESULT WINAPI get_baseTypes(ISchemaItemCollection **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
-        auto *col = new SchemaItemCollectionObj();
+        auto *col = new (std::nothrow) SchemaItemCollectionObj();
+        if (!col) { *out = nullptr; return E_OUTOFMEMORY_; }
         for (auto &bt : d_->base_types) col->add(bt->name, bt->ns_uri, wrap_type(model_, bt));
         *out = col;
         return S_OK;
@@ -4182,14 +4210,18 @@ public:
     HRESULT WINAPI get_enumeration(ISchemaStringCollection **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
-        *out = new SchemaStringCollectionObj(d_->enumerations);
+        auto *col = new (std::nothrow) SchemaStringCollectionObj(d_->enumerations);
+        if (!col) { *out = nullptr; return E_OUTOFMEMORY_; }
+        *out = col;
         return S_OK;
     }
     HRESULT WINAPI get_whitespace(int32_t *v) override { if (!v || !tt_mem_writable(v, 4)) return E_POINTER_; *v = d_->whitespace; return S_OK; }
     HRESULT WINAPI get_patterns(ISchemaStringCollection **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
-        *out = new SchemaStringCollectionObj(d_->patterns);
+        auto *col = new (std::nothrow) SchemaStringCollectionObj(d_->patterns);
+        if (!col) { *out = nullptr; return E_OUTOFMEMORY_; }
+        *out = col;
         return S_OK;
     }
 
@@ -4209,7 +4241,8 @@ public:
     HRESULT WINAPI get_attributes(ISchemaItemCollection **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
-        auto *col = new SchemaItemCollectionObj();
+        auto *col = new (std::nothrow) SchemaItemCollectionObj();
+        if (!col) { *out = nullptr; return E_OUTOFMEMORY_; }
         for (auto &a : d_->attrs) col->add(a->name, a->ns_uri, wrap_attr(model_, a));
         *out = col;
         return S_OK;
@@ -4267,7 +4300,8 @@ public:
     HRESULT WINAPI get_identityConstraints(ISchemaItemCollection **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
-        auto *col = new SchemaItemCollectionObj();
+        auto *col = new (std::nothrow) SchemaItemCollectionObj();
+        if (!col) { *out = nullptr; return E_OUTOFMEMORY_; }
         for (auto &ic : d_->id_constraints) col->add(ic->name, ic->ns_uri, wrap_id_constraint(model_, ic));
         *out = col;
         return S_OK;
@@ -4353,7 +4387,8 @@ public:
     HRESULT WINAPI get_attributes(ISchemaItemCollection **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
-        auto *col = new SchemaItemCollectionObj();
+        auto *col = new (std::nothrow) SchemaItemCollectionObj();
+        if (!col) { *out = nullptr; return E_OUTOFMEMORY_; }
         for (auto &a : d_->attrs) col->add(a->name, a->ns_uri, wrap_attr(model_, a));
         *out = col;
         return S_OK;
@@ -4385,7 +4420,8 @@ public:
     HRESULT WINAPI get_particles(ISchemaItemCollection **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
-        auto *col = new SchemaItemCollectionObj();
+        auto *col = new (std::nothrow) SchemaItemCollectionObj();
+        if (!col) { *out = nullptr; return E_OUTOFMEMORY_; }
         for (auto &p : d_->particles) {
             if (p.kind == SomParticleRef::Elem && p.elem) col->add(p.elem->name, p.elem->ns_uri, wrap_element(model_, p.elem));
             else if (p.kind == SomParticleRef::Group && p.group) col->add(p.group->name, p.group->ns_uri, wrap_model_group(model_, p.group));
@@ -4421,7 +4457,9 @@ public:
     HRESULT WINAPI get_namespaces(ISchemaStringCollection **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
-        *out = new SchemaStringCollectionObj(d_->namespaces);
+        auto *col = new (std::nothrow) SchemaStringCollectionObj(d_->namespaces);
+        if (!col) { *out = nullptr; return E_OUTOFMEMORY_; }
+        *out = col;
         return S_OK;
     }
     HRESULT WINAPI get_processContents(int32_t *v) override { if (!v || !tt_mem_writable(v, 4)) return E_POINTER_; *v = d_->process_contents; return S_OK; }
@@ -4473,7 +4511,9 @@ public:
     HRESULT WINAPI get_fields(ISchemaStringCollection **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER_;
-        *out = new SchemaStringCollectionObj(d_->fields);
+        auto *col = new (std::nothrow) SchemaStringCollectionObj(d_->fields);
+        if (!col) { *out = nullptr; return E_OUTOFMEMORY_; }
+        *out = col;
         return S_OK;
     }
     HRESULT WINAPI get_referencedKey(ISchemaIdentityConstraint **out) override
@@ -4964,7 +5004,9 @@ public:
             IDispatch *d = nullptr;
             if (u && u->QueryInterface(IID_IDispatch_, (void **)&d) >= 0 && d) disp.emplace_back(d, false);
         }
-        *ppunk = new DispatchVariantEnum(std::move(disp));
+        auto *e = new (std::nothrow) DispatchVariantEnum(std::move(disp));
+        if (!e) { *ppunk = nullptr; return E_OUTOFMEMORY_; }
+        *ppunk = e;
         return S_OK;
     }
 };

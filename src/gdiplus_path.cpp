@@ -11,6 +11,7 @@
  */
 #include "gdiplus_draw.h"
 #if defined(__SSE__)
+#include <new>
 #include <xmmintrin.h>
 #endif
 
@@ -212,7 +213,8 @@ bool gp::path_bounds(const GpPath &p, const GpMatrix *m, GpRectF *r)
 static WINAPI GpStatus tt_GdipCreatePath(INT fill, GpPath **out)
 {
     if (!out) return InvalidParameter;
-    GpPath *p = new GpPath();
+    GpPath *p = new (std::nothrow) GpPath();
+    if (!p) { *out = nullptr; return OutOfMemory; }
     p->fill = fill == FillModeWinding ? FillModeWinding : FillModeAlternate;
     *out = p;
     return Ok;
@@ -236,7 +238,8 @@ static WINAPI GpStatus tt_GdipCreatePath2(const GpPointF *pts, const BYTE *types
 {
     if (!pts || !types || !out) return InvalidParameter;
     if (n <= 0) { *out = nullptr; return OutOfMemory; }   /* Windows */
-    GpPath *p = new GpPath();
+    GpPath *p = new (std::nothrow) GpPath();
+    if (!p) { *out = nullptr; return OutOfMemory; }
     p->fill = fill == FillModeWinding ? FillModeWinding : FillModeAlternate;
     if (types_valid(types, n)) {
         p->pts.assign(pts, pts + n);
@@ -253,7 +256,7 @@ static WINAPI GpStatus tt_GdipCreatePath2I(const GpPoint *pts, const BYTE *types
     std::vector<GpPointF> f = to_f(pts, n);
     return tt_GdipCreatePath2(f.data(), types, n, fill, out);
 }
-static WINAPI GpStatus tt_GdipClonePath(GpPath *p, GpPath **out) { if (!p || !out) return InvalidParameter; *out = new GpPath(*p); return Ok; }
+static WINAPI GpStatus tt_GdipClonePath(GpPath *p, GpPath **out) { if (!p || !out) return InvalidParameter; GpPath *c = new (std::nothrow) GpPath(*p); if (!c) { *out = nullptr; return OutOfMemory; } *out = c; return Ok; }
 static WINAPI GpStatus tt_GdipDeletePath(GpPath *p) { if (!p) return InvalidParameter; delete p; return Ok; }
 static WINAPI GpStatus tt_GdipResetPath(GpPath *p)
 {
@@ -912,7 +915,8 @@ struct GpPathIterator {
 static WINAPI GpStatus tt_GdipCreatePathIter(GpPathIterator **out, GpPath *p)
 {
     if (!out) return InvalidParameter;
-    GpPathIterator *it = new GpPathIterator();
+    GpPathIterator *it = new (std::nothrow) GpPathIterator();
+    if (!it) { *out = nullptr; return OutOfMemory; }
     if (p) { it->pts = p->pts; it->types = p->types; }   /* no path: an empty iterator */
     *out = it;
     return Ok;

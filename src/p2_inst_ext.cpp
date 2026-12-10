@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <new>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
@@ -1629,7 +1630,8 @@ struct SxsNameImpl final : tt::Com<SxsNameImpl, IAssemblyName_> {
     HRESULT WINAPI Clone(IAssemblyName_ **pp_out) override
     {
         if (!pp_out || !tt_mem_writable(pp_out, sizeof(void *))) return E_POINTER;
-        auto *c = new SxsNameImpl();
+        auto *c = new (std::nothrow) SxsNameImpl();
+        if (!c) { *pp_out = nullptr; return E_OUTOFMEMORY; }
         c->name_ = name_;
         c->arch_ = arch_;
         c->token_ = token_;
@@ -1785,7 +1787,8 @@ static WINAPI HRESULT tt_CreateAssemblyNameObject(IAssemblyName_ **pp_obj, const
     } else if (asm_name) {
         if (!probe_wstr(asm_name, aw)) return E_INVALIDARG;
     }
-    auto *obj = new SxsNameImpl();
+    auto *obj = new (std::nothrow) SxsNameImpl();
+    if (!obj) return E_OUTOFMEMORY;
     if (!aw.empty()) {
         HRESULT hr = sxs_parse_display_name(*obj, aw);
         if (failed_hr(hr)) {
@@ -1871,7 +1874,9 @@ static WINAPI HRESULT tt_CreateAssemblyCache(IAssemblyCache_ **pp_cache, DWORD r
 {
     (void)reserved;
     if (!pp_cache || !tt_mem_writable(pp_cache, sizeof(void *))) return E_INVALIDARG;
-    *pp_cache = new SxsCacheImpl();
+    auto *c = new (std::nothrow) SxsCacheImpl();
+    if (!c) { *pp_cache = nullptr; return E_OUTOFMEMORY; }
+    *pp_cache = c;
     return S_OK;
 }
 
@@ -2514,7 +2519,8 @@ struct MsEnumWorkItemsImpl final : tt::Com<MsEnumWorkItemsImpl, IEnumWorkItems_>
     HRESULT WINAPI Clone(IEnumWorkItems_ **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-        auto *c = new MsEnumWorkItemsImpl(names_);
+        auto *c = new (std::nothrow) MsEnumWorkItemsImpl(names_);
+        if (!c) { *pp = nullptr; return E_OUTOFMEMORY; }
         c->pos_ = pos_;
         *pp = c;
         return S_OK;
@@ -2625,10 +2631,12 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         TASK_TRIGGER_ def = {};
         def.cbTriggerSize = sizeof(def);
         WORD idx = (WORD)rec_->triggers.size();
+        auto *tr = new (std::nothrow) MsTaskTriggerImpl(rec_, idx);
+        if (!tr) return E_OUTOFMEMORY;
         rec_->triggers.push_back(def);
         rec_->dirty = true;
         *pidx = idx;
-        *pp = new MsTaskTriggerImpl(rec_, idx);
+        *pp = tr;
         return S_OK;
     }
     HRESULT WINAPI DeleteTrigger(WORD idx) override
@@ -2652,7 +2660,9 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         *pp = nullptr;
         tt::ScopedLock l(mstask_lock);
         if (idx >= rec_->triggers.size()) return (HRESULT)0x80041309u /* SCHED_E_TRIGGER_NOT_FOUND */;
-        *pp = new MsTaskTriggerImpl(rec_, idx);
+        auto *tr = new (std::nothrow) MsTaskTriggerImpl(rec_, idx);
+        if (!tr) return E_OUTOFMEMORY;
+        *pp = tr;
         return S_OK;
     }
     HRESULT WINAPI GetTriggerString(WORD idx, WCHAR **pp) override
@@ -2827,7 +2837,9 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
             tt::ScopedLock l(mstask_lock);
             for (const auto &k : stale) mstask_store.erase(k);
         }
-        *pp = new MsEnumWorkItemsImpl(std::move(names));
+        auto *e = new (std::nothrow) MsEnumWorkItemsImpl(std::move(names));
+        if (!e) { *pp = nullptr; return E_OUTOFMEMORY; }
+        *pp = e;
         return S_OK;
     }
     HRESULT WINAPI Activate(const WCHAR *name, const GUID &riid, tt::IUnknown **pp) override
@@ -2856,7 +2868,8 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
                 mstask_store[key] = rec;
             }
         }
-        auto *t = new MsTaskImpl(std::move(rec));
+        auto *t = new (std::nothrow) MsTaskImpl(std::move(rec));
+        if (!t) { *pp = nullptr; return E_OUTOFMEMORY; }
         HRESULT hr = t->QueryInterface(riid, (void **)pp);
         t->Release();
         return hr;
@@ -2901,7 +2914,8 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
         rec->cur_file = std::move(path);
         rec->dirty = false;
         rec->saved = false;
-        auto *t = new MsTaskImpl(std::move(rec));
+        auto *t = new (std::nothrow) MsTaskImpl(std::move(rec));
+        if (!t) { *pp = nullptr; return E_OUTOFMEMORY; }
         HRESULT hr = t->QueryInterface(riid, (void **)pp);
         t->Release();
         return hr;
@@ -2980,7 +2994,8 @@ static WINAPI HRESULT tt_mstask_DllGetClassObject(const GUID *clsid, const GUID 
     if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID)))
         return E_INVALIDARG;
     if (!(*clsid == CLSID_CTaskScheduler_)) return (HRESULT)0x80040111u /* CLASS_E_CLASSNOTAVAILABLE */;
-    auto *f = new MsTaskFactoryImpl();
+    auto *f = new (std::nothrow) MsTaskFactoryImpl();
+    if (!f) return E_OUTOFMEMORY;
     HRESULT hr = f->QueryInterface(*iid, ppv);
     f->Release();
     return hr;

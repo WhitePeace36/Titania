@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <errno.h>
+#include <new>
 #include <time.h>
 #include <utility>
 
@@ -817,7 +818,8 @@ static WINAPI NTSTATUS tt_NtCreateTransactionManager(HANDLE *tm_handle, DWORD de
 
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return ST_NO_MEMORY;
-    auto *m = new tt_ktm::tm_state();
+    auto *m = new (std::nothrow) tt_ktm::tm_state();
+    if (!m) { tt_object_release(o); return ST_NO_MEMORY; }
     m->id = tt_ktm::make_guid();
     m->log_id = tt_ktm::make_guid();
     m->log_name = std::move(lname);
@@ -1237,7 +1239,8 @@ static WINAPI NTSTATUS tt_NtCreateResourceManager(HANDLE *rm_handle, DWORD desir
 
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return ST_NO_MEMORY;
-    auto *r = new tt_ktm::rm_state();
+    auto *r = new (std::nothrow) tt_ktm::rm_state();
+    if (!r) { tt_object_release(o); return ST_NO_MEMORY; }
     r->id = id;
     r->tm_id = m->id;
     r->create_opts = create_opts;
@@ -1840,7 +1843,8 @@ static WINAPI NTSTATUS tt_NtCreateEnlistment(HANDLE *en_handle, DWORD desired_ac
 
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return ST_NO_MEMORY;
-    auto *e = new tt_ktm::enlist_state();
+    auto *e = new (std::nothrow) tt_ktm::enlist_state();
+    if (!e) { tt_object_release(o); return ST_NO_MEMORY; }
     e->id = tt_ktm::make_guid();
     e->tm_id = r->tm_id;
     e->rm_id = r->id;
@@ -2170,7 +2174,8 @@ static WINAPI NTSTATUS tt_NtCreateRegistryTransaction(HANDLE *tx_handle, DWORD d
 
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     if (!o) return ST_NO_MEMORY;
-    auto *rt = new tt_ktm::regtx_state();
+    auto *rt = new (std::nothrow) tt_ktm::regtx_state();
+    if (!rt) { tt_object_release(o); return ST_NO_MEMORY; }
     o->u.custom.kind = tt_ktm::KIND_REGTX;
     o->u.custom.data = rt;
     o->u.custom.destroy = tt_ktm::regtx_destroy;

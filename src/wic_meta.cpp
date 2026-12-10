@@ -10,6 +10,7 @@
 #include "oleauto.h"
 #include "com_server.h"
 #include <algorithm>
+#include <new>
 #include <wctype.h>
 
 /* ===================================================================== PROPVARIANT helpers */
@@ -329,7 +330,9 @@ public:
     HRESULT WINAPI Clone(IWICEnumMetadataItem_ **out) override
     {
         if (!out) return E_INVALIDARG;
-        EnumItems *e = new EnumItems(owner, items); e->pos = pos; *out = e;
+        EnumItems *e = new (std::nothrow) EnumItems(owner, items);
+        if (!e) { *out = nullptr; return E_OUTOFMEMORY; }
+        e->pos = pos; *out = e;
         return S_OK;
     }
 };
@@ -564,7 +567,9 @@ public:
     HRESULT WINAPI GetEnumerator(IWICEnumMetadataItem_ **e) override
     {
         if (!e) return E_INVALIDARG;
-        *e = new EnumItems(this, &items);
+        EnumItems *en = new (std::nothrow) EnumItems(this, &items);
+        if (!en) { *e = nullptr; return E_OUTOFMEMORY; }
+        *e = en;
         return S_OK;
     }
     HRESULT WINAPI SetValue(const PROPVARIANT *schema, const PROPVARIANT *id, const PROPVARIANT *val) override
@@ -639,7 +644,9 @@ public:
     HRESULT WINAPI Clone(IEnumString_ **out) override
     {
         if (!out) return E_INVALIDARG;
-        EnumStrings *e = new EnumStrings(); e->s = s; e->pos = pos; *out = e;
+        EnumStrings *e = new (std::nothrow) EnumStrings();
+        if (!e) { *out = nullptr; return E_OUTOFMEMORY; }
+        e->s = s; e->pos = pos; *out = e;
         return S_OK;
     }
 };
@@ -854,7 +861,8 @@ public:
     HRESULT WINAPI GetEnumerator(IEnumString_ **e) override
     {
         if (!e) return E_INVALIDARG;
-        EnumStrings *en = new EnumStrings();
+        EnumStrings *en = new (std::nothrow) EnumStrings();
+        if (!en) { *e = nullptr; return E_OUTOFMEMORY; }
         if (!nested) {
             auto roots = snapshot_root_blocks();
             std::vector<std::pair<GUID, int>> seen;
@@ -957,7 +965,8 @@ public:
             qr->Release();
             return hr;
         }
-        EnumStrings *en = new EnumStrings();
+        EnumStrings *en = new (std::nothrow) EnumStrings();
+        if (!en) { *e = nullptr; return E_OUTOFMEMORY; }
         for (auto &i : items) en->s.push_back(i.first);
         *e = en;
         return S_OK;

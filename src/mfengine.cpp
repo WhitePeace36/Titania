@@ -33,6 +33,7 @@
 #include "com_server.h"
 #include <deque>
 #include <math.h>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -1058,7 +1059,11 @@ public:
         *error = nullptr;
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
-        if (err_code_ != ERR_NOERROR) *error = new MediaError(err_code_, err_ext_);
+        if (err_code_ != ERR_NOERROR) {
+            MediaError *e = new (std::nothrow) MediaError(err_code_, err_ext_);
+            if (!e) return E_OUTOFMEMORY;
+            *error = e;
+        }
         return S_OK;
     }
     HRESULT WINAPI SetErrorCode(DWORD code) override
@@ -2032,7 +2037,8 @@ public:
         IMFMediaEngineNotify_ *cb = nullptr;
         HRESULT hr = attrs->GetUnknown(MF_MEDIA_ENGINE_CALLBACK, IID_IMFMediaEngineNotify, (void **)&cb);
         if (hr < 0) return hr;   /* MF_E_ATTRIBUTENOTFOUND */
-        Engine *e = new Engine;
+        Engine *e = new (std::nothrow) Engine;
+        if (!e) { if (cb) cb->Release(); return E_OUTOFMEMORY; }
         e->notify_ = cb;
         e->flags_ = flags;
         e->real_time_ = flags & CREATE_REAL_TIME;
@@ -2055,8 +2061,8 @@ public:
         *out = e;
         return S_OK;
     }
-    HRESULT WINAPI CreateTimeRange(IMFMediaTimeRange_ **out) override { if (!out) return E_POINTER; *out = new TimeRange; return S_OK; }
-    HRESULT WINAPI CreateError(IMFMediaError_ **out) override { if (!out) return E_POINTER; *out = new MediaError; return S_OK; }
+    HRESULT WINAPI CreateTimeRange(IMFMediaTimeRange_ **out) override { if (!out) return E_POINTER; TimeRange *r = new (std::nothrow) TimeRange; if (!r) { *out = nullptr; return E_OUTOFMEMORY; } *out = r; return S_OK; }
+    HRESULT WINAPI CreateError(IMFMediaError_ **out) override { if (!out) return E_POINTER; MediaError *e = new (std::nothrow) MediaError; if (!e) { *out = nullptr; return E_OUTOFMEMORY; } *out = e; return S_OK; }
     HRESULT WINAPI CreateMediaSourceExtension(DWORD flags, IMFAttributes_ *attrs, tt::IUnknown **out) override
     {
         return tt_mf_ifaces::create_media_source_extension(flags, attrs, tt_mf_ifaces::IID_IMFMediaSourceExtension, (void **)out);

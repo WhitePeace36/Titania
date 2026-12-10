@@ -36,6 +36,7 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <new>
 
 bool tt_host_protected(const WCHAR *dir);   /* shell_fileop.cpp: a folder no recursive delete empties ($HOME, the host's /, ...) */
 
@@ -874,7 +875,12 @@ public:
             }
             copy.push_back(c);
         }
-        VariantEnum *cl = new VariantEnum(std::move(copy));
+        VariantEnum *cl = new (std::nothrow) VariantEnum(std::move(copy));
+        if (!cl) {
+            for (VARIANT &x : copy) tt_VariantClear(&x);
+            *ppEnum = nullptr;
+            return E_OUTOFMEMORY;
+        }
         cl->pos_ = cur_pos;
         *ppEnum = cl;
         return S_OK;
@@ -1568,7 +1574,13 @@ public:
             }
             owned.push_back(c);
         }
-        *ppunk = new VariantEnum(std::move(owned));
+        VariantEnum *en = new (std::nothrow) VariantEnum(std::move(owned));
+        if (!en) {
+            for (VARIANT &x : owned) tt_VariantClear(&x);
+            *ppunk = nullptr;
+            return E_OUTOFMEMORY;
+        }
+        *ppunk = en;
         return S_OK;
     }
     HRESULT WINAPI get_HashVal(VARIANT *Key, VARIANT *HashVal) override
@@ -2364,7 +2376,13 @@ public:
             v.pdispVal = make_drive(d);
             items.push_back(v);
         }
-        *ppenum = new VariantEnum(std::move(items));
+        VariantEnum *en = new (std::nothrow) VariantEnum(std::move(items));
+        if (!en) {
+            for (VARIANT &x : items) tt_VariantClear(&x);
+            *ppenum = nullptr;
+            return E_OUTOFMEMORY;
+        }
+        *ppenum = en;
         return S_OK;
     }
     HRESULT WINAPI get_Count(LONG *plCount) override
@@ -2608,7 +2626,13 @@ public:
             v.pdispVal = make_file(p);
             items.push_back(v);
         }
-        *ppenum = new VariantEnum(std::move(items));
+        VariantEnum *en = new (std::nothrow) VariantEnum(std::move(items));
+        if (!en) {
+            for (VARIANT &x : items) tt_VariantClear(&x);
+            *ppenum = nullptr;
+            return E_OUTOFMEMORY;
+        }
+        *ppenum = en;
         return S_OK;
     }
     HRESULT WINAPI get_Count(LONG *plCount) override
@@ -2689,7 +2713,13 @@ public:
             v.pdispVal = make_folder(p);
             items.push_back(v);
         }
-        *ppenum = new VariantEnum(std::move(items));
+        VariantEnum *en = new (std::nothrow) VariantEnum(std::move(items));
+        if (!en) {
+            for (VARIANT &x : items) tt_VariantClear(&x);
+            *ppenum = nullptr;
+            return E_OUTOFMEMORY;
+        }
+        *ppenum = en;
         return S_OK;
     }
     HRESULT WINAPI get_Count(LONG *plCount) override
@@ -3239,7 +3269,9 @@ public:
         auto gsh = lookup_fn<HANDLE (WINAPI *)(DWORD)>("kernel32", "GetStdHandle");
         HANDLE h = gsh ? gsh(std_id) : (HANDLE)(LONG_PTR)-1;
         if (!h || h == (HANDLE)(LONG_PTR)-1) return E_FAIL;
-        *ppts = new FileTextStreamObj(h, mode, Unicode != VARIANT_FALSE, false);
+        auto *ts = new (std::nothrow) FileTextStreamObj(h, mode, Unicode != VARIANT_FALSE, false);
+        if (!ts) return E_OUTOFMEMORY;
+        *ppts = ts;
         return S_OK;
     }
     HRESULT WINAPI GetFileVersion(BSTR FileName, BSTR *FileVersion) override
@@ -3515,7 +3547,13 @@ public:
             v.bstrVal = alloc_bstr(kv.second);
             vars.push_back(v);
         }
-        *out_Enum = new VariantEnum(std::move(vars));
+        VariantEnum *en = new (std::nothrow) VariantEnum(std::move(vars));
+        if (!en) {
+            for (VARIANT &x : vars) tt_VariantClear(&x);
+            *out_Enum = nullptr;
+            return E_OUTOFMEMORY;
+        }
+        *out_Enum = en;
         return S_OK;
     }
 };
@@ -3628,7 +3666,13 @@ public:
             v.bstrVal = alloc_bstr(s);
             vars.push_back(v);
         }
-        *out_Enum = new VariantEnum(std::move(vars));
+        VariantEnum *en = new (std::nothrow) VariantEnum(std::move(vars));
+        if (!en) {
+            for (VARIANT &x : vars) tt_VariantClear(&x);
+            *out_Enum = nullptr;
+            return E_OUTOFMEMORY;
+        }
+        *out_Enum = en;
         return S_OK;
     }
     HRESULT WINAPI Remove(BSTR Name) override
@@ -3697,19 +3741,25 @@ public:
     HRESULT WINAPI get_StdIn(ITextStream_ **stream) override
     {
         if (!stream || !tt_mem_writable(stream, sizeof(void *))) return E_POINTER;
-        *stream = new FileTextStreamObj((HANDLE)(LONG_PTR)-1, 2, false, false);
+        auto *ts = new (std::nothrow) FileTextStreamObj((HANDLE)(LONG_PTR)-1, 2, false, false);
+        if (!ts) { *stream = nullptr; return E_OUTOFMEMORY; }
+        *stream = ts;
         return S_OK;
     }
     HRESULT WINAPI get_StdOut(ITextStream_ **stream) override
     {
         if (!stream || !tt_mem_writable(stream, sizeof(void *))) return E_POINTER;
-        *stream = new FileTextStreamObj((HANDLE)(LONG_PTR)-1, 1, false, false);
+        auto *ts = new (std::nothrow) FileTextStreamObj((HANDLE)(LONG_PTR)-1, 1, false, false);
+        if (!ts) { *stream = nullptr; return E_OUTOFMEMORY; }
+        *stream = ts;
         return S_OK;
     }
     HRESULT WINAPI get_StdErr(ITextStream_ **stream) override
     {
         if (!stream || !tt_mem_writable(stream, sizeof(void *))) return E_POINTER;
-        *stream = new FileTextStreamObj((HANDLE)(LONG_PTR)-1, 1, false, false);
+        auto *ts = new (std::nothrow) FileTextStreamObj((HANDLE)(LONG_PTR)-1, 1, false, false);
+        if (!ts) { *stream = nullptr; return E_OUTOFMEMORY; }
+        *stream = ts;
         return S_OK;
     }
     HRESULT WINAPI get_ProcessID(int32_t *pid) override
@@ -4030,13 +4080,17 @@ public:
     HRESULT WINAPI get_SpecialFolders(IWshCollection_ **out_Folders) override
     {
         if (!out_Folders || !tt_mem_writable(out_Folders, sizeof(void *))) return E_POINTER;
-        *out_Folders = new WshCollectionObj(true);
+        auto *col = new (std::nothrow) WshCollectionObj(true);
+        if (!col) { *out_Folders = nullptr; return E_OUTOFMEMORY; }
+        *out_Folders = col;
         return S_OK;
     }
     HRESULT WINAPI get_Environment(VARIANT *, IWshEnvironment_ **out_Env) override
     {
         if (!out_Env || !tt_mem_writable(out_Env, sizeof(void *))) return E_POINTER;
-        *out_Env = new WshEnvironmentObj();
+        auto *env = new (std::nothrow) WshEnvironmentObj();
+        if (!env) { *out_Env = nullptr; return E_OUTOFMEMORY; }
+        *out_Env = env;
         return S_OK;
     }
     HRESULT WINAPI Run(BSTR Command, VARIANT *, VARIANT *, int32_t *out_ExitCode) override
@@ -4065,7 +4119,9 @@ public:
         *out_Shortcut = nullptr;
         std::u16string p;
         if (!safe_read_wstr(PathLink, &p, false) || p.empty()) return E_INVALIDARG;
-        *out_Shortcut = new WshShortcutObj(std::move(p));
+        auto *sc = new (std::nothrow) WshShortcutObj(std::move(p));
+        if (!sc) return E_OUTOFMEMORY;
+        *out_Shortcut = sc;
         return S_OK;
     }
     HRESULT WINAPI ExpandEnvironmentStrings(BSTR Src, BSTR *out_Dst) override
@@ -4269,7 +4325,9 @@ public:
         *out_Exec = nullptr;
         std::u16string cmd;
         if (!safe_read_wstr(Command, &cmd, false) || cmd.empty()) return E_INVALIDARG;
-        *out_Exec = new WshExecObj(1, 0, 0);
+        auto *ex = new (std::nothrow) WshExecObj(1, 0, 0);
+        if (!ex) return E_OUTOFMEMORY;
+        *out_Exec = ex;
         return S_OK;
     }
     HRESULT WINAPI get_CurrentDirectory(BSTR *out_Directory) override
@@ -4420,7 +4478,9 @@ public:
     HRESULT WINAPI EnumNetworkDrives(IWshCollection_ **out_Enum) override
     {
         if (!out_Enum || !tt_mem_writable(out_Enum, sizeof(void *))) return E_POINTER;
-        *out_Enum = new WshCollectionObj(false);
+        auto *col = new (std::nothrow) WshCollectionObj(false);
+        if (!col) { *out_Enum = nullptr; return E_OUTOFMEMORY; }
+        *out_Enum = col;
         return S_OK;
     }
     HRESULT WINAPI AddPrinterConnection(BSTR, BSTR, VARIANT *, VARIANT *, VARIANT *) override { return E_NOTIMPL; }
@@ -4428,7 +4488,9 @@ public:
     HRESULT WINAPI EnumPrinterConnections(IWshCollection_ **out_Enum) override
     {
         if (!out_Enum || !tt_mem_writable(out_Enum, sizeof(void *))) return E_POINTER;
-        *out_Enum = new WshCollectionObj(false);
+        auto *col = new (std::nothrow) WshCollectionObj(false);
+        if (!col) { *out_Enum = nullptr; return E_OUTOFMEMORY; }
+        *out_Enum = col;
         return S_OK;
     }
     HRESULT WINAPI SetDefaultPrinter(BSTR) override { return E_NOTIMPL; }
@@ -4554,7 +4616,13 @@ public:
             if (sm.matched) { v.vt = VT_BSTR; v.bstrVal = alloc_bstr(sm.value); }
             vars.push_back(v);
         }
-        *ppEnum = new VariantEnum(std::move(vars));
+        VariantEnum *en = new (std::nothrow) VariantEnum(std::move(vars));
+        if (!en) {
+            for (VARIANT &x : vars) tt_VariantClear(&x);
+            *ppEnum = nullptr;
+            return E_OUTOFMEMORY;
+        }
+        *ppEnum = en;
         return S_OK;
     }
 };
@@ -4614,7 +4682,9 @@ public:
     HRESULT WINAPI get_SubMatches(IDispatch **ppSubMatches) override
     {
         if (!ppSubMatches || !tt_mem_writable(ppSubMatches, sizeof(void *))) return E_POINTER;
-        *ppSubMatches = new SubMatchesObj(rec_.submatches);
+        auto *sm = new (std::nothrow) SubMatchesObj(rec_.submatches);
+        if (!sm) { *ppSubMatches = nullptr; return E_OUTOFMEMORY; }
+        *ppSubMatches = sm;
         return S_OK;
     }
 };
@@ -4656,7 +4726,9 @@ public:
         if (!ppMatch || !tt_mem_writable(ppMatch, sizeof(void *))) return E_POINTER;
         *ppMatch = nullptr;
         if (index < 0 || (size_t)index >= matches_.size()) return E_INVALIDARG;
-        *ppMatch = new MatchObj(matches_[(size_t)index]);
+        auto *mo = new (std::nothrow) MatchObj(matches_[(size_t)index]);
+        if (!mo) return E_OUTOFMEMORY;
+        *ppMatch = mo;
         return S_OK;
     }
     HRESULT WINAPI get_Count(LONG *pCount) override
@@ -4673,10 +4745,21 @@ public:
             VARIANT v;
             tt_VariantInit(&v);
             v.vt = VT_DISPATCH;
-            v.pdispVal = new MatchObj(m);
+            v.pdispVal = new (std::nothrow) MatchObj(m);
+            if (!v.pdispVal) {
+                for (VARIANT &x : vars) tt_VariantClear(&x);
+                *ppEnum = nullptr;
+                return E_OUTOFMEMORY;
+            }
             vars.push_back(v);
         }
-        *ppEnum = new VariantEnum(std::move(vars));
+        VariantEnum *en = new (std::nothrow) VariantEnum(std::move(vars));
+        if (!en) {
+            for (VARIANT &x : vars) tt_VariantClear(&x);
+            *ppEnum = nullptr;
+            return E_OUTOFMEMORY;
+        }
+        *ppEnum = en;
         return S_OK;
     }
 };
@@ -4943,7 +5026,9 @@ public:
         std::vector<MatchRecord> matches;
         HRESULT hr = run_matches(src, &matches, nullptr, nullptr);
         if (hr < 0) return hr;
-        *ppMatches = new MatchCollectionObj(std::move(matches));
+        auto *mc = new (std::nothrow) MatchCollectionObj(std::move(matches));
+        if (!mc) return E_OUTOFMEMORY;
+        *ppMatches = mc;
         return S_OK;
     }
     HRESULT WINAPI Test(BSTR sourceString, VARIANT_BOOL *pMatch) override
@@ -5460,10 +5545,13 @@ class ScriptTypeInfoObj final : public ITypeInfo {
             }
             int dm = DispatchBaseTypeInfoObj::find_dispatch_method(nm);
             if (dm >= 0) {
-                auto *base = new DispatchBaseTypeInfoObj();
+                auto *base = new (std::nothrow) DispatchBaseTypeInfoObj();
+                if (!base) return E_OUTOFMEMORY;
+                FUNCDESC *fd = DispatchBaseTypeInfoObj::alloc_dispatch_funcdesc(dm);
+                if (!fd) { base->Release(); return E_OUTOFMEMORY; }
                 *ppTInfo = static_cast<ITypeInfo *>(base);
                 *pDescKind = 1 /* DESCKIND_FUNCDESC */;
-                pBindPtr->lpfuncdesc = DispatchBaseTypeInfoObj::alloc_dispatch_funcdesc(dm);
+                pBindPtr->lpfuncdesc = fd;
                 return S_OK;
             }
             return S_OK;
@@ -5680,7 +5768,12 @@ public:
         *pp = nullptr;
         if (hRef == (HREFTYPE)-1) return E_INVALIDARG;
         if (hRef == 0) { AddRef(); *pp = static_cast<ITypeInfo *>(this); return S_OK; }
-        if (hRef == 1) { *pp = new DispatchBaseTypeInfoObj(); return S_OK; }
+        if (hRef == 1) {
+            auto *base = new (std::nothrow) DispatchBaseTypeInfoObj();
+            if (!base) return E_OUTOFMEMORY;
+            *pp = base;
+            return S_OK;
+        }
         return E_FAIL;
     }
     HRESULT WINAPI AddressOfMember(MEMBERID, int, void **pp) override
@@ -6284,23 +6377,27 @@ public:
                 if (site_ref) site_ref->ptr->OnEnterScript();
                 HRESULT hr = S_OK;
                 if (!body.empty()) {
-                    auto *frame = new ScriptDispatchObj(state_, u"CallFrame");
-                    if (!params.empty() && pdp && tt_mem_readable(pdp, sizeof(DISPPARAMS)) &&
-                        pdp->cArgs > 0 && pdp->rgvarg) {
-                        size_t abytes = 0;
-                        if (tt::checked_mul((size_t)pdp->cArgs, sizeof(VARIANT), &abytes) &&
-                            tt_mem_readable(pdp->rgvarg, abytes)) {
-                            size_t nbind = params.size() < pdp->cArgs ? params.size() : (size_t)pdp->cArgs;
-                            for (size_t k = 0; k < nbind; k++) {
-                                /* COM DISPPARAMS passes arguments in reverse order */
-                                frame->set_member(params[k], pdp->rgvarg[pdp->cArgs - 1 - k], true);
+                    auto *frame = new (std::nothrow) ScriptDispatchObj(state_, u"CallFrame");
+                    if (!frame) {
+                        hr = E_OUTOFMEMORY;
+                    } else {
+                        if (!params.empty() && pdp && tt_mem_readable(pdp, sizeof(DISPPARAMS)) &&
+                            pdp->cArgs > 0 && pdp->rgvarg) {
+                            size_t abytes = 0;
+                            if (tt::checked_mul((size_t)pdp->cArgs, sizeof(VARIANT), &abytes) &&
+                                tt_mem_readable(pdp->rgvarg, abytes)) {
+                                size_t nbind = params.size() < pdp->cArgs ? params.size() : (size_t)pdp->cArgs;
+                                for (size_t k = 0; k < nbind; k++) {
+                                    /* COM DISPPARAMS passes arguments in reverse order */
+                                    frame->set_member(params[k], pdp->rgvarg[pdp->cArgs - 1 - k], true);
+                                }
                             }
                         }
+                        ScriptCallerGuard caller_guard(true, pspCaller);
+                        hr = script_eval_block(frame, state_, body, is_expr, pvarRes, 0);
+                        frame->clear_props();
+                        frame->Release();
                     }
-                    ScriptCallerGuard caller_guard(true, pspCaller);
-                    hr = script_eval_block(frame, state_, body, is_expr, pvarRes, 0);
-                    frame->clear_props();
-                    frame->Release();
                 }
                 if (site_ref) site_ref->ptr->OnLeaveScript();
                 return hr;
@@ -7950,7 +8047,8 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
                 script_split_top(fp, ',', raw);
                 for (auto &x : raw) { auto tx = script_trim(x); if (!tx.empty()) params.push_back(std::move(tx)); }
             }
-            auto *proc = new ScriptDispatchObj(p_->rt_, u"Function");
+            auto *proc = new (std::nothrow) ScriptDispatchObj(p_->rt_, u"Function");
+            if (!proc) return E_OUTOFMEMORY;
             proc->set_proc(c, std::move(params), (flags & 0x20u /* SCRIPTPROC_ISEXPRESSION */) != 0);
             *ppdisp = static_cast<IDispatch *>(proc);
             return S_OK;
@@ -8667,7 +8765,9 @@ public:
     HRESULT WINAPI Clone(IActiveScript_ **ppscript) override
     {
         if (!ppscript || !tt_mem_writable(ppscript, sizeof(void *))) return E_POINTER;
-        *ppscript = new ActiveScriptEngineObj(u16_to_utf8(lang_name_).c_str());
+        auto *cl = new (std::nothrow) ActiveScriptEngineObj(u16_to_utf8(lang_name_).c_str());
+        if (!cl) { *ppscript = nullptr; return E_OUTOFMEMORY; }
+        *ppscript = cl;
         return S_OK;
     }
 };
@@ -8819,7 +8919,9 @@ public:
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         std::vector<VARIANT> empty;
-        *pp = new VariantEnum(std::move(empty));
+        VariantEnum *en = new (std::nothrow) VariantEnum(std::move(empty));
+        if (!en) { *pp = nullptr; return E_OUTOFMEMORY; }
+        *pp = en;
         return S_OK;
     }
     HRESULT WINAPI get_Item(VARIANT, IScriptProcedure_ **pp) override
@@ -8878,13 +8980,17 @@ public:
     HRESULT WINAPI get_CodeObject(IDispatch **ppdispObject) override
     {
         if (!ppdispObject || !tt_mem_writable(ppdispObject, sizeof(void *))) return E_POINTER;
-        *ppdispObject = new EmptyDispatchObj();
+        auto *obj = new (std::nothrow) EmptyDispatchObj();
+        if (!obj) { *ppdispObject = nullptr; return E_OUTOFMEMORY; }
+        *ppdispObject = obj;
         return S_OK;
     }
     HRESULT WINAPI get_Procedures(IScriptProcedureCollection_ **ppdispProcedures) override
     {
         if (!ppdispProcedures || !tt_mem_writable(ppdispProcedures, sizeof(void *))) return E_POINTER;
-        *ppdispProcedures = new ScriptProcedureCollectionObj();
+        auto *col = new (std::nothrow) ScriptProcedureCollectionObj();
+        if (!col) { *ppdispProcedures = nullptr; return E_OUTOFMEMORY; }
+        *ppdispProcedures = col;
         return S_OK;
     }
     HRESULT WINAPI AddCode(BSTR Code) override
@@ -9678,7 +9784,9 @@ public:
         bool has_lang = !language_.empty();
         pthread_mutex_unlock(&mu_);
         if (!has_lang) return E_FAIL;
-        *pp = new EmptyDispatchObj();
+        auto *obj = new (std::nothrow) EmptyDispatchObj();
+        if (!obj) return E_OUTOFMEMORY;
+        *pp = obj;
         return S_OK;
     }
     HRESULT WINAPI get_Procedures(IScriptProcedureCollection_ **pp) override
@@ -9689,7 +9797,9 @@ public:
         bool has_lang = !language_.empty();
         pthread_mutex_unlock(&mu_);
         if (!has_lang) return E_FAIL;
-        *pp = new ScriptProcedureCollectionObj();
+        auto *col = new (std::nothrow) ScriptProcedureCollectionObj();
+        if (!col) return E_OUTOFMEMORY;
+        *pp = col;
         return S_OK;
     }
     HRESULT WINAPI _AboutBox() override { return S_OK; }

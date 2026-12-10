@@ -14,6 +14,7 @@
 #include <math.h>
 #include <algorithm>
 #include <map>
+#include <new>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -1227,7 +1228,8 @@ static WINAPI HANDLE tt_OpenColorProfileW(const PROFILE_ *pr, DWORD access, DWOR
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    auto *p = new ProfileObj();
+    auto *p = new (std::nothrow) ProfileObj();
+    if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     p->access = access ? access : PROFILE_READ_;
     if (pr->dwType == PROFILE_MEMBUFFER_) {
         if (pr->cbDataSize && !tt_mem_readable(pr->pProfileData, pr->cbDataSize)) {
@@ -2182,7 +2184,8 @@ static WINAPI HANDLE tt_WcsCreateIccProfile(HANDLE wcs_profile, DWORD options)
         copied = (src->data.size() >= 132 && memcmp(src->data.data() + 36, "acsp", 4) == 0)
                ? src->data : build_srgb_icc_profile();
     }
-    auto *p = new ProfileObj();
+    auto *p = new (std::nothrow) ProfileObj();
+    if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     p->access = PROFILE_READ_;
     p->data = std::move(copied);
     return register_profile(p);
@@ -2267,7 +2270,8 @@ static WINAPI HANDLE tt_CreateColorTransformW(LOGCOLORSPACEW_ *lcs, HANDLE dest_
     }
     ProfileObj *dp = get_profile(dest_profile);
     if (!dp) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
-    auto *t = new TransformObj();
+    auto *t = new (std::nothrow) TransformObj();
+    if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     t->cmm_id = current_selected_cmm();
     t->intent = (DWORD)lcs->lcsIntent;
     t->src = build_model_from_lcs(lcs->lcsCSType, lcs->lcsEndpoints, lcs->lcsGammaRed, lcs->lcsGammaGreen, lcs->lcsGammaBlue);
@@ -2284,7 +2288,8 @@ static WINAPI HANDLE tt_CreateColorTransformA(LOGCOLORSPACEA_ *lcs, HANDLE dest_
     }
     ProfileObj *dp = get_profile(dest_profile);
     if (!dp) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
-    auto *t = new TransformObj();
+    auto *t = new (std::nothrow) TransformObj();
+    if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     t->cmm_id = current_selected_cmm();
     t->intent = (DWORD)lcs->lcsIntent;
     t->src = build_model_from_lcs(lcs->lcsCSType, lcs->lcsEndpoints, lcs->lcsGammaRed, lcs->lcsGammaGreen, lcs->lcsGammaBlue);
@@ -2310,7 +2315,8 @@ static WINAPI HANDLE tt_CreateMultiProfileTransform(HANDLE *profiles, DWORD npro
     for (DWORD i = 1; i + 1 < nprofiles; i++) {
         if (!get_profile(profiles[i])) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     }
-    auto *t = new TransformObj();
+    auto *t = new (std::nothrow) TransformObj();
+    if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     t->cmm_id = current_selected_cmm();
     t->intent = intents[0];
     t->src = build_model_from_profile(first);

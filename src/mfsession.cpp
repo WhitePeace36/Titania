@@ -24,6 +24,7 @@
 #include "wasapi_com.h"
 #include <algorithm>
 #include <deque>
+#include <new>
 #include <time.h>
 #include <unistd.h>
 
@@ -479,7 +480,12 @@ public:
             tt::ScopedLock l(lock_);
             std::vector<Node *> clones;
             for (auto *n : t->nodes_) {
-                Node *c = new Node(n->type_);
+                Node *c = new (std::nothrow) Node(n->type_);
+                if (!c) {
+                    l.unlock();
+                    for (auto *x : clones) { x->disconnect_all(); x->Release(); }
+                    return E_OUTOFMEMORY;
+                }
                 c->CloneFrom(n);
                 clones.push_back(c);
             }
@@ -523,13 +529,15 @@ public:
 };
 }   /* namespace */
 
-static WINAPI HRESULT tt_MFCreateTopology(IMFTopology_ **out) { if (!out) return E_POINTER; *out = new Topology; return S_OK; }
+static WINAPI HRESULT tt_MFCreateTopology(IMFTopology_ **out) { if (!out) return E_POINTER; Topology *t = new (std::nothrow) Topology; if (!t) { *out = nullptr; return E_OUTOFMEMORY; } *out = t; return S_OK; }
 static WINAPI HRESULT tt_MFCreateTopologyNode(DWORD type, IMFTopologyNode_ **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
     if (type > MF_TOPOLOGY_TEE_NODE) return E_INVALIDARG;
-    *out = new Node(type);
+    Node *n = new (std::nothrow) Node(type);
+    if (!n) return E_OUTOFMEMORY;
+    *out = n;
     return S_OK;
 }
 static WINAPI HRESULT tt_MFGetTopoNodeCurrentType(IMFTopologyNode_ *node, DWORD stream, BOOL output, IMFMediaType_ **type)
@@ -747,8 +755,10 @@ public:
         *out = nullptr;
         Topology *src = Topology::from(in);
         if (!src) return E_INVALIDARG;
-        Topology *t = new Topology;
-        t->CloneFrom(in);
+        Topology *t = new (std::nothrow) Topology;
+        if (!t) return E_OUTOFMEMORY;
+        HRESULT hr_clone = t->CloneFrom(in);
+        if (hr_clone < 0) { t->Release(); return hr_clone; }
         topo_ = t;
         std::vector<Node *> sources;
         for (auto *n : t->nodes_) if (n->type_ == MF_TOPOLOGY_SOURCESTREAM_NODE) sources.push_back(n);
@@ -785,7 +795,7 @@ public:
 };
 }   /* namespace */
 
-static WINAPI HRESULT tt_MFCreateTopoLoader(IMFTopoLoader_ **out) { if (!out) return E_POINTER; *out = new TopoLoader; return S_OK; }
+static WINAPI HRESULT tt_MFCreateTopoLoader(IMFTopoLoader_ **out) { if (!out) return E_POINTER; TopoLoader *tl = new (std::nothrow) TopoLoader; if (!tl) { *out = nullptr; return E_OUTOFMEMORY; } *out = tl; return S_OK; }
 
 /* ================================================================== clocks */
 
@@ -1166,10 +1176,10 @@ HRESULT WINAPI PresentationClock::QueryInterface(const GUID &iid, void **out)
 }
 }   /* namespace */
 
-static WINAPI HRESULT tt_MFCreateSystemTimeSource(IMFPresentationTimeSource_ **out) { if (!out) return E_POINTER; *out = new SystemTimeSource; return S_OK; }
+static WINAPI HRESULT tt_MFCreateSystemTimeSource(IMFPresentationTimeSource_ **out) { if (!out) return E_POINTER; SystemTimeSource *s = new (std::nothrow) SystemTimeSource; if (!s) { *out = nullptr; return E_OUTOFMEMORY; } *out = s; return S_OK; }
 /* mfsinks.cpp: the audio renderer's presentation time source */
 IMFPresentationTimeSource_ *tt_mf_audio_time_source(void) { return new SystemTimeSource(true); }
-static WINAPI HRESULT tt_MFCreatePresentationClock(IMFPresentationClock_ **out) { if (!out) return E_POINTER; *out = new PresentationClock; return S_OK; }
+static WINAPI HRESULT tt_MFCreatePresentationClock(IMFPresentationClock_ **out) { if (!out) return E_POINTER; PresentationClock *c = new (std::nothrow) PresentationClock; if (!c) { *out = nullptr; return E_OUTOFMEMORY; } *out = c; return S_OK; }
 
 /* ================================================================== the media session */
 
@@ -2124,7 +2134,9 @@ HRESULT WINAPI SessionServices::GetService(const GUID &service, const GUID &iid,
 static WINAPI HRESULT tt_MFCreateMediaSession(IMFAttributes_ *config, IMFMediaSession_ **out)
 {
     if (!out) return E_POINTER;
-    *out = new Session(config);
+    Session *s = new (std::nothrow) Session(config);
+    if (!s) { *out = nullptr; return E_OUTOFMEMORY; }
+    *out = s;
     return S_OK;
 }
 
@@ -2273,8 +2285,15 @@ static WINAPI HRESULT tt_MFEnumDeviceSources(IMFAttributes_ *attrs, IMFActivate_
 
     UINT out_n = 0;
     const PROPERTYKEY &pkey_friendly = tt_wasapi::PKEY_Device_FriendlyName;
-    for (IMMDevice_mf *d : devs) {
-        DeviceSourceActivate *act = new DeviceSourceActivate();
+    for (size_t di = 0; di < devs.size(); di++) {
+        IMMDevice_mf *d = devs[di];
+        DeviceSourceActivate *act = new (std::nothrow) DeviceSourceActivate();
+        if (!act) {
+            for (UINT k = 0; k < out_n; k++) arr[k]->Release();
+            co_free_fn(arr);
+            for (size_t k = di; k < devs.size(); k++) devs[k]->Release();
+            return E_OUTOFMEMORY;
+        }
         act->SetGUID(MF_DEVSOURCE_ATTR_SOURCE_TYPE, MF_DEVSOURCE_ATTR_AUDCAP_GUID);
         if (has_role) act->SetUINT32(MF_DEVSOURCE_ATTR_AUDCAP_ROLE, role);
         WCHAR *id = nullptr;
@@ -2991,7 +3010,9 @@ HRESULT add_audio_type(IMFCollection_ *col, const GUID &sub, UINT ch, UINT rate,
 static WINAPI HRESULT tt_MFCreateSimpleTypeHandler(IMFMediaTypeHandler_ **out)
 {
     if (!out) return E_POINTER;
-    *out = new SimpleTypeHandler;
+    SimpleTypeHandler *h = new (std::nothrow) SimpleTypeHandler;
+    if (!h) { *out = nullptr; return E_OUTOFMEMORY; }
+    *out = h;
     return S_OK;
 }
 
@@ -2999,7 +3020,8 @@ static WINAPI HRESULT tt_MFCreateSampleCopierMFT(IMFTransform_ **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
-    SampleCopierMFT *mft = new SampleCopierMFT;
+    SampleCopierMFT *mft = new (std::nothrow) SampleCopierMFT;
+    if (!mft) return E_OUTOFMEMORY;
     HRESULT hr = mft->init();
     if (hr < 0) { mft->Release(); return hr; }
     *out = mft;
@@ -3009,14 +3031,17 @@ static WINAPI HRESULT tt_MFCreateSampleCopierMFT(IMFTransform_ **out)
 static WINAPI HRESULT tt_MFCreateStandardQualityManager(IMFQualityManager_ **out)
 {
     if (!out) return E_POINTER;
-    *out = new StandardQualityManager;
+    StandardQualityManager *qm = new (std::nothrow) StandardQualityManager;
+    if (!qm) { *out = nullptr; return E_OUTOFMEMORY; }
+    *out = qm;
     return S_OK;
 }
 
 static WINAPI HRESULT tt_MFCreateSequencerSegmentOffset(DWORD id, LONGLONG offset, PROPVARIANT *out)
 {
     if (!out) return E_POINTER;
-    SequencerSegmentOffset *obj = new SequencerSegmentOffset(id, offset);
+    SequencerSegmentOffset *obj = new (std::nothrow) SequencerSegmentOffset(id, offset);
+    if (!obj) { memset(out, 0, sizeof *out); return E_OUTOFMEMORY; }
     PROPVARIANT pv = {};
     pv.vt = VT_UNKNOWN;
     pv.punkVal = static_cast<tt::IUnknown *>(obj);
@@ -3240,7 +3265,8 @@ public:
     HRESULT WINAPI Clone(IMFPresentationDescriptor_ **out) override
     {
         if (!out) return E_POINTER;
-        EmptyPresentationDescriptor *c = new EmptyPresentationDescriptor;
+        EmptyPresentationDescriptor *c = new (std::nothrow) EmptyPresentationDescriptor;
+        if (!c) { *out = nullptr; return E_OUTOFMEMORY; }
         CopyAllItems(c);
         *out = c;
         return S_OK;
@@ -3313,7 +3339,9 @@ public:
         if (src_pd) {
             hr = src_pd.get()->Clone(out);
         } else {
-            *out = new EmptyPresentationDescriptor;
+            EmptyPresentationDescriptor *epd = new (std::nothrow) EmptyPresentationDescriptor;
+            if (!epd) return E_OUTOFMEMORY;
+            *out = epd;
         }
         if (hr >= 0 && *out) (*out)->SetUINT32(MF_PD_PLAYBACK_ELEMENT_ID, seg_id);
         return hr;
@@ -3697,7 +3725,8 @@ static WINAPI HRESULT tt_MFCreateSequencerSource(tt::IUnknown *pReserved, IMFSeq
     if (!ppSequencerSource) return E_POINTER;
     *ppSequencerSource = nullptr;
     if (pReserved) return E_INVALIDARG;
-    SequencerSource *s = new SequencerSource;
+    SequencerSource *s = new (std::nothrow) SequencerSource;
+    if (!s) return E_OUTOFMEMORY;
     HRESULT hr = s->QueryInterface(IID_IMFSequencerSource, (void **)ppSequencerSource);
     s->Release();
     return hr;
@@ -3706,7 +3735,9 @@ static WINAPI HRESULT tt_MFCreateSequencerSource(tt::IUnknown *pReserved, IMFSeq
 static WINAPI HRESULT tt_CreateNamedPropertyStore(INamedPropertyStore_mf **ppStore)
 {
     if (!ppStore) return E_POINTER;
-    *ppStore = new NamedPropertyStore;
+    NamedPropertyStore *st = new (std::nothrow) NamedPropertyStore;
+    if (!st) { *ppStore = nullptr; return E_OUTOFMEMORY; }
+    *ppStore = st;
     return S_OK;
 }
 

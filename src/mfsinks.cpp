@@ -19,6 +19,7 @@
 #include "gdi.h"
 #include <climits>
 #include <deque>
+#include <new>
 
 using namespace tt_mfattr;
 
@@ -576,7 +577,9 @@ HRESULT WINAPI StreamSink::GetMediaTypeHandler(IMFMediaTypeHandler_ **out)
     *out = nullptr;
     tt::ScopedLock l(sink->lock_);
     if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
-    *out = new TypeHandler(sink);
+    TypeHandler *h = new (std::nothrow) TypeHandler(sink);
+    if (!h) return E_OUTOFMEMORY;
+    *out = h;
     return S_OK;
 }
 HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
@@ -885,9 +888,12 @@ HRESULT create_grabber(IMFAttributes_ *attrs, IMFMediaSink_ **out)
 static WINAPI HRESULT tt_MFCreateSampleGrabberSinkActivate(IMFMediaType_ *type, IMFSampleGrabberSinkCallback_ *cb, IMFActivate_ **out)
 {
     if (!type || !cb || !out) return E_POINTER;
-    SinkActivate *a = new SinkActivate(create_grabber);
-    IMFMediaType_ *copy;
-    tt_mf_create_media_type(&copy);
+    *out = nullptr;
+    SinkActivate *a = new (std::nothrow) SinkActivate(create_grabber);
+    if (!a) return E_OUTOFMEMORY;
+    IMFMediaType_ *copy = nullptr;
+    HRESULT hr = tt_mf_create_media_type(&copy);
+    if (hr < 0 || !copy) { a->Release(); return hr < 0 ? hr : E_OUTOFMEMORY; }
     type->CopyAllItems(copy);
     a->SetUnknown(TT_GRABBER_TYPE, copy);
     a->SetUnknown(TT_GRABBER_CALLBACK, cb);
@@ -1166,7 +1172,9 @@ static WINAPI HRESULT tt_MFCreateAudioRenderer(IMFAttributes_ *attrs, IMFMediaSi
 static WINAPI HRESULT tt_MFCreateAudioRendererActivate(IMFActivate_ **out)
 {
     if (!out) return E_POINTER;
-    *out = new SinkActivate(create_audio_renderer);
+    SinkActivate *a = new (std::nothrow) SinkActivate(create_audio_renderer);
+    if (!a) { *out = nullptr; return E_OUTOFMEMORY; }
+    *out = a;
     return S_OK;
 }
 
@@ -1382,7 +1390,8 @@ HRESULT create_video_renderer(IMFAttributes_ *attrs, IMFMediaSink_ **out)
 static WINAPI HRESULT tt_MFCreateVideoRendererActivate(HWND hwnd, IMFActivate_ **out)
 {
     if (!out) return E_POINTER;
-    SinkActivate *a = new SinkActivate(create_video_renderer);
+    SinkActivate *a = new (std::nothrow) SinkActivate(create_video_renderer);
+    if (!a) { *out = nullptr; return E_OUTOFMEMORY; }
     a->SetUINT64(MF_ACTIVATE_VIDEO_WINDOW, (ULONGLONG)(ULONG_PTR)hwnd);
     *out = a;
     return S_OK;

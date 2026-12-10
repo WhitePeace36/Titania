@@ -20,6 +20,7 @@
 #include <cstring>
 #include <ctime>
 #include <mutex>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -1872,21 +1873,30 @@ static WINAPI void tt_WSDDetachLinkedMemory(void *pVoid)
 static WINAPI HRESULT tt_WSDXMLCreateContext(void **ppContext)
 {
     if (!ppContext || !tt_mem_writable(ppContext, sizeof(*ppContext))) return HR_E_POINTER_;
-    *ppContext = static_cast<tt_wsd::IWSDXMLContextObj *>(new tt_wsd::WsdXmlContextImpl());
+    *ppContext = nullptr;
+    auto *obj = new (std::nothrow) tt_wsd::WsdXmlContextImpl();
+    if (!obj) return HR_E_OUTOFMEM_;
+    *ppContext = static_cast<tt_wsd::IWSDXMLContextObj *>(obj);
     return 0;
 }
 
 static WINAPI HRESULT tt_WSDCreateUdpAddress(void **ppAddress)
 {
     if (!ppAddress || !tt_mem_writable(ppAddress, sizeof(*ppAddress))) return HR_E_POINTER_;
-    *ppAddress = static_cast<tt_wsd::IWSDUdpAddressObj *>(new tt_wsd::WsdUdpAddressImpl());
+    *ppAddress = nullptr;
+    auto *obj = new (std::nothrow) tt_wsd::WsdUdpAddressImpl();
+    if (!obj) return HR_E_OUTOFMEM_;
+    *ppAddress = static_cast<tt_wsd::IWSDUdpAddressObj *>(obj);
     return 0;
 }
 
 static WINAPI HRESULT tt_WSDCreateUdpMessageParameters(void **ppTxParams)
 {
     if (!ppTxParams || !tt_mem_writable(ppTxParams, sizeof(*ppTxParams))) return HR_E_POINTER_;
-    *ppTxParams = static_cast<tt_wsd::IWSDUdpMessageParametersObj *>(new tt_wsd::WsdUdpMsgParamsImpl());
+    *ppTxParams = nullptr;
+    auto *obj = new (std::nothrow) tt_wsd::WsdUdpMsgParamsImpl();
+    if (!obj) return HR_E_OUTOFMEM_;
+    *ppTxParams = static_cast<tt_wsd::IWSDUdpMessageParametersObj *>(obj);
     return 0;
 }
 
@@ -1895,8 +1905,9 @@ static WINAPI HRESULT tt_WSDCreateDiscoveryProvider(void *pContext, void **ppPro
     if (!ppProvider || !tt_mem_writable(ppProvider, sizeof(*ppProvider))) return HR_E_POINTER_;
     *ppProvider = nullptr;
     if (pContext && !tt_wsd::com_ptr_readable(pContext)) return HR_E_INVALIDARG_;
-    *ppProvider = static_cast<tt_wsd::IWSDiscoveryProviderObj *>(
-        new tt_wsd::WsdDiscoveryProviderImpl((tt_wsd::IWSDXMLContextObj *)pContext));
+    auto *obj = new (std::nothrow) tt_wsd::WsdDiscoveryProviderImpl((tt_wsd::IWSDXMLContextObj *)pContext);
+    if (!obj) return HR_E_OUTOFMEM_;
+    *ppProvider = static_cast<tt_wsd::IWSDiscoveryProviderObj *>(obj);
     return 0;
 }
 
@@ -1908,8 +1919,9 @@ static WINAPI HRESULT tt_WSDCreateDiscoveryPublisher(void *pContext, void **ppPu
     if (!ppPublisher || !tt_mem_writable(ppPublisher, sizeof(*ppPublisher))) return HR_E_POINTER_;
     *ppPublisher = nullptr;
     if (pContext && !tt_wsd::com_ptr_readable(pContext)) return HR_E_INVALIDARG_;
-    *ppPublisher = static_cast<tt_wsd::IWSDiscoveryPublisherObj *>(
-        new tt_wsd::WsdDiscoveryPublisherImpl((tt_wsd::IWSDXMLContextObj *)pContext));
+    auto *obj = new (std::nothrow) tt_wsd::WsdDiscoveryPublisherImpl((tt_wsd::IWSDXMLContextObj *)pContext);
+    if (!obj) return HR_E_OUTOFMEM_;
+    *ppPublisher = static_cast<tt_wsd::IWSDiscoveryPublisherObj *>(obj);
     return 0;
 }
 
