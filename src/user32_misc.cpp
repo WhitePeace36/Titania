@@ -528,6 +528,13 @@ static bool prop_match(const tt_prop *p, LPCWSTR n)
     for (; *a && *b; a++, b++) if (towlower(*a) != towlower(*b)) return false;
     return *a == *b;
 }
+/* reads the name before prop_lock is taken: a fault under the lock would leave it locked for good */
+static void prop_name_touch(LPCWSTR n)
+{
+    if (prop_is_atom(n)) return;
+    size_t len = tt_wcslen(n);
+    __asm__ volatile("" : : "r"(len));
+}
 static tt_prop **prop_find(tt_window *w, LPCWSTR n)
 {
     tt_prop **pp = &w->props;
@@ -538,6 +545,7 @@ static WINAPI BOOL tt_SetPropW(HWND h, LPCWSTR n, HANDLE d)
 {
     tt_window *w = tt_window_get(h);
     if (!w || !n) { tt_set_last_error(w ? ERROR_INVALID_PARAMETER : ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    prop_name_touch(n);
     tt::ScopedLock l(prop_lock);
     tt_prop **pp = prop_find(w, n);
     if (!*pp) {
@@ -553,6 +561,7 @@ static WINAPI HANDLE tt_GetPropW(HWND h, LPCWSTR n)
 {
     tt_window *w = tt_window_get(h);
     if (!w || !n) return NULL;
+    prop_name_touch(n);
     tt::ScopedLock l(prop_lock);
     tt_prop *p = *prop_find(w, n);
     return p ? p->data : NULL;
@@ -561,6 +570,7 @@ static WINAPI HANDLE tt_RemovePropW(HWND h, LPCWSTR n)
 {
     tt_window *w = tt_window_get(h);
     if (!w || !n) return NULL;
+    prop_name_touch(n);
     tt::ScopedLock l(prop_lock);
     tt_prop **pp = prop_find(w, n), *p = *pp;
     if (!p) return NULL;

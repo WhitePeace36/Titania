@@ -151,7 +151,14 @@ void tt_mf_object_deleted(HGDIOBJ h);
 bool tt_mf_gradient(gdi_dc *dc, const void *vert, ULONG nvert, const ULONG *idx, ULONG ngrad, ULONG mode);
 void gdi_lock(void);
 void gdi_unlock(void);
-struct gdi_guard { gdi_guard() { gdi_lock(); } ~gdi_guard() { gdi_unlock(); } };
+struct gdi_lock_hold { gdi_lock_hold() { gdi_lock(); } ~gdi_lock_hold() { gdi_unlock(); } };
+/* Many GDI functions read and write program memory under the lock (points, text, bitmap bits), and a fault there
+ * reaches the program's __try: the unwind that leaves the function gives the lock back */
+struct gdi_guard {
+    gdi_lock_hold lock;
+    tt_unwind_entry on_unwind;
+    __attribute__((always_inline)) gdi_guard() : on_unwind(nullptr, [](void *) { gdi_unlock(); }) {}   /* (it takes the caller's frame) */
+};
 
 /* ---- 32 bpp drawing views */
 struct gdi_view { uint32_t *px; long pitch; int w, h; };   /* pitch in pixels, signed */

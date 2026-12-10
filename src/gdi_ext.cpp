@@ -284,8 +284,9 @@ typedef int (WINAPI *ICMENUMPROCA_)(LPSTR, LPARAM);
 static WINAPI BOOL tt_SetICMProfileW(HDC hdc, LPWSTR lpFileName)
 {
     if (!valid_dc(hdc) || !lpFileName || !lpFileName[0]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::u16string name((const char16_t *)lpFileName);
     tt::ScopedLock l(gdi_ext_lock);
-    dc_icm_profile[hdc] = std::u16string((const char16_t *)lpFileName);
+    dc_icm_profile[hdc] = name;
     return TRUE;
 }
 

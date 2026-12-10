@@ -1336,9 +1336,10 @@ static WINAPI BOOL tt_GetPointerInputTransform(UINT32 pointerId, UINT32 historyC
     std::vector<const FrameContact *> hist;
     collect_pointer_history_locked(pointerId, PT_POINTER_, hist);
     if (hist.empty() || historyCount > hist.size()) { pthread_mutex_unlock(&pointer_lock); return no_pointer(); }
-    for (UINT32 i = 0; i < historyCount; i++)
-        memcpy((uint8_t *)inputTransform + i * sizeof(INPUT_TRANSFORM_), &hist[i]->transform, sizeof(INPUT_TRANSFORM_));
+    std::vector<INPUT_TRANSFORM_> out(historyCount);
+    for (UINT32 i = 0; i < historyCount; i++) out[i] = hist[i]->transform;
     pthread_mutex_unlock(&pointer_lock);
+    memcpy(inputTransform, out.data(), historyCount * sizeof(INPUT_TRANSFORM_));
     return TRUE;
 }
 
@@ -1640,9 +1641,10 @@ static WINAPI BOOL tt_GetTouchInputInfo(HANDLE hTouchInput, UINT cInputs, void *
     pthread_mutex_lock(&pointer_lock);
     for (const auto &e : touch_handles) {
         if (e.handle == hTouchInput) {
-            UINT n = cInputs < (UINT)e.inputs.size() ? cInputs : (UINT)e.inputs.size();
-            if (n) memcpy(pInputs, e.inputs.data(), n * sizeof(TOUCHINPUT_));
+            const auto inputs = e.inputs;
             pthread_mutex_unlock(&pointer_lock);
+            UINT n = cInputs < (UINT)inputs.size() ? cInputs : (UINT)inputs.size();
+            if (n) memcpy(pInputs, inputs.data(), n * sizeof(TOUCHINPUT_));
             return TRUE;
         }
     }
@@ -1812,10 +1814,10 @@ static WINAPI BOOL tt_GetGestureConfig(HWND h, DWORD reserved, DWORD flags, UINT
     UINT count = 0;
     memcpy(&count, pcount, sizeof count);
     if (count > 256 || (count && !cfg)) return no_pointer();
+    std::vector<GestureConfig_> list(count);
+    if (count) memcpy(list.data(), cfg, count * sizeof(GestureConfig_));
     pthread_mutex_lock(&gesture_lock);
-    for (UINT i = 0; i < count; i++) {
-        GestureConfig_ g = {};
-        memcpy(&g, (const uint8_t *)cfg + i * sizeof(GestureConfig_), sizeof(GestureConfig_));
+    for (GestureConfig_ &g : list) {
         g.dwWant = 0; g.dwBlock = 0;
         for (HWND cur = h; cur; ) {
             bool found = false;
@@ -1830,9 +1832,9 @@ static WINAPI BOOL tt_GetGestureConfig(HWND h, DWORD reserved, DWORD flags, UINT
             tt_window *w = tt_window_get(cur);
             cur = w ? w->parent : nullptr;
         }
-        memcpy((uint8_t *)cfg + i * sizeof(GestureConfig_), &g, sizeof(GestureConfig_));
     }
     pthread_mutex_unlock(&gesture_lock);
+    if (count) memcpy(cfg, list.data(), count * sizeof(GestureConfig_));
     return TRUE;
 }
 

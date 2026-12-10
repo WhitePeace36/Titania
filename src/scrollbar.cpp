@@ -770,10 +770,13 @@ static WINAPI BOOL tt_FlatSB_SetScrollProp(HWND h, UINT p, INT_PTR v, BOOL r)
 static WINAPI BOOL tt_FlatSB_GetScrollProp(HWND h, UINT p, int *v)
 {
     if (!v || !tt_window_get(h)) return FALSE;
-    std::lock_guard<std::mutex> l(sb_lock);
-    auto it = flat_map.find(h);
-    if (it == flat_map.end()) return FALSE;
-    const flat_sb &f = it->second;
+    flat_sb f;
+    {
+        std::lock_guard<std::mutex> l(sb_lock);
+        auto it = flat_map.find(h);
+        if (it == flat_map.end()) return FALSE;
+        f = it->second;
+    }
     switch (p) {
     case WSB_PROP_CYVSCROLL: *v = f.cyvscroll; return TRUE;
     case WSB_PROP_CXHSCROLL: *v = f.cxhscroll; return TRUE;

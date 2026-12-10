@@ -465,9 +465,10 @@ static WINAPI BOOL tt_ImmGetConversionStatus(void *himc, DWORD *conv, DWORD *sen
 {
     imc_ref c = ctx_of(himc);
     if (!c) return FALSE;
-    tt::ScopedLock l(imm_lock);
-    if (conv) *conv = c->conversion;
-    if (sent) *sent = c->sentence;
+    DWORD cv, st;   /* program memory is written without the lock: a fault there would leave it locked (so below) */
+    { tt::ScopedLock l(imm_lock); cv = c->conversion; st = c->sentence; }
+    if (conv) *conv = cv;
+    if (sent) *sent = st;
     return TRUE;
 }
 static WINAPI BOOL tt_ImmSetConversionStatus(void *himc, DWORD conv, DWORD sent)
@@ -586,28 +587,32 @@ static WINAPI BOOL tt_ImmSetCompositionWindow(void *himc, const COMPOSITIONFORM_
 {
     imc_ref c = ctx_of(himc);
     if (!c || !cf) { tt_set_last_error(87); return FALSE; }
-    { tt::ScopedLock l(imm_lock); c->cf = *cf; }
+    const COMPOSITIONFORM_ in = *cf;
+    { tt::ScopedLock l(imm_lock); c->cf = in; }
     HWND h = owner_of(c.get());
     if (h) { send(h, WM_IME_NOTIFY, IMN_SETCOMPOSITIONWINDOW, 0); report_cursor(h); }
     return TRUE;
 }
-static WINAPI BOOL tt_ImmGetCompositionWindow(void *himc, COMPOSITIONFORM_ *cf) { imc_ref c = ctx_of(himc); if (!c || !cf) return FALSE; tt::ScopedLock l(imm_lock); *cf = c->cf; return TRUE; }
+static WINAPI BOOL tt_ImmGetCompositionWindow(void *himc, COMPOSITIONFORM_ *cf) { imc_ref c = ctx_of(himc); if (!c || !cf) return FALSE; COMPOSITIONFORM_ out; { tt::ScopedLock l(imm_lock); out = c->cf; } *cf = out; return TRUE; }
 static WINAPI BOOL tt_ImmSetCandidateWindow(void *himc, const CANDIDATEFORM_ *cand)
 {
     imc_ref c = ctx_of(himc);
-    if (!c || !cand || cand->dwIndex > 3) { tt_set_last_error(87); return FALSE; }
-    { tt::ScopedLock l(imm_lock); c->cand[cand->dwIndex] = *cand; }
+    if (!c || !cand) { tt_set_last_error(87); return FALSE; }
+    const CANDIDATEFORM_ in = *cand;
+    if (in.dwIndex > 3) { tt_set_last_error(87); return FALSE; }
+    { tt::ScopedLock l(imm_lock); c->cand[in.dwIndex] = in; }
     HWND h = owner_of(c.get());
-    if (h) { send(h, WM_IME_NOTIFY, IMN_SETCANDIDATEPOS, (LPARAM)(1u << cand->dwIndex)); report_cursor(h); }
+    if (h) { send(h, WM_IME_NOTIFY, IMN_SETCANDIDATEPOS, (LPARAM)(1u << in.dwIndex)); report_cursor(h); }
     return TRUE;
 }
 static WINAPI BOOL tt_ImmGetCandidateWindow(void *himc, DWORD index, CANDIDATEFORM_ *cand)
 {
     imc_ref c = ctx_of(himc);
     if (!c || !cand || index > 3) return FALSE;
-    tt::ScopedLock l(imm_lock);
-    if (!c->cand[index].dwStyle) return FALSE;
-    *cand = c->cand[index];
+    CANDIDATEFORM_ out;
+    { tt::ScopedLock l(imm_lock); out = c->cand[index]; }
+    if (!out.dwStyle) return FALSE;
+    *cand = out;
     return TRUE;
 }
 /* The candidate lists of a context. The compositor's input method draws its own candidate popup and
@@ -1152,14 +1157,12 @@ static WINAPI UINT tt_ImmGetVirtualKey(HWND hWnd)
 static WINAPI void *tt_ImmInstallIMEW(LPCWSTR lpszIMEFileName, LPCWSTR lpszLayoutText)
 {
     if (!lpszIMEFileName || !lpszIMEFileName[0]) return nullptr;
+    std::u16string file((const char16_t *)lpszIMEFileName), text(lpszLayoutText ? (const char16_t *)lpszLayoutText : (const char16_t *)lpszIMEFileName);
     tt::ScopedLock l(imm_lock);
     DWORD kl = g_next_installed_hkl;
     g_next_installed_hkl += 0x00010000u;
     registered_ime_hkls.insert(kl);
-    installed_imes[kl] = {
-        std::u16string((const char16_t *)lpszIMEFileName),
-        lpszLayoutText ? std::u16string((const char16_t *)lpszLayoutText) : std::u16string((const char16_t *)lpszIMEFileName)
-    };
+    installed_imes[kl] = { file, text };
     return (void *)(uintptr_t)kl;
 }
 static WINAPI void *tt_ImmInstallIMEA(LPCSTR lpszIMEFileName, LPCSTR lpszLayoutText)

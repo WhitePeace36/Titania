@@ -376,8 +376,10 @@ static WINAPI int tt_GetWindowRgnBox(HWND h, RECT *r)
     if (!w || !r) return 0;
     pthread_mutex_lock(&tt_wrgn_lock);
     int k = 0;
-    if (w->wrgn) { pixman_box32_t *e = pixman_region32_extents(w->wrgn); *r = { e->x1, e->y1, e->x2, e->y2 }; k = region_kind(w->wrgn); }
+    RECT box;
+    if (w->wrgn) { pixman_box32_t *e = pixman_region32_extents(w->wrgn); box = { e->x1, e->y1, e->x2, e->y2 }; k = region_kind(w->wrgn); }
     pthread_mutex_unlock(&tt_wrgn_lock);
+    if (k) *r = box;
     return k;
 }
 static WINAPI BOOL tt_GetWindowDisplayAffinity(HWND h, DWORD *a) { if (!tt_window_get(h) || !a) return FALSE; *a = 0; return TRUE; }

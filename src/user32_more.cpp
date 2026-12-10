@@ -105,10 +105,11 @@ static WINAPI BOOL tt_ShutdownBlockReasonCreate(HWND h, const WCHAR *reason)
     if (!u32<BOOL (WINAPI *)(HWND)>("IsWindow")(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }
     if (!tt_window_get(h)) { set_error(ERROR_ACCESS_DENIED_); return FALSE; }
     if (!reason) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::u16string text((const char16_t *)reason);
     tt::ScopedLock l(sbr_lock);
     if (!sbr) sbr = new std::map<HWND, std::u16string>;
     for (auto it = sbr->begin(); it != sbr->end(); ) it = tt_window_get(it->first) ? std::next(it) : sbr->erase(it);   /* destroyed windows */
-    (*sbr)[h] = std::u16string((const char16_t *)reason);
+    (*sbr)[h] = text;
     return TRUE;
 }
 static WINAPI BOOL tt_ShutdownBlockReasonDestroy(HWND h)
@@ -123,13 +124,17 @@ static WINAPI BOOL tt_ShutdownBlockReasonQuery(HWND h, WCHAR *buf, DWORD *len)
 {
     if (!u32<BOOL (WINAPI *)(HWND)>("IsWindow")(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }
     if (!len) { set_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt::ScopedLock l(sbr_lock);
-    auto it = sbr ? sbr->find(h) : decltype(sbr->end())();
-    if (!sbr || it == sbr->end()) return FALSE;
-    DWORD need = (DWORD)it->second.size() + 1;
+    std::u16string text;
+    {
+        tt::ScopedLock l(sbr_lock);
+        auto it = sbr ? sbr->find(h) : decltype(sbr->end())();
+        if (!sbr || it == sbr->end()) return FALSE;
+        text = it->second;
+    }
+    DWORD need = (DWORD)text.size() + 1;
     if (!buf) { *len = need; return TRUE; }
     if (*len < need) { *len = need; set_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    memcpy(buf, it->second.c_str(), need * sizeof(WCHAR));
+    memcpy(buf, text.c_str(), need * sizeof(WCHAR));
     *len = need;
     return TRUE;
 }
