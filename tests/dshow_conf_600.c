@@ -454,6 +454,54 @@ static void test_devenum_and_filterdata(void)
                                 }
                                 CoTaskMemFree(rf);
                             }
+                            /* Regression (rev-600 H1): back-to-back ParseFilterData + release IAMFilterData
+                             * before dereferencing *ppRegFilter2 must neither clobber nor UAF. */
+                            {
+                                IFilterMapper2 *fm2 = NULL;
+                                T_IAMFilterData *fd2 = NULL;
+                                if (CoCreateInstance(&CLSID_FilterMapper2, NULL, CLSCTX_INPROC_SERVER, &IID_IFilterMapper2, (void **)&fm2) == S_OK && fm2 &&
+                                    IFilterMapper2_QueryInterface(fm2, &T_IID_IAMFilterData, (void **)&fd2) == S_OK && fd2) {
+                                    REGFILTER2 rf_in;
+                                    BYTE *blob2 = NULL;
+                                    ULONG len2 = 0;
+                                    BYTE *raw1 = NULL, *raw2 = NULL;
+                                    memset(&rf_in, 0, sizeof(rf_in));
+                                    rf_in.dwVersion = 2;
+                                    rf_in.dwMerit = 0x600002;
+                                    hr = fd2->lpVtbl->CreateFilterData(fd2, &rf_in, &blob2, &len2);
+                                    CHECK(hr == S_OK && blob2 != NULL && len2 >= 16, "H1 CreateFilterData blob2 hr=%#lx len=%lu", (unsigned long)hr, len2);
+                                    if (hr == S_OK && blob2) {
+                                        HRESULT hr1 = fd2->lpVtbl->ParseFilterData(fd2, data, len, &raw1);
+                                        HRESULT hr2 = fd2->lpVtbl->ParseFilterData(fd2, blob2, len2, &raw2);
+                                        CHECK(hr1 == S_OK && raw1 != NULL && hr2 == S_OK && raw2 != NULL && raw1 != raw2,
+                                              "H1 back-to-back ParseFilterData hr1=%#lx hr2=%#lx raw1=%p raw2=%p",
+                                              (unsigned long)hr1, (unsigned long)hr2, raw1, raw2);
+                                        /* Release parser + FilterMapper2 BEFORE reading *raw1 and *raw2 */
+                                        fd2->lpVtbl->Release(fd2); fd2 = NULL;
+                                        IFilterMapper2_Release(fm2); fm2 = NULL;
+                                        if (hr1 == S_OK && raw1 && hr2 == S_OK && raw2) {
+                                            REGFILTER2 *rf1 = *(REGFILTER2 **)raw1;
+                                            REGFILTER2 *rf2 = *(REGFILTER2 **)raw2;
+                                            CHECK(rf1 && rf2 && rf1 != rf2, "H1 distinct REGFILTER2 pointers after parser release");
+                                            if (rf1) {
+                                                CHECK(rf1->dwVersion == 2 && rf1->dwMerit == 0x400001 && rf1->cPins2 == 2,
+                                                      "H1 rf1 intact after second parse + parser release (merit=%#lx pins=%lu)",
+                                                      rf1->dwMerit, rf1->cPins2);
+                                                CoTaskMemFree(rf1);
+                                            }
+                                            if (rf2) {
+                                                CHECK(rf2->dwVersion == 2 && rf2->dwMerit == 0x600002 && rf2->cPins2 == 0,
+                                                      "H1 rf2 intact after parser release (merit=%#lx pins=%lu)",
+                                                      rf2->dwMerit, rf2->cPins2);
+                                                CoTaskMemFree(rf2);
+                                            }
+                                        }
+                                        CoTaskMemFree(blob2);
+                                    }
+                                }
+                                if (fd2) fd2->lpVtbl->Release(fd2);
+                                if (fm2) IFilterMapper2_Release(fm2);
+                            }
                             SafeArrayUnaccessData(fdv.parray);
                         }
                     }
@@ -651,6 +699,54 @@ static HRESULT WINAPI testdmo_cf_lock(IClassFactory *f, BOOL l) { (void)f; (void
 static const IClassFactoryVtbl g_testdmo_cf_vtbl = { testdmo_cf_qi, testdmo_cf_addref, testdmo_cf_release, testdmo_cf_create, testdmo_cf_lock };
 static IClassFactory g_testdmo_cf = { (IClassFactoryVtbl *)&g_testdmo_cf_vtbl };
 
+typedef struct {
+    IUnknown unk;
+    LONG refs;
+    LONG destroyed;
+    LONG destroy_reentered;
+    IUnknown *inner_wrapper;
+} AggDmoOuter;
+
+static HRESULT WINAPI agg_dmo_outer_qi(IUnknown *i, REFIID iid, void **out)
+{
+    AggDmoOuter *self = (AggDmoOuter *)i;
+    if (IsEqualGUID(iid, &IID_IUnknown)) {
+        InterlockedIncrement(&self->refs);
+        *out = &self->unk;
+        return S_OK;
+    }
+    if (self->inner_wrapper)
+        return IUnknown_QueryInterface(self->inner_wrapper, iid, out);
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI agg_dmo_outer_addref(IUnknown *i)
+{
+    AggDmoOuter *self = (AggDmoOuter *)i;
+    return (ULONG)InterlockedIncrement(&self->refs);
+}
+static ULONG WINAPI agg_dmo_outer_release(IUnknown *i)
+{
+    AggDmoOuter *self = (AggDmoOuter *)i;
+    LONG r = InterlockedDecrement(&self->refs);
+    if (r == 0) {
+        LONG d = InterlockedIncrement(&self->destroyed);
+        if (d > 1) {
+            InterlockedIncrement(&self->destroy_reentered);
+            return 0;
+        }
+        if (self->inner_wrapper) {
+            IUnknown *w = self->inner_wrapper;
+            self->inner_wrapper = NULL;
+            IUnknown_Release(w);
+        }
+    }
+    return (ULONG)r;
+}
+static const IUnknownVtbl g_agg_dmo_outer_vtbl = {
+    agg_dmo_outer_qi, agg_dmo_outer_addref, agg_dmo_outer_release
+};
+
 static void test_dmowrapper(void)
 {
     DWORD cookie = 0;
@@ -686,6 +782,51 @@ static void test_dmowrapper(void)
         ULONG rem = IBaseFilter_Release(flt);
         CHECK(rem == 0 && g_dmo_inner_refs == 0, "DMOWrapper Release=%lu inner_refs=%ld (zero cycle)", rem, g_dmo_inner_refs);
     }
+
+    /* Regression (rev-600 H2): aggregating DMOWrapperFilter inside a custom outer IUnknown
+     * and calling Init() must destroy cleanly with zero recursive outer AddRef/Release. */
+    {
+        AggDmoOuter outer;
+        static const GUID kNullGuid = { 0 };
+        outer.unk.lpVtbl = (IUnknownVtbl *)&g_agg_dmo_outer_vtbl;
+        outer.refs = 1;
+        outer.destroyed = 0;
+        outer.destroy_reentered = 0;
+        outer.inner_wrapper = NULL;
+        g_dmo_saw_agg = FALSE;
+        g_dmo_saw_iunk = FALSE;
+        g_dmo_outer = NULL;
+        g_dmo_inner_refs = 0;
+
+        hr = CoCreateInstance(&T_CLSID_DMOWrapperFilter, &outer.unk, CLSCTX_INPROC_SERVER,
+                              &IID_IUnknown, (void **)&outer.inner_wrapper);
+        CHECK(hr == S_OK && outer.inner_wrapper != NULL && outer.refs == 1,
+              "H2 agg DMOWrapper create hr=%#lx refs=%ld", (unsigned long)hr, outer.refs);
+        if (hr == S_OK && outer.inner_wrapper) {
+            T_IDMOWrapperFilter *awrap = NULL;
+            hr = IUnknown_QueryInterface(outer.inner_wrapper, &T_IID_IDMOWrapperFilter, (void **)&awrap);
+            CHECK(hr == S_OK && awrap != NULL && outer.refs == 2,
+                  "H2 agg QI IDMOWrapperFilter hr=%#lx refs=%ld", (unsigned long)hr, outer.refs);
+            if (awrap) {
+                hr = awrap->lpVtbl->Init(awrap, &T_CLSID_TestDMO, &kNullGuid);
+                CHECK(hr == S_OK && g_dmo_saw_agg && g_dmo_saw_iunk && g_dmo_outer == &outer.unk && outer.refs == 2,
+                      "H2 agg DMOWrapper::Init hr=%#lx outer_match=%d refs=%ld",
+                      (unsigned long)hr, (int)(g_dmo_outer == &outer.unk), outer.refs);
+                custom = NULL;
+                hr = IUnknown_QueryInterface(&outer.unk, &T_IID_TestCustom, (void **)&custom);
+                CHECK(hr == S_OK && custom == (IUnknown *)&g_testdmo_mo && outer.refs == 3,
+                      "H2 agg outer QI custom DMO hr=%#lx refs=%ld", (unsigned long)hr, outer.refs);
+                if (custom) IUnknown_Release(custom);
+                awrap->lpVtbl->Release(awrap);
+                CHECK(outer.refs == 1, "H2 outer refs after releasing wrap=%ld", outer.refs);
+            }
+        }
+        IUnknown_Release(&outer.unk);
+        CHECK(outer.refs == 0 && outer.destroyed == 1 && outer.destroy_reentered == 0 && g_dmo_inner_refs == 0,
+              "H2 agg DMOWrapper clean destroy refs=%ld destroyed=%ld reentered=%ld dmo_refs=%ld",
+              outer.refs, outer.destroyed, outer.destroy_reentered, g_dmo_inner_refs);
+    }
+
     CoRevokeClassObject(cookie);
 }
 
