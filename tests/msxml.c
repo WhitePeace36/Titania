@@ -4,6 +4,11 @@
 #include <string.h>
 #include <windows.h>
 #include <initguid.h>
+#include <objsafe.h>
+#include <ocidl.h>
+#include <docobj.h>
+#include <perhist.h>
+#include <mshtml.h>
 #include <msxml6.h>
 #include "strict_stream.h"
 
@@ -1743,6 +1748,409 @@ static void test_reentrant_locks(void)
     }
 }
 
+/* ---- Regression tests for Wine msxml3/msxml6 conformance crash fixes ---- */
+
+typedef struct {
+    ISAXContentHandler iface;
+    ISAXLocator *loc;
+    int start_doc_calls;
+    int start_elem_calls;
+    int end_doc_calls;
+    int line_ok;
+} sax_loc_handler;
+
+static HRESULT WINAPI slh_qi(ISAXContentHandler *iface, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_ISAXContentHandler)) { *out = iface; return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI slh_addref(ISAXContentHandler *iface) { (void)iface; return 2; }
+static ULONG WINAPI slh_release(ISAXContentHandler *iface) { (void)iface; return 1; }
+static HRESULT WINAPI slh_put_loc(ISAXContentHandler *iface, ISAXLocator *loc)
+{
+    /* Deliberately store without AddRef (matches standard SAX handler / Wine test). */
+    ((sax_loc_handler *)iface)->loc = loc;
+    return S_OK;
+}
+static void slh_check_loc(sax_loc_handler *h)
+{
+    int line = -1;
+    if (h->loc && ISAXLocator_getLineNumber(h->loc, &line) == S_OK && line >= 1) h->line_ok++;
+}
+static HRESULT WINAPI slh_start_doc(ISAXContentHandler *iface)
+{
+    sax_loc_handler *h = (sax_loc_handler *)iface;
+    h->start_doc_calls++;
+    slh_check_loc(h);
+    return S_OK;
+}
+static HRESULT WINAPI slh_end_doc(ISAXContentHandler *iface)
+{
+    sax_loc_handler *h = (sax_loc_handler *)iface;
+    h->end_doc_calls++;
+    slh_check_loc(h);
+    return S_OK;
+}
+static HRESULT WINAPI slh_start_pfx(ISAXContentHandler *i, const WCHAR *p, int np, const WCHAR *u, int nu) { (void)i;(void)p;(void)np;(void)u;(void)nu; return S_OK; }
+static HRESULT WINAPI slh_end_pfx(ISAXContentHandler *i, const WCHAR *p, int np) { (void)i;(void)p;(void)np; return S_OK; }
+static HRESULT WINAPI slh_start_elem(ISAXContentHandler *iface, const WCHAR *u, int nu, const WCHAR *l, int nl, const WCHAR *q, int nq, ISAXAttributes *a)
+{
+    sax_loc_handler *h = (sax_loc_handler *)iface;
+    (void)u;(void)nu;(void)l;(void)nl;(void)q;(void)nq;(void)a;
+    h->start_elem_calls++;
+    slh_check_loc(h);
+    return S_OK;
+}
+static HRESULT WINAPI slh_end_elem(ISAXContentHandler *i, const WCHAR *u, int nu, const WCHAR *l, int nl, const WCHAR *q, int nq) { (void)i;(void)u;(void)nu;(void)l;(void)nl;(void)q;(void)nq; return S_OK; }
+static HRESULT WINAPI slh_chars(ISAXContentHandler *i, const WCHAR *c, int n) { (void)i;(void)c;(void)n; return S_OK; }
+static HRESULT WINAPI slh_ws(ISAXContentHandler *i, const WCHAR *c, int n) { (void)i;(void)c;(void)n; return S_OK; }
+static HRESULT WINAPI slh_pi(ISAXContentHandler *i, const WCHAR *t, int nt, const WCHAR *d, int nd) { (void)i;(void)t;(void)nt;(void)d;(void)nd; return S_OK; }
+static HRESULT WINAPI slh_skip(ISAXContentHandler *i, const WCHAR *n, int nn) { (void)i;(void)n;(void)nn; return S_OK; }
+static ISAXContentHandlerVtbl slh_vtbl = {
+    slh_qi, slh_addref, slh_release, slh_put_loc, slh_start_doc, slh_end_doc,
+    slh_start_pfx, slh_end_pfx, slh_start_elem, slh_end_elem, slh_chars, slh_ws, slh_pi, slh_skip
+};
+
+typedef struct { IDispatch iface; int calls; } xmlview_sink;
+static HRESULT WINAPI xvs_qi(IDispatch *i, REFIID r, void **o) { if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IDispatch)) { *o = i; return S_OK; } *o = NULL; return E_NOINTERFACE; }
+static ULONG WINAPI xvs_ar(IDispatch *i) { (void)i; return 2; }
+static ULONG WINAPI xvs_rl(IDispatch *i) { (void)i; return 1; }
+static HRESULT WINAPI xvs_tic(IDispatch *i, UINT *n) { (void)i; *n = 0; return S_OK; }
+static HRESULT WINAPI xvs_ti(IDispatch *i, UINT a, LCID l, ITypeInfo **t) { (void)i;(void)a;(void)l; *t = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI xvs_ids(IDispatch *i, REFIID r, LPOLESTR *n, UINT c, LCID l, DISPID *d) { (void)i;(void)r;(void)n;(void)c;(void)l;(void)d; return E_NOTIMPL; }
+static HRESULT WINAPI xvs_inv(IDispatch *i, DISPID id, REFIID r, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, UINT *ae)
+{
+    (void)r;(void)l;(void)f;(void)p;(void)res;(void)e;(void)ae;
+    if (id == -609) ((xmlview_sink *)i)->calls++;
+    return S_OK;
+}
+static IDispatchVtbl xvs_vtbl = { xvs_qi, xvs_ar, xvs_rl, xvs_tic, xvs_ti, xvs_ids, xvs_inv };
+
+typedef struct IXMLAttribute_t IXMLAttribute_t;
+typedef struct IXMLElement2_t IXMLElement2_t;
+typedef struct IXMLDocument2_t IXMLDocument2_t;
+typedef struct IXMLElementCollection_t IXMLElementCollection_t;
+struct IXMLAttribute_vt {
+    HRESULT (WINAPI *QI)(IXMLAttribute_t *, REFIID, void **);
+    ULONG (WINAPI *AR)(IXMLAttribute_t *);
+    ULONG (WINAPI *RL)(IXMLAttribute_t *);
+    HRESULT (WINAPI *GTIC)(IXMLAttribute_t *, UINT *);
+    HRESULT (WINAPI *GTI)(IXMLAttribute_t *, UINT, LCID, ITypeInfo **);
+    HRESULT (WINAPI *GIDN)(IXMLAttribute_t *, REFIID, LPOLESTR *, UINT, LCID, DISPID *);
+    HRESULT (WINAPI *Inv)(IXMLAttribute_t *, DISPID, REFIID, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *);
+    HRESULT (WINAPI *get_name)(IXMLAttribute_t *, BSTR *);
+    HRESULT (WINAPI *get_value)(IXMLAttribute_t *, BSTR *);
+};
+struct IXMLAttribute_t { const struct IXMLAttribute_vt *lpVtbl; };
+struct IXMLElementCollection_vt {
+    HRESULT (WINAPI *QI)(IXMLElementCollection_t *, REFIID, void **);
+    ULONG (WINAPI *AR)(IXMLElementCollection_t *);
+    ULONG (WINAPI *RL)(IXMLElementCollection_t *);
+    HRESULT (WINAPI *GTIC)(IXMLElementCollection_t *, UINT *);
+    HRESULT (WINAPI *GTI)(IXMLElementCollection_t *, UINT, LCID, ITypeInfo **);
+    HRESULT (WINAPI *GIDN)(IXMLElementCollection_t *, REFIID, LPOLESTR *, UINT, LCID, DISPID *);
+    HRESULT (WINAPI *Inv)(IXMLElementCollection_t *, DISPID, REFIID, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *);
+    HRESULT (WINAPI *put_length)(IXMLElementCollection_t *, LONG);
+    HRESULT (WINAPI *get_length)(IXMLElementCollection_t *, LONG *);
+    HRESULT (WINAPI *get__newEnum)(IXMLElementCollection_t *, IUnknown **);
+    HRESULT (WINAPI *item)(IXMLElementCollection_t *, VARIANT, VARIANT, IDispatch **);
+};
+struct IXMLElementCollection_t { const struct IXMLElementCollection_vt *lpVtbl; };
+struct IXMLElement2_vt {
+    HRESULT (WINAPI *QI)(IXMLElement2_t *, REFIID, void **);
+    ULONG (WINAPI *AR)(IXMLElement2_t *);
+    ULONG (WINAPI *RL)(IXMLElement2_t *);
+    HRESULT (WINAPI *GTIC)(IXMLElement2_t *, UINT *);
+    HRESULT (WINAPI *GTI)(IXMLElement2_t *, UINT, LCID, ITypeInfo **);
+    HRESULT (WINAPI *GIDN)(IXMLElement2_t *, REFIID, LPOLESTR *, UINT, LCID, DISPID *);
+    HRESULT (WINAPI *Inv)(IXMLElement2_t *, DISPID, REFIID, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *);
+    HRESULT (WINAPI *get_tagName)(IXMLElement2_t *, BSTR *);
+    HRESULT (WINAPI *put_tagName)(IXMLElement2_t *, BSTR);
+    HRESULT (WINAPI *get_parent)(IXMLElement2_t *, IXMLElement2_t **);
+    HRESULT (WINAPI *setAttribute)(IXMLElement2_t *, BSTR, VARIANT);
+    HRESULT (WINAPI *getAttribute)(IXMLElement2_t *, BSTR, VARIANT *);
+    HRESULT (WINAPI *removeAttribute)(IXMLElement2_t *, BSTR);
+    HRESULT (WINAPI *get_children)(IXMLElement2_t *, IXMLElementCollection_t **);
+    HRESULT (WINAPI *get_type)(IXMLElement2_t *, LONG *);
+    HRESULT (WINAPI *get_text)(IXMLElement2_t *, BSTR *);
+    HRESULT (WINAPI *put_text)(IXMLElement2_t *, BSTR);
+    HRESULT (WINAPI *addChild)(IXMLElement2_t *, IXMLElement2_t *, LONG, LONG);
+    HRESULT (WINAPI *removeChild)(IXMLElement2_t *, IXMLElement2_t *);
+    HRESULT (WINAPI *get_attributes)(IXMLElement2_t *, IXMLElementCollection_t **);
+};
+struct IXMLElement2_t { const struct IXMLElement2_vt *lpVtbl; };
+struct IXMLDocument2_vt {
+    HRESULT (WINAPI *QI)(IXMLDocument2_t *, REFIID, void **);
+    ULONG (WINAPI *AR)(IXMLDocument2_t *);
+    ULONG (WINAPI *RL)(IXMLDocument2_t *);
+    HRESULT (WINAPI *GTIC)(IXMLDocument2_t *, UINT *);
+    HRESULT (WINAPI *GTI)(IXMLDocument2_t *, UINT, LCID, ITypeInfo **);
+    HRESULT (WINAPI *GIDN)(IXMLDocument2_t *, REFIID, LPOLESTR *, UINT, LCID, DISPID *);
+    HRESULT (WINAPI *Inv)(IXMLDocument2_t *, DISPID, REFIID, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *);
+    HRESULT (WINAPI *get_root)(IXMLDocument2_t *, IXMLElement2_t **);
+    HRESULT (WINAPI *get_fileSize)(IXMLDocument2_t *, BSTR *);
+    HRESULT (WINAPI *get_fileModifiedDate)(IXMLDocument2_t *, BSTR *);
+    HRESULT (WINAPI *get_fileUpdatedDate)(IXMLDocument2_t *, BSTR *);
+    HRESULT (WINAPI *get_URL)(IXMLDocument2_t *, BSTR *);
+    HRESULT (WINAPI *put_URL)(IXMLDocument2_t *, BSTR);
+    HRESULT (WINAPI *get_mimeType)(IXMLDocument2_t *, BSTR *);
+    HRESULT (WINAPI *get_readyState)(IXMLDocument2_t *, LONG *);
+    HRESULT (WINAPI *get_charset)(IXMLDocument2_t *, BSTR *);
+    HRESULT (WINAPI *put_charset)(IXMLDocument2_t *, BSTR);
+    HRESULT (WINAPI *get_version)(IXMLDocument2_t *, BSTR *);
+    HRESULT (WINAPI *get_doctype)(IXMLDocument2_t *, BSTR *);
+    HRESULT (WINAPI *get_dtdURL)(IXMLDocument2_t *, BSTR *);
+    HRESULT (WINAPI *createElement)(IXMLDocument2_t *, VARIANT, VARIANT, IXMLElement2_t **);
+    HRESULT (WINAPI *get_async)(IXMLDocument2_t *, VARIANT_BOOL *);
+    HRESULT (WINAPI *put_async)(IXMLDocument2_t *, VARIANT_BOOL);
+};
+struct IXMLDocument2_t { const struct IXMLDocument2_vt *lpVtbl; };
+
+static void test_conformance_regressions(void)
+{
+    /* 1. domdoc: <?xml ...?> PI node get_attributes returns named node map */
+    {
+        IXMLDOMDocument2 *d = new_doc(&clsid_doc30);
+        if (d) {
+            IXMLDOMProcessingInstruction *pi = NULL;
+            BSTR tgt = SysAllocString(L"xml"), dat = SysAllocString(L"version=\"1.0\" encoding='windows-1252'");
+            CHECK(IXMLDOMDocument2_createProcessingInstruction(d, tgt, dat, &pi) == S_OK && pi);
+            SysFreeString(tgt); SysFreeString(dat);
+            if (pi) {
+                IXMLDOMNamedNodeMap *map = NULL;
+                CHECK(IXMLDOMProcessingInstruction_get_attributes(pi, &map) == S_OK && map);
+                if (map) {
+                    IXMLDOMNode *item = (IXMLDOMNode *)(uintptr_t)0xdeadbeef;
+                    BSTR q = SysAllocString(L"xml");
+                    CHECK(IXMLDOMNamedNodeMap_getNamedItem(map, q, &item) == S_FALSE && item == NULL);
+                    SysFreeString(q);
+                    q = SysAllocString(L"encoding");
+                    CHECK(IXMLDOMNamedNodeMap_getNamedItem(map, q, &item) == S_OK && item != NULL);
+                    SysFreeString(q);
+                    if (item) {
+                        VARIANT v; VariantInit(&v);
+                        CHECK(IXMLDOMNode_get_nodeValue(item, &v) == S_OK && v.vt == VT_BSTR && beq(v.bstrVal, L"windows-1252"));
+                        VariantClear(&v);
+                        IXMLDOMNode_Release(item);
+                    }
+                    IXMLDOMNamedNodeMap_Release(map);
+                }
+                IXMLDOMProcessingInstruction_Release(pi);
+            }
+            /* non-xml PI has no attributes */
+            tgt = SysAllocString(L"other"); dat = SysAllocString(L"foo=\"bar\"");
+            CHECK(IXMLDOMDocument2_createProcessingInstruction(d, tgt, dat, &pi) == S_OK && pi);
+            SysFreeString(tgt); SysFreeString(dat);
+            if (pi) {
+                IXMLDOMNamedNodeMap *map = (IXMLDOMNamedNodeMap *)(uintptr_t)0x1;
+                CHECK(IXMLDOMProcessingInstruction_get_attributes(pi, &map) == S_FALSE && map == NULL);
+                IXMLDOMProcessingInstruction_Release(pi);
+            }
+            IXMLDOMDocument2_Release(d);
+        }
+    }
+
+    /* 2. schema: MSXML3 XMLSchemaCache XDR + NULL uri + get() */
+    {
+        static const GUID clsid_sc30 = { 0xf5078f34, 0xc551, 0x11d3, { 0x89, 0xb9, 0x00, 0x00, 0xf8, 0x1f, 0xe2, 0x21 } };
+        IXMLDOMSchemaCollection *sc = NULL;
+        IXMLDOMDocument2 *xdr = new_doc(&clsid_doc30);
+        CHECK(CoCreateInstance(&clsid_sc30, NULL, CLSCTX_INPROC_SERVER, &IID_IXMLDOMSchemaCollection, (void **)&sc) == S_OK && sc);
+        if (sc && xdr) {
+            CHECK(load_str(xdr, L"<Schema xmlns=\"urn:schemas-microsoft-com:xml-data\"><ElementType name=\"root\"/></Schema>") == S_OK);
+            IXMLDOMNode *nd = (IXMLDOMNode *)(uintptr_t)0xdeadbeef;
+            CHECK(IXMLDOMSchemaCollection_get(sc, NULL, &nd) == S_OK && nd == NULL);
+            VARIANT v; VariantInit(&v); v.vt = VT_DISPATCH; v.pdispVal = (IDispatch *)xdr;
+            CHECK(IXMLDOMSchemaCollection_add(sc, NULL, v) == S_OK);
+            LONG len = -1;
+            CHECK(IXMLDOMSchemaCollection_get_length(sc, &len) == S_OK && len == 1);
+            BSTR uri = NULL;
+            CHECK(IXMLDOMSchemaCollection_get_namespaceURI(sc, 0, &uri) == S_OK && uri && *uri == 0);
+            SysFreeString(uri);
+            CHECK(IXMLDOMSchemaCollection_get(sc, NULL, &nd) == S_OK && nd != NULL);
+            if (nd) IXMLDOMNode_Release(nd);
+            CHECK(IXMLDOMSchemaCollection_remove(sc, NULL) == S_OK);
+            CHECK(IXMLDOMSchemaCollection_get_length(sc, &len) == S_OK && len == 0);
+        }
+        if (sc) IXMLDOMSchemaCollection_Release(sc);
+        if (xdr) IXMLDOMDocument2_Release(xdr);
+    }
+
+    /* 3. httpreq: XMLHTTP has IObjectSafety/IObjectWithSite/ISupportErrorInfo; ServerXMLHTTP omits IObjectSafety */
+    {
+        IXMLHTTPRequest *xhr = NULL;
+        IServerXMLHTTPRequest *sxhr = NULL;
+        CHECK(CoCreateInstance(&CLSID_XMLHTTP60, NULL, CLSCTX_INPROC_SERVER, &IID_IXMLHTTPRequest, (void **)&xhr) == S_OK && xhr);
+        if (xhr) {
+            IObjectSafety *os = NULL; IObjectWithSite *ows = NULL; ISupportErrorInfo *sei1 = NULL, *sei2 = NULL;
+            CHECK(IXMLHTTPRequest_QueryInterface(xhr, &IID_IObjectSafety, (void **)&os) == S_OK && os);
+            if (os) {
+                DWORD sup = 0, en = 0;
+                CHECK(IObjectSafety_SetInterfaceSafetyOptions(os, &IID_IDispatch, INTERFACESAFE_FOR_UNTRUSTED_DATA, INTERFACESAFE_FOR_UNTRUSTED_DATA) == S_OK);
+                CHECK(IObjectSafety_GetInterfaceSafetyOptions(os, &IID_IDispatch, &sup, &en) == S_OK && (en & INTERFACESAFE_FOR_UNTRUSTED_DATA));
+                CHECK(IObjectSafety_SetInterfaceSafetyOptions(os, &IID_IUnknown, INTERFACESAFE_FOR_UNTRUSTED_DATA, 0) == E_NOINTERFACE);
+                IObjectSafety_Release(os);
+            }
+            CHECK(IXMLHTTPRequest_QueryInterface(xhr, &IID_IObjectWithSite, (void **)&ows) == S_OK && ows);
+            if (ows) IObjectWithSite_Release(ows);
+            CHECK(IXMLHTTPRequest_QueryInterface(xhr, &IID_ISupportErrorInfo, (void **)&sei1) == S_OK && sei1);
+            CHECK(IXMLHTTPRequest_QueryInterface(xhr, &IID_ISupportErrorInfo, (void **)&sei2) == S_OK && sei2 == sei1);
+            if (sei2) ISupportErrorInfo_Release(sei2);
+            if (sei1) ISupportErrorInfo_Release(sei1);
+            IXMLHTTPRequest_Release(xhr);
+        }
+        CHECK(CoCreateInstance(&CLSID_ServerXMLHTTP60, NULL, CLSCTX_INPROC_SERVER, &IID_IServerXMLHTTPRequest, (void **)&sxhr) == S_OK && sxhr);
+        if (sxhr) {
+            IObjectSafety *os = (IObjectSafety *)(uintptr_t)1;
+            IObjectWithSite *ows = NULL; ISupportErrorInfo *sei = NULL;
+            CHECK(IServerXMLHTTPRequest_QueryInterface(sxhr, &IID_IObjectSafety, (void **)&os) == E_NOINTERFACE && os == NULL);
+            CHECK(IServerXMLHTTPRequest_QueryInterface(sxhr, &IID_IObjectWithSite, (void **)&ows) == S_OK && ows);
+            if (ows) IObjectWithSite_Release(ows);
+            CHECK(IServerXMLHTTPRequest_QueryInterface(sxhr, &IID_ISupportErrorInfo, (void **)&sei) == S_OK && sei);
+            if (sei) ISupportErrorInfo_Release(sei);
+            IServerXMLHTTPRequest_Release(sxhr);
+        }
+    }
+
+    /* 4. saxreader: MXXMLWriter NULL checks + -1 length + self-closing empty element; SAXXMLReader60 locator lifetime */
+    {
+        IMXWriter *w = NULL;
+        ISAXContentHandler *ch = NULL;
+        CHECK(CoCreateInstance(&CLSID_MXXMLWriter60, NULL, CLSCTX_INPROC_SERVER, &IID_IMXWriter, (void **)&w) == S_OK && w);
+        if (w && IMXWriter_QueryInterface(w, &IID_ISAXContentHandler, (void **)&ch) == S_OK && ch) {
+            CHECK(IMXWriter_put_omitXMLDeclaration(w, VARIANT_TRUE) == S_OK);
+            CHECK(ISAXContentHandler_startDocument(ch) == S_OK);
+            CHECK(ISAXContentHandler_startElement(ch, NULL, 0, NULL, 0, NULL, 0, NULL) == E_INVALIDARG);
+            CHECK(ISAXContentHandler_startElement(ch, L"u", 1, NULL, 0, L"q", 1, NULL) == E_INVALIDARG);
+            CHECK(ISAXContentHandler_endElement(ch, NULL, 0, NULL, 0, NULL, 0) == E_INVALIDARG);
+            CHECK(ISAXContentHandler_startElement(ch, L"", 0, L"", 0, L"a", -1, NULL) == S_OK);
+            CHECK(ISAXContentHandler_endElement(ch, L"", 0, L"", 0, L"b", -1) == S_OK);
+            VARIANT out; VariantInit(&out);
+            CHECK(IMXWriter_get_output(w, &out) == S_OK && out.vt == VT_BSTR && beq(out.bstrVal, L"<a/>"));
+            VariantClear(&out);
+            ISAXContentHandler_Release(ch);
+        }
+        if (w) IMXWriter_Release(w);
+
+        ISAXXMLReader *rdr = NULL;
+        CHECK(CoCreateInstance(&CLSID_SAXXMLReader60, NULL, CLSCTX_INPROC_SERVER, &IID_ISAXXMLReader, (void **)&rdr) == S_OK && rdr);
+        if (rdr) {
+            sax_loc_handler h;
+            memset(&h, 0, sizeof h);
+            h.iface.lpVtbl = &slh_vtbl;
+            CHECK(ISAXXMLReader_putContentHandler(rdr, &h.iface) == S_OK);
+            VARIANT inp; VariantInit(&inp); inp.vt = VT_BSTR; inp.bstrVal = SysAllocString(L"<root><x/></root>");
+            CHECK(ISAXXMLReader_parse(rdr, inp) == S_OK);
+            VariantClear(&inp);
+            CHECK(h.start_doc_calls == 1 && h.start_elem_calls == 2 && h.end_doc_calls == 1 && h.line_ok == 4);
+            ISAXXMLReader_Release(rdr);
+        }
+    }
+
+    /* 5. xmlview: CLSID_XMLView COM identity + IPersistMoniker/IPersistHistory/IOleCommandTarget/IOleObject/IHTMLDocument2/CPC */
+    {
+        static const GUID clsid_xmlview = { 0x48123bc4, 0x99d9, 0x11d1, { 0xa6, 0xb3, 0x00, 0xc0, 0x4f, 0xd9, 0x15, 0x55 } };
+        IUnknown *xv = NULL, *u = NULL, *u2 = NULL;
+        CHECK(CoCreateInstance(&clsid_xmlview, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&xv) == S_OK && xv);
+        if (xv) {
+            CHECK(IUnknown_QueryInterface(xv, &IID_IPersistMoniker, (void **)&u) == S_OK && u); if (u) IUnknown_Release(u);
+            CHECK(IUnknown_QueryInterface(xv, &IID_IPersistHistory, (void **)&u) == S_OK && u); if (u) IUnknown_Release(u);
+            CHECK(IUnknown_QueryInterface(xv, &IID_IOleCommandTarget, (void **)&u) == S_OK && u); if (u) IUnknown_Release(u);
+            CHECK(IUnknown_QueryInterface(xv, &IID_IOleObject, (void **)&u) == S_OK && u); if (u) IUnknown_Release(u);
+            IHTMLDocument *hd = NULL;
+            CHECK(IUnknown_QueryInterface(xv, &IID_IHTMLDocument, (void **)&hd) == S_OK && hd);
+            if (hd) {
+                CHECK(IHTMLDocument_QueryInterface(hd, &IID_IUnknown, (void **)&u2) == S_OK && u2 == xv);
+                if (u2) IUnknown_Release(u2);
+                IHTMLDocument_Release(hd);
+            }
+            IConnectionPointContainer *cpc = NULL;
+            CHECK(IUnknown_QueryInterface(xv, &IID_IConnectionPointContainer, (void **)&cpc) == S_OK && cpc);
+            if (cpc) {
+                IConnectionPoint *cp = NULL;
+                CHECK(IConnectionPointContainer_FindConnectionPoint(cpc, &IID_IDispatch, &cp) == S_OK && cp);
+                if (cp) {
+                    xmlview_sink sk = { { &xvs_vtbl }, 0 };
+                    CHECK(IConnectionPoint_Advise(cp, (IUnknown *)&sk.iface, NULL) == S_OK);
+                    IConnectionPoint_Release(cp);
+                }
+                IConnectionPointContainer_Release(cpc);
+            }
+            IUnknown_Release(xv);
+        }
+    }
+
+    /* 6. xmldoc: CLSID_XMLDocument -> IXMLDocument2, IPersistStream, ITypeInfo, live IXMLAttribute collection */
+    {
+        static const GUID clsid_xmldoc = { 0xcfc399af, 0xd876, 0x11d0, { 0x9c, 0x10, 0x00, 0xc0, 0x4f, 0xc9, 0x9c, 0x8e } };
+        static const GUID iid_xmldoc1  = { 0xf52e2b61, 0x18a1, 0x11d1, { 0xb1, 0x05, 0x00, 0x80, 0x5f, 0x49, 0x91, 0x6b } };
+        static const GUID iid_xmldoc2  = { 0x2b8de2fe, 0x8d2d, 0x11d1, { 0xb2, 0xfc, 0x00, 0xc0, 0x4f, 0xd9, 0x15, 0xa9 } };
+        static const GUID iid_xmlattr  = { 0xd4d4a0fc, 0x3b73, 0x11d1, { 0xb2, 0xb4, 0x00, 0xc0, 0x4f, 0xb9, 0x25, 0x96 } };
+        IUnknown *d1 = NULL, *ps = NULL;
+        IXMLDocument2_t *d2 = NULL;
+        CHECK(CoCreateInstance(&clsid_xmldoc, NULL, CLSCTX_INPROC_SERVER, &iid_xmldoc1, (void **)&d1) == S_OK && d1);
+        if (d1) {
+            CHECK(IUnknown_QueryInterface(d1, &IID_IPersistStream, (void **)&ps) == S_OK && ps); if (ps) IUnknown_Release(ps);
+            CHECK(IUnknown_QueryInterface(d1, &iid_xmldoc2, (void **)&d2) == S_OK && d2);
+            if (d2) {
+                IDispatch *disp = NULL; ITypeInfo *ti = NULL; TYPEATTR *ta = NULL;
+                CHECK(d2->lpVtbl->QI(d2, &IID_IDispatch, (void **)&disp) == S_OK && disp == (IDispatch *)d2);
+                if (disp) {
+                    CHECK(IDispatch_GetTypeInfo(disp, 0, 0, &ti) == S_OK && ti);
+                    if (ti) {
+                        CHECK(ITypeInfo_GetTypeAttr(ti, &ta) == S_OK && ta && IsEqualGUID(&ta->guid, &iid_xmldoc2));
+                        if (ta) ITypeInfo_ReleaseTypeAttr(ti, ta);
+                        BSTR nm = NULL;
+                        CHECK(ITypeInfo_GetDocumentation(ti, 0x10065 /* DISPID_XMLDOCUMENT_ROOT */, &nm, NULL, NULL, NULL) == S_OK && beq(nm, L"root"));
+                        SysFreeString(nm);
+                        ITypeInfo_Release(ti);
+                    }
+                    IDispatch_Release(disp);
+                }
+                VARIANT vt, vn; VariantInit(&vt); vt.vt = VT_I4; vt.lVal = 0; VariantInit(&vn); vn.vt = VT_NULL;
+                IXMLElement2_t *el = NULL;
+                CHECK(d2->lpVtbl->createElement(d2, vt, vn, &el) == S_OK && el);
+                if (el) {
+                    BSTR a1 = SysAllocString(L"attr1"), a2 = SysAllocString(L"attr2");
+                    VARIANT av; VariantInit(&av); av.vt = VT_BSTR; av.bstrVal = SysAllocString(L"v1");
+                    CHECK(el->lpVtbl->setAttribute(el, a1, av) == S_OK);
+                    VariantClear(&av); av.vt = VT_BSTR; av.bstrVal = SysAllocString(L"v2");
+                    CHECK(el->lpVtbl->setAttribute(el, a2, av) == S_OK);
+                    VariantClear(&av);
+                    IXMLElementCollection_t *ac = NULL;
+                    CHECK(el->lpVtbl->get_attributes(el, &ac) == S_OK && ac);
+                    if (ac) {
+                        VARIANT idx, nil; VariantInit(&idx); idx.vt = VT_I4; idx.lVal = 0; VariantInit(&nil); nil.vt = VT_NULL;
+                        IDispatch *ad = NULL; IXMLAttribute_t *at = NULL; BSTR an = NULL;
+                        CHECK(ac->lpVtbl->item(ac, idx, nil, &ad) == S_OK && ad);
+                        if (ad && IDispatch_QueryInterface(ad, &iid_xmlattr, (void **)&at) == S_OK && at) {
+                            CHECK(at->lpVtbl->get_name(at, &an) == S_OK && beq(an, L"ATTR1"));
+                            SysFreeString(an); at->lpVtbl->RL(at);
+                        }
+                        if (ad) IDispatch_Release(ad);
+                        BSTR rem = SysAllocString(L"aTtr1");
+                        CHECK(el->lpVtbl->removeAttribute(el, rem) == S_OK);
+                        SysFreeString(rem);
+                        ad = NULL; at = NULL; an = NULL;
+                        CHECK(ac->lpVtbl->item(ac, idx, nil, &ad) == S_OK && ad);
+                        if (ad && IDispatch_QueryInterface(ad, &iid_xmlattr, (void **)&at) == S_OK && at) {
+                            CHECK(at->lpVtbl->get_name(at, &an) == S_OK && beq(an, L"ATTR2"));
+                            SysFreeString(an); at->lpVtbl->RL(at);
+                        }
+                        if (ad) IDispatch_Release(ad);
+                        ac->lpVtbl->RL(ac);
+                    }
+                    SysFreeString(a1); SysFreeString(a2);
+                    el->lpVtbl->RL(el);
+                }
+                d2->lpVtbl->RL(d2);
+            }
+            IUnknown_Release(d1);
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     CoInitialize(NULL);
@@ -1906,6 +2314,7 @@ int main(int argc, char **argv)
     test_deep();
     test_detached_and_adopt();
     test_reentrant_locks();
+    test_conformance_regressions();
     if (argc > 1) { test_xmlhttp(argv[1]); test_xmlhttp_async(argv[1]); test_response_xml(argv[1]); }
     else printf("  (no HTTP server port: XMLHTTP checks skipped)\n");
     if (argc > 2) test_xmlhttp_tls(argv[2]); else printf("  (no TLS server port: certificate flag checks skipped)\n");
