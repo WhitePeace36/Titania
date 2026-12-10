@@ -373,16 +373,6 @@ static WINAPI int tt_GetClipBox(HDC h, RECT *out)
     pixman_region32_fini(&c);
     return t;
 }
-static WINAPI int tt_GetClipRgn(HDC h, HGDIOBJ rgn)
-{
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return -1;
-    if (!dc->s.clip) return 0;
-    gdi_region *r = get_region(rgn);
-    if (!r) return -1;
-    pixman_region32_copy(&r->r, &dc->s.clip->r);
-    return 1;
-}
 static WINAPI int tt_GetRandomRgn(HDC h, HGDIOBJ rgn, INT which)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
@@ -414,14 +404,8 @@ static WINAPI int tt_GetRandomRgn(HDC h, HGDIOBJ rgn, INT which)
         return -1;
     }
 }
-static WINAPI int tt_GetMetaRgn(HDC h, HGDIOBJ rgn)
-{
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(h); gdi_region *r = get_region(rgn);
-    if (!dc || !r) return -1;
-    if (!dc->s.meta) return 0;
-    pixman_region32_copy(&r->r, &dc->s.meta->r);
-    return 1;
-}
+static WINAPI int tt_GetClipRgn(HDC h, HGDIOBJ rgn) { return tt_GetRandomRgn(h, rgn, 1); }
+static WINAPI int tt_GetMetaRgn(HDC h, HGDIOBJ rgn) { return tt_GetRandomRgn(h, rgn, 2); }
 static WINAPI int tt_SetMetaRgn(HDC h)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);

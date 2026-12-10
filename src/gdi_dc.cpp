@@ -443,12 +443,20 @@ static WINAPI BOOL tt_GetTransform(HDC h, DWORD which, XFORM_ *x)
     *x = { (float)r.m11, (float)r.m12, (float)r.m21, (float)r.m22, (float)r.dx, (float)r.dy };
     return TRUE;
 }
+static bool valid_xform(const gdi_xform &m)
+{
+    if (!std::isfinite(m.m11) || !std::isfinite(m.m12) || !std::isfinite(m.m21) ||
+        !std::isfinite(m.m22) || !std::isfinite(m.dx) || !std::isfinite(m.dy)) return false;
+    double det = m.m11 * m.m22 - m.m12 * m.m21;
+    return std::isfinite(det) && det != 0;
+}
 static WINAPI BOOL tt_SetWorldTransform(HDC h, const XFORM_ *x)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !x || dc->s.graphics != 2) return FALSE;
-    if (x->eM11 * x->eM22 - x->eM12 * x->eM21 == 0) return FALSE;
-    dc->s.world = { x->eM11, x->eM12, x->eM21, x->eM22, x->eDx, x->eDy };
+    gdi_xform t = { x->eM11, x->eM12, x->eM21, x->eM22, x->eDx, x->eDy };
+    if (!valid_xform(t)) return FALSE;
+    dc->s.world = t;
     return TRUE;
 }
 static gdi_xform mul(const gdi_xform &a, const gdi_xform &b)   /* a then b */
@@ -464,12 +472,11 @@ static WINAPI BOOL tt_ModifyWorldTransform(HDC h, const XFORM_ *x, DWORD mode)
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || dc->s.graphics != 2) return FALSE;
     gdi_xform t; if (x) t = { x->eM11, x->eM12, x->eM21, x->eM22, x->eDx, x->eDy };
-    auto valid = [](const gdi_xform &m) { double det = m.m11 * m.m22 - m.m12 * m.m21; return std::isfinite(det) && det != 0; };
     switch (mode) {
     case 1: dc->s.world = gdi_xform(); return TRUE;                                   /* MWT_IDENTITY */
-    case 2: if (!x) return FALSE; { gdi_xform r = mul(t, dc->s.world); if (!valid(r)) return FALSE; dc->s.world = r; return TRUE; }   /* MWT_LEFTMULTIPLY */
-    case 3: if (!x) return FALSE; { gdi_xform r = mul(dc->s.world, t); if (!valid(r)) return FALSE; dc->s.world = r; return TRUE; }   /* MWT_RIGHTMULTIPLY */
-    case 4: if (!x || !valid(t)) return FALSE; dc->s.world = t; return TRUE;          /* MWT_SET */
+    case 2: if (!x) return FALSE; { gdi_xform r = mul(t, dc->s.world); if (!valid_xform(r)) return FALSE; dc->s.world = r; return TRUE; }   /* MWT_LEFTMULTIPLY */
+    case 3: if (!x) return FALSE; { gdi_xform r = mul(dc->s.world, t); if (!valid_xform(r)) return FALSE; dc->s.world = r; return TRUE; }   /* MWT_RIGHTMULTIPLY */
+    case 4: if (!x || !valid_xform(t)) return FALSE; dc->s.world = t; return TRUE;    /* MWT_SET */
     }
     return FALSE;
 }

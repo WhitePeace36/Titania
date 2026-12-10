@@ -76,11 +76,11 @@ static std::vector<uint8_t> gens(1);
 static std::vector<uint32_t> free_slots;
 
 static DWORD gdi_peak;   /* most objects at once (GetGuiResources GR_GDIOBJECTS_PEAK) */
+static DWORD stock_count;
 static DWORD gdi_live_locked(void)
 {
-    DWORD n = (DWORD)(table.size() - 1 - free_slots.size()), stock_n = 0;
-    for (HGDIOBJ h : tt_gdi::stock) stock_n += h != nullptr;   /* (stock objects are the system's, not counted) */
-    return n > stock_n ? n - stock_n : 0;
+    DWORD n = (DWORD)(table.size() - 1 - free_slots.size());
+    return n > stock_count ? n - stock_count : 0;
 }
 DWORD gdi_object_count(bool peak)
 {
@@ -95,6 +95,7 @@ HGDIOBJ gdi_add(gdi_obj *o)
     if (!free_slots.empty()) { i = free_slots.back(); free_slots.pop_back(); }
     else { i = (uint32_t)table.size(); if (i >= GDI_MAX_HANDLES) return nullptr; table.push_back(nullptr); gens.push_back(0); }
     table[i] = o;
+    if (o->stock) stock_count++;
     if (DWORD n = gdi_live_locked(); n > gdi_peak) gdi_peak = n;
     gens[i] = (uint8_t)((gens[i] + 1) & 0x7F);
     if (!gens[i]) gens[i] = 1;
@@ -133,12 +134,16 @@ gdi_dc *gdi_get_dc(HDC h) { return static_cast<gdi_dc *>(gdi_get(h, G_DC)); }
 static std::unordered_map<HGDIOBJ, std::vector<uint16_t>> dib_pal_brush_idx;
 
 extern "C" void tt_gdi_icm_mode_erase(HDC h);
+extern "C" void tt_gdi_ext_dc_erase(HDC h);
 void tt_gdi::destroy(gdi_obj *o)
 {
     uint32_t i = (uint32_t)(uintptr_t)o->handle & 0xFFFFu;
     if (i < table.size() && table[i] == o) { table[i] = nullptr; free_slots.push_back(i); }
     if (o->type == G_BRUSH) dib_pal_brush_idx.erase(o->handle);
-    if (type_matches(G_DC, o->type)) tt_gdi_icm_mode_erase((HDC)o->handle);
+    if (type_matches(G_DC, o->type)) {
+        tt_gdi_icm_mode_erase((HDC)o->handle);
+        tt_gdi_ext_dc_erase((HDC)o->handle);
+    }
     if (o->type == G_FONT) gdi_font_destroy(static_cast<gdi_font *>(o));
     if (o->type == G_BITMAP) {
         gdi_bitmap *b = static_cast<gdi_bitmap *>(o);

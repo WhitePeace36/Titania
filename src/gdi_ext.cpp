@@ -225,11 +225,13 @@ static WINAPI BOOL tt_DeleteColorSpace(HANDLE hcs)
     return TRUE;
 }
 
+static inline HDC norm_dc(HDC h) { return (HDC)(uintptr_t)(uint32_t)(uintptr_t)h; }
+
 static WINAPI HANDLE tt_GetColorSpace(HDC hdc)
 {
     if (!valid_dc(hdc)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     tt::ScopedLock l(gdi_ext_lock);
-    auto it = dc_cs_map.find(hdc);
+    auto it = dc_cs_map.find(norm_dc(hdc));
     return (it != dc_cs_map.end() && it->second) ? it->second : (HANDLE)&stock_srgb_cs;
 }
 
@@ -241,15 +243,16 @@ static WINAPI HANDLE tt_SetColorSpace(HDC hdc, HANDLE hcs)
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return nullptr;
     }
-    HANDLE prev = dc_cs_map.count(hdc) ? dc_cs_map[hdc] : (HANDLE)&stock_srgb_cs;
-    dc_cs_map[hdc] = hcs;
+    HDC key = norm_dc(hdc);
+    HANDLE prev = dc_cs_map.count(key) ? dc_cs_map[key] : (HANDLE)&stock_srgb_cs;
+    dc_cs_map[key] = hcs;
     return prev;
 }
 
 extern "C" HANDLE tt_gdi_get_colorspace(HDC hdc)
 {
     tt::ScopedLock l(gdi_ext_lock);
-    auto it = dc_cs_map.find(hdc);
+    auto it = dc_cs_map.find(norm_dc(hdc));
     return (it != dc_cs_map.end() && it->second) ? it->second : (HANDLE)&stock_srgb_cs;
 }
 
@@ -258,9 +261,18 @@ extern "C" HANDLE tt_gdi_select_colorspace_if_valid(HDC hdc, HANDLE hcs)
     if (!hcs) return nullptr;
     tt::ScopedLock l(gdi_ext_lock);
     if (hcs != (HANDLE)&stock_srgb_cs && !cs_table.count(hcs)) return nullptr;
-    HANDLE prev = dc_cs_map.count(hdc) ? dc_cs_map[hdc] : (HANDLE)&stock_srgb_cs;
-    dc_cs_map[hdc] = hcs;
+    HDC key = norm_dc(hdc);
+    HANDLE prev = dc_cs_map.count(key) ? dc_cs_map[key] : (HANDLE)&stock_srgb_cs;
+    dc_cs_map[key] = hcs;
     return prev;
+}
+
+extern "C" void tt_gdi_ext_dc_erase(HDC hdc)
+{
+    HDC key = norm_dc(hdc);
+    tt::ScopedLock l(gdi_ext_lock);
+    dc_cs_map.erase(key);
+    dc_icm_profile.erase(key);
 }
 
 static WINAPI BOOL tt_GetLogColorSpaceW(HANDLE hcs, LOGCOLORSPACEW_ *lpBuffer, DWORD nSize)
@@ -305,7 +317,7 @@ static WINAPI BOOL tt_SetICMProfileW(HDC hdc, LPWSTR lpFileName)
     if (!valid_dc(hdc)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     std::u16string name((const char16_t *)lpFileName, len);
     tt::ScopedLock l(gdi_ext_lock);
-    dc_icm_profile[hdc] = name;
+    dc_icm_profile[norm_dc(hdc)] = name;
     return TRUE;
 }
 
@@ -325,7 +337,7 @@ static WINAPI int tt_EnumICMProfilesW(HDC hdc, ICMENUMPROCW_ proc, LPARAM param)
     std::u16string prof;
     {
         tt::ScopedLock l(gdi_ext_lock);
-        auto it = dc_icm_profile.find(hdc);
+        auto it = dc_icm_profile.find(norm_dc(hdc));
         if (it != dc_icm_profile.end()) prof = it->second;
     }
     if (prof.empty()) return -1;
@@ -341,7 +353,7 @@ static WINAPI int tt_EnumICMProfilesA(HDC hdc, ICMENUMPROCA_ proc, LPARAM param)
     std::u16string prof;
     {
         tt::ScopedLock l(gdi_ext_lock);
-        auto it = dc_icm_profile.find(hdc);
+        auto it = dc_icm_profile.find(norm_dc(hdc));
         if (it != dc_icm_profile.end()) prof = it->second;
     }
     if (prof.empty()) return -1;
