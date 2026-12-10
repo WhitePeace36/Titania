@@ -6606,7 +6606,10 @@ int main(int argc, char **argv)
         CHECK(NtNotifyChangeKey(nk, nev, NULL, NULL, &nio, REG_NOTIFY_CHANGE_LAST_SET, FALSE, NULL, 0, TRUE) == 0x103);
         DWORD two = 2; RegSetValueExW(nk, L"Second", 0, REG_DWORD, (BYTE *)&two, 4);
         CHECK(WaitForSingleObject(nev, 2000) == WAIT_OBJECT_0);
-        CHECK(NtNotifyChangeKey(nk, NULL, NULL, NULL, &nio, REG_NOTIFY_CHANGE_LAST_SET, FALSE, NULL, 0, TRUE) == (NTSTATUS)0xC000000D);
+        /* without an event: the IO_STATUS_BLOCK tells */
+        CHECK(NtNotifyChangeKey(nk, NULL, NULL, NULL, &nio, REG_NOTIFY_CHANGE_LAST_SET, FALSE, NULL, 0, TRUE) == 0x103);
+        RegSetValueExW(nk, L"Second", 0, REG_DWORD, (BYTE *)&two, 4);
+        CHECK(*(volatile NTSTATUS *)&nio == 0x10C /* STATUS_NOTIFY_ENUM_DIR */);
         CloseHandle(nev);
         /* NtQueryMultipleValueKey */
         struct { USTR *name; ULONG len, off, type; } ent[2]; USTR n1, n2; us(&n1, L"Answer"); us(&n2, L"Second");
