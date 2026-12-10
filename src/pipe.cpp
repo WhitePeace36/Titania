@@ -154,7 +154,7 @@ ns *ns_open(const std::string &base, bool create)
             continue;
         }
         if ((size_t)a.st_size < sizeof(ns_page)) {
-            if (!create || ftruncate(fd, sizeof(ns_page))) { lk(fd, F_OFD_SETLK, F_UNLCK, 0); close(fd); return NULL; }
+            if (!create || !tt_fd_fill(fd, sizeof(ns_page))) { lk(fd, F_OFD_SETLK, F_UNLCK, 0); close(fd); return NULL; }
         }
         void *m = mmap(NULL, sizeof(ns_page), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         lk(fd, F_OFD_SETLK, F_UNLCK, 0);

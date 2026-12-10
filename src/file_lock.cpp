@@ -119,6 +119,14 @@ static bool hint_byte(int fd, short type, uint32_t b, uint32_t n = 1)
     do r = fcntl(fd, F_OFD_SETLK, &fl); while (r < 0 && errno == EINTR);
     return !r;
 }
+/* A small file shared by mapping gets its pages here: one left out (a hole, as ftruncate leaves it) is a SIGBUS at the
+ * first touch when tmpfs has no room for it. Any error: false, the caller goes on without the file. */
+bool tt_fd_fill(int fd, size_t size)
+{
+    int e;
+    do e = posix_fallocate(fd, 0, (off_t)size); while (e == EINTR);
+    return !e;
+}
 /* a session page in /dev/shm (also user32's input word): ours only (no link, our uid, no group or other bits) and
  * at least one page long, else NULL: another user's file could otherwise be zeroed (no cross-process
  * enforcement), kept raised, or truncated under us (SIGBUS) */
@@ -129,7 +137,7 @@ void *tt_session_page(const char *name, int *fd_out)
     struct stat st;
     void *p = MAP_FAILED;
     if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() && !(st.st_mode & 077) &&
-        (st.st_size >= 4096 || !ftruncate(fd, 4096)) && !fstat(fd, &st) && st.st_size >= 4096)
+        tt_fd_fill(fd, 4096) && !fstat(fd, &st) && st.st_size >= 4096)
         p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (p == MAP_FAILED) { close(fd); return nullptr; }
     if (fd_out) *fd_out = fd; else close(fd);

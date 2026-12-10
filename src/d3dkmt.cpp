@@ -1132,7 +1132,7 @@ static std::shared_ptr<kmt_mutex_obj> kmt_mutex_create_shm(uint64_t initial_key,
 {
     int fd = memfd_create("kmt_km", MFD_CLOEXEC | MFD_ALLOW_SEALING);
     if (fd < 0) return nullptr;
-    if (ftruncate(fd, (off_t)KMT_KM_SHM_SIZE) != 0) {
+    if (!tt_fd_fill(fd, KMT_KM_SHM_SIZE)) {
         close(fd);
         return nullptr;
     }

@@ -521,7 +521,7 @@ bool tt_shobj_promote(tt_object *o)
     if (o->type != TT_OBJ_EVENT && o->type != TT_OBJ_MUTEX && o->type != TT_OBJ_SEMAPHORE && o->type != TT_OBJ_TIMER) return false;
     if (alive_token()) return false;
     int fd = memfd_create("titania-object", MFD_CLOEXEC);
-    if (fd < 0 || ftruncate(fd, PAGE_SIZE_)) { if (fd >= 0) close(fd); return false; }
+    if (fd < 0 || !tt_fd_fill(fd, PAGE_SIZE_)) { if (fd >= 0) close(fd); return false; }
     tt_shared_page *p = (tt_shared_page *)mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (p == MAP_FAILED) { close(fd); return false; }
     init_page(p, o->type, o);
@@ -588,7 +588,7 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
     if (fd < 0 && *err == ERROR_FILE_NOT_FOUND && ns_held(ns_path("s.", name))) *err = ERROR_INVALID_HANDLE;   /* a section's name */
     if (fd < 0) return NULL;
     if (fresh && ns_held(ns_path("s.", name))) { ns_discard(fd, path); close(fd); *err = ERROR_INVALID_HANDLE; return NULL; }   /* a section's name */
-    if (fresh && ftruncate(fd, PAGE_SIZE_)) { ns_discard(fd, path); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
+    if (fresh && !tt_fd_fill(fd, PAGE_SIZE_)) { ns_discard(fd, path); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     tt_shared_page *p = (tt_shared_page *)mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (p == MAP_FAILED) { if (fresh) ns_discard(fd, path); else ns_release(fd, path.c_str()); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     if (fresh) {
@@ -713,7 +713,7 @@ bool tt_named_section_open(const char *name, int file_fd, uint64_t size, DWORD p
         /* the record's mode before its size (section_ready: a 0640 file is ready only with its magic, written last) */
         bool nomem = data < 0 || fstat(data, &st);
         if (nomem || fchmod(fd, FSEC_MODE)) { if (data >= 0) close(data); ns_discard(fd, path); close(fd); *err = nomem ? ERROR_NOT_ENOUGH_MEMORY : ERROR_ACCESS_DENIED; return false; }
-        void *m = ftruncate(fd, PAGE_SIZE_) ? MAP_FAILED : mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        void *m = !tt_fd_fill(fd, PAGE_SIZE_) ? MAP_FAILED : mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (m == MAP_FAILED) { close(data); ns_discard(fd, path); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return false; }
         /* test hook (TITANIA_TEST_HOOKS=1): the creator of "TitaniaDieFsecInit" dies before the record's magic, after
          * 500 ms in which openers block on its lock (tests/shared.c test_file_section_holders) */
