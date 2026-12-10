@@ -98,6 +98,10 @@ MSX_GUID(IID_IUnknown_, 0x00000000, 0x0000, 0x0000, 0xc0, 0, 0, 0, 0, 0, 0, 0x46
 MSX_GUID(IID_IDispatch_, 0x00020400, 0x0000, 0x0000, 0xc0, 0, 0, 0, 0, 0, 0, 0x46);
 MSX_GUID(IID_IStream_, 0x0000000c, 0x0000, 0x0000, 0xc0, 0, 0, 0, 0, 0, 0, 0x46);
 MSX_GUID(IID_ISequentialStream_, 0x0c733a30, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
+MSX_GUID(IID_IPersistStream_, 0x00000109, 0x0000, 0x0000, 0xc0, 0, 0, 0, 0, 0, 0, 0x46);
+MSX_GUID(IID_IPersistStreamInit_, 0x7fd52380, 0x4e07, 0x101b, 0xae, 0x2d, 0x08, 0x00, 0x2b, 0x2e, 0xc7, 0x13);
+MSX_GUID(CLSID_DOMDocument2_, 0xf6d90f11, 0x9c73, 0x11d3, 0xb3, 0x2e, 0x00, 0xc0, 0x4f, 0x99, 0x0b, 0xb4);
+MSX_GUID(CLSID_DOMDocument60_, 0x88d96a05, 0xf192, 0x11d4, 0xa6, 0x5f, 0x00, 0x40, 0x96, 0x32, 0x51, 0xe5);
 #define DOM_IID(name, last) MSX_GUID(name, last, 0x7b36, 0x11d2, 0xb2, 0x0e, 0x00, 0xc0, 0x4f, 0x98, 0x3e, 0x60)
 DOM_IID(IID_Node, 0x2933bf80); DOM_IID(IID_Document, 0x2933bf81); DOM_IID(IID_NodeList, 0x2933bf82); DOM_IID(IID_NamedNodeMap, 0x2933bf83);
 DOM_IID(IID_CharacterData, 0x2933bf84); DOM_IID(IID_Attribute, 0x2933bf85); DOM_IID(IID_Element, 0x2933bf86); DOM_IID(IID_Text, 0x2933bf87);
@@ -237,6 +241,14 @@ struct IObjectSafety_ : IUnknown {
 };
 struct IServiceProvider_ : IUnknown {
     M QueryService(const GUID &, const GUID &, void **) = 0;
+};
+struct IPersistStreamInit_ : IUnknown {
+    M GetClassID(GUID *) = 0;
+    M IsDirty() = 0;
+    M Load(IUnknown *) = 0;
+    M Save(IUnknown *, BOOL) = 0;
+    M GetSizeMax(ULONGLONG *) = 0;
+    M InitNew() = 0;
 };
 #undef M
 
@@ -978,10 +990,45 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         }
     } safety_to{ this };
 
+    struct PersistTearOff final : IPersistStreamInit_ {
+        Document *owner;
+        explicit PersistTearOff(Document *o) : owner(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner->AddRef(); }
+        ULONG WINAPI Release() override { return owner->Release(); }
+        HRESULT WINAPI GetClassID(GUID *cid) override
+        {
+            if (!cid || !tt_mem_writable(cid, sizeof(GUID))) return E_POINTER;
+            *cid = owner->ver >= 6 ? CLSID_DOMDocument60_ : CLSID_DOMDocument2_;
+            return S_OK;
+        }
+        HRESULT WINAPI IsDirty() override { return S_FALSE; }
+        HRESULT WINAPI Load(IUnknown *st) override;
+        HRESULT WINAPI Save(IUnknown *st, BOOL clear_dirty) override;
+        HRESULT WINAPI GetSizeMax(ULONGLONG *) override { return E_NOTIMPL; }
+        HRESULT WINAPI InitNew() override
+        {
+            LOCK;
+            xmlDocPtr nd = xmlNewDoc((const xmlChar *)"1.0");
+            if (!nd) return E_OUTOFMEMORY;
+            owner->replace(nd);
+            owner->url.clear();
+            owner->err_code = 0;
+            owner->err_line = 0;
+            owner->err_pos = 0;
+            owner->err_reason.clear();
+            owner->err_src.clear();
+            return S_OK;
+        }
+    } persist_to{ this };
+
     bool qi_extra(const GUID &iid, void **out) override
     {
         if (same(iid, IID_IObjectWithSite_)) { AddRef(); *out = static_cast<IObjectWithSite_ *>(&site_to); return true; }
         if (same(iid, IID_IObjectSafety_)) { AddRef(); *out = static_cast<IObjectSafety_ *>(&safety_to); return true; }
+        if (same(iid, IID_IPersistStreamInit_) || same(iid, IID_IPersistStream_)) {
+            AddRef(); *out = static_cast<IPersistStreamInit_ *>(&persist_to); return true;
+        }
         return false;
     }
     void set_version(int v, bool ft)
@@ -3234,6 +3281,36 @@ HRESULT WINAPI Document::save(VARIANT dst_in)
         return hr;
     }
     return E_INVALIDARG;
+}
+HRESULT WINAPI Document::PersistTearOff::Load(IUnknown *st)
+{
+    if (!st || !probe_com_slots3(st)) return E_INVALIDARG;
+    std::string bytes;
+    HRESULT hr = tt_msxml_read_stream(st, &bytes);
+    if (hr < 0) return hr;
+    LOCK;
+    owner->url.clear();
+    VARIANT_BOOL ok = VARIANT_FALSE;
+    owner->parse(bytes, false, &ok);
+    if (ok == VARIANT_TRUE) return S_OK;
+    return owner->err_code ? (HRESULT)owner->err_code : (HRESULT)0xC00CE556;
+}
+HRESULT WINAPI Document::PersistTearOff::Save(IUnknown *st, BOOL)
+{
+    if (!st || !probe_com_slots3(st)) return E_INVALIDARG;
+    ISequentialStream_ *ss = NULL;
+    if (st->QueryInterface(IID_IStream_, (void **)&ss) < 0 && st->QueryInterface(IID_ISequentialStream_, (void **)&ss) < 0)
+        return E_INVALIDARG;
+    std::string crlf;
+    bool got = false;
+    {
+        LOCK;
+        got = owner->save_bytes(&crlf);
+    }
+    if (!got) { ss->Release(); return E_OUTOFMEMORY; }
+    HRESULT hr = write_stream_all(ss, crlf);
+    ss->Release();
+    return hr;
 }
 HRESULT WINAPI Document::get_parseError(IXMLDOMParseError **out)
 {

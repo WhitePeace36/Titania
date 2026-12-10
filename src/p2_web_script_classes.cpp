@@ -4143,7 +4143,6 @@ public:
     HRESULT WINAPI RegRead(BSTR Name, VARIANT *out_Value) override
     {
         if (!out_Value || !tt_mem_writable(out_Value, sizeof(VARIANT))) return E_POINTER;
-        tt_VariantInit(out_Value);
         std::u16string nm;
         if (!safe_read_wstr(Name, &nm, false) || nm.empty()) return E_INVALIDARG;
         HANDLE hive = nullptr;
@@ -4180,19 +4179,24 @@ public:
                 BSTR raw = alloc_bstr(s);
                 if (raw && ExpandEnvironmentStrings(raw, &expanded) >= 0 && expanded) {
                     tt_SysFreeString(raw);
+                    tt_VariantInit(out_Value);
                     out_Value->vt = VT_BSTR;
                     out_Value->bstrVal = expanded;
                     return S_OK;
                 }
                 if (raw) tt_SysFreeString(raw);
             }
+            BSTR b = alloc_bstr(s);
+            if (!b) return E_OUTOFMEMORY;
+            tt_VariantInit(out_Value);
             out_Value->vt = VT_BSTR;
-            out_Value->bstrVal = alloc_bstr(s);
+            out_Value->bstrVal = b;
             return S_OK;
         }
         if (type == 4 /* REG_DWORD */ && cb >= 4) {
             DWORD dv = 0;
             memcpy(&dv, data.data(), 4);
+            tt_VariantInit(out_Value);
             out_Value->vt = VT_I4;
             out_Value->lVal = (LONG)dv;
             return S_OK;
@@ -4209,6 +4213,35 @@ public:
             }
             SAFEARRAY *sa = make_variant_safearray(bytes);
             if (!sa) return E_OUTOFMEMORY;
+            tt_VariantInit(out_Value);
+            out_Value->vt = VT_ARRAY | VT_VARIANT;
+            out_Value->parray = sa;
+            return S_OK;
+        }
+        if (type == 7 /* REG_MULTI_SZ */) {
+            size_t chars = cb / 2;
+            const WCHAR *ws = reinterpret_cast<const WCHAR *>(data.data());
+            std::vector<VARIANT> strs;
+            size_t pos = 0;
+            while (pos < chars && ws[pos] != 0) {
+                size_t start = pos;
+                while (pos < chars && ws[pos] != 0) pos++;
+                BSTR bs = tt_SysAllocStringLen(ws + start, (UINT)(pos - start));
+                if (!bs) {
+                    for (auto &sv : strs) tt_VariantClear(&sv);
+                    return E_OUTOFMEMORY;
+                }
+                VARIANT sv;
+                tt_VariantInit(&sv);
+                sv.vt = VT_BSTR;
+                sv.bstrVal = bs;
+                strs.push_back(sv);
+                if (pos < chars) pos++;
+            }
+            SAFEARRAY *sa = make_variant_safearray(strs);
+            for (auto &sv : strs) tt_VariantClear(&sv);
+            if (!sa) return E_OUTOFMEMORY;
+            tt_VariantInit(out_Value);
             out_Value->vt = VT_ARRAY | VT_VARIANT;
             out_Value->parray = sa;
             return S_OK;
@@ -6742,7 +6775,8 @@ static HRESULT script_invoke_host_global(const std::shared_ptr<ScriptRuntimeStat
 
 static HRESULT script_put_host_global(const std::shared_ptr<ScriptRuntimeState> &st,
                                       const std::u16string &name,
-                                      VARIANT &val, bool is_putref, bool *found)
+                                      VARIANT &val, bool is_putref, bool *found,
+                                      const std::vector<VARIANT> *idx_args = nullptr)
 {
     *found = false;
     if (!st) return S_OK;
@@ -6800,9 +6834,15 @@ static HRESULT script_put_host_global(const std::shared_ptr<ScriptRuntimeState> 
 
         *found = true;
         DISPID putid = -3 /* DISPID_PROPERTYPUT */;
+        std::vector<VARIANT> vargs;
+        vargs.reserve(1 + (idx_args ? idx_args->size() : 0));
+        vargs.push_back(val);
+        if (idx_args) {
+            for (size_t k = idx_args->size(); k > 0; k--) vargs.push_back((*idx_args)[k - 1]);
+        }
         DISPPARAMS dp = {};
-        dp.rgvarg = &val;
-        dp.cArgs = 1;
+        dp.rgvarg = vargs.data();
+        dp.cArgs = (UINT)vargs.size();
         dp.rgdispidNamedArgs = &putid;
         dp.cNamedArgs = 1;
         EXCEPINFO ei = {};
@@ -6909,7 +6949,10 @@ static bool script_get_host_ident(const std::shared_ptr<ScriptRuntimeState> &st,
         EXCEPINFO ei = {};
         HRESULT hr = S_OK;
         if (dex) {
-            hr = dex->InvokeEx(id, 0, DISPATCH_PROPERTYGET_, &dp, out, &ei, nullptr);
+            auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+            if (!sp) { dex->Release(); return false; }
+            hr = dex->InvokeEx(id, 0, DISPATCH_PROPERTYGET_, &dp, out, &ei, sp);
+            sp->Release();
             dex->Release();
         } else {
             hr = disp->Invoke(id, IID_NULL_, 0, DISPATCH_PROPERTYGET_, &dp, out, &ei, nullptr);
@@ -7812,6 +7855,100 @@ static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr
                     tt_VariantClear(&vv);
                     if (FAILED(hr)) return hr;
                     continue;
+                }
+                /* Indexed property assignment: prop(a, b) = rhs or obj.prop(a, b) = rhs */
+                if (!lhs.empty() && lhs.back() == u')') {
+                    size_t open_p = std::u16string::npos;
+                    int pd = 0;
+                    bool iq = false;
+                    for (size_t k = lhs.size(); k-- > 0;) {
+                        if (lhs[k] == u'"') { iq = !iq; continue; }
+                        if (iq) continue;
+                        if (lhs[k] == u')') pd++;
+                        else if (lhs[k] == u'(') {
+                            if (--pd == 0) { open_p = k; break; }
+                        }
+                    }
+                    if (open_p != std::u16string::npos) {
+                        std::u16string target = script_trim(lhs.substr(0, open_p));
+                        std::u16string iarg_str = script_trim(lhs.substr(open_p + 1, lhs.size() - open_p - 2));
+                        size_t tdot = target.rfind(u'.');
+                        std::u16string base_e = tdot != std::u16string::npos ? script_trim(target.substr(0, tdot)) : std::u16string();
+                        std::u16string prop_e = tdot != std::u16string::npos ? script_trim(target.substr(tdot + 1)) : target;
+                        bool valid_p = !prop_e.empty() && script_is_ident_start(prop_e[0]);
+                        for (char16_t c : prop_e) if (!script_is_ident_char(c)) { valid_p = false; break; }
+                        if (valid_p && (tdot == std::u16string::npos || !base_e.empty())) {
+                            VARIANT vv;
+                            tt_VariantInit(&vv);
+                            HRESULT hr = script_eval_expr(scope, st, rhs, &vv, depth + 1);
+                            if (FAILED(hr)) { tt_VariantClear(&vv); return hr; }
+                            std::vector<VARIANT> iargs;
+                            if (!iarg_str.empty()) {
+                                std::vector<std::u16string> ra;
+                                script_split_top(iarg_str, ',', ra);
+                                for (const auto &a : ra) {
+                                    VARIANT av;
+                                    tt_VariantInit(&av);
+                                    hr = script_eval_expr(scope, st, script_trim(a), &av, depth + 1);
+                                    if (FAILED(hr)) {
+                                        tt_VariantClear(&av);
+                                        for (auto &x : iargs) tt_VariantClear(&x);
+                                        tt_VariantClear(&vv);
+                                        return hr;
+                                    }
+                                    iargs.push_back(av);
+                                }
+                            }
+                            if (tdot != std::u16string::npos) {
+                                VARIANT base;
+                                tt_VariantInit(&base);
+                                if (SUCCEEDED(script_eval_expr(scope, st, base_e, &base, depth + 1)) &&
+                                    base.vt == VT_DISPATCH && base.pdispVal && probe_com_vtable(base.pdispVal, 7)) {
+                                    WORD pf = is_set_stmt ? DISPATCH_PROPERTYPUTREF_ : DISPATCH_PROPERTYPUT_;
+                                    DISPID putid = -3 /* DISPID_PROPERTYPUT */;
+                                    std::vector<VARIANT> vargs;
+                                    vargs.reserve(1 + iargs.size());
+                                    vargs.push_back(vv);
+                                    for (size_t k = iargs.size(); k > 0; k--) vargs.push_back(iargs[k - 1]);
+                                    DISPPARAMS dp = {};
+                                    dp.rgvarg = vargs.data();
+                                    dp.cArgs = (UINT)vargs.size();
+                                    dp.rgdispidNamedArgs = &putid;
+                                    dp.cNamedArgs = 1;
+                                    EXCEPINFO ei = {};
+                                    IDispatchEx_ *dex = nullptr;
+                                    if (SUCCEEDED(base.pdispVal->QueryInterface(IID_IDispatchEx_, (void **)&dex)) && dex && probe_com_vtable(dex, 9)) {
+                                        BSTR pn = alloc_bstr(prop_e);
+                                        DISPID pid = -1;
+                                        if (pn && SUCCEEDED(dex->GetDispID(pn, 0x8u, &pid))) {
+                                            auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+                                            hr = dex->InvokeEx(pid, 0, pf, &dp, nullptr, &ei, sp);
+                                            if (sp) sp->Release();
+                                        }
+                                        if (pn) tt_SysFreeString(pn);
+                                        dex->Release();
+                                    } else {
+                                        if (dex && probe_com_ptr(dex)) dex->Release();
+                                        WCHAR *wn = const_cast<WCHAR *>(reinterpret_cast<const WCHAR *>(prop_e.c_str()));
+                                        DISPID pid = -1;
+                                        if (SUCCEEDED(base.pdispVal->GetIDsOfNames(IID_NULL_, &wn, 1, 0, &pid)))
+                                            hr = base.pdispVal->Invoke(pid, IID_NULL_, 0, pf, &dp, nullptr, &ei, nullptr);
+                                    }
+                                    if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
+                                    if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
+                                    if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
+                                }
+                                tt_VariantClear(&base);
+                            } else {
+                                bool host_put = false;
+                                hr = script_put_host_global(st, prop_e, vv, is_set_stmt, &host_put, &iargs);
+                            }
+                            for (auto &x : iargs) tt_VariantClear(&x);
+                            tt_VariantClear(&vv);
+                            if (FAILED(hr)) return hr;
+                            continue;
+                        }
+                    }
                 }
                 bool is_simple_ident = !lhs.empty() && script_is_ident_start(lhs[0]);
                 for (char16_t c : lhs) if (!script_is_ident_char(c)) is_simple_ident = false;
@@ -9612,9 +9749,50 @@ class ScriptControlObj final : public IScriptControl_ {
         HRESULT WINAPI OnInactiveSetCursor(const void *, LONG, LONG, DWORD, BOOL) override { return S_OK; }
     };
 
+    class ScriptControlSiteObj final : public IActiveScriptSite_ {
+        LONG refs_ = 1;
+    public:
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+        {
+            HRESULT hr = S_OK;
+            const GUID *riid = tt_refiid_ptr(iid);
+            if (!probe_qi_args(riid, out, &hr)) return hr;
+            if (*riid == IID_IUnknown || *riid == IID_IActiveScriptSite_) {
+                AddRef(); *out = static_cast<IActiveScriptSite_ *>(this); return S_OK;
+            }
+            return E_NOINTERFACE;
+        }
+        ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+        HRESULT WINAPI GetLCID(LCID *plcid) override
+        {
+            if (!plcid || !tt_mem_writable(plcid, sizeof(LCID))) return E_POINTER;
+            *plcid = 0x0409;
+            return S_OK;
+        }
+        HRESULT WINAPI GetItemInfo(const WCHAR *, DWORD, IUnknown **ppi, ITypeInfo **pti) override
+        {
+            if (ppi && tt_mem_writable(ppi, sizeof(void *))) *ppi = nullptr;
+            if (pti && tt_mem_writable(pti, sizeof(void *))) *pti = nullptr;
+            return (HRESULT)0x8002802B; /* TYPE_E_ELEMENTNOTFOUND */
+        }
+        HRESULT WINAPI GetDocVersionString(BSTR *pb) override
+        {
+            if (pb && tt_mem_writable(pb, sizeof(BSTR))) *pb = nullptr;
+            return E_NOTIMPL;
+        }
+        HRESULT WINAPI OnScriptTerminate(const VARIANT *, const EXCEPINFO *) override { return S_OK; }
+        HRESULT WINAPI OnStateChange(LONG) override { return S_OK; }
+        HRESULT WINAPI OnScriptError(IUnknown *) override { return S_OK; }
+        HRESULT WINAPI OnEnterScript() override { return S_OK; }
+        HRESULT WINAPI OnLeaveScript() override { return S_OK; }
+    };
+
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string language_;
+    IActiveScript_ *engine_ = nullptr;
+    IActiveScriptParse_ *parse_ = nullptr;
     LONG state_ = 0; /* Initialized */
     LONG site_hwnd_ = 0;
     LONG timeout_ = 10000;
@@ -9636,8 +9814,21 @@ class ScriptControlObj final : public IScriptControl_ {
     ViewObjTearOff view_to_{ this };
     PtrInactTearOff pi_to_{ this };
 
+    void detach_engine()
+    {
+        IActiveScript_ *eng = nullptr;
+        IActiveScriptParse_ *prs = nullptr;
+        pthread_mutex_lock(&mu_);
+        eng = engine_; engine_ = nullptr;
+        prs = parse_; parse_ = nullptr;
+        pthread_mutex_unlock(&mu_);
+        if (prs) prs->Release();
+        if (eng) { eng->Close(); eng->Release(); }
+    }
+
     ~ScriptControlObj()
     {
+        detach_engine();
         if (client_site_) client_site_->drop();
         if (adv_sink_) adv_sink_->drop();
         if (mods_) mods_->Release();
@@ -9709,7 +9900,58 @@ public:
     {
         std::u16string s;
         if (!safe_read_wstr(v, &s, true)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_); language_ = std::move(s); pthread_mutex_unlock(&mu_);
+        if (s.empty()) {
+            detach_engine();
+            pthread_mutex_lock(&mu_); language_.clear(); pthread_mutex_unlock(&mu_);
+            return S_OK;
+        }
+        std::u16string canon = s;
+        GUID clsid = {};
+        if (ascii_ieq_cstr(s, "VBScript")) {
+            canon = u"VBScript";
+            clsid = CLSID_VBScript_;
+        } else if (ascii_ieq_cstr(s, "JScript")) {
+            canon = u"JScript";
+            clsid = CLSID_JScript_;
+        } else {
+            auto progid_fn = lookup_fn<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromProgID");
+            if (!progid_fn || FAILED(progid_fn(reinterpret_cast<const WCHAR *>(s.c_str()), &clsid)))
+                return (HRESULT)0x800A017Cu; /* CTL_E_INVALIDPROPERTYVALUE */
+        }
+        auto cci = lookup_fn<HRESULT (WINAPI *)(const GUID *, IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
+        if (!cci) return E_FAIL;
+        IActiveScript_ *eng = nullptr;
+        HRESULT hr = cci(&clsid, nullptr, 3 /* CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER */, &IID_IActiveScript_, reinterpret_cast<void **>(&eng));
+        if (FAILED(hr) || !eng) return (HRESULT)0x800A017Cu;
+
+        bool safe_sub = false;
+        pthread_mutex_lock(&mu_); safe_sub = (safe_subset_ != VARIANT_FALSE); pthread_mutex_unlock(&mu_);
+        IObjectSafety_ *os = nullptr;
+        if (SUCCEEDED(eng->QueryInterface(IID_IObjectSafety_, reinterpret_cast<void **>(&os))) && os) {
+            os->SetInterfaceSafetyOptions(IID_IActiveScriptParse_, 1u, safe_sub ? 1u : 0u);
+            os->Release();
+        }
+        auto *site = new (std::nothrow) ScriptControlSiteObj();
+        if (!site) { eng->Close(); eng->Release(); return E_OUTOFMEMORY; }
+        hr = eng->SetScriptSite(site);
+        site->Release();
+        if (FAILED(hr)) { eng->Close(); eng->Release(); return hr; }
+
+        IActiveScriptParse_ *prs = nullptr;
+        hr = eng->QueryInterface(IID_IActiveScriptParse_, reinterpret_cast<void **>(&prs));
+        if (FAILED(hr) || !prs) { eng->Close(); eng->Release(); return hr < 0 ? hr : E_NOINTERFACE; }
+        hr = prs->InitNew();
+        if (FAILED(hr)) { prs->Release(); eng->Close(); eng->Release(); return hr; }
+
+        IActiveScript_ *old_eng = nullptr;
+        IActiveScriptParse_ *old_prs = nullptr;
+        pthread_mutex_lock(&mu_);
+        old_eng = engine_; engine_ = eng;
+        old_prs = parse_; parse_ = prs;
+        language_ = std::move(canon);
+        pthread_mutex_unlock(&mu_);
+        if (old_prs) old_prs->Release();
+        if (old_eng) { old_eng->Close(); old_eng->Release(); }
         return S_OK;
     }
     HRESULT WINAPI get_State(LONG *v) override
@@ -10185,12 +10427,14 @@ class SAXAttributesObj final : public IMXAttributes_ {
         HRESULT WINAPI getTypeFromName(const WCHAR *pUri, int32_t nUri, const WCHAR *pLn, int32_t nLn,
                                        const WCHAR **pType, int32_t *nType) override
         {
+            if (!pType || !nType || !tt_mem_writable(pType, sizeof(void *)) || !tt_mem_writable(nType, sizeof(int32_t))) return E_POINTER;
             int32_t idx = -1;
             HRESULT hr = getIndexFromName(pUri, nUri, pLn, nLn, &idx);
             return hr < 0 ? hr : getType(idx, pType, nType);
         }
         HRESULT WINAPI getTypeFromQName(const WCHAR *pQn, int32_t nQn, const WCHAR **pType, int32_t *nType) override
         {
+            if (!pType || !nType || !tt_mem_writable(pType, sizeof(void *)) || !tt_mem_writable(nType, sizeof(int32_t))) return E_POINTER;
             int32_t idx = -1;
             HRESULT hr = getIndexFromQName(pQn, nQn, &idx);
             return hr < 0 ? hr : getType(idx, pType, nType);
@@ -10209,12 +10453,14 @@ class SAXAttributesObj final : public IMXAttributes_ {
         HRESULT WINAPI getValueFromName(const WCHAR *pUri, int32_t nUri, const WCHAR *pLn, int32_t nLn,
                                         const WCHAR **pVal, int32_t *nVal) override
         {
+            if (!pVal || !nVal || !tt_mem_writable(pVal, sizeof(void *)) || !tt_mem_writable(nVal, sizeof(int32_t))) return E_POINTER;
             int32_t idx = -1;
             HRESULT hr = getIndexFromName(pUri, nUri, pLn, nLn, &idx);
             return hr < 0 ? hr : getValue(idx, pVal, nVal);
         }
         HRESULT WINAPI getValueFromQName(const WCHAR *pQn, int32_t nQn, const WCHAR **pVal, int32_t *nVal) override
         {
+            if (!pVal || !nVal || !tt_mem_writable(pVal, sizeof(void *)) || !tt_mem_writable(nVal, sizeof(int32_t))) return E_POINTER;
             int32_t idx = -1;
             HRESULT hr = getIndexFromQName(pQn, nQn, &idx);
             return hr < 0 ? hr : getValue(idx, pVal, nVal);
@@ -10274,10 +10520,9 @@ public:
     HRESULT WINAPI addAttribute(BSTR uri, BSTR localName, BSTR QName, BSTR type, BSTR value) override
     {
         Attr a;
-        if (!safe_read_wstr(uri, &a.uri, true) || !safe_read_wstr(localName, &a.local, true) ||
-            !safe_read_wstr(QName, &a.qname, true) || !safe_read_wstr(type, &a.type, true) ||
-            !safe_read_wstr(value, &a.value, true)) return E_INVALIDARG;
-        if (a.type.empty()) a.type = u"CDATA";
+        if (!safe_read_wstr(uri, &a.uri, false) || !safe_read_wstr(localName, &a.local, false) ||
+            !safe_read_wstr(QName, &a.qname, false) || !safe_read_wstr(type, &a.type, false) ||
+            !safe_read_wstr(value, &a.value, false)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
         attrs_.push_back(std::move(a));
         pthread_mutex_unlock(&mu_);
@@ -10391,6 +10636,8 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
     ComBox<IUnknown> sax_lexical_, vb_lexical_, sax_decl_, vb_decl_;
     ComBox<IUnknown> sax_filter_parent_, vb_filter_parent_;
     std::u16string base_url_, secure_base_url_;
+    std::u16string xmldecl_ver_, xmldecl_enc_, xmldecl_standalone_;
+    bool has_xmldecl_ver_ = false, has_xmldecl_enc_ = false, has_xmldecl_standalone_ = false;
     bool feat_namespaces_ = true;
     bool feat_ns_prefixes_ = false;
     bool feat_prohibit_dtd_ = false;
@@ -10643,12 +10890,21 @@ public:
         tt_VariantInit(pValue);
         ComBox<IUnknown> got;
         bool known = true;
+        bool is_bstr_prop = false;
+        bool has_bstr = false;
+        std::u16string bstr_val;
         pthread_mutex_lock(&mu_);
         if (ascii_ieq_cstr(p, "http://xml.org/sax/properties/lexical-handler"))
             got = sax_lexical_ ? sax_lexical_ : vb_lexical_;
         else if (ascii_ieq_cstr(p, "http://xml.org/sax/properties/declaration-handler"))
             got = sax_decl_ ? sax_decl_ : vb_decl_;
-        else if (p == u"__vb_content_handler") got = vb_content_;
+        else if (ascii_ieq_cstr(p, "xmldecl-version")) {
+            is_bstr_prop = true; has_bstr = has_xmldecl_ver_; bstr_val = xmldecl_ver_;
+        } else if (ascii_ieq_cstr(p, "xmldecl-encoding")) {
+            is_bstr_prop = true; has_bstr = has_xmldecl_enc_; bstr_val = xmldecl_enc_;
+        } else if (ascii_ieq_cstr(p, "xmldecl-standalone")) {
+            is_bstr_prop = true; has_bstr = has_xmldecl_standalone_; bstr_val = xmldecl_standalone_;
+        } else if (p == u"__vb_content_handler") got = vb_content_;
         else if (p == u"__vb_error_handler") got = vb_error_;
         else if (p == u"__vb_dtd_handler") got = vb_dtd_;
         else if (p == u"__vb_entity_resolver") got = vb_resolver_;
@@ -10658,6 +10914,12 @@ public:
             known = false;
         pthread_mutex_unlock(&mu_);
         if (!known) return E_INVALIDARG;
+        if (is_bstr_prop) {
+            pValue->vt = VT_BSTR;
+            pValue->bstrVal = has_bstr ? alloc_bstr(bstr_val) : nullptr;
+            if (has_bstr && !pValue->bstrVal) return E_OUTOFMEMORY;
+            return S_OK;
+        }
         if (got) {
             got->ptr->AddRef();
             pValue->vt = VT_UNKNOWN;
@@ -10826,15 +11088,60 @@ public:
         pthread_mutex_lock(&mu_); secure_base_url_ = std::move(u); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
+    static void extract_xmldecl(const std::string &bytes, std::u16string *ver, bool *has_ver,
+                                std::u16string *enc, bool *has_enc, std::u16string *st, bool *has_st,
+                                size_t *enc_attr_start = nullptr, size_t *enc_attr_end = nullptr)
+    {
+        *has_ver = *has_enc = *has_st = false;
+        ver->clear(); enc->clear(); st->clear();
+        size_t s = 0;
+        if (bytes.size() >= 3 && (unsigned char)bytes[0] == 0xEF && (unsigned char)bytes[1] == 0xBB && (unsigned char)bytes[2] == 0xBF)
+            s = 3;
+        if (bytes.compare(s, 5, "<?xml") != 0 || s + 5 >= bytes.size() ||
+            (bytes[s + 5] != ' ' && bytes[s + 5] != '\t' && bytes[s + 5] != '\r' && bytes[s + 5] != '\n'))
+            return;
+        size_t end = bytes.find("?>", s + 5);
+        if (end == std::string::npos) return;
+        auto find_attr = [&](const char *name, std::u16string *out, bool *has, size_t *a0, size_t *a1) {
+            size_t nlen = strlen(name);
+            size_t p = bytes.find(name, s + 5);
+            while (p != std::string::npos && p < end) {
+                bool left_ok = (bytes[p - 1] == ' ' || bytes[p - 1] == '\t' || bytes[p - 1] == '\r' || bytes[p - 1] == '\n');
+                size_t q = p + nlen;
+                while (q < end && (bytes[q] == ' ' || bytes[q] == '\t' || bytes[q] == '\r' || bytes[q] == '\n')) q++;
+                if (left_ok && q < end && bytes[q] == '=') {
+                    q++;
+                    while (q < end && (bytes[q] == ' ' || bytes[q] == '\t' || bytes[q] == '\r' || bytes[q] == '\n')) q++;
+                    if (q < end && (bytes[q] == '"' || bytes[q] == '\'')) {
+                        char quote = bytes[q++];
+                        size_t val_end = bytes.find(quote, q);
+                        if (val_end != std::string::npos && val_end < end) {
+                            *out = utf8_to_u16(bytes.substr(q, val_end - q));
+                            *has = true;
+                            if (a0) *a0 = p;
+                            if (a1) *a1 = val_end + 1;
+                            return;
+                        }
+                    }
+                }
+                p = bytes.find(name, p + 1);
+            }
+        };
+        find_attr("version", ver, has_ver, nullptr, nullptr);
+        find_attr("encoding", enc, has_enc, enc_attr_start, enc_attr_end);
+        find_attr("standalone", st, has_st, nullptr, nullptr);
+    }
     HRESULT WINAPI parse(VARIANT varInput) override
     {
         VARIANT v;
-        if (deref_variant(&varInput, &v) < 0) return E_INVALIDARG;
+        if (unwrap_byref_readonly(&varInput, &v) < 0) return E_INVALIDARG;
         std::string bytes;
+        bool from_bstr = false;
         if (v.vt == VT_BSTR) {
             std::u16string w;
             if (!safe_read_wstr(v.bstrVal, &w, true)) return E_INVALIDARG;
             bytes = u16_to_utf8(w);
+            from_bstr = true;
         } else if ((v.vt == VT_UNKNOWN || v.vt == VT_DISPATCH) && v.punkVal) {
             if (!probe_com_ptr(v.punkVal)) return E_INVALIDARG;
             HRESULT hr = tt_msxml_read_stream(v.punkVal, &bytes);
@@ -10851,6 +11158,16 @@ public:
         } else {
             return E_INVALIDARG;
         }
+        std::u16string dv, de, ds;
+        bool hv = false, he = false, hs = false;
+        size_t ea0 = 0, ea1 = 0;
+        extract_xmldecl(bytes, &dv, &hv, &de, &he, &ds, &hs, &ea0, &ea1);
+        pthread_mutex_lock(&mu_);
+        xmldecl_ver_ = std::move(dv); has_xmldecl_ver_ = hv;
+        xmldecl_enc_ = std::move(de); has_xmldecl_enc_ = he;
+        xmldecl_standalone_ = std::move(ds); has_xmldecl_standalone_ = hs;
+        pthread_mutex_unlock(&mu_);
+        if (from_bstr && he && ea1 > ea0) bytes.erase(ea0, ea1 - ea0);
         return parse_bytes(bytes);
     }
     HRESULT WINAPI parseURL(const WCHAR *url) override
@@ -11468,7 +11785,7 @@ public:
     }
     HRESULT WINAPI GetFactory(IUnknown **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
         ComBox<IUnknown> f;
         pthread_mutex_lock(&mu_); f = factory_; pthread_mutex_unlock(&mu_);
         if (f) f->ptr->AddRef();

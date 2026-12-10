@@ -782,18 +782,15 @@ Palette *to_palette(void *p) { return p && g_pal_vptr && *(void **)p == g_pal_vp
 
 struct Clipper final : public IClip {
     LONG refs = 1;
+    uint32_t magic = 0x434C4950u;
     HWND hwnd = nullptr;
     bool initialized = true;
     std::vector<RECT> rects;
     bool has_list = false;
+    ~Clipper() { magic = 0; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
-    {
-        LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
-        return (ULONG)r;
-    }
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
     HRESULT WINAPI GetClipList(RECT *r, void *rgn, DWORD *size) override;
     HRESULT WINAPI GetHWnd(HWND *out) override;
     HRESULT WINAPI Initialize(void *dd, DWORD flags) override;
@@ -804,7 +801,11 @@ struct Clipper final : public IClip {
     bool clip_rects(std::vector<RECT> &out) const;
 };
 void *g_clip_vptr;
-Clipper *to_clipper(void *p) { return p && g_clip_vptr && *(void **)p == g_clip_vptr ? (Clipper *)p : nullptr; }
+bool clipper_valid(const Clipper *c)
+{
+    return c && g_clip_vptr && tt_mem_readable(c, sizeof(Clipper)) && *(void *const *)c == g_clip_vptr && c->magic == 0x434C4950u;
+}
+Clipper *to_clipper(void *p) { return clipper_valid((const Clipper *)p) ? (Clipper *)p : nullptr; }
 
 template <class B> class DDImpl : public B {
 public:
@@ -1166,9 +1167,13 @@ void surface_destroy(Surface *s);
 void complex_members(Surface *root, std::vector<Surface *> &all)
 {
     all.assign(1, root);
+    for (Surface *m : root->chain)
+        if (m->root == root && std::find(all.begin(), all.end(), m) == all.end()) all.push_back(m);
     for (size_t k = 0; k < all.size(); k++)
         for (size_t i = 0; i < all[k]->attached.size(); i++)
-            if (!all[k]->attached_ver[i] && std::find(all.begin(), all.end(), all[k]->attached[i]) == all.end()) all.push_back(all[k]->attached[i]);
+            if (!all[k]->attached_ver[i] && all[k]->attached[i]->root == root &&
+                std::find(all.begin(), all.end(), all[k]->attached[i]) == all.end())
+                all.push_back(all[k]->attached[i]);
 }
 /* p's explicit attachment of c off p's list (no reference is released) */
 void detach_from(Surface *p, Surface *c)
@@ -1234,7 +1239,14 @@ void surface_free_one(Surface *s)
             Surface *c = s->attached[i];
             bool was_flip_link = !(c->desc.caps.dwCaps & DDSCAPS_ZBUFFER);
             c->parents.erase(std::remove(c->parents.begin(), c->parents.end(), s), c->parents.end());
-            if (was_flip_link) clear_manual_flip_caps_if_unlinked(c);
+            if (was_flip_link) {
+                for (size_t k = c->attached.size(); k-- > 0;)
+                    if (!c->attached_ver[k] && c->attached[k]->root == s->root) {
+                        c->attached.erase(c->attached.begin() + (long)k);
+                        c->attached_ver.erase(c->attached_ver.begin() + (long)k);
+                    }
+                clear_manual_flip_caps_if_unlinked(c);
+            }
             explicit_children.push_back(c);
         }
     s->attached.clear(); s->attached_ver.clear();
@@ -1700,6 +1712,28 @@ HRESULT SurfIface::AddAttachedSurface(void *p)
         surf_addref(a);
         return DD_OK;
     }
+    /* Attaching a standalone surface into an existing complex flip chain (DirectDraw 1: inserts after s). */
+    if (!(s->desc.caps.dwCaps & DDSCAPS_ZBUFFER) && !s->root->chain.empty()) {
+        if (a->fmt.kind != s->fmt.kind || a->fmt.bpp != s->fmt.bpp) return DDERR_CANNOTATTACHSURFACE;
+        if (has_flip_link(a)) return DDERR_CANNOTATTACHSURFACE;
+        size_t flip_idx = s->attached.size();
+        for (size_t i = 0; i < s->attached.size(); i++)
+            if (!(s->attached[i]->desc.caps.dwCaps & DDSCAPS_ZBUFFER)) { flip_idx = i; break; }
+        if (flip_idx == s->attached.size()) return DDERR_CANNOTATTACHSURFACE;
+        Surface *nxt = s->attached[flip_idx];
+        s->attached[flip_idx] = a;
+        s->attached_ver[flip_idx] = ver;
+        a->parents.push_back(s);
+        a->attached.push_back(nxt);
+        a->attached_ver.push_back(0);
+        auto it = std::find(s->root->chain.begin(), s->root->chain.end(), s);
+        if (it != s->root->chain.end()) s->root->chain.insert(it + 1, a);
+        a->desc.caps.dwCaps |= DDSCAPS_FLIP;
+        if (!(a->desc.caps.dwCaps & (DDSCAPS_PRIMARYSURFACE | DDSCAPS_FRONTBUFFER)))
+            a->desc.caps.dwCaps |= DDSCAPS_BACKBUFFER;
+        surf_addref(a);
+        return DD_OK;
+    }
     /* Manual flip chain (DirectDraw 1: attaching standalone primary/frontbuffer/backbuffer surfaces). */
     if ((s->desc.caps.dwCaps & DDSCAPS_ZBUFFER) || s->root != s || !s->chain.empty()) return DDERR_CANNOTATTACHSURFACE;
     const DWORD flip_roles = DDSCAPS_PRIMARYSURFACE | DDSCAPS_FRONTBUFFER | DDSCAPS_BACKBUFFER;
@@ -1734,6 +1768,28 @@ HRESULT SurfIface::DeleteAttachedSurface(DWORD flags, void *p)
         if (s->attached_ver[i] != ver) return DDERR_SURFACENOTATTACHED;
         Surface *x = s->attached[i];
         bool was_flip_link = !(x->desc.caps.dwCaps & DDSCAPS_ZBUFFER);
+        if (was_flip_link && !s->root->chain.empty()) {
+            Surface *nxt = nullptr;
+            for (size_t k = 0; k < x->attached.size(); k++)
+                if (!x->attached_ver[k] && !(x->attached[k]->desc.caps.dwCaps & DDSCAPS_ZBUFFER)) {
+                    nxt = x->attached[k];
+                    x->attached.erase(x->attached.begin() + (long)k);
+                    x->attached_ver.erase(x->attached_ver.begin() + (long)k);
+                    break;
+                }
+            if (nxt) {
+                s->attached[i] = nxt;
+                s->attached_ver[i] = 0;
+            } else {
+                s->attached.erase(s->attached.begin() + (long)i);
+                s->attached_ver.erase(s->attached_ver.begin() + (long)i);
+            }
+            s->root->chain.erase(std::remove(s->root->chain.begin(), s->root->chain.end(), x), s->root->chain.end());
+            x->parents.erase(std::remove(x->parents.begin(), x->parents.end(), s), x->parents.end());
+            clear_manual_flip_caps_if_unlinked(x);
+            surf_release(x);
+            return DD_OK;
+        }
         s->attached.erase(s->attached.begin() + (long)i); s->attached_ver.erase(s->attached_ver.begin() + (long)i);
         x->parents.erase(std::find(x->parents.begin(), x->parents.end(), s));
         if (was_flip_link) {
@@ -2422,12 +2478,25 @@ HRESULT Palette::SetEntries(DWORD f, DWORD base, DWORD n, PALETTEENTRY *in)
 
 HRESULT Clipper::QueryInterface(const GUID &iid, void **out)
 {
+    if (!clipper_valid(this)) return DDERR_INVALIDPARAMS;
     if (!out) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid) { *out = nullptr; return E_POINTER; }
     if (*piid == IID_IUnknown || *piid == IID_IDirectDrawClipper) { AddRef(); *out = static_cast<IClip *>(this); return S_OK; }
     *out = nullptr;
     return E_NOINTERFACE;
+}
+ULONG Clipper::AddRef()
+{
+    if (!clipper_valid(this)) return 0;
+    return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+}
+ULONG Clipper::Release()
+{
+    if (!clipper_valid(this)) return 0;
+    LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+    if (!r) delete this;
+    return (ULONG)r;
 }
 bool Clipper::clip_rects(std::vector<RECT> &out) const
 {
@@ -2446,7 +2515,7 @@ bool Clipper::clip_rects(std::vector<RECT> &out) const
 }
 HRESULT Clipper::GetClipList(RECT *r, void *rgn, DWORD *size)
 {
-    if (!size) return DDERR_INVALIDPARAMS;
+    if (!clipper_valid(this) || !size) return DDERR_INVALIDPARAMS;
     Guard g;
     if (!initialized) return DDERR_NOTINITIALIZED;
     std::vector<RECT> rs;
@@ -2469,7 +2538,7 @@ HRESULT Clipper::GetClipList(RECT *r, void *rgn, DWORD *size)
 }
 HRESULT Clipper::GetHWnd(HWND *out)
 {
-    if (!out) return DDERR_INVALIDPARAMS;
+    if (!clipper_valid(this) || !out) return DDERR_INVALIDPARAMS;
     Guard g;
     if (!initialized) return DDERR_NOTINITIALIZED;
     *out = hwnd;
@@ -2477,23 +2546,23 @@ HRESULT Clipper::GetHWnd(HWND *out)
 }
 HRESULT Clipper::Initialize(void *, DWORD flags)
 {
+    if (!clipper_valid(this) || flags) return DDERR_INVALIDPARAMS;
     Guard g;
-    if (flags) return DDERR_INVALIDPARAMS;
     if (initialized) return DDERR_ALREADYINITIALIZED;
     initialized = true;
     return DD_OK;
 }
 HRESULT Clipper::IsClipListChanged(BOOL *changed)
 {
-    if (!changed) return DDERR_INVALIDPARAMS;
+    if (!clipper_valid(this) || !changed) return DDERR_INVALIDPARAMS;
     *changed = FALSE;
     return DD_OK;
 }
 HRESULT Clipper::SetClipList(void *rgn, DWORD flags)
 {
+    if (!clipper_valid(this) || flags) return DDERR_INVALIDPARAMS;
     Guard g;
     if (!initialized) return DDERR_NOTINITIALIZED;
-    if (flags) return DDERR_INVALIDPARAMS;
     if (hwnd) return DDERR_CLIPPERISUSINGHWND;
     if (!rgn) { rects.clear(); has_list = false; return DD_OK; }
     const RGNDATAHEADER *h = (const RGNDATAHEADER *)rgn;
@@ -2505,9 +2574,9 @@ HRESULT Clipper::SetClipList(void *rgn, DWORD flags)
 }
 HRESULT Clipper::SetHWnd(DWORD flags, HWND h)
 {
+    if (!clipper_valid(this) || flags) return DDERR_INVALIDPARAMS;
     Guard g;
     if (!initialized) return DDERR_NOTINITIALIZED;
-    if (flags) return DDERR_INVALIDPARAMS;
     w32_load();
     if (h && !w32.IsWindow(h)) return DDERR_INVALIDPARAMS;
     hwnd = h;
@@ -2515,7 +2584,8 @@ HRESULT Clipper::SetHWnd(DWORD flags, HWND h)
 }
 Clipper *clipper_new()
 {
-    Clipper *c = new Clipper();
+    Clipper *c = new (std::nothrow) Clipper();
+    if (!c) return nullptr;
     if (!g_clip_vptr) g_clip_vptr = *(void **)c;
     return c;
 }
@@ -2559,7 +2629,9 @@ template <class B> HRESULT DDImpl<B>::CreateClipper(DWORD flags, void **out, voi
     *out = nullptr;
     if (outer) return CLASS_E_NOAGGREGATION;
     if (flags) return DDERR_INVALIDPARAMS;
-    *out = static_cast<IClip *>(clipper_new());
+    Clipper *c = clipper_new();
+    if (!c) return DDERR_OUTOFMEMORY;
+    *out = static_cast<IClip *>(c);
     return DD_OK;
 }
 template <class B> HRESULT DDImpl<B>::CreatePalette(DWORD flags, PALETTEENTRY *e, void **out, void *outer)
@@ -2638,7 +2710,7 @@ template <class B> HRESULT DDImpl<B>::EnumDisplayModes(DWORD flags, DDSD2 *filte
                     if ((filter->dwFlags & DDSD_WIDTH) && filter->dwWidth != m.w) continue;
                     if ((filter->dwFlags & DDSD_HEIGHT) && filter->dwHeight != m.h) continue;
                     if ((filter->dwFlags & DDSD_PIXELFORMAT) && filter->pf.dwRGBBitCount != bpp) continue;
-                    if ((filter->dwFlags & DDSD_REFRESHRATE) && rate && filter->dwMipMapCount != rate) continue;
+                    if ((filter->dwFlags & DDSD_REFRESHRATE) && filter->dwMipMapCount && filter->dwMipMapCount != rate) continue;
                 }
                 DDSD2 o;
                 fill_mode_desc(&o, size, m.w, m.h, bpp, rate);
@@ -2955,7 +3027,7 @@ HRESULT DD7Iface::GetDeviceIdentifier(DDDEVICEIDENTIFIER2 *id, DWORD flags)
     if (!id || (flags & ~1u /* DDGDI_GETHOSTIDENTIFIER */)) return DDERR_INVALIDPARAMS;
     tt_display_adapter a;
     tt_display_adapter_info(&a);
-    size_t n = ver == 7 ? sizeof(DDDEVICEIDENTIFIER2) : offsetof(DDDEVICEIDENTIFIER2, dwWHQLLevel);
+    size_t n = ver == 7 ? (offsetof(DDDEVICEIDENTIFIER2, dwWHQLLevel) + sizeof(DWORD)) : offsetof(DDDEVICEIDENTIFIER2, dwWHQLLevel);
     DDDEVICEIDENTIFIER2 o = {};
     /* the vendor's user-mode driver, as DXVK names it for D3D9 in a process of this bitness, and the adapter's name (bug: "titania.dll",
      * "Titania Display Adapter") */
@@ -3016,7 +3088,9 @@ HRESULT WINAPI tt_DirectDrawCreateClipper(DWORD flags, void **out, void *outer)
     if (outer) return CLASS_E_NOAGGREGATION;
     if (flags) return DDERR_INVALIDPARAMS;
     w32_load();
-    *out = static_cast<IClip *>(clipper_new());
+    Clipper *c = clipper_new();
+    if (!c) return DDERR_OUTOFMEMORY;
+    *out = static_cast<IClip *>(c);
     return DD_OK;
 }
 static char dd_desc_a[] = "Primary Display Driver", dd_name_a[] = "display";
@@ -3070,6 +3144,7 @@ public:
         w32_load();
         if (kind == 2) {
             Clipper *c = clipper_new();
+            if (!c) return E_OUTOFMEMORY;
             c->initialized = false;
             HRESULT hr = c->QueryInterface(iid, out);
             c->Release();

@@ -45,6 +45,13 @@ XH_GUID(IID_IObjectSafety_, 0xcb5bdc81, 0x93c1, 0x11cf, 0x8f, 0x20, 0x00, 0x80, 
 XH_GUID(IID_IObjectWithSite_, 0xfc4801a3, 0x2ba9, 0x11cf, 0xa2, 0x29, 0x00, 0xaa, 0x00, 0x3d, 0x73, 0x52);
 XH_GUID(IID_ISupportErrorInfo_, 0xdf0b3d60, 0x548f, 0x101b, 0x8e, 0x65, 0x08, 0x00, 0x2b, 0x2b, 0xd1, 0x19);
 XH_GUID(IID_IDispatchEx_, 0xa6ef9860, 0xc720, 0x11d0, 0x93, 0x37, 0x00, 0xa0, 0xc9, 0x0d, 0xca, 0xa9);
+XH_GUID(IID_IServiceProvider_, 0x6d5140c1, 0x7436, 0x11ce, 0x80, 0x34, 0x00, 0xaa, 0x00, 0x60, 0x09, 0xfa);
+XH_GUID(SID_SBindHost_, 0xfc4801a1, 0x2ba9, 0x11cf, 0xa2, 0x29, 0x00, 0xaa, 0x00, 0x3d, 0x73, 0x52);
+XH_GUID(SID_SContainerDispatch_, 0xb722be00, 0x4e68, 0x101b, 0xa2, 0xbc, 0x00, 0xaa, 0x00, 0x40, 0x47, 0x70);
+XH_GUID(SID_SInternetHostSecurityManager_, 0x3af280b6, 0xcb3f, 0x11d0, 0x89, 0x1e, 0x00, 0xc0, 0x4f, 0xb6, 0xbf, 0xc4);
+XH_GUID(IID_IHTMLDocument2_, 0x332c4425, 0x26cb, 0x11d0, 0xb4, 0x83, 0x00, 0xc0, 0x4f, 0xd9, 0x01, 0x19);
+XH_GUID(IID_IXMLDOMDocument_, 0x2933bf81, 0x7b36, 0x11d2, 0xb2, 0x0e, 0x00, 0xc0, 0x4f, 0x98, 0x3e, 0x60);
+XH_GUID(IID_IOleClientSite_, 0x00000118, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 static const GUID GUID_NULL_ = {};
 
 #define M virtual HRESULT WINAPI
@@ -81,7 +88,30 @@ struct IObjectWithSite_ : IUnknown {
 struct ISupportErrorInfo_ : IUnknown {
     M InterfaceSupportsErrorInfo(const GUID &) = 0;
 };
+struct IServiceProvider_ : IUnknown {
+    M QueryService(const GUID &, const GUID &, void **) = 0;
+};
 #undef M
+
+static bool probe_vtable(const void *obj, size_t slots)
+{
+    if (!obj || !tt_mem_readable(obj, sizeof(void *))) return false;
+    void *vt = nullptr;
+    memcpy(&vt, obj, sizeof(vt));
+    return vt && tt_mem_readable(vt, slots * sizeof(void *));
+}
+static std::string url_origin(const std::string &u)
+{
+    size_t c = u.find("://");
+    if (c == std::string::npos || c == 0) return {};
+    std::string sc = u.substr(0, c);
+    for (char &ch : sc) ch = (char)tolower((unsigned char)ch);
+    size_t h0 = c + 3;
+    size_t h1 = u.find_first_of("/?#", h0);
+    std::string host = u.substr(h0, h1 == std::string::npos ? std::string::npos : h1 - h0);
+    for (char &ch : host) ch = (char)tolower((unsigned char)ch);
+    return sc + "://" + host;
+}
 
 bool same(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
 std::string utf8(const WCHAR *w) { if (!w) return ""; char *u = tt_w2u(w, -1); std::string s(u); free(u); return s; }
@@ -169,6 +199,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     bool escape_percent = false;       /* SXH_OPTION_ESCAPE_PERCENT_IN_URL */
     std::string proxy;                 /* "": environment/system, "-": direct */
     DWORD safety_opts = 0;
+    std::string site_url;
     struct SiteBox {
         LONG refs;
         IUnknown *p;
@@ -224,15 +255,73 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         ULONG WINAPI Release() override { return owner->Release(); }
         HRESULT WINAPI SetSite(IUnknown *s) override
         {
+            if (s && !probe_vtable(s, 3)) return E_INVALIDARG;
             SiteBox *next = NULL;
+            SiteBox *probe = NULL;
             if (s) {
                 next = new (std::nothrow) SiteBox{ 1, s };
                 if (!next) return E_OUTOFMEMORY;
                 s->AddRef();
+                next->add();
+                probe = next;
             }
             SiteBox *old = NULL;
-            { tt::ScopedLock l(owner->mu); old = owner->site; owner->site = next; }
+            { tt::ScopedLock l(owner->mu); old = owner->site; owner->site = next; owner->site_url.clear(); }
             if (old) old->drop();
+            if (probe) {
+                std::string doc_url;
+                IUnknown *su = probe->p;
+                IServiceProvider_ *sp = NULL;
+                if (su->QueryInterface(IID_IServiceProvider_, (void **)&sp) >= 0 && sp && probe_vtable(sp, 4)) {
+                    void *p = NULL;
+                    if (sp->QueryService(SID_SBindHost_, SID_SBindHost_, &p) >= 0 && p && probe_vtable(p, 3))
+                        ((IUnknown *)p)->Release();
+                    IUnknown *doc2 = NULL;
+                    if (sp->QueryService(SID_SContainerDispatch_, IID_IHTMLDocument2_, (void **)&doc2) < 0 || !doc2)
+                        sp->QueryService(SID_SInternetHostSecurityManager_, IID_IHTMLDocument2_, (void **)&doc2);
+                    else {
+                        void *p2 = NULL;
+                        if (sp->QueryService(SID_SInternetHostSecurityManager_, IID_IHTMLDocument2_, &p2) >= 0 && p2 && probe_vtable(p2, 3))
+                            ((IUnknown *)p2)->Release();
+                    }
+                    if (doc2 && probe_vtable(doc2, 41)) {
+                        void **vt = *(void ***)doc2;
+                        typedef HRESULT (WINAPI *get_all_t)(IUnknown *, IUnknown **);
+                        typedef HRESULT (WINAPI *get_len_t)(IUnknown *, LONG *);
+                        typedef HRESULT (WINAPI *get_url_t)(IUnknown *, BSTR *);
+                        IUnknown *all = NULL;
+                        if (vt[8] && ((get_all_t)vt[8])(doc2, &all) >= 0 && all && probe_vtable(all, 10)) {
+                            void **avt = *(void ***)all;
+                            LONG len = 0;
+                            if (avt[9]) ((get_len_t)avt[9])(all, &len);
+                            all->Release();
+                        }
+                        BSTR u = NULL;
+                        if (vt[40] && ((get_url_t)vt[40])(doc2, &u) >= 0 && u) {
+                            doc_url = utf8(u);
+                            tt_SysFreeString(u);
+                        }
+                    }
+                    if (doc2 && probe_vtable(doc2, 3)) doc2->Release();
+                    p = NULL;
+                    if (sp->QueryService(SID_SInternetHostSecurityManager_, IID_IXMLDOMDocument_, &p) >= 0 && p && probe_vtable(p, 3))
+                        ((IUnknown *)p)->Release();
+                    sp->Release();
+                } else if (sp && probe_vtable(sp, 3)) {
+                    sp->Release();
+                }
+                void *p = NULL;
+                if (su->QueryInterface(IID_IXMLDOMDocument_, &p) >= 0 && p && probe_vtable(p, 3))
+                    ((IUnknown *)p)->Release();
+                p = NULL;
+                if (su->QueryInterface(IID_IOleClientSite_, &p) >= 0 && p && probe_vtable(p, 3))
+                    ((IUnknown *)p)->Release();
+                if (!doc_url.empty()) {
+                    tt::ScopedLock l(owner->mu);
+                    if (owner->site == probe) owner->site_url = std::move(doc_url);
+                }
+                probe->drop();
+            }
             return S_OK;
         }
         HRESULT WINAPI GetSite(const GUID &riid, void **out) override
@@ -313,7 +402,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         if (!server && same(iid, IID_IObjectSafety_)) { AddRef(); *out = static_cast<IObjectSafety_ *>(&safety_to); return S_OK; }
         if (same(iid, IID_IObjectWithSite_)) { AddRef(); *out = static_cast<IObjectWithSite_ *>(&site_to); return S_OK; }
         if (same(iid, IID_ISupportErrorInfo_)) { AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&err_to); return S_OK; }
-        if (same(iid, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        if (server && same(iid, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
         *out = NULL;
         return E_NOINTERFACE;
     }
@@ -375,6 +464,13 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         for (char &c : scheme) c = (char)tolower((unsigned char)c);
         if (colon == std::string::npos || colon == 0) return from_win32(12005);   /* ERROR_WINHTTP_INVALID_URL */
         if (scheme != "http" && scheme != "https") return from_win32(12006);      /* ERROR_WINHTTP_UNRECOGNIZED_SCHEME */
+        {
+            tt::ScopedLock l(mu);
+            if (!server && (safety_opts & 0x02u /* INTERFACESAFE_FOR_UNTRUSTED_DATA */) && !site_url.empty()) {
+                std::string orig_site = url_origin(site_url), orig_req = url_origin(uu);
+                if (!orig_site.empty() && orig_site != orig_req) return (HRESULT)0x80070005u; /* E_ACCESSDENIED */
+            }
+        }
         VARIANT c; tt_VariantInit(&c);
         std::string un, pw;
         if (usr.vt != VT_ERROR && usr.vt != VT_EMPTY && usr.vt != VT_NULL && tt_VariantChangeType(&c, &usr, 0, VT_BSTR) >= 0) { un = utf8(c.bstrVal); tt_VariantClear(&c); }

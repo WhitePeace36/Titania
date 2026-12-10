@@ -2356,10 +2356,10 @@ class XmlElemCollectionObj final : public IXMLElementCollection_ {
     };
 
     LONG refs_ = 1;
-    std::vector<XmlElemObj *> items_;
+    XmlElemObj *parent_;
     EnumTearOff enum_{ this };
 public:
-    explicit XmlElemCollectionObj(const std::vector<XmlElemObj *> &src);
+    explicit XmlElemCollectionObj(XmlElemObj *parent);
     ~XmlElemCollectionObj();
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -2421,12 +2421,7 @@ public:
         return DISP_E_MEMBERNOTFOUND;
     }
     HRESULT WINAPI put_length(LONG) override { return E_FAIL; }
-    HRESULT WINAPI get_length(LONG *p) override
-    {
-        if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
-        *p = (LONG)items_.size();
-        return S_OK;
-    }
+    HRESULT WINAPI get_length(LONG *p) override;
     HRESULT WINAPI get__newEnum(IUnknown **ppUnk) override;
     HRESULT WINAPI item(VARIANT var1, VARIANT var2, IDispatch **ppDisp) override;
 };
@@ -2578,6 +2573,13 @@ public:
         c->set_parent(this);
         ScopedLock lk(&mu_);
         children_.push_back(c);
+    }
+    std::vector<XmlElemObj *> snapshot_children()
+    {
+        ScopedLock lk(&mu_);
+        std::vector<XmlElemObj *> snap = children_;
+        for (XmlElemObj *c : snap) c->addref_internal();
+        return snap;
     }
     std::u16string tag_copy() { ScopedLock lk(&mu_); return tag_; }
 
@@ -2767,15 +2769,13 @@ public:
     {
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
         *p = nullptr;
-        std::vector<XmlElemObj *> snap;
+        bool empty = false;
         {
             ScopedLock lk(&mu_);
-            snap = children_;
-            for (XmlElemObj *c : snap) c->addref_internal();
+            empty = children_.empty();
         }
-        if (snap.empty()) return S_FALSE;
-        auto *col = new (std::nothrow) XmlElemCollectionObj(snap);
-        for (XmlElemObj *c : snap) c->Release();
+        if (empty) return S_FALSE;
+        auto *col = new (std::nothrow) XmlElemCollectionObj(this);
         if (!col) return E_OUTOFMEMORY;
         *p = col;
         return S_OK;
@@ -2955,28 +2955,33 @@ HRESULT WINAPI XmlElemCollectionObj::EnumTearOff::Next(ULONG celt, VARIANT *rgVa
         if (!tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !rgVar || !tt_mem_writable(rgVar, bytes))
             return E_POINTER;
     }
+    std::vector<XmlElemObj *> snap = owner_->parent_->snapshot_children();
     size_t start = 0, got = 0;
     {
         ScopedLock lk(&mu_);
         start = pos_;
-        size_t avail = pos_ < owner_->items_.size() ? owner_->items_.size() - pos_ : 0;
+        size_t avail = pos_ < snap.size() ? snap.size() - pos_ : 0;
         got = (size_t)celt < avail ? (size_t)celt : avail;
         pos_ += got;
     }
     for (size_t i = 0; i < got; i++) {
         tt_VariantInit(&rgVar[i]);
-        XmlElemObj *e = owner_->items_[start + i];
+        XmlElemObj *e = snap[start + i];
         e->AddRef();
         rgVar[i].vt = VT_DISPATCH;
         rgVar[i].pdispVal = e;
     }
+    for (XmlElemObj *e : snap) e->Release();
     if (pFetched) *pFetched = (ULONG)got;
     return (got == (size_t)celt) ? S_OK : S_FALSE;
 }
 HRESULT WINAPI XmlElemCollectionObj::EnumTearOff::Skip(ULONG celt)
 {
+    std::vector<XmlElemObj *> snap = owner_->parent_->snapshot_children();
+    size_t sz = snap.size();
+    for (XmlElemObj *e : snap) e->Release();
     ScopedLock lk(&mu_);
-    if ((size_t)celt > owner_->items_.size() - pos_) { pos_ = owner_->items_.size(); return S_FALSE; }
+    if (pos_ >= sz || (size_t)celt > sz - pos_) { pos_ = sz; return S_FALSE; }
     pos_ += celt;
     return S_OK;
 }
@@ -2986,19 +2991,30 @@ HRESULT WINAPI XmlElemCollectionObj::EnumTearOff::Clone(IEnumVARIANT_ **ppEnum)
     *ppEnum = nullptr;
     auto *en = new (std::nothrow) VariantEnumObj();
     if (!en) return E_OUTOFMEMORY;
-    ScopedLock lk(&mu_);
-    for (size_t i = pos_; i < owner_->items_.size(); i++) en->push_dispatch(owner_->items_[i]);
+    std::vector<XmlElemObj *> snap = owner_->parent_->snapshot_children();
+    size_t start = 0;
+    { ScopedLock lk(&mu_); start = pos_; }
+    for (size_t i = start; i < snap.size(); i++) en->push_dispatch(snap[i]);
+    for (XmlElemObj *e : snap) e->Release();
     *ppEnum = en;
     return S_OK;
 }
 
-XmlElemCollectionObj::XmlElemCollectionObj(const std::vector<XmlElemObj *> &src) : items_(src)
+XmlElemCollectionObj::XmlElemCollectionObj(XmlElemObj *parent) : parent_(parent)
 {
-    for (XmlElemObj *e : items_) e->AddRef();
+    parent_->AddRef();
 }
 XmlElemCollectionObj::~XmlElemCollectionObj()
 {
-    for (XmlElemObj *e : items_) e->Release();
+    parent_->Release();
+}
+HRESULT WINAPI XmlElemCollectionObj::get_length(LONG *p)
+{
+    if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
+    std::vector<XmlElemObj *> snap = parent_->snapshot_children();
+    *p = (LONG)snap.size();
+    for (XmlElemObj *e : snap) e->Release();
+    return S_OK;
 }
 HRESULT WINAPI XmlElemCollectionObj::get__newEnum(IUnknown **ppUnk)
 {
@@ -3006,7 +3022,8 @@ HRESULT WINAPI XmlElemCollectionObj::get__newEnum(IUnknown **ppUnk)
     *ppUnk = nullptr;
     auto *en = new (std::nothrow) VariantEnumObj();
     if (!en) return E_OUTOFMEMORY;
-    for (XmlElemObj *e : items_) en->push_dispatch(e);
+    std::vector<XmlElemObj *> snap = parent_->snapshot_children();
+    for (XmlElemObj *e : snap) { en->push_dispatch(e); e->Release(); }
     *ppUnk = en;
     return S_OK;
 }
@@ -3016,26 +3033,34 @@ HRESULT WINAPI XmlElemCollectionObj::item(VARIANT var1, VARIANT var2, IDispatch 
     *ppDisp = nullptr;
     VARIANT v1;
     if (unwrap_variant_value(var1, &v1) < 0) return E_INVALIDARG;
+    std::vector<XmlElemObj *> snap = parent_->snapshot_children();
+    HRESULT hr = E_FAIL;
     if (v1.vt == VT_BSTR) {
         std::u16string name;
-        if (!safe_read_wstr(v1.bstrVal, &name)) return E_INVALIDARG;
+        if (!safe_read_wstr(v1.bstrVal, &name)) { hr = E_INVALIDARG; goto done; }
         LONG idx = 0;
-        if (!is_optional_missing(var2) && variant_to_long(var2, &idx) < 0) return E_INVALIDARG;
+        if (!is_optional_missing(var2) && variant_to_long(var2, &idx) < 0) { hr = E_INVALIDARG; goto done; }
         std::vector<XmlElemObj *> matches;
-        for (XmlElemObj *e : items_) {
+        for (XmlElemObj *e : snap) {
             if (ascii_lower(u16_to_utf8(e->tag_copy())) == ascii_lower(u16_to_utf8(name))) matches.push_back(e);
         }
-        if (idx < 0 || (size_t)idx >= matches.size()) return E_FAIL;
-        matches[(size_t)idx]->AddRef();
-        *ppDisp = matches[(size_t)idx];
-        return S_OK;
+        if (idx >= 0 && (size_t)idx < matches.size()) {
+            matches[(size_t)idx]->AddRef();
+            *ppDisp = matches[(size_t)idx];
+            hr = S_OK;
+        }
+    } else {
+        LONG idx = 0;
+        if (variant_to_long(v1, &idx) < 0) { hr = E_INVALIDARG; goto done; }
+        if (idx >= 0 && (size_t)idx < snap.size()) {
+            snap[(size_t)idx]->AddRef();
+            *ppDisp = snap[(size_t)idx];
+            hr = S_OK;
+        }
     }
-    LONG idx = 0;
-    if (variant_to_long(v1, &idx) < 0) return E_INVALIDARG;
-    if (idx < 0 || (size_t)idx >= items_.size()) return E_FAIL;
-    items_[(size_t)idx]->AddRef();
-    *ppDisp = items_[(size_t)idx];
-    return S_OK;
+done:
+    for (XmlElemObj *e : snap) e->Release();
+    return hr;
 }
 
 static XmlElemObj *build_xml_elem(xmlNodePtr node)
