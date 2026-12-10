@@ -832,6 +832,16 @@ static WINAPI BOOL tt_CloseClipboard(void)
     if (changed) { tt_wl_clip_set(mimes); notify_listeners(); }
     return TRUE;
 }
+/* a thread ends: the clipboard it left open closes, and it renders no delayed format any more */
+void tt_clip_thread_exit(tt_thread *t)
+{
+    /* (what is this thread's changes on this thread only; the lock may be held while a clipboard is read) */
+    if (t->tid && __atomic_load_n(&clip_open_tid, __ATOMIC_ACQUIRE) == (DWORD)t->tid) tt_CloseClipboard();
+    if (!__atomic_load_n(&clip_owner, __ATOMIC_ACQUIRE) && __atomic_load_n(&clip_owner_thread, __ATOMIC_ACQUIRE) != t) return;
+    tt::ScopedLock l(clip_lock);
+    tt_window *ow = clip_owner ? tt_window_get(clip_owner) : nullptr;
+    if (clip_owner_thread == t || (ow && ow->thread == t)) { clip_owner = nullptr; clip_owner_thread = nullptr; }
+}
 static WINAPI BOOL tt_EmptyClipboard(void)
 {
     HWND old;
@@ -896,18 +906,22 @@ static WINAPI UINT tt_EnumClipboardFormats(UINT fmt)
 }
 static WINAPI int tt_GetPriorityClipboardFormat(UINT *list, int n)
 {
+    std::vector<UINT> in(list, list && n > 0 ? list + n : list);   /* program memory is read without the lock */
     tt::ScopedLock l(clip_lock);
     apply_foreign();
     if (format_list().empty()) return 0;
-    for (int i = 0; list && i < n; i++) if (available(list[i])) return (int)list[i];
+    for (UINT f : in) if (available(f)) return (int)f;
     return -1;
 }
 static WINAPI BOOL tt_GetUpdatedClipboardFormats(UINT *out, UINT n, UINT *count)
 {
     if (!count) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    tt::ScopedLock l(clip_lock);
-    apply_foreign();
-    std::vector<UINT> f = format_list();
+    std::vector<UINT> f;
+    {
+        tt::ScopedLock l(clip_lock);
+        apply_foreign();
+        f = format_list();
+    }
     *count = (UINT)f.size();
     if (f.size() > n || (!out && !f.empty())) { tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */); return FALSE; }
     for (size_t k = 0; k < f.size(); k++) out[k] = f[k];

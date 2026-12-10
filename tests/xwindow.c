@@ -223,6 +223,14 @@ static void review_child(HWND h)
     q.wp = 8;
     denied += send_raw(xt, dlg, &q, NULL, 0, &rp, NULL, 0, 0) == 1 && rp.status == ERROR_ACCESS_DENIED;
     CHECK(denied >= 1);   /* (a 64-bit owner's 8 bytes at 4 reach into it too) */
+    /* SetWindowLong's 4 bytes: a 64-bit owner's procedure is at 8-15, a 32-bit one's at 4-7 */
+    q.lp = 0; q.arg[0] = 4; q.wp = 8;
+    int owner64 = send_raw(xt, dlg, &q, NULL, 0, &rp, NULL, 0, 0) == 1 && rp.status == ERROR_ACCESS_DENIED;
+    q.wp = 4;
+    CHECK(send_raw(xt, dlg, &q, NULL, 0, &rp, NULL, 0, 0) == 1 && (rp.status == ERROR_ACCESS_DENIED) == !owner64);
+    q.wp = 12;
+    CHECK(send_raw(xt, dlg, &q, NULL, 0, &rp, NULL, 0, 0) == 1 && (rp.status == ERROR_ACCESS_DENIED) == owner64);
+    q.lp = 0x41414140; q.arg[0] = 0;
     CHECK(SendMessageW(dlg, WM_GETTEXTLENGTH, 0, 0) == 6);   /* (its procedure would be 0x41414140 now) */
     /* a dialog of a class of its own (DLGWINDOWEXTRA, DefDlgProc) is a dialog too */
     HWND cdlg = FindWindowW(L"XwDlgClass", L"xw cdlg");

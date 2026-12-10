@@ -579,6 +579,13 @@ struct xwatch { int fd; tt_sent *reply; pid_t pid; };
 static std::vector<xwatch> *xwatches;
 static pthread_mutex_t xwatch_lock = PTHREAD_MUTEX_INITIALIZER;
 static int xwatch_efd = -1;
+void tt_user32::destroy_on_thread(tt_thread *t, HWND h)
+{
+    tt_sent *s = (tt_sent *)calloc(1, sizeof *s);
+    if (!s) return;
+    s->hwnd = h; s->msg = XC_DESTROY; s->kind = SENT_NOTIFY; s->run = xc_run;   /* as a parent's process asks */
+    queue_sent(t, s);
+}
 static void xparents_check(void)
 {
     std::vector<std::pair<tt_thread *, HWND>> orphans;
@@ -589,12 +596,7 @@ static void xparents_check(void)
         if (!tt_xwin_owner(w->parent, NULL)) orphans.push_back({ w->thread, w->hwnd });
     }
     pthread_mutex_unlock(&win_lock);
-    for (auto &o : orphans) {   /* destroyed by their own threads, as a parent's process asks (XC_DESTROY) */
-        tt_sent *s = (tt_sent *)calloc(1, sizeof *s);
-        if (!s) continue;
-        s->hwnd = o.second; s->msg = XC_DESTROY; s->kind = SENT_NOTIFY; s->run = xc_run;
-        queue_sent(o.first, s);
-    }
+    for (auto &o : orphans) destroy_on_thread(o.first, o.second);
 }
 static void *xwatch_thread(void *)
 {

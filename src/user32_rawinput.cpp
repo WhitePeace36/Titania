@@ -140,10 +140,11 @@ static WINAPI UINT tt_GetRegisteredRawInputDevices(RAWINPUTDEVICE *d, UINT *n, U
 {
     if (sz != sizeof(RAWINPUTDEVICE) || !n || (d && !*n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
     pthread_mutex_lock(&raw_lock);
-    UINT cap = *n, count = (UINT)raw_regs.size();
-    *n = count;
-    if (d && cap >= count && count) memcpy(d, raw_regs.data(), count * sizeof *d);
+    const std::vector<RAWINPUTDEVICE> regs = raw_regs;   /* (a fault in the program's buffers must not happen under the lock) */
     pthread_mutex_unlock(&raw_lock);
+    UINT cap = *n, count = (UINT)regs.size();
+    *n = count;
+    if (d && cap >= count && count) memcpy(d, regs.data(), count * sizeof *d);
     if (!d) return 0;
     if (cap < count) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return (UINT)-1; }
     return count;
@@ -331,6 +332,8 @@ void tt_user_thread_exit(tt_thread *t)
         __atomic_compare_exchange_n(&tt_block_input_owner_tid, &owner, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
     }
     free(rib_buf); rib_buf = nullptr; rib_cap = 0;
+    { extern void tt_clip_thread_exit(tt_thread *); tt_clip_thread_exit(t); }
+    windows_thread_exit(t);
     tt_xm_thread_exit();   /* its connections to other processes */
     wehooks_thread_exit(t);   /* its WinEvent hooks */
     kbd_thread_exit(t);
@@ -573,15 +576,19 @@ void tt_user32::track_pointer_left(void)                    /* the pointer left 
     if (w && (track.flags & TME_LEAVE)) post_leave_locked(w);
     pthread_mutex_unlock(&track_lock);
 }
-static WINAPI BOOL tt_TrackMouseEvent(TRACKMOUSEEVENT_ *t)
+static WINAPI BOOL tt_TrackMouseEvent(TRACKMOUSEEVENT_ *arg)
 {
-    if (!t || t->cbSize != sizeof *t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    pthread_mutex_lock(&track_lock);
-    if (t->dwFlags & TME_QUERY) {
-        t->dwFlags = track.flags; t->hwndTrack = track.flags ? track.hwnd : NULL; t->dwHoverTime = track.flags & TME_HOVER ? track.hover_ms : 0;
+    if (!arg || arg->cbSize != sizeof *arg) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    TRACKMOUSEEVENT_ req = *arg;   /* program memory only without track_lock: a fault would leave it locked */
+    const TRACKMOUSEEVENT_ *t = &req;
+    if (req.dwFlags & TME_QUERY) {
+        pthread_mutex_lock(&track_lock);
+        req.dwFlags = track.flags; req.hwndTrack = track.flags ? track.hwnd : NULL; req.dwHoverTime = track.flags & TME_HOVER ? track.hover_ms : 0;
         pthread_mutex_unlock(&track_lock);
+        *arg = req;
         return TRUE;
     }
+    pthread_mutex_lock(&track_lock);
     tt_window *w = tt_window_get(t->hwndTrack);
     if (!w) { pthread_mutex_unlock(&track_lock); tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (t->dwFlags & TME_CANCEL) {

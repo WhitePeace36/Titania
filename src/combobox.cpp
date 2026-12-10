@@ -444,6 +444,7 @@ LRESULT create(HWND h, CREATESTRUCT_ *cs)
     if (tt::ctl_state<Combo>(h)) return 0;   /* WM_CREATE sent once more by a program */
     Combo *c = tt::ctl_attach<Combo>(h);
     if (!c) return -1;
+    tt::CtlRef<Combo> pin = tt::ctl_pin<Combo>(h);   /* a hook on a child's creation may destroy the combo box */
     c->hwnd = h; c->parent = cs->parent; c->style = (UINT)cs->style; c->unicode = !tw || tw->unicode;
     c->min_visible = 30; c->sel_at_drop = -1;
     pthread_mutex_lock(&combos_lock); c->next = combos; combos = c; pthread_mutex_unlock(&combos_lock);

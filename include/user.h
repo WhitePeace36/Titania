@@ -25,6 +25,8 @@ typedef struct tt_class {
     HBRUSH background;
     bool unicode;
     bool system;               /* registered by Titania: a program cannot unregister it */
+    bool gone;                 /* unregistered (win_lock) */
+    unsigned serial;           /* of the registration: a struct is used again by later ones */
     bool dual;                 /* a system control class: both kinds, a window takes its creating API's (user32.cpp) */
     uint8_t *extra;
     WCHAR *menu_w; char *menu_a;   /* lpszMenuName in both kinds (the same value for a resource ID); lives as long as the class */
@@ -50,6 +52,7 @@ typedef struct tt_window {
     LONG_PTR userdata, id;
     HINSTANCE inst;
     uint8_t *extra;
+    int wnd_extra;             /* bytes of extra (the class's may change later) */
     HMENU menu;
     bool visible, destroyed, minimized, maximized, fullscreen, needs_paint, unicode, enabled, in_create;
     bool restore_on_focus;   /* minimized from a shown, restored state: the compositor's focus restores it (bug 282) */

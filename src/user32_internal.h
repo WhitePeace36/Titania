@@ -238,7 +238,7 @@ enum { EVENT_SYSTEM_FOREGROUND_ = 0x0003, EVENT_SYSTEM_MINIMIZESTART_ = 0x0016, 
        EVENT_OBJECT_LOCATIONCHANGE_ = 0x800B, EVENT_OBJECT_NAMECHANGE_ = 0x800C };
 /* how a window goes: DestroyWindow; a creation whose WM_CREATE returned -1 (WM_DESTROY and WM_NCDESTROY as
  * Windows sends them, no veto); one whose WM_NCCREATE returned FALSE (WM_NCDESTROY only) */
-enum destroy_how { DESTROY_CALL, DESTROY_CREATE_FAILED, DESTROY_NCCREATE_FAILED };
+enum destroy_how { DESTROY_CALL, DESTROY_CREATE_FAILED, DESTROY_NCCREATE_FAILED, DESTROY_THREAD_END };
 enum { RDW_INVALIDATE_ = 0x1, RDW_INTERNALPAINT_ = 0x2, RDW_ERASE_ = 0x4, RDW_VALIDATE_ = 0x8, RDW_NOINTERNALPAINT_ = 0x10,
        RDW_NOERASE_ = 0x20, RDW_NOCHILDREN_ = 0x40, RDW_ALLCHILDREN_ = 0x80, RDW_UPDATENOW_ = 0x100, RDW_ERASENOW_ = 0x200,
        RDW_FRAME_ = 0x400, RDW_NOFRAME_ = 0x800 };
@@ -315,7 +315,7 @@ struct class_key {
     class_key(const void *n, bool unicode) { if ((uintptr_t)n < 0x10000) atom = (ATOM)(uintptr_t)n; class_name_from(n, unicode, name); }
 };
 tt_class *find_class(const class_key &k);   /* win_lock held */
-tt_class *find_or_system_class(const void *name, bool unicode);
+tt_class *find_or_system_class(const void *name, bool unicode, tt_class *copy);   /* copy: the class as found, under win_lock */
 DWORD fix_exstyle(DWORD style, DWORD ex);
 bool foreign(HWND h, tt_xwin_info *i);
 void foreign_children(HWND parent, std::vector<xm_win> &out);
@@ -480,6 +480,7 @@ std::vector<tt_window *> visible_children(tt_window *w);
 int w2a_cut(const WCHAR *s, int n, char *out, int cap);
 int wcscmp_ci(const WCHAR *a, const WCHAR *b);
 void wehooks_thread_exit(tt_thread *t);
+void windows_thread_exit(tt_thread *t);
 void kbd_thread_exit(tt_thread *t);
 void desktop_thread_exit(tt_thread *t);
 HANDLE get_input_desktop(void);
@@ -496,6 +497,7 @@ extern HWND wl_focus_hwnd;
 extern bool wl_focus_seen;
 bool xcall(HWND h, uint32_t op, uint64_t wp, uint64_t lp, uint64_t a0, uint64_t a1, LRESULT *res, bool async);
 void xchild_note(HWND parent, HWND child, bool add);
+void destroy_on_thread(tt_thread *t, HWND h);   /* t destroys its window when it next handles sent messages */
 void xchildren_of(HWND parent, std::vector<HWND> &out);
 void *xl_str(const void *s, bool to_uni);
 void xm_answer(tt_sent *s);

@@ -514,7 +514,7 @@ static WINAPI BOOL tt_SetWindowPlacement(HWND h, const WINDOWPLACEMENT_ *p)
  * test_window_extra_data); a program that wrote it made the control's next message crash */
 bool tt_user32::extra_ok(const tt_window *w, int idx, size_t size)
 {
-    if (!w->extra || idx < 0 || (int64_t)idx + (int64_t)size > (int64_t)w->cls->wnd_extra) return false;
+    if (!w->extra || idx < 0 || (int64_t)idx + (int64_t)size > (int64_t)w->wnd_extra) return false;
     return !(w->ctl_attached && (size_t)idx < sizeof(void *));
 }
 static LONG_PTR get_window_long(HWND h, int idx, size_t size)
