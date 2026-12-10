@@ -200,6 +200,20 @@ static DWORD WINAPI guarantee_thread(void *arg)
     n = 0xFFFFFFFF; SetLastError(0);
     CHECK(!SetThreadStackGuarantee(&n) && GetLastError() == ERROR_INVALID_PARAMETER);
     n = 0; CHECK(SetThreadStackGuarantee(&n) && n == 16384);
+    /* coroutine stack with StackBase < DeallocationStack (bug: unsigned wrap let 0xFFFFFFFF pass and zeroed guarantee) */
+    NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+    char *saved_dealloc = DEALLOC(tib);
+    DEALLOC(tib) = (char *)tib->StackBase + 0x1000;
+    n = 0xFFFFFFFF; SetLastError(0);
+    BOOL r1 = SetThreadStackGuarantee(&n); DWORD e1 = GetLastError();
+    n = 0x4000; SetLastError(0);
+    BOOL r2 = SetThreadStackGuarantee(&n); DWORD e2 = GetLastError();
+    n = 0;
+    BOOL r3 = SetThreadStackGuarantee(&n);
+    DEALLOC(tib) = saved_dealloc;
+    CHECK(!r1 && e1 == ERROR_INVALID_PARAMETER);
+    CHECK(!r2 && e2 == ERROR_INVALID_PARAMETER);
+    CHECK(r3 && n == 16384);
     return 0;
 }
 static void CALLBACK fiber_proc(void *arg) { stack_name = arg; fiber_ok = overflow_rounds(NULL); SwitchToFiber(main_fiber); }

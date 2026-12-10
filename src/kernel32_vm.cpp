@@ -785,15 +785,25 @@ extern "C" bool tt_vm_fiber_guard_open(tt_thread *t, void *addr)
 }
 extern "C" int tt_vm_program_prot(const void *addr);
 static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD *old);
+static void so_clear(tt_thread *t, uintptr_t sp)
+{
+    if (!t->so_slot) return;   /* an overflow still pending for a call's return: the fresh guard replaces it (the slot may lie in the zone) */
+    if ((uintptr_t)t->so_slot > sp && so_pending(t)) *t->so_slot = t->so_ret;
+    t->so_slot = NULL;
+}
 /* _resetstkoflw on a stack the program reserved itself or a fiber's: the guard back above the room for the overflow */
 static int program_stack_guard_reset(tt_thread *t, uintptr_t lo, uintptr_t hi)
 {
     uintptr_t sp = (uintptr_t)__builtin_frame_address(0), room = stack_room(t, lo, hi, lo), guard = lo + room, flo;
-    if (on_fiber_stack(t, &flo))
-        return sp >= lo + TT_FIBER_GUARD + 0x1000 && mprotect((void *)lo, TT_FIBER_GUARD, PROT_NONE) == 0;
+    if (on_fiber_stack(t, &flo)) {
+        if (sp < lo + TT_FIBER_GUARD + 0x1000) return 0;
+        so_clear(t, sp);
+        return mprotect((void *)lo, TT_FIBER_GUARD, PROT_NONE) == 0;
+    }
     uintptr_t *limit = (uintptr_t *)(t->teb + TEB_StackLimit);
     if (*limit > lo + 0x1000 || tt_vm_program_prot((const void *)guard) < 0) return 1;   /* not used up, or never had a guard */
     if (sp < guard + 0x2000) return 0;
+    so_clear(t, sp);
     DWORD old;
     if (!tt_VirtualProtect((void *)guard, 0x1000, 0x104 /* PAGE_READWRITE | PAGE_GUARD */, &old)) return 0;
     *limit = guard + 0x1000;
@@ -812,10 +822,7 @@ int tt_stack_guard_reset(void)
     uint8_t *lim = (uint8_t *)t->stack_zone;
     if (!lim) return 1;   /* no zone on this stack */
     if ((uint8_t *)__builtin_frame_address(0) < lim + STACK_ZONE_SIZE + 0x1000) return 0;
-    if (t->so_slot) {   /* an overflow still pending for a call's return: the fresh guard replaces it (the slot may lie in the zone) */
-        if ((uint8_t *)t->so_slot > (uint8_t *)__builtin_frame_address(0) && so_pending(t)) *t->so_slot = t->so_ret;
-        t->so_slot = NULL;
-    }
+    so_clear(t, (uintptr_t)__builtin_frame_address(0));
     if (mprotect(lim, STACK_ZONE_SIZE, PROT_NONE) != 0) return 0;
     t->stack_guard = lim; t->stack_guard_end = lim + STACK_ZONE_SIZE;
     return 1;

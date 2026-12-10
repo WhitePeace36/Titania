@@ -104,7 +104,9 @@ static WINAPI BOOL tt_SetThreadStackGuarantee(ULONG *size)
     uint64_t want = ((uint64_t)*size + 0xFFF) & ~(uint64_t)0xFFF;
     if (TT_64 && want == 0x1000) want = 0x2000;   /* two pages at least */
     *size = old;
-    if (want >= *(uintptr_t *)(tt_teb() + TEB_StackBase) - *(uintptr_t *)(tt_teb() + TEB_DeallocationStack))
+    uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
+    uintptr_t span = hi > lo ? hi - lo : 0;
+    if (want && (want >= span || want > 0xFFFFFFFFu))
         return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (want > old) *guarantee = (ULONG)want;
     return TRUE;
