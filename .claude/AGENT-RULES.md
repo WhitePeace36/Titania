@@ -11,7 +11,9 @@ Workflow
   floor — optionally `claude-opus-5-5-high` only for some coding workers when quota is available; never Hydrogen/Flash/Flash Lite); review and analysis agents (`gemini-4-neon-high`) do not count
   toward the 4-worker cap. Fill free worker slots from the in-repo implementation roadmap (`docs/missing/`, P1 first);
   refresh it with `gen/missing/update.sh` periodically when substantial changes accumulate (not after every single task).
-- Build: `nice -n 10 make -j4` (+ `ARCH=i386`, + `test-bins`).
+- Build: `nice -n 10 make -j4`, incremental and x64 only. No full 64-bit or 32-bit builds (maintainer, 2026-12-10): no
+  `make clean`, no build of main for a baseline, no second architecture. Start a new topic in a finished worktree that
+  is already built. i386: only compile the changed files as a check; build and run 32-bit only for 32-bit-specific changes.
 - Tests: only the affected ones (`make check-affected QUIET=1` or `make check QUIET=1 TITANIA_TEST_ONLY='<regex>'`),
   sandboxed in `bwrap` for any potentially destructive tests (and any Titania run). Edge cases: exact end of
   buffers/streams, struct sizes/ABI, NULL/invalid args, extreme values, i386.
