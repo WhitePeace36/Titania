@@ -33,12 +33,23 @@ extern HANDLE tt_shfileinfo_load_icon(const WCHAR *path, int index, int size);
 
 /* ------------------------------------------------------------------ GUIDs */
 
+TT_GUID(IID_IUnknown_u32,           0x00000000, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IDispatch_u32,          0x00020400, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IImageList_u32,         0x46eb5926, 0x582e, 0x4017, 0x9f, 0xdf, 0xe8, 0x99, 0x8d, 0xaa, 0x09, 0x50);
 TT_GUID(IID_IImageList2_u32,        0x192b9d83, 0x50fc, 0x457b, 0x90, 0xa0, 0x2b, 0x82, 0xa8, 0xb5, 0xda, 0xe1);
 TT_GUID(IID_IExtractIconW_u32,      0x000214fa, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IDropSource_u32,        0x00000121, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IDropTarget_u32,        0x00000122, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IOleWindow_u32,         0x00000114, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IShellView_u32,         0x000214e3, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_CDefView_u32,           0x4434ff80, 0xef4c, 0x11ce, 0xae, 0x65, 0x08, 0x00, 0x2b, 0x2e, 0x12, 0x62);
+TT_GUID(IID_IFolderView_u32,        0xcde725b0, 0xccc9, 0x4519, 0x91, 0x7e, 0x32, 0x5d, 0x72, 0xfa, 0xb4, 0xce);
+TT_GUID(IID_IFolderView2_u32,       0x1af3a467, 0x214f, 0x4298, 0x90, 0x8e, 0x06, 0xb0, 0x3e, 0x0b, 0x39, 0xf9);
+TT_GUID(IID_IOleCommandTarget_u32,  0xb722bccb, 0x4e68, 0x101b, 0xa2, 0xbc, 0x00, 0xaa, 0x00, 0x40, 0x47, 0x70);
+TT_GUID(IID_IContextMenu_u32,       0x000214e4, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IShellFolderViewDual_u32, 0xe7a1af80, 0x4d96, 0x11cf, 0x96, 0x0c, 0x00, 0x80, 0xc7, 0xf4, 0xee, 0x85);
+TT_GUID(CLSID_Shell_u32,            0x13709620, 0xc279, 0x11ce, 0xa4, 0x9e, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
+TT_GUID(CLSID_ShellFolderView_u32,  0x62112aa1, 0xebe4, 0x11cf, 0xa5, 0xfb, 0x00, 0x20, 0xaf, 0xe7, 0x29, 0x2d);
 TT_GUID(IID_IShellPropSheetExt_u32, 0x000214e9, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IShellExtInit_u32,      0x000214e8, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IAssocHandler_u32,      0xf04061ac, 0x1659, 0x4a3f, 0xa9, 0x54, 0x77, 0x5a, 0xa5, 0x7f, 0xc0, 0x83);
@@ -294,6 +305,76 @@ struct IShellView_u32 : IOleWindow_u32 {
     virtual HRESULT WINAPI SaveViewState() = 0;
     virtual HRESULT WINAPI SelectItem(const void *pidlItem, UINT uFlags) = 0;
     virtual HRESULT WINAPI GetItemObject(UINT uItem, const GUID &riid, void **ppv) = 0;
+};
+
+struct IDropTarget_u32 : tt::IUnknown {
+    virtual HRESULT WINAPI DragEnter(tt::IUnknown *pDataObj, DWORD grfKeyState, POINT_u32 pt, DWORD *pdwEffect) = 0;
+    virtual HRESULT WINAPI DragOver(DWORD grfKeyState, POINT_u32 pt, DWORD *pdwEffect) = 0;
+    virtual HRESULT WINAPI DragLeave() = 0;
+    virtual HRESULT WINAPI Drop(tt::IUnknown *pDataObj, DWORD grfKeyState, POINT_u32 pt, DWORD *pdwEffect) = 0;
+};
+
+struct IOleCommandTarget_u32 : tt::IUnknown {
+    virtual HRESULT WINAPI QueryStatus(const GUID *pguidCmdGroup, ULONG cCmds, void *prgCmds, void *pCmdText) = 0;
+    virtual HRESULT WINAPI Exec(const GUID *pguidCmdGroup, DWORD nCmdID, DWORD nCmdexecopt, void *pvaIn, void *pvaOut) = 0;
+};
+
+struct IFolderView_u32 : tt::IUnknown {
+    virtual HRESULT WINAPI GetCurrentViewMode(UINT *mode) = 0;
+    virtual HRESULT WINAPI SetCurrentViewMode(UINT mode) = 0;
+    virtual HRESULT WINAPI GetFolder(const GUID &riid, void **ppv) = 0;
+    virtual HRESULT WINAPI Item(int index, void **ppidl) = 0;
+    virtual HRESULT WINAPI ItemCount(UINT flags, int *items) = 0;
+    virtual HRESULT WINAPI Items(UINT flags, const GUID &riid, void **ppv) = 0;
+    virtual HRESULT WINAPI GetSelectionMarkedItem(int *item) = 0;
+    virtual HRESULT WINAPI GetFocusedItem(int *item) = 0;
+    virtual HRESULT WINAPI GetItemPosition(const void *pidl, POINT_u32 *ppt) = 0;
+    virtual HRESULT WINAPI GetSpacing(POINT_u32 *pt) = 0;
+    virtual HRESULT WINAPI GetDefaultSpacing(POINT_u32 *pt) = 0;
+    virtual HRESULT WINAPI GetAutoArrange() = 0;
+    virtual HRESULT WINAPI SelectItem(int item, DWORD flags) = 0;
+    virtual HRESULT WINAPI SelectAndPositionItems(UINT cidl, const void **apidl, POINT_u32 *apt, DWORD flags) = 0;
+};
+
+struct IFolderView2_u32 : IFolderView_u32 {
+    virtual HRESULT WINAPI SetGroupBy(const void *key, BOOL ascending) = 0;
+    virtual HRESULT WINAPI GetGroupBy(void *pkey, BOOL *ascending) = 0;
+    virtual HRESULT WINAPI SetViewProperty(const void *pidl, const void *propkey, const void *propvar) = 0;
+    virtual HRESULT WINAPI GetViewProperty(const void *pidl, const void *propkey, void *propvar) = 0;
+    virtual HRESULT WINAPI SetTileViewProperties(const void *pidl, const WCHAR *prop_list) = 0;
+    virtual HRESULT WINAPI SetExtendedTileViewProperties(const void *pidl, const WCHAR *prop_list) = 0;
+    virtual HRESULT WINAPI SetText(int type, const WCHAR *text) = 0;
+    virtual HRESULT WINAPI SetCurrentFolderFlags(DWORD mask, DWORD flags) = 0;
+    virtual HRESULT WINAPI GetCurrentFolderFlags(DWORD *flags) = 0;
+    virtual HRESULT WINAPI GetSortColumnCount(int *columns) = 0;
+    virtual HRESULT WINAPI SetSortColumns(const void *columns, int count) = 0;
+    virtual HRESULT WINAPI GetSortColumns(void *columns, int count) = 0;
+    virtual HRESULT WINAPI GetItem(int item, const GUID &riid, void **ppv) = 0;
+    virtual HRESULT WINAPI GetVisibleItem(int start, BOOL previous, int *item) = 0;
+    virtual HRESULT WINAPI GetSelectedItem(int start, int *item) = 0;
+    virtual HRESULT WINAPI GetSelection(BOOL none_implies_folder, void **array) = 0;
+    virtual HRESULT WINAPI GetSelectionState(const void *pidl, DWORD *flags) = 0;
+    virtual HRESULT WINAPI InvokeVerbOnSelection(const char *verb) = 0;
+    virtual HRESULT WINAPI SetViewModeAndIconSize(int mode, int size) = 0;
+    virtual HRESULT WINAPI GetViewModeAndIconSize(int *mode, int *size) = 0;
+    virtual HRESULT WINAPI SetGroupSubsetCount(UINT visible_rows) = 0;
+    virtual HRESULT WINAPI GetGroupSubsetCount(UINT *visible_rows) = 0;
+    virtual HRESULT WINAPI SetRedraw(BOOL redraw) = 0;
+    virtual HRESULT WINAPI IsMoveInSameFolder() = 0;
+    virtual HRESULT WINAPI DoRename() = 0;
+};
+
+struct IShellFolder_u32 : tt::IUnknown {
+    virtual HRESULT WINAPI ParseDisplayName(HWND, void *, WCHAR *, ULONG *, void **, ULONG *) = 0;
+    virtual HRESULT WINAPI EnumObjects(HWND, DWORD, void **) = 0;
+    virtual HRESULT WINAPI BindToObject(const void *, void *, const GUID &, void **) = 0;
+    virtual HRESULT WINAPI BindToStorage(const void *, void *, const GUID &, void **) = 0;
+    virtual HRESULT WINAPI CompareIDs(LPARAM, const void *, const void *) = 0;
+    virtual HRESULT WINAPI CreateViewObject(HWND, const GUID &, void **) = 0;
+    virtual HRESULT WINAPI GetAttributesOf(UINT, const void **, ULONG *) = 0;
+    virtual HRESULT WINAPI GetUIObjectOf(HWND, UINT, const void **, const GUID &, UINT *, void **) = 0;
+    virtual HRESULT WINAPI GetDisplayNameOf(const void *, DWORD, void *) = 0;
+    virtual HRESULT WINAPI SetNameOf(HWND, const void *, const WCHAR *, DWORD, void **) = 0;
 };
 
 struct IShellPropSheetExt_u32 : tt::IUnknown {
@@ -696,14 +777,69 @@ public:
 };
 
 /* ---- IShellView for SHCreateShellFolderView / SHCreateShellFolderViewEx ---- */
-class ShellFolderViewImpl final : public tt::Com<ShellFolderViewImpl, IShellView_u32> {
+class ShellFolderViewImpl final : public IShellView_u32, public IDropTarget_u32,
+                                  public IOleCommandTarget_u32, public IFolderView2_u32 {
+    LONG refs_ = 1;
     tt::IUnknown *psf_;
     HWND view_hwnd_ = nullptr;
-    FOLDERSETTINGS_u32 fs_ = { 1 /* FVM_ICON */, 0 };
+    HWND list_hwnd_ = nullptr;
+    tt::IUnknown *view_dual_ = nullptr;
+    FOLDERSETTINGS_u32 fs_ = { 6 /* FVM_TILE */, 0x40000000u /* FWF_USESEARCHFOLDER */ };
+
+    static LRESULT WINAPI defview_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+    {
+        auto gwl = TT_BUILTIN_FN("user32", GetWindowLongPtrW, LONG_PTR, HWND, int);
+        auto swl = TT_BUILTIN_FN("user32", SetWindowLongPtrW, LONG_PTR, HWND, int, LONG_PTR);
+        auto def = TT_BUILTIN_FN("user32", DefWindowProcW, LRESULT, HWND, UINT, WPARAM, LPARAM);
+        if (msg == 0x0082 /* WM_NCDESTROY */ && gwl) {
+            ShellFolderViewImpl *self = (ShellFolderViewImpl *)gwl(hwnd, -21 /* GWLP_USERDATA */);
+            if (self) {
+                if (swl) swl(hwnd, -21, 0);
+                self->view_hwnd_ = nullptr;
+                self->list_hwnd_ = nullptr;
+                self->Release();
+            }
+        }
+        return def ? def(hwnd, msg, wp, lp) : 0;
+    }
+
 public:
     explicit ShellFolderViewImpl(tt::IUnknown *psf) : psf_(psf) { if (psf_) psf_->AddRef(); }
-    ~ShellFolderViewImpl() { if (psf_) psf_->Release(); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IShellView_u32, &IID_IOleWindow_u32 }); }
+    ~ShellFolderViewImpl()
+    {
+        if (view_dual_) view_dual_->Release();
+        if (psf_) psf_->Release();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p) return E_INVALIDARG;
+        if (*p == IID_IUnknown_u32 || *p == IID_IShellView_u32 || *p == IID_CDefView_u32) {
+            AddRef(); *out = static_cast<IShellView_u32 *>(this); return S_OK;
+        }
+        if (*p == IID_IDropTarget_u32) {
+            AddRef(); *out = static_cast<IDropTarget_u32 *>(this); return S_OK;
+        }
+        if (*p == IID_IOleCommandTarget_u32) {
+            AddRef(); *out = static_cast<IOleCommandTarget_u32 *>(this); return S_OK;
+        }
+        if (*p == IID_IFolderView_u32 || *p == IID_IFolderView2_u32) {
+            AddRef(); *out = static_cast<IFolderView2_u32 *>(this); return S_OK;
+        }
+        /* Windows CDefView intentionally returns E_NOINTERFACE for IID_IOleWindow. */
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+
+    /* IShellView (inherits IOleWindow) */
     HRESULT WINAPI GetWindow(HWND *phwnd) override
     {
         if (!phwnd || !tt_mem_writable(phwnd, sizeof(*phwnd))) return E_POINTER;
@@ -715,15 +851,56 @@ public:
     HRESULT WINAPI EnableModeless(BOOL) override { return S_OK; }
     HRESULT WINAPI UIActivate(UINT) override { return S_OK; }
     HRESULT WINAPI Refresh() override { return S_OK; }
-    HRESULT WINAPI CreateViewWindow(IShellView_u32 *, const FOLDERSETTINGS_u32 *pfs, tt::IUnknown *, RECT_u32 *prc, HWND *phWnd) override
+    HRESULT WINAPI CreateViewWindow(IShellView_u32 *, const FOLDERSETTINGS_u32 *pfs, tt::IUnknown *psb, RECT_u32 *prc, HWND *phWnd) override
     {
         if (!phWnd || !tt_mem_writable(phWnd, sizeof(*phWnd))) return E_POINTER;
-        if (pfs && tt_mem_readable(pfs, sizeof(*pfs))) fs_ = *pfs;
-        (void)prc;
         *phWnd = nullptr;
-        return E_NOTIMPL;
+        if (!psb || !prc || !tt_mem_readable(prc, sizeof(*prc)) || view_hwnd_)
+            return (HRESULT)0x8000FFFF /* E_UNEXPECTED */;
+        if (pfs && tt_mem_readable(pfs, sizeof(*pfs))) {
+            fs_ = *pfs;
+            if (fs_.ViewMode == 0 || fs_.ViewMode == (UINT)-1) fs_.ViewMode = 1 /* FVM_ICON */;
+        }
+        HWND parent = nullptr;
+        if (tt_mem_readable(psb, sizeof(void *))) {
+            IOleWindow_u32 *ow = static_cast<IOleWindow_u32 *>(psb);
+            ow->GetWindow(&parent);
+        }
+        static const WCHAR cls[] = { 'S','H','E','L','L','D','L','L','_','D','e','f','V','i','e','w',0 };
+        static bool regged = false;
+        if (!regged) {
+            struct { UINT style; void *proc; int c, w; HANDLE inst, ico, cur, br; const WCHAR *menu, *name; } wc = {};
+            wc.proc = (void *)defview_wndproc;
+            wc.name = cls;
+            if (auto rfn = TT_BUILTIN_FN("user32", RegisterClassW, WORD, const void *)) rfn(&wc);
+            regged = true;
+        }
+        auto cw = TT_BUILTIN_FN("user32", CreateWindowExW, HWND, DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *);
+        auto swl = TT_BUILTIN_FN("user32", SetWindowLongPtrW, LONG_PTR, HWND, int, LONG_PTR);
+        if (!cw) return E_FAIL;
+        int w = prc->right - prc->left, h = prc->bottom - prc->top;
+        DWORD style = parent ? (0x40000000u /* WS_CHILD */ | 0x10000000u /* WS_VISIBLE */ | 0x04000000u | 0x02000000u)
+                             : 0x80000000u /* WS_POPUP */;
+        HWND hw = cw(0, cls, W(u""), style, prc->left, prc->top, w, h, parent, nullptr, nullptr, nullptr);
+        if (!hw) return E_FAIL;
+        AddRef(); /* released on WM_NCDESTROY so releasing IShellView does not destroy the view window */
+        if (swl) swl(hw, -21 /* GWLP_USERDATA */, (LONG_PTR)this);
+        view_hwnd_ = hw;
+        list_hwnd_ = cw(0, W(u"SysListView32"), W(u""), 0x40000000u | 0x10000000u | 0x0040u /* LVS_SHAREIMAGELISTS */,
+                        0, 0, w > 0 ? w : 0, h > 0 ? h : 0, hw, (HANDLE)1, nullptr, nullptr);
+        *phWnd = hw;
+        return S_OK;
     }
-    HRESULT WINAPI DestroyViewWindow() override { view_hwnd_ = nullptr; return S_OK; }
+    HRESULT WINAPI DestroyViewWindow() override
+    {
+        if (view_hwnd_) {
+            HWND hw = view_hwnd_;
+            view_hwnd_ = nullptr;
+            list_hwnd_ = nullptr;
+            if (auto dw = TT_BUILTIN_FN("user32", DestroyWindow, BOOL, HWND)) dw(hw);
+        }
+        return S_OK;
+    }
     HRESULT WINAPI GetCurrentInfo(FOLDERSETTINGS_u32 *pfs) override
     {
         if (!pfs || !tt_mem_writable(pfs, sizeof(*pfs))) return E_POINTER;
@@ -733,11 +910,215 @@ public:
     HRESULT WINAPI AddPropertySheetPages(DWORD, void *, LPARAM) override { return S_OK; }
     HRESULT WINAPI SaveViewState() override { return S_OK; }
     HRESULT WINAPI SelectItem(const void *, UINT) override { return S_OK; }
-    HRESULT WINAPI GetItemObject(UINT, const GUID &, void **ppv) override
+    HRESULT WINAPI GetItemObject(UINT uItem, const GUID &riid, void **ppv) override
     {
-        if (ppv && tt_mem_writable(ppv, sizeof(*ppv))) *ppv = nullptr;
+        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+        *ppv = nullptr;
+        const GUID *p = tt_refiid_ptr(riid);
+        if (!p) return E_INVALIDARG;
+        if (uItem == 0 /* SVGIO_BACKGROUND */) {
+            if (*p == IID_IContextMenu_u32 && psf_) {
+                IShellFolder_u32 *sf = nullptr;
+                static const GUID IID_SF = { 0x000214e6, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+                if (psf_->QueryInterface(IID_SF, (void **)&sf) == S_OK && sf) {
+                    HRESULT hr = sf->CreateViewObject(view_hwnd_, IID_IContextMenu_u32, ppv);
+                    sf->Release();
+                    return hr;
+                }
+            }
+            if (*p == IID_IDispatch_u32) {
+                if (!view_dual_) {
+                    auto cci = TT_BUILTIN_FN("ole32", CoCreateInstance, HRESULT, const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
+                    if (cci) cci(&CLSID_ShellFolderView_u32, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IDispatch_u32, (void **)&view_dual_);
+                }
+                if (view_dual_) { view_dual_->AddRef(); *ppv = view_dual_; return S_OK; }
+                return E_FAIL;
+            }
+            return E_NOINTERFACE;
+        }
         return E_NOTIMPL;
     }
+
+    /* IDropTarget */
+    HRESULT WINAPI DragEnter(tt::IUnknown *, DWORD, POINT_u32, DWORD *pdwEffect) override
+    {
+        if (pdwEffect && tt_mem_writable(pdwEffect, sizeof(*pdwEffect))) *pdwEffect = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI DragOver(DWORD, POINT_u32, DWORD *pdwEffect) override
+    {
+        if (pdwEffect && tt_mem_writable(pdwEffect, sizeof(*pdwEffect))) *pdwEffect = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI DragLeave() override { return S_OK; }
+    HRESULT WINAPI Drop(tt::IUnknown *, DWORD, POINT_u32, DWORD *pdwEffect) override
+    {
+        if (pdwEffect && tt_mem_writable(pdwEffect, sizeof(*pdwEffect))) *pdwEffect = 0;
+        return S_OK;
+    }
+
+    /* IOleCommandTarget */
+    HRESULT WINAPI QueryStatus(const GUID *pguidCmdGroup, ULONG cCmds, void *prgCmds, void *) override
+    {
+        if (!prgCmds) return E_INVALIDARG;
+        (void)pguidCmdGroup; (void)cCmds;
+        return (HRESULT)0x80040104 /* OLECMDERR_E_UNKNOWNGROUP */;
+    }
+    HRESULT WINAPI Exec(const GUID *, DWORD, DWORD, void *, void *) override
+    {
+        return (HRESULT)0x80040104 /* OLECMDERR_E_UNKNOWNGROUP */;
+    }
+
+    /* IFolderView */
+    HRESULT WINAPI GetCurrentViewMode(UINT *mode) override
+    {
+        if (!mode || !tt_mem_writable(mode, sizeof(*mode))) return E_POINTER;
+        *mode = fs_.ViewMode;
+        return S_OK;
+    }
+    HRESULT WINAPI SetCurrentViewMode(UINT mode) override
+    {
+        if (mode == 0 || mode == (UINT)-1) mode = 1;
+        fs_.ViewMode = mode;
+        return S_OK;
+    }
+    HRESULT WINAPI GetFolder(const GUID &riid, void **ppv) override
+    {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+        *ppv = nullptr;
+        const GUID *p = tt_refiid_ptr(riid);
+        if (!p) return E_POINTER;
+        return psf_ ? psf_->QueryInterface(*p, ppv) : E_FAIL;
+    }
+    HRESULT WINAPI Item(int, void **ppidl) override
+    {
+        if (!ppidl || !tt_mem_writable(ppidl, sizeof(*ppidl))) return E_POINTER;
+        *ppidl = nullptr;
+        return E_INVALIDARG;
+    }
+    HRESULT WINAPI ItemCount(UINT, int *items) override
+    {
+        if (!items || !tt_mem_writable(items, sizeof(*items))) return E_POINTER;
+        *items = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI Items(UINT, const GUID &, void **ppv) override
+    {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+        *ppv = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI GetSelectionMarkedItem(int *item) override
+    {
+        if (!item || !tt_mem_writable(item, sizeof(*item))) return E_POINTER;
+        *item = -1;
+        return S_FALSE;
+    }
+    HRESULT WINAPI GetFocusedItem(int *item) override
+    {
+        if (!item || !tt_mem_writable(item, sizeof(*item))) return E_POINTER;
+        *item = -1;
+        return S_FALSE;
+    }
+    HRESULT WINAPI GetItemPosition(const void *, POINT_u32 *ppt) override
+    {
+        if (!ppt || !tt_mem_writable(ppt, sizeof(*ppt))) return E_POINTER;
+        *ppt = { 0, 0 };
+        return E_FAIL;
+    }
+    HRESULT WINAPI GetSpacing(POINT_u32 *pt) override
+    {
+        if (!pt) return S_FALSE;
+        if (!tt_mem_writable(pt, sizeof(*pt))) return E_POINTER;
+        *pt = { 75, 75 };
+        return S_OK;
+    }
+    HRESULT WINAPI GetDefaultSpacing(POINT_u32 *pt) override
+    {
+        if (!pt || !tt_mem_writable(pt, sizeof(*pt))) return E_POINTER;
+        *pt = { 75, 75 };
+        return S_OK;
+    }
+    HRESULT WINAPI GetAutoArrange() override { return (fs_.fFlags & 1 /* FWF_AUTOARRANGE */) ? S_OK : S_FALSE; }
+    HRESULT WINAPI SelectItem(int, DWORD) override { return S_OK; }
+    HRESULT WINAPI SelectAndPositionItems(UINT, const void **, POINT_u32 *, DWORD) override { return S_OK; }
+
+    /* IFolderView2 */
+    HRESULT WINAPI SetGroupBy(const void *, BOOL) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetGroupBy(void *, BOOL *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetViewProperty(const void *, const void *, const void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetViewProperty(const void *, const void *, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetTileViewProperties(const void *, const WCHAR *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetExtendedTileViewProperties(const void *, const WCHAR *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetText(int, const WCHAR *) override { return S_OK; }
+    HRESULT WINAPI SetCurrentFolderFlags(DWORD mask, DWORD flags) override
+    {
+        fs_.fFlags = (fs_.fFlags & ~mask) | (flags & mask);
+        return S_OK;
+    }
+    HRESULT WINAPI GetCurrentFolderFlags(DWORD *flags) override
+    {
+        if (!flags) return S_OK;
+        if (!tt_mem_writable(flags, sizeof(*flags))) return E_POINTER;
+        *flags = fs_.fFlags;
+        return S_OK;
+    }
+    HRESULT WINAPI GetSortColumnCount(int *columns) override
+    {
+        if (!columns || !tt_mem_writable(columns, sizeof(*columns))) return E_POINTER;
+        *columns = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI SetSortColumns(const void *, int) override { return S_OK; }
+    HRESULT WINAPI GetSortColumns(void *, int) override { return S_OK; }
+    HRESULT WINAPI GetItem(int, const GUID &, void **ppv) override
+    {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+        *ppv = nullptr;
+        return E_INVALIDARG;
+    }
+    HRESULT WINAPI GetVisibleItem(int, BOOL, int *item) override
+    {
+        if (!item || !tt_mem_writable(item, sizeof(*item))) return E_POINTER;
+        *item = -1;
+        return S_FALSE;
+    }
+    HRESULT WINAPI GetSelectedItem(int, int *item) override
+    {
+        if (!item || !tt_mem_writable(item, sizeof(*item))) return E_POINTER;
+        *item = -1;
+        return S_FALSE;
+    }
+    HRESULT WINAPI GetSelection(BOOL, void **array) override
+    {
+        if (!array || !tt_mem_writable(array, sizeof(*array))) return E_POINTER;
+        *array = nullptr;
+        return E_FAIL;
+    }
+    HRESULT WINAPI GetSelectionState(const void *, DWORD *flags) override
+    {
+        if (!flags || !tt_mem_writable(flags, sizeof(*flags))) return E_POINTER;
+        *flags = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI InvokeVerbOnSelection(const char *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetViewModeAndIconSize(int mode, int) override { fs_.ViewMode = (UINT)mode; return S_OK; }
+    HRESULT WINAPI GetViewModeAndIconSize(int *mode, int *size) override
+    {
+        if (mode && tt_mem_writable(mode, sizeof(*mode))) *mode = (int)fs_.ViewMode;
+        if (size && tt_mem_writable(size, sizeof(*size))) *size = 48;
+        return S_OK;
+    }
+    HRESULT WINAPI SetGroupSubsetCount(UINT) override { return S_OK; }
+    HRESULT WINAPI GetGroupSubsetCount(UINT *rows) override
+    {
+        if (!rows || !tt_mem_writable(rows, sizeof(*rows))) return E_POINTER;
+        *rows = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI SetRedraw(BOOL) override { return S_OK; }
+    HRESULT WINAPI IsMoveInSameFolder() override { return S_FALSE; }
+    HRESULT WINAPI DoRename() override { return S_OK; }
 };
 
 /* ---- IAssocHandler & IEnumAssocHandlers ---- */
@@ -1323,7 +1704,8 @@ static WINAPI HRESULT tt_SHCreateShellFolderViewEx(CSFV_u32 *pcsfv, IShellView_u
 {
     if (!ppsv || !tt_mem_writable(ppsv, sizeof(*ppsv))) return E_POINTER;
     *ppsv = nullptr;
-    if (!pcsfv || !tt_mem_readable(pcsfv, sizeof(*pcsfv)) || pcsfv->cbSize < sizeof(CSFV_u32)) return E_INVALIDARG;
+    if (!pcsfv || !tt_mem_readable(pcsfv, sizeof(*pcsfv)) || (pcsfv->cbSize != 0 && pcsfv->cbSize < sizeof(CSFV_u32)))
+        return E_INVALIDARG;
     if (!pcsfv->pshf || !tt_mem_readable(pcsfv->pshf, sizeof(void *))) return (HRESULT)0x8000FFFF /* E_UNEXPECTED */;
     *ppsv = new ShellFolderViewImpl(pcsfv->pshf);
     return S_OK;
