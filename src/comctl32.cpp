@@ -329,7 +329,7 @@ struct strip {
 };
 /* an icon, or image `index` of a bitmap strip, drawn through its mask or with a key colour */
 struct image { HANDLE icon = nullptr; std::shared_ptr<strip> s; int index = 0; COLORREF key = 0xFFFFFFFF; int orig_cx = 0, orig_cy = 0; };
-struct imagelist { uint32_t magic; int cx, cy; UINT flags; int grow; std::vector<image> images; COLORREF bk; int overlay[16]; void *filter_fn = nullptr; LPARAM filter_lp = 0; };
+struct imagelist { uint32_t magic; int cx, cy; UINT flags; int grow; std::vector<image> images; COLORREF bk; int overlay[16]; void *filter_fn = nullptr; LPARAM filter_lp = 0; DWORD palette[256] = {}; bool palette_set = false; };
 constexpr uint32_t IL_MAGIC = 0x534C4D49;   /* "IMLS" */
 constexpr COLORREF CLR_NONE_ = 0xFFFFFFFF, CLR_DEFAULT_ = 0xFF000000;
 constexpr UINT ILC_MASK = 1;
@@ -520,6 +520,44 @@ static WINAPI COLORREF tt_ImageList_GetBkColor(void *h) { imagelist *p = il(h); 
 static WINAPI UINT tt_ImageList_GetFlags(void *h) { imagelist *p = il(h); return p ? p->flags : 0; }
 static WINAPI BOOL tt_ImageList_SetFlags(void *h, UINT f) { imagelist *p = il(h); if (!p) return FALSE; p->flags = f; return TRUE; }
 /* overlay images 1..15 for INDEXTOOVERLAYMASK(n) in the drawing style */
+static WINAPI int tt_ImageList_SetColorTable(void *h, int start, int len, const DWORD *prgb)
+{
+    imagelist *p = il(h);
+    if (!p || !prgb || start < 0 || len <= 0) return 0;
+    UINT col = p->flags & 0xFEu;
+    int max_entries = (col == 0x04 /* ILC_COLOR4 */) ? 16 : (col == 0x08 /* ILC_COLOR8 */) ? 256 : 0;
+    if (!max_entries || start >= max_entries) return 0;
+    int count = std::min(len, max_entries - start);
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)count, sizeof(DWORD), &bytes) || !tt_mem_readable(prgb, bytes)) return 0;
+    memcpy(p->palette + start, prgb, bytes);
+    p->palette_set = true;
+    typedef HDC (WINAPI *ccdc_t)(HDC);
+    typedef HANDLE (WINAPI *so_t)(HDC, HANDLE);
+    typedef UINT (WINAPI *sdct_t)(HDC, UINT, UINT, const void *);
+    typedef BOOL (WINAPI *dd_t)(HDC);
+    auto ccdc = g32<ccdc_t>("CreateCompatibleDC");
+    auto so = g32<so_t>("SelectObject");
+    auto sdct = g32<sdct_t>("SetDIBColorTable");
+    auto dd = g32<dd_t>("DeleteDC");
+    if (ccdc && so && sdct && dd && !p->images.empty()) {
+        HDC dc = ccdc(NULL);
+        if (dc) {
+            HANDLE prev_bmp = nullptr;
+            for (const image &im : p->images) {
+                if (im.s && im.s->bmp && im.s->bmp != prev_bmp) {
+                    prev_bmp = im.s->bmp;
+                    HANDLE old = so(dc, im.s->bmp);
+                    sdct(dc, (UINT)start, (UINT)count, prgb);
+                    so(dc, old);
+                }
+            }
+            dd(dc);
+        }
+    }
+    return count;
+}
+
 static WINAPI BOOL tt_ImageList_SetOverlayImage(void *h, int i, int overlay)
 {
     imagelist *p = il(h);
@@ -2267,75 +2305,542 @@ static WINAPI void tt_DrawInsert(HWND handParent, HWND hLB, int nItem)
     }
 }
 
-/* MRU list (ordinals 400, 401, 403) */
+/* MRU list (ordinals 151-157, 167, 169, 400-404) */
 namespace {
+enum { MRU_BINARY_ = 1, MRU_CACHEWRITE_ = 2 };
+struct MRUINFOA_ {
+    DWORD cbSize;
+    UINT uMax;
+    UINT fFlags;
+    HANDLE hKey;
+    LPCSTR lpszSubKey;
+    void *lpfnCompare;
+};
 struct MRUINFOW_ {
     DWORD cbSize;
     UINT uMax;
     UINT fFlags;
     HANDLE hKey;
     LPCWSTR lpszSubKey;
-    int (WINAPI *lpfnCompare)(LPCWSTR, LPCWSTR);
+    void *lpfnCompare;
+};
+struct mru_slot {
+    bool used = false;
+    std::vector<BYTE> data;   /* NUL-terminated UTF-16 for string, raw bytes for binary */
 };
 struct mru_list {
     uint32_t magic = 0x55524D43u; /* "CMRU" */
     UINT max_items = 0;
     UINT flags = 0;
-    std::vector<std::u16string> items;
+    bool unicode = false;
+    bool dirty = false;
+    HANDLE reg_key = nullptr;
+    void *cmp_fn = nullptr;
+    std::string order;        /* most-recent first; each char is 'a' + slot */
+    mru_slot slots[29];
 };
 pthread_mutex_t g_mru_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<HANDLE, mru_list *> g_mrus;
-} // namespace
 
-static WINAPI HANDLE tt_CreateMRUListW(const void *lpmi_ptr)
+template <class F> F a32(const char *name) { return (F)tt_builtin_lookup("advapi32", name); }
+
+void mru_write_order(mru_list *m)
 {
-    const MRUINFOW_ *mi = (const MRUINFOW_ *)lpmi_ptr;
-    if (!mi || !tt_mem_readable(mi, sizeof(MRUINFOW_)) || mi->cbSize < sizeof(MRUINFOW_))
-        return NULL;
+    if (!m->reg_key) return;
+    typedef LONG (WINAPI *rsv_t)(HANDLE, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD);
+    auto pSet = a32<rsv_t>("RegSetValueExW");
+    if (!pSet) return;
+    std::u16string worder;
+    worder.reserve(m->order.size() + 1);
+    for (char c : m->order) worder.push_back((char16_t)(unsigned char)c);
+    pSet(m->reg_key, (LPCWSTR)u"MRUList", 0, 1 /* REG_SZ */, (const BYTE *)worder.c_str(), (DWORD)((worder.size() + 1) * sizeof(WCHAR)));
+    m->dirty = false;
+}
+
+void mru_write_slot(mru_list *m, int slot)
+{
+    if (!m->reg_key || slot < 0 || slot >= 29) return;
+    typedef LONG (WINAPI *rsv_t)(HANDLE, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD);
+    auto pSet = a32<rsv_t>("RegSetValueExW");
+    if (!pSet) return;
+    WCHAR name[2] = { (WCHAR)(L'a' + slot), 0 };
+    const auto &d = m->slots[slot].data;
+    DWORD type = (m->flags & MRU_BINARY_) ? 3 /* REG_BINARY */ : 1 /* REG_SZ */;
+    pSet(m->reg_key, name, 0, type, d.empty() ? (const BYTE *)"" : d.data(), (DWORD)d.size());
+}
+
+void mru_load_from_reg(mru_list *m)
+{
+    if (!m->reg_key) return;
+    typedef LONG (WINAPI *rqv_t)(HANDLE, LPCWSTR, DWORD *, DWORD *, BYTE *, DWORD *);
+    auto pQry = a32<rqv_t>("RegQueryValueExW");
+    if (!pQry) return;
+    WCHAR obuf[64] = {};
+    DWORD otype = 0, osz = sizeof(obuf);
+    if (pQry(m->reg_key, (LPCWSTR)u"MRUList", nullptr, &otype, (BYTE *)obuf, &osz) != 0 || otype != 1)
+        return;
+    size_t nchars = osz / sizeof(WCHAR);
+    for (size_t i = 0; i < nchars && obuf[i] && m->order.size() < m->max_items; i++) {
+        int slot = (int)obuf[i] - 'a';
+        if (slot < 0 || slot >= (int)m->max_items || m->slots[slot].used) continue;
+        WCHAR name[2] = { (WCHAR)obuf[i], 0 };
+        DWORD vtype = 0, vsz = 0;
+        if (pQry(m->reg_key, name, nullptr, &vtype, nullptr, &vsz) != 0 || vsz > 1024 * 1024) continue;
+        std::vector<BYTE> buf(vsz);
+        if (vsz > 0 && pQry(m->reg_key, name, nullptr, &vtype, buf.data(), &vsz) != 0) continue;
+        if (!(m->flags & MRU_BINARY_)) {
+            if (buf.size() < 2 || buf[buf.size() - 2] != 0 || buf[buf.size() - 1] != 0) {
+                buf.push_back(0); buf.push_back(0);
+            }
+        }
+        m->slots[slot].used = true;
+        m->slots[slot].data = std::move(buf);
+        m->order.push_back((char)('a' + slot));
+    }
+}
+
+HANDLE mru_create_impl(const void *lpmi_ptr, bool unicode)
+{
+    DWORD saved_err = tt_get_last_error();
+    if (!lpmi_ptr) return NULL;
+    HANDLE hKey = nullptr;
+    UINT uMax = 0, fFlags = 0;
+    void *cmp = nullptr;
+    std::u16string subkey;
+    if (unicode) {
+        const MRUINFOW_ *mi = (const MRUINFOW_ *)lpmi_ptr;
+        if (!tt_mem_readable(mi, sizeof *mi) || !mi->hKey || !mi->lpszSubKey) { tt_set_last_error(saved_err); return NULL; }
+        size_t len = 0;
+        if (!tt_safe_cwcsnlen(mi->lpszSubKey, 32768, &len)) { tt_set_last_error(saved_err); return NULL; }
+        subkey.assign((const char16_t *)mi->lpszSubKey, len);
+        hKey = mi->hKey; uMax = mi->uMax; fFlags = mi->fFlags; cmp = mi->lpfnCompare;
+    } else {
+        const MRUINFOA_ *mi = (const MRUINFOA_ *)lpmi_ptr;
+        if (!tt_mem_readable(mi, sizeof *mi) || !mi->hKey || !mi->lpszSubKey) { tt_set_last_error(saved_err); return NULL; }
+        size_t len = 0;
+        if (!tt_safe_cstrnlen(mi->lpszSubKey, 32768, &len)) { tt_set_last_error(saved_err); return NULL; }
+        std::string sa(mi->lpszSubKey, len);
+        WCHAR *w = tt_acp2w(sa.c_str(), -1);
+        if (!w) { tt_set_last_error(saved_err); return NULL; }
+        subkey = (const char16_t *)w;
+        free(w);
+        hKey = mi->hKey; uMax = mi->uMax; fFlags = mi->fFlags; cmp = mi->lpfnCompare;
+    }
+
+    typedef LONG (WINAPI *rck_t)(HANDLE, LPCWSTR, DWORD, LPWSTR, DWORD, DWORD, void *, HANDLE *, DWORD *);
+    auto pCreateKey = a32<rck_t>("RegCreateKeyExW");
+    HANDLE reg_key = nullptr;
+    if (pCreateKey) {
+        DWORD disp = 0;
+        if (pCreateKey(hKey, (LPCWSTR)subkey.c_str(), 0, nullptr, 0, 0x000F003F /* KEY_ALL_ACCESS */, nullptr, &reg_key, &disp) != 0) {
+            tt_set_last_error(saved_err);
+            return NULL;
+        }
+    }
+
     mru_list *m = new (std::nothrow) mru_list();
-    if (!m) return NULL;
-    m->max_items = mi->uMax > 0 ? mi->uMax : 1;
-    m->flags = mi->fFlags;
-    tt::ScopedLock l(g_mru_lock);
-    g_mrus[(HANDLE)m] = m;
+    if (!m) {
+        if (reg_key) { typedef LONG (WINAPI *rclk_t)(HANDLE); if (auto pClose = a32<rclk_t>("RegCloseKey")) pClose(reg_key); }
+        tt_set_last_error(saved_err);
+        return NULL;
+    }
+    m->max_items = uMax > 29 ? 29 : uMax;
+    m->flags = fFlags;
+    m->unicode = unicode;
+    m->reg_key = reg_key;
+    m->cmp_fn = cmp;
+    if (m->max_items > 0) mru_load_from_reg(m);
+    {
+        tt::ScopedLock l(g_mru_lock);
+        g_mrus[(HANDLE)m] = m;
+    }
+    tt_set_last_error(saved_err);
     return (HANDLE)m;
 }
 
-static WINAPI int tt_AddMRUStringW(HANDLE hMRU, LPCWSTR szString)
+struct mru_cand {
+    int slot;
+    size_t order_pos;
+    std::vector<BYTE> data;
+};
+
+int mru_find_match_unlocked(const std::vector<mru_cand> &cands, void *cmp_fn, bool unicode,
+                            const std::u16string &sw, const std::string &sa, size_t *out_pos)
 {
-    if (!hMRU || !szString) return -1;
-    std::u16string s((const char16_t *)szString);
-    tt::ScopedLock l(g_mru_lock);
-    auto it = g_mrus.find(hMRU);
-    if (it == g_mrus.end()) return -1;
-    mru_list *m = it->second;
-    for (size_t i = 0; i < m->items.size(); i++) {
-        if (m->items[i] == s) {
-            m->items.erase(m->items.begin() + (long)i);
-            break;
+    for (const auto &c : cands) {
+        const WCHAR *cw = c.data.size() >= sizeof(WCHAR) ? (const WCHAR *)c.data.data() : (const WCHAR *)u"";
+        bool eq = false;
+        if (cmp_fn) {
+            if (unicode) {
+                typedef int (WINAPI *cmpw_t)(LPCWSTR, LPCWSTR);
+                eq = ((cmpw_t)cmp_fn)((LPCWSTR)sw.c_str(), cw) == 0;
+            } else {
+                typedef int (WINAPI *cmpa_t)(LPCSTR, LPCSTR);
+                tt::A8 ca(cw);
+                eq = ((cmpa_t)cmp_fn)(sa.c_str(), ca.c_str()) == 0;
+            }
+        } else {
+            const char16_t *a = sw.c_str(), *b = (const char16_t *)cw;
+            while (*a && *b && towlower((wint_t)*a) == towlower((wint_t)*b)) { a++; b++; }
+            eq = (*a == 0 && *b == 0);
+        }
+        if (eq) {
+            if (out_pos) *out_pos = c.order_pos;
+            return c.slot;
         }
     }
-    m->items.insert(m->items.begin(), s);
-    if (m->items.size() > m->max_items) m->items.resize(m->max_items);
-    return 0;
+    return -1;
 }
 
-static WINAPI int tt_EnumMRUListW(HANDLE hMRU, int nItem, void *lpData, UINT uLen)
+int mru_find_bin_unlocked(const std::vector<mru_cand> &cands, void *cmp_fn,
+                          const void *data, UINT cb, size_t *out_pos)
+{
+    for (const auto &c : cands) {
+        bool eq = false;
+        if (cmp_fn) {
+            typedef int (WINAPI *cmpb_t)(const void *, const void *, UINT);
+            UINT min_cb = std::min<UINT>(cb, (UINT)c.data.size());
+            eq = ((cmpb_t)cmp_fn)(data, c.data.data(), min_cb) == 0;
+        } else {
+            eq = (c.data.size() == cb) && (cb == 0 || memcmp(c.data.data(), data, cb) == 0);
+        }
+        if (eq) {
+            if (out_pos) *out_pos = c.order_pos;
+            return c.slot;
+        }
+    }
+    return -1;
+}
+
+int mru_add_string_impl(HANDLE hMRU, const void *str_ptr, bool unicode)
+{
+    DWORD saved_err = tt_get_last_error();
+    if (!hMRU || !str_ptr) { tt_set_last_error(saved_err); return -1; }
+    std::u16string sw;
+    std::string sa;
+    if (unicode) {
+        size_t len = 0;
+        if (!tt_safe_cwcsnlen((const WCHAR *)str_ptr, 65536, &len)) { tt_set_last_error(saved_err); return -1; }
+        sw.assign((const char16_t *)str_ptr, len);
+        tt::A8 tmp((const WCHAR *)sw.c_str());
+        sa = tmp.c_str();
+    } else {
+        size_t len = 0;
+        if (!tt_safe_cstrnlen((const char *)str_ptr, 65536, &len)) { tt_set_last_error(saved_err); return -1; }
+        sa.assign((const char *)str_ptr, len);
+        WCHAR *w = tt_acp2w(sa.c_str(), -1);
+        if (!w) { tt_set_last_error(saved_err); return -1; }
+        sw = (const char16_t *)w;
+        free(w);
+    }
+
+    std::vector<mru_cand> cands;
+    void *cmp_fn = nullptr;
+    bool list_unicode = unicode;
+    {
+        tt::ScopedLock l(g_mru_lock);
+        auto it = g_mrus.find(hMRU);
+        if (it == g_mrus.end()) { tt_set_last_error(saved_err); return -1; }
+        mru_list *m = it->second;
+        if (m->max_items == 0) { tt_set_last_error(saved_err); return -1; }
+        cmp_fn = m->cmp_fn;
+        list_unicode = m->unicode;
+        for (size_t i = 0; i < m->order.size(); i++) {
+            int s = m->order[i] - 'a';
+            if (s >= 0 && s < 29 && m->slots[s].used) cands.push_back({ s, i, m->slots[s].data });
+        }
+    }
+
+    /* Run caller comparator outside g_mru_lock (fault/re-entrancy safe) */
+    size_t found_pos = 0;
+    int found_slot = mru_find_match_unlocked(cands, cmp_fn, list_unicode, sw, sa, &found_pos);
+
+    tt::ScopedLock l(g_mru_lock);
+    auto it = g_mrus.find(hMRU);
+    if (it == g_mrus.end()) { tt_set_last_error(saved_err); return -1; }
+    mru_list *m = it->second;
+    if (m->max_items == 0) { tt_set_last_error(saved_err); return -1; }
+
+    int slot = -1;
+    if (found_slot >= 0) {
+        slot = found_slot;
+        size_t pos = m->order.find((char)('a' + slot));
+        if (pos != std::string::npos) m->order.erase(m->order.begin() + (long)pos);
+        m->order.insert(m->order.begin(), (char)('a' + slot));
+    } else {
+        if (m->order.size() < m->max_items) {
+            for (int s = 0; s < (int)m->max_items; s++) {
+                if (!m->slots[s].used) { slot = s; break; }
+            }
+        }
+        if (slot < 0) {
+            slot = m->order.back() - 'a';
+            m->order.pop_back();
+        }
+        m->slots[slot].used = true;
+        m->slots[slot].data.resize((sw.size() + 1) * sizeof(WCHAR));
+        memcpy(m->slots[slot].data.data(), sw.c_str(), (sw.size() + 1) * sizeof(WCHAR));
+        m->order.insert(m->order.begin(), (char)('a' + slot));
+        mru_write_slot(m, slot);
+    }
+    if (m->flags & MRU_CACHEWRITE_) m->dirty = true;
+    else mru_write_order(m);
+    tt_set_last_error(saved_err);
+    return slot;
+}
+
+int mru_enum_impl(HANDLE hMRU, int nItem, void *lpData, UINT uLen, bool unicode)
 {
     if (!hMRU) return -1;
     tt::ScopedLock l(g_mru_lock);
     auto it = g_mrus.find(hMRU);
     if (it == g_mrus.end()) return -1;
     mru_list *m = it->second;
-    if (nItem < 0) return (int)m->items.size();
-    if ((size_t)nItem >= m->items.size()) return -1;
-    const std::u16string &s = m->items[(size_t)nItem];
-    if (!lpData || uLen == 0) return (int)s.size();
-    size_t copy = std::min(s.size(), (size_t)(uLen - 1));
-    if (!tt_mem_writable(lpData, (copy + 1) * sizeof(WCHAR))) return -1;
-    if (copy) memcpy(lpData, s.data(), copy * sizeof(WCHAR));
-    ((WCHAR *)lpData)[copy] = 0;
-    return (int)copy;
+    if (nItem < 0 || !lpData) return (int)m->order.size();
+    if ((size_t)nItem >= m->order.size()) return -1;
+    int slot = m->order[(size_t)nItem] - 'a';
+    if (slot < 0 || slot >= 29 || !m->slots[slot].used) return -1;
+    const auto &d = m->slots[slot].data;
+    if (m->flags & MRU_BINARY_) {
+        UINT copy = std::min<UINT>(uLen, (UINT)d.size());
+        if (copy && !tt_mem_writable(lpData, copy)) return -1;
+        if (copy) memcpy(lpData, d.data(), copy);
+        return (int)copy;
+    }
+    const WCHAR *sw = d.size() >= sizeof(WCHAR) ? (const WCHAR *)d.data() : (const WCHAR *)u"";
+    if (unicode) {
+        size_t full_len = tt_wcslen(sw);
+        if (uLen > 0) {
+            size_t copy = std::min(full_len, (size_t)(uLen - 1));
+            if (!tt_mem_writable(lpData, (copy + 1) * sizeof(WCHAR))) return -1;
+            if (copy) memcpy(lpData, sw, copy * sizeof(WCHAR));
+            ((WCHAR *)lpData)[copy] = 0;
+        }
+        return (int)full_len;
+    } else {
+        tt::A8 sa(sw);
+        size_t full_len = strlen(sa.c_str());
+        if (uLen > 0) {
+            size_t copy = std::min(full_len, (size_t)(uLen - 1));
+            if (!tt_mem_writable(lpData, copy + 1)) return -1;
+            if (copy) memcpy(lpData, sa.c_str(), copy);
+            ((char *)lpData)[copy] = 0;
+        }
+        return (int)full_len;
+    }
+}
+
+int mru_find_string_impl(HANDLE hMRU, const void *str_ptr, int *lpRegNum, bool unicode)
+{
+    if (!hMRU || !str_ptr) return -1;
+    std::u16string sw;
+    std::string sa;
+    if (unicode) {
+        size_t len = 0;
+        if (!tt_safe_cwcsnlen((const WCHAR *)str_ptr, 65536, &len)) return -1;
+        sw.assign((const char16_t *)str_ptr, len);
+        tt::A8 tmp((const WCHAR *)sw.c_str());
+        sa = tmp.c_str();
+    } else {
+        size_t len = 0;
+        if (!tt_safe_cstrnlen((const char *)str_ptr, 65536, &len)) return -1;
+        sa.assign((const char *)str_ptr, len);
+        WCHAR *w = tt_acp2w(sa.c_str(), -1);
+        if (!w) return -1;
+        sw = (const char16_t *)w;
+        free(w);
+    }
+    std::vector<mru_cand> cands;
+    void *cmp_fn = nullptr;
+    bool list_unicode = unicode;
+    {
+        tt::ScopedLock l(g_mru_lock);
+        auto it = g_mrus.find(hMRU);
+        if (it == g_mrus.end()) return -1;
+        mru_list *m = it->second;
+        cmp_fn = m->cmp_fn;
+        list_unicode = m->unicode;
+        for (size_t i = 0; i < m->order.size(); i++) {
+            int s = m->order[i] - 'a';
+            if (s >= 0 && s < 29 && m->slots[s].used) cands.push_back({ s, i, m->slots[s].data });
+        }
+    }
+    size_t pos = 0;
+    int slot = mru_find_match_unlocked(cands, cmp_fn, list_unicode, sw, sa, &pos);
+    if (slot < 0) return -1;
+    if (lpRegNum && tt_mem_writable(lpRegNum, sizeof(int))) *lpRegNum = slot;
+    return (int)pos;
+}
+} // namespace
+
+static WINAPI HANDLE tt_CreateMRUListW(const void *lpmi_ptr) { return mru_create_impl(lpmi_ptr, true); }
+static WINAPI HANDLE tt_CreateMRUListA(const void *lpmi_ptr) { return mru_create_impl(lpmi_ptr, false); }
+static WINAPI HANDLE tt_CreateMRUListLazyW(const void *lpmi_ptr, DWORD, DWORD, DWORD) { return mru_create_impl(lpmi_ptr, true); }
+static WINAPI HANDLE tt_CreateMRUListLazyA(const void *lpmi_ptr, DWORD, DWORD, DWORD) { return mru_create_impl(lpmi_ptr, false); }
+
+static WINAPI void tt_FreeMRUList(HANDLE hMRU)
+{
+    if (!hMRU) return;
+    mru_list *m = nullptr;
+    {
+        tt::ScopedLock l(g_mru_lock);
+        auto it = g_mrus.find(hMRU);
+        if (it == g_mrus.end()) return;
+        m = it->second;
+        g_mrus.erase(it);
+    }
+    if (m->dirty) mru_write_order(m);
+    if (m->reg_key) {
+        typedef LONG (WINAPI *rclk_t)(HANDLE);
+        if (auto pClose = a32<rclk_t>("RegCloseKey")) pClose(m->reg_key);
+    }
+    tt::kill_magic(m->magic);
+    delete m;
+}
+
+static WINAPI int tt_AddMRUStringW(HANDLE hMRU, LPCWSTR szString) { return mru_add_string_impl(hMRU, szString, true); }
+static WINAPI int tt_AddMRUStringA(HANDLE hMRU, LPCSTR szString) { return mru_add_string_impl(hMRU, szString, false); }
+static WINAPI int tt_EnumMRUListW(HANDLE hMRU, int nItem, void *lpData, UINT uLen) { return mru_enum_impl(hMRU, nItem, lpData, uLen, true); }
+static WINAPI int tt_EnumMRUListA(HANDLE hMRU, int nItem, void *lpData, UINT uLen) { return mru_enum_impl(hMRU, nItem, lpData, uLen, false); }
+static WINAPI int tt_FindMRUStringW(HANDLE hMRU, LPCWSTR szString, int *lpRegNum) { return mru_find_string_impl(hMRU, szString, lpRegNum, true); }
+static WINAPI int tt_FindMRUStringA(HANDLE hMRU, LPCSTR szString, int *lpRegNum) { return mru_find_string_impl(hMRU, szString, lpRegNum, false); }
+
+static WINAPI int tt_AddMRUData(HANDLE hMRU, const void *lpData, UINT cbData)
+{
+    if (!hMRU || !lpData) return -1;
+    if (cbData > 0 && !tt_mem_readable(lpData, cbData)) return -1;
+    std::vector<BYTE> input((const BYTE *)lpData, (const BYTE *)lpData + cbData);
+    std::vector<mru_cand> cands;
+    void *cmp_fn = nullptr;
+    {
+        tt::ScopedLock l(g_mru_lock);
+        auto it = g_mrus.find(hMRU);
+        if (it == g_mrus.end()) return -1;
+        mru_list *m = it->second;
+        if (m->max_items == 0) return -1;
+        cmp_fn = m->cmp_fn;
+        for (size_t i = 0; i < m->order.size(); i++) {
+            int s = m->order[i] - 'a';
+            if (s >= 0 && s < 29 && m->slots[s].used) cands.push_back({ s, i, m->slots[s].data });
+        }
+    }
+    size_t found_pos = 0;
+    int found_slot = mru_find_bin_unlocked(cands, cmp_fn, input.data(), cbData, &found_pos);
+
+    tt::ScopedLock l(g_mru_lock);
+    auto it = g_mrus.find(hMRU);
+    if (it == g_mrus.end()) return -1;
+    mru_list *m = it->second;
+    if (m->max_items == 0) return -1;
+    int slot = -1;
+    if (found_slot >= 0) {
+        slot = found_slot;
+        size_t pos = m->order.find((char)('a' + slot));
+        if (pos != std::string::npos) m->order.erase(m->order.begin() + (long)pos);
+        m->order.insert(m->order.begin(), (char)('a' + slot));
+    } else {
+        if (m->order.size() < m->max_items) {
+            for (int s = 0; s < (int)m->max_items; s++) {
+                if (!m->slots[s].used) { slot = s; break; }
+            }
+        }
+        if (slot < 0) {
+            slot = m->order.back() - 'a';
+            m->order.pop_back();
+        }
+        m->slots[slot].used = true;
+        m->slots[slot].data = std::move(input);
+        m->order.insert(m->order.begin(), (char)('a' + slot));
+        mru_write_slot(m, slot);
+    }
+    if (m->flags & MRU_CACHEWRITE_) m->dirty = true;
+    else mru_write_order(m);
+    return slot;
+}
+
+static WINAPI int tt_FindMRUData(HANDLE hMRU, const void *lpData, UINT cbData, int *lpRegNum)
+{
+    if (!hMRU || !lpData) return -1;
+    if (cbData > 0 && !tt_mem_readable(lpData, cbData)) return -1;
+    std::vector<BYTE> input((const BYTE *)lpData, (const BYTE *)lpData + cbData);
+    std::vector<mru_cand> cands;
+    void *cmp_fn = nullptr;
+    {
+        tt::ScopedLock l(g_mru_lock);
+        auto it = g_mrus.find(hMRU);
+        if (it == g_mrus.end()) return -1;
+        mru_list *m = it->second;
+        cmp_fn = m->cmp_fn;
+        for (size_t i = 0; i < m->order.size(); i++) {
+            int s = m->order[i] - 'a';
+            if (s >= 0 && s < 29 && m->slots[s].used) cands.push_back({ s, i, m->slots[s].data });
+        }
+    }
+    size_t pos = 0;
+    int slot = mru_find_bin_unlocked(cands, cmp_fn, input.data(), cbData, &pos);
+    if (slot < 0) return -1;
+    if (lpRegNum && tt_mem_writable(lpRegNum, sizeof(int))) *lpRegNum = slot;
+    return (int)pos;
+}
+
+static WINAPI BOOL tt_DelMRUString(HANDLE hMRU, int nItem)
+{
+    if (!hMRU || nItem < 0) return FALSE;
+    tt::ScopedLock l(g_mru_lock);
+    auto it = g_mrus.find(hMRU);
+    if (it == g_mrus.end()) return FALSE;
+    mru_list *m = it->second;
+    if ((size_t)nItem >= m->order.size()) return FALSE;
+    int slot = m->order[(size_t)nItem] - 'a';
+    m->order.erase(m->order.begin() + nItem);
+    if (slot >= 0 && slot < 29) {
+        m->slots[slot].used = false;
+        m->slots[slot].data.clear();
+        if (m->reg_key) {
+            typedef LONG (WINAPI *rdv_t)(HANDLE, LPCWSTR);
+            if (auto pDel = a32<rdv_t>("RegDeleteValueW")) {
+                WCHAR name[2] = { (WCHAR)(L'a' + slot), 0 };
+                pDel(m->reg_key, name);
+            }
+        }
+    }
+    if (m->flags & MRU_CACHEWRITE_) m->dirty = true;
+    else mru_write_order(m);
+    return TRUE;
+}
+
+static WINAPI HRESULT tt_DllGetVersion_comctl32(void *pdvi)
+{
+    struct DLLVERSIONINFO_ { DWORD cbSize, dwMajorVersion, dwMinorVersion, dwBuildNumber, dwPlatformID; };
+    struct DLLVERSIONINFO2_ { DLLVERSIONINFO_ info1; DWORD dwFlags; alignas(8) ULONGLONG ullVersion; };
+    if (!pdvi || !tt_mem_readable(pdvi, sizeof(DWORD))) return E_INVALIDARG;
+    DWORD cb = 0;
+    memcpy(&cb, pdvi, sizeof cb);
+    if (cb != sizeof(DLLVERSIONINFO_) && cb != sizeof(DLLVERSIONINFO2_)) return E_INVALIDARG;
+    if (!tt_mem_writable(pdvi, cb)) return E_INVALIDARG;
+
+    /* Check whether the active activation context redirects comctl32.dll (v6 manifest) */
+    bool v6 = false;
+    typedef BOOL (WINAPI *facss_t)(DWORD, const void *, ULONG, LPCWSTR, void *);
+    if (auto pFind = (facss_t)tt_builtin_lookup("kernel32", "FindActCtxSectionStringW")) {
+        struct { ULONG cbSize; DWORD pad[31]; } kd = {};
+        kd.cbSize = sizeof kd;
+        DWORD saved = tt_get_last_error();
+        v6 = pFind(0, nullptr, 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */, (LPCWSTR)u"comctl32.dll", &kd) != 0;
+        tt_set_last_error(saved);
+    }
+
+    DLLVERSIONINFO2_ out = {};
+    out.info1.cbSize = cb;
+    out.info1.dwMajorVersion = v6 ? 6 : 5;
+    out.info1.dwMinorVersion = v6 ? 10 : 82;
+    out.info1.dwBuildNumber = 19041;
+    out.info1.dwPlatformID = 2 /* DLLVER_PLATFORM_NT */;
+    out.dwFlags = 0;
+    out.ullVersion = ((ULONGLONG)out.info1.dwMajorVersion << 48) | ((ULONGLONG)out.info1.dwMinorVersion << 32)
+                   | ((ULONGLONG)out.info1.dwBuildNumber << 16) | 1ULL;
+    memcpy(pdvi, &out, cb);
+    return S_OK;
 }
 
 static WINAPI BOOL tt_RegisterClassNameW(LPCWSTR lpClassName)
@@ -2361,17 +2866,29 @@ TT_EXPORTS("comctl32", comctl32,
     TT_X(ImageList_AddIcon), TT_X(ImageList_GetImageRect), TT_X(ImageList_GetFlags), TT_X(ImageList_SetFlags), TT_X(ImageList_SetOverlayImage),
     TT_X(ImageList_DrawIndirect), TT_X(ImageList_Copy), TT_X(ImageList_LoadImageW), TT_X(ImageList_LoadImageA), { "ImageList_LoadImage", (void *)tt_ImageList_LoadImageA },
     TT_X(ImageList_Merge), TT_X(ImageList_Read), TT_X(ImageList_ReadEx), TT_X(ImageList_Write), TT_X(ImageList_WriteEx),
-    TT_X(ImageList_SetDragCursorImage), TT_X(ImageList_SetFilter),
+    TT_X(ImageList_SetDragCursorImage), TT_X(ImageList_SetFilter), TT_X(ImageList_SetColorTable), { "#390", (void *)tt_ImageList_SetColorTable },
     TT_X(ImageList_CoCreateInstance), TT_X(HIMAGELIST_QueryInterface), TT_X(DrawShadowText),
+    { "DllGetVersion", (void *)tt_DllGetVersion_comctl32 },
     TT_X(MenuHelp), { "#2", (void *)tt_MenuHelp },
     TT_X(ShowHideMenuCtl), { "#3", (void *)tt_ShowHideMenuCtl },
     TT_X(GetEffectiveClientRect), { "#4", (void *)tt_GetEffectiveClientRect },
     TT_X(MakeDragList), { "#13", (void *)tt_MakeDragList },
     TT_X(LBItemFromPt), { "#14", (void *)tt_LBItemFromPt },
     TT_X(DrawInsert), { "#15", (void *)tt_DrawInsert },
+    TT_X(CreateMRUListA), { "#151", (void *)tt_CreateMRUListA },
+    TT_X(FreeMRUList), { "#152", (void *)tt_FreeMRUList },
+    TT_X(AddMRUStringA), { "#153", (void *)tt_AddMRUStringA },
+    TT_X(EnumMRUListA), { "#154", (void *)tt_EnumMRUListA },
+    TT_X(FindMRUStringA), { "#155", (void *)tt_FindMRUStringA },
+    TT_X(DelMRUString), { "#156", (void *)tt_DelMRUString },
+    { "#157", (void *)tt_CreateMRUListLazyA },
+    TT_X(AddMRUData), { "#167", (void *)tt_AddMRUData },
+    TT_X(FindMRUData), { "#169", (void *)tt_FindMRUData },
     TT_X(CreateMRUListW), { "#400", (void *)tt_CreateMRUListW },
     TT_X(AddMRUStringW), { "#401", (void *)tt_AddMRUStringW },
+    TT_X(FindMRUStringW), { "#402", (void *)tt_FindMRUStringW },
     TT_X(EnumMRUListW), { "#403", (void *)tt_EnumMRUListW },
+    { "#404", (void *)tt_CreateMRUListLazyW },
     TT_X(RegisterClassNameW),
     TT_X(_TrackMouseEvent), TT_X(LoadIconWithScaleDown), TT_X(LoadIconMetric), { "#380", (void *)tt_LoadIconMetric }, { "#381", (void *)tt_LoadIconWithScaleDown },
     TT_X(TaskDialogIndirect), TT_X(TaskDialog), { "#344", (void *)tt_TaskDialog }, { "#345", (void *)tt_TaskDialogIndirect })

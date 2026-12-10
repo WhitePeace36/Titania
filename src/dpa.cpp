@@ -7,6 +7,7 @@
  * Memory comes from LocalAlloc, as comctl32's own heap functions do on Windows.
  */
 #include "titania.h"
+#include "com.h"
 #include <algorithm>
 #include <limits.h>
 #include <string.h>
@@ -39,11 +40,52 @@ size_t mem_size(void *p)
     return p ? ls(p) : 0;
 }
 
+void *heap_default(void)
+{
+    typedef HANDLE (WINAPI *gph_t)(void);
+    static void *slot_; gph_t const gph = (gph_t)tt_cached_builtin(&slot_, "kernel32", "GetProcessHeap");
+    return gph();
+}
+void *heap_alloc(HANDLE h, size_t n)
+{
+    typedef void *(WINAPI *ha_t)(HANDLE, DWORD, SIZE_T);
+    static void *slot_; ha_t const ha = (ha_t)tt_cached_builtin(&slot_, "kernel32", "HeapAlloc");
+    return ha(h ? h : heap_default(), 0x00000008 /* HEAP_ZERO_MEMORY */, n);
+}
+void *heap_realloc(HANDLE h, void *p, size_t n)
+{
+    if (!p) return heap_alloc(h, n);
+    typedef void *(WINAPI *hr_t)(HANDLE, DWORD, void *, SIZE_T);
+    static void *slot_; hr_t const hr = (hr_t)tt_cached_builtin(&slot_, "kernel32", "HeapReAlloc");
+    return hr(h ? h : heap_default(), 0x00000008 /* HEAP_ZERO_MEMORY */, p, n);
+}
+void heap_free(HANDLE h, void *p)
+{
+    if (!p) return;
+    typedef BOOL (WINAPI *hf_t)(HANDLE, DWORD, void *);
+    static void *slot_; hf_t const hf = (hf_t)tt_cached_builtin(&slot_, "kernel32", "HeapFree");
+    hf(h ? h : heap_default(), 0, p);
+}
+
 struct DPA { int count; void **ptrs; HANDLE heap; int grow, max; };
 struct DSA { int count; void *data; int max, item_size, grow; };
+struct DPASTREAMINFO_ { int iPos; void *pvItem; };
+struct DPA_STREAM_HDR { DWORD dwSize; DWORD dwVersion; DWORD dwItems; };
 typedef int (WINAPI *dpa_compare_t)(void *, void *, LPARAM);
 typedef int (WINAPI *enum_t)(void *, void *);
 typedef void *(WINAPI *merge_t)(UINT, void *, void *, LPARAM);
+typedef HRESULT (WINAPI *dpa_stream_t)(DPASTREAMINFO_ *, void *, void *);
+
+struct dpa_IStream;
+struct dpa_IStreamVtbl {
+    HRESULT (WINAPI *QueryInterface)(dpa_IStream *, const void *, void **);
+    ULONG (WINAPI *AddRef)(dpa_IStream *);
+    ULONG (WINAPI *Release)(dpa_IStream *);
+    HRESULT (WINAPI *Read)(dpa_IStream *, void *, ULONG, ULONG *);
+    HRESULT (WINAPI *Write)(dpa_IStream *, const void *, ULONG, ULONG *);
+    HRESULT (WINAPI *Seek)(dpa_IStream *, int64_t, DWORD, uint64_t *);
+};
+struct dpa_IStream { const dpa_IStreamVtbl *lpVtbl; };
 
 bool dpa_reserve(DPA *d, int n)
 {
@@ -52,11 +94,11 @@ bool dpa_reserve(DPA *d, int n)
     int grow = d->grow > 0 ? d->grow : 8;
     int rem = 0, nmax = 0;
     size_t bytes = 0;
-    if (!tt::checked_add(n, grow - 1, &rem)) return false;
-    if (!tt::checked_mul(rem / grow, grow, &nmax) || nmax < n) return false;
-    if (!tt::checked_mul((size_t)nmax, sizeof(void *), &bytes)) return false;
-    void **p = (void **)mem_realloc(d->ptrs, bytes);
-    if (!p) return false;
+    if (!tt::checked_add(n, grow - 1, &rem)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    if (!tt::checked_mul(rem / grow, grow, &nmax) || nmax < n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    if (!tt::checked_mul((size_t)nmax, sizeof(void *), &bytes)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
+    void **p = (void **)heap_realloc(d->heap, d->ptrs, bytes);
+    if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     d->ptrs = p; d->max = nmax;
     return true;
 }
@@ -71,19 +113,23 @@ static WINAPI DWORD tt_GetSize(void *p) { return (DWORD)mem_size(p); }
 /* ---- DPA ---- */
 static WINAPI DPA *tt_DPA_CreateEx(int grow, HANDLE heap)
 {
-    DPA *d = (DPA *)mem_alloc(sizeof *d);
-    if (!d) return nullptr;
-    d->grow = grow > 0 ? grow : 8; d->heap = heap;
+    HANDLE h = heap ? heap : heap_default();
+    DPA *d = (DPA *)heap_alloc(h, sizeof *d);
+    if (!d) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    d->grow = grow > 0 ? grow : 8; d->heap = h;
     return d;
 }
 static WINAPI DPA *tt_DPA_Create(int grow) { return tt_DPA_CreateEx(grow, nullptr); }
-static WINAPI BOOL tt_DPA_Destroy(DPA *d) { if (!d) return TRUE; mem_free(d->ptrs); mem_free(d); return TRUE; }
+static WINAPI BOOL tt_DPA_Destroy(DPA *d) { if (!d) return TRUE; HANDLE h = d->heap; heap_free(h, d->ptrs); heap_free(h, d); return TRUE; }
 static WINAPI BOOL tt_DPA_Grow(DPA *d, int grow)
 {
     if (!d) return FALSE;
-    if (grow > 0) {
-        int g = 0;
-        d->grow = tt::checked_add(grow, 7, &g) ? std::max(8, g & ~7) : (INT_MAX & ~7);
+    if (grow > d->max) {
+        if (!dpa_reserve(d, grow)) return FALSE;
+        if (d->grow < 256) {
+            int g = d->grow * 2;
+            d->grow = g > 256 ? 256 : g;
+        }
     }
     return TRUE;
 }
@@ -188,6 +234,104 @@ static WINAPI BOOL tt_DPA_Merge(DPA *d1, DPA *d2, DWORD flags, dpa_compare_t cmp
         }
     }
     return TRUE;
+}
+
+static WINAPI HRESULT tt_DPA_LoadStream(DPA **phdpa, dpa_stream_t pfn, void *pstream, void *inst)
+{
+    if (!phdpa || !pfn || !pstream) return E_INVALIDARG;
+    if (!tt_mem_writable(phdpa, sizeof *phdpa) || !tt_mem_readable(pstream, sizeof(dpa_IStream))) return E_INVALIDARG;
+    *phdpa = nullptr;
+    dpa_IStream *stm = (dpa_IStream *)pstream;
+    if (!stm->lpVtbl || !tt_mem_readable(stm->lpVtbl, sizeof(dpa_IStreamVtbl)) ||
+        !stm->lpVtbl->Read || !stm->lpVtbl->Seek)
+        return E_INVALIDARG;
+
+    uint64_t start_pos = 0;
+    if (stm->lpVtbl->Seek(stm, 0, 1 /* STREAM_SEEK_CUR */, &start_pos) < 0) return E_FAIL;
+
+    DPA_STREAM_HDR hdr = {};
+    ULONG rd = 0;
+    HRESULT hr = stm->lpVtbl->Read(stm, &hdr, (ULONG)sizeof hdr, &rd);
+    if (hr < 0 || rd < sizeof hdr || hdr.dwSize < sizeof hdr || hdr.dwVersion != 1 || hdr.dwItems > (DWORD)INT_MAX) {
+        stm->lpVtbl->Seek(stm, (int64_t)start_pos, 0 /* STREAM_SEEK_SET */, nullptr);
+        return E_FAIL;
+    }
+
+    int init_grow = hdr.dwItems > 0 ? (int)std::min<DWORD>(hdr.dwItems, 256u) : 8;
+    DPA *d = tt_DPA_Create(init_grow);
+    if (!d) {
+        stm->lpVtbl->Seek(stm, (int64_t)start_pos, 0 /* STREAM_SEEK_SET */, nullptr);
+        return E_OUTOFMEMORY;
+    }
+    if (hdr.dwItems > 0 && !dpa_reserve(d, (int)hdr.dwItems)) {
+        tt_DPA_Destroy(d);
+        stm->lpVtbl->Seek(stm, (int64_t)start_pos, 0 /* STREAM_SEEK_SET */, nullptr);
+        return E_OUTOFMEMORY;
+    }
+
+    HRESULT res = S_OK;
+    for (DWORD i = 0; i < hdr.dwItems; i++) {
+        DPASTREAMINFO_ info = { (int)i, nullptr };
+        HRESULT cb_hr = pfn(&info, pstream, inst);
+        if (cb_hr == S_OK) {
+            d->ptrs[d->count++] = info.pvItem;
+        } else if (cb_hr == S_FALSE) {
+            res = S_FALSE;
+        } else {
+            res = S_FALSE;
+            break;
+        }
+    }
+    *phdpa = d;
+    return res;
+}
+
+static WINAPI HRESULT tt_DPA_SaveStream(DPA *d, dpa_stream_t pfn, void *pstream, void *inst)
+{
+    if (!d || !pfn || !pstream) return E_INVALIDARG;
+    if (!tt_mem_readable(pstream, sizeof(dpa_IStream))) return E_INVALIDARG;
+    dpa_IStream *stm = (dpa_IStream *)pstream;
+    if (!stm->lpVtbl || !tt_mem_readable(stm->lpVtbl, sizeof(dpa_IStreamVtbl)) ||
+        !stm->lpVtbl->Write || !stm->lpVtbl->Seek)
+        return E_INVALIDARG;
+
+    uint64_t start_pos = 0;
+    if (stm->lpVtbl->Seek(stm, 0, 1 /* STREAM_SEEK_CUR */, &start_pos) < 0) return E_FAIL;
+
+    DPA_STREAM_HDR hdr = { (DWORD)sizeof hdr, 1, (DWORD)d->count };
+    ULONG wr = 0;
+    HRESULT hr = stm->lpVtbl->Write(stm, &hdr, (ULONG)sizeof hdr, &wr);
+    if (hr < 0 || wr < sizeof hdr) {
+        stm->lpVtbl->Seek(stm, (int64_t)start_pos, 0 /* STREAM_SEEK_SET */, nullptr);
+        return E_FAIL;
+    }
+
+    HRESULT res = S_OK;
+    DWORD saved = 0;
+    for (int i = 0; i < d->count; i++) {
+        DPASTREAMINFO_ info = { i, d->ptrs[i] };
+        HRESULT cb_hr = pfn(&info, pstream, inst);
+        if (cb_hr == S_OK) {
+            saved++;
+        } else if (cb_hr == S_FALSE) {
+            res = S_FALSE;
+        } else {
+            res = S_FALSE;
+            break;
+        }
+    }
+
+    uint64_t end_pos = 0;
+    if (stm->lpVtbl->Seek(stm, 0, 1 /* STREAM_SEEK_CUR */, &end_pos) < 0) return E_FAIL;
+    hdr.dwSize = end_pos >= start_pos ? (DWORD)(end_pos - start_pos) : (DWORD)sizeof hdr;
+    hdr.dwVersion = 1;
+    hdr.dwItems = saved;
+    if (stm->lpVtbl->Seek(stm, (int64_t)start_pos, 0 /* STREAM_SEEK_SET */, nullptr) < 0) return E_FAIL;
+    wr = 0;
+    hr = stm->lpVtbl->Write(stm, &hdr, (ULONG)sizeof hdr, &wr);
+    stm->lpVtbl->Seek(stm, (int64_t)end_pos, 0 /* STREAM_SEEK_SET */, nullptr);
+    if (hr < 0 || wr < sizeof hdr) return E_FAIL;
+    return res;
 }
 
 /* ---- DSA ---- */
@@ -329,7 +473,8 @@ TT_EXPORTS("comctl32", comctl32_dpa,
     { "#74", (void *)tt_GetSize },
     TT_X(DPA_Create), TT_X(DPA_CreateEx), TT_X(DPA_Destroy), TT_X(DPA_Grow), TT_X(DPA_Clone), TT_X(DPA_GetPtr), TT_X(DPA_GetPtrIndex),
     TT_X(DPA_InsertPtr), TT_X(DPA_SetPtr), TT_X(DPA_DeletePtr), TT_X(DPA_DeleteAllPtrs), TT_X(DPA_Sort), TT_X(DPA_Search), TT_X(DPA_EnumCallback),
-    TT_X(DPA_DestroyCallback), TT_X(DPA_GetSize), TT_X(DPA_Merge),
+    TT_X(DPA_DestroyCallback), TT_X(DPA_GetSize), TT_X(DPA_Merge), TT_X(DPA_LoadStream), TT_X(DPA_SaveStream),
+    { "#9", (void *)tt_DPA_LoadStream }, { "#10", (void *)tt_DPA_SaveStream }, { "#11", (void *)tt_DPA_Merge },
     { "#328", (void *)tt_DPA_Create }, { "#329", (void *)tt_DPA_Destroy }, { "#330", (void *)tt_DPA_Grow }, { "#331", (void *)tt_DPA_Clone },
     { "#332", (void *)tt_DPA_GetPtr }, { "#333", (void *)tt_DPA_GetPtrIndex }, { "#334", (void *)tt_DPA_InsertPtr }, { "#335", (void *)tt_DPA_SetPtr },
     { "#336", (void *)tt_DPA_DeletePtr }, { "#337", (void *)tt_DPA_DeleteAllPtrs }, { "#338", (void *)tt_DPA_Sort }, { "#339", (void *)tt_DPA_Search },
