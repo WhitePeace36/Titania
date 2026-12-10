@@ -209,6 +209,47 @@ static WINAPI HGDIOBJ tt_CreatePatternBrush(HGDIOBJ hb)
     } else bitmap_to32(b, 0, 0, b->w, b->h, br->pattern.data(), b->w);
     return gdi_add(br);
 }
+static bool dib_packed_fits(const void *p, size_t avail, UINT usage)
+{
+    if (!p || usage > 1 || avail < 12) return false;
+    DWORD bsz = 0;
+    memcpy(&bsz, p, sizeof bsz);
+    long long w, h; unsigned planes, bpp, comp = 0, clr = 0;
+    bool core = false;
+    if (bsz == 12) {
+        WORD c[4];
+        memcpy(c, (const uint8_t *)p + 4, sizeof c);
+        w = c[0]; h = c[1]; planes = c[2]; bpp = c[3];
+        core = true;
+    } else if (bsz >= 40) {
+        if (bsz > avail) return false;
+        BIH hdr;
+        memcpy(&hdr, p, sizeof hdr);
+        w = hdr.biWidth; h = hdr.biHeight; planes = hdr.biPlanes; bpp = hdr.biBitCount;
+        comp = hdr.biCompression; clr = hdr.biClrUsed;
+    } else return false;
+    if (w <= 0 || !h || !planes || !bpp) return false;
+    if (bpp == 1 || bpp == 4 || bpp == 8 || bpp == 24) { if (comp != 0) return false; }
+    else if (bpp == 16 || bpp == 32) { if (comp != 0 && comp != 3 && comp != 6) return false; }
+    else return false;
+    long long ah = h < 0 ? -h : h;
+    unsigned long long stride = ((unsigned long long)w * bpp + 31) / 32 * 4;
+    if ((unsigned long long)w * bpp > 0xFFFFFFFFull || stride > (unsigned long long)INT32_MAX ||
+        stride * (unsigned long long)ah > (unsigned long long)INT32_MAX) return false;
+    size_t table = core ? 12 : std::max<size_t>(bsz, comp == 6 ? 56 : comp == 3 ? 52 : 40);
+    if (table > avail) return false;
+    size_t pal_bytes = 0;
+    if (bpp <= 8) {
+        unsigned max_c = 1u << bpp;
+        unsigned colors = clr ? std::min<unsigned>(clr, max_c) : max_c;
+        size_t entry = usage == 1 ? 2 : core ? 3 : 4;
+        pal_bytes = (size_t)colors * entry;
+    }
+    if (pal_bytes > avail - table) return false;
+    size_t info_size = table + pal_bytes;
+    unsigned long long bits_bytes = stride * (unsigned long long)ah;
+    return bits_bytes <= (unsigned long long)(avail - info_size);
+}
 static WINAPI HGDIOBJ tt_CreateBrushIndirect(const LOGBRUSH_ *lb)
 {
     if (!lb) return nullptr;
@@ -221,7 +262,13 @@ static WINAPI HGDIOBJ tt_CreateBrushIndirect(const LOGBRUSH_ *lb)
         /* (bug: the handle was used as the pointer, which only a GMEM_FIXED one is) */
         void *g = (void *)lb->lbHatch, *p = tt_global_lock(g);
         if (!p) return nullptr;
-        HGDIOBJ br = tt_CreateDIBPatternBrushPt(p, lb->lbColor & 0xFFFF);
+        size_t gsz = 0;
+        UINT usage = lb->lbColor & 0xFFFF;
+        HGDIOBJ br = nullptr;
+        if (tt_global_size(g, &gsz) && dib_packed_fits(p, gsz, usage))
+            br = tt_CreateDIBPatternBrushPt(p, usage);
+        else
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
         tt_global_unlock(g);
         return br;
     }

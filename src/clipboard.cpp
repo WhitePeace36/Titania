@@ -77,7 +77,8 @@ HANDLE global_from(const void *p, size_t n)
     HANDLE g = global_alloc(n);
     void *d = g ? global_lock(g) : nullptr;
     if (!d) { global_free(g); return nullptr; }
-    memcpy(d, p, n);
+    if (global_size(g) < n) { global_unlock(g); global_free(g); return nullptr; }
+    if (n) memcpy(d, p, n);
     global_unlock(g);
     return g;
 }

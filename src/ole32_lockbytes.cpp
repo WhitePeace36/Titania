@@ -69,9 +69,15 @@ struct HGlobalLockBytes final : ILockBytes_ {
         if (!buf) return STG_E_INVALIDPOINTER_;
         tt::ScopedLock l(lock);
         if (off >= size || !n) return S_OK;
-        ULONG r = (ULONG)(size - off < n ? size - off : n);
         BYTE *p = (BYTE *)tt_global_lock(hg);
         if (!p) return STG_E_INVALIDFUNCTION_;   /* the handle was freed behind its back */
+        size_t actual = 0;
+        if (!tt_global_size(hg, &actual) || off >= actual) {
+            tt_global_unlock(hg);
+            return S_OK;
+        }
+        uint64_t bound = size < actual ? size : actual;
+        ULONG r = (ULONG)(bound - off < n ? bound - off : n);
         memcpy(buf, p + off, r);
         tt_global_unlock(hg);
         if (got) *got = r;
@@ -85,16 +91,35 @@ struct HGlobalLockBytes final : ILockBytes_ {
         if (!n) return S_OK;
         tt::ScopedLock l(lock);
         if (off + n < off) return STG_E_MEDIUMFULL_;
-        if (off + n > size) {
-            uint64_t old = size;
-            if (HRESULT hr = resize(off + n)) return hr;
+        size_t actual = 0;
+        if (!tt_global_size(hg, &actual)) return STG_E_MEDIUMFULL_;
+        uint64_t cur = size < actual ? size : actual;
+        if (off + n > cur) {
+            uint64_t old = cur;
+            if (off + n > size) {
+                if (HRESULT hr = resize(off + n)) return hr;
+            } else {
+                void *h = tt_global_realloc(hg, (size_t)(off + n), 0x0002 /* GMEM_MOVEABLE */);
+                if (!h) return STG_E_MEDIUMFULL_;
+                hg = h;
+            }
             if (off > old) {   /* the gap between the old end and the write reads as zeros */
                 BYTE *p = (BYTE *)tt_global_lock(hg);
-                if (p) { memset(p + old, 0, (size_t)(off - old)); tt_global_unlock(hg); }
+                if (p) {
+                    size_t gap_sz = 0;
+                    if (tt_global_size(hg, &gap_sz) && off <= gap_sz)
+                        memset(p + old, 0, (size_t)(off - old));
+                    tt_global_unlock(hg);
+                }
             }
         }
         BYTE *p = (BYTE *)tt_global_lock(hg);
         if (!p) return STG_E_MEDIUMFULL_;
+        actual = 0;
+        if (!tt_global_size(hg, &actual) || off > actual || n > actual - off) {
+            tt_global_unlock(hg);
+            return STG_E_MEDIUMFULL_;
+        }
         memcpy(p + off, buf, n);
         tt_global_unlock(hg);
         if (put) *put = n;

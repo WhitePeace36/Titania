@@ -1618,8 +1618,11 @@ static HANDLE begin_update_resource_impl(const std::u16string &wpath, BOOL delet
     size_t name_bytes = (wpath.size() + 1) * sizeof(char16_t);
     ctx->hglobal = tt_global_alloc(0x42 /* GHND */, 7 * sizeof(void *));
     ctx->hname = tt_global_alloc(0x42 /* GHND */, name_bytes);
-    void **slots = ctx->hglobal ? (void **)tt_global_lock(ctx->hglobal) : nullptr;
-    void *name = ctx->hname ? tt_global_lock(ctx->hname) : nullptr;
+    size_t hg_sz = 0, hn_sz = 0;
+    void **slots = (ctx->hglobal && tt_global_size(ctx->hglobal, &hg_sz) && hg_sz >= 7 * sizeof(void *))
+        ? (void **)tt_global_lock(ctx->hglobal) : nullptr;
+    void *name = (ctx->hname && tt_global_size(ctx->hname, &hn_sz) && hn_sz >= name_bytes)
+        ? tt_global_lock(ctx->hname) : nullptr;
     if (slots) { slots[0] = ctx; slots[6] = ctx->hname; }
     if (slots && name) memcpy(name, wpath.c_str(), name_bytes);
     if (name) tt_global_unlock(ctx->hname);

@@ -352,6 +352,12 @@ static HRESULT os_to_medium(OLESTREAM_ *os, DWORD size, STGMEDIUM_ *med)
     void *h = tt_global_alloc(0x0002 /* GMEM_MOVEABLE */, size);
     BYTE *p = h ? (BYTE *)tt_global_lock(h) : nullptr;
     if (!p) { if (h) tt_global_free(h); return E_OUTOFMEMORY; }
+    size_t hsz = 0;
+    if (!tt_global_size(h, &hsz) || hsz < size) {
+        tt_global_unlock(h);
+        tt_global_free(h);
+        return E_OUTOFMEMORY;
+    }
     bool ok = !size || os_get(os, p, size);
     tt_global_unlock(h);
     if (!ok) { tt_global_free(h); return CONVERT10_E_OLESTREAM_GET_; }
