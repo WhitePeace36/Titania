@@ -41,6 +41,8 @@ def scan(path, demangle):
             if not m:
                 continue
             op, arg = m.group(2), m.group(3).strip()
+            if op in ('endbr32', 'endbr64', 'nop', 'nopl', 'nopw', 'data16'):
+                continue
             if op in ('ret', 'retl', 'retw'):
                 cur[1].add(int(arg[1:], 16) if arg.startswith('$') else 0)
             elif op == 'jmp':
@@ -99,21 +101,51 @@ def pe_exports(path):
     return r, fwd
 
 
+_C_COMMENT_OR_STR_RE = re.compile(
+    r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+    re.DOTALL,
+)
+
+
+def _strip_comments(text):
+    def _repl(m):
+        s = m.group(0)
+        if s[0] != '/':
+            return s
+        return ' ' * len(s) if s[1] == '/' or '\n' not in s else '\n'.join(' ' * len(p) for p in s.split('\n'))
+    return _C_COMMENT_OR_STR_RE.sub(_repl, text)
+
+
 def export_tables(src):
     """{dll base name: {export name: function name}} from the TT_EXPORTS tables"""
     tabs = defaultdict(dict)
     xre = re.compile(r'TT_X\((\w+)\)|\{\s*"([^"]+)"\s*,\s*(?:\(\s*void\s*\*\s*\))?\s*&?\s*([A-Za-z_][\w:]*)\s*\}')
     for fn in sorted(glob.glob(os.path.join(src, '*.cpp'))):
-        text = open(fn, encoding='utf-8', errors='replace').read()
+        text = _strip_comments(open(fn, encoding='utf-8', errors='replace').read())
         macros = dict(re.findall(r'#define\s+(\w+)\s+"([^"]+)"', text))
         for m in re.finditer(r'TT_EXPORTS\(\s*("([^"]+)"|(\w+))\s*,', text):
             dll = m.group(2) or macros.get(m.group(3))
             if not dll:
                 continue
             i, depth = m.end(), 1
-            # the table ends at TT_EXPORTS's closing parenthesis
+            in_str, esc = '', False
+            # the table ends at TT_EXPORTS's closing parenthesis (ignoring string/char literals)
             while i < len(text) and depth:
-                depth += {'(': 1, ')': -1}.get(text[i], 0)
+                ch = text[i]
+                if in_str:
+                    if esc:
+                        esc = False
+                    elif ch == '\\':
+                        esc = True
+                    elif ch == in_str:
+                        in_str = ''
+                else:
+                    if ch in ('"', "'"):
+                        in_str = ch
+                    elif ch == '(':
+                        depth += 1
+                    elif ch == ')':
+                        depth -= 1
                 i += 1
             t = tabs[re.sub(r'\.dll$', '', dll.lower())]
             for x in xre.finditer(text, m.end(), i):
@@ -137,9 +169,17 @@ def main():
     T = scan(tit, True)
     tfun = {}
     for name, f in T.items():
-        m = re.match(r'(?:[\w:]+::)?(\w+)(?:\(|$)', name)
-        if m and '[clone' not in name and ')::' not in name:
-            tfun.setdefault(m.group(1), f)
+        if '[clone' in name:
+            continue
+        cleaned = name.replace('(anonymous namespace)::', '')
+        head = cleaned.split('(', 1)[0]
+        if ')' in head:
+            continue
+        m = re.match(r'^((?:[A-Za-z_]\w*::)*([A-Za-z_]\w*))$', head)
+        if m:
+            qual, bare = m.group(1), m.group(2)
+            tfun.setdefault(qual, f)
+            tfun.setdefault(bare, f)
     tby = {f[0]: f for f in T.values()}
     dlls = want or sorted(n for n in (os.path.basename(p)[:-4].lower() for p in glob.glob(os.path.join(wdir, '*.dll')))
                           if n in tabs or n.startswith('api-ms-') or n == 'kernelbase')

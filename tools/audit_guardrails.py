@@ -397,7 +397,7 @@ def _line_no(text: str, pos: int) -> int:
 
 
 _FUNC_HEADER_RE = re.compile(
-    r'^\s*(?:(?:static|inline|extern(?:\s+"C")?|virtual|constexpr|WINAPI|TT_NOSP|'
+    r'^\s*(?:(?:static|inline|extern(?:\s+"[ C]")?|virtual|constexpr|WINAPI|TT_NOSP|'
     r'__attribute__\s*\(\((?:[^()]|\([^()]*\))*\)\)|\[\[[^\]]*\]\])\s+)*'
     r'(?:[\w:*&<>]+\s+)+[*&]*([A-Za-z_~][\w:~]*)\s*\([^;{}]*\)\s*(?:const\s*)?(?:override\s*)?(?:final\s*)?(?:noexcept\s*)?\{',
     re.MULTILINE,
@@ -409,7 +409,7 @@ def find_enclosing_function(code: str, pos: int) -> Tuple[str, int]:
     # Check if inside a #define macro continuation block first
     line_start = code.rfind("\n", 0, pos) + 1
     scan_start = max(0, line_start - 2000)
-    lines_before = code[scan_start:pos].splitlines()
+    lines_before = code[scan_start:pos].splitlines(keepends=True)
     if lines_before:
         # Walk backwards through backslash-continued lines
         idx = len(lines_before) - 1
@@ -417,7 +417,8 @@ def find_enclosing_function(code: str, pos: int) -> Tuple[str, int]:
             idx -= 1
         m_mac = re.match(r"^\s*#\s*define\s+([A-Za-z_]\w*)", lines_before[idx])
         if m_mac:
-            return m_mac.group(1), scan_start
+            macro_pos = scan_start + sum(len(l) for l in lines_before[:idx])
+            return m_mac.group(1), macro_pos
 
     # Walk backwards to find the nearest top-level / class-level function opening brace
     # whose brace depth wraps `pos`.
@@ -569,6 +570,7 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
 
     all_objs = sorted(set(XMM_ENFORCED.keys()) | {o for o, _ in XMM_PENDING_BASELINE.keys()})
     env = dict(os.environ, LC_ALL="C")
+    disassembled_objs = 0
 
     for obj_name in all_objs:
         obj_path = os.path.join(obj_dir, obj_name)
@@ -598,6 +600,7 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
                 message=f"objdump failed on {obj_path}: {proc.stderr.strip()}",
             ))
             continue
+        disassembled_objs += 1
 
         # Parse .text functions -> (xmm_spill_count, has_stack_chk)
         # Also track standalone TT_COLD_FN functions in .text.unlikely (excluding .cold fragments)
@@ -714,6 +717,14 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
             else:
                 notes.append(f"xmm-spills-and-canary: `{obj_name}:{sym}` now has 0 spills & 0 canary (ready to promote from baseline to XMM_ENFORCED!)")
 
+    if explicit_obj and disassembled_objs == 0 and not any(f.key.endswith(":objdump-failed") for f in findings):
+        findings.append(Finding(
+            check="xmm-spills-and-canary",
+            path=obj_dir,
+            line=0,
+            key="no-x86_64-objs",
+            message=f"--obj `{obj_dir}` contained 0 valid x86_64 .o files to inspect",
+        ))
     return findings, notes
 
 
@@ -777,7 +788,7 @@ _SKIP_FUNC_NAMES = frozenset((
 ))
 
 _FUNC_DEF_RE = re.compile(
-    r'^[ \t]*(?:(?:extern[ \t]+"C"|__attribute__[ \t]*\(\((?:[^()]|\([^()]*\))*\)\)|'
+    r'^[ \t]*(?:(?:extern[ \t]+"[ C]"|__attribute__[ \t]*\(\((?:[^()]|\([^()]*\))*\)\)|'
     r'\[\[[^\]]*\]\]|[\w:*&<>]+)(?:[ \t]+(?:\n[ \t]*)?|\n[ \t]*))+[*&]*([A-Za-z_~][\w:~]*)[ \t]*\(([^;{}]*)\)'
     r'(?:[ \t]*(?:const|override|final|noexcept))*\s*\{',
     re.MULTILINE,
@@ -1124,12 +1135,18 @@ def check_inline_asm_call(files: Sequence[Tuple[str, str]], cache: CodeCache) ->
 
             line = _line_no(code, m.start())
             enclosing, func_start = find_enclosing_function(code, m.start())
-            # Inspect function header & any preceding attribute lines without crossing a prior `}` or `;`
-            prev_brace = code.rfind("}", 0, func_start)
-            prev_semi = code.rfind(";", 0, func_start)
-            hdr_floor = max(prev_brace, prev_semi) + 1
-            hdr_start = max(hdr_floor, func_start - 400)
-            hdr_text = code[hdr_start:m.start()]
+            is_macro = bool(re.match(r"^\s*#\s*define\b", code[func_start:func_start + 32]))
+            if is_macro:
+                hdr_text = code[func_start:m.start()]
+            else:
+                # Inspect function header & preceding attribute lines up to '{' without crossing a prior `}` or `;`
+                prev_brace = code.rfind("}", 0, func_start)
+                prev_semi = code.rfind(";", 0, func_start)
+                hdr_floor = max(prev_brace, prev_semi) + 1
+                hdr_start = max(hdr_floor, func_start - 400)
+                brace_pos = code.find("{", func_start, m.start())
+                hdr_end = brace_pos if brace_pos >= 0 else m.start()
+                hdr_text = code[hdr_start:hdr_end]
             has_mem = bool(re.search(r'"\s*memory\s*"', clobber_part))
             has_noinline = "noinline" in hdr_text
             has_noipa = "noipa" in hdr_text
@@ -1264,7 +1281,7 @@ NO_ALLOC_FUNCTIONS: Dict[str, Set[str]] = {
         "tt_SetEvent", "tt_ResetEvent", "tt_ReleaseMutex", "tt_ReleaseSemaphore",
     },
     "src/xaudio2.cpp": {
-        "adpcm_decode", "run_filter", "Engine::apply_fx", "Engine::mix_to_sends",
+        "adpcm_decode", "run_filter", "Engine::apply_fx", "Engine::mix_to_sends_unlocked",
         "Engine::process_source", "Engine::process_mix", "Engine::process_pass",
     },
     "src/xaudio2_fx.cpp": {
@@ -1281,7 +1298,11 @@ _STD_FUNCTION_RE = re.compile(r"\bstd::function\s*<")
 _LOCAL_VECTOR_RE = re.compile(r"\bstd::vector\s*<[^;{}()<>]+>\s+(?![*&])[A-Za-z_]\w*")
 
 
-def check_hot_path_alloc_or_lookup(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+def check_hot_path_alloc_or_lookup(
+    files: Sequence[Tuple[str, str]],
+    cache: "CodeCache",
+    allow_missing: bool = False,
+) -> List[Finding]:
     findings: List[Finding] = []
     for rel, _ in files:
         in_lookup = rel in HOT_LOOKUP_FILES
@@ -1307,7 +1328,13 @@ def check_hot_path_alloc_or_lookup(files: Sequence[Tuple[str, str]], cache: "Cod
         # (7b) Heap allocations in sync.cpp fast paths & XAudio2 DSP audio-thread functions
         if targets:
             code_nostr = cache.stripped_no_strings(rel)
+            matched_targets: Set[str] = set()
             for fname, start_line, body in extract_function_bodies(code_nostr, targets):
+                if fname in targets:
+                    matched_targets.add(fname)
+                bare = fname.split("::")[-1]
+                if bare in targets:
+                    matched_targets.add(bare)
                 for pat, label in (
                     (_HEAP_NEW_RE, "operator new"),
                     (_STD_FUNCTION_RE, "std::function"),
@@ -1322,6 +1349,15 @@ def check_hot_path_alloc_or_lookup(files: Sequence[Tuple[str, str]], cache: "Cod
                             key=f"{fname}:{label}",
                             message=f"in hot/DSP function `{fname}`: `{label}` allocates on fast/audio path",
                         ))
+            if not allow_missing:
+                for missing_t in sorted(targets - matched_targets):
+                    findings.append(Finding(
+                        check="hot-path-alloc-or-lookup",
+                        path=rel,
+                        line=0,
+                        key=f"{missing_t}:missing",
+                        message=f"enforced no-alloc target `{missing_t}` not found in `{rel}` (renamed or removed?)",
+                    ))
     return findings
 
 
@@ -2079,8 +2115,8 @@ def _iter_under_lock(body: str, tok_re: re.Pattern):
     depth = 0
     # Each entry: [decl_depth, var_name, unlocked_at_depth_or_None]
     scoped: List[List[object]] = []
-    mutex_lock_depth: Optional[int] = None
-    mutex_unlock_depth: Optional[int] = None
+    # Stack of [lock_depth, mutex_arg, unlocked_at_depth_or_None] for nested pthread_mutex_lock/unlock
+    mutex_locks: List[List[object]] = []
     for tm in tok_re.finditer(body):
         tok = tm.group(0)
         if tok == "{":
@@ -2090,12 +2126,18 @@ def _iter_under_lock(body: str, tok_re: re.Pattern):
             for s in scoped:
                 if s[2] is not None and int(s[2]) >= depth:
                     s[2] = None
-            if mutex_unlock_depth is not None and mutex_unlock_depth >= depth:
-                if mutex_lock_depth is not None and mutex_lock_depth < mutex_unlock_depth:
-                    mutex_unlock_depth = None
+            kept: List[List[object]] = []
+            for ml in mutex_locks:
+                ld = int(ml[0])
+                ud = int(ml[2]) if ml[2] is not None else None
+                if ud is not None and ud >= depth:
+                    if ld < ud:
+                        ml[2] = None
+                        kept.append(ml)
+                    # else locked and unlocked within this closing block: drop
                 else:
-                    mutex_lock_depth = None
-                    mutex_unlock_depth = None
+                    kept.append(ml)
+            mutex_locks = kept
             depth -= 1
         elif tm.group(1):
             scoped.append([depth, tm.group(1), None])
@@ -2106,17 +2148,35 @@ def _iter_under_lock(body: str, tok_re: re.Pattern):
                     s[2] = depth if op == "unlock" else None
                     break
         elif tm.group(4):
+            rp = body.find(")", tm.end())
+            marg = re.sub(r"\s+", "", body[tm.end():rp]) if rp >= tm.end() else ""
             if tm.group(4) == "lock":
-                if mutex_lock_depth is None or mutex_unlock_depth is not None:
-                    mutex_lock_depth = depth
-                else:
-                    mutex_lock_depth = min(mutex_lock_depth, depth)
-                mutex_unlock_depth = None
+                found = False
+                for ml in reversed(mutex_locks):
+                    if ml[1] == marg:
+                        ml[2] = None
+                        found = True
+                        break
+                if not found:
+                    mutex_locks.append([depth, marg, None])
             else:
-                if mutex_lock_depth is not None and mutex_unlock_depth is None:
-                    mutex_unlock_depth = depth
+                idx_hit = -1
+                for idx_ml in range(len(mutex_locks) - 1, -1, -1):
+                    if mutex_locks[idx_ml][1] == marg and mutex_locks[idx_ml][2] is None:
+                        idx_hit = idx_ml
+                        break
+                if idx_hit < 0:
+                    for idx_ml in range(len(mutex_locks) - 1, -1, -1):
+                        if mutex_locks[idx_ml][2] is None:
+                            idx_hit = idx_ml
+                            break
+                if idx_hit >= 0:
+                    if int(mutex_locks[idx_hit][0]) >= depth:
+                        mutex_locks.pop(idx_hit)
+                    else:
+                        mutex_locks[idx_hit][2] = depth
         else:
-            mutex_held = mutex_lock_depth is not None and mutex_unlock_depth is None
+            mutex_held = any(ml[2] is None for ml in mutex_locks)
             if mutex_held or any(s[2] is None for s in scoped):
                 yield tm
 
@@ -2271,7 +2331,10 @@ def check_extern_c_braceless_trap(files: Sequence[Tuple[str, str]], cache: "Code
                     continue
                 if s.startswith("#") or "{" in s or "}" in s:
                     break
-                if not buf and re.match(r'^(?:typedef|struct|class|enum|union|using|namespace|template)\b', s):
+                if not buf and (
+                    re.match(r'^(?:typedef|using|namespace|template)\b', s)
+                    or (re.match(r'^(?:struct|class|enum|union)\b', s) and "(" not in s)
+                ):
                     break
                 buf = (buf + " " + s).strip()
                 if ";" in buf:
@@ -4411,6 +4474,7 @@ def run_audit(
     obj_dir: Optional[str],
     explicit_obj: bool,
     apply_baseline: bool = True,
+    allow_missing_targets: bool = False,
 ) -> Tuple[List[Finding], List[Finding], List[Tuple[str, str, str]], List[str]]:
     files = collect_source_files(root)
     cache = CodeCache(files)
@@ -4428,7 +4492,7 @@ def run_audit(
     all_findings.extend(check_inline_asm_call(files, cache))
     all_findings.extend(check_raw_wndproc_compare(files, cache))
     all_findings.extend(check_sizeof_type_discrim(files, cache))
-    all_findings.extend(check_hot_path_alloc_or_lookup(files, cache))
+    all_findings.extend(check_hot_path_alloc_or_lookup(files, cache, allow_missing=allow_missing_targets))
     all_findings.extend(check_exports_and_loader(files, cache))
     all_findings.extend(check_no_win_linux_sched(files, cache))
     all_findings.extend(check_anon_ns_com_interface(files, cache))
@@ -4871,7 +4935,7 @@ def run_self_test() -> int:
                'TT_EXPORTS("user32", good_c33_u32, { "wsprintfA", (void *)good_varargs_export })\n'
                'TT_EXPORTS("msvcrt", good_c33_crt, { "crt_only_export", (void *)crt_only_export })\n')
 
-        v, _, _, _ = run_audit(clean_root, None, False, apply_baseline=False)
+        v, _, _, _ = run_audit(clean_root, None, False, apply_baseline=False, allow_missing_targets=True)
         expect(len(v) == 0, f"clean synthetic tree (incl. M4 string literal & H3 dual-clock RT wait) has 0 findings (got {len(v)}: {[f.check for f in v]})")
 
         # 2. Violation per static check (checks 2..8 + H1/H2/H3/M2/M3/L3/L4 regressions)
@@ -5286,7 +5350,7 @@ def run_self_test() -> int:
                '}\n'
                'TT_EXPORTS("kernel32", bad_c33_tab, TT_X(MissingWinapiExport))\n')
 
-        bv, _, _, _ = run_audit(bad_root, None, False, apply_baseline=False)
+        bv, _, _, _ = run_audit(bad_root, None, False, apply_baseline=False, allow_missing_targets=True)
         by_check: Dict[str, List[Finding]] = {}
         for f in bv:
             by_check.setdefault(f.check, []).append(f)
@@ -5557,7 +5621,7 @@ def run_self_test() -> int:
                 "src/base_case.cpp": ["fn_baselined", "fn_stale_gone"],
             },
         }))
-        bv1, bb1, bs1, _ = run_audit(base_root, None, False, apply_baseline=True)
+        bv1, bb1, bs1, _ = run_audit(base_root, None, False, apply_baseline=True, allow_missing_targets=True)
         expect(
             len(bv1) == 1 and bv1[0].key == "fn_new"
             and len(bb1) == 1 and bb1[0].key == "fn_baselined"
@@ -5572,7 +5636,7 @@ def run_self_test() -> int:
                '    void *p = GlobalLock(h);\n'
                '    if (p) memcpy(dst, p, 16);\n'
                '}\n')
-        bv2, bb2, bs2, _ = run_audit(base_root, None, False, apply_baseline=True)
+        bv2, bb2, bs2, _ = run_audit(base_root, None, False, apply_baseline=True, allow_missing_targets=True)
         expect(
             len(bv2) == 0 and len(bb2) == 1 and bb2[0].key == "fn_baselined"
             and ("globallock-bounds", "src/base_case.cpp", "fn_stale_gone") in bs2,
@@ -5627,6 +5691,81 @@ def run_self_test() -> int:
                 print(f"  [SKIP] check 1 synthetic compile failed: {p.stderr.strip()}")
         else:
             print("  [SKIP] check 1 synthetic ELF test (gcc/objdump unavailable)")
+
+        # 4. Regression tests for Wave 665 tool fixes (#2, #7, #8, #9, #10, #11)
+        reg_root = os.path.join(tmp, "reg665")
+        # (#2) extern "C" functions must be visible to CodeCache.functions() and Checks 10-39
+        _write(reg_root, "src/reg_extern_c.cpp",
+               'extern "C" HRESULT WINAPI tt_ExtCRefGuid(const GUID &iid) {\n'
+               '    return iid.Data1 == 0 ? S_OK : E_FAIL;\n'
+               '}\n'
+               'TT_EXPORTS("regextc", regextc_tab, TT_X(ExtCRefGuid))\n')
+        # (#7) Engine::mix_to_sends_unlocked enforced + missing NO_ALLOC_FUNCTIONS target reported
+        _write(reg_root, "src/xaudio2.cpp",
+               'void Engine::mix_to_sends_unlocked(Voice *v) {\n'
+               '    int *p = new int;\n'
+               '    (void)v; (void)p;\n'
+               '}\n')
+        # (#8) #define macro offset does not inherit prior #define attributes; Check 4 slices up to '{'
+        _write(reg_root, "include/reg_asm.h",
+               '#define PRIOR_FN __attribute__((noinline))\n'
+               '#define MY_CALL(fn) ({ \\\n'
+               '    __asm__ volatile("call *%0" :: "r"(fn) : "memory"); })\n'
+               'static void body_bleed_fn(void *fn) {\n'
+               '    int noinline_var = 0, noipa_var = 0; (void)noinline_var; (void)noipa_var;\n'
+               '    __asm__ volatile("call *%0" :: "r"(fn) : "memory");\n'
+               '}\n')
+        # (#9) nested pthread_mutex_lock/unlock keeps outer lock held
+        _write(reg_root, "src/reg_nested_lock.cpp",
+               'static void nested_lock_rel(pthread_mutex_t *m1, pthread_mutex_t *m2, tt::IUnknown *u) {\n'
+               '    pthread_mutex_lock(m1);\n'
+               '    { pthread_mutex_lock(m2); pthread_mutex_unlock(m2); }\n'
+               '    u->Release();\n'
+               '    pthread_mutex_unlock(m1);\n'
+               '}\n')
+        # (#10) Check 18 catches braceless extern "C" before struct/enum-returning prototypes
+        _write(reg_root, "include/reg_extc_struct.h",
+               '#ifdef __cplusplus\nextern "C"\n#endif\n'
+               'struct Foo *make_foo(int a);\n'
+               'struct Foo *make_bar(int b);\n')
+        reg_files = collect_source_files(reg_root)
+        reg_cache = CodeCache(reg_files)
+        r_c11 = check_refguid_null_ub(reg_files, reg_cache)
+        expect(
+            any(f.path == "src/reg_extern_c.cpp" and "tt_ExtCRefGuid" in f.key for f in r_c11),
+            f"regression #2: extern \"C\" function visible to Check 11 (got: {[f.key for f in r_c11]})",
+        )
+        r_c7 = check_hot_path_alloc_or_lookup(reg_files, reg_cache, allow_missing=False)
+        expect(
+            any(f.key == "Engine::mix_to_sends_unlocked:operator new" for f in r_c7)
+            and any(f.key == "adpcm_decode:missing" for f in r_c7),
+            f"regression #7: mix_to_sends_unlocked checked & missing NO_ALLOC targets reported (got: {[f.key for f in r_c7]})",
+        )
+        r_c4 = check_inline_asm_call(reg_files, reg_cache)
+        c4_mac = [f for f in r_c4 if f.key == "MY_CALL"]
+        c4_fn = [f for f in r_c4 if f.key == "body_bleed_fn"]
+        expect(
+            len(c4_mac) == 1 and "noinline" in c4_mac[0].message and "noipa" in c4_mac[0].message
+            and len(c4_fn) == 1 and "noinline" in c4_fn[0].message and "noipa" in c4_fn[0].message,
+            f"regression #8: macro offset & Check 4 header-only scan (got: {[(f.key, f.message) for f in r_c4]})",
+        )
+        r_c15 = check_com_release_under_lock(reg_files, reg_cache)
+        expect(
+            any(f.path == "src/reg_nested_lock.cpp" and "nested_lock_rel" in f.key for f in r_c15),
+            f"regression #9: nested pthread_mutex_lock/unlock preserves outer lock (got: {[f.key for f in r_c15]})",
+        )
+        r_c18 = check_extern_c_braceless_trap(reg_files, reg_cache)
+        expect(
+            any(f.path == "include/reg_extc_struct.h" and f.key == "make_bar" for f in r_c18),
+            f"regression #10: Check 18 catches struct-returning prototypes after braceless extern \"C\" (got: {[f.key for f in r_c18]})",
+        )
+        empty_obj = os.path.join(tmp, "empty_obj")
+        os.makedirs(empty_obj, exist_ok=True)
+        r_c1_empty, _ = check_xmm_and_canary(empty_obj, explicit_obj=True)
+        expect(
+            any(f.key == "no-x86_64-objs" for f in r_c1_empty),
+            f"regression #11: explicit --obj with 0 x86_64 .o emits Finding (got: {[f.key for f in r_c1_empty]})",
+        )
 
     if failures:
         print(f"SELF-TEST FAILED ({len(failures)} failure(s))")

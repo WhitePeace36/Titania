@@ -459,6 +459,24 @@ def _parse_int(val: str):
             return None
 
 
+_C_COMMENT_OR_STR_RE = re.compile(
+    r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+    re.DOTALL,
+)
+
+
+def _strip_c_comments(text: str) -> str:
+    """Strip C/C++ comments while preserving string/char literals and line numbers."""
+    def _repl(m):
+        s = m.group(0)
+        if s[0] != '/':
+            return s
+        if s[1] == '/' or '\n' not in s:
+            return ' ' * len(s)
+        return '\n'.join(' ' * len(p) for p in s.split('\n'))
+    return _C_COMMENT_OR_STR_RE.sub(_repl, text)
+
+
 def _detect_source_pack_map(src_dir: str, inc_dir: str):
     """Build {rel_path: [(line_no, pack_state), ...]} for #pragma pack and __attribute__((packed))."""
     pack_by_file = {}
@@ -469,10 +487,11 @@ def _detect_source_pack_map(src_dir: str, inc_dir: str):
         + glob.glob(os.path.join(inc_dir, '*.h'))
     )
     root = os.path.abspath(os.path.join(src_dir, '..'))
-    pragma_re = re.compile(r'#\s*pragma\s+pack\s*\(([^)]*)\)')
+    pragma_re = re.compile(r'^\s*#\s*pragma\s+pack\s*\(([^)]*)\)')
     for path in all_files:
         rel = os.path.relpath(os.path.abspath(path), root)
-        lines = open(path, encoding='utf-8', errors='replace').readlines()
+        raw = open(path, encoding='utf-8', errors='replace').read()
+        lines = _strip_c_comments(raw).splitlines()
         stack = []
         cur = None
         state_per_line = {}
@@ -498,12 +517,9 @@ def _detect_source_pack_map(src_dir: str, inc_dir: str):
                         pass
             if cur is not None and cur < 8:
                 state_per_line[lineno] = f'#pragma pack({cur})'
-            elif '__attribute__((packed))' in line or '__attribute__ ((packed))' in line or 'packed' in line and '__attribute__' in line:
+            elif '__attribute__' in line and 'packed' in line:
                 state_per_line[lineno] = '__attribute__((packed))'
-        if state_per_line:
-            pack_by_file[rel] = (state_per_line, lines)
-        else:
-            pack_by_file[rel] = ({}, lines)
+        pack_by_file[rel] = (state_per_line, lines)
     return pack_by_file
 
 
@@ -602,7 +618,7 @@ def parse_dwarf(binary: str, target_addrs: set, src_dir: str, inc_dir: str, chec
                 win8 = False
                 for ch_id in cu_children.get(tid, ()):
                     ch = cu_dies.get(ch_id)
-                    if ch and ch['tag'] == 'DW_TAG_member' and 'loc' in ch:
+                    if ch and ch['tag'] == 'DW_TAG_member' and (tag == 'DW_TAG_union_type' or 'loc' in ch):
                         mt = resolve_type(ch.get('type'), depth + 1)
                         if mt[3]:
                             win8 = True
@@ -729,14 +745,31 @@ def parse_dwarf(binary: str, target_addrs: set, src_dir: str, inc_dir: str, chec
                     pm, lines = pack_map[dfile]
                     pack_state = pm.get(dline, '')
                     if not pack_state and dline > 0:
-                        # Check struct closing line or nearby lines (within 30 lines) for __attribute__((packed))
-                        end_ln = min(len(lines), dline + 40)
-                        for ln in range(dline, end_ln):
-                            if '__attribute__' in lines[ln - 1] and 'packed' in lines[ln - 1]:
-                                pack_state = '__attribute__((packed))'
-                                break
-                            if '};' in lines[ln - 1]:
-                                break
+                        # Follow brace depth to the struct's closing '}' (handling nested structs/unions & >40-line structs)
+                        bdepth = 0
+                        saw_open = False
+                        for ln in range(dline, len(lines) + 1):
+                            lt = lines[ln - 1]
+                            if not saw_open:
+                                if '__attribute__' in lt and 'packed' in lt:
+                                    pack_state = '__attribute__((packed))'
+                                    break
+                                if '{' in lt:
+                                    saw_open = True
+                                elif ';' in lt:
+                                    break
+                            if saw_open:
+                                bdepth += lt.count('{') - lt.count('}')
+                                if bdepth <= 0:
+                                    tail_end = min(len(lines), ln + 2)
+                                    for tln in range(ln, tail_end + 1):
+                                        tl = lines[tln - 1]
+                                        if '__attribute__' in tl and 'packed' in tl:
+                                            pack_state = '__attribute__((packed))'
+                                            break
+                                        if ';' in tl:
+                                            break
+                                    break
 
                 # Also detect implicit packing (e.g. a 4-byte field at non-4-byte offset or 2-byte field at odd offset)
                 is_tightly_packed = bool(pack_state)
@@ -1057,22 +1090,34 @@ DLL_ALIASES = {
 
 
 def _resolve_spec_forwarder(entry: SpecEntry, by_dll: dict, depth: int = 0):
-    """If a Wine .spec forwarder omitted its args (e.g. `stdcall Foo() gdi32.Foo`), follow it."""
-    if depth > 4 or not entry or not entry.target or '.' not in entry.target:
+    """If a Wine .spec forwarder/alias omitted its args (e.g. `stdcall Foo() gdi32.Foo` or intra-DLL alias), follow it."""
+    if depth > 4 or not entry or not entry.target:
         return entry
     if entry.kind == 'stdcall' and not entry.args:
-        tdll, tname = entry.target.split('.', 1)
-        tdll = re.sub(r'\.dll$', '', tdll.lower())
-        tgt = by_dll.get(tdll, {}).get(tname)
-        if tgt and tgt.kind != 'stub':
-            return _resolve_spec_forwarder(tgt, by_dll, depth + 1)
-        # Forwarder with empty () pointing to an unimplemented/stub target in Wine has unknown arity
-        return SpecEntry(
-            dll=entry.dll, ordinal=entry.ordinal, kind='stub', flags=entry.flags,
-            name=entry.name, args=entry.args, target=entry.target,
-            expected_pop=None, total_arg_bytes=0,
-            spec_file=entry.spec_file, spec_line=entry.spec_line,
-        )
+        if '.' in entry.target:
+            tdll, tname = entry.target.split('.', 1)
+            tdll = re.sub(r'\.dll$', '', tdll.lower())
+            tgt = by_dll.get(tdll, {}).get(tname)
+            if tgt and tgt.kind != 'stub':
+                return _resolve_spec_forwarder(tgt, by_dll, depth + 1)
+            # Forwarder with empty () pointing to an unimplemented/stub target in Wine has unknown arity
+            return SpecEntry(
+                dll=entry.dll, ordinal=entry.ordinal, kind='stub', flags=entry.flags,
+                name=entry.name, args=entry.args, target=entry.target,
+                expected_pop=None, total_arg_bytes=0,
+                spec_file=entry.spec_file, spec_line=entry.spec_line,
+            )
+        # Intra-DLL alias (e.g. `ZwFoo() NtFoo` in ntdll.spec): resolve only when target is another export in the same DLL
+        tgt = by_dll.get(entry.dll, {}).get(entry.target)
+        if tgt and tgt is not entry:
+            if tgt.kind != 'stub':
+                return _resolve_spec_forwarder(tgt, by_dll, depth + 1)
+            return SpecEntry(
+                dll=entry.dll, ordinal=entry.ordinal, kind='stub', flags=entry.flags,
+                name=entry.name, args=entry.args, target=entry.target,
+                expected_pop=None, total_arg_bytes=0,
+                spec_file=entry.spec_file, spec_line=entry.spec_line,
+            )
     return entry
 
 
@@ -1094,7 +1139,12 @@ def lookup_wine_spec(dll: str, ename: str, by_dll: dict, by_name: dict):
         return best_stub if best_stub else (None, 'missing')
 
     # 3. Fallback across all Wine specs by exact export name ONLY if all non-stub specs agree
-    all_e = [e for e in by_name.get(ename, []) if e.kind not in ('stub', 'extern', 'variable', 'equate')]
+    all_e = [
+        _resolve_spec_forwarder(e, by_dll)
+        for e in by_name.get(ename, [])
+        if e.kind not in ('stub', 'extern', 'variable', 'equate')
+    ]
+    all_e = [e for e in all_e if e and e.kind not in ('stub', 'extern', 'variable', 'equate')]
     if all_e:
         pops = {(e.kind, e.is_fastcall, e.is_thiscall, e.expected_pop, e.total_arg_bytes) for e in all_e}
         if len(pops) == 1:
@@ -1279,7 +1329,7 @@ ALIGNED_SIMD_RE = re.compile(
 )
 CALL_RE = re.compile(r'\b(callq?|calll)\s+([^\s;,\\"]+)', re.IGNORECASE)
 STACK_ALIGN_RE = re.compile(
-    r'\band[ql]?\s+\$(?:-16|-0x10|0xfffffff0|0xfffffffffffffff0)\s*,\s*%+[er]?sp\b',
+    r'\band[ql]?\s+\$(?:-16|-0x10|-32|-0x20|0xfffffff0|0xffffffe0|0xfffffffffffffff0|0xffffffffffffffe0)\s*,\s*%+[er]?sp\b',
     re.IGNORECASE,
 )
 PTR_ALIGN_GUARD_RE = re.compile(r'\btest[blqw]?\s+\$(?:15|0xf)\b|alignas\s*\(\s*16\s*\)', re.IGNORECASE)
@@ -1378,14 +1428,11 @@ def audit_asm_alignment(src_dir: str, inc_dir: str):
     )
     for fpath in files:
         rel = os.path.relpath(os.path.abspath(fpath), root)
-        text = open(fpath, encoding='utf-8', errors='replace').read()
+        raw_text = open(fpath, encoding='utf-8', errors='replace').read()
+        text = _strip_c_comments(raw_text)
         lines = text.splitlines()
         for m in asm_start_re.finditer(text):
-            # Ignore matches inside comments
             line_idx = text.count('\n', 0, m.start())
-            line_before = text[text.rfind('\n', 0, m.start()) + 1:m.start()]
-            if '//' in line_before or line_before.lstrip().startswith('*'):
-                continue
             # Find matching ')' respecting string literals
             i = m.end()
             depth = 1
@@ -1436,6 +1483,9 @@ def audit_asm_alignment(src_dir: str, inc_dir: str):
             tmpl_slice = block[:tmpl_end] if tmpl_end != -1 else block
             str_lits = re.findall(r'"((?:[^"\\]|\\.)*)"', tmpl_slice)
             asm_text = ''.join(s.replace('\\n', '\n').replace('\\t', '\t') for s in str_lits)
+            # Skip file-scope standalone assembly definitions (e.g. `.globl`/`.type`/`.pushsection`)
+            if tmpl_end == -1 and re.search(r'^\s*\.(?:globl|global|type|pushsection|section)\b', asm_text, re.MULTILINE):
+                continue
 
             cur_aligned = False
             cur_guard = has_guard
@@ -1486,7 +1536,8 @@ def audit_packed_warnings(root: str, arch: str = 'i386', jobs: int = 2):
     base_cmd = None
     for line in p.stdout.splitlines():
         if 'g++' in line and 'kernel32.cpp' in line:
-            toks = line.split()
+            cmd_part = line.split('&&', 1)[0]
+            toks = cmd_part.split()
             # Drop -c, -o ..., -MMD, -MP, -MF ..., -O2, -g, and src/kernel32.cpp
             cleaned = []
             skip = 0
@@ -1517,6 +1568,10 @@ def audit_packed_warnings(root: str, arch: str = 'i386', jobs: int = 2):
         for l in res.stderr.splitlines():
             if 'packed-member' in l or 'packed-not-aligned' in l:
                 out.append(l)
+        if res.returncode != 0:
+            err_lines = [l.strip() for l in res.stderr.splitlines() if l.strip()]
+            first_err = err_lines[0] if err_lines else f'exit code {res.returncode}'
+            out.append(f'PACKED_WARN_COMPILE_ERROR {rel}: rc={res.returncode}: {first_err}')
         return rel, out
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
@@ -1638,6 +1693,8 @@ def main():
             emit(f'\n--- MINGW_I686_IMPORT_LIB_CHECK (compared={mm_comp}, mismatches={len(mm_bad)}) ---')
             for it in sorted(mm_bad):
                 emit(f'  {it}')
+            if mm_bad:
+                any_issue = True
 
     if do_align:
         emit()

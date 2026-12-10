@@ -38,12 +38,28 @@ DEFAULT_WINE_DLLS = os.environ.get(
 CORE_AW_DLLS = ("user32", "kernel32", "advapi32", "gdi32", "shell32")
 NO_ZW_NT_EXPORTS = frozenset(("NtCurrentTeb", "NtGetTickCount"))
 
-# Fallback builtins handled in builtin_group() outside builtins[]
-EXTRA_BUILTINS = (
-    "ucrtbase", "msvcr70", "msvcr71",
-    "d3dcompiler_47", "d3dcompiler_46", "dinput8", "dinput",
-    "ddraw", "gdiplus", "xaudio2_8", "xaudio2_9", "hrtfapo",
-)
+# Fallback builtins handled in builtin_group() outside builtins[] ({dll: group})
+EXTRA_BUILTINS = {
+    "ucrtbase": "msvcrt",
+    "msvcrt20": "msvcrt",
+    "msvcrt40": "msvcrt",
+    "msvcr70": "msvcrt",
+    "msvcr71": "msvcrt",
+    "mscoree": "mscoree",
+    "fusion": "fusion",
+    "gameinput": "gameinput",
+    "d3dcompiler_47": "d3dcompiler",
+    "d3dcompiler_46": "d3dcompiler",
+    "dinput8": "dinput8",
+    "dinput": "dinput8",
+    "ddraw": "ddraw",
+    "ddraw_": "ddraw",
+    "gdiplus": "gdiplus",
+    "xaudio2_8": "xaudio2_8",
+    "xaudio2_9": "xaudio2_9",
+    "xaudio2_9redist": "xaudio2_9redist",
+    "hrtfapo": "hrtfapo",
+}
 
 SPEC_LINE_RE = re.compile(r"^\s*(?:\d+|@)\s+(\S+)\s+(.*)$")
 SPEC_ORD_LINE_RE = re.compile(r"^\s*(\d+)\s+(\S+)\s+(.*)$")
@@ -135,11 +151,11 @@ def find_spec_path(wine_dlls, dll):
     candidates = [
         os.path.join(wine_dlls, dll, f"{dll}.spec"),
         os.path.join(wine_dlls, f"{dll}.dll", f"{dll}.spec"),
+        os.path.join(wine_dlls, f"{dll}.drv", f"{dll}.drv.spec"),
         os.path.join(wine_dlls, dll, f"{dll.split('.')[0]}.spec"),
     ]
     if "." in dll:
         base = dll.split(".")[0]
-        candidates.append(os.path.join(wine_dlls, dll, f"{dll}.spec"))
         candidates.append(os.path.join(wine_dlls, f"{base}.drv", f"{base}.drv.spec"))
     for p in candidates:
         if os.path.isfile(p):
@@ -277,11 +293,11 @@ def parse_titania_ordinals(root):
     ord_inc = {}
     inc_path = os.path.join(root, "src", "ordinals.inc")
     if os.path.isfile(inc_path):
-        with open(inc_path, encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                m = re.search(r'\{\s*"([^"]+)"\s*,\s*(\d+)\s*,\s*"([^"]+)"\s*\}', line)
-                if m:
-                    ord_inc[(normalize_dll(m.group(1)), int(m.group(2)))] = m.group(3)
+        inc_text = strip_c_comments(open(inc_path, encoding="utf-8", errors="replace").read())
+        for line in inc_text.splitlines():
+            m = re.search(r'\{\s*"([^"]+)"\s*,\s*(\d+)\s*,\s*"([^"]+)"\s*\}', line)
+            if m:
+                ord_inc[(normalize_dll(m.group(1)), int(m.group(2)))] = m.group(3)
 
     direct_ord = {}
     xre = re.compile(
@@ -319,8 +335,8 @@ def parse_titania_builtins(root):
     a = text.index("builtins[] = {")
     b = text.index("};", a)
     groups = dict(re.findall(r'\{\s*"([\w.\-]+)"\s*,\s*"([\w.\-]+)"\s*\}', text[a:b]))
-    for extra in EXTRA_BUILTINS:
-        groups.setdefault(extra, extra)
+    for extra, grp in EXTRA_BUILTINS.items():
+        groups.setdefault(extra, grp)
     return groups
 
 
@@ -364,11 +380,15 @@ def parse_titania_exports(root):
     return by_dll, by_name
 
 
-def parse_win32u_real(root):
-    """Parse real (non-unimpl) win32u implementations from src/syscall.cpp."""
-    path = os.path.join(root, "src", "syscall.cpp")
-    text = open(path, encoding="utf-8", errors="replace").read()
+def parse_win32u_real(root, by_dll=None):
+    """Parse real (non-unimpl) win32u implementations from TT_EXPORTS(\"win32u\", ...) and src/syscall.cpp."""
     real = {}
+    if by_dll:
+        for exp, locs in by_dll.get("win32u", {}).items():
+            if locs:
+                real[exp] = f"export:{locs[0][0]}:{locs[0][1]}"
+    path = os.path.join(root, "src", "syscall.cpp")
+    text = strip_c_comments(open(path, encoding="utf-8", errors="replace").read())
     a = text.index("w32_forward[] = {")
     b = text.index("};", a)
     for nt, dll, fn in re.findall(r'\{\s*"([^"]+)"\s*,\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\}', text[a:b]):
@@ -487,7 +507,7 @@ def main():
     res32 = set()
 
     if args.section != "ord":
-        win32u_real = parse_win32u_real(root)
+        win32u_real = parse_win32u_real(root, by_dll)
         win32u_table = parse_win32u_table(root)
 
         # Parse win32u.spec first so user32/gdi32 implicit NtUser*/NtGdi* targets can be recognized
