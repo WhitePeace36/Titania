@@ -562,6 +562,13 @@ static void test_review_local(void)
         xt(16, NULL, NULL, 0, NULL, 0, 0, 0);
         CHECK(run("gone 0x7FFE0004") == 0);
         CHECK(GetFileAttributesA(zp) == INVALID_FILE_ATTRIBUTES);
+        /* and those of prefixes no process runs in (topic 581: a table per prefix) */
+        snprintf(zp, sizeof zp, "Z:\\dev\\shm\\titania-%u-p0123456789abcdef-hwnd", (unsigned)xt(13, NULL, NULL, 0, NULL, 0, 0, 0));
+        snprintf(shm, sizeof shm, "/titania-%u-p0123456789abcdef-hwnd", (unsigned)xt(13, NULL, NULL, 0, NULL, 0, 0, 0));
+        CHECK(xt(16, NULL, shm, 0, NULL, 0, 1, 0) == 1);   /* in use */
+        CHECK(run("gone 0x7FFE0004") == 0 && GetFileAttributesA(zp) != INVALID_FILE_ATTRIBUTES);
+        xt(16, NULL, NULL, 0, NULL, 0, 0, 0);
+        CHECK(run("gone 0x7FFE0004") == 0 && GetFileAttributesA(zp) == INVALID_FILE_ATTRIBUTES);
     }
 }
 
