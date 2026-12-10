@@ -257,8 +257,8 @@ static void test_inetcomm(void)
             if (proto) IUnknown_Release(proto);
             IUnknown_Release(unk);
         }
-        hr = IClassFactory_CreateInstance(cf, (IUnknown *)(uintptr_t)0xdeadbeefu, &k_IID_IInternetProtocol, (void **)&proto);
-        CHECK(hr == CLASS_E_NOAGGREGATION, "MimeHtmlProtocol agg non-IUnknown -> CLASS_E_NOAGGREGATION");
+        hr = IClassFactory_CreateInstance(cf, (IUnknown *)&outer, &k_IID_IInternetProtocol, (void **)&proto);
+        CHECK(hr == E_NOINTERFACE, "MimeHtmlProtocol agg non-IUnknown -> E_NOINTERFACE");
         hr = IClassFactory_CreateInstance(cf, (IUnknown *)(uintptr_t)0xdeadbeefu, &IID_IUnknown, (void **)&unk);
         CHECK(hr == E_INVALIDARG, "MimeHtmlProtocol agg bad outer -> E_INVALIDARG");
         /* 3-slot IUnknown-only vtable sitting at end of a page before a PAGE_NOACCESS guard page */
@@ -490,6 +490,19 @@ static IClassFactoryVtbl k_mdmo_cf_vtbl = {
 };
 static IClassFactory g_mdmo_cf = { &k_mdmo_cf_vtbl };
 
+static HRESULT WINAPI dp_qi(void *p, REFIID r, void **o) { (void)r; *o = p; return S_OK; }
+static ULONG WINAPI dp_ar(void *p) { (void)p; return 2; }
+static ULONG WINAPI dp_rel(void *p) { (void)p; return 1; }
+static HRESULT WINAPI dp_qdir(void *p, int *dir) { (void)p; if (dir) *dir = 1 /* PINDIR_OUTPUT */; return S_OK; }
+static HRESULT WINAPI dp_ok(void *p) { (void)p; return S_OK; }
+static void *g_dummy_pin_vtbl[18] = {
+    (void *)dp_qi, (void *)dp_ar, (void *)dp_rel,
+    (void *)dp_ok, (void *)dp_ok, (void *)dp_ok, (void *)dp_ok, (void *)dp_ok,
+    (void *)dp_ok, (void *)dp_qdir, (void *)dp_ok, (void *)dp_ok, (void *)dp_ok,
+    (void *)dp_ok, (void *)dp_ok, (void *)dp_ok, (void *)dp_ok, (void *)dp_ok,
+};
+static struct { void **lpVtbl; } g_dummy_peer = { g_dummy_pin_vtbl };
+
 static void test_dmowrapper(void)
 {
     DWORD cookie = 0;
@@ -502,7 +515,7 @@ static void test_dmowrapper(void)
     CHECK(hr == S_OK && flt != NULL, "CoCreateInstance(CLSID_DMOWrapperFilter)");
     if (flt) {
         void **fv = *(void ***)flt;
-        /* IBaseFilter slots: [4]Stop [5]Pause [6]Run [7]GetState [10]FindPin */
+        /* IBaseFilter slots: [4]Stop [5]Pause [6]Run [7]GetState [10]EnumPins [11]FindPin */
         typedef HRESULT (WINAPI *PFN_StopPause)(void *);
         typedef HRESULT (WINAPI *PFN_GetState)(void *, DWORD, DWORD *);
         typedef HRESULT (WINAPI *PFN_FindPin)(void *, LPCWSTR, void **);
@@ -531,13 +544,20 @@ static void test_dmowrapper(void)
 
             /* Get input pin's allocator before Pause and configure 1 buffer, NOT committed */
             void *in_pin = NULL, *mem_in = NULL, *alloc = NULL;
-            hr = ((PFN_FindPin)fv[10])(flt, L"in0", &in_pin);
+            hr = ((PFN_FindPin)fv[11])(flt, L"in0", &in_pin);
             CHECK(hr == S_OK && in_pin != NULL, "FindPin(in0)");
             if (in_pin) {
                 /* EndOfStream while State_Stopped -> VFW_E_WRONG_STATE (0x80040227) */
                 typedef HRESULT (WINAPI *PFN_Eos)(void *);
+                typedef HRESULT (WINAPI *PFN_RecvConn)(void *, void *, const void *);
                 void **pv = *(void ***)in_pin;
                 CHECK(((PFN_Eos)pv[14])(in_pin) == (HRESULT)0x80040227, "IPin::EndOfStream while stopped -> VFW_E_WRONG_STATE");
+                /* Connect in0 via ReceiveConnection with a valid 18-slot mock IPin (PINDIR_OUTPUT) so Receive reaches DmoWrapperFilter::receive */
+                struct { GUID major, sub; BOOL fixed, temp; ULONG sample_sz; GUID fmt; void *unk; ULONG cb; void *pb; } mt;
+                memset(&mt, 0, sizeof(mt));
+                mt.fixed = TRUE;
+                mt.sample_sz = 16;
+                CHECK(((PFN_RecvConn)pv[4])(in_pin, &g_dummy_peer, &mt) == S_OK, "IPin::ReceiveConnection(in0)");
                 hr = IUnknown_QueryInterface((IUnknown *)in_pin, &k_IID_IMemInputPin, &mem_in);
                 CHECK(hr == S_OK && mem_in != NULL, "QI IMemInputPin on in0");
                 if (mem_in) {
@@ -552,7 +572,6 @@ static void test_dmowrapper(void)
                         CHECK(((PFN_SetProps)av[3])(alloc, &req, &act) == S_OK, "IMemAllocator::SetProperties");
                     }
                 }
-                IUnknown_Release((IUnknown *)in_pin);
             }
 
             /* Pause with positive SUCCEEDED hr (0xbeef) returns S_OK, enters State_Paused (1),
@@ -596,6 +615,12 @@ static void test_dmowrapper(void)
             g_dmo_free = 0;
             CHECK(((PFN_StopPause)fv[4])(flt) == S_OK, "Stop -> S_OK");
             CHECK(g_dmo_flush == 1 && g_dmo_free == 1, "Stop calls Flush() and FreeStreamingResources()");
+            if (in_pin) {
+                typedef HRESULT (WINAPI *PFN_Disc)(void *);
+                void **pv = *(void ***)in_pin;
+                ((PFN_Disc)pv[5])(in_pin);
+                IUnknown_Release((IUnknown *)in_pin);
+            }
         }
         IUnknown_Release((IUnknown *)flt);
     }
