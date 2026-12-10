@@ -386,8 +386,14 @@ static void test_synth_and_sink(void)
     memset(&wf, 0, sizeof(wf));
     CHECK(IDirectMusicSynth8_GetFormat(synth, &wf, &fsz) == S_OK && wf.wFormatTag == WAVE_FORMAT_PCM && wf.nSamplesPerSec == 44100 && wf.nChannels == 2 && wf.wBitsPerSample == 16, "Synth GetFormat filled");
 
-    /* Render before Activate fails */
+    /* Render before Activate fails; Activate without sink returns DMUS_E_NOSYNTHSINK on Windows */
     CHECK(IDirectMusicSynth8_Render(synth, pcm, 256, 0) == DMUS_E_SYNTHINACTIVE, "Render before Activate fails");
+    CHECK(IDirectMusicSynth8_Activate(synth, TRUE) == DMUS_E_NOSYNTHSINK, "Synth Activate(TRUE) without sink");
+    IDirectMusicSynthSink *sink = NULL;
+    CHECK(CoCreateInstance(&CLSID_DirectMusicSynthSink, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectMusicSynthSink, (void **)&sink) == S_OK && sink, "CoCreate SynthSink");
+    if (sink) {
+        CHECK(IDirectMusicSynth8_SetSynthSink(synth, sink) == S_OK, "Synth SetSynthSink");
+    }
     CHECK(IDirectMusicSynth8_Activate(synth, TRUE) == S_OK, "Synth Activate(TRUE)");
 
     /* Feed structured MIDI note-on event and render real PCM audio! */
@@ -417,17 +423,15 @@ static void test_synth_and_sink(void)
     CHECK(IDirectMusicSynth8_StopVoice(synth, 0, 7) == S_OK, "StopVoice");
     CHECK(IDirectMusicSynth8_GetVoiceState(synth, &vid, 1, &vs) == S_OK && vs.bExists == FALSE, "GetVoiceState stopped");
 
-    /* SynthSink */
-    IDirectMusicSynthSink *sink = NULL;
-    CHECK(CoCreateInstance(&CLSID_DirectMusicSynthSink, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectMusicSynthSink, (void **)&sink) == S_OK && sink, "CoCreate SynthSink");
+    /* SynthSink conversions */
     if (sink) {
-        CHECK(IDirectMusicSynthSink_Init(sink, (IDirectMusicSynth *)synth) == S_OK, "SynthSink Init");
         REFERENCE_TIME rt = 0;
         LONGLONG samp = 0;
         CHECK(IDirectMusicSynthSink_SampleToRefTime(sink, 44100, &rt) == S_OK && rt == 10000000, "SampleToRefTime 1s");
         CHECK(IDirectMusicSynthSink_RefTimeToSample(sink, 10000000, &samp) == S_OK && samp == 44100, "RefTimeToSample 1s");
         DWORD dbsz = 0;
         CHECK(IDirectMusicSynthSink_GetDesiredBufferSize(sink, &dbsz) == S_OK && dbsz > 0, "GetDesiredBufferSize");
+        CHECK(IDirectMusicSynth8_SetSynthSink(synth, NULL) == S_OK, "Synth detach sink");
         IDirectMusicSynthSink_Release(sink);
     }
 
