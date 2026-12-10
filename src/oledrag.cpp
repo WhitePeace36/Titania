@@ -144,8 +144,8 @@ std::vector<UINT> formats_of(IDataObject_ *d)
     std::vector<UINT> out;
     IEnumFORMATETC_ *en = nullptr;
     if (SUCCEEDED(d->EnumFormatEtc(1 /* DATADIR_GET */, &en)) && en) {
-        FORMATETC_ f; ULONG n = 0;
-        for (int k = 0; k < 256 && en->Next(1, &f, &n) == S_OK && n == 1; k++) {
+        FORMATETC_ f;
+        for (int k = 0; k < 256 && en->Next(1, &f, nullptr) == S_OK; k++) {
             if (f.ptd) api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(f.ptd);
             if (f.tymed & TYMED_HGLOBAL) out.push_back(f.cfFormat);
         }
@@ -395,26 +395,33 @@ HRESULT local_drag(IDataObject_ *data, IDropSource_ *source, DWORD ok, DWORD *ef
     typedef BOOL (WINAPI *gcp_t)(POINT *); typedef HWND (WINAPI *wfp_t)(POINT); typedef SHORT (WINAPI *gaks_t)(int);
     typedef BOOL (WINAPI *pm_t)(MSG *, HWND, UINT, UINT, UINT); typedef LRESULT (WINAPI *dm_t)(const MSG *);
     typedef DWORD (WINAPI *mw_t)(DWORD, const HANDLE *, BOOL, DWORD, DWORD);
+    typedef HANDLE (WINAPI *gc_t)(void); typedef HANDLE (WINAPI *sc_t)(HANDLE);
+    typedef HWND (WINAPI *cwe_t)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HINSTANCE, void *);
+    typedef HWND (WINAPI *scap_t)(HWND); typedef HWND (WINAPI *gcap_t)(void); typedef BOOL (WINAPI *rcap_t)(void);
+    typedef BOOL (WINAPI *dw_t)(HWND);
     gcp_t gcp = api<gcp_t>("user32", "GetCursorPos"); wfp_t wfp = api<wfp_t>("user32", "WindowFromPoint"); gaks_t gaks = api<gaks_t>("user32", "GetAsyncKeyState");
     pm_t pm = api<pm_t>("user32", "PeekMessageW"); dm_t dm = api<dm_t>("user32", "DispatchMessageW"); mw_t mw = api<mw_t>("user32", "MsgWaitForMultipleObjects");
+    HANDLE saved_cursor = api<gc_t>("user32", "GetCursor")();
+    WCHAR cls_static[] = { 'S','T','A','T','I','C',0 };
+    WCHAR empty_w[] = { 0 };
+    /* hidden capture window so GetCapture() is non-NULL during callbacks without blocking WindowFromPoint */
+    HWND cap = api<cwe_t>("user32", "CreateWindowExW")(0, cls_static, empty_w, 0x80000000u /* WS_POPUP */, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
+    if (cap) api<scap_t>("user32", "SetCapture")(cap);
     IDropTarget_ *cur = nullptr;
     HWND cur_hwnd = nullptr;
     DWORD eff = 0;
     HRESULT result = DRAGDROP_S_CANCEL;
     bool escape = false;
+    bool first = true;
     for (;;) {
         DWORD keys = key_state();
         HRESULT q = source->QueryContinueDrag(escape, keys);
         POINT p = {}; gcp(&p);
         POINTL_ pl = { p.x, p.y };
-        if (q == DRAGDROP_S_CANCEL || FAILED(q)) { if (cur) cur->DragLeave(); eff = 0; result = DRAGDROP_S_CANCEL; break; }
-        if (q == DRAGDROP_S_DROP) {
-            if (cur && eff) {
-                DWORD e = ok;
-                if (FAILED(cur->Drop(data, keys, pl, &e))) e = 0;
-                eff = e & ok;
-                result = eff ? DRAGDROP_S_DROP : DRAGDROP_S_CANCEL;
-            } else { if (cur) cur->DragLeave(); eff = 0; result = DRAGDROP_S_CANCEL; }
+        if (q == DRAGDROP_S_CANCEL || FAILED(q)) {
+            if (cur) cur->DragLeave();
+            eff = 0;
+            result = FAILED(q) ? q : DRAGDROP_S_CANCEL;
             break;
         }
         HWND under = wfp(p), th = nullptr;
@@ -424,9 +431,38 @@ HRESULT local_drag(IDataObject_ *data, IDropSource_ *source, DWORD ok, DWORD *ef
             cur = t; cur_hwnd = th; t = nullptr;
             eff = 0;
             if (cur) { DWORD e = ok; if (FAILED(cur->DragEnter(data, keys, pl, &e))) e = 0; eff = e & ok; }
-        } else if (cur) { DWORD e = ok; if (FAILED(cur->DragOver(keys, pl, &e))) e = 0; eff = e & ok; }
-        if (t) t->Release();
-        if (source->GiveFeedback(eff) == DRAGDROP_S_USEDEFAULTCURSORS) set_cursor_for(eff);
+            if (source->GiveFeedback(eff) == DRAGDROP_S_USEDEFAULTCURSORS) set_cursor_for(eff);
+            if (q == S_OK && cur && first) {
+                DWORD e = ok;
+                if (FAILED(cur->DragOver(keys, pl, &e))) e = 0;
+                eff = e & ok;
+                if (source->GiveFeedback(eff) == DRAGDROP_S_USEDEFAULTCURSORS) set_cursor_for(eff);
+            }
+        } else {
+            if (t) t->Release();
+            if (q != DRAGDROP_S_DROP) {
+                if (cur) {
+                    DWORD e = ok;
+                    if (FAILED(cur->DragOver(keys, pl, &e))) e = 0;
+                    eff = e & ok;
+                }
+                if (source->GiveFeedback(eff) == DRAGDROP_S_USEDEFAULTCURSORS) set_cursor_for(eff);
+            }
+        }
+        first = false;
+        if (q == DRAGDROP_S_DROP) {
+            if (cur && eff) {
+                DWORD e = ok;
+                HRESULT dhr = cur->Drop(data, keys, pl, &e);
+                eff = e;
+                result = FAILED(dhr) ? dhr : DRAGDROP_S_DROP;
+            } else {
+                if (cur) cur->DragLeave();
+                eff = 0;
+                result = DRAGDROP_S_DROP;
+            }
+            break;
+        }
         /* wait for input; mouse and keyboard input belong to the drag, the rest is dispatched */
         mw(0, nullptr, FALSE, 20, 0x04FF /* QS_ALLINPUT */);
         MSG m;
@@ -440,6 +476,11 @@ HRESULT local_drag(IDataObject_ *data, IDropSource_ *source, DWORD ok, DWORD *ef
         if (gaks(0x1B) < 0) escape = true;
     }
     if (cur) cur->Release();
+    if (cap) {
+        if (api<gcap_t>("user32", "GetCapture")() == cap) api<rcap_t>("user32", "ReleaseCapture")();
+        api<dw_t>("user32", "DestroyWindow")(cap);
+    }
+    api<sc_t>("user32", "SetCursor")(saved_cursor);
     *effect = eff;
     return result;
 }
@@ -484,6 +525,7 @@ HRESULT wayland_drag(IDropSource_ *source, DWORD ok, DWORD *effect)
     typedef DWORD (WINAPI *mw_t)(DWORD, const HANDLE *, BOOL, DWORD, DWORD); typedef SHORT (WINAPI *gaks_t)(int);
     pm_t pm = api<pm_t>("user32", "PeekMessageW"); dm_t dm = api<dm_t>("user32", "DispatchMessageW");
     mw_t mw = api<mw_t>("user32", "MsgWaitForMultipleObjects"); gaks_t gaks = api<gaks_t>("user32", "GetAsyncKeyState");
+    HANDLE saved_cursor = api<HANDLE (WINAPI *)(void)>("user32", "GetCursor")();
     DWORD last_fb = (DWORD)-1;
     HRESULT result = DRAGDROP_S_CANCEL;
     *effect = 0;
@@ -517,6 +559,7 @@ HRESULT wayland_drag(IDropSource_ *source, DWORD ok, DWORD *effect)
         mw(0, nullptr, FALSE, 20, 0x04FF);
     }
     tt_wl_drag_end();
+    api<HANDLE (WINAPI *)(HANDLE)>("user32", "SetCursor")(saved_cursor);
     return result;
 }
 
@@ -539,30 +582,38 @@ void tt_ole_on_dnd(int kind, uint64_t id, HWND target, POINT screen, const std::
 }
 
 bool tt_ole_initialized(void);   /* misc.cpp */
+static const WCHAR ole_drop_prop[] = { 'O','l','e','D','r','o','p','T','a','r','g','e','t','I','n','t','e','r','f','a','c','e',0 };
 static WINAPI HRESULT tt_RegisterDragDrop(HWND h, tt::IUnknown *target)
 {
     if (!target) return E_INVALIDARG;
     if (!tt_window_get(h)) return DRAGDROP_E_INVALIDHWND;
     if (!tt_ole_initialized()) return E_OUTOFMEMORY;   /* CoInitialize is not enough, as on Windows */
-    tt::ScopedLock l(drop_lock);
-    for (auto &d : drop_targets) if (d.first == h) return DRAGDROP_E_ALREADYREGISTERED;
-    target->AddRef();
-    drop_targets.push_back({ h, (IDropTarget_ *)target });
+    {
+        tt::ScopedLock l(drop_lock);
+        for (auto &d : drop_targets) if (d.first == h) return DRAGDROP_E_ALREADYREGISTERED;
+        target->AddRef();
+        drop_targets.push_back({ h, (IDropTarget_ *)target });
+    }
+    api<BOOL (WINAPI *)(HWND, const WCHAR *, HANDLE)>("user32", "SetPropW")(h, ole_drop_prop, (HANDLE)target);
     return S_OK;
 }
 static WINAPI HRESULT tt_RevokeDragDrop(HWND h)
 {
+    bool valid = tt_window_get(h) != nullptr;
     IDropTarget_ *t = nullptr;
     {
         tt::ScopedLock l(drop_lock);
         for (size_t k = 0; k < drop_targets.size(); k++) if (drop_targets[k].first == h) { t = drop_targets[k].second; drop_targets.erase(drop_targets.begin() + (long)k); break; }
     }
-    if (!t) return tt_window_get(h) ? DRAGDROP_E_NOTREGISTERED : DRAGDROP_E_INVALIDHWND;
+    if (valid) api<HANDLE (WINAPI *)(HWND, const WCHAR *)>("user32", "RemovePropW")(h, ole_drop_prop);
+    if (!valid) { if (t) t->Release(); return DRAGDROP_E_INVALIDHWND; }
+    if (!t) return DRAGDROP_E_NOTREGISTERED;
     t->Release();
     return S_OK;
 }
 static WINAPI HRESULT tt_DoDragDrop(IDataObject_ *data, IDropSource_ *source, DWORD ok, DWORD *effect)
 {
+    if (!tt_ole_initialized()) return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
     if (!data || !source || !effect) return E_INVALIDARG;
     *effect = 0;
     {

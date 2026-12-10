@@ -237,6 +237,12 @@ typedef LONG (WINAPI *inject_t)(int, HWND, int, int, const char *, DWORD, char *
 
 int main(void)
 {
+    /* DoDragDrop before OleInitialize returns CO_E_NOTINITIALIZED even with NULL args */
+    {
+        DWORD dummy_eff = 0;
+        CHECK(DoDragDrop(NULL, NULL, 0, NULL) == CO_E_NOTINITIALIZED);
+        CHECK(DoDragDrop(NULL, NULL, 0, &dummy_eff) == CO_E_NOTINITIALIZED);
+    }
     CHECK(OleInitialize(NULL) == S_OK);
     WNDCLASSW wc = { 0 }; wc.lpfnWndProc = DefWindowProcW; wc.lpszClassName = L"DragTest";
     RegisterClassW(&wc);
@@ -247,6 +253,7 @@ int main(void)
 
     /* RegisterDragDrop / RevokeDragDrop */
     CHECK(RegisterDragDrop(child, &t.iface) == S_OK && t.refs == 2);
+    CHECK(GetPropA(child, "OleDropTargetInterface") == (HANDLE)&t.iface);
     CHECK(RegisterDragDrop(child, &t.iface) == DRAGDROP_E_ALREADYREGISTERED);
     CHECK(RegisterDragDrop(top, NULL) == E_INVALIDARG);
     /* bug: an invalid window gave DRAGDROP_E_NOTREGISTERED (0x80040100) instead of DRAGDROP_E_INVALIDHWND */
@@ -254,7 +261,15 @@ int main(void)
     CHECK(RevokeDragDrop(top) == DRAGDROP_E_NOTREGISTERED);
     CHECK(RevokeDragDrop((HWND)0x1234) == DRAGDROP_E_INVALIDHWND);
     CHECK(RevokeDragDrop(child) == S_OK && t.refs == 1);
+    CHECK(GetPropA(child, "OleDropTargetInterface") == NULL);
     CHECK(RevokeDragDrop(child) == DRAGDROP_E_NOTREGISTERED);
+    /* RevokeDragDrop on a destroyed registered window returns DRAGDROP_E_INVALIDHWND */
+    {
+        HWND doomed = CreateWindowExW(0, L"DragTest", L"", WS_POPUP, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+        CHECK(RegisterDragDrop(doomed, &t.iface) == S_OK && t.refs == 2);
+        DestroyWindow(doomed);
+        CHECK(RevokeDragDrop(doomed) == DRAGDROP_E_INVALIDHWND && t.refs == 1);
+    }
     CHECK(RegisterDragDrop(child, &t.iface) == S_OK);
 
     /* DoDragDrop: arguments */
@@ -277,15 +292,25 @@ int main(void)
     s.step = 0; s.n = 2; s.path[0] = (POINT){ 265, 115 }; s.path[1] = (POINT){ 270, 120 }; s.last = DRAGDROP_S_CANCEL;
     CHECK(DoDragDrop(&d.iface, &s.iface, DROPEFFECT_COPY, &eff) == DRAGDROP_S_CANCEL && eff == DROPEFFECT_NONE);
     CHECK(t.enters == 1 && t.overs >= 1 && t.leaves == 1 && t.drops == 0);
-    /* a target that takes nothing: dropping there is a cancel */
+    /* a target that takes nothing: DragLeave is called, effect is NONE, DoDragDrop returns DRAGDROP_S_DROP (Windows) */
     target_init(&t, DROPEFFECT_NONE); t.refs = 2;
     s.step = 0; s.n = 1; s.path[0] = (POINT){ 265, 115 }; s.last = DRAGDROP_S_DROP;
-    CHECK(DoDragDrop(&d.iface, &s.iface, DROPEFFECT_COPY, &eff) == DRAGDROP_S_CANCEL && eff == DROPEFFECT_NONE);
+    {
+        HCURSOR cur_before = GetCursor();
+        CHECK(DoDragDrop(&d.iface, &s.iface, DROPEFFECT_COPY, &eff) == DRAGDROP_S_DROP && eff == DROPEFFECT_NONE);
+        CHECK(GetCursor() == cur_before);
+    }
     CHECK(t.enters == 1 && t.leaves == 1 && t.drops == 0 && s.last_feedback == DROPEFFECT_NONE);
-    /* dropped where no target is */
+    /* immediate DRAGDROP_S_DROP on first QueryContinueDrag still calls DragEnter + GiveFeedback + Drop */
+    target_init(&t, DROPEFFECT_COPY); t.refs = 2;
+    SetCursorPos(265, 115);
+    s.step = 0; s.n = 0; s.last = DRAGDROP_S_DROP;
+    CHECK(DoDragDrop(&d.iface, &s.iface, DROPEFFECT_COPY, &eff) == DRAGDROP_S_DROP && eff == DROPEFFECT_COPY);
+    CHECK(t.enters == 1 && t.drops == 1 && t.leaves == 0);
+    /* dropped where no target is: DRAGDROP_S_DROP with DROPEFFECT_NONE */
     target_init(&t, DROPEFFECT_COPY); t.refs = 2;
     s.step = 0; s.n = 1; s.path[0] = (POINT){ 120, 150 }; s.last = DRAGDROP_S_DROP;
-    CHECK(DoDragDrop(&d.iface, &s.iface, DROPEFFECT_COPY, &eff) == DRAGDROP_S_CANCEL && eff == DROPEFFECT_NONE && t.enters == 0);
+    CHECK(DoDragDrop(&d.iface, &s.iface, DROPEFFECT_COPY, &eff) == DRAGDROP_S_DROP && eff == DROPEFFECT_NONE && t.enters == 0);
 
     /* drags from Wayland clients (the test hook's fake offer) */
     inject_t inject = (inject_t)GetProcAddress(GetModuleHandleW(L"ole32.dll"), "TitaniaInjectDrag");
