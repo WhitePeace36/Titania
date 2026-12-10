@@ -569,4 +569,10 @@ src/iocp.cpp            ^k32conf_584\b
 src/actctx.cpp          ^k32conf_584\b
 src/pipe.cpp            ^k32conf_584\b
 src/kernelbase_p3_ext.cpp ^k32conf_584\b
+tests/followups_589*.c  ^followups_589\b
+src/kernel32_vm.cpp     ^followups_589\b
+src/fiber.cpp           ^followups_589\b
+src/actctx.cpp          ^followups_589\b
+src/iocp.cpp            ^followups_589\b
+src/credman.cpp         ^followups_589\b
 tests/bench.c           NONE

@@ -777,6 +777,7 @@ run "codepage awmsg (A/W message translation: SendMessageA/W, PostMessageA, Get/
 par_group ""
 run "pathcch (PathCch* path API set)" "PATHCCH OK" env TITANIA_STRICT=1 ../titania pathcch.exe
 run "k32conf_584 (GetTempPath, GetOverlappedResult on hEvent, bad LockSemaphore, TEB actctx frames, update handle, faulting DllMain, stack growth, pipe connect and listener restart, HeapLock of a NO_SERIALIZE heap, SetThreadContext without the architecture bit)" "K32CONF OK" env TITANIA_STRICT=1 ../titania k32conf_584.exe
+run "followups_589 (stack overflow on a program's stack and a fiber's, alertable GetOverlappedResultEx, activation context frames, names beyond ASCII)" "FOLLOWUPS_589 OK" env TITANIA_STRICT=1 ../titania followups_589.exe
 # TITANIA_TICK_MS=15.625: the NtSetTimerResolution checks need a coarse default to see requests change the page's tick
 run_serial "threads (sync objects, SRW, CV, TLS, waits)"  "THREADS OK" env TITANIA_TICK_MS=15.625 ../titania threads.exe
 run_serial "threads: another process's settings while its handle broker is busy (review 248 R-M1)" "PINFO BUSY OK" env TITANIA_TEST_HOOKS=1 TITANIA_TEST_HB_ACCEPT_DELAY=400 ../titania threads.exe pinfo-busy
