@@ -489,7 +489,7 @@ public:
         IMFMediaEventQueue_ *q_ = nullptr;
     public:
         explicit ReaderMediaSource(SourceReader *r) : r_(r) { r_->AddRef(); tt_mf_create_event_queue(&q_); }
-        ~ReaderMediaSource() { if (q_) q_->Release(); r_->Release(); }
+        ~ReaderMediaSource() { if (q_) { q_->Shutdown(); q_->Release(); } r_->Release(); }
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
             if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;

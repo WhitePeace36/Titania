@@ -1035,11 +1035,20 @@ public:
         if (bufs[0].pBuffer->GetMaxLength(&maxl) < 0 || bufs[0].pBuffer->GetBufferAndLength(&dst, &cur) < 0 || !dst) return E_INVALIDARG;
         if (cur >= maxl) return S_FALSE;
         MFT_OUTPUT_DATA_BUFFER_ ob = {};
+        if (t_->is_wmadec()) {
+            IMFSample_ *smp = nullptr;
+            IMFMediaBuffer_ *mb = nullptr;
+            if (tt_mf_create_sample(&smp) < 0 || !smp) return E_OUTOFMEMORY;
+            if (tt_mf_create_memory_buffer(maxl - cur, &mb) < 0 || !mb) { smp->Release(); return E_OUTOFMEMORY; }
+            smp->AddBuffer(mb);
+            mb->Release();
+            ob.pSample = smp;
+        }
         DWORD mft_st = 0;
         HRESULT hr = t_->ProcessOutput(0, 1, &ob, &mft_st);
-        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) return S_FALSE;
-        if (hr == MF_E_TRANSFORM_TYPE_NOT_SET) return (HRESULT)0x80040203;
-        if (hr < 0 || !ob.pSample) return hr < 0 ? hr : S_FALSE;
+        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) { if (ob.pSample) ob.pSample->Release(); return S_FALSE; }
+        if (hr == MF_E_TRANSFORM_TYPE_NOT_SET) { if (ob.pSample) ob.pSample->Release(); return (HRESULT)0x80040203; }
+        if (hr < 0 || !ob.pSample) { if (ob.pSample) ob.pSample->Release(); return hr < 0 ? hr : S_FALSE; }
         IMFMediaBuffer_ *sb = nullptr;
         if (ob.pSample->ConvertToContiguousBuffer(&sb) >= 0 && sb) {
             BYTE *sp = nullptr; DWORD slen = 0;

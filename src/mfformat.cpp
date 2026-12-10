@@ -1735,10 +1735,10 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    HRESULT WINAPI SetDropMode(DWORD mode) override { drop_mode_ = mode; return S_OK; }
-    HRESULT WINAPI SetQualityLevel(DWORD level) override { quality_ = level; return S_OK; }
-    HRESULT WINAPI GetDropMode(DWORD *mode) override { if (!mode) return E_POINTER; *mode = drop_mode_; return S_OK; }
-    HRESULT WINAPI GetQualityLevel(DWORD *level) override { if (!level) return E_POINTER; *level = quality_; return S_OK; }
+    HRESULT WINAPI SetDropMode(DWORD mode) override { __atomic_store_n(&drop_mode_, mode, __ATOMIC_RELEASE); return S_OK; }
+    HRESULT WINAPI SetQualityLevel(DWORD level) override { __atomic_store_n(&quality_, level, __ATOMIC_RELEASE); return S_OK; }
+    HRESULT WINAPI GetDropMode(DWORD *mode) override { if (!mode) return E_POINTER; *mode = __atomic_load_n(&drop_mode_, __ATOMIC_ACQUIRE); return S_OK; }
+    HRESULT WINAPI GetQualityLevel(DWORD *level) override { if (!level) return E_POINTER; *level = __atomic_load_n(&quality_, __ATOMIC_ACQUIRE); return S_OK; }
     HRESULT WINAPI DropTime(LONGLONG) override { return (HRESULT)0xC00DA02A /* MF_E_DROPTIME_NOT_SUPPORTED */; }
 };
 class MixerClockSink final : public IMFClockStateSink_ {
