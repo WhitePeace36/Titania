@@ -147,6 +147,9 @@ void set_errno_dos(DWORD e) { *tt_crt_doserrno() = e; errno = dos_to_errno(e); }
 void set_errno_last(void) { set_errno_dos(GetLastError_p()()); }
 int fail(int e) { errno = e; return -1; }
 [[gnu::noinline, gnu::cold]] CDECL int fail_pmt(int e) { tt_crt_invalid_parameter(); errno = e; return -1; }
+/* _read, _write, _lseek and _commit call the handler for a descriptor that is not open, as Microsoft documents them (bug:
+ * only _read did); a standard handle the program never had (a GUI program's) is only EBADF */
+bool fd_closed(int fd, const ioinfo *i) { return fd != NO_CONSOLE_FD && i->handle != NO_CONSOLE_H && !(i->wxflag & WX_OPEN); }
 
 /* ------------------------------------------------------------------ descriptor table */
 ioinfo *block0;   /* descriptors 0-31: on the CRT heap like every block (see ioinfo_static_init) */
@@ -611,7 +614,7 @@ int64_t lseek_locked(ioinfo *i, int64_t off, int whence)
     return np;
 }
 }
-static CDECL int64_t tt__lseeki64(int fd, int64_t off, int whence) { IoLock l(fd); return lseek_locked(l.i, off, whence); }
+static CDECL int64_t tt__lseeki64(int fd, int64_t off, int whence) { IoLock l(fd); return fd_closed(fd, l.i) ? fail_pmt(EBADF_) : lseek_locked(l.i, off, whence); }
 static CDECL LONG tt__lseek(int fd, LONG off, int whence)
 {
     IoLock l(fd);
@@ -856,7 +859,7 @@ static CDECL int tt__read(int fd, void *buf, unsigned count)
 {
     if (fd == NO_CONSOLE_FD) return fail(EBADF_);
     IoLock l(fd);
-    if (l.i == &badioinfo || !(l.i->wxflag & WX_OPEN)) return fail_pmt(EBADF_);
+    if (fd_closed(fd, l.i)) return fail_pmt(EBADF_);
     return read_i(l.i, buf, count);
 }
 
@@ -927,7 +930,7 @@ int write_i(int fd, ioinfo *i, const void *vbuf, unsigned count)
 static CDECL int tt__write(int fd, const void *buf, unsigned count)
 {
     IoLock l(fd);
-    if (l.i == &badioinfo) return fail(EBADF_);
+    if (fd_closed(fd, l.i)) return fail_pmt(EBADF_);
     return write_i(fd, l.i, buf, count);
 }
 
@@ -935,7 +938,7 @@ static CDECL int tt__write(int fd, const void *buf, unsigned count)
 static CDECL int tt__commit(int fd)
 {
     IoLock l(fd);
-    if (l.i->handle == INVALID_H || !(l.i->wxflag & WX_OPEN)) return fail(EBADF_);
+    if (fd_closed(fd, l.i)) return fail_pmt(EBADF_);
     KeepErrno k;
     if (!FlushFileBuffers_p()(l.i->handle)) {
         DWORD e = GetLastError_p()();
@@ -1930,11 +1933,15 @@ static CDECL int tt__fflush_nolock(void *fp);
 namespace {
 int flush_all(int mask)
 {
-    int n = 0;
-    FilesLock fl;
-    for (int k = 0; k < stream_idx && k < max_streams; k++) {
+    int n = 0, end;
+    { FilesLock fl; end = stream_idx < max_streams ? stream_idx : max_streams; }
+    /* without the files lock (a stream's slot is never freed): a fault in a buffer the program gave setvbuf is the
+     * program's access violation, and could not be raised with it held (bug: the process ended) */
+    for (int k = 0; k < end; k++) {
         FILEm *f = get_file(k);
-        if (f && (f->_flag & mask)) { FLock l(f); tt__fflush_nolock(f); n++; }
+        if (!f || !(f->_flag & mask)) continue;
+        FLock l(f);
+        if (f->_flag & mask) { tt__fflush_nolock(f); n++; }
     }
     return n;
 }
@@ -2150,7 +2157,7 @@ static CDECL int tt__fclose_nolock(void *fp)
     f->_tmpfname = nullptr;
     if (f->_flag & IOWRT) tt__fflush_nolock(f);
     if (f->_flag & IOMYBUF) free(f->_base);
-    f->_flag &= ~IOMYBUF;   /* before _close, which may call the invalid-parameter handler: one that jumps out leaves a stream that can be closed again */
+    f->_flag &= ~(IONBF | IOMYBUF | IOUSERBUF);   /* before _close, which may call the invalid-parameter handler: one that jumps out leaves a stream that can be used (no buffer) and closed again */
     f->_ptr = f->_base = nullptr;   /* _bufsiz stays: the next stream in this slot reports it before buffering */
     f->_cnt = 0;
     int r = tt__close(f->_file);

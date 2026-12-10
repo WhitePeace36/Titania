@@ -46,7 +46,7 @@ inline bool mb_valid_byte(unsigned int c, unsigned char *out)
     return false;
 }
 inline unsigned char mb_flags(unsigned int c) { unsigned char b; return mb_valid_byte(c, &b) ? tt_crt_mbctype[b + 1] : 0; }
-inline WORD ct_flags(unsigned int c) { unsigned char b; return mb_valid_byte(c, &b) ? ctype_ptr[b] : 0; }
+inline WORD ct_flags(unsigned int c) { unsigned char b; return mb_valid_byte(c, &b) ? crt_pctype_cur()[b] : 0; }   /* the thread's locale's */
 
 struct ms_math_exception {
     int type;
@@ -1123,15 +1123,7 @@ static CDECL int tt__CrtDumpMemoryLeaks(void)
 static CDECL int tt__chvalidator_l(void *loc, int c, int mask)
 {
     if (c == -1 || c < -128 || c > 255) return 0;
-    const WORD *tab = ctype_ptr;
-    if (loc) {
-        crt_locinfo *li = crt_locinfo_of(loc);
-        if (li) {
-            const WORD *p = *(const WORD *const *)li;
-            if (p) tab = p;
-        }
-    }
-    return (int)(tab[(unsigned char)c] & (WORD)mask);
+    return (int)((loc ? crt_pctype_of(loc) : crt_pctype_cur())[(unsigned char)c] & (WORD)mask);
 }
 
 static CDECL int tt__chvalidator(int c, int mask)

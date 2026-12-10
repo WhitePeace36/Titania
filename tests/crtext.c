@@ -146,6 +146,8 @@ static void test_locale(void)
     CHECK(setlocale(LC_ALL, "C") != NULL);
     CHECK(_configthreadlocale(_ENABLE_PER_THREAD_LOCALE) == _DISABLE_PER_THREAD_LOCALE);
     CHECK(setlocale(LC_ALL, "German_Germany.1252") && _configthreadlocale(0) == _ENABLE_PER_THREAD_LOCALE);
+    int (__cdecl *chv)(int, int) = (void *)GetProcAddress(GetModuleHandleA("msvcrt.dll"), "_chvalidator");   /* this thread's locale (bug: the global one) */
+    if (chv) CHECK((chv(0xE4, _ALPHA) & _LOWER) && !chv(0xE4, _DIGIT));
     HANDLE th = CreateThread(NULL, 0, locale_thread, NULL, 0, NULL);
     WaitForSingleObject(th, INFINITE); CloseHandle(th);
     CHECK(thread_saw_c);                                                /* the other thread kept the global "C" */

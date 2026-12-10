@@ -56,16 +56,27 @@ static CDECL char *tt__strdup(const char *s)
     if (d) memcpy(d, s, l);
     return d;
 }
-/* _strlwr/_strupr: the letters of the locale (a double-byte character keeps its case), and only the bytes that change are written: a string literal that is already in
+/* _strlwr/_strupr: the letters of the locale (a multibyte character whose other case has as many bytes too: full-width
+ * Latin letters, UTF-8's accented ones), and only the bytes that change are written: a string literal that is already in
  * the case passes. The _s forms refuse a missing or unterminated buffer (EINVAL; unterminated empties
  * it). (bugs: every byte was written, and _strlwr_s read through NULL and ignored the size) */
+/* the multibyte character at s, n bytes left at most: its length, 1 when it is none */
+static size_t mb_case(unsigned cp, char *s, size_t n, bool upper)
+{
+    WCHAR w; char out[4];
+    int k = crt_mb_char(cp, s, strnlen(s, n < 4 ? n : 4), &w);
+    if (k < 2) return 1;
+    if (tt_nls_case(nullptr, upper, &w, 1, &w, 1) == 1 && crt_wc_char(cp, w, out) == k && memcmp(s, out, (size_t)k)) memcpy(s, out, (size_t)k);
+    return (size_t)k;
+}
 static void str_case(char *s, size_t n, bool upper, void *loc)
 {
     const unsigned char *m = crt_case_of(loc, upper);
-    const unsigned short *lead = m == crt_lower_ascii || m == crt_upper_ascii ? nullptr : crt_pctype_of(loc);
+    const unsigned short *type = crt_pctype_of(loc);
+    unsigned cp = crt_ctype_cp(loc);
     for (size_t i = 0; i < n && s[i]; i++) {
         unsigned char c = (unsigned char)s[i];
-        if (lead && (lead[c] & 0x8000) && i + 1 < n && s[i + 1]) i++;
+        if (c >= 0x80 && (cp == 65001 || (type[c] & 0x8000 /* _LEADBYTE */))) i += mb_case(cp, s + i, n - i, upper) - 1;
         else if (m[c] != c) s[i] = (char)m[c];
     }
 }

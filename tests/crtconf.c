@@ -957,7 +957,14 @@ static void test_ctype_ranges(void)
     if (usetlocale(LC_ALL, "Japanese_Japan.932")) {
         char word[] = "\x83\x41" "A\x83";   /* a double-byte character keeps its trail byte */
         CHECK(*mbmax == 2 && ((*pctype)[0x81] & _LEADBYTE) && !strcmp(_strlwr(word), "\x83\x41" "a\x83"));
+        char wide[] = "\x82\x60\x82\x61z";   /* full-width A and B have a lower case (bug: double-byte letters kept theirs) */
+        CHECK(!strcmp(_strlwr(wide), "\x82\x81\x82\x82z") && !strcmp(_strupr(wide), "\x82\x60\x82\x61Z"));
         usetlocale(LC_ALL, "C"); }
+    if (usetlocale(LC_ALL, ".UTF8")) {
+        char u8[] = "\xC3\x84" "B\xC4\xB1\xFF";   /* A umlaut, B, dotless i (no lower case), an invalid byte */
+        CHECK(!strcmp(_strlwr(u8), "\xC3\xA4" "b\xC4\xB1\xFF") && !strcmp(_strupr(u8), "\xC3\x84" "B\xC4\xB1\xFF"));
+        usetlocale(LC_ALL, "C");
+    }
     CHECK(*mbmax == 1 && !(*pctype)[0x81] && lower(0xC4) == 0xC4);
     if (de) ufree(de);
 }
@@ -1044,6 +1051,7 @@ static LONG CALLBACK lock_fault(EXCEPTION_POINTERS *ep)
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
     longjmp(lock_jb, 1);
 }
+static void __cdecl ignore_invalid(const wchar_t *e, const wchar_t *f, const wchar_t *file, unsigned line, uintptr_t r) { (void)e; (void)f; (void)file; (void)line; (void)r; }
 static void __cdecl jump_invalid(const wchar_t *e, const wchar_t *f, const wchar_t *file, unsigned line, uintptr_t r) { (void)e; (void)f; (void)file; (void)line; (void)r; longjmp(lock_jb, 2); }
 static DWORD WINAPI use_stream(void *f) { return fputc('x', f) == 'x' && fflush(f) == 0 && _lseek(_fileno(f), 0, SEEK_CUR) >= 0; }
 static void test_stream_unlock(void)
@@ -1079,6 +1087,142 @@ static void test_stream_unlock(void)
     fclose(f);
     VirtualFree(bad, 0, MEM_RELEASE);
     remove("lock587.txt");
+}
+/* An unwind that a nearer one ends: P { __try { fclose(closed); } __except (1) { } }, whose invalid-parameter handler
+ * is Q { __try { raise } __finally { return; } }. Q returns into fclose, which still holds its locks and releases them
+ * (bug: the unwind to P had dropped them up front, so that released them twice). Then fclose, left by a jump out of
+ * the handler: the stream has no buffer but says so (bug: the next fputc wrote through NULL). */
+static FILE *p_stream;
+static int q_ran, p_closed;
+__attribute__((used)) void q_raise(void) { q_ran++; RaiseException(0xE0000589, 0, 0, NULL); }
+__attribute__((used)) void p_body(void) { p_closed = fclose(p_stream); }
+#ifdef __x86_64__
+extern char p_except[], q_after[];
+__attribute__((used)) EXCEPTION_DISPOSITION p_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, void *dc)
+{
+    (void)ctx; (void)dc;
+    if (!(rec->ExceptionFlags & 6) && rec->ExceptionCode == 0xE0000589) RtlUnwind(frame, p_except, rec, (void *)1);
+    return ExceptionContinueSearch;
+}
+__attribute__((used)) EXCEPTION_DISPOSITION q_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, void *dc)
+{
+    (void)ctx; (void)dc;
+    if (rec->ExceptionFlags & 6) RtlUnwind(frame, q_after, NULL, NULL);
+    return ExceptionContinueSearch;
+}
+int p_call(void); void q_call(void);
+__asm__(".text\n"
+    ".globl p_call\n.def p_call; .scl 2; .type 32; .endef\n.seh_proc p_call\np_call:\n"
+    "\tsubq $40, %rsp\n\t.seh_stackalloc 40\n\t.seh_endprologue\n\t.seh_handler p_handler, @except, @unwind\n"
+    "\tcall p_body\n\txorl %eax, %eax\np_except:\n\taddq $40, %rsp\n\tret\n\t.seh_endproc\n"
+    ".globl q_call\n.def q_call; .scl 2; .type 32; .endef\n.seh_proc q_call\nq_call:\n"
+    "\tsubq $40, %rsp\n\t.seh_stackalloc 40\n\t.seh_endprologue\n\t.seh_handler q_handler, @except, @unwind\n"
+    "\tcall q_raise\nq_after:\n\tnop\n\taddq $40, %rsp\n\tret\n\t.seh_endproc\n");
+#else
+struct pq_frame { void *next; void *handler; void *jb[5]; int at_unwind; };
+static EXCEPTION_DISPOSITION __cdecl pq_handler(EXCEPTION_RECORD *rec, void *fr, CONTEXT *ctx, void *disp)
+{
+    struct pq_frame *f = fr;
+    (void)ctx; (void)disp;
+    if (!!(rec->ExceptionFlags & 6) != f->at_unwind) return ExceptionContinueSearch;
+    if (!f->at_unwind && rec->ExceptionCode != 0xE0000589) return ExceptionContinueSearch;
+    RtlUnwind(fr, NULL, NULL, NULL);
+    __builtin_longjmp(f->jb, 1);
+}
+static __attribute__((noinline)) int pq_call(void (*fn)(void), int at_unwind)
+{
+    struct pq_frame f;
+    f.handler = (void *)pq_handler; f.at_unwind = at_unwind;
+    if (__builtin_setjmp(f.jb)) { __asm__ volatile("movl %0, %%fs:0" : : "r"(f.next)); return 1; }
+    __asm__ volatile("movl %%fs:0, %0" : "=r"(f.next));
+    __asm__ volatile("movl %0, %%fs:0" : : "r"(&f) : "memory");
+    fn();
+    __asm__ volatile("movl %0, %%fs:0" : : "r"(f.next) : "memory");
+    return 0;
+}
+static int p_call(void) { return pq_call(p_body, 0); }
+static void q_call(void) { pq_call(q_raise, 1); }
+#endif
+static void __cdecl q_invalid(const wchar_t *e, const wchar_t *f, const wchar_t *file, unsigned line, uintptr_t r) { (void)e; (void)f; (void)file; (void)line; (void)r; q_call(); }
+static DWORD WINAPI open_use_close(void *arg)
+{
+    (void)arg;
+    FILE *f = fopen("lock589.txt", "w+b");
+    return f && use_stream(f) && fclose(f) == 0;
+}
+static void other_thread_uses_stdio(int line)
+{
+    DWORD ok = 0;
+    HANDLE th = CreateThread(NULL, 0, open_use_close, NULL, 0, NULL);
+    if (WaitForSingleObject(th, 5000) != WAIT_OBJECT_0 || !GetExitCodeThread(th, &ok) || ok != 1) { printf("FAIL line %d: stdio of another thread (%lu)\n", line, ok); fails++; }
+    CloseHandle(th);
+}
+/* fflush(NULL) with a stream whose setvbuf buffer is gone: the program's access violation (bug: the process ended, the
+ * files lock was held), and no lock stays behind */
+static void test_flush_fault(void)
+{
+    FILE *f = fopen("lock589.txt", "w");
+    char *buf = VirtualAlloc(NULL, 8192, MEM_COMMIT, PAGE_READWRITE);
+    DWORD old;
+    volatile int left = 0;
+    CHECK(f && buf && !setvbuf(f, buf, _IOFBF, 4096));
+    fputs("a line\n", f);
+    VirtualProtect(buf, 8192, PAGE_NOACCESS, &old);
+    void *veh = AddVectoredExceptionHandler(1, lock_fault);
+    if (!setjmp(lock_jb)) fflush(NULL); else left = 1;
+    RemoveVectoredExceptionHandler(veh);
+    VirtualProtect(buf, 8192, PAGE_READWRITE, &old);
+    CHECK(left);
+    HANDLE th = CreateThread(NULL, 0, use_stream, f, 0, NULL);
+    CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    CHECK(fflush(NULL) == 0);
+    fclose(f); remove("lock589.txt"); VirtualFree(buf, 0, MEM_RELEASE);
+}
+/* _read, _write, _lseek and _commit on a closed descriptor call the invalid-parameter handler, as Microsoft documents it
+ * (bug: only _read did) */
+static int closed_calls;
+static void __cdecl count_closed(const wchar_t *e, const wchar_t *f, const wchar_t *file, unsigned line, uintptr_t r) { (void)e; (void)f; (void)file; (void)line; (void)r; closed_calls++; }
+static void test_closed_descriptor(void)
+{
+    char c = 0;
+    FILE *f = fopen("lock589.txt", "w+b");
+    int fd = _dup(_fileno(f));
+    fclose(f); remove("lock589.txt");
+    _close(fd);
+    _set_invalid_parameter_handler(count_closed);
+    CHECK(_read(fd, &c, 1) == -1 && errno == EBADF && closed_calls == 1);
+    CHECK(_write(fd, &c, 1) == -1 && errno == EBADF && closed_calls == 2);
+    CHECK(_lseek(fd, 0, SEEK_CUR) == -1 && errno == EBADF && closed_calls == 3);
+    CHECK(_commit(fd) == -1 && errno == EBADF && closed_calls == 4);
+    _set_invalid_parameter_handler(NULL);
+}
+static void test_superseded_unwind(void)
+{
+    static char buf[512];
+    p_stream = fopen("lock589.txt", "w+b");
+    CHECK(p_stream != NULL);
+    if (!p_stream) return;
+    _close(_fileno(p_stream));
+    _set_invalid_parameter_handler(q_invalid);
+    int caught = p_call();
+    _set_invalid_parameter_handler(NULL);
+    CHECK(!caught && q_ran == 1 && p_closed == EOF);
+    for (int i = 0; i < 3; i++) { other_thread_uses_stdio(__LINE__); CHECK(open_use_close(NULL) == 1); }
+
+    FILE *f = p_stream = fopen("lock589.txt", "w+b");
+    setvbuf(f, buf, _IOFBF, sizeof buf);
+    _close(_fileno(f));
+    _set_invalid_parameter_handler(jump_invalid);
+    volatile int left = 0;
+    if (!setjmp(lock_jb)) fclose(f); else left = 1;
+    _set_invalid_parameter_handler(ignore_invalid);
+    CHECK(left);
+    fputc('x', f);     /* fails or is buffered; no fault */
+    fclose(f);
+    _set_invalid_parameter_handler(NULL);
+    other_thread_uses_stdio(__LINE__);
+    remove("lock589.txt");
 }
 /* jumps the runtime does not see (a raw jump out of the invalid-parameter handler, as mingw's SJLJ throw) leave the list of
  * held locks alone; the next one it sees releases them. (Bug: the list lay in the dead stack frames.) */
@@ -1237,6 +1381,9 @@ int main(void)
     test_invalid_params();
     test_thread_module();
     test_stream_unlock();
+    test_superseded_unwind();
+    test_closed_descriptor();
+    test_flush_fault();
     test_unwind_list();
     test_crtdll_data();
     test_type_info_rtti();
