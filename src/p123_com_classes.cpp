@@ -2225,12 +2225,20 @@ public:
     HRESULT WINAPI GetDocumentation(MEMBERID memid, BSTR *pName, BSTR *pDoc, DWORD *pHelpCtx, BSTR *pHelpFile) override
     {
         if (pName && !tt_mem_writable(pName, sizeof(BSTR))) return E_POINTER;
-        if (pDoc && tt_mem_writable(pDoc, sizeof(BSTR))) *pDoc = nullptr;
-        if (pHelpCtx && tt_mem_writable(pHelpCtx, sizeof(DWORD))) *pHelpCtx = 0;
-        if (pHelpFile && tt_mem_writable(pHelpFile, sizeof(BSTR))) *pHelpFile = nullptr;
+        if (pDoc && !tt_mem_writable(pDoc, sizeof(BSTR))) return E_POINTER;
+        if (pHelpCtx && !tt_mem_writable(pHelpCtx, sizeof(DWORD))) return E_POINTER;
+        if (pHelpFile && !tt_mem_writable(pHelpFile, sizeof(BSTR))) return E_POINTER;
+        if (pName) *pName = nullptr;
+        if (pDoc) *pDoc = nullptr;
+        if (pHelpCtx) *pHelpCtx = 0;
+        if (pHelpFile) *pHelpFile = nullptr;
         for (size_t i = 0; i < count_; i++) {
             if (members_[i].id == memid) {
-                if (pName) *pName = alloc_bstr_utf8(members_[i].name);
+                if (pName) {
+                    BSTR b = alloc_bstr_utf8(members_[i].name);
+                    if (!b) return E_OUTOFMEMORY;
+                    *pName = b;
+                }
                 return S_OK;
             }
         }
@@ -2313,14 +2321,16 @@ class XmlElemObj;
 class XmlElemCollectionObj final : public IXMLElementCollection_ {
     struct EnumTearOff final : IEnumVARIANT_ {
         XmlElemCollectionObj *owner_;
+        pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
         size_t pos_ = 0;
         explicit EnumTearOff(XmlElemCollectionObj *o) : owner_(o) {}
+        ~EnumTearOff() { pthread_mutex_destroy(&mu_); }
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return owner_->AddRef(); }
         ULONG WINAPI Release() override { return owner_->Release(); }
         HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pFetched) override;
         HRESULT WINAPI Skip(ULONG celt) override;
-        HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
+        HRESULT WINAPI Reset() override { ScopedLock lk(&mu_); pos_ = 0; return S_OK; }
         HRESULT WINAPI Clone(IEnumVARIANT_ **ppEnum) override;
     };
 
@@ -2902,8 +2912,17 @@ HRESULT WINAPI XmlElemObj::Elem2TearOff::get_attributes(IXMLElementCollection_ *
 
 HRESULT WINAPI XmlElemCollectionObj::EnumTearOff::Next(ULONG celt, VARIANT *rgVar, ULONG *pFetched)
 {
-    if (celt > 0 && (!rgVar || !tt_mem_writable(rgVar, celt * sizeof(VARIANT)))) return E_POINTER;
-    if (pFetched && !tt_mem_writable(pFetched, sizeof(ULONG))) return E_POINTER;
+    if (celt > 1 && !pFetched) return E_INVALIDARG;
+    if (pFetched) {
+        if (!tt_mem_writable(pFetched, sizeof(ULONG))) return E_POINTER;
+        *pFetched = 0;
+    }
+    if (celt > 0) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !rgVar || !tt_mem_writable(rgVar, bytes))
+            return E_POINTER;
+    }
+    ScopedLock lk(&mu_);
     ULONG got = 0;
     while (got < celt && pos_ < owner_->items_.size()) {
         tt_VariantInit(&rgVar[got]);
@@ -2918,9 +2937,10 @@ HRESULT WINAPI XmlElemCollectionObj::EnumTearOff::Next(ULONG celt, VARIANT *rgVa
 }
 HRESULT WINAPI XmlElemCollectionObj::EnumTearOff::Skip(ULONG celt)
 {
-    if (pos_ + celt <= owner_->items_.size()) { pos_ += celt; return S_OK; }
-    pos_ = owner_->items_.size();
-    return S_FALSE;
+    ScopedLock lk(&mu_);
+    if ((size_t)celt > owner_->items_.size() - pos_) { pos_ = owner_->items_.size(); return S_FALSE; }
+    pos_ += celt;
+    return S_OK;
 }
 HRESULT WINAPI XmlElemCollectionObj::EnumTearOff::Clone(IEnumVARIANT_ **ppEnum)
 {
@@ -2928,6 +2948,7 @@ HRESULT WINAPI XmlElemCollectionObj::EnumTearOff::Clone(IEnumVARIANT_ **ppEnum)
     *ppEnum = nullptr;
     auto *en = new (std::nothrow) VariantEnumObj();
     if (!en) return E_OUTOFMEMORY;
+    ScopedLock lk(&mu_);
     for (size_t i = pos_; i < owner_->items_.size(); i++) en->push_dispatch(owner_->items_[i]);
     *ppEnum = en;
     return S_OK;

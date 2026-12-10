@@ -332,7 +332,8 @@ static bool safe_read_wstr_len(const WCHAR *s, int n, std::u16string *out)
     out->clear();
     if (n == 0) return true;
     if (!s) return false;
-    if (n < 0) return safe_read_wstr(s, out, false);
+    if (n == -1) return safe_read_wstr(s, out, false);
+    if (n < 0) return false;
     if ((size_t)n > kMaxGuestStr) return false;
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)n, sizeof(WCHAR), &bytes)) return false;

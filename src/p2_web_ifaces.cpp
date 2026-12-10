@@ -119,7 +119,8 @@ static bool safe_read_wstr(const WCHAR *p, std::u16string *out, bool allow_null 
 
 static bool safe_read_wstr_len(const WCHAR *p, int32_t n, std::u16string *out)
 {
-    if (n < 0) return safe_read_wstr(p, out, true);
+    if (n == -1) return safe_read_wstr(p, out, true);
+    if (n < 0) return false;
     if (n == 0) { out->clear(); return true; }
     if (!p || (size_t)n > kMaxWstrChars) return false;
     size_t bytes = 0;

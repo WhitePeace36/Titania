@@ -1182,8 +1182,9 @@ static std::string normalize_html_tbody(const std::string &html)
     if (tb == std::string::npos) return html;
     size_t tb_gt = lower.find('>', tb);
     size_t tb_end = lower.find("</table>", tb);
-    if (tb_gt == std::string::npos || tb_end == std::string::npos) return html;
-    if (lower.find("<tbody", tb_gt) != std::string::npos) return html;
+    if (tb_gt == std::string::npos || tb_end == std::string::npos || tb_gt >= tb_end) return html;
+    size_t tbody = lower.find("<tbody", tb_gt);
+    if (tbody != std::string::npos && tbody < tb_end) return html;
     return html.substr(0, tb_gt + 1) + "\r\n<TBODY>" +
            html.substr(tb_gt + 1, tb_end - (tb_gt + 1)) + "</TBODY>" +
            html.substr(tb_end);
@@ -2128,11 +2129,19 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         HRESULT WINAPI LoadHistory(IStream_m *, ttcom::IBindCtx *) override { return S_OK; }
         HRESULT WINAPI SaveHistory(IStream_m *) override { return S_OK; }
-        HRESULT WINAPI SetPositionCookie(DWORD c) override { pos_cookie_ = c; return S_OK; }
+        HRESULT WINAPI SetPositionCookie(DWORD c) override
+        {
+            pthread_mutex_lock(&o_->mu_);
+            pos_cookie_ = c;
+            pthread_mutex_unlock(&o_->mu_);
+            return S_OK;
+        }
         HRESULT WINAPI GetPositionCookie(DWORD *c) override
         {
             if (!c || !tt_mem_writable(c, sizeof(DWORD))) return E_POINTER;
+            pthread_mutex_lock(&o_->mu_);
             *c = pos_cookie_;
+            pthread_mutex_unlock(&o_->mu_);
             return S_OK;
         }
     };

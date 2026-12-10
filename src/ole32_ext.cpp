@@ -755,9 +755,9 @@ public:
     }
     HRESULT WINAPI Skip(ULONG celt) override
     {
-        if (pos_ + celt <= items_.size()) { pos_ += celt; return S_OK; }
-        pos_ = items_.size();
-        return S_FALSE;
+        if ((size_t)celt > items_.size() - pos_) { pos_ = items_.size(); return S_FALSE; }
+        pos_ += celt;
+        return S_OK;
     }
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumFORMATETC_ **out) override
@@ -793,9 +793,9 @@ public:
     }
     HRESULT WINAPI Skip(ULONG celt) override
     {
-        if (pos_ + celt <= items_.size()) { pos_ += celt; return S_OK; }
-        pos_ = items_.size();
-        return S_FALSE;
+        if ((size_t)celt > items_.size() - pos_) { pos_ = items_.size(); return S_FALSE; }
+        pos_ += celt;
+        return S_OK;
     }
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumSTATDATA_ **out) override

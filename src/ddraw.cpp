@@ -735,6 +735,7 @@ struct Surface {
     Palette *pal = nullptr;
     Clipper *clip = nullptr;
     bool locked = false, dc_out = false, lost = false, client_mem = false;
+    bool created_frontbuffer = false;       /* standalone v1 surface created with DDSCAPS_FRONTBUFFER */
     DWORD lock_flags = 0;
     RECT lock_rect = {};
     DWORD uniq = 1, priority = 0, lod = 0;
@@ -1181,6 +1182,18 @@ ULONG surf_release(Surface *s)
     return (ULONG)(n < 0 ? 0 : n);
 }
 void palette_release(Palette *p) { if (p) p->Release(); }
+static bool has_flip_link(Surface *s)
+{
+    for (Surface *c : s->attached) if (!(c->desc.caps.dwCaps & DDSCAPS_ZBUFFER)) return true;
+    for (Surface *p : s->parents) if (!(p->desc.caps.dwCaps & DDSCAPS_ZBUFFER)) return true;
+    return false;
+}
+static void clear_manual_flip_caps_if_unlinked(Surface *s)
+{
+    if (!s->chain.empty() || has_flip_link(s)) return;
+    s->desc.caps.dwCaps &= ~DDSCAPS_FLIP;
+    if (!s->created_frontbuffer) s->desc.caps.dwCaps &= ~DDSCAPS_FRONTBUFFER;
+}
 void surface_free_one(Surface *s)
 {
     DirectDraw *d = s->dd;
@@ -1188,12 +1201,18 @@ void surface_free_one(Surface *s)
     for (size_t i = 0; i < s->attached.size(); i++)
         if (s->attached_ver[i]) {
             Surface *c = s->attached[i];
+            bool was_flip_link = !(c->desc.caps.dwCaps & DDSCAPS_ZBUFFER);
             c->parents.erase(std::remove(c->parents.begin(), c->parents.end(), s), c->parents.end());
+            if (was_flip_link) clear_manual_flip_caps_if_unlinked(c);
             explicit_children.push_back(c);
         }
     s->attached.clear(); s->attached_ver.clear();
     for (Surface *c : explicit_children) surf_release(c);   /* may free c: s is no longer on its parents list */
-    for (Surface *p : s->parents) detach_from(p, s);        /* an explicitly attached surface going away */
+    bool s_is_flip_child = !(s->desc.caps.dwCaps & DDSCAPS_ZBUFFER);
+    for (Surface *p : s->parents) {
+        detach_from(p, s);        /* an explicitly attached surface going away */
+        if (s_is_flip_child) clear_manual_flip_caps_if_unlinked(p);
+    }
     s->parents.clear();
     palette_release(s->pal);
     if (s->clip) s->clip->Release();
@@ -1362,6 +1381,7 @@ HRESULT create_surface(DirectDraw *d, int ver, DDSD2 *in, void **out, void *oute
             }
         }
         s->desc.caps.dwCaps = c;
+        s->created_frontbuffer = !flip && (caps & DDSCAPS_FRONTBUFFER) != 0;
         if (req.dwFlags & DDSD_CKSRCBLT) { s->desc.dwFlags |= DDSD_CKSRCBLT; s->desc.ckSrcBlt = req.ckSrcBlt; }
         if (req.dwFlags & DDSD_CKDESTBLT) { s->desc.dwFlags |= DDSD_CKDESTBLT; s->desc.ckDestBlt = req.ckDestBlt; }
         if ((req.dwFlags & DDSD_ZBUFFERBITDEPTH) && (caps & DDSCAPS_ZBUFFER)) { s->desc.dwFlags |= DDSD_ZBUFFERBITDEPTH; s->desc.dwMipMapCount = pf.dwRGBBitCount; }
@@ -1606,26 +1626,27 @@ HRESULT SurfIface::QueryInterface(const GUID &iid, void **out)
 ULONG SurfIface::AddRef() { return surf_addref(s); }
 ULONG SurfIface::Release() { return surf_release(s); }
 
-static bool has_flip_link(Surface *s)
-{
-    for (Surface *c : s->attached) if (!(c->desc.caps.dwCaps & DDSCAPS_ZBUFFER)) return true;
-    for (Surface *p : s->parents) if (!(p->desc.caps.dwCaps & DDSCAPS_ZBUFFER)) return true;
-    return false;
-}
 static void collect_manual_flip_chain(Surface *front, std::vector<Surface *> &ch)
 {
     ch.clear();
     ch.push_back(front);
+    /* Follow outgoing non-zbuffer attachments forward from front. */
     for (;;) {
         Surface *cur = ch.back(), *next = nullptr;
         for (Surface *c : cur->attached)
             if (!(c->desc.caps.dwCaps & DDSCAPS_ZBUFFER) && std::find(ch.begin(), ch.end(), c) == ch.end()) { next = c; break; }
-        if (!next) {
-            for (Surface *p : cur->parents)
-                if (!(p->desc.caps.dwCaps & DDSCAPS_ZBUFFER) && std::find(ch.begin(), ch.end(), p) == ch.end()) { next = p; break; }
-        }
         if (!next) break;
         ch.push_back(next);
+    }
+    /* Follow incoming non-zbuffer parent links backward from front so a chain
+     * built as back1 -> front -> back2 includes back1 as well as back2. */
+    for (Surface *cur = front;;) {
+        Surface *prev = nullptr;
+        for (Surface *p : cur->parents)
+            if (!(p->desc.caps.dwCaps & DDSCAPS_ZBUFFER) && std::find(ch.begin(), ch.end(), p) == ch.end()) { prev = p; break; }
+        if (!prev) break;
+        ch.push_back(prev);
+        cur = prev;
     }
 }
 HRESULT SurfIface::AddAttachedSurface(void *p)
@@ -1682,8 +1703,8 @@ HRESULT SurfIface::DeleteAttachedSurface(DWORD flags, void *p)
         s->attached.erase(s->attached.begin() + (long)i); s->attached_ver.erase(s->attached_ver.begin() + (long)i);
         x->parents.erase(std::find(x->parents.begin(), x->parents.end(), s));
         if (was_flip_link) {
-            if (!has_flip_link(s)) { s->desc.caps.dwCaps &= ~(DDSCAPS_FLIP | DDSCAPS_FRONTBUFFER); }
-            if (!has_flip_link(x)) { x->desc.caps.dwCaps &= ~(DDSCAPS_FLIP | DDSCAPS_FRONTBUFFER); }
+            clear_manual_flip_caps_if_unlinked(s);
+            clear_manual_flip_caps_if_unlinked(x);
         }
         surf_release(x);
         return DD_OK;
@@ -3020,7 +3041,7 @@ HRESULT WINAPI tt_ddraw_GetSurfaceFromDC(HDC dc, void **out, HDC *hdc)
     Guard g;
     for (DirectDraw *d : g_ddraws)
         for (Surface *s : d->surfaces)
-            if (s->st->dc && s->st->dc == dc) { *out = surf_iface(s, 7); surf_addref(s); if (hdc) *hdc = dc; return DD_OK; }
+            if (s->dc_out && s->st->dc && s->st->dc == dc) { *out = surf_iface(s, 7); surf_addref(s); if (hdc) *hdc = dc; return DD_OK; }
     return DDERR_NOTFOUND;
 }
 

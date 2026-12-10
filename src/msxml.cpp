@@ -41,6 +41,7 @@
 #include <stdarg.h>
 #include <string>
 #include <vector>
+#include <unordered_map>
 #include <unordered_set>
 
 /* Older libxml2 (Ubuntu 24.04 ships 2.9.14): the few newer calls msxml uses, rebuilt from the old
@@ -676,6 +677,7 @@ template <class I> struct NodeImpl : I {
 struct Document : NodeImpl<IXMLDOMDocument3> {
     xmlDocPtr xdoc;
     std::unordered_set<xmlNodePtr> detached;   /* root unlinked subtrees only, freed with the document */
+    std::unordered_map<xmlNodePtr, std::vector<std::pair<std::string, xmlAttrPtr>>> pi_attrs; /* cached PI pseudo-attributes */
     std::vector<xmlDocPtr> retired;       /* documents replaced by a later load (wrappers may still point into them) */
     bool async = true, validate_on_parse = true, resolve = false, preserve_ws = false;
     std::string sel_ns, sel_lang = "XPath", url;
@@ -703,6 +705,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     void destroy() override
     {
         /* every wrapper is gone (they hold references to the document): free root detached subtrees */
+        pi_attrs.clear();
         std::vector<xmlNodePtr> roots(detached.begin(), detached.end());
         detached.clear();
         for (xmlNodePtr n : roots) {
@@ -1400,6 +1403,7 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
             if (eq == std::string::npos) break;
             std::string name = d.substr(i, eq - i);
             while (!name.empty() && strchr(" \t\r\n", name.back())) name.pop_back();
+            if (name.empty()) break;
             size_t q = eq + 1;
             while (q < d.size() && strchr(" \t\r\n", d[q])) q++;
             if (q >= d.size() || (d[q] != '"' && d[q] != '\'')) break;
@@ -1413,9 +1417,27 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
     IXMLDOMNode *make_attr_locked(const std::string &name, const std::string &val)
     {
         Document *d = cur_doc();
-        xmlAttrPtr a = xmlNewDocProp(d->xdoc, X(name), X(val));
+        auto &vec = d->pi_attrs[pi];
+        for (auto &e : vec) {
+            if (e.first == name && e.second && !e.second->parent && d->detached.count((xmlNodePtr)e.second)) {
+                xmlChar *cur = xmlNodeGetContent((xmlNodePtr)e.second);
+                bool same_val = cur && strcmp((const char *)cur, val.c_str()) == 0;
+                if (cur) xmlFree(cur);
+                if (!same_val) {
+                    xmlNodeSetContent((xmlNodePtr)e.second, NULL);
+                    if (!val.empty()) xmlNodeAddContent((xmlNodePtr)e.second, X(val));
+                }
+                return wrap((xmlNodePtr)e.second, d);
+            }
+        }
+        xmlAttrPtr a = xmlNewDocProp(d->xdoc, X(name), NULL);
         if (!a) return NULL;
+        if (!val.empty()) xmlNodeAddContent((xmlNodePtr)a, X(val));
         d->detached.insert((xmlNodePtr)a);
+        for (auto &e : vec) {
+            if (e.first == name) { e.second = a; return wrap((xmlNodePtr)a, d); }
+        }
+        vec.push_back({ name, a });
         return wrap((xmlNodePtr)a, d);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -3586,9 +3608,10 @@ bool tt_msxml_doc_bytes(IUnknown *u, std::string *out)
 }
 bool tt_msxml_xslt_transform(const std::string &xml_bytes, const std::string &xsl_bytes, std::string *out_utf8)
 {
-    if (!out_utf8) return false;
+    if (!out_utf8 || xml_bytes.size() > (size_t)INT_MAX || xsl_bytes.size() > (size_t)INT_MAX) return false;
     out_utf8->clear();
     tt::ScopedLock lock_(msx::msx_lock);
+    msx::PolicyScope policy_(&msx::no_loads);
     if (!msx::xslt_load()) return false;
     xmlDocPtr xdoc = xmlReadMemory(xml_bytes.data(), (int)xml_bytes.size(), "input.xml", NULL,
                                    XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
@@ -3601,7 +3624,7 @@ bool tt_msxml_xslt_transform(const std::string &xml_bytes, const std::string &xs
     xmlFreeDoc(sdoc);
     if (!st) { xmlFreeDoc(xdoc); return false; }
     BSTR b = NULL;
-    hr = msx::xslt_transform(st, (xmlNodePtr)xdoc, { false, false, false, false, 0 }, {}, &b, NULL);
+    hr = msx::xslt_transform(st, (xmlNodePtr)xdoc, msx::xslt_settings(NULL), {}, &b, NULL);
     msx::xslt.free_style(st);
     xmlFreeDoc(xdoc);
     if (hr < 0 || !b) { if (b) tt_SysFreeString(b); return false; }
