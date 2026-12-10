@@ -1,0 +1,351 @@
+/* \Device\Afd ioctls (IOCTL_AFD_POLL as wepoll, libuv and mio use it) and NT asynchronous I/O: NtReadFile, NtWriteFile,
+ * NtDeviceIoControlFile and NtFsControlFile with an event, an APC, a completion port; STATUS_PENDING and IO_STATUS_BLOCK
+ * rules; completions into memory the program freed. Follows Wine's dlls/ws2_32/tests/afd.c, which runs on Windows. */
+#define _WIN32_WINNT 0x0A00
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <winternl.h>
+#include <stdio.h>
+#include <stddef.h>
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s (wsa %d, err %lu)\n", __LINE__, #c, WSAGetLastError(), GetLastError()); fails++; } } while (0)
+#define POLL_READ 1
+#define POLL_WRITE 4
+#define POLL_HUP 8
+#define POLL_RESET 0x10
+#define POLL_CLOSE 0x20
+#define POLL_CONNECT 0x40
+#define POLL_ACCEPT 0x80
+#define POLL_CONNECT_ERR 0x100
+#define IOCTL_POLL 0x12024
+#define IOCTL_RECV 0x12017
+#define IOCTL_SEND 0x1201F
+#define IOCTL_BIND 0x12003
+#define IOCTL_GETSOCKNAME 0x1202F
+#pragma pack(push, 4)
+typedef struct { LONGLONG timeout; ULONG count; BOOLEAN exclusive; struct { SOCKET s; int flags, status; } e[4]; } POLLP;
+#pragma pack(pop)
+#define PSIZE(n) ((ULONG)offsetof(POLLP, e[n]))
+typedef NTSTATUS (NTAPI *ioctl_t)(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, ULONG, void *, ULONG, void *, ULONG);
+typedef NTSTATUS (NTAPI *rw_t)(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, void *, ULONG, LARGE_INTEGER *, ULONG *);
+typedef NTSTATUS (NTAPI *cancel_t)(HANDLE, IO_STATUS_BLOCK *, IO_STATUS_BLOCK *);
+static ioctl_t pIoctl, pFsctl;
+static rw_t pRead, pWrite;
+static cancel_t pCancelEx;
+#define PENDING ((NTSTATUS)0x103)
+#define TIMEDOUT ((NTSTATUS)0x102)
+#define CANCELLED ((NTSTATUS)0xC0000120)
+#define BADPARAM ((NTSTATUS)0xC000000D)
+#define BADHANDLE ((NTSTATUS)0xC0000008)
+
+static void tcp_pair(SOCKET *a, SOCKET *b)
+{
+    SOCKET l = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    int len = sizeof sa;
+    bind(l, (struct sockaddr *)&sa, sizeof sa); listen(l, 1); getsockname(l, (struct sockaddr *)&sa, &len);
+    *a = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(!connect(*a, (struct sockaddr *)&sa, sizeof sa));
+    *b = accept(l, NULL, NULL);
+    closesocket(l);
+}
+static HANDLE afd_open(const WCHAR *name)
+{
+    UNICODE_STRING u; OBJECT_ATTRIBUTES oa; IO_STATUS_BLOCK io; HANDLE h = NULL;
+    RtlInitUnicodeString(&u, name);
+    InitializeObjectAttributes(&oa, &u, 0, NULL, NULL);
+    return NtOpenFile(&h, SYNCHRONIZE, &oa, &io, FILE_SHARE_READ | FILE_SHARE_WRITE, 0) ? NULL : h;
+}
+static NTSTATUS poll1(HANDLE h, HANDLE ev, void *ctx, IO_STATUS_BLOCK *io, SOCKET s, int flags, LONGLONG timeout, BOOLEAN excl, POLLP *out)
+{
+    POLLP in = { .timeout = timeout, .count = 1, .exclusive = excl };
+    in.e[0].s = s; in.e[0].flags = flags;
+    memset(out, 0xcc, sizeof *out);
+    return pIoctl(h, ev, NULL, ctx, io, IOCTL_POLL, &in, PSIZE(1), out, PSIZE(1));
+}
+/* the events a socket has now */
+static int now_(SOCKET s, int flags)
+{
+    IO_STATUS_BLOCK io; POLLP out;
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    NTSTATUS st = poll1((HANDLE)s, ev, NULL, &io, s, flags, 0, FALSE, &out);
+    CloseHandle(ev);
+    if (st) return -1;
+    return io.Information == PSIZE(0) && !out.count ? 0 : io.Information == PSIZE(1) && out.count == 1 && out.e[0].s == s ? out.e[0].flags : -2;
+}
+static LONG apcs;
+static void NTAPI apc(void *ctx, IO_STATUS_BLOCK *io, ULONG r) { CHECK(ctx == (void *)0x1234); CHECK(!r); (void)io; apcs++; }
+
+static void test_poll(void)
+{
+    SOCKET a, b;
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL), ev2 = CreateEventW(NULL, TRUE, FALSE, NULL);
+    HANDLE afd = afd_open(L"\\Device\\Afd\\Wepoll"), h2 = afd_open(L"\\Device\\Afd");
+    IO_STATUS_BLOCK io, io2, cio; POLLP out, out2, in;
+    CHECK(afd && h2); CloseHandle(h2);
+    CHECK(!afd_open(L"\\Device\\Afdx"));
+    tcp_pair(&a, &b);
+    /* arguments */
+    memset(&in, 0, sizeof in); in.count = 1; in.e[0].s = a; in.e[0].flags = POLL_READ;
+    CHECK(pIoctl(afd, ev, NULL, NULL, &io, IOCTL_POLL, &in, PSIZE(1), NULL, 0) == BADPARAM);
+    CHECK(pIoctl(afd, ev, NULL, NULL, &io, IOCTL_POLL, &in, PSIZE(1) - 1, &out, PSIZE(1)) == BADPARAM);
+    in.count = 2;
+    CHECK(pIoctl(afd, ev, NULL, NULL, &io, IOCTL_POLL, &in, PSIZE(1), &out, PSIZE(1)) == BADPARAM);
+    in.count = 0;
+    CHECK(pIoctl(afd, ev, NULL, NULL, &io, IOCTL_POLL, &in, PSIZE(1), &out, PSIZE(1)) == BADPARAM);
+    in.count = 0x7FFFFFFF;
+    CHECK(pIoctl(afd, ev, NULL, NULL, &io, IOCTL_POLL, &in, PSIZE(1), &out, PSIZE(1)) == BADPARAM);
+    CHECK(poll1(afd, ev, NULL, &io, (SOCKET)0xdeadbe0, ~0, 0, FALSE, &out) == BADHANDLE);
+    CHECK(poll1(afd, ev, NULL, &io, (SOCKET)ev, ~0, 0, FALSE, &out) == BADHANDLE);
+    CHECK(poll1(afd, ev, NULL, &io, (SOCKET)afd, ~0, 0, FALSE, &out) == BADHANDLE);
+    /* what is there at once */
+    CHECK(now_(a, ~0) == (POLL_WRITE | POLL_CONNECT));
+    CHECK(now_(a, POLL_READ) == 0);
+    send(b, "x", 1, 0); Sleep(50);
+    CHECK(now_(a, ~0) == (POLL_READ | POLL_WRITE | POLL_CONNECT));
+    /* pending until data comes: the block is untouched, the event cleared */
+    char c; recv(a, &c, 1, 0);
+    memset(&io, 0xcc, sizeof io); SetEvent(ev);
+    CHECK(poll1(afd, ev, NULL, &io, a, POLL_READ | POLL_HUP | POLL_RESET, MAXLONGLONG, FALSE, &out) == PENDING);
+    CHECK(io.Status == (NTSTATUS)0xcccccccc);
+    CHECK(WaitForSingleObject(ev, 50) == WAIT_TIMEOUT);
+    send(b, "x", 1, 0);
+    CHECK(!WaitForSingleObject(ev, 2000));
+    CHECK(!io.Status && io.Information == PSIZE(1) && out.count == 1 && out.e[0].s == a && out.e[0].flags == POLL_READ && !out.e[0].status);
+    recv(a, &c, 1, 0);
+    /* time */
+    DWORD t = GetTickCount();
+    CHECK(poll1(afd, ev, NULL, &io, a, POLL_READ, -100 * 10000, FALSE, &out) == PENDING);
+    CHECK(!WaitForSingleObject(ev, 2000));
+    CHECK(io.Status == TIMEDOUT && io.Information == PSIZE(0) && !out.count);
+    t = GetTickCount() - t; CHECK(t >= 90 && t < 1500);
+    /* a cancelled one, by its block; nothing left to cancel after */
+    CHECK(poll1(afd, ev, NULL, &io, a, POLL_READ, MAXLONGLONG, FALSE, &out) == PENDING);
+    CHECK(!pCancelEx(afd, &io, &cio));
+    CHECK(!WaitForSingleObject(ev, 2000) && io.Status == CANCELLED);
+    CHECK(pCancelEx(afd, &io, &cio) == (NTSTATUS)0xC0000225);
+    CHECK(poll1(afd, ev, NULL, &io, a, POLL_READ, MAXLONGLONG, FALSE, &out) == PENDING);
+    CHECK(CancelIo(afd) && !WaitForSingleObject(ev, 2000) && io.Status == CANCELLED);
+    /* exclusive: the next exclusive one ends the first */
+    CHECK(poll1(afd, ev, NULL, &io, a, POLL_READ, MAXLONGLONG, TRUE, &out) == PENDING);
+    CHECK(poll1(afd, ev2, NULL, &io2, a, POLL_READ, MAXLONGLONG, TRUE, &out2) == PENDING);
+    CHECK(!WaitForSingleObject(ev, 2000) && !io.Status && !out.count);
+    CHECK(WaitForSingleObject(ev2, 50) == WAIT_TIMEOUT);
+    CancelIo(afd); CHECK(!WaitForSingleObject(ev2, 2000));
+    /* several sockets, two polls on one socket: one is over, the other still waits */
+    memset(&in, 0, sizeof in); in.timeout = MAXLONGLONG; in.count = 3;
+    in.e[0].s = a; in.e[0].flags = POLL_READ; in.e[1].s = b; in.e[1].flags = POLL_READ; in.e[2].s = a; in.e[2].flags = POLL_READ;
+    CHECK(pIoctl(afd, ev, NULL, NULL, &io, IOCTL_POLL, &in, PSIZE(3), &out, PSIZE(3)) == PENDING);
+    CHECK(poll1(afd, ev2, NULL, &io2, a, POLL_HUP, MAXLONGLONG, FALSE, &out2) == PENDING);
+    send(a, "y", 1, 0);
+    CHECK(!WaitForSingleObject(ev, 2000) && out.count == 1 && out.e[0].s == b);
+    CHECK(WaitForSingleObject(ev2, 50) == WAIT_TIMEOUT);
+    shutdown(b, SD_SEND);
+    CHECK(!WaitForSingleObject(ev2, 2000) && out2.e[0].flags == POLL_HUP);
+    /* the socket closes under a poll; the handle of a poll closes */
+    CHECK(poll1(afd, ev, NULL, &io, b, POLL_CLOSE | POLL_RESET, MAXLONGLONG, FALSE, &out) == PENDING);
+    closesocket(b);
+    CHECK(!WaitForSingleObject(ev, 2000) && !io.Status && out.count == 1 && out.e[0].flags == POLL_CLOSE);
+    closesocket(a);
+    tcp_pair(&a, &b);
+    CHECK(poll1(afd, ev, NULL, &io, a, POLL_READ, MAXLONGLONG, FALSE, &out) == PENDING);
+    CloseHandle(afd);
+    CHECK(!WaitForSingleObject(ev, 2000) && io.Status == CANCELLED);
+    /* a reset, through a completion port on the socket itself; FILE_SKIP_COMPLETION_PORT_ON_SUCCESS */
+    HANDLE port = CreateIoCompletionPort((HANDLE)a, NULL, 77, 1);
+    DWORD n; ULONG_PTR key; OVERLAPPED *ov;
+    CHECK(poll1((HANDLE)a, NULL, (void *)0x1234, &io, a, POLL_WRITE, MAXLONGLONG, FALSE, &out) == 0);
+    CHECK(GetQueuedCompletionStatus(port, &n, &key, &ov, 2000) && key == 77 && ov == (void *)0x1234 && n == PSIZE(1));
+    CHECK(poll1((HANDLE)a, NULL, NULL, &io, a, POLL_WRITE, MAXLONGLONG, FALSE, &out) == 0);
+    CHECK(!GetQueuedCompletionStatus(port, &n, &key, &ov, 0) && !ov);   /* no context: no packet */
+    SetFileCompletionNotificationModes((HANDLE)a, 1);
+    CHECK(poll1((HANDLE)a, NULL, (void *)0x1234, &io, a, POLL_WRITE, MAXLONGLONG, FALSE, &out) == 0);
+    CHECK(!GetQueuedCompletionStatus(port, &n, &key, &ov, 0) && !ov);
+    CHECK(poll1((HANDLE)a, NULL, (void *)0x1234, &io, a, POLL_RESET | POLL_READ, MAXLONGLONG, FALSE, &out) == PENDING);
+    struct linger lg = { 1, 0 };
+    setsockopt(b, SOL_SOCKET, SO_LINGER, (char *)&lg, sizeof lg); closesocket(b);
+    CHECK(GetQueuedCompletionStatus(port, &n, &key, &ov, 2000) && out.count == 1 && out.e[0].flags == POLL_RESET);
+    CHECK(pIoctl((HANDLE)a, NULL, apc, NULL, &io, IOCTL_POLL, &in, PSIZE(1), &out, PSIZE(1)) == BADPARAM);   /* an APC with a port */
+    closesocket(a); CloseHandle(port);
+    /* a listener and a connection that fails */
+    SOCKET l = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    int len = sizeof sa;
+    CHECK(now_(l, ~0) == 0);
+    bind(l, (struct sockaddr *)&sa, sizeof sa); getsockname(l, (struct sockaddr *)&sa, &len);
+    u_long one = 1;
+    a = socket(AF_INET, SOCK_STREAM, 0); ioctlsocket(a, FIONBIO, &one);
+    CHECK(poll1((HANDLE)l, ev, NULL, &io, a, ~POLL_CLOSE, MAXLONGLONG, FALSE, &out) == PENDING);   /* before connect */
+    connect(a, (struct sockaddr *)&sa, sizeof sa);
+    CHECK(!WaitForSingleObject(ev, 5000) && out.e[0].flags == POLL_CONNECT_ERR && out.e[0].status == (int)0xC0000236);
+    closesocket(a);
+    listen(l, 2);
+    CHECK(pIoctl((HANDLE)l, ev, apc, (void *)0x1234, &io, IOCTL_POLL, &(POLLP){ .timeout = MAXLONGLONG, .count = 1, .e = { { l, POLL_ACCEPT, 0 } } }, PSIZE(1), &out, PSIZE(1)) == PENDING);
+    a = socket(AF_INET, SOCK_STREAM, 0); ioctlsocket(a, FIONBIO, &one);
+    connect(a, (struct sockaddr *)&sa, sizeof sa);
+    while (SleepEx(2000, TRUE) == WAIT_IO_COMPLETION && !apcs) { }
+    CHECK(apcs == 1 && out.e[0].flags == POLL_ACCEPT);
+    CHECK(!WaitForSingleObject(ev, 0));
+    CHECK(poll1((HANDLE)l, ev, NULL, &io, a, POLL_WRITE, MAXLONGLONG, FALSE, &out) == 0 || !WaitForSingleObject(ev, 2000));
+    CHECK(out.e[0].flags == POLL_WRITE);
+    closesocket(a); closesocket(l); CloseHandle(ev); CloseHandle(ev2);
+}
+static void test_sock_io(void)
+{
+    SOCKET a, b; IO_STATUS_BLOCK io; char buf[16];
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    tcp_pair(&a, &b);
+    struct { WSABUF *b; ULONG n; int afd, tdi; } p;
+    WSABUF w[2] = { { 2, buf }, { 8, buf + 2 } };
+    p.b = w; p.n = 2; p.afd = 0; p.tdi = 0x20;
+    memset(&io, 0xcc, sizeof io);
+    CHECK(pIoctl((HANDLE)a, ev, NULL, NULL, &io, IOCTL_RECV, &p, sizeof p - 1, NULL, 0) == BADPARAM);
+    CHECK(pIoctl((HANDLE)a, ev, NULL, NULL, &io, IOCTL_RECV, &p, sizeof p, NULL, 0) == PENDING);
+    CHECK(io.Status == (NTSTATUS)0xcccccccc);
+    send(b, "hello", 5, 0);
+    CHECK(!WaitForSingleObject(ev, 2000) && !io.Status && io.Information == 5 && !memcmp(buf, "hello", 5));
+    u_long one = 1; ioctlsocket(a, FIONBIO, &one);
+    CHECK(pIoctl((HANDLE)a, ev, NULL, NULL, &io, IOCTL_RECV, &p, sizeof p, NULL, 0) == (NTSTATUS)0xC00000A3);   /* DEVICE_NOT_READY */
+    p.afd = 2;
+    CHECK(pIoctl((HANDLE)a, ev, NULL, NULL, &io, IOCTL_RECV, &p, sizeof p, NULL, 0) == PENDING);
+    WSABUF w2 = { 3, (char *)"abc" };
+    struct { WSABUF *b; ULONG n; int afd, tdi; } q = { &w2, 1, 0, 0 };
+    IO_STATUS_BLOCK io2;
+    CHECK(pIoctl((HANDLE)b, NULL, NULL, NULL, &io2, IOCTL_SEND, &q, sizeof q, NULL, 0) == 0 && io2.Information == 3);
+    CHECK(!WaitForSingleObject(ev, 2000) && io.Information == 3 && !memcmp(buf, "abc", 3));
+    /* NtReadFile/NtWriteFile on a socket pend too; its handle's close cancels */
+    CHECK(pRead((HANDLE)a, ev, NULL, NULL, &io, buf, sizeof buf, NULL, NULL) == PENDING);
+    CHECK(pWrite((HANDLE)b, NULL, NULL, NULL, &io2, (void *)"de", 2, NULL, NULL) == 0);
+    CHECK(!WaitForSingleObject(ev, 2000) && io.Information == 2);
+    CHECK(pRead((HANDLE)a, ev, NULL, NULL, &io, buf, sizeof buf, NULL, NULL) == PENDING);
+    closesocket(a);
+    CHECK(!WaitForSingleObject(ev, 2000) && io.Status == CANCELLED);
+    closesocket(b);
+    /* bind { unknown, address } gives the address back; getsockname */
+    struct { int x; struct sockaddr_in sa; } bi = { 0, { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) } };
+    struct sockaddr_in o = { 0 }, o2 = { 0 };
+    a = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(pIoctl((HANDLE)a, ev, NULL, NULL, &io, IOCTL_GETSOCKNAME, NULL, 0, &o, sizeof o) == BADPARAM);
+    CHECK(!pIoctl((HANDLE)a, ev, NULL, NULL, &io, IOCTL_BIND, &bi, sizeof bi, &o, sizeof o) && io.Information == sizeof o && o.sin_port);
+    CHECK(pIoctl((HANDLE)a, ev, NULL, NULL, &io, IOCTL_BIND, &bi, sizeof bi, &o2, sizeof o2) == (NTSTATUS)0xC00001A5);
+    CHECK(!pIoctl((HANDLE)a, ev, NULL, NULL, &io, IOCTL_GETSOCKNAME, NULL, 0, &o2, sizeof o2) && o2.sin_port == o.sin_port);
+    CHECK(pIoctl((HANDLE)a, ev, NULL, NULL, &io, IOCTL_GETSOCKNAME, NULL, 0, &o2, 4) == (NTSTATUS)0xC0000023);
+    CHECK(pIoctl((HANDLE)a, ev, NULL, NULL, &io, 0x12FFF, NULL, 0, NULL, 0) == (NTSTATUS)0xC0000010);
+    closesocket(a); CloseHandle(ev);
+}
+static void test_pipe_file(void)
+{
+    IO_STATUS_BLOCK io, io2; char buf[16]; DWORD n; ULONG_PTR key; OVERLAPPED *ov;
+    HANDLE ev = CreateEventW(NULL, TRUE, TRUE, NULL);
+    WCHAR name[64]; wsprintfW(name, L"\\\\.\\pipe\\tt_afd_%u", GetCurrentProcessId());
+    HANDLE s = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, 0, 1, 4096, 4096, 0, NULL);
+    /* FSCTL_PIPE_LISTEN pends */
+    CHECK(pFsctl(s, ev, NULL, NULL, &io, 0x110008, NULL, 0, NULL, 0) == PENDING);
+    CHECK(WaitForSingleObject(ev, 20) == WAIT_TIMEOUT);
+    HANDLE c = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(!WaitForSingleObject(ev, 2000) && !io.Status);
+    CHECK(pFsctl(s, ev, NULL, NULL, &io, 0x110008, NULL, 0, NULL, 0) == (NTSTATUS)0xC00000B2);   /* PIPE_CONNECTED */
+    /* NtReadFile pends and leaves its block alone, the event, then an APC */
+    memset(&io, 0xcc, sizeof io);
+    CHECK(pRead(s, ev, NULL, NULL, &io, buf, sizeof buf, NULL, NULL) == PENDING && io.Status == (NTSTATUS)0xcccccccc);
+    CHECK(WaitForSingleObject(ev, 20) == WAIT_TIMEOUT);
+    WriteFile(c, "12345", 5, &n, NULL);
+    CHECK(!WaitForSingleObject(ev, 2000) && !io.Status && io.Information == 5 && !memcmp(buf, "12345", 5));
+    apcs = 0;
+    CHECK(pRead(s, NULL, apc, (void *)0x1234, &io, buf, sizeof buf, NULL, NULL) == PENDING);
+    WriteFile(c, "1", 1, &n, NULL);
+    CHECK(SleepEx(2000, TRUE) == WAIT_IO_COMPLETION && apcs == 1 && io.Information == 1);
+    WriteFile(c, "1", 1, &n, NULL);   /* at once: the APC as well */
+    CHECK(pRead(s, NULL, apc, (void *)0x1234, &io, buf, sizeof buf, NULL, NULL) == 0 && io.Information == 1);
+    CHECK(SleepEx(2000, TRUE) == WAIT_IO_COMPLETION && apcs == 2);
+    /* a synchronous handle's APC and event */
+    WriteFile(s, "1", 1, &n, &(OVERLAPPED){ 0 });
+    CHECK(pRead(c, ev, apc, (void *)0x1234, &io, buf, sizeof buf, NULL, NULL) == 0 && io.Information == 1);
+    CHECK(SleepEx(2000, TRUE) == WAIT_IO_COMPLETION && apcs == 3 && !WaitForSingleObject(ev, 0));
+    /* cancelled by its block, through CancelIoEx too */
+    CHECK(pRead(s, ev, NULL, NULL, &io, buf, sizeof buf, NULL, NULL) == PENDING);
+    CHECK(pRead(s, NULL, NULL, NULL, &io2, buf, sizeof buf, NULL, NULL) == PENDING);
+    CHECK(CancelIoEx(s, (OVERLAPPED *)&io));
+    CHECK(!WaitForSingleObject(ev, 2000) && io.Status == CANCELLED);
+    WriteFile(c, "77", 2, &n, NULL);
+    for (int i = 0; i < 200 && *(volatile NTSTATUS *)&io2.Status; i++) Sleep(5);
+    CHECK(!io2.Status && io2.Information == 2);
+    /* a port: the APC context is the packet's OVERLAPPED */
+    HANDLE port = CreateIoCompletionPort(s, NULL, 5, 1);
+    CHECK(pRead(s, NULL, apc, NULL, &io, buf, sizeof buf, NULL, NULL) == BADPARAM);
+    CHECK(pRead(s, NULL, NULL, (void *)0x9999, &io, buf, sizeof buf, NULL, NULL) == PENDING);
+    WriteFile(c, "12", 2, &n, NULL);
+    CHECK(GetQueuedCompletionStatus(port, &n, &key, &ov, 2000) && key == 5 && ov == (void *)0x9999 && n == 2);
+    /* the OVERLAPPED / IO_STATUS_BLOCK is freed with the read pending: no crash, the packet comes */
+    char *vm = VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    OVERLAPPED *fov = (OVERLAPPED *)vm;
+    CHECK(!ReadFile(s, buf, sizeof buf, NULL, fov) && GetLastError() == ERROR_IO_PENDING);
+    VirtualFree(vm, 0, MEM_RELEASE);
+    WriteFile(c, "12", 2, &n, NULL);
+    CHECK(GetQueuedCompletionStatus(port, &n, &key, &ov, 2000) && ov == fov && n == 2);
+    vm = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(pRead(s, NULL, NULL, (void *)0x8888, (IO_STATUS_BLOCK *)vm, buf, sizeof buf, NULL, NULL) == PENDING);
+    VirtualProtect(vm, 4096, PAGE_READONLY, &n);
+    WriteFile(c, "12", 2, &n, NULL);
+    CHECK(GetQueuedCompletionStatus(port, &n, &key, &ov, 2000) && ov == (void *)0x8888);
+    VirtualFree(vm, 0, MEM_RELEASE);
+    CloseHandle(s); CloseHandle(c); CloseHandle(port);
+    /* a file: no file pointer, a byte offset is needed; end of file */
+    WCHAR dir[MAX_PATH], path[MAX_PATH];
+    GetTempPathW(MAX_PATH, dir); GetTempFileNameW(dir, L"afd", 0, path);
+    HANDLE f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    LARGE_INTEGER off = { .QuadPart = 0 };
+    NTSTATUS st = pWrite(f, ev, NULL, NULL, &io, (void *)"abcdef", 6, &off, NULL);
+    CHECK((!st || st == PENDING) && !WaitForSingleObject(ev, 2000) && !io.Status && io.Information == 6);
+    CHECK(pRead(f, ev, NULL, NULL, &io, buf, 4, NULL, NULL) == BADPARAM);
+    off.QuadPart = -2; CHECK(pRead(f, ev, NULL, NULL, &io, buf, 4, &off, NULL) == BADPARAM);
+    off.QuadPart = -1; CHECK((st = pWrite(f, ev, NULL, NULL, &io, (void *)"gh", 2, &off, NULL)) == 0 || st == PENDING);
+    CHECK(!WaitForSingleObject(ev, 2000) && GetFileSize(f, NULL) == 8);
+    off.QuadPart = 6; st = pRead(f, ev, NULL, NULL, &io, buf, 16, &off, NULL);
+    CHECK((!st || st == PENDING) && !WaitForSingleObject(ev, 2000) && io.Information == 2 && !memcmp(buf, "gh", 2));
+    off.QuadPart = 8; st = pRead(f, ev, NULL, NULL, &io, buf, 16, &off, NULL);
+    CHECK(st == PENDING && !WaitForSingleObject(ev, 2000) && io.Status == (NTSTATUS)0xC0000011);
+    CloseHandle(f); CloseHandle(ev);
+}
+/* a receive that completes while closesocket runs: once that returned, nobody writes to the OVERLAPPED */
+static SOCKET race_peer;
+static HANDLE race_go;
+static DWORD WINAPI race_send(void *x) { (void)x; WaitForSingleObject(race_go, 5000); send(race_peer, "x", 1, 0); return 0; }
+static void test_close_race(void)
+{
+    race_go = CreateEventW(NULL, FALSE, FALSE, NULL);
+    int late = 0;
+    for (int i = 0; i < 200; i++) {
+        SOCKET a; tcp_pair(&a, &race_peer);
+        char buf[4]; WSABUF w = { 4, buf }; DWORD fl = 0;
+        volatile OVERLAPPED ov = { 0 };
+        CHECK(WSARecv(a, &w, 1, NULL, &fl, (OVERLAPPED *)&ov, NULL) && WSAGetLastError() == WSA_IO_PENDING);
+        HANDLE t = CreateThread(NULL, 0, race_send, NULL, 0, NULL);
+        SetEvent(race_go);
+        for (volatile int k = 0; k < i * 200; k++) { }
+        closesocket(a);
+        if (ov.Internal == 0x103) late++;   /* not complete when closesocket returned */
+        memset((void *)&ov, 0x5a, sizeof ov);
+        WaitForSingleObject(t, 5000); CloseHandle(t);
+        closesocket(race_peer);
+        if (ov.Internal != (ULONG_PTR)0x5a5a5a5a5a5a5a5aULL) late++;
+    }
+    CHECK(!late);
+    CloseHandle(race_go);
+}
+int main(void)
+{
+    WSADATA wd; WSAStartup(0x202, &wd);
+    HMODULE nt = GetModuleHandleW(L"ntdll");
+    pIoctl = (ioctl_t)(void *)GetProcAddress(nt, "NtDeviceIoControlFile"); pFsctl = (ioctl_t)(void *)GetProcAddress(nt, "NtFsControlFile");
+    pRead = (rw_t)(void *)GetProcAddress(nt, "NtReadFile"); pWrite = (rw_t)(void *)GetProcAddress(nt, "NtWriteFile");
+    pCancelEx = (cancel_t)(void *)GetProcAddress(nt, "NtCancelIoFileEx");
+    test_poll();
+    test_sock_io();
+    test_pipe_file();
+    test_close_race();
+    puts(fails ? "AFD FAILED" : "AFD OK");
+    return fails != 0;
+}

@@ -133,6 +133,7 @@ struct sock_op {
     ~sock_op() { for (xmit_seg &x : segs) if (x.fd >= 0) close(x.fd); }
 };
 struct done_op { sock_op *op; DWORD status; };
+struct afd_ent; struct afd_poll;
 }
 using namespace tt_ws2;
 struct alignas(64) tt_sock {
@@ -175,6 +176,9 @@ struct alignas(64) tt_sock {
     std::vector<sock_op *> accepted_ops;       /* AcceptEx ops moved to as->rq: kept cancellable via CancelIo/closesocket(ls) */
     std::deque<sock_op *> notes; bool note_armed = false;   /* SIO_ADDRESS_LIST_CHANGE waiting for IP Helper's next address change */
     time_t connected_at = 0;
+    struct tt_ws2::afd_ent *afd_polls = nullptr; struct tt_ws2::afd_poll *afd_main = nullptr;   /* IOCTL_AFD_POLL requests watching it (ws2_32_afd.cpp, afd_lock) */
+    uint32_t afd_want = 0;                     /* atomic: the epoll events those need, 0: none */
+    bool afd_quiet = false;                    /* hung up and none of them wants that: not watched for them (m) */
     int deferred_fd = -1;                      /* atomic: the connection a WSAAccept condition deferred (CF_DEFER), for the next accept */
 
     /* Isolated cache line for blocking-waiter list leaf lock (order: m -> wm) */
@@ -227,6 +231,16 @@ extern __thread bool in_blocking, cancel_blocking;
 extern int ep_fd, ep_wake;
 void run_user_apcs();
 uintptr_t cur_sp();
+extern pthread_once_t ep_once;
+void reactor_start();
+void wait_reactor_finishing();
+tt_sock *sock_new(tt_object *o, int family, int type, int proto);
+extern uint64_t afd_next;
+void afd_ready(tt_sock *s, std::vector<afd_poll *> &out);
+void afd_closed(tt_sock *s, std::vector<afd_poll *> &out);
+void afd_finish(std::vector<afd_poll *> &v);
+int afd_timeouts(std::vector<afd_poll *> &out);
+bool afd_cancel(tt_object *o, void *ov, tt_thread *only);
 void abort_waiters_locked(tt_sock *s);
 bool addr_buf_ok(void *wa, int *wlen, int family);
 socklen_t addr_in(const void *wa, int len, sockaddr_storage *out);

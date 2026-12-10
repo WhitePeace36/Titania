@@ -78,6 +78,8 @@ static void sock_teardown(tt_object *o)
     __atomic_store_n(&s->rq_len, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&s->wq_len, 0, __ATOMIC_RELEASE);
     cancel_accepted_locked(s, nullptr, nullptr, c);
+    std::vector<afd_poll *> pc;
+    if (s->afd_polls) afd_closed(s, pc);
     if (s->in_epoll) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, fd, &e); s->in_epoll = false; s->armed = 0; defer_release(o); }
     tt_object *ev = ev_bind_set_locked(s, nullptr); __atomic_store_n(&s->mask, (LONG)0, __ATOMIC_RELAXED); s->hwnd = nullptr;
     retire_fd_locked(s, fd);
@@ -85,6 +87,9 @@ static void sock_teardown(tt_object *o)
     /* a connection WSAAccept deferred goes with the listener, not with the last reference to it */
     if (int dfd = __atomic_exchange_n(&s->deferred_fd, -1, __ATOMIC_ACQ_REL); dfd >= 0) close(dfd);
     for (sock_op *op : c) finish(op, S_CANCELLED, false);
+    afd_finish(pc);
+    afd_cancel(o, nullptr, nullptr);
+    wait_reactor_finishing();
     if (ev) tt_object_release(ev);
 }
 /* CloseHandle of the last handle of a socket (iocp.cpp): what closesocket does. Before, pending

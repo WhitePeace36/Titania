@@ -24,6 +24,7 @@
  */
 #include "titania.h"
 #include "nt_due.h"
+#include "nt_io.h"
 #include "hid.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -441,13 +442,17 @@ void tt_iocp_last_close(tt_object *o)
 void tt_overlapped_complete(tt_object *o, void *ovp, DWORD status, ULONG_PTR bytes, bool sync_success)
 {
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
+    if (__builtin_expect(tt_is_nt_req(ovp), 0)) { tt_nt_req_complete(o, (tt_nt_req *)ovp, status, bytes, sync_success); return; }
     /* Everything needed from the OVERLAPPED is read before Internal says done: from then on it is
      * the program's again, which may free it or reuse it for the next operation (bug: hEvent was
      * read after Internal was written, so a program that reused its OVERLAPPED with a new event at
      * once had that event set by the old completion; tests/pipe.c test_cancelio_thread failed now
      * and then) */
-    bool no_port = (uintptr_t)ov->hEvent & 1;   /* the low bit of hEvent: do not queue a packet */
-    HANDLE ev = (HANDLE)((uintptr_t)ov->hEvent & ~(uintptr_t)1);
+    void *hevp = nullptr;
+    tt_peek_ptr(&ov->hEvent, &hevp);   /* (the program freed its OVERLAPPED: no event, the packet still comes, as on Windows) */
+    uintptr_t hev = (uintptr_t)hevp;
+    bool no_port = hev & 1;   /* the low bit of hEvent: do not queue a packet */
+    HANDLE ev = (HANDLE)(hev & ~(uintptr_t)1);
     tt::Ref e;
     if (ev) e = tt::handle(ev, TT_OBJ_EVENT);
     /* the port too: a port the handle is associated with once the program has seen the completion gets
@@ -456,8 +461,7 @@ void tt_overlapped_complete(tt_object *o, void *ovp, DWORD status, ULONG_PTR byt
      * returned; tests/files.c line 277 failed now and then) */
     tt_object *port = o && !no_port && !(sync_success && (o->port_flags & 1)) ? o->port : nullptr;
     ULONG_PTR key = port ? o->port_key : 0;
-    ov->InternalHigh = bytes;
-    __atomic_store_n(&ov->Internal, (ULONG_PTR)status, __ATOMIC_SEQ_CST);
+    tt_ov_store(ov, status, bytes);
     ov_wake_if_needed(ov);
     if (e) tt_event_set(e.get());
     if (port) tt_iocp_post(port, key, ov, status, bytes);
@@ -642,8 +646,7 @@ WINAPI void ex_apc_thunk(ULONG_PTR a) { ex_apc *x = (ex_apc *)a; ex_apc c = *x; 
 void complete_pending(pending *p, DWORD status, DWORD bytes)
 {
     if (p->apc && p->thread) {
-        p->ov->InternalHigh = bytes;
-        __atomic_store_n(&p->ov->Internal, (ULONG_PTR)status, __ATOMIC_SEQ_CST);
+        tt_ov_store(p->ov, status, bytes);
         ov_wake_if_needed(p->ov);
         ex_apc *a = (ex_apc *)malloc(sizeof *a);
         a->fn = p->apc; a->err = status ? status_to_error(status) : 0; a->bytes = bytes; a->ov = p->ov;
@@ -885,7 +888,7 @@ static WINAPI BOOL tt_CancelIoEx(HANDLE h, OVERLAPPED_ *ov)
 {
     tt::Ref o = tt::handle(h, 0);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!cancel_all_kinds(o.get(), ov, NULL)) { tt_set_last_error(1168 /* ERROR_NOT_FOUND */); return FALSE; }
+    if (!cancel_all_kinds(o.get(), (OVERLAPPED_ *)tt_nt_req_find(ov), NULL)) { tt_set_last_error(1168 /* ERROR_NOT_FOUND */); return FALSE; }
     return TRUE;
 }
 /* CancelIo: only the operations the calling thread issued on the object (bug: it cancelled every
@@ -1265,7 +1268,7 @@ static WINAPI NTSTATUS tt_NtCancelIoFileEx(HANDLE h, IOSB_ *req, IOSB_ *iosb)
     if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET && !tt_http_queue_is(o.get())) return (NTSTATUS)0xC0000024; /* STATUS_OBJECT_TYPE_MISMATCH */
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(iosb, sizeof *iosb, &pst)) return pst;
-    bool any = cancel_all_kinds(o.get(), (OVERLAPPED_ *)req, NULL);
+    bool any = cancel_all_kinds(o.get(), (OVERLAPPED_ *)tt_nt_req_find(req), NULL);
     NTSTATUS st = any ? 0 : (NTSTATUS)0xC0000225;                                     /* STATUS_NOT_FOUND */
     IOSB_ out = {};
     out.Status = (LONG)st;

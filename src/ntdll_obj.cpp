@@ -29,6 +29,8 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+static bool dyn_dir_path(int id, int *root, std::u16string *path);
+static bool dyn_dir_child(int *at, const std::u16string &name, bool ci, std::u16string *path);
 
 extern void tt_named_enumerate(std::vector<std::tuple<std::string, int, int>> &out);
 extern bool tt_privilege_enabled(DWORD luid);
@@ -197,7 +199,8 @@ NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name, OA *oa_o
     size_t n = raw.size();
     bool ci = (oa_copy.Attributes & OBJ_CASE_INSENSITIVE) != 0;
     std::u16string ns;   /* RootDirectory a private namespace (CreatePrivateNamespace): its objects' prefix */
-    int dir = 1;
+    std::u16string sub;  /* directories a program made below it */
+    int dir = 1, at = -100;
     if (oa_copy.RootDirectory) {
         if (obj_pseudo_handle(oa_copy.RootDirectory)) return ST_OBJECT_TYPE_MISMATCH;
         tt::Ref r = tt::handle(oa_copy.RootDirectory, 0);
@@ -206,6 +209,8 @@ NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name, OA *oa_o
         else if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != DIR_KIND) return ST_OBJECT_TYPE_MISMATCH;
         else {
             dir = dir_of(r.get());
+            at = dir;
+            if (dir >= 100 && !dyn_dir_path(dir, &dir, &sub)) return ST_OBJECT_PATH_NOT_FOUND;
             if (dir != DIR_BNO_GLOBAL && dir != DIR_BNO_SESS0 && dir != DIR_BNO_SESS1) return ST_OBJECT_PATH_NOT_FOUND;
         }
         if (n && s[0] == '\\') return ST_OBJECT_PATH_SYNTAX_BAD;
@@ -220,14 +225,21 @@ NTSTATUS object_name(const OA *oa, std::u16string &out, bool need_name, OA *oa_o
     if (!n) return ST_OBJECT_NAME_INVALID;
     /* Global\ and Local\ are the directory's own links; other '\' would be subdirectories */
     size_t u;
-    if (ns.empty() && eq_prefix(s, n, "Global\\", &u, ci)) { dir = -1; s += u; n -= u; }
+    if (!sub.empty()) { }
+    else if (ns.empty() && eq_prefix(s, n, "Global\\", &u, ci)) { dir = -1; s += u; n -= u; }
     else if (ns.empty() && eq_prefix(s, n, "Local\\", &u, ci)) { s += u; n -= u; }
-    for (size_t i = 0; i < n; i++) if (s[i] == '\\') return ST_OBJECT_PATH_NOT_FOUND;
+    if (at < 100) at = dir;
+    for (size_t i = 0; i < n; i++) {   /* a directory made below it (NtCreateDirectoryObject) */
+        if (s[i] != '\\') continue;
+        if (!ns.empty() || !dyn_dir_child(&at, std::u16string((const char16_t *)s, i), ci, &sub)) return ST_OBJECT_PATH_NOT_FOUND;
+        s += i + 1; n -= i + 1; i = (size_t)-1;
+    }
     if (!n) return ST_OBJECT_NAME_INVALID;
     if (!ns.empty()) out = ns;
     else if (dir < 0) out = u"Global\\";
     else { out = u"Session\\"; for (char c : std::to_string(dir)) out += (char16_t)c; out += u'\\'; }
     size_t from = out.size();
+    out += sub;
     out.append((const char16_t *)s, n);
     /* A NUL is a character like any other in an NT object name: "name" and "name\0" (a Length that counts the
      * terminator) are two objects, "wine\0test" is a valid name. The namespace below keeps C strings, so a NUL
@@ -613,6 +625,32 @@ static std::vector<dyn_ns_node> &dyn_ns_nodes()
     static std::vector<dyn_ns_node> v;
     return v;
 }
+/* An object in a directory a program made below \BaseNamedObjects (NtCreateDirectoryObject) has that directory's name in
+ * front of its own, with DIR_SEP where the NT name has a backslash, which names in the namespace below do not have */
+static constexpr char16_t DIR_SEP = 2;
+/* the program's directory id: where it is (*root) and its name below there, with a DIR_SEP at the end; false: gone */
+static bool dyn_dir_path(int id, int *root, std::u16string *path)
+{
+    std::u16string p;
+    tt::ScopedLock l(dyn_ns_lock);
+    while (id >= 100) {
+        const dyn_ns_node *f = nullptr;
+        for (const auto &n : dyn_ns_nodes()) if (n.is_dir && n.id == id) { f = &n; break; }
+        if (!f) return false;
+        p = f->name + DIR_SEP + p;
+        id = f->parent_dir;
+    }
+    *root = id; *path = std::move(p);
+    return true;
+}
+/* one step down from *at: false when no such directory was made */
+static bool dyn_dir_child(int *at, const std::u16string &name, bool ci, std::u16string *path)
+{
+    tt::ScopedLock l(dyn_ns_lock);
+    for (const auto &n : dyn_ns_nodes())
+        if (n.is_dir && n.parent_dir == *at && u16_eq(n.name, name, ci)) { *at = n.id; *path += n.name; *path += DIR_SEP; return true; }
+    return false;
+}
 static void dyn_ns_release_handle(int id, bool is_dir)
 {
     if (id < 100) return;
@@ -723,11 +761,25 @@ static std::vector<ns_entry> dir_entries(int dir)
             bool is_global = name.size() > 7 && !name.compare(0, 7, "Global\\");
             if (is_global != want_global) continue;
             std::u16string nm = u16_utf8_unescape(name, is_global ? 7 : 0);
-            if (!nm.empty()) out.push_back({ std::move(nm), obj_type_u16(std::get<1>(ent), std::get<2>(ent)), {}, -99 });   /* (a link seen this way has no known target: not followed) */
+            if (!nm.empty() && nm.find(DIR_SEP) == nm.npos) out.push_back({ std::move(nm), obj_type_u16(std::get<1>(ent), std::get<2>(ent)), {}, -99 });   /* (a link seen this way has no known target: not followed) */
         }
         break;
     }
-    default: break;
+    default: {
+        int root; std::u16string path;
+        if (!dyn_dir_path(dir, &root, &path) || (root != DIR_BNO_GLOBAL && root != DIR_BNO_SESS0 && root != DIR_BNO_SESS1)) break;
+        std::vector<std::tuple<std::string, int, int>> live;
+        tt_named_enumerate(live);
+        for (const auto &ent : live) {
+            const std::string &name = std::get<0>(ent);
+            bool is_global = name.size() > 7 && !name.compare(0, 7, "Global\\");
+            if (is_global != (root != DIR_BNO_SESS1)) continue;
+            std::u16string nm = u16_utf8_unescape(name, is_global ? 7 : 0);
+            if (nm.size() > path.size() && !nm.compare(0, path.size(), path) && nm.find(DIR_SEP, path.size()) == nm.npos)
+                out.push_back({ nm.substr(path.size()), obj_type_u16(std::get<1>(ent), std::get<2>(ent)), {}, -99 });
+        }
+        break;
+    }
     }
     {
         tt::ScopedLock l(dyn_ns_lock);

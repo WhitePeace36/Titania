@@ -14,6 +14,7 @@
  */
 #include "titania.h"
 #include "proclist.h"
+#include "nt_io.h"
 #include "nt_internal.h"
 #include "fingerprint.h"
 #include "hid.h"
@@ -401,7 +402,7 @@ extern HANDLE tt_pipe_nt_dir(void);
 extern bool tt_pipe_nt_root(HANDLE root, const char *rel, std::string *name, bool *is_dir);
 extern NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, const char *name, ULONG disp, ULONG opts, ULONG type, ULONG rmode,
                                   ULONG cmode, ULONG max_inst, ULONG in_quota, ULONG out_quota, const LONGLONG *timeout, bool inherit);
-extern NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULONG outl, ULONG_PTR *info);
+extern NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULONG outl, ULONG_PTR *info, void *ov = nullptr);
 extern NTSTATUS tt_pipe_query_info(tt_object *o, int cls, void *buf, ULONG len, ULONG_PTR *info);
 extern NTSTATUS tt_pipe_set_info(tt_object *o, int cls, void *buf, ULONG len);
 namespace {
@@ -541,6 +542,16 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
                     return io->Status = e == 231 ? (NTSTATUS_)0xC00000AC /* PIPE_NOT_AVAILABLE */ : e == 2 ? ST_OBJECT_NAME_NOT_FOUND : win32_to_status(e);
                 }
             }
+            memcpy(out, &h, sizeof h);
+            io->Information = 1;   /* FILE_OPENED */
+            return io->Status = ST_SUCCESS;
+        }
+    }
+    {   /* \Device\Afd and anything below it: the socket driver (ws2_32_afd.cpp) */
+        extern HANDLE tt_afd_open();
+        if (!oac.RootDirectory && istarts(oac.name, "\\Device\\Afd") && (oac.name.size() == 11 || oac.name[11] == u'\\')) {
+            HANDLE h = tt_afd_open();
+            if (!h) return io->Status = (NTSTATUS_)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
             memcpy(out, &h, sizeof h);
             io->Information = 1;   /* FILE_OPENED */
             return io->Status = ST_SUCCESS;
@@ -1279,6 +1290,11 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
         if (NTSTATUS_ est = tt_nt_ref(ev, TT_OBJ_EVENT, ev_ref)) return est;
         if (!file_access_ok(ev, 0x2u /* EVENT_MODIFY_STATE */)) return ST_ACCESS_DENIED;
     }
+    if (o->u.file.sock || (code & ~0xFFFu) == 0x12000) {
+        extern bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, HANDLE evh, void *apc, void *ctx, void *iosb, ULONG code, void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *res);
+        NTSTATUS st;
+        if (tt_afd_ioctl(h, o.get(), ev_ref.get(), ev, apc, ctx, io, code, in, inl, out, outl, &st)) return (NTSTATUS_)st;
+    }
     if (o->type == TT_OBJ_FILE && (o->u.file.hid || o->u.file.xusb)) {
         DWORD n = 0, saved = tt_get_last_error();
         NTSTATUS_ st = 0;
@@ -1351,10 +1367,23 @@ static WINAPI NTSTATUS_ tt_NtFsControlFile(HANDLE h, HANDLE ev, void *apc, void 
     if (!tt_probe_write_iosb(io, &pst)) return (NTSTATUS_)pst;
     if (inl && !tt_probe_read_range(in, inl, &pst)) return (NTSTATUS_)pst;
     if (outl && !tt_probe_write_range(out, outl, &pst)) return (NTSTATUS_)pst;
+    tt::Ref ev_ref;
     if (ev) {
-        tt::Ref ev_ref;
         if (NTSTATUS_ est = tt_nt_ref(ev, TT_OBJ_EVENT, ev_ref)) return est;
         if (!file_access_ok(ev, 0x2u /* EVENT_MODIFY_STATE */)) return ST_ACCESS_DENIED;
+    }
+    if (o->type == TT_OBJ_FILE && o->u.file.pipe && o->u.file.overlapped && (code >> 16) == 0x11) {
+        if (apc && o->port) return ST_INVALID_PARAMETER;
+        tt_nt_req *q = tt_nt_req_begin(io, ev_ref.get(), apc, ctx, 0);
+        if (!q) return (NTSTATUS_)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
+        DWORD saved = tt_get_last_error();
+        ULONG_PTR info = 0;
+        NTSTATUS st = tt_pipe_fsctl(h, code, in, inl, out, outl, &info, &q->ov);
+        /* what did not go through the OVERLAPPED: success and warnings (BUFFER_OVERFLOW) complete the request */
+        if (((ULONG)st >> 30) != 3 && st != 0x103 && !q->completed) tt_nt_req_complete(o.get(), q, (DWORD)st, info, st == 0);
+        NTSTATUS rc = tt_nt_req_end(q, st == 0, st == 0x103 ? 997 : 1, st);
+        tt_set_last_error(saved);
+        return (NTSTATUS_)rc;
     }
     if (o->type == TT_OBJ_FILE && o->u.file.pipe && (code >> 16) == 0x11 /* FILE_DEVICE_NAMED_PIPE */) {
         o = tt::Ref();
@@ -2642,7 +2671,7 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
             else s = tt_session0 ? u"\\BaseNamedObjects\\" : u"\\Sessions\\1\\BaseNamedObjects\\";
             for (size_t i = at; i < w.size(); i++)
                 if (w[i] == 0xFFFF && i + 1 < w.size() && (w[i + 1] == 1 || w[i + 1] == 0xFFFF)) s += w[++i] == 1 ? u'\0' : u'\xFFFF';
-                else s += w[i];
+                else s += w[i] == 2 ? u'\\' : w[i];   /* (2: DIR_SEP, ntdll_obj.cpp) */
         }
         ULONG head = cls == 2 ? (ULONG)sizeof(OBJECT_TYPE_INFO_) : (ULONG)sizeof(UNICODE_STRING);
         ULONG total = head + (ULONG)(s.size() + 1) * 2;

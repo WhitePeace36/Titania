@@ -24,6 +24,7 @@
  *  - each request holds a reference on the file object until it completes
  */
 #include "titania.h"
+#include "nt_io.h"
 #include <errno.h>
 #include <linux/futex.h>
 #include <linux/io_uring.h>
@@ -231,8 +232,7 @@ WINAPI void apc_thunk(ULONG_PTR p)
 void finish(op *x, DWORD status, DWORD bytes)
 {
     if (x->apc && x->thread) {   /* ReadFileEx/WriteFileEx: the OVERLAPPED and an APC; hEvent belongs to the program */
-        x->ov->InternalHigh = bytes;
-        __atomic_store_n(&x->ov->Internal, (ULONG_PTR)status, __ATOMIC_SEQ_CST);
+        tt_ov_store(x->ov, status, bytes);
         tt_ov_wake_if_needed(x->ov);
         apc_data *a = (apc_data *)malloc(sizeof *a);
         a->fn = x->apc; a->err = status == ST_END_OF_FILE ? 38 /* ERROR_HANDLE_EOF */ : status ? status_to_error(status) : 0; a->bytes = bytes; a->ov = x->ov;

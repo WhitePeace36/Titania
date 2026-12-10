@@ -679,7 +679,6 @@ static int install_accepted_fd(tt_object *o, tt_pipe *p, int c)
     }
     return c;
 }
-static __thread bool listen_async;   /* FSCTL_PIPE_LISTEN on an overlapped handle, which waits here (not a synchronous wait) */
 static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
 {
     tt::Ref ref; tt_pipe *p = pipe_of(h, ref);
@@ -713,7 +712,7 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
         tt_set_last_error(ERROR_IO_PENDING);
         return FALSE;
     }
-    tt::SyncIo sio(!ref->u.file.overlapped && !listen_async);   /* a synchronous handle's wait: CancelSynchronousIo ends it */
+    tt::SyncIo sio(!ref->u.file.overlapped);   /* a synchronous handle's wait: CancelSynchronousIo ends it */
     struct Busy {   /* the handle is not signaled while this thread waits here (tt_pipe_busy) */
         tt_object *o; tt_pipe *p;
         Busy(tt_object *o_, tt_pipe *p_) : o(o_), p(p_) { __atomic_add_fetch(&p->sync_connects, 1, __ATOMIC_ACQ_REL); }
@@ -1316,7 +1315,8 @@ NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, const char *name, ULONG di
     return 0;
 }
 /* FSCTL_PIPE_*: synchronous here (an overlapped handle's LISTEN waits too) */
-NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULONG outl, ULONG_PTR *info)
+/* ov: the request of an NT call on an overlapped handle (nt_io.h); the codes that may wait then pend (STATUS_PENDING) */
+NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULONG outl, ULONG_PTR *info, void *ov)
 {
     tt::Ref ref; tt_pipe *p = pipe_of(h, ref);
     *info = 0;
@@ -1334,6 +1334,7 @@ NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULO
         case ERROR_MORE_DATA: return ST_BUFFER_OVERFLOW;
         case ERROR_BROKEN_PIPE_: return ST_PIPE_BROKEN;
         case ERROR_INVALID_FUNCTION_: return (NTSTATUS)0xC0000010;
+        case 997: return (NTSTATUS)0x103;   /* STATUS_PENDING */
         case 995: return ST_CANCELLED;   /* ERROR_OPERATION_ABORTED: CancelSynchronousIo */
         default: return (NTSTATUS)0xC0000001;
         }
@@ -1341,13 +1342,7 @@ NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULO
     switch (code) {
     case 0x110008: {   /* FSCTL_PIPE_LISTEN */
         if (p->dir) return (NTSTATUS)0xC0000010;
-        bool ov = ref->u.file.overlapped;
-        ref->u.file.overlapped = false;   /* wait here */
-        listen_async = ov;
-        BOOL ok = tt_ConnectNamedPipe(h, NULL);
-        listen_async = false;
-        ref->u.file.overlapped = ov;
-        return ok ? 0 : fail();
+        return tt_ConnectNamedPipe(h, ov) ? 0 : fail();
     }
     case 0x110004: return tt_DisconnectNamedPipe(h) ? 0 : fail();   /* FSCTL_PIPE_DISCONNECT */
     case 0x11400C: {   /* FSCTL_PIPE_PEEK: FILE_PIPE_PEEK_BUFFER { state, available, messages, message length, data } */
@@ -1362,7 +1357,7 @@ NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULO
     }
     case 0x11C017: {   /* FSCTL_PIPE_TRANSCEIVE */
         DWORD n = 0;
-        BOOL ok = tt_TransactNamedPipe(h, in, inl, out, outl, &n, NULL);
+        BOOL ok = tt_TransactNamedPipe(h, in, inl, out, outl, &n, ov);
         *info = n;
         return ok ? 0 : fail();
     }
