@@ -4896,17 +4896,34 @@ void tt_tls_alloc_for_thread(tt_thread *t)
  * x86: DllMain and a DLL's TLS callbacks entered with esp = 0 mod 16, the program's TLS callbacks with 4, as Proton 11
  * enters them (bug: 12). DllMain through LoadLibrary is caller-relative on Proton (8 8 0 0 for a caller at 0/4/8/12);
  * it is pinned to 0 here, the value of the load at process start */
-BOOL tt_loader::call_dllmain(tt_module *m, DWORD reason, void *reserved)
+namespace { struct dllmain_call { void *ep; tt_module *m; DWORD reason; void *reserved; BOOL ret; }; }
+static void dllmain_run(void *p)
 {
-    void *ep = tt_module_entry(m);
-    if (!ep) return TRUE;
+    dllmain_call *c = (dllmain_call *)p;
     tt::AppCall app;
 #ifdef __i386__
-    const uintptr_t a[3] = { (uintptr_t)m->base, reason, (uintptr_t)reserved };
-    return (BOOL)tt_call_entry_n((const void *)ep, TT_ENTRY_DLLMAIN, 3, a);
+    const uintptr_t a[3] = { (uintptr_t)c->m->base, c->reason, (uintptr_t)c->reserved };
+    c->ret = (BOOL)tt_call_entry_n((const void *)c->ep, TT_ENTRY_DLLMAIN, 3, a);
 #else
-    return ((dllmain_t)ep)(m->base, reason, reserved);
+    c->ret = ((dllmain_t)c->ep)(c->m->base, c->reason, c->reserved);
 #endif
+}
+/* Windows calls a DLL's entry point inside an exception handler: an exception nothing in the DLL handles ends the
+ * call, and the load fails (LdrLoadDll returns the code or STATUS_DLL_INIT_FAILED) instead of ending the process
+ * (bug: a DLL whose entry point faults, such as one that points into data, took the process down).
+ * shortcut: only the process calls are guarded, the per-thread ones run bare (one catch frame per module and
+ * thread start saved); guard them too if a program is found to rely on it. */
+BOOL tt_loader::call_dllmain(tt_module *m, DWORD reason, void *reserved)
+{
+    dllmain_call c = { tt_module_entry(m), m, reason, reserved, TRUE };
+    if (!c.ep) return TRUE;
+    if (reason != DLL_PROCESS_ATTACH && reason != DLL_PROCESS_DETACH) { dllmain_run(&c); return c.ret; }
+    DWORD code = 0;
+    if (!tt_seh_guard(dllmain_run, &c, nullptr, nullptr, &code)) {
+        tt_log("%s: exception %08x in DllMain(%s)\n", m->name, (unsigned)code, reason == DLL_PROCESS_ATTACH ? "attach" : "detach");
+        return FALSE;
+    }
+    return c.ret;
 }
 void tt_loader::call_tls_callbacks(tt_module *m, DWORD reason)
 {
