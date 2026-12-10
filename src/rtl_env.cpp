@@ -115,10 +115,12 @@ static WCHAR *adopted;
 static WINAPI NTSTATUS tt_RtlSetCurrentEnvironment(WCHAR *env, WCHAR **old)
 {
     if (!env) return ST_INVALID_PARAMETER;
+    if (old) *old = NULL;   /* (the program's memory is touched before the lock: a fault there goes to its handler) */
+    std::vector<ustring> next = entries(env);
     tt::ScopedLock l(adopted_lock);   /* two sets do not interleave */
     /* (its owner moved or freed it: not ours any more; checked before anything here is allocated in its place) */
     WCHAR *last = adopted && tt_heap_size(adopted) != (size_t)-1 ? adopted : NULL;
-    std::vector<ustring> prev = entries(NULL), next = entries(env);
+    std::vector<ustring> prev = entries(NULL);
     /* what old gets: the adopted block itself with today's variables, or a copy if they no longer fit in it */
     bool back = old && last && (last == env || block_bytes(prev) <= tt_heap_size(last));
     WCHAR *copy = NULL;
