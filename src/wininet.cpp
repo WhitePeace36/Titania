@@ -1245,6 +1245,27 @@ template <class C> static BOOL query_info(void *r, DWORD level, void *buf, DWORD
     href h = get(r, K_REQUEST);
     if (!h) return FALSE;
     bool reqh = level & 0x80000000u;
+    if (!reqh && (level & 0xFFFF) == 19 /* HTTP_QUERY_STATUS_CODE */ &&
+        (!h->req || !h->req->started || !tt_http_headers_done(h->req))) {
+        if ((len && !tt_mem_writable(len, sizeof *len)) || (index && !tt_mem_writable(index, sizeof *index))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+        }
+        if (index && *index > 0) { tt_set_last_error(ERROR_HTTP_HEADER_NOT_FOUND); return FALSE; }
+        BOOL ok = FALSE;
+        if (level & 0x20000000u) {
+            if (!buf || !len || *len < 4) { if (len) *len = 4; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+            if (!tt_mem_writable(buf, 4)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            *(DWORD *)buf = 0; *len = 4; ok = TRUE;
+        } else if (level & 0x08000000u) {
+            if (!buf || !len || *len < 8) { if (len) *len = 8; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+            if (!tt_mem_writable(buf, 8)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            uint64_t z = 0; memcpy(buf, &z, 8); *len = 8; ok = TRUE;
+        } else {
+            ok = put_string<C>("0", buf, len);
+        }
+        if (ok && index) (*index)++;
+        return ok;
+    }
     if (!reqh && (!h->req || !h->req->started || !tt_http_headers_done(h->req))) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE); return FALSE; }
     std::string custom;
     if ((level & 0xFFFF) == 0xFFFF && buf) custom = sizeof(C) == 1 ? araw((const char *)buf) : u8((const WCHAR *)buf);
@@ -1607,6 +1628,15 @@ static WINAPI BOOL tt_InternetCloseHandle(HANDLE hh)
 {
     inet *h = detach(hh);
     if (!h) return FALSE;
+    /* Recursively close child handles first (Windows WinINet closes request/connect children when a parent closes). */
+    std::vector<void *> children;
+    pthread_mutex_lock(&hmap_mu);
+    if (hmap) {
+        for (const auto &kv : *hmap)
+            if (kv.second && kv.second->parent == h) children.push_back(kv.second->self);
+    }
+    pthread_mutex_unlock(&hmap_mu);
+    for (void *ch : children) tt_InternetCloseHandle(ch);
     if (h->req) tt_http_cancel(h->req);
     pthread_mutex_lock(&h->mu);
     h->io_closing = true;

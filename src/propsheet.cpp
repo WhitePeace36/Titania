@@ -270,6 +270,16 @@ void update_header(sheet *s)
     invalidate_rect(s->hwnd, r);
 }
 
+void query_initial_focus(sheet *s, HWND page_hwnd)
+{
+    if (!page_hwnd) return;
+    UI("user32", GetNextDlgTabItem, HWND (WINAPI *)(HWND, HWND, BOOL));
+    UI("user32", SetFocus, HWND (WINAPI *)(HWND));
+    HWND def_ctrl = GetNextDlgTabItem_(page_hwnd, nullptr, FALSE);
+    HWND target = (HWND)(ULONG_PTR)page_notify(s, page_hwnd, PSN_QUERYINITIALFOCUS, (LPARAM)def_ctrl);
+    if (!target) target = def_ctrl;
+    if (target) SetFocus_(target);
+}
 void wizard_buttons(sheet *s, DWORD f);
 bool show_page(sheet *s, int i)
 {
@@ -281,13 +291,8 @@ bool show_page(sheet *s, int i)
     s->active = i;
     if (s->tab) send(s->tab, 0x130C /* TCM_SETCURSEL */, (WPARAM)i, 0);
     show(h, true);
-    if (s->wizard) {
-        PROPSHEETPAGE_ *p = s->pages[(size_t)i].pg->p();
-        UI("user32", GetNextDlgTabItem, HWND (WINAPI *)(HWND, HWND, BOOL));
-        HWND first = GetNextDlgTabItem_(h, nullptr, FALSE);
-        (void)p; (void)first;
-        update_header(s);
-    }
+    if (s->wizard) update_header(s);
+    query_initial_focus(s, h);
     return true;
 }
 
@@ -326,7 +331,11 @@ LRESULT apply(sheet *s, LPARAM lp)
         if (r == PSNRET_INVALID_NOCHANGEPAGE) return FALSE;
     }
     if (lp) s->active_valid = false;
-    else if (s->active >= 0) page_notify(s, s->pages[(size_t)s->active].hwnd, PSN_SETACTIVE, 0);
+    else if (s->active >= 0) {
+        HWND cur = s->pages[(size_t)s->active].hwnd;
+        page_notify(s, cur, PSN_SETACTIVE, 0);
+        query_initial_focus(s, cur);
+    }
     s->changed = false;
     s->changed_pages.clear();
     enable(item(s->hwnd, IDC_APPLY_BUTTON), false);
@@ -676,10 +685,19 @@ INT_PTR WINAPI sheet_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 117: {   /* PSM_ISDIALOGMESSAGE */
         MSG *msg = (MSG *)lp;
         UI("user32", IsDialogMessageW, BOOL (WINAPI *)(HWND, MSG *));
-        if (msg && msg->message == 0x0100 && msg->wParam == 0x09 && key_down(0x11) && s->tab && !s->wizard) {   /* Ctrl+Tab cycles the pages */
-            int n = (int)s->pages.size();
-            if (n) { int i = (s->active + (key_down(0x10) ? n - 1 : 1)) % n; set_cur_sel(s, i, true); }
-            return result(TRUE);
+        if (msg && msg->message == 0x0100 /* WM_KEYDOWN */ && key_down(0x11 /* VK_CONTROL */)) {
+            int step = 0;
+            if (msg->wParam == 0x09 /* VK_TAB */) step = key_down(0x10 /* VK_SHIFT */) ? -1 : 1;
+            else if (msg->wParam == 0x22 /* VK_NEXT / PgDn */) step = 1;
+            else if (msg->wParam == 0x21 /* VK_PRIOR / PgUp */) step = -1;
+            if (step) {
+                int n = (int)s->pages.size();
+                if (n > 0) {
+                    int i = (s->active + step + n) % n;
+                    set_cur_sel(s, i, true);
+                }
+                return result(TRUE);
+            }
         }
         BOOL r = msg && s->active >= 0 && s->pages[(size_t)s->active].hwnd && IsDialogMessageW_(s->pages[(size_t)s->active].hwnd, msg);
         if (!r && msg) r = IsDialogMessageW_(h, msg);
@@ -789,7 +807,7 @@ INT_PTR property_sheet(const PROPSHEETHEADER_ *hdr, bool ansi)
     t.dword(style); t.dword(0x10000 /* WS_EX_CONTROLPARENT */);
     WORD ncontrols = s->wizard ? 6 : 5;
     t.w.push_back(ncontrols); t.w.push_back(0); t.w.push_back(0); t.w.push_back(200); t.w.push_back(150);
-    t.w.push_back(0); t.w.push_back(0); t.w.push_back(0);   /* no menu, default class, empty title */
+    t.w.push_back(0); t.w.push_back(0xFFFF); t.w.push_back(0x8002); t.w.push_back(0);   /* no menu, WC_DIALOG atom (#32770), empty title */
     t.w.push_back(8); t.str(u"MS Shell Dlg");
     if (s->wizard) {
         t.control(0x00010000 | 0x00020000 /* WS_TABSTOP | WS_GROUP */, IDC_BACK_BUTTON, nullptr, 0x0080, u"< &Back");

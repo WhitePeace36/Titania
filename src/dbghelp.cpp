@@ -4101,57 +4101,78 @@ static BOOL walk(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME64_ *f,
     (void)thread;
     if (!f || !ctxp) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
 #ifdef __x86_64__
-    if (machine != 0x8664) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (machine != 0x8664) { f->AddrReturn.Offset = 0; tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     CONTEXT *ctx = (CONTEXT *)ctxp;
+    auto in_pe = [](DWORD64 addr) -> bool {
+        return addr != 0 && tt::with_module_by_addr((void *)addr, [](tt_module *m) { return m != nullptr; });
+    };
     if (f->Reserved[0] == 0) {                                          /* first call: start where the context is */
         f->Reserved[0] = 1;
-        if (!f->AddrPC.Offset) f->AddrPC.Offset = ctx->Rip;
-        if (!f->AddrStack.Offset) f->AddrStack.Offset = ctx->Rsp;
-        if (!f->AddrFrame.Offset) f->AddrFrame.Offset = ctx->Rbp;
+        if (f->AddrPC.Offset) ctx->Rip = f->AddrPC.Offset; else f->AddrPC.Offset = ctx->Rip;
+        if (f->AddrStack.Offset) ctx->Rsp = f->AddrStack.Offset; else f->AddrStack.Offset = ctx->Rsp;
+        if (f->AddrFrame.Offset) ctx->Rbp = f->AddrFrame.Offset; else f->AddrFrame.Offset = ctx->Rbp;
+        if (!f->AddrPC.Offset) { f->AddrReturn.Offset = 0; return FALSE; }
     } else {
         DWORD64 pc = ctx->Rip, base = 0, frame = 0; void *data;
-        if (!tt::with_module_by_addr((void *)pc, [](tt_module *m) { return m != nullptr; })) return FALSE;          /* host code: the walk ends here */
+        if (!in_pe(pc)) { f->AddrReturn.Offset = 0; return FALSE; }     /* host code: the walk ends here */
         typedef RUNTIME_FUNCTION *(WINAPI *lookup_t)(DWORD64, DWORD64 *, void *);
         typedef void *(WINAPI *unwind_t)(DWORD, DWORD64, DWORD64, RUNTIME_FUNCTION *, CONTEXT *, void **, DWORD64 *, void *);
         RUNTIME_FUNCTION *fe = api<lookup_t>("kernel32", "RtlLookupFunctionEntry")(pc, &base, nullptr);
         if (fe) api<unwind_t>("kernel32", "RtlVirtualUnwind")(0, base, pc, fe, ctx, &data, &frame, nullptr);
-        else { DWORD64 ret; if (!read_mem(process, rd, ctx->Rsp, &ret, 8)) return FALSE; ctx->Rip = ret; ctx->Rsp += 8; }   /* leaf */
-        if (!ctx->Rip || ctx->Rsp <= f->AddrStack.Offset) return FALSE;   /* no progress: the end */
+        else { DWORD64 ret; if (!read_mem(process, rd, ctx->Rsp, &ret, 8)) { f->AddrReturn.Offset = 0; return FALSE; } ctx->Rip = ret; ctx->Rsp += 8; }   /* leaf */
+        if (!ctx->Rip || ctx->Rsp <= f->AddrStack.Offset || !in_pe(ctx->Rip)) { f->AddrReturn.Offset = 0; return FALSE; }   /* no progress or left PE modules */
         f->AddrPC.Offset = ctx->Rip; f->AddrStack.Offset = ctx->Rsp; f->AddrFrame.Offset = ctx->Rbp;
     }
     f->AddrPC.Mode = f->AddrStack.Mode = f->AddrFrame.Mode = f->AddrReturn.Mode = 3 /* AddrModeFlat */;
     f->FuncTableEntry = tt_SymFunctionTableAccess64(process, f->AddrPC.Offset);
-    /* the return address: unwind a copy one step further */
+    /* the return address: unwind a copy one step further; clear AddrReturn when the next frame cannot unwind */
     CONTEXT next = *ctx;
     DWORD64 base = 0, frame = 0; void *data;
     typedef RUNTIME_FUNCTION *(WINAPI *lookup_t)(DWORD64, DWORD64 *, void *);
     typedef void *(WINAPI *unwind_t)(DWORD, DWORD64, DWORD64, RUNTIME_FUNCTION *, CONTEXT *, void **, DWORD64 *, void *);
     RUNTIME_FUNCTION *fe = (RUNTIME_FUNCTION *)f->FuncTableEntry;
-    if (fe) { api<lookup_t>("kernel32", "RtlLookupFunctionEntry")(next.Rip, &base, nullptr); api<unwind_t>("kernel32", "RtlVirtualUnwind")(0, base, next.Rip, fe, &next, &data, &frame, nullptr); }
-    else read_mem(process, rd, next.Rsp, &next.Rip, 8);
-    f->AddrReturn.Offset = next.Rip;
+    bool have_next = false;
+    if (fe) {
+        if (api<lookup_t>("kernel32", "RtlLookupFunctionEntry")(next.Rip, &base, nullptr)) {
+            api<unwind_t>("kernel32", "RtlVirtualUnwind")(0, base, next.Rip, fe, &next, &data, &frame, nullptr);
+            have_next = true;
+        }
+    } else if (read_mem(process, rd, next.Rsp, &next.Rip, 8)) {
+        next.Rsp += 8;
+        have_next = true;
+    }
+    if (!have_next || !next.Rip || next.Rsp <= f->AddrStack.Offset || !in_pe(next.Rip)) {
+        f->AddrReturn.Offset = 0;
+    } else {
+        f->AddrReturn.Offset = next.Rip;
+    }
     for (int i = 0; i < 4; i++) { DWORD64 v = 0; read_mem(process, rd, next.Rsp + 8 * i, &v, 8); f->Params[i] = v; }   /* the caller's home space */
     f->Far = FALSE; f->Virtual = TRUE;
     return f->AddrPC.Offset != 0;
 #else
-    if (machine != 0x14C) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (machine != 0x14C) { f->AddrReturn.Offset = 0; tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     CONTEXT *ctx = (CONTEXT *)ctxp;
     if (f->Reserved[0] == 0) {
         f->Reserved[0] = 1;
         if (!f->AddrPC.Offset) f->AddrPC.Offset = ctx->Eip;
         if (!f->AddrStack.Offset) f->AddrStack.Offset = ctx->Esp;
         if (!f->AddrFrame.Offset) f->AddrFrame.Offset = ctx->Ebp;
+        if (!f->AddrPC.Offset) { f->AddrReturn.Offset = 0; return FALSE; }
     } else {                                                            /* the EBP chain */
         DWORD ebp = (DWORD)f->AddrFrame.Offset, link[2];
-        if (!ebp || (ebp & 3) || !read_mem(process, rd, ebp, link, 8) || link[0] <= ebp) return FALSE;
+        if (!ebp || (ebp & 3) || !read_mem(process, rd, ebp, link, 8) || link[0] <= ebp || !link[1]) {
+            f->AddrReturn.Offset = 0;
+            return FALSE;
+        }
         f->AddrPC.Offset = link[1]; f->AddrStack.Offset = ebp + 8; f->AddrFrame.Offset = link[0];
         ctx->Eip = link[1]; ctx->Esp = ebp + 8; ctx->Ebp = link[0];
-        if (!f->AddrPC.Offset) return FALSE;
     }
     f->AddrPC.Mode = f->AddrStack.Mode = f->AddrFrame.Mode = f->AddrReturn.Mode = 3;
     DWORD link[2] = {};
-    read_mem(process, rd, f->AddrFrame.Offset, link, 8);
-    f->AddrReturn.Offset = link[1];
+    if (f->AddrFrame.Offset && !(f->AddrFrame.Offset & 3) && read_mem(process, rd, f->AddrFrame.Offset, link, 8) && link[0] > (DWORD)f->AddrFrame.Offset)
+        f->AddrReturn.Offset = link[1];
+    else
+        f->AddrReturn.Offset = 0;
     for (int i = 0; i < 4; i++) { DWORD v = 0; read_mem(process, rd, f->AddrFrame.Offset + 8 + 4 * i, &v, 4); f->Params[i] = v; }
     f->FuncTableEntry = nullptr; f->Far = FALSE; f->Virtual = TRUE;
     return TRUE;

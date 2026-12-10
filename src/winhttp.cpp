@@ -1022,7 +1022,7 @@ static WINAPI BOOL tt_WinHttpSendRequest(void *r, const WCHAR *hd, DWORD hlen, v
     href h = get(r, K_REQUEST);
     if (!h) return FALSE;
     if (hd && hlen) tt_http_add_headers(h->headers, u8(hd, hlen == (DWORD)-1 ? -1 : (int)hlen), 0xA0000000u);
-    h->ctx = ctx;
+    if (ctx) h->ctx = ctx;
     if (!start(h.get(), opt, optlen, total)) return FALSE;
     uint64_t first = opt ? optlen : 0;   /* the rest comes through WinHttpWriteData */
     if (!h->async) {
@@ -1686,7 +1686,7 @@ static WINAPI void *tt_WinHttpWebSocketCompleteUpgrade(void *r, DWORD_PTR ctx)
     if (!c) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return nullptr; }
     href sh = create(K_SOCKET, h.get());
     unref(sh->parent); sh->parent = nullptr;   /* the request may be closed first */
-    sh->ctx = ctx;
+    if (ctx) sh->ctx = ctx;
     sh->ws = new wsock;
     sh->ws->conn = c;
     void *ret = publish(sh.get());

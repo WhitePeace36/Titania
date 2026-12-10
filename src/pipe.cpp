@@ -29,6 +29,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pwd.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <linux/sockios.h>
 #include <sys/mman.h>
@@ -196,6 +197,7 @@ struct tt_pipe {
     int listen_fd = -1;              /* server: the instance's listening socket */
     uint32_t sock_id = 0;            /* server: its name (sock_path) */
     bool server = false, message = false, nowait = false;
+    bool alertable = false;          /* FILE_SYNCHRONOUS_IO_ALERT: sync waits break on user APC / alert */
     bool dir = false;                /* \Device\NamedPipe\ itself (NtOpenFile): the root of pipe names */
     DWORD read_mode = 0;             /* PIPE_READMODE_MESSAGE (2) or byte (0) */
     std::string name;                /* as given after \\.\pipe\ */
@@ -342,6 +344,44 @@ NTSTATUS recv_locked(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
  * by the answer found the instance disconnected and failed with ERROR_PIPE_NOT_CONNECTED; crashpad's handler
  * answers its registration pipe with WriteFile and DisconnectNamedPipe at once, so Chromium's children ran
  * unregistered). sio: a synchronous handle's wait, which CancelSynchronousIo ends (ST_CANCELLED). */
+/* Synchronous poll that wakes on queued user APCs / NtAlertThread when opened with FILE_SYNCHRONOUS_IO_ALERT. */
+int pipe_sio_poll(tt::SyncIo &sio, bool alertable, struct pollfd *pf, int timeout_ms)
+{
+    if (!alertable) return sio.poll(pf, 1, timeout_ms);
+    tt_thread *me = tt_current();
+    if (!me) return sio.poll(pf, 1, timeout_ms);
+    auto check_alert = [&]() -> bool {
+        if (__atomic_load_n(&me->apcs, __ATOMIC_ACQUIRE) || __atomic_exchange_n(&me->user_alerted, 0, __ATOMIC_ACQ_REL)) {
+            tt_run_apcs();
+            return true;
+        }
+        return false;
+    };
+    if (check_alert()) { errno = ECANCELED; return -1; }
+    int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (efd < 0) return sio.poll(pf, 1, timeout_ms);
+    int prev = __atomic_exchange_n(&me->msg_wake_fd1, efd + 1, __ATOMIC_SEQ_CST);
+    auto disarm = [&](bool fwd_prev) {
+        __atomic_store_n(&me->msg_wake_fd1, prev, __ATOMIC_SEQ_CST);
+        while (__atomic_load_n(&me->msg_wake_busy, __ATOMIC_ACQUIRE)) sched_yield();
+        close(efd);
+        if (fwd_prev && prev > 0) { uint64_t one = 1; (void)!write(prev - 1, &one, sizeof one); }
+    };
+    if (check_alert()) { disarm(false); errno = ECANCELED; return -1; }
+    struct pollfd pfs[2] = { *pf, { efd, POLLIN, 0 } };
+    int r = sio.poll(pfs, 2, timeout_ms);
+    int saved_err = errno;
+    pf->revents = pfs[0].revents;
+    disarm(r >= 0 && (pfs[1].revents & POLLIN));
+    if (r >= 0 && (pfs[1].revents & POLLIN) && !pf->revents) {
+        if (check_alert()) { errno = ECANCELED; return -1; }
+    } else if (check_alert() && !pf->revents) {
+        errno = ECANCELED; return -1;
+    }
+    errno = saved_err;
+    return r;
+}
+
 NTSTATUS pipe_recv(tt_pipe *p, int fd, void *buf, DWORD n, bool block, DWORD *got, bool sio_on = false)
 {
     tt::SyncIo sio(sio_on);
@@ -351,7 +391,7 @@ NTSTATUS pipe_recv(tt_pipe *p, int fd, void *buf, DWORD n, bool block, DWORD *go
         if (st != ST_PENDING || !block) return st;
         if (client_dropped(p)) return ST_PIPE_DISCONNECTED;   /* dropped with nothing for us */
         struct pollfd pf = { fd, POLLIN | POLLRDHUP, 0 };
-        if (sio.poll(&pf, 1, -1) < 0) { if (errno == ECANCELED) return ST_CANCELLED; if (errno != EINTR) return ST_IO_DEVICE_ERROR; }
+        if (pipe_sio_poll(sio, sio_on && p->alertable, &pf, -1) < 0) { if (errno == ECANCELED) return ST_CANCELLED; if (errno != EINTR) return ST_IO_DEVICE_ERROR; }
         if (pf.revents & POLLNVAL) return ST_PIPE_DISCONNECTED;   /* DisconnectNamedPipe from another thread */
     }
 }
@@ -372,7 +412,7 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
         }
         if (r < 0 && errno == EAGAIN && block) {
             struct pollfd pf = { fd, POLLOUT, 0 };
-            if (sio.poll(&pf, 1, -1) < 0) { if (errno == ECANCELED) return ST_CANCELLED; if (errno != EINTR) return ST_IO_DEVICE_ERROR; }
+            if (pipe_sio_poll(sio, sio_on && p->alertable, &pf, -1) < 0) { if (errno == ECANCELED) return ST_CANCELLED; if (errno != EINTR) return ST_IO_DEVICE_ERROR; }
             continue;
         }
         if (r < 0 && errno == EAGAIN) return *done ? 0 : ST_PENDING;
@@ -720,7 +760,7 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
     } busy(ref.get(), p);
     for (;;) {
         struct pollfd pf = { p->listen_fd, POLLIN, 0 };
-        if (sio.poll(&pf, 1, -1) < 0) {
+        if (pipe_sio_poll(sio, !ref->u.file.overlapped && p->alertable, &pf, -1) < 0) {
             if (errno == ECANCELED) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return FALSE; }
             if (errno != EINTR) { tt_set_last_error(ERROR_BROKEN_PIPE_); return FALSE; }
         }
@@ -1313,7 +1353,10 @@ NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, ULONG share, const char *n
         }
     }
     tt::Ref ref;
-    if (pipe_of(h, ref)) ref->u.file.access = tt_file_access(access) | 0x100080;   /* the server end's own rights (never 0, which is "unchecked") */
+    if (pipe_of(h, ref)) {
+        ref->u.file.access = tt_file_access(access) | 0x100080;   /* the server end's own rights (never 0, which is "unchecked") */
+        ref->u.file.pipe->alertable = (opts & 0x10 /* FILE_SYNCHRONOUS_IO_ALERT */) != 0;
+    }
     *out = h;
     return 0;
 }

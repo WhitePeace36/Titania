@@ -29,15 +29,18 @@ struct tt_ws2::afd_ent { tt_ws2::afd_poll *p; tt_object *o; ULONG_PTR h; int mas
 struct tt_ws2::afd_poll {
     void *ov; tt_object *owner;            /* the request and the handle it was issued on (a reference) */
     uint64_t issuer;                       /* tt_issuer(): CancelIo */
+    tt_object *issuer_obj;                 /* issuing thread's waitable object (ref) when cancel_on_exit is true */
     void *out; poll_params head;
     uint64_t deadline;                     /* CLOCK_MONOTONIC ns, 0: none */
     size_t n; afd_ent *e;
     bool linked;                           /* in the list: whoever takes it out (afd_lock) completes it */
+    bool cancel_on_exit;                   /* true unless IOCP + apc_context + !event (Windows async thread-exit rule) */
     DWORD status; afd_poll *next, *prev;
 };
 namespace {
 pthread_mutex_t afd_lock = PTHREAD_MUTEX_INITIALIZER;
 afd_poll *polls;
+uint32_t afd_exit_watch;                   /* atomic count of linked polls with cancel_on_exit */
 }
 uint64_t tt_ws2::afd_next;                 /* atomic: the earliest deadline, 0: none (the reactor's timeout) */
 
@@ -133,6 +136,7 @@ static void take_locked(afd_poll *p, DWORD status, std::vector<afd_poll *> &out)
 {
     if (!p->linked) return;
     p->linked = false; p->status = status;
+    if (p->cancel_on_exit) __atomic_sub_fetch(&afd_exit_watch, 1, __ATOMIC_RELEASE);
     /* publish finishing before unlinking polls so afd_cancel's lock-free polls check cannot race ahead of wait_finishing */
     finishing_begin();
     if (p->prev) p->prev->next = p->next; else __atomic_store_n(&polls, p->next, __ATOMIC_RELEASE);
@@ -144,6 +148,7 @@ static void take_locked(afd_poll *p, DWORD status, std::vector<afd_poll *> &out)
 static void free_poll(afd_poll *p)
 {
     for (size_t i = 0; i < p->n; i++) if (p->e[i].o) tt_object_release(p->e[i].o);
+    if (p->issuer_obj) tt_object_release(p->issuer_obj);
     tt_object_release(p->owner);
     free(p->e);
     delete p;
@@ -203,17 +208,34 @@ void tt_ws2::afd_ready(tt_sock *s, uint32_t ev, std::vector<afd_poll *> &out)
     }
     if (ev & (EPOLLERR | EPOLLHUP)) s->afd_mute = ~0u;   /* cannot be masked in epoll: stop arming AFD on this socket */
 }
-/* the reactor: polls whose time is over; milliseconds until the next one, -1 none */
+/* the reactor: polls whose time is over (or whose issuing thread exited); milliseconds until next, -1 none */
 int tt_ws2::afd_timeouts(std::vector<afd_poll *> &out)
 {
-    if (!__atomic_load_n(&afd_next, __ATOMIC_ACQUIRE)) return -1;
+    bool has_watch = __atomic_load_n(&afd_exit_watch, __ATOMIC_ACQUIRE) != 0;
+    if (!__atomic_load_n(&afd_next, __ATOMIC_ACQUIRE) && !has_watch) return -1;
     tt::ScopedLock l(afd_lock);
     uint64_t now = mono_ns();
-    for (afd_poll *p = polls, *nx; p; p = nx) { nx = p->next; if (p->deadline && p->deadline <= now) take_locked(p, 0x102 /* STATUS_TIMEOUT */, out); }
+    for (afd_poll *p = polls, *nx; p; p = nx) {
+        nx = p->next;
+        if (p->cancel_on_exit && p->issuer_obj) {
+            tt_thread *it = p->issuer_obj->u.thread.t;
+            if (!it || __atomic_load_n(&it->finished, __ATOMIC_ACQUIRE)) {
+                take_locked(p, S_CANCELLED, out);
+                continue;
+            }
+        }
+        if (p->deadline && p->deadline <= now) take_locked(p, 0x102 /* STATUS_TIMEOUT */, out);
+    }
     uint64_t t = afd_next;
-    if (!t) return -1;
-    uint64_t ms = t <= now ? 0 : (t - now + 999999) / 1000000;
-    return ms > 0x7FFFFFFF ? 0x7FFFFFFF : (int)ms;
+    bool watch_left = __atomic_load_n(&afd_exit_watch, __ATOMIC_ACQUIRE) != 0;
+    if (!t && !watch_left) return -1;
+    int ms = -1;
+    if (t) {
+        uint64_t d = t <= now ? 0 : (t - now + 999999) / 1000000;
+        ms = d > 0x7FFFFFFF ? 0x7FFFFFFF : (int)d;
+    }
+    if (watch_left && (ms < 0 || ms > 2)) ms = 2;
+    return ms;
 }
 /* the polls issued on a handle (CancelIo(Ex), or its last close: all) */
 bool tt_ws2::afd_cancel(tt_object *o, void *ov, tt_thread *only)
@@ -248,7 +270,12 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
     if (!h.count || h.count > MAX_POLL_SOCKS || (inl - sizeof h) / sizeof(poll_sock) < h.count) return STATUS_INVALID_PARAMETER;
     afd_ent *e = (afd_ent *)calloc(h.count, sizeof *e);
     if (!e) return (NTSTATUS)0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
-    afd_poll *p = new afd_poll{ &r->ov, o, tt_issuer(), out, h, 0, h.count, e, false, 0, nullptr, nullptr };
+    bool keep_on_exit = (o->port != nullptr && r->ctx != nullptr && r->ev == nullptr);
+    tt_thread *me = tt_current();
+    tt_object *iobj = (!keep_on_exit && me && me->handle_obj) ? me->handle_obj : nullptr;
+    afd_poll *p = new (std::nothrow) afd_poll{ &r->ov, o, tt_issuer(), iobj, out, h, 0, h.count, e, false, iobj != nullptr, 0, nullptr, nullptr };
+    if (!p) { free(e); return (NTSTATUS)0xC000009A; }
+    if (iobj) __atomic_add_fetch(&iobj->refs, 1, __ATOMIC_ACQ_REL);
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
     pthread_once(&ep_once, reactor_start);
     bool any = false;
@@ -289,6 +316,9 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
             if (!s->afd_main) s->afd_main = p;
             e[i].next = s->afd_polls; s->afd_polls = &e[i];
             want_locked(s);
+        }
+        if (p->cancel_on_exit) {
+            if (__atomic_add_fetch(&afd_exit_watch, 1, __ATOMIC_ACQ_REL) == 1) wake = true;
         }
         if (p->deadline && (!afd_next || p->deadline < afd_next)) { __atomic_store_n(&afd_next, p->deadline, __ATOMIC_RELEASE); wake = true; }
     }

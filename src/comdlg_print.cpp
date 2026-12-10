@@ -356,6 +356,7 @@ int tt_printer_properties_dialog(HWND owner, tt_devmodew *dm)
 namespace {
 
 /* ---- the Print dialog (PrintDlg and PrintDlgEx) */
+typedef UINT_PTR (WINAPI *comdlg_hook_t)(HWND, UINT, WPARAM, LPARAM);
 struct print_state {
     choice c;
     bool ex = false;
@@ -364,6 +365,8 @@ struct print_state {
     WORD from = 1, to = 1;                        /* PrintDlg */
     std::vector<PRINTPAGERANGE_> ranges; DWORD max_ranges = 0;   /* PrintDlgEx */
     long copies = 1; bool collate = false;
+    comdlg_hook_t hook = nullptr;
+    void *hook_lparam = nullptr;
 };
 
 void show_printer_info(HWND d, const tt_wstr &name)
@@ -432,10 +435,18 @@ INT_PTR WINAPI print_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
             UI("user32", ShowWindow, BOOL (WINAPI *)(HWND, int));
             if (HWND c = GetDlgItem_(d, chx1)) ShowWindow_(c, 0);
         }
+        if (s->hook) {
+            UINT_PTR hr = s->hook(d, 0x110, wp, (LPARAM)s->hook_lparam);
+            if (hr) return (INT_PTR)hr;
+        }
         return TRUE;
     }
-    if (msg != 0x111) return FALSE;
     print_state *s = (print_state *)get_user(d);
+    if (s && s->hook) {
+        UINT_PTR hr = s->hook(d, msg, wp, lp);
+        if (hr) return (INT_PTR)hr;
+    }
+    if (msg != 0x111) return FALSE;
     if (!s) return FALSE;
     WORD id = (WORD)wp, code = (WORD)(wp >> 16);
     if (id == cmb4 && code == 1 /* CBN_SELCHANGE */) {
@@ -511,6 +522,8 @@ struct setup_state {
     bool page = false, metric = true;
     DWORD flags = 0;
     RECT margin = {};   /* page setup, in the units of 'metric' (1/100 mm, 1/1000 in) */
+    comdlg_hook_t hook = nullptr;
+    void *hook_lparam = nullptr;
 };
 tt_wstr margin_text(long v, bool metric)
 {
@@ -550,10 +563,18 @@ INT_PTR WINAPI setup_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
             enable(d, cmb2, !(s->flags & PSD_DISABLEPAPER));
             enable(d, cmb1, !(s->flags & PSD_DISABLEPRINTER));
         }
+        if (s->hook) {
+            UINT_PTR hr = s->hook(d, 0x110, wp, (LPARAM)s->hook_lparam);
+            if (hr) return (INT_PTR)hr;
+        }
         return TRUE;
     }
-    if (msg != 0x111) return FALSE;
     setup_state *s = (setup_state *)get_user(d);
+    if (s && s->hook) {
+        UINT_PTR hr = s->hook(d, msg, wp, lp);
+        if (hr) return (INT_PTR)hr;
+    }
+    if (msg != 0x111) return FALSE;
     if (!s) return FALSE;
     WORD id = (WORD)wp, code = (WORD)(wp >> 16);
     if (id == cmb1 && code == 1) {
@@ -628,13 +649,16 @@ BOOL print_dlg(PRINTDLG_ *pd, bool wide)
         }
         return TRUE;
     }
-    if (f & (PD_ENABLEPRINTHOOK | PD_ENABLESETUPHOOK | PD_ENABLEPRINTTEMPLATE | PD_ENABLESETUPTEMPLATE | PD_ENABLEPRINTTEMPLATEHANDLE | PD_ENABLESETUPTEMPLATEHANDLE))
-        TT_FIXME("PrintDlg hooks/templates are not supported: the builtin dialog shows without them\n");
+    if (f & (PD_ENABLEPRINTTEMPLATE | PD_ENABLESETUPTEMPLATE | PD_ENABLEPRINTTEMPLATEHANDLE | PD_ENABLESETUPTEMPLATEHANDLE))
+        TT_FIXME("PrintDlg custom templates are not supported: the builtin dialog shows without them\n");
     choice c;
     if (!choice_from_handles(&c, pd->hDevMode, pd->hDevNames, wide)) { tt_comdlg_set_error(PDERR_PRINTERNOTFOUND); return FALSE; }
+    bool had_devmode = pd->hDevMode != nullptr;
+    bool used_hook = false;
     INT_PTR r;
     if (f & PD_PRINTSETUP) {
         setup_state s; s.c = c;
+        if (f & PD_ENABLESETUPHOOK) { s.hook = (comdlg_hook_t)pd->lpfnSetupHook; s.hook_lparam = pd; used_hook = true; }
         r = run_dialog(pd->hwndOwner, setup_template(false, true), setup_proc, &s);
         c = s.c;
     } else {
@@ -643,6 +667,7 @@ BOOL print_dlg(PRINTDLG_ *pd, bool wide)
         s.from = pd->nFromPage; s.to = pd->nToPage;
         s.copies = pd->hDevMode && c.dm.dmCopies > 0 ? c.dm.dmCopies : pd->nCopies ? pd->nCopies : 1;
         s.collate = (f & PD_COLLATE) || (pd->hDevMode && (f & PD_USEDEVMODECOPIESANDCOLLATE) && c.dm.dmCollate == 1);
+        if (f & PD_ENABLEPRINTHOOK) { s.hook = (comdlg_hook_t)pd->lpfnPrintHook; s.hook_lparam = pd; used_hook = true; }
         r = run_dialog(pd->hwndOwner, print_template(false), print_proc, &s);
         if (r == IDOK_) {
             c = s.c;
@@ -653,7 +678,28 @@ BOOL print_dlg(PRINTDLG_ *pd, bool wide)
         }
     }
     if (r != IDOK_) return FALSE;   /* cancelled: CommDlgExtendedError 0 */
-    if (!choice_to_handles(c, &pd->hDevMode, &pd->hDevNames)) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE; }
+    if (used_hook && had_devmode && pd->hDevMode) {
+        /* Preserve caller/hook-modified DEVMODE fields (e.g. dmDuplex, dmPaperSize); update dmCopies/dmCollate in place. */
+        void *m = glock(pd->hDevMode);
+        size_t msz = gsize(pd->hDevMode);
+        if (m) {
+            if (wide && msz >= sizeof(tt_devmodew)) {
+                auto *dm = (tt_devmodew *)m;
+                dm->dmCopies = c.dm.dmCopies;
+                dm->dmCollate = c.dm.dmCollate;
+            } else if (!wide && msz >= sizeof(tt_devmodea)) {
+                auto *dm = (tt_devmodea *)m;
+                dm->dmCopies = c.dm.dmCopies;
+                dm->dmCollate = c.dm.dmCollate;
+            }
+            gunlock(pd->hDevMode);
+        }
+        HANDLE dummy_dm = nullptr;
+        if (!choice_to_handles(c, &dummy_dm, &pd->hDevNames)) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE; }
+        gfree(dummy_dm);
+    } else if (!choice_to_handles(c, &pd->hDevMode, &pd->hDevNames)) {
+        tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE;
+    }
     if (f & (PD_RETURNDC | PD_RETURNIC)) {
         pd->hDC = choice_dc(c, !(f & PD_RETURNDC));
         if (!pd->hDC) { tt_comdlg_set_error(PDERR_CREATEICFAILURE); return FALSE; }
@@ -745,11 +791,12 @@ BOOL page_setup_dlg(PAGESETUPDLG_ *ps, bool wide)
         if (!(f & PSD_MARGINS)) ps->rtMargin = margin;
         return TRUE;
     }
-    if (f & (PSD_ENABLEPAGESETUPHOOK | PSD_ENABLEPAGESETUPTEMPLATE | PSD_ENABLEPAGESETUPTEMPLATEHANDLE | PSD_ENABLEPAGEPAINTHOOK))
-        TT_FIXME("PageSetupDlg hooks/templates are not supported: the builtin dialog shows without them\n");
+    if (f & (PSD_ENABLEPAGESETUPTEMPLATE | PSD_ENABLEPAGESETUPTEMPLATEHANDLE | PSD_ENABLEPAGEPAINTHOOK))
+        TT_FIXME("PageSetupDlg templates/paint hooks are not supported: the builtin dialog shows without them\n");
     setup_state s;
     if (!choice_from_handles(&s.c, ps->hDevMode, ps->hDevNames, wide)) { tt_comdlg_set_error(PDERR_PRINTERNOTFOUND); return FALSE; }
     s.page = true; s.metric = metric; s.flags = f; s.margin = margin;
+    if (f & PSD_ENABLEPAGESETUPHOOK) { s.hook = (comdlg_hook_t)ps->lpfnPageSetupHook; s.hook_lparam = ps; }
     if (run_dialog(ps->hwndOwner, setup_template(true, metric), setup_proc, &s) != IDOK_) return FALSE;
     if (!choice_to_handles(s.c, &ps->hDevMode, &ps->hDevNames)) { tt_comdlg_set_error(CDERR_MEMALLOCFAILURE); return FALSE; }
     ps->ptPaperSize = paper_size(s.c.dm, metric);

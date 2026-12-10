@@ -1074,7 +1074,8 @@ static IRT_MEMBER filebuf *filebuf_open(filebuf *self, const char *name, int mod
     if (mode & OPENMODE_app) op_flags |= CRT_O_APPEND;
     if ((mode & OPENMODE_trunc) || ((mode & OPENMODE_out) && !(mode & (OPENMODE_in | OPENMODE_app | OPENMODE_ate))))
         op_flags |= CRT_O_TRUNC;
-    if ((mode & OPENMODE_out) && !(mode & OPENMODE_nocreate)) op_flags |= CRT_O_CREAT;
+    if ((mode & OPENMODE_nocreate) && (mode & OPENMODE_noreplace)) return nullptr;
+    if (!(mode & OPENMODE_nocreate)) op_flags |= CRT_O_CREAT;
     if (mode & OPENMODE_noreplace) op_flags |= CRT_O_EXCL;
     op_flags |= (mode & OPENMODE_binary) ? CRT_O_BINARY : CRT_O_TEXT;
 
@@ -1128,21 +1129,17 @@ static IRT_MEMBER streambuf *filebuf_setbuf(filebuf *self, char *buffer, int len
     if (filebuf_is_open(self) && self->base.base != nullptr) return nullptr;
     streambuf_lock(&self->base);
     if (buffer == nullptr || length <= 0) {
-        streambuf_setb(&self->base, nullptr, nullptr, 0);
         self->base.unbuffered = 1;
     } else {
         streambuf_setb(&self->base, buffer, buffer + length, 0);
-        self->base.unbuffered = 0;
     }
-    streambuf_setg(&self->base, nullptr, nullptr, nullptr);
-    streambuf_setp(&self->base, nullptr, nullptr);
     streambuf_unlock(&self->base);
     return &self->base;
 }
 
 static IRT_MEMBER int filebuf_setmode(filebuf *self, int mode)
 {
-    if (!self || (mode != filebuf_text && mode != filebuf_binary)) return -1;
+    if (!self || self->fd == -1 || (mode != filebuf_text && mode != filebuf_binary)) return -1;
     streambuf_lock(&self->base);
     int ret = (call_sb_sync(&self->base) == IRT_EOF) ? -1 : crt_setmode(self->fd, mode);
     streambuf_unlock(&self->base);
