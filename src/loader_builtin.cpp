@@ -1,5 +1,6 @@
 /* loader_builtin.cpp: the builtin registry (export tables, DLL groups, API sets), unimplemented-import stubs (split from loader.cpp) */
 #include "loader_internal.h"
+#include "nls.h"
 
 /* ------------------------------------------------------------------ builtin registry */
 
@@ -647,7 +648,12 @@ void tt_loader::base_name_lower(const char *in, char *out, size_t outsz, bool st
     const char *p = in, *s;
     for (s = in; *s; s++) if (*s == '\\' || *s == '/') p = s + 1;
     size_t i = 0;
-    for (; *p && i + 1 < outsz; p++) out[i++] = (char)tolower((unsigned char)*p);
+    bool ascii = true;
+    for (; *p && i + 1 < outsz; p++) { ascii &= (signed char)*p >= 0; out[i++] = (char)tolower((unsigned char)*p); }
+    if (!ascii) {   /* other letters: Windows' case table (bug: GetModuleHandle took their case for a difference) */
+        std::string f = tt_name_fold(out, i);
+        if (f.size() < outsz) { i = f.size(); memcpy(out, f.data(), i); }
+    }
     out[i] = 0;
     if (strip_ext && i > 4 && !strcmp(out + i - 4, ".dll")) out[i - 4] = 0;
 }

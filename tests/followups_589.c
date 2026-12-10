@@ -142,6 +142,7 @@ static DWORD WINAPI fiber_thread(void *arg)
     ConvertFiberToThread();
     return 0;
 }
+static DWORD WINAPI plain_thread(void *arg) { (void)arg; stack_name = "a thread"; CHECK(overflow_rounds(NULL) == 12); return 0; }
 /* a guard page the program sets right above the runtime's own zone at a thread stack's end: the zone is the next
  * guard, the stack grows over it silently (bug: STATUS_GUARD_PAGE_VIOLATION) */
 static char *limit_page;
@@ -175,7 +176,7 @@ static void stack_ends(void)
     p_chkstk = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), sizeof(void *) == 8 ? "__chkstk" : "_chkstk");
     CHECK(p_chkstk != NULL);
     in_thread(stacks);
-    in_thread(fiber_thread);
+    in_thread(plain_thread); in_thread(fiber_thread);
     in_thread(guard_above_zone);
     /* TEB.GuaranteedStackBytes, in pages */
     ULONG n = 0;
@@ -286,13 +287,22 @@ static void folds(void)
     CHECK(GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES);
     wsprintfW(path, L"%s\\%s file.TXT", t, LOW);
     CHECK(DeleteFileW(path) && RemoveDirectoryW(t));
+    /* module names */
+    WCHAR self[MAX_PATH], base[MAX_PATH];
+    GetModuleFileNameW(NULL, self, MAX_PATH); GetTempPathW(MAX_PATH, base);
+    wsprintfW(path, L"%s\\%s589.dll", base, UP);
+    CHECK(CopyFileW(self, path, FALSE));
+    HMODULE m = LoadLibraryExW(path, NULL, DONT_RESOLVE_DLL_REFERENCES);
+    wsprintfW(path, L"%s\\%s589.DLL", base, LOW);
+    CHECK(m && GetModuleHandleW(LOW L"589.DLL") == m && GetModuleHandleW(path) == m);
+    FreeLibrary(m); DeleteFileW(path);
     /* the environment */
     CHECK(SetEnvironmentVariableW(UP L"589", L"v") && GetEnvironmentVariableW(LOW L"589", buf, 64) == 1 && buf[0] == 'v');
     CHECK(SetEnvironmentVariableW(LOW L"589", NULL) && !GetEnvironmentVariableW(UP L"589", buf, 64));
     /* characters */
     CHECK(IsCharAlphaW(0xe4) && IsCharAlphaNumericW(0x416) && IsCharUpperW(0xc4) && !IsCharUpperW(0xe4) && IsCharLowerW(0x436) && !IsCharLowerW(0xc4) && !IsCharAlphaW(0xd7) && !IsCharAlphaW('1') && IsCharAlphaNumericW('1'));
     /* kernel32's own compare: by table, not by the linguistic rule (I with dot above has no simple lower case) */
-    int (WINAPI *icmp)(const WCHAR *, const WCHAR *) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "uaw_wcsicmp");
+    int (__cdecl *icmp)(const WCHAR *, const WCHAR *) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "uaw_wcsicmp");
     if (icmp) CHECK(icmp(UP L"a", LOW L"A") == 0 && icmp(L"\x0130", L"i") != 0);
     /* window classes, window properties, the edit control's case styles */
     WNDCLASSW wc = { 0 };
