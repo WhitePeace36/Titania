@@ -4,7 +4,7 @@
   conformance.py run ARCH BUILD [-j N] [--timeout S] [--unit U] [--repeat N] test[:unit] ...   ("make conformance")
   conformance.py update ARCH BUILD [test ...]     the last results become the expected ones ("make conformance-update")
   conformance.py select [--base REF]              the tests the changed source files can affect ("make conformance")
-  conformance.py table BUILD64 BUILD32            the table of docs/CONFORMANCE.md, from the expected results
+  conformance.py table                            the table of docs/CONFORMANCE.md, from the expected results
   conformance.py selftest
 
 A test is a DLL or program ("ntdll", "cmd": Wine's tests and Titania's own for it), or "all".
@@ -26,13 +26,13 @@ for d in (HERE, os.path.join(ROOT, 'gen/wtest'), os.path.join(ROOT, 'tests')):
 import affected, mk     # noqa: E402 (tests/affected.py, mk.py)
 import run as wtest     # noqa: E402 (gen/wtest/run.py)
 
-RANK = {'ok': 0, 'fail': 1, 'timeout': 2, 'crash': 2, 'missing': 2, 'noload': 2}
+RANK = {'ok': 0, 'fail': 1, 'timeout': 2, 'crash': 2, 'missing': 3, 'noload': 3}
 # DXVK and VKD3D-Proton for the Direct3D tests (on software Vulkan): packaging/deps.sh's layout
 D3D = os.environ.get('CONFORMANCE_D3D') or next((d for d in (os.path.join(ROOT, 'deps'), os.path.expanduser(
     '~/Projects/titania-deps/titania-built')) if os.path.isdir(d + '/dxvk')), '')
 LINES_MAX = 300
 NO_DLL = re.compile(r'^\[titania:\d+\] \S+_test\.exe: cannot load dependency (\S+)', re.M)
-FAILED = re.compile(r'([\w.+-]+\.[ch]:\d+):\S* (?:Test failed|unhandled exception)')
+FAILED = re.compile(r'([\w.+-]+\.[ch]:\d+):\S* (?:Test failed|Test succeeded inside todo block|unhandled exception)')
 
 
 # ---- the files in tests/conformance ----
@@ -105,7 +105,7 @@ def worse(old, new, flaky):
     if RANK[new['status']] > 1 or RANK[old['status']] > 1:
         return None
     more = sorted(new['lines'] - old['lines'] - flaky, key=line_key)
-    if more and (not old['more'] or len(new['lines']) > len(old['lines']) + old['more']):
+    if more and (not old['more'] or len(new['lines'] - flaky) > len(old['lines']) + old['more']):
         return 'fails at ' + ' '.join(more[:12]) + (' ... (%d lines)' % len(more) if len(more) > 12 else '')
     if new['checks'] < old['checks'] / 2:
         return 'only %d checks, were %d' % (new['checks'], old['checks'])
@@ -152,13 +152,28 @@ def sandbox_args(a, out):
                                  out=out, timeout=a.timeout, headless=False, hosts=None, scope=wtest.scope_prefix())
 
 
+def _parse_have_dlls(returncode, stdout, stderr, arch, dlls, ask):
+    if returncode != 0 or '==\n' not in stdout:
+        sys.exit('cannot list what Titania has (exit %d):\n%s' % (returncode, (stdout + stderr)[-500:]))
+    found, _, unresolved = stdout.partition('==\n')
+    files = {l.rpartition('/')[2].lower() for l in found.splitlines()
+             if ('syswow64' if arch == 'x86_64' else 'system32') not in l.lower()}
+    if 'kernel32.dll' not in files:
+        sys.exit('cannot list what Titania has:\n' + (stdout + stderr)[-500:])
+    for d in d3d_dirs(arch):
+        files.update(f.lower() for f in os.listdir(d))
+    return (dlls & files) | {a.partition('!')[0] for a in set(ask) - set(unresolved.split('\n'))}
+
+
 def have_dlls(sb, exe, tests):
     """the names (lower case) of the DLLs and programs among `tests` (name -> source directory) that Titania has:
     a file in a fresh prefix's Windows directories, or a builtin that resolves one of the exports Wine's has"""
     dlls = {mk.test_vars(t, s)['TESTDLL'][0].lower() for t, s in tests.items()}
     dlls = {d if '.' in d else d + '.dll' for d in dlls}
     ask = []
-    for d in sorted(dlls):
+    # Conditional-prefix builtins (mscoree, gameinput) call tt_win_to_unix() without tt_prefix in `titania --resolve`
+    # and segfault when queried there; their presence in a fresh prefix is already covered by `files` above.
+    for d in sorted(dlls - {'mscoree.dll', 'gameinput.dll'}):
         name = d.removesuffix('.dll')
         spec = '%s/dlls/%s/%s.spec' % (mk.WINE, name, name)
         ask += ['%s!%s' % (d, e[3]) for e in (mk.spec_exports(spec, sb.arch) if mk.exists(spec) else ()) if e[3] != '@']
@@ -172,14 +187,7 @@ def have_dlls(sb, exe, tests):
         i = cmd.index('--unshare-pid')
         cmd[i:i] = ['--ro-bind', f.name, '/tmp/wtest/ask']
         p = subprocess.run(sb.scope + cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
-    found, _, unresolved = p.stdout.partition('==\n')
-    files = {l.rpartition('/')[2].lower() for l in found.splitlines()
-             if ('syswow64' if sb.arch == 'x86_64' else 'system32') not in l.lower()}
-    if 'kernel32.dll' not in files:
-        sys.exit('cannot list what Titania has:\n' + p.stdout[-500:] + p.stderr[-500:])
-    for d in d3d_dirs(sb.arch):
-        files.update(f.lower() for f in os.listdir(d))
-    return (dlls & files) | {a.partition('!')[0] for a in set(ask) - set(unresolved.split('\n'))}
+    return _parse_have_dlls(p.returncode, p.stdout, p.stderr, sb.arch, dlls, ask)
 
 
 def run_one(sb, test, unit, exe):
@@ -187,7 +195,7 @@ def run_one(sb, test, unit, exe):
     r = wtest.run_unit(sb, test, unit, exe)
     log = os.path.join(sb.out, sb.arch, test, unit + '.txt')
     with open(log, errors='replace') as f:
-        text = f.read()
+        text = f.read(wtest.LOG_MAX)
     if len(text) > 1 << 20:     # logs stay small: the start and the end say enough
         with open(log, 'w') as f:
             f.write(text[:1 << 19] + '\n... (cut) ...\n' + text[-(1 << 19):])
@@ -202,14 +210,14 @@ def cmd_run(a):
     os.makedirs(out, exist_ok=True)
     bins = os.path.join(ROOT, a.build, 'conformance/t')
     sb = sandbox_args(a, out)
-    if not os.path.isfile(sb.titania):
-        sys.exit('no Titania at %s: name one with TITANIA=' % sb.titania)
     print('testing %s, built %s' % (sb.titania, time.strftime('%Y-%m-%d %H:%M', time.localtime(os.path.getmtime(sb.titania)))),
           flush=True)
     skip, flaky, all_tests = mk.not_built(), load_flaky(), mk.tests()
     expected = load_results(os.path.join(CONF, 'expected-%s.tsv' % a.arch))
+    wanted_list = mk.wanted([t + (':' + a.unit if a.unit else '') for t in a.tests])
+    wanted_tests = {t: all_tests[t] for t, _ in wanted_list if t not in skip}
     have, jobs, rows = None, [], {}
-    for test, unit in mk.wanted([t + (':' + a.unit if a.unit else '') for t in a.tests]):
+    for test, unit in wanted_list:
         src = all_tests[test]
         units = [unit] if unit else mk.units_of(test, src)
         dll = mk.test_vars(test, src)['TESTDLL'][0].lower()
@@ -220,7 +228,8 @@ def cmd_run(a):
         exe = os.path.join(bins, test, mk.exe_of(test, src))
         if not os.path.isfile(exe):
             sys.exit('%s is not built: make conformance-bins DLL=%s' % (exe, test.split('/')[-1]))
-        have = have or have_dlls(sb, exe, all_tests)
+        if have is None:
+            have = have_dlls(sb, exe, wanted_tests)
         if (dll if '.' in dll else dll + '.dll') not in have:
             rows.update({'%s:%s' % (test, u): dict(status='missing', checks=0, lines=set(), more=0) for u in units})
         else:
@@ -232,38 +241,56 @@ def cmd_run(a):
     n = dict.fromkeys(RANK, 0)
     n['missing'] = sum(r['status'] == 'missing' for r in rows.values())
 
+    def record(key, old, r, fl, why):
+        results[key] = merge(old, r, fl)
+        n[r['status']] += 1
+        if why:
+            reg.append(key)
+            print('%-9s %s: %s  %s' % ('WORSE' if old else 'NEW', key, why, r['note']), flush=True)
+        elif better(old, r, fl):
+            fix.append(key)
+            print('better    %s: %s' % (key, better(old, r, fl)), flush=True)
+        save_results(last, results, '')
+
     def job(j):
         key = '%s:%s' % j[:2]
         return key, [run_one(sb, *j) for _ in range(a.repeat)]
-    pool = ThreadPoolExecutor(a.jobs)
+
+    job_by_key = {'%s:%s' % j[:2]: j for j in jobs}
+    retry = []
     try:
-        for key, got in pool.map(job, jobs):
-            r, old, fl = got[0], expected.get(key), flaky.get(key, set())
-            if len({g['status'] for g in got}) > 1:
-                unsteady[key] = {'*'}
-                r = max(got, key=lambda g: RANK[g['status']])
-            elif len(got) > 1:
-                varying = set.union(*(g['lines'] for g in got)) - set.intersection(*(g['lines'] for g in got))
-                if varying:
-                    unsteady[key] = varying
-            fl = fl | unsteady.get(key, set())
-            why = worse(old, r, fl)
-            if why and a.repeat == 1 and old:      # once more, alone in its slot: a load spike is no regression
-                r2 = run_one(sb, *next(j for j in jobs if '%s:%s' % j[:2] == key))
-                if not worse(old, r2, fl):
-                    print('UNSTEADY  %s: %s the first time, not the second' % (key, why), flush=True)
-                    r, why = r2, None
-            results[key] = merge(old, r, fl)
-            n[r['status']] += 1
-            if why:
-                reg.append(key)
-                print('%-9s %s: %s  %s' % ('WORSE' if old else 'NEW', key, why, r['note']), flush=True)
-            elif better(old, r, fl):
-                fix.append(key)
-                print('better    %s: %s' % (key, better(old, r, fl)), flush=True)
-            save_results(last, results, '')
+        with ThreadPoolExecutor(a.jobs) as pool:
+            try:
+                for key, got in pool.map(job, jobs):
+                    r, old, fl = got[0], expected.get(key), flaky.get(key, set())
+                    if len({g['status'] for g in got}) > 1:
+                        unsteady[key] = {'*'}
+                        r = max(got, key=lambda g: RANK[g['status']])
+                    elif len(got) > 1:
+                        varying = set.union(*(g['lines'] for g in got)) - set.intersection(*(g['lines'] for g in got))
+                        if varying:
+                            unsteady[key] = varying
+                    fl = fl | unsteady.get(key, set())
+                    why = worse(old, r, fl)
+                    if why and a.repeat == 1 and old:
+                        retry.append((key, old, r, fl, why))
+                        continue
+                    record(key, old, r, fl, why)
+            except KeyboardInterrupt:
+                pool.shutdown(wait=False, cancel_futures=True)
+                for p in list(wtest.RUNNING):
+                    wtest.kill(p)
+                raise
+        # Once more, alone after the worker pool has drained: a load spike is no regression.
+        for key, old, r, fl, why in retry:
+            r2 = run_one(sb, *job_by_key[key])
+            why2 = worse(old, r2, fl)
+            if not why2:
+                print('UNSTEADY  %s: %s the first time, not the second' % (key, why), flush=True)
+                record(key, old, r2, fl, None)
+            else:
+                record(key, old, r2, fl, why2)
     except KeyboardInterrupt:
-        pool.shutdown(wait=False, cancel_futures=True)
         for p in list(wtest.RUNNING):
             wtest.kill(p)
         sys.exit(130)
@@ -330,12 +357,19 @@ def cmd_select(a):
 def select(files):
     """-> (units the files can affect, files it cannot tell about)"""
     all_tests, skip = mk.tests(), mk.not_built()
+    bare_names = {t.removeprefix('titania/') for t in all_tests}
     units, unknown, todo = set(), [], list(files)
     while todo:
         f = todo.pop()
         m = re.match(r'tests/conformance/titania/([^/]+)/(.+)\.c$', f)
         if m:
-            units.add('%s:%s' % m.groups())
+            d, u = m.groups()
+            t = 'titania/' + d
+            if t in all_tests and t not in skip:
+                if u in mk.units_of(t, all_tests[t]):
+                    units.add('%s:%s' % (t, u))
+                else:
+                    units.add(t)
         if not f.startswith(('src/', 'include/')):
             continue
         if not f.endswith('.cpp'):
@@ -350,18 +384,24 @@ def select(files):
         dlls = {d.lower().removesuffix('.dll') for d in re.findall(r'TT_EXPORTS\(\s*"([^"]+)"', text)}
         stem = os.path.basename(f)[:-4]
         # foo_bar.cpp belongs to foo; the longest test name it starts with
-        by_name = max((t for t in all_tests if stem == t or stem.startswith(t + '_')), key=len, default=None)
+        by_name = max((t for t in bare_names if stem == t or stem.startswith(t + '_')), key=len, default=None)
+        cands = dlls | ({by_name} if by_name else set())
+        cands = (cands | {'titania/' + d for d in cands}) & set(all_tests) - set(skip)
         found = False
-        for t in sorted((dlls | {by_name}) & set(all_tests) - set(skip)):
+        for t in sorted(cands):
+            v = mk.test_vars(t, all_tests[t])
             for u in mk.units_of(t, all_tests[t]):
-                v = mk.test_vars(t, all_tests[t])
                 used = affected.calls(mk.read(mk.source_file(all_tests[t], v, u + '.c')))
                 used |= {n + s for n in used for s in 'AW'}
                 if names & used:
                     units.add('%s:%s' % (t, u))
                     found = True
-        if not found and by_name and by_name not in skip:
-            units.add(by_name)
+        if not found and by_name:
+            fallbacks = [t for t in (by_name, 'titania/' + by_name) if t in all_tests and t not in skip]
+            if fallbacks:
+                units.update(fallbacks)
+            else:
+                unknown.append(f)
         elif not found:
             unknown.append(f)
     return sorted(units), sorted(unknown)
@@ -386,7 +426,7 @@ def cmd_table(a):
             cells.append(cell(rs) if rs else '-')
         lines.append('| %s | %d | %s |' % (t, len(units), ' | '.join(cells)))
     lines.append('| **all** | %d | %s |' % (max(len(v) for v in total.values()),
-                                            ' | '.join(cell(total[arch]) for arch in mk.TRIPLE)))
+                                            ' | '.join(cell(total[arch]) if total[arch] else '-' for arch in mk.TRIPLE)))
     table = ('| test | units | x64: ok / failures / crash or time-out / missing | i386 |\n|---|---|---|---|\n'
              + '\n'.join(lines) + '\n')
     path = os.path.join(ROOT, 'docs/CONFORMANCE.md')
@@ -408,13 +448,17 @@ def cmd_selftest(_):
     assert not worse(row('ok'), row('crash'), {'*'}) and worse(row('ok', 100), row('ok', 40), no)
     assert worse(None, row('fail'), no) and not worse(None, row('ok'), no)
     assert not worse(None, row('noload'), no) and not worse(row('missing'), row('noload'), no) and worse(row('ok'), row('noload'), no)
+    assert worse(row('crash'), row('noload'), no) and worse(row('crash'), row('missing'), no)
     assert better(row('fail', 100, ['a.c:5']), row('ok'), no) and not better(row('ok'), row('ok'), no)
     assert not worse(row('crash'), row('fail', 9, ['a.c:1']), no)
     many = dict(row('fail', 9, ['a.c:%d' % i for i in range(LINES_MAX)]), more=4)
     assert not worse(many, row('fail', 9, ['a.c:%d' % i for i in range(1, LINES_MAX + 4)]), no)
+    # M3: flaky lines are excluded when comparing against old['more'] cap, and todo successes match FAILED
+    assert not worse(many, row('fail', 9, ['a.c:%d' % i for i in range(1, LINES_MAX + 4)] + ['a.c:9999']), {'a.c:9999'})
     assert merge(row('ok', 100), row('ok', 105), no)['checks'] == 100
     assert merge(None, row('fail', 1, ['a.c:5']), {'a.c:5'})['lines'] == set()
-    assert FAILED.findall('x.c:12:0.5 Test failed: no\nnoise y.c:3: Test failed: ctx: z\n') == ['x.c:12', 'y.c:3']
+    assert FAILED.findall('x.c:12:0.5 Test failed: no\nnoise y.c:3: Test failed: ctx: z\n'
+                          'z.c:8: Test succeeded inside todo block: ok\n') == ['x.c:12', 'y.c:3', 'z.c:8']
     tmp = os.path.join(CONF, '.selftest.tsv')
     rows = {'a:b': many, 'a:c': row('crash', 0)}
     save_results(tmp, rows, '# head\n')
@@ -422,8 +466,46 @@ def cmd_selftest(_):
         assert load_results(tmp) == rows
     finally:
         os.remove(tmp)
-    specs = list(mk.spec_exports('tests/conformance/wine/dlls/kernel32/kernel32.spec', 'i386'))
-    assert ('CreateFileW' in {s[3] for s in specs}) and mk.def_name('stdcall', [], 'Beep', ['long', 'long'], 'i386') == 'Beep@8'
+    # H5: x86_64 spec_exports excludes arm64ec-only symbols and keeps -arch=!arm64ec
+    specs32 = list(mk.spec_exports('tests/conformance/wine/dlls/kernel32/kernel32.spec', 'i386'))
+    assert ('CreateFileW' in {s[3] for s in specs32}) and mk.def_name('stdcall', [], 'Beep', ['long', 'long'], 'i386') == 'Beep@8'
+    specs64_k32 = {s[3] for s in mk.spec_exports('tests/conformance/wine/dlls/kernel32/kernel32.spec', 'x86_64')}
+    specs64_nt = {s[3] for s in mk.spec_exports('tests/conformance/wine/dlls/ntdll/ntdll.spec', 'x86_64')}
+    assert '__chkstk_arm64ec' not in specs64_k32 and 'KiUserEmulationDispatcher' not in specs64_nt
+    # H3: titania/<dll> testlist.c has a non-empty prerequisite (src dir) even without Makefile.in
+    r_mk = mk.Rules('x86_64', 'build/conformance')
+    r_mk.test('titania/kernel32', 'tests/conformance/titania/kernel32')
+    tl_rule = next(l for l in r_mk.lines if l.startswith('build/conformance/t/titania/kernel32/testlist.c:'))
+    assert tl_rule.split(':', 1)[1].strip() == 'tests/conformance/titania/kernel32', tl_rule
+    # H4: select() includes titania/<dll> units for src changes and validates titania/<dll>/<file>.c
+    sel_titania, _ = select(['tests/conformance/titania/kernel32/objects.c'])
+    assert sel_titania == ['titania/kernel32:objects'], sel_titania
+    sel_helper, _ = select(['tests/conformance/titania/kernel32/nonunit_helper.c'])
+    assert sel_helper == ['titania/kernel32'], sel_helper
+    sel_ws, _ = select(['src/ws2_32.cpp'])
+    assert 'titania/ws2_32:names' in sel_ws, sel_ws
+    # M1: _parse_have_dlls fails hard on non-zero returncode or missing == separator
+    for rc, out_s in ((1, 'C:/windows/system32/kernel32.dll\n==\n'), (0, 'C:/windows/system32/kernel32.dll\n')):
+        try:
+            _parse_have_dlls(rc, out_s, 'err', 'x86_64', {'kernel32.dll'}, ['kernel32.dll!CreateFileW'])
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError('_parse_have_dlls accepted rc=%d stdout=%r' % (rc, out_s))
+    got_have = _parse_have_dlls(0, '/p/drive_c/windows/system32/kernel32.dll\n==\nfoo.dll!Bar\n', '',
+                                'x86_64', {'kernel32.dll', 'foo.dll'}, ['foo.dll!Bar', 'kernel32.dll!CreateFileW'])
+    assert 'kernel32.dll' in got_have and 'foo.dll' not in got_have, got_have
+    # M4: partial coverage preserves 'own test' and prev_checked, keeps newly added untested exports
+    import coverage
+    st = coverage.compute_states(
+        'foo', {'CheckedNow', 'PrevChecked', 'OwnOnly', 'WasCalled', 'BrandNew'},
+        checked={'CheckedNow'}, own={'OwnOnly'}, called=set(), named=set(),
+        missing=True, old_state={'WasCalled': 'called'}, prev_checked={'PrevChecked'},
+    )
+    assert st == {
+        'CheckedNow': 'checked', 'PrevChecked': 'checked', 'OwnOnly': 'own test',
+        'WasCalled': 'called', 'BrandNew': 'untested',
+    }, st
     print('selftest ok')
 
 

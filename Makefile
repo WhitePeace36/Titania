@@ -944,24 +944,27 @@ check32-affected:
 # make conformance-bins [DLL="ntdll user32"]; make conformance DLL=ntdll [UNIT=rtl] [REPEAT=4] [ARCH=i386] [-jN];
 # DLL=all is everything, DLL=changed what the changed source files can affect
 CONFORMANCE := python3 -I gen/conformance/conformance.py
-CONFORMANCE_JOBS ?= $(or $(patsubst -j%,%,$(filter -j%,$(MAKEFLAGS))),4)
+CONFORMANCE_JOBS ?= $(or $(if $(_TT_J),$(or $(patsubst -j%,%,$(_TT_J)),$(JOBS))),4)
 CONFORMANCE_MAKE = $(MAKE) --no-print-directory -k -f $(BUILD)/conformance/rules.mk WIDL=$(WIDL)
 # the runtime is not built here: TITANIA=path/to/titania (default: this build directory's) is what is tested
 CONFORMANCE_TITANIA = $(if $(TITANIA),--titania $(TITANIA))
 conformance-bins:
 	@mkdir -p $(BUILD)/conformance
 	@python3 -I gen/conformance/mk.py $(ARCH) $(BUILD)/conformance $(DLL)
-	@+$(CONFORMANCE_MAKE) all > $(BUILD)/conformance/make.log 2>&1 || (echo "log: $(BUILD)/conformance/make.log"; $(CONFORMANCE_MAKE) -s check)
+	@+$(CONFORMANCE_MAKE) all > $(BUILD)/conformance/make.log 2>&1 || (echo "log: $(BUILD)/conformance/make.log"; $(CONFORMANCE_MAKE) -s check; exit 1)
 conformance:
 ifeq ($(DLL),)
 	@echo 'make conformance DLL="ntdll user32" [UNIT=rtl] [ARCH=i386]; DLL=changed: what your change can affect; DLL=all: the whole suite (an hour)'
 	@exit 2
-else
-	@+sel="$(if $(filter changed,$(DLL)),$$($(CONFORMANCE) select --base '$(BASE)'),$(DLL))" || exit 1; \
+else ifeq ($(DLL),changed)
+	@sel=$$($(CONFORMANCE) select --base '$(BASE)') || exit 1; \
 	if [ -z "$$sel" ]; then echo "conformance: no test to run"; exit 0; fi; \
 	bins=$$(for s in $$sel; do echo "$${s%%:*}"; done | sort -u); \
 	$(MAKE) --no-print-directory conformance-bins DLL="$$(echo $$bins)" && \
-	$(CONFORMANCE) run $(ARCH) $(BUILD) $(CONFORMANCE_TITANIA) -j $(CONFORMANCE_JOBS) $(if $(UNIT),--unit $(UNIT)) $(if $(REPEAT),--repeat $(REPEAT)) $$sel
+	$(if $(findstring n,$(firstword -$(MAKEFLAGS))),echo ,)$(CONFORMANCE) run $(ARCH) $(BUILD) $(CONFORMANCE_TITANIA) -j $(CONFORMANCE_JOBS) $(if $(UNIT),--unit $(UNIT)) $(if $(REPEAT),--repeat $(REPEAT)) $$sel
+else
+	@+$(MAKE) --no-print-directory conformance-bins DLL="$(sort $(foreach s,$(DLL),$(firstword $(subst :, ,$(s)))))"
+	@$(CONFORMANCE) run $(ARCH) $(BUILD) $(CONFORMANCE_TITANIA) -j $(CONFORMANCE_JOBS) $(if $(UNIT),--unit $(UNIT)) $(if $(REPEAT),--repeat $(REPEAT)) $(DLL)
 endif
 conformance-update:
 	@$(CONFORMANCE) update $(ARCH) $(BUILD) $(DLL)

@@ -13,9 +13,10 @@ An export is
   untested     neither
 Calls are counted by function name, so kernelbase!CreateFileW counts for kernel32's (the same function); Dll*
 functions, which every DLL has its own of, count per DLL.
-docs/conformance/<dll>.txt lists all but the checked ones; its third column (why an export cannot be tested) is kept.
-A report without calls for every conformance test only takes names out of a list that exists: a name that is not
-there may be checked by a test that did not run.
+docs/conformance/<dll>.txt lists all unchecked exports (third column: why an export cannot be tested, kept across
+runs) plus `# checked:` comment lines recording exports verified by conformance relay logs.
+A report without calls for every conformance test preserves previously recorded `# checked:` and better states
+without overwriting 'own test' or dropping newly added untested exports.
 """
 import argparse, os, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -35,6 +36,7 @@ COMMENT = re.compile(r'"(?:[^"\\\n]|\\.)*"|/\*.*?\*/|//[^\n]*', re.S)
 IDENT = re.compile(r'[A-Za-z_]\w*')
 DOCS = os.path.join(c.ROOT, 'docs/conformance')
 STATES = ['checked', 'own test', 'called', 'not reached', 'untested']
+STATE_RANK = {s: i for i, s in enumerate(STATES)}
 
 
 def key(dll, name):
@@ -58,7 +60,7 @@ def cmd_run(a):
         row = wtest.run_unit(sb, *j)
         log = os.path.join(out, a.arch, j[0], j[1] + '.txt')
         with open(log, errors='replace') as f:
-            calls = sorted({'%s!%s' % (d.lower().removesuffix('.dll'), n) for d, n in CALL.findall(f.read())})
+            calls = sorted({'%s!%s' % (d.lower().removesuffix('.dll'), n) for d, n in CALL.findall(f.read(wtest.LOG_MAX))})
         with open(log, 'w') as f:       # the calls instead of the output
             f.write(''.join(x + '\n' for x in calls))
         return j, row[2], len(calls)
@@ -78,7 +80,10 @@ def exports(sb, dlls):
         if d in own and not n.startswith('#'):
             own[d].add(n)
     ask = []
+    # Conditional-prefix builtins (mscoree, gameinput) crash `titania --resolve` because tt_prefix is NULL there.
     for d in dlls:
+        if d in ('mscoree', 'gameinput'):
+            continue
         spec = '%s/dlls/%s/%s.spec' % (mk.WINE, d, d)
         if mk.exists(spec):
             ask += ['%s.dll!%s' % (d, e[3]) for e in mk.spec_exports(spec, sb.arch)
@@ -101,6 +106,50 @@ def exports(sb, dlls):
 
 def names_in(path):
     return set(IDENT.findall(COMMENT.sub(lambda m: m.group(0) if m.group(0)[0] == '"' else ' ', mk.read(path))))
+
+
+def compute_states(dll, names, checked, own, called, named, missing, old_state, prev_checked):
+    """Classify each export in `names`; when `missing` is truthy (partial run), preserve
+    recorded prior checked/better states without overwriting 'own test' or dropping new untested exports."""
+    state = {}
+    for n in names:
+        k = key(dll, n)
+        shared = n.startswith('Dll')    # a name says nothing about which DLL's is meant
+        cur = ('checked' if k in checked else 'own test' if n in own and not shared else 'called' if k in called
+               else 'not reached' if n in named and not shared else 'untested')
+        if missing:
+            if n in prev_checked:
+                cur = 'checked'
+            elif n in old_state and old_state[n] in STATE_RANK and STATE_RANK[old_state[n]] < STATE_RANK[cur]:
+                cur = old_state[n]
+        state[n] = cur
+    return state
+
+
+def format_checked_lines(names):
+    """Format sorted checked export names as `# checked:` comment lines, grouped by initial letter."""
+    lines, cur, group = [], '', ''
+    for n in sorted(names):
+        g = n[0].upper() if n else ''
+        if cur and (g != group or len(cur) + 1 + len(n) > 100):
+            lines.append(cur + '\n')
+            cur = ''
+        cur = (cur + ' ' + n) if cur else ('# checked: ' + n)
+        group = g
+    if cur:
+        lines.append(cur + '\n')
+    return lines
+
+
+def table_is_full():
+    start, end = '<!-- coverage: make conformance-coverage -->\n', '<!-- end of coverage -->'
+    path = os.path.join(c.ROOT, 'docs/CONFORMANCE.md')
+    with open(path) as f:
+        text = f.read()
+    if start not in text:
+        return False
+    table = text.split(start, 1)[1].split(end, 1)[0]
+    return bool(re.search(r'^\| \w+ \|', table, re.M)) and '*(partial:' not in table
 
 
 def cmd_report(a):
@@ -134,35 +183,41 @@ def cmd_report(a):
     total = {}
     os.makedirs(DOCS, exist_ok=True)
     for d, names in exports(sb, scope).items():
-        path, old, reasons = os.path.join(DOCS, d + '.txt'), None, {}
+        path = os.path.join(DOCS, d + '.txt')
+        old_state, reasons, prev_checked = {}, {}, set()
         if os.path.isfile(path):
             with open(path) as f:
-                rows = [l.rstrip('\n').split('\t') for l in f if not l.startswith('#')]
-            old = {r[0] for r in rows}
-            reasons = {r[0]: r[2] for r in rows if len(r) > 2}
-        state = {}
-        for n in names:
-            k = key(d, n)
-            shared = n.startswith('Dll')    # a name says nothing about which DLL's is meant
-            state[n] = ('checked' if k in checked else 'own test' if n in own and not shared else 'called' if k in called
-                        else 'not reached' if n in named and not shared else 'untested')
-            if missing and old is not None and n not in old:
-                state[n] = 'checked'
+                for l in f:
+                    if l.startswith('# checked:'):
+                        prev_checked.update(l[len('# checked:'):].split())
+                    elif not l.startswith('#') and l.strip():
+                        r = l.rstrip('\n').split('\t')
+                        old_state[r[0]] = r[1] if len(r) > 1 else 'untested'
+                        if len(r) > 2:
+                            reasons[r[0]] = r[2]
+        state = compute_states(d, names, checked, own, called, named, bool(missing), old_state, prev_checked)
         count = total[d] = {s: sum(x == s for x in state.values()) for s in STATES}
         with open(path, 'w') as f:
             f.write('# %s: exports no test checks (gen/conformance/coverage.py). export, state, why it cannot be tested\n' % d)
             for n in sorted(names):
                 if state[n] not in ('checked', 'own test'):
                     f.write('\t'.join([n, state[n]] + ([reasons[n]] if n in reasons else [])) + '\n')
+            f.writelines(format_checked_lines(n for n in names if state[n] == 'checked'))
         print('%-14s %5d exports: %s' % (d, len(names), ', '.join('%d %s' % (count[s], s) for s in STATES)))
     if missing:
-        print('no calls recorded for %d tests, so the table stays as it is: make conformance-coverage DLL=all'
-              % len(set(missing)))
+        n_miss = len(set(missing))
+        if table_is_full():
+            print('no calls recorded for %d tests, so the table stays as it is: make conformance-coverage DLL=all'
+                  % n_miss)
+        else:
+            write_table(total, missing=n_miss)
+            print('no calls recorded for %d tests (updated partial table; full run: make conformance-coverage DLL=all)'
+                  % n_miss)
     else:
         write_table(total)
 
 
-def write_table(total):
+def write_table(total, missing=0):
     """the rows of `total` in docs/CONFORMANCE.md's coverage table; the other rows stay"""
     start, end = '<!-- coverage: make conformance-coverage -->\n', '<!-- end of coverage -->'
     path = os.path.join(c.ROOT, 'docs/CONFORMANCE.md')
@@ -175,9 +230,14 @@ def write_table(total):
     rows.pop('all', None)
     rows.pop('DLL', None)
     order = [d for d in NETWORK + CORE if d in rows] + sorted(set(rows) - set(NETWORK + CORE))
+    if not order:
+        return
     sums = [sum(int(x) for x in col) for col in zip(*(rows[d].strip('| ').split(' | ')[1:] for d in order))]
     lines = ['| DLL | exports | %s |' % ' | '.join(STATES), '|---' * (len(STATES) + 2) + '|'] \
         + [rows[d] for d in order] + ['| all | %s |' % ' | '.join(map(str, sums))]
+    if missing:
+        lines.append('\n*(partial: %d tests had no relay log yet; run `make conformance-coverage DLL=all` for full counts)*'
+                     % missing)
     with open(path, 'w') as f:
         f.write(head + start + '\n'.join(lines) + '\n' + end + tail)
 

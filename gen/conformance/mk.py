@@ -89,8 +89,7 @@ def test_vars(name, src):
         v.setdefault('SOURCES', sorted(f for f in os.listdir(os.path.join(ROOT, src))
                                        if f.endswith(('.c', '.rc', '.idl', '.spec'))))
         dll = name[len('titania/'):]
-        v['IMPORTS'] = v.get('IMPORTS', []) + [x for x in [dll] + OWN_IMPORTS
-                                               if not is_crt(x) or x not in ('msvcrt', 'ucrtbase')]
+        v['IMPORTS'] = list(dict.fromkeys(v.get('IMPORTS', []) + [dll] + OWN_IMPORTS))
         v.setdefault('TESTDLL', [dll + '.dll'])
     return v
 
@@ -134,7 +133,7 @@ def spec_exports(path, arch):
         flags = flags.split()
         only = next((f[6:].split(',') for f in flags if f.startswith('-arch=')), None)
         if only:
-            words = {'x86_64': {'x86_64', 'win64', 'arm64ec'}, 'i386': {'i386', 'win32'}}[arch]
+            words = {'x86_64': {'x86_64', 'win64'}, 'i386': {'i386', 'win32'}}[arch]
             if only[0].startswith('!'):
                 if words & {w.lstrip('!') for w in only}:
                     continue
@@ -239,7 +238,7 @@ class Rules:
         v = make_vars(d + '/Makefile.in')
         module = v.get('MODULE', [name + '.dll'])[0]
         static = 'STATICLIB' in v
-        objs, specs = [], []
+        objs = []
         define = crt_define([name]) if is_crt(name) else '-D_MSVCR_VER=0'
         for s in v.get('SOURCES', []):
             p = source_file(d, v, s)
@@ -305,11 +304,9 @@ class Rules:
                 for w, suffix, opt in (('client', '_c.c', '-c'), ('server', '_s.c', '-s'), ('ident', '_i.c', '-u'),
                                        ('proxy', '_p.c', '-p')):
                     if w in words:
-                        widl('%s/%s%s' % (t, base, suffix), opt)
-                        if w != 'ident':
-                            generated.append('%s/%s%s' % (t, base, suffix))
-                        else:
-                            generated.append('%s/%s%s' % (t, base, suffix))
+                        out = '%s/%s%s' % (t, base, suffix)
+                        widl(out, opt)
+                        generated.append(out)
                 if 'proxy' in words:
                     proxies.append(s)
                 if 'typelib' in words:
@@ -345,9 +342,18 @@ class Rules:
         if idl_headers:
             mine = [o for o in objs + ['%s/%s.o' % (t, b) for b, _ in sources]]
             self.add(' '.join(dict.fromkeys(mine)) + ': | ' + ' '.join(idl_headers))
-        self.rule(t + '/testlist.c', ' '.join(src + '/' + s for s in (['Makefile.in'] if exists(src + '/Makefile.in') else [])),
-                  '$(MK) testlist %s > $@' % name, headers=False)
-        self.compile(t + '/testlist.o', t + '/testlist.c', flags)
+        tl = t + '/testlist.c'
+        tl_path = os.path.join(ROOT, tl)
+        if os.path.isfile(tl_path):
+            want = testlist_text(units)
+            with open(tl_path) as f:
+                have = f.read()
+            if have != want:
+                with open(tl_path, 'w') as f:
+                    f.write(want)
+        tl_dep = src + '/Makefile.in' if exists(src + '/Makefile.in') else src
+        self.rule(tl, tl_dep, '$(MK) testlist %s > $@' % name, headers=False)
+        self.compile(t + '/testlist.o', tl, flags)
         objs.append(t + '/testlist.o')
         files, libs = self.link_libs(imports)
         if name.startswith('titania/'):     # what Wine's .spec does not have, mingw's library may
@@ -417,16 +423,29 @@ def lib_dir(name):
 LIBS = {}
 
 
+def testlist_text(units):
+    lines = [
+        '/* made by gen/conformance/mk.py */',
+        '#define WIN32_LEAN_AND_MEAN',
+        '#include <windows.h>',
+        '',
+        '#define STANDALONE',
+        '#include "wine/test.h"',
+        '',
+    ] + ['extern void func_%s(void);' % u for u in units] + [
+        '',
+        'const struct test winetest_testlist[] =',
+        '{',
+    ] + ['    { "%s", func_%s },' % (u, u) for u in units] + [
+        '    { 0, 0 }',
+        '};',
+        '',
+    ]
+    return '\n'.join(lines)
+
+
 def cmd_testlist(name):
-    units = units_of(name, tests()[name])
-    print('/* made by gen/conformance/mk.py */\n#define WIN32_LEAN_AND_MEAN\n#include <windows.h>\n\n'
-          '#define STANDALONE\n#include "wine/test.h"\n')
-    for u in units:
-        print('extern void func_%s(void);' % u)
-    print('\nconst struct test winetest_testlist[] =\n{')
-    for u in units:
-        print('    { "%s", func_%s },' % (u, u))
-    print('    { 0, 0 }\n};')
+    sys.stdout.write(testlist_text(units_of(name, tests()[name])))
 
 
 def main():

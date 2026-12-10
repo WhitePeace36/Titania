@@ -108,9 +108,10 @@ def sandbox(titania, exe, unit, weston, hosts=None):
     titania = os.path.realpath(titania)
     tdir = os.path.dirname(titania)
     homes = _real_homes()
-    forbidden = set(homes) | {'/', '/home', '/run'}
+    forbidden = set(homes) | {'/', '/home', '/run', '/tmp', '/dev', '/proc', '/tmp/wtest'}
     for label, d in [('titania dir', tdir)] + [('bind dir', os.path.realpath(x)) for x in BINDS]:
-        if d in forbidden or any(h == d or h.startswith(d + '/') for h in homes) or d.startswith('/run/'):
+        if (d in forbidden or any(h == d or h.startswith(d + '/') for h in homes)
+                or d.startswith(('/run/', '/dev/', '/proc/', '/tmp/wtest/'))):
             sys.exit('refusing to bind-mount %s (%s) into sandbox' % (label, d))
     # Mandatory isolation vars come last so TITANIA_ENV / WINETEST_ENV can never override them or leak host sockets.
     env = {**TITANIA_ENV, **WINETEST_ENV,
@@ -359,6 +360,25 @@ def cmd_selftest(args):
     assert senv['XDG_RUNTIME_DIR'] == '/tmp/wtest/xdg'
     assert senv['DBUS_SESSION_BUS_ADDRESS'] == 'unix:path=/tmp/wtest/no-bus'
     assert 'WAYLAND_DISPLAY' not in senv
+    for bad_path in ('/tmp/titania', '/dev/titania', '/proc/titania', '/run/titania', '/tmp/wtest/titania'):
+        try:
+            sandbox(bad_path, '/bin/true', 'u', False)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError('sandbox accepted forbidden titania path: ' + bad_path)
+    saved_binds = list(BINDS)
+    try:
+        for bad_bind in ('/tmp', '/dev', '/dev/shm', '/proc', '/run'):
+            BINDS[:] = [bad_bind]
+            try:
+                sandbox('/tmp/titania-selftest/titania', '/bin/true', 'u', False)
+            except SystemExit:
+                pass
+            else:
+                raise AssertionError('sandbox accepted forbidden bind dir: ' + bad_bind)
+    finally:
+        BINDS[:] = saved_binds
     print('selftest ok')
 
 
