@@ -2099,8 +2099,8 @@ static WINAPI NTSTATUS tt_NtAlertThreadByThreadId(HANDLE tid)
     pthread_mutex_unlock(&tt_threads_lock);
     if (!target) {
         /* A thread that has ended but still has its object (an open handle) takes the alert: success. The ID of
-         * another process's thread that can be seen (proclist.h) is STATUS_ACCESS_DENIED. Every other ID is STATUS_INVALID_CID, a host thread's too
-         * (bug: sched_getscheduler told a program which host thread IDs exist). */
+         * another process's thread that can be seen (proclist.h) is STATUS_ACCESS_DENIED. Every other ID is
+         * STATUS_INVALID_CID, a host thread's too (bug: sched_getscheduler told a program which host thread IDs exist). */
         if (tt_object *ended = want > 0 ? tt_thread_object_by_id((DWORD)want) : nullptr) { tt_object_release(ended); return ST_SUCCESS; }
         return want > 0 && tt_thread_foreign((DWORD)want) ? (NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */ : ST_INVALID_CID;
     }

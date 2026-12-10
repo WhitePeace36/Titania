@@ -253,15 +253,16 @@ static bool live_member(DWORD pid, tt_procinfo &out)
     if (member *m = kept(pid)) { out = m->info; return true; }
     uint64_t start = pid ? tt_proc_start((pid_t)pid) : 0;
     if (!start || !read_entry(pid, start, out)) return false;
-    if (out.peb) members[pid] = { start, out, map_page(pid, start) };   /* (else its parent wrote it: not final) */
+    /* (no peb: its parent wrote it, not final; no page: perhaps no descriptor was left just now) */
+    if (const tt_proc_page *pg = out.peb ? map_page(pid, start) : nullptr) members[pid] = { start, out, pg };
     return true;
 }
-/* the running processes of the directory; clears away what dead ones left */
-template <class F> static void each_member(F f)
+/* the running processes of the directory; clears away what dead ones left. false: it cannot be opened */
+template <class F> static bool each_member(F f)
 {
     std::string d = proc_dir();
     DIR *dir = d.empty() ? nullptr : opendir(d.c_str());
-    if (!dir) return;
+    if (!dir) return false;
     uint64_t ns = tt_pidns_id();
     while (dirent *e = readdir(dir)) {
         char *p; unsigned long pid = strtoul(e->d_name, &p, 10);
@@ -275,13 +276,19 @@ template <class F> static void each_member(F f)
         if (!*p) f((DWORD)pid);   /* (else its page, or an entry being written) */
     }
     closedir(dir);
+    return true;
 }
 std::vector<tt_procinfo> tt_proclist(void)
 {
     std::vector<tt_procinfo> r;
     tt_procinfo pi;
-    each_member([&](DWORD pid) { if (live_member(pid, pi)) r.push_back(pi); });
-    tt::ScopedLock l(members_lock);   /* what is kept of processes that have ended goes */
+    bool read = each_member([&](DWORD pid) { if (live_member(pid, pi)) r.push_back(pi); });
+    tt::ScopedLock l(members_lock);
+    if (!read) {   /* (no descriptor left: the ones that are kept) */
+        for (auto it = members.begin(); it != members.end(); ) { DWORD pid = (it++)->first; if (member *m = kept(pid)) r.push_back(m->info); }
+        return r;
+    }
+    /* what is kept of processes that have ended goes */
     for (auto it = members.begin(); it != members.end(); ) {
         bool listed = false;
         for (const tt_procinfo &p : r) listed = listed || p.pid == it->first;
@@ -489,7 +496,8 @@ std::vector<DWORD> tt_visible_pids(void)
 {
     DWORD self = (DWORD)getpid();
     std::vector<DWORD> r = { self };
-    each_member([&](DWORD pid) { if (pid != self) r.push_back(pid); });
+    if (!each_member([&](DWORD pid) { if (pid != self) r.push_back(pid); }))
+        for (const tt_procinfo &p : tt_proclist()) if (p.pid != self) r.push_back(p.pid);   /* (no descriptor left: the ones that are kept) */
     uint64_t start;
     for (DWORD pid : { tt_steam_presented_pid(0), (DWORD)tt_host_parent_pid(&start) }) {
         bool listed = !pid;

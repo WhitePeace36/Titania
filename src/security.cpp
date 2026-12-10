@@ -730,7 +730,7 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
         }
         return TRUE;
     }
-    case 12: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = token_session(tk); return TRUE; }       /* TokenSessionId: a session-0 process's console-session token says 1 */
+    case 12: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = token_session(tk); return TRUE; }       /* TokenSessionId: its process's session, the console's for a session-0 process's console-session token */
     case 17: { DWORD *v = (DWORD *)reserve(o, 8, 4); if (v) { v[0] = 0x3e7; v[1] = 0; } return TRUE; }   /* TokenOrigin */
     case 18: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = tk->elevated ? 2 : 3; return TRUE; }   /* TokenElevationType: Full / Limited (an admin under UAC) */
     case 19: {   /* TokenLinkedToken: the other half of the split token, at SecurityIdentification; a primary token for a

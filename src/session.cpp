@@ -1122,14 +1122,14 @@ std::vector<ProcEntry> collect_linux_procs(DWORD session_filter, bool ex)
         char path[64];
         snprintf(path, sizeof path, "/proc/%u/status", (unsigned)pid);
         FILE *f = fopen_eintr(path, "r");
-        if (!f) continue;
 
         ProcEntry pe;
         pe.pid = pid;
         uid_t uid = (uid_t)-1;
         unsigned long long vmrss = 0, vmhwm = 0, vmsize = 0, vmpeak = 0, vmswap = 0, vmdata = 0;
         char line[512];
-        while (fgets_eintr(line, sizeof line, f)) {
+        if (!f) uid = getuid();   /* (no descriptor left, say: listed all the same, and ours) */
+        while (f && fgets_eintr(line, sizeof line, f)) {
             if (!strncmp(line, "Uid:\t", 5)) {
                 unsigned u = 0;
                 if (sscanf(line + 5, "%u", &u) == 1) uid = (uid_t)u;
@@ -1147,7 +1147,7 @@ std::vector<ProcEntry> collect_linux_procs(DWORD session_filter, bool ex)
                 sscanf(line + 7, "%llu", &vmdata);
             }
         }
-        fclose(f);
+        if (f) fclose(f);
         size_t sl = p.image.find_last_of("\\/");
         pe.name = sl == std::string::npos ? p.image : p.image.substr(sl + 1);
         if (pe.name.empty()) continue;
