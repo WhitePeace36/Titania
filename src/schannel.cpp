@@ -1776,12 +1776,19 @@ static WINAPI void tt_SspiZeroAuthIdentity(void *auth_id)
         return;
     }
     if (ver == SSPI_ID_VER_1) {
-        if (!tt_mem_readable(auth_id, sizeof(SspiAuthIdEx1))) return;
+        if (!tt_mem_writable(auth_id, sizeof(SspiAuthIdEx1))) return;
         SspiAuthIdEx1 *h = (SspiAuthIdEx1 *)auth_id;
-        if (h->Password && h->PasswordLength > 0 && h->PasswordLength <= 32768) {
-            size_t sz = (size_t)h->PasswordLength * ((h->Flags & SSPI_ID_UNICODE) ? sizeof(WCHAR) : 1u);
-            if (tt_mem_writable(h->Password, sz)) explicit_bzero(h->Password, sz);
-        }
+        size_t unit = (h->Flags & SSPI_ID_UNICODE) ? sizeof(WCHAR) : 1u;
+        auto wipe = [unit](void *&ptr, ULONG &len) {
+            if (ptr && len > 0 && len <= 32768) {
+                size_t sz = (size_t)len * unit;
+                if (tt_mem_writable(ptr, sz)) explicit_bzero(ptr, sz);
+            }
+            ptr = nullptr; len = 0;
+        };
+        wipe(h->User, h->UserLength);
+        wipe(h->Domain, h->DomainLength);
+        wipe(h->Password, h->PasswordLength);
         return;
     }
     if (tt_mem_readable(auth_id, sizeof(SspiAuthIdLegacy))) {

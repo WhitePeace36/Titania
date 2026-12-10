@@ -345,7 +345,7 @@ HRESULT wic_stream_head(IStream_ *s, BYTE *head, ULONG max, ULONG *got)
     if (*got > want) *got = want;   /* a Read that reports more than it was asked for */
     return S_OK;
 }
-HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out)
+HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out, bool exact_size)
 {
     if (!s) return E_INVALIDARG;
     auto b = std::make_shared<wic_bytes>();
@@ -377,7 +377,7 @@ HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out)
         ULONG got = 0, ask = sizeof tmp;
         if (size) {
             uint64_t left = size > b->own.size() ? size - b->own.size() : 0;
-            if (!left && !stream_data_incomplete(b->own.data(), b->own.size())) break;
+            if (!left && (exact_size || !stream_data_incomplete(b->own.data(), b->own.size()))) break;
             if (!left) { size = 0; lazy = true; continue; }
             if (left < ask) ask = (ULONG)left;
         }
@@ -617,7 +617,7 @@ public:
     {
         if (!out) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
         if (*piid == IID_IMILBitmapLock) { AddRef(); *out = static_cast<IMILBitmapLock_ *>(&mil); return S_OK; }
         return qi(iid, out, { &IID_IWICBitmapLock });
     }
@@ -685,7 +685,7 @@ public:
     {
         if (!out) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
         if (*piid == IID_IMILBitmap || *piid == IID_IMILBitmapSource) {
             AddRef(); *out = static_cast<IMILBitmap_ *>(&mil); return S_OK;
         }
@@ -1002,7 +1002,7 @@ public:
     {
         if (!o) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *o = nullptr; return E_INVALIDARG; }
         if (*piid == IID_IMILBitmapScaler || *piid == IID_IMILBitmapSource) {
             AddRef(); *o = static_cast<IMILBitmapScaler_ *>(&mil); return S_OK;
         }
@@ -1453,7 +1453,7 @@ public:
     {
         if (!o) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *o = nullptr; return E_INVALIDARG; }
         if (*piid == IID_IWICImagingFactory2) {
             AddRef(); *o = static_cast<IWICImagingFactory2_ *>(&fac2); return S_OK;
         }

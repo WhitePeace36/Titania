@@ -367,7 +367,7 @@ typedef struct {
     HRESULT (WINAPI *QueryInterface)(void *, REFIID, void **);
     ULONG (WINAPI *AddRef)(void *);
     ULONG (WINAPI *Release)(void *);
-    void *m[8]; /* GetStreamLimits..AddInputStreams */
+    void *m[10]; /* GetStreamLimits..AddInputStreams */
     HRESULT (WINAPI *GetInputAvailableType)(void *, DWORD, DWORD, void **);
     void *GetOutputAvailableType;
     HRESULT (WINAPI *SetInputType)(void *, DWORD, void *, DWORD);
@@ -408,7 +408,11 @@ static void test_mf_and_wasapi(void)
         if (pStartup && pShutdown && pCreateMT && SUCCEEDED(pStartup(0x00020070, 0))) {
             MFT_ *mft = NULL;
             HRESULT hr = CoCreateInstance(&CLSID_MSAACDecMFT_, NULL, CLSCTX_INPROC_SERVER, &IID_IMFTransform_, (void **)&mft);
-            CHECK(hr == S_OK && mft != NULL, "CoCreateInstance(CLSID_MSAACDecMFT)");
+            if (hr == (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */ || hr == E_FAIL) {
+                /* FFmpeg (libavcodec) absent for this arch (e.g. 32-bit host without 32-bit FFmpeg) */
+            } else {
+                CHECK(hr == S_OK && mft != NULL, "CoCreateInstance(CLSID_MSAACDecMFT)");
+            }
             if (mft) {
                 DWORD avail = 0;
                 void *mt_tmp = NULL;

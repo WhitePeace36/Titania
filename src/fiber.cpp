@@ -461,12 +461,9 @@ static WINAPI void tt_DeleteFiber(void *fiber)
         }
         pthread_mutex_unlock(&conv_fiber_lock);
     }
-    if (f->alloc_size) {   /* (a converted thread's activation contexts are in that thread) */
+    if (f->alloc_size) {   /* (a converted thread's activation contexts are in that thread's thread_local) */
         tt_actctx_fiber_free(f->actctx);
         munmap(f->dealloc, f->alloc_size);
-    } else if (park && f->actctx) {
-        /* Creator thread already exited off-stack; this fiber owns its activation context stack now. */
-        tt_actctx_fiber_free(f->actctx);
     }
     free(f);
     if (park) fiber_park_wake(park);

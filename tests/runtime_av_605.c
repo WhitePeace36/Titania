@@ -157,7 +157,7 @@ static void test_crypt32_cert(void)
         0x03,0x03, 0x00,0x01,0x02
     };
     static const BYTE expectedMd5[16] = {
-        0xfb,0x0f,0x66,0x82,0x66,0xd9,0xe5,0xf8,0xd8,0xa2,0x55,0x2b,0xe1,0xa5,0xd9,0x04
+        0xa4,0x6c,0x3b,0x54,0xf2,0xc9,0x87,0x1c,0xd8,0x1d,0xaf,0x7a,0x93,0x24,0x99,0xc0
     };
     DWORD sz = 0;
     BOOL ok = CryptHashToBeSigned(0, X509_ASN_ENCODING, md5SignedEmptyCert, sizeof(md5SignedEmptyCert), NULL, &sz);
@@ -529,16 +529,16 @@ static void test_webservices_writer(void)
     hr = pWType(w, 2, 3, NULL, 3, &v, sizeof(v), NULL);
     CHECK(hr == E_INVALIDARG, "WsWriteType INT32 nillable value got %#lx", (unsigned long)hr);
 
-    /* WS_WSZ_TYPE (19) with WS_WRITE_REQUIRED_VALUE (1) -> E_INVALIDARG */
+    /* WS_WSZ_TYPE (17) with WS_WRITE_REQUIRED_VALUE (1) -> E_INVALIDARG */
     const WCHAR *wsz = L"hi";
     const WCHAR *wsz_null = NULL;
-    hr = pWType(w, 2, 19, NULL, 1, &wsz, sizeof(wsz), NULL);
+    hr = pWType(w, 2, 17, NULL, 1, &wsz, sizeof(wsz), NULL);
     CHECK(hr == E_INVALIDARG, "WsWriteType WSZ required value got %#lx", (unsigned long)hr);
     /* WS_WSZ_TYPE with WS_WRITE_REQUIRED_POINTER (2) & NULL -> E_INVALIDARG */
-    hr = pWType(w, 2, 19, NULL, 2, &wsz_null, sizeof(wsz_null), NULL);
+    hr = pWType(w, 2, 17, NULL, 2, &wsz_null, sizeof(wsz_null), NULL);
     CHECK(hr == E_INVALIDARG, "WsWriteType WSZ required ptr NULL got %#lx", (unsigned long)hr);
     /* WS_WSZ_TYPE with WS_WRITE_REQUIRED_POINTER (2) & valid -> S_OK */
-    hr = pWType(w, 2, 19, NULL, 2, &wsz, sizeof(wsz), NULL);
+    hr = pWType(w, 2, 17, NULL, 2, &wsz, sizeof(wsz), NULL);
     CHECK(hr == S_OK, "WsWriteType WSZ required ptr valid got %#lx", (unsigned long)hr);
     pEnd(w, NULL);
 

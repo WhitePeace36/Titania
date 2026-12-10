@@ -513,7 +513,7 @@ public:
     {
         if (!o) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *o = nullptr; return E_INVALIDARG; }
         if (*piid == IID_WicIPersist || *piid == IID_WicIPersistStream || *piid == IID_IWICPersistStream) {
             AddRef(); *o = static_cast<IWICPersistStream_ *>(&persist); return S_OK;
         }

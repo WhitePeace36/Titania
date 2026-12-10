@@ -63,14 +63,15 @@ public:
         if (!pp || !vals) return E_INVALIDARG;
         for (ULONG i = 0; i < n; i++) {
             Prop *p = find(pp[i].pstrName);
-            HRESULT hr = E_FAIL;
+            if (!p) return E_FAIL;
             memset(&vals[i], 0, sizeof vals[i]);
-            if (p) hr = tt_VariantCopy((VARIANT *)&vals[i], (const VARIANT *)&p->v);
-            if (errs) errs[i] = hr;
+            HRESULT hr = tt_VariantCopy((VARIANT *)&vals[i], (const VARIANT *)&p->v);
             if (FAILED(hr)) {
                 for (ULONG j = 0; j < i; j++) tt_VariantClear((VARIANT *)&vals[j]);
+                if (errs) errs[i] = hr;
                 return hr;
             }
+            if (errs) errs[i] = S_OK;
         }
         return S_OK;
     }
@@ -205,11 +206,10 @@ class Decoder final : public tt::Com<Decoder, IWICBitmapDecoder_> {
 public:
     const wic_codec *codec;
     wic_decoder_backend *be;
-    IStream_ *stream = nullptr;
     bool init = false;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     Decoder(const wic_codec *c, wic_decoder_backend *b) : codec(c), be(b) {}
-    ~Decoder() { if (stream) stream->Release(); delete be; }
+    ~Decoder() { delete be; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override;
     HRESULT WINAPI QueryCapability(IStream_ *s, DWORD *caps) override
     {
@@ -229,10 +229,9 @@ public:
             return S_OK;
         }
         std::shared_ptr<wic_bytes> tmp;
-        hr = wic_stream_bytes(s, tmp);
+        hr = wic_stream_bytes(s, tmp, true);
         s->Seek((int64_t)saved, 0, &np);
         if (FAILED(hr)) { *caps = 0; return S_OK; }
-        s->AddRef();
         DWORD out_caps = 0;
         bool raced = false;
         {
@@ -244,7 +243,6 @@ public:
                 be->frames.clear();
                 hr = be->parse();
                 if (SUCCEEDED(hr)) {
-                    stream = s;
                     init = true;
                     out_caps = be->caps();
                 } else {
@@ -253,8 +251,8 @@ public:
                 }
             }
         }
-        if (raced) { s->Release(); return WINCODEC_ERR_WRONGSTATE; }
-        if (FAILED(hr)) { s->Release(); *caps = 0; return S_OK; }
+        if (raced) return WINCODEC_ERR_WRONGSTATE;
+        if (FAILED(hr)) { *caps = 0; return S_OK; }
         *caps = out_caps;
         return S_OK;
     }
@@ -269,7 +267,6 @@ public:
         std::shared_ptr<wic_bytes> tmp;
         HRESULT hr = wic_stream_bytes(s, tmp);
         if (FAILED(hr)) return hr;
-        s->AddRef();
         {
             tt::ScopedLock l(lock);
             if (init) {
@@ -279,7 +276,6 @@ public:
                 be->frames.clear();
                 hr = be->parse();
                 if (SUCCEEDED(hr)) {
-                    stream = s;
                     init = true;
                 } else {
                     be->data.reset();
@@ -287,7 +283,7 @@ public:
                 }
             }
         }
-        if (FAILED(hr)) { s->Release(); return hr; }
+        if (FAILED(hr)) return hr;
         uint64_t np = 0;
         s->Seek(0, 0, &np);
         return S_OK;

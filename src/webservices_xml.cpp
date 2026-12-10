@@ -5680,7 +5680,7 @@ static HRESULT write_struct_content(WS_XML_WRITER *writer, const WS_STRUCT_DESCR
             if (!field_in_bounds(sd->size, f->offset, slotSz)) return E_INVALIDARG;
             const void *fptr = (const BYTE *)src + f->offset;
             WS_WRITE_OPTION wopt = WS_WRITE_REQUIRED_VALUE;
-            if (f->options & WS_FIELD_POINTER) {
+            if ((f->options & WS_FIELD_POINTER) || f->type == WS_WSZ_TYPE) {
                 const void *p = nullptr;
                 memcpy(&p, fptr, sizeof(void *));
                 if (!p) {

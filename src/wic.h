@@ -475,7 +475,7 @@ struct wic_bytes {
     tt::IUnknown *keep = nullptr;
     ~wic_bytes() { if (keep) keep->Release(); }
 };
-HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out);
+HRESULT wic_stream_bytes(IStream_ *s, std::shared_ptr<wic_bytes> &out, bool exact_size = false);
 HRESULT wic_stream_head(IStream_ *s, BYTE *head, ULONG max, ULONG *got);
 HRESULT wic_stream_write(IStream_ *s, const void *p, size_t n);
 HRESULT wic_create_stream(IWICStream_ **out);

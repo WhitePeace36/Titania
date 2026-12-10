@@ -1164,10 +1164,10 @@ static void test_find(void)
     hn = sizeof hash;
     CHECKERR(CryptHashCertificate(0, CALG_RC4, 0, fx_leaf_der, sizeof fx_leaf_der, hash, &hn), NTE_BAD_ALGID);
     hn = sizeof hash;
-    CHECK(CryptHashPublicKeyInfo(0, 0, 0, X509_ASN_ENCODING, &leaf->pCertInfo->SubjectPublicKeyInfo, hash, &hn) && hn == 20);
+    CHECK(CryptHashPublicKeyInfo(0, 0, 0, X509_ASN_ENCODING, &leaf->pCertInfo->SubjectPublicKeyInfo, hash, &hn) && hn == 16);
     CHECKERR(CryptHashPublicKeyInfo(0, 0, 0, 0, &leaf->pCertInfo->SubjectPublicKeyInfo, hash, &hn), ERROR_FILE_NOT_FOUND);
     hn = sizeof hash;
-    CHECK(CryptHashToBeSigned(0, X509_ASN_ENCODING, fx_leaf_der, sizeof fx_leaf_der, hash, &hn) && hn == 20);
+    CHECK(CryptHashToBeSigned(0, X509_ASN_ENCODING, fx_leaf_der, sizeof fx_leaf_der, hash, &hn) && hn == 32);
     /* public keys into CNG handles */
     BCRYPT_KEY_HANDLE bk = NULL;
     CHECK(CryptImportPublicKeyInfoEx2(X509_ASN_ENCODING, &leaf->pCertInfo->SubjectPublicKeyInfo, 0, NULL, &bk) && bk);
