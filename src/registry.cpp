@@ -2788,10 +2788,19 @@ LONG find_key(Key *p, const char16_t *sub, int view, bool create, DWORD opt, Key
         rest = s;
     }
     if (opt & OPT_NO_PARENTS) {
-        while (*rest == u'\\') rest++;
-        while (*rest && *rest != u'\\') rest++;
-        while (*rest == u'\\') rest++;
-        if (*rest) return ERROR_FILE_NOT_FOUND;
+        int parents = 0;
+        for (const char16_t *s = rest; *s;) {
+            while (*s == u'\\') s++;
+            if (!*s) break;
+            const char16_t *e = s;
+            while (*e && *e != u'\\') e++;
+            const char16_t *nx = e;
+            while (*nx == u'\\') nx++;
+            /* a missing Wow6432Node inserted by the 32-bit view (e.g. HKCU\Software\Classes\Wow6432Node) is not a missing parent */
+            if (*nx && !comp_is({ s, (size_t)(e - s) }, "Wow6432Node")) parents++;
+            s = nx;
+        }
+        if (parents) return ERROR_FILE_NOT_FOUND;
     }
     if (a->vol && !vol && !mount_of(a)) return ERROR_CHILD_MUST_BE_VOLATILE;
     /* the descriptor of the deepest key on the way, which the kernel opens, decides; when the new key goes right below
@@ -4273,6 +4282,7 @@ static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD o
 LONG tt_reg_nt_key(HANDLE root, const char16_t *sub, const u16 *cls, DWORD opt, DWORD sam, bool open_link, bool parent_there, void *sa, HANDLE *out, DWORD *disp)
 {
     TT_REG_CALL;
+    if (opt & ~0x1Fu) return ERROR_INVALID_PARAMETER;
     opt = (opt & ~(DWORD)REG_OPTION_OPEN_LINK) | (open_link ? REG_OPTION_OPEN_LINK : 0);
     if (cls) return create_key_sa(root, sub, *cls, opt | (parent_there ? OPT_NO_PARENTS : 0), sam, sa, out, disp);
     return open_key(root, sub, !*sub /* a handle of its own, also for a root key */, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam);
@@ -4291,7 +4301,6 @@ LONG tt_reg_open_top(DWORD sam, HANDLE *out)
 static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
 {
     if (DWORD e = tt_sa_check(sa)) return (LONG)e;
-    if (opt & ~(0x1Fu | OPT_NO_PARENTS)) return ERROR_INVALID_PARAMETER;
     if (opt & REG_OPTION_BACKUP_RESTORE) sam = (sam & (KEY_WOW64_32KEY | KEY_WOW64_64KEY)) | 0x02000000 /* MAXIMUM_ALLOWED */;
     std::vector<uint8_t> init_sd;
     bool init_sd_dyn = false;
@@ -4304,9 +4313,9 @@ static LONG create_key_sa(HANDLE k, const char16_t *sub, const u16 &cls, DWORD o
     return r;
 }
 static WINAPI LONG tt_RegCreateKeyExW(HANDLE k, LPCWSTR sub, DWORD r, LPWSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
-{ Str ssub(sub), c(cls); TT_REG_CALL_ARGS(ssub.ok && c.ok && sa_ok(sa) && out_ok(out) && out_ok(disp)); (void)r; if (!out) return 1010 /* ERROR_BADKEY */; return create_key_sa(k, ssub.s, c.s ? c.s : u"", opt, sam, sa, out, disp); }
+{ Str ssub(sub), c(cls); TT_REG_CALL_ARGS(ssub.ok && c.ok && sa_ok(sa) && out_ok(out) && out_ok(disp)); (void)r; if (!out) return 1010 /* ERROR_BADKEY */; if (opt & ~0x1Fu) return ERROR_INVALID_PARAMETER; return create_key_sa(k, ssub.s, c.s ? c.s : u"", opt, sam, sa, out, disp); }
 static WINAPI LONG tt_RegCreateKeyExA(HANDLE k, LPCSTR sub, DWORD r, LPSTR cls, DWORD opt, DWORD sam, void *sa, HANDLE *out, DWORD *disp)
-{ TT_REG_CALL_ARGS(str_ok(sub) && str_ok(cls) && sa_ok(sa) && out_ok(out) && out_ok(disp)); (void)r; if (!out) return 1010; u16 s = from_a(sub); return create_key_sa(k, s.c_str(), from_a(cls), opt, sam, sa, out, disp); }
+{ TT_REG_CALL_ARGS(str_ok(sub) && str_ok(cls) && sa_ok(sa) && out_ok(out) && out_ok(disp)); (void)r; if (!out) return 1010; if (opt & ~0x1Fu) return ERROR_INVALID_PARAMETER; u16 s = from_a(sub); return create_key_sa(k, s.c_str(), from_a(cls), opt, sam, sa, out, disp); }
 static WINAPI LONG tt_RegCreateKeyW(HANDLE k, LPCWSTR sub, HANDLE *out) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(out)); return open_key(k, ssub.s, true, out, nullptr, false, 0x02000000 /* MAXIMUM_ALLOWED */); }
 static WINAPI LONG tt_RegCreateKeyA(HANDLE k, LPCSTR sub, HANDLE *out) { TT_REG_CALL_ARGS(str_ok(sub) && out_ok(out)); u16 s = from_a(sub); return open_key(k, s.c_str(), true, out, nullptr, false, 0x02000000); }
 static WINAPI LONG tt_RegCloseKey(HANDLE k)
@@ -4563,15 +4572,34 @@ void tt_reg_key_closed(tt_object *o)
     tt::ScopedLock l(reg.lock);
     for (size_t i = 0; i < watches.size();) if (watches[i].handle == o) fire(i, NOTIFY_CLEANUP); else i++;
 }
-/* a thread with watches of its own ends (sync.cpp): they complete, without an APC */
+static bool on_thread_stack(tt_thread *t, const void *p, size_t n)
+{
+    if (!p || !t) return false;
+    uintptr_t a = (uintptr_t)p, b = a + n;
+    if (b < a) return false;
+    auto in = [&](uintptr_t lo, uintptr_t hi) { return lo && hi > lo && b > lo && a < hi; };
+    uintptr_t lo = 0;
+    if (t->teb) memcpy(&lo, t->teb + TEB_DeallocationStack, sizeof lo);
+    if (in(lo ? lo : (uintptr_t)t->stack_limit, (uintptr_t)t->stack_base)) return true;
+    if (t->owned_stack && in((uintptr_t)t->owned_stack, (uintptr_t)t->owned_stack + t->owned_stack_size)) return true;
+    return false;
+}
+/* a thread with watches of its own ends (sync.cpp): non-agnostic ones complete without an APC;
+ * agnostic ones stay armed without the ended thread's APC, dropping IO_STATUS_BLOCK only if it lay on its stack */
 void tt_reg_thread_exit(tt_thread *t)
 {
     tt::ScopedLock l(reg.lock);
     for (size_t i = 0; i < watches.size();)
         if (watches[i].thread == t) {
-            watches[i].done = {};   /* (its IO_STATUS_BLOCK may be in the ended thread's stack, which the runtime is using) */
             watches[i].thread = nullptr;
-            if (watches[i].agnostic) i++; else fire(i, NOTIFY_CLEANUP);
+            if (watches[i].agnostic) {
+                watches[i].done.apc = nullptr;
+                if (on_thread_stack(t, watches[i].done.io, 2 * sizeof(ULONG_PTR))) watches[i].done.io = nullptr;
+                i++;
+            } else {
+                watches[i].done = {};   /* (its IO_STATUS_BLOCK may be in the ended thread's stack, which the runtime is using) */
+                fire(i, NOTIFY_CLEANUP);
+            }
         } else i++;
 }
 /* RegNotifyChangeKeyValue: asynchronous calls signal the event once; synchronous ones block until a
