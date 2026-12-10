@@ -2027,9 +2027,10 @@ struct DocType : NodeImpl<IXMLDOMDocumentType> {
         if (!map) return E_OUTOFMEMORY;
         xmlDtdPtr dtd = (xmlDtdPtr)node;
         if (dtd && dtd->entities) {
-            struct Ctx { StaticNamedNodeMap *m; Document *d; } ctx{ map, doc };
+            struct Ctx { StaticNamedNodeMap *m; Document *d; bool oom; } ctx{ map, doc, false };
             xmlHashScan((xmlHashTablePtr)dtd->entities, [](void *payload, void *data, const xmlChar *) {
                 auto *c = (Ctx *)data;
+                if (c->oom) return;
                 xmlEntityPtr e = (xmlEntityPtr)payload;
                 if (!e || !e->name) return;
                 std::string name((const char *)e->name);
@@ -2039,7 +2040,10 @@ struct DocType : NodeImpl<IXMLDOMDocumentType> {
                 std::string txt = (e->etype != XML_EXTERNAL_GENERAL_UNPARSED_ENTITY && e->content) ? (const char *)e->content : "";
                 if (auto *en = new (std::nothrow) EntityNode(c->d, name, pub, sys, notn, txt))
                     c->m->push(name, en);
+                else
+                    c->oom = true;
             }, &ctx);
+            if (ctx.oom) { map->Release(); return E_OUTOFMEMORY; }
         }
         *out = map;
         return S_OK;
@@ -2053,9 +2057,10 @@ struct DocType : NodeImpl<IXMLDOMDocumentType> {
         if (!map) return E_OUTOFMEMORY;
         xmlDtdPtr dtd = (xmlDtdPtr)node;
         if (dtd && dtd->notations) {
-            struct Ctx { StaticNamedNodeMap *m; Document *d; } ctx{ map, doc };
+            struct Ctx { StaticNamedNodeMap *m; Document *d; bool oom; } ctx{ map, doc, false };
             xmlHashScan((xmlHashTablePtr)dtd->notations, [](void *payload, void *data, const xmlChar *) {
                 auto *c = (Ctx *)data;
+                if (c->oom) return;
                 xmlNotationPtr nt = (xmlNotationPtr)payload;
                 if (!nt || !nt->name) return;
                 std::string name((const char *)nt->name);
@@ -2063,7 +2068,10 @@ struct DocType : NodeImpl<IXMLDOMDocumentType> {
                 std::string sys = nt->SystemID ? (const char *)nt->SystemID : "";
                 if (auto *nn = new (std::nothrow) NotationNode(c->d, name, pub, sys))
                     c->m->push(name, nn);
+                else
+                    c->oom = true;
             }, &ctx);
+            if (ctx.oom) { map->Release(); return E_OUTOFMEMORY; }
         }
         *out = map;
         return S_OK;
@@ -3673,7 +3681,7 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) { LOCK; for (Entry &e : entries) free_entry(e); caches->erase(this); delete this; }
+        if (!r) { LOCK; for (Entry &e : entries) free_entry(e); if (caches) caches->erase(this); delete this; }
         return (ULONG)r;
     }
     NO_DISPATCH
@@ -3892,7 +3900,12 @@ template <int V> HRESULT create_schema_cache(const GUID &iid, void **out)
 {
     SchemaCache *c = new (std::nothrow) SchemaCache(V);
     if (!c) return E_OUTOFMEMORY;
-    { LOCK; if (!SchemaCache::caches) SchemaCache::caches = new std::unordered_set<const void *>(); SchemaCache::caches->insert(c); }
+    {
+        LOCK;
+        if (!SchemaCache::caches) SchemaCache::caches = new (std::nothrow) std::unordered_set<const void *>();
+        if (!SchemaCache::caches) { delete c; return E_OUTOFMEMORY; }
+        SchemaCache::caches->insert(c);
+    }
     HRESULT hr = c->QueryInterface(iid, out);
     c->Release();
     return hr;

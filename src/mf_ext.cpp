@@ -1938,11 +1938,11 @@ class TranscodeSinkActivate final : public ActivateBase<TranscodeSinkActivate> {
     ObjRef<IMFActivate_> *bs_activate_ = nullptr;
     ObjRef<IMFTranscodeProfile_> *profile_ = nullptr;
 
-    template <class T> void swap_ref(ObjRef<T> *&slot, T *v, bool clear_path = false)
+    template <class T> HRESULT swap_ref(ObjRef<T> *&slot, T *v, bool clear_path = false)
     {
         if (v) v->AddRef();
         ObjRef<T> *next = v ? new (std::nothrow) ObjRef<T>(v) : nullptr;
-        if (v && !next) { v->Release(); return; }
+        if (v && !next) { v->Release(); return E_OUTOFMEMORY; }
         ObjRef<T> *old;
         {
             tt::ScopedLock l(cfg_lock_);
@@ -1951,6 +1951,7 @@ class TranscodeSinkActivate final : public ActivateBase<TranscodeSinkActivate> {
             if (clear_path) path_.clear();
         }
         if (old) old->drop();
+        return S_OK;
     }
     template <class T> ObjRef<T> *take_ref(ObjRef<T> *slot)
     {
@@ -1985,8 +1986,8 @@ public:
         if (old_bs) old_bs->drop();
         return S_OK;
     }
-    HRESULT set_stream(IMFActivate_ *a) { if (!a) return E_INVALIDARG; swap_ref(bs_activate_, a, true); return S_OK; }
-    HRESULT set_profile(IMFTranscodeProfile_ *p) { if (!p) return E_INVALIDARG; swap_ref(profile_, p); return S_OK; }
+    HRESULT set_stream(IMFActivate_ *a) { if (!a) return E_INVALIDARG; return swap_ref(bs_activate_, a, true); }
+    HRESULT set_profile(IMFTranscodeProfile_ *p) { if (!p) return E_INVALIDARG; return swap_ref(profile_, p); }
     HRESULT sink_info(MF_TRANSCODE_SINK_INFO_ *info)
     {
         if (!info) return E_POINTER;

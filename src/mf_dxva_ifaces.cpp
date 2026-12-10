@@ -560,13 +560,15 @@ class TopoNodeAttrEditor final : public AggCom<TopoNodeAttrEditor, IMFTopologyNo
     IMFTopology_ *owned_topo_ = nullptr;   /* non-owning when aggregated by Topology itself */
 public:
     explicit TopoNodeAttrEditor(IMFTopology_ *t, tt::IUnknown *owner = nullptr)
-        : AggCom(owner), topo_(owner ? nullptr : (t ? new ComRef<IMFTopology_>(t) : nullptr)),
+        : AggCom(owner), topo_(owner ? nullptr : (t ? new (std::nothrow) ComRef<IMFTopology_>(t) : nullptr)),
           owned_topo_(owner ? t : nullptr) {}
+    bool init_ok(IMFTopology_ *t) const { return agg_owner() != nullptr || !t || topo_ != nullptr; }
     ~TopoNodeAttrEditor() { if (topo_) topo_->drop(); }
     void set_topology(IMFTopology_ *t)
     {
         if (agg_owner()) return;
-        ComRef<IMFTopology_> *nr = t ? new ComRef<IMFTopology_>(t) : nullptr;
+        ComRef<IMFTopology_> *nr = t ? new (std::nothrow) ComRef<IMFTopology_>(t) : nullptr;
+        if (t && !nr) return;
         ComRef<IMFTopology_> *old = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -1307,8 +1309,9 @@ public:
     void grab_ref() { tt::Com<TimedTextTrack, IMFTimedTextTrack_>::AddRef(); }
     TimedTextTrack(DWORD id, std::u16string label, std::u16string lang, DWORD kind, bool active)
         : id_(id), label_(std::move(label)), language_(std::move(lang)), kind_(kind), active_(active),
-          cues_(new TimedTextCueList(id, kind)) {}
-    ~TimedTextTrack() { cues_->Release(); }
+          cues_(new (std::nothrow) TimedTextCueList(id, kind)) {}
+    bool init_ok() const { return cues_ != nullptr; }
+    ~TimedTextTrack() { if (cues_) cues_->Release(); }
     void set_active(bool a) { tt::ScopedLock l(lock_); active_ = a; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1472,7 +1475,7 @@ public:
             if (tracks_.size() >= MAX_TRACKS) return E_OUTOFMEMORY;
             tid = next_track_id_++;
             auto *trk = new (std::nothrow) TimedTextTrack(tid, std::move(lbl), std::move(lang), kind, is_default != 0);
-            if (!trk) return E_OUTOFMEMORY;
+            if (!trk || !trk->init_ok()) { delete trk; return E_OUTOFMEMORY; }
             tracks_.push_back(trk);
         }
         if (id) *id = tid;
@@ -1498,7 +1501,7 @@ public:
             if (tracks_.size() >= MAX_TRACKS) return E_OUTOFMEMORY;
             tid = next_track_id_++;
             auto *trk = new (std::nothrow) TimedTextTrack(tid, std::move(lbl), std::move(lang), kind, is_default != 0);
-            if (!trk) return E_OUTOFMEMORY;
+            if (!trk || !trk->init_ok()) { delete trk; return E_OUTOFMEMORY; }
             tracks_.push_back(trk);
         }
         if (id) *id = tid;
@@ -1523,7 +1526,7 @@ public:
             if (tracks_.size() >= MAX_TRACKS) return E_OUTOFMEMORY;
             tid = next_track_id_++;
             t = new (std::nothrow) TimedTextTrack(tid, std::move(lbl), std::move(lang), kind, false);
-            if (!t) return E_OUTOFMEMORY;
+            if (!t || !t->init_ok()) { delete t; return E_OUTOFMEMORY; }
             tracks_.push_back(t);
             t->grab_ref();
         }
@@ -1830,7 +1833,8 @@ class MediaSourceExtension final : public tt::Com<MediaSourceExtension, IMFMedia
     }
 public:
     explicit MediaSourceExtension(IMFMediaSourceExtensionNotify_ *notify)
-        : notify_(notify ? new ComRef<IMFMediaSourceExtensionNotify_>(notify) : nullptr) {}
+        : notify_(notify ? new (std::nothrow) ComRef<IMFMediaSourceExtensionNotify_>(notify) : nullptr) {}
+    bool init_ok(IMFMediaSourceExtensionNotify_ *notify) const { return !notify || notify_ != nullptr; }
     ~MediaSourceExtension()
     {
         for (auto *b : bufs_) b->Release();
@@ -1971,7 +1975,8 @@ class MediaKeySession final : public tt::Com<MediaKeySession, IMFMediaKeySession
 public:
     MediaKeySession(std::u16string ks, std::u16string sid, IMFMediaKeySessionNotify_ *notify)
         : key_system_(std::move(ks)), session_id_(std::move(sid)),
-          notify_(notify ? new ComRef<IMFMediaKeySessionNotify_>(notify) : nullptr) {}
+          notify_(notify ? new (std::nothrow) ComRef<IMFMediaKeySessionNotify_>(notify) : nullptr) {}
+    bool init_ok(IMFMediaKeySessionNotify_ *notify) const { return !notify || notify_ != nullptr; }
     ~MediaKeySession() { if (notify_) notify_->drop(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2069,7 +2074,7 @@ public:
             for (const char *p = buf; *p; p++) sid.push_back((char16_t)(unsigned char)*p);
         }
         MediaKeySession *s = new (std::nothrow) MediaKeySession(ks, sid, notify);
-        if (!s) return E_OUTOFMEMORY;
+        if (!s || !s->init_ok(notify)) { if (s) s->Release(); return E_OUTOFMEMORY; }
         *session = s;
         if (notify) {
             static const BYTE kReq[] = { '{', '}' };
@@ -3120,7 +3125,7 @@ HRESULT create_topo_node_attr_editor(IMFTopology_ *topo, const GUID &iid, void *
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
     TopoNodeAttrEditor *o = new (std::nothrow) TopoNodeAttrEditor(topo);
-    if (!o) return E_OUTOFMEMORY;
+    if (!o || !o->init_ok(topo)) { if (o) o->Release(); return E_OUTOFMEMORY; }
     HRESULT hr = o->QueryInterface(iid, out);
     o->Release();
     return hr;
@@ -3198,7 +3203,7 @@ HRESULT create_media_source_extension(DWORD, IMFAttributes_ *attrs, const GUID &
     }
     MediaSourceExtension *mse = new (std::nothrow) MediaSourceExtension(notify);
     if (notify) notify->Release();
-    if (!mse) return E_OUTOFMEMORY;
+    if (!mse || !mse->init_ok(notify)) { if (mse) mse->Release(); return E_OUTOFMEMORY; }
     HRESULT hr = mse->QueryInterface(iid, out);
     if (hr >= 0) mse->fire_open();
     mse->Release();

@@ -42,6 +42,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <new>
 #include <string>
 #include <unordered_map>
@@ -3796,6 +3797,12 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
     if (bytes_returned && !tt_mem_writable(bytes_returned, sizeof *bytes_returned)) return ERR_NOACCESS;
     if (ov && !tt_mem_writable(ov, sizeof(OVERLAPPED_))) return ERR_NOACCESS;
 
+    std::unique_ptr<PendingOp> pending_op;
+    if (ov) {
+        pending_op.reset(new (std::nothrow) PendingOp());
+        if (!pending_op) return ERR_OUTOFMEMORY;
+    }
+
     std::vector<AsyncDone> done;
     pthread_mutex_lock(&g_mu);
     if (!g_server_init_count) {
@@ -3874,12 +3881,7 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
 
     /* Wait for more body bytes from the client socket (incremental FILL_BUFFER keeps pre_written, H2) */
     if (ov) {
-        auto *op = new (std::nothrow) PendingOp();
-        if (!op) {
-            pthread_mutex_unlock(&g_mu);
-            flush_async_done(done);
-            return ERR_OUTOFMEMORY;
-        }
+        PendingOp *op = pending_op.release();
         tt_overlapped_start(ov);
         auto *ovp = (OVERLAPPED_ *)ov;
         ovp->InternalHigh = 0;
@@ -4060,6 +4062,12 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
     if (wire.size() > UINT32_MAX) return ERR_NOT_ENOUGH_MEMORY;
     ULONG total_wire = (ULONG)wire.size();
 
+    std::unique_ptr<PendingOp> pending_op;
+    if (ov) {
+        pending_op.reset(new (std::nothrow) PendingOp());
+        if (!pending_op) return ERR_OUTOFMEMORY;
+    }
+
     std::vector<AsyncDone> done;
     pthread_mutex_lock(&g_mu);
     if (!g_server_init_count) {
@@ -4109,12 +4117,7 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
 
     /* Remaining bytes queued for POLLOUT on I/O thread */
     if (ov) {
-        auto *op = new (std::nothrow) PendingOp();
-        if (!op) {
-            pthread_mutex_unlock(&g_mu);
-            flush_async_done(done);
-            return ERR_OUTOFMEMORY;
-        }
+        PendingOp *op = pending_op.release();
         tt_overlapped_start(ov);
         auto *ovp = (OVERLAPPED_ *)ov;
         ovp->InternalHigh = 0;
@@ -4192,6 +4195,12 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
     bool more_data = (flags & HTTP_SEND_FLAG_MORE_DATA) != 0;
     bool disconnect = (flags & HTTP_SEND_FLAG_DISCONNECT) != 0;
 
+    std::unique_ptr<PendingOp> pending_op;
+    if (ov) {
+        pending_op.reset(new (std::nothrow) PendingOp());
+        if (!pending_op) return ERR_OUTOFMEMORY;
+    }
+
     std::vector<AsyncDone> done;
     pthread_mutex_lock(&g_mu);
     if (!g_server_init_count) {
@@ -4238,12 +4247,7 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
     }
 
     if (ov) {
-        auto *op = new (std::nothrow) PendingOp();
-        if (!op) {
-            pthread_mutex_unlock(&g_mu);
-            flush_async_done(done);
-            return ERR_OUTOFMEMORY;
-        }
+        PendingOp *op = pending_op.release();
         tt_overlapped_start(ov);
         auto *ovp = (OVERLAPPED_ *)ov;
         ovp->InternalHigh = 0;
