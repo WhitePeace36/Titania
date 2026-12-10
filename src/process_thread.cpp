@@ -495,14 +495,15 @@ static void reclaim_abandoned_loader_lock(void)
         pthread_mutex_unlock(&tt_loader_lock);
         return;
     }
-    pid_t owner = (pid_t)tt_loader_lock.__data.__owner;
+    pid_t owner = (pid_t)__atomic_load_n(&tt_loader_lock.__data.__owner, __ATOMIC_ACQUIRE);
     pid_t me = (pid_t)syscall(SYS_gettid);
     if (owner <= 0 || owner == me) return;
     bool dead_win_thread = false;
     pthread_mutex_lock(&tt_threads_lock);
     for (tt_thread *t = tt_threads; t; t = t->next) {
         if (__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE) == owner) {
-            dead_win_thread = __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE);
+            dead_win_thread = __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) &&
+                              !__atomic_load_n(&t->term_deferred, __ATOMIC_SEQ_CST);
             break;
         }
     }
@@ -807,16 +808,12 @@ DWORD tt_thread_op_by_id(DWORD tid, int op, DWORD arg, CONTEXT *c, DWORD *out, t
     }
     case TT_MT_RESUME: {
         if (ended) { *out = 0; break; }
+        DWORD prev = resume_thread(t);
         if (is_main && tt_spawn_main_is_suspended()) {
-            if (__atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) > 0) {
-                DWORD prev = resume_thread(t);
-                *out = prev + 1u;
-            } else {
-                *out = tt_spawn_main_try_resume() ? 1u : 0u;
-            }
-            break;
+            *out = prev > 0 ? prev + 1u : (tt_spawn_main_try_resume() ? 1u : 0u);
+        } else {
+            *out = prev;
         }
-        *out = resume_thread(t);
         break;
     }
     case TT_MT_GETCTX: case TT_MT_SETCTX:

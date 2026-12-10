@@ -1247,7 +1247,7 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
             if (!pf[i].revents) continue;
             size_t wi = i - target_base;
             target *t = find_target_locked(d, who[wi].first);
-            if (!t || t->fd != who[wi].second || t->hung) continue;
+            if (!t || t->fd != who[wi].second || t->hung || t->pending) continue;
             dbg_msg m; int fd;
             int k = recv_rec(t->fd, &m, &fd, MSG_DONTWAIT);
             if (k == -2) continue;

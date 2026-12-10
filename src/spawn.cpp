@@ -1339,7 +1339,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
         DWORD e = tt_get_last_error();
         tt_spawn_terminate(pi->hProcess, 0xC0000354u /* STATUS_DEBUGGER_INACTIVE */);
         tt_handle_close(pi->hThread); tt_handle_close(pi->hProcess);
-        pi->hProcess = pi->hThread = NULL;
+        memset(pi, 0, sizeof *pi);
         return e ? e : ERROR_ACCESS_DENIED;
     }
     return 0;
@@ -1350,6 +1350,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
 {
     (void)pattr; (void)tattr;
     if (!pi || (!app && !cmdline)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(pi, sizeof *pi)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     memset(pi, 0, sizeof *pi);
     spawn_opts opt;
     opt.cmd = cmdline ? W(cmdline) : u"\"" + W(app) + u"\"";

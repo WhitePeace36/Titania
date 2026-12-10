@@ -374,7 +374,7 @@ static int run_command(SEIW *e, const std::u16string &tpl, const ArgCtx &a, cons
     typedef BOOL (WINAPI *cp_t)(LPCWSTR, LPWSTR, void *, void *, BOOL, DWORD, void *, LPCWSTR, void *, void *);
     std::vector<WCHAR> buf(cmd.begin(), cmd.end()); buf.push_back(0);
     tt_spawn_elevate = ieq(verb, "runas");   /* UAC: the child runs elevated */
-    const WCHAR *cwd = (e->lpDirectory && *e->lpDirectory) ? e->lpDirectory : nullptr;
+    const WCHAR *cwd = (e->lpDirectory && *e->lpDirectory && !a.dir.empty()) ? (const WCHAR *)a.dir.c_str() : nullptr;
     BOOL ok = k32<cp_t>("CreateProcessW")(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, cwd, &si, &pi);
     tt_spawn_elevate = false;
     if (!ok) return 2;
@@ -441,7 +441,8 @@ static int shell_execute(SEIW *e)
     ArgCtx a;
     a.params = e->lpParameters ? (const char16_t *)e->lpParameters : u"";
     a.show = e->nShow;
-    if (e->lpDirectory && *e->lpDirectory) a.dir = (const char16_t *)e->lpDirectory;
+    bool has_dir = e->lpDirectory && *e->lpDirectory;
+    if (has_dir) a.dir = (const char16_t *)e->lpDirectory;
     else { WCHAR cwd[1024]; DWORD n = k32<DWORD (WINAPI *)(DWORD, LPWSTR)>("GetCurrentDirectoryW")(1024, cwd); if (n && n < 1024) a.dir = (const char16_t *)cwd; }
     if (e->fMask & 0x200 /* SEE_MASK_DOENVSUBST */) {
         typedef DWORD (WINAPI *ees_t)(LPCWSTR, LPWSTR, DWORD);
@@ -450,14 +451,16 @@ static int shell_execute(SEIW *e)
             WCHAR exp[2048];
             DWORD n = ees((LPCWSTR)file.c_str(), exp, 2048);
             if (n && n < 2048) file.assign((const char16_t *)exp);
-            if (!a.dir.empty()) {
+            if (has_dir && !a.dir.empty()) {
                 n = ees((LPCWSTR)a.dir.c_str(), exp, 2048);
                 if (n && n < 2048) a.dir.assign((const char16_t *)exp);
             }
         }
     }
-    /* Strip balanced outer double-quotes (e.g. "\"C:\\path\"" or "\"\"C:\\path\"\"") and trailing spaces;
+    /* Strip trailing spaces before and after balanced outer double-quotes (e.g. "\"C:\\path\" " or "\"\"C:\\path\"\"");
      * internal quotes remain and are rejected below (review R3). Leading spaces are NOT stripped (Windows FNF). */
+    while (!file.empty() && file.back() == u' ')
+        file.pop_back();
     while (file.size() >= 2 && file.front() == u'"' && file.back() == u'"')
         file = file.substr(1, file.size() - 2);
     while (!file.empty() && file.back() == u' ')
@@ -473,7 +476,7 @@ static int shell_execute(SEIW *e)
     std::u16string cname = cls && !ckey && e->lpClass ? (const char16_t *)e->lpClass : u"";
     std::u16string ext;
     if (!url) {
-        file = resolve_file(file, e->lpDirectory);
+        file = resolve_file(file, has_dir ? (const WCHAR *)a.dir.c_str() : nullptr);
         /* a quote cannot be in a Windows file name (only a host file on Z: has one): it would end the
          * quoted %1 of a handler's command line (review R3) */
         if (file.find(u'"') != std::u16string::npos || !win_exists(file)) return 2;

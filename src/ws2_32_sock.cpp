@@ -1073,7 +1073,8 @@ WINAPI int tt_ws2::tt_WSAPoll(WSAPOLLFD *fds, ULONG n, int timeout)
         if (fds[i].events & WP_RDNORM) ev |= POLLIN;
         if (fds[i].events & WP_RDBAND) ev |= POLLRDBAND;
         if (fds[i].events & WP_WRNORM) ev |= POLLOUT;
-        if (p[i].fd >= 0 && r.s && r.s->type == SOCK_STREAM && r.s->state == ST_CONNECTED) ev |= POLLRDHUP;
+        if (p[i].fd >= 0 && r.s && r.s->type == SOCK_STREAM && r.s->state == ST_CONNECTED &&
+            !__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) ev |= POLLRDHUP;
         p[i].events = ev;
         p[i].revents = 0;
     }
@@ -1154,6 +1155,7 @@ static __attribute__((noinline)) void trace_wsa_send(SOCKET h, int fd, DWORD n, 
 static WINAPI int tt_WSASendTo(SOCKET h, WSABUF *bufs, DWORD n, DWORD *sent, DWORD flags, const void *to, int tolen, WSAOV *ov, void *cb)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
+    if (r.s->type == SOCK_DGRAM && __atomic_load_n(&r.s->wr_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
     sockaddr_storage ss; socklen_t tl = 0;
     if (to && tolen) { tl = addr_in(to, tolen, &ss); if (!tl) return fault(); }
     /* Snapshot buffer totals and stream prefix before submit/send: overlapped buffers may be freed by another thread once submitted. */
@@ -1212,6 +1214,7 @@ static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, 
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     int hf = host_rflags(flags ? (int)*flags : 0) & ~MSG_WAITALL;
     if (!from_ok(r.s, from, fromlen)) return SOCKET_ERROR;
+    if (r.s->type == SOCK_DGRAM && __atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
     if (r.s->type == SOCK_STREAM) from = nullptr, fromlen = nullptr;   /* ignored, left untouched */
     if (ov) {
         if (!bufs_ok(bufs, n)) return SOCKET_ERROR;

@@ -1002,7 +1002,16 @@ BOOL tt_pipe_flush(tt_object *o)
             return FALSE;
         }
         int q = 0;
-        if (ioctl(fd, SIOCOUTQ, &q) < 0 || q <= 0) return TRUE;
+        if (ioctl(fd, SIOCOUTQ, &q) < 0) {
+            if (__atomic_load_n(&p->closed, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) != fd ||
+                client_dropped(p)) {
+                tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_);
+                return FALSE;
+            }
+            return TRUE;
+        }
+        if (q <= 0) return TRUE;
         struct pollfd pf = { fd, POLLRDHUP, 0 };
         int pr = poll(&pf, 1, 1);
         if (pr == 1 && (pf.revents & (POLLHUP | POLLRDHUP | POLLERR | POLLNVAL))) {
