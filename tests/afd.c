@@ -23,6 +23,7 @@ static int fails;
 #define IOCTL_RECV 0x12017
 #define IOCTL_SEND 0x1201F
 #define IOCTL_BIND 0x12003
+#define IOCTL_DISCONNECT 0x1202B
 #define IOCTL_GETSOCKNAME 0x1202F
 #pragma pack(push, 4)
 typedef struct { LONGLONG timeout; ULONG count; BOOLEAN exclusive; struct { SOCKET s; int flags, status; } e[4]; } POLLP;
@@ -427,6 +428,178 @@ static void test_close_race(void)
     CHECK(!late);
     CloseHandle(race_go);
 }
+/* H1: idle polled sockets with wepoll/mio masks (including CONNECT_ERR, shutdown(SD_RECEIVE),
+ * unread data without POLL_READ, peer FIN without POLL_HUP) must not spin the reactor */
+static void test_idle_spin(void)
+{
+    HANDLE afd = afd_open(L"\\Device\\Afd\\Wepoll");
+    HANDLE ev[5];
+    IO_STATUS_BLOCK io[5];
+    POLLP out[5];
+    for (int i = 0; i < 5; i++) ev[i] = CreateEventW(NULL, TRUE, FALSE, NULL);
+    SOCKET a, b, s1, s2, d1, d2, f1, f2, u;
+    tcp_pair(&a, &b);
+    tcp_pair(&s1, &s2);
+    shutdown(s1, SD_RECEIVE);
+    tcp_pair(&d1, &d2);
+    send(d2, "x", 1, 0);
+    tcp_pair(&f1, &f2);
+    shutdown(f2, SD_SEND);
+    Sleep(50);
+    u = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in usa = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    bind(u, (struct sockaddr *)&usa, sizeof usa);
+    int wepoll_read = POLL_READ | POLL_ACCEPT | POLL_HUP | POLL_RESET | POLL_CONNECT_ERR | POLL_CLOSE;
+    int mio_err = POLL_RESET | POLL_CONNECT_ERR | POLL_CLOSE;
+    CHECK(poll1(afd, ev[0], NULL, &io[0], a, wepoll_read, MAXLONGLONG, FALSE, &out[0]) == PENDING);
+    CHECK(poll1(afd, ev[1], NULL, &io[1], u, wepoll_read, MAXLONGLONG, FALSE, &out[1]) == PENDING);
+    CHECK(poll1(afd, ev[2], NULL, &io[2], s1, wepoll_read, MAXLONGLONG, FALSE, &out[2]) == PENDING);
+    CHECK(poll1(afd, ev[3], NULL, &io[3], d1, mio_err, MAXLONGLONG, FALSE, &out[3]) == PENDING);
+    CHECK(poll1(afd, ev[4], NULL, &io[4], f1, POLL_READ, MAXLONGLONG, FALSE, &out[4]) == PENDING);
+    FILETIME ct, et, kt0, ut0, kt1, ut1;
+    CHECK(GetProcessTimes(GetCurrentProcess(), &ct, &et, &kt0, &ut0));
+    Sleep(500);
+    CHECK(GetProcessTimes(GetCurrentProcess(), &ct, &et, &kt1, &ut1));
+    ULONGLONG t0 = (((ULONGLONG)kt0.dwHighDateTime << 32) | kt0.dwLowDateTime) +
+                   (((ULONGLONG)ut0.dwHighDateTime << 32) | ut0.dwLowDateTime);
+    ULONGLONG t1 = (((ULONGLONG)kt1.dwHighDateTime << 32) | kt1.dwLowDateTime) +
+                   (((ULONGLONG)ut1.dwHighDateTime << 32) | ut1.dwLowDateTime);
+    CHECK((t1 - t0) / 10000 < 100);
+    CHECK(CancelIo(afd));
+    for (int i = 0; i < 5; i++) {
+        CHECK(!WaitForSingleObject(ev[i], 2000) && io[i].Status == CANCELLED);
+        CloseHandle(ev[i]);
+    }
+    CloseHandle(afd);
+    closesocket(a); closesocket(b); closesocket(s1); closesocket(s2);
+    closesocket(d1); closesocket(d2); closesocket(f1); closesocket(f2); closesocket(u);
+}
+/* H2: refused non-blocking connect reported as POLL_CONNECT_ERR + SO_ERROR 10061,
+ * whether the poll is issued after Sleep(50) (wepoll/tokio) or before connect(), plus ConnectEx */
+static void test_connect_refused(void)
+{
+    HANDLE afd = afd_open(L"\\Device\\Afd\\Wepoll");
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    SOCKET closed = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    int sl = sizeof sa;
+    CHECK(!bind(closed, (struct sockaddr *)&sa, sizeof sa));
+    CHECK(!getsockname(closed, (struct sockaddr *)&sa, &sl));
+    /* (a) non-blocking connect, Sleep(50), then poll */
+    SOCKET c = socket(AF_INET, SOCK_STREAM, 0);
+    u_long one = 1; ioctlsocket(c, FIONBIO, &one);
+    CHECK(connect(c, (struct sockaddr *)&sa, sizeof sa) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK);
+    Sleep(50);
+    IO_STATUS_BLOCK io; POLLP out;
+    NTSTATUS st = poll1(afd, ev, NULL, &io, c, POLL_READ | POLL_WRITE | POLL_HUP | POLL_RESET | POLL_CONNECT | POLL_CONNECT_ERR, MAXLONGLONG, FALSE, &out);
+    CHECK(st == 0 || (st == PENDING && !WaitForSingleObject(ev, 5000)));
+    CHECK(!io.Status && out.count == 1 && out.e[0].flags == POLL_CONNECT_ERR && out.e[0].status == (int)0xC0000236);
+    int so_err = 0, el = sizeof so_err;
+    CHECK(!getsockopt(c, SOL_SOCKET, SO_ERROR, (char *)&so_err, &el) && so_err == WSAECONNREFUSED);
+    closesocket(c);
+    /* (b) poll first, then non-blocking connect */
+    c = socket(AF_INET, SOCK_STREAM, 0); ioctlsocket(c, FIONBIO, &one);
+    CHECK(poll1(afd, ev, NULL, &io, c, ~POLL_CLOSE, MAXLONGLONG, FALSE, &out) == PENDING);
+    CHECK(connect(c, (struct sockaddr *)&sa, sizeof sa) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK);
+    CHECK(!WaitForSingleObject(ev, 5000) && !io.Status && out.count == 1 && out.e[0].flags == POLL_CONNECT_ERR && out.e[0].status == (int)0xC0000236);
+    so_err = 0; el = sizeof so_err;
+    CHECK(!getsockopt(c, SOL_SOCKET, SO_ERROR, (char *)&so_err, &el) && so_err == WSAECONNREFUSED);
+    closesocket(c);
+    /* (c) ConnectEx to refused port sets SO_ERROR */
+    typedef BOOL (WINAPI *connectex_t)(SOCKET, const struct sockaddr *, int, void *, DWORD, DWORD *, OVERLAPPED *);
+    GUID g = { 0x25a207b9, 0xddf3, 0x4660, { 0x8e, 0xe9, 0x76, 0xe5, 0x8c, 0x74, 0x06, 0x3e } };
+    connectex_t pConnectEx = NULL; DWORD got = 0;
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in bsa = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    CHECK(!bind(c, (struct sockaddr *)&bsa, sizeof bsa));
+    if (!WSAIoctl(c, SIO_GET_EXTENSION_FUNCTION_POINTER, &g, sizeof g, &pConnectEx, sizeof pConnectEx, &got, NULL, NULL) && pConnectEx) {
+        OVERLAPPED ov = { 0 }; ov.hEvent = ev; ResetEvent(ev);
+        CHECK(!pConnectEx(c, (struct sockaddr *)&sa, sizeof sa, NULL, 0, NULL, &ov) && WSAGetLastError() == WSA_IO_PENDING);
+        DWORD tr = 0;
+        CHECK(!GetOverlappedResult((HANDLE)c, &ov, &tr, TRUE));
+        so_err = 0; el = sizeof so_err;
+        CHECK(!getsockopt(c, SOL_SOCKET, SO_ERROR, (char *)&so_err, &el) && so_err == WSAECONNREFUSED);
+    }
+    closesocket(c); closesocket(closed); CloseHandle(ev); CloseHandle(afd);
+}
+/* H3 + M2 + M4 + L2/L3/L11/L13 regression tests */
+static DWORD WINAPI delayed_send(void *p) { Sleep(50); send(*(SOCKET *)p, "q", 1, 0); return 0; }
+static void test_parity_fixes(void)
+{
+    HANDLE afd = afd_open(L"\\Device\\Afd\\Wepoll");
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    IO_STATUS_BLOCK io; POLLP out;
+    SOCKET a, b;
+    /* M2: peer RST observed by AFD poll still yields WSAECONNRESET on next recv() (not clean EOF 0) */
+    tcp_pair(&a, &b);
+    CHECK(poll1(afd, ev, NULL, &io, a, POLL_READ | POLL_HUP | POLL_RESET, MAXLONGLONG, FALSE, &out) == PENDING);
+    struct linger lg = { 1, 0 };
+    setsockopt(b, SOL_SOCKET, SO_LINGER, (char *)&lg, sizeof lg);
+    closesocket(b);
+    CHECK(!WaitForSingleObject(ev, 2000) && out.count == 1 && out.e[0].flags == POLL_RESET);
+    char buf[16];
+    int rc = recv(a, buf, sizeof buf, 0);
+    CHECK(rc == SOCKET_ERROR && WSAGetLastError() == WSAECONNRESET);
+    closesocket(a);
+    /* H3: event-less AFD poll makes WaitForSingleObject(sock) block until completion */
+    tcp_pair(&a, &b);
+    CHECK(poll1((HANDLE)a, NULL, NULL, &io, a, POLL_READ, MAXLONGLONG, FALSE, &out) == PENDING);
+    CHECK(WaitForSingleObject((HANDLE)a, 50) == WAIT_TIMEOUT);
+    send(b, "z", 1, 0);
+    CHECK(WaitForSingleObject((HANDLE)a, 2000) == WAIT_OBJECT_0 && !io.Status && out.count == 1 && out.e[0].flags == POLL_READ);
+    closesocket(a); closesocket(b);
+    /* M4: OVERLAPPED used as IO_STATUS_BLOCK without hEvent wakes GetOverlappedResult(..., TRUE) */
+    tcp_pair(&a, &b);
+    OVERLAPPED ov = { 0 };
+    CHECK(poll1(afd, NULL, NULL, (IO_STATUS_BLOCK *)&ov, a, POLL_READ, MAXLONGLONG, FALSE, &out) == PENDING);
+    HANDLE th = CreateThread(NULL, 0, delayed_send, &b, 0, NULL);
+    DWORD tr = 0;
+    CHECK(GetOverlappedResult(afd, &ov, &tr, TRUE) && tr == PSIZE(1) && out.count == 1 && out.e[0].flags == POLL_READ);
+    WaitForSingleObject(th, 2000); CloseHandle(th);
+    closesocket(a); closesocket(b);
+    /* H3 + L3: overlapped file NtReadFile/NtWriteFile without event/APC/IOCP returns data ready; kernel-range ptr -> ACCESS_VIOLATION */
+    WCHAR dir[MAX_PATH], path[MAX_PATH];
+    GetTempPathW(MAX_PATH, dir); GetTempFileNameW(dir, L"af3", 0, path);
+    HANDLE f = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    unsigned char wbuf[4096], rbuf[4096];
+    for (int i = 0; i < 4096; i++) wbuf[i] = (unsigned char)(i * 7 + 3);
+    LARGE_INTEGER off = { .QuadPart = 0 };
+    NTSTATUS st = pWrite(f, NULL, NULL, NULL, &io, wbuf, sizeof wbuf, &off, NULL);
+    if (st == PENDING) { CHECK(!WaitForSingleObject(f, 5000)); st = io.Status; }
+    CHECK(!st && !io.Status && io.Information == sizeof wbuf);
+    memset(rbuf, 0, sizeof rbuf);
+    st = pRead(f, NULL, NULL, NULL, &io, rbuf, sizeof rbuf, &off, NULL);
+    if (st == PENDING) { CHECK(!WaitForSingleObject(f, 5000)); st = io.Status; }
+    CHECK(!st && !io.Status && io.Information == sizeof rbuf && !memcmp(rbuf, wbuf, sizeof rbuf));
+    /* L3: pointer beyond user range gives STATUS_ACCESS_VIOLATION even on regular files */
+    CHECK(pWrite(f, ev, NULL, NULL, &io, (void *)(ULONG_PTR)-16, 4, &off, NULL) == (NTSTATUS)0xC0000005);
+    CloseHandle(f);
+    /* L2: NtWriteFile ignores negative ByteOffset on pipes */
+    WCHAR pname[64]; wsprintfW(pname, L"\\\\.\\pipe\\tt_afd_l2_%u", GetCurrentProcessId());
+    HANDLE ps = CreateNamedPipeW(pname, PIPE_ACCESS_DUPLEX, 0, 1, 512, 512, 0, NULL);
+    HANDLE pc = CreateFileW(pname, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    off.QuadPart = -5;
+    CHECK(!pWrite(pc, NULL, NULL, NULL, &io, (void *)"hi", 2, &off, NULL) && io.Information == 2);
+    CloseHandle(pc); CloseHandle(ps);
+    /* L11: IOCTL_AFD_DISCONNECT with abort flag (4) sets SO_LINGER {1,0} and disconnects */
+    tcp_pair(&a, &b);
+    struct { int flags; LONGLONG timeout; } darg = { 4, 0 };
+    CHECK(!pIoctl((HANDLE)a, ev, NULL, NULL, &io, IOCTL_DISCONNECT, &darg, sizeof darg, NULL, 0));
+    struct linger lg2 = { 0, 0 }; int ll = sizeof lg2;
+    CHECK(!getsockopt(a, SOL_SOCKET, SO_LINGER, (char *)&lg2, &ll) && lg2.l_onoff && !lg2.l_linger);
+    closesocket(a); closesocket(b);
+    /* L13: SetFileCompletionNotificationModes ORs flags instead of overwriting */
+    tcp_pair(&a, &b);
+    HANDLE port = CreateIoCompletionPort((HANDLE)a, NULL, 99, 1);
+    CHECK(SetFileCompletionNotificationModes((HANDLE)a, 1));
+    CHECK(SetFileCompletionNotificationModes((HANDLE)a, 2));   /* must keep flag 1 */
+    DWORD n; ULONG_PTR key; OVERLAPPED *pov;
+    CHECK(poll1((HANDLE)a, NULL, (void *)0x4321, &io, a, POLL_WRITE, MAXLONGLONG, FALSE, &out) == 0);
+    CHECK(!GetQueuedCompletionStatus(port, &n, &key, &pov, 0) && !pov);
+    closesocket(a); closesocket(b); CloseHandle(port);
+    CloseHandle(ev); CloseHandle(afd);
+}
 int main(void)
 {
     WSADATA wd; WSAStartup(0x202, &wd);
@@ -436,6 +609,9 @@ int main(void)
     pCancelEx = (cancel_t)(void *)GetProcAddress(nt, "NtCancelIoFileEx");
     pOpen = (void *)GetProcAddress(nt, "NtOpenFile");
     test_poll();
+    test_idle_spin();
+    test_connect_refused();
+    test_parity_fixes();
     test_sock_io();
     test_pipe_file();
     test_object_dir();

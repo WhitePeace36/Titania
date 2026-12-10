@@ -611,7 +611,7 @@ static void test_unbuffered(void)
         memset(wb, 0x5A, 4096);
         CHECK(NTWAIT(ntwrite(f, NULL, NULL, NULL, &io, wb, 4096, &at, NULL)) == 0 && io.Status == 0 && io.Information == 4096);
         memset(rb, 0, 4096);
-        CHECK(NTWAIT(ntread(f, NULL, NULL, NULL, &io, rb, 4096, &at, NULL)) == 0 && io.Information == 4096 && rb[0] == 0x5A && rb[4095] == 0x5A);
+        CHECK(NTWAIT(ntread(f, NULL, NULL, NULL, &io, rb, 4096, &at, NULL)) == 0 && io.Information == 4096 && !memcmp(rb, wb, 4096));
         at.QuadPart = N;   /* the end of the file */
         CHECK(NTWAIT(ntread(f, NULL, NULL, NULL, &io, rb, 4096, &at, NULL)) == (LONG)0xC0000011 && io.Status == (LONG)0xC0000011 && io.Information == 0);
         at.QuadPart = 100;   /* misaligned */
