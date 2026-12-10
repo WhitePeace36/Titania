@@ -273,7 +273,7 @@ BOOL capi_destroy_key(ULONG_PTR hk, const uint64_t *req_prov_id)
     capi_key *k = nullptr;
     {
         tt::ScopedLock l(capi_live_lock);
-        if (!hk || !capi_live || !capi_live->count((const void *)hk)) return fail(NTE_BAD_KEY);
+        if (!hk || !capi_live || !capi_live->count((const void *)hk)) return fail(req_prov_id ? NTE_BAD_KEY : ERROR_INVALID_PARAMETER);
         k = (capi_key *)hk;
         if (k->magic != CAPI_KEY_MAGIC || (req_prov_id && k->prov_id != *req_prov_id)) return fail(NTE_BAD_KEY);
         capi_live->erase(k);
@@ -286,7 +286,7 @@ BOOL capi_destroy_hash(ULONG_PTR hh, const uint64_t *req_prov_id)
     capi_hash *h = nullptr;
     {
         tt::ScopedLock l(capi_live_lock);
-        if (!hh || !capi_live || !capi_live->count((const void *)hh)) return fail(NTE_BAD_HASH);
+        if (!hh || !capi_live || !capi_live->count((const void *)hh)) return fail(req_prov_id ? NTE_BAD_HASH : ERROR_INVALID_PARAMETER);
         h = (capi_hash *)hh;
         if (h->magic != CAPI_HASH_MAGIC || (req_prov_id && h->prov_id != *req_prov_id)) return fail(NTE_BAD_HASH);
         capi_live->erase(h);
@@ -310,9 +310,9 @@ static WINAPI BOOL tt_CryptContextAddRef(ULONG_PTR h, DWORD *res, DWORD flags)
 {
     (void)res; (void)flags;
     tt::ScopedLock l(capi_live_lock);
-    if (!h || !capi_live || !capi_live->count((const void *)h)) return fail(ERROR_INVALID_HANDLE);
+    if (!h || !capi_live || !capi_live->count((const void *)h)) return fail(ERROR_INVALID_PARAMETER);
     capi_prov *p = (capi_prov *)h;
-    if (p->magic != CAPI_PROV_MAGIC) return fail(ERROR_INVALID_HANDLE);
+    if (p->magic != CAPI_PROV_MAGIC) return fail(ERROR_INVALID_PARAMETER);
     p->handles++;
     p->refs.fetch_add(1, std::memory_order_relaxed);
     return TRUE;
@@ -320,7 +320,7 @@ static WINAPI BOOL tt_CryptContextAddRef(ULONG_PTR h, DWORD *res, DWORD flags)
 static WINAPI BOOL tt_CryptGenRandom(ULONG_PTR h, DWORD n, BYTE *buf)
 {
     auto p = as_prov(h);
-    if (!p) return fail(ERROR_INVALID_HANDLE);
+    if (!p) return fail(ERROR_INVALID_PARAMETER);
     if (n && (!buf || !tt_mem_writable(buf, n))) return fail(ERROR_INVALID_PARAMETER);
     for (DWORD o = 0; o < n;) {
         ssize_t r = getrandom(buf + o, n - o, 0);
@@ -679,7 +679,7 @@ static WINAPI BOOL sym_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DW
 static WINAPI BOOL tt_CryptCreateHash(ULONG_PTR prov, DWORD algid, ULONG_PTR key, DWORD flags, ULONG_PTR *out)
 {
     auto pv = as_prov(prov);
-    if (!pv) return fail(ERROR_INVALID_HANDLE);
+    if (!pv) return fail(ERROR_INVALID_PARAMETER);
     if (!out || !tt_mem_writable(out, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
     ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
     if (flags) return fail(NTE_BAD_FLAGS);
@@ -705,7 +705,7 @@ static WINAPI BOOL tt_CryptCreateHash(ULONG_PTR prov, DWORD algid, ULONG_PTR key
 static WINAPI BOOL tt_CryptSetHashParam(ULONG_PTR hh, DWORD param, const BYTE *data, DWORD flags)
 {
     auto h = as_chash(hh);
-    if (!h) return fail(NTE_BAD_HASH);
+    if (!h) return fail(ERROR_INVALID_PARAMETER);
     if (flags) return fail(NTE_BAD_FLAGS);
     if (param == 5 /* HP_HMAC_INFO: { ALG_ID HashAlgid, ... } */) {
         if (!data || !tt_mem_readable(data, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
@@ -726,14 +726,15 @@ static WINAPI BOOL tt_CryptHashData(ULONG_PTR hh, const BYTE *data, DWORD n, DWO
 {
     (void)flags;
     auto h = as_chash(hh);
-    if (!h || !capi_start(h.get())) return fail(NTE_BAD_HASH);
+    if (!h) return fail(ERROR_INVALID_PARAMETER);
+    if (!capi_start(h.get())) return fail(NTE_BAD_HASH);
     return h->h.update(data, n) ? TRUE : fail(NTE_BAD_HASH);
 }
 static WINAPI BOOL tt_CryptHashSessionKey(ULONG_PTR hh, ULONG_PTR hk, DWORD flags)
 {
     if (!hh || !hk) return fail(ERROR_INVALID_PARAMETER);
     auto h = as_chash(hh);
-    if (!h) return fail(NTE_BAD_HASH);
+    if (!h) return fail(ERROR_INVALID_PARAMETER);
     auto k = as_ckey(hk);
     if (!k || k->pk || k->key.empty() || (k->algid & 0xE000u) != 0x6000u /* ALG_CLASS_DATA_ENCRYPT */)
         return fail(NTE_BAD_KEY);
@@ -752,7 +753,7 @@ static WINAPI BOOL tt_CryptGetHashParam(ULONG_PTR hh, DWORD param, BYTE *out, DW
 {
     (void)flags;
     auto h = as_chash(hh);
-    if (!h) return fail(NTE_BAD_HASH);
+    if (!h) return fail(ERROR_INVALID_PARAMETER);
     if (!len || !tt_mem_writable(len, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
     if (!capi_start(h.get())) return fail(NTE_BAD_HASH);
     DWORD v;
@@ -1070,7 +1071,7 @@ static WINAPI BOOL tt_CryptSetKeyParam(ULONG_PTR kk, DWORD param, const BYTE *d,
 {
     (void)f;
     auto k = as_ckey(kk);
-    if (!k) return fail(NTE_BAD_KEY);
+    if (!k) return fail(ERROR_INVALID_PARAMETER);
     if (!d) return fail(ERROR_INVALID_PARAMETER);
     if (k->pk) return fail(NTE_BAD_TYPE);
     unsigned b = sym_block(k->algid);

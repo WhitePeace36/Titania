@@ -888,7 +888,6 @@ static WINAPI BOOL tt_CredMarshalCredentialW(DWORD type, void *cred, WCHAR **out
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    *out = nullptr;
     WCHAR *p = nullptr;
     if (type == CERT_CREDENTIAL_TYPE_) {
         if (!tt_mem_readable(cred, sizeof(CERT_CREDENTIAL_INFO_))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -945,7 +944,6 @@ static WINAPI BOOL tt_CredMarshalCredentialW(DWORD type, void *cred, WCHAR **out
 static WINAPI BOOL tt_CredMarshalCredentialA(DWORD type, void *cred, char **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(char *))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *out = nullptr;
     WCHAR *w = nullptr;
     if (!tt_CredMarshalCredentialW(type, cred, &w)) return FALSE;
     size_t len = tt_wcslen(w);
