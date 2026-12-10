@@ -21,17 +21,21 @@ static void test_notify(void)
     RegSetValueExW(root, L"A", 0, REG_DWORD, (BYTE *)&v, 4);
     CHECK(WaitForSingleObject(ev, 50) == WAIT_TIMEOUT, "notify is one-shot");
     /* filters: a name watch ignores values, sees new subkeys */
+    /* the first watch of a handle fixes the filter and the subtree of its later ones */
+    RegCloseKey(root); RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaNotify", 0, KEY_ALL_ACCESS, &root);
     CHECK(RegNotifyChangeKeyValue(root, FALSE, REG_NOTIFY_CHANGE_NAME, ev, TRUE) == ERROR_SUCCESS, "notify name");
     RegSetValueExW(root, L"B", 0, REG_DWORD, (BYTE *)&v, 4);
     CHECK(WaitForSingleObject(ev, 50) == WAIT_TIMEOUT, "name watch ignores values");
     RegCreateKeyExW(root, L"Child", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &child, NULL);
     CHECK(WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0, "name watch sees a new subkey");
     /* subtrees */
+    RegCloseKey(root); RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaNotify", 0, KEY_ALL_ACCESS, &root);
     CHECK(RegNotifyChangeKeyValue(root, FALSE, REG_NOTIFY_CHANGE_LAST_SET, ev, TRUE) == ERROR_SUCCESS, "notify no subtree");
     RegSetValueExW(child, L"C", 0, REG_DWORD, (BYTE *)&v, 4);
     CHECK(WaitForSingleObject(ev, 50) == WAIT_TIMEOUT, "without bWatchSubtree a child change is ignored");
     RegDeleteValueW(root, L"B");
     CHECK(WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0, "deleting a value signals");
+    RegCloseKey(root); RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaNotify", 0, KEY_ALL_ACCESS, &root);
     CHECK(RegNotifyChangeKeyValue(root, TRUE, REG_NOTIFY_CHANGE_LAST_SET, ev, TRUE) == ERROR_SUCCESS, "notify subtree");
     RegSetValueExW(child, L"C", 0, REG_DWORD, (BYTE *)&v, 4);
     CHECK(WaitForSingleObject(ev, 1000) == WAIT_OBJECT_0, "subtree watch sees a child change");
@@ -2005,9 +2009,9 @@ static void test_nt_key_parity(void)
     if (pNtNotifyChangeMultipleKeys) {
         HANDLE nev = CreateEventA(NULL, TRUE, FALSE, NULL);
         ULONG_PTR nio[2] = { 0, 0 };
-        CHECK(pNtNotifyChangeMultipleKeys(hk, 0x10000001u, &koa_noinh, nev, NULL, NULL, nio, 1, FALSE, NULL, 0, TRUE) == ST_AV,
+        CHECK(pNtNotifyChangeMultipleKeys(hk, 0x10000001u, &koa_noinh, nev, NULL, NULL, nio, 1, FALSE, NULL, 0, TRUE) == (LONG)0xC000000D,
               "NtNotifyChangeMultipleKeys mul_overflow");
-        CHECK(pNtNotifyChangeMultipleKeys(hk, 0xFFFFFFFFu, &koa_noinh, nev, NULL, NULL, nio, 1, FALSE, NULL, 0, TRUE) == ST_AV,
+        CHECK(pNtNotifyChangeMultipleKeys(hk, 0xFFFFFFFFu, &koa_noinh, nev, NULL, NULL, nio, 1, FALSE, NULL, 0, TRUE) == (LONG)0xC000000D,
               "NtNotifyChangeMultipleKeys max count");
         if (nev) CloseHandle(nev);
     }
@@ -2189,7 +2193,7 @@ static void test_keys_588(void)
     /* what the kernel's calls report */
     union { ULONG u[64]; BYTE b[256]; WCHAR w[128]; } q; ULONG len;
     r = query(sub, 3, &q, sizeof q, &len);
-    CHECK(r == 0 && q.u[0] + 4 == len && !_wcsnicmp(q.w + 2, L"\\REGISTRY\\USER\\S-1-5-", 22) && !_wcsnicmp((WCHAR *)(q.b + len) - 24, L"\\Software\\Titania588\\sub", 24), "key name %lx %lu", r, len);
+    CHECK(r == 0 && q.u[0] + 4 == len && !_wcsnicmp(q.w + 2, L"\\REGISTRY\\USER\\S-1-5-", 21) && !_wcsnicmp((WCHAR *)(q.b + len) - 24, L"\\Software\\Titania588\\sub", 24), "key name %lx %lu", r, len);
     r = query(sub, 0, &q, sizeof q, &len); CHECK(r == 0 && q.u[3] == 6 && len == 22 && !memcmp(q.b + 16, L"sub", 6), "basic %lx %lu", r, len);
     r = query(sub, 1, &q, sizeof q, &len); CHECK(r == 0 && q.u[4] == 4 && q.u[5] == 6 && q.u[3] == 32 && len == 36 && !memcmp(q.b + 32, L"c2", 4), "node %lx %lu", r, len);
     r = query(sub, 0, &q, 18, &len); CHECK(r == (LONG)0x80000005 && len == 22 && q.w[8] == 's', "cut name %lx", r);
