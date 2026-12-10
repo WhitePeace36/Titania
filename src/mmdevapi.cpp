@@ -85,29 +85,12 @@ IMMDeviceEnumerator_ *enumerator()
 
 bool ieq(const WCHAR *a, const char16_t *b)
 {
-    for (; *a && *b; a++, b++) {
-        WCHAR x = *a, y = (WCHAR)*b;
-        if (x >= 'A' && x <= 'Z') x = (WCHAR)(x + 32);
-        if (y >= 'A' && y <= 'Z') y = (WCHAR)(y + 32);
-        if (x != y) return false;
-    }
-    return !*a && !*b;
-}
-bool iprefix(const WCHAR *a, const char16_t *p, size_t n)
-{
-    for (size_t i = 0; i < n; i++) {
-        WCHAR x = a[i], y = (WCHAR)p[i];
-        if (!x) return false;
-        if (x >= 'A' && x <= 'Z') x = (WCHAR)(x + 32);
-        if (y >= 'A' && y <= 'Z') y = (WCHAR)(y + 32);
-        if (x != y) return false;
-    }
-    return true;
+    return tt_wasapi::wstr_ieq(a, b);
 }
 
 /* the endpoint a device interface path names: "{DEVINTERFACE_AUDIO_RENDER}" (the default render
  * endpoint, following the user's default) or "\\?\SWD#MMDEVAPI#<endpoint id>#{interface class}"
- * (MediaDevice's ids, DeviceInformation.Id) */
+ * (with optional "{N}." prefix; MediaDevice's ids, DeviceInformation.Id) */
 HRESULT resolve(const WCHAR *path, IMMDevice_ **out)
 {
     *out = nullptr;
@@ -119,15 +102,13 @@ HRESULT resolve(const WCHAR *path, IMMDevice_ **out)
     else if (ieq(path, u"VAD\\Process_Loopback"))
         hr = E_NOTIMPL;   /* process loopback capture: not implemented */
     else {
-        const size_t np = sizeof path_prefix / sizeof *path_prefix - 1;
-        std::u16string id;
-        if (iprefix(path, path_prefix, np)) {
-            const WCHAR *p = path + np, *hash = p;
-            while (*hash && *hash != '#') hash++;
-            id.assign((const char16_t *)p, (size_t)(hash - p));
+        const WCHAR *id_begin = nullptr, *cls = nullptr;
+        size_t id_len = 0;
+        if (tt_wasapi::parse_swd_device_path(path, &id_begin, &id_len, &cls)) {
+            std::u16string id((const char16_t *)id_begin, id_len);
             /* the interface class must be the endpoint's: render endpoints are {0.0.0...}, capture {0.0.1...} */
             int flow = id.size() > 5 && id[5] == u'1' ? eCapture : eRender;
-            if (!*hash || !ieq(hash + 1, iface_class[flow])) { en->Release(); return E_INVALIDARG; }
+            if (!cls || !ieq(cls, iface_class[flow])) { en->Release(); return E_INVALIDARG; }
             hr = en->GetDevice((const WCHAR *)id.c_str(), out);
         } else {
             /* Windows ActivateAudioInterfaceAsync only accepts device interface paths

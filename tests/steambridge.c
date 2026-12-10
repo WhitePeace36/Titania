@@ -225,6 +225,97 @@ int main(int argc, char **argv)
             CHECK(GetEnvironmentVariableA("TT_STEAMCLIENT_DLLMAIN", dm, sizeof dm) == 0, "DllMain ran: %s", dm);
             FreeLibrary(m);
         }
+    } else if (!strcmp(argv[1], "spawn-grandchild") && argc > 3) {
+        /* Wave 643: bootstrapper launched by --builtin steam spawns a detached grandchild that
+         * outlives the bootstrapper, then exits with argv[2]. */
+        HMODULE nt = GetModuleHandleA("ntdll.dll");
+        typedef LONG (WINAPI *ntqip_t)(HANDLE, DWORD, void *, ULONG, ULONG *);
+        ntqip_t pNtQIP = (ntqip_t)(void *)GetProcAddress(nt, "NtQueryInformationProcess");
+        struct { ULONG_PTR ExitStatus; void *Peb; ULONG_PTR Aff; LONG Prio; ULONG_PTR Pid; ULONG_PTR Ppid; } pbi = { 0 };
+        ULONG rlen = 0;
+        CHECK(pNtQIP && pNtQIP(GetCurrentProcess(), 0, &pbi, sizeof pbi, &rlen) == 0 && pbi.Ppid > 1, "NtQIP(0) failed");
+        char exe[MAX_PATH] = "";
+        DWORD n = GetModuleFileNameA(NULL, exe, sizeof exe);
+        CHECK(n > 0 && n < sizeof exe, "GetModuleFileNameA failed");
+        char cmd[1024];
+        snprintf(cmd, sizeof cmd, "\"%s\" grandchild %lu \"%s\"", exe, (unsigned long)pbi.Ppid, argv[3]);
+        STARTUPINFOA si;
+        PROCESS_INFORMATION pi;
+        memset(&si, 0, sizeof si);
+        memset(&pi, 0, sizeof pi);
+        si.cb = sizeof si;
+        CHECK(CreateProcessA(exe, cmd, NULL, NULL, FALSE, DETACHED_PROCESS, NULL, NULL, &si, &pi),
+              "CreateProcessA grandchild failed (%lu)", GetLastError());
+        if (pi.hThread) CloseHandle(pi.hThread);
+        if (pi.hProcess) CloseHandle(pi.hProcess);
+        if (!fails) printf("STEAMBRIDGE OK\n");
+        if (fails) return 1;
+        return atoi(argv[2]);
+    } else if (!strcmp(argv[1], "grandchild") && argc > 3) {
+        /* Wave 643: detached grandchild verifies --builtin steam stayed alive & kept ActiveProcess\pid
+         * set after the bootstrapper exited, then writes a marker file and exits. */
+        DWORD steam_pid = (DWORD)strtoul(argv[2], NULL, 10);
+        Sleep(350);
+        HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, steam_pid);
+        CHECK(hp != NULL, "OpenProcess(steam_pid=%lu) failed (%lu)", (unsigned long)steam_pid, GetLastError());
+        if (hp) {
+            DWORD ec = 0;
+            CHECK(GetExitCodeProcess(hp, &ec) && ec == STILL_ACTIVE, "steam_pid exit code=%lu", (unsigned long)ec);
+            CloseHandle(hp);
+        }
+        LONG r = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", 0, KEY_READ, &k);
+        CHECK(!r, "ActiveProcess missing (%ld)", r);
+        if (!r) {
+            DWORD pid = 0, t = 0, sz = sizeof pid;
+            CHECK(!RegQueryValueExW(k, L"pid", NULL, &t, (BYTE *)&pid, &sz) && t == REG_DWORD && pid == steam_pid,
+                  "ActiveProcess pid=%lu, want steam_pid=%lu", (unsigned long)pid, (unsigned long)steam_pid);
+            RegCloseKey(k);
+        }
+        HANDLE f = CreateFileA(argv[3], GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f != INVALID_HANDLE_VALUE) {
+            const char *msg = fails ? "GRANDCHILD FAIL\n" : "GRANDCHILD OK\n";
+            DWORD wr = 0;
+            WriteFile(f, msg, (DWORD)strlen(msg), &wr, NULL);
+            CloseHandle(f);
+        }
+        return fails != 0;
+    } else if (!strcmp(argv[1], "check-pid") && argc > 2) {
+        /* Wave 643: verify HKCU\Software\Valve\Steam\ActiveProcess\pid equals expected value. */
+        DWORD want = (DWORD)strtoul(argv[2], NULL, 10);
+        LONG r = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", 0, KEY_READ, &k);
+        CHECK(!r, "ActiveProcess missing (%ld)", r);
+        if (!r) {
+            DWORD pid = 0xdeadbeefu, t = 0, sz = sizeof pid;
+            CHECK(!RegQueryValueExW(k, L"pid", NULL, &t, (BYTE *)&pid, &sz) && t == REG_DWORD && pid == want,
+                  "ActiveProcess pid=%lu, want %lu", (unsigned long)pid, (unsigned long)want);
+            RegCloseKey(k);
+        }
+    } else if (!strcmp(argv[1], "xproc-open") && argc > 3) {
+        /* Wave 643: non-Steam-env process in a prefix where ActiveProcess\pid was published can
+         * OpenProcess(ActiveProcess\pid) via lazy tt_steam_presented_pid, while arbitrary host PIDs fail. */
+        DWORD steam_pid = (DWORD)strtoul(argv[2], NULL, 10);
+        DWORD bogus_pid = (DWORD)strtoul(argv[3], NULL, 10);
+        LONG r = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Valve\\Steam\\ActiveProcess", 0, KEY_READ, &k);
+        CHECK(!r, "ActiveProcess missing (%ld)", r);
+        if (!r) {
+            DWORD pid = 0, t = 0, sz = sizeof pid;
+            CHECK(!RegQueryValueExW(k, L"pid", NULL, &t, (BYTE *)&pid, &sz) && t == REG_DWORD && pid == steam_pid,
+                  "ActiveProcess pid=%lu, want %lu", (unsigned long)pid, (unsigned long)steam_pid);
+            RegCloseKey(k);
+        }
+        HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, steam_pid);
+        CHECK(hp != NULL, "xproc OpenProcess(steam_pid=%lu) failed (%lu)", (unsigned long)steam_pid, GetLastError());
+        if (hp) {
+            DWORD ec = 0;
+            CHECK(GetExitCodeProcess(hp, &ec) && ec == STILL_ACTIVE, "xproc steam_pid exit code=%lu", (unsigned long)ec);
+            CloseHandle(hp);
+        }
+        HANDLE hb = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, bogus_pid);
+        CHECK(hb == NULL, "xproc OpenProcess(bogus_pid=%lu) unexpectedly succeeded", (unsigned long)bogus_pid);
+        if (hb) CloseHandle(hb);
+        HANDLE h1 = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 1);
+        CHECK(h1 == NULL, "xproc OpenProcess(pid=1) unexpectedly succeeded");
+        if (h1) CloseHandle(h1);
     } else return 2;
     if (!fails) printf("STEAMBRIDGE OK\n");
     return fails != 0;

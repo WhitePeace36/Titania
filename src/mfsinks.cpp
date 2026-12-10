@@ -926,14 +926,14 @@ public:
         IMMDeviceEnumerator_ *en = nullptr;
         if (tt_com_create(CLSID_MMDeviceEnumerator_mf, IID_IMMDeviceEnumerator_mf, (void **)&en) < 0 || !en) return MF_E_NO_AUDIO_PLAYBACK_DEVICE;
         IMMDevice_ *dev = nullptr;
+        UINT role = 1 /* eMultimedia */;
+        if (attrs) attrs->GetUINT32(MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ROLE, &role);
         WCHAR *id = nullptr; UINT len = 0;
         if (attrs && attrs->GetAllocatedString(MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ID, &id, &len) >= 0) {
-            en->GetDevice(id, &dev);
+            tt_wasapi::resolve_render_device(en, id, (int)role, &dev);
             tt_heap_free(id);
             if (!dev) { en->Release(); return MF_E_NO_AUDIO_PLAYBACK_DEVICE; }
         } else {
-            UINT role = 1 /* eMultimedia */;
-            if (attrs) attrs->GetUINT32(MF_AUDIO_RENDERER_ATTRIBUTE_ENDPOINT_ROLE, &role);
             en->GetDefaultAudioEndpoint(0 /* eRender */, (int)role, &dev);
         }
         en->Release();

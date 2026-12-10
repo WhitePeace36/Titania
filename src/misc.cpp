@@ -1631,17 +1631,22 @@ bool tt_open_process_mic(pid_t pid, DWORD *rights, bool max)
 }
 static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
 {
+    auto fail = [&]() -> HANDLE {
+        if (tt_debug >= 2)
+            TT_TRACE("OpenProcess(pid=%u access=0x%x) failed err=%u scope=%d\n", (unsigned)pid, (unsigned)a, (unsigned)tt_get_last_error(), (int)tt_process_scope(pid));
+        return NULL;
+    };
     DWORD rights = tt_process_rights(a);
     const bool max = (a & 0x02000000 /* MAXIMUM_ALLOWED */) != 0;
     if (rights == TT_PROCESS_ACCESS_TRACKED) {   /* no right asked for: refused, when there is such a process (one that has ended too, while a handle keeps it) */
         HANDLE h = tt_spawn_open_access(pid, 0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */ | TT_PROCESS_ACCESS_TRACKED);
         if (h) { tt_handle_close(h); tt_set_last_error(ERROR_ACCESS_DENIED); }
-        return NULL;
+        return fail();
     }
-    if (tt_access_limited() && tt_process_scope(pid) == TT_SCOPE_PREFIX && !tt_open_process_mic((pid_t)pid, &rights, max)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+    if (tt_access_limited() && tt_process_scope(pid) == TT_SCOPE_PREFIX && !tt_open_process_mic((pid_t)pid, &rights, max)) { tt_set_last_error(ERROR_ACCESS_DENIED); return fail(); }
     /* (only a process a program can see has an id, proclist.h; MAXIMUM_ALLOWED next to a right a host process does not grant is refused there) */
     HANDLE h = tt_spawn_open_access(pid, rights, max && !(a & ~(0x02000000u | TT_HOST_PROCESS_RIGHTS)));
-    if (!h) return NULL;   /* the last error is set */
+    if (!h) return fail();   /* the last error is set */
     if (i) tt_handle_set_flags(h, 1, 1);
     return h;
 }

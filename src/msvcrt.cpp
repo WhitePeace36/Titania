@@ -286,7 +286,14 @@ extern "C" void tt_crt_invalid_parameter(void) { tt__invalid_parameter(NULL, NUL
 /* the handler runs, then the process ends as _invoke_watson ends it: __fastfail(FAST_FAIL_INVALID_ARG),
  * STATUS_STACK_BUFFER_OVERRUN (bug: no handler call, and STATUS_INVALID_PARAMETER) */
 static CDECL void tt__invalid_parameter_noinfo_noreturn(void) { tt__invalid_parameter(NULL, NULL, NULL, 0, 0); tt_log("CRT invalid parameter (noreturn)\n"); tt_exit_process(0xC0000409); }
-static CDECL void tt__invoke_watson(const WCHAR *a, const WCHAR *b, const WCHAR *c, unsigned l, uintptr_t r) { (void)a; (void)b; (void)c; (void)l; (void)r; tt_exit_process(0xC0000409); }
+extern void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned code);
+static CDECL void tt__invoke_watson(const WCHAR *a, const WCHAR *b, const WCHAR *c, unsigned l, uintptr_t r)
+{
+    (void)a; (void)b; (void)c; (void)l; (void)r;
+    tt_log("CRT _invoke_watson\n");
+    if (tt_debug) tt_trace_exit("_invoke_watson", __builtin_return_address(0), NULL, 0xC0000409u);
+    tt_exit_process(0xC0000409);
+}
 static CDECL int tt__crt_debugger_hook(int x) { return x; }
 static CDECL int tt__fpclass(double x) { switch (fpclassify(x)) { case FP_NAN: return 2; case FP_INFINITE: return signbit(x) ? 4 : 0x200; case FP_ZERO: return signbit(x) ? 0x20 : 0x40; case FP_SUBNORMAL: return signbit(x) ? 0x10 : 0x80; default: return signbit(x) ? 8 : 0x100; } }
 static CDECL int tt__isnan(double x) { return isnan(x); }
@@ -353,12 +360,23 @@ static CDECL void tt__cexit(void) { run_exit_fns(); fflush(NULL); }
 static CDECL void tt__c_exit(void) { fflush(NULL); }
 /* exit flushes the streams and waits for a slow reader as long as it takes, as on Windows; everything after
  * that is under the exit watchdog */
-static CDECL void __attribute__((noreturn)) tt_exit(int c) { run_exit_fns(); { extern void tt_crt_flush_all_exit(int mode); tt_crt_flush_all_exit(0); } tt_exit_process(c); }
+static CDECL void __attribute__((noreturn)) tt_exit(int c)
+{
+    if (tt_debug) tt_trace_exit("exit", __builtin_return_address(0), NULL, (unsigned)c);
+    run_exit_fns();
+    { extern void tt_crt_flush_all_exit(int mode); tt_crt_flush_all_exit(0); }
+    tt_exit_process(c);
+}
 /* _exit and _Exit (C99, the same in ucrtbase): the process ends at once with the code, no atexit functions, no flush of
  * the program's streams (bug: _Exit was missing; the unimplemented-import stub returned and the caller hit its int3) */
-static CDECL void __attribute__((noreturn)) tt__exit(int c) { tt_exit_process(c); }
+static CDECL void __attribute__((noreturn)) tt__exit(int c)
+{
+    if (tt_debug) tt_trace_exit("_exit", __builtin_return_address(0), NULL, (unsigned)c);
+    tt_exit_process(c);
+}
 static CDECL void __attribute__((noreturn)) tt_quick_exit(int c)
 {
+    if (tt_debug) tt_trace_exit("quick_exit", __builtin_return_address(0), NULL, (unsigned)c);
     for (;;) {
         pthread_mutex_lock(&exit_lock);
         vfn f = n_quick_exit_fns ? quick_exit_fns[--n_quick_exit_fns] : nullptr;
@@ -453,8 +471,10 @@ static CDECL int tt_raise(int sig)
     if (h == (void *)1) return 0; /* SIG_IGN */
     if (!h) { /* SIG_DFL */
         if (sig == 22 /* SIGABRT */ || sig == 2 /* SIGINT */ || sig == 15 /* SIGTERM */ ||
-            sig == 21 /* SIGBREAK */ || sig == 8 /* SIGFPE */ || sig == 4 /* SIGILL */ || sig == 11 /* SIGSEGV */)
+            sig == 21 /* SIGBREAK */ || sig == 8 /* SIGFPE */ || sig == 4 /* SIGILL */ || sig == 11 /* SIGSEGV */) {
+            if (tt_debug) tt_trace_exit("raise(SIG_DFL)", __builtin_return_address(0), NULL, (unsigned)sig);
             tt_exit_process(3);
+        }
         return 0;
     }
     if (sig == 8 /* SIGFPE */) {
@@ -642,7 +662,11 @@ static CDECL void tt___clean_type_info_names_internal(void *list) { (void)list; 
 static CDECL void tt_type_info_dtor_internal(void *self) { (void)self; }   /* thiscall on i386: 'this' arrives in ecx, no stack arguments */
 static CDECL int tt___CppXcptFilter(DWORD code, void *ptrs) { (void)ptrs; return code == 0xE06D7363 ? 1 /* EXECUTE_HANDLER */ : 0 /* CONTINUE_SEARCH */; }
 static CDECL LONG tt___crtUnhandledException(void *ptrs) { return ((LONG (WINAPI *)(void *))tt_builtin_lookup("kernel32", "UnhandledExceptionFilter"))(ptrs); }
-static CDECL void tt___crtTerminateProcess(UINT code) { tt_exit_process(code); }
+static CDECL void tt___crtTerminateProcess(UINT code)
+{
+    if (tt_debug) tt_trace_exit("__crtTerminateProcess", __builtin_return_address(0), NULL, (unsigned)code);
+    tt_exit_process(code);
+}
 /* msvcr100/msvcr120's kernel32 wrappers (the CRT's own downlevel layer; programs built against those
  * runtimes import them): the kernel32 functions themselves */
 template <class F> static F k32f(const char *n) { return (F)tt_builtin_lookup("kernel32", n); }

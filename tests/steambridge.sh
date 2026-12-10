@@ -151,5 +151,21 @@ ck "Proton multi-library discovery (STEAM_COMPAT_CLIENT_INSTALL_PATH + libraryfo
 np; out=$(cd "$BT" && HOME="$H" TITANIA_PREFIX="$P" SteamAppId=4000 "$R" --builtin steam -- "$BT/steambridge.exe" parent 42 "arg with spaces" 2>"$T/err"); rc=$?
 ck "--builtin steam: parent is C:\\Program Files (x86)\\Steam\\steam.exe, ActiveProcess pid==ppid, exit code 42" '[ $rc -eq 42 ] && printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && [ -L "$P/drive_c/Program Files (x86)/Steam/steam.exe" ]'
 # After steam.exe parent exits, ActiveProcess\pid is cleared to 0 (no stale pid)
-out=$(run "$T/nosteam" -- steambridge.exe none 2>/dev/null || true)
+out=$(run "$T/nosteam" -- steambridge.exe check-pid 0)
+ck "--builtin steam clears ActiveProcess\\pid to 0 on exit" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
+# 12. Wave 643: multi-stage --builtin steam launcher (PR_SET_CHILD_SUBREAPER) keeps steam.exe alive
+#     and ActiveProcess\pid valid while a detached grandchild outlives the bootstrapper, then clears pid on exit
+np; out=$(cd "$BT" && HOME="$H" TITANIA_PREFIX="$P" SteamAppId=4000 "$R" --builtin steam -- "$BT/steambridge.exe" spawn-grandchild 42 'C:\gc_ok.txt' 2>"$T/err"); rc=$?
+ck "--builtin steam multi-stage: stays alive + keeps ActiveProcess\\pid for detached grandchild, returns bootstrapper code 42" \
+    '[ $rc -eq 42 ] && printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && grep -q "^GRANDCHILD OK$" "$P/drive_c/gc_ok.txt"'
+out=$(run "$T/nosteam" -- steambridge.exe check-pid 0)
+ck "--builtin steam multi-stage: ActiveProcess\\pid cleared to 0 after grandchild exits" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
+# 13. Wave 643: cross-process lazy tt_steam_presented_pid allows OpenProcess(ActiveProcess\pid) from a
+#     process without Steam env vars in the same prefix, while rejecting arbitrary host PIDs
+np; out=$(run "$H" SteamAppId=4000 -- steambridge.exe set "$SPID" exe)
+ck "xproc setup: Steam process publishes ActiveProcess\\pid" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
+sleep 300 & OTHER=$!
+out=$(run "$H" -- steambridge.exe xproc-open "$SPID" "$OTHER")
+kill $OTHER 2>/dev/null; wait $OTHER 2>/dev/null
+ck "cross-process OpenProcess(ActiveProcess\\pid) without Steam env succeeds and rejects host PIDs" 'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK"'
 [ $fails -eq 0 ] && echo "STEAMBRIDGE SH OK"

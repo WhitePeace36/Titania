@@ -321,6 +321,17 @@ prefix_kill() {   # SIGNAL: every program of the prefix (wineserver -k, wineboot
     for p in $(prefix_pids); do ours "/proc/$p" && kill "-$1" "$p" 2>/dev/null; done
     return 0
 }
+prefix_kill_hard() {   # when debugging/relaying, SIGTERM briefly first so sigterm_debug_init() flushes thread stacks before SIGKILL
+    if [ "${TITANIA_DEBUG:-0}" != 0 ] || [ -n "${TITANIA_RELAY:-}" ]; then
+        prefix_kill TERM
+        t=0
+        while [ $t -lt 5 ] && [ -n "$(prefix_pids)" ]; do
+            sleep 0.1
+            t=$((t + 1))
+        done
+    fi
+    prefix_kill KILL
+}
 prefix_wait() {   # until the programs of the prefix exited (wineserver -w); TITANIA_STEAM_WAIT seconds at most
     w=${TITANIA_STEAM_WAIT:-120}
     case $w in ''|*[!0-9]*) w=120 ;; esac
@@ -333,7 +344,7 @@ prefix_wait() {   # until the programs of the prefix exited (wineserver -w); TIT
 }
 wine_boot() {   # wineboot [-u|-i|-r|-k|-e|-s|-f]: set the prefix up, or end its programs
     case ${1:-} in
-        -k|--kill) prefix_kill KILL; exit 0 ;;
+        -k|--kill) prefix_kill_hard; exit 0 ;;
         -e|--end-session|-s|--shutdown|-f|--force) prefix_kill TERM; exit 0 ;;
         -h|--help) printf 'Usage: wineboot [-u|--update] [-i|--init] [-k|--kill] [-e|--end-session] [-s|--shutdown]\n'; exit 0 ;;
         ''|-u|--update|-i|--init|-r|--restart) ;;
@@ -355,7 +366,7 @@ wine_server() {   # wineserver [-k[n]|-w|-p|-f|-d]: Titania has no server; -k an
     [ $# -eq 0 ] && exit 0
     for a in "$@"; do
         case $a in
-            -k|--kill) prefix_kill KILL ;;
+            -k|--kill) prefix_kill_hard ;;
             -k[0-9]*) prefix_kill "${a#-k}" ;;
             --kill=[0-9]*) prefix_kill "${a#--kill=}" ;;
             -w|--wait) prefix_wait || exit 1 ;;

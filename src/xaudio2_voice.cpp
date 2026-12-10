@@ -478,23 +478,25 @@ public:
     }
     HRESULT create_master(IXAudio2MasteringVoice **out, UINT32 ch, UINT32 rate, UINT32 flags, LPCWSTR device, const XAUDIO2_EFFECT_CHAIN *chain)
     {
-        if (!out) return XAUDIO2_E_INVALID_CALL;
+        if (!out) { TT_TRACE("xaudio2: CreateMasteringVoice failed (out=NULL)\n"); return XAUDIO2_E_INVALID_CALL; }
         *out = nullptr;
-        if (ch > XAUDIO2_MAX_AUDIO_CHANNELS || (rate && (rate < XAUDIO2_MIN_SAMPLE_RATE || rate > XAUDIO2_MAX_SAMPLE_RATE)) || flags)
+        if (ch > XAUDIO2_MAX_AUDIO_CHANNELS || (rate && (rate < XAUDIO2_MIN_SAMPLE_RATE || rate > XAUDIO2_MAX_SAMPLE_RATE)) || flags) {
+            TT_TRACE("xaudio2: CreateMasteringVoice rejected ch=%u rate=%u flags=0x%x\n", ch, rate, flags);
             return XAUDIO2_E_INVALID_CALL;
+        }
         EngineHold l(e->lock);
-        if (e->master) return XAUDIO2_E_INVALID_CALL;   /* one mastering voice per engine */
+        if (e->master) { TT_TRACE("xaudio2: CreateMasteringVoice rejected (master already exists)\n"); return XAUDIO2_E_INVALID_CALL; }   /* one mastering voice per engine */
         Voice *v = new Voice();
         v->kind = MASTER; v->e = e;
         HRESULT hr = open_device(v, device, ch, rate);
-        if (hr != S_OK) { delete v; return hr; }
+        if (hr != S_OK) { TT_TRACE("xaudio2: CreateMasteringVoice open_device failed hr=0x%08x\n", (unsigned)hr); delete v; return hr; }
         v->out_ch = v->in_ch;
         auto *impl = new MasteringVoice(v);
         v->free_iface = [](IXAudio2Voice *i) { delete static_cast<MasteringVoice *>(i); };
         e->voices.push_back(v);
         e->master = v;
         hr = set_chain(v, chain, v->in_rate);
-        if (hr != S_OK) { e->destroy(v, true); return hr; }
+        if (hr != S_OK) { TT_TRACE("xaudio2: CreateMasteringVoice set_chain failed hr=0x%08x\n", (unsigned)hr); e->destroy(v, true); return hr; }
         if (e->running) v->client->Start();
         api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(e->wake);
         *out = impl;

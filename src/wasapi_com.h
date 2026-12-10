@@ -442,4 +442,68 @@ static_assert(is_valid_com_interface_v<IAudioEndpointVolume>);
 static_assert(is_valid_com_interface_v<IAudioEndpointVolumeEx> && std::is_base_of_v<IAudioEndpointVolume, IAudioEndpointVolumeEx>);
 static_assert(is_valid_com_interface_v<IAudioMeterInformation>);
 
+/* ------------------------------------------------------------------ Win10 device interface path resolution */
+
+inline constexpr char16_t DEVINTERFACE_AUDIO_RENDER_STR[]  = u"{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+inline constexpr char16_t DEVINTERFACE_AUDIO_CAPTURE_STR[] = u"{2eef81be-33fa-4800-9670-1cd474972c3f}";
+
+inline bool wstr_ieq(const WCHAR *a, const char16_t *b)
+{
+    for (; *a && *b; a++, b++) {
+        WCHAR x = *a, y = (WCHAR)*b;
+        if (x >= 'A' && x <= 'Z') x = (WCHAR)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (WCHAR)(y + 32);
+        if (x != y) return false;
+    }
+    return !*a && !*b;
+}
+
+/* Strip optional "{N}." prefix (Win10/UWP device interface prefix) and parse "\\?\SWD#MMDEVAPI#<id>#{class}".
+ * Returns true if path carries the SWD#MMDEVAPI prefix; sets *id_begin, *id_len, and *iface_class (or nullptr). */
+inline bool parse_swd_device_path(const WCHAR *path, const WCHAR **id_begin, size_t *id_len, const WCHAR **iface_class)
+{
+    static constexpr char16_t prefix[] = u"\\\\?\\SWD#MMDEVAPI#";
+    static constexpr size_t prefix_len = sizeof prefix / sizeof *prefix - 1;
+    const WCHAR *s = path;
+    if (s[0] == '{') {
+        const WCHAR *q = s + 1;
+        while (*q >= '0' && *q <= '9') q++;
+        if (q > s + 1 && q[0] == '}' && q[1] == '.') s = q + 2;
+    }
+    for (size_t i = 0; i < prefix_len; i++) {
+        WCHAR x = s[i], y = (WCHAR)prefix[i];
+        if (!x) return false;
+        if (x >= 'A' && x <= 'Z') x = (WCHAR)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (WCHAR)(y + 32);
+        if (x != y) return false;
+    }
+    const WCHAR *p = s + prefix_len, *hash = p;
+    while (*hash && *hash != '#') hash++;
+    *id_begin = p;
+    *id_len = (size_t)(hash - p);
+    *iface_class = *hash ? hash + 1 : nullptr;
+    return true;
+}
+
+/* Resolve a render endpoint for XAudio2 / Media Foundation from NULL/"", DEVINTERFACE_AUDIO_RENDER,
+ * Win10 "\\?\SWD#MMDEVAPI#<id>#{class}" (with optional "{N}." prefix), or a bare MMDevice endpoint ID. */
+inline HRESULT resolve_render_device(IMMDeviceEnumerator *en, LPCWSTR device, int role, IMMDevice **out)
+{
+    *out = nullptr;
+    if (!device || !*device || wstr_ieq(device, DEVINTERFACE_AUDIO_RENDER_STR))
+        return en->GetDefaultAudioEndpoint(0 /* eRender */, role, out);
+    const WCHAR *id_begin = nullptr, *cls = nullptr;
+    size_t id_len = 0;
+    if (parse_swd_device_path(device, &id_begin, &id_len, &cls)) {
+        if (!id_len || !cls || !wstr_ieq(cls, DEVINTERFACE_AUDIO_RENDER_STR)) return E_INVALIDARG;
+        if (id_len > 5 && id_begin[5] == '1') return E_INVALIDARG;   /* capture endpoint with render class */
+        WCHAR buf[128];
+        if (id_len >= sizeof buf / sizeof *buf) return E_INVALIDARG;
+        memcpy(buf, id_begin, id_len * sizeof(WCHAR));
+        buf[id_len] = 0;
+        return en->GetDevice(buf, out);
+    }
+    return en->GetDevice(device, out);
+}
+
 } // namespace tt_wasapi

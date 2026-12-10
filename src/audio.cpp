@@ -1339,20 +1339,26 @@ public:
 private:
     HRESULT init(int mode, DWORD flags, REFERENCE_TIME dur, REFERENCE_TIME period, const WAVEFORMATEX *wf, const GUID *session, bool explicit_period = false)
     {
-        if (!wf) return E_POINTER;
-        if (mode != AUDCLNT_SHAREMODE_SHARED && mode != 1 /* EXCLUSIVE */) return E_INVALIDARG;   /* bug: initialized as exclusive */
-        if (flags & ~AUDCLNT_FLAGS_KNOWN) return E_INVALIDARG;
-        if (mode != AUDCLNT_SHAREMODE_SHARED && (flags & 0x80000000u /* AUTOCONVERTPCM */)) return E_INVALIDARG;
-        if (HRESULT hr = validate_format(wf)) return hr;   /* bug: malformed formats were accepted */
+        auto fail = [&](HRESULT hr, const char *why) -> HRESULT {
+            TT_TRACE("audio: Initialize failed (%s) hr=0x%08x mode=%d flags=0x%x rate=%u ch=%u bits=%u tag=0x%x\n", why, (unsigned)hr, mode,
+                     (unsigned)flags, wf ? (unsigned)wf->nSamplesPerSec : 0u, wf ? (unsigned)wf->nChannels : 0u,
+                     wf ? (unsigned)wf->wBitsPerSample : 0u, wf ? (unsigned)wf->wFormatTag : 0u);
+            return hr;
+        };
+        if (!wf) return fail(E_POINTER, "null wf");
+        if (mode != AUDCLNT_SHAREMODE_SHARED && mode != 1 /* EXCLUSIVE */) return fail(E_INVALIDARG, "bad mode");   /* bug: initialized as exclusive */
+        if (flags & ~AUDCLNT_FLAGS_KNOWN) return fail(E_INVALIDARG, "unknown flags");
+        if (mode != AUDCLNT_SHAREMODE_SHARED && (flags & 0x80000000u /* AUTOCONVERTPCM */)) return fail(E_INVALIDARG, "exclusive autoconvert");
+        if (HRESULT hr = validate_format(wf)) return fail(hr, "validate_format");   /* bug: malformed formats were accepted */
         if (be.impl) be.impl->ensure_connected();
         tt::ScopedLock l(lock_);
-        if (initialized_) return AUDCLNT_E_ALREADY_INITIALIZED;
-        if (__atomic_load_n(&dev_->state, __ATOMIC_ACQUIRE) != DEVICE_STATE_ACTIVE) return AUDCLNT_E_DEVICE_INVALIDATED;
-        if (be.impl && !dev_->name.empty() && be.impl->is_disconnected()) return AUDCLNT_E_DEVICE_INVALIDATED;
+        if (initialized_) return fail(AUDCLNT_E_ALREADY_INITIALIZED, "already initialized");
+        if (__atomic_load_n(&dev_->state, __ATOMIC_ACQUIRE) != DEVICE_STATE_ACTIVE) return fail(AUDCLNT_E_DEVICE_INVALIDATED, "device inactive");
+        if (be.impl && !dev_->name.empty() && be.impl->is_disconnected()) return fail(AUDCLNT_E_DEVICE_INVALIDATED, "backend disconnected");
         loopback_ = flags & AUDCLNT_STREAMFLAGS_LOOPBACK;
-        if (loopback_ && (dev_->flow != eRender || mode != AUDCLNT_SHAREMODE_SHARED)) return AUDCLNT_E_WRONG_ENDPOINT_TYPE;
+        if (loopback_ && (dev_->flow != eRender || mode != AUDCLNT_SHAREMODE_SHARED)) return fail(AUDCLNT_E_WRONG_ENDPOINT_TYPE, "bad loopback");
         capture_ = loopback_ || dev_->flow == eCapture;
-        if (!parse_format(wf, &fmt_)) return AUDCLNT_E_UNSUPPORTED_FORMAT;
+        if (!parse_format(wf, &fmt_)) return fail(AUDCLNT_E_UNSUPPORTED_FORMAT, "parse_format");
         shared_ = mode == AUDCLNT_SHAREMODE_SHARED;
         event_mode_ = flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
         rate_adjust_ = (flags & AUDCLNT_STREAMFLAGS_RATEADJUST) && shared_ && !capture_;
@@ -1363,7 +1369,7 @@ private:
         if (options_ & 4) {
             if (capture_ || !shared_ || fmt_.fmt != tt_audio_be::FMT_F32 ||
                 (fmt_.channels != 4 && fmt_.channels != 9 && fmt_.channels != 16))
-                return AUDCLNT_E_UNSUPPORTED_FORMAT;
+                return fail(AUDCLNT_E_UNSUPPORTED_FORMAT, "ambisonics");
             amb_ = true;
         }
         /* Windows shared-mode Initialize rejects channel counts different from the mix format
@@ -1372,7 +1378,7 @@ private:
         if (shared_ && !amb_ && !(flags & 0x80000000u /* AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM */)) {
             MixFmt m = mix_format();
             if (fmt_.channels != m.channels || (fmt_.rate != m.rate && !rate_adjust_))
-                return AUDCLNT_E_UNSUPPORTED_FORMAT;
+                return fail(AUDCLNT_E_UNSUPPORTED_FORMAT, "mix mismatch");
         }
         if (amb_) for (unsigned i = 0; i < 16; i++) amb_map_[i] = i;
         if (shared_) {
@@ -1380,8 +1386,8 @@ private:
             if (dur < 3 * period) dur = 3 * period;
         } else {   /* exclusive mode is emulated on top of a shared server stream */
             if (!period) period = DEF_PERIOD;
-            if (period < MIN_PERIOD || period > 5000000) return AUDCLNT_E_INVALID_DEVICE_PERIOD;
-            if (dur > 20000000) return AUDCLNT_E_BUFFER_SIZE_ERROR;
+            if (period < MIN_PERIOD || period > 5000000) return fail(AUDCLNT_E_INVALID_DEVICE_PERIOD, "period range");
+            if (dur > 20000000) return fail(AUDCLNT_E_BUFFER_SIZE_ERROR, "dur range");
             if (event_mode_ || dur < period) dur = period;
         }
         UINT64 rate = fmt_.rate;
@@ -1396,7 +1402,7 @@ private:
             if (!stream_ && (be.impl->is_disconnected() || be.impl->generation() != gen)) {
                 if (!be.impl->is_disconnected() && __atomic_load_n(&dev_->state, __ATOMIC_ACQUIRE) == DEVICE_STATE_ACTIVE)
                     open_stream();
-                if (!stream_) return AUDCLNT_E_DEVICE_INVALIDATED;
+                if (!stream_) return fail(AUDCLNT_E_DEVICE_INVALIDATED, "open_stream");
             }
         }
         session_ = session_get(dev_, session && !(*session == GUID_NULL_) ? session : nullptr);

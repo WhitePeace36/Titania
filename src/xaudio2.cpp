@@ -240,11 +240,14 @@ HRESULT open_device(Voice *v, LPCWSTR device, UINT32 ch, UINT32 rate)
     IMMDeviceEnumerator_ *en = nullptr;
     IMMDevice_ *dev = nullptr;
     HRESULT hr = tt_com_create(CLSID_MMDeviceEnumerator_, IID_IMMDeviceEnumerator_, (void **)&en);
-    if (hr == S_OK) hr = device && *device ? en->GetDevice(device, &dev) : en->GetDefaultAudioEndpoint(0, 0, &dev);
+    if (hr == S_OK) hr = tt_wasapi::resolve_render_device(en, device, 0 /* eConsole */, &dev);
     if (hr == S_OK) hr = dev->Activate(IID_IAudioClient_, 1, nullptr, (void **)&v->client);
     if (dev) dev->Release();
     if (en) en->Release();
-    if (hr != S_OK) return hr == (HRESULT)0x80070490 /* E_NOTFOUND */ ? E_INVALIDARG : XAUDIO2_E_DEVICE_INVALIDATED;
+    if (hr != S_OK) {
+        TT_TRACE("xaudio2: open_device('%s') failed hr=0x%08x\n", device ? tt::U8(device).c_str() : "", (unsigned)hr);
+        return XAUDIO2_E_DEVICE_INVALIDATED;
+    }
     WAVEFORMATEX *mix = nullptr;
     v->client->GetMixFormat(&mix);
     DWORD mask = 0;
@@ -262,6 +265,7 @@ HRESULT open_device(Voice *v, LPCWSTR device, UINT32 ch, UINT32 rate)
     if (hr == S_OK) hr = v->client->GetBufferSize(&v->bufsize);
     if (hr == S_OK) hr = v->client->GetService(IID_IAudioRenderClient_, (void **)&v->render);
     if (hr != S_OK) {
+        TT_TRACE("xaudio2: open_device stream init failed (%u ch %u Hz) hr=0x%08x\n", v->in_ch, v->in_rate, (unsigned)hr);
         v->client->Release(); v->client = nullptr;
         return XAUDIO2_E_DEVICE_INVALIDATED;
     }

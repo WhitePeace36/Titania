@@ -32,7 +32,10 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <signal.h>
+#include <pthread.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <errno.h>
 #include <limits.h>
 #include <string>
@@ -162,11 +165,36 @@ bool active_steam_launcher_alive(HANDLE k)
     return !strcasecmp(base, "steam.exe") && kill((pid_t)pid, 0) == 0;
 }
 
-/* the Linux Steam client this process published as ActiveProcess "pid": its pid (atomic; 0: none) and start time.
- * shortcut: only in a process that set up the bridge, look the registry value up when a program without Steam's
- * environment polls ActiveProcess "pid" in a Steam game's prefix */
+/* the Linux Steam client this process published (or lazily validated from ActiveProcess "pid"):
+ * its pid (atomic; 0: none) and start time. */
 DWORD presented_steam;
 uint64_t presented_start;
+pthread_mutex_t presented_lock = PTHREAD_MUTEX_INITIALIZER;
+
+DWORD reg_active_pid(void)
+{
+    if (!tt_prefix) return 0;
+    auto reg_open = api<open_t>("RegOpenKeyExW");
+    auto reg_query = api<query_t>("RegQueryValueExW");
+    auto reg_close = api<close_t>("RegCloseKey");
+    if (!reg_open || !reg_query || !reg_close) return 0;
+    tt_reg_system reg_sys_;
+    HANDLE k = NULL;
+    if (reg_open(HKCU_, (const WCHAR *)u"Software\\Valve\\Steam\\ActiveProcess", 0, 0x20019 /* KEY_READ */, &k) || !k)
+        return 0;
+    DWORD pid = 0, t = 0, sz = sizeof pid;
+    LONG r = reg_query(k, (const WCHAR *)u"pid", NULL, &t, (BYTE *)&pid, &sz);
+    reg_close(k);
+    return !r && t == 4 /* REG_DWORD */ && sz == sizeof pid ? pid : 0;
+}
+
+void cache_presented_steam(DWORD pid, uint64_t st)
+{
+    pthread_mutex_lock(&presented_lock);
+    __atomic_store_n(&presented_start, st, __ATOMIC_RELAXED);
+    __atomic_store_n(&presented_steam, st ? pid : 0, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&presented_lock);
+}
 
 void steam_bridge_setup_impl(const char *unix_exe, bool force)
 {
@@ -217,8 +245,7 @@ void steam_bridge_setup_impl(const char *unix_exe, bool force)
         if (!active_steam_launcher_alive(k)) {
             DWORD pid = steam_pid();
             set_if(k, "pid", 4 /* REG_DWORD */, &pid, sizeof pid);
-            presented_start = pid ? tt_proc_start((pid_t)pid) : 0;
-            __atomic_store_n(&presented_steam, presented_start ? pid : 0, __ATOMIC_RELEASE);
+            cache_presented_steam(pid, pid ? tt_proc_start((pid_t)pid) : 0);
         }
         set_sz(k, "SteamClientDll", "C:\\Program Files (x86)\\Steam\\steamclient.dll");
         set_sz(k, "SteamClientDll64", "C:\\Program Files (x86)\\Steam\\steamclient64.dll");
@@ -263,12 +290,36 @@ void append_win_arg(std::string &out, const char *arg)
     out.push_back('"');
 }
 
+char steam_children_path[64];
 volatile sig_atomic_t steam_child_pid;
 void steam_sig_forward(int sig)
 {
     int saved = errno;
-    pid_t p = (pid_t)steam_child_pid;
-    if (p > 1) kill(p, sig);
+    pid_t direct = (pid_t)steam_child_pid;
+    if (direct > 1) kill(direct, sig);
+    if (steam_children_path[0]) {
+        int fd = open(steam_children_path, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            char buf[2048];
+            ssize_t n = read(fd, buf, sizeof buf - 1);
+            close(fd);
+            if (n > 0) {
+                if (n == (ssize_t)(sizeof buf - 1)) while (n > 0 && buf[n - 1] >= '0' && buf[n - 1] <= '9') n--;
+                buf[n] = 0;
+                for (ssize_t i = 0; i < n; ) {
+                    while (i < n && (buf[i] == ' ' || buf[i] == '\n' || buf[i] == '\t')) i++;
+                    long p = 0;
+                    bool any = false;
+                    while (i < n && buf[i] >= '0' && buf[i] <= '9') {
+                        any = true;
+                        if (p < 0x3FFFFFFF) p = p * 10 + (buf[i] - '0');
+                        i++;
+                    }
+                    if (any && p > 1 && (pid_t)p != direct) kill((pid_t)p, sig);
+                }
+            }
+        }
+    }
     errno = saved;
 }
 }
@@ -354,6 +405,11 @@ int tt_steam_launcher_main(int argc, char **argv)
     auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
     auto gle = (gle_t)tt_builtin_lookup("kernel32", "GetLastError");
 
+    /* Adopt orphaned descendants of multi-stage launchers (e.g. bootstrapper -> game.exe)
+     * so steam.exe stays alive and keeps ActiveProcess\pid valid until the whole tree exits. */
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) < 0)
+        TT_TRACE("steam: PR_SET_CHILD_SUBREAPER failed: %s\n", strerror(errno));
+
     steam_startup si = {};
     si.cb = sizeof si;
     steam_procinfo pi = {};
@@ -367,6 +423,7 @@ int tt_steam_launcher_main(int argc, char **argv)
     free(app_w); free(cmd_w);
     ch(pi.thread);
 
+    snprintf(steam_children_path, sizeof steam_children_path, "/proc/self/task/%ld/children", (long)self_pid);
     steam_child_pid = (sig_atomic_t)pi.pid;
     struct sigaction sa = {}, old_term = {}, old_int = {};
     sa.sa_handler = steam_sig_forward;
@@ -377,24 +434,49 @@ int tt_steam_launcher_main(int argc, char **argv)
 
     wfso(pi.process, 0xFFFFFFFFu);
 
-    steam_child_pid = 0;
-    sigaction(SIGTERM, &old_term, NULL);
-    sigaction(SIGINT, &old_int, NULL);
-
     DWORD code = 0;
     gecp(pi.process, &code);
     ch(pi.process);
+    steam_child_pid = 0;
+    TT_TRACE("steam: launcher child pid=%u exited code=0x%x; waiting for descendants\n", (unsigned)pi.pid, (unsigned)code);
+
+    int wst = 0;
+    unsigned reaped = 0;
+    for (;;) {
+        pid_t w = waitpid(-1, &wst, 0);
+        if (w > 0) { reaped++; continue; }
+        if (errno == EINTR) continue;
+        break;
+    }
+    TT_TRACE("steam: launcher descendants finished (reaped=%u)\n", reaped);
+
+    sigaction(SIGTERM, &old_term, NULL);
+    sigaction(SIGINT, &old_int, NULL);
+    steam_children_path[0] = 0;
+
     clear_pid();
     return (int)code;
 }
 
-/* The Linux Steam client as the process list shows it (proclist.cpp): the pid this process published as Steam's
+/* The Linux Steam client as the process list shows it (proclist.cpp): the pid published as Steam's
  * (ActiveProcess "pid") is a process, steam.exe, as long as it is that client (steam_api opens it and asks for its
  * exit code to see that Steam runs; under Proton steam.exe is a process of the prefix). 0: none.
  * only_if: 0 = whichever it is, else only that pid (nothing is read for any other) */
 DWORD tt_steam_presented_pid(DWORD only_if)
 {
     DWORD p = __atomic_load_n(&presented_steam, __ATOMIC_ACQUIRE);
-    if (!p || (only_if && only_if != p)) return 0;
-    return tt_proc_alive((pid_t)p, presented_start) ? p : 0;
+    if (p && (!only_if || only_if == p)) {
+        uint64_t st = __atomic_load_n(&presented_start, __ATOMIC_ACQUIRE);
+        if (st && tt_proc_alive((pid_t)p, st)) return p;
+    }
+    /* Lazy cross-process validation: preserves Topic 581 isolation by exposing ONLY the live
+     * Linux steam client whose pid is published in HKCU\Software\Valve\Steam\ActiveProcess\pid. */
+    DWORD sp = steam_pid();
+    if (!sp) return 0;
+    if (only_if && only_if != sp) return 0;
+    if (reg_active_pid() != sp) return 0;
+    uint64_t st = tt_proc_start((pid_t)sp);
+    if (!st) return 0;
+    cache_presented_steam(sp, st);
+    return sp;
 }
