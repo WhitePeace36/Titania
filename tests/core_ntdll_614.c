@@ -386,6 +386,23 @@ static void test_virtual_placeholders(void)
     st = pQuery(self, p1, 0, &mbi, sizeof(mbi), &rlen);
     CHECK(st == 0 && mbi.RegionSize == 0x10000, "coalesced size=%#llx", (unsigned long long)mbi.RegionSize);
 
+    /* M2: Reject invalid flag mixes with placeholder flags */
+    {
+        void *bad = NULL;
+        SIZE_T bsz = 0x10000;
+        CHECK(pAllocEx(self, &bad, &bsz, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER | MEM_PHYSICAL, PAGE_NOACCESS, NULL, 0) == (NTSTATUS)0xC000000D,
+              "RESERVE_PLACEHOLDER|MEM_PHYSICAL must fail");
+        CHECK(pAllocEx(self, &bad, &bsz, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER | MEM_WRITE_WATCH, PAGE_NOACCESS, NULL, 0) == (NTSTATUS)0xC000000D,
+              "RESERVE_PLACEHOLDER|MEM_WRITE_WATCH must fail");
+        CHECK(pAllocEx(self, &bad, &bsz, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER | MEM_LARGE_PAGES, PAGE_NOACCESS, NULL, 0) == (NTSTATUS)0xC000000D,
+              "RESERVE_PLACEHOLDER|MEM_LARGE_PAGES must fail");
+        /* L4: MEM_DECOMMIT on an uncommitted placeholder -> STATUS_CONFLICTING_ADDRESSES */
+        CHECK(pFree(self, &p1, &sz, MEM_DECOMMIT) == (NTSTATUS)0xC0000018, "MEM_DECOMMIT on placeholder must fail");
+        /* M2: MEM_REPLACE_PLACEHOLDER | MEM_PHYSICAL must fail */
+        CHECK(pAllocEx(self, &p1, &sz, MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | MEM_PHYSICAL, PAGE_READWRITE, NULL, 0) == (NTSTATUS)0xC000000D,
+              "REPLACE_PLACEHOLDER|MEM_PHYSICAL must fail");
+    }
+
     /* Win32 VirtualFree rejects plain MEM_RELEASE with size != 0 */
     SetLastError(0);
     CHECK(!VirtualFree(p1, 0x10000, MEM_RELEASE) && GetLastError() == ERROR_INVALID_PARAMETER,
@@ -397,16 +414,24 @@ static void test_virtual_placeholders(void)
     st = pFree(self, &unaligned, &zsz, MEM_RELEASE);
     CHECK(st == 0 && unaligned == p1 && zsz == 0x10000, "release +0xfff st=%#lx addr=%p sz=%#llx", (unsigned long)st, unaligned, (unsigned long long)zsz);
 
-    /* Ordinary non-placeholder reservation rejects MEM_PRESERVE_PLACEHOLDER */
-    addr = NULL; sz = 0x10000;
+    /* H1: Ordinary non-placeholder reservation rejects MEM_PRESERVE_PLACEHOLDER AND partial MEM_RELEASE */
+    addr = NULL; sz = 0x30000;
     st = pAllocEx(self, &addr, &sz, MEM_RESERVE, PAGE_NOACCESS, NULL, 0);
     CHECK(st == 0 && addr != NULL, "plain reserve st=%#lx", (unsigned long)st);
     if (st == 0 && addr) {
         st = pFree(self, &addr, &sz, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
         CHECK(st == (NTSTATUS)0xC0000018, "preserve on plain reserve got %#lx", (unsigned long)st);
+        void *mid = (char *)addr + 0x10000;
+        SIZE_T msz = 0x10000;
+        st = pFree(self, &mid, &msz, MEM_RELEASE);
+        CHECK(st == (NTSTATUS)0xC000001A, "partial middle MEM_RELEASE on non-placeholder got %#lx", (unsigned long)st);
+        void *pref = addr;
+        msz = 0x10000;
+        st = pFree(self, &pref, &msz, MEM_RELEASE);
+        CHECK(st == (NTSTATUS)0xC000001A, "partial prefix MEM_RELEASE on non-placeholder got %#lx", (unsigned long)st);
         zsz = 0;
         st = pFree(self, &addr, &zsz, MEM_RELEASE);
-        CHECK(st == 0, "free plain reserve st=%#lx", (unsigned long)st);
+        CHECK(st == 0 && zsz == 0x30000, "free plain reserve st=%#lx sz=%#llx", (unsigned long)st, (unsigned long long)zsz);
     }
 }
 
@@ -424,6 +449,18 @@ static void test_kiuser_exception_dispatcher(void)
     memcpy(&disp, code + 4, 4);
     void *const *hook = (void *const *)(code + 8 + disp);
     CHECK(*hook == NULL, "Wow64PrepareForException hook=%p", *hook);
+    /* H3: Win64 ABI requires RSP % 16 == 0 before `call rax` (sub rsp, 0x20 / add rsp, 0x20) */
+    CHECK(code[24] == 0x48 && code[25] == 0x83 && code[26] == 0xEC && code[27] == 0x20 &&
+          code[28] == 0xFF && code[29] == 0xD0 &&
+          code[30] == 0x48 && code[31] == 0x83 && code[32] == 0xC4 && code[33] == 0x20,
+          "H3 KUED call frame bytes %02x %02x %02x %02x", code[24], code[25], code[26], code[27]);
+    /* H3: .pdata RUNTIME_FUNCTION must cover call rax return address (+30) through jmp *slot (+39) */
+    DWORD64 ibase = 0;
+    PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry((DWORD64)(ULONG_PTR)(code + 30), &ibase, NULL);
+    CHECK(rf != NULL && ibase != 0 &&
+          (ULONG_PTR)(ibase + rf->BeginAddress) <= (ULONG_PTR)code &&
+          (ULONG_PTR)(ibase + rf->EndAddress) >= (ULONG_PTR)(code + 40),
+          "H3 KUED .pdata missing or truncated rf=%p", (void *)rf);
 }
 #endif
 
@@ -437,6 +474,14 @@ struct sxs_strsection_hdr_ {
     DWORD unk2[2];
     ULONG global_offset;
     ULONG global_len;
+};
+struct sxs_strsection_entry_ {
+    ULONG hash;
+    ULONG name_offset;
+    ULONG name_len;
+    ULONG data_offset;
+    ULONG data_len;
+    ULONG rosterindex;
 };
 struct sxs_guidsection_hdr_ {
     DWORD magic;
@@ -527,6 +572,17 @@ static void test_actctx_progid(void)
         const struct sxs_strsection_hdr_ *sh = (const struct sxs_strsection_hdr_ *)kd.lpSectionBase;
         CHECK(sh->magic == 0x64487353u && kd.lpSectionGlobalData == (BYTE *)sh + sh->global_offset &&
               kd.ulSectionGlobalDataLength == sh->global_len, "section 7 %s bad strsection_header", progids[i]);
+        /* M3: index_offset must point at real sxs_strsection_entry[] and not alias global_offset */
+        CHECK(sh->index_offset == sizeof(*sh) && sh->count >= 4 &&
+              sh->global_offset >= sh->index_offset + sh->count * sizeof(struct sxs_strsection_entry_),
+              "M3 strsection index/global layout off=%lu cnt=%lu gl=%lu", sh->index_offset, sh->count, sh->global_offset);
+        if (sh->global_offset >= sh->index_offset + sh->count * sizeof(struct sxs_strsection_entry_)) {
+            const struct sxs_strsection_entry_ *ent = (const struct sxs_strsection_entry_ *)((const BYTE *)sh + sh->index_offset);
+            for (ULONG e = 0; e < sh->count; e++) {
+                CHECK(ent[e].name_offset + ent[e].name_len <= kd.ulSectionTotalLength &&
+                      ent[e].data_offset + ent[e].data_len <= kd.ulSectionTotalLength, "M3 strsection entry OOB");
+            }
+        }
         const struct sxs_progid_data_ *pd = (const struct sxs_progid_data_ *)kd.lpData;
         CHECK(pd->size == sizeof(*pd) && pd->reserved == 0 && pd->clsid_offset > 0, "section 7 %s bad progid data", progids[i]);
         const GUID *alias = (const GUID *)((const BYTE *)kd.lpSectionBase + pd->clsid_offset);
@@ -562,6 +618,55 @@ static void test_actctx_progid(void)
 
     DeactivateActCtx(0, cookie);
     ReleaseActCtx(hctx);
+
+    /* H4 & M3: namespace-prefixed <asmv1:file> (roster=1) and dependent assembly <file> (roster=2) */
+    {
+        char ddir[MAX_PATH + 64], dep_m[MAX_PATH + 96], main_m[MAX_PATH + 96];
+        snprintf(ddir, sizeof(ddir), "%s\\tt614_dep_%lu", tmp, (unsigned long)GetCurrentProcessId());
+        CreateDirectoryA(ddir, NULL);
+        snprintf(dep_m, sizeof(dep_m), "%s\\DepAsm614.manifest", ddir);
+        snprintf(main_m, sizeof(main_m), "%s\\Main614.manifest", ddir);
+        static const char dep_xml[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">"
+            "<assemblyIdentity type=\"win32\" name=\"DepAsm614\" version=\"1.0.0.0\"/>"
+            "<file name=\"depdll614.dll\"/>"
+            "</assembly>";
+        static const char main_xml[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+            "<asmv1:assembly xmlns:asmv1=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">"
+            "<asmv1:assemblyIdentity type=\"win32\" name=\"Main614\" version=\"1.0.0.0\"/>"
+            "<asmv1:file name=\"nslib614.dll\"/>"
+            "<asmv1:dependency><asmv1:dependentAssembly>"
+            "<asmv1:assemblyIdentity type=\"win32\" name=\"DepAsm614\" version=\"1.0.0.0\"/>"
+            "</asmv1:dependentAssembly></asmv1:dependency>"
+            "</asmv1:assembly>";
+        HANDLE hd = CreateFileA(dep_m, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hd != INVALID_HANDLE_VALUE) { WriteFile(hd, dep_xml, (DWORD)(sizeof(dep_xml) - 1), &wr, NULL); CloseHandle(hd); }
+        HANDLE hm = CreateFileA(main_m, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hm != INVALID_HANDLE_VALUE) { WriteFile(hm, main_xml, (DWORD)(sizeof(main_xml) - 1), &wr, NULL); CloseHandle(hm); }
+        memset(&ac, 0, sizeof(ac));
+        ac.cbSize = sizeof(ac);
+        ac.lpSource = main_m;
+        HANDLE h2 = CreateActCtxA(&ac);
+        CHECK(h2 != INVALID_HANDLE_VALUE, "H4/M3 CreateActCtxA failed err=%lu", GetLastError());
+        if (h2 != INVALID_HANDLE_VALUE) {
+            ULONG_PTR c2 = 0;
+            if (ActivateActCtx(h2, &c2)) {
+                memset(&kd, 0, sizeof(kd)); kd.cbSize = sizeof(kd);
+                CHECK(FindActCtxSectionStringW(0, NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, L"nslib614.dll", &kd) &&
+                      kd.ulAssemblyRosterIndex == 1, "M3 asmv1:file roster=%lu err=%lu", kd.ulAssemblyRosterIndex, GetLastError());
+                memset(&kd, 0, sizeof(kd)); kd.cbSize = sizeof(kd);
+                CHECK(FindActCtxSectionStringW(0, NULL, ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION, L"depdll614.dll", &kd) &&
+                      kd.ulAssemblyRosterIndex == 2, "H4 dependent DLL roster=%lu (expected 2) err=%lu", kd.ulAssemblyRosterIndex, GetLastError());
+                DeactivateActCtx(0, c2);
+            }
+            ReleaseActCtx(h2);
+        }
+        DeleteFileA(main_m);
+        DeleteFileA(dep_m);
+        RemoveDirectoryA(ddir);
+    }
 }
 
 /* ------------------------------------------------------------------ 6. kernel32:debugger (CreateRemoteThread) */
@@ -614,6 +719,26 @@ static void test_remote_thread(const char *exe_path)
             CHECK(w == WAIT_OBJECT_0, "remote thread wait=%lu", (unsigned long)w);
             CHECK(GetExitCodeThread(ht, &ec) && ec == 0x42, "remote thread exit code=%#lx", (unsigned long)ec);
             CloseHandle(ht);
+        }
+        /* H2: fast-exiting remote threads must never race tt_rthread_open_access nor clobber LastError in NtCreateThreadEx */
+        {
+            typedef NTSTATUS (WINAPI *pNtCreateThreadEx_t)(HANDLE *, ACCESS_MASK, void *, HANDLE, void *, void *, ULONG, SIZE_T, SIZE_T, SIZE_T, void *);
+            pNtCreateThreadEx_t pNcte = (pNtCreateThreadEx_t)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtCreateThreadEx");
+            CHECK(pNcte != NULL, "missing NtCreateThreadEx");
+            for (int iter = 0; pNcte && iter < 8; iter++) {
+                HANDLE rth = NULL;
+                SetLastError(0xdeadbeef);
+                NTSTATUS nst = pNcte(&rth, THREAD_ALL_ACCESS, NULL, pi.hProcess, rmem, NULL, 0, 0, 0, 0, NULL);
+                DWORD le = GetLastError();
+                CHECK(nst == 0 && rth != NULL, "H2 NtCreateThreadEx[%d] st=%#lx h=%p", iter, (unsigned long)nst, rth);
+                CHECK(le == 0xdeadbeef, "H2 NtCreateThreadEx[%d] clobbered LastError to %#lx", iter, (unsigned long)le);
+                if (rth) {
+                    DWORD ec = 0;
+                    CHECK(WaitForSingleObject(rth, 5000) == WAIT_OBJECT_0, "H2 wait[%d] failed", iter);
+                    CHECK(GetExitCodeThread(rth, &ec) && ec == 0x42, "H2 exit[%d]=%#lx", iter, (unsigned long)ec);
+                    CloseHandle(rth);
+                }
+            }
         }
         VirtualFreeEx(pi.hProcess, rmem, 0, MEM_RELEASE);
     }
@@ -749,8 +874,17 @@ static void test_minidump_614(void)
                 CHECK(found, "dump[%d] current thread name not in ThreadNamesStream", i);
             }
 
-            /* SystemMemoryInfoStream (21) & ProcessVmCountersStream (22) */
-            CHECK(pRead(base, 21, NULL, &s, &ssz) && s != NULL && ssz > 0, "dump[%d] missing SystemMemoryInfoStream", i);
+            /* SystemMemoryInfoStream (21) & ProcessVmCountersStream (22) + M4 field offset check */
+            CHECK(pRead(base, 21, NULL, &s, &ssz) && s != NULL && ssz == 488, "dump[%d] missing SystemMemoryInfoStream", i);
+            if (s && ssz == 488) {
+                const BYTE *smi = (const BYTE *)s;
+                USHORT rev = 0; ULONG32 psz = 0, npg = 0;
+                memcpy(&rev, smi + 0, 2);
+                memcpy(&psz, smi + 8, 4);
+                memcpy(&npg, smi + 12, 4);
+                CHECK(rev == 1 && psz == 4096 && npg > 0,
+                      "M4 SystemMemoryInfoStream rev=%u page=%lu phys=%lu", (unsigned)rev, (unsigned long)psz, (unsigned long)npg);
+            }
             CHECK(pRead(base, 22, NULL, &s, &ssz) && s != NULL && ssz > 0, "dump[%d] missing ProcessVmCountersStream", i);
 
             /* ThreadInfoListStream (17) & TokenStream (19) conditional on dump type */
