@@ -88,6 +88,7 @@ TT_GUID(IID_IShellLinkA_, 0x000214EE, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x
 TT_GUID(IID_IShellLinkW_, 0x000214F9, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IPersist_, 0x0000010C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IPersistFile_, 0x0000010B, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IShellLinkDataList_, 0x45e2b4ae, 0xb1c3, 0x11d0, 0xb9, 0x2f, 0x00, 0xa0, 0xc9, 0x03, 0x12, 0xe1);
 TT_GUID(IID_IPersistStream_, 0x00000109, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 
 #define HR_WIN32(e) ((HRESULT)(0x80070000u | ((e) & 0xFFFF)))
@@ -169,6 +170,14 @@ void to_a(char *dst, int cch, const tt_wstr &s)
     dst[cch - 1] = 0;
 }
 
+struct IShellLinkDataList_ : tt::IUnknown {
+    virtual HRESULT WINAPI AddDataBlock(void *block) = 0;
+    virtual HRESULT WINAPI CopyDataBlock(DWORD sig, void **block) = 0;
+    virtual HRESULT WINAPI RemoveDataBlock(DWORD sig) = 0;
+    virtual HRESULT WINAPI GetFlags(DWORD *flags) = 0;
+    virtual HRESULT WINAPI SetFlags(DWORD flags) = 0;
+};
+
 class ShellLink;
 /* tear-off base: identity and reference count are the link's */
 template <class I> struct TearOff : I {
@@ -198,6 +207,13 @@ struct LinkA final : TearOff<IShellLinkA_> {
     HRESULT WINAPI Resolve(HWND h, DWORD flags) override;
     HRESULT WINAPI SetPath(const char *s) override;
 };
+struct DataList final : TearOff<IShellLinkDataList_> {
+    HRESULT WINAPI AddDataBlock(void *block) override;
+    HRESULT WINAPI CopyDataBlock(DWORD sig, void **block) override;
+    HRESULT WINAPI RemoveDataBlock(DWORD sig) override;
+    HRESULT WINAPI GetFlags(DWORD *flags) override;
+    HRESULT WINAPI SetFlags(DWORD flags) override;
+};
 struct PersistFile final : TearOff<IPersistFile_> {
     HRESULT WINAPI GetClassID(GUID *clsid) override;
     HRESULT WINAPI IsDirty() override;
@@ -222,9 +238,10 @@ public:
     LinkA a;
     PersistFile pf;
     PersistStream ps;
+    DataList dl;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
-    ShellLink() { a.o = this; pf.o = this; ps.o = this; }
+    ShellLink() { a.o = this; pf.o = this; ps.o = this; dl.o = this; }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -234,6 +251,7 @@ public:
         else if (iid == IID_IShellLinkA_) r = static_cast<IShellLinkA_ *>(&a);
         else if (iid == IID_IPersistFile_ || iid == IID_IPersist_) r = static_cast<IPersistFile_ *>(&pf);
         else if (iid == IID_IPersistStream_) r = static_cast<IPersistStream_ *>(&ps);
+        else if (iid == IID_IShellLinkDataList_) r = static_cast<IShellLinkDataList_ *>(&dl);
         *out = r;
         if (!r) return E_NOINTERFACE;
         AddRef();
@@ -348,6 +366,19 @@ public:
         if (!s) return E_INVALIDARG;
         tt_wstr p = s;
         if (p.size() >= 2 && p.front() == '"' && p.back() == '"') p = p.substr(1, p.size() - 2);
+        /* "::{9db1186e-40df-11d1-aa8c-00c04fb67863}:descriptor::": an advertised shortcut's Windows Installer descriptor */
+        static const char16_t MSI[] = u"::{9db1186e-40df-11d1-aa8c-00c04fb67863}:";
+        const size_t msi = sizeof MSI / 2 - 1;
+        bool advertised = p.size() > msi;
+        for (size_t i = 0; advertised && i < msi; i++) advertised = towlower(p[i]) == (wint_t)MSI[i];
+        if (advertised) {
+            tt_wstr d = p.substr(msi);
+            size_t e = d.find((const WCHAR *)u"::");
+            tt::ScopedLock g(lock);
+            l.darwin = d.substr(0, e);
+            dirty = true;
+            return S_OK;
+        }
         if (p.find(u'"') != tt_wstr::npos) return E_INVALIDARG;
         tt_wstr env;
         if (p.find(u'%') != tt_wstr::npos) { env = p; p = expand(p); }
@@ -405,6 +436,51 @@ public:
 };
 
 template <class I> HRESULT WINAPI TearOff<I>::QueryInterface(const GUID &iid, void **out) { return o->QueryInterface(iid, out); }
+HRESULT WINAPI DataList::AddDataBlock(void *block)
+{
+    DWORD n = 0;
+    if (!block || !tt_mem_readable(block, 8)) return E_INVALIDARG;
+    memcpy(&n, block, 4);
+    if (n < 8 || n > 0xFFFF || !tt_mem_readable(block, n)) return E_INVALIDARG;
+    tt::ScopedLock g(o->lock);
+    if (!tt_lnk_set_block(o->l, (const uint8_t *)block, n)) return E_FAIL;
+    o->dirty = true;
+    return S_OK;
+}
+HRESULT WINAPI DataList::CopyDataBlock(DWORD sig, void **block)
+{
+    if (!block || !tt_mem_writable(block, sizeof *block)) return E_INVALIDARG;
+    *block = nullptr;
+    tt::ScopedLock g(o->lock);
+    std::vector<uint8_t> b = tt_lnk_block(o->l, sig);
+    if (b.empty()) return E_FAIL;
+    auto alloc = k32<void *(WINAPI *)(UINT, SIZE_T)>("LocalAlloc");
+    if (!(*block = alloc(0, b.size()))) return E_OUTOFMEMORY;
+    memcpy(*block, b.data(), b.size());
+    return S_OK;
+}
+HRESULT WINAPI DataList::RemoveDataBlock(DWORD sig)
+{
+    tt::ScopedLock g(o->lock);
+    if (!tt_lnk_remove_block(o->l, sig)) return S_FALSE;
+    o->dirty = true;
+    return S_OK;
+}
+HRESULT WINAPI DataList::GetFlags(DWORD *flags)
+{
+    if (!flags || !tt_mem_writable(flags, sizeof *flags)) return E_INVALIDARG;
+    tt::ScopedLock g(o->lock);
+    *flags = tt_lnk_flags(o->l);
+    return S_OK;
+}
+HRESULT WINAPI DataList::SetFlags(DWORD flags)
+{
+    tt::ScopedLock g(o->lock);
+    if (o->l.extra_flags == (flags & (LNK_SEPARATE_PROCESS | LNK_RUNAS | LNK_FORCE_NO_LINKINFO))) return S_FALSE;
+    o->l.extra_flags = flags & (LNK_SEPARATE_PROCESS | LNK_RUNAS | LNK_FORCE_NO_LINKINFO);
+    o->dirty = true;
+    return S_OK;
+}
 template <class I> ULONG WINAPI TearOff<I>::AddRef() { return o->AddRef(); }
 template <class I> ULONG WINAPI TearOff<I>::Release() { return o->Release(); }
 

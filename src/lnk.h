@@ -23,6 +23,7 @@ struct tt_lnk {
     tt_wstr icon_env;      /* IconEnvironmentDataBlock, unexpanded */
     tt_wstr darwin;        /* Windows Installer descriptor of an advertised shortcut */
     std::vector<uint8_t> idlist;   /* the ID list as stored (items + terminator) when it is not a file path */
+    std::vector<std::vector<uint8_t>> blocks;   /* the other extra data blocks, whole (size, signature, data) */
     int icon_index = 0, show = 1;
     WORD hotkey = 0;
     DWORD attrs = 0, size = 0, extra_flags = 0;   /* extra_flags: RunAs etc., kept as read */
@@ -33,6 +34,12 @@ struct tt_lnk {
 bool tt_lnk_parse(const uint8_t *data, size_t n, tt_lnk &out);
 /* the .lnk image of l: Unicode strings, an ID list and a LinkInfo for drive paths */
 std::vector<uint8_t> tt_lnk_build(const tt_lnk &l);
+/* SLDF_* of l (LNK_*) */
+DWORD tt_lnk_flags(const tt_lnk &l);
+/* extra data blocks by signature: the whole block ("" = none), set (false = not a block), remove */
+std::vector<uint8_t> tt_lnk_block(const tt_lnk &l, DWORD sig);
+bool tt_lnk_set_block(tt_lnk &l, const uint8_t *block, size_t n);
+bool tt_lnk_remove_block(tt_lnk &l, DWORD sig);
 /* shell items of a real ID list (My Computer, drive, file entries) -> "C:\dir\file"; "" when the
  * list names something else (control panel, network, other virtual folders) */
 tt_wstr tt_lnk_idlist_path(const uint8_t *ids, size_t n);

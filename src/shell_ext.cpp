@@ -1058,7 +1058,10 @@ static WINAPI HRESULT tt_SHGetPropertyStoreForWindow(HWND h, const GUID *iid, vo
     *out = nullptr;
     if (!iid || !h) return E_INVALIDARG_;
     tt_window *w = tt_window_get(h);
-    if (!w) return (HRESULT)0x80070578; /* HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE) */
+    if (!w) {   /* no object of this process: the desktop has one all the same */
+        auto is_window = TT_BUILTIN_FN("user32", IsWindow, BOOL, HWND);
+        if (!is_window || !is_window(h)) return (HRESULT)0x80070578; /* HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE) */
+    }
 
     tt::IUnknown *store = nullptr;
     std::vector<tt::IUnknown *> dead;

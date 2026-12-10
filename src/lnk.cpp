@@ -249,6 +249,69 @@ std::vector<uint8_t> tt_lnk_path_idlist(const tt_wstr &path, bool is_dir, DWORD 
     return w.b;
 }
 
+static tt_wstr *env_field(tt_lnk &l, DWORD sig)
+{
+    return sig == SIG_ENV ? &l.env_target : sig == SIG_ICON_ENV ? &l.icon_env : sig == SIG_DARWIN ? &l.darwin : nullptr;
+}
+
+std::vector<uint8_t> tt_lnk_block(const tt_lnk &l, DWORD sig)
+{
+    if (const tt_wstr *v = env_field(const_cast<tt_lnk &>(l), sig)) {
+        Writer w;
+        if (v->empty()) return w.b;
+        w.u32(ENV_BLOCK_SIZE); w.u32(sig);
+        for (size_t i = 0; i < 260; i++) w.u8(i < v->size() && i < 259 ? to_1252((*v)[i]) : 0);
+        for (size_t i = 0; i < 260; i++) w.u16(i < v->size() && i < 259 ? (*v)[i] : 0);
+        return w.b;
+    }
+    for (const auto &b : l.blocks)
+        if (Reader{ b.data(), b.size() }.u32(4) == sig) return b;
+    return {};
+}
+
+bool tt_lnk_remove_block(tt_lnk &l, DWORD sig)
+{
+    if (tt_wstr *v = env_field(l, sig)) {
+        bool had = !v->empty();
+        v->clear();
+        return had;
+    }
+    for (size_t i = 0; i < l.blocks.size(); i++)
+        if (Reader{ l.blocks[i].data(), l.blocks[i].size() }.u32(4) == sig) { l.blocks.erase(l.blocks.begin() + (ptrdiff_t)i); return true; }
+    return false;
+}
+
+bool tt_lnk_set_block(tt_lnk &l, const uint8_t *block, size_t n)
+{
+    Reader r{ block, n };
+    if (n < 8 || r.u32(0) != n) return false;
+    uint32_t sig = r.u32(4);
+    if (tt_wstr *v = env_field(l, sig)) {
+        if (n < ENV_BLOCK_SIZE) return false;
+        *v = r.wide(268, n);
+        if (v->empty()) *v = r.ansi(8, 268);
+        return true;
+    }
+    tt_lnk_remove_block(l, sig);
+    l.blocks.emplace_back(block, block + n);
+    return true;
+}
+
+DWORD tt_lnk_flags(const tt_lnk &l)
+{
+    DWORD flags = (l.extra_flags & (LNK_SEPARATE_PROCESS | LNK_RUNAS));
+    if (is_drive_path(l.path) || !l.idlist.empty()) flags |= LNK_HAS_IDLIST;
+    if (!l.desc.empty()) flags |= LNK_HAS_NAME;
+    if (!l.relpath.empty()) flags |= LNK_HAS_RELPATH;
+    if (!l.workdir.empty()) flags |= LNK_HAS_WORKDIR;
+    if (!l.args.empty()) flags |= LNK_HAS_ARGS;
+    if (!l.icon.empty()) flags |= LNK_HAS_ICON;
+    if (!l.env_target.empty()) flags |= LNK_HAS_EXP_STRING;
+    if (!l.icon_env.empty()) flags |= LNK_HAS_EXP_ICON;
+    if (!l.darwin.empty()) flags |= LNK_HAS_DARWIN;
+    return flags;
+}
+
 bool tt_lnk_parse(const uint8_t *d, size_t n, tt_lnk &l)
 {
     Reader r{ d, n };
@@ -292,12 +355,7 @@ bool tt_lnk_parse(const uint8_t *d, size_t n, tt_lnk &l)
     while (r.has(o, 4)) {
         uint32_t bs = r.u32(o);
         if (bs < 8 || !r.has(o, bs)) break;
-        uint32_t sig = r.u32(o + 4);
-        if ((sig == SIG_ENV || sig == SIG_ICON_ENV || sig == SIG_DARWIN) && bs >= ENV_BLOCK_SIZE) {
-            tt_wstr v = r.wide(o + 268, o + bs);
-            if (v.empty()) v = r.ansi(o + 8, o + 268);
-            (sig == SIG_ENV ? l.env_target : sig == SIG_ICON_ENV ? l.icon_env : l.darwin) = v;
-        }
+        tt_lnk_set_block(l, d + o, bs);
         o += bs;
     }
     if (!(flags & LNK_HAS_EXP_STRING)) l.env_target.clear();
@@ -312,17 +370,8 @@ std::vector<uint8_t> tt_lnk_build(const tt_lnk &l)
     Writer w;
     bool drive = is_drive_path(l.path);
     std::vector<uint8_t> ids = drive ? tt_lnk_path_idlist(l.path, l.attrs & 0x10, l.size, l.wtime) : l.idlist;
-    DWORD flags = LNK_UNICODE | (l.extra_flags & (LNK_SEPARATE_PROCESS | LNK_RUNAS));
-    if (!ids.empty()) flags |= LNK_HAS_IDLIST;
+    DWORD flags = LNK_UNICODE | tt_lnk_flags(l);
     if (drive) flags |= LNK_HAS_LINKINFO;
-    if (!l.desc.empty()) flags |= LNK_HAS_NAME;
-    if (!l.relpath.empty()) flags |= LNK_HAS_RELPATH;
-    if (!l.workdir.empty()) flags |= LNK_HAS_WORKDIR;
-    if (!l.args.empty()) flags |= LNK_HAS_ARGS;
-    if (!l.icon.empty()) flags |= LNK_HAS_ICON;
-    if (!l.env_target.empty()) flags |= LNK_HAS_EXP_STRING;
-    if (!l.icon_env.empty()) flags |= LNK_HAS_EXP_ICON;
-    if (!l.darwin.empty()) flags |= LNK_HAS_DARWIN;
     w.u32(0x4C);
     w.bytes(CLSID_SHELLLINK, 16);
     w.u32(flags);
@@ -363,16 +412,11 @@ std::vector<uint8_t> tt_lnk_build(const tt_lnk &l)
         w.u16((uint16_t)len);
         for (size_t i = 0; i < len; i++) w.u16((*s)[i]);
     }
-    auto env_block = [&](DWORD sig, const tt_wstr &v) {
-        size_t at = w.b.size();
-        w.u32(ENV_BLOCK_SIZE); w.u32(sig);
-        for (size_t i = 0; i < 260; i++) w.u8(i < v.size() && i < 259 ? to_1252(v[i]) : 0);
-        for (size_t i = 0; i < 260; i++) w.u16(i < v.size() && i < 259 ? v[i] : 0);
-        (void)at;
-    };
-    if (!l.env_target.empty()) env_block(SIG_ENV, l.env_target);
-    if (!l.darwin.empty()) env_block(SIG_DARWIN, l.darwin);
-    if (!l.icon_env.empty()) env_block(SIG_ICON_ENV, l.icon_env);
+    for (DWORD sig : { SIG_ENV, SIG_DARWIN, SIG_ICON_ENV }) {
+        std::vector<uint8_t> b = tt_lnk_block(l, sig);
+        w.bytes(b.data(), b.size());
+    }
+    for (const auto &b : l.blocks) w.bytes(b.data(), b.size());
     w.u32(0);   /* terminal block */
     return w.b;
 }
