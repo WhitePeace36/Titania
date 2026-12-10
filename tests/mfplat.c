@@ -281,7 +281,8 @@ static void test_async_events(void)
     /* BeginGetEvent: the callback runs when an event comes */
     event_queue = eq;
     CHECK(IMFMediaEventQueue_BeginGetEvent(eq, &callback, NULL) == S_OK);
-    CHECK(IMFMediaEventQueue_BeginGetEvent(eq, &callback, NULL) == MF_E_MULTIPLE_BEGIN);
+    CHECK(IMFMediaEventQueue_BeginGetEvent(eq, &callback, NULL) == MF_S_MULTIPLE_BEGIN);
+    CHECK(IMFMediaEventQueue_BeginGetEvent(eq, &callback, (IUnknown *)state) == MF_E_MULTIPLE_BEGIN);
     CHECK(IMFMediaEventQueue_QueueEventParamUnk(eq, MESessionEnded, &null_guid, S_OK, (IUnknown *)state) == S_OK);
     CHECK(WaitForSingleObject(invoked, 3000) == WAIT_OBJECT_0 && got_event && IMFMediaEvent_GetType(got_event, &et) == S_OK && et == MESessionEnded);
     IMFMediaEvent_Release(got_event);
