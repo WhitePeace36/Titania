@@ -380,11 +380,14 @@ TT_GUID(CLSID_MimeHtmlProtocol_,   0x05300401, 0xbcbc, 0x11d0, 0x85, 0xe3, 0x00,
 
 TT_GUID(IID_IStream_,              0x0000000C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_ISequentialStream_,    0x0C733A30, 0x2A1C, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
+TT_GUID(IID_IPersist_,             0x0000010C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IPersistStreamInit_,   0x7FD52380, 0x4E07, 0x101B, 0xAE, 0x2D, 0x08, 0x00, 0x2B, 0x2E, 0xC7, 0x13);
 TT_GUID(IID_IMalloc_,              0x00000002, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IMimePropertySet_,     0xfd853cd3, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
 TT_GUID(IID_IMimeMessage_,         0xfd853cd5, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
 TT_GUID(IID_IMimeMessageTree_,     0xfd853cd4, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
 TT_GUID(IID_IMimeBody_,            0xc558834c, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
-TT_GUID(IID_IMimeAllocator_,       0xc558834d, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(IID_IMimeAllocator_,       0xc5588351, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
 TT_GUID(IID_IMimeSecurity_,        0xc5588353, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
 TT_GUID(IID_IMimeInternational_,   0xc5588349, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
 TT_GUID(IID_IMimePropertySchema_,  0xfd853cec, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
@@ -425,6 +428,24 @@ struct IStream_sat : tt::IUnknown {
 
 static constexpr size_t MAX_SAT_STREAM_BYTES = 64u * 1024u * 1024u;
 
+static inline const GUID *sat_probe_qi(const GUID &riid, void **ppv, HRESULT *err)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) { *err = E_POINTER; return nullptr; }
+    const GUID *piid = tt_refiid_ptr(riid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *ppv = nullptr; *err = E_POINTER; return nullptr; }
+    return piid;
+}
+
+static inline bool sat_stream_vtable_ok(const void *pStm, size_t slot)
+{
+    void *vptr = nullptr, *fn = nullptr;
+    uint8_t b = 0;
+    if (!pStm || !tt_peek_ptr(pStm, &vptr) || !vptr) return false;
+    size_t need = (slot < 4 ? 5 : slot + 1) * sizeof(void *);
+    if (!tt_mem_readable(vptr, need)) return false;
+    return tt_peek_ptr((const char *)vptr + slot * sizeof(void *), &fn) && fn && tt_peek_u8(fn, &b);
+}
+
 struct VirtualStreamImpl final : IStream_sat {
     std::atomic<ULONG> ref_{1};
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
@@ -433,8 +454,10 @@ struct VirtualStreamImpl final : IStream_sat {
 
     ~VirtualStreamImpl() { pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_ISequentialStream_ || riid == IID_IStream_) {
+        HRESULT err = E_POINTER;
+        const GUID *piid = sat_probe_qi(riid, ppv, &err);
+        if (!piid) return err;
+        if (*piid == IID_IUnknown || *piid == IID_ISequentialStream_ || *piid == IID_IStream_) {
             AddRef(); *ppv = static_cast<IStream_sat *>(this); return S_OK;
         }
         *ppv = nullptr; return E_NOINTERFACE;
@@ -499,8 +522,7 @@ struct VirtualStreamImpl final : IStream_sat {
     HRESULT WINAPI CopyTo(IStream_sat *pstm, ULONGLONG cb, ULONGLONG *pcbR, ULONGLONG *pcbW) override {
         if (pcbR && !tt_mem_writable(pcbR, sizeof(ULONGLONG))) return E_POINTER;
         if (pcbW && !tt_mem_writable(pcbW, sizeof(ULONGLONG))) return E_POINTER;
-        if (!pstm || !tt_mem_readable(pstm, sizeof(void *)) ||
-            !tt_mem_readable(*(void *const *)pstm, sizeof(void *))) return E_POINTER;
+        if (!sat_stream_vtable_ok(pstm, 4)) return E_POINTER;
         uint8_t tmp[4096];
         ULONGLONG tr = 0, tw = 0;
         while (tr < cb) {
@@ -592,8 +614,8 @@ static std::atomic<uint32_t> g_default_charset_handle{ 0x1001 };
 
 static const CharsetEntry *find_charset_by_handle(HANDLE h)
 {
-    uint32_t id = (uint32_t)(uintptr_t)h;
-    for (const auto &c : kCharsets) if (c.handle == id) return &c;
+    uintptr_t id = (uintptr_t)h;
+    for (const auto &c : kCharsets) if ((uintptr_t)c.handle == id) return &c;
     return nullptr;
 }
 static const CharsetEntry *find_charset_by_name(const char *name)
@@ -630,8 +652,10 @@ struct IMimeAllocator_sat : tt::IUnknown {
 struct MimeAllocatorImpl final : IMimeAllocator_sat {
     std::atomic<ULONG> ref_{1};
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_IMalloc_ || riid == IID_IMimeAllocator_) {
+        HRESULT err = E_POINTER;
+        const GUID *piid = sat_probe_qi(riid, ppv, &err);
+        if (!piid) return err;
+        if (*piid == IID_IUnknown || *piid == IID_IMalloc_ || *piid == IID_IMimeAllocator_) {
             AddRef(); *ppv = static_cast<IMimeAllocator_sat *>(this); return S_OK;
         }
         *ppv = nullptr; return E_NOINTERFACE;
@@ -697,8 +721,10 @@ struct IMimeInternational_sat : tt::IUnknown {
 struct MimeInternationalImpl final : IMimeInternational_sat {
     std::atomic<ULONG> ref_{1};
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_IMimeInternational_) {
+        HRESULT err = E_POINTER;
+        const GUID *piid = sat_probe_qi(riid, ppv, &err);
+        if (!piid) return err;
+        if (*piid == IID_IUnknown || *piid == IID_IMimeInternational_) {
             AddRef(); *ppv = static_cast<IMimeInternational_sat *>(this); return S_OK;
         }
         *ppv = nullptr; return E_NOINTERFACE;
@@ -768,8 +794,10 @@ struct IMimePropertySchema_sat : tt::IUnknown {
 struct MimePropertySchemaImpl final : IMimePropertySchema_sat {
     std::atomic<ULONG> ref_{1};
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_IMimePropertySchema_) {
+        HRESULT err = E_POINTER;
+        const GUID *piid = sat_probe_qi(riid, ppv, &err);
+        if (!piid) return err;
+        if (*piid == IID_IUnknown || *piid == IID_IMimePropertySchema_) {
             AddRef(); *ppv = static_cast<IMimePropertySchema_sat *>(this); return S_OK;
         }
         *ppv = nullptr; return E_NOINTERFACE;
@@ -799,8 +827,10 @@ struct IMimeSecurity_sat : tt::IUnknown {
 struct MimeSecurityImpl final : IMimeSecurity_sat {
     std::atomic<ULONG> ref_{1};
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_IMimeSecurity_) {
+        HRESULT err = E_POINTER;
+        const GUID *piid = sat_probe_qi(riid, ppv, &err);
+        if (!piid) return err;
+        if (*piid == IID_IUnknown || *piid == IID_IMimeSecurity_) {
             AddRef(); *ppv = static_cast<IMimeSecurity_sat *>(this); return S_OK;
         }
         *ppv = nullptr; return E_NOINTERFACE;
@@ -880,8 +910,11 @@ struct MimeBodyImpl final : IMimeBody_sat {
     bool has_data_ = false;
     ~MimeBodyImpl() { pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_IMimeBody_) {
+        HRESULT err = E_POINTER;
+        const GUID *piid = sat_probe_qi(riid, ppv, &err);
+        if (!piid) return err;
+        if (*piid == IID_IUnknown || *piid == IID_IPersist_ || *piid == IID_IPersistStreamInit_ ||
+            *piid == IID_IMimePropertySet_ || *piid == IID_IMimeBody_) {
             AddRef(); *ppv = static_cast<IMimeBody_sat *>(this); return S_OK;
         }
         *ppv = nullptr; return E_NOINTERFACE;
@@ -890,7 +923,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
     HRESULT WINAPI GetClassID(GUID *p) override {
         if (!p || !tt_mem_writable(p, sizeof(GUID))) return E_INVALIDARG;
-        *p = IID_IMimeBody_;
+        *p = CLSID_IMimeBody_;
         return S_OK;
     }
     HRESULT WINAPI IsDirty() override {
@@ -898,8 +931,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         return d ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Load(IStream_sat *pStm) override {
-        if (!pStm || !tt_mem_readable(pStm, sizeof(void *)) ||
-            !tt_mem_readable(*(void *const *)pStm, sizeof(void *))) return E_INVALIDARG;
+        if (!sat_stream_vtable_ok(pStm, 3)) return E_INVALIDARG;
         std::string hdrs;
         char c = 0;
         while (hdrs.size() < 65536) {
@@ -936,7 +968,7 @@ struct MimeBodyImpl final : IMimeBody_sat {
         return S_OK;
     }
     HRESULT WINAPI Save(IStream_sat *pStm, BOOL fClearDirty) override {
-        if (!pStm || !tt_mem_readable(pStm, sizeof(void *))) return E_INVALIDARG;
+        if (!sat_stream_vtable_ok(pStm, 4)) return E_INVALIDARG;
         if (fClearDirty) { pthread_mutex_lock(&mu_); dirty_ = false; pthread_mutex_unlock(&mu_); }
         return S_OK;
     }
@@ -964,8 +996,11 @@ struct MimeBodyImpl final : IMimeBody_sat {
     HRESULT WINAPI QueryProp(LPCSTR, LPCSTR, BYTE, BYTE) override { return S_FALSE; }
     HRESULT WINAPI GetCharset(HANDLE *ph) override {
         if (!ph || !tt_mem_writable(ph, sizeof(HANDLE))) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_); *ph = charset_; pthread_mutex_unlock(&mu_);
-        return charset_ ? S_OK : MIME_E_NO_DATA_;
+        pthread_mutex_lock(&mu_);
+        HANDLE h = charset_;
+        pthread_mutex_unlock(&mu_);
+        *ph = h;
+        return h ? S_OK : MIME_E_NO_DATA_;
     }
     HRESULT WINAPI SetCharset(HANDLE h, DWORD) override {
         pthread_mutex_lock(&mu_); charset_ = h; pthread_mutex_unlock(&mu_);
@@ -977,11 +1012,22 @@ struct MimeBodyImpl final : IMimeBody_sat {
         return MIME_E_NOT_FOUND_;
     }
     HRESULT WINAPI IsContentType(LPCSTR pszPriType, LPCSTR pszSubType) override {
+        std::string req_pri, req_sub;
+        if (pszPriType) {
+            size_t len = 0;
+            if (!tt_safe_strnlen(pszPriType, 1, 256, &len)) return E_INVALIDARG;
+            req_pri.assign(pszPriType, len);
+        }
+        if (pszSubType) {
+            size_t len = 0;
+            if (!tt_safe_strnlen(pszSubType, 1, 256, &len)) return E_INVALIDARG;
+            req_sub.assign(pszSubType, len);
+        }
         pthread_mutex_lock(&mu_);
         std::string pri = pri_type_, sub = sub_type_;
         pthread_mutex_unlock(&mu_);
-        if (pszPriType && strcasecmp(pri.c_str(), pszPriType) != 0) return S_FALSE;
-        if (pszSubType && strcasecmp(sub.c_str(), pszSubType) != 0) return S_FALSE;
+        if (pszPriType && strcasecmp(pri.c_str(), req_pri.c_str()) != 0) return S_FALSE;
+        if (pszSubType && strcasecmp(sub.c_str(), req_sub.c_str()) != 0) return S_FALSE;
         return (!pri.empty() || !sub.empty()) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI BindToObject(const GUID &riid, void **ppv) override { return QueryInterface(riid, ppv); }
@@ -1020,10 +1066,21 @@ struct MimeBodyImpl final : IMimeBody_sat {
     HRESULT WINAPI GetData(DWORD, IStream_sat **pp) override { if (pp) *pp = nullptr; return MIME_E_NO_DATA_; }
     HRESULT WINAPI SetData(DWORD ietEncoding, LPCSTR pszPriType, LPCSTR pszSubType, const GUID &, LPVOID pvObject) override {
         if (!pvObject) return E_INVALIDARG;
+        std::string pri, sub;
+        if (pszPriType) {
+            size_t len = 0;
+            if (!tt_safe_strnlen(pszPriType, 1, 256, &len)) return E_INVALIDARG;
+            pri.assign(pszPriType, len);
+        }
+        if (pszSubType) {
+            size_t len = 0;
+            if (!tt_safe_strnlen(pszSubType, 1, 256, &len)) return E_INVALIDARG;
+            sub.assign(pszSubType, len);
+        }
         pthread_mutex_lock(&mu_);
         encoding_ = ietEncoding;
-        if (pszPriType) pri_type_ = pszPriType;
-        if (pszSubType) sub_type_ = pszSubType;
+        if (pszPriType) pri_type_ = std::move(pri);
+        if (pszSubType) sub_type_ = std::move(sub);
         has_data_ = true;
         dirty_ = true;
         pthread_mutex_unlock(&mu_);
@@ -1052,7 +1109,7 @@ struct IMimeMessageTree_sat : tt::IUnknown {
     virtual HRESULT WINAPI Save(IStream_sat *pStm, BOOL fClearDirty) = 0;
     virtual HRESULT WINAPI GetSizeMax(ULONGLONG *pcbSize) = 0;
     virtual HRESULT WINAPI InitNew() = 0;
-    /* IMimeMessageTree (28 methods) */
+    /* IMimeMessageTree (29 methods) */
     virtual HRESULT WINAPI GetMessageSource(IStream_sat **ppStream, DWORD dwFlags) = 0;
     virtual HRESULT WINAPI GetMessageSize(ULONG *pcbSize, DWORD dwFlags) = 0;
     virtual HRESULT WINAPI LoadOffsetTable(IStream_sat *pStream) = 0;
@@ -1113,8 +1170,11 @@ struct MimeMessageImpl final : IMimeMessage_sat {
     bool dirty_ = false;
     ~MimeMessageImpl() { pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_IMimeMessage_ || riid == IID_IMimeMessageTree_) {
+        HRESULT err = E_POINTER;
+        const GUID *piid = sat_probe_qi(riid, ppv, &err);
+        if (!piid) return err;
+        if (*piid == IID_IUnknown || *piid == IID_IPersist_ || *piid == IID_IPersistStreamInit_ ||
+            *piid == IID_IMimeMessage_ || *piid == IID_IMimeMessageTree_) {
             AddRef(); *ppv = static_cast<IMimeMessage_sat *>(this); return S_OK;
         }
         *ppv = nullptr; return E_NOINTERFACE;
@@ -1131,8 +1191,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         return d ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Load(IStream_sat *pStm) override {
-        if (!pStm || !tt_mem_readable(pStm, sizeof(void *)) ||
-            !tt_mem_readable(*(void *const *)pStm, sizeof(void *))) return E_INVALIDARG;
+        if (!sat_stream_vtable_ok(pStm, 3)) return E_INVALIDARG;
         std::vector<uint8_t> loaded;
         uint8_t buf[4096];
         for (;;) {
@@ -1149,8 +1208,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         return S_OK;
     }
     HRESULT WINAPI Save(IStream_sat *pStm, BOOL fClearDirty) override {
-        if (!pStm || !tt_mem_readable(pStm, sizeof(void *)) ||
-            !tt_mem_readable(*(void *const *)pStm, sizeof(void *))) return E_INVALIDARG;
+        if (!sat_stream_vtable_ok(pStm, 4)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_); std::vector<uint8_t> snap = raw_; pthread_mutex_unlock(&mu_);
         ULONG wr = 0;
         HRESULT hr = snap.empty() ? S_OK : pStm->Write(snap.data(), (ULONG)snap.size(), &wr);
@@ -1179,12 +1237,15 @@ struct MimeMessageImpl final : IMimeMessage_sat {
     HRESULT WINAPI Commit(DWORD) override { return S_OK; }
     HRESULT WINAPI HandsOffStorage() override { return S_OK; }
     HRESULT WINAPI BindToObject(HANDLE, const GUID &riid, void **ppv) override {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+        HRESULT err = E_POINTER;
+        const GUID *piid = sat_probe_qi(riid, ppv, &err);
+        if (!piid) return err;
         *ppv = nullptr;
-        if (riid == IID_IMimeBody_ || riid == IID_IUnknown) {
+        if (*piid == IID_IMimeBody_ || *piid == IID_IMimePropertySet_ ||
+            *piid == IID_IPersistStreamInit_ || *piid == IID_IPersist_ || *piid == IID_IUnknown) {
             MimeBodyImpl *b = new (std::nothrow) MimeBodyImpl();
             if (!b) return E_OUTOFMEMORY;
-            HRESULT hr = b->QueryInterface(riid, ppv);
+            HRESULT hr = b->QueryInterface(*piid, ppv);
             b->Release();
             return hr;
         }
@@ -1237,8 +1298,10 @@ struct InetCommObject final : tt::IUnknown {
     GUID iid_;
     explicit InetCommObject(const GUID &iid) : iid_(iid) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == iid_) {
+        HRESULT err = E_POINTER;
+        const GUID *piid = sat_probe_qi(riid, ppv, &err);
+        if (!piid) return err;
+        if (*piid == IID_IUnknown || *piid == iid_) {
             AddRef(); *ppv = static_cast<tt::IUnknown *>(this); return S_OK;
         }
         *ppv = nullptr; return E_NOINTERFACE;
@@ -1286,41 +1349,43 @@ static HRESULT create_inetcomm_service(const GUID &iid, void **ppv)
 
 static HRESULT create_inetcomm_object(const GUID &clsid, const GUID &riid, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    HRESULT err = E_POINTER;
+    const GUID *piid = sat_probe_qi(riid, ppv, &err);
+    if (!piid) return err;
     *ppv = nullptr;
     if (!is_known_inetcomm_clsid(clsid)) return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
     if (clsid == CLSID_IVirtualStream_) {
         VirtualStreamImpl *s = new (std::nothrow) VirtualStreamImpl();
         if (!s) return E_OUTOFMEMORY;
-        HRESULT hr = s->QueryInterface(riid, ppv);
+        HRESULT hr = s->QueryInterface(*piid, ppv);
         s->Release();
         return hr;
     }
     if (clsid == CLSID_IMimeAllocator_) {
         MimeAllocatorImpl *a = new (std::nothrow) MimeAllocatorImpl();
         if (!a) return E_OUTOFMEMORY;
-        HRESULT hr = a->QueryInterface(riid, ppv);
+        HRESULT hr = a->QueryInterface(*piid, ppv);
         a->Release();
         return hr;
     }
     if (clsid == CLSID_IMimeBody_) {
         MimeBodyImpl *b = new (std::nothrow) MimeBodyImpl();
         if (!b) return E_OUTOFMEMORY;
-        HRESULT hr = b->QueryInterface(riid, ppv);
+        HRESULT hr = b->QueryInterface(*piid, ppv);
         b->Release();
         return hr;
     }
     if (clsid == CLSID_IMimeMessage_) {
         MimeMessageImpl *m = new (std::nothrow) MimeMessageImpl();
         if (!m) return E_OUTOFMEMORY;
-        HRESULT hr = m->QueryInterface(riid, ppv);
+        HRESULT hr = m->QueryInterface(*piid, ppv);
         m->Release();
         return hr;
     }
     if (clsid == CLSID_IMimeSecurity_) {
         MimeSecurityImpl *sec = new (std::nothrow) MimeSecurityImpl();
         if (!sec) return E_OUTOFMEMORY;
-        HRESULT hr = sec->QueryInterface(riid, ppv);
+        HRESULT hr = sec->QueryInterface(*piid, ppv);
         sec->Release();
         return hr;
     }
@@ -1330,10 +1395,10 @@ static HRESULT create_inetcomm_object(const GUID &clsid, const GUID &riid, void 
     else if (clsid == CLSID_IIMAPTransport_) primary = IID_IIMAPTransport_;
     else if (clsid == CLSID_INNTPTransport_) primary = IID_INNTPTransport_;
     else if (clsid == CLSID_IMimeSecurity_) primary = IID_IMimeSecurity_;
-    else primary = riid;
+    else primary = *piid;
     InetCommObject *o = new (std::nothrow) InetCommObject(primary);
     if (!o) return E_OUTOFMEMORY;
-    HRESULT hr = o->QueryInterface(riid, ppv);
+    HRESULT hr = o->QueryInterface(*piid, ppv);
     o->Release();
     return hr;
 }
@@ -1354,8 +1419,10 @@ struct GenericClassFactory final : IClassFactory_sat {
     HRESULT (*fn_)(const GUID &, const GUID &, void **);
     GenericClassFactory(const GUID &c, HRESULT (*f)(const GUID &, const GUID &, void **)) : clsid_(c), fn_(f) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_IClassFactory_) {
+        HRESULT err = E_POINTER;
+        const GUID *piid = sat_probe_qi(riid, ppv, &err);
+        if (!piid) return err;
+        if (*piid == IID_IUnknown || *piid == IID_IClassFactory_) {
             AddRef(); *ppv = static_cast<IClassFactory_sat *>(this); return S_OK;
         }
         *ppv = nullptr; return E_NOINTERFACE;
@@ -1401,8 +1468,10 @@ struct StillImageImpl final : IStillImage_sat {
     bool wide_;
     explicit StillImageImpl(bool w) : wide_(w) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || (wide_ && riid == IID_IStillImageW_) || (!wide_ && riid == IID_IStillImageA_)) {
+        HRESULT err = E_POINTER;
+        const GUID *piid = sat_probe_qi(riid, ppv, &err);
+        if (!piid) return err;
+        if (*piid == IID_IUnknown || (wide_ && *piid == IID_IStillImageW_) || (!wide_ && *piid == IID_IStillImageA_)) {
             AddRef(); *ppv = static_cast<IStillImage_sat *>(this); return S_OK;
         }
         *ppv = nullptr; return E_NOINTERFACE;
@@ -1432,11 +1501,13 @@ struct StillImageImpl final : IStillImage_sat {
 
 static HRESULT create_still_image(const GUID &, const GUID &riid, void **ppv)
 {
-    if (!ppv) return E_POINTER;
-    bool wide = !(riid == IID_IStillImageA_);
+    HRESULT err = E_POINTER;
+    const GUID *piid = sat_probe_qi(riid, ppv, &err);
+    if (!piid) return err;
+    bool wide = !(*piid == IID_IStillImageA_);
     StillImageImpl *s = new (std::nothrow) StillImageImpl(wide);
     if (!s) return E_OUTOFMEMORY;
-    HRESULT hr = s->QueryInterface(riid, ppv);
+    HRESULT hr = s->QueryInterface(*piid, ppv);
     s->Release();
     return hr;
 }
@@ -1459,8 +1530,10 @@ struct IWiaDevMgr_sat : tt::IUnknown {
 struct WiaDevMgrImpl final : IWiaDevMgr_sat {
     std::atomic<ULONG> ref_{1};
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_IWiaDevMgr_) {
+        HRESULT err = E_POINTER;
+        const GUID *piid = sat_probe_qi(riid, ppv, &err);
+        if (!piid) return err;
+        if (*piid == IID_IUnknown || *piid == IID_IWiaDevMgr_) {
             AddRef(); *ppv = static_cast<IWiaDevMgr_sat *>(this); return S_OK;
         }
         *ppv = nullptr; return E_NOINTERFACE;
@@ -1555,8 +1628,10 @@ static std::map<std::string, std::vector<uint8_t>> g_pstore_items;
 struct PStoreImpl final : IPStore_sat {
     std::atomic<ULONG> ref_{1};
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_IPStore_) {
+        HRESULT err = E_POINTER;
+        const GUID *piid = sat_probe_qi(riid, ppv, &err);
+        if (!piid) return err;
+        if (*piid == IID_IUnknown || *piid == IID_IPStore_) {
             AddRef(); *ppv = static_cast<IPStore_sat *>(this); return S_OK;
         }
         *ppv = nullptr; return E_NOINTERFACE;
