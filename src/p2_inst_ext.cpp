@@ -218,6 +218,18 @@ struct ITaskScheduler_ : tt::IUnknown {
     virtual HRESULT WINAPI IsOfType(const WCHAR *pwszName, const GUID &riid) = 0;
 };
 
+struct IPersist_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *pClassID) = 0;
+};
+
+struct IPersistFile_ : IPersist_ {
+    virtual HRESULT WINAPI IsDirty() = 0;
+    virtual HRESULT WINAPI Load(const WCHAR *pszFileName, DWORD dwMode) = 0;
+    virtual HRESULT WINAPI Save(const WCHAR *pszFileName, BOOL fRemember) = 0;
+    virtual HRESULT WINAPI SaveCompleted(const WCHAR *pszFileName) = 0;
+    virtual HRESULT WINAPI GetCurFile(WCHAR **ppszFileName) = 0;
+};
+
 struct IClassFactory_ : tt::IUnknown {
     virtual HRESULT WINAPI CreateInstance(tt::IUnknown *pUnkOuter, const GUID &riid, void **ppvObject) = 0;
     virtual HRESULT WINAPI LockServer(BOOL fLock) = 0;
@@ -2095,6 +2107,9 @@ struct AtJobRecord {
 
 struct MsTaskRecord {
     u16str name;
+    u16str cur_file;
+    bool dirty = false;
+    bool saved = false;
     u16str app_name;
     u16str params;
     u16str work_dir;
@@ -2117,6 +2132,87 @@ std::map<DWORD, AtJobRecord> at_jobs;
 DWORD next_at_job_id = 1;
 std::map<u16str, std::shared_ptr<MsTaskRecord>> mstask_store;
 std::atomic<LONG> mstask_dll_refs{0};
+
+static u16str mstask_strip_job_ext(const u16str &in)
+{
+    if (in.size() > 4 && ieq_u16(in.substr(in.size() - 4), u".job"))
+        return in.substr(0, in.size() - 4);
+    return in;
+}
+
+static bool mstask_valid_name(const u16str &in)
+{
+    if (in.empty()) return false;
+    for (char16_t c : in) {
+        if (c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' ||
+            c == '"' || c == '<' || c == '>' || c == '|')
+            return false;
+    }
+    size_t dot = in.find_last_of(u'.');
+    if (dot != u16str::npos) {
+        if (dot == 0) return false;
+        if (!ieq_u16(in.substr(dot), u".job")) return false;
+    }
+    return true;
+}
+
+static u16str mstask_canonical_name(const u16str &in)
+{
+    return lower_u16(mstask_strip_job_ext(in));
+}
+
+static u16str mstask_tasks_dir()
+{
+    WCHAR win_dir[260] = {};
+    auto pGwd = lookup_api<UINT (WINAPI *)(WCHAR *, UINT)>("kernel32", "GetWindowsDirectoryW");
+    UINT n = pGwd ? pGwd(win_dir, 260) : 0;
+    u16str dir = n ? u16str((const char16_t *)win_dir, n) : u"C:\\Windows";
+    if (!dir.empty() && dir.back() != u'\\') dir.push_back(u'\\');
+    dir.append(u"Tasks");
+    return dir;
+}
+
+static u16str mstask_job_path(const u16str &name)
+{
+    return mstask_tasks_dir() + u"\\" + mstask_strip_job_ext(name) + u".job";
+}
+
+static bool mstask_file_exists(const u16str &path)
+{
+    auto pGfa = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+    if (!pGfa || path.empty()) return false;
+    return pGfa((const WCHAR *)path.c_str()) != 0xFFFFFFFFu /* INVALID_FILE_ATTRIBUTES */;
+}
+
+static bool mstask_write_job_file(const u16str &path)
+{
+    auto pMkdir = lookup_api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW");
+    auto pCf = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>(
+        "kernel32", "CreateFileW");
+    auto pWf = lookup_api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
+    auto pCh = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    if (!pCf || !pCh || path.empty()) return false;
+    if (pMkdir) {
+        u16str dir = mstask_tasks_dir();
+        pMkdir((const WCHAR *)dir.c_str(), nullptr);
+    }
+    HANDLE h = pCf((const WCHAR *)path.c_str(), 0x40000000u /* GENERIC_WRITE */,
+                   0x3u /* FILE_SHARE_READ|WRITE */, nullptr, 2u /* CREATE_ALWAYS */,
+                   0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+    if (h == (HANDLE)(intptr_t)-1) return false;
+    static const BYTE kJobHdr[4] = { 0x01, 0x05, 0x01, 0x00 };
+    DWORD wr = 0;
+    if (pWf) pWf(h, kJobHdr, sizeof(kJobHdr), &wr, nullptr);
+    pCh(h);
+    return true;
+}
+
+static bool mstask_delete_job_file(const u16str &path)
+{
+    auto pDf = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW");
+    if (!pDf || path.empty()) return false;
+    return pDf((const WCHAR *)path.c_str()) != 0;
+}
 
 static bool is_local_server_name(const WCHAR *srv)
 {
@@ -2291,6 +2387,7 @@ struct MsTaskTriggerImpl final : tt::Com<MsTaskTriggerImpl, ITaskTrigger_> {
         tt::ScopedLock l(mstask_lock);
         if (idx_ >= rec_->triggers.size()) return E_INVALIDARG;
         rec_->triggers[idx_] = *t;
+        rec_->dirty = true;
         return S_OK;
     }
     HRESULT WINAPI GetTrigger(TASK_TRIGGER_ *t) override
@@ -2330,11 +2427,12 @@ struct MsEnumWorkItemsImpl final : tt::Com<MsEnumWorkItemsImpl, IEnumWorkItems_>
 
     HRESULT WINAPI Next(ULONG celt, WCHAR ***rg, ULONG *fetched) override
     {
+        if (celt == 0) return E_INVALIDARG;
         if (!rg || !tt_mem_writable(rg, sizeof(void *))) return E_INVALIDARG;
+        if (celt > 1 && !fetched) return E_INVALIDARG;
         if (fetched && !tt_mem_writable(fetched, sizeof(ULONG))) return E_INVALIDARG;
         *rg = nullptr;
         if (fetched) *fetched = 0;
-        if (celt == 0) return S_OK;
         size_t avail = (pos_ < names_.size()) ? (names_.size() - pos_) : 0;
         size_t take = std::min<size_t>(avail, celt);
         if (take == 0) return S_FALSE;
@@ -2376,12 +2474,93 @@ struct MsEnumWorkItemsImpl final : tt::Com<MsEnumWorkItemsImpl, IEnumWorkItems_>
 TT_GUID(IID_TT_MsTaskInternal_, 0x7a441a01, 0x9931, 0x4410, 0x81, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88);
 
 struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
+    struct PersistFileTearOff final : IPersistFile_ {
+        MsTaskImpl *owner_;
+        explicit PersistFileTearOff(MsTaskImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI GetClassID(GUID *pclsid) override
+        {
+            if (!pclsid || !tt_mem_writable(pclsid, sizeof(GUID))) return E_POINTER;
+            *pclsid = CLSID_CTask_;
+            return S_OK;
+        }
+        HRESULT WINAPI IsDirty() override
+        {
+            tt::ScopedLock l(mstask_lock);
+            return owner_->rec_->dirty ? S_OK : S_FALSE;
+        }
+        HRESULT WINAPI Load(const WCHAR *pszFileName, DWORD) override
+        {
+            u16str w;
+            if (!probe_wstr(pszFileName, w) || w.empty()) return E_INVALIDARG;
+            if (!mstask_file_exists(w)) return (HRESULT)0x80070002u /* ERROR_FILE_NOT_FOUND */;
+            tt::ScopedLock l(mstask_lock);
+            owner_->rec_->cur_file = std::move(w);
+            owner_->rec_->dirty = false;
+            owner_->rec_->saved = true;
+            return S_OK;
+        }
+        HRESULT WINAPI Save(const WCHAR *pszFileName, BOOL fRemember) override
+        {
+            u16str target, key;
+            if (pszFileName) {
+                if (!probe_wstr(pszFileName, target) || target.empty()) return E_INVALIDARG;
+                if (mstask_file_exists(target)) return (HRESULT)0x80070050u /* ERROR_FILE_EXISTS */;
+                if (!mstask_write_job_file(target)) return E_FAIL;
+                tt::ScopedLock l(mstask_lock);
+                if (fRemember) owner_->rec_->cur_file = target;
+                owner_->rec_->dirty = false;
+                owner_->rec_->saved = true;
+                key = mstask_canonical_name(owner_->rec_->name);
+                if (!key.empty()) mstask_store[key] = owner_->rec_;
+                return S_OK;
+            }
+            {
+                tt::ScopedLock l(mstask_lock);
+                target = owner_->rec_->cur_file;
+                key = mstask_canonical_name(owner_->rec_->name);
+            }
+            if (target.empty()) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
+            if (!mstask_write_job_file(target)) return E_FAIL;
+            tt::ScopedLock l(mstask_lock);
+            owner_->rec_->dirty = false;
+            owner_->rec_->saved = true;
+            if (!key.empty()) mstask_store[key] = owner_->rec_;
+            return S_OK;
+        }
+        HRESULT WINAPI SaveCompleted(const WCHAR *) override { return S_OK; }
+        HRESULT WINAPI GetCurFile(WCHAR **ppszFileName) override
+        {
+            if (!ppszFileName || !tt_mem_writable(ppszFileName, sizeof(void *))) return E_POINTER;
+            u16str f;
+            {
+                tt::ScopedLock l(mstask_lock);
+                f = owner_->rec_->cur_file;
+            }
+            *ppszFileName = co_dup_u16(f);
+            return *ppszFileName ? S_OK : E_OUTOFMEMORY;
+        }
+    };
+
     std::shared_ptr<MsTaskRecord> rec_;
+    PersistFileTearOff pf_{ this };
     explicit MsTaskImpl(std::shared_ptr<MsTaskRecord> r) : rec_(std::move(r)) { mstask_dll_refs++; }
     ~MsTaskImpl() { mstask_dll_refs--; }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
-    { return qi(iid, out, { &IID_ITask_, &IID_IScheduledWorkItem_, &IID_TT_MsTaskInternal_ }); }
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p) { *out = nullptr; return E_INVALIDARG; }
+        if (*p == IID_IPersist_ || *p == IID_IPersistFile_) {
+            AddRef();
+            *out = static_cast<IPersistFile_ *>(&pf_);
+            return S_OK;
+        }
+        return qi(iid, out, { &IID_ITask_, &IID_IScheduledWorkItem_, &IID_TT_MsTaskInternal_ });
+    }
 
     HRESULT WINAPI CreateTrigger(WORD *pidx, ITaskTrigger_ **pp) override
     {
@@ -2393,6 +2572,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         def.cbTriggerSize = sizeof(def);
         WORD idx = (WORD)rec_->triggers.size();
         rec_->triggers.push_back(def);
+        rec_->dirty = true;
         *pidx = idx;
         *pp = new MsTaskTriggerImpl(rec_, idx);
         return S_OK;
@@ -2402,6 +2582,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         tt::ScopedLock l(mstask_lock);
         if (idx >= rec_->triggers.size()) return (HRESULT)0x80041309u /* SCHED_E_TRIGGER_NOT_FOUND */;
         rec_->triggers.erase(rec_->triggers.begin() + idx);
+        rec_->dirty = true;
         return S_OK;
     }
     HRESULT WINAPI GetTriggerCount(WORD *cnt) override
@@ -2415,7 +2596,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
         tt::ScopedLock l(mstask_lock);
-        if (idx >= rec_->triggers.size()) return (HRESULT)0x8004130Au;
+        if (idx >= rec_->triggers.size()) return (HRESULT)0x80041309u /* SCHED_E_TRIGGER_NOT_FOUND */;
         *pp = new MsTaskTriggerImpl(rec_, idx);
         return S_OK;
     }
@@ -2442,7 +2623,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         return (HRESULT)0x00041303u /* SCHED_S_TASK_HAS_NOT_RUN */;
     }
     HRESULT WINAPI SetIdleWait(WORD idle, WORD dl) override
-    { tt::ScopedLock l(mstask_lock); rec_->idle_mins = idle; rec_->idle_deadline = dl; return S_OK; }
+    { tt::ScopedLock l(mstask_lock); rec_->idle_mins = idle; rec_->idle_deadline = dl; rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetIdleWait(WORD *idle, WORD *dl) override
     {
         if (!idle || !dl || !tt_mem_writable(idle, sizeof(WORD)) || !tt_mem_writable(dl, sizeof(WORD))) return E_INVALIDARG;
@@ -2473,11 +2654,11 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         return S_OK;
     }
     HRESULT WINAPI SetComment(const WCHAR *s) override
-    { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->comment = w; return S_OK; }
+    { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->comment = w; rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetComment(WCHAR **pp) override
     { if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER; tt::ScopedLock l(mstask_lock); *pp = co_dup_u16(rec_->comment); return *pp ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI SetCreator(const WCHAR *s) override
-    { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->creator = w; return S_OK; }
+    { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->creator = w; rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetCreator(WCHAR **pp) override
     { if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER; tt::ScopedLock l(mstask_lock); *pp = co_dup_u16(rec_->creator); return *pp ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI SetWorkItemData(WORD cb, const BYTE *data) override
@@ -2485,6 +2666,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         if (cb && (!data || !tt_mem_readable(data, cb))) return E_INVALIDARG;
         tt::ScopedLock l(mstask_lock);
         rec_->work_item_data.assign(data, data + cb);
+        rec_->dirty = true;
         return S_OK;
     }
     HRESULT WINAPI GetWorkItemData(WORD *pcb, BYTE **pp) override
@@ -2499,34 +2681,34 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         *pp = b;
         return S_OK;
     }
-    HRESULT WINAPI SetErrorRetryCount(WORD n) override { tt::ScopedLock l(mstask_lock); rec_->retry_count = n; return S_OK; }
+    HRESULT WINAPI SetErrorRetryCount(WORD n) override { tt::ScopedLock l(mstask_lock); rec_->retry_count = n; rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetErrorRetryCount(WORD *n) override { if (!n || !tt_mem_writable(n, sizeof(WORD))) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); *n = rec_->retry_count; return S_OK; }
-    HRESULT WINAPI SetErrorRetryInterval(WORD n) override { tt::ScopedLock l(mstask_lock); rec_->retry_interval = n; return S_OK; }
+    HRESULT WINAPI SetErrorRetryInterval(WORD n) override { tt::ScopedLock l(mstask_lock); rec_->retry_interval = n; rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetErrorRetryInterval(WORD *n) override { if (!n || !tt_mem_writable(n, sizeof(WORD))) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); *n = rec_->retry_interval; return S_OK; }
-    HRESULT WINAPI SetFlags(DWORD f) override { tt::ScopedLock l(mstask_lock); rec_->flags = f; return S_OK; }
+    HRESULT WINAPI SetFlags(DWORD f) override { tt::ScopedLock l(mstask_lock); rec_->flags = f; rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetFlags(DWORD *f) override { if (!f || !tt_mem_writable(f, sizeof(DWORD))) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); *f = rec_->flags; return S_OK; }
     HRESULT WINAPI SetAccountInformation(const WCHAR *acct, const WCHAR *pwd) override
-    { (void)pwd; u16str w; if (acct && !probe_wstr(acct, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->account = w; return S_OK; }
+    { (void)pwd; u16str w; if (acct && !probe_wstr(acct, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->account = w; rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetAccountInformation(WCHAR **pp) override
     { if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER; tt::ScopedLock l(mstask_lock); *pp = co_dup_u16(rec_->account); return *pp ? S_OK : E_OUTOFMEMORY; }
 
     HRESULT WINAPI SetApplicationName(const WCHAR *s) override
-    { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->app_name = w; return S_OK; }
+    { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->app_name = w; rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetApplicationName(WCHAR **pp) override
     { if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER; tt::ScopedLock l(mstask_lock); *pp = co_dup_u16(rec_->app_name); return *pp ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI SetParameters(const WCHAR *s) override
-    { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->params = w; return S_OK; }
+    { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->params = w; rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetParameters(WCHAR **pp) override
     { if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER; tt::ScopedLock l(mstask_lock); *pp = co_dup_u16(rec_->params); return *pp ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI SetWorkingDirectory(const WCHAR *s) override
-    { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->work_dir = w; return S_OK; }
+    { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->work_dir = w; rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetWorkingDirectory(WCHAR **pp) override
     { if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER; tt::ScopedLock l(mstask_lock); *pp = co_dup_u16(rec_->work_dir); return *pp ? S_OK : E_OUTOFMEMORY; }
-    HRESULT WINAPI SetPriority(DWORD p) override { tt::ScopedLock l(mstask_lock); rec_->priority = p; return S_OK; }
+    HRESULT WINAPI SetPriority(DWORD p) override { tt::ScopedLock l(mstask_lock); rec_->priority = p; rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetPriority(DWORD *p) override { if (!p || !tt_mem_writable(p, sizeof(DWORD))) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); *p = rec_->priority; return S_OK; }
-    HRESULT WINAPI SetTaskFlags(DWORD f) override { tt::ScopedLock l(mstask_lock); rec_->task_flags = f; return S_OK; }
+    HRESULT WINAPI SetTaskFlags(DWORD f) override { tt::ScopedLock l(mstask_lock); rec_->task_flags = f; rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetTaskFlags(DWORD *f) override { if (!f || !tt_mem_writable(f, sizeof(DWORD))) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); *f = rec_->task_flags; return S_OK; }
-    HRESULT WINAPI SetMaxRunTime(DWORD ms) override { tt::ScopedLock l(mstask_lock); rec_->max_run_time = ms; return S_OK; }
+    HRESULT WINAPI SetMaxRunTime(DWORD ms) override { tt::ScopedLock l(mstask_lock); rec_->max_run_time = ms; rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetMaxRunTime(DWORD *ms) override { if (!ms || !tt_mem_writable(ms, sizeof(DWORD))) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); *ms = rec_->max_run_time; return S_OK; }
 };
 
@@ -2534,14 +2716,6 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
     u16str computer_;
     MsTaskSchedulerImpl() { mstask_dll_refs++; }
     ~MsTaskSchedulerImpl() { mstask_dll_refs--; }
-
-    static u16str canonical_task_name(const u16str &in)
-    {
-        u16str n = lower_u16(in);
-        if (n.size() > 4 && n.compare(n.size() - 4, 4, u".job") == 0)
-            n.resize(n.size() - 4);
-        return n;
-    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     { return qi(iid, out, { &IID_ITaskScheduler_ }); }
@@ -2580,27 +2754,47 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
     }
     HRESULT WINAPI Enum(IEnumWorkItems_ **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
         std::vector<u16str> names;
         {
             tt::ScopedLock l(mstask_lock);
-            for (const auto &kv : mstask_store) names.push_back(kv.second->name);
+            for (auto it = mstask_store.begin(); it != mstask_store.end(); ) {
+                if (!it->second->cur_file.empty() && !mstask_file_exists(it->second->cur_file)) {
+                    it = mstask_store.erase(it);
+                } else {
+                    names.push_back(it->second->name);
+                    ++it;
+                }
+            }
         }
         *pp = new MsEnumWorkItemsImpl(std::move(names));
         return S_OK;
     }
     HRESULT WINAPI Activate(const WCHAR *name, const GUID &riid, tt::IUnknown **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-        *pp = nullptr;
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
         u16str w;
-        if (!probe_wstr(name, w) || w.empty()) return E_INVALIDARG;
+        if (!probe_wstr(name, w) || !mstask_valid_name(w)) return E_INVALIDARG;
+        u16str key = mstask_canonical_name(w);
+        u16str path = mstask_job_path(w);
+        if (!mstask_file_exists(path)) {
+            tt::ScopedLock l(mstask_lock);
+            mstask_store.erase(key);
+            return (HRESULT)0x80070002u /* ERROR_FILE_NOT_FOUND */;
+        }
         std::shared_ptr<MsTaskRecord> rec;
         {
             tt::ScopedLock l(mstask_lock);
-            auto it = mstask_store.find(canonical_task_name(w));
-            if (it == mstask_store.end()) return (HRESULT)0x80070002u /* ERROR_FILE_NOT_FOUND */;
-            rec = it->second;
+            auto it = mstask_store.find(key);
+            if (it != mstask_store.end()) {
+                rec = it->second;
+            } else {
+                rec = std::make_shared<MsTaskRecord>();
+                rec->name = mstask_strip_job_ext(w);
+                rec->cur_file = path;
+                rec->saved = true;
+                mstask_store[key] = rec;
+            }
         }
         auto *t = new MsTaskImpl(std::move(rec));
         HRESULT hr = t->QueryInterface(riid, (void **)pp);
@@ -2610,29 +2804,43 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
     HRESULT WINAPI Delete(const WCHAR *name) override
     {
         u16str w;
-        if (!probe_wstr(name, w) || w.empty()) return E_INVALIDARG;
-        tt::ScopedLock l(mstask_lock);
-        auto it = mstask_store.find(canonical_task_name(w));
-        if (it == mstask_store.end()) return (HRESULT)0x80070002u;
-        mstask_store.erase(it);
+        if (!probe_wstr(name, w) || !mstask_valid_name(w)) return E_INVALIDARG;
+        u16str key = mstask_canonical_name(w);
+        u16str path = mstask_job_path(w);
+        bool had_mem = false;
+        {
+            tt::ScopedLock l(mstask_lock);
+            auto it = mstask_store.find(key);
+            if (it != mstask_store.end()) {
+                mstask_store.erase(it);
+                had_mem = true;
+            }
+        }
+        bool had_disk = mstask_delete_job_file(path);
+        if (!had_mem && !had_disk) return (HRESULT)0x80070002u /* ERROR_FILE_NOT_FOUND */;
         return S_OK;
     }
     HRESULT WINAPI NewWorkItem(const WCHAR *name, const GUID &rclsid, const GUID &riid, tt::IUnknown **pp) override
     {
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
         *pp = nullptr;
         u16str w;
-        if (!probe_wstr(name, w) || w.empty()) return E_INVALIDARG;
-        if (!(rclsid == CLSID_CTask_)) return (HRESULT)0x80040111u /* CLASS_E_CLASSNOTAVAILABLE */;
-        u16str key = canonical_task_name(w);
-        std::shared_ptr<MsTaskRecord> rec;
+        if (!probe_wstr(name, w) || !mstask_valid_name(w)) return E_INVALIDARG;
+        const GUID *pc = tt_refiid_ptr(rclsid);
+        if (!pc) return E_INVALIDARG;
+        if (!(*pc == CLSID_CTask_)) return (HRESULT)0x80040111u /* CLASS_E_CLASSNOTAVAILABLE */;
+        u16str key = mstask_canonical_name(w);
+        u16str path = mstask_job_path(w);
+        if (mstask_file_exists(path)) return (HRESULT)0x80070050u /* ERROR_FILE_EXISTS */;
         {
             tt::ScopedLock l(mstask_lock);
-            if (mstask_store.count(key)) return (HRESULT)0x80070050u /* ERROR_FILE_EXISTS */;
-            rec = std::make_shared<MsTaskRecord>();
-            rec->name = w;
-            mstask_store[key] = rec;
+            mstask_store.erase(key);
         }
+        auto rec = std::make_shared<MsTaskRecord>();
+        rec->name = mstask_strip_job_ext(w);
+        rec->cur_file = std::move(path);
+        rec->dirty = false;
+        rec->saved = false;
         auto *t = new MsTaskImpl(std::move(rec));
         HRESULT hr = t->QueryInterface(riid, (void **)pp);
         t->Release();
@@ -2641,27 +2849,34 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
     HRESULT WINAPI AddWorkItem(const WCHAR *name, IScheduledWorkItem_ *item) override
     {
         u16str w;
-        if (!probe_wstr(name, w) || w.empty() || !item) return E_INVALIDARG;
+        if (!probe_wstr(name, w) || !mstask_valid_name(w) || !item) return E_INVALIDARG;
         void *raw = nullptr;
         if (failed_hr(item->QueryInterface(IID_TT_MsTaskInternal_, &raw)) || !raw)
             return E_INVALIDARG;
         auto *ti = static_cast<MsTaskImpl *>(raw);
         std::shared_ptr<MsTaskRecord> rec = ti->rec_;
         ti->Release();
-        u16str key = canonical_task_name(w);
+        u16str key = mstask_canonical_name(w);
+        u16str path = mstask_job_path(w);
+        if (mstask_file_exists(path)) return (HRESULT)0x80070050u /* ERROR_FILE_EXISTS */;
+        if (!mstask_write_job_file(path)) return E_FAIL;
         tt::ScopedLock l(mstask_lock);
-        if (mstask_store.count(key)) return (HRESULT)0x80070050u;
-        rec->name = w;
+        rec->name = mstask_strip_job_ext(w);
+        rec->cur_file = std::move(path);
+        rec->dirty = false;
+        rec->saved = true;
         mstask_store[key] = std::move(rec);
         return S_OK;
     }
     HRESULT WINAPI IsOfType(const WCHAR *name, const GUID &riid) override
     {
         u16str w;
-        if (!probe_wstr(name, w) || w.empty()) return E_INVALIDARG;
-        tt::ScopedLock l(mstask_lock);
-        if (!mstask_store.count(canonical_task_name(w))) return (HRESULT)0x80070002u;
-        return (riid == IID_ITask_ || riid == IID_IScheduledWorkItem_ || riid == IID_IUnknown) ? S_OK : S_FALSE;
+        if (!probe_wstr(name, w) || !mstask_valid_name(w)) return E_INVALIDARG;
+        const GUID *pr = tt_refiid_ptr(riid);
+        if (!pr) return E_INVALIDARG;
+        u16str path = mstask_job_path(w);
+        if (!mstask_file_exists(path)) return (HRESULT)0x80070002u;
+        return (*pr == IID_ITask_ || *pr == IID_IScheduledWorkItem_ || *pr == IID_IUnknown) ? S_OK : S_FALSE;
     }
 };
 
