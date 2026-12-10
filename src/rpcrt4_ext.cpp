@@ -292,7 +292,7 @@ static WINAPI LONG tt_RpcAsyncCompleteCall(RPC_ASYNC_STATE_ *as, void *reply)
     LONG st = (LONG)as->Reserved[1];
     if (st == (LONG)RPC_S_ASYNC_CALL_PENDING_) return RPC_S_ASYNC_CALL_PENDING_;
     if (reply) {
-        size_t rsz = (as->Reserved[2] == (LONG_PTR)sizeof(DWORD)) ? sizeof(DWORD) : sizeof(LONG_PTR);
+        size_t rsz = (as->Reserved[2] == (LONG_PTR)sizeof(LONG_PTR)) ? sizeof(LONG_PTR) : sizeof(DWORD);
         if (!tt_mem_writable(reply, rsz)) return RPC_S_INVALID_ARG;
         if (rsz == sizeof(DWORD)) {
             DWORD v = (DWORD)as->Reserved[0];
