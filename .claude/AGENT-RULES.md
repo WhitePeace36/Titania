@@ -13,9 +13,8 @@ Workflow
   refresh it with `gen/missing/update.sh` periodically when substantial changes accumulate (not after every single task).
 - Build: only the coordinator builds, x64 and i386 together, about every 2 hours, with all ready branches (maintainer,
   2026-12-10). Implementation agents do not build; compiling a single changed file as a check is fine, linking is not.
-- Who tests: the coordinator, after that build. Implementation agents write tests and list what to run at the next
-  build; they run tests themselves only where the roadmap needs it (Wine's units of their topic, existing binary).
-  This replaces "run the affected tests" in CLAUDE.md and below for them.
+- Who tests: every agent must run the tests its change affects, with a binary that contains the change (the
+  coordinator hands it over after the build), only those, and must fix every issue that comes up (maintainer, 2026-12-10).
 - Tests: only the affected ones (`make check-affected QUIET=1` or `make check QUIET=1 TITANIA_TEST_ONLY='<regex>'`),
   sandboxed in `bwrap` for any potentially destructive tests (and any Titania run). Edge cases: exact end of
   buffers/streams, struct sizes/ABI, NULL/invalid args, extreme values, i386.
