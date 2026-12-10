@@ -12,6 +12,7 @@
 #include "com_moniker.h"
 #include "orpc.h"
 #include "istream.h"
+#include "nls.h"
 #include <initializer_list>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -1181,7 +1182,7 @@ static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID
     *out = NULL;
     if (!name) return E_INVALIDARG;
     std::u16string n((const char16_t *)name);
-    auto starts = [&](const char16_t *p) { size_t l = std::char_traits<char16_t>::length(p); if (n.size() < l) return false; for (size_t i = 0; i < l; i++) if (towlower(n[i]) != towlower(p[i])) return false; return true; };
+    auto starts = [&](const char16_t *p) { size_t l = std::char_traits<char16_t>::length(p); if (n.size() < l) return false; for (size_t i = 0; i < l; i++) if (tt_upcase16_hot(n[i]) != tt_upcase16_hot(p[i])) return false; return true; };
     if (starts(u"Elevation:")) {
         size_t bang = n.find(u'!');
         if (bang == std::u16string::npos) return (LONG)0x800401E4 /* MK_E_SYNTAX */;

@@ -1,5 +1,6 @@
 /* user32_display.cpp: monitors and display modes, QueryDisplayConfig, DPI and metrics (split from user32.cpp) */
 #include "user32_internal.h"
+#include "nls.h"
 extern int tt_mouse_buttons_swapped;
 
 /* ------------------------------------------------------------------ monitors & display modes */

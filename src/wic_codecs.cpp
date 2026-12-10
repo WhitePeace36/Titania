@@ -9,6 +9,7 @@
  * decodes straight into the caller's buffer.
  */
 #include "wic.h"
+#include "nls.h"
 #include <png.h>
 #include <setjmp.h>
 #include <dlfcn.h>
@@ -47,7 +48,7 @@ public:
         if (!n) return nullptr;
         for (auto &p : props) {
             const char16_t *a = p.name.c_str(); const WCHAR *b = n;
-            while (*a && towlower(*a) == towlower(*b)) { a++; b++; }
+            while (*a && tt_upcase16_hot(*a) == tt_upcase16_hot(*b)) { a++; b++; }
             if (!*a && !*b) return &p;
         }
         return nullptr;

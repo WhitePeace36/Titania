@@ -6,6 +6,7 @@
  * Values the API hands out are CoTaskMem copies (PropVariantClear frees them).
  */
 #include "wic.h"
+#include "nls.h"
 #include <algorithm>
 #include <wctype.h>
 
@@ -152,7 +153,7 @@ PROPVARIANT wic_pv_unknown(tt::IUnknown *u) { PROPVARIANT p; memset(&p, 0, sizeo
 static int wcsicmp_(const WCHAR *a, const WCHAR *b)
 {
     for (;; a++, b++) {
-        WCHAR x = (WCHAR)towlower(*a), y = (WCHAR)towlower(*b);
+        WCHAR x = tt_upcase16_hot(*a), y = tt_upcase16_hot(*b);
         if (x != y) return x - y;
         if (!x) return 0;
     }

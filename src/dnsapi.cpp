@@ -8,6 +8,7 @@
 #include "titania.h"
 #include "fingerprint.h"
 #include "iphlpapi_shared.h"
+#include "nls.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <resolv.h>
@@ -590,7 +591,7 @@ DWORD validate(const char16_t *name, int format)
     }
     return 0;   /* unknown formats: Windows accepts */
 }
-char16_t fold(char16_t c) { return c >= 'a' && c <= 'z' ? (char16_t)(c - 32) : c < 128 ? c : (char16_t)towupper(c); }
+char16_t fold(char16_t c) { return c >= 'a' && c <= 'z' ? (char16_t)(c - 32) : c < 128 ? c : (char16_t)tt_upcase16_hot(c); }
 bool name_eq(const char16_t *a, const char16_t *b)
 {
     if (!a && !b) return true;

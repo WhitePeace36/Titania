@@ -26,6 +26,7 @@
 #include "gdi_internal.h"
 #include "display.h"
 #include "user.h"
+#include "nls.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -219,7 +220,7 @@ bool ieq_u16_w(const std::u16string &a, const WCHAR *b)
     while (alen > 0 && a[alen - 1] == 0) alen--;
     size_t i = 0;
     for (; i < alen && b[i]; i++) {
-        if (towupper((wint_t)a[i]) != towupper((wint_t)b[i])) return false;
+        if (tt_upcase16_hot(a[i]) != tt_upcase16_hot(b[i])) return false;
     }
     return i == alen && b[i] == 0;
 }
