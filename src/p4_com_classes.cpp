@@ -4365,8 +4365,9 @@ public:
     HRESULT WINAPI put_hWnd(COMPATIBLE_LONG_ h) override { __atomic_store_n(&hwnd_, h, __ATOMIC_RELEASE); return S_OK; }
     HRESULT WINAPI PromptNew(IDispatch **pp) override
     {
-        if (pp && !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-        if (pp) *pp = nullptr;
+        if (!pp) return E_INVALIDARG;
+        if (!tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        *pp = nullptr;
         return (HRESULT)0x80040E4E; /* DB_E_CANCELED */
     }
     HRESULT WINAPI PromptEdit(IDispatch **, VARIANT_BOOL *pb) override
@@ -6957,8 +6958,7 @@ public:
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
-        const GUID *piid = tt_refiid_ptr(*riid);
-        if (*piid == IID_IUnknown || *piid == IID_ITypeInfo_) {
+        if (*riid == IID_IUnknown || *riid == IID_ITypeInfo_) {
             AddRef(); *out = static_cast<ITypeInfo *>(this); return S_OK;
         }
         return E_NOINTERFACE;
@@ -7626,8 +7626,7 @@ public:
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
-        const GUID *piid = tt_refiid_ptr(*riid);
-        if (*piid == IID_IUnknown || *piid == IID_IEnumVARIANT_) {
+        if (*riid == IID_IUnknown || *riid == IID_IEnumVARIANT_) {
             AddRef(); *out = static_cast<IEnumVARIANT_ *>(this); return S_OK;
         }
         return E_NOINTERFACE;
@@ -9081,8 +9080,7 @@ public:
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
-        const GUID *piid = tt_refiid_ptr(*riid);
-        if (*piid == IID_IUnknown || *piid == IID_ISpEventSink_ || *piid == IID_ISpTTSEngineSite_) {
+        if (*riid == IID_IUnknown || *riid == IID_ISpEventSink_ || *riid == IID_ISpTTSEngineSite_) {
             AddRef(); *out = static_cast<ISpTTSEngineSite_ *>(this); return S_OK;
         }
         return E_NOINTERFACE;

@@ -689,14 +689,14 @@ static HRESULT bytes_to_safearray_variant(const std::vector<uint8_t> &data, VARI
 }
 
 /* Safe QueryInterface helper checking writability of out */
-static HRESULT safe_qi_single(IUnknown *self, const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
+static HRESULT safe_qi_single(IUnknown *self, const GUID *piid, void **out, std::initializer_list<const GUID *> iids)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-    if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
     *out = nullptr;
-    bool match = (iid == IID_IUnknown);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    bool match = (*piid == IID_IUnknown);
     for (const GUID *g : iids) {
-        if (iid == *g) { match = true; break; }
+        if (*piid == *g) { match = true; break; }
     }
     if (!match) return E_NOINTERFACE;
     self->AddRef();
@@ -756,7 +756,7 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, iid, out, { &IID_IEnumVARIANT_ });
+        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IEnumVARIANT_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -864,7 +864,7 @@ class DirectDrawFactoryObj final : public IDirectDrawFactory_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, iid, out, { &IID_IDirectDrawFactory_ });
+        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDirectDrawFactory_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -1150,7 +1150,7 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, iid, out, { &IID_IDispatch_, &IID_IWinHttpRequest_ });
+        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispatch_, &IID_IWinHttpRequest_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -2055,7 +2055,7 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, iid, out, { &IID_IDirectPlay8ThreadPool_ });
+        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDirectPlay8ThreadPool_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -2217,12 +2217,11 @@ class SimpleXmlTypeInfoObj final : public ITypeInfo {
     GUID iid_;
     const XmlTypeInfoMember *members_;
     size_t count_;
-    std::u16string mops_;
 public:
     SimpleXmlTypeInfoObj(const GUID &iid, const XmlTypeInfoMember *m, size_t c) : iid_(iid), members_(m), count_(c) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, iid, out, { &IID_ITypeInfo_ });
+        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_ITypeInfo_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -2270,16 +2269,7 @@ public:
     HRESULT WINAPI GetRefTypeInfo(HREFTYPE, ITypeInfo **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI AddressOfMember(MEMBERID, int, void **) override { return E_NOTIMPL; }
     HRESULT WINAPI CreateInstance(IUnknown *, const GUID &, void **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetMops(MEMBERID, BSTR *p) override
-    {
-        if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_INVALIDARG;
-        if (!mops_.empty()) {
-            *p = alloc_bstr_u16(mops_);
-            return *p ? S_OK : E_OUTOFMEMORY;
-        }
-        *p = nullptr;
-        return S_OK;
-    }
+    HRESULT WINAPI GetMops(MEMBERID, BSTR *p) override { if (p && tt_mem_writable(p, sizeof(BSTR))) *p = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI GetContainingTypeLib(ITypeLib **p, UINT *) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
     void WINAPI ReleaseTypeAttr(TYPEATTR *p) override { delete p; }
     void WINAPI ReleaseFuncDesc(FUNCDESC *) override {}
@@ -2312,7 +2302,7 @@ public:
     XmlAttrObj(std::u16string name, std::u16string val) : name_(std::move(name)), val_(std::move(val)) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, iid, out, { &IID_IDispatch_, &IID_IXMLAttribute_ });
+        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispatch_, &IID_IXMLAttribute_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -2375,9 +2365,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        *out = nullptr;
         if (*piid == IID_IUnknown || *piid == IID_IDispatch_ || *piid == IID_IXMLElementCollection_) {
             AddRef(); *out = static_cast<IXMLElementCollection_ *>(this); return S_OK;
         }
@@ -2593,9 +2583,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        *out = nullptr;
         if (*piid == IID_IUnknown || *piid == IID_IDispatch_ || *piid == IID_IXMLElement_ || *piid == IID_XmlElemObj_Private_) {
             AddRef(); *out = static_cast<IXMLElement_ *>(this); return S_OK;
         }
@@ -2879,7 +2869,7 @@ public:
     ~XmlAttrCollectionObj() { elem_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, iid, out, { &IID_IDispatch_, &IID_IXMLElementCollection_ });
+        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispatch_, &IID_IXMLElementCollection_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -3262,9 +3252,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        *out = nullptr;
         if (*piid == IID_IUnknown || *piid == IID_IDispatch_ || *piid == IID_IXMLDocument_) {
             AddRef();
             *out = static_cast<IXMLDocument_ *>(this);
@@ -3492,7 +3482,7 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, iid, out, { &IID_IDispatch_, &CLSID_MsiInstaller_ });
+        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispatch_, &CLSID_MsiInstaller_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -3604,7 +3594,7 @@ public:
     explicit MsiServerObj(const GUID &iid) : primary_iid_(iid) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, iid, out, { &primary_iid_ });
+        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &primary_iid_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -3659,7 +3649,7 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, iid, out, { &IID_IDispatch_, &IID_IADsDNWithBinary_ });
+        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispatch_, &IID_IADsDNWithBinary_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -3767,7 +3757,7 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, iid, out, { &IID_IDispatch_, &IID_IADsDNWithString_ });
+        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispatch_, &IID_IADsDNWithString_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -3975,7 +3965,7 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, iid, out, { &IID_IDispatch_, &IID_IADsPathname_ });
+        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispatch_, &IID_IADsPathname_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -4340,7 +4330,7 @@ class ADSystemInfoObj final : public IADsADSystemInfo_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, iid, out, { &IID_IDispatch_, &IID_IADsADSystemInfo_ });
+        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispatch_, &IID_IADsADSystemInfo_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -4673,7 +4663,7 @@ class LdapParseObj final : public IParseDisplayName_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, iid, out, { &IID_IParseDisplayName_ });
+        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IParseDisplayName_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -4818,7 +4808,7 @@ class PackagerMonikerObj final : public IMoniker_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, iid, out, { &IID_IPersist_, &IID_IPersistStream_, &IID_IMoniker_ });
+        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IPersist_, &IID_IPersistStream_, &IID_IMoniker_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -5065,9 +5055,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        *out = nullptr;
         if (*piid == IID_IUnknown || *piid == IID_IOleObject_) {
             AddRef(); *out = static_cast<IOleObject_ *>(this); return S_OK;
         }
@@ -5184,7 +5174,7 @@ class OleAutPSFactoryObj final : public IPSFactoryBuffer_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, iid, out, { &IID_IPSFactoryBuffer_ });
+        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IPSFactoryBuffer_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -5262,7 +5252,7 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, iid, out, { &IID_IHolder_ });
+        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IHolder_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -5376,7 +5366,7 @@ class DispenserManagerObj final : public IDispenserManager_ {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, iid, out, { &IID_IDispenserManager_ });
+        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispenserManager_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -5827,7 +5817,7 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, iid, out, { &IID_IDispatch_, &IID_ISharedProperty_ });
+        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispatch_, &IID_ISharedProperty_ });
     }
     void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -5906,7 +5896,7 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, iid, out, { &IID_IDispatch_, &IID_ISharedPropertyGroup_ });
+        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispatch_, &IID_ISharedPropertyGroup_ });
     }
     void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -6075,7 +6065,7 @@ class SharedPropertyGroupManagerObj final : public ISharedPropertyGroupManager_ 
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return safe_qi_single(this, iid, out, { &IID_IDispatch_, &IID_ISharedPropertyGroupManager_ });
+        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispatch_, &IID_ISharedPropertyGroupManager_ });
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
@@ -6415,9 +6405,9 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        *out = nullptr;
         if (*piid == IID_IUnknown || *piid == IID_IOleObject_) {
             AddRef(); *out = static_cast<IOleObject_ *>(this); return S_OK;
         }
