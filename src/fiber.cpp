@@ -11,6 +11,7 @@
  */
 #include "titania.h"
 #include <sys/mman.h>
+#include <vector>
 
 #ifdef __x86_64__
 #define TEB_FiberData    0x020
@@ -32,9 +33,65 @@ struct tt_fiber {
     void (WINAPI *proc)(void *);
     void **fls;                   /* FLS values while not running */
     void *actctx;                 /* its stack of activation contexts (actctx.cpp); a converted thread's: set while not running */
+    tt_thread *orig_thread;       /* for a converted thread (alloc_size == 0): its creating thread while still bound */
+    uint32_t *park_futex;         /* non-NULL if orig_thread exited off-stack and waits for DeleteFiber */
     uint32_t magic;
 };
 constexpr uint32_t FIBER_MAGIC = 0x52424946;   /* "FIBR" */
+
+static pthread_mutex_t conv_fiber_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<tt_fiber *> conv_fibers;
+static uint32_t conv_fiber_count = 0;
+
+static void conv_fiber_register(tt_fiber *f, tt_thread *t)
+{
+    pthread_mutex_lock(&conv_fiber_lock);
+    f->orig_thread = t;
+    conv_fibers.push_back(f);
+    __atomic_store_n(&conv_fiber_count, (uint32_t)conv_fibers.size(), __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&conv_fiber_lock);
+}
+static void conv_fiber_unregister(tt_fiber *f)
+{
+    if (!__atomic_load_n(&conv_fiber_count, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&conv_fiber_lock);
+    for (size_t i = 0; i < conv_fibers.size(); i++) {
+        if (conv_fibers[i] == f) {
+            conv_fibers[i] = conv_fibers.back();
+            conv_fibers.pop_back();
+            break;
+        }
+    }
+    f->orig_thread = nullptr;
+    __atomic_store_n(&conv_fiber_count, (uint32_t)conv_fibers.size(), __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&conv_fiber_lock);
+}
+/* Called by ExitThread: if thread t converted itself to a fiber and is now exiting on a DIFFERENT
+ * fiber's stack, t's original pthread stack still holds the suspended converted-thread fiber.
+ * Return a park futex so ExitThread finishes cleanup off-stack and waits until DeleteFiber releases it. */
+extern "C" uint32_t *tt_fiber_thread_exiting_off_stack(tt_thread *t, uintptr_t cur_sp)
+{
+    if (!__atomic_load_n(&conv_fiber_count, __ATOMIC_ACQUIRE)) return nullptr;
+    pthread_mutex_lock(&conv_fiber_lock);
+    uint32_t *futex = nullptr;
+    for (size_t i = 0; i < conv_fibers.size(); i++) {
+        tt_fiber *f = conv_fibers[i];
+        if (f->orig_thread == t) {
+            uintptr_t lo = (uintptr_t)f->dealloc, hi = (uintptr_t)f->stack_base;
+            if (cur_sp < lo || cur_sp >= hi) {
+                futex = (uint32_t *)calloc(1, sizeof(uint32_t));
+                f->park_futex = futex;
+                f->orig_thread = nullptr;
+                conv_fibers[i] = conv_fibers.back();
+                conv_fibers.pop_back();
+                __atomic_store_n(&conv_fiber_count, (uint32_t)conv_fibers.size(), __ATOMIC_RELEASE);
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&conv_fiber_lock);
+    return futex;
+}
 
 extern "C" void tt_fiber_switch(void **save_rsp, void *new_rsp);
 extern "C" void tt_fiber_trampoline(void);
@@ -143,6 +200,7 @@ static WINAPI void *tt_ConvertThreadToFiberEx(void *param, DWORD flags)
     f->param = param; f->magic = FIBER_MAGIC;
     f->stack_base = TEB_FIELD(void *, TEB_StackBase); f->stack_limit = TEB_FIELD(void *, TEB_StackLimit);
     f->dealloc = TEB_FIELD(void *, TEB_DeallocationStack);
+    conv_fiber_register(f, tt_current());
     TEB_FIELD(tt_fiber *, TEB_FiberData) = f;
     TEB_FIELD(BYTE, TEB_SameTebFlags) |= 4;
     return f;
@@ -154,7 +212,12 @@ static WINAPI BOOL tt_ConvertFiberToThread(void)
     if (!f) { tt_set_last_error(1281 /* ERROR_ALREADY_THREAD */); return FALSE; }
     TEB_FIELD(BYTE, TEB_SameTebFlags) &= (BYTE)~4;
     TEB_FIELD(void *, TEB_FiberData) = NULL;
-    if (!f->alloc_size) free(f);   /* a fiber created by CreateFiber stays until DeleteFiber */
+    if (!f->alloc_size) {
+        conv_fiber_unregister(f);
+        uint32_t *pf = f->park_futex;
+        free(f);   /* a fiber created by CreateFiber stays until DeleteFiber */
+        if (pf) { __atomic_store_n(pf, 1, __ATOMIC_RELEASE); tt_futex_wake(pf, 1); }
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_IsThreadAFiber(void) { return current() != NULL; }
@@ -275,11 +338,17 @@ static WINAPI void tt_DeleteFiber(void *fiber)
     if (f->fls) tt_fls_destroy(f->fls);   /* FLS callbacks run for the deleted fiber's values */
     tt::kill_magic(f->magic);
     tt_pe_stack_gone(f->stack_limit, f->stack_base);   /* SetThreadContexts pending on its stack (process.cpp) */
+    uint32_t *pf = f->park_futex;
+    if (!f->alloc_size) conv_fiber_unregister(f);
     if (f->alloc_size) {   /* (a converted thread's activation contexts are in that thread) */
         tt_actctx_fiber_free(f->actctx);
         munmap(f->dealloc, f->alloc_size);
+    } else if (pf && f->actctx) {
+        /* Creator thread already exited off-stack; this fiber owns its activation context stack now. */
+        tt_actctx_fiber_free(f->actctx);
     }
     free(f);
+    if (pf) { __atomic_store_n(pf, 1, __ATOMIC_RELEASE); tt_futex_wake(pf, 1); }
 }
 
 TT_EXPORTS("kernel32", fibers,

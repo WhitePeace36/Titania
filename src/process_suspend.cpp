@@ -2033,6 +2033,8 @@ static void __attribute__((noreturn)) main_thread_exit(tt_thread *t, DWORD code)
     for (;;) pause();   /* main() joins this pthread: it never returns */
 }
 extern "C" void tt_wait_cancel(tt_thread *t);   /* src/sync.cpp */
+extern "C" uint32_t *tt_fiber_thread_exiting_off_stack(tt_thread *t, uintptr_t cur_sp);
+extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t, DWORD code, uint32_t *park_futex);
 WINAPI void __attribute__((noreturn)) tt_process::tt_ExitThread(DWORD code)
 {
     tt_thread *t = tt_current();
@@ -2041,7 +2043,11 @@ WINAPI void __attribute__((noreturn)) tt_process::tt_ExitThread(DWORD code)
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* from an APC or hook inside a Winsock call: no destructor runs */
     if (t->sio & 3) tt_sio_drop(t);   /* the same for a synchronous I/O wait's mark (tt::SyncIo) */
     if (__atomic_load_n(&t->wait_q, __ATOMIC_RELAXED)) tt_wait_cancel(t);   /* from WndProc inside MsgWaitForMultipleObjects: unlink stack wait blocks before siglongjmp */
-    if (t->exit_jmp) tt_real_siglongjmp(*(sigjmp_buf *)t->exit_jmp, 1);
+    if (t->exit_jmp) {
+        if (uint32_t *park = tt_fiber_thread_exiting_off_stack(t, (uintptr_t)__builtin_frame_address(0)))
+            tt_thread_exit_off_stack(t, code, park);
+        tt_real_siglongjmp(*(sigjmp_buf *)t->exit_jmp, 1);
+    }
     if (t == main_thread) main_thread_exit(t, code);
     tt_exit_process((int)code);   /* a host thread that was given a TEB */
 }

@@ -995,7 +995,8 @@ static void *thread_trampoline(void *p)
     DWORD code = 0;
     if (st != START_KILLED) {
         t->exit_jmp = &jb;
-        if (!sigsetjmp(jb, 0)) {
+        int jret = sigsetjmp(jb, 0);
+        if (!jret) {
             /* Always run thread initialisation below init_sp (as Windows' LdrInitializeThunk runs below the initial
              * context's Rsp): preserves anything placed above init_sp on suspended threads and keeps init_sp strictly
              * above tt_instr_kiuser_call's frame on every thread. */
@@ -1022,6 +1023,12 @@ static void *thread_trampoline(void *p)
                 if (t->crt_kind == 2) { tt_crt_close_own(t); code = 0; }
                 tt_crt_thread_module_release(t);
             }
+        } else if (jret == 2) {
+            /* Thread exited off-stack because its original pthread stack belonged to a live converted-thread
+             * fiber; cleanup already ran and DeleteFiber has now released the stack. */
+            tt_stack_guard_disarm(t);
+            reap_threads(t);
+            return NULL;
         } else {
             extern void tt_syscall_pc_set(uintptr_t pc);
             tt_syscall_pc_set(0);   /* (selector at BLOCK: DLL_THREAD_DETACH runs the program's code) */
@@ -1076,6 +1083,39 @@ static void *thread_trampoline(void *p)
     if (__atomic_load_n(&t->susp_count, __ATOMIC_SEQ_CST) > 0) tt_futex_wake(&t->susp_ack, INT32_MAX);
     reap_threads(t);
     return NULL;
+}
+
+extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t, DWORD code, uint32_t *park_futex)
+{
+    extern void tt_syscall_pc_set(uintptr_t pc);
+    tt_syscall_pc_set(0);
+#ifdef __x86_64__
+    extern void tt_instr_ldr_clear(void);
+    tt_instr_ldr_clear();
+#endif
+    uint32_t st = START_GO;
+    __atomic_compare_exchange_n(&t->resume_futex, &st, START_RUNNING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    t->exit_code = code;
+    drop_live(t, code);
+    { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
+    { extern void tt_thread_shutdown_detach(tt_thread *t); tt_thread_shutdown_detach(t); }
+    if (tt_dbg_on) tt_dbg_thread_exit(t, code);
+    tt_dbg_thread_teardown(t);
+    if (t->dr7) tt_dr_clear(t);
+    if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);
+    { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }
+    { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }
+    { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }
+    thread_list_remove(t);
+    sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
+    pthread_sigmask(SIG_BLOCK, &m, NULL);
+    tt_thread_finished(t);
+    if (__atomic_load_n(&t->susp_count, __ATOMIC_SEQ_CST) > 0) tt_futex_wake(&t->susp_ack, INT32_MAX);
+    while (!__atomic_load_n(park_futex, __ATOMIC_ACQUIRE))
+        tt_futex_wait(park_futex, 0, NULL);
+    free(park_futex);
+    if (t->exit_jmp) tt_real_siglongjmp(*(sigjmp_buf *)t->exit_jmp, 2);
+    for (;;) pause();
 }
 
 extern tt_object *tt_thread_object_new(tt_thread *t);

@@ -141,6 +141,36 @@ static void build_formats()
                 }
 }
 
+static void (*real_glGetIntegerv)(GLenum, GLint *);
+static void (*real_glGetInteger64v)(GLenum, int64_t *);
+static void (*real_glGetBooleanv)(GLenum, GLboolean *);
+static void (*real_glGetFloatv)(GLenum, GLfloat *);
+static void (*real_glGetDoublev)(GLenum, GLdouble *);
+static void (*real_glGetUnsignedBytevEXT)(GLenum, GLubyte *);
+
+static bool gl_ctx_has_win32_mem_ext();
+static inline bool is_win32_mem_enum(GLenum pname) { return pname == 0x9599 /* GL_DEVICE_LUID_EXT */ || pname == 0x959A /* GL_DEVICE_NODE_MASK_EXT */; }
+static void wrap_glGetIntegerv(GLenum pname, GLint *p) { real_glGetIntegerv(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p); }
+static void wrap_glGetInteger64v(GLenum pname, int64_t *p) { real_glGetInteger64v(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p); }
+static void wrap_glGetBooleanv(GLenum pname, GLboolean *p) { real_glGetBooleanv(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p); }
+static void wrap_glGetFloatv(GLenum pname, GLfloat *p) { real_glGetFloatv(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p); }
+static void wrap_glGetDoublev(GLenum pname, GLdouble *p) { real_glGetDoublev(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p); }
+static void wrap_glGetUnsignedBytevEXT(GLenum pname, GLubyte *p) { real_glGetUnsignedBytevEXT(is_win32_mem_enum(pname) && !gl_ctx_has_win32_mem_ext() ? 0 : pname, p); }
+
+static void *wrap_gl_win32_get(const char *name, void *p)
+{
+    if (!p) return nullptr;
+    /* Guard GL_DEVICE_NODE_MASK_EXT / GL_DEVICE_LUID_EXT: Mesa's st_Get*v dereferences a NULL
+     * pipe_screen->get_device_node_mask pointer on drivers without GL_EXT_memory_object_win32. */
+    if (!strcmp(name, "glGetIntegerv")) { real_glGetIntegerv = (decltype(real_glGetIntegerv))p; return (void *)wrap_glGetIntegerv; }
+    if (!strcmp(name, "glGetInteger64v")) { real_glGetInteger64v = (decltype(real_glGetInteger64v))p; return (void *)wrap_glGetInteger64v; }
+    if (!strcmp(name, "glGetBooleanv")) { real_glGetBooleanv = (decltype(real_glGetBooleanv))p; return (void *)wrap_glGetBooleanv; }
+    if (!strcmp(name, "glGetFloatv")) { real_glGetFloatv = (decltype(real_glGetFloatv))p; return (void *)wrap_glGetFloatv; }
+    if (!strcmp(name, "glGetDoublev")) { real_glGetDoublev = (decltype(real_glGetDoublev))p; return (void *)wrap_glGetDoublev; }
+    if (!strcmp(name, "glGetUnsignedBytevEXT")) { real_glGetUnsignedBytevEXT = (decltype(real_glGetUnsignedBytevEXT))p; return (void *)wrap_glGetUnsignedBytevEXT; }
+    return p;
+}
+
 static void gl_init()
 {
     /* Windows drivers accept "#extension" after code in a shader (Unigine Heaven/Valley rely on it);
@@ -178,7 +208,7 @@ static void gl_init()
     for (const gl_func &f : gl_funcs) {
         void *p = libgl ? dlsym(libgl, f.name) : NULL;
         if (!p) p = (void *)h_eglGetProcAddress(f.name);
-        if (p) *f.host = p;
+        if (p) *f.host = wrap_gl_win32_get(f.name, p);
     }
     TT_TRACE("OpenGL: EGL %d.%d on %s, %zu pixel formats, vendor %s\n", maj, min, gl_wayland ? "Wayland" : "surfaceless",
              fmts.size(), h_eglQueryString(dpy, EGL_VENDOR));
@@ -204,6 +234,7 @@ struct glctx {
     glctx *share;
     bool used;
     pid_t owner;   /* thread it is current on, 0: none */
+    int8_t win32_mem_ext = -1;   /* cached GL_EXT_memory_object_win32 check (-1 unchecked, 0 absent, 1 present) */
     app_debugproc dbg; const void *dbg_user;
     app_debugproc_amd dbg_amd; void *dbg_amd_user;
 };
@@ -266,6 +297,22 @@ static void glsurf_unref_locked(glsurf *s)
 }
 
 static __thread glctx *cur_ctx;
+static bool gl_ctx_has_win32_mem_ext()
+{
+    if (!cur_ctx) return false;
+    if (cur_ctx->win32_mem_ext >= 0) return cur_ctx->win32_mem_ext != 0;
+    const char *ext = p_glGetString ? (const char *)p_glGetString(0x1F03 /* GL_EXTENSIONS */) : nullptr;
+    bool has = false;
+    if (ext) {
+        static const char tok[] = "GL_EXT_memory_object_win32";
+        const size_t n = sizeof(tok) - 1;
+        for (const char *p = ext; (p = strstr(p, tok)); p += n) {
+            if ((p == ext || p[-1] == ' ') && (p[n] == '\0' || p[n] == ' ')) { has = true; break; }
+        }
+    }
+    cur_ctx->win32_mem_ext = has ? 1 : 0;
+    return has;
+}
 static __thread HDC cur_dc, cur_rdc;
 static __thread glsurf *cur_draw, *cur_read;
 
@@ -1280,6 +1327,7 @@ static WINAPI void *tt_wglGetDefaultProcAddress(const char *name)
     void *cur = __atomic_load_n(f->host, __ATOMIC_ACQUIRE);
     if (cur == (void *)gl_noop && h_eglGetProcAddress) {
         if (void *p = (void *)h_eglGetProcAddress(name)) {
+            p = wrap_gl_win32_get(name, p);
             __atomic_store_n(f->host, p, __ATOMIC_RELEASE);
             cur = p;
         }
