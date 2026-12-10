@@ -1897,6 +1897,7 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
             else {
                 if (s == &init) *t->init_ctx = init;
                 DWORD all = t->init_ctx->ContextFlags;
+                if ((f & CONTEXT_ARCH) != CONTEXT_ARCH) f = 0;   /* Set without this architecture's bit applies nothing and succeeds; this rests on the kernel's structure (each part is tested against its full constant), not on a recorded Windows run */
                 tt_context_copy(t->init_ctx, c, f);
                 t->init_ctx->ContextFlags = all;
             }
@@ -1945,6 +1946,7 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
         bool resv = t->susp_pe && !t->susp_pe_pend && !t->susp_pe_resv && t->susp_shown;
         CONTEXT keep;
         if (resv) memcpy(&keep, s, sizeof keep);
+        if ((f & CONTEXT_ARCH) != CONTEXT_ARCH) f = 0;   /* as for the unstarted thread above: nothing applied, no bad flags kept */
         tt_context_copy(s, &mine, f);
         /* (bug: a second call with other flags replaced the first one's, whose registers were then not applied) */
         s->ContextFlags = had | f;

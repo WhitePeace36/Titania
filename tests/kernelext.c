@@ -6058,7 +6058,9 @@ static void test_context_and_ordinals_364(void)
         CHECK(pGetXStateFeaturesMask(&xc, &mask) && mask == 3);
 #endif
 
-        /* Self-thread SetThreadContext DR-only: require exact CONTEXT_ARCH | 0x10 */
+        /* Self-thread SetThreadContext DR-only. Without this architecture's bit (none, or the other one's) the call
+         * succeeds and applies nothing: the kernel does not validate ContextFlags, each part is applied only when its
+         * full constant is there. (This rests on the kernel's structure, not on a recorded Windows run.) */
         static volatile int dr_target;
         HANDLE self_real = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, GetCurrentThreadId());
         CHECK(self_real != NULL);
@@ -6066,12 +6068,20 @@ static void test_context_and_ordinals_364(void)
         memset(&dr, 0, sizeof dr);
         dr.Dr0 = (ULONG_PTR)&dr_target;
         dr.Dr7 = 0x1;
-        dr.ContextFlags = 0x10u; /* missing CONTEXT_ARCH */
-        CHECK(!SetThreadContext(GetCurrentThread(), &dr));
-        if (self_real) CHECK(!SetThreadContext(self_real, &dr));
-        dr.ContextFlags = OTHER_ARCH | 0x10u;
-        CHECK(!SetThreadContext(GetCurrentThread(), &dr));
-        if (self_real) CHECK(!SetThreadContext(self_real, &dr));
+        {
+            const DWORD bad[2] = { 0x10u /* missing CONTEXT_ARCH */, OTHER_ARCH | 0x10u };
+            HANDLE who[2] = { GetCurrentThread(), self_real };
+            for (int i = 0; i < 2; i++)
+                for (int j = 0; j < 2; j++) {
+                    CONTEXT seen;
+                    if (!who[j]) continue;
+                    dr.ContextFlags = bad[i];
+                    CHECK(SetThreadContext(who[j], &dr));
+                    memset(&seen, 0xff, sizeof seen);
+                    seen.ContextFlags = ARCH | 0x10u;
+                    CHECK(GetThreadContext(who[j], &seen) && !seen.Dr0 && !seen.Dr7);   /* nothing applied */
+                }
+        }
         dr.ContextFlags = ARCH | 0x10u;
         CHECK(SetThreadContext(GetCurrentThread(), &dr));
         CONTEXT got;
