@@ -271,7 +271,7 @@ static WINAPI HRESULT tt_DPA_LoadStream(DPA **phdpa, dpa_stream_t pfn, void *pst
 
     HRESULT res = S_OK;
     for (DWORD i = 0; i < hdr.dwItems; i++) {
-        DPASTREAMINFO_ info = { (int)i, nullptr };
+        DPASTREAMINFO_ info = { d->count, nullptr };
         HRESULT cb_hr = pfn(&info, pstream, inst);
         if (cb_hr == S_OK) {
             d->ptrs[d->count++] = info.pvItem;
@@ -289,7 +289,9 @@ static WINAPI HRESULT tt_DPA_LoadStream(DPA **phdpa, dpa_stream_t pfn, void *pst
 static WINAPI HRESULT tt_DPA_SaveStream(DPA *d, dpa_stream_t pfn, void *pstream, void *inst)
 {
     if (!d || !pfn || !pstream) return E_INVALIDARG;
-    if (!tt_mem_readable(pstream, sizeof(dpa_IStream))) return E_INVALIDARG;
+    if (!tt_mem_readable(d, sizeof *d) || !tt_mem_readable(pstream, sizeof(dpa_IStream))) return E_INVALIDARG;
+    if (d->count < 0 || (d->count > 0 && (!d->ptrs || !tt_mem_readable(d->ptrs, (size_t)d->count * sizeof(void *)))))
+        return E_INVALIDARG;
     dpa_IStream *stm = (dpa_IStream *)pstream;
     if (!stm->lpVtbl || !tt_mem_readable(stm->lpVtbl, sizeof(dpa_IStreamVtbl)) ||
         !stm->lpVtbl->Write || !stm->lpVtbl->Seek)

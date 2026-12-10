@@ -2329,8 +2329,10 @@ struct mru_slot {
     bool used = false;
     std::vector<BYTE> data;   /* NUL-terminated UTF-16 for string, raw bytes for binary */
 };
+constexpr UINT MRU_MAX_DATA_ = 1024u * 1024u;
 struct mru_list {
     uint32_t magic = 0x55524D43u; /* "CMRU" */
+    uint64_t gen = 0;         /* bumped on every mutation to detect TOCTOU across lock drops */
     UINT max_items = 0;
     UINT flags = 0;
     bool unicode = false;
@@ -2386,10 +2388,16 @@ void mru_load_from_reg(mru_list *m)
         if (slot < 0 || slot >= (int)m->max_items || m->slots[slot].used) continue;
         WCHAR name[2] = { (WCHAR)obuf[i], 0 };
         DWORD vtype = 0, vsz = 0;
-        if (pQry(m->reg_key, name, nullptr, &vtype, nullptr, &vsz) != 0 || vsz > 1024 * 1024) continue;
+        if (pQry(m->reg_key, name, nullptr, &vtype, nullptr, &vsz) != 0 || vsz > MRU_MAX_DATA_) continue;
         std::vector<BYTE> buf(vsz);
-        if (vsz > 0 && pQry(m->reg_key, name, nullptr, &vtype, buf.data(), &vsz) != 0) continue;
+        if (vsz > 0) {
+            DWORD got_sz = vsz;
+            if (pQry(m->reg_key, name, nullptr, &vtype, buf.data(), &got_sz) != 0) continue;
+            if (got_sz < buf.size()) buf.resize(got_sz);
+        }
         if (!(m->flags & MRU_BINARY_)) {
+            /* Pad odd byte lengths before ensuring a 2-byte WCHAR NUL terminator so WCHAR reads never over-read. */
+            if (buf.size() & 1u) buf.push_back(0);
             if (buf.size() < 2 || buf[buf.size() - 2] != 0 || buf[buf.size() - 1] != 0) {
                 buf.push_back(0); buf.push_back(0);
             }
@@ -2496,14 +2504,17 @@ int mru_find_match_unlocked(const std::vector<mru_cand> &cands, void *cmp_fn, bo
 int mru_find_bin_unlocked(const std::vector<mru_cand> &cands, void *cmp_fn,
                           const void *data, UINT cb, size_t *out_pos)
 {
+    static const BYTE empty_byte = 0;
+    const void *a_ptr = data ? data : (const void *)&empty_byte;
     for (const auto &c : cands) {
         bool eq = false;
         if (cmp_fn) {
             typedef int (WINAPI *cmpb_t)(const void *, const void *, UINT);
             UINT min_cb = std::min<UINT>(cb, (UINT)c.data.size());
-            eq = ((cmpb_t)cmp_fn)(data, c.data.data(), min_cb) == 0;
+            const void *b_ptr = c.data.empty() ? (const void *)&empty_byte : (const void *)c.data.data();
+            eq = ((cmpb_t)cmp_fn)(a_ptr, b_ptr, min_cb) == 0;
         } else {
-            eq = (c.data.size() == cb) && (cb == 0 || memcmp(c.data.data(), data, cb) == 0);
+            eq = (c.data.size() == cb) && (cb == 0 || memcmp(c.data.data(), a_ptr, cb) == 0);
         }
         if (eq) {
             if (out_pos) *out_pos = c.order_pos;
@@ -2536,58 +2547,72 @@ int mru_add_string_impl(HANDLE hMRU, const void *str_ptr, bool unicode)
     }
 
     std::vector<mru_cand> cands;
-    void *cmp_fn = nullptr;
-    bool list_unicode = unicode;
-    {
+    for (int attempt = 0; attempt < 4; attempt++) {
+        cands.clear();
+        void *cmp_fn = nullptr;
+        bool list_unicode = unicode;
+        uint64_t snap_gen = 0;
+        {
+            tt::ScopedLock l(g_mru_lock);
+            auto it = g_mrus.find(hMRU);
+            if (it == g_mrus.end()) { tt_set_last_error(saved_err); return -1; }
+            mru_list *m = it->second;
+            if (m->max_items == 0) { tt_set_last_error(saved_err); return -1; }
+            snap_gen = m->gen;
+            cmp_fn = m->cmp_fn;
+            list_unicode = m->unicode;
+            for (size_t i = 0; i < m->order.size(); i++) {
+                int s = m->order[i] - 'a';
+                if (s >= 0 && s < 29 && m->slots[s].used) cands.push_back({ s, i, m->slots[s].data });
+            }
+        }
+
+        /* Run caller comparator outside g_mru_lock (fault/re-entrancy safe) */
+        size_t found_pos = 0;
+        int found_slot = mru_find_match_unlocked(cands, cmp_fn, list_unicode, sw, sa, &found_pos);
+
         tt::ScopedLock l(g_mru_lock);
         auto it = g_mrus.find(hMRU);
         if (it == g_mrus.end()) { tt_set_last_error(saved_err); return -1; }
         mru_list *m = it->second;
         if (m->max_items == 0) { tt_set_last_error(saved_err); return -1; }
-        cmp_fn = m->cmp_fn;
-        list_unicode = m->unicode;
-        for (size_t i = 0; i < m->order.size(); i++) {
-            int s = m->order[i] - 'a';
-            if (s >= 0 && s < 29 && m->slots[s].used) cands.push_back({ s, i, m->slots[s].data });
-        }
-    }
+        if (m->gen != snap_gen && attempt + 1 < 4) continue;
 
-    /* Run caller comparator outside g_mru_lock (fault/re-entrancy safe) */
-    size_t found_pos = 0;
-    int found_slot = mru_find_match_unlocked(cands, cmp_fn, list_unicode, sw, sa, &found_pos);
-
-    tt::ScopedLock l(g_mru_lock);
-    auto it = g_mrus.find(hMRU);
-    if (it == g_mrus.end()) { tt_set_last_error(saved_err); return -1; }
-    mru_list *m = it->second;
-    if (m->max_items == 0) { tt_set_last_error(saved_err); return -1; }
-
-    int slot = -1;
-    if (found_slot >= 0) {
-        slot = found_slot;
-        size_t pos = m->order.find((char)('a' + slot));
-        if (pos != std::string::npos) m->order.erase(m->order.begin() + (long)pos);
-        m->order.insert(m->order.begin(), (char)('a' + slot));
-    } else {
-        if (m->order.size() < m->max_items) {
-            for (int s = 0; s < (int)m->max_items; s++) {
-                if (!m->slots[s].used) { slot = s; break; }
+        int slot = -1;
+        bool valid_found = found_slot >= 0 && found_slot < 29 && m->gen == snap_gen &&
+                           m->slots[found_slot].used &&
+                           m->order.find((char)('a' + found_slot)) != std::string::npos;
+        if (valid_found) {
+            slot = found_slot;
+            size_t pos = m->order.find((char)('a' + slot));
+            if (pos != std::string::npos) m->order.erase(m->order.begin() + (long)pos);
+            m->order.insert(m->order.begin(), (char)('a' + slot));
+        } else {
+            if (m->order.size() < m->max_items) {
+                for (int s = 0; s < (int)m->max_items; s++) {
+                    if (!m->slots[s].used) { slot = s; break; }
+                }
             }
+            if (slot < 0) {
+                if (m->order.empty()) { tt_set_last_error(saved_err); return -1; }
+                slot = m->order.back() - 'a';
+                m->order.pop_back();
+                if (slot < 0 || slot >= 29) { tt_set_last_error(saved_err); return -1; }
+            }
+            m->slots[slot].used = true;
+            m->slots[slot].data.resize((sw.size() + 1) * sizeof(WCHAR));
+            memcpy(m->slots[slot].data.data(), sw.c_str(), (sw.size() + 1) * sizeof(WCHAR));
+            m->order.insert(m->order.begin(), (char)('a' + slot));
+            mru_write_slot(m, slot);
         }
-        if (slot < 0) {
-            slot = m->order.back() - 'a';
-            m->order.pop_back();
-        }
-        m->slots[slot].used = true;
-        m->slots[slot].data.resize((sw.size() + 1) * sizeof(WCHAR));
-        memcpy(m->slots[slot].data.data(), sw.c_str(), (sw.size() + 1) * sizeof(WCHAR));
-        m->order.insert(m->order.begin(), (char)('a' + slot));
-        mru_write_slot(m, slot);
+        m->gen++;
+        if (m->flags & MRU_CACHEWRITE_) m->dirty = true;
+        else mru_write_order(m);
+        tt_set_last_error(saved_err);
+        return slot;
     }
-    if (m->flags & MRU_CACHEWRITE_) m->dirty = true;
-    else mru_write_order(m);
     tt_set_last_error(saved_err);
-    return slot;
+    return -1;
 }
 
 int mru_enum_impl(HANDLE hMRU, int nItem, void *lpData, UINT uLen, bool unicode)
@@ -2708,68 +2733,94 @@ static WINAPI int tt_FindMRUStringA(HANDLE hMRU, LPCSTR szString, int *lpRegNum)
 
 static WINAPI int tt_AddMRUData(HANDLE hMRU, const void *lpData, UINT cbData)
 {
-    if (!hMRU || !lpData) return -1;
+    if (!hMRU || !lpData || cbData > MRU_MAX_DATA_) return -1;
     if (cbData > 0 && !tt_mem_readable(lpData, cbData)) return -1;
-    std::vector<BYTE> input((const BYTE *)lpData, (const BYTE *)lpData + cbData);
-    std::vector<mru_cand> cands;
-    void *cmp_fn = nullptr;
-    {
-        tt::ScopedLock l(g_mru_lock);
-        auto it = g_mrus.find(hMRU);
-        if (it == g_mrus.end()) return -1;
-        mru_list *m = it->second;
-        if (m->max_items == 0) return -1;
-        cmp_fn = m->cmp_fn;
-        for (size_t i = 0; i < m->order.size(); i++) {
-            int s = m->order[i] - 'a';
-            if (s >= 0 && s < 29 && m->slots[s].used) cands.push_back({ s, i, m->slots[s].data });
-        }
-    }
-    size_t found_pos = 0;
-    int found_slot = mru_find_bin_unlocked(cands, cmp_fn, input.data(), cbData, &found_pos);
+    BYTE *in_buf = cbData ? (BYTE *)malloc(cbData) : nullptr;
+    if (cbData && !in_buf) return -1;
+    if (cbData) memcpy(in_buf, lpData, cbData);
+    const void *cmp_in = cbData ? (const void *)in_buf : lpData;
 
-    tt::ScopedLock l(g_mru_lock);
-    auto it = g_mrus.find(hMRU);
-    if (it == g_mrus.end()) return -1;
-    mru_list *m = it->second;
-    if (m->max_items == 0) return -1;
-    int slot = -1;
-    if (found_slot >= 0) {
-        slot = found_slot;
-        size_t pos = m->order.find((char)('a' + slot));
-        if (pos != std::string::npos) m->order.erase(m->order.begin() + (long)pos);
-        m->order.insert(m->order.begin(), (char)('a' + slot));
-    } else {
-        if (m->order.size() < m->max_items) {
-            for (int s = 0; s < (int)m->max_items; s++) {
-                if (!m->slots[s].used) { slot = s; break; }
+    std::vector<mru_cand> cands;
+    int result = -1;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        cands.clear();
+        void *cmp_fn = nullptr;
+        uint64_t snap_gen = 0;
+        {
+            tt::ScopedLock l(g_mru_lock);
+            auto it = g_mrus.find(hMRU);
+            if (it == g_mrus.end()) { free(in_buf); return -1; }
+            mru_list *m = it->second;
+            if (m->max_items == 0) { free(in_buf); return -1; }
+            snap_gen = m->gen;
+            cmp_fn = m->cmp_fn;
+            for (size_t i = 0; i < m->order.size(); i++) {
+                int s = m->order[i] - 'a';
+                if (s >= 0 && s < 29 && m->slots[s].used) cands.push_back({ s, i, m->slots[s].data });
             }
         }
-        if (slot < 0) {
-            slot = m->order.back() - 'a';
-            m->order.pop_back();
+        size_t found_pos = 0;
+        int found_slot = mru_find_bin_unlocked(cands, cmp_fn, cmp_in, cbData, &found_pos);
+
+        tt::ScopedLock l(g_mru_lock);
+        auto it = g_mrus.find(hMRU);
+        if (it == g_mrus.end()) { free(in_buf); return -1; }
+        mru_list *m = it->second;
+        if (m->max_items == 0) { free(in_buf); return -1; }
+        if (m->gen != snap_gen && attempt + 1 < 4) continue;
+
+        int slot = -1;
+        bool valid_found = found_slot >= 0 && found_slot < 29 && m->gen == snap_gen &&
+                           m->slots[found_slot].used &&
+                           m->order.find((char)('a' + found_slot)) != std::string::npos;
+        if (valid_found) {
+            slot = found_slot;
+            size_t pos = m->order.find((char)('a' + slot));
+            if (pos != std::string::npos) m->order.erase(m->order.begin() + (long)pos);
+            m->order.insert(m->order.begin(), (char)('a' + slot));
+        } else {
+            if (m->order.size() < m->max_items) {
+                for (int s = 0; s < (int)m->max_items; s++) {
+                    if (!m->slots[s].used) { slot = s; break; }
+                }
+            }
+            if (slot < 0) {
+                if (m->order.empty()) { free(in_buf); return -1; }
+                slot = m->order.back() - 'a';
+                m->order.pop_back();
+                if (slot < 0 || slot >= 29) { free(in_buf); return -1; }
+            }
+            m->slots[slot].used = true;
+            if (cbData) m->slots[slot].data.assign(in_buf, in_buf + cbData);
+            else m->slots[slot].data.clear();
+            m->order.insert(m->order.begin(), (char)('a' + slot));
+            mru_write_slot(m, slot);
         }
-        m->slots[slot].used = true;
-        m->slots[slot].data = std::move(input);
-        m->order.insert(m->order.begin(), (char)('a' + slot));
-        mru_write_slot(m, slot);
+        m->gen++;
+        if (m->flags & MRU_CACHEWRITE_) m->dirty = true;
+        else mru_write_order(m);
+        result = slot;
+        break;
     }
-    if (m->flags & MRU_CACHEWRITE_) m->dirty = true;
-    else mru_write_order(m);
-    return slot;
+    free(in_buf);
+    return result;
 }
 
 static WINAPI int tt_FindMRUData(HANDLE hMRU, const void *lpData, UINT cbData, int *lpRegNum)
 {
-    if (!hMRU || !lpData) return -1;
+    if (!hMRU || !lpData || cbData > MRU_MAX_DATA_) return -1;
     if (cbData > 0 && !tt_mem_readable(lpData, cbData)) return -1;
-    std::vector<BYTE> input((const BYTE *)lpData, (const BYTE *)lpData + cbData);
+    BYTE *in_buf = cbData ? (BYTE *)malloc(cbData) : nullptr;
+    if (cbData && !in_buf) return -1;
+    if (cbData) memcpy(in_buf, lpData, cbData);
+    const void *cmp_in = cbData ? (const void *)in_buf : lpData;
+
     std::vector<mru_cand> cands;
     void *cmp_fn = nullptr;
     {
         tt::ScopedLock l(g_mru_lock);
         auto it = g_mrus.find(hMRU);
-        if (it == g_mrus.end()) return -1;
+        if (it == g_mrus.end()) { free(in_buf); return -1; }
         mru_list *m = it->second;
         cmp_fn = m->cmp_fn;
         for (size_t i = 0; i < m->order.size(); i++) {
@@ -2778,7 +2829,8 @@ static WINAPI int tt_FindMRUData(HANDLE hMRU, const void *lpData, UINT cbData, i
         }
     }
     size_t pos = 0;
-    int slot = mru_find_bin_unlocked(cands, cmp_fn, input.data(), cbData, &pos);
+    int slot = mru_find_bin_unlocked(cands, cmp_fn, cmp_in, cbData, &pos);
+    free(in_buf);
     if (slot < 0) return -1;
     if (lpRegNum && tt_mem_writable(lpRegNum, sizeof(int))) *lpRegNum = slot;
     return (int)pos;
@@ -2794,6 +2846,7 @@ static WINAPI BOOL tt_DelMRUString(HANDLE hMRU, int nItem)
     if ((size_t)nItem >= m->order.size()) return FALSE;
     int slot = m->order[(size_t)nItem] - 'a';
     m->order.erase(m->order.begin() + nItem);
+    m->gen++;
     if (slot >= 0 && slot < 29) {
         m->slots[slot].used = false;
         m->slots[slot].data.clear();
