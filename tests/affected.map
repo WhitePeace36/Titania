@@ -278,10 +278,11 @@ tests/p1_closure_434.c  ^p1_closure_434\b
 src/wic_proxy.cpp       ^(p2_ui_435|wic|export_parity|builtin)\b
 src/shdocvw.cpp         ^(p2_ui_435|export_parity|builtin)\b
 tests/p2_ui_435.c       ^p2_ui_435\b
-src/xmllite.cpp         ^(p2_web_436|export_parity|builtin)\b
+src/xmllite.cpp         ^(p2_web_436|script_task_612|export_parity|builtin)\b
 src/hlink.cpp           ^(p2_web_436|urlmon|export_parity|builtin)\b
 src/p2_web_ext.cpp      ^(p2_web_436|p2_2_web_xml_script_486|eat_sparse_p3_470|urlmon|export_parity|builtin)\b
-src/p2_web_script_classes.cpp ^(p2_2_web_xml_script_486|p2_web_436|msxml|export_parity|builtin)\b
+src/p2_web_script_classes.cpp ^(p2_2_web_xml_script_486|p2_web_436|script_task_612|msxml|export_parity|builtin)\b
+tests/script_task_612.c ^script_task_612\b
 tests/p2_2_web_xml_script_486.c ^p2_2_web_xml_script_486\b
 tests/p2_web_436.c      ^p2_web_436\b
 src/msisip.cpp          ^(Authenticode|ntdll_ext_433|msi|export_parity|builtin)\b
@@ -313,7 +314,7 @@ tests/p3_ui_core_446.c  ^p3_ui_core_446\b
 src/advpack.cpp         ^(setupapi|p2_inst_440|export_parity|builtin)\b
 src/difxapi.cpp         ^(p2_inst_440|setupapi|export_parity|builtin)\b
 tests/p2_inst_440.c     ^p2_inst_440\b
-src/p2_inst_ext.cpp     ^(p2_diag_441|export_parity|builtin)\b
+src/p2_inst_ext.cpp     ^(p2_diag_441|script_task_612|export_parity|builtin)\b
 tests/p2_diag_441.c     ^p2_diag_441\b
 src/shlwapi_ext.cpp     ^(shlwapi|p3_shell_443|export_parity|builtin)\b
 src/shcore_ext.cpp      ^(shlwapi|dpi|p3_shell_443|export_parity|builtin)\b
