@@ -205,6 +205,9 @@ constexpr HRESULT WC_E_SEMICOLON_           = (HRESULT)0xC00CEE22;
 constexpr HRESULT WC_E_GREATERTHAN_         = (HRESULT)0xC00CEE23;
 constexpr HRESULT WC_E_QUOTE_               = (HRESULT)0xC00CEE24;
 constexpr HRESULT WC_E_EQUAL_               = (HRESULT)0xC00CEE25;
+constexpr HRESULT WC_E_LESSTHAN_            = (HRESULT)0xC00CEE26;
+constexpr HRESULT WC_E_HEXDIGIT_            = (HRESULT)0xC00CEE27;
+constexpr HRESULT WC_E_DIGIT_               = (HRESULT)0xC00CEE28;
 constexpr HRESULT WC_E_XMLCHARACTER_        = (HRESULT)0xC00CEE2B;
 constexpr HRESULT WC_E_NAMECHARACTER_       = (HRESULT)0xC00CEE2C;
 constexpr HRESULT WC_E_SYNTAX_              = (HRESULT)0xC00CEE2D;
@@ -482,7 +485,7 @@ public:
     uint32_t magic = MAGIC;
 
     XmlWriterOutputObj(tt::IUnknown *output, IMalloc_xl *m, UINT cp, const std::u16string &enc)
-        : output_(output), malloc_(m), codepage_(cp ? cp : 65001), enc_name_(enc)
+        : output_(output), malloc_(m), codepage_(cp), enc_name_(enc)
     {
         if (output_) output_->AddRef();
         if (malloc_) malloc_->AddRef();
@@ -715,27 +718,32 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
         if (!ent.empty() && ent[0] == '#') {
             uint32_t code = 0;
             if (ent.size() >= 2 && (ent[1] == 'x' || ent[1] == 'X')) {
-                if (ent.size() == 2) return WC_E_SYNTAX_;
+                if (ent.size() == 2) return WC_E_HEXDIGIT_;
                 for (size_t i = 2; i < ent.size(); i++) {
                     char16_t h = ent[i];
                     uint32_t d = 0;
                     if (h >= '0' && h <= '9') d = h - '0';
                     else if (h >= 'a' && h <= 'f') d = h - 'a' + 10;
                     else if (h >= 'A' && h <= 'F') d = h - 'A' + 10;
-                    else return WC_E_SYNTAX_;
+                    else return (i == 2) ? WC_E_HEXDIGIT_ : WC_E_SEMICOLON_;
                     if (code > 0x10FFFF) return WC_E_XMLCHARACTER_;
                     code = (code << 4) | d;
                 }
             } else {
-                if (ent.size() == 1) return WC_E_SYNTAX_;
+                if (ent.size() == 1) return WC_E_DIGIT_;
                 for (size_t i = 1; i < ent.size(); i++) {
                     char16_t d = ent[i];
-                    if (d < '0' || d > '9') return WC_E_SYNTAX_;
+                    if (d < '0' || d > '9') return (i == 1) ? WC_E_DIGIT_ : WC_E_SEMICOLON_;
                     if (code > 0x10FFFF) return WC_E_XMLCHARACTER_;
                     code = code * 10 + (uint32_t)(d - '0');
                 }
             }
-            if (code == 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) return WC_E_XMLCHARACTER_;
+            /* XML 1.0 Char ::= #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF] */
+            bool valid_xml_char = code == 0x9 || code == 0xA || code == 0xD ||
+                                  (code >= 0x20 && code <= 0xD7FF) ||
+                                  (code >= 0xE000 && code <= 0xFFFD) ||
+                                  (code >= 0x10000 && code <= 0x10FFFF);
+            if (!valid_xml_char) return WC_E_XMLCHARACTER_;
             if (code <= 0xFFFF) {
                 out.push_back((char16_t)code);
             } else {
@@ -757,7 +765,7 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
         while (pos_ < buf_.size()) {
             char16_t c = next_ch();
             if (c == quote) return S_OK;
-            if (c == '<') return WC_E_SYNTAX_;
+            if (c == '<') return WC_E_LESSTHAN_;
             if (c == '&') {
                 HRESULT hr = decode_entity(val);
                 if (FAILED(hr)) return hr;
@@ -1466,7 +1474,26 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
     XmlWriterOutputObj *output_obj_ = nullptr;
     ISequentialStream_xl *stream_ = nullptr;
     UINT codepage_ = 65001;
+    bool encoding_invalid_ = false;
     std::u16string enc_name_ = u"UTF-8";
+
+    static bool is_supported_writer_codepage(UINT cp)
+    {
+        if (cp == 65001 || cp == 1200 || cp == 1201) return true;
+        if (cp == 0) return false;
+        auto wc2mb = api_xl<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>(
+            "kernel32", "WideCharToMultiByte");
+        if (!wc2mb) return false;
+        WCHAR sample = 'a';
+        return wc2mb(cp, 0, &sample, 1, nullptr, 0, nullptr, nullptr) > 0;
+    }
+
+    HRESULT check_output() const
+    {
+        if (!stream_) return E_UNEXPECTED_;
+        if (encoding_invalid_) return MX_E_ENCODING_;
+        return S_OK;
+    }
 
     BOOL indent_ = FALSE;
     BOOL bom_ = TRUE;
@@ -1488,6 +1515,7 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
         if (stream_) { stream_->Release(); stream_ = nullptr; }
         if (output_obj_) { output_obj_->Release(); output_obj_ = nullptr; }
         codepage_ = 65001;
+        encoding_invalid_ = false;
         enc_name_ = u"UTF-8";
         bom_written_ = false;
         start_tag_open_ = false;
@@ -1553,7 +1581,7 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
 
     HRESULT flush_buf()
     {
-        if (!stream_) return S_OK;
+        if (!stream_ || encoding_invalid_) return S_OK;
         std::vector<uint8_t> bytes;
         if (!bom_written_) {
             bom_written_ = true;
@@ -1606,6 +1634,7 @@ public:
             auto *obj = static_cast<XmlWriterOutputObj *>(wo);
             output_obj_ = obj;
             codepage_ = obj->codepage();
+            encoding_invalid_ = !is_supported_writer_codepage(codepage_);
             enc_name_ = obj->enc_name().empty() ? codepage_to_encoding_name(codepage_) : obj->enc_name();
             tt::IUnknown *inner = obj->raw_output();
             if (!inner) { reset_output(); return E_NOINTERFACE; }
@@ -1674,7 +1703,7 @@ public:
 
     HRESULT WINAPI WriteStartDocument(UINT standalone) override
     {
-        if (!stream_) return E_UNEXPECTED_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (doc_started_ || root_written_ || !stack_.empty()) return WR_E_INVALIDACTION_;
         doc_started_ = true;
         if (omit_decl_) return S_OK;
@@ -1689,7 +1718,7 @@ public:
 
     HRESULT WINAPI WriteEndDocument() override
     {
-        if (!stream_) return E_UNEXPECTED_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         while (!stack_.empty()) {
             HRESULT hr = WriteEndElement();
             if (FAILED(hr)) return hr;
@@ -1701,7 +1730,7 @@ public:
     HRESULT WINAPI WriteStartElement(const WCHAR *pwszPrefix, const WCHAR *pwszLocalName,
                                      const WCHAR *pwszNamespaceUri) override
     {
-        if (!stream_) return E_UNEXPECTED_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (!pwszLocalName) return E_INVALIDARG_;
         std::u16string pref, loc, ns;
         if (pwszPrefix && !read_guest_wstr_xl(pwszPrefix, pref)) return E_INVALIDARG_;
@@ -1748,7 +1777,7 @@ public:
 
     HRESULT WINAPI WriteEndElement() override
     {
-        if (!stream_) return E_UNEXPECTED_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (stack_.empty()) return WR_E_INVALIDACTION_;
         Elem e = std::move(stack_.back());
         stack_.pop_back();
@@ -1769,7 +1798,7 @@ public:
 
     HRESULT WINAPI WriteFullEndElement() override
     {
-        if (!stream_) return E_UNEXPECTED_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (stack_.empty()) return WR_E_INVALIDACTION_;
         close_start_tag_if_open();
         Elem e = std::move(stack_.back());
@@ -1785,7 +1814,7 @@ public:
     HRESULT WINAPI WriteAttributeString(const WCHAR *pwszPrefix, const WCHAR *pwszLocalName,
                                         const WCHAR *pwszNamespaceUri, const WCHAR *pwszValue) override
     {
-        if (!stream_) return E_UNEXPECTED_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (!start_tag_open_) return WR_E_INVALIDACTION_;
         std::u16string pref, loc, ns, val;
         if (pwszPrefix && !read_guest_wstr_xl(pwszPrefix, pref)) return E_INVALIDARG_;
@@ -1844,7 +1873,7 @@ public:
 
     HRESULT WINAPI WriteString(const WCHAR *pwszText) override
     {
-        if (!stream_) return E_UNEXPECTED_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (!pwszText) return S_OK;
         std::u16string s;
         if (!read_guest_wstr_xl(pwszText, s)) return E_INVALIDARG_;
@@ -1857,7 +1886,7 @@ public:
 
     HRESULT WINAPI WriteChars(const WCHAR *pwch, UINT cwch) override
     {
-        if (!stream_) return E_UNEXPECTED_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (cwch == 0) return S_OK;
         size_t bytes = 0;
         if (!pwch || !tt::checked_mul((size_t)cwch, sizeof(WCHAR), &bytes) || !tt_mem_readable(pwch, bytes))
@@ -1870,7 +1899,7 @@ public:
 
     HRESULT WINAPI WriteCData(const WCHAR *pwszText) override
     {
-        if (!stream_) return E_UNEXPECTED_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         std::u16string s;
         if (pwszText && !read_guest_wstr_xl(pwszText, s)) return E_INVALIDARG_;
         if (s.find(u"]]>") != std::u16string::npos) return E_INVALIDARG_;
@@ -1884,7 +1913,7 @@ public:
 
     HRESULT WINAPI WriteComment(const WCHAR *pwszComment) override
     {
-        if (!stream_) return E_UNEXPECTED_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         std::u16string s;
         if (pwszComment && !read_guest_wstr_xl(pwszComment, s)) return E_INVALIDARG_;
         if (s.find(u"--") != std::u16string::npos || (!s.empty() && s.back() == '-')) return E_INVALIDARG_;
@@ -1904,7 +1933,7 @@ public:
     HRESULT WINAPI WriteDocType(const WCHAR *pwszName, const WCHAR *pwszPublicId,
                                 const WCHAR *pwszSystemId, const WCHAR *pwszSubset) override
     {
-        if (!stream_) return E_UNEXPECTED_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (!pwszName) return E_INVALIDARG_;
         std::u16string name, pub, sys, sub;
         if (!read_guest_wstr_xl(pwszName, name) || name.empty()) return E_INVALIDARG_;
@@ -1936,7 +1965,7 @@ public:
 
     HRESULT WINAPI WriteProcessingInstruction(const WCHAR *pwszName, const WCHAR *pwszText) override
     {
-        if (!stream_) return E_UNEXPECTED_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (!pwszName) return E_INVALIDARG_;
         std::u16string name, text;
         if (!read_guest_wstr_xl(pwszName, name) || name.empty()) return E_INVALIDARG_;
@@ -1960,7 +1989,7 @@ public:
 
     HRESULT WINAPI WriteCharEntity(WCHAR wch) override
     {
-        if (!stream_) return E_UNEXPECTED_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         close_start_tag_if_open();
         if (!stack_.empty()) stack_.back().has_text = true;
         char hex[16];
@@ -1971,7 +2000,7 @@ public:
 
     HRESULT WINAPI WriteSurrogateCharEntity(WCHAR wchLow, WCHAR wchHigh) override
     {
-        if (!stream_) return E_UNEXPECTED_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (wchHigh < 0xD800 || wchHigh > 0xDBFF || wchLow < 0xDC00 || wchLow > 0xDFFF)
             return WR_E_INVALIDSURROGATE_;
         uint32_t cp = 0x10000 + (((uint32_t)(wchHigh - 0xD800) << 10) | (uint32_t)(wchLow - 0xDC00));
@@ -1985,7 +2014,7 @@ public:
 
     HRESULT WINAPI WriteEntityRef(const WCHAR *pwszName) override
     {
-        if (!stream_) return E_UNEXPECTED_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (!pwszName) return E_INVALIDARG_;
         std::u16string name;
         if (!read_guest_wstr_xl(pwszName, name) || name.empty()) return E_INVALIDARG_;
@@ -1999,7 +2028,7 @@ public:
 
     HRESULT WINAPI WriteName(const WCHAR *pwszName) override
     {
-        if (!stream_) return E_UNEXPECTED_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (!pwszName) return E_INVALIDARG_;
         std::u16string name;
         if (!read_guest_wstr_xl(pwszName, name) || name.empty() || !is_xml_name_start(name[0]))
@@ -2013,7 +2042,7 @@ public:
 
     HRESULT WINAPI WriteNmToken(const WCHAR *pwszNmToken) override
     {
-        if (!stream_) return E_UNEXPECTED_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (!pwszNmToken) return E_INVALIDARG_;
         std::u16string tok;
         if (!read_guest_wstr_xl(pwszNmToken, tok) || tok.empty()) return E_INVALIDARG_;
@@ -2026,7 +2055,7 @@ public:
 
     HRESULT WINAPI WriteQualifiedName(const WCHAR *pwszLocalName, const WCHAR *pwszNamespaceUri) override
     {
-        if (!stream_) return E_UNEXPECTED_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (!pwszLocalName) return E_INVALIDARG_;
         std::u16string loc, ns;
         if (!read_guest_wstr_xl(pwszLocalName, loc) || loc.empty()) return E_INVALIDARG_;
@@ -2044,7 +2073,7 @@ public:
 
     HRESULT WINAPI WriteRaw(const WCHAR *pwszData) override
     {
-        if (!stream_) return E_UNEXPECTED_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (!pwszData) return S_OK;
         std::u16string s;
         if (!read_guest_wstr_xl(pwszData, s)) return E_INVALIDARG_;
@@ -2056,7 +2085,7 @@ public:
 
     HRESULT WINAPI WriteRawChars(const WCHAR *pwch, UINT cwch) override
     {
-        if (!stream_) return E_UNEXPECTED_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (cwch == 0) return S_OK;
         size_t bytes = 0;
         if (!pwch || !tt::checked_mul((size_t)cwch, sizeof(WCHAR), &bytes) || !tt_mem_readable(pwch, bytes))
@@ -2069,7 +2098,7 @@ public:
 
     HRESULT WINAPI WriteWhitespace(const WCHAR *pwszWhitespace) override
     {
-        if (!stream_) return E_UNEXPECTED_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (!pwszWhitespace) return S_OK;
         std::u16string s;
         if (!read_guest_wstr_xl(pwszWhitespace, s)) return E_INVALIDARG_;
@@ -2081,7 +2110,7 @@ public:
 
     HRESULT WINAPI WriteAttributes(IXmlReader_ *pReader, BOOL fWriteDefaultAttributes) override
     {
-        if (!stream_) return E_UNEXPECTED_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (!pReader) return E_INVALIDARG_;
         UINT nt = XMLNODE_None;
         HRESULT hr = pReader->GetNodeType(&nt);
@@ -2108,7 +2137,7 @@ public:
 
     HRESULT WINAPI WriteNodeShallow(IXmlReader_ *pReader, BOOL fWriteDefaultAttributes) override
     {
-        if (!stream_) return E_UNEXPECTED_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (!pReader) return E_INVALIDARG_;
         UINT nt = XMLNODE_None;
         HRESULT hr = pReader->GetNodeType(&nt);
@@ -2152,7 +2181,7 @@ public:
 
     HRESULT WINAPI WriteNode(IXmlReader_ *pReader, BOOL fWriteDefaultAttributes) override
     {
-        if (!stream_) return E_UNEXPECTED_;
+        if (HRESULT hr_out = check_output(); FAILED(hr_out)) return hr_out;
         if (!pReader) return E_INVALIDARG_;
         UINT start_depth = 0;
         pReader->GetDepth(&start_depth);
@@ -2266,7 +2295,6 @@ static WINAPI HRESULT tt_CreateXmlWriterOutputWithEncodingName(tt::IUnknown *pOu
     std::u16string enc;
     if (pwszEncodingName && !read_guest_wstr_xl(pwszEncodingName, enc)) return E_INVALIDARG_;
     UINT cp = enc.empty() ? 65001 : encoding_name_to_codepage(enc);
-    if (cp == 0) return MX_E_ENCODING_;
     *ppOutput = new XmlWriterOutputObj(pOutputStream, pMalloc, cp, enc.empty() ? u"UTF-8" : enc);
     return S_OK;
 }
