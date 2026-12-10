@@ -360,7 +360,7 @@ public:
         DSound *r = new (std::nothrow) DSound(true, this);
         if (!r) return DSERR_OUTOFMEMORY;
         DSoundCapture *c = new (std::nothrow) DSoundCapture(this);
-        if (!c) { r->Release(); return DSERR_OUTOFMEMORY; }
+        if (!c) { delete r; return DSERR_OUTOFMEMORY; }
         IDirectSoundBuffer *rb = nullptr;
         IDirectSoundCaptureBuffer *cb = nullptr;
         HRESULT hr = r->Initialize(rg);

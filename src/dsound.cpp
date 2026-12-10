@@ -1093,7 +1093,7 @@ struct BufferConfig final : tt::Com<BufferConfig, IPersistStream_ds> {
         if (!piid) { *out = nullptr; return E_POINTER; }
         if (*piid == IID_IDirectMusicObject_ds) {
             auto *dm = new (std::nothrow) BufferConfigDmObj(this);
-            if (!dm) return E_OUTOFMEMORY;
+            if (!dm) { *out = nullptr; return E_OUTOFMEMORY; }
             *out = static_cast<IDirectMusicObject_ds *>(dm);
             return S_OK;
         }

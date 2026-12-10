@@ -1698,11 +1698,12 @@ static WINAPI void *tt_WinHttpWebSocketCompleteUpgrade(void *r, DWORD_PTR ctx)
     if (!h->ws_upgrade || !h->req || !h->req->started || !tt_http_headers_done(h->req) || tt_http_status(h->req) != 101) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return nullptr; }
     tt_ws_conn *c = tt_ws_take(h->req);
     if (!c) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return nullptr; }
+    wsock *ws = new (std::nothrow) wsock;
+    if (!ws) { tt_ws_free(c); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     href sh = create(K_SOCKET, h.get());
     unref(sh->parent); sh->parent = nullptr;   /* the request may be closed first */
     if (ctx) sh->ctx = ctx;
-    sh->ws = new (std::nothrow) wsock;
-    if (!sh->ws) { tt_ws_free(c); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    sh->ws = ws;
     sh->ws->conn = c;
     void *ret = publish(sh.get());
     notify(h.get(), 0x400 /* HANDLE_CREATED */, &ret, sizeof ret);
