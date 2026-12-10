@@ -515,6 +515,13 @@ class EventQueue final : public tt::Com<EventQueue, IMFMediaEventQueue_> {
         waiting_state_ = nullptr;
         IMFMediaEvent_ *ev = events_.front();
         events_.erase(events_.begin());
+        for (auto &entry : completed_) {
+            if (entry.first == r) {
+                if (overflow_drop) *overflow_drop = entry.second;
+                entry.second = ev;
+                return r;
+            }
+        }
         if (completed_.size() >= 256) {
             if (overflow_drop) *overflow_drop = completed_.front().second;
             completed_.erase(completed_.begin());
@@ -558,7 +565,11 @@ public:
                 if (waiting_cb_ == cb) return waiting_state_ == state ? MF_S_MULTIPLE_BEGIN_ : MF_E_MULTIPLE_BEGIN;
                 return MF_E_MULTIPLE_SUBSCRIBERS_;
             }
-            tt_rtwq_create_async_result(nullptr, cb, state, &waiting_);
+            HRESULT hr = tt_rtwq_create_async_result(nullptr, cb, state, &waiting_);
+            if (hr < 0 || !waiting_) {
+                waiting_ = nullptr;
+                return hr < 0 ? hr : E_OUTOFMEMORY;
+            }
             waiting_cb_ = cb;
             waiting_state_ = state;
             r = complete_locked(&ov);

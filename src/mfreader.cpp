@@ -387,7 +387,7 @@ public:
         (void)reserved;
         if (!type) return E_POINTER;
         IMFMediaType_ *drop = nullptr;
-        IMFMediaType_ *native_ref = nullptr, *cur_ref = nullptr;
+        IMFMediaType_ *native_ref = nullptr, *cur_ref = nullptr, *expected_cur = nullptr;
         tt_mf_ifaces::ComRef<IMFTransform_> *drop_mft = nullptr;
         GUID nsub_saved = {};
         bool want_dec_mft = false;
@@ -408,8 +408,6 @@ public:
                 tt_mf_create_media_type(&t);
                 type->CopyAllItems(t);
                 s->decode = false;
-                drop_mft = s->dec_mft;
-                s->dec_mft = nullptr;
             } else {
                 TtAvOut *o = new (std::nothrow) TtAvOut;
                 if (!o) return E_OUTOFMEMORY;
@@ -438,6 +436,9 @@ public:
             if (res >= 0) {
                 drop = s->current;
                 s->current = t;
+                expected_cur = t;
+                drop_mft = s->dec_mft;
+                s->dec_mft = nullptr;
                 if (want_dec_mft) {
                     if (s->native && tt_mf_create_media_type(&native_ref) >= 0 && native_ref)
                         s->native->CopyAllItems(native_ref);
@@ -457,7 +458,7 @@ public:
                         tt_mf_ifaces::ComRef<IMFTransform_> *old_mft = nullptr;
                         {
                             tt::ScopedLock l(lock_);
-                            if (Stream *s = stream(index)) {
+                            if (Stream *s = stream(index); s && s->decode && s->current == expected_cur) {
                                 old_mft = s->dec_mft;
                                 s->dec_mft = ref;
                                 ref = nullptr;

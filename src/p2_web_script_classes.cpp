@@ -9161,13 +9161,25 @@ struct ScriptHostState {
             delete this;
         }
     }
+    void take_items(std::vector<std::pair<std::u16string, GuestRef<IUnknown> *>> *old)
+    {
+        pthread_mutex_lock(&mu_);
+        old->swap(items);
+        pthread_mutex_unlock(&mu_);
+    }
     void clear_items()
     {
         std::vector<std::pair<std::u16string, GuestRef<IUnknown> *>> old;
-        pthread_mutex_lock(&mu_);
-        old.swap(items);
-        pthread_mutex_unlock(&mu_);
+        take_items(&old);
         for (auto &kv : old) if (kv.second) kv.second->drop();
+    }
+    void exchange_engine(GuestRef<IActiveScript_> *ne, GuestRef<IActiveScriptParse_> *np,
+                         GuestRef<IActiveScript_> **oe, GuestRef<IActiveScriptParse_> **op)
+    {
+        pthread_mutex_lock(&mu_);
+        *oe = engine; engine = ne;
+        *op = parse; parse = np;
+        pthread_mutex_unlock(&mu_);
     }
     void set_engine(IActiveScript_ *e, IActiveScriptParse_ *p)
     {
@@ -9177,10 +9189,7 @@ struct ScriptHostState {
         if (p) { np = new (std::nothrow) GuestRef<IActiveScriptParse_>(p); if (np) p->AddRef(); }
         GuestRef<IActiveScript_> *oe = nullptr;
         GuestRef<IActiveScriptParse_> *op = nullptr;
-        pthread_mutex_lock(&mu_);
-        oe = engine; engine = ne;
-        op = parse; parse = np;
-        pthread_mutex_unlock(&mu_);
+        exchange_engine(ne, np, &oe, &op);
         if (op) op->drop();
         if (oe) oe->drop();
     }
@@ -9470,7 +9479,10 @@ public:
             VARIANT ov;
             if (deref_variant(Object, &ov) < 0) return E_INVALIDARG;
             if (ov.vt != VT_DISPATCH && ov.vt != VT_ERROR) return E_INVALIDARG;
-            if (ov.vt == VT_DISPATCH && ov.pdispVal) obj_unk = ov.pdispVal;
+            if (ov.vt == VT_DISPATCH && ov.pdispVal) {
+                if (!probe_com_ptr(ov.pdispVal)) return E_INVALIDARG;
+                obj_unk = ov.pdispVal;
+            }
         }
         pthread_mutex_lock(&mu_);
         for (ScriptModuleObj *ex : mods_) {
@@ -9489,7 +9501,8 @@ public:
             if (obj_unk) host_->set_item(nm, obj_unk);
             IActiveScript_ *eng = host_->get_engine();
             if (eng) {
-                (void)eng->AddNamedItem(reinterpret_cast<const WCHAR *>(nm.c_str()), 0);
+                DWORD flags = obj_unk ? 0u : 0x200u /* SCRIPTITEM_CODEONLY */;
+                (void)eng->AddNamedItem(reinterpret_cast<const WCHAR *>(nm.c_str()), flags);
                 eng->Release();
             }
         }
@@ -10201,16 +10214,22 @@ class ScriptControlObj final : public IScriptControl_ {
         IActiveScript_ *eng = nullptr;
         IActiveScriptParse_ *prs = nullptr;
         ScriptControlSiteObj *old_site = nullptr;
-        if (host_) {
-            host_->set_engine(nullptr, nullptr);
-            host_->clear_items();
-        }
+        GuestRef<IActiveScript_> *old_he = nullptr;
+        GuestRef<IActiveScriptParse_> *old_hp = nullptr;
+        std::vector<std::pair<std::u16string, GuestRef<IUnknown> *>> old_items;
         pthread_mutex_lock(&mu_);
+        if (host_) {
+            host_->exchange_engine(nullptr, nullptr, &old_he, &old_hp);
+            host_->take_items(&old_items);
+        }
         eng = engine_; engine_ = nullptr;
         prs = parse_; parse_ = nullptr;
         old_site = site_; site_ = nullptr;
         language_.clear();
         pthread_mutex_unlock(&mu_);
+        for (auto &kv : old_items) if (kv.second) kv.second->drop();
+        if (old_hp) old_hp->drop();
+        if (old_he) old_he->drop();
         if (prs) prs->Release();
         if (eng) { eng->Close(); eng->Release(); }
         if (old_site) old_site->Release();
@@ -10339,21 +10358,34 @@ public:
         hr = prs->InitNew();
         if (FAILED(hr)) { prs->Release(); site->Release(); eng->Close(); eng->Release(); return hr; }
 
+        GuestRef<IActiveScript_> *new_he = nullptr;
+        GuestRef<IActiveScriptParse_> *new_hp = nullptr;
         if (host_) {
-            host_->clear_items();
-            host_->set_engine(eng, prs);
+            new_he = new (std::nothrow) GuestRef<IActiveScript_>(eng);
+            if (new_he) eng->AddRef();
+            new_hp = new (std::nothrow) GuestRef<IActiveScriptParse_>(prs);
+            if (new_hp) prs->AddRef();
         }
-
+        GuestRef<IActiveScript_> *old_he = nullptr;
+        GuestRef<IActiveScriptParse_> *old_hp = nullptr;
+        std::vector<std::pair<std::u16string, GuestRef<IUnknown> *>> old_items;
         IActiveScript_ *old_eng = nullptr;
         IActiveScriptParse_ *old_prs = nullptr;
         ScriptControlSiteObj *old_site = nullptr;
         pthread_mutex_lock(&mu_);
         site->set_hwnd(reinterpret_cast<HWND>(static_cast<intptr_t>(site_hwnd_)));
+        if (host_) {
+            host_->take_items(&old_items);
+            host_->exchange_engine(new_he, new_hp, &old_he, &old_hp);
+        }
         old_eng = engine_; engine_ = eng;
         old_prs = parse_; parse_ = prs;
         old_site = site_; site_ = site;
         language_ = std::move(canon);
         pthread_mutex_unlock(&mu_);
+        for (auto &kv : old_items) if (kv.second) kv.second->drop();
+        if (old_hp) old_hp->drop();
+        if (old_he) old_he->drop();
         if (old_prs) old_prs->Release();
         if (old_eng) { old_eng->Close(); old_eng->Release(); }
         if (old_site) old_site->Release();
@@ -10419,6 +10451,7 @@ public:
         bool has_lang = !language_.empty();
         pthread_mutex_unlock(&mu_);
         if (!has_lang) return E_FAIL;
+        if (!mods_) return E_OUTOFMEMORY;
         mods_->AddRef();
         *pp = mods_;
         return S_OK;
@@ -10426,6 +10459,8 @@ public:
     HRESULT WINAPI get_Error(IScriptError_ **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        *pp = nullptr;
+        if (!err_) return E_OUTOFMEMORY;
         err_->AddRef();
         *pp = err_;
         return S_OK;
@@ -10460,19 +10495,20 @@ public:
     HRESULT WINAPI AddObject(BSTR Name, IDispatch *Object, VARIANT_BOOL AddMembers) override
     {
         std::u16string nm;
-        if (!safe_read_wstr(Name, &nm, false) || nm.empty() || !Object) return E_INVALIDARG;
+        if (!safe_read_wstr(Name, &nm, false) || nm.empty() || !Object || !probe_com_ptr(Object)) return E_INVALIDARG;
         if (host_) {
             host_->set_item(nm, Object);
             IActiveScript_ *eng = host_->get_engine();
             if (eng) {
-                DWORD fl = 0x2u /* SCRIPTITEM_ISVISIBLE */ | (AddMembers ? 0x8u /* SCRIPTITEM_GLOBALMEMBERS */ : 0u);
+                DWORD fl = 0x2u /* SCRIPTITEM_ISVISIBLE */ | 0x4u /* SCRIPTITEM_ISSOURCE */ |
+                           (AddMembers ? 0x8u /* SCRIPTITEM_GLOBALMEMBERS */ : 0u);
                 (void)eng->AddNamedItem(reinterpret_cast<const WCHAR *>(nm.c_str()), fl);
                 eng->Release();
             }
         }
         return S_OK;
     }
-    HRESULT WINAPI Reset() override { err_->Clear(); return S_OK; }
+    HRESULT WINAPI Reset() override { if (err_) err_->Clear(); return S_OK; }
     HRESULT WINAPI AddCode(BSTR Code) override
     {
         std::u16string c;
