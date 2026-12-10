@@ -49,17 +49,12 @@
     "src/dshow_base.cpp": [
       "BaseFilter::FindPin",
       "BaseFilter::GetSyncSource",
-      "BaseFilter::JoinFilterGraph",
       "BaseFilter::QueryFilterInfo",
       "BaseFilter::SetSyncSource",
       "BasePin::ConnectedTo",
-      "BasePin::Disconnect",
-      "InputPin::Disconnect",
       "InputPin::ReceiveConnection",
       "MemInput::GetAllocator",
-      "MemInput::NotifyAllocator",
-      "OutputPin::Connect",
-      "OutputPin::Disconnect"
+      "MemInput::NotifyAllocator"
     ],
     "src/dshow_classes.cpp": [
       "DeviceEnumMoniker::Clone",
@@ -67,13 +62,7 @@
     ],
     "src/dshow_render.cpp": [
       "AllocNotify::AdviseSurfaceAllocator",
-      "AllocNotify::AllocateSurfaceHelper",
-      "AllocNotify::SetD3DDevice",
-      "AudioRenderer::close",
-      "AudioRenderer::connected",
-      "VideoRenderer::disconnected",
-      "VideoRenderer::present",
-      "VideoRenderer::upload"
+      "AllocNotify::SetD3DDevice"
     ],
     "src/dsound.cpp": [
       "Buffer::GetObjectInPath"
@@ -82,12 +71,7 @@
       "DSound::CreateSoundBuffer"
     ],
     "src/dsound_fx.cpp": [
-      "DmoInPlace::Clone",
-      "DmoObject::Flush",
-      "DmoObject::ProcessInput",
-      "DmoObject::ProcessOutput",
-      "DmoObject::SetInputType",
-      "dmo_attach"
+      "DmoObject::ProcessInput"
     ],
     "src/dwrite_fontset.cpp": [
       "FontFaceReference::ensure_file"
@@ -125,15 +109,11 @@
       "AsfTypeHandler::GetCurrentMediaType",
       "ContentInfo::GetEncodingConfigurationPropertyStore",
       "ContentInfo::profile",
-      "Multiplexer::End",
       "Profile::GetStream",
       "Profile::GetStreamByNumber",
       "Profile::GetStreamPrioritization",
-      "Profile::clone",
       "Profile::streams",
       "StreamConfig::GetMediaType",
-      "StreamConfig::clone",
-      "StreamConfig::set_type_owned",
       "StreamConfig::snapshot"
     ],
     "src/mf_video_classes.cpp": [
@@ -143,30 +123,21 @@
       "SchemeHandler::get_resolver"
     ],
     "src/mfbuffer.cpp": [
-      "Allocator::SetDirectXManager",
       "Allocator::lock_all",
       "Tracking::Invoke"
     ],
     "src/mfdxgi.cpp": [
-      "DxgiIface::SetUnknown",
-      "tt_MFLockDXGIDeviceManager",
-      "tt_MFUnlockDXGIDeviceManager"
+      "tt_MFLockDXGIDeviceManager"
     ],
     "src/mfengine.cpp": [
-      "Engine::GetStreamAttribute",
-      "Engine::GetStreamSelection",
-      "Engine::SetStreamSelection",
       "Engine::UpdateVideoStream",
-      "Engine::apply_streams",
       "Engine::build_graph",
       "Engine::load",
-      "Engine::session_event",
-      "Engine::set_source"
+      "Engine::session_event"
     ],
     "src/mfformat.cpp": [
       "EvrVideoMixer::GetInputStreamAttributes",
       "EvrVideoMixer::ProcessInput",
-      "EvrVideoMixer::SetInputType",
       "EvrVideoPresenter::GetCurrentMediaType",
       "EvrVideoPresenter::ProcessMessage"
     ],
@@ -174,8 +145,7 @@
       "Collection::AddElement",
       "Collection::InsertElementAt",
       "EventQueue::QueueEvent",
-      "Sample::AddBuffer",
-      "Sample::ConvertToContiguousBuffer"
+      "Sample::AddBuffer"
     ],
     "src/mfplay.cpp": [
       "MediaItem::GetMetadata",
@@ -218,7 +188,6 @@
       "WaveMediaStream::GetStreamDescriptor"
     ],
     "src/mfreader.cpp": [
-      "SourceReader::SetCurrentMediaType",
       "SourceReader::SetNativeMediaType"
     ],
     "src/mfsession.cpp": [
@@ -226,7 +195,6 @@
       "Node::SetObject",
       "PresentationClock::AddClockStateSink",
       "PresentationClock::GetTimeSource",
-      "PresentationClock::RemoveClockStateSink",
       "PresentationClock::SetTimeSource",
       "PresentationClock::notify",
       "SampleCopierMFT::GetInputCurrentType",
@@ -250,10 +218,7 @@
       "StandardQualityManager::NotifyPresentationClock",
       "StandardQualityManager::NotifyTopology",
       "Topology::AddNode",
-      "Topology::Clear",
-      "Topology::CloneFrom",
-      "Topology::GetNodeByID",
-      "Topology::RemoveNode"
+      "Topology::GetNodeByID"
     ],
     "src/mfsinks.cpp": [
       "ArchiveMediaSink::BeginFinalize",
@@ -271,18 +236,12 @@
       "Sink::QueryInterface",
       "Sink::SetPresentationClock",
       "Sink::presenter",
-      "SinkActivate::DetachObject",
-      "SinkActivate::ShutdownObject",
       "StreamSink::GetMediaSink",
-      "StreamSink::PlaceMarker",
-      "StreamSink::ProcessSample",
-      "TypeHandler::GetMajorType",
-      "TypeHandler::SetCurrentMediaType"
+      "StreamSink::ProcessSample"
     ],
     "src/mfsource.cpp": [
       "MediaSource::GetSourceAttributes",
       "MediaSource::GetStreamAttributes",
-      "MediaSource::Start",
       "SourceStream::RequestSample",
       "SourceStream::acquire_source",
       "SyncResolveCallback::Invoke",
@@ -294,23 +253,14 @@
     ],
     "src/mftransform.cpp": [
       "MftActivate::ActivateObject",
-      "Transform::GetOutputAvailableType",
       "Transform::ProcessInput",
-      "Transform::ProcessOutput",
-      "Transform::SetInputType",
-      "Transform::SetOutputType",
-      "enumerate",
-      "unregister_local"
+      "enumerate"
     ],
     "src/mfwriter.cpp": [
       "FinalizeWait::Invoke",
-      "Writer::Flush",
-      "Writer::GetServiceForStream",
-      "Writer::SetInputMediaType",
       "Writer::WriteSample",
       "Writer::place_params",
-      "Writer::set_target",
-      "Writer::worker"
+      "Writer::set_target"
     ],
     "src/mmdevapi.cpp": [
       "Listener::OnDefaultDeviceChanged"
@@ -340,7 +290,6 @@
     ],
     "src/oleaut32_ext.cpp": [
       "CreateTypeInfo2Impl::AddRefTypeInfo",
-      "CreateTypeLib2Impl::CreateTypeInfo",
       "FontPoint::EnumConnections",
       "FontPoint::snapshot"
     ],
@@ -355,9 +304,6 @@
       "target_of",
       "tt_RegisterDragDrop"
     ],
-    "src/orpc.cpp": [
-      "serve"
-    ],
     "src/p123_com_classes.cpp": [
       "SharedPropertyGroupManagerObj::CreatePropertyGroup",
       "SharedPropertyGroupManagerObj::get_Group",
@@ -365,9 +311,7 @@
       "SharedPropertyGroupObj::CreatePropertyByPosition",
       "SharedPropertyGroupObj::get_Property",
       "SharedPropertyGroupObj::get_PropertyByPosition",
-      "VariantEnumObj::Clone",
       "XmlDocumentObj::get_root",
-      "XmlElemObj::addChild",
       "XmlElemObj::get_children",
       "XmlElemObj::get_text"
     ],
@@ -402,22 +346,9 @@
     ],
     "src/quartz.cpp": [
       "Graph::AddFilter",
-      "Graph::AddSourceFilter",
-      "Graph::Connect",
       "Graph::FindFilterByName",
-      "Graph::ReconnectEx",
-      "Graph::RemoveFilter",
-      "Graph::RenderFile",
-      "Graph::SetDefaultSyncSource",
       "GraphMediaFilter::GetSyncSource",
-      "GraphObjectWithSite::GetSite",
-      "Seeking::GetCapabilities",
-      "Seeking::GetCurrentPosition",
-      "Seeking::GetDuration",
-      "Seeking::GetStopPosition",
-      "Seeking::SetPositions",
-      "Seeking::SetRate",
-      "find_iface"
+      "GraphObjectWithSite::GetSite"
     ],
     "src/rtworkq.cpp": [
       "tt_rtwq_register_platform_events",
@@ -450,11 +381,7 @@
       "reconcile"
     ],
     "src/wgi_ff.cpp": [
-      "AsyncOp::get_Completed",
-      "Motor::LoadEffectAsync"
-    ],
-    "src/wic.cpp": [
-      "Converter::Initialize"
+      "AsyncOp::get_Completed"
     ],
     "src/winrt_net.cpp": [
       "CompletedAsyncObj::get_Completed",
@@ -599,18 +526,6 @@
       "Profile::GetStreamPrioritization"
     ]
   },
-  "host-ctype-locale": {
-    "src/comctl32.cpp": [
-      "tt_comctl32_register:towlower"
-    ],
-    "src/wic_codecs.cpp": [
-      "MatchesMimeType:towlower"
-    ],
-    "src/wic_meta.cpp": [
-      "parse_elem:towlower",
-      "wic_short_name_to_guid:towlower"
-    ]
-  },
   "refguid-null-ub": {
     "src/amd_gpu.cpp": [
       "qi:Factory::QueryInterface"
@@ -673,8 +588,6 @@
       "qi:SwapChain::QueryInterface"
     ],
     "src/ddraw.cpp": [
-      "export:tt_DirectDrawCreateEx",
-      "export:tt_ddraw_DllGetClassObject",
       "qi:Clipper::QueryInterface",
       "qi:D3D3Iface::QueryInterface",
       "qi:D3D7Iface::QueryInterface",
@@ -730,14 +643,6 @@
       "qi:MapiProgressWrapper::QueryInterface"
     ],
     "src/marshal.cpp": [
-      "export:tt_CoGetInterfaceAndReleaseStream",
-      "export:tt_CoGetMarshalSizeMax",
-      "export:tt_CoGetPSClsid",
-      "export:tt_CoGetStandardMarshal",
-      "export:tt_CoMarshalInterThreadInterfaceInStream",
-      "export:tt_CoMarshalInterface",
-      "export:tt_CoRegisterPSClsid",
-      "export:tt_CoUnmarshalInterface",
       "qi:FtmInner::QueryInterface",
       "qi:Ole32PSFactoryBuffer::QueryInterface",
       "qi:Ole32ProxyBuffer::QueryInterface",
