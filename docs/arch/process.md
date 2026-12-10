@@ -155,7 +155,9 @@ process and its children always see each other.
   thread's signal stack (`SA_ONSTACK`; the suspend, stack-dump and `SIGXCPU` handlers do), because there
   may be no room for a signal frame above the zone; nothing may write below a thread's stack pointer
   assuming the 64 KiB under `StackLimit` are writable; the zone is opened again when the thread ends
-  (glibc reuses the stack).
+  (glibc reuses the stack). A stack the program reserved itself (its guard page walks down, `stack_grow_locked`)
+  keeps its lowest quarter, 32 KiB at most, as that room (`stack_room`), a fiber's `TT_FIBER_GUARD`; host
+  code that reaches it leaves the same pending overflow (`tt_stack_end_host`).
 
 ## Direct system calls (`src/syscall.cpp`)
 

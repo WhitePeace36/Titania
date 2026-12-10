@@ -39,7 +39,7 @@ and the user instructions of 20 million rounds (`perf stat`) where the load hide
 | GetOverlappedResult, complete | 4.4 ns | 4.3 ns | |
 | GetOverlappedResultEx with a timeout, complete, event set | 4.4 ns | 36.7 ns | waits on the event as Windows does (it answered from the status alone) |
 | WaitForSingleObject(file) | 15.2 ns | 15.9 ns | |
-| WaitForSingleObject(pipe) | 14.5 ns | 31.3 ns | a pipe end with a pending operation is not signaled: two loads and a call |
+| WaitForSingleObject(pipe) | 14.5 ns | 31.3 ns | a pipe end with a pending operation is not signaled: loads and two calls |
 | WaitForSingleObject(event, signaled) | 199.6 instr. | 197.6 instr. | |
 | pipe create + open + close, no ConnectNamedPipe / pending | 129 / 164 us | 130 / 187 us | a pending accept completes before the open returns (minimum 137 / 155 us) |
 | CriticalSection enter+leave | 119.6 instr. | 119.6 instr. | two threads: minimum 9.9 / 10.0 ns |
