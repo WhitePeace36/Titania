@@ -488,8 +488,8 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
-        if (iid == IID_IUnknown || iid == IID_ITypeComp) { AddRef(); *out = this; return S_OK; }
-        *out = nullptr; return E_NOINTERFACE;
+        if (iid == IID_ITypeComp) { AddRef(); *out = this; return S_OK; }
+        return owner->QueryInterface(iid, out);   /* the type library or type info it belongs to */
     }
     ULONG WINAPI AddRef() override { return owner->AddRef(); }
     ULONG WINAPI Release() override { return owner->Release(); }
@@ -781,6 +781,7 @@ HRESULT WINAPI TypeInfoImpl::QueryInterface(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
     if (iid == IID_IUnknown || iid == IID_ITypeInfo || iid == IID_ITypeInfo2 || iid == IID_TitaniaTypeInfo) { AddRef(); *out = this; return S_OK; }
+    if (iid == IID_ITypeComp) { AddRef(); *out = &comp; return S_OK; }
     *out = nullptr; return E_NOINTERFACE;
 }
 /* a type info lives as long as its library */

@@ -919,6 +919,22 @@ struct ICreateTypeLib2_ : ICreateTypeLib_ {
     virtual HRESULT WINAPI SetHelpStringDll(WCHAR *szFileName) = 0;
 };
 
+/* interfaces of a font's event sinks, which the program implements */
+struct IPropertyNotifySink_ : tt::IUnknown {
+    virtual HRESULT WINAPI OnChanged(LONG dispid) = 0;
+    virtual HRESULT WINAPI OnRequestEdit(LONG dispid) = 0;
+};
+struct IConnectionPoint_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetConnectionInterface(GUID *iid) = 0;
+    virtual HRESULT WINAPI GetConnectionPointContainer(tt::IUnknown **cpc) = 0;
+    virtual HRESULT WINAPI Advise(tt::IUnknown *sink, DWORD *cookie) = 0;
+    virtual HRESULT WINAPI Unadvise(DWORD cookie) = 0;
+    virtual HRESULT WINAPI EnumConnections(tt::IUnknown **out) = 0;
+};
+struct IConnectionPointContainer_ : tt::IUnknown {
+    virtual HRESULT WINAPI EnumConnectionPoints(tt::IUnknown **out) = 0;
+    virtual HRESULT WINAPI FindConnectionPoint(const GUID &iid, IConnectionPoint_ **cp) = 0;
+};
 } // namespace tt_oleaut_com
 
 using tt_oleaut_com::IFont_;
@@ -928,6 +944,9 @@ using tt_oleaut_com::ICreateTypeInfo_;
 using tt_oleaut_com::ICreateTypeInfo2_;
 using tt_oleaut_com::ICreateTypeLib_;
 using tt_oleaut_com::ICreateTypeLib2_;
+using tt_oleaut_com::IPropertyNotifySink_;
+using tt_oleaut_com::IConnectionPoint_;
+using tt_oleaut_com::IConnectionPointContainer_;
 
 namespace {
 
@@ -1031,6 +1050,37 @@ struct OleFontDispTearOff final : IDispatch {
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *) override;
 };
 
+TT_GUID(IID_IConnectionPointContainer_, 0xB196B284, 0xBAB4, 0x101A, 0xB6, 0x9C, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07);
+TT_GUID(IID_IConnectionPoint_,   0xB196B286, 0xBAB4, 0x101A, 0xB6, 0x9C, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07);
+TT_GUID(IID_IFontEventsDisp_,    0x4EF6100A, 0xAF88, 0x11D0, 0x98, 0x46, 0x00, 0xC0, 0x4F, 0xC2, 0x99, 0x93);
+TT_GUID(IID_IPropertyNotifySink_, 0x9BFBBC02, 0xEFF1, 0x101A, 0x84, 0xED, 0x00, 0xAA, 0x00, 0x34, 0x1D, 0x07);
+/* one connection point of a font (its container's lifetime); sinks are called without the lock held */
+struct FontPoint final : IConnectionPoint_ {
+    OleFontImpl *o = nullptr;
+    const GUID *iid = nullptr;
+    std::map<DWORD, tt::IUnknown *> sinks;
+    DWORD next = 0;
+    ~FontPoint() { for (auto &s : sinks) s.second->Release(); }
+    std::vector<tt::IUnknown *> snapshot();   /* referenced */
+    HRESULT WINAPI QueryInterface(const GUID &id, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetConnectionInterface(GUID *out) override { if (!out) return E_POINTER; *out = *iid; return S_OK; }
+    HRESULT WINAPI GetConnectionPointContainer(tt::IUnknown **cpc) override;
+    HRESULT WINAPI Advise(tt::IUnknown *sink, DWORD *cookie) override;
+    HRESULT WINAPI Unadvise(DWORD cookie) override;
+    HRESULT WINAPI EnumConnections(tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+};
+struct FontPoints final : IConnectionPointContainer_ {
+    OleFontImpl *o = nullptr;
+    FontPoint events, notify;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI EnumConnectionPoints(tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI FindConnectionPoint(const GUID &iid, IConnectionPoint_ **cp) override;
+};
+
 struct OleFontImpl final : IFont_ {
     LONG refs = 1;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1043,8 +1093,10 @@ struct OleFontImpl final : IFont_ {
     HANDLE hfont = nullptr;
     std::map<HANDLE, LONG> hfont_refs; /* refcounts for active/AddRefHfont handles (H10) */
     OleFontDispTearOff disp;
+    FontPoints points;
+    void changed(LONG dispid);   /* tells the sinks, after a property was set; no lock held */
 
-    OleFontImpl() { disp.o = this; }
+    OleFontImpl() { disp.o = points.o = points.events.o = points.notify.o = this; points.events.iid = &IID_IFontEventsDisp_; points.notify.iid = &IID_IPropertyNotifySink_; }
     ~OleFontImpl()
     {
         auto del = ext_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
@@ -1116,6 +1168,7 @@ struct OleFontImpl final : IFont_ {
         if (iid == IID_IFontDisp_ || iid == IID_IDispatch_ext) {
             AddRef(); *out = static_cast<IDispatch *>(&disp); return S_OK;
         }
+        if (iid == IID_IConnectionPointContainer_) { AddRef(); *out = &points; return S_OK; }
         *out = nullptr;
         return E_NOINTERFACE;
     }
@@ -1136,25 +1189,24 @@ struct OleFontImpl final : IFont_ {
     HRESULT WINAPI put_Name(BSTR nm) override
     {
         if (!nm) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
-        name.assign(nm, tt_SysStringLen(nm));
-        invalidate_hfont_locked();
+        { tt::ScopedLock l(lock); name.assign(nm, tt_SysStringLen(nm)); invalidate_hfont_locked(); }
+        changed(0);
         return S_OK;
     }
     HRESULT WINAPI get_Size(CY_ *psize) override { if (!psize) return E_POINTER; tt::ScopedLock l(lock); *psize = size; return S_OK; }
-    HRESULT WINAPI put_Size(CY_ sz) override { tt::ScopedLock l(lock); size = sz; invalidate_hfont_locked(); return S_OK; }
+    HRESULT WINAPI put_Size(CY_ sz) override { { tt::ScopedLock l(lock); size = sz; invalidate_hfont_locked(); } changed(2); return S_OK; }
     HRESULT WINAPI get_Bold(BOOL *p) override { if (!p) return E_POINTER; tt::ScopedLock l(lock); *p = (weight > 550) ? TRUE : FALSE; return S_OK; }
-    HRESULT WINAPI put_Bold(BOOL b) override { tt::ScopedLock l(lock); weight = b ? 700 : 400; invalidate_hfont_locked(); return S_OK; }
+    HRESULT WINAPI put_Bold(BOOL b) override { { tt::ScopedLock l(lock); weight = b ? 700 : 400; invalidate_hfont_locked(); } changed(3); return S_OK; }
     HRESULT WINAPI get_Italic(BOOL *p) override { if (!p) return E_POINTER; tt::ScopedLock l(lock); *p = italic; return S_OK; }
-    HRESULT WINAPI put_Italic(BOOL b) override { tt::ScopedLock l(lock); italic = b ? TRUE : FALSE; invalidate_hfont_locked(); return S_OK; }
+    HRESULT WINAPI put_Italic(BOOL b) override { { tt::ScopedLock l(lock); italic = b ? TRUE : FALSE; invalidate_hfont_locked(); } changed(4); return S_OK; }
     HRESULT WINAPI get_Underline(BOOL *p) override { if (!p) return E_POINTER; tt::ScopedLock l(lock); *p = underline; return S_OK; }
-    HRESULT WINAPI put_Underline(BOOL b) override { tt::ScopedLock l(lock); underline = b ? TRUE : FALSE; invalidate_hfont_locked(); return S_OK; }
+    HRESULT WINAPI put_Underline(BOOL b) override { { tt::ScopedLock l(lock); underline = b ? TRUE : FALSE; invalidate_hfont_locked(); } changed(5); return S_OK; }
     HRESULT WINAPI get_Strikethrough(BOOL *p) override { if (!p) return E_POINTER; tt::ScopedLock l(lock); *p = strikethrough; return S_OK; }
-    HRESULT WINAPI put_Strikethrough(BOOL b) override { tt::ScopedLock l(lock); strikethrough = b ? TRUE : FALSE; invalidate_hfont_locked(); return S_OK; }
+    HRESULT WINAPI put_Strikethrough(BOOL b) override { { tt::ScopedLock l(lock); strikethrough = b ? TRUE : FALSE; invalidate_hfont_locked(); } changed(6); return S_OK; }
     HRESULT WINAPI get_Weight(SHORT *p) override { if (!p) return E_POINTER; tt::ScopedLock l(lock); *p = weight; return S_OK; }
-    HRESULT WINAPI put_Weight(SHORT w) override { tt::ScopedLock l(lock); weight = w; invalidate_hfont_locked(); return S_OK; }
+    HRESULT WINAPI put_Weight(SHORT w) override { { tt::ScopedLock l(lock); weight = w; invalidate_hfont_locked(); } changed(7); return S_OK; }
     HRESULT WINAPI get_Charset(SHORT *p) override { if (!p) return E_POINTER; tt::ScopedLock l(lock); *p = charset; return S_OK; }
-    HRESULT WINAPI put_Charset(SHORT c) override { tt::ScopedLock l(lock); charset = c; invalidate_hfont_locked(); return S_OK; }
+    HRESULT WINAPI put_Charset(SHORT c) override { { tt::ScopedLock l(lock); charset = c; invalidate_hfont_locked(); } changed(8); return S_OK; }
     HRESULT WINAPI get_hFont(HANDLE *phfont) override
     {
         if (!phfont) return E_POINTER;
@@ -1196,7 +1248,8 @@ struct OleFontImpl final : IFont_ {
     }
     HRESULT WINAPI SetRatio(LONG cyL, LONG cyH) override
     {
-        if (cyL <= 0 || cyH <= 0) return E_INVALIDARG;
+        if (!cyL || !cyH) return E_FAIL;
+        if (cyL == 1 && cyH == 1) return S_OK;   /* leaves the scaling alone */
         tt::ScopedLock l(lock);
         cy_logical = cyL; cy_himetric = cyH;
         invalidate_hfont_locked();
@@ -1253,6 +1306,81 @@ struct OleFontImpl final : IFont_ {
     HRESULT WINAPI SetHdc(HANDLE hDC) override { (void)hDC; return S_OK; }
 };
 
+std::vector<tt::IUnknown *> FontPoint::snapshot()
+{
+    std::vector<tt::IUnknown *> v;
+    tt::ScopedLock l(o->lock);
+    for (auto &s : sinks) { s.second->AddRef(); v.push_back(s.second); }
+    return v;
+}
+HRESULT WINAPI FontPoint::QueryInterface(const GUID &id, void **out)
+{
+    if (!out) return E_POINTER;
+    if (id == IID_IUnknown || id == IID_IConnectionPoint_) { AddRef(); *out = this; return S_OK; }
+    *out = nullptr;
+    return E_NOINTERFACE;
+}
+ULONG WINAPI FontPoint::AddRef() { return o->AddRef(); }
+ULONG WINAPI FontPoint::Release() { return o->Release(); }
+HRESULT WINAPI FontPoint::GetConnectionPointContainer(tt::IUnknown **cpc)
+{
+    if (!cpc) return E_POINTER;
+    o->AddRef();
+    *cpc = &o->points;
+    return S_OK;
+}
+HRESULT WINAPI FontPoint::Advise(tt::IUnknown *sink, DWORD *cookie)
+{
+    if (!sink || !cookie) return E_POINTER;
+    *cookie = 0;
+    tt::IUnknown *s = nullptr;
+    if (sink->QueryInterface(*iid, (void **)&s) < 0 || !s) return (HRESULT)0x80040202;   /* CONNECT_E_CANNOTCONNECT */
+    tt::ScopedLock l(o->lock);
+    sinks[++next] = s;
+    *cookie = next;
+    return S_OK;
+}
+HRESULT WINAPI FontPoint::Unadvise(DWORD cookie)
+{
+    tt::IUnknown *s = nullptr;
+    {
+        tt::ScopedLock l(o->lock);
+        auto it = sinks.find(cookie);
+        if (it == sinks.end()) return (HRESULT)0x80040200;   /* CONNECT_E_NOCONNECTION */
+        s = it->second;
+        sinks.erase(it);
+    }
+    s->Release();
+    return S_OK;
+}
+HRESULT WINAPI FontPoints::QueryInterface(const GUID &iid, void **out) { return o->QueryInterface(iid, out); }
+ULONG WINAPI FontPoints::AddRef() { return o->AddRef(); }
+ULONG WINAPI FontPoints::Release() { return o->Release(); }
+HRESULT WINAPI FontPoints::FindConnectionPoint(const GUID &iid, IConnectionPoint_ **cp)
+{
+    if (!cp) return E_POINTER;
+    *cp = nullptr;
+    FontPoint *p = iid == *events.iid ? &events : iid == *notify.iid ? &notify : nullptr;
+    if (!p) return (HRESULT)0x80040200;   /* CONNECT_E_NOCONNECTION */
+    p->AddRef();
+    *cp = p;
+    return S_OK;
+}
+void OleFontImpl::changed(LONG dispid)
+{
+    static const char16_t *const names[] = { u"Name", nullptr, u"Size", u"Bold", u"Italic", u"Underline", u"Strikethrough", u"Weight", u"Charset" };
+    static const GUID null_iid = {};
+    for (tt::IUnknown *u : points.events.snapshot()) {   /* FontChanged(PropertyName) */
+        VARIANT arg; tt_VariantInit(&arg);
+        arg.vt = VT_BSTR;
+        arg.bstrVal = tt_SysAllocString((const WCHAR *)names[dispid]);
+        DISPPARAMS dp = { &arg, nullptr, 1, 0 };
+        ((IDispatch *)u)->Invoke(9 /* DISPID_FONT_CHANGED */, null_iid, 0, 1 /* DISPATCH_METHOD */, &dp, nullptr, nullptr, nullptr);
+        tt_VariantClear(&arg);
+        u->Release();
+    }
+    for (tt::IUnknown *u : points.notify.snapshot()) { ((IPropertyNotifySink_ *)u)->OnChanged(dispid); u->Release(); }
+}
 HRESULT WINAPI OleFontDispTearOff::QueryInterface(const GUID &iid, void **out) { return o->QueryInterface(iid, out); }
 ULONG WINAPI OleFontDispTearOff::AddRef() { return o->AddRef(); }
 ULONG WINAPI OleFontDispTearOff::Release() { return o->Release(); }
@@ -1508,7 +1636,27 @@ struct OlePictureImpl final : IPicture_ {
             }
         }
 
-        /* 4. Fallback via GDI+ (PNG / JPEG / GIF / TIFF) */
+        /* 4. Placeable WMF (Aldus): a 22-byte header with the picture's box in units per inch, then the metafile */
+        static const uint8_t apm_key[4] = { 0xD7, 0xCD, 0xC6, 0x9A };
+        if (sz > 22 + 18 && memcmp(data, apm_key, 4) == 0) {
+            int16_t box[4];
+            uint16_t inch;
+            memcpy(box, data + 6, sizeof box);
+            memcpy(&inch, data + 14, sizeof inch);
+            auto smf = ext_api<HANDLE (WINAPI *)(UINT, const BYTE *)>("gdi32", "SetMetaFileBitsEx");
+            HANDLE hm = inch && smf ? smf((UINT)(sz - 22), data + 22) : nullptr;
+            if (hm) {
+                desc.picType = PICTYPE_METAFILE;
+                desc.wmf.hmeta = hm;
+                desc.wmf.xExt = (box[2] - box[0]) * 2540 / inch;
+                desc.wmf.yExt = (box[3] - box[1]) * 2540 / inch;
+                own = TRUE;
+                measure_locked();
+                return S_OK;
+            }
+        }
+
+        /* 5. Fallback via GDI+ (PNG / JPEG / GIF / TIFF) */
         auto csohg = ext_api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **)>("ole32", "CreateStreamOnHGlobal");
         auto galloc = ext_api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc");
         auto glock = ext_api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
@@ -1661,8 +1809,10 @@ struct OlePictureImpl final : IPicture_ {
         /* Snapshot serialized bytes under lock, then release lock before calling guest pStream->Write (H3, C5) */
         uint8_t *buf = nullptr;
         size_t buf_sz = 0;
+        HANDLE emf = nullptr;
         {
             tt::ScopedLock l(lock);
+            if (desc.picType == PICTYPE_ENHMETAFILE) emf = desc.emf.hemf;
             if (!raw_data.empty() && (fSaveMemCopy || keep_orig)) {
                 buf_sz = raw_data.size();
                 buf = (uint8_t *)malloc(buf_sz);
@@ -1698,6 +1848,12 @@ struct OlePictureImpl final : IPicture_ {
                     ddc(dc);
                 }
             }
+        }
+        if (!buf && emf) {
+            auto gb = ext_api<UINT (WINAPI *)(HANDLE, UINT, uint8_t *)>("gdi32", "GetEnhMetaFileBits");
+            buf_sz = gb ? gb(emf, 0, nullptr) : 0;
+            if (buf_sz && !(buf = (uint8_t *)malloc(buf_sz))) return E_OUTOFMEMORY;
+            if (buf_sz) buf_sz = gb(emf, (UINT)buf_sz, buf);
         }
         if (!buf || !buf_sz) {
             free(buf);
@@ -1774,28 +1930,76 @@ static HRESULT stream_read_exact(IStream_ *stm, uint8_t *dst, ULONG len)
     return S_OK;
 }
 
+/* The bytes of a stored picture (IPicture's IPersistStream form, OleLoadPicture): any number of 8-byte "lt\0\0" + size
+ * headers, then the picture (oleaut32:olepicture test_pic stacks up to eight headers). The last header's size replaces
+ * lSize, and a size of 0 is the empty picture (S_OK, *total 0). lSize <= 0 without a header: to the end of the stream.
+ * Headers are only lengths to check, never trusted beyond the limit. After a failure the stream stays where the read
+ * ended (Windows' position there is not known; Wine does not restore it either). */
+static HRESULT read_picture_stream(IStream_ *stm, LONG lSize, uint8_t **out, size_t *total)
+{
+    constexpr size_t MAX_PIC_BYTES = 64u << 20;
+    *out = nullptr; *total = 0;
+    auto read = [stm](uint8_t *dst, size_t len, size_t *done) {   /* up to len bytes; *done < len: the stream ended */
+        for (*done = 0; *done < len; ) {
+            ULONG got = 0;
+            HRESULT hr = stm->Read(dst + *done, (ULONG)(len - *done), &got);
+            if (got > len - *done) return E_FAIL;
+            if (hr < 0 || got == 0) break;
+            *done += got;
+        }
+        return S_OK;
+    };
+    uint8_t first[8];
+    size_t nfirst = 0;
+    for (unsigned headers = 0; ; headers++) {
+        /* never past the size the caller named: the stream may hold more objects behind a tiny picture */
+        size_t peek = lSize > 0 && (size_t)lSize < sizeof first ? (size_t)lSize : sizeof first;
+        if (read(first, peek, &nfirst) < 0) return E_FAIL;
+        if (nfirst != sizeof first || memcmp(first, "lt\0\0", 4) != 0) break;
+        uint32_t n = 0;
+        memcpy(&n, first + 4, 4);
+        if (n > MAX_PIC_BYTES) return E_OUTOFMEMORY;
+        if (headers >= 4096) return E_FAIL;
+        if (!n) return S_OK;
+        lSize = (LONG)n;
+    }
+    if (lSize > 0 && (size_t)lSize > MAX_PIC_BYTES) return E_OUTOFMEMORY;
+    size_t limit = lSize > 0 ? (size_t)lSize : MAX_PIC_BYTES, cap = lSize > 0 ? limit : 16384, n = nfirst;
+    uint8_t *buf = (uint8_t *)malloc(cap);   /* nfirst <= cap: peek is bounded by lSize */
+    if (!buf) return E_OUTOFMEMORY;
+    memcpy(buf, first, nfirst);
+    for (;;) {
+        size_t got = 0;
+        if (read(buf + n, cap - n, &got) < 0) { free(buf); return E_FAIL; }
+        n += got;
+        if (n < cap || cap == limit) break;
+        size_t ncap = std::min(cap * 2, limit);
+        uint8_t *nb = (uint8_t *)realloc(buf, ncap);
+        if (!nb) { free(buf); return E_OUTOFMEMORY; }
+        buf = nb; cap = ncap;
+    }
+    if (!n) { free(buf); return E_FAIL; }
+    *out = buf; *total = n;
+    return S_OK;
+}
+
 HRESULT WINAPI OlePicPersistTearOff::Load(IStream_ *pStm)
 {
     if (!pStm) return E_POINTER;
-    uint32_t hdr[2] = {};
-    if (stream_read_exact(pStm, (uint8_t *)hdr, 8) < 0 || hdr[0] != 0x0000746Cu || hdr[1] > (64u << 20)) return E_FAIL;
-    if (hdr[1] == 0) {
-        tt::ScopedLock l(o->lock);
-        o->destroy_handle_locked();
-        o->raw_data.clear();
-        o->measure_locked();
-        return S_OK;
-    }
-    uint8_t *buf = (uint8_t *)malloc(hdr[1]);
-    if (!buf) return E_OUTOFMEMORY;
-    if (stream_read_exact(pStm, buf, hdr[1]) < 0) {
-        free(buf);
-        return E_FAIL;
-    }
+    uint8_t *buf;
+    size_t total;
+    HRESULT hr = read_picture_stream(pStm, 0, &buf, &total);
+    if (hr < 0) return hr;
     tt::ScopedLock l(o->lock);
-    HRESULT hr = o->load_bytes_locked(buf, hdr[1]);
-    free(buf);
-    return hr;
+    if (buf) {
+        hr = o->load_bytes_locked(buf, total);
+        free(buf);
+        return hr;
+    }
+    o->destroy_handle_locked();   /* the empty picture */
+    o->raw_data.clear();
+    o->measure_locked();
+    return S_OK;
 }
 HRESULT WINAPI OlePicPersistTearOff::Save(IStream_ *pStm, BOOL)
 {
@@ -1836,7 +2040,6 @@ static WINAPI HRESULT tt_OleCreateFontIndirect(FONTDESC_ *lpFontDesc, const GUID
 {
     if (!riid || !lplpvObj) return E_POINTER;
     *lplpvObj = nullptr;
-    if (lpFontDesc && lpFontDesc->cbSizeofstruct != sizeof(FONTDESC_)) return E_INVALIDARG;
     OleFontImpl *f = new (std::nothrow) OleFontImpl();
     if (!f) return E_OUTOFMEMORY;
     if (lpFontDesc) {
@@ -1891,6 +2094,12 @@ static WINAPI HRESULT tt_OleCreatePictureIndirect(PICTDESC_ *lpPictDesc, const G
     return hr;
 }
 
+/* the classes themselves: Visual Basic programs create their fonts and pictures with CoCreateInstance */
+static HRESULT create_std_font(const GUID &iid, void **out) { return tt_OleCreateFontIndirect(nullptr, &iid, out); }
+static HRESULT create_std_picture(const GUID &iid, void **out) { return tt_OleCreatePictureIndirect(nullptr, &iid, TRUE, out); }
+TT_COM_CLASS(StdFont, CLSID_StdFont_, create_std_font)
+TT_COM_CLASS(StdPicture, CLSID_StdPicture_, create_std_picture)
+
 static WINAPI HRESULT tt_OleLoadPictureEx(IStream_ *lpstream, LONG lSize, BOOL fRunMode, const GUID *riid,
                                           DWORD xSizeDesired, DWORD ySizeDesired, DWORD dwFlags, void **lplpvObj)
 {
@@ -1899,83 +2108,13 @@ static WINAPI HRESULT tt_OleLoadPictureEx(IStream_ *lpstream, LONG lSize, BOOL f
     *lplpvObj = nullptr;
     if (!lpstream) return E_POINTER;
 
-    constexpr size_t MAX_PIC_BYTES = 64u << 20;
-    /* The picture may be preceded by any number of 8-byte "lt\0\0" + size headers (IPersistStream's form; oleaut32:
-     * olepicture test_pic stacks up to eight); the last header's size replaces lSize and a size of 0 is the empty
-     * picture. Each header is only a length to check, never trusted beyond MAX_PIC_BYTES. */
-    uint8_t first[8];
-    size_t nfirst = 0;
-    bool empty = false;
-    for (unsigned headers = 0; ; headers++) {
-        nfirst = 0;
-        while (nfirst < sizeof first) {
-            ULONG got = 0;
-            HRESULT hr = lpstream->Read(first + nfirst, (ULONG)(sizeof first - nfirst), &got);
-            if (got > sizeof first - nfirst) return E_FAIL;
-            if (hr < 0 || got == 0) break;
-            nfirst += got;
-        }
-        if (nfirst != sizeof first || memcmp(first, "lt\0\0", 4) != 0) break;
-        uint32_t n = 0;
-        memcpy(&n, first + 4, 4);
-        if (n > MAX_PIC_BYTES) return E_OUTOFMEMORY;
-        if (headers >= 4096) return E_FAIL;
-        if (!n) { empty = true; break; }
-        lSize = (LONG)n;
-    }
-    if (empty) {   /* PICTYPE_NONE, as VB programs store an unset picture */
-        OlePictureImpl *e = new (std::nothrow) OlePictureImpl();
-        if (!e) return E_OUTOFMEMORY;
-        HRESULT hr = e->QueryInterface(*riid, lplpvObj);
-        e->Release();
-        return hr;
-    }
-    uint8_t *buf = nullptr;
-    size_t total = 0;
-    if (lSize > 0) {
-        if ((uint64_t)lSize > MAX_PIC_BYTES) return E_OUTOFMEMORY;
-        buf = (uint8_t *)malloc((size_t)lSize > nfirst ? (size_t)lSize : nfirst);
-        if (!buf) return E_OUTOFMEMORY;
-        memcpy(buf, first, nfirst);
-        total = nfirst;
-        while (total < (size_t)lSize) {
-            ULONG want = (ULONG)((size_t)lSize - total);
-            ULONG got = 0;
-            HRESULT hr = lpstream->Read(buf + total, want, &got);
-            if (got > want) { free(buf); return E_FAIL; }
-            if (hr < 0 || got == 0) break;
-            total += got;
-        }
-    } else {
-        size_t cap = nfirst;
-        uint8_t chunk[8192];
-        if (nfirst && !(buf = (uint8_t *)malloc(nfirst))) return E_OUTOFMEMORY;
-        if (nfirst) memcpy(buf, first, nfirst);
-        total = nfirst;
-        while (total < MAX_PIC_BYTES) {
-            ULONG want = (ULONG)((MAX_PIC_BYTES - total < sizeof(chunk)) ? (MAX_PIC_BYTES - total) : sizeof(chunk));
-            ULONG got = 0;
-            HRESULT hr = lpstream->Read(chunk, want, &got);
-            if (got > want) { free(buf); return E_FAIL; }
-            if (hr < 0 || got == 0) break;
-            if (total + got > cap) {
-                size_t ncap = cap ? cap * 2 : 16384;
-                while (ncap < total + got) ncap *= 2;
-                if (ncap > MAX_PIC_BYTES) ncap = MAX_PIC_BYTES;
-                uint8_t *nb = (uint8_t *)realloc(buf, ncap);
-                if (!nb) { free(buf); return E_OUTOFMEMORY; }
-                buf = nb;
-                cap = ncap;
-            }
-            memcpy(buf + total, chunk, got);
-            total += got;
-        }
-    }
-    if (!buf || total == 0) { free(buf); return E_FAIL; }
-
-    OlePictureImpl *p = new (std::nothrow) OlePictureImpl();
+    uint8_t *buf;
+    size_t total;
+    HRESULT hr = read_picture_stream(lpstream, lSize, &buf, &total);
+    if (hr < 0) return hr;
+    OlePictureImpl *p = new (std::nothrow) OlePictureImpl();   /* PICTYPE_NONE: an unset picture as VB programs store it */
     if (!p) { free(buf); return E_OUTOFMEMORY; }
-    HRESULT hr = p->load_bytes_locked(buf, total);
+    if (buf) hr = p->load_bytes_locked(buf, total);
     free(buf);
     if (hr >= 0) hr = p->QueryInterface(*riid, lplpvObj);
     p->Release();
