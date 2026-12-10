@@ -2467,6 +2467,7 @@ static void test_keys_588b(void)
     NAME("link"); oa.attrs = 0x140 /* OBJ_OPENLINK */; r = open(&h, KEY_READ, &oa); CHECK(r == 0 && !query(h, 0, &q, sizeof q, &len) && q.u[3] == 8 && !RegQueryValueExW(h, L"SymbolicLinkValue", NULL, NULL, NULL, &n), "OBJ_OPENLINK %lx", r); if (!r) CloseHandle(h);
     CHECK(RegCreateKeyExW(k, L"link", 0, NULL, REG_OPTION_CREATE_LINK, KEY_READ, NULL, &k2, NULL) == ERROR_ALREADY_EXISTS, "there already");
     oa.attrs = 0x40; r = create(&h, KEY_READ, &oa, 0, NULL, REG_OPTION_CREATE_LINK, NULL); CHECK(r == (LONG)0xC0000035 && !h, "there already %lx", r);
+    RegCreateKeyW(k, L"\xc4\x434", &k2); RegCloseKey(k2);
     /* kept in a hive file */
     { LONG (WINAPI *priv)(ULONG, BOOLEAN, BOOLEAN, BOOLEAN *) = (void *)GetProcAddress(nt, "RtlAdjustPrivilege"); BOOLEAN was; priv(17, TRUE, FALSE, &was); priv(18, TRUE, FALSE, &was); }
     WCHAR tmp[MAX_PATH], file[MAX_PATH]; GetTempPathW(MAX_PATH, tmp); swprintf(file, MAX_PATH, L"%lslink588.hiv", tmp); DeleteFileW(file);
@@ -2474,6 +2475,7 @@ static void test_keys_588b(void)
     CHECK(!RegDeleteTreeW(k, NULL) && RegRestoreKeyW(k, file, 8 /* REG_FORCE_RESTORE */) == 0, "restore"); DeleteFileW(file);
     RegCloseKey(link);
     CHECK(!RegOpenKeyW(k, L"link\\sub", &k2), "still a link"); RegCloseKey(k2);
+    r = RegOpenKeyW(k, L"\xe4\x414", &k2); CHECK(r == 0, "a name of a hive file, another case %ld", r); if (!r) RegCloseKey(k2);
     n = 300; CHECK(!RegEnumValueW(k, 0, w, &n, NULL, NULL, NULL, NULL) && !wcscmp(w, L"zeta"), "values in their order: %ls", w);
     RegOpenKeyExW(k, L"link", REG_OPTION_OPEN_LINK, KEY_ALL_ACCESS, &link);
     /* in a circle, not from \Registry */
