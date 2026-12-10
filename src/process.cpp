@@ -464,14 +464,34 @@ static void process_params_fill(void)
 }
 
 struct dead_tid_entry { DWORD tid, code; };
-static dead_tid_entry dead_tid_ring[64];
-static unsigned dead_tid_pos;   /* tt_threads_lock */
+static dead_tid_entry dead_tid_ring[256];
+static unsigned dead_tid_pos;
+static pthread_mutex_t dead_tid_lock = PTHREAD_MUTEX_INITIALIZER;   /* leaf lock: never nest with tt_threads_lock */
+
+static void dead_tid_clear(DWORD tid)
+{
+    if (!tid) return;
+    pthread_mutex_lock(&dead_tid_lock);
+    for (auto &e : dead_tid_ring) if (e.tid == tid) { e.tid = 0; break; }
+    pthread_mutex_unlock(&dead_tid_lock);
+}
+
+static void dead_tid_record(DWORD tid, DWORD code)
+{
+    if (!tid) return;
+    pthread_mutex_lock(&dead_tid_lock);
+    bool found = false;
+    for (auto &e : dead_tid_ring) if (e.tid == tid) { e.code = code; found = true; break; }
+    if (!found) {
+        dead_tid_ring[dead_tid_pos & 255u] = { tid, code };
+        dead_tid_pos++;
+    }
+    pthread_mutex_unlock(&dead_tid_lock);
+}
 
 void tt_thread_list_add(tt_thread *t)
 {
     pthread_mutex_lock(&tt_threads_lock);
-    DWORD tid = (DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
-    if (tid) for (auto &e : dead_tid_ring) if (e.tid == tid) { e.tid = 0; break; }
     t->next = tt_threads; tt_threads = t;
     pthread_mutex_unlock(&tt_threads_lock);
 }
@@ -482,16 +502,9 @@ void tt_thread_list_add(tt_thread *t)
 static tt_thread *ended_threads;   /* tt_threads_lock */
 void tt_process::thread_list_remove(tt_thread *t)
 {
-    pthread_mutex_lock(&tt_threads_lock);
     DWORD tid = (DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
-    if (tid) {
-        bool found = false;
-        for (auto &e : dead_tid_ring) if (e.tid == tid) { e.code = t->exit_code; found = true; break; }
-        if (!found) {
-            dead_tid_ring[dead_tid_pos & 63u] = { tid, t->exit_code };
-            dead_tid_pos++;
-        }
-    }
+    dead_tid_record(tid, t->exit_code);
+    pthread_mutex_lock(&tt_threads_lock);
     for (tt_thread **pp = &tt_threads; *pp; pp = &(*pp)->next) if (*pp == t) {
         *pp = t->next;
         t->next = NULL;
@@ -501,15 +514,15 @@ void tt_process::thread_list_remove(tt_thread *t)
     pthread_mutex_unlock(&tt_threads_lock);
 }
 
-bool tt_thread_dead_exit_code(DWORD tid, DWORD *code)
+bool tt_process::tt_thread_dead_exit_code(DWORD tid, DWORD *code)
 {
     if (!tid) return false;
     bool ok = false;
-    pthread_mutex_lock(&tt_threads_lock);
+    pthread_mutex_lock(&dead_tid_lock);
     for (const auto &e : dead_tid_ring) {
         if (e.tid == tid) { if (code) *code = e.code; ok = true; break; }
     }
-    pthread_mutex_unlock(&tt_threads_lock);
+    pthread_mutex_unlock(&dead_tid_lock);
     return ok;
 }
 /* The tt_thread itself: recycled when the last reference goes -- the host thread's (dropped once reap_threads has
@@ -724,8 +737,10 @@ static void thread_bind(tt_thread *t)
 #ifndef __x86_64__
     { extern void *tt_syscall_wow64_transition(void); *(void **)(t->teb + 0xC0) = tt_syscall_wow64_transition(); }
 #endif
-    tt_proclist_thread_add((DWORD)syscall(SYS_gettid));
-    __atomic_store_n(&t->tid, (pid_t)syscall(SYS_gettid), __ATOMIC_RELEASE);   /* after GS: SuspendThread signals once it sees the tid */
+    pid_t tid = (pid_t)syscall(SYS_gettid);
+    dead_tid_clear((DWORD)tid);
+    tt_proclist_thread_add((DWORD)tid);
+    __atomic_store_n(&t->tid, tid, __ATOMIC_RELEASE);   /* after GS: SuspendThread signals once it sees the tid */
     if (__builtin_expect(bind_delay_ms, 0)) {   /* the test hook (TitaniaRegionTest op 20): widen the window after the tid store */
         int ms = __atomic_exchange_n(&bind_delay_ms, 0, __ATOMIC_ACQ_REL);
         struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000 };

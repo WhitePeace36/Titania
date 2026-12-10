@@ -663,11 +663,16 @@ static void rthread_end_seen(tt_object *t)
     epoll_ctl(monitor_epoll, EPOLL_CTL_DEL, t->u.thread.end_fd, NULL);
     close(t->u.thread.end_fd);
     t->u.thread.end_fd = -1;
-    if (t->u.thread.byid) {   /* a thread of another process (its thread pidfd): query its exit code from the target broker */
+    if (t->u.thread.byid) {   /* a thread of another process (its thread pidfd): query its exit code briefly if peer is alive */
         DWORD code = t->u.thread.exit_code;
-        if (t->u.thread.proc && t->u.thread.tid) {
+        tt_object *p = t->u.thread.proc;
+        if (p && __atomic_load_n(&p->u.process.exited, __ATOMIC_ACQUIRE)) {
+            code = p->u.process.status;
+        } else if (p && t->u.thread.tid &&
+                   (p->u.process.pidfd < 0 || !pidfd_readable(p->u.process.pidfd, 0)) &&
+                   !tt_proc_stopped(p->u.process.pid)) {
             tt_rthread_info info = {}; DWORD out = 0;
-            if (!tt_hbroker_tthread(t->u.thread.proc->u.process.pid, t->u.thread.tid, TT_MT_INFO, 0, NULL, 0, 0, &out, &info, NULL, NULL) && info.ended)
+            if (!tt_hbroker_tthread(p->u.process.pid, t->u.thread.tid, TT_MT_INFO, 1, NULL, 0, 0, &out, &info, NULL, NULL) && info.ended)
                 code = info.exit_code;
         }
         rthread_signal(t, code);
@@ -783,7 +788,7 @@ static void monitor_start(void)
     if (monitor_epoll < 0) {
         monitor_epoll = epoll_create1(EPOLL_CLOEXEC);
         pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-        pthread_attr_setstacksize(&a, 64 << 10);
+        pthread_attr_setstacksize(&a, 128 << 10);
         pthread_create(&th, &a, monitor_main, NULL);
         pthread_attr_destroy(&a);
     }

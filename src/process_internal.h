@@ -90,6 +90,7 @@ DWORD thread_context(tt_thread *t, CONTEXT *c, bool set);
 tt_thread *thread_from_handle(HANDLE h, tt::Ref &ref);
 bool thread_from_handle_ok(HANDLE h);
 void thread_list_remove(tt_thread *t);
+bool tt_thread_dead_exit_code(DWORD tid, DWORD *code);
 WINAPI void __attribute__((noreturn)) tt_ExitThread(DWORD code);
 int tt_log_fd(void);
 int tt_log_fd_cached(void);

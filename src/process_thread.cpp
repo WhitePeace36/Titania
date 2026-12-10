@@ -727,14 +727,13 @@ DWORD tt_main_thread_op(int op, DWORD arg, CONTEXT *c, DWORD *out)
 }
 /* the handle broker's calls on any thread of ours by its id, for another process (its OpenThread handles, a debugger's
  * thread handles; hbroker.cpp HB_TTHREAD), on a native thread: 0 or a Win32 error. INFO fills *info. */
-extern bool tt_thread_dead_exit_code(DWORD tid, DWORD *code);
 DWORD tt_thread_op_by_id(DWORD tid, int op, DWORD arg, CONTEXT *c, DWORD *out, tt_rthread_info *info)
 {
     tt_object *o = tt_thread_object_by_id(tid);
     if (!o) {
         DWORD dcode = 0;
         if (op == TT_MT_INFO && info && tt_thread_dead_exit_code(tid, &dcode)) {
-            *out = 0;
+            if (out) *out = 0;
             *info = {};
             info->exit_code = dcode;
             info->ended = 1;

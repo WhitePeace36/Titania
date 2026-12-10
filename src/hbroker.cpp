@@ -1146,10 +1146,12 @@ DWORD tt_hbroker_tthread(pid_t pid, DWORD tid, int op, DWORD arg, void *ctx, uin
     memcpy(m.path, &q, sizeof q);
     bool has_ctx = op == TT_MT_GETCTX || op == TT_MT_SETCTX;
     if (has_ctx && (!ctx || ctx_size > 2048)) return ERROR_INVALID_PARAMETER;
+    bool brief = (op == TT_MT_INFO && arg == 1);
+    if (brief && tt_proc_stopped(pid)) return ERROR_ACCESS_DENIED;
     int s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (s < 0) return ERROR_NOT_ENOUGH_MEMORY;
     sockaddr_un a; socklen_t al = addr_of(pid, tt_proc_start(pid), &a);
-    set_timeouts(s, 10000);   /* (a suspension may wait 5 s for a thread stuck in libc) */
+    set_timeouts(s, brief ? 200 : 10000);   /* (a suspension may wait 5 s for a thread stuck in libc) */
     if (!al || connect(s, (sockaddr *)&a, al)) { close(s); return ERROR_ACCESS_DENIED; }   /* gone or ending */
     alignas(16) uint8_t tmp[2048];
     if (has_ctx) memcpy(tmp, ctx, ctx_size);
