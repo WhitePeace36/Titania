@@ -48,6 +48,49 @@ EXTRA_BUILTINS = (
 SPEC_LINE_RE = re.compile(r"^\s*(?:\d+|@)\s+(\S+)\s+(.*)$")
 SPEC_ORD_LINE_RE = re.compile(r"^\s*(\d+)\s+(\S+)\s+(.*)$")
 SPEC_BODY_RE = re.compile(r"^([\w$@?.]+)(?:\s*\(([^)]*)\))?(?:\s+([^#\s]+))?")
+_COMMENT_OR_STR_RE = re.compile(
+    r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'',
+    re.DOTALL,
+)
+
+
+def strip_c_comments(text):
+    """Strip C/C++ comments while preserving string/char literals and newlines."""
+    def _repl(m):
+        s = m.group(0)
+        if s[0] != "/":
+            return s
+        if s[1] == "/" or "\n" not in s:
+            return " " * len(s)
+        return "\n".join(" " * len(p) for p in s.split("\n"))
+    return _COMMENT_OR_STR_RE.sub(_repl, text)
+
+
+def extract_balanced_parens(text, open_idx):
+    """Given index of '(', return index right after matching ')' (string-literal safe)."""
+    i = open_idx + 1
+    n = len(text)
+    depth = 1
+    in_str = ""
+    esc = False
+    while i < n and depth > 0:
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == in_str:
+                in_str = ""
+        else:
+            if ch in ('"', "'"):
+                in_str = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+        i += 1
+    return i
 
 
 def repo_root():
@@ -191,8 +234,6 @@ def parse_spec_ordinals(spec_path, dll):
                 continue
             ordinal = int(m.group(1))
             kind, rest = m.group(2), m.group(3)
-            if kind == "stub":
-                continue
             flags = []
             while rest.startswith("-"):
                 sp = rest.split(None, 1)
@@ -255,21 +296,16 @@ def parse_titania_ordinals(root):
         text = open(fn, encoding="utf-8", errors="replace").read()
         if '"#' not in text or "TT_EXPORTS" not in text:
             continue
+        text = strip_c_comments(text)
         macros = dict(re.findall(r'#define\s+(\w+)\s+"([^"]+)"', text))
         for m in re.finditer(r'TT_EXPORTS\(\s*("([^"]+)"|(\w+))\s*,', text):
             dll = m.group(2) or macros.get(m.group(3))
             if not dll:
                 continue
-            i, depth = m.end(), 1
-            while i < len(text) and depth:
-                ch = text[i]
-                if ch == "(":
-                    depth += 1
-                elif ch == ")":
-                    depth -= 1
-                i += 1
+            open_p = text.find("(", m.start())
+            end_p = extract_balanced_parens(text, open_p)
             ndll = normalize_dll(dll)
-            for xm in xre.finditer(text, m.end(), i):
+            for xm in xre.finditer(text, m.end(), end_p):
                 sym = xm.group(2)
                 if sym not in ("nullptr", "NULL"):
                     direct_ord[(ndll, int(xm.group(1)))] = (rel, sym)
@@ -305,21 +341,18 @@ def parse_titania_exports(root):
     for fn in files:
         rel = os.path.relpath(fn, root)
         text = open(fn, encoding="utf-8", errors="replace").read()
+        if "TT_EXPORTS" not in text:
+            continue
+        text = strip_c_comments(text)
         macros = dict(re.findall(r'#define\s+(\w+)\s+"([^"]+)"', text))
         for m in re.finditer(r'TT_EXPORTS\(\s*("([^"]+)"|(\w+))\s*,', text):
             dll = m.group(2) or macros.get(m.group(3))
             if not dll:
                 continue
-            i, depth = m.end(), 1
-            while i < len(text) and depth:
-                ch = text[i]
-                if ch == "(":
-                    depth += 1
-                elif ch == ")":
-                    depth -= 1
-                i += 1
+            open_p = text.find("(", m.start())
+            end_p = extract_balanced_parens(text, open_p)
             ndll = normalize_dll(dll)
-            for x in xre.finditer(text, m.end(), i):
+            for x in xre.finditer(text, m.end(), end_p):
                 if x.group(1):
                     exp, sym = x.group(1), "tt_" + x.group(1)
                 else:
@@ -442,107 +475,114 @@ def main():
     groups = parse_titania_builtins(root)
     by_dll, by_name = parse_titania_exports(root)
     ord_inc, direct_ord = parse_titania_ordinals(root)
-    win32u_real = parse_win32u_real(root)
-    win32u_table = parse_win32u_table(root)
 
-    # Parse win32u.spec first so user32/gdi32 implicit NtUser*/NtGdi* targets can be recognized
-    w32_spec = find_spec_path(args.wine_dlls, "win32u")
-    w32_entries = parse_spec(w32_spec, "win32u")
-    win32u_spec_names = {e["name"] for e in w32_entries}
-    spec_by_dll = {"win32u": w32_entries}
-
-    # Parse all Wine specs for Titania builtins plus any target DLLs referenced by forwarders
-    all_builtin_dlls = sorted(groups.keys())
-    for dll in all_builtin_dlls:
-        if dll in spec_by_dll:
-            continue
-        sp = find_spec_path(args.wine_dlls, dll)
-        if sp:
-            spec_by_dll[dll] = parse_spec(sp, dll, win32u_spec_names)
-
-    # Also parse target DLL specs (for signature lookup) if not already loaded
-    extra_targets = {"sechost"}
-    for entries in spec_by_dll.values():
-        for e in entries:
-            if e["target_dll"] and e["target_dll"] not in spec_by_dll:
-                extra_targets.add(e["target_dll"])
-    for dll in sorted(extra_targets):
-        if dll in spec_by_dll:
-            continue
-        sp = find_spec_path(args.wine_dlls, dll)
-        if sp:
-            spec_by_dll[dll] = parse_spec(sp, dll, win32u_spec_names)
-
-    # Index spec entries by (dll, name, arch) for signature lookup
+    win32u_real = {}
+    win32u_table = {}
     spec_sig = {}
-    for dll, entries in spec_by_dll.items():
-        for e in entries:
-            for a in e["arches"]:
-                spec_sig[(dll, e["name"], a)] = f"{e['kind']}({e['args']})"
-
-    # Gather all (dll, name) pairs to query via --resolve
     queries = set()
-    for how in win32u_real.values():
-        if how.startswith("forward:"):
-            tdll, tfn = how[len("forward:"):].split("!", 1)
-            queries.add((tdll, tfn))
-    forwarders = []  # (src_dll, src_name, dst_dll, dst_name, entry)
-    for dll in all_builtin_dlls:
-        for e in spec_by_dll.get(dll, []):
-            queries.add((dll, e["name"]))
-            if e["target_dll"] and e["target_func"]:
-                tdll, tfunc = e["target_dll"], e["target_func"]
-                if tdll != dll or tfunc != e["name"]:
-                    forwarders.append((dll, e["name"], tdll, tfunc, e))
-                    queries.add((tdll, tfunc))
-    # On Windows 7+, advapi32 forwards SCM/ETW/Cred/SD exports to sechost.dll (Wine's
-    # advapi32.spec implements or imports them instead of using dot-forwarders).
-    adv_names = {e["name"] for e in spec_by_dll.get("advapi32", [])}
-    for e in spec_by_dll.get("sechost", []):
-        if e["name"] in adv_names:
-            forwarders.append(("advapi32", e["name"], "sechost", e["name"], e))
-            queries.add(("advapi32", e["name"]))
-            queries.add(("sechost", e["name"]))
+    forwarders = []
+    nt_candidates = {}
+    aw_pairs = defaultdict(list)
+    res64 = set()
+    res32 = set()
 
-    # Gather ntdll Nt* and Zw* candidates from both Wine ntdll.spec and Titania TT_EXPORTS
-    nt_candidates = {}  # name -> set of arches (from Wine or 'both' from Titania)
-    for e in spec_by_dll.get("ntdll", []):
-        n = e["name"]
-        if n.startswith("Nt") and len(n) > 2 and n[2].isupper():
-            nt_candidates.setdefault(n, set()).update(e["arches"])
-    for d, exps in by_dll.items():
-        if groups.get(d) == "kernel32" or d in ("ntdll", "kernel32"):
-            for n in exps:
-                if n.startswith("Nt") and len(n) > 2 and n[2].isupper():
-                    nt_candidates.setdefault(n, set()).update(("x86_64", "i386"))
-    for n in nt_candidates:
-        queries.add(("ntdll", n))
-        queries.add(("ntdll", "Zw" + n[2:]))
+    if args.section != "ord":
+        win32u_real = parse_win32u_real(root)
+        win32u_table = parse_win32u_table(root)
 
-    # Gather core A/W pairs
-    aw_pairs = defaultdict(list)  # dll -> [(base, nameA, nameW, arches_both)]
-    for dll in CORE_AW_DLLS:
-        by_arch = {"x86_64": set(), "i386": set()}
-        for e in spec_by_dll.get(dll, []):
-            for a in e["arches"]:
-                by_arch[a].add(e["name"])
-        bases = set()
-        for a in ("x86_64", "i386"):
-            for n in by_arch[a]:
-                if len(n) > 2 and n.endswith("A") and (n[:-1] + "W") in by_arch[a]:
-                    bases.add(n[:-1])
-        for base in sorted(bases):
-            nA, nW = base + "A", base + "W"
-            arches_both = tuple(
-                a for a in ("x86_64", "i386") if nA in by_arch[a] and nW in by_arch[a]
-            )
-            if arches_both:
-                aw_pairs[dll].append((base, nA, nW, arches_both))
-                queries.add((dll, nA))
-                queries.add((dll, nW))
+        # Parse win32u.spec first so user32/gdi32 implicit NtUser*/NtGdi* targets can be recognized
+        w32_spec = find_spec_path(args.wine_dlls, "win32u")
+        w32_entries = parse_spec(w32_spec, "win32u")
+        win32u_spec_names = {e["name"] for e in w32_entries}
+        spec_by_dll = {"win32u": w32_entries}
 
-    res64 = query_resolve(bin64, queries, use_bwrap=not args.no_bwrap) if (have64 and args.section != "ord") else set()
-    res32 = query_resolve(bin32, queries, use_bwrap=not args.no_bwrap) if (have32 and args.section != "ord") else set()
+        # Parse all Wine specs for Titania builtins plus any target DLLs referenced by forwarders
+        all_builtin_dlls = sorted(groups.keys())
+        for dll in all_builtin_dlls:
+            if dll in spec_by_dll:
+                continue
+            sp = find_spec_path(args.wine_dlls, dll)
+            if sp:
+                spec_by_dll[dll] = parse_spec(sp, dll, win32u_spec_names)
+
+        # Also parse target DLL specs (for signature lookup) if not already loaded
+        extra_targets = {"sechost"}
+        for entries in spec_by_dll.values():
+            for e in entries:
+                if e["target_dll"] and e["target_dll"] not in spec_by_dll:
+                    extra_targets.add(e["target_dll"])
+        for dll in sorted(extra_targets):
+            if dll in spec_by_dll:
+                continue
+            sp = find_spec_path(args.wine_dlls, dll)
+            if sp:
+                spec_by_dll[dll] = parse_spec(sp, dll, win32u_spec_names)
+
+        # Index spec entries by (dll, name, arch) for signature lookup
+        for dll, entries in spec_by_dll.items():
+            for e in entries:
+                for a in e["arches"]:
+                    spec_sig[(dll, e["name"], a)] = f"{e['kind']}({e['args']})"
+
+        # Gather all (dll, name) pairs to query via --resolve
+        for how in win32u_real.values():
+            if how.startswith("forward:"):
+                tdll, tfn = how[len("forward:"):].split("!", 1)
+                queries.add((tdll, tfn))
+        for dll in all_builtin_dlls:
+            for e in spec_by_dll.get(dll, []):
+                queries.add((dll, e["name"]))
+                if e["target_dll"] and e["target_func"]:
+                    tdll, tfunc = e["target_dll"], e["target_func"]
+                    if tdll != dll or tfunc != e["name"]:
+                        forwarders.append((dll, e["name"], tdll, tfunc, e))
+                        queries.add((tdll, tfunc))
+        # On Windows 7+, advapi32 forwards SCM/ETW/Cred/SD exports to sechost.dll (Wine's
+        # advapi32.spec implements or imports them instead of using dot-forwarders).
+        adv_names = {e["name"] for e in spec_by_dll.get("advapi32", [])}
+        for e in spec_by_dll.get("sechost", []):
+            if e["name"] in adv_names:
+                forwarders.append(("advapi32", e["name"], "sechost", e["name"], e))
+                queries.add(("advapi32", e["name"]))
+                queries.add(("sechost", e["name"]))
+
+        # Gather ntdll Nt* and Zw* candidates from both Wine ntdll.spec and Titania TT_EXPORTS
+        for e in spec_by_dll.get("ntdll", []):
+            n = e["name"]
+            if n.startswith("Nt") and len(n) > 2 and n[2].isupper():
+                nt_candidates.setdefault(n, set()).update(e["arches"])
+        for d, exps in by_dll.items():
+            if groups.get(d) == "kernel32" or d in ("ntdll", "kernel32"):
+                for n in exps:
+                    if n.startswith("Nt") and len(n) > 2 and n[2].isupper():
+                        nt_candidates.setdefault(n, set()).update(("x86_64", "i386"))
+        for n in nt_candidates:
+            queries.add(("ntdll", n))
+            queries.add(("ntdll", "Zw" + n[2:]))
+
+        # Gather core A/W pairs
+        for dll in CORE_AW_DLLS:
+            by_arch = {"x86_64": set(), "i386": set()}
+            for e in spec_by_dll.get(dll, []):
+                for a in e["arches"]:
+                    by_arch[a].add(e["name"])
+            bases = set()
+            for a in ("x86_64", "i386"):
+                for n in by_arch[a]:
+                    if len(n) > 2 and n.endswith("A") and (n[:-1] + "W") in by_arch[a]:
+                        bases.add(n[:-1])
+            for base in sorted(bases):
+                nA, nW = base + "A", base + "W"
+                arches_both = tuple(
+                    a for a in ("x86_64", "i386") if nA in by_arch[a] and nW in by_arch[a]
+                )
+                if arches_both:
+                    aw_pairs[dll].append((base, nA, nW, arches_both))
+                    queries.add((dll, nA))
+                    queries.add((dll, nW))
+
+        res64 = query_resolve(bin64, queries, use_bwrap=not args.no_bwrap) if have64 else set()
+        res32 = query_resolve(bin32, queries, use_bwrap=not args.no_bwrap) if have32 else set()
 
     out_lines = []
     def emit(s=""):
@@ -551,9 +591,12 @@ def main():
     emit("Titania Export Parity Audit Report")
     emit("==================================")
     emit(f"Wine specs : {args.wine_dlls}")
-    emit(f"x86_64 bin : {bin64 if have64 else 'MISSING'}")
-    emit(f"i386 bin   : {bin32 if have32 else 'MISSING'}")
-    emit(f"Queries    : {len(queries)} dll!name pairs")
+    if args.section != "ord":
+        emit(f"x86_64 bin : {bin64 if have64 else 'MISSING'}")
+        emit(f"i386 bin   : {bin32 if have32 else 'MISSING'}")
+        emit(f"Queries    : {len(queries)} dll!name pairs")
+    else:
+        emit("Mode       : static ordinal audit (--section ord)")
     emit()
 
     # ------------------------------------------------------------------ Section (a): Forwarder gaps
