@@ -301,7 +301,7 @@ static bool class_named(const tt_class *c, const class_key &k)
 {
     if (k.atom && c->atom == k.atom) return true;
     size_t i = 0;
-    while (k.name[i] && tt_downcase16_hot(k.name[i]) == tt_downcase16_hot(c->name[i])) i++;
+    while (k.name[i] && tt_upcase16_hot(k.name[i]) == tt_upcase16_hot(c->name[i])) i++;
     return !k.name[i] && !c->name[i];
 }
 /* Windows' order: the module's own class, then one made with CS_GLOBALCLASS, then a system class */

@@ -112,7 +112,7 @@ static const int std_modes[][2] = { { 640, 480 }, { 800, 600 }, { 1024, 768 }, {
 static int device_monitor(const WCHAR *dev)
 {
     if (!dev) return 0;
-    for (int i = 0; i < tt_wl_monitor_count(); i++) { const WCHAR *a = tt_wl_monitor(i)->device, *b = dev; while (*a && towupper(*a) == towupper(*b)) { a++; b++; } if (!*a && !*b) return i; }
+    for (int i = 0; i < tt_wl_monitor_count(); i++) if (!wcscmp_ci(tt_wl_monitor(i)->device, dev)) return i;
     return -1;
 }
 static bool mode_at(int mon, DWORD idx, int *w, int *h)

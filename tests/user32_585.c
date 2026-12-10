@@ -264,6 +264,22 @@ static void test_class_modules(void)
     CHECK(h && SendMessageW(h, WM_APP, 0, 0) == 0 && DestroyWindow(h));
     CHECK(UnregisterClassW(L"ScrollBar", dll));
     FAILS_WITH(UnregisterClassW(L"ScrollBar", dll), ERROR_CLASS_DOES_NOT_EXIST);
+    /* BMP non-ASCII case folding matches RtlUpcaseUnicodeChar / atom table: Sigma == sigma, final sigma distinct */
+    ATOM ga1 = GlobalAddAtomW(L"t585_\x03A3"), ga2 = GlobalAddAtomW(L"t585_\x03C3"), ga3 = GlobalAddAtomW(L"t585_\x03C2");
+    CHECK(ga1 && ga1 == ga2 && ga3 && ga3 != ga1);
+    GlobalDeleteAtom(ga1); GlobalDeleteAtom(ga2); GlobalDeleteAtom(ga3);
+    ATOM a_sig = reg(L"t585_\x03A3", child_proc, 0, exe, 0), b_sig = reg(L"t585_\x03C3", other_proc, 0, dll, 0);
+    CHECK(a_sig && b_sig && a_sig == b_sig);
+    CHECK(GetClassInfoW(exe, L"t585_\x03C3", &wc) && wc.lpfnWndProc == child_proc);
+    FAILS_WITH(GetClassInfoW(exe, L"t585_\x03C2", &wc), ERROR_CLASS_DOES_NOT_EXIST);
+    h = CreateWindowExW(0, L"t585_\x03C3", L"title_\x03A3", 0, 0, 0, 1, 1, NULL, NULL, exe, NULL);
+    CHECK(h && FindWindowExW(NULL, NULL, L"t585_\x03A3", L"title_\x03C3") == h);
+    CHECK(!FindWindowExW(NULL, NULL, L"t585_\x03C2", NULL) && !FindWindowExW(NULL, NULL, NULL, L"title_\x03C2"));
+    CHECK(SetPropW(h, L"prop_\x03A3", (HANDLE)(INT_PTR)42));
+    CHECK(GetPropW(h, L"prop_\x03C3") == (HANDLE)(INT_PTR)42 && GetPropW(h, L"prop_\x03C2") == NULL);
+    CHECK(RemovePropW(h, L"prop_\x03C3") == (HANDLE)(INT_PTR)42);
+    CHECK(DestroyWindow(h) && UnregisterClassW(L"t585_\x03C3", exe) && UnregisterClassW(L"t585_\x03A3", dll));
+    CHECK(reg(L"t585_\x03C3", child_proc, 0, exe, 0) == a_sig && UnregisterClassW(L"t585_\x03A3", exe));
 }
 static void test_unknown_class(void)
 {

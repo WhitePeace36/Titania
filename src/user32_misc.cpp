@@ -523,10 +523,7 @@ static bool prop_is_atom(LPCWSTR n) { return (uintptr_t)n < 0x10000; }
 static bool prop_match(const tt_prop *p, LPCWSTR n)
 {
     if (prop_is_atom(n)) return !p->name && p->atom == (uintptr_t)n;
-    if (!p->name) return false;
-    const WCHAR *a = p->name, *b = n;
-    for (; *a && *b; a++, b++) if (towlower(*a) != towlower(*b)) return false;
-    return *a == *b;
+    return p->name && !wcscmp_ci(p->name, n);
 }
 /* reads the name before prop_lock is taken: a fault under the lock would leave it locked for good */
 static void prop_name_touch(LPCWSTR n)

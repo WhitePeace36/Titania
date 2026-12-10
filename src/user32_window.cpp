@@ -1059,7 +1059,7 @@ static bool title_match(tt_window *w, const void *title, bool unicode)
     }
     return true;
 }
-int tt_user32::wcscmp_ci(const WCHAR *a, const WCHAR *b) { for (; *a && tt_downcase16_hot(*a) == tt_downcase16_hot(*b); a++, b++) {} return tt_downcase16_hot(*a) - tt_downcase16_hot(*b); }
+int tt_user32::wcscmp_ci(const WCHAR *a, const WCHAR *b) { for (; *a && tt_upcase16_hot(*a) == tt_upcase16_hot(*b); a++, b++) {} return tt_upcase16_hot(*a) - tt_upcase16_hot(*b); }
 /* FindWindowEx: children of parent (NULL or the desktop: top-level windows; HWND_MESSAGE: message-only
  * windows) after 'after' in z-order */
 /* FindWindowEx: children of parent (NULL or the desktop: top-level windows; HWND_MESSAGE: message-only
