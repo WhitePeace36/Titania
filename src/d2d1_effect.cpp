@@ -275,7 +275,7 @@ template <class I> HRESULT PropsT<I>::GetSubProperties(UINT32 i, ID2D1Properties
 Effect *effect_of(tt::IUnknown *o)
 {
     Effect *e = nullptr;
-    if (!o || FAILED(o->QueryInterface(IID_TT_D2D1Effect, (void **)&e))) return nullptr;
+    if (!safe_com_vtable(o) || FAILED(o->QueryInterface(IID_TT_D2D1Effect, (void **)&e))) return nullptr;
     e->Release();   /* the caller's reference keeps it */
     return e;
 }
@@ -352,7 +352,7 @@ HRESULT Effect::SetValue(UINT32 i, UINT32 type, const BYTE *v, UINT32 n)
         tt::IUnknown *o;
         ColorContext *c = nullptr;
         memcpy(&o, v, sizeof o);
-        if (o && FAILED(o->QueryInterface(IID_TT_D2D1ColorContext, (void **)&c))) return E_INVALIDARG;
+        if (o && (!safe_com_vtable(o) || FAILED(o->QueryInterface(IID_TT_D2D1ColorContext, (void **)&c)))) return E_INVALIDARG;
         if (c && c->factory != dev->factory) { c->Release(); return D2DERR_WRONG_FACTORY; }
         if (e->color) e->color->Release();
         e->color = c;

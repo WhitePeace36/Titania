@@ -13,7 +13,7 @@ namespace d2d {
 CommandList *list_of(ID2D1Image *img)
 {
     CommandList *l = nullptr;
-    if (!img || FAILED(img->QueryInterface(IID_TT_D2D1CommandList, (void **)&l))) return nullptr;
+    if (!safe_com_vtable(img) || FAILED(img->QueryInterface(IID_TT_D2D1CommandList, (void **)&l))) return nullptr;
     l->Release();   /* the caller's reference keeps it */
     return l;
 }

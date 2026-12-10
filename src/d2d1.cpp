@@ -411,7 +411,7 @@ HRESULT create_stops(Factory *f, const D2D1_GRADIENT_STOP *s, UINT32 n, UINT32 g
 BrushCore *brush_core(ID2D1Brush *b)
 {
     BrushCore *c = nullptr;
-    if (!b || FAILED(b->QueryInterface(IID_TT_D2D1Brush, (void **)&c))) return nullptr;
+    if (!safe_com_vtable(b) || FAILED(b->QueryInterface(IID_TT_D2D1Brush, (void **)&c))) return nullptr;
     c->self->Release();
     return c;
 }
@@ -498,7 +498,7 @@ HRESULT bitmap_color(HRESULT hr, const D2D1_BITMAP_PROPERTIES1 *props, ID2D1Bitm
     if (FAILED(hr) || !props || !props->colorContext) return hr;
     ColorContext *c = nullptr;
     auto *bm = (Bitmap *)*b;
-    if (FAILED(props->colorContext->QueryInterface(IID_TT_D2D1ColorContext, (void **)&c))) hr = E_INVALIDARG;
+    if (!safe_com_vtable(props->colorContext) || FAILED(props->colorContext->QueryInterface(IID_TT_D2D1ColorContext, (void **)&c))) hr = E_INVALIDARG;
     else if (c->factory != bm->dev->factory) { c->Release(); hr = D2DERR_WRONG_FACTORY; }
     else { bm->color = c; return hr; }
     bm->Release();
@@ -509,7 +509,7 @@ HRESULT bitmap_color(HRESULT hr, const D2D1_BITMAP_PROPERTIES1 *props, ID2D1Bitm
 StateBlock *state_block_of(ID2D1DrawingStateBlock *b)
 {
     StateBlock *s = nullptr;
-    if (!b || FAILED(b->QueryInterface(IID_TT_D2D1StateBlock, (void **)&s))) return nullptr;
+    if (!safe_com_vtable(b) || FAILED(b->QueryInterface(IID_TT_D2D1StateBlock, (void **)&s))) return nullptr;
     s->Release();
     return s;
 }

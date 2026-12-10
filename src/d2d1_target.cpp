@@ -785,7 +785,7 @@ void RT::push_layer(const D2D1_LAYER_PARAMETERS *lp, ID2D1Layer *layer, UINT ble
     if (!lp) { set_error(E_INVALIDARG); return; }
     if (list) { record([&] { return list->push_layer(*lp, layer); }); return; }
     Layer *lo = nullptr;
-    if (layer && FAILED(layer->QueryInterface(IID_TT_D2D1Layer, (void **)&lo))) { set_error(E_INVALIDARG); return; }
+    if (layer && (!safe_com_vtable(layer) || FAILED(layer->QueryInterface(IID_TT_D2D1Layer, (void **)&lo)))) { set_error(E_INVALIDARG); return; }
     if (lo && lo->in_use) { lo->Release(); set_error(D2DERR_LAYER_ALREADY_IN_USE); return; }
     if (!can_draw()) { if (lo) lo->Release(); return; }
     BrushCore *ob = lp->opacityBrush ? brush_core(lp->opacityBrush) : nullptr;
@@ -1116,14 +1116,14 @@ static HRESULT rt_bitmap_from_wic(RT *r, IWICBitmapSource_ *src, const D2D1_PIXE
 static GradientStops *stops_of(ID2D1GradientStopCollection *g)
 {
     GradientStops *s = nullptr;
-    if (!g || FAILED(g->QueryInterface(IID_TT_D2D1Gradient, (void **)&s))) return nullptr;
+    if (!safe_com_vtable(g) || FAILED(g->QueryInterface(IID_TT_D2D1Gradient, (void **)&s))) return nullptr;
     s->Release();
     return s;
 }
 static RT *rt_of(tt::IUnknown *o)
 {
     RT *r = nullptr;
-    if (!o || FAILED(o->QueryInterface(IID_TT_D2D1RenderTarget, (void **)&r))) return nullptr;
+    if (!safe_com_vtable(o) || FAILED(o->QueryInterface(IID_TT_D2D1RenderTarget, (void **)&r))) return nullptr;
     r->self->Release();
     return r;
 }
@@ -1830,7 +1830,7 @@ template <class I> struct DCFront : RTFront<I> {
     {
         RTL;
         Realization *z = nullptr;
-        if (!gr || FAILED(gr->QueryInterface(IID_TT_D2D1Realization, (void **)&z))) { r->set_error(E_INVALIDARG); return; }
+        if (!safe_com_vtable(gr) || FAILED(gr->QueryInterface(IID_TT_D2D1Realization, (void **)&z))) { r->set_error(E_INVALIDARG); return; }
         if (z->dev->dev != r->dev->dev) r->set_error(D2DERR_WRONG_RESOURCE_DOMAIN);
         else if (z->stroked) this->DrawGeometry(z->geometry, b, z->width, z->style);
         else this->FillGeometry(z->geometry, b, nullptr);

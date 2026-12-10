@@ -95,7 +95,7 @@ HRESULT create_mesh(Factory *f, tt::IUnknown **out)
 HRESULT mesh_triangles(tt::IUnknown *mesh, Factory *f, MeshTriangles &out)
 {
     Mesh *m = nullptr;
-    if (!mesh || FAILED(mesh->QueryInterface(IID_TT_D2D1Mesh, (void **)&m)) || !m) return E_INVALIDARG;
+    if (!safe_com_vtable(mesh) || FAILED(mesh->QueryInterface(IID_TT_D2D1Mesh, (void **)&m)) || !m) return E_INVALIDARG;
     out.keep = tt::ComPtr<tt::IUnknown>(m);
     out.t = m->triangles;
     out.n = m->count;

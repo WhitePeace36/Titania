@@ -795,7 +795,7 @@ struct Bitmap final : tt::Com<Bitmap, ID2D1Bitmap1> {
 static Bitmap *bitmap_of(ID2D1Image *b)
 {
     Bitmap *r = nullptr;
-    if (!b || FAILED(b->QueryInterface(IID_TT_D2D1Bitmap, (void **)&r))) return nullptr;
+    if (!safe_com_vtable(b) || FAILED(b->QueryInterface(IID_TT_D2D1Bitmap, (void **)&r))) return nullptr;
     r->Release();   /* the caller's reference keeps it */
     return r;
 }

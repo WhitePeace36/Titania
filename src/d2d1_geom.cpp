@@ -615,7 +615,7 @@ static uint64_t next_geometry_id = 1;
 GeometryImpl *geometry_impl(ID2D1Geometry *g)
 {
     GeometryImpl *r = nullptr;
-    if (!g || FAILED(g->QueryInterface(IID_TT_D2D1Geometry, (void **)&r))) return nullptr;
+    if (!safe_com_vtable(g) || FAILED(g->QueryInterface(IID_TT_D2D1Geometry, (void **)&r))) return nullptr;
     return r;
 }
 const Path &geometry_path(GeometryImpl *g) { return g->path; }
@@ -655,7 +655,7 @@ struct StrokeStyle final : tt::Com<StrokeStyle, ID2D1StrokeStyle1> {
 bool stroke_props_of(ID2D1StrokeStyle *s, StrokeProps *out)
 {
     StrokeStyle *st = nullptr;
-    if (!s || FAILED(s->QueryInterface(IID_TT_D2D1StrokeStyle, (void **)&st)) || !st) return false;
+    if (!safe_com_vtable(s) || FAILED(s->QueryInterface(IID_TT_D2D1StrokeStyle, (void **)&st)) || !st) return false;
     *out = st->p;
     st->Release();
     return true;

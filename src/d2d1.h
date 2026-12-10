@@ -345,4 +345,13 @@ ID2D1SimplifiedGeometrySink *path_sink_iface(PathSink *s);
 Path &path_sink_path(PathSink *s);
 void path_sink_release(PathSink *s);
 
+/* Fault-safe COM vtable probe before calling QueryInterface on caller-supplied D2D1 objects
+ * (Windows validates pointers such as SaveDrawingState((ID2D1DrawingStateBlock *)&bad_ptr) without crashing). */
+inline bool safe_com_vtable(const void *obj)
+{
+    void *vptr = nullptr, *qi_fn = nullptr;
+    uint8_t b = 0;
+    return obj && tt_peek_ptr(obj, &vptr) && vptr && tt_peek_ptr(vptr, &qi_fn) && qi_fn && tt_peek_u8(qi_fn, &b);
+}
+
 } // namespace d2d
