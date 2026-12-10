@@ -1277,6 +1277,8 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
     if (f->type == TT_OBJ_FILE && f->u.file.disk) return tt_disk_ioctl(f.get(), c, i, in, o, on, r, ov);
     if (f->type == TT_OBJ_FILE && f->u.file.xusb) return tt_xusb_ioctl(f.get(), c, i, in, o, on, r, ov);
     if (r) *r = 0;
+    /* (bug: the OVERLAPPED of a request that succeeded was left as it was, its event not set) */
+    auto done = [&](DWORD n) -> BOOL { if (r) *r = n; if (ov) tt_overlapped_complete(f.get(), ov, 0, n, true); return TRUE; };
     /* FSCTL_SET_COMPRESSION / FSCTL_GET_COMPRESSION on files and directories of C: (NTFS): the Linux
      * file system's own compression flag where it has one (btrfs: FS_COMPR_FL); elsewhere the data
      * stays uncompressed, which programs cannot tell apart (the .NET Framework installer compresses
@@ -1293,21 +1295,22 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
             if (fmt > 2 /* COMPRESSION_FORMAT_LZNT1 */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
             if (have && !in_prefix_drive(f->u.file.fd)) have = false;
             if (have) { int nf = fmt ? (fl | FS_COMPR_FL) : (fl & ~FS_COMPR_FL); if (nf != fl && ioctl(f->u.file.fd, FS_IOC_SETFLAGS, &nf)) {} }
-            return TRUE;
+            return done(0);
         }
         if (!o || on < 2) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         USHORT fmt = have && (fl & FS_COMPR_FL) ? 2 : 0;
         memcpy(o, &fmt, 2);
-        if (r) *r = 2;
-        return TRUE;
+        return done(2);
     }
     if (f->type == TT_OBJ_FILE) {   /* FSCTL_GET/SET/DELETE_REPARSE_POINT (file_reparse.cpp) */
         extern bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st, ULONG *ret);
         NTSTATUS st; ULONG n;
         if (tt_reparse_fsctl(f.get(), c, i, in, o, on, &st, &n)) {
+            if (!st) return done(n);
             if (r) *r = n;
-            if (st) { typedef DWORD (WINAPI *map_t)(NTSTATUS); tt_set_last_error(((map_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError"))(st)); }
-            return st == 0;
+            typedef DWORD (WINAPI *map_t)(NTSTATUS);
+            tt_set_last_error(((map_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError"))(st));
+            return FALSE;
         }
     }
     TT_TRACE("DeviceIoControl(%p, %#x, in %u, out %u): not supported\n", h, c, in, on);

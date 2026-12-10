@@ -414,6 +414,14 @@ static void test_overlapped(void)
     CHECK(GetOverlappedResult(h, &ov, &n, FALSE) && n == sizeof(DWORD) && m == EV_RXCHAR);
     drain(h);
 
+    /* without an event GetOverlappedResult waits for the operation itself (review 584 G7) */
+    OVERLAPPED ovn = { 0 };
+    m = 0xdeadbeef;
+    CHECK(!WaitCommEvent(h, &m, &ovn) && GetLastError() == ERROR_IO_PENDING);
+    CHECK(!GetOverlappedResultEx(h, &ovn, &n, 20, FALSE) && GetLastError() == WAIT_TIMEOUT);
+    CHECK(SetCommMask(h, EV_RXCHAR));
+    CHECK(GetOverlappedResult(h, &ovn, &n, TRUE) && n == sizeof(DWORD) && m == 0);
+
     /* a new mask keeps the recorded events it still asks for (bug: SetCommMask forgot all of them) */
     CHECK(SetCommMask(h, 0) && SetCommMask(h, EV_RXCHAR));
     w = WriteFile(h, "k", 1, &n, &ovw);

@@ -109,9 +109,12 @@ void tt_ov_wait_sync(void *ovp)
  * status was waited for, such a call never returned). False: no event, the caller waits for the status.
  * With a completion routine hEvent is the program's own value and nothing signals it: a real event handle there
  * is waited for all the same, as on Windows. */
+/* the event of an OVERLAPPED as a handle: bit 0 means "no completion packet" and is not part of it (the one
+ * place for GetOverlappedResult and WSAGetOverlappedResult) */
+static inline HANDLE ov_event(const OVERLAPPED_ *ov) { return (HANDLE)((ULONG_PTR)ov->hEvent & ~(ULONG_PTR)1); }
 bool tt_ov_wait_event(void *ovp)
 {
-    HANDLE ev = (HANDLE)((ULONG_PTR)((OVERLAPPED_ *)ovp)->hEvent & ~(ULONG_PTR)1);   /* bit 0: "no completion packet" */
+    HANDLE ev = ov_event((OVERLAPPED_ *)ovp);
     if (!ev || !tt::handle(ev, TT_OBJ_EVENT)) return false;
     tt_wait_single(ev, 0xFFFFFFFF, false);
     return true;
@@ -1098,36 +1101,55 @@ static WINAPI __attribute__((noinline, cold)) BOOL ov_fail_status(DWORD st)
  * out, was alerted, or ended with Internal still pending: a program that signals the event of an OVERLAPPED it
  * completes itself; bug: such a wait slept forever on Internal, which only Titania's own completions wake).
  * false: Internal is final, or the wait is the futex wait below.
- * shortcut: without hEvent only an event passed as the handle is waited for; files, pipes and sockets keep the
- * futex wait, which every completion in Titania wakes (they do not signal the file object). */
+ * Bit 0 of the file handle (the caller's "compatibility" mark) is not part of the handle; with it a timeout is
+ * not an error: the status is reported as it is.
+ * shortcut: without hEvent only an event passed as the handle is waited for; files, pipes, sockets and devices
+ * keep the futex wait, which every completion in Titania wakes (they do not signal the file object). */
 static bool ov_wait_handle(HANDLE h, OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL alertable, BOOL *res)
 {
-    HANDLE target = (HANDLE)((uintptr_t)ov->hEvent & ~(uintptr_t)1);   /* bit 0: no completion packet, not part of the handle */
+    bool compat = (uintptr_t)h & 1;
+    HANDLE target = ov_event(ov);
     if (!ov->hEvent) {
-        tt::Ref o = tt::handle(h, 0);
+        target = (HANDLE)((uintptr_t)h & ~(uintptr_t)1);
+        tt::Ref o = tt::handle(target, 0);
         if (o && o->type != TT_OBJ_EVENT) return false;
-        target = h;
     }
     DWORD r = tt_wait_single(target, ms, alertable);
     *res = FALSE;
     if (r == WAIT_FAILED) return true;   /* last error from the wait */
-    if (r) { tt_set_last_error(r); return true; }   /* WAIT_TIMEOUT, WAIT_IO_COMPLETION */
+    if (r && !(compat && r == WAIT_TIMEOUT)) { tt_set_last_error(r); return true; }   /* WAIT_TIMEOUT, WAIT_IO_COMPLETION */
     if (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) != ST_PENDING) return false;
     *n = (DWORD)ov->InternalHigh;
     tt_set_last_error(997 /* ERROR_IO_PENDING */);
     *res = TRUE;
     return true;
 }
+/* The alertable wait for a status that has no waitable object (a file, socket or device without an event). A user
+ * APC does not wake the futex wait below, so this waits on the calling thread, which only an APC ends, and looks at
+ * the status every millisecond (shortcut: rare, GetOverlappedResultEx with bAlertable and no event). True: an APC
+ * ran; false: the status is final, or ms is over. */
+static __attribute__((noinline, cold)) bool ov_wait_alerted(OVERLAPPED_ *ov, DWORD ms, bool *timed_out)
+{
+    const uint64_t start = tt_monotonic_100ns();
+    while (__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE) == ST_PENDING) {
+        uint64_t waited = (tt_monotonic_100ns() - start) / 10000;
+        *timed_out = ms != 0xFFFFFFFF && waited >= ms;
+        if (tt_wait_single((HANDLE)(LONG_PTR)-2, *timed_out ? 0 : 1, true) == WAIT_IO_COMPLETION) return true;
+        if (*timed_out) break;
+    }
+    return false;
+}
 static WINAPI __attribute__((noinline, cold)) TT_NOSP BOOL ov_wait_slow(HANDLE h, OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL alertable)
 {
     BOOL res;
     if (ov_wait_handle(h, ov, n, ms, alertable, &res)) return res;
+    bool timed_out = false;
+    if (alertable && ov_wait_alerted(ov, ms, &timed_out)) { tt_set_last_error(WAIT_IO_COMPLETION); return FALSE; }
     uint32_t *slot = ov_wait_slot(ov);
     __atomic_add_fetch(slot, 1, __ATOMIC_SEQ_CST);
     struct timespec end = {};
     bool have_end = false;
-    bool timed_out = false;
-    while (__atomic_load_n(&ov->Internal, __ATOMIC_SEQ_CST) == ST_PENDING) {
+    while (!timed_out && __atomic_load_n(&ov->Internal, __ATOMIC_SEQ_CST) == ST_PENDING) {
         struct timespec ts = { 0, 0 }, *tp = NULL;
         if (ms != 0xFFFFFFFF) {
             if (!have_end) {
@@ -1151,28 +1173,38 @@ static WINAPI __attribute__((noinline, cold)) TT_NOSP BOOL ov_wait_slow(HANDLE h
         syscall(SYS_futex, (uint32_t *)&ov->Internal, FUTEX_WAIT_PRIVATE, ST_PENDING, tp, NULL, 0);
     }
     __atomic_sub_fetch(slot, 1, __ATOMIC_RELAXED);
-    if (timed_out) { tt_set_last_error(WAIT_TIMEOUT); return FALSE; }
+    if (timed_out && !((uintptr_t)h & 1)) { tt_set_last_error(WAIT_TIMEOUT); return FALSE; }
     *n = (DWORD)ov->InternalHigh;
-    DWORD st = (DWORD)ov->Internal;
+    DWORD st = (DWORD)__atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);
+    if (st == ST_PENDING) { tt_set_last_error(997 /* ERROR_IO_PENDING */); return TRUE; }   /* the marked handle's timeout */
     if (st) return ov_fail_status(st);
+    tt_set_last_error(0);
     return TRUE;
 }
-static WINAPI TT_NOSP BOOL tt_GetOverlappedResultEx(HANDLE h, OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL alertable)
+/* The result of an OVERLAPPED. Complete: one load, no system call. Windows (10 1809 and later) sets the last error
+ * on success too (0). always_wait: GetOverlappedResultEx with a timeout waits for the event (or handle) even when
+ * the status is already final, unless bit 0 of the file handle is set; GetOverlappedResult does not. */
+static inline __attribute__((always_inline)) BOOL ov_result(HANDLE h, OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL alertable, bool always_wait)
 {
     if (__builtin_expect(!ov || !n, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     ULONG_PTR cur = __atomic_load_n(&ov->Internal, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(cur == ST_PENDING, 0)) {
+    if (__builtin_expect(cur == ST_PENDING, 0) || (always_wait && ms && !((uintptr_t)h & 1))) {
         if (!ms) { tt_set_last_error(996 /* ERROR_IO_INCOMPLETE */); return FALSE; }
         return ov_wait_slow(h, ov, n, ms, alertable);
     }
     *n = (DWORD)ov->InternalHigh;
     DWORD st = (DWORD)cur;
     if (__builtin_expect(st != 0, 0)) return ov_fail_status(st);
+    tt_set_last_error(0);
     return TRUE;
+}
+static WINAPI TT_NOSP BOOL tt_GetOverlappedResultEx(HANDLE h, OVERLAPPED_ *ov, DWORD *n, DWORD ms, BOOL alertable)
+{
+    return ov_result(h, ov, n, ms, alertable, true);
 }
 static WINAPI TT_NOSP BOOL tt_GetOverlappedResult(HANDLE h, OVERLAPPED_ *ov, DWORD *n, BOOL wait)
 {
-    return tt_GetOverlappedResultEx(h, ov, n, wait ? 0xFFFFFFFF : 0, FALSE);
+    return ov_result(h, ov, n, wait ? 0xFFFFFFFF : 0, FALSE, false);
 }
 
 /* ================================================================== ntdll */
