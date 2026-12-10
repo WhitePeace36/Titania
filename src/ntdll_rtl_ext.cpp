@@ -579,7 +579,7 @@ static NTSTATUS build_reg_path(ULONG rel, const WCHAR *path, std::u16string &out
     case RTL_REG_CONTROL:    base = u"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\"; break;
     case RTL_REG_WINDOWS_NT: base = u"\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\"; break;
     case RTL_REG_DEVICEMAP:  base = u"\\Registry\\Machine\\Hardware\\DeviceMap\\"; break;
-    case RTL_REG_USER:       base = u"\\Registry\\User\\CurrentUser\\"; break;
+    case RTL_REG_USER:       base = u""; break;
     default: return ST_INVALID_PARAMETER;
     }
     out = base;
@@ -610,6 +610,8 @@ static NTSTATUS open_reg_rel(ULONG rel, const WCHAR *path, HANDLE *out_handle, b
     us.Buffer = (WCHAR *)full.c_str();
     OA_ oa = {};
     oa.Length = sizeof(OA_);
+    if ((rel & 0xFFu) == RTL_REG_USER)
+        oa.RootDirectory = (HANDLE)(ULONG_PTR)0x80000001u; /* HKEY_CURRENT_USER */
     oa.ObjectName = &us;
     oa.Attributes = 0x40; /* OBJ_CASE_INSENSITIVE */
     if (create)
