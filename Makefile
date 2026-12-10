@@ -609,10 +609,14 @@ $(BUILD)/tests/altdir/altmain.dll: tests/altsearch.c $(BUILD)/tests/fakedll.dll 
 $(BUILD)/tests/fakedll.dll: tests/fakedll_dll.c | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -o $@ $<
 # k32conf_584: a DLL whose entry point faults, and fakedll.dll as the file whose resources it updates
-$(BUILD)/tests/k32conf_584.exe: tests/k32conf_584.c $(BUILD)/tests/k32conf_584_fault.dll $(BUILD)/tests/fakedll.dll | $(BUILD)/tests
+$(BUILD)/tests/k32conf_584.exe: tests/k32conf_584.c $(BUILD)/tests/k32conf_584_static.exe $(BUILD)/tests/k32conf_584_thread.dll $(BUILD)/tests/fakedll.dll | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
 $(BUILD)/tests/k32conf_584_fault.dll: tests/k32conf_584_dll.c | $(BUILD)/tests
 	$(MINGW) -O2 -shared -static -o $@ $<
+$(BUILD)/tests/k32conf_584_thread.dll: tests/k32conf_584_dll.c | $(BUILD)/tests
+	$(MINGW) -O2 -shared -static -DK32CONF_THREAD -o $@ $<
+$(BUILD)/tests/k32conf_584_static.exe: tests/k32conf_584_static.c $(BUILD)/tests/k32conf_584_fault.dll | $(BUILD)/tests
+	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/k32conf_584_fault.dll
 # files: a loaded DLL is a running image (share modes, tests/files.c)
 $(BUILD)/tests/files.exe: tests/files.c $(BUILD)/tests/fakedll.dll | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
