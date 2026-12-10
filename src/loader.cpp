@@ -2192,6 +2192,12 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
     nt->OptionalHeader.NumberOfRvaAndSizes = 16;
     nt->OptionalHeader.DataDirectory[DIR_EXPORT].VirtualAddress = L.dir_rva;
     nt->OptionalHeader.DataDirectory[DIR_EXPORT].Size = (TT_64 ? (L.dir_end - 16u) : L.dir_end) - L.dir_rva;
+    if (!L.nt_body) {   /* (all but ntdll) */
+        /* an empty list of imports, in the zeros behind the headers: hooks and overlays walk every module's, and one that does not look whether
+         * there is any read the MZ header as one */
+        nt->OptionalHeader.DataDirectory[DIR_IMPORT].VirtualAddress = TT_BUILTIN_HEADERS_SIZE - 32u;
+        nt->OptionalHeader.DataDirectory[DIR_IMPORT].Size = 20;
+    }
     if (L.pdata_span) {
         nt->OptionalHeader.DataDirectory[DIR_EXCEPTION].VirtualAddress = L.pdata_rva;
         nt->OptionalHeader.DataDirectory[DIR_EXCEPTION].Size = L.pdata_span;
