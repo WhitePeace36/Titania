@@ -39,6 +39,7 @@
 
 extern void tt_com_register_progid(const char *progid, const GUID *clsid); /* misc.cpp */
 HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out); /* misc.cpp */
+extern bool tt_msxml_xslt_transform(const std::string &xml_bytes, const std::string &xsl_bytes, std::string *out_utf8); /* msxml.cpp */
 
 namespace tt_p2_mshtml {
 
@@ -151,6 +152,11 @@ TT_GUID(IID_IPersistStream_m,       0x00000109, 0x0000, 0x0000, 0xC0,0x00, 0x00,
 TT_GUID(IID_IPersistFile_m,         0x0000010B, 0x0000, 0x0000, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
 TT_GUID(IID_IPersistStreamInit_m,   0x7FD52380, 0x4E07, 0x101B, 0xAE,0x2D, 0x08,0x00,0x2B,0x2E,0xC7,0x13);
 TT_GUID(IID_IPersistMoniker_m,      0x79EAC9C9, 0xBAF9, 0x11CE, 0x8C,0x82, 0x00,0xAA,0x00,0x4B,0xA9,0x0B);
+TT_GUID(IID_IPersistHistory_m,      0x91A565C1, 0xE38F, 0x11D0, 0x94,0xBF, 0x00,0xA0,0xC9,0x05,0x5C,0xBF);
+TT_GUID(IID_IConnectionPointContainer_m, 0xB196B284, 0xBAB4, 0x101A, 0xB6,0x9C, 0x00,0xAA,0x00,0x34,0x1D,0x07);
+TT_GUID(IID_IConnectionPoint_m,     0xB196B286, 0xBAB4, 0x101A, 0xB6,0x9C, 0x00,0xAA,0x00,0x34,0x1D,0x07);
+TT_GUID(DIID_HTMLDocumentEvents2_m, 0x3050F613, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
+TT_GUID(CLSID_XMLView_m,            0x48123BC4, 0x99D9, 0x11D1, 0xA6,0xB3, 0x00,0xC0,0x4F,0xD9,0x15,0x55);
 TT_GUID(IID_IObjectWithSite_m,      0xFC4801A3, 0x2BA9, 0x11CF, 0xA2,0x29, 0x00,0xAA,0x00,0x3D,0x73,0x52);
 TT_GUID(IID_IOleObject_m,           0x00000112, 0x0000, 0x0000, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
 TT_GUID(IID_IOleCommandTarget_m,    0xB722BCCB, 0x4E68, 0x101B, 0xA2,0xBC, 0x00,0xAA,0x00,0x40,0x47,0x70);
@@ -512,6 +518,27 @@ struct IPersistMoniker_m : tt::IUnknown {
     virtual HRESULT WINAPI Save(ttcom::IMoniker *pimkName, ttcom::IBindCtx *pbc, BOOL fRemember) = 0;
     virtual HRESULT WINAPI SaveCompleted(ttcom::IMoniker *pimkName, ttcom::IBindCtx *pibc) = 0;
     virtual HRESULT WINAPI GetCurMoniker(ttcom::IMoniker **ppimkName) = 0;
+};
+
+struct IPersistHistory_m : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *pClassID) = 0;
+    virtual HRESULT WINAPI LoadHistory(IStream_m *pStream, ttcom::IBindCtx *pbc) = 0;
+    virtual HRESULT WINAPI SaveHistory(IStream_m *pStream) = 0;
+    virtual HRESULT WINAPI SetPositionCookie(DWORD dwPositioncookie) = 0;
+    virtual HRESULT WINAPI GetPositionCookie(DWORD *pdwPositioncookie) = 0;
+};
+
+struct IConnectionPoint_m : tt::IUnknown {
+    virtual HRESULT WINAPI GetConnectionInterface(GUID *pIID) = 0;
+    virtual HRESULT WINAPI GetConnectionPointContainer(void **ppCPC) = 0;
+    virtual HRESULT WINAPI Advise(tt::IUnknown *pUnkSink, DWORD *pdwCookie) = 0;
+    virtual HRESULT WINAPI Unadvise(DWORD dwCookie) = 0;
+    virtual HRESULT WINAPI EnumConnections(void **ppEnum) = 0;
+};
+
+struct IConnectionPointContainer_m : tt::IUnknown {
+    virtual HRESULT WINAPI EnumConnectionPoints(void **ppEnum) = 0;
+    virtual HRESULT WINAPI FindConnectionPoint(const GUID &riid, IConnectionPoint_m **ppCP) = 0;
 };
 
 struct IObjectWithSite_m : tt::IUnknown {
@@ -1065,6 +1092,102 @@ static HRESULT append_safearray_text(SAFEARRAY *sa, std::u16string &accum)
 }
 
 /* ================================================================== 1. HtmlElementObj & HtmlDocumentObj */
+
+static bool load_res_url_bytes(const std::u16string &url, std::vector<uint8_t> &out)
+{
+    /* Format: res://<module_path>/[<type>/]<name> */
+    if (!starts_with_ci(url, u"res://")) return false;
+    std::u16string rest = url.substr(6);
+    for (char16_t &c : rest) if (c == u'\\') c = u'/';
+    size_t last_slash = rest.rfind(u'/');
+    if (last_slash == std::u16string::npos || last_slash == 0 || last_slash + 1 >= rest.size()) return false;
+
+    auto llx = lookup_api<HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD)>("kernel32", "LoadLibraryExW");
+    auto fl  = lookup_api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary");
+    auto fr  = lookup_api<HANDLE (WINAPI *)(HMODULE, const WCHAR *, const WCHAR *)>("kernel32", "FindResourceW");
+    auto lr  = lookup_api<HANDLE (WINAPI *)(HMODULE, HANDLE)>("kernel32", "LoadResource");
+    auto lkr = lookup_api<void *(WINAPI *)(HANDLE)>("kernel32", "LockResource");
+    auto sr  = lookup_api<DWORD (WINAPI *)(HMODULE, HANDLE)>("kernel32", "SizeofResource");
+    if (!llx || !fl || !fr || !lr || !lkr || !sr) return false;
+
+    std::u16string name_str = rest.substr(last_slash + 1);
+    std::u16string type_str;
+    std::u16string mod = rest.substr(0, last_slash);
+    HMODULE hm = llx((const WCHAR *)mod.c_str(), nullptr, 0x02 /* LOAD_LIBRARY_AS_DATAFILE */);
+    if (!hm) {
+        size_t prev_slash = mod.rfind(u'/');
+        if (prev_slash != std::u16string::npos && prev_slash > 0 && prev_slash + 1 < mod.size()) {
+            type_str = mod.substr(prev_slash + 1);
+            mod = mod.substr(0, prev_slash);
+            hm = llx((const WCHAR *)mod.c_str(), nullptr, 0x02 /* LOAD_LIBRARY_AS_DATAFILE */);
+        }
+    }
+    if (!hm) return false;
+
+    auto make_res_id = [](const std::u16string &s) -> const WCHAR * {
+        if (s.size() > 1 && s[0] == u'#') {
+            uint32_t v = 0;
+            bool all_digits = true;
+            for (size_t i = 1; i < s.size(); i++) {
+                if (s[i] < u'0' || s[i] > u'9') { all_digits = false; break; }
+                v = v * 10 + (uint32_t)(s[i] - u'0');
+                if (v > 0xFFFF) { all_digits = false; break; }
+            }
+            if (all_digits && v > 0) return (const WCHAR *)(uintptr_t)v;
+        }
+        return (const WCHAR *)s.c_str();
+    };
+
+    const WCHAR *rt = type_str.empty() ? (const WCHAR *)(uintptr_t)23 /* RT_HTML */ : make_res_id(type_str);
+    const WCHAR *rn = make_res_id(name_str);
+    HANDLE hrsrc = fr(hm, rn, rt);
+    bool ok = false;
+    if (hrsrc) {
+        DWORD sz = sr(hm, hrsrc);
+        HANDLE hmem = lr(hm, hrsrc);
+        void *ptr = hmem ? lkr(hmem) : nullptr;
+        if (ptr && sz > 0 && sz <= MAX_DOC_BYTES) {
+            out.assign((const uint8_t *)ptr, (const uint8_t *)ptr + sz);
+            ok = true;
+        }
+    }
+    fl(hm);
+    return ok;
+}
+
+static bool extract_xml_stylesheet_href(const std::string &xml, std::string &href_out)
+{
+    size_t pos = xml.find("<?xml-stylesheet");
+    if (pos == std::string::npos) return false;
+    size_t end = xml.find("?>", pos);
+    if (end == std::string::npos) return false;
+    size_t hp = xml.find("href", pos);
+    if (hp == std::string::npos || hp >= end) return false;
+    size_t eq = xml.find('=', hp + 4);
+    if (eq == std::string::npos || eq >= end) return false;
+    size_t q = eq + 1;
+    while (q < end && (xml[q] == ' ' || xml[q] == '\t')) q++;
+    if (q >= end || (xml[q] != '"' && xml[q] != '\'')) return false;
+    size_t q2 = xml.find(xml[q], q + 1);
+    if (q2 == std::string::npos || q2 >= end) return false;
+    href_out = xml.substr(q + 1, q2 - (q + 1));
+    return !href_out.empty();
+}
+
+static std::string normalize_html_tbody(const std::string &html)
+{
+    std::string lower = html;
+    for (char &c : lower) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    size_t tb = lower.find("<table");
+    if (tb == std::string::npos) return html;
+    size_t tb_gt = lower.find('>', tb);
+    size_t tb_end = lower.find("</table>", tb);
+    if (tb_gt == std::string::npos || tb_end == std::string::npos) return html;
+    if (lower.find("<tbody", tb_gt) != std::string::npos) return html;
+    return html.substr(0, tb_gt + 1) + "\r\n<TBODY>" +
+           html.substr(tb_gt + 1, tb_end - (tb_gt + 1)) + "</TBODY>" +
+           html.substr(tb_end);
+}
 
 class HtmlDocumentObj;
 
@@ -1676,6 +1799,32 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             }
             auto next = make_com_ref(pimkName, true);
             std::shared_ptr<ttcom::IMoniker> old;
+            std::string rendered_utf8;
+            bool loaded_xmlview = false;
+            if (o_->is_xmlview_ && !new_url.empty()) {
+                std::vector<uint8_t> xml_bytes;
+                if (load_res_url_bytes(new_url, xml_bytes)) {
+                    std::string xml_str(reinterpret_cast<const char *>(xml_bytes.data()), xml_bytes.size());
+                    std::string href;
+                    if (extract_xml_stylesheet_href(xml_str, href)) {
+                        std::u16string xsl_url = new_url;
+                        for (char16_t &c : xsl_url) if (c == u'\\') c = u'/';
+                        size_t sl = xsl_url.rfind(u'/');
+                        if (sl != std::u16string::npos) {
+                            xsl_url = xsl_url.substr(0, sl + 1) + utf8_to_u16(reinterpret_cast<const uint8_t *>(href.data()), href.size());
+                            std::vector<uint8_t> xsl_bytes;
+                            if (load_res_url_bytes(xsl_url, xsl_bytes)) {
+                                std::string xsl_str(reinterpret_cast<const char *>(xsl_bytes.data()), xsl_bytes.size());
+                                if (tt_msxml_xslt_transform(xml_str, xsl_str, &rendered_utf8)) {
+                                    rendered_utf8 = normalize_html_tbody(rendered_utf8);
+                                    loaded_xmlview = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!loaded_xmlview) { rendered_utf8 = xml_str; loaded_xmlview = true; }
+                }
+            }
             pthread_mutex_lock(&o_->mu_);
             old = std::move(o_->cur_moniker_);
             o_->cur_moniker_ = std::move(next);
@@ -1683,6 +1832,8 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             o_->ready_state_ = u"complete";
             o_->dirty_ = false;
             pthread_mutex_unlock(&o_->mu_);
+            if (loaded_xmlview) o_->ingest_html(utf8_to_u16(reinterpret_cast<const uint8_t *>(rendered_utf8.data()), rendered_utf8.size()), false);
+            o_->fire_readystatechange();
             return S_OK;
         }
         HRESULT WINAPI Save(ttcom::IMoniker *, ttcom::IBindCtx *, BOOL) override { return S_OK; }
@@ -1962,19 +2113,149 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
     OleObjectSub         ole_obj_;
     OleCmdTargetSub      ole_cmd_;
     SafeSiteSub          site_sub_;
-    MarkupServicesSub    markup_;
+    struct PersistHistorySub final : public IPersistHistory_m {
+        HtmlDocumentObj *o_;
+        DWORD pos_cookie_ = 0;
+        explicit PersistHistorySub(HtmlDocumentObj *o) : o_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return o_->AddRef(); }
+        ULONG WINAPI Release() override { return o_->Release(); }
+        HRESULT WINAPI GetClassID(GUID *pClassID) override
+        {
+            if (!pClassID || !tt_mem_writable(pClassID, sizeof(GUID))) return E_POINTER;
+            *pClassID = o_->clsid_;
+            return S_OK;
+        }
+        HRESULT WINAPI LoadHistory(IStream_m *, ttcom::IBindCtx *) override { return S_OK; }
+        HRESULT WINAPI SaveHistory(IStream_m *) override { return S_OK; }
+        HRESULT WINAPI SetPositionCookie(DWORD c) override { pos_cookie_ = c; return S_OK; }
+        HRESULT WINAPI GetPositionCookie(DWORD *c) override
+        {
+            if (!c || !tt_mem_writable(c, sizeof(DWORD))) return E_POINTER;
+            *c = pos_cookie_;
+            return S_OK;
+        }
+    };
+
+    struct ConnPointSub final : public IConnectionPoint_m {
+        HtmlDocumentObj *o_;
+        explicit ConnPointSub(HtmlDocumentObj *o) : o_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+        {
+            HRESULT err = E_NOINTERFACE;
+            if (!probe_qi(riid, ppv, &err)) return err;
+            if (riid == IID_IUnknown || riid == IID_IConnectionPoint_m) {
+                AddRef(); *ppv = static_cast<IConnectionPoint_m *>(this); return S_OK;
+            }
+            return E_NOINTERFACE;
+        }
+        ULONG WINAPI AddRef() override { return o_->AddRef(); }
+        ULONG WINAPI Release() override { return o_->Release(); }
+        HRESULT WINAPI GetConnectionInterface(GUID *pIID) override
+        {
+            if (!pIID || !tt_mem_writable(pIID, sizeof(GUID))) return E_POINTER;
+            *pIID = IID_IDispatch_m;
+            return S_OK;
+        }
+        HRESULT WINAPI GetConnectionPointContainer(void **ppCPC) override
+        {
+            return o_->QueryInterface(IID_IConnectionPointContainer_m, ppCPC);
+        }
+        HRESULT WINAPI Advise(tt::IUnknown *pUnkSink, DWORD *pdwCookie) override
+        {
+            if (pdwCookie && !tt_mem_writable(pdwCookie, sizeof(DWORD))) return E_POINTER;
+            if (!probe_com_obj(pUnkSink)) return E_POINTER;
+            void *disp = nullptr;
+            if (!ok_hr(pUnkSink->QueryInterface(IID_IDispatch_m, &disp)) || !disp) return (HRESULT)0x80040202 /* CONNECT_E_CANNOTCONNECT */;
+            auto sink = make_com_ref(static_cast<IDispatch *>(disp), false);
+            pthread_mutex_lock(&o_->mu_);
+            DWORD cookie = ++o_->next_sink_cookie_;
+            o_->event_sinks_.push_back({ cookie, std::move(sink) });
+            pthread_mutex_unlock(&o_->mu_);
+            if (pdwCookie) *pdwCookie = cookie;
+            return S_OK;
+        }
+        HRESULT WINAPI Unadvise(DWORD dwCookie) override
+        {
+            std::shared_ptr<IDispatch> dropped;
+            pthread_mutex_lock(&o_->mu_);
+            for (size_t i = 0; i < o_->event_sinks_.size(); i++) {
+                if (o_->event_sinks_[i].first == dwCookie) {
+                    dropped = std::move(o_->event_sinks_[i].second);
+                    o_->event_sinks_.erase(o_->event_sinks_.begin() + (long)i);
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&o_->mu_);
+            return dropped ? S_OK : (HRESULT)0x80040200 /* CONNECT_E_NOCONNECTION */;
+        }
+        HRESULT WINAPI EnumConnections(void **ppEnum) override
+        {
+            if (ppEnum && tt_mem_writable(ppEnum, sizeof(void *))) *ppEnum = nullptr;
+            return E_NOTIMPL;
+        }
+    };
+
+    struct ConnPointContainerSub final : public IConnectionPointContainer_m {
+        HtmlDocumentObj *o_;
+        explicit ConnPointContainerSub(HtmlDocumentObj *o) : o_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return o_->AddRef(); }
+        ULONG WINAPI Release() override { return o_->Release(); }
+        HRESULT WINAPI EnumConnectionPoints(void **ppEnum) override
+        {
+            if (ppEnum && tt_mem_writable(ppEnum, sizeof(void *))) *ppEnum = nullptr;
+            return E_NOTIMPL;
+        }
+        HRESULT WINAPI FindConnectionPoint(const GUID &riid, IConnectionPoint_m **ppCP) override
+        {
+            if (!ppCP || !tt_mem_writable(ppCP, sizeof(void *))) return E_POINTER;
+            *ppCP = nullptr;
+            if (!tt_mem_readable(&riid, sizeof(GUID))) return E_POINTER;
+            if (riid == IID_IDispatch_m || riid == DIID_HTMLDocumentEvents2_m) {
+                o_->AddRef();
+                *ppCP = static_cast<IConnectionPoint_m *>(&o_->conn_point_);
+                return S_OK;
+            }
+            return (HRESULT)0x80040200 /* CONNECT_E_NOCONNECTION */;
+        }
+    };
+
+    MarkupServicesSub     markup_;
+    PersistHistorySub     persist_history_;
+    ConnPointSub          conn_point_;
+    ConnPointContainerSub cpc_;
+    bool                  is_xmlview_ = false;
+    DWORD                 next_sink_cookie_ = 0;
+    std::vector<std::pair<DWORD, std::shared_ptr<IDispatch>>> event_sinks_;
 
 public:
-    explicit HtmlDocumentObj(const GUID &clsid)
+    explicit HtmlDocumentObj(const GUID &clsid, bool xmlview = false)
         : clsid_(clsid), doc3_(this), persist_stream_(this), persist_moniker_(this),
-          ole_obj_(this), ole_cmd_(this), site_sub_(this), markup_(this) {}
+          ole_obj_(this), ole_cmd_(this), site_sub_(this), markup_(this),
+          persist_history_(this), conn_point_(this), cpc_(this), is_xmlview_(xmlview) {}
 
     ~HtmlDocumentObj()
     {
+        event_sinks_.clear();
         site_.reset();
         client_site_.reset();
         cur_moniker_.reset();
         pthread_mutex_destroy(&mu_);
+    }
+
+    void fire_readystatechange()
+    {
+        std::vector<std::shared_ptr<IDispatch>> snap;
+        pthread_mutex_lock(&mu_);
+        for (const auto &kv : event_sinks_) snap.push_back(kv.second);
+        pthread_mutex_unlock(&mu_);
+        static const GUID kGuidNull = {};
+        DISPPARAMS dp = {};
+        for (const auto &s : snap) {
+            if (s) s->Invoke(-609 /* DISPID_HTMLDOCUMENTEVENTS2_ONREADYSTATECHANGE */, kGuidNull, 0,
+                             1 /* DISPATCH_METHOD */, &dp, nullptr, nullptr, nullptr);
+        }
     }
 
     void get_body_html(std::u16string &out)
@@ -2036,6 +2317,12 @@ public:
         }
         if (riid == IID_IPersistMoniker_m) {
             AddRef(); *ppv = static_cast<IPersistMoniker_m *>(&persist_moniker_); return S_OK;
+        }
+        if (riid == IID_IPersistHistory_m) {
+            AddRef(); *ppv = static_cast<IPersistHistory_m *>(&persist_history_); return S_OK;
+        }
+        if (riid == IID_IConnectionPointContainer_m) {
+            AddRef(); *ppv = static_cast<IConnectionPointContainer_m *>(&cpc_); return S_OK;
         }
         if (riid == IID_IOleObject_m) {
             AddRef(); *ppv = static_cast<IOleObject_m *>(&ole_obj_); return S_OK;
@@ -3385,64 +3672,7 @@ class ProtocolObj final : public IInternetProtocolEx_m {
 
     bool load_res_url(const std::u16string &url, std::vector<uint8_t> &out)
     {
-        /* Format: res://<module_path>/[<type>/]<name> */
-        if (!starts_with_ci(url, u"res://")) return false;
-        std::u16string rest = url.substr(6);
-        for (char16_t &c : rest) if (c == u'\\') c = u'/';
-        size_t last_slash = rest.rfind(u'/');
-        if (last_slash == std::u16string::npos || last_slash == 0 || last_slash + 1 >= rest.size()) return false;
-
-        auto llx = lookup_api<HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD)>("kernel32", "LoadLibraryExW");
-        auto fl  = lookup_api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary");
-        auto fr  = lookup_api<HANDLE (WINAPI *)(HMODULE, const WCHAR *, const WCHAR *)>("kernel32", "FindResourceW");
-        auto lr  = lookup_api<HANDLE (WINAPI *)(HMODULE, HANDLE)>("kernel32", "LoadResource");
-        auto lkr = lookup_api<void *(WINAPI *)(HANDLE)>("kernel32", "LockResource");
-        auto sr  = lookup_api<DWORD (WINAPI *)(HMODULE, HANDLE)>("kernel32", "SizeofResource");
-        if (!llx || !fl || !fr || !lr || !lkr || !sr) return false;
-
-        std::u16string name_str = rest.substr(last_slash + 1);
-        std::u16string type_str;
-        std::u16string mod = rest.substr(0, last_slash);
-        HMODULE hm = llx((const WCHAR *)mod.c_str(), nullptr, 0x02 /* LOAD_LIBRARY_AS_DATAFILE */);
-        if (!hm) {
-            size_t prev_slash = mod.rfind(u'/');
-            if (prev_slash != std::u16string::npos && prev_slash > 0 && prev_slash + 1 < mod.size()) {
-                type_str = mod.substr(prev_slash + 1);
-                mod = mod.substr(0, prev_slash);
-                hm = llx((const WCHAR *)mod.c_str(), nullptr, 0x02 /* LOAD_LIBRARY_AS_DATAFILE */);
-            }
-        }
-        if (!hm) return false;
-
-        auto make_res_id = [](const std::u16string &s) -> const WCHAR * {
-            if (s.size() > 1 && s[0] == u'#') {
-                uint32_t v = 0;
-                bool all_digits = true;
-                for (size_t i = 1; i < s.size(); i++) {
-                    if (s[i] < u'0' || s[i] > u'9') { all_digits = false; break; }
-                    v = v * 10 + (uint32_t)(s[i] - u'0');
-                    if (v > 0xFFFF) { all_digits = false; break; }
-                }
-                if (all_digits && v > 0) return (const WCHAR *)(uintptr_t)v;
-            }
-            return (const WCHAR *)s.c_str();
-        };
-
-        const WCHAR *rt = type_str.empty() ? (const WCHAR *)(uintptr_t)23 /* RT_HTML */ : make_res_id(type_str);
-        const WCHAR *rn = make_res_id(name_str);
-        HANDLE hrsrc = fr(hm, rn, rt);
-        bool ok = false;
-        if (hrsrc) {
-            DWORD sz = sr(hm, hrsrc);
-            HANDLE hmem = lr(hm, hrsrc);
-            void *ptr = hmem ? lkr(hmem) : nullptr;
-            if (ptr && sz > 0 && sz <= MAX_DOC_BYTES) {
-                out.assign((const uint8_t *)ptr, (const uint8_t *)ptr + sz);
-                ok = true;
-            }
-        }
-        fl(hm);
-        return ok;
+        return load_res_url_bytes(url, out);
     }
 
 public:
@@ -4258,6 +4488,19 @@ static HRESULT create_prop_page(const GUID &iid, void **out)
     obj->Release();
     return hr;
 }
+
+} // namespace tt_p2_mshtml
+
+HRESULT tt_p2_mshtml_create_xmlview(const GUID &iid, void **out)
+{
+    auto *obj = new (std::nothrow) tt_p2_mshtml::HtmlDocumentObj(tt_p2_mshtml::CLSID_XMLView_m, true);
+    if (!obj) { if (out && tt_mem_writable(out, sizeof(void *))) *out = nullptr; return E_OUTOFMEMORY; }
+    HRESULT hr = obj->QueryInterface(iid, out);
+    obj->Release();
+    return hr;
+}
+
+namespace tt_p2_mshtml {
 
 /* ================================================================== DllGetClassObject dispatch tables */
 

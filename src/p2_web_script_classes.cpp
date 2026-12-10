@@ -40,6 +40,7 @@ bool tt_host_protected(const WCHAR *dir);   /* shell_fileop.cpp: a folder no rec
 extern void tt_com_register_progid(const char *progid, const GUID *clsid);
 extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 extern HRESULT tt_msxml_read_stream(tt::IUnknown *u, std::string *out);
+extern HRESULT tt_p2_mshtml_create_xmlview(const GUID &iid, void **out);
 
 namespace tt_p2_web_script {
 
@@ -6368,11 +6369,12 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             IUnknown *loc = nullptr;
             if (tt_p2_web_create_sax_locator(1, 1, nullptr, sys_w, kIID_ISAXLocator, reinterpret_cast<void **>(&loc)) >= 0 && loc) {
                 ch->ptr->putDocumentLocator(loc);
-                loc->Release();
             }
+            /* Keep loc alive for the full parse: SAX handlers store pLocator without AddRef. */
             hr = ch->ptr->startDocument();
             if (hr >= 0 && doc->children) hr = walk_node(doc->children, ch->ptr, use_ns, ns_pfx, 0);
             if (hr >= 0) hr = ch->ptr->endDocument();
+            if (loc) loc->Release();
         }
         if (hr >= 0 && (vb_ch || sax_lex || vb_lex || sax_decl || vb_decl || dtd || vb_dtd)) {
             hr = tt_p2_web_sax_dispatch_vb(
@@ -6686,15 +6688,15 @@ class MXWriterObj final : public IMXWriter_ {
         HRESULT WINAPI endDocument() override { return p_->on_end_doc(); }
         HRESULT WINAPI startPrefixMapping(const WCHAR *, int32_t, const WCHAR *, int32_t) override { return S_OK; }
         HRESULT WINAPI endPrefixMapping(const WCHAR *, int32_t) override { return S_OK; }
-        HRESULT WINAPI startElement(const WCHAR *, int32_t, const WCHAR *ln, int32_t nLn,
+        HRESULT WINAPI startElement(const WCHAR *uri, int32_t nUri, const WCHAR *ln, int32_t nLn,
                                     const WCHAR *qn, int32_t nQn, ISAXAttributes_ *pAttr) override
         {
-            return p_->on_start_elem(ln, nLn, qn, nQn, pAttr);
+            return p_->on_start_elem(uri, nUri, ln, nLn, qn, nQn, pAttr);
         }
-        HRESULT WINAPI endElement(const WCHAR *, int32_t, const WCHAR *ln, int32_t nLn,
+        HRESULT WINAPI endElement(const WCHAR *uri, int32_t nUri, const WCHAR *ln, int32_t nLn,
                                   const WCHAR *qn, int32_t nQn) override
         {
-            return p_->on_end_elem(ln, nLn, qn, nQn);
+            return p_->on_end_elem(uri, nUri, ln, nLn, qn, nQn);
         }
         HRESULT WINAPI characters(const WCHAR *c, int32_t n) override { return p_->on_chars(c, n); }
         HRESULT WINAPI ignorableWhitespace(const WCHAR *c, int32_t n) override { return p_->on_chars(c, n); }
@@ -6715,6 +6717,7 @@ class MXWriterObj final : public IMXWriter_ {
     bool standalone_ = false;
     bool omit_decl_ = false;
     bool disable_esc_ = false;
+    bool open_tag_ = false;
     std::u16string buf_;
     ComBox<ISequentialStream_> out_stream_;
     ContentTearOff ch_{ this };
@@ -6736,10 +6739,18 @@ class MXWriterObj final : public IMXWriter_ {
         }
     }
 
+    void close_open_tag_locked()
+    {
+        if (open_tag_) {
+            buf_.push_back('>');
+            open_tag_ = false;
+        }
+    }
+
     HRESULT on_start_doc()
     {
         pthread_mutex_lock(&mu_);
-        buf_.clear();
+        close_open_tag_locked();
         if (!html_ && !omit_decl_) {
             buf_.append(u"<?xml version=\"");
             buf_.append(version_);
@@ -6753,13 +6764,22 @@ class MXWriterObj final : public IMXWriter_ {
         return S_OK;
     }
 
-    HRESULT on_end_doc() { return flush(); }
-
-    HRESULT on_start_elem(const WCHAR *ln, int32_t nLn, const WCHAR *qn, int32_t nQn, ISAXAttributes_ *pAttr)
+    HRESULT on_end_doc()
     {
-        std::u16string name;
-        if (nQn > 0 && qn) { if (!safe_read_wstr_len(qn, nQn, &name)) return E_INVALIDARG; }
-        else if (nLn > 0 && ln) { if (!safe_read_wstr_len(ln, nLn, &name)) return E_INVALIDARG; }
+        pthread_mutex_lock(&mu_);
+        close_open_tag_locked();
+        pthread_mutex_unlock(&mu_);
+        return flush();
+    }
+
+    HRESULT on_start_elem(const WCHAR *uri, int32_t nUri, const WCHAR *ln, int32_t nLn,
+                          const WCHAR *qn, int32_t nQn, ISAXAttributes_ *pAttr)
+    {
+        if (!uri || !ln || !qn) return E_INVALIDARG;
+        std::u16string u, l, q;
+        if (!safe_read_wstr_len(uri, nUri, &u) || !safe_read_wstr_len(ln, nLn, &l) || !safe_read_wstr_len(qn, nQn, &q))
+            return E_INVALIDARG;
+        const std::u16string &name = !q.empty() ? q : l;
 
         /* Read attributes from guest ISAXAttributes OUTSIDE mu_! */
         std::vector<std::pair<std::u16string, std::u16string>> attrs;
@@ -6770,15 +6790,16 @@ class MXWriterObj final : public IMXWriter_ {
                     const WCHAR *aq = nullptr, *av = nullptr;
                     int32_t aql = 0, avl = 0;
                     if (pAttr->getQName(i, &aq, &aql) >= 0 && pAttr->getValue(i, &av, &avl) >= 0) {
-                        std::u16string q, v;
-                        if (safe_read_wstr_len(aq, aql, &q) && safe_read_wstr_len(av, avl, &v))
-                            attrs.push_back({ std::move(q), std::move(v) });
+                        std::u16string aq_s, av_s;
+                        if (safe_read_wstr_len(aq, aql, &aq_s) && safe_read_wstr_len(av, avl, &av_s))
+                            attrs.push_back({ std::move(aq_s), std::move(av_s) });
                     }
                 }
             }
         }
 
         pthread_mutex_lock(&mu_);
+        close_open_tag_locked();
         buf_.push_back('<');
         buf_.append(name);
         for (const auto &kv : attrs) {
@@ -6789,20 +6810,28 @@ class MXWriterObj final : public IMXWriter_ {
             else append_escaped(buf_, kv.second, true);
             buf_.push_back('"');
         }
-        buf_.push_back('>');
+        open_tag_ = true;
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
 
-    HRESULT on_end_elem(const WCHAR *ln, int32_t nLn, const WCHAR *qn, int32_t nQn)
+    HRESULT on_end_elem(const WCHAR *uri, int32_t nUri, const WCHAR *ln, int32_t nLn,
+                        const WCHAR *qn, int32_t nQn)
     {
-        std::u16string name;
-        if (nQn > 0 && qn) { if (!safe_read_wstr_len(qn, nQn, &name)) return E_INVALIDARG; }
-        else if (nLn > 0 && ln) { if (!safe_read_wstr_len(ln, nLn, &name)) return E_INVALIDARG; }
+        if (!uri || !ln || !qn) return E_INVALIDARG;
+        std::u16string u, l, q;
+        if (!safe_read_wstr_len(uri, nUri, &u) || !safe_read_wstr_len(ln, nLn, &l) || !safe_read_wstr_len(qn, nQn, &q))
+            return E_INVALIDARG;
+        const std::u16string &name = !q.empty() ? q : l;
         pthread_mutex_lock(&mu_);
-        buf_.append(u"</");
-        buf_.append(name);
-        buf_.push_back('>');
+        if (open_tag_) {
+            buf_.append(u"/>");
+            open_tag_ = false;
+        } else {
+            buf_.append(u"</");
+            buf_.append(name);
+            buf_.push_back('>');
+        }
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -6812,6 +6841,7 @@ class MXWriterObj final : public IMXWriter_ {
         std::u16string s;
         if (!safe_read_wstr_len(c, n, &s)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
+        close_open_tag_locked();
         if (disable_esc_) buf_.append(s);
         else append_escaped(buf_, s, false);
         pthread_mutex_unlock(&mu_);
@@ -6823,6 +6853,7 @@ class MXWriterObj final : public IMXWriter_ {
         std::u16string tgt, dat;
         if (!safe_read_wstr_len(t, nt, &tgt) || !safe_read_wstr_len(d, nd, &dat)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
+        close_open_tag_locked();
         buf_.append(u"<?");
         buf_.append(tgt);
         if (!dat.empty()) { buf_.push_back(' '); buf_.append(dat); }
@@ -6877,6 +6908,7 @@ public:
         old.swap(out_stream_);
         out_stream_ = std::move(new_stm);
         buf_.clear();
+        open_tag_ = false;
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
@@ -6889,6 +6921,7 @@ public:
         pthread_mutex_lock(&mu_);
         stm = out_stream_;
         b = buf_;
+        if (open_tag_) b.push_back('>');
         pthread_mutex_unlock(&mu_);
         if (stm) {
             stm->ptr->AddRef();
@@ -8018,7 +8051,7 @@ TT_COM_CLASS(msxml3_SAXXMLReader30,    CLSID_SAXXMLReader30_,    create_sax_read
 TT_COM_CLASS(msxml3_XMLParser,         CLSID_XMLParser_,         create_simple<XMLParserObj>);
 TT_COM_CLASS(msxml3_XMLParser26,       CLSID_XMLParser26_,       create_simple<XMLParserObj>);
 TT_COM_CLASS(msxml3_XMLParser30,       CLSID_XMLParser30_,       create_simple<XMLParserObj>);
-TT_COM_CLASS(msxml3_XMLView,           CLSID_XMLView_,           create_simple<XMLViewObj>);
+TT_COM_CLASS(msxml3_XMLView,           CLSID_XMLView_,           tt_p2_mshtml_create_xmlview);
 
 /* msxml6 (6) */
 TT_COM_CLASS(msxml6_FTXMLHTTP60,       CLSID_FreeThreadedXMLHTTP60_, create_simple<FreeThreadedXMLHTTP60Obj>);
