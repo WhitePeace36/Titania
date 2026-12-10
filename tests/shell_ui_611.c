@@ -37,6 +37,8 @@ typedef struct {
     IFileDialogEvents iface;
     LONG refs;
     int folder_changes;
+    int file_ok_calls;
+    int mode; /* 0: normal OK, 1: OnFileOk calls Close()+S_FALSE, 2: release caller ref + IDCANCEL, 3: PostQuitMessage(42) */
 } TestFdEvents;
 
 static HRESULT WINAPI tfe_qi(IFileDialogEvents *self, REFIID riid, void **ppv)
@@ -58,7 +60,16 @@ static ULONG WINAPI tfe_release(IFileDialogEvents *self)
 {
     return (ULONG)InterlockedDecrement(&((TestFdEvents *)self)->refs);
 }
-static HRESULT WINAPI tfe_on_file_ok(IFileDialogEvents *self, IFileDialog *pfd) { (void)self; (void)pfd; return S_OK; }
+static HRESULT WINAPI tfe_on_file_ok(IFileDialogEvents *self, IFileDialog *pfd)
+{
+    TestFdEvents *ev = (TestFdEvents *)self;
+    ev->file_ok_calls++;
+    if (ev->mode == 1) {
+        IFileDialog_Close(pfd, HRESULT_FROM_WIN32(ERROR_CANCELLED));
+        return S_FALSE;
+    }
+    return S_OK;
+}
 static HRESULT WINAPI tfe_on_folder_changing(IFileDialogEvents *self, IFileDialog *pfd, IShellItem *psi) { (void)self; (void)pfd; (void)psi; return S_OK; }
 static HRESULT WINAPI tfe_on_folder_change(IFileDialogEvents *self, IFileDialog *pfd)
 {
@@ -66,10 +77,20 @@ static HRESULT WINAPI tfe_on_folder_change(IFileDialogEvents *self, IFileDialog 
     IOleWindow *ow = NULL;
     HWND hw = NULL;
     ev->folder_changes++;
+    if (ev->mode == 3) {
+        PostQuitMessage(42);
+        return S_OK;
+    }
     if (SUCCEEDED(IFileDialog_QueryInterface(pfd, &IID_IOleWindow, (void **)&ow))) {
         if (SUCCEEDED(IOleWindow_GetWindow(ow, &hw)) && hw) {
-            IFileDialog_SetFileName(pfd, L"test_out.txt");
-            PostMessageW(hw, WM_COMMAND, IDOK, 0);
+            if (ev->mode == 2) {
+                /* Drop caller's last external ref while Show() is on the stack (H4). */
+                IFileDialog_Release(pfd);
+                PostMessageW(hw, WM_COMMAND, IDCANCEL, 0);
+            } else {
+                IFileDialog_SetFileName(pfd, L"test_out.txt");
+                PostMessageW(hw, WM_COMMAND, IDOK, 0);
+            }
         }
         IOleWindow_Release(ow);
     }
@@ -158,7 +179,7 @@ static void test_itemdlg(void)
     hr = CoCreateInstance(&CLSID_FileSaveDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileSaveDialog, (void **)&pfsd);
     CHECK(hr == S_OK && pfsd, "FileSaveDialog CoCreateInstance hr=%#lx", hr);
     if (pfsd) {
-        TestFdEvents ev = { { &g_tfe_vtbl }, 1, 0 };
+        TestFdEvents ev = { { &g_tfe_vtbl }, 1, 0, 0, 0 };
         CHECK(IFileSaveDialog_Advise(pfsd, &ev.iface, &cookie) == S_OK, "Save Advise");
         hr = IFileSaveDialog_Show(pfsd, NULL);
         CHECK(hr == S_OK && ev.folder_changes >= 1, "Headless Save Show hr=%#lx changes=%d", hr, ev.folder_changes);
@@ -167,8 +188,39 @@ static void test_itemdlg(void)
             CHECK(IFileSaveDialog_GetResult(pfsd, &res) == S_OK && res, "Save GetResult");
             if (res) IShellItem_Release(res);
         }
+        /* Mode 1 (M1): OnFileOk calls Close(CANCELLED) and returns S_FALSE */
+        ev.mode = 1;
+        ev.file_ok_calls = 0;
+        hr = IFileSaveDialog_Show(pfsd, NULL);
+        CHECK(hr == HRESULT_FROM_WIN32(ERROR_CANCELLED) && ev.file_ok_calls == 1,
+              "OnFileOk Close()+S_FALSE hr=%#lx calls=%d", hr, ev.file_ok_calls);
+
+        /* Mode 3 (M1): WM_QUIT is re-posted to the caller's message queue */
+        ev.mode = 3;
+        hr = IFileSaveDialog_Show(pfsd, NULL);
+        CHECK(hr == HRESULT_FROM_WIN32(ERROR_CANCELLED), "Show WM_QUIT hr=%#lx", hr);
+        {
+            MSG qm;
+            memset(&qm, 0, sizeof(qm));
+            BOOL got_quit = PeekMessageW(&qm, NULL, WM_QUIT, WM_QUIT, PM_REMOVE);
+            CHECK(got_quit && qm.message == WM_QUIT && qm.wParam == 42,
+                  "WM_QUIT reposted got=%d wp=%lu", (int)got_quit, (unsigned long)qm.wParam);
+        }
+
         IFileSaveDialog_Unadvise(pfsd, cookie);
         CHECK(IFileSaveDialog_Release(pfsd) == 0, "FileSaveDialog release");
+    }
+
+    /* Mode 2 (H4): Self-ref keeps dialog alive if callback drops caller's last ref */
+    pfsd = NULL;
+    hr = CoCreateInstance(&CLSID_FileSaveDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileSaveDialog, (void **)&pfsd);
+    if (hr == S_OK && pfsd) {
+        TestFdEvents ev = { { &g_tfe_vtbl }, 1, 0, 0, 2 };
+        CHECK(IFileSaveDialog_Advise(pfsd, &ev.iface, &cookie) == S_OK, "Save Advise mode 2");
+        hr = IFileSaveDialog_Show(pfsd, NULL);
+        CHECK(hr == HRESULT_FROM_WIN32(ERROR_CANCELLED), "Re-entrant Release inside Show hr=%#lx", hr);
+        /* pfsd was destroyed on Show()'s final Release(), which released its ref on ev. */
+        CHECK(ev.refs == 1, "Dialog destroyed cleanly after Show, ev.refs=%ld", ev.refs);
     }
 }
 
@@ -240,6 +292,57 @@ static void test_nstc(void)
         if (roots) IShellItemArray_Release(roots);
         CHECK(INameSpaceTreeControl_RemoveAllRoots(nstc) == S_OK, "RemoveAllRoots");
         IShellItem_Release(dir_item);
+    }
+
+    /* H2: RemoveRoot removes root + children + grandchildren and remaps surviving root B's parent indices */
+    {
+        WCHAR p_a[MAX_PATH], p_ca[MAX_PATH], p_ga[MAX_PATH], p_b[MAX_PATH], p_cb[MAX_PATH];
+        IShellItem *ia = NULL, *ica = NULL, *iga = NULL, *ib = NULL, *icb = NULL, *par = NULL;
+        int ord = -1;
+        _snwprintf(p_a, MAX_PATH, L"%lsnstc611_a_%lu", tmp, (unsigned long)GetCurrentProcessId());
+        _snwprintf(p_ca, MAX_PATH, L"%ls\\child_a", p_a);
+        _snwprintf(p_ga, MAX_PATH, L"%ls\\grand_a", p_ca);
+        _snwprintf(p_b, MAX_PATH, L"%lsnstc611_b_%lu", tmp, (unsigned long)GetCurrentProcessId());
+        _snwprintf(p_cb, MAX_PATH, L"%ls\\child_b", p_b);
+        CreateDirectoryW(p_a, NULL);
+        CreateDirectoryW(p_ca, NULL);
+        CreateDirectoryW(p_ga, NULL);
+        CreateDirectoryW(p_b, NULL);
+        CreateDirectoryW(p_cb, NULL);
+        if (SUCCEEDED(SHCreateItemFromParsingName(p_a, NULL, &IID_IShellItem, (void **)&ia)) &&
+            SUCCEEDED(SHCreateItemFromParsingName(p_ca, NULL, &IID_IShellItem, (void **)&ica)) &&
+            SUCCEEDED(SHCreateItemFromParsingName(p_ga, NULL, &IID_IShellItem, (void **)&iga)) &&
+            SUCCEEDED(SHCreateItemFromParsingName(p_b, NULL, &IID_IShellItem, (void **)&ib)) &&
+            SUCCEEDED(SHCreateItemFromParsingName(p_cb, NULL, &IID_IShellItem, (void **)&icb))) {
+            CHECK(INameSpaceTreeControl_AppendRoot(nstc, ia, SHCONTF_FOLDERS, NSTCRS_EXPANDED, NULL) == S_OK, "AppendRoot A");
+            CHECK(INameSpaceTreeControl_SetItemState(nstc, ica, NSTCIS_EXPANDED, NSTCIS_EXPANDED) == S_OK, "Expand child_a");
+            CHECK(INameSpaceTreeControl_AppendRoot(nstc, ib, SHCONTF_FOLDERS, NSTCRS_EXPANDED, NULL) == S_OK, "AppendRoot B");
+            CHECK(INameSpaceTreeControl_GetItemRect(nstc, iga, &irc) == S_OK, "grand_a present before RemoveRoot");
+            CHECK(INameSpaceTreeControl_GetItemRect(nstc, icb, &irc) == S_OK, "child_b present before RemoveRoot");
+            CHECK(INameSpaceTreeControl_RemoveRoot(nstc, ia) == S_OK, "RemoveRoot A");
+            CHECK(INameSpaceTreeControl_GetItemRect(nstc, ia, &irc) == E_INVALIDARG, "root A gone");
+            CHECK(INameSpaceTreeControl_GetItemRect(nstc, ica, &irc) == E_INVALIDARG, "child_a gone");
+            CHECK(INameSpaceTreeControl_GetItemRect(nstc, iga, &irc) == E_INVALIDARG, "grand_a gone");
+            CHECK(INameSpaceTreeControl_GetItemRect(nstc, icb, &irc) == S_OK, "child_b still present");
+            CHECK(INameSpaceTreeControl_GetNextItem(nstc, icb, NSTCGNI_PARENT, &par) == S_OK && par != NULL,
+                  "GetNextItem(child_b, PARENT)");
+            if (par) {
+                CHECK(IShellItem_Compare(par, ib, SICHINT_CANONICAL, &ord) == S_OK && ord == 0,
+                      "child_b parent remapped to root B (ord=%d)", ord);
+                IShellItem_Release(par);
+            }
+            CHECK(INameSpaceTreeControl_RemoveAllRoots(nstc) == S_OK, "RemoveAllRoots after H2");
+        }
+        if (icb) IShellItem_Release(icb);
+        if (ib) IShellItem_Release(ib);
+        if (iga) IShellItem_Release(iga);
+        if (ica) IShellItem_Release(ica);
+        if (ia) IShellItem_Release(ia);
+        RemoveDirectoryW(p_ga);
+        RemoveDirectoryW(p_ca);
+        RemoveDirectoryW(p_a);
+        RemoveDirectoryW(p_cb);
+        RemoveDirectoryW(p_b);
     }
 
     CHECK(INameSpaceTreeControl_Release(nstc) == 0, "NSTC release");
@@ -331,7 +434,12 @@ static void test_shelldispatch(void)
     CHECK(IShellDispatch2_GetTypeInfoCount(sd, &tc) == S_OK && tc == 1, "GetTypeInfoCount");
     CHECK(IShellDispatch2_GetTypeInfo(sd, 0, LOCALE_SYSTEM_DEFAULT, &ti) == S_OK && ti, "GetTypeInfo");
     if (ti) {
-        CHECK(ITypeInfo_GetTypeAttr(ti, &ta) == S_OK && ta && IsEqualGUID(&ta->guid, &IID_IShellDispatch2), "TypeAttr guid");
+        CHECK(ITypeInfo_GetTypeAttr(ti, &ta) == S_OK && ta &&
+              IsEqualGUID(&ta->guid, &IID_IShellDispatch2) &&
+              ta->typekind == TKIND_DISPATCH &&
+              ta->memidConstructor == MEMBERID_NIL &&
+              ta->memidDestructor == MEMBERID_NIL &&
+              ta->cbAlignment == sizeof(void *), "TypeAttr fields");
         if (ta) ITypeInfo_ReleaseTypeAttr(ti, ta);
         ITypeInfo_Release(ti);
     }
@@ -368,6 +476,24 @@ static void test_shelldispatch(void)
     SysFreeString(V_BSTR(&v));
     CHECK(hr == S_OK && fld, "NameSpace(temp) hr=%#lx", hr);
     if (fld) {
+        /* H6: IEnumVARIANT Next/Skip overflow checks */
+        FolderItems *items = NULL;
+        if (SUCCEEDED(Folder_Items(fld, &items)) && items) {
+            IUnknown *eunk = NULL;
+            if (SUCCEEDED(FolderItems__NewEnum(items, &eunk)) && eunk) {
+                IEnumVARIANT *ev = NULL;
+                if (SUCCEEDED(IUnknown_QueryInterface(eunk, &IID_IEnumVARIANT, (void **)&ev)) && ev) {
+                    VARIANT ev_out;
+                    ULONG fetched = 0;
+                    VariantInit(&ev_out);
+                    CHECK(IEnumVARIANT_Next(ev, 0x10000001u, &ev_out, &fetched) == E_POINTER, "EnumVARIANT Next overflow");
+                    CHECK(IEnumVARIANT_Skip(ev, 0xFFFFFFFFu) == S_FALSE, "EnumVARIANT Skip max");
+                    IEnumVARIANT_Release(ev);
+                }
+                IUnknown_Release(eunk);
+            }
+            FolderItems_Release(items);
+        }
         if (SUCCEEDED(Folder_QueryInterface(fld, &IID_Folder2, (void **)&fld2)) && fld2) {
             if (SUCCEEDED(Folder2_get_Self(fld2, &item)) && item) {
                 CHECK(FolderItem_Verbs(item, &verbs) == S_OK && verbs, "FolderItem::Verbs");
@@ -392,6 +518,25 @@ static void test_shelldispatch(void)
         Folder_Release(fld);
     }
 
+    /* H5: cyclic VT_BYREF | VT_VARIANT must terminate cleanly */
+    {
+        VARIANT cyc;
+        VariantInit(&cyc);
+        V_VT(&cyc) = VT_BYREF | VT_VARIANT;
+        V_VARIANTREF(&cyc) = &cyc;
+        fld = (Folder *)(uintptr_t)0xdead;
+        CHECK(IShellDispatch2_NameSpace(sd, cyc, &fld) == S_FALSE && fld == NULL, "NameSpace(cyclic VT_BYREF)");
+    }
+
+    /* H7: invalid DISPID* and invalid BSTR pointers must return error codes cleanly */
+    {
+        static const GUID zero_guid = { 0 };
+        CHECK(IShellDispatch2_GetIDsOfNames(sd, &zero_guid, NULL, 1, 0, (DISPID *)(uintptr_t)0x10) == E_POINTER,
+              "GetIDsOfNames bad rgDispId");
+    }
+    VariantInit(&outv);
+    CHECK(IShellDispatch2_IsServiceRunning(sd, (BSTR)(uintptr_t)0x10, &outv) == E_INVALIDARG,
+          "IsServiceRunning bad BSTR");
     VariantInit(&outv);
     CHECK(IShellDispatch2_IsServiceRunning(sd, NULL, &outv) == S_OK && V_VT(&outv) == VT_BOOL && V_BOOL(&outv) == VARIANT_FALSE, "IsServiceRunning(NULL)");
     IShellDispatch2_Release(sd);
@@ -432,6 +577,8 @@ static void test_shlview_and_newmenu(void)
         if (cm) IUnknown_Release(cm);
         CHECK(IShellView_GetItemObject(sv, SVGIO_BACKGROUND, &IID_IDispatch, (void **)&d1) == S_OK && d1, "GetItemObject IDispatch 1");
         CHECK(IShellView_GetItemObject(sv, SVGIO_BACKGROUND, &IID_IDispatch, (void **)&d2) == S_OK && d2 == d1, "GetItemObject IDispatch cached");
+        CHECK(IShellView_GetItemObject(sv, SVGIO_BACKGROUND, &IID_IShellFolderViewDual, (void **)&unk) == E_NOINTERFACE,
+              "GetItemObject IID_IShellFolderViewDual E_NOINTERFACE");
         if (d2) IDispatch_Release(d2);
         if (d1) IDispatch_Release(d1);
         IShellView_Release(sv);
@@ -461,7 +608,8 @@ static void test_shlview_and_newmenu(void)
         if (init && menu && SUCCEEDED(SHParseDisplayName(tmp, NULL, &pidl, 0, NULL))) {
             CHECK(IShellExtInit_Initialize(init, NULL, NULL, NULL) == E_INVALIDARG, "NewMenu Init(NULL)");
             CHECK(IShellExtInit_Initialize(init, pidl, NULL, NULL) == S_OK, "NewMenu Init(tmp)");
-            CHECK(IContextMenu3_QueryContextMenu(menu, hm, 0, 1, 1000, CMF_EXPLORE) == 0x40, "NewMenu QueryContextMenu");
+            CHECK(IContextMenu3_QueryContextMenu(menu, hm, 0, 1, 1, CMF_EXPLORE) == 0, "NewMenu QueryContextMenu tight range");
+            CHECK(IContextMenu3_QueryContextMenu(menu, hm, 0, 1, 1000, CMF_EXPLORE) == MAKE_HRESULT(SEVERITY_SUCCESS, 0, 2), "NewMenu QueryContextMenu");
             CHECK(GetMenuItemCount(hm) == 1, "NewMenu count=1");
             ILFree(pidl);
         }
@@ -481,6 +629,107 @@ static void test_filedlg_validation(void)
     CHECK(!GetOpenFileNameA(&ofn) && CommDlgExtendedError() == CDERR_INITIALIZATION, "GetOpenFileNameA(NULL file)");
 }
 
+static void test_rsrc_write_filter(void)
+{
+    static const WCHAR *const mods[] = { L"kernel32.dll", L"ntdll.dll", L"kernelbase.dll" };
+    EXCEPTION_RECORD rec;
+    CONTEXT ctx;
+    EXCEPTION_POINTERS ep;
+    MEMORY_BASIC_INFORMATION mbi;
+    void *noacc;
+    uintptr_t best_base = 0;
+    DWORD best_sz = 0;
+    size_t i;
+
+    memset(&rec, 0, sizeof(rec));
+    memset(&ctx, 0, sizeof(ctx));
+    ep.ExceptionRecord = &rec;
+    ep.ContextRecord = &ctx;
+
+    /* H1: PAGE_NOACCESS write must NEVER be promoted to writable */
+    noacc = VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+    CHECK(noacc != NULL, "VirtualAlloc PAGE_NOACCESS");
+    if (noacc) {
+        rec.ExceptionCode = STATUS_ACCESS_VIOLATION;
+        rec.NumberParameters = 2;
+        rec.ExceptionInformation[0] = 1; /* write */
+        rec.ExceptionInformation[1] = (ULONG_PTR)noacc;
+        CHECK(UnhandledExceptionFilter(&ep) != EXCEPTION_CONTINUE_EXECUTION, "PAGE_NOACCESS not promoted");
+        CHECK(VirtualQuery(noacc, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.Protect == PAGE_NOACCESS,
+              "PAGE_NOACCESS unchanged prot=%#lx", mbi.Protect);
+        VirtualFree(noacc, 0, MEM_RELEASE);
+    }
+
+    /* Find a loaded system DLL with a .rsrc directory (prefer multi-page > 4KB) */
+    for (i = 0; i < sizeof(mods) / sizeof(mods[0]); i++) {
+        HMODULE hm = GetModuleHandleW(mods[i]);
+        const IMAGE_DOS_HEADER *dos;
+        const IMAGE_NT_HEADERS *nt;
+        if (!hm) continue;
+        dos = (const IMAGE_DOS_HEADER *)hm;
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE) continue;
+        nt = (const IMAGE_NT_HEADERS *)((const BYTE *)hm + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE) continue;
+        if (nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_RESOURCE) continue;
+        {
+            DWORD rva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].VirtualAddress;
+            DWORD sz = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE].Size;
+            if (rva && sz && sz > best_sz) {
+                best_base = (uintptr_t)hm + rva;
+                best_sz = sz;
+            }
+        }
+    }
+
+    CHECK(best_base != 0 && best_sz > 0, "Located loaded .rsrc section sz=%lu", (unsigned long)best_sz);
+    if (best_base && VirtualQuery((void *)best_base, &mbi, sizeof(mbi)) == sizeof(mbi) &&
+        (mbi.Protect & 0xFF) == PAGE_READONLY) {
+        DWORD orig0 = mbi.Protect, oldp = 0;
+        uintptr_t p0 = best_base & ~(uintptr_t)0xFFF;
+
+        /* Read fault on .rsrc must NOT be handled */
+        rec.ExceptionCode = STATUS_ACCESS_VIOLATION;
+        rec.NumberParameters = 2;
+        rec.ExceptionInformation[0] = 0; /* read */
+        rec.ExceptionInformation[1] = best_base;
+        CHECK(UnhandledExceptionFilter(&ep) != EXCEPTION_CONTINUE_EXECUTION, ".rsrc read fault ignored");
+
+        /* Write fault on page 0: succeeds, preserves LastError, changes ONLY page 0 */
+        rec.ExceptionInformation[0] = 1; /* write */
+        SetLastError(0x12345u);
+        CHECK(UnhandledExceptionFilter(&ep) == EXCEPTION_CONTINUE_EXECUTION, ".rsrc page 0 write handled");
+        CHECK(GetLastError() == 0x12345u, ".rsrc filter preserves LastError=%#lx", GetLastError());
+        CHECK(VirtualQuery((void *)p0, &mbi, sizeof(mbi)) == sizeof(mbi) && (mbi.Protect & 0xFF) == PAGE_READWRITE,
+              ".rsrc page 0 now PAGE_READWRITE prot=%#lx", mbi.Protect);
+
+        /* Second write fault on already-writable page 0 must NOT continue */
+        CHECK(UnhandledExceptionFilter(&ep) != EXCEPTION_CONTINUE_EXECUTION, ".rsrc page 0 already writable");
+
+        /* Multi-page .rsrc: page 1 must STILL be PAGE_READONLY, then handled on its own fault */
+        if (best_sz > 0x1000 && ((best_base + best_sz - 1) & ~(uintptr_t)0xFFF) > p0) {
+            uintptr_t p1 = p0 + 0x1000;
+            if (VirtualQuery((void *)p1, &mbi, sizeof(mbi)) == sizeof(mbi)) {
+                DWORD orig1 = mbi.Protect;
+                CHECK((orig1 & 0xFF) == PAGE_READONLY, ".rsrc page 1 stayed PAGE_READONLY prot=%#lx", orig1);
+                rec.ExceptionInformation[1] = p1;
+                CHECK(UnhandledExceptionFilter(&ep) == EXCEPTION_CONTINUE_EXECUTION, ".rsrc page 1 write handled");
+                CHECK(VirtualQuery((void *)p1, &mbi, sizeof(mbi)) == sizeof(mbi) && (mbi.Protect & 0xFF) == PAGE_READWRITE,
+                      ".rsrc page 1 now PAGE_READWRITE prot=%#lx", mbi.Protect);
+                VirtualProtect((void *)p1, 0x1000, orig1, &oldp);
+            }
+        }
+
+        /* Execute bit preservation: PAGE_EXECUTE_READ -> PAGE_EXECUTE_READWRITE */
+        if (VirtualProtect((void *)p0, 0x1000, PAGE_EXECUTE_READ, &oldp)) {
+            rec.ExceptionInformation[1] = best_base;
+            CHECK(UnhandledExceptionFilter(&ep) == EXCEPTION_CONTINUE_EXECUTION, ".rsrc RX write handled");
+            CHECK(VirtualQuery((void *)p0, &mbi, sizeof(mbi)) == sizeof(mbi) && (mbi.Protect & 0xFF) == PAGE_EXECUTE_READWRITE,
+                  ".rsrc RX preserved -> RWX prot=%#lx", mbi.Protect);
+        }
+        VirtualProtect((void *)p0, 0x1000, orig0, &oldp);
+    }
+}
+
 int main(void)
 {
     HRESULT hr = OleInitialize(NULL);
@@ -493,6 +742,7 @@ int main(void)
     test_shelldispatch();
     test_shlview_and_newmenu();
     test_filedlg_validation();
+    test_rsrc_write_filter();
     OleUninitialize();
     if (g_failures) {
         fprintf(stderr, "SHELL_UI_611 FAILED (%d failures)\n", g_failures);
