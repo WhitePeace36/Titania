@@ -678,7 +678,9 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromDirectDrawSurface(tt::IUnknown *su
 struct GpCachedBitmap { GpBitmap *b; };
 static WINAPI GpStatus tt_GdipCreateCachedBitmap(GpBitmap *src, GpGraphics *g, GpCachedBitmap **out)
 {
-    if (!src || !g || !out) return InvalidParameter;
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!src || !g) return InvalidParameter;
     if (src->type != ImageTypeBitmap) return InvalidParameter;
     /* the device format: premultiplied BGRA, drawn without conversion */
     GpBitmap *b = nullptr;

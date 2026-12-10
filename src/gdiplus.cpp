@@ -132,13 +132,14 @@ const wic_pf *pf_i8() { return wic_pf_find(GUID_WICPixelFormat8bppIndexed); }
 }
 
 /* rc must lie inside b; dst a WIC format: the bitmap's own, a wider indexed one, or one wic_convert writes */
-GpStatus gp_bitmap_read(GpBitmap *b, const GpRect &rc, const wic_pf *dst, BYTE *d, INT dstride)
+GpStatus gp_bitmap_read(GpBitmap *b, const GpRect &rc, const wic_pf *dst, BYTE *d, INT dstride, const WICColor *dpal, UINT ndpal)
 {
     const wic_pf *spf = b->pf;
     UINT sbpp = spf->bpp, w = (UINT)rc.Width;
     bool sidx = spf->flags & PF_INDEXED, didx = dst->flags & PF_INDEXED;
-    if (didx && (!sidx || dst->bpp < sbpp)) return NotImplemented;   /* quantising is not supported */
-    if (!didx && !wic_can_convert(sidx ? pf_i8() : spf, dst)) return NotImplemented;
+    bool quant = didx && (!sidx || dst->bpp < sbpp);
+    if (quant && (!dpal || !ndpal)) return NotImplemented;
+    if ((!didx || quant) && !wic_can_convert(sidx ? pf_i8() : spf, dst)) return NotImplemented;
     std::vector<BYTE> row;
     if (sbpp < 8) row.resize(w);
     for (INT y = 0; y < rc.Height; y++) {
@@ -147,7 +148,9 @@ GpStatus gp_bitmap_read(GpBitmap *b, const GpRect &rc, const wic_pf *dst, BYTE *
         const BYTE *src = s + (size_t)rc.X * sbpp / 8;
         const wic_pf *from = spf;
         if (sbpp < 8) { unpack_row(s, sbpp, rc.X, w, row.data()); src = row.data(); from = pf_i8(); }
-        if (didx) {
+        if (quant) {
+            wic_convert(from, src, 0, dst, o, 0, w, 1, b->pal.data(), (UINT)b->pal.size(), dpal, ndpal, 0);
+        } else if (didx) {
             if (dst->bpp == 8) memcpy(o, src, w);
             else if (dst == spf && !(rc.X * sbpp % 8)) memcpy(o, s + (size_t)rc.X * sbpp / 8, wic_row_bytes(sbpp, w));
             else { memset(o, 0, wic_row_bytes(dst->bpp, w)); pack_row(src, dst->bpp, 0, w, o); }
@@ -356,7 +359,9 @@ static WINAPI void tt_GdipFree(void *p) { free(p); }
 /* ================================================================== creating and loading */
 static WINAPI GpStatus tt_GdipCreateBitmapFromScan0(INT w, INT h, INT stride, PixelFormat fmt, BYTE *scan0, GpBitmap **out)
 {
-    if (!out || w <= 0 || h <= 0) return InvalidParameter;
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (w <= 0 || h <= 0) return InvalidParameter;
     if (scan0 && (!stride || stride % 4)) return InvalidParameter;
     if (!known_format(fmt)) return InvalidParameter;
     if (!gp_wic_format(fmt)) return NotImplemented;
@@ -425,7 +430,9 @@ static GpBitmap *clone_bitmap(GpBitmap *s)
 }
 static WINAPI GpStatus tt_GdipCloneImage(GpImage *img, GpImage **out)
 {
-    if (!img || !out) return InvalidParameter;
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!img) return InvalidParameter;
     GpBitmap *b = clone_bitmap((GpBitmap *)img);
     if (!b) return OutOfMemory;
     *out = b;
@@ -433,13 +440,18 @@ static WINAPI GpStatus tt_GdipCloneImage(GpImage *img, GpImage **out)
 }
 static WINAPI GpStatus tt_GdipCloneBitmapAreaI(INT x, INT y, INT w, INT h, PixelFormat fmt, GpBitmap *src, GpBitmap **out)
 {
-    if (!src || !out || x < 0 || y < 0 || w <= 0 || h <= 0 || (UINT)x + (uint64_t)w > src->w || (UINT)y + (uint64_t)h > src->h) return InvalidParameter;
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!src || x < 0 || y < 0 || w <= 0 || h <= 0 || (UINT)x + (uint64_t)w > src->w || (UINT)y + (uint64_t)h > src->h) return InvalidParameter;
     if (!known_format(fmt)) return InvalidParameter;
     GpBitmap *b = nullptr;
     GpStatus st = gp_bitmap_new((UINT)w, (UINT)h, fmt, &b);
     if (st != Ok) return st;
-    if (is_indexed(fmt)) { b->pal = src->pal; b->palflags = src->palflags; }
-    st = gp_bitmap_read(src, GpRect{ x, y, w, h }, b->pf, b->bits, b->stride);
+    if (is_indexed(fmt) && is_indexed(src->fmt) && src->pf->bpp <= b->pf->bpp && !src->pal.empty()) {
+        b->pal = src->pal; b->palflags = src->palflags;
+    }
+    st = gp_bitmap_read(src, GpRect{ x, y, w, h }, b->pf, b->bits, b->stride,
+                        is_indexed(fmt) ? b->pal.data() : nullptr, is_indexed(fmt) ? (UINT)b->pal.size() : 0);
     if (st != Ok) { delete b; return st; }
     b->dpix = src->dpix; b->dpiy = src->dpiy;
     *out = b;
@@ -657,7 +669,9 @@ bool bitmap_bgra(GpBitmap *b, ARGB bg, BYTE *d)
 }
 static WINAPI GpStatus tt_GdipCreateHBITMAPFromBitmap(GpBitmap *b, HANDLE *out, ARGB bg)
 {
-    if (!b || !out) return InvalidParameter;
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!b) return InvalidParameter;
     void *bits = nullptr;
     HANDLE h = dib32((INT)b->w, (INT)b->h, &bits);
     if (!h || !bits) return GenericError;
@@ -668,7 +682,9 @@ static WINAPI GpStatus tt_GdipCreateHBITMAPFromBitmap(GpBitmap *b, HANDLE *out, 
 static WINAPI GpStatus tt_GdipCreateBitmapFromHBITMAP(HANDLE hbm, HANDLE hpal, GpBitmap **out)
 {
     (void)hpal;
-    if (!hbm || !out) return InvalidParameter;
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!hbm) return InvalidParameter;
     BITMAP_ bm;
     if (api<int (WINAPI *)(HANDLE, int, void *)>("gdi32", "GetObjectW")(hbm, sizeof bm, &bm) < (int)sizeof bm || bm.bmWidth <= 0 || !bm.bmHeight)
         return InvalidParameter;
@@ -687,7 +703,9 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromHBITMAP(HANDLE hbm, HANDLE hpal, G
 }
 static WINAPI GpStatus tt_GdipCreateHICONFromBitmap(GpBitmap *b, HICON *out)
 {
-    if (!b || !out) return InvalidParameter;
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!b) return InvalidParameter;
     void *bits = nullptr;
     HANDLE color = dib32((INT)b->w, (INT)b->h, &bits);
     if (!color || !bits) return GenericError;
@@ -709,7 +727,9 @@ static WINAPI GpStatus tt_GdipCreateHICONFromBitmap(GpBitmap *b, HICON *out)
 }
 static WINAPI GpStatus tt_GdipCreateBitmapFromHICON(HICON icon, GpBitmap **out)
 {
-    if (!icon || !out) return InvalidParameter;
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!icon) return InvalidParameter;
     IWICImagingFactory2_ *f = factory();
     if (!f) return OutOfMemory;
     IWICBitmap_ *wb = nullptr;

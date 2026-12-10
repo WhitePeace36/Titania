@@ -359,7 +359,9 @@ bool gp_meta_recording(const GpBitmap *b) { return b->meta && b->meta->recording
 /* ================================================================== creation */
 static WINAPI GpStatus tt_GdipCreateMetafileFromEmf(HANDLE emf, BOOL del, GpBitmap **out)
 {
-    if (!emf || !out) return InvalidParameter;
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!emf) return InvalidParameter;
     HANDLE own = del ? emf : gdi().CopyEnhMetaFileW(emf, nullptr);
     if (!own) return GenericError;
     GpStatus st = from_emf(own, out);
@@ -368,8 +370,9 @@ static WINAPI GpStatus tt_GdipCreateMetafileFromEmf(HANDLE emf, BOOL del, GpBitm
 }
 static WINAPI GpStatus tt_GdipCreateMetafileFromWmf(HANDLE wmf, BOOL del, const WmfPlaceable_ *pl, GpBitmap **out)
 {
-    if (!wmf || !out) return InvalidParameter;
+    if (!out) return InvalidParameter;
     *out = nullptr;
+    if (!wmf) return InvalidParameter;
     UINT n = gdi().GetMetaFileBitsEx(wmf, 0, nullptr);
     if (!n) return GenericError;
     std::vector<BYTE> v(n);
@@ -380,9 +383,13 @@ static WINAPI GpStatus tt_GdipCreateMetafileFromWmf(HANDLE wmf, BOOL del, const 
 }
 static WINAPI GpStatus tt_GdipCreateMetafileFromWmfFile(const WCHAR *file, const WmfPlaceable_ *pl, GpBitmap **out)
 {
-    if (!file || !out) return InvalidParameter;
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!file) return InvalidParameter;
     wic_buf v;
     if (GpStatus st = read_file(file, v)) return st;
+    if (v.n >= 88 && v.p[0] == 1 && !v.p[1] && !v.p[2] && !v.p[3] && !memcmp(v.p + 40, " EMF", 4))
+        return from_bytes(v.p, v.n, out);
     if (v.n >= 22 && v.p[0] == 0xd7 && v.p[1] == 0xcd && v.p[2] == 0xc6 && v.p[3] == 0x9a) {
         WmfPlaceable_ fpl; memcpy(&fpl, v.p, sizeof fpl);
         return from_wmf_bits(v.p + 22, (UINT)(v.n - 22), pl ? pl : &fpl, out);
@@ -391,14 +398,18 @@ static WINAPI GpStatus tt_GdipCreateMetafileFromWmfFile(const WCHAR *file, const
 }
 static WINAPI GpStatus tt_GdipCreateMetafileFromFile(const WCHAR *file, GpBitmap **out)
 {
-    if (!file || !out) return InvalidParameter;
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!file) return InvalidParameter;
     wic_buf v;
     if (GpStatus st = read_file(file, v)) return st;
     return from_bytes(v.p, v.n, out);
 }
 static WINAPI GpStatus tt_GdipCreateMetafileFromStream(IStream_ *s, GpBitmap **out)
 {
-    if (!s || !out) return InvalidParameter;
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!s) return InvalidParameter;
     wic_buf v;
     if (GpStatus st = read_stream(s, v)) return st;
     return from_bytes(v.p, v.n, out);
@@ -407,7 +418,9 @@ static WINAPI GpStatus tt_GdipCreateMetafileFromStream(IStream_ *s, GpBitmap **o
 /* ================================================================== recording */
 static GpStatus record(const WCHAR *file, IStream_ *stream, HDC ref, INT type, const GpRectF *fr, INT unit, const WCHAR *desc, GpBitmap **out)
 {
-    if (!ref || type < EmfTypeEmfOnly || type > EmfTypeEmfPlusDual || !out) return InvalidParameter;
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!ref || type < EmfTypeEmfOnly || type > EmfTypeEmfPlusDual) return InvalidParameter;
     const Gdi &g = gdi();
     INT hres = g.GetDeviceCaps(ref, 8), vres = g.GetDeviceCaps(ref, 10), hmm = g.GetDeviceCaps(ref, 4), vmm = g.GetDeviceCaps(ref, 6);
     REAL dpix = hmm > 0 ? hres * 25.4f / hmm : 96, dpiy = vmm > 0 ? vres * 25.4f / vmm : 96;
@@ -469,22 +482,30 @@ static WINAPI GpStatus tt_GdipRecordMetafileI(HDC ref, INT type, const GpRect *f
 }
 static WINAPI GpStatus tt_GdipRecordMetafileFileName(const WCHAR *file, HDC ref, INT type, const GpRectF *fr, INT unit, const WCHAR *desc, GpBitmap **out)
 {
+    if (!out) return InvalidParameter;
+    *out = nullptr;
     if (!file) return InvalidParameter;
     return record(file, nullptr, ref, type, fr, unit, desc, out);
 }
 static WINAPI GpStatus tt_GdipRecordMetafileFileNameI(const WCHAR *file, HDC ref, INT type, const GpRect *fr, INT unit, const WCHAR *desc, GpBitmap **out)
 {
+    if (!out) return InvalidParameter;
+    *out = nullptr;
     if (!file) return InvalidParameter;
     GpRectF f; if (fr) f = rectf(fr);
     return record(file, nullptr, ref, type, fr ? &f : nullptr, unit, desc, out);
 }
 static WINAPI GpStatus tt_GdipRecordMetafileStream(IStream_ *s, HDC ref, INT type, const GpRectF *fr, INT unit, const WCHAR *desc, GpBitmap **out)
 {
+    if (!out) return InvalidParameter;
+    *out = nullptr;
     if (!s) return InvalidParameter;
     return record(nullptr, s, ref, type, fr, unit, desc, out);
 }
 static WINAPI GpStatus tt_GdipRecordMetafileStreamI(IStream_ *s, HDC ref, INT type, const GpRect *fr, INT unit, const WCHAR *desc, GpBitmap **out)
 {
+    if (!out) return InvalidParameter;
+    *out = nullptr;
     if (!s) return InvalidParameter;
     GpRectF f; if (fr) f = rectf(fr);
     return record(nullptr, s, ref, type, fr ? &f : nullptr, unit, desc, out);

@@ -1177,6 +1177,7 @@ GpGraphics *new_hdc_graphics(HDC hdc)
 static WINAPI GpStatus tt_GdipCreateFromHDC(HDC hdc, GpGraphics **out)
 {
     if (!out) return InvalidParameter;
+    *out = nullptr;
     if (!hdc) return OutOfMemory;   /* Windows */
     *out = new_hdc_graphics(hdc);
     return Ok;
@@ -1185,6 +1186,7 @@ static WINAPI GpStatus tt_GdipCreateFromHDC2(HDC hdc, HANDLE dev, GpGraphics **o
 static WINAPI GpStatus tt_GdipCreateFromHWND(HWND hwnd, GpGraphics **out)
 {
     if (!out) return InvalidParameter;
+    *out = nullptr;
     HDC dc = gdi().GetDC(hwnd);
     if (!dc) return OutOfMemory;
     GpGraphics *g = new_hdc_graphics(dc);
@@ -1194,7 +1196,9 @@ static WINAPI GpStatus tt_GdipCreateFromHWND(HWND hwnd, GpGraphics **out)
 }
 static WINAPI GpStatus tt_GdipGetImageGraphicsContext(GpImage *img, GpGraphics **out)
 {
-    if (!img || !out) return InvalidParameter;
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!img) return InvalidParameter;
     GpBitmap *b = (GpBitmap *)img;
     if (b->fmt & 0x10000) return OutOfMemory;   /* Windows: no Graphics on an indexed bitmap */
     if (b->fmt == PF_16bppGrayScale) return OutOfMemory;   /* Windows: no Graphics on 16bppGrayScale */
@@ -1208,7 +1212,9 @@ static WINAPI GpStatus tt_GdipGetImageGraphicsContext(GpImage *img, GpGraphics *
 }
 static WINAPI GpStatus tt_GdipCreateBitmapFromGraphics(INT w, INT h, GpGraphics *g, GpBitmap **out)
 {
-    if (!g || !out || w <= 0 || h <= 0) return InvalidParameter; GP_LOCK(g);
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!g || w <= 0 || h <= 0) return InvalidParameter; GP_LOCK(g);
     GpStatus st = gp_bitmap_new((UINT)w, (UINT)h, PF_32bppPARGB, out);
     if (st == Ok) { (*out)->dpix = g->dpix; (*out)->dpiy = g->dpiy; }
     return st;
@@ -1229,10 +1235,12 @@ static WINAPI GpStatus tt_GdipDeleteGraphics(GpGraphics *g)
 }
 static WINAPI GpStatus tt_GdipGetDC(GpGraphics *g, HDC *out)
 {
-    if (!g || !out) return InvalidParameter;
+    if (!out) return InvalidParameter;
+    *out = nullptr;
+    if (!g) return InvalidParameter;
     GP_LOCK(g);
     if (g->hdc) { *out = g->hdc; gp_lock_.hold_dc(); return Ok; }
-    /* a bitmap: a DIB copy of it; GdipReleaseDC writes back what GDI changed (opaque, as GDI draws) */
+    /* a bitmap: write-only DIB filled with Windows' 0x0c0b0d sentinel (R=0x0d, G=0x0b, B=0x0c) without reading b->bits */
     GpBitmap *b = g->bmp;
     if (b->locked) return WrongState;
     const Gdi &f = gdi();
@@ -1240,9 +1248,11 @@ static WINAPI GpStatus tt_GdipGetDC(GpGraphics *g, HDC *out)
     void *bits = nullptr;
     HANDLE dib = f.CreateDIBSection(nullptr, &bi, 0, &bits, nullptr, 0);
     HDC dc = dib ? f.CreateCompatibleDC(nullptr) : nullptr;
-    if (!dc) { if (dib) f.DeleteObject(dib); return OutOfMemory; }
-    if (gp_bitmap_read(b, GpRect{ 0, 0, (INT)b->w, (INT)b->h }, pf_pbgra(), (BYTE *)bits, (INT)b->w * 4) != Ok) { f.DeleteDC(dc); f.DeleteObject(dib); return OutOfMemory; }
-    g->outcopy.assign((BYTE *)bits, (BYTE *)bits + (size_t)b->w * b->h * 4);
+    if (!dc || !bits) { if (dc) f.DeleteDC(dc); if (dib) f.DeleteObject(dib); return OutOfMemory; }
+    size_t npix = (size_t)b->w * b->h;
+    uint32_t *px = (uint32_t *)bits;
+    for (size_t i = 0; i < npix; i++) px[i] = 0x000d0b0cu;
+    g->outcopy.clear();
     g->outold = f.SelectObject(dc, dib);
     g->outdc = dc; g->outdib = dib; g->outbits = (BYTE *)bits; g->outw = b->w; g->outh = b->h;
     gp_lock_.hold_dc(); b->busy = 1;
@@ -1262,13 +1272,30 @@ static WINAPI GpStatus tt_GdipReleaseDC(GpGraphics *g, HDC dc)
     const Gdi &f = gdi();
     GpBitmap *b = g->bmp;
     GpStatus st = Ok;
-    /* the DIB has the bitmap's size at GetDC time; a bitmap that changed size since (it should not: SelectActiveFrame
-     * is ObjectBusy meanwhile) gets no write-back rather than a copy past either buffer */
+    /* Only touch b->bits if GDI actually drew pixels different from the 0x0c0b0d sentinel */
     if (b->w == g->outw && b->h == g->outh) {
         size_t n = (size_t)g->outw * g->outh;
-        for (size_t i = 0; i < n; i++)
-            if (memcmp(g->outbits + i * 4, g->outcopy.data() + i * 4, 4)) g->outbits[i * 4 + 3] = 0xff;
-        st = gp_bitmap_write(b, GpRect{ 0, 0, (INT)b->w, (INT)b->h }, pf_pbgra(), g->outbits, (INT)b->w * 4);
+        bool drawn = false;
+        for (size_t i = 0; i < n; i++) {
+            const BYTE *p = g->outbits + i * 4;
+            if (p[0] != 0x0c || p[1] != 0x0b || p[2] != 0x0d) { drawn = true; break; }
+        }
+        if (drawn) {
+            std::vector<BYTE> merged(n * 4);
+            st = gp_bitmap_read(b, GpRect{ 0, 0, (INT)b->w, (INT)b->h }, pf_pbgra(), merged.data(), (INT)b->w * 4);
+            if (st == Ok) {
+                for (size_t i = 0; i < n; i++) {
+                    const BYTE *p = g->outbits + i * 4;
+                    if (p[0] != 0x0c || p[1] != 0x0b || p[2] != 0x0d) {
+                        merged[i * 4 + 0] = p[0];
+                        merged[i * 4 + 1] = p[1];
+                        merged[i * 4 + 2] = p[2];
+                        merged[i * 4 + 3] = 0xff;
+                    }
+                }
+                st = gp_bitmap_write(b, GpRect{ 0, 0, (INT)b->w, (INT)b->h }, pf_pbgra(), merged.data(), (INT)b->w * 4);
+            }
+        }
     }
     f.SelectObject(g->outdc, g->outold); f.DeleteDC(g->outdc); f.DeleteObject(g->outdib);
     g->outdc = nullptr; g->outdib = nullptr; g->outbits = nullptr; g->outcopy.clear();
