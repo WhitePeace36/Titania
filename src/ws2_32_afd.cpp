@@ -68,7 +68,8 @@ static int afd_flags(tt_sock *s, int *status)
         else if (k < 0 && errno != EAGAIN && errno != EINTR) s->dead = true;
         if (k == 0 || (r & POLLRDHUP)) f |= P_HUP;
     }
-    if (s->dead) return f | P_RESET | P_HUP | P_WRITE;
+    if (s->rd_shut) f &= ~P_HUP;   /* (its own shutdown(SD_RECEIVE), which the host reports like the peer's) */
+    if (s->dead) return (f & ~P_HUP) | P_RESET | P_WRITE;
     if (r & POLLPRI) {
         int in = 0; socklen_t l = sizeof in;
         getsockopt(fd, SOL_SOCKET, SO_OOBINLINE, &in, &l);
@@ -187,8 +188,8 @@ void tt_ws2::afd_closed(tt_sock *s, std::vector<afd_poll *> &out)
 {
     tt::ScopedLock l(afd_lock);
     while (afd_ent *e = s->afd_polls) {
-        if (e->mask & P_CLOSE) { e->flags = P_CLOSE; take_locked(e->p, 0, out); }
-        else unlink_ent(e);
+        e->flags = P_CLOSE;
+        take_locked(e->p, 0, out);
     }
 }
 static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG inl, void *out, ULONG outl, DWORD *err)
@@ -206,13 +207,13 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
     for (ULONG i = 0; i < h.count; i++) {
         poll_sock x;
         memcpy(&x, (const char *)in + sizeof h + i * sizeof x, sizeof x);
-        e[i].p = p; e[i].h = x.socket; e[i].mask = x.flags;
+        e[i].p = p; e[i].h = x.socket; e[i].mask = x.flags | P_CLOSE;   /* (always reported) */
         tt_object *so = tt_handle_get((HANDLE)x.socket, TT_OBJ_FILE);
         e[i].o = so;
         tt_sock *s = so ? so->u.file.sock ? so->u.file.sock : adopt(so) : nullptr;
         if (!s || !s->type || s->closed) { free_poll(p); return (NTSTATUS)0xC0000008; }   /* STATUS_INVALID_HANDLE */
         pthread_mutex_lock(&s->m);
-        int f = afd_flags(s, &e[i].status) & x.flags;
+        int f = afd_flags(s, &e[i].status) & e[i].mask;
         pthread_mutex_unlock(&s->m);
         if ((e[i].flags = f)) any = true; else e[i].status = 0;
     }
@@ -271,14 +272,21 @@ struct recv_params { WSABUF *bufs; ULONG n; int afd, tdi; };
 static const ULONG AFD_BASE = 0x12000;
 enum { A_BIND = 0x03, A_LISTEN = 0x0B, A_RECV = 0x17, A_SEND = 0x1F, A_POLL = 0x24, A_DISCONNECT = 0x2B, A_GETSOCKNAME = 0x2F, A_EVENT_SELECT = 0x87, A_GET_EVENTS = 0x8B };
 
-static NTSTATUS afd_bind(sref &r, const BYTE *in, ULONG inl, void *out, ULONG outl, ULONG *info)
+/* { unknown, address }: what is wrong with the arguments fails the call, anything else completes the request */
+static NTSTATUS afd_bind(sref &r, const BYTE *in, ULONG inl, void *out, ULONG outl, ULONG *info, bool *completes)
 {
-    if (inl < 4 + 16) return STATUS_INVALID_PARAMETER;
+    const int need = r.s->family == AF_INET6 ? 28 : 16;
+    if (inl < 4 + 2) return STATUS_INVALID_PARAMETER;
+    USHORT fam;
+    memcpy(&fam, in + 4, sizeof fam);
+    if (fam != (USHORT)family_to_win(r.s->family) || (int)(inl - 4) < need) return (NTSTATUS)0xC0000141;   /* STATUS_INVALID_ADDRESS */
+    if (outl < (ULONG)need) return STATUS_INVALID_PARAMETER;
     sockaddr_storage ss;
-    if (*(const USHORT *)(in + 4) != (USHORT)family_to_win(r.s->family)) return (NTSTATUS)0xC0000141;   /* STATUS_INVALID_ADDRESS */
-    if (inl - 4 < (r.s->family == AF_INET6 ? 28u : 16u)) return STATUS_INVALID_PARAMETER;
     socklen_t n = addr_in(in + 4, (int)inl - 4, &ss);
-    if (bind(r.fd, (sockaddr *)&ss, n)) return errno == EINVAL ? (NTSTATUS)0xC00001A5 /* STATUS_ADDRESS_ALREADY_ASSOCIATED */ : (NTSTATUS)errno_status(errno);
+    int e = bind(r.fd, (sockaddr *)&ss, n) ? errno : 0;
+    if (e == EINVAL) return (NTSTATUS)0xC0000238;   /* STATUS_ADDRESS_ALREADY_ASSOCIATED */
+    *completes = true;
+    if (e) return (NTSTATUS)(e == EADDRINUSE ? 0xC0000043 /* STATUS_SHARING_VIOLATION */ : e == EADDRNOTAVAIL ? 0xC0000207 /* STATUS_INVALID_ADDRESS_COMPONENT */ : errno_status(e));
     socklen_t l = sizeof ss;
     if (!getsockname(r.fd, (sockaddr *)&ss, &l)) {
         char b[sizeof ss]; int bl = sizeof b;
@@ -311,6 +319,7 @@ static NTSTATUS afd_event_select(SOCKET h, const void *in, ULONG inl)
     LONG mask = 0;
     for (auto &m : EVS) if (x.mask & m.poll) mask |= m.fd_bit;
     static auto sel = k_ws<int (WINAPI *)(SOCKET, HANDLE, LONG)>("WSAEventSelect");
+    if (!x.ev && x.mask) return STATUS_INVALID_PARAMETER;
     if (!x.ev || !x.mask) return sel(h, nullptr, 0) ? STATUS_INVALID_PARAMETER : 0;
     return sel(h, x.ev, mask) ? STATUS_INVALID_PARAMETER : 0;
 }
@@ -330,7 +339,7 @@ static NTSTATUS afd_get_events(tt_sock *s, HANDLE ev, void *out, ULONG outl, ULO
         if (m.poll == P_CONNECT_ERR && !err) continue;
         if (m.poll == P_CONNECT && err) continue;
         x.flags |= m.poll;
-        if (err) x.status[__builtin_ctz((unsigned)m.poll)] = m.fd_bit == WS_FD_CLOSE ? (int)0xC000020D /* STATUS_CONNECTION_RESET */ : (int)0xC0000236 /* STATUS_CONNECTION_REFUSED */;
+        if (m.poll == P_CONNECT_ERR) x.status[8] = (int)0xC0000236;   /* STATUS_CONNECTION_REFUSED */
     }
     __atomic_store_n(&s->recorded, s->recorded & ~got, __ATOMIC_RELAXED);
     if (e) tt_event_reset(e.get());
@@ -340,7 +349,7 @@ static NTSTATUS afd_get_events(tt_sock *s, HANDLE ev, void *out, ULONG outl, ULO
     return 0;
 }
 /* NtDeviceIoControlFile on a socket or \Device\Afd; the buffers are probed. False: not AFD's */
-bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, HANDLE evh, void *apc, void *ctx, void *iosb, ULONG code, void *in, ULONG inl,
+bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, void *iosb, ULONG code, void *in, ULONG inl,
                   void *out, ULONG outl, NTSTATUS *res)
 {
     if (o->type != TT_OBJ_FILE || (code & ~0xFFFu) != AFD_BASE) return false;
@@ -349,7 +358,7 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, HANDLE evh, void *apc, 
     if (apc && o->port) { *res = STATUS_INVALID_PARAMETER; return true; }
     if (fn != A_POLL && !o->u.file.sock->type) { *res = (NTSTATUS)0xC0000008; return true; }
     DWORD saved = tt_get_last_error(), err = 1;
-    tt_nt_req *q = tt_nt_req_begin(iosb, fn == A_GET_EVENTS ? nullptr : ev, apc, ctx, 0);
+    tt_nt_req *q = tt_nt_req_begin(iosb, ev, apc, ctx, 0);
     if (!q) { *res = (NTSTATUS)0xC000009A; return true; }
     NTSTATUS st = 0x103;
     if (fn == A_POLL) st = afd_poll_ioctl(o, q, in, inl, out, outl, &err);
@@ -362,7 +371,12 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, HANDLE evh, void *apc, 
             recv_params x;
             st = STATUS_INVALID_PARAMETER;
             if (r.s->type == SOCK_STREAM && r.s->state == ST_LISTENING) { st = (NTSTATUS)0xC0000140; break; }   /* STATUS_INVALID_CONNECTION */
+            if (fn == A_RECV && r.s->rd_shut) { st = (NTSTATUS)0xC00000B0; break; }   /* STATUS_PIPE_DISCONNECTED */
             if (inl < sizeof x) break;
+            if (fn == A_RECV && r.s->type != SOCK_STREAM) {   /* (no address yet) */
+                sockaddr_storage ss; socklen_t l = sizeof ss;
+                if (!getsockname(r.fd, (sockaddr *)&ss, &l) && l >= 4 && !((sockaddr_in *)&ss)->sin_port) break;
+            }
             memcpy(&x, in, sizeof x);
             NTSTATUS pst;
             if (x.n > 65536 || (x.n && !tt_probe_read_range(x.bufs, x.n * sizeof(WSABUF), &pst))) break;
@@ -384,7 +398,12 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, HANDLE evh, void *apc, 
             if (k && (!st || st == 0x103)) st = STATUS_INVALID_PARAMETER;
             break;
         }
-        case A_BIND: st = afd_bind(r, (const BYTE *)in, inl, out, outl, &info); goto now;
+        case A_BIND: {
+            bool completes = false;
+            st = afd_bind(r, (const BYTE *)in, inl, out, outl, &info, &completes);
+            if (completes) { tt_overlapped_complete(o, &q->ov, (DWORD)st, info, false); err = 997; }
+            break;
+        }
         case A_GETSOCKNAME: st = afd_getsockname(r, out, outl, &info); goto now;
         case A_LISTEN: {
             static auto lis = k_ws<int (WINAPI *)(SOCKET, int)>("listen");
@@ -398,8 +417,11 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, HANDLE evh, void *apc, 
             st = !f ? 0 : !shut((SOCKET)h, f == 1 ? SHUT_WR : f == 2 ? SHUT_RD : SHUT_RDWR) ? 0 : (NTSTATUS)0xC000020C /* STATUS_CONNECTION_DISCONNECTED */;
             goto now;
         }
-        case A_EVENT_SELECT: st = afd_event_select((SOCKET)h, in, inl); goto now;
-        case A_GET_EVENTS: st = afd_get_events(r.s, evh, out, outl, &info); goto now;
+        case A_EVENT_SELECT:
+            st = afd_event_select((SOCKET)h, in, inl);
+            if (st) { char *io = (char *)iosb; if (tt_poke((ULONG_PTR *)(io + sizeof(void *)), (ULONG_PTR)0)) tt_poke((DWORD *)io, (DWORD)st); }   /* (this one says so there too) */
+            goto now;
+        case A_GET_EVENTS: st = afd_get_events(r.s, inl ? nullptr : (HANDLE)in /* (an event to clear) */, out, outl, &info); goto now;
         default:
             st = (NTSTATUS)0xC0000010;   /* STATUS_INVALID_DEVICE_REQUEST */
             TT_TRACE("AFD ioctl %#x on socket %p not supported\n", (unsigned)code, (void *)h);

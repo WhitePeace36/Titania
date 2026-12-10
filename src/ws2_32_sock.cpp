@@ -88,7 +88,7 @@ static void sock_teardown(tt_object *o)
     if (int dfd = __atomic_exchange_n(&s->deferred_fd, -1, __ATOMIC_ACQ_REL); dfd >= 0) close(dfd);
     for (sock_op *op : c) finish(op, S_CANCELLED, false);
     afd_finish(pc);
-    afd_cancel(o, nullptr, nullptr);
+    if (!s->type) afd_cancel(o, nullptr, nullptr);   /* \\Device\\Afd; polls issued on a socket outlive it, as on Windows */
     wait_reactor_finishing();
     if (ev) tt_object_release(ev);
 }
@@ -118,6 +118,7 @@ static WINAPI int tt_shutdown(SOCKET h, int how)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (shutdown(r.fd, how)) return fail();
+    if (how != SHUT_WR) __atomic_store_n(&r.s->rd_shut, true, __ATOMIC_RELAXED);
     if (how != SHUT_RD) __atomic_store_n(&r.s->wr_shut, true, __ATOMIC_RELAXED);
     return wsa_ok(0);
 }

@@ -161,6 +161,7 @@ struct alignas(64) tt_sock {
     bool in_epoll = false;                     /* registered in ep_fd (holds an object reference until DEL on teardown/reuse) */
     bool udp_reset_pending = false;            /* a send ate an ICMP port unreachable: the next receive reports it */
     bool wr_shut = false;                      /* shutdown(SD_SEND) or DisconnectEx: sends fail with WSAESHUTDOWN */
+    bool rd_shut = false;                      /* shutdown(SD_RECEIVE) */
     uint8_t rcv_opts = 0;                      /* IP_RECVTOS 1, IP_RECVECN 2, IPV6_RECVTCLASS 4, IPV6_RECVECN 8: which control messages to make */
     uint32_t armed = 0;                        /* active epoll mask (0 when disarmed by EPOLLONESHOT/MOD) */
     uint32_t rq_len = 0, wq_len = 0;           /* atomic mirrors of rq.size()/wq.size() for lock-free UDP fast path */

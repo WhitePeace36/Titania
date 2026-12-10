@@ -145,8 +145,8 @@ static void test_poll(void)
     CHECK(WaitForSingleObject(ev2, 50) == WAIT_TIMEOUT);
     shutdown(b, SD_SEND);
     CHECK(!WaitForSingleObject(ev2, 2000) && out2.e[0].flags == POLL_HUP);
-    /* the socket closes under a poll; the handle of a poll closes */
-    CHECK(poll1(afd, ev, NULL, &io, b, POLL_CLOSE | POLL_RESET, MAXLONGLONG, FALSE, &out) == PENDING);
+    /* the socket closes under a poll, which always says so; the handle of a poll closes */
+    CHECK(poll1(afd, ev, NULL, &io, b, 0, MAXLONGLONG, FALSE, &out) == PENDING);
     closesocket(b);
     CHECK(!WaitForSingleObject(ev, 2000) && !io.Status && out.count == 1 && out.e[0].flags == POLL_CLOSE);
     closesocket(a);
@@ -170,6 +170,11 @@ static void test_poll(void)
     CHECK(GetQueuedCompletionStatus(port, &n, &key, &ov, 2000) && out.count == 1 && out.e[0].flags == POLL_RESET);
     CHECK(pIoctl((HANDLE)a, NULL, apc, NULL, &io, IOCTL_POLL, &in, PSIZE(1), &out, PSIZE(1)) == BADPARAM);   /* an APC with a port */
     closesocket(a); CloseHandle(port);
+    /* its own shutdown is no hangup */
+    tcp_pair(&a, &b);
+    shutdown(a, SD_RECEIVE);
+    CHECK(now_(a, ~0) == (POLL_WRITE | POLL_CONNECT));
+    closesocket(a); closesocket(b);
     /* a listener and a connection that fails */
     SOCKET l = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in sa = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
@@ -229,8 +234,10 @@ static void test_sock_io(void)
     struct sockaddr_in o = { 0 }, o2 = { 0 };
     a = socket(AF_INET, SOCK_STREAM, 0);
     CHECK(pIoctl((HANDLE)a, ev, NULL, NULL, &io, IOCTL_GETSOCKNAME, NULL, 0, &o, sizeof o) == BADPARAM);
-    CHECK(!pIoctl((HANDLE)a, ev, NULL, NULL, &io, IOCTL_BIND, &bi, sizeof bi, &o, sizeof o) && io.Information == sizeof o && o.sin_port);
-    CHECK(pIoctl((HANDLE)a, ev, NULL, NULL, &io, IOCTL_BIND, &bi, sizeof bi, &o2, sizeof o2) == (NTSTATUS)0xC00001A5);
+    CHECK(pIoctl((HANDLE)a, ev, NULL, NULL, &io, IOCTL_BIND, &bi, sizeof bi, &o, sizeof o) == PENDING && !WaitForSingleObject(ev, 2000));
+    CHECK(!io.Status && io.Information == sizeof o && o.sin_port);
+    CHECK(pIoctl((HANDLE)a, ev, NULL, NULL, &io, IOCTL_BIND, &bi, sizeof bi, &o2, sizeof o2) == (NTSTATUS)0xC0000238);
+    CHECK(pIoctl((HANDLE)a, ev, NULL, NULL, &io, IOCTL_BIND, &bi, sizeof bi, &o2, sizeof o2 - 1) == BADPARAM);
     CHECK(!pIoctl((HANDLE)a, ev, NULL, NULL, &io, IOCTL_GETSOCKNAME, NULL, 0, &o2, sizeof o2) && o2.sin_port == o.sin_port);
     CHECK(pIoctl((HANDLE)a, ev, NULL, NULL, &io, IOCTL_GETSOCKNAME, NULL, 0, &o2, 4) == (NTSTATUS)0xC0000023);
     CHECK(pIoctl((HANDLE)a, ev, NULL, NULL, &io, 0x12FFF, NULL, 0, NULL, 0) == (NTSTATUS)0xC0000010);

@@ -590,6 +590,7 @@ bool tt_ws2::reuse_locked(tt_sock *s)
     __atomic_store_n(&s->enabled, (LONG)0x3FF, __ATOMIC_RELAXED);
     __atomic_store_n(&s->recorded, (LONG)0, __ATOMIC_RELAXED);
     __atomic_store_n(&s->wr_shut, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&s->rd_shut, false, __ATOMIC_RELAXED);
     return true;
 }
 /* TransmitFile/TransmitPackets: the segments in order, file ranges with sendfile; a datagram socket

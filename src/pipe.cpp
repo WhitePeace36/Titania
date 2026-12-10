@@ -1279,7 +1279,7 @@ bool tt_pipe_nt_root(HANDLE root, const char *rel, std::string *name, bool *is_d
 }
 /* NtCreateNamedPipeFile: an instance of "name" ("" makes an unnamed pipe); access and options give
  * the direction and overlapped mode, the disposition FILE_CREATE is FILE_FLAG_FIRST_PIPE_INSTANCE */
-NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, const char *name, ULONG disp, ULONG opts, ULONG type, ULONG rmode,
+NTSTATUS tt_pipe_nt_create(HANDLE *out, ULONG share, const char *name, ULONG disp, ULONG opts, ULONG type, ULONG rmode,
                            ULONG cmode, ULONG max_inst, ULONG in_quota, ULONG out_quota, const LONGLONG *timeout, bool inherit)
 {
     static uint32_t unnamed;
@@ -1289,8 +1289,9 @@ NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, const char *name, ULONG di
         snprintf(b, sizeof b, "<unnamed>\\%u.%u.%llx", (unsigned)getpid(), __atomic_add_fetch(&unnamed, 1, __ATOMIC_RELAXED), (unsigned long long)r);
         n = b;
     }
-    DWORD rights = tt_file_access(access);
-    DWORD open_mode = ((rights & 1) ? 1u : 0u) | ((rights & 2) ? 2u : 0u);   /* FILE_READ_DATA: inbound; FILE_WRITE_DATA: outbound */
+    /* what the client may do with it says which way it goes: FILE_SHARE_WRITE inbound, FILE_SHARE_READ outbound */
+    DWORD open_mode = ((share & 2) ? 1u : 0u) | ((share & 1) ? 2u : 0u);
+    if (!open_mode) return ST_INVALID_PARAMETER;
     if (!(opts & 0x30 /* FILE_SYNCHRONOUS_IO_* */)) open_mode |= 0x40000000;   /* FILE_FLAG_OVERLAPPED */
     if (disp == 2 /* FILE_CREATE */) open_mode |= 0x00080000;
     else if (disp != 3 /* FILE_OPEN_IF */ && disp != 1 /* FILE_OPEN */) return ST_INVALID_PARAMETER;

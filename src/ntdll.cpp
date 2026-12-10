@@ -400,7 +400,7 @@ NTSTATUS_ reg_status(LONG e)
  * relative to the pipe directory, and "" relative to a server end (its instance: unnamed pipes) */
 extern HANDLE tt_pipe_nt_dir(void);
 extern bool tt_pipe_nt_root(HANDLE root, const char *rel, std::string *name, bool *is_dir);
-extern NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, const char *name, ULONG disp, ULONG opts, ULONG type, ULONG rmode,
+extern NTSTATUS tt_pipe_nt_create(HANDLE *out, ULONG share, const char *name, ULONG disp, ULONG opts, ULONG type, ULONG rmode,
                                   ULONG cmode, ULONG max_inst, ULONG in_quota, ULONG out_quota, const LONGLONG *timeout, bool inherit);
 extern NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULONG outl, ULONG_PTR *info, void *ov = nullptr);
 extern NTSTATUS tt_pipe_query_info(tt_object *o, int cls, void *buf, ULONG len, ULONG_PTR *info);
@@ -431,7 +431,7 @@ bool nt_pipe_name_oa(const tt_oa &oa, std::string *name, bool *is_dir)
 static WINAPI NTSTATUS_ tt_NtCreateNamedPipeFile(HANDLE *out, ULONG access, OBJECT_ATTRIBUTES_ *oa, IOSB *io, ULONG share, ULONG disp, ULONG opts,
                                                  ULONG type, ULONG rmode, ULONG cmode, ULONG max_inst, ULONG in_quota, ULONG out_quota, LONGLONG *timeout)
 {
-    (void)share;
+    (void)access;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (NTSTATUS_)pst;
     if (!tt_probe_write_iosb(io, &pst)) return (NTSTATUS_)pst;
@@ -446,7 +446,7 @@ static WINAPI NTSTATUS_ tt_NtCreateNamedPipeFile(HANDLE *out, ULONG access, OBJE
     if (!nt_pipe_name_oa(oac, &name, &dir)) return io->Status = ST_OBJECT_NAME_INVALID;
     if (dir && !oac.RootDirectory) return io->Status = ST_OBJECT_NAME_INVALID;
     HANDLE h = NULL;
-    NTSTATUS_ st = tt_pipe_nt_create(&h, access, name.c_str(), disp, opts, type, rmode, cmode, max_inst, in_quota, out_quota, timeout ? &tval : NULL, (oac.Attributes & 2) != 0);
+    NTSTATUS_ st = tt_pipe_nt_create(&h, share, name.c_str(), disp, opts, type, rmode, cmode, max_inst, in_quota, out_quota, timeout ? &tval : NULL, (oac.Attributes & 2) != 0);
     if (!st) memcpy(out, &h, sizeof h);
     io->Status = st;
     io->Information = st ? 0 : 2;   /* FILE_CREATED */
@@ -1291,9 +1291,9 @@ static WINAPI NTSTATUS_ tt_NtDeviceIoControlFile(HANDLE h, HANDLE ev, void *apc,
         if (!file_access_ok(ev, 0x2u /* EVENT_MODIFY_STATE */)) return ST_ACCESS_DENIED;
     }
     if (o->u.file.sock || (code & ~0xFFFu) == 0x12000) {
-        extern bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, HANDLE evh, void *apc, void *ctx, void *iosb, ULONG code, void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *res);
+        extern bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, void *iosb, ULONG code, void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *res);
         NTSTATUS st;
-        if (tt_afd_ioctl(h, o.get(), ev_ref.get(), ev, apc, ctx, io, code, in, inl, out, outl, &st)) return (NTSTATUS_)st;
+        if (tt_afd_ioctl(h, o.get(), ev_ref.get(), apc, ctx, io, code, in, inl, out, outl, &st)) return (NTSTATUS_)st;
     }
     if (o->type == TT_OBJ_FILE && (o->u.file.hid || o->u.file.xusb)) {
         DWORD n = 0, saved = tt_get_last_error();
