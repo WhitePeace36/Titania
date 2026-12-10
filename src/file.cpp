@@ -204,6 +204,9 @@ HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD dis
         if (fd < 0) { tt_set_last_error(tt_errno_to_win(errno)); free(up); return INVALID_HANDLE_VALUE; }
         tt_object *o = file_obj(fd, up); o->u.file.is_dir = true; free(up);
         o->u.file.access = rights;
+        /* (bug: not kept for a directory, so NtNotifyChangeDirectoryFile without an event waited for the change
+         * on a handle opened for overlapped I/O instead of returning STATUS_PENDING) */
+        o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
         /* (a prefix folder's handle names the prefix link too: never the host folder behind it, e.g. $HOME/Videos) */
         if (link != TT_LINK_NONE) o->u.file.link = link == TT_LINK_PLAIN ? TT_FILE_VIA_PLAIN : TT_FILE_VIA_LINK;
         if (DWORD e = tt_share_open(o, rights, share, flags & FILE_FLAG_DELETE_ON_CLOSE)) { tt_object_release(o); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
@@ -548,6 +551,8 @@ static bool sync_waits(tt_object *o, int fd)
 static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov, ULONG key)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
+    /* no buffer: ERROR_NOACCESS at once (bug: an overlapped pipe read went pending with it) */
+    if (__builtin_expect(o && n && !buf, 0)) { if (nread) *nread = 0; tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (o && o->u.file.hid) return tt_hid_read(o.get(), buf, n, nread, ov);
     if (o && o->u.file.disk) { if (nread) *nread = 0; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* no data access (diskdev.cpp) */
     extern BOOL tt_comm_read(tt_object *o, void *buf, DWORD n, DWORD *done, void *ov);
@@ -622,6 +627,8 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
         BOOL ok; if (tt_console_buffer_write(h, buf, n, written, &ok)) return ok;
         return FALSE;
     }
+    /* no buffer: ERROR_INVALID_USER_BUFFER at once, as NtWriteFile's STATUS_INVALID_USER_BUFFER (ReadFile: ERROR_NOACCESS) */
+    if (__builtin_expect(n && !buf, 0)) { if (written) *written = 0; tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */); return FALSE; }
     if (o->u.file.hid) return tt_hid_write(o.get(), buf, n, written, ov);
     if (o->u.file.disk) { if (written) *written = 0; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     extern BOOL tt_comm_write(tt_object *o, const void *buf, DWORD n, DWORD *done, void *ov);
@@ -681,6 +688,7 @@ static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion
     if (!ov || !cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::Ref o = file_handle(h);
     if (!o) return FALSE;
+    if (n && !b) { tt_set_last_error(write ? 1784 /* ERROR_INVALID_USER_BUFFER */ : 998 /* ERROR_NOACCESS */); return FALSE; }   /* as ReadFile / WriteFile */
     int fd = o->u.file.fd;
     bool file = fd > 2 && !o->u.file.sock && !o->u.file.hid && !o->u.file.comm && !o->u.file.pipe && !o->u.file.append && seekable(o.get(), fd);
     DWORD last = tt_get_last_error();

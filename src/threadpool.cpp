@@ -97,7 +97,6 @@ struct item_owner {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t idle = PTHREAD_COND_INITIALIZER;
     uint32_t idle_waiters = 0;       /* under lock; mirrors ST_WAITERS bit in state */
-    int skipped = 0;                 /* under lock; TP_IO completions cancelled by WaitForThreadpoolIoCallbacks(TRUE) */
     void (*free_arg)(void *) = nullptr;   /* frees a dropped job's argument (thread-pool I/O: its completion) */
     struct cleanup_group *group = nullptr;
     HMODULE race_dll = nullptr;
@@ -127,9 +126,12 @@ void owner_done(item_owner *o, int what)
         pthread_mutex_lock(&o->lock);
         uint64_t after = __atomic_sub_fetch(&o->state, dec, __ATOMIC_SEQ_CST);
         bool idle = !st_outstanding(after);
-        bool reap = idle && (after & ST_CLOSED);
+        /* A thread waiting for idle (wait_idle) is woken and frees a closed object itself (bug: a callback that
+         * closed its own object while CloseThreadpoolCleanupGroupMembers waited for it freed the object here,
+         * without a wake: the waiter slept for good on freed memory). */
+        bool reap = idle && (after & ST_CLOSED) && !o->idle_waiters;
         /* (drop: an unregister from the object's own callback waits for the others to return, not for idle) */
-        if ((idle || (after & ST_DROP)) && !reap && o->idle_waiters > 0)
+        if ((idle || (after & ST_DROP)) && o->idle_waiters > 0)
             pthread_cond_broadcast(&o->idle);   /* under the lock: a closer woken by it frees o */
         pthread_mutex_unlock(&o->lock);
         if (reap) o->destroy(o);
@@ -137,14 +139,10 @@ void owner_done(item_owner *o, int what)
     }
     pthread_mutex_lock(&o->lock);
     uint64_t after;
-    /* CancelThreadpoolIo: a skip first. An operation a WaitForThreadpoolIoCallbacks(TRUE) moved to skipped that failed
-     * synchronously has no completion coming (review 251 L1: the skip stayed and ate the next real completion, the app
-     * hung on it); taking a newer start instead would let that start's completion land on the skip and be dropped
-     * (review 252 L1). At worst a real completion then runs its callback once more, with its own OVERLAPPED */
-    if (o->skipped > 0) {
-        o->skipped--;
-        after = __atomic_load_n(&o->state, __ATOMIC_SEQ_CST);
-    } else {
+    /* CancelThreadpoolIo: a started operation first, as io_sink (bug: a skip left by an earlier cancelling wait was
+     * taken instead, the start stayed counted and WaitForThreadpoolIoCallbacks hung). With none started: nothing (a
+     * cancelling wait took the start already; skips are not counted, a completion with none started is dropped) */
+    {
         uint64_t cur = __atomic_load_n(&o->state, __ATOMIC_ACQUIRE);
         for (;;) {
             if (st_started(cur) == 0) { after = cur; break; }
@@ -155,8 +153,8 @@ void owner_done(item_owner *o, int what)
         }
     }
     bool idle = !st_outstanding(after);
-    bool reap = idle && (after & ST_CLOSED);
-    if ((idle || (after & ST_DROP)) && !reap && o->idle_waiters > 0)
+    bool reap = idle && (after & ST_CLOSED) && !o->idle_waiters;   /* (a waiter frees it, as above) */
+    if ((idle || (after & ST_DROP)) && o->idle_waiters > 0)
         pthread_cond_broadcast(&o->idle);
     pthread_mutex_unlock(&o->lock);
     if (reap) o->destroy(o);
@@ -170,7 +168,8 @@ bool close_async(item_owner *o, int *others = nullptr)
     pthread_mutex_lock(&o->lock);
     uint64_t prev = __atomic_fetch_or(&o->state, ST_CLOSED, __ATOMIC_SEQ_CST);
     bool was = (prev & ST_CLOSED) != 0;   /* closed before: owner_done reaps it (review 246 M1: a second close of an idle one freed it twice) */
-    bool idle = !was && !st_outstanding(prev);
+    /* (a registered waiter, CloseThreadpoolCleanupGroupMembers' claim included, frees it: the last one, wait_idle_keep) */
+    bool idle = !was && !st_outstanding(prev) && !o->idle_waiters;
     if (others) *others = st_queued(prev) + st_running(prev) + st_started(prev) - (tp_current == o ? 1 : 0);
     pthread_mutex_unlock(&o->lock);
     if (idle) o->destroy(o);
@@ -416,16 +415,20 @@ void owner_drop(item_owner *o)
     __atomic_fetch_or(&o->state, ST_DROP, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&o->lock);
 }
-void wait_idle(item_owner *o, bool cancel)
+/* true: o was closed while the caller waited (by one of its callbacks) and is the caller's, the last waiter's, to free */
+bool wait_idle_keep(item_owner *o, bool cancel)
 {
     if (cancel) cancel_queued(o);
-    if (!st_outstanding(__atomic_load_n(&o->state, __ATOMIC_ACQUIRE))) return;
+    if (!st_outstanding(__atomic_load_n(&o->state, __ATOMIC_ACQUIRE))) return false;
     pthread_mutex_lock(&o->lock);
     if (++o->idle_waiters == 1) __atomic_fetch_or(&o->state, ST_WAITERS, __ATOMIC_SEQ_CST);
     while (st_outstanding(__atomic_load_n(&o->state, __ATOMIC_SEQ_CST))) pthread_cond_wait(&o->idle, &o->lock);
-    if (--o->idle_waiters == 0) __atomic_fetch_and(&o->state, ~ST_WAITERS, __ATOMIC_SEQ_CST);
+    bool last = --o->idle_waiters == 0;
+    bool closed = last && (__atomic_fetch_and(&o->state, ~ST_WAITERS, __ATOMIC_SEQ_CST) & ST_CLOSED);
     pthread_mutex_unlock(&o->lock);
+    return closed;
 }
+void wait_idle(item_owner *o, bool cancel) { if (wait_idle_keep(o, cancel)) o->destroy(o); }
 
 /* ---- cleanup groups ---- */
 struct cleanup_group { pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER; std::deque<item_owner *> members; };
@@ -778,7 +781,7 @@ WINAPI DWORD tt_tp_waiter_main(void *arg) { return waiter_main(arg); }
 static void close_wait(item_owner *o)
 {
     if (tp_current == o) { close_async(o); return; }
-    wait_idle(o, false);
+    wait_idle_keep(o, false);   /* (destroyed below in any case) */
     /* Synchronize with any slow-path worker in owner_done() that dropped outstanding to 0 under o->lock
      * right before wait_idle() took its lockless fast path (review 359 H1). */
     pthread_mutex_lock(&o->lock);
@@ -1051,14 +1054,13 @@ static void io_sink(ULONG_PTR key, void *ov, DWORD status, ULONG_PTR bytes)
     item_owner *o = &b.io->owner;
     pthread_mutex_lock(&o->lock);
     bool run = false;
-    if (o->skipped) o->skipped--;
-    else {
-        uint64_t cur = __atomic_load_n(&o->state, __ATOMIC_ACQUIRE);
-        while (st_started(cur) > 0) {
-            if (__atomic_compare_exchange_n(&o->state, &cur, cur - ST_S_ONE + ST_Q_ONE, true, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
-                run = true;   /* stays outstanding: started -> queued */
-                break;
-            }
+    /* a started operation takes the completion, with none started it is dropped: an operation started after a cancelling wait calls
+     * back (bug: its completion was eaten by the skip of a start that never issued I/O, and the next wait hung) */
+    uint64_t cur = __atomic_load_n(&o->state, __ATOMIC_ACQUIRE);
+    while (st_started(cur) > 0) {
+        if (__atomic_compare_exchange_n(&o->state, &cur, cur - ST_S_ONE + ST_Q_ONE, true, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
+            run = true;   /* stays outstanding: started -> queued */
+            break;
         }
     }
     pthread_mutex_unlock(&o->lock);
@@ -1131,8 +1133,8 @@ static WINAPI void tt_StartThreadpoolIo(tp_io *io)
     __atomic_fetch_add(&io->owner.state, ST_S_ONE, __ATOMIC_ACQ_REL);
 }
 /* an operation StartThreadpoolIo counted will not complete to the port (it failed, or completed synchronously on a
- * FILE_SKIP_COMPLETION_PORT_ON_SUCCESS handle). Takes a started one, else a skipped one (a cancelling wait came
- * between the Start and this Cancel); with neither: nothing (no count below 0) */
+ * FILE_SKIP_COMPLETION_PORT_ON_SUCCESS handle). Takes a started one; with none (a cancelling wait came
+ * between the Start and this Cancel): nothing (no count below 0) */
 static WINAPI void tt_CancelThreadpoolIo(tp_io *io)
 {
     if (io) owner_done(&io->owner, DONE_STARTED);   /* (under the lock: never below 0; may free a closed one) */
@@ -1146,7 +1148,6 @@ static void io_skip_started(item_owner *o)
         int s = st_started(cur);
         if (!s) break;
         if (__atomic_compare_exchange_n(&o->state, &cur, cur & ~ST_S_MASK, true, __ATOMIC_SEQ_CST, __ATOMIC_ACQUIRE)) {
-            o->skipped += s;
             uint64_t after = cur & ~ST_S_MASK;
             /* Wake concurrent WaitForThreadpoolIoCallbacks(io, FALSE) waiters when started drops to 0 (review 359 H2) */
             if ((!st_outstanding(after) || (after & ST_DROP)) && o->idle_waiters > 0)
@@ -1280,6 +1281,39 @@ static WINAPI BOOL tt_QueryThreadpoolStackInformation(tp_pool *p, SIZE_T *info)
     pthread_mutex_unlock(&p->lock);
     return TRUE;
 }
+/* CloseThreadpoolCleanupGroupMembers takes its member while g->lock is still held (o->lock inside g->lock; nothing
+ * takes them the other way round), so an object that closes itself in its callback cannot be freed between the pop
+ * and the wait (review 583 M3: owner_done saw no waiter yet, freed it, and the group close used freed memory).
+ * CLAIM_RETRY: closed with nothing outstanding, its closer is about to free it and waits for g->lock in
+ * group_remove: it stays a member. CLAIM_WAIT: registered as an idle waiter, which keeps owner_done and
+ * close_async from freeing it. */
+enum { CLAIM_NONE, CLAIM_SELF, CLAIM_WAIT, CLAIM_RETRY };
+static int group_claim(item_owner *o)
+{
+    if (o->kind != 'W' && o->kind != 'T' && o->kind != 'I' && o->kind != 'A') return CLAIM_NONE;
+    if (tp_current == o) return CLAIM_SELF;   /* from its own callback: cannot wait for itself */
+    pthread_mutex_lock(&o->lock);
+    uint64_t s = __atomic_load_n(&o->state, __ATOMIC_SEQ_CST);
+    int r = CLAIM_RETRY;
+    if (!(s & ST_CLOSED) || st_outstanding(s)) {
+        if (++o->idle_waiters == 1) __atomic_fetch_or(&o->state, ST_WAITERS, __ATOMIC_SEQ_CST);
+        r = CLAIM_WAIT;
+    }
+    pthread_mutex_unlock(&o->lock);
+    return r;
+}
+/* waits for the callbacks and closes; the last registered waiter frees the object */
+static void close_claimed(item_owner *o, int claim)
+{
+    if (claim != CLAIM_WAIT) { close_async(o); return; }
+    pthread_mutex_lock(&o->lock);
+    while (st_outstanding(__atomic_load_n(&o->state, __ATOMIC_SEQ_CST))) pthread_cond_wait(&o->idle, &o->lock);
+    bool last = --o->idle_waiters == 0;
+    __atomic_fetch_or(&o->state, ST_CLOSED, __ATOMIC_SEQ_CST);
+    if (last) __atomic_fetch_and(&o->state, ~ST_WAITERS, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&o->lock);
+    if (last) o->destroy(o);
+}
 static WINAPI cleanup_group *tt_CreateThreadpoolCleanupGroup(void) { return new cleanup_group(); }
 static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL cancel, void *ctx)
 {
@@ -1288,17 +1322,20 @@ static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL 
     for (;;) {
         pthread_mutex_lock(&g->lock);
         if (g->members.empty()) { pthread_mutex_unlock(&g->lock); break; }
-        item_owner *o = g->members.front(); g->members.pop_front();
-        pthread_mutex_unlock(&g->lock);
+        item_owner *o = g->members.front();
+        int claim = group_claim(o);
+        if (claim == CLAIM_RETRY) { pthread_mutex_unlock(&g->lock); sched_yield(); continue; }
+        g->members.pop_front();
         o->group = nullptr;
+        pthread_mutex_unlock(&g->lock);
         switch (o->kind) {
         /* this one waits for the callbacks (bug fix kept: only the Close* functions are asynchronous) */
         /* cancel: owner_drop too (review 235 L3: a fire the waiter or the timer thread had counted but not yet queued
          * was invisible to cancel_queued and ran after the call) */
-        case 'W': if (cancel) { owner_drop(o); cancel_queued(o); } close_wait(o); break;
-        case 'T': { tp_timer *t = (tp_timer *)((uint8_t *)o - offsetof(tp_timer, owner)); timer_arm(&t->entry, 0, 0, false); timer_forget(&t->entry); if (cancel) { owner_drop(o); cancel_queued(o); } close_wait(o); break; }
-        case 'I': if (cancel) { owner_drop(o); cancel_queued(o); io_skip_started(o); } close_wait(o); break;
-        case 'A': { wait_state *w = (wait_state *)((uint8_t *)o - offsetof(wait_state, owner)); wait_shutdown(w); if (cancel) { owner_drop(o); cancel_queued(o); } close_wait(o); break; }
+        case 'W': if (cancel) { owner_drop(o); cancel_queued(o); } close_claimed(o, claim); break;
+        case 'T': { tp_timer *t = (tp_timer *)((uint8_t *)o - offsetof(tp_timer, owner)); timer_arm(&t->entry, 0, 0, false); timer_forget(&t->entry); if (cancel) { owner_drop(o); cancel_queued(o); } close_claimed(o, claim); break; }
+        case 'I': if (cancel) { owner_drop(o); cancel_queued(o); io_skip_started(o); } close_claimed(o, claim); break;
+        case 'A': { wait_state *w = (wait_state *)((uint8_t *)o - offsetof(wait_state, owner)); wait_shutdown(w); if (cancel) { owner_drop(o); cancel_queued(o); } close_claimed(o, claim); break; }
         default: break;
         }
     }

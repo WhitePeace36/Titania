@@ -649,10 +649,7 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
         w->sync_done = &done; w->sync_bytes = &sbytes; w->sync_status = &sstatus;
     } else {
         if (ev_ref) tt_event_reset(ev_ref.get());
-        NT_IOSB_ *io = (NT_IOSB_ *)iosb;
-        io->Information = 0;
-        __atomic_store_n(&io->Status, ST_PENDING_, __ATOMIC_RELEASE);
-        w->nt_iosb = iosb;
+        w->nt_iosb = iosb;   /* written when the request completes: a pending one leaves the IO_STATUS_BLOCK alone */
         if (ev_ref) {
             __atomic_add_fetch(&ev_ref->refs, 1, __ATOMIC_ACQ_REL);
             w->nt_event = ev_ref.get();

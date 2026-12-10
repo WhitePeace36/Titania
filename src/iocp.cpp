@@ -191,8 +191,9 @@ inline size_t ring_take(port *p, packet *out, size_t max)
     for (; n < max && p->count; n++) { out[n] = p->ring[p->head]; p->head = (p->head + 1) & (p->cap - 1); p->count--; }
     return n;
 }
-/* lock held: publish the queue length to waits on the port object */
-inline void publish_count(port *p) { if (p->obj) __atomic_store_n(&p->obj->u.iocp.queued, p->count, __ATOMIC_RELEASE); }
+/* lock held: publish the queue length to waits on the port object; a closed port stays signaled (PORT_CLOSED_BIT) */
+constexpr uint32_t PORT_CLOSED_BIT = TT_IOCP_CLOSED_BIT;
+inline void publish_count(port *p) { if (p->obj) __atomic_store_n(&p->obj->u.iocp.queued, p->count | (p->closed ? PORT_CLOSED_BIT : 0), __ATOMIC_RELEASE); }
 /* the waiting thread's wake word (the wake_sleeping protocol of sync.cpp: no syscall while it is awake) */
 inline void wake_thread(tt_thread *t)
 {
@@ -429,6 +430,12 @@ void tt_iocp_last_close(tt_object *o)
         n = 0;
         if (!more) break;
     }
+    /* Threads waiting on the port object itself (WaitForSingleObject) return too: Windows signals a port whose
+     * last handle is closed (bug: they slept for good, a worker that waits on its port never saw the shutdown). */
+    tt_obj_lock(o);
+    __atomic_or_fetch(&o->u.iocp.queued, PORT_CLOSED_BIT, __ATOMIC_RELEASE);
+    tt_obj_wake_locked(o);
+    tt_obj_unlock(o);
 }
 
 void tt_overlapped_complete(tt_object *o, void *ovp, DWORD status, ULONG_PTR bytes, bool sync_success)
@@ -1409,7 +1416,7 @@ static WINAPI LONG tt_NtQueryIoCompletion(HANDLE h, ULONG info_class, void *buf,
     if (len && !tt_probe_write_aligned(buf, len, 4, &pst)) return (LONG)pst;
     if (ret_len) memcpy(ret_len, &need, sizeof need);
     if (len != need) return (LONG)0xC0000004; /* STATUS_INFO_LENGTH_MISMATCH */
-    ULONG depth = (ULONG)__atomic_load_n(&o->u.iocp.queued, __ATOMIC_ACQUIRE);
+    ULONG depth = (ULONG)__atomic_load_n(&o->u.iocp.queued, __ATOMIC_ACQUIRE) & ~PORT_CLOSED_BIT;
     memcpy(buf, &depth, sizeof depth);
     return 0;
 }
