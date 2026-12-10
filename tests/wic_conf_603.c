@@ -17,17 +17,32 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <objbase.h>
+#include <oleauto.h>
 #include <initguid.h>
 #include <wincodec.h>
 #include <wincodecsdk.h>
 #include <stdio.h>
 #include <string.h>
 #include <stddef.h>
+#include <stdlib.h>
 
 DEFINE_GUID(IID_IMILBitmap_t,       0xb1784d3f,0x8115,0x4763,0x13,0xaa,0x32,0xed,0xdb,0x68,0x29,0x4a);
 DEFINE_GUID(IID_IMILBitmapSource_t, 0x7543696a,0xbc8d,0x46b0,0x5f,0x81,0x8d,0x95,0x72,0x89,0x72,0xbe);
+DEFINE_GUID(IID_IMILBitmapLock_t,   0xa67b2b53,0x8fa1,0x4155,0x8f,0x64,0x0c,0x24,0x7a,0x8f,0x84,0xcd);
 DEFINE_GUID(IID_IMILBitmapScaler_t, 0xa767b0f0,0x1c8c,0x4aef,0x56,0x8f,0xad,0xf9,0x6d,0xcf,0xd5,0xcb);
 DEFINE_GUID(IID_CMetaBitmapRT_t,    0x0ccd7824,0xdc16,0x4d09,0xbc,0xa8,0x6b,0x09,0xc4,0xef,0x55,0x35);
+
+typedef struct IMILBitmapLock_t IMILBitmapLock_t;
+typedef struct IMILBitmapLock_tVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IMILBitmapLock_t *, REFIID, void **);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(IMILBitmapLock_t *);
+    ULONG   (STDMETHODCALLTYPE *Release)(IMILBitmapLock_t *);
+    HRESULT (STDMETHODCALLTYPE *GetSize)(IMILBitmapLock_t *, UINT *, UINT *);
+    HRESULT (STDMETHODCALLTYPE *GetStride)(IMILBitmapLock_t *, UINT *);
+    HRESULT (STDMETHODCALLTYPE *GetDataPointer)(IMILBitmapLock_t *, UINT *, BYTE **);
+    HRESULT (STDMETHODCALLTYPE *GetPixelFormat)(IMILBitmapLock_t *, int *);
+} IMILBitmapLock_tVtbl;
+struct IMILBitmapLock_t { const IMILBitmapLock_tVtbl *lpVtbl; };
 
 typedef struct IMILBitmapSource_t IMILBitmapSource_t;
 typedef struct IMILBitmapSource_tVtbl {
@@ -41,6 +56,25 @@ typedef struct IMILBitmapSource_tVtbl {
     HRESULT (STDMETHODCALLTYPE *CopyPixels)(IMILBitmapSource_t *, const WICRect *, UINT, UINT, BYTE *);
 } IMILBitmapSource_tVtbl;
 struct IMILBitmapSource_t { const IMILBitmapSource_tVtbl *lpVtbl; };
+
+typedef struct IMILBitmap_t IMILBitmap_t;
+typedef struct IMILBitmap_tVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(IMILBitmap_t *, REFIID, void **);
+    ULONG   (STDMETHODCALLTYPE *AddRef)(IMILBitmap_t *);
+    ULONG   (STDMETHODCALLTYPE *Release)(IMILBitmap_t *);
+    HRESULT (STDMETHODCALLTYPE *GetSize)(IMILBitmap_t *, UINT *, UINT *);
+    HRESULT (STDMETHODCALLTYPE *GetPixelFormat)(IMILBitmap_t *, int *);
+    HRESULT (STDMETHODCALLTYPE *GetResolution)(IMILBitmap_t *, double *, double *);
+    HRESULT (STDMETHODCALLTYPE *CopyPalette)(IMILBitmap_t *, IWICPalette *);
+    HRESULT (STDMETHODCALLTYPE *CopyPixels)(IMILBitmap_t *, const WICRect *, UINT, UINT, BYTE *);
+    HRESULT (STDMETHODCALLTYPE *unknown1)(IMILBitmap_t *, void **);
+    HRESULT (STDMETHODCALLTYPE *Lock)(IMILBitmap_t *, const WICRect *, DWORD, IMILBitmapLock_t **);
+    HRESULT (STDMETHODCALLTYPE *Unlock)(IMILBitmap_t *, IMILBitmapLock_t *);
+    HRESULT (STDMETHODCALLTYPE *SetPalette)(IMILBitmap_t *, IWICPalette *);
+    HRESULT (STDMETHODCALLTYPE *SetResolution)(IMILBitmap_t *, double, double);
+    HRESULT (STDMETHODCALLTYPE *AddDirtyRect)(IMILBitmap_t *, const WICRect *);
+} IMILBitmap_tVtbl;
+struct IMILBitmap_t { const IMILBitmap_tVtbl *lpVtbl; };
 
 typedef struct IMILBitmapScaler_t IMILBitmapScaler_t;
 typedef struct IMILBitmapScaler_tVtbl {
@@ -487,6 +521,697 @@ static void test_stream_png_ico_palette(IWICImagingFactory *fac)
 #endif
 }
 
+/* ---- Minimal tear-off IWICMetadataReader + BlockReader (H4 regression) ---- */
+static LONG g_tearoff_alive = 0;
+
+typedef struct TearoffChild {
+    IWICMetadataReader iface;
+    LONG refs;
+    int poisoned;
+} TearoffChild;
+
+static HRESULT STDMETHODCALLTYPE tc_QI(IWICMetadataReader *self, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IWICMetadataReader)) {
+        IWICMetadataReader_AddRef(self); *out = self; return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE tc_AddRef(IWICMetadataReader *self)
+{
+    TearoffChild *t = (TearoffChild *)self;
+    return (ULONG)InterlockedIncrement(&t->refs);
+}
+static ULONG STDMETHODCALLTYPE tc_Release(IWICMetadataReader *self)
+{
+    TearoffChild *t = (TearoffChild *)self;
+    ULONG r = (ULONG)InterlockedDecrement(&t->refs);
+    if (!r) { t->poisoned = 1; t->iface.lpVtbl = NULL; InterlockedDecrement(&g_tearoff_alive); free(t); }
+    return r;
+}
+static HRESULT STDMETHODCALLTYPE tc_GetMetadataFormat(IWICMetadataReader *self, GUID *g)
+{
+    TearoffChild *t = (TearoffChild *)self;
+    if (t->poisoned || !g) return E_FAIL;
+    *g = GUID_MetadataFormatIfd;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE tc_GetMetadataHandlerInfo(IWICMetadataReader *self, IWICMetadataHandlerInfo **info)
+{
+    (void)self; if (info) *info = NULL; return E_NOTIMPL;
+}
+static HRESULT STDMETHODCALLTYPE tc_GetCount(IWICMetadataReader *self, UINT *n)
+{
+    TearoffChild *t = (TearoffChild *)self;
+    if (t->poisoned || !n) return E_FAIL;
+    *n = 1; return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE tc_GetValueByIndex(IWICMetadataReader *self, UINT i, PROPVARIANT *sc, PROPVARIANT *id, PROPVARIANT *val)
+{
+    TearoffChild *t = (TearoffChild *)self;
+    if (t->poisoned || i != 0) return E_INVALIDARG;
+    if (sc) PropVariantInit(sc);
+    if (id) { PropVariantInit(id); id->vt = VT_UI2; id->uiVal = 274; }
+    if (val) { PropVariantInit(val); val->vt = VT_UI2; val->uiVal = 6; }
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE tc_GetValue(IWICMetadataReader *self, const PROPVARIANT *sc, const PROPVARIANT *id, PROPVARIANT *val)
+{
+    TearoffChild *t = (TearoffChild *)self;
+    (void)sc;
+    if (t->poisoned || !id) return E_FAIL;
+    if (id->vt == VT_UI2 && id->uiVal == 274) {
+        if (val) { PropVariantInit(val); val->vt = VT_UI2; val->uiVal = 6; }
+        return S_OK;
+    }
+    return WINCODEC_ERR_PROPERTYNOTFOUND;
+}
+static HRESULT STDMETHODCALLTYPE tc_GetEnumerator(IWICMetadataReader *self, IWICEnumMetadataItem **e)
+{
+    (void)self; if (e) *e = NULL; return E_NOTIMPL;
+}
+static IWICMetadataReaderVtbl g_tc_vtbl = {
+    tc_QI, tc_AddRef, tc_Release, tc_GetMetadataFormat, tc_GetMetadataHandlerInfo,
+    tc_GetCount, tc_GetValueByIndex, tc_GetValue, tc_GetEnumerator
+};
+
+/* Outer VT_UNKNOWN stub whose QI(IID_IWICMetadataReader) mints a fresh tear-off with refcount 1 */
+typedef struct TearoffHost {
+    IUnknown iface;
+    LONG refs;
+} TearoffHost;
+static HRESULT STDMETHODCALLTYPE th_QI(IUnknown *self, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(iid, &IID_IUnknown)) { IUnknown_AddRef(self); *out = self; return S_OK; }
+    if (IsEqualIID(iid, &IID_IWICMetadataReader)) {
+        TearoffChild *t = (TearoffChild *)calloc(1, sizeof(*t));
+        t->iface.lpVtbl = &g_tc_vtbl;
+        t->refs = 1;
+        InterlockedIncrement(&g_tearoff_alive);
+        *out = &t->iface;
+        return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE th_AddRef(IUnknown *self) { return (ULONG)InterlockedIncrement(&((TearoffHost *)self)->refs); }
+static ULONG STDMETHODCALLTYPE th_Release(IUnknown *self)
+{
+    TearoffHost *h = (TearoffHost *)self;
+    ULONG r = (ULONG)InterlockedDecrement(&h->refs);
+    if (!r) free(h);
+    return r;
+}
+static IUnknownVtbl g_th_vtbl = { th_QI, th_AddRef, th_Release };
+
+typedef struct OuterReader {
+    IWICMetadataReader iface;
+    LONG refs;
+    IUnknown *child_host;
+} OuterReader;
+static HRESULT STDMETHODCALLTYPE or_QI(IWICMetadataReader *self, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IWICMetadataReader)) {
+        IWICMetadataReader_AddRef(self); *out = self; return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE or_AddRef(IWICMetadataReader *self) { return (ULONG)InterlockedIncrement(&((OuterReader *)self)->refs); }
+static ULONG STDMETHODCALLTYPE or_Release(IWICMetadataReader *self)
+{
+    OuterReader *o = (OuterReader *)self;
+    ULONG r = (ULONG)InterlockedDecrement(&o->refs);
+    if (!r) { if (o->child_host) IUnknown_Release(o->child_host); free(o); }
+    return r;
+}
+static HRESULT STDMETHODCALLTYPE or_GetMetadataFormat(IWICMetadataReader *self, GUID *g) { (void)self; *g = GUID_MetadataFormatApp1; return S_OK; }
+static HRESULT STDMETHODCALLTYPE or_GetMetadataHandlerInfo(IWICMetadataReader *self, IWICMetadataHandlerInfo **i) { (void)self; if (i) *i = NULL; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE or_GetCount(IWICMetadataReader *self, UINT *n) { (void)self; *n = 1; return S_OK; }
+static HRESULT STDMETHODCALLTYPE or_GetValueByIndex(IWICMetadataReader *self, UINT i, PROPVARIANT *sc, PROPVARIANT *id, PROPVARIANT *val)
+{
+    OuterReader *o = (OuterReader *)self;
+    if (i != 0) return E_INVALIDARG;
+    if (sc) PropVariantInit(sc);
+    if (id) { PropVariantInit(id); id->vt = VT_UI2; id->uiVal = 1; }
+    if (val) { PropVariantInit(val); val->vt = VT_UNKNOWN; val->punkVal = o->child_host; IUnknown_AddRef(o->child_host); }
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE or_GetValue(IWICMetadataReader *self, const PROPVARIANT *sc, const PROPVARIANT *id, PROPVARIANT *val)
+{
+    OuterReader *o = (OuterReader *)self;
+    (void)sc;
+    if (id && id->vt == VT_UI2 && id->uiVal == 1) {
+        if (val) { PropVariantInit(val); val->vt = VT_UNKNOWN; val->punkVal = o->child_host; IUnknown_AddRef(o->child_host); }
+        return S_OK;
+    }
+    return WINCODEC_ERR_PROPERTYNOTFOUND;
+}
+static HRESULT STDMETHODCALLTYPE or_GetEnumerator(IWICMetadataReader *self, IWICEnumMetadataItem **e) { (void)self; if (e) *e = NULL; return E_NOTIMPL; }
+static IWICMetadataReaderVtbl g_or_vtbl = {
+    or_QI, or_AddRef, or_Release, or_GetMetadataFormat, or_GetMetadataHandlerInfo,
+    or_GetCount, or_GetValueByIndex, or_GetValue, or_GetEnumerator
+};
+
+/* Minimal IWICMetadataBlockWriter (also implements IWICMetadataBlockReader) for H4 & L4 */
+typedef struct TestBlockWriter {
+    IWICMetadataBlockWriter iface;
+    LONG refs;
+    GUID container;
+    IWICMetadataWriter *writers[8];
+    UINT count;
+} TestBlockWriter;
+static HRESULT STDMETHODCALLTYPE tbw_QI(IWICMetadataBlockWriter *self, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(iid, &IID_IUnknown) || IsEqualIID(iid, &IID_IWICMetadataBlockReader) || IsEqualIID(iid, &IID_IWICMetadataBlockWriter)) {
+        IWICMetadataBlockWriter_AddRef(self); *out = self; return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE tbw_AddRef(IWICMetadataBlockWriter *self) { return (ULONG)InterlockedIncrement(&((TestBlockWriter *)self)->refs); }
+static ULONG STDMETHODCALLTYPE tbw_Release(IWICMetadataBlockWriter *self)
+{
+    TestBlockWriter *b = (TestBlockWriter *)self;
+    ULONG r = (ULONG)InterlockedDecrement(&b->refs);
+    if (!r) { for (UINT i = 0; i < b->count; i++) IWICMetadataWriter_Release(b->writers[i]); free(b); }
+    return r;
+}
+static HRESULT STDMETHODCALLTYPE tbw_GetContainerFormat(IWICMetadataBlockWriter *self, GUID *g) { *g = ((TestBlockWriter *)self)->container; return S_OK; }
+static HRESULT STDMETHODCALLTYPE tbw_GetCount(IWICMetadataBlockWriter *self, UINT *n) { *n = ((TestBlockWriter *)self)->count; return S_OK; }
+static HRESULT STDMETHODCALLTYPE tbw_GetReaderByIndex(IWICMetadataBlockWriter *self, UINT i, IWICMetadataReader **r)
+{
+    TestBlockWriter *b = (TestBlockWriter *)self;
+    if (i >= b->count) return E_INVALIDARG;
+    *r = (IWICMetadataReader *)b->writers[i];
+    IWICMetadataReader_AddRef(*r);
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE tbw_GetEnumerator(IWICMetadataBlockWriter *self, IEnumUnknown **e) { (void)self; if (e) *e = NULL; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE tbw_InitFromBR(IWICMetadataBlockWriter *self, IWICMetadataBlockReader *r) { (void)self; (void)r; return E_NOTIMPL; }
+static HRESULT STDMETHODCALLTYPE tbw_GetWriterByIndex(IWICMetadataBlockWriter *self, UINT i, IWICMetadataWriter **w)
+{
+    TestBlockWriter *b = (TestBlockWriter *)self;
+    if (i >= b->count) return E_INVALIDARG;
+    *w = b->writers[i];
+    IWICMetadataWriter_AddRef(*w);
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE tbw_AddWriter(IWICMetadataBlockWriter *self, IWICMetadataWriter *w)
+{
+    TestBlockWriter *b = (TestBlockWriter *)self;
+    if (!w || b->count >= 8) return E_INVALIDARG;
+    IWICMetadataWriter_AddRef(w);
+    b->writers[b->count++] = w;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE tbw_SetWriterByIndex(IWICMetadataBlockWriter *self, UINT i, IWICMetadataWriter *w)
+{
+    TestBlockWriter *b = (TestBlockWriter *)self;
+    if (!w || i >= b->count) return E_INVALIDARG;
+    IWICMetadataWriter_AddRef(w);
+    IWICMetadataWriter_Release(b->writers[i]);
+    b->writers[i] = w;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE tbw_RemoveWriterByIndex(IWICMetadataBlockWriter *self, UINT i)
+{
+    TestBlockWriter *b = (TestBlockWriter *)self;
+    if (i >= b->count) return E_INVALIDARG;
+    IWICMetadataWriter_Release(b->writers[i]);
+    for (UINT k = i + 1; k < b->count; k++) b->writers[k - 1] = b->writers[k];
+    b->count--;
+    return S_OK;
+}
+static IWICMetadataBlockWriterVtbl g_tbw_vtbl = {
+    tbw_QI, tbw_AddRef, tbw_Release, tbw_GetContainerFormat, tbw_GetCount,
+    tbw_GetReaderByIndex, tbw_GetEnumerator, tbw_InitFromBR, tbw_GetWriterByIndex,
+    tbw_AddWriter, tbw_SetWriterByIndex, tbw_RemoveWriterByIndex
+};
+
+static void test_rev603_regressions(IWICImagingFactory *fac)
+{
+    IWICComponentFactory *cf = NULL;
+    CHECKHR(IWICImagingFactory_QueryInterface(fac, &IID_IWICComponentFactory, (void **)&cf), S_OK);
+
+    /* H1: Non-ICO >= 22B buffer with valid-looking directory offsets must return WINCODEC_ERR_BADIMAGE */
+    {
+        BYTE bad_ico[32] = { 0 };
+        bad_ico[0] = 0x34; bad_ico[1] = 0x12; /* idReserved != 0 */
+        bad_ico[2] = 1; bad_ico[3] = 0;       /* idType = 1 */
+        bad_ico[4] = 1; bad_ico[5] = 0;       /* idCount = 1 */
+        bad_ico[6 + 8] = 10;                  /* dwBytesInRes = 10 */
+        bad_ico[6 + 12] = 22;                 /* dwImageOffset = 22 */
+        IStream *s = mem_stream_of(bad_ico, sizeof(bad_ico));
+        IWICBitmapDecoder *dec = NULL;
+        CHECKHR(IWICImagingFactory_CreateDecoder(fac, &GUID_ContainerFormatIco, NULL, &dec), S_OK);
+        CHECKHR(IWICBitmapDecoder_Initialize(dec, s, 0), WINCODEC_ERR_BADIMAGE);
+        IWICBitmapDecoder_Release(dec);
+        IStream_Release(s);
+
+        bad_ico[0] = 0; bad_ico[1] = 0; bad_ico[2] = 3; /* idType = 3 (invalid) */
+        s = mem_stream_of(bad_ico, sizeof(bad_ico));
+        CHECKHR(IWICImagingFactory_CreateDecoder(fac, &GUID_ContainerFormatIco, NULL, &dec), S_OK);
+        CHECKHR(IWICBitmapDecoder_Initialize(dec, s, 0), WINCODEC_ERR_BADIMAGE);
+        IWICBitmapDecoder_Release(dec);
+        IStream_Release(s);
+    }
+
+    /* H2: PropBag deep copy & destruction with VT_BSTR (no UAF/double-free/leak) */
+    {
+        PROPBAG2 opt;
+        memset(&opt, 0, sizeof(opt));
+        opt.pstrName = (LPOLESTR)L"Title";
+        opt.vt = VT_BSTR;
+        IPropertyBag2 *bag = NULL;
+        CHECKHR(IWICComponentFactory_CreateEncoderPropertyBag(cf, &opt, 1, &bag), S_OK);
+
+        VARIANT vin, vout1, vout2;
+        HRESULT err = S_OK;
+        VariantInit(&vin);
+        vin.vt = VT_BSTR;
+        vin.bstrVal = SysAllocString(L"Hello WIC");
+        CHECKHR(IPropertyBag2_Write(bag, 1, &opt, &vin), S_OK);
+        VariantClear(&vin); /* must NOT dangle PropBag's stored BSTR */
+
+        memset(&vout1, 0xaa, sizeof(vout1));
+        CHECKHR(IPropertyBag2_Read(bag, 1, &opt, NULL, &vout1, &err), S_OK);
+        CHECK(err == S_OK && vout1.vt == VT_BSTR && vout1.bstrVal && wcscmp(vout1.bstrVal, L"Hello WIC") == 0);
+        VariantClear(&vout1); /* must NOT free PropBag's internal copy */
+
+        memset(&vout2, 0xbb, sizeof(vout2));
+        CHECKHR(IPropertyBag2_Read(bag, 1, &opt, NULL, &vout2, &err), S_OK);
+        CHECK(err == S_OK && vout2.vt == VT_BSTR && vout2.bstrVal && wcscmp(vout2.bstrVal, L"Hello WIC") == 0);
+        VariantClear(&vout2);
+
+        vin.vt = VT_BSTR;
+        vin.bstrVal = SysAllocString(L"Updated");
+        CHECKHR(IPropertyBag2_Write(bag, 1, &opt, &vin), S_OK);
+        VariantClear(&vin);
+
+        memset(&vout1, 0, sizeof(vout1));
+        CHECKHR(IPropertyBag2_Read(bag, 1, &opt, NULL, &vout1, &err), S_OK);
+        CHECK(vout1.vt == VT_BSTR && vout1.bstrVal && wcscmp(vout1.bstrVal, L"Updated") == 0);
+        VariantClear(&vout1);
+        IPropertyBag2_Release(bag);
+    }
+
+    /* H3: IWICMetadataWriter NULL-pointer PROPVARIANT guards & VT_BSTR ownership */
+    {
+        IWICMetadataWriter *mw = NULL;
+        CHECKHR(IWICComponentFactory_CreateMetadataWriter(cf, &GUID_MetadataFormatIfd, NULL, 0, &mw), S_OK);
+        PROPVARIANT id, val, got;
+        PropVariantInit(&id); id.vt = VT_UI2; id.uiVal = 100;
+
+        /* VT_LPSTR with NULL pointer */
+        PropVariantInit(&val); val.vt = VT_LPSTR; val.pszVal = NULL;
+        CHECKHR(IWICMetadataWriter_SetValue(mw, NULL, &id, &val), S_OK);
+        PropVariantInit(&got);
+        CHECKHR(IWICMetadataWriter_GetValue(mw, NULL, &id, &got), S_OK);
+        CHECK(got.vt == VT_LPSTR && got.pszVal == NULL);
+        PropVariantClear(&got);
+
+        /* VT_LPWSTR NULL as id (exercises wic_pv_equal with NULL pointers) */
+        PROPVARIANT null_wid;
+        PropVariantInit(&null_wid); null_wid.vt = VT_LPWSTR; null_wid.pwszVal = NULL;
+        PropVariantInit(&val); val.vt = VT_UI4; val.ulVal = 42;
+        CHECKHR(IWICMetadataWriter_SetValue(mw, NULL, &null_wid, &val), S_OK);
+        PropVariantInit(&got);
+        CHECKHR(IWICMetadataWriter_GetValue(mw, NULL, &null_wid, &got), S_OK);
+        CHECK(got.vt == VT_UI4 && got.ulVal == 42);
+        CHECKHR(IWICMetadataWriter_RemoveValue(mw, NULL, &null_wid), S_OK);
+
+        /* VT_CLSID with NULL puuid -> E_INVALIDARG */
+        PropVariantInit(&val); val.vt = VT_CLSID; val.puuid = NULL;
+        CHECKHR(IWICMetadataWriter_SetValue(mw, NULL, &id, &val), E_INVALIDARG);
+
+        /* VT_BLOB with cbSize > 0 and pBlobData == NULL -> E_INVALIDARG */
+        PropVariantInit(&val); val.vt = VT_BLOB; val.blob.cbSize = 4; val.blob.pBlobData = NULL;
+        CHECKHR(IWICMetadataWriter_SetValue(mw, NULL, &id, &val), E_INVALIDARG);
+
+        /* VT_VECTOR | VT_UI1 with cElems > 0 and pElems == NULL -> E_INVALIDARG */
+        PropVariantInit(&val); val.vt = VT_VECTOR | VT_UI1; val.caub.cElems = 4; val.caub.pElems = NULL;
+        CHECKHR(IWICMetadataWriter_SetValue(mw, NULL, &id, &val), E_INVALIDARG);
+
+        /* VT_VECTOR | VT_LPSTR with a NULL element */
+        char *strs[2] = { (char *)"ok", NULL };
+        PropVariantInit(&val); val.vt = VT_VECTOR | VT_LPSTR; val.calpstr.cElems = 2; val.calpstr.pElems = strs;
+        CHECKHR(IWICMetadataWriter_SetValue(mw, NULL, &id, &val), S_OK);
+        PropVariantInit(&got);
+        CHECKHR(IWICMetadataWriter_GetValue(mw, NULL, &id, &got), S_OK);
+        CHECK(got.vt == (VT_VECTOR | VT_LPSTR) && got.calpstr.cElems == 2 &&
+              got.calpstr.pElems[0] && strcmp(got.calpstr.pElems[0], "ok") == 0 && got.calpstr.pElems[1] == NULL);
+        PropVariantClear(&got);
+
+        /* VT_BSTR deep copy & free */
+        PropVariantInit(&val); val.vt = VT_BSTR; val.bstrVal = SysAllocString(L"meta_bstr");
+        CHECKHR(IWICMetadataWriter_SetValue(mw, NULL, &id, &val), S_OK);
+        PropVariantClear(&val);
+        PropVariantInit(&got);
+        CHECKHR(IWICMetadataWriter_GetValue(mw, NULL, &id, &got), S_OK);
+        CHECK(got.vt == VT_BSTR && got.bstrVal && wcscmp(got.bstrVal, L"meta_bstr") == 0);
+        PropVariantClear(&got);
+
+        IWICMetadataWriter_Release(mw);
+    }
+
+    /* H4: Tear-off IWICMetadataReader in CreateQueryReaderFromBlockReader (no UAF, no leak) */
+    {
+        g_tearoff_alive = 0;
+        TearoffHost *host = (TearoffHost *)calloc(1, sizeof(*host));
+        host->iface.lpVtbl = &g_th_vtbl; host->refs = 1;
+        OuterReader *outer = (OuterReader *)calloc(1, sizeof(*outer));
+        outer->iface.lpVtbl = &g_or_vtbl; outer->refs = 1; outer->child_host = &host->iface;
+
+        TestBlockWriter *bw = (TestBlockWriter *)calloc(1, sizeof(*bw));
+        bw->iface.lpVtbl = &g_tbw_vtbl; bw->refs = 1; bw->container = GUID_ContainerFormatJpeg;
+        bw->writers[0] = (IWICMetadataWriter *)&outer->iface;
+        bw->count = 1;
+
+        IWICMetadataQueryReader *qr = NULL;
+        CHECKHR(IWICComponentFactory_CreateQueryReaderFromBlockReader(cf, (IWICMetadataBlockReader *)&bw->iface, &qr), S_OK);
+        PROPVARIANT v;
+        PropVariantInit(&v);
+        CHECKHR(IWICMetadataQueryReader_GetMetadataByName(qr, L"/app1/ifd/{ushort=274}", &v), S_OK);
+        CHECK(v.vt == VT_UI2 && v.uiVal == 6);
+        PropVariantClear(&v);
+
+        /* Also exercise GetMetadataByName returning nested query reader via id and GetEnumerator */
+        PropVariantInit(&v);
+        CHECKHR(IWICMetadataQueryReader_GetMetadataByName(qr, L"/app1/{ushort=1}", &v), S_OK);
+        CHECK(v.vt == VT_UNKNOWN && v.punkVal != NULL);
+        PropVariantClear(&v);
+
+        PropVariantInit(&v);
+        CHECKHR(IWICMetadataQueryReader_GetMetadataByName(qr, L"/app1", &v), S_OK);
+        if (v.vt == VT_UNKNOWN && v.punkVal) {
+            IWICMetadataQueryReader *nqr = NULL;
+            CHECKHR(IUnknown_QueryInterface(v.punkVal, &IID_IWICMetadataQueryReader, (void **)&nqr), S_OK);
+            IEnumString *es = NULL;
+            CHECKHR(IWICMetadataQueryReader_GetEnumerator(nqr, &es), S_OK);
+            LPOLESTR name = NULL; ULONG got = 0;
+            CHECKHR(IEnumString_Next(es, 1, &name, &got), S_OK);
+            CHECK(got == 1 && name && wcscmp(name, L"/ifd") == 0);
+            CoTaskMemFree(name);
+            IEnumString_Release(es);
+            IWICMetadataQueryReader_Release(nqr);
+        }
+        PropVariantClear(&v);
+
+        IWICMetadataQueryReader_Release(qr);
+        IWICMetadataBlockWriter_Release(&bw->iface);
+        CHECK(g_tearoff_alive == 0);
+    }
+
+    /* M1: Failed QueryCapability on PNG with tRNS + missing PLTE must not pollute subsequent Initialize */
+    {
+        /* Malformed indexed PNG with tRNS chunk and NO PLTE */
+        static const BYTE trns_no_plte[] = {
+            0x89,'P','N','G',0x0d,0x0a,0x1a,0x0a,
+            0,0,0,13,'I','H','D','R', 0,0,0,1, 0,0,0,1, 8,3,0,0,0, 0,0,0,0,
+            0,0,0,1,'t','R','N','S', 0, 0,0,0,0,
+            0,0,0,0,'I','E','N','D', 0xae,0x42,0x60,0x82
+        };
+        /* Encode a valid 1x1 8bppGray PNG with no tRNS */
+        IStream *gs = mem_stream_of(NULL, 0);
+        IWICBitmapEncoder *enc = NULL;
+        IWICBitmapFrameEncode *fe = NULL;
+        WICPixelFormatGUID pf = GUID_WICPixelFormat8bppGray;
+        BYTE gpx = 128;
+        CHECKHR(IWICImagingFactory_CreateEncoder(fac, &GUID_ContainerFormatPng, NULL, &enc), S_OK);
+        CHECKHR(IWICBitmapEncoder_Initialize(enc, gs, WICBitmapEncoderNoCache), S_OK);
+        CHECKHR(IWICBitmapEncoder_CreateNewFrame(enc, &fe, NULL), S_OK);
+        CHECKHR(IWICBitmapFrameEncode_Initialize(fe, NULL), S_OK);
+        CHECKHR(IWICBitmapFrameEncode_SetSize(fe, 1, 1), S_OK);
+        CHECKHR(IWICBitmapFrameEncode_SetPixelFormat(fe, &pf), S_OK);
+        CHECKHR(IWICBitmapFrameEncode_WritePixels(fe, 1, 1, 1, &gpx), S_OK);
+        CHECKHR(IWICBitmapFrameEncode_Commit(fe), S_OK);
+        CHECKHR(IWICBitmapEncoder_Commit(enc), S_OK);
+        IWICBitmapFrameEncode_Release(fe);
+        IWICBitmapEncoder_Release(enc);
+
+        LARGE_INTEGER z0 = { { 0 } };
+        IStream_Seek(gs, z0, STREAM_SEEK_SET, NULL);
+        IStream *bad_s = mem_stream_of(trns_no_plte, sizeof(trns_no_plte));
+
+        IWICBitmapDecoder *dec = NULL;
+        DWORD caps = 0xff;
+        CHECKHR(IWICImagingFactory_CreateDecoder(fac, &GUID_ContainerFormatPng, NULL, &dec), S_OK);
+        CHECKHR(IWICBitmapDecoder_QueryCapability(dec, bad_s, &caps), S_OK);
+        CHECK(caps == 0);
+        CHECKHR(IWICBitmapDecoder_Initialize(dec, gs, WICDecodeMetadataCacheOnDemand), S_OK);
+        IWICBitmapFrameDecode *fr = NULL;
+        CHECKHR(IWICBitmapDecoder_GetFrame(dec, 0, &fr), S_OK);
+        GUID dec_pf = { 0 };
+        CHECKHR(IWICBitmapFrameDecode_GetPixelFormat(fr, &dec_pf), S_OK);
+        CHECK(IsEqualGUID(&dec_pf, &GUID_WICPixelFormat8bppGray));
+        IWICBitmapFrameDecode_Release(fr);
+        IWICBitmapDecoder_Release(dec);
+        IStream_Release(bad_s);
+        IStream_Release(gs);
+    }
+
+    /* M2: GIF encoder frame 0 local palette vs global palette */
+    {
+        IStream *gs = mem_stream_of(NULL, 0);
+        IWICBitmapEncoder *enc = NULL;
+        IWICPalette *gpal = NULL, *f0pal = NULL;
+        WICColor gc[2] = { 0xff102030, 0xff405060 };
+        WICColor f0c[2] = { 0xffaa0000, 0x0000bb00 };
+        CHECKHR(IWICImagingFactory_CreatePalette(fac, &gpal), S_OK);
+        CHECKHR(IWICPalette_InitializeCustom(gpal, gc, 2), S_OK);
+        CHECKHR(IWICImagingFactory_CreatePalette(fac, &f0pal), S_OK);
+        CHECKHR(IWICPalette_InitializeCustom(f0pal, f0c, 2), S_OK);
+
+        CHECKHR(IWICImagingFactory_CreateEncoder(fac, &GUID_ContainerFormatGif, NULL, &enc), S_OK);
+        CHECKHR(IWICBitmapEncoder_Initialize(enc, gs, WICBitmapEncoderNoCache), S_OK);
+        CHECKHR(IWICBitmapEncoder_SetPalette(enc, gpal), S_OK);
+        for (int i = 0; i < 2; i++) {
+            IWICBitmapFrameEncode *fe = NULL;
+            WICPixelFormatGUID pf = GUID_WICPixelFormat8bppIndexed;
+            BYTE px[2] = { 0, 1 };
+            CHECKHR(IWICBitmapEncoder_CreateNewFrame(enc, &fe, NULL), S_OK);
+            CHECKHR(IWICBitmapFrameEncode_Initialize(fe, NULL), S_OK);
+            CHECKHR(IWICBitmapFrameEncode_SetSize(fe, 2, 1), S_OK);
+            CHECKHR(IWICBitmapFrameEncode_SetPixelFormat(fe, &pf), S_OK);
+            if (i == 0) CHECKHR(IWICBitmapFrameEncode_SetPalette(fe, f0pal), S_OK);
+            CHECKHR(IWICBitmapFrameEncode_WritePixels(fe, 1, 2, 2, px), S_OK);
+            CHECKHR(IWICBitmapFrameEncode_Commit(fe), S_OK);
+            IWICBitmapFrameEncode_Release(fe);
+        }
+        CHECKHR(IWICBitmapEncoder_Commit(enc), S_OK);
+        IWICBitmapEncoder_Release(enc);
+        IWICPalette_Release(gpal);
+        IWICPalette_Release(f0pal);
+
+        LARGE_INTEGER z0 = { { 0 } };
+        IStream_Seek(gs, z0, STREAM_SEEK_SET, NULL);
+        IWICBitmapDecoder *dec = NULL;
+        CHECKHR(IWICImagingFactory_CreateDecoderFromStream(fac, gs, NULL, 0, &dec), S_OK);
+        IWICBitmapFrameDecode *fr0 = NULL, *fr1 = NULL;
+        IWICPalette *rp = NULL;
+        WICColor rc[256]; UINT got = 0;
+        CHECKHR(IWICImagingFactory_CreatePalette(fac, &rp), S_OK);
+        CHECKHR(IWICBitmapDecoder_GetFrame(dec, 0, &fr0), S_OK);
+        CHECKHR(IWICBitmapFrameDecode_CopyPalette(fr0, rp), S_OK);
+        CHECKHR(IWICPalette_GetColors(rp, 2, rc, &got), S_OK);
+        CHECK(got == 2 && rc[0] == 0xffaa0000 && (rc[1] >> 24) == 0);
+        CHECKHR(IWICBitmapDecoder_GetFrame(dec, 1, &fr1), S_OK);
+        CHECKHR(IWICBitmapFrameDecode_CopyPalette(fr1, rp), S_OK);
+        CHECKHR(IWICPalette_GetColors(rp, 2, rc, &got), S_OK);
+        CHECK(got == 2 && rc[0] == 0xff102030 && rc[1] == 0xff405060);
+        IWICPalette_Release(rp);
+        IWICBitmapFrameDecode_Release(fr0);
+        IWICBitmapFrameDecode_Release(fr1);
+        IWICBitmapDecoder_Release(dec);
+        IStream_Release(gs);
+    }
+
+    /* M4: IMILBitmap::Lock returns IMILBitmapLock with 4-byte GetPixelFormat (no 12-byte stack overflow) */
+    {
+        IWICBitmap *bmp = NULL;
+        IMILBitmap_t *mil_bmp = NULL;
+        IMILBitmapLock_t *mil_lock = NULL;
+        IWICBitmapLock *wic_lock = NULL;
+        CHECKHR(IWICImagingFactory_CreateBitmap(fac, 2, 2, &GUID_WICPixelFormat24bppBGR, WICBitmapCacheOnDemand, &bmp), S_OK);
+        CHECKHR(IWICBitmap_QueryInterface(bmp, &IID_IMILBitmap_t, (void **)&mil_bmp), S_OK);
+        CHECKHR(mil_bmp->lpVtbl->Lock(mil_bmp, NULL, WICBitmapLockRead, &mil_lock), S_OK);
+        int guard[4] = { 0x5a5a5a5a, -1, 0x5a5a5a5a, 0x5a5a5a5a };
+        CHECKHR(mil_lock->lpVtbl->GetPixelFormat(mil_lock, &guard[1]), S_OK);
+        CHECK(guard[0] == 0x5a5a5a5a && guard[1] == 0x0c && guard[2] == 0x5a5a5a5a && guard[3] == 0x5a5a5a5a);
+        CHECKHR(mil_lock->lpVtbl->QueryInterface(mil_lock, &IID_IWICBitmapLock, (void **)&wic_lock), S_OK);
+        GUID gfmt = { 0 };
+        CHECKHR(IWICBitmapLock_GetPixelFormat(wic_lock, &gfmt), S_OK);
+        CHECK(IsEqualGUID(&gfmt, &GUID_WICPixelFormat24bppBGR));
+        IUnknown *lu1 = NULL, *lu2 = NULL;
+        CHECKHR(mil_lock->lpVtbl->QueryInterface(mil_lock, &IID_IUnknown, (void **)&lu1), S_OK);
+        CHECKHR(IWICBitmapLock_QueryInterface(wic_lock, &IID_IUnknown, (void **)&lu2), S_OK);
+        CHECK(lu1 == lu2);
+        IUnknown_Release(lu1);
+        IUnknown_Release(lu2);
+        IWICBitmapLock_Release(wic_lock);
+        mil_lock->lpVtbl->Release(mil_lock);
+        mil_bmp->lpVtbl->Release(mil_bmp);
+        IWICBitmap_Release(bmp);
+    }
+
+    /* M5 & L1: FrameEncode::WritePixels huge size overflow guard & SetResolution NaN rejection */
+    {
+        IStream *ts = mem_stream_of(NULL, 0);
+        IWICBitmapEncoder *enc = NULL;
+        IWICBitmapFrameEncode *fe = NULL;
+        WICPixelFormatGUID pf = GUID_WICPixelFormat32bppBGRA;
+        BYTE dummy[16] = { 0 };
+        CHECKHR(IWICImagingFactory_CreateEncoder(fac, &GUID_ContainerFormatTiff, NULL, &enc), S_OK);
+        CHECKHR(IWICBitmapEncoder_Initialize(enc, ts, WICBitmapEncoderNoCache), S_OK);
+        CHECKHR(IWICBitmapEncoder_CreateNewFrame(enc, &fe, NULL), S_OK);
+        CHECKHR(IWICBitmapFrameEncode_Initialize(fe, NULL), S_OK);
+        volatile double z = 0.0;
+        CHECKHR(IWICBitmapFrameEncode_SetResolution(fe, z / z, 96.0), E_INVALIDARG);
+        CHECKHR(IWICBitmapFrameEncode_SetResolution(fe, 1.0 / z, 96.0), E_INVALIDARG);
+        CHECKHR(IWICBitmapFrameEncode_SetSize(fe, 0x40000001u, 2), S_OK);
+        CHECKHR(IWICBitmapFrameEncode_SetPixelFormat(fe, &pf), S_OK);
+        CHECKHR(IWICBitmapFrameEncode_WritePixels(fe, 1, 16, sizeof(dummy), dummy), E_OUTOFMEMORY);
+        /* Also test 32-bit stride * h wrap (0x10000 * 4 * 0x10000 = 16 GiB) */
+        CHECKHR(IWICBitmapFrameEncode_SetSize(fe, 0x10000u, 0x10000u), S_OK);
+        CHECKHR(IWICBitmapFrameEncode_WritePixels(fe, 0, 0x40000u, 0, NULL), E_OUTOFMEMORY);
+        IWICBitmapFrameEncode_Release(fe);
+        IWICBitmapEncoder_Release(enc);
+        IStream_Release(ts);
+    }
+
+    /* M3: PNG iCCP zlib bomb (>4 MiB) must be rejected (GetColorContexts returns 0, not truncated profile) */
+    {
+        /* Build a ~28 KB fixed-Huffman zlib stream expanding to ~4.3 MiB of zeros */
+        size_t cap = 32768, zlen = 0;
+        BYTE *zbuf = (BYTE *)calloc(1, cap);
+        unsigned bitbuf = 0, bitcnt = 0;
+        zbuf[zlen++] = 0x78; zbuf[zlen++] = 0x01;
+        /* BFINAL=1 (1b), BTYPE=01 (2b) -> 0b011 = 3 */
+        bitbuf = 3u; bitcnt = 3;
+        /* Literal 0x00: 8-bit code 00110000 reversed = 00001100 = 0x0c */
+        bitbuf |= (0x0cu << bitcnt); bitcnt += 8;
+        while (bitcnt >= 8) { zbuf[zlen++] = (BYTE)(bitbuf & 0xffu); bitbuf >>= 8; bitcnt -= 8; }
+        /* Repeat (len=258 [code 285: 8-bit 11000101 rev = 0xa3], dist=1 [5-bit 00000]) 17000 times */
+        for (int r = 0; r < 17000; r++) {
+            bitbuf |= (0xa3u << bitcnt); bitcnt += 13;
+            while (bitcnt >= 8) { zbuf[zlen++] = (BYTE)(bitbuf & 0xffu); bitbuf >>= 8; bitcnt -= 8; }
+        }
+        /* EOB code 256 (7-bit 0000000) + flush + 4-byte adler32 (1) */
+        bitcnt += 7;
+        while (bitcnt >= 8) { zbuf[zlen++] = (BYTE)(bitbuf & 0xffu); bitbuf >>= 8; bitcnt -= 8; }
+        if (bitcnt) zbuf[zlen++] = (BYTE)(bitbuf & 0xffu);
+        zbuf[zlen++] = 0; zbuf[zlen++] = 0; zbuf[zlen++] = 0; zbuf[zlen++] = 1;
+
+        /* Wrap in minimal valid 1x1 8bppGray PNG with iCCP chunk ("p\0" + comp method 0 + zbuf) */
+        size_t iccp_len = 3 + zlen;
+        static const BYTE png_head[] = {
+            0x89,'P','N','G',0x0d,0x0a,0x1a,0x0a,
+            0,0,0,13,'I','H','D','R', 0,0,0,1, 0,0,0,1, 8,0,0,0,0, 0x3a,0x7e,0x9b,0x55
+        };
+        static const BYTE png_tail[] = {
+            0,0,0,10,'I','D','A','T', 0x78,0x9c,0x63,0x60,0x00,0x00,0x00,0x02,0x00,0x01, 0x48,0xaf,0xa4,0x71,
+            0,0,0,0,'I','E','N','D', 0xae,0x42,0x60,0x82
+        };
+        size_t png_sz = sizeof(png_head) + 12 + iccp_len + sizeof(png_tail);
+        BYTE *png = (BYTE *)calloc(1, png_sz);
+        size_t po = 0;
+        memcpy(png + po, png_head, sizeof(png_head)); po += sizeof(png_head);
+        png[po++] = (BYTE)(iccp_len >> 24); png[po++] = (BYTE)(iccp_len >> 16);
+        png[po++] = (BYTE)(iccp_len >> 8);  png[po++] = (BYTE)iccp_len;
+        memcpy(png + po, "iCCP", 4); po += 4;
+        png[po++] = 'p'; png[po++] = 0; png[po++] = 0;
+        memcpy(png + po, zbuf, zlen); po += zlen;
+        po += 4; /* CRC */
+        memcpy(png + po, png_tail, sizeof(png_tail)); po += sizeof(png_tail);
+
+        IStream *ps = mem_stream_of(png, po);
+        IWICBitmapDecoder *dec = NULL;
+        IWICBitmapFrameDecode *fr = NULL;
+        UINT cc_cnt = 99;
+        CHECKHR(IWICImagingFactory_CreateDecoderFromStream(fac, ps, NULL, 0, &dec), S_OK);
+        CHECKHR(IWICBitmapDecoder_GetFrame(dec, 0, &fr), S_OK);
+        CHECKHR(IWICBitmapFrameDecode_GetColorContexts(fr, 0, NULL, &cc_cnt), S_OK);
+        CHECK(cc_cnt == 0);
+        IWICBitmapFrameDecode_Release(fr);
+        IWICBitmapDecoder_Release(dec);
+        IStream_Release(ps);
+        free(png);
+        free(zbuf);
+    }
+
+    /* L3 & L4 & L5: wic_meta_reader has_clsid, QueryWriterFromBlockWriter live wiring, empty ColorContext */
+    {
+        /* L4: CreateQueryWriterFromBlockWriter propagates writes & removes to block writer */
+        TestBlockWriter *bw = (TestBlockWriter *)calloc(1, sizeof(*bw));
+        bw->iface.lpVtbl = &g_tbw_vtbl; bw->refs = 1; bw->container = GUID_ContainerFormatTiff;
+        IWICMetadataQueryWriter *qw = NULL;
+        CHECKHR(IWICComponentFactory_CreateQueryWriterFromBlockWriter(cf, &bw->iface, &qw), S_OK);
+        PROPVARIANT vin, vout;
+        PropVariantInit(&vin); vin.vt = VT_UI2; vin.uiVal = 3;
+        CHECKHR(IWICMetadataQueryWriter_SetMetadataByName(qw, L"/ifd/{ushort=274}", &vin), S_OK);
+        CHECK(bw->count == 1);
+        PropVariantInit(&vout);
+        CHECKHR(IWICMetadataQueryWriter_GetMetadataByName(qw, L"/ifd/{ushort=274}", &vout), S_OK);
+        CHECK(vout.vt == VT_UI2 && vout.uiVal == 3);
+        PropVariantClear(&vout);
+        CHECKHR(IWICMetadataQueryWriter_RemoveMetadataByName(qw, L"/ifd/{ushort=274}"), S_OK);
+        CHECKHR(IWICMetadataQueryWriter_GetMetadataByName(qw, L"/ifd/{ushort=274}", &vout), WINCODEC_ERR_PROPERTYNOTFOUND);
+        IWICMetadataQueryWriter_Release(qw);
+        IWICMetadataBlockWriter_Release(&bw->iface);
+
+        /* L3: Decoded TIFF frame metadata reader has valid CLSID / GetMetadataHandlerInfo */
+        IStream *ts = mem_stream_of(NULL, 0);
+        IWICBitmapEncoder *enc = NULL;
+        IWICBitmapFrameEncode *fe = NULL;
+        WICPixelFormatGUID pf = GUID_WICPixelFormat24bppBGR;
+        BYTE px[4] = { 1, 2, 3, 0 };
+        CHECKHR(IWICImagingFactory_CreateEncoder(fac, &GUID_ContainerFormatTiff, NULL, &enc), S_OK);
+        CHECKHR(IWICBitmapEncoder_Initialize(enc, ts, WICBitmapEncoderNoCache), S_OK);
+        CHECKHR(IWICBitmapEncoder_CreateNewFrame(enc, &fe, NULL), S_OK);
+        CHECKHR(IWICBitmapFrameEncode_Initialize(fe, NULL), S_OK);
+        CHECKHR(IWICBitmapFrameEncode_SetSize(fe, 1, 1), S_OK);
+        CHECKHR(IWICBitmapFrameEncode_SetPixelFormat(fe, &pf), S_OK);
+        CHECKHR(IWICBitmapFrameEncode_WritePixels(fe, 1, 4, 4, px), S_OK);
+        CHECKHR(IWICBitmapFrameEncode_Commit(fe), S_OK);
+        CHECKHR(IWICBitmapEncoder_Commit(enc), S_OK);
+        IWICBitmapFrameEncode_Release(fe);
+        IWICBitmapEncoder_Release(enc);
+        LARGE_INTEGER z0 = { { 0 } };
+        IStream_Seek(ts, z0, STREAM_SEEK_SET, NULL);
+        IWICBitmapDecoder *dec = NULL;
+        IWICBitmapFrameDecode *fr = NULL;
+        IWICMetadataBlockReader *br = NULL;
+        IWICMetadataReader *mr = NULL;
+        IWICMetadataHandlerInfo *hi = NULL;
+        CHECKHR(IWICImagingFactory_CreateDecoderFromStream(fac, ts, NULL, 0, &dec), S_OK);
+        CHECKHR(IWICBitmapDecoder_GetFrame(dec, 0, &fr), S_OK);
+        CHECKHR(IWICBitmapFrameDecode_QueryInterface(fr, &IID_IWICMetadataBlockReader, (void **)&br), S_OK);
+        CHECKHR(IWICMetadataBlockReader_GetReaderByIndex(br, 0, &mr), S_OK);
+        CHECKHR(IWICMetadataReader_GetMetadataHandlerInfo(mr, &hi), S_OK);
+        CHECK(hi != NULL);
+        if (hi) IWICMetadataHandlerInfo_Release(hi);
+        IWICMetadataReader_Release(mr);
+        IWICMetadataBlockReader_Release(br);
+        IWICBitmapFrameDecode_Release(fr);
+        IWICBitmapDecoder_Release(dec);
+        IStream_Release(ts);
+
+        /* L5: ColorContext empty profile GetProfileBytes */
+        IWICColorContext *cc = NULL;
+        BYTE dummy = 0, outbuf[4] = { 0 };
+        UINT actual = 99;
+        CHECKHR(IWICImagingFactory_CreateColorContext(fac, &cc), S_OK);
+        CHECKHR(IWICColorContext_InitializeFromMemory(cc, &dummy, 0), S_OK);
+        CHECKHR(IWICColorContext_GetProfileBytes(cc, sizeof(outbuf), outbuf, &actual), S_OK);
+        CHECK(actual == 0);
+        IWICColorContext_Release(cc);
+    }
+
+    IWICComponentFactory_Release(cf);
+}
+
 int main(void)
 {
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
@@ -499,6 +1224,7 @@ int main(void)
         test_metadata_handlers_and_component_info(fac);
         test_tiff_and_gif_encoders_and_querycap(fac);
         test_stream_png_ico_palette(fac);
+        test_rev603_regressions(fac);
         IWICImagingFactory_Release(fac);
     }
     CoUninitialize();
