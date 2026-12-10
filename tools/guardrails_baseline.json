@@ -1,11 +1,6 @@
 {
   "_comment": "Tracked pre-existing burn-down baseline on 1ade537b for guardrails checks 11-18. Remove entries as findings are fixed; `tools/audit_guardrails.py --no-obj --strict` reports stale entries.",
   "com-release-under-lock": {
-    "src/atl.cpp": [
-      "AxHostWindow::AttachControl",
-      "tt_AtlAxGetControl",
-      "tt_AtlAxGetHost"
-    ],
     "src/audio.cpp": [
       "AudioClient::GetService",
       "post_volume_event",
@@ -702,11 +697,6 @@
       "qi:InputProcessorProfilesImpl::QueryInterface",
       "qi:LangBarItemMgrImpl::QueryInterface",
       "qi:ThreadMgrImpl::QueryInterface"
-    ],
-    "src/netprofm.cpp": [
-      "qi:Container::QueryInterface",
-      "qi:CostManager::QueryInterface",
-      "qi:Manager::QueryInterface"
     ],
     "src/ole32_comcat.cpp": [
       "qi:CategoryMgr::QueryInterface",
