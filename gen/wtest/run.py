@@ -2,7 +2,7 @@
 """Run Wine's conformance tests (built by gen/wtest/build.sh) under a Titania build, or compare two results.
 
   run.py run --titania build/titania --arch x86_64 --out DIR [-j N] [--timeout S] [dll[:unit] ...]
-  run.py compare OLD.tsv NEW.tsv        prints only regressions and fixes, exit 1 on a regression
+  run.py compare OLD.tsv NEW.tsv        prints every status change and other regressions and fixes, exit 1 on a regression
   run.py selftest
 
 One process per test unit, as winetest does, each in its own bwrap sandbox: the host / is read-only, the real
@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 HERE = os.path.dirname(os.path.abspath(__file__))
 WTEST_OUT = os.environ.get('WTEST_OUT', os.path.expanduser('~/.cache/titania-wtest'))
 COLS = ['dll', 'unit', 'status', 'executed', 'failures', 'todo', 'skipped', 'seconds', 'note']
-RANK = {'ok': 0, 'fail': 1, 'crash': 2, 'timeout': 2, 'missing': 2}
+RANK = {'ok': 0, 'fail': 1, 'crash': 2, 'timeout': 3, 'missing': 4}    # all different: compare lists every status change
 
 # The summary of wine/test.h: "<pid>:<unit>:<elapsed> N tests executed (T marked as todo, [K as flaky, ]F failures), S skipped."
 SUMMARY = re.compile(r'^[0-9a-f]+:(\w+):\S* ?(\d+) tests executed \((\d+) marked as todo, (?:(\d+) as flaky, )?'
@@ -224,8 +224,8 @@ def load(path):
 
 def compare(old, new):
     """-> (regressions, fixes, other) as printable lines. A unit only NEW has is none of them. At equal status: fewer
-    failures is a fix; under 90 % of the checks executed is a regression (the unit bails out early); more failures
-    is one too, unless more checks ran (the unit gets further: other)."""
+    failures is a fix; a unit that still dies but elsewhere (its note changed) is other; under 90 % of the checks executed is a regression (the unit bails out early); more failures
+    is one too, unless more checks ran (the unit gets further: other). A change of status is always listed."""
     reg, fix, other = [], [], []
     for key in sorted(old):
         o, n = old[key], new.get(key)
@@ -238,6 +238,9 @@ def compare(old, new):
         line = '%s:%s  %s %d/%d -> %s %d/%d' % (key + (o['status'], fo, eo, n['status'], fn, en))
         if rn != ro:
             (reg if rn > ro else fix).append(line)
+        elif ro >= RANK['crash']:
+            if o['note'] != n['note']:
+                other.append('%s  (%s -> %s)' % (line, o['note'], n['note']))
         elif en < 0.9 * eo:
             reg.append(line + '  (fewer checks executed)')
         elif fn > fo:
@@ -249,7 +252,7 @@ def compare(old, new):
 
 def cmd_compare(args):
     reg, fix, other = compare(load(args.old), load(args.new))
-    for title, lines in (('REGRESSIONS', reg), ('FIXES', fix), ('MORE FAILURES IN MORE CHECKS', other)):
+    for title, lines in (('REGRESSIONS', reg), ('FIXES', fix), ('OTHER (more failures in more checks, dies elsewhere)', other)):
         print('%s (%d)' % (title, len(lines)))
         for l in lines:
             print('  ' + l)
@@ -271,17 +274,20 @@ def cmd_selftest(args):
     assert parse(ok.replace('0 failures', '300 failures'), 'rtl', False, 255)[:3] == ('fail', 5, 300)
     assert parse(ok.replace(' 5 tests', ' 0 tests'), 'rtl', False, 0)[5] == 'no checks'
     assert parse(NO_COMPOSITOR + '\n', 'rtl', False, 97) == ('crash', 0, 0, 0, 0, NO_COMPOSITOR)
-    row = lambda s, f, e=9: {'status': s, 'failures': str(f), 'executed': str(e)}
+    row = lambda s, f, e=9, note='': {'status': s, 'failures': str(f), 'executed': str(e), 'note': note}
     old = {('a', 'x'): row('ok', 0), ('a', 'y'): row('fail', 5), ('a', 'z'): row('crash', 0),
            ('a', 'gone'): row('ok', 0),
            ('a', 'early'): row('ok', 0, 500), ('a', 'further'): row('fail', 3, 10), ('a', 'worse'): row('fail', 3),
+           ('a', 'hangs'): row('crash', 0), ('a', 'later'): row('crash', 0, 0, '3 lines'), ('a', 'unhung'): row('timeout', 0),
            ('b', '-'): row('missing', 0, 0)}
     new = {('a', 'x'): row('timeout', 0), ('a', 'y'): row('fail', 2), ('a', 'z'): row('crash', 0),
            ('a', 'early'): row('ok', 0, 0), ('a', 'further'): row('fail', 5, 500), ('a', 'worse'): row('fail', 4),
+           ('a', 'hangs'): row('timeout', 0), ('a', 'later'): row('crash', 0, 0, '9 lines'), ('a', 'unhung'): row('crash', 0),
            ('a', 'new'): row('fail', 1)}
     reg, fix, other = compare(old, new)
-    assert [l.split()[0] for l in reg] == ['a:early', 'a:gone', 'a:worse', 'a:x'], reg
-    assert [l.split()[0] for l in fix] == ['a:y'] and [l.split()[0] for l in other] == ['a:further']
+    assert [l.split()[0] for l in reg] == ['a:early', 'a:gone', 'a:hangs', 'a:worse', 'a:x'], reg
+    assert [l.split()[0] for l in fix] == ['a:unhung', 'a:y'], fix
+    assert [l.split()[0] for l in other] == ['a:further', 'a:later'], other
     print('selftest ok')
 
 
