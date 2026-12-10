@@ -2043,9 +2043,15 @@ static void test_conformance_regressions(void)
             }
             /* empty pseudo-attribute name in <?xml ="1.0"?> is rejected cleanly */
             tgt = SysAllocString(L"xml"); dat = SysAllocString(L"=\"1.0\"");
+            CHECK(FAILED(IXMLDOMDocument2_createProcessingInstruction(d, tgt, dat, &pi)) && !pi);
+            SysFreeString(dat);
+            dat = SysAllocString(L"version=\"1.0\"");
             CHECK(IXMLDOMDocument2_createProcessingInstruction(d, tgt, dat, &pi) == S_OK && pi);
             SysFreeString(tgt); SysFreeString(dat);
             if (pi) {
+                BSTR bad_dat = SysAllocString(L"=\"1.0\"");
+                CHECK(IXMLDOMProcessingInstruction_put_data(pi, bad_dat) == S_OK);
+                SysFreeString(bad_dat);
                 IXMLDOMNamedNodeMap *map = NULL;
                 CHECK(IXMLDOMProcessingInstruction_get_attributes(pi, &map) == S_OK && map);
                 if (map) {
