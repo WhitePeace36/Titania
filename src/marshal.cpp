@@ -16,11 +16,16 @@
 #include "orpc.h"
 #include "com_server.h"
 #include <pthread.h>
+#include <string>
 #include <unistd.h>
 #include <vector>
 
-TT_GUID(IID_IMarshal_, 0x00000003, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
-TT_GUID(CLSID_StdMarshal_, 0x00000017, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IMarshal_,        0x00000003, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IMarshal2_m,      0x000001CF, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IClassFactory_m,  0x00000001, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IClientSecurity_m,0x0000013D, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IMultiQI_m,       0x00000020, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(CLSID_StdMarshal_,    0x00000017, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_InProcFreeMarshaler_, 0x0000033A, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 
 /* called on application objects: external linkage (CLAUDE.md, known gotchas) */
@@ -31,6 +36,21 @@ struct IMarshal_ : tt::IUnknown {
     virtual HRESULT WINAPI UnmarshalInterface(IStream_ *st, const GUID &iid, void **out) = 0;
     virtual HRESULT WINAPI ReleaseMarshalData(IStream_ *st) = 0;
     virtual HRESULT WINAPI DisconnectObject(DWORD reserved) = 0;
+};
+struct IClassFactory_m : tt::IUnknown {
+    virtual HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
+};
+struct IClientSecurity_m : tt::IUnknown {
+    virtual HRESULT WINAPI QueryBlanket(tt::IUnknown *pProxy, DWORD *pAuthnSvc, DWORD *pAuthzSvc, WCHAR **pServerPrincName,
+                                        DWORD *pAuthnLevel, DWORD *pImpLevel, void **pAuthInfo, DWORD *pCapabilities) = 0;
+    virtual HRESULT WINAPI SetBlanket(tt::IUnknown *pProxy, DWORD dwAuthnSvc, DWORD dwAuthzSvc, WCHAR *pServerPrincName,
+                                      DWORD dwAuthnLevel, DWORD dwImpLevel, void *pAuthInfo, DWORD dwCapabilities) = 0;
+    virtual HRESULT WINAPI CopyProxy(tt::IUnknown *pProxy, tt::IUnknown **ppCopy) = 0;
+};
+struct MULTI_QI_m { const GUID *pIID; tt::IUnknown *pItf; HRESULT hr; };
+struct IMultiQI_m : tt::IUnknown {
+    virtual HRESULT WINAPI QueryMultipleInterfaces(ULONG cMQIs, MULTI_QI_m *pMQIs) = 0;
 };
 
 namespace {
@@ -62,7 +82,7 @@ HRESULT write_all(IStream_ *st, const void *p, ULONG n)
 uint64_t tell(IStream_ *st) { uint64_t pos = 0; st->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos); return pos; }
 
 /* ---- the standard marshaller: interfaces in a process table ---- */
-struct Entry { uint64_t cookie; tt::IUnknown *itf; tt::IUnknown *identity; DWORD flags; int in_use = 0; bool removed = false; };
+struct Entry { uint64_t cookie; tt::IUnknown *itf; tt::IUnknown *identity; DWORD flags; long apt = -1; int in_use = 0; bool removed = false; };
 struct Pinner { uint64_t cookie; pthread_t tid; };
 pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t table_cv = PTHREAD_COND_INITIALIZER;
@@ -83,6 +103,8 @@ tt::IUnknown *identity_of(tt::IUnknown *u)
     id->Release();   /* only compared */
     return id;
 }
+
+HRESULT wrap_cross_apt_proxy(tt::IUnknown *itf, long src_apt, const GUID &iid, void **out);
 
 class StdMarshal final : public tt::Com<StdMarshal, IMarshal_> {
     tt::IUnknown *object_;   /* the marshalled object (null for an unmarshaller) */
@@ -107,7 +129,8 @@ public:
         if (!st) return E_INVALIDARG;
         tt::IUnknown *src = pv ? (tt::IUnknown *)pv : object_;
         if (!src) return E_INVALIDARG;
-        if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
+        long apt = tt_com_apartment();
+        if (apt < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
         if (cross_process(ctx)) {
             RemoteData d = { REMOTE_MAGIC, {} };
             HRESULT hr = orpc::export_itf(src, iid, 0, &d.ref);
@@ -126,7 +149,7 @@ public:
             tt::ScopedLock l(table_lock);
             d.cookie = next_cookie++;
             /* a weak table entry does not keep the object alive */
-            table.push_back({ d.cookie, itf, id, flags, 0, false });
+            table.push_back({ d.cookie, itf, id, flags, apt, 0, false });
         }
         if (flags & MSHLFLAGS_TABLEWEAK) itf->Release();
         hr = write_all(st, &d, sizeof d);
@@ -165,6 +188,7 @@ public:
         if (hr < 0) return hr;
         if (d.magic != STD_MAGIC || d.pid != (DWORD)getpid()) return CO_E_OBJNOTCONNECTED;
         tt::IUnknown *itf = nullptr;
+        long src_apt = -1;
         bool pinned = false;
         pthread_t self = pthread_self();
         {
@@ -172,6 +196,7 @@ public:
             for (size_t i = 0; i < table.size(); i++) {
                 if (table[i].cookie != d.cookie || table[i].removed) continue;
                 itf = table[i].itf;
+                src_apt = table[i].apt;
                 if (table[i].flags == MSHLFLAGS_NORMAL) {
                     /* Transfer the normal entry's existing reference directly: no AddRef needed under lock. */
                     table.erase(table.begin() + (long)i);
@@ -208,7 +233,7 @@ public:
             }
             if (drop) drop->Release();
         }
-        hr = itf->QueryInterface(iid, out);
+        hr = wrap_cross_apt_proxy(itf, src_apt, iid, out);
         itf->Release();
         return hr;
     }
@@ -249,6 +274,232 @@ public:
     }
     HRESULT WINAPI DisconnectObject(DWORD) override;
 };
+
+/* Cross-apartment in-process proxy manager exposing IUnknown, IClassFactory, IMarshal, IClientSecurity, IMultiQI */
+struct InprocProxyManager {
+    struct Unk final : tt::IUnknown {
+        InprocProxyManager *m;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return m->qi(iid, out); }
+        ULONG WINAPI AddRef() override { return m->addref(); }
+        ULONG WINAPI Release() override { return m->release(); }
+    } unk;
+    struct Cf final : IClassFactory_m {
+        InprocProxyManager *m;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return m->qi(iid, out); }
+        ULONG WINAPI AddRef() override { return m->addref(); }
+        ULONG WINAPI Release() override { return m->release(); }
+        HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
+        {
+            if (!m->cf_target) return E_NOINTERFACE;
+            return m->cf_target->CreateInstance(outer, iid, out);
+        }
+        HRESULT WINAPI LockServer(BOOL lock) override
+        {
+            if (!m->cf_target) return E_NOINTERFACE;
+            return m->cf_target->LockServer(lock);
+        }
+    } cf;
+    struct Marshal final : IMarshal_ {
+        InprocProxyManager *m;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return m->qi(iid, out); }
+        ULONG WINAPI AddRef() override { return m->addref(); }
+        ULONG WINAPI Release() override { return m->release(); }
+        HRESULT WINAPI GetUnmarshalClass(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, GUID *clsid) override
+        {
+            StdMarshal sm(m->target);
+            return sm.GetUnmarshalClass(iid, pv ? pv : m->target, ctx, pvctx, flags, clsid);
+        }
+        HRESULT WINAPI GetMarshalSizeMax(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size) override
+        {
+            StdMarshal sm(m->target);
+            return sm.GetMarshalSizeMax(iid, pv ? pv : m->target, ctx, pvctx, flags, size);
+        }
+        HRESULT WINAPI MarshalInterface(IStream_ *st, const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags) override
+        {
+            StdMarshal sm(m->target);
+            return sm.MarshalInterface(st, iid, pv ? pv : m->target, ctx, pvctx, flags);
+        }
+        HRESULT WINAPI UnmarshalInterface(IStream_ *st, const GUID &iid, void **out) override
+        {
+            StdMarshal sm(nullptr);
+            return sm.UnmarshalInterface(st, iid, out);
+        }
+        HRESULT WINAPI ReleaseMarshalData(IStream_ *st) override
+        {
+            StdMarshal sm(nullptr);
+            return sm.ReleaseMarshalData(st);
+        }
+        HRESULT WINAPI DisconnectObject(DWORD r) override
+        {
+            StdMarshal sm(m->target);
+            return sm.DisconnectObject(r);
+        }
+    } marshal;
+    struct CliSec final : IClientSecurity_m {
+        InprocProxyManager *m;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return m->qi(iid, out); }
+        ULONG WINAPI AddRef() override { return m->addref(); }
+        ULONG WINAPI Release() override { return m->release(); }
+        HRESULT WINAPI QueryBlanket(tt::IUnknown *pProxy, DWORD *pAuthnSvc, DWORD *pAuthzSvc, WCHAR **pServerPrincName,
+                                    DWORD *pAuthnLevel, DWORD *pImpLevel, void **pAuthInfo, DWORD *pCapabilities) override
+        {
+            if (!pProxy) return E_INVALIDARG;
+            if (m->is_local(pProxy)) return E_NOINTERFACE;
+            pthread_mutex_lock(&m->lock);
+            if (pAuthnSvc) *pAuthnSvc = m->authn_svc;
+            if (pAuthzSvc) *pAuthzSvc = m->authz_svc;
+            if (pAuthnLevel) *pAuthnLevel = m->authn_level;
+            if (pImpLevel) *pImpLevel = m->imp_level;
+            if (pAuthInfo) *pAuthInfo = nullptr;
+            if (pCapabilities) *pCapabilities = m->caps;
+            std::u16string princ = m->princ;
+            pthread_mutex_unlock(&m->lock);
+            if (pServerPrincName) {
+                auto alloc = (void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc");
+                size_t bytes = (princ.size() + 1) * sizeof(WCHAR);
+                WCHAR *buf = alloc ? (WCHAR *)alloc(bytes) : nullptr;
+                if (!buf) return E_OUTOFMEMORY;
+                memcpy(buf, princ.c_str(), bytes);
+                *pServerPrincName = buf;
+            }
+            return S_OK;
+        }
+        HRESULT WINAPI SetBlanket(tt::IUnknown *pProxy, DWORD dwAuthnSvc, DWORD dwAuthzSvc, WCHAR *pServerPrincName,
+                                  DWORD dwAuthnLevel, DWORD dwImpLevel, void *pAuthInfo, DWORD dwCapabilities) override
+        {
+            (void)pAuthInfo;
+            if (!pProxy) return E_INVALIDARG;
+            if (m->is_local(pProxy)) return E_NOINTERFACE;
+            if (dwAuthnSvc != 0 && dwAuthnSvc != 9 && dwAuthnSvc != 10 && dwAuthnSvc != 14 &&
+                dwAuthnSvc != 16 && dwAuthnSvc != 0xFFFFFFFFu)
+                return E_INVALIDARG;
+            pthread_mutex_lock(&m->lock);
+            if (dwAuthnSvc != 0xFFFFFFFFu) m->authn_svc = dwAuthnSvc;
+            if (dwAuthzSvc != 0xFFFFFFFFu) m->authz_svc = dwAuthzSvc;
+            if (dwAuthnLevel != 0) m->authn_level = dwAuthnLevel;
+            if (dwImpLevel != 0) m->imp_level = dwImpLevel;
+            if (dwCapabilities != 0xFFFFFFFFu) m->caps = dwCapabilities;
+            if (pServerPrincName && pServerPrincName != (WCHAR *)(intptr_t)-1)
+                m->princ.assign((const char16_t *)pServerPrincName);
+            pthread_mutex_unlock(&m->lock);
+            return S_OK;
+        }
+        HRESULT WINAPI CopyProxy(tt::IUnknown *pProxy, tt::IUnknown **ppCopy) override
+        {
+            if (!ppCopy) return E_POINTER;
+            *ppCopy = nullptr;
+            if (!pProxy) return E_INVALIDARG;
+            if (m->is_local(pProxy)) return E_NOINTERFACE;
+            m->target->AddRef();
+            auto *copy = new InprocProxyManager(m->target, m->cf_target != nullptr);
+            HRESULT hr = copy->qi(pProxy == &m->cf ? IID_IClassFactory_m : IID_IUnknown, (void **)ppCopy);
+            copy->release();
+            return hr;
+        }
+    } clisec;
+    struct Mqi final : IMultiQI_m {
+        InprocProxyManager *m;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return m->qi(iid, out); }
+        ULONG WINAPI AddRef() override { return m->addref(); }
+        ULONG WINAPI Release() override { return m->release(); }
+        HRESULT WINAPI QueryMultipleInterfaces(ULONG cMQIs, MULTI_QI_m *pMQIs) override
+        {
+            if (!cMQIs || !pMQIs) return E_INVALIDARG;
+            ULONG ok = 0;
+            for (ULONG i = 0; i < cMQIs; i++) {
+                pMQIs[i].pItf = nullptr;
+                if (!pMQIs[i].pIID || !tt_mem_readable(pMQIs[i].pIID, sizeof(GUID))) {
+                    pMQIs[i].hr = E_INVALIDARG;
+                    continue;
+                }
+                pMQIs[i].hr = m->qi(*pMQIs[i].pIID, (void **)&pMQIs[i].pItf);
+                if (pMQIs[i].hr >= 0) ok++;
+            }
+            return ok == cMQIs ? S_OK : (ok ? S_FALSE : E_NOINTERFACE);
+        }
+    } mqi;
+
+    tt::IUnknown *target;        /* owns 1 ref */
+    IClassFactory_m *cf_target;  /* non-owning alias of target when is_cf */
+    LONG refs = 1;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    DWORD authn_svc = 10 /* RPC_C_AUTHN_WINNT */, authz_svc = 0, authn_level = 2 /* CONNECT */, imp_level = 3 /* IMPERSONATE */, caps = 0;
+    std::u16string princ;
+
+    InprocProxyManager(tt::IUnknown *owned_target, bool is_cf)
+        : target(owned_target), cf_target(is_cf ? static_cast<IClassFactory_m *>(owned_target) : nullptr)
+    {
+        unk.m = this; cf.m = this; marshal.m = this; clisec.m = this; mqi.m = this;
+    }
+    ~InprocProxyManager()
+    {
+        if (target) target->Release();
+        pthread_mutex_destroy(&lock);
+    }
+    bool is_local(tt::IUnknown *p) const
+    {
+        return p == static_cast<const tt::IUnknown *>(&marshal) ||
+               p == static_cast<const tt::IUnknown *>(&clisec) ||
+               p == static_cast<const tt::IUnknown *>(&mqi);
+    }
+    ULONG addref() { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG release()
+    {
+        LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    HRESULT qi(const GUID &iid, void **out)
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p) return E_INVALIDARG;
+        if (*p == IID_IUnknown) { *out = &unk; addref(); return S_OK; }
+        if (*p == IID_IMarshal_ || *p == IID_IMarshal2_m) { *out = &marshal; addref(); return S_OK; }
+        if (*p == IID_IClientSecurity_m) { *out = &clisec; addref(); return S_OK; }
+        if (*p == IID_IMultiQI_m) { *out = &mqi; addref(); return S_OK; }
+        if (*p == IID_IClassFactory_m) {
+            IClassFactory_m *cur_cf = __atomic_load_n(&cf_target, __ATOMIC_ACQUIRE);
+            if (!cur_cf) {
+                IClassFactory_m *probe = nullptr;
+                HRESULT hr = target->QueryInterface(IID_IClassFactory_m, (void **)&probe);
+                if (hr < 0 || !probe) return hr < 0 ? hr : E_NOINTERFACE;
+                tt::IUnknown *drop = nullptr;
+                pthread_mutex_lock(&lock);
+                if (!cf_target) {
+                    drop = target;
+                    target = probe;
+                    __atomic_store_n(&cf_target, probe, __ATOMIC_RELEASE);
+                } else {
+                    drop = probe;
+                }
+                pthread_mutex_unlock(&lock);
+                if (drop) drop->Release();
+            }
+            *out = &cf;
+            addref();
+            return S_OK;
+        }
+        return target->QueryInterface(*p, out);
+    }
+};
+
+HRESULT wrap_cross_apt_proxy(tt::IUnknown *itf, long src_apt, const GUID &iid, void **out)
+{
+    long dst_apt = tt_com_apartment();
+    if (src_apt >= 0 && dst_apt >= 0 && src_apt != dst_apt &&
+        (iid == IID_IUnknown || iid == IID_IClassFactory_m)) {
+        tt::IUnknown *got = nullptr;
+        HRESULT hr = itf->QueryInterface(iid, (void **)&got);
+        if (hr < 0 || !got) return hr < 0 ? hr : E_NOINTERFACE;
+        auto *pm = new InprocProxyManager(got, iid == IID_IClassFactory_m);
+        hr = pm->qi(iid, out);
+        pm->release();
+        return hr;
+    }
+    return itf->QueryInterface(iid, out);
+}
 
 /* drops every table entry of the object (CoDisconnectObject, IMarshal::DisconnectObject) */
 void disconnect(tt::IUnknown *identity)
