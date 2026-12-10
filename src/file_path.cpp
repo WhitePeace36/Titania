@@ -359,6 +359,7 @@ static WINAPI BOOL u8_SetCurrentDirectory(LPCSTR p)
         char host[PATH_MAX];
         if (getcwd(host, sizeof host)) tt_cwd_set(full, host);
     }
+    if (r) tt_cwd_publish();
     return r;
 }
 static WINAPI BOOL tt_SetCurrentDirectoryW(LPCWSTR p) { char *a = tt_w2u(p, -1); BOOL r = u8_SetCurrentDirectory(a); free(a); return r; }

@@ -403,6 +403,59 @@ char *tt_cwd_get(void)
     return r ? r : tt_unix_to_win(cwd);
 }
 
+/* PEB->ProcessParameters->CurrentDirectory: DosPath is the Win32 current directory with its trailing backslash in a
+ * fixed MAX_PATH buffer, Handle an open handle of it (native code opens names relative to it). Runtimes that read
+ * the PEB instead of calling GetCurrentDirectory find it there (bug: the string was empty with a NULL Buffer).
+ * Called after each change of the current directory. The buffer is a process-heap block of MAX_PATH characters
+ * whose address stays the same, as on Windows; it is program-visible memory, not the host binary's .bss. A longer
+ * current directory (long paths) gets a larger block; the smaller one stays allocated, a reader may still hold it
+ * (at most seven doublings up to 32768 characters). */
+static pthread_mutex_t cwd_publish_lock = PTHREAD_MUTEX_INITIALIZER;   /* the whole publish: concurrent changes publish the state of the last one (tt_cwd_get takes cwd_lock itself) */
+static WCHAR *cwd_peb_buf;
+static size_t cwd_peb_chars;
+void tt_cwd_publish(void)
+{
+    RTL_USER_PROCESS_PARAMETERS *pp = tt_peb ? *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters) : NULL;
+    if (!pp) return;
+    HANDLE stale = NULL;
+    pthread_mutex_lock(&cwd_publish_lock);
+    char *cur = tt_cwd_get();
+    WCHAR *w = cur ? tt_u2w(cur, -1) : NULL;
+    free(cur);
+    size_t n = w ? tt_wcslen(w) : 0;
+    bool slash = n && w[n - 1] != '\\';
+    if (n + slash >= cwd_peb_chars && n + slash < 32767) {
+        size_t chars = cwd_peb_chars ? cwd_peb_chars : 260;
+        while (n + slash >= chars) chars *= 2;
+        if (WCHAR *b = (WCHAR *)tt_heap_alloc(chars * sizeof(WCHAR), true)) { cwd_peb_buf = b; cwd_peb_chars = chars; }
+    }
+    WCHAR *buf = cwd_peb_buf;
+    if (!w || !buf) {}
+    else if (n + slash >= cwd_peb_chars)   /* no memory for it: the PEB keeps naming the previous directory */
+        TT_TRACE("current directory of %zu characters: no PEB buffer for it\n", n);
+    else if (pp->CurrentDirectoryPath.Buffer != buf || pp->CurrentDirectoryPath.Length != (n + slash) * sizeof(WCHAR) ||
+             memcmp(buf, w, n * sizeof(WCHAR))) {
+        typedef WINAPI HANDLE (*create_fn)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+        create_fn create = (create_fn)tt_builtin_lookup("kernel32", "CreateFileW");
+        DWORD keep = tt_get_last_error();
+        /* FILE_LIST_DIRECTORY | SYNCHRONIZE, shared for reading and writing but not for deletion, as Windows holds it */
+        HANDLE h = create ? create(w, 0x00100001, 3, NULL, 3 /* OPEN_EXISTING */, 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS */, NULL) : NULL;
+        tt_set_last_error(keep);
+        if (h == (HANDLE)(LONG_PTR)-1) h = NULL;
+        memcpy(buf, w, n * sizeof(WCHAR));
+        if (slash) buf[n++] = '\\';
+        buf[n] = 0;
+        pp->CurrentDirectoryPath.Buffer = buf;
+        pp->CurrentDirectoryPath.MaximumLength = (USHORT)(cwd_peb_chars * sizeof(WCHAR) > 0xFFFE ? 0xFFFE : cwd_peb_chars * sizeof(WCHAR));
+        pp->CurrentDirectoryPath.Length = (USHORT)(n * sizeof(WCHAR));
+        stale = pp->CurrentDirectoryHandle;
+        pp->CurrentDirectoryHandle = h;
+    }
+    pthread_mutex_unlock(&cwd_publish_lock);
+    if (stale) tt_handle_close(stale);
+    free(w);
+}
+
 char *tt_win_to_unix(const char *win)
 {
     if (!win) return NULL;
@@ -1289,13 +1342,19 @@ static void split_command_line(const char *cl)
  * WTSQueryUserToken works in every session-0 process (LocalSystem's SeTcbPrivilege). */
 const char *tt_service_name;
 bool tt_session0;
+/* either order with peb_init(): it writes tt_session_id() itself */
+void tt_session0_enter(void)
+{
+    tt_session0 = true;
+    if (tt_peb) { ULONG id = 0; memcpy(tt_peb + PEB_SessionId, &id, sizeof id); }
+}
 static void service_marker(void)
 {
     free((void *)tt_service_name);
     char *v = tt_env_get("TITANIA_SERVICE");
     tt_service_name = v && *v ? v : nullptr;
     if (!tt_service_name) free(v);
-    else tt_session0 = true;
+    else tt_session0_enter();
     tt_env_set("TITANIA_SERVICE", nullptr);
     unsetenv("TITANIA_SERVICE");
 }

@@ -590,7 +590,7 @@ static WINAPI NTSTATUS tt_NtAlpcQueryInformation(HANDLE port_h, ULONG info_class
         if (ret_len) memcpy(ret_len, &need, sizeof need);
         if (len < need) return ST_INFO_LENGTH_MISMATCH;
         ALPC_SERVER_SESSION_INFORMATION_ ssi{};
-        ssi.SessionId = 1;
+        ssi.SessionId = tt_session_id();
         ssi.ProcessId = (ULONG)(uintptr_t)current_cid().UniqueProcess;
         memcpy(info, &ssi, sizeof ssi);
         return ST_OK;

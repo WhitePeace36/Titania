@@ -757,7 +757,7 @@ static WINAPI LONG tt_LsaGetLogonSessionData(const LsaLuid *luid, SecLogonSessio
     set_u16(d->LogonDomain, off_d, wd.c_str(), ld);
     set_u16(d->AuthenticationPackage, off_p, wp.c_str(), lp);
     d->LogonType = is_user ? 2u /* Interactive */ : 0u /* UndefinedLogonType */;
-    d->Session = is_user ? (tt_session0 ? 0u : 1u) : 0u;
+    d->Session = is_user ? (tt_session_id()) : 0u;
     d->Sid = blk + off_sid;
     memcpy(d->Sid, sid.b, sid.len);
     int64_t lt = session_logon_filetime();
@@ -1187,11 +1187,11 @@ std::vector<ProcEntry> collect_linux_procs(DWORD session_filter, bool ex)
         if (pid == self_pid && !self_win_name.empty()) pe.name = self_win_name;
         if (pe.name.empty()) continue;
 
-        if (pid == self_pid) pe.session_id = tt_session0 ? 0u : 1u;
+        if (pid == self_pid) pe.session_id = tt_session_id();
         else pe.session_id = (uid == getuid()) ? 1u : 0u;
 
         if (session_filter != 0xFFFFFFFEu /* WTS_ANY_SESSION */) {
-            DWORD want = (session_filter == 0xFFFFFFFFu) ? (tt_session0 ? 0u : 1u) : session_filter;
+            DWORD want = (session_filter == 0xFFFFFFFFu) ? (tt_session_id()) : session_filter;
             if (pe.session_id != want) continue;
         }
 

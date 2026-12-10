@@ -1400,7 +1400,15 @@ static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
     if (i) tt_handle_set_flags(h, 1, 1);
     return h;
 }
-static WINAPI BOOL tt_ProcessIdToSessionId(DWORD pid, DWORD *s) { (void)pid; if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } *s = 1; return TRUE; }
+/* A PID nobody has fails (review 583 B5); another process is in the console session. */
+static WINAPI BOOL tt_ProcessIdToSessionId(DWORD pid, DWORD *s)
+{
+    extern bool tt_pid_alive(pid_t pid);   /* hbroker.cpp */
+    bool self = pid == (DWORD)getpid();
+    if (!s || (!self && !tt_pid_alive((pid_t)pid))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *s = self ? tt_session_id() : 1;
+    return TRUE;
+}
 static WINAPI BOOL tt_AllocateLocallyUniqueId(void *luid) { if (!luid) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } static uint64_t next = 0x1000; uint64_t v = __atomic_add_fetch(&next, 1, __ATOMIC_RELAXED); memcpy(luid, &v, 8); return TRUE; }
 /* the psapi functions (K32* and the plain names) live in kernel32_ext.cpp */
 typedef unsigned (WINAPI *beginthread_fn)(void *);

@@ -279,6 +279,14 @@ static void peb_init(void)
     *(USHORT *)(tt_peb + PEB_OSBuildNumber) = TT_WIN_BUILD;
     *(ULONG *)(tt_peb + PEB_OSPlatformId) = 2;
     *(ULONG *)(tt_peb + PEB_NumberOfProcessors) = (ULONG)tt_ncpus();
+    *(ULONG *)(tt_peb + PEB_SessionId) = tt_session_id();   /* tt_session0_enter() updates it when session 0 is found later */
+    /* TlsBitmap / TlsExpansionBitmap: programs (and debuggers) read the allocated TLS indexes from the PEB. The two
+     * RTL_BITMAP headers are ntdll data on Windows; here they sit in the tail of the PEB page reserved for them (PEB_TlsBitmapHeaders). */
+    tt_peb_bitmap *bm = (tt_peb_bitmap *)(tt_peb + PEB_TlsBitmapHeaders);
+    bm[0] = { TLS_MINIMUM_AVAILABLE, (ULONG *)(tt_peb + PEB_TlsBitmapBits) };
+    bm[1] = { TLS_EXPANSION_SLOTS, (ULONG *)(tt_peb + PEB_TlsExpansionBitmapBits) };
+    *(void **)(tt_peb + PEB_TlsBitmap) = &bm[0];
+    *(void **)(tt_peb + PEB_TlsExpansionBitmap) = &bm[1];
     tt_loader_publish_lock();
     tt_apiset_map_init();
     *(HANDLE *)(tt_peb + PEB_ProcessHeap) = tt_get_process_heap();
@@ -427,6 +435,7 @@ static void process_params_fill(void)
     pp->ImagePathName.Length = (USHORT)(tt_wcslen(ip) * 2);
     pp->ImagePathName.MaximumLength = pp->ImagePathName.Length + 2;
     pp->StdInput = tt_std_handle(0); pp->StdOutput = tt_std_handle(1); pp->StdError = tt_std_handle(2);
+    tt_cwd_publish();
     peb_env_sync();
 }
 
@@ -1029,6 +1038,7 @@ static void *thread_trampoline(void *p)
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* its Winsock pin table (and what an unwind left in it) */
     { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }   /* its pending device waits (xusb.cpp) */
     { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }   /* user32: message queue, raw input scratch */
+    { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }   /* NtRegisterThreadTerminatePort: LPC_CLIENT_DIED */
     thread_list_remove(t);
     /* no SuspendThread/TerminateThread stop from here on: a thread that counts as ended must really end, or
      * its memory would never be freed. A suspender waiting for it gives up when it sees it finished, which

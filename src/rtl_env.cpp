@@ -1,7 +1,7 @@
 /*
- * ntdll's environment blocks (tests/rtl.c test_env): a block is "NAME=value\0...\0\0" in memory
- * from NtAllocateVirtualMemory (RtlDestroyEnvironment frees it with NtFreeVirtualMemory, as on
- * Windows). A NULL block means the process environment (kernel32's: Get/SetEnvironmentVariableW).
+ * ntdll's environment blocks (tests/rtl.c test_env): a block is "NAME=value\0...\0\0" on the process
+ * heap, as on Windows since Vista (programs take HeapSize of a block and HeapReAlloc it; RtlDestroyEnvironment
+ * is RtlFreeHeap). A NULL block means the process environment (kernel32's: Get/SetEnvironmentVariableW).
  *
  *   RtlCreateEnvironment, RtlDestroyEnvironment, RtlSetCurrentEnvironment,
  *   RtlQueryEnvironmentVariable(_U), RtlSetEnvironmentVariable,
@@ -27,11 +27,7 @@ struct KeepLastError { DWORD e; KeepLastError() : e(tt_get_last_error()) {} ~Kee
 typedef std::u16string ustring;
 WCHAR up(WCHAR c)
 {
-    if (c < 0x80) return c >= 'a' && c <= 'z' ? (WCHAR)(c - 32) : c;
-    if (c >= 0xD800 && c <= 0xDFFF) return c;
-    WCHAR r = c;
-    tt_nls_case(nullptr, true, &c, 1, &r, 1);
-    return r;
+    return tt_upcase16(c);
 }
 bool name_eq(const char16_t *a, const char16_t *b, size_t n) { for (size_t i = 0; i < n; i++) if (up((WCHAR)a[i]) != up((WCHAR)b[i])) return false; return true; }
 size_t blen(const char16_t *s) { size_t n = 0; while (s[n]) n++; return n; }
@@ -57,14 +53,14 @@ bool find(const WCHAR *env, const char16_t *name, size_t n, ustring &value)
         if (e.size() > n && e[n] == u'=' && name_eq(e.data(), name, n)) { value = e.substr(n + 1); return true; }
     return false;
 }
-/* a block in fresh virtual memory: NULL when out of memory */
+/* a block on the process heap: NULL when out of memory */
 WCHAR *alloc_block(const std::vector<ustring> &es)
 {
     size_t chars = 1;
     for (const ustring &e : es) chars += e.size() + 1;
     if (es.empty()) chars = 2;
-    void *base = NULL; SIZE_T size = chars * 2;
-    if (tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &base, 0, &size, 0x3000 /* MEM_COMMIT | MEM_RESERVE */, 4 /* PAGE_READWRITE */)) return NULL;
+    void *base = tt_heap_alloc(chars * 2, false);
+    if (!base) return NULL;
     char16_t *p = (char16_t *)base;
     for (const ustring &e : es) { memcpy(p, e.data(), e.size() * 2); p += e.size(); *p++ = 0; }
     *p++ = 0;
@@ -73,8 +69,8 @@ WCHAR *alloc_block(const std::vector<ustring> &es)
 }
 NTSTATUS free_block(WCHAR *env)
 {
-    void *base = env; SIZE_T size = 0;
-    return tt_nt_free_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &base, &size, 0x8000 /* MEM_RELEASE */);
+    if (env) tt_heap_free(env);
+    return ST_SUCCESS;
 }
 /* %NAME% replaced by its value; unknown names and an unfinished % stay as they are */
 ustring expand(const WCHAR *env, const char16_t *s, size_t n)
@@ -103,8 +99,13 @@ static WINAPI NTSTATUS tt_RtlCreateEnvironment(BOOLEAN inherit, WCHAR **env)
 }
 static WINAPI NTSTATUS tt_RtlDestroyEnvironment(WCHAR *env) { return free_block(env); }
 
-/* the process environment becomes a copy of env (which is freed: the process owns it now);
- * old: a block with the previous environment, for the caller to destroy */
+/* the process environment becomes a copy of env; old: a block with the previous environment, for the caller
+ * to destroy. On Windows env itself becomes the process's block and stays valid, and callers go on reading it
+ * (bug: it was freed here, a crash in the caller), so it stays until the next set, which is when Windows hands
+ * it back through old or frees it: at most one adopted block is outstanding.
+ * shortcut: the PEB's Environment is a copy, not env itself; upgrade when PEB blocks live on the process heap. */
+static pthread_mutex_t adopted_lock = PTHREAD_MUTEX_INITIALIZER;
+static WCHAR *adopted;
 static WINAPI NTSTATUS tt_RtlSetCurrentEnvironment(WCHAR *env, WCHAR **old)
 {
     if (!env) return ST_INVALID_PARAMETER;
@@ -125,7 +126,11 @@ static WINAPI NTSTATUS tt_RtlSetCurrentEnvironment(WCHAR *env, WCHAR **old)
         if (old) { free_block(*old); *old = NULL; }
         return ST_NO_MEMORY;
     }
-    free_block(env);
+    pthread_mutex_lock(&adopted_lock);
+    WCHAR *last = adopted;
+    adopted = env;
+    pthread_mutex_unlock(&adopted_lock);
+    if (last != env) free_block(last);
     return ST_SUCCESS;
 }
 

@@ -1015,14 +1015,14 @@ static BOOL pipe_pid(HANDLE h, ULONG *pid, bool want_client)
 }
 static WINAPI BOOL tt_GetNamedPipeClientProcessId(HANDLE h, ULONG *pid) { return pipe_pid(h, pid, true); }
 static WINAPI BOOL tt_GetNamedPipeServerProcessId(HANDLE h, ULONG *pid) { return pipe_pid(h, pid, false); }
-static WINAPI BOOL tt_GetNamedPipeClientSessionId(HANDLE h, ULONG *id) { ULONG pid; if (!pipe_pid(h, &pid, true)) return FALSE; *id = 1; return TRUE; }   /* one session */
+static WINAPI BOOL tt_GetNamedPipeClientSessionId(HANDLE h, ULONG *id) { ULONG pid; if (!pipe_pid(h, &pid, true)) return FALSE; *id = pid == (ULONG)getpid() ? tt_session_id() : 1; return TRUE; }   /* another process: the console session */
 /* no buffer: the server function fails with ERROR_INSUFFICIENT_BUFFER, the client function faults (both as Windows) */
 static WINAPI BOOL tt_GetNamedPipeServerSessionId(HANDLE h, ULONG *id)
 {
     ULONG pid;
     if (!pipe_pid(h, &pid, false)) return FALSE;
     if (!id) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    *id = 1;
+    *id = pid == (ULONG)getpid() ? tt_session_id() : 1;
     return TRUE;
 }
 static WINAPI BOOL tt_GetNamedPipeClientComputerNameW(HANDLE h, WCHAR *name, ULONG size)

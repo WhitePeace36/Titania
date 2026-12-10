@@ -724,7 +724,7 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
         }
         return TRUE;
     }
-    case 12: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = 1; return TRUE; }       /* TokenSessionId */
+    case 12: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = tk->session1 ? 1 : tt_session_id(); return TRUE; }       /* TokenSessionId: a session-0 process's console-session token says 1 */
     case 17: { DWORD *v = (DWORD *)reserve(o, 8, 4); if (v) { v[0] = 0x3e7; v[1] = 0; } return TRUE; }   /* TokenOrigin */
     case 18: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = tk->elevated ? 2 : 3; return TRUE; }   /* TokenElevationType: Full / Limited (an admin under UAC) */
     case 19: {   /* TokenLinkedToken: the other half of the split token, at SecurityIdentification; a primary token for a
@@ -764,7 +764,7 @@ static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD l
     if (tk.fail()) return FALSE;
     /* the DWORD classes programs ask most (elevation checks), without token_info's frame */
     if (cls == 18 || cls == 20 || cls == 8 || cls == 12) {
-        DWORD v = cls == 18 ? (tk->elevated ? 2 : 3) : cls == 20 ? tk->elevated : cls == 8 ? (tk->kind >> 8 & 0xFF) : 1;
+        DWORD v = cls == 18 ? (tk->elevated ? 2 : 3) : cls == 20 ? tk->elevated : cls == 8 ? (tk->kind >> 8 & 0xFF) : tk->session1 ? 1 : tt_session_id();
         if (ret) *ret = 4;
         if (!info || len < 4) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         *(DWORD *)info = v;

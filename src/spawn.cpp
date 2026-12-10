@@ -466,7 +466,7 @@ void tt_spawn_child_init(void)
         (uint64_t)tt_spawn_info->token_off + tt_spawn_info->token_size <= tt_spawn_info->size)
         tt_token_adopt((const uint8_t *)m + tt_spawn_info->token_off, tt_spawn_info->token_size, false);
     if (tt_spawn_info->flags & TT_SPAWN_CTRL_C_OFF) tt_ctrl_c_set_ignored(true);
-    if (tt_spawn_info->flags & TT_SPAWN_SESSION0) tt_session0 = true;
+    if (tt_spawn_info->flags & TT_SPAWN_SESSION0) tt_session0_enter();
     need_crt_fds = tt_spawn_info->size >= sizeof(tt_spawn_shared) && tt_spawn_info->reserved2_size;
 
     TT_TRACE("started by CreateProcess: %u inherited handles\n", tt_spawn_info->inherit_count);

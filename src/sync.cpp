@@ -4267,12 +4267,21 @@ static WINAPI void tt_InitOnceInitialize(INIT_ONCE *once) { once->Ptr = NULL; }
 static uint8_t tls_used[TLS_MINIMUM_AVAILABLE + TLS_EXPANSION_SLOTS];
 static pthread_mutex_t tls_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* the PEB's TlsBitmapBits / TlsExpansionBitmapBits mirror tls_used (tls_lock held) */
+static void tls_peb_bit(DWORD i, bool set)
+{
+    if (!tt_peb) return;
+    ULONG *bits = (ULONG *)(tt_peb + (i < TLS_MINIMUM_AVAILABLE ? PEB_TlsBitmapBits : PEB_TlsExpansionBitmapBits));
+    if (i >= TLS_MINIMUM_AVAILABLE) i -= TLS_MINIMUM_AVAILABLE;
+    if (set) bits[i / 32] |= 1u << (i % 32); else bits[i / 32] &= ~(1u << (i % 32));
+}
 static WINAPI DWORD tt_TlsAlloc(void)
 {
     pthread_mutex_lock(&tls_lock);
     for (DWORD i = 0; i < sizeof tls_used; i++)
         if (!tls_used[i]) {
             tls_used[i] = 1;
+            tls_peb_bit(i, true);
             pthread_mutex_unlock(&tls_lock);
             /* new slots start out zero in every thread */
             pthread_mutex_lock(&tt_threads_lock);
@@ -4292,7 +4301,7 @@ static WINAPI BOOL tt_TlsFree(DWORD i)
 {
     pthread_mutex_lock(&tls_lock);
     bool ok = i < sizeof tls_used && tls_used[i];
-    if (ok) tls_used[i] = 0;
+    if (ok) { tls_used[i] = 0; tls_peb_bit(i, false); }
     pthread_mutex_unlock(&tls_lock);
     if (!ok) tt_set_last_error(ERROR_INVALID_PARAMETER);
     return ok;
