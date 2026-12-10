@@ -171,6 +171,7 @@ template <class C> const C *parse_spec(const C *p, spec &s, uint64_t o, bool &ok
 template <class C> struct out_buf {
     std::basic_string<C> s;
     bool fault = false;   /* O_SAFE_PTRS: an unreadable string or unwritable %n pointer (STATUS_ACCESS_VIOLATION) */
+    bool encoding_err = false;
     void put(C c, size_t n = 1) { s.append(n, c); }
     void put_ascii(const char *a, size_t n) { for (size_t i = 0; i < n; i++) s.push_back((C)(unsigned char)a[i]); }
     void put_ascii(const std::string &a) { put_ascii(a.data(), a.size()); }
@@ -557,6 +558,11 @@ template <class C> bool fmt_string(out_buf<C> &o, const spec &s, const void *ptr
                 size_t n = 0;
                 if (have_probed_n) n = probed_n;
                 else while (n < limit && w[n]) n++;
+                if (crt_ctype_cp(nullptr) == 0) {
+                    for (size_t i = 0; i < n; i++) {
+                        if (w[i] > 0x7f) { o.encoding_err = true; return false; }
+                    }
+                }
                 body = from_wide<C>(w, n);
             } else {
                 const char *a = (const char *)ptr;
@@ -575,7 +581,12 @@ template <class C> void fmt_char(out_buf<C> &o, const spec &s, uint32_t v, uint6
 {
     bool wide = wants_wide<C>(s, opt);
     std::basic_string<C> body;
-    if (wide) { WCHAR w = (WCHAR)v; body = sizeof(C) == 2 ? std::basic_string<C>(1, (C)w) : from_wide<C>(&w, 1); }
+    if (wide) {
+        WCHAR w = (WCHAR)v;
+        if constexpr (sizeof(C) == 2) body = std::basic_string<C>(1, (C)w);
+        else if (crt_ctype_cp(nullptr) == 0 && w > 0x7f) body.clear();
+        else body = from_wide<C>(&w, 1);
+    }
     else { unsigned char b = (unsigned char)v; body = sizeof(C) == 1 ? std::basic_string<C>(1, (C)b) : std::basic_string<C>(1, (C)b); }
     spec t = s; t.prec = -1;
     emit_padded(o, t, std::basic_string<C>(), body, s.zero && !s.minus);
@@ -680,7 +691,11 @@ template <class C> bool format(out_buf<C> &o, const C *fmt, const uint8_t *ap, u
 template <class C> static bool run(std::basic_string<C> &out, const C *fmt, const void *args, uint64_t opt, void *loc)
 {
     out_buf<C> o;
-    if (!format(o, fmt, (const uint8_t *)args, opt, loc)) { tt_crt_invalid_parameter(); set_errno(EINVAL_); return false; }
+    if (!format(o, fmt, (const uint8_t *)args, opt, loc)) {
+        if (o.encoding_err) set_errno(42 /* EILSEQ */);
+        else { tt_crt_invalid_parameter(); set_errno(EINVAL_); }
+        return false;
+    }
     out.swap(o.s);
     return true;
 }

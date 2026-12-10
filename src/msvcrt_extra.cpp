@@ -678,8 +678,24 @@ static CDECL size_t tt__mbstrlen_l(const char *s, void *loc)
     return n;
 }
 static CDECL size_t tt__mbstrlen(const char *s) { return tt__mbstrlen_l(s, nullptr); }
-/* the CRT heap is the process heap (malloc, HeapAlloc and LocalAlloc memory mix) */
-static CDECL intptr_t tt__get_heap_handle(void) { return (intptr_t)k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")(); }
+/* CRT private heap handle (distinct from GetProcessHeap() as on Windows) */
+static CDECL intptr_t tt__get_heap_handle(void)
+{
+    static HANDLE crt_heap = nullptr;
+    HANDLE h = __atomic_load_n(&crt_heap, __ATOMIC_ACQUIRE);
+    if (!h) {
+        HANDLE nh = k32<HANDLE (WINAPI *)(DWORD, SIZE_T, SIZE_T)>("HeapCreate")(0, 0, 0);
+        if (!nh) return (intptr_t)k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")();
+        HANDLE expect = nullptr;
+        if (__atomic_compare_exchange_n(&crt_heap, &expect, nh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            h = nh;
+        } else {
+            k32<BOOL (WINAPI *)(HANDLE)>("HeapDestroy")(nh);
+            h = expect;
+        }
+    }
+    return (intptr_t)h;
+}
 static CDECL void *tt__lfind(const void *key, const void *base, unsigned *num, unsigned width, int (CDECL *cmp)(const void *, const void *))
 {
     if (!key || !num || !cmp || (*num && !base) || !width) return invalid(EINVAL_), nullptr;

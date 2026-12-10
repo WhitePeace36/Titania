@@ -367,11 +367,14 @@ static CDECL CALLER_POPS_RESULT_PTR ms_dcomplex tt_cexp(ms_dcomplex z)
     if (isinf(x)) {
         if (x < 0.0) {
             if (isfinite(y)) { out.r = copysign(0.0, cos(y)); out.i = copysign(0.0, sin(y)); }
-            else { out.r = 0.0; out.i = 0.0; }
+            else { out.r = 0.0; out.i = (isinf(y) && signbit(y)) ? -0.0 : 0.0; }
         } else {
             if (y == 0.0) { out.r = HUGE_VAL; out.i = y; }
             else if (isfinite(y)) { out.r = HUGE_VAL * cos(y); out.i = HUGE_VAL * sin(y); }
-            else { out.r = HUGE_VAL; out.i = NAN; }
+            else {
+                if (isinf(y)) errno = EDOM;
+                out.r = HUGE_VAL; out.i = NAN;
+            }
         }
         return out;
     }
@@ -380,11 +383,29 @@ static CDECL CALLER_POPS_RESULT_PTR ms_dcomplex tt_cexp(ms_dcomplex z)
         out.i = (y == 0.0) ? y : NAN;
         return out;
     }
-    if (!isfinite(y)) { out.r = NAN; out.i = NAN; return out; }
+    if (!isfinite(y)) {
+        if (isinf(y)) errno = EDOM;
+        out.r = NAN; out.i = NAN;
+        return out;
+    }
+    if (y == 0.0) {
+        double e = exp(x);
+        if (isinf(e)) errno = ERANGE;
+        out.r = e; out.i = y;
+        return out;
+    }
+    if (x > 700.0) {
+        long double el = expl((long double)x);
+        double cy = cos(y), sy = sin(y);
+        out.r = (double)(el * (long double)cy);
+        out.i = (double)(el * (long double)sy);
+        if (isinf(out.r) || isinf(out.i)) errno = ERANGE;
+        return out;
+    }
     double e = exp(x);
-    if (y == 0.0) { out.r = e; out.i = y; return out; }
     out.r = e * cos(y);
     out.i = e * sin(y);
+    if (isinf(out.r) || isinf(out.i)) errno = ERANGE;
     return out;
 }
 

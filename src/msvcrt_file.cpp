@@ -546,7 +546,8 @@ extern "C" int tt_crt_stat_path(const WCHAR *path, ms_stat64 *m, bool ucrt)
     size_t n = 0; while (path[n]) n++;
     while (n && path[n - 1] == ' ') n--;
     if (n == 2 && path[1] == ':') { errno = ENOENT; return -1; }
-    if (!ucrt && n >= 2 && path[n - 2] != ':' && (path[n - 1] == '\\' || path[n - 1] == '/')) { errno = ENOENT; return -1; }
+    bool has_trail = n >= 2 && path[n - 2] != ':' && (path[n - 1] == '\\' || path[n - 1] == '/');
+    if (!ucrt && has_trail) { errno = ENOENT; return -1; }
     WCHAR *p = (WCHAR *)malloc((n + 1) * sizeof(WCHAR));
     memcpy(p, path, n * sizeof(WCHAR)); p[n] = 0;
     struct { DWORD attrs; DWORD ftc[2], fta[2], ftw[2]; DWORD size_hi, size_lo; } fa;
@@ -554,10 +555,11 @@ extern "C" int tt_crt_stat_path(const WCHAR *path, ms_stat64 *m, bool ucrt)
     static gfaex_t gfaex = (gfaex_t)tt_builtin_lookup("kernel32", "GetFileAttributesExW");
     BOOL ok = gfaex(p, 0 /* GetFileExInfoStandard */, &fa);
     if (!ok) { free(p); errno = ENOENT; return -1; }
+    bool dir = (fa.attrs & 0x10) != 0;
+    if (has_trail && !dir) { free(p); errno = ENOENT; return -1; }
     memset(m, 0, sizeof *m);
     WCHAR d = p[0] >= 'a' && p[0] <= 'z' ? (WCHAR)(p[0] - 32) : p[0];
     m->st_dev = m->st_rdev = (n >= 2 && p[1] == ':' && d >= 'A' && d <= 'Z') ? (uint32_t)(d - 'A') : tt__getdrive() - 1;
-    bool dir = fa.attrs & 0x10;
     m->st_mode = win_mode(dir ? 0x4000 : 0x8000, fa.attrs & 0x01, dir || exec_ext(p, n));
     m->st_nlink = 1;
     m->st_size = dir ? 0 : (int64_t)(((uint64_t)fa.size_hi << 32) | fa.size_lo);

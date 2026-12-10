@@ -203,6 +203,22 @@ bool td_readable(const type_info_ *t)
  * time (dynamic_cast stays at ~20 ns instead of ~45 with every read guarded). A module unloaded while
  * its vftables are cached is not detected. */
 const void *rtti_validated[256];                  /* vftables whose RTTI walk was read safely (one word each: no torn pairs) */
+#ifdef __x86_64__
+static ULONG_PTR col_base(const void *cp, const col_t *c)
+{
+    if (c->signature) return (ULONG_PTR)cp - c->self;
+    typedef void *(WINAPI *rtlpctfh_t)(void *, void **);
+    static rtlpctfh_t fn;
+    rtlpctfh_t f = __atomic_load_n(&fn, __ATOMIC_ACQUIRE);
+    if (!f) {
+        f = (rtlpctfh_t)tt_builtin_lookup("ntdll", "RtlPcToFileHeader");
+        __atomic_store_n(&fn, f, __ATOMIC_RELEASE);
+    }
+    void *base = nullptr;
+    if (f && f((void *)cp, &base) && base) return (ULONG_PTR)base;
+    return (ULONG_PTR)cp - c->self;
+}
+#endif
 bool validate_vftable(const void *vt, const col_t **colp)
 {
     const void *cp; col_t c;
@@ -213,7 +229,7 @@ bool validate_vftable(const void *vt, const col_t **colp)
     if (!peek(cp, &c)) return false;
     hierarchy_t h;
 #ifdef __x86_64__
-    ULONG_PTR base = (ULONG_PTR)cp - c.self;
+    ULONG_PTR base = col_base(cp, &c);
     if (!td_readable(R<type_info_>(base, c.type_descriptor)) || !peek(R<hierarchy_t>(base, c.hierarchy), &h)) return false;
     const UINT *bases = R<UINT>(base, h.bases);
 #else
@@ -248,7 +264,7 @@ const col_t *locator_checked(const void *vfptr_at)
 const type_info_ *col_type(const col_t *c)
 {
 #ifdef __x86_64__
-    return R<type_info_>((ULONG_PTR)c - c->self, c->type_descriptor);
+    return R<type_info_>(col_base(c, c), c->type_descriptor);
 #else
     return c->type_descriptor;
 #endif
@@ -295,7 +311,7 @@ WINAPI void *rt_dynamic_cast(void *obj, int vfdelta, const type_info_ *src, cons
     if (!c) NONRTTI(nullptr);
     char *complete = vfp - c->offset;
 #ifdef __x86_64__
-    ULONG_PTR base = (ULONG_PTR)c - c->self;
+    ULONG_PTR base = col_base(c, c);
     const hierarchy_t *h = R<hierarchy_t>(base, c->hierarchy);
     const UINT *bases = R<UINT>(base, h->bases);
     for (UINT i = 0; i < h->count; i++) {
@@ -340,31 +356,62 @@ static CDECL void *tt___RTDynamicCast(void *o, int d, const type_info_ *s, const
 #endif
 
 /* ---- type_info ---- */
+struct ti_slist_node {
+    void *next;
+#ifdef __x86_64__
+    void *pad; /* SLIST_ENTRY is 16 bytes on x64 */
+#endif
+    char name[1];
+};
 static CDECL const char *tt___std_type_info_name(type_info_data *d, void *list)
 {
     if (!d) return nullptr;
     char *cur = __atomic_load_n(&d->undecorated, __ATOMIC_ACQUIRE);
     if (cur) return cur;
     std::string n = undecorate_type(d->decorated);
+    if (list) {
+        auto crt_malloc = (void *(CDECL *)(size_t))tt_builtin_lookup("msvcrt", "malloc");
+        auto crt_free = (void (CDECL *)(void *))tt_builtin_lookup("msvcrt", "free");
+        auto slist_push = (void *(WINAPI *)(void *, void *))tt_builtin_lookup("ntdll", "RtlInterlockedPushEntrySList");
+        if (!crt_malloc || !crt_free) return nullptr;
+        size_t sz = offsetof(ti_slist_node, name) + n.size() + 1;
+        auto *node = (ti_slist_node *)crt_malloc(sz);
+        if (!node) return nullptr;
+        node->next = nullptr;
+#ifdef __x86_64__
+        node->pad = nullptr;
+#endif
+        memcpy(node->name, n.c_str(), n.size() + 1);
+        char *expected = nullptr;
+        char *nptr = node->name;
+        if (!__atomic_compare_exchange_n(&d->undecorated, &expected, nptr, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            crt_free(node);
+            return expected;
+        }
+        if (slist_push) slist_push(list, node);
+        return nptr;
+    }
     char *s = (char *)tt_heap_alloc(n.size() + 1, false);
     if (!s) return nullptr;
     memcpy(s, n.c_str(), n.size() + 1);
     char *expected = nullptr;
     if (!__atomic_compare_exchange_n(&d->undecorated, &expected, s, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { tt_heap_free(s); return expected; }
     std::lock_guard<std::mutex> l(names_lock);
-    name_cache.push_back({ list, d, s });
+    name_cache.push_back({ nullptr, d, s });
     return s;
 }
 static CDECL void tt___std_type_info_destroy_list(void *list)
 {
-    std::lock_guard<std::mutex> l(names_lock);
-    for (size_t i = 0; i < name_cache.size();)
-        if (name_cache[i].list == list) {
-            char *expected = name_cache[i].name;                           /* the type_info forgets the name it no longer owns */
-            __atomic_compare_exchange_n(&name_cache[i].owner->undecorated, &expected, (char *)nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
-            tt_heap_free(name_cache[i].name);
-            name_cache.erase(name_cache.begin() + (long)i);
-        } else i++;
+    if (!list) return;
+    auto slist_flush = (void *(WINAPI *)(void *))tt_builtin_lookup("ntdll", "RtlInterlockedFlushSList");
+    auto crt_free = (void (CDECL *)(void *))tt_builtin_lookup("msvcrt", "free");
+    if (!slist_flush || !crt_free) return;
+    void *entry = slist_flush(list);
+    while (entry) {
+        void *next = *(void **)entry;
+        crt_free(entry);
+        entry = next;
+    }
 }
 static CDECL int tt___std_type_info_compare(const type_info_data *a, const type_info_data *b)
 {
@@ -385,12 +432,906 @@ static CDECL size_t tt___std_type_info_hash(const type_info_data *d)
 #endif
     return (size_t)h;
 }
-/* __unDName for type names; other symbols come back undecorated as given */
+/* ---- Full MSVC C++ symbol undecorator (__unDName / __unDNameEx) ---- */
+namespace {
+constexpr unsigned UNDF_NO_LEADING_UNDERSCORES = 0x0001;
+constexpr unsigned UNDF_NO_MS_KEYWORDS         = 0x0002;
+constexpr unsigned UNDF_NO_FUNCTION_RETURNS    = 0x0004;
+constexpr unsigned UNDF_NO_ALLOCATION_LANGUAGE = 0x0010;
+constexpr unsigned UNDF_NO_MS_THISTYPE         = 0x0020;
+constexpr unsigned UNDF_NO_CV_THISTYPE         = 0x0040;
+constexpr unsigned UNDF_NO_THISTYPE            = 0x0060;
+constexpr unsigned UNDF_NO_ACCESS_SPECIFIERS   = 0x0080;
+constexpr unsigned UNDF_NO_MEMBER_TYPE         = 0x0200;
+constexpr unsigned UNDF_NAME_ONLY              = 0x1000;
+constexpr unsigned UNDF_NO_ARGUMENTS           = 0x2000;
+
+struct DType {
+    std::string left, right;
+    std::string format(const std::string &inner = std::string()) const
+    {
+        if (inner.empty()) return left + right;
+        std::string r = left;
+        if (!r.empty() && r.back() != ' ' && r.back() != '(' && inner.front() != ' ' && inner.front() != ')' && inner.front() != '[')
+            r += ' ';
+        r += inner;
+        r += right;
+        return r;
+    }
+};
+
+struct MsvcDemangler {
+    const char *p;
+    unsigned flags;
+    int depth = 0;
+    bool ok = true;
+    std::vector<std::string> names;
+    std::vector<std::string> types;
+
+    std::string fail() { ok = false; return {}; }
+    DType fail_t() { ok = false; return {}; }
+
+    std::string kw(const char *s) const
+    {
+        if (flags & UNDF_NO_MS_KEYWORDS) return {};
+        if ((flags & UNDF_NO_LEADING_UNDERSCORES) && s[0] == '_' && s[1] == '_') return s + 2;
+        return s;
+    }
+    static void add_space(std::string &s, const std::string &tok)
+    {
+        if (tok.empty()) return;
+        if (!s.empty() && s.back() != ' ' && s.back() != '(' && tok.front() != ' ') s += ' ';
+        s += tok;
+    }
+    std::string call_conv(char c) const
+    {
+        if (flags & (UNDF_NO_MS_KEYWORDS | UNDF_NO_ALLOCATION_LANGUAGE)) return {};
+        switch (c) {
+        case 'A': case 'B': return kw("__cdecl");
+        case 'C': case 'D': return kw("__pascal");
+        case 'E': case 'F': return kw("__thiscall");
+        case 'G': case 'H': return kw("__stdcall");
+        case 'I': case 'J': return kw("__fastcall");
+        case 'M': case 'N': return kw("__clrcall");
+        case 'Q': case 'R': return kw("__vectorcall");
+        default: return {};
+        }
+    }
+    static bool valid_cc(char c)
+    {
+        return (c >= 'A' && c <= 'J') || c == 'M' || c == 'N' || c == 'Q' || c == 'R';
+    }
+    std::string parse_number(bool &neg)
+    {
+        neg = false;
+        if (*p == '?') { neg = true; p++; }
+        if (*p >= '0' && *p <= '9') {
+            int v = (*p++ - '0') + 1;
+            return (neg ? "-" : "") + std::to_string(v);
+        }
+        uint64_t val = 0;
+        if (*p < 'A' || *p > 'P') return fail();
+        while (*p >= 'A' && *p <= 'P') {
+            val = (val << 4) | (uint64_t)(*p++ - 'A');
+        }
+        if (*p != '@') return fail();
+        p++;
+        return (neg ? "-" : "") + std::to_string(val);
+    }
+    std::string parse_uint()
+    {
+        bool neg = false;
+        return parse_number(neg);
+    }
+    std::string identifier()
+    {
+        const char *s = p;
+        while (*p && *p != '@') {
+            if (*p == '.') return fail();
+            p++;
+        }
+        if (*p != '@' || p == s) return fail();
+        std::string r(s, (size_t)(p - s));
+        p++;
+        return r;
+    }
+    const char *op_name(bool under, char c) const
+    {
+        if (!under) {
+            switch (c) {
+            case '2': return "operator new";
+            case '3': return "operator delete";
+            case '4': return "operator=";
+            case '5': return "operator>>";
+            case '6': return "operator<<";
+            case '7': return "operator!";
+            case '8': return "operator==";
+            case '9': return "operator!=";
+            case 'A': return "operator[]";
+            case 'C': return "operator->";
+            case 'D': return "operator*";
+            case 'E': return "operator++";
+            case 'F': return "operator--";
+            case 'G': return "operator-";
+            case 'H': return "operator+";
+            case 'I': return "operator&";
+            case 'J': return "operator->*";
+            case 'K': return "operator/";
+            case 'L': return "operator%";
+            case 'M': return "operator<";
+            case 'N': return "operator<=";
+            case 'O': return "operator>";
+            case 'P': return "operator>=";
+            case 'Q': return "operator,";
+            case 'R': return "operator()";
+            case 'S': return "operator~";
+            case 'T': return "operator^";
+            case 'U': return "operator|";
+            case 'V': return "operator&&";
+            case 'W': return "operator||";
+            case 'X': return "operator*=";
+            case 'Y': return "operator+=";
+            case 'Z': return "operator-=";
+            default: return nullptr;
+            }
+        }
+        switch (c) {
+        case '0': return "operator/=";
+        case '1': return "operator%=";
+        case '2': return "operator>>=";
+        case '3': return "operator<<=";
+        case '4': return "operator&=";
+        case '5': return "operator|=";
+        case '6': return "operator^=";
+        case '7': return "`vftable'";
+        case '8': return "`vbtable'";
+        case '9': return "`vcall'";
+        case 'A': return "`typeof'";
+        case 'B': return "`local static guard'";
+        case 'C': return "`string'";
+        case 'D': return "`vbase destructor'";
+        case 'E': return "`vector deleting destructor'";
+        case 'F': return "`default constructor closure'";
+        case 'G': return "`scalar deleting destructor'";
+        case 'H': return "`vector constructor iterator'";
+        case 'I': return "`vector destructor iterator'";
+        case 'J': return "`vector vbase constructor iterator'";
+        case 'K': return "`virtual displacement map'";
+        case 'L': return "`eh vector constructor iterator'";
+        case 'M': return "`eh vector destructor iterator'";
+        case 'N': return "`eh vector vbase constructor iterator'";
+        case 'O': return "`copy constructor closure'";
+        case 'S': return "`local vftable'";
+        case 'T': return "`local vftable constructor closure'";
+        case 'U': return "operator new[]";
+        case 'V': return "operator delete[]";
+        default: return nullptr;
+        }
+    }
+    struct Quals {
+        bool c = false, v = false, ptr64 = false, unaligned = false, restrict_ = false;
+        int ref = 0; /* 0 none, 1 &, 2 && */
+    };
+    bool parse_ext_and_cv(Quals &q, bool allow_ref = false)
+    {
+        while (*p == 'E' || *p == 'F' || *p == 'I' || (allow_ref && (*p == 'G' || *p == 'H'))) {
+            if (*p == 'E') q.ptr64 = true;
+            else if (*p == 'F') q.unaligned = true;
+            else if (*p == 'I') q.restrict_ = true;
+            else if (*p == 'G') q.ref = 1;
+            else if (*p == 'H') q.ref = 2;
+            p++;
+        }
+        if (*p == 'A' || *p == 'B' || *p == 'C' || *p == 'D') {
+            char cv = *p++;
+            q.c = (cv == 'B' || cv == 'D');
+            q.v = (cv == 'C' || cv == 'D');
+            return true;
+        }
+        return false;
+    }
+    std::string fmt_cv(bool c, bool v) const
+    {
+        std::string r;
+        if (c) r += "const";
+        if (v) add_space(r, "volatile");
+        return r;
+    }
+    std::string fmt_this_quals(const Quals &q) const
+    {
+        if ((flags & UNDF_NO_THISTYPE) == UNDF_NO_THISTYPE) return {};
+        std::string r;
+        if (!(flags & UNDF_NO_CV_THISTYPE)) {
+            if (q.c) r += "const ";
+            if (q.v) r += "volatile ";
+        }
+        if (!(flags & UNDF_NO_MS_THISTYPE)) {
+            std::string u = q.unaligned ? kw("__unaligned") : std::string();
+            if (!u.empty()) r += u + " ";
+            std::string p64 = q.ptr64 ? kw("__ptr64") : std::string();
+            if (!p64.empty()) {
+                if (q.ref) {
+                    if (r.empty()) r += " ";
+                    r += p64;
+                } else {
+                    if (r.empty() || r.back() != ' ') r += " ";
+                    r += p64;
+                }
+            }
+        }
+        if (q.ref == 1) r += "& ";
+        else if (q.ref == 2) r += "&& ";
+        return r;
+    }
+    std::string parse_template(bool record_name, bool allow_eof = false, bool *is_ctor_out = nullptr, bool *is_dtor_out = nullptr, bool *is_conv_out = nullptr, std::string *conv_targs = nullptr)
+    {
+        if (depth >= 32) return fail();
+        MsvcDemangler sub{ p, flags, depth + 1 };
+        std::string base;
+        bool is_ctor = false, is_dtor = false, is_conv = false;
+        if (sub.p[0] == '?') {
+            sub.p++;
+            char c = *sub.p++;
+            if (c == '0') { is_ctor = true; base = "`ctor'"; }
+            else if (c == '1') { is_dtor = true; base = "`dtor'"; }
+            else if (c == 'B') { is_conv = true; base = "operator"; }
+            else if (c == '_') {
+                char c2 = *sub.p++;
+                const char *nm = sub.op_name(true, c2);
+                if (!nm) return fail();
+                base = nm;
+            } else {
+                const char *nm = sub.op_name(false, c);
+                if (!nm) return fail();
+                base = nm;
+            }
+        } else {
+            base = sub.identifier();
+            if (!sub.ok) return fail();
+            if (sub.names.size() < 10) sub.names.push_back(base);
+        }
+        std::string args;
+        while (*sub.p && *sub.p != '@') {
+            if (sub.p[0] == '$' && sub.p[1] == '$' && sub.p[2] == 'V') { sub.p += 3; continue; }
+            std::string a;
+            if (sub.p[0] == '$' && sub.p[1] == '0') {
+                sub.p += 2;
+                bool neg = false;
+                a = sub.parse_number(neg);
+            } else if (sub.p[0] == '$' && sub.p[1] == 'D') {
+                sub.p += 2;
+                bool neg = false;
+                a = "`template-parameter" + sub.parse_number(neg) + "'";
+            } else if (sub.p[0] == '?' && sub.p[1] >= 'A' && sub.p[1] <= 'P') {
+                sub.p++;
+                bool neg = false;
+                a = "`template-parameter-" + sub.parse_number(neg) + "'";
+            } else if (sub.p[0] == '$' && sub.p[1] == '1') {
+                sub.p += 2;
+                if (*sub.p == '?') {
+                    MsvcDemangler sym{ sub.p, flags, depth + 1 };
+                    a = "&" + sym.demangle_symbol_inner();
+                    if (!sym.ok) return fail();
+                    sub.p = sym.p;
+                } else return fail();
+            } else if (sub.p[0] == '$' && sub.p[1] == '$' && sub.p[2] == 'B') {
+                sub.p += 3;
+                a = sub.parse_datatype(false).format();
+            } else {
+                a = sub.parse_datatype(false).format();
+            }
+            if (!sub.ok) return fail();
+            if (!args.empty()) args += ',';
+            args += a;
+        }
+        if (*sub.p == '@') { p = sub.p + 1; }
+        else if (allow_eof && *sub.p == '\0') { p = sub.p; }
+        else return fail();
+        if (is_ctor_out) *is_ctor_out = is_ctor;
+        if (is_dtor_out) *is_dtor_out = is_dtor;
+        if (is_conv_out) *is_conv_out = is_conv;
+        std::string tail = "<" + args + (!args.empty() && args.back() == '>' ? " >" : ">");
+        if (is_conv && conv_targs) *conv_targs = tail;
+        std::string r = base + tail;
+        if (record_name && names.size() < 10) names.push_back(r);
+        return r;
+    }
+    std::string parse_fragment()
+    {
+        if (depth >= 32) return fail();
+        if (*p >= '0' && *p <= '9') {
+            size_t idx = (size_t)(*p++ - '0');
+            return idx < names.size() ? names[idx] : fail();
+        }
+        if (p[0] == '?' && p[1] == '$') {
+            p += 2;
+            return parse_template(true);
+        }
+        if (p[0] == '?' && p[1] == 'A' && p[2] == '0' && p[3] == 'x') {
+            p += 2;
+            (void)identifier();
+            if (!ok) return fail();
+            std::string r = "`anonymous namespace'";
+            if (names.size() < 10) names.push_back(r);
+            return r;
+        }
+        if (p[0] == '?' && p[1] == '?') {
+            /* local function scope: ??<mangled_func>@ */
+            p++;
+            MsvcDemangler sub{ p, flags & ~UNDF_NO_ARGUMENTS, depth + 1 };
+            std::string fn = sub.demangle_symbol_inner();
+            if (!sub.ok) return fail();
+            p = sub.p;
+            return "`" + fn + "'";
+        }
+        if (p[0] == '?' && p[1] >= '0' && p[1] <= '9') {
+            p++;
+            bool neg = false;
+            std::string n = parse_number(neg);
+            if (!ok) return fail();
+            return "`" + n + "'";
+        }
+        if (p[0] == '?' && p[1] >= 'A' && p[1] <= 'P') {
+            p++;
+            bool neg = false;
+            std::string n = parse_number(neg);
+            if (!ok) return fail();
+            return "`" + n + "'";
+        }
+        std::string id = identifier();
+        if (ok && names.size() < 10) names.push_back(id);
+        return id;
+    }
+    std::string parse_scope(std::string *first_part = nullptr)
+    {
+        std::vector<std::string> parts;
+        while (*p && *p != '@') {
+            parts.push_back(parse_fragment());
+            if (!ok) return fail();
+        }
+        if (*p != '@') return fail();
+        p++;
+        if (first_part && !parts.empty()) *first_part = parts[0];
+        std::string r;
+        for (size_t i = parts.size(); i-- > 0; ) {
+            if (!r.empty()) r += "::";
+            r += parts[i];
+        }
+        return r;
+    }
+    std::string parse_arglist()
+    {
+        if (*p == 'X') { p++; return "void"; }
+        if (*p == 'Z') { p++; return "..."; }
+        std::string args;
+        while (*p && *p != '@' && *p != 'Z') {
+            std::string a;
+            if (*p >= '0' && *p <= '9') {
+                size_t idx = (size_t)(*p++ - '0');
+                if (idx >= types.size()) return fail();
+                a = types[idx];
+            } else {
+                const char *start = p;
+                a = parse_datatype(false).format();
+                if (!ok) return fail();
+                /* non-primitive types (> 1 char, excluding _W etc. primitives) are cached */
+                size_t consumed = (size_t)(p - start);
+                if (consumed > 1 && !(consumed == 2 && start[0] == '_') && types.size() < 10)
+                    types.push_back(a);
+            }
+            if (!args.empty()) args += ',';
+            args += a;
+        }
+        if (*p == '@') { p++; }
+        else if (*p == 'Z') { p++; if (!args.empty()) args += ','; args += "..."; }
+        else return fail();
+        return args;
+    }
+    DType parse_ptr_or_ref(char kind)
+    {
+        /* kind: 'P' ptr, 'Q' const ptr, 'R' vol ptr, 'S' cv ptr, 'A' ref, 'B' vol ref, 'q' rvalue ref */
+        bool outer_c = (kind == 'Q' || kind == 'S');
+        bool outer_v = (kind == 'R' || kind == 'S' || kind == 'B');
+        bool is_ref = (kind == 'A' || kind == 'B' || kind == 'q');
+        std::string sym = (kind == 'q') ? "&&" : (is_ref ? "&" : "*");
+
+        Quals q;
+        while (*p == 'E' || *p == 'F' || *p == 'I') {
+            if (*p == 'E') q.ptr64 = true;
+            else if (*p == 'F') q.unaligned = true;
+            else if (*p == 'I') q.restrict_ = true;
+            p++;
+        }
+        /* C++/CLI ^ / % */
+        if (p[0] == '$' && p[1] == 'A') {
+            p += 2;
+            sym = is_ref ? "%" : "^";
+            while (*p == 'E' || *p == 'F' || *p == 'I') {
+                if (*p == 'E') q.ptr64 = true;
+                else if (*p == 'F') q.unaligned = true;
+                else if (*p == 'I') q.restrict_ = true;
+                p++;
+            }
+        }
+        /* Function pointer: P6... */
+        if (*p == '6') {
+            p++;
+            if (!valid_cc(*p)) return fail_t();
+            std::string cc = call_conv(*p++);
+            DType ret = (*p == '@') ? (p++, DType{ "", "" }) : parse_datatype(false);
+            if (!ok) return fail_t();
+            std::string args = parse_arglist();
+            if (!ok) return fail_t();
+            if (*p == 'Z') p++;
+            std::string decl = cc + sym;
+            if (q.ptr64) add_space(decl, kw("__ptr64"));
+            if (outer_c) decl += "const";
+            if (outer_v) add_space(decl, "volatile");
+            if (q.restrict_) add_space(decl, kw("__restrict"));
+            std::string l = ret.left;
+            if (!l.empty() && l.back() != ' ') l += ' ';
+            l += "(" + decl;
+            std::string r = ")(" + args + ")" + ret.right;
+            return { l, r };
+        }
+        /* Member function pointer: P8<scope>@<cv><cc><ret><args>Z */
+        if (*p == '8') {
+            p++;
+            std::string cls = parse_scope();
+            if (!ok) return fail_t();
+            Quals mq;
+            if (!parse_ext_and_cv(mq, true)) return fail_t();
+            if (!valid_cc(*p)) return fail_t();
+            std::string cc = call_conv(*p++);
+            DType ret = (*p == '@') ? (p++, DType{ "", "" }) : parse_datatype(false);
+            if (!ok) return fail_t();
+            std::string args = parse_arglist();
+            if (!ok) return fail_t();
+            if (*p == 'Z') p++;
+            std::string mdecl = cc;
+            add_space(mdecl, cls + "::" + sym);
+            if (q.ptr64) add_space(mdecl, kw("__ptr64"));
+            if (outer_c) add_space(mdecl, "const");
+            if (outer_v) add_space(mdecl, "volatile");
+            std::string l = ret.left;
+            if (!l.empty() && l.back() != ' ') l += ' ';
+            l += "(" + mdecl;
+            std::string r = ")(" + args + ")" + fmt_this_quals(mq) + ret.right;
+            return { l, r };
+        }
+        /* Pointer to data member: PQ/PR/PS/PT <scope>@<type> */
+        if (*p == 'Q' || *p == 'R' || *p == 'S' || *p == 'T') {
+            char mcv = *p++;
+            bool mc = (mcv == 'R' || mcv == 'T');
+            bool mv = (mcv == 'S' || mcv == 'T');
+            std::string cls = parse_scope();
+            if (!ok) return fail_t();
+            DType base = parse_datatype(false);
+            if (!ok) return fail_t();
+            std::string left = base.left;
+            if (mc) add_space(left, "const");
+            if (mv) add_space(left, "volatile");
+            add_space(left, cls + "::" + sym);
+            if (q.ptr64) add_space(left, kw("__ptr64"));
+            if (outer_c && kind != 'R') add_space(left, "const");
+            if (outer_v && kind != 'R') add_space(left, "volatile");
+            return { left, base.right };
+        }
+        /* Pointee CV + optional array 'Y' */
+        bool pc = false, pv = false;
+        if (*p == 'A' || *p == 'B' || *p == 'C' || *p == 'D') {
+            char cv = *p++;
+            pc = (cv == 'B' || cv == 'D');
+            pv = (cv == 'C' || cv == 'D');
+        } else {
+            return fail_t();
+        }
+        if (*p == 'Y') {
+            /* Pointer to array: Y<ndims><dim0>...<elem> */
+            p++;
+            std::string nd_s = parse_uint();
+            if (!ok) return fail_t();
+            int nd = atoi(nd_s.c_str());
+            if (nd < 0 || nd > 16) return fail_t();
+            std::string dims;
+            for (int i = 0; i < nd; i++) {
+                std::string d = parse_uint();
+                if (!ok) return fail_t();
+                dims += "[" + d + "]";
+            }
+            DType elem = parse_datatype(false);
+            if (!ok) return fail_t();
+            std::string left = elem.left;
+            if (pc) add_space(left, "const");
+            if (pv) add_space(left, "volatile");
+            if (!left.empty() && left.back() != ' ') left += ' ';
+            std::string decl = sym;
+            if (q.ptr64) add_space(decl, kw("__ptr64"));
+            if (outer_c) add_space(decl, "const");
+            if (outer_v) add_space(decl, "volatile");
+            if (q.restrict_) add_space(decl, kw("__restrict"));
+            if (elem.right.empty()) {
+                return { left + "(" + decl, ")" + dims };
+            }
+            return { elem.left + "(" + decl, ")" + dims + elem.right };
+        }
+        char next_ch = *p;
+        bool next_is_ptr = (next_ch == 'P' || next_ch == 'Q' || next_ch == 'R' || next_ch == 'S');
+        DType base = parse_datatype(false);
+        if (!ok) return fail_t();
+        std::string decl;
+        if (q.unaligned) add_space(decl, kw("__unaligned"));
+        if (base.right.empty()) {
+            std::string left = base.left;
+            if (pc && !(next_is_ptr && (next_ch == 'Q' || next_ch == 'S'))) add_space(left, "const");
+            if (pv && !(next_is_ptr && (next_ch == 'R' || next_ch == 'S'))) add_space(left, "volatile");
+            add_space(left, decl);
+            add_space(left, sym);
+            if (q.ptr64) add_space(left, kw("__ptr64"));
+            if (outer_c) add_space(left, "const");
+            if (outer_v) add_space(left, "volatile");
+            if (q.restrict_) add_space(left, kw("__restrict"));
+            return { left, "" };
+        }
+        add_space(decl, sym);
+        if (q.ptr64) add_space(decl, kw("__ptr64"));
+        if (outer_c) add_space(decl, "const");
+        if (outer_v) add_space(decl, "volatile");
+        if (q.restrict_) add_space(decl, kw("__restrict"));
+        if (!base.left.empty() && base.left.back() == '*') {
+            return { base.left + decl, base.right };
+        }
+        return { base.left + "(" + decl, ")" + base.right };
+    }
+    DType parse_datatype(bool allow_cv_prefix)
+    {
+        if (depth >= 32) return fail_t();
+        if (p[0] == '$' && p[1] == '$') {
+            if (p[2] == 'Q') { p += 3; return parse_ptr_or_ref('q'); }
+            if (p[2] == 'T') { p += 3; return { "std::nullptr_t", "" }; }
+            if (p[2] == 'C') {
+                p += 3;
+                Quals q;
+                if (!parse_ext_and_cv(q, false)) return fail_t();
+                DType b = parse_datatype(false);
+                if (!ok) return fail_t();
+                if (q.c) add_space(b.left, "const");
+                if (q.v) add_space(b.left, "volatile");
+                return b;
+            }
+            if (p[2] == 'A' && p[3] == '6') {
+                p += 4;
+                if (!valid_cc(*p)) return fail_t();
+                std::string cc = call_conv(*p++);
+                DType ret = (*p == '@') ? (p++, DType{ "", "" }) : parse_datatype(false);
+                if (!ok) return fail_t();
+                std::string args = parse_arglist();
+                if (!ok) return fail_t();
+                if (*p == 'Z') p++;
+                std::string l = ret.left;
+                add_space(l, cc);
+                return { l, "(" + args + ")" + ret.right };
+            }
+        }
+        if (*p == '?') {
+            p++;
+            Quals q;
+            if (!parse_ext_and_cv(q, false)) return fail_t();
+            DType b = parse_datatype(false);
+            if (!ok) return fail_t();
+            if (q.c) add_space(b.left, "const");
+            if (q.v) add_space(b.left, "volatile");
+            return b;
+        }
+        if (*p == 'Y') {
+            p++;
+            std::string nd_s = parse_uint();
+            if (!ok) return fail_t();
+            int nd = atoi(nd_s.c_str());
+            if (nd < 0 || nd > 16) return fail_t();
+            std::string dims;
+            for (int i = 0; i < nd; i++) {
+                std::string d = parse_uint();
+                if (!ok) return fail_t();
+                dims += "[" + d + "]";
+            }
+            DType elem = parse_datatype(false);
+            if (!ok) return fail_t();
+            return { elem.left + " ", dims + elem.right };
+        }
+        char c = *p++;
+        switch (c) {
+        case 'C': return { "signed char", "" };
+        case 'D': return { "char", "" };
+        case 'E': return { "unsigned char", "" };
+        case 'F': return { "short", "" };
+        case 'G': return { "unsigned short", "" };
+        case 'H': return { "int", "" };
+        case 'I': return { "unsigned int", "" };
+        case 'J': return { "long", "" };
+        case 'K': return { "unsigned long", "" };
+        case 'M': return { "float", "" };
+        case 'N': return { "double", "" };
+        case 'O': return { "long double", "" };
+        case 'X': return { "void", "" };
+        case '_':
+            switch (*p++) {
+            case 'D': return { "__int8", "" };
+            case 'E': return { "unsigned __int8", "" };
+            case 'F': return { "__int16", "" };
+            case 'G': return { "unsigned __int16", "" };
+            case 'H': return { "__int32", "" };
+            case 'I': return { "unsigned __int32", "" };
+            case 'J': return { "__int64", "" };
+            case 'K': return { "unsigned __int64", "" };
+            case 'L': return { "__int128", "" };
+            case 'M': return { "unsigned __int128", "" };
+            case 'N': return { "bool", "" };
+            case 'S': return { "char16_t", "" };
+            case 'U': return { "char32_t", "" };
+            case 'W': return { "wchar_t", "" };
+            default: return fail_t();
+            }
+        case 'T': case 'U': case 'V': {
+            const char *tag = (c == 'T') ? "union " : (c == 'U') ? "struct " : "class ";
+            std::string sc = parse_scope();
+            return ok ? DType{ std::string(tag) + sc, "" } : fail_t();
+        }
+        case 'W': {
+            if (!*p) return fail_t();
+            p++; /* enum underlying type code (4 = int, etc.) */
+            std::string sc = parse_scope();
+            return ok ? DType{ "enum " + sc, "" } : fail_t();
+        }
+        case 'P': case 'Q': case 'R': case 'S': case 'A': case 'B':
+            return parse_ptr_or_ref(c);
+        default:
+            (void)allow_cv_prefix;
+            return fail_t();
+        }
+    }
+    std::string demangle_symbol_inner()
+    {
+        if (depth >= 32) return fail();
+        if (p[0] == '?' && p[1] == '$') {
+            p += 2;
+            return parse_template(false, true);
+        }
+        if (*p != '?') return fail();
+        p++;
+
+        /* Symbol base name */
+        std::string sym_name, conv_targs;
+        bool is_ctor = false, is_dtor = false, is_conv = false, is_rtti_td = false;
+        if (*p == '?') {
+            p++;
+            char c = *p++;
+            if (c == '$') {
+                sym_name = parse_template(false, false, &is_ctor, &is_dtor, &is_conv, &conv_targs);
+                if (!ok) return fail();
+            } else if (c == '0') { is_ctor = true; }
+            else if (c == '1') { is_dtor = true; }
+            else if (c == 'B') { is_conv = true; }
+            else if (c == '_') {
+                char c2 = *p++;
+                if (c2 == 'R') {
+                    char r = *p++;
+                    if (r == '0') {
+                        is_rtti_td = true;
+                        DType dt = parse_datatype(false);
+                        if (!ok) return fail();
+                        if (*p == '@') p++;
+                        if (*p == '8') p++;
+                        return dt.format() + " `RTTI Type Descriptor'";
+                    }
+                    if (r == '2') sym_name = "`RTTI Base Class Array'";
+                    else if (r == '3') sym_name = "`RTTI Class Hierarchy Descriptor'";
+                    else if (r == '4') sym_name = "`RTTI Complete Object Locator'";
+                    else return fail();
+                } else if (c2 == '_') {
+                    char c3 = *p++;
+                    if (c3 == 'K') {
+                        std::string lit = identifier();
+                        if (!ok) return fail();
+                        sym_name = "operator \"\" " + lit;
+                    } else if (c3 == 'E' || c3 == 'F') {
+                        std::string inner = parse_fragment();
+                        if (!ok) return fail();
+                        sym_name = std::string(c3 == 'E' ? "`dynamic initializer for '" : "`dynamic atexit destructor for '") + inner + "'";
+                    } else return fail();
+                } else {
+                    const char *nm = op_name(true, c2);
+                    if (!nm) return fail();
+                    sym_name = nm;
+                }
+            } else {
+                const char *nm = op_name(false, c);
+                if (!nm) return fail();
+                sym_name = nm;
+            }
+        } else {
+            sym_name = parse_fragment();
+            if (!ok) return fail();
+        }
+        (void)is_rtti_td;
+
+        std::string cls_short;
+        std::string scope = parse_scope(&cls_short);
+        if (!ok) return fail();
+
+        if (is_ctor) {
+            if (sym_name.rfind("`ctor'", 0) == 0) sym_name = cls_short + sym_name.substr(6);
+            else sym_name = cls_short;
+        } else if (is_dtor) {
+            if (sym_name.rfind("`dtor'", 0) == 0) sym_name = "~" + cls_short + sym_name.substr(6);
+            else sym_name = "~" + cls_short;
+        }
+        std::string full_name = scope.empty() ? sym_name : (scope + "::" + sym_name);
+        if (flags & UNDF_NAME_ONLY) return full_name;
+
+        /* Storage / access class */
+        char sc = *p++;
+        /* Data members / globals: '0'..'4', '6', '7' */
+        if (sc >= '0' && sc <= '4') {
+            std::string prefix;
+            if (sc <= '2') {
+                if (!(flags & UNDF_NO_ACCESS_SPECIFIERS))
+                    prefix += (sc == '0') ? "private: " : (sc == '1') ? "protected: " : "public: ";
+                if (!(flags & UNDF_NO_MEMBER_TYPE))
+                    prefix += "static ";
+            }
+            DType dt = parse_datatype(false);
+            if (!ok) return fail();
+            Quals dq;
+            while (*p == 'E' || *p == 'F' || *p == 'I') {
+                if (*p == 'E') dq.ptr64 = true;
+                else if (*p == 'F') dq.unaligned = true;
+                else if (*p == 'I') dq.restrict_ = true;
+                p++;
+            }
+            if (*p == 'Q' || *p == 'R' || *p == 'S' || *p == 'T') {
+                char mcv = *p++;
+                dq.c = (mcv == 'R' || mcv == 'T');
+                dq.v = (mcv == 'S' || mcv == 'T');
+                (void)parse_scope();
+                if (!ok) return fail();
+                if (dq.c) add_space(dt.left, "const");
+                if (dq.v) add_space(dt.left, "volatile");
+                if (dq.ptr64) add_space(dt.left, kw("__ptr64"));
+            } else if (*p >= 'A' && *p <= 'D') {
+                char cv = *p++;
+                dq.c = (cv == 'B' || cv == 'D');
+                dq.v = (cv == 'C' || cv == 'D');
+                if (dq.c) add_space(dt.left, "const");
+                if (dq.v) add_space(dt.left, "volatile");
+                if (dq.ptr64) add_space(dt.left, kw("__ptr64"));
+            }
+            return prefix + dt.format(full_name);
+        }
+        if (sc == '6' || sc == '7') {
+            /* vftable / vbtable */
+            Quals vq;
+            std::string prefix;
+            if (parse_ext_and_cv(vq, false)) {
+                if (vq.c) prefix += "const ";
+                if (vq.v) prefix += "volatile ";
+            }
+            std::string fors;
+            while (*p && *p != '@') {
+                std::string f = parse_scope();
+                if (!ok) return fail();
+                if (!fors.empty()) fors += "s ";
+                fors += "`" + f + "'";
+            }
+            if (*p == '@') p++;
+            if (!fors.empty()) return prefix + full_name + "{for " + fors + "}";
+            return prefix + full_name;
+        }
+
+        /* Function */
+        std::string access, mtype;
+        bool has_this = false;
+        switch (sc) {
+        case 'A': case 'B': access = "private: "; has_this = true; break;
+        case 'C': case 'D': access = "private: "; mtype = "static "; break;
+        case 'E': case 'F': access = "private: "; mtype = "virtual "; has_this = true; break;
+        case 'I': case 'J': access = "protected: "; has_this = true; break;
+        case 'K': case 'L': access = "protected: "; mtype = "static "; break;
+        case 'M': case 'N': access = "protected: "; mtype = "virtual "; has_this = true; break;
+        case 'Q': case 'R': access = "public: "; has_this = true; break;
+        case 'S': case 'T': access = "public: "; mtype = "static "; break;
+        case 'U': case 'V': access = "public: "; mtype = "virtual "; has_this = true; break;
+        case 'Y': case 'Z': break;
+        default: return fail();
+        }
+
+        Quals tq;
+        if (has_this) {
+            if (!parse_ext_and_cv(tq, true)) return fail();
+        }
+        if (!valid_cc(*p)) return fail();
+        std::string cc = call_conv(*p++);
+
+        DType ret;
+        bool has_ret = false;
+        if (*p == '@') {
+            p++;
+        } else {
+            has_ret = true;
+            ret = parse_datatype(false);
+            if (!ok) return fail();
+        }
+        std::string args = parse_arglist();
+        if (!ok) return fail();
+        if (*p == 'Z') p++;
+
+        if (is_conv) {
+            std::string op_conv = "operator" + conv_targs + " " + ret.format();
+            if (!ret.left.empty() && (ret.left.size() >= 5 && ret.left.compare(ret.left.size() - 5, 5, "const") == 0))
+                op_conv += " ";
+            full_name = scope.empty() ? op_conv : (scope + "::" + op_conv);
+            has_ret = false;
+        }
+
+        std::string out;
+        if (!(flags & UNDF_NO_ACCESS_SPECIFIERS)) out += access;
+        if (!(flags & UNDF_NO_MEMBER_TYPE)) out += mtype;
+        if (has_ret && !(flags & UNDF_NO_FUNCTION_RETURNS)) {
+            if (ret.right.empty()) {
+                out += ret.left;
+                if (!out.empty() && out.back() != ' ') out += ' ';
+                if (!cc.empty()) out += cc + " ";
+                out += full_name + "(" + args + ")";
+                if (has_this) out += fmt_this_quals(tq);
+            } else {
+                std::string inner = cc;
+                add_space(inner, full_name + "(" + args + ")");
+                if (has_this) inner += fmt_this_quals(tq);
+                if (!ret.left.empty() && ret.left.back() == '*')
+                    out += ret.left + inner + ret.right;
+                else
+                    out += ret.format(inner);
+            }
+        } else {
+            if (!cc.empty()) out += cc + " ";
+            out += full_name + "(" + args + ")";
+            if (has_this) out += fmt_this_quals(tq);
+        }
+        return out;
+    }
+};
+
+static std::string undecorate_symbol(const char *mangled, unsigned flags)
+{
+    if (!mangled || !*mangled) return {};
+    if (flags & UNDF_NO_ARGUMENTS) {
+        const char *s = mangled;
+        if (*s == '.') s++;
+        if (s[0] == '?' && s[1] != '$') {
+            MsvcDemangler d{ s, flags };
+            DType dt = d.parse_datatype(true);
+            if (d.ok && *d.p == '\0') return dt.format();
+            return mangled;
+        }
+        MsvcDemangler d{ s, flags };
+        DType dt = d.parse_datatype(false);
+        if (d.ok && *d.p == '\0') return dt.format();
+        return mangled;
+    }
+    if (mangled[0] == '.') return undecorate_type(mangled);
+    if (mangled[0] != '?') return mangled;
+    MsvcDemangler d{ mangled, flags };
+    std::string r = d.demangle_symbol_inner();
+    if (d.ok && (*d.p == '\0' || (flags & UNDF_NAME_ONLY)) && r.size() <= 65536) return r;
+    return mangled;
+}
+} // namespace
+
 static CDECL char *tt___unDNameEx(char *buf, const char *mangled, int len, void *(CDECL *alloc)(size_t), void (CDECL *freef)(void *), void *getparam, unsigned flags)
 {
-    (void)freef; (void)getparam; (void)flags;
+    (void)freef; (void)getparam;
     if (!mangled) return nullptr;
-    std::string n = undecorate_type(mangled);
+    std::string n = undecorate_symbol(mangled, flags);
     if (!buf) {
         if (!alloc) return nullptr;
         buf = (char *)alloc(n.size() + 1);

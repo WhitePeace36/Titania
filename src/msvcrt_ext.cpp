@@ -400,12 +400,19 @@ static CDECL int tt_I10_OUTPUT(ms_ldouble ld80, int prec, int flag, ms_i10_outpu
     for (char *p = buf; p < (ep ? ep : buf + n) && dlen < 21; p++) {
         if (*p >= '0' && *p <= '9') digits[dlen++] = *p;
     }
+    int orig_dlen = dlen;
     while (dlen > 1 && digits[dlen - 1] == '0') dlen--;
     digits[dlen] = 0;
 
     data->pos = (short)(digits[0] != '0' ? (e_val + 1) : 0);
     data->len = (BYTE)dlen;
     memcpy(data->str, digits, (size_t)dlen + 1);
+    /* Preserve stripped trailing zero slots after NUL (msvcrt $I10_OUTPUT layout) */
+    if (orig_dlen > dlen) {
+        int rem = orig_dlen - dlen;
+        if (dlen + 1 + rem <= 22)
+            memset(data->str + dlen + 1, '0', (size_t)rem);
+    }
     return 1;
 }
 

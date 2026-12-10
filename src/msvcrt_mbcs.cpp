@@ -120,6 +120,7 @@ static CDECL unsigned char *tt___p__mbcasemap(void) { return tt_crt_mbcasemap; }
 
 /* ---- byte classes */
 static CDECL int tt__ismbblead(unsigned c) { return lead(c) ? 1 : 0; }
+extern "C" bool tt_crt_mb_lead(unsigned char c) { return lead(c); }
 static CDECL int tt__ismbbtrail(unsigned c) { return trail(c) ? 1 : 0; }
 static CDECL int tt__ismbblead_l(unsigned c, void *) { return tt__ismbblead(c); }
 static CDECL int tt__ismbbtrail_l(unsigned c, void *) { return tt__ismbbtrail(c); }
@@ -551,13 +552,27 @@ static int mbsncpy_s_impl(unsigned char *d, size_t maxsize, const unsigned char 
     size_t pos = 0, chars = 0;
     while (s[pos] && (trunc || chars < n)) {
         bool lb = is_lead_b(s[pos]);
-        size_t need = lb ? 2 : 1;
         if (lb && !s[pos + 1]) {
-            /* dangling lead byte at end of string: invalid MBCS -> zero and EILSEQ */
-            *d = 0; errno = EILSEQ_; return EILSEQ_;
+            if (!trunc) {
+                /* dangling lead byte at end of string: invalid MBCS -> zero and EILSEQ */
+                *d = 0; errno = EILSEQ_; return EILSEQ_;
+            }
+            if (pos + 1 >= maxsize) {
+                d[pos] = 0;
+                return 80 /* STRUNCATE */;
+            }
+            d[pos] = s[pos];
+            pos++;
+            chars++;
+            break;
         }
+        size_t need = lb ? 2 : 1;
         if (pos + need >= maxsize) {
             if (trunc) {
+                if (lb && pos + 2 == maxsize) {
+                    /* Windows _mbsncpy_s writes the trail byte before backing up over the split pair */
+                    d[pos + 1] = s[pos + 1];
+                }
                 d[pos] = 0;
                 return 80 /* STRUNCATE */;
             }

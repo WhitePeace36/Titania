@@ -400,11 +400,16 @@ static CDECL void __attribute__((noreturn)) tt_terminate(void)
 }
 typedef struct { vfn *first, *last, *end; } onexit_table;
 static pthread_mutex_t onexit_table_lock = PTHREAD_MUTEX_INITIALIZER;
-static CDECL int tt__initialize_onexit_table(onexit_table *t) { if (!t) return -1; t->first = t->last = t->end = NULL; return 0; }
+static CDECL int tt__initialize_onexit_table(onexit_table *t)
+{
+    if (!t) return -1;
+    if (t->first && t->last && t->end) return 0;
+    t->first = t->last = t->end = NULL;
+    return 0;
+}
 static CDECL int tt__register_onexit_function(onexit_table *t, vfn f)
 {
     if (!t) return -1;
-    if (!f) return 0;
     (void)*(vfn *volatile *)&t->last;   /* a bad table faults here, not with the lock held */
     pthread_mutex_lock(&onexit_table_lock);
     if (t->last == t->end) {
@@ -778,7 +783,7 @@ static CDECL int tt__wcstombs_s_l(size_t *conv, char *d, size_t dn, const WCHAR 
  * 0-6, a day that exists in the month, years from 1900); tm_yday is not looked at. Years past 9999
  * print a ':' and on as their thousands digit, the way Windows computes it (bug: glibc's %Y and %a
  * printed any year and weekday, and an invalid struct was not refused). */
-static bool asc_format(const ms_tm *t, char *b)
+static bool asc_format(const ms_tm *t, char *b, bool space_day = false)
 {
     static const char days[] = "SunMonTueWedThuFriSat", mons[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
     static const int mdays[] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
@@ -788,7 +793,7 @@ static bool asc_format(const ms_tm *t, char *b)
     int y = t->tm_year + 1900;
     memcpy(b, days + t->tm_wday * 3, 3); b[3] = ' ';
     memcpy(b + 4, mons + t->tm_mon * 3, 3); b[7] = ' ';
-    b[8] = (char)('0' + t->tm_mday / 10); b[9] = (char)('0' + t->tm_mday % 10); b[10] = ' ';
+    b[8] = (space_day && t->tm_mday < 10) ? ' ' : (char)('0' + t->tm_mday / 10); b[9] = (char)('0' + t->tm_mday % 10); b[10] = ' ';
     b[11] = (char)('0' + t->tm_hour / 10); b[12] = (char)('0' + t->tm_hour % 10); b[13] = ':';
     b[14] = (char)('0' + t->tm_min / 10); b[15] = (char)('0' + t->tm_min % 10); b[16] = ':';
     b[17] = (char)('0' + t->tm_sec / 10); b[18] = (char)('0' + t->tm_sec % 10); b[19] = ' ';
@@ -798,26 +803,36 @@ static bool asc_format(const ms_tm *t, char *b)
 }
 static __thread char asc_buf[26];
 static __thread WCHAR wasc_buf[26];
-static CDECL char *tt_asctime(const ms_tm *t) { if (!asc_format(t, asc_buf)) { crt_einval(); return NULL; } return asc_buf; }
+static CDECL char *tt_asctime(const ms_tm *t) { if (!asc_format(t, asc_buf, false)) { crt_einval(); return NULL; } return asc_buf; }
+static CDECL char *ucrt_asctime(const ms_tm *t) { if (!asc_format(t, asc_buf, true)) { crt_einval(); return NULL; } return asc_buf; }
 static CDECL WCHAR *tt__wasctime(const ms_tm *t)
 {
     char b[26];
-    if (!asc_format(t, b)) { crt_einval(); return NULL; }
+    if (!asc_format(t, b, false)) { crt_einval(); return NULL; }
     for (int i = 0; i < 26; i++) wasc_buf[i] = (unsigned char)b[i];
     return wasc_buf;
 }
-template <class C> static int asctime_s_impl(C *buf, size_t n, const ms_tm *t)
+static CDECL WCHAR *ucrt__wasctime(const ms_tm *t)
+{
+    char b[26];
+    if (!asc_format(t, b, true)) { crt_einval(); return NULL; }
+    for (int i = 0; i < 26; i++) wasc_buf[i] = (unsigned char)b[i];
+    return wasc_buf;
+}
+template <class C> static int asctime_s_impl(C *buf, size_t n, const ms_tm *t, bool space_day = false)
 {
     if (!buf || !n) return crt_einval();
     buf[0] = 0;
     if (n < 26) return crt_einval(34 /* ERANGE */);
     char b[26];
-    if (!asc_format(t, b)) return crt_einval();
+    if (!asc_format(t, b, space_day)) return crt_einval();
     for (int i = 0; i < 26; i++) buf[i] = (unsigned char)b[i];
     return 0;
 }
-static CDECL int tt_asctime_s(char *b, size_t n, const ms_tm *t) { return asctime_s_impl(b, n, t); }
-static CDECL int tt__wasctime_s(WCHAR *b, size_t n, const ms_tm *t) { return asctime_s_impl(b, n, t); }
+static CDECL int tt_asctime_s(char *b, size_t n, const ms_tm *t) { return asctime_s_impl(b, n, t, false); }
+static CDECL int tt__wasctime_s(WCHAR *b, size_t n, const ms_tm *t) { return asctime_s_impl(b, n, t, false); }
+static CDECL int ucrt_asctime_s(char *b, size_t n, const ms_tm *t) { return asctime_s_impl(b, n, t, true); }
+static CDECL int ucrt__wasctime_s(WCHAR *b, size_t n, const ms_tm *t) { return asctime_s_impl(b, n, t, true); }
 static CDECL char *tt__ctime64(const int64_t *t) { ms_tm *m = tt__localtime64(t); return m ? tt_asctime(m) : NULL; }
 static CDECL char *tt__ctime32(const int32_t *t) { ms_tm *m = tt__localtime32(t); return m ? tt_asctime(m) : NULL; }
 static CDECL WCHAR *tt__wctime64(const int64_t *t) { ms_tm *m = tt__localtime64(t); return m ? tt__wasctime(m) : NULL; }
@@ -864,17 +879,33 @@ static double math_check2(const char *name, double x, double y, double r, int sa
     return r;
 }
 #define M1(n) static CDECL double tt_m_##n(double x) { int s = errno; double r = n(x); return math_check1(#n, x, r, s); }
+#define M1_NAN_EDOM(n) static CDECL double tt_m_##n(double x) { int s = errno; if (isnan(x)) { errno = EDOM; return n(x); } double r = n(x); return math_check1(#n, x, r, s); }
 /* C99 functions: errno (the host's EDOM and ERANGE, not for an underflow), no _matherr */
 #define MC1(n) static CDECL double tt_m_##n(double x) { int s = errno; double r = n(x); if (r == 0.0 && errno == ERANGE) errno = s; return r; }
 #define M2(n) static CDECL double tt_m_##n(double x, double y) { int s = errno; double r = n(x, y); return math_check2(#n, x, y, r, s); }
 #define M1F(n) static CDECL float tt_m_##n(float x) { int s = errno; float r = n(x); return (float)math_check1(#n, (double)x, (double)r, s); }
 #define M2F(n) static CDECL float tt_m_##n(float x, float y) { int s = errno; float r = n(x, y); return (float)math_check2(#n, (double)x, (double)y, (double)r, s); }
-M1(sin) M1(cos) M1(tan) M1(asin) M1(acos) M1(atan) M1(sinh) M1(cosh) M1(tanh) M1(asinh) MC1(acosh) MC1(atanh)
-M1(exp) MC1(exp2) M1(expm1) M1(log) M1(log10) M1(log2) MC1(log1p) M1(sqrt) M1(cbrt) M1(floor) M1(ceil) M1(round) M1(trunc)
-M1(fabs) M1(rint) M1(nearbyint) M1(erf) M1(erfc) M1(tgamma) M1(lgamma) M1(logb)
+M1(sin) M1(cos) M1(tan) M1(asin) M1(acos) M1_NAN_EDOM(atan) M1(sinh) M1(cosh) M1_NAN_EDOM(tanh) M1(asinh) MC1(acosh) MC1(atanh)
+M1_NAN_EDOM(exp) MC1(exp2) M1(expm1) M1(log) M1(log10) M1(log2) MC1(log1p) M1(sqrt) M1(cbrt) M1(floor) M1(ceil) M1(round) M1(trunc)
+M1(fabs) M1(nearbyint) M1(erf) M1(erfc) M1(tgamma) M1(lgamma) M1(logb)
+/* Signed two52/two23 with volatile barrier avoids GCC's -fno-rounding-math fabs+copysign rewrite */
+static CDECL double tt_m_rint(double x)
+{
+    if (!isfinite(x) || fabs(x) >= 4503599627370496.0) return x;
+    volatile double two52 = 4503599627370496.0;
+    volatile double r = (x < 0.0) ? ((x - two52) + two52) : ((x + two52) - two52);
+    return copysign((double)r, x);
+}
 M2(pow) M2(atan2) M2(fmod) M2(hypot) M2(fmin) M2(fmax) M2(copysign) M2(remainder) M2(nextafter) M2(fdim)
 M1F(sinf) M1F(cosf) M1F(tanf) M1F(asinf) M1F(acosf) M1F(atanf) M1F(expf) M1F(exp2f) M1F(logf) M1F(log10f) M1F(log2f)
-M1F(sqrtf) M1F(floorf) M1F(ceilf) M1F(roundf) M1F(truncf) M1F(fabsf) M1F(sinhf) M1F(coshf) M1F(tanhf) M1F(cbrtf) M1F(rintf)
+M1F(sqrtf) M1F(floorf) M1F(ceilf) M1F(roundf) M1F(truncf) M1F(fabsf) M1F(sinhf) M1F(coshf) M1F(tanhf) M1F(cbrtf)
+static CDECL float tt_m_rintf(float x)
+{
+    if (!isfinite(x) || fabsf(x) >= 8388608.0f) return x;
+    volatile float two23 = 8388608.0f;
+    volatile float r = (x < 0.0f) ? ((x - two23) + two23) : ((x + two23) - two23);
+    return copysignf((float)r, x);
+}
 M2F(powf) M2F(atan2f) M2F(fmodf) M2F(hypotf) M2F(fminf) M2F(fmaxf) M2F(copysignf)
 static CDECL double tt_ldexp(double x, int e)
 {
@@ -1060,9 +1091,14 @@ static CDECL char *tt__fullpath(char *b, const char *p, size_t n)
 }
 static CDECL void tt__splitpath(const char *path, char *drv, char *dir, char *fn, char *ext)
 {
+    extern bool tt_crt_mb_lead(unsigned char c);
     const char *p = path, *d = NULL, *e = NULL;
     if (path[0] && path[1] == ':') { if (drv) { drv[0] = path[0]; drv[1] = ':'; drv[2] = 0; } p += 2; } else if (drv) drv[0] = 0;
-    for (const char *c = p; *c; c++) { if (*c == '\\' || *c == '/') d = c; if (*c == '.') e = c; }
+    for (const char *c = p; *c; c++) {
+        if (tt_crt_mb_lead((unsigned char)*c) && c[1]) { c++; continue; }
+        if (*c == '\\' || *c == '/') d = c;
+        if (*c == '.') e = c;
+    }
     if (e && d && e < d) e = NULL;
     const char *fs = d ? d + 1 : p;
     if (dir) { size_t l = (size_t)(fs - p); memcpy(dir, p, l); dir[l] = 0; }
@@ -1401,11 +1437,16 @@ template <class C> static C *after_program(C *s)
 }
 static CDECL WCHAR *tt__get_wide_winmain_command_line(void) { return after_program(tt_cmdline_w); }
 static CDECL char *tt__get_narrow_winmain_command_line(void) { extern char *tt_cmdline_acp(void); return after_program(tt_cmdline_acp()); }
-/* FLT_ROUNDS: 0 toward zero, 1 nearest, 2 up, 3 down */
+/* FLT_ROUNDS: 0 toward zero, 1 nearest, 2 up, 3 down (read MXCSR directly so _controlfp/fesetround match) */
 static CDECL int tt___fpe_flt_rounds(void)
 {
-    switch (fegetround()) { case FE_TOWARDZERO: return 0; case FE_UPWARD: return 2; case FE_DOWNWARD: return 3; default: return 1; }
+    unsigned mx = 0;
+    __asm__ __volatile__("stmxcsr %0" : "=m"(mx));
+    switch ((mx >> 13) & 3u) { case 3: return 0; case 2: return 2; case 1: return 3; default: return 1; }
 }
+TT_EXPORTS("ucrtbase", ucrt_asctime_exp,
+    { "asctime", (void *)ucrt_asctime }, { "_wasctime", (void *)ucrt__wasctime },
+    { "asctime_s", (void *)ucrt_asctime_s }, { "_wasctime_s", (void *)ucrt__wasctime_s })
 
 TT_EXPORTS("msvcrt", crt_find,
     TT_X(_findfirst32), TT_X(_findnext32), TT_X(_wfindfirst32), TT_X(_wfindnext32), TT_X(_findfirst32i64), TT_X(_findnext32i64),

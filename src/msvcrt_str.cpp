@@ -30,7 +30,7 @@ static CDECL int tt__stricmp_l(const char *a, const char *b, void *l)
 }
 static CDECL int tt__strnicmp_l(const char *a, const char *b, size_t n, void *l)
 {
-    if (__builtin_expect(!a || !b, 0)) return stricmp_null();
+    if (__builtin_expect(!a || !b || n > (size_t)INT_MAX, 0)) return stricmp_null();
     const unsigned char *m = l ? crt_case_of(l, false) : crt_lower_cur();
     return m == crt_lower_ascii ? strncasecmp(a, b, n) : strnicmp_map(a, b, n, m);
 }
@@ -686,6 +686,7 @@ CDECL int tt_crt::tt__wcsicmp(const WCHAR *a, const WCHAR *b)
 }
 CDECL int tt_crt::tt__wcsnicmp(const WCHAR *a, const WCHAR *b, size_t n)
 {
+    if (__builtin_expect(!a || !b || n > (size_t)INT_MAX, 0)) return stricmp_null();
     for (size_t i = 0; i < n; i++) { WCHAR x = (WCHAR)towlower(rd16(a + i)), y = (WCHAR)towlower(rd16(b + i)); if (x != y) return x < y ? -1 : 1; if (!x) return 0; }
     return 0;
 }
@@ -719,9 +720,9 @@ static WCHAR *wcstok_impl(WCHAR *s, const WCHAR *d, WCHAR **ctx)
     if (!s) s = *ctx;
     if (!s) return NULL;
     s += tt_wcsspn(s, d);
-    if (!rd16(s)) { *ctx = NULL; return NULL; }
+    if (!rd16(s)) { *ctx = s; return NULL; }
     WCHAR *e = s + tt_wcscspn(s, d);
-    if (rd16(e)) { wr16(e, 0); *ctx = e + 1; } else *ctx = NULL;
+    if (rd16(e)) { wr16(e, 0); *ctx = e + 1; } else *ctx = e;
     return s;
 }
 /* msvcrt.dll's wcstok takes 2 arguments (thread-local state); ucrtbase's takes 3 (ctx may be NULL) */
