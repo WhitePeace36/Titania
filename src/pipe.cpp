@@ -204,6 +204,8 @@ struct tt_pipe {
     bool released = false;           /* server: the instance was given up (last CloseHandle) */
     uint32_t accepts = 0;            /* server: overlapped ConnectNamedPipe operations not completed yet (futex) */
     uint32_t sync_connects = 0;      /* server: threads waiting in a synchronous ConnectNamedPipe (atomic) */
+    uint32_t transfer_busy = 0;      /* an overlapped transfer pends since the last operation that completed (atomic) */
+    uint32_t slot_accepts = 0;       /* server: what this end added to its slot's `accepting` (under the guard) */
     std::map<std::pair<DWORD, std::string>, std::vector<uint8_t>> attrs; /* Set/GetNamedPipeAttribute, guarded by rl */
 };
 
@@ -390,20 +392,61 @@ static void client_marked(tt_pipe *p)
     unguard(p->n);
 }
 /* sync.cpp: a wait on a pipe end. Windows clears a file object's signal when an operation on it starts and sets it
- * when it completes; programs poll the handle to see that another thread's ConnectNamedPipe has begun.
- * shortcut: only ConnectNamedPipe (waiting or pending) makes the end busy, reads and writes do not; extend to
- * them when a program waits on a pipe handle for a transfer. */
+ * when it completes; programs poll the handle to see that another thread's ConnectNamedPipe has begun, or wait on
+ * it for an overlapped transfer without an event. A client end that the server disconnected is not signaled.
+ * shortcut: a read or write another thread waits in on a synchronous handle does not make the end busy; it would
+ * cost every such transfer. */
 WINAPI bool tt_pipe_busy(tt_object *o)   /* WINAPI: called from the wait functions, which make no SysV calls */
 {
     tt_pipe *p = o->u.file.pipe;
-    return __atomic_load_n(&p->accepts, __ATOMIC_ACQUIRE) || __atomic_load_n(&p->sync_connects, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&p->accepts, __ATOMIC_ACQUIRE) || __atomic_load_n(&p->sync_connects, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&p->transfer_busy, __ATOMIC_ACQUIRE) || client_dropped(p);
 }
-/* a ConnectNamedPipe ended: threads waiting on the handle look again */
-static void pipe_idle_wake(tt_object *o)
+/* iocp.cpp: an overlapped transfer on a pipe end is about to pend; one has completed (at once or later) */
+void tt_pipe_transfer_pends(tt_object *o) { __atomic_store_n(&o->u.file.pipe->transfer_busy, 1u, __ATOMIC_RELEASE); }
+void tt_pipe_transfer_done(tt_object *o)
 {
+    tt_pipe *p = o->u.file.pipe;
+    if (!__atomic_load_n(&p->transfer_busy, __ATOMIC_ACQUIRE)) return;
     tt_obj_lock(o);
+    __atomic_store_n(&p->transfer_busy, 0u, __ATOMIC_RELEASE);
     tt_obj_wake_locked(o);
     tt_obj_unlock(o);
+}
+/* a ConnectNamedPipe ended: the count goes down under the object lock (waiter-visible state), threads waiting on
+ * the handle look again */
+static void pipe_idle_wake(tt_object *o, uint32_t *count)
+{
+    tt_obj_lock(o);
+    __atomic_sub_fetch(count, 1, __ATOMIC_ACQ_REL);
+    tt_obj_wake_locked(o);
+    tt_obj_unlock(o);
+}
+/* `accepting` of a slot counts the overlapped ConnectNamedPipe calls of its owner that may still complete; each
+ * end remembers what it added (slot_accepts), all under the guard, so that an end that has given up its slot
+ * never takes from the slot's next owner. (Bug: it did; the count wrapped and every client open waited 2 s.) */
+static void slot_accept_add(tt_pipe *p, ns_slot *s)   /* guard held */
+{
+    if (p->released) return;
+    p->slot_accepts++;
+    __atomic_add_fetch(&s->accepting, 1, __ATOMIC_ACQ_REL);
+}
+static void slot_accept_drop_locked(tt_pipe *p, uint32_t count)   /* guard held */
+{
+    if (count > p->slot_accepts) count = p->slot_accepts;
+    if (!count) return;
+    p->slot_accepts -= count;
+    ns_slot *s = slot_of(p);
+    uint32_t have = __atomic_load_n(&s->accepting, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&s->accepting, have > count ? have - count : 0, __ATOMIC_RELEASE);   /* never below 0 */
+    bump(p->n);
+}
+static void slot_accept_drop(tt_pipe *p)
+{
+    if (!p->n) return;
+    guard(p->n);
+    slot_accept_drop_locked(p, 1);
+    unguard(p->n);
 }
 /* iocp.cpp: an overlapped ConnectNamedPipe accepted its client and is about to complete */
 void tt_pipe_accepted(tt_object *o)
@@ -420,13 +463,9 @@ void tt_pipe_accept_done(tt_object *o, int fd)
     }
     tt_pipe *p = o->u.file.pipe;
     if (!p) return;
-    __atomic_sub_fetch(&p->accepts, 1, __ATOMIC_ACQ_REL);
+    pipe_idle_wake(o, &p->accepts);
     syscall(SYS_futex, &p->accepts, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
-    pipe_idle_wake(o);
-    if (ns_slot *s = slot_of(p)) {   /* the client that waits in its open for this completion (wait_accepted) */
-        __atomic_sub_fetch(&s->accepting, 1, __ATOMIC_ACQ_REL);
-        bump(p->n);
-    }
+    slot_accept_drop(p);   /* the client that waits in its open for this completion (wait_accepted) */
 }
 /* A client's open returns when the server's pending ConnectNamedPipe has completed, as on Windows, where the open
  * completes it. (Bug: the completion came a moment later from another thread: a server that looked right after the
@@ -436,13 +475,17 @@ void tt_pipe_accept_done(tt_object *o, int fd)
  * pending when the client connected; one of them completes (a second one stays until DisconnectNamedPipe). */
 static void wait_accepted(ns *n, int slot, uint64_t gen, uint32_t pending)
 {
-    if (!pending) return;
+    if (!pending || pending > 0x10000) return;   /* the page is shared: not held by another process's bad value */
     ns_slot *s = &n->pg->slots[slot];
     uint64_t start = tt_monotonic_100ns();
     for (;;) {
         uint32_t seq = __atomic_load_n(&n->pg->seq, __ATOMIC_ACQUIRE);
         if (__atomic_load_n(&s->accepting, __ATOMIC_ACQUIRE) < pending || s->gen != gen || s->state != S_CONNECTED) return;
-        if (tt_monotonic_100ns() - start > 20000000) return;   /* 2 s */
+        if (tt_monotonic_100ns() - start > 20000000) {   /* 2 s */
+            TT_TRACE("pipe %s: the server's ConnectNamedPipe did not complete within 2 s of the client's open (accepting %u, pending %u)\n",
+                     n->base.c_str(), __atomic_load_n(&s->accepting, __ATOMIC_ACQUIRE), pending);
+            return;
+        }
         struct timespec ts = { 0, 100000000 };
         syscall(SYS_futex, &n->pg->seq, FUTEX_WAIT, seq, &ts, NULL, 0);
     }
@@ -464,6 +507,7 @@ static void release_instance(tt_pipe *p)
     if (!p->server || !p->n || p->released) return;
     p->released = true;
     guard(p->n);
+    if (p->slot >= 0) slot_accept_drop_locked(p, p->slot_accepts);   /* its pending connects no longer count (they complete or are cancelled later) */
     if (p->inst_fd >= 0) { close(p->inst_fd); p->inst_fd = -1; }   /* drops this process' hold on the slot */
     if (p->listen_fd >= 0 && p->slot >= 0) unlink(sock_path(p->n, p->slot, p->sock_id).c_str());
     if (p->slot >= 0 && !slot_alive(p->n, p->slot)) {   /* (an inheriting process may hold it too) */
@@ -643,6 +687,10 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
     ns_slot *s = slot_of(p);
     if (s->state == S_DISCONNECTED) { s->state = S_LISTENING; bump(p->n); }   /* takes a client again */
     uint32_t st = s->state;
+    /* counted before the guard is released, so a client that connects from now on waits for this call's completion
+     * (wait_accepted); taken back on every return that does not leave it pending */
+    struct Counted { tt_pipe *p; bool on; ~Counted() { if (on) slot_accept_drop(p); } } counted = { p, ref->u.file.overlapped && ov && !p->nowait && !p->released };
+    if (counted.on) slot_accept_add(p, s);
     unguard(p->n);
     if (__atomic_load_n(&ref->u.file.fd, __ATOMIC_ACQUIRE) >= 0 || st == S_CONNECTED) {
         int fd = server_fd(ref.get(), p);
@@ -658,7 +706,7 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
     if (p->nowait) { tt_set_last_error(ERROR_PIPE_LISTENING_); return FALSE; }
     if (ref->u.file.overlapped && ov) {
         __atomic_add_fetch(&p->accepts, 1, __ATOMIC_ACQ_REL);
-        __atomic_add_fetch(&s->accepting, 1, __ATOMIC_ACQ_REL);
+        counted.on = false;   /* tt_pipe_accept_done takes it back */
         if (!tt_async_accept(h, ref.get(), ov, p->listen_fd)) { tt_pipe_accept_done(ref.get(), -1); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         tt_set_last_error(ERROR_IO_PENDING);
         return FALSE;
@@ -667,7 +715,7 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
     struct Busy {   /* the handle is not signaled while this thread waits here (tt_pipe_busy) */
         tt_object *o; tt_pipe *p;
         Busy(tt_object *o_, tt_pipe *p_) : o(o_), p(p_) { __atomic_add_fetch(&p->sync_connects, 1, __ATOMIC_ACQ_REL); }
-        ~Busy() { __atomic_sub_fetch(&p->sync_connects, 1, __ATOMIC_ACQ_REL); pipe_idle_wake(o); }
+        ~Busy() { pipe_idle_wake(o, &p->sync_connects); }
     } busy(ref.get(), p);
     for (;;) {
         struct pollfd pf = { p->listen_fd, POLLIN, 0 };
@@ -839,7 +887,7 @@ static BOOL pipe_io_on(HANDLE h, tt_object *o, int fd, void *buf, DWORD n, DWORD
     st = write ? pipe_send(p, fd, buf, n, !p->nowait, &got, sio) : pipe_recv(p, fd, buf, n, !p->nowait, &got, sio);
     if (st == ST_PENDING) st = write ? 0 : ST_PIPE_EMPTY;   /* PIPE_NOWAIT: nothing to read is ERROR_NO_DATA */
     if (st && st != ST_BUFFER_OVERFLOW) { tt_set_last_error(write && st == ST_PIPE_CLOSING ? ERROR_NO_DATA_ : status_error(st)); return FALSE; }
-    if (ov) tt_overlapped_complete(o, ov, (DWORD)st, got, !st);
+    if (ov) { tt_overlapped_complete(o, ov, (DWORD)st, got, !st); tt_pipe_transfer_done(o); }
     if (done) *done = ov && st ? 0 : got;
     if (st) { tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
     return TRUE;

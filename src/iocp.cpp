@@ -551,6 +551,8 @@ static WINAPI BOOL tt_SetFileCompletionNotificationModes(HANDLE h, UCHAR flags)
 extern bool tt_pipe_nb_transfer(tt_object *o, int fd, void *buf, DWORD n, bool write, DWORD *status, DWORD *bytes);
 extern void tt_pipe_accept_done(tt_object *o, int fd);
 extern void tt_pipe_accepted(tt_object *o);
+extern void tt_pipe_transfer_pends(tt_object *o);
+extern void tt_pipe_transfer_done(tt_object *o);
 namespace {
 typedef void (WINAPI *completion_t)(DWORD, DWORD, void *);
 /* fd: the operation's own duplicate of the object's fd. DisconnectNamedPipe closes the object's fd and
@@ -654,10 +656,13 @@ bool uring_ready(void *ctx, int revents, DWORD *status, DWORD *bytes)
     if (!done && (revents & (POLLERR | POLLHUP)) && !p->write) { *status = ST_PIPE_BROKEN; *bytes = 0; return true; }
     return done;
 }
+/* a pipe end is signaled again (pipe.cpp's tt_pipe_busy) */
+inline void transfer_done(tt_object *o) { if (o->type == TT_OBJ_FILE && o->u.file.pipe) tt_pipe_transfer_done(o); }
 void uring_done(void *ctx)
 {
     pending *p = (pending *)ctx;
     if (p->listen_fd >= 0) tt_pipe_accept_done(p->o, p->accepted);   /* the reaper completed the ConnectNamedPipe */
+    else transfer_done(p->o);
     if (p->fd >= 0) close(p->fd);
     delete p;
 }
@@ -681,6 +686,7 @@ void *worker(void *arg)
     { tt::ScopedLock l(pend_lock); for (size_t i = 0; i < pend.size(); i++) if (pend[i] == p) { pend[i] = pend.back(); pend.pop_back(); break; } }
     complete_pending(p, status, bytes);
     if (p->listen_fd >= 0) tt_pipe_accept_done(p->o, p->accepted);
+    else transfer_done(p->o);
     close(p->cancel);
     if (p->fd >= 0) close(p->fd);
     tt_object_release(p->o);
@@ -719,16 +725,19 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
                 if (done) *done = 0;
                 if (apc) complete_pending(&probe, status, bytes);
                 else tt_overlapped_complete(o, ov, status, bytes, false);
+                transfer_done(o);
                 tt_set_last_error(234 /* ERROR_MORE_DATA */);
                 return 0;
             }
             if (status) { tt_set_last_error(write && (status == ST_PIPE_BROKEN || status == ST_PIPE_CLOSING) ? 232 /* ERROR_NO_DATA */ : status_to_error(status)); return 0; }
             if (apc) complete_pending(&probe, 0, bytes);
             else tt_overlapped_complete(o, ov, 0, bytes, true);
+            transfer_done(o);
             return 1;
         }
     }
     /* not ready: poll on io_uring (no thread), else a worker thread */
+    if (o->u.file.pipe) tt_pipe_transfer_pends(o);
     {
         pending *u = new pending(probe);
         u->fd = fcntl(o->u.file.fd, F_DUPFD_CLOEXEC, 0);
@@ -747,6 +756,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
         if (p->cancel >= 0) close(p->cancel);
         if (p->fd >= 0) close(p->fd);
         delete p;
+        transfer_done(o);
         __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
         ov_wake_if_needed(ov);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -761,7 +771,7 @@ extern "C++" int tt_async_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD
     if (pthread_create(&th, &a, worker, p)) {
         pthread_attr_destroy(&a);
         { tt::ScopedLock l(pend_lock); for (auto it = pend.begin(); it != pend.end(); ++it) if (*it == p) { pend.erase(it); break; } }
-        close(p->cancel); close(p->fd); tt_object_release(o); delete p;
+        close(p->cancel); close(p->fd); transfer_done(o); tt_object_release(o); delete p;
         __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC000009A /* STATUS_INSUFFICIENT_RESOURCES */, __ATOMIC_SEQ_CST);
         ov_wake_if_needed(ov);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
