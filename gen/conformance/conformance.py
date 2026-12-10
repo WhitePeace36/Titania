@@ -14,7 +14,7 @@ Every unit runs alone in gen/wtest/run.py's sandbox. Files, in tests/conformance
   status.txt            tests that are not built: deferred or nobuild, and why
 Exit 1: something got worse. "missing": Titania has no such DLL; that and "deferred" never fail.
 """
-import argparse, os, re, subprocess, sys, tempfile, types
+import argparse, os, re, subprocess, sys, tempfile, time, types
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -129,7 +129,7 @@ def merge(old, new, flaky):
 
 # ---- running ----
 def sandbox_args(a, out):
-    return types.SimpleNamespace(titania=os.path.realpath(os.path.join(ROOT, a.build, 'titania')), arch=a.arch,
+    return types.SimpleNamespace(titania=os.path.realpath(a.titania or os.path.join(ROOT, a.build, 'titania')), arch=a.arch,
                                  out=out, timeout=a.timeout, headless=False, hosts=None, scope=wtest.scope_prefix())
 
 
@@ -179,7 +179,9 @@ def cmd_run(a):
     bins = os.path.join(ROOT, a.build, 'conformance/t')
     sb = sandbox_args(a, out)
     if not os.path.isfile(sb.titania):
-        sys.exit('no Titania at ' + sb.titania)
+        sys.exit('no Titania at %s: name one with TITANIA=' % sb.titania)
+    print('testing %s, built %s' % (sb.titania, time.strftime('%Y-%m-%d %H:%M', time.localtime(os.path.getmtime(sb.titania)))),
+          flush=True)
     skip, flaky, all_tests = mk.not_built(), load_flaky(), mk.tests()
     expected = load_results(os.path.join(CONF, 'expected-%s.tsv' % a.arch))
     have, jobs, rows = None, [], {}
@@ -412,6 +414,7 @@ def main():
         if name == 'run':
             p.add_argument('-j', '--jobs', type=int, default=4)
             p.add_argument('--timeout', type=int, default=120)
+            p.add_argument('--titania', help="the titania binary to test (default: the build directory's)")
             p.add_argument('--unit')
             p.add_argument('--repeat', type=int, default=1, help='run each unit N times and record what differs')
     p = sub.add_parser('select')

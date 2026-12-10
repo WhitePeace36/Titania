@@ -8,11 +8,12 @@ Weston, software Vulkan) and compared with the expected results in `tests/confor
 ## Run
 
 ```sh
-make conformance DLL=ntdll                  # build and run the tests of ntdll; exit 1 when something got worse
+make conformance DLL=ntdll                  # build the tests of ntdll (not Titania) and run them; exit 1 when something got worse
 make conformance DLL="ntdll user32" ARCH=i386
 make conformance DLL=kernel32 UNIT=file     # one unit; its output: build/conformance/run/x86_64/kernel32/file.txt
 make conformance DLL=changed                # what the changed source files can affect (before a landing)
 make conformance DLL=all                    # everything: an hour per architecture
+make conformance DLL=ntdll TITANIA=/path/build/titania    # another Titania than build/titania
 make conformance DLL=ntdll REPEAT=4         # run each unit 4 times, put what differs on tests/conformance/flaky.txt
 ```
 

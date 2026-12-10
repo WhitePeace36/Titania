@@ -189,6 +189,7 @@ def main():
         p = sub.add_parser(name)
         p.add_argument('arch', choices=list(mk.TRIPLE))
         p.add_argument('build')
+        p.add_argument('--titania')
         p.set_defaults(fn=fn)
         if name == 'run':
             p.add_argument('-j', '--jobs', type=int, default=4)
