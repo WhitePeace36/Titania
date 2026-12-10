@@ -22,6 +22,7 @@
  */
 #ifdef __x86_64__
 #include "titania.h"
+#include "com.h"
 #include "module_lookup.h"
 #include <sys/mman.h>
 
@@ -29,7 +30,7 @@ namespace {
 
 constexpr DWORD CXX_EXCEPTION = 0xE06D7363, STATUS_UNWIND_CONSOLIDATE = 0x80000029, STATUS_LONGJUMP = 0x80000026;
 constexpr DWORD MAGIC_VC6 = 0x19930520, MAGIC_VC8 = 0x19930522;
-constexpr UINT TYPE_FLAG_CONST = 1, TYPE_FLAG_VOLATILE = 2, TYPE_FLAG_REFERENCE = 8;
+constexpr UINT TYPE_FLAG_CONST = 1, TYPE_FLAG_VOLATILE = 2, TYPE_FLAG_REFERENCE = 8, TYPE_FLAG_WINRT = 16;
 constexpr UINT CLASS_IS_SIMPLE_TYPE = 1, CLASS_HAS_VIRTUAL_BASE_CLASS = 4;
 constexpr UINT FUNC_DESCR_SYNCHRONOUS = 1, FUNC_DESCR_NOEXCEPT = 4;
 
@@ -185,7 +186,9 @@ void destroy_object(const EXCEPTION_RECORD *r)
     if (!is_cxx(r) || !r->ExceptionInformation[1] || !r->ExceptionInformation[2]) return;
     const cxx_exception_type *t = (const cxx_exception_type *)r->ExceptionInformation[2];
     ULONG64 base = r->NumberParameters >= 4 ? r->ExceptionInformation[3] : 0;
-    if (t->destructor) ((void (WINAPI *)(void *))(base + t->destructor))((void *)r->ExceptionInformation[1]);
+    void *obj = (void *)r->ExceptionInformation[1];
+    if (t->destructor) ((void (WINAPI *)(void *))(base + t->destructor))(obj);
+    else if ((t->flags & TYPE_FLAG_WINRT) && *(tt::IUnknown **)obj) (*(tt::IUnknown **)obj)->Release();   /* C++/CX: the object is an interface pointer */
 }
 bool object_shared(int skip, ULONG_PTR obj)
 {
@@ -709,6 +712,12 @@ static CDECL BOOL tt___CxxDetectRethrow(EXCEPTION_POINTERS *ptrs)
     return cdepth && cstack[cdepth - 1].rec.ExceptionInformation[1] == rec->ExceptionInformation[1] && is_cxx(rec);
 }
 static CDECL unsigned int tt___CxxQueryExceptionSize(void) { return sizeof(void *) * 8 + 8; }   /* cxx_exception_frame: an opaque buffer */
+/* an __except catches a thrown C++ object (seh.cpp); one an active catch block holds dies with that catch */
+extern "C" void tt_cxx_destroy_thrown(const EXCEPTION_RECORD *rec)
+{
+    uint32_t w;   /* the throw information is read here only: what cannot be read (RaiseException with a made-up record) is no reason to fault */
+    if (is_cxx(rec) && !object_shared(-1, rec->ExceptionInformation[1]) && tt_peek_u32((void *)rec->ExceptionInformation[2], &w) && tt_peek_u32((char *)rec->ExceptionInformation[2] + 4, &w)) destroy_object(rec);
+}
 static CDECL void tt___DestructExceptionObject(EXCEPTION_RECORD *rec) { if (rec) destroy_object(rec); }
 static CDECL void *tt___AdjustPointer(void *obj, const this_ptr_offsets *off) { return off ? this_pointer(off, obj) : obj; }
 static CDECL BOOL tt__IsExceptionObjectToBeDestroyed(const void *obj)

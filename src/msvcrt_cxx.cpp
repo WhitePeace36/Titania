@@ -95,8 +95,11 @@ MEMBER exc_obj *exc_assign(exc_obj *d, const exc_obj *s)
 #define CLS(k) cxxthrow::rtti_class rtti_##k = { mangled_names[k], nullptr, sizeof(exc_obj), (void *)copy_ctor<k>, (void *)exc_dtor, vtables[k] };
 CLS(K_EXC) CLS(K_CAST) CLS(K_TYPEID) CLS(K_NONRTTI)
 cxxthrow::rtti_class *const classes[K_COUNT] = { &rtti_K_EXC, &rtti_K_CAST, &rtti_K_TYPEID, &rtti_K_NONRTTI };
+extern "C" const void *tt_type_info_vtable[2];    /* src/vcruntime.cpp */
+cxxthrow::rtti_class rtti_type_info = { ".?AVtype_info@@", nullptr, 2 * sizeof(void *), nullptr, nullptr, tt_type_info_vtable };
 __attribute__((constructor)) void register_classes()
 {
+    cxxthrow::rtti_register(&rtti_type_info);
     for (int k = K_COUNT; k-- > 0;) {
         classes[k]->base = base_class[k] >= 0 ? classes[base_class[k]] : nullptr;
         vtables[k][1] = (const void *)exc_vdtor; vtables[k][2] = (const void *)exc_what;
@@ -117,9 +120,17 @@ struct cta32 { UINT count; const cti32 *info[4]; };
 struct throw32 { UINT flags; const void *dtor; const void *custom; const cta32 *cta; };
 struct cls32 { td32 td; cti32 cti; bcd32 bd; hier32 hier; const bcd32 *bases[4]; col32 col; cta32 cta; throw32 ti; };
 cls32 cls[K_COUNT];
-extern "C" const void *const tt_type_info_vtable[2];    /* src/vcruntime.cpp */
+extern "C" const void *tt_type_info_vtable[2];    /* src/vcruntime.cpp */
+struct { td32 td; bcd32 bd; hier32 hier; const bcd32 *bases[1]; col32 col; } type_info_rtti;
 __attribute__((constructor)) void register_classes()
 {
+    auto &ti = type_info_rtti;   /* type_info's own RTTI */
+    ti.td = { &tt_type_info_vtable[1], nullptr, ".?AVtype_info@@" };
+    ti.bases[0] = &ti.bd;
+    ti.bd = { &ti.td, 0, { 0, -1, 0 }, 0x40 /* BCD_HASPCHD */, &ti.hier };
+    ti.hier = { 0, 0, 1, ti.bases };
+    ti.col = { 0, 0, 0, &ti.td, &ti.hier };
+    tt_type_info_vtable[0] = &ti.col;
     for (int k = 0; k < K_COUNT; k++) {
         cls32 &c = cls[k];
         c.td = { &tt_type_info_vtable[1], nullptr, {} };

@@ -47,13 +47,15 @@ extern void tt___chkstk(void);
 extern char tt___chkstk_p1[], tt___chkstk_p2[], tt___chkstk_p3[];
 extern char tt___chkstk_u1[], tt___chkstk_u2[], tt___chkstk_u3[], tt___chkstk_end[];
 }
-/* longjmp: Winsock calls in the frames it leaves end (their pins are dropped), then the registers */
+static void unwind_locks_drop(uintptr_t sp);
+/* longjmp: Winsock calls in the frames it leaves end (their pins are dropped), CRT stream locks too, then the registers */
 static CDECL void __attribute__((noreturn)) tt_longjmp(void *buf, int v)
 {
     tt_thread *t = tt_current();
     size_t saved_rsp = 0;
     if ((t->sock_pins || (t->sio & 3)) && buf && tt_peek_word((const size_t *)((const char *)buf + 0x10), &saved_rsp))
         tt_sock_unwound(t, saved_rsp);   /* the saved Rsp */
+    if (tt_unwind_locks && buf && tt_peek_word((const size_t *)((const char *)buf + 0x10), &saved_rsp)) unwind_locks_drop(saved_rsp);
     tt_longjmp_raw(buf, v);
 }
 
@@ -1039,8 +1041,13 @@ struct seh_guard {
 };
 static __thread seh_guard *guard_top;
 extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp);   /* src/sync.cpp */
+static void unwind_locks_drop(uintptr_t sp)
+{
+    for (tt_unwind_lock *l; (l = tt_unwind_locks) && frame_left((uintptr_t)l, sp); l->drop(l)) l->pop();
+}
 extern "C" void tt_seh_frames_left(uintptr_t sp)
 {
+    unwind_locks_drop(sp);
     uintptr_t f = top_filter_frame;
     if (f && frame_left(f, sp)) top_filter_frame = 0;
     /* guards whose frames the jump leaves (the program unwound or longjmp'ed out of a guarded call) */
@@ -1704,7 +1711,9 @@ typedef LONG (WINAPI *filter_fn)(EXCEPTION_POINTERS *, DWORD64);
 typedef void (WINAPI *termination_fn)(BOOLEAN, DWORD64);
 
 extern "C" void tt_cxx_check_marks(const EXCEPTION_RECORD *rec, ULONG64 frame);   /* cxx_eh64.cpp */
-static CDECL EXCEPTION_DISPOSITION tt___C_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc)
+extern "C" void tt_cxx_destroy_thrown(const EXCEPTION_RECORD *rec);
+/* crt: the C runtime's export, which destroys a C++ exception object before it unwinds to an __except; ntdll's does not */
+static EXCEPTION_DISPOSITION c_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc, bool crt)
 {
     SCOPE_TABLE *t = ((SCOPE_TABLE*)dc->HandlerData);
     DWORD count = 0;
@@ -1747,10 +1756,15 @@ static CDECL EXCEPTION_DISPOSITION tt___C_specific_handler(EXCEPTION_RECORD *rec
         if (hnd == 1) f = 1;   /* EXCEPTION_EXECUTE_HANDLER constant filter */
         else { EXCEPTION_POINTERS ep = { rec, ctx }; f = ((filter_fn)(base + hnd))(&ep, (DWORD64)frame); }
         if (f < 0) return ExceptionContinueExecution;
-        if (f > 0) tt_RtlUnwindEx(frame, (void *)(base + jmp), rec, (void *)(uintptr_t)rec->ExceptionCode, dc->ContextRecord, dc->HistoryTable);
+        if (f > 0) {
+            if (crt) tt_cxx_destroy_thrown(rec);
+            tt_RtlUnwindEx(frame, (void *)(base + jmp), rec, (void *)(uintptr_t)rec->ExceptionCode, dc->ContextRecord, dc->HistoryTable);
+        }
     }
     return ExceptionContinueSearch;
 }
+static CDECL EXCEPTION_DISPOSITION tt___C_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc) { return c_specific_handler(rec, frame, ctx, dc, false); }
+static CDECL EXCEPTION_DISPOSITION crt___C_specific_handler(EXCEPTION_RECORD *rec, void *frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc) { return c_specific_handler(rec, frame, ctx, dc, true); }
 
 /* ------------------------------------------------------------------ hardware faults */
 extern "C" void *tt_instr_callback;   /* instrcb.cpp: the instrumentation callback, NULL: none */
@@ -3104,7 +3118,7 @@ TT_EXPORTS("ntdll", seh_nt, TT_X(NtContinue), { "ZwContinue", (void *)tt_NtConti
 TT_EXPORTS("kernel32", seh_test, TT_X(TitaniaSehGuardTest))
 
 TT_EXPORTS("msvcrt", seh_crt,
-    TT_X(__C_specific_handler), { "_setjmp", (void *)tt__setjmp }, { "_setjmpex", (void *)tt__setjmp },
+    { "__C_specific_handler", (void *)crt___C_specific_handler }, { "_setjmp", (void *)tt__setjmp }, { "_setjmpex", (void *)tt__setjmp },
     { "setjmp", (void *)tt__setjmp }, { "longjmp", (void *)tt_longjmp }, TT_X(__fastfail),
     /* UCRT x64: same contract as _setjmp(buf, frame) */
     { "__intrinsic_setjmp", (void *)tt__setjmp }, { "__intrinsic_setjmpex", (void *)tt__setjmp })

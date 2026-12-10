@@ -380,6 +380,9 @@ static CDECL size_t tt___std_type_info_hash(const type_info_data *d)
     uint32_t h = 0x811c9dc5u; const uint32_t prime = 0x01000193u;
 #endif
     for (const char *p = d->decorated + 1; *p; p++) { h ^= (unsigned char)*p; h *= prime; }
+#ifdef __x86_64__
+    h ^= h >> 32;
+#endif
     return (size_t)h;
 }
 /* __unDName for type names; other symbols come back undecorated as given */
@@ -463,8 +466,8 @@ static TI_THISCALL void *type_info_deleting_dtor(type_info_ *self, unsigned flag
     type_info_dtor(self);
     return self;
 }
-/* [0]: the (absent) locator, [1]: the vftable proper; src/msvcrt_cxx.cpp's type descriptors point at it */
-extern "C" const void *const tt_type_info_vtable[2] = { nullptr, (const void *)type_info_deleting_dtor };
+/* [0]: the locator (type_info is polymorphic itself; filled by src/msvcrt_cxx.cpp), [1]: the vftable proper; src/msvcrt_cxx.cpp's type descriptors point at it */
+extern "C" const void *tt_type_info_vtable[2] = { nullptr, (const void *)type_info_deleting_dtor };
 
 /* msvcrt's type_info members: names compare without their leading '.', as Windows' */
 static TI_THISCALL const char *ti_raw_name(const type_info_ *ti) { return ti->data.decorated; }

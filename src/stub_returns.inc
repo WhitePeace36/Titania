@@ -305,7 +305,6 @@ static const struct stub_return { const char *name; unsigned char kind; } stub_r
     { "msv1_0!DllMain", STUB_ZERO },
     { "msvcrt!__CxxRegisterExceptionObject", STUB_ZERO },
     { "msvcrt!__CxxUnregisterExceptionObject", STUB_VOID },
-    { "msvcrt!__DestructExceptionObject", STUB_VOID },
     { "msvcrt!__libm_sse2_acos", STUB_VOID },
     { "msvcrt!__libm_sse2_acosf", STUB_VOID },
     { "msvcrt!__libm_sse2_asin", STUB_VOID },

@@ -27,6 +27,7 @@
  */
 #ifndef __x86_64__
 #include "titania.h"
+#include "com.h"
 
 #define EH_NONCONTINUABLE 0x01
 #define EH_UNWINDING      0x02
@@ -38,6 +39,7 @@
 #define TYPE_FLAG_CONST     1
 #define TYPE_FLAG_VOLATILE  2
 #define TYPE_FLAG_REFERENCE 8
+#define TYPE_FLAG_WINRT     16
 #define CLASS_IS_SIMPLE_TYPE          1
 #define CLASS_HAS_VIRTUAL_BASE_CLASS  4
 #define FUNC_DESCR_SYNCHRONOUS 1
@@ -142,7 +144,9 @@ static void local_unwind(seh_frame *f, const scope_entry *table, int stop, int t
         if (!e->filter && e->handler) call_ebp_func(e->handler, frame_ebp(f));
     }
 }
-static EXCEPTION_DISPOSITION seh_handler(EXCEPTION_RECORD *rec, seh_frame *f, CONTEXT *ctx, const scope_entry *table, int top)
+extern "C" void tt_cxx_destroy_thrown(const EXCEPTION_RECORD *rec);
+/* eh4: _except_handler4 destroys a C++ exception object before it unwinds to an __except; _except_handler3 does not */
+static EXCEPTION_DISPOSITION seh_handler(EXCEPTION_RECORD *rec, seh_frame *f, CONTEXT *ctx, const scope_entry *table, int top, bool eh4)
 {
     if (rec->ExceptionFlags & (EH_UNWINDING | EH_EXIT_UNWIND)) { local_unwind(f, table, top, top); return ExceptionContinueSearch; }
     EXCEPTION_POINTERS ep = { rec, ctx };
@@ -163,6 +167,7 @@ static EXCEPTION_DISPOSITION seh_handler(EXCEPTION_RECORD *rec, seh_frame *f, CO
         if (tt_debug > 1) TT_TRACE("except_handler3: level %d filter %p -> %d\n", level, e->filter, (int)r);
         if (r < 0) return ExceptionContinueExecution;   /* EXCEPTION_CONTINUE_EXECUTION */
         if (r > 0) {                                    /* EXCEPTION_EXECUTE_HANDLER */
+            if (eh4) tt_cxx_destroy_thrown(rec);
             tt_RtlUnwind(&f->reg, NULL, rec, NULL);
             local_unwind(f, table, level, top);
             f->trylevel = e->prev;
@@ -174,14 +179,14 @@ static EXCEPTION_DISPOSITION seh_handler(EXCEPTION_RECORD *rec, seh_frame *f, CO
 static CDECL EXCEPTION_DISPOSITION tt__except_handler3(EXCEPTION_RECORD *rec, seh_frame *f, CONTEXT *ctx, void *dispatch)
 {
     (void)dispatch;
-    return seh_handler(rec, f, ctx, (const scope_entry *)f->scopetable, -1);
+    return seh_handler(rec, f, ctx, (const scope_entry *)f->scopetable, -1, false);
 }
 static CDECL EXCEPTION_DISPOSITION tt__except_handler4_common(ULONG_PTR *cookie, void (*check)(ULONG_PTR), EXCEPTION_RECORD *rec,
                                                               seh_frame *f, CONTEXT *ctx, void *dispatch)
 {
     (void)check; (void)dispatch;
     const eh4_scopetable *t = (const eh4_scopetable *)((ULONG_PTR)f->scopetable ^ *cookie);
-    return seh_handler(rec, f, ctx, t->rec, -2);
+    return seh_handler(rec, f, ctx, t->rec, -2, true);
 }
 static CDECL void tt__local_unwind2(seh_frame *f, int trylevel) { local_unwind(f, (const scope_entry *)f->scopetable, trylevel, -1); }
 static CDECL void tt__local_unwind4(ULONG_PTR *cookie, seh_frame *f, int trylevel)
@@ -264,6 +269,7 @@ static void copy_exception(void *object, cxx_frame *f, const catchblock_info *cb
  * the dead stack and crashed) */
 struct catch_entry {
     EXCEPTION_RECORD rec;
+    CONTEXT *ctx;                             /* the dispatch's, below the running catch block */
     uintptr_t frame;                          /* the catching function's registration record */
     const cxx_function_descr *d;              /* and its FuncInfo */
     int start_level, end_level, catch_level;  /* its try block */
@@ -278,12 +284,20 @@ static void destroy_object(const EXCEPTION_RECORD *r)
 {
     if (!is_cxx(r) || !r->ExceptionInformation[1] || !r->ExceptionInformation[2]) return;
     const cxx_exception_type *t = (const cxx_exception_type *)r->ExceptionInformation[2];
-    if (t->destructor) ((dtor_t)t->destructor)((void *)r->ExceptionInformation[1]);
+    void *obj = (void *)r->ExceptionInformation[1];
+    if (t->destructor) ((dtor_t)t->destructor)(obj);
+    else if ((t->flags & TYPE_FLAG_WINRT) && *(tt::IUnknown **)obj) (*(tt::IUnknown **)obj)->Release();   /* C++/CX: the object is an interface pointer */
 }
 static bool object_shared(int skip, ULONG_PTR obj)
 {
     for (int i = 0; i < cdepth; i++) if (i != skip && is_cxx(&cstack[i].rec) && cstack[i].rec.ExceptionInformation[1] == obj) return true;
     return false;
+}
+/* an __except catches a thrown object; one an active catch block holds dies with that catch */
+extern "C" void tt_cxx_destroy_thrown(const EXCEPTION_RECORD *rec)
+{
+    uint32_t w;   /* the throw information is read here only: what cannot be read (RaiseException with a made-up record) is no reason to fault */
+    if (is_cxx(rec) && !object_shared(-1, rec->ExceptionInformation[1]) && tt_peek_u32((void *)rec->ExceptionInformation[2], &w) && tt_peek_u32((char *)rec->ExceptionInformation[2] + 4, &w)) destroy_object(rec);
 }
 /* a catch ends (or was left by an exception caught further out): its object is destroyed unless it was
  * rethrown or another active catch holds it (bug: a catch in a function called from a catch block, of the
@@ -366,7 +380,7 @@ static void __attribute__((noinline)) unwind_marked(cxx_frame *f, const cxx_func
 extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_frame *f, CONTEXT *ctx, void *dispatch,
                                                    const cxx_function_descr *d)
 {
-    (void)ctx; (void)dispatch;
+    (void)dispatch;
     UINT magic = d->magic & 0x1FFFFFFF;
     if (magic < CXX_MAGIC_1 || magic > CXX_MAGIC_3) return ExceptionContinueSearch;
     if (tmark_hi && (uintptr_t)f > tmark_lo && (uintptr_t)f <= tmark_hi) {
@@ -440,7 +454,7 @@ extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_fr
             retire_dead((uintptr_t)f, tb->start_level, cxx ? (ULONG_PTR)object : 0);
             if (cdepth >= MAX_CATCH) crt_terminate();
             catch_entry &e = cstack[cdepth++];
-            e.rec = *rec; e.frame = (uintptr_t)f; e.d = d; e.rethrown = false; e.saved_esp = saved_esp;
+            e.rec = *rec; e.ctx = ctx; e.frame = (uintptr_t)f; e.d = d; e.rethrown = false; e.saved_esp = saved_esp;
             e.start_level = tb->start_level; e.end_level = tb->end_level; e.catch_level = tb->catch_level;
             int mine = cdepth - 1;
             void *addr = (void *)(uintptr_t)call_ebp_func(cb->handler, &f->ebp);
@@ -494,6 +508,10 @@ static CDECL unsigned tt___CxxQueryExceptionSize(void) { return sizeof(EXCEPTION
 static CDECL BOOL tt___uncaught_exception(void) { return processing_throw > 0; }
 static CDECL int tt___uncaught_exceptions(void) { return processing_throw; }
 static CDECL int *tt___processing_throw(void) { return &processing_throw; }
+/* the current exception, for exception_ptr and the CRT (programs may write the slots) */
+static CDECL void **tt___current_exception(void) { static __thread EXCEPTION_RECORD *cur; cur = current_rec(); return (void **)&cur; }
+static CDECL void **tt___current_exception_context(void) { static __thread CONTEXT *cur; cur = cdepth ? cstack[cdepth - 1].ctx : NULL; return (void **)&cur; }
+static CDECL void tt___DestructExceptionObject(EXCEPTION_RECORD *rec) { if (rec) destroy_object(rec); }
 static CDECL se_translator_t tt__set_se_translator(se_translator_t f) { se_translator_t o = se_translator; se_translator = f; return o; }
 /* see src/cxx_eh64.cpp */
 static CDECL int tt___FrameUnwindFilter(EXCEPTION_POINTERS *ep)
@@ -556,6 +574,7 @@ TT_EXPORTS("msvcrt", eh32,
     TT_X(_CxxThrowException), TT_X(__CxxFrameHandler), { "__CxxFrameHandler2", (void *)tt___CxxFrameHandler },
     { "__CxxFrameHandler3", (void *)tt___CxxFrameHandler }, TT_X(__CxxDetectRethrow), TT_X(__CxxExceptionFilter),
     TT_X(__CxxQueryExceptionSize), TT_X(__uncaught_exception), TT_X(__uncaught_exceptions), TT_X(__processing_throw),
+    TT_X(__current_exception), TT_X(__current_exception_context), TT_X(__DestructExceptionObject),
     TT_X(__FrameUnwindFilter), TT_X(__GetPlatformExceptionInfo), TT_X(__CxxLongjmpUnwind), { "__CxxLongjmpUnwind@4", (void *)tt___CxxLongjmpUnwind },
     TT_X(_seh_longjmp_unwind), { "_seh_longjmp_unwind@4", (void *)tt__seh_longjmp_unwind }, TT_X(_seh_longjmp_unwind4),
     { "_seh_longjmp_unwind4@4", (void *)tt__seh_longjmp_unwind4 },
