@@ -1987,7 +1987,6 @@ static size_t crash_append_hex2(char *buf, size_t cap, size_t pos, uint8_t v)
     if (pos + 2 < cap) { buf[pos++] = hx[v >> 4]; buf[pos++] = hx[v & 15]; }
     return pos;
 }
-extern size_t tt_log_stamp(char *out);   /* process.cpp: "SSSSSSSS.mmm " with TITANIA_DEBUG, async-signal-safe */
 static void crash_write_line(int fd, const char *text, size_t n, bool dup_stderr = false)
 {
     char out[640];

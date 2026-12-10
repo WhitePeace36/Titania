@@ -4140,7 +4140,6 @@ static size_t relay_append_u32(char *buf, size_t cap, size_t pos, uint32_t v)
     while (k > 0 && pos + 1 < cap) buf[pos++] = d[--k];
     return pos;
 }
-extern size_t tt_log_stamp(char *out);   /* process.cpp: "SSSSSSSS.mmm " with TITANIA_DEBUG, async-signal-safe */
 static void relay_write_line(int fd, uint32_t caller_tid, const char *text, size_t n)
 {
     char out[1100];

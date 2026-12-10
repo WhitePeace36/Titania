@@ -1249,8 +1249,9 @@ typedef struct tt_object {
         struct { tt_thread *t; struct tt_object *proc; DWORD tid, exit_code; bool ended, byid; uint16_t machine; int end_fd; uint32_t rsusp; void *rtoken; } thread;   /* rtoken: SetThreadToken on a child's primary thread (security.cpp); byid: any thread of another process by its id (machine: that process's) */
         struct { void *dir; char *dirpath; char *pattern; void *first; } find;
         struct { int fd; uint64_t size; DWORD prot; int hold, slot; bool held; void *rsec; } mapping;   /* held: a file-backed named section's name hold (hold, holder slot); rsec: a SEC_RESERVE section's commit state (kernel32_vm.cpp) */
-        struct { int pidfd; pid_t pid, ppid; DWORD status; bool exited, peb_gave_up, setup_gave_up, reaping; uint8_t wow64; uint32_t reap_seq; struct tt_spawn_shared *shared; uint32_t job_id;
+        struct { int pidfd; pid_t pid, ppid; DWORD status; bool exited, peb_gave_up, setup_gave_up, reaping, host; uint8_t wow64; char *image; uint32_t reap_seq; struct tt_spawn_shared *shared; uint32_t job_id;
                  uint32_t ctrl_group; bool ctrl_console; struct tt_object *main_thread; struct tt_wpm_cache *wpm; } process;   /* spawn.cpp; ppid: the parent, taken while the process lived; wow64: 0 unknown, 1 64-bit, 2 32-bit; ctrl_*: our child's console process group, attached to our console;
+                 * host: no Windows process (proclist.h TT_SCOPE_HOST): never ended, stopped, put into a job, read or written; image: its Windows path (UTF-8, also once it has ended; NULL unknown);
                  * main_thread: the primary thread's object while it waits for the process end to learn its exit code (the monitor's reference) */
         /* registry key (registry.cpp): its node and WOW64 view (32/64); cr: opened through HKEY_CLASSES_ROOT, node is
          * the HKCU\Software\Classes half and mnode the HKLM one; cr_user: opened on the user's half (else the HKLM one); the
@@ -1943,6 +1944,7 @@ bool   tt_wine_builtin_file(const char *path);
 /* <XDG_RUNTIME_DIR>/titania-<prefix hash> (else <TMPDIR|/tmp>/titania-<uid>/<prefix hash>), checked to be
  * private to this user at every level we make; "" when none is safe (orpc.cpp) */
 const char *tt_prefix_run_dir(void);
+uint64_t tt_prefix_hash(void);            /* orpc.cpp: what names the prefix in there and in /dev/shm */
 bool tt_private_dir(const char *d);       /* made 0700 when missing; ours, 0700, no symlink */
 bool tt_safe_parent_dir(const char *d);   /* ours or root's; sticky when others may write */
 /* without XDG_RUNTIME_DIR: a private /tmp/<name>-<uid>[.N] (the same for all our processes, whatever their TMPDIR); false, "" when none */
@@ -1981,6 +1983,7 @@ DWORD tt_errno_to_win(int e);
 bool tt_write_file_atomic(const char *path, const void *data, size_t n, unsigned mode = 0644, bool do_fsync = true);
 
 /* ---- misc ---- */
+size_t tt_log_stamp(char *out);   /* process.cpp: "SSSSSSSS.mmm " with TITANIA_DEBUG, else nothing; async-signal-safe */
 void tt_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 /* the /dev/shm name of a session table whose entries name owner pids ("/titania-<uid>-<what>", plus the pid
  * namespace when it is not the first one's: xwindow.cpp); false when the namespace is unknown (no /proc of

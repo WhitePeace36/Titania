@@ -894,7 +894,6 @@ static void log_host_crash32(int sig, siginfo_t *si, ucontext_t *uc, bool pe_thr
     uintptr_t pc = (uintptr_t)g[REG_EIP];
     /* Phase 1 (strictly async-signal-safe): primary line + relay ring (only when pe_thread) before dladdr/unwind */
     {
-        extern size_t tt_log_stamp(char *out);   /* process.cpp: "SSSSSSSS.mmm " with TITANIA_DEBUG, async-signal-safe */
         char buf[320]; size_t p = tt_log_stamp(buf);
         p = crash32_str(buf, sizeof buf, p, "[titania:");
         p = crash32_dec(buf, sizeof buf, p, (int)syscall(SYS_gettid));
@@ -958,7 +957,7 @@ static void log_host_fault32(int sig, const siginfo_t *si, uintptr_t pc, const c
 {
     int slot = fatal ? 0 : tt_host_fault_log_slot();
     if (slot > 1) return;
-    char buf[512]; size_t p = 0;
+    char buf[512]; size_t p = tt_log_stamp(buf);
     p = crash32_str(buf, sizeof buf, p, "[titania:");
     p = crash32_dec(buf, sizeof buf, p, (int)syscall(SYS_gettid));
     if (slot) p = crash32_str(buf, sizeof buf, p, "] further host faults dispatched to the program are not logged");
@@ -1133,7 +1132,6 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
             int fd = tt_process::tt_log_fd_cached();
             tt::module_loc loc = tt::locate_module_by_addr_signal((void *)pc);
             char buf[512];
-            extern size_t tt_log_stamp(char *out);
             size_t lp = tt_log_stamp(buf);
             lp = crash32_str(buf, sizeof buf, lp, "[titania:");
             lp = crash32_dec(buf, sizeof buf, lp, (int)syscall(SYS_gettid));
