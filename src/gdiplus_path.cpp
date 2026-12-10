@@ -10,8 +10,8 @@
  * space to FlatnessDefault (0.25 px) before rasterising.
  */
 #include "gdiplus_draw.h"
-#if defined(__SSE__)
 #include <new>
+#if defined(__SSE__)
 #include <xmmintrin.h>
 #endif
 

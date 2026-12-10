@@ -3153,13 +3153,14 @@ HRESULT tt_mfx_create_asf_sink_for_types(IMFByteStream_ *bs, IMFMediaType_ *vide
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!bs || (!video && !audio)) return E_INVALIDARG;
-    Profile *p = new Profile;
+    Profile *p = new (std::nothrow) Profile;
+    if (!p) return E_OUTOFMEMORY;
     HRESULT hr = S_OK;
     WORD num = 1;
     for (IMFMediaType_ *t : { video, audio }) {
         if (!t || hr < 0) continue;
         StreamConfig *c = new (std::nothrow) StreamConfig;
-        if (!c) return E_OUTOFMEMORY;
+        if (!c) { hr = E_OUTOFMEMORY; break; }
         hr = c->SetMediaType(t);
         c->set_number_unchecked(num++);
         if (hr >= 0) hr = p->add_stream(c);
