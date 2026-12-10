@@ -97,7 +97,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "riched20", "riched20" }, { "riched32", "riched32" }, { "msftedit", "riched20" },
     { "opengl32", "opengl32" }, { "glu32", "glu32" }, { "d3d10", "d3d10" }, { "d3d10_1", "d3d10" }, { "d3drm", "d3drm" },
     /* media and input */
-    { "winmm", "winmm" }, { "mmdevapi", "mmdevapi" }, { "audioses", "audioses" }, { "avrt", "avrt" }, { "ksuser", "ksuser" }, { "httpapi", "httpapi" }, { "msacm32", "msacm32" }, { "dsound", "dsound" }, { "quartz", "quartz" }, { "qedit", "qedit" }, { "msdmo", "msdmo" }, { "msvfw32", "msvfw32" }, { "avifil32", "avifil32" }, { "avicap32", "avicap32" }, { "hid", "hid" }, { "winusb", "winusb" }, { "xinput1_1", "xinput" },
+    { "winmm", "winmm" }, { "mmdevapi", "mmdevapi" }, { "audioses", "audioses" }, { "avrt", "avrt" }, { "ksuser", "ksuser" }, { "httpapi", "httpapi" }, { "msacm32", "msacm32" }, { "dsound", "dsound" }, { "quartz", "quartz" }, { "qedit", "qedit" }, { "msdmo", "msdmo" }, { "msvfw32", "msvfw32" }, { "avifil32", "avifil32" }, { "avicap32", "avicap32" }, { "hid", "hid" }, { "winusb", "winusb" }, { "xinput1_1", "xinput1_1" },
     /* DirectShow / WMP / KS proxy COM & streaming builtins (src/dshow_classes.cpp) */
     { "amstream", "amstream" }, { "devenum", "devenum" }, { "qcap", "qcap" }, { "qasf", "qasf" }, { "qdvd", "qdvd" },
     { "l3codecx.ax", "l3codecx.ax" }, { "vidreszr", "vidreszr" }, { "wmp", "wmp" }, { "ksproxy.ax", "ksproxy.ax" }, { "strmdll", "strmdll" },
@@ -112,7 +112,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "mcicda", "mcicda" }, { "mciseq", "mciseq" }, { "mciwave", "mciwave" },
     { "iccvid", "iccvid" }, { "ir50_32", "ir50_32" }, { "iyuv_32", "iyuv_32" },
     { "msrle32", "msrle32" }, { "msvidc32", "msvidc32" }, { "mciavi32", "mciavi32" }, { "mciqtz32", "mciqtz32" },
-    { "xinput1_2", "xinput" }, { "xinput1_3", "xinput" }, { "xinput1_4", "xinput" }, { "xinput9_1_0", "xinput" },
+    { "xinput1_2", "xinput1_2" }, { "xinput1_3", "xinput1_3" }, { "xinput1_4", "xinput1_4" }, { "xinput9_1_0", "xinput9_1_0" },
     { "gamingtcui", "gamingtcui" },
     /* network and web */
     { "ws2_32", "ws2_32" }, { "wsock32", "ws2_32" }, { "mswsock", "mswsock" }, { "iphlpapi", "iphlpapi" }, { "nsi", "nsi" }, { "icmp", "iphlpapi" }, { "sensapi", "sensapi" }, { "qwave", "qwave" }, { "rasapi32", "rasapi32" }, { "tapi32", "tapi32" }, { "winhttp", "winhttp" },
@@ -579,7 +579,6 @@ const char *tt_loader::builtin_group(const char *lname /* lowercase, no .dll */,
         const char *host = apiset_resolve_host(lname);
         return host ? builtin_group(host, present) : NULL;
     }
-    if (!strncmp(lname, "xinput", 6)) return "xinput";
     /* the CLR shim (src/mscoree.cpp): a builtin only while the .NET Framework is installed; before that
      * it is a missing DLL, which installs the framework (src/redist.cpp) */
     if (!strcmp(lname, "mscoree")) { return !present || tt_mscoree_present() ? "mscoree" : NULL; }
@@ -1018,7 +1017,6 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
 {
     char lname[64];
     base_name_lower(dll, lname, sizeof lname, true);
-    if (!strncmp(lname, "xinput", 6)) lname[6] = 0;   /* xinput1_1 ... xinput1_4, xinput9_1_0 share one table */
     const char *group = builtin_group(lname);
     /* an ordinal ("#N") belongs to one DLL: a group shares names, never ordinals (bug: oleaut32 #4,
      * SysAllocStringLen, resolved to xapofx's #1 CreateFX through the user32 group, and 7-Zip and

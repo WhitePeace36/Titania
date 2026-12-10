@@ -203,8 +203,37 @@ int main(int argc, char **argv) {
         }
         SetLastError(0xdeadbeef);
         CHECK(!GetProcAddress(xi, MAKEINTRESOURCEA(6)) && GetLastError() == ERROR_PROC_NOT_FOUND, "xinput1_4 has no #6 (%lu)", GetLastError());
+        CHECK(!GetProcAddress(xi, "XInputGetDSoundAudioDeviceGuids"), "xinput1_4 has no XInputGetDSoundAudioDeviceGuids");
         CHECK(GetProcAddress(xi, MAKEINTRESOURCEA(10)) == GetProcAddress(xi, "XInputGetAudioDeviceIds") && GetProcAddress(xi, MAKEINTRESOURCEA(10)),
               "xinput1_4 #10 XInputGetAudioDeviceIds");
+        /* Version-specific export boundaries across xinput1_1, xinput1_2, xinput9_1_0 */
+        {
+            static const char *const old_dlls[2] = { "xinput1_1.dll", "xinput1_2.dll" };
+            for (int k = 0; k < 2; k++) {
+                HMODULE h = LoadLibraryA(old_dlls[k]);
+                CHECK(h != NULL, "LoadLibrary %s", old_dlls[k]);
+                if (h) {
+                    CHECK(GetProcAddress(h, "XInputGetState") && GetProcAddress(h, "XInputSetState") &&
+                          GetProcAddress(h, "XInputGetCapabilities") && GetProcAddress(h, "XInputEnable") &&
+                          GetProcAddress(h, "XInputGetDSoundAudioDeviceGuids"), "%s core exports", old_dlls[k]);
+                    CHECK(!GetProcAddress(h, "XInputGetKeystroke") && !GetProcAddress(h, "XInputGetBatteryInformation") &&
+                          !GetProcAddress(h, "XInputGetStateEx") && !GetProcAddress(h, MAKEINTRESOURCEA(100)) &&
+                          !GetProcAddress(h, "XInputGetAudioDeviceIds"), "%s lacks 1_3/1_4 exports", old_dlls[k]);
+                    FreeLibrary(h);
+                }
+            }
+            HMODULE x9 = LoadLibraryA("xinput9_1_0.dll");
+            CHECK(x9 != NULL, "LoadLibrary xinput9_1_0");
+            if (x9) {
+                CHECK(GetProcAddress(x9, "XInputGetState") && GetProcAddress(x9, "XInputSetState") &&
+                      GetProcAddress(x9, "XInputGetCapabilities") && GetProcAddress(x9, "XInputGetDSoundAudioDeviceGuids"),
+                      "xinput9_1_0 core exports");
+                CHECK(!GetProcAddress(x9, "XInputEnable") && !GetProcAddress(x9, "XInputGetKeystroke") &&
+                      !GetProcAddress(x9, "XInputGetBatteryInformation") && !GetProcAddress(x9, "XInputGetStateEx") &&
+                      !GetProcAddress(x9, MAKEINTRESOURCEA(100)), "xinput9_1_0 lacks Enable/1_3/1_4 exports");
+                FreeLibrary(x9);
+            }
+        }
         /* Topic 368: manual PE EAT ordinal walk on xinput1_4 (including #6 hole and #103 ordinal-only) */
         {
             IMAGE_DOS_HEADER *dos14 = (IMAGE_DOS_HEADER *)xi;

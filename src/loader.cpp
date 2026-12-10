@@ -210,15 +210,6 @@ static bool addr_in_titania(const void *p);
 static tt_module *builtin_exact_or_family_locked(const char *lname)
 {
     if (tt_module *m = builtin_by_lname_locked(lname)) return m;
-    /* xinput exports live in TT_EXPORTS("xinput", ...) while loaded modules are xinput1_4.dll etc. */
-    if (!strcmp(lname, "xinput")) {
-        char have[64];
-        TT_FOR_EACH_MODULE(m) {
-            if (!m->builtin) continue;
-            base_name_lower(m->name, have, sizeof have, true);
-            if (!strncmp(have, "xinput", 6)) return m;
-        }
-    }
     /* Table name is itself a builtin_group (e.g. "d3dcompiler" for d3dcompiler_47.dll) */
     if (!builtin_group(lname, false)) {
         TT_FOR_EACH_MODULE(m)
@@ -694,7 +685,6 @@ static void visit_nonbase_sources(const char *lname, F &&fn)
         fn("msvcrt", nullptr);
         if (!strcmp(lname, "msvcrt40") || !strcmp(lname, "msvcrt20")) fn("msvcirt", nullptr);
     }
-    else if (!strncmp(lname, "xinput", 6) && strcmp(lname, "xinput") != 0) fn("xinput", nullptr);
     else if (!strcmp(lname, "d3dcompiler_46") || !strcmp(lname, "d3dcompiler_47")) fn("d3dcompiler", nullptr);
     else if (!strcmp(lname, "ddraw_")) fn("ddraw", nullptr);
     else if (!strcmp(lname, "atiadlxy")) fn("atiadlxx", nullptr);
@@ -1110,7 +1100,7 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
     bool base = is_base_dll(lname);
     if (!base && is_apiset_name(lname)) return false;
     bool is_ntdll = !strcmp(lname, "ntdll");
-    const char *ord_table = !strncmp(lname, "xinput", 6) ? "xinput" : lname;
+    const char *ord_table = lname;
     size_t cap = 0, zw_cap = 0, zw_bytes = 0, ord_cap = 0;
     auto count_source = [&](const char *table_dll, bool (*keep)(const char *)) {
         for (tt_export_table *t = export_tables; t; t = t->next) {
@@ -4540,7 +4530,7 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
         /* Explicit "#N" ordinal-only exports (not in ordinals.inc, e.g. xinput1_4!#101..#104): route through
          * the builtin PE EAT for in-image thunk pointer identity while preserving NULL for unpinned holes. */
         if (!name && !lookup && ld && ordinal > 0) {
-            const char *ord_table = !strncmp(mlname, "xinput", 6) ? "xinput" : mlname;
+            const char *ord_table = mlname;
             bool has_ord = false;
             for (tt_export_table *t = export_tables; t && !has_ord; t = t->next) {
                 if (strcmp(t->dll, ord_table)) continue;

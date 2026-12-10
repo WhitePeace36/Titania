@@ -1209,10 +1209,28 @@ void tt_joy_hat_state(const tt_joy_layout *l, int hat, const int *abs, const uin
     *x = vx < 0 ? -1 : vx > 0; *y = vy < 0 ? -1 : vy > 0;
 }
 
-TT_EXPORTS("xinput", xinput,
-    TT_X(XInputGetState), TT_X(XInputSetState), TT_X(XInputGetCapabilities), TT_X(XInputGetBatteryInformation), TT_X(XInputGetKeystroke),
-    TT_X(XInputEnable), TT_X(XInputGetDSoundAudioDeviceGuids), TT_X(XInputGetAudioDeviceIds), TT_X(XInputGetStateEx),
-    TT_X(XInputGetCapabilitiesEx),
+TT_EXPORTS("xinput9_1_0", xinput9_1_0,
+    TT_X(XInputGetState), TT_X(XInputSetState), TT_X(XInputGetCapabilities), TT_X(XInputGetDSoundAudioDeviceGuids))
+
+TT_EXPORTS("xinput1_1", xinput1_1,
+    TT_X(XInputGetState), TT_X(XInputSetState), TT_X(XInputGetCapabilities), TT_X(XInputEnable),
+    TT_X(XInputGetDSoundAudioDeviceGuids))
+
+TT_EXPORTS("xinput1_2", xinput1_2,
+    TT_X(XInputGetState), TT_X(XInputSetState), TT_X(XInputGetCapabilities), TT_X(XInputEnable),
+    TT_X(XInputGetDSoundAudioDeviceGuids))
+
+TT_EXPORTS("xinput1_3", xinput1_3,
+    TT_X(XInputGetState), TT_X(XInputSetState), TT_X(XInputGetCapabilities), TT_X(XInputEnable),
+    TT_X(XInputGetDSoundAudioDeviceGuids), TT_X(XInputGetBatteryInformation), TT_X(XInputGetKeystroke),
+    TT_X(XInputGetStateEx),
+    { "#100", (void *)tt_XInputGetStateEx }, { "#101", (void *)tt_XInputWaitForGuideButton },
+    { "#102", (void *)tt_XInputCancelGuideButtonWait }, { "#103", (void *)tt_XInputPowerOffController })
+
+TT_EXPORTS("xinput1_4", xinput1_4,
+    TT_X(XInputGetState), TT_X(XInputSetState), TT_X(XInputGetCapabilities), TT_X(XInputEnable),
+    TT_X(XInputGetBatteryInformation), TT_X(XInputGetKeystroke), TT_X(XInputGetAudioDeviceIds),
+    TT_X(XInputGetStateEx), TT_X(XInputGetCapabilitiesEx),
     { "#100", (void *)tt_XInputGetStateEx }, { "#101", (void *)tt_XInputWaitForGuideButton },
     { "#102", (void *)tt_XInputCancelGuideButtonWait }, { "#103", (void *)tt_XInputPowerOffController },
     { "#104", (void *)tt_XInputGetBaseBusInformation }, { "#108", (void *)tt_XInputGetCapabilitiesEx })
