@@ -473,8 +473,17 @@ NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ 
     if (conn_msg_sz && (!probe_rd(conn_msg_sz, sizeof(SIZE_T), &st) || !probe_wr(conn_msg_sz, sizeof(SIZE_T), &st))) return st;
     if (name.empty()) return ST_OBJECT_NAME_INVALID;
 
+    auto trace_port_fail = [&](NTSTATUS code) {
+        if (__builtin_expect(tt_debug >= 2, 0)) {
+            char nb[128];
+            size_t n = 0;
+            for (char16_t c : name) { if (n + 1 >= sizeof(nb)) break; nb[n++] = (c >= 0x20 && c < 0x7f) ? (char)c : '?'; }
+            nb[n] = '\0';
+            TT_TRACE("NtAlpcConnectPort('%s') failed st=0x%08x\n", nb, (unsigned)code);
+        }
+    };
     auto srv = lookup_named_port(name);
-    if (!srv) return ST_OBJECT_NAME_NOT_FOUND;
+    if (!srv) { trace_port_fail(ST_OBJECT_NAME_NOT_FOUND); return ST_OBJECT_NAME_NOT_FOUND; }
 
     auto client_ch = std::make_shared<PortChannel>();
     client_ch->is_alpc = true;
@@ -497,7 +506,7 @@ NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ 
     req.reply_chan = client_ch;
 
     pthread_mutex_lock(&srv->mu);
-    if (srv->disconnected) { pthread_mutex_unlock(&srv->mu); return ST_PORT_DISCONNECTED; }
+    if (srv->disconnected) { pthread_mutex_unlock(&srv->mu); trace_port_fail(ST_PORT_DISCONNECTED); return ST_PORT_DISCONNECTED; }
     srv->pending_connects[mid] = client_ch;
     srv->inbox.push_back(std::move(req));
     pthread_cond_signal(&srv->cv);
@@ -511,6 +520,7 @@ NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ 
             pthread_mutex_lock(&srv->mu);
             srv->pending_connects.erase(mid);
             pthread_mutex_unlock(&srv->mu);
+            trace_port_fail(ST_TIMEOUT);
             return ST_TIMEOUT;
         }
     }
@@ -518,7 +528,7 @@ NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ 
     std::vector<BYTE> reply_data = client_ch->connect_reply_data;
     pthread_mutex_unlock(&client_ch->mu);
 
-    if (!ok) return ST_PORT_CONNECTION_REFUSED;
+    if (!ok) { trace_port_fail(ST_PORT_CONNECTION_REFUSED); return ST_PORT_CONNECTION_REFUSED; }
     if (conn_msg && !reply_data.empty()) {
         PortMsg rep{};
         rep.hdr.u2.s2.Type = LPC_REPLY;
@@ -574,8 +584,17 @@ static WINAPI NTSTATUS tt_NtSecureConnectPort(HANDLE *out, const UNICODE_STRING 
     if (!read_us(port_name, name, &st)) return st;
     if (name.empty()) return ST_OBJECT_NAME_INVALID;
 
+    auto trace_lpc_fail = [&](NTSTATUS code) {
+        if (__builtin_expect(tt_debug >= 2, 0)) {
+            char nb[128];
+            size_t n = 0;
+            for (char16_t c : name) { if (n + 1 >= sizeof(nb)) break; nb[n++] = (c >= 0x20 && c < 0x7f) ? (char)c : '?'; }
+            nb[n] = '\0';
+            TT_TRACE("NtConnectPort('%s') failed st=0x%08x\n", nb, (unsigned)code);
+        }
+    };
     auto srv = lookup_named_port(name);
-    if (!srv) return ST_OBJECT_NAME_NOT_FOUND;
+    if (!srv) { trace_lpc_fail(ST_OBJECT_NAME_NOT_FOUND); return ST_OBJECT_NAME_NOT_FOUND; }
 
     auto client_ch = std::make_shared<PortChannel>();
     client_ch->server = srv;
@@ -594,7 +613,7 @@ static WINAPI NTSTATUS tt_NtSecureConnectPort(HANDLE *out, const UNICODE_STRING 
     req.reply_chan = client_ch;
 
     pthread_mutex_lock(&srv->mu);
-    if (srv->disconnected) { pthread_mutex_unlock(&srv->mu); return ST_PORT_DISCONNECTED; }
+    if (srv->disconnected) { pthread_mutex_unlock(&srv->mu); trace_lpc_fail(ST_PORT_DISCONNECTED); return ST_PORT_DISCONNECTED; }
     srv->pending_connects[mid] = client_ch;
     srv->inbox.push_back(std::move(req));
     pthread_cond_signal(&srv->cv);
@@ -608,7 +627,7 @@ static WINAPI NTSTATUS tt_NtSecureConnectPort(HANDLE *out, const UNICODE_STRING 
     std::vector<BYTE> reply_data = client_ch->connect_reply_data;
     pthread_mutex_unlock(&client_ch->mu);
 
-    if (!ok) return ST_PORT_CONNECTION_REFUSED;
+    if (!ok) { trace_lpc_fail(ST_PORT_CONNECTION_REFUSED); return ST_PORT_CONNECTION_REFUSED; }
     /* the wait may have been long: the caller's buffers are probed again before the results go there */
     if (conn_info_len) {
         ULONG copy_n = (ULONG)std::min<size_t>(clen, reply_data.size());

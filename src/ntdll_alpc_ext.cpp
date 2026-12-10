@@ -214,7 +214,15 @@ static WINAPI NTSTATUS tt_NtAlpcConnectPortEx(HANDLE *out, const OA_ *conn_port_
     if (out_attr && !probe_rd(out_attr, 8, &st)) return st;
     if (in_attr && (!probe_rd(in_attr, 8, &st) || !probe_wr(in_attr, 8, &st))) return st;
     if (!has_name) return ST_OBJECT_NAME_INVALID;
-    return alpc_connect_common(out, name, client_port_oa, port_attr, flags, conn_msg, conn_msg_sz, timeout);
+    st = alpc_connect_common(out, name, client_port_oa, port_attr, flags, conn_msg, conn_msg_sz, timeout);
+    if (__builtin_expect(st != 0 && tt_debug >= 2, 0)) {
+        char nb[128];
+        size_t n = 0;
+        for (char16_t c : name) { if (n + 1 >= sizeof(nb)) break; nb[n++] = (c >= 0x20 && c < 0x7f) ? (char)c : '?'; }
+        nb[n] = '\0';
+        TT_TRACE("NtAlpcConnectPortEx('%s') failed st=0x%08x\n", nb, (unsigned)st);
+    }
+    return st;
 }
 
 static WINAPI NTSTATUS tt_NtAlpcCancelMessage(HANDLE port_h, ULONG flags, ALPC_CONTEXT_ATTR_ *msg_ctx)

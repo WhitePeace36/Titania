@@ -636,16 +636,17 @@ int connect_endpoint(const std::string &protseq, const std::string &endpoint, ui
 /* ------------------------------------------------------------------ the engine's hooks */
 
 /* a connection of a client binding for one call: an idle one or a new one; the caller closes it or puts it back */
-static DWORD binding_connection(Binding *b, const RPC_INTERFACE_ *itf, int *fd, GUID *object, uint32_t *auth)
+static DWORD binding_connection(Binding *b, const RPC_INTERFACE_ *itf, int *fd, GUID *object, uint32_t *auth, bool *reused = nullptr)
 {
     std::string protseq, addr, endpoint;
     uint64_t assoc;
     *fd = -1;
+    if (reused) *reused = false;
     {
         tt::ScopedLock l(b->lock);
         DWORD st = resolve(b, itf);
         if (st) return st;
-        if (!b->idle.empty()) { *fd = b->idle.back(); b->idle.pop_back(); }
+        if (!b->idle.empty()) { *fd = b->idle.back(); b->idle.pop_back(); if (reused) *reused = true; }
         protseq = b->protseq;
         addr = b->addr;
         endpoint = b->endpoint;
@@ -658,40 +659,62 @@ static DWORD binding_connection(Binding *b, const RPC_INTERFACE_ *itf, int *fd, 
     return *fd < 0 ? RPC_S_SERVER_UNAVAILABLE : 0;
 }
 
+static void binding_drain_idle(Binding *b)
+{
+    std::vector<int> dead;
+    {
+        tt::ScopedLock l(b->lock);
+        dead.swap(b->idle);
+    }
+    for (int f : dead) close(f);
+}
+
 DWORD tt_rpc_send_receive(void *handle, RPC_MESSAGE_ *msg, DWORD *fault)
 {
     *fault = 0;
     Binding *b = binding_of(handle);
     if (!b) return RPC_S_INVALID_BINDING;
     if (b->server) return RPC_S_WRONG_KIND_OF_BINDING;
+    if (msg->BufferLength > MAX_MSG - (uint32_t)sizeof(ReqHdr)) return RPC_S_OUT_OF_MEMORY;
     const RPC_INTERFACE_ *itf = (const RPC_INTERFACE_ *)msg->RpcInterfaceInformation;
-    int fd;
-    GUID object;
-    uint32_t auth;
-    if (DWORD st = binding_connection(b, itf, &fd, &object, &auth)) return st;
-    if (msg->BufferLength > MAX_MSG - (uint32_t)sizeof(ReqHdr)) { if (fd >= 0) close(fd); return RPC_S_OUT_OF_MEMORY; }
-    ReqHdr h = {};
-    h.len = (uint32_t)sizeof h + msg->BufferLength;
-    h.type = T_CALL;
-    h.procnum = msg->ProcNum & ~0x8000u;   /* RPC_FLAGS_VALID_BIT: /Os stubs (NdrClientInitializeNew) set it */
-    h.flags = auth;
-    if (itf) { h.itf = itf->InterfaceId.guid; h.vmaj = itf->InterfaceId.ver.major; h.vmin = itf->InterfaceId.ver.minor; }
-    h.object = object;
-    if (!write_all(fd, &h, sizeof h) || (msg->BufferLength && !write_all(fd, msg->Buffer, msg->BufferLength))) { close(fd); return RPC_S_SERVER_UNAVAILABLE; }
-    RepHdr r;
-    if (!read_all(fd, &r, sizeof r) || r.len < sizeof r || r.len > MAX_MSG || (r.type != T_REPLY && r.type != T_FAULT)) { close(fd); return RPC_S_CALL_FAILED; }
-    uint32_t plen = r.len - (uint32_t)sizeof r;
-    uint8_t *p = (uint8_t *)tt_heap_alloc(plen + 8, false);
-    if (!p) { close(fd); return RPC_S_OUT_OF_MEMORY; }
-    if (plen && !read_all(fd, p, plen)) { tt_heap_free(p); close(fd); return RPC_S_CALL_FAILED; }
-    {
-        tt::ScopedLock l(b->lock);
-        b->idle.push_back(fd);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        int fd;
+        GUID object;
+        uint32_t auth;
+        bool reused = false;
+        if (DWORD st = binding_connection(b, itf, &fd, &object, &auth, &reused)) return st;
+        ReqHdr h = {};
+        h.len = (uint32_t)sizeof h + msg->BufferLength;
+        h.type = T_CALL;
+        h.procnum = msg->ProcNum & ~0x8000u;   /* RPC_FLAGS_VALID_BIT: /Os stubs (NdrClientInitializeNew) set it */
+        h.flags = auth;
+        if (itf) { h.itf = itf->InterfaceId.guid; h.vmaj = itf->InterfaceId.ver.major; h.vmin = itf->InterfaceId.ver.minor; }
+        h.object = object;
+        if (!write_all(fd, &h, sizeof h) || (msg->BufferLength && !write_all(fd, msg->Buffer, msg->BufferLength))) {
+            close(fd);
+            if (reused && attempt == 0) { binding_drain_idle(b); continue; }
+            return RPC_S_SERVER_UNAVAILABLE;
+        }
+        RepHdr r;
+        if (!read_all(fd, &r, sizeof r) || r.len < sizeof r || r.len > MAX_MSG || (r.type != T_REPLY && r.type != T_FAULT)) {
+            close(fd);
+            if (reused && attempt == 0) { binding_drain_idle(b); continue; }
+            return RPC_S_CALL_FAILED;
+        }
+        uint32_t plen = r.len - (uint32_t)sizeof r;
+        uint8_t *p = (uint8_t *)tt_heap_alloc(plen + 8, false);
+        if (!p) { close(fd); return RPC_S_OUT_OF_MEMORY; }
+        if (plen && !read_all(fd, p, plen)) { tt_heap_free(p); close(fd); return RPC_S_CALL_FAILED; }
+        {
+            tt::ScopedLock l(b->lock);
+            b->idle.push_back(fd);
+        }
+        if (r.type == T_FAULT) { tt_heap_free(p); *fault = r.status ? r.status : RPC_S_CALL_FAILED; msg->Buffer = nullptr; msg->BufferLength = 0; return 0; }
+        msg->Buffer = p;
+        msg->BufferLength = plen;
+        return 0;
     }
-    if (r.type == T_FAULT) { tt_heap_free(p); *fault = r.status ? r.status : RPC_S_CALL_FAILED; msg->Buffer = nullptr; msg->BufferLength = 0; return 0; }
-    msg->Buffer = p;
-    msg->BufferLength = plen;
-    return 0;
+    return RPC_S_SERVER_UNAVAILABLE;
 }
 
 /* client context handles */
@@ -1148,16 +1171,24 @@ static WINAPI LONG tt_RpcMgmtIsServerListening(void *h)
         Binding *b = binding_of(h);
         if (!b) return RPC_S_INVALID_BINDING;
         if (b->server) return RPC_S_WRONG_KIND_OF_BINDING;
-        ReqHdr q = {};
-        int fd;
-        if (DWORD st = binding_connection(b, nullptr, &fd, &q.object, &q.flags)) return (LONG)st;
-        q.len = (uint32_t)sizeof q;
-        q.type = T_LISTENING;
-        RepHdr r;
-        if (!write_all(fd, &q, sizeof q) || !read_all(fd, &r, sizeof r) || r.type != T_REPLY || r.len != sizeof r) { close(fd); return RPC_S_SERVER_UNAVAILABLE; }
-        tt::ScopedLock l(b->lock);
-        b->idle.push_back(fd);
-        return (LONG)r.status;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            ReqHdr q = {};
+            int fd;
+            bool reused = false;
+            if (DWORD st = binding_connection(b, nullptr, &fd, &q.object, &q.flags, &reused)) return (LONG)st;
+            q.len = (uint32_t)sizeof q;
+            q.type = T_LISTENING;
+            RepHdr r;
+            if (!write_all(fd, &q, sizeof q) || !read_all(fd, &r, sizeof r) || r.type != T_REPLY || r.len != sizeof r) {
+                close(fd);
+                if (reused && attempt == 0) { binding_drain_idle(b); continue; }
+                return RPC_S_SERVER_UNAVAILABLE;
+            }
+            tt::ScopedLock l(b->lock);
+            b->idle.push_back(fd);
+            return (LONG)r.status;
+        }
+        return RPC_S_SERVER_UNAVAILABLE;
     }
     tt::ScopedLock l(srv_lock);
     return listening && !stop_requested ? 0 : RPC_S_NOT_LISTENING;

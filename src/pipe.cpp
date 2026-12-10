@@ -671,7 +671,12 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
         tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE;
     }
     ns *n = ns_open(pipe_base(name), true);
-    if (!n) { tt_set_last_error(1450 /* ERROR_NO_SYSTEM_RESOURCES */); return INVALID_HANDLE_VALUE; }
+    if (!n) {
+        if (__builtin_expect(tt_debug >= 2, 0))
+            TT_TRACE("CreateNamedPipeW('%s') ns_open failed errno=%d -> err=1450\n", name, errno);
+        tt_set_last_error(1450 /* ERROR_NO_SYSTEM_RESOURCES */);
+        return INVALID_HANDLE_VALUE;
+    }
     bool message = pipe_mode & 4;
     guard(n);
     ns_page *pg = n->pg;
@@ -692,21 +697,26 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
     int inst = -1, ls = -1;
     tt_object *o = nullptr;
     tt_pipe *p = nullptr;
+    int saved_errno = 0;
     if (!err) {
         inst = open((n->base + ".ns").c_str(), O_RDWR | O_CLOEXEC);
         std::string sp = sock_path(n, slot, (uint32_t)getpid());
         unlink(sp.c_str());
         ls = socket(AF_UNIX, (pg->pipe_mode & 4 ? SOCK_SEQPACKET : SOCK_STREAM) | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
         sockaddr_un a;
-        if (inst < 0 || !lk(inst, F_OFD_SETLK, F_RDLCK, 1 + slot) || ls < 0 || !fill_addr(a, sp) || bind(ls, (sockaddr *)&a, sizeof a) || listen(ls, 4))
+        if (inst < 0 || !lk(inst, F_OFD_SETLK, F_RDLCK, 1 + slot) || ls < 0 || !fill_addr(a, sp) || bind(ls, (sockaddr *)&a, sizeof a) || listen(ls, 4)) {
+            saved_errno = errno;
             err = 1450;
-        else {
+        } else {
             o = tt_object_new(TT_OBJ_FILE);
             p = o ? new (std::nothrow) tt_pipe() : nullptr;
             if (!p) err = ERROR_NOT_ENOUGH_MEMORY;
         }
     }
     if (err) {
+        if (__builtin_expect(tt_debug >= 2, 0))
+            TT_TRACE("CreateNamedPipeW('%s') failed err=%u errno=%d inst=%d ls=%d live=%d slot=%d\n",
+                     name, (unsigned)err, saved_errno, inst, ls, live, slot);
         if (o) tt_object_release(o);
         if (inst >= 0) close(inst);
         if (ls >= 0) close(ls);

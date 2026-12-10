@@ -1390,8 +1390,15 @@ HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWOR
         auto it = g_mailslots.find(key);
         if (it != g_mailslots.end()) { c = it->second; mailslot_core_ref(c); }
     }
-    if (!c) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    if (!c) {
+        if (__builtin_expect(tt_debug >= 2, 0))
+            TT_TRACE("mailslot client open '%s' miss -> err=%u\n", subname, (unsigned)ERROR_FILE_NOT_FOUND);
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
     if (!(share & 1u /* FILE_SHARE_READ */)) {
+        if (__builtin_expect(tt_debug >= 2, 0))
+            TT_TRACE("mailslot client open '%s' share=0x%x -> err=32\n", subname, (unsigned)share);
         mailslot_core_release(c);
         tt_set_last_error(32u /* ERROR_SHARING_VIOLATION */);
         return INVALID_HANDLE_VALUE;

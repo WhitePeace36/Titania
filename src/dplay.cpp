@@ -1252,6 +1252,7 @@ struct DP4Obj {
     std::atomic<LONG>  ref{ 1 };
     std::mutex         mtx;
     bool               initialized = false;
+    bool               wsa_started = false;
     bool               session_open = false;
     GUID               sp_guid = {};
     std::vector<BYTE>  session_desc;
@@ -1260,6 +1261,12 @@ struct DP4Obj {
     DWORD              next_id = 1;
     struct Msg { DWORD from, to; std::vector<BYTE> body; };
     std::deque<Msg>    inbox;
+    ~DP4Obj() {
+        if (wsa_started) {
+            auto wsa_cleanup = (int (WINAPI *)(void))tt_builtin_lookup("ws2_32", "WSACleanup");
+            if (wsa_cleanup) wsa_cleanup();
+        }
+    }
 };
 
 static DP4Obj *dp4_from_a(void *p)   { return ((DP4SubIface *)p)->parent; }
@@ -1513,9 +1520,9 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
         }
         if (csock < 0) continue;
 
-        uint8_t buf[sizeof(DP_SpHeader_) + sizeof(DP_EnumReply_) + 512];
+        uint8_t buf[8192];
         size_t got = 0;
-        int64_t rdead = dp_now_ms() + 50;
+        int64_t rdead = dp_now_ms() + 80;
         while (got < sizeof(buf)) {
             int64_t rrem = rdead - dp_now_ms();
             if (rrem <= 0) break;
@@ -1532,45 +1539,61 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
         }
         close(csock);
 
-        if (got < sizeof(DP_SpHeader_) + sizeof(DP_EnumReply_)) continue;
-        DP_EnumReply_ rep{};
-        memcpy(&rep, buf + sizeof(DP_SpHeader_), sizeof(rep));
-        if (rep.header.magic != 0x79616c70u || rep.header.command != 1) continue;
+        size_t off = 0;
+        while (off + sizeof(DP_SpHeader_) + sizeof(DP_EnumReply_) <= got) {
+            DP_SpHeader_ sp_hdr{};
+            memcpy(&sp_hdr, buf + off, sizeof(sp_hdr));
+            size_t msg_len = (size_t)(sp_hdr.mixed & 0xFFFFFu);
+            if (msg_len < sizeof(DP_SpHeader_) + sizeof(DP_EnumReply_) || off + msg_len > got)
+                msg_len = got - off;
 
-        DPSESSIONDESC2_ sd = rep.dpsd;
-        sd.dwSize = sizeof(DPSESSIONDESC2_);
-        sd.lpszSessionName = nullptr;
-        sd.lpszPassword = nullptr;
-
-        bool dup = false;
-        for (const GUID &g : seen) if (guid_eq(g, sd.guidInstance)) { dup = true; break; }
-        if (dup) continue;
-        seen.push_back(sd.guidInstance);
-
-        std::vector<WCHAR> name_w;
-        std::string name_a;
-        size_t payload_len = got - sizeof(DP_SpHeader_);
-        if (rep.nameOffset >= sizeof(DP_EnumReply_) &&
-            rep.nameOffset <= payload_len &&
-            (payload_len - rep.nameOffset) >= 2) {
-            size_t name_off = sizeof(DP_SpHeader_) + (size_t)rep.nameOffset;
-            size_t avail = (payload_len - (size_t)rep.nameOffset) / 2;
-            for (size_t i = 0; i < avail && i < 255; i++) {
-                WCHAR c = 0;
-                memcpy(&c, buf + name_off + i * 2, 2);
-                if (!c) break;
-                name_w.push_back(c);
-                name_a.push_back(c < 0x80 ? (char)c : '?');
+            DP_EnumReply_ rep{};
+            memcpy(&rep, buf + off + sizeof(DP_SpHeader_), sizeof(rep));
+            if (rep.header.magic != 0x79616c70u || rep.header.command != 1) {
+                off += msg_len;
+                continue;
             }
-        }
-        name_w.push_back(0);
-        if (ansi) sd.lpszSessionNameA = (char *)name_a.c_str();
-        else sd.lpszSessionName = name_w.data();
 
-        if (!cb(&sd, &cb_timeout, 0, ctx)) {
-            stopped = true;
-            break;
+            DPSESSIONDESC2_ sd = rep.dpsd;
+            sd.dwSize = sizeof(DPSESSIONDESC2_);
+            sd.lpszSessionName = nullptr;
+            sd.lpszPassword = nullptr;
+
+            bool dup = false;
+            for (const GUID &g : seen) if (guid_eq(g, sd.guidInstance)) { dup = true; break; }
+            if (dup) {
+                off += msg_len;
+                continue;
+            }
+            seen.push_back(sd.guidInstance);
+
+            std::vector<WCHAR> name_w;
+            std::string name_a;
+            size_t payload_len = msg_len - sizeof(DP_SpHeader_);
+            if (rep.nameOffset >= sizeof(DP_EnumReply_) &&
+                rep.nameOffset <= payload_len &&
+                (payload_len - rep.nameOffset) >= 2) {
+                size_t name_off = off + sizeof(DP_SpHeader_) + (size_t)rep.nameOffset;
+                size_t avail = (payload_len - (size_t)rep.nameOffset) / 2;
+                for (size_t i = 0; i < avail && i < 255; i++) {
+                    WCHAR c = 0;
+                    memcpy(&c, buf + name_off + i * 2, 2);
+                    if (!c) break;
+                    name_w.push_back(c);
+                    name_a.push_back(c < 0x80 ? (char)c : '?');
+                }
+            }
+            name_w.push_back(0);
+            if (ansi) sd.lpszSessionNameA = (char *)name_a.c_str();
+            else sd.lpszSessionName = name_w.data();
+
+            if (!cb(&sd, &cb_timeout, 0, ctx)) {
+                stopped = true;
+                break;
+            }
+            off += msg_len;
         }
+        if (stopped) break;
     }
 
     close(lsock);
@@ -1652,11 +1675,24 @@ static HRESULT WINAPI dp4_GetSessionDesc(DP4Obj *s, void *buf, DWORD *psz)
 }
 static HRESULT WINAPI dp4_Initialize(DP4Obj *s, const GUID *guid)
 {
-    std::lock_guard<std::mutex> l(s->mtx);
-    if (s->initialized) return DPERR_ALREADYINITIALIZED_;
-    if (guid && tt_mem_readable(guid, sizeof(GUID))) s->sp_guid = *guid;
-    else s->sp_guid = DPSPGUID_TCPIP_;
-    s->initialized = true;
+    GUID sp = DPSPGUID_TCPIP_;
+    if (guid && tt_mem_readable(guid, sizeof(GUID))) sp = *guid;
+    {
+        std::lock_guard<std::mutex> l(s->mtx);
+        if (s->initialized) return DPERR_ALREADYINITIALIZED_;
+        s->sp_guid = sp;
+        s->initialized = true;
+    }
+    if (guid_eq(sp, DPSPGUID_TCPIP_)) {
+        auto wsa_startup = (int (WINAPI *)(WORD, void *))tt_builtin_lookup("ws2_32", "WSAStartup");
+        if (wsa_startup) {
+            alignas(8) BYTE wsadata[512] = {};
+            if (wsa_startup(0x0002, wsadata) == 0) {
+                std::lock_guard<std::mutex> l(s->mtx);
+                s->wsa_started = true;
+            }
+        }
+    }
     return DP_OK_;
 }
 static HRESULT WINAPI dp4_Open(DP4Obj *s, const void *desc, DWORD)

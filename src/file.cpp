@@ -165,7 +165,13 @@ HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD dis
         return tt_handle_alloc(file_obj(fd, NULL));
     }
     if ((!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) && !strncasecmp(wpath + 4, "pipe\\", 5)) {
-        return tt_pipe_open_client(wpath + 9, acc, flags);
+        HANDLE h = tt_pipe_open_client(wpath + 9, acc, flags);
+        if (__builtin_expect(h == INVALID_HANDLE_VALUE && tt_debug >= 2, 0)) {
+            DWORD e = tt_get_last_error();
+            TT_TRACE("CreateFile pipe client '%s' failed err=%u\n", wpath + 9, (unsigned)e);
+            tt_set_last_error(e);
+        }
+        return h;
     }
     if ((!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) && !strncasecmp(wpath + 4, "mailslot\\", 9)) {
         return ::tt_mailslot_open_client(wpath + 13, acc, share, disp, flags);
@@ -714,7 +720,10 @@ struct ex_apc { io_completion_t fn; DWORD err, bytes; void *ov; };
 static WINAPI void ex_apc_thunk(ULONG_PTR p) { ex_apc *a = (ex_apc *)p; ex_apc c = *a; free(a); c.fn(c.err, c.bytes, c.ov); }
 static void queue_ex_apc(io_completion_t fn, DWORD err, DWORD bytes, void *ov)
 {
-    ex_apc *a = (ex_apc *)malloc(sizeof *a); a->fn = fn; a->err = err; a->bytes = bytes; a->ov = ov;
+    if (!fn) return;
+    ex_apc *a = (ex_apc *)malloc(sizeof *a);
+    if (!a) return;
+    a->fn = fn; a->err = err; a->bytes = bytes; a->ov = ov;
     tt_queue_apc(tt_current(), ex_apc_thunk, (ULONG_PTR)a);
 }
 static BOOL file_io_ex(HANDLE h, void *b, DWORD n, OVERLAPPED *ov, io_completion_t cb, bool write)

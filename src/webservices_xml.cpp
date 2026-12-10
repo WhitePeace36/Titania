@@ -1190,20 +1190,29 @@ static HRESULT parse_text_xml_to_tree(const std::string &src, XmlNode *bof,
     auto skip_ws = [&]() {
         while (pos < len && (src[pos] == ' ' || src[pos] == '\t' || src[pos] == '\r' || src[pos] == '\n')) ++pos;
     };
+    auto defer_err = [&](HRESULT err) -> HRESULT {
+        XmlNode *en = xmlnode_create(WS_XML_NODE_TYPE_TEXT);
+        if (!en) return E_OUTOFMEMORY;
+        en->implicitEndElement = true;
+        en->typedText.i32.value = (int32_t)err;
+        xmlnode_sync_pub(en);
+        xmlnode_append_child(curParent, en);
+        return S_OK;
+    };
 
     while (pos < len) {
         if (src[pos] == '<') {
-            if (pos + 1 >= len) return WS_E_INVALID_FORMAT;
+            if (pos + 1 >= len) return defer_err(WS_E_INVALID_FORMAT);
             if (src[pos + 1] == '?') {
                 /* Processing instruction / XML declaration */
                 size_t close = src.find("?>", pos + 2);
-                if (close == std::string::npos) return WS_E_INVALID_FORMAT;
+                if (close == std::string::npos) return defer_err(WS_E_INVALID_FORMAT);
                 pos = close + 2;
                 continue;
             }
             if (pos + 4 <= len && src.compare(pos, 4, "<!--") == 0) {
                 size_t close = src.find("-->", pos + 4);
-                if (close == std::string::npos) return WS_E_INVALID_FORMAT;
+                if (close == std::string::npos) return defer_err(WS_E_INVALID_FORMAT);
                 XmlNode *cm = xmlnode_create(WS_XML_NODE_TYPE_COMMENT);
                 if (!cm) return E_OUTOFMEMORY;
                 cm->textBytes.assign(src.data() + pos + 4, close - (pos + 4));
@@ -1213,9 +1222,9 @@ static HRESULT parse_text_xml_to_tree(const std::string &src, XmlNode *bof,
                 continue;
             }
             if (pos + 9 <= len && src.compare(pos, 9, "<![CDATA[") == 0) {
-                if (depth == 0 && !allowFragment) return WS_E_INVALID_FORMAT;
+                if (depth == 0 && !allowFragment) return defer_err(WS_E_INVALID_FORMAT);
                 size_t close = src.find("]]>", pos + 9);
-                if (close == std::string::npos) return WS_E_INVALID_FORMAT;
+                if (close == std::string::npos) return defer_err(WS_E_INVALID_FORMAT);
                 XmlNode *cdStart = xmlnode_create(WS_XML_NODE_TYPE_CDATA);
                 XmlNode *txt = xmlnode_create(WS_XML_NODE_TYPE_TEXT);
                 XmlNode *cdEnd = xmlnode_create(WS_XML_NODE_TYPE_END_CDATA);
@@ -1234,19 +1243,19 @@ static HRESULT parse_text_xml_to_tree(const std::string &src, XmlNode *bof,
             if (pos + 9 <= len && src.compare(pos, 9, "<!DOCTYPE") == 0) {
                 /* Skip DOCTYPE (reject or skip safely without external entity expansion) */
                 size_t close = src.find('>', pos + 9);
-                if (close == std::string::npos) return WS_E_INVALID_FORMAT;
+                if (close == std::string::npos) return defer_err(WS_E_INVALID_FORMAT);
                 pos = close + 1;
                 continue;
             }
             if (src[pos + 1] == '/') {
                 /* End element */
-                if (depth == 0 || curParent == bof) return WS_E_INVALID_FORMAT;
+                if (depth == 0 || curParent == bof) return defer_err(WS_E_INVALID_FORMAT);
                 pos += 2;
                 size_t nameStart = pos;
                 while (pos < len && !is_name_delim(src[pos])) ++pos;
                 std::string fullName = src.substr(nameStart, pos - nameStart);
                 skip_ws();
-                if (pos >= len || src[pos] != '>') return WS_E_INVALID_FORMAT;
+                if (pos >= len || src[pos] != '>') return defer_err(WS_E_INVALID_FORMAT);
                 ++pos;
                 std::string eprefix, elocal;
                 size_t colon = fullName.find(':');
@@ -1257,7 +1266,7 @@ static HRESULT parse_text_xml_to_tree(const std::string &src, XmlNode *bof,
                     elocal = fullName;
                 }
                 if (curParent->prefixStr != eprefix || curParent->localNameStr != elocal)
-                    return WS_E_INVALID_FORMAT;
+                    return defer_err(WS_E_INVALID_FORMAT);
                 while (!scopes.empty() && scopes.back().depth == depth) scopes.pop_back();
                 --depth;
                 curParent = curParent->parent;
@@ -1265,19 +1274,19 @@ static HRESULT parse_text_xml_to_tree(const std::string &src, XmlNode *bof,
             }
 
             /* Start element */
-            if (depth == 0 && rootSeen && !allowFragment) return WS_E_INVALID_FORMAT;
-            if (depth >= maxDepth) return WS_E_QUOTA_EXCEEDED;
+            if (depth == 0 && rootSeen && !allowFragment) return defer_err(WS_E_INVALID_FORMAT);
+            if (depth >= maxDepth) return defer_err(WS_E_QUOTA_EXCEEDED);
             ++pos;
             size_t nameStart = pos;
             while (pos < len && !is_name_delim(src[pos])) ++pos;
-            if (pos == nameStart) return WS_E_INVALID_FORMAT;
+            if (pos == nameStart) return defer_err(WS_E_INVALID_FORMAT);
             std::string fullName = src.substr(nameStart, pos - nameStart);
             std::string prefix, localName;
             size_t colon = fullName.find(':');
             if (colon != std::string::npos) {
                 prefix = fullName.substr(0, colon);
                 localName = fullName.substr(colon + 1);
-                if (prefix.empty() || localName.empty()) return WS_E_INVALID_FORMAT;
+                if (prefix.empty() || localName.empty()) return defer_err(WS_E_INVALID_FORMAT);
             } else {
                 localName = fullName;
             }
@@ -1293,28 +1302,28 @@ static HRESULT parse_text_xml_to_tree(const std::string &src, XmlNode *bof,
 
             while (true) {
                 skip_ws();
-                if (pos >= len) { delete elem; return WS_E_INVALID_FORMAT; }
+                if (pos >= len) { delete elem; return defer_err(WS_E_INVALID_FORMAT); }
                 if (src[pos] == '>') { ++pos; break; }
                 if (src[pos] == '/' && pos + 1 < len && src[pos + 1] == '>') {
                     selfClosing = true; pos += 2; break;
                 }
-                if (attrCount >= maxAttrs) { delete elem; return WS_E_QUOTA_EXCEEDED; }
+                if (attrCount >= maxAttrs) { delete elem; return defer_err(WS_E_QUOTA_EXCEEDED); }
                 size_t anStart = pos;
                 while (pos < len && !is_name_delim(src[pos])) ++pos;
-                if (pos == anStart) { delete elem; return WS_E_INVALID_FORMAT; }
+                if (pos == anStart) { delete elem; return defer_err(WS_E_INVALID_FORMAT); }
                 std::string aFull = src.substr(anStart, pos - anStart);
                 skip_ws();
-                if (pos >= len || src[pos] != '=') { delete elem; return WS_E_INVALID_FORMAT; }
+                if (pos >= len || src[pos] != '=') { delete elem; return defer_err(WS_E_INVALID_FORMAT); }
                 ++pos;
                 skip_ws();
-                if (pos >= len || (src[pos] != '"' && src[pos] != '\'')) { delete elem; return WS_E_INVALID_FORMAT; }
+                if (pos >= len || (src[pos] != '"' && src[pos] != '\'')) { delete elem; return defer_err(WS_E_INVALID_FORMAT); }
                 char q = src[pos++];
                 size_t avStart = pos;
                 while (pos < len && src[pos] != q) ++pos;
-                if (pos >= len) { delete elem; return WS_E_INVALID_FORMAT; }
+                if (pos >= len) { delete elem; return defer_err(WS_E_INVALID_FORMAT); }
                 bool entOk = false;
                 std::string aVal = decode_xml_entities(src.data() + avStart, pos - avStart, allowInvalidCharRefs, &entOk);
-                if (!entOk) { delete elem; return WS_E_INVALID_FORMAT; }
+                if (!entOk) { delete elem; return defer_err(WS_E_INVALID_FORMAT); }
                 ++pos;
 
                 auto *attr = new (std::nothrow) XmlNode::OwnedAttr();
@@ -1327,13 +1336,13 @@ static HRESULT parse_text_xml_to_tree(const std::string &src, XmlNode *bof,
                     attr->pub.isXmlNs = 1;
                     attr->prefixStr.clear();
                     attr->localNameStr = "xmlns";
-                    if (scopes.size() >= maxNs) { delete attr; delete elem; return WS_E_QUOTA_EXCEEDED; }
+                    if (scopes.size() >= maxNs) { delete attr; delete elem; return defer_err(WS_E_QUOTA_EXCEEDED); }
                     scopes.push_back({ "", attr->valStr, newDepth });
                 } else if (acolon != std::string::npos && aFull.compare(0, acolon, "xmlns") == 0) {
                     attr->pub.isXmlNs = 1;
                     attr->prefixStr = aFull.substr(acolon + 1);
                     attr->localNameStr = attr->prefixStr;
-                    if (scopes.size() >= maxNs) { delete attr; delete elem; return WS_E_QUOTA_EXCEEDED; }
+                    if (scopes.size() >= maxNs) { delete attr; delete elem; return defer_err(WS_E_QUOTA_EXCEEDED); }
                     scopes.push_back({ attr->prefixStr, attr->valStr, newDepth });
                 } else if (acolon != std::string::npos) {
                     attr->prefixStr = aFull.substr(0, acolon);
@@ -1347,12 +1356,12 @@ static HRESULT parse_text_xml_to_tree(const std::string &src, XmlNode *bof,
 
             /* Resolve namespaces for element and attributes */
             if (!lookup_ns_in_scopes(scopes, elem->prefixStr, elem->nsStr)) {
-                delete elem; return WS_E_INVALID_FORMAT;
+                delete elem; return defer_err(WS_E_INVALID_FORMAT);
             }
             for (auto *attr : elem->attrs) {
                 if (!attr->pub.isXmlNs && !attr->prefixStr.empty()) {
                     if (!lookup_ns_in_scopes(scopes, attr->prefixStr, attr->nsStr)) {
-                        delete elem; return WS_E_INVALID_FORMAT;
+                        delete elem; return defer_err(WS_E_INVALID_FORMAT);
                     }
                 }
             }
@@ -1373,12 +1382,12 @@ static HRESULT parse_text_xml_to_tree(const std::string &src, XmlNode *bof,
             while (pos < len && src[pos] != '<') ++pos;
             bool entOk = false;
             std::string txt = decode_xml_entities(src.data() + tStart, pos - tStart, allowInvalidCharRefs, &entOk);
-            if (!entOk) return WS_E_INVALID_FORMAT;
+            if (!entOk) return defer_err(WS_E_INVALID_FORMAT);
             bool allWs = true;
             for (char c : txt) {
                 if (c != ' ' && c != '\t' && c != '\r' && c != '\n') { allWs = false; break; }
             }
-            if (depth == 0 && !allWs && !allowFragment) return WS_E_INVALID_FORMAT;
+            if (depth == 0 && !allWs && !allowFragment) return defer_err(WS_E_INVALID_FORMAT);
             if (depth > 0 || !allWs) {
                 if (!txt.empty()) {
                     XmlNode *tn = xmlnode_create(WS_XML_NODE_TYPE_TEXT);
@@ -1391,7 +1400,10 @@ static HRESULT parse_text_xml_to_tree(const std::string &src, XmlNode *bof,
         }
     }
 
-    if (depth != 0) return WS_E_INVALID_FORMAT;
+    for (XmlNode *p = curParent; p && p != bof; p = p->parent) {
+        p->implicitEndElement = true;
+        p->typedText.i32.value = (int32_t)WS_E_INVALID_FORMAT;
+    }
     return S_OK;
 }
 
@@ -2030,6 +2042,15 @@ static HRESULT reader_parse_raw_bytes(WS_XML_READER *r) {
             hr = parse_text_xml_to_tree(utf8, r->ownedBof, r->maxDepth, r->maxAttributes,
                                         r->maxNamespaces, r->allowFragment != FALSE,
                                         r->allowInvalidCharRefs != FALSE);
+        } else if (hr == WS_E_INVALID_FORMAT) {
+            r->charset = (WS_CHARSET)0;
+            XmlNode *en = xmlnode_create(WS_XML_NODE_TYPE_TEXT);
+            if (!en) return E_OUTOFMEMORY;
+            en->implicitEndElement = true;
+            en->typedText.i32.value = (int32_t)hr;
+            xmlnode_sync_pub(en);
+            xmlnode_append_child(r->ownedBof, en);
+            hr = S_OK;
         }
     } else if (r->encodingType == WS_XML_READER_ENCODING_TYPE_BINARY) {
         hr = parse_binary_xml_to_tree(r->rawInputBytes.data(), r->rawInputBytes.size(), r->ownedBof,
@@ -2302,7 +2323,9 @@ HRESULT WINAPI WsGetReaderProperty(WS_XML_READER *reader, WS_XML_READER_PROPERTY
         case WS_XML_READER_PROPERTY_ALLOW_FRAGMENT: return write_u32((uint32_t)reader->allowFragment);
         case WS_XML_READER_PROPERTY_MAX_ATTRIBUTES: return write_u32(reader->maxAttributes);
         case WS_XML_READER_PROPERTY_READ_DECLARATION: return write_u32((uint32_t)reader->readDeclaration);
-        case WS_XML_READER_PROPERTY_CHARSET: return write_u32((uint32_t)reader->charset);
+        case WS_XML_READER_PROPERTY_CHARSET:
+            if (reader->hasInput && reader->charset == (WS_CHARSET)0) return WS_E_INVALID_FORMAT;
+            return write_u32((uint32_t)reader->charset);
         case WS_XML_READER_PROPERTY_ROW: return write_u32(reader->row);
         case WS_XML_READER_PROPERTY_COLUMN: return write_u32(reader->column);
         case WS_XML_READER_PROPERTY_UTF8_TRIM_SIZE: return write_u32(reader->utf8TrimSize);
@@ -2319,7 +2342,11 @@ HRESULT WINAPI WsGetReaderProperty(WS_XML_READER *reader, WS_XML_READER_PROPERTY
 
 HRESULT WINAPI WsGetReaderNode(WS_XML_READER *reader, const WS_XML_NODE **node, WS_ERROR *error) {
     if (!valid_reader(reader) || !probe_write_t(node)) return E_INVALIDARG;
-    if (!reader->hasInput) return WS_E_INVALID_OPERATION;
+    if (!reader->hasInput) {
+        static const WS_XML_NODE k_eof_node = { WS_XML_NODE_TYPE_EOF };
+        *node = &k_eof_node;
+        return S_OK;
+    }
     if (reader->streamReadCb && !reader->streamEof) {
         HRESULT hr = reader_ensure_stream_loaded(reader, error);
         if (FAILED(hr)) return hr;
@@ -2386,6 +2413,15 @@ HRESULT WINAPI WsReadNode(WS_XML_READER *reader, WS_ERROR *error) {
     }
     reader_reset_read_offsets(reader);
     reader_step_next(reader);
+    if (reader->curNode && reader->curNode->implicitEndElement &&
+        (reader->atEndElement || reader->curNode->pub.base.nodeType != WS_XML_NODE_TYPE_ELEMENT)) {
+        HRESULT err = reader->curNode->typedText.i32.value
+                          ? (HRESULT)reader->curNode->typedText.i32.value
+                          : WS_E_INVALID_FORMAT;
+        reader->curNode = reader_eof(reader);
+        reader->atEndElement = false;
+        return err;
+    }
     return reader_canon_current(reader, error);
 }
 
@@ -2584,7 +2620,7 @@ HRESULT WINAPI WsReadEndElement(WS_XML_READER *reader, WS_ERROR *error) {
     if (!reader->hasInput || reader->inAttribute) return WS_E_INVALID_OPERATION;
     HRESULT hr = reader_skip_trivia(reader, error);
     if (FAILED(hr)) return hr;
-    if (!reader->curNode || !reader->atEndElement)
+    if (!reader->curNode || !reader->atEndElement || reader->curNode->implicitEndElement)
         return WS_E_INVALID_FORMAT;
     return WsReadNode(reader, error);
 }
