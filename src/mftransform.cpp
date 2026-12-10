@@ -1034,17 +1034,19 @@ template <class F> static HRESULT unregister_local(F match)
     }
     return found ? S_OK : (HRESULT)0x80070490;
 }
-static WINAPI HRESULT tt_MFTRegisterLocal(tt::IUnknown *factory, const GUID &category, const WCHAR *name, UINT32 flags, UINT32 nin,
+static WINAPI HRESULT tt_MFTRegisterLocal(tt::IUnknown *factory, const GUID *category, const WCHAR *name, UINT32 flags, UINT32 nin,
                                           const MFT_REGISTER_TYPE_INFO_ *in, UINT32 nout, const MFT_REGISTER_TYPE_INFO_ *out)
 {
     if (!factory) return E_POINTER;
-    return register_local(factory, GUID{}, category, name, flags, nin, in, nout, out);
+    if (!category) return E_INVALIDARG;
+    return register_local(factory, GUID{}, *category, name, flags, nin, in, nout, out);
 }
 /* activation creates the CLSID through COM (a class the program registered, or a builtin) */
-static WINAPI HRESULT tt_MFTRegisterLocalByCLSID(const GUID &clsid, const GUID &category, const WCHAR *name, UINT32 flags, UINT32 nin,
+static WINAPI HRESULT tt_MFTRegisterLocalByCLSID(const GUID *clsid, const GUID *category, const WCHAR *name, UINT32 flags, UINT32 nin,
                                                  const MFT_REGISTER_TYPE_INFO_ *in, UINT32 nout, const MFT_REGISTER_TYPE_INFO_ *out)
 {
-    return register_local(nullptr, clsid, category, name, flags, nin, in, nout, out);
+    if (!clsid || !category) return E_INVALIDARG;
+    return register_local(nullptr, *clsid, *category, name, flags, nin, in, nout, out);
 }
 /* NULL unregisters every local MFT, by factory and by CLSID */
 static WINAPI HRESULT tt_MFTUnregisterLocal(tt::IUnknown *factory)

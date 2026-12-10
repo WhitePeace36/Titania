@@ -539,12 +539,13 @@ bool ext_is(const WCHAR *ext, const char *s) { return !sicmp(ext, L<WCHAR>(s).c_
 
 TT_COM_CLASS(QueryAssociations, CLSID_QueryAssociations_, create_qa)
 
-static WINAPI HRESULT tt_AssocCreate(GUID clsid, const GUID &iid, void **out)
+static WINAPI HRESULT tt_AssocCreate(GUID clsid, const GUID *iid, void **out)
 {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
+    if (!iid) return E_INVALIDARG;
     if (clsid != CLSID_QueryAssociations_) return CLASS_E_CLASSNOTAVAILABLE_;
-    return create_qa(iid, out);
+    return create_qa(*iid, out);
 }
 
 /* one association query: create, Init (with the ASSOCF_INIT_* bits), then the call */

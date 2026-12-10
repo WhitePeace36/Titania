@@ -250,14 +250,15 @@ static WINAPI LONG tt_SHStrDupW(const WCHAR *s, WCHAR **out)
 }
 static WINAPI LONG tt_SHStrDupA(const char *s, WCHAR **out) { if (!out) return E_INVALIDARG; if (!s) { *out = NULL; return E_INVALIDARG; } WCHAR *w = tt_acp2w(s, -1); LONG r = tt_SHStrDupW(w, out); free(w); return r; }
 struct QITAB_ { const GUID *piid; DWORD dwOffset; };
-static WINAPI LONG tt_QISearch(void *self, const QITAB_ *tab, const GUID &iid, void **out)
+static WINAPI LONG tt_QISearch(void *self, const QITAB_ *tab, const GUID *iid, void **out)
 {
     if (!out) return E_POINTER;
+    *out = NULL;
+    if (!self || !iid) return E_INVALIDARG;
     static const GUID iunk = { 0, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
     for (const QITAB_ *t = tab; t && t->piid; t++)
-        if (*t->piid == iid) { tt::IUnknown *u = (tt::IUnknown *)((BYTE *)self + t->dwOffset); u->AddRef(); *out = u; return S_OK; }
-    if (iid == iunk && tab && tab->piid) { tt::IUnknown *u = (tt::IUnknown *)((BYTE *)self + tab->dwOffset); u->AddRef(); *out = u; return S_OK; }
-    *out = NULL;
+        if (*t->piid == *iid) { tt::IUnknown *u = (tt::IUnknown *)((BYTE *)self + t->dwOffset); u->AddRef(); *out = u; return S_OK; }
+    if (*iid == iunk && tab && tab->piid) { tt::IUnknown *u = (tt::IUnknown *)((BYTE *)self + tab->dwOffset); u->AddRef(); *out = u; return S_OK; }
     return E_NOINTERFACE;
 }
 /* "@dll,-id" resource strings are not loaded; plain strings are copied */

@@ -1825,14 +1825,15 @@ static WINAPI HRESULT tt_MFCreateMediaSession(IMFAttributes_ *config, IMFMediaSe
     return S_OK;
 }
 
-static WINAPI HRESULT tt_MFGetService(tt::IUnknown *obj, const GUID &service, const GUID &iid, void **out)
+static WINAPI HRESULT tt_MFGetService(tt::IUnknown *obj, const GUID *service, const GUID *iid, void **out)
 {
     if (!obj) return E_POINTER;
     if (!out) return E_POINTER;
     *out = nullptr;
+    if (!service || !iid) return E_INVALIDARG;
     IMFGetService_ *gs = nullptr;
     if (obj->QueryInterface(IID_IMFGetService, (void **)&gs) < 0) return MF_E_UNSUPPORTED_SERVICE;
-    HRESULT hr = gs->GetService(service, iid, out);
+    HRESULT hr = gs->GetService(*service, *iid, out);
     gs->Release();
     return hr;
 }

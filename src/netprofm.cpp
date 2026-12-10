@@ -537,12 +537,13 @@ HRESULT create_manager(const GUID &iid, void **out)
 TT_COM_CLASS(NetworkListManager, CLSID_NetworkListManager, create_manager)
 
 HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
-static WINAPI HRESULT tt_netprofm_DllGetClassObject(const GUID &clsid, const GUID &iid, void **out)
+static WINAPI HRESULT tt_netprofm_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
-    if (!(clsid == CLSID_NetworkListManager)) return CLASS_E_CLASSNOTAVAILABLE;
-    return tt_com_builtin_class_object(clsid, iid, out);
+    if (!clsid || !iid) return E_INVALIDARG;
+    if (!(*clsid == CLSID_NetworkListManager)) return CLASS_E_CLASSNOTAVAILABLE;
+    return tt_com_builtin_class_object(*clsid, *iid, out);
 }
 static WINAPI HRESULT tt_netprofm_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_netprofm_DllRegisterServer(void) { return S_OK; }

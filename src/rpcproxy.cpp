@@ -30,13 +30,13 @@ struct IPSFactoryBuffer_;
 typedef void (WINAPI *stub_fn)(IRpcStubBuffer_ *, IRpcChannelBuffer_ *, void *msg, DWORD *phase);
 void *tt_ndr_thunk(unsigned i);   /* src/ndr_call.cpp */
 struct IRpcStubBufferVtbl_ {
-    HRESULT (WINAPI *QueryInterface)(IRpcStubBuffer_ *, const GUID &, void **);
+    HRESULT (WINAPI *QueryInterface)(IRpcStubBuffer_ *, const GUID *, void **);
     ULONG (WINAPI *AddRef)(IRpcStubBuffer_ *);
     ULONG (WINAPI *Release)(IRpcStubBuffer_ *);
     HRESULT (WINAPI *Connect)(IRpcStubBuffer_ *, tt::IUnknown *);
     void (WINAPI *Disconnect)(IRpcStubBuffer_ *);
     HRESULT (WINAPI *Invoke)(IRpcStubBuffer_ *, RPCOLEMESSAGE_ *, IRpcChannelBuffer_ *);
-    IRpcStubBuffer_ *(WINAPI *IsIIDSupported)(IRpcStubBuffer_ *, const GUID &);
+    IRpcStubBuffer_ *(WINAPI *IsIIDSupported)(IRpcStubBuffer_ *, const GUID *);
     ULONG (WINAPI *CountRefs)(IRpcStubBuffer_ *);
     HRESULT (WINAPI *DebugServerQueryInterface)(IRpcStubBuffer_ *, void **);
     void (WINAPI *DebugServerRelease)(IRpcStubBuffer_ *, void *);
@@ -142,12 +142,12 @@ static const void *const *get_stub_fwd_vtbl()
 }
 
 extern "C" {
-WINAPI HRESULT tt_rpc_cstd_buf_QueryInterface(IRpcStubBuffer_ *This, const GUID &iid, void **out)
+WINAPI HRESULT tt_rpc_cstd_buf_QueryInterface(IRpcStubBuffer_ *This, const GUID *iid, void **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
-    if (!This) return E_INVALIDARG;
-    if (iid == IID_IUnknown || iid == IID_IRpcStubBuffer_) { *out = This; This->lpVtbl->AddRef(This); return S_OK; }
+    if (!This || !iid) return E_INVALIDARG;
+    if (*iid == IID_IUnknown || *iid == IID_IRpcStubBuffer_) { *out = This; This->lpVtbl->AddRef(This); return S_OK; }
     return E_NOINTERFACE;
 }
 WINAPI ULONG tt_rpc_cstd_buf_AddRef(IRpcStubBuffer_ *This)
@@ -208,11 +208,11 @@ WINAPI HRESULT tt_rpc_cstd_buf_Invoke(IRpcStubBuffer_ *This, RPCOLEMESSAGE_ *msg
         return (LONG)code < 0 ? (HRESULT)code : (HRESULT)(0x80070000u | (code & 0xFFFF));
     return S_OK;
 }
-WINAPI IRpcStubBuffer_ *tt_rpc_cstd_buf_IsIIDSupported(IRpcStubBuffer_ *This, const GUID &iid)
+WINAPI IRpcStubBuffer_ *tt_rpc_cstd_buf_IsIIDSupported(IRpcStubBuffer_ *This, const GUID *iid)
 {
-    if (!This) return nullptr;
+    if (!This || !iid) return nullptr;
     CStdStubBuffer_ *s = (CStdStubBuffer_ *)This;
-    if (*stub_header(s)->piid != iid) return nullptr;
+    if (*stub_header(s)->piid != *iid) return nullptr;
     This->lpVtbl->AddRef(This);
     return This;
 }
@@ -526,7 +526,13 @@ IRpcChannelBuffer_ *tt_ndr_proxy_channel(void *itf, const GUID **iid)
 
 extern "C" {
 /* the IUnknown methods of a generated proxy vtable: the proxy answers through its outer unknown */
-WINAPI HRESULT tt_IUnknown_QueryInterface_Proxy(void *This, const GUID &iid, void **out) { return proxy_of_itf(This)->outer->QueryInterface(iid, out); }
+WINAPI HRESULT tt_IUnknown_QueryInterface_Proxy(void *This, const GUID *iid, void **out)
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!This || !iid) return E_INVALIDARG;
+    return proxy_of_itf(This)->outer->QueryInterface(*iid, out);
+}
 }   /* extern "C" */
 /* the outer unknown of a proxy/stub DLL's proxy interface (orpc's proxy manager when remote), else null */
 tt::IUnknown *tt_ndr_proxy_outer(void *itf)
@@ -722,17 +728,17 @@ static void init_factory(CStdPSFactoryBuffer_ *f, const ProxyFileInfo_ **list)
     __atomic_store_n(&f->lpVtbl, &psf_vtbl, __ATOMIC_RELEASE);
 }
 
-static WINAPI HRESULT tt_NdrDllGetClassObject(const GUID &clsid, const GUID &iid, void **out, const ProxyFileInfo_ **list, const GUID *dll_clsid,
+static WINAPI HRESULT tt_NdrDllGetClassObject(const GUID *clsid, const GUID *iid, void **out, const ProxyFileInfo_ **list, const GUID *dll_clsid,
                                               CStdPSFactoryBuffer_ *factory)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
-    if (!list || !factory) return E_INVALIDARG;
+    if (!clsid || !iid || !list || !factory) return E_INVALIDARG;
     if (!__atomic_load_n(&factory->lpVtbl, __ATOMIC_ACQUIRE)) init_factory(factory, list);
     const ProxyFileInfo_ *info; int index;
     /* the DLL's CLSID, or (without PROXY_CLSID) the IID of one of its interfaces */
-    if ((dll_clsid && clsid == *dll_clsid) || find_interface(list, clsid, &info, &index))
-        return psf_qi((IPSFactoryBuffer_ *)factory, iid, out);
+    if ((dll_clsid && *clsid == *dll_clsid) || find_interface(list, *clsid, &info, &index))
+        return psf_qi((IPSFactoryBuffer_ *)factory, *iid, out);
     return CLASS_E_CLASSNOTAVAILABLE_;
 }
 static WINAPI HRESULT tt_NdrDllCanUnloadNow(CStdPSFactoryBuffer_ *factory) { return factory && factory->RefCount ? S_FALSE : S_OK; }

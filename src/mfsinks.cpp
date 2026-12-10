@@ -1245,13 +1245,14 @@ static WINAPI HRESULT tt_MFCreateVideoRendererActivate(HWND hwnd, IMFActivate_ *
     *out = a;
     return S_OK;
 }
-static WINAPI HRESULT tt_MFCreateVideoRenderer(const GUID &iid, void **out)
+static WINAPI HRESULT tt_MFCreateVideoRenderer(const GUID *iid, void **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
+    if (!iid) return E_INVALIDARG;
     IMFMediaSink_ *s;
     create_video_renderer(nullptr, &s);
-    HRESULT hr = s->QueryInterface(iid, out);
+    HRESULT hr = s->QueryInterface(*iid, out);
     s->Release();
     return hr;
 }

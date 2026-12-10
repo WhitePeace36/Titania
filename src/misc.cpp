@@ -834,12 +834,13 @@ static WINAPI LONG tt_CoGetContextToken(ULONG_PTR *token)
     *token = (ULONG_PTR)static_cast<IObjContext_ *>(current_context());
     return S_OK;
 }
-static WINAPI LONG tt_CoGetObjectContext(const GUID &iid, void **out)
+static WINAPI LONG tt_CoGetObjectContext(const GUID *iid, void **out)
 {
     if (!out) return E_POINTER;
+    if (!iid) { *out = NULL; return E_INVALIDARG; }
     bool implicit;
     if (current_apartment(&implicit) < 0) { *out = NULL; return (LONG)0x800401F0; }
-    return current_context()->QueryInterface(iid, out);
+    return current_context()->QueryInterface(*iid, out);
 }
 /* COM's wait: in an STA it keeps dispatching window messages (so cross-apartment calls and UI
  * stay alive), in the MTA it is a plain wait. COWAIT_WAITALL 1, COWAIT_ALERTABLE 2,
@@ -1124,14 +1125,15 @@ tt::IUnknown *tt_com_switch_call_context(tt::IUnknown *new_obj)
     t_switched_call_ctx = new_obj;
     return old;
 }
-static WINAPI LONG tt_CoGetCallContext(const GUID &iid, void **out)
+static WINAPI LONG tt_CoGetCallContext(const GUID *iid, void **out)
 {
     if (!out) return E_INVALIDARG;
     *out = NULL;
-    if (t_switched_call_ctx) return t_switched_call_ctx->QueryInterface(iid, out);
+    if (!iid) return E_INVALIDARG;
+    if (t_switched_call_ctx) return t_switched_call_ctx->QueryInterface(*iid, out);
     if (!tt_com_call_client) return RPC_E_CALL_COMPLETE_;
     CallContext *c = new CallContext(tt_com_call_client);
-    HRESULT hr = c->QueryInterface(iid, out);
+    HRESULT hr = c->QueryInterface(*iid, out);
     c->Release();
     return hr;
 }
@@ -1204,11 +1206,11 @@ static WINAPI LONG tt_OleLockRunning(tt::IUnknown *obj, BOOL lock, BOOL last)
 }
 /* CoGetObject: the class monikers "new:{clsid}" and "Elevation:Administrator!new:{clsid}" (the process
  * is elevated already) create the object; other display names go through MkParseDisplayName + BindToObject. */
-static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID &iid, void **out)
+static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID *iid, void **out)
 {
     if (!out) return E_POINTER;
     *out = NULL;
-    if (!name) return E_INVALIDARG;
+    if (!name || !iid) return E_INVALIDARG;
     std::u16string n((const char16_t *)name);
     auto starts = [&](const char16_t *p) { size_t l = std::char_traits<char16_t>::length(p); if (n.size() < l) return false; for (size_t i = 0; i < l; i++) if (tt_upcase16_hot(n[i]) != tt_upcase16_hot(p[i])) return false; return true; };
     if (starts(u"Elevation:")) {
@@ -1222,7 +1224,7 @@ static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID
         GUID clsid;
         if (tt_CLSIDFromString((const WCHAR *)g.c_str(), &clsid) < 0) return (LONG)0x800401E4;
         auto cci = TT_BUILTIN_FN("ole32", CoCreateInstance, LONG, const GUID &, void *, DWORD, const GUID &, void **);
-        return cci ? cci(clsid, NULL, 0x17 /* CLSCTX_ALL */, iid, out) : (LONG)0x800401E4;
+        return cci ? cci(clsid, NULL, 0x17 /* CLSCTX_ALL */, *iid, out) : (LONG)0x800401E4;
     }
     typedef HRESULT (WINAPI *cbc_t)(DWORD, ttcom::IBindCtx **);
     typedef HRESULT (WINAPI *mpdn_t)(ttcom::IBindCtx *, const WCHAR *, ULONG *, ttcom::IMoniker **);
@@ -1240,7 +1242,7 @@ static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID
     ULONG eaten = 0;
     hr = mpdn(bc, (const WCHAR *)n.c_str(), &eaten, &mk);
     if (hr >= 0 && mk) {
-        hr = mk->BindToObject(bc, nullptr, iid, out);
+        hr = mk->BindToObject(bc, nullptr, *iid, out);
         mk->Release();
     }
     bc->Release();

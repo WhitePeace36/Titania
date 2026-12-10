@@ -506,11 +506,11 @@ HRESULT tt_mf_texture_pool_buffer(TtTexturePool *p, void *device, UINT w, UINT h
     return S_OK;
 }
 
-static WINAPI HRESULT tt_MFCreateDXGISurfaceBuffer(const GUID &iid, tt::IUnknown *surface, UINT sub, BOOL bottom_up, IMFMediaBuffer_ **out)
+static WINAPI HRESULT tt_MFCreateDXGISurfaceBuffer(const GUID *iid, tt::IUnknown *surface, UINT sub, BOOL bottom_up, IMFMediaBuffer_ **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
-    if (!(iid == IID_ID3D11Texture2D)) return E_INVALIDARG;   /* ID3D12Resource buffers: not yet */
+    if (!iid || !(*iid == IID_ID3D11Texture2D)) return E_INVALIDARG;   /* ID3D12Resource buffers: not yet */
     if (!surface) return E_POINTER;
     return tt_mf_create_dxgi_buffer(surface, sub, bottom_up != 0, out);
 }

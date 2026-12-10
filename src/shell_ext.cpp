@@ -1360,14 +1360,15 @@ struct AgileRef final : IAgileReference_ {
     HRESULT WINAPI Resolve(const GUID &iid, void **out) override { return obj->QueryInterface(iid, out); }
 };
 }
-static WINAPI HRESULT tt_RoGetAgileReference(int options, const GUID &iid, tt::IUnknown *unk, void **out)
+static WINAPI HRESULT tt_RoGetAgileReference(int options, const GUID *iid, tt::IUnknown *unk, void **out)
 {
-    if (!unk || !out) return E_INVALIDARG_;
+    if (!out) return E_INVALIDARG_;
     *out = nullptr;
+    if (!unk || !iid) return E_INVALIDARG_;
     if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
     if (options != 0 /* AGILEREFERENCE_DEFAULT */ && options != 1 /* AGILEREFERENCE_DELAYEDMARSHAL */) return E_INVALIDARG_;
     void *probe = nullptr;
-    if (unk->QueryInterface(iid, &probe) < 0 || !probe) return (HRESULT)0x80004002;   /* E_NOINTERFACE */
+    if (unk->QueryInterface(*iid, &probe) < 0 || !probe) return (HRESULT)0x80004002;   /* E_NOINTERFACE */
     tt::IUnknown *obj = (tt::IUnknown *)probe;
     void *no_marshal = nullptr;
     if (unk->QueryInterface(IID_INoMarshal_s, &no_marshal) >= 0 && no_marshal) {

@@ -2093,12 +2093,13 @@ __attribute__((constructor)) static void taskschd_progids(void)
 }
 
 HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
-static WINAPI HRESULT tt_taskschd_DllGetClassObject(const GUID &clsid, const GUID &iid, void **out)
+static WINAPI HRESULT tt_taskschd_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
-    if (!(clsid == CLSID_TaskScheduler_)) return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE */
-    return tt_com_builtin_class_object(clsid, iid, out);
+    if (!clsid || !iid) return E_INVALIDARG;
+    if (!(*clsid == CLSID_TaskScheduler_)) return (HRESULT)0x80040111;   /* CLASS_E_CLASSNOTAVAILABLE */
+    return tt_com_builtin_class_object(*clsid, *iid, out);
 }
 static WINAPI HRESULT tt_taskschd_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_taskschd_DllRegisterServer(void) { return S_OK; }

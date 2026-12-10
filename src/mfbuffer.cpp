@@ -992,17 +992,18 @@ static WINAPI HRESULT tt_MFCreateDXSurfaceBuffer(const GUID *riid, tt::IUnknown 
     return S_OK;
 }
 
-static HRESULT create_allocator(bool ex, const GUID &iid, void **out)
+static HRESULT create_allocator(bool ex, const GUID *iid, void **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
+    if (!iid) return E_INVALIDARG;
     Allocator *a = new Allocator(ex);
-    HRESULT hr = a->QueryInterface(iid, out);
+    HRESULT hr = a->QueryInterface(*iid, out);
     a->Release();
     return hr;
 }
-static WINAPI HRESULT tt_MFCreateVideoSampleAllocatorEx(const GUID &iid, void **out) { return create_allocator(true, iid, out); }
-static WINAPI HRESULT tt_MFCreateVideoSampleAllocator(const GUID &iid, void **out) { return create_allocator(false, iid, out); }
+static WINAPI HRESULT tt_MFCreateVideoSampleAllocatorEx(const GUID *iid, void **out) { return create_allocator(true, iid, out); }
+static WINAPI HRESULT tt_MFCreateVideoSampleAllocator(const GUID *iid, void **out) { return create_allocator(false, iid, out); }
 
 TT_EXPORTS("mfplat", mfplat_buffer, TT_X(MFCreate2DMediaBuffer), TT_X(MFCreateMediaBufferFromMediaType), TT_X(MFCreateVideoSampleAllocatorEx), TT_X(MFCreateDXSurfaceBuffer))
 TT_EXPORTS("evr", evr_buffer, TT_X(MFCreateVideoSampleAllocator), TT_X(MFCreateDXSurfaceBuffer))

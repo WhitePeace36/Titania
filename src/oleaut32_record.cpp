@@ -413,15 +413,16 @@ bool tt_record_fits(IRecordInfo *src, ITypeInfo *dti, IRecordInfo *dri)
     sti->Release();
     return same;
 }
-static WINAPI HRESULT tt_GetRecordInfoFromGuids(const GUID &lib, ULONG major, ULONG minor, LCID lcid, const GUID &type, IRecordInfo **out)
+static WINAPI HRESULT tt_GetRecordInfoFromGuids(const GUID *lib, ULONG major, ULONG minor, LCID lcid, const GUID *type, IRecordInfo **out)
 {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
+    if (!lib || !type) return E_INVALIDARG;
     ITypeLib *tl = nullptr;
-    HRESULT hr = fn<HRESULT (WINAPI *)(const GUID &, WORD, WORD, LCID, ITypeLib **)>("oleaut32", "LoadRegTypeLib")(lib, (WORD)major, (WORD)minor, lcid, &tl);
+    HRESULT hr = fn<HRESULT (WINAPI *)(const GUID &, WORD, WORD, LCID, ITypeLib **)>("oleaut32", "LoadRegTypeLib")(*lib, (WORD)major, (WORD)minor, lcid, &tl);
     if (hr < 0) return hr;
     ITypeInfo *ti = nullptr;
-    hr = tl->GetTypeInfoOfGuid(type, &ti);
+    hr = tl->GetTypeInfoOfGuid(*type, &ti);
     tl->Release();
     if (hr < 0) return hr;
     hr = tt_GetRecordInfoFromTypeInfo(ti, out);

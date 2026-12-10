@@ -3064,12 +3064,12 @@ static WINAPI HRESULT tt_D3DCreateFunctionLinkingGraph(UINT flags, ID3D11Functio
     return S_OK;
 }
 
-static WINAPI HRESULT tt_D3DReflectLibrary(const void *data, SIZE_T size, const GUID &iid, void **out)
+static WINAPI HRESULT tt_D3DReflectLibrary(const void *data, SIZE_T size, const GUID *iid, void **out)
 {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
-    if (!data || size < 32) return E_INVALIDARG;
-    if (!(iid == IID_ID3D11LibraryReflection_)) return E_NOINTERFACE;
+    if (!data || size < 32 || !iid) return E_INVALIDARG;
+    if (!(*iid == IID_ID3D11LibraryReflection_)) return E_NOINTERFACE;
 
     std::string creator;
     UINT flags = 0;
