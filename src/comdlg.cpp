@@ -494,6 +494,7 @@ struct CustomCtrl {
 struct HeadlessDlgState {
     bool done = false;
     bool ok = false;
+    bool destroyed = false;
     HRESULT hr = HR_CANCELLED;
 };
 
@@ -509,6 +510,9 @@ static LRESULT WINAPI headless_dlg_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARA
             if (id == 2 /* IDCANCEL */) { st->done = true; st->ok = false; st->hr = HR_CANCELLED; return 0; }
         } else if (msg == 0x0010 /* WM_CLOSE */) {
             st->done = true; st->ok = false; st->hr = HR_CANCELLED; return 0;
+        } else if (msg == 0x0002 /* WM_DESTROY */) {
+            st->destroyed = true;
+            if (!st->done) { st->done = true; st->ok = false; st->hr = HR_CANCELLED; }
         }
     }
     return def ? def(hwnd, msg, wp, lp) : 0;
@@ -637,14 +641,14 @@ protected:
         typedef DWORD (WINAPI *mwmo_t)(DWORD, const HANDLE *, BOOL, DWORD, DWORD);
         typedef DWORD (WINAPI *gtc_t)(void);
         const WCHAR *cls = (const WCHAR *)u"TitaniaFileDialogHost";
-        static bool regged = false;
-        if (!regged) {
+        static const bool regged = [&]() {
             struct { UINT style; void *proc; int c, w; HANDLE inst, ico, cur, br; const WCHAR *menu, *name; } wc = {};
             wc.proc = (void *)headless_dlg_wndproc;
             wc.name = cls;
             if (auto rfn = (reg_t)tt_builtin_lookup("user32", "RegisterClassW")) rfn(&wc);
-            regged = true;
-        }
+            return true;
+        }();
+        (void)regged;
         auto cw = (cw_t)tt_builtin_lookup("user32", "CreateWindowExW");
         auto dw = (dw_t)tt_builtin_lookup("user32", "DestroyWindow");
         auto swl = (swl_t)tt_builtin_lookup("user32", "SetWindowLongPtrW");
@@ -678,12 +682,17 @@ protected:
             ev->Release();
         }
 
+        auto pqm = (void (WINAPI *)(int))tt_builtin_lookup("user32", "PostQuitMessage");
         DWORD start_ms = gtc ? gtc() : 0;
         HRESULT out_hr = HR_CANCELLED;
         for (;;) {
             struct { HWND h; UINT m; WPARAM wp; LPARAM lp; DWORD t; LONG x, y; } msg = {};
             while (pm(&msg, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
-                if (msg.m == 0x0012 /* WM_QUIT */) { st.done = true; st.ok = false; st.hr = HR_CANCELLED; break; }
+                if (msg.m == 0x0012 /* WM_QUIT */) {
+                    if (pqm) pqm((int)msg.wp);
+                    st.done = true; st.ok = false; st.hr = HR_CANCELLED;
+                    break;
+                }
                 if (tm) tm(&msg);
                 dm(&msg);
                 if (st.done) break;
@@ -707,6 +716,9 @@ protected:
                     results_.clear();
                     if (!full.empty()) results_.push_back(full);
                     shown_ok_ = !results_.empty();
+                    /* Clear st.done/st.ok before OnFileOk so Close() called inside OnFileOk is preserved. */
+                    st.done = false;
+                    st.ok = false;
                     bool refused = false;
                     auto ok_evs = snap_events();
                     for (auto *ev : ok_evs) {
@@ -714,7 +726,8 @@ protected:
                         ev->Release();
                     }
                     if (!refused) { out_hr = S_OK; break; }
-                    st.done = false; st.ok = false; shown_ok_ = false;
+                    shown_ok_ = false;
+                    if (st.done && !st.ok) { out_hr = st.hr; break; }
                 } else {
                     out_hr = st.hr;
                     break;
@@ -726,7 +739,10 @@ protected:
         }
         active_state_ = nullptr;
         hwnd_ = nullptr;
-        dw(w);
+        if (!st.destroyed) {
+            if (swl) swl(w, -21 /* GWLP_USERDATA */, 0);
+            dw(w);
+        }
         return out_hr;
     }
 
@@ -746,6 +762,7 @@ public:
     HRESULT WINAPI Show(HWND owner) override
     {
         if (showing_) return E_UNEXPECTED;
+        AddRef(); /* stay alive across re-entrant IFileDialogEvents / message callbacks */
         showing_ = true;
         HRESULT ret = E_FAIL;
         for (;;) {
@@ -797,6 +814,7 @@ public:
             shown_ok_ = false;
         }
         showing_ = false;
+        Release();
         return ret;
     }
     HRESULT WINAPI SetFileTypes(UINT n, const COMDLG_FILTERSPEC_ *specs) override
@@ -1049,6 +1067,7 @@ public:
         const GUID *sg = tt_refiid_ptr(guidService);
         if (!sg) return E_INVALIDARG;
         if (*sg == IID_ICommDlgBrowser_cd /* SID_SExplorerBrowserFrame */) return static_cast<Derived *>(this)->QueryInterface(riid, ppv);
+        /* Windows 8+ IFileDialog::QueryService returns E_NOTIMPL for all other services (itemdlg.c:401-420). */
         return E_NOTIMPL;
     }
 

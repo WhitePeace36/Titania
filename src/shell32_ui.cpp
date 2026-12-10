@@ -47,8 +47,6 @@ TT_GUID(IID_IFolderView_u32,        0xcde725b0, 0xccc9, 0x4519, 0x91, 0x7e, 0x32
 TT_GUID(IID_IFolderView2_u32,       0x1af3a467, 0x214f, 0x4298, 0x90, 0x8e, 0x06, 0xb0, 0x3e, 0x0b, 0x39, 0xf9);
 TT_GUID(IID_IOleCommandTarget_u32,  0xb722bccb, 0x4e68, 0x101b, 0xa2, 0xbc, 0x00, 0xaa, 0x00, 0x40, 0x47, 0x70);
 TT_GUID(IID_IContextMenu_u32,       0x000214e4, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
-TT_GUID(IID_IShellFolderViewDual_u32, 0xe7a1af80, 0x4d96, 0x11cf, 0x96, 0x0c, 0x00, 0x80, 0xc7, 0xf4, 0xee, 0x85);
-TT_GUID(CLSID_Shell_u32,            0x13709620, 0xc279, 0x11ce, 0xa4, 0x9e, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00);
 TT_GUID(CLSID_ShellFolderView_u32,  0x62112aa1, 0xebe4, 0x11cf, 0xa5, 0xfb, 0x00, 0x20, 0xaf, 0xe7, 0x29, 0x2d);
 TT_GUID(IID_IShellPropSheetExt_u32, 0x000214e9, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IShellExtInit_u32,      0x000214e8, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
@@ -867,24 +865,24 @@ public:
             ow->GetWindow(&parent);
         }
         static const WCHAR cls[] = { 'S','H','E','L','L','D','L','L','_','D','e','f','V','i','e','w',0 };
-        static bool regged = false;
-        if (!regged) {
+        static const bool regged = [&]() {
             struct { UINT style; void *proc; int c, w; HANDLE inst, ico, cur, br; const WCHAR *menu, *name; } wc = {};
             wc.proc = (void *)defview_wndproc;
             wc.name = cls;
             if (auto rfn = TT_BUILTIN_FN("user32", RegisterClassW, WORD, const void *)) rfn(&wc);
-            regged = true;
-        }
+            return true;
+        }();
+        (void)regged;
         auto cw = TT_BUILTIN_FN("user32", CreateWindowExW, HWND, DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HANDLE, void *);
         auto swl = TT_BUILTIN_FN("user32", SetWindowLongPtrW, LONG_PTR, HWND, int, LONG_PTR);
-        if (!cw) return E_FAIL;
+        if (!cw || !swl) return E_FAIL;
         int w = prc->right - prc->left, h = prc->bottom - prc->top;
         DWORD style = parent ? (0x40000000u /* WS_CHILD */ | 0x10000000u /* WS_VISIBLE */ | 0x04000000u | 0x02000000u)
                              : 0x80000000u /* WS_POPUP */;
         HWND hw = cw(0, cls, W(u""), style, prc->left, prc->top, w, h, parent, nullptr, nullptr, nullptr);
         if (!hw) return E_FAIL;
         AddRef(); /* released on WM_NCDESTROY so releasing IShellView does not destroy the view window */
-        if (swl) swl(hw, -21 /* GWLP_USERDATA */, (LONG_PTR)this);
+        swl(hw, -21 /* GWLP_USERDATA */, (LONG_PTR)this);
         view_hwnd_ = hw;
         list_hwnd_ = cw(0, W(u"SysListView32"), W(u""), 0x40000000u | 0x10000000u | 0x0040u /* LVS_SHAREIMAGELISTS */,
                         0, 0, w > 0 ? w : 0, h > 0 ? h : 0, hw, (HANDLE)1, nullptr, nullptr);
@@ -926,6 +924,7 @@ public:
                     return hr;
                 }
             }
+            /* Windows CDefView returns IShellFolderViewDual only via IID_IDispatch, and E_NOINTERFACE for IID_IShellFolderViewDual directly (shelldispatch.c:961). */
             if (*p == IID_IDispatch_u32) {
                 if (!view_dual_) {
                     auto cci = TT_BUILTIN_FN("ole32", CoCreateInstance, HRESULT, const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
