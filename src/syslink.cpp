@@ -13,6 +13,7 @@
  *    last), Enter sends NM_RETURN (not with LWS_IGNORERETURN), Space NM_CLICK.
  */
 #include "ui.h"
+#include "nls.h"
 #include <vector>
 
 using namespace tt_ui;
@@ -47,7 +48,7 @@ std::u16string attr(const std::u16string &tag, const char16_t *name)
     size_t nl = std::char_traits<char16_t>::length(name);
     for (size_t i = 0; i + nl < tag.size(); i++) {
         bool match = true;
-        for (size_t k = 0; k < nl && match; k++) match = towlower(tag[i + k]) == name[k];
+        for (size_t k = 0; k < nl && match; k++) match = tt_downcase16_hot((WCHAR)tag[i + k]) == (WCHAR)name[k];
         if (!match || (i && tag[i - 1] != u' ' && tag[i - 1] != u'\t')) continue;
         size_t j = i + nl;
         while (j < tag.size() && tag[j] == u' ') j++;

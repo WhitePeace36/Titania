@@ -11,6 +11,7 @@
 #include "com.h"
 #include "istream.h"
 #include "lnk.h"
+#include "nls.h"
 
 extern void tt_shortcuts_changed(const WCHAR *path);   /* shortcuts.cpp */
 extern void *tt_pidl_from_path(const WCHAR *path);      /* shell32_pidl.cpp: an item ID list for any path */
@@ -373,7 +374,7 @@ public:
         static const char16_t MSI[] = u"::{9db1186e-40df-11d1-aa8c-00c04fb67863}:";
         const size_t msi = sizeof MSI / 2 - 1;
         bool advertised = p.size() > msi;
-        for (size_t i = 0; advertised && i < msi; i++) advertised = towlower(p[i]) == (wint_t)MSI[i];
+        for (size_t i = 0; advertised && i < msi; i++) advertised = tt_downcase16_hot(p[i]) == (WCHAR)MSI[i];
         if (advertised) {
             tt_wstr d = p.substr(msi);
             size_t e = d.find((const WCHAR *)u"::");

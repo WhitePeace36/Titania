@@ -6,6 +6,7 @@
  */
 #include "shell32_ns.h"
 #include "lnk.h"
+#include "nls.h"
 
 #include <string.h>
 #include <wctype.h>
@@ -186,7 +187,7 @@ static int icmp(const wstr &a, const wstr &b)
 {
     size_t n = a.size() < b.size() ? a.size() : b.size();
     for (size_t i = 0; i < n; i++) {
-        WCHAR x = (WCHAR)towlower(a[i]), y = (WCHAR)towlower(b[i]);
+        WCHAR x = tt_downcase16_hot((WCHAR)a[i]), y = tt_downcase16_hot((WCHAR)b[i]);
         if (x != y) return x < y ? -1 : 1;
     }
     return a.size() < b.size() ? -1 : a.size() > b.size();

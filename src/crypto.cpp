@@ -12,6 +12,7 @@
 #include "titania.h"
 #include "com.h"
 #include "crypt_int.h"
+#include "nls.h"
 #include <openssl/evp.h>
 #include <openssl/core_names.h>
 #include <openssl/rand.h>
@@ -85,7 +86,7 @@ constexpr HRESULT NTE_BAD_HASH = (HRESULT)0x80090002, NTE_BAD_KEY = (HRESULT)0x8
     CRYPT_E_BAD_ENCODE = (HRESULT)0x80092002;
 
 std::string wstr8(const WCHAR *w) { if (!w) return ""; char *u = tt_w2u(w, -1); std::string s(u); free(u); return s; }
-bool wieq(const WCHAR *w, const char *a) { if (!w) return false; for (; *w && *a; w++, a++) if (towlower(*w) != (WCHAR)tolower((unsigned char)*a)) return false; return !*w && !*a; }
+bool wieq(const WCHAR *w, const char *a) { if (!w) return false; for (; *w && *a; w++, a++) if (tt_downcase16_hot(*w) != tt_downcase16_hot((WCHAR)(unsigned char)*a)) return false; return !*w && !*a; }
 
 const EVP_MD *md_by_algid(DWORD a, std::string *name)
 {

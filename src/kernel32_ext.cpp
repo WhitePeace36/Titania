@@ -3719,7 +3719,7 @@ static WINAPI BOOL tt_GetBinaryTypeW(const WCHAR *name, DWORD *type)
     case IMG_NOT_MZ: {
         const WCHAR *dot = nullptr;
         for (const WCHAR *p = name; *p; p++) if (*p == '.') dot = p; else if (*p == '\\' || *p == '/') dot = nullptr;
-        auto is = [&](const char *ext) { if (!dot) return false; for (int i = 0; i < 4; i++) if (towlower(dot[i]) != (wint_t)ext[i]) return false; return !dot[4]; };
+        auto is = [&](const char *ext) { if (!dot) return false; for (int i = 0; i < 4; i++) if (tt_downcase16_hot(dot[i]) != (WCHAR)(unsigned char)ext[i]) return false; return !dot[4]; };
         if (is(".com")) { *type = SCS_DOS_BINARY; return TRUE; }
         if (is(".pif")) { *type = SCS_PIF_BINARY; return TRUE; }
         tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */);

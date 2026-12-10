@@ -459,7 +459,12 @@ static UINT to_int(const ws &v, int def, bool found)
     long long n = 0; size_t i = 0; bool neg = false;
     if (i < v.size() && (v[i] == u'-' || v[i] == u'+')) neg = v[i++] == u'-';
     if (i + 1 < v.size() && v[i] == u'0' && (v[i + 1] == u'x' || v[i + 1] == u'X')) {
-        for (i += 2; i < v.size() && iswxdigit(v[i]); i++) n = n * 16 + (iswdigit(v[i]) ? v[i] - u'0' : (towlower(v[i]) - u'a' + 10));
+        for (i += 2; i < v.size(); i++) {
+            WCHAR c = tt_downcase16_hot((WCHAR)v[i]);
+            if (c >= u'0' && c <= u'9') n = n * 16 + (c - u'0');
+            else if (c >= u'a' && c <= u'f') n = n * 16 + (c - u'a' + 10);
+            else break;
+        }
     } else for (; i < v.size() && v[i] >= u'0' && v[i] <= u'9'; i++) n = n * 10 + (v[i] - u'0');
     return (UINT)(neg ? -n : n);
 }

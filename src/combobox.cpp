@@ -24,6 +24,7 @@
 #include "titania.h"
 #include "user.h"
 #include "controls_ref.h"
+#include "nls.h"
 #include <wctype.h>
 
 #define LOWORD_(l) ((WORD)((ULONG_PTR)(l) & 0xFFFF))
@@ -738,7 +739,7 @@ WNDPROC tt_combobox_class_proc(const WCHAR *name, int *wnd_extra, UINT *style)
 {
     static const char want[] = "combobox";
     size_t i = 0;
-    for (; want[i] && name[i]; i++) if (towlower(name[i]) != (wint_t)want[i]) return nullptr;
+    for (; want[i] && name[i]; i++) if (tt_downcase16_hot(name[i]) != (WCHAR)(unsigned char)want[i]) return nullptr;
     if (want[i] || name[i]) return nullptr;
     *wnd_extra = (int)sizeof(void *);
     *style = 0x8 /* CS_DBLCLKS */ | 0x80 /* CS_PARENTDC */ | 0x1 | 0x2 /* CS_VREDRAW | CS_HREDRAW */;
