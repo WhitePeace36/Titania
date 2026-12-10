@@ -331,6 +331,16 @@ NTSTATUS get_port_chan(HANDLE h, bool allow_conn, bool allow_comm, std::shared_p
     return ST_OBJECT_TYPE_MISMATCH;
 }
 
+/* the object-manager path an LPC/ALPC connection port was created with (NtQueryObject's ObjectNameInformation) */
+bool port_object_name(const tt_object *o, std::u16string &out)
+{
+    int k = o->type == TT_OBJ_CUSTOM ? o->u.custom.kind : 0;
+    if (k != KIND_PORT_CONN && k != KIND_PORT_WAITABLE && k != KIND_PORT_COMM) return false;
+    auto *d = (PortHandleData *)o->u.custom.data;
+    if (d && d->ch) out = d->ch->name;
+    return true;
+}
+
 HANDLE alloc_port_handle(std::shared_ptr<PortChannel> ch, int kind, ULONG oa_attrs)
 {
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
@@ -897,11 +907,72 @@ static WINAPI NTSTATUS tt_NtWriteRequestData(HANDLE port_h, PORT_MESSAGE_ *msg, 
     return ST_INVALID_PARAMETER;
 }
 
+/* NtRegisterThreadTerminatePort: when the calling thread ends, the server of each port it registered receives an
+ * LPC_CLIENT_DIED datagram (a server's receive loop ends its client's session on it; bug: accepted and forgotten,
+ * the server waited for good). g_term_count keeps a thread's end at one load while nothing is registered. */
+static pthread_mutex_t g_term_lock = PTHREAD_MUTEX_INITIALIZER;
+struct term_entry { uint64_t created = 0; std::vector<std::weak_ptr<PortChannel>> ports; };   /* created: the thread's creation time, taken by the thread itself */
+static std::unordered_map<uint64_t, term_entry> *g_term_ports;   /* by tt_thread::serial */
+static uint32_t g_term_count;
 static WINAPI NTSTATUS tt_NtRegisterThreadTerminatePort(HANDLE port_h)
 {
     std::shared_ptr<PortChannel> ch;
     if (NTSTATUS st = get_port_chan(port_h, true, true, ch)) return st;
+    uint64_t created = 0, ft[3];   /* FILETIMEs */
+    typedef WINAPI BOOL (*times_fn)(HANDLE, uint64_t *, uint64_t *, uint64_t *, uint64_t *);
+    times_fn times = (times_fn)tt_builtin_lookup("kernel32", "GetThreadTimes");
+    if (!times || !times((HANDLE)(LONG_PTR)-2, &created, &ft[0], &ft[1], &ft[2])) created = 0;
+    tt::ScopedLock l(g_term_lock);
+    if (!g_term_ports) g_term_ports = new std::unordered_map<uint64_t, term_entry>();
+    term_entry &e = (*g_term_ports)[tt_current()->serial];
+    e.created = created;
+    e.ports.push_back(ch);
+    __atomic_add_fetch(&g_term_count, 1, __ATOMIC_RELEASE);
     return ST_OK;
+}
+/* as thread t ends: by itself (process.cpp, process_suspend.cpp) or by TerminateThread (process_thread.cpp, on the
+ * terminating thread) */
+void tt_port_thread_exit(tt_thread *t)
+{
+    if (!__atomic_load_n(&g_term_count, __ATOMIC_ACQUIRE)) return;
+    std::vector<std::weak_ptr<PortChannel>> ports;
+    uint64_t created = 0;   /* LPC_CLIENT_DIED_MSG's CreateTime */
+    {
+        tt::ScopedLock l(g_term_lock);
+        auto it = g_term_ports->find(t->serial);
+        if (it == g_term_ports->end()) return;
+        ports.swap(it->second.ports);
+        created = it->second.created;
+        g_term_ports->erase(it);
+        __atomic_sub_fetch(&g_term_count, (uint32_t)ports.size(), __ATOMIC_RELEASE);
+    }
+    for (auto &wp : ports) {
+        std::shared_ptr<PortChannel> ch = wp.lock(), peer, target;
+        if (!ch) continue;
+        pthread_mutex_lock(&ch->mu);
+        peer = ch->peer.lock();
+        bool own_queue = !peer && ch->is_conn_port;   /* a connection port is its own queue (as LpcRequestPort) */
+        ULONG_PTR ctx = ch->port_context;
+        pthread_mutex_unlock(&ch->mu);
+        if (!peer && !own_queue) continue;   /* a communication port not connected (any more): nobody to tell */
+        PortMsg m;
+        m.payload.resize(sizeof(LONGLONG));
+        memcpy(m.payload.data(), &created, sizeof(LONGLONG));
+        m.hdr.u2.s2.Type = LPC_CLIENT_DIED;
+        m.hdr.ClientId = { (HANDLE)(uintptr_t)getpid(), (HANDLE)(uintptr_t)t->tid };
+        m.hdr.MessageId = __atomic_fetch_add(&g_next_msg_id, 1, __ATOMIC_RELAXED);
+        if (own_queue) { m.port_context = ctx; target = ch; }
+        else {
+            pthread_mutex_lock(&peer->mu);
+            m.port_context = peer->port_context;
+            target = peer->server.lock();
+            pthread_mutex_unlock(&peer->mu);
+            if (!target) target = peer;
+        }
+        pthread_mutex_lock(&target->mu);
+        if (!target->disconnected) { target->inbox.push_back(std::move(m)); pthread_cond_signal(&target->cv); }
+        pthread_mutex_unlock(&target->mu);
+    }
 }
 
 /* ---- ALPC syscalls ---- */

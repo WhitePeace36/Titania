@@ -1805,8 +1805,7 @@ static WINAPI NTSTATUS tt_NtAlertMultipleThreadByThreadId(HANDLE *tids, ULONG co
     (void)unk1; (void)unk2;
     NTSTATUS st = ST_SUCCESS;
     if (!count) return ST_SUCCESS;
-    if (!tids) return ST_INVALID_PARAMETER;
-    if ((size_t)count > SIZE_MAX / sizeof(HANDLE) || count > 65536u) return ST_INVALID_PARAMETER;
+    if ((size_t)count > SIZE_MAX / sizeof(HANDLE) || count > 65536u) return ST_INVALID_PARAMETER;   /* (a NULL array: the probe's access violation) */
     if (!tt_probe_read_range(tids, (size_t)count * sizeof(HANDLE), &st)) return st;
     /* Validate all thread IDs first before alerting any (atomic validation like Windows/Wine) */
     std::vector<HANDLE> copy(tids, tids + count);

@@ -145,6 +145,15 @@ HANDLE user_obj_open(const WCHAR *wname, bool desktop, bool create, BOOL inherit
     return (HANDLE)(uintptr_t)(0x4E00 + free_slot);
 }
 }
+bool tt_user_object_name(HANDLE h, bool *desktop, char *name, size_t n, DWORD *access, int *refs)
+{
+    tt::ScopedLock l(user_objects_lock);
+    user_object *o = user_obj_locked(h);
+    if (!o) return false;
+    *desktop = o->desktop; *access = o->access; *refs = o->refs;
+    snprintf(name, n, "%s", o->name);
+    return true;
+}
 static WINAPI HANDLE tt_GetProcessWindowStation(void)
 {
     tt::ScopedLock l(user_objects_lock);

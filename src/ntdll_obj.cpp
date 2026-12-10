@@ -548,6 +548,10 @@ struct ns_entry {
     std::u16string target;   /* non-empty for SymbolicLink */
     int subdir;              /* valid dir_id for Directory, else -99 */
     int dyn_link_id = -1;    /* >= 100 for dynamic user-created SymbolicLink */
+    bool link = false;       /* a SymbolicLink (set where the entry is made: no type compare per lookup) */
+    /* \??\GLOBALROOT is the one link with an empty target (the namespace root) */
+    bool is_link() const { return link; }
+    bool to_dir() const { return target.empty() ? link : target[0] == u'\\'; }
 };
 
 static std::string logical_drives()
@@ -639,7 +643,7 @@ static std::vector<ns_entry> dir_entries(int dir)
 {
     std::vector<ns_entry> out;
     auto add_dir = [&](const char16_t *n, int sub) { out.push_back({ n, u"Directory", {}, sub }); };
-    auto add_link = [&](std::u16string n, std::u16string t) { out.push_back({ std::move(n), u"SymbolicLink", std::move(t), -99 }); };
+    auto add_link = [&](std::u16string n, std::u16string t) { out.push_back({ std::move(n), u"SymbolicLink", std::move(t), -99, -1, true }); };
     auto add_dev = [&](std::u16string n) { out.push_back({ std::move(n), u"Device", {}, -99 }); };
     switch (dir) {
     case DIR_ROOT:
@@ -672,6 +676,7 @@ static std::vector<ns_entry> dir_entries(int dir)
         std::string dr = logical_drives();
         for (char d : dr) add_link(u16_ascii(std::string(1, d) + ":"), u16_ascii(tt_fp::nt_volume(d)));
         add_link(u"Global", u"\\GLOBAL??");
+        add_link(u"GLOBALROOT", u"");
         add_link(u"NUL", u"\\Device\\Null");
         add_link(u"CON", u"\\Device\\ConDrv\\Console");
         add_link(u"PIPE", u"\\Device\\NamedPipe");
@@ -717,7 +722,7 @@ static std::vector<ns_entry> dir_entries(int dir)
             bool is_global = name.size() > 7 && !name.compare(0, 7, "Global\\");
             if (is_global != want_global) continue;
             std::u16string nm = u16_utf8_unescape(name, is_global ? 7 : 0);
-            if (!nm.empty()) out.push_back({ std::move(nm), obj_type_u16(std::get<1>(ent), std::get<2>(ent)), {}, -99 });
+            if (!nm.empty()) out.push_back({ std::move(nm), obj_type_u16(std::get<1>(ent), std::get<2>(ent)), {}, -99 });   /* (a link seen this way has no known target: not followed) */
         }
         break;
     }
@@ -730,7 +735,7 @@ static std::vector<ns_entry> dir_entries(int dir)
             if (n.is_dir)
                 out.push_back({ n.name, u"Directory", {}, n.id, -1 });
             else
-                out.push_back({ n.name, u"SymbolicLink", n.target, -99, n.id });
+                out.push_back({ n.name, u"SymbolicLink", n.target, -99, n.id, true });
         }
     }
     return out;
@@ -782,12 +787,12 @@ static NTSTATUS walk_namespace(int start_dir, const std::u16string &path, bool c
         if (!hit) return last ? ST_OBJECT_NAME_NOT_FOUND : ST_OBJECT_PATH_NOT_FOUND;
         if (trailing_slash) {
             /* e.g. \BaseNamedObjects\: component exists, trailing slash is invalid object name */
-            return (hit->subdir != -99 || !hit->target.empty()) ? ST_OBJECT_NAME_INVALID : ST_OBJECT_PATH_NOT_FOUND;
+            return (hit->subdir != -99 || hit->is_link()) ? ST_OBJECT_NAME_INVALID : ST_OBJECT_PATH_NOT_FOUND;
         }
         if (!last) {
             if (hit->subdir != -99) {
                 cur = hit->subdir;
-            } else if (!hit->target.empty() && hit->target[0] == u'\\') {
+            } else if (hit->to_dir()) {
                 int next_dir = -99;
                 std::u16string sub = hit->target.size() > 1 ? hit->target.substr(1) : std::u16string();
                 NTSTATUS st = sub.empty() ? (next_dir = DIR_ROOT, ST_SUCCESS)
@@ -802,7 +807,7 @@ static NTSTATUS walk_namespace(int start_dir, const std::u16string &path, bool c
         }
         /* final component */
         if (want_symlink) {
-            if (!hit->target.empty()) {
+            if (hit->is_link()) {
                 *out_target = hit->target;
                 if (out_link_id) *out_link_id = hit->dyn_link_id;
                 return ST_SUCCESS;
@@ -810,7 +815,7 @@ static NTSTATUS walk_namespace(int start_dir, const std::u16string &path, bool c
             return ST_OBJECT_TYPE_MISMATCH;
         }
         if (hit->subdir != -99) { *out_dir = hit->subdir; return ST_SUCCESS; }
-        if (!hit->target.empty() && hit->target[0] == u'\\') {
+        if (hit->to_dir()) {
             std::u16string sub = hit->target.size() > 1 ? hit->target.substr(1) : std::u16string();
             if (sub.empty()) { *out_dir = DIR_ROOT; return ST_SUCCESS; }
             return walk_namespace(DIR_ROOT, sub, ci, false, out_dir, nullptr, depth + 1);
@@ -1003,7 +1008,7 @@ static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK ac
             if (e.subdir >= 100 || e.dyn_link_id >= 100) continue;
             if (u16_eq(e.name, leaf, ci)) {
                 if (!open_if) return ST_OBJECT_NAME_COLLISION;
-                if (e.target.empty()) return ST_OBJECT_TYPE_MISMATCH;
+                if (!e.is_link()) return ST_OBJECT_TYPE_MISMATCH;
                 final_target = e.target;
                 ret_st = ST_OBJECT_NAME_EXISTS;
                 break;
@@ -2069,6 +2074,15 @@ static WINAPI NTSTATUS tt_NtReleaseKeyedEvent(HANDLE h, const void *key, BOOLEAN
 /* 3-state alert_word protocol: 0 = idle, 1 = alerted, 2 = sleeping in futex.
  * Alerter pins target thread via tt_thread_ref, drops tt_threads_lock BEFORE alerting, and only
  * issues FUTEX_WAKE(1) when transitioning 2 -> 1 (zero wake-under-lock, zero wasted syscalls). */
+tt_object *tt_thread_object_by_id(DWORD tid);   /* process.cpp: also a thread that ended while its object lives */
+static bool foreign_windows_thread(DWORD tid)
+{
+    KeepLastError keep;
+    auto open = TT_BUILTIN_FN("kernel32", OpenThread, HANDLE, DWORD, BOOL, DWORD);
+    HANDLE t = open ? open(0x0800 /* THREAD_QUERY_LIMITED_INFORMATION */, FALSE, tid) : NULL;
+    if (t) tt_handle_close(t);
+    return t != NULL;
+}
 static WINAPI NTSTATUS tt_NtAlertThreadByThreadId(HANDLE tid)
 {
     pid_t want = (pid_t)(ULONG_PTR)tid;
@@ -2090,7 +2104,14 @@ static WINAPI NTSTATUS tt_NtAlertThreadByThreadId(HANDLE tid)
         }
     }
     pthread_mutex_unlock(&tt_threads_lock);
-    if (!target) return ST_INVALID_CID;
+    if (!target) {
+        /* A thread that has ended but still has its object (an open handle) takes the alert: success. The ID of
+         * another Windows process's thread is STATUS_ACCESS_DENIED: one that OpenThread finds, a thread of a Titania
+         * process of this prefix that answers for it. Every other ID is STATUS_INVALID_CID, a host thread's too
+         * (bug: sched_getscheduler told a program which host thread IDs exist). */
+        if (tt_object *ended = want > 0 ? tt_thread_object_by_id((DWORD)want) : nullptr) { tt_object_release(ended); return ST_SUCCESS; }
+        return want > 0 && foreign_windows_thread((DWORD)want) ? (NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */ : ST_INVALID_CID;
+    }
     uint32_t prev = __atomic_exchange_n(&target->alert_word, 1, __ATOMIC_ACQ_REL);
     if (prev == 2) syscall(SYS_futex, &target->alert_word, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
     tt_thread_unref(target);

@@ -440,14 +440,17 @@ NTSTATUS cpu_set_info(HANDLE process, void *buf, ULONG len, ULONG *ret)
  * | Native 18 | Process 19 | WoW64Container 20, ended by a zero entry */
 NTSTATUS supported_architectures(HANDLE process, void *buf, ULONG len, ULONG *ret)
 {
-    if (NTSTATUS st = process_handle_nt(process)) return st;
+    /* no handle: the system's list, no entry marked as a process's (bug: STATUS_INVALID_HANDLE, and callers that
+     * do not check walked their uninitialised buffer) */
+    if (process) if (NTSTATUS st = process_handle_nt(process)) return st;
     bool self64 = TT_64;   /* other processes of the prefix: 64-bit unless we know better */
-    if (process != (HANDLE)(LONG_PTR)-1) {
+    if (process && process != (HANDLE)(LONG_PTR)-1) {
         typedef BOOL (WINAPI *iw_t)(HANDLE, BOOL *);
         BOOL wow = FALSE;
         if (((iw_t)tt_builtin_lookup("kernel32", "IsWow64Process"))(process, &wow)) self64 = !wow;
     }
-    ULONG e[3] = { 0x8664u | 1u << 16 | 1u << 17 | 1u << 18 | (self64 ? 1u << 19 : 0), 0x14Cu | 1u << 17 | 1u << 20 | (self64 ? 0 : 1u << 19), 0 };
+    ULONG in64 = process && self64 ? 1u << 19 : 0, in32 = process && !self64 ? 1u << 19 : 0;
+    ULONG e[3] = { 0x8664u | 1u << 16 | 1u << 17 | 1u << 18 | in64, 0x14Cu | 1u << 17 | 1u << 20 | in32, 0 };
     ULONG need = sizeof e;
     if (ret) memcpy(ret, &need, sizeof need);
     if (len < sizeof e || !buf) return ST_BUFFER_TOO_SMALL;

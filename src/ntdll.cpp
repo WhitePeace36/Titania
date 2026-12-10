@@ -86,7 +86,26 @@ NTSTATUS_ win32_to_status(DWORD e)
 }
 std::string utf8(const std::u16string &s) { char *u = tt_w2u((const WCHAR *)s.c_str(), (int)s.size()); std::string r(u); free(u); return r; }
 std::u16string wide(const std::string &s) { WCHAR *w = tt_u2w(s.c_str(), (int)s.size()); std::u16string r((const char16_t *)w); free(w); return r; }
-bool istarts(const std::u16string &s, const char *p) { size_t i = 0; for (; p[i]; i++) if (i >= s.size() || towlower(s[i]) != (WCHAR)tolower((unsigned char)p[i])) return false; return true; }
+/* A directory listing in NTFS order: "." and ".." first, then ascending as RtlCompareUnicodeString(ci) compares,
+ * that is by upcased UTF-16 units (bug: strcasecmp folded to lower case, so '_' and the others between 'Z' and 'a'
+ * sorted before the letters, and nothing above ASCII was folded). */
+void dir_sort(std::vector<std::string> &names)
+{
+    std::vector<std::pair<std::u16string, std::string>> keyed;
+    keyed.reserve(names.size());
+    for (std::string &n : names) {
+        std::u16string k = wide(n);
+        for (char16_t &ch : k) ch = tt_upcase16(ch);
+        keyed.emplace_back(std::move(k), std::move(n));
+    }
+    auto rank = [](const std::string &n) { return n == "." ? 0 : n == ".." ? 1 : 2; };
+    std::sort(keyed.begin(), keyed.end(), [&](const auto &a, const auto &b) {
+        int ra = rank(a.second), rb = rank(b.second);
+        return ra != rb ? ra < rb : a.first != b.first ? a.first < b.first : a.second < b.second;
+    });
+    for (size_t i = 0; i < names.size(); i++) names[i] = std::move(keyed[i].second);
+}
+bool istarts(const std::u16string &s, const char *p) { size_t i = 0; for (; p[i]; i++) if (i >= s.size() || tt_upcase16(s[i]) != (WCHAR)toupper((unsigned char)p[i])) return false; return true; }
 int64_t to_ft(const struct timespec &t) { return tt_unix_ft64(&t); }   /* before 1601: 0, after 30828: the maximum */
 
 /* "\??\C:\x", "\DosDevices\C:\x", "\GLOBAL??\C:\x" -> "C:\x"; relative names joined to RootDirectory */
@@ -325,7 +344,7 @@ NTSTATUS_ reg_path(const OBJECT_ATTRIBUTES_ *oa, HANDLE *root, std::u16string &s
         sub = bs == std::u16string::npos ? u"" : rest.substr(bs + 1);
         std::u16string me = wide(user_sid_string());
         bool self = who.size() == me.size();
-        for (size_t i = 0; self && i < me.size(); i++) if (towlower(who[i]) != towlower(me[i])) self = false;
+        for (size_t i = 0; self && i < me.size(); i++) if (tt_upcase16(who[i]) != tt_upcase16(me[i])) self = false;
         if (self) { *root = (HANDLE)(ULONG_PTR)0x80000001; return ST_SUCCESS; }   /* HKCU */
         *root = (HANDLE)(ULONG_PTR)0x80000003;                                       /* HKU */
         sub = rest;
@@ -1169,8 +1188,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
             for (struct dirent *e; (e = readdir(d));) if (wild_match(c.mask, e->d_name) && !tt_dir_case_alias(o->u.file.path, e)) c.names.push_back(e->d_name);
             closedir(d);
         }
-        /* "." and ".." first, like NTFS */
-        std::sort(c.names.begin(), c.names.end(), [](const std::string &a, const std::string &b) { int ra = a == "." ? 0 : a == ".." ? 1 : 2, rb = b == "." ? 0 : b == ".." ? 1 : 2; return ra != rb ? ra < rb : strcasecmp(a.c_str(), b.c_str()) < 0; });
+        dir_sort(c.names);
         first = true;
     }
     if (c.pos >= c.names.size()) return io->Status = first && c.names.empty() ? ST_NO_SUCH_FILE : ST_NO_MORE_FILES;
@@ -1607,7 +1625,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             spi.UniqueProcessId = (HANDLE)(ULONG_PTR)pr.pid;
             spi.InheritedFromUniqueProcessId = (HANDLE)(ULONG_PTR)pr.ppid;
             spi.HandleCount = pr.handles;
-            spi.SessionId = 1;
+            spi.SessionId = pr.pid == (DWORD)getpid() ? tt_session_id() : 1;
             memcpy(ep, &spi, sizeof spi);
 
             for (size_t j = 0; j < pr.threads.size(); j++) {
@@ -1863,7 +1881,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         *(ULONG_PTR *)b = r > 0 ? (h == (HANDLE)(LONG_PTR)-1 ? (ULONG_PTR)tt_peb : (ULONG_PTR)0x7FFDE000) : 0;
         return ST_SUCCESS;
     }
-    case 24: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = 1; return ST_SUCCESS; }      /* ProcessSessionInformation */
+    case 24: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = self_process(h) ? tt_session_id() : 1; return ST_SUCCESS; }      /* ProcessSessionInformation */
     case 29: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; *(ULONG *)b = self_process(h) ? proc_break_on_term : 0; return ST_SUCCESS; }   /* ProcessBreakOnTermination */
     case 18: case 22: case 33: {   /* ProcessPriorityClass, ProcessPriorityBoost, ProcessIoPriority (process_thread.cpp) */
         extern LONG tt_process_sched_info(bool set, HANDLE h, int cls, void *buf, ULONG len, ULONG *ret);
@@ -2598,6 +2616,7 @@ static void count_obj_types(ULONG hnd_cnt[NT_OBJECT_TYPE_COUNT], ULONG obj_cnt[N
         obj_cnt[tidx] = std::max(obj_cnt[tidx], lt);
     }
 }
+namespace tt_alpc { bool port_object_name(const tt_object *o, std::u16string &out); }   /* ntdll_syscalls_ext.cpp */
 static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
     uint8_t *b = (uint8_t *)buf;
@@ -2607,13 +2626,16 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
     bool is_self_proc = (h == (HANDLE)(LONG_PTR)-1);
     bool is_ptok = tt_is_pseudo_token(h);
     tt::Ref o;
+    bool is_user = false, user_desktop = false; char user_name[96]; DWORD user_access = 0; int user_refs = 0;
     if (cls != 3) {
         if (is_ptok) {
             if (h == (HANDLE)(LONG_PTR)-5 && (!tt_thread_has_teb() || !tt_current()->imp_token))
                 return (NTSTATUS_)0xC000007C;   /* STATUS_NO_TOKEN */
         } else if (!is_self_proc) {
             o = tt::handle(h, 0);
-            if (!o) return ST_INVALID_HANDLE;
+            /* window stations and desktops are objects too: every class answers (bug: STATUS_INVALID_HANDLE) */
+            if (!o) is_user = tt_user_object_name(h, &user_desktop, user_name, sizeof user_name, &user_access, &user_refs);
+            if (!o && !is_user) return ST_INVALID_HANDLE;
         }
     }
     switch (cls) {
@@ -2623,16 +2645,24 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
         if (len != 56 || !b) return ST_INFO_LENGTH_MISMATCH;
         /* GrantedAccess: a section's tracked rights, a file's from how its fd was opened (Chromium
          * checks that a "read-only" file handle cannot write) */
-        ULONG granted = is_self_proc ? 0x1FFFFFu : is_ptok ? 0x000F01FFu : handle_granted_access(h, o.get());
-        ULONG refs = (is_self_proc || is_ptok) ? 1u : (ULONG)o->refs;
-        ULONG hdr[4] = { 0, granted, 1, refs };
+        ULONG granted = is_self_proc ? 0x1FFFFFu : is_ptok ? 0x000F01FFu : is_user ? user_access : handle_granted_access(h, o.get());
+        ULONG refs = (is_self_proc || is_ptok) ? 1u : is_user ? (ULONG)user_refs : (ULONG)o->refs;
+        ULONG hdr[4] = { 0, granted, is_user ? refs : 1u, refs };
         memset(b, 0, 56); memcpy(b, hdr, sizeof hdr);
         return ST_SUCCESS;
     }
     case 1: case 2: {   /* ObjectNameInformation / ObjectTypeInformation: UNICODE_STRING + text */
         std::u16string s;
-        const char *tname = cls == 2 ? (is_self_proc ? "Process" : is_ptok ? "Token" : object_type_name(o.get())) : nullptr;
+        const char *tname = cls != 2 ? nullptr : is_self_proc ? "Process" : is_ptok ? "Token" :
+                            is_user ? (user_desktop ? "Desktop" : "WindowStation") : object_type_name(o.get());
         if (cls == 2) s = wide(tname);
+        else if (is_user) {
+            ULONG session = 0; memcpy(&session, tt_peb + PEB_SessionId, sizeof session);
+            /* session 0 has no \Sessions\0 directory: its window stations and plain names are the global ones */
+            s = user_desktop ? u"\\" : session ? u"\\Sessions\\" + wide(std::to_string(session)) + u"\\Windows\\WindowStations\\" : u"\\Windows\\WindowStations\\";
+            s += wide(user_name);
+        }
+        else if (o && tt_alpc::port_object_name(o.get(), s)) {}
         else if (o && o->type == TT_OBJ_FILE && o->u.file.path) { std::u16string w = win_name(o->u.file.path); s = w.size() > 2 ? tt_fp::nt_path(w) : w; }
         else if (o && o->name) {   /* U+FFFF U+0001 is a NUL in the name, U+FFFF U+FFFF a U+FFFF (ntdll_obj.cpp object_name) */
             /* the canonical name (shobj.cpp tt_pns_translate): "Global\x" in \BaseNamedObjects, "x" in the session's
@@ -2641,7 +2671,7 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
             size_t at = 0;
             if (!w.compare(0, 7, u"Global\\")) { s = u"\\BaseNamedObjects\\"; at = 7; }
             else if (!w.empty() && w[0] == 1) s = u"\\BaseNamedObjects\\";
-            else s = u"\\Sessions\\1\\BaseNamedObjects\\";
+            else s = tt_session0 ? u"\\BaseNamedObjects\\" : u"\\Sessions\\1\\BaseNamedObjects\\";
             for (size_t i = at; i < w.size(); i++)
                 if (w[i] == 0xFFFF && i + 1 < w.size() && (w[i + 1] == 1 || w[i + 1] == 0xFFFF)) s += w[++i] == 1 ? u'\0' : u'\xFFFF';
                 else s += w[i];
@@ -3910,23 +3940,42 @@ static WINAPI NTSTATUS_ tt_RtlUnicodeStringToAnsiString(ANSI_STRING_ *dst, const
         memcpy(dst, &d, sizeof(d));
         return ST_SUCCESS;
     }
-    if (d.MaximumLength < need + 1u) return ST_BUFFER_OVERFLOW;
-    if (!d.Buffer || !tt_probe_write_range(d.Buffer, need + 1u, &pst))
+    /* A buffer that is too small gets what fits, terminated: Length is MaximumLength - 1 and the status
+     * STATUS_BUFFER_OVERFLOW (bug: nothing was written and Length kept its old value). Without any room only
+     * Length says how much there would have been. A failure leaves Length alone. */
+    if (!d.MaximumLength) { dst->Length = (USHORT)need; return ST_BUFFER_OVERFLOW; }
+    ULONG fit = need < d.MaximumLength ? need : d.MaximumLength - 1u;
+    if (!d.Buffer || !tt_probe_write_range(d.Buffer, fit + 1u, &pst))
         return pst ? (NTSTATUS_)pst : ST_ACCESS_VIOLATION;
-    if (n) {
-        int got = tt_utf16_to_mb(tt_acp, s.Buffer, wlen, d.Buffer, n);
-        if (got < 0) return ST_NO_MEMORY;
+    if (fit == need) {
+        if (n && tt_utf16_to_mb(tt_acp, s.Buffer, wlen, d.Buffer, n) < 0) return ST_NO_MEMORY;
+    } else {
+        /* whole characters only: a double-byte character that does not fit ends the string before it, never a lone
+         * lead byte; the rest up to Length is zero */
+        ULONG at = 0;
+        for (int i = 0; i < wlen; ) {
+            int units = s.Buffer[i] >= 0xD800 && s.Buffer[i] <= 0xDBFF && i + 1 < wlen && s.Buffer[i + 1] >= 0xDC00 && s.Buffer[i + 1] <= 0xDFFF ? 2 : 1;
+            char one[8];
+            int got = tt_utf16_to_mb(tt_acp, s.Buffer + i, units, one, sizeof one);
+            if (got < 0) return ST_NO_MEMORY;
+            if (at + (ULONG)got > fit) break;
+            memcpy(d.Buffer + at, one, (size_t)got);
+            at += (ULONG)got; i += units;
+        }
+        memset(d.Buffer + at, 0, fit - at);
     }
-    d.Buffer[n] = 0;
-    dst->Length = (USHORT)need;
-    return ST_SUCCESS;
+    d.Buffer[fit] = 0;
+    dst->Length = (USHORT)fit;
+    return fit == need ? ST_SUCCESS : ST_BUFFER_OVERFLOW;
 }
+/* RtlUpcaseUnicodeChar's mapping (bug: the host's towupper, which leaves everything above ASCII alone in the C locale);
+ * tt_upcase16_hot: no SysV call in this function */
 static WINAPI LONG tt_RtlCompareUnicodeString(const UNICODE_STRING *a, const UNICODE_STRING *b, BOOLEAN ci)
 {
     size_t la = a->Length / 2, lb = b->Length / 2;
     for (size_t i = 0; i < la && i < lb; i++) {
         WCHAR x = a->Buffer[i], y = b->Buffer[i];
-        if (ci) { x = (WCHAR)towupper(x); y = (WCHAR)towupper(y); }
+        if (ci && x != y) { x = tt_upcase16_hot(x); y = tt_upcase16_hot(y); }
         if (x != y) return (LONG)x - (LONG)y;
     }
     return (LONG)la - (LONG)lb;
@@ -3941,17 +3990,20 @@ static WINAPI void tt_RtlCopyUnicodeString(UNICODE_STRING *dst, const UNICODE_ST
 }
 static WINAPI NTSTATUS_ tt_RtlAppendUnicodeToString(UNICODE_STRING *dst, const WCHAR *src)
 {
-    size_t n = src ? tt_wcslen(src) * 2 : 0;
+    if (!src) return ST_SUCCESS;   /* nothing to append: the destination (its Buffer may be NULL) stays untouched */
+    size_t n = tt_wcslen(src) * 2;
     if (dst->Length + n > dst->MaximumLength) return ST_BUFFER_TOO_SMALL;
     memcpy((uint8_t *)dst->Buffer + dst->Length, src, n); dst->Length = (USHORT)(dst->Length + n);
-    if (dst->Length < dst->MaximumLength) dst->Buffer[dst->Length / 2] = 0;
+    /* terminated when a whole WCHAR fits (never a byte past an odd MaximumLength) */
+    if (dst->Length + 2u <= dst->MaximumLength) dst->Buffer[dst->Length / 2] = 0;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS_ tt_RtlAppendUnicodeStringToString(UNICODE_STRING *dst, const UNICODE_STRING *src)
 {
+    if (!src->Length) return ST_SUCCESS;   /* nothing to append: the destination (its Buffer may be NULL) stays untouched */
     if (dst->Length + src->Length > dst->MaximumLength) return ST_BUFFER_TOO_SMALL;
     memcpy((uint8_t *)dst->Buffer + dst->Length, src->Buffer, src->Length); dst->Length = (USHORT)(dst->Length + src->Length);
-    if (dst->Length < dst->MaximumLength) dst->Buffer[dst->Length / 2] = 0;
+    if (dst->Length + 2u <= dst->MaximumLength) dst->Buffer[dst->Length / 2] = 0;
     return ST_SUCCESS;
 }
 /* ================================================================== kernel32 bits found together with these */

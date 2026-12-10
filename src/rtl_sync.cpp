@@ -306,16 +306,19 @@ done:
 }
 }
 
+/* ntdll takes any count and spin count (Windows 10 1607+): only a NULL barrier is invalid. A count below 1 gives a
+ * barrier no thread completes. */
 static WINAPI NTSTATUS tt_RtlInitBarrier(BARRIER *b, LONG count, LONG spin)
 {
-    if (!b || count <= 0 || spin < -1) return ST_INVALID_PARAMETER;
+    if (!b) return ST_INVALID_PARAMETER;
     b->left = b->total = (DWORD)count;
     b->phase = 0; b->inside = 0;
-    b->spin = spin == -1 ? 2000 : (DWORD)spin;   /* -1: the system default */
+    b->spin = spin < 0 ? 2000 : (DWORD)spin;   /* negative: the system default */
     b->deleted = 0;
     return ST_SUCCESS;
 }
-static WINAPI TT_NOSP BOOLEAN tt_RtlBarrier(BARRIER *b, ULONG flags) { return (BOOLEAN)barrier_enter(b, flags); }
+/* (a NULL barrier: FALSE, as Windows; bug: a write through NULL in the runtime) */
+static WINAPI TT_NOSP BOOLEAN tt_RtlBarrier(BARRIER *b, ULONG flags) { return __builtin_expect(!b, 0) ? FALSE : (BOOLEAN)barrier_enter(b, flags); }
 /* returns once no thread is inside any more (threads that entered with NO_DELETE are not waited for) */
 static WINAPI TT_NOSP void tt_RtlDeleteBarrier(BARRIER *b)
 {
@@ -330,10 +333,10 @@ static WINAPI TT_NOSP void tt_RtlDeleteBarrier(BARRIER *b)
 }
 static WINAPI BOOL tt_InitializeSynchronizationBarrier(BARRIER *b, LONG count, LONG spin)
 {
-    if (tt_RtlInitBarrier(b, count, spin)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (count <= 0 || spin < -1 || tt_RtlInitBarrier(b, count, spin)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
-static WINAPI TT_NOSP BOOL tt_EnterSynchronizationBarrier(BARRIER *b, DWORD flags) { return barrier_enter(b, flags); }
+static WINAPI TT_NOSP BOOL tt_EnterSynchronizationBarrier(BARRIER *b, DWORD flags) { return tt_RtlBarrier(b, flags); }   /* the ntdll function, its NULL check included */
 static WINAPI TT_NOSP BOOL tt_DeleteSynchronizationBarrier(BARRIER *b) { tt_RtlDeleteBarrier(b); return TRUE; }
 
 /* ================================================================== clocks */

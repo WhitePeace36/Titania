@@ -683,6 +683,7 @@ static void terminate_thread(tt_thread *t, DWORD code)
     }
     pthread_mutex_unlock(&suspend_lock);
     if (killed_running) tt_dbg_thread_teardown(t);
+    if (killed_running) { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }   /* its terminate ports hear of it (and the map entry goes) */
     if (t == main_thread) tt_spawn_main_ended(t->exit_code);   /* the parent's handle of it (its own code if it ended first) */
 }
 
