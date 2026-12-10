@@ -4549,7 +4549,7 @@ void tt_reg_key_closed(tt_object *o)
 void tt_reg_thread_exit(tt_thread *t)
 {
     tt::ScopedLock l(reg.lock);
-    for (size_t i = 0; i < watches.size();) 
+    for (size_t i = 0; i < watches.size();)
         if (watches[i].thread == t) {
             watches[i].done = {};   /* (its IO_STATUS_BLOCK may be in the ended thread's stack, which the runtime is using) */
             watches[i].thread = nullptr;
