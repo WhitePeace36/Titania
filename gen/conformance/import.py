@@ -14,7 +14,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 DEST = os.path.join(ROOT, 'tests/conformance/wine')
 # always linked or included by the build itself (gen/conformance/mk.py), not named in any Makefile.in
 BASE_LIBS = ['winecrt0', 'msvcrt', 'ucrtbase', 'kernel32', 'ntdll', 'advapi32', 'vcruntime140']
-BASE_FILES = ['COPYING.LIB', 'include/rpc.h', 'include/rpcndr.h', 'include/rpcproxy.h', 'include/objbase.h',
+BASE_FILES = ['COPYING.LIB', 'include/Makefile.in', 'include/rpc.h', 'include/rpcndr.h', 'include/rpcproxy.h', 'include/objbase.h',
               'include/wine/exception.h']
 LEFT_OUT = {'include/wine/test.h'}
 
