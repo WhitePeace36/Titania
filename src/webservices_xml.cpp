@@ -5371,7 +5371,7 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
             if (!field_in_bounds(sd->size, f->countOffset, sizeof(ULONG)) ||
                 !field_in_bounds(sd->size, f->offset, sizeof(void *)))
                 return E_INVALIDARG;
-            bool itemPtr = (f->options & WS_FIELD_NILLABLE_ITEM) != 0;
+            bool itemPtr = (f->options & (WS_FIELD_NILLABLE_ITEM | WS_FIELD_POINTER)) != 0;
             ULONG slotSz = itemPtr ? (ULONG)sizeof(void *) : itemSz;
             std::vector<uint8_t> itemsBuf;
             ULONG count = 0;
@@ -5383,7 +5383,8 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
                 size_t curOff = itemsBuf.size();
                 itemsBuf.resize(curOff + slotSz, 0);
                 WS_ELEMENT_DESCRIPTION ed{ (WS_XML_STRING *)itemLoc, (WS_XML_STRING *)itemNs, f->type, f->typeDescription };
-                WS_READ_OPTION ropt = itemPtr ? WS_READ_NILLABLE_POINTER : WS_READ_REQUIRED_VALUE;
+                WS_READ_OPTION ropt = (f->options & WS_FIELD_NILLABLE_ITEM) ? WS_READ_NILLABLE_POINTER
+                    : ((f->options & WS_FIELD_POINTER) ? WS_READ_REQUIRED_POINTER : WS_READ_REQUIRED_VALUE);
                 hr = read_element_internal(reader, &ed, ropt, heap, itemsBuf.data() + curOff, slotSz, error, recDepth + 1);
                 if (FAILED(hr)) return hr;
                 ++count;
@@ -5735,7 +5736,7 @@ static HRESULT write_struct_content(WS_XML_WRITER *writer, const WS_STRUCT_DESCR
             memcpy(&arrPtr, (const BYTE *)src + f->offset, sizeof(void *));
             if (count == 0 && (f->options & WS_FIELD_OPTIONAL)) continue;
             ULONG itemSz = ws_type_size(f->type, f->typeDescription);
-            bool itemPtr = (f->options & WS_FIELD_NILLABLE_ITEM) != 0;
+            bool itemPtr = (f->options & (WS_FIELD_NILLABLE_ITEM | WS_FIELD_POINTER)) != 0;
             ULONG slotSz = itemPtr ? (ULONG)sizeof(void *) : itemSz;
             size_t totalBytes = 0;
             if (!tt::checked_mul((size_t)count, (size_t)slotSz, &totalBytes))
@@ -5752,8 +5753,8 @@ static HRESULT write_struct_content(WS_XML_WRITER *writer, const WS_STRUCT_DESCR
             const WS_XML_STRING *itemNs = f->itemNs ? f->itemNs : (f->ns ? f->ns : &emptyNs);
             for (ULONG k = 0; k < count && arrPtr; ++k) {
                 WS_ELEMENT_DESCRIPTION ed{ (WS_XML_STRING *)itemLoc, (WS_XML_STRING *)itemNs, f->type, f->typeDescription };
-                WS_WRITE_OPTION wopt = itemPtr ? WS_WRITE_NILLABLE_POINTER
-                    : (f->type == WS_WSZ_TYPE ? WS_WRITE_REQUIRED_POINTER : WS_WRITE_REQUIRED_VALUE);
+                WS_WRITE_OPTION wopt = (f->options & WS_FIELD_NILLABLE_ITEM) ? WS_WRITE_NILLABLE_POINTER
+                    : (((f->options & WS_FIELD_POINTER) || f->type == WS_WSZ_TYPE) ? WS_WRITE_REQUIRED_POINTER : WS_WRITE_REQUIRED_VALUE);
                 HRESULT hr = write_element_internal(writer, &ed, wopt, (const BYTE *)arrPtr + (size_t)k * slotSz, slotSz, error, recDepth + 1);
                 if (FAILED(hr)) return hr;
             }

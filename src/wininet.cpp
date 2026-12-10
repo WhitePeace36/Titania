@@ -1754,17 +1754,38 @@ template <class C> DWORD tt_crack_url(const C *url, DWORD n, DWORD flags, tt_url
 {
     if (!url || !uc || uc->dwStructSize != sizeof *uc) return ERROR_INVALID_PARAMETER;
     if (!n) n = (DWORD)clen(url);
+    if (winhttp && (flags & 0x10000000 /* ICU_DECODE */) &&
+        !uc->lpszScheme && !uc->lpszHostName && !uc->lpszUserName &&
+        !uc->lpszPassword && !uc->lpszUrlPath && !uc->lpszExtraInfo)
+        return ERROR_INVALID_PARAMETER;
     tt_url_parts p;
     if (!tt_url_split(url, n, p)) return winhttp ? 12006 : ERROR_INTERNET_UNRECOGNIZED_SCHEME;
     std::string scheme; for (size_t i = p.scheme[0]; i < p.scheme[1]; i++) scheme += (char)tolower((int)(unsigned)url[i]);
     uc->nScheme = scheme_id(scheme, winhttp);
     if (winhttp && !uc->nScheme) return 12006;   /* ERROR_WINHTTP_UNRECOGNIZED_SCHEME */
+    if (winhttp && (!p.authority || p.host[1] == p.host[0])) return 12005; /* ERROR_WINHTTP_INVALID_URL */
+    unsigned port_val = 0;
+    bool has_port = p.port[1] > p.port[0];
+    if (has_port) {
+        for (size_t i = p.port[0]; i < p.port[1]; i++) {
+            if (url[i] < '0' || url[i] > '9') {
+                if (winhttp) return 12005;
+                has_port = false;
+                break;
+            }
+            port_val = port_val * 10u + (unsigned)(url[i] - '0');
+            if (winhttp && port_val > 65535u) return 12005;
+        }
+    }
     bool decode = flags & (0x10000000 | 0x80000000);   /* ICU_DECODE, ICU_ESCAPE */
     bool shortbuf = false;
-    auto put = [&](C *&ptr, DWORD &len, const size_t *c, bool may_decode) {
+    auto put = [&](C *&ptr, DWORD &len, const size_t *c, bool may_decode, bool null_when_empty = false) {
         if (!ptr && !len) return;
         size_t k = c[1] - c[0];
-        if (!ptr) { ptr = (C *)(url + c[0]); len = (DWORD)k; return; }
+        if (!ptr) {
+            if (null_when_empty && k == 0) { ptr = nullptr; len = 0; return; }
+            ptr = (C *)(url + c[0]); len = (DWORD)k; return;
+        }
         std::vector<C> v(url + c[0], url + c[1]);
         if (decode && may_decode) {
             std::vector<C> d;
@@ -1781,15 +1802,15 @@ template <class C> DWORD tt_crack_url(const C *url, DWORD n, DWORD flags, tt_url
     };
     put(uc->lpszScheme, uc->dwSchemeLength, p.scheme, false);
     put(uc->lpszHostName, uc->dwHostNameLength, p.host, false);
-    put(uc->lpszUserName, uc->dwUserNameLength, p.user, true);
-    put(uc->lpszPassword, uc->dwPasswordLength, p.pass, true);
+    put(uc->lpszUserName, uc->dwUserNameLength, p.user, true, winhttp);
+    put(uc->lpszPassword, uc->dwPasswordLength, p.pass, true, winhttp);
     /* WinHTTP: without the extra info asked for, the path carries it (EdgeUpdate cracks its URLs into host and path
      * only and lost "?action=batchupdates": HTTP 400 from Microsoft's update service) */
     size_t path_extra[2] = { p.path[0], p.extra[1] > p.extra[0] ? p.extra[1] : p.path[1] };
     bool merge = winhttp && !uc->lpszExtraInfo && !uc->dwExtraInfoLength;
     put(uc->lpszUrlPath, uc->dwUrlPathLength, merge ? path_extra : p.path, true);
     put(uc->lpszExtraInfo, uc->dwExtraInfoLength, p.extra, true);
-    if (p.port[1] > p.port[0]) { unsigned v = 0; for (size_t i = p.port[0]; i < p.port[1]; i++) v = v * 10 + (unsigned)(url[i] - '0'); uc->nPort = (WORD)v; }
+    if (has_port) uc->nPort = (WORD)port_val;
     else uc->nPort = scheme == "https" ? 443 : scheme == "http" ? 80 : scheme == "ftp" ? 21 : scheme == "gopher" ? 70 : 0;
     if (shortbuf) return ERROR_INSUFFICIENT_BUFFER;
     return 0;

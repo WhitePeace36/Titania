@@ -1062,10 +1062,60 @@ static USHORT default_port_for_scheme(WS_URL_SCHEME_TYPE scheme) {
         case WS_URL_HTTP_SCHEME_TYPE:    return 80;
         case WS_URL_HTTPS_SCHEME_TYPE:   return 443;
         case WS_URL_NETTCP_SCHEME_TYPE:  return 808;
-        case WS_URL_SOAPUDP_SCHEME_TYPE: return 0;
-        case WS_URL_NETPIPE_SCHEME_TYPE: return 0;
+        case WS_URL_SOAPUDP_SCHEME_TYPE: return 65535;
+        case WS_URL_NETPIPE_SCHEME_TYPE: return 65535;
         default: return 0;
     }
+}
+
+static int hex_nibble_ws(WCHAR ch) {
+    if (ch >= '0' && ch <= '9') return (int)(ch - '0');
+    if (ch >= 'a' && ch <= 'f') return 10 + (int)(ch - 'a');
+    if (ch >= 'A' && ch <= 'F') return 10 + (int)(ch - 'A');
+    return -1;
+}
+
+static std::u16string url_percent_decode_u16(const WCHAR *s, size_t len) {
+    std::u16string out;
+    out.reserve(len);
+    size_t i = 0;
+    while (i < len) {
+        if (s[i] == '%' && i + 2 < len && hex_nibble_ws(s[i + 1]) >= 0 && hex_nibble_ws(s[i + 2]) >= 0) {
+            std::string bytes;
+            while (i + 2 < len && s[i] == '%') {
+                int hi = hex_nibble_ws(s[i + 1]);
+                int lo = hex_nibble_ws(s[i + 2]);
+                if (hi < 0 || lo < 0) break;
+                bytes.push_back((char)((hi << 4) | lo));
+                i += 3;
+            }
+            out += utf8_to_utf16(bytes.data(), bytes.size());
+        } else {
+            out.push_back((char16_t)s[i++]);
+        }
+    }
+    return out;
+}
+
+static std::u16string url_percent_encode_u16(const WCHAR *s, size_t len) {
+    static const char kHex[] = "0123456789ABCDEF";
+    std::u16string out;
+    out.reserve(len);
+    for (size_t i = 0; i < len; ++i) {
+        WCHAR ch = s[i];
+        if (ch <= 0x20 || ch >= 0x7F || ch == '<' || ch == '>' || ch == '"' || ch == '{' ||
+            ch == '}' || ch == '|' || ch == '\\' || ch == '^' || ch == '`') {
+            std::string utf8 = utf16_to_utf8(&ch, 1);
+            for (unsigned char b : utf8) {
+                out.push_back(u'%');
+                out.push_back((char16_t)kHex[(b >> 4) & 0xFu]);
+                out.push_back((char16_t)kHex[b & 0xFu]);
+            }
+        } else {
+            out.push_back((char16_t)ch);
+        }
+    }
+    return out;
 }
 
 static const char *scheme_prefix_str(WS_URL_SCHEME_TYPE scheme) {
@@ -1200,14 +1250,16 @@ HRESULT WINAPI WsDecodeUrl(const WS_STRING *url, ULONG flags, WS_HEAP *heap,
     if (portStart) {
         if (scheme == WS_URL_NETPIPE_SCHEME_TYPE) return WS_E_INVALID_FORMAT;
         size_t plen = (size_t)(portEnd - portStart);
-        if (plen == 0 || plen > 5) return WS_E_INVALID_FORMAT;
-        uint32_t v = 0;
-        for (size_t i = 0; i < plen; ++i) {
-            if (portStart[i] < '0' || portStart[i] > '9') return WS_E_INVALID_FORMAT;
-            v = v * 10u + (uint32_t)(portStart[i] - '0');
-            if (v > 65535u) return WS_E_INVALID_FORMAT;
+        if (plen > 5) return WS_E_INVALID_FORMAT;
+        if (plen > 0) {
+            uint32_t v = 0;
+            for (size_t i = 0; i < plen; ++i) {
+                if (portStart[i] < '0' || portStart[i] > '9') return WS_E_INVALID_FORMAT;
+                v = v * 10u + (uint32_t)(portStart[i] - '0');
+                if (v > 65535u) return WS_E_INVALID_FORMAT;
+            }
+            port = (USHORT)v;
         }
-        port = (USHORT)v;
     }
 
     /* Split path, query, fragment */
@@ -1236,12 +1288,13 @@ HRESULT WINAPI WsDecodeUrl(const WS_STRING *url, ULONG flags, WS_HEAP *heap,
     res->port = port;
 
     /* Copy host */
-    res->host.length = (ULONG)hostLen;
-    res->host.chars = heap_dup_wstr(heap, hostStart, (ULONG)hostLen, zterm);
+    std::u16string decHost = url_percent_decode_u16(hostStart, hostLen);
+    res->host.length = (ULONG)decHost.size();
+    res->host.chars = heap_dup_wstr(heap, (const WCHAR *)decHost.data(), res->host.length, zterm);
     if (!res->host.chars) return WS_E_QUOTA_EXCEEDED;
 
     /* Copy portAsString */
-    if (portStart) {
+    if (portStart && portEnd > portStart) {
         ULONG plen = (ULONG)(portEnd - portStart);
         res->portAsString.length = plen;
         res->portAsString.chars = heap_dup_wstr(heap, portStart, plen, zterm);
@@ -1250,7 +1303,7 @@ HRESULT WINAPI WsDecodeUrl(const WS_STRING *url, ULONG flags, WS_HEAP *heap,
 
     /* Copy path */
     if (pathEnd > pathStart) {
-        std::u16string pathStr((const char16_t *)pathStart, (size_t)(pathEnd - pathStart));
+        std::u16string pathStr = url_percent_decode_u16(pathStart, (size_t)(pathEnd - pathStart));
         if (!(flags & WS_URL_FLAGS_NO_PATH_COLLAPSE))
             pathStr = collapse_path_u16(pathStr);
         res->path.length = (ULONG)pathStr.size();
@@ -1262,20 +1315,22 @@ HRESULT WINAPI WsDecodeUrl(const WS_STRING *url, ULONG flags, WS_HEAP *heap,
 
     /* Copy query */
     if (queryStart && queryEnd >= queryStart) {
-        ULONG qlen = (ULONG)(queryEnd - queryStart);
+        std::u16string decQuery = url_percent_decode_u16(queryStart, (size_t)(queryEnd - queryStart));
+        ULONG qlen = (ULONG)decQuery.size();
         res->query.length = qlen;
         if (qlen > 0 || zterm) {
-            res->query.chars = heap_dup_wstr(heap, queryStart, qlen, zterm);
+            res->query.chars = heap_dup_wstr(heap, (const WCHAR *)decQuery.data(), qlen, zterm);
             if (!res->query.chars) return WS_E_QUOTA_EXCEEDED;
         }
     }
 
     /* Copy fragment */
     if (fragStart && fragEnd >= fragStart) {
-        ULONG flen = (ULONG)(fragEnd - fragStart);
+        std::u16string decFrag = url_percent_decode_u16(fragStart, (size_t)(fragEnd - fragStart));
+        ULONG flen = (ULONG)decFrag.size();
         res->fragment.length = flen;
         if (flen > 0 || zterm) {
-            res->fragment.chars = heap_dup_wstr(heap, fragStart, flen, zterm);
+            res->fragment.chars = heap_dup_wstr(heap, (const WCHAR *)decFrag.data(), flen, zterm);
             if (!res->fragment.chars) return WS_E_QUOTA_EXCEEDED;
         }
     }
@@ -1298,7 +1353,6 @@ HRESULT WINAPI WsEncodeUrl(const WS_URL *url, ULONG flags, WS_HEAP *heap,
     if (!probe_ws_string(&u->host) || !probe_ws_string(&u->portAsString) ||
         !probe_ws_string(&u->path) || !probe_ws_string(&u->query) || !probe_ws_string(&u->fragment))
         return E_INVALIDARG;
-    if (u->host.length == 0) return WS_E_INVALID_FORMAT;
 
     bool allowWild = (flags & WS_URL_FLAGS_ALLOW_HOST_WILDCARDS) != 0;
     for (ULONG i = 0; i < u->host.length; ++i) {
@@ -1309,11 +1363,21 @@ HRESULT WINAPI WsEncodeUrl(const WS_URL *url, ULONG flags, WS_HEAP *heap,
 
     std::u16string res = utf8_to_utf16(schemeName, strlen(schemeName));
     res += u"://";
-    res.append((const char16_t *)u->host.chars, u->host.length);
+    if (u->host.length > 0)
+        res += url_percent_encode_u16(u->host.chars, u->host.length);
 
     USHORT defPort = default_port_for_scheme(u->url.scheme);
     if (u->portAsString.length > 0) {
         if (u->url.scheme == WS_URL_NETPIPE_SCHEME_TYPE) return WS_E_INVALID_FORMAT;
+        if (u->portAsString.length > 5) return WS_E_INVALID_FORMAT;
+        uint32_t pv = 0;
+        for (ULONG i = 0; i < u->portAsString.length; ++i) {
+            WCHAR ch = u->portAsString.chars[i];
+            if (ch < '0' || ch > '9') return WS_E_INVALID_FORMAT;
+            pv = pv * 10u + (uint32_t)(ch - '0');
+            if (pv > 65535u) return WS_E_INVALID_FORMAT;
+        }
+        if (u->port != 0 && u->port != (USHORT)pv) return E_INVALIDARG;
         res.push_back(u':');
         res.append((const char16_t *)u->portAsString.chars, u->portAsString.length);
     } else if (u->port != 0 && u->port != defPort) {
@@ -1324,7 +1388,7 @@ HRESULT WINAPI WsEncodeUrl(const WS_URL *url, ULONG flags, WS_HEAP *heap,
     }
 
     if (u->path.length > 0) {
-        std::u16string pstr((const char16_t *)u->path.chars, u->path.length);
+        std::u16string pstr = url_percent_encode_u16(u->path.chars, u->path.length);
         if (pstr[0] != u'/') pstr.insert(pstr.begin(), u'/');
         if (!(flags & WS_URL_FLAGS_NO_PATH_COLLAPSE))
             pstr = collapse_path_u16(pstr);
@@ -1332,11 +1396,11 @@ HRESULT WINAPI WsEncodeUrl(const WS_URL *url, ULONG flags, WS_HEAP *heap,
     }
     if (u->query.length > 0) {
         res.push_back(u'?');
-        res.append((const char16_t *)u->query.chars, u->query.length);
+        res += url_percent_encode_u16(u->query.chars, u->query.length);
     }
     if (u->fragment.length > 0) {
         res.push_back(u'#');
-        res.append((const char16_t *)u->fragment.chars, u->fragment.length);
+        res += url_percent_encode_u16(u->fragment.chars, u->fragment.length);
     }
 
     bool zterm = (flags & WS_URL_FLAGS_ZERO_TERMINATE) != 0;

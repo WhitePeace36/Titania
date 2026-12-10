@@ -369,13 +369,7 @@ static WINAPI BOOL tt_WinHttpDetectAutoProxyConfigUrl(DWORD flags, WCHAR **url)
     tt_set_last_error(ERROR_WINHTTP_AUTODETECTION_FAILED);
     return FALSE;
 }
-static WINAPI BOOL tt_WinHttpGetProxyForUrl(void *h, const WCHAR *url, void *opts, void *info)
-{
-    (void)url; (void)opts; (void)info;
-    if (!get(h)) return FALSE;
-    tt_set_last_error(ERROR_WINHTTP_AUTODETECTION_FAILED);
-    return FALSE;
-}
+static WINAPI BOOL tt_WinHttpGetProxyForUrl(void *h, const WCHAR *url, void *opts, void *info);
 static WINAPI DWORD tt_WinHttpCreateProxyResolver(void *session, void **out)
 {
     href s = get(session, K_SESSION);
@@ -1890,33 +1884,402 @@ static void ws_close_handle(whandle *h)   /* blocked receives/sends end; after b
         drop();
 }
 
+/* ---- PAC auto-proxy evaluation ---- */
+static bool pac_unescape_str(const std::string &s, size_t &i, std::string &out)
+{
+    if (i >= s.size() || (s[i] != '\'' && s[i] != '"')) return false;
+    char q = s[i++];
+    out.clear();
+    while (i < s.size() && s[i] != q) {
+        if (s[i] == '\\' && i + 1 < s.size()) { i++; out.push_back(s[i++]); }
+        else out.push_back(s[i++]);
+    }
+    if (i >= s.size() || s[i] != q) return false;
+    i++;
+    return true;
+}
+static bool eval_pac_script(const std::string &script, std::string v_url, std::string v_host, std::string &out)
+{
+    size_t fn = script.find("FindProxyForURL");
+    if (fn == std::string::npos) return false;
+    size_t open = script.find('{', fn);
+    if (open == std::string::npos) return false;
+    int depth = 0;
+    size_t close = std::string::npos;
+    for (size_t i = open; i < script.size(); i++) {
+        char c = script[i];
+        if (c == '\'' || c == '"') {
+            char q = c; i++;
+            while (i < script.size() && script[i] != q) { if (script[i] == '\\' && i + 1 < script.size()) i++; i++; }
+            continue;
+        }
+        if (c == '{') depth++;
+        else if (c == '}' && --depth == 0) { close = i; break; }
+    }
+    if (close == std::string::npos) return false;
+    std::string body = script.substr(open + 1, close - open - 1);
+    auto trim = [](std::string s) {
+        size_t a = 0, b = s.size();
+        while (a < b && (unsigned char)s[a] <= ' ') a++;
+        while (b > a && (unsigned char)s[b - 1] <= ' ') b--;
+        return s.substr(a, b - a);
+    };
+    size_t pos = 0;
+    while (pos < body.size()) {
+        size_t end = pos;
+        while (end < body.size() && body[end] != ';') {
+            char c = body[end];
+            if (c == '\'' || c == '"') {
+                char q = c; end++;
+                while (end < body.size() && body[end] != q) { if (body[end] == '\\' && end + 1 < body.size()) end++; end++; }
+                if (end < body.size()) end++;
+                continue;
+            }
+            if (c == '/') {
+                end++;
+                while (end < body.size() && body[end] != '/') { if (body[end] == '\\' && end + 1 < body.size()) end++; end++; }
+                if (end < body.size()) end++;
+                continue;
+            }
+            end++;
+        }
+        std::string st = trim(body.substr(pos, end - pos));
+        pos = end < body.size() ? end + 1 : body.size();
+        if (st.empty()) continue;
+
+        /* Handle "<var> = <var>.replace(/.../<flags>, '<rep>')" */
+        size_t rep_pos = st.find(".replace(");
+        if (rep_pos != std::string::npos) {
+            size_t eq = st.find('=');
+            if (eq != std::string::npos && eq < rep_pos) {
+                std::string lhs = trim(st.substr(0, eq));
+                std::string rhs = trim(st.substr(eq + 1, rep_pos - eq - 1));
+                std::string *target = lhs == "url" ? &v_url : lhs == "host" ? &v_host : nullptr;
+                const std::string *src = rhs == "url" ? &v_url : rhs == "host" ? &v_host : nullptr;
+                size_t p = rep_pos + 9;
+                while (p < st.size() && (unsigned char)st[p] <= ' ') p++;
+                if (target && src && p < st.size() && st[p] == '/') {
+                    p++;
+                    std::string pat;
+                    while (p < st.size() && st[p] != '/') {
+                        if (st[p] == '\\' && p + 1 < st.size()) { p++; pat.push_back(st[p++]); }
+                        else pat.push_back(st[p++]);
+                    }
+                    if (p < st.size() && st[p] == '/') {
+                        p++;
+                        bool global = false;
+                        while (p < st.size() && isalpha((unsigned char)st[p])) {
+                            if (st[p] == 'g') global = true;
+                            p++;
+                        }
+                        while (p < st.size() && (st[p] == ',' || (unsigned char)st[p] <= ' ')) p++;
+                        std::string repl;
+                        if (pac_unescape_str(st, p, repl)) {
+                            std::string cur = *src, res;
+                            if (pat.size() >= 2 && pat.front() == '[' && pat.back() == ']') {
+                                std::string cls = pat.substr(1, pat.size() - 2);
+                                bool done = false;
+                                for (char ch : cur) {
+                                    if (!done && cls.find(ch) != std::string::npos) {
+                                        res += repl;
+                                        if (!global) done = true;
+                                    } else res.push_back(ch);
+                                }
+                            } else if (!pat.empty()) {
+                                size_t k = 0;
+                                while (k < cur.size()) {
+                                    size_t hit = cur.find(pat, k);
+                                    if (hit == std::string::npos) { res.append(cur, k, std::string::npos); break; }
+                                    res.append(cur, k, hit - k);
+                                    res += repl;
+                                    k = hit + pat.size();
+                                    if (!global) { res.append(cur, k, std::string::npos); break; }
+                                }
+                            } else res = cur;
+                            *target = std::move(res);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if (st.size() >= 6 && st.compare(0, 6, "return") == 0 && (st.size() == 6 || (unsigned char)st[6] <= ' ')) {
+            std::string expr = trim(st.substr(6));
+            std::string acc;
+            size_t i = 0;
+            bool ok = true;
+            while (i < expr.size()) {
+                while (i < expr.size() && ((unsigned char)expr[i] <= ' ' || expr[i] == '+')) i++;
+                if (i >= expr.size()) break;
+                if (expr[i] == '\'' || expr[i] == '"') {
+                    std::string lit;
+                    if (!pac_unescape_str(expr, i, lit)) { ok = false; break; }
+                    acc += lit;
+                } else {
+                    size_t j = i;
+                    while (j < expr.size() && (isalnum((unsigned char)expr[j]) || expr[j] == '_')) j++;
+                    std::string id = expr.substr(i, j - i);
+                    i = j;
+                    if (id == "url") acc += v_url;
+                    else if (id == "host") acc += v_host;
+                    else { ok = false; break; }
+                }
+            }
+            if (ok) { out = std::move(acc); return true; }
+        }
+    }
+    return false;
+}
+
+static bool fetch_pac_url(const WCHAR *pac_url, std::string &body_out)
+{
+    std::string u = u8(pac_url);
+    tt_url_parts p;
+    if (!tt_url_split(u.c_str(), u.size(), p) || !p.authority || p.host[1] == p.host[0]) return false;
+    std::string scheme = u.substr(p.scheme[0], p.scheme[1] - p.scheme[0]);
+    for (char &c : scheme) c = (char)tolower((unsigned char)c);
+    if (scheme != "http" && scheme != "https") return false;
+    bool secure = scheme == "https";
+    std::string host = u.substr(p.host[0], p.host[1] - p.host[0]);
+    WORD port = secure ? 443 : 80;
+    if (p.port[1] > p.port[0]) {
+        unsigned v = 0;
+        for (size_t i = p.port[0]; i < p.port[1]; i++) {
+            if (u[i] < '0' || u[i] > '9') return false;
+            v = v * 10u + (unsigned)(u[i] - '0');
+            if (v > 65535u) return false;
+        }
+        port = (WORD)v;
+    }
+    std::string obj = u.substr(p.path[0], p.extra[1] > p.path[0] ? p.extra[1] - p.path[0] : 0);
+    if (obj.empty()) obj = "/";
+
+    tt::U16 wagent("WinHttp-Autoproxy-Service/5.1");
+    void *ses = tt_WinHttpOpen(wagent.c_str(), 1 /* NO_PROXY */, nullptr, nullptr, 0);
+    if (!ses) return false;
+    tt_WinHttpSetTimeouts(ses, 2000, 2000, 2000, 2000);
+    tt::U16 whost(host.c_str()), wobj(obj.c_str());
+    void *con = tt_WinHttpConnect(ses, whost.c_str(), port, 0);
+    if (!con) { tt_WinHttpCloseHandle(ses); return false; }
+    static const WCHAR kGet[] = { 'G', 'E', 'T', 0 };
+    void *req = tt_WinHttpOpenRequest(con, kGet, wobj.c_str(), nullptr, nullptr, nullptr, secure ? 0x00800000u : 0u);
+    if (!req) { tt_WinHttpCloseHandle(con); tt_WinHttpCloseHandle(ses); return false; }
+    bool ok = tt_WinHttpSendRequest(req, nullptr, 0, nullptr, 0, 0, 0) &&
+              tt_WinHttpReceiveResponse(req, nullptr);
+    if (ok) {
+        DWORD status = 0, slen = sizeof status;
+        if (tt_WinHttpQueryHeaders(req, 0x20000013u /* STATUS_CODE | NUMBER */, nullptr, &status, &slen, nullptr))
+            ok = (status >= 200 && status < 300);
+    }
+    body_out.clear();
+    if (ok) {
+        char chunk[4096];
+        for (;;) {
+            DWORD got = 0;
+            if (!tt_WinHttpReadData(req, chunk, sizeof chunk, &got)) { ok = false; break; }
+            if (got == 0) break;
+            if (body_out.size() + got > 1024u * 1024u) { ok = false; break; }
+            body_out.append(chunk, got);
+        }
+    }
+    tt_WinHttpCloseHandle(req);
+    tt_WinHttpCloseHandle(con);
+    tt_WinHttpCloseHandle(ses);
+    return ok;
+}
+
+static WINAPI BOOL tt_WinHttpGetProxyForUrl(void *h, const WCHAR *url, void *opts, void *info)
+{
+    if (!get(h, K_SESSION)) return FALSE;
+    if (!url || !*url || !opts || !info ||
+        !tt_mem_readable(opts, sizeof(AUTOPROXY_OPTIONS)) ||
+        !tt_mem_writable(info, sizeof(PROXY_INFO))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    const auto *o = (const AUTOPROXY_OPTIONS *)opts;
+    auto *pi = (PROXY_INFO *)info;
+    constexpr DWORD F_AUTODETECT   = 0x00000001u;
+    constexpr DWORD F_CONFIG_URL   = 0x00000002u;
+    constexpr DWORD F_HOST_LOWER   = 0x00000004u;
+    constexpr DWORD F_HOST_KEEP    = 0x00000008u;
+    constexpr DWORD F_ALLOW_STATIC = 0x00000200u;
+
+    if (!(o->dwFlags & (F_AUTODETECT | F_CONFIG_URL))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if ((o->dwFlags & F_AUTODETECT) && !o->dwAutoDetectFlags) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if ((o->dwFlags & F_CONFIG_URL) && (!o->lpszAutoConfigUrl || !*o->lpszAutoConfigUrl)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    std::string u = u8(url);
+    tt_url_parts p;
+    if (!tt_url_split(u.c_str(), u.size(), p) || !p.authority || p.host[1] == p.host[0]) {
+        tt_set_last_error(12005 /* ERROR_WINHTTP_INVALID_URL */);
+        return FALSE;
+    }
+    std::string scheme = u.substr(p.scheme[0], p.scheme[1] - p.scheme[0]);
+    for (char &c : scheme) c = (char)tolower((unsigned char)c);
+    if (scheme != "http" && scheme != "https" && scheme != "ftp") {
+        tt_set_last_error(12006 /* ERROR_WINHTTP_UNRECOGNIZED_SCHEME */);
+        return FALSE;
+    }
+
+    if (o->dwFlags & F_CONFIG_URL) {
+        std::string pac_body;
+        if (!fetch_pac_url(o->lpszAutoConfigUrl, pac_body)) {
+            tt_set_last_error(12167 /* ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT */);
+            return FALSE;
+        }
+        bool lower_host = (o->dwFlags & F_HOST_LOWER) && !(o->dwFlags & F_HOST_KEEP);
+        std::string norm_url = u;
+        for (size_t i = p.scheme[0]; i < p.scheme[1]; i++)
+            norm_url[i] = (char)tolower((unsigned char)norm_url[i]);
+        std::string host = u.substr(p.host[0], p.host[1] - p.host[0]);
+        if (lower_host) {
+            for (char &c : host) c = (char)tolower((unsigned char)c);
+            for (size_t i = p.host[0]; i < p.host[1]; i++)
+                norm_url[i] = (char)tolower((unsigned char)norm_url[i]);
+        }
+        std::string pac_res;
+        if (!eval_pac_script(pac_body, norm_url, host, pac_res)) {
+            tt_set_last_error(12166 /* ERROR_WINHTTP_BAD_AUTO_PROXY_SCRIPT */);
+            return FALSE;
+        }
+        /* Parse first ';'-separated PAC directive */
+        size_t semi = pac_res.find(';');
+        std::string dir = semi == std::string::npos ? pac_res : pac_res.substr(0, semi);
+        size_t a = 0, b = dir.size();
+        while (a < b && (unsigned char)dir[a] <= ' ') a++;
+        while (b > a && (unsigned char)dir[b - 1] <= ' ') b--;
+        dir = dir.substr(a, b - a);
+
+        std::string up = dir;
+        for (char &c : up) c = (char)toupper((unsigned char)c);
+        if (up == "DIRECT" || (up.size() > 6 && up.compare(0, 6, "DIRECT") == 0 && (unsigned char)up[6] <= ' ')) {
+            pi->dwAccessType = 1 /* WINHTTP_ACCESS_TYPE_NO_PROXY */;
+            pi->lpszProxy = nullptr;
+            pi->lpszProxyBypass = nullptr;
+            tt_set_last_error(0);
+            return TRUE;
+        }
+        if (up.size() > 6 && up.compare(0, 5, "PROXY") == 0 && (unsigned char)up[5] <= ' ') {
+            size_t k = 5;
+            while (k < dir.size() && (unsigned char)dir[k] <= ' ') k++;
+            std::string px = dir.substr(k);
+            if (!px.empty()) {
+                pi->dwAccessType = 3 /* WINHTTP_ACCESS_TYPE_NAMED_PROXY */;
+                pi->lpszProxy = wdup(px);
+                pi->lpszProxyBypass = nullptr;
+                tt_set_last_error(0);
+                return TRUE;
+            }
+        }
+        tt_set_last_error(12166 /* ERROR_WINHTTP_BAD_AUTO_PROXY_SCRIPT */);
+        return FALSE;
+    }
+
+    if (o->dwFlags & F_ALLOW_STATIC) {
+        BOOL ok = tt_WinHttpGetDefaultProxyConfiguration(pi);
+        if (ok) tt_set_last_error(0);
+        return ok;
+    }
+
+    tt_set_last_error(ERROR_WINHTTP_AUTODETECTION_FAILED);
+    return FALSE;
+}
+
 /* ---- URL and time helpers ---- */
 static WINAPI BOOL tt_WinHttpCrackUrl(const WCHAR *url, DWORD n, DWORD flags, tt_url_components<WCHAR> *uc)
 {
     DWORD e = tt_crack_url(url, n, flags, uc, true);
     if (e) { tt_set_last_error(e); return FALSE; }
+    tt_set_last_error(0);
     return TRUE;
+}
+static bool winhttp_escape_u16(const std::u16string &in, std::u16string &out)
+{
+    static const char kHex[] = "0123456789ABCDEF";
+    out.clear();
+    out.reserve(in.size());
+    for (char16_t ch : in) {
+        if (ch > 0x7Fu) return false;
+        bool esc = (ch <= 0x20u || ch >= 0x7Fu ||
+                    ch == '"' || ch == '#' || ch == '%' || ch == '<' || ch == '>' ||
+                    ch == '[' || ch == '\\' || ch == ']' || ch == '^' || ch == '`' ||
+                    ch == '{' || ch == '|' || ch == '}' || ch == '~');
+        if (esc) {
+            out.push_back(u'%');
+            out.push_back((char16_t)kHex[(ch >> 4) & 0xFu]);
+            out.push_back((char16_t)kHex[ch & 0xFu]);
+        } else {
+            out.push_back(ch);
+        }
+    }
+    return true;
 }
 static WINAPI BOOL tt_WinHttpCreateUrl(tt_url_components<WCHAR> *uc, DWORD flags, WCHAR *out, DWORD *len)
 {
-    (void)flags;
     if (!uc || !len || uc->dwStructSize != sizeof *uc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    auto comp = [](const WCHAR *s, DWORD n) { return s ? u8(s, n ? (int)n : -1) : std::string(); };
-    std::string scheme = comp(uc->lpszScheme, uc->dwSchemeLength);
-    if (scheme.empty()) scheme = uc->nScheme == 2 ? "https" : "http";
-    std::string u = scheme + "://", user = comp(uc->lpszUserName, uc->dwUserNameLength), pass = comp(uc->lpszPassword, uc->dwPasswordLength);
-    if (!user.empty()) u += user + (pass.empty() ? "" : ":" + pass) + "@";
-    u += comp(uc->lpszHostName, uc->dwHostNameLength);
-    int def = scheme == "https" ? 443 : 80;
-    if (uc->nPort && uc->nPort != def) u += ":" + std::to_string(uc->nPort);
-    std::string path = comp(uc->lpszUrlPath, uc->dwUrlPathLength);
-    if (!path.empty() && path[0] != '/') u += "/";
-    u += path + comp(uc->lpszExtraInfo, uc->dwExtraInfoLength);
-    tt::U16 w(u.c_str());
-    size_t wl = tt_wcslen(w.c_str());
+    if (!out && *len > 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!uc->lpszUserName && uc->lpszPassword) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    auto comp_u16 = [](const WCHAR *s, DWORD n) {
+        if (!s) return std::u16string();
+        size_t k = n ? (size_t)n : tt_wcslen(s);
+        std::u16string r(k, u'\0');
+        for (size_t i = 0; i < k; i++) r[i] = (char16_t)s[i];
+        return r;
+    };
+    std::u16string scheme = comp_u16(uc->lpszScheme, uc->dwSchemeLength);
+    bool explicit_scheme = !scheme.empty();
+    if (scheme.empty()) scheme = uc->nScheme == 2 ? u"https" : u"http";
+    std::string scheme_lo;
+    for (char16_t c : scheme) scheme_lo.push_back((char)tolower((unsigned char)(c & 0xFF)));
+    std::u16string u = scheme + u"://";
+    if (uc->lpszUserName) {
+        u += comp_u16(uc->lpszUserName, uc->dwUserNameLength);
+        if (uc->lpszPassword) {
+            u.push_back(u':');
+            u += comp_u16(uc->lpszPassword, uc->dwPasswordLength);
+        }
+        u.push_back(u'@');
+    }
+    std::u16string host = comp_u16(uc->lpszHostName, uc->dwHostNameLength);
+    u += host;
+    int def = scheme_lo == "https" ? 443 : scheme_lo == "http" ? 80 : scheme_lo == "ftp" ? 21 : 0;
+    bool emit_port = (uc->nPort && uc->nPort != def) ||
+                     (!explicit_scheme && uc->nScheme == 0 && uc->nPort == 0 && !host.empty());
+    if (emit_port) {
+        std::string ps = std::to_string(uc->nPort);
+        u.push_back(u':');
+        for (char c : ps) u.push_back((char16_t)c);
+    }
+    std::u16string path = comp_u16(uc->lpszUrlPath, uc->dwUrlPathLength);
+    std::u16string extra = comp_u16(uc->lpszExtraInfo, uc->dwExtraInfoLength);
+    if (flags & 0x80000000u /* ICU_ESCAPE */) {
+        std::u16string ep, ee;
+        if (!winhttp_escape_u16(path, ep) || !winhttp_escape_u16(extra, ee)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        path = std::move(ep);
+        extra = std::move(ee);
+    }
+    if (!host.empty() && !path.empty() && path[0] != u'/') u.push_back(u'/');
+    u += path + extra;
+    size_t wl = u.size();
     if (!out || *len < wl + 1) { *len = (DWORD)(wl + 1); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    memcpy(out, w.c_str(), (wl + 1) * 2);
+    for (size_t i = 0; i < wl; i++) out[i] = (WCHAR)u[i];
+    out[wl] = 0;
     *len = (DWORD)wl;
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_WinHttpTimeFromSystemTime(const tt_systemtime *st, WCHAR *out)

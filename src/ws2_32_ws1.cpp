@@ -1219,8 +1219,8 @@ static WINAPI int tt_WSCSetApplicationCategory(const WCHAR *path, DWORD pl, cons
 /* no application has an LSP category: every program sees the base providers */
 static WINAPI int tt_WSCGetApplicationCategory(const WCHAR *path, DWORD pl, const WCHAR *extra, DWORD el, DWORD *cat, int *err)
 {
-    (void)pl; (void)extra; (void)el;
-    if (!path || !cat) { if (err) *err = WSAEINVAL; set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    (void)extra; (void)el;
+    if (!path || !pl || !cat) { if (err) *err = WSAEINVAL; set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     *cat = 0;
     return 0;
 }
@@ -1229,8 +1229,9 @@ static WINAPI int tt_WSCEnumProtocols32(int *protos, WSAPROTOCOL_INFOW_ *buf, DW
 static WINAPI int tt_WSCGetProviderInfo(WS_GUID *id, int type, BYTE *info, size_t *size, DWORD flags, int *err)
 {
     static const WS_GUID msafd = { 0xE70F1AA0, 0xAB8B, 0x11CF, { 0x8C, 0xA3, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92 } };
-    if (!id || !size || flags) { if (err) *err = WSAEINVAL; return SOCKET_ERROR; }
-    if (!guid_eq(id, msafd)) { if (err) *err = WSAEINVAL; return SOCKET_ERROR; }
+    if (!id) { if (err) *err = WSAEFAULT; return SOCKET_ERROR; }
+    if (!guid_eq(id, msafd)) { if (err) *err = WSANO_RECOVERY; return SOCKET_ERROR; }
+    if (!size || flags) { if (err) *err = WSAEINVAL; return SOCKET_ERROR; }
     size_t need = type == 0 ? sizeof(DWORD) : type == 1 ? 8 + sizeof(void *) : 0;
     if (!need) { if (err) *err = WSAEINVAL; return SOCKET_ERROR; }
     if (!info || *size < need) { *size = need; if (err) *err = WSAEFAULT; return SOCKET_ERROR; }

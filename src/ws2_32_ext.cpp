@@ -774,9 +774,11 @@ WINAPI int tt_ws2::tt_WSCEnumProtocols(int *protos, WSAPROTOCOL_INFOW_ *buf, DWO
 }
 static WINAPI int tt_WSCGetProviderPath(WS_GUID *id, WCHAR *path, int *len, int *err)
 {
-    (void)id;
+    static const WS_GUID msafd = { 0xE70F1AA0, 0xAB8B, 0x11CF, { 0x8C, 0xA3, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92 } };
     static const char p[] = "%SystemRoot%\\system32\\mswsock.dll";
-    if (!path || !len || *len < (int)sizeof p) { if (len) *len = sizeof p; if (err) *err = WSAEFAULT; return SOCKET_ERROR; }
+    if (!id || !len) { if (err) *err = WSAEFAULT; return SOCKET_ERROR; }
+    if (memcmp(id, &msafd, sizeof msafd) != 0) { if (err) *err = WSAEINVAL; return SOCKET_ERROR; }
+    if (!path || *len < (int)sizeof p) { *len = sizeof p; if (err) *err = WSAEFAULT; return SOCKET_ERROR; }
     tt_utf8_to_utf16(p, -1, path, *len);
     *len = sizeof p;
     return 0;

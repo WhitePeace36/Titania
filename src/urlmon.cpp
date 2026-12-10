@@ -237,6 +237,15 @@ struct IPersistStream_um : tt::IUnknown {
     virtual HRESULT WINAPI GetSizeMax(uint64_t *pcbSize) = 0;
 };
 
+struct IMarshal_um : tt::IUnknown {
+    virtual HRESULT WINAPI GetUnmarshalClass(const GUID &riid, void *pv, DWORD dwDestContext, void *pvDestContext, DWORD mshlflags, GUID *pCid) = 0;
+    virtual HRESULT WINAPI GetMarshalSizeMax(const GUID &riid, void *pv, DWORD dwDestContext, void *pvDestContext, DWORD mshlflags, DWORD *pSize) = 0;
+    virtual HRESULT WINAPI MarshalInterface(void *pStm, const GUID &riid, void *pv, DWORD dwDestContext, void *pvDestContext, DWORD mshlflags) = 0;
+    virtual HRESULT WINAPI UnmarshalInterface(void *pStm, const GUID &riid, void **ppv) = 0;
+    virtual HRESULT WINAPI ReleaseMarshalData(void *pStm) = 0;
+    virtual HRESULT WINAPI DisconnectObject(DWORD dwReserved) = 0;
+};
+
 struct IBinding_ : tt::IUnknown {
     virtual HRESULT WINAPI Abort() = 0;
     virtual HRESULT WINAPI Suspend() = 0;
@@ -390,6 +399,10 @@ TT_GUID(IID_IEnumString_um, 0x00000101, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 
 TT_GUID(IID_IEnumFORMATETC_, 0x00000103, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IPersist_, 0x0000010C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IPersistStream_, 0x00000109, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IMarshal_um, 0x00000003, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(CLSID_HttpProtocol_um, 0x79EAC9E2, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
+TT_GUID(CLSID_HttpsProtocol_um, 0x79EAC9E5, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
+TT_GUID(CLSID_FileProtocol_um, 0x79EAC9E7, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(IID_IMoniker_, 0x0000000F, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IStream_, 0x0000000C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IUri_, 0xA39EE748, 0x6A27, 0x4817, 0xA6, 0xF2, 0x13, 0x91, 0x4B, 0xEF, 0x58, 0x90);
@@ -1634,7 +1647,49 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
         HRESULT WINAPI IsDirty() override { return S_FALSE; }
         HRESULT WINAPI Load(void *stm) override
         {
-            if (!stm || !tt_mem_readable(stm, sizeof(void *))) return E_POINTER;
+            auto *s = (IStream_um *)stm;
+            if (!s || !tt_mem_readable(s, sizeof(void *))) return E_POINTER;
+            void *vtbl = nullptr;
+            memcpy(&vtbl, s, sizeof(void *));
+            if (!vtbl || !tt_mem_readable(vtbl, 5 * sizeof(void *))) return E_POINTER;
+            DWORD hdr[7] = {};
+            ULONG rd = 0;
+            HRESULT hr = s->Read(hdr, sizeof(hdr), &rd);
+            if (FAILED(hr) || rd != sizeof(hdr)) return FAILED(hr) ? hr : E_FAIL_;
+            DWORD prop_count = 0;
+            hr = s->Read(&prop_count, sizeof(prop_count), &rd);
+            if (FAILED(hr) || rd != sizeof(prop_count) || prop_count > 32) return FAILED(hr) ? hr : E_FAIL_;
+            std::u16string raw;
+            bool have_raw = false;
+            for (DWORD i = 0; i < prop_count; i++) {
+                DWORD ph[2] = {};
+                hr = s->Read(ph, sizeof(ph), &rd);
+                if (FAILED(hr) || rd != sizeof(ph)) return FAILED(hr) ? hr : E_FAIL_;
+                DWORD prop_id = ph[0], prop_bytes = ph[1];
+                if (prop_bytes > 4u * 1024u * 1024u) return E_FAIL_;
+                if (prop_id == Uri_PROPERTY_RAW_URI_ && prop_bytes >= sizeof(WCHAR) && (prop_bytes % sizeof(WCHAR)) == 0) {
+                    size_t n = prop_bytes / sizeof(WCHAR);
+                    raw.resize(n);
+                    hr = s->Read(raw.data(), prop_bytes, &rd);
+                    if (FAILED(hr) || rd != prop_bytes) return FAILED(hr) ? hr : E_FAIL_;
+                    while (!raw.empty() && raw.back() == 0) raw.pop_back();
+                    have_raw = true;
+                } else {
+                    BYTE skip[256];
+                    DWORD rem = prop_bytes;
+                    while (rem > 0) {
+                        DWORD chunk = rem < sizeof(skip) ? rem : (DWORD)sizeof(skip);
+                        hr = s->Read(skip, chunk, &rd);
+                        if (FAILED(hr) || rd != chunk) return FAILED(hr) ? hr : E_FAIL_;
+                        rem -= chunk;
+                    }
+                }
+            }
+            if (!have_raw) return E_FAIL_;
+            ParsedUri parsed;
+            hr = parse_uri(raw, hdr[3], parsed);
+            if (FAILED(hr)) return hr;
+            owner_->set_parsed(std::move(parsed));
             return S_OK;
         }
         HRESULT WINAPI Save(void *stm, BOOL) override
@@ -1667,20 +1722,94 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
         }
     };
 
+    class MarshalTearOff final : public IMarshal_um {
+        UriObj *owner_;
+        static bool valid_ctx(DWORD dwDestContext, DWORD mshlflags)
+        {
+            return (dwDestContext == 0 /* MSHCTX_LOCAL */ || dwDestContext == 3 /* MSHCTX_INPROC */) &&
+                   mshlflags == 0 /* MSHLFLAGS_NORMAL */;
+        }
+    public:
+        explicit MarshalTearOff(UriObj *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI GetUnmarshalClass(const GUID &riid, void *pv, DWORD dwDestContext, void *pvDestContext, DWORD mshlflags, GUID *pCid) override
+        {
+            (void)riid; (void)pv; (void)pvDestContext;
+            if (!pCid || !tt_mem_writable(pCid, sizeof(GUID))) return E_POINTER;
+            if (!valid_ctx(dwDestContext, mshlflags)) return E_INVALIDARG_;
+            return owner_->pstm_.GetClassID(pCid);
+        }
+        HRESULT WINAPI GetMarshalSizeMax(const GUID &riid, void *pv, DWORD dwDestContext, void *pvDestContext, DWORD mshlflags, DWORD *pSize) override
+        {
+            (void)riid; (void)pv; (void)pvDestContext;
+            if (!pSize || !tt_mem_writable(pSize, sizeof(DWORD))) return E_POINTER;
+            if (!valid_ctx(dwDestContext, mshlflags)) return E_INVALIDARG_;
+            uint64_t psize = 0;
+            HRESULT hr = owner_->pstm_.GetSizeMax(&psize);
+            if (FAILED(hr)) return hr;
+            if (psize > 0x7fffffffu - 2 * sizeof(DWORD)) return E_OUTOFMEMORY_;
+            *pSize = (DWORD)(psize + 2 * sizeof(DWORD));
+            return S_OK;
+        }
+        HRESULT WINAPI MarshalInterface(void *pStm, const GUID &riid, void *pv, DWORD dwDestContext, void *pvDestContext, DWORD mshlflags) override
+        {
+            (void)riid; (void)pv; (void)pvDestContext;
+            auto *s = (IStream_um *)pStm;
+            if (!s || !tt_mem_readable(s, sizeof(void *))) return E_POINTER;
+            void *vtbl = nullptr;
+            memcpy(&vtbl, s, sizeof(void *));
+            if (!vtbl || !tt_mem_readable(vtbl, 5 * sizeof(void *))) return E_POINTER;
+            if (!valid_ctx(dwDestContext, mshlflags)) return E_INVALIDARG_;
+            uint64_t psize = 0;
+            HRESULT hr = owner_->pstm_.GetSizeMax(&psize);
+            if (FAILED(hr)) return hr;
+            if (psize > 0x7fffffffu - 2 * sizeof(DWORD)) return E_OUTOFMEMORY_;
+            DWORD mhdr[2] = { (DWORD)(psize + 2 * sizeof(DWORD)), dwDestContext };
+            ULONG wr = 0;
+            hr = s->Write(mhdr, sizeof(mhdr), &wr);
+            if (FAILED(hr)) return hr;
+            return owner_->pstm_.Save(pStm, FALSE);
+        }
+        HRESULT WINAPI UnmarshalInterface(void *pStm, const GUID &riid, void **ppv) override
+        {
+            if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+            *ppv = nullptr;
+            auto *s = (IStream_um *)pStm;
+            if (!s || !tt_mem_readable(s, sizeof(void *))) return E_POINTER;
+            void *vtbl = nullptr;
+            memcpy(&vtbl, s, sizeof(void *));
+            if (!vtbl || !tt_mem_readable(vtbl, 5 * sizeof(void *))) return E_POINTER;
+            DWORD mhdr[2] = {};
+            ULONG rd = 0;
+            HRESULT hr = s->Read(mhdr, sizeof(mhdr), &rd);
+            if (FAILED(hr) || rd != sizeof(mhdr)) return FAILED(hr) ? hr : E_FAIL_;
+            hr = owner_->pstm_.Load(pStm);
+            if (FAILED(hr)) return hr;
+            return owner_->QueryInterface(riid, ppv);
+        }
+        HRESULT WINAPI ReleaseMarshalData(void *pStm) override
+        {
+            if (!pStm) return E_POINTER;
+            return S_OK;
+        }
+        HRESULT WINAPI DisconnectObject(DWORD dwReserved) override
+        {
+            (void)dwReserved;
+            return S_OK;
+        }
+    };
+
     ParsedUri u_;
     std::u16string display_no_frag_;
     PersistStreamTearOff pstm_{ this };
+    MarshalTearOff marshal_{ this };
 
-    std::u16string get_str_val(DWORD prop, DWORD dwFlags) const
+    void set_parsed(ParsedUri u)
     {
-        if (prop == Uri_PROPERTY_DISPLAY_URI_ && (dwFlags & Uri_DISPLAY_NO_FRAGMENT_) && u_.has(Uri_PROPERTY_FRAGMENT_))
-            return display_no_frag_;
-        return u_.str[prop];
-    }
-
-public:
-    explicit UriObj(ParsedUri u) : u_(std::move(u))
-    {
+        u_ = std::move(u);
+        display_no_frag_.clear();
         if (u_.has(Uri_PROPERTY_DISPLAY_URI_)) {
             const auto &d = u_.str[Uri_PROPERTY_DISPLAY_URI_];
             const auto &f = u_.str[Uri_PROPERTY_FRAGMENT_];
@@ -1690,6 +1819,19 @@ public:
             else
                 display_no_frag_ = d;
         }
+    }
+
+    std::u16string get_str_val(DWORD prop, DWORD dwFlags) const
+    {
+        if (prop == Uri_PROPERTY_DISPLAY_URI_ && (dwFlags & Uri_DISPLAY_NO_FRAGMENT_) && u_.has(Uri_PROPERTY_FRAGMENT_))
+            return display_no_frag_;
+        return u_.str[prop];
+    }
+
+public:
+    explicit UriObj(ParsedUri u)
+    {
+        set_parsed(std::move(u));
     }
     const ParsedUri &parsed() const { return u_; }
 
@@ -1706,6 +1848,11 @@ public:
         if (g == IID_IPersist_ || g == IID_IPersistStream_) {
             AddRef();
             *out = static_cast<IPersistStream_um *>(&pstm_);
+            return S_OK;
+        }
+        if (g == IID_IMarshal_um) {
+            AddRef();
+            *out = static_cast<IMarshal_um *>(&marshal_);
             return S_OK;
         }
         return tt_p2_web_uri_qi(this, static_cast<IUri_ *>(this), g, out);
@@ -3136,11 +3283,51 @@ public:
 
 /* ================================================================== URL Moniker & IBinding */
 
+class UrlBindStream final : public tt::Com<UrlBindStream, IStream_um> {
+    IStream_um *inner_;
+public:
+    explicit UrlBindStream(IStream_um *inner) : inner_(inner) {}
+    ~UrlBindStream() { if (inner_) inner_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IStream_ }); }
+    HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
+    {
+        ULONG got = 0;
+        HRESULT hr = inner_->Read(pv, cb, &got);
+        if (pcbRead && tt_mem_writable(pcbRead, sizeof(ULONG))) memcpy(pcbRead, &got, sizeof(got));
+        if (hr == S_OK && cb > 0 && got == 0) return S_FALSE;
+        return hr;
+    }
+    HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override { return inner_->Write(pv, cb, pcbWritten); }
+    HRESULT WINAPI Seek(LONGLONG dlibMove, DWORD dwOrigin, ULONGLONG *plibNewPosition) override { return inner_->Seek(dlibMove, dwOrigin, plibNewPosition); }
+    HRESULT WINAPI SetSize(ULONGLONG libNewSize) override { return inner_->SetSize(libNewSize); }
+    HRESULT WINAPI CopyTo(IStream_um *pstm, ULONGLONG cb, ULONGLONG *pcbRead, ULONGLONG *pcbWritten) override { return inner_->CopyTo(pstm, cb, pcbRead, pcbWritten); }
+    HRESULT WINAPI Commit(DWORD grfCommitFlags) override { return inner_->Commit(grfCommitFlags); }
+    HRESULT WINAPI Revert() override { return inner_->Revert(); }
+    HRESULT WINAPI LockRegion(ULONGLONG libOffset, ULONGLONG cb, DWORD dwLockType) override { return inner_->LockRegion(libOffset, cb, dwLockType); }
+    HRESULT WINAPI UnlockRegion(ULONGLONG libOffset, ULONGLONG cb, DWORD dwLockType) override { return inner_->UnlockRegion(libOffset, cb, dwLockType); }
+    HRESULT WINAPI Stat(void *pstatstg, DWORD grfStatFlag) override { return inner_->Stat(pstatstg, grfStatFlag); }
+    HRESULT WINAPI Clone(IStream_um **ppstm) override
+    {
+        if (!ppstm || !tt_mem_writable(ppstm, sizeof(IStream_um *))) return E_POINTER;
+        *ppstm = nullptr;
+        IStream_um *c = nullptr;
+        HRESULT hr = inner_->Clone(&c);
+        if (FAILED(hr) || !c) return FAILED(hr) ? hr : E_OUTOFMEMORY_;
+        auto *w = new (std::nothrow) UrlBindStream(c);
+        if (!w) { c->Release(); return E_OUTOFMEMORY_; }
+        *ppstm = w;
+        return S_OK;
+    }
+};
+
 class SimpleBinding final : public tt::Com<SimpleBinding, IBinding_> {
     LONG prio_ = 0;
     int aborted_ = 0;
+    GUID proto_clsid_ = {};
+    DWORD result_ = 0;
 public:
     bool is_aborted() const { return __atomic_load_n(&aborted_, __ATOMIC_ACQUIRE) != 0; }
+    void set_result(const GUID &clsid, DWORD res) { proto_clsid_ = clsid; result_ = res; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = qi(iid, out, { &IID_IBinding_ });
@@ -3172,9 +3359,8 @@ public:
             memcpy(&res, pdwReserved, sizeof res);
             if (res != 0) return E_INVALIDARG_;
         }
-        memset(pclsidProtocol, 0, sizeof(GUID));
-        DWORD z = 0;
-        memcpy(pdwResult, &z, sizeof z);
+        memcpy(pclsidProtocol, &proto_clsid_, sizeof(GUID));
+        memcpy(pdwResult, &result_, sizeof(result_));
         *pszResult = nullptr;
         return S_OK;
     }
@@ -3388,14 +3574,21 @@ public:
             ch(hFile);
             if (!ok) { gf(hMem); return INET_E_RESOURCE_NOT_FOUND_; }
 
-            IStream_um *stm = nullptr;
-            HRESULT hr = csh(hMem, TRUE, &stm);
-            if (FAILED(hr) || !stm) { gf(hMem); return FAILED(hr) ? hr : E_OUTOFMEMORY_; }
-            if (lo == 0 || got != lo) stm->SetSize(got);
+            IStream_um *raw_stm = nullptr;
+            HRESULT hr = csh(hMem, TRUE, &raw_stm);
+            if (FAILED(hr) || !raw_stm) { gf(hMem); return FAILED(hr) ? hr : E_OUTOFMEMORY_; }
+            if (lo == 0 || got != lo) raw_stm->SetSize(got);
+            IStream_um *stm = new (std::nothrow) UrlBindStream(raw_stm);
+            if (!stm) { raw_stm->Release(); return E_OUTOFMEMORY_; }
 
             /* Notify registered IBindStatusCallback strictly outside any locks */
             IBindStatusCallback_ *bsc = get_bsc_from_bc(pbc);
             if (bsc) {
+                DWORD bindf = 0;
+                BINDINFO_ bi = {};
+                bi.cbSize = sizeof(bi);
+                bsc->GetBindInfo(&bindf, &bi);
+                tt_ReleaseBindInfo(&bi);
                 SimpleBinding *bind = new (std::nothrow) SimpleBinding();
                 if (!bind) {
                     bsc->Release();
@@ -3405,14 +3598,18 @@ public:
                 HRESULT sh = bsc->OnStartBinding(0, bind);
                 if (FAILED(sh) || bind->is_aborted()) {
                     HRESULT err = FAILED(sh) ? sh : (HRESULT)0x80004004 /* E_ABORT */;
+                    bind->set_result(CLSID_FileProtocol_um, (DWORD)err);
                     bsc->OnStopBinding(err, nullptr);
                     bind->Release();
                     bsc->Release();
                     stm->Release();
                     return err;
                 }
+                bsc->OnProgress(0, 0, 11 /* BINDSTATUS_SENDINGREQUEST */, (const WCHAR *)u"");
+                bsc->OnProgress(0, got, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
                 bsc->OnProgress(got, got, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
                 if (bind->is_aborted()) {
+                    bind->set_result(CLSID_FileProtocol_um, (DWORD)0x80004004);
                     bsc->OnStopBinding((HRESULT)0x80004004 /* E_ABORT */, nullptr);
                     bind->Release();
                     bsc->Release();
@@ -3448,9 +3645,15 @@ public:
             if (!iopen || !iopenurl || !iread || !iclose || !ga || !gl || !gu || !gf || !csh)
                 return INET_E_CANNOT_CONNECT_;
 
+            const GUID &proto_clsid = (scheme == URL_SCHEME_HTTPS_) ? CLSID_HttpsProtocol_um : CLSID_HttpProtocol_um;
             IBindStatusCallback_ *bsc = get_bsc_from_bc(pbc);
             SimpleBinding *bind = nullptr;
             if (bsc) {
+                DWORD bindf = 0;
+                BINDINFO_ bi = {};
+                bi.cbSize = sizeof(bi);
+                bsc->GetBindInfo(&bindf, &bi);
+                tt_ReleaseBindInfo(&bi);
                 bind = new (std::nothrow) SimpleBinding();
                 if (!bind) {
                     bsc->Release();
@@ -3459,6 +3662,7 @@ public:
                 HRESULT sh = bsc->OnStartBinding(0, bind);
                 if (FAILED(sh) || bind->is_aborted()) {
                     HRESULT err = FAILED(sh) ? sh : (HRESULT)0x80004004;
+                    bind->set_result(proto_clsid, (DWORD)err);
                     bsc->OnStopBinding(err, nullptr);
                     bind->Release();
                     bsc->Release();
@@ -3466,6 +3670,7 @@ public:
                 }
                 bsc->OnProgress(0, 0, 2 /* BINDSTATUS_CONNECTING */, (const WCHAR *)url_str.c_str());
                 if (bind->is_aborted()) {
+                    bind->set_result(proto_clsid, (DWORD)0x80004004);
                     bsc->OnStopBinding((HRESULT)0x80004004, nullptr);
                     bind->Release();
                     bsc->Release();
@@ -3477,6 +3682,7 @@ public:
             HANDLE hInet = iopen((const WCHAR *)ua, 0 /* INTERNET_OPEN_TYPE_PRECONFIG */, nullptr, nullptr, 0);
             if (!hInet) {
                 if (bsc) {
+                    bind->set_result(proto_clsid, (DWORD)INET_E_CANNOT_CONNECT_);
                     bsc->OnStopBinding(INET_E_CANNOT_CONNECT_, nullptr);
                     bind->Release();
                     bsc->Release();
@@ -3488,6 +3694,7 @@ public:
             if (!hUrl) {
                 iclose(hInet);
                 if (bsc) {
+                    bind->set_result(proto_clsid, (DWORD)INET_E_RESOURCE_NOT_FOUND_);
                     bsc->OnStopBinding(INET_E_RESOURCE_NOT_FOUND_, nullptr);
                     bind->Release();
                     bsc->Release();
@@ -3503,6 +3710,7 @@ public:
                     iclose(hInet);
                     HRESULT err = (status == 404) ? INET_E_RESOURCE_NOT_FOUND_ : INET_E_DOWNLOAD_FAILURE_;
                     if (bsc) {
+                        bind->set_result(proto_clsid, (DWORD)err);
                         bsc->OnStopBinding(err, nullptr);
                         bind->Release();
                         bsc->Release();
@@ -3571,18 +3779,30 @@ public:
                 memcpy(ptr, body.data(), body.size());
                 gu(hMem);
             }
-            IStream_um *stm = nullptr;
-            HRESULT hr = csh(hMem, TRUE, &stm);
-            if (FAILED(hr) || !stm) {
+            IStream_um *raw_stm = nullptr;
+            HRESULT hr = csh(hMem, TRUE, &raw_stm);
+            if (FAILED(hr) || !raw_stm) {
                 gf(hMem);
                 if (bsc) {
+                    bind->set_result(proto_clsid, (DWORD)(FAILED(hr) ? hr : E_OUTOFMEMORY_));
                     bsc->OnStopBinding(FAILED(hr) ? hr : E_OUTOFMEMORY_, nullptr);
                     bind->Release();
                     bsc->Release();
                 }
                 return FAILED(hr) ? hr : E_OUTOFMEMORY_;
             }
-            if (body.empty()) stm->SetSize(0);
+            if (body.empty()) raw_stm->SetSize(0);
+            IStream_um *stm = new (std::nothrow) UrlBindStream(raw_stm);
+            if (!stm) {
+                raw_stm->Release();
+                if (bsc) {
+                    bind->set_result(proto_clsid, (DWORD)E_OUTOFMEMORY_);
+                    bsc->OnStopBinding(E_OUTOFMEMORY_, nullptr);
+                    bind->Release();
+                    bsc->Release();
+                }
+                return E_OUTOFMEMORY_;
+            }
             if (bsc) {
                 bsc->OnProgress((ULONG)body.size(), (ULONG)body.size(), 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
                 if (bind->is_aborted()) {
@@ -5948,8 +6168,10 @@ static WINAPI HRESULT tt_GetIUriPriv(IUri_ *pIUri, void **ppIUriPriv)
 class ProxyUrlBsc final : public tt::Com<ProxyUrlBsc, IBindStatusCallback_> {
     IBindStatusCallback_ *inner_;
     DWORD bindf_;
+    bool blocking_;
 public:
-    ProxyUrlBsc(IBindStatusCallback_ *inner, DWORD bindf) : inner_(inner), bindf_(bindf)
+    ProxyUrlBsc(IBindStatusCallback_ *inner, DWORD bindf, bool blocking)
+        : inner_(inner), bindf_(bindf), blocking_(blocking)
     {
         if (inner_) inner_->AddRef();
     }
@@ -5984,7 +6206,16 @@ public:
     }
     HRESULT WINAPI GetBindInfo(DWORD *grfBINDF, BINDINFO_ *pbindinfo) override
     {
-        if (inner_) return inner_->GetBindInfo(grfBINDF, pbindinfo);
+        if (inner_) {
+            HRESULT hr = inner_->GetBindInfo(grfBINDF, pbindinfo);
+            if (blocking_ && grfBINDF && tt_mem_writable(grfBINDF, sizeof(DWORD))) {
+                DWORD f = 0;
+                memcpy(&f, grfBINDF, sizeof f);
+                f &= ~(DWORD)(0x1 | 0x2 | 0x80); /* strip BINDF_ASYNCHRONOUS | BINDF_ASYNCSTORAGE | BINDF_PULLDATA */
+                memcpy(grfBINDF, &f, sizeof f);
+            }
+            return hr;
+        }
         if (grfBINDF && tt_mem_writable(grfBINDF, sizeof(DWORD))) {
             memcpy(grfBINDF, &bindf_, sizeof bindf_);
         }
@@ -6000,6 +6231,7 @@ public:
     }
     HRESULT WINAPI OnDataAvailable(DWORD grfBSCF, DWORD dwSize, FORMATETC_ *pformatetc, STGMEDIUM_ *pstgmed) override
     {
+        if (blocking_) return S_OK;
         return inner_ ? inner_->OnDataAvailable(grfBSCF, dwSize, pformatetc, pstgmed) : S_OK;
     }
     HRESULT WINAPI OnObjectAvailable(const GUID *riid, tt::IUnknown *punk) override
@@ -6022,7 +6254,7 @@ static bool acp_to_u16_um(const char *s, std::u16string &out)
     return true;
 }
 
-static HRESULT url_open_stream_impl(const WCHAR *szURL, DWORD bindf, IBindStatusCallback_ *lpfnCB, IStream_um **ppStream)
+static HRESULT url_open_stream_impl(const WCHAR *szURL, DWORD bindf, IBindStatusCallback_ *lpfnCB, IStream_um **ppStream, bool blocking = false)
 {
     *ppStream = nullptr;
     std::u16string url_s;
@@ -6038,7 +6270,12 @@ static HRESULT url_open_stream_impl(const WCHAR *szURL, DWORD bindf, IBindStatus
     hr = cbc(0, &pbc);
     if (FAILED(hr) || !pbc) { mk->Release(); return FAILED(hr) ? hr : E_OUTOFMEMORY_; }
 
-    ProxyUrlBsc *proxy = new ProxyUrlBsc(lpfnCB, bindf);
+    ProxyUrlBsc *proxy = new (std::nothrow) ProxyUrlBsc(lpfnCB, bindf, blocking);
+    if (!proxy) {
+        pbc->Release();
+        mk->Release();
+        return E_OUTOFMEMORY_;
+    }
     hr = tt_RegisterBindStatusCallback(pbc, proxy, nullptr, 0);
     proxy->Release();
     if (FAILED(hr)) {
@@ -6061,7 +6298,7 @@ static WINAPI HRESULT tt_URLOpenBlockingStreamW(tt::IUnknown *pCaller, const WCH
     if (!ppStream || !tt_mem_writable(ppStream, sizeof(IStream_um *))) return E_INVALIDARG_;
     *ppStream = nullptr;
     if (!szURL) return E_INVALIDARG_;
-    return url_open_stream_impl(szURL, 0, lpfnCB, ppStream);
+    return url_open_stream_impl(szURL, 0, lpfnCB, ppStream, true);
 }
 
 static WINAPI HRESULT tt_URLOpenBlockingStreamA(tt::IUnknown *pCaller, const char *szURL, IStream_um **ppStream,

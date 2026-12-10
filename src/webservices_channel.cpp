@@ -2949,6 +2949,9 @@ HRESULT WINAPI WsCreateServiceProxyFromTemplate(WS_CHANNEL_TYPE channelType,
     *serviceProxy = nullptr;
     if ((ULONG)templateType > (ULONG)WS_TCP_SSPI_KERBEROS_APREQ_SECURITY_CONTEXT_BINDING_TEMPLATE_TYPE)
         return E_INVALIDARG;
+    if (!templateDescription || templateDescriptionSize < sizeof(WS_HTTP_POLICY_DESCRIPTION) ||
+        !probe_read(templateDescription, templateDescriptionSize))
+        return E_INVALIDARG;
     WS_CHANNEL_BINDING binding = binding_for_template(templateType);
 
     std::vector<WS_CHANNEL_PROPERTY> chProps;
@@ -3021,9 +3024,7 @@ HRESULT WINAPI WsGetServiceProxyProperty(WS_SERVICE_PROXY *serviceProxy, WS_PROX
     if (!valid_proxy(serviceProxy) || !value || !probe_write(value, valueSize)) return E_INVALIDARG;
     switch (id) {
         case WS_PROXY_PROPERTY_CALL_TIMEOUT:
-            if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
-            memcpy(value, &serviceProxy->callTimeout, sizeof(ULONG));
-            return S_OK;
+            return E_INVALIDARG; /* write-only on Windows */
         case WS_PROXY_PROPERTY_MAX_CALL_POOL_SIZE:
             if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
             memcpy(value, &serviceProxy->maxCallPoolSize, sizeof(ULONG));
@@ -3115,48 +3116,59 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
         const auto *bed = operation->inputMessageDescription->bodyElementDescription;
         if (!probe_read_t(bed)) {
             hr = E_INVALIDARG;
-        } else if (bed->type == WS_STRUCT_TYPE && bed->typeDescription && probe_read_t((const WS_STRUCT_DESCRIPTION *)bed->typeDescription)) {
-            const auto *sd = (const WS_STRUCT_DESCRIPTION *)bed->typeDescription;
-            if (operation->parameterCount > 0 && (!operation->parameterDescription || !probe_read_t(operation->parameterDescription, operation->parameterCount)))
+        } else if (bed->type == WS_STRUCT_TYPE) {
+            if (!bed->typeDescription || !probe_read_t((const WS_STRUCT_DESCRIPTION *)bed->typeDescription)) {
                 hr = E_INVALIDARG;
-            if (SUCCEEDED(hr) && sd->fieldCount > 0 && !probe_read_t(sd->fields, sd->fieldCount))
-                hr = E_INVALIDARG;
-            if (SUCCEEDED(hr)) {
-                inBodyBuf.resize(sd->size, 0);
-                for (USHORT i = 0; i < operation->parameterCount; ++i) {
-                    const auto &pd = operation->parameterDescription[i];
-                    if (pd.inputMessageIndex != 0xFFFF && pd.inputMessageIndex < sd->fieldCount) {
-                        const auto *f = sd->fields[pd.inputMessageIndex];
-                        if (!probe_read_t(f)) { hr = E_INVALIDARG; break; }
-                        const void *argSrc = arguments[i];
-                        if (pd.outputMessageIndex != 0xFFFF && argSrc) {
-                            if (!probe_read(argSrc, sizeof(void *))) { hr = E_INVALIDARG; break; }
-                            memcpy(&argSrc, argSrc, sizeof(void *));
-                        }
-                        size_t endOff = 0;
-                        if (pd.parameterType == WS_PARAMETER_TYPE_ARRAY_COUNT) {
-                            if (argSrc && tt::checked_add((size_t)f->countOffset, sizeof(ULONG), &endOff) &&
-                                endOff <= inBodyBuf.size() && probe_read(argSrc, sizeof(ULONG)))
-                                memcpy(inBodyBuf.data() + f->countOffset, argSrc, sizeof(ULONG));
-                        } else if (pd.parameterType == WS_PARAMETER_TYPE_ARRAY) {
-                            if (argSrc && tt::checked_add((size_t)f->offset, sizeof(void *), &endOff) &&
-                                endOff <= inBodyBuf.size() && probe_read(argSrc, sizeof(void *)))
-                                memcpy(inBodyBuf.data() + f->offset, argSrc, sizeof(void *));
-                        } else {
-                            ULONG sz = (f->options & WS_FIELD_POINTER) ? (ULONG)sizeof(void *) : ws_type_size(f->type, f->typeDescription);
-                            if (sz > 0 && argSrc && tt::checked_add((size_t)f->offset, (size_t)sz, &endOff) &&
-                                endOff <= inBodyBuf.size() && probe_read(argSrc, sz))
-                                memcpy(inBodyBuf.data() + f->offset, argSrc, sz);
+            } else {
+                const auto *sd = (const WS_STRUCT_DESCRIPTION *)bed->typeDescription;
+                if (operation->parameterCount > 0 && (!operation->parameterDescription || !probe_read_t(operation->parameterDescription, operation->parameterCount)))
+                    hr = E_INVALIDARG;
+                if (SUCCEEDED(hr) && sd->fieldCount > 0 && !probe_read_t(sd->fields, sd->fieldCount))
+                    hr = E_INVALIDARG;
+                if (SUCCEEDED(hr)) {
+                    inBodyBuf.resize(sd->size, 0);
+                    for (USHORT i = 0; i < operation->parameterCount; ++i) {
+                        const auto &pd = operation->parameterDescription[i];
+                        if (pd.inputMessageIndex != 0xFFFF && pd.inputMessageIndex < sd->fieldCount) {
+                            const auto *f = sd->fields[pd.inputMessageIndex];
+                            if (!probe_read_t(f)) { hr = E_INVALIDARG; break; }
+                            const void *argSrc = arguments[i];
+                            if (pd.outputMessageIndex != 0xFFFF && argSrc) {
+                                if (!probe_read(argSrc, sizeof(void *))) { hr = E_INVALIDARG; break; }
+                                memcpy(&argSrc, argSrc, sizeof(void *));
+                            }
+                            size_t endOff = 0;
+                            if (pd.parameterType == WS_PARAMETER_TYPE_ARRAY_COUNT) {
+                                if (argSrc && tt::checked_add((size_t)f->countOffset, sizeof(ULONG), &endOff) &&
+                                    endOff <= inBodyBuf.size() && probe_read(argSrc, sizeof(ULONG)))
+                                    memcpy(inBodyBuf.data() + f->countOffset, argSrc, sizeof(ULONG));
+                            } else if (pd.parameterType == WS_PARAMETER_TYPE_ARRAY) {
+                                if (argSrc && tt::checked_add((size_t)f->offset, sizeof(void *), &endOff) &&
+                                    endOff <= inBodyBuf.size() && probe_read(argSrc, sizeof(void *)))
+                                    memcpy(inBodyBuf.data() + f->offset, argSrc, sizeof(void *));
+                            } else {
+                                ULONG sz = (f->options & WS_FIELD_POINTER) ? (ULONG)sizeof(void *) : ws_type_size(f->type, f->typeDescription);
+                                if (sz > 0 && argSrc && tt::checked_add((size_t)f->offset, (size_t)sz, &endOff) &&
+                                    endOff <= inBodyBuf.size() && probe_read(argSrc, sz))
+                                    memcpy(inBodyBuf.data() + f->offset, argSrc, sz);
+                            }
                         }
                     }
+                    inBodyPtr = inBodyBuf.data();
+                    inBodySz = (ULONG)inBodyBuf.size();
                 }
-                inBodyPtr = inBodyBuf.data();
-                inBodySz = (ULONG)inBodyBuf.size();
             }
         } else if (operation->parameterCount > 0 && arguments[0]) {
             inBodyPtr = arguments[0];
             inBodySz = ws_type_size(bed->type, bed->typeDescription);
         }
+    }
+
+    if (SUCCEEDED(hr) && operation->outputMessageDescription && operation->outputMessageDescription->bodyElementDescription) {
+        const auto *obed = operation->outputMessageDescription->bodyElementDescription;
+        if (!probe_read_t(obed)) hr = E_INVALIDARG;
+        else if (obed->type == WS_STRUCT_TYPE && (!obed->typeDescription || !probe_read_t((const WS_STRUCT_DESCRIPTION *)obed->typeDescription)))
+            hr = E_INVALIDARG;
     }
 
     if (SUCCEEDED(hr) && operation->inputMessageDescription) {
@@ -3168,20 +3180,25 @@ HRESULT WINAPI WsCall(WS_SERVICE_PROXY *serviceProxy, const WS_OPERATION_DESCRIP
         hr = WsCreateMessageForChannel(serviceProxy->channel, nullptr, 0, &repMsg, error);
         if (SUCCEEDED(hr)) {
             std::vector<uint8_t> outBodyBuf;
+            uint8_t zeroBodyDummy = 0;
             void *outBodyPtr = nullptr;
             ULONG outBodySz = 0;
             const auto *bed = operation->outputMessageDescription->bodyElementDescription;
             const WS_STRUCT_DESCRIPTION *outSd = nullptr;
             if (bed && !probe_read_t(bed)) {
                 hr = E_INVALIDARG;
-            } else if (bed && bed->type == WS_STRUCT_TYPE && bed->typeDescription && probe_read_t((const WS_STRUCT_DESCRIPTION *)bed->typeDescription)) {
-                outSd = (const WS_STRUCT_DESCRIPTION *)bed->typeDescription;
-                if (outSd->fieldCount > 0 && (!outSd->fields || !probe_read_t(outSd->fields, outSd->fieldCount)))
+            } else if (bed && bed->type == WS_STRUCT_TYPE) {
+                if (!bed->typeDescription || !probe_read_t((const WS_STRUCT_DESCRIPTION *)bed->typeDescription)) {
                     hr = E_INVALIDARG;
-                if (SUCCEEDED(hr)) {
-                    outBodyBuf.resize(outSd->size, 0);
-                    outBodyPtr = outBodyBuf.data();
-                    outBodySz = (ULONG)outBodyBuf.size();
+                } else {
+                    outSd = (const WS_STRUCT_DESCRIPTION *)bed->typeDescription;
+                    if (outSd->fieldCount > 0 && (!outSd->fields || !probe_read_t(outSd->fields, outSd->fieldCount)))
+                        hr = E_INVALIDARG;
+                    if (SUCCEEDED(hr)) {
+                        outBodyBuf.resize(outSd->size, 0);
+                        outBodyPtr = outSd->size > 0 ? (void *)outBodyBuf.data() : (void *)&zeroBodyDummy;
+                        outBodySz = (ULONG)outBodyBuf.size();
+                    }
                 }
             } else if (bed && bed->type != WS_VOID_TYPE) {
                 ULONG sz = ws_type_size(bed->type, bed->typeDescription);
