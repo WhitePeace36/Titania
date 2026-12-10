@@ -589,9 +589,10 @@ static void test_unbuffered(void)
     memset(&ro, 0, sizeof ro); ro.Offset = N;
     CHECK(!ReadFile(f, rb, 512, &done, &ro) && GetLastError() == ERROR_IO_PENDING);
     CHECK(!GetQueuedCompletionStatus(p, &b, &k, &o, 5000) && o == &ro && GetLastError() == ERROR_HANDLE_EOF);
-    /* NtReadFile/NtWriteFile at an offset on this handle: synchronous for the caller, no packet (bug: the transfer
-     * pended on an OVERLAPPED in NtReadFile's frame, which returned STATUS_UNSUCCESSFUL; the completion later wrote
-     * into the dead frame and crashed) */
+    /* NtReadFile/NtWriteFile at an offset on this handle: they pend, the handle is signaled at the end, no packet
+     * without an ApcContext (bug: the transfer pended on an OVERLAPPED in NtReadFile's frame, which returned
+     * STATUS_UNSUCCESSFUL; the completion later wrote into the dead frame and crashed) */
+#define NTWAIT(call) ({ LONG st_ = (call); if (st_ == 0x103) st_ = WaitForSingleObject(f, 5000) ? -1 : io.Status; st_; })
     typedef struct { union { LONG Status; void *Pointer; }; ULONG_PTR Information; } KIOSB;
     typedef LONG (WINAPI *ntrw_fn)(HANDLE, HANDLE, void *, void *, KIOSB *, void *, ULONG, LARGE_INTEGER *, ULONG *);
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -599,7 +600,7 @@ static void test_unbuffered(void)
     for (int i = 0; i < 8; i++) {
         KIOSB io = { { 0x1234 }, 77 }; LARGE_INTEGER at; at.QuadPart = (i & 1) ? 16384 : 4096;
         memset(rb, 0, 4096);
-        LONG st = ntread(f, NULL, NULL, NULL, &io, rb, 4096, &at, NULL);
+        LONG st = NTWAIT(ntread(f, NULL, NULL, NULL, &io, rb, 4096, &at, NULL));
         CHECK(st == 0 && io.Status == 0 && io.Information == 4096);
         int bad = 0;
         for (int j = 0; j < 4096; j++) if (rb[j] != (unsigned char)((at.QuadPart + j) * 13 + 1)) bad++;
@@ -608,11 +609,11 @@ static void test_unbuffered(void)
     {
         KIOSB io = { { 0x1234 }, 77 }; LARGE_INTEGER at; at.QuadPart = 12288;
         memset(wb, 0x5A, 4096);
-        CHECK(ntwrite(f, NULL, NULL, NULL, &io, wb, 4096, &at, NULL) == 0 && io.Status == 0 && io.Information == 4096);
+        CHECK(NTWAIT(ntwrite(f, NULL, NULL, NULL, &io, wb, 4096, &at, NULL)) == 0 && io.Status == 0 && io.Information == 4096);
         memset(rb, 0, 4096);
-        CHECK(ntread(f, NULL, NULL, NULL, &io, rb, 4096, &at, NULL) == 0 && io.Information == 4096 && rb[0] == 0x5A && rb[4095] == 0x5A);
+        CHECK(NTWAIT(ntread(f, NULL, NULL, NULL, &io, rb, 4096, &at, NULL)) == 0 && io.Information == 4096 && rb[0] == 0x5A && rb[4095] == 0x5A);
         at.QuadPart = N;   /* the end of the file */
-        CHECK(ntread(f, NULL, NULL, NULL, &io, rb, 4096, &at, NULL) == (LONG)0xC0000011 && io.Status == (LONG)0xC0000011 && io.Information == 0);
+        CHECK(NTWAIT(ntread(f, NULL, NULL, NULL, &io, rb, 4096, &at, NULL)) == (LONG)0xC0000011 && io.Status == (LONG)0xC0000011 && io.Information == 0);
         at.QuadPart = 100;   /* misaligned */
         CHECK(ntread(f, NULL, NULL, NULL, &io, rb, 512, &at, NULL) == (LONG)0xC000000D);
     }

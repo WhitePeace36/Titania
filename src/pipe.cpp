@@ -1277,9 +1277,9 @@ bool tt_pipe_nt_root(HANDLE root, const char *rel, std::string *name, bool *is_d
     *name = p->name;
     return true;
 }
-/* NtCreateNamedPipeFile: an instance of "name" ("" makes an unnamed pipe); access and options give
+/* NtCreateNamedPipeFile: an instance of "name" ("" makes an unnamed pipe); share and options give
  * the direction and overlapped mode, the disposition FILE_CREATE is FILE_FLAG_FIRST_PIPE_INSTANCE */
-NTSTATUS tt_pipe_nt_create(HANDLE *out, ULONG share, const char *name, ULONG disp, ULONG opts, ULONG type, ULONG rmode,
+NTSTATUS tt_pipe_nt_create(HANDLE *out, DWORD access, ULONG share, const char *name, ULONG disp, ULONG opts, ULONG type, ULONG rmode,
                            ULONG cmode, ULONG max_inst, ULONG in_quota, ULONG out_quota, const LONGLONG *timeout, bool inherit)
 {
     static uint32_t unnamed;
@@ -1312,6 +1312,8 @@ NTSTATUS tt_pipe_nt_create(HANDLE *out, ULONG share, const char *name, ULONG dis
         default: return (NTSTATUS)0xC000009A;   /* INSUFFICIENT_RESOURCES */
         }
     }
+    tt::Ref ref;
+    if (pipe_of(h, ref)) ref->u.file.access = tt_file_access(access) | 0x100080;   /* the server end's own rights (never 0, which is "unchecked") */
     *out = h;
     return 0;
 }

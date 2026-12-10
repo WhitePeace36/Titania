@@ -3027,7 +3027,7 @@ int main(int argc, char **argv) {
             if (nt_read(nf, NULL, NULL, NULL, &io, rb, 4, NULL, (ULONG *)bad) != (LONG)0xC0000005) { printf("NtReadFile bad key\n"); ok2 = 0; }
             if (nt_write(nf, NULL, NULL, NULL, NULL, "x", 1, NULL, NULL) != (LONG)0xC0000005) { printf("NtWriteFile NULL io\n"); ok2 = 0; }
             if (nt_write(nf, NULL, NULL, NULL, (IOSB *)ro, "x", 1, NULL, NULL) != (LONG)0xC0000005) { printf("NtWriteFile RO io\n"); ok2 = 0; }
-            if (nt_write(nf, NULL, NULL, NULL, &io, bad, 4, NULL, NULL) != (LONG)0xC0000005) { printf("NtWriteFile bad buf\n"); ok2 = 0; }
+            if (nt_write(nf, NULL, NULL, NULL, &io, bad, 4, NULL, NULL) != (LONG)0xC00000E8 /* STATUS_INVALID_USER_BUFFER */) { printf("NtWriteFile bad buf\n"); ok2 = 0; }
             if (nt_write(nf, NULL, NULL, NULL, &io, NULL, 0, NULL, NULL) != 0) { printf("NtWriteFile 0-len NULL buf\n"); ok2 = 0; }
             HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
             const LONG_PTR pseudos[] = { -1, -2, -4, -5, -6 };

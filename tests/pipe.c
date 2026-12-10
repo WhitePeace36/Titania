@@ -1204,8 +1204,10 @@ static void test_nt_layer(void)
     DWORD n; char b[16] = { 0 };
     CHECK(WriteFile(cli, "unnamed", 7, &n, NULL) && ReadFile(srv, b, sizeof b, &n, NULL) && n == 7 && !memcmp(b, "unnamed", 7));
     struct { ULONG type, config, max, cur, inq, avail, outq, wq, state, end; } local;
-    CHECK(qi(srv, &io, &local, sizeof local, 24) == 0 && io.Information == 40 && local.type == 0 && local.config == 0 /* inbound */ &&
+    CHECK(qi(srv, &io, &local, sizeof local, 24) == 0 && io.Information == 40 && local.type == 0 && local.config == 2 /* full duplex: the share mode, not the access */ &&
           local.max == 1 && local.cur == 1 && local.state == 3 /* connected */ && local.end == 1);
+    SetLastError(0);
+    CHECK(!WriteFile(srv, "x", 1, &n, NULL) && GetLastError() == ERROR_ACCESS_DENIED);   /* the server end's access */
     CHECK(qi(cli, &io, &local, sizeof local, 24) == 0 && local.end == 0);
     CHECK(qi(srv, &io, &local, 8, 24) == (LONG)0xC0000004);   /* STATUS_INFO_LENGTH_MISMATCH */
     CloseHandle(cli); CloseHandle(srv);
