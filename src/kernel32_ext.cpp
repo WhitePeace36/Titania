@@ -663,8 +663,8 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
             s->proc.ImageFileName[n] = 0;
         }
     } else {
-        extern WCHAR *tt_image_of_handle(HANDLE process);
-        WCHAR *img = tt_image_of_handle(hp);
+        extern WCHAR *tt_image_of_handle(HANDLE process, bool native);
+        WCHAR *img = tt_image_of_handle(hp, false);
         if (img) {
             const WCHAR *bn = img;
             for (const WCHAR *p = bn; *p; p++) if (*p == '\\' || *p == '/') bn = p + 1;
@@ -1388,8 +1388,8 @@ static WINAPI DWORD tt_K32GetModuleFileNameExW(HANDLE p, HMODULE h, WCHAR *buf, 
     extern DWORD tt_spawn_pid(HANDLE h);
     DWORD pid = p && p != (HANDLE)(LONG_PTR)-1 ? tt_spawn_pid(p) : 0;
     if (pid && pid != (DWORD)getpid() && !h) {   /* another process's main image */
-        extern WCHAR *tt_image_of_handle(HANDLE process);
-        WCHAR *img = tt_image_of_handle(p);
+        extern WCHAR *tt_image_of_handle(HANDLE process, bool native);
+        WCHAR *img = tt_image_of_handle(p, false);
         if (!img) return set_error_ret(ERROR_ACCESS_DENIED, 0);
         size_t n = tt_wcslen(img);
         if (!len) { free(img); return 0; }

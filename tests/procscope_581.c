@@ -495,11 +495,13 @@ int main(int argc, char **argv)
     /* an ended process is no process any more once its last handle is gone */
     TerminateProcess(pi.hProcess, 0);
     WaitForSingleObject(pi.hProcess, 10000);
-    {   /* until then it opens, and has its name */
+    {   /* until then it opens, and has its NT path */
         HANDLE e2 = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pi.dwProcessId);
         WCHAR img[600]; DWORD n = 600;
         CHECK(e2 && GetProcessId(e2) == pi.dwProcessId && WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0);
-        CHECK(e2 && QueryFullProcessImageNameW(e2, 0, img, &n) && n);
+        CHECK(e2 && QueryFullProcessImageNameW(e2, PROCESS_NAME_NATIVE, img, &n) && n);
+        n = 600; SetLastError(0);
+        CHECK(!QueryFullProcessImageNameW(e2, 0, img, &n) && GetLastError() == ERROR_ACCESS_DENIED);
         if (e2) CloseHandle(e2);
     }
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess);

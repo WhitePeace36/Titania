@@ -1910,8 +1910,8 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         std::u16string p;
         if (pid == (DWORD)getpid()) p = tt_main_module && tt_main_module->win_path ? (const char16_t *)tt_main_module->win_path : u"";
         else {
-            extern WCHAR *tt_image_of_handle(HANDLE process);   /* loader_api.cpp */
-            WCHAR *img = tt_image_of_handle(h);
+            extern WCHAR *tt_image_of_handle(HANDLE process, bool native);   /* loader_api.cpp */
+            WCHAR *img = tt_image_of_handle(h, cls == 27);
             if (!img) return ST_ACCESS_DENIED;
             p = (const char16_t *)img; free(img);
         }

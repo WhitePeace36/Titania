@@ -1112,9 +1112,9 @@ static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
     return r;
 }
 /* *size is in characters, without the terminator; PROCESS_NAME_NATIVE (0x1) returns the NT device path. */
-/* the image of the process a handle refers to: ours, or another one a program can see (proclist.h), also once it has
- * ended (kept in its object) */
-static WCHAR *image_of(HANDLE process, DWORD *err)
+/* the image of the process a handle refers to: ours, or another one a program can see (proclist.h). Of one that has
+ * ended only the NT path is left, as on Windows (kept in its object): the Win32 one is ERROR_ACCESS_DENIED */
+static WCHAR *image_of(HANDLE process, DWORD *err, bool native)
 {
     DWORD pid;
     if (process == (HANDLE)(LONG_PTR)-1) {
@@ -1128,8 +1128,9 @@ static WCHAR *image_of(HANDLE process, DWORD *err)
         }
         extern bool tt_spawn_ended(HANDLE h);
         if (o->u.process.pid != getpid() && tt_spawn_ended(process)) {
-            if (!o->u.process.image && err) *err = ERROR_ACCESS_DENIED;
-            return o->u.process.image ? tt_u2w(o->u.process.image, -1) : NULL;
+            if (native && o->u.process.image) return tt_u2w(o->u.process.image, -1);
+            if (err) *err = ERROR_ACCESS_DENIED;
+            return NULL;
         }
         pid = (DWORD)o->u.process.pid;
     }
@@ -1141,7 +1142,7 @@ static bool query_process_image(HANDLE process, DWORD flags, std::u16string &out
 {
     if (flags & ~1u /* PROCESS_NAME_NATIVE */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     DWORD err = 0;
-    WCHAR *img = image_of(process, &err);
+    WCHAR *img = image_of(process, &err, flags & 1u);
     if (!img) { tt_set_last_error(err ? err : ERROR_ACCESS_DENIED); return false; }
     out.assign((const char16_t *)img);
     free(img);
@@ -1159,7 +1160,7 @@ static WINAPI BOOL tt_QueryFullProcessImageNameW(HANDLE process, DWORD flags, LP
     *size = (DWORD)n;
     return TRUE;
 }
-WCHAR *tt_image_of_handle(HANDLE process) { return image_of(process, NULL); }
+WCHAR *tt_image_of_handle(HANDLE process, bool native) { return image_of(process, NULL, native); }
 static WINAPI BOOL tt_QueryFullProcessImageNameA(HANDLE process, DWORD flags, LPSTR buf, DWORD *size)
 {
     if ((flags & ~1u) || !buf || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
