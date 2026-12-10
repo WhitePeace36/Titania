@@ -201,7 +201,7 @@ class Rules:
         idls = [x[:-4] for x in make_vars(WINE + '/include/Makefile.in')['SOURCES']
                 if x.endswith('.idl') and exists(WINE + '/include/' + x)]
         # "install": a part another IDL file includes
-        idls = [i for i in idls if pragma('%s/include/%s.idl' % (WINE, i)) in (set(), {'header'}, {'header', 'winmd'})]
+        idls = [i for i in idls if pragma('%s/include/%s.idl' % (WINE, i)) != {'install'}]
         self.headers = ['%s/include/%s.h' % (out, i) for i in idls] + [out + '/include/ntverp.h']
         for i in idls:
             self.rule('%s/include/%s.h' % (out, i), '%s/include/%s.idl' % (WINE, i),

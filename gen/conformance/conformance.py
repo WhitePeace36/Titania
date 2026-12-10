@@ -12,7 +12,7 @@ Every unit runs alone in gen/wtest/run.py's sandbox. Files, in tests/conformance
   expected-<arch>.tsv   unit, status, checks, the lines with failures ("rtl.c:12,15"; more than LINES_MAX: "+N")
   flaky.txt             lines (or "*": the status) that differ from run to run and are not compared
   status.txt            tests that are not built: deferred or nobuild, and why
-Exit 1: something got worse. "missing": Titania has no such DLL, or not one the test is linked to; that and "deferred" never fail.
+Exit 1: something got worse. "missing": Titania has no such DLL, "noload": no DLL the test is linked to; "missing", "noload" and "deferred" never fail.
 """
 import argparse, os, re, subprocess, sys, tempfile, time, types
 from concurrent.futures import ThreadPoolExecutor
@@ -26,9 +26,12 @@ for d in (HERE, os.path.join(ROOT, 'gen/wtest'), os.path.join(ROOT, 'tests')):
 import affected, mk     # noqa: E402 (tests/affected.py, mk.py)
 import run as wtest     # noqa: E402 (gen/wtest/run.py)
 
-RANK = {'ok': 0, 'fail': 1, 'timeout': 2, 'crash': 2, 'missing': 2}
+RANK = {'ok': 0, 'fail': 1, 'timeout': 2, 'crash': 2, 'missing': 2, 'noload': 2}
+# DXVK and VKD3D-Proton for the Direct3D tests (on software Vulkan): packaging/deps.sh's layout
+D3D = os.environ.get('CONFORMANCE_D3D') or next((d for d in (os.path.join(ROOT, 'deps'), os.path.expanduser(
+    '~/Projects/titania-deps/titania-built')) if os.path.isdir(d + '/dxvk')), '')
 LINES_MAX = 300
-NO_DLL = re.compile(r'^\[titania:\d+\] \S+_test\.exe: cannot load dependency ', re.M)
+NO_DLL = re.compile(r'^\[titania:\d+\] \S+_test\.exe: cannot load dependency (\S+)', re.M)
 FAILED = re.compile(r'([\w.+-]+\.[ch]:\d+):\S* (?:Test failed|unhandled exception)')
 
 
@@ -94,7 +97,7 @@ def load_flaky():
 def worse(old, new, flaky):
     """why `new` is worse than `old`, or None"""
     if not old:
-        return None if new['status'] in ('ok', 'missing') else 'no expected result yet (%s)' % new['status']
+        return None if new['status'] in ('ok', 'missing', 'noload') else 'no expected result yet (%s)' % new['status']
     if '*' in flaky:
         return None
     if RANK[new['status']] > RANK[old['status']]:
@@ -129,8 +132,23 @@ def merge(old, new, flaky):
 
 
 # ---- running ----
+def d3d_dirs(arch):
+    dirs = [D3D + '/dxvk/' + ('x64' if arch == 'x86_64' else 'x32'),
+            D3D + '/vkd3d-proton/' + ('x64' if arch == 'x86_64' else 'x86')]
+    return [os.path.realpath(d) for d in dirs if D3D and os.path.isdir(d)]
+
+
 def sandbox_args(a, out):
-    return types.SimpleNamespace(titania=os.path.realpath(a.titania or os.path.join(ROOT, a.build, 'titania')), arch=a.arch,
+    wtest.require_bwrap()
+    titania = os.path.realpath(a.titania or os.path.join(ROOT, a.build, 'titania'))
+    if not os.path.isfile(titania):
+        sys.exit('no Titania at %s: name one with TITANIA=' % titania)
+    wtest.BINDS[:] = d3d_dirs(a.arch)
+    if wtest.BINDS:
+        wtest.TITANIA_ENV['TITANIA_DLL_PATH'] = ':'.join(wtest.BINDS)
+    else:
+        wtest.TITANIA_ENV.pop('TITANIA_DLL_PATH', None)
+    return types.SimpleNamespace(titania=titania, arch=a.arch,
                                  out=out, timeout=a.timeout, headless=False, hosts=None, scope=wtest.scope_prefix())
 
 
@@ -159,6 +177,8 @@ def have_dlls(sb, exe, tests):
              if ('syswow64' if sb.arch == 'x86_64' else 'system32') not in l.lower()}
     if 'kernel32.dll' not in files:
         sys.exit('cannot list what Titania has:\n' + p.stdout[-500:] + p.stderr[-500:])
+    for d in d3d_dirs(sb.arch):
+        files.update(f.lower() for f in os.listdir(d))
     return (dlls & files) | {a.partition('!')[0] for a in set(ask) - set(unresolved.split('\n'))}
 
 
@@ -171,8 +191,9 @@ def run_one(sb, test, unit, exe):
     if len(text) > 1 << 20:     # logs stay small: the start and the end say enough
         with open(log, 'w') as f:
             f.write(text[:1 << 19] + '\n... (cut) ...\n' + text[-(1 << 19):])
-    if r[2] == 'crash' and NO_DLL.search(text):      # an import the test starts with
-        r = r[:2] + ('missing',) + r[3:]
+    no_dll = NO_DLL.search(text)
+    if r[2] == 'crash' and no_dll:
+        r = r[:2] + ('noload',) + r[3:8] + ('does not load: ' + no_dll.group(1),)
     return {'status': r[2], 'checks': r[3], 'lines': set(FAILED.findall(text)), 'more': 0, 'note': r[8]}
 
 
@@ -247,8 +268,8 @@ def cmd_run(a):
             wtest.kill(p)
         sys.exit(130)
     save_results(last, results, '')
-    print('%s: %d ok, %d with failures, %d crash, %d time out, %d missing; %d worse, %d better   (logs: %s)' % (
-        a.arch, n['ok'], n['fail'], n['crash'], n['timeout'], n['missing'], len(reg), len(fix),
+    print('%s: %d ok, %d with failures, %d crash, %d time out, %d do not load, %d missing; %d worse, %d better   (logs: %s)' % (
+        a.arch, n['ok'], n['fail'], n['crash'], n['timeout'], n['noload'], n['missing'], len(reg), len(fix),
         os.path.relpath(os.path.join(out, a.arch), ROOT)))
     if unsteady:
         add_flaky(unsteady)
@@ -351,7 +372,7 @@ def cmd_table(a):
     exp = {arch: load_results(os.path.join(CONF, 'expected-%s.tsv' % arch)) for arch in mk.TRIPLE}
     skip = mk.not_built()
     cell = lambda rs: ' / '.join(str(sum(r['status'] in s for r in rs))
-                                 for s in (('ok',), ('fail',), ('crash', 'timeout'), ('missing',)))
+                                 for s in (('ok',), ('fail',), ('crash', 'timeout'), ('missing', 'noload')))
     lines, total = [], {arch: [] for arch in mk.TRIPLE}
     for t, src in sorted(mk.tests().items()):
         units = mk.units_of(t, src)
@@ -386,6 +407,7 @@ def cmd_selftest(_):
     assert not worse(row('fail', 100, ['a.c:5']), row('fail', 100, ['a.c:5', 'a.c:7']), {'a.c:7'})
     assert not worse(row('ok'), row('crash'), {'*'}) and worse(row('ok', 100), row('ok', 40), no)
     assert worse(None, row('fail'), no) and not worse(None, row('ok'), no)
+    assert not worse(None, row('noload'), no) and not worse(row('missing'), row('noload'), no) and worse(row('ok'), row('noload'), no)
     assert better(row('fail', 100, ['a.c:5']), row('ok'), no) and not better(row('ok'), row('ok'), no)
     assert not worse(row('crash'), row('fail', 9, ['a.c:1']), no)
     many = dict(row('fail', 9, ['a.c:%d' % i for i in range(LINES_MAX)]), more=4)
