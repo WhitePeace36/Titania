@@ -2017,7 +2017,12 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     }
     case 37: {   /* ProcessImageInformation: SECTION_IMAGE_INFORMATION (64B x64, 48B i386) */
         constexpr ULONG sii_sz = TT_64 ? 64u : 48u;
-        if (!exact(sii_sz)) return ST_INFO_LENGTH_MISMATCH;
+        if (len != sii_sz || !b) {
+            if (ret) { ULONG sz = sii_sz; memcpy(ret, &sz, sizeof sz); }
+            return ST_INFO_LENGTH_MISMATCH;
+        }
+        extern bool tt_spawn_ended(HANDLE h);
+        if (!self_process(h) && tt_spawn_ended(h)) return (NTSTATUS_)0xC000010A;   /* STATUS_PROCESS_IS_TERMINATING */
         extern bool tt_spawn_process_image_info(const char *unix_path, void *out_sii, size_t out_sz);
         uint8_t sii[64] = {};
         bool ok = false;
@@ -2028,6 +2033,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             extern WCHAR *tt_image_of_handle(HANDLE process, bool native, DWORD *err);
             DWORD err = 0;
             WCHAR *img = tt_image_of_handle(h, false, &err);
+            if (!img && err == 31 /* ERROR_GEN_FAILURE: exited */) return (NTSTATUS_)0xC000010A;
             if (img) {
                 char *u = tt_w2u(img, -1);
                 free(img);
@@ -2046,6 +2052,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             memcpy(sii + (TT_64 ? 0x30u : 0x20u), &mach, sizeof mach);
         }
         memcpy(b, sii, sii_sz);
+        if (ret) { ULONG sz = sii_sz; memcpy(ret, &sz, sizeof sz); }
         return ST_SUCCESS;
     }
     case 4: {   /* ProcessTimes: KERNEL_USER_TIMES */

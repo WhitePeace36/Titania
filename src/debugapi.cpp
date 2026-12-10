@@ -232,7 +232,7 @@ void detach(void)
 {
     pthread_mutex_lock(&state_lock);
     int fd = port_fd;
-    port_fd = -1;
+    __atomic_store_n(&port_fd, -1, __ATOMIC_RELEASE);
     __atomic_store_n(&attach_pending, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&pending_breakin, 0, __ATOMIC_RELEASE);
     set_being_debugged(false);
@@ -531,7 +531,10 @@ DWORD install_port(int fd, bool created, bool only_this, bool auto_breakin = tru
     pthread_mutex_lock(&state_lock);
     if (port_fd >= 0) { pthread_mutex_unlock(&state_lock); close(fd); return ERROR_INVALID_PARAMETER; }   /* STATUS_PORT_ALREADY_SET */
     int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
-    port_fd = fd; kill_on_exit = true; no_inherit = !created || only_this;
+    bool prev_ni = __atomic_load_n(&no_inherit, __ATOMIC_RELAXED);
+    kill_on_exit = true;
+    __atomic_store_n(&no_inherit, !created || only_this, __ATOMIC_RELEASE);
+    __atomic_store_n(&port_fd, fd, __ATOMIC_RELEASE);
     __atomic_store_n(&start_sent, 0, __ATOMIC_RELEASE);   /* (set once CREATE_PROCESS went out: process_start, attach_events) */
     __atomic_store_n(&attach_pending, created ? 0u : 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&pending_breakin, (!created && auto_breakin) ? 1u : 0u, __ATOMIC_RELEASE);
@@ -541,7 +544,7 @@ DWORD install_port(int fd, bool created, bool only_this, bool auto_breakin = tru
     pthread_t th;
     int r = pthread_create(&th, &a, port_main, created ? NULL : (void *)1);
     pthread_attr_destroy(&a);
-    if (r) { port_fd = -1; __atomic_store_n(&attach_pending, 0, __ATOMIC_RELEASE); __atomic_store_n(&pending_breakin, 0, __ATOMIC_RELEASE); set_being_debugged(false); pthread_mutex_unlock(&state_lock); close(fd); return ERROR_NOT_ENOUGH_MEMORY; }
+    if (r) { __atomic_store_n(&port_fd, -1, __ATOMIC_RELEASE); __atomic_store_n(&no_inherit, prev_ni, __ATOMIC_RELEASE); __atomic_store_n(&attach_pending, 0, __ATOMIC_RELEASE); __atomic_store_n(&pending_breakin, 0, __ATOMIC_RELEASE); set_being_debugged(false); pthread_mutex_unlock(&state_lock); close(fd); return ERROR_NOT_ENOUGH_MEMORY; }
     port_thread = th; port_thread_set = true;
     pthread_mutex_unlock(&state_lock);
     __atomic_add_fetch(&port_gen, 1, __ATOMIC_ACQ_REL);
@@ -564,7 +567,7 @@ DWORD tt_dbg_serve(int op, uint32_t arg, int fd, pid_t sender, uint32_t *out)
     }
     case HD_QUERY:
         if (fd >= 0) close(fd);
-        *out = (__atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) >= 0 ? 1u : 0u) | (no_inherit ? 2u : 0u);
+        *out = (__atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) >= 0 ? 1u : 0u) | (__atomic_load_n(&no_inherit, __ATOMIC_ACQUIRE) ? 2u : 0u);
         return 0;
     case HD_BREAK: {
         if (fd >= 0) close(fd);
@@ -713,14 +716,14 @@ bool tt_dbg_query(HANDLE h, bool *debugged, bool *only_this)
     *debugged = *only_this = false;
     DWORD pid = h == (HANDLE)(LONG_PTR)-1 ? (DWORD)getpid() : tt_spawn_pid(h);
     if (!pid) return false;
-    if (pid == (DWORD)getpid()) { *debugged = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) >= 0; *only_this = no_inherit; return true; }
+    if (pid == (DWORD)getpid()) { *debugged = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) >= 0; *only_this = __atomic_load_n(&no_inherit, __ATOMIC_ACQUIRE); return true; }
     if (h != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(h)) return true;   /* exited: never query a reused PID */
     uint32_t out = 0;
     if (!tt_hbroker_debug((pid_t)pid, HD_QUERY, 0, -1, &out)) { *debugged = out & 1; *only_this = (out & 2) != 0; }
     return true;
 }
 /* CreateProcess: whether the child is debugged along with us (we are, by DEBUG_PROCESS, and it is not a debugger's own) */
-bool tt_dbg_inherited(DWORD flags) { return !(flags & 3) && __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) >= 0 && !no_inherit; }
+bool tt_dbg_inherited(DWORD flags) { return !(flags & 3) && __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) >= 0 && !__atomic_load_n(&no_inherit, __ATOMIC_ACQUIRE); }
 /* NtQueryPortInformationProcess: nonzero while this process has a debug port (a Windows debugger attached through
  * the debugger API, as ProcessDebugPort reports it); a Linux tracer is no port. No argument, no handle. */
 static WINAPI ULONG tt_NtQueryPortInformationProcess(void) { return __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) >= 0 ? 1u : 0u; }

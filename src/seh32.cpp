@@ -221,7 +221,8 @@ static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep)
     if (ep && ep->ExceptionRecord && (ep->ExceptionRecord->ExceptionFlags & 0x10u /* EXCEPTION_NESTED_CALL */)) return 0;
     if (ep && check_resource_write(ep->ExceptionRecord)) return -1 /* EXCEPTION_CONTINUE_EXECUTION */;
     if (tt_dbg_on) return 0;   /* a debugger: EXCEPTION_CONTINUE_SEARCH, its second chance (seh.cpp) */
-    LONG r = call_top_filter(ep);
+    veh_fn f = __atomic_load_n(&top_filter, __ATOMIC_ACQUIRE);
+    LONG r = f ? f(ep) : 0;
     if (r != 0 /* EXCEPTION_CONTINUE_SEARCH */) return r;
     if (tt_dbg_aedebug_launch() && tt_dbg_on) return 0;
     return 1 /* EXCEPTION_EXECUTE_HANDLER */;

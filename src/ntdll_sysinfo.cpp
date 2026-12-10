@@ -305,17 +305,17 @@ NTSTATUS process_id_info(void *buf, ULONG len, ULONG *ret)
     }
     img = nt_image_name(img);
     USHORT need = (USHORT)(img.size() * 2 + 2);
-    if (pi.ImageName.MaximumLength < need || !pi.ImageName.Buffer) {
+    if (pi.ImageName.MaximumLength < need) {
         pi.ImageName.MaximumLength = need;
         memcpy(buf, &pi, sizeof pi);
         return ST_INFO_LENGTH_MISMATCH;
     }
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_range(pi.ImageName.Buffer, need, &pst)) return pst;
-    memcpy(pi.ImageName.Buffer, img.c_str(), need);
     pi.ImageName.Length = (USHORT)(need - 2);
     pi.ImageName.MaximumLength = need;
     memcpy(buf, &pi, sizeof pi);
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(pi.ImageName.Buffer, need, &pst)) return pst;
+    memcpy(pi.ImageName.Buffer, img.c_str(), need);
     return ST_SUCCESS;
 }
 
