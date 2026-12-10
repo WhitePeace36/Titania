@@ -928,6 +928,176 @@ DEC(dec_smime_caps)
         return true;
     });
 }
+bool d_ocsp_cert_id(dctx &c, const tlv &t, OCSP_CERT_ID *id)
+{
+    if (t.tag != T_SEQ) return c.fail(E_ASN1_BADTAG);
+    der_reader r(t.v, t.len); tlv alg, nh, kh, sn;
+    if (!r.expect(T_SEQ, alg) || !d_algid(c, alg, id ? &id->HashAlgorithm : nullptr)) return c.fail(r.err ? r.err : c.err);
+    if (!r.expect(T_OCTETS, nh) || !r.expect(T_OCTETS, kh) || !r.expect(T_INT, sn)) return c.fail(r.err);
+    d_octets(c, nh, id ? &id->IssuerNameHash : nullptr);
+    d_octets(c, kh, id ? &id->IssuerKeyHash : nullptr);
+    d_int_le(c, sn, id ? &id->SerialNumber : nullptr, false);
+    return true;
+}
+bool d_ocsp_sig_fields(dctx &c, der_reader &r, OCSP_SIG_INFO *si)
+{
+    tlv alg, sig, certs;
+    if (!r.expect(T_SEQ, alg) || !d_algid(c, alg, si ? &si->SignatureAlgorithm : nullptr)) return c.fail(r.err ? r.err : c.err);
+    if (!r.expect(T_BITS, sig) || !d_bits(c, sig, si ? &si->Signature : nullptr)) return c.fail(r.err ? r.err : c.err);
+    if (r.opt(0xA0, certs)) {
+        der_reader rc(certs.v, certs.len); tlv seq;
+        if (!rc.expect(T_SEQ, seq)) return c.fail(rc.err);
+        if (!d_seq_of(c, seq, si ? &si->cCertEncoded : nullptr, si ? &si->rgCertEncoded : nullptr,
+                      [&](const tlv &x, BLOB *b) { d_raw(c, x, b); return true; })) return false;
+    }
+    return !r.err || c.fail(r.err);
+}
+DEC(dec_ocsp_signed_req)
+{
+    OCSP_SIGNED_REQ *s = c.pk.alloc<OCSP_SIGNED_REQ>();
+    if (t.tag != T_SEQ) return c.fail(E_ASN1_BADTAG);
+    der_reader r(t.v, t.len); tlv tbs, opt;
+    if (!r.expect(T_SEQ, tbs)) return c.fail(r.err);
+    d_raw(c, tbs, s ? &s->ToBeSigned : nullptr);
+    if (r.opt(0xA0, opt)) {
+        der_reader ro(opt.v, opt.len); tlv seq;
+        if (!ro.expect(T_SEQ, seq)) return c.fail(ro.err);
+        OCSP_SIG_INFO *si = c.pk.alloc<OCSP_SIG_INFO>();
+        if (s) s->pOptionalSignatureInfo = si;
+        der_reader rs(seq.v, seq.len);
+        if (!d_ocsp_sig_fields(c, rs, si)) return false;
+    }
+    return !r.err || c.fail(r.err);
+}
+DEC(dec_ocsp_req)
+{
+    OCSP_REQ_INFO *q = c.pk.alloc<OCSP_REQ_INFO>();
+    if (t.tag != T_SEQ) return c.fail(E_ASN1_BADTAG);
+    der_reader r(t.v, t.len); tlv x; DWORD ver = 0;
+    if (r.opt(0xA0, x)) {
+        der_reader rv(x.v, x.len); tlv i;
+        if (!rv.expect(T_INT, i) || !d_u32_value(c, i, &ver)) return c.fail(rv.err ? rv.err : c.err);
+    }
+    if (q) q->dwVersion = ver;
+    if (r.opt(0xA1, x)) {
+        der_reader rn(x.v, x.len); tlv gn;
+        if (!rn.next(gn)) return c.fail(rn.err);
+        ALT_ENTRY *ae = c.pk.alloc<ALT_ENTRY>();
+        if (q) q->pRequestorName = ae;
+        if (!d_alt_entry(c, gn, ae)) return false;
+    }
+    if (!r.expect(T_SEQ, x)) return c.fail(r.err);
+    bool ok = d_seq_of(c, x, q ? &q->cRequestEntry : nullptr, q ? &q->rgRequestEntry : nullptr, [&](const tlv &e, OCSP_REQ_ENTRY *re) {
+        if (e.tag != T_SEQ) return c.fail(E_ASN1_BADTAG);
+        der_reader rr(e.v, e.len); tlv cid, ex;
+        if (!rr.expect(T_SEQ, cid) || !d_ocsp_cert_id(c, cid, re ? &re->CertId : nullptr)) return c.fail(rr.err ? rr.err : c.err);
+        if (rr.opt(0xA0, ex)) {
+            der_reader rex(ex.v, ex.len); tlv es;
+            if (!rex.expect(T_SEQ, es) || !d_exts(c, es, re ? &re->cExtension : nullptr, re ? &re->rgExtension : nullptr))
+                return c.fail(rex.err ? rex.err : c.err);
+        }
+        return !rr.err || c.fail(rr.err);
+    });
+    if (!ok) return false;
+    if (r.opt(0xA2, x)) {
+        der_reader rex(x.v, x.len); tlv es;
+        if (!rex.expect(T_SEQ, es) || !d_exts(c, es, q ? &q->cExtension : nullptr, q ? &q->rgExtension : nullptr))
+            return c.fail(rex.err ? rex.err : c.err);
+    }
+    return !r.err || c.fail(r.err);
+}
+DEC(dec_ocsp_resp)
+{
+    OCSP_RESP_INFO *ri = c.pk.alloc<OCSP_RESP_INFO>();
+    if (t.tag != T_SEQ) return c.fail(E_ASN1_BADTAG);
+    der_reader r(t.v, t.len); tlv st, rb; DWORD status = 0;
+    if (!r.expect(T_ENUM, st) || !d_u32_value(c, st, &status)) return c.fail(r.err ? r.err : c.err);
+    if (ri) ri->dwStatus = status;
+    if (r.opt(0xA0, rb)) {
+        der_reader r1(rb.v, rb.len); tlv seq, oid, val;
+        if (!r1.expect(T_SEQ, seq)) return c.fail(r1.err);
+        der_reader r2(seq.v, seq.len);
+        if (!r2.expect(T_OID, oid) || !r2.expect(T_OCTETS, val)) return c.fail(r2.err);
+        char *s = d_oid(c, oid);
+        if (ri) ri->pszObjId = s;
+        d_octets(c, val, ri ? &ri->Value : nullptr);
+    }
+    return !r.err || c.fail(r.err);
+}
+DEC(dec_ocsp_basic_signed_resp)
+{
+    OCSP_BASIC_SIGNED_RESP *bs = c.pk.alloc<OCSP_BASIC_SIGNED_RESP>();
+    if (t.tag != T_SEQ) return c.fail(E_ASN1_BADTAG);
+    der_reader r(t.v, t.len); tlv tbs;
+    if (!r.expect(T_SEQ, tbs)) return c.fail(r.err);
+    d_raw(c, tbs, bs ? &bs->ToBeSigned : nullptr);
+    return d_ocsp_sig_fields(c, r, bs ? &bs->SignatureInfo : nullptr);
+}
+DEC(dec_ocsp_basic_resp)
+{
+    OCSP_BASIC_RESP *br = c.pk.alloc<OCSP_BASIC_RESP>();
+    if (t.tag != T_SEQ) return c.fail(E_ASN1_BADTAG);
+    der_reader r(t.v, t.len); tlv x; DWORD ver = 0;
+    if (r.opt(0xA0, x)) {
+        der_reader rv(x.v, x.len); tlv i;
+        if (!rv.expect(T_INT, i) || !d_u32_value(c, i, &ver)) return c.fail(rv.err ? rv.err : c.err);
+    }
+    if (br) br->dwVersion = ver;
+    if (!r.next(x)) return c.fail(r.err);
+    if (x.tag == 0xA1) {
+        der_reader rn(x.v, x.len); tlv nm;
+        if (!rn.expect(T_SEQ, nm)) return c.fail(rn.err);
+        if (br) br->dwResponderIdChoice = 1;
+        d_raw(c, nm, br ? &br->ResponderId : nullptr);
+    } else if (x.tag == 0xA2) {
+        der_reader rk(x.v, x.len); tlv kh;
+        if (!rk.expect(T_OCTETS, kh)) return c.fail(rk.err);
+        if (br) br->dwResponderIdChoice = 2;
+        d_octets(c, kh, br ? &br->ResponderId : nullptr);
+    } else return c.fail(E_ASN1_BADTAG);
+    if (!r.next(x) || !d_time(c, x, br ? &br->ProducedAt : nullptr)) return c.fail(r.err ? r.err : c.err);
+    if (!r.expect(T_SEQ, x)) return c.fail(r.err);
+    bool ok = d_seq_of(c, x, br ? &br->cResponseEntry : nullptr, br ? &br->rgResponseEntry : nullptr, [&](const tlv &e, OCSP_BASIC_RESP_ENTRY *re) {
+        if (e.tag != T_SEQ) return c.fail(E_ASN1_BADTAG);
+        der_reader rr(e.v, e.len); tlv cid, cs, tu, opt;
+        if (!rr.expect(T_SEQ, cid) || !d_ocsp_cert_id(c, cid, re ? &re->CertId : nullptr)) return c.fail(rr.err ? rr.err : c.err);
+        if (!rr.next(cs)) return c.fail(rr.err);
+        if (cs.tag == 0x80) {
+            if (re) re->dwCertStatus = 0;
+        } else if (cs.tag == 0xA1) {
+            if (re) re->dwCertStatus = 1;
+            OCSP_BASIC_REVOKED *rv = c.pk.alloc<OCSP_BASIC_REVOKED>();
+            if (re) re->pRevokedInfo = rv;
+            der_reader rrv(cs.v, cs.len); tlv rt, reason;
+            if (!rrv.next(rt) || !d_time(c, rt, rv ? &rv->RevocationDate : nullptr)) return c.fail(rrv.err ? rrv.err : c.err);
+            if (rrv.opt(0xA0, reason)) {
+                der_reader rrs(reason.v, reason.len); tlv en; DWORD rc = 0;
+                if (!rrs.expect(T_ENUM, en) || !d_u32_value(c, en, &rc)) return c.fail(rrs.err ? rrs.err : c.err);
+                if (rv) rv->dwCrlReasonCode = rc;
+            }
+        } else if (cs.tag == 0x82) {
+            if (re) re->dwCertStatus = 2;
+        } else return c.fail(E_ASN1_BADTAG);
+        if (!rr.next(tu) || !d_time(c, tu, re ? &re->ThisUpdate : nullptr)) return c.fail(rr.err ? rr.err : c.err);
+        if (rr.opt(0xA0, opt)) {
+            der_reader rnu(opt.v, opt.len); tlv nu;
+            if (!rnu.next(nu) || !d_time(c, nu, re ? &re->NextUpdate : nullptr)) return c.fail(rnu.err ? rnu.err : c.err);
+        }
+        if (rr.opt(0xA1, opt)) {
+            der_reader rex(opt.v, opt.len); tlv es;
+            if (!rex.expect(T_SEQ, es) || !d_exts(c, es, re ? &re->cExtension : nullptr, re ? &re->rgExtension : nullptr))
+                return c.fail(rex.err ? rex.err : c.err);
+        }
+        return !rr.err || c.fail(rr.err);
+    });
+    if (!ok) return false;
+    if (r.opt(0xA1, x)) {
+        der_reader rex(x.v, x.len); tlv es;
+        if (!rex.expect(T_SEQ, es) || !d_exts(c, es, br ? &br->cExtension : nullptr, br ? &br->rgExtension : nullptr))
+            return c.fail(rex.err ? rex.err : c.err);
+    }
+    return !r.err || c.fail(r.err);
+}
 
 struct coder { int id; const char *oid; decoder dec; bool (*enc)(const void *, std::vector<BYTE> &, DWORD *); };
 
@@ -976,8 +1146,9 @@ bytes e_int_le(const BLOB &b, bool unsign)
 bool e_oid(ectx &c, const char *oid, bytes &o)
 {
     bytes v;
-    if (!oid) return c.fail(E_ACCESS_VIOLATION);
-    if (!*oid) { der_put(o, T_OID, nullptr, 0); return true; }
+    size_t olen = 0;
+    if (!oid || !tt_safe_strnlen(oid, 1, 1024, &olen)) return c.fail(E_ACCESS_VIOLATION);
+    if (!olen) { der_put(o, T_OID, nullptr, 0); return true; }
     if (!oid_encode(oid, v)) return c.fail(E_ASN1_BADARGS);   /* Windows: CRYPT_E_ASN1_ERROR family */
     der_put(o, T_OID, v);
     return true;
@@ -985,7 +1156,7 @@ bool e_oid(ectx &c, const char *oid, bytes &o)
 bool e_algid(ectx &c, const ALGID &a, bytes &o, bool null_params = false)
 {
     bytes v;
-    if (!a.pszObjId || !*a.pszObjId) der_put(v, T_OID, nullptr, 0);
+    if (!a.pszObjId) der_put(v, T_OID, nullptr, 0);
     else if (!e_oid(c, a.pszObjId, v)) return false;
     if (a.Parameters.cbData) {
         if (!blob_ok(c, a.Parameters)) return false;
@@ -997,10 +1168,14 @@ bool e_algid(ectx &c, const ALGID &a, bytes &o, bool null_params = false)
 bytes e_bits(const BITBLOB &b)
 {
     if (b.cbData && !b.pbData) return der_wrap(T_BITS, bytes(1, 0));
+    uint64_t total_bits = (uint64_t)b.cbData * 8ULL;
     size_t n; BYTE unused;
     if (!b.cUnusedBits) { n = b.cbData; unused = 0; }
-    else if (b.cbData * 8 > b.cUnusedBits) { n = (b.cbData * 8 - b.cUnusedBits) / 8 + 1; unused = (BYTE)(b.cUnusedBits >= 8 ? b.cUnusedBits / 8 : b.cUnusedBits); }
-    else { n = 0; unused = 0; }
+    else if (total_bits > b.cUnusedBits) {
+        uint64_t used_bits = total_bits - b.cUnusedBits;
+        n = (size_t)((used_bits + 7ULL) / 8ULL);
+        unused = (BYTE)((n * 8ULL) - used_bits);
+    } else { n = 0; unused = 0; }
     bytes v; v.push_back(unused);
     if (n) { v.insert(v.end(), b.pbData, b.pbData + n); v.back() &= (BYTE)(0xFF << unused); }
     return der_wrap(T_BITS, v);
@@ -1010,9 +1185,10 @@ bytes e_bits_trim(const BITBLOB &b)
 {
     if (b.cbData && !b.pbData) return der_wrap(T_BITS, bytes(1, 0));
     BITBLOB t = b;
-    size_t bits = b.cbData * 8 > b.cUnusedBits ? b.cbData * 8 - b.cUnusedBits : 0;
+    uint64_t total_bits = (uint64_t)b.cbData * 8ULL;
+    size_t bits = total_bits > b.cUnusedBits ? (size_t)(total_bits - b.cUnusedBits) : 0;
     while (bits && !(b.pbData[(bits - 1) / 8] & (0x80 >> ((bits - 1) % 8)))) bits--;
-    t.cbData = (DWORD)((bits + 7) / 8); t.cUnusedBits = (DWORD)(t.cbData * 8 - bits);
+    t.cbData = (DWORD)((bits + 7) / 8); t.cUnusedBits = (DWORD)((uint64_t)t.cbData * 8ULL - bits);
     return e_bits(t);
 }
 bytes e_time(uint64_t ft, bool utc_only, bool *ok)
@@ -1063,13 +1239,22 @@ bool sort_set(std::vector<bytes> &items, bytes &o, BYTE tag = T_SET)
     der_put(o, tag, v);
     return true;
 }
-size_t wlen(const BLOB &b) { const WCHAR *s = (const WCHAR *)b.pbData; if (b.cbData) return b.cbData / 2; size_t n = 0; if (s) while (s[n]) n++; return n; }
+bool wlen_ok(ectx &c, const BLOB &b, size_t *out)
+{
+    if (b.cbData) { *out = b.cbData / 2; return true; }
+    if (!b.pbData) { *out = 0; return true; }
+    size_t n = 0;
+    if (!tt_safe_wcsnlen((const WCHAR *)b.pbData, 1u << 20, &n)) return c.fail(E_ACCESS_VIOLATION);
+    *out = n;
+    return true;
+}
 bool printable_ch(WCHAR c) { return c && c < 128 && (isalnum(c) || strchr(" '()+,-./:=?", (char)c)); }
 /* a name value from UTF-16 (X509_UNICODE_NAME_VALUE) */
 bool e_unicode_value(ectx &c, DWORD type, const BLOB &val, bytes &o)
 {
     if (!blob_ok(c, val)) return false;
-    const WCHAR *s = (const WCHAR *)val.pbData; size_t n = wlen(val);
+    const WCHAR *s = (const WCHAR *)val.pbData; size_t n = 0;
+    if (!wlen_ok(c, val, &n)) return false;
     bytes v;
     auto narrow = [&](BYTE tag, bool (*okch)(WCHAR), DWORD err) {
         for (size_t i = 0; i < n; i++) { if (okch && !okch(s[i])) return c.fail(err, (DWORD)i); v.push_back((BYTE)s[i]); }
@@ -1130,7 +1315,9 @@ bool e_name(ectx &c, const NAME_INFO &n, bytes &o, bool unicode)
             if (unicode) {
                 DWORD vt = a.dwValueType & 0xFF;
                 if (vt == 0) {   /* CERT_RDN_ANY_TYPE: printable when possible, else BMP (or UTF-8 when asked) */
-                    const WCHAR *s = (const WCHAR *)a.Value.pbData; size_t ln = wlen(a.Value); bool pr = true;
+                    const WCHAR *s = (const WCHAR *)a.Value.pbData; size_t ln = 0;
+                    if (!wlen_ok(c, a.Value, &ln)) return false;
+                    bool pr = true;
                     for (size_t x = 0; x < ln; x++) if (!printable_ch(s[x])) pr = false;
                     vt = pr ? 4 : (a.dwValueType & 0x10000000) ? 13 : 12;
                 }
@@ -1157,7 +1344,11 @@ bool e_spki(ectx &c, const SPKI &k, bytes &o)
 bool e_ia5w(ectx &c, BYTE tag, const WCHAR *s, bytes &o, DWORD entry)
 {
     bytes v;
-    for (size_t i = 0; s && s[i]; i++) { if (s[i] > 0x7F) return c.fail(E_INVALID_IA5, (entry << 16) | (DWORD)i); v.push_back((BYTE)s[i]); }
+    if (s) {
+        size_t n = 0;
+        if (!tt_safe_wcsnlen(s, 1u << 20, &n)) return c.fail(E_ACCESS_VIOLATION);
+        for (size_t i = 0; i < n; i++) { if (s[i] > 0x7F) return c.fail(E_INVALID_IA5, (entry << 16) | (DWORD)i); v.push_back((BYTE)s[i]); }
+    }
     der_put(o, tag, v);
     return true;
 }
@@ -1172,7 +1363,12 @@ bool e_alt_entry(ectx &c, const ALT_ENTRY &e, bytes &o, DWORD idx)
     case 7: return e_ia5w(c, 0x86, e.pwsz, o, idx);
     case 5: { if (!blob_ok(c, e.blob)) return false; bytes v; e_blob_raw(e.blob, v); der_put(o, 0xA4, v); return true; }
     case 8: if (!blob_ok(c, e.blob)) return false; der_put(o, 0x87, e.blob.pbData, e.blob.cbData); return true;
-    case 9: { bytes v; if (!oid_encode(e.pszRegisteredID ? e.pszRegisteredID : "", v)) return c.fail(E_ASN1_BADARGS); der_put(o, 0x88, v); return true; }
+    case 9: {
+        bytes v; size_t olen = 0;
+        if (e.pszRegisteredID && !tt_safe_strnlen(e.pszRegisteredID, 1, 1024, &olen)) return c.fail(E_ACCESS_VIOLATION);
+        if (!oid_encode(e.pszRegisteredID ? e.pszRegisteredID : "", v)) return c.fail(E_ASN1_BADARGS);
+        der_put(o, 0x88, v); return true;
+    }
     case 4: case 6: if (!blob_ok(c, e.blob)) return false; e_blob_raw(e.blob, o); return true;
     default: return c.fail(E_INVALIDARG_);
     }
@@ -1376,10 +1572,13 @@ ENCDECL(enc_rsa_pub, BYTE)
 ENC(enc_rsa_pub, BYTE)
 {
     const BYTE *b = &s;
+    if (!tt_mem_readable(b, 20)) return c.fail(E_ACCESS_VIOLATION);
     DWORD magic, bits, exp; memcpy(&magic, b + 8, 4); memcpy(&bits, b + 12, 4); memcpy(&exp, b + 16, 4);
     if (b[0] != 6 /* PUBLICKEYBLOB */) return c.fail(E_ASN1_BADARGS);
     if (magic != 0x31415352) return c.fail(E_ASN1_BADARGS);
-    size_t ml = bits / 8; bytes mbe(ml);
+    size_t ml = bits / 8, total = 0;
+    if (!tt::checked_add((size_t)20, ml, &total) || !tt_mem_readable(b, total)) return c.fail(E_ACCESS_VIOLATION);
+    bytes mbe(ml);
     for (size_t i = 0; i < ml; i++) mbe[i] = b[20 + ml - 1 - i];
     BYTE ebe[4] = { (BYTE)(exp >> 24), (BYTE)(exp >> 16), (BYTE)(exp >> 8), (BYTE)exp };
     bytes v = der_uint_be(mbe.data(), ml); append(v, der_uint_be(ebe, 4));
@@ -1389,8 +1588,11 @@ ENC(enc_rsa_pub, BYTE)
 ENCDECL(enc_cng_rsa_pub, BYTE)
 ENC(enc_cng_rsa_pub, BYTE)
 {
+    if (!tt_mem_readable(&s, 24)) return c.fail(E_ACCESS_VIOLATION);
     DWORD h[6]; memcpy(h, &s, 24);
-    if (h[0] != 0x31415352) return c.fail(E_ASN1_BADARGS);
+    size_t total = 24;
+    if (!tt::checked_add(total, (size_t)h[2], &total) || !tt::checked_add(total, (size_t)h[3], &total) || !tt_mem_readable(&s, total))
+        return c.fail(E_ACCESS_VIOLATION);
     const BYTE *e = &s + 24, *m = e + h[2];
     bytes v = der_uint_be(m, h[3]); append(v, der_uint_be(e, h[2]));
     der_put(o, T_SEQ, v);
@@ -1587,8 +1789,11 @@ ENC(enc_user_notice, USER_NOTICE)
         if (!tt_mem_readable(s.pNoticeReference, sizeof(*s.pNoticeReference))) return c.fail(E_ACCESS_VIOLATION);
         if (!arr_ok(c, s.pNoticeReference->cNoticeNumbers, s.pNoticeReference->rgNoticeNumbers)) return false;
         bytes r, n;
+        size_t orglen = 0;
+        if (s.pNoticeReference->pszOrganization && !tt_safe_strnlen(s.pNoticeReference->pszOrganization, 1, 1u << 16, &orglen))
+            return c.fail(E_ACCESS_VIOLATION);
         const char *org = s.pNoticeReference->pszOrganization ? s.pNoticeReference->pszOrganization : "";
-        der_put(r, T_VISIBLE, (const BYTE *)org, strlen(org));
+        der_put(r, T_VISIBLE, (const BYTE *)org, orglen);
         for (DWORD i = 0; i < s.pNoticeReference->cNoticeNumbers; i++) append(n, der_int(s.pNoticeReference->rgNoticeNumbers[i]));
         der_put(r, T_SEQ, n); der_put(v, T_SEQ, r);
     }
@@ -1610,9 +1815,14 @@ ENCDECL(enc_rsa_priv, BYTE)
 ENC(enc_rsa_priv, BYTE)
 {
     const BYTE *b = &s;
+    if (!tt_mem_readable(b, 20)) return c.fail(E_ACCESS_VIOLATION);
     DWORD magic, bits, exp; memcpy(&magic, b + 8, 4); memcpy(&bits, b + 12, 4); memcpy(&exp, b + 16, 4);
     if (b[0] != 7 || magic != 0x32415352) return c.fail(E_ASN1_BADARGS);
-    size_t ml = bits / 8, hl = (ml + 1) / 2;
+    size_t ml = bits / 8, hl = (ml + 1) / 2, total = 0, five_hl = 0, two_ml = 0;
+    if (!tt::checked_mul(ml, (size_t)2, &two_ml) || !tt::checked_mul(hl, (size_t)5, &five_hl) ||
+        !tt::checked_add((size_t)20, two_ml, &total) || !tt::checked_add(total, five_hl, &total) ||
+        !tt_mem_readable(b, total))
+        return c.fail(E_ACCESS_VIOLATION);
     auto be = [&](const BYTE *p, size_t n) { bytes x(n); for (size_t i = 0; i < n; i++) x[i] = p[n - 1 - i]; return der_uint_be(x.data(), n); };
     const BYTE *p = b + 20;
     BYTE ebe[4] = { (BYTE)(exp >> 24), (BYTE)(exp >> 16), (BYTE)(exp >> 8), (BYTE)exp };
@@ -1637,6 +1847,144 @@ ENC(enc_privkey_info, PRIVKEY_INFO)
     der_put(o, T_SEQ, v);
     return true;
 }
+bytes e_gentime(uint64_t ft)
+{
+    int64_t secs = (int64_t)(ft / 10000000ull), days = secs / 86400, rem = secs % 86400;
+    int64_t z = days - 134774 + 719468, era = (z >= 0 ? z : z - 146096) / 146097;
+    unsigned doe = (unsigned)(z - era * 146097), yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+    int mday = (int)(doy - (153 * mp + 2) / 5 + 1), mon = (int)(mp < 10 ? mp + 3 : mp - 9) - 1;
+    int y = (int)(yoe + era * 400) + (mon < 2);
+    char b[32];
+    snprintf(b, sizeof b, "%04d%02d%02d%02d%02d%02dZ", y, mon + 1, mday, (int)(rem / 3600), (int)(rem / 60 % 60), (int)(rem % 60));
+    return der_wrap(T_GENTIME, bytes(b, b + strlen(b)));
+}
+bool e_ocsp_cert_id(ectx &c, const OCSP_CERT_ID &id, bytes &o)
+{
+    if (!blob_ok(c, id.IssuerNameHash) || !blob_ok(c, id.IssuerKeyHash) || !blob_ok(c, id.SerialNumber)) return false;
+    bytes v;
+    if (!e_algid(c, id.HashAlgorithm, v, true)) return false;
+    der_put(v, T_OCTETS, id.IssuerNameHash.pbData, id.IssuerNameHash.cbData);
+    der_put(v, T_OCTETS, id.IssuerKeyHash.pbData, id.IssuerKeyHash.cbData);
+    append(v, e_int_le(id.SerialNumber, false));
+    der_put(o, T_SEQ, v);
+    return true;
+}
+bool e_ocsp_sig_fields(ectx &c, const OCSP_SIG_INFO &si, bytes &v)
+{
+    if (!bitblob_ok(c, si.Signature) || !arr_ok(c, si.cCertEncoded, si.rgCertEncoded)) return false;
+    if (!e_algid(c, si.SignatureAlgorithm, v, true)) return false;
+    append(v, e_bits(si.Signature));
+    if (si.cCertEncoded) {
+        bytes cs, seq;
+        for (DWORD i = 0; i < si.cCertEncoded; i++) {
+            if (!blob_ok(c, si.rgCertEncoded[i])) return false;
+            e_blob_raw(si.rgCertEncoded[i], cs);
+        }
+        der_put(seq, T_SEQ, cs);
+        der_put(v, 0xA0, seq);
+    }
+    return true;
+}
+ENCDECL(enc_ocsp_signed_req, OCSP_SIGNED_REQ)
+ENC(enc_ocsp_signed_req, OCSP_SIGNED_REQ)
+{
+    if (!blob_ok(c, s.ToBeSigned)) return false;
+    bytes v;
+    e_blob_raw(s.ToBeSigned, v);
+    if (s.pOptionalSignatureInfo) {
+        if (!tt_mem_readable(s.pOptionalSignatureInfo, sizeof(*s.pOptionalSignatureInfo))) return c.fail(E_ACCESS_VIOLATION);
+        bytes sv, seq;
+        if (!e_ocsp_sig_fields(c, *s.pOptionalSignatureInfo, sv)) return false;
+        der_put(seq, T_SEQ, sv);
+        der_put(v, 0xA0, seq);
+    }
+    der_put(o, T_SEQ, v);
+    return true;
+}
+ENCDECL(enc_ocsp_req, OCSP_REQ_INFO)
+ENC(enc_ocsp_req, OCSP_REQ_INFO)
+{
+    if (!arr_ok(c, s.cRequestEntry, s.rgRequestEntry)) return false;
+    bytes v;
+    if (s.dwVersion) der_put(v, 0xA0, der_int(s.dwVersion));
+    if (s.pRequestorName) {
+        if (!tt_mem_readable(s.pRequestorName, sizeof(*s.pRequestorName))) return c.fail(E_ACCESS_VIOLATION);
+        bytes rn;
+        if (!e_alt_entry(c, *s.pRequestorName, rn, 0)) return false;
+        der_put(v, 0xA1, rn);
+    }
+    bytes reqs;
+    for (DWORD i = 0; i < s.cRequestEntry; i++) {
+        const OCSP_REQ_ENTRY &re = s.rgRequestEntry[i];
+        bytes r;
+        if (!e_ocsp_cert_id(c, re.CertId, r)) return false;
+        if (re.cExtension) { bytes ex; if (!e_exts(c, re.cExtension, re.rgExtension, ex)) return false; der_put(r, 0xA0, ex); }
+        der_put(reqs, T_SEQ, r);
+    }
+    der_put(v, T_SEQ, reqs);
+    if (s.cExtension) { bytes ex; if (!e_exts(c, s.cExtension, s.rgExtension, ex)) return false; der_put(v, 0xA2, ex); }
+    der_put(o, T_SEQ, v);
+    return true;
+}
+ENCDECL(enc_ocsp_resp, OCSP_RESP_INFO)
+ENC(enc_ocsp_resp, OCSP_RESP_INFO)
+{
+    if (!blob_ok(c, s.Value)) return false;
+    bytes v = tagged(T_ENUM, der_int((int)s.dwStatus));
+    if (s.pszObjId) {
+        bytes rb, seq;
+        if (!e_oid(c, s.pszObjId, rb)) return false;
+        der_put(rb, T_OCTETS, s.Value.pbData, s.Value.cbData);
+        der_put(seq, T_SEQ, rb);
+        der_put(v, 0xA0, seq);
+    }
+    der_put(o, T_SEQ, v);
+    return true;
+}
+ENCDECL(enc_ocsp_basic_signed_resp, OCSP_BASIC_SIGNED_RESP)
+ENC(enc_ocsp_basic_signed_resp, OCSP_BASIC_SIGNED_RESP)
+{
+    if (!blob_ok(c, s.ToBeSigned)) return false;
+    bytes v;
+    e_blob_raw(s.ToBeSigned, v);
+    if (!e_ocsp_sig_fields(c, s.SignatureInfo, v)) return false;
+    der_put(o, T_SEQ, v);
+    return true;
+}
+ENCDECL(enc_ocsp_basic_resp, OCSP_BASIC_RESP)
+ENC(enc_ocsp_basic_resp, OCSP_BASIC_RESP)
+{
+    if (!blob_ok(c, s.ResponderId) || !arr_ok(c, s.cResponseEntry, s.rgResponseEntry)) return false;
+    bytes v;
+    if (s.dwVersion) der_put(v, 0xA0, der_int(s.dwVersion));
+    if (s.dwResponderIdChoice == 1) { bytes nm; e_blob_raw(s.ResponderId, nm); der_put(v, 0xA1, nm); }
+    else if (s.dwResponderIdChoice == 2) { bytes kh; der_put(kh, T_OCTETS, s.ResponderId.pbData, s.ResponderId.cbData); der_put(v, 0xA2, kh); }
+    else return c.fail(E_INVALIDARG_);
+    append(v, e_gentime(ft64(s.ProducedAt)));
+    bytes resps;
+    for (DWORD i = 0; i < s.cResponseEntry; i++) {
+        const OCSP_BASIC_RESP_ENTRY &re = s.rgResponseEntry[i];
+        bytes r;
+        if (!e_ocsp_cert_id(c, re.CertId, r)) return false;
+        if (re.dwCertStatus == 0) { r.push_back(0x80); r.push_back(0); }
+        else if (re.dwCertStatus == 1) {
+            if (!re.pRevokedInfo || !tt_mem_readable(re.pRevokedInfo, sizeof(*re.pRevokedInfo))) return c.fail(E_ACCESS_VIOLATION);
+            bytes rv = e_gentime(ft64(re.pRevokedInfo->RevocationDate));
+            if (re.pRevokedInfo->dwCrlReasonCode) der_put(rv, 0xA0, tagged(T_ENUM, der_int((int)re.pRevokedInfo->dwCrlReasonCode)));
+            der_put(r, 0xA1, rv);
+        } else if (re.dwCertStatus == 2) { r.push_back(0x82); r.push_back(0); }
+        else return c.fail(E_INVALIDARG_);
+        append(r, e_gentime(ft64(re.ThisUpdate)));
+        if (ft64(re.NextUpdate)) der_put(r, 0xA0, e_gentime(ft64(re.NextUpdate)));
+        if (re.cExtension) { bytes ex; if (!e_exts(c, re.cExtension, re.rgExtension, ex)) return false; der_put(r, 0xA1, ex); }
+        der_put(resps, T_SEQ, r);
+    }
+    der_put(v, T_SEQ, resps);
+    if (s.cExtension) { bytes ex; if (!e_exts(c, s.cExtension, s.rgExtension, ex)) return false; der_put(v, 0xA1, ex); }
+    der_put(o, T_SEQ, v);
+    return true;
+}
 
 } // namespace
 
@@ -1658,6 +2006,9 @@ const coder coders[] = {
     { 46, "1.3.6.1.5.5.7.2.2", dec_user_notice, enc_user_notice }, { 47, nullptr, dec_ecc_sig, enc_ecc_sig }, { 48, nullptr, dec_attrs, enc_attrs },
     { 51, nullptr, dec_bits, enc_bits_trim }, { 54, "2.5.29.28", dec_issuing_dp, enc_issuing_dp }, { 55, "2.5.29.30", dec_name_constraints, enc_name_constraints },
     { 56, "2.5.29.33", dec_policy_mappings, enc_policy_mappings }, { 57, "2.5.29.36", dec_policy_constraints, enc_policy_constraints },
+    { 65, nullptr, dec_ocsp_signed_req, enc_ocsp_signed_req }, { 66, nullptr, dec_ocsp_req, enc_ocsp_req },
+    { 67, nullptr, dec_ocsp_resp, enc_ocsp_resp }, { 68, "1.3.6.1.5.5.7.48.1.1", dec_ocsp_basic_signed_resp, enc_ocsp_basic_signed_resp },
+    { 69, nullptr, dec_ocsp_basic_resp, enc_ocsp_basic_resp },
     { 72, nullptr, dec_cng_rsa_pub, enc_cng_rsa_pub }, { 73, nullptr, dec_oid, enc_oid }, { 74, nullptr, dec_algid, enc_algid },
     { 82, nullptr, dec_ecc_priv, nullptr }, { 500, nullptr, dec_signer_info, enc_signer_info }, { 501, nullptr, dec_cms_signer_info, enc_cms_signer_info },
 };
@@ -1748,7 +2099,15 @@ static WINAPI BOOL tt_CryptEncodeObjectEx(DWORD enc, const char *type, const voi
     if (!cd->enc(info, o, &err)) { if (len) *len = enc_errsize; return fail(err); }
     if (flags & 0x8000) {
         size_t alloc_sz = o.size() ? o.size() : 1;
-        BYTE *b = para && para->cbSize >= sizeof(DWORD) + sizeof(void *) && para->pfnAlloc ? (BYTE *)para->pfnAlloc(alloc_sz) : (BYTE *)tt_local_alloc(alloc_sz, false);
+        void *(WINAPI *alloc_fn)(size_t) = nullptr;
+        if (para) {
+            if (!tt_mem_readable(para, sizeof(DWORD))) return fail(E_ACCESS_VIOLATION);
+            if (para->cbSize >= offsetof(ENCODE_PARA, pfnAlloc) + sizeof(para->pfnAlloc)) {
+                if (!tt_mem_readable(para, offsetof(ENCODE_PARA, pfnAlloc) + sizeof(para->pfnAlloc))) return fail(E_ACCESS_VIOLATION);
+                alloc_fn = para->pfnAlloc;
+            }
+        }
+        BYTE *b = alloc_fn ? (BYTE *)alloc_fn(alloc_sz) : (BYTE *)tt_local_alloc(alloc_sz, false);
         if (!b) return fail(14 /* ERROR_OUTOFMEMORY */);
         if (!o.empty()) memcpy(b, o.data(), o.size());
         *(BYTE **)out = b;
@@ -1797,7 +2156,15 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
         if (!out) return fail(ERROR_INVALID_PARAMETER);
         if (!tt_mem_writable(out, sizeof(void *))) return fail(E_ACCESS_VIOLATION);
         if (len && !tt_mem_writable(len, sizeof *len)) return fail(E_ACCESS_VIOLATION);
-        BYTE *b = para && para->cbSize >= sizeof(DWORD) + sizeof(void *) && para->pfnAlloc ? (BYTE *)para->pfnAlloc(need) : (BYTE *)tt_local_alloc(need ? need : 1, true);
+        void *(WINAPI *alloc_fn)(size_t) = nullptr;
+        if (para) {
+            if (!tt_mem_readable(para, sizeof(DWORD))) return fail(E_ACCESS_VIOLATION);
+            if (para->cbSize >= offsetof(ENCODE_PARA, pfnAlloc) + sizeof(para->pfnAlloc)) {
+                if (!tt_mem_readable(para, offsetof(ENCODE_PARA, pfnAlloc) + sizeof(para->pfnAlloc))) return fail(E_ACCESS_VIOLATION);
+                alloc_fn = para->pfnAlloc;
+            }
+        }
+        BYTE *b = alloc_fn ? (BYTE *)alloc_fn(need) : (BYTE *)tt_local_alloc(need ? need : 1, true);
         if (!b) return fail(14 /* ERROR_OUTOFMEMORY */);
         run_decoder(cd, d, n, flags, b, need, &need, &err);
         *(BYTE **)out = b;

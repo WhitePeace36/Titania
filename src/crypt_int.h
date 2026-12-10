@@ -83,6 +83,16 @@ struct CERT_ID { DWORD dwIdChoice; union { struct { BLOB Issuer, SerialNumber; }
 struct CMS_SIGNER_INFO { DWORD dwVersion; CERT_ID SignerId; ALGID HashAlgorithm, HashEncryptionAlgorithm; BLOB EncryptedHash; ATTRS AuthAttrs, UnauthAttrs; };
 struct PRIVKEY_INFO { DWORD Version; ALGID Algorithm; BLOB PrivateKey; ATTRS *pAttributes; };
 struct ECC_PRIVKEY { DWORD dwVersion; BLOB PrivateKey; char *szCurveOid; BITBLOB PublicKey; };
+struct OCSP_CERT_ID { ALGID HashAlgorithm; BLOB IssuerNameHash, IssuerKeyHash, SerialNumber; };
+struct OCSP_SIG_INFO { ALGID SignatureAlgorithm; BITBLOB Signature; DWORD cCertEncoded; BLOB *rgCertEncoded; };
+struct OCSP_SIGNED_REQ { BLOB ToBeSigned; OCSP_SIG_INFO *pOptionalSignatureInfo; };
+struct OCSP_REQ_ENTRY { OCSP_CERT_ID CertId; DWORD cExtension; EXT *rgExtension; };
+struct OCSP_REQ_INFO { DWORD dwVersion; ALT_ENTRY *pRequestorName; DWORD cRequestEntry; OCSP_REQ_ENTRY *rgRequestEntry; DWORD cExtension; EXT *rgExtension; };
+struct OCSP_RESP_INFO { DWORD dwStatus; char *pszObjId; BLOB Value; };
+struct OCSP_BASIC_SIGNED_RESP { BLOB ToBeSigned; OCSP_SIG_INFO SignatureInfo; };
+struct OCSP_BASIC_REVOKED { FT RevocationDate; DWORD dwCrlReasonCode; };
+struct OCSP_BASIC_RESP_ENTRY { OCSP_CERT_ID CertId; DWORD dwCertStatus; OCSP_BASIC_REVOKED *pRevokedInfo; FT ThisUpdate, NextUpdate; DWORD cExtension; EXT *rgExtension; };
+struct OCSP_BASIC_RESP { DWORD dwVersion, dwResponderIdChoice; BLOB ResponderId; FT ProducedAt; DWORD cResponseEntry; OCSP_BASIC_RESP_ENTRY *rgResponseEntry; DWORD cExtension; EXT *rgExtension; };
 
 struct CERT_CONTEXT { DWORD dwCertEncodingType; BYTE *pbCertEncoded; DWORD cbCertEncoded; CERT_INFO *pCertInfo; void *hCertStore; };
 struct CRL_CONTEXT { DWORD dwCertEncodingType; BYTE *pbCrlEncoded; DWORD cbCrlEncoded; CRL_INFO *pCrlInfo; void *hCertStore; };
