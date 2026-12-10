@@ -1,8 +1,9 @@
 /* tests/setupapi.c: a COM-server-like DLL for regsvr32.exe and INF RegisterDlls. DllRegisterServer and
  * DllUnregisterServer set and delete HKCU\Software\TitaniaSetupapiTest "reg"; DllInstall records its arguments
  * in "install" ("1:cmdline" / "0:cmdline"); with "fail" in HKCU\Software\TitaniaSetupapiTest, DllRegisterServer
- * returns E_FAIL. */
+ * returns E_FAIL; on a thread without a COM apartment, CO_E_NOTINITIALIZED. */
 #include <windows.h>
+#include <objbase.h>
 
 static HKEY key(void)
 {
@@ -12,6 +13,9 @@ static HKEY key(void)
 }
 __declspec(dllexport) HRESULT WINAPI DllRegisterServer(void)
 {
+    APTTYPE at;
+    APTTYPEQUALIFIER aq;
+    if (CoGetApartmentType(&at, &aq) != S_OK) return CO_E_NOTINITIALIZED;   /* who calls this has initialised COM */
     HKEY k = key();
     DWORD one = 1;
     if (!RegQueryValueExA(k, "fail", NULL, NULL, NULL, NULL)) { RegCloseKey(k); return E_FAIL; }

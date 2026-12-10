@@ -572,7 +572,7 @@ $(BUILD)/tests/filedlg.exe: tests/filedlg.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lcomdlg32 -lshell32
 # setupapi INF engine, advpack, sfc, regsvr32, WOW64 redirection; a DLL with DllRegisterServer/DllInstall next to it
 $(BUILD)/tests/setupapi.exe: tests/setupapi.c tests/setupapi_reg.c $(BUILD)/tests/uacchild_admin_rc.o | $(BUILD)/tests
-	$(MINGW) -O2 -shared -static -Wl,--kill-at -o $(BUILD)/tests/setupapi_reg.dll tests/setupapi_reg.c -ladvapi32
+	$(MINGW) -O2 -shared -static -Wl,--kill-at -o $(BUILD)/tests/setupapi_reg.dll tests/setupapi_reg.c -ladvapi32 -lole32
 	$(MINGW) -O2 -static -o $@ $< $(BUILD)/tests/uacchild_admin_rc.o $(TEST_LIBS) -lsetupapi -lcfgmgr32
 $(BUILD)/tests/p2_inst_440.exe: tests/p2_inst_440.c | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lsetupapi
@@ -583,8 +583,8 @@ $(BUILD)/tests/services.exe: tests/services.c $(BUILD)/tests/uacchild_admin_rc.o
 # custom action DLLs of both architectures (msi.exe caserver: the other one runs in a custom action server)
 $(BUILD)/tests/msi.exe: tests/msi.c tests/make_cab.py tests/make_clr.py tests/msi_ca.c | $(BUILD)/tests
 	python3 -I tests/make_cab.py $(BUILD)/tests
-	i686-w64-mingw32-gcc -O2 -shared -static -Wl,--kill-at -o $(BUILD)/tests/msi_ca32.dll tests/msi_ca.c -lmsi
-	x86_64-w64-mingw32-gcc -O2 -shared -static -o $(BUILD)/tests/msi_ca64.dll tests/msi_ca.c -lmsi
+	i686-w64-mingw32-gcc -O2 -shared -static -Wl,--kill-at -o $(BUILD)/tests/msi_ca32.dll tests/msi_ca.c -lmsi -lole32
+	x86_64-w64-mingw32-gcc -O2 -shared -static -o $(BUILD)/tests/msi_ca64.dll tests/msi_ca.c -lmsi -lole32
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS) -lmsi -lcabinet
 # Windows Installer transforms and patches: fixtures from tests/make_msp.py
 $(BUILD)/tests/msi_patch.exe: tests/msi_patch.c tests/make_msp.py | $(BUILD)/tests

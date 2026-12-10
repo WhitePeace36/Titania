@@ -2,6 +2,7 @@
  * (msi_ca64.dll). Each architecture's installer runs the other one's DLL in a custom action
  * server: every MSI call here then goes to the installer. The results go into properties. */
 #include <windows.h>
+#include <objbase.h>
 #include <msi.h>
 #include <msiquery.h>
 #include <ctype.h>
@@ -32,6 +33,12 @@ UINT __stdcall CaProbe(MSIHANDLE h)
     WCHAR wbuf[256];
     DWORD n;
 
+    /* COM: a custom action is in the MTA without CoInitialize; its own CoInitialize is the first one */
+    APTTYPE at;
+    APTTYPEQUALIFIER aq;
+    CHECK(CoGetApartmentType(&at, &aq) == S_OK && at == APTTYPE_MTA && aq == APTTYPEQUALIFIER_IMPLICIT_MTA);
+    CHECK(CoInitialize(NULL) == S_OK);
+    CoUninitialize();
     /* MsiGetProperty: A and W, the buffer-size protocol, a missing property */
     n = sizeof buf;
     CHECK(MsiGetPropertyA(h, "CAINPUT", buf, &n) == ERROR_SUCCESS && n == 5 && !strcmp(buf, "hello"));

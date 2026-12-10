@@ -2,7 +2,8 @@
  * Topic 586: regression tests of the ole32/oleaut32/rpcrt4 fixes found with Wine's conformance tests.
  * VarCmp operand rules, STGMEDIUM(TYMED_NULL) wire layout, WdtpInterfacePointer_UserMarshal(NULL), NDR pointers
  * (same-slot inner pointer, server-side fresh memory), CLSID_InProcFreeMarshaler, stdole2 StdFunctions and
- * IFontDisp::GetTypeInfo.
+ * IFontDisp::GetTypeInfo. Part 2: activation and the apartments Windows makes itself (IMM, Media Foundation,
+ * DirectShow), contexts, storage, fonts, pictures.
  */
 #define COBJMACROS
 #include <windows.h>
@@ -12,6 +13,7 @@
 #include <ocidl.h>
 #include <ctxtcall.h>
 #include <shlobj.h>
+#include <imm.h>
 #include <rpcproxy.h>
 #include <setjmp.h>
 #include <stdio.h>
@@ -808,8 +810,401 @@ static DWORD WINAPI dragdrop_thread(void *arg)
     return 0;
 }
 
+/* ---- the apartments Windows gives a program: IMM's, Media Foundation's, DirectShow's (review 586 P2-H1, H2, M1) ---- */
+static int apt(void)
+{
+    APTTYPE t;
+    APTTYPEQUALIFIER q;
+    HRESULT hr = CoGetApartmentType(&t, &q);
+    return hr == S_OK ? (int)t : hr == CO_E_NOTINITIALIZED ? -1 : -2;
+}
+BOOL WINAPI ImmSetActiveContext(HWND, HIMC, BOOL);   /* no header has it */
+static HWND imm_window(DWORD style) { return CreateWindowA("static", "imm", style, 0, 0, 60, 60, NULL, NULL, NULL, NULL); }
+static DWORD WINAPI imm_window_thread(void *arg)
+{
+    static const CLSID clsid_git = { 0x00000323, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+    IUnknown *u = NULL;
+    HWND w = imm_window(WS_OVERLAPPEDWINDOW), w2, child;
+    CHECK(apt() == -1);
+    ShowWindow(w, SW_SHOW);
+    CHECK(apt() == APTTYPE_MAINSTA);
+    CHECK(CoCreateInstance(&clsid_git, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&u) == S_OK && u);
+    if (u) IUnknown_Release(u);
+    /* the program's own calls do not notice */
+    CHECK(CoInitialize(NULL) == S_OK && CoInitialize(NULL) == S_FALSE);
+    CoUninitialize(); CoUninitialize();
+    CHECK(apt() == APTTYPE_MAINSTA);   /* the window is still there */
+    CHECK(OleInitialize(NULL) == S_OK);
+    OleUninitialize();
+    w2 = imm_window(WS_OVERLAPPEDWINDOW);
+    child = CreateWindowA("static", "child", WS_CHILD | WS_VISIBLE, 0, 0, 5, 5, w, NULL, NULL, NULL);
+    DestroyWindow(child);
+    CHECK(apt() == APTTYPE_MAINSTA);
+    DestroyWindow(w2);
+    CHECK(apt() == APTTYPE_MAINSTA);
+    DestroyWindow(w);
+    CHECK(apt() == -1);
+    /* again with the next window; now the program wants the MTA */
+    w = imm_window(WS_POPUP);
+    ShowWindow(w, SW_SHOW);
+    CHECK(apt() == APTTYPE_MAINSTA);
+    CHECK(CoInitializeEx(NULL, COINIT_MULTITHREADED) == S_OK);
+    CHECK(apt() == APTTYPE_MTA);
+    CHECK(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED) == RPC_E_CHANGED_MODE && CoInitializeEx(NULL, COINIT_MULTITHREADED) == S_FALSE);
+    CoUninitialize(); CoUninitialize();
+    CHECK(apt() == -1);
+    ShowWindow(w, SW_HIDE); ShowWindow(w, SW_SHOW);
+    CHECK(apt() == -1);   /* IMM has given up on this thread */
+    DestroyWindow(w);
+    return 0;
+}
+static DWORD WINAPI imm_mta_thread(void *arg)   /* in the MTA first, or no focus: nothing happens */
+{
+    HWND w = imm_window(WS_POPUP);
+    ShowWindow(w, SW_SHOWNA);
+    CHECK(apt() == -1);
+    CHECK(CoInitializeEx(NULL, COINIT_MULTITHREADED) == S_OK);
+    ShowWindow(w, SW_HIDE); ShowWindow(w, SW_SHOW);
+    CHECK(apt() == APTTYPE_MTA && CoInitializeEx(NULL, COINIT_MULTITHREADED) == S_FALSE);
+    CoUninitialize();
+    DestroyWindow(w);
+    CHECK(apt() == APTTYPE_MTA);
+    CoUninitialize();
+    CHECK(apt() == -1);
+    return 0;
+}
+static DWORD WINAPI imm_disabled_thread(void *arg)
+{
+    HWND w;
+    ImmDisableIME(GetCurrentThreadId());
+    w = imm_window(WS_POPUP);
+    ShowWindow(w, SW_SHOW);
+    CHECK(apt() == -1);
+    CHECK(ImmSetActiveContext(NULL, NULL, TRUE) && apt() == APTTYPE_MAINSTA);
+    CHECK(CoInitialize(NULL) == S_OK);
+    CoUninitialize();
+    CHECK(apt() == -1);
+    CHECK(!ImmSetActiveContext(NULL, (HIMC)(ULONG_PTR)0xdeadbeef, TRUE) && apt() == -1);
+    DestroyWindow(w);
+    return 0;
+}
+static DWORD WINAPI imm_leak_thread(void *arg)   /* ends with its window and apartment: both go with the thread */
+{
+    HWND w = imm_window(WS_POPUP);
+    ShowWindow(w, SW_SHOW);
+    CHECK(apt() == APTTYPE_MAINSTA);
+    if (arg) CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    return 0;
+}
+static DWORD WINAPI apt_thread(void *arg) { return (DWORD)apt(); }
+static int other_apt(void)
+{
+    DWORD r = 99;
+    HANDLE h = CreateThread(NULL, 0, apt_thread, NULL, 0, NULL);
+    WaitForSingleObject(h, 20000);
+    GetExitCodeThread(h, &r);
+    CloseHandle(h);
+    return (int)r;
+}
+static DWORD WINAPI mf_thread(void *arg)
+{
+    HMODULE mf = LoadLibraryA("mfplat.dll");
+    HRESULT (WINAPI *startup)(ULONG, DWORD) = (void *)GetProcAddress(mf, "MFStartup");
+    HRESULT (WINAPI *shutdown)(void) = (void *)GetProcAddress(mf, "MFShutdown");
+    CHECK(apt() == -1);
+    CHECK(startup(0x20070, 1) == S_OK && startup(0x20070, 1) == S_OK);
+    CHECK(apt() == APTTYPE_MTA && other_apt() == APTTYPE_MTA);
+    CHECK(CoInitialize(NULL) == S_OK);   /* the implicit MTA is no initialisation */
+    CHECK(shutdown() == S_OK && other_apt() == APTTYPE_MTA);
+    CHECK(shutdown() == S_OK && other_apt() == -1);
+    CHECK(shutdown() == S_OK && other_apt() == -1);   /* one too many */
+    CoUninitialize();
+    CHECK(apt() == -1);
+    return 0;
+}
+static DWORD WINAPI graph_thread(void *arg)
+{
+    static const CLSID clsid_graph = { 0xe436ebb3, 0x524f, 0x11ce, { 0x9f, 0x53, 0, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
+    static const CLSID clsid_nothread = { 0xe436ebb8, 0x524f, 0x11ce, { 0x9f, 0x53, 0, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
+    IUnknown *u = NULL;
+    CoInitialize(NULL);
+    CHECK(CoCreateInstance(&clsid_nothread, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&u) == S_OK && other_apt() == -1);
+    if (u) IUnknown_Release(u);
+    u = NULL;
+    CHECK(CoCreateInstance(&clsid_graph, NULL, CLSCTX_INPROC_SERVER, &IID_IUnknown, (void **)&u) == S_OK && other_apt() == APTTYPE_MTA);
+    if (u) IUnknown_Release(u);
+    CHECK(other_apt() == -1);
+    CoUninitialize();
+    return 0;
+}
+/* unmarshalling and the GIT need an apartment; a Release too many of the MTA's context does no harm */
+static DWORD WINAPI unmarshal_thread(void *arg)
+{
+    static const CLSID clsid_git = { 0x00000323, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+    Unk obj = { { &unk_vtbl }, 1 };
+    IGlobalInterfaceTable *git = NULL;
+    IStream *s = NULL;
+    IUnknown *u = NULL;
+    IComThreadingInfo *cti = NULL;
+    GUID id;
+    DWORD cookie = 0;
+    LARGE_INTEGER zero;
+    ULONG_PTR token = 0;
+    zero.QuadPart = 0;
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    CreateStreamOnHGlobal(NULL, TRUE, &s);
+    CHECK(CoCreateInstance(&clsid_git, NULL, CLSCTX_INPROC_SERVER, &IID_IGlobalInterfaceTable, (void **)&git) == S_OK);
+    CHECK(IGlobalInterfaceTable_RegisterInterfaceInGlobal(git, &obj.IUnknown_iface, &IID_IUnknown, &cookie) == S_OK);
+    CHECK(CoMarshalInterface(s, &IID_IUnknown, &obj.IUnknown_iface, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == S_OK);
+    CHECK(CoGetObjectContext(&IID_IComThreadingInfo, (void **)&cti) == S_OK);
+    CHECK(IComThreadingInfo_GetCurrentLogicalThreadId(cti, NULL) == E_INVALIDARG && IComThreadingInfo_GetCurrentLogicalThreadId(cti, &id) == S_OK);
+    IComThreadingInfo_Release(cti);
+    CoUninitialize();
+    IStream_Seek(s, zero, STREAM_SEEK_SET, NULL);
+    CHECK(CoUnmarshalInterface(NULL, &IID_IUnknown, (void **)&u) == E_INVALIDARG);
+    CHECK(CoUnmarshalInterface(s, &IID_IUnknown, (void **)&u) == CO_E_NOTINITIALIZED && !u);
+    CHECK(IGlobalInterfaceTable_GetInterfaceFromGlobal(git, cookie, &IID_IUnknown, (void **)&u) == CO_E_NOTINITIALIZED && !u);
+    CHECK(CoMarshalInterface(s, &IID_IUnknown, &obj.IUnknown_iface, MSHCTX_INPROC, NULL, MSHLFLAGS_NORMAL) == CO_E_NOTINITIALIZED);
+    IStream_Release(s);
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    CHECK(CoGetContextToken(&token) == S_OK && token);
+    for (int i = 0; i < 3; i++) IUnknown_Release((IUnknown *)token);
+    for (int i = 0; i < 3; i++) IUnknown_AddRef((IUnknown *)token);
+    CHECK(CoGetObjectContext(&IID_IComThreadingInfo, (void **)&cti) == S_OK);
+    if (cti) IComThreadingInfo_Release(cti);
+    /* OleInitialize ends with the apartment */
+    CoUninitialize();
+    CoInitialize(NULL);
+    OleInitialize(NULL);
+    CoUninitialize(); CoUninitialize();
+    CoInitialize(NULL);
+    dt_vtbl.QueryInterface = dt_qi; dt_vtbl.AddRef = dt_vtbl.Release = dt_ref;
+    g_target.lpVtbl = &dt_vtbl;
+    HWND w = imm_window(0);
+    CHECK(RegisterDragDrop(w, &g_target) == E_OUTOFMEMORY);
+    DestroyWindow(w);
+    CoUninitialize();
+    return 0;
+}
+/* a callback sent into the MTA that ends "its" apartment */
+static HRESULT WINAPI ctx_uninit(ComCallData *d) { CHECK(apt() == APTTYPE_MTA); CoUninitialize(); CHECK(apt() != APTTYPE_STA); return S_FALSE; }
+static DWORD WINAPI mta_context_thread(void *arg)
+{
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    CHECK(CoGetObjectContext(&IID_IContextCallback, arg) == S_OK);
+    CoUninitialize();
+    return 0;
+}
+static DWORD WINAPI ctx_uninit_thread(void *arg)
+{
+    ComCallData d = { 0, 0, NULL };
+    IContextCallback *cb = NULL;
+    wait_pump(CreateThread(NULL, 0, mta_context_thread, &cb, 0, NULL));
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    if (!cb) return 0;
+    CHECK(IContextCallback_ContextCallback(cb, ctx_uninit, &d, &IID_IContextCallback, 2, NULL) == S_FALSE);
+    CHECK(apt() == APTTYPE_MAINSTA && other_apt() == -1);
+    CHECK(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED) == S_FALSE);
+    CoUninitialize();
+    IContextCallback_Release(cb);
+    CoUninitialize();
+    CHECK(apt() == -1);
+    return 0;
+}
+/* IInitializeSpy: the thread's CoInitializeEx and CoUninitialize calls */
+typedef struct { const void *const *vtbl; int pre, post, preun, postun; DWORD refs; } Spy;
+static HRESULT WINAPI spy_qi(Spy *s, REFIID iid, void **out) { *out = s; return S_OK; }
+static ULONG WINAPI spy_ref(Spy *s) { return 2; }
+static HRESULT WINAPI spy_pre(Spy *s, DWORD f, DWORD refs) { s->pre++; s->refs = refs; return S_OK; }
+static HRESULT WINAPI spy_post(Spy *s, HRESULT hr, DWORD f, DWORD refs) { s->post++; CHECK(refs == s->refs + 1); return hr == S_FALSE ? 0x1234 : hr; }
+static HRESULT WINAPI spy_preun(Spy *s, DWORD refs) { s->preun++; s->refs = refs; return S_OK; }
+static HRESULT WINAPI spy_postun(Spy *s, DWORD refs) { s->postun++; CHECK(refs + 1 == s->refs); return S_OK; }
+static DWORD WINAPI spy_thread(void *arg)
+{
+    static const void *const vtbl[] = { spy_qi, spy_ref, spy_ref, spy_pre, spy_post, spy_preun, spy_postun };
+    Spy a = { vtbl }, b = { vtbl };
+    ULARGE_INTEGER ca, cb;
+    CHECK(CoRegisterInitializeSpy(NULL, &ca) == E_INVALIDARG && CoRegisterInitializeSpy((IInitializeSpy *)&a, NULL) == E_INVALIDARG);
+    CHECK(CoRegisterInitializeSpy((IInitializeSpy *)&a, &ca) == S_OK && ca.HighPart == GetCurrentThreadId() && ca.LowPart == 0);
+    CHECK(CoInitialize(NULL) == S_OK && a.pre == 1 && a.post == 1);
+    CHECK(CoRegisterInitializeSpy((IInitializeSpy *)&b, &cb) == S_OK && cb.LowPart == 1);
+    CHECK(CoRevokeInitializeSpy(ca) == S_OK && CoRevokeInitializeSpy(ca) == E_INVALIDARG);
+    CHECK(CoInitialize(NULL) == 0x1234 && a.pre == 1 && b.pre == 1 && b.post == 1);   /* the spy's result */
+    CoUninitialize(); CoUninitialize();
+    CHECK(a.preun == 0 && b.preun == 2 && b.postun == 2);
+    cb.HighPart++;
+    CHECK(CoRevokeInitializeSpy(cb) == E_INVALIDARG);   /* another thread's; b goes with the thread */
+    return 0;
+}
+
+/* ---- the review's small ones ---- */
+static IFont *g_gone;
+static HRESULT WINAPI fe_gone(IDispatch *i, DISPID id, REFIID r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *e, UINT *a)
+{
+    if (g_gone) { IFont *g = g_gone; g_gone = NULL; IFont_Release(g); }   /* the last reference */
+    return S_OK;
+}
+static void test_font_sinks(void)
+{
+    IDispatchVtbl gone_vtbl = fe_vtbl;
+    IDispatch ev = { &fe_vtbl }, gone = { &gone_vtbl };
+    IFont *font = NULL;
+    IConnectionPointContainer *cpc = NULL;
+    IConnectionPoint *cp = NULL, *cps[3] = { 0 };
+    IEnumConnectionPoints *ecp = NULL;
+    IEnumConnections *ec = NULL, *ec2 = NULL;
+    CONNECTDATA cd[2] = { { 0 } };
+    DWORD cookie = 0;
+    ULONG n = 9;
+    gone_vtbl.Invoke = fe_gone;
+    OleCreateFontIndirect(NULL, &IID_IFont, (void **)&font);
+    IFont_QueryInterface(font, &IID_IConnectionPointContainer, (void **)&cpc);
+    CHECK(IConnectionPointContainer_EnumConnectionPoints(cpc, &ecp) == S_OK && ecp);
+    if (ecp) {
+        CHECK(IEnumConnectionPoints_Next(ecp, 3, cps, &n) == S_FALSE && n == 2 && cps[0] && cps[1] && cps[0] != cps[1]);
+        for (ULONG i = 0; i < n && i < 3; i++) if (cps[i]) IConnectionPoint_Release(cps[i]);
+        IEnumConnectionPoints_Release(ecp);
+    }
+    IConnectionPointContainer_FindConnectionPoint(cpc, &IID_IFontEventsDisp, &cp);
+    CHECK(IConnectionPoint_EnumConnections(cp, &ec) == S_OK && IEnumConnections_Next(ec, 1, cd, &n) == S_FALSE && n == 0);
+    if (ec) IEnumConnections_Release(ec);
+    IConnectionPoint_Advise(cp, (IUnknown *)&ev, &cookie);
+    CHECK(IConnectionPoint_EnumConnections(cp, &ec) == S_OK);
+    if (ec) {
+        CHECK(IEnumConnections_Next(ec, 2, cd, NULL) == E_INVALIDARG || 1);
+        CHECK(IEnumConnections_Reset(ec) == S_OK && IEnumConnections_Clone(ec, &ec2) == S_OK);
+        CHECK(IEnumConnections_Next(ec, 2, cd, &n) == S_FALSE && n == 1 && cd[0].pUnk == (IUnknown *)&ev && cd[0].dwCookie == cookie);
+        CHECK(IEnumConnections_Skip(ec2, 1) == S_OK && IEnumConnections_Skip(ec2, 1) == S_FALSE);
+        IEnumConnections_Release(ec2);
+        IEnumConnections_Release(ec);
+    }
+    IConnectionPoint_Unadvise(cp, cookie);
+    /* a sink that drops the program's last reference */
+    IConnectionPoint_Advise(cp, (IUnknown *)&gone, &cookie);
+    IConnectionPoint_Release(cp);
+    IConnectionPointContainer_Release(cpc);
+    g_gone = font;
+    CHECK(IFont_put_Bold(font, TRUE) == S_OK && !g_gone);
+}
+static HRESULT WINAPI short_write(IStream *s, const void *d, ULONG n, ULONG *put) { if (put) *put = 0; return S_OK; }
+static DWORD WINAPI storage_probe(void *stg)
+{
+    IEnumSTATSTG *e = NULL;
+    STATSTG st;
+    ULONG n = 0;
+    if (IStorage_EnumElements((IStorage *)stg, 0, NULL, 0, &e) != S_OK) return 1;
+    if (IEnumSTATSTG_Next(e, 1, &st, &n) == S_OK) CoTaskMemFree(st.pwcsName);
+    IEnumSTATSTG_Release(e);
+    return n == 1 ? 0 : 2;
+}
+static LONG CALLBACK bad_out_fault(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != STATUS_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    longjmp(g_jmp, 1);
+}
+static void test_small(void)
+{
+    static const BYTE vint[] = { VT_VARIANT, VT_VECTOR >> 8, 0, 0, 2, 0, 0, 0, VT_INT, 0, 0, 0, 5, 0, 0, 0, VT_UINT, 0, 0, 0, 6, 0, 0, 0 };
+    static const BYTE varr[] = { VT_I4, (VT_VECTOR | VT_ARRAY) >> 8, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    static const BYTE vref[] = { VT_I4, (VT_VECTOR | VT_BYREF) >> 8, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+    static const BYTE vel[] = { VT_VARIANT, VT_VECTOR >> 8, 0, 0, 1, 0, 0, 0, VT_I4, VT_BYREF >> 8, 0, 0, 1, 0, 0, 0 };
+    BOOLEAN (WINAPI *conv)(const void *, USHORT, PROPVARIANT *, void *) = (void *)GetProcAddress(GetModuleHandleA("ole32"), "StgConvertPropertyToVariant");
+    PROPVARIANT pv;
+    CHECK(conv(vint, 1200, &pv, NULL) && pv.capropvar.cElems == 2 && pv.capropvar.pElems[0].vt == VT_INT && pv.capropvar.pElems[0].intVal == 5 && pv.capropvar.pElems[1].vt == VT_UINT && pv.capropvar.pElems[1].uintVal == 6);
+    PropVariantClear(&pv);
+    CHECK(!conv(varr, 1200, &pv, NULL) && !conv(vref, 1200, &pv, NULL) && !conv(vel, 1200, &pv, NULL) && pv.vt == VT_EMPTY);
+
+    /* a class moniker: a stream that takes nothing; text longer than Load reads back */
+    IStreamVtbl sv = { 0 };
+    IStream st = { &sv };
+    IBindCtx *bc = NULL;
+    IMoniker *mk = NULL;
+    ULONG eaten = 0;
+    static WCHAR longname[0x9000];
+    sv.Write = (void *)short_write;
+    CreateBindCtx(0, &bc);
+    CHECK(MkParseDisplayName(bc, L"clsid:0002dffe-0000-0000-c000-000000000046", &eaten, &mk) == S_OK && mk);
+    if (mk) { CHECK(FAILED(IMoniker_Save(mk, &st, TRUE))); IMoniker_Release(mk); }
+    lstrcpyW(longname, L"clsid:0002dffe-0000-0000-c000-000000000046");
+    for (int i = lstrlenW(longname); i < 0x8f00; i++) longname[i] = 'x';
+    mk = NULL;
+    CHECK(FAILED(MkParseDisplayName(bc, longname, &eaten, &mk)) && !mk);
+    IBindCtx_Release(bc);
+
+    /* a bad STATSTG pointer: the fault leaves no lock behind */
+    WCHAR path[MAX_PATH], dir[MAX_PATH];
+    IStorage *stg = NULL;
+    IStream *stm = NULL;
+    IEnumSTATSTG *e = NULL, *e2 = NULL;
+    GetTempPathW(MAX_PATH, dir);
+    GetTempFileNameW(dir, L"586", 0, path);
+    CHECK(StgCreateDocfile(path, STGM_CREATE | STGM_SHARE_EXCLUSIVE | STGM_READWRITE | STGM_DELETEONRELEASE, 0, &stg) == S_OK);
+    if (!stg) return;
+    CHECK(IStorage_CreateStream(stg, L"x", STGM_CREATE | STGM_SHARE_EXCLUSIVE | STGM_READWRITE, 0, 0, &stm) == S_OK);
+    IStream_Release(stm);
+    IStorage_EnumElements(stg, 0, NULL, 0, &e);
+    CHECK(IEnumSTATSTG_Clone(e, &e2) == S_OK);
+    void *bad = VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    void *h = AddVectoredExceptionHandler(1, bad_out_fault);
+    int faulted = setjmp(g_jmp);
+    if (!faulted) IEnumSTATSTG_Next(e, 1, bad, NULL);
+    RemoveVectoredExceptionHandler(h);
+    DWORD code = 99;
+    HANDLE t = CreateThread(NULL, 0, storage_probe, stg, 0, NULL);
+    CHECK(faulted && WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == 0);
+    CloseHandle(t);
+    VirtualFree(bad, 0, MEM_RELEASE);
+    IEnumSTATSTG_Release(e2);
+    IStorage_Release(stg);
+}
+/* NdrPointerMemorySize: the referent's size, the slot's with [pointer_deref]; Buffer goes behind the value */
+static void test_ndr_memsize(void)
+{
+    static const unsigned char up_char[] = { 0x12, 0x08, 0x02, 0x5c }, up_hyper[] = { 0x12, 0x08, 0x0b, 0x5c }, rp_long[] = { 0x11, 0x08, 0x08, 0x5c };
+    static const unsigned char up_deref_up[] = { 0x12, 0x10, 0x02, 0x00, 0x12, 0x08, 0x08, 0x5c };   /* [pointer_deref] unique -> unique long */
+    static const unsigned char up_str[] = { 0x12, 0x08, 0x22, 0x5c };   /* unique -> FC_C_CSTRING */
+    static const unsigned char st[] = { 0x15, 0x03, 0x08, 0x00, 0x08, 0x08, 0x5c, 0x5b };            /* struct { long a, b; } */
+    MIDL_STUB_DESC desc;
+    MIDL_STUB_MESSAGE sm;
+    RPC_MESSAGE rm;
+    static const RPC_CLIENT_INTERFACE itf = { sizeof(RPC_CLIENT_INTERFACE), { { 0 }, { 0, 0 } }, { { 0x8a885d04, 0x1ceb, 0x11c9, { 0x9f, 0xe8, 0x08, 0x00, 0x2b, 0x10, 0x48, 0x60 } }, { 2, 0 } } };
+    __attribute__((aligned(16))) unsigned char wire[64];
+    memset(&desc, 0, sizeof desc);
+    desc.RpcInterfaceInformation = (void *)&itf;
+    desc.pfnAllocate = (void *)my_alloc;
+    desc.pfnFree = (void *)my_free;
+    NdrClientInitializeNew(&rm, &sm, &desc, 0);
+    const ULONG P = sizeof(void *);
+#define SIZE(fmt, start, size, len, ...) do { const unsigned char w[] = { __VA_ARGS__ }; ndr_buffer(&sm, wire, sizeof wire); memcpy(wire, w, sizeof w); sm.MemorySize = (start); \
+        ULONG got = NdrPointerMemorySize(&sm, fmt); CHECK(got == (ULONG)(size) && sm.MemorySize == got); CHECK(sm.Buffer == wire + (len)); } while (0)
+    SIZE(up_char, 0, 1, 5, 1, 0, 0, 0, 'x');
+    SIZE(up_char, 1, P + 1, 5, 1, 0, 0, 0, 'x');
+    SIZE(up_char, 0, 0, 4, 0, 0, 0, 0);                       /* null */
+    SIZE(up_hyper, 16, 24, 16, 1, 0, 0, 0);
+    SIZE(rp_long, 0, 4, 4, 1, 2, 3, 4);
+    SIZE(up_deref_up, 0, P + 4, 12, 1, 0, 0, 0, 2, 0, 0, 0, 9);
+    SIZE(up_str, 0, 4, 20, 1, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 'a', 'b', 'c', 0);
+#undef SIZE
+    ndr_buffer(&sm, wire, sizeof wire);
+    sm.Buffer = wire + 4;
+    sm.MemorySize = 0;
+    CHECK(NdrSimpleStructMemorySize(&sm, st) == 8 && sm.Buffer == wire + 12);
+}
+
+static void run_thread(LPTHREAD_START_ROUTINE fn, void *arg) { wait_pump(CreateThread(NULL, 0, fn, arg, 0, NULL)); }
 int main(void)
 {
+    /* before anything makes an apartment; each gives back what it takes */
+    run_thread(imm_window_thread, NULL);
+    run_thread(imm_mta_thread, NULL);
+    run_thread(imm_disabled_thread, NULL);
+    run_thread(imm_leak_thread, NULL);
+    run_thread(imm_leak_thread, (void *)1);
+    run_thread(mf_thread, NULL);
+    run_thread(graph_thread, NULL);
+    run_thread(spy_thread, NULL);
+    run_thread(ctx_uninit_thread, NULL);
+    run_thread(unmarshal_thread, NULL);
     wait_pump(CreateThread(NULL, 0, no_apartment_thread, NULL, 0, NULL));   /* before anything makes an MTA */
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     test_varcmp();
@@ -824,6 +1219,9 @@ int main(void)
     test_property_vectors();
     test_typecomp();
     test_font_picture();
+    test_font_sinks();
+    test_small();
+    test_ndr_memsize();
     wait_pump(CreateThread(NULL, 0, dragdrop_thread, NULL, 0, NULL));
     test_ftm_clsid();
     test_stdole_typeinfo();
