@@ -5759,6 +5759,7 @@ void remove_tree_under_repo(const ustr &dir)
         while ((de = readdir(d))) {
             if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
             ustr child = dir + u"\\" + utf8_to_u16(de->d_name);
+            if (strchr(de->d_name, '\\') || child.back() == u'.' || child.back() == u' ') continue;   /* as a Win32 path: elsewhere */
             char *uc = tt_win_to_unix(u8(child).c_str());
             struct stat st;
             if (uc && !lstat(uc, &st)) {

@@ -1184,7 +1184,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
             DIR *d = opendir(o->u.file.path);
             if (!d) return io->Status = ST_NOT_A_DIRECTORY;
             extern bool tt_dir_case_alias(const char *dir, const struct dirent *e);   /* file_path.cpp: windows/syswow64 */
-            for (struct dirent *e; (e = readdir(d));) if (wild_match(c.mask, e->d_name) && !tt_dir_case_alias(o->u.file.path, e)) c.names.push_back(e->d_name);
+            for (struct dirent *e; (e = readdir(d));) if (!strchr(e->d_name, '\\') /* no Windows name */ && wild_match(c.mask, e->d_name) && !tt_dir_case_alias(o->u.file.path, e)) c.names.push_back(e->d_name);
             closedir(d);
         }
         dir_sort(c.names);

@@ -194,10 +194,15 @@ int tt_utf8_to_utf16(const char *s, int slen, WCHAR *out, int outlen)
     int n = 0;
     while (p < e) {
         uint32_t c = *p++;
-        if (c >= 0xC0 && c < 0xE0 && p < e) c = ((c & 0x1F) << 6) | (*p++ & 0x3F);
-        else if (c >= 0xE0 && c < 0xF0 && p + 1 < e) { c = ((c & 0x0F) << 12) | ((p[0] & 0x3F) << 6) | (p[1] & 0x3F); p += 2; }
-        else if (c >= 0xF0 && p + 2 < e) { c = ((c & 0x07) << 18) | ((p[0] & 0x3F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F); p += 3; }
-        else if (c >= 0x80) c = 0xFFFD;
+        if (c >= 0x80) {   /* a broken sequence, an overlong one too, is U+FFFD: "..\xC0\xAF.." as a host name is no "../.." */
+            int more = c < 0xC0 ? 0 : c < 0xE0 ? 1 : c < 0xF0 ? 2 : c < 0xF8 ? 3 : 0;
+            uint32_t v = more == 1 ? c & 0x1F : more == 2 ? c & 0x0F : c & 0x07;
+            int i = 0;
+            for (; i < more && p + i < e && (p[i] & 0xC0) == 0x80; i++) v = (v << 6) | (p[i] & 0x3F);
+            static constexpr uint32_t least[] = { 0xFFFFFFFF, 0x80, 0x800, 0x10000 };
+            if (i == more && v >= least[more] && v <= 0x10FFFF) { c = v; p += more; }
+            else c = 0xFFFD;
+        }
         if (c >= 0x10000) {
             if (out) { if (n + 2 > outlen) return -1; out[n] = 0xD800 + ((c - 0x10000) >> 10); out[n + 1] = 0xDC00 + ((c - 0x10000) & 0x3FF); }
             n += 2;
