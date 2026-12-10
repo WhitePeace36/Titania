@@ -79,6 +79,14 @@ struct IPersistStream_ : tt::IUnknown {
     virtual HRESULT WINAPI GetSizeMax(uint64_t *size) = 0;
 };
 
+struct IPropertyStore_sl : tt::IUnknown {
+    virtual HRESULT WINAPI GetCount(DWORD *cProps) = 0;
+    virtual HRESULT WINAPI GetAt(DWORD iProp, void *pkey) = 0;
+    virtual HRESULT WINAPI GetValue(const void *key, void *pv) = 0;
+    virtual HRESULT WINAPI SetValue(const void *key, const void *pv) = 0;
+    virtual HRESULT WINAPI Commit() = 0;
+};
+
 } // namespace tt_shelllink_com
 
 struct IShellLinkDataList_ : tt::IUnknown {
@@ -99,6 +107,7 @@ TT_GUID(IID_IPersist_, 0x0000010C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00,
 TT_GUID(IID_IPersistFile_, 0x0000010B, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IShellLinkDataList_, 0x45e2b4ae, 0xb1c3, 0x11d0, 0xb9, 0x2f, 0x00, 0xa0, 0xc9, 0x03, 0x12, 0xe1);
 TT_GUID(IID_IPersistStream_, 0x00000109, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IPropertyStore_, 0x886d8eeb, 0x8cf2, 0x4446, 0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99);
 
 #define HR_WIN32(e) ((HRESULT)(0x80070000u | ((e) & 0xFFFF)))
 #define SLGP_RAWPATH 0x4
@@ -231,6 +240,14 @@ struct PersistStream final : TearOff<IPersistStream_> {
     HRESULT WINAPI GetSizeMax(uint64_t *size) override;
 };
 
+struct PropStore final : TearOff<IPropertyStore_sl> {
+    HRESULT WINAPI GetCount(DWORD *cProps) override;
+    HRESULT WINAPI GetAt(DWORD iProp, void *pkey) override;
+    HRESULT WINAPI GetValue(const void *key, void *pv) override;
+    HRESULT WINAPI SetValue(const void *key, const void *pv) override;
+    HRESULT WINAPI Commit() override;
+};
+
 class ShellLink final : public tt::Com<ShellLink, IShellLinkW_> {
 public:
     tt_lnk l;
@@ -241,19 +258,48 @@ public:
     PersistFile pf;
     PersistStream ps;
     DataList dl;
+    PropStore props;
+    IPropertyStore_sl *inner_props = nullptr;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 
-    ShellLink() { a.o = this; pf.o = this; ps.o = this; dl.o = this; }
+    ShellLink() { a.o = this; pf.o = this; ps.o = this; dl.o = this; props.o = this; }
+    ~ShellLink()
+    {
+        IPropertyStore_sl *p = __atomic_exchange_n(&inner_props, nullptr, __ATOMIC_ACQ_REL);
+        if (p) p->Release();
+        pthread_mutex_destroy(&lock);
+    }
+
+    IPropertyStore_sl *ensure_prop_store()
+    {
+        IPropertyStore_sl *p = __atomic_load_n(&inner_props, __ATOMIC_ACQUIRE);
+        if (p) return p;
+        auto fn = (HRESULT (WINAPI *)(const GUID *, void **))tt_builtin_lookup("propsys", "PSCreateMemoryPropertyStore");
+        if (!fn) return nullptr;
+        void *pv = nullptr;
+        if (fn(&IID_IPropertyStore_, &pv) < 0 || !pv) return nullptr;
+        auto *fresh = static_cast<IPropertyStore_sl *>(pv);
+        IPropertyStore_sl *expected = nullptr;
+        if (__atomic_compare_exchange_n(&inner_props, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return fresh;
+        fresh->Release();
+        return expected;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(*piid))) return E_INVALIDARG;
+        GUID id = *piid;
         void *r = nullptr;
-        if (iid == IID_IUnknown || iid == IID_IShellLinkW_) r = static_cast<IShellLinkW_ *>(this);
-        else if (iid == IID_IShellLinkA_) r = static_cast<IShellLinkA_ *>(&a);
-        else if (iid == IID_IPersistFile_ || iid == IID_IPersist_) r = static_cast<IPersistFile_ *>(&pf);
-        else if (iid == IID_IPersistStream_) r = static_cast<IPersistStream_ *>(&ps);
-        else if (iid == IID_IShellLinkDataList_) r = static_cast<IShellLinkDataList_ *>(&dl);
+        if (id == IID_IUnknown || id == IID_IShellLinkW_) r = static_cast<IShellLinkW_ *>(this);
+        else if (id == IID_IShellLinkA_) r = static_cast<IShellLinkA_ *>(&a);
+        else if (id == IID_IPersistFile_ || id == IID_IPersist_) r = static_cast<IPersistFile_ *>(&pf);
+        else if (id == IID_IPersistStream_) r = static_cast<IPersistStream_ *>(&ps);
+        else if (id == IID_IShellLinkDataList_) r = static_cast<IShellLinkDataList_ *>(&dl);
+        else if (id == IID_IPropertyStore_) r = static_cast<IPropertyStore_sl *>(&props);
         *out = r;
         if (!r) return E_NOINTERFACE;
         AddRef();
@@ -686,6 +732,41 @@ HRESULT WINAPI PersistStream::GetSizeMax(uint64_t *size)
     if (!size) return E_POINTER;
     *size = o->image().size();
     return S_OK;
+}
+
+HRESULT WINAPI PropStore::GetCount(DWORD *cProps)
+{
+    IPropertyStore_sl *p = o->ensure_prop_store();
+    if (!p) return E_OUTOFMEMORY;
+    return p->GetCount(cProps);
+}
+HRESULT WINAPI PropStore::GetAt(DWORD iProp, void *pkey)
+{
+    IPropertyStore_sl *p = o->ensure_prop_store();
+    if (!p) return E_OUTOFMEMORY;
+    return p->GetAt(iProp, pkey);
+}
+HRESULT WINAPI PropStore::GetValue(const void *key, void *pv)
+{
+    IPropertyStore_sl *p = o->ensure_prop_store();
+    if (!p) return E_OUTOFMEMORY;
+    return p->GetValue(key, pv);
+}
+HRESULT WINAPI PropStore::SetValue(const void *key, const void *pv)
+{
+    IPropertyStore_sl *p = o->ensure_prop_store();
+    if (!p) return E_OUTOFMEMORY;
+    HRESULT hr = p->SetValue(key, pv);
+    if (hr >= 0) { tt::ScopedLock g(o->lock); o->dirty = true; }
+    return hr;
+}
+HRESULT WINAPI PropStore::Commit()
+{
+    IPropertyStore_sl *p = o->ensure_prop_store();
+    if (!p) return E_OUTOFMEMORY;
+    HRESULT hr = p->Commit();
+    if (hr >= 0) { tt::ScopedLock g(o->lock); o->dirty = true; }
+    return hr;
 }
 
 HRESULT create_shelllink(const GUID &iid, void **out)
