@@ -717,7 +717,7 @@ class XmlReaderObj final : public tt::Com<XmlReaderObj, IXmlReader_> {
         if (ent == u"apos") { out.push_back('\''); return S_OK; }
         if (!ent.empty() && ent[0] == '#') {
             uint32_t code = 0;
-            if (ent.size() >= 2 && (ent[1] == 'x' || ent[1] == 'X')) {
+            if (ent.size() >= 2 && ent[1] == 'x') {
                 if (ent.size() == 2) return WC_E_HEXDIGIT_;
                 for (size_t i = 2; i < ent.size(); i++) {
                     char16_t h = ent[i];

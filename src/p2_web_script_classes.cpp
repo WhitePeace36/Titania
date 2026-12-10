@@ -319,7 +319,8 @@ static inline bool probe_qi_args(const GUID &iid, void **out, HRESULT *fail_hr)
         return false;
     }
     *out = nullptr;
-    if (!tt_mem_readable(&iid, sizeof(GUID))) {
+    const GUID *p = tt_refiid_ptr(iid);
+    if (!p || !tt_mem_readable(p, sizeof(GUID))) {
         *fail_hr = E_INVALIDARG;
         return false;
     }
@@ -562,7 +563,7 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p) return E_INVALIDARG;
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
         if (*p == IID_IUnknown || *p == IID_ITypeInfo_) {
             AddRef();
             *out = static_cast<ITypeInfo *>(this);
@@ -5021,8 +5022,19 @@ static constexpr HRESULT TYPE_E_BADMODULEKIND_   = (HRESULT)0x800288BD;
 static constexpr HRESULT TYPE_E_TYPEMISMATCH_    = (HRESULT)0x80028CA0;
 static constexpr HRESULT SCRIPT_E_RECORDED_      = (HRESULT)0x86664004;
 TT_GUID(IID_NULL_, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+TT_GUID(IID_TT_ScriptDispatchInternal_, 0x7A441A02, 0x9931, 0x4410, 0x81, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x89);
 static inline bool SUCCEEDED(HRESULT hr) { return hr >= 0; }
 static inline bool FAILED(HRESULT hr) { return hr < 0; }
+static inline bool double_fits_i4(double v)
+{
+    return v >= (double)INT32_MIN && v <= (double)INT32_MAX && v == (double)(LONG)v;
+}
+static thread_local int g_script_call_depth = 0;
+struct ScriptDepthGuard {
+    bool ok;
+    ScriptDepthGuard() : ok(g_script_call_depth < 64) { if (ok) g_script_call_depth++; }
+    ~ScriptDepthGuard() { if (ok) g_script_call_depth--; }
+};
 
 static inline std::u16string script_ascii_lower(const std::u16string &s)
 {
@@ -5072,7 +5084,7 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p) return E_INVALIDARG;
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
         if (*p == IID_IUnknown || *p == IID_IActiveScriptError_) {
             AddRef();
             *out = static_cast<IActiveScriptError_ *>(this);
@@ -5148,7 +5160,7 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p) return E_INVALIDARG;
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
         if (*p == IID_IUnknown || *p == IID_ITypeInfo_) {
             AddRef();
             *out = static_cast<ITypeInfo *>(this);
@@ -5198,12 +5210,16 @@ public:
     HRESULT WINAPI GetImplTypeFlags(UINT, INT *) override { return TYPE_E_ELEMENTNOTFOUND_; }
     HRESULT WINAPI GetIDsOfNames(WCHAR **names, UINT cNames, MEMBERID *memids) override
     {
-        if (!names || !memids || cNames == 0 || !tt_mem_readable(names, sizeof(void *)) || !tt_mem_writable(memids, sizeof(MEMBERID) * cNames))
+        if (!names || !memids || cNames == 0) return E_INVALIDARG;
+        size_t nb = 0, ib = 0;
+        if (!tt::checked_mul((size_t)cNames, sizeof(WCHAR *), &nb) || !tt_mem_readable(names, nb) ||
+            !tt::checked_mul((size_t)cNames, sizeof(MEMBERID), &ib) || !tt_mem_writable(memids, ib))
             return E_INVALIDARG;
+        for (UINT i = 0; i < cNames; i++) memids[i] = -1;
         std::u16string nm;
         if (!safe_read_wstr(names[0], &nm, false)) return E_INVALIDARG;
         int idx = find_dispatch_method(nm);
-        if (idx < 0) { memids[0] = -1; return DISP_E_UNKNOWNNAME; }
+        if (idx < 0) return DISP_E_UNKNOWNNAME;
         memids[0] = (MEMBERID)(0x60000000 + idx);
         return S_OK;
     }
@@ -5240,7 +5256,7 @@ public:
         return E_NOTIMPL;
     }
     void WINAPI ReleaseTypeAttr(TYPEATTR *a) override { delete a; }
-    void WINAPI ReleaseFuncDesc(FUNCDESC *f) override { delete[] f->lprgelemdescParam; delete f; }
+    void WINAPI ReleaseFuncDesc(FUNCDESC *f) override { if (!f) return; delete[] f->lprgelemdescParam; delete f; }
     void WINAPI ReleaseVarDesc(VARDESC *v) override { delete v; }
 };
 
@@ -5337,7 +5353,7 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p) return E_INVALIDARG;
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
         if (*p == IID_IUnknown || *p == IID_ITypeInfo_) {
             AddRef();
             *out = static_cast<ITypeInfo *>(this);
@@ -5457,9 +5473,12 @@ public:
     }
     HRESULT WINAPI GetIDsOfNames(WCHAR **names, UINT cNames, MEMBERID *memids) override
     {
-        if (!names || !memids || cNames == 0 || !tt_mem_readable(names, sizeof(void *)) ||
-            !tt_mem_writable(memids, sizeof(MEMBERID) * cNames))
+        if (!names || !memids || cNames == 0) return E_INVALIDARG;
+        size_t nb = 0, ib = 0;
+        if (!tt::checked_mul((size_t)cNames, sizeof(WCHAR *), &nb) || !tt_mem_readable(names, nb) ||
+            !tt::checked_mul((size_t)cNames, sizeof(MEMBERID), &ib) || !tt_mem_writable(memids, ib))
             return E_INVALIDARG;
+        for (UINT i = 0; i < cNames; i++) memids[i] = -1;
         std::u16string nm;
         if (!safe_read_wstr(names[0], &nm, false)) return E_INVALIDARG;
         for (const auto &v : vars_) {
@@ -5470,7 +5489,6 @@ public:
         }
         int dm = DispatchBaseTypeInfoObj::find_dispatch_method(nm);
         if (dm >= 0) { memids[0] = (MEMBERID)(0x60000000 + dm); return S_OK; }
-        memids[0] = -1;
         return DISP_E_UNKNOWNNAME;
     }
     HRESULT WINAPI Invoke(void *, MEMBERID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return E_NOTIMPL; }
@@ -5538,7 +5556,7 @@ public:
         return E_NOTIMPL;
     }
     void WINAPI ReleaseTypeAttr(TYPEATTR *a) override { delete a; }
-    void WINAPI ReleaseFuncDesc(FUNCDESC *f) override { delete[] f->lprgelemdescParam; delete f; }
+    void WINAPI ReleaseFuncDesc(FUNCDESC *f) override { if (!f) return; delete[] f->lprgelemdescParam; delete f; }
     void WINAPI ReleaseVarDesc(VARDESC *v) override { delete v; }
 };
 
@@ -5728,10 +5746,15 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p) return E_INVALIDARG;
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
         if (*p == IID_IUnknown || *p == IID_IDispatch_ || *p == IID_IDispatchEx_) {
             AddRef();
             *out = static_cast<IDispatchEx_ *>(this);
+            return S_OK;
+        }
+        if (*p == IID_TT_ScriptDispatchInternal_) {
+            AddRef();
+            *out = static_cast<ScriptDispatchObj *>(this);
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -5857,30 +5880,41 @@ public:
         if (is_closed()) return E_UNEXPECTED_;
 
         if (id == 0 /* DISPID_VALUE */) {
+            ScriptDepthGuard dg;
+            if (!dg.ok) return E_FAIL;
             if (wFlags & DISPATCH_METHOD_) {
                 if (is_builtin_math_max_) {
                     double best = -1e308;
                     bool any = false;
                     if (pdp && tt_mem_readable(pdp, sizeof(DISPPARAMS)) && pdp->cArgs > 0 && pdp->rgvarg) {
-                        for (UINT i = 0; i < pdp->cArgs; i++) {
-                            VARIANT tmp;
-                            tt_VariantInit(&tmp);
-                            auto vct = lookup_fn<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, USHORT, VARTYPE)>("oleaut32", "VariantChangeType");
-                            if (vct && SUCCEEDED(vct(&tmp, &pdp->rgvarg[i], 0, VT_R8))) {
-                                if (!any || tmp.dblVal > best) { best = tmp.dblVal; any = true; }
+                        size_t abytes = 0;
+                        if (tt::checked_mul((size_t)pdp->cArgs, sizeof(VARIANT), &abytes) &&
+                            tt_mem_readable(pdp->rgvarg, abytes)) {
+                            auto vct = lookup_fn<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, USHORT, VARTYPE)>(
+                                "oleaut32", "VariantChangeType");
+                            if (vct) {
+                                for (UINT i = 0; i < pdp->cArgs; i++) {
+                                    VARIANT tmp;
+                                    tt_VariantInit(&tmp);
+                                    if (SUCCEEDED(vct(&tmp, &pdp->rgvarg[i], 0, VT_R8))) {
+                                        if (!any || tmp.dblVal > best) { best = tmp.dblVal; any = true; }
+                                    }
+                                }
                             }
                         }
                     }
                     if (pvarRes && any) {
-                        if (best == (double)(LONG)best) { pvarRes->vt = VT_I4; pvarRes->lVal = (LONG)best; }
+                        if (double_fits_i4(best)) { pvarRes->vt = VT_I4; pvarRes->lVal = (LONG)best; }
                         else { pvarRes->vt = VT_R8; pvarRes->dblVal = best; }
                     }
                     return S_OK;
                 }
                 std::u16string body;
+                std::vector<std::u16string> params;
                 bool is_expr = false;
                 pthread_mutex_lock(&mu_);
                 body = proc_body_;
+                params = proc_params_;
                 is_expr = proc_is_expr_;
                 pthread_mutex_unlock(&mu_);
                 ComBox<IActiveScriptSite_> site_ref;
@@ -5892,7 +5926,22 @@ public:
                 if (site_ref) site_ref->ptr->OnEnterScript();
                 HRESULT hr = S_OK;
                 if (!body.empty()) {
-                    hr = script_eval_block(this, state_, body, is_expr, pvarRes, 0);
+                    auto *frame = new ScriptDispatchObj(state_, u"CallFrame");
+                    if (!params.empty() && pdp && tt_mem_readable(pdp, sizeof(DISPPARAMS)) &&
+                        pdp->cArgs > 0 && pdp->rgvarg) {
+                        size_t abytes = 0;
+                        if (tt::checked_mul((size_t)pdp->cArgs, sizeof(VARIANT), &abytes) &&
+                            tt_mem_readable(pdp->rgvarg, abytes)) {
+                            size_t nbind = params.size() < pdp->cArgs ? params.size() : (size_t)pdp->cArgs;
+                            for (size_t k = 0; k < nbind; k++) {
+                                /* COM DISPPARAMS passes arguments in reverse order */
+                                frame->set_member(params[k], pdp->rgvarg[pdp->cArgs - 1 - k], true);
+                            }
+                        }
+                    }
+                    hr = script_eval_block(frame, state_, body, is_expr, pvarRes, 0);
+                    frame->clear_props();
+                    frame->Release();
                 }
                 if (site_ref) site_ref->ptr->OnLeaveScript();
                 return hr;
@@ -5954,15 +6003,22 @@ public:
         }
 
         VarBox vb;
+        bool is_func = false;
         pthread_mutex_lock(&mu_);
         int idx = find_id_locked(id);
-        if (idx >= 0) vb = props_[(size_t)idx].val;
+        if (idx >= 0) {
+            vb = props_[(size_t)idx].val;
+            is_func = props_[(size_t)idx].is_func;
+        }
         pthread_mutex_unlock(&mu_);
         if (!vb) return DISP_E_MEMBERNOTFOUND;
 
-        if ((wFlags & DISPATCH_METHOD_) && !(wFlags & DISPATCH_PROPERTYGET_)) {
+        if (pdp && !tt_mem_readable(pdp, sizeof(DISPPARAMS))) return E_INVALIDARG;
+        DISPPARAMS dp0 = {};
+        DISPPARAMS *use_dp = pdp ? pdp : &dp0;
+        if ((wFlags & DISPATCH_METHOD_) && (!(wFlags & DISPATCH_PROPERTYGET_) || is_func || use_dp->cArgs > 0)) {
             if (vb->v.vt == VT_DISPATCH && vb->v.pdispVal && probe_com_vtable(vb->v.pdispVal, 7))
-                return vb->v.pdispVal->Invoke(0, IID_NULL_, lcid, DISPATCH_METHOD_, pdp, pvarRes, pei, nullptr);
+                return vb->v.pdispVal->Invoke(0, IID_NULL_, lcid, DISPATCH_METHOD_, use_dp, pvarRes, pei, nullptr);
             return S_OK;
         }
         if (pvarRes) {
@@ -6273,6 +6329,7 @@ static HRESULT script_eval_expr(ScriptDispatchObj *scope, const std::shared_ptr<
         if (!wraps) break;
         t = script_trim(t.substr(1, t.size() - 2));
     }
+    if (t.empty()) return S_OK;
 
     /* Comma expression in JS: e1, e2 -> eval left-to-right, return last */
     if (!vbs) {
@@ -6452,10 +6509,11 @@ static HRESULT script_eval_expr(ScriptDispatchObj *scope, const std::shared_ptr<
                     tt_VariantInit(&pv);
                     if (SUCCEEDED(ctor.pdispVal->Invoke(pid, IID_NULL_, 0, DISPATCH_PROPERTYGET_, &dp, &pv, nullptr, nullptr)) &&
                         pv.vt == VT_DISPATCH && pv.pdispVal) {
-                        IDispatchEx_ *dex = nullptr;
-                        if (SUCCEEDED(pv.pdispVal->QueryInterface(IID_IDispatchEx_, (void **)&dex)) && dex) {
-                            inst->set_proto(static_cast<ScriptDispatchObj *>(dex));
-                            dex->Release();
+                        void *raw_proto = nullptr;
+                        if (SUCCEEDED(pv.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw_proto)) && raw_proto) {
+                            auto *sd_proto = static_cast<ScriptDispatchObj *>(raw_proto);
+                            inst->set_proto(sd_proto);
+                            sd_proto->Release();
                         }
                     }
                     tt_VariantClear(&pv);
@@ -6512,7 +6570,7 @@ static HRESULT script_eval_expr(ScriptDispatchObj *scope, const std::shared_ptr<
                     else if (op_ch == '-') r = ld.dblVal - rd.dblVal;
                     else if (op_ch == '*') r = ld.dblVal * rd.dblVal;
                     else if (op_ch == '/' && rd.dblVal != 0.0) r = ld.dblVal / rd.dblVal;
-                    if (lv.vt != VT_R8 && rv.vt != VT_R8 && r == (double)(LONG)r) { out->vt = VT_I4; out->lVal = (LONG)r; }
+                    if (lv.vt != VT_R8 && rv.vt != VT_R8 && double_fits_i4(r)) { out->vt = VT_I4; out->lVal = (LONG)r; }
                     else { out->vt = VT_R8; out->dblVal = r; }
                 }
             }
@@ -6634,6 +6692,8 @@ static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr
                                  const std::u16string &code, bool is_expr, VARIANT *out, int depth)
 {
     if (out) tt_VariantInit(out);
+    ScriptDepthGuard dg;
+    if (!dg.ok) return E_FAIL;
     if (depth > 16 || !scope) return S_OK;
     bool vbs = st && st->is_vbscript;
     if (is_expr) {
@@ -6875,6 +6935,7 @@ static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr
             i += 2;
             while (i + 1 < n && !(code[i] == '*' && code[i + 1] == '/')) i++;
             if (i + 1 < n) i += 2;
+            else i = n;
             continue;
         }
         /* Function declaration: function Name(params) { body } */
@@ -7050,7 +7111,8 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI GetInterfaceSafetyOptions(const GUID &riid, DWORD *supp, DWORD *en) override
         {
-            if (!tt_refiid_ptr(riid)) return E_INVALIDARG;
+            const GUID *p = tt_refiid_ptr(riid);
+            if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
             if (!supp || !en || !tt_mem_writable(supp, sizeof(DWORD)) || !tt_mem_writable(en, sizeof(DWORD)))
                 return E_POINTER;
             pthread_mutex_lock(&p_->mu_);
@@ -7061,7 +7123,8 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         }
         HRESULT WINAPI SetInterfaceSafetyOptions(const GUID &riid, DWORD mask, DWORD en) override
         {
-            if (!tt_refiid_ptr(riid)) return E_INVALIDARG;
+            const GUID *p = tt_refiid_ptr(riid);
+            if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
             if (mask & ~0xFu) return E_FAIL;
             pthread_mutex_lock(&p_->mu_);
             p_->safety_opts_ = (p_->safety_opts_ & ~mask) | (en & mask);
@@ -7277,7 +7340,7 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p) return E_INVALIDARG;
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
         if (*p == IID_IUnknown || *p == IID_IActiveScript_) {
             AddRef();
             *out = static_cast<IActiveScript_ *>(this);
@@ -7348,7 +7411,8 @@ public:
     {
         if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(void *))) return E_POINTER;
         *ppvObject = nullptr;
-        if (!tt_refiid_ptr(riid)) return E_INVALIDARG;
+        const GUID *p = tt_refiid_ptr(riid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
         ComBox<IActiveScriptSite_> s;
         pthread_mutex_lock(&rt_->mu);
         s = rt_->site;

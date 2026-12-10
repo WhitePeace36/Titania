@@ -2166,7 +2166,7 @@ static u16str mstask_tasks_dir()
     WCHAR win_dir[260] = {};
     auto pGwd = lookup_api<UINT (WINAPI *)(WCHAR *, UINT)>("kernel32", "GetWindowsDirectoryW");
     UINT n = pGwd ? pGwd(win_dir, 260) : 0;
-    u16str dir = n ? u16str((const char16_t *)win_dir, n) : u"C:\\Windows";
+    u16str dir = (n > 0 && n < 260) ? u16str((const char16_t *)win_dir, n) : u"C:\\Windows";
     if (!dir.empty() && dir.back() != u'\\') dir.push_back(u'\\');
     dir.append(u"Tasks");
     return dir;
@@ -2509,12 +2509,14 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
                 if (!probe_wstr(pszFileName, target) || target.empty()) return E_INVALIDARG;
                 if (mstask_file_exists(target)) return (HRESULT)0x80070050u /* ERROR_FILE_EXISTS */;
                 if (!mstask_write_job_file(target)) return E_FAIL;
-                tt::ScopedLock l(mstask_lock);
-                if (fRemember) owner_->rec_->cur_file = target;
-                owner_->rec_->dirty = false;
-                owner_->rec_->saved = true;
-                key = mstask_canonical_name(owner_->rec_->name);
-                if (!key.empty()) mstask_store[key] = owner_->rec_;
+                if (fRemember) {
+                    tt::ScopedLock l(mstask_lock);
+                    owner_->rec_->cur_file = target;
+                    owner_->rec_->dirty = false;
+                    owner_->rec_->saved = true;
+                    key = mstask_canonical_name(owner_->rec_->name);
+                    if (!key.empty()) mstask_store[key] = owner_->rec_;
+                }
                 return S_OK;
             }
             {
@@ -2553,7 +2555,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
-        if (!p) { *out = nullptr; return E_INVALIDARG; }
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
         if (*p == IID_IPersist_ || *p == IID_IPersistFile_) {
             AddRef();
             *out = static_cast<IPersistFile_ *>(&pf_);
@@ -2755,17 +2757,22 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
     HRESULT WINAPI Enum(IEnumWorkItems_ **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
-        std::vector<u16str> names;
+        struct SnapEntry { u16str key, name, cur_file; };
+        std::vector<SnapEntry> snap;
         {
             tt::ScopedLock l(mstask_lock);
-            for (auto it = mstask_store.begin(); it != mstask_store.end(); ) {
-                if (!it->second->cur_file.empty() && !mstask_file_exists(it->second->cur_file)) {
-                    it = mstask_store.erase(it);
-                } else {
-                    names.push_back(it->second->name);
-                    ++it;
-                }
-            }
+            snap.reserve(mstask_store.size());
+            for (const auto &kv : mstask_store)
+                snap.push_back({ kv.first, kv.second->name, kv.second->cur_file });
+        }
+        std::vector<u16str> names, stale;
+        for (const auto &e : snap) {
+            if (!e.cur_file.empty() && !mstask_file_exists(e.cur_file)) stale.push_back(e.key);
+            else names.push_back(e.name);
+        }
+        if (!stale.empty()) {
+            tt::ScopedLock l(mstask_lock);
+            for (const auto &k : stale) mstask_store.erase(k);
         }
         *pp = new MsEnumWorkItemsImpl(std::move(names));
         return S_OK;
@@ -2827,7 +2834,7 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
         u16str w;
         if (!probe_wstr(name, w) || !mstask_valid_name(w)) return E_INVALIDARG;
         const GUID *pc = tt_refiid_ptr(rclsid);
-        if (!pc) return E_INVALIDARG;
+        if (!pc || !tt_mem_readable(pc, sizeof(GUID))) return E_INVALIDARG;
         if (!(*pc == CLSID_CTask_)) return (HRESULT)0x80040111u /* CLASS_E_CLASSNOTAVAILABLE */;
         u16str key = mstask_canonical_name(w);
         u16str path = mstask_job_path(w);
@@ -2873,7 +2880,7 @@ struct MsTaskSchedulerImpl final : tt::Com<MsTaskSchedulerImpl, ITaskScheduler_>
         u16str w;
         if (!probe_wstr(name, w) || !mstask_valid_name(w)) return E_INVALIDARG;
         const GUID *pr = tt_refiid_ptr(riid);
-        if (!pr) return E_INVALIDARG;
+        if (!pr || !tt_mem_readable(pr, sizeof(GUID))) return E_INVALIDARG;
         u16str path = mstask_job_path(w);
         if (!mstask_file_exists(path)) return (HRESULT)0x80070002u;
         return (*pr == IID_ITask_ || *pr == IID_IScheduledWorkItem_ || *pr == IID_IUnknown) ? S_OK : S_FALSE;
