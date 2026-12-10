@@ -274,6 +274,7 @@ static void test_pipe_file(void)
     CHECK(pRead(c, ev, apc, (void *)0x1234, &io, buf, sizeof buf, NULL, NULL) == 0 && io.Information == 1);
     CHECK(!SleepEx(1, TRUE) && apcs == 2 && !WaitForSingleObject(ev, 0));
     /* cancelled by its block, through CancelIoEx too */
+    io2.Status = PENDING; io2.Information = 0;
     CHECK(pRead(s, ev, NULL, NULL, &io, buf, sizeof buf, NULL, NULL) == PENDING);
     CHECK(pRead(s, NULL, NULL, NULL, &io2, buf, sizeof buf, NULL, NULL) == PENDING);
     CHECK(CancelIoEx(s, (OVERLAPPED *)&io));
@@ -356,6 +357,9 @@ static void test_object_dir(void)
     nt_name(&u, &oa, dir, L"ONE");   /* relative to the directory: the same object */
     CHECK(!omutant(&m2, MAXIMUM_ALLOWED, &oa));
     if (m2) CloseHandle(m2);
+    CHECK(mutant(&x, MAXIMUM_ALLOWED, &oa, FALSE) == (NTSTATUS)0xC0000035);   /* OBJ_CASE_INSENSITIVE collision */
+    oa.Attributes = 0;
+    CHECK(omutant(&x, MAXIMUM_ALLOWED, &oa) == (NTSTATUS)0xC0000034);         /* case-sensitive miss */
     CHECK(!qobj(m, 1, &buf, sizeof buf, &n) && !lstrcmpW(buf.e[0].name.Buffer, L"\\BaseNamedObjects\\tt_afd_dir\\one"));
     nt_name(&u, &oa, NULL, L"\\BaseNamedObjects\\tt_no_dir\\one");
     CHECK(mutant(&x, MAXIMUM_ALLOWED, &oa, FALSE) == (NTSTATUS)0xC000003A);   /* no such directory: OBJECT_PATH_NOT_FOUND */
