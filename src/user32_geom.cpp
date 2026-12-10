@@ -588,12 +588,14 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, u
         w->owner = (HWND)v; tt_wlhints_owner_changed(w); break;
     case GWL_ID: w->id = v; break;
     case GWL_STYLE: {
+        /* preserve caller's LastError across WM_STYLECHANGING / update_client / WM_STYLECHANGED */
+        struct err_guard { DWORD e; ~err_guard() { tt_set_last_error(e); } } eg{ tt_get_last_error() };
         /* a top-level window keeps WS_CLIPSIBLINGS: Windows does not let it be reset (review F4) */
         if (!w->parent && !w->message_only) v |= 0x04000000 /* WS_CLIPSIBLINGS */;
         struct { DWORD styleOld, styleNew; } ss = { (DWORD)old, (DWORD)v };
         bool notify = (ss.styleOld != ss.styleNew);
         if (notify) {
-            tt_SendMessageW(h, 0x007C /* WM_STYLECHANGING */, (WPARAM)GWL_STYLE, (LPARAM)&ss);
+            send_message(h, 0x007C /* WM_STYLECHANGING */, (WPARAM)GWL_STYLE, (LPARAM)&ss);
             w = tt_window_get(h);
             if (!w) return old;
             if (!w->parent && !w->message_only) ss.styleNew |= 0x04000000 /* WS_CLIPSIBLINGS */;
@@ -615,20 +617,24 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, u
             if (w->visible) sync_backend(w);
             else tt_wl_set_decorated(w->wl, tt_window_wants_ssd(w));
         }
+        w = tt_window_get(h);
+        if (!w) return old;
         sync_toplevel(w); embed_sync(w);   /* WS_CHILD under another process's window: embedded now (or no more) */
         if (changed & WS_DISABLED) tt_xembed_relayout();
         if (notify && (w = tt_window_get(h))) {
+            ss.styleOld = (DWORD)old;
             ss.styleNew = w->style;
-            tt_SendMessageW(h, 0x007D /* WM_STYLECHANGED */, (WPARAM)GWL_STYLE, (LPARAM)&ss);
+            send_message(h, 0x007D /* WM_STYLECHANGED */, (WPARAM)GWL_STYLE, (LPARAM)&ss);
         }
         break;
     }
     case GWL_EXSTYLE: {
+        struct err_guard { DWORD e; ~err_guard() { tt_set_last_error(e); } } eg{ tt_get_last_error() };
         DWORD o = w->exstyle;
         struct { DWORD styleOld, styleNew; } ss = { o, (DWORD)v };
         bool notify = (ss.styleOld != ss.styleNew);
         if (notify) {
-            tt_SendMessageW(h, 0x007C /* WM_STYLECHANGING */, (WPARAM)GWL_EXSTYLE, (LPARAM)&ss);
+            send_message(h, 0x007C /* WM_STYLECHANGING */, (WPARAM)GWL_EXSTYLE, (LPARAM)&ss);
             w = tt_window_get(h);
             if (!w) return old;
         }
@@ -651,12 +657,15 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, u
             } else {
                 w->needs_ncpaint = true;
             }
+            w = tt_window_get(h);
+            if (!w) return old;
         }
         tt_layered_exstyle(w, cur_o);
         if (diff & (0x20u /* WS_EX_TRANSPARENT */ | 0x80000u /* WS_EX_LAYERED */)) embed_sync(w);
         if (notify && (w = tt_window_get(h))) {
+            ss.styleOld = cur_o;
             ss.styleNew = w->exstyle;
-            tt_SendMessageW(h, 0x007D /* WM_STYLECHANGED */, (WPARAM)GWL_EXSTYLE, (LPARAM)&ss);
+            send_message(h, 0x007D /* WM_STYLECHANGED */, (WPARAM)GWL_EXSTYLE, (LPARAM)&ss);
         }
         break;
     }
