@@ -1014,6 +1014,10 @@ WCHAR fold_char(DWORD flags, WCHAR c)
     if (flags & NORM_IGNOREWIDTH) {
         if (c >= 0xFF01 && c <= 0xFF5E) c = (WCHAR)(c - 0xFEE0);
         else if (c == 0x3000) c = ' ';
+        else if (c >= 0xFFE0 && c <= 0xFFE6) {
+            static const WCHAR ffe[7] = { 0x00A2, 0x00A3, 0x00AC, 0x00AF, 0x00A6, 0x00A5, 0x20A9 };
+            c = ffe[c - 0xFFE0];
+        }
     }
     if ((flags & NORM_IGNOREKANATYPE) && c >= 0x30A1 && c <= 0x30F6) c = (WCHAR)(c - 0x60);
     return c;
@@ -1040,7 +1044,7 @@ BYTE width_of(DWORD flags, WCHAR c)
 {
     if (c < 0x3000) return 2;
     bool hira = c >= 0x3041 && c <= 0x3096;
-    bool wide = hira || c <= 0x3002 || c == 0x300C || c == 0x300D || (c >= 0x30A1 && c <= 0x30FC) || (c >= 0xFF01 && c <= 0xFF5E);
+    bool wide = hira || c <= 0x3002 || c == 0x300C || c == 0x300D || (c >= 0x30A1 && c <= 0x30FC) || (c >= 0xFF01 && c <= 0xFF5E) || (c >= 0xFFE0 && c <= 0xFFE6);
     return (BYTE)(2 + (wide && !(flags & NORM_IGNOREWIDTH) ? 1 : 0) + (hira && !(flags & NORM_IGNOREKANATYPE) ? 2 : 0));
 }
 /* width: those; sp: the word sort's characters */
@@ -1091,9 +1095,17 @@ int validate_compare(DWORD flags)
 int tt_nls_compare(const tt_nls_locale *l, DWORD flags, const WCHAR *a, int la, const WCHAR *b, int lb)
 {
     if (!validate_compare(flags)) return 0;
-    if (!a || !b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!l || !a || !b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (la < -1) la = -1;
     if (lb < -1) lb = -1;
+    if (la == lb) {
+        if (la == 0 || a == b) return 2;
+        if (la > 0) {
+            if (!memcmp(a, b, (size_t)la * sizeof(WCHAR))) return 2;
+        } else {
+            for (size_t i = 0; a[i] == b[i]; i++) if (!a[i]) return 2;
+        }
+    }
     bool native;
     UCollator *c = collator(l, flags, &native);
     if (!c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
@@ -1133,13 +1145,14 @@ int tt_nls_sortkey(const tt_nls_locale *l, DWORD flags, const WCHAR *s, int len,
     std::vector<uint8_t> big;
     const uint8_t *k = kbuf;
     if (kn > (int32_t)sizeof kbuf) { big.resize((size_t)kn); ucol_getSortKey(c, U(p.s), p.n, big.data(), kn); k = big.data(); }
-    /* ICU's key, then 1 and the widths, then 1 and the word sort's (widths start with 2 or more, the latter with 1) */
-    int need = kn + (w.n ? w.n + 1 : 0) + (sp.n ? sp.n + 1 : 0);
+    /* ICU's key, then 1 and widths, then 1 and word-sort specials (whenever sp.n, write both 1s so sp never reads as widths) */
+    int need = kn + (w.n || sp.n ? w.n + 1 : 0) + (sp.n ? sp.n + 1 : 0);
     if (!outlen) return need;
     if (outlen < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     memcpy(out, k, (size_t)kn);
     BYTE *o = out + kn - 1;
-    for (const specials *x : { &w, &sp }) if (x->n) { *o++ = 1; memcpy(o, x->data(), (size_t)x->n); o += x->n; }
+    if (w.n || sp.n) { *o++ = 1; if (w.n) { memcpy(o, w.data(), (size_t)w.n); o += w.n; } }
+    if (sp.n) { *o++ = 1; memcpy(o, sp.data(), (size_t)sp.n); o += sp.n; }
     *o = 0;
     return need;
 }
