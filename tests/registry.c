@@ -2045,6 +2045,96 @@ static void test_nt_key_parity(void)
     VirtualFree(noacc, 0, MEM_RELEASE);
 }
 
+/* bad program pointers are ERROR_NOACCESS (they were a fault of the runtime with the registry lock held), and the
+ * results of RegSetValueEx, RegEnumValue, RegGetValue and the performance keys Wine's conformance tests check */
+static void test_pointers_and_results(void)
+{
+    HKEY k = NULL, low = NULL, sub = NULL;
+    BYTE *bad = (BYTE *)1, *ro = (BYTE *)"read only text", buf[64];
+    char name[32], text[32];
+    WCHAR wname[32];
+    DWORD type, len, nlen, d = 0x12345678;
+    FILETIME ft;
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaPtr");
+    CHECK(!RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\TitaniaPtr", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL), "create");
+    /* RegSetValueEx: the data */
+    LONG r = RegSetValueExW(k, L"x", 0, REG_SZ, bad, 1); CHECK(r == ERROR_NOACCESS, "set bad data %ld", r);
+    r = RegSetValueExA(k, "x", 0, REG_SZ, bad, 1); CHECK(r == ERROR_NOACCESS, "set bad data A %ld", r);
+    r = RegSetValueExW(k, L"x", 0, REG_DWORD, NULL, 4); CHECK(r == ERROR_NOACCESS, "set null data %ld", r);
+    r = RegSetValueExW(k, L"x", 0, REG_DWORD, NULL, 0); CHECK(r == 0, "set empty %ld", r);
+    r = RegSetValueExW(k, (WCHAR *)bad, 0, REG_DWORD, (BYTE *)&d, 4); CHECK(r == ERROR_NOACCESS, "bad name %ld", r);
+    /* a forgotten terminator is stored when it follows, not otherwise; data that ends at unreadable memory */
+    RegSetValueExA(k, "t", 0, REG_SZ, (const BYTE *)"abc", 3);
+    len = sizeof buf; r = RegQueryValueExA(k, "t", NULL, &type, buf, &len); CHECK(r == 0 && len == 4, "terminator A %ld %lu", r, len);
+    RegSetValueExW(k, L"t", 0, REG_SZ, (const BYTE *)L"abc", 6);
+    len = sizeof buf; r = RegQueryValueExW(k, L"t", NULL, &type, buf, &len); CHECK(r == 0 && len == 8, "terminator W %ld %lu", r, len);
+    RegSetValueExW(k, L"t", 0, REG_SZ, (const BYTE *)L"abc", 4);
+    len = sizeof buf; r = RegQueryValueExW(k, L"t", NULL, &type, buf, &len); CHECK(r == 0 && len == 4, "no terminator %ld %lu", r, len);
+    BYTE *pg = VirtualAlloc(NULL, 8192, MEM_RESERVE, PAGE_NOACCESS);
+    VirtualAlloc(pg, 4096, MEM_COMMIT, PAGE_READWRITE);
+    memcpy(pg + 4096 - 6, L"xyz", 6);
+    r = RegSetValueExW(k, L"t", 0, REG_SZ, pg + 4096 - 6, 6); CHECK(r == 0, "data at the end of a page %ld", r);
+    r = RegSetValueExW(k, L"t", 0, REG_SZ, pg + 4096 - 6, 8); CHECK(r == ERROR_NOACCESS, "data past the page %ld", r);
+    RegSetValueExW(k, L"t", 0, REG_SZ, (const BYTE *)L"abcdef", 14);
+    len = 14; r = RegQueryValueExW(k, L"t", NULL, NULL, pg + 4096 - 14, &len); CHECK(r == 0, "query to the end of a page %ld", r);
+    len = 14; r = RegQueryValueExW(k, L"t", NULL, NULL, pg + 4096 - 12, &len); CHECK(r == ERROR_NOACCESS, "query past the page %ld", r);
+    /* the outputs */
+    len = 64; r = RegQueryValueExW(k, L"t", NULL, NULL, ro, &len); CHECK(r == ERROR_NOACCESS, "query to read-only %ld", r);
+    r = RegQueryValueExW(k, L"t", NULL, (DWORD *)bad, NULL, &len); CHECK(r == ERROR_NOACCESS, "bad type %ld", r);
+    r = RegQueryValueExW(k, L"t", NULL, NULL, NULL, (DWORD *)ro); CHECK(r == ERROR_NOACCESS, "bad length %ld", r);
+    len = 64; r = RegGetValueW(k, NULL, L"t", RRF_RT_ANY, NULL, bad, &len); CHECK(r == ERROR_NOACCESS, "RegGetValue %ld", r);
+    r = RegOpenKeyExW(k, NULL, 0, KEY_READ, (HKEY *)bad); CHECK(r == ERROR_NOACCESS, "open %ld", r);
+    r = RegOpenKeyExW(k, (WCHAR *)bad, 0, KEY_READ, &sub); CHECK(r == ERROR_NOACCESS, "open bad name %ld", r);
+    r = RegOpenKeyExA(k, (char *)bad, 0, KEY_READ, &sub); CHECK(r == ERROR_NOACCESS, "open bad name A %ld", r);
+    r = RegQueryInfoKeyW(k, NULL, NULL, NULL, (DWORD *)bad, NULL, NULL, NULL, NULL, NULL, NULL, &ft); CHECK(r == ERROR_NOACCESS, "info %ld", r);
+    r = RegQueryInfoKeyW(k, wname, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL); CHECK(r == ERROR_INVALID_PARAMETER, "info class without length %ld", r);
+    len = 0; r = RegQueryInfoKeyW(k, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &len, NULL); CHECK(r == 0 && len > 20, "descriptor length %ld %lu", r, len);
+    nlen = 32; r = RegEnumValueW(k, 0, (WCHAR *)bad, &nlen, NULL, NULL, NULL, NULL); CHECK(r == ERROR_NOACCESS, "enum value %ld", r);
+    r = RegEnumValueW(k, 0, wname, NULL, NULL, NULL, NULL, NULL); CHECK(r == ERROR_INVALID_PARAMETER, "enum value without length %ld", r);
+    CHECK(!RegCreateKeyW(k, L"child", &sub), "child"); RegCloseKey(sub);
+    nlen = 32; r = RegEnumKeyExW(k, 0, (WCHAR *)bad, &nlen, NULL, NULL, NULL, NULL); CHECK(r == ERROR_NOACCESS, "enum key %ld", r);
+    /* a key made or deleted through a handle without that right: its descriptor decides */
+    CHECK(!RegCreateKeyExW(k, L"low", 0, NULL, 0, KEY_NOTIFY, NULL, &low, NULL), "low");
+    r = RegCreateKeyExW(low, L"new", 0, NULL, 0, KEY_SET_VALUE, NULL, &sub, NULL); CHECK(r == 0, "create below KEY_NOTIFY %ld", r);
+    r = RegDeleteKeyW(sub, L""); CHECK(r == 0, "delete by a KEY_SET_VALUE handle %ld", r); RegCloseKey(sub); RegCloseKey(low);
+    r = RegDeleteKeyA(k, NULL); CHECK(r == ERROR_INVALID_PARAMETER, "delete NULL %ld", r);
+    r = RegCreateKeyExW(k, L"n", 0, NULL, 0, KEY_READ, NULL, NULL, NULL); CHECK(r == ERROR_BADKEY, "create without output %ld", r);
+    sub = (HKEY)0x1234; r = RegOpenKeyExW(NULL, L"x", 0, KEY_READ, &sub); CHECK(r == ERROR_INVALID_HANDLE && sub == (HKEY)0x1234, "no key %ld %p", r, sub);
+#ifdef _WIN64
+    r = RegOpenKeyExW((HKEY)(0x80000001ull | 1ull << 32), L"Software", 0, KEY_READ, &sub); CHECK(r == 0, "predefined key's upper half %ld", r);
+    if (!r) RegCloseKey(sub);
+#endif
+    /* RegGetValue: a value of another type is handed out with the error */
+    RegSetValueExW(k, L"d", 0, REG_DWORD, (BYTE *)&d, 4); RegSetValueExW(k, L"b8", 0, REG_BINARY, (BYTE *)"12345678", 8);
+    DWORD v = 0; len = 4; type = 0;
+    r = RegGetValueW(k, NULL, L"d", RRF_RT_REG_SZ, &type, &v, &len); CHECK(r == ERROR_UNSUPPORTED_TYPE && type == REG_DWORD && v == d && len == 4, "wrong type %ld %lx", r, v);
+    r = RegGetValueW(k, NULL, L"d", RRF_RT_REG_SZ | RRF_ZEROONFAILURE, &type, &v, &len); CHECK(r == ERROR_UNSUPPORTED_TYPE && v == 0, "zero on failure %ld %lx", r, v);
+    len = sizeof buf; r = RegGetValueW(k, NULL, L"b8", RRF_RT_DWORD, NULL, buf, &len); CHECK(r == ERROR_DATATYPE_MISMATCH && len == 8, "binary as dword %ld", r);
+    len = 99; r = RegQueryValueExA(k, "none", NULL, NULL, NULL, &len); CHECK(r == ERROR_FILE_NOT_FOUND && len == 0, "missing value's size %ld %lu", r, len);
+    len = 4; r = RegQueryValueExA(k, "d", NULL, &len, buf, &len); CHECK(r == 0 && len == 4, "type and length in one variable %ld", r);
+    /* RegEnumValue: A copies data next to a name that does not fit, W a name next to data that does not */
+    RegDeleteTreeW(k, NULL);
+    RegSetValueExA(k, "Test", 0, REG_SZ, (const BYTE *)"foobar", 7);
+    nlen = 3; len = sizeof text; strcpy(name, "xxxx"); strcpy(text, "yyyy");
+    r = RegEnumValueA(k, 0, name, &nlen, NULL, &type, (BYTE *)text, &len); CHECK(r == ERROR_MORE_DATA && !strcmp(text, "foobar") && len == 7 && !strcmp(name, "xxxx"), "enum A %ld %s", r, text);
+    nlen = 32; len = 2; wname[0] = 0;
+    r = RegEnumValueW(k, 0, wname, &nlen, NULL, &type, buf, &len); CHECK(r == ERROR_MORE_DATA && !wcscmp(wname, L"Test") && len == 14, "enum W %ld %lu", r, len);
+    /* RegQueryMultipleValues: the list, its names and the buffer */
+    VALENTW ve = { L"Test" };
+    len = 14; r = RegQueryMultipleValuesW(k, &ve, 1, (WCHAR *)ro, &len); CHECK(r == ERROR_NOACCESS, "multiple %ld", r);
+    ve.ve_valuename = (WCHAR *)bad; len = 14; r = RegQueryMultipleValuesW(k, &ve, 1, (WCHAR *)buf, &len); CHECK(r == ERROR_NOACCESS, "multiple bad name %ld", r);
+    /* the performance keys */
+    char *big = malloc(65536);
+    len = 65536; r = RegQueryValueExA(HKEY_PERFORMANCE_DATA, "Counter 009", NULL, &type, (BYTE *)big, &len);
+    CHECK(r == 0 && type == REG_MULTI_SZ && !memcmp(big, "1\0001847\0002\0System\0", 14) && !big[len - 1] && !big[len - 2], "counter names %ld", r);
+    len = 10; r = RegQueryValueExA(HKEY_PERFORMANCE_DATA, "Global", NULL, &type, (BYTE *)big, &len); CHECK(r == ERROR_MORE_DATA && len == 10, "small block %ld %lu", r, len);
+    len = 65536; r = RegQueryValueExW(HKEY_PERFORMANCE_DATA, L"2", NULL, &type, (BYTE *)big, &len);
+    PERF_DATA_BLOCK *pd = (PERF_DATA_BLOCK *)big;
+    CHECK(r == 0 && type == REG_BINARY && !memcmp(pd->Signature, L"PERF", 8) && pd->TotalByteLength == len && pd->SystemNameOffset == sizeof *pd, "data block %ld %lu", r, len);
+    CHECK(RegCloseKey((HKEY)(LONG_PTR)(LONG)0x80000050) == 0, "close HKEY_PERFORMANCE_TEXT");
+    free(big); VirtualFree(pg, 0, MEM_RELEASE);
+    RegDeleteTreeW(k, NULL); RegCloseKey(k); RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\TitaniaPtr");
+}
 int main(int argc, char **argv) {
     HKEY k; DWORD disp, type, len; LONG r;
     if (argc > 1 && !strncmp(argv[1], "share", 5)) return share_tests(argc, argv);
@@ -2301,6 +2391,7 @@ int main(int argc, char **argv) {
             RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\TitaniaSetInfoKey");
         }
     }
+    test_pointers_and_results();
     printf("%s\n", ok ? "REGISTRY OK" : "REGISTRY FAIL");
     return !ok;
 }

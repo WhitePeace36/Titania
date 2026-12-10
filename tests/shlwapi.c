@@ -2614,6 +2614,17 @@ int main(int argc, char **argv)
     CHECK(StrToIntW(L"-42x") == -42 && StrToIntW(L"  -42x") == 0);   /* no leading blanks (Windows) */
     int v; CHECK(StrToIntExW(L"0x1F", STIF_SUPPORT_HEX, &v) && v == 31);
     CHECK(StrCmpLogicalW(L"file2", L"file10") < 0 && StrCmpLogicalW(L"File10", L"file10") == 0);
+    /* a missing string is CompareString's error (0, less 2); numbers of any length; equal numbers: leading zeros */
+    CHECK(StrCmpLogicalW(NULL, L"a") == -2 && StrCmpLogicalW(L"a", NULL) == -2 && StrCmpLogicalW(NULL, NULL) == -2);
+    CHECK(StrCmpLogicalW(L"1000000000000000010", L"10000000000000000001") < 0 && StrCmpLogicalW(L"@", L"001") < 0 && StrCmpLogicalW(L"a", L"1") > 0);
+    /* the bounded comparisons set ERROR_INVALID_PARAMETER for a missing string (not StrCmpNA) */
+    SetLastError(0xdeadbeef); CHECK(StrCmpNIA(NULL, NULL, 0) == -2 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(StrCmpNW(NULL, L"a", 1) == -2 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(StrCmpNIW(L"a", NULL, 1) == -2 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(StrCmpNA(NULL, NULL, 0) == 0 && GetLastError() == 0xdeadbeef);
+    SetLastError(0xdeadbeef); CHECK(!StrIsIntlEqualA(FALSE, NULL, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(!StrIsIntlEqualW(TRUE, NULL, L"a", 1) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(ChrCmpIA('a', 'z') == -1 && ChrCmpIA('Z', 'a') == 1 && ChrCmpIW(L'a', L'z') == -1 && ChrCmpIW(L'z', L'A') == 1);
     WCHAR *d = StrDupW(L"dup"); CHECK(d && WEQ(d, L"dup")); LocalFree(d);
     wcscpy(buf, L"  trim  "); CHECK(StrTrimW(buf, L" ") && WEQ(buf, L"trim"));
     CHECK(StrFormatByteSizeW(532, buf, MAX_PATH) && WEQ(buf, L"532 bytes"));

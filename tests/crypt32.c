@@ -4560,6 +4560,27 @@ static void test_canonical_name_matching(void)
     if (mem) CHECK(CertCloseStore(mem, CERT_CLOSE_STORE_CHECK_FLAG));
 }
 
+/* advapi32's handles: one that is none is an invalid parameter, for every function */
+static void test_capi_handles(void)
+{
+    HCRYPTPROV p = 0; HCRYPTHASH h; HCRYPTKEY k; BYTE b = 0; DWORD n = 1;
+    CHECKERR(!CryptContextAddRef(0xdeadbeef, NULL, 0), ERROR_INVALID_PARAMETER);
+    CHECKERR(!CryptCreateHash(0xdeadbeef, CALG_SHA1, 0, 0, &h), ERROR_INVALID_PARAMETER);
+    CHECKERR(!CryptGenRandom(0, 1, &b), ERROR_INVALID_PARAMETER);
+    CHECKERR(!CryptHashData(0, &b, 1, 0), ERROR_INVALID_PARAMETER);
+    CHECKERR(!CryptSetHashParam(0xdeadbeef, HP_HASHVAL, &b, 0), ERROR_INVALID_PARAMETER);
+    CHECKERR(!CryptDestroyHash(0), ERROR_INVALID_PARAMETER);
+    CHECKERR(!CryptDestroyKey(0xdeadbeef), ERROR_INVALID_PARAMETER);
+    CHECKERR(!CryptEncrypt(0xdeadbeef, 0, TRUE, 0, &b, &n, 1), ERROR_INVALID_PARAMETER);
+    CHECKERR(!CryptGetUserKey(0xdeadbeef, AT_SIGNATURE, &k), ERROR_INVALID_PARAMETER);
+    /* CryptReleaseContext with flags is an error that still releases the context */
+    CHECKERR(!CryptReleaseContext(0, 0), ERROR_INVALID_PARAMETER);
+    BOOL got = CryptAcquireContextW(&p, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT);
+    if (!got) { printf("FAIL line %d: CryptAcquireContext %lu\n", __LINE__, GetLastError()); fails++; return; }
+    CHECKERR(!CryptReleaseContext(p, 1), (DWORD)NTE_BAD_FLAGS);
+    CHECKERR(!CryptReleaseContext(p, 0), ERROR_INVALID_PARAMETER);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "dpapi_race")) return run_dpapi_race_child(argv[2]);
@@ -4602,6 +4623,7 @@ int main(int argc, char **argv)
     test_optional_null_stores();
     test_canonical_name_matching();
     printf("%d checks, %d failures\n", checks, fails);
+    test_capi_handles();
     if (!fails) printf("CRYPT32 OK\n");
     return fails != 0;
 }

@@ -118,13 +118,13 @@ int main(void)
     CHECK_ERR(PerfStartProvider((GUID *)&prov_guid, NULL, &prov2), ERROR_SUCCESS);   /* a second provider of the GUID: its own handle */
     CHECK(prov2 && prov2 != prov);
 
-    /* PerfSetCounterSetInfo */
+    /* PerfSetCounterSetInfo: an instance has an 8-byte slot per counter, whatever Size and Offset say */
     struct set_template t;
     memset(&t, 0, sizeof t);
     t.info.CounterSetGuid = set_guid; t.info.ProviderGuid = prov_guid; t.info.NumCounters = 3; t.info.InstanceType = PERF_COUNTERSET_MULTI_INSTANCES;
-    t.counters[0].CounterId = 1; t.counters[0].Type = PERF_COUNTER_COUNTER; t.counters[0].Attrib = PERF_ATTRIB_BY_REFERENCE; t.counters[0].Size = sizeof(void *); t.counters[0].Offset = 0;
-    t.counters[1].CounterId = 2; t.counters[1].Type = PERF_COUNTER_RAWCOUNT; t.counters[1].Size = 4; t.counters[1].Offset = 8;
-    t.counters[2].CounterId = 3; t.counters[2].Type = PERF_COUNTER_LARGE_RAWCOUNT; t.counters[2].Size = 8; t.counters[2].DetailLevel = 100; t.counters[2].Scale = -2; t.counters[2].Offset = 16;
+    t.counters[0].CounterId = 1; t.counters[0].Type = PERF_COUNTER_COUNTER; t.counters[0].Attrib = PERF_ATTRIB_BY_REFERENCE; t.counters[0].Size = sizeof t.counters[0]; t.counters[0].Offset = 0xDEADBEEF;
+    t.counters[1].CounterId = 2; t.counters[1].Type = PERF_COUNTER_RAWCOUNT; t.counters[1].Size = sizeof t.counters[1]; t.counters[1].Offset = 0xDEADBEEF;
+    t.counters[2].CounterId = 3; t.counters[2].Type = PERF_COUNTER_LARGE_RAWCOUNT; t.counters[2].Size = 8; t.counters[2].DetailLevel = 100; t.counters[2].Scale = -2; t.counters[2].Offset = 0xDEADBEEF;
     CHECK_ERR(PerfSetCounterSetInfo(prov, NULL, sizeof t), ERROR_INVALID_PARAMETER);
     CHECK_ERR(PerfSetCounterSetInfo(prov, &t.info, sizeof t.info - 1), ERROR_INVALID_PARAMETER);
     CHECK_ERR(PerfSetCounterSetInfo(prov, &t.info, sizeof t - 1), ERROR_INVALID_PARAMETER);   /* the counters do not fit */

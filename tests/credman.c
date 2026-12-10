@@ -290,6 +290,15 @@ int main(int argc, char **argv)
     CHECK(CredWriteW(&keep, 0));
 
     if (fails) { printf("%d failures\n", fails); return 1; }
+    {   /* CredMarshalCredential: a bad type or credential leaves the output alone */
+        char *a = (char *)0xdeadbeef; WCHAR *w = (WCHAR *)0xdeadbeef;
+        USERNAME_TARGET_CREDENTIAL_INFO empty = { NULL };
+        SetLastError(0);
+        CHECK(!CredMarshalCredentialA(0, &empty, &a) && GetLastError() == ERROR_INVALID_PARAMETER && a == (char *)0xdeadbeef);
+        SetLastError(0);
+        CHECK(!CredMarshalCredentialW(UsernameTargetCredential, &empty, &w) && GetLastError() == ERROR_INVALID_PARAMETER && w == (WCHAR *)0xdeadbeef);
+        if (fails) { printf("CREDMAN FAIL\n"); return fails; }
+    }
     printf("CREDMAN OK\n");
     return 0;
 }
