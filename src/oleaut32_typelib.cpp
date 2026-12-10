@@ -650,6 +650,7 @@ public:
     HRESULT WINAPI GetLibAttr(TLIBATTR **out) override
     {
         if (!out) return E_INVALIDARG;
+        *out = nullptr;
         TLIBATTR *a = (TLIBATTR *)xalloc(sizeof *a);
         if (!a) return E_OUTOFMEMORY;
         a->guid = L.guid; a->lcid = L.lcid; a->syskind = L.syskind; a->wMajorVerNum = L.major; a->wMinorVerNum = L.minor; a->wLibFlags = L.flags;
@@ -872,6 +873,7 @@ constexpr size_t al(size_t n) { return (n + 15) & ~(size_t)15; }
 HRESULT WINAPI TypeInfoImpl::GetTypeAttr(TYPEATTR **out)
 {
     if (!out) return E_INVALIDARG;
+    *out = nullptr;
     size_t n = al(sizeof(TYPEATTR)) + td_extra(t->alias);
     TYPEATTR *a = (TYPEATTR *)xalloc(n);
     if (!a) return E_OUTOFMEMORY;

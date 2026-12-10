@@ -1913,6 +1913,7 @@ public:
     HRESULT WINAPI GetClock(IMFClock_ **clock) override
     {
         if (!clock) return E_POINTER;
+        *clock = nullptr;
         tt::ScopedLock l(lock_);
         if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
         clock_->grab_ref();

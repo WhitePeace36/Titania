@@ -474,8 +474,10 @@ static int putenv_s_u8(const char *n, const char *v, bool wide)
     if (!s) { errno = ENOMEM; return ENOMEM; }
     memcpy(s, n, nl); s[nl] = '='; memcpy(s + nl + 1, v, vl + 1);
     int r = env_put_u8(s, wide);
+    int e = r ? errno : 0;
     free(s);
-    return r ? errno : 0;
+    if (e) errno = e;
+    return e;
 }
 CDECL int tt_crt::u8_putenv_s(const char *n, const char *v) { return putenv_s_u8(n, v, false); }
 static CDECL int tt__putenv(const char *s) { return u8_putenv(tt::AU(s)); }

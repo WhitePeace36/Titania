@@ -129,6 +129,7 @@ public:
     HRESULT WINAPI GetMediaTypeByIndex(DWORD i, IMFMediaType_ **type) override
     {
         if (!type) return E_POINTER;
+        *type = nullptr;
         ComRef<IMFMediaType_> snap;
         {
             tt::ScopedLock l(lock_);
@@ -153,6 +154,7 @@ public:
     HRESULT WINAPI GetCurrentMediaType(IMFMediaType_ **type) override
     {
         if (!type) return E_POINTER;
+        *type = nullptr;
         ComRef<IMFMediaType_> snap;
         {
             tt::ScopedLock l(lock_);
@@ -1003,6 +1005,7 @@ public:
     HRESULT WINAPI GetStreamDescriptor(IMFStreamDescriptor_ **out) override
     {
         if (!out) return E_POINTER;
+        *out = nullptr;
         if (!has_source()) return MF_E_SHUTDOWN;
         *out = sd; sd->AddRef();
         return S_OK;

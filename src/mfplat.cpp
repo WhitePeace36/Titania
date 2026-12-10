@@ -882,6 +882,8 @@ public:
     HRESULT WINAPI GetBufferAndLength(BYTE **data, DWORD *len) override
     {
         if (!data && !len) return E_POINTER;
+        if (data) *data = nullptr;
+        if (len) *len = 0;
         BYTE *p = nullptr; DWORD imax = 0, cur = 0;
         HRESULT hr = buf_->Lock(&p, &imax, &cur);
         if (hr < 0) return hr;

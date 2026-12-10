@@ -1515,6 +1515,7 @@ struct RegisteredTask final : Disp<RegisteredTask, IRegisteredTask_> {
     HRESULT WINAPI GetInstances(LONG flags, IRunningTaskCollection_ **out) override
     {
         if (!out) return E_POINTER;
+        *out = nullptr;
         if (flags) return E_INVALIDARG;   /* reserved */
         *out = new RunningTaskCollection(instances(path()));
         return S_OK;

@@ -980,7 +980,7 @@ struct xembed_kill { HWND o, f; };
 static void xembed_kill_run(void *arg)
 {
     xembed_kill *k = (xembed_kill *)arg;
-    if (tt_window_get(k->o)) send_message(k->o, WM_KILLFOCUS, (WPARAM)k->f, 0);
+    if (tt_window_get(k->o)) send_notify(k->o, WM_KILLFOCUS, (WPARAM)k->f, 0);
     delete k;
 }
 int tt_user_xembed_focus_changed(HWND parent, HWND focus)

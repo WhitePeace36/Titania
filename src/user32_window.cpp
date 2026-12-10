@@ -748,7 +748,10 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         && (call_hooks(WH_CBT_, HCBT_MINMAX_, (WPARAM)h, cmd) || w->destroyed)) return w->visible;
     bool was = w->visible, was_min = w->minimized, was_max = w->maximized;
     bool show = cmd != SW_HIDE;
-    if (show != was) call_wndproc(w, WM_SHOWWINDOW, show, 0);
+    if (show != was) {
+        if (!w->thread || w->thread == tt_ensure_thread()) call_wndproc(w, WM_SHOWWINDOW, show, 0);
+        else send_message(w->hwnd, WM_SHOWWINDOW, show, 0);
+    }
     if (!show && was) overlay_uncover(w);
     w->visible = show;
     if (!show) w->cfg_maximized = false;

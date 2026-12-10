@@ -2427,6 +2427,8 @@ static WINAPI HRESULT tt_GetApplicationRecoveryCallback(HANDLE process, void **c
     if (!tt_mem_writable(cb, sizeof *cb) || (param && !tt_mem_writable(param, sizeof *param)) ||
         (ping && !tt_mem_writable(ping, sizeof *ping)) || (flags && !tt_mem_writable(flags, sizeof *flags)))
         return (HRESULT)0x800703E6;   /* HRESULT_FROM_WIN32(ERROR_NOACCESS) */
+    memset(cb, 0, sizeof *cb);
+    if (param) memset(param, 0, sizeof *param);
     typedef DWORD (WINAPI *gpi_t)(HANDLE);
     typedef DWORD (WINAPI *gcpi_t)(void);
     static void *gpi_slot, *gcpi_slot;

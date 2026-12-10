@@ -2404,10 +2404,11 @@ void tt_builtin_file_back_base_dlls(void)
         uint8_t hdr[0x1000];
         memcpy(hdr, loc.base, sizeof hdr);
         void *r = mmap(loc.base, map_len, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, 0);
+        int e = r != loc.base ? errno : 0;
         close(fd);
         if (r != loc.base) {
             /* MAP_FIXED may already have unmapped the old range: the next call into it crashes, say why */
-            tt_log("file-back %s from %s failed: %s\n", loc.name, path, strerror(errno));
+            tt_log("file-back %s from %s failed: %s\n", loc.name, path, strerror(e));
             continue;
         }
         /* Restore page 0 (live ImageBase) and drop execute permission from headers, .rdata, .pdata and .rsrc. */

@@ -1462,8 +1462,9 @@ static CDECL PcapDumper *tt_pcap_dump_open(PcapHandle *p, const char *fname)
     char *upath = (fcopy != "-") ? tt_win_to_unix(fcopy.c_str()) : nullptr;
     const char *path = upath ? upath : fcopy.c_str();
     FILE *fp = (strcmp(path, "-") == 0) ? stdout : fopen(path, "wb");
+    int e = fp ? 0 : errno;
     free(upath);
-    if (!fp) { snprintf(p->errbuf, sizeof(p->errbuf), "%s", strerror(errno)); return nullptr; }
+    if (!fp) { snprintf(p->errbuf, sizeof(p->errbuf), "%s", strerror(e)); return nullptr; }
     uint32_t hdr[6] = {
         0xA1B2C3D4u,
         (2u) | (4u << 16),

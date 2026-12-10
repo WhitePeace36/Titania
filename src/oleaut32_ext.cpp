@@ -2490,6 +2490,7 @@ struct DispTypeInfoImpl final : ITypeInfo {
     HRESULT WINAPI GetTypeAttr(TYPEATTR **out) override
     {
         if (!out) return E_INVALIDARG;
+        *out = nullptr;
         TYPEATTR *ta = (TYPEATTR *)tt_heap_alloc(sizeof(TYPEATTR), true);
         if (!ta) return E_OUTOFMEMORY;
         ta->lcid = lcid;
@@ -3192,6 +3193,7 @@ ULONG WINAPI CreateTypeInfoView::Release() { return parent->Release(); }
 HRESULT WINAPI CreateTypeInfoView::GetTypeAttr(TYPEATTR **out)
 {
     if (!out) return E_INVALIDARG;
+    *out = nullptr;
     TYPEATTR *ta = (TYPEATTR *)tt_heap_alloc(sizeof(TYPEATTR), true);
     if (!ta) return E_OUTOFMEMORY;
     tt::ScopedLock l(parent->lock);

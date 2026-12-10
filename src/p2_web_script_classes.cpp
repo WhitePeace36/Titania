@@ -615,6 +615,7 @@ public:
     HRESULT WINAPI GetTypeAttr(TYPEATTR **ppTypeAttr) override
     {
         if (!ppTypeAttr || !tt_mem_writable(ppTypeAttr, sizeof(void *))) return E_INVALIDARG;
+        *ppTypeAttr = nullptr;
         auto *a = new (std::nothrow) TYPEATTR{};
         if (!a) return E_OUTOFMEMORY;
         a->guid = clsid_;

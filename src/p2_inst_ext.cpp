@@ -2450,6 +2450,7 @@ struct MsTaskTriggerImpl final : tt::Com<MsTaskTriggerImpl, ITaskTrigger_> {
     HRESULT WINAPI GetTriggerString(WCHAR **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        *pp = nullptr;
         TASK_TRIGGER_ t = {};
         {
             tt::ScopedLock l(mstask_lock);
@@ -2617,6 +2618,8 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     {
         if (!pidx || !pp || !tt_mem_writable(pidx, sizeof(WORD)) || !tt_mem_writable(pp, sizeof(void *)))
             return E_INVALIDARG;
+        *pidx = 0;
+        *pp = nullptr;
         tt::ScopedLock l(mstask_lock);
         if (rec_->triggers.size() >= 65535) return E_OUTOFMEMORY;
         TASK_TRIGGER_ def = {};
@@ -2646,6 +2649,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     HRESULT WINAPI GetTrigger(WORD idx, ITaskTrigger_ **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
+        *pp = nullptr;
         tt::ScopedLock l(mstask_lock);
         if (idx >= rec_->triggers.size()) return (HRESULT)0x80041309u /* SCHED_E_TRIGGER_NOT_FOUND */;
         *pp = new MsTaskTriggerImpl(rec_, idx);

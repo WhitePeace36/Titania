@@ -814,6 +814,7 @@ static WINAPI BOOL tt_CreatePrivateObjectSecurityEx(SD_ *parent, SD_ *creator, v
 {
     (void)type;
     if (!out) { tt_set_last_error(998); return FALSE; }
+    *out = nullptr;
     std::vector<BYTE> b;
     if (DWORD e = assign_sd(parent, creator, container, flags, token, map, b)) { tt_set_last_error(e); return FALSE; }
     if (!(*out = heap_copy(b))) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }

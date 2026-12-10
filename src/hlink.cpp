@@ -587,6 +587,7 @@ public:
     HRESULT WINAPI GetHlinkSite(IHlinkSite_hl **ppihlSite, DWORD *pdwSiteData) override
     {
         if (!ppihlSite || !tt_mem_writable(ppihlSite, sizeof(IHlinkSite_hl *))) return E_INVALIDARG_;
+        *ppihlSite = nullptr;
         if (!pdwSiteData || !tt_mem_writable(pdwSiteData, sizeof(DWORD))) return E_INVALIDARG_;
         pthread_mutex_lock(&lock_);
         std::shared_ptr<IHlinkSite_hl> s = site_;

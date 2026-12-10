@@ -1228,8 +1228,8 @@ public:
     HRESULT WINAPI GetFirstCodeBase(WCHAR **szCodeBase, DWORD *dwMaxSize) override
     {
         if (!szCodeBase || !tt_mem_writable(szCodeBase, sizeof(WCHAR *))) return E_POINTER_;
-        if (!dwMaxSize || !tt_mem_writable(dwMaxSize, sizeof(DWORD))) return E_POINTER_;
         *szCodeBase = nullptr;
+        if (!dwMaxSize || !tt_mem_writable(dwMaxSize, sizeof(DWORD))) return E_POINTER_;
         *dwMaxSize = 0;
         std::u16string url;
         DWORD max_sz = 0;
@@ -1250,8 +1250,8 @@ public:
     HRESULT WINAPI GetNextCodeBase(WCHAR **szCodeBase, DWORD *dwMaxSize) override
     {
         if (!szCodeBase || !tt_mem_writable(szCodeBase, sizeof(WCHAR *))) return E_POINTER_;
-        if (!dwMaxSize || !tt_mem_writable(dwMaxSize, sizeof(DWORD))) return E_POINTER_;
         *szCodeBase = nullptr;
+        if (!dwMaxSize || !tt_mem_writable(dwMaxSize, sizeof(DWORD))) return E_POINTER_;
         *dwMaxSize = 0;
         std::u16string url;
         DWORD max_sz = 0;

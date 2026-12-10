@@ -2629,6 +2629,7 @@ public:
     HRESULT WINAPI GetMediaTypeByIndex(DWORD i, IMFMediaType_ **out) override
     {
         if (!out) return E_POINTER;
+        *out = nullptr;
         if (i) return MF_E_NO_MORE_TYPES;
         return GetCurrentMediaType(out);
     }

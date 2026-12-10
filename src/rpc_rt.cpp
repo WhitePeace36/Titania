@@ -522,8 +522,9 @@ DWORD use_protseq(const std::string &protseq, const std::string *ep_in)
     unlink(path.c_str());
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0 || bind(fd, (sockaddr *)&sa, sizeof sa) || listen(fd, 64)) {
+        int e = errno;
         if (fd >= 0) close(fd);
-        return errno == EADDRINUSE ? RPC_S_DUPLICATE_ENDPOINT : RPC_S_CANT_CREATE_ENDPOINT;
+        return e == EADDRINUSE ? RPC_S_DUPLICATE_ENDPOINT : RPC_S_CANT_CREATE_ENDPOINT;
     }
     AcceptArg *arg = new AcceptArg{ fd, ps };
     HANDLE t = fn<ct_t>("kernel32", "CreateThread")(nullptr, 128 << 10, accept_thread, arg, 0, nullptr);

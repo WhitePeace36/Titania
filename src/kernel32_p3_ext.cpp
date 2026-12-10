@@ -1970,6 +1970,7 @@ static WINAPI BOOL tt_CreateUmsCompletionList(void **list_out)
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    *list_out = nullptr;
     static void *s_ce;
     auto pCE = k32_fn<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>(&s_ce, "CreateEventW");
     HANDLE ev = pCE ? pCE(nullptr, TRUE, FALSE, nullptr) : nullptr;

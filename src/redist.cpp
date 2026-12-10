@@ -1368,7 +1368,7 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
     if (e.member) {   /* the package: its pin, then the member out of it, which is checked as the installer */
         if (!pin.empty() && strcasecmp(sum.c_str(), pin.c_str())) { unlink(tmp.c_str()); why = "the downloaded package does not have the expected SHA-256 (" + pin + ")"; return false; }
         std::string pkg = tmp + ".pkg";
-        if (rename(tmp.c_str(), pkg.c_str())) { unlink(tmp.c_str()); why = "cannot write to the cache " + dir + ": " + strerror(errno); return false; }
+        if (rename(tmp.c_str(), pkg.c_str())) { int e = errno; unlink(tmp.c_str()); why = "cannot write to the cache " + dir + ": " + strerror(e); return false; }
         bool ok = zip_extract(pkg, e.member, tmp, max_bytes(e), why);
         unlink(pkg.c_str());
         if (!ok) { unlink(tmp.c_str()); why = "the downloaded package is unusable: " + why; return false; }
@@ -1385,7 +1385,7 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
         why = "the downloaded installer is " + idw;
         return false;
     }
-    if (rename(tmp.c_str(), file.c_str())) { unlink(tmp.c_str()); why = "cannot write to the cache " + dir + ": " + strerror(errno); return false; }
+    if (rename(tmp.c_str(), file.c_str())) { int e = errno; unlink(tmp.c_str()); why = "cannot write to the cache " + dir + ": " + strerror(e); return false; }
     write_atomic(metaf, "sha256=" + sum + "\nversion=" + ver + "\nchecked=" + std::to_string(now) + "\nurl=" + url + "\nfinal=" + final_url + "\n");
     inst.path = file; inst.version = ver; inst.sha256 = sum; inst.from_cache = false;
     const char *who = strstr(e.signer, "/O=") == e.signer ? e.signer + 3 : e.signer;

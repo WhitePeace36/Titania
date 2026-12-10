@@ -3299,10 +3299,12 @@ static WINAPI BOOL tt_GetGPOListInternalA(HANDLE token, const char *name, const 
         tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
         return FALSE;
     }
-    if (!probe_write(gpo_list, sizeof(void *))) {
+    NTSTATUS gpst = 0;
+    if (!tt_probe_write_range(gpo_list, sizeof(void *), &gpst)) {
         tt_set_last_error(ERR_NOACCESS_KB3);
         return FALSE;
     }
+    memset(gpo_list, 0, sizeof(void *));
     DWORD err = 0;
     std::string tmp;
     if (name && !probe_copy_astr(name, tmp, 260, &err)) {
@@ -3330,10 +3332,12 @@ static WINAPI BOOL tt_GetGPOListInternalW(HANDLE token, const WCHAR *name, const
         tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
         return FALSE;
     }
-    if (!probe_write(gpo_list, sizeof(void *))) {
+    NTSTATUS gpst = 0;
+    if (!tt_probe_write_range(gpo_list, sizeof(void *), &gpst)) {
         tt_set_last_error(ERR_NOACCESS_KB3);
         return FALSE;
     }
+    memset(gpo_list, 0, sizeof(void *));
     DWORD err = 0;
     std::u16string tmp;
     if (name && !probe_copy_wstr(name, tmp, 260, &err)) {

@@ -292,19 +292,23 @@ shared_file *shared_map()
     char name[96]; uint64_t cookie = 0;
     size_t size = sizeof(shared_file);
     void *p = MAP_FAILED;
+    int e = 0;
     int fd = tt_session_shm_name(name, sizeof name, "atoms", &cookie) ? tt_session_shm_open(name) : -1;   /* (flocked: xwindow.cpp) */
-    if (fd >= 0) {
+    if (fd < 0) {
+        e = errno;
+    } else {
         struct stat st;
         if (!fstat(fd, &st) && st.st_uid == getuid() && !(st.st_mode & 077) && tt_fd_fill(fd, size))
             p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         shared_fd = fd;
         if (p == MAP_FAILED || !byte_lock((uint32_t)getpid(), F_OFD_SETLK)) {   /* (no lock: nobody could tell we live) */
-            if (p != MAP_FAILED) { munmap(p, size); p = MAP_FAILED; errno = ENOLCK; }
+            e = p != MAP_FAILED ? ENOLCK : errno;
+            if (p != MAP_FAILED) { munmap(p, size); p = MAP_FAILED; }
             close(fd); shared_fd = -1;
         }
     }
     if (p == MAP_FAILED) {
-        tt_log("atoms: no shared atom table (%s); global atoms are per process\n", strerror(errno));
+        tt_log("atoms: no shared atom table (%s); global atoms are per process\n", strerror(e));
         p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) return nullptr;
     }

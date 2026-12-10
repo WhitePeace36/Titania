@@ -439,7 +439,7 @@ static void nvngx_link(const std::string &sys, const std::string &drv)
         }
         char tmp[4200]; snprintf(tmp, sizeof tmp, "%s.%d.tmp", link.c_str(), (int)getpid());
         unlink(tmp);
-        if (symlink(want.c_str(), tmp) || rename(tmp, link.c_str())) { unlink(tmp); tt_log("nvngx: cannot update %s: %s\n", link.c_str(), strerror(errno)); now += std::string(cur) + "\n"; }
+        if (symlink(want.c_str(), tmp) || rename(tmp, link.c_str())) { int e = errno; unlink(tmp); tt_log("nvngx: cannot update %s: %s\n", link.c_str(), strerror(e)); now += std::string(cur) + "\n"; }
         else now += want + "\n";
     }
     if (now == had) return;

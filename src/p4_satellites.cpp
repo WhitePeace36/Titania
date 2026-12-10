@@ -2616,6 +2616,7 @@ struct PStoreImpl final : IPStore_sat {
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
     HRESULT WINAPI GetInfo(PST_PROVIDERINFO_ **pp) override {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        *pp = nullptr;
         typedef void *(WINAPI *coalloc_t)(SIZE_T);
         auto coalloc = sat_api<coalloc_t>("ole32", "CoTaskMemAlloc");
         static const WCHAR pname[] = { 'B','a','s','e',' ','P','r','o','v','i','d','e','r',0 };

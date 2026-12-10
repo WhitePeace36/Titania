@@ -1309,8 +1309,8 @@ public:
     {
         (void)dwFlags; (void)punk;
         if (!ppic || !tt_mem_writable(ppic, sizeof(void *))) return E_INVALIDARG;
-        if (!pecTextStore || !tt_mem_writable(pecTextStore, sizeof(TfEditCookie))) return E_INVALIDARG;
         *ppic = nullptr;
+        if (!pecTextStore || !tt_mem_writable(pecTextStore, sizeof(TfEditCookie))) return E_INVALIDARG;
         *pecTextStore = 0;
 
         ContextImpl *ctx = new (std::nothrow) ContextImpl(tidOwner, this);
@@ -3257,8 +3257,11 @@ public:
         if (pcFetched && !tt_mem_writable(pcFetched, sizeof(ULONG))) return E_INVALIDARG;
         if (ulCount > 0) {
             size_t b = 0;
-            if (ppItem && (__builtin_mul_overflow((size_t)ulCount, sizeof(ITfLangBarItem_ *), &b) || !tt_mem_writable(ppItem, b)))
-                return E_INVALIDARG;
+            if (ppItem) {
+                if (__builtin_mul_overflow((size_t)ulCount, sizeof(ITfLangBarItem_ *), &b) || !tt_mem_writable(ppItem, b))
+                    return E_INVALIDARG;
+                memset(ppItem, 0, b);
+            }
             if (pInfo && (__builtin_mul_overflow((size_t)ulCount, sizeof(TF_LANGBARITEMINFO_), &b) || !tt_mem_writable(pInfo, b)))
                 return E_INVALIDARG;
             if (pdwStatus && (__builtin_mul_overflow((size_t)ulCount, sizeof(DWORD), &b) || !tt_mem_writable(pdwStatus, b)))
