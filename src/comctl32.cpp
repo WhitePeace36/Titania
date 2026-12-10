@@ -2975,7 +2975,7 @@ void mru_write_slot(mru_list *m, int slot)
     typedef LONG (WINAPI *rsv_t)(HANDLE, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD);
     auto pSet = a32<rsv_t>("RegSetValueExW");
     if (!pSet) return;
-    WCHAR name[2] = { (WCHAR)(L'a' + slot), 0 };
+    WCHAR name[2] = { (WCHAR)(u'a' + slot), 0 };
     const auto &d = m->slots[slot].data;
     DWORD type = (m->flags & MRU_BINARY_) ? 3 /* REG_BINARY */ : 1 /* REG_SZ */;
     pSet(m->reg_key, name, 0, type, d.empty() ? (const BYTE *)"" : d.data(), (DWORD)d.size());
@@ -3462,7 +3462,7 @@ static WINAPI BOOL tt_DelMRUString(HANDLE hMRU, int nItem)
         if (m->reg_key) {
             typedef LONG (WINAPI *rdv_t)(HANDLE, LPCWSTR);
             if (auto pDel = a32<rdv_t>("RegDeleteValueW")) {
-                WCHAR name[2] = { (WCHAR)(L'a' + slot), 0 };
+                WCHAR name[2] = { (WCHAR)(u'a' + slot), 0 };
                 pDel(m->reg_key, name);
             }
         }

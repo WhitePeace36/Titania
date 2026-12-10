@@ -1747,7 +1747,13 @@ static void lazy_dir_build(lazy_dir &d, bool relay = false)
 #else
                             nullptr,
 #endif
-                            table, relay, (uint32_t)(uintptr_t)d.base, reloc,
+                            table, relay,
+#ifdef __x86_64__
+                            0u,
+#else
+                            (uint32_t)(uintptr_t)d.base,
+#endif
+                            reloc,
 #ifndef __x86_64__
                             &reloc_bytes
 #else
@@ -3441,7 +3447,7 @@ static void image_imports(tt_module *m, std::vector<std::string> &out)
     for (uint64_t r = dl->VirtualAddress; dl->VirtualAddress && dl->Size && rva_in(m->size, r, 32); r += 32) {
         const DWORD *d = (const DWORD *)(m->base + r);
         if (!d[1]) break;
-        uint64_t n = d[0] & 1 ? d[1] : (uint64_t)(DWORD)(d[1] - (DWORD)(uintptr_t)m->base);
+        uint64_t n = d[0] & 1 ? d[1] : (uint64_t)(DWORD)(d[1] - (DWORD)((uintptr_t)m->base & 0xFFFFFFFFu));
         if (!rva_str(m->base, m->size, n)) break;
         out.push_back((const char *)m->base + n);
     }

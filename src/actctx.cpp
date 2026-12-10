@@ -917,7 +917,7 @@ static ULONG sxs_str_hash(const WCHAR *w, size_t wn)
     ULONG h = 0;
     for (size_t k = 0; k < wn; k++) {
         WCHAR ch = w[k];
-        if (ch >= L'a' && ch <= L'z') ch = (WCHAR)(ch - 32);
+        if (ch >= u'a' && ch <= u'z') ch = (WCHAR)(ch - 32);
         h = h * 65599u + ch;
     }
     return h;

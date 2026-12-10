@@ -291,7 +291,8 @@ void *engine(void *arg)
         if (!c->writes.empty()) pf[1].events |= POLLOUT;
         pthread_mutex_unlock(&c->m);
         int r = poll(pf, 2, timeout);
-        if (r > 0 && pf[0].revents) { uint64_t v; if (read(c->wake, &v, 8) != 8) {} }
+        if (r < 0 && errno == EINTR) { pthread_mutex_lock(&c->m); continue; }
+        if (r > 0 && pf[0].revents) { uint64_t v; while (read(c->wake, &v, 8) < 0 && errno == EINTR) {} }
         /* a hung-up device (USB adapter unplugged) stays readable with nothing to read: do not spin */
         if (r > 0 && (pf[1].revents & (POLLHUP | POLLERR | POLLNVAL)) && !(pf[1].revents & POLLIN)) usleep(10000);
         pthread_mutex_lock(&c->m);

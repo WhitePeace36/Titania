@@ -846,7 +846,7 @@ void hive_unlock(int hive, bool exclusive)
     Registry::Hive &h = reg.hv[hive];
     if (exclusive) h.ex_depth--; else h.sh_depth--;
     if (h.ex_depth || h.sh_depth) {
-        if (!h.ex_depth && exclusive && h.lock_fd >= 0) flock(h.lock_fd, LOCK_SH);   /* back to the shared lock held around it */
+        if (!h.ex_depth && exclusive && h.lock_fd >= 0) while (flock(h.lock_fd, LOCK_SH) < 0 && errno == EINTR) {}   /* back to the shared lock held around it */
         return;
     }
     if (h.lock_fd >= 0) flock(h.lock_fd, LOCK_UN);

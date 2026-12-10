@@ -297,8 +297,18 @@ DWORD validate_driver_pe(const std::string &unix_path)
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return ERROR_ACCESS_DENIED; }
     if (st.st_size < 0) { close(fd); return ERROR_BAD_EXE_FORMAT_; }
     uint64_t fsz = (uint64_t)st.st_size;
+    auto pread_all = [&](void *buf, size_t len, off_t off) -> bool {
+        size_t got = 0;
+        while (got < len) {
+            ssize_t r = pread(fd, (char *)buf + got, len - got, off + (off_t)got);
+            if (r < 0) { if (errno == EINTR) continue; return false; }
+            if (r == 0) return false;
+            got += (size_t)r;
+        }
+        return true;
+    };
     uint8_t dos[0x40];
-    if (pread(fd, dos, sizeof dos, 0) != (ssize_t)sizeof dos || dos[0] != 'M' || dos[1] != 'Z') {
+    if (!pread_all(dos, sizeof dos, 0) || dos[0] != 'M' || dos[1] != 'Z') {
         close(fd);
         return ERROR_BAD_EXE_FORMAT_;
     }
@@ -309,7 +319,7 @@ DWORD validate_driver_pe(const std::string &unix_path)
         return ERROR_BAD_EXE_FORMAT_;
     }
     uint8_t pe[26];
-    if (pread(fd, pe, sizeof pe, (off_t)pe_off) != (ssize_t)sizeof pe || memcmp(pe, "PE\0\0", 4) != 0) {
+    if (!pread_all(pe, sizeof pe, (off_t)pe_off) || memcmp(pe, "PE\0\0", 4) != 0) {
         close(fd);
         return ERROR_BAD_EXE_FORMAT_;
     }
@@ -498,10 +508,15 @@ bool ctl_read_line(int fd, std::string *out, size_t max, int timeout_ms)
     uint64_t end = tt_tick_ms() + (uint64_t)timeout_ms;
     for (;;) {
         uint64_t now = tt_tick_ms();
+        if (now >= end) return false;
         pollfd p = { fd, POLLIN, 0 };
-        if (now >= end || poll(&p, 1, (int)(end - now)) <= 0) return false;
+        int pr = poll(&p, 1, (int)(end - now));
+        if (pr < 0) { if (errno == EINTR) continue; return false; }
+        if (pr == 0) return false;
         char c;
-        if (read(fd, &c, 1) != 1) return false;
+        ssize_t r;
+        do { r = read(fd, &c, 1); } while (r < 0 && errno == EINTR);
+        if (r != 1) return false;
         if (c == '\n') return true;
         if (out->size() >= max) return false;
         *out += c;
@@ -1044,7 +1059,7 @@ static WINAPI BOOL tt_ChangeServiceConfig2A(HANDLE h, DWORD level, void *info) {
  * prefix: <name>.lock, which the new process inherits and keeps until it serves (`running` is asked under it).
  * wait: until it serves (the API, StartService); else fire and forget (the process-start hook: the lock taken
  * without blocking, a start already under way is enough). Its exit is reaped by a small host thread. */
-static void *reaper(void *p) { waitpid((pid_t)(intptr_t)p, nullptr, 0); return nullptr; }
+static void *reaper(void *p) { while (waitpid((pid_t)(intptr_t)p, nullptr, 0) < 0 && errno == EINTR) {} return nullptr; }
 static bool keep_env(const char *e)
 {
     static const char *const keep[] = { "HOME=", "USER=", "LOGNAME=", "SHELL=", "PATH=", "LANG=", "LANGUAGE=", "LC_", "TZ=", "XDG_", "WAYLAND_DISPLAY=",
@@ -1486,7 +1501,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
          * close, took a live instance's file away) */
         lockf_ = open((std::string(a.sun_path) + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
         if (lockf_ >= 0 && lockf_ < 3) { int d = fcntl(lockf_, F_DUPFD_CLOEXEC, 3); close(lockf_); lockf_ = d; }   /* never a std fd */
-        if (lockf_ >= 0) flock(lockf_, LOCK_EX);
+        if (lockf_ >= 0) while (flock(lockf_, LOCK_EX) < 0 && errno == EINTR) {}
         int b = -1;
         for (int i = 0; i < 100; i++) {
             mode_t um = umask(077);
@@ -1500,7 +1515,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
             if (!live && e == ECONNREFUSED) { unlink(a.sun_path); continue; }
             if (lockf_ >= 0) flock(lockf_, LOCK_UN);   /* (the live one may want the lock to exit) */
             usleep(20000);
-            if (lockf_ >= 0) flock(lockf_, LOCK_EX);
+            if (lockf_ >= 0) while (flock(lockf_, LOCK_EX) < 0 && errno == EINTR) {}
         }
         struct stat st;
         if (b || listen(ls, 8)) {
@@ -1519,7 +1534,8 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
     while (!__atomic_load_n(&r->stopped, __ATOMIC_ACQUIRE)) {
         pollfd p = { ls, POLLIN, 0 };
         if (ls < 0 || poll(&p, 1, 200) <= 0) { if (ls < 0) usleep(200000); continue; }
-        int c = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
+        int c;
+        do { c = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);
         if (c < 0) continue;
         std::string line;
         if (!tt_hb_peer_ok(c)) TT_TRACE("service %s: a control request from another user or a program that is not Titania refused\n", me.c_str());
@@ -1545,7 +1561,7 @@ template <class C> static BOOL dispatcher(const table_entry<C> *table, bool wide
         close(c);
     }
     if (ls >= 0) {   /* our file, unless a newer instance replaced it: removed while we still listen, then closed */
-        if (lockf_ >= 0) flock(lockf_, LOCK_EX);
+        if (lockf_ >= 0) while (flock(lockf_, LOCK_EX) < 0 && errno == EINTR) {}
         struct stat st;
         if (bound_ino && !lstat(a.sun_path, &st) && st.st_ino == bound_ino) unlink(a.sun_path);
         close(ls);

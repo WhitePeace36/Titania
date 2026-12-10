@@ -936,7 +936,7 @@ static void fs_sync_done(void *d, struct wl_callback *cb, uint32_t t)
 {
     (void)t;
     wl_callback_destroy(cb);
-    __atomic_store_n(&fs_done, (uint32_t)(uintptr_t)d, __ATOMIC_RELEASE);
+    __atomic_store_n(&fs_done, (uint32_t)((uintptr_t)d & 0xFFFFFFFFu), __ATOMIC_RELEASE);
 }
 static const struct wl_callback_listener fs_sync_listener = { fs_sync_done };
 /* under the lock: the request a configure arriving now answers (the low 28 bits, never 0), 0 none or not yet */
@@ -986,7 +986,7 @@ static void max_sync_done(void *d, struct wl_callback *cb, uint32_t t)
 {
     (void)t;
     wl_callback_destroy(cb);
-    __atomic_store_n(&max_done, (uint32_t)(uintptr_t)d, __ATOMIC_RELEASE);
+    __atomic_store_n(&max_done, (uint32_t)((uintptr_t)d & 0xFFFFFFFFu), __ATOMIC_RELEASE);
 }
 static const struct wl_callback_listener max_sync_listener = { max_sync_done };
 bool tt_wl::max_settled(struct tt_wl_window *ww)

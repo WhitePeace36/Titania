@@ -288,7 +288,7 @@ static int ns_create(const std::string &path)
     static const int delay_ms = [] { const char *h = getenv("TITANIA_TEST_HOOKS"), *d = getenv("TT_TEST_NS_CREATE_DELAY"); return h && h[0] == '1' && d ? atoi(d) : 0; }();
     int fd = open(path.substr(0, path.rfind('/')).c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
     if (fd >= 0) {
-        flock(fd, LOCK_EX);
+        while (flock(fd, LOCK_EX) < 0 && errno == EINTR) {}
         char p[40]; snprintf(p, sizeof p, "/proc/self/fd/%d", fd);
         if (!linkat(AT_FDCWD, p, AT_FDCWD, path.c_str(), AT_SYMLINK_FOLLOW)) { if (delay_ms) usleep(delay_ms * 1000); return fd; }
         int e = errno; close(fd);
@@ -301,7 +301,7 @@ static int ns_create(const std::string &path)
     std::string tmp = path + sfx;
     fd = open(tmp.c_str(), O_RDWR | O_CLOEXEC | O_CREAT | O_EXCL, 0600);
     if (fd < 0) return -1;
-    flock(fd, LOCK_EX);
+    while (flock(fd, LOCK_EX) < 0 && errno == EINTR) {}
     int r = link(tmp.c_str(), path.c_str()), e = errno;
     unlink(tmp.c_str());
     if (r) { close(fd); errno = e; return -1; }
@@ -430,7 +430,7 @@ static bool owner_alive(uint32_t tid, uint32_t lock_pid, bool held_long)
     char p[48]; snprintf(p, sizeof p, "/proc/%u/status", tid);   /* /proc/<tid> resolves for any thread of the namespace */
     int fd = open(p, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return errno != ENOENT && errno != ESRCH;
-    char b[512]; ssize_t n = read(fd, b, sizeof b - 1); close(fd);
+    char b[512]; ssize_t n; do { n = read(fd, b, sizeof b - 1); } while (n < 0 && errno == EINTR); close(fd);
     if (n <= 0) return false;   /* exited meanwhile */
     b[n] = 0;
     const char *t = strstr(b, "\nTgid:"), *st = strstr(b, "\nState:\t");
@@ -574,9 +574,17 @@ struct NoSuspend { NoSuspend() { tt_nosuspend_enter(); } ~NoSuspend() { tt_nosus
 static bool page_ready(int fd)
 {
     uint32_t m = 0;
-    return pread(fd, &m, sizeof m, offsetof(tt_shared_page, magic)) == (ssize_t)sizeof m && m;
+    ssize_t r;
+    do { r = pread(fd, &m, sizeof m, offsetof(tt_shared_page, magic)); } while (r < 0 && errno == EINTR);
+    return r == (ssize_t)sizeof m && m;
 }
-static bool pns_ready(int fd) { uint8_t id[16]; return pread(fd, id, sizeof id, 0) == (ssize_t)sizeof id; }
+static bool pns_ready(int fd)
+{
+    uint8_t id[16];
+    ssize_t r;
+    do { r = pread(fd, id, sizeof id, 0); } while (r < 0 && errno == EINTR);
+    return r == (ssize_t)sizeof id;
+}
 tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, bool create, bool *existed, DWORD *err)
 {
     NoSuspend region;
@@ -593,7 +601,7 @@ tt_object *tt_shobj_named(int type, const char *name, const tt_object *init, boo
     if (p == MAP_FAILED) { if (fresh) ns_discard(fd, path); else ns_release(fd, path.c_str()); close(fd); *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     if (fresh) {
         init_page(p, type, init);
-        flock(fd, LOCK_SH);   /* downgrade: others may use it now */
+        while (flock(fd, LOCK_SH) < 0 && errno == EINTR) {}   /* downgrade: others may use it now */
     } else {
         if (__atomic_load_n(&p->magic, __ATOMIC_ACQUIRE) != PAGE_MAGIC || p->type != (uint32_t)type) {
             munmap(p, PAGE_SIZE_); ns_release(fd, NULL); close(fd);
@@ -641,7 +649,9 @@ bool section_ready(int fd)
     if (fstat(fd, &st) || st.st_size <= 0) return false;
     if ((st.st_mode & 0777) != FSEC_MODE) return true;
     uint32_t m = 0;
-    return pread(fd, &m, sizeof m, offsetof(fsec_page, magic)) == (ssize_t)sizeof m && m == FSEC_MAGIC;
+    ssize_t r;
+    do { r = pread(fd, &m, sizeof m, offsetof(fsec_page, magic)); } while (r < 0 && errno == EINTR);
+    return r == (ssize_t)sizeof m && m == FSEC_MAGIC;
 }
 bool writable_prot(DWORD prot) { return (prot & 0xFF) == 0x04 || (prot & 0xFF) == 0x40; }
 /* our entry in a record: its index + 1, 0 when the list is full (others then cannot reach the file through us) */
@@ -704,7 +714,7 @@ bool tt_named_section_open(const char *name, int file_fd, uint64_t size, DWORD p
             if (!size || ftruncate(fd, 0) || ftruncate(fd, (off_t)size)) { ns_discard(fd, path); close(fd); *err = size ? ERROR_NOT_ENOUGH_MEMORY : ERROR_INVALID_PARAMETER; return false; }
             DWORD p = prot & 0xFF;
             fsetxattr(fd, PROT_XATTR, &p, sizeof p, 0);   /* (no xattrs there: openers take PAGE_EXECUTE_READWRITE) */
-            flock(fd, LOCK_SH);
+            while (flock(fd, LOCK_SH) < 0 && errno == EINTR) {}
             out->fd = fd; out->size = size; out->prot = prot;
             return true;
         }
@@ -723,7 +733,7 @@ bool tt_named_section_open(const char *name, int file_fd, uint64_t size, DWORD p
         __atomic_store_n(&p->magic, FSEC_MAGIC, __ATOMIC_RELEASE);
         munmap(m, PAGE_SIZE_);
         out->slot = fsec_add(fd, data);
-        flock(fd, LOCK_SH);
+        while (flock(fd, LOCK_SH) < 0 && errno == EINTR) {}
         out->fd = data; out->hold = fd; out->size = size; out->prot = prot;
         return true;
     }
@@ -738,7 +748,9 @@ bool tt_named_section_open(const char *name, int file_fd, uint64_t size, DWORD p
     }
     fsec_page h;
     int data = -1;
-    if (pread(fd, &h, sizeof h, 0) != (ssize_t)sizeof h || h.magic != FSEC_MAGIC) *err = ERROR_INVALID_HANDLE;
+    ssize_t r;
+    do { r = pread(fd, &h, sizeof h, 0); } while (r < 0 && errno == EINTR);
+    if (r != (ssize_t)sizeof h || h.magic != FSEC_MAGIC) *err = ERROR_INVALID_HANDLE;
     else data = fsec_reach(h, err);
     if (data < 0) { ns_release(fd, path.c_str()); close(fd); return false; }
     out->slot = fsec_add(fd, data);
@@ -773,7 +785,8 @@ int tt_named_section_bundle(int data_fd, int hold)
     struct cmsghdr *c = CMSG_FIRSTHDR(&m);
     c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof fds);
     memcpy(CMSG_DATA(c), fds, sizeof fds);
-    ssize_t r = sendmsg(sv[0], &m, MSG_NOSIGNAL);
+    ssize_t r;
+    do { r = sendmsg(sv[0], &m, MSG_NOSIGNAL); } while (r < 0 && errno == EINTR);
     close(sv[0]); close(h);
     if (r != 1) { close(sv[1]); return -1; }
     return sv[1];
@@ -908,10 +921,17 @@ HANDLE pns_open(void *sa, const void *bd, const WCHAR *alias, bool create, bool 
         fd = ns_open(path, create, &fresh, &err, pns_ready);
         if (fd >= 0 && create && !fresh) { ns_release(fd, NULL); close(fd); fd = -1; err = ERROR_ALREADY_EXISTS; }   /* one creator */
         else if (fd >= 0 && fresh) {   /* this namespace's creation id, written under the exclusive hold */
-            if (getrandom(id, sizeof id, 0) != (ssize_t)sizeof id || pwrite(fd, id, sizeof id, 0) != (ssize_t)sizeof id) {
+            ssize_t gr, pw = -1;
+            do { gr = getrandom(id, sizeof id, 0); } while (gr < 0 && errno == EINTR);
+            if (gr == (ssize_t)sizeof id) do { pw = pwrite(fd, id, sizeof id, 0); } while (pw < 0 && errno == EINTR);
+            if (pw != (ssize_t)sizeof id) {
                 ns_discard(fd, path); close(fd); fd = -1; err = ERROR_NOT_ENOUGH_MEMORY;
-            } else flock(fd, LOCK_SH);
-        } else if (fd >= 0 && pread(fd, id, sizeof id, 0) != (ssize_t)sizeof id) { ns_release(fd, path.c_str()); close(fd); fd = -1; err = ERROR_FILE_NOT_FOUND; }
+            } else while (flock(fd, LOCK_SH) < 0 && errno == EINTR) {}
+        } else if (fd >= 0) {
+            ssize_t pr;
+            do { pr = pread(fd, id, sizeof id, 0); } while (pr < 0 && errno == EINTR);
+            if (pr != (ssize_t)sizeof id) { ns_release(fd, path.c_str()); close(fd); fd = -1; err = ERROR_FILE_NOT_FOUND; }
+        }
     }
     if (fd < 0) { tt_set_last_error(err); return NULL; }
     /* a namespace is its boundary plus its creation: objects of a destroyed one (or one whose last handle

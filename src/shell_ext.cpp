@@ -39,7 +39,7 @@ typedef struct {
 TT_ASSERT64(sizeof(SEIW) == 112, "SHELLEXECUTEINFOW layout");
 #define SEE_MASK_NOCLOSEPROCESS 0x40
 
-static void *reap(void *p) { int st; waitpid((pid_t)(intptr_t)p, &st, 0); return nullptr; }
+static void *reap(void *p) { int st; while (waitpid((pid_t)(intptr_t)p, &st, 0) < 0 && errno == EINTR) {} return nullptr; }
 /* a host program, detached: the desktop's handler for documents and URLs. It (and the browser or
  * viewer it starts) outlives the program, so it gets its own session, /dev/null for stdin, stdout
  * and stderr and no other descriptor (bug: it inherited the program's terminal and pipes, so
@@ -268,8 +268,8 @@ static int host_open_path(const std::u16string &win, int depth)
     if (S_ISREG(st.st_mode)) {   /* a host program by content, whatever its name and mode (review R4) */
         int fd = open(target.c_str(), O_RDONLY | O_CLOEXEC);
         char m[64] = {};
-        ssize_t n = fd >= 0 ? read(fd, m, sizeof m - 1) : 0;
-        if (fd >= 0) close(fd);
+        ssize_t n = 0;
+        if (fd >= 0) { do { n = read(fd, m, sizeof m - 1); } while (n < 0 && errno == EINTR); close(fd); }
         const char *b = m;
         if (n >= 3 && !memcmp(b, "\xEF\xBB\xBF", 3)) b += 3;
         while (*b == ' ' || *b == '\t' || *b == '\r' || *b == '\n') b++;

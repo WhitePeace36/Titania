@@ -490,7 +490,7 @@ static tt_wstr ask_output_file(const tt_wstr &title)
     UI("user32", GetActiveWindow, HWND (WINAPI *)(void));
     WCHAR file[1024] = {};
     tt_wstr base = title.empty() ? wstr_of(u"Untitled") : title;
-    for (WCHAR &c : base) if (c < 32 || wcschr(L"\\/:*?\"<>|", (wchar_t)c)) c = '_';
+    for (WCHAR &c : base) if (c < 32 || (c <= 0x7f && strchr("\\/:*?\"<>|", (char)c))) c = '_';
     if (base.size() > 200) base.resize(200);
     base += wstr_of(u".pdf");
     copy_w(file, base, 1024);

@@ -634,7 +634,8 @@ static bool is_64bit_image(int dfd, const char *name)
     int fd = openat(dfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return false;
     uint8_t h[512];
-    ssize_t n = read(fd, h, sizeof h);
+    ssize_t n;
+    do { n = read(fd, h, sizeof h); } while (n < 0 && errno == EINTR);
     close(fd);
     if (n < 0x40 || h[0] != 'M' || h[1] != 'Z') return false;
     uint32_t pe; memcpy(&pe, h + 0x3C, 4);
@@ -653,8 +654,18 @@ static bool migrate_copy(int from, const char *name, int to, mode_t mode)
     bool ok = true;
     char b[65536];
     ssize_t r;
-    while ((r = read(in, b, sizeof b)) > 0)
-        for (ssize_t o = 0; o < r; ) { ssize_t w = write(out, b + o, (size_t)(r - o)); if (w <= 0) { ok = false; break; } o += w; }
+    for (;;) {
+        r = read(in, b, sizeof b);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        for (ssize_t o = 0; o < r; ) {
+            ssize_t w = write(out, b + o, (size_t)(r - o));
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) { ok = false; break; }
+            o += w;
+        }
+        if (!ok) break;
+    }
     if (r < 0) ok = false;
     close(in);
     if (close(out)) ok = false;
@@ -735,7 +746,12 @@ static void wow64_migrate(const char *prefix, bool fresh)
     }
     char line[64];
     int l = snprintf(line, sizeof line, "copied=%d\n", copied);
-    ssize_t w = write(mfd, line, (size_t)l); (void)w;
+    for (size_t o = 0; o < (size_t)l; ) {
+        ssize_t w = write(mfd, line + o, (size_t)l - o);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) break;
+        o += (size_t)w;
+    }
     close(mfd);
 }
 
@@ -743,7 +759,8 @@ static bool wine_marked_fd(int fd)
 {
     static const char sig[][21] = { "Wine builtin DLL", "Wine placeholder DLL" };
     char h[0x40 + sizeof sig[0]];
-    ssize_t n = pread(fd, h, sizeof h, 0);
+    ssize_t n;
+    do { n = pread(fd, h, sizeof h, 0); } while (n < 0 && errno == EINTR);
     if (n < 0x40 || h[0] != 'M' || h[1] != 'Z') return false;
     for (const char *s : sig) {
         size_t l = strlen(s) + 1;   /* with its NUL, as Wine compares it */
@@ -977,9 +994,12 @@ static void wow64_twin_merge(const char *prefix)
     if (!twin()) return;   /* (Wine names it syswow64; a Titania-made prefix has the alias symlink there; a casefolded file system one entry) */
     std::string lock = std::string(prefix) + "/.titania-twin-merge";
     int lfd = open(lock.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
-    if (lfd < 0 || flock(lfd, LOCK_EX)) { if (lfd >= 0) close(lfd); return; }
+    int fl = -1;
+    if (lfd >= 0) do { fl = flock(lfd, LOCK_EX); } while (fl < 0 && errno == EINTR);
+    if (lfd < 0 || fl) { if (lfd >= 0) close(lfd); return; }
     char id[96], had[96] = "";
-    ssize_t hl = pread(lfd, had, sizeof had - 1, 0);
+    ssize_t hl;
+    do { hl = pread(lfd, had, sizeof had - 1, 0); } while (hl < 0 && errno == EINTR);
     if (hl > 0) had[hl] = 0;
     if (!twin()) { close(lfd); return; }   /* another process merged it meanwhile (review 220 R-L1) */
     /* the two directories' identities (not their times: what this start writes into the twin after a failed merge,
@@ -1015,7 +1035,11 @@ static void wow64_twin_merge(const char *prefix)
     for (const std::string &e : m.left) tt_log("prefix:   kept in %s: %s\n", where, e.c_str());
     if (err) {
         tt_log("prefix: %s and %s are both there (%s); not tried again (remove %s to retry)\n", tdir.c_str(), kdir.c_str(), strerror(err), lock.c_str());
-        if (ftruncate(lfd, 0) == 0 && pwrite(lfd, id, strlen(id), 0) < 0) {}
+        if (ftruncate(lfd, 0) == 0) {
+            ssize_t pw;
+            do { pw = pwrite(lfd, id, strlen(id), 0); } while (pw < 0 && errno == EINTR);
+            (void)pw;
+        }
     } else if (hl > 0 && ftruncate(lfd, 0)) {}
     close(lfd);
 }
@@ -1141,7 +1165,16 @@ static void prefix_init(void)
         char rel[64]; snprintf(rel, sizeof rel, "drive_c/windows/%s", ini[0]);
         tt_prefix_path(buf, sizeof buf, tt_prefix, rel);
         int fd = open(buf, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-        if (fd >= 0) { ssize_t w = write(fd, ini[1], strlen(ini[1])); (void)w; close(fd); }
+        if (fd >= 0) {
+            size_t len = strlen(ini[1]), o = 0;
+            while (o < len) {
+                ssize_t w = write(fd, ini[1] + o, len - o);
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) break;
+                o += (size_t)w;
+            }
+            close(fd);
+        }
     }
     const char *ud[] = { "AppData/Roaming", "AppData/Local/Temp", "Documents", "Saved Games", NULL };
     for (int i = 0; ud[i]; i++) {

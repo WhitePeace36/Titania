@@ -545,7 +545,7 @@ void client_died(DWORD pid)
     }
 }
 typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-DWORD WINAPI client_died_thread(void *p) { client_died((DWORD)(uintptr_t)p); return 0; }
+DWORD WINAPI client_died_thread(void *pid_arg) { client_died((DWORD)((uintptr_t)pid_arg & 0xFFFFFFFFu)); return 0; }
 /* a dead client's references go on a thread of their own: releasing them may wait for an STA that does not
  * pump right now, and the listener must go on accepting connections meanwhile (review 103 F10) */
 void client_died_async(DWORD pid)
@@ -1777,7 +1777,7 @@ HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
     /* one launch at a time per class (two clients must not start two servers) */
     std::string lp = cp + ".lock";
     int lfd = open(lp.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-    if (lfd >= 0) flock(lfd, LOCK_EX);
+    if (lfd >= 0) while (flock(lfd, LOCK_EX) < 0 && errno == EINTR) {}
     if (ask_running(clsid, iid, out, &hr)) { if (lfd >= 0) close(lfd); return hr; }   /* another client started it meanwhile */
     size_t n = tt_wcslen(cmd);
     const char *arg = " -Embedding";

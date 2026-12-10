@@ -503,7 +503,7 @@ std::vector<ws> split_locales(const WCHAR *locales)
     if (!locales || !locales[0]) return out;
     ws cur;
     for (const WCHAR *p = locales; ; p++) {
-        if (*p == 0 || *p == L';') {
+        if (*p == 0 || *p == u';') {
             size_t a = 0, b = cur.size();
             while (a < b && (cur[a] == u' ' || cur[a] == u'\t')) a++;
             while (b > a && (cur[b - 1] == u' ' || cur[b - 1] == u'\t')) b--;

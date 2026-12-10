@@ -115,7 +115,8 @@ static uint8_t probe_pid_wow64(pid_t pid)
     unsigned char hdr[5] = {};
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
-    ssize_t n = read(fd, hdr, 5);
+    ssize_t n;
+    do { n = read(fd, hdr, 5); } while (n < 0 && errno == EINTR);
     close(fd);
     if (n != 5) return 0;
     return hdr[4] == 1 /* ELFCLASS32 */ ? 2 : 1;
@@ -126,12 +127,14 @@ static uint8_t probe_pe_wow64(const std::string &path)
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
     uint8_t dos[64] = {};
-    ssize_t n = read(fd, dos, sizeof dos);
+    ssize_t n;
+    do { n = read(fd, dos, sizeof dos); } while (n < 0 && errno == EINTR);
     if (n < 64 || dos[0] != 'M' || dos[1] != 'Z') { close(fd); return 0; }
     uint32_t pe_off = 0;
     memcpy(&pe_off, dos + 60, 4);
     uint8_t pe[6] = {};
-    n = pe_off <= 0x1000000u ? pread(fd, pe, sizeof pe, (off_t)pe_off) : -1;
+    if (pe_off <= 0x1000000u) do { n = pread(fd, pe, sizeof pe, (off_t)pe_off); } while (n < 0 && errno == EINTR);
+    else n = -1;
     close(fd);
     if (n != 6 || pe[0] != 'P' || pe[1] != 'E' || pe[2] != 0 || pe[3] != 0) return 0;
     uint16_t mach = 0;
@@ -634,7 +637,7 @@ void tt_spawn_main_ended(DWORD code)
     __atomic_thread_fence(__ATOMIC_RELEASE);
     futex(&sh->main_state, FUTEX_WAKE, INT32_MAX);
     int fd = __atomic_exchange_n(&main_end_fd, -1, __ATOMIC_ACQ_REL);
-    if (fd >= 0) { ssize_t r = write(fd, "e", 1); (void)r; close(fd); }
+    if (fd >= 0) { ssize_t r; do { r = write(fd, "e", 1); } while (r < 0 && errno == EINTR); (void)r; close(fd); }
 }
 
 /* ================================================================== exit monitor (native thread) */
@@ -873,10 +876,20 @@ bool is_pe(const std::string &unix_path, int *subsys = nullptr)
     if (subsys) *subsys = 0;
     int fd = open(unix_path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
-    char mz[2] = {}; bool ok = read(fd, mz, 2) == 2 && mz[0] == 'M' && mz[1] == 'Z';
+    auto pread_eq = [&](void *buf, size_t len, off_t off) -> bool {
+        size_t got = 0;
+        while (got < len) {
+            ssize_t r = pread(fd, (char *)buf + got, len - got, off + (off_t)got);
+            if (r < 0) { if (errno == EINTR) continue; return false; }
+            if (r == 0) return false;
+            got += (size_t)r;
+        }
+        return true;
+    };
+    char mz[2] = {}; bool ok = pread_eq(mz, 2, 0) && mz[0] == 'M' && mz[1] == 'Z';
     uint32_t lfanew = 0, sig = 0; uint16_t ss = 0;
-    if (ok && subsys && pread(fd, &lfanew, 4, 0x3C) == 4 && lfanew < 0x10000000u && pread(fd, &sig, 4, lfanew) == 4 && sig == 0x4550
-        && pread(fd, &ss, 2, (off_t)lfanew + 4 + 20 + 68 /* Subsystem: the same place in PE32 and PE32+ */) == 2)
+    if (ok && subsys && pread_eq(&lfanew, 4, 0x3C) && lfanew < 0x10000000u && pread_eq(&sig, 4, (off_t)lfanew) && sig == 0x4550
+        && pread_eq(&ss, 2, (off_t)lfanew + 4 + 20 + 68 /* Subsystem: the same place in PE32 and PE32+ */))
         *subsys = ss;
     close(fd);
     return ok;
@@ -2899,8 +2912,18 @@ NTSTATUS read_pe_image_info(const std::string &unix_path, SECTION_IMAGE_INFORMAT
     if (S_ISDIR(st.st_mode)) { close(fd); return UP_FILE_IS_A_DIRECTORY; }
     if (!S_ISREG(st.st_mode)) { close(fd); return UP_ACCESS_DENIED; }
 
+    auto pread_eq = [&](void *buf, size_t len, off_t off) -> bool {
+        size_t got = 0;
+        while (got < len) {
+            ssize_t r = pread(fd, (char *)buf + got, len - got, off + (off_t)got);
+            if (r < 0) { if (errno == EINTR) continue; return false; }
+            if (r == 0) return false;
+            got += (size_t)r;
+        }
+        return true;
+    };
     uint8_t dos[64];
-    if (pread(fd, dos, sizeof dos, 0) < (ssize_t)sizeof dos || dos[0] != 'M' || dos[1] != 'Z') {
+    if (!pread_eq(dos, sizeof dos, 0) || dos[0] != 'M' || dos[1] != 'Z') {
         close(fd);
         fail_state = PsCreateFailOnSectionCreate;
         return UP_INVALID_IMAGE_NOT_MZ;
@@ -2913,7 +2936,7 @@ NTSTATUS read_pe_image_info(const std::string &unix_path, SECTION_IMAGE_INFORMAT
         return UP_INVALID_IMAGE_FORMAT;
     }
     uint8_t nt[24];
-    if (pread(fd, nt, sizeof nt, (off_t)lfanew) != (ssize_t)sizeof nt) {
+    if (!pread_eq(nt, sizeof nt, (off_t)lfanew)) {
         close(fd);
         fail_state = PsCreateFailExeFormat;
         return UP_INVALID_IMAGE_FORMAT;
@@ -2936,7 +2959,7 @@ NTSTATUS read_pe_image_info(const std::string &unix_path, SECTION_IMAGE_INFORMAT
     }
     uint8_t opt[112];
     size_t want_opt = opt_size < sizeof opt ? opt_size : sizeof opt;
-    if (pread(fd, opt, want_opt, (off_t)lfanew + 24) != (ssize_t)want_opt) {
+    if (!pread_eq(opt, want_opt, (off_t)lfanew + 24)) {
         close(fd);
         fail_state = PsCreateFailExeFormat;
         return UP_INVALID_IMAGE_FORMAT;

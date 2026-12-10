@@ -2467,7 +2467,9 @@ echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage
     int64_t t0_ns = now_ns();
     int64_t timeout_ns = (int64_t)timeout * 1000000LL;
     int64_t deadline_ns = (timeout_ns > INT64_MAX - t0_ns) ? INT64_MAX : t0_ns + timeout_ns;
-    if (sendto(s, pkt.data(), pkt.size(), 0, (const sockaddr *)&dst, fam == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6)) < 0) {
+    ssize_t sr;
+    do { sr = sendto(s, pkt.data(), pkt.size(), 0, (const sockaddr *)&dst, fam == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6)); } while (sr < 0 && errno == EINTR);
+    if (sr < 0) {
         r.status = errno == ENETUNREACH ? IP_DEST_NET_UNREACHABLE_ : errno == EHOSTUNREACH ? IP_DEST_HOST_UNREACHABLE_ : errno == EMSGSIZE ? IP_PACKET_TOO_BIG_ : IP_GENERAL_FAILURE_;
         close(s); return r;
     }
@@ -2482,7 +2484,9 @@ echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage
         if (sec > INT32_MAX) sec = INT32_MAX;
         timespec ts = { (time_t)sec, (long)(rem_ns % 1000000000LL) };
         pollfd p = { s, POLLIN | POLLERR, 0 };
-        if (ppoll(&p, 1, &ts, nullptr) <= 0) continue;
+        int pr = ppoll(&p, 1, &ts, nullptr);
+        if (pr < 0) { if (errno == EINTR) continue; break; }
+        if (pr == 0) continue;
         alignas(16) char ctl[512]; sockaddr_storage from;
         iovec v = { buf.data(), buf.size() };
         msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1; m.msg_name = &from; m.msg_namelen = sizeof from; m.msg_control = ctl; m.msg_controllen = sizeof ctl;

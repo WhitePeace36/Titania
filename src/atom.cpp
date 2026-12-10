@@ -763,7 +763,8 @@ static WINAPI ATOM_ tt_AddAtomA(const char *s)
 {
     ATOM_ a = 0;
     if (integral(s, &a)) return a;
-    if (strlen(s) > MAX_ATOM_LEN * 3) { tt_set_last_error(87); return 0; }
+    size_t slen = 0;
+    if (!tt_safe_cstrnlen(s, MAX_ATOM_LEN * 3 + 1, &slen)) { tt_set_last_error(87); return 0; }
     WCHAR *w = tt_acp2w(s, -1);
     if (!w) { tt_set_last_error(87); return 0; }
     bool ok = ok_or_error(local_add(get_local_table(), w, &a));
@@ -780,7 +781,8 @@ static WINAPI ATOM_ tt_FindAtomA(const char *s)
 {
     ATOM_ a = 0;
     if (integral(s, &a)) return a;
-    if (strlen(s) > MAX_ATOM_LEN * 3) { tt_set_last_error(87); return 0; }
+    size_t slen = 0;
+    if (!tt_safe_cstrnlen(s, MAX_ATOM_LEN * 3 + 1, &slen)) { tt_set_last_error(87); return 0; }
     WCHAR *w = tt_acp2w(s, -1);
     if (!w) { tt_set_last_error(87); return 0; }
     bool ok = ok_or_error(local_find(get_local_table(), w, &a));

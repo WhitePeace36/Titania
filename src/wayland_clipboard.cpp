@@ -508,7 +508,7 @@ void tt_wl::clip_confirm_locked(uint32_t gen)
 static void clip_settled(void *d, struct wl_callback *cb, uint32_t t)
 {
     wl_callback_destroy(cb);
-    uint32_t gen = (uint32_t)(uintptr_t)d;
+    uint32_t gen = (uint32_t)((uintptr_t)d & 0xFFFFFFFFu);
     tt_wl_lock();
     clip_src *r = NULL;
     for (clip_src &x : clip_srcs) if (x.gen == gen) r = &x;

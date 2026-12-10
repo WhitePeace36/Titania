@@ -196,7 +196,7 @@ void sync_text(Combo *c)
 {
     if (!c->edit) { invalidate(c->hwnd); return; }
     int i = cur(c);
-    if (i < 0) { send(c->edit, 0x000C /* WM_SETTEXT */, 0, c->unicode ? (LPARAM)L"" : (LPARAM)""); return; }
+    if (i < 0) { send(c->edit, 0x000C /* WM_SETTEXT */, 0, c->unicode ? (LPARAM)u"" : (LPARAM)""); return; }
     int n = (int)send(c->list, LB_GETTEXTLEN, (WPARAM)i, 0);
     if (n < 0) return;
     void *buf = calloc((size_t)n + 1, c->unicode ? 2 : 1);
@@ -517,7 +517,7 @@ LRESULT combo_msg(Combo *c, UINT m, WPARAM wp, LPARAM lp, bool *handled)
     case 0x0149: return send(c->list, LB_GETTEXTLEN, wp, 0);                                           /* CB_GETLBTEXTLEN */
     case 0x014B:                                                                                        /* CB_RESETCONTENT */
         send(c->list, LB_RESETCONTENT, 0, 0);
-        if (c->edit) send(c->edit, 0x000C, 0, c->unicode ? (LPARAM)L"" : (LPARAM)"");
+        if (c->edit) send(c->edit, 0x000C, 0, c->unicode ? (LPARAM)u"" : (LPARAM)"");
         invalidate(c->hwnd);
         return TRUE;
     case 0x014C: return send(c->list, LB_FINDSTRING, wp, lp);                                          /* CB_FINDSTRING */

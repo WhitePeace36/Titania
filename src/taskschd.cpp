@@ -2012,7 +2012,7 @@ struct TaskService final : Disp<TaskService, ITaskService_> {
         *out = nullptr;
         if (!connected) return ERR_ONLY_IF_CONNECTED;
         if (!path || !*path) { *out = new TaskFolder({}, true); return S_OK; }
-        TaskFolder root({}, path[0] == L'\\');
+        TaskFolder root({}, path[0] == u'\\');
         return root.GetFolder(path, out);
     }
     HRESULT WINAPI GetRunningTasks(LONG flags, IRunningTaskCollection_ **out) override

@@ -310,13 +310,22 @@ bool tt_vk_has_device(void)
             size_t n = 0;
             bool eof = false;
             struct pollfd p = { fd[0], POLLIN, 0 };
-            while (n < sizeof buf - 1 && poll(&p, 1, 10000) > 0) {
-                ssize_t r = read(fd[0], buf + n, sizeof buf - 1 - n);
+            struct timespec dl; clock_gettime(CLOCK_MONOTONIC, &dl);
+            dl.tv_sec += 10;
+            while (n < sizeof buf - 1) {
+                struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+                int64_t rem = (int64_t)(dl.tv_sec - now.tv_sec) * 1000 + (dl.tv_nsec - now.tv_nsec) / 1000000;
+                if (rem <= 0) break;
+                int pr = poll(&p, 1, (int)rem);
+                if (pr < 0) { if (errno == EINTR) continue; break; }
+                if (pr == 0) break;
+                ssize_t r;
+                do { r = read(fd[0], buf + n, sizeof buf - 1 - n); } while (r < 0 && errno == EINTR);
                 if (r <= 0) { eof = true; break; }
                 n += (size_t)r;
             }
             if (!eof) kill(pid, SIGKILL);   /* our own child, hung (or more output than a number) */
-            waitpid(pid, nullptr, 0);       /* ECHILD when a SIGCHLD handler reaped it: the output decides */
+            while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}   /* ECHILD when a SIGCHLD handler reaped it: the output decides */
             if (eof && n && buf[0] >= '0' && buf[0] <= '9') c = atoi(buf) > 0;
             TT_TRACE("d7vk: titania --vk-devices said \"%.*s\"%s\n", (int)strcspn(buf, "\n"), buf, eof ? "" : " (no answer in 10 s)");
         }

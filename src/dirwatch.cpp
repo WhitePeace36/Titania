@@ -392,7 +392,8 @@ static void *watcher(void *)
     alignas(inotify_event) char buf[16384];
     for (;;) {
         epoll_event evs[16];
-        int n = epoll_wait(ep, evs, 16, -1);
+        int n;
+        do { n = epoll_wait(ep, evs, 16, -1); } while (n < 0 && errno == EINTR);
         for (int i = 0; i < n; i++) {
             dw_completion comp;
             std::vector<std::pair<std::string, int>> new_dirs;
@@ -403,8 +404,12 @@ static void *watcher(void *)
             auto it = live.find(evs[i].data.u64);
             if (it != live.end()) {
                 tt_dirwatch *w = it->second;
-                ssize_t r;
-                while ((r = read(w->ino, buf, sizeof buf)) > 0) handle_events(w, buf, r, &comp, &new_dirs);
+                for (;;) {
+                    ssize_t r = read(w->ino, buf, sizeof buf);
+                    if (r < 0 && errno == EINTR) continue;
+                    if (r <= 0) break;
+                    handle_events(w, buf, r, &comp, &new_dirs);
+                }
                 if (!new_dirs.empty()) { wid = w->id; wroot = w->root; wfilter = w->filter; }
             }
             pthread_mutex_unlock(&dw_lock);

@@ -151,13 +151,25 @@ static WINAPI BOOL tt_WinHelpA(HWND h, LPCSTR file, UINT cmd, ULONG_PTR data) { 
 static WINAPI LONG tt_TabbedTextOutA(HDC dc, int x, int y, LPCSTR s, int n, int ntabs, const INT *tabs, int origin)
 {
     if (!s) return 0;
-    tt::A16 w(s, n < 0 ? (int)strlen(s) : n);
+    int slen = n;
+    if (slen < 0) {
+        size_t l = 0;
+        if (!tt_safe_cstrnlen(s, 0x100000u, &l)) return 0;
+        slen = (int)l;
+    }
+    tt::A16 w(s, slen);
     return api<LONG (WINAPI *)(HDC, int, int, LPCWSTR, int, int, const INT *, int)>("user32", "TabbedTextOutW")(dc, x, y, w.c_str(), (int)tt_wcslen(w.c_str()), ntabs, tabs, origin);
 }
 static WINAPI DWORD tt_GetTabbedTextExtentA(HDC dc, LPCSTR s, int n, int ntabs, const INT *tabs)
 {
     if (!s) return 0;
-    tt::A16 w(s, n < 0 ? (int)strlen(s) : n);
+    int slen = n;
+    if (slen < 0) {
+        size_t l = 0;
+        if (!tt_safe_cstrnlen(s, 0x100000u, &l)) return 0;
+        slen = (int)l;
+    }
+    tt::A16 w(s, slen);
     return api<DWORD (WINAPI *)(HDC, LPCWSTR, int, int, const INT *)>("user32", "GetTabbedTextExtentW")(dc, w.c_str(), (int)tt_wcslen(w.c_str()), ntabs, tabs);
 }
 

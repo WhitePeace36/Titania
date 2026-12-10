@@ -1519,6 +1519,30 @@ namespace { std::vector<int> test_conns; pthread_mutex_t test_conns_lock = PTHRE
 /* a packet of our own making to pid's broker connection: hdr + data (n bytes inline), or with memfd_size a
  * memfd of that (sparse) size that claims hdr->len = memfd_size; the reply into rep/out. 1 replied, 0 no reply
  * (closed), -1 no connection */
+static int poll_in_eintr(int fd, int timeout_ms)
+{
+    if (timeout_ms <= 0) {
+        pollfd p = { fd, POLLIN, 0 };
+        int r;
+        do { r = poll(&p, 1, timeout_ms); } while (r < 0 && errno == EINTR);
+        return r;
+    }
+    struct timespec dl;
+    clock_gettime(CLOCK_MONOTONIC, &dl);
+    dl.tv_sec += timeout_ms / 1000;
+    dl.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (dl.tv_nsec >= 1000000000L) { dl.tv_sec++; dl.tv_nsec -= 1000000000L; }
+    for (;;) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        int64_t rem = (int64_t)(dl.tv_sec - now.tv_sec) * 1000 + (dl.tv_nsec - now.tv_nsec) / 1000000;
+        if (rem <= 0) return 0;
+        pollfd p = { fd, POLLIN, 0 };
+        int r = poll(&p, 1, (int)rem);
+        if (r < 0 && errno == EINTR) continue;
+        return r;
+    }
+}
 int tt_xm_test_packet(pid_t pid, const tt_xm_hdr *hdr, const void *data, size_t n, uint64_t memfd_size, tt_xm_hdr *rep, std::vector<uint8_t> *out, int timeout_ms)
 {
     int fd = tt_hbroker_window_messages(pid, false, NULL);
@@ -1537,11 +1561,11 @@ int tt_xm_test_packet(pid_t pid, const tt_xm_hdr *hdr, const void *data, size_t 
         c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
         memcpy(CMSG_DATA(c), &mfd, sizeof mfd);
     } else x.len = (uint32_t)n;
-    ssize_t r = sendmsg(fd, &m, MSG_NOSIGNAL);
+    ssize_t r;
+    do { r = sendmsg(fd, &m, MSG_NOSIGNAL); } while (r < 0 && errno == EINTR);
     if (mfd >= 0) close(mfd);
     int res = 0;
-    pollfd p = { fd, POLLIN, 0 };
-    if (r > 0 && poll(&p, 1, timeout_ms) > 0 && tt_xm_read(fd, rep, out)) res = 1;
+    if (r > 0 && poll_in_eintr(fd, timeout_ms) > 0 && tt_xm_read(fd, rep, out)) res = 1;
     close(fd);
     return res;
 }
@@ -1555,8 +1579,7 @@ int tt_xm_test_conns(pid_t pid, int count)
         int fd = tt_hbroker_window_messages(pid, false, NULL);
         if (fd < 0) continue;
         tt_xm_hdr q = {}, rep; q.op = XM_LIST; std::vector<uint8_t> out;
-        pollfd p = { fd, POLLIN, 0 };
-        if (tt_xm_write(fd, &q, NULL, 0) && poll(&p, 1, 2000) > 0 && tt_xm_read(fd, &rep, &out)) ok++;
+        if (tt_xm_write(fd, &q, NULL, 0) && poll_in_eintr(fd, 2000) > 0 && tt_xm_read(fd, &rep, &out)) ok++;
         test_conns.push_back(fd);
     }
     return ok;

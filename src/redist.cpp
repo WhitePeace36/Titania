@@ -123,9 +123,12 @@ int open_prefix_temp(const std::string &prefix)
     for (const char *c : { "drive_c", "windows", "temp" }) {
         if (fd < 0) return -1;
         std::string name = c;   /* in the case the prefix has it (Windows: Temp), never a second one beside it */
-        if (DIR *d = fdopendir(dup(fd))) {
-            while (struct dirent *de = readdir(d)) if (!strcasecmp(de->d_name, c)) { name = de->d_name; if (!strcmp(de->d_name, c)) break; }
-            closedir(d);
+        int dfd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        if (dfd >= 0) {
+            if (DIR *d = fdopendir(dfd)) {
+                while (struct dirent *de = readdir(d)) if (!strcasecmp(de->d_name, c)) { name = de->d_name; if (!strcmp(de->d_name, c)) break; }
+                closedir(d);
+            } else close(dfd);
         }
         mkdirat(fd, name.c_str(), 0755);   /* EEXIST for whatever is there, a link too: the open decides */
         int n = openat(fd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -156,13 +159,41 @@ bool fresh_temp(const std::string &prefix, const char *name)
     close(t);
     return ok;
 }
+bool write_all(int fd, const void *buf, size_t len)
+{
+    const char *p = (const char *)buf;
+    size_t o = 0;
+    while (o < len) {
+        ssize_t w = write(fd, p + o, len - o);
+        if (w < 0) { if (errno == EINTR) continue; return false; }
+        if (w == 0) return false;
+        o += (size_t)w;
+    }
+    return true;
+}
+ssize_t pread_all(int fd, void *buf, size_t len, off_t off)
+{
+    size_t got = 0;
+    while (got < len) {
+        ssize_t r = pread(fd, (char *)buf + got, len - got, off + (off_t)got);
+        if (r < 0) { if (errno == EINTR) continue; return -1; }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    return (ssize_t)got;
+}
 bool read_text(const std::string &path, std::string &out)
 {
     out.clear();
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
     char buf[65536]; ssize_t n;
-    while ((n = read(fd, buf, sizeof buf)) > 0) out.append(buf, (size_t)n);
+    for (;;) {
+        n = read(fd, buf, sizeof buf);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        out.append(buf, (size_t)n);
+    }
     close(fd);
     return n == 0;
 }
@@ -171,7 +202,7 @@ bool write_atomic(const std::string &path, const std::string &data)
     std::string tmp = path + ".tmp-" + std::to_string(getpid());
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return false;
-    bool ok = write(fd, data.data(), data.size()) == (ssize_t)data.size();
+    bool ok = write_all(fd, data.data(), data.size());
     ok = !close(fd) && ok;
     if (ok && !rename(tmp.c_str(), path.c_str())) return true;
     unlink(tmp.c_str());
@@ -225,7 +256,7 @@ bool write_file_excl(const std::string &path, const std::string &data)
 {
     int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0700);
     if (fd < 0) return false;
-    bool ok = write(fd, data.data(), data.size()) == (ssize_t)data.size();
+    bool ok = write_all(fd, data.data(), data.size());
     return !close(fd) && ok;
 }
 /* A ZIP archive's member (a NuGet package's file) into `out`: stored or deflated, CRC-checked, no larger than
@@ -277,7 +308,7 @@ bool zip_extract(const std::string &zip, const char *member, const std::string &
         if ((uint32_t)crc32(0, (const Bytef *)buf.data(), (uInt)buf.size()) != crc) { why = std::string(member) + " fails its CRC check"; return false; }
         int fd = open(out.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (fd < 0) { why = "cannot write " + out + ": " + strerror(errno); return false; }
-        bool ok = write(fd, buf.data(), buf.size()) == (ssize_t)buf.size();
+        bool ok = write_all(fd, buf.data(), buf.size());
         if (close(fd) || !ok) { unlink(out.c_str()); why = "cannot write " + out; return false; }
         return true;
     }
@@ -292,7 +323,12 @@ std::string sha256_file(const std::string &path)
     EVP_DigestInit_ex(c, EVP_sha256(), NULL);
     std::vector<unsigned char> buf(1 << 20);
     ssize_t n;
-    while ((n = read(fd, buf.data(), buf.size())) > 0) EVP_DigestUpdate(c, buf.data(), (size_t)n);
+    for (;;) {
+        n = read(fd, buf.data(), buf.size());
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        EVP_DigestUpdate(c, buf.data(), (size_t)n);
+    }
     close(fd);
     unsigned char h[32]; unsigned hl = 0;
     EVP_DigestFinal_ex(c, h, &hl);
@@ -312,7 +348,7 @@ std::vector<uint8_t> pe_version_info(const std::string &path)
     if (fd < 0) return {};
     std::vector<uint8_t> r;
     uint8_t h[4096];
-    ssize_t n = pread(fd, h, sizeof h, 0);
+    ssize_t n = pread_all(fd, h, sizeof h, 0);
     auto u16 = [&](size_t o) { return (uint32_t)(h[o] | h[o + 1] << 8); };
     auto u32 = [&](size_t o) { return u16(o) | u16(o + 2) << 16; };
     if (n >= 0x40 && h[0] == 'M' && h[1] == 'Z') {
@@ -331,7 +367,7 @@ std::vector<uint8_t> pe_version_info(const std::string &path)
                 {
                     uint32_t dn = raw < 65536 ? raw : 65536;
                     std::vector<uint8_t> dir(dn);
-                    if (dn >= 16 && pread(fd, dir.data(), dn, off) == (ssize_t)dn) {
+                    if (dn >= 16 && pread_all(fd, dir.data(), dn, off) == (ssize_t)dn) {
                         auto d16 = [&](uint32_t o) { return (uint32_t)(dir[o] | dir[o + 1] << 8); };
                         auto d32 = [&](uint32_t o) { return d16(o) | d16(o + 2) << 16; };
                         /* the first entry of a directory matching id (or any when id is ~0), its offset word */
@@ -350,7 +386,7 @@ std::vector<uint8_t> pe_version_info(const std::string &path)
                             uint32_t drva = d32(t3), dlen = d32(t3 + 4);
                             if (drva >= va && drva - va < raw && dlen >= 52 && dlen <= 65536 && (uint64_t)drva - va + dlen <= raw) {
                                 d.resize(dlen);
-                                if (pread(fd, d.data(), dlen, (off_t)off + (drva - va)) != (ssize_t)dlen) d.clear();
+                                if (pread_all(fd, d.data(), dlen, (off_t)off + (drva - va)) != (ssize_t)dlen) d.clear();
                             }
                         }
                     }
@@ -358,7 +394,7 @@ std::vector<uint8_t> pe_version_info(const std::string &path)
                 if (d.empty()) {
                     if (raw > (16u << 20)) raw = 16u << 20;
                     d.resize(raw);
-                    if (pread(fd, d.data(), raw, off) != (ssize_t)raw) break;
+                    if (pread_all(fd, d.data(), raw, off) != (ssize_t)raw) break;
                 }
                 /* VS_VERSIONINFO: wLength, wValueLength, wType, L"VS_VERSION_INFO" padded to 40 bytes, then the
                  * VS_FIXEDFILEINFO (signature 0xFEEF04BD) */
@@ -1601,8 +1637,9 @@ void sweep_copies(const std::string &prefix, Out &out)
     if (tdir.empty()) return;
     int tfd = open(tdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (tfd < 0) return;
-    DIR *dp = fdopendir(dup(tfd));
-    if (!dp) { close(tfd); return; }
+    int dfd = fcntl(tfd, F_DUPFD_CLOEXEC, 0);
+    DIR *dp = dfd >= 0 ? fdopendir(dfd) : nullptr;
+    if (!dp) { if (dfd >= 0) close(dfd); close(tfd); return; }
     std::vector<std::string> names;
     while (struct dirent *d = readdir(dp))
         if (!strncmp(d->d_name, "titania-redist.", 15) && strlen(d->d_name) == 21) names.push_back(d->d_name);
@@ -1650,7 +1687,7 @@ std::string verify_tree(const Entry &e, const std::string &dir, const std::strin
         if (!S_ISREG(st.st_mode)) { why = "not a plain file"; bad = r; break; }
         unsigned char m[8] = {};
         int fd = openat(dirfd(d), n.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        ssize_t got = fd >= 0 ? pread(fd, m, sizeof m, 0) : -1;
+        ssize_t got = fd >= 0 ? pread_all(fd, m, sizeof m, 0) : -1;
         if (fd >= 0) close(fd);
         bool code = (got >= 2 && m[0] == 'M' && m[1] == 'Z') || (got == 8 && !memcmp(m, "\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1", 8)) ||
                     (got >= 4 && !memcmp(m, "MSCF", 4));
@@ -2270,7 +2307,7 @@ void tt_vcredist_prefix_hook(const char *prefix, bool fresh)
             int fd = open(state_path(e, p).c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
             if (fd < 0) continue;   /* another process of this new prefix got there first */
             std::string s = "state=pending\ntime=" + std::to_string((long long)time(nullptr)) + "\nattempts=0\n";
-            if (write(fd, s.data(), s.size()) < 0) {}
+            (void)write_all(fd, s.data(), s.size());
             close(fd);
             deferred[&e - ENTRIES] = std::string("installing ") + e.poss + " into this new prefix in the background (TITANIA_VCREDIST=0 turns this off)";
             deferred_set = true;

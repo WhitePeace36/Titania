@@ -844,7 +844,7 @@ static WINAPI BOOL tt_DisconnectNamedPipe(HANDLE h)
         if (s->state == S_DISCONNECTED) { unguard(p->n); tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }   /* another thread's DisconnectNamedPipe */
     }
     int fd = __atomic_exchange_n(&ref->u.file.fd, -1, __ATOMIC_ACQ_REL);
-    if (fd < 0 && s->state == S_CONNECTED && p->listen_fd >= 0) fd = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);   /* queued, never accepted */
+    if (fd < 0 && s->state == S_CONNECTED && p->listen_fd >= 0) do { fd = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC); } while (fd < 0 && errno == EINTR);   /* queued, never accepted */
     /* the client is marked dropped before its connection closes: a read it has waiting wakes to
      * ERROR_PIPE_NOT_CONNECTED, as on Windows (bug: it could see the closed socket first, ERROR_BROKEN_PIPE) */
     __atomic_store_n(&s->disc_gen, s->gen, __ATOMIC_RELEASE);
@@ -1028,6 +1028,7 @@ BOOL tt_pipe_flush(tt_object *o)
         had_unread = true;
         struct pollfd pf = { fd, POLLRDHUP, 0 };
         int pr = poll(&pf, 1, 1);
+        if (pr < 0 && errno == EINTR) continue;
         if (pr == 1 && (pf.revents & (POLLHUP | POLLRDHUP | POLLERR | POLLNVAL))) {
             tt_set_last_error((__atomic_load_n(&p->closed, __ATOMIC_ACQUIRE) ||
                                __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) != fd ||
