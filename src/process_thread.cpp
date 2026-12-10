@@ -327,6 +327,17 @@ static WINAPI LONG tt_GetThreadDescription(HANDLE h, WCHAR **out)
     *out = r;
     return 0;
 }
+size_t tt_thread_copy_description(tt_thread *t, WCHAR *out, size_t cap)
+{
+    if (!t) return 0;
+    pthread_mutex_lock(&desc_lock);
+    const WCHAR *d = t->description;
+    size_t n = d ? tt_wcslen(d) : 0;
+    if (n > 0x7FFFu) n = 0x7FFFu;
+    if (out && n <= cap && n > 0) memcpy(out, d, n * sizeof(WCHAR));
+    pthread_mutex_unlock(&desc_lock);
+    return n;
+}
 /* WOW64: a process is 32-bit when it runs in the 32-bit runtime (ELF class of /proc/<pid>/exe);
  * the system is always x86-64. -1: unknown process. */
 int tt_process_is_32bit(HANDLE h)

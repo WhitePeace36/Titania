@@ -1308,6 +1308,7 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
                loc.found ? (unsigned long)((uint8_t *)rec->ExceptionAddress - loc.base) : 0ul, by);
     }
     tt_seh_log_details(rec);
+    if (getenv("TITANIA_RELAY")) { extern void tt_relay_dump(int n); tt_relay_dump(120); }
     tt_exit_process((int)rec->ExceptionCode);
 }
 

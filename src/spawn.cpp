@@ -1584,9 +1584,85 @@ void tt_spawn_resume_process(HANDLE h)
         if (!__atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE)) futex(&sh->suspended, FUTEX_WAKE, 1);
     }
 }
+#ifdef __x86_64__
+namespace {
+struct WOW64_FLOATING_SAVE_AREA_ {
+    DWORD ControlWord, StatusWord, TagWord, ErrorOffset, ErrorSelector, DataOffset, DataSelector;
+    BYTE RegisterArea[80];
+    DWORD Cr0NpxState;
+};
+struct WOW64_CONTEXT_ {
+    DWORD ContextFlags;
+    DWORD Dr0, Dr1, Dr2, Dr3, Dr6, Dr7;
+    WOW64_FLOATING_SAVE_AREA_ FloatSave;
+    DWORD SegGs, SegFs, SegEs, SegDs;
+    DWORD Edi, Esi, Ebx, Edx, Ecx, Eax;
+    DWORD Ebp, Eip, SegCs, EFlags, Esp, SegSs;
+    BYTE ExtendedRegisters[512];
+};
+static_assert(sizeof(WOW64_CONTEXT_) == 0x2CC, "WOW64_CONTEXT ABI size");
+static_assert(offsetof(WOW64_CONTEXT_, Eax) == 0xB0, "WOW64_CONTEXT.Eax");
+static_assert(offsetof(WOW64_CONTEXT_, Eip) == 0xB8, "WOW64_CONTEXT.Eip");
+static_assert(offsetof(WOW64_CONTEXT_, Esp) == 0xC4, "WOW64_CONTEXT.Esp");
+static_assert(sizeof(((CONTEXT *)0)->FltSave) == sizeof(WOW64_CONTEXT_::ExtendedRegisters), "FXSAVE size");
+
+static DWORD wow64_flags_from_amd64(DWORD f)
+{
+    DWORD wf = 0x00010000u;   /* CONTEXT_i386 */
+    if (f & 0x01u) wf |= 0x01u;
+    if (f & 0x02u) wf |= 0x02u;
+    if (f & 0x04u) wf |= 0x04u;
+    if (f & 0x08u) wf |= 0x28u;   /* CONTEXT_FLOATING_POINT | CONTEXT_EXTENDED_REGISTERS */
+    if (f & 0x10u) wf |= 0x10u;   /* CONTEXT_DEBUG_REGISTERS */
+    return wf;
+}
+static void widen_wow64_to_amd64(CONTEXT *dst, const WOW64_CONTEXT_ &src)
+{
+    DWORD f = dst->ContextFlags;
+    if (f & 0x10u) {   /* CONTEXT_DEBUG_REGISTERS */
+        dst->Dr0 = src.Dr0; dst->Dr1 = src.Dr1; dst->Dr2 = src.Dr2;
+        dst->Dr3 = src.Dr3; dst->Dr6 = src.Dr6; dst->Dr7 = src.Dr7;
+    }
+    if (f & 0x01u) {   /* CONTEXT_CONTROL */
+        dst->SegCs = 0x23u;
+        dst->SegSs = 0x2Bu;
+        dst->EFlags = src.EFlags;
+        dst->Rbp = src.Ebp;
+        dst->Rip = src.Eip;
+        dst->Rsp = src.Esp;
+    }
+    if (f & 0x02u) {   /* CONTEXT_INTEGER */
+        dst->Rax = src.Eax; dst->Rbx = src.Ebx; dst->Rcx = src.Ecx;
+        dst->Rdx = src.Edx; dst->Rsi = src.Esi; dst->Rdi = src.Edi;
+        dst->R8 = dst->R9 = dst->R10 = dst->R11 = dst->R12 = dst->R13 = dst->R14 = dst->R15 = 0;
+    }
+    if (f & 0x04u) {   /* CONTEXT_SEGMENTS */
+        dst->SegDs = (WORD)src.SegDs; dst->SegEs = (WORD)src.SegEs;
+        dst->SegFs = (WORD)src.SegFs; dst->SegGs = (WORD)src.SegGs;
+    }
+    if (f & 0x08u) {   /* CONTEXT_FLOATING_POINT */
+        memcpy(&dst->FltSave, src.ExtendedRegisters, sizeof dst->FltSave);
+        dst->MxCsr = dst->FltSave.MxCsr;
+    }
+    dst->ContextFlags = f;
+}
+} // namespace
+#endif
+
 BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
 {
     if (t->u.thread.byid) {
+#ifdef __x86_64__
+        if (!set && t->u.thread.machine == 0x14Cu) {
+            /* 64-bit caller inspecting a 32-bit WOW64 remote thread: fetch 32-bit context and widen to 64-bit */
+            WOW64_CONTEXT_ w32 = {};
+            w32.ContextFlags = wow64_flags_from_amd64(c->ContextFlags);
+            DWORD out = 0, err = byid_call(t, TT_MT_GETCTX, 0, &w32, sizeof w32, 0x14Cu, &out);
+            if (err) { tt_set_last_error(err); return FALSE; }
+            widen_wow64_to_amd64(c, w32);
+            return TRUE;
+        }
+#endif
         /* a thread of the other runtime: its CONTEXT is not ours (Wow64GetThreadContext reads a 32-bit one) */
         if (t->u.thread.machine != (TT_64 ? 0x8664u : 0x14Cu)) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
         DWORD out, err = byid_call(t, set ? TT_MT_SETCTX : TT_MT_GETCTX, 0, c, sizeof *c, TT_64 ? 0x8664u : 0x14Cu, &out);
@@ -1599,6 +1675,14 @@ BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
     uint32_t st = rthread_state_wait(t);
     extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
     if (st == TT_MAIN_READY) {   /* not started: its initial context, which SetThreadContext changes for the start */
+#ifdef __x86_64__
+        if (!set && sh->ctx_machine == 0x14Cu) {
+            WOW64_CONTEXT_ w32 = {};
+            memcpy(&w32, sh->ctx, sizeof w32);
+            widen_wow64_to_amd64(c, w32);
+            return TRUE;
+        }
+#endif
         if (sh->ctx_machine != (TT_64 ? 0x8664u : 0x14Cu)) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }   /* the other runtime's layout */
         alignas(16) CONTEXT cur;
         memcpy(&cur, sh->ctx, sizeof cur);
@@ -1614,6 +1698,16 @@ BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
         return TRUE;
     }
     if (st != TT_MAIN_RUNNING) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+#ifdef __x86_64__
+    if (!set && sh->ctx_machine == 0x14Cu) {
+        WOW64_CONTEXT_ w32 = {};
+        w32.ContextFlags = wow64_flags_from_amd64(c->ContextFlags);
+        DWORD out = 0, err = tt_hbroker_tthread(p->u.process.pid, tt_rthread_tid(t), TT_MT_GETCTX, 0, &w32, sizeof w32, 0x14Cu, &out, NULL, NULL, NULL);
+        if (err) { tt_set_last_error(rthread_gone(t) ? ERROR_ACCESS_DENIED : err); return FALSE; }
+        widen_wow64_to_amd64(c, w32);
+        return TRUE;
+    }
+#endif
     DWORD out = 0;
     DWORD err = tt_hbroker_thread_op(p->u.process.pid, set ? TT_MT_SETCTX : TT_MT_GETCTX, 0, c, &out);
     if (err) { tt_set_last_error(rthread_gone(t) ? ERROR_ACCESS_DENIED : err); return FALSE; }

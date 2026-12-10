@@ -2221,14 +2221,16 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         t = href->u.thread.t;
         remote = !t && tt_thread_obj_remote(href.get());
         if (!t && !remote) return ST_INVALID_HANDLE;
-        DWORD want = (cls == 0 || cls == 9 || cls == 20) ? 0x0840u /* THREAD_QUERY_(LIMITED_)INFORMATION */ : 0x0040u /* THREAD_QUERY_INFORMATION */;
-        if (cls == 0 || cls == 9 || cls == 12 || cls == 17 || cls == 20) {
+        DWORD want = (cls == 0 || cls == 1 || cls == 9 || cls == 20 || cls == 23 || cls == 38)
+                     ? 0x0840u /* THREAD_QUERY_(LIMITED_)INFORMATION */
+                     : 0x0040u /* THREAD_QUERY_INFORMATION */;
+        if (cls == 0 || cls == 1 || cls == 9 || cls == 12 || cls == 17 || cls == 20 || cls == 23 || cls == 38) {
             if (!tt_process_access_ok(h, want)) return ST_ACCESS_DENIED;
         }
     }
     uint8_t *b = (uint8_t *)buf;
     auto exact = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len == n && b; };
-    if (remote && cls != 0) return ST_ACCESS_DENIED;   /* other classes: only threads of this process (open item) */
+    if (remote && cls != 0 && cls != 1) return ST_ACCESS_DENIED;   /* other classes: only threads of this process (open item) */
     switch (cls) {
     case 0: {   /* ThreadBasicInformation */
         struct TBI { LONG ExitStatus; void *TebBaseAddress; ULONG_PTR UniqueProcess, UniqueThread; ULONG_PTR AffinityMask; LONG Priority, BasePriority; };
@@ -2250,6 +2252,31 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         o->Priority = 8; o->BasePriority = 8;
         return ST_SUCCESS;
     }
+    case 1: {   /* ThreadTimes: KERNEL_USER_TIMES (32 bytes) */
+        struct KUT { uint64_t CreateTime, ExitTime, KernelTime, UserTime; };
+        static_assert(sizeof(KUT) == 32, "KERNEL_USER_TIMES");
+        if (!exact(sizeof(KUT))) return ST_INFO_LENGTH_MISMATCH;
+        struct FT_ { DWORD dwLowDateTime, dwHighDateTime; };
+        FT_ ft[4] = {};
+        FN(gtt, "kernel32", GetThreadTimes, BOOL (WINAPI *GetThreadTimes_t)(HANDLE, FT_ *, FT_ *, FT_ *, FT_ *));
+        DWORD saved = tt_get_last_error();
+        BOOL ok = gtt ? gtt(h, &ft[0], &ft[1], &ft[2], &ft[3]) : FALSE;
+        tt_set_last_error(saved);
+        KUT kut = {};
+        auto ft64 = [](const FT_ &f) { return ((uint64_t)f.dwHighDateTime << 32) | (uint64_t)f.dwLowDateTime; };
+        if (ok) {
+            kut.CreateTime = ft64(ft[0]);
+            kut.ExitTime = ft64(ft[1]);
+            kut.KernelTime = ft64(ft[2]);
+            kut.UserTime = ft64(ft[3]);
+        }
+        if (!kut.CreateTime) {
+            struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
+            kut.CreateTime = (uint64_t)now.tv_sec * 10000000ull + (uint64_t)now.tv_nsec / 100 + 116444736000000000ull;
+        }
+        memcpy(b, &kut, sizeof kut);
+        return ST_SUCCESS;
+    }
     case 9: {
         if (!exact(sizeof(void *))) return ST_INFO_LENGTH_MISMATCH;
         void *sa = (void *)t->start;
@@ -2259,13 +2286,56 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
     }   /* ThreadQuerySetWin32StartAddress */
     case 17: { if (!exact(1)) return ST_INFO_LENGTH_MISMATCH; b[0] = t->dbg_hidden; return ST_SUCCESS; }           /* ThreadHideFromDebugger */
     case 20: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; ULONG v = t->finished ? 1 : 0; memcpy(b, &v, 4); return ST_SUCCESS; } /* ThreadIsTerminated */
+    case 23: {   /* ThreadCycleTime: THREAD_CYCLE_TIME_INFORMATION (16 bytes) */
+        struct TCTI { uint64_t AccumulatedCycles, CurrentCycleCount; };
+        static_assert(sizeof(TCTI) == 16, "THREAD_CYCLE_TIME_INFORMATION");
+        if (!exact(sizeof(TCTI))) return ST_INFO_LENGTH_MISMATCH;
+        uint64_t tsc = __builtin_ia32_rdtsc();
+        uint64_t acc = 0;
+        if (t == tt_current()) {
+            struct timespec ts;
+            if (!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts))
+                acc = (uint64_t)ts.tv_sec * 3000000000ull + (uint64_t)ts.tv_nsec * 3ull;
+        }
+        if (!acc) acc = tsc ? tsc : 1ull;
+        TCTI info = { acc, t->finished ? 0ull : tsc };
+        memcpy(b, &info, sizeof info);
+        return ST_SUCCESS;
+    }
     case 12: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; ULONG v = 0; memcpy(b, &v, 4); return ST_SUCCESS; }                   /* ThreadAmILastThread */
+    case 38: {   /* ThreadNameInformation: UNICODE_STRING + trailing WCHAR buffer */
+        extern size_t tt_thread_copy_description(tt_thread *t, WCHAR *out, size_t cap);
+        size_t avail = (b && len > sizeof(UNICODE_STRING)) ? (size_t)(len - sizeof(UNICODE_STRING)) / sizeof(WCHAR) : 0;
+        WCHAR *dst_chars = avail ? (WCHAR *)(b + sizeof(UNICODE_STRING)) : nullptr;
+        size_t chars = tt_thread_copy_description(t, dst_chars, avail);
+        ULONG byte_len = (ULONG)(chars * sizeof(WCHAR));
+        ULONG need = (ULONG)sizeof(UNICODE_STRING) + byte_len;
+        if (ret) memcpy(ret, &need, sizeof need);
+        if (len < need || !b) return ST_BUFFER_TOO_SMALL;
+        UNICODE_STRING us;
+        us.Length = (USHORT)byte_len;
+        us.MaximumLength = (USHORT)byte_len;
+        us.Buffer = (WCHAR *)(b + sizeof(UNICODE_STRING));
+        memcpy(b, &us, sizeof us);
+        return ST_SUCCESS;
+    }
     default: if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); } return ST_INVALID_INFO_CLASS;
     }
 }
+static __attribute__((noinline, cold)) void trace_query_info_thread(HANDLE h, int cls, ULONG len, NTSTATUS_ st, const void *ra)
+{
+    const void *caller = tt_sud_unwrap_caller(ra);
+    if (st == 0 && tt_code_is_titania(caller)) return;
+    void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96]; tt_code_name(caller, c, sizeof c);
+    TT_TRACE("NtQueryInformationThread(h=%p, cls=%d, len=%u) -> %#x from %s\n", h, cls, (unsigned)len, (unsigned)st, c);
+}
 static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
-    return nt_query_info_thread_impl(h, cls, buf, len, ret, true);
+    NTSTATUS_ st = nt_query_info_thread_impl(h, cls, buf, len, ret, true);
+    if (__builtin_expect((tt_debug && st != 0) || tt_debug >= 2, 0))
+        trace_query_info_thread(h, cls, len, st, __builtin_return_address(0));
+    return st;
 }
 static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len, bool probe_guest)
 {

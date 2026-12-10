@@ -1,0 +1,345 @@
+/* Wave 631: Real-Game Blockers & Regressions (ARC Raiders + CoD Cold War + AION 2 + Embers) */
+#define _WIN32_WINNT 0x0600
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <commctrl.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+
+static int fails = 0;
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+
+typedef LONG NTSTATUS_;
+typedef struct { USHORT Length, MaximumLength; WCHAR *Buffer; } USTR_;
+typedef struct { uint64_t CreateTime, ExitTime, KernelTime, UserTime; } KUT_;
+typedef struct { uint64_t AccumulatedCycles, CurrentCycleCount; } TCTI_;
+
+/* ---- 1. ARC Raiders: NtQuerySystemInformationEx(SystemCpuSetInformation = 175) ---- */
+static void test_cpuset_ex(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    typedef NTSTATUS_ (WINAPI *qsi_ex_t)(int, void *, ULONG, void *, ULONG, ULONG *);
+    qsi_ex_t pQsiEx = (qsi_ex_t)(void *)GetProcAddress(nt, "NtQuerySystemInformationEx");
+    CHECK(pQsiEx != NULL);
+    if (!pQsiEx) return;
+
+    BYTE buf[4096];
+    ULONG need = 0, got = 0;
+
+    /* Process == NULL with qlen == sizeof(HANDLE) (ARC Raiders startup path) */
+    HANDLE proc_null = NULL;
+    NTSTATUS_ st = pQsiEx(175, &proc_null, sizeof(proc_null), NULL, 0, &need);
+    CHECK(st == (NTSTATUS_)0xC0000023 /* STATUS_BUFFER_TOO_SMALL */);
+    CHECK(need >= 32 && (need % 32) == 0 && need <= sizeof(buf));
+    if (need > 0 && need <= sizeof(buf)) {
+        memset(buf, 0, need);
+        st = pQsiEx(175, &proc_null, sizeof(proc_null), buf, need, &got);
+        CHECK(st == 0 && got == need);
+        DWORD rec_sz = 0, rec_id = 0;
+        memcpy(&rec_sz, buf, 4);
+        memcpy(&rec_id, buf + 8, 4);
+        CHECK(rec_sz == 32 && rec_id >= 0x100);
+    }
+
+    /* query == NULL with qlen == 0 */
+    got = 0;
+    st = pQsiEx(175, NULL, 0, buf, sizeof(buf), &got);
+    CHECK(st == 0 && got == need);
+
+    /* Process == current process pseudo-handle (-1) */
+    HANDLE proc_self = (HANDLE)(INT_PTR)-1;
+    got = 0;
+    st = pQsiEx(175, &proc_self, sizeof(proc_self), buf, sizeof(buf), &got);
+    CHECK(st == 0 && got == need);
+
+    /* Invalid handle -> STATUS_INVALID_HANDLE (0xC0000008) */
+    HANDLE proc_bad = (HANDLE)(INT_PTR)0xDEAD;
+    st = pQsiEx(175, &proc_bad, sizeof(proc_bad), buf, sizeof(buf), &got);
+    CHECK(st == (NTSTATUS_)0xC0000008);
+
+    /* Bad qlen -> STATUS_INVALID_PARAMETER (0xC000000D) */
+    st = pQsiEx(175, &proc_null, 3, buf, sizeof(buf), &got);
+    CHECK(st == (NTSTATUS_)0xC000000D);
+}
+
+/* ---- 2. CoD Cold War: TaskDialogIndirect multi-button dialog ---- */
+struct td_ctx {
+    int mode;
+    int got_constructed;
+    int got_created;
+    int got_destroyed;
+    int btn_clicks;
+    int vetoed_once;
+    int found_safe_mode;
+    int found_default_settings;
+    int found_ignore;
+    int button_count;
+    HWND btn_default_hwnd;
+};
+
+static BOOL CALLBACK td_enum_child(HWND ch, LPARAM lp)
+{
+    struct td_ctx *ctx = (struct td_ctx *)lp;
+    WCHAR cls[64] = { 0 }, txt[128] = { 0 };
+    GetClassNameW(ch, cls, 64);
+    GetWindowTextW(ch, txt, 128);
+    if (lstrcmpiW(cls, L"Button") == 0) {
+        ctx->button_count++;
+        if (lstrcmpW(txt, L"Safe Mode") == 0) ctx->found_safe_mode = 1;
+        if (lstrcmpW(txt, L"Default Settings") == 0) {
+            ctx->found_default_settings = 1;
+            ctx->btn_default_hwnd = ch;
+        }
+        if (lstrcmpW(txt, L"Ignore") == 0) ctx->found_ignore = 1;
+    }
+    return TRUE;
+}
+
+static HRESULT CALLBACK td_callback(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LONG_PTR ref)
+{
+    (void)lp;
+    struct td_ctx *ctx = (struct td_ctx *)ref;
+    if (msg == TDN_DIALOG_CONSTRUCTED) {
+        ctx->got_constructed = 1;
+    } else if (msg == TDN_CREATED) {
+        ctx->got_created = 1;
+        EnumChildWindows(hwnd, td_enum_child, (LPARAM)ctx);
+        SendMessageW(hwnd, TDM_SET_ELEMENT_TEXT, TDE_CONTENT, (LPARAM)L"Updated content");
+        SendMessageW(hwnd, TDM_ENABLE_BUTTON, 101, FALSE);
+        if (ctx->mode == 0) {
+            /* First click is vetoed by S_FALSE; second via BM_CLICK closes dialog with 102 */
+            SendMessageW(hwnd, TDM_CLICK_BUTTON, 102, 0);
+            if (ctx->btn_default_hwnd) SendMessageW(ctx->btn_default_hwnd, BM_CLICK, 0, 0);
+        } else if (ctx->mode == 1) {
+            SendMessageW(hwnd, TDM_CLICK_RADIO_BUTTON, 201, 0);
+            SendMessageW(hwnd, TDM_CLICK_VERIFICATION, FALSE, FALSE);
+            SendMessageW(hwnd, TDM_CLICK_BUTTON, 103, 0);
+        } else if (ctx->mode == 2) {
+            SendMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    } else if (msg == TDN_BUTTON_CLICKED) {
+        ctx->btn_clicks++;
+        if (ctx->mode == 0 && (int)wp == 102 && !ctx->vetoed_once) {
+            ctx->vetoed_once = 1;
+            return S_FALSE;
+        }
+    } else if (msg == TDN_DESTROYED) {
+        ctx->got_destroyed = 1;
+    }
+    return S_OK;
+}
+
+static void test_task_dialog(void)
+{
+    HMODULE cc = LoadLibraryA("comctl32.dll");
+    CHECK(cc != NULL);
+    if (!cc) return;
+    typedef HRESULT (WINAPI *tdi_t)(const TASKDIALOGCONFIG *, int *, int *, BOOL *);
+    tdi_t pTdi = (tdi_t)(void *)GetProcAddress(cc, "TaskDialogIndirect");
+    CHECK(pTdi != NULL);
+    if (!pTdi) return;
+
+    /* Invalid cbSize / NULL config -> E_INVALIDARG */
+    CHECK(pTdi(NULL, NULL, NULL, NULL) == E_INVALIDARG);
+    TASKDIALOGCONFIG bad = { 0 };
+    CHECK(pTdi(&bad, NULL, NULL, NULL) == E_INVALIDARG);
+    bad.cbSize = sizeof(TASKDIALOGCONFIG) - 1;
+    CHECK(pTdi(&bad, NULL, NULL, NULL) == E_INVALIDARG);
+    bad.cbSize = sizeof(TASKDIALOGCONFIG) + 1;
+    CHECK(pTdi(&bad, NULL, NULL, NULL) == E_INVALIDARG);
+
+    static const TASKDIALOG_BUTTON btns[3] = {
+        { 101, L"Safe Mode" },
+        { 102, L"Default Settings" },
+        { 103, L"Ignore" },
+    };
+    static const TASKDIALOG_BUTTON radios[2] = {
+        { 201, L"Low" },
+        { 202, L"Ultra" },
+    };
+
+    /* Mode 0: 3 custom buttons, S_FALSE veto then BM_CLICK on button #2 (102), default radio 202, verify checked */
+    struct td_ctx ctx0;
+    memset(&ctx0, 0, sizeof ctx0);
+    ctx0.mode = 0;
+    TASKDIALOGCONFIG cfg = { 0 };
+    cfg.cbSize = sizeof(cfg);
+    cfg.dwFlags = TDF_VERIFICATION_FLAG_CHECKED;
+    cfg.pszWindowTitle = L"Call of Duty: Safe Mode";
+    cfg.pszMainInstruction = L"Run in Safe Mode?";
+    cfg.pszContent = L"Game did not quit properly last time.";
+    cfg.cButtons = 3;
+    cfg.pButtons = btns;
+    cfg.nDefaultButton = 102;
+    cfg.cRadioButtons = 2;
+    cfg.pRadioButtons = radios;
+    cfg.nDefaultRadioButton = 202;
+    cfg.pszVerificationText = L"Don't ask again";
+    cfg.pfCallback = td_callback;
+    cfg.lpCallbackData = (LONG_PTR)&ctx0;
+
+    int pressed = 0, radio = 0;
+    BOOL verify = FALSE;
+    HRESULT hr = pTdi(&cfg, &pressed, &radio, &verify);
+    CHECK(hr == S_OK);
+    CHECK(ctx0.got_constructed == 1 && ctx0.got_created == 1 && ctx0.got_destroyed == 1);
+    CHECK(ctx0.found_safe_mode == 1 && ctx0.found_default_settings == 1 && ctx0.found_ignore == 1);
+    CHECK(ctx0.button_count == 6); /* 3 custom + 2 radios + 1 verify checkbox */
+    CHECK(ctx0.vetoed_once == 1 && ctx0.btn_clicks == 2);
+    CHECK(pressed == 102 && radio == 202 && verify == TRUE);
+
+    /* Mode 1: TDM_CLICK_RADIO_BUTTON(201), TDM_CLICK_VERIFICATION(FALSE), TDM_CLICK_BUTTON(103) */
+    struct td_ctx ctx1;
+    memset(&ctx1, 0, sizeof ctx1);
+    ctx1.mode = 1;
+    cfg.lpCallbackData = (LONG_PTR)&ctx1;
+    pressed = 0; radio = 0; verify = TRUE;
+    hr = pTdi(&cfg, &pressed, &radio, &verify);
+    CHECK(hr == S_OK && pressed == 103 && radio == 201 && verify == FALSE);
+    CHECK(ctx1.got_destroyed == 1);
+
+    /* Mode 2: Command links + TDF_ALLOW_DIALOG_CANCELLATION -> WM_CLOSE returns IDCANCEL */
+    static const TASKDIALOG_BUTTON cmd_btns[2] = {
+        { 301, L"Safe Mode\nRecommended settings" },
+        { 302, L"Ignore\nKeep current settings" },
+    };
+    struct td_ctx ctx2;
+    memset(&ctx2, 0, sizeof ctx2);
+    ctx2.mode = 2;
+    TASKDIALOGCONFIG cfg2 = { 0 };
+    cfg2.cbSize = sizeof(cfg2);
+    cfg2.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION;
+    cfg2.pszWindowTitle = L"Command Links";
+    cfg2.cButtons = 2;
+    cfg2.pButtons = cmd_btns;
+    cfg2.pfCallback = td_callback;
+    cfg2.lpCallbackData = (LONG_PTR)&ctx2;
+    pressed = 0;
+    hr = pTdi(&cfg2, &pressed, NULL, NULL);
+    CHECK(hr == S_OK && pressed == IDCANCEL && ctx2.got_destroyed == 1);
+}
+
+/* ---- 3. AION 2: NtQueryInformationThread cls 1, 23, 38 ---- */
+static void test_thread_info(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    typedef NTSTATUS_ (WINAPI *qit_t)(HANDLE, int, void *, ULONG, ULONG *);
+    typedef HRESULT (WINAPI *std_t)(HANDLE, LPCWSTR);
+    qit_t pQit = (qit_t)(void *)GetProcAddress(nt, "NtQueryInformationThread");
+    std_t pStd = (std_t)(void *)GetProcAddress(k32, "SetThreadDescription");
+    CHECK(pQit != NULL && pStd != NULL);
+    if (!pQit || !pStd) return;
+
+    HANDLE cur = GetCurrentThread();
+    ULONG ret = 0;
+
+    /* cls=1: ThreadTimes (KERNEL_USER_TIMES, 32 bytes) */
+    KUT_ kut;
+    memset(&kut, 0, sizeof kut);
+    CHECK(pQit(cur, 1, &kut, 16, &ret) == (NTSTATUS_)0xC0000004 && ret == 32);
+    ret = 0;
+    CHECK(pQit(cur, 1, &kut, sizeof(kut), &ret) == 0 && ret == 32 && kut.CreateTime != 0);
+
+    /* cls=23: ThreadCycleTime (THREAD_CYCLE_TIME_INFORMATION, 16 bytes) */
+    TCTI_ tcti;
+    memset(&tcti, 0, sizeof tcti);
+    CHECK(pQit(cur, 23, &tcti, 8, &ret) == (NTSTATUS_)0xC0000004 && ret == 16);
+    ret = 0;
+    CHECK(pQit(cur, 23, &tcti, sizeof(tcti), &ret) == 0 && ret == 16 && tcti.AccumulatedCycles > 0);
+
+    /* cls=38: ThreadNameInformation */
+    static const WCHAR want_name[] = L"AionWorker631";
+    const ULONG want_bytes = (ULONG)(13 * sizeof(WCHAR));
+    CHECK(pStd(cur, want_name) == S_OK);
+
+    ULONG need = 0;
+    CHECK(pQit(cur, 38, NULL, 0, &need) == (NTSTATUS_)0xC0000023);
+    CHECK(need == sizeof(USTR_) + want_bytes);
+
+    BYTE nbuf[256];
+    memset(nbuf, 0xCC, sizeof nbuf);
+    ULONG need2 = 0;
+    CHECK(pQit(cur, 38, nbuf, need - 2, &need2) == (NTSTATUS_)0xC0000023 && need2 == need);
+
+    ret = 0;
+    CHECK(pQit(cur, 38, nbuf, sizeof(nbuf), &ret) == 0 && ret == need);
+    USTR_ *us = (USTR_ *)nbuf;
+    CHECK(us->Length == want_bytes && us->MaximumLength == want_bytes);
+    CHECK(us->Buffer == (WCHAR *)(nbuf + sizeof(USTR_)));
+    CHECK(memcmp(us->Buffer, want_name, want_bytes) == 0);
+
+    /* Clear thread description -> empty UNICODE_STRING */
+    CHECK(pStd(cur, NULL) == S_OK);
+    ret = 0;
+    CHECK(pQit(cur, 38, nbuf, sizeof(USTR_), &ret) == 0 && ret == sizeof(USTR_));
+    CHECK(us->Length == 0 && us->MaximumLength == 0 && us->Buffer == (WCHAR *)(nbuf + sizeof(USTR_)));
+
+    /* Access rights: SYNCHRONIZE denied, THREAD_QUERY_LIMITED_INFORMATION allowed */
+    HANDLE h_sync = OpenThread(SYNCHRONIZE, FALSE, GetCurrentThreadId());
+    HANDLE h_qlim = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId());
+    CHECK(h_sync != NULL && h_qlim != NULL);
+    if (h_sync) {
+        CHECK(pQit(h_sync, 1, &kut, sizeof(kut), NULL) == (NTSTATUS_)0xC0000022);
+        CHECK(pQit(h_sync, 23, &tcti, sizeof(tcti), NULL) == (NTSTATUS_)0xC0000022);
+        CHECK(pQit(h_sync, 38, nbuf, sizeof(nbuf), NULL) == (NTSTATUS_)0xC0000022);
+        CloseHandle(h_sync);
+    }
+    if (h_qlim) {
+        CHECK(pQit(h_qlim, 1, &kut, sizeof(kut), NULL) == 0);
+        CHECK(pQit(h_qlim, 23, &tcti, sizeof(tcti), NULL) == 0);
+        CHECK(pQit(h_qlim, 38, nbuf, sizeof(nbuf), NULL) == 0);
+        CloseHandle(h_qlim);
+    }
+}
+
+/* ---- 4. Embers: uxtheme ordinals #133 & #135 ---- */
+static void test_uxtheme_darkmode(void)
+{
+    HMODULE ux = LoadLibraryA("uxtheme.dll");
+    CHECK(ux != NULL);
+    if (!ux) return;
+
+    typedef BOOL (WINAPI *admw_t)(HWND, BOOL);
+    typedef int (WINAPI *spam_t)(int);
+    void *o133 = (void *)GetProcAddress(ux, (LPCSTR)133);
+    void *n133 = (void *)GetProcAddress(ux, "AllowDarkModeForWindow");
+    void *o135 = (void *)GetProcAddress(ux, (LPCSTR)135);
+    void *n135 = (void *)GetProcAddress(ux, "SetPreferredAppMode");
+    CHECK(o133 != NULL && o133 == n133);
+    CHECK(o135 != NULL && o135 == n135);
+
+    if (o133) {
+        admw_t pAdmw = (admw_t)o133;
+        CHECK(pAdmw(NULL, TRUE) == FALSE);
+        HWND w = CreateWindowExW(0, L"STATIC", L"dark631", WS_OVERLAPPED, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+        CHECK(w != NULL);
+        if (w) {
+            CHECK(pAdmw(w, TRUE) == TRUE);
+            CHECK(pAdmw(w, FALSE) == TRUE);
+            DestroyWindow(w);
+        }
+    }
+    if (o135) {
+        spam_t pSpam = (spam_t)o135;
+        int prev0 = pSpam(1 /* AllowDark */);
+        int prev1 = pSpam(2 /* ForceDark */);
+        int prev2 = pSpam(prev0);
+        CHECK(prev0 == 0 && prev1 == 1 && prev2 == 2);
+    }
+}
+
+int main(void)
+{
+    test_cpuset_ex();
+    test_task_dialog();
+    test_thread_info();
+    test_uxtheme_darkmode();
+    if (fails) {
+        printf("REALGAME_631 FAIL (%d)\n", fails);
+        return 1;
+    }
+    printf("REALGAME_631 OK\n");
+    return 0;
+}

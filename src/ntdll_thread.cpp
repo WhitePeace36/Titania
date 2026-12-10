@@ -291,7 +291,7 @@ static WINAPI NTSTATUS tt_RtlCreateUserThread(HANDLE process, void *sd, BOOLEAN 
     if (out) memcpy(out, &h, sizeof h); else tt_handle_close(h);
     return ST_SUCCESS;
 }
-static NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *oa, const CLIENT_ID_ *cid, bool probe_out, bool probe_in)
+static NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *oa, const CLIENT_ID_ *cid, bool probe_out, bool probe_in, void *ra)
 {
     NTSTATUS pst = 0;
     if (probe_out) {
@@ -341,16 +341,16 @@ static NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *oa, con
     if (__builtin_expect(tt_debug, 0) && tt_thread_has_teb() && (DWORD)(ULONG_PTR)c.UniqueThread == (DWORD)tt_current()->tid)
         TT_TRACE("NtOpenThread(self tid=%u, access=%#x, h=%p) -> %#x from %p\n",
                  (unsigned)(ULONG_PTR)c.UniqueThread, (unsigned)access, h, (unsigned)st,
-                 tt_sud_unwrap_caller(__builtin_return_address(0)));
+                 tt_sud_unwrap_caller(ra));
     return st;
 }
 static WINAPI NTSTATUS tt_NtOpenThread(HANDLE *out, DWORD access, const OA *oa, const CLIENT_ID_ *cid)
 {
-    return nt_open_thread_impl(out, access, oa, cid, true, true);
+    return nt_open_thread_impl(out, access, oa, cid, true, true, __builtin_return_address(0));
 }
 NTSTATUS tt_nt_open_thread_internal(HANDLE *out, DWORD access, const void *oa, const void *cid, bool probe_out)
 {
-    return nt_open_thread_impl(out, access, (const OA *)oa, (const CLIENT_ID_ *)cid, probe_out, false);
+    return nt_open_thread_impl(out, access, (const OA *)oa, (const CLIENT_ID_ *)cid, probe_out, false, __builtin_return_address(0));
 }
 static WINAPI NTSTATUS tt_NtSuspendThread(HANDLE h, ULONG *prev)
 {

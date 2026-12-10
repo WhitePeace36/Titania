@@ -812,45 +812,644 @@ static WINAPI LONG tt_LoadIconMetric(HINSTANCE inst, const WCHAR *name, int metr
     return tt_LoadIconWithScaleDown(inst, name, s, s, icon);
 }
 
-/* TASKDIALOGCONFIG (packed): shown as a message box with the matching buttons */
+/* TASKDIALOGCONFIG (1-byte packed on both x86_64 and i386 per Windows commctrl.h) */
 #pragma pack(push, 1)
 struct TASKDIALOG_BUTTON_ { int id; const WCHAR *text; };
+typedef LONG (WINAPI *PFTASKDIALOGCALLBACK_)(HWND, UINT, WPARAM, LPARAM, LONG_PTR);
 struct TASKDIALOGCONFIG_ {
-    UINT cbSize; HWND parent; HINSTANCE inst; DWORD flags, common_buttons; const WCHAR *title; void *main_icon;
-    const WCHAR *main_instruction, *content; UINT cButtons; const TASKDIALOG_BUTTON_ *buttons; int default_button;
+    UINT cbSize;
+    HWND parent;
+    HINSTANCE inst;
+    DWORD flags, common_buttons;
+    const WCHAR *title;
+    void *main_icon;
+    const WCHAR *main_instruction, *content;
+    UINT cButtons;
+    const TASKDIALOG_BUTTON_ *buttons;
+    int default_button;
+    UINT cRadioButtons;
+    const TASKDIALOG_BUTTON_ *radio_buttons;
+    int default_radio_button;
+    const WCHAR *verification_text;
+    const WCHAR *expanded_info;
+    const WCHAR *expanded_control_text;
+    const WCHAR *collapsed_control_text;
+    void *footer_icon;
+    const WCHAR *footer;
+    PFTASKDIALOGCALLBACK_ callback;
+    LONG_PTR callback_data;
+    UINT cx_width;
 };
 #pragma pack(pop)
-static int task_dialog(HWND parent, const WCHAR *title, const WCHAR *main, const WCHAR *content, DWORD common, UINT ncustom, const TASKDIALOG_BUTTON_ *custom, int *pressed)
+static_assert(sizeof(TASKDIALOG_BUTTON_) == (TT_64 ? 12 : 8), "TASKDIALOG_BUTTON ABI size");
+static_assert(sizeof(TASKDIALOGCONFIG_) == (TT_64 ? 160 : 96), "TASKDIALOGCONFIG ABI size");
+
+namespace {
+
+enum {
+    TD_TDF_ALLOW_CANCELLATION = 0x0008,
+    TD_TDF_USE_COMMAND_LINKS = 0x0010,
+    TD_TDF_USE_COMMAND_LINKS_NO_ICON = 0x0020,
+    TD_TDF_VERIFICATION_CHECKED = 0x0100,
+    TD_TDF_NO_DEFAULT_RADIO = 0x4000,
+
+    TD_TDCBF_OK = 0x01,
+    TD_TDCBF_YES = 0x02,
+    TD_TDCBF_NO = 0x04,
+    TD_TDCBF_CANCEL = 0x08,
+    TD_TDCBF_RETRY = 0x10,
+    TD_TDCBF_CLOSE = 0x20,
+
+    TD_TDM_CLICK_BUTTON = 0x0400 + 102,
+    TD_TDM_SET_ELEMENT_TEXT = 0x0400 + 108,
+    TD_TDM_CLICK_RADIO_BUTTON = 0x0400 + 110,
+    TD_TDM_ENABLE_BUTTON = 0x0400 + 111,
+    TD_TDM_ENABLE_RADIO_BUTTON = 0x0400 + 112,
+    TD_TDM_CLICK_VERIFICATION = 0x0400 + 113,
+    TD_TDM_UPDATE_ELEMENT_TEXT = 0x0400 + 114,
+
+    TD_TDN_CREATED = 0,
+    TD_TDN_BUTTON_CLICKED = 2,
+    TD_TDN_DESTROYED = 5,
+    TD_TDN_RADIO_BUTTON_CLICKED = 6,
+    TD_TDN_DIALOG_CONSTRUCTED = 7,
+    TD_TDN_VERIFICATION_CLICKED = 8,
+
+    TD_TDE_CONTENT = 0,
+    TD_TDE_EXPANDED_INFO = 1,
+    TD_TDE_FOOTER = 2,
+    TD_TDE_MAIN_INSTRUCTION = 3,
+
+    TD_ID_MAIN = 0xF001,
+    TD_ID_CONTENT = 0xF002,
+    TD_ID_EXPANDED = 0xF003,
+    TD_ID_FOOTER = 0xF004,
+    TD_ID_VERIFY = 0xF005,
+};
+
+struct td_btn {
+    int td_id;
+    WORD ctrl_id;
+    std::u16string text;
+    bool cmdlink;
+    HWND hwnd;
+};
+
+struct td_state {
+    TASKDIALOGCONFIG_ cfg = {};
+    std::u16string title, main_text, content_text, expanded_text, footer_text, verify_text;
+    std::vector<td_btn> btns;
+    std::vector<td_btn> radios;
+    int default_btn_idx = 0;
+    int selected_radio_idx = -1;
+    bool has_verify = false;
+    bool allow_cancel = false;
+    bool ended = false;
+    bool destroyed = false;
+    int result_btn = 1;
+    int result_radio = 0;
+    BOOL result_verify = FALSE;
+    HWND main_hwnd = nullptr, content_hwnd = nullptr, expanded_hwnd = nullptr, footer_hwnd = nullptr, verify_hwnd = nullptr;
+};
+
+static const WCHAR TD_PROP[] = { 'T', 'T', '_', 'T', 'D', 'L', 'G', 0 };
+
+static std::u16string td_load_str(HINSTANCE inst, const WCHAR *s)
 {
-    auto str = [](const WCHAR *s) { return (uintptr_t)s >> 16 ? std::u16string((const char16_t *)s) : std::u16string(); };   /* resource ids show as empty */
-    std::u16string text = str(main);
-    if (!str(content).empty()) text += (text.empty() ? u"" : u"\n\n") + str(content);
-    for (UINT i = 0; custom && i < ncustom; i++) text += u"\n[" + str(custom[i].text) + u"]";
-    UINT mb = 0;   /* MB_OK */
-    if ((common & 2) && (common & 4)) mb = (common & 8) ? 3 /* MB_YESNOCANCEL */ : 4 /* MB_YESNO */;
-    else if ((common & 0x10) && (common & 8)) mb = 5;   /* MB_RETRYCANCEL */
-    else if ((common & 1) && (common & 8)) mb = 1;      /* MB_OKCANCEL */
-    typedef int (WINAPI *mb_t)(HWND, const WCHAR *, const WCHAR *, UINT);
-    static void *mbox_slot_; mb_t const mbox = (mb_t)tt_cached_builtin(&mbox_slot_, "user32", "MessageBoxW");
-    std::u16string t = str(title);
-    int r = mbox ? mbox(parent, (const WCHAR *)text.c_str(), (const WCHAR *)t.c_str(), mb) : 1;
-    if (custom && ncustom && r == 1) r = custom[0].id;   /* OK stands for the first custom button */
-    if (pressed) *pressed = r;
-    return r;
+    if (!s) return {};
+    if (((uintptr_t)s >> 16) == 0) {
+        if (!inst) return {};
+        typedef int (WINAPI *ls_t)(HINSTANCE, UINT, WCHAR *, int);
+        static void *slot_; auto pLs = (ls_t)tt_cached_builtin(&slot_, "user32", "LoadStringW");
+        if (!pLs) return {};
+        WCHAR buf[1024];
+        int n = pLs(inst, (UINT)(uintptr_t)s, buf, 1024);
+        return n > 0 ? std::u16string((const char16_t *)buf, (size_t)n) : std::u16string();
+    }
+    size_t n = 0;
+    if (!tt_safe_wcsnlen(s, 32768, &n)) return {};
+    return std::u16string((const char16_t *)s, n);
 }
+
+static LRESULT td_send(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
+    static void *slot_; auto pSm = (sm_t)tt_cached_builtin(&slot_, "user32", "SendMessageW");
+    return pSm ? pSm(h, m, wp, lp) : 0;
+}
+
+static LONG td_notify(td_state *st, HWND h, UINT n, WPARAM wp, LPARAM lp)
+{
+    if (!st || !st->cfg.callback) return 0;
+    return st->cfg.callback(h, n, wp, lp, st->cfg.callback_data);
+}
+
+static void td_finish_button(td_state *st, HWND h, int td_id)
+{
+    if (!st || st->ended) return;
+    if (td_notify(st, h, TD_TDN_BUTTON_CLICKED, (WPARAM)td_id, 0) == 1 /* S_FALSE */) return;
+    st->result_btn = td_id;
+    st->ended = true;
+    typedef BOOL (WINAPI *ed_t)(HWND, INT_PTR);
+    static void *slot_; auto pEd = (ed_t)tt_cached_builtin(&slot_, "user32", "EndDialog");
+    if (pEd) pEd(h, 1);
+}
+
+static void td_layout(HWND dlg, td_state *st)
+{
+    typedef HDC (WINAPI *gdc_t)(HWND);
+    typedef int (WINAPI *rdc_t)(HWND, HDC);
+    typedef int (WINAPI *dt_t)(HDC, const WCHAR *, int, RECT *, UINT);
+    typedef BOOL (WINAPI *swp_t)(HWND, HWND, int, int, int, int, UINT);
+    typedef BOOL (WINAPI *sw_t)(HWND, int);
+    typedef BOOL (WINAPI *awr_t)(RECT *, DWORD, BOOL, DWORD);
+    typedef int (WINAPI *gsm_t)(int);
+    typedef HANDLE (WINAPI *so_t)(HDC, HANDLE);
+    auto pGdc = u32<gdc_t>("GetDC");
+    auto pRdc = u32<rdc_t>("ReleaseDC");
+    auto pDt = u32<dt_t>("DrawTextW");
+    auto pSwp = u32<swp_t>("SetWindowPos");
+    auto pSw = u32<sw_t>("ShowWindow");
+    auto pAwr = u32<awr_t>("AdjustWindowRectEx");
+    auto pGsm = u32<gsm_t>("GetSystemMetrics");
+    auto pSo = g32<so_t>("SelectObject");
+    if (!pGdc || !pRdc || !pDt || !pSwp || !pSw || !pAwr) return;
+
+    int scrw = pGsm ? pGsm(0) : 1024;
+    int scrh = pGsm ? pGsm(1) : 768;
+    if (scrw < 400) scrw = 1024;
+    if (scrh < 300) scrh = 768;
+    int maxw = st->cfg.cx_width ? std::max<int>((int)std::min<UINT>(st->cfg.cx_width, 2000u) * 2, 320) : std::min(std::max(scrw * 2 / 5, 420), 640);
+    const int margin = 14, gap = 8;
+
+    HANDLE font = (HANDLE)td_send(dlg, 0x0031 /* WM_GETFONT */, 0, 0);
+    HDC dc = pGdc(dlg);
+    HANDLE oldf = (font && pSo) ? pSo(dc, font) : nullptr;
+
+    int fh = 15;
+    auto measure = [&](const std::u16string &s, int w, int &ow, int &oh) {
+        if (s.empty()) { ow = 0; oh = 0; return; }
+        RECT r = { 0, 0, w, 0 };
+        pDt(dc, (const WCHAR *)s.c_str(), -1, &r, 0x0400 /* DT_CALCRECT */ | 0x0010 /* DT_WORDBREAK */ | 0x0800 /* DT_NOPREFIX */);
+        ow = (int)(r.right - r.left);
+        oh = std::max<int>((int)(r.bottom - r.top), fh);
+    };
+
+    int std_bw = 80, n_std = 0, n_cmd = 0;
+    for (const auto &b : st->btns) {
+        if (b.cmdlink) { n_cmd++; continue; }
+        n_std++;
+        RECT r = { 0, 0, 0, 0 };
+        pDt(dc, (const WCHAR *)b.text.c_str(), -1, &r, 0x0400 | 0x0020 /* DT_SINGLELINE */);
+        std_bw = std::max(std_bw, (int)(r.right - r.left) + 28);
+        fh = std::max(fh, (int)(r.bottom - r.top));
+    }
+    int bh = std::max(fh + 12, 26);
+    int std_row_w = n_std ? (n_std * std_bw + (n_std - 1) * gap) : 0;
+    int cw = std::max(maxw, std_row_w + 2 * margin);
+    int inner_w = cw - 2 * margin;
+    int y = margin;
+
+    auto place_static = [&](HWND hw, const std::u16string &s) {
+        if (!hw) return;
+        if (s.empty()) { pSw(hw, 0 /* SW_HIDE */); return; }
+        int tw = 0, th = 0;
+        measure(s, inner_w, tw, th);
+        th = std::min(th, scrh / 3);
+        pSwp(hw, nullptr, margin, y, inner_w, th, 0x14 /* SWP_NOZORDER | SWP_NOACTIVATE */);
+        pSw(hw, 5 /* SW_SHOW */);
+        y += th + gap;
+    };
+    place_static(st->main_hwnd, st->main_text);
+    place_static(st->content_hwnd, st->content_text);
+    place_static(st->expanded_hwnd, st->expanded_text);
+
+    for (auto &r : st->radios) {
+        if (!r.hwnd) continue;
+        pSwp(r.hwnd, nullptr, margin + 8, y, inner_w - 8, bh, 0x14);
+        y += bh + 4;
+    }
+    if (!st->radios.empty()) y += 4;
+
+    if (n_cmd) {
+        for (auto &b : st->btns) {
+            if (!b.cmdlink || !b.hwnd) continue;
+            int tw = 0, th = 0;
+            measure(b.text, inner_w - 20, tw, th);
+            int ch_btn = std::max(th + 14, bh + 8);
+            pSwp(b.hwnd, nullptr, margin, y, inner_w, ch_btn, 0x14);
+            y += ch_btn + 6;
+        }
+        y += 4;
+    }
+
+    if (st->has_verify && st->verify_hwnd) {
+        pSwp(st->verify_hwnd, nullptr, margin, y, inner_w, bh, 0x14);
+        y += bh + gap;
+    }
+
+    if (n_std) {
+        int bx = cw - margin - std_row_w;
+        for (auto &b : st->btns) {
+            if (b.cmdlink || !b.hwnd) continue;
+            pSwp(b.hwnd, nullptr, bx, y, std_bw, bh, 0x14);
+            bx += std_bw + gap;
+        }
+        y += bh + margin;
+    } else {
+        y += margin - gap;
+    }
+
+    place_static(st->footer_hwnd, st->footer_text);
+    if (!st->footer_text.empty()) y += margin - gap;
+
+    if (oldf && pSo) pSo(dc, oldf);
+    pRdc(dlg, dc);
+
+    RECT wr = { 0, 0, cw, std::max(y, 80) };
+    tt_window *w = tt_window_get(dlg);
+    pAwr(&wr, w ? w->style : 0, FALSE, w ? w->exstyle : 0);
+    int ww = (int)(wr.right - wr.left), wh = (int)(wr.bottom - wr.top);
+    pSwp(dlg, nullptr, std::max(0, (scrw - ww) / 2), std::max(0, (scrh - wh) / 2), ww, wh, 0x14);
+}
+
+static INT_PTR WINAPI td_dlg_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    typedef HANDLE (WINAPI *gp_t)(HWND, const WCHAR *);
+    typedef BOOL (WINAPI *sp_t)(HWND, const WCHAR *, HANDLE);
+    typedef HWND (WINAPI *gdi_t)(HWND, int);
+    typedef HWND (WINAPI *sf_t)(HWND);
+    typedef BOOL (WINAPI *ew_t)(HWND, BOOL);
+    typedef BOOL (WINAPI *swt_t)(HWND, const WCHAR *);
+    auto get_st = [&](HWND w) -> td_state * {
+        static void *slot_; auto pGp = (gp_t)tt_cached_builtin(&slot_, "user32", "GetPropW");
+        return pGp ? (td_state *)pGp(w, TD_PROP) : nullptr;
+    };
+
+    switch (msg) {
+    case 0x0110 /* WM_INITDIALOG */: {
+        td_state *st = (td_state *)lp;
+        if (!st) return FALSE;
+        static void *sp_slot_; auto pSp = (sp_t)tt_cached_builtin(&sp_slot_, "user32", "SetPropW");
+        static void *gdi_slot_; auto pGdi = (gdi_t)tt_cached_builtin(&gdi_slot_, "user32", "GetDlgItem");
+        static void *sf_slot_; auto pSf = (sf_t)tt_cached_builtin(&sf_slot_, "user32", "SetFocus");
+        if (pSp) pSp(h, TD_PROP, (HANDLE)st);
+        if (pGdi) {
+            st->main_hwnd = pGdi(h, TD_ID_MAIN);
+            st->content_hwnd = pGdi(h, TD_ID_CONTENT);
+            st->expanded_hwnd = pGdi(h, TD_ID_EXPANDED);
+            st->footer_hwnd = pGdi(h, TD_ID_FOOTER);
+            st->verify_hwnd = pGdi(h, TD_ID_VERIFY);
+            for (auto &b : st->btns) b.hwnd = pGdi(h, b.ctrl_id);
+            for (auto &r : st->radios) r.hwnd = pGdi(h, r.ctrl_id);
+        }
+        if (st->selected_radio_idx >= 0 && (size_t)st->selected_radio_idx < st->radios.size()) {
+            if (HWND rh = st->radios[(size_t)st->selected_radio_idx].hwnd)
+                td_send(rh, 0x00F1 /* BM_SETCHECK */, 1, 0);
+        }
+        if (st->has_verify && st->verify_hwnd && st->result_verify)
+            td_send(st->verify_hwnd, 0x00F1 /* BM_SETCHECK */, 1, 0);
+
+        HWND def_hw = nullptr;
+        if (!st->btns.empty()) {
+            size_t di = (st->default_btn_idx >= 0 && (size_t)st->default_btn_idx < st->btns.size()) ? (size_t)st->default_btn_idx : 0;
+            def_hw = st->btns[di].hwnd;
+            td_send(h, 0x0401 /* DM_SETDEFID */, (WPARAM)st->btns[di].ctrl_id, 0);
+            if (def_hw) td_send(def_hw, 0x00F4 /* BM_SETSTYLE */, 1 /* BS_DEFPUSHBUTTON */, TRUE);
+        }
+        td_layout(h, st);
+        td_notify(st, h, TD_TDN_DIALOG_CONSTRUCTED, 0, 0);
+        if (!st->ended) td_notify(st, h, TD_TDN_CREATED, 0, 0);
+        if (!st->ended && st->selected_radio_idx >= 0 && (size_t)st->selected_radio_idx < st->radios.size())
+            td_notify(st, h, TD_TDN_RADIO_BUTTON_CLICKED, (WPARAM)st->radios[(size_t)st->selected_radio_idx].td_id, 0);
+        if (!st->ended && def_hw && pSf) pSf(def_hw);
+        return FALSE;
+    }
+    case 0x0111 /* WM_COMMAND */: {
+        td_state *st = get_st(h);
+        if (!st || st->ended) return TRUE;
+        WORD cid = (WORD)(wp & 0xFFFFu);
+        WORD code = (WORD)((wp >> 16) & 0xFFFFu);
+        HWND src = (HWND)lp;
+        if (src) {
+            if (code != 0 /* BN_CLICKED */) return FALSE;
+            if (st->has_verify && src == st->verify_hwnd) {
+                st->result_verify = td_send(src, 0x00F0 /* BM_GETCHECK */, 0, 0) ? TRUE : FALSE;
+                td_notify(st, h, TD_TDN_VERIFICATION_CLICKED, (WPARAM)st->result_verify, 0);
+                return TRUE;
+            }
+            for (size_t i = 0; i < st->radios.size(); i++) {
+                if (st->radios[i].hwnd == src) {
+                    st->selected_radio_idx = (int)i;
+                    st->result_radio = st->radios[i].td_id;
+                    td_notify(st, h, TD_TDN_RADIO_BUTTON_CLICKED, (WPARAM)st->radios[i].td_id, 0);
+                    return TRUE;
+                }
+            }
+            for (const auto &b : st->btns) {
+                if (b.hwnd == src) { td_finish_button(st, h, b.td_id); return TRUE; }
+            }
+        }
+        if (cid == 2 /* IDCANCEL */) {
+            if (st->allow_cancel) td_finish_button(st, h, 2 /* IDCANCEL */);
+            return TRUE;
+        }
+        if (cid == 1 /* IDOK */) {
+            for (const auto &b : st->btns) {
+                if (b.td_id == 1) { td_finish_button(st, h, 1); return TRUE; }
+            }
+            if (!st->btns.empty()) {
+                size_t di = (st->default_btn_idx >= 0 && (size_t)st->default_btn_idx < st->btns.size()) ? (size_t)st->default_btn_idx : 0;
+                td_finish_button(st, h, st->btns[di].td_id);
+            }
+            return TRUE;
+        }
+        for (const auto &b : st->btns) {
+            if (b.ctrl_id == cid) { td_finish_button(st, h, b.td_id); return TRUE; }
+        }
+        for (size_t i = 0; i < st->radios.size(); i++) {
+            if (st->radios[i].ctrl_id == cid) {
+                st->selected_radio_idx = (int)i;
+                st->result_radio = st->radios[i].td_id;
+                td_notify(st, h, TD_TDN_RADIO_BUTTON_CLICKED, (WPARAM)st->radios[i].td_id, 0);
+                return TRUE;
+            }
+        }
+        return FALSE;
+    }
+    case 0x0010 /* WM_CLOSE */: {
+        td_state *st = get_st(h);
+        if (st && st->allow_cancel) td_finish_button(st, h, 2 /* IDCANCEL */);
+        return TRUE;
+    }
+    case TD_TDM_CLICK_BUTTON: {
+        td_state *st = get_st(h);
+        if (st) td_finish_button(st, h, (int)wp);
+        return TRUE;
+    }
+    case TD_TDM_CLICK_RADIO_BUTTON: {
+        td_state *st = get_st(h);
+        if (!st) return TRUE;
+        int want_id = (int)wp;
+        for (size_t i = 0; i < st->radios.size(); i++) {
+            bool match = (st->radios[i].td_id == want_id);
+            if (st->radios[i].hwnd) td_send(st->radios[i].hwnd, 0x00F1 /* BM_SETCHECK */, match ? 1 : 0, 0);
+            if (match) {
+                st->selected_radio_idx = (int)i;
+                st->result_radio = want_id;
+            }
+        }
+        td_notify(st, h, TD_TDN_RADIO_BUTTON_CLICKED, (WPARAM)want_id, 0);
+        return TRUE;
+    }
+    case TD_TDM_ENABLE_BUTTON: {
+        td_state *st = get_st(h);
+        if (!st) return TRUE;
+        static void *ew_slot_; auto pEw = (ew_t)tt_cached_builtin(&ew_slot_, "user32", "EnableWindow");
+        for (const auto &b : st->btns) {
+            if (b.td_id == (int)wp && b.hwnd && pEw) { pEw(b.hwnd, lp != 0); break; }
+        }
+        return TRUE;
+    }
+    case TD_TDM_ENABLE_RADIO_BUTTON: {
+        td_state *st = get_st(h);
+        if (!st) return TRUE;
+        static void *ew_slot_; auto pEw = (ew_t)tt_cached_builtin(&ew_slot_, "user32", "EnableWindow");
+        for (const auto &r : st->radios) {
+            if (r.td_id == (int)wp && r.hwnd && pEw) { pEw(r.hwnd, lp != 0); break; }
+        }
+        return TRUE;
+    }
+    case TD_TDM_CLICK_VERIFICATION: {
+        td_state *st = get_st(h);
+        if (!st) return TRUE;
+        st->result_verify = (wp != 0) ? TRUE : FALSE;
+        if (st->verify_hwnd) {
+            td_send(st->verify_hwnd, 0x00F1 /* BM_SETCHECK */, st->result_verify ? 1 : 0, 0);
+            if (lp) {
+                static void *sf_slot_; auto pSf = (sf_t)tt_cached_builtin(&sf_slot_, "user32", "SetFocus");
+                if (pSf) pSf(st->verify_hwnd);
+            }
+        }
+        td_notify(st, h, TD_TDN_VERIFICATION_CLICKED, (WPARAM)st->result_verify, 0);
+        return TRUE;
+    }
+    case TD_TDM_SET_ELEMENT_TEXT:
+    case TD_TDM_UPDATE_ELEMENT_TEXT: {
+        td_state *st = get_st(h);
+        if (!st) return TRUE;
+        std::u16string s = td_load_str(st->cfg.inst, (const WCHAR *)lp);
+        HWND target = nullptr;
+        switch ((int)wp) {
+        case TD_TDE_CONTENT: st->content_text = s; target = st->content_hwnd; break;
+        case TD_TDE_EXPANDED_INFO: st->expanded_text = s; target = st->expanded_hwnd; break;
+        case TD_TDE_FOOTER: st->footer_text = s; target = st->footer_hwnd; break;
+        case TD_TDE_MAIN_INSTRUCTION: st->main_text = s; target = st->main_hwnd; break;
+        default: break;
+        }
+        static void *swt_slot_; auto pSwt = (swt_t)tt_cached_builtin(&swt_slot_, "user32", "SetWindowTextW");
+        if (target && pSwt) pSwt(target, (const WCHAR *)s.c_str());
+        if (msg == TD_TDM_SET_ELEMENT_TEXT) td_layout(h, st);
+        return TRUE;
+    }
+    case 0x0002 /* WM_DESTROY */: {
+        td_state *st = get_st(h);
+        if (st && !st->destroyed) {
+            st->destroyed = true;
+            td_notify(st, h, TD_TDN_DESTROYED, 0, 0);
+        }
+        typedef HANDLE (WINAPI *rp_t)(HWND, const WCHAR *);
+        static void *rp_slot_; auto pRp = (rp_t)tt_cached_builtin(&rp_slot_, "user32", "RemovePropW");
+        if (pRp) pRp(h, TD_PROP);
+        return FALSE;
+    }
+    }
+    return FALSE;
+}
+
+static void td_put_w(std::vector<WORD> &t, const char16_t *s) { do t.push_back(*s); while (*s++); }
+static void td_put_item(std::vector<WORD> &t, DWORD style, WORD id, WORD cls, const char16_t *text)
+{
+    while (t.size() & 1) t.push_back(0);
+    style |= 0x50000000u;   /* WS_CHILD | WS_VISIBLE */
+    t.push_back((WORD)style); t.push_back((WORD)(style >> 16));
+    t.push_back(0); t.push_back(0);
+    t.push_back(0); t.push_back(0); t.push_back(1); t.push_back(1);
+    t.push_back(id);
+    t.push_back(0xFFFF); t.push_back(cls);
+    td_put_w(t, text);
+    t.push_back(0);
+}
+
+} // namespace
+
+TT_IMAGE_PROCS("comctl32", dlgproc_taskdialog, (void *)td_dlg_proc)
+
 static WINAPI LONG tt_TaskDialogIndirect(const TASKDIALOGCONFIG_ *c, int *button, int *radio, BOOL *verify)
 {
-    if (!c || c->cbSize < sizeof(TASKDIALOGCONFIG_)) return (LONG)0x80070057;
-    if (radio) *radio = 0;
-    if (verify) *verify = FALSE;
-    task_dialog(c->parent, c->title, c->main_instruction, c->content, c->common_buttons ? c->common_buttons : 1, c->cButtons, c->buttons, button);
+    if (!c || !tt_mem_readable(c, sizeof(UINT))) return (LONG)0x80070057;
+    UINT cb = 0;
+    memcpy(&cb, c, sizeof cb);
+    if (cb != sizeof(TASKDIALOGCONFIG_) || !tt_mem_readable(c, sizeof(TASKDIALOGCONFIG_))) return (LONG)0x80070057;
+    if (button && !tt_mem_writable(button, sizeof(int))) return (LONG)0x80070057;
+    if (radio && !tt_mem_writable(radio, sizeof(int))) return (LONG)0x80070057;
+    if (verify && !tt_mem_writable(verify, sizeof(BOOL))) return (LONG)0x80070057;
+
+    td_state st;
+    memcpy(&st.cfg, c, sizeof st.cfg);
+    if (st.cfg.cButtons > 1024u || (st.cfg.cButtons && (!st.cfg.buttons || !tt_mem_readable(st.cfg.buttons, st.cfg.cButtons * sizeof(TASKDIALOG_BUTTON_)))))
+        return (LONG)0x80070057;
+    if (st.cfg.cRadioButtons > 1024u || (st.cfg.cRadioButtons && (!st.cfg.radio_buttons || !tt_mem_readable(st.cfg.radio_buttons, st.cfg.cRadioButtons * sizeof(TASKDIALOG_BUTTON_)))))
+        return (LONG)0x80070057;
+
+    st.title = td_load_str(st.cfg.inst, st.cfg.title);
+    st.main_text = td_load_str(st.cfg.inst, st.cfg.main_instruction);
+    st.content_text = td_load_str(st.cfg.inst, st.cfg.content);
+    st.expanded_text = td_load_str(st.cfg.inst, st.cfg.expanded_info);
+    st.footer_text = td_load_str(st.cfg.inst, st.cfg.footer);
+    st.verify_text = td_load_str(st.cfg.inst, st.cfg.verification_text);
+    st.has_verify = !st.verify_text.empty();
+    st.result_verify = (st.has_verify && (st.cfg.flags & TD_TDF_VERIFICATION_CHECKED)) ? TRUE : FALSE;
+
+    WORD next_dyn_id = 0xE000;
+    std::vector<WORD> used_ids;
+    auto alloc_cid = [&](int td_id) -> WORD {
+        if (td_id > 0 && td_id < 0xE000) {
+            WORD w = (WORD)td_id;
+            if (std::find(used_ids.begin(), used_ids.end(), w) == used_ids.end()) {
+                used_ids.push_back(w);
+                return w;
+            }
+        }
+        WORD w = next_dyn_id++;
+        used_ids.push_back(w);
+        return w;
+    };
+
+    bool use_cmdlinks = (st.cfg.flags & (TD_TDF_USE_COMMAND_LINKS | TD_TDF_USE_COMMAND_LINKS_NO_ICON)) != 0;
+    for (UINT i = 0; i < st.cfg.cButtons; i++) {
+        TASKDIALOG_BUTTON_ tb = {};
+        memcpy(&tb, &st.cfg.buttons[i], sizeof tb);
+        std::u16string txt = td_load_str(st.cfg.inst, tb.text);
+        st.btns.push_back({ tb.id, alloc_cid(tb.id), std::move(txt), use_cmdlinks, nullptr });
+    }
+    static const struct { DWORD flag; int id; const char16_t *label; } common_tbl[] = {
+        { TD_TDCBF_OK, 1, u"OK" },
+        { TD_TDCBF_YES, 6, u"Yes" },
+        { TD_TDCBF_NO, 7, u"No" },
+        { TD_TDCBF_RETRY, 4, u"Retry" },
+        { TD_TDCBF_CANCEL, 2, u"Cancel" },
+        { TD_TDCBF_CLOSE, 8, u"Close" },
+    };
+    for (const auto &cb_ent : common_tbl) {
+        if (st.cfg.common_buttons & cb_ent.flag)
+            st.btns.push_back({ cb_ent.id, alloc_cid(cb_ent.id), cb_ent.label, false, nullptr });
+    }
+    if (st.btns.empty())
+        st.btns.push_back({ 1, alloc_cid(1), u"OK", false, nullptr });
+
+    for (UINT i = 0; i < st.cfg.cRadioButtons; i++) {
+        TASKDIALOG_BUTTON_ rb = {};
+        memcpy(&rb, &st.cfg.radio_buttons[i], sizeof rb);
+        std::u16string txt = td_load_str(st.cfg.inst, rb.text);
+        st.radios.push_back({ rb.id, alloc_cid(rb.id), std::move(txt), false, nullptr });
+    }
+
+    st.default_btn_idx = 0;
+    if (st.cfg.default_button != 0) {
+        for (size_t i = 0; i < st.btns.size(); i++) {
+            if (st.btns[i].td_id == st.cfg.default_button) { st.default_btn_idx = (int)i; break; }
+        }
+    }
+    st.result_btn = st.btns[(size_t)st.default_btn_idx].td_id;
+
+    if (!st.radios.empty() && !(st.cfg.flags & TD_TDF_NO_DEFAULT_RADIO)) {
+        st.selected_radio_idx = 0;
+        if (st.cfg.default_radio_button != 0) {
+            for (size_t i = 0; i < st.radios.size(); i++) {
+                if (st.radios[i].td_id == st.cfg.default_radio_button) { st.selected_radio_idx = (int)i; break; }
+            }
+        }
+        st.result_radio = st.radios[(size_t)st.selected_radio_idx].td_id;
+    }
+
+    st.allow_cancel = (st.cfg.flags & TD_TDF_ALLOW_CANCELLATION) != 0;
+    if (!st.allow_cancel) {
+        for (const auto &b : st.btns) if (b.td_id == 2 /* IDCANCEL */) { st.allow_cancel = true; break; }
+    }
+
+    {
+        char *tc = tt_w2u((const WCHAR *)st.title.c_str(), -1);
+        char *mc = tt_w2u((const WCHAR *)st.main_text.c_str(), -1);
+        tt_log("TaskDialog [%s]: %s (%zu buttons)\n", tc ? tc : "", mc ? mc : "", st.btns.size());
+        free(tc); free(mc);
+    }
+
+    if (!st.cfg.callback && tt_msgbox_auto()) {
+        if (button) *button = st.result_btn;
+        if (radio) *radio = st.result_radio;
+        if (verify) *verify = st.result_verify;
+        return 0;
+    }
+
+    bool always_statics = (st.cfg.callback != nullptr);
+    bool has_main = always_statics || !st.main_text.empty();
+    bool has_content = always_statics || !st.content_text.empty();
+    bool has_expanded = always_statics || !st.expanded_text.empty();
+    bool has_footer = always_statics || !st.footer_text.empty();
+    WORD nitems = (WORD)((has_main ? 1 : 0) + (has_content ? 1 : 0) + (has_expanded ? 1 : 0) + (has_footer ? 1 : 0)
+                         + (st.has_verify ? 1 : 0) + st.radios.size() + st.btns.size());
+
+    std::vector<WORD> tpl;
+    DWORD dstyle = 0x80000000u | 0x00C00000u | 0x00080000u | 0x00000040u | 0x00000080u | 0x00000100u; /* WS_POPUP|WS_CAPTION|WS_SYSMENU|DS_SETFONT|DS_MODALFRAME|DS_NOIDLEMSG */
+    DWORD dex = 0x00010000u | 0x00000100u; /* WS_EX_CONTROLPARENT|WS_EX_WINDOWEDGE */
+    tpl.push_back((WORD)dstyle); tpl.push_back((WORD)(dstyle >> 16));
+    tpl.push_back((WORD)dex); tpl.push_back((WORD)(dex >> 16));
+    tpl.push_back(nitems);
+    tpl.push_back(0); tpl.push_back(0); tpl.push_back(220); tpl.push_back(120);
+    tpl.push_back(0); tpl.push_back(0);
+    td_put_w(tpl, st.title.c_str());
+    tpl.push_back(8); td_put_w(tpl, u"MS Shell Dlg");
+
+    DWORD st_style = 0x0080u /* SS_NOPREFIX */ | 0x2000u /* SS_EDITCONTROL */;
+    if (has_main) td_put_item(tpl, st_style, TD_ID_MAIN, 0x82, st.main_text.c_str());
+    if (has_content) td_put_item(tpl, st_style, TD_ID_CONTENT, 0x82, st.content_text.c_str());
+    if (has_expanded) td_put_item(tpl, st_style, TD_ID_EXPANDED, 0x82, st.expanded_text.c_str());
+    if (has_footer) td_put_item(tpl, st_style, TD_ID_FOOTER, 0x82, st.footer_text.c_str());
+    for (size_t i = 0; i < st.radios.size(); i++) {
+        DWORD rs = 0x0009u /* BS_AUTORADIOBUTTON */ | 0x00010000u /* WS_TABSTOP */ | (i == 0 ? 0x00020000u /* WS_GROUP */ : 0u);
+        td_put_item(tpl, rs, st.radios[i].ctrl_id, 0x80, st.radios[i].text.c_str());
+    }
+    if (st.has_verify)
+        td_put_item(tpl, 0x0003u /* BS_AUTOCHECKBOX */ | 0x00010000u | 0x00020000u, TD_ID_VERIFY, 0x80, st.verify_text.c_str());
+    for (size_t i = 0; i < st.btns.size(); i++) {
+        DWORD bs = 0x00010000u /* WS_TABSTOP */ | (i == 0 ? 0x00020000u /* WS_GROUP */ : 0u);
+        if (st.btns[i].text.find(u'\n') != std::u16string::npos) bs |= 0x2000u /* BS_MULTILINE */;
+        td_put_item(tpl, bs, st.btns[i].ctrl_id, 0x80, st.btns[i].text.c_str());
+    }
+
+    typedef INT_PTR (WINAPI *dbip_t)(HINSTANCE, const void *, HWND, void *, LPARAM);
+    static void *db_slot_; auto pDbip = (dbip_t)tt_cached_builtin(&db_slot_, "user32", "DialogBoxIndirectParamW");
+    if (!pDbip) return (LONG)0x80004005;
+    INT_PTR r = pDbip(nullptr, tpl.data(), st.cfg.parent, (void *)td_dlg_proc, (LPARAM)&st);
+    if (r < 0 && !st.ended) return (LONG)0x80004005;
+    if (button) *button = st.result_btn;
+    if (radio) *radio = st.result_radio;
+    if (verify) *verify = st.result_verify;
     return 0;
 }
 static WINAPI LONG tt_TaskDialog(HWND parent, HINSTANCE inst, const WCHAR *title, const WCHAR *main, const WCHAR *content, DWORD buttons, const WCHAR *icon, int *pressed)
 {
-    (void)inst; (void)icon;
-    task_dialog(parent, title, main, content, buttons ? buttons : 1, 0, NULL, pressed);
-    return 0;
+    TASKDIALOGCONFIG_ cfg = {};
+    cfg.cbSize = sizeof cfg;
+    cfg.parent = parent;
+    cfg.inst = inst;
+    cfg.common_buttons = buttons;
+    cfg.title = title;
+    cfg.main_icon = (void *)icon;
+    cfg.main_instruction = main;
+    cfg.content = content;
+    return tt_TaskDialogIndirect(&cfg, pressed, nullptr, nullptr);
 }
 
 /* ================================================================== additional comctl32 exports */

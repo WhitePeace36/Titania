@@ -420,7 +420,7 @@ std::vector<cpu_rec> cpu_records(void)
 }
 NTSTATUS cpu_set_info(HANDLE process, void *buf, ULONG len, ULONG *ret)
 {
-    if (NTSTATUS st = process_handle_nt(process)) return st;
+    if (process) if (NTSTATUS st = process_handle_nt(process)) return st;
     std::vector<cpu_rec> r = cpu_records();
     ULONG need = (ULONG)r.size() * 32;
     if (ret) memcpy(ret, &need, sizeof need);
@@ -635,10 +635,14 @@ static WINAPI NTSTATUS tt_NtQuerySystemInformationEx(int cls, void *query, ULONG
         if (ret) memcpy(ret, &n, sizeof n);
         return ST_INFO_LENGTH_MISMATCH;
     }
-    case 175: {   /* SystemCpuSetInformation: query = a process handle */
-        if (!query || qlen != sizeof(HANDLE)) return ST_INVALID_PARAMETER;
+    case 175: {   /* SystemCpuSetInformation: query = optional process handle (qlen == 0 or sizeof(HANDLE)) */
         HANDLE proc = NULL;
-        memcpy(&proc, query, sizeof proc);
+        if (qlen == sizeof(HANDLE)) {
+            if (!query) return ST_INVALID_PARAMETER;
+            memcpy(&proc, query, sizeof proc);
+        } else if (qlen != 0) {
+            return ST_INVALID_PARAMETER;
+        }
         return cpu_set_info(proc, buf, len, ret);
     }
     case 181: {   /* SystemSupportedProcessorArchitectures: query = a process handle */

@@ -734,6 +734,34 @@ static WINAPI DWORD tt_GetImmersiveUserColorSetPreference(BOOL bForceCheckRegist
     return __atomic_load_n(&g_immersive_color_set, __ATOMIC_ACQUIRE);
 }
 
+static int32_t g_preferred_app_mode = 0;   /* PreferredAppMode: 0=Default, 1=AllowDark, 2=ForceDark, 3=ForceLight */
+static pthread_mutex_t g_dark_hwnd_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<HWND, bool> g_dark_hwnds;
+
+static WINAPI BOOL tt_AllowDarkModeForWindow(HWND hWnd, BOOL allow)
+{
+    if (!hWnd || !tt_window_get(hWnd)) return FALSE;
+    pthread_mutex_lock(&g_dark_hwnd_mu);
+    if (allow) {
+        if (g_dark_hwnds.size() > 256) {
+            for (auto it = g_dark_hwnds.begin(); it != g_dark_hwnds.end(); )
+                it = tt_window_get(it->first) ? std::next(it) : g_dark_hwnds.erase(it);
+        }
+        g_dark_hwnds[hWnd] = true;
+    } else {
+        g_dark_hwnds.erase(hWnd);
+    }
+    pthread_mutex_unlock(&g_dark_hwnd_mu);
+    return TRUE;
+}
+
+static WINAPI int tt_SetPreferredAppMode(int appMode)
+{
+    if (appMode >= 0 && appMode < 4)
+        return (int)__atomic_exchange_n(&g_preferred_app_mode, (int32_t)appMode, __ATOMIC_ACQ_REL);
+    return (int)__atomic_load_n(&g_preferred_app_mode, __ATOMIC_ACQUIRE);
+}
+
 TT_EXPORTS("uxtheme", uxtheme_ext,
     TT_X(DrawThemeEdge),
     TT_X(DrawThemeIcon),
@@ -772,4 +800,8 @@ TT_EXPORTS("uxtheme", uxtheme_ext,
     TT_X(GetImmersiveColorFromColorSetEx),
     { "#95", (void *)tt_GetImmersiveColorFromColorSetEx },
     TT_X(GetImmersiveUserColorSetPreference),
-    { "#98", (void *)tt_GetImmersiveUserColorSetPreference })
+    { "#98", (void *)tt_GetImmersiveUserColorSetPreference },
+    TT_X(AllowDarkModeForWindow),
+    { "#133", (void *)tt_AllowDarkModeForWindow },
+    TT_X(SetPreferredAppMode),
+    { "#135", (void *)tt_SetPreferredAppMode })

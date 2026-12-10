@@ -21,8 +21,8 @@ int tt_ws2::wsa_started;
 void tt_ws2::set_wsa(int e)
 {
     wsa_error = e; tt_set_last_error((DWORD)e);
-    /* TITANIA_DEBUG=2: the errors a program sees (3: also "would block" and "pending", the normal answers) */
-    if (__builtin_expect(tt_debug >= 2, 0) && e && (tt_debug >= 3 || (e != WSAEWOULDBLOCK && e != WSA_IO_PENDING)))
+    /* TITANIA_DEBUG=2: the errors a program sees (3: also "would block", "pending", and "already", the normal non-blocking answers) */
+    if (__builtin_expect(tt_debug >= 2, 0) && e && (tt_debug >= 3 || (e != WSAEWOULDBLOCK && e != WSA_IO_PENDING && e != WSAEALREADY)))
         tt_log("winsock: WSAGetLastError = %d\n", e);
 }
 
