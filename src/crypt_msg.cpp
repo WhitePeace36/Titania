@@ -1319,16 +1319,24 @@ namespace {
 constexpr DWORD WVT_MAGIC = 0x54535657;
 /* All dynamic arrays inside pd (pahStores, pasSigners, pasCertChain, pasCounterSigners, pasProvPrivData)
  * are allocated with calloc/realloc/free so WintrustLoadFunctionPointers' wt_add_* callbacks can safely
- * grow them via realloc without heap corruption. */
+ * grow them via realloc without heap corruption.
+ * pd MUST stay at offset 0 followed immediately by pSigState/pSigSettings (Win8+ CRYPT_PROVIDER_DATA tail)
+ * because Windows callers cast hWVTStateData directly to CRYPT_PROVIDER_DATA *. */
 struct wvt_state {
-    DWORD magic = WVT_MAGIC;
     PROV_DATA pd{};
+    void *pSigState = nullptr;
+    void *pSigSettings = nullptr;
+    DWORD magic = WVT_MAGIC;
     DWORD steps[38] = {};
     void *msg = nullptr;
     const void *chain = nullptr;
     std::vector<BYTE> signer_info;
     GUID_ action{};
 };
+static_assert(offsetof(wvt_state, pd) == 0, "hWVTStateData == &pd");
+static_assert(offsetof(PROV_DATA, hWndParent) == (TT_64 ? 0x18 : 0x0C), "CRYPT_PROVIDER_DATA.hWndParent ABI");
+static_assert(offsetof(wvt_state, pSigState) == sizeof(PROV_DATA), "CRYPT_PROVIDER_DATA.pSigState ABI");
+static_assert(offsetof(wvt_state, pSigSettings) == sizeof(PROV_DATA) + sizeof(void *), "CRYPT_PROVIDER_DATA.pSigSettings ABI");
 pthread_mutex_t wvt_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<wvt_state *> *wvt_states;
 wvt_state *as_wvt(const void *h)
@@ -1371,12 +1379,18 @@ void wvt_free(wvt_state *s)
 /* Build provider data from PKCS#7 SignedData bytes (embedded signature or catalog file).
  * When OpenSSL already verified the signer, pass its DER so pasCertChain is built from the
  * exact verified signer rather than re-selecting a signer through a second parser. */
-wvt_state *wvt_make_from_sig(const std::vector<unsigned char> &sig, void *data, const GUID *action, DWORD subj_choice,
+wvt_state *wvt_make_from_sig(HWND hwnd, const std::vector<unsigned char> &sig, void *data, const GUID *action, DWORD subj_choice,
                              const std::vector<unsigned char> *verified_signer_der = nullptr)
 {
     wvt_state *s = new wvt_state();
     memset(&s->pd, 0, sizeof s->pd);
-    s->pd.cbStruct = sizeof s->pd; s->pd.pWintrustData = data; s->pd.dwEncoding = 0x10001;
+    s->pd.cbStruct = (DWORD)(sizeof(PROV_DATA) + 2 * sizeof(void *));
+    s->pd.pWintrustData = data;
+    s->pd.hWndParent = hwnd;
+    s->pd.dwEncoding = 0x10001;
+    WINTRUST_DATA_ *wd = (WINTRUST_DATA_ *)data;
+    if (wd && wd->cbStruct >= sizeof(WINTRUST_DATA_) && tt_mem_readable(wd, sizeof(WINTRUST_DATA_)))
+        s->pSigSettings = wd->pSignatureSettings;
     if (action) memcpy(&s->action, action, sizeof s->action);
     s->pd.pgActionID = &s->action;
     s->pd.cdwTrustStepErrors = 38; s->pd.padwTrustStepErrors = s->steps;
@@ -1462,21 +1476,20 @@ wvt_state *wvt_make_from_sig(const std::vector<unsigned char> &sig, void *data, 
     wvt_states->push_back(s);
     return s;
 }
-wvt_state *wvt_make(const std::vector<unsigned char> &f, void *data, const GUID *action,
+wvt_state *wvt_make(HWND hwnd, const std::vector<unsigned char> &f, void *data, const GUID *action,
                     const std::vector<unsigned char> *verified_signer_der = nullptr)
 {
     std::vector<unsigned char> sig;
-    file_signature(f, &sig);
-    return wvt_make_from_sig(sig, data, action, 1, verified_signer_der);
+    if (!f.empty()) file_signature(f, &sig);
+    return wvt_make_from_sig(hwnd, sig, data, action, 1, verified_signer_der);
 }
 }
-static LONG win_verify_trust(const GUID *action, void *data);
+static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data);
 /* TITANIA_DEBUG=1: every WinVerifyTrust call with its subject, action and answer (a protector that checks its own
  * signature, or a system file's, ends the process quietly when the answer is not 0) */
 static WINAPI LONG tt_WinVerifyTrust(HWND h, const GUID *action, void *data)
 {
-    (void)h;
-    LONG r = win_verify_trust(action, data);
+    LONG r = win_verify_trust(h, action, data);
     if (tt_debug) {
         const WINTRUST_DATA_ *d = (const WINTRUST_DATA_ *)data;
         std::string subj = "?";
@@ -1496,21 +1509,37 @@ static WINAPI LONG tt_WinVerifyTrust(HWND h, const GUID *action, void *data)
     }
     return r;
 }
-static LONG win_verify_trust(const GUID *action, void *data)
+static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
 {
     WINTRUST_DATA_ *d = (WINTRUST_DATA_ *)data;
-    if (!d || !tt_mem_readable(d, offsetof(WINTRUST_DATA_, dwProvFlags) + sizeof(DWORD))) return (LONG)0x80070057;
+    if (!d || !tt_mem_readable(d, offsetof(WINTRUST_DATA_, dwProvFlags) + sizeof(DWORD))) {
+        tt_set_last_error(0x80070057u);
+        return (LONG)0x80070057;
+    }
     if (d->dwStateAction == 2 /* WTD_STATEACTION_CLOSE */) {
         if (wvt_state *s = as_wvt(d->hWVTStateData)) wvt_free(s);
         d->hWVTStateData = NULL;
         return 0;
     }
+    auto finish = [&](LONG r, const std::vector<unsigned char> &sig_or_file, bool is_catalog,
+                      const std::vector<unsigned char> *verified_signer_der) -> LONG {
+        if (d->dwStateAction == 1 /* WTD_STATEACTION_VERIFY */) {
+            wvt_state *s = is_catalog
+                ? wvt_make_from_sig(hwnd, sig_or_file, d, action, 2, verified_signer_der)
+                : wvt_make(hwnd, sig_or_file, d, action, verified_signer_der);
+            s->pd.dwFinalError = (DWORD)r;
+            d->hWVTStateData = s;
+        }
+        tt_set_last_error((DWORD)r);
+        return r;
+    };
+    static const std::vector<unsigned char> kEmptyBytes;
     if (d->dwUnionChoice == 2 /* WTD_CHOICE_CATALOG */ && d->pChoice) {
         WINTRUST_CATALOG_INFO_ *ci = (WINTRUST_CATALOG_INFO_ *)d->pChoice;
         constexpr size_t MIN_CAT_INFO = offsetof(WINTRUST_CATALOG_INFO_, pcCatalogContext) + sizeof(const CTL_CONTEXT *);
         if (!tt_mem_readable(ci, sizeof(DWORD)) || ci->cbStruct < MIN_CAT_INFO ||
             !tt_mem_readable(ci, std::min<size_t>(ci->cbStruct, sizeof *ci)))
-            return (LONG)0x80070057;
+            return finish((LONG)0x80070057, kEmptyBytes, true, nullptr);
 
         std::vector<unsigned char> cat;
         bool got_cat = false;
@@ -1522,7 +1551,7 @@ static LONG win_verify_trust(const GUID *action, void *data)
         } else if (ci->pcwszCatalogFilePath && read_file_w(ci->pcwszCatalogFilePath, cat)) {
             got_cat = true;
         }
-        if (!got_cat || !is_catalog_bytes(cat)) return (LONG)0x800B0003;
+        if (!got_cat || !is_catalog_bytes(cat)) return finish((LONG)0x800B0003, kEmptyBytes, true, nullptr);
 
         /* Require an explicit member binding (calculated hash OR readable member file): never skip! */
         const BYTE *calc_hash = nullptr;
@@ -1530,14 +1559,15 @@ static LONG win_verify_trust(const GUID *action, void *data)
         std::vector<unsigned char> member_bytes;
         const std::vector<unsigned char> *member_ptr = nullptr;
         if (ci->pbCalculatedFileHash && ci->cbCalculatedFileHash) {
-            if (!tt_mem_readable(ci->pbCalculatedFileHash, ci->cbCalculatedFileHash)) return (LONG)0x80070057;
+            if (!tt_mem_readable(ci->pbCalculatedFileHash, ci->cbCalculatedFileHash))
+                return finish((LONG)0x80070057, kEmptyBytes, true, nullptr);
             calc_hash = ci->pbCalculatedFileHash;
             calc_hash_len = ci->cbCalculatedFileHash;
         } else {
             bool ok = (ci->hMemberFile && ci->hMemberFile != (HANDLE)(intptr_t)-1)
                           ? read_handle_all(ci->hMemberFile, member_bytes)
                           : (ci->pcwszMemberFilePath && read_file_w(ci->pcwszMemberFilePath, member_bytes));
-            if (!ok) return (LONG)0x800B0003; /* TRUST_E_SUBJECT_FORM_UNKNOWN */
+            if (!ok) return finish((LONG)0x800B0003, kEmptyBytes, true, nullptr); /* TRUST_E_SUBJECT_FORM_UNKNOWN */
             member_ptr = &member_bytes;
         }
 
@@ -1569,31 +1599,24 @@ static LONG win_verify_trust(const GUID *action, void *data)
                 PKCS7_free(m->p7); delete m;
             }
         }
-        if (d->dwStateAction == 1 /* WTD_STATEACTION_VERIFY */) {
-            wvt_state *s = wvt_make_from_sig(cat, d, action, 2, &verified_signer_der);
-            s->pd.dwFinalError = (DWORD)r;
-            d->hWVTStateData = s;
-        }
-        return r;
+        return finish(r, cat, true, &verified_signer_der);
     }
-    if (d->dwUnionChoice != 1 /* WTD_CHOICE_FILE */ || !d->pChoice) return (LONG)0x800B0100;   /* blobs, certs: not here */
+    if (d->dwUnionChoice != 1 /* WTD_CHOICE_FILE */ || !d->pChoice)
+        return finish((LONG)0x800B0100, kEmptyBytes, false, nullptr);   /* blobs, certs: not here */
     WINTRUST_FILE_INFO_ *fi = (WINTRUST_FILE_INFO_ *)d->pChoice;
-    if (!tt_mem_readable(fi, offsetof(WINTRUST_FILE_INFO_, pgKnownSubject))) return (LONG)0x80070057;
+    if (!tt_mem_readable(fi, offsetof(WINTRUST_FILE_INFO_, pgKnownSubject)))
+        return finish((LONG)0x80070057, kEmptyBytes, false, nullptr);
     std::vector<unsigned char> f;
     bool ok = fi->hFile && fi->hFile != (HANDLE)(intptr_t)-1 ? read_handle_all(fi->hFile, f) : fi->pcwszFilePath && read_file_w(fi->pcwszFilePath, f);
-    if (!ok) return (LONG)0x800B0003;   /* TRUST_E_SUBJECT_FORM_UNKNOWN */
+    if (!ok) return finish((LONG)0x80092003, kEmptyBytes, false, nullptr);   /* CRYPT_E_FILE_ERROR */
+    if (f.empty()) return finish((LONG)0x800B0003, kEmptyBytes, false, nullptr);   /* TRUST_E_SUBJECT_FORM_UNKNOWN */
     /* WTD_CACHE_ONLY_URL_RETRIEVAL -> CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL; WTD_REVOKE_WHOLECHAIN -> revocation check */
     DWORD cf = ((d->dwProvFlags & 0x1000) ? 0x4u : 0u) |
                (d->fdwRevocationChecks == 1 /* WTD_REVOKE_WHOLECHAIN */ ? 0x40000000u : 0u);
     std::vector<unsigned char> verified_signer_der;
     LONG r = verify_pe(f, fi->pcwszFilePath ? wstr8(fi->pcwszFilePath) : std::string("(handle)"), true, cf,
                        d->dwStateAction == 1 ? &verified_signer_der : nullptr);
-    if (d->dwStateAction == 1 /* WTD_STATEACTION_VERIFY */) {
-        wvt_state *s = wvt_make(f, d, action, &verified_signer_der);
-        s->pd.dwFinalError = (DWORD)r;
-        d->hWVTStateData = s;
-    }
-    return r;
+    return finish(r, f, false, &verified_signer_der);
 }
 static WINAPI LONG tt_WinVerifyTrustEx(HWND h, const GUID *action, void *data) { return tt_WinVerifyTrust(h, action, data); }
 static WINAPI void *tt_WTHelperProvDataFromStateData(HANDLE h) { wvt_state *s = as_wvt(h); return s ? &s->pd : nullptr; }
