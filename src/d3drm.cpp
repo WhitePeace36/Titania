@@ -520,7 +520,9 @@ public:
     {
         if (outer) return CLASS_E_NOAGGREGATION;
         if (!probe_out_ptr(out)) return E_POINTER;
-        auto *m = new D3DRMMaterial(0.0f);
+        *out = nullptr;
+        auto *m = new (std::nothrow) D3DRMMaterial(0.0f);
+        if (!m) return E_OUTOFMEMORY;
         { tt::ScopedLock l(st_.mu); m->power_ = power_; m->sr_ = sr_; m->sg_ = sg_; m->sb_ = sb_; m->er_ = er_; m->eg_ = eg_; m->eb_ = eb_; m->ar_ = ar_; m->ag_ = ag_; m->ab_ = ab_; }
         HRESULT hr = m->QueryInterface(iid, out);
         m->Release();
@@ -604,7 +606,9 @@ public:
     {
         if (outer) return CLASS_E_NOAGGREGATION;
         if (!probe_out_ptr(out)) return E_POINTER;
-        auto *lt = new D3DRMLight(0, 0xffffffffu);
+        *out = nullptr;
+        auto *lt = new (std::nothrow) D3DRMLight(0, 0xffffffffu);
+        if (!lt) return E_OUTOFMEMORY;
         { tt::ScopedLock l(st_.mu); lt->type_ = type_; lt->color_ = color_; lt->range_ = range_; lt->umbra_ = umbra_; lt->penumbra_ = penumbra_; lt->catt_ = catt_; lt->latt_ = latt_; lt->qatt_ = qatt_; }
         HRESULT hr = lt->QueryInterface(iid, out);
         lt->Release();
@@ -846,7 +850,9 @@ public:
     {
         if (outer) return CLASS_E_NOAGGREGATION;
         if (!probe_out_ptr(out)) return E_POINTER;
-        auto *c = new D3DRMTexture();
+        *out = nullptr;
+        auto *c = new (std::nothrow) D3DRMTexture();
+        if (!c) return E_OUTOFMEMORY;
         { tt::ScopedLock l(st_.mu); c->image_ = image_; c->colors_ = colors_; c->shades_ = shades_; c->decal_w_ = decal_w_; c->decal_h_ = decal_h_; }
         HRESULT hr = c->qi(iid, out);
         c->release();
@@ -910,7 +916,9 @@ public:
     {
         if (outer) return CLASS_E_NOAGGREGATION;
         if (!probe_out_ptr(out)) return E_POINTER;
-        auto *f = new D3DRMFace();
+        *out = nullptr;
+        auto *f = new (std::nothrow) D3DRMFace();
+        if (!f) return E_OUTOFMEMORY;
         { tt::ScopedLock l(st_.mu); f->verts_ = verts_; f->norms_ = norms_; f->uvs_ = uvs_; f->color_ = color_; }
         HRESULT hr = f->QueryInterface(iid, out);
         f->Release();
@@ -2642,7 +2650,9 @@ public:
         HRESULT WINAPI CreateSubMesh(tt::IUnknown **out) override
         {
             if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
-            auto *sm = new D3DRMMeshBuilder();
+            *out = nullptr;
+            auto *sm = new (std::nothrow) D3DRMMeshBuilder();
+            if (!sm) return E_OUTOFMEMORY;
             *out = &sm->i3;
             return D3DRM_OK_;
         }
@@ -3073,6 +3083,7 @@ public:
     HRESULT get_children(ID3DRMArray **out)
     {
         if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+        *out = nullptr;
         std::vector<tt::IUnknown *> items;
         {
             tt::ScopedLock l(g_d3drm_lock);
@@ -3080,7 +3091,9 @@ public:
                 if (c->st_.try_addref()) items.push_back(&c->i2);
             }
         }
-        *out = new D3DRMArray(IID_IDirect3DRMFrameArray_, std::move(items));
+        auto *a = new (std::nothrow) D3DRMArray(IID_IDirect3DRMFrameArray_, std::move(items));
+        if (!a) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
+        *out = a;
         return D3DRM_OK_;
     }
     HRESULT get_lights(ID3DRMArray **out)
@@ -3224,7 +3237,9 @@ public:
         {
             if (o) return CLASS_E_NOAGGREGATION;
             if (!probe_out_ptr(out)) return E_POINTER;
-            auto *c = new D3DRMFrame();
+            *out = nullptr;
+            auto *c = new (std::nothrow) D3DRMFrame();
+            if (!c) return E_OUTOFMEMORY;
             { tt::ScopedLock l(f->st_.mu); memcpy(c->xform_, f->xform_, sizeof f->xform_); c->color_ = f->color_; c->bg_color_ = f->bg_color_; }
             HRESULT hr = c->qi(iid, out); c->release(); return hr;
         }
@@ -4077,6 +4092,7 @@ void D3DRMDevice::detach_viewports_locked()
 HRESULT D3DRMDevice::get_viewports_impl(ID3DRMArray **out)
 {
     if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+    *out = nullptr;
     std::vector<tt::IUnknown *> items;
     {
         tt::ScopedLock l(g_d3drm_lock);
@@ -4084,7 +4100,9 @@ HRESULT D3DRMDevice::get_viewports_impl(ID3DRMArray **out)
             if (vp->st_.try_addref()) items.push_back(&vp->i1);
         }
     }
-    *out = new D3DRMArray(IID_IDirect3DRMViewportArray_, std::move(items));
+    auto *a = new (std::nothrow) D3DRMArray(IID_IDirect3DRMViewportArray_, std::move(items));
+    if (!a) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
+    *out = a;
     return D3DRM_OK_;
 }
 
@@ -4122,7 +4140,9 @@ public:
     {
         if (o) return CLASS_E_NOAGGREGATION;
         if (!probe_out_ptr(out)) return E_POINTER;
-        auto *w = new D3DRMWrap();
+        *out = nullptr;
+        auto *w = new (std::nothrow) D3DRMWrap();
+        if (!w) return E_OUTOFMEMORY;
         HRESULT hr = w->QueryInterface(iid, out); w->Release(); return hr;
     }
     D3DRM_OBJ_METHODS(st_, this)
@@ -4186,7 +4206,9 @@ public:
     {
         if (o) return CLASS_E_NOAGGREGATION;
         if (!probe_out_ptr(out)) return E_POINTER;
-        auto *a = new D3DRMAnimation();
+        *out = nullptr;
+        auto *a = new (std::nothrow) D3DRMAnimation();
+        if (!a) return E_OUTOFMEMORY;
         { tt::ScopedLock l(st_.mu); a->opts_ = opts_; a->keys_ = keys_; }
         HRESULT hr = a->QueryInterface(iid, out); a->Release(); return hr;
     }
@@ -4312,7 +4334,9 @@ public:
     {
         if (o) return CLASS_E_NOAGGREGATION;
         if (!probe_out_ptr(out)) return E_POINTER;
-        auto *s = new D3DRMAnimationSet();
+        *out = nullptr;
+        auto *s = new (std::nothrow) D3DRMAnimationSet();
+        if (!s) return E_OUTOFMEMORY;
         HRESULT hr = s->QueryInterface(iid, out); s->Release(); return hr;
     }
     D3DRM_OBJ_METHODS(st_, this)
@@ -4388,7 +4412,9 @@ public:
     {
         if (o) return CLASS_E_NOAGGREGATION;
         if (!probe_out_ptr(out)) return E_POINTER;
-        auto *u = new D3DRMUserVisual();
+        *out = nullptr;
+        auto *u = new (std::nothrow) D3DRMUserVisual();
+        if (!u) return E_OUTOFMEMORY;
         { tt::ScopedLock l(st_.mu); u->cb_ = cb_; u->ctx_ = ctx_; }
         HRESULT hr = u->QueryInterface(iid, out); u->Release(); return hr;
     }
@@ -4565,7 +4591,8 @@ public:
 
     D3DRMFrame *new_frame(tt::IUnknown *parent)
     {
-        auto *f = new D3DRMFrame();
+        auto *f = new (std::nothrow) D3DRMFrame();
+        if (!f) return nullptr;
         if (parent) {
             D3DRMFrame *pf = D3DRMFrame::from_unknown(parent);
             if (pf) {
@@ -4583,79 +4610,92 @@ public:
         if (!probe_read_guid(&clsid) || !probe_read_guid(&iid)) return D3DRMERR_BADVALUE_;
         if (outer) return CLASS_E_NOAGGREGATION;
         if (guid_eq(clsid, CLSID_CDirect3DRMDevice_)) {
-            auto *o = new D3DRMDevice();
+            auto *o = new (std::nothrow) D3DRMDevice();
+            if (!o) return E_OUTOFMEMORY;
             HRESULT hr = o->qi(iid, out);
             o->release();
             return hr;
         }
         if (guid_eq(clsid, CLSID_CDirect3DRMViewport_)) {
-            auto *o = new D3DRMViewport();
+            auto *o = new (std::nothrow) D3DRMViewport();
+            if (!o) return E_OUTOFMEMORY;
             HRESULT hr = o->qi(iid, out);
             o->release();
             return hr;
         }
         if (guid_eq(clsid, CLSID_CDirect3DRMFrame_)) {
             auto *o = new_frame(nullptr);
+            if (!o) return E_OUTOFMEMORY;
             HRESULT hr = o->qi(iid, out);
             o->release();
             return hr;
         }
         if (guid_eq(clsid, CLSID_CDirect3DRMMesh_)) {
-            auto *o = new D3DRMMesh();
+            auto *o = new (std::nothrow) D3DRMMesh();
+            if (!o) return E_OUTOFMEMORY;
             HRESULT hr = o->QueryInterface(iid, out);
             o->Release();
             return hr;
         }
         if (guid_eq(clsid, CLSID_CDirect3DRMMeshBuilder_)) {
-            auto *o = new D3DRMMeshBuilder();
+            auto *o = new (std::nothrow) D3DRMMeshBuilder();
+            if (!o) return E_OUTOFMEMORY;
             HRESULT hr = o->qi(iid, out);
             o->release();
             return hr;
         }
         if (guid_eq(clsid, CLSID_CDirect3DRMFace_)) {
-            auto *o = new D3DRMFace();
+            auto *o = new (std::nothrow) D3DRMFace();
+            if (!o) return E_OUTOFMEMORY;
             HRESULT hr = o->QueryInterface(iid, out);
             o->Release();
             return hr;
         }
         if (guid_eq(clsid, CLSID_CDirect3DRMLight_)) {
-            auto *o = new D3DRMLight();
+            auto *o = new (std::nothrow) D3DRMLight();
+            if (!o) return E_OUTOFMEMORY;
             HRESULT hr = o->QueryInterface(iid, out);
             o->Release();
             return hr;
         }
         if (guid_eq(clsid, CLSID_CDirect3DRMTexture_)) {
-            auto *o = new D3DRMTexture();
+            auto *o = new (std::nothrow) D3DRMTexture();
+            if (!o) return E_OUTOFMEMORY;
             HRESULT hr = o->qi(iid, out);
             o->release();
             return hr;
         }
         if (guid_eq(clsid, CLSID_CDirect3DRMWrap_)) {
-            auto *o = new D3DRMWrap();
+            auto *o = new (std::nothrow) D3DRMWrap();
+            if (!o) return E_OUTOFMEMORY;
             HRESULT hr = o->QueryInterface(iid, out);
             o->Release();
             return hr;
         }
         if (guid_eq(clsid, CLSID_CDirect3DRMMaterial_)) {
-            auto *o = new D3DRMMaterial();
+            auto *o = new (std::nothrow) D3DRMMaterial();
+            if (!o) return E_OUTOFMEMORY;
             HRESULT hr = o->QueryInterface(iid, out);
             o->Release();
             return hr;
         }
         if (guid_eq(clsid, CLSID_CDirect3DRMAnimation_)) {
-            auto *o = new D3DRMAnimation();
+            auto *o = new (std::nothrow) D3DRMAnimation();
+            if (!o) return E_OUTOFMEMORY;
             HRESULT hr = o->QueryInterface(iid, out);
             o->Release();
             return hr;
         }
         if (guid_eq(clsid, CLSID_CDirect3DRMAnimationSet_)) {
-            auto *o = new D3DRMAnimationSet();
+            auto *o = new (std::nothrow) D3DRMAnimationSet();
+            if (!o) return E_OUTOFMEMORY;
             HRESULT hr = o->QueryInterface(iid, out);
             o->Release();
             return hr;
         }
         if (guid_eq(clsid, CLSID_CDirect3DRMUserVisual_)) {
-            auto *o = new D3DRMUserVisual();
+            auto *o = new (std::nothrow) D3DRMUserVisual();
+            if (!o) return E_OUTOFMEMORY;
             HRESULT hr = o->QueryInterface(iid, out);
             o->Release();
             return hr;
@@ -4668,45 +4708,61 @@ public:
         if (!probe_out_ptr(out)) return E_INVALIDARG;
         *out = nullptr;
         auto *f = new_frame(parent);
+        if (!f) return E_OUTOFMEMORY;
         *out = v3 ? (void *)&f->i3 : (void *)&f->i2;
         return D3DRM_OK_;
     }
     HRESULT create_mesh(void **out)
     {
         if (!probe_out_ptr(out)) return E_INVALIDARG;
-        *out = new D3DRMMesh();
+        *out = nullptr;
+        auto *m = new (std::nothrow) D3DRMMesh();
+        if (!m) return E_OUTOFMEMORY;
+        *out = m;
         return D3DRM_OK_;
     }
     HRESULT create_mesh_builder(void **out, bool v3)
     {
         if (!probe_out_ptr(out)) return E_INVALIDARG;
-        auto *b = new D3DRMMeshBuilder();
+        *out = nullptr;
+        auto *b = new (std::nothrow) D3DRMMeshBuilder();
+        if (!b) return E_OUTOFMEMORY;
         *out = v3 ? (void *)&b->i3 : (void *)&b->i2;
         return D3DRM_OK_;
     }
     HRESULT create_face(void **out)
     {
         if (!probe_out_ptr(out)) return E_INVALIDARG;
-        *out = new D3DRMFace();
+        *out = nullptr;
+        auto *f = new (std::nothrow) D3DRMFace();
+        if (!f) return E_OUTOFMEMORY;
+        *out = f;
         return D3DRM_OK_;
     }
     HRESULT create_animation(void **out)
     {
         if (!probe_out_ptr(out)) return E_INVALIDARG;
-        *out = new D3DRMAnimation();
+        *out = nullptr;
+        auto *a = new (std::nothrow) D3DRMAnimation();
+        if (!a) return E_OUTOFMEMORY;
+        *out = a;
         return D3DRM_OK_;
     }
     HRESULT create_animation_set(void **out)
     {
         if (!probe_out_ptr(out)) return E_INVALIDARG;
-        *out = new D3DRMAnimationSet();
+        *out = nullptr;
+        auto *s = new (std::nothrow) D3DRMAnimationSet();
+        if (!s) return E_OUTOFMEMORY;
+        *out = s;
         return D3DRM_OK_;
     }
     HRESULT create_texture(D3DRMIMAGE_ *img, void **out, bool v3)
     {
         if (!probe_out_ptr(out)) return E_INVALIDARG;
         *out = nullptr;
-        auto *t = new D3DRMTexture();
+        auto *t = new (std::nothrow) D3DRMTexture();
+        if (!t) return E_OUTOFMEMORY;
         HRESULT hr = t->init_image(img);
         if (hr != D3DRM_OK_) { t->release(); return hr; }
         *out = v3 ? (void *)&t->i3 : (void *)&t->i2;
@@ -4716,7 +4772,8 @@ public:
     {
         if (!probe_out_ptr(out)) return E_INVALIDARG;
         *out = nullptr;
-        auto *t = new D3DRMTexture();
+        auto *t = new (std::nothrow) D3DRMTexture();
+        if (!t) return E_OUTOFMEMORY;
         HRESULT hr = t->init_surface(surf);
         if (hr != D3DRM_OK_) { t->release(); return hr; }
         *out = v3 ? (void *)&t->i3 : (void *)&t->i2;
@@ -4724,21 +4781,29 @@ public:
     }
     HRESULT create_light(DWORD type, D3DCOLOR color, void **out)
     {
-        if (!probe_out_ptr(out) || type > 4) return D3DRMERR_BADVALUE_;
-        *out = new D3DRMLight(type, color);
+        if (!probe_out_ptr(out)) return D3DRMERR_BADVALUE_;
+        *out = nullptr;
+        if (type > 4) return D3DRMERR_BADVALUE_;
+        auto *lt = new (std::nothrow) D3DRMLight(type, color);
+        if (!lt) return E_OUTOFMEMORY;
+        *out = lt;
         return D3DRM_OK_;
     }
     HRESULT create_material(D3DVALUE power, void **out)
     {
         if (!probe_out_ptr(out)) return E_INVALIDARG;
-        *out = new D3DRMMaterial(power);
+        *out = nullptr;
+        auto *m = new (std::nothrow) D3DRMMaterial(power);
+        if (!m) return E_OUTOFMEMORY;
+        *out = m;
         return D3DRM_OK_;
     }
     HRESULT create_device(DWORD w, DWORD h, void **out)
     {
         if (!probe_out_ptr(out)) return E_INVALIDARG;
         *out = nullptr;
-        auto *d = new D3DRMDevice();
+        auto *d = new (std::nothrow) D3DRMDevice();
+        if (!d) return E_OUTOFMEMORY;
         HRESULT hr = d->i3.Init(w, h);
         if (hr != D3DRM_OK_) { d->release(); return hr; }
         attach_device(d);
@@ -4762,7 +4827,8 @@ public:
     {
         if (!probe_out_ptr(out)) return E_INVALIDARG;
         *out = nullptr;
-        auto *w = new D3DRMWrap();
+        auto *w = new (std::nothrow) D3DRMWrap();
+        if (!w) return E_OUTOFMEMORY;
         HRESULT hr = w->Init(type, ref, ox, oy, oz, dx, dy, dz, ux, uy, uz, ou, ov, su, sv);
         if (hr != D3DRM_OK_) { w->Release(); return hr; }
         *out = w;
@@ -4772,7 +4838,8 @@ public:
     {
         if (!probe_out_ptr(out)) return E_INVALIDARG;
         *out = nullptr;
-        auto *u = new D3DRMUserVisual();
+        auto *u = new (std::nothrow) D3DRMUserVisual();
+        if (!u) return E_OUTOFMEMORY;
         HRESULT hr = u->Init(cb, ctx);
         if (hr != D3DRM_OK_) { u->Release(); return hr; }
         *out = u;
@@ -4810,6 +4877,7 @@ public:
     HRESULT get_devices(ID3DRMArray **out)
     {
         if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+        *out = nullptr;
         std::vector<tt::IUnknown *> items;
         {
             tt::ScopedLock l(g_d3drm_lock);
@@ -4817,7 +4885,9 @@ public:
                 if (d->st_.try_addref()) items.push_back(&d->i3);
             }
         }
-        *out = new D3DRMArray(IID_IDirect3DRMDeviceArray_, std::move(items));
+        auto *a = new (std::nothrow) D3DRMArray(IID_IDirect3DRMDeviceArray_, std::move(items));
+        if (!a) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
+        *out = a;
         return D3DRM_OK_;
     }
     HRESULT register_client(const GUID &guid, DWORD *id)
@@ -4924,7 +4994,8 @@ public:
         {
             if (!probe_out_ptr(out)) return E_INVALIDARG;
             *out = nullptr;
-            auto *d = new D3DRMDevice();
+            auto *d = new (std::nothrow) D3DRMDevice();
+            if (!d) return E_OUTOFMEMORY;
             HRESULT hr = d->i3.InitFromSurface(g, dd, s);
             if (hr != D3DRM_OK_) { d->release(); return hr; }
             r->attach_device(d);
@@ -4934,7 +5005,8 @@ public:
         {
             if (!probe_out_ptr(out)) return E_INVALIDARG;
             *out = nullptr;
-            auto *d = new D3DRMDevice();
+            auto *d = new (std::nothrow) D3DRMDevice();
+            if (!d) return E_OUTOFMEMORY;
             HRESULT hr = d->i3.InitFromD3D(d3d, dev);
             if (hr != D3DRM_OK_) { d->release(); return hr; }
             r->attach_device(d);
@@ -4944,7 +5016,8 @@ public:
         {
             if (!probe_out_ptr(out)) return E_INVALIDARG;
             *out = nullptr;
-            auto *d = new D3DRMDevice();
+            auto *d = new (std::nothrow) D3DRMDevice();
+            if (!d) return E_OUTOFMEMORY;
             HRESULT hr = d->i3.InitFromClipper(clip, g, w, h);
             if (hr != D3DRM_OK_) { d->release(); return hr; }
             r->attach_device(d);
@@ -5089,7 +5162,8 @@ public:
         *out = nullptr;
         if (!probe_read_guid(&iid)) return E_INVALIDARG;
         if (outer) return CLASS_E_NOAGGREGATION;
-        auto *rm = new Direct3DRM();
+        auto *rm = new (std::nothrow) Direct3DRM();
+        if (!rm) return E_OUTOFMEMORY;
         HRESULT hr = rm->qi(iid, out);
         rm->release();
         return hr;
@@ -5372,7 +5446,9 @@ static D3DVECTOR_ *WINAPI tt_D3DRMVectorRotate(D3DVECTOR_ *ret, D3DVECTOR_ *x, D
 static HRESULT WINAPI tt_Direct3DRMCreate(void **out)
 {
     if (!probe_out_ptr(out)) return E_INVALIDARG;
-    auto *rm = new Direct3DRM();
+    *out = nullptr;
+    auto *rm = new (std::nothrow) Direct3DRM();
+    if (!rm) return E_OUTOFMEMORY;
     *out = &rm->i1;
     return S_OK;
 }

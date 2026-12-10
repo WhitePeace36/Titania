@@ -19,6 +19,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -746,8 +747,8 @@ struct PositionedInputStream final : IInputStream_ {
                 pos = next_pos;
             }
         }
-        *op = new CompletedBufOp(hr < 0 ? hr : S_OK, hr < 0 ? nullptr : buffer);
-        return S_OK;
+        *op = new (std::nothrow) CompletedBufOp(hr < 0 ? hr : S_OK, hr < 0 ? nullptr : buffer);
+        return *op ? S_OK : E_OUTOFMEMORY;
     }
 };
 
@@ -873,8 +874,8 @@ struct PositionedOutputStream final : IOutputStream_ {
                 pos = next_pos;
             }
         }
-        *op = new CompletedU32Op(hr < 0 ? hr : S_OK, written);
-        return S_OK;
+        *op = new (std::nothrow) CompletedU32Op(hr < 0 ? hr : S_OK, written);
+        return *op ? S_OK : E_OUTOFMEMORY;
     }
 
     HRESULT WINAPI FlushAsync(IAsyncOpBool_ **op) override
@@ -890,8 +891,8 @@ struct PositionedOutputStream final : IOutputStream_ {
         }
         HRESULT hr = s->Commit(0);
         s->Release();
-        *op = new CompletedBoolOp(hr < 0 ? hr : S_OK, hr >= 0 ? 1 : 0);
-        return S_OK;
+        *op = new (std::nothrow) CompletedBoolOp(hr < 0 ? hr : S_OK, hr >= 0 ? 1 : 0);
+        return *op ? S_OK : E_OUTOFMEMORY;
     }
 };
 
@@ -1060,13 +1061,13 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         if (!s) return RO_E_CLOSED_;
         IStream_ *cloned = nullptr;
         if (s->Clone(&cloned) >= 0 && cloned) {
-            *stream = new PositionedInputStream(cloned, position, nullptr);
+            *stream = new (std::nothrow) PositionedInputStream(cloned, position, nullptr);
             cloned->Release();
         } else {
-            *stream = new PositionedInputStream(s, position, io_mu);
+            *stream = new (std::nothrow) PositionedInputStream(s, position, io_mu);
         }
         s->Release();
-        return S_OK;
+        return *stream ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetOutputStreamAt(uint64_t position, IOutputStream_ **stream) override
     {
@@ -1078,13 +1079,13 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         if (!s) return RO_E_CLOSED_;
         IStream_ *cloned = nullptr;
         if (s->Clone(&cloned) >= 0 && cloned) {
-            *stream = new PositionedOutputStream(cloned, position, nullptr);
+            *stream = new (std::nothrow) PositionedOutputStream(cloned, position, nullptr);
             cloned->Release();
         } else {
-            *stream = new PositionedOutputStream(s, position, io_mu);
+            *stream = new (std::nothrow) PositionedOutputStream(s, position, io_mu);
         }
         s->Release();
-        return S_OK;
+        return *stream ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_Position(uint64_t *value) override
     {
@@ -1124,11 +1125,12 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
         HRESULT hr = s->Clone(&cloned);
         s->Release();
         if (hr < 0 || !cloned) return hr < 0 ? hr : E_FAIL;
-        auto *obj = new RandomAccessStreamObj(cloned);
+        auto *obj = new (std::nothrow) RandomAccessStreamObj(cloned);
+        cloned->Release();
+        if (!obj) return E_OUTOFMEMORY;
         obj->can_read = can_read;
         obj->can_write = can_write;
         *stream = obj;
-        cloned->Release();
         return S_OK;
     }
     HRESULT WINAPI get_CanRead(BYTE *value) override
@@ -1181,8 +1183,8 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
             }
         }
         s->Release();
-        *op = new CompletedBufOp(hr < 0 ? hr : S_OK, hr < 0 ? nullptr : buffer);
-        return S_OK;
+        *op = new (std::nothrow) CompletedBufOp(hr < 0 ? hr : S_OK, hr < 0 ? nullptr : buffer);
+        return *op ? S_OK : E_OUTOFMEMORY;
     }
 
     HRESULT write_async(IBuffer_ *buffer, IAsyncOpProgU32_ **op)
@@ -1218,8 +1220,8 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
             }
         }
         s->Release();
-        *op = new CompletedU32Op(hr < 0 ? hr : S_OK, written);
-        return S_OK;
+        *op = new (std::nothrow) CompletedU32Op(hr < 0 ? hr : S_OK, written);
+        return *op ? S_OK : E_OUTOFMEMORY;
     }
 
     HRESULT flush_async(IAsyncOpBool_ **op)
@@ -1235,8 +1237,8 @@ struct RandomAccessStreamObj final : IRandomAccessStream_ {
             hr = s->Commit(0);
         }
         s->Release();
-        *op = new CompletedBoolOp(hr < 0 ? hr : S_OK, hr >= 0 ? 1 : 0);
-        return S_OK;
+        *op = new (std::nothrow) CompletedBoolOp(hr < 0 ? hr : S_OK, hr >= 0 ? 1 : 0);
+        return *op ? S_OK : E_OUTOFMEMORY;
     }
 };
 
@@ -1334,7 +1336,12 @@ HRESULT wait_winrt_op(OpT *op)
         if (st == ASYNC_STARTED_) {
             HANDLE ev = K32(CreateEventW, HANDLE, void *, BOOL, BOOL, const WCHAR *)(nullptr, TRUE, FALSE, nullptr);
             if (ev) {
-                auto *waiter = new SyncCompletedWaiter(ev);
+                auto *waiter = new (std::nothrow) SyncCompletedWaiter(ev);
+                if (!waiter) {
+                    K32(CloseHandle, BOOL, HANDLE)(ev);
+                    ai->Release();
+                    return E_OUTOFMEMORY;
+                }
                 if (op->put_Completed(waiter) >= 0) {
                     K32(WaitForSingleObject, DWORD, HANDLE, DWORD)(ev, 30000u);
                     st = waiter->status.load(std::memory_order_acquire);
@@ -1394,7 +1401,8 @@ struct StreamOverRas final : IStream_ {
         ULONG total = 0;
         while (total < cb) {
             uint32_t step = (uint32_t)std::min<ULONG>(cb - total, 65536u);
-            auto *buf = new MemWinRtBuffer(step);
+            auto *buf = new (std::nothrow) MemWinRtBuffer(step);
+            if (!buf) { hr = E_OUTOFMEMORY; break; }
             IAsyncOpProgBuf_ *op = nullptr;
             hr = inp->ReadAsync(buf, step, 0, &op);
             if (hr < 0 || !op) { buf->Release(); break; }
@@ -1443,7 +1451,8 @@ struct StreamOverRas final : IStream_ {
         ULONG total = 0;
         while (total < cb) {
             uint32_t step = (uint32_t)std::min<ULONG>(cb - total, 65536u);
-            auto *buf = new MemWinRtBuffer(step);
+            auto *buf = new (std::nothrow) MemWinRtBuffer(step);
+            if (!buf) { hr = E_OUTOFMEMORY; break; }
             memcpy(buf->data.data(), (const BYTE *)pv + total, step);
             buf->len = step;
             IAsyncOpProgU32_ *op = nullptr;
@@ -1549,9 +1558,9 @@ struct StreamOverRas final : IStream_ {
         IRandomAccessStream_ *cloned = nullptr;
         HRESULT hr = ras->CloneStream(&cloned);
         if (hr < 0 || !cloned) return hr < 0 ? hr : E_FAIL;
-        *ppstm = new StreamOverRas(cloned);
+        *ppstm = new (std::nothrow) StreamOverRas(cloned);
         cloned->Release();
-        return S_OK;
+        return *ppstm ? S_OK : E_OUTOFMEMORY;
     }
 };
 
@@ -1700,7 +1709,8 @@ static WINAPI HRESULT tt_CreateRandomAccessStreamOverStream(IStream_ *stream, in
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
     if (options != 0 /* BSOS_DEFAULT */ && options != 1 /* BSOS_PREFERDESTINATIONSTREAM */) return E_INVALIDARG;
 
-    auto *obj = new RandomAccessStreamObj(stream);
+    auto *obj = new (std::nothrow) RandomAccessStreamObj(stream);
+    if (!obj) return E_OUTOFMEMORY;
     HRESULT hr = obj->QueryInterface(*riid, ppv);
     obj->Release();
     return hr;
@@ -1722,10 +1732,11 @@ static WINAPI HRESULT tt_CreateRandomAccessStreamOnFile(const WCHAR *filePath, D
     if (!create_fn) return E_FAIL;
     HRESULT hr = create_fn(filePath, mode, 0x80 /* FILE_ATTRIBUTE_NORMAL */, FALSE, nullptr, &stm);
     if (hr < 0 || !stm) return hr < 0 ? hr : E_FAIL;
-    auto *obj = new RandomAccessStreamObj(stm);
+    auto *obj = new (std::nothrow) RandomAccessStreamObj(stm);
+    stm->Release();
+    if (!obj) return E_OUTOFMEMORY;
     obj->can_read = true;
     obj->can_write = (accessMode == 1u);
-    stm->Release();
     hr = obj->QueryInterface(*riid, ppv);
     obj->Release();
     return hr;
@@ -1752,8 +1763,9 @@ static WINAPI HRESULT tt_CreateStreamOverRandomAccessStream(tt::IUnknown *ras, c
     void *ras_p = nullptr;
     HRESULT hr = ras->QueryInterface(IID_IRandomAccessStream, &ras_p);
     if (hr < 0 || !ras_p) return E_NOINTERFACE;
-    auto *adapter = new StreamOverRas(static_cast<IRandomAccessStream_ *>(ras_p));
+    auto *adapter = new (std::nothrow) StreamOverRas(static_cast<IRandomAccessStream_ *>(ras_p));
     static_cast<tt::IUnknown *>(ras_p)->Release();
+    if (!adapter) return E_OUTOFMEMORY;
     hr = adapter->QueryInterface(*riid, ppv);
     adapter->Release();
     return hr;
@@ -1786,7 +1798,8 @@ static WINAPI void tt_SubscribeFeatureStateChangeNotification(HANDLE *subscripti
     if (!subscription || !tt_mem_writable(subscription, sizeof(HANDLE))) return;
     *subscription = nullptr;
     if (!callback) return;
-    auto *sub = new FeatureSub{ callback, context };
+    auto *sub = new (std::nothrow) FeatureSub{ callback, context };
+    if (!sub) return;
     {
         auto &fs = feature_state();
         std::lock_guard<std::mutex> g(fs.mu);
@@ -1911,9 +1924,9 @@ static WINAPI BOOL tt_SHCreateThreadWithHandle(DWORD (WINAPI *proc)(void *), voi
         auto gpr = SHL_API("shcore", GetProcessReference, HRESULT, tt::IUnknown **);
         if (gpr) gpr(&pref);
     }
-    auto *args = new ThreadWithHandleArgs{ proc, sync, data, flags, ready, tref, pref };
-    HANDLE h = K32(CreateThread, HANDLE, void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)(
-        nullptr, 0, sh_thread_with_handle_entry, args, 0, nullptr);
+    auto *args = new (std::nothrow) ThreadWithHandleArgs{ proc, sync, data, flags, ready, tref, pref };
+    HANDLE h = args ? K32(CreateThread, HANDLE, void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)(
+        nullptr, 0, sh_thread_with_handle_entry, args, 0, nullptr) : nullptr;
     if (!h) {
         delete args;
         if (ready) K32(CloseHandle, BOOL, HANDLE)(ready);

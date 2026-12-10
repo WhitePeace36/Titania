@@ -36,6 +36,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <map>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -537,7 +538,8 @@ public:
             e.task_id = assigned;
             e.priority = priority;
         }
-        TaskIdObj *tok = new TaskIdObj(assigned);
+        TaskIdObj *tok = new (std::nothrow) TaskIdObj(assigned);
+        if (!tok) return E_OUTOFMEMORY;
         HRESULT hr = fire_async(cb, state, tok, S_OK);
         tok->Release();
         return hr;
@@ -1429,7 +1431,8 @@ public:
     HRESULT WINAPI RegisterNotifications(IMFTimedTextNotify_ *notify) override
     {
         if (notify && !probe_vtable(notify, 10)) return E_INVALIDARG;
-        ComRef<IMFTimedTextNotify_> *nr = notify ? new ComRef<IMFTimedTextNotify_>(notify) : nullptr;
+        ComRef<IMFTimedTextNotify_> *nr = notify ? new (std::nothrow) ComRef<IMFTimedTextNotify_>(notify) : nullptr;
+        if (notify && !nr) return E_OUTOFMEMORY;
         ComRef<IMFTimedTextNotify_> *old = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -1468,7 +1471,9 @@ public:
             tt::ScopedLock l(lock_);
             if (tracks_.size() >= MAX_TRACKS) return E_OUTOFMEMORY;
             tid = next_track_id_++;
-            tracks_.push_back(new TimedTextTrack(tid, std::move(lbl), std::move(lang), kind, is_default != 0));
+            auto *trk = new (std::nothrow) TimedTextTrack(tid, std::move(lbl), std::move(lang), kind, is_default != 0);
+            if (!trk) return E_OUTOFMEMORY;
+            tracks_.push_back(trk);
         }
         if (id) *id = tid;
         if (ComRef<IMFTimedTextNotify_> *n = snap_notify()) {
@@ -1492,7 +1497,9 @@ public:
             tt::ScopedLock l(lock_);
             if (tracks_.size() >= MAX_TRACKS) return E_OUTOFMEMORY;
             tid = next_track_id_++;
-            tracks_.push_back(new TimedTextTrack(tid, std::move(lbl), std::move(lang), kind, is_default != 0));
+            auto *trk = new (std::nothrow) TimedTextTrack(tid, std::move(lbl), std::move(lang), kind, is_default != 0);
+            if (!trk) return E_OUTOFMEMORY;
+            tracks_.push_back(trk);
         }
         if (id) *id = tid;
         if (ComRef<IMFTimedTextNotify_> *n = snap_notify()) {
@@ -1568,6 +1575,7 @@ public:
     HRESULT filter_tracks(IMFTimedTextTrackList_ **tracks, int mode)
     {
         if (!probe_out_ptr((void **)tracks)) return E_POINTER;
+        *tracks = nullptr;
         std::vector<TimedTextTrack *> sel;
         {
             tt::ScopedLock l(lock_);
@@ -1580,9 +1588,9 @@ public:
                     sel.push_back(t);
                 }
             }
-            *tracks = new TimedTextTrackList(sel);
+            *tracks = new (std::nothrow) TimedTextTrackList(sel);
         }
-        return S_OK;
+        return *tracks ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetTracks(IMFTimedTextTrackList_ **tracks) override { return filter_tracks(tracks, 0); }
     HRESULT WINAPI GetActiveTracks(IMFTimedTextTrackList_ **tracks) override { return filter_tracks(tracks, 1); }
@@ -1641,7 +1649,9 @@ public:
     HRESULT WINAPI GetBuffered(IMFMediaTimeRange_ **buffered) override
     {
         if (!probe_out_ptr((void **)buffered)) return E_POINTER;
-        MseTimeRange *r = new MseTimeRange;
+        *buffered = nullptr;
+        MseTimeRange *r = new (std::nothrow) MseTimeRange;
+        if (!r) return E_OUTOFMEMORY;
         {
             tt::ScopedLock l(lock_);
             for (const auto &x : ranges_) r->AddRange(x.first, x.second);
@@ -1842,12 +1852,12 @@ public:
     IMFSourceBufferList_ *WINAPI GetSourceBuffers() override
     {
         tt::ScopedLock l(lock_);
-        return new SourceBufferList(bufs_);
+        return new (std::nothrow) SourceBufferList(bufs_);
     }
     IMFSourceBufferList_ *WINAPI GetActiveSourceBuffers() override
     {
         tt::ScopedLock l(lock_);
-        return new SourceBufferList(bufs_);
+        return new (std::nothrow) SourceBufferList(bufs_);
     }
     DWORD WINAPI GetReadyState() override { tt::ScopedLock l(lock_); return ready_state_; }
     double WINAPI GetDuration() override { tt::ScopedLock l(lock_); return duration_; }
@@ -2058,7 +2068,8 @@ public:
             snprintf(buf, sizeof(buf), "%u", next_session_id_++);
             for (const char *p = buf; *p; p++) sid.push_back((char16_t)(unsigned char)*p);
         }
-        MediaKeySession *s = new MediaKeySession(ks, sid, notify);
+        MediaKeySession *s = new (std::nothrow) MediaKeySession(ks, sid, notify);
+        if (!s) return E_OUTOFMEMORY;
         *session = s;
         if (notify) {
             static const BYTE kReq[] = { '{', '}' };
@@ -2091,8 +2102,8 @@ public:
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
         }
-        *notify = new CdmSuspendNotify;
-        return S_OK;
+        *notify = new (std::nothrow) CdmSuspendNotify;
+        return *notify ? S_OK : E_OUTOFMEMORY;
     }
 };
 
@@ -2895,7 +2906,8 @@ public:
     HRESULT WINAPI SetPresentationClock(IMFPresentationClock_ *clock) override
     {
         if (clock && !probe_vtable(clock, 16)) return E_INVALIDARG;
-        ComRef<IMFPresentationClock_> *nr = clock ? new ComRef<IMFPresentationClock_>(clock) : nullptr;
+        ComRef<IMFPresentationClock_> *nr = clock ? new (std::nothrow) ComRef<IMFPresentationClock_>(clock) : nullptr;
+        if (clock && !nr) return E_OUTOFMEMORY;
         ComRef<IMFPresentationClock_> *old = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -3096,7 +3108,8 @@ HRESULT create_work_queue_services(const GUID &iid, void **out)
 {
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
-    WorkQueueServices *o = new WorkQueueServices;
+    WorkQueueServices *o = new (std::nothrow) WorkQueueServices;
+    if (!o) return E_OUTOFMEMORY;
     HRESULT hr = o->QueryInterface(iid, out);
     o->Release();
     return hr;
@@ -3106,7 +3119,8 @@ HRESULT create_topo_node_attr_editor(IMFTopology_ *topo, const GUID &iid, void *
 {
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
-    TopoNodeAttrEditor *o = new TopoNodeAttrEditor(topo);
+    TopoNodeAttrEditor *o = new (std::nothrow) TopoNodeAttrEditor(topo);
+    if (!o) return E_OUTOFMEMORY;
     HRESULT hr = o->QueryInterface(iid, out);
     o->Release();
     return hr;
@@ -3116,7 +3130,8 @@ HRESULT create_topo_service_lookup(IMFGetService_ *host, const GUID &iid, void *
 {
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
-    TopoServiceLookup *o = new TopoServiceLookup(host);
+    TopoServiceLookup *o = new (std::nothrow) TopoServiceLookup(host);
+    if (!o) return E_OUTOFMEMORY;
     HRESULT hr = o->QueryInterface(iid, out);
     o->Release();
     return hr;
@@ -3126,7 +3141,8 @@ HRESULT create_source_topo_provider(IMFMediaSource_ *src, const GUID &iid, void 
 {
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
-    SourceTopologyProvider *o = new SourceTopologyProvider(src);
+    SourceTopologyProvider *o = new (std::nothrow) SourceTopologyProvider(src);
+    if (!o) return E_OUTOFMEMORY;
     HRESULT hr = o->QueryInterface(iid, out);
     o->Release();
     return hr;
@@ -3136,7 +3152,8 @@ HRESULT create_realtime_client(const GUID &iid, void **out)
 {
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
-    RealTimeClient *o = new RealTimeClient(nullptr);
+    RealTimeClient *o = new (std::nothrow) RealTimeClient(nullptr);
+    if (!o) return E_OUTOFMEMORY;
     HRESULT hr = o->QueryInterface(iid, out);
     o->Release();
     return hr;
@@ -3146,7 +3163,8 @@ HRESULT create_local_mft_registration(const GUID &iid, void **out)
 {
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
-    LocalMftRegistration *o = new LocalMftRegistration;
+    LocalMftRegistration *o = new (std::nothrow) LocalMftRegistration;
+    if (!o) return E_OUTOFMEMORY;
     HRESULT hr = o->QueryInterface(iid, out);
     o->Release();
     return hr;
@@ -3157,7 +3175,8 @@ HRESULT create_remote_async_callback(IMFAsyncCallback_ *inner, const GUID &iid, 
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
     if (inner && !probe_vtable(inner, 5)) return E_INVALIDARG;
-    RemoteAsyncCallback *o = new RemoteAsyncCallback(inner);
+    RemoteAsyncCallback *o = new (std::nothrow) RemoteAsyncCallback(inner);
+    if (!o) return E_OUTOFMEMORY;
     HRESULT hr = o->QueryInterface(iid, out);
     o->Release();
     return hr;
@@ -3177,8 +3196,9 @@ HRESULT create_media_source_extension(DWORD, IMFAttributes_ *attrs, const GUID &
             }
         }
     }
-    MediaSourceExtension *mse = new MediaSourceExtension(notify);
+    MediaSourceExtension *mse = new (std::nothrow) MediaSourceExtension(notify);
     if (notify) notify->Release();
+    if (!mse) return E_OUTOFMEMORY;
     HRESULT hr = mse->QueryInterface(iid, out);
     if (hr >= 0) mse->fire_open();
     mse->Release();
@@ -3194,7 +3214,8 @@ HRESULT create_media_keys(BSTR key_system, BSTR default_store, BSTR inprivate_st
     if (!read_wstr_opt(key_system, ks) || !read_wstr_opt(default_store, s1) || !read_wstr_opt(inprivate_store, s2))
         return E_POINTER;
     if (ks.empty()) return E_INVALIDARG;
-    MediaKeys *mk = new MediaKeys(std::move(ks));
+    MediaKeys *mk = new (std::nothrow) MediaKeys(std::move(ks));
+    if (!mk) return E_OUTOFMEMORY;
     HRESULT hr = mk->QueryInterface(iid, out);
     mk->Release();
     return hr;
@@ -3204,7 +3225,8 @@ HRESULT create_metadata_provider(const GUID &iid, void **out)
 {
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
-    MetadataProvider *o = new MetadataProvider;
+    MetadataProvider *o = new (std::nothrow) MetadataProvider;
+    if (!o) return E_OUTOFMEMORY;
     HRESULT hr = o->QueryInterface(iid, out);
     o->Release();
     return hr;
@@ -3214,7 +3236,8 @@ HRESULT create_audio_policy(const GUID &iid, void **out)
 {
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
-    AudioPolicy *o = new AudioPolicy;
+    AudioPolicy *o = new (std::nothrow) AudioPolicy;
+    if (!o) return E_OUTOFMEMORY;
     HRESULT hr = o->QueryInterface(iid, out);
     o->Release();
     return hr;
@@ -3224,7 +3247,8 @@ HRESULT create_quality_advise(const GUID &iid, void **out)
 {
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
-    QualityAdvise *o = new QualityAdvise;
+    QualityAdvise *o = new (std::nothrow) QualityAdvise;
+    if (!o) return E_OUTOFMEMORY;
     HRESULT hr = o->QueryInterface(iid, out);
     o->Release();
     return hr;
@@ -3234,7 +3258,8 @@ HRESULT create_clock_consumer(const GUID &iid, void **out)
 {
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
-    ClockConsumer *o = new ClockConsumer;
+    ClockConsumer *o = new (std::nothrow) ClockConsumer;
+    if (!o) return E_OUTOFMEMORY;
     HRESULT hr = o->QueryInterface(iid, out);
     o->Release();
     return hr;
@@ -3244,7 +3269,8 @@ HRESULT create_video_sample_allocator_notify(const GUID &iid, void **out)
 {
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
-    VideoSampleAllocatorNotify *o = new VideoSampleAllocatorNotify;
+    VideoSampleAllocatorNotify *o = new (std::nothrow) VideoSampleAllocatorNotify;
+    if (!o) return E_OUTOFMEMORY;
     HRESULT hr = o->QueryInterface(iid, out);
     o->Release();
     return hr;

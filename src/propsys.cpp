@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -974,7 +975,8 @@ public:
         *out = nullptr;
         if (outer) return CLASS_E_NOAGGREGATION_;
         if (!riid) return E_INVALIDARG_;
-        MemoryPropertyStore *s = new MemoryPropertyStore();
+        MemoryPropertyStore *s = new (std::nothrow) MemoryPropertyStore();
+        if (!s) return E_OUTOFMEMORY_;
         HRESULT hr = s->QueryInterface(*riid, out);
         s->Release();
         return hr;
@@ -1178,7 +1180,8 @@ static WINAPI HRESULT tt_PSCreateMemoryPropertyStore(const GUID *riid, void **pp
     if (!ppv) return E_POINTER_;
     *ppv = nullptr;
     if (!riid) return E_INVALIDARG_;
-    MemoryPropertyStore *store = new MemoryPropertyStore();
+    MemoryPropertyStore *store = new (std::nothrow) MemoryPropertyStore();
+    if (!store) return E_OUTOFMEMORY_;
     HRESULT hr = store->QueryInterface(*riid, ppv);
     store->Release();
     return hr;
@@ -2676,7 +2679,8 @@ public:
         if (!ppv) return E_POINTER_;
         *ppv = nullptr;
         if (!riid || iElem >= items_.size()) return E_INVALIDARG_;
-        PropertyDescriptionImpl *d = new PropertyDescriptionImpl(items_[iElem]);
+        PropertyDescriptionImpl *d = new (std::nothrow) PropertyDescriptionImpl(items_[iElem]);
+        if (!d) return E_OUTOFMEMORY_;
         HRESULT hr = d->QueryInterface(*riid, ppv);
         d->Release();
         return hr;
@@ -2689,7 +2693,8 @@ HRESULT make_prop_desc(const SysProp *p, const GUID *riid, void **ppv)
     *ppv = nullptr;
     if (!riid) return E_INVALIDARG_;
     if (!p) return TYPE_E_ELEMENTNOTFOUND_;
-    PropertyDescriptionImpl *d = new PropertyDescriptionImpl(p);
+    PropertyDescriptionImpl *d = new (std::nothrow) PropertyDescriptionImpl(p);
+    if (!d) return E_OUTOFMEMORY_;
     HRESULT hr = d->QueryInterface(*riid, ppv);
     d->Release();
     return hr;
@@ -2733,7 +2738,8 @@ HRESULT parse_prop_desc_list(const WCHAR *pszPropList, const GUID *riid, void **
         items.push_back(sp);
     }
 
-    PropertyDescriptionListImpl *list = new PropertyDescriptionListImpl(std::move(items));
+    PropertyDescriptionListImpl *list = new (std::nothrow) PropertyDescriptionListImpl(std::move(items));
+    if (!list) return E_OUTOFMEMORY_;
     HRESULT hr = list->QueryInterface(*riid, ppv);
     list->Release();
     return hr;
@@ -2816,7 +2822,8 @@ public:
         std::vector<const SysProp *> all;
         all.reserve(sizeof k_sys_props / sizeof k_sys_props[0]);
         for (const auto &e : k_sys_props) all.push_back(&e);
-        PropertyDescriptionListImpl *list = new PropertyDescriptionListImpl(std::move(all));
+        PropertyDescriptionListImpl *list = new (std::nothrow) PropertyDescriptionListImpl(std::move(all));
+        if (!list) return E_OUTOFMEMORY_;
         HRESULT hr = list->QueryInterface(*riid, ppv);
         list->Release();
         return hr;
@@ -2868,7 +2875,8 @@ public:
         *out = nullptr;
         if (outer) return CLASS_E_NOAGGREGATION_;
         if (!riid) return E_INVALIDARG_;
-        PropertySystemImpl *ps = new PropertySystemImpl();
+        PropertySystemImpl *ps = new (std::nothrow) PropertySystemImpl();
+        if (!ps) return E_OUTOFMEMORY_;
         HRESULT hr = ps->QueryInterface(*riid, out);
         ps->Release();
         return hr;
@@ -3014,8 +3022,9 @@ static WINAPI HRESULT tt_PSCreatePropertyStoreFromPropertySetStorage(tt::IUnknow
     IPropertySetStorage_ps *pss = nullptr;
     HRESULT hr = ppss->QueryInterface(IID_IPropertySetStorage_ps, (void **)&pss);
     if (hr < 0 || !pss) return hr < 0 ? hr : E_NOINTERFACE_;
-    PropSetStoreAdapter *store = new PropSetStoreAdapter(pss, grfMode);
+    PropSetStoreAdapter *store = new (std::nothrow) PropSetStoreAdapter(pss, grfMode);
     pss->Release();
+    if (!store) return E_OUTOFMEMORY_;
     hr = store->QueryInterface(*riid, ppv);
     store->Release();
     return hr;
@@ -3055,7 +3064,8 @@ static WINAPI HRESULT tt_PSGetPropertySystem(const GUID *riid, void **ppv)
     if (!ppv) return E_POINTER_;
     *ppv = nullptr;
     if (!riid) return E_INVALIDARG_;
-    PropertySystemImpl *ps = new PropertySystemImpl();
+    PropertySystemImpl *ps = new (std::nothrow) PropertySystemImpl();
+    if (!ps) return E_OUTOFMEMORY_;
     HRESULT hr = ps->QueryInterface(*riid, ppv);
     ps->Release();
     return hr;
@@ -4273,7 +4283,8 @@ static WINAPI HRESULT tt_PSEnumeratePropertyDescriptions(int filterOn, const GUI
     if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER_;
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(*riid))) return E_INVALIDARG_;
-    PropertySystemImpl *ps = new PropertySystemImpl();
+    PropertySystemImpl *ps = new (std::nothrow) PropertySystemImpl();
+    if (!ps) return E_OUTOFMEMORY_;
     HRESULT hr = ps->EnumeratePropertyDescriptions(filterOn, riid, ppv);
     ps->Release();
     return hr;
@@ -4282,7 +4293,8 @@ static WINAPI HRESULT tt_PSEnumeratePropertyDescriptions(int filterOn, const GUI
 static WINAPI HRESULT tt_PSFormatForDisplay(const PROPERTYKEY *key, const PROPVARIANT *pv, DWORD pdff, WCHAR *pszText, DWORD cchText)
 {
     if (!key || !pv || !pszText || !cchText) return E_INVALIDARG_;
-    PropertySystemImpl *ps = new PropertySystemImpl();
+    PropertySystemImpl *ps = new (std::nothrow) PropertySystemImpl();
+    if (!ps) return E_OUTOFMEMORY_;
     HRESULT hr = ps->FormatForDisplay(key, pv, pdff, pszText, cchText);
     ps->Release();
     return hr;
@@ -4293,7 +4305,8 @@ static WINAPI HRESULT tt_PSFormatForDisplayAlloc(const PROPERTYKEY *key, const P
     if (!ppszDisplay || !tt_mem_writable(ppszDisplay, sizeof(*ppszDisplay))) return E_POINTER_;
     *ppszDisplay = nullptr;
     if (!key || !pv) return E_INVALIDARG_;
-    PropertySystemImpl *ps = new PropertySystemImpl();
+    PropertySystemImpl *ps = new (std::nothrow) PropertySystemImpl();
+    if (!ps) return E_OUTOFMEMORY_;
     HRESULT hr = ps->FormatForDisplayAlloc(key, pv, pdff, ppszDisplay);
     ps->Release();
     return hr;
@@ -4366,7 +4379,8 @@ static WINAPI HRESULT tt_PSCreateMultiplexPropertyStore(tt::IUnknown **prgpunkSt
             !tt_mem_readable(prgpunkStores, in_bytes))
             return E_INVALIDARG_;
     }
-    MemoryPropertyStore *m = new MemoryPropertyStore();
+    MemoryPropertyStore *m = new (std::nothrow) MemoryPropertyStore();
+    if (!m) return E_OUTOFMEMORY_;
     for (DWORD i = 0; i < cStores; i++) {
         if (!prgpunkStores[i]) continue;
         IPropertyStore_ *ps = nullptr;
@@ -4416,7 +4430,8 @@ static WINAPI HRESULT tt_PSCreateSimplePropertyChange(DWORD flags, const PROPERT
     if (!key || !riid || !tt_mem_readable(key, sizeof(*key)) || !tt_mem_readable(riid, sizeof(*riid)))
         return E_INVALIDARG_;
     if (propvar && !tt_mem_readable(propvar, sizeof(PV))) return E_INVALIDARG_;
-    auto *chg = new tt_propsys_ext::SimplePropertyChange(flags, read_pkey(key), propvar);
+    auto *chg = new (std::nothrow) tt_propsys_ext::SimplePropertyChange(flags, read_pkey(key), propvar);
+    if (!chg) return E_OUTOFMEMORY_;
     HRESULT hr = chg->QueryInterface(*riid, ppv);
     chg->Release();
     return hr;
@@ -4440,9 +4455,11 @@ static WINAPI HRESULT tt_PSCreatePropertyChangeArray(const PROPERTYKEY *rgpropke
             !tt_mem_readable(rgpropvar, vbytes))
             return E_INVALIDARG_;
     }
-    auto *arr = new tt_propsys_ext::PropertyChangeArrayImpl();
+    auto *arr = new (std::nothrow) tt_propsys_ext::PropertyChangeArrayImpl();
+    if (!arr) return E_OUTOFMEMORY_;
     for (UINT i = 0; i < cChanges; i++) {
-        auto *c = new tt_propsys_ext::SimplePropertyChange(rgflags[i], read_pkey(&rgpropkey[i]), &rgpropvar[i]);
+        auto *c = new (std::nothrow) tt_propsys_ext::SimplePropertyChange(rgflags[i], read_pkey(&rgpropkey[i]), &rgpropvar[i]);
+        if (!c) { arr->Release(); return E_OUTOFMEMORY_; }
         arr->Append(c);
         c->Release();
     }
@@ -4501,7 +4518,8 @@ static WINAPI HRESULT tt_PSLookupPropertyHandlerCLSID(const WCHAR *pszFilePath, 
 
 static HRESULT create_mem_store(const GUID &iid, void **out)
 {
-    MemoryPropertyStore *s = new MemoryPropertyStore();
+    MemoryPropertyStore *s = new (std::nothrow) MemoryPropertyStore();
+    if (!s) return E_OUTOFMEMORY_;
     HRESULT hr = s->QueryInterface(iid, out);
     s->Release();
     return hr;
@@ -4510,7 +4528,8 @@ TT_COM_CLASS(InMemoryPropertyStore, CLSID_InMemoryPropertyStore_, create_mem_sto
 
 static HRESULT create_prop_system(const GUID &iid, void **out)
 {
-    PropertySystemImpl *ps = new PropertySystemImpl();
+    PropertySystemImpl *ps = new (std::nothrow) PropertySystemImpl();
+    if (!ps) return E_OUTOFMEMORY_;
     HRESULT hr = ps->QueryInterface(iid, out);
     ps->Release();
     return hr;
@@ -4524,13 +4543,15 @@ static WINAPI HRESULT tt_DllGetClassObject(const GUID *rclsid, const GUID *riid,
     if (!rclsid || !riid) return E_INVALIDARG_;
     GUID clsid = read_guid(rclsid);
     if (clsid == CLSID_InMemoryPropertyStore_) {
-        MemStoreFactory *f = new MemStoreFactory();
+        MemStoreFactory *f = new (std::nothrow) MemStoreFactory();
+        if (!f) return E_OUTOFMEMORY_;
         HRESULT hr = f->QueryInterface(*riid, ppv);
         f->Release();
         return hr;
     }
     if (clsid == CLSID_PropertySystem_) {
-        PropSystemFactory *f = new PropSystemFactory();
+        PropSystemFactory *f = new (std::nothrow) PropSystemFactory();
+        if (!f) return E_OUTOFMEMORY_;
         HRESULT hr = f->QueryInterface(*riid, ppv);
         f->Release();
         return hr;

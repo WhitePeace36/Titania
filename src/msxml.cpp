@@ -1587,7 +1587,9 @@ struct NodeList final : IXMLDOMSelection {
     {
         LOCK;
         if (!out) return E_INVALIDARG;
-        NodeList *c = live ? new NodeList(owner) : new NodeList(doc);
+        *out = NULL;
+        NodeList *c = live ? new (std::nothrow) NodeList(owner) : new (std::nothrow) NodeList(doc);
+        if (!c) return E_OUTOFMEMORY;
         for (auto *i : items) { i->AddRef(); c->items.push_back(i); }
         *out = c;
         return S_OK;
@@ -2019,8 +2021,10 @@ struct DocType : NodeImpl<IXMLDOMDocumentType> {
     HRESULT WINAPI get_entities(IXMLDOMNamedNodeMap **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
+        *out = NULL;
         LOCK;
-        auto *map = new StaticNamedNodeMap();
+        auto *map = new (std::nothrow) StaticNamedNodeMap();
+        if (!map) return E_OUTOFMEMORY;
         xmlDtdPtr dtd = (xmlDtdPtr)node;
         if (dtd && dtd->entities) {
             struct Ctx { StaticNamedNodeMap *m; Document *d; } ctx{ map, doc };
@@ -2033,7 +2037,8 @@ struct DocType : NodeImpl<IXMLDOMDocumentType> {
                 std::string sys = e->SystemID ? (const char *)e->SystemID : "";
                 std::string notn = (e->etype == XML_EXTERNAL_GENERAL_UNPARSED_ENTITY && e->content) ? (const char *)e->content : "";
                 std::string txt = (e->etype != XML_EXTERNAL_GENERAL_UNPARSED_ENTITY && e->content) ? (const char *)e->content : "";
-                c->m->push(name, new EntityNode(c->d, name, pub, sys, notn, txt));
+                if (auto *en = new (std::nothrow) EntityNode(c->d, name, pub, sys, notn, txt))
+                    c->m->push(name, en);
             }, &ctx);
         }
         *out = map;
@@ -2042,8 +2047,10 @@ struct DocType : NodeImpl<IXMLDOMDocumentType> {
     HRESULT WINAPI get_notations(IXMLDOMNamedNodeMap **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
+        *out = NULL;
         LOCK;
-        auto *map = new StaticNamedNodeMap();
+        auto *map = new (std::nothrow) StaticNamedNodeMap();
+        if (!map) return E_OUTOFMEMORY;
         xmlDtdPtr dtd = (xmlDtdPtr)node;
         if (dtd && dtd->notations) {
             struct Ctx { StaticNamedNodeMap *m; Document *d; } ctx{ map, doc };
@@ -2054,7 +2061,8 @@ struct DocType : NodeImpl<IXMLDOMDocumentType> {
                 std::string name((const char *)nt->name);
                 std::string pub = nt->PublicID ? (const char *)nt->PublicID : "";
                 std::string sys = nt->SystemID ? (const char *)nt->SystemID : "";
-                c->m->push(name, new NotationNode(c->d, name, pub, sys));
+                if (auto *nn = new (std::nothrow) NotationNode(c->d, name, pub, sys))
+                    c->m->push(name, nn);
             }, &ctx);
         }
         *out = map;
@@ -2279,20 +2287,20 @@ template <class I> HRESULT WINAPI NodeImpl<I>::get_childNodes(IXMLDOMNodeList **
 {
     LOCK;
     if (!out) return E_INVALIDARG;
-    *out = new NodeList((NodeImpl<IXMLDOMNode> *)this);
-    return S_OK;
+    *out = new (std::nothrow) NodeList((NodeImpl<IXMLDOMNode> *)this);
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 template <class I> HRESULT WINAPI NodeImpl<I>::get_attributes(IXMLDOMNamedNodeMap **out)
 {
     LOCK;
     if (!out) return E_INVALIDARG;
     if (node->type == XML_ELEMENT_NODE) {
-        *out = new AttrMap(node, (NodeImpl<IXMLDOMNode> *)this);
-        return S_OK;
+        *out = new (std::nothrow) AttrMap(node, (NodeImpl<IXMLDOMNode> *)this);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     if (node->type == XML_PI_NODE && node->name && !strcmp((const char *)node->name, "xml")) {
-        *out = new PiAttrMap(node, (NodeImpl<IXMLDOMNode> *)this);
-        return S_OK;
+        *out = new (std::nothrow) PiAttrMap(node, (NodeImpl<IXMLDOMNode> *)this);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     *out = NULL;
     return S_FALSE;
@@ -3073,7 +3081,10 @@ HRESULT WINAPI Document::validateNode(IXMLDOMNode *n, IXMLDOMParseError **out)
             else if (sc > 1 || sc < 0) { code = sc; hr = S_FALSE; }
         }
     }
-    if (out) *out = new ParseError(code, 0, 0, code ? why + "\r\n" : "", "", url);
+    if (out) {
+        *out = new (std::nothrow) ParseError(code, 0, 0, code ? why + "\r\n" : "", "", url);
+        if (!*out) return E_OUTOFMEMORY;
+    }
     return hr;
 }
 HRESULT WINAPI Document::load(VARIANT src, VARIANT_BOOL *ok)
@@ -3220,10 +3231,10 @@ HRESULT WINAPI Document::get_parseError(IXMLDOMParseError **out)
 {
     if (!out) return E_INVALIDARG;
     LOCK;
-    *out = new ParseError(err_code, err_line, err_pos, err_reason, err_src, url);
-    return S_OK;
+    *out = new (std::nothrow) ParseError(err_code, err_line, err_pos, err_reason, err_src, url);
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
-HRESULT WINAPI Document::get_implementation(IXMLDOMImplementation **out) { if (!out) return E_INVALIDARG; *out = new Implementation(); return S_OK; }
+HRESULT WINAPI Document::get_implementation(IXMLDOMImplementation **out) { if (!out) return E_INVALIDARG; *out = new (std::nothrow) Implementation(); return *out ? S_OK : E_OUTOFMEMORY; }
 HRESULT WINAPI Document::getElementsByTagName(BSTR name, IXMLDOMNodeList **out)
 {
     LOCK;
@@ -3236,7 +3247,8 @@ HRESULT WINAPI Document::getElementsByTagName(BSTR name, IXMLDOMNodeList **out)
 template <int V, bool FT> HRESULT create_document(const GUID &iid, void **out)
 {
     Document *d;
-    { LOCK; d = new Document(); }   /* the constructor registers the wrapper */
+    { LOCK; d = new (std::nothrow) Document(); }   /* the constructor registers the wrapper */
+    if (!d) return E_OUTOFMEMORY;
     d->set_version(V, FT);
     HRESULT hr = d->QueryInterface(iid, out);
     d->Release();
@@ -3405,12 +3417,15 @@ struct XslProcessor final : IXSLProcessor {
         if ((s.vt == VT_UNKNOWN || s.vt == VT_DISPATCH) && s.punkVal) hr = s.punkVal->QueryInterface(IID_Node, (void **)&n);
         else {   /* anything else is a source for a new document's load() (a path, bytes, a stream) */
             Document *d;
-            { LOCK; d = new Document(); }
-            VARIANT_BOOL ok = VARIANT_FALSE;
-            hr = d->load(s, &ok);
-            if (hr == S_OK) { n = d; d->AddRef(); }
-            else if (hr == S_FALSE) hr = E_FAIL;
-            d->Release();
+            { LOCK; d = new (std::nothrow) Document(); }
+            if (!d) { hr = E_OUTOFMEMORY; }
+            else {
+                VARIANT_BOOL ok = VARIANT_FALSE;
+                hr = d->load(s, &ok);
+                if (hr == S_OK) { n = d; d->AddRef(); }
+                else if (hr == S_FALSE) hr = E_FAIL;
+                d->Release();
+            }
         }
         tt_VariantClear(&s);
         if (hr < 0) return hr;
@@ -3598,12 +3613,13 @@ HRESULT WINAPI XslTemplate::createProcessor(IXSLProcessor **out)
     LOCK;
     *out = NULL;
     if (!compiled) return (HRESULT)0x8000FFFF;   /* E_UNEXPECTED */   /* no stylesheet yet */
-    *out = new XslProcessor(this);
-    return S_OK;
+    *out = new (std::nothrow) XslProcessor(this);
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 HRESULT create_xsl_template(const GUID &iid, void **out)
 {
-    XslTemplate *t = new XslTemplate();
+    XslTemplate *t = new (std::nothrow) XslTemplate();
+    if (!t) return E_OUTOFMEMORY;
     HRESULT hr = t->QueryInterface(iid, out);
     t->Release();
     return hr;
@@ -3732,7 +3748,8 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
         if (!e || !e->doc) return S_OK;
         xmlDocPtr copy = xmlCopyDoc(e->doc, 1);
         if (!copy) return E_OUTOFMEMORY;
-        Document *nd = new Document();
+        Document *nd = new (std::nothrow) Document();
+        if (!nd) { xmlFreeDoc(copy); return E_OUTOFMEMORY; }
         nd->set_version(ver, false);
         nd->replace(copy);
         xmlNodePtr root = xmlDocGetRootElement(copy);
@@ -3873,7 +3890,8 @@ LONG Document::validate_schema(xmlNodePtr n, std::string *why)
 }
 template <int V> HRESULT create_schema_cache(const GUID &iid, void **out)
 {
-    SchemaCache *c = new SchemaCache(V);
+    SchemaCache *c = new (std::nothrow) SchemaCache(V);
+    if (!c) return E_OUTOFMEMORY;
     { LOCK; if (!SchemaCache::caches) SchemaCache::caches = new std::unordered_set<const void *>(); SchemaCache::caches->insert(c); }
     HRESULT hr = c->QueryInterface(iid, out);
     c->Release();
@@ -3889,7 +3907,8 @@ HRESULT tt_msxml_doc_from_bytes(const std::string &bytes, int version, IDispatch
 {
     tt::ScopedLock lock_(msx::msx_lock);
     msx::PolicyScope policy_(&msx::no_loads);
-    msx::Document *d = new msx::Document();
+    msx::Document *d = new (std::nothrow) msx::Document();
+    if (!d) { *out = NULL; return E_OUTOFMEMORY; }
     d->set_version(version, false);
     d->resolve = false; d->validate_on_parse = false;
     VARIANT_BOOL ok;

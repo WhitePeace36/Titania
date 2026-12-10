@@ -18,6 +18,7 @@
 #include "orpc.h"
 #include "snap_enum.h"
 #include <time.h>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -193,11 +194,19 @@ public:
     HRESULT WINAPI get__NewEnum(IUnknown **out) override
     {
         if (!out) return E_POINTER;
+        *out = nullptr;
         std::vector<VARIANT> v;
-        for (const tt_netlist_if &i : l_) { VARIANT x; tt_VariantInit(&x); x.vt = VT_DISPATCH; x.pdispVal = new Elem(i); v.push_back(x); }
-        *out = new SnapEnum<VARIANT>(v, &IID_IEnumVARIANT_nlm);
+        for (const tt_netlist_if &i : l_) {
+            Elem *el = new (std::nothrow) Elem(i);
+            if (!el) {
+                for (VARIANT &x : v) x.pdispVal->Release();
+                return E_OUTOFMEMORY;
+            }
+            VARIANT x; tt_VariantInit(&x); x.vt = VT_DISPATCH; x.pdispVal = el; v.push_back(x);
+        }
+        *out = new (std::nothrow) SnapEnum<VARIANT>(v, &IID_IEnumVARIANT_nlm);
         for (VARIANT &x : v) x.pdispVal->Release();
-        return S_OK;
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
@@ -214,7 +223,16 @@ public:
         if (!out) return E_POINTER;
         if (n != 1 && !fetched) return E_INVALIDARG;
         ULONG k = 0;
-        for (; k < n && pos_ < l_.size(); k++, pos_++) out[k] = new Elem(l_[pos_]);
+        for (; k < n && pos_ < l_.size(); k++, pos_++) {
+            out[k] = new (std::nothrow) Elem(l_[pos_]);
+            if (!out[k]) {
+                for (ULONG j = 0; j < k; j++) { out[j]->Release(); out[j] = nullptr; }
+                for (ULONG j = k + 1; j < n; j++) out[j] = nullptr;
+                pos_ -= k;
+                if (fetched) *fetched = 0;
+                return E_OUTOFMEMORY;
+            }
+        }
         for (ULONG j = k; j < n; j++) out[j] = nullptr;
         if (fetched) *fetched = k;
         return k == n ? S_OK : S_FALSE;
@@ -229,7 +247,10 @@ public:
     HRESULT WINAPI Clone(IEnumOf<Item> **out) override
     {
         if (!out) return E_POINTER;
-        Enum *e = new Enum(l_, iid_); e->pos_ = pos_;
+        *out = nullptr;
+        Enum *e = new (std::nothrow) Enum(l_, iid_);
+        if (!e) return E_OUTOFMEMORY;
+        e->pos_ = pos_;
         *out = e;
         return S_OK;
     }
@@ -262,8 +283,8 @@ public:
     HRESULT WINAPI GetNetworkConnections(IEnumNetworkConnections **out) override
     {
         if (!out) return E_POINTER;
-        *out = new ConnEnum(std::vector<tt_netlist_if>{ i }, &IID_IEnumNetworkConnections);
-        return S_OK;
+        *out = new (std::nothrow) ConnEnum(std::vector<tt_netlist_if>{ i }, &IID_IEnumNetworkConnections);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetTimeCreatedAndConnected(DWORD *cl, DWORD *ch, DWORD *ol, DWORD *oh) override
     {
@@ -277,7 +298,7 @@ public:
     HRESULT WINAPI GetCategory(int *c) override { if (!c) return E_POINTER; *c = category; return S_OK; }
     HRESULT WINAPI SetCategory(int c) override { if (c < 0 || c > 2) return E_INVALIDARG; category = c; return S_OK; }
 };
-HRESULT WINAPI Connection::GetNetwork(INetwork **out) { if (!out) return E_POINTER; *out = new Network(i); return S_OK; }
+HRESULT WINAPI Connection::GetNetwork(INetwork **out) { if (!out) return E_POINTER; *out = new (std::nothrow) Network(i); return *out ? S_OK : E_OUTOFMEMORY; }
 typedef Enum<IEnumNetworks, INetwork, Network> NetEnum;
 
 /* ------------------------------------------------------------------ events */
@@ -483,9 +504,9 @@ public:
         std::vector<CONNECTDATA_> v;
         v.reserve(boxes.size());
         for (size_t i = 0; i < boxes.size(); i++) v.push_back({ boxes[i]->p, cookies[i] });
-        *out = new SnapEnum<CONNECTDATA_>(v, &IID_IEnumConnections_nlm);
+        *out = new (std::nothrow) SnapEnum<CONNECTDATA_>(v, &IID_IEnumConnections_nlm);
         for (SinkBox *b : boxes) b->unpin();
-        return S_OK;
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
 };
 class Container final : public IConnectionPointContainer {
@@ -505,8 +526,8 @@ public:
         if (!out) return E_POINTER;
         std::vector<tt::IUnknown *> v;
         for (int k = 0; k < EV_KINDS; k++) v.push_back(&pts_[k]);
-        *out = new SnapEnum<tt::IUnknown *>(v, &IID_IEnumConnectionPoints_nlm);
-        return S_OK;
+        *out = new (std::nothrow) SnapEnum<tt::IUnknown *>(v, &IID_IEnumConnectionPoints_nlm);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI FindConnectionPoint(const GUID &iid, IConnectionPoint **out) override
     {
@@ -542,27 +563,27 @@ public:
         *out = nullptr;
         if (flags & ~3) return E_INVALIDARG;
         /* NLM_ENUM_NETWORK_CONNECTED (1) / DISCONNECTED (2) / ALL (3): no disconnected network is remembered */
-        *out = new NetEnum((flags & 1) ? tt_netlist_connected() : std::vector<tt_netlist_if>{}, &IID_IEnumNetworks);
-        return S_OK;
+        *out = new (std::nothrow) NetEnum((flags & 1) ? tt_netlist_connected() : std::vector<tt_netlist_if>{}, &IID_IEnumNetworks);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetNetwork(GUID id, INetwork **out) override
     {
         if (!out) return E_POINTER;
         *out = nullptr;
-        for (const tt_netlist_if &i : tt_netlist_connected()) if (network_id(i) == id) { *out = new Network(i); return S_OK; }
+        for (const tt_netlist_if &i : tt_netlist_connected()) if (network_id(i) == id) { *out = new (std::nothrow) Network(i); return *out ? S_OK : E_OUTOFMEMORY; }
         return E_INVALIDARG;
     }
     HRESULT WINAPI GetNetworkConnections(IEnumNetworkConnections **out) override
     {
         if (!out) return E_POINTER;
-        *out = new ConnEnum(tt_netlist_connected(), &IID_IEnumNetworkConnections);
-        return S_OK;
+        *out = new (std::nothrow) ConnEnum(tt_netlist_connected(), &IID_IEnumNetworkConnections);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetNetworkConnection(GUID id, INetworkConnection **out) override
     {
         if (!out) return E_POINTER;
         *out = nullptr;
-        for (const tt_netlist_if &i : tt_netlist_connected()) if (connection_id(i) == id) { *out = new Connection(i); return S_OK; }
+        for (const tt_netlist_if &i : tt_netlist_connected()) if (connection_id(i) == id) { *out = new (std::nothrow) Connection(i); return *out ? S_OK : E_OUTOFMEMORY; }
         return E_INVALIDARG;
     }
     HRESULT WINAPI IsConnectedToInternet(VARIANT_BOOL *b) override { if (!b) return E_POINTER; *b = vb(total(tt_netlist_connected()) & TT_NLM_INTERNET); return S_OK; }
@@ -574,7 +595,8 @@ public:
 
 HRESULT create_manager(const GUID &iid, void **out)
 {
-    Manager *m = new Manager();
+    Manager *m = new (std::nothrow) Manager();
+    if (!m) return E_OUTOFMEMORY;
     HRESULT hr = m->QueryInterface(iid, out);
     m->Release();
     return hr;

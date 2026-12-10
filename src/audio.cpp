@@ -2124,7 +2124,11 @@ public:
         if (!out) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IAudioClock2) { *out = static_cast<IAudioClock2 *>(new Clock2(this, c_)); return S_OK; }
+        if (*piid == IID_IAudioClock2) {
+            auto *p = new (std::nothrow) Clock2(this, c_);
+            *out = static_cast<IAudioClock2 *>(p);
+            return p ? S_OK : E_OUTOFMEMORY;
+        }
         return qi(*piid, out, { &IID_IAudioClock });
     }
     HRESULT WINAPI GetFrequency(UINT64 *f) override { if (!f) return E_POINTER; *f = c_->frequency(); return S_OK; }
@@ -2362,10 +2366,22 @@ public:
         if (!out) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IAudioMeterInformation) { *out = static_cast<IAudioMeterInformation *>(new Meter(s_->dev, s_)); return S_OK; }
+        if (*piid == IID_IAudioMeterInformation) {
+            auto *p = new (std::nothrow) Meter(s_->dev, s_);
+            *out = static_cast<IAudioMeterInformation *>(p);
+            return p ? S_OK : E_OUTOFMEMORY;
+        }
         /* Windows' session control from GetService also answers for the session volumes */
-        if (*piid == IID_ISimpleAudioVolume) { *out = static_cast<ISimpleAudioVolume *>(new SimpleVolume(s_, owner_)); return S_OK; }
-        if (*piid == IID_IChannelAudioVolume) { *out = static_cast<IChannelAudioVolume *>(new ChannelVolume(s_, owner_)); return S_OK; }
+        if (*piid == IID_ISimpleAudioVolume) {
+            auto *p = new (std::nothrow) SimpleVolume(s_, owner_);
+            *out = static_cast<ISimpleAudioVolume *>(p);
+            return p ? S_OK : E_OUTOFMEMORY;
+        }
+        if (*piid == IID_IChannelAudioVolume) {
+            auto *p = new (std::nothrow) ChannelVolume(s_, owner_);
+            *out = static_cast<IChannelAudioVolume *>(p);
+            return p ? S_OK : E_OUTOFMEMORY;
+        }
         return qi(*piid, out, { &IID_IAudioSessionControl, &IID_IAudioSessionControl2 });
     }
     HRESULT WINAPI GetState(int *st) override { if (!st) return NULL_REF_; tt::ScopedLock l(sess_lock); *st = s_->state; return S_OK; }
@@ -2514,25 +2530,28 @@ HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
         if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
     }
     tt::IUnknown *s = nullptr;
-    if (iid == IID_IAudioRenderClient) { if (capture_) return AUDCLNT_E_WRONG_ENDPOINT_TYPE; s = new RenderClient(this); }
-    else if (iid == IID_IAudioCaptureClient) { if (!capture_) return AUDCLNT_E_WRONG_ENDPOINT_TYPE; s = new CaptureClient(this); }
-    else if (iid == IID_IAudioClock) s = new Clock(this);
-    else if (iid == IID_ISimpleAudioVolume) s = new SimpleVolume(session_, this);
-    else if (iid == IID_IChannelAudioVolume) s = new ChannelVolume(session_, this);
+    if (iid == IID_IAudioRenderClient) { if (capture_) return AUDCLNT_E_WRONG_ENDPOINT_TYPE; s = new (std::nothrow) RenderClient(this); }
+    else if (iid == IID_IAudioCaptureClient) { if (!capture_) return AUDCLNT_E_WRONG_ENDPOINT_TYPE; s = new (std::nothrow) CaptureClient(this); }
+    else if (iid == IID_IAudioClock) s = new (std::nothrow) Clock(this);
+    else if (iid == IID_ISimpleAudioVolume) s = new (std::nothrow) SimpleVolume(session_, this);
+    else if (iid == IID_IChannelAudioVolume) s = new (std::nothrow) ChannelVolume(session_, this);
     else if (iid == IID_IAudioClockAdjustment) {   /* only with AUDCLNT_STREAMFLAGS_RATEADJUST (Windows: E_INVALIDARG) */
         if (!rate_adjust_) return E_INVALIDARG;
         *out = clock_adjust();
         return S_OK;
     }
-    else if (iid == IID_IAudioStreamVolume) s = new StreamVolume(this);
+    else if (iid == IID_IAudioStreamVolume) s = new (std::nothrow) StreamVolume(this);
     else if (iid == IID_IAudioAmbisonicsControl) {   /* only for an ambisonics stream */
         if (!amb_) return E_NOINTERFACE;
-        s = new AmbisonicsControl(this);
+        s = new (std::nothrow) AmbisonicsControl(this);
     }
     else if (iid == IID_IAudioSessionControl) {   /* the same object every time (IAudioSessionControl2 only through it) */
         tt::ScopedLock l(lock_);
         if (session_ctl_) session_ctl_->addref_internal();
-        else session_ctl_ = new SessionControl(session_, this);
+        else {
+            session_ctl_ = new (std::nothrow) SessionControl(session_, this);
+            if (!session_ctl_) return E_OUTOFMEMORY;
+        }
         *out = static_cast<IAudioSessionControl2 *>(session_ctl_);
         return S_OK;
     }
@@ -2540,6 +2559,7 @@ HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
         TT_TRACE("audio: GetService({%08x-%04x-...}) not supported\n", iid.d1, iid.d2);
         return E_NOINTERFACE;
     }
+    if (!s) return E_OUTOFMEMORY;
     *out = s;
     return S_OK;
 }
@@ -2784,8 +2804,8 @@ public:
         if (!out) return E_POINTER;
         *out = nullptr;
         if (i < 0 || (size_t)i >= list_.size()) return E_INVALIDARG;
-        *out = new SessionControl(list_[i]);
-        return S_OK;
+        *out = new (std::nothrow) SessionControl(list_[i]);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
 };
 
@@ -2797,14 +2817,14 @@ public:
     HRESULT WINAPI GetAudioSessionControl(const GUID *session, DWORD, IAudioSessionControl **out) override
     {
         if (!out) return E_POINTER;
-        *out = new SessionControl(session_get(d_, session));
-        return S_OK;
+        *out = new (std::nothrow) SessionControl(session_get(d_, session));
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetSimpleAudioVolume(const GUID *session, DWORD, ISimpleAudioVolume **out) override
     {
         if (!out) return E_POINTER;
-        *out = new SimpleVolume(session_get(d_, session));
-        return S_OK;
+        *out = new (std::nothrow) SimpleVolume(session_get(d_, session));
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetSessionEnumerator(IAudioSessionEnumerator **out) override
     {
@@ -2814,8 +2834,8 @@ public:
             tt::ScopedLock sl(sess_lock);
             for (Session *s : sessions) if (s->dev == d_) l.push_back(s);
         }
-        *out = new SessionEnumerator(std::move(l));
-        return S_OK;
+        *out = new (std::nothrow) SessionEnumerator(std::move(l));
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI RegisterSessionNotification(IAudioSessionNotification *cb) override
     {
@@ -3000,10 +3020,10 @@ public:
         if (!piid) return E_POINTER;
         const GUID &riid = *piid;
         tt::IUnknown *o = nullptr;
-        if (riid == IID_IAudioClient || riid == IID_IAudioClient2 || riid == IID_IAudioClient3) o = new AudioClient(d_, follow_default_);
-        else if (riid == IID_IAudioEndpointVolume || riid == IID_IAudioEndpointVolumeEx) o = new EndpointVolume(d_);
-        else if (riid == IID_IAudioSessionManager || riid == IID_IAudioSessionManager2) o = new SessionManager(d_);
-        else if (riid == IID_IAudioMeterInformation) o = new Meter(d_, nullptr);
+        if (riid == IID_IAudioClient || riid == IID_IAudioClient2 || riid == IID_IAudioClient3) o = new (std::nothrow) AudioClient(d_, follow_default_);
+        else if (riid == IID_IAudioEndpointVolume || riid == IID_IAudioEndpointVolumeEx) o = new (std::nothrow) EndpointVolume(d_);
+        else if (riid == IID_IAudioSessionManager || riid == IID_IAudioSessionManager2) o = new (std::nothrow) SessionManager(d_);
+        else if (riid == IID_IAudioMeterInformation) o = new (std::nothrow) Meter(d_, nullptr);
         else if (riid == IID_IDirectSound_ || riid == IID_IDirectSound8_) {
             if (d_->flow != eRender) return E_NOINTERFACE;
             GUID dg = {};
@@ -3025,6 +3045,7 @@ public:
             TT_TRACE("audio: IMMDevice::Activate({%08x-%04x-...}) not supported\n", riid.d1, riid.d2);
             return E_NOINTERFACE;
         }
+        if (!o) return E_OUTOFMEMORY;
         HRESULT hr = o->QueryInterface(riid, out);
         o->Release();
         return hr;
@@ -3033,8 +3054,8 @@ public:
     {
         if (!out) return E_POINTER;
         if (access > 2 /* STGM_READWRITE */) return E_INVALIDARG;   /* *out untouched (Windows; Wine's propstore.c; bug: S_OK) */
-        *out = new PropertyStore(d_);
-        return S_OK;
+        *out = new (std::nothrow) PropertyStore(d_);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetId(LPWSTR *id) override
     {
@@ -3055,8 +3076,8 @@ public:
     {
         if (!out) return E_POINTER;
         if (i >= list_.size()) { *out = nullptr; return E_INVALIDARG; }
-        *out = new MMDevice(list_[i], false);
-        return S_OK;
+        *out = new (std::nothrow) MMDevice(list_[i], false);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
 };
 
@@ -3077,8 +3098,8 @@ public:
                 if (flow == eAll || flow == f)
                     for (Device *d : be.devs[f]) if (d->state & mask) l.push_back(d);
         }
-        *out = new DeviceCollection(std::move(l));
-        return S_OK;
+        *out = new (std::nothrow) DeviceCollection(std::move(l));
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetDefaultAudioEndpoint(int flow, int role, IMMDevice **out) override
     {
@@ -3089,8 +3110,8 @@ public:
         Device *d;
         { tt::ScopedLock lk(be.lock); d = be.def[flow]; }
         if (!d) return E_NOTFOUND;
-        *out = new MMDevice(d, true);
-        return S_OK;
+        *out = new (std::nothrow) MMDevice(d, true);
+        return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetDevice(LPCWSTR id, IMMDevice **out) override
     {
@@ -3101,7 +3122,7 @@ public:
         tt::ScopedLock lk(be.lock);
         for (int f = 0; f < 2; f++)
             for (Device *d : be.devs[f])
-                if (!strcasecmp(d->id.c_str(), s.c_str())) { *out = new MMDevice(d, false); return S_OK; }
+                if (!strcasecmp(d->id.c_str(), s.c_str())) { *out = new (std::nothrow) MMDevice(d, false); return *out ? S_OK : E_OUTOFMEMORY; }
         /* an endpoint ID ("{0.0.F.00000000}.{GUID}") that is not here: not found; anything else is not
          * an ID at all: E_INVALIDARG (Windows; Wine's mmdevenum.c; bug: E_NOTFOUND for both) */
         const char *p = s.c_str();
@@ -3144,7 +3165,8 @@ public:
 
 HRESULT create_enumerator(const GUID &iid, void **out)
 {
-    DeviceEnumerator *e = new DeviceEnumerator();
+    DeviceEnumerator *e = new (std::nothrow) DeviceEnumerator();
+    if (!e) return E_OUTOFMEMORY;
     HRESULT hr = e->QueryInterface(iid, out);
     e->Release();
     return hr;

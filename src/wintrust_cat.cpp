@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <memory>
+#include <new>
 #include <openssl/pkcs7.h>
 #include <openssl/rand.h>
 #include <sys/stat.h>
@@ -1604,10 +1605,12 @@ static WINAPI BOOL tt_WintrustLoadFunctionPointers(GUID_ *pgActionID, CRYPT_PROV
     pPfns->cbStruct = cb;
     {
         tt::ScopedLock l(action_lock);
-        if (!g_action_cache) g_action_cache = new std::vector<ActionCacheEntry>();
-        bool exists = false;
-        for (auto &e : *g_action_cache) if (guid_eq(e.guid, *pgActionID)) { e.pfns = f; exists = true; break; }
-        if (!exists) g_action_cache->push_back(ActionCacheEntry{ *pgActionID, f });
+        if (!g_action_cache) g_action_cache = new (std::nothrow) std::vector<ActionCacheEntry>();
+        if (g_action_cache) {
+            bool exists = false;
+            for (auto &e : *g_action_cache) if (guid_eq(e.guid, *pgActionID)) { e.pfns = f; exists = true; break; }
+            if (!exists) g_action_cache->push_back(ActionCacheEntry{ *pgActionID, f });
+        }
     }
     return TRUE;
 }
@@ -1825,7 +1828,8 @@ static WINAPI BOOL tt_WTHelperGetKnownUsages(DWORD action, const void ***usages)
         arr[list.size()] = nullptr;
         {
             tt::ScopedLock l(known_usages_lock);
-            if (!g_known_usage_allocs) g_known_usage_allocs = new std::vector<void *>();
+            if (!g_known_usage_allocs) g_known_usage_allocs = new (std::nothrow) std::vector<void *>();
+            if (!g_known_usage_allocs) { tt_heap_free(arr); return fail(14 /* ERROR_OUTOFMEMORY */); }
             g_known_usage_allocs->push_back((void *)arr);
         }
         *usages = arr;
@@ -2174,12 +2178,14 @@ static WINAPI BOOL tt_CryptCATAdminAcquireContext(void **out, const GUID_ *subsy
 {
     if (!out || !tt_mem_readable(out, sizeof *out)) return fail(ERROR_INVALID_PARAMETER);
     if (flags) return fail(NTE_BAD_FLAGS_);
-    cat_admin *c = new cat_admin();
+    cat_admin *c = new (std::nothrow) cat_admin();
+    if (!c) return fail(ERROR_NOT_ENOUGH_MEMORY);
     if (subsystem && tt_mem_readable(subsystem, sizeof *subsystem)) c->subsystem = *subsystem;
     {
         tt::ScopedLock l(cat_lock);
         c->id = g_next_cat_admin_id++;
-        if (!g_cat_admins) g_cat_admins = new std::vector<cat_admin *>();
+        if (!g_cat_admins) g_cat_admins = new (std::nothrow) std::vector<cat_admin *>();
+        if (!g_cat_admins) { delete c; return fail(ERROR_NOT_ENOUGH_MEMORY); }
         g_cat_admins->push_back(c);
     }
     *out = c;
@@ -2200,13 +2206,15 @@ static WINAPI BOOL tt_CryptCATAdminAcquireContext2(void **out, const GUID_ *subs
         else if (!strcasecmp(a.c_str(), "MD5")) md = EVP_md5();
         else if (strcasecmp(a.c_str(), "SHA1") != 0) return fail(NTE_BAD_ALGID_);
     }
-    cat_admin *c = new cat_admin();
+    cat_admin *c = new (std::nothrow) cat_admin();
+    if (!c) return fail(ERROR_NOT_ENOUGH_MEMORY);
     c->md = md;
     if (subsystem && tt_mem_readable(subsystem, sizeof *subsystem)) c->subsystem = *subsystem;
     {
         tt::ScopedLock l(cat_lock);
         c->id = g_next_cat_admin_id++;
-        if (!g_cat_admins) g_cat_admins = new std::vector<cat_admin *>();
+        if (!g_cat_admins) g_cat_admins = new (std::nothrow) std::vector<cat_admin *>();
+        if (!g_cat_admins) { delete c; return fail(ERROR_NOT_ENOUGH_MEMORY); }
         g_cat_admins->push_back(c);
     }
     *out = c;
@@ -2302,14 +2310,16 @@ static WINAPI void *tt_CryptCATAdminAddCatalog(void *h, WCHAR *catalogFile, WCHA
     if (!write_file_atomic(dst, data.data(), data.size(), 0644))
         return (void *)(intptr_t)fail(ERROR_WRITE_FAULT_);
 
-    cat_info *ci = new cat_info();
+    cat_info *ci = new (std::nothrow) cat_info();
+    if (!ci) return (void *)(intptr_t)fail(ERROR_NOT_ENOUGH_MEMORY);
     ci->owner_id = admin_id;
     ci->win_path = std::move(win_full_w);
     {
         tt::ScopedLock l(cat_lock);
         cat_admin *c = find_cat_admin_locked(h);
         if (!c || c->id != admin_id) { delete ci; return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER); }
-        if (!g_cat_infos) g_cat_infos = new std::vector<cat_info *>();
+        if (!g_cat_infos) g_cat_infos = new (std::nothrow) std::vector<cat_info *>();
+        if (!g_cat_infos) { delete ci; return (void *)(intptr_t)fail(ERROR_NOT_ENOUGH_MEMORY); }
         g_cat_infos->push_back(ci);
     }
     TT_TRACE("CryptCATAdminAddCatalog -> %s\n", win_full.c_str());
@@ -2379,7 +2389,14 @@ static WINAPI void *tt_CryptCATAdminEnumCatalogFromHash(void *h, BYTE *hash, DWO
                 if (*it == old_ci) { g_cat_infos->erase(it); break; }
             }
             if (old_ci->next_idx < old_ci->matches.size()) {
-                cat_info *next_ci = new cat_info();
+                cat_info *next_ci = new (std::nothrow) cat_info();
+                if (!next_ci) {
+                    tt::kill_magic(old_ci->magic);
+                    delete old_ci;
+                    *prev = nullptr;
+                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                    return nullptr;
+                }
                 next_ci->owner_id = admin_id;
                 next_ci->win_path = old_ci->matches[old_ci->next_idx];
                 next_ci->matches = std::move(old_ci->matches);
@@ -2434,7 +2451,12 @@ static WINAPI void *tt_CryptCATAdminEnumCatalogFromHash(void *h, BYTE *hash, DWO
         return nullptr;
     }
 
-    cat_info *ci = new cat_info();
+    cat_info *ci = new (std::nothrow) cat_info();
+    if (!ci) {
+        if (prev) *prev = nullptr;
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     ci->owner_id = admin_id;
     ci->win_path = matches[0];
     if (prev) {
@@ -2445,7 +2467,8 @@ static WINAPI void *tt_CryptCATAdminEnumCatalogFromHash(void *h, BYTE *hash, DWO
         tt::ScopedLock l(cat_lock);
         cat_admin *c = find_cat_admin_locked(h);
         if (!c || c->id != admin_id) { delete ci; return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER); }
-        if (!g_cat_infos) g_cat_infos = new std::vector<cat_info *>();
+        if (!g_cat_infos) g_cat_infos = new (std::nothrow) std::vector<cat_info *>();
+        if (!g_cat_infos) { delete ci; if (prev) *prev = nullptr; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
         g_cat_infos->push_back(ci);
     }
     if (prev) *prev = ci;
@@ -2538,7 +2561,11 @@ static WINAPI HANDLE tt_CryptCATOpen(WCHAR *pwszFileName, DWORD fdwOpenFlags, UL
         close(fd);
     }
 
-    CatStore *s = new CatStore();
+    CatStore *s = new (std::nothrow) CatStore();
+    if (!s) {
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return (HANDLE)(intptr_t)-1;
+    }
     size_t wl = 0; while (pwszFileName[wl]) wl++;
     s->path_w.assign(pwszFileName, pwszFileName + wl + 1);
     s->unix_path = std::move(upath);
@@ -2568,7 +2595,8 @@ static WINAPI HANDLE tt_CryptCATOpen(WCHAR *pwszFileName, DWORD fdwOpenFlags, UL
     {
         tt::ScopedLock l(catstore_lock);
         s->id = g_next_cat_store_id++;
-        if (!g_cat_stores) g_cat_stores = new std::vector<CatStore *>();
+        if (!g_cat_stores) g_cat_stores = new (std::nothrow) std::vector<CatStore *>();
+        if (!g_cat_stores) { delete s; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return (HANDLE)(intptr_t)-1; }
         g_cat_stores->push_back(s);
     }
     tt_set_last_error(0);
@@ -2620,7 +2648,8 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATAllocSortedMemberInfo(HANDLE hCatalog,
             }
         }
         if (!found) { tt_set_last_error(ERROR_NOT_FOUND_); return nullptr; }
-        alloc = new SortedMemberAlloc();
+        alloc = new (std::nothrow) SortedMemberAlloc();
+        if (!alloc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
         alloc->store_id = s->id;
         alloc->entry.pub = found->pub;
         alloc->entry.tag = found->tag;
@@ -2628,7 +2657,8 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATAllocSortedMemberInfo(HANDLE hCatalog,
         alloc->entry.enc_indirect = found->enc_indirect;
         alloc->entry.enc_memberinfo = found->enc_memberinfo;
         if (found->indirect) {
-            auto ind = std::make_unique<OwnedIndirectData>();
+            std::unique_ptr<OwnedIndirectData> ind(new (std::nothrow) OwnedIndirectData());
+            if (!ind) { delete alloc; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
             ind->data_oid = found->indirect->data_oid;
             ind->alg_oid = found->indirect->alg_oid;
             ind->data_val = found->indirect->data_val;
@@ -2642,7 +2672,8 @@ static WINAPI CRYPTCATMEMBER_ *tt_CryptCATAllocSortedMemberInfo(HANDLE hCatalog,
 
     {
         tt::ScopedLock l(sorted_member_lock);
-        if (!g_sorted_members) g_sorted_members = new std::vector<SortedMemberAlloc *>();
+        if (!g_sorted_members) g_sorted_members = new (std::nothrow) std::vector<SortedMemberAlloc *>();
+        if (!g_sorted_members) { delete alloc; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
         g_sorted_members->push_back(alloc);
     }
     return &alloc->entry.pub;
@@ -3296,7 +3327,13 @@ static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARS
         if (s) hcat_id = s->id;
     }
 
-    CatCdf *cdf = new CatCdf();
+    CatCdf *cdf = new (std::nothrow) CatCdf();
+    if (!cdf) {
+        tt_CryptCATClose(hcat);
+        fn_close(hf);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
     cdf->cdf_dir = std::move(cdf_dir);
     cdf->hash_alg = std::move(hash_alg);
     cdf->pub_ver = pub_ver;
@@ -3314,11 +3351,22 @@ static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARS
     cdf->pub.pwszResultDir = cdf->result_dir_w.empty() ? nullptr : cdf->result_dir_w.data();
     cdf->pub.hCATStore = hcat;
 
+    bool registered = false;
     {
         tt::ScopedLock l(catcdf_lock);
         cdf->id = g_next_cat_cdf_id++;
-        if (!g_cat_cdfs) g_cat_cdfs = new std::vector<CatCdf *>();
-        g_cat_cdfs->push_back(cdf);
+        if (!g_cat_cdfs) g_cat_cdfs = new (std::nothrow) std::vector<CatCdf *>();
+        if (g_cat_cdfs) {
+            g_cat_cdfs->push_back(cdf);
+            registered = true;
+        }
+    }
+    if (!registered) {
+        delete cdf;
+        tt_CryptCATClose(hcat);
+        fn_close(hf);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
     }
     TT_TRACE("CryptCATCDFOpen(%s) -> %p (cat=%s, attrs=%zu, members=%zu)\n",
              w2u(path_copy.data()).c_str(), &cdf->pub, full_cat.c_str(),

@@ -42,6 +42,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -1276,7 +1277,11 @@ ULONG acquire_listener_ep_locked(const BindEndpoint &ep, HttpListener **out)
         return ERR_INVALID_PARAMETER;
     }
 
-    auto *l = new HttpListener();
+    auto *l = new (std::nothrow) HttpListener();
+    if (!l) {
+        close(fd);
+        return ERR_OUTOFMEMORY;
+    }
     l->id = g_next_id++;
     l->fd = fd;
     l->ep = ep;
@@ -2248,7 +2253,11 @@ void accept_on_listener_locked(HttpListener *l)
         int one = 1;
         setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
 
-        auto *conn = new HttpConn();
+        auto *conn = new (std::nothrow) HttpConn();
+        if (!conn) {
+            close(cfd);
+            continue;
+        }
         conn->fd = cfd;
         conn->conn_id = g_next_id++;
         conn->local_port = l->ep.port;
@@ -2846,7 +2855,12 @@ static WINAPI ULONG tt_HttpCreateHttpHandle(HANDLE *out_handle, ULONG reserved)
         pthread_mutex_unlock(&g_mu);
         return ERR_OUTOFMEMORY;
     }
-    auto *q = new HttpQueue();
+    auto *q = new (std::nothrow) HttpQueue();
+    if (!q) {
+        pthread_mutex_unlock(&g_mu);
+        tt_object_release(o);
+        return ERR_OUTOFMEMORY;
+    }
     q->obj = o;
     q->v2 = false;
     o->u.custom.data = q;
@@ -2895,13 +2909,18 @@ static WINAPI ULONG tt_HttpAddUrl(HANDLE queue, const WCHAR *url, void *reserved
         pthread_mutex_unlock(&g_mu);
         return ERR_ALREADY_EXISTS;
     }
+    auto *reg = new (std::nothrow) HttpUrlReg();
+    if (!reg) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_OUTOFMEMORY;
+    }
     HttpListener *l = nullptr, *l6 = nullptr;
     ULONG le = acquire_listeners_for_url_locked(pu, &l, &l6);
     if (le != NO_ERROR) {
+        delete reg;
         pthread_mutex_unlock(&g_mu);
         return le;
     }
-    auto *reg = new HttpUrlReg();
     reg->url = std::move(pu);
     reg->context = 0;
     reg->listener = l;
@@ -2961,7 +2980,11 @@ static WINAPI ULONG tt_HttpCreateServerSession(HTTPAPI_VERSION_ v, uint64_t *out
         pthread_mutex_unlock(&g_mu);
         return ERR_DLL_INIT_FAILED;
     }
-    auto *s = new HttpServerSession();
+    auto *s = new (std::nothrow) HttpServerSession();
+    if (!s) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_OUTOFMEMORY;
+    }
     s->id = g_next_id++;
     g_sessions.push_back(s);
     uint64_t id = s->id;
@@ -3092,7 +3115,11 @@ static WINAPI ULONG tt_HttpCreateUrlGroup(uint64_t session_id, uint64_t *out_gro
         pthread_mutex_unlock(&g_mu);
         return ERR_INVALID_PARAMETER;
     }
-    auto *g = new HttpUrlGroup();
+    auto *g = new (std::nothrow) HttpUrlGroup();
+    if (!g) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_OUTOFMEMORY;
+    }
     g->id = g_next_id++;
     g->session = s;
     s->groups.push_back(g);
@@ -3142,13 +3169,18 @@ static WINAPI ULONG tt_HttpAddUrlToUrlGroup(uint64_t group_id, const WCHAR *url,
         pthread_mutex_unlock(&g_mu);
         return ERR_ALREADY_EXISTS;
     }
+    auto *reg = new (std::nothrow) HttpUrlReg();
+    if (!reg) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_OUTOFMEMORY;
+    }
     HttpListener *l = nullptr, *l6 = nullptr;
     ULONG le = acquire_listeners_for_url_locked(pu, &l, &l6);
     if (le != NO_ERROR) {
+        delete reg;
         pthread_mutex_unlock(&g_mu);
         return le;
     }
-    auto *reg = new HttpUrlReg();
     reg->url = std::move(pu);
     reg->context = context;
     reg->listener = l;
@@ -3426,7 +3458,12 @@ static WINAPI ULONG tt_HttpCreateRequestQueue(HTTPAPI_VERSION_ v, const WCHAR *n
         pthread_mutex_unlock(&g_mu);
         return ERR_OUTOFMEMORY;
     }
-    auto *q = new HttpQueue();
+    auto *q = new (std::nothrow) HttpQueue();
+    if (!q) {
+        pthread_mutex_unlock(&g_mu);
+        tt_object_release(o);
+        return ERR_OUTOFMEMORY;
+    }
     q->obj = o;
     q->v2 = true;
     q->name_lower = std::move(name_lower);
@@ -3696,11 +3733,15 @@ static WINAPI ULONG tt_HttpReceiveHttpRequest(HANDLE queue, uint64_t req_id, ULO
 
     /* Nothing ready yet: pend (async) or block (sync) */
     if (ov) {
+        auto *op = new (std::nothrow) PendingOp();
+        if (!op) {
+            pthread_mutex_unlock(&g_mu);
+            return ERR_OUTOFMEMORY;
+        }
         tt_overlapped_start(ov);
         auto *ovp = (OVERLAPPED_ *)ov;
         ovp->InternalHigh = 0;
         __atomic_store_n(&ovp->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
-        auto *op = new PendingOp();
         op->kind = OpKind::RecvReq;
         op->queue_obj = qobj.get();
         __atomic_add_fetch(&op->queue_obj->refs, 1, __ATOMIC_ACQ_REL);
@@ -3833,11 +3874,16 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
 
     /* Wait for more body bytes from the client socket (incremental FILL_BUFFER keeps pre_written, H2) */
     if (ov) {
+        auto *op = new (std::nothrow) PendingOp();
+        if (!op) {
+            pthread_mutex_unlock(&g_mu);
+            flush_async_done(done);
+            return ERR_OUTOFMEMORY;
+        }
         tt_overlapped_start(ov);
         auto *ovp = (OVERLAPPED_ *)ov;
         ovp->InternalHigh = 0;
         __atomic_store_n(&ovp->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
-        auto *op = new PendingOp();
         op->kind = OpKind::RecvBody;
         op->queue_obj = qobj.get();
         __atomic_add_fetch(&op->queue_obj->refs, 1, __ATOMIC_ACQ_REL);
@@ -4063,11 +4109,16 @@ static WINAPI ULONG tt_HttpSendHttpResponse(HANDLE queue, uint64_t req_id, ULONG
 
     /* Remaining bytes queued for POLLOUT on I/O thread */
     if (ov) {
+        auto *op = new (std::nothrow) PendingOp();
+        if (!op) {
+            pthread_mutex_unlock(&g_mu);
+            flush_async_done(done);
+            return ERR_OUTOFMEMORY;
+        }
         tt_overlapped_start(ov);
         auto *ovp = (OVERLAPPED_ *)ov;
         ovp->InternalHigh = 0;
         __atomic_store_n(&ovp->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
-        auto *op = new PendingOp();
         op->kind = OpKind::SendTx;
         op->queue_obj = qobj.get();
         __atomic_add_fetch(&op->queue_obj->refs, 1, __ATOMIC_ACQ_REL);
@@ -4187,11 +4238,16 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
     }
 
     if (ov) {
+        auto *op = new (std::nothrow) PendingOp();
+        if (!op) {
+            pthread_mutex_unlock(&g_mu);
+            flush_async_done(done);
+            return ERR_OUTOFMEMORY;
+        }
         tt_overlapped_start(ov);
         auto *ovp = (OVERLAPPED_ *)ov;
         ovp->InternalHigh = 0;
         __atomic_store_n(&ovp->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
-        auto *op = new PendingOp();
         op->kind = OpKind::SendTx;
         op->queue_obj = qobj.get();
         __atomic_add_fetch(&op->queue_obj->refs, 1, __ATOMIC_ACQ_REL);

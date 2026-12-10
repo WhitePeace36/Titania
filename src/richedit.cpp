@@ -40,6 +40,7 @@
 #include "richedit.h"
 #include <algorithm>
 #include <cmath>
+#include <new>
 #include <wctype.h>
 
 using namespace tt_ui;
@@ -3636,8 +3637,8 @@ static HRESULT tom_get_typeinfo(const GUID &g, UINT idx, tt_tom::ITypeInfo_ **pp
     if (!pp) return E_POINTER;
     *pp = nullptr;
     if (idx != 0) return (HRESULT)0x8002000B; /* DISP_E_BADINDEX */
-    *pp = new TomTypeInfo(g);
-    return S_OK;
+    *pp = new (std::nothrow) TomTypeInfo(g);
+    return *pp ? S_OK : E_OUTOFMEMORY;
 }
 
 /* IOleClientSite + IOleWindow + IOleInPlaceSite (separate object returned by IRichEditOle::GetClientSite) */
@@ -3721,8 +3722,10 @@ struct TomFont final : tt::Com<TomFont, tt_tom::ITextFont_>, TomChild {
     HRESULT WINAPI GetDuplicate(tt_tom::ITextFont_ **f) override
     {
         if (!f) return E_INVALIDARG;
-        if (!live()) { *f = nullptr; return E_CO_RELEASED; }
-        auto *dup = new TomFont(nullptr, cf, true);
+        *f = nullptr;
+        if (!live()) return E_CO_RELEASED;
+        auto *dup = new (std::nothrow) TomFont(nullptr, cf, true);
+        if (!dup) return E_OUTOFMEMORY;
         dup->style = style; dup->anim = anim; dup->lang = lang; dup->weight = weight;
         dup->kern = kern; dup->pos = pos; dup->spacing = spacing;
         *f = dup;
@@ -3833,8 +3836,10 @@ struct TomPara final : tt::Com<TomPara, tt_tom::ITextPara_>, TomChild {
     HRESULT WINAPI GetDuplicate(tt_tom::ITextPara_ **p) override
     {
         if (!p) return E_INVALIDARG;
-        if (!live()) { *p = nullptr; return E_CO_RELEASED; }
-        auto *dup = new TomPara(nullptr, pf, true);
+        *p = nullptr;
+        if (!live()) return E_CO_RELEASED;
+        auto *dup = new (std::nothrow) TomPara(nullptr, pf, true);
+        if (!dup) return E_OUTOFMEMORY;
         dup->style = style; dup->hyph = hyph; dup->keep_tog = keep_tog; dup->keep_next = keep_next;
         dup->list_align = list_align; dup->list_lvl = list_lvl; dup->no_ln = no_ln;
         dup->pbb = pbb; dup->widow = widow; dup->list_tab = list_tab;
@@ -4033,8 +4038,8 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         *r = nullptr;
         if (!ed) return E_CO_RELEASED;
         LONG lo, hi; get_bounds(lo, hi);
-        *r = new TomRange(ed, false, lo, hi);
-        return S_OK;
+        *r = new (std::nothrow) TomRange(ed, false, lo, hi);
+        return *r ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetFormattedText(tt_tom::ITextRange_ **r) override { return GetDuplicate(r); }
     HRESULT WINAPI SetFormattedText(tt_tom::ITextRange_ *r) override
@@ -4060,8 +4065,8 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         if (!ed) return E_CO_RELEASED;
         LONG lo, hi; get_bounds(lo, hi);
         CF cf = (lo < len(ed)) ? ed->d.cfs[ed->d.cf[(size_t)lo]] : ed->ins_cf;
-        *f = new TomFont(ed, cf, false);
-        return S_OK;
+        *f = new (std::nothrow) TomFont(ed, cf, false);
+        return *f ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI SetFont(tt_tom::ITextFont_ *f) override { if (!f) return E_INVALIDARG; if (!ed) return E_CO_RELEASED; return S_OK; }
     HRESULT WINAPI GetPara(tt_tom::ITextPara_ **p) override
@@ -4070,8 +4075,8 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         *p = nullptr;
         if (!ed) return E_CO_RELEASED;
         LONG lo, hi; get_bounds(lo, hi);
-        *p = new TomPara(ed, ed->d.pfs[pf_at(ed, (int)lo)], false);
-        return S_OK;
+        *p = new (std::nothrow) TomPara(ed, ed->d.pfs[pf_at(ed, (int)lo)], false);
+        return *p ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI SetPara(tt_tom::ITextPara_ *p) override { if (!p) return E_INVALIDARG; if (!ed) return E_CO_RELEASED; return S_OK; }
     HRESULT WINAPI GetStoryLength(LONG *cch) override { if (!cch) return E_INVALIDARG; if (!ed) return E_CO_RELEASED; *cch = story_len(); return S_OK; }
@@ -4310,7 +4315,10 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
         if (!sel) return E_INVALIDARG;
         *sel = nullptr;
         if (!ed) return E_CO_RELEASED;
-        if (!ed->tom_sel) ed->tom_sel = new TomRange(ed, true);
+        if (!ed->tom_sel) {
+            ed->tom_sel = new (std::nothrow) TomRange(ed, true);
+            if (!ed->tom_sel) return E_OUTOFMEMORY;
+        }
         auto *r = (TomRange *)ed->tom_sel;
         r->AddRef();
         *sel = static_cast<tt_tom::ITextSelection_ *>(r);
@@ -4364,8 +4372,8 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
         if (!range) return E_INVALIDARG;
         *range = nullptr;
         if (!ed) return E_CO_RELEASED;
-        *range = new TomRange(ed, false, cp1, cp2);
-        return S_OK;
+        *range = new (std::nothrow) TomRange(ed, false, cp1, cp2);
+        return *range ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI RangeFromPoint(LONG, LONG, tt_tom::ITextRange_ **range) override { return Range(0, 0, range); }
     /* ITextDocument2Old */
@@ -4402,8 +4410,9 @@ HRESULT WINAPI ole_GetClientSite(re_IRichEditOle *iface, void **pp)
     if (!pp) return E_POINTER;
     *pp = nullptr;
     if (!iface->ed) return E_CO_RELEASED;
-    *pp = static_cast<tt_tom::IOleClientSite_ *>(new ClientSite(iface->ed));
-    return S_OK;
+    auto *cs = new (std::nothrow) ClientSite(iface->ed);
+    *pp = static_cast<tt_tom::IOleClientSite_ *>(cs);
+    return cs ? S_OK : E_OUTOFMEMORY;
 }
 LONG WINAPI ole_GetObjectCount(re_IRichEditOle *iface) { return iface->ed ? (LONG)iface->ed->ole_objs.size() : 0; }
 LONG WINAPI ole_GetLinkCount(re_IRichEditOle *iface)
@@ -4744,7 +4753,8 @@ LRESULT re_get_ole_interface(re *e, void **out)
         h->ole_iface.lpVtbl = &ole_vtbl;
         h->ole_iface.ed = e;
         h->ole_iface.outer = &h->unk;
-        h->doc_iface = new TomDocAdapter(e, &h->unk);
+        h->doc_iface = new (std::nothrow) TomDocAdapter(e, &h->unk);
+        if (!h->doc_iface) { delete h; return 0; }
         h->ref = 1; /* control holds 1 reference; caller gets +1 below -> ref == 2 */
         e->ole_host = h;
     }
@@ -4832,7 +4842,8 @@ static WINAPI LONG tt_CreateTextServices(void *outer, void *host, void **out)
     s->ole_iface.lpVtbl = &ole_vtbl;
     s->ole_iface.ed = &s->editor;
     s->ole_iface.outer = s->outer_unk;
-    s->doc_iface = new TomDocAdapter(&s->editor, s->outer_unk);
+    s->doc_iface = new (std::nothrow) TomDocAdapter(&s->editor, s->outer_unk);
+    if (!s->doc_iface) { delete s; return (LONG)0x8007000E; }
     s->host = th;
     if (s->host->lpVtbl->AddRef) s->host->lpVtbl->AddRef(s->host);
     s->ref = 1;

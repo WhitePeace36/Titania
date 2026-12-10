@@ -24,6 +24,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -317,7 +318,8 @@ static HRESULT create_scheme_plugin(const GUID &iid, void **out)
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
     if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
-    SchemeHandler *h = new SchemeHandler(K);
+    SchemeHandler *h = new (std::nothrow) SchemeHandler(K);
+    if (!h) return E_OUTOFMEMORY;
     HRESULT hr = h->QueryInterface(iid, out);
     h->Release();
     return hr;
@@ -458,7 +460,8 @@ static HRESULT create_bsh_plugin(const GUID &iid, void **out)
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
     if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
-    ByteStreamHandler *h = new ByteStreamHandler(K);
+    ByteStreamHandler *h = new (std::nothrow) ByteStreamHandler(K);
+    if (!h) return E_OUTOFMEMORY;
     HRESULT hr = h->QueryInterface(iid, out);
     h->Release();
     return hr;
@@ -516,7 +519,8 @@ static HRESULT create_sink_factory(const GUID &iid, void **out)
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
     if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
-    SinkClassFactory *f = new SinkClassFactory(K);
+    SinkClassFactory *f = new (std::nothrow) SinkClassFactory(K);
+    if (!f) return E_OUTOFMEMORY;
     HRESULT hr = f->QueryInterface(iid, out);
     f->Release();
     return hr;
@@ -635,7 +639,8 @@ static HRESULT create_rw_class_factory(const GUID &iid, void **out)
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
     if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
-    ReadWriteClassFactory *f = new ReadWriteClassFactory;
+    ReadWriteClassFactory *f = new (std::nothrow) ReadWriteClassFactory;
+    if (!f) return E_OUTOFMEMORY;
     HRESULT hr = f->QueryInterface(iid, out);
     f->Release();
     return hr;
@@ -1063,7 +1068,8 @@ static HRESULT create_h264_encoder_mft(const GUID &iid, void **out)
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
     if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
-    H264EncoderMFT *m = new H264EncoderMFT;
+    H264EncoderMFT *m = new (std::nothrow) H264EncoderMFT;
+    if (!m) return E_OUTOFMEMORY;
     HRESULT hr = m->QueryInterface(iid, out);
     m->Release();
     return hr;
@@ -1279,15 +1285,15 @@ static WINAPI HRESULT tt_MFCreateSAMIByteStreamPlugin(const GUID *riid, void **p
 static WINAPI HRESULT tt_MFCreateRemoteDesktopPlugin(tt_mf_video::IMFRemoteDesktopPlugin_ **ppPlugin)
 {
     if (!ppPlugin || !tt_mem_writable(ppPlugin, sizeof(*ppPlugin))) return E_POINTER;
-    *ppPlugin = new tt_mf_video::RemoteDesktopPlugin;
-    return S_OK;
+    *ppPlugin = new (std::nothrow) tt_mf_video::RemoteDesktopPlugin;
+    return *ppPlugin ? S_OK : E_OUTOFMEMORY;
 }
 
 static WINAPI HRESULT tt_MFCreateMediaProcessor(tt::IUnknown **ppProcessor)
 {
     if (!ppProcessor || !tt_mem_writable(ppProcessor, sizeof(*ppProcessor))) return E_POINTER;
-    *ppProcessor = new tt_mf_video::SimpleMfObject;
-    return S_OK;
+    *ppProcessor = new (std::nothrow) tt_mf_video::SimpleMfObject;
+    return *ppProcessor ? S_OK : E_OUTOFMEMORY;
 }
 
 static WINAPI HRESULT tt_MFCreateAppSourceProxy(tt::IUnknown *src, const GUID *riid, void **ppv)
@@ -1314,7 +1320,8 @@ static WINAPI HRESULT tt_MFCreateCacheManager(const GUID *riid, void **ppv)
     if (!tt_mf_video::probe_out_ptr(ppv)) return E_POINTER;
     *ppv = nullptr;
     if (!tt_mf_video::probe_guid(riid)) return E_INVALIDARG;
-    tt_mf_video::SimpleMfObject *obj = new tt_mf_video::SimpleMfObject;
+    tt_mf_video::SimpleMfObject *obj = new (std::nothrow) tt_mf_video::SimpleMfObject;
+    if (!obj) return E_OUTOFMEMORY;
     HRESULT hr = obj->QueryInterface(*riid, ppv);
     obj->Release();
     return hr;
@@ -1400,7 +1407,8 @@ static WINAPI HRESULT tt_LFGetGlobalPool(const GUID *riid, void **ppv)
     if (!tt_mf_video::probe_out_ptr(ppv)) return E_POINTER;
     *ppv = nullptr;
     if (!tt_mf_video::probe_guid(riid)) return E_INVALIDARG;
-    tt_mf_video::SimpleMfObject *pool = new tt_mf_video::SimpleMfObject;
+    tt_mf_video::SimpleMfObject *pool = new (std::nothrow) tt_mf_video::SimpleMfObject;
+    if (!pool) return E_OUTOFMEMORY;
     HRESULT hr = pool->QueryInterface(*riid, ppv);
     pool->Release();
     return hr;
@@ -1680,8 +1688,8 @@ static HRESULT asf_find_header_subobj(const BYTE *hdr, DWORD hdr_len, const GUID
 static WINAPI HRESULT tt_ASFCreateLibrary(void **ppLib)
 {
     if (!tt_mf_video::probe_out_ptr(ppLib)) return E_POINTER;
-    *ppLib = new tt_mf_video::SimpleMfObject;
-    return S_OK;
+    *ppLib = new (std::nothrow) tt_mf_video::SimpleMfObject;
+    return *ppLib ? S_OK : E_OUTOFMEMORY;
 }
 
 static WINAPI HRESULT tt_ASFGetRootObject(const BYTE *buf, DWORD len, const GUID *target,
@@ -1758,43 +1766,43 @@ static WINAPI HRESULT tt_CreateAsfCellPoolAllocator(DWORD cell_size, DWORD pool_
 {
     (void)cell_size; (void)pool_count;
     if (!tt_mf_video::probe_out_ptr(ppAlloc)) return E_POINTER;
-    *ppAlloc = new tt_mf_video::SimpleMfObject;
-    return S_OK;
+    *ppAlloc = new (std::nothrow) tt_mf_video::SimpleMfObject;
+    return *ppAlloc ? S_OK : E_OUTOFMEMORY;
 }
 
 static WINAPI HRESULT tt_ASFCreateIndexMaker(void **ppMaker)
 {
     if (!tt_mf_video::probe_out_ptr(ppMaker)) return E_POINTER;
-    *ppMaker = new tt_mf_video::SimpleMfObject;
-    return S_OK;
+    *ppMaker = new (std::nothrow) tt_mf_video::SimpleMfObject;
+    return *ppMaker ? S_OK : E_OUTOFMEMORY;
 }
 
 static WINAPI HRESULT tt_ASFCreateIndexMakerFileSink(void **ppSink)
 {
     if (!tt_mf_video::probe_out_ptr(ppSink)) return E_POINTER;
-    *ppSink = new tt_mf_video::SimpleMfObject;
-    return S_OK;
+    *ppSink = new (std::nothrow) tt_mf_video::SimpleMfObject;
+    return *ppSink ? S_OK : E_OUTOFMEMORY;
 }
 
 static WINAPI HRESULT tt_ASFCreateMediaObjectIndexMaker(void **ppMaker)
 {
     if (!tt_mf_video::probe_out_ptr(ppMaker)) return E_POINTER;
-    *ppMaker = new tt_mf_video::SimpleMfObject;
-    return S_OK;
+    *ppMaker = new (std::nothrow) tt_mf_video::SimpleMfObject;
+    return *ppMaker ? S_OK : E_OUTOFMEMORY;
 }
 
 static WINAPI HRESULT tt_ASFCreateBitrateTracker(void **ppTracker)
 {
     if (!tt_mf_video::probe_out_ptr(ppTracker)) return E_POINTER;
-    *ppTracker = new tt_mf_video::SimpleMfObject;
-    return S_OK;
+    *ppTracker = new (std::nothrow) tt_mf_video::SimpleMfObject;
+    return *ppTracker ? S_OK : E_OUTOFMEMORY;
 }
 
 static WINAPI HRESULT tt_ASFCreateIOMonitor(void **ppMonitor)
 {
     if (!tt_mf_video::probe_out_ptr(ppMonitor)) return E_POINTER;
-    *ppMonitor = new tt_mf_video::SimpleMfObject;
-    return S_OK;
+    *ppMonitor = new (std::nothrow) tt_mf_video::SimpleMfObject;
+    return *ppMonitor ? S_OK : E_OUTOFMEMORY;
 }
 
 static WINAPI HRESULT tt_ASFCreateStreamSelector(void *pProfile, void **ppSelector)
@@ -1816,8 +1824,8 @@ static WINAPI HRESULT tt_ASFCreateStreamSelector(void *pProfile, void **ppSelect
             if (hr >= 0 && *ppSelector) return hr;
         }
     }
-    *ppSelector = new tt_mf_video::SimpleMfObject;
-    return S_OK;
+    *ppSelector = new (std::nothrow) tt_mf_video::SimpleMfObject;
+    return *ppSelector ? S_OK : E_OUTOFMEMORY;
 }
 
 /* ASF Codec ID <-> WMMEDIASUBTYPE GUID conversion (standard FOURCC / WAVEFORMATEX tag base GUID) */

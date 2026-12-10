@@ -1375,15 +1375,18 @@ static WINAPI HRESULT tt_MFBeginGetHostByName(const WCHAR *name, IMFAsyncCallbac
     if (!name || !cb) return E_POINTER;
     size_t len = 0;
     if (!tt_safe_wcsnlen(name, 1024, &len) || !len || len >= 1024) return E_INVALIDARG;
-    HostLookup *l = new HostLookup;
+    HostLookup *l = new (std::nothrow) HostLookup;
+    if (!l) return E_OUTOFMEMORY;
     l->name.assign(name, name + len);
     l->name.push_back(0);
     IMFAsyncResult_ *r = nullptr;
     HRESULT hr = tt_mf_create_async_result(l, cb, state, &r);
     if (hr < 0) { l->Release(); return hr; }
+    auto *w = new (std::nothrow) LookupWork{ r, l };
+    if (!w) { r->Release(); l->Release(); return E_OUTOFMEMORY; }
     r->AddRef();
     l->AddRef();
-    tt_mf_queue_work(run_lookup, new LookupWork{ r, l });
+    tt_mf_queue_work(run_lookup, w);
     r->Release();
     l->Release();
     return S_OK;
@@ -1938,7 +1941,8 @@ class TranscodeSinkActivate final : public ActivateBase<TranscodeSinkActivate> {
     template <class T> void swap_ref(ObjRef<T> *&slot, T *v, bool clear_path = false)
     {
         if (v) v->AddRef();
-        ObjRef<T> *next = v ? new ObjRef<T>(v) : nullptr;
+        ObjRef<T> *next = v ? new (std::nothrow) ObjRef<T>(v) : nullptr;
+        if (v && !next) { v->Release(); return; }
         ObjRef<T> *old;
         {
             tt::ScopedLock l(cfg_lock_);
@@ -2089,15 +2093,15 @@ public:
 static WINAPI HRESULT tt_MFCreateTranscodeProfile(IMFTranscodeProfile_ **out)
 {
     if (!out) return E_POINTER;
-    *out = new TranscodeProfile;
-    return S_OK;
+    *out = new (std::nothrow) TranscodeProfile;
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 /* MFCreateTranscodeSinkActivate (documented): configured through IMFTranscodeSinkInfoProvider */
 static WINAPI HRESULT tt_MFCreateTranscodeSinkActivate(IMFActivate_ **out)
 {
     if (!out) return E_POINTER;
-    *out = new TranscodeSinkActivate;
-    return S_OK;
+    *out = new (std::nothrow) TranscodeSinkActivate;
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 /* MFCreateWMAEncoderActivate / MFCreateWMVEncoderActivate (documented, mfidl.h): encoders for `type` */
 static HRESULT create_encoder_activate(IMFMediaType_ *type, IPropertyStore_mfx *props, IMFActivate_ **out, bool video)
@@ -2108,8 +2112,8 @@ static HRESULT create_encoder_activate(IMFMediaType_ *type, IPropertyStore_mfx *
     GUID major = {};
     if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || !guid_eq(major, video ? MFMediaType_Video : MFMediaType_Audio))
         return MF_E_INVALIDMEDIATYPE;
-    *out = new EncoderActivate(type, props, video);
-    return S_OK;
+    *out = new (std::nothrow) EncoderActivate(type, props, video);
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 static WINAPI HRESULT tt_MFCreateWMAEncoderActivate(IMFMediaType_ *type, IPropertyStore_mfx *props, IMFActivate_ **out)
 {
@@ -2125,7 +2129,8 @@ static WINAPI HRESULT tt_MFCreateDeviceSourceActivate(IMFAttributes_ *attrs, IMF
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!attrs) return E_INVALIDARG;
-    DeviceSourceActivate *a = new DeviceSourceActivate;
+    DeviceSourceActivate *a = new (std::nothrow) DeviceSourceActivate;
+    if (!a) return E_OUTOFMEMORY;
     HRESULT hr = attrs->CopyAllItems(a);
     if (hr < 0) { a->Release(); return hr; }
     *out = a;
@@ -2148,7 +2153,8 @@ static WINAPI HRESULT tt_MFCreateTranscodeTopology(IMFMediaSource_ *src, const W
     TranscodeTargets t;
     HRESULT hr = read_targets(profile, &t);
     if (hr < 0) return hr;
-    TranscodeSinkActivate *act = new TranscodeSinkActivate;
+    TranscodeSinkActivate *act = new (std::nothrow) TranscodeSinkActivate;
+    if (!act) return E_OUTOFMEMORY;
     hr = act->set_file(path);
     if (hr >= 0) hr = act->set_profile(profile);
     IMFPresentationDescriptor_ *pd = nullptr;
@@ -2307,10 +2313,21 @@ public:
             }
             ULONGLONG d = 0;
             if (hr >= 0 && raw_pd->GetUINT64(MF_PD_DURATION, &d) >= 0) { have_duration = true; if (d > duration) duration = d; }
-            if (hr >= 0) m.relay = new Relay(this, raw_src);
+            if (hr >= 0) {
+                m.relay = new (std::nothrow) Relay(this, raw_src);
+                if (!m.relay) hr = E_OUTOFMEMORY;
+            }
+            if (hr >= 0) {
+                m.src = new (std::nothrow) ObjRef<IMFMediaSource_>(raw_src);
+                m.pd = new (std::nothrow) ObjRef<IMFPresentationDescriptor_>(raw_pd);
+                if (!m.src || !m.pd) {
+                    if (m.src) { m.src->drop(); m.src = nullptr; raw_src = nullptr; }
+                    if (m.pd) { m.pd->drop(); m.pd = nullptr; raw_pd = nullptr; }
+                    m.relay->Release(); m.relay = nullptr;
+                    hr = E_OUTOFMEMORY;
+                }
+            }
             if (hr < 0) { if (raw_pd) raw_pd->Release(); if (raw_src) raw_src->Release(); break; }
-            m.src = new ObjRef<IMFMediaSource_>(raw_src);
-            m.pd = new ObjRef<IMFPresentationDescriptor_>(raw_pd);
             members_.push_back(m);
         }
         if (hr >= 0) hr = tt_mf_create_presentation_descriptor((DWORD)sds.size(), sds.data(), &pd_);
@@ -2467,7 +2484,8 @@ static WINAPI HRESULT tt_MFCreateAggregateSource(IMFCollection_ *sources, IMFMed
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!sources) return E_POINTER;
-    AggregateSource *s = new AggregateSource;
+    AggregateSource *s = new (std::nothrow) AggregateSource;
+    if (!s) return E_OUTOFMEMORY;
     HRESULT hr = s->init(sources);
     if (hr < 0) { s->Release(); return hr; }   /* do not shut down caller's valid member sources */
     *out = s;
@@ -2590,7 +2608,11 @@ public:
         {
             tt::ScopedLock l(lock_);
             for (Entry &e : entries_) if (e.url == u && e.realm == r) { c = e.cred; opts = e.options; break; }
-            if (!c) { c = new NetCredential; entries_.push_back({ u, r, c, 0 }); }
+            if (!c) {
+                c = new (std::nothrow) NetCredential;
+                if (!c) return E_OUTOFMEMORY;
+                entries_.push_back({ u, r, c, 0 });
+            }
         }
         /* entries_ never erases while CredentialCache lives, so c stays alive outside lock_ */
         c->AddRef();
@@ -2698,7 +2720,9 @@ public:
     HRESULT WINAPI Clone(IMFNetProxyLocator_ **out) override
     {
         if (!out) return E_POINTER;
-        ProxyLocator *c = new ProxyLocator(protocol_);
+        *out = nullptr;
+        ProxyLocator *c = new (std::nothrow) ProxyLocator(protocol_);
+        if (!c) return E_OUTOFMEMORY;
         {
             tt::ScopedLock l(lock_);
             c->list_ = list_;
@@ -2714,20 +2738,21 @@ public:
 static WINAPI HRESULT tt_MFCreateCredentialCache(IMFNetCredentialCache_ **out)
 {
     if (!out) return E_POINTER;
-    *out = new CredentialCache;
-    return S_OK;
+    *out = new (std::nothrow) CredentialCache;
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 /* MFCreateProxyLocator (documented): the configuration store's keys are undocumented and not read */
 static WINAPI HRESULT tt_MFCreateProxyLocator(const WCHAR *protocol, IPropertyStore_mfx *config, IMFNetProxyLocator_ **out)
 {
     (void)config;
     if (!protocol || !out) return E_POINTER;
+    *out = nullptr;
     size_t n = 0;
     if (!tt_safe_wcsnlen(protocol, 64, &n) || !n || n >= 64) return E_INVALIDARG;
     std::u16string p;
     for (size_t i = 0; i < n; i++) p.push_back((char16_t)(protocol[i] >= 'A' && protocol[i] <= 'Z' ? protocol[i] + 32 : protocol[i]));
-    *out = new ProxyLocator(std::move(p));
-    return S_OK;
+    *out = new (std::nothrow) ProxyLocator(std::move(p));
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 
 /* ================================================================== mf.dll: PMP (no protected process on Titania) */
@@ -2818,8 +2843,8 @@ static WINAPI HRESULT tt_MFCreatePMPServer(DWORD flags, IMFPMPServer_ **out)
 {
     (void)flags;
     if (!out) return E_POINTER;
-    *out = new PmpServer;
-    return S_OK;
+    *out = new (std::nothrow) PmpServer;
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 /* MFCreatePMPHost@12(flags, &host, &enabler): undocumented; creates an in-process PMP host (no enabler) */
 static WINAPI HRESULT tt_MFCreatePMPHost(DWORD flags, IMFPMPHost_ **out, IMFActivate_ **enabler)
@@ -2827,8 +2852,8 @@ static WINAPI HRESULT tt_MFCreatePMPHost(DWORD flags, IMFPMPHost_ **out, IMFActi
     (void)flags;
     if (enabler) *enabler = nullptr;
     if (!out) return E_POINTER;
-    *out = new PmpHost;
-    return S_OK;
+    *out = new (std::nothrow) PmpHost;
+    return *out ? S_OK : E_OUTOFMEMORY;
 }
 
 /* ================================================================== exports */

@@ -13,6 +13,7 @@
 #include <string.h>
 #include <wctype.h>
 #include <algorithm>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -526,8 +527,9 @@ public:
             return S_OK;
         }
         if (*piid == IID_IPersist_s32 || *piid == IID_IPersistIDList_s32) {
-            *out = static_cast<IPersistIDList_s32 *>(new ShellItemPersistIDList(this));
-            return S_OK;
+            auto *p = new (std::nothrow) ShellItemPersistIDList(this);
+            *out = static_cast<IPersistIDList_s32 *>(p);
+            return p ? S_OK : E_OUTOFMEMORY;
         }
         *out = nullptr;
         return E_NOINTERFACE;
@@ -577,8 +579,8 @@ public:
         while (off + 2 < up.size()) { last = off; off += (size_t)(up[off] | up[off + 1] << 8); }
         up.resize(last);
         up.resize(last + 2, 0);
-        *ppsi = new ShellItem2Impl(std::move(up));
-        return S_OK;
+        *ppsi = new (std::nothrow) ShellItem2Impl(std::move(up));
+        return *ppsi ? S_OK : E_OUTOFMEMORY;
     }
 
     HRESULT WINAPI GetDisplayName(DWORD sigdn, WCHAR **out) override
@@ -622,7 +624,8 @@ public:
         if (!ppv || !tt_shell::can_write(ppv, sizeof(*ppv))) return E_POINTER;
         *ppv = nullptr;
         IPropertyStore_s32 *overlay = get_or_create_temp_prop_store(path(), true);
-        auto *fs_ps = new tt_shell32_pidl_com::FsPropertyStoreImpl(eff_path(), overlay);
+        auto *fs_ps = new (std::nothrow) tt_shell32_pidl_com::FsPropertyStoreImpl(eff_path(), overlay);
+        if (!fs_ps) { if (overlay) overlay->Release(); return E_OUTOFMEMORY; }
         HRESULT hr = fs_ps->QueryInterface(riid, ppv);
         fs_ps->Release();
         return hr;
@@ -870,8 +873,8 @@ public:
     HRESULT WINAPI EnumItems(IEnumShellItems_s32 **ppenum) override
     {
         if (!ppenum || !tt_shell::can_write(ppenum, sizeof(*ppenum))) return E_POINTER;
-        *ppenum = new EnumShellItemsImpl(items_);
-        return S_OK;
+        *ppenum = new (std::nothrow) EnumShellItemsImpl(items_);
+        return *ppenum ? S_OK : E_OUTOFMEMORY;
     }
 };
 
@@ -910,8 +913,8 @@ public:
     HRESULT WINAPI Clone(IEnumFORMATETC_s32 **ppenum) override
     {
         if (!ppenum || !tt_shell::can_write(ppenum, sizeof(*ppenum))) return E_POINTER;
-        *ppenum = new StdEnumFormatEtc(fmts_);   /* from the start, as on Windows */
-        return S_OK;
+        *ppenum = new (std::nothrow) StdEnumFormatEtc(fmts_);   /* from the start, as on Windows */
+        return *ppenum ? S_OK : E_OUTOFMEMORY;
     }
 };
 
@@ -1004,8 +1007,8 @@ public:
         tt::ScopedLock g(lock_);
         for (const Extra &e : extra_)
             if (std::find(own.begin(), own.end(), e.cf) == own.end()) { f.cfFormat = e.cf; all.push_back(f); }
-        *ppenum = new StdEnumFormatEtc(std::move(all));
-        return S_OK;
+        *ppenum = new (std::nothrow) StdEnumFormatEtc(std::move(all));
+        return *ppenum ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI DAdvise(FORMATETC_s32 *, DWORD, void *, DWORD *) override { return (HRESULT)0x80040003 /* OLE_E_ADVISENOTSUPPORTED */; }
     HRESULT WINAPI DUnadvise(DWORD) override { return (HRESULT)0x80040003; }
@@ -1128,7 +1131,8 @@ HRESULT tt_shell32_create_item_for_path(const WCHAR *path, const GUID &iid, void
     *out = nullptr;
     tt_shell::Pidl abs = path && *path ? tt_shell::pidl_for_path(path) : tt_shell::pidl_desktop();
     if (abs.empty()) return E_INVALIDARG;
-    auto *item = new ShellItem2Impl(std::move(abs));
+    auto *item = new (std::nothrow) ShellItem2Impl(std::move(abs));
+    if (!item) return E_OUTOFMEMORY;
     HRESULT hr = item->QueryInterface(iid, out);
     item->Release();
     return hr;
@@ -1142,7 +1146,7 @@ void *tt_shell32_array_for_paths(const std::vector<wstr> &paths)
         void *it = nullptr;
         if (tt_shell32_create_item_for_path(p.c_str(), IID_IShellItem_s32, &it) >= 0) items.push_back((IShellItem_s32 *)it);
     }
-    auto *a = static_cast<IShellItemArray_s32 *>(new ShellItemArrayImpl(items));
+    auto *a = static_cast<IShellItemArray_s32 *>(new (std::nothrow) ShellItemArrayImpl(items));
     for (auto *i : items) i->Release();
     return a;
 }
@@ -1735,7 +1739,8 @@ static HRESULT create_item_from_abs_pidl(const void *pidl, const GUID &riid, voi
     *ppv = nullptr;
     if (!pidl || !safe_pidl_size(pidl)) return E_INVALIDARG;
     if (tt_shell::walk(tt_shell::Loc(), pidl).kind == tt_shell::Ns::Invalid) return E_INVALIDARG;
-    auto *item = new ShellItem2Impl(tt_shell::pidl_copy(pidl));
+    auto *item = new (std::nothrow) ShellItem2Impl(tt_shell::pidl_copy(pidl));
+    if (!item) return E_OUTOFMEMORY;
     HRESULT hr = item->QueryInterface(riid, ppv);
     item->Release();
     return hr;
@@ -1846,7 +1851,8 @@ static WINAPI HRESULT tt_SHCreateItemFromRelativeName(IShellItem_s32 *psiParent,
     if (get_file_attrs_w(full) == 0xFFFFFFFFu) return (HRESULT)0x80070002;
     tt_shell::Pidl abs = tt_shell::pidl_for_path(full);
     if (abs.empty()) return E_INVALIDARG;
-    auto *item = new ShellItem2Impl(std::move(abs));
+    auto *item = new (std::nothrow) ShellItem2Impl(std::move(abs));
+    if (!item) return E_OUTOFMEMORY;
     hr = item->QueryInterface(*riid, ppv);
     item->Release();
     return hr;
@@ -1936,7 +1942,8 @@ static WINAPI HRESULT tt_SHCreateShellItemArray(const void *pidlParent, IShellFo
         items.push_back(it);
     }
     if (hr >= 0) {
-        *ppsiItemArray = new ShellItemArrayImpl(items);
+        *ppsiItemArray = new (std::nothrow) ShellItemArrayImpl(items);
+        if (!*ppsiItemArray) hr = E_OUTOFMEMORY;
     }
     for (auto *it : items) it->Release();
     return hr;
@@ -1954,8 +1961,9 @@ static WINAPI HRESULT tt_SHCreateShellItemArrayFromShellItem(IShellItem_s32 *psi
     if (hr >= 0) hr = create_item_from_abs_pidl(pidl, IID_IShellItem_s32, (void **)&item);
     sh_free_mem(pidl);
     if (hr < 0) return hr;
-    auto *arr = new ShellItemArrayImpl({ item });
+    auto *arr = new (std::nothrow) ShellItemArrayImpl({ item });
     item->Release();
+    if (!arr) return E_OUTOFMEMORY;
     hr = arr->QueryInterface(*riid, ppv);
     arr->Release();
     return hr;
@@ -1978,7 +1986,10 @@ static WINAPI HRESULT tt_SHCreateShellItemArrayFromIDLists(UINT cidl, const void
         if (hr < 0 || !it) break;
         items.push_back(it);
     }
-    if (hr >= 0) *ppsiItemArray = new ShellItemArrayImpl(items);
+    if (hr >= 0) {
+        *ppsiItemArray = new (std::nothrow) ShellItemArrayImpl(items);
+        if (!*ppsiItemArray) hr = E_OUTOFMEMORY;
+    }
     for (auto *it : items) it->Release();
     return hr;
 }
@@ -2048,8 +2059,9 @@ static WINAPI HRESULT tt_SHCreateShellItemArrayFromDataObject(IDataObject_s32 *p
     std::vector<IShellItem_s32 *> items;
     HRESULT hr = items_from_data_object(pdo, items);
     if (hr < 0) return hr;
-    auto *arr = new ShellItemArrayImpl(items);
+    auto *arr = new (std::nothrow) ShellItemArrayImpl(items);
     for (auto *it : items) it->Release();
+    if (!arr) return E_OUTOFMEMORY;
     hr = arr->QueryInterface(*riid, ppv);
     arr->Release();
     return hr;
@@ -2115,8 +2127,8 @@ static WINAPI HRESULT tt_SHCreateStdEnumFmtEtc(DWORD cfmt, const FORMATETC_s32 *
     std::vector<FORMATETC_s32> fmts;
     fmts.reserve(cfmt);
     for (DWORD i = 0; i < cfmt; i++) fmts.push_back(afmt[i]);
-    *ppenumFormatEtc = new StdEnumFormatEtc(std::move(fmts));
-    return S_OK;
+    *ppenumFormatEtc = new (std::nothrow) StdEnumFormatEtc(std::move(fmts));
+    return *ppenumFormatEtc ? S_OK : E_OUTOFMEMORY;
 }
 
 static WINAPI HRESULT tt_CIDLData_CreateFromIDArray(const void *pidlFolder, UINT cidl, const void **apidl, IDataObject_s32 **ppdtobj)
@@ -2144,8 +2156,8 @@ static WINAPI HRESULT tt_CIDLData_CreateFromIDArray(const void *pidlFolder, UINT
         if (!sz) return E_INVALIDARG;
         items.emplace_back((const uint8_t *)apidl[i], (const uint8_t *)apidl[i] + sz);
     }
-    *ppdtobj = new CIDLDataObject(std::move(folder), std::move(items));
-    return S_OK;
+    *ppdtobj = new (std::nothrow) CIDLDataObject(std::move(folder), std::move(items));
+    return *ppdtobj ? S_OK : E_OUTOFMEMORY;
 }
 
 static WINAPI HRESULT tt_SHCreateDataObject(const void *pidlFolder, UINT cidl, const void **apidl, IDataObject_s32 *pdtInner, const GUID *riid, void **ppv)

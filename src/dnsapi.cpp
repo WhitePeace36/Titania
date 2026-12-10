@@ -15,6 +15,7 @@
 #include <netdb.h>
 #include <deque>
 #include <errno.h>
+#include <new>
 #include <poll.h>
 #include <string>
 #include <sys/eventfd.h>
@@ -835,7 +836,8 @@ static WINAPI LONG tt_DnsQueryEx(DNS_QUERY_REQUEST_ *req, DNS_QUERY_RESULT_ *res
         res->QueryStatus = (LONG)st;
         return (LONG)st;
     }
-    async_query *q = new async_query;
+    async_query *q = new (std::nothrow) async_query;
+    if (!q) return ERROR_NOT_ENOUGH_MEMORY;
     q->name = name; q->type = req->QueryType; q->opts = opts; q->res = res; q->cb = req->pQueryCompletionCallback; q->ctx = req->pQueryContext;
     pthread_mutex_lock(&aq_lock);
     q->id = aq_next++;
@@ -982,7 +984,8 @@ struct auth_identity { void *User; ULONG UserLength; void *Domain; ULONG DomainL
 DWORD acquire_ctx(DWORD flags, const auth_identity *id, HANDLE *out, int cs)
 {
     if (!out) return ERROR_INVALID_PARAMETER;
-    dns_ctx *c = new dns_ctx{ DNS_CTX_MAGIC, flags, u"", u"", u"", id != nullptr };
+    dns_ctx *c = new (std::nothrow) dns_ctx{ DNS_CTX_MAGIC, flags, u"", u"", u"", id != nullptr };
+    if (!c) return ERROR_NOT_ENOUGH_MEMORY;
     if (id) {
         /* SEC_WINNT_AUTH_IDENTITY_UNICODE (2) names the strings' charset, ANSI otherwise */
         int scs = id->Flags == 2 ? CS_UNICODE : cs == CS_UNICODE ? CS_ANSI : cs;
@@ -2906,7 +2909,9 @@ void mdns_handle_incoming(const BYTE *buf, size_t len, const sockaddr_storage &f
                 op->state = SD_OP_DONE;
                 sd_ring_add_locked(sd_completed_tokens, op->token);
                 sd_active_resolves.erase(sd_active_resolves.begin() + (long)i);
-                done_resolves.push_back(new resolve_delivery{ op->cb, op->ctx, 0, inst });
+                auto *rd = new (std::nothrow) resolve_delivery{ op->cb, op->ctx, 0, inst };
+                if (rd) done_resolves.push_back(rd);
+                else tt_DnsServiceFreeInstance(inst);
                 sd_unref_resolve_locked(op);
                 continue;
             }
@@ -3060,7 +3065,9 @@ WINAPI DWORD mdns_pump_thread(void *)
                         op->state = SD_OP_DONE;
                         sd_ring_add_locked(sd_completed_tokens, op->token);
                         sd_active_resolves.erase(sd_active_resolves.begin() + (long)i);
-                        fallback_resolves.push_back(new resolve_delivery{ op->cb, op->ctx, 0, inst });
+                        auto *rd = new (std::nothrow) resolve_delivery{ op->cb, op->ctx, 0, inst };
+                        if (rd) fallback_resolves.push_back(rd);
+                        else tt_DnsServiceFreeInstance(inst);
                         sd_unref_resolve_locked(op);
                         continue;
                     }
@@ -3242,7 +3249,9 @@ WINAPI DWORD reg_worker_thread(void *p)
     launch_query_workers(spawn_queries);
     for (const pending_resolve_match &m : matched_resolves) {
         DNS_SERVICE_INSTANCE_ *rinst = instance_from_service(m.svc, true);
-        dispatch_resolve_delivery(new resolve_delivery{ m.cb, m.ctx, rinst ? 0u : (DWORD)ERROR_NOT_ENOUGH_MEMORY, rinst });
+        auto *rd = new (std::nothrow) resolve_delivery{ m.cb, m.ctx, rinst ? 0u : (DWORD)ERROR_NOT_ENOUGH_MEMORY, rinst };
+        if (rd) dispatch_resolve_delivery(rd);
+        else if (rinst) tt_DnsServiceFreeInstance(rinst);
     }
 
     cb(status, ctx, inst_copy);
@@ -3328,7 +3337,8 @@ static WINAPI LONG tt_DnsServiceBrowse(DNS_SERVICE_BROWSE_REQUEST_ *pRequest, DN
     mdns_ensure_started();
     mdns_drain_if_idle();
 
-    browse_op *op = new browse_op;
+    browse_op *op = new (std::nothrow) browse_op;
+    if (!op) return ERROR_NOT_ENOUGH_MEMORY;
     op->version = req.Version;
     op->if_index = req.InterfaceIndex;
     op->query_name = qname;
@@ -3426,7 +3436,8 @@ static WINAPI DWORD tt_DnsServiceRegister(DNS_SERVICE_REGISTER_REQUEST_ *pReques
     mdns_ensure_started();
     mdns_drain_if_idle();
 
-    reg_op *op = new reg_op;
+    reg_op *op = new (std::nothrow) reg_op;
+    if (!op) return ERROR_NOT_ENOUGH_MEMORY;
     op->svc = std::move(svc);
     op->cb = req.pRegisterCompletionCallback;
     op->ctx = req.pQueryContext;
@@ -3610,8 +3621,8 @@ static WINAPI DWORD tt_DnsServiceDeRegister(DNS_SERVICE_REGISTER_REQUEST_ *pRequ
     launch_browse_workers(spawn_browses);
     launch_query_workers(spawn_queries);
 
-    dereg_op *dop = new dereg_op{ req.pRegisterCompletionCallback, req.pQueryContext, inst_copy };
-    if (!spawn(dereg_worker_thread, dop)) {
+    dereg_op *dop = new (std::nothrow) dereg_op{ req.pRegisterCompletionCallback, req.pQueryContext, inst_copy };
+    if (!dop || !spawn(dereg_worker_thread, dop)) {
         tt_DnsServiceFreeInstance(inst_copy);
         delete dop;
         return ERROR_NOT_ENOUGH_MEMORY;
@@ -3637,7 +3648,8 @@ static WINAPI LONG tt_DnsServiceResolve(DNS_SERVICE_RESOLVE_REQUEST_ *pRequest, 
     mdns_ensure_started();
     mdns_drain_if_idle();
 
-    resolve_op *op = new resolve_op;
+    resolve_op *op = new (std::nothrow) resolve_op;
+    if (!op) return ERROR_NOT_ENOUGH_MEMORY;
     op->if_index = req.InterfaceIndex;
     op->query_name = qname;
     op->canon_qname = canon;
@@ -3689,8 +3701,8 @@ static WINAPI LONG tt_DnsServiceResolve(DNS_SERVICE_RESOLVE_REQUEST_ *pRequest, 
     }
 
     if (found_local) {
-        local_resolve_arg *arg = new local_resolve_arg{ op, std::move(local_svc), true };
-        if (!spawn(resolve_local_worker_thread, arg)) {
+        local_resolve_arg *arg = new (std::nothrow) local_resolve_arg{ op, std::move(local_svc), true };
+        if (!arg || !spawn(resolve_local_worker_thread, arg)) {
             bool removed = false;
             {
                 tt::ScopedLock l(sd_lock);
@@ -3714,8 +3726,8 @@ static WINAPI LONG tt_DnsServiceResolve(DNS_SERVICE_RESOLVE_REQUEST_ *pRequest, 
     }
 
     if (cached_inst) {
-        resolve_delivery *d = new resolve_delivery{ req.pResolveCompletionCallback, req.pQueryContext, 0, cached_inst };
-        if (!spawn(resolve_cb_thread, d)) {
+        resolve_delivery *d = new (std::nothrow) resolve_delivery{ req.pResolveCompletionCallback, req.pQueryContext, 0, cached_inst };
+        if (!d || !spawn(resolve_cb_thread, d)) {
             {
                 tt::ScopedLock l(sd_lock);
                 sd_ring_take_locked(sd_completed_tokens, tok);
@@ -3749,6 +3761,8 @@ static WINAPI LONG tt_DnsServiceResolveCancel(DNS_SERVICE_CANCEL_ *pCancelHandle
     if (!decode_cancel_token(pCancelHandle, SD_TAG_RESOLVE_, tok)) return ERROR_INVALID_PARAMETER;
 
     resolve_delivery *d = nullptr;
+    dns_svc_resolve_cb cancel_cb = nullptr;
+    void *cancel_ctx = nullptr;
     {
         tt::ScopedLock l(sd_lock);
         resolve_op *op = nullptr;
@@ -3768,11 +3782,14 @@ static WINAPI LONG tt_DnsServiceResolveCancel(DNS_SERVICE_CANCEL_ *pCancelHandle
         }
         op->state = SD_OP_CANCELLED;
         sd_ring_add_locked(sd_cancelled_tokens, tok);
-        d = new resolve_delivery{ op->cb, op->ctx, ERROR_CANCELLED_, nullptr };
+        cancel_cb = op->cb;
+        cancel_ctx = op->ctx;
+        d = new (std::nothrow) resolve_delivery{ cancel_cb, cancel_ctx, ERROR_CANCELLED_, nullptr };
         sd_unref_resolve_locked(op);
     }
     sd_wake_pump();
-    if (!spawn(resolve_cb_thread, d)) resolve_cb_thread(d);
+    if (!d) cancel_cb(ERROR_CANCELLED_, cancel_ctx, nullptr);
+    else if (!spawn(resolve_cb_thread, d)) resolve_cb_thread(d);
     return 0;
 }
 
@@ -3805,7 +3822,8 @@ static WINAPI LONG tt_DnsStartMulticastQuery(MDNS_QUERY_REQUEST_ *pQueryRequest,
     mdns_ensure_started();
     mdns_drain_if_idle();
 
-    mdns_query_op *op = new mdns_query_op;
+    mdns_query_op *op = new (std::nothrow) mdns_query_op;
+    if (!op) return ERROR_NOT_ENOUGH_MEMORY;
     op->query_options = req.QueryOptions;
     op->qtype = req.QueryType;
     op->if_index = req.InterfaceIndex;
