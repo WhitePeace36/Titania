@@ -3006,15 +3006,15 @@ def check_guest_peb_trust(files: Sequence[Tuple[str, str]], cache: "CodeCache") 
 # ---------------------------------------------------------------------------
 
 _C26_COMPTR_DECL_RE = re.compile(
-    r'\b(?:tt::)?ComPtr\s*<[^;{}]+>\s+([A-Za-z_]\w*)\b'
+    r'\b(?:tt::)?ComPtr\s*<[^;{}<>]+>\s+([A-Za-z_]\w*)\b'
 )
 _C26_LOCK_COMPTR_TOK_RE = re.compile(
     r'\{|\}|'
     r'\b(?:tt::)?ScopedLock\s+([A-Za-z_]\w*)\s*(?=[({])|'
     r'\b([A-Za-z_]\w*)\s*\.\s*(unlock|lock)\s*\(\s*\)|'
     r'\bpthread_mutex_(lock|unlock)\s*\(|'
-    r'(\b(?:tt::)?ComPtr\s*<[^;{}]+>\s+([A-Za-z_]\w*)\b|'
-    r'(?:(?:this|owner_)\s*->\s*)?([A-Za-z_]\w*)\s*(?:\.\s*(reset|attach)\s*\(|=(?!=)\s*([^;]+)))'
+    r'(\b(?:tt::)?ComPtr\s*<[^;{}<>]+>\s+([A-Za-z_]\w*)\b|'
+    r'\b(?:(?:this|owner_)\s*->\s*)?([A-Za-z_]\w*)\s*(?:\.\s*(reset|attach)\s*\(|=(?!=)\s*([^;{}]+)))'
 )
 _C26_LOCAL_RAW_DECL_RE = re.compile(
     r'(?:^|[;{}])\s*(?:const\s+)?[A-Za-z_][\w:]*\s*\*+\s*([A-Za-z_]\w*)\b'
@@ -3153,6 +3153,11 @@ def check_fd_cloexec_leak(files: Sequence[Tuple[str, str]], cache: "CodeCache") 
                 continue
             if is_spawn and _C27_POST_FORK_EXEC_RE.search(body):
                 continue
+            param_names: Set[str] = set()
+            for seg in _split_top_level_args(fn.params):
+                pm = re.search(r'([A-Za-z_]\w*)\s*(?:\[[^\]]*\])?\s*(?:=[^,]*)?$', seg.strip())
+                if pm:
+                    param_names.add(pm.group(1))
             for cm in _C27_CALL_RE.finditer(body):
                 pre_c = body[max(0, cm.start() - 2):cm.start()]
                 if pre_c.endswith(".") or pre_c == "->":
@@ -3161,8 +3166,14 @@ def check_fd_cloexec_leak(files: Sequence[Tuple[str, str]], cache: "CodeCache") 
                     continue
                 cname = cm.group(1)
                 pre_tok = body[max(0, cm.start() - 4):cm.start()].rstrip()
-                if cname in local_fn_names and not pre_tok.endswith("::"):
-                    continue
+                if not pre_tok.endswith("::"):
+                    if cname in local_fn_names or cname in param_names:
+                        continue
+                    if re.search(
+                        rf'(?:^|[;{{}}])\s*(?:const\s+|static\s+)?(?:auto\b|[A-Za-z_][\w:<>]*\s*\*?\s*(?:\([^)]*\*\s*)?)\s*\b{cname}\b\s*(?:\)|=(?!=))',
+                        body[:cm.start()],
+                    ):
+                        continue
                 end_p = _extract_balanced_parens(body, cm.end() - 1)
                 inner = body[cm.end():end_p - 1] if end_p > cm.end() else ""
                 args = _split_top_level_args(inner)
@@ -3326,25 +3337,19 @@ def check_unbounded_guest_cstr(files: Sequence[Tuple[str, str]], cache: "CodeCac
 # ---------------------------------------------------------------------------
 
 _C29_HANDLE_PARAM_RE = re.compile(r'\bHANDLE\s+([A-Za-z_]\w*)\s*(?:,|$)')
-_C29_RAW_LOOKUP_RE = re.compile(
-    r'\b(tt_handle_get|tt::handle|tt_nt_ref|tt_obj_lookup|tt_token_lookup|'
-    r'tt_thread_from_handle|tt_proc_from_handle)\s*\('
-)
+_C29_RAW_LOOKUP_RE = re.compile(r'\b(tt_handle_get|tt::handle|tt_nt_ref)\s*\(')
 _C29_PSEUDO_CHECK_RE = re.compile(
     r'\b(?:tt_is_pseudo_handle|tt_is_pseudo_token|NtCurrentProcess|NtCurrentThread|'
     r'GetCurrentProcess|GetCurrentThread|is_current_process|is_current_thread|'
     r'tt_vm_target|tt_process_self|is_self)\b|'
     r'(?:==|!=)\s*(?:\([^;{}()]*\)\s*)*-\s*[12456]\b|'
-    r'0x[fF]{8,16}|<\s*0\b'
+    r'0x[fF]{8,16}'
 )
 _C29_PROC_TOK_NAME_RE = re.compile(r'(?:Process|Token|Proc|Tok)', re.IGNORECASE)
 _C29_TOK_NAME_RE = re.compile(r'(?:Token|Tok)', re.IGNORECASE)
 
 
-_C29_FAST_WORDS = (
-    "tt_handle_get(", "tt::handle(", "tt_nt_ref(", "tt_obj_lookup(",
-    "tt_token_lookup(", "tt_thread_from_handle(", "tt_proc_from_handle(",
-)
+_C29_FAST_WORDS = ("tt_handle_get(", "tt::handle(", "tt_nt_ref(")
 
 
 def check_pseudo_handle_raw_lookup(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
@@ -3396,16 +3401,13 @@ def check_pseudo_handle_raw_lookup(files: Sequence[Tuple[str, str]], cache: "Cod
                     if obj_type == "TT_OBJ_PROCESS":
                         needs_pseudo = True
                         want_kind = "process (-1)"
-                    elif obj_type in ("0", "TT_OBJ_CUSTOM") and _C29_PROC_TOK_NAME_RE.search(hp):
+                    elif obj_type in ("", "0", "TT_OBJ_CUSTOM") and _C29_PROC_TOK_NAME_RE.search(hp):
                         needs_pseudo = True
                         want_kind = "process (-1) / token (-4..-6)"
-                else:
-                    needs_pseudo = True
-                    want_kind = "pseudo-handle"
                 if not needs_pseudo:
                     continue
                 pre = body[:lm.start()]
-                if _C29_PSEUDO_CHECK_RE.search(pre):
+                if _C29_PSEUDO_CHECK_RE.search(pre) or re.search(rf'\b{re.escape(hp)}\s*\)*\s*<\s*0\b', pre):
                     continue
                 findings.append(Finding(
                     check="pseudo-handle-raw-lookup",
@@ -3425,28 +3427,22 @@ def check_pseudo_handle_raw_lookup(files: Sequence[Tuple[str, str]], cache: "Cod
 # Check 30: Size-query WINAPI/COM functions unconditionally rejecting !buf
 # ---------------------------------------------------------------------------
 
-_C30_NON_QUERY_NAME_RE = re.compile(
-    r'^(?:tt_)?(?:Set|Write|Put|Send|Add|Insert|Update|Delete|Remove|Destroy|Free|Close|Release|'
-    r'Register|Unregister|Init|Notify|Post|Draw|Paint|Fill|Blit|Copy|Move|Push|Store|Load|Save|'
-    r'Parse|Compile|Verify|Validate|Check|Test|Compare|Hash|Encrypt|Decrypt|Sign|Connect|Bind|'
-    r'Listen|Accept|Shutdown|Start|Stop|Play|Pause|Resume|Seek|Flush|Reset|Clear|Enable|Disable|'
-    r'Show|Hide|Lock|Unlock|Map|Unmap|Alloc|Realloc|Create|Open|Convert|Format|Encode|Decode|Import|Protect|Unprotect)'
-)
 _C30_QUERY_NAME_RE = re.compile(
     r'^(?:tt_)?(?:Get|Query|Enum|Read|Export|Lookup|CertGet|CryptGet|BCryptGet|NCryptGet|Wmi|RegQuery|RegGet|NtQuery|ZwQuery)'
 )
 _C30_BUF_PARAM_RE = re.compile(
-    r'\*\s*(?:const\s+|restrict\s+|__restrict\s+)*'
+    r'(?:\*|\b(?:LPVOID|PVOID|LPBYTE|PBYTE|LPSTR|LPWSTR|LPCH|LPWCH|LPTSTR)\b)\s*(?:const\s+|restrict\s+|__restrict\s+)*'
     r'(buf|pbBuf|pbData|pData|lpBuffer|lpData|pBuffer|pvData|pvBuffer|pOut|pbOut|pbOutput|pOutput|out_buf|lpOutBuffer)\s*(?:,|$)'
 )
 _C30_SIZE_PARAM_RE = re.compile(
-    r'\*\s*(?:const\s+|restrict\s+|__restrict\s+)*'
+    r'(?:\*|\b(?:LPDWORD|PDWORD|PULONG|PSIZE_T|PUINT|PINT|LPINT|LPUINT)\b)\s*(?:const\s+|restrict\s+|__restrict\s+)*'
     r'(pcbData|lpcbData|pdwSize|pcbSize|pcbBuf|pcbOutput|pcbResult|pcbNeeded|pcbReturned|'
     r'lpdwBufferLength|lpdwSize|pcch|lpcch|pulSize|pSize|pnSize|out_len|ret_len|pcbLen)\s*(?:,|$)'
 )
 _C30_REJECT_RET_RE = re.compile(
     r'\b(?:ERROR_INVALID_PARAMETER|E_INVALIDARG|E_POINTER|FALSE|ST_INVALID_PARAMETER|0xC000000D)\b'
 )
+_C30_IF_START_RE = re.compile(r'\bif\s*\(')
 
 
 def check_size_query_null_buf_reject(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
@@ -3461,59 +3457,52 @@ def check_size_query_null_buf_reject(files: Sequence[Tuple[str, str]], cache: "C
         no_str = cache.stripped_no_strings(rel)
         for fn in cache.functions(rel):
             bare = fn.name.split("::")[-1]
-            if _C30_NON_QUERY_NAME_RE.match(bare) or not _C30_QUERY_NAME_RE.match(bare):
+            if not _C30_QUERY_NAME_RE.match(bare):
                 continue
             is_api = (fn.name in exp_syms or bare in exp_syms or bool(_C24_WINAPI_COM_HDR_RE.search(fn.hdr)))
-            if not is_api or fn.params.count("*") < 2:
+            if not is_api:
                 continue
             bm = _C30_BUF_PARAM_RE.search(fn.params)
             sm = _C30_SIZE_PARAM_RE.search(fn.params)
             if not bm or not sm:
                 continue
-            # Ensure buf param is not `const` input
             bseg_start = fn.params.rfind(",", 0, bm.start()) + 1
             if re.search(r'\bconst\b', fn.params[bseg_start:bm.start()]):
                 continue
             buf_p, sz_p = bm.group(1), sm.group(1)
             body = no_str[fn.body_start + 1:fn.body_end - 1]
-            # Inspect the first ~260 chars (entry guard prologue)
             head = body[:260]
-            # Look for `if (... !buf_p ...)` rejecting with error
-            guard_re = re.compile(
-                rf'\bif\s*\(\s*([^;{{}}]*?(?:!\s*{re.escape(buf_p)}\b|{re.escape(buf_p)}\s*==\s*(?:nullptr|NULL|0))[^;{{}}]*)\)'
-            )
-            gm = guard_re.search(head)
-            if not gm:
-                continue
-            cond = gm.group(1)
-            # Safe if the condition is `if (!buf && !sz)` or `if (!buf && *sz > 0)` (allows buf==NULL when sz!=NULL)
-            if re.search(rf'(?:!\s*{re.escape(buf_p)}\b|{re.escape(buf_p)}\s*==\s*(?:nullptr|NULL|0))\s*&&', cond):
-                continue
-            if re.search(rf'&&\s*(?:!\s*{re.escape(buf_p)}\b|{re.escape(buf_p)}\s*==\s*(?:nullptr|NULL|0))', cond):
-                continue
-            # Check the then-statement rejects immediately without writing *sz_p
-            after_if = body[gm.end():gm.end() + 180]
-            # Extract the then-branch
-            rest_i = 0
-            while rest_i < len(after_if) and after_if[rest_i].isspace():
-                rest_i += 1
-            if rest_i < len(after_if) and after_if[rest_i] == "{":
-                end_b = _extract_balanced_braces(after_if, rest_i)
-                then_blk = after_if[rest_i:end_b]
-            else:
-                semi = after_if.find(";", rest_i)
-                then_blk = after_if[rest_i:semi + 1] if semi >= 0 else after_if
-            if "return" in then_blk and _C30_REJECT_RET_RE.search(then_blk) and sz_p not in then_blk:
-                qual = _qualify_func_name(no_str, fn)
-                findings.append(Finding(
-                    check="size-query-null-buf-reject",
-                    path=rel,
-                    line=_line_no(no_str, fn.body_start + 1 + gm.start()),
-                    key=f"{qual}:{buf_p}",
-                    message=(
-                        f"in `{qual}`: entry guard rejects `!{buf_p}` without allowing NULL-buffer size query via `{sz_p}`"
-                    ),
-                ))
+            null_buf_re = re.compile(rf'(?:!\s*{re.escape(buf_p)}\b|{re.escape(buf_p)}\s*==\s*(?:nullptr|NULL|0))')
+            for im in _C30_IF_START_RE.finditer(head):
+                cond_end = _extract_balanced_parens(body, im.end() - 1)
+                cond = body[im.end():cond_end - 1] if cond_end > im.end() else ""
+                nbm = null_buf_re.search(cond)
+                if not nbm:
+                    continue
+                if re.search(rf'{null_buf_re.pattern}\s*&&|&&\s*{null_buf_re.pattern}', cond):
+                    continue
+                after_if = body[cond_end:cond_end + 180]
+                rest_i = 0
+                while rest_i < len(after_if) and after_if[rest_i].isspace():
+                    rest_i += 1
+                if rest_i < len(after_if) and after_if[rest_i] == "{":
+                    end_b = _extract_balanced_braces(after_if, rest_i)
+                    then_blk = after_if[rest_i:end_b]
+                else:
+                    semi = after_if.find(";", rest_i)
+                    then_blk = after_if[rest_i:semi + 1] if semi >= 0 else after_if
+                if "return" in then_blk and _C30_REJECT_RET_RE.search(then_blk) and sz_p not in then_blk:
+                    qual = _qualify_func_name(no_str, fn)
+                    findings.append(Finding(
+                        check="size-query-null-buf-reject",
+                        path=rel,
+                        line=_line_no(no_str, fn.body_start + 1 + im.start()),
+                        key=f"{qual}:{buf_p}",
+                        message=(
+                            f"in `{qual}`: entry guard rejects `!{buf_p}` without allowing NULL-buffer size query via `{sz_p}`"
+                        ),
+                    ))
+                    break
     return findings
 
 
@@ -3529,7 +3518,10 @@ _C31_SOCKOPT_RE = re.compile(r'(?<!\.)(?<!->)\b(setsockopt|getsockopt)\s*\(')
 _C31_TIMEVAL_BAD_LEN_RE = re.compile(r'\bsizeof\s*\(\s*(?:BOOL|DWORD|int|uint32_t|ULONG|LONG)\s*\)|\b4[uUlL]?\b')
 _C31_BYTE_BAD_LEN_RE = re.compile(r'\bsizeof\s*\(\s*(?:BYTE|uint8_t|unsigned\s+char|char|BOOLEAN|bool)\s*\)|\b1[uUlL]?\b')
 _C31_TIMEVAL_OPTS = frozenset(("SO_RCVTIMEO", "SO_SNDTIMEO", "SO_LINGER"))
-_C31_INT_OPTS = frozenset(("IP_TTL", "IP_MULTICAST_TTL", "IP_MULTICAST_LOOP"))
+_C31_INT_OPTS = frozenset((
+    "IPV6_MULTICAST_HOPS", "IPV6_MULTICAST_LOOP", "IPV6_UNICAST_HOPS",
+    "SO_REUSEADDR", "SO_KEEPALIVE", "SO_BROADCAST", "TCP_NODELAY",
+))
 
 
 def check_cmsg_or_setsockopt_mismatch(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
@@ -3630,7 +3622,7 @@ _C32_TRUNC_RE = re.compile(
 _C32_PP_RE = re.compile(r'^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b(.*)$')
 _C32_32BIT_COND_RE = re.compile(r'__i386__|!\s*defined\s*\(\s*__x86_64__\s*\)|!\s*TT_64|TT_32')
 _C32_SAFE_EXPR_RE = re.compile(
-    r'&\s*0x[0-9a-fA-F]+|>>\s*\d+|\b(?:LODWORD|HIDWORD|LOWORD|HIWORD|PtrToUlong|HandleToULong|TT_TRACE|tt_log|snprintf|printf|fprintf)\b|'
+    r'&\s*0x[0-9a-fA-F]+|>>\s*\d+|\^|\b(?:LODWORD|HIDWORD|LOWORD|HIWORD|PtrToUlong|HandleToULong|TT_TRACE|tt_log|snprintf|printf|fprintf)\b|'
     r'sizeof\s*\(\s*void\s*\*\s*\)\s*==\s*4|!\s*TT_64'
 )
 _C32_HANDLE_OR_ID_RE = re.compile(
@@ -3642,9 +3634,12 @@ _C32_FAST_WORDS = ("uintptr_t)", "ULONG_PTR)", "uintptr_t>", "ULONG_PTR>")
 _C32_NON_VA_TYPE_RE = re.compile(
     r'\b(?:HANDLE|HWND|HKL|HGDIOBJ|HDC|HMENU|HKEY|HICON|HCURSOR|HBRUSH|HPEN|HFONT|HRGN|HBITMAP|HPALETTE|HIMC|HDWP|HDESK|HWINSTA|HMONITOR|LPARAM|WPARAM|SOCKET)\b'
 )
-_C32_INTRESOURCE_RE = re.compile(r'\bIS_INTRESOURCE\b|0x[fF]{4}\b|0x10000\b|65536\b')
+_C32_LOCAL_HANDLE_DECL_RE = re.compile(
+    r'\b(?:HANDLE|HWND|HKL|HGDIOBJ|HDC|HMENU|HKEY|HICON|HCURSOR|HBRUSH|HPEN|HFONT|HRGN|HBITMAP|HPALETTE|HIMC|HDWP|HDESK|HWINSTA|HMONITOR|LPARAM|WPARAM|SOCKET)\s+([A-Za-z_]\w*)\b'
+)
+_C32_INTRESOURCE_RE = re.compile(r'\bIS_INTRESOURCE\b|0x[fF]{4}[uUlL]*\b|0x10000[uUlL]*\b|65536[uUlL]*\b')
 _C32_OPAQUE_USERDATA_LEAVES = frozenset((
-    "h", "hp", "ht", "hwnd", "hk", "hs", "arg", "d", "e", "p", "s", "ctx", "src", "old", "eff", "fn",
+    "h", "hp", "ht", "hwnd", "hk", "hs", "arg", "e", "ctx", "old", "eff",
 ))
 
 
@@ -3709,7 +3704,11 @@ def check_guest_va_u32_truncation(files: Sequence[Tuple[str, str]], cache: "Code
                     pm = re.search(r'([A-Za-z_]\w*)\s*$', seg.strip())
                     if pm:
                         handle_vars.add(pm.group(1))
+            for hm in _C32_LOCAL_HANDLE_DECL_RE.finditer(body):
+                handle_vars.add(hm.group(1))
             for tm in _C32_TRUNC_RE.finditer(body):
+                if body[tm.end():tm.end() + 8].lstrip().startswith(("(", "<")):
+                    continue
                 expr = (tm.group(1) or tm.group(2) or "").strip()
                 abs_pos = fn.body_start + 1 + tm.start()
                 line = _line_no(no_str, abs_pos)
@@ -4161,6 +4160,11 @@ def run_self_test() -> int:
                '    int i = open(p, O_RDONLY); fcntl(i, F_SETFD, FD_CLOEXEC);\n'
                '    return a + b + c + d + e + f + g + h + i;\n'
                '}\n'
+               'static void good_local_open_fnptr(void) {\n'
+               '    auto open = get_open_proc();\n'
+               '    open(1, 0, 2);\n'
+               '}\n'
+               'static void good_param_dup(Callable dup, int x) { dup(x); }\n'
                'static WINAPI int tt_GoodSafeStrApi(LPCSTR s) {\n'
                '    if (!s || !tt_mem_readable(s, 1)) return 0;\n'
                '    return (int)strlen(s);\n'
@@ -4185,17 +4189,21 @@ def run_self_test() -> int:
                '    int rfd = -1; memcpy(&rfd, CMSG_DATA(c), sizeof rfd);\n'
                '    struct timeval tv = {1, 0}; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);\n'
                '    struct linger lg = {1, 0}; setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);\n'
-               '    int ttl = 64; setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl);\n'
+               '    unsigned char mttl = 1; setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &mttl, sizeof mttl);\n'
+               '    int hops = 1; setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, sizeof hops);\n'
                '}\n'
-               'static DWORD good_va_casts(void *ptr, HWND hwnd) {\n'
+               'static DWORD good_va_casts(void *ptr, HWND hwnd, void *inval) {\n'
                '    DWORD low = (DWORD)((uintptr_t)ptr & 0xFFFFFFFFu);\n'
                '    DWORD hi = (DWORD)((uintptr_t)ptr >> 32);\n'
                '    DWORD hw = (DWORD)(uintptr_t)hwnd;\n'
+               '    DWORD xr = (DWORD)((uintptr_t)ptr ^ 0x1234);\n'
+               '    DWORD ord = ((uintptr_t)inval < 0x10000u) ? (DWORD)(uintptr_t)inval : 0;\n'
+               '    DWORD callr = (DWORD)(uintptr_t)get_dpi_ctx(hwnd);\n'
                '#ifndef __x86_64__\n'
                '    DWORD a32 = (DWORD)(uintptr_t)ptr;\n'
                '    low += a32;\n'
                '#endif\n'
-               '    return low + hi + hw;\n'
+               '    return low + hi + hw + xr + ord + callr;\n'
                '}\n'
                'TT_EXPORTS("kernel32", good_c26_tab, TT_X(GoodSafeStrApi), TT_X(GoodPseudoProc), TT_X(GoodSizeQuery), TT_X(SetSomething))\n')
 
@@ -4503,7 +4511,7 @@ def run_self_test() -> int:
                '    tt::ComPtr<tt::IUnknown> item_;\n'
                '    void bad_reset() {\n'
                '        tt::ScopedLock lk(mu_);\n'
-               '        item_.reset();\n'
+               '        if (int x = get()) { item_.reset(); }\n'
                '    }\n'
                '    void bad_decl_in_lock(tt::IUnknown *u) {\n'
                '        tt::ScopedLock lk(mu_);\n'
@@ -4518,7 +4526,8 @@ def run_self_test() -> int:
                '    if (!s) return 0;\n'
                '    return (int)strlen(s);\n'
                '}\n'
-               'static WINAPI BOOL tt_BadPseudoProc(HANDLE hp) {\n'
+               'static WINAPI BOOL tt_BadPseudoProc(HANDLE hp, int len) {\n'
+               '    if (len < 0) return FALSE;\n'
                '    tt::Ref r = tt::handle(hp, TT_OBJ_PROCESS);\n'
                '    return r ? TRUE : FALSE;\n'
                '}\n'
@@ -4526,6 +4535,11 @@ def run_self_test() -> int:
                '    if (!pbData || !pcbData) return FALSE;\n'
                '    *pcbData = 16;\n'
                '    return TRUE;\n'
+               '}\n'
+               'static WINAPI HRESULT tt_GetBadSizeTypedef(LPVOID lpBuffer, LPDWORD lpdwSize) {\n'
+               '    if (!lpBuffer || !lpdwSize) return HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER);\n'
+               '    *lpdwSize = 16;\n'
+               '    return S_OK;\n'
                '}\n'
                'static void bad_cmsg_deref(struct cmsghdr *c) {\n'
                '    int fd = *(int *)CMSG_DATA(c);\n'
@@ -4535,14 +4549,14 @@ def run_self_test() -> int:
                '    DWORD ms = 1000;\n'
                '    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &ms, sizeof(DWORD));\n'
                '}\n'
-               'static void bad_sockopt_ttl(int fd) {\n'
-               '    BYTE ttl = 1;\n'
-               '    setsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, sizeof(BYTE));\n'
+               'static void bad_sockopt_hops(int fd) {\n'
+               '    BYTE hops = 1;\n'
+               '    setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, sizeof(BYTE));\n'
                '}\n'
-               'static DWORD bad_va_trunc(void *guest_base) {\n'
-               '    return (DWORD)(uintptr_t)guest_base;\n'
+               'static DWORD bad_va_trunc(void *p) {\n'
+               '    return (DWORD)(uintptr_t)p;\n'
                '}\n'
-               'TT_EXPORTS("kernel32", bad_c26_tab, TT_X(BadRawCstrApi), TT_X(BadPseudoProc), TT_X(GetBadSizeQuery))\n')
+               'TT_EXPORTS("kernel32", bad_c26_tab, TT_X(BadRawCstrApi), TT_X(BadPseudoProc), TT_X(GetBadSizeQuery), TT_X(GetBadSizeTypedef))\n')
 
         bv, _, _, _ = run_audit(bad_root, None, False, apply_baseline=False)
         by_check: Dict[str, List[Finding]] = {}
@@ -4733,20 +4747,20 @@ def run_self_test() -> int:
         c30 = by_check.get("size-query-null-buf-reject", [])
         c30_keys = {f.key for f in c30}
         expect(
-            c30_keys == {"tt_GetBadSizeQuery:pbData"},
-            f"check 30 catches query WINAPI rejecting !pbData without NULL-buf size query (got {sorted(c30_keys)})",
+            c30_keys == {"tt_GetBadSizeQuery:pbData", "tt_GetBadSizeTypedef:lpBuffer"},
+            f"check 30 catches query WINAPI rejecting !buf (incl. LPVOID/LPDWORD + HRESULT_FROM_WIN32) (got {sorted(c30_keys)})",
         )
         c31 = by_check.get("cmsg-or-setsockopt-mismatch", [])
         c31_keys = {f.key for f in c31}
         expect(
-            c31_keys == {"bad_cmsg_deref:cmsg", "bad_sockopt_tv:SO_RCVTIMEO", "bad_sockopt_ttl:IP_TTL"},
-            f"check 31 catches unaligned CMSG_DATA deref and setsockopt SO_RCVTIMEO/IP_TTL mismatches (got {sorted(c31_keys)})",
+            c31_keys == {"bad_cmsg_deref:cmsg", "bad_sockopt_tv:SO_RCVTIMEO", "bad_sockopt_hops:IPV6_MULTICAST_HOPS"},
+            f"check 31 catches unaligned CMSG_DATA deref and setsockopt SO_RCVTIMEO/IPV6_MULTICAST_HOPS mismatches (got {sorted(c31_keys)})",
         )
         c32 = by_check.get("guest-va-u32-truncation", [])
         c32_keys = {f.key for f in c32}
         expect(
-            c32_keys == {"bad_va_trunc:guest_base"},
-            f"check 32 catches narrowing (DWORD)(uintptr_t)guest_base outside 32-bit guard (got {sorted(c32_keys)})",
+            c32_keys == {"bad_va_trunc:p"},
+            f"check 32 catches narrowing (DWORD)(uintptr_t)p outside 32-bit guard (got {sorted(c32_keys)})",
         )
 
         # 2b. L1: Baseline loading/matching self-test (exact match, line-shift stability, new violation, stale entry)
