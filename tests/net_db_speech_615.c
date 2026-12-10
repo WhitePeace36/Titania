@@ -1553,12 +1553,15 @@ static void test_avifil32(void)
             pFAdd(pf); ULONG fref = pFRel(pf);
             CHECK(fref == 2, "file refcount with open stream=%lu expected 2", (unsigned long)fref);
 
-            /* H8: every stream ref holds one file ref (Wine parity; no racy 0<->1 parent transition) */
+            /* R2-H1: active stream holds a single file ref (0->1 / 1->0), matching Wine avifil32/tests/api.c:461-464 */
             pSAdd(ps);
             pFAdd(pf); fref = pFRel(pf);
-            CHECK(fref == 3, "file refcount after stream AddRef=%lu expected 3", (unsigned long)fref);
+            CHECK(fref == 2, "file refcount after stream AddRef=%lu expected 2", (unsigned long)fref);
 
             pSRel(ps);
+            pFAdd(pf); fref = pFRel(pf);
+            CHECK(fref == 2, "file refcount with 1 stream ref remaining=%lu expected 2", (unsigned long)fref);
+
             pSRel(ps);
             pFAdd(pf); fref = pFRel(pf);
             CHECK(fref == 1, "file refcount after stream Release to 0=%lu expected 1", (unsigned long)fref);

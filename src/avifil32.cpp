@@ -733,7 +733,7 @@ class AviStreamImpl final : public IAVIStream_ {
         HRESULT WINAPI End() override { return AVIERR_OK_; }
     };
 
-    LONG refs_ = 0;
+    uint32_t refs_ = 0;
     AviFileImpl *file_;
     size_t stream_idx_;
     StreamingTearOff streaming_{ this };
@@ -2274,22 +2274,34 @@ HRESULT WINAPI AviStreamImpl::QueryInterface(const GUID &iid, void **out)
     return E_NOINTERFACE;
 }
 
-/* Every stream ref also holds a file ref (Wine parity): no 0<->1 transition races, and the stream
- * (owned by the file, freed in ~AviFileImpl) stays valid while any stream ref is outstanding. */
+/* Active stream holds a single ref on parent AviFileImpl (0->1 acquires, 1->0 releases),
+ * matching Windows / Wine avifil32/tests/api.c:461-464 without locks or 0<->1 races. */
 ULONG WINAPI AviStreamImpl::AddRef()
 {
-    file_->AddRef();
-    return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+    uint32_t cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+    for (;;) {
+        if (cur == 0) {
+            /* Acquire parent ref before publishing 0->1; drop speculative ref if CAS loses. */
+            file_->AddRef();
+            if (__atomic_compare_exchange_n(&refs_, &cur, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return 1;
+            file_->Release();
+            continue;
+        }
+        if (cur >= 0x7FFFFFFFu) return cur;
+        if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return cur + 1u;
+    }
 }
 
 ULONG WINAPI AviStreamImpl::Release()
 {
-    LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+    uint32_t cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
     for (;;) {
-        if (cur <= 0) return (ULONG)-1;
-        if (__atomic_compare_exchange_n(&refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            file_->Release(); /* may delete this; touch no members after */
-            return (ULONG)(cur - 1);
+        if (cur == 0) return (ULONG)-1;
+        if (__atomic_compare_exchange_n(&refs_, &cur, cur - 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (cur == 1u) file_->Release(); /* 1->0: may delete this; touch no members after */
+            return cur - 1u;
         }
     }
 }
