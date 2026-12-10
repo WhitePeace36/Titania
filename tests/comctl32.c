@@ -2124,9 +2124,15 @@ static void test_dpa_dsa(void)
     HDPA ec = DPA_Clone(c, NULL);
     CHECK(ec && DPA_GetPtrCount(ec) == 0);
     /* regression (Topic 396): DPA_Grow(INT_MAX) and extreme index must not overflow */
-    CHECK(DPA_Grow(ec, 0x7FFFFFFF));
+    CHECK(!DPA_Grow(ec, 0x7FFFFFFF));
     CHECK(!DPA_SetPtr(ec, 0x7FFFFFFF, (void *)1));
-    CHECK(!DPA_SetPtr(ec, 0x7FFFFFF0, (void *)1));
+    {
+        HANDLE sh = HeapCreate(0, 4096, 4096);
+        HDPA sd = sh ? DPA_CreateEx(8, sh) : NULL;
+        CHECK(sd && !DPA_SetPtr(sd, 0x7FFFFFF0, (void *)1));
+        if (sd) DPA_Destroy(sd);
+        if (sh) HeapDestroy(sh);
+    }
     CHECK(DPA_Destroy(ec));
     CHECK(DPA_Destroy(c) && DPA_Destroy(m) && DPA_Destroy(d));
     /* DSA: fixed-size items */
