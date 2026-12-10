@@ -838,6 +838,8 @@ LONG delnode_recurse(const ustr &path, DWORD flags, bool is_root)
                 do {
                     ustr nm = wz(fd.cFileName);
                     if (nm == u"." || nm == u"..") continue;
+                    /* a host name Windows cannot have: as a Win32 path it is another file, or this folder again */
+                    if (nm.back() == u'.' || nm.back() == u' ' || nm.find(u'\\') != ustr::npos) { ok = false; break; }
                     ustr child = join_path(path, nm);
                     bool is_dir = (fd.dwFileAttributes & 0x10) != 0;
                     if (is_dir && (flags & ADN_DONT_DEL_SUBDIRS)) continue;

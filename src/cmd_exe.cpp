@@ -118,7 +118,8 @@ bool is_dir(const ws &p) { DWORD a = attrs(p); return a != 0xFFFFFFFF && (a & 0x
 bool has_wild(const ws &s) { return s.find_first_of(u"*?") != ws::npos; }
 ws dir_of(const ws &p) { size_t s = p.find_last_of(u"\\/:"); return s == ws::npos ? ws() : p.substr(0, s + 1); }
 
-/* the names matching a pattern (FindFirstFile), without . and .. */
+/* the names matching a pattern (FindFirstFile), without . and .., and without host names Windows cannot have: as a
+ * Win32 path "x." is x, and one with a backslash leads out of the folder (del, rd /s) */
 std::vector<FindData> find(const ws &pat)
 {
     std::vector<FindData> r;
@@ -127,7 +128,7 @@ std::vector<FindData> find(const ws &pat)
     if (h == BAD) return r;
     do {
         ws n((const char16_t *)fd.name);
-        if (n != u"." && n != u"..") r.push_back(fd);
+        if (!n.empty() && n.back() != '.' && n.back() != ' ' && n.find('\\') == ws::npos) r.push_back(fd);
     } while (FindNextFileW_()(h, &fd));
     FindClose_()(h);
     return r;

@@ -1240,6 +1240,8 @@ static UINT act_remove_files(Package *p)
                     if (e->d_type != DT_REG && ((e->d_type != DT_UNKNOWN && e->d_type != DT_LNK) ||
                                                 fstatat(dirfd(dh), e->d_name, &st, 0) != 0 || !S_ISREG(st.st_mode))) continue;
                     ustr n = u16(e->d_name);
+                    /* a host name Windows cannot have is another file as a Win32 path */
+                    if (n.empty() || n.back() == u'.' || n.back() == u' ' || n.find(u'\\') != ustr::npos) continue;
                     if (match_wild(upper(n), upat)) gone.push_back(dir + n);
                 }
                 closedir(dh);

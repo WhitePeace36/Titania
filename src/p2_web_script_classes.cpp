@@ -1938,7 +1938,8 @@ static std::vector<std::u16string> list_dir_entries(const std::u16string &dir, b
     if (h == (HANDLE)(LONG_PTR)-1 || !h) return res;
     do {
         std::u16string nm(reinterpret_cast<const char16_t *>(fd.cFileName));
-        if (nm == u"." || nm == u"..") continue;
+        /* "." and "..", and host names Windows cannot have: as a Win32 path they are another file or this folder again */
+        if (nm.empty() || nm.back() == u'.' || nm.back() == u' ' || nm.find(u'\\') != nm.npos) continue;
         bool is_dir = (fd.dwFileAttributes & 0x10u) != 0;
         if (is_dir == want_dirs) res.push_back(fso_build_path(dir, nm));
     } while (fnf(h, &fd));

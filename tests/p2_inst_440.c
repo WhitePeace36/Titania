@@ -570,6 +570,16 @@ static void test_advpack(void)
     CHECK(pDelNodeA("C:\\windows\\temp\\..", 0) == E_FAIL);
     CHECK(pDelNodeA("C:\\foo\\..", 0) == E_FAIL);
     CHECK(pDelNodeA("\\\\?\\C:\\Windows", ADN_DEL_UNC_PATHS) == E_FAIL);
+    /* a host folder named " " is not the folder it is in: no endless walk, and nothing beside it goes */
+    {
+        char in[MAX_PATH], odd[MAX_PATH + 8];
+        snprintf(in, sizeof in, "%s\\in", adir);
+        snprintf(odd, sizeof odd, "\\\\?\\%s\\ ", in);
+        CHECK(CreateDirectoryA(in, NULL) && CreateDirectoryA(odd, NULL));
+        CHECK(pDelNodeA(in, 0) == E_FAIL);
+        CHECK(GetFileAttributesA(odd) != INVALID_FILE_ATTRIBUTES && GetFileAttributesA(adst) != INVALID_FILE_ATTRIBUTES);
+        CHECK(RemoveDirectoryA(odd));
+    }
     /* DelNodeRunDLL32 deletes recursive dir */
     char rdcmd[MAX_PATH + 16];
     snprintf(rdcmd, sizeof(rdcmd), "%s,0", adir);
