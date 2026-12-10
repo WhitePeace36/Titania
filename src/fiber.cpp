@@ -21,6 +21,19 @@
 #define TEB_SameTebFlags 0xFCA
 #endif
 
+struct tt_fiber_park {
+    uint32_t done;
+    uint32_t refs;
+    tt_fiber_park *next;
+};
+struct tt_conv_stack {
+    uint64_t orig_serial;         /* creator thread's tt_thread::serial while still bound */
+    uint64_t borrower_serial;     /* non-0 if another thread ran ConvertFiberToThread on this stack */
+    struct tt_fiber *fiber;       /* live tt_fiber wrapping this stack, or NULL if converted to thread */
+    tt_fiber_park *park;          /* non-NULL if creator thread exited off-stack and waits for release */
+    void *dealloc, *stack_base;
+};
+
 struct tt_fiber {
     void *param;                  /* first: GetFiberData() reads *(void **)GetCurrentFiber() */
     void *rsp;                    /* saved stack pointer while not running */
@@ -33,64 +46,141 @@ struct tt_fiber {
     void (WINAPI *proc)(void *);
     void **fls;                   /* FLS values while not running */
     void *actctx;                 /* its stack of activation contexts (actctx.cpp); a converted thread's: set while not running */
-    tt_thread *orig_thread;       /* for a converted thread (alloc_size == 0): its creating thread while still bound */
-    uint32_t *park_futex;         /* non-NULL if orig_thread exited off-stack and waits for DeleteFiber */
+    tt_conv_stack *conv;          /* for alloc_size == 0: owning/borrowed pthread stack record (conv_fiber_lock) */
     uint32_t magic;
 };
 constexpr uint32_t FIBER_MAGIC = 0x52424946;   /* "FIBR" */
 
 static pthread_mutex_t conv_fiber_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<tt_fiber *> conv_fibers;
+static std::vector<tt_conv_stack *> conv_stacks;
 static uint32_t conv_fiber_count = 0;
 
-static void conv_fiber_register(tt_fiber *f, tt_thread *t)
+extern "C" void tt_fiber_park_release(tt_fiber_park *p)
 {
-    pthread_mutex_lock(&conv_fiber_lock);
-    f->orig_thread = t;
-    conv_fibers.push_back(f);
-    __atomic_store_n(&conv_fiber_count, (uint32_t)conv_fibers.size(), __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&conv_fiber_lock);
+    if (!p) return;
+    if (__atomic_sub_fetch(&p->refs, 1, __ATOMIC_ACQ_REL) == 0)
+        free(p);
 }
-static void conv_fiber_unregister(tt_fiber *f)
+extern "C" void tt_fiber_park_wait_and_release(tt_fiber_park *p)
 {
-    if (!__atomic_load_n(&conv_fiber_count, __ATOMIC_ACQUIRE)) return;
+    if (!p) return;
+    while (!__atomic_load_n(&p->done, __ATOMIC_ACQUIRE))
+        tt_futex_wait(&p->done, 0, NULL);
+    tt_fiber_park_release(p);
+}
+static void fiber_park_wake(tt_fiber_park *p)
+{
+    if (!p) return;
+    __atomic_store_n(&p->done, 1, __ATOMIC_RELEASE);
+    tt_futex_wake(&p->done, 1);
+    tt_fiber_park_release(p);
+}
+
+static void conv_stack_erase_locked(size_t i)
+{
+    conv_stacks[i] = conv_stacks.back();
+    conv_stacks.pop_back();
+    __atomic_store_n(&conv_fiber_count, (uint32_t)conv_stacks.size(), __ATOMIC_RELEASE);
+}
+
+static bool conv_fiber_register(tt_fiber *f, tt_thread *t, uintptr_t cur_sp)
+{
     pthread_mutex_lock(&conv_fiber_lock);
-    for (size_t i = 0; i < conv_fibers.size(); i++) {
-        if (conv_fibers[i] == f) {
-            conv_fibers[i] = conv_fibers.back();
-            conv_fibers.pop_back();
-            break;
+    /* If this thread previously called ConvertFiberToThread on another thread's pthread stack
+     * and is now calling ConvertThreadToFiber again on that same stack, re-attach the existing
+     * tt_conv_stack instead of claiming it as t's own pthread stack. */
+    for (tt_conv_stack *e : conv_stacks) {
+        if (e->borrower_serial == t->serial &&
+            cur_sp >= (uintptr_t)e->dealloc && cur_sp < (uintptr_t)e->stack_base) {
+            e->borrower_serial = 0;
+            e->fiber = f;
+            f->conv = e;
+            pthread_mutex_unlock(&conv_fiber_lock);
+            return true;
         }
     }
-    f->orig_thread = nullptr;
-    __atomic_store_n(&conv_fiber_count, (uint32_t)conv_fibers.size(), __ATOMIC_RELEASE);
+    tt_conv_stack *e = (tt_conv_stack *)calloc(1, sizeof *e);
+    if (!e) { pthread_mutex_unlock(&conv_fiber_lock); return false; }
+    e->orig_serial = t->serial;
+    e->fiber = f;
+    e->dealloc = f->dealloc;
+    e->stack_base = f->stack_base;
+    f->conv = e;
+    conv_stacks.push_back(e);
+    __atomic_store_n(&conv_fiber_count, (uint32_t)conv_stacks.size(), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&conv_fiber_lock);
+    return true;
 }
+
 /* Called by ExitThread: if thread t converted itself to a fiber and is now exiting on a DIFFERENT
- * fiber's stack, t's original pthread stack still holds the suspended converted-thread fiber.
- * Return a park futex so ExitThread finishes cleanup off-stack and waits until DeleteFiber releases it. */
-extern "C" uint32_t *tt_fiber_thread_exiting_off_stack(tt_thread *t, uintptr_t cur_sp)
+ * fiber's stack, t's original pthread stack still holds the suspended converted-thread fiber (or a
+ * borrower thread that ran ConvertFiberToThread on it). Return a 2-ref park object so ExitThread
+ * finishes cleanup on a scratch stack and waits until DeleteFiber or the borrower releases it.
+ * If t is exiting on its own stack, unregister immediately so orig_serial cannot dangle. */
+extern "C" tt_fiber_park *tt_fiber_thread_exiting_off_stack(tt_thread *t, uintptr_t cur_sp)
 {
     if (!__atomic_load_n(&conv_fiber_count, __ATOMIC_ACQUIRE)) return nullptr;
     pthread_mutex_lock(&conv_fiber_lock);
-    uint32_t *futex = nullptr;
-    for (size_t i = 0; i < conv_fibers.size(); i++) {
-        tt_fiber *f = conv_fibers[i];
-        if (f->orig_thread == t) {
-            uintptr_t lo = (uintptr_t)f->dealloc, hi = (uintptr_t)f->stack_base;
+    tt_fiber_park *park = nullptr;
+    for (size_t i = 0; i < conv_stacks.size(); i++) {
+        tt_conv_stack *e = conv_stacks[i];
+        if (e->orig_serial == t->serial) {
+            uintptr_t lo = (uintptr_t)e->dealloc, hi = (uintptr_t)e->stack_base;
             if (cur_sp < lo || cur_sp >= hi) {
-                futex = (uint32_t *)calloc(1, sizeof(uint32_t));
-                f->park_futex = futex;
-                f->orig_thread = nullptr;
-                conv_fibers[i] = conv_fibers.back();
-                conv_fibers.pop_back();
-                __atomic_store_n(&conv_fiber_count, (uint32_t)conv_fibers.size(), __ATOMIC_RELEASE);
+                park = (tt_fiber_park *)calloc(1, sizeof *park);
+                if (park) {
+                    park->done = 0;
+                    park->refs = 2;   /* 1 for parked creator thread, 1 for conv_stack */
+                    e->park = park;
+                    e->orig_serial = 0;
+                }
+            } else {
+                if (e->fiber) e->fiber->conv = nullptr;
+                conv_stack_erase_locked(i);
+                free(e);
             }
             break;
         }
     }
     pthread_mutex_unlock(&conv_fiber_lock);
-    return futex;
+    return park;
+}
+
+/* Called on every thread exit path (normal return, on-stack ExitThread, START_KILLED, scratch-stack
+ * off-stack exit, main_thread_exit) once the thread is no longer running on any borrowed stack that
+ * doesn't contain cur_sp: removes t's own conv_stack entry (preventing dangling orig_serial/leaks)
+ * and wakes any parked creator thread whose borrowed stack t has now left. */
+extern "C" void tt_fiber_thread_exiting(tt_thread *t, uintptr_t cur_sp)
+{
+    if (!__atomic_load_n(&conv_fiber_count, __ATOMIC_ACQUIRE)) return;
+    tt_fiber_park *to_wake = nullptr;
+    pthread_mutex_lock(&conv_fiber_lock);
+    for (size_t i = 0; i < conv_stacks.size(); ) {
+        tt_conv_stack *e = conv_stacks[i];
+        if (e->orig_serial == t->serial) {
+            if (e->fiber) e->fiber->conv = nullptr;
+            conv_stack_erase_locked(i);
+            free(e);
+            continue;
+        }
+        if (e->borrower_serial == t->serial &&
+            (cur_sp < (uintptr_t)e->dealloc || cur_sp >= (uintptr_t)e->stack_base)) {
+            if (e->park) {
+                e->park->next = to_wake;
+                to_wake = e->park;
+            }
+            conv_stack_erase_locked(i);
+            free(e);
+            continue;
+        }
+        i++;
+    }
+    pthread_mutex_unlock(&conv_fiber_lock);
+    while (to_wake) {
+        tt_fiber_park *next = to_wake->next;
+        fiber_park_wake(to_wake);
+        to_wake = next;
+    }
 }
 
 extern "C" void tt_fiber_switch(void **save_rsp, void *new_rsp);
@@ -200,7 +290,9 @@ static WINAPI void *tt_ConvertThreadToFiberEx(void *param, DWORD flags)
     f->param = param; f->magic = FIBER_MAGIC;
     f->stack_base = TEB_FIELD(void *, TEB_StackBase); f->stack_limit = TEB_FIELD(void *, TEB_StackLimit);
     f->dealloc = TEB_FIELD(void *, TEB_DeallocationStack);
-    conv_fiber_register(f, tt_current());
+    if (!conv_fiber_register(f, tt_current(), (uintptr_t)__builtin_frame_address(0))) {
+        free(f); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL;
+    }
     TEB_FIELD(tt_fiber *, TEB_FiberData) = f;
     TEB_FIELD(BYTE, TEB_SameTebFlags) |= 4;
     return f;
@@ -213,10 +305,27 @@ static WINAPI BOOL tt_ConvertFiberToThread(void)
     TEB_FIELD(BYTE, TEB_SameTebFlags) &= (BYTE)~4;
     TEB_FIELD(void *, TEB_FiberData) = NULL;
     if (!f->alloc_size) {
-        conv_fiber_unregister(f);
-        uint32_t *pf = f->park_futex;
+        tt_thread *t = tt_current();
+        pthread_mutex_lock(&conv_fiber_lock);
+        tt_conv_stack *e = f->conv;
+        f->conv = nullptr;
+        if (e) {
+            if (e->orig_serial == t->serial) {
+                /* Converting our own thread's fiber back to a plain thread on our own stack. */
+                for (size_t i = 0; i < conv_stacks.size(); i++) {
+                    if (conv_stacks[i] == e) { conv_stack_erase_locked(i); break; }
+                }
+                free(e);
+            } else {
+                /* Running on ANOTHER thread's pthread stack (either parked or still running elsewhere):
+                 * NEVER wake e->park while we are executing on this stack! Record this thread as the
+                 * borrower so e->park is woken only after this thread leaves this stack at exit. */
+                e->fiber = nullptr;
+                e->borrower_serial = t->serial;
+            }
+        }
+        pthread_mutex_unlock(&conv_fiber_lock);
         free(f);   /* a fiber created by CreateFiber stays until DeleteFiber */
-        if (pf) { __atomic_store_n(pf, 1, __ATOMIC_RELEASE); tt_futex_wake(pf, 1); }
     }
     return TRUE;
 }
@@ -338,17 +447,29 @@ static WINAPI void tt_DeleteFiber(void *fiber)
     if (f->fls) tt_fls_destroy(f->fls);   /* FLS callbacks run for the deleted fiber's values */
     tt::kill_magic(f->magic);
     tt_pe_stack_gone(f->stack_limit, f->stack_base);   /* SetThreadContexts pending on its stack (process.cpp) */
-    uint32_t *pf = f->park_futex;
-    if (!f->alloc_size) conv_fiber_unregister(f);
+    tt_fiber_park *park = nullptr;
+    if (!f->alloc_size) {
+        pthread_mutex_lock(&conv_fiber_lock);
+        tt_conv_stack *e = f->conv;
+        f->conv = nullptr;
+        if (e) {
+            park = e->park;
+            for (size_t i = 0; i < conv_stacks.size(); i++) {
+                if (conv_stacks[i] == e) { conv_stack_erase_locked(i); break; }
+            }
+            free(e);
+        }
+        pthread_mutex_unlock(&conv_fiber_lock);
+    }
     if (f->alloc_size) {   /* (a converted thread's activation contexts are in that thread) */
         tt_actctx_fiber_free(f->actctx);
         munmap(f->dealloc, f->alloc_size);
-    } else if (pf && f->actctx) {
+    } else if (park && f->actctx) {
         /* Creator thread already exited off-stack; this fiber owns its activation context stack now. */
         tt_actctx_fiber_free(f->actctx);
     }
     free(f);
-    if (pf) { __atomic_store_n(pf, 1, __ATOMIC_RELEASE); tt_futex_wake(pf, 1); }
+    if (park) fiber_park_wake(park);
 }
 
 TT_EXPORTS("kernel32", fibers,

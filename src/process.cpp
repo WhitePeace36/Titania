@@ -975,6 +975,16 @@ TT_LIBC_REALIGN struct tm *localtime_r(const time_t *t, struct tm *out) noexcept
 }
 #undef TT_LIBC_REALIGN
 #endif
+struct tt_fiber_park;
+extern "C" void tt_fiber_park_wait_and_release(struct tt_fiber_park *p);
+extern "C" void tt_fiber_thread_exiting(tt_thread *t, uintptr_t cur_sp);
+
+struct thread_exit_frame {
+    sigjmp_buf jb;
+    void *volatile off_stack_buf;
+};
+static_assert(offsetof(thread_exit_frame, jb) == 0);
+
 static void *thread_trampoline(void *p)
 {
     tt_thread *t = ((tt_thread*)p);
@@ -982,6 +992,8 @@ static void *thread_trampoline(void *p)
      * entry of a function */
     t->init_sp = (((uintptr_t)__builtin_frame_address(0) - 32768) & ~(uintptr_t)15) - sizeof(void *);
     thread_bind(t);
+    void *const orig_stack_base = t->stack_base;
+    void *const orig_stack_limit = t->stack_limit;
     uint32_t st;
     while ((st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE)) == START_SUSPENDED) tt_futex_wait(&t->resume_futex, START_SUSPENDED, NULL);
     if (st != START_KILLED) { freeze_gate(t); st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE); }   /* a debugger's freeze */
@@ -991,11 +1003,11 @@ static void *thread_trampoline(void *p)
         st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE);
         if (st != START_KILLED) for (;;) pause();
     }
-    sigjmp_buf jb;
+    thread_exit_frame ef{};
     DWORD code = 0;
     if (st != START_KILLED) {
-        t->exit_jmp = &jb;
-        int jret = sigsetjmp(jb, 0);
+        t->exit_jmp = &ef;
+        int jret = sigsetjmp(ef.jb, 0);
         if (!jret) {
             /* Always run thread initialisation below init_sp (as Windows' LdrInitializeThunk runs below the initial
              * context's Rsp): preserves anything placed above init_sp on suspended threads and keeps init_sp strictly
@@ -1025,7 +1037,10 @@ static void *thread_trampoline(void *p)
             }
         } else if (jret == 2) {
             /* Thread exited off-stack because its original pthread stack belonged to a live converted-thread
-             * fiber; cleanup already ran and DeleteFiber has now released the stack. */
+             * fiber; cleanup already ran on the scratch stack and DeleteFiber/borrower exit has released S1. */
+            free(ef.off_stack_buf);
+            ef.off_stack_buf = nullptr;
+            if (orig_stack_base) { t->stack_base = orig_stack_base; t->stack_limit = orig_stack_limit; }
             tt_stack_guard_disarm(t);
             reap_threads(t);
             return NULL;
@@ -1050,9 +1065,11 @@ static void *thread_trampoline(void *p)
         pthread_mutex_lock(&suspend_lock); pthread_mutex_unlock(&suspend_lock);
         { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(false); }
         tt_dbg_thread_teardown(t);
+        tt_fiber_thread_exiting(t, (uintptr_t)__builtin_frame_address(0));
         thread_list_remove(t);
         sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
         pthread_sigmask(SIG_BLOCK, &m, NULL);
+        if (orig_stack_base) { t->stack_base = orig_stack_base; t->stack_limit = orig_stack_limit; }
         tt_stack_guard_disarm(t);
         tt_thread_finished(t);
         reap_threads(t);
@@ -1069,6 +1086,7 @@ static void *thread_trampoline(void *p)
     { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }   /* its pending device waits (xusb.cpp) */
     { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }   /* user32: message queue, raw input scratch */
     { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }   /* NtRegisterThreadTerminatePort: LPC_CLIENT_DIED */
+    tt_fiber_thread_exiting(t, (uintptr_t)__builtin_frame_address(0));
     thread_list_remove(t);
     /* no SuspendThread/TerminateThread stop from here on: a thread that counts as ended must really end, or
      * its memory would never be freed. A suspender waiting for it gives up when it sees it finished, which
@@ -1077,6 +1095,7 @@ static void *thread_trampoline(void *p)
      * the list removal: ExitProcess suspends the listed threads while it holds the list lock.) */
     sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
     pthread_sigmask(SIG_BLOCK, &m, NULL);
+    if (orig_stack_base) { t->stack_base = orig_stack_base; t->stack_limit = orig_stack_limit; }
     tt_stack_guard_disarm(t);   /* glibc gives this stack to the next thread: without the zone at its end (kernel32.cpp) */
     tt_thread_finished(t);
     /* a SuspendThread that signalled after the mask waits for an answer that will not come */
@@ -1085,7 +1104,25 @@ static void *thread_trampoline(void *p)
     return NULL;
 }
 
-extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t, DWORD code, uint32_t *park_futex)
+struct off_stack_park_arg {
+    tt_thread *t;
+    tt_fiber_park *park;
+    bool killed;
+};
+
+static void __attribute__((noreturn)) off_stack_finish_and_park(void *p)
+{
+    off_stack_park_arg a = *(off_stack_park_arg *)p;
+    tt_fiber_thread_exiting(a.t, (uintptr_t)__builtin_frame_address(0));
+    tt_thread_finished(a.t);
+    if (!a.killed && __atomic_load_n(&a.t->susp_count, __ATOMIC_SEQ_CST) > 0)
+        tt_futex_wake(&a.t->susp_ack, INT32_MAX);
+    tt_fiber_park_wait_and_release(a.park);
+    if (a.t->exit_jmp) tt_real_siglongjmp(((thread_exit_frame *)a.t->exit_jmp)->jb, 2);
+    for (;;) pause();
+}
+
+extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t, DWORD code, struct tt_fiber_park *park)
 {
     extern void tt_syscall_pc_set(uintptr_t pc);
     tt_syscall_pc_set(0);
@@ -1095,27 +1132,44 @@ extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t,
 #endif
     uint32_t st = START_GO;
     __atomic_compare_exchange_n(&t->resume_futex, &st, START_RUNNING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-    t->exit_code = code;
-    drop_live(t, code);
-    { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
-    { extern void tt_thread_shutdown_detach(tt_thread *t); tt_thread_shutdown_detach(t); }
-    if (tt_dbg_on) tt_dbg_thread_exit(t, code);
-    tt_dbg_thread_teardown(t);
-    if (t->dr7) tt_dr_clear(t);
-    if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);
-    { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }
-    { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }
-    { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }
-    thread_list_remove(t);
+    bool killed = (st == START_KILLED);
+    if (killed) {
+        pthread_mutex_lock(&suspend_lock); pthread_mutex_unlock(&suspend_lock);
+        { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(false); }
+        tt_dbg_thread_teardown(t);
+        thread_list_remove(t);
+    } else {
+        t->exit_code = code;
+        drop_live(t, code);
+        { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
+        { extern void tt_thread_shutdown_detach(tt_thread *t); tt_thread_shutdown_detach(t); }
+        if (tt_dbg_on) tt_dbg_thread_exit(t, code);
+        tt_dbg_thread_teardown(t);
+        if (t->dr7) tt_dr_clear(t);
+        if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);
+        { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }
+        { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }
+        { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }
+        thread_list_remove(t);
+    }
     sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
     pthread_sigmask(SIG_BLOCK, &m, NULL);
-    tt_thread_finished(t);
-    if (__atomic_load_n(&t->susp_count, __ATOMIC_SEQ_CST) > 0) tt_futex_wake(&t->susp_ack, INT32_MAX);
-    while (!__atomic_load_n(park_futex, __ATOMIC_ACQUIRE))
-        tt_futex_wait(park_futex, 0, NULL);
-    free(park_futex);
-    if (t->exit_jmp) tt_real_siglongjmp(*(sigjmp_buf *)t->exit_jmp, 2);
-    for (;;) pause();
+    /* Switch off the other fiber's stack onto a dedicated scratch stack BEFORE tt_thread_finished(t)
+     * so DeleteFiber on the other fiber (munmap of its stack) cannot unmap our stack while parked. */
+    constexpr size_t SCRATCH_SZ = 32768;
+    void *scratch = malloc(SCRATCH_SZ);
+    if (scratch) {
+        if (t->exit_jmp) ((thread_exit_frame *)t->exit_jmp)->off_stack_buf = scratch;
+        auto *arg = (off_stack_park_arg *)(((uintptr_t)scratch + SCRATCH_SZ - sizeof(off_stack_park_arg)) & ~(uintptr_t)15);
+        arg->t = t;
+        arg->park = park;
+        arg->killed = killed;
+        uintptr_t sp = ((uintptr_t)arg - 16) & ~(uintptr_t)15;
+        tt_call_at_sp((void (*)(void *))off_stack_finish_and_park, arg, sp);
+        __builtin_unreachable();
+    }
+    off_stack_park_arg fallback = { t, park, killed };
+    off_stack_finish_and_park(&fallback);
 }
 
 extern tt_object *tt_thread_object_new(tt_thread *t);
