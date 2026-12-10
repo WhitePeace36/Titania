@@ -202,6 +202,9 @@ static WINAPI void tt_SwitchToFiber(void *target)
 {
     tt_fiber *to = (tt_fiber *)target, *from = current();
     if (!to || to->magic != FIBER_MAGIC || !from || from == to) return;
+    /* at the end of the stack: the overflow comes now, while the TEB still describes the stack we are on (bug: a push
+     * of tt_fiber_switch that reached the guard found the other fiber's bounds there: a fatal host fault) */
+    (void)*((volatile char *)__builtin_frame_address(0) - 1024);
     from->stack_base = TEB_FIELD(void *, TEB_StackBase); from->stack_limit = TEB_FIELD(void *, TEB_StackLimit);
     from->dealloc = TEB_FIELD(void *, TEB_DeallocationStack);
     from->fls = tt_fls_swap(to->fls);
