@@ -968,6 +968,7 @@ static WINAPI __attribute__((noinline, cold)) bool ms_rthread_ended(tt_object *o
 }
 
 /* object (and page) locked */
+WINAPI bool tt_pipe_busy(tt_object *o);   /* pipe.cpp; WINAPI: the wait functions stay free of SysV calls */
 static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
 {
     switch (o->type) {
@@ -982,6 +983,7 @@ static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
     case TT_OBJ_THREAD: return o->u.thread.t ? o->u.thread.t->finished : ms_rthread_ended(o);   /* (a child's primary thread: no tt_thread) */
     case TT_OBJ_PROCESS: return o->u.process.exited;
     case TT_OBJ_IOCP: return __atomic_load_n(&o->u.iocp.queued, __ATOMIC_ACQUIRE) != 0;   /* a wait does not take the packet */
+    case TT_OBJ_FILE: return !o->u.file.pipe || !tt_pipe_busy(o);   /* a pipe end with a ConnectNamedPipe in progress (pipe.cpp) */
     default: return true;
     }
 }
@@ -1009,6 +1011,7 @@ static TT_AI bool obj_maybe_signaled(tt_object *o, pid_t tid)
     case TT_OBJ_THREAD: return o->u.thread.t ? __atomic_load_n(&o->u.thread.t->finished, __ATOMIC_RELAXED) : ms_rthread_ended(o);
     case TT_OBJ_PROCESS: return __atomic_load_n(&o->u.process.exited, __ATOMIC_RELAXED);
     case TT_OBJ_IOCP: return __atomic_load_n(&o->u.iocp.queued, __ATOMIC_RELAXED) != 0;
+    case TT_OBJ_FILE: return !o->u.file.pipe || !tt_pipe_busy(o);
     default: return true;
     }
 }

@@ -50,7 +50,7 @@ extern int tt_async_io(HANDLE h, tt_object *o, void *ov, void *buf, DWORD n, boo
 namespace {
 constexpr int NSLOTS = 256;
 enum { S_FREE, S_LISTENING, S_CONNECTED, S_DISCONNECTED };
-struct ns_slot { uint32_t state, server_pid, client_pid, open_mode; uint64_t gen, disc_gen; uint32_t out_size, in_size, sock_id, pad; };
+struct ns_slot { uint32_t state, server_pid, client_pid, open_mode; uint64_t gen, disc_gen; uint32_t out_size, in_size, sock_id, accepting /* atomic: the server's overlapped ConnectNamedPipe operations not completed yet */; };
 struct ns_page { uint32_t magic, seq, max_inst, pipe_mode, timeout, nslots /* slots ever used */; uint64_t next_gen; ns_slot slots[NSLOTS]; };
 static_assert(sizeof(ns_slot) == 48 && offsetof(ns_slot, gen) == 16 && offsetof(ns_slot, out_size) == 32 &&
               offsetof(ns_page, next_gen) == 24 && offsetof(ns_page, slots) == 32 && sizeof(ns_page) == 32 + NSLOTS * 48, "one layout for 32- and 64-bit processes");
@@ -203,6 +203,7 @@ struct tt_pipe {
     size_t left_size() const { return left.size() - loff; }
     bool released = false;           /* server: the instance was given up (last CloseHandle) */
     uint32_t accepts = 0;            /* server: overlapped ConnectNamedPipe operations not completed yet (futex) */
+    uint32_t sync_connects = 0;      /* server: threads waiting in a synchronous ConnectNamedPipe (atomic) */
     std::map<std::pair<DWORD, std::string>, std::vector<uint8_t>> attrs; /* Set/GetNamedPipeAttribute, guarded by rl */
 };
 
@@ -388,6 +389,22 @@ static void client_marked(tt_pipe *p)
     guard(p->n);
     unguard(p->n);
 }
+/* sync.cpp: a wait on a pipe end. Windows clears a file object's signal when an operation on it starts and sets it
+ * when it completes; programs poll the handle to see that another thread's ConnectNamedPipe has begun.
+ * shortcut: only ConnectNamedPipe (waiting or pending) makes the end busy, reads and writes do not; extend to
+ * them when a program waits on a pipe handle for a transfer. */
+WINAPI bool tt_pipe_busy(tt_object *o)   /* WINAPI: called from the wait functions, which make no SysV calls */
+{
+    tt_pipe *p = o->u.file.pipe;
+    return __atomic_load_n(&p->accepts, __ATOMIC_ACQUIRE) || __atomic_load_n(&p->sync_connects, __ATOMIC_ACQUIRE);
+}
+/* a ConnectNamedPipe ended: threads waiting on the handle look again */
+static void pipe_idle_wake(tt_object *o)
+{
+    tt_obj_lock(o);
+    tt_obj_wake_locked(o);
+    tt_obj_unlock(o);
+}
 /* iocp.cpp: an overlapped ConnectNamedPipe accepted its client and is about to complete */
 void tt_pipe_accepted(tt_object *o)
 {
@@ -405,6 +422,30 @@ void tt_pipe_accept_done(tt_object *o, int fd)
     if (!p) return;
     __atomic_sub_fetch(&p->accepts, 1, __ATOMIC_ACQ_REL);
     syscall(SYS_futex, &p->accepts, FUTEX_WAKE_PRIVATE, 0x7FFFFFFF, NULL, NULL, 0);
+    pipe_idle_wake(o);
+    if (ns_slot *s = slot_of(p)) {   /* the client that waits in its open for this completion (wait_accepted) */
+        __atomic_sub_fetch(&s->accepting, 1, __ATOMIC_ACQ_REL);
+        bump(p->n);
+    }
+}
+/* A client's open returns when the server's pending ConnectNamedPipe has completed, as on Windows, where the open
+ * completes it. (Bug: the completion came a moment later from another thread: a server that looked right after the
+ * client's CreateFile found its OVERLAPPED still pending, and one that had given up on it by then had the result
+ * written into memory it used for something else: a stack frame, in Wine's pipe test.) Bounded: a server that
+ * died, or whose completion thread is stopped, does not hold the client. pending: the operations that were
+ * pending when the client connected; one of them completes (a second one stays until DisconnectNamedPipe). */
+static void wait_accepted(ns *n, int slot, uint64_t gen, uint32_t pending)
+{
+    if (!pending) return;
+    ns_slot *s = &n->pg->slots[slot];
+    uint64_t start = tt_monotonic_100ns();
+    for (;;) {
+        uint32_t seq = __atomic_load_n(&n->pg->seq, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&s->accepting, __ATOMIC_ACQUIRE) < pending || s->gen != gen || s->state != S_CONNECTED) return;
+        if (tt_monotonic_100ns() - start > 20000000) return;   /* 2 s */
+        struct timespec ts = { 0, 100000000 };
+        syscall(SYS_futex, &n->pg->seq, FUTEX_WAIT, seq, &ts, NULL, 0);
+    }
 }
 /* iocp.cpp: one non-blocking transfer for a pending operation on a pipe end; false: not ready */
 bool tt_pipe_nb_transfer(tt_object *o, int fd, void *buf, DWORD n, bool write, DWORD *status, DWORD *bytes)
@@ -536,7 +577,7 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
     ns_slot *s = &pg->slots[slot];
     if ((uint32_t)slot >= pg->nslots) pg->nslots = (uint32_t)slot + 1;
     s->state = S_LISTENING; s->server_pid = (uint32_t)getpid(); s->client_pid = 0; s->open_mode = access;
-    s->gen = 0; s->out_size = out_size; s->in_size = in_size; s->sock_id = (uint32_t)getpid();
+    s->gen = 0; s->out_size = out_size; s->in_size = in_size; s->sock_id = (uint32_t)getpid(); s->accepting = 0;
     bump(n);
     unguard(n);
     tt_object *o = tt_object_new(TT_OBJ_FILE);
@@ -617,11 +658,17 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
     if (p->nowait) { tt_set_last_error(ERROR_PIPE_LISTENING_); return FALSE; }
     if (ref->u.file.overlapped && ov) {
         __atomic_add_fetch(&p->accepts, 1, __ATOMIC_ACQ_REL);
+        __atomic_add_fetch(&s->accepting, 1, __ATOMIC_ACQ_REL);
         if (!tt_async_accept(h, ref.get(), ov, p->listen_fd)) { tt_pipe_accept_done(ref.get(), -1); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         tt_set_last_error(ERROR_IO_PENDING);
         return FALSE;
     }
     tt::SyncIo sio(!ref->u.file.overlapped && !listen_async);   /* a synchronous handle's wait: CancelSynchronousIo ends it */
+    struct Busy {   /* the handle is not signaled while this thread waits here (tt_pipe_busy) */
+        tt_object *o; tt_pipe *p;
+        Busy(tt_object *o_, tt_pipe *p_) : o(o_), p(p_) { __atomic_add_fetch(&p->sync_connects, 1, __ATOMIC_ACQ_REL); }
+        ~Busy() { __atomic_sub_fetch(&p->sync_connects, 1, __ATOMIC_ACQ_REL); pipe_idle_wake(o); }
+    } busy(ref.get(), p);
     for (;;) {
         struct pollfd pf = { p->listen_fd, POLLIN, 0 };
         if (sio.poll(&pf, 1, -1) < 0) {
@@ -699,8 +746,10 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
         if (s < 0 || !fill_addr(a, sock_path(n, slot, pg->slots[slot].sock_id)) || connect(s, (sockaddr *)&a, sizeof a)) { err = ERROR_PIPE_BUSY_; if (s >= 0) close(s); s = -1; }
     }
     uint64_t gen = 0;
+    uint32_t pending = 0;
     if (!err) {
         ns_slot *sl = &pg->slots[slot];
+        pending = __atomic_load_n(&sl->accepting, __ATOMIC_ACQUIRE);
         gen = ++pg->next_gen;
         sl->state = S_CONNECTED; sl->gen = gen; sl->client_pid = (uint32_t)getpid();
         bump(n);
@@ -708,6 +757,7 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
     bool message = pg->pipe_mode & 4;
     unguard(n);
     if (err) { ns_release(n); tt_set_last_error(err); return INVALID_HANDLE_VALUE; }
+    wait_accepted(n, slot, gen, pending);
     tt_object *o = tt_object_new(TT_OBJ_FILE);
     o->u.file.fd = s;
     o->u.file.overlapped = (flags & 0x40000000) != 0;
@@ -918,7 +968,15 @@ static BOOL pipe_pid(HANDLE h, ULONG *pid, bool want_client)
 static WINAPI BOOL tt_GetNamedPipeClientProcessId(HANDLE h, ULONG *pid) { return pipe_pid(h, pid, true); }
 static WINAPI BOOL tt_GetNamedPipeServerProcessId(HANDLE h, ULONG *pid) { return pipe_pid(h, pid, false); }
 static WINAPI BOOL tt_GetNamedPipeClientSessionId(HANDLE h, ULONG *id) { ULONG pid; if (!pipe_pid(h, &pid, true)) return FALSE; *id = 1; return TRUE; }   /* one session */
-static WINAPI BOOL tt_GetNamedPipeServerSessionId(HANDLE h, ULONG *id) { ULONG pid; if (!pipe_pid(h, &pid, false)) return FALSE; *id = 1; return TRUE; }
+/* no buffer: the server function fails with ERROR_INSUFFICIENT_BUFFER, the client function faults (both as Windows) */
+static WINAPI BOOL tt_GetNamedPipeServerSessionId(HANDLE h, ULONG *id)
+{
+    ULONG pid;
+    if (!pipe_pid(h, &pid, false)) return FALSE;
+    if (!id) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    *id = 1;
+    return TRUE;
+}
 static WINAPI BOOL tt_GetNamedPipeClientComputerNameW(HANDLE h, WCHAR *name, ULONG size)
 {
     tt::Ref ref; tt_pipe *p = pipe_of(h, ref);
