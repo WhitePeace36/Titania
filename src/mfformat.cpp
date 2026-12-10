@@ -1663,7 +1663,7 @@ public:
     HRESULT WINAPI SetSurfaceType(DWORD type) override;
 };
 
-class EvrVideoMixer final : public tt::Com<EvrVideoMixer, IMFTransform_> {
+class EvrVideoMixer final : public tt::AggCom<EvrVideoMixer, IMFTransform_> {
 public:
     struct InputStream {
         DWORD id = 0;
@@ -1716,7 +1716,7 @@ public:
         for (auto &s : inputs_) if (s.id == id) return &s;
         return nullptr;
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT inner_qi(const GUID &iid, void **out)
     {
         if (!out) return E_POINTER;
         if (guid_eq(iid, IID_IMFVideoDeviceID_)) { *out = &dev_id_; AddRef(); return S_OK; }
@@ -2238,7 +2238,7 @@ public:
     HRESULT WINAPI SetSurfaceType(DWORD type) override;
 };
 
-class EvrVideoPresenter final : public tt::Com<EvrVideoPresenter, IMFVideoPresenter_> {
+class EvrVideoPresenter final : public tt::AggCom<EvrVideoPresenter, IMFVideoPresenter_> {
 public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     PresenterDeviceId dev_id_{ this };
@@ -2264,7 +2264,7 @@ public:
         if (mixer_) mixer_->Release();
         if (clock_) clock_->Release();
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT inner_qi(const GUID &iid, void **out)
     {
         if (!out) return E_POINTER;
         if (guid_eq(iid, IID_IMFVideoDeviceID_)) { *out = &dev_id_; AddRef(); return S_OK; }
@@ -2521,24 +2521,18 @@ static WINAPI HRESULT tt_MFCreateVideoMixer(tt::IUnknown *owner, const GUID *rii
 {
     if (out) *out = nullptr;
     if (!out || !riid || !riid_device) return E_POINTER;
-    if (owner) return CLASS_E_NOAGGREGATION_;
     if (!valid_evr_device_id(*riid_device)) return E_INVALIDARG;
-    EvrVideoMixer *m = new EvrVideoMixer;
-    HRESULT hr = m->QueryInterface(*riid, out);
-    m->Release();
-    return hr;
+    if (owner && !(*riid == IID_IUnknown)) return CLASS_E_NOAGGREGATION_;
+    return tt::finish_agg(new (std::nothrow) EvrVideoMixer, owner, *riid, out);
 }
 
 static WINAPI HRESULT tt_MFCreateVideoPresenter(tt::IUnknown *owner, const GUID *riid_device, const GUID *riid, void **out)
 {
     if (out) *out = nullptr;
     if (!out || !riid || !riid_device) return E_POINTER;
-    if (owner) return CLASS_E_NOAGGREGATION_;
     if (!valid_evr_device_id(*riid_device)) return E_INVALIDARG;
-    EvrVideoPresenter *p = new EvrVideoPresenter;
-    HRESULT hr = p->QueryInterface(*riid, out);
-    p->Release();
-    return hr;
+    if (owner && !(*riid == IID_IUnknown)) return CLASS_E_NOAGGREGATION_;
+    return tt::finish_agg(new (std::nothrow) EvrVideoPresenter, owner, *riid, out);
 }
 
 static WINAPI HRESULT tt_MFCreateVideoMixerAndPresenter(tt::IUnknown *mixer_owner, tt::IUnknown *presenter_owner,
@@ -2548,11 +2542,10 @@ static WINAPI HRESULT tt_MFCreateVideoMixerAndPresenter(tt::IUnknown *mixer_owne
     if (out_mixer) *out_mixer = nullptr;
     if (out_presenter) *out_presenter = nullptr;
     if (!riid_mixer || !out_mixer || !riid_presenter || !out_presenter) return E_POINTER;
-    if (mixer_owner || presenter_owner) return CLASS_E_NOAGGREGATION_;
     void *m = nullptr, *p = nullptr;
-    HRESULT hr = tt_MFCreateVideoMixer(nullptr, &IID_IDirect3DDevice9_evr, riid_mixer, &m);
+    HRESULT hr = tt_MFCreateVideoMixer(mixer_owner, &IID_IDirect3DDevice9_evr, riid_mixer, &m);
     if (hr < 0) return hr;
-    hr = tt_MFCreateVideoPresenter(nullptr, &IID_IDirect3DDevice9_evr, riid_presenter, &p);
+    hr = tt_MFCreateVideoPresenter(presenter_owner, &IID_IDirect3DDevice9_evr, riid_presenter, &p);
     if (hr < 0) {
         ((tt::IUnknown *)m)->Release();
         return hr;

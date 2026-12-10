@@ -140,26 +140,28 @@ struct IMFRemoteDesktopPlugin_ : tt::IUnknown {
 
 /* ================================================================== 1. EVR COM Classes (evr.dll) */
 
-static HRESULT create_mf_video_mixer9(const GUID &iid, void **out)
+static HRESULT create_mf_video_mixer9(tt::IUnknown *outer, const GUID &iid, void **out)
 {
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
     if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
+    if (outer && !(iid == IID_IUnknown)) return E_NOINTERFACE;
     typedef HRESULT (WINAPI *fn_t)(tt::IUnknown *, const GUID *, const GUID *, void **);
     fn_t fn = (fn_t)tt_builtin_lookup("evr", "MFCreateVideoMixer");
     if (!fn) return E_NOTIMPL;
-    return fn(nullptr, &IID_IDirect3DDevice9_v, &iid, out);
+    return fn(outer, &IID_IDirect3DDevice9_v, &iid, out);
 }
 
-static HRESULT create_mf_video_presenter9(const GUID &iid, void **out)
+static HRESULT create_mf_video_presenter9(tt::IUnknown *outer, const GUID &iid, void **out)
 {
     if (!probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
     if (!tt_mem_readable(&iid, sizeof(GUID))) return E_INVALIDARG;
+    if (outer && !(iid == IID_IUnknown)) return E_NOINTERFACE;
     typedef HRESULT (WINAPI *fn_t)(tt::IUnknown *, const GUID *, const GUID *, void **);
     fn_t fn = (fn_t)tt_builtin_lookup("evr", "MFCreateVideoPresenter");
     if (!fn) return E_NOTIMPL;
-    return fn(nullptr, &IID_IDirect3DDevice9_v, &iid, out);
+    return fn(outer, &IID_IDirect3DDevice9_v, &iid, out);
 }
 
 /* ================================================================== 2. MF Scheme Handlers (mf.dll) */
@@ -1079,8 +1081,8 @@ public:
 
 /* ================================================================== TT_COM_CLASS Registrations (all 16) */
 
-TT_COM_CLASS(MFVideoMixer9,               tt_mf_video::CLSID_MFVideoMixer9,               tt_mf_video::create_mf_video_mixer9)
-TT_COM_CLASS(MFVideoPresenter9,           tt_mf_video::CLSID_MFVideoPresenter9,           tt_mf_video::create_mf_video_presenter9)
+TT_COM_CLASS_AGG(MFVideoMixer9,               tt_mf_video::CLSID_MFVideoMixer9,               tt_mf_video::create_mf_video_mixer9)
+TT_COM_CLASS_AGG(MFVideoPresenter9,           tt_mf_video::CLSID_MFVideoPresenter9,           tt_mf_video::create_mf_video_presenter9)
 
 TT_COM_CLASS(FileSchemePlugin,            tt_mf_video::CLSID_FileSchemePlugin,            tt_mf_video::create_scheme_plugin<tt_mf_video::SCHEME_FILE>)
 TT_COM_CLASS(HttpSchemePlugin,            tt_mf_video::CLSID_HttpSchemePlugin,            tt_mf_video::create_scheme_plugin<tt_mf_video::SCHEME_HTTP>)
@@ -1133,7 +1135,6 @@ static WINAPI HRESULT tt_MFCreateVideoPresenter2(tt::IUnknown *owner, const GUID
     if (!tt_mf_video::probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
     if (!tt_mf_video::probe_guid(riid_device) || !tt_mf_video::probe_guid(riid)) return E_POINTER;
-    if (owner) return CLASS_E_NOAGGREGATION;
     typedef HRESULT (WINAPI *fn_t)(tt::IUnknown *, const GUID *, const GUID *, void **);
     fn_t fn = (fn_t)tt_builtin_lookup("evr", "MFCreateVideoPresenter");
     return fn ? fn(owner, riid_device, riid, out) : E_NOTIMPL;

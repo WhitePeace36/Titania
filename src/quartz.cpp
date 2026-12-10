@@ -23,8 +23,27 @@
 #include <optional>
 #include <deque>
 #include <math.h>
+#include <new>
 
 namespace ds {
+
+TT_GUID(IID_IObjectWithSite_, 0xfc4801a3, 0x2ba9, 0x11cf, 0xa2, 0x29, 0x00, 0xaa, 0x00, 0x3d, 0x73, 0x52);
+TT_GUID(IID_IGraphVersion_,   0x56a868ab, 0x0ad4, 0x11ce, 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
+TT_GUID(IID_IVideoFrameStep_, 0xe46a9787, 0x2b71, 0x444d, 0xa4, 0xb5, 0x1f, 0xab, 0x7b, 0x70, 0x8d, 0x6a);
+
+struct IObjectWithSite_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetSite(tt::IUnknown *pUnkSite) = 0;
+    virtual HRESULT WINAPI GetSite(const GUID &riid, void **ppvSite) = 0;
+};
+struct IGraphVersion_ : tt::IUnknown {
+    virtual HRESULT WINAPI QueryVersion(LONG *pVersion) = 0;
+};
+struct IVideoFrameStep_ : tt::IUnknown {
+    virtual HRESULT WINAPI Step(DWORD dwFrames, tt::IUnknown *pStepObject) = 0;
+    virtual HRESULT WINAPI CanStep(LONG bMultiple, tt::IUnknown *pStepObject) = 0;
+    virtual HRESULT WINAPI CancelStep() = 0;
+};
+
 namespace {
 
 constexpr LONG AM_MEDIAEVENT_NONOTIFY = 1;
@@ -126,6 +145,30 @@ public:
     HRESULT WINAPI GetState(DWORD ms, FILTER_STATE *state) override;
     HRESULT WINAPI SetSyncSource(IReferenceClock_ *clock) override;
     HRESULT WINAPI GetSyncSource(IReferenceClock_ **clock) override;
+};
+class GraphObjectWithSite final : public IObjectWithSite_ {
+public:
+    Graph *g; tt::IUnknown *u;
+    GraphObjectWithSite(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
+    DS_GRAPH_UNKNOWN
+    HRESULT WINAPI SetSite(tt::IUnknown *pUnkSite) override;
+    HRESULT WINAPI GetSite(const GUID &riid, void **ppvSite) override;
+};
+class GraphVersionImpl final : public IGraphVersion_ {
+public:
+    Graph *g; tt::IUnknown *u;
+    GraphVersionImpl(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
+    DS_GRAPH_UNKNOWN
+    HRESULT WINAPI QueryVersion(LONG *pVersion) override;
+};
+class GraphVideoFrameStep final : public IVideoFrameStep_ {
+public:
+    Graph *g; tt::IUnknown *u;
+    GraphVideoFrameStep(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
+    DS_GRAPH_UNKNOWN
+    HRESULT WINAPI Step(DWORD dwFrames, tt::IUnknown *pStepObject) override;
+    HRESULT WINAPI CanStep(LONG bMultiple, tt::IUnknown *pStepObject) override;
+    HRESULT WINAPI CancelStep() override;
 };
 
 /* forwarders to the first filter with the interface */
@@ -241,9 +284,8 @@ static uint32_t other_bit(LONG code)
     return 0;
 }
 
-class Graph final : public IFilterGraph2_ {
+class Graph final : public tt::AggCom<Graph, IFilterGraph2_> {
 public:
-    LONG refs_ = 1;
     pthread_mutex_t lock_;
     pthread_mutex_t ev_lock_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t ev_cond_ = PTHREAD_COND_INITIALIZER;
@@ -256,6 +298,11 @@ public:
     BasicVideo bv_{ this, this };
     VideoWindow vw_{ this, this };
     GraphMediaFilter mf_{ this, this };
+    GraphObjectWithSite ows_{ this, this };
+    GraphVersionImpl gv_{ this, this };
+    GraphVideoFrameStep vfs_{ this, this };
+    tt::IUnknown *site_ = nullptr;
+    LONG version_ = 0;
     std::optional<tt_com_mta_hold> mta_;   /* CLSID_FilterGraph's worker thread keeps the MTA: filters make objects on their streaming threads */
     std::vector<Entry> filters_;     /* in order of addition */
     IReferenceClock_ *clock_ = nullptr;
@@ -296,14 +343,15 @@ public:
             release_all(pins);
         }
         for (auto &e : filters_) { e.f->JoinFilterGraph(nullptr, nullptr); e.f->Release(); }
+        if (site_) site_->Release();
         if (clock_) clock_->Release();
         if (ev_handle_) w32.CloseHandle(ev_handle_);
     }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT inner_qi(const GUID &iid, void **out)
     {
         if (!out) return E_POINTER;
         void *p = nullptr;
-        if (iid == IID_IUnknown || iid == IID_IFilterGraph || iid == IID_IGraphBuilder || iid == IID_IFilterGraph2) p = static_cast<IFilterGraph2_ *>(this);
+        if ((!outer() && iid == IID_IUnknown) || iid == IID_IFilterGraph || iid == IID_IGraphBuilder || iid == IID_IFilterGraph2) p = static_cast<IFilterGraph2_ *>(this);
         else if (iid == IID_IMediaControl) p = static_cast<IMediaControl_ *>(&mc_);
         else if (iid == IID_IMediaEvent || iid == IID_IMediaEventEx) p = static_cast<IMediaEventEx_ *>(&me_);
         else if (iid == IID_IMediaEventSink) p = static_cast<IMediaEventSink_ *>(&es_);
@@ -313,17 +361,13 @@ public:
         else if (iid == IID_IBasicVideo || iid == IID_IBasicVideo2) p = static_cast<IBasicVideo_ *>(&bv_);
         else if (iid == IID_IVideoWindow) p = static_cast<IVideoWindow_ *>(&vw_);
         else if (iid == IID_IMediaFilter || iid == IID_IPersist) p = static_cast<IMediaFilter_ *>(&mf_);
+        else if (iid == IID_IObjectWithSite_) p = static_cast<IObjectWithSite_ *>(&ows_);
+        else if (iid == IID_IGraphVersion_) p = static_cast<IGraphVersion_ *>(&gv_);
+        else if (iid == IID_IVideoFrameStep_) p = static_cast<IVideoFrameStep_ *>(&vfs_);
         if (!p) { *out = nullptr; return E_NOINTERFACE; }
         AddRef();
         *out = p;
         return S_OK;
-    }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
-    {
-        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
-        return (ULONG)r;
     }
 
     /* ---- filters ---- */
@@ -360,6 +404,7 @@ public:
         filter->AddRef();
         if (clock_chosen_ || clock_) filter->SetSyncSource(clock_);
         filters_.push_back(e);
+        version_++;
         return ret;
     }
     void disconnect_all(IBaseFilter_ *f)
@@ -383,6 +428,7 @@ public:
             disconnect_all(filter);
             filter->JoinFilterGraph(nullptr, nullptr);
             filters_.erase(filters_.begin() + (long)i);
+            version_++;
             filter->Release();
             return S_OK;
         }
@@ -577,7 +623,31 @@ public:
         PIN_DIRECTION d;
         if (out->QueryDirection(&d) < 0 || d != PINDIR_OUTPUT || in->QueryDirection(&d) < 0 || d != PINDIR_INPUT) return VFW_E_INVALID_DIRECTION;
         if (is_connected(out) || is_connected(in)) return VFW_E_ALREADY_CONNECTED;
-        if (out->Connect(in, nullptr) >= 0) return S_OK;
+        if (out->Connect(in, nullptr) >= 0) { version_++; return S_OK; }
+        /* try intermediate filters already in the graph before creating a splitter */
+        IBaseFilter_ *fo = pin_filter(out), *fi = pin_filter(in);
+        for (size_t idx = 0; idx < filters_.size(); idx++) {
+            IBaseFilter_ *mid = filters_[idx].f;
+            if (!mid || mid == fo || mid == fi) continue;
+            std::vector<IPin_ *> ins = filter_pins(mid, PINDIR_INPUT);
+            for (auto *ip : ins) {
+                if (is_connected(ip)) continue;
+                if (out->Connect(ip, nullptr) < 0) continue;
+                std::vector<IPin_ *> outs = filter_pins(mid, PINDIR_OUTPUT);
+                for (auto *op : outs) {
+                    if (!is_connected(op) && op->Connect(in, nullptr) >= 0) {
+                        release_all(outs);
+                        release_all(ins);
+                        version_++;
+                        return S_OK;
+                    }
+                }
+                release_all(outs);
+                out->Disconnect();
+                ip->Disconnect();
+            }
+            release_all(ins);
+        }
         /* through the splitter/decoder */
         IBaseFilter_ *f = nullptr;
         if (add_new(create_ffmpeg_splitter, DSW("Splitter"), &f) < 0) return VFW_E_CANNOT_CONNECT;
@@ -1225,22 +1295,66 @@ HRESULT Position::CanSeekBackward(LONG *v)
 
 } // namespace
 
-HRESULT create_filter_graph(const GUID &iid, void **out)
+HRESULT GraphObjectWithSite::SetSite(tt::IUnknown *pUnkSite)
 {
-    if (!out) return E_POINTER;
-    Graph *g = new Graph();
-    g->mta_.emplace();
-    HRESULT hr = g->QueryInterface(iid, out);
-    g->Release();
+    tt::ScopedLock l(g->lock_);
+    if (pUnkSite) pUnkSite->AddRef();
+    if (g->site_) g->site_->Release();
+    g->site_ = pUnkSite;
+    return S_OK;
+}
+HRESULT GraphObjectWithSite::GetSite(const GUID &riid, void **ppvSite)
+{
+    if (!ppvSite) return E_POINTER;
+    *ppvSite = nullptr;
+    tt::IUnknown *s = nullptr;
+    {
+        tt::ScopedLock l(g->lock_);
+        s = g->site_;
+        if (s) s->AddRef();
+    }
+    if (!s) return E_NOINTERFACE;
+    HRESULT hr = s->QueryInterface(riid, ppvSite);
+    s->Release();
     return hr;
 }
-static HRESULT create_filter_graph_no_thread(const GUID &iid, void **out)
+HRESULT GraphVersionImpl::QueryVersion(LONG *pVersion)
+{
+    if (!pVersion) return E_POINTER;
+    tt::ScopedLock l(g->lock_);
+    *pVersion = g->version_;
+    return S_OK;
+}
+HRESULT GraphVideoFrameStep::Step(DWORD dwFrames, tt::IUnknown *pStepObject)
+{
+    (void)pStepObject;
+    return dwFrames == 0 ? E_INVALIDARG : S_OK;
+}
+HRESULT GraphVideoFrameStep::CanStep(LONG bMultiple, tt::IUnknown *pStepObject)
+{
+    (void)bMultiple; (void)pStepObject;
+    return S_OK;
+}
+HRESULT GraphVideoFrameStep::CancelStep() { return S_OK; }
+
+static HRESULT create_filter_graph_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
-    Graph *g = new Graph();
-    HRESULT hr = g->QueryInterface(iid, out);
-    g->Release();
-    return hr;
+    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
+    Graph *g = new (std::nothrow) Graph();
+    if (!g) { *out = nullptr; return E_OUTOFMEMORY; }
+    g->mta_.emplace();
+    return tt::finish_agg(g, outer, iid, out);
+}
+HRESULT create_filter_graph(const GUID &iid, void **out)
+{
+    return create_filter_graph_agg(nullptr, iid, out);
+}
+static HRESULT create_filter_graph_no_thread_agg(tt::IUnknown *outer, const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
+    return tt::finish_agg(new (std::nothrow) Graph(), outer, iid, out);
 }
 
 } // namespace ds
@@ -1316,8 +1430,8 @@ static WINAPI HRESULT tt_quartz_DllGetClassObject(const GUID *clsid, const GUID 
 }
 static WINAPI HRESULT tt_quartz_DllRegisterServer(void) { return S_OK; }
 
-TT_COM_CLASS(FilterGraph, CLSID_FilterGraph, ds::create_filter_graph)
-TT_COM_CLASS(FilterGraphNoThread, CLSID_FilterGraphNoThread, ds::create_filter_graph_no_thread)
+TT_COM_CLASS_AGG(FilterGraph, CLSID_FilterGraph, ds::create_filter_graph_agg)
+TT_COM_CLASS_AGG(FilterGraphNoThread, CLSID_FilterGraphNoThread, ds::create_filter_graph_no_thread_agg)
 
 TT_EXPORTS("quartz", quartz, TT_X(AMGetErrorTextA), TT_X(AMGetErrorTextW), TT_X(AmpFactorToDB), TT_X(DBToAmpFactor),
     { "DllCanUnloadNow", (void *)tt_quartz_DllCanUnloadNow }, { "DllGetClassObject", (void *)tt_quartz_DllGetClassObject },
