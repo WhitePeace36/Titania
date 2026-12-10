@@ -2030,7 +2030,9 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateImage(VkDevice dev, const VkIma
         }
     }
     *tail = after_last;
-    return real_fn(dev, &c, NULL, out);
+    VkResult r = real_fn(dev, &c, NULL, out);
+    if (__builtin_expect(r != VK_SUCCESS, 0) && out) *out = VK_NULL_HANDLE;
+    return r;
 }
 
 static VKT_WINAPI VkResult tt_vk_special_vkCreateBuffer(VkDevice dev, const VkBufferCreateInfo *ci, const VkAllocationCallbacks *a, VkBuffer *out)
@@ -2065,14 +2067,20 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateBuffer(VkDevice dev, const VkBu
         }
     }
     *tail = after_last;
-    return real_fn(dev, &c, NULL, out);
+    VkResult r = real_fn(dev, &c, NULL, out);
+    if (__builtin_expect(r != VK_SUCCESS, 0) && out) *out = VK_NULL_HANDLE;
+    return r;
 }
 
 static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *out)
 {
     (void)a;
     PFN_vkAllocateMemory real_fn = __atomic_load_n(&tt_real_vkAllocateMemory, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!ai || !ai->pNext, 1)) return real_fn(dev, ai, NULL, out);
+    if (__builtin_expect(!ai || !ai->pNext, 1)) {
+        VkResult r = real_fn(dev, ai, NULL, out);
+        if (__builtin_expect(r != VK_SUCCESS, 0) && out) *out = VK_NULL_HANDLE;
+        return r;
+    }
     int last_mod = -1, idx = 0;
     for (const VkBaseInStructure *s = (const VkBaseInStructure *)ai->pNext; s && idx < 1024; s = s->pNext, idx++) {
         if (s->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO) {
@@ -2085,7 +2093,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
             last_mod = idx;
         }
     }
-    if (last_mod < 0) return real_fn(dev, ai, NULL, out);
+    if (last_mod < 0) {
+        VkResult r = real_fn(dev, ai, NULL, out);
+        if (__builtin_expect(r != VK_SUCCESS, 0) && out) *out = VK_NULL_HANDLE;
+        return r;
+    }
 
     VkMemoryAllocateInfo c = *ai;
     c.pNext = NULL;
@@ -2148,10 +2160,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
             bool is_kmt = ext_single_bit_in(ht, WIN32_MEM_KMT_BITS);
             if ((!is_nt && !is_kmt) || import_fd >= 0) {
                 if (import_fd >= 0) close(import_fd);
+                if (out) *out = VK_NULL_HANDLE;
                 return VK_ERROR_INVALID_EXTERNAL_HANDLE;
             }
             import_fd = tt_kmt_dup_vk_memory_fd(iw->handle, iw->name, is_nt, &imported_km);
-            if (import_fd < 0) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            if (import_fd < 0) { if (out) *out = VK_NULL_HANDLE; return VK_ERROR_INVALID_EXTERNAL_HANDLE; }
             track_mem = true;
             imp_fd = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, import_fd };
             *tail = &imp_fd; tail = &imp_fd.pNext;
@@ -2163,10 +2176,11 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
             bool is_kmt = ext_single_bit_in(ht, NV_MEM_KMT_BITS);
             if ((!is_nt && !is_kmt) || !iw->handle || import_fd >= 0) {
                 if (import_fd >= 0) close(import_fd);
+                if (out) *out = VK_NULL_HANDLE;
                 return VK_ERROR_INVALID_EXTERNAL_HANDLE;
             }
             import_fd = tt_kmt_dup_vk_memory_fd(iw->handle, NULL, is_nt, &imported_km);
-            if (import_fd < 0) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+            if (import_fd < 0) { if (out) *out = VK_NULL_HANDLE; return VK_ERROR_INVALID_EXTERNAL_HANDLE; }
             track_mem = true;
             imp_fd = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, NULL, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, import_fd };
             *tail = &imp_fd; tail = &imp_fd.pNext;
@@ -2179,6 +2193,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkAllocateMemory(VkDevice dev, const Vk
     VkResult r = real_fn(dev, &c, NULL, out);
     if (r != VK_SUCCESS) {
         if (import_fd >= 0) close(import_fd);
+        if (out) *out = VK_NULL_HANDLE;
         return r;
     }
     /* On VK_SUCCESS, Vulkan takes ownership of import_fd. */
@@ -2261,7 +2276,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSemaphore(VkDevice dev, const V
     *tail = after_last;
 
     VkResult r = real_fn(dev, &c, NULL, out);
-    if (r == VK_SUCCESS && (has_export_win32 || meta.export_types) && out && *out != VK_NULL_HANDLE) {
+    if (r != VK_SUCCESS) { if (out) *out = VK_NULL_HANDLE; return r; }
+    if ((has_export_win32 || meta.export_types) && out && *out != VK_NULL_HANDLE) {
         tt::ScopedLock l(vk_lock);
         auto *m = ext_sem_exports();
         (*m)[{ dev, (uint64_t)*out }] = std::move(meta);
@@ -2336,7 +2352,8 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateFence(VkDevice dev, const VkFen
     *tail = after_last;
 
     VkResult r = real_fn(dev, &c, NULL, out);
-    if (r == VK_SUCCESS && (has_export_win32 || meta.export_types) && out && *out != VK_NULL_HANDLE) {
+    if (r != VK_SUCCESS) { if (out) *out = VK_NULL_HANDLE; return r; }
+    if ((has_export_win32 || meta.export_types) && out && *out != VK_NULL_HANDLE) {
         tt::ScopedLock l(vk_lock);
         auto *m = ext_fence_exports();
         (*m)[{ dev, (uint64_t)*out }] = std::move(meta);

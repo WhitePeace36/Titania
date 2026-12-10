@@ -703,8 +703,7 @@ static IRT_MEMBER int streambuf_in_avail(const streambuf *self)
 static IRT_MEMBER int streambuf_out_waiting(const streambuf *self)
 {
     if (!self || (uintptr_t)self->pptr <= (uintptr_t)self->pbase) return 0;
-    uintptr_t d = (uintptr_t)self->pptr - (uintptr_t)self->pbase;
-    return d > (uintptr_t)INT_MAX ? INT_MAX : (int)d;
+    return (int)(self->pptr - self->pbase);
 }
 
 static IRT_MEMBER int streambuf_overflow(streambuf *self, int c)
@@ -730,7 +729,10 @@ static IRT_MEMBER streampos streambuf_seekpos(streambuf *self, streampos pos, in
 static IRT_MEMBER int streambuf_pbackfail(streambuf *self, int c)
 {
     if (!self) return IRT_EOF;
-    if ((uintptr_t)self->gptr > (uintptr_t)self->eback) return (unsigned char)(*--self->gptr = (char)c);
+    if ((uintptr_t)self->gptr > (uintptr_t)self->eback) {
+        *--self->gptr = (char)c;
+        return (int)(char)c;
+    }
     if (call_sb_seekoff(self, -1, SEEKDIR_cur, OPENMODE_in) == IRT_EOF) return IRT_EOF;
     if (!self->unbuffered && self->egptr && (uintptr_t)self->gptr < (uintptr_t)self->egptr) {
         uintptr_t avail = (uintptr_t)self->egptr - (uintptr_t)self->gptr;
@@ -1111,7 +1113,7 @@ static IRT_MEMBER int filebuf_overflow(filebuf *self, int c)
     self->base.epptr = self->base.ebuf;
     if (c != IRT_EOF) {
         *self->base.pptr++ = (char)c;
-        return (unsigned char)c;
+        return 1;
     }
     return 1;
 }
@@ -1321,14 +1323,7 @@ static IRT_MEMBER int strstreambuf_doallocate(strstreambuf *self)
     char *prev_buffer = self->base.base;
     size_t prev_size = (prev_buffer && (uintptr_t)self->base.ebuf >= (uintptr_t)prev_buffer)
                        ? (size_t)((uintptr_t)self->base.ebuf - (uintptr_t)prev_buffer) : 0;
-    size_t inc;
-    if (self->increase > 0) {
-        inc = (size_t)self->increase;
-    } else {
-        inc = prev_size >= 64 ? prev_size : 64;
-        if (prev_size < (size_t)INT_MAX && inc > (size_t)INT_MAX - prev_size)
-            inc = (size_t)INT_MAX - prev_size;
-    }
+    size_t inc = self->increase > 0 ? (size_t)self->increase : 1u;
     if (prev_size > (size_t)INT_MAX || inc == 0 || inc > (size_t)INT_MAX - prev_size)
         return IRT_EOF;
     LONG new_size = (LONG)(prev_size + inc);
@@ -1376,7 +1371,7 @@ static IRT_MEMBER int strstreambuf_overflow(strstreambuf *self, int c)
     }
     if (c != IRT_EOF) {
         *self->base.pptr++ = (char)c;
-        return (unsigned char)c;
+        return 1;
     }
     return 1;
 }
@@ -1430,10 +1425,8 @@ static IRT_MEMBER streampos strstreambuf_seekoff(strstreambuf *self, streamoff o
             if (!self->dynamic) return IRT_EOF;
             uint64_t need = rel - cap;
             if (need > (uint64_t)INT_MAX) return IRT_EOF;
-            int saved_inc = self->increase;
-            if ((int64_t)need > (int64_t)self->increase) self->increase = (int)need;
+            if ((int64_t)rel > (int64_t)self->increase) self->increase = (int)rel;
             int rc = call_sb_doallocate(&self->base);
-            self->increase = saved_inc;
             if (rc == IRT_EOF) return IRT_EOF;
             self->base.epptr = self->base.ebuf;
             cap = (uintptr_t)self->base.epptr >= (uintptr_t)self->base.pbase
@@ -1546,8 +1539,6 @@ static IRT_MEMBER int stdiobuf_overflow(stdiobuf *self, int c)
         return (c == IRT_EOF) ? 1 : crt_fputc(c, self->file);
     if (streambuf_allocate(&self->base) == IRT_EOF) return IRT_EOF;
     if (!self->base.epptr) {
-        if (self->base.egptr != nullptr)
-            return (c == IRT_EOF) ? 1 : crt_fputc(c, self->file);
         streambuf_setp(&self->base,
             self->base.base + (self->base.ebuf - self->base.base) / 2, self->base.ebuf);
     } else if (self->base.pptr > self->base.pbase) {
@@ -1558,7 +1549,7 @@ static IRT_MEMBER int stdiobuf_overflow(stdiobuf *self, int c)
     if (c != IRT_EOF) {
         if (self->base.pbase >= self->base.epptr) return crt_fputc(c, self->file);
         *self->base.pptr++ = (char)c;
-        return (unsigned char)c;
+        return 1;
     }
     return 1;
 }
@@ -1632,7 +1623,6 @@ static IRT_MEMBER int stdiobuf_underflow(stdiobuf *self)
     if (self->base.unbuffered) return crt_fgetc(self->file);
     if (streambuf_allocate(&self->base) == IRT_EOF) return IRT_EOF;
     if (!self->base.egptr) {
-        if (self->base.epptr != nullptr) return crt_fgetc(self->file);
         char *middle = self->base.base + (self->base.ebuf - self->base.base) / 2;
         streambuf_setg(&self->base, self->base.base, middle, middle);
     }
@@ -1644,7 +1634,7 @@ static IRT_MEMBER int stdiobuf_underflow(stdiobuf *self)
         memmove(self->base.egptr - read_bytes, self->base.eback, read_bytes);
         self->base.gptr = self->base.egptr - read_bytes;
     }
-    return (unsigned char)*self->base.gptr;
+    return (unsigned char)*self->base.gptr++;
 }
 
 /* ================================================================== ios */

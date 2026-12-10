@@ -3177,12 +3177,28 @@ struct IOleWindow_acc : tt::IUnknown {
     virtual HRESULT WINAPI ContextSensitiveHelp(BOOL fEnterMode) = 0;
 };
 
+struct IStream_acc : tt::IUnknown {
+    virtual HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) = 0;
+    virtual HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) = 0;
+    virtual HRESULT WINAPI Seek(int64_t dlibMove, DWORD dwOrigin, uint64_t *plibNewPosition) = 0;
+    virtual HRESULT WINAPI SetSize(uint64_t libNewSize) = 0;
+    virtual HRESULT WINAPI CopyTo(IStream_acc *pstm, uint64_t cb, uint64_t *pcbRead, uint64_t *pcbWritten) = 0;
+    virtual HRESULT WINAPI Commit(DWORD grfCommitFlags) = 0;
+    virtual HRESULT WINAPI Revert() = 0;
+    virtual HRESULT WINAPI LockRegion(uint64_t libOffset, uint64_t cb, DWORD dwLockType) = 0;
+    virtual HRESULT WINAPI UnlockRegion(uint64_t libOffset, uint64_t cb, DWORD dwLockType) = 0;
+    virtual HRESULT WINAPI Stat(void *pstatstg, DWORD grfStatFlag) = 0;
+    virtual HRESULT WINAPI Clone(IStream_acc **ppstm) = 0;
+};
+
 struct IEnumVARIANT_acc : tt::IUnknown {
     virtual HRESULT WINAPI Next(ULONG celt, AccVar_ *rgVar, ULONG *pCeltFetched) = 0;
     virtual HRESULT WINAPI Skip(ULONG celt) = 0;
     virtual HRESULT WINAPI Reset() = 0;
     virtual HRESULT WINAPI Clone(IEnumVARIANT_acc **ppEnum) = 0;
 };
+
+static WINAPI HRESULT tt_AccessibleObjectFromWindow(HWND hwnd, DWORD dwId, const GUID *riid, void **ppvObject);
 
 namespace {
 
@@ -3202,6 +3218,8 @@ constexpr LONG CHILDID_SELF_ = 0;
 
 struct AccTextEntry { const char *a; const char16_t *w; };
 #define ACC_T(s) { s, u##s }
+
+static const AccTextEntry k_role_unknown = ACC_T("unknown object");
 
 static const AccTextEntry k_role_texts[64] = {
     ACC_T("title bar"),               /* 1  ROLE_SYSTEM_TITLEBAR */
@@ -3312,6 +3330,11 @@ UINT copy_ascii_to_a(const char *src, LPSTR buf, UINT cch)
     UINT len = (UINT)strlen(src);
     if (!buf) return len;
     if (cch == 0) return 0;
+    /* Windows GetRoleTextA/GetStateTextA calls WideCharToMultiByte into cch-1 bytes and clears buf on short buffers <= 2 */
+    if (cch <= 2 && len >= cch) {
+        buf[0] = 0;
+        return 0;
+    }
     UINT n = len < (cch - 1) ? len : (cch - 1);
     if (n > 0) memcpy(buf, src, n);
     buf[n] = 0;
@@ -3337,18 +3360,105 @@ UINT copy_entry_to_w(const AccTextEntry &e, LPWSTR buf, UINT cch)
 const AccTextEntry *state_entry_for_bit(DWORD bit)
 {
     if (bit == 0) return &k_state_normal;
-    if ((bit & 0x80000000u) || (bit & (bit - 1u)) != 0) return nullptr;
-    return &k_state_texts[__builtin_ctz(bit)];
+    if (bit & 0x80000000u) return nullptr;
+    return &k_state_texts[31 - __builtin_clz(bit)];
 }
 
-/* Process-local LresultFromObject / ObjectFromLresult COM token table */
+/* LresultFromObject / ObjectFromLresult: marshalled OBJREF bytes (cross-process via per-user dir,
+ * with in-process fallback when runtime dir is unavailable). */
 struct AccLresEntry {
     LRESULT token;
-    tt::IUnknown *obj;
+    std::vector<uint8_t> data;
 };
 pthread_mutex_t acc_lres_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<AccLresEntry> acc_lres_table;
-uint32_t acc_lres_next = 0x00010001u;
+uint32_t acc_lres_next = 0;
+
+bool acc_ensure_private_dir(const std::string &path)
+{
+    struct stat st = {};
+    if (lstat(path.c_str(), &st) == 0) {
+        if (!S_ISDIR(st.st_mode) || st.st_uid != getuid()) return false;
+        return access(path.c_str(), R_OK | W_OK | X_OK) == 0;
+    }
+    if (mkdir(path.c_str(), 0700) != 0 && errno != EEXIST) return false;
+    if (lstat(path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid()) return false;
+    return access(path.c_str(), R_OK | W_OK | X_OK) == 0;
+}
+
+std::string acc_lres_dir()
+{
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (rt && rt[0] == '/') {
+        std::string d = std::string(rt) + "/titania-oleacc-" + std::to_string((unsigned long)getuid());
+        if (acc_ensure_private_dir(d)) return d;
+    }
+    std::string fb = "/tmp/titania-oleacc-" + std::to_string((unsigned long)getuid());
+    if (acc_ensure_private_dir(fb)) return fb;
+    return {};
+}
+
+std::string acc_lres_file_path(const std::string &dir, uint32_t tok)
+{
+    char buf[64];
+    snprintf(buf, sizeof buf, "/lres-%08x.bin", (unsigned)tok);
+    return dir + buf;
+}
+
+std::vector<HWND> acc_direct_children(HWND parent)
+{
+    std::vector<HWND> out;
+    typedef HWND (WINAPI *gw_t)(HWND, UINT);
+    static void *slot_;
+    auto pGw = (gw_t)tt_cached_builtin(&slot_, "user32", "GetWindow");
+    if (!pGw || !parent) return out;
+    for (HWND c = pGw(parent, 5 /* GW_CHILD */); c; c = pGw(c, 2 /* GW_HWNDNEXT */)) {
+        out.push_back(c);
+        if (out.size() >= 65536) break;
+    }
+    return out;
+}
+
+bool acc_is_accel_control(HWND hwnd)
+{
+    typedef int (WINAPI *gcn_t)(HWND, WCHAR *, int);
+    static void *slot_;
+    auto pGcn = (gcn_t)tt_cached_builtin(&slot_, "user32", "GetClassNameW");
+    if (!pGcn || !hwnd) return false;
+    WCHAR cls[64] = {};
+    int n = pGcn(hwnd, cls, 64);
+    if (n <= 0) return false;
+    auto ieq_ascii = [&](const char *lit) {
+        size_t i = 0;
+        for (; lit[i] && i < (size_t)n; i++) {
+            WCHAR c = cls[i];
+            if (c >= 'A' && c <= 'Z') c = (WCHAR)(c + ('a' - 'A'));
+            if (c != (WCHAR)(unsigned char)lit[i]) return false;
+        }
+        return lit[i] == 0 && i == (size_t)n;
+    };
+    return ieq_ascii("static") || ieq_ascii("button");
+}
+
+void acc_parse_accel(const WCHAR *src, int len, std::vector<WCHAR> *stripped, WCHAR *accel_out)
+{
+    if (accel_out) *accel_out = 0;
+    if (stripped) stripped->clear();
+    bool found = false;
+    for (int i = 0; i < len; i++) {
+        if (!found && src[i] == '&' && i + 1 < len) {
+            if (src[i + 1] == '&') {
+                if (stripped) stripped->push_back('&');
+                i++;
+                continue;
+            }
+            found = true;
+            if (accel_out) *accel_out = src[i + 1];
+            continue;
+        }
+        if (stripped) stripped->push_back(src[i]);
+    }
+}
 
 WCHAR *acc_alloc_bstr(const WCHAR *s, UINT len)
 {
@@ -3377,23 +3487,41 @@ struct AccOleWindowTearOff final : IOleWindow_acc {
     HRESULT WINAPI ContextSensitiveHelp(BOOL) override { return E_NOTIMPL_; }
 };
 
+struct AccEnumVariantTearOff final : IEnumVARIANT_acc {
+    StdAccessible *owner;
+    explicit AccEnumVariantTearOff(StdAccessible *o) : owner(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI Next(ULONG celt, AccVar_ *rgVar, ULONG *pCeltFetched) override;
+    HRESULT WINAPI Skip(ULONG celt) override;
+    HRESULT WINAPI Reset() override;
+    HRESULT WINAPI Clone(IEnumVARIANT_acc **ppEnum) override;
+};
+
 class StdAccessible final : public IAccessible_acc {
     LONG refs_ = 1;
     HWND hwnd_;
     LONG objid_;
+    ULONG enum_idx_ = 0;
     AccOleWindowTearOff ole_win_{ this };
+    AccEnumVariantTearOff enum_var_{ this };
 
     static bool is_self(const AccVar_ &v) { return v.vt == VT_I4 && v.lVal == CHILDID_SELF_; }
 
 public:
     StdAccessible(HWND h, LONG id) : hwnd_(h), objid_(id) {}
     HWND hwnd() const { return hwnd_; }
+    LONG objid() const { return objid_; }
+    ULONG &enum_idx() { return enum_idx_; }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        GUID g = {};
-        memcpy(&g, &iid, sizeof g);
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_INVALIDARG_;
+        GUID g = *piid;
         if (g == IID_IUnknown || g == IID_IDispatch_acc || g == IID_IAccessible_acc) {
             *out = static_cast<IAccessible_acc *>(this);
             AddRef();
@@ -3404,7 +3532,11 @@ public:
             AddRef();
             return S_OK;
         }
-        *out = nullptr;
+        if (g == IID_IEnumVARIANT_acc) {
+            *out = static_cast<IEnumVARIANT_acc *>(&enum_var_);
+            AddRef();
+            return S_OK;
+        }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -3428,7 +3560,8 @@ public:
         *ppdispParent = nullptr;
         if (!tt_window_get(hwnd_)) return E_FAIL;
         if (objid_ != OBJID_WINDOW_) {
-            StdAccessible *p = new StdAccessible(hwnd_, OBJID_WINDOW_);
+            StdAccessible *p = new (std::nothrow) StdAccessible(hwnd_, OBJID_WINDOW_);
+            if (!p) return E_OUTOFMEMORY;
             *ppdispParent = p;
             return S_OK;
         }
@@ -3437,26 +3570,28 @@ public:
         auto pGetParent = (gp_t)tt_cached_builtin(&slot_, "user32", "GetParent");
         HWND parent = pGetParent ? pGetParent(hwnd_) : nullptr;
         if (!parent || !tt_window_get(parent)) return S_FALSE;
-        StdAccessible *p = new StdAccessible(parent, OBJID_WINDOW_);
+        StdAccessible *p = new (std::nothrow) StdAccessible(parent, OBJID_WINDOW_);
+        if (!p) return E_OUTOFMEMORY;
         *ppdispParent = p;
         return S_OK;
     }
     HRESULT WINAPI get_accChildCount(LONG *pcountChildren) override
     {
-        if (!pcountChildren) return E_POINTER;
-        *pcountChildren = 0;
+        if (!pcountChildren || !tt_mem_writable(pcountChildren, sizeof(LONG))) return E_POINTER;
+        if (!tt_window_get(hwnd_)) { *pcountChildren = 0; return E_FAIL; }
+        *pcountChildren = (LONG)acc_direct_children(hwnd_).size();
         return S_OK;
     }
     HRESULT WINAPI get_accChild(AccVar_ varChildID, IDispatch_acc **ppdispChild) override
     {
-        if (!ppdispChild) return E_POINTER;
+        (void)varChildID;
+        if (!ppdispChild || !tt_mem_writable(ppdispChild, sizeof(void *))) return E_POINTER;
         *ppdispChild = nullptr;
-        if (is_self(varChildID)) return S_FALSE;
         return E_INVALIDARG_;
     }
     HRESULT WINAPI get_accName(AccVar_ varID, WCHAR **pszName) override
     {
-        if (!pszName) return E_POINTER;
+        if (!pszName || !tt_mem_writable(pszName, sizeof(void *))) return E_POINTER;
         *pszName = nullptr;
         if (!is_self(varID)) return E_INVALIDARG_;
         if (!tt_window_get(hwnd_)) return E_FAIL;
@@ -3470,7 +3605,13 @@ public:
         std::vector<WCHAR> buf((size_t)len + 1, 0);
         int got = pTxt ? pTxt(hwnd_, buf.data(), len + 1) : 0;
         if (got <= 0) return S_FALSE;
-        *pszName = acc_alloc_bstr(buf.data(), (UINT)got);
+        if (acc_is_accel_control(hwnd_)) {
+            std::vector<WCHAR> stripped;
+            acc_parse_accel(buf.data(), got, &stripped, nullptr);
+            *pszName = acc_alloc_bstr(stripped.data(), (UINT)stripped.size());
+        } else {
+            *pszName = acc_alloc_bstr(buf.data(), (UINT)got);
+        }
         return *pszName ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_accValue(AccVar_ varID, WCHAR **pszValue) override
@@ -3536,20 +3677,58 @@ public:
     }
     HRESULT WINAPI get_accKeyboardShortcut(AccVar_ varID, WCHAR **pszKeyboardShortcut) override
     {
-        if (!pszKeyboardShortcut) return E_POINTER;
+        if (!pszKeyboardShortcut || !tt_mem_writable(pszKeyboardShortcut, sizeof(void *))) return E_POINTER;
         *pszKeyboardShortcut = nullptr;
-        return is_self(varID) ? S_FALSE : E_INVALIDARG_;
+        if (!is_self(varID)) return E_INVALIDARG_;
+        if (!tt_window_get(hwnd_)) return E_FAIL;
+        if (!acc_is_accel_control(hwnd_)) return S_FALSE;
+        typedef int (WINAPI *gwtl_t)(HWND);
+        typedef int (WINAPI *gwt_t)(HWND, WCHAR *, int);
+        static void *s1_, *s2_;
+        auto pLen = (gwtl_t)tt_cached_builtin(&s1_, "user32", "GetWindowTextLengthW");
+        auto pTxt = (gwt_t)tt_cached_builtin(&s2_, "user32", "GetWindowTextW");
+        int len = pLen ? pLen(hwnd_) : 0;
+        if (len <= 0) return S_FALSE;
+        std::vector<WCHAR> buf((size_t)len + 1, 0);
+        int got = pTxt ? pTxt(hwnd_, buf.data(), len + 1) : 0;
+        if (got <= 0) return S_FALSE;
+        WCHAR accel = 0;
+        acc_parse_accel(buf.data(), got, nullptr, &accel);
+        if (!accel) return S_FALSE;
+        WCHAR out[6] = { 'A', 'l', 't', '+', accel, 0 };
+        *pszKeyboardShortcut = acc_alloc_bstr(out, 5);
+        return *pszKeyboardShortcut ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_accFocus(AccVar_ *pvarID) override
     {
-        if (!pvarID) return E_POINTER;
+        if (!pvarID || !tt_mem_writable(pvarID, sizeof *pvarID)) return E_POINTER;
         AccVar_ v = {};
         typedef HWND (WINAPI *gf_t)(void);
-        static void *slot_;
-        auto pFoc = (gf_t)tt_cached_builtin(&slot_, "user32", "GetFocus");
-        if (pFoc && pFoc() == hwnd_) { v.vt = VT_I4; v.lVal = CHILDID_SELF_; }
+        typedef BOOL (WINAPI *ic_t)(HWND, HWND);
+        static void *s1_, *s2_;
+        auto pFoc = (gf_t)tt_cached_builtin(&s1_, "user32", "GetFocus");
+        auto pIsChild = (ic_t)tt_cached_builtin(&s2_, "user32", "IsChild");
+        HWND foc = pFoc ? pFoc() : nullptr;
+        if (foc == hwnd_) {
+            v.vt = VT_I4;
+            v.lVal = CHILDID_SELF_;
+            memcpy(pvarID, &v, sizeof v);
+            return S_OK;
+        }
+        if (foc && pIsChild && pIsChild(hwnd_, foc)) {
+            void *disp = nullptr;
+            HRESULT hr = tt_AccessibleObjectFromWindow(foc, (DWORD)OBJID_WINDOW_, &IID_IDispatch_acc, &disp);
+            if (hr >= 0 && disp) {
+                v.vt = VT_DISPATCH;
+                v.pdispVal = disp;
+                memcpy(pvarID, &v, sizeof v);
+                return S_OK;
+            }
+            memcpy(pvarID, &v, sizeof v);
+            return hr < 0 ? hr : S_OK;
+        }
         memcpy(pvarID, &v, sizeof v);
-        return v.vt == VT_I4 ? S_OK : S_FALSE;
+        return S_OK;
     }
     HRESULT WINAPI get_accSelection(AccVar_ *pvarID) override
     {
@@ -3638,6 +3817,65 @@ HRESULT WINAPI AccOleWindowTearOff::GetWindow(HWND *phwnd)
     return S_OK;
 }
 
+HRESULT WINAPI AccEnumVariantTearOff::QueryInterface(const GUID &iid, void **out) { return owner->QueryInterface(iid, out); }
+ULONG WINAPI AccEnumVariantTearOff::AddRef() { return owner->AddRef(); }
+ULONG WINAPI AccEnumVariantTearOff::Release() { return owner->Release(); }
+HRESULT WINAPI AccEnumVariantTearOff::Next(ULONG celt, AccVar_ *rgVar, ULONG *pCeltFetched)
+{
+    if (!rgVar) return E_POINTER;
+    if (pCeltFetched && !tt_mem_writable(pCeltFetched, sizeof(ULONG))) return E_POINTER;
+    if (pCeltFetched) *pCeltFetched = 0;
+    if (celt == 0) return S_OK;
+    if (!tt_mem_writable(rgVar, sizeof(AccVar_))) return E_POINTER;
+    std::vector<HWND> kids = acc_direct_children(owner->hwnd());
+    ULONG fetched = 0;
+    ULONG &idx = owner->enum_idx();
+    while (fetched < celt && idx < (ULONG)kids.size()) {
+        if (!tt_mem_writable(&rgVar[fetched], sizeof(AccVar_))) {
+            if (pCeltFetched) *pCeltFetched = fetched;
+            return E_POINTER;
+        }
+        void *disp = nullptr;
+        HRESULT hr = tt_AccessibleObjectFromWindow(kids[idx], (DWORD)OBJID_WINDOW_, &IID_IDispatch_acc, &disp);
+        idx++;
+        if (hr < 0 || !disp) continue;
+        AccVar_ v = {};
+        v.vt = VT_DISPATCH;
+        v.pdispVal = disp;
+        memcpy(&rgVar[fetched], &v, sizeof v);
+        fetched++;
+    }
+    if (pCeltFetched) *pCeltFetched = fetched;
+    return fetched == celt ? S_OK : S_FALSE;
+}
+HRESULT WINAPI AccEnumVariantTearOff::Skip(ULONG celt)
+{
+    ULONG n = (ULONG)acc_direct_children(owner->hwnd()).size();
+    ULONG &idx = owner->enum_idx();
+    if (celt > n || idx > n - celt) {
+        idx = n;
+        return S_FALSE;
+    }
+    idx += celt;
+    return S_OK;
+}
+HRESULT WINAPI AccEnumVariantTearOff::Reset()
+{
+    owner->enum_idx() = 0;
+    return S_OK;
+}
+HRESULT WINAPI AccEnumVariantTearOff::Clone(IEnumVARIANT_acc **ppEnum)
+{
+    if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
+    *ppEnum = nullptr;
+    StdAccessible *c = new (std::nothrow) StdAccessible(owner->hwnd(), owner->objid());
+    if (!c) return E_OUTOFMEMORY;
+    c->enum_idx() = owner->enum_idx();
+    HRESULT hr = c->QueryInterface(IID_IEnumVARIANT_acc, (void **)ppEnum);
+    c->Release();
+    return hr;
+}
+
 }   /* namespace */
 
 static WINAPI void tt_GetOleaccVersionInfo(DWORD *pVer, DWORD *pBuild)
@@ -3650,20 +3888,22 @@ static WINAPI void tt_GetOleaccVersionInfo(DWORD *pVer, DWORD *pBuild)
 
 static WINAPI UINT tt_GetRoleTextA(DWORD lRole, LPSTR lpszRole, UINT cchRoleMax)
 {
-    if (lRole < 1 || lRole > 64) {
+    if (lRole > 64) {
         if (lpszRole && cchRoleMax > 0) lpszRole[0] = 0;
         return 0;
     }
-    return copy_ascii_to_a(k_role_texts[lRole - 1].a, lpszRole, cchRoleMax);
+    const AccTextEntry &e = lRole == 0 ? k_role_unknown : k_role_texts[lRole - 1];
+    return copy_ascii_to_a(e.a, lpszRole, cchRoleMax);
 }
 
 static WINAPI UINT tt_GetRoleTextW(DWORD lRole, LPWSTR lpszRole, UINT cchRoleMax)
 {
-    if (lRole < 1 || lRole > 64) {
+    if (lRole > 64) {
         if (lpszRole && cchRoleMax > 0) lpszRole[0] = 0;
         return 0;
     }
-    return copy_entry_to_w(k_role_texts[lRole - 1], lpszRole, cchRoleMax);
+    const AccTextEntry &e = lRole == 0 ? k_role_unknown : k_role_texts[lRole - 1];
+    return copy_entry_to_w(e, lpszRole, cchRoleMax);
 }
 
 static WINAPI UINT tt_GetStateTextA(DWORD lStateBit, LPSTR lpszStateBit, UINT cchStateBitMax)
@@ -3689,70 +3929,164 @@ static WINAPI UINT tt_GetStateTextW(DWORD lStateBit, LPWSTR lpszStateBit, UINT c
 static WINAPI LRESULT tt_LresultFromObject(const GUID *riid, WPARAM wParam, tt::IUnknown *punk)
 {
     (void)wParam;
-    if (!riid || !punk) return (LRESULT)E_INVALIDARG_;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID)) || !punk) return (LRESULT)E_INVALIDARG_;
     GUID iid = {};
     memcpy(&iid, riid, sizeof iid);
-    tt::IUnknown *qi_obj = nullptr;
-    HRESULT hr = punk->QueryInterface(iid, (void **)&qi_obj);
-    if (hr < 0 || !qi_obj) return (LRESULT)(hr < 0 ? hr : E_NOINTERFACE);
 
-    tt::IUnknown *evicted = nullptr;
-    LRESULT tok = 0;
+    typedef HRESULT (WINAPI *csh_t)(HANDLE, BOOL, IStream_acc **);
+    typedef HRESULT (WINAPI *cmi_t)(IStream_acc *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD);
+    static void *s_csh, *s_cmi;
+    auto pCsh = (csh_t)tt_cached_builtin(&s_csh, "ole32", "CreateStreamOnHGlobal");
+    auto pCmi = (cmi_t)tt_cached_builtin(&s_cmi, "ole32", "CoMarshalInterface");
+    if (!pCsh || !pCmi) return (LRESULT)E_FAIL;
+
+    IStream_acc *stm = nullptr;
+    HRESULT hr = pCsh(nullptr, TRUE, &stm);
+    if (hr < 0 || !stm) return (LRESULT)(hr < 0 ? hr : E_OUTOFMEMORY);
+
+    hr = pCmi(stm, &iid, punk, 0 /* MSHCTX_LOCAL */, nullptr, 0 /* MSHLFLAGS_NORMAL */);
+    if (hr < 0) {
+        stm->Release();
+        return (LRESULT)hr;
+    }
+
+    uint64_t end_pos = 0;
+    hr = stm->Seek(0, 1 /* STREAM_SEEK_CUR */, &end_pos);
+    if (hr < 0 || end_pos == 0 || end_pos > (1u << 20)) {
+        stm->Release();
+        return (LRESULT)(hr < 0 ? hr : E_FAIL);
+    }
+    std::vector<uint8_t> bytes((size_t)end_pos);
+    stm->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+    ULONG got = 0;
+    hr = stm->Read(bytes.data(), (ULONG)bytes.size(), &got);
+    stm->Release();
+    if (hr < 0 || got != bytes.size()) return (LRESULT)(hr < 0 ? hr : E_FAIL);
+
+    uint32_t tok = 0;
+    std::string dir = acc_lres_dir();
     pthread_mutex_lock(&acc_lres_lock);
-    if (acc_lres_table.size() >= 4096) {
-        evicted = acc_lres_table.front().obj;
-        acc_lres_table.erase(acc_lres_table.begin());
-    }
-    for (;;) {
+    if (acc_lres_next == 0) acc_lres_next = 0x00010001u | (((uint32_t)getpid() & 0x3FFFu) << 16);
+    for (int tries = 0; tries < 256; tries++) {
         uint32_t cand = acc_lres_next++;
-        if (acc_lres_next >= 0x7FFFFFFEu) acc_lres_next = 0x00010001u;
-        bool used = false;
-        for (const auto &e : acc_lres_table) if (e.token == (LRESULT)cand) { used = true; break; }
-        if (!used) { tok = (LRESULT)cand; break; }
+        if (acc_lres_next >= 0x7FFFFFFEu || acc_lres_next < 0x00010001u) acc_lres_next = 0x00010001u;
+        cand &= 0x7FFFFFFFu;
+        if (cand < 0x00010001u) cand += 0x00010001u;
+        if (!dir.empty()) {
+            std::string p = acc_lres_file_path(dir, cand);
+            int fd = open(p.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd >= 0) {
+                size_t off = 0;
+                bool ok = true;
+                while (off < bytes.size()) {
+                    ssize_t w = write(fd, bytes.data() + off, bytes.size() - off);
+                    if (w < 0) { if (errno == EINTR) continue; ok = false; break; }
+                    off += (size_t)w;
+                }
+                close(fd);
+                if (ok) { tok = cand; break; }
+                unlink(p.c_str());
+            } else if (errno != EEXIST) {
+                dir.clear();
+            }
+        }
+        if (dir.empty()) {
+            bool used = false;
+            for (const auto &e : acc_lres_table) if (e.token == (LRESULT)cand) { used = true; break; }
+            if (!used) {
+                if (acc_lres_table.size() >= 4096) acc_lres_table.erase(acc_lres_table.begin());
+                acc_lres_table.push_back({ (LRESULT)cand, std::move(bytes) });
+                tok = cand;
+                break;
+            }
+        }
     }
-    acc_lres_table.push_back({ tok, qi_obj });
     pthread_mutex_unlock(&acc_lres_lock);
-    if (evicted) evicted->Release();
-    return tok;
+    return tok ? (LRESULT)tok : (LRESULT)E_FAIL;
 }
 
 static WINAPI HRESULT tt_ObjectFromLresult(LRESULT lResult, const GUID *riid, WPARAM wParam, void **ppvObject)
 {
     (void)wParam;
-    if (!ppvObject) return E_INVALIDARG_;
+    if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(void *))) return E_INVALIDARG_;
     *ppvObject = nullptr;
-    if (!riid) return E_INVALIDARG_;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
     if (lResult < 0) return (HRESULT)lResult;
-    if (lResult == 0) return E_FAIL;
+    if (lResult == 0 || lResult > 0x7FFFFFFFL) return E_FAIL;
 
-    tt::IUnknown *obj = nullptr;
+    std::vector<uint8_t> bytes;
+    bool found = false;
     pthread_mutex_lock(&acc_lres_lock);
     for (auto it = acc_lres_table.begin(); it != acc_lres_table.end(); ++it) {
         if (it->token == lResult) {
-            obj = it->obj;
+            bytes = std::move(it->data);
             acc_lres_table.erase(it);
+            found = true;
             break;
         }
     }
     pthread_mutex_unlock(&acc_lres_lock);
-    if (!obj) return E_FAIL;
 
-    GUID iid = {};
-    memcpy(&iid, riid, sizeof iid);
-    HRESULT hr = obj->QueryInterface(iid, ppvObject);
-    obj->Release();
+    if (!found) {
+        std::string dir = acc_lres_dir();
+        if (!dir.empty()) {
+            std::string p = acc_lres_file_path(dir, (uint32_t)lResult);
+            int fd = open(p.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            if (fd >= 0) {
+                unlink(p.c_str());
+                struct stat st = {};
+                if (fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size <= (1 << 20)) {
+                    bytes.resize((size_t)st.st_size);
+                    size_t off = 0;
+                    while (off < bytes.size()) {
+                        ssize_t r = read(fd, bytes.data() + off, bytes.size() - off);
+                        if (r < 0) { if (errno == EINTR) continue; break; }
+                        if (r == 0) break;
+                        off += (size_t)r;
+                    }
+                    if (off == bytes.size()) found = true;
+                }
+                close(fd);
+            }
+        }
+    }
+    if (!found || bytes.empty()) return E_FAIL;
+
+    typedef HRESULT (WINAPI *csh_t)(HANDLE, BOOL, IStream_acc **);
+    typedef HRESULT (WINAPI *cui_t)(IStream_acc *, const GUID *, void **);
+    static void *s_csh, *s_cui;
+    auto pCsh = (csh_t)tt_cached_builtin(&s_csh, "ole32", "CreateStreamOnHGlobal");
+    auto pCui = (cui_t)tt_cached_builtin(&s_cui, "ole32", "CoUnmarshalInterface");
+    if (!pCsh || !pCui) return E_FAIL;
+
+    IStream_acc *stm = nullptr;
+    HRESULT hr = pCsh(nullptr, TRUE, &stm);
+    if (hr < 0 || !stm) return hr < 0 ? hr : E_OUTOFMEMORY;
+
+    ULONG written = 0;
+    hr = stm->Write(bytes.data(), (ULONG)bytes.size(), &written);
+    if (hr >= 0 && written == bytes.size()) {
+        stm->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+        GUID iid = {};
+        memcpy(&iid, riid, sizeof iid);
+        hr = pCui(stm, &iid, ppvObject);
+    } else if (hr >= 0) {
+        hr = E_FAIL;
+    }
+    stm->Release();
     return hr;
 }
 
 static WINAPI HRESULT tt_CreateStdAccessibleObject(HWND hwnd, LONG idObject, const GUID *riid, void **ppvObject)
 {
-    if (!ppvObject) return E_INVALIDARG_;
+    if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(void *))) return E_INVALIDARG_;
     *ppvObject = nullptr;
-    if (!riid) return E_INVALIDARG_;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
     if (!hwnd || !tt_window_get(hwnd)) return E_FAIL;
     GUID iid = {};
     memcpy(&iid, riid, sizeof iid);
-    StdAccessible *acc = new StdAccessible(hwnd, idObject);
+    StdAccessible *acc = new (std::nothrow) StdAccessible(hwnd, idObject);
+    if (!acc) return E_OUTOFMEMORY;
     HRESULT hr = acc->QueryInterface(iid, ppvObject);
     acc->Release();
     return hr;
@@ -3760,9 +4094,9 @@ static WINAPI HRESULT tt_CreateStdAccessibleObject(HWND hwnd, LONG idObject, con
 
 static WINAPI HRESULT tt_AccessibleObjectFromWindow(HWND hwnd, DWORD dwId, const GUID *riid, void **ppvObject)
 {
-    if (!ppvObject) return E_INVALIDARG_;
+    if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(void *))) return E_INVALIDARG_;
     *ppvObject = nullptr;
-    if (!riid) return E_INVALIDARG_;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
     if (!hwnd || !tt_window_get(hwnd)) return E_FAIL;
 
     typedef LRESULT (WINAPI *smto_t)(HWND, UINT, WPARAM, LPARAM, UINT, UINT, DWORD_PTR *);
@@ -3770,7 +4104,7 @@ static WINAPI HRESULT tt_AccessibleObjectFromWindow(HWND hwnd, DWORD dwId, const
     auto pSmto = (smto_t)tt_cached_builtin(&slot_, "user32", "SendMessageTimeoutW");
     if (pSmto) {
         DWORD_PTR lres = 0;
-        if (pSmto(hwnd, 0x003Du /* WM_GETOBJECT */, 0, (LPARAM)(LONG)dwId, 0x2u /* SMTO_ABORTIFHUNG */, 1000, &lres)) {
+        if (pSmto(hwnd, 0x003Du /* WM_GETOBJECT */, (WPARAM)0xFFFFFFFFu, (LPARAM)(DWORD)dwId, 0x2u /* SMTO_ABORTIFHUNG */, 1000, &lres)) {
             LRESULT lr = (LRESULT)lres;
             if (lr > 0) return tt_ObjectFromLresult(lr, riid, 0, ppvObject);
             if (lr < 0) return (HRESULT)lr;

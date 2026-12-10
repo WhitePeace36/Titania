@@ -1829,7 +1829,7 @@ struct ID3DRMMeshBuilder3 : ID3DRMObject {
 
 class D3DRMMeshBuilder final {
 public:
-    ObjState st_{"MeshBuilder"};
+    ObjState st_{"Builder"};
     struct RefBox {
         std::atomic<LONG> refs{1};
         tt::IUnknown *obj;
@@ -2946,6 +2946,7 @@ public:
     }
     HRESULT add_child(tt::IUnknown *child_u)
     {
+        if (!child_u) return D3DRMERR_BADOBJECT_;
         tt::ScopedLock l(g_d3drm_lock);
         if (st_.ref.load(std::memory_order_acquire) <= 0) return D3DRMERR_BADVALUE_;
         D3DRMFrame *c = from_unknown_locked(child_u);
@@ -2967,6 +2968,7 @@ public:
     }
     HRESULT del_child(tt::IUnknown *child_u)
     {
+        if (!child_u) return D3DRMERR_BADOBJECT_;
         D3DRMFrame *c = nullptr;
         {
             tt::ScopedLock l(g_d3drm_lock);
@@ -2985,7 +2987,7 @@ public:
     }
     HRESULT add_light(ID3DRMLight *lt)
     {
-        if (!lt) return D3DRMERR_BADVALUE_;
+        if (!lt) return D3DRMERR_BADOBJECT_;
         ComBox<ID3DRMLight> box = retain_com(lt);
         if (!box) return E_OUTOFMEMORY;
         tt::ScopedLock l(st_.mu);
@@ -2996,7 +2998,7 @@ public:
     }
     HRESULT del_light(ID3DRMLight *lt)
     {
-        if (!lt) return D3DRMERR_BADVALUE_;
+        if (!lt) return D3DRMERR_BADOBJECT_;
         ComBox<ID3DRMLight> drop;
         {
             tt::ScopedLock l(st_.mu);
@@ -3009,7 +3011,7 @@ public:
     }
     HRESULT add_visual(tt::IUnknown *vis)
     {
-        if (!vis) return D3DRMERR_BADVALUE_;
+        if (!vis) return D3DRMERR_BADOBJECT_;
         ComBox<tt::IUnknown> box = retain_com(vis);
         if (!box) return E_OUTOFMEMORY;
         tt::ScopedLock l(st_.mu);
@@ -3020,7 +3022,7 @@ public:
     }
     HRESULT del_visual(tt::IUnknown *vis)
     {
-        if (!vis) return D3DRMERR_BADVALUE_;
+        if (!vis) return D3DRMERR_BADOBJECT_;
         ComBox<tt::IUnknown> drop;
         {
             tt::ScopedLock l(st_.mu);
@@ -3096,7 +3098,7 @@ public:
     }
     HRESULT get_parent(tt::IUnknown **out, bool v3)
     {
-        if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+        if (!probe_out_ptr((void **)out)) return D3DRMERR_BADVALUE_;
         tt::ScopedLock l(g_d3drm_lock);
         if (!parent_ || !parent_->st_.try_addref()) { *out = nullptr; return D3DRM_OK_; }
         *out = v3 ? static_cast<tt::IUnknown *>(&parent_->i3) : static_cast<tt::IUnknown *>(&parent_->i2);
@@ -3104,7 +3106,7 @@ public:
     }
     HRESULT get_scene(tt::IUnknown **out, bool v3)
     {
-        if (!probe_out_ptr((void **)out)) return E_INVALIDARG;
+        if (!probe_out_ptr((void **)out)) return D3DRMERR_BADVALUE_;
         tt::ScopedLock l(g_d3drm_lock);
         D3DRMFrame *cur = this;
         while (cur->parent_) cur = cur->parent_;
@@ -3848,10 +3850,10 @@ public:
 
     HRESULT init_impl(tt::IUnknown *dev, tt::IUnknown *cam, DWORD x, DWORD y, DWORD w, DWORD h)
     {
-        if (!dev || !cam || !w || !h) return D3DRMERR_BADVALUE_;
-        ComBox<tt::IUnknown> nd = retain_com(dev), nc = retain_com(cam), od, oc;
-        if (!nd || !nc) return E_OUTOFMEMORY;
-        { tt::ScopedLock l(st_.mu); od = std::move(device_); oc = std::move(camera_); device_ = std::move(nd); camera_ = std::move(nc); x_ = (LONG)x; y_ = (LONG)y; w_ = w; h_ = h; }
+        if (!dev || !cam) return D3DRMERR_BADOBJECT_;
+        ComBox<tt::IUnknown> nc = retain_com(cam), nd, od, oc;
+        if (!nc) return E_OUTOFMEMORY;
+        bool attached_dev = false;
         {
             tt::ScopedLock l(g_d3drm_lock);
             if (dev_obj_) {
@@ -3864,9 +3866,44 @@ public:
                 if (d) {
                     dev_obj_ = d;
                     d->viewports_.push_back(this);
+                    attached_dev = true;
                 }
             }
         }
+        if (!attached_dev) {
+            nd = retain_com(dev);
+            if (!nd) return E_OUTOFMEMORY;
+        }
+        { tt::ScopedLock l(st_.mu); od = std::move(device_); oc = std::move(camera_); device_ = std::move(nd); camera_ = std::move(nc); x_ = (LONG)x; y_ = (LONG)y; w_ = w; h_ = h; }
+        return D3DRM_OK_;
+    }
+    HRESULT get_device_impl(tt::IUnknown **out)
+    {
+        if (!probe_out_ptr((void **)out)) return D3DRMERR_BADVALUE_;
+        *out = nullptr;
+        {
+            tt::ScopedLock l(g_d3drm_lock);
+            if (dev_obj_ && dev_obj_->st_.try_addref()) {
+                *out = &dev_obj_->i3;
+                return D3DRM_OK_;
+            }
+        }
+        ComBox<tt::IUnknown> cur;
+        { tt::ScopedLock l(st_.mu); cur = device_; }
+        if (cur) { cur->ptr->AddRef(); *out = cur->ptr; }
+        return D3DRM_OK_;
+    }
+    HRESULT get_camera_impl(tt::IUnknown **out, bool v3)
+    {
+        if (!probe_out_ptr((void **)out)) return D3DRMERR_BADVALUE_;
+        *out = nullptr;
+        ComBox<tt::IUnknown> cur;
+        { tt::ScopedLock l(st_.mu); cur = camera_; }
+        if (!cur) return D3DRM_OK_;
+        if (cur->ptr->QueryInterface(v3 ? IID_IDirect3DRMFrame3_ : IID_IDirect3DRMFrame_, (void **)out) == D3DRM_OK_ && *out)
+            return D3DRM_OK_;
+        cur->ptr->AddRef();
+        *out = cur->ptr;
         return D3DRM_OK_;
     }
 
@@ -3884,7 +3921,7 @@ public:
         HRESULT WINAPI SetBack(D3DVALUE val) override { if (!(val > 0.0f)) return D3DRMERR_BADVALUE_; tt::ScopedLock l(v->st_.mu); v->back_ = val; return D3DRM_OK_; }
         HRESULT WINAPI SetField(D3DVALUE val) override { if (!(val > 0.0f)) return D3DRMERR_BADVALUE_; tt::ScopedLock l(v->st_.mu); v->left_ = -val; v->right_ = val; v->bottom_ = -val; v->top_ = val; return D3DRM_OK_; }
         HRESULT WINAPI SetUniformScaling(BOOL u) override { tt::ScopedLock l(v->st_.mu); v->uniform_ = u ? TRUE : FALSE; return D3DRM_OK_; }
-        HRESULT WINAPI SetCamera(tt::IUnknown *c) override { if (!c) return D3DRMERR_BADVALUE_; ComBox<tt::IUnknown> n = retain_com(c), o; if (!n) return E_OUTOFMEMORY; { tt::ScopedLock l(v->st_.mu); o = std::move(v->camera_); v->camera_ = std::move(n); } return D3DRM_OK_; }
+        HRESULT WINAPI SetCamera(tt::IUnknown *c) override { if (!c) return D3DRMERR_BADOBJECT_; ComBox<tt::IUnknown> n = retain_com(c), o; if (!n) return E_OUTOFMEMORY; { tt::ScopedLock l(v->st_.mu); o = std::move(v->camera_); v->camera_ = std::move(n); } return D3DRM_OK_; }
         HRESULT WINAPI SetProjection(DWORD p) override { if (p > 3) return D3DRMERR_BADVALUE_; tt::ScopedLock l(v->st_.mu); v->proj_ = p; return D3DRM_OK_; }
         HRESULT WINAPI Transform(D3DRMVECTOR4D_ *d, D3DVECTOR_ *s) override
         {
@@ -3904,8 +3941,8 @@ public:
         HRESULT WINAPI Configure(LONG x, LONG y, DWORD w, DWORD h) override { if (!w || !h) return D3DRMERR_BADVALUE_; tt::ScopedLock l(v->st_.mu); v->x_ = x; v->y_ = y; v->w_ = w; v->h_ = h; return D3DRM_OK_; }
         HRESULT WINAPI ForceUpdate(DWORD, DWORD, DWORD, DWORD) override { return D3DRM_OK_; }
         HRESULT WINAPI SetPlane(D3DVALUE lf, D3DVALUE rt, D3DVALUE bt, D3DVALUE tp) override { tt::ScopedLock l(v->st_.mu); v->left_ = lf; v->right_ = rt; v->bottom_ = bt; v->top_ = tp; return D3DRM_OK_; }
-        HRESULT WINAPI GetCamera(tt::IUnknown **out) override { if (!probe_out_ptr((void **)out)) return E_INVALIDARG; *out = nullptr; ComBox<tt::IUnknown> cur; { tt::ScopedLock l(v->st_.mu); cur = v->camera_; } if (cur) { cur->ptr->AddRef(); *out = cur->ptr; } return D3DRM_OK_; }
-        HRESULT WINAPI GetDevice(tt::IUnknown **out) override { if (!probe_out_ptr((void **)out)) return E_INVALIDARG; *out = nullptr; ComBox<tt::IUnknown> cur; { tt::ScopedLock l(v->st_.mu); cur = v->device_; } if (cur) { cur->ptr->AddRef(); *out = cur->ptr; } return D3DRM_OK_; }
+        HRESULT WINAPI GetCamera(tt::IUnknown **out) override { return v->get_camera_impl(out, false); }
+        HRESULT WINAPI GetDevice(tt::IUnknown **out) override { return v->get_device_impl(out); }
         HRESULT WINAPI GetPlane(D3DVALUE *lf, D3DVALUE *rt, D3DVALUE *bt, D3DVALUE *tp) override
         {
             if ((lf && !tt_mem_writable(lf, 4)) || (rt && !tt_mem_writable(rt, 4)) || (bt && !tt_mem_writable(bt, 4)) || (tp && !tt_mem_writable(tp, 4))) return E_INVALIDARG;
@@ -3945,8 +3982,8 @@ public:
         HRESULT WINAPI Configure(LONG x, LONG y, DWORD w, DWORD h) override { return v->i1.Configure(x, y, w, h); }
         HRESULT WINAPI ForceUpdate(DWORD a, DWORD b, DWORD c, DWORD d) override { return v->i1.ForceUpdate(a, b, c, d); }
         HRESULT WINAPI SetPlane(D3DVALUE a, D3DVALUE b, D3DVALUE c, D3DVALUE d) override { return v->i1.SetPlane(a, b, c, d); }
-        HRESULT WINAPI GetCamera(tt::IUnknown **out) override { return v->i1.GetCamera(out); }
-        HRESULT WINAPI GetDevice(tt::IUnknown **out) override { return v->i1.GetDevice(out); }
+        HRESULT WINAPI GetCamera(tt::IUnknown **out) override { return v->get_camera_impl(out, true); }
+        HRESULT WINAPI GetDevice(tt::IUnknown **out) override { return v->get_device_impl(out); }
         HRESULT WINAPI GetPlane(D3DVALUE *a, D3DVALUE *b, D3DVALUE *c, D3DVALUE *d) override { return v->i1.GetPlane(a, b, c, d); }
         HRESULT WINAPI Pick(LONG x, LONG y, ID3DRMArray **out) override { return v->i1.Pick(x, y, out); }
         BOOL WINAPI GetUniformScaling() override { return v->i1.GetUniformScaling(); }
@@ -4541,9 +4578,9 @@ public:
 
     HRESULT create_object(const GUID &clsid, tt::IUnknown *outer, const GUID &iid, void **out)
     {
-        if (!probe_out_ptr(out)) return E_POINTER;
+        if (!probe_out_ptr(out)) return D3DRMERR_BADVALUE_;
         *out = nullptr;
-        if (!probe_read_guid(&clsid) || !probe_read_guid(&iid)) return E_INVALIDARG;
+        if (!probe_read_guid(&clsid) || !probe_read_guid(&iid)) return D3DRMERR_BADVALUE_;
         if (outer) return CLASS_E_NOAGGREGATION;
         if (guid_eq(clsid, CLSID_CDirect3DRMDevice_)) {
             auto *o = new D3DRMDevice();
@@ -4623,7 +4660,7 @@ public:
             o->Release();
             return hr;
         }
-        return D3DRMERR_BADOBJECT_;
+        return (HRESULT)0x80040110u /* CLASSFACTORY_E_FIRST */;
     }
 
     HRESULT create_frame(tt::IUnknown *parent, void **out, bool v3)
@@ -4710,9 +4747,10 @@ public:
     }
     HRESULT create_viewport(tt::IUnknown *dev, tt::IUnknown *cam, DWORD x, DWORD y, DWORD w, DWORD h, void **out, bool v2)
     {
-        if (!probe_out_ptr(out)) return E_INVALIDARG;
+        if (!probe_out_ptr(out)) return D3DRMERR_BADVALUE_;
         *out = nullptr;
-        auto *vp = new D3DRMViewport();
+        auto *vp = new (std::nothrow) D3DRMViewport();
+        if (!vp) return E_OUTOFMEMORY;
         HRESULT hr = vp->init_impl(dev, cam, x, y, w, h);
         if (hr != D3DRM_OK_) { vp->release(); return hr; }
         *out = v2 ? (void *)&vp->i2 : (void *)&vp->i1;
