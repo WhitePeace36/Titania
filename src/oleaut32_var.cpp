@@ -2808,7 +2808,10 @@ static HRESULT var_bit_op(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *pvarRe
     hr = variant_resolve(pvarRight, &r, op == BIT_IMP);
     if (hr < 0) { tt_VariantClear(&l); return hr; }
 
-    if ((l.vt == VT_I8 && r.vt == VT_INT) || (l.vt == VT_INT && r.vt == VT_I8)) return DISP_E_BADVARTYPE;   /* as Windows */
+    if ((l.vt == VT_I8 && r.vt == VT_INT) || (l.vt == VT_INT && r.vt == VT_I8)) {
+        tt_VariantClear(&l); tt_VariantClear(&r);
+        return DISP_E_BADVARTYPE;   /* as Windows */
+    }
 
     VARIANT res; tt_VariantInit(&res);
     bool lnull = (l.vt == VT_NULL), rnull = (r.vt == VT_NULL);
@@ -2834,7 +2837,7 @@ static HRESULT var_bit_op(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *pvarRe
             if (op == BIT_AND && ov == 0) {
                 int_op_store(&res, type, 0);
             } else if ((op == BIT_OR && ov == -1) || (op == BIT_IMP && ((!lnull && ov == 0) || (lnull && ov == -1)))) {
-                int_op_store(&res, type, -1);
+                int_op_store(&res, type, type == VT_UI1 ? 0xFF : -1);
             } else {
                 res.vt = VT_NULL;
             }

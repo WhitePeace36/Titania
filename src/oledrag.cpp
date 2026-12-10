@@ -454,7 +454,7 @@ HRESULT local_drag(IDataObject_ *data, IDropSource_ *source, DWORD ok, DWORD *ef
             if (cur && eff) {
                 DWORD e = ok;
                 HRESULT dhr = cur->Drop(data, keys, pl, &e);
-                eff = e;
+                eff = FAILED(dhr) ? 0 : e;
                 result = FAILED(dhr) ? dhr : DRAGDROP_S_DROP;
             } else {
                 if (cur) cur->DragLeave();

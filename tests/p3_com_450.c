@@ -455,6 +455,53 @@ static void test_rpcrt4(HMODULE rpc)
     }
 }
 
+/* Mock IDataObject for H4 DataCache OnRun/Load/OnStop DAdvise/DUnadvise accounting */
+typedef struct {
+    const IDataObjectVtbl *lpVtbl;
+    LONG refs;
+    int advise_cnt;
+    int unadvise_cnt;
+    DWORD next_conn;
+} MockAdviseDataObj;
+static HRESULT WINAPI mado_qi(IDataObject *iface, REFIID riid, void **ppv)
+{
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IDataObject)) {
+        iface->lpVtbl->AddRef(iface);
+        *ppv = iface;
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI mado_addref(IDataObject *iface) { return (ULONG)InterlockedIncrement(&((MockAdviseDataObj *)iface)->refs); }
+static ULONG WINAPI mado_release(IDataObject *iface) { return (ULONG)InterlockedDecrement(&((MockAdviseDataObj *)iface)->refs); }
+static HRESULT WINAPI mado_getdata(IDataObject *i, FORMATETC *f, STGMEDIUM *m) { (void)i; (void)f; (void)m; return E_NOTIMPL; }
+static HRESULT WINAPI mado_getdatahere(IDataObject *i, FORMATETC *f, STGMEDIUM *m) { (void)i; (void)f; (void)m; return E_NOTIMPL; }
+static HRESULT WINAPI mado_querygetdata(IDataObject *i, FORMATETC *f) { (void)i; (void)f; return E_NOTIMPL; }
+static HRESULT WINAPI mado_canon(IDataObject *i, FORMATETC *f, FORMATETC *o) { (void)i; (void)f; (void)o; return E_NOTIMPL; }
+static HRESULT WINAPI mado_setdata(IDataObject *i, FORMATETC *f, STGMEDIUM *m, BOOL r) { (void)i; (void)f; (void)m; (void)r; return E_NOTIMPL; }
+static HRESULT WINAPI mado_enumfmt(IDataObject *i, DWORD d, IEnumFORMATETC **e) { (void)i; (void)d; (void)e; return E_NOTIMPL; }
+static HRESULT WINAPI mado_dadvise(IDataObject *iface, FORMATETC *f, DWORD advf, IAdviseSink *sink, DWORD *conn)
+{
+    MockAdviseDataObj *m = (MockAdviseDataObj *)iface;
+    (void)f; (void)advf; (void)sink;
+    m->advise_cnt++;
+    if (conn) *conn = ++m->next_conn;
+    return S_OK;
+}
+static HRESULT WINAPI mado_dunadvise(IDataObject *iface, DWORD conn)
+{
+    MockAdviseDataObj *m = (MockAdviseDataObj *)iface;
+    if (conn) m->unadvise_cnt++;
+    return S_OK;
+}
+static HRESULT WINAPI mado_enumadv(IDataObject *i, IEnumSTATDATA **e) { (void)i; (void)e; return E_NOTIMPL; }
+static const IDataObjectVtbl g_mado_vtbl = {
+    mado_qi, mado_addref, mado_release,
+    mado_getdata, mado_getdatahere, mado_querygetdata, mado_canon, mado_setdata, mado_enumfmt,
+    mado_dadvise, mado_dunadvise, mado_enumadv
+};
+
 /* ---- Test 2: ole32 REAL-Wine APIs ---- */
 static void test_ole32(HMODULE ole)
 {
@@ -717,6 +764,72 @@ static void test_ole32(HMODULE ole)
                         dps->lpVtbl->Release(dps);
                     }
                     dstg->lpVtbl->Release(dstg);
+                }
+            }
+            /* H4 + M4: DataCache::Load DUnadvise + re-advise, undersized TYMED_MFPICT safety, and Save(fSameAsLoad=FALSE) */
+            {
+                IOleCache2 *dc = NULL;
+                if (pCDC(NULL, &GUID_NULL, &IID_IOleCache2, (void **)&dc) == S_OK && dc) {
+                    IOleCacheControl *occ = NULL;
+                    IPersistStorage *ps = NULL;
+                    IDataObject *dobj = NULL;
+                    dc->lpVtbl->QueryInterface(dc, &IID_IOleCacheControl, (void **)&occ);
+                    dc->lpVtbl->QueryInterface(dc, &IID_IPersistStorage, (void **)&ps);
+                    dc->lpVtbl->QueryInterface(dc, &IID_IDataObject, (void **)&dobj);
+                    CHECK(occ && ps && dobj, "DataCache QI OCC/PS/DO failed");
+                    if (occ && ps && dobj) {
+                        FORMATETC fe_txt = { CF_TEXT, NULL, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+                        DWORD c1 = 0;
+                        CHECK(dc->lpVtbl->Cache(dc, &fe_txt, 0, &c1) >= 0, "DataCache H4 Cache failed");
+                        HGLOBAL h1 = GlobalAlloc(GHND, 16);
+                        strcpy((char *)GlobalLock(h1), "orig_data");
+                        GlobalUnlock(h1);
+                        STGMEDIUM m1 = {0}; m1.tymed = TYMED_HGLOBAL; m1.hGlobal = h1;
+                        CHECK(dc->lpVtbl->SetData(dc, &fe_txt, &m1, TRUE) == S_OK, "DataCache H4 SetData failed");
+
+                        /* Save(stgA, TRUE) -> clean; Save(stgB, FALSE) -> does not break stgA reload; stays dirty after SetData */
+                        IStorage *stgA = NULL, *stgB = NULL;
+                        if (StgCreateDocfile(NULL, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE | STGM_DELETEONRELEASE, 0, &stgA) == S_OK &&
+                            StgCreateDocfile(NULL, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE | STGM_DELETEONRELEASE, 0, &stgB) == S_OK) {
+                            CHECK(ps->lpVtbl->Save(ps, stgA, TRUE) == S_OK, "DataCache Save(stgA, TRUE) failed");
+                            CHECK(ps->lpVtbl->IsDirty(ps) == S_FALSE, "DataCache IsDirty after Save(TRUE) expected S_FALSE");
+                            CHECK(ps->lpVtbl->SaveCompleted(ps, stgA) == S_OK, "DataCache SaveCompleted(stgA) failed");
+
+                            /* Modify cache (now dirty), Save(stgB, FALSE) must keep IsDirty == S_OK (M4) */
+                            HGLOBAL h2 = GlobalAlloc(GHND, 16);
+                            strcpy((char *)GlobalLock(h2), "dirty_data");
+                            GlobalUnlock(h2);
+                            STGMEDIUM m2 = {0}; m2.tymed = TYMED_HGLOBAL; m2.hGlobal = h2;
+                            CHECK(dc->lpVtbl->SetData(dc, &fe_txt, &m2, TRUE) == S_OK, "DataCache M4 SetData 2 failed");
+                            CHECK(ps->lpVtbl->Save(ps, stgB, FALSE) == S_OK, "DataCache Save(stgB, FALSE) failed");
+                            CHECK(ps->lpVtbl->IsDirty(ps) == S_OK, "DataCache IsDirty after Save(FALSE) expected S_OK (M4)");
+
+                            /* H4.1: OnRun -> Load(stgA) must DUnadvise old connection and re-advise loaded slot; OnStop cleans up all */
+                            MockAdviseDataObj mock = { &g_mado_vtbl, 1, 0, 0, 0 };
+                            CHECK(occ->lpVtbl->OnRun(occ, (IDataObject *)&mock) == S_OK, "DataCache OnRun failed");
+                            CHECK(mock.advise_cnt == 1 && mock.unadvise_cnt == 0, "DataCache OnRun advise mismatch (%d/%d)", mock.advise_cnt, mock.unadvise_cnt);
+                            CHECK(ps->lpVtbl->Load(ps, stgA) == S_OK, "DataCache Load(stgA) while running failed");
+                            CHECK(mock.unadvise_cnt == 1 && mock.advise_cnt == 2, "DataCache Load must DUnadvise old & re-advise (%d/%d)", mock.advise_cnt, mock.unadvise_cnt);
+                            CHECK(occ->lpVtbl->OnStop(occ) == S_OK, "DataCache OnStop failed");
+                            CHECK(mock.unadvise_cnt == 2 && mock.refs == 1, "DataCache OnStop balance (%d/%ld)", mock.unadvise_cnt, (long)mock.refs);
+
+                            /* H4.4: Undersized TYMED_MFPICT HGLOBAL (< sizeof(METAFILEPICT)) must not OOB read */
+                            FORMATETC fe_mf = { CF_METAFILEPICT, NULL, DVASPECT_ICON, -1, TYMED_MFPICT };
+                            DWORD cmf = 0;
+                            CHECK(dc->lpVtbl->Cache(dc, &fe_mf, 0, &cmf) >= 0, "DataCache Cache MFPICT failed");
+                            HGLOBAL tiny = GlobalAlloc(GHND, 4);
+                            STGMEDIUM mmf = {0}; mmf.tymed = TYMED_MFPICT; mmf.hMetaFilePict = tiny;
+                            CHECK(dc->lpVtbl->SetData(dc, &fe_mf, &mmf, TRUE) == S_OK, "DataCache SetData tiny MFPICT failed");
+                            CHECK(ps->lpVtbl->Save(ps, stgB, FALSE) == S_OK, "DataCache Save tiny MFPICT failed");
+                            CHECK(dc->lpVtbl->Uncache(dc, cmf) == S_OK, "DataCache Uncache tiny MFPICT failed");
+                        }
+                        if (stgA) stgA->lpVtbl->Release(stgA);
+                        if (stgB) stgB->lpVtbl->Release(stgB);
+                    }
+                    if (dobj) dobj->lpVtbl->Release(dobj);
+                    if (ps) ps->lpVtbl->Release(ps);
+                    if (occ) occ->lpVtbl->Release(occ);
+                    dc->lpVtbl->Release(dc);
                 }
             }
             IOleObject *oo = NULL;

@@ -1400,6 +1400,17 @@ static void test_stddispatch_agg(void)
     }
 
     ITypeInfo_Release(dti);
+
+    /* L4: VarImp(VT_UI1(0), VT_NULL) -> VT_UI1(0xFF), not VT_I2(-1) */
+    {
+        VARIANT l, r, res;
+        VariantInit(&l); VariantInit(&r); VariantInit(&res);
+        V_VT(&l) = VT_UI1; V_UI1(&l) = 0;
+        V_VT(&r) = VT_NULL;
+        CHECK(VarImp(&l, &r, &res) == S_OK && V_VT(&res) == VT_UI1 && V_UI1(&res) == 0xFF,
+              "L4 VarImp(VT_UI1(0), VT_NULL) -> vt=%u val=%u", V_VT(&res), V_UI1(&res));
+        VariantClear(&res);
+    }
 }
 
 int main(void)

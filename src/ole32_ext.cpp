@@ -337,11 +337,13 @@ inline void release_med_full(STGMEDIUM_ &m)
     if (!m.tymed) return;
     if (!m.pUnkForRelease && m.tymed == 32 /* TYMED_MFPICT */) {
         if (m.u.hMetaFilePict) {
-            METAFILEPICT_ *mp = (METAFILEPICT_ *)api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(m.u.hMetaFilePict);
-            if (mp) {
-                HANDLE hm = mp->hMF;
-                api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(m.u.hMetaFilePict);
-                if (hm) api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteMetaFile")(hm);
+            if (api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(m.u.hMetaFilePict) >= sizeof(METAFILEPICT_)) {
+                METAFILEPICT_ *mp = (METAFILEPICT_ *)api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(m.u.hMetaFilePict);
+                if (mp) {
+                    HANDLE hm = mp->hMF;
+                    api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(m.u.hMetaFilePict);
+                    if (hm) api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteMetaFile")(hm);
+                }
             }
             api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(m.u.hMetaFilePict);
         }
@@ -861,7 +863,7 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
     DataCacheSink sink_;
     GUID clsid_;
     IStorage *stg_ = nullptr;
-    IDataObject_ *running_data_ = nullptr;
+    UnkBox *running_data_ = nullptr;
     DWORD next_conn_ = 1;
     bool dirty_ = false;
     std::vector<CacheSlot> slots_;
@@ -991,7 +993,8 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
     static SIZE_ extent_of_med(const STGMEDIUM_ &med)
     {
         SIZE_ sz = { 0, 0 };
-        if (med.tymed == 32 /* TYMED_MFPICT */ && med.u.hMetaFilePict) {
+        if (med.tymed == 32 /* TYMED_MFPICT */ && med.u.hMetaFilePict &&
+            api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(med.u.hMetaFilePict) >= sizeof(METAFILEPICT_dc)) {
             void *p = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(med.u.hMetaFilePict);
             if (p) {
                 METAFILEPICT_dc mfp;
@@ -1028,8 +1031,8 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
             ext_out->cx = (LONG)((w * 2540) / logpx);
             ext_out->cy = (LONG)((h * 2540) / logpy);
         } else {
-            ext_out->cx = orig_xppm > 0 ? (LONG)muldiv((int)w, 100000, orig_xppm) : (LONG)((w * 2540) / logpx);
-            ext_out->cy = orig_yppm > 0 ? (LONG)muldiv((int)h, 100000, orig_yppm) : (LONG)((h * 2540) / logpy);
+            ext_out->cx = orig_xppm > 0 ? (LONG)((w * 100000 + orig_xppm / 2) / orig_xppm) : (LONG)((w * 2540) / logpx);
+            ext_out->cy = orig_yppm > 0 ? (LONG)((h * 100000 + orig_yppm / 2) / orig_yppm) : (LONG)((h * 2540) / logpy);
         }
         HANDLE hg = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042 /* GHND */, dib_sz);
         if (!hg) return false;
@@ -1087,11 +1090,14 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
             HANDLE hg = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042, sizeof(METAFILEPICT_dc));
             if (!hg) { api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteMetaFile")(hmf); return false; }
             void *dp = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(hg);
-            if (dp) {
-                METAFILEPICT_dc mfp = { 8 /* MM_ANISOTROPIC */, (LONG)w, (LONG)h, hmf };
-                memcpy(dp, &mfp, sizeof mfp);
-                api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(hg);
+            if (!dp) {
+                api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(hg);
+                api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteMetaFile")(hmf);
+                return false;
             }
+            METAFILEPICT_dc mfp = { 8 /* MM_ANISOTROPIC */, (LONG)w, (LONG)h, hmf };
+            memcpy(dp, &mfp, sizeof mfp);
+            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(hg);
             m.tymed = 32;
             m.u.hMetaFilePict = hg;
         } else if (cf == 14 /* CF_ENHMETAFILE */) {
@@ -1105,7 +1111,11 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
             HANDLE hg = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc")(0x0042, data_sz ? data_sz : 1);
             if (!hg) return false;
             void *dp = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(hg);
-            if (dp && data_sz) memcpy(dp, payload, data_sz);
+            if (!dp) {
+                api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(hg);
+                return false;
+            }
+            if (data_sz) memcpy(dp, payload, data_sz);
             api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(hg);
             m.tymed = 1;
             m.u.hGlobal = hg;
@@ -1121,6 +1131,8 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
     {
         out.clear();
         if (med.tymed == 32 /* TYMED_MFPICT */ && med.u.hMetaFilePict) {
+            if (api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(med.u.hMetaFilePict) < sizeof(METAFILEPICT_dc))
+                return false;
             void *p = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(med.u.hMetaFilePict);
             if (!p) return false;
             METAFILEPICT_dc mfp;
@@ -1282,7 +1294,7 @@ public:
         HRESULT vhr = validate_cache_fmt(*fmt);
         if (vhr < 0) return vhr;
         DWORD new_conn = 0;
-        IDataObject_ *run_d = nullptr;
+        UnkBox *run_box = nullptr;
         FORMATETC_ reg_fmt = *fmt;
         reg_fmt.ptd = nullptr;
         {
@@ -1304,17 +1316,30 @@ public:
             slots_.push_back(cs);
             dirty_ = true;
             if (running_data_ && !(advf & 0x08 /* ADVFCACHE_NOHANDLER */)) {
-                run_d = running_data_;
-                run_d->AddRef();
+                run_box = running_data_;
+                run_box->add_ref();
             }
         }
-        if (run_d) {
+        if (run_box) {
+            IDataObject_ *run_d = static_cast<IDataObject_ *>(run_box->ptr);
             DWORD dconn = 0;
             if (run_d->DAdvise(&reg_fmt, advf, &sink_, &dconn) >= 0) {
-                tt::ScopedLock l(lock_);
-                for (auto &s : slots_) if (s.conn == new_conn) { s.dadvise_conn = dconn; break; }
+                bool installed = false;
+                {
+                    tt::ScopedLock l(lock_);
+                    if (running_data_ == run_box) {
+                        for (auto &s : slots_) {
+                            if (s.conn == new_conn && !s.dadvise_conn) {
+                                s.dadvise_conn = dconn;
+                                installed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!installed) run_d->DUnadvise(dconn);
             }
-            run_d->Release();
+            run_box->release();
         }
         if (conn) *conn = new_conn;
         return vhr;
@@ -1322,7 +1347,7 @@ public:
     HRESULT WINAPI Uncache(DWORD conn) override
     {
         MedBox *drop = nullptr;
-        IDataObject_ *run_d = nullptr;
+        UnkBox *run_box = nullptr;
         DWORD dconn = 0;
         bool found = false;
         {
@@ -1331,7 +1356,7 @@ public:
                 if (slots_[i].conn == conn) {
                     drop = slots_[i].box;
                     dconn = slots_[i].dadvise_conn;
-                    if (dconn && running_data_) { run_d = running_data_; run_d->AddRef(); }
+                    if (dconn && running_data_) { run_box = running_data_; run_box->add_ref(); }
                     slots_.erase(slots_.begin() + (long)i);
                     dirty_ = true;
                     found = true;
@@ -1340,7 +1365,7 @@ public:
             }
         }
         if (!found) return OLE_E_NOCONNECTION_;
-        if (run_d) { run_d->DUnadvise(dconn); run_d->Release(); }
+        if (run_box) { static_cast<IDataObject_ *>(run_box->ptr)->DUnadvise(dconn); run_box->release(); }
         if (drop) drop->release();
         return S_OK;
     }
@@ -1405,7 +1430,7 @@ public:
                 }
             }
         }
-        if (!matched) { nb->release(); return OLE_E_BLANK_; }
+        if (!matched) { if (release) delete nb; else nb->release(); return OLE_E_BLANK_; }
         if (drop) drop->release();
         notify_view(fmt->dwAspect);
         return S_OK;
@@ -1656,22 +1681,60 @@ public:
 
         stg->AddRef();
         IStorage *old = nullptr;
+        UnkBox *run_box = nullptr;
         std::vector<MedBox *> drops;
+        std::vector<DWORD> old_dconns;
+        std::vector<std::tuple<DWORD, FORMATETC_, DWORD>> new_adv;
         {
             tt::ScopedLock l(lock_);
             old = stg_;
             stg_ = stg;
-            for (auto &s : slots_) if (s.box) drops.push_back(s.box);
+            for (auto &s : slots_) {
+                if (s.box) drops.push_back(s.box);
+                if (s.dadvise_conn) old_dconns.push_back(s.dadvise_conn);
+            }
             slots_.swap(loaded);
             next_conn_ = conn_id;
             dirty_ = false;
+            if (running_data_) {
+                run_box = running_data_;
+                run_box->add_ref();
+                for (const auto &s : slots_)
+                    if (!(s.advf & 0x08 /* ADVFCACHE_NOHANDLER */))
+                        new_adv.push_back({ s.conn, s.fmt, s.advf });
+            }
+        }
+        if (run_box) {
+            IDataObject_ *run_d = static_cast<IDataObject_ *>(run_box->ptr);
+            for (DWORD c : old_dconns) run_d->DUnadvise(c);
+            for (auto &it : new_adv) {
+                DWORD dconn = 0;
+                FORMATETC_ f = std::get<1>(it);
+                if (run_d->DAdvise(&f, std::get<2>(it), &sink_, &dconn) >= 0) {
+                    bool installed = false;
+                    {
+                        tt::ScopedLock l(lock_);
+                        if (running_data_ == run_box) {
+                            for (auto &s : slots_) {
+                                if (s.conn == std::get<0>(it) && !s.dadvise_conn) {
+                                    s.dadvise_conn = dconn;
+                                    installed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!installed) run_d->DUnadvise(dconn);
+                }
+            }
+            run_box->release();
         }
         for (auto *dm : drops) dm->release();
         if (old) old->Release();
         if (loaded_aspects) notify_view(loaded_aspects);
         return S_OK;
     }
-    HRESULT WINAPI Save(IStorage *stg, BOOL) override
+    HRESULT WINAPI Save(IStorage *stg, BOOL fSameAsLoad) override
     {
         if (!stg) return E_INVALIDARG;
         struct SaveItem { DWORD conn; FORMATETC_ fmt; DWORD advf; SIZE_ extent; MedBox *box; };
@@ -1690,10 +1753,11 @@ public:
             std::vector<uint8_t> payload;
             SIZE_ ext = it.extent;
             if (extract_med_bytes(it.box->med, payload, ext)) {
-                WCHAR name[16] = { 2, 'O', 'l', 'e', 'P', 'r', 'e', 's',
-                                   (WCHAR)('0' + (idx / 100) % 10),
-                                   (WCHAR)('0' + (idx / 10) % 10),
-                                   (WCHAR)('0' + idx % 10), 0 };
+                char num[16];
+                int nlen = snprintf(num, sizeof num, "%03u", idx);
+                WCHAR name[32] = { 2, 'O', 'l', 'e', 'P', 'r', 'e', 's' };
+                for (int k = 0; k < nlen && 8 + k < 31; k++) name[8 + k] = (WCHAR)num[k];
+                name[8 + (nlen < 23 ? nlen : 23)] = 0;
                 IStream *stm = nullptr;
                 if (stg->CreateStream(name, 0x1012 /* STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE */, 0, 0, &stm) >= 0 && stm) {
                     uint32_t hdr[10] = {
@@ -1705,7 +1769,9 @@ public:
                     if (write_stream_all(stm, hdr, sizeof hdr) &&
                         (payload.empty() || write_stream_all(stm, payload.data(), payload.size()))) {
                         tt::ScopedLock l(lock_);
-                        for (auto &s : slots_) if (s.conn == it.conn) { s.stream_name.assign((const char16_t *)name); s.is_contents = false; break; }
+                        if (fSameAsLoad || stg == stg_) {
+                            for (auto &s : slots_) if (s.conn == it.conn) { s.stream_name.assign((const char16_t *)name); s.is_contents = false; break; }
+                        }
                     }
                     stm->Release();
                     idx++;
@@ -1713,7 +1779,10 @@ public:
             }
             it.box->release();
         }
-        dirty_ = false;
+        if (fSameAsLoad) {
+            tt::ScopedLock l(lock_);
+            dirty_ = false;
+        }
         return S_OK;
     }
     HRESULT WINAPI SaveCompleted(IStorage *stg) override
@@ -1725,6 +1794,7 @@ public:
                 tt::ScopedLock l(lock_);
                 old = stg_;
                 stg_ = stg;
+                dirty_ = false;
             }
             if (old) old->Release();
         }
@@ -1747,39 +1817,64 @@ public:
     {
         if (!d) return E_INVALIDARG;
         OnStop();
+        d->AddRef();
+        UnkBox *run_box = new UnkBox{ 2, d }; /* 1 for running_data_, 1 local across DAdvise loop */
+        UnkBox *old_box = nullptr;
+        std::vector<DWORD> old_conns;
         std::vector<std::tuple<DWORD, FORMATETC_, DWORD>> snap;
         {
             tt::ScopedLock l(lock_);
-            d->AddRef();
-            running_data_ = d;
-            for (const auto &s : slots_)
+            old_box = running_data_;
+            running_data_ = run_box;
+            for (auto &s : slots_) {
+                if (s.dadvise_conn) { old_conns.push_back(s.dadvise_conn); s.dadvise_conn = 0; }
                 if (!(s.advf & 0x08 /* ADVFCACHE_NOHANDLER */)) snap.push_back({ s.conn, s.fmt, s.advf });
+            }
+        }
+        if (old_box) {
+            IDataObject_ *od = static_cast<IDataObject_ *>(old_box->ptr);
+            for (DWORD c : old_conns) od->DUnadvise(c);
+            old_box->release();
         }
         for (auto &it : snap) {
             DWORD dconn = 0;
             FORMATETC_ f = std::get<1>(it);
             if (d->DAdvise(&f, std::get<2>(it), &sink_, &dconn) >= 0) {
-                tt::ScopedLock l(lock_);
-                for (auto &s : slots_) if (s.conn == std::get<0>(it)) { s.dadvise_conn = dconn; break; }
+                bool installed = false;
+                {
+                    tt::ScopedLock l(lock_);
+                    if (running_data_ == run_box) {
+                        for (auto &s : slots_) {
+                            if (s.conn == std::get<0>(it) && !s.dadvise_conn) {
+                                s.dadvise_conn = dconn;
+                                installed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!installed) d->DUnadvise(dconn);
             }
         }
+        run_box->release();
         return S_OK;
     }
     HRESULT WINAPI OnStop() override
     {
-        IDataObject_ *d = nullptr;
+        UnkBox *old_box = nullptr;
         std::vector<DWORD> conns;
         {
             tt::ScopedLock l(lock_);
-            d = running_data_;
+            old_box = running_data_;
             running_data_ = nullptr;
             for (auto &s : slots_) {
                 if (s.dadvise_conn) { conns.push_back(s.dadvise_conn); s.dadvise_conn = 0; }
             }
         }
-        if (d) {
+        if (old_box) {
+            IDataObject_ *d = static_cast<IDataObject_ *>(old_box->ptr);
             for (DWORD c : conns) d->DUnadvise(c);
-            d->Release();
+            old_box->release();
         }
         return S_OK;
     }
@@ -3467,7 +3562,8 @@ static ULONG hmetafilepict_size_e(ULONG *flags, ULONG start, HANDLE *h, DWORD *e
         return add_len_checked(sz, 4ull + sizeof(HANDLE), err);
     }
     sz = add_len_checked(sz, 8ull, err);
-    if (!*err && h && *h) {
+    if (!*err && h && *h &&
+        api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(*h) >= sizeof(METAFILEPICT_)) {
         METAFILEPICT_ *mp = (METAFILEPICT_ *)api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(*h);
         if (mp) {
             sz = add_len_checked(sz, 12ull, err); /* mm, xExt, yExt */
@@ -3497,7 +3593,8 @@ static WINAPI unsigned char *tt_HMETAFILEPICT_UserMarshal(ULONG *flags, unsigned
         return buf;
     }
     /* Lock hv BEFORE writing the ref id so a failed lock emits a consistent NULL ref id */
-    METAFILEPICT_ *mp = hv ? (METAFILEPICT_ *)api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(hv) : nullptr;
+    METAFILEPICT_ *mp = (hv && api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(hv) >= sizeof(METAFILEPICT_))
+        ? (METAFILEPICT_ *)api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(hv) : nullptr;
     um_put<DWORD>(buf, WDT_REMOTE_CALL_);
     um_put<DWORD>(buf, mp ? 0x52656632u : 0u);
     if (!mp) return buf;
@@ -3566,11 +3663,13 @@ static WINAPI unsigned char *tt_HMETAFILEPICT_UserUnmarshal(ULONG *flags, unsign
 static WINAPI void tt_HMETAFILEPICT_UserFree(ULONG *flags, HANDLE *h)
 {
     if (um_ctx(flags) != MSHCTX_INPROC_ && h && *h) {
-        METAFILEPICT_ *mp = (METAFILEPICT_ *)api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(*h);
-        if (mp) {
-            HANDLE hm = mp->hMF;
-            api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(*h);
-            tt_HMETAFILE_UserFree(flags, &hm);
+        if (api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(*h) >= sizeof(METAFILEPICT_)) {
+            METAFILEPICT_ *mp = (METAFILEPICT_ *)api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock")(*h);
+            if (mp) {
+                HANDLE hm = mp->hMF;
+                api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock")(*h);
+                tt_HMETAFILE_UserFree(flags, &hm);
+            }
         }
         api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree")(*h);
         *h = nullptr;
