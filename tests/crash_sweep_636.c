@@ -79,21 +79,36 @@ static void test_aclmulti(void)
     void **mv = *(void ***)mgr;
     CHECK(((pAppend_t)mv[3])(mgr, NULL) == E_FAIL, "IObjMgr::Append(NULL) expected E_FAIL");
 
-    struct MockEnumStr child = { k_mes_vtbl, 0, { L"alpha", L"beta" } };
-    CHECK(((pAppend_t)mv[3])(mgr, (IUnknown *)&child) == S_OK, "IObjMgr::Append(child)");
-
     IEnumString *es = NULL;
     hr = IUnknown_QueryInterface((IUnknown *)mgr, &kIID_IEnumStr, (void **)&es);
     CHECK(hr == S_OK && es != NULL, "QI IEnumString on ACLMulti");
     if (es) {
+        /* Finding 2a: Next(44, &single_ptr, &got) on empty list must NOT smash surrounding stack */
+        struct {
+            uintptr_t guard_before;
+            LPOLESTR single_ptr;
+            uintptr_t guard_after[8];
+        } stk;
+        stk.guard_before = 0x11223344u;
+        stk.single_ptr = (LPOLESTR)(uintptr_t)0x55667788u;
+        for (int k = 0; k < 8; k++) stk.guard_after[k] = 0xaabbccddu ^ (uintptr_t)k;
+        ULONG got = 99;
+        hr = IEnumString_Next(es, 44, &stk.single_ptr, &got);
+        CHECK(hr == S_FALSE && got == 0 && stk.guard_before == 0x11223344u &&
+              stk.guard_after[0] == 0xaabbccddu && stk.guard_after[7] == (0xaabbccddu ^ 7u),
+              "ACLMulti empty Next(44, &single_ptr) must not overwrite stack");
+
+        struct MockEnumStr child = { k_mes_vtbl, 0, { L"alpha", L"beta" } };
+        CHECK(((pAppend_t)mv[3])(mgr, (IUnknown *)&child) == S_OK, "IObjMgr::Append(child)");
+
         LPOLESTR s = NULL;
-        ULONG got = 0;
+        got = 0;
         hr = IEnumString_Next(es, 1, &s, &got);
         CHECK(hr == S_OK && got == 1 && s != NULL && lstrcmpW(s, L"alpha") == 0, "ACLMulti Next[0]");
         if (s) CoTaskMemFree(s);
         s = NULL; got = 0;
-        hr = IEnumString_Next(es, 1, &s, &got);
-        CHECK(hr == S_OK && got == 1 && s != NULL && lstrcmpW(s, L"beta") == 0, "ACLMulti Next[1]");
+        hr = IEnumString_Next(es, 15, &s, &got);
+        CHECK(hr == S_OK && got == 1 && s != NULL && lstrcmpW(s, L"beta") == 0, "ACLMulti Next(15) fetches 1 item");
         if (s) CoTaskMemFree(s);
         hr = IEnumString_Next(es, 1, &s, &got);
         CHECK(hr == S_FALSE && got == 0, "ACLMulti Next[2] -> S_FALSE");
@@ -153,6 +168,11 @@ static void test_actctx_oversized_query(void)
             CHECK(ok && fake_sz == need, "QueryActCtxW(size=0xdeadbeef) failed gle=%lu", GetLastError());
             HeapFree(GetProcessHeap(), 0, buf);
         }
+        /* Finding 1: cls == 1 (BasicInfo) with unreadable buf must return FALSE + ERROR_NOACCESS */
+        SIZE_T wr_basic = 0;
+        SetLastError(0);
+        ok = QueryActCtxW(0, hact, NULL, ActivationContextBasicInformation, (void *)(uintptr_t)0xdeadbeefu, 64, &wr_basic);
+        CHECK(!ok && GetLastError() == ERROR_NOACCESS, "QueryActCtxW(BasicInfo, bad buf) gle=%lu", GetLastError());
         ReleaseActCtx(hact);
     }
 }
@@ -178,6 +198,8 @@ static void test_p4_com_interfaces(void)
             typedef HRESULT (WINAPI *pWrap_t)(void *, IUnknown *, IUnknown *);
             void **cv = *(void ***)cc;
             CHECK(((pWrap_t)cv[5])(cc, NULL, NULL) == S_OK, "WrapDSOandSession(NULL, NULL)");
+            CHECK(((pWrap_t)cv[5])(cc, (IUnknown *)(uintptr_t)0xdeadbeefu, NULL) == E_INVALIDARG,
+                  "WrapDSOandSession(bad ptr) expected E_INVALIDARG");
             IUnknown_Release((IUnknown *)cc);
         }
         IUnknown_Release((IUnknown *)conn);
@@ -235,6 +257,21 @@ static void test_urlmon_uri_persist(void)
             IStream_Seek(stm, z, STREAM_SEEK_CUR, &sz);
             CHECK(IPersistStream_GetSizeMax(ps, &maxsz) == S_OK && sz.LowPart + 2 == maxsz.LowPart,
                   "IUri GetSizeMax mismatch sz=%lu max=%lu", (unsigned long)sz.LowPart, (unsigned long)maxsz.LowPart);
+            /* Finding 3: verify wire format has { props_count=1, prop_id=11 (RAW_URI), str_bytes } after 7-DWORD header */
+            IStream_Seek(stm, z, STREAM_SEEK_SET, NULL);
+            DWORD hdr[7] = {0}, phdr[3] = {0};
+            ULONG rd = 0;
+            CHECK(IStream_Read(stm, hdr, sizeof(hdr), &rd) == S_OK && rd == sizeof(hdr), "Read Uri Save hdr");
+            CHECK(IStream_Read(stm, phdr, sizeof(phdr), &rd) == S_OK && rd == sizeof(phdr), "Read Uri Save prop_hdr");
+            CHECK(phdr[0] == 1 && phdr[1] == 11 /* Uri_PROPERTY_RAW_URI */ && phdr[2] == (24u * sizeof(WCHAR)),
+                  "Uri Save prop_hdr mismatch count=%lu id=%lu bytes=%lu",
+                  (unsigned long)phdr[0], (unsigned long)phdr[1], (unsigned long)phdr[2]);
+            WCHAR rawbuf[64];
+            memset(rawbuf, 0, sizeof(rawbuf));
+            if (phdr[2] <= sizeof(rawbuf)) {
+                CHECK(IStream_Read(stm, rawbuf, phdr[2], &rd) == S_OK && lstrcmpW(rawbuf, L"http://example.com/path") == 0,
+                      "Uri Save raw string mismatch");
+            }
             IStream_Release(stm);
         }
         IPersistStream_Release(ps);
@@ -364,6 +401,76 @@ static void test_webservices_struct_content(void)
     FreeLibrary(hw);
 }
 
+/* ---- 9. DWrite GdiMemLoader 4B key + GetLastWriteTime E_NOTIMPL ---- */
+static void test_dwrite_gdimem_loader(void)
+{
+    HMODULE hd = LoadLibraryA("dwrite.dll");
+    CHECK(hd != NULL, "LoadLibrary(dwrite.dll)");
+    if (!hd) return;
+    static const GUID kIID_IDWriteFactory = { 0xb859ee5a, 0xd838, 0x4b5b, { 0xa2,0xe8,0x1a,0xdc,0x7d,0x93,0xdb,0x48 } };
+    typedef HRESULT (WINAPI *pDWCreate_t)(int, REFIID, IUnknown **);
+    pDWCreate_t pCreate = (pDWCreate_t)(void *)GetProcAddress(hd, "DWriteCreateFactory");
+    IUnknown *fac = NULL;
+    if (pCreate && SUCCEEDED(pCreate(0, &kIID_IDWriteFactory, &fac)) && fac) {
+        typedef HRESULT (WINAPI *pGetGdi_t)(void *, void **);
+        typedef HRESULT (WINAPI *pFaceFromHdc_t)(void *, HDC, void **);
+        typedef HRESULT (WINAPI *pGetFiles_t)(void *, UINT32 *, void **);
+        typedef HRESULT (WINAPI *pGetRefKey_t)(void *, const void **, UINT32 *);
+        typedef HRESULT (WINAPI *pGetLoader_t)(void *, void **);
+        typedef HRESULT (WINAPI *pCrStream_t)(void *, const void *, UINT32, void **);
+        typedef HRESULT (WINAPI *pLastWrite_t)(void *, UINT64 *);
+        void **fv = *(void ***)fac;
+        void *gdi = NULL;
+        if (SUCCEEDED(((pGetGdi_t)fv[17])(fac, &gdi)) && gdi) {
+            HDC hdc = CreateCompatibleDC(NULL);
+            void *face = NULL;
+            if (hdc && SUCCEEDED(((pFaceFromHdc_t)(*(void ***)gdi)[7])(gdi, hdc, &face)) && face) {
+                UINT32 cnt = 1;
+                void *ff = NULL;
+                if (SUCCEEDED(((pGetFiles_t)(*(void ***)face)[4])(face, &cnt, &ff)) && ff) {
+                    const void *key = NULL;
+                    UINT32 ksz = 0;
+                    HRESULT hr = ((pGetRefKey_t)(*(void ***)ff)[3])(ff, &key, &ksz);
+                    CHECK(hr == S_OK && ksz == 4 && key != NULL, "GdiMemLoader 4-byte key (ksz=%u)", ksz);
+                    void *ldr = NULL;
+                    if (SUCCEEDED(((pGetLoader_t)(*(void ***)ff)[4])(ff, &ldr)) && ldr) {
+                        void *stm = NULL;
+                        DWORD any_key = 0x12345678u;
+                        hr = ((pCrStream_t)(*(void ***)ldr)[3])(ldr, &any_key, 4, &stm);
+                        CHECK(hr == S_OK && stm != NULL, "GdiMemLoader CreateStreamFromKey(4B)");
+                        if (stm) {
+                            UINT64 lwt = 0xdeadbeefull;
+                            hr = ((pLastWrite_t)(*(void ***)stm)[6])(stm, &lwt);
+                            CHECK(hr == E_NOTIMPL && lwt == 0xdeadbeefull, "GdiMemStream GetLastWriteTime -> E_NOTIMPL");
+                            IUnknown_Release((IUnknown *)stm);
+                        }
+                        IUnknown_Release((IUnknown *)ldr);
+                    }
+                    IUnknown_Release((IUnknown *)ff);
+                }
+                IUnknown_Release((IUnknown *)face);
+            }
+            if (hdc) DeleteDC(hdc);
+            IUnknown_Release((IUnknown *)gdi);
+        }
+        IUnknown_Release(fac);
+    }
+    FreeLibrary(hd);
+}
+
+/* ---- 10. orpc CoRegisterPSClsid / CoGetPSClsid ---- */
+static void test_orpc_psclsid(void)
+{
+    static const GUID kTestIid   = { 0x63600001, 0x1234, 0x5678, { 0x9a,0xbc,0xde,0xf0,0x11,0x22,0x33,0x44 } };
+    static const GUID kTestClsid = { 0x63600002, 0x1234, 0x5678, { 0x9a,0xbc,0xde,0xf0,0x11,0x22,0x33,0x44 } };
+    HRESULT hr = CoRegisterPSClsid(&kTestIid, &kTestClsid);
+    CHECK(hr == S_OK, "CoRegisterPSClsid hr=0x%08lx", (unsigned long)hr);
+    CLSID got;
+    memset(&got, 0, sizeof(got));
+    hr = CoGetPSClsid(&kTestIid, &got);
+    CHECK(hr == S_OK && IsEqualGUID(&got, &kTestClsid), "CoGetPSClsid round-trip hr=0x%08lx", (unsigned long)hr);
+}
+
 int main(void)
 {
     HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
@@ -375,6 +482,8 @@ int main(void)
     test_p4_com_interfaces();
     test_urlmon_uri_persist();
     test_webservices_struct_content();
+    test_dwrite_gdimem_loader();
+    test_orpc_psclsid();
 
     CoUninitialize();
     printf("crash_sweep_636: %d passed, %d failed\n", g_pass, g_fail);

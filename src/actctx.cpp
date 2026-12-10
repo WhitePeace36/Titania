@@ -1671,6 +1671,7 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
     }
     if (written) *written = need;
     if (!buf || size < need) { ctx_release(c); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(buf, need)) { ctx_release(c); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     memset(buf, 0, need);
     switch (cls) {
     case 1: ((HANDLE *)buf)[0] = (HANDLE)c; c = nullptr; break;   /* the caller releases it */

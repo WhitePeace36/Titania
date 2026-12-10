@@ -3671,8 +3671,10 @@ class ACLMultiImpl final : public IACList_ {
             pthread_mutex_lock(&owner_->mu_);
             for (auto it = owner_->items_.begin(); it != owner_->items_.end(); ++it) {
                 if ((*it)->ptr == punk) {
+                    size_t pos = (size_t)(it - owner_->items_.begin());
                     drop = *it;
                     owner_->items_.erase(it);
+                    if (pos < owner_->cur_idx_) owner_->cur_idx_--;
                     break;
                 }
             }
@@ -3692,17 +3694,14 @@ class ACLMultiImpl final : public IACList_ {
         {
             if (celt > 1 && !pceltFetched) return E_INVALIDARG;
             if (pceltFetched && !probe_write(pceltFetched)) return E_POINTER;
-            if (celt > 0) {
-                size_t bytes = 0;
-                if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(WCHAR *), &bytes) || !tt_mem_writable(rgelt, bytes))
-                    return E_POINTER;
-                memset(rgelt, 0, bytes);
-            }
+            if (celt > 0 && (!rgelt || !tt_mem_writable(rgelt, sizeof(WCHAR *))))
+                return E_POINTER;
             if (pceltFetched) *pceltFetched = 0;
             if (celt == 0) return S_OK;
 
-            ULONG got = 0;
-            while (got < celt) {
+            /* Windows ACLMulti::Next fetches at most 1 string per call (even when celt > 1)
+             * and never touches unfetched slots of rgelt. */
+            for (;;) {
                 ComBox *b = nullptr;
                 size_t idx = 0;
                 pthread_mutex_lock(&owner_->mu_);
@@ -3714,23 +3713,27 @@ class ACLMultiImpl final : public IACList_ {
                 pthread_mutex_unlock(&owner_->mu_);
                 if (!b) break;
 
+                WCHAR *item = nullptr;
                 ULONG sub_got = 0;
                 HRESULT shr = S_FALSE;
                 IEnumString_ *es = nullptr;
                 if (b->ptr && b->ptr->QueryInterface(IID_IEnumString_, (void **)&es) == S_OK && es) {
-                    shr = es->Next(celt - got, rgelt + got, &sub_got);
+                    shr = es->Next(1, &item, &sub_got);
                     es->Release();
                 }
                 b->unpin();
-                if (sub_got > 0) got += sub_got;
-                if (shr == S_OK && got >= celt) break;
+                if (shr >= 0 && sub_got >= 1) {
+                    rgelt[0] = item;
+                    if (pceltFetched) *pceltFetched = 1;
+                    return S_OK;
+                }
+                if (item) tt_heap_free(item);
 
                 pthread_mutex_lock(&owner_->mu_);
                 if (owner_->cur_idx_ == idx) owner_->cur_idx_++;
                 pthread_mutex_unlock(&owner_->mu_);
             }
-            if (pceltFetched) *pceltFetched = got;
-            return got == celt ? S_OK : S_FALSE;
+            return S_FALSE;
         }
         HRESULT WINAPI Skip(ULONG celt) override
         {

@@ -1640,12 +1640,19 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
         {
             auto *s = (IStream_um *)stm;
             if (!s || !tt_mem_readable(s, sizeof(void *))) return E_POINTER;
+            void *vtbl = nullptr;
+            memcpy(&vtbl, s, sizeof(void *));
+            if (!vtbl || !tt_mem_readable(vtbl, 5 * sizeof(void *))) return E_POINTER;
             const std::u16string &raw = owner_->u_.str[Uri_PROPERTY_RAW_URI_];
+            if (raw.size() > (0x7fffffffu / sizeof(WCHAR)) - 1u) return E_OUTOFMEMORY;
             DWORD str_bytes = (DWORD)((raw.size() + 1) * sizeof(WCHAR));
-            DWORD total_written = 7 * sizeof(DWORD) + str_bytes;
+            DWORD total_written = 10 * sizeof(DWORD) + str_bytes;
             DWORD hdr[7] = { total_written + 2, 0, 0, owner_->u_.flags, 0, 0, 0 };
+            DWORD prop_hdr[3] = { 1, Uri_PROPERTY_RAW_URI_, str_bytes };
             ULONG wr = 0;
             HRESULT hr = s->Write(hdr, sizeof(hdr), &wr);
+            if (hr < 0) return hr;
+            hr = s->Write(prop_hdr, sizeof(prop_hdr), &wr);
             if (hr < 0) return hr;
             return s->Write(raw.c_str(), str_bytes, &wr);
         }
@@ -1653,7 +1660,7 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
         {
             if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(uint64_t))) return E_POINTER;
             const std::u16string &raw = owner_->u_.str[Uri_PROPERTY_RAW_URI_];
-            uint64_t written = 7 * sizeof(DWORD) + (uint64_t)(raw.size() + 1) * sizeof(WCHAR);
+            uint64_t written = 10 * sizeof(DWORD) + (uint64_t)(raw.size() + 1) * sizeof(WCHAR);
             *pcbSize = written + 2;
             return S_OK;
         }

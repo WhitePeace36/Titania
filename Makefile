@@ -770,6 +770,7 @@ $(BUILD)/tests/sec_crash_620.exe: TEST_LIBS += -lole32 -loleaut32 -luuid -lgdi32
 $(BUILD)/tests/sec_crash_624.exe: TEST_LIBS += -lole32 -loleaut32 -luuid
 $(BUILD)/tests/sec_crash_625.exe: TEST_LIBS += -lole32 -loleaut32 -lurlmon -luuid
 $(BUILD)/tests/crash_sweep_633.exe: TEST_LIBS += -lole32 -loleaut32 -luuid -lgdi32
+$(BUILD)/tests/crash_sweep_636.exe: TEST_LIBS += -lole32 -loleaut32 -lurlmon -luuid -lgdi32
 $(BUILD)/tests/p3_kernel_453.exe: TEST_LIBS += -ladvapi32
 $(BUILD)/tests/eat_sparse_grouped_472.exe: TEST_LIBS += -loleaut32 -ladvapi32
 $(BUILD)/tests/realgame_463_dll.dll: tests/realgame_463_dll.c | $(BUILD)/tests

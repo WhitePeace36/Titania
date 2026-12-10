@@ -2998,9 +2998,17 @@ TT_GUID(IID_ADOConnectionConstruction_,   0x00000551, 0x0000, 0x0010, 0x80, 0x00
 
 class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
     struct UnkBox {
+        LONG refs = 1;
         tt::IUnknown *p = nullptr;
         explicit UnkBox(tt::IUnknown *u) : p(u) {}
-        ~UnkBox() { if (p) p->Release(); }
+        void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+        void unpin()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                if (p) p->Release();
+                delete this;
+            }
+        }
     };
     class ConstructionTearOff final : public ADOConnectionConstruction15_ {
         ADOConnectionObj *owner_;
@@ -3013,47 +3021,57 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
         {
             if (!ppDSO || !tt_mem_writable(ppDSO, sizeof(void *))) return E_POINTER;
             *ppDSO = nullptr;
-            std::shared_ptr<UnkBox> snap;
+            UnkBox *snap = nullptr;
             pthread_mutex_lock(&owner_->mu_);
             snap = owner_->dso_;
+            if (snap) snap->pin();
             pthread_mutex_unlock(&owner_->mu_);
-            if (snap && snap->p) { snap->p->AddRef(); *ppDSO = snap->p; }
+            if (snap) {
+                if (snap->p) { snap->p->AddRef(); *ppDSO = snap->p; }
+                snap->unpin();
+            }
             return S_OK;
         }
         HRESULT WINAPI get_Session(tt::IUnknown **ppSession) override
         {
             if (!ppSession || !tt_mem_writable(ppSession, sizeof(void *))) return E_POINTER;
             *ppSession = nullptr;
-            std::shared_ptr<UnkBox> snap;
+            UnkBox *snap = nullptr;
             pthread_mutex_lock(&owner_->mu_);
             snap = owner_->session_;
+            if (snap) snap->pin();
             pthread_mutex_unlock(&owner_->mu_);
-            if (snap && snap->p) { snap->p->AddRef(); *ppSession = snap->p; }
+            if (snap) {
+                if (snap->p) { snap->p->AddRef(); *ppSession = snap->p; }
+                snap->unpin();
+            }
             return S_OK;
         }
         HRESULT WINAPI WrapDSOandSession(tt::IUnknown *pDSO, tt::IUnknown *pSession) override
         {
-            std::shared_ptr<UnkBox> nd, ns;
+            if (pDSO && !probe_com_ptr(pDSO)) return E_INVALIDARG;
+            if (pSession && !probe_com_ptr(pSession)) return E_INVALIDARG;
+            UnkBox *nd = nullptr, *ns = nullptr;
             if (pDSO) {
+                nd = new (std::nothrow) UnkBox(pDSO);
+                if (!nd) return E_OUTOFMEMORY;
                 pDSO->AddRef();
-                UnkBox *b = new (std::nothrow) UnkBox(pDSO);
-                if (!b) { pDSO->Release(); return E_OUTOFMEMORY; }
-                nd.reset(b);
             }
             if (pSession) {
+                ns = new (std::nothrow) UnkBox(pSession);
+                if (!ns) { if (nd) nd->unpin(); return E_OUTOFMEMORY; }
                 pSession->AddRef();
-                UnkBox *b = new (std::nothrow) UnkBox(pSession);
-                if (!b) { pSession->Release(); return E_OUTOFMEMORY; }
-                ns.reset(b);
             }
-            std::shared_ptr<UnkBox> old_d, old_s;
+            UnkBox *old_d = nullptr, *old_s = nullptr;
             pthread_mutex_lock(&owner_->mu_);
-            old_d = std::move(owner_->dso_);
-            old_s = std::move(owner_->session_);
-            owner_->dso_ = std::move(nd);
-            owner_->session_ = std::move(ns);
+            old_d = owner_->dso_;
+            old_s = owner_->session_;
+            owner_->dso_ = nd;
+            owner_->session_ = ns;
             owner_->state_ = 1; /* adStateOpen */
             pthread_mutex_unlock(&owner_->mu_);
+            if (old_d) old_d->unpin();
+            if (old_s) old_s->unpin();
             return S_OK;
         }
     };
@@ -3070,13 +3088,13 @@ class ADOConnectionObj final : public tt::Com<ADOConnectionObj, _Connection_> {
     LONG mode_ = 0;
     LONG state_ = 0; /* adStateClosed */
     LONG tx_level_ = 0;
-    std::shared_ptr<UnkBox> dso_, session_;
+    UnkBox *dso_ = nullptr, *session_ = nullptr;
     ConstructionTearOff constr_{ this };
 public:
     ~ADOConnectionObj()
     {
-        dso_.reset();
-        session_.reset();
+        if (dso_) { dso_->unpin(); dso_ = nullptr; }
+        if (session_) { session_->unpin(); session_ = nullptr; }
         pthread_mutex_destroy(&mu_);
     }
 
@@ -3125,11 +3143,16 @@ public:
     HRESULT WINAPI get_Version(BSTR *s) override { return copy_bstr_out(u"6.1", s); }
     HRESULT WINAPI Close() override
     {
+        UnkBox *old_d = nullptr, *old_s = nullptr;
         pthread_mutex_lock(&mu_);
         if (state_ == 0) { pthread_mutex_unlock(&mu_); return AD_ERR_OBJECTCLOSED_; }
         state_ = 0;
         tx_level_ = 0;
+        old_d = dso_; dso_ = nullptr;
+        old_s = session_; session_ = nullptr;
         pthread_mutex_unlock(&mu_);
+        if (old_d) old_d->unpin();
+        if (old_s) old_s->unpin();
         return S_OK;
     }
     HRESULT WINAPI Execute(BSTR, VARIANT *ra, LONG, _Recordset_ **rs) override
