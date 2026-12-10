@@ -84,6 +84,82 @@ static void test_thread_end(void)
     CHECK(reg(L"t585thread", counting, 0, NULL, 0));
     CHECK(UnregisterClassW(L"t585thread", NULL) && UnregisterClassW(L"t585child", NULL));
 }
+/* a thread ends while another one destroys the parent of its windows: both took the same window apart */
+static struct { HWND parent, child[8]; HANDLE made, go; } pe;
+static DWORD WINAPI children_thread(void *arg)
+{
+    (void)arg;
+    for (int i = 0; i < 8; i++) {
+        HWND h = pe.child[i] = mk(L"t585c2", WS_CHILD | WS_VISIBLE, pe.parent);
+        SetPropW(h, L"t585prop", h);
+        SetWindowRgn(h, CreateRectRgn(0, 0, 50, 50), FALSE);
+        HDC dc = GetDC(h);
+        SetPixel(dc, 1, 1, RGB(1, 2, 3));
+        ReleaseDC(h, dc);
+    }
+    SetEvent(pe.made);
+    WaitForSingleObject(pe.go, 10000);
+    return 0;
+}
+static BOOL wait_pumping(HANDLE h)
+{
+    MSG m;
+    for (DWORD end = GetTickCount() + 10000; (LONG)(end - GetTickCount()) > 0; ) {
+        if (MsgWaitForMultipleObjects(1, &h, FALSE, 1000, QS_ALLINPUT) == WAIT_OBJECT_0) return TRUE;
+        while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    }
+    return FALSE;
+}
+static void test_thread_end_race(void)
+{
+    pe.made = CreateEventW(NULL, FALSE, FALSE, NULL);
+    pe.go = CreateEventW(NULL, FALSE, FALSE, NULL);
+    CHECK(reg(L"t585p2", DefWindowProcW, 0, NULL, 0) && reg(L"t585c2", DefWindowProcW, 0, NULL, 0));
+    for (int round = 0; round < 200 && !fails; round++) {
+        pe.parent = mk(L"t585p2", WS_OVERLAPPEDWINDOW, NULL);
+        HANDLE t = CreateThread(NULL, 0, children_thread, NULL, 0, NULL);
+        CHECK(wait_pumping(pe.made));
+        SetEvent(pe.go);
+        for (volatile int spin = 0; spin < round * 200; spin++) ;   /* another moment of the thread's end each time */
+        CHECK(DestroyWindow(pe.parent) && wait_pumping(t));
+        CloseHandle(t);
+        for (int i = 0; i < 8; i++) CHECK(pe.child[i] && !IsWindow(pe.child[i]));
+        CHECK(!IsWindow(pe.parent));
+    }
+    CHECK(UnregisterClassW(L"t585c2", NULL) && UnregisterClassW(L"t585p2", NULL));
+    CloseHandle(pe.made); CloseHandle(pe.go);
+}
+/* a list box, combo box and dialog whose thread ends, and the clipboard viewer whose thread ends with the clipboard open */
+static LONG viewer_messages;
+static LRESULT CALLBACK viewer_proc(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_DRAWCLIPBOARD) InterlockedIncrement(&viewer_messages);
+    return DefWindowProcW(h, m, w, l);
+}
+static DWORD WINAPI controls_thread(void *arg)
+{
+    HWND *h = arg;
+    h[0] = mk(L"listbox", WS_POPUP, NULL);
+    h[1] = mk(L"combobox", WS_POPUP, NULL);
+    CHECK(h[0] && h[1] && SendMessageW(h[0], LB_ADDSTRING, 0, (LPARAM)L"a") == 0);
+    h[2] = mk(L"t585view", 0, NULL);
+    SetClipboardViewer(h[2]);
+    viewer_messages = 0;
+    CHECK(OpenClipboard(h[2]) && EmptyClipboard());
+    return 0;
+}
+static void test_thread_end_controls(void)
+{
+    HWND h[3] = { 0 };
+    COMBOBOXINFO ci = { sizeof ci };
+    CHECK(reg(L"t585view", viewer_proc, 0, NULL, 0));
+    CHECK(in_thread(controls_thread, h));
+    CHECK(!IsWindow(h[0]) && !IsWindow(h[1]) && !IsWindow(h[2]));
+    CHECK(!GetComboBoxInfo(h[1], &ci));
+    CHECK(viewer_messages == 0 && GetClipboardOwner() == NULL && GetOpenClipboardWindow() == NULL);
+    CHECK(OpenClipboard(NULL) && CloseClipboard());
+    CHECK(UnregisterClassW(L"t585view", NULL));
+}
 /* TerminateThread and a thread that ends inside WM_DESTROY */
 static HWND killed;
 static LRESULT CALLBACK exiting(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -348,7 +424,7 @@ static void test_fonts(void)
     DWORD three[4] = { 1, 2, 3, 0xCCCCCCCC };
     SIZE_T need = 0;
     SelectObject(dc, CreateFontW(-20, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, L"Arial"));
-    CHECK(realize(dc, &ri) && (ri.flags & 3) == 3 && ri.instance_id);
+    CHECK(realize(dc, &ri) && (ri.flags & 3) == 3 && ri.instance_id && ri.file_count == 1);
     CHECK(realize3(dc, three) && three[0] == ri.flags && three[2] == ri.instance_id && three[3] == 0xCCCCCCCC);
     ri.size = 28;
     CHECK(!realize(dc, &ri));
@@ -393,12 +469,30 @@ static void test_dib_masks(void)
     RECT r = { 3, 3, 4, 4 };
     HBRUSH red = CreateSolidBrush(RGB(0xFF, 0, 0));
     CHECK(FillRect(dc, &r, red) && (px[15] & 0xFFFFFF) == 0x0000FF);
-    DeleteObject(red); DeleteDC(dc); DeleteDC(dc2); DeleteObject(bgr); DeleteObject(rgb);
+    /* what is not drawn keeps the bits that the 8 bits per channel of the drawing do not have */
+    for (int i = 0; i < 16; i++) px[i] = 0xFF102030;
+    HPEN pen = CreatePen(PS_SOLID, 1, RGB(0xFF, 0, 0));
+    SelectObject(dc, pen);
+    CHECK(MoveToEx(dc, 0, 0, NULL) && LineTo(dc, 4, 4));
+    CHECK((px[5] & 0xFFFFFF) == 0x0000FF && px[1] == 0xFF102030 && px[14] == 0xFF102030);
+    bi.h.biCompression = BI_BITFIELDS;
+    bi.masks[0] = 0x3FF00000; bi.masks[1] = 0xFFC00; bi.masks[2] = 0x3FF;
+    DWORD *ten[2] = { NULL, NULL };
+    HBITMAP b10[2];
+    for (int i = 0; i < 2; i++) b10[i] = CreateDIBSection(dc, (BITMAPINFO *)&bi, DIB_RGB_COLORS, (void **)&ten[i], NULL, 0);
+    CHECK(SelectObject(dc, b10[0]) && SelectObject(dc2, b10[1]));
+    for (int i = 0; i < 16; i++) ten[0][i] = 0x15555555 + i;
+    CHECK(BitBlt(dc2, 0, 0, 4, 4, dc, 0, 0, SRCCOPY) && !memcmp(ten[0], ten[1], 64));
+    CHECK(BitBlt(dc2, 1, 1, 2, 2, dc, 0, 0, SRCCOPY) && ten[1][5] == 0x15555555 && ten[1][10] == 0x1555555A && ten[1][4] == 0x15555559);
+    CHECK(MoveToEx(dc, 0, 0, NULL) && LineTo(dc, 4, 4) && ten[0][5] == 0x3FF00000 && ten[0][1] == 0x15555556);
+    DeleteObject(red); DeleteDC(dc); DeleteDC(dc2); DeleteObject(bgr); DeleteObject(rgb); DeleteObject(pen); DeleteObject(b10[0]); DeleteObject(b10[1]);
 }
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
     test_thread_end();
+    test_thread_end_race();
+    test_thread_end_controls();
     test_thread_killed();
     test_class_race();
     test_class_modules();
