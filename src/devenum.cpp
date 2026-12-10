@@ -1754,8 +1754,25 @@ std::vector<ClassImageList *> class_imagelists;
  * Lock order: s->lock (Level 1) -> sets_lock (Level 2) -> nodes_lock (Level 3). */
 pthread_mutex_t sets_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<DevSet *> sets;
+void retire_unregistered_custom_node(int ni)
+{
+    tt::ScopedLock l(nodes_lock);
+    if (ni < 0 || (size_t)ni >= nodes.size()) return;
+    if (nodes[ni].kind != K_CUSTOM || nodes[ni].registered) return;
+    nodes[ni].present = false;
+    nodes[ni].removed = true;
+    dev_custom_props.erase(ni);
+    iface_custom_props.erase((ULONG_PTR)ni + 1);
+    for (size_t ci = 0; ci < custom_ifaces.size(); ci++) {
+        if (custom_ifaces[ci].ni == ni) {
+            custom_ifaces[ci].active = false;
+            iface_custom_props.erase(CUSTOM_IFACE_TAG | ((ULONG_PTR)ci + 1));
+        }
+    }
+}
 void destroy_devset(DevSet *s)
 {
+    for (int ni : s->nodes) retire_unregistered_custom_node(ni);
     tt::kill_magic(s->magic);
     pthread_mutex_destroy(&s->lock);
     delete s;
@@ -2039,6 +2056,7 @@ static WINAPI BOOL tt_SetupDiDeleteDeviceInfo(HANDLE h, SP_DEVINFO_DATA *dev)
     ref->dev_params.erase(ni);
     ref->dev_cls_params.erase(ni);
     ref->dev_drivers.erase(ni);
+    retire_unregistered_custom_node(ni);
     return TRUE;
 }
 static WINAPI BOOL tt_SetupDiSetSelectedDevice(HANDLE h, SP_DEVINFO_DATA *dev)
@@ -2355,6 +2373,7 @@ static BOOL return_prop(bool found, Prop &p, DEVPROPTYPE *type, BYTE *buf, DWORD
     if (req) *req = (DWORD)p.d.size();
     if (size < p.d.size()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!p.d.empty()) memcpy(buf, p.d.data(), p.d.size());
+    tt_set_last_error(0);
     return TRUE;
 }
 static BOOL return_prop_keys(const std::vector<DEVPROPKEY> &ks, DEVPROPKEY *out, DWORD cap, DWORD *req)
@@ -2363,6 +2382,7 @@ static BOOL return_prop_keys(const std::vector<DEVPROPKEY> &ks, DEVPROPKEY *out,
     if (req) *req = (DWORD)ks.size();
     if (cap < ks.size()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!ks.empty() && out) memcpy(out, ks.data(), ks.size() * sizeof(DEVPROPKEY));
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_SetupDiGetDevicePropertyW(HANDLE h, SP_DEVINFO_DATA *dev, const DEVPROPKEY *key, DEVPROPTYPE *type, BYTE *buf, DWORD size, DWORD *req, DWORD flags)

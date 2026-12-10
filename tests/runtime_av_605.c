@@ -618,7 +618,7 @@ static void test_version_info(void)
         *(WORD *)edge = 0xFFFF;
         p = (char *)(uintptr_t)0xdeadbeef; len = 99;
         ok = VerQueryValueA(edge, "WineTest\\Text", (LPVOID *)&p, &len);
-        CHECK(!ok && p == NULL && len == 0, "VerQueryValueA forged wLength across page: ok=%d", ok);
+        CHECK(!ok && p == (char *)(uintptr_t)0xdeadbeef && len == 0, "VerQueryValueA forged wLength across page: ok=%d", ok);
         VirtualFree(ro, 0, MEM_RELEASE);
     }
 }

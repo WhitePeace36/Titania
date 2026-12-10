@@ -3207,7 +3207,7 @@ int main(void)
             memcpy(raw, vb, raw_len);
             memset(raw + raw_len, 0xCC, 64);
             char *pa2 = NULL; UINT pl2 = 0;
-            CHECK(!VerQueryValueA(raw, "\\StringFileInfo\\040904b0\\ProductName", (void **)&pa2, &pl2));
+            CHECK(VerQueryValueA(raw, "\\StringFileInfo\\040904b0\\ProductName", (void **)&pa2, &pl2) && pa2 && pl2 == 13 && !strcmp(pa2, "Titania Test"));
             int intact = 1;
             for (int i = 0; i < 64; i++) if (raw[raw_len + i] != 0xCC) intact = 0;
             CHECK(intact);
@@ -3222,7 +3222,7 @@ int main(void)
             CHECK(GetFileVersionInfoW(self, 0, small_sz, small_buf));
             char *pa2 = NULL; UINT pl2 = 0;
             if (VerQueryValueA(small_buf, "\\StringFileInfo\\040904b0\\ProductName", (void **)&pa2, &pl2)) {
-                CHECK(pl2 >= 1 && pl2 <= 4 && pa2[pl2 - 1] == '\0');
+                CHECK(pa2 && pl2 >= 1 && pa2[pl2 - 1] == '\0' && !strcmp(pa2, "Titania Test"));
             }
             int intact = 1;
             for (int i = 0; i < 64; i++) if (small_buf[small_sz + i] != 0xCC) intact = 0;
@@ -3240,7 +3240,7 @@ int main(void)
                 BYTE *tb = pg + 0x1000 - cut[i];
                 void *tv = (void *)1; UINT tl = 99;
                 CHECK(cut[i] < raw_len && GetFileVersionInfoW(self, 0, cut[i], tb) && *(WORD *)tb <= cut[i]);
-                CHECK(!VerQueryValueW(tb, L"\\StringFileInfo\\040904b0\\ProductName", &tv, &tl) && !tv && !tl);
+                CHECK(!VerQueryValueW(tb, L"\\StringFileInfo\\040904b0\\ProductName", &tv, &tl) && tv == (void *)1 && !tl);
                 if (VerQueryValueW(tb, L"\\", &tv, &tl)) CHECK((BYTE *)tv >= tb && (BYTE *)tv + tl <= pg + 0x1000);
             }
             VirtualFree(pg, 0, MEM_RELEASE);

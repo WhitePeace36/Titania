@@ -130,6 +130,9 @@ std::unordered_map<DWORD, void *> active_ime_layouts; /* ImmActivateLayout per t
 DWORD g_ctf_toolbar_state = 0;
 DWORD g_next_installed_hkl = 0xE0100409u;
 
+void delete_imc(imc *del);
+void ensure_imc_imccs_locked(imc *p);
+
 struct imc_ref {
     imc *c = nullptr;
     imc_ref() = default;
@@ -148,7 +151,7 @@ struct imc_ref {
             if (--c->refs == 0) del = c;
         }
         c = nullptr;
-        if (del) { tt::kill_magic(del->magic); delete del; }
+        if (del) delete_imc(del);
     }
     explicit operator bool() const { return c != nullptr; }
     imc *operator->() const { return c; }
@@ -344,6 +347,7 @@ static WINAPI void *tt_ImmCreateContext(void)
     imc *c = new imc();
     c->tid = current_tid();
     tt::ScopedLock l(imm_lock);
+    ensure_imc_imccs_locked(c);
     live_imcs.insert(c);
     return c;
 }
@@ -357,7 +361,7 @@ static WINAPI BOOL tt_ImmDestroyContext(void *himc)
         for (auto &a : assoc) if (a.second == c) a.second = &default_imc;
         if (--c->refs == 0) del = c;
     }
-    if (del) { tt::kill_magic(del->magic); delete del; }
+    if (del) delete_imc(del);
     return TRUE;
 }
 static WINAPI void *tt_ImmAssociateContext(HWND h, void *himc)
@@ -1374,12 +1378,46 @@ static WINAPI HANDLE tt_ImmReSizeIMCC(HANDLE hIMCC, DWORD dwSize)
     return hIMCC;
 }
 
+namespace {
+HANDLE create_imcc_with_header(DWORD sz, bool set_dwsize)
+{
+    HANDLE h = tt_ImmCreateIMCC(sz);
+    if (h && set_dwsize && sz >= sizeof(DWORD)) {
+        if (void *p = tt_ImmLockIMCC(h)) {
+            memcpy(p, &sz, sizeof(DWORD));
+            tt_ImmUnlockIMCC(h);
+        }
+    }
+    return h;
+}
+void ensure_imc_imccs_locked(imc *p)
+{
+    /* Windows initializes all 5 INPUTCONTEXT IMCC blocks with their header dwSize */
+    if (!p->ic.hCompStr)   p->ic.hCompStr   = create_imcc_with_header(100 /* sizeof(COMPOSITIONSTRING) */, true);
+    if (!p->ic.hCandInfo)  p->ic.hCandInfo  = create_imcc_with_header(144 /* sizeof(CANDIDATEINFO) */, true);
+    if (!p->ic.hGuideLine) p->ic.hGuideLine = create_imcc_with_header(28  /* sizeof(GUIDELINE) */, true);
+    if (!p->ic.hPrivate)   p->ic.hPrivate   = create_imcc_with_header(4, false);
+    if (!p->ic.hMsgBuf)    p->ic.hMsgBuf    = create_imcc_with_header(4, false);
+}
+void delete_imc(imc *del)
+{
+    tt_ImmDestroyIMCC(del->ic.hCompStr);
+    tt_ImmDestroyIMCC(del->ic.hCandInfo);
+    tt_ImmDestroyIMCC(del->ic.hGuideLine);
+    tt_ImmDestroyIMCC(del->ic.hPrivate);
+    tt_ImmDestroyIMCC(del->ic.hMsgBuf);
+    tt::kill_magic(del->magic);
+    delete del;
+}
+}
+
 static WINAPI INPUTCONTEXT_ *tt_ImmLockIMC(void *himc)
 {
     imc_ref c = ctx_of(himc);
     if (!c) return nullptr;
     tt::ScopedLock l(imm_lock);
     imc *p = c.get();
+    ensure_imc_imccs_locked(p);
     if (p != &default_imc) {
         p->refs++; /* held until matching ImmUnlockIMC */
         locked_imcs.insert(p);
@@ -1417,7 +1455,7 @@ static WINAPI BOOL tt_ImmUnlockIMC(void *himc)
             if (--p->refs == 0) del = p;
         }
     }
-    if (del) { tt::kill_magic(del->magic); delete del; }
+    if (del) delete_imc(del);
     return TRUE;
 }
 

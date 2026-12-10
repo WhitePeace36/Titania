@@ -494,13 +494,30 @@ static WINAPI BOOL tt_GetFileVersionInfoByHandle(DWORD flags, HANDLE file, DWORD
 static WINAPI BOOL tt_VerQueryValueW(const void *block, LPCWSTR sub, void **out, UINT *len)
 {
     size_t slen = 0;
-    if (!block || !sub || !out || !tt_mem_readable(block, 6) || !tt_safe_wcsnlen(sub, 4096, &slen) ||
+    if (!block || !sub || !out || !tt_safe_wcsnlen(sub, 4096, &slen) ||
         !tt_mem_writable(out, sizeof *out) || (len && !tt_mem_writable(len, sizeof *len))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    if (!tt_mem_readable(block, 2)) {
+        if (len) *len = 0;
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    uint16_t wlen = 0;
+    memcpy(&wlen, block, 2);
+    if (wlen < 6 || !tt_mem_readable(block, 6)) {
+        if (len) *len = 0;
+        tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */);
+        return FALSE;
+    }
     const uint8_t *v; UINT n; bool text;
-    if (!query((const uint8_t *)block, std::u16string((const char16_t *)sub, slen), &v, &n, &text)) { *out = nullptr; if (len) *len = 0; tt_set_last_error(1813); return FALSE; }
+    if (!query((const uint8_t *)block, std::u16string((const char16_t *)sub, slen), &v, &n, &text)) {
+        /* Windows leaves *out untouched and zeroes *len on failure */
+        if (len) *len = 0;
+        tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */);
+        return FALSE;
+    }
     *out = (void *)v;
     if (len) *len = n;   /* characters for strings, bytes for binary values */
     return TRUE;
@@ -508,14 +525,30 @@ static WINAPI BOOL tt_VerQueryValueW(const void *block, LPCWSTR sub, void **out,
 static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, UINT *len)
 {
     size_t slen = 0;
-    if (!block || !sub || !out || !tt_mem_readable(block, 6) || !tt_safe_strnlen(sub, 1, 4096, &slen) || slen >= 4096 ||
+    if (!block || !sub || !out || !tt_safe_strnlen(sub, 1, 4096, &slen) || slen >= 4096 ||
         !tt_mem_writable(out, sizeof *out) || (len && !tt_mem_writable(len, sizeof *len))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    if (!tt_mem_readable(block, 2)) {
+        if (len) *len = 0;
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    uint16_t wlen = 0;
+    memcpy(&wlen, block, 2);
+    if (wlen < 6 || !tt_mem_readable(block, 6)) {
+        if (len) *len = 0;
+        tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */);
+        return FALSE;
+    }
     tt::A16 w(sub);
     const uint8_t *v; UINT n; bool text;
-    if (!query((const uint8_t *)block, (const char16_t *)w.c_str(), &v, &n, &text)) { *out = nullptr; if (len) *len = 0; return FALSE; }
+    if (!query((const uint8_t *)block, (const char16_t *)w.c_str(), &v, &n, &text)) {
+        if (len) *len = 0;
+        tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */);
+        return FALSE;
+    }
     if (!text) { *out = (void *)v; if (len) *len = n; return TRUE; }
     if (!n) {
         static const char empty_str[1] = "";

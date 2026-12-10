@@ -2459,14 +2459,16 @@ static PDH_STATUS get_counter_info_impl(void *hc, BOOLEAN explain, DWORD *buf_sz
     if (need > UINT32_MAX) return PDH_INVALID_ARGUMENT_;
 
     DWORD cap = *buf_sz;
-    if (!buf || cap < (DWORD)need) {
+    if (!buf || cap < sizeof(PDH_COUNTER_INFO_T<C>) || (explain && cap < (DWORD)need)) {
         *buf_sz = (DWORD)need;
         return PDH_MORE_DATA_;
     }
-    if (!tt_mem_writable(buf, need)) return PDH_INVALID_ARGUMENT_;
+    bool with_strings = (cap >= (DWORD)need);
+    size_t write_sz = with_strings ? need : sizeof(PDH_COUNTER_INFO_T<C>);
+    if (!tt_mem_writable(buf, write_sz)) return PDH_INVALID_ARGUMENT_;
 
     memset(buf, 0, sizeof(*buf));
-    buf->dwLength = (DWORD)need;
+    buf->dwLength = (DWORD)write_sz;
     buf->dwType = c->desc->perf_type;
     buf->CVersion = PDH_CVERSION_WIN50_;
     buf->CStatus = (!c->instances.empty() && c->instances[0].samples > 0) ? c->instances[0].cur.CStatus : PDH_CSTATUS_VALID_DATA_;
@@ -2476,30 +2478,32 @@ static PDH_STATUS get_counter_info_impl(void *hc, BOOLEAN explain, DWORD *buf_sz
     buf->dwQueryUserData = c->q ? c->q->user_data : 0;
     buf->CounterPath.dwInstanceIndex = c->path.instance_index;
 
-    uint8_t *dst = (uint8_t *)(buf + 1);
-    auto emit = [&](const std::string &s, bool inc) -> C * {
-        if (!inc) return nullptr;
-        C *ret = (C *)dst;
-        if constexpr (sizeof(C) == 1) {
-            memcpy(dst, s.c_str(), s.size() + 1);
-            dst += s.size() + 1;
-        } else {
-            std::basic_string<WCHAR> w = to_u16(s);
-            if (!w.empty()) memcpy(dst, w.data(), w.size() * sizeof(WCHAR));
-            ((WCHAR *)dst)[w.size()] = 0;
-            dst += (w.size() + 1) * sizeof(WCHAR);
-        }
-        return ret;
-    };
+    if (with_strings) {
+        uint8_t *dst = (uint8_t *)(buf + 1);
+        auto emit = [&](const std::string &s, bool inc) -> C * {
+            if (!inc) return nullptr;
+            C *ret = (C *)dst;
+            if constexpr (sizeof(C) == 1) {
+                memcpy(dst, s.c_str(), s.size() + 1);
+                dst += s.size() + 1;
+            } else {
+                std::basic_string<WCHAR> w = to_u16(s);
+                if (!w.empty()) memcpy(dst, w.data(), w.size() * sizeof(WCHAR));
+                ((WCHAR *)dst)[w.size()] = 0;
+                dst += (w.size() + 1) * sizeof(WCHAR);
+            }
+            return ret;
+        };
 
-    buf->szFullPath                   = emit(c->full_path, true);
-    buf->CounterPath.szMachineName    = emit(c->path.machine, !c->path.machine.empty());
-    buf->CounterPath.szObjectName     = emit(c->path.object, true);
-    buf->CounterPath.szInstanceName   = emit(c->path.instance, c->path.has_instance);
-    buf->CounterPath.szParentInstance = emit(c->path.parent, !c->path.parent.empty());
-    buf->CounterPath.szCounterName    = emit(c->path.counter, true);
-    buf->szExplainText                = emit(explain_str, explain != 0);
-    *buf_sz = (DWORD)need;
+        buf->szFullPath                   = emit(c->full_path, true);
+        buf->CounterPath.szMachineName    = emit(c->path.machine, !c->path.machine.empty());
+        buf->CounterPath.szObjectName     = emit(c->path.object, true);
+        buf->CounterPath.szInstanceName   = emit(c->path.instance, c->path.has_instance);
+        buf->CounterPath.szParentInstance = emit(c->path.parent, !c->path.parent.empty());
+        buf->CounterPath.szCounterName    = emit(c->path.counter, true);
+        buf->szExplainText                = emit(explain_str, explain != 0);
+    }
+    *buf_sz = (DWORD)write_sz;
     return PDH_CSTATUS_VALID_DATA_;
 }
 
