@@ -243,9 +243,15 @@ void paint_tab(tabctl *t, HDC dc, int i)
         DRAWITEMSTRUCT_ di = {};
         di.CtlType = 101 /* ODT_TAB */; di.CtlID = id_of(t->hwnd); di.itemID = (UINT)i; di.itemAction = 1 /* ODA_DRAWENTIRE */;
         di.itemState = selected ? 1 /* ODS_SELECTED */ : 0; di.hwndItem = t->hwnd; di.hDC = dc; di.rcItem = r;
-        LPARAM data = 0; memcpy(&data, it.extra.data(), std::min<size_t>(sizeof data, it.extra.size()));
-        di.itemData = (ULONG_PTR)data;
-        send(t->notify, 0x002B, di.CtlID, (LPARAM)&di);
+        if (t->extra > sizeof(LPARAM)) {
+            di.itemData = (ULONG_PTR)it.extra.data();
+        } else {
+            ULONG_PTR data = 0;
+            size_t n = std::min<size_t>(it.extra.size(), sizeof(DWORD));
+            if (n) memcpy(&data, it.extra.data(), n);
+            di.itemData = data;
+        }
+        if (t->notify) send(t->notify, 0x002B, di.CtlID, (LPARAM)&di);
         return;
     }
     RECT c = r; c.left += t->hpad; c.right -= t->hpad;
@@ -294,8 +300,8 @@ int insert(tabctl *t, int at, const TCITEM_ *ti, bool ansi)
     item it;
     if (ti->mask & TCIF_TEXT) { it.text = text_in(ti->pszText, ansi); it.has_text = ti->pszText && ti->pszText != LPSTR_TEXTCALLBACK_; }
     it.image = (ti->mask & TCIF_IMAGE) ? ti->iImage : -1;
-    it.extra.assign(std::max<size_t>(t->extra, sizeof(LPARAM)), 0);
-    if (ti->mask & TCIF_PARAM) memcpy(it.extra.data(), &ti->lParam, it.extra.size());   /* the extra bytes follow iImage */
+    it.extra.assign(t->extra, 0);
+    if ((ti->mask & TCIF_PARAM) && t->extra > 0) memcpy(it.extra.data(), &ti->lParam, t->extra);   /* the extra bytes follow iImage */
     t->items.insert(t->items.begin() + at, it);
     if (t->items.size() == 1) t->sel = 0;
     else if (at <= t->sel) t->sel++;
@@ -308,13 +314,19 @@ int insert(tabctl *t, int at, const TCITEM_ *ti, bool ansi)
 
 LRESULT get_item(tabctl *t, int i, TCITEM_ *ti, bool ansi)
 {
-    if (!ti || i < 0 || i >= (int)t->items.size()) return FALSE;
+    if (!ti) return FALSE;
+    if (i < 0 || i >= (int)t->items.size()) {
+        if (ti->mask & TCIF_IMAGE) ti->iImage = 0;
+        if (ti->mask & TCIF_PARAM) memset(&ti->lParam, 0, t->extra > 0 ? t->extra : sizeof(LPARAM));
+        if (ti->mask & TCIF_STATE) ti->dwState = 0;
+        return FALSE;
+    }
     item &it = t->items[(size_t)i];
     if (ti->mask & TCIF_TEXT) {
         if (ti->pszText && ti->cchTextMax > 0) text_out(it.text, ti->pszText, ti->cchTextMax, ansi);
     }
     if (ti->mask & TCIF_IMAGE) ti->iImage = it.image;
-    if (ti->mask & TCIF_PARAM) memcpy(&ti->lParam, it.extra.data(), it.extra.size());
+    if ((ti->mask & TCIF_PARAM) && !it.extra.empty()) memcpy(&ti->lParam, it.extra.data(), it.extra.size());
     if (ti->mask & TCIF_STATE) ti->dwState = it.state & ti->dwStateMask;
     return TRUE;
 }
@@ -324,7 +336,7 @@ LRESULT set_item(tabctl *t, int i, const TCITEM_ *ti, bool ansi)
     item &it = t->items[(size_t)i];
     if (ti->mask & TCIF_TEXT) { it.text = text_in(ti->pszText, ansi); it.has_text = ti->pszText && ti->pszText != LPSTR_TEXTCALLBACK_; }
     if (ti->mask & TCIF_IMAGE) it.image = ti->iImage;
-    if (ti->mask & TCIF_PARAM) memcpy(it.extra.data(), &ti->lParam, it.extra.size());
+    if ((ti->mask & TCIF_PARAM) && !it.extra.empty()) memcpy(it.extra.data(), &ti->lParam, it.extra.size());
     if (ti->mask & TCIF_STATE) it.state = (it.state & ~ti->dwStateMask) | (ti->dwState & ti->dwStateMask);
     set_bounds(t);
     redraw(t);
@@ -465,7 +477,7 @@ LRESULT WINAPI tab_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x130D: { TCHITTESTINFO_ *hi = (TCHITTESTINFO_ *)lp; if (!hi) return -1; return hit(t, hi->pt, &hi->flags); }   /* TCM_HITTEST */
     case 0x130E: {   /* TCM_SETITEMEXTRA: only while there are no items */
-        if (!t->items.empty() || (int)wp < 0) return FALSE;
+        if (!t->items.empty() || (int)wp < 0 || wp > 0x100000) return FALSE;
         t->extra = (UINT)wp;
         return TRUE;
     }
