@@ -651,31 +651,6 @@ static WINAPI DWORD tt_GdiGetCodePage(HDC hdc)
     }
 }
 
-static WINAPI BOOL tt_GdiRealizationInfo(HDC hdc, void *info_ptr)
-{
-    struct FONT_REALIZATION_INFO_ {
-        DWORD size;
-        DWORD flags;
-        DWORD cache_num;
-        DWORD instance_id;
-    };
-    if (!valid_dc(hdc) || !info_ptr || !tt_mem_readable(info_ptr, sizeof(DWORD))) return FALSE;
-    FONT_REALIZATION_INFO_ *info = (FONT_REALIZATION_INFO_ *)info_ptr;
-    if (info->size < sizeof(FONT_REALIZATION_INFO_) || !tt_mem_writable(info, info->size)) return FALSE;
-    DWORD sz = info->size;
-    memset(info, 0, sz);
-    info->size = sz;
-    info->flags = 1;
-    info->cache_num = 1;
-    info->instance_id = 1;
-    return TRUE;
-}
-
-static WINAPI BOOL tt_GetFontRealizationInfo(HDC hdc, void *info_ptr)
-{
-    return tt_GdiRealizationInfo(hdc, info_ptr);
-}
-
 static WINAPI BOOL tt_GdiSetPixelFormat(HDC hdc, int format, const void *pfd)
 {
     typedef BOOL (WINAPI *spf_t)(HDC, int, const void *);
@@ -707,25 +682,6 @@ static WINAPI BOOL tt_GetCharWidthInfo(HDC hdc, void *info_ptr)
     cwi->lMaxNegC = 0;
     cwi->lMinWidthD = tm.ave > 0 ? tm.ave : 8;
     return TRUE;
-}
-
-static WINAPI BOOL tt_GetFontFileData(DWORD instance_id, DWORD file_index, uint64_t offset, void *buff, DWORD buff_size)
-{
-    (void)instance_id; (void)file_index; (void)offset;
-    if (buff_size > 0 && (!buff || !tt_mem_writable(buff, buff_size))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    tt_set_last_error(ERROR_FILE_NOT_FOUND);
-    return FALSE;
-}
-
-static WINAPI BOOL tt_GetFontFileInfo(DWORD instance_id, DWORD unknown, void *info, SIZE_T size, SIZE_T *needed)
-{
-    (void)instance_id; (void)unknown; (void)info; (void)size;
-    if (needed && tt_mem_writable(needed, sizeof(SIZE_T))) *needed = 0;
-    tt_set_last_error(ERROR_FILE_NOT_FOUND);
-    return FALSE;
 }
 
 static WINAPI BOOL tt_GetFontResourceInfoW(LPCWSTR name, DWORD *size, void *buffer, DWORD type)
@@ -878,9 +834,9 @@ TT_EXPORTS("gdi32", gdi32_ext,
     TT_X(GdiConvertToDevmodeW), TT_X(GdiDeleteSpoolFileHandle), TT_X(GdiDllInitialize),
     TT_X(GdiDrawStream), TT_X(GdiGetCodePage), TT_X(GdiGetDevmodeForPage),
     TT_X(GdiGetSpoolFileHandle), TT_X(GdiGetSpoolMessage), TT_X(GdiInitSpool),
-    TT_X(GdiRealizationInfo), TT_X(GdiSetPixelFormat), TT_X(GdiSwapBuffers),
-    TT_X(GetCharWidthInfo), TT_X(GetFontFileData), TT_X(GetFontFileInfo),
-    TT_X(GetFontRealizationInfo), TT_X(GetFontResourceInfoW), TT_X(GetGlyphOutline),
+    TT_X(GdiSetPixelFormat), TT_X(GdiSwapBuffers),
+    TT_X(GetCharWidthInfo),
+    TT_X(GetFontResourceInfoW), TT_X(GetGlyphOutline),
     TT_X(MirrorRgn), TT_X(NamedEscape), TT_X(SetMagicColors),
     TT_X(SetObjectOwner), TT_X(SetVirtualResolution),
     { "pfnRealizePalette", (void *)&exp_pfnRealizePalette },

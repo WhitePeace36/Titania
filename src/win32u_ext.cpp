@@ -1063,8 +1063,8 @@ static WINAPI BOOL tt_NtGdiGetFontFileData(DWORD instance_id, DWORD file_index, 
     if (!offset || !w32_read_val(offset, &off)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (buff_size > 0xFFFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (buff_size && (!buff || !w32_probe_w(buff, buff_size))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    W32_FN(BOOL, "gdi32", GetFontFileData, DWORD, DWORD, uint64_t, void *, DWORD);
-    return fn ? fn(instance_id, file_index, off, buff, (DWORD)buff_size) : FALSE;
+    W32_FN(BOOL, "gdi32", GetFontFileData, DWORD, DWORD, uint64_t, void *, SIZE_T);
+    return fn ? fn(instance_id, file_index, off, buff, buff_size) : FALSE;
 }
 
 static WINAPI DWORD tt_NtGdiGetGlyphOutline(HDC hdc, UINT ch, UINT format, void *metrics,

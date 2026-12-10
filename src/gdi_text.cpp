@@ -64,7 +64,7 @@ unsigned font_generation = 1;
  *   that create and delete the same fonts every frame hit it instead of fontconfig.
  * Matches: family/weight/slant/pitch (or a fallback character) -> font file, fontconfig's answer. */
 struct char_range { WCHAR first_w, last_w, brk, def; BYTE first_a, last_a; };
-struct ft_file { std::string key, path; int index = 0; FT_Face face = nullptr; mem_font *mem = nullptr; int refs = 0; bool have_range = false; char_range range{}; };
+struct ft_file { std::string key, path; DWORD id = 0; /* GetFontRealizationInfo */ int index = 0; FT_Face face = nullptr; mem_font *mem = nullptr; int refs = 0; bool have_range = false; char_range range{}; };
 std::unordered_map<std::string, ft_file *> files;
 
 std::string lower(std::string s) { for (char &c : s) c = (char)tolower((unsigned char)c); return s; }
@@ -133,6 +133,8 @@ ft_file *open_file(const std::string &path, int index, mem_font *mem)
     FT_Face face;
     if (mem ? FT_New_Memory_Face(ft, mem->data.data(), (FT_Long)mem->data.size(), index, &face) : FT_New_Face(ft, path.c_str(), index, &face)) return nullptr;
     ft_file *f = new ft_file();
+    static DWORD ids;
+    f->id = ++ids;
     f->key = key; f->path = path; f->index = index; f->face = face; f->mem = mem; f->refs = 1;
     if (mem) mem->refs++;
     files[key] = f;
@@ -1026,6 +1028,82 @@ static WINAPI DWORD tt_GetFontData(HDC h, DWORD table, DWORD offset, void *out, 
 }
 /* GetTextCharsetInfo: the realized charset and the face's FONTSIGNATURE (OS/2 Unicode and code page ranges) */
 static void font_signature(FT_Face face, DWORD sig[6]);
+/* The realized font as DirectWrite and browsers ask for it: the first is three DWORDs, the second starts with its
+ * size, 16 or 24 bytes */
+static bool realization(HDC h, DWORD *flags, DWORD *id, int *face_index)
+{
+    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+    if (!dc_font(h, &dc, &font, &f)) return false;
+    *flags = FT_IS_SCALABLE(f->main.face) ? 3 : 1; *id = f->main.file->id; *face_index = f->main.index;
+    return true;
+}
+static WINAPI BOOL tt_GdiRealizationInfo(HDC h, DWORD *info)
+{
+    DWORD flags, id; int face;
+    if (!info || !realization(h, &flags, &id, &face)) return FALSE;
+    const DWORD out[3] = { flags, 1, id };   /* (the second: a cache number) */
+    memcpy(info, out, sizeof out);
+    return TRUE;
+}
+static WINAPI BOOL tt_GetFontRealizationInfo(HDC h, void *info)
+{
+    struct { DWORD size, flags, cache_num, instance_id, file_count; WORD face_index, simulations; } out = {};
+    if (!info) return FALSE;
+    memcpy(&out.size, info, sizeof out.size);
+    if (out.size != 16 && out.size != 24) return FALSE;
+    int face;
+    if (!realization(h, &out.flags, &out.instance_id, &face)) return FALSE;
+    out.cache_num = 1; out.face_index = (WORD)face;
+    memcpy(info, &out, out.size);
+    return TRUE;
+}
+/* the open font file GetFontRealizationInfo named; NULL: the last error is set. GDI lock held */
+static ft_file *instance_file(DWORD id)
+{
+    for (const auto &e : files) if (e.second->id == id) return e.second;
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return nullptr;
+}
+/* a font's file: its time, size and path (a font in memory has no path) */
+static WINAPI BOOL tt_GetFontFileInfo(DWORD id, DWORD, void *info, SIZE_T size, SIZE_T *needed)
+{
+    if (needed) *needed = 0;
+    std::string path;
+    struct { uint64_t time, size; } out = {};
+    {
+        gdi_guard g;
+        ft_file *f = instance_file(id);
+        if (!f) return FALSE;
+        if (f->mem) out.size = f->mem->data.size();
+        path = f->path;
+    }
+    struct stat st;
+    WCHAR *w = nullptr;
+    if (!path.empty() && !stat(path.c_str(), &st)) {
+        out.size = (uint64_t)st.st_size;
+        out.time = (uint64_t)st.st_mtim.tv_sec * 10000000 + (uint64_t)st.st_mtim.tv_nsec / 100 + 116444736000000000ull;   /* FILETIME */
+        if (char *win = tt_unix_to_win(path.c_str())) { w = tt_u2w(win, -1); free(win); }
+    }
+    static const WCHAR none[1] = { 0 };
+    const size_t bytes = (w ? tt_wcslen(w) + 1 : 1) * sizeof(WCHAR), need = sizeof out + bytes;
+    if (needed) *needed = need;
+    const bool fits = info && size >= need;
+    if (fits) { memcpy(info, &out, sizeof out); memcpy((uint8_t *)info + sizeof out, w ? w : none, bytes); }
+    else tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+    free(w);
+    return fits;
+}
+static WINAPI BOOL tt_GetFontFileData(DWORD id, DWORD, uint64_t offset, void *out, SIZE_T n)
+{
+    gdi_guard g;
+    ft_file *f = instance_file(id);
+    if (!f) return FALSE;
+    if (!n || !out || !tt_mem_writable(out, n)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    FT_ULong size = 0, len = (FT_ULong)n;   /* table 0: the whole file */
+    if (FT_Load_Sfnt_Table(f->face, 0, 0, nullptr, &size) || offset > size || n > size - offset
+        || FT_Load_Sfnt_Table(f->face, 0, (FT_Long)offset, (FT_Byte *)out, &len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return TRUE;
+}
 static WINAPI int tt_GetTextCharsetInfo(HDC h, void *sig, DWORD flags)
 {
     (void)flags;
@@ -2138,7 +2216,8 @@ TT_EXPORTS("gdi32", gdi_text,
     TT_X(ExtTextOutW), TT_X(ExtTextOutA), TT_X(TextOutW), TT_X(TextOutA), TT_X(PolyTextOutW), TT_X(GetCharacterPlacementW),
     TT_X(EnumFontFamiliesExW), TT_X(EnumFontFamiliesExA), TT_X(EnumFontFamiliesW), TT_X(EnumFontFamiliesA), TT_X(EnumFontsW), TT_X(EnumFontsA),
     TT_X(AddFontResourceExW), TT_X(AddFontResourceW), TT_X(AddFontResourceA), TT_X(AddFontResourceExA), TT_X(RemoveFontResourceExW),
-    TT_X(RemoveFontResourceW), TT_X(RemoveFontResourceA), TT_X(RemoveFontResourceExA), TT_X(AddFontMemResourceEx), TT_X(RemoveFontMemResourceEx))
+    TT_X(RemoveFontResourceW), TT_X(RemoveFontResourceA), TT_X(RemoveFontResourceExA), TT_X(AddFontMemResourceEx), TT_X(RemoveFontMemResourceEx),
+    TT_X(GdiRealizationInfo), TT_X(GetFontRealizationInfo), TT_X(GetFontFileInfo), TT_X(GetFontFileData))
 TT_EXPORTS("user32", user32_text,
     TT_X(DrawTextExW), TT_X(DrawTextW), TT_X(DrawTextA), TT_X(DrawTextExA), TT_X(TabbedTextOutW), TT_X(GetTabbedTextExtentW))
 
