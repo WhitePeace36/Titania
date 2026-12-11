@@ -6515,10 +6515,13 @@ public:
             fmt_ = next_fmt;
             has_fmt_ = true;
         } else if (next_fmt.dwFlags) {
-            if (next_fmt.dwFlags & 0x6u /* DDSD_HEIGHT | DDSD_WIDTH */) {
+            if (next_fmt.dwFlags & 0x4u /* DDSD_WIDTH */) {
                 if (next_fmt.dwWidth) fmt_.dwWidth = next_fmt.dwWidth;
+                fmt_.dwFlags |= 0x4u;
+            }
+            if (next_fmt.dwFlags & 0x2u /* DDSD_HEIGHT */) {
                 if (next_fmt.dwHeight) fmt_.dwHeight = next_fmt.dwHeight;
-                fmt_.dwFlags |= next_fmt.dwFlags & 0x6u;
+                fmt_.dwFlags |= 0x2u;
             }
             if (next_fmt.dwFlags & 0x1000u /* DDSD_PIXELFORMAT */) {
                 fmt_.pf = next_fmt.pf;
@@ -6587,16 +6590,19 @@ public:
                 auto fn = (ddc_t)tt_builtin_lookup("ddraw", "DirectDrawCreate");
                 tt::IUnknown *raw_dd = nullptr;
                 if (fn && fn(nullptr, &raw_dd, nullptr) >= 0 && raw_dd) {
-                    reinterpret_cast<IDD7_VMR *>(raw_dd)->SetCooperativeLevel(nullptr, 0x8u /* DDSCL_NORMAL */);
-                    dd = make_com_shared(raw_dd, false);
-                    pthread_mutex_lock(&lock_);
-                    if (!ddraw_) ddraw_ = dd;
-                    pthread_mutex_unlock(&lock_);
+                    if (reinterpret_cast<IDD7_VMR *>(raw_dd)->SetCooperativeLevel(nullptr, 0x8u /* DDSCL_NORMAL */) >= 0) {
+                        dd = make_com_shared(raw_dd, false);
+                        pthread_mutex_lock(&lock_);
+                        if (!ddraw_) ddraw_ = dd;
+                        pthread_mutex_unlock(&lock_);
+                    } else {
+                        raw_dd->Release();
+                    }
                 }
             }
-            DWORD w = (cur_has_fmt && (cur_fmt.dwFlags & 0x6u /* DDSD_HEIGHT | DDSD_WIDTH */) && cur_fmt.dwWidth)
+            DWORD w = (cur_has_fmt && (cur_fmt.dwFlags & 0x4u /* DDSD_WIDTH */) && cur_fmt.dwWidth)
                           ? cur_fmt.dwWidth : (pin_w > 0 ? (DWORD)pin_w : 100u);
-            DWORD h = (cur_has_fmt && (cur_fmt.dwFlags & 0x6u /* DDSD_HEIGHT | DDSD_WIDTH */) && cur_fmt.dwHeight)
+            DWORD h = (cur_has_fmt && (cur_fmt.dwFlags & 0x2u /* DDSD_HEIGHT */) && cur_fmt.dwHeight)
                           ? cur_fmt.dwHeight : (pin_h > 0 ? (DWORD)pin_h : 100u);
             if (dd) {
                 DDSD2_VMR desc{};

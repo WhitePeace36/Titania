@@ -749,6 +749,11 @@ INT_PTR modal_loop(HWND h, HWND owner)
             PostQuitMessage_((int)m.wParam);
             break;
         }
+        if (!shown && (m.message == 0x000Fu /* WM_PAINT */ || m.message == 0x0113u /* WM_TIMER */) &&
+            !d->dead && !d->ended && is_window(h)) {
+            shown = true;
+            show_window(h, 5 /* SW_SHOW */);
+        }
         if (!IsDialogMessageW_(h, &m)) { TranslateMessage_(&m); DispatchMessageW_(&m); }
     }
     INT_PTR r = d->ended ? d->result : 0;

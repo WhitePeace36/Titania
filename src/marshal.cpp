@@ -1135,7 +1135,7 @@ void *const *ole32_std_iid_vtbl(const GUID &g)
     case 0x00000127: return STD_VTBL(10, 6, 4, 1, 3, 3, 4); /* IViewObject2 */
     case 0x00000131: return STD_VTBL(5, 3, 2); /* IRemUnknown */
     case 0x00000143: return STD_VTBL(5, 3, 2, 5); /* IRemUnknown2 */
-    case 0x00020402: return STD_VTBL(0, 2, 2, 1, 2, 1, 5, 2, 1, 1); /* ITypeLib */
+    case 0x00020402: return STD_VTBL(0, 2, 2, 2, 1, 1, 5, 3, 5, 1); /* ITypeLib */
     default:
         return nullptr;
     }
