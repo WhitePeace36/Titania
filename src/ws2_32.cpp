@@ -2137,7 +2137,13 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
             continue;
         }
         if (sent) break;
-        if (errno == EPIPE && __atomic_load_n(&r.s->wr_shut, __ATOMIC_RELAXED)) errno = ESHUTDOWN;
+        if (errno == EPIPE) {
+            if (__atomic_load_n(&r.s->wr_shut, __ATOMIC_RELAXED)) errno = ESHUTDOWN;
+            else if (r.s->type == SOCK_STREAM && r.s->state != ST_CONNECTED) {
+                sockaddr_storage ss; socklen_t sl = sizeof ss;
+                if (getpeername(r.fd, (sockaddr *)&ss, &sl)) errno = ENOTCONN;
+            }
+        }
         return -1;
     }
     return (ssize_t)sent;

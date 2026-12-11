@@ -329,11 +329,19 @@ static WCHAR **argv_w(const char *const *a)
     for (int i = 0; i < n; i++) w[i] = crt_path_to_w(a[i]);
     return w;
 }
+static WCHAR **envp_w(const char *const *e)
+{
+    if (!e) return NULL;
+    int n = 0; while (e[n]) n++;
+    WCHAR **w = (WCHAR **)calloc((size_t)n + 1, sizeof *w);
+    for (int i = 0; i < n; i++) w[i] = tt_a2w(e[i], -1, tt_acp);
+    return w;
+}
 static void argv_w_free(WCHAR **w) { if (!w) return; for (int i = 0; w[i]; i++) free(w[i]); free(w); }
 static intptr_t spawn_a(int mode, const char *path, const char *const *argv, const char *const *envp, bool search)
 {
     WCHAR *p = path ? crt_path_to_w(path) : NULL;
-    WCHAR **a = argv_w(argv), **e = argv_w(envp);
+    WCHAR **a = argv_w(argv), **e = envp_w(envp);
     intptr_t r = spawn_w(mode, p, a, e, search, false);
     free(p); argv_w_free(a); argv_w_free(e);
     return r;

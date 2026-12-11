@@ -370,7 +370,7 @@ template <class C> static bool env_store(CrtEnv<C> &t, C *e, size_t l)
 }
 /* _putenv/_wputenv on a UTF-8 "name=value": both tables that exist, then the process environment.
    No '=' or an empty name: -1, EINVAL (UCRT). */
-static int env_put_u8(const char *s, bool wide)
+static int env_put_u8(const char *s, bool wide, bool raw_narrow = false)
 {
     const char *eq = strchr(s, '=');
     if (!eq || eq == s) { errno = EINVAL; return -1; }
@@ -380,8 +380,8 @@ static int env_put_u8(const char *s, bool wide)
     {
         tt::ScopedLock l(crt_env_lock);
         ok = wide ? env_ensure(env_w) : env_ensure(env_a);
-        char *a = env_a.v ? tt_u2a(s, -1, tt_acp) : nullptr;
-        WCHAR *w = env_w.v ? tt_u2w(s, -1) : nullptr;
+        char *a = env_a.v ? (raw_narrow ? strdup(s) : tt_u2a(s, -1, tt_acp)) : nullptr;
+        WCHAR *w = env_w.v ? (raw_narrow ? tt_a2w(s, -1, tt_acp) : tt_u2w(s, -1)) : nullptr;
         if ((env_a.v && !a) || (env_w.v && !w)) ok = false;   /* a table that exists must get the entry */
         if (a) { size_t l = 0; while (a[l] && a[l] != '=') l++; ok = env_store(env_a, a, l) && ok; }
         if (w) { size_t l = 0; while (w[l] && w[l] != '=') l++; ok = env_store(env_w, w, l) && ok; }
@@ -479,22 +479,31 @@ static CDECL int tt__dupenv_s(char **out, size_t *len, const char *name) { retur
 static CDECL int tt__wdupenv_s(WCHAR **out, size_t *len, const WCHAR *name) { return dupenv_s_impl<WCHAR>(out, len, name, tt_crt::env_dup_w); }
 CDECL int tt_crt::u8_putenv(const char *s) { if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return -1; } return env_put_u8(s, false); }
 /* _putenv_s: "name=value" as _putenv takes it; an empty value deletes */
-static int putenv_s_u8(const char *n, const char *v, bool wide)
+static int putenv_s_u8(const char *n, const char *v, bool wide, bool raw_narrow = false)
 {
     if (!n || !v) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
     size_t nl = strlen(n), vl = strlen(v);
     char *s = (char *)malloc(nl + vl + 2);
     if (!s) { errno = ENOMEM; return ENOMEM; }
     memcpy(s, n, nl); s[nl] = '='; memcpy(s + nl + 1, v, vl + 1);
-    int r = env_put_u8(s, wide);
+    int r = env_put_u8(s, wide, raw_narrow);
     int e = r ? errno : 0;
     free(s);
     if (e) errno = e;
     return e;
 }
 CDECL int tt_crt::u8_putenv_s(const char *n, const char *v) { return putenv_s_u8(n, v, false); }
-static CDECL int tt__putenv(const char *s) { return crt_ctype_cp(nullptr) == 65001 ? u8_putenv(s) : u8_putenv(tt::AU(s)); }
-static CDECL int tt__putenv_s(const char *n, const char *v) { if (crt_ctype_cp(nullptr) == 65001) return u8_putenv_s(n, v); tt::AU a(n), b(v); return u8_putenv_s(a, b); }
+static CDECL int tt__putenv(const char *s)
+{
+    if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return -1; }
+    return crt_ctype_cp(nullptr) == 65001 ? env_put_u8(s, false, true) : u8_putenv(tt::AU(s));
+}
+static CDECL int tt__putenv_s(const char *n, const char *v)
+{
+    if (crt_ctype_cp(nullptr) == 65001) return putenv_s_u8(n, v, false, true);
+    tt::AU a(n), b(v);
+    return u8_putenv_s(a, b);
+}
 static CDECL int tt__wputenv(const WCHAR *s)
 {
     if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return -1; }

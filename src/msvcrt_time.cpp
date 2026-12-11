@@ -280,7 +280,7 @@ static ms_tm *crt_gmtime_range(int64_t t, int64_t min_t, int64_t max, ms_tm *out
     return out;
 }
 static const int64_t UCRT_GMTIME_MIN = -43200LL;
-static const int64_t UCRT_GMTIME64_MAX = MAX_TIME64 + 1605600LL;
+static const int64_t UCRT_GMTIME64_MAX = 0x793406FFFLL + 1605600LL;
 CDECL ms_tm *tt_crt::tt__localtime64(const int64_t *t) { if (!t) { crt_einval(); return NULL; } return crt_time_conv(*t, MAX_TIME64, true, &tm_buf); }
 static CDECL ms_tm *tt__gmtime64(const int64_t *t) { if (!t) { crt_einval(); return NULL; } return crt_time_conv(*t, MAX_TIME64, false, &tm_buf); }
 static CDECL int tt__gmtime64_s(ms_tm *o, const int64_t *t) { return crt_time_conv_s(o, t, 0, MAX_TIME64, false); }
