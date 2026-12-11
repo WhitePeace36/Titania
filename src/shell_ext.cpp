@@ -2642,9 +2642,9 @@ uint64_t ux_now_ms()
 }
 } // namespace
 
-static WINAPI HANDLE tt_OpenThemeData(HWND h, LPCWSTR classes) { return ux_open_theme(h, classes, 0, 96); }
-static WINAPI HANDLE tt_OpenThemeDataEx(HWND h, LPCWSTR classes, DWORD flags) { return ux_open_theme(h, classes, flags, 96); }
-static WINAPI HANDLE tt_OpenThemeDataForDpi(HWND h, LPCWSTR classes, UINT dpi) { return ux_open_theme(h, classes, 0, dpi ? dpi : 96u); }
+static WINAPI HANDLE tt_OpenThemeData(HWND h, LPCWSTR classes) { HANDLE r = ux_open_theme(h, classes, 0, 96); if (r) tt_set_last_error(0); return r; }
+static WINAPI HANDLE tt_OpenThemeDataEx(HWND h, LPCWSTR classes, DWORD flags) { HANDLE r = ux_open_theme(h, classes, flags, 96); if (r) tt_set_last_error(0); return r; }
+static WINAPI HANDLE tt_OpenThemeDataForDpi(HWND h, LPCWSTR classes, UINT dpi) { HANDLE r = ux_open_theme(h, classes, 0, dpi ? dpi : 96u); if (r) tt_set_last_error(0); return r; }
 static WINAPI HRESULT tt_CloseThemeData(HANDLE h)
 {
     if (!h) return E_HANDLE_;
@@ -2663,8 +2663,8 @@ static WINAPI HRESULT tt_CloseThemeData(HANDLE h)
     ux_theme_unref(t);
     return 0;
 }
-static WINAPI BOOL tt_IsThemeActive(void) { return TRUE; }
-static WINAPI BOOL tt_IsAppThemed(void) { return TRUE; }
+static WINAPI BOOL tt_IsThemeActive(void) { tt_set_last_error(0); return TRUE; }
+static WINAPI BOOL tt_IsAppThemed(void) { tt_set_last_error(0); return TRUE; }
 /* SetWindowTheme: empty app+id disables visual styles on this window (Windows behavior); notifies window and descendants */
 static WINAPI BOOL ux_theme_changed(HWND w, LPARAM l)
 {

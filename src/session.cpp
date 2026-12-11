@@ -1525,7 +1525,7 @@ static WINAPI BOOL tt_WTSQuerySessionInformationW(HANDLE srv, DWORD session, int
     }
     case 29: return num(0, 1);                                      /* WTSIsRemoteSession: FALSE */
     }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
     return FALSE;
 }
 static WINAPI BOOL tt_WTSQuerySessionInformationA(HANDLE srv, DWORD session, int cls, char **out, DWORD *bytes)

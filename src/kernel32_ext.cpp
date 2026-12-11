@@ -1540,20 +1540,35 @@ static WINAPI DWORD tt_K32GetProcessImageFileNameA(HANDLE p, char *buf, DWORD le
     memcpy(buf, u, l + 1); free(u);
     return (DWORD)l;
 }
+static bool psapi_check_proc(HANDLE p)
+{
+    if (p == (HANDLE)(LONG_PTR)-1) return true;
+    tt::Ref o = tt::handle(p, TT_OBJ_PROCESS);
+    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
+    DWORD granted = tt_handle_access(p);
+    if (granted && !(granted & (0x400 /* PROCESS_QUERY_INFORMATION */ | 0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */))) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return false;
+    }
+    return true;
+}
 static WINAPI BOOL tt_K32EnumProcessModulesEx(HANDLE p, HMODULE *mods, DWORD cb, DWORD *needed, DWORD filter)
 {
-    (void)p; (void)filter;
+    (void)filter;
+    if (!psapi_check_proc(p)) return FALSE;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(needed, sizeof *needed, &pst)) return set_error_ret(ERROR_NOACCESS, FALSE);
     tt::ScopedLock l(tt_loader_lock);
     DWORD n = 0;
     for (tt_module *m = tt_modules; m; m = m->next) { if ((n + 1) * sizeof(HMODULE) <= cb && mods) mods[n] = (HMODULE)m->base; n++; }
-    if (needed) *needed = n * (DWORD)sizeof(HMODULE);
+    *needed = n * (DWORD)sizeof(HMODULE);
     return TRUE;
 }
 static WINAPI BOOL tt_K32EnumProcessModules(HANDLE p, HMODULE *mods, DWORD cb, DWORD *needed) { return tt_K32EnumProcessModulesEx(p, mods, cb, needed, 3); }
 struct MODULEINFO_ { void *lpBaseOfDll; DWORD SizeOfImage; void *EntryPoint; };
 static WINAPI BOOL tt_K32GetModuleInformation(HANDLE p, HMODULE h, MODULEINFO_ *mi, DWORD cb)
 {
-    (void)p;
+    if (!psapi_check_proc(p)) return FALSE;
     MODULEINFO_ info = {};
     auto copy_info = [&](tt_module *m) -> bool {
         if (!m) return false;

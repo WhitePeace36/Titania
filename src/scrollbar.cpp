@@ -219,12 +219,12 @@ bool show_bar(HWND h, int bar, bool show)
 
 int set_info(HWND h, int bar, const SCROLLINFO_ *arg, BOOL redraw_now)
 {
-    tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     if (!arg) return 0;
     SCROLLINFO_ copy = {}, *si = &copy;   /* program memory is read without sb_lock: a fault would leave it locked */
     const UINT size = arg->cbSize;
     if (size != sizeof copy && size != sizeof copy - 4) return 0;
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     memcpy(&copy, arg, size);
     if (si->fMask & ~(SIF_ALL | SIF_DISABLENOSCROLL | SIF_RETURNPREV)) return 0;
     int ret, action = 0;   /* 1 refresh, 2 hide, 4 show */
@@ -403,8 +403,9 @@ static WINAPI int tt_SetScrollInfo(HWND h, int bar, const SCROLLINFO_ *si, BOOL 
 }
 static BOOL get_info(HWND h, int bar, SCROLLINFO_ *si)
 {
+    if (!si || (si->cbSize != sizeof *si && si->cbSize != sizeof *si - 4)) return FALSE;
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (!si || (si->fMask & ~(SIF_ALL | SIF_DISABLENOSCROLL | SIF_RETURNPREV)) || (si->cbSize != sizeof *si && si->cbSize != sizeof *si - 4)) {
+    if (si->fMask & ~(SIF_ALL | SIF_DISABLENOSCROLL | SIF_RETURNPREV)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
     sb_info now, *s = &now;

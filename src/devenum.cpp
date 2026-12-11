@@ -1973,13 +1973,17 @@ static WINAPI HANDLE tt_SetupDiCreateDeviceInfoListExW(const GUID *g, HWND p, co
 {
     (void)p; (void)r;
     if (!is_local_machine(w2s(m))) { tt_set_last_error(ERROR_INVALID_MACHINENAME); return INVALID_HANDLE_VALUE; }
-    return (HANDLE)new_set(g);
+    HANDLE h = (HANDLE)new_set(g);
+    if (h != INVALID_HANDLE_VALUE) tt_set_last_error(0);
+    return h;
 }
 static WINAPI HANDLE tt_SetupDiCreateDeviceInfoListExA(const GUID *g, HWND p, const char *m, void *r)
 {
     (void)p; (void)r;
     if (!is_local_machine(a2s(m))) { tt_set_last_error(ERROR_INVALID_MACHINENAME); return INVALID_HANDLE_VALUE; }
-    return (HANDLE)new_set(g);
+    HANDLE h = (HANDLE)new_set(g);
+    if (h != INVALID_HANDLE_VALUE) tt_set_last_error(0);
+    return h;
 }
 static WINAPI HANDLE tt_SetupDiCreateDeviceInfoList(const GUID *g, HWND p) { return tt_SetupDiCreateDeviceInfoListExW(g, p, NULL, NULL); }
 static WINAPI BOOL tt_SetupDiDestroyDeviceInfoList(HANDLE h)
@@ -2165,9 +2169,10 @@ static WINAPI BOOL tt_SetupDiEnumDeviceInfo(HANDLE h, DWORD index, SP_DEVINFO_DA
 {
     SetRef ref(h);
     if (!ref) return FALSE;
-    DWORD cb = 0; if (d) memcpy(&cb, d, 4);
-    if (!d || cb != sizeof *d) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+    if (!d) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     if (index >= ref->nodes.size()) { tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
+    DWORD cb = 0; memcpy(&cb, d, 4);
+    if (cb != sizeof *d) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     fill_devinfo(d, ref->nodes[index]);
     return TRUE;
 }

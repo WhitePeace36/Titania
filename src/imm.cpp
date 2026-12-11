@@ -347,19 +347,23 @@ void tt_imm_focus_changed(HWND old_focus, HWND new_focus)
 
 static WINAPI void *tt_ImmGetContext(HWND h)
 {
+    if (!h) return nullptr;
     if (!tt_window_get(h)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return nullptr; }
     if (thread_disabled(current_tid())) return nullptr;
     return window_ctx(h).get();
 }
-static WINAPI BOOL tt_ImmReleaseContext(HWND h, void *himc) { (void)h; return (bool)ctx_of(himc); }
+static WINAPI BOOL tt_ImmReleaseContext(HWND h, void *himc) { (void)h; return !himc || (bool)ctx_of(himc); }
 static WINAPI void *tt_ImmCreateContext(void)
 {
     imc *c = new (std::nothrow) imc();
     if (!c) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    c->open = false;
     c->tid = current_tid();
+    DWORD saved_err = tt_get_last_error();
     tt::ScopedLock l(imm_lock);
     ensure_imc_imccs_locked(c);
     live_imcs.insert(c);
+    tt_set_last_error(saved_err);
     return c;
 }
 static WINAPI BOOL tt_ImmDestroyContext(void *himc)
@@ -368,7 +372,7 @@ static WINAPI BOOL tt_ImmDestroyContext(void *himc)
     imc *del = nullptr;
     {
         tt::ScopedLock l(imm_lock);
-        if (!c || c == &default_imc || !live_imcs.erase(c)) { tt_set_last_error(87); return FALSE; }
+        if (!c || c == &default_imc || !live_imcs.erase(c)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         for (auto &a : assoc) if (a.second == c) a.second = &default_imc;
         if (--c->refs == 0) del = c;
     }

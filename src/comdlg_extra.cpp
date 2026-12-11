@@ -553,6 +553,7 @@ BOOL choose_color_common(CHOOSECOLOR_ *cc)
     NTSTATUS st = 0;
     if (!cc || !tt_probe_read_range(cc, sizeof(CHOOSECOLOR_), &st) || !tt_probe_write_range(cc, sizeof(CHOOSECOLOR_), &st)) {
         tt_comdlg_set_error(CDERR_INITIALIZATION_);
+        tt_set_last_error(0);
         return FALSE;
     }
     if (cc->lStructSize != sizeof(CHOOSECOLOR_)) {
@@ -741,6 +742,7 @@ BOOL choose_font_common(CHOOSEFONT_ *cf, bool wide)
     NTSTATUS st = 0;
     if (!cf || !tt_probe_read_range(cf, sizeof(CHOOSEFONT_), &st) || !tt_probe_write_range(cf, sizeof(CHOOSEFONT_), &st)) {
         tt_comdlg_set_error(CDERR_INITIALIZATION_);
+        tt_set_last_error(0);
         return FALSE;
     }
     if (cf->lStructSize != sizeof(CHOOSEFONT_)) {

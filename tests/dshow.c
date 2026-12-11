@@ -420,7 +420,7 @@ static void test_graph(void)
     IPin_Release(gout); IPin_Release(nin); IPin_Release(gin);
     IBaseFilter_Release(grab);
     /* files */
-    CHECK_HR(IGraphBuilder_RenderFile(g, L"no such file.avi", NULL), HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+    CHECK_HR(IGraphBuilder_RenderFile(g, L"no such file.avi", NULL), VFW_E_NOT_FOUND);
     CHECK_HR(IGraphBuilder_RenderFile(g, NULL, NULL), E_POINTER);
     f = (IBaseFilter *)1;
     CHECK_HR(IGraphBuilder_AddSourceFilter(g, L"no such file.avi", L"src", &f), HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));

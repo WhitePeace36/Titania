@@ -194,8 +194,8 @@ static void test_xaudio29(HMODULE xa_dll)
     CHECK(create && meter && reverb);
     if (!create) return;
     IXAudio2 *xa = NULL;
-    CHECK(create(NULL, 0, XAUDIO2_DEFAULT_PROCESSOR) == E_POINTER);
-    CHECK(create(&xa, 0x80, XAUDIO2_DEFAULT_PROCESSOR) == E_INVALIDARG && !xa);
+    CHECK(create(NULL, 0, XAUDIO2_DEFAULT_PROCESSOR) == XAUDIO2_E_INVALID_CALL);
+    CHECK(create(&xa, 0x80, XAUDIO2_DEFAULT_PROCESSOR) == XAUDIO2_E_INVALID_CALL && !xa);
     CHECK(create(&xa, 0, XAUDIO2_DEFAULT_PROCESSOR) == S_OK && xa);
     if (!xa) return;
     IXAudio2Extension *ext = NULL; UINT32 num = 0, den = 0;

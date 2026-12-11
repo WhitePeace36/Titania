@@ -349,7 +349,8 @@ bool str_out(void *buf, DWORD n, const wstr &s, bool wide, size_t *written)
 BOOL file_dialog(OFN *o, bool save, bool wide)
 {
     dlg_error = 0;
-    if (!o || (o->lStructSize != sizeof(OFN) && o->lStructSize != OFN_SIZE_400)) { dlg_error = CDERR_STRUCTSIZE; return FALSE; }
+    if (!o) { dlg_error = CDERR_INITIALIZATION; tt_set_last_error(0); return FALSE; }
+    if (o->lStructSize != sizeof(OFN) && o->lStructSize != OFN_SIZE_400) { dlg_error = CDERR_STRUCTSIZE; return FALSE; }
     if (!o->lpstrFile || !o->nMaxFile) { dlg_error = CDERR_INITIALIZATION; return FALSE; }
     if (o->Flags & (OFN_ENABLEHOOK | OFN_ENABLETEMPLATE)) TT_FIXME("file dialog hooks/templates are not supported by the portal dialog\n");
     tt_portal_request req;

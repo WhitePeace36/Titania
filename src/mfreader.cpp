@@ -16,6 +16,8 @@
 #include "mf_d3d.h"
 #include "mf_dxva_ifaces.h"
 #include <pthread.h>
+#include <errno.h>
+#include <sys/stat.h>
 #include <deque>
 #include <string>
 #include <vector>
@@ -822,10 +824,19 @@ char *tt_mf_unix_url(const WCHAR *url)
 
 static WINAPI HRESULT tt_MFCreateSourceReaderFromURL(const WCHAR *url, IMFAttributes_ *attrs, IMFSourceReader_ **out)
 {
-    if (!url || !out) return E_POINTER;
+    if (!out) return E_POINTER;
     *out = nullptr;
+    if (!url) return E_INVALIDARG;
     if (!tt_mf_started()) return MF_E_PLATFORM_NOT_INITIALIZED;
     char *u = tt_mf_unix_url(url);
+    if (!u || !*u) { free(u); return E_INVALIDARG; }
+    if (!strstr(u, "://")) {
+        struct stat st;
+        if (stat(u, &st) != 0 && (errno == ENOENT || errno == ENOTDIR)) {
+            free(u);
+            return (HRESULT)0x80070002u;   /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
+        }
+    }
     HRESULT hr = create_reader(u, nullptr, attrs, out);
     free(u);
     return hr;

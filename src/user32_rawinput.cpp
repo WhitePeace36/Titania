@@ -105,7 +105,7 @@ static DWORD raw_check(const RAWINPUTDEVICE &d)
 static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, UINT sz)
 {
     if (sz != sizeof(RAWINPUTDEVICE)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (n && !d) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (n && !d) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     NTSTATUS probe_st = 0;
     if (n > 0x10000 || (n && !tt_probe_read_range(d, (size_t)n * sizeof *d, &probe_st))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     std::vector<RAWINPUTDEVICE> in(d, d + n);
@@ -159,13 +159,17 @@ static WINAPI TT_NOSP UINT tt_GetRawInputData(HANDLE h, UINT cmd, void *data, UI
      * 32-bit program got ERROR_INVALID_HANDLE and no raw input). The handle is checked first, an
      * unknown command after the header size (Wine's order; bug: any command was RID_INPUT) */
     const UINT hsize = (UINT)offsetof(RAWINPUT, d);
+    if (__builtin_expect(hdr != hsize, 0)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return (UINT)-1;
+    }
     uintptr_t hv = (uintptr_t)h;
     RAWINPUT ri;
     if (__builtin_expect((hv & ~(uintptr_t)0xFFFFFF) != 0x52000000u || !(hv & 0xFFFFFF) || !ms_raw_get(h, &ri), 0)) {
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return (UINT)-1;
     }
-    if (__builtin_expect(hdr != hsize || (cmd != 0x10000005 /* RID_HEADER */ && cmd != 0x10000003 /* RID_INPUT */), 0)) {
+    if (__builtin_expect(cmd != 0x10000005 /* RID_HEADER */ && cmd != 0x10000003 /* RID_INPUT */, 0)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return (UINT)-1;
     }
@@ -436,7 +440,8 @@ static std::vector<tt_joy_info> raw_joysticks(void)
 }
 static WINAPI UINT tt_GetRawInputDeviceList(RAWINPUTDEVICELIST *l, UINT *n, UINT sz)
 {
-    if (!n || sz != sizeof(RAWINPUTDEVICELIST)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
+    if (sz != sizeof(RAWINPUTDEVICELIST)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (UINT)-1; }
+    if (!n) { tt_set_last_error(ERROR_NOACCESS_); return (UINT)-1; }
     std::vector<tt_joy_info> js = raw_joysticks();
     UINT count = 2 + (UINT)js.size();
     if (!l) { *n = count; return 0; }

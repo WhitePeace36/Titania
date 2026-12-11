@@ -1085,7 +1085,7 @@ public:
             tt::ScopedLock l(lock_);
             if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
             hr = AddSourceFilter(file, file, &src);
-            if (hr < 0) return hr;
+            if (hr < 0) return hr == (HRESULT)0x80070002u ? VFW_E_NOT_FOUND : hr;
             RenderResult r;
             std::vector<IBaseFilter_ *> visited;
             std::vector<GUID> visited_clsids;

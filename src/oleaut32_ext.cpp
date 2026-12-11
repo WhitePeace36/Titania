@@ -2732,18 +2732,21 @@ struct DispTypeInfoImpl final : ITypeInfo {
 
 static WINAPI HRESULT tt_CreateDispTypeInfo(INTERFACEDATA_ *pidata, LCID lcid, ITypeInfo **pptinfo)
 {
-    if (!pidata || !pptinfo) return E_INVALIDARG;
+    if (!pptinfo) return E_INVALIDARG;
     *pptinfo = nullptr;
-    if (pidata->cMembers && !pidata->pmethdata) return E_INVALIDARG;
-    if (pidata->cMembers > 65535) return E_INVALIDARG;
-    for (UINT i = 0; i < pidata->cMembers; i++) {
-        const METHODDATA_ &md = pidata->pmethdata[i];
-        if (md.cArgs > 1024 || (md.cArgs && !md.ppdata)) return E_INVALIDARG;
+    if (pidata) {
+        if (pidata->cMembers && !pidata->pmethdata) return E_INVALIDARG;
+        if (pidata->cMembers > 65535) return E_INVALIDARG;
+        for (UINT i = 0; i < pidata->cMembers; i++) {
+            const METHODDATA_ &md = pidata->pmethdata[i];
+            if (md.cArgs > 1024 || (md.cArgs && !md.ppdata)) return E_INVALIDARG;
+        }
     }
     DispTypeInfoImpl *ti = new (std::nothrow) DispTypeInfoImpl(lcid);
     if (!ti) return E_OUTOFMEMORY;
-    ti->methods.reserve(pidata->cMembers);
-    for (UINT i = 0; i < pidata->cMembers; i++) {
+    UINT count = pidata ? pidata->cMembers : 0;
+    ti->methods.reserve(count);
+    for (UINT i = 0; i < count; i++) {
         const METHODDATA_ &md = pidata->pmethdata[i];
         DispMethodCopy c = {};
         if (md.szName) c.name = md.szName;

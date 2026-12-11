@@ -586,9 +586,9 @@ HRESULT WINAPI XAudio2::QueryInterface(const GUID &iid, void **out)
 
 HRESULT xa2_create(IXAudio2 **out, UINT32 flags, bool v28)
 {
-    if (!out) return E_POINTER;
+    if (!out) return XAUDIO2_E_INVALID_CALL;
     *out = nullptr;
-    if (flags & ~XAUDIO2_DEBUG_ENGINE) return E_INVALIDARG;
+    if (flags & ~XAUDIO2_DEBUG_ENGINE) return XAUDIO2_E_INVALID_CALL;
     *out = new (std::nothrow) XAudio2(v28);
     return *out ? S_OK : E_OUTOFMEMORY;
 }

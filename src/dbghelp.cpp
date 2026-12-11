@@ -310,6 +310,10 @@ bool lookup(sym_process *p, DWORD64 addr, std::string *name, DWORD64 *start, DWO
 /* ------------------------------------------------------------------ symbol handler */
 static WINAPI BOOL tt_SymInitializeW(HANDLE process, const WCHAR *path, BOOL invade)
 {
+    if (invade && !is_self(process) && !api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetProcessId")(process)) {
+        tt_set_last_error(0xC000000Bu /* STATUS_INVALID_CID */);
+        return FALSE;
+    }
     tt::ScopedLock l(sym_lock);
     for (sym_process *p : procs) if (p->handle == process) return TRUE;   /* native also succeeds again */
     sym_process *p = new (std::nothrow) sym_process();
@@ -4265,7 +4269,12 @@ static WINAPI BOOL tt_EnumerateLoadedModules(HANDLE process, enum_mod32_t cb, vo
     return tt_EnumerateLoadedModules64(process, to_m32, &m);
 }
 #endif
-static WINAPI IMAGE_NT_HEADERS *tt_ImageNtHeader(void *base) { return (IMAGE_NT_HEADERS *)nt_of(base); }
+static WINAPI IMAGE_NT_HEADERS *tt_ImageNtHeader(void *base)
+{
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)nt_of(base);
+    if (!nt) tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */);
+    return nt;
+}
 static WINAPI void *tt_ImageDirectoryEntryToDataEx(void *base, BOOLEAN mapped, USHORT entry, ULONG *size, IMAGE_SECTION_HEADER **found)
 {
     if (found) *found = nullptr;

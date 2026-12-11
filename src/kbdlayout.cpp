@@ -490,8 +490,10 @@ UINT tt_kbd_map_vk(HANDLE hkl, UINT code, UINT type)
         if (n != 1) return 0;
         return out[0] | (dead ? 0x80000000u : 0u);
     }
+    default:
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
     }
-    return 0;
 }
 
 /* the layouts themselves */

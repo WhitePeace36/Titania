@@ -2110,13 +2110,13 @@ static CDECL void *tt_fopen(const char *p, const char *m) { return fsopen_a(p, m
 static CDECL void *tt__wfopen(const WCHAR *p, const WCHAR *m) { return wfsopen(p, m, SH_DENYNO_, false); }
 static CDECL int tt_fopen_s(void **out, const char *p, const char *m)
 {
-    if (!out) { fail_pmt(EINVAL_); return EINVAL_; }
+    if (!out || !p || !*p || !m || !*m) { if (out) *out = nullptr; fail_pmt(EINVAL_); return EINVAL_; }
     *out = fsopen_a(p, m, SH_SECURE_, false);
     return *out ? 0 : errno;
 }
 static CDECL int tt__wfopen_s(void **out, const WCHAR *p, const WCHAR *m)
 {
-    if (!out) { fail_pmt(EINVAL_); return EINVAL_; }
+    if (!out || !p || !*p || !m || !*m) { if (out) *out = nullptr; fail_pmt(EINVAL_); return EINVAL_; }
     *out = wfsopen(p, m, SH_SECURE_, false);
     return *out ? 0 : errno;
 }
@@ -2127,13 +2127,13 @@ static CDECL void *ucrt_fopen(const char *p, const char *m) { return fsopen_a(p,
 static CDECL void *ucrt__wfopen(const WCHAR *p, const WCHAR *m) { return wfsopen(p, m, SH_DENYNO_, true); }
 static CDECL int ucrt_fopen_s(void **out, const char *p, const char *m)
 {
-    if (!out) { fail_pmt(EINVAL_); return EINVAL_; }
+    if (!out || !p || !*p || !m || !*m) { if (out) *out = nullptr; fail_pmt(EINVAL_); return EINVAL_; }
     *out = fsopen_a(p, m, SH_SECURE_, true);
     return *out ? 0 : errno;
 }
 static CDECL int ucrt__wfopen_s(void **out, const WCHAR *p, const WCHAR *m)
 {
-    if (!out) { fail_pmt(EINVAL_); return EINVAL_; }
+    if (!out || !p || !*p || !m || !*m) { if (out) *out = nullptr; fail_pmt(EINVAL_); return EINVAL_; }
     *out = wfsopen(p, m, SH_SECURE_, true);
     return *out ? 0 : errno;
 }
