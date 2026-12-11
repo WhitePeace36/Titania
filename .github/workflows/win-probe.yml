@@ -1,0 +1,90 @@
+name: win-probe
+on:
+  push:
+    branches:
+      - 'win-probe/*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Build and run Windows 26100 Error-Code Oracle and Test Suites (x64 & x86)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          $vcvars64 = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          $vcvars32 = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars32.bat"
+          if (-not (Test-Path $vcvars64)) {
+            $vcvars64 = (Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter vcvars64.bat -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+            $vcvars32 = (Get-ChildItem "C:\Program Files\Microsoft Visual Studio" -Recurse -Filter vcvars32.bat -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          }
+          $libs = "user32.lib gdi32.lib advapi32.lib ole32.lib oleaut32.lib"
+
+          foreach ($pair in @(@("x64", $vcvars64), @("x86", $vcvars32))) {
+            $arch = $pair[0]
+            $vc = $pair[1]
+            if (-not $vc) { continue }
+
+            cmd /c "`"$vc`" && cl /nologo /O2 /Fe:out\oracle_$arch.exe tools\win_probe\errcode_oracle.c $libs" > "out\build_oracle_$arch.log" 2>&1
+            if (Test-Path "out\oracle_$arch.exe") {
+              & ".\out\oracle_$arch.exe" > "out\oracle_win26100_$arch.tsv" 2> "out\oracle_win26100_${arch}_err.log"
+              "oracle_$arch rc=$LASTEXITCODE" | Out-File -Append "out\summary_oracle.txt"
+            } else {
+              "oracle_$arch BUILD_FAILED" | Out-File -Append "out\summary_oracle.txt"
+            }
+
+            cmd /c "`"$vc`" && cl /nologo /O2 /Fe:out\probe_$arch.exe tools\win_probe\probe.c" > "out\build_probe_$arch.log" 2>&1
+            if (Test-Path "out\probe_$arch.exe") {
+              & ".\out\probe_$arch.exe" > "out\probe_$arch.txt" 2>&1
+            }
+
+            foreach ($id in @("749", "767", "786")) {
+              $src = "tests\win26100_errcodes_$id.c"
+              if (Test-Path $src) {
+                cmd /c "`"$vc`" && cl /nologo /O2 /Fe:out\errcodes_${id}_$arch.exe $src $libs" > "out\build_errcodes_${id}_$arch.log" 2>&1
+                if (Test-Path "out\errcodes_${id}_$arch.exe") {
+                  & ".\out\errcodes_${id}_$arch.exe" > "out\errcodes_${id}_$arch.txt" 2>&1
+                  "errcodes_${id}_$arch rc=$LASTEXITCODE" | Out-File -Append "out\summary_oracle.txt"
+                } else {
+                  "errcodes_${id}_$arch BUILD_FAILED" | Out-File -Append "out\summary_oracle.txt"
+                }
+              }
+            }
+          }
+          Remove-Item -Force -ErrorAction SilentlyContinue out\*.exe, *.obj
+
+      - name: Upload oracle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-oracle-results
+          path: out/
+          retention-days: 7
+
+      - name: Publish results to win-probe-results branch
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          rm -rf /tmp/probe-repo
+          mkdir -p /tmp/probe-repo
+          cp -r out/* /tmp/probe-repo/
+          cd /tmp/probe-repo
+          git init -b win-probe-results
+          git config --global --add safe.directory '*'
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .
+          git commit -m "win-oracle results for ${GITHUB_SHA} (${GITHUB_REF_NAME})"
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push --force origin HEAD:refs/heads/win-probe-results 2>&1
+          exit 0
