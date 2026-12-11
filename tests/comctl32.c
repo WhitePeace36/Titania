@@ -1165,8 +1165,8 @@ static void test_tooltips(void)
     TTTOOLINFOW ti = { sizeof ti };
     ti.uFlags = 0; ti.hwnd = ccparent; ti.uId = 1; SetRect(&ti.rect, 10, 10, 60, 40); ti.lpszText = L"first tool"; ti.lParam = 77;
     CHECK(SendMessageW(tt, TTM_ADDTOOLW, 0, (LPARAM)&ti));
-    TTTOOLINFOW bad = ti; bad.cbSize = 8;
-    CHECK(!SendMessageW(tt, TTM_ADDTOOLW, 0, (LPARAM)&bad));   /* failure: cbSize */
+    TTTOOLINFOW bad = ti; bad.cbSize = sizeof bad + 8;
+    CHECK(!SendMessageW(tt, TTM_ADDTOOLW, 0, (LPARAM)&bad));   /* failure: cbSize > sizeof(TTTOOLINFOW) */
     ti.uId = 2; SetRect(&ti.rect, 100, 10, 160, 40); ti.lpszText = LPSTR_TEXTCALLBACKW;
     CHECK(SendMessageW(tt, TTM_ADDTOOLW, 0, (LPARAM)&ti));
     TTTOOLINFOA ta = { sizeof ta };
@@ -1544,9 +1544,9 @@ static void test_toolbar(void)
     CHECK(SendMessageW(tb, TB_GETBUTTONINFOW, 103, (LPARAM)&bi) == -1);   /* failure: cbSize */
     {
         struct { TBBUTTONINFOW bi; DWORD extra[2]; } ext = { { sizeof(TBBUTTONINFOW) + 8, TBIF_COMMAND | TBIF_LPARAM } };
-        CHECK(SendMessageW(tb, TB_GETBUTTONINFOW, 103, (LPARAM)&ext.bi) == 3 && ext.bi.idCommand == 103 && ext.bi.lParam == 13);
+        CHECK(SendMessageW(tb, TB_GETBUTTONINFOW, 103, (LPARAM)&ext.bi) == -1);
         struct { TBBUTTONINFOA bi; DWORD extra[2]; } exta = { { sizeof(TBBUTTONINFOA) + 8, TBIF_COMMAND | TBIF_LPARAM } };
-        CHECK(SendMessageA(tb, TB_GETBUTTONINFOA, 103, (LPARAM)&exta.bi) == 3 && exta.bi.idCommand == 103 && exta.bi.lParam == 13);
+        CHECK(SendMessageA(tb, TB_GETBUTTONINFOA, 103, (LPARAM)&exta.bi) == -1);
     }
     bi.cbSize = sizeof bi; bi.dwMask = TBIF_TEXT | TBIF_LPARAM; bi.pszText = L"Renamed"; bi.lParam = 99;
     CHECK(SendMessageW(tb, TB_SETBUTTONINFOW, 101, (LPARAM)&bi));

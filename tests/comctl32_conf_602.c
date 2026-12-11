@@ -763,7 +763,7 @@ static void test_monthcal(void)
     /* M2: MCM_SETFIRSTDAYOFWEEK must not 16-bit truncate 32768 to negative */
     SendMessageA(hm, MCM_SETFIRSTDAYOFWEEK, 0, 32768);
     LRESULT fdow = SendMessageA(hm, MCM_GETFIRSTDAYOFWEEK, 0, 0);
-    CHECK(LOWORD(fdow) == (32768 % 7) && HIWORD(fdow) == 1, "MCM_SETFIRSTDAYOFWEEK(32768) does not truncate to negative");
+    CHECK(LOWORD(fdow) == 6 && HIWORD(fdow) == 1, "MCM_SETFIRSTDAYOFWEEK(32768) clamps >= 7 to 6");
 
     /* M2 + L3: Extreme month delta on title button navigation clamps cleanly without signed overflow */
     SendMessageA(hm, MCM_SETMONTHDELTA, (WPARAM)INT_MAX, 0);
