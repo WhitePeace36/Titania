@@ -16378,12 +16378,13 @@ __declspec(noinline)
 #else
 __attribute__((noinline))
 #endif
-static void p9_burn_stack(int depth)
+static int p9_burn_stack(int depth)
 {
     volatile char buf[4096];
     buf[0] = (char)depth;
     g_p9_sink += buf[0];
-    if (depth < 100000) p9_burn_stack(depth + 1);
+    if (depth < 100000) return buf[0] + p9_burn_stack(depth + 1);
+    return buf[0];
 }
 
 #ifndef _MSC_VER
@@ -16976,8 +16977,9 @@ static void probe_pass9_com_seh(void)
                     PVOID hdata = NULL; DWORD64 estab = 0;
                     pVirtUnw(0, base, base + 4, &rf, &ctx, &hdata, &estab, NULL);
                     _ret = (ctx.Rip == 0x1122334455667788ULL &&
-                            ctx.Rsp == (DWORD64)(uintptr_t)&fake_stack[6] &&
-                            estab == (DWORD64)(uintptr_t)&fake_stack[6]) ? 1 : 0;
+                            ctx.Rsp == (DWORD64)(uintptr_t)&fake_stack[6]) ? 1 : 0;
+                    snprintf(_extra, sizeof(_extra), "eoff=%ld",
+                             (long)((intptr_t)estab - (intptr_t)&fake_stack[0]));
                 PROBE_END();
             }
 
@@ -17224,6 +17226,143 @@ static DWORD WINAPI p9_http_server_thread(LPVOID param)
         }
         pClose(c);
     }
+    return 0;
+}
+
+typedef struct {
+    WORD port;
+    volatile int step;
+    int ok_st_cl; DWORD st_ok, cl_ok;
+    int ok_hdr, hdr_eq;
+    int ok_miss; DWORD miss_gle;
+    int ok_body;
+    int ok_redir_auto;
+    int ok_redir_never, redir_loc_eq;
+    int ok_404;
+    int ok_post;
+} p9_http_cli_t;
+
+static DWORD WINAPI p9_http_client_thread(LPVOID param)
+{
+    typedef void *(WINAPI *fn_WHOpen)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
+    typedef void *(WINAPI *fn_WHConnect)(void *, LPCWSTR, WORD, DWORD);
+    typedef void *(WINAPI *fn_WHOpenReq)(void *, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR *, DWORD);
+    typedef BOOL  (WINAPI *fn_WHSendReq)(void *, LPCWSTR, DWORD, void *, DWORD, DWORD, DWORD_PTR);
+    typedef BOOL  (WINAPI *fn_WHRecvResp)(void *, void *);
+    typedef BOOL  (WINAPI *fn_WHQueryHdrs)(void *, DWORD, LPCWSTR, void *, DWORD *, DWORD *);
+    typedef BOOL  (WINAPI *fn_WHQueryAvail)(void *, DWORD *);
+    typedef BOOL  (WINAPI *fn_WHReadData)(void *, void *, DWORD, DWORD *);
+    typedef BOOL  (WINAPI *fn_WHSetOpt)(void *, DWORD, void *, DWORD);
+    typedef BOOL  (WINAPI *fn_WHSetTmo)(void *, int, int, int, int);
+    typedef BOOL  (WINAPI *fn_WHClose)(void *);
+
+    p9_http_cli_t *c = (p9_http_cli_t *)param;
+    c->step = 1;
+    fn_WHOpen pWHOpen = (fn_WHOpen)gpa("winhttp.dll", "WinHttpOpen");
+    fn_WHConnect pWHConn = (fn_WHConnect)gpa("winhttp.dll", "WinHttpConnect");
+    fn_WHOpenReq pWHReq = (fn_WHOpenReq)gpa("winhttp.dll", "WinHttpOpenRequest");
+    fn_WHSendReq pWHSend = (fn_WHSendReq)gpa("winhttp.dll", "WinHttpSendRequest");
+    fn_WHRecvResp pWHRecv = (fn_WHRecvResp)gpa("winhttp.dll", "WinHttpReceiveResponse");
+    fn_WHQueryHdrs pWHQH = (fn_WHQueryHdrs)gpa("winhttp.dll", "WinHttpQueryHeaders");
+    fn_WHQueryAvail pWHQA = (fn_WHQueryAvail)gpa("winhttp.dll", "WinHttpQueryDataAvailable");
+    fn_WHReadData pWHRead = (fn_WHReadData)gpa("winhttp.dll", "WinHttpReadData");
+    fn_WHSetOpt pWHSetOpt = (fn_WHSetOpt)gpa("winhttp.dll", "WinHttpSetOption");
+    fn_WHSetTmo pWHSetTmo = (fn_WHSetTmo)gpa("winhttp.dll", "WinHttpSetTimeouts");
+    fn_WHClose pWHClose = (fn_WHClose)gpa("winhttp.dll", "WinHttpCloseHandle");
+    if (!pWHOpen || !pWHConn || !pWHReq || !pWHSend || !pWHRecv || !pWHQH || !pWHRead || !pWHClose) return 0;
+
+    c->step = 2;
+    void *hSess = pWHOpen(L"P9Oracle/1.0", 1 /* NO_PROXY */, NULL, NULL, 0);
+    c->step = 3;
+    if (hSess && pWHSetTmo) pWHSetTmo(hSess, 2000, 2000, 2000, 2000);
+    c->step = 4;
+    void *hCon = hSess ? pWHConn(hSess, L"127.0.0.1", c->port, 0) : NULL;
+    if (hCon) {
+        c->step = 5;
+        void *req = pWHReq(hCon, L"GET", L"/ok", NULL, NULL, NULL, 0);
+        c->step = 6;
+        BOOL sr = req ? pWHSend(req, NULL, 0, NULL, 0, 0, 0) : FALSE;
+        c->step = 7;
+        BOOL rr = sr ? pWHRecv(req, NULL) : FALSE;
+        c->step = 8;
+
+        DWORD stsz = sizeof(c->st_ok), clsz = sizeof(c->cl_ok);
+        BOOL q1 = rr ? pWHQH(req, 19u | 0x20000000u, NULL, &c->st_ok, &stsz, NULL) : FALSE;
+        BOOL q2 = rr ? pWHQH(req, 5u | 0x20000000u, NULL, &c->cl_ok, &clsz, NULL) : FALSE;
+        c->ok_st_cl = (sr && rr && q1 && q2) ? 1 : 0;
+
+        WCHAR hv[64]; DWORD hsz = sizeof(hv); hv[0] = 0;
+        c->ok_hdr = (rr && pWHQH(req, 65535u, L"X-Oracle-Test", hv, &hsz, NULL)) ? 1 : 0;
+        c->hdr_eq = (wcscmp(hv, L"Pass9Value") == 0) ? 1 : 0;
+
+        hsz = sizeof(hv);
+        SetLastError(0);
+        c->ok_miss = (rr && pWHQH(req, 65535u, L"X-No-Such-Hdr", hv, &hsz, NULL)) ? 1 : 0;
+        c->miss_gle = GetLastError();
+
+        char body[32]; memset(body, 0, sizeof(body));
+        DWORD tot = 0, rd = 0, avail = 0;
+        if (rr && pWHQA) pWHQA(req, &avail);
+        while (rr && tot < sizeof(body) - 1) {
+            rd = 0;
+            if (!pWHRead(req, body + tot, (DWORD)(sizeof(body) - 1 - tot), &rd) || rd == 0) break;
+            tot += rd;
+        }
+        c->ok_body = (tot == 11 && memcmp(body, "HelloPass09", 11) == 0) ? 1 : 0;
+        if (req) pWHClose(req);
+
+        c->step = 9;
+        void *r2 = pWHReq(hCon, L"GET", L"/redir", NULL, NULL, NULL, 0);
+        BOOL ok2 = r2 && pWHSend(r2, NULL, 0, NULL, 0, 0, 0) && pWHRecv(r2, NULL);
+        DWORD st2 = 0, ssz2 = sizeof(st2);
+        if (ok2) pWHQH(r2, 19u | 0x20000000u, NULL, &st2, &ssz2, NULL);
+        char b2[32]; memset(b2, 0, sizeof(b2)); DWORD tot2 = 0, rd2 = 0;
+        while (ok2 && tot2 < sizeof(b2) - 1 && pWHRead(r2, b2 + tot2, (DWORD)(sizeof(b2) - 1 - tot2), &rd2) && rd2 > 0) tot2 += rd2;
+        if (r2) pWHClose(r2);
+        c->ok_redir_auto = (ok2 && st2 == 200 && tot2 == 11 && memcmp(b2, "HelloPass09", 11) == 0) ? 1 : 0;
+
+        c->step = 10;
+        if (pWHSetOpt) {
+            void *r3 = pWHReq(hCon, L"GET", L"/redir", NULL, NULL, NULL, 0);
+            DWORD pol = 0;
+            if (r3) pWHSetOpt(r3, 88, &pol, sizeof(pol));
+            BOOL ok3 = r3 && pWHSend(r3, NULL, 0, NULL, 0, 0, 0) && pWHRecv(r3, NULL);
+            DWORD st3 = 0, ssz3 = sizeof(st3);
+            WCHAR loc[64]; DWORD lsz = sizeof(loc); loc[0] = 0;
+            if (ok3) {
+                pWHQH(r3, 19u | 0x20000000u, NULL, &st3, &ssz3, NULL);
+                pWHQH(r3, 33u, NULL, loc, &lsz, NULL);
+            }
+            if (r3) pWHClose(r3);
+            c->ok_redir_never = (ok3 && st3 == 302) ? 1 : 0;
+            c->redir_loc_eq = (wcscmp(loc, L"/ok") == 0) ? 1 : 0;
+        }
+
+        c->step = 11;
+        void *r4 = pWHReq(hCon, L"GET", L"/404", NULL, NULL, NULL, 0);
+        BOOL ok4 = r4 && pWHSend(r4, NULL, 0, NULL, 0, 0, 0) && pWHRecv(r4, NULL);
+        DWORD st4 = 0, ssz4 = sizeof(st4);
+        if (ok4) pWHQH(r4, 19u | 0x20000000u, NULL, &st4, &ssz4, NULL);
+        char b4[16]; memset(b4, 0, sizeof(b4)); DWORD rd4 = 0;
+        if (ok4) pWHRead(r4, b4, sizeof(b4) - 1, &rd4);
+        if (r4) pWHClose(r4);
+        c->ok_404 = (ok4 && st4 == 404 && rd4 == 4 && memcmp(b4, "Nope", 4) == 0) ? 1 : 0;
+
+        c->step = 12;
+        void *r5 = pWHReq(hCon, L"POST", L"/echo", NULL, NULL, NULL, 0);
+        char payload[] = "PingBody";
+        BOOL ok5 = r5 && pWHSend(r5, NULL, 0, payload, 8, 8, 0) && pWHRecv(r5, NULL);
+        DWORD st5 = 0, ssz5 = sizeof(st5);
+        if (ok5) pWHQH(r5, 19u | 0x20000000u, NULL, &st5, &ssz5, NULL);
+        char b5[16]; memset(b5, 0, sizeof(b5)); DWORD tot5 = 0, rd5 = 0;
+        while (ok5 && tot5 < sizeof(b5) - 1 && pWHRead(r5, b5 + tot5, (DWORD)(sizeof(b5) - 1 - tot5), &rd5) && rd5 > 0) tot5 += rd5;
+        if (r5) pWHClose(r5);
+        c->ok_post = (ok5 && st5 == 200 && tot5 == 8 && memcmp(b5, "PingBody", 8) == 0) ? 1 : 0;
+    }
+    c->step = 13;
+    if (hCon) pWHClose(hCon);
+    if (hSess) pWHClose(hSess);
+    c->step = 99;
     return 0;
 }
 
@@ -17524,148 +17663,62 @@ static void probe_pass9_net_crypto(void)
             PROBE_END();
         }
 
-        /* --- p9.http.*: Localhost HTTP/1.1 loopback server + WinHTTP --- */
+        /* --- p9.http.*: Localhost HTTP/1.1 loopback server + WinHTTP (bounded 6s) --- */
         {
-            typedef void *(WINAPI *fn_WHOpen)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
-            typedef void *(WINAPI *fn_WHConnect)(void *, LPCWSTR, WORD, DWORD);
-            typedef void *(WINAPI *fn_WHOpenReq)(void *, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR *, DWORD);
-            typedef BOOL  (WINAPI *fn_WHSendReq)(void *, LPCWSTR, DWORD, void *, DWORD, DWORD, DWORD_PTR);
-            typedef BOOL  (WINAPI *fn_WHRecvResp)(void *, void *);
-            typedef BOOL  (WINAPI *fn_WHQueryHdrs)(void *, DWORD, LPCWSTR, void *, DWORD *, DWORD *);
-            typedef BOOL  (WINAPI *fn_WHQueryAvail)(void *, DWORD *);
-            typedef BOOL  (WINAPI *fn_WHReadData)(void *, void *, DWORD, DWORD *);
-            typedef BOOL  (WINAPI *fn_WHSetOpt)(void *, DWORD, void *, DWORD);
-            typedef BOOL  (WINAPI *fn_WHSetTmo)(void *, int, int, int, int);
-            typedef BOOL  (WINAPI *fn_WHClose)(void *);
-
-            fn_WHOpen pWHOpen = (fn_WHOpen)gpa("winhttp.dll", "WinHttpOpen");
-            fn_WHConnect pWHConn = (fn_WHConnect)gpa("winhttp.dll", "WinHttpConnect");
-            fn_WHOpenReq pWHReq = (fn_WHOpenReq)gpa("winhttp.dll", "WinHttpOpenRequest");
-            fn_WHSendReq pWHSend = (fn_WHSendReq)gpa("winhttp.dll", "WinHttpSendRequest");
-            fn_WHRecvResp pWHRecv = (fn_WHRecvResp)gpa("winhttp.dll", "WinHttpReceiveResponse");
-            fn_WHQueryHdrs pWHQH = (fn_WHQueryHdrs)gpa("winhttp.dll", "WinHttpQueryHeaders");
-            fn_WHQueryAvail pWHQA = (fn_WHQueryAvail)gpa("winhttp.dll", "WinHttpQueryDataAvailable");
-            fn_WHReadData pWHRead = (fn_WHReadData)gpa("winhttp.dll", "WinHttpReadData");
-            fn_WHSetOpt pWHSetOpt = (fn_WHSetOpt)gpa("winhttp.dll", "WinHttpSetOption");
-            fn_WHSetTmo pWHSetTmo = (fn_WHSetTmo)gpa("winhttp.dll", "WinHttpSetTimeouts");
-            fn_WHClose pWHClose = (fn_WHClose)gpa("winhttp.dll", "WinHttpCloseHandle");
-
-            if (pWHOpen && pWHConn && pWHReq && pWHSend && pWHRecv && pWHQH && pWHRead && pWHClose) {
-                P9_SOCKET hls = pWSASock(2, 1, 6, NULL, 0, 0);
-                P9_SOCKADDR_IN ha; memset(&ha, 0, sizeof(ha));
-                ha.sin_family = 2; ha.sin_addr = pHtonl(0x7F000001u); ha.sin_port = 0;
-                int hlen = sizeof(ha);
-                if (hls != P9_INVALID_SOCKET && pBind(hls, &ha, sizeof(ha)) == 0 &&
-                    pGSN(hls, &ha, &hlen) == 0 && pListen(hls, 8) == 0) {
-                    WORD hport = pHtons(ha.sin_port);
-                    p9_http_srv_t hsrv = { hls, 0 };
-                    HANDLE hThr = CreateThread(NULL, 0, p9_http_server_thread, &hsrv, 0, NULL);
-                    void *hSess = pWHOpen(L"P9Oracle/1.0", 1 /* NO_PROXY */, NULL, NULL, 0);
-                    if (hSess && pWHSetTmo) pWHSetTmo(hSess, 2000, 2000, 2000, 2000);
-                    void *hCon  = hSess ? pWHConn(hSess, L"127.0.0.1", hport, 0) : NULL;
-
-                    if (hCon) {
-                        /* GET /ok: status 200, content-length 11, custom header, body */
-                        void *req = pWHReq(hCon, L"GET", L"/ok", NULL, NULL, NULL, 0);
-                        BOOL sr = req ? pWHSend(req, NULL, 0, NULL, 0, 0, 0) : FALSE;
-                        BOOL rr = sr ? pWHRecv(req, NULL) : FALSE;
-
-                        PROBE_BEGIN("p9.http.get_ok_status_and_clen");
-                            DWORD st = 0, stsz = sizeof(st), cl = 0, clsz = sizeof(cl);
-                            BOOL q1 = rr ? pWHQH(req, 19u | 0x20000000u, NULL, &st, &stsz, NULL) : FALSE;
-                            BOOL q2 = rr ? pWHQH(req, 5u | 0x20000000u, NULL, &cl, &clsz, NULL) : FALSE;
-                            _ret = (sr && rr && q1 && q2) ? 1 : 0;
-                            snprintf(_extra, sizeof(_extra), "st=%lu cl=%lu", (unsigned long)st, (unsigned long)cl);
-                        PROBE_END();
-
-                        PROBE_BEGIN("p9.http.get_ok_custom_header");
-                            WCHAR hv[64]; DWORD hsz = sizeof(hv); hv[0] = 0;
-                            _ret = rr ? (uint64_t)pWHQH(req, 65535u, L"X-Oracle-Test", hv, &hsz, NULL) : 0;
-                            snprintf(_extra, sizeof(_extra), "eq=%d", wcscmp(hv, L"Pass9Value") == 0 ? 1 : 0);
-                        PROBE_END();
-
-                        PROBE_BEGIN("p9.http.get_ok_missing_header");
-                            WCHAR hv[64]; DWORD hsz = sizeof(hv);
-                            _ret = rr ? (uint64_t)pWHQH(req, 65535u, L"X-No-Such-Hdr", hv, &hsz, NULL) : 99;
-                        PROBE_END();
-
-                        PROBE_BEGIN("p9.http.get_ok_read_body");
-                            char body[32]; memset(body, 0, sizeof(body));
-                            DWORD tot = 0, rd = 0, avail = 0;
-                            if (rr && pWHQA) pWHQA(req, &avail);
-                            while (rr && tot < sizeof(body) - 1) {
-                                rd = 0;
-                                if (!pWHRead(req, body + tot, (DWORD)(sizeof(body) - 1 - tot), &rd) || rd == 0) break;
-                                tot += rd;
-                            }
-                            _ret = (tot == 11 && memcmp(body, "HelloPass09", 11) == 0) ? 1 : 0;
-                        PROBE_END();
-                        if (req) pWHClose(req);
-
-                        /* GET /redir (auto-redirect -> 200 HelloPass09) */
-                        PROBE_BEGIN("p9.http.get_redirect_auto");
-                            void *r2 = pWHReq(hCon, L"GET", L"/redir", NULL, NULL, NULL, 0);
-                            BOOL ok = r2 && pWHSend(r2, NULL, 0, NULL, 0, 0, 0) && pWHRecv(r2, NULL);
-                            DWORD st = 0, ssz = sizeof(st);
-                            if (ok) pWHQH(r2, 19u | 0x20000000u, NULL, &st, &ssz, NULL);
-                            char b[32]; memset(b, 0, sizeof(b)); DWORD tot = 0, rd = 0;
-                            while (ok && tot < sizeof(b) - 1 && pWHRead(r2, b + tot, (DWORD)(sizeof(b) - 1 - tot), &rd) && rd > 0) tot += rd;
-                            if (r2) pWHClose(r2);
-                            _ret = (ok && st == 200 && tot == 11 && memcmp(b, "HelloPass09", 11) == 0) ? 1 : 0;
-                        PROBE_END();
-
-                        /* GET /redir with REDIRECT_POLICY_NEVER -> 302 + Location: /ok */
-                        if (pWHSetOpt) {
-                            PROBE_BEGIN("p9.http.get_redirect_never");
-                                void *r3 = pWHReq(hCon, L"GET", L"/redir", NULL, NULL, NULL, 0);
-                                DWORD pol = 0; /* WINHTTP_OPTION_REDIRECT_POLICY_NEVER */
-                                if (r3) pWHSetOpt(r3, 88 /* REDIRECT_POLICY */, &pol, sizeof(pol));
-                                BOOL ok = r3 && pWHSend(r3, NULL, 0, NULL, 0, 0, 0) && pWHRecv(r3, NULL);
-                                DWORD st = 0, ssz = sizeof(st);
-                                WCHAR loc[64]; DWORD lsz = sizeof(loc); loc[0] = 0;
-                                if (ok) {
-                                    pWHQH(r3, 19u | 0x20000000u, NULL, &st, &ssz, NULL);
-                                    pWHQH(r3, 33u /* LOCATION */, NULL, loc, &lsz, NULL);
-                                }
-                                if (r3) pWHClose(r3);
-                                _ret = (ok && st == 302) ? 1 : 0;
-                                snprintf(_extra, sizeof(_extra), "loc=%d", wcscmp(loc, L"/ok") == 0 ? 1 : 0);
-                            PROBE_END();
-                        }
-
-                        /* GET /404 */
-                        PROBE_BEGIN("p9.http.get_404");
-                            void *r4 = pWHReq(hCon, L"GET", L"/404", NULL, NULL, NULL, 0);
-                            BOOL ok = r4 && pWHSend(r4, NULL, 0, NULL, 0, 0, 0) && pWHRecv(r4, NULL);
-                            DWORD st = 0, ssz = sizeof(st);
-                            if (ok) pWHQH(r4, 19u | 0x20000000u, NULL, &st, &ssz, NULL);
-                            char b[16]; memset(b, 0, sizeof(b)); DWORD rd = 0;
-                            if (ok) pWHRead(r4, b, sizeof(b) - 1, &rd);
-                            if (r4) pWHClose(r4);
-                            _ret = (ok && st == 404 && rd == 4 && memcmp(b, "Nope", 4) == 0) ? 1 : 0;
-                        PROBE_END();
-
-                        /* POST /echo */
-                        PROBE_BEGIN("p9.http.post_echo");
-                            void *r5 = pWHReq(hCon, L"POST", L"/echo", NULL, NULL, NULL, 0);
-                            char payload[] = "PingBody";
-                            BOOL ok = r5 && pWHSend(r5, NULL, 0, payload, 8, 8, 0) && pWHRecv(r5, NULL);
-                            DWORD st = 0, ssz = sizeof(st);
-                            if (ok) pWHQH(r5, 19u | 0x20000000u, NULL, &st, &ssz, NULL);
-                            char b[16]; memset(b, 0, sizeof(b)); DWORD tot = 0, rd = 0;
-                            while (ok && tot < sizeof(b) - 1 && pWHRead(r5, b + tot, (DWORD)(sizeof(b) - 1 - tot), &rd) && rd > 0) tot += rd;
-                            if (r5) pWHClose(r5);
-                            _ret = (ok && st == 200 && tot == 8 && memcmp(b, "PingBody", 8) == 0) ? 1 : 0;
-                        PROBE_END();
-                    }
-                    if (hCon) pWHClose(hCon);
-                    if (hSess) pWHClose(hSess);
-                    hsrv.stop_flag = 1;
-                    pClose(hls);
-                    if (hThr) { WaitForSingleObject(hThr, 3000); CloseHandle(hThr); }
-                } else if (hls != P9_INVALID_SOCKET) {
-                    pClose(hls);
+            P9_SOCKET hls = pWSASock(2, 1, 6, NULL, 0, 0);
+            P9_SOCKADDR_IN ha; memset(&ha, 0, sizeof(ha));
+            ha.sin_family = 2; ha.sin_addr = pHtonl(0x7F000001u); ha.sin_port = 0;
+            int hlen = sizeof(ha);
+            if (hls != P9_INVALID_SOCKET && pBind(hls, &ha, sizeof(ha)) == 0 &&
+                pGSN(hls, &ha, &hlen) == 0 && pListen(hls, 8) == 0) {
+                static p9_http_srv_t g_hsrv;
+                static p9_http_cli_t g_hcli;
+                memset(&g_hsrv, 0, sizeof(g_hsrv));
+                memset(&g_hcli, 0, sizeof(g_hcli));
+                g_hsrv.listen_sock = hls;
+                g_hcli.port = pHtons(ha.sin_port);
+                HANDLE hThr = CreateThread(NULL, 0, p9_http_server_thread, &g_hsrv, 0, NULL);
+                HANDLE hCli = CreateThread(NULL, 0, p9_http_client_thread, &g_hcli, 0, NULL);
+                DWORD cw = hCli ? WaitForSingleObject(hCli, 6000) : WAIT_FAILED;
+                if (cw != WAIT_OBJECT_0) {
+                    fprintf(stderr, "[p9.http] client timeout step=%d\n", g_hcli.step);
+                    fflush(stderr);
                 }
+                if (hCli) CloseHandle(hCli);
+                g_hsrv.stop_flag = 1;
+                pClose(hls);
+                if (hThr) { WaitForSingleObject(hThr, 2000); CloseHandle(hThr); }
+
+                PROBE_BEGIN("p9.http.get_ok_status_and_clen");
+                    _ret = (uint64_t)g_hcli.ok_st_cl;
+                    snprintf(_extra, sizeof(_extra), "st=%lu cl=%lu", (unsigned long)g_hcli.st_ok, (unsigned long)g_hcli.cl_ok);
+                PROBE_END();
+                PROBE_BEGIN("p9.http.get_ok_custom_header");
+                    _ret = (uint64_t)g_hcli.ok_hdr;
+                    snprintf(_extra, sizeof(_extra), "eq=%d", g_hcli.hdr_eq);
+                PROBE_END();
+                PROBE_BEGIN("p9.http.get_ok_missing_header");
+                    _ret = (uint64_t)g_hcli.ok_miss;
+                    snprintf(_extra, sizeof(_extra), "gle=0x%lx", (unsigned long)g_hcli.miss_gle);
+                PROBE_END();
+                PROBE_BEGIN("p9.http.get_ok_read_body");
+                    _ret = (uint64_t)g_hcli.ok_body;
+                PROBE_END();
+                PROBE_BEGIN("p9.http.get_redirect_auto");
+                    _ret = (uint64_t)g_hcli.ok_redir_auto;
+                PROBE_END();
+                PROBE_BEGIN("p9.http.get_redirect_never");
+                    _ret = (uint64_t)g_hcli.ok_redir_never;
+                    snprintf(_extra, sizeof(_extra), "loc=%d", g_hcli.redir_loc_eq);
+                PROBE_END();
+                PROBE_BEGIN("p9.http.get_404");
+                    _ret = (uint64_t)g_hcli.ok_404;
+                PROBE_END();
+                PROBE_BEGIN("p9.http.post_echo");
+                    _ret = (uint64_t)g_hcli.ok_post;
+                PROBE_END();
+            } else if (hls != P9_INVALID_SOCKET) {
+                pClose(hls);
             }
         }
     }
