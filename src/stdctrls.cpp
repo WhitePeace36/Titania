@@ -1244,7 +1244,8 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x00B3: case 0x00B4: {                                                              /* EM_SETRECT / EM_SETRECTNP */
         if (!multiline(h)) return 0;
-        if (lp && tt_mem_readable((const void *)lp, sizeof(RECT))) {
+        if (lp) {
+            if (!tt_mem_readable((const void *)lp, sizeof(RECT))) return 0;
             memcpy(&e->fmt_rect, (const void *)lp, sizeof(RECT));
             e->has_fmt_rect = true;
         } else {
@@ -1261,8 +1262,8 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             int w = mm.g.width(u"x", 1);
             return w > 2 ? (w / 2) : 1;
         };
-        if (wp & 1) e->lmargin = (LOWORD_(lp) == 0xFFFF) ? font_margin() : LOWORD_(lp);
-        if (wp & 2) e->rmargin = (HIWORD_(lp) == 0xFFFF) ? font_margin() : HIWORD_(lp);
+        if (wp & 1) e->lmargin = (wp == 0xFFFF || LOWORD_(lp) == 0xFFFF) ? font_margin() : LOWORD_(lp);
+        if (wp & 2) e->rmargin = (wp == 0xFFFF || HIWORD_(lp) == 0xFFFF) ? font_margin() : HIWORD_(lp);
         invalidate(h);
         return 0;
     }
@@ -1275,7 +1276,8 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!multiline(h)) return MAKELONG_(text_origin(h, e, mm.g) + x_of(mm.g, e, h, 0, pos), y0);
         auto ls = line_starts(e->text);
         int l = line_of(ls, pos);
-        return MAKELONG_(1 + e->lmargin + x_of(mm.g, e, h, ls[l], pos), y0 + (l - e->top_line) * mm.g.line_height());
+        int x0 = e->has_fmt_rect ? e->fmt_rect.left : 1;
+        return MAKELONG_(x0 + e->lmargin + x_of(mm.g, e, h, ls[l], pos), y0 + (l - e->top_line) * mm.g.line_height());
     }
     case 0x00D7: {                                                                           /* EM_CHARFROMPOS */
         measure mm(h, e);
