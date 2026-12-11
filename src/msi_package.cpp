@@ -736,14 +736,34 @@ UINT Package::costing()
     bool installed = !prop(u"Installed").empty();
     /* installed states */
     for (auto &kv : features) kv.second.installed = installed ? feature_registered_state(pc, kv.first) : IS_ABSENT;
+    bool any_reg_dir = false;
     for (auto &kv : comps) {
         Comp &c = kv.second;
         c.installed = IS_ABSENT;
-        if (installed && !c.id.empty()) c.installed = component_registered_state(c.id, pc, nullptr) == IS_LOCAL ? IS_LOCAL : IS_ABSENT;
-        else if (installed) {
+        if (installed && !c.id.empty()) {
+            ustr reg_path;
+            c.installed = component_registered_state(c.id, pc, &reg_path) == IS_LOCAL ? IS_LOCAL : IS_ABSENT;
+            if (c.installed == IS_LOCAL && !reg_path.empty() && !c.dir.empty() && dirs.count(c.dir) && !dir_set[c.dir] &&
+                reg_path.size() >= 3 && reg_path[1] == u':' && reg_path[2] == u'\\') {
+                ustr reg_dir = reg_path;
+                if (!ends_with_bs(reg_dir) && !(c.attrs & (0x04 | 0x20)) && !c.keypath.empty()) {
+                    size_t sl = reg_dir.find_last_of(u'\\');
+                    if (sl != ustr::npos) reg_dir.resize(sl + 1);
+                }
+                if (under_drive_c(reg_dir)) {
+                    props[c.dir] = with_bs(reg_dir);
+                    dir_set[c.dir] = true;
+                    any_reg_dir = true;
+                }
+            }
+        } else if (installed) {
             /* components without an id: installed with their features */
             for (auto &f : c.features) if (features.count(f) && features[f].installed == IS_LOCAL) c.installed = IS_LOCAL;
         }
+    }
+    if (any_reg_dir) {
+        for (auto &dk : dirs) dk.second.resolved = false;
+        resolve_dirs();
     }
     /* feature levels from the Condition table */
     if (has_table(this, "Condition")) {
@@ -771,6 +791,7 @@ UINT Package::costing()
         if (listed(remove, n)) f.action = IS_ABSENT;
         else if (listed(addlocal, n) || listed(addsource, n) || listed(adddefault, n)) f.action = IS_LOCAL;
         else if (listed(reinstall, n) && f.installed == IS_LOCAL) f.action = IS_LOCAL;
+        else if (listed(reinstall, n) && patch_added_features.count(n) && f.level > 0 && f.level <= install_level) f.action = IS_LOCAL;
         else if (!installed && !explicit_sel) f.action = (f.level > 0 && f.level <= install_level) ? IS_LOCAL : IS_UNKNOWN;
         else if (!installed && explicit_sel && remove.empty() && addlocal.empty() && !reinstall.empty()) f.action = IS_UNKNOWN;
         if (f.level <= 0 && f.action == IS_LOCAL && !listed(addlocal, n)) f.action = IS_UNKNOWN;
@@ -3083,6 +3104,7 @@ UINT package_create(Database *db, const ustr &path, const ustr &cmdline, Ptr<Pac
 {
     Ptr<Package> p(new Package());
     p->db = ref(db);
+    { tt::ScopedLock l(db->lock); db->has_pkg_property = true; }
     p->package_path = path.empty() ? ustr() : full_path(path);
     std::vector<std::pair<ustr, ustr>> cl;
     if (!parse_properties(cmdline, cl)) return E_INVALID_COMMAND_LINE;

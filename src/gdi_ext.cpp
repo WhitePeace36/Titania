@@ -273,6 +273,7 @@ extern "C" void tt_gdi_ext_dc_erase(HDC hdc)
     tt::ScopedLock l(gdi_ext_lock);
     dc_cs_map.erase(key);
     dc_icm_profile.erase(key);
+    dc_virt_res.erase(key);
 }
 
 static WINAPI BOOL tt_GetLogColorSpaceW(HANDLE hcs, LOGCOLORSPACEW_ *lpBuffer, DWORD nSize)
@@ -832,9 +833,26 @@ static WINAPI void tt_SetObjectOwner(HGDIOBJ obj, HANDLE owner)
 static WINAPI BOOL tt_SetVirtualResolution(HDC hdc, DWORD horz_res, DWORD vert_res, DWORD horz_size, DWORD vert_size)
 {
     if (!valid_dc(hdc)) return FALSE;
+    bool all_zero = !horz_res && !vert_res && !horz_size && !vert_size;
+    bool any_zero = !horz_res || !vert_res || !horz_size || !vert_size;
+    if (!all_zero && any_zero) return FALSE;
+    HDC key = norm_dc(hdc);
     tt::ScopedLock l(gdi_ext_lock);
-    dc_virt_res[hdc] = { horz_res, vert_res, horz_size, vert_size };
+    if (all_zero) dc_virt_res.erase(key);
+    else dc_virt_res[key] = { horz_res, vert_res, horz_size, vert_size };
     return TRUE;
+}
+extern "C" bool tt_gdi_get_virtual_resolution(HDC hdc, DWORD *horz_res, DWORD *vert_res, DWORD *horz_size, DWORD *vert_size)
+{
+    HDC key = norm_dc(hdc);
+    tt::ScopedLock l(gdi_ext_lock);
+    auto it = dc_virt_res.find(key);
+    if (it == dc_virt_res.end()) return false;
+    if (horz_res) *horz_res = it->second.horz_res;
+    if (vert_res) *vert_res = it->second.vert_res;
+    if (horz_size) *horz_size = it->second.horz_size;
+    if (vert_size) *vert_size = it->second.vert_size;
+    return true;
 }
 
 static WINAPI UINT tt_gdi_pfn_RealizePalette(HDC hdc)

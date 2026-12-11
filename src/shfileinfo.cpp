@@ -190,10 +190,11 @@ int sys_index(const ustr &file, int index, LoadedMod *mod, UINT res = 32512 /* I
     char b[16]; snprintf(b, sizeof b, ",%d", index);
     ustr key = file.empty() ? U(std::to_string(res).c_str()) : lower(file) + U(b);
     tt::ScopedLock l(sys_lock);
-    if (!sys.small) {
+    if (!sys.small && ImageList_Create_) {
         sys.small = ImageList_Create_(16, 16, 0x20 | 0x1 /* ILC_COLOR32 | ILC_MASK */, 0, 16);
         sys.large = ImageList_Create_(32, 32, 0x20 | 0x1, 0, 16);
     }
+    if (!sys.small || !sys.large) return -1;
     auto it = sys.key_map.find(key);
     if (it != sys.key_map.end()) return it->second;
     HANDLE s = file.empty() ? nullptr : load_icon_mod(file, index, 16, mod);
@@ -421,12 +422,9 @@ static WINAPI UINT tt_SHExtractIconsW(const WCHAR *file, int index, int cx, int 
 /* Internal hooks for shell32_ui.cpp (system image lists and icon loader) */
 void tt_shfileinfo_get_image_lists(void **large_out, void **small_out)
 {
-    FN("comctl32", ImageList_Create, void *(WINAPI *)(int, int, UINT, int, int));
+    LoadedMod mod;
+    sys_index(ustr{}, 0, &mod, 32512 /* IDI_APPLICATION */);
     tt::ScopedLock l(sys_lock);
-    if (!sys.small && ImageList_Create_) {
-        sys.small = ImageList_Create_(16, 16, 0x20 | 0x1, 0, 16);
-        sys.large = ImageList_Create_(32, 32, 0x20 | 0x1, 0, 16);
-    }
     if (large_out) *large_out = sys.large;
     if (small_out) *small_out = sys.small;
 }

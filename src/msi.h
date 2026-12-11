@@ -227,6 +227,7 @@ struct Database : Obj {
     struct ExtStream { Ptr<Database> owner; uint32_t idx; };
     std::map<ustr, ExtStream> ext_streams;
     std::shared_ptr<SummaryInfo> suminfo;
+    bool has_pkg_property = false;                       /* package active DB exposes _Property in _Tables */
     std::map<ustr, std::vector<Column>> columns;        /* _Columns of every persistent table */
     uint8_t clsid[16] = {};
     pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
@@ -377,6 +378,7 @@ struct Package : Obj {
     std::set<ustr> revert_files;             /* File keys a removed patch changed: written whatever the versions */
     std::set<ustr> patch_gone_comps;         /* components only removed patches added: they go */
     std::set<ustr> patch_gone_files;         /* files only removed patches added (to remaining components): they go */
+    std::set<ustr> patch_added_features;     /* features added by a newly applied patch */
     ustr transforms;                         /* the customization transforms applied (TRANSFORMS) */
     std::map<ustr, ustr> props;
     std::map<ustr, Dir> dirs;

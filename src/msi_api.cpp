@@ -634,7 +634,7 @@ static UINT suminfo_get(DWORD h, UINT pid, UINT *type, int *iv, FILETIME_ *ft, u
     auto it = si->si->props.find(pid);
     UINT t = it == si->si->props.end() ? 0 : it->second.type;
     if (type) *type = t;
-    if (t == 2 || t == 3) { if (iv) *iv = it->second.i; }
+    if (t == 2 || t == 3 || t == 19) { if (iv) *iv = it->second.i; }
     else if (t == 64) { if (ft) { ft->lo = (DWORD)it->second.ft; ft->hi = (DWORD)(it->second.ft >> 32); } }
     else if (t == 30) {
         is_str = true;

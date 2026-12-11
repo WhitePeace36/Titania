@@ -1078,7 +1078,7 @@ public:
     }
     HRESULT WINAPI GetSpacing(POINT_u32 *pt) override
     {
-        if (!pt) return S_OK;
+        if (!pt) return list_hwnd_ ? S_OK : S_FALSE;
         if (!tt_mem_writable(pt, sizeof(*pt))) return E_POINTER;
         *pt = { 75, 75 };
         return S_OK;
@@ -1340,13 +1340,13 @@ static WINAPI HANDLE tt_ExtractAssociatedIconExW(HINSTANCE hInst, WCHAR *lpIconP
     if (!lpIconPath || !lpiIconIdx || !tt_mem_writable(lpiIconIdx, sizeof(WORD))) return nullptr;
     if (lpiIconId && !tt_mem_writable(lpiIconId, sizeof(WORD))) return nullptr;
     wstr path;
-    if (!safe_read_w(lpIconPath, path, 260) || path.empty()) return nullptr;
+    if (!safe_read_w(lpIconPath, path, 260)) return nullptr;
 
     WORD idx = *lpiIconIdx;
     auto get_sm = TT_BUILTIN_FN("user32", GetSystemMetrics, int, int);
     int sz = get_sm ? get_sm(11 /* SM_CXICON */) : 32;
-    HANDLE hIcon = tt_shfileinfo_load_icon(path.c_str(), (int)idx, sz);
-    if (!hIcon) {
+    HANDLE hIcon = path.empty() ? nullptr : tt_shfileinfo_load_icon(path.c_str(), (int)idx, sz);
+    if (!hIcon && !path.empty()) {
         auto fe = TT_BUILTIN_FN("shell32", FindExecutableW, HINSTANCE, const WCHAR *, const WCHAR *, WCHAR *);
         WCHAR exe[260] = { 0 };
         if (fe && (uintptr_t)fe(path.c_str(), nullptr, exe) > 32 && exe[0]) {
@@ -1362,12 +1362,14 @@ static WINAPI HANDLE tt_ExtractAssociatedIconExW(HINSTANCE hInst, WCHAR *lpIconP
         auto ci = TT_BUILTIN_FN("user32", CopyImage, HANDLE, HANDLE, UINT, int, int, UINT);
         if (li && ci) hIcon = ci(li(nullptr, (const WCHAR *)(uintptr_t)32512 /* IDI_APPLICATION */), 1, sz, sz, 0);
         if (hIcon) {
-            WCHAR sys[260] = { 0 };
-            auto gsd = TT_BUILTIN_FN("kernel32", GetSystemDirectoryW, UINT, WCHAR *, UINT);
-            UINT sn = gsd ? gsd(sys, 240) : 0;
-            wstr fb = (sn > 0 && sn < 240) ? (wstr(sys, sn) + W(u"\\shell32.dll")) : wstr(W(u"C:\\Windows\\System32\\shell32.dll"));
-            if (fb.size() < 260 && tt_mem_writable(lpIconPath, (fb.size() + 1) * sizeof(WCHAR)))
-                memcpy(lpIconPath, fb.c_str(), (fb.size() + 1) * sizeof(WCHAR));
+            if (!path.empty()) {
+                WCHAR sys[260] = { 0 };
+                auto gsd = TT_BUILTIN_FN("kernel32", GetSystemDirectoryW, UINT, WCHAR *, UINT);
+                UINT sn = gsd ? gsd(sys, 240) : 0;
+                wstr fb = (sn > 0 && sn < 240) ? (wstr(sys, sn) + W(u"\\shell32.dll")) : wstr(W(u"C:\\Windows\\System32\\shell32.dll"));
+                if (fb.size() < 260 && tt_mem_writable(lpIconPath, (fb.size() + 1) * sizeof(WCHAR)))
+                    memcpy(lpIconPath, fb.c_str(), (fb.size() + 1) * sizeof(WCHAR));
+            }
             *lpiIconIdx = 0;
         }
     }
@@ -1464,6 +1466,8 @@ static WINAPI HRESULT tt_SHGetImageList(int iImageList, const GUID *riid, void *
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
     void *himl = get_system_himl(iImageList);
     if (!himl) return E_INVALIDARG;
+    if (auto qi = TT_BUILTIN_FN("comctl32", HIMAGELIST_QueryInterface, HRESULT, void *, const GUID *, void **))
+        return qi(himl, riid, ppvObj);
     auto *obj = new (std::nothrow) ImageListComImpl(himl);
     if (!obj) return E_OUTOFMEMORY;
     HRESULT hr = obj->QueryInterface(*riid, ppvObj);

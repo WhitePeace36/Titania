@@ -865,6 +865,7 @@ static WINAPI UINT_PTR tt_SHAppBarMessage(DWORD msg, void *data)
         int w, h;
         appbar_screen_size(&w, &h);
         int tb_h = std::min(40, std::max(1, h / 4));
+        d->hWnd = (HWND)(uintptr_t)(uint32_t)(uintptr_t)d->hWnd;
         d->uEdge = 3 /* ABE_BOTTOM */;
         d->rc.left = 0;
         d->rc.top = h - tb_h;

@@ -1382,15 +1382,23 @@ static WINAPI HRESULT tt_SHPropStgCreate(IPropertySetStorage_s32 *psstg, const G
 static WINAPI HRESULT tt_SHPropStgReadMultiple(IPropertyStorage_s32 *pps, UINT uCodePage, ULONG cpspec,
                                                const PROPSPEC_s32 *rgpspec, PROPVARIANT *rgvar)
 {
-    (void)uCodePage;
     if (!pps || !tt_mem_readable(pps, sizeof(void *)) || (cpspec > 0 && (!rgpspec || !rgvar))) return E_INVALIDARG;
+    STATPROPSETSTG_s32 st = {};
+    HRESULT hr = pps->Stat(&st);
+    if (hr < 0) return hr;
+    if (!uCodePage) {
+        PROPSPEC_s32 spec = { 1 /* PRSPEC_PROPID */, { 1 /* PID_CODEPAGE */ } };
+        PROPVARIANT pv = {};
+        if (pps->ReadMultiple(1, &spec, &pv) == S_OK && pv.vt == VT_I2)
+            uCodePage = (UINT)(USHORT)pv.boolVal;
+        else
+            uCodePage = 1200;
+        clear_propvar_fs(&pv);
+    }
     if (cpspec > 0) {
-        size_t sbytes = 0, vbytes = 0;
-        if (!tt::checked_mul((size_t)cpspec, sizeof(PROPSPEC_s32), &sbytes) ||
-            !tt::checked_mul((size_t)cpspec, sizeof(PROPVARIANT), &vbytes) ||
-            !tt_mem_readable(rgpspec, sbytes) || !tt_mem_writable(rgvar, vbytes))
-            return E_INVALIDARG;
-        memset(rgvar, 0, vbytes);
+        size_t vbytes = 0;
+        if (tt::checked_mul((size_t)cpspec, sizeof(PROPVARIANT), &vbytes) && tt_mem_writable(rgvar, vbytes))
+            memset(rgvar, 0, vbytes);
     }
     return pps->ReadMultiple(cpspec, rgpspec, rgvar);
 }
@@ -1399,22 +1407,18 @@ static WINAPI HRESULT tt_SHPropStgWriteMultiple(IPropertyStorage_s32 *pps, UINT 
                                                 const PROPSPEC_s32 *rgpspec, const PROPVARIANT *rgvar, ULONG propidNameFirst)
 {
     if (!pps || !tt_mem_readable(pps, sizeof(void *)) || (cpspec > 0 && (!rgpspec || !rgvar))) return E_INVALIDARG;
-    if (cpspec > 0) {
-        size_t sbytes = 0, vbytes = 0;
-        if (!tt::checked_mul((size_t)cpspec, sizeof(PROPSPEC_s32), &sbytes) ||
-            !tt::checked_mul((size_t)cpspec, sizeof(PROPVARIANT), &vbytes) ||
-            !tt_mem_readable(rgpspec, sbytes) || !tt_mem_readable(rgvar, vbytes))
-            return E_INVALIDARG;
-    }
     if (puCodePage && !tt_mem_writable(puCodePage, sizeof(*puCodePage))) return E_INVALIDARG;
-    if (puCodePage && !*puCodePage) {
+    STATPROPSETSTG_s32 st = {};
+    HRESULT hr = pps->Stat(&st);
+    if (hr < 0) return hr;
+    if (!puCodePage || !*puCodePage) {
         PROPSPEC_s32 spec = { 1 /* PRSPEC_PROPID */, { 1 /* PID_CODEPAGE */ } };
         PROPVARIANT pv = {};
+        UINT cp = 1200;
         if (pps->ReadMultiple(1, &spec, &pv) == S_OK && pv.vt == VT_I2)
-            *puCodePage = (UINT)(USHORT)pv.boolVal;
-        else
-            *puCodePage = 1200;
+            cp = (UINT)(USHORT)pv.boolVal;
         clear_propvar_fs(&pv);
+        if (puCodePage) *puCodePage = cp;
     }
     return pps->WriteMultiple(cpspec, rgpspec, rgvar, propidNameFirst);
 }

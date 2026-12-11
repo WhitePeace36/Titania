@@ -351,7 +351,7 @@ bool SummaryInfo::load(const std::vector<uint8_t> &d)
             const uint8_t *v = d.data() + vo + 4;
             switch (p.type) {
             case 2: p.i = (int16_t)rd16(v); break;
-            case 3: p.i = (int32_t)rd32(v); break;
+            case 3: case 19: p.i = (int32_t)rd32(v); break;
             case 64: if (vo + 12 > d.size()) continue; p.ft = rd32(v) | (uint64_t)rd32(v + 4) << 32; break;   /* 8 bytes of FILETIME */
             case 30: {
                 uint32_t len = rd32(v);
@@ -380,7 +380,7 @@ std::vector<uint8_t> SummaryInfo::save() const
         vals.insert(vals.end(), b, b + 4);
         switch (kv.second.type) {
         case 2: wr32(b, (uint16_t)kv.second.i); vals.insert(vals.end(), b, b + 4); break;
-        case 3: wr32(b, (uint32_t)kv.second.i); vals.insert(vals.end(), b, b + 4); break;
+        case 3: case 19: wr32(b, (uint32_t)kv.second.i); vals.insert(vals.end(), b, b + 4); break;
         case 64: wr32(b, (uint32_t)kv.second.ft); wr32(b + 4, (uint32_t)(kv.second.ft >> 32)); vals.insert(vals.end(), b, b + 8); break;
         case 30: {
             uint32_t len = (uint32_t)kv.second.s.size() + 1;
@@ -411,13 +411,13 @@ ustr SummaryInfo::str(UINT pid) const
         auto cp = props.find(1);
         return cp_decode(it->second.s, cp != props.end() ? (UINT)(uint16_t)cp->second.i : 0);
     }
-    if (it->second.type == 2 || it->second.type == 3) return itos(it->second.i);
+    if (it->second.type == 2 || it->second.type == 3 || it->second.type == 19) return itos(it->second.i);
     return ustr();
 }
 int SummaryInfo::integer(UINT pid, int def) const
 {
     auto it = props.find(pid);
-    if (it == props.end() || (it->second.type != 2 && it->second.type != 3)) return def;
+    if (it == props.end() || (it->second.type != 2 && it->second.type != 3 && it->second.type != 19)) return def;
     return it->second.i;
 }
 
@@ -604,6 +604,9 @@ Table *Database::table(const ustr &name)
         if (name == u"_Tables") {
             t->cols = { { u"Name", T_VALID | T_STRING | T_KEY | 64 } };
             for (auto &n : table_order) { auto r = std::make_shared<Row>(); r->v = { Field::of(n) }; t->rows.push_back(r); }
+            if (has_pkg_property && std::find(table_order.begin(), table_order.end(), u"_Property") == table_order.end()) {
+                auto r = std::make_shared<Row>(); r->v = { Field::of(ustr(u"_Property")) }; t->rows.push_back(r);
+            }
         } else if (name == u"_Columns") {
             t->cols = { { u"Table", T_VALID | T_STRING | T_KEY | 64 }, { u"Number", T_VALID | T_KEY | 2 }, { u"Name", T_VALID | T_STRING | 64 }, { u"Type", T_VALID | 2 } };
             for (auto &n : table_order) {
@@ -617,7 +620,12 @@ Table *Database::table(const ustr &name)
             }
         } else if (name == u"_Streams") {
             t->cols = { { u"Name", T_VALID | T_STRING | T_KEY | 62 }, { u"Data", T_VALID | T_STRING | T_NULLABLE } };
-            for (auto &n : stream_names()) { auto r = std::make_shared<Row>(); r->v = { Field::of(n), Field() }; r->v[1].k = Field::STR; r->v[1].s = n; t->rows.push_back(r); }
+            auto names = stream_names();
+            if ((stored_streams.count(SUMINFO_NAME) && !std::count(deleted_streams.begin(), deleted_streams.end(), SUMINFO_NAME)) ||
+                (suminfo && !suminfo->props.empty())) {
+                if (!std::count(names.begin(), names.end(), SUMINFO_NAME)) names.push_back(SUMINFO_NAME);
+            }
+            for (auto &n : names) { auto r = std::make_shared<Row>(); r->v = { Field::of(n), Field() }; r->v[1].k = Field::STR; r->v[1].s = n; t->rows.push_back(r); }
         } else {
             t->cols = { { u"Name", T_VALID | T_STRING | T_KEY | 62 }, { u"Data", T_VALID | T_STRING | T_NULLABLE } };
             for (auto &n : storage_names()) { auto r = std::make_shared<Row>(); r->v = { Field::of(n), Field() }; r->v[1].k = Field::STORAGE; r->v[1].s = n; t->rows.push_back(r); }
@@ -703,12 +711,18 @@ std::vector<ustr> Database::stream_names()
 bool Database::stream_exists(const ustr &name)
 {
     if (new_streams.count(name) || ext_streams.count(name)) return true;
+    if (name == SUMINFO_NAME && suminfo && !suminfo->props.empty()) return true;
     return stored_streams.count(name) && !std::count(deleted_streams.begin(), deleted_streams.end(), name);
 }
 std::shared_ptr<Blob> Database::stream(const ustr &name)
 {
     auto n = new_streams.find(name);
     if (n != new_streams.end()) return n->second;
+    if (name == SUMINFO_NAME && suminfo && !suminfo->props.empty()) {
+        auto b = std::make_shared<Blob>();
+        b->data = suminfo->save();
+        return b;
+    }
     auto x = ext_streams.find(name);
     if (x != ext_streams.end()) {
         auto b = std::make_shared<Blob>();
@@ -758,6 +772,7 @@ void Database::delete_stream(const ustr &name)
 {
     new_streams.erase(name);
     ext_streams.erase(name);
+    if (name == SUMINFO_NAME && suminfo) suminfo->props.clear();
     if (stored_streams.count(name)) deleted_streams.push_back(name);
     dirty = true;
 }

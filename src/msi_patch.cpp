@@ -101,6 +101,7 @@ struct XformTrack {
     std::map<ustr, int> file_seq;     /* File keys whose Sequence was set: the transform's value */
     bool patch_rows = false;          /* rows for the Patch table (binary deltas) */
     std::map<int, int> disk_map;      /* media of this patch whose DiskId was taken: the patch's -> the new one */
+    std::set<ustr> added_features;    /* Feature rows inserted by this patch */
 };
 
 } // namespace
@@ -330,6 +331,7 @@ static UINT transform_apply(Database *db, const Storage &stg, uint32_t sidx, int
                 r->v.resize(t->cols.size());
                 for (size_t c = 0; c < cols.size(); c++) r->v[at[c]] = rec[c];
                 t->add_row(r);
+                if (tr && name == u"Feature" && (mask & 1) && !keys.empty()) tr->added_features.insert(keys[0].str());
             }
             if (tr && seq_col >= 0 && key_col >= 0 && present[seq_col] && !rec[seq_col].null()) tr->file_seq[rec[key_col].str()] = rec[seq_col].integer();
         }
@@ -559,13 +561,15 @@ static UINT apply_patch(Package *p, const PatchFile &pf, const ustr &path, bool 
     }
     /* the patch's media: cabinets in the patch, files numbered after everything already there */
     if (Table *m = db->table(u"Media")) {
-        int cd = m->col(u"DiskId"), cl = m->col(u"LastSequence"), cc = m->col(u"Cabinet");
+        int cd = m->col(u"DiskId"), cl = m->col(u"LastSequence"), cc = m->col(u"Cabinet"), cs = m->col(u"Source");
         std::vector<std::shared_ptr<Row>> added;
-        int base = 0;
+        int base = 9999, next_disk = 100;
         if (cd >= 0 && cl >= 0)
             for (auto &row : m->rows) {
-                if (old_media.count(row->v[cd].integer())) base = std::max(base, row->v[cl].integer());
-                else added.push_back(row);
+                if (old_media.count(row->v[cd].integer())) {
+                    base = std::max(base, row->v[cl].integer());
+                    next_disk = std::max(next_disk, row->v[cd].integer() + 1);
+                } else added.push_back(row);
             }
         Table *f = db->table(u"File");
         int fk = f ? f->col(u"File") : -1, fs = f ? f->col(u"Sequence") : -1;
@@ -575,8 +579,14 @@ static UINT apply_patch(Package *p, const PatchFile &pf, const ustr &path, bool 
         std::vector<std::pair<int, ustr>> files;    /* (patch sequence, key) */
         for (auto &kv : tr.file_seq) files.push_back({ kv.second, kv.first });
         std::sort(files.begin(), files.end());
+        ustr patch_src = u"MSPSRC";
+        for (char16_t ch : pf.code) {
+            if ((ch >= u'0' && ch <= u'9') || (ch >= u'A' && ch <= u'F')) patch_src.push_back(ch);
+            else if (ch >= u'a' && ch <= u'f') patch_src.push_back((char16_t)(ch - u'a' + u'A'));
+        }
         size_t fi = 0;
         int next = base + 1;
+        std::map<int, int> renum_disk;
         for (size_t k = 0; k < added.size(); k++) {
             Row &row = *added[k];
             int last = row.v[cl].integer();
@@ -586,18 +596,38 @@ static UINT apply_patch(Package *p, const PatchFile &pf, const ustr &path, bool 
                 db->run(u"UPDATE `File` SET `Sequence` = ? WHERE `File` = ?", prm.get(), nullptr);
                 next++;
             }
+            if (cd >= 0) {
+                int old_disk = row.v[cd].integer();
+                int new_disk = next_disk++;
+                row.v[cd] = Field::of(new_disk);
+                renum_disk[old_disk] = new_disk;
+            }
             row.v[cl] = Field::of(next - 1);
+            if (cs >= 0 && patch_src.size() > 6) row.v[cs] = Field::of(patch_src);
             if (cc < 0) continue;
             ustr cab = row.v[cc].str();
             if (cab.size() < 2 || cab[0] != u'#') continue;
             auto s = pf.db->stored_streams.find(cab.substr(1));
             if (s == pf.db->stored_streams.end()) { p->log("Patch %s: cabinet %s is missing", u8(pf.code).c_str(), u8(cab).c_str()); return E_PATCH_PACKAGE_INVALID; }
-            /* the patch's cabinet under a name of this run: patches built alike name their cabinets alike */
-            ustr name = u"TTpatch" + itos((long long)p->patches.size()) + u"." + cab.substr(1);
+            /* keep original cabinet name unless another patch or base DB already has that stream */
+            ustr base_name = cab.substr(1);
+            bool name_taken = db->ext_streams.count(base_name) || db->stored_streams.count(base_name) || db->new_streams.count(base_name);
+            ustr name = name_taken ? (u"TTpatch" + itos((long long)p->patches.size()) + u"." + base_name) : base_name;
             db->ext_streams[name] = Database::ExtStream{ pf.db, s->second };
             row.v[cc] = Field::of(u"#" + name);
         }
+        if (!renum_disk.empty()) {
+            m->invalidate_index();
+            if (Table *pp = db->table(u"PatchPackage")) {
+                int pm = pp->col(u"Media_");
+                if (pm >= 0) for (auto &pr : pp->rows) {
+                    auto it = renum_disk.find(pr->v[pm].integer());
+                    if (it != renum_disk.end()) pr->v[pm] = Field::of(it->second);
+                }
+            }
+        }
     }
+    if (!registered) p->patch_added_features.insert(tr.added_features.begin(), tr.added_features.end());
     PatchInfo pi;
     pi.code = pf.code; pi.obsoletes = pf.obsoletes; pi.transforms = pf.transforms; pi.source = path; pi.registered = registered;
     if (registered) pi.local = path;

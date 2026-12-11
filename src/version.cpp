@@ -61,9 +61,10 @@ bool read_version_resource(const char *path, std::vector<uint8_t> &out, bool *ha
     int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return false;
     struct stat st;
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 64) { close(fd); return false; }
-    uint64_t fsize = (uint64_t)st.st_size;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) { close(fd); return false; }
     if (have_file) *have_file = true;
+    if (st.st_size < 64) { close(fd); return false; }
+    uint64_t fsize = (uint64_t)st.st_size;
 
     uint8_t dos[64];
     if (!pread_all(fd, dos, sizeof dos, 0) || dos[0] != 'M' || dos[1] != 'Z') { close(fd); return false; }
@@ -770,7 +771,7 @@ static WINAPI DWORD tt_VerFindFileW(DWORD uFlags, LPCWSTR szFileName, LPCWSTR sz
     }
 
     DWORD ret = 0;
-    if (!cur.empty() && ver_lower(cur) != ver_lower(dest))
+    if (ver_lower(cur) != ver_lower(dest))
         ret |= 1u /* VFF_CURNEDEST */;
 
     auto copy_out = [&](const std::string &src, LPWSTR dst, UINT *plen) {

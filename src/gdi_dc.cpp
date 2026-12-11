@@ -147,6 +147,7 @@ static WINAPI HDC tt_CreateDCA(LPCSTR driver, LPCSTR device, LPCSTR out, const v
 }
 static WINAPI HDC tt_CreateICW(LPCWSTR driver, LPCWSTR device, LPCWSTR out, const void *dm) { HDC h = tt_CreateDCW(driver, device, out, dm); if (gdi_dc *dc = gdi_get_dc(h)) dc->kind = 3; return h; }
 static WINAPI HDC tt_CreateICA(LPCSTR driver, LPCSTR device, LPCSTR out, const void *dm) { HDC h = tt_CreateDCA(driver, device, out, dm); if (gdi_dc *dc = gdi_get_dc(h)) dc->kind = 3; return h; }
+extern "C" bool tt_gdi_get_virtual_resolution(HDC hdc, DWORD *horz_res, DWORD *vert_res, DWORD *horz_size, DWORD *vert_size);
 void tt_mf_discard(gdi_dc *dc);
 void tt_gdi::dc_free(gdi_dc *dc)
 {
@@ -463,6 +464,10 @@ static WINAPI int tt_SetMapMode(HDC h, int m)
     int o = dc->s.mapmode;
     gdi_dcstate &s = dc->s;
     int hs = caps(dc, 4), vs = caps(dc, 6), hr = caps(dc, 8), vr = caps(dc, 10);
+    DWORD vhr = 0, vvr = 0, vhs = 0, vvs = 0;
+    if (tt_gdi_get_virtual_resolution(h, &vhr, &vvr, &vhs, &vvs)) {
+        hr = (int)vhr; vr = (int)vvr; hs = (int)vhs; vs = (int)vvs;
+    }
     switch (m) {
     case 1: s.wnd_ext = { 1, 1 }; s.vp_ext = { 1, 1 }; break;
     case 2: s.wnd_ext = { hs * 10, vs * 10 }; s.vp_ext = { hr, -vr }; break;

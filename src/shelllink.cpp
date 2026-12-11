@@ -463,6 +463,7 @@ public:
                 }
             }
             if (exists(r)) r = long_path(r);
+            if (r.size() >= 2 && r[1] == u':' && r[0] >= u'a' && r[0] <= u'z') r[0] = (WCHAR)(r[0] - u'a' + u'A');
         }
         tt::ScopedLock g(lock);
         l.path = r;
