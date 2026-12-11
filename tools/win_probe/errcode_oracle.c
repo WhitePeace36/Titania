@@ -5246,7 +5246,7 @@ static void probe_pass5_media_sec_net_shell(void)
         if (pCdoe) {
             PROBE_BEGIN("p5.sec.crypt32.CryptDecodeObjectEx.bad_struct");
                 DWORD cb = 0;
-                _ret = (uint32_t)pCdoe(1, (LPCSTR)(uintptr_t)99999, k_garbage, sizeof k_garbage, 0, NULL, NULL, &cb);
+                _ret = (uint32_t)pCdoe(1, (LPCSTR)(uintptr_t)9999, k_garbage, sizeof k_garbage, 0, NULL, NULL, &cb);
             PROBE_END();
             PROBE_BEGIN("p5.sec.crypt32.CryptDecodeObjectEx.garbage_der");
                 DWORD cb = 0;
@@ -5588,20 +5588,20 @@ static void probe_pass5_media_sec_net_shell(void)
             PROBE_END();
         }
         if (pFindMime) {
-            static const char k_html[] = "<html><body>hello</body></html>";
-            static const char k_txt[]  = "hello plain text world";
+            char k_html[] = "<html><body>hello</body></html>";
+            char k_txt[]  = "hello plain text world";
             PROBE_BEGIN("p5.net.urlmon.FindMime.null_out");
-                _ret = (uint32_t)pFindMime(NULL, NULL, (void *)k_html, (DWORD)(sizeof k_html - 1), NULL, 0, NULL, 0);
+                _ret = (uint32_t)pFindMime(NULL, NULL, k_html, (DWORD)(sizeof k_html - 1), NULL, 0, NULL, 0);
             PROBE_END();
             PROBE_BEGIN("p5.net.urlmon.FindMime.html_sniff");
                 LPWSTR m = NULL;
-                _ret = (uint32_t)pFindMime(NULL, NULL, (void *)k_html, (DWORD)(sizeof k_html - 1), NULL, 0, &m, 0);
+                _ret = (uint32_t)pFindMime(NULL, NULL, k_html, (DWORD)(sizeof k_html - 1), NULL, 0, &m, 0);
                 snprintf(_extra, sizeof _extra, "html=%d", (m && wcscmp(m, L"text/html") == 0) ? 1 : 0);
                 if (m && pCoFree) pCoFree(m);
             PROBE_END();
             PROBE_BEGIN("p5.net.urlmon.FindMime.plain_text");
                 LPWSTR m = NULL;
-                _ret = (uint32_t)pFindMime(NULL, NULL, (void *)k_txt, (DWORD)(sizeof k_txt - 1), NULL, 0, &m, 0);
+                _ret = (uint32_t)pFindMime(NULL, NULL, k_txt, (DWORD)(sizeof k_txt - 1), NULL, 0, &m, 0);
                 snprintf(_extra, sizeof _extra, "plain=%d", (m && wcscmp(m, L"text/plain") == 0) ? 1 : 0);
                 if (m && pCoFree) pCoFree(m);
             PROBE_END();
@@ -5978,11 +5978,13 @@ static void probe_pass5_media_sec_net_shell(void)
                 _ret = (uint32_t)pVarCp(NULL, &src);
             PROBE_END();
             PROBE_BEGIN("p5.shell.oleaut32.VariantCopyInd.bad_vt");
-                memset(&dst, 0, sizeof dst); memset(&src, 0, sizeof src); src.vt = 0x7FFFu;
+                memset(&dst, 0, sizeof dst); memset(&src, 0, sizeof src); src.vt = 0x0FFFu;
                 _ret = (uint32_t)pVarCi(&dst, &src);
             PROBE_END();
             PROBE_BEGIN("p5.shell.oleaut32.VariantCopyInd.byref_bad_vt");
-                memset(&dst, 0, sizeof dst); memset(&src, 0, sizeof src); src.vt = 0x4000u | 0x7FFFu;
+                int dummy = 0;
+                memset(&dst, 0, sizeof dst); memset(&src, 0, sizeof src);
+                src.vt = 0x4000u | 0x0FFFu; src.u.byref = &dummy;
                 _ret = (uint32_t)pVarCi(&dst, &src);
             PROBE_END();
         }
