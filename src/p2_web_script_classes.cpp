@@ -15549,7 +15549,7 @@ public:
         pthread_mutex_lock(&rt_->mu);
         notify = rt_->site;
         pthread_mutex_unlock(&rt_->mu);
-        if (!notify && !init_new_called_ && ss != 0 && ss != 4) { pthread_mutex_unlock(&mu_); return E_UNEXPECTED_; }
+        if (!notify && !init_new_called_ && ss != 0) { pthread_mutex_unlock(&mu_); return E_UNEXPECTED_; }
         state_ = ss;
         pthread_mutex_unlock(&mu_);
         if (notify) notify->ptr->OnStateChange(ss);

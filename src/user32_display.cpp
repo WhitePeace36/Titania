@@ -1191,7 +1191,7 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
     case 92: return 4;                                 /* SM_CXPADDEDBORDER */
     case 0x1000: return 0;                             /* SM_REMOTESESSION */
     default:
-        if (i < 0 || (i > 97 && i < 0x1000) || i > 0x2007) tt_set_last_error(ERROR_INVALID_PARAMETER);
+        if (i < 0 || (i > 97 && i < 0x2000) || i > 0x2007) tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
 }

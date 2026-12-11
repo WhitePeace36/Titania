@@ -310,7 +310,7 @@ bool lookup(sym_process *p, DWORD64 addr, std::string *name, DWORD64 *start, DWO
 /* ------------------------------------------------------------------ symbol handler */
 static WINAPI BOOL tt_SymInitializeW(HANDLE process, const WCHAR *path, BOOL invade)
 {
-    if (invade && !is_self(process) && !api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetProcessId")(process)) {
+    if (invade && process != (HANDLE)(LONG_PTR)-1 && !api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetProcessId")(process)) {
         tt_set_last_error(0xC000000Bu /* STATUS_INVALID_CID */);
         return FALSE;
     }

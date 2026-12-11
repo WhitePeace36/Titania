@@ -1450,9 +1450,21 @@ static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
 
 /* ------------------------------------------------------------------ psapi (K32*) */
 
+static bool psapi_check_proc(HANDLE p, DWORD need = 0x0410u, bool any_of = false)
+{
+    if (p == (HANDLE)(LONG_PTR)-1) return true;
+    tt::Ref o = tt::handle(p, TT_OBJ_PROCESS);
+    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
+    DWORD granted = tt_handle_access(p);
+    if (granted && (any_of ? !(granted & need) : (granted & need) != need)) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return false;
+    }
+    return true;
+}
 static WINAPI DWORD tt_K32GetModuleBaseNameW(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
 {
-    (void)p;
+    if (!psapi_check_proc(p)) return 0;
     std::u16string name;
     auto copy_base = [&](tt_module *m) -> bool {
         if (!m) return false;
@@ -1483,7 +1495,7 @@ static WINAPI DWORD tt_K32GetModuleBaseNameA(HANDLE p, HMODULE h, char *buf, DWO
     memcpy(buf, u, l); buf[l] = 0; free(u);
     return (DWORD)l;
 }
-static WINAPI DWORD tt_K32GetModuleFileNameExW(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
+static DWORD psapi_module_filename_w(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
 {
     extern DWORD tt_spawn_pid(HANDLE h);
     DWORD pid = p && p != (HANDLE)(LONG_PTR)-1 ? tt_spawn_pid(p) : 0;
@@ -1502,12 +1514,18 @@ static WINAPI DWORD tt_K32GetModuleFileNameExW(HANDLE p, HMODULE h, WCHAR *buf, 
     K32(gmfn, gmfn_fn, "GetModuleFileNameW");
     return gmfn ? gmfn(h, buf, len) : 0;
 }
+static WINAPI DWORD tt_K32GetModuleFileNameExW(HANDLE p, HMODULE h, WCHAR *buf, DWORD len)
+{
+    if (!psapi_check_proc(p)) return 0;
+    return psapi_module_filename_w(p, h, buf, len);
+}
 static WINAPI DWORD tt_K32GetModuleFileNameExA(HANDLE p, HMODULE h, char *buf, DWORD len)
 {
+    if (!psapi_check_proc(p)) return 0;
     extern DWORD tt_spawn_pid(HANDLE h);
     DWORD pid = p && p != (HANDLE)(LONG_PTR)-1 ? tt_spawn_pid(p) : 0;
     if (pid && pid != (DWORD)getpid() && !h) {
-        WCHAR w[1024]; DWORD n = tt_K32GetModuleFileNameExW(p, NULL, w, 1024);
+        WCHAR w[1024]; DWORD n = psapi_module_filename_w(p, NULL, w, 1024);
         if (!n || !len) return 0;
         if (!buf) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
         char *u = tt_w2acp(w, -1); size_t l = strlen(u); if (l >= len) l = len - 1;
@@ -1522,8 +1540,9 @@ static WINAPI DWORD tt_K32GetModuleFileNameExA(HANDLE p, HMODULE h, char *buf, D
  * and QueryDosDevice name the drive (bug, review 136 F1: the DOS name); too small a buffer: 0, ERROR_INSUFFICIENT_BUFFER */
 static WINAPI DWORD tt_K32GetProcessImageFileNameW(HANDLE p, WCHAR *buf, DWORD len)
 {
+    if (!psapi_check_proc(p, 0x1400u /* PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION */, true)) return 0;
     WCHAR w[1024];
-    DWORD n = tt_K32GetModuleFileNameExW(p, NULL, w, 1024);
+    DWORD n = psapi_module_filename_w(p, NULL, w, 1024);
     if (!n) return 0;
     std::u16string nt = tt_fp::nt_path(std::u16string((const char16_t *)w, n));
     if (!buf || nt.size() >= len) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, 0);
@@ -1540,28 +1559,23 @@ static WINAPI DWORD tt_K32GetProcessImageFileNameA(HANDLE p, char *buf, DWORD le
     memcpy(buf, u, l + 1); free(u);
     return (DWORD)l;
 }
-static bool psapi_check_proc(HANDLE p)
-{
-    if (p == (HANDLE)(LONG_PTR)-1) return true;
-    tt::Ref o = tt::handle(p, TT_OBJ_PROCESS);
-    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
-    DWORD granted = tt_handle_access(p);
-    if (granted && !(granted & (0x400 /* PROCESS_QUERY_INFORMATION */ | 0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */))) {
-        tt_set_last_error(ERROR_ACCESS_DENIED);
-        return false;
-    }
-    return true;
-}
 static WINAPI BOOL tt_K32EnumProcessModulesEx(HANDLE p, HMODULE *mods, DWORD cb, DWORD *needed, DWORD filter)
 {
     (void)filter;
     if (!psapi_check_proc(p)) return FALSE;
+    std::vector<HMODULE> list;
+    {
+        tt::ScopedLock l(tt_loader_lock);
+        for (tt_module *m = tt_modules; m; m = m->next) list.push_back((HMODULE)m->base);
+    }
     NTSTATUS pst = 0;
+    DWORD fill = std::min<DWORD>(cb / (DWORD)sizeof(HMODULE), (DWORD)list.size()) * (DWORD)sizeof(HMODULE);
+    if (fill) {
+        if (!tt_probe_write_range(mods, fill, &pst)) return set_error_ret(ERROR_NOACCESS, FALSE);
+        memcpy(mods, list.data(), fill);
+    }
     if (!tt_probe_write_range(needed, sizeof *needed, &pst)) return set_error_ret(ERROR_NOACCESS, FALSE);
-    tt::ScopedLock l(tt_loader_lock);
-    DWORD n = 0;
-    for (tt_module *m = tt_modules; m; m = m->next) { if ((n + 1) * sizeof(HMODULE) <= cb && mods) mods[n] = (HMODULE)m->base; n++; }
-    *needed = n * (DWORD)sizeof(HMODULE);
+    *needed = (DWORD)(list.size() * sizeof(HMODULE));
     return TRUE;
 }
 static WINAPI BOOL tt_K32EnumProcessModules(HANDLE p, HMODULE *mods, DWORD cb, DWORD *needed) { return tt_K32EnumProcessModulesEx(p, mods, cb, needed, 3); }

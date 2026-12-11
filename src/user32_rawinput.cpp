@@ -155,9 +155,8 @@ static WINAPI __attribute__((noinline)) bool ms_raw_get(HANDLE h, RAWINPUT *out)
 static WINAPI TT_NOSP UINT tt_GetRawInputData(HANDLE h, UINT cmd, void *data, UINT *size, UINT hdr)
 {
     /* sizes of this architecture's RAWINPUTHEADER (16/24 bytes) and RAWMOUSE/RAWKEYBOARD; a wrong
-     * cbSizeHeader is ERROR_INVALID_PARAMETER (bug: the 64-bit sizes were hard-coded, so every
-     * 32-bit program got ERROR_INVALID_HANDLE and no raw input). The handle is checked first, an
-     * unknown command after the header size (Wine's order; bug: any command was RID_INPUT) */
+     * cbSizeHeader is ERROR_INVALID_PARAMETER (checked before handle lookup, matching Windows;
+     * unknown command checked after handle lookup) */
     const UINT hsize = (UINT)offsetof(RAWINPUT, d);
     if (__builtin_expect(hdr != hsize, 0)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
