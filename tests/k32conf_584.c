@@ -323,8 +323,8 @@ static void update_resource(void)
     CHECK(!BeginUpdateResourceW(name, FALSE) && GetLastError() == ERROR_FILE_NOT_FOUND);
 }
 
-/* A DLL whose entry point faults in DLL_PROCESS_ATTACH: the load fails with the exception's code, the process
- * lives (bug: the process ended). A program that imports such a DLL does not start: STATUS_DLL_INIT_FAILED (bug
+/* A DLL whose entry point faults in DLL_PROCESS_ATTACH: the load fails with ERROR_DLL_INIT_FAILED (Windows 26100,
+ * not the exception's code), the process lives (bug: the process ended). A program that imports such a DLL does not start: STATUS_DLL_INIT_FAILED (bug
  * of the first fix: it ran on). A fault in DLL_THREAD_ATTACH or in a TLS callback ends that call only. */
 struct ustr { USHORT len, max; WCHAR *buf; };
 static DWORD WINAPI seven(void *arg) { return 7; }
@@ -342,9 +342,9 @@ static void dllmain_fault(void)
     DWORD code = 0;
     int i, before;
     SetLastError(0xdeadbeef);
-    CHECK(!LoadLibraryA("k32conf_584_fault.dll") && GetLastError() == ERROR_NOACCESS);
+    CHECK(!LoadLibraryA("k32conf_584_fault.dll") && GetLastError() == ERROR_DLL_INIT_FAILED);
     CHECK(!GetModuleHandleA("k32conf_584_fault.dll"));
-    CHECK(ldr_load && ldr_load(NULL, NULL, &us, &m) == (LONG)0xC0000005 && !m);
+    CHECK(ldr_load && ldr_load(NULL, NULL, &us, &m) == (LONG)0xC0000142 /* STATUS_DLL_INIT_FAILED */ && !m);
     m = LoadLibraryA("fakedll.dll");   /* loading still works */
     CHECK(m != NULL);
     if (m) FreeLibrary(m);
@@ -357,6 +357,19 @@ static void dllmain_fault(void)
     m = LoadLibraryA("k32conf_584_thread.dll");
     CHECK(m != NULL);
     if (!m) return;
+    {   /* by path without ".dll": appended; with a trailing dot: the bare name, no such file (Windows 10.0.26100) */
+        char p[MAX_PATH + 2];
+        DWORD n = GetModuleFileNameA(m, p, MAX_PATH);
+        HMODULE v;
+        CHECK(n > 4 && !_stricmp(p + n - 4, ".dll"));
+        p[n - 4] = 0;
+        CHECK((v = LoadLibraryA(p)) == m);
+        if (v) FreeLibrary(v);
+        strcat(p, ".");
+        SetLastError(0xdeadbeef);
+        CHECK(!(v = LoadLibraryA(p)) && GetLastError() == ERROR_MOD_NOT_FOUND);
+        if (v) FreeLibrary(v);
+    }
     mode = (volatile int *)GetProcAddress(m, "k32conf_mode"); seen = (volatile int *)GetProcAddress(m, "k32conf_seen");
     CHECK(mode && seen);
     for (i = 0; mode && seen && i <= 2; i++) {   /* 0: no fault, 1: DllMain, 2: the TLS callback (DllMain still runs) */

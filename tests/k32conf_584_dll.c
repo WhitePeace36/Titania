@@ -1,5 +1,5 @@
 /* DLLs for tests/k32conf_584.c whose entry points fault.
- * default: DllMain faults in DLL_PROCESS_ATTACH (the load fails with the exception's code; a program that imports
+ * default: DllMain faults in DLL_PROCESS_ATTACH (the load fails with ERROR_DLL_INIT_FAILED; a program that imports
  *          it does not start).
  * -DK32CONF_THREAD: k32conf_mode 1: DllMain faults in DLL_THREAD_ATTACH, 2: the TLS callback does (the thread runs
  *          on either way); k32conf_seen counts the DLL_THREAD_ATTACH calls that got past the fault. */

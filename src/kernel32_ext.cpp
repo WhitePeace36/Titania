@@ -121,16 +121,23 @@ static WINAPI BOOL tt_SetThreadStackGuarantee(ULONG *size)
 }
 struct GROUP_AFFINITY_ { ULONG_PTR Mask; WORD Group; WORD Reserved[3]; };
 static ULONG_PTR all_cpus(void) { int n = tt_ncpus(); return n >= 64 ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1; }
+static bool thread_handle_ok(HANDLE h) { return h == (HANDLE)(LONG_PTR)-2 || tt::handle(h, TT_OBJ_THREAD); }
 static WINAPI BOOL tt_GetThreadGroupAffinity(HANDLE h, GROUP_AFFINITY_ *ga)
 {
-    (void)h;
+    if (!thread_handle_ok(h)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
     if (!ga) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     memset(ga, 0, sizeof *ga); ga->Mask = all_cpus();
     return TRUE;
 }
+/* shortcut: validated but not applied (as GetThreadGroupAffinity reports every CPU); upgrade with a real group affinity */
 static WINAPI BOOL tt_SetThreadGroupAffinity(HANDLE h, const GROUP_AFFINITY_ *ga, GROUP_AFFINITY_ *prev)
 {
-    (void)h; (void)ga;
+    if (!thread_handle_ok(h)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+    GROUP_AFFINITY_ v;
+    if (!ga || !tt_mem_readable(ga, sizeof v)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    memcpy(&v, ga, sizeof v);
+    /* group 0 is the only one; a mask names only its processors (0: all of them, as on Windows) */
+    if (v.Group || v.Reserved[0] || v.Reserved[1] || v.Reserved[2] || (v.Mask & ~all_cpus())) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (prev) { memset(prev, 0, sizeof *prev); prev->Mask = all_cpus(); }
     return TRUE;
 }
@@ -144,8 +151,9 @@ static WINAPI BOOL tt_GetProcessGroupAffinity(HANDLE h, USHORT *count, USHORT *g
 }
 static WINAPI WORD tt_GetActiveProcessorGroupCount(void) { return 1; }
 static WINAPI WORD tt_GetMaximumProcessorGroupCount(void) { return 1; }
-static WINAPI DWORD tt_GetActiveProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)tt_ncpus() : 0; }
-static WINAPI DWORD tt_GetMaximumProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)get_nprocs_conf() : 0; }
+/* group 0 or ALL_PROCESSOR_GROUPS; another: 0 and ERROR_INVALID_PARAMETER */
+static WINAPI DWORD tt_GetActiveProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)tt_ncpus() : set_error_ret(ERROR_INVALID_PARAMETER, 0); }
+static WINAPI DWORD tt_GetMaximumProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)get_nprocs_conf() : set_error_ret(ERROR_INVALID_PARAMETER, 0); }
 struct PROCESSOR_NUMBER_ { WORD Group; BYTE Number, Reserved; };
 static WINAPI void tt_GetCurrentProcessorNumberEx(PROCESSOR_NUMBER_ *p) { if (p) { int c = sched_getcpu(); p->Group = 0; p->Number = (BYTE)(c < 0 ? 0 : c); p->Reserved = 0; } }
 
@@ -178,44 +186,67 @@ static WINAPI void tt_DeleteProcThreadAttributeList(attr_list *l)
     l->used = 0;
 }
 
-static WINAPI BOOL tt_HeapQueryInformation(HANDLE h, int cls, void *info, SIZE_T len, SIZE_T *ret)
+/* power requests: a count per type (PowerRequestDisplayRequired, -SystemRequired, -AwayModeRequired, -ExecutionRequired);
+ * while a display or system request is set the screen stays awake (tt_power_hold, shared with SetThreadExecutionState).
+ * Closing the last handle ends the request's holds. */
+constexpr int POWER_REQ_KIND = 0x50575251;   /* "PWRQ" */
+struct power_req { LONG count[4]; };
+extern void tt_power_hold(int delta);
+static void power_destroy(void *p)
 {
-    (void)h;
-    if (cls != 0 /* HeapCompatibilityInformation */) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (ret) *ret = sizeof(ULONG);
-    if (len < sizeof(ULONG) || !info) return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE);
-    *(ULONG *)info = 2;   /* low-fragmentation heap */
-    return TRUE;
+    power_req *r = (power_req *)p;
+    for (int i = 0; i < 2; i++) if (r->count[i] > 0) tt_power_hold(-1);
+    delete r;
 }
-
-/* power requests: keep the screen awake through the same path as SetThreadExecutionState */
-static void power_destroy(void *) {}
 static WINAPI HANDLE tt_PowerCreateRequest(void *ctx)
 {
-    (void)ctx;
+    ULONG v[2];   /* REASON_CONTEXT: Version (POWER_REQUEST_CONTEXT_VERSION 0), Flags (one kind of reason) */
+    bool ok = ctx && tt_mem_readable(ctx, sizeof v);
+    if (ok) memcpy(v, ctx, sizeof v);
+    if (!ok || v[0] || (v[1] != 1 /* SIMPLE_STRING */ && v[1] != 2 /* DETAILED_STRING */ && v[1] != 0x80000000u /* NOT_SPECIFIED */)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
+    power_req *r = new (std::nothrow) power_req{};
+    if (!r) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    o->u.custom.kind = POWER_REQ_KIND;
+    o->u.custom.data = r;
     o->u.custom.destroy = power_destroy;
-    return tt_handle_alloc(o);
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    return h;
+}
+/* the request's count of a type; ERROR_INVALID_HANDLE / ERROR_NOT_SUPPORTED (an unknown type) as on Windows */
+static LONG *power_count(HANDLE h, int type, tt::Ref &r)
+{
+    r = tt::handle(h, TT_OBJ_CUSTOM);
+    if (!r || r->u.custom.kind != POWER_REQ_KIND) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    if (type < 0 || type > 3) { tt_set_last_error(ERROR_NOT_SUPPORTED); return nullptr; }
+    return &((power_req *)r->u.custom.data)->count[type];
 }
 static WINAPI BOOL tt_PowerSetRequest(HANDLE h, int type)
 {
-    (void)h;
-    typedef DWORD (WINAPI *ste_fn)(DWORD);
-    K32(ste, ste_fn, "SetThreadExecutionState");
-    if (ste && (type == 0 /* PowerRequestDisplayRequired */ || type == 1 /* SystemRequired */))
-        ste(0x80000000u | (type == 0 ? 0x2u : 0x1u));   /* ES_CONTINUOUS | DISPLAY/SYSTEM_REQUIRED */
+    tt::Ref r;
+    LONG *c = power_count(h, type, r);
+    if (!c) return FALSE;
+    if (__atomic_add_fetch(c, 1, __ATOMIC_ACQ_REL) == 1 && type < 2) tt_power_hold(1);
     return TRUE;
 }
 static WINAPI BOOL tt_PowerClearRequest(HANDLE h, int type)
 {
-    (void)h; (void)type;
-    typedef DWORD (WINAPI *ste_fn)(DWORD);
-    K32(ste, ste_fn, "SetThreadExecutionState");
-    if (ste) ste(0x80000000u);
+    tt::Ref r;
+    LONG *c = power_count(h, type, r);
+    if (!c) return FALSE;
+    LONG n = __atomic_load_n(c, __ATOMIC_ACQUIRE);
+    do if (n <= 0) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);   /* not set */
+    while (!__atomic_compare_exchange_n(c, &n, n - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    if (n == 1 && type < 2) tt_power_hold(-1);
     return TRUE;
 }
 
-static WINAPI DWORD tt_GetConsoleProcessList(DWORD *list, DWORD n) { if (n && list) list[0] = (DWORD)getpid(); return 1; }
+/* no list or no room is ERROR_INVALID_PARAMETER (Windows); the console's one process: this one */
+static WINAPI DWORD tt_GetConsoleProcessList(DWORD *list, DWORD n) { if (!n || !list) return set_error_ret(ERROR_INVALID_PARAMETER, 0); list[0] = (DWORD)getpid(); return 1; }
 
 /* ------------------------------------------------------------------ links, drives, search path */
 
@@ -368,6 +399,17 @@ static WINAPI void *tt_AddDllDirectory(const WCHAR *dir)
 {
     auto sep = [](WCHAR c) { return c == '\\' || c == '/'; };
     if (!dir || !(sep(dir[0]) || (dir[0] && dir[1] == ':' && sep(dir[2])))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* absolute only */
+    /* the directory must exist (Windows opens it: ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND without its parent) */
+    char *u = w2unix(dir);
+    struct stat sb;
+    if (u && stat(u, &sb)) {
+        char *sl = strrchr(u, '/');
+        if (sl && sl != u) *sl = 0;
+        tt_set_last_error(sl && !stat(u, &sb) ? ERROR_FILE_NOT_FOUND : ERROR_PATH_NOT_FOUND);
+        free(u);
+        return NULL;
+    }
+    free(u);
     return add_dll_dir(dir);
 }
 static WINAPI BOOL tt_RemoveDllDirectory(void *cookie) { return tt_dll_dir_remove(cookie) ? TRUE : set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
@@ -381,17 +423,19 @@ static WINAPI BOOL tt_SetDefaultDllDirectories(DWORD flags)
     __atomic_store_n(&default_dll_dirs, flags, __ATOMIC_RELEASE);
     return TRUE;
 }
-static void *set_dll_dir_cookie;
+extern void tt_dll_dir_set(const char *unix_dir);   /* loader.cpp: searched in the standard search too */
 static WCHAR set_dll_dir[1024];
+/* one directory: a list (';') or one too long is ERROR_INVALID_PARAMETER, and the previous one stays (Windows) */
 static WINAPI BOOL tt_SetDllDirectoryW(const WCHAR *dir)
 {
-    if (set_dll_dir_cookie) { tt_dll_dir_remove(set_dll_dir_cookie); set_dll_dir_cookie = NULL; }
-    set_dll_dir[0] = 0;
-    if (dir && *dir) {
-        size_t n = tt_wcslen(dir); if (n >= 1024) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-        memcpy(set_dll_dir, dir, (n + 1) * 2);
-        set_dll_dir_cookie = add_dll_dir(dir);
-    }
+    size_t n = dir ? tt_wcslen(dir) : 0;
+    if (n >= 1024) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    for (size_t i = 0; i < n; i++) if (dir[i] == ';') return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    char *u = n ? w2unix(dir) : nullptr;
+    tt_dll_dir_set(u);
+    free(u);
+    if (n) memcpy(set_dll_dir, dir, (n + 1) * 2);
+    else set_dll_dir[0] = 0;
     return TRUE;
 }
 static WINAPI BOOL tt_SetDllDirectoryA(const char *dir) { WCHAR *w = dir ? tt_acp2w(dir, -1) : NULL; BOOL r = tt_SetDllDirectoryW(w); free(w); return r; }
@@ -2470,7 +2514,7 @@ static WINAPI BOOL tt_GetProductInfo(DWORD major, DWORD minor, DWORD spmaj, DWOR
     *type = major >= 6 ? 0x30 /* PRODUCT_PROFESSIONAL */ : 0 /* PRODUCT_UNDEFINED */;
     return major >= 6;
 }
-/* x64 only: processes are never WOW64 (process machine IMAGE_FILE_MACHINE_UNKNOWN), the host is AMD64 */
+/* the host is AMD64; a process of the 32-bit runtime is a WOW64 (i386) one, a 64-bit one has IMAGE_FILE_MACHINE_UNKNOWN */
 static WINAPI BOOL tt_IsWow64Process2(HANDLE p, USHORT *proc_machine, USHORT *native_machine)
 {
     if (!proc_machine) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
@@ -2481,17 +2525,36 @@ static WINAPI BOOL tt_IsWow64Process2(HANDLE p, USHORT *proc_machine, USHORT *na
     if (native_machine) *native_machine = 0x8664;
     return TRUE;
 }
+/* i386 is the one WOW64 guest: its programs run when the 32-bit runtime is there (process.cpp hands them over to it);
+ * a 32-bit process is one itself. Looked up once. */
+bool tt_wow64_i386_supported(void)
+{
+    static const bool ok = [] {
+        if (!TT_64) return true;
+        extern bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);
+        char cand[4][PATH_MAX];
+        if (!tt_other_runtime_candidates(cand)) return false;
+        for (auto &c : cand) if (c[0] && !access(c, X_OK)) return true;
+        return false;
+    }();
+    return ok;
+}
+/* MACHINE_ATTRIBUTES: the native AMD64 UserEnabled | KernelEnabled, i386 UserEnabled | Wow64Container when it runs */
+static int machine_attributes(USHORT machine)
+{
+    if (machine == 0x8664) return 1 | 2;
+    return machine == 0x14C && tt_wow64_i386_supported() ? 1 | 4 : 0;
+}
 static WINAPI LONG tt_IsWow64GuestMachineSupported(USHORT machine, BOOL *supported)
 {
-    (void)machine;
     if (!supported) return (LONG)0x80070057;   /* E_INVALIDARG */
-    *supported = FALSE;   /* 32-bit guests are on the roadmap, not implemented */
+    *supported = machine == 0x14C && tt_wow64_i386_supported();
     return 0;   /* S_OK */
 }
 static WINAPI LONG tt_GetMachineTypeAttributes(USHORT machine, int *attrs)
 {
     if (!attrs) return (LONG)0x80070057;
-    *attrs = machine == 0x8664 ? 1 /* UserEnabled */ | 2 /* KernelEnabled */ : 0;
+    *attrs = machine_attributes(machine);
     return 0;   /* S_OK */
 }
 
@@ -2582,7 +2645,7 @@ static WINAPI BOOL tt_GetNumaNodeNumberFromHandle(HANDLE h, USHORT *node)
 }
 static WINAPI void *tt_VirtualAllocExNuma(HANDLE p, void *a, SIZE_T n, DWORD type, DWORD prot, DWORD node)
 {
-    (void)node;
+    if (node && node != 0xFFFFFFFFu /* NUMA_NO_PREFERRED_NODE */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }   /* past the one node */
     typedef void *(WINAPI *vae_t)(HANDLE, void *, SIZE_T, DWORD, DWORD);
     static void *vae_slot_; vae_t const vae = (vae_t)tt_cached_builtin(&vae_slot_, "kernel32", "VirtualAllocEx");
     return vae(p, a, n, type, prot);
@@ -2929,12 +2992,15 @@ static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD
     if (cls == 7 || cls == 9) {
         if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
         if (!info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-        if (cls == 7 && size == 4) { *(DWORD *)info = 0xFFFFFFFE; return TRUE; }   /* PROTECTION_LEVEL_NONE */
-        if (cls == 9 && size == 8) {
-            ((USHORT *)info)[0] = TT_64 ? 0x8664 : 0x14c; ((USHORT *)info)[1] = 0; ((DWORD *)info)[1] = 1 | 2;
-            return TRUE;
-        }
-        return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+        if (size != (cls == 7 ? 4u : 8u)) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
+        if (cls == 7) { *(DWORD *)info = 0xFFFFFFFE; return TRUE; }   /* PROTECTION_LEVEL_NONE */
+        /* PROCESS_MACHINE_INFORMATION of the process the handle names (bug: always this runtime's) */
+        extern int tt_process_is_32bit(HANDLE h);
+        int is32 = tt_process_is_32bit(p);
+        if (is32 < 0) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+        USHORT m = is32 ? 0x14C : 0x8664;
+        ((USHORT *)info)[0] = m; ((USHORT *)info)[1] = 0; ((DWORD *)info)[1] = (DWORD)machine_attributes(m);
+        return TRUE;
     }
     return nt_process_info(false, p, cls, info, size);
 }
@@ -2957,11 +3023,14 @@ static WINAPI BOOL tt_GetProcessMitigationPolicy(HANDLE p, int policy, void *buf
 {
     if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
     if (!buf || policy < 0 || policy > 18 || (policy == 5 ? len != 8 && len != 16 : len != (policy == 0 ? 8u : 4u))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (policy == 17) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);   /* ProcessUserPointerAuthPolicy: ARM64 only */
     memset(buf, 0, len);
-    if (policy == 0) { ((DWORD *)buf)[0] = 1; ((BOOLEAN *)buf)[4] = TRUE; return TRUE; }   /* Enable, Permanent */
+    /* DEP: Enable | DisableAtlThunkEmulation (Titania emulates no ATL thunks), Permanent */
+    if (policy == 0) { ((DWORD *)buf)[0] = 1 | 2; ((BOOLEAN *)buf)[4] = TRUE; return TRUE; }
     if (policy == 5) return TRUE;                                  /* ProcessMitigationOptionsMask: none */
     DWORD f;
     if (!mitigation_nt(false, p, policy, &f)) return FALSE;
+    if (policy == 18) f |= 1;   /* ProcessSEHOPPolicy: EnableSehop, the system default Windows reports */
     *(DWORD *)buf = f;
     return TRUE;
 }
@@ -2969,6 +3038,7 @@ static WINAPI BOOL tt_SetProcessMitigationPolicy(int policy, void *buf, SIZE_T l
 {
     if (!buf || policy < 0 || policy > 18 || policy == 5 || len != (policy == 0 ? 8u : 4u)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (policy == 0) return set_error_ret(TT_64 ? ERROR_NOT_SUPPORTED : ERROR_ACCESS_DENIED, FALSE);
+    if (policy == 17) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);
     DWORD f = *(DWORD *)buf;
     return mitigation_nt(true, (HANDLE)(LONG_PTR)-1, policy, &f);
 }
@@ -3177,14 +3247,15 @@ static WINAPI HANDLE tt_CreateRemoteThread(HANDLE p, void *sa, SIZE_T stack, voi
  * In a 32-bit process they are GetThreadContext/SetThreadContext. */
 static BOOL wow64_context(HANDLE h, void *c, bool set)
 {
-    if (!c) return set_error_ret(ERROR_NOACCESS, FALSE);
 #ifdef __x86_64__
     tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
     if (!o) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
-    if (!tt_thread_obj_remote(o.get())) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);   /* ours: no WOW64 threads */
+    if (!tt_thread_obj_remote(o.get())) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);   /* ours: no WOW64 threads (before the context: Windows) */
+    if (!c) return set_error_ret(ERROR_NOACCESS, FALSE);
     if (!tt_process_access_ok(h, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
     return tt_rthread_context_machine(o.get(), c, 0x2CC /* sizeof(WOW64_CONTEXT) */, 0x14C, set);
 #else
+    if (!c) return set_error_ret(ERROR_NOACCESS, FALSE);
     return tt_thread_context(h, (CONTEXT *)c, set);
 #endif
 }
@@ -4047,7 +4118,7 @@ TT_EXPORTS("kernel32", kernel32_ext,
     TT_X(GetActiveProcessorGroupCount), TT_X(GetMaximumProcessorGroupCount), TT_X(GetActiveProcessorCount),
     TT_X(GetMaximumProcessorCount), 
     TT_X(GetCurrentProcessorNumberEx), TT_X(InitializeProcThreadAttributeList), TT_X(UpdateProcThreadAttribute),
-    TT_X(DeleteProcThreadAttributeList), TT_X(HeapQueryInformation), TT_X(PowerCreateRequest), TT_X(PowerSetRequest),
+    TT_X(DeleteProcThreadAttributeList), TT_X(PowerCreateRequest), TT_X(PowerSetRequest),
     TT_X(PowerClearRequest), TT_X(GetConsoleProcessList),
     TT_X(CreateHardLinkW), TT_X(CreateHardLinkA), TT_X(CreateSymbolicLinkW), TT_X(CreateSymbolicLinkA),
     TT_X(GetLogicalDriveStringsW), TT_X(GetLogicalDriveStringsA), TT_X(SearchPathW), TT_X(SearchPathA), TT_X(NeedCurrentDirectoryForExePathW), TT_X(NeedCurrentDirectoryForExePathA), TT_X(AddDllDirectory),

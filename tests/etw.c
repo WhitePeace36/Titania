@@ -62,6 +62,9 @@ static void test_register(void)
     CHECK(EventSetInformation(h, EventProviderBinaryTrackInfo, NULL, 0) == ERROR_SUCCESS);
     CHECK(EventSetInformation(h, (EVENT_INFO_CLASS)99, &yes, sizeof yes) == ERROR_NOT_SUPPORTED);
     CHECK(EventSetInformation(0, (EVENT_INFO_CLASS)3, &yes, sizeof yes) == ERROR_INVALID_HANDLE);
+    /* the information is checked before the handle (Windows 10.0.26100) */
+    CHECK(EventSetInformation(0, (EVENT_INFO_CLASS)2, &traits, 1) == ERROR_INVALID_PARAMETER);
+    CHECK(EventSetInformation(0, (EVENT_INFO_CLASS)3, NULL, 0) == ERROR_INVALID_PARAMETER);
 
     /* unregistering: once; the handle is dead afterwards, the other registration lives on */
     CHECK(EventUnregister(0) == ERROR_INVALID_HANDLE);

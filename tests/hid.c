@@ -295,6 +295,10 @@ static void test_cfgmgr32(void)
     CHECK(CM_Locate_DevNodeW(&dn, id, CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS && dn);
     CHECK(CM_Locate_DevNodeW(&root, NULL, 0) == CR_SUCCESS);
     CHECK(CM_Locate_DevNodeW(&parent, L"HID\\VID_FFFF&PID_FFFF\\1", 0) == CR_NO_SUCH_DEVNODE);
+    /* not "enumerator\device\instance": CR_INVALID_DEVICE_ID (Windows 10.0.26100) */
+    CHECK(CM_Locate_DevNodeW(&parent, L"p10", 0) == CR_INVALID_DEVICE_ID);
+    CHECK(CM_Locate_DevNodeA(&parent, "HID\\x", 0) == CR_INVALID_DEVICE_ID);
+    CHECK(CM_Locate_DevNodeW(&parent, L"HID\\\\1", 0) == CR_INVALID_DEVICE_ID);
     CHECK(CM_Locate_DevNodeW(NULL, id, 0) == CR_INVALID_POINTER);
     CHECK(CM_Locate_DevNodeA(&parent, "htree\\root\\0", 0) == CR_SUCCESS && parent == root);
 

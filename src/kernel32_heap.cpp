@@ -117,6 +117,8 @@ struct xheap {
     DWORD flags;
     bool fixed;
     bool is_process;
+    bool lfh_on;                       /* private heap: HeapQueryInformation says LFH (asked for, or lfh_auto_note) */
+    unsigned lfh_class, lfh_run;       /* lfh_auto_note: the last small size class and its run of allocations */
     unsigned nfast;                    /* chunks in the fast lists */
     xchunk *given;                     /* chunks thread caches gave back: a chain pushed without the lock, taken in under it */
     uint64_t map[XMAPW];
@@ -1451,11 +1453,23 @@ __attribute__((noinline, cold)) static void heap_no_memory(HANDLE h, DWORD flags
         tt_RaiseException(0xC0000017 /* STATUS_NO_MEMORY */, 1 /* EXCEPTION_NONCONTINUABLE */, 0, NULL);
     }
 }
+/* Windows turns LFH on by itself for a heap that gets 18 allocations of one small size in a row (Wine's heap tests);
+ * not for HEAP_NO_SERIALIZE or fixed-size heaps. Only HeapQueryInformation sees it: Titania's heaps work alike */
+static __attribute__((noinline, cold)) void lfh_auto_note(xheap *x, HANDLE h, size_t n)
+{
+    unsigned c = (unsigned)((n + 15) >> 4);
+    if (__atomic_exchange_n(&x->lfh_class, c, __ATOMIC_RELAXED) != c) { __atomic_store_n(&x->lfh_run, 1u, __ATOMIC_RELAXED); return; }
+    if (__atomic_add_fetch(&x->lfh_run, 1u, __ATOMIC_RELAXED) < 0x12) return;
+    __atomic_store_n(&x->lfh_on, true, __ATOMIC_RELAXED);
+    heap_compat_set(h, 2u);
+}
 __attribute__((noinline)) static void *heap_alloc_other(HANDLE h, size_t n, bool zero)
 {
     xheap *x = xheap_lookup(h);
     if (!x) x = process_heap();
     if (!x) return NULL;
+    if (__builtin_expect(!__atomic_load_n(&x->lfh_on, __ATOMIC_RELAXED), 0) && !x->is_process && n <= 0x4000 && !(x->flags & 1) && !x->fixed)
+        lfh_auto_note(x, h, n);
     return x->lfh && n <= LFH_MAX_SIZE ? lfh_alloc(x, n, zero) : xh_alloc(x, n, zero);
 }
 static WINAPI void *tt_HeapAlloc(HANDLE h, DWORD flags, SIZE_T n);
@@ -1513,7 +1527,7 @@ static WINAPI __attribute__((no_stack_protector)) SIZE_T tt_HeapSize(HANDLE h, D
 static WINAPI void *tt_HeapReAlloc(HANDLE h, DWORD flags, void *p, SIZE_T n)
 {
     if (__builtin_expect(flags & 1 /* HEAP_NO_SERIALIZE */, 0) && __builtin_expect(heap_noser_needed(h), 0)) return heap_noser_call(h, flags, p, n, 2);
-    if (!p) return tt_HeapAlloc(h, flags, n);
+    if (!p) { tt_set_last_error(0); return NULL; }   /* Windows: NULL, no allocation, last error 0 (not realloc()) */
     bool zero = (flags & HEAP_ZERO_MEMORY) || tt_proton_heap_zero;
     if (flags & HEAP_REALLOC_IN_PLACE_ONLY) {
         heap_kind k = heap_classify(p);
@@ -1560,12 +1574,13 @@ static WINAPI BOOL tt_HeapValidate(HANDLE h, DWORD f, const void *p)
 }
 static WINAPI SIZE_T tt_HeapCompact(HANDLE h, DWORD f);
 static WINAPI DWORD tt_GetProcessHeaps(DWORD n, HANDLE *hs);
-/* HeapCompatibilityInformation (0): every Titania heap is a low-fragmentation heap already (HeapQueryInformation
- * says 2), so asking for LFH succeeds and going back to the standard heap (0) or lookaside lists (1) fails as on
- * Windows once LFH is on (STATUS_UNSUCCESSFUL); a HEAP_NO_SERIALIZE heap cannot take LFH.
+/* HeapCompatibilityInformation (0): every Titania heap is a low-fragmentation heap already, so asking for LFH
+ * succeeds (HeapQueryInformation says 2 from then on, 0 before as on Windows, whose LFH starts lazily) and the
+ * standard heap (0) or lookaside lists (1) fail (STATUS_UNSUCCESSFUL); a HEAP_NO_SERIALIZE or fixed-size heap
+ * cannot take LFH (ERROR_INVALID_PARAMETER).
  * HeapEnableTerminationOnCorruption (1): process-wide, the handle is ignored and it cannot be turned off.
- * HeapOptimizeResources (3): HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version 1, Flags } compacts the heap, or the
- * process heap for a NULL handle */
+ * HeapOptimizeResources (3): HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version 1, Flags } (exactly 8 bytes) compacts
+ * the heap, or the process heap for a NULL handle. Other classes: ignored, TRUE (Windows 10.0.26100) */
 static WINAPI BOOL tt_HeapSetInformation(HANDLE h, int c, void *i, SIZE_T l)
 {
     switch (c) {
@@ -1573,21 +1588,21 @@ static WINAPI BOOL tt_HeapSetInformation(HANDLE h, int c, void *i, SIZE_T l)
         if (l < sizeof(ULONG) || !i) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         xheap *x = xheap_lookup(h);
         if (!x) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-        if (x->flags & 1 /* HEAP_NO_SERIALIZE */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if ((x->flags & 1 /* HEAP_NO_SERIALIZE */) || x->fixed) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (*(ULONG *)i != 2) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return FALSE; }
+        __atomic_store_n(&x->lfh_on, true, __ATOMIC_RELAXED);
         heap_compat_set(h, 2u);
         return TRUE;
     }
     case 1: return TRUE;
     case 3: {
-        if (l < 8 || !i) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-        if (((ULONG *)i)[0] != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (l != 8 || !i || ((ULONG *)i)[0] != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (h && !xheap_lookup(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         /* NULL: the process heap only; a private heap could be destroyed by another thread while it compacts */
         tt_HeapCompact(h ? h : (HANDLE)process_heap(), 0);
         return TRUE;
     }
-    default: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    default: return TRUE;
     }
 }
 /* Largest free block of a heap (process heap or private heap); consolidates fast lists and drains
@@ -2023,6 +2038,15 @@ static WINAPI NTSTATUS tt_RtlQueryHeapInformation(HANDLE h, ULONG cls, void *inf
     }
     return (NTSTATUS)0xC0000003; /* STATUS_INVALID_INFO_CLASS */
 }
+/* HeapQueryInformation: RtlQueryHeapInformation and its status as the last error (bug: it said 2 for every handle) */
+static WINAPI BOOL tt_HeapQueryInformation(HANDLE h, int cls, void *info, SIZE_T len, SIZE_T *ret)
+{
+    NTSTATUS st = tt_RtlQueryHeapInformation(h, (ULONG)cls, info, len, ret);
+    if (!st) return TRUE;
+    tt_set_last_error(st == (NTSTATUS)0xC0000008 ? ERROR_INVALID_HANDLE : st == (NTSTATUS)0xC0000023 ? ERROR_INSUFFICIENT_BUFFER
+                      : st == (NTSTATUS)0xC0000005 ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_PARAMETER);
+    return FALSE;
+}
 
 static WINAPI NTSTATUS tt_RtlSetHeapInformation(HANDLE h, ULONG cls, void *info, SIZE_T sz)
 {
@@ -2034,13 +2058,11 @@ static WINAPI NTSTATUS tt_RtlSetHeapInformation(HANDLE h, ULONG cls, void *info,
         if (!x) return (NTSTATUS)0xC0000008;
         ULONG val = 0;
         if (!tt_probe_read_val((const ULONG *)info, &val, &pst)) return pst;
-        if (val != 0 && val != 2) return (NTSTATUS)0xC0000001; /* STATUS_UNSUCCESSFUL */
-        if (x->lfh && val != 2) return (NTSTATUS)0xC0000001;
-        pthread_mutex_lock(&g_heap_meta_lock);
-        ULONG &cur = g_heap_compat[h];
-        if (cur != 0 && cur != val) { pthread_mutex_unlock(&g_heap_meta_lock); return (NTSTATUS)0xC0000001; }
-        cur = val;
-        pthread_mutex_unlock(&g_heap_meta_lock);
+        /* as HeapSetInformation: LFH only, not on a HEAP_NO_SERIALIZE or fixed-size heap */
+        if ((x->flags & 1) || x->fixed) return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
+        if (val != 2) return (NTSTATUS)0xC0000001; /* STATUS_UNSUCCESSFUL */
+        __atomic_store_n(&x->lfh_on, true, __ATOMIC_RELAXED);
+        heap_compat_set(h, 2u);
         return 0;
     }
     if (cls == 1 /* HeapEnableTerminationOnCorruption */) return 0;
@@ -2616,7 +2638,7 @@ static WINAPI BOOL tt_GlobalMemoryStatusEx(MEMORYSTATUSEX *m)
 }
 
 TT_EXPORTS("kernel32", k32misc_heap, TT_X(GetProcessHeap), TT_X(HeapCreate), TT_X(HeapDestroy), TT_X(HeapAlloc), TT_X(HeapFree), TT_X(HeapSize),
-    TT_X(HeapReAlloc), TT_X(HeapValidate), TT_X(HeapSetInformation), TT_X(HeapCompact), TT_X(GetProcessHeaps), TT_X(HeapLock), TT_X(HeapUnlock),
+    TT_X(HeapReAlloc), TT_X(HeapValidate), TT_X(HeapSetInformation), TT_X(HeapQueryInformation), TT_X(HeapCompact), TT_X(GetProcessHeaps), TT_X(HeapLock), TT_X(HeapUnlock),
     TT_X(HeapWalk), TT_X(RtlAllocateHeap), TT_X(RtlFreeHeap), TT_X(RtlReAllocateHeap), TT_X(RtlSizeHeap), TT_X(LocalAlloc), TT_X(LocalFree),
     TT_X(LocalReAlloc), TT_X(LocalSize), TT_X(LocalLock), TT_X(LocalUnlock), TT_X(LocalFlags), TT_X(LocalHandle), TT_X(GlobalAlloc), TT_X(GlobalFree),
     TT_X(GlobalReAlloc), TT_X(GlobalSize), TT_X(GlobalLock), TT_X(GlobalUnlock), TT_X(GlobalFlags), TT_X(GlobalHandle), TT_X(GlobalWire),

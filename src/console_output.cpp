@@ -359,7 +359,13 @@ static WINAPI BOOL tt_WriteConsoleW(HANDLE h, const WCHAR *s, DWORD n, DWORD *wr
         if (written) *written = n;
         return TRUE;
     }
-    /* the terminal (or a redirected handle, which Titania lets through): the bytes go out unchanged */
+    /* no console (a file, a pipe): fails as on Windows, where programs then take WriteFile */
+    if (tt_console_tty_kind(h) != 'o') {
+        extern DWORD tt_console_io_error(HANDLE h, DWORD file_err);
+        tt_set_last_error(tt_console_io_error(h, ERROR_INVALID_HANDLE));
+        return FALSE;
+    }
+    /* the terminal: the bytes go out unchanged */
     typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
     static wf_t wf;
     if (!wf) wf = (wf_t)tt_builtin_lookup("kernel32", "WriteFile");
@@ -430,6 +436,7 @@ static WINAPI BOOL tt_SetConsoleTextAttribute(HANDLE h, WORD a)
     tt::ScopedLock l(lock);
     Buffer *b = get(h);
     if (!b) return FALSE;
+    if (a & 0x2000) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* the one bit no attribute has (conhost) */
     b->attr = a;
     std::string out; sgr(out, a); flush(b, out);
     return TRUE;
@@ -639,12 +646,14 @@ static WINAPI BOOL tt_ScrollConsoleScreenBufferA(HANDLE h, const SMALL_RECT_ *s,
 static WINAPI HANDLE tt_CreateConsoleScreenBuffer(DWORD access, DWORD share, const void *sa, DWORD flags, void *data)
 {
     (void)access; (void)share; (void)data;
-    if (flags != 1 /* CONSOLE_TEXTMODE_BUFFER */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    /* every other flag value makes a text buffer (Windows takes 0 too); conhost has no graphics buffers */
+    if (flags & 2 /* CONSOLE_GRAPHICS_BUFFER */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     tt::ScopedLock l(lock);
     int w = 80, hgt = 25;
     if (primary_buf) { w = primary_buf->w; hgt = primary_buf->h; }
     else { struct winsize ws = {}; if (isatty(1) && !ioctl(1, TIOCGWINSZ, &ws) && ws.ws_col && ws.ws_row) { w = ws.ws_col; hgt = ws.ws_row; } }
     Buffer *b = new_buffer(w, hgt);
+    b->mode = ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT;   /* a new buffer's mode: no VT processing (Windows) */
     if (isatty(1)) b->fd = 1; else if (isatty(2)) b->fd = 2;
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
     o->u.custom.data = b; o->u.custom.destroy = destroy; o->u.custom.kind = CSB_KIND;
@@ -768,7 +777,7 @@ static WINAPI DWORD tt_GetConsoleTitleA(char *b, DWORD n) { tt::ScopedLock l(loc
 static WINAPI DWORD tt_GetConsoleOriginalTitleW(WCHAR *b, DWORD n) { tt::ScopedLock l(lock); init_title(); return get_title(original_title, b, n, true); }
 static WINAPI DWORD tt_GetConsoleOriginalTitleA(char *b, DWORD n) { tt::ScopedLock l(lock); init_title(); return get_title(original_title, b, n, false); }
 
-/* CONOUT$: return a handle to the active console screen buffer when one exists (even if stdout is a pipe) */
+/* CONOUT$: a new handle to the active console screen buffer when one exists (even if stdout is a pipe), else NULL */
 HANDLE tt_console_open_conout(void)
 {
     tt::ScopedLock l(lock);
@@ -786,7 +795,7 @@ HANDLE tt_console_open_conout(void)
         }
         return h;
     }
-    return tt_std_handle(1);
+    return nullptr;   /* none: file.cpp opens the terminal */
 }
 
 /* the output mode lives in the buffer (processed output and wrapping change how text lands) */

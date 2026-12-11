@@ -827,10 +827,15 @@ int main(void)
             gtse_fn pGTSE = (gtse_fn)GetProcAddress(k32, "GetThreadSelectorEntry");
             LDT_ENTRY ldt;
             memset(&ldt, 0, sizeof(ldt));
+#ifdef _WIN64   /* x86 only (Windows x64: ERROR_NOT_SUPPORTED) */
+            SetLastError(0xdead);
+            CHECK(pGTSE && !pGTSE(GetCurrentThread(), 0x3B, &ldt) && GetLastError() == ERROR_NOT_SUPPORTED, "GetThreadSelectorEntry on x64 should be ERROR_NOT_SUPPORTED");
+#else
             CHECK(pGTSE && pGTSE(GetCurrentThread(), 0x3B, &ldt), "GetThreadSelectorEntry(0x3B) failed");
             DWORD teb_base = (DWORD)ldt.BaseLow | ((DWORD)ldt.HighWord.Bytes.BaseMid << 16) |
                              ((DWORD)ldt.HighWord.Bytes.BaseHi << 24);
             CHECK(teb_base != 0, "GetThreadSelectorEntry(0x3B) returned 0 TEB base");
+#endif
         }
 
         /* WinMM via kernel32 */

@@ -950,7 +950,9 @@ static SECURITY_STATUS query_cred(SecHandle *h, ULONG attr, void *buf, bool wide
         ex_t ex = (ex_t)tt_builtin_lookup("secur32", wide ? "GetUserNameExW" : "GetUserNameExA");
         size_t ch = wide ? sizeof(WCHAR) : 1;
         ULONG n = 0;
+        DWORD e = tt_get_last_error();   /* the size query's ERROR_MORE_DATA must not leak */
         if (!ex || ex(2 /* NameSamCompatible */, nullptr, &n) || !n) return SEC_E_INTERNAL_ERROR;
+        tt_set_last_error(e);
         void *s = out_alloc((size_t)n * ch);
         if (!s) return SEC_E_INSUFFICIENT_MEMORY;
         if (!ex(2, s, &n)) { ctx_buf_free(s); return SEC_E_INTERNAL_ERROR; }

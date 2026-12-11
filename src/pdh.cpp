@@ -1054,9 +1054,10 @@ bool parse_counter_path_syntax(const std::string &path, parsed_path &out)
      * Parentheses may enclose '/' (parent/instance), but '\' separates object and counter. */
     size_t lp = path.find('(', pos);
     size_t slash = path.find('\\', pos);
-    if (lp != std::string::npos && (slash == std::string::npos || lp < slash)) {
-        size_t rp = path.find(')', lp + 1);
-        if (rp == std::string::npos || rp == lp + 1) return false; /* unclosed or empty () */
+    /* an unclosed '(' is part of the object name (no such object, as on Windows) */
+    size_t rp = lp != std::string::npos && (slash == std::string::npos || lp < slash) ? path.find(')', lp + 1) : std::string::npos;
+    if (rp != std::string::npos) {
+        if (rp == lp + 1) return false; /* empty () */
         slash = path.find('\\', rp + 1);
         if (slash != rp + 1) return false; /* must be immediately followed by '\' */
         out.object = path.substr(pos, lp - pos);
@@ -1599,7 +1600,8 @@ PDH_STATUS validate_path_str(const std::string &path_str, const object_desc **ou
 
 static WINAPI PDH_STATUS tt_PdhGetDllVersion(DWORD *ver)
 {
-    if (!ver || !tt_mem_writable(ver, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+    if (!ver) return PDH_CSTATUS_VALID_DATA_;   /* nothing to write (Windows 10.0.26100) */
+    if (!tt_mem_writable(ver, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
     *ver = PDH_VERSION_;
     return PDH_CSTATUS_VALID_DATA_;
 }

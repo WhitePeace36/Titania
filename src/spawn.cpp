@@ -1921,6 +1921,16 @@ BOOL tt_rthread_context_machine(tt_object *t, void *c, uint32_t size, uint32_t m
     /* (a child's primary thread too, by its id: it runs; the process answers ERROR_NOT_SUPPORTED for the wrong kind) */
     if (rthread_gone(t)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (t->u.thread.byid && t->u.thread.machine != machine) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* not a thread of that kind */
+    /* a child that has not started (CREATE_SUSPENDED) has no broker yet: its initial context, as tt_rthread_context
+     * reads it (bug: ERROR_ACCESS_DENIED for Wow64GetThreadContext on a new 32-bit child) */
+    tt_spawn_shared *sh = t->u.thread.byid ? nullptr : t->u.thread.proc->u.process.shared;
+    if (!set && machine == 0x14Cu && sh && sh->ctx_machine == machine && size <= sizeof sh->ctx && rthread_state_wait(t) == TT_MAIN_READY) {
+        DWORD want;
+        memcpy(&want, c, sizeof want);
+        memcpy(c, sh->ctx, size);
+        memcpy(c, &want, sizeof want);   /* ContextFlags (offset 0 of the x86 CONTEXT) as asked */
+        return TRUE;
+    }
     DWORD out, err = tt_hbroker_tthread(t->u.thread.proc->u.process.pid, tt_rthread_tid(t), set ? TT_MT_SETCTX : TT_MT_GETCTX, 0, c, size, machine, &out, NULL, NULL, NULL);
     if (err) { tt_set_last_error(err == ERROR_NOT_SUPPORTED ? ERROR_INVALID_PARAMETER : rthread_gone(t) ? ERROR_ACCESS_DENIED : err); return FALSE; }
     return TRUE;
@@ -2061,8 +2071,9 @@ BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
             return TRUE;
         }
 #endif
-        /* a thread of the other runtime: its CONTEXT is not ours (Wow64GetThreadContext reads a 32-bit one) */
-        if (t->u.thread.machine != (TT_64 ? 0x8664u : 0x14Cu)) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+        /* a thread of the other runtime: its CONTEXT is not ours (Wow64GetThreadContext reads a 32-bit one); a 32-bit
+         * process asking for a 64-bit thread's is ERROR_INVALID_PARAMETER (Windows WOW64) */
+        if (t->u.thread.machine != (TT_64 ? 0x8664u : 0x14Cu)) { tt_set_last_error(TT_64 ? ERROR_NOT_SUPPORTED : ERROR_INVALID_PARAMETER); return FALSE; }
         DWORD out, err = byid_call(t, set ? TT_MT_SETCTX : TT_MT_GETCTX, 0, c, sizeof *c, TT_64 ? 0x8664u : 0x14Cu, &out);
         if (err) { tt_set_last_error(err); return FALSE; }
         return TRUE;
@@ -2081,7 +2092,7 @@ BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
             return TRUE;
         }
 #endif
-        if (sh->ctx_machine != (TT_64 ? 0x8664u : 0x14Cu)) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }   /* the other runtime's layout */
+        if (sh->ctx_machine != (TT_64 ? 0x8664u : 0x14Cu)) { tt_set_last_error(TT_64 ? ERROR_NOT_SUPPORTED : ERROR_INVALID_PARAMETER); return FALSE; }   /* the other runtime's layout (as above) */
         alignas(16) CONTEXT cur;
         memcpy(&cur, sh->ctx, sizeof cur);
         DWORD f = c->ContextFlags;

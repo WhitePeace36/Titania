@@ -1132,7 +1132,13 @@ static int process_info_tests(void)
     CloseHandle(qp);
     /* mitigation policies: DEP fixed on; others validated and recorded, never turned off again */
     PROCESS_MITIGATION_DEP_POLICY dep; memset(&dep, 0xcc, sizeof dep);
-    PCHECK(GetProcessMitigationPolicy(self, ProcessDEPPolicy, &dep, sizeof dep) && dep.Enable == 1 && dep.Permanent == TRUE);
+    PCHECK(GetProcessMitigationPolicy(self, ProcessDEPPolicy, &dep, sizeof dep) && dep.Flags == 3 && dep.Permanent == TRUE);   /* + DisableAtlThunkEmulation */
+    {   /* ProcessUserPointerAuthPolicy (17) is ARM64-only; SEHOP (18) on by default (Windows 10.0.26100) */
+        DWORD pf = 0x55;
+        SetLastError(0); PCHECK(!GetProcessMitigationPolicy(self, (PROCESS_MITIGATION_POLICY)17, &pf, 4) && GetLastError() == ERROR_NOT_SUPPORTED);
+        SetLastError(0); PCHECK(!SetProcessMitigationPolicy((PROCESS_MITIGATION_POLICY)17, &pf, 4) && GetLastError() == ERROR_NOT_SUPPORTED);
+        PCHECK(GetProcessMitigationPolicy(self, (PROCESS_MITIGATION_POLICY)18, &pf, 4) && (pf & 1));
+    }
     SetLastError(0); PCHECK(!SetProcessMitigationPolicy(ProcessDEPPolicy, &dep, sizeof dep));
     PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY ep = { 0 };
     PCHECK(GetProcessMitigationPolicy(self, ProcessExtensionPointDisablePolicy, &ep, sizeof ep) && ep.Flags == 0);

@@ -1691,7 +1691,8 @@ static WINAPI NTSTATUS tt_RtlWow64IsWowGuestMachineSupported(USHORT machine, BOO
 {
     NTSTATUS st = ST_SUCCESS;
     if (!supported) return ST_INVALID_PARAMETER;
-    BOOLEAN ok = (machine == 0x014C /* IMAGE_FILE_MACHINE_I386 */) ? TRUE : FALSE;
+    extern bool tt_wow64_i386_supported(void);   /* kernel32_ext.cpp: the 32-bit runtime is there */
+    BOOLEAN ok = machine == 0x014C /* IMAGE_FILE_MACHINE_I386 */ && tt_wow64_i386_supported();
     if (!tt_probe_write_val(supported, ok, &st)) return st;
     return ST_SUCCESS;
 }

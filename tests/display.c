@@ -243,7 +243,7 @@ static void test_display_config(void)
 
     /* DisplayConfigSetDeviceInfo */
     {
-        CHECK(DisplayConfigSetDeviceInfo(NULL) == ERROR_INVALID_PARAMETER);
+        CHECK(DisplayConfigSetDeviceInfo(NULL) == ERROR_GEN_FAILURE);   /* Windows 10.0.26100 */
         DISPLAYCONFIG_SET_TARGET_PERSISTENCE tp = { { DISPLAYCONFIG_DEVICE_INFO_SET_TARGET_PERSISTENCE, sizeof tp, tt_luid, 0 } };
         tp.bootPersistenceOn = 1;
         CHECK(DisplayConfigSetDeviceInfo(&tp.header) == ERROR_SUCCESS);

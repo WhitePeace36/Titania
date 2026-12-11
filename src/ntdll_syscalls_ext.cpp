@@ -2216,19 +2216,38 @@ static WINAPI NTSTATUS tt_NtSetSystemTime(const int64_t *new_time, int64_t *old_
     return ST_PRIVILEGE_NOT_HELD;
 }
 
+/* Execution state: each thread's own (SetThreadExecutionState); the screen stays awake while any thread asks for the
+ * system or display continuously or a power request (PowerSetRequest) holds it. A thread's request ends with it. */
 static __thread ULONG tls_exec_state = 0x80000000u; /* ES_CONTINUOUS */
+static pthread_mutex_t power_hold_lock = PTHREAD_MUTEX_INITIALIZER;
+static int power_holds;
+static pthread_key_t exec_key;
+static pthread_once_t exec_key_once = PTHREAD_ONCE_INIT;
+/* delta: +1 a new holder, -1 one gone, 0 none changed (asks again: the inhibitor needs a focused surface) */
+void tt_power_hold(int delta)
+{
+    pthread_mutex_lock(&power_hold_lock);
+    power_holds += delta;
+    if (delta || power_holds > 0) tt_wl_idle_inhibit(power_holds > 0);   /* (nothing held, nothing changed: no Wayland) */
+    pthread_mutex_unlock(&power_hold_lock);
+}
+static void exec_thread_end(void *) { tt_power_hold(-1); }
+static void exec_key_init(void) { pthread_key_create(&exec_key, exec_thread_end); }
 
 static WINAPI NTSTATUS tt_NtSetThreadExecutionState(ULONG new_state, ULONG *old_state)
 {
     NTSTATUS st = 0;
     if (!old_state || !probe_wr(old_state, sizeof *old_state, &st)) return old_state ? st : ST_ACCESS_VIOLATION;
-    /* Valid bits: ES_SYSTEM_REQUIRED(1), ES_DISPLAY_REQUIRED(2), ES_USER_PRESENT(4), ES_AWAYMODE_REQUIRED(0x40), ES_CONTINUOUS(0x80000000) */
-    if (new_state & ~0x80000047u) return ST_INVALID_PARAMETER;
+    /* ES_SYSTEM_REQUIRED(1), ES_DISPLAY_REQUIRED(2), ES_AWAYMODE_REQUIRED(0x40, only with ES_CONTINUOUS), ES_CONTINUOUS;
+     * ES_USER_PRESENT(4) is no longer supported (Windows 10 26100 fails it) */
+    if ((new_state & ~0x80000043u) || (new_state & 0x80000040u) == 0x40u) return ST_INVALID_PARAMETER;
     ULONG prev = tls_exec_state;
     memcpy(old_state, &prev, sizeof prev);
-    if (new_state & 0x80000000u) {
+    if (new_state & 0x80000000u) {   /* a one-shot request (no ES_CONTINUOUS) leaves the state alone */
         tls_exec_state = new_state;
-        tt_wl_idle_inhibit((new_state & 0x3u) != 0);
+        bool was = prev & 0x3u, now = new_state & 0x3u;
+        if (was != now) { pthread_once(&exec_key_once, exec_key_init); pthread_setspecific(exec_key, now ? &tls_exec_state : nullptr); }
+        tt_power_hold(was == now ? 0 : now ? 1 : -1);
     }
     return ST_OK;
 }
@@ -2531,6 +2550,7 @@ static WINAPI NTSTATUS tt_RtlWow64GetSharedInfoProcess(HANDLE process, BOOLEAN *
     return ST_OK;
 }
 
+#ifdef __x86_64__   /* 64-bit ntdll only: a 32-bit process asks GetThreadContext */
 static WINAPI NTSTATUS tt_RtlWow64GetThreadContext(HANDLE thread_h, void *ctx)
 {
     NTSTATUS st = 0;
@@ -2557,17 +2577,20 @@ static WINAPI NTSTATUS tt_RtlWow64GetThreadSelectorEntry(HANDLE thread_h, THREAD
     if (ret_len && !probe_wr(ret_len, sizeof *ret_len, &st)) return st;
     if (size != sizeof(THREAD_DESC_INFO_)) return ST_INFO_LENGTH_MISMATCH;
     if (!info || !probe_wr(info, sizeof *info, &st)) return info ? st : ST_ACCESS_VIOLATION;
-    if (is_pseudo_handle(thread_h) && (LONG_PTR)thread_h != -2) return ST_OBJECT_TYPE_MISMATCH;
-    if ((LONG_PTR)thread_h != -2) {
+    ULONG sel = 0;
+    memcpy(&sel, &info->Selector, sizeof sel);
+    bool flat = (sel & ~3u) == 0x20 || (sel & ~3u) == 0x28 || (sel & ~3u) == 0x30;
+    /* the flat descriptors are the same for every thread: Windows gives them without looking at the handle (a bogus one
+     * too); any other selector needs the thread */
+    if (!flat && is_pseudo_handle(thread_h) && (LONG_PTR)thread_h != -2) return ST_OBJECT_TYPE_MISMATCH;
+    if (!flat && (LONG_PTR)thread_h != -2) {
         tt::Ref r = tt::handle(thread_h, 0);
         if (!r) return ST_INVALID_HANDLE;
         if (r->type != TT_OBJ_THREAD) return ST_OBJECT_TYPE_MISMATCH;
     }
-    ULONG sel = 0;
-    memcpy(&sel, &info->Selector, sizeof sel);
     BYTE entry[8] = {};
     /* Flat 4GB 32-bit user code/data segment descriptors (0x23 CS, 0x2B DS/ES/SS) */
-    if ((sel & ~3u) == 0x20 || (sel & ~3u) == 0x28 || (sel & ~3u) == 0x30) {
+    if (flat) {
         bool code = ((sel & ~3u) == 0x20);
         entry[0] = 0xFF; entry[1] = 0xFF; /* LimitLow */
         entry[5] = code ? 0xFB : 0xF3;    /* P=1, DPL=3, S=1, Type */
@@ -2577,6 +2600,82 @@ static WINAPI NTSTATUS tt_RtlWow64GetThreadSelectorEntry(HANDLE thread_h, THREAD
     if (ret_len) { ULONG rl = sizeof(THREAD_DESC_INFO_); memcpy(ret_len, &rl, sizeof rl); }
     return ST_OK;
 }
+
+#else
+/* ------------------------------------------------------------------ the 64-bit view of a 32-bit process (32-bit ntdll
+ * only). The i386 runtime is a 32-bit process without a 64-bit half: no 64-bit PEB of its own, nothing above 4 GB;
+ * a 64-bit process (the x64 runtime) has its real ones. */
+struct PBI64_ { LONG ExitStatus; alignas(8) ULONG64 PebBaseAddress; alignas(8) ULONG64 AffinityMask; LONG BasePriority; alignas(8) ULONG64 UniqueProcessId, InheritedFromUniqueProcessId; };
+static_assert(sizeof(PBI64_) == 48 && __builtin_offsetof(PBI64_, PebBaseAddress) == 8 && __builtin_offsetof(PBI64_, UniqueProcessId) == 32, "PROCESS_BASIC_INFORMATION64");
+static WINAPI NTSTATUS tt_NtWow64QueryInformationProcess64(HANDLE h, ULONG cls, void *buf, ULONG len, ULONG *ret)
+{
+    NTSTATUS st = 0;
+    if (ret && !probe_wr(ret, sizeof *ret, &st)) return st;
+    /* shortcut: ProcessBasicInformation only (the class programs want the PEB64 from); widen others when one is needed */
+    if (cls != 0) return ST_NOT_IMPLEMENTED;
+    ULONG need = sizeof(PBI64_);
+    if (ret) memcpy(ret, &need, sizeof need);
+    if (len != need) return ST_INFO_LENGTH_MISMATCH;
+    if (!probe_wr(buf, len, &st)) return st;
+    struct { LONG ExitStatus; ULONG Peb, Affinity; LONG BasePriority; ULONG Pid, PPid; } b32;
+    static_assert(sizeof b32 == 24, "PROCESS_BASIC_INFORMATION");
+    if (NTSTATUS e = tt_nt_query_info_process_internal(h, 0, &b32, sizeof b32, nullptr)) return e;
+    PBI64_ o = {};
+    o.ExitStatus = b32.ExitStatus; o.AffinityMask = b32.Affinity; o.BasePriority = b32.BasePriority;
+    o.UniqueProcessId = b32.Pid; o.InheritedFromUniqueProcessId = b32.PPid;
+    extern int tt_process_is_32bit(HANDLE h);
+    if (tt_process_is_32bit(h) == 0) {   /* a 64-bit process: its PEB as NtQueryInformationProcess finds it (ntdll.cpp) */
+        extern uint64_t tt_process_peb(DWORD pid); extern uint64_t tt_spawn_peb(HANDLE h, DWORD pid);
+        uint64_t peb = tt_spawn_peb(h, b32.Pid);
+        o.PebBaseAddress = peb ? peb : tt_process_peb(b32.Pid);
+    }
+    memcpy(buf, &o, sizeof o);
+    return ST_OK;
+}
+/* memory at 64-bit addresses: below 4 GB as NtReadVirtualMemory, above it only a 64-bit process has any (read through
+ * /proc/<pid>/mem, which takes 64-bit offsets where process_vm_readv of a 32-bit process cannot) */
+static NTSTATUS read_mem64(HANDLE h, ULONG64 addr, void *buf, ULONG64 n, ULONG64 *got)
+{
+    if (addr <= 0x100000000ull && n <= 0x100000000ull - addr) {
+        typedef NTSTATUS (WINAPI *rvm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
+        if (n == 0x100000000ull) return ST_ACCESS_VIOLATION;   /* no 32-bit buffer holds it */
+        SIZE_T d = 0;
+        NTSTATUS st = ((rvm_t)tt_builtin_lookup("ntdll", "NtReadVirtualMemory"))(h, (const void *)(uintptr_t)addr, buf, (SIZE_T)n, &d);
+        *got = d;
+        return st;
+    }
+    pid_t pid;
+    if (NTSTATUS st = tt_vm_target_nt(h, 0x10 /* PROCESS_VM_READ */, &pid)) return st;
+    if (addr >= 0x800000000000ull || n > 0xFFFFFFFFull) return ST_ACCESS_VIOLATION;   /* past user space / any 32-bit buffer */
+    NTSTATUS st = 0;
+    if (!n) return ST_OK;
+    if (!probe_wr(buf, (size_t)n, &st)) return st;
+    if (!pid) return (NTSTATUS)0x8000000D;   /* STATUS_PARTIAL_COPY: nothing of ours is mapped there */
+    char path[32];
+    snprintf(path, sizeof path, "/proc/%d/mem", (int)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT || errno == ESRCH ? (NTSTATUS)0xC000010Au /* STATUS_PROCESS_IS_TERMINATING */ : ST_ACCESS_DENIED;
+    ssize_t r = pread64(fd, buf, (size_t)n, (off64_t)addr);
+    close(fd);
+    *got = r > 0 ? (ULONG64)r : 0;
+    return r == (ssize_t)n ? ST_OK : (NTSTATUS)0x8000000D;   /* STATUS_PARTIAL_COPY */
+}
+static WINAPI NTSTATUS tt_NtWow64ReadVirtualMemory64(HANDLE h, ULONG64 addr, void *buf, ULONG64 n, ULONG64 *done)
+{
+    NTSTATUS st = 0;
+    if (done && !probe_wr(done, sizeof *done, &st)) return st;
+    ULONG64 got = 0;
+    st = read_mem64(h, addr, buf, n, &got);
+    if (done) memcpy(done, &got, sizeof got);
+    return st;
+}
+/* the native (64-bit) system: RtlGetNativeSystemInformation is this call in a 32-bit ntdll */
+static WINAPI NTSTATUS tt_NtWow64GetNativeSystemInformation(ULONG cls, void *buf, ULONG len, ULONG *ret)
+{
+    typedef NTSTATUS (WINAPI *gnsi_t)(ULONG, void *, ULONG, ULONG *);
+    return ((gnsi_t)tt_builtin_lookup("ntdll", "RtlGetNativeSystemInformation"))(cls, buf, len, ret);
+}
+#endif
 
 static WINAPI NTSTATUS tt_RtlWow64SuspendThread(HANDLE thread_h, ULONG *prev_count)
 {
@@ -2760,12 +2859,21 @@ TT_EXPORTS("ntdll", ntdll_syscalls_ext,
     TT_X(RtlCreateUserProcess),
     TT_X(RtlOpenCrossProcessEmulatorWorkConnection),
     TT_X(RtlWow64GetSharedInfoProcess),
-    TT_X(RtlWow64GetThreadContext),
-    TT_X(RtlWow64SetThreadContext),
-    TT_X(RtlWow64GetThreadSelectorEntry),
     TT_X(RtlWow64SuspendThread),
     TT_X(RtlWow64PopAllCrossProcessWorkFromWorkList),
     TT_X(RtlWow64PopCrossProcessWorkFromFreeList),
     TT_X(RtlWow64PushCrossProcessWorkOntoFreeList),
     TT_X(RtlWow64PushCrossProcessWorkOntoWorkList),
     TT_X(RtlWow64RequestCrossProcessHeavyFlush))
+/* exports only one bitness of ntdll has (Windows) */
+#ifdef __x86_64__
+TT_EXPORTS("ntdll", ntdll_syscalls_ext_x64,
+    TT_X(RtlWow64GetThreadContext),
+    TT_X(RtlWow64SetThreadContext),
+    TT_X(RtlWow64GetThreadSelectorEntry))
+#else
+TT_EXPORTS("ntdll", ntdll_syscalls_ext_wow64,
+    TT_NTZW(Wow64QueryInformationProcess64),
+    TT_NTZW(Wow64ReadVirtualMemory64),
+    TT_NTZW(Wow64GetNativeSystemInformation))
+#endif

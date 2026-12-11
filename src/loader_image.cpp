@@ -395,6 +395,34 @@ static size_t pe_image_size(const char *path, const uint8_t *file, size_t fsize)
     return size;
 }
 
+/* Windows' image section checks (NtCreateSection SEC_IMAGE: STATUS_INVALID_IMAGE_FORMAT, ERROR_BAD_EXE_FORMAT; Windows
+ * 26100 oracle p10.ldr.img.*) the layout code does not make itself: SectionAlignment and FileAlignment powers of two, the
+ * section table and every section's raw data inside the file (a truncated file), a section-less image claiming space
+ * past its headers, SizeOfHeaders and every section inside SizeOfImage. PE32 and PE32+ alike (an image resource may be
+ * of the other architecture: these fields have the same offsets). The caller checked e_lfanew + 24 + 64 <= fsize.
+ * Bug: such images loaded (a section left zeros, DllMain then faulted: ERROR_NOACCESS instead of 0xc1). */
+bool tt_loader::pe_image_ok(const uint8_t *file, size_t fsize)
+{
+    uint32_t pe, salign, falign, soi, soh;
+    uint16_t nsec, optsz;
+    memcpy(&pe, file + 0x3c, 4);
+    const uint8_t *fh = file + pe + 4, *opt = fh + 20;
+    memcpy(&nsec, fh + 2, 2); memcpy(&optsz, fh + 16, 2);
+    memcpy(&salign, opt + 32, 4); memcpy(&falign, opt + 36, 4); memcpy(&soi, opt + 56, 4); memcpy(&soh, opt + 60, 4);
+    auto pow2 = [](uint32_t v) { return v && !(v & (v - 1)); };
+    uint64_t sec = (uint64_t)pe + 24 + optsz, size = ((uint64_t)soi + 0xFFF) & ~0xFFFull;
+    if (!pow2(salign) || !pow2(falign) || !soi || soh > size) return false;
+    if (!nsec && salign >= 0x1000 && soi > (((uint64_t)soh + salign - 1) & ~(uint64_t)(salign - 1))) return false;
+    if (sec + 40ull * nsec > fsize) return false;
+    for (unsigned i = 0; i < nsec; i++) {
+        uint32_t vs, va, raw, ptr;
+        const uint8_t *s = file + sec + 40ull * i;
+        memcpy(&vs, s + 8, 4); memcpy(&va, s + 12, 4); memcpy(&raw, s + 16, 4); memcpy(&ptr, s + 20, 4);
+        if ((raw && (uint64_t)ptr + raw > fsize) || (uint64_t)va + (vs ? vs : raw) > size) return false;
+    }
+    return true;
+}
+
 /* The headers the loader reads from the laid-out image (DOS and NT headers, the section table) must be the file's
  * ones it checked: a section whose RVA lies in the header pages overwrites them (bug: a section over the header
  * page gave e_lfanew a new value and pe_dir() read outside the image; found by tests/fuzz/pe_fuzz.cpp). Sections
@@ -427,16 +455,17 @@ tt_module *tt_loader::map_pe(const char *path, DWORD *err)
      * payload: Inno Setup's 1.6 GiB 4Classic setup did not fit a 32-bit process's free address space and its
      * load failed with ERROR_MOD_NOT_FOUND); st.st_size is that length from here on */
     st.st_size = pe_mapped_length(fd, st.st_size);
+    if (st.st_size < 0x200) { close(fd); *err = 193; /* ERROR_BAD_EXE_FORMAT (an empty file too: no ERROR_MOD_NOT_FOUND) */ return NULL; }
     uint8_t *file = ((uint8_t*)mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0));
     struct FdClose { int fd; ~FdClose() { close(fd); } } fd_guard{ fd };   /* open until the headers are mapped from it */
     if (file == MAP_FAILED) { *err = ERROR_MOD_NOT_FOUND; return NULL; }
     struct Unmap { uint8_t *p; size_t n; ~Unmap() { munmap(p, n); } } file_guard{ file, (size_t)st.st_size };
     auto bad = [err]() -> tt_module * { *err = 193; /* ERROR_BAD_EXE_FORMAT */ return NULL; };
     IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)file;
-    if (st.st_size < 0x200 || dos->e_magic != 0x5A4D) return bad();
+    if (dos->e_magic != 0x5A4D) return bad();
     if (dos->e_lfanew < 0 || (size_t)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS_N) > (size_t)st.st_size) return bad();
     IMAGE_NT_HEADERS_N *nt = ((IMAGE_NT_HEADERS_N*)(void *)(file + dos->e_lfanew));
-    if (nt->Signature != 0x4550) return bad();
+    if (nt->Signature != 0x4550 || !pe_image_ok(file, (size_t)st.st_size)) return bad();
 #ifdef __x86_64__
     if (nt->FileHeader.Machine == 0x14C && nt->OptionalHeader.Magic == 0x10B) {   /* .NET IL-only images run as PE32+ */
         tt_module *m = map_il_only(path, file, (size_t)st.st_size, err);

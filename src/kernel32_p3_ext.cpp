@@ -2199,7 +2199,8 @@ static WINAPI HRESULT tt_CreatePseudoConsole(DWORD size_coord, HANDLE input, HAN
 {
     SHORT cols = (SHORT)(size_coord & 0xFFFFu);
     SHORT rows = (SHORT)((size_coord >> 16) & 0xFFFFu);
-    if (cols <= 0 || rows <= 0 || !out_hpcon || !probe_write(out_hpcon, sizeof(*out_hpcon)))
+    /* an empty size is refused, a negative one not (Windows: conpty checks for 0 here, ResizePseudoConsole for < 0) */
+    if (!cols || !rows || !out_hpcon || !probe_write(out_hpcon, sizeof(*out_hpcon)))
         return (HRESULT)0x80070057; /* E_INVALIDARG */
     if (!input || input == INVALID_HANDLE_VALUE || !output || output == INVALID_HANDLE_VALUE)
         return (HRESULT)0x80070057; /* E_INVALIDARG */
@@ -2232,7 +2233,7 @@ static WINAPI HRESULT tt_ResizePseudoConsole(void *hpcon, DWORD size_coord)
 {
     SHORT cols = (SHORT)(size_coord & 0xFFFFu);
     SHORT rows = (SHORT)((size_coord >> 16) & 0xFFFFu);
-    if (cols <= 0 || rows <= 0 || !hpcon) return (HRESULT)0x80070057;
+    if (cols < 0 || rows < 0 || !hpcon) return (HRESULT)0x80070057;   /* 0x0 is taken (Windows) */
     tt::ScopedLock lk(g_hpcon_lock);
     auto *pc = (PseudoConsoleObj *)hpcon;
     if (!g_hpcons.count(pc) || pc->magic != HPCON_MAGIC) return (HRESULT)0x80070006; /* E_HANDLE */
@@ -2925,8 +2926,10 @@ struct LDT_ENTRY_K32 {
     BYTE BaseHi;
 };
 
+/* x86 only: a 64-bit process has no descriptor tables to ask (Windows x64: ERROR_NOT_SUPPORTED) */
 static WINAPI BOOL tt_GetThreadSelectorEntry(HANDLE thread, DWORD selector, LDT_ENTRY_K32 *entry)
 {
+    if (TT_64) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
     if (!entry || !probe_write(entry, sizeof(*entry))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     void *teb = nullptr;
     if (thread == (HANDLE)(LONG_PTR)-2) {
@@ -2963,9 +2966,20 @@ static WINAPI BOOL tt_GetThreadSelectorEntry(HANDLE thread, DWORD selector, LDT_
     return FALSE;
 }
 
+/* a WOW64 thread's descriptor, asked by a 64-bit process (ntdll's RtlWow64GetThreadSelectorEntry); a 32-bit process
+ * uses GetThreadSelectorEntry (Windows: ERROR_NOT_SUPPORTED) */
 static WINAPI BOOL tt_Wow64GetThreadSelectorEntry(HANDLE thread, DWORD selector, LDT_ENTRY_K32 *entry)
 {
-    return tt_GetThreadSelectorEntry(thread, selector, entry);
+    if (!TT_64) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    if (!entry || !probe_write(entry, sizeof(*entry))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    struct { ULONG Selector; LDT_ENTRY_K32 Entry; } tdi = { selector, {} };
+    static_assert(sizeof tdi == 12, "THREAD_DESCRIPTOR_INFORMATION");
+    typedef LONG (WINAPI *get_t)(HANDLE, void *, ULONG, ULONG *);
+    typedef ULONG (WINAPI *conv_t)(LONG);
+    LONG st = ((get_t)tt_builtin_lookup("ntdll", "RtlWow64GetThreadSelectorEntry"))(thread, &tdi, sizeof tdi, nullptr);
+    if (st) { tt_set_last_error(((conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError"))(st)); return FALSE; }
+    memcpy(entry, &tdi.Entry, sizeof tdi.Entry);
+    return TRUE;
 }
 
 static std::atomic<DWORD> g_search_path_mode{0};

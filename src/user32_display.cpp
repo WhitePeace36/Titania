@@ -659,7 +659,7 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
 }
 static WINAPI LONG tt_DisplayConfigSetDeviceInfo(const void *h)
 {
-    if (!h) return ERROR_INVALID_PARAMETER;
+    if (!h) return 31;   /* ERROR_GEN_FAILURE, as DisplayConfigGetDeviceInfo */
     DC_HEADER hdr;
     if (!tt_mem_readable(h, sizeof hdr)) return ERROR_NOACCESS;
     memcpy(&hdr, h, sizeof hdr);

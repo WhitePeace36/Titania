@@ -2577,10 +2577,40 @@ static void test_heap_set_information(void)
     ULONG opt[2] = { 1 /* HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION */, 0 };
     CHECK(HeapSetInformation(NULL, 3 /* HeapOptimizeResources */, opt, sizeof opt));
     CHECK(HeapSetInformation(h, 3, opt, sizeof opt));
-    SetLastError(0xdeadbeef); CHECK(!HeapSetInformation(h, 3, opt, 4) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    SetLastError(0xdeadbeef); CHECK(!HeapSetInformation(h, 3, opt, 4) && GetLastError() == ERROR_INVALID_PARAMETER);   /* exactly 8 (Windows) */
+    SetLastError(0xdeadbeef); CHECK(!HeapSetInformation(h, 3, opt, 12) && GetLastError() == ERROR_INVALID_PARAMETER);
     opt[0] = 2; SetLastError(0xdeadbeef); CHECK(!HeapSetInformation(h, 3, opt, sizeof opt) && GetLastError() == ERROR_INVALID_PARAMETER);
     opt[0] = 1; SetLastError(0xdeadbeef); CHECK(!HeapSetInformation((HANDLE)0x12345678, 3, opt, sizeof opt) && GetLastError() == ERROR_INVALID_HANDLE);
-    SetLastError(0xdeadbeef); CHECK(!HeapSetInformation(h, 77, &v, sizeof v) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef); CHECK(HeapSetInformation(h, 77, &v, sizeof v) && GetLastError() == 0xdeadbeef);   /* ignored (Windows 10.0.26100) */
+    {   /* a new heap reports LFH (2) only once asked for it, as on Windows (bug: 2 for any handle); fixed-size and
+         * HEAP_NO_SERIALIZE heaps take no LFH */
+        HANDLE nh = HeapCreate(0, 0, 0), fx = HeapCreate(0, 0x1000, 0x10000);
+        SIZE_T len = 0; v = 2; q = 0x55;
+        CHECK(nh && fx && HeapQueryInformation(nh, HeapCompatibilityInformation, &q, sizeof q, &len) && q == 0 && len == sizeof q);
+        q = 0x55; CHECK(HeapQueryInformation(fx, HeapCompatibilityInformation, &q, sizeof q, NULL) && q == 0);
+        q = 0x55; CHECK(HeapQueryInformation(ph, HeapCompatibilityInformation, &q, sizeof q, NULL) && q == 2);
+        SetLastError(0xdeadbeef); CHECK(!HeapSetInformation(fx, HeapCompatibilityInformation, &v, sizeof v) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(HeapSetInformation(nh, HeapCompatibilityInformation, &v, sizeof v));
+        q = 0x55; CHECK(HeapQueryInformation(nh, HeapCompatibilityInformation, &q, sizeof q, NULL) && q == 2);
+        SetLastError(0xdeadbeef); len = 0; CHECK(!HeapQueryInformation(nh, HeapCompatibilityInformation, &q, 2, &len) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len == 4);
+        SetLastError(0xdeadbeef); CHECK(!HeapQueryInformation(nh, 99, &q, sizeof q, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef); CHECK(!HeapQueryInformation((HANDLE)0x12340000, HeapCompatibilityInformation, &q, sizeof q, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+        /* HeapReAlloc of NULL allocates nothing: NULL with last error 0 (bug: it allocated like realloc) */
+        SetLastError(0xdeadbeef); CHECK(!HeapReAlloc(nh, 0, NULL, 16) && GetLastError() == 0);
+        HeapDestroy(nh); HeapDestroy(fx);
+        /* Windows turns LFH on by itself after 18 allocations of one small size in a row; not on HEAP_NO_SERIALIZE heaps */
+        HANDLE ah = HeapCreate(0, 0, 0), ns = HeapCreate(HEAP_NO_SERIALIZE, 0, 0);
+        void *blk[18];
+        CHECK(ah && ns);
+        for (int i = 0; ah && i < 17; i++) blk[i] = HeapAlloc(ah, 0, 24);
+        q = 0x55; CHECK(ah && HeapQueryInformation(ah, HeapCompatibilityInformation, &q, sizeof q, NULL) && q == 0);
+        if (ah) blk[17] = HeapAlloc(ah, 0, 24);
+        q = 0x55; CHECK(ah && HeapQueryInformation(ah, HeapCompatibilityInformation, &q, sizeof q, NULL) && q == 2);
+        for (int i = 0; ns && i < 18; i++) HeapFree(ns, 0, HeapAlloc(ns, 0, 24));
+        q = 0x55; CHECK(ns && HeapQueryInformation(ns, HeapCompatibilityInformation, &q, sizeof q, NULL) && q == 0);
+        if (ah) { for (int i = 0; i < 18; i++) HeapFree(ah, 0, blk[i]); HeapDestroy(ah); }
+        if (ns) HeapDestroy(ns);
+    }
     /* the legacy calls compact the process heap: its largest free block, as HeapCompact reports it */
     SIZE_T big = HeapCompact(ph, 0);
     CHECK(big && GlobalCompact(0) == big && LocalCompact(0) == big && LocalShrink(NULL, 0) == big);
@@ -6879,8 +6909,10 @@ int main(int argc, char **argv)
         UINT (WINAPI *wow2)(LPWSTR, UINT, WORD) = (void *)GetProcAddress(LoadLibraryA("kernelbase.dll"), "GetSystemWow64Directory2W");   /* kernelbase-only on Windows */
         WCHAR wd[MAX_PATH];
         CHECK(wow2 && wow2(wd, MAX_PATH, IMAGE_FILE_MACHINE_I386) > 0 && wcsstr(wd, L"SysWOW64"));
+        /* ARMNT names SysArm32 (no such guest needed); ARM64 is no WOW64 guest: ERROR_BAD_ARGUMENTS (Windows 10.0.26100) */
+        CHECK(wow2 && wow2(wd, MAX_PATH, IMAGE_FILE_MACHINE_ARMNT) > 0 && wcsstr(wd, L"\\SysArm32"));
         SetLastError(0xdeadbeef);
-        CHECK(wow2 && wow2(wd, MAX_PATH, IMAGE_FILE_MACHINE_ARMNT) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(wow2 && wow2(wd, MAX_PATH, 0xAA64 /* IMAGE_FILE_MACHINE_ARM64 */) == 0 && GetLastError() == ERROR_BAD_ARGUMENTS);
 #endif
     }
 

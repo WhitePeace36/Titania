@@ -613,7 +613,7 @@ void tt_com_imm_enter(void)
     imm_apt |= IMM_ENTERED;
     if (tt_CoInitializeEx(nullptr, 2) >= 0) imm_apt |= IMM_CREATED;
 }
-static WINAPI LONG tt_CoInitialize(void *r) { return tt_CoInitializeEx(r, 2); }
+static WINAPI LONG tt_CoInitialize(void *) { return tt_CoInitializeEx(nullptr, 2); }   /* reserved: an IMalloc once, ignored like OleInitialize */
 void tt_com_revoke_apartment(long apt);                   /* com_runtime.cpp */
 /* the calling thread's apartment for class registrations: its STA (the thread id), the MTA (0, also
  * implicitly while any thread keeps the MTA alive) or none (-1) */

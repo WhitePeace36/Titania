@@ -438,17 +438,17 @@ int main(void)
             CHECK(a && a == n);
         }
         SetLastError(0xdeadbeef);
-        CHECK(!GetProcAddress(oa, (LPCSTR)(ULONG_PTR)1) && GetLastError() == ERROR_PROC_NOT_FOUND);   /* oleaut32 has no #1 */
+        CHECK(!GetProcAddress(oa, (LPCSTR)(ULONG_PTR)1) && GetLastError() == ERROR_INVALID_ORDINAL);   /* oleaut32 has no #1 */
         /* the per-module export arrays give the same answers the second time, misses included */
         for (int rep = 0; rep < 3; rep++) {
             for (size_t i = 0; i < sizeof ords / sizeof ords[0]; i++)
                 CHECK(GetProcAddress(oa, (LPCSTR)(ULONG_PTR)ords[i].ord) == GetProcAddress(oa, ords[i].name));
             SetLastError(0xdeadbeef);
-            CHECK(!GetProcAddress(oa, (LPCSTR)(ULONG_PTR)1) && GetLastError() == ERROR_PROC_NOT_FOUND);
+            CHECK(!GetProcAddress(oa, (LPCSTR)(ULONG_PTR)1) && GetLastError() == ERROR_INVALID_ORDINAL);
             SetLastError(0xdeadbeef);
             CHECK(!GetProcAddress(oa, "NoSuchFunctionAnywhere") && GetLastError() == ERROR_PROC_NOT_FOUND);
             SetLastError(0xdeadbeef);
-            CHECK(!GetProcAddress(oa, (LPCSTR)(ULONG_PTR)60000) && GetLastError() == ERROR_PROC_NOT_FOUND);   /* beyond the array */
+            CHECK(!GetProcAddress(oa, (LPCSTR)(ULONG_PTR)60000) && GetLastError() == ERROR_INVALID_ORDINAL);   /* beyond the array (Windows 10.0.26100) */
         }
         /* kernel32 keeps refusing kernelbase-only names, also from the cache */
         HMODULE k32 = GetModuleHandleA("kernel32.dll");

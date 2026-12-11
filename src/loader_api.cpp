@@ -9,13 +9,13 @@
 
 /* dir (malloc'd, taken over) and flags: load_dir and load_flags for this load (LoadLibraryEx); NULL and 0 for the
  * standard search, also when a DllMain loads another DLL after a load with flags */
-/* rtl.cpp's LdrLoadDll: the status of this thread's last load that failed in a DllMain (the exception's code, or
- * STATUS_DLL_INIT_FAILED for one that returned FALSE), 0 when the last load did not fail there */
+/* rtl.cpp's LdrLoadDll: STATUS_DLL_INIT_FAILED when this thread's last load failed in a DllMain (returned FALSE or
+ * faulted), 0 when it did not fail there */
 static __thread DWORD load_init_status;
 DWORD tt_loader_init_status(void) { return load_init_status; }
 static WINAPI HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0)
 {
-    if (name && !*name) { free(dir); tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (!name || !*name) { free(dir); tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     DWORD err = 0;
     load_init_status = 0;
     const char *prev_dir = load_dir;
@@ -28,12 +28,12 @@ static WINAPI HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD fla
     pthread_mutex_lock(&tt_loader_lock);   /* recursive: m stays while its result is checked */
     tt_process_attach_module(m);
     if (m->init_failed) {   /* DllMain returned FALSE or ended with an exception: unloaded again */
-        DWORD st = m->init_status;   /* Windows reports the exception's code (as a Win32 error here), not a general failure */
+        /* also for an exception in DllMain: STATUS_DLL_INIT_FAILED, not the exception's code (Windows 26100 oracle
+         * p10.ldr.img.dllmain_av: ERROR_DLL_INIT_FAILED, not ERROR_NOACCESS) */
         tt_free_library((HMODULE)m->base);
         pthread_mutex_unlock(&tt_loader_lock);
-        load_init_status = st ? st : 0xC0000142 /* STATUS_DLL_INIT_FAILED */;
-        static DWORD (WINAPI *const conv)(LONG) = (DWORD (WINAPI *)(LONG))tt_builtin_lookup("ntdll", "RtlNtStatusToDosError");
-        tt_set_last_error(st && conv ? conv((LONG)st) : 1114 /* ERROR_DLL_INIT_FAILED */);
+        load_init_status = 0xC0000142 /* STATUS_DLL_INIT_FAILED */;
+        tt_set_last_error(1114 /* ERROR_DLL_INIT_FAILED */);
         return NULL;
     }
     pthread_mutex_unlock(&tt_loader_lock);
@@ -83,24 +83,42 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
     free(path);
     if (fd < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
     struct stat st;
-    uint8_t *file = (fstat(fd, &st) || st.st_size < 0x40) ? (uint8_t *)MAP_FAILED : (uint8_t *)mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    bool stat_ok = !fstat(fd, &st), empty = stat_ok && !st.st_size;
+    uint8_t *file = (!stat_ok || st.st_size < 0x40) ? (uint8_t *)MAP_FAILED : (uint8_t *)mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
-    if (file == MAP_FAILED) { tt_set_last_error(ERROR_BAD_EXE_FORMAT); return NULL; }
+    /* an empty file cannot be mapped: ERROR_FILE_INVALID (Windows' NtCreateSection), not a bad format */
+    if (file == MAP_FAILED) { tt_set_last_error(empty && !(flags & 0x20) ? 1006 /* ERROR_FILE_INVALID */ : ERROR_BAD_EXE_FORMAT); return NULL; }
     HMODULE r = NULL;
-    DWORD pe = *(DWORD *)(file + 0x3C);
-    if (file[0] == 'M' && file[1] == 'Z' && (size_t)pe <= (size_t)st.st_size && (size_t)st.st_size - (size_t)pe >= 0x200 && !memcmp(file + pe, "PE\0\0", 4)) {
+    const size_t fsize = (size_t)st.st_size;
+    DWORD pe; memcpy(&pe, file + 0x3C, 4);
+    /* A datafile needs the DOS and NT signatures only (Windows maps the file as it is); an image resource is an image
+     * section: Windows' image checks (pe_image_ok), and a machine of the optional header's width, of any architecture
+     * (Windows 26100 oracle p10.ldr.img.*: ARM64 loads as a resource in a 64-bit process, x86-64 as PE32 does not) */
+    bool imgres = flags & 0x20;
+    bool pe_ok = file[0] == 'M' && file[1] == 'Z' && (uint64_t)pe + 24 <= fsize && !memcmp(file + pe, "PE\0\0", 4);
+    if (pe_ok && imgres) {
+        WORD mach = 0, magic = 0;
+        pe_ok = (uint64_t)pe + 24 + 64 <= fsize;
+        if (pe_ok) { memcpy(&mach, file + pe + 4, 2); memcpy(&magic, file + pe + 24, 2); }
+        bool mach_ok = magic == 0x10B ? mach == 0x14C || mach == 0x1C0 || mach == 0x1C2 || mach == 0x1C4
+                                      : magic == 0x20B && (mach == 0x8664 || mach == 0xAA64 || mach == 0xA641);
+        pe_ok = pe_ok && mach_ok && pe_image_ok(file, fsize);
+    }
+    if (pe_ok) {
         IMAGE_FILE_HEADER *fh = (IMAGE_FILE_HEADER *)(file + pe + 4);
         uint8_t *opt = (uint8_t *)(fh + 1);
-        bool pe64 = *(WORD *)opt == 0x20B;
-        DWORD size_image = *(DWORD *)(opt + 56), size_headers = *(DWORD *)(opt + 60);
+        DWORD size_image = 0, size_headers = 0;
+        bool opt_in = (uint64_t)pe + 24 + 64 <= fsize;
+        if (opt_in) { memcpy(&size_image, opt + 56, 4); memcpy(&size_headers, opt + 60, 4); }
         IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER *)(opt + fh->SizeOfOptionalHeader);
-        (void)pe64;
         /* the section table inside the file, the optional header (up to its data directories) inside the image,
          * where the resource lookups read it (review R1) */
         size_t sec_end = (size_t)pe + 24 + fh->SizeOfOptionalHeader + (size_t)fh->NumberOfSections * 40;
-        bool hdr_ok = sec_end <= (size_t)st.st_size && sec_end <= size_headers && (size_t)pe + 24 + 240 <= size_headers;
+        bool hdr_ok = opt_in && sec_end <= fsize && sec_end <= size_headers && (size_t)pe + 24 + 240 <= size_headers &&
+                      size_headers <= size_image && size_headers <= fsize;
+        size_t map_size = size_image;
         uint8_t *img = size_image && hdr_ok ? (uint8_t *)tt_vm_mmap_user(size_image, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : (uint8_t *)MAP_FAILED;
-        if (img != MAP_FAILED && size_headers <= size_image && size_headers <= (size_t)st.st_size) {
+        if (img != MAP_FAILED) {
             for (int i = 0; i < fh->NumberOfSections; i++) {
                 DWORD n = sec[i].SizeOfRawData;
                 if (sec[i].VirtualAddress >= size_image) continue;
@@ -111,37 +129,49 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
             /* the headers last, as map_pe: a section at VA 0 cannot rewrite e_lfanew or SizeOfImage, which the
              * resource lookups read back (review 116 F1) */
             memcpy(img, file, size_headers);
-            datafile *d = new datafile{ img, size_image, nullptr };
+        } else if (!imgres && (img = (uint8_t *)tt_vm_mmap_user(fsize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)) != MAP_FAILED) {
+            /* headers that give no image layout (SizeOfImage 0, SizeOfHeaders past the image or the file): the file
+             * as it is, as Windows maps a datafile; resource lookups stay inside it (res_image) */
+            memcpy(img, file, fsize);
+            map_size = fsize;
+        }
+        if (img != MAP_FAILED) {
+            datafile *d = new datafile{ img, map_size, nullptr };
             pthread_mutex_lock(&datafile_lock); d->next = datafiles; datafiles = d; pthread_mutex_unlock(&datafile_lock);
-            r = (HMODULE)((uintptr_t)img | ((flags & 0x20) ? 2 : 1));
-        } else { if (img != MAP_FAILED) munmap(img, size_image); tt_set_last_error(ERROR_BAD_EXE_FORMAT); }
+            r = (HMODULE)((uintptr_t)img | (imgres ? 2 : 1));
+        } else tt_set_last_error(imgres ? ERROR_BAD_EXE_FORMAT : ERROR_NOT_ENOUGH_MEMORY);
     } else tt_set_last_error(ERROR_BAD_EXE_FORMAT);
     munmap(file, (size_t)st.st_size);
     return r;
 }
+/* whether h was a datafile handle (and is unmapped now) */
 static bool free_datafile(HMODULE h)
 {
-    if (!((uintptr_t)h & 3)) return false;
     uint8_t *base = (uint8_t *)((uintptr_t)h & ~(uintptr_t)3);
+    bool found = false;
     pthread_mutex_lock(&datafile_lock);
     for (datafile **p = &datafiles; *p; p = &(*p)->next)
-        if ((*p)->base == base) { datafile *d = *p; *p = d->next; munmap(d->base, d->size); delete d; break; }
+        if ((*p)->base == base) { datafile *d = *p; *p = d->next; munmap(d->base, d->size); delete d; found = true; break; }
     pthread_mutex_unlock(&datafile_lock);
-    return true;
+    return found;
 }
-static WINAPI HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags) { (void)f;
+static WINAPI HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags) {
     TT_TRACE("LoadLibraryEx(%s, %#x)\n", name ? name : "(null)", flags);
-    if (name && !*name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    if (name && (flags & 0x62 /* AS_DATAFILE(_EXCLUSIVE), AS_IMAGE_RESOURCE */)) return load_datafile(name, flags);
+    /* Windows 26100 (oracle p10.ldr.loadex.*): no name, a file handle (reserved), a flag above 0x8000, or AS_DATAFILE
+     * with AS_DATAFILE_EXCLUSIVE are ERROR_INVALID_PARAMETER; LOAD_PACKAGED_LIBRARY needs a package identity */
+    if (!name || !*name || f || (flags & 0xFFFF0000u) || (flags & 0x42) == 0x42) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (flags & 4) { tt_set_last_error(15700 /* APPMODEL_ERROR_NO_PACKAGE */); return NULL; }
+    if (flags & 0x62 /* AS_DATAFILE(_EXCLUSIVE), AS_IMAGE_RESOURCE */) return load_datafile(name, flags);
     /* the search (see load_flags). As Windows (Wine's kernel32 module tests, which pass there): ALTERED with a
      * LOAD_LIBRARY_SEARCH_* flag, and DLL_LOAD_DIR with a relative name ("x.dll", "foo\x.dll", "C:x.dll"), are
      * ERROR_INVALID_PARAMETER; a name rooted on the current drive ("\dir\x.dll") is a full path for it, as are
-     * "C:\..." and UNC names (review 135 R2). ALTERED with a relative path is the standard search. */
-    bool qualified = name && ((isalpha((unsigned char)name[0]) && name[1] == ':' && (name[2] == '\\' || name[2] == '/')) ||
+     * "C:\..." and UNC names (review 135 R2). ALTERED with a relative path is the standard search; ALTERED with
+     * LOAD_LIBRARY_SEARCH_* and a full path loads (Windows 26100 oracle p10.ldr.loadex.path.0x108). */
+    bool qualified = ((isalpha((unsigned char)name[0]) && name[1] == ':' && (name[2] == '\\' || name[2] == '/')) ||
                               name[0] == '\\' || name[0] == '/');
     auto is_loaded = [&] { tt::ScopedLock l(tt_loader_lock); return tt::find_module_by_name_locked(name) != nullptr; };
-    if (((flags & 8) && (flags & 0x1f00)) ||
-        ((flags & 0x100) && !qualified && !(name && !strpbrk(name, "\\/:") && is_loaded()) /* (Windows looks at the loaded modules first) */)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (((flags & 8) && (flags & 0x1f00) && !qualified) ||
+        ((flags & 0x100) && !qualified && !(!strpbrk(name, "\\/:") && is_loaded()) /* (Windows looks at the loaded modules first) */)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     char *dir = nullptr;
     if (qualified && (flags & 0x108)) {
         dir = tt_win_to_unix(name);
@@ -149,7 +179,8 @@ static WINAPI HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags) { (vo
         if (sl && sl != dir) *sl = 0;
         else { free(dir); dir = nullptr; }
     }
-    return u8_LoadLibrary(name, dir, flags & (dir ? 0x1f08 : 0x1f00));
+    /* (with DONT_RESOLVE_DLL_REFERENCES and REQUIRE_SIGNED_TARGET: tt_load_library) */
+    return u8_LoadLibrary(name, dir, flags & (dir ? 0x1f89 : 0x1f81));
 }
 static WINAPI HMODULE tt_LoadLibraryExW(LPCWSTR name, HANDLE f, DWORD flags) { char *s = tt_w2u(name, -1); HMODULE h = u8_LoadLibraryEx(s, f, flags); free(s); return h; }
 /* LdrRegisterDllNotification: callbacks for DLLs loaded (after mapping and imports, before
@@ -376,7 +407,14 @@ BOOL tt_free_library(HMODULE h)
     return TRUE;
 }
 static WINAPI NTSTATUS tt_LdrUnloadDll(HMODULE h) { DWORD e = tt_get_last_error(); BOOL ok = tt_free_library(h); tt_set_last_error(e); return ok ? 0 : (NTSTATUS)0xC0000135 /* STATUS_DLL_NOT_FOUND */; }
-static WINAPI BOOL tt_FreeLibrary(HMODULE h) { if (free_datafile(h)) return TRUE; return tt_free_library(h); }
+/* a tagged handle that is no datafile: ERROR_BAD_EXE_FORMAT (Windows finds no image header there) */
+static WINAPI BOOL tt_FreeLibrary(HMODULE h)
+{
+    if (!((uintptr_t)h & 3)) return tt_free_library(h);
+    if (free_datafile(h)) return TRUE;
+    tt_set_last_error(ERROR_BAD_EXE_FORMAT);
+    return FALSE;
+}
 
 /* GetModuleHandle of a full path: the module mapped from that file; a system-directory path without a real file
  * there names what Titania has in its place (DXVK's d3d9, else the builtin), as LoadLibrary of it loads */
@@ -731,6 +769,13 @@ static FARPROC manual_pe_get_proc_address(HMODULE h, LPCSTR name, bool *valid_pe
     return (FARPROC)(base + f_rva);
 }
 
+/* GetProcAddress's error for a name or ordinal not found: ordinal 0 (a NULL name) ERROR_INVALID_PARAMETER, another
+ * ordinal ERROR_INVALID_ORDINAL, a name ERROR_PROC_NOT_FOUND (Windows 26100 oracle p10.ldr.gpa.ord*) */
+static DWORD gpa_not_found(LPCSTR name)
+{
+    uintptr_t v = (uintptr_t)name;
+    return v >> 16 ? ERROR_PROC_NOT_FOUND : v ? 182 /* ERROR_INVALID_ORDINAL */ : ERROR_INVALID_PARAMETER;
+}
 static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
 {
     /* Builtins and tt_main_module are never unloaded, so they stay lock-free on this path.
@@ -752,7 +797,7 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
     if (!found) {
         bool valid_pe = false;
         FARPROC mp = manual_pe_get_proc_address(h, name, &valid_pe);
-        if (!valid_pe) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+        if (!valid_pe) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return NULL; }   /* no module there (Windows: STATUS_DLL_NOT_FOUND) */
         if (!mp) {
             if (__builtin_expect(tt_debug, 0)) {
                 if (by_name) {
@@ -773,7 +818,7 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
                     TT_TRACE("GetProcAddress(%p, #%u) -> NULL\n", (void *)h, (unsigned)(uintptr_t)name);
                 }
             }
-            tt_set_last_error(ERROR_PROC_NOT_FOUND);
+            tt_set_last_error(gpa_not_found(name));
         }
         return mp;
     }
@@ -805,7 +850,7 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
     } else {
         tt::ScopedLock l(tt_loader_lock);
         tt_module *m = tt::find_module_by_addr_locked(h);
-        if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+        if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return NULL; }
         memcpy(mod_name, m->name, sizeof mod_name);
         p = by_name ? tt_get_proc_address(m, name, 0) : tt_get_proc_address(m, NULL, (WORD)(uintptr_t)name);
     }
@@ -813,7 +858,7 @@ static WINAPI __attribute__((noinline)) FARPROC gpa_slow(HMODULE h, LPCSTR name)
         const char *null_h = h ? "" : "NULL = ";   /* a NULL handle is the main module: say which the program passed */
         if (by_name) TT_TRACE("GetProcAddress(%s%s, %s) -> NULL\n", null_h, mod_name, name);
         else TT_TRACE("GetProcAddress(%s%s, #%u) -> NULL\n", null_h, mod_name, (unsigned)(uintptr_t)name);
-        tt_set_last_error(ERROR_PROC_NOT_FOUND);
+        tt_set_last_error(gpa_not_found(name));
     }
     return p;
 }
@@ -1032,7 +1077,7 @@ extern "C" WINAPI FARPROC tt_GetProcAddress(HMODULE h, LPCSTR name)
                 }
             }
             if (p == GPA_NOTFOUND) {
-                tt_set_last_error(ERROR_PROC_NOT_FOUND);
+                tt_set_last_error(gpa_not_found(name));
                 if (__builtin_expect(tt_trace_syscalls, 0))
                     trace_gpa_guest(h, name, NULL, __builtin_return_address(0));
                 return NULL;
@@ -1205,15 +1250,17 @@ static WINAPI DWORD tt_GetModuleFileNameA(HMODULE h, LPSTR buf, DWORD size)
     memcpy(buf, s, l + 1); free(s);
     return (DWORD)l;
 }
+/* a module's base only: NULL, an address inside a module or a datafile handle is ERROR_MOD_NOT_FOUND (Windows) */
 static WINAPI BOOL tt_DisableThreadLibraryCalls(HMODULE h)
 {
-    tt::with_module_by_addr(h, [](tt_module *m) {
-        if (m) {
-            __atomic_store_n(&m->no_thread_calls, true, __ATOMIC_RELAXED);
-            if (m->ldr) __atomic_fetch_or(&m->ldr->Flags, LDRP_DONT_CALL_FOR_THREADS, __ATOMIC_RELEASE);
-        }
+    bool found = h && tt::with_module_by_addr(h, [h](tt_module *m) {
+        if (!m || m->base != (uint8_t *)h) return false;
+        __atomic_store_n(&m->no_thread_calls, true, __ATOMIC_RELAXED);
+        if (m->ldr) __atomic_fetch_or(&m->ldr->Flags, LDRP_DONT_CALL_FOR_THREADS, __ATOMIC_RELEASE);
+        return true;
     });
-    return TRUE;
+    if (!found) tt_set_last_error(ERROR_MOD_NOT_FOUND);
+    return found;
 }
 
 /* RtlPcToFileHeader / RtlImageNtHeader / RtlImageNtHeaderEx */

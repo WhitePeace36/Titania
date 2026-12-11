@@ -51,6 +51,8 @@ void *tt_virtual_alloc_placed(SIZE_T size, DWORD type, DWORD prot, uintptr_t lo,
 bool tt_valid_alloc_prot(DWORD p);   /* kernel32_vm.cpp */
 int tt_host_vma_range(uintptr_t a, uintptr_t *lo, uintptr_t *hi);   /* kernel32_vm.cpp */
 void tt_memory_mark_no_change(void *alloc_base);   /* kernel32_vm.cpp */
+NTSTATUS tt_vm_map_placeholder_view(void *base, size_t size, int fd, uint64_t off, DWORD wp, void *rsec, bool file_backed);   /* kernel32_vm.cpp */
+NTSTATUS tt_vm_unmap_view_preserve(const void *p);   /* kernel32_vm.cpp */
 uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down);
 
 namespace {
@@ -589,7 +591,10 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     if (alloc_type & ~(0x2000u /* MEM_RESERVE */ | 0x100000u /* MEM_TOP_DOWN */ | SEC_NO_CHANGE | MEM_DIFF_BASE_OK |
                        0x20000000u /* MEM_LARGE_PAGES */ | MEM_DOS_LIM | SEC_LARGE_PAGES | 0x4000u /* MEM_REPLACE_PLACEHOLDER */))
         return ST_INVALID_PARAMETER;
-    if (alloc_type & 0x4000) return ST_NOT_SUPPORTED;   /* placeholders */
+    /* MEM_REPLACE_PLACEHOLDER: a data view over exactly one placeholder at base, here (tt_vm_map_placeholder_view) */
+    const bool replace_ph = (alloc_type & 0x4000) != 0;
+    if (replace_ph && !*base) return ST_INVALID_PARAMETER;
+    if (replace_ph && (pid || (o->u.mapping.prot & SEC_IMAGE))) return ST_NOT_SUPPORTED;
     uint64_t total = __atomic_load_n(&o->u.mapping.size, __ATOMIC_ACQUIRE), limit = (total + 0xFFF) & ~(uint64_t)0xFFF;
     if (offset >= total || (*size && (offset + *size > limit || offset + *size < offset))) return ST_INVALID_VIEW_SIZE;
     DWORD access = 0x4 /* FILE_MAP_READ */;
@@ -626,6 +631,13 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
             *size = (SIZE_T)rsize;
         }
         return st;
+    }
+    if (replace_ph) {
+        DWORD wp = prot == 0x10 ? 0x20 : prot;   /* the view's protection, as tt_map_view_raw derives it from access */
+        if (NTSTATUS st = tt_vm_map_placeholder_view(*base, n, o->u.mapping.fd, offset, wp, o->u.mapping.rsec, (o->u.mapping.prot & SEC_FILE) != 0)) return st;
+        if ((alloc_type & SEC_NO_CHANGE) || (o->u.mapping.prot & SEC_NO_CHANGE)) tt_memory_mark_no_change(*base);
+        *size = page_up(n);
+        return ST_SUCCESS;
     }
     DWORD err = 0;
     void *p = tt_map_view_raw(o->u.mapping.fd, total, o->u.mapping.prot, o->u.mapping.rsec, o.get(), access, offset, n, *base, *base ? 0 : hi_limit, &err);
@@ -1108,10 +1120,17 @@ static WINAPI NTSTATUS tt_NtUnmapViewOfSection(HANDLE process, void *addr)
     if (__builtin_expect(tt_debug, 0) && st < 0) TT_TRACE("NtUnmapViewOfSection(proc %p, addr %p) = %#x\n", process, addr, (unsigned)st);
     return st;
 }
-/* flags: MEM_UNMAP_WITH_TRANSIENT_BOOST (1) changes nothing here; MEM_PRESERVE_PLACEHOLDER (2) needs placeholders */
+/* flags: MEM_UNMAP_WITH_TRANSIENT_BOOST (1) changes nothing here; MEM_PRESERVE_PLACEHOLDER (2): a view mapped into a
+ * placeholder becomes the placeholder again (this process only) */
+static NTSTATUS unmap_view_preserve(HANDLE process, void *addr)
+{
+    pid_t pid = 0;
+    if (NTSTATUS st = alloc_target(process, &pid)) return st;
+    return pid ? ST_NOT_SUPPORTED : tt_vm_unmap_view_preserve(addr);
+}
 static WINAPI NTSTATUS tt_NtUnmapViewOfSectionEx(HANDLE process, void *addr, ULONG flags)
 {
-    NTSTATUS st = (flags & ~3u) ? ST_INVALID_PARAMETER : (flags & 2) ? ST_NOT_SUPPORTED : unmap_view(process, addr);
+    NTSTATUS st = (flags & ~3u) ? ST_INVALID_PARAMETER : (flags & 2) ? unmap_view_preserve(process, addr) : unmap_view(process, addr);
     if (__builtin_expect(tt_debug, 0) && st < 0) TT_TRACE("NtUnmapViewOfSectionEx(proc %p, addr %p, flags %#x) = %#x\n", process, addr, (unsigned)flags, (unsigned)st);
     return st;
 }
@@ -1660,7 +1679,8 @@ bool numa_ok(DWORD node) { return node == 0 || node == 0xFFFFFFFF; }
 static WINAPI void *tt_MapViewOfFile3(HANDLE h, HANDLE process, void *base, ULONG64 offset, SIZE_T size, ULONG type, ULONG prot, EXT_PARAM *params, ULONG count)
 {
     LARGE_INTEGER off; off.QuadPart = (LONGLONG)offset;
-    NTSTATUS st = nt_map_view_of_section_ex_impl(h, process, &base, &off, &size, type, prot, params, count, false);
+    /* a NULL process is the current one (Windows 10.0.26100), as for VirtualAlloc2 */
+    NTSTATUS st = nt_map_view_of_section_ex_impl(h, process ? process : (HANDLE)(LONG_PTR)-1, &base, &off, &size, type, prot, params, count, false);
     if (st) { tt_set_last_error(status_error(st)); return NULL; }
     return base;
 }

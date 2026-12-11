@@ -26,8 +26,11 @@ static int cells_are(HANDLE b, short x, short y, const WCHAR *want)
 static COORD at(short x, short y) { COORD c = { x, y }; return c; }
 static void test_screen_buffer(void)
 {
-    SetLastError(0);
-    CHECK(CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 0, NULL, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);   /* no graphics buffers; any other flags make a text buffer, 0 too (Windows 10.0.26100) */
+    CHECK(CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 0, NULL, 2 /* CONSOLE_GRAPHICS_BUFFER */, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
+    HANDLE b0 = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 0, NULL, 0, NULL);
+    CHECK(b0 != INVALID_HANDLE_VALUE);
+    if (b0 != INVALID_HANDLE_VALUE) CloseHandle(b0);
     HANDLE b = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 0, NULL, CONSOLE_TEXTMODE_BUFFER, NULL);
     CHECK(b != INVALID_HANDLE_VALUE);
     CONSOLE_SCREEN_BUFFER_INFO info;

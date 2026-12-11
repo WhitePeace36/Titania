@@ -250,7 +250,7 @@ static void test_win32_unmap_and_remap(void)
             CHECK(!pUnmapViewOfFileEx(base, 0x4) && GetLastError() == ERROR_INVALID_PARAMETER,
                   "t2b UnmapViewOfFileEx invalid flag gle=%lu", GetLastError());
             SetLastError(0xdeadbeef);
-            CHECK(!pUnmapViewOfFileEx(base, 0x2 /* MEM_PRESERVE_PLACEHOLDER */) && GetLastError() == ERROR_NOT_SUPPORTED,
+            CHECK(!pUnmapViewOfFileEx(base, 0x2 /* MEM_PRESERVE_PLACEHOLDER: not in a placeholder */) && GetLastError() == ERROR_INVALID_ADDRESS,
                   "t2b UnmapViewOfFileEx preserve placeholder gle=%lu", GetLastError());
         }
         CHECK(UnmapViewOfFile(base + 0x1000), "t2b UnmapViewOfFile(interior PE image) gle=%lu", GetLastError());
@@ -271,7 +271,7 @@ static void test_win32_unmap_and_remap(void)
         if (hc) {
             BYTE *base = (BYTE *)hc;
             SetLastError(0xdeadbeef);
-            CHECK(!pUnmapViewOfFile2(self, base, 0x2) && GetLastError() == ERROR_NOT_SUPPORTED,
+            CHECK(!pUnmapViewOfFile2(self, base, 0x2) && GetLastError() == ERROR_INVALID_ADDRESS,
                   "t2c UnmapViewOfFile2 preserve placeholder gle=%lu", GetLastError());
             CHECK(pUnmapViewOfFile2(self, base + 0x1000, 0), "t2c UnmapViewOfFile2(interior PE) gle=%lu", GetLastError());
             MEMORY_BASIC_INFORMATION mbi;

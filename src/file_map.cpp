@@ -572,7 +572,12 @@ static WINAPI BOOL tt_UnmapViewOfFile(const void *p)
 static WINAPI BOOL tt_UnmapViewOfFileEx(const void *p, ULONG f)
 {
     if (f & ~3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (f & 2u /* MEM_PRESERVE_PLACEHOLDER */) { tt_set_last_error(50 /* ERROR_NOT_SUPPORTED */); return FALSE; }
+    if (f & 2u /* MEM_PRESERVE_PLACEHOLDER */) {   /* a view mapped into a placeholder becomes the placeholder again */
+        extern NTSTATUS tt_vm_unmap_view_preserve(const void *p);   /* kernel32_vm.cpp */
+        NTSTATUS st = tt_vm_unmap_view_preserve(p);
+        if (st) tt_set_last_error(st == (NTSTATUS)0xC0000017 ? ERROR_NOT_ENOUGH_MEMORY : 487 /* ERROR_INVALID_ADDRESS */);
+        return !st;
+    }
     return tt_UnmapViewOfFile(p);
 }
 /* NtFlushVirtualMemory (ntdll_vm.cpp: size 0 = to the end of the view, a free address fails); private memory

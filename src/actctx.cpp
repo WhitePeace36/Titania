@@ -1654,7 +1654,11 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
         size_t a = 0, e = c->manifest_len;
         while (!d && a < e && c->manifest[a] && strchr(" \t\r\n", c->manifest[a])) a++;
         while (!d && e > a && (!c->manifest[e - 1] || strchr(" \t\r\n", c->manifest[e - 1]))) e--;
-        if (!d) d = parse_xml(c->manifest + a, e - a);
+        if (!d && (d = parse_xml(c->manifest + a, e - a))) {
+            /* keep the trimmed text: ctx_sxs/manifest_deps/manifest_com parse c->manifest again later */
+            memmove(c->manifest, c->manifest + a, e - a);
+            c->manifest_len = e - a;
+        }
         if (!d) {
             free(c->manifest); free(c->source); free(c);
             tt_set_last_error(14001 /* ERROR_SXS_CANT_GEN_ACTCTX */);

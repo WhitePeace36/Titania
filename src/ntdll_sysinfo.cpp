@@ -736,8 +736,9 @@ static WINAPI NTSTATUS tt_NtQuerySystemInformationEx(int cls, void *query, ULONG
         DWORD n = len;
         if (glpiex(rel, len ? buf : NULL, &n)) { if (ret) memcpy(ret, &n, sizeof n); return ST_SUCCESS; }
         if (tt_get_last_error() == ERROR_INVALID_PARAMETER) return ST_INVALID_PARAMETER;
+        if (tt_get_last_error() == 31 /* ERROR_GEN_FAILURE: an unknown relationship */) n = 0;
         if (ret) memcpy(ret, &n, sizeof n);
-        return ST_INFO_LENGTH_MISMATCH;
+        return n ? ST_INFO_LENGTH_MISMATCH : (NTSTATUS)0xC0000001 /* STATUS_UNSUCCESSFUL */;
     }
     case 149:
     case 163:
@@ -833,7 +834,7 @@ static WINAPI BOOL tt_SetProcessDefaultCpuSets(HANDLE process, const ULONG *ids,
     }
     if (count && !ids) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     uint64_t mask;
-    if (!sets_mask(ids, count, &mask)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!sets_mask(ids, count, &mask)) { tt_set_last_error(813 /* ERROR_CPU_SET_INVALID */); return FALSE; }
     tt::ScopedLock l(cpuset_lock);
     process_sets.assign(ids, ids + count);
     __atomic_store_n(&tt_proc_cpu_sets, mask, __ATOMIC_RELAXED);
@@ -858,7 +859,7 @@ static WINAPI BOOL tt_SetThreadSelectedCpuSets(HANDLE thread, const ULONG *ids, 
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (count && !ids) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     uint64_t mask;
-    if (!sets_mask(ids, count, &mask)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!sets_mask(ids, count, &mask)) { tt_set_last_error(813 /* ERROR_CPU_SET_INVALID */); return FALSE; }
     tt::ScopedLock l(cpuset_lock);
     if (t->finished) return TRUE;
     if (count) thread_sets[t->tid].assign(ids, ids + count);

@@ -123,12 +123,13 @@ static WINAPI HANDLE tt_GetStdHandle(DWORD n)
     case (DWORD)-11: return tt_std_handle(1);
     case (DWORD)-12: return tt_std_handle(2);
     }
+    tt_set_last_error(ERROR_INVALID_HANDLE);   /* no such std handle (Windows) */
     return INVALID_HANDLE_VALUE;
 }
 static WINAPI BOOL tt_SetStdHandle(DWORD n, HANDLE h)
 {
     int i = n == (DWORD)-10 ? 0 : n == (DWORD)-11 ? 1 : n == (DWORD)-12 ? 2 : -1;
-    if (i < 0) return FALSE;
+    if (i < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt::ScopedLock l(std_handles_lock);
     std_handles[i] = h;
     std_handles_set[i] = true;
@@ -194,6 +195,17 @@ DWORD tt_file_link_stat(tt_object *o, struct stat *st)
     return 0x400 | (dir ? 0x10 : 0);
 }
 
+/* CONIN$/CONOUT$ without a screen buffer: a handle of its own on the terminal's fd (never closed, fd <= 2), so
+ * closing it leaves the std handles alone and SetStdHandle does not redirect it (Windows; bug: it was the std handle) */
+static HANDLE console_open(int fd)
+{
+    tt_object *o = file_obj(fd, NULL);
+    HANDLE h = tt_handle_alloc(o);
+    if (h) return h;
+    tt_object_release(o);
+    tt_set_last_error(ERROR_TOO_MANY_OPEN_FILES);
+    return INVALID_HANDLE_VALUE;
+}
 static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc);
 HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags)
 {
@@ -210,9 +222,10 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         if (kind == TT_PATH_DEVICE_NODIR) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
         if (!strcasecmp(d, "CONOUT$") || (!strcasecmp(d, "CON") && (acc & (GENERIC_WRITE | 2 /* FILE_WRITE_DATA */ | FILE_APPEND_DATA)) && !(acc & (GENERIC_READ | 1 /* FILE_READ_DATA */)))) {
             extern HANDLE tt_console_open_conout(void);
-            return tt_console_open_conout();
+            if (HANDLE h = tt_console_open_conout()) return h;
+            return console_open(1);
         }
-        if (!strcasecmp(d, "CONIN$") || !strcasecmp(d, "CON")) return tt_std_handle(0);
+        if (!strcasecmp(d, "CONIN$") || !strcasecmp(d, "CON")) return console_open(0);
         if (!strcasecmp(d, "NUL")) wpath = "\\\\.\\NUL";
         else if (strncasecmp(d, "COM", 3)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }   /* AUX, PRN, LPTn: no such port */
         else wpath = dev;   /* "\\\\.\\COMn" (comm.cpp) */
@@ -1314,6 +1327,8 @@ static WINAPI DWORD tt_GetFileType(HANDLE h)
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     if (o && o->u.file.pipe) return 3;   /* FILE_TYPE_PIPE, also a server instance without a client */
     if (o && o->u.file.disk) return 1;   /* FILE_TYPE_DISK */
+    extern int tt_console_buffer_kind(HANDLE h);
+    if (!o && tt_console_buffer_kind(h)) return 2;   /* a console screen buffer: FILE_TYPE_CHAR */
     if (fd < 0) return 0;
     struct stat st; fstat(fd, &st);
     if (S_ISCHR(st.st_mode)) return 2;   /* FILE_TYPE_CHAR */

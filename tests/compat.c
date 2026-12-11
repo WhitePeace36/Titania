@@ -916,6 +916,101 @@ static void test_topology(void)
         if (rels[r] == RelationProcessorCore) CHECK(bits == cpus);
         free(buf);
     }
+    /* RelationProcessorModule: the cores sharing an L2 cluster cover every processor once; too small a buffer fails */
+    len = 0;
+    CHECK(!GetLogicalProcessorInformationEx(RelationProcessorModule, NULL, &len) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len);
+    {
+        BYTE *buf = malloc(len), dummy[4];
+        DWORD full = len, small = 1;
+        ULONG64 bits = 0;
+        CHECK(!GetLogicalProcessorInformationEx(RelationProcessorModule, (void *)dummy, &small) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && small == full);
+        CHECK(GetLogicalProcessorInformationEx(RelationProcessorModule, (void *)buf, &len) && len == full);
+        for (DWORD o = 0; o + 8 <= len; ) {
+            SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *e = (void *)(buf + o);
+            CHECK(e->Relationship == RelationProcessorModule && e->Size >= 8 && e->Processor.GroupCount == 1);
+            CHECK(!(bits & e->Processor.GroupMask[0].Mask));
+            bits |= e->Processor.GroupMask[0].Mask;
+            o += e->Size;
+        }
+        CHECK((DWORD)__builtin_popcountll(bits) == cpus);
+        free(buf);
+    }
+    /* unknown relationships: ERROR_GEN_FAILURE; the 64-bit kernelbase reports an empty length, the 32-bit one keeps it */
+    LOGICAL_PROCESSOR_RELATIONSHIP bad[] = { 8, 0x1234, -1 };
+    for (int i = 0; i < 3; i++) {
+        len = 5; SetLastError(0);
+        CHECK(!GetLogicalProcessorInformationEx(bad[i], NULL, &len) && GetLastError() == ERROR_GEN_FAILURE && len == (sizeof(void *) == 8 ? 0 : 5));
+    }
+    /* processor groups: only group 0 (and ALL_PROCESSOR_GROUPS) */
+    SetLastError(0); CHECK(GetActiveProcessorCount(0) == cpus && GetLastError() == 0);
+    SetLastError(0); CHECK(GetActiveProcessorCount(99) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0); CHECK(GetMaximumProcessorCount(99) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    GROUP_AFFINITY ga, prev;
+    memset(&ga, 0, sizeof ga); ga.Mask = 1;
+    CHECK(SetThreadGroupAffinity(GetCurrentThread(), &ga, &prev) && prev.Group == 0 && prev.Mask);
+    memset(&ga, 0xff, sizeof ga);
+    SetLastError(0); CHECK(!SetThreadGroupAffinity(GetCurrentThread(), &ga, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    memset(&ga, 0, sizeof ga); ga.Group = 1; ga.Mask = 1;
+    SetLastError(0); CHECK(!SetThreadGroupAffinity(GetCurrentThread(), &ga, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    ga.Group = 0; ga.Reserved[0] = 1;
+    SetLastError(0); CHECK(!SetThreadGroupAffinity(GetCurrentThread(), &ga, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    ga.Reserved[0] = 0; ga.Mask = 0;   /* the whole group (Windows 10.0.26100) */
+    CHECK(SetThreadGroupAffinity(GetCurrentThread(), &ga, NULL));
+    ga.Mask = 1;
+    SetLastError(0); CHECK(!SetThreadGroupAffinity((HANDLE)(ULONG_PTR)0xdead0, &ga, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0); CHECK(!GetThreadGroupAffinity((HANDLE)(ULONG_PTR)0xdead0, &prev) && GetLastError() == ERROR_INVALID_HANDLE);
+    SetLastError(0); CHECK(!SetThreadGroupAffinity(GetCurrentThread(), NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* NUMA: node 0 or no preference; past the highest node fails */
+    void *p = VirtualAllocExNuma(GetCurrentProcess(), NULL, 4096, MEM_RESERVE, PAGE_NOACCESS, 0);
+    CHECK(p && VirtualFree(p, 0, MEM_RELEASE));
+    p = VirtualAllocExNuma(GetCurrentProcess(), NULL, 4096, MEM_RESERVE, PAGE_NOACCESS, NUMA_NO_PREFERRED_NODE);
+    CHECK(p && VirtualFree(p, 0, MEM_RELEASE));
+    SetLastError(0); CHECK(!VirtualAllocExNuma(GetCurrentProcess(), NULL, 4096, MEM_RESERVE, PAGE_NOACCESS, 0xfffe) && GetLastError() == ERROR_INVALID_PARAMETER);
+}
+
+/* SetThreadExecutionState returns the thread's previous state (ES_CONTINUOUS at first) and keeps only continuous
+ * requests; ES_USER_PRESENT, a lone ES_AWAYMODE_REQUIRED and unknown bits fail. Power requests count per type. */
+static DWORD WINAPI es_other_thread(void *p) { (void)p; return SetThreadExecutionState(ES_CONTINUOUS); }
+static void test_power(void)
+{
+    CHECK(SetThreadExecutionState(ES_CONTINUOUS) == ES_CONTINUOUS);
+    CHECK(SetThreadExecutionState(0) == ES_CONTINUOUS);
+    CHECK(SetThreadExecutionState(ES_SYSTEM_REQUIRED) == ES_CONTINUOUS);   /* one-shot: not kept */
+    CHECK(SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) == ES_CONTINUOUS);
+    DWORD bad[] = { ES_USER_PRESENT, ES_AWAYMODE_REQUIRED, 0x10, ES_CONTINUOUS | ES_USER_PRESENT, 0x40000000 };
+    for (int i = 0; i < 5; i++) { SetLastError(0); CHECK(SetThreadExecutionState(bad[i]) == 0 && GetLastError() == ERROR_INVALID_PARAMETER); }
+    /* the state is per thread: another thread starts at ES_CONTINUOUS */
+    HANDLE t = CreateThread(NULL, 0, es_other_thread, NULL, 0, NULL);
+    DWORD code = 0;
+    CHECK(t && WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == ES_CONTINUOUS);
+    CloseHandle(t);
+    CHECK(SetThreadExecutionState(ES_CONTINUOUS | ES_AWAYMODE_REQUIRED | ES_SYSTEM_REQUIRED) == (ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED));
+    CHECK(SetThreadExecutionState(ES_CONTINUOUS) == (ES_CONTINUOUS | ES_AWAYMODE_REQUIRED | ES_SYSTEM_REQUIRED));
+    CHECK(SetThreadExecutionState(ES_CONTINUOUS) == ES_CONTINUOUS);
+
+    REASON_CONTEXT rc;
+    memset(&rc, 0, sizeof rc);
+    rc.Version = POWER_REQUEST_CONTEXT_VERSION; rc.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING; rc.Reason.SimpleReasonString = L"compat";
+    HANDLE rq = PowerCreateRequest(&rc);
+    CHECK(rq && rq != INVALID_HANDLE_VALUE);
+    CHECK(PowerSetRequest(rq, PowerRequestDisplayRequired));
+    CHECK(PowerSetRequest(rq, PowerRequestDisplayRequired));   /* counted */
+    CHECK(PowerClearRequest(rq, PowerRequestDisplayRequired));
+    CHECK(PowerClearRequest(rq, PowerRequestDisplayRequired));
+    SetLastError(0); CHECK(!PowerClearRequest(rq, PowerRequestDisplayRequired) && GetLastError() == ERROR_NOT_SUPPORTED);
+    SetLastError(0); CHECK(!PowerSetRequest(rq, (POWER_REQUEST_TYPE)99) && GetLastError() == ERROR_NOT_SUPPORTED);
+    CHECK(PowerSetRequest(rq, PowerRequestSystemRequired));
+    CHECK(SetThreadExecutionState(ES_CONTINUOUS) == ES_CONTINUOUS);   /* a request is not the thread's state */
+    CHECK(CloseHandle(rq));                                           /* (ends the system request) */
+    SetLastError(0); CHECK(!PowerSetRequest(rq, PowerRequestSystemRequired) && GetLastError() == ERROR_INVALID_HANDLE);
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    SetLastError(0); CHECK(!PowerSetRequest(ev, PowerRequestSystemRequired) && GetLastError() == ERROR_INVALID_HANDLE);
+    CloseHandle(ev);
+    rc.Version = 99;
+    SetLastError(0); CHECK(PowerCreateRequest(&rc) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
+    rc.Version = 0; rc.Flags = 0;
+    SetLastError(0); CHECK(PowerCreateRequest(&rc) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0); CHECK(PowerCreateRequest(NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER);
 }
 
 static void test_wmi(void)
@@ -1359,6 +1454,7 @@ int main(int argc, char **argv)
     test_mmio_ioproc();
     test_normalize();
     test_topology();
+    test_power();
     test_wmi();
     test_smbios();
     test_windows();

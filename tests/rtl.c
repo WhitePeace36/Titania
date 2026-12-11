@@ -1101,7 +1101,7 @@ static void test_malformed_images(void)
     bi_build(); ((IMAGE_EXPORT_DIRECTORY *)(bi + BI_EXP))->AddressOfNames = 0x7FFFFFF0;
     if ((h = bi_load(&err))) {
         SetLastError(0xdeadbeef); CHECK(!GetProcAddress(h, "TestSym") && GetLastError() == ERROR_PROC_NOT_FOUND);
-        SetLastError(0xdeadbeef); CHECK(!GetProcAddress(h, (LPCSTR)1) && GetLastError() == ERROR_PROC_NOT_FOUND);
+        SetLastError(0xdeadbeef); CHECK(!GetProcAddress(h, (LPCSTR)1) && GetLastError() == ERROR_INVALID_ORDINAL);
         bi_unload(h);
     } else CHECK(h != NULL);
     bi_build(); *(DWORD *)(bi + BI_NAMES) = 0x7FFFFFF0;
@@ -1124,7 +1124,7 @@ static void test_malformed_images(void)
         bi_nt()->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT] = (IMAGE_DATA_DIRECTORY){ 0, 0x200 };
         if ((h = bi_load(&err))) {
             SetLastError(0xdeadbeef); CHECK(!GetProcAddress(h, "TestSym") && GetLastError() == ERROR_PROC_NOT_FOUND);
-            SetLastError(0xdeadbeef); CHECK(!GetProcAddress(h, (LPCSTR)1) && GetLastError() == ERROR_PROC_NOT_FOUND);
+            SetLastError(0xdeadbeef); CHECK(!GetProcAddress(h, (LPCSTR)1) && GetLastError() == ERROR_INVALID_ORDINAL);
             bi_unload(h);
         } else CHECK(h != NULL);
         /* imports at VA 0: the DOS header as a descriptor (OriginalFirstThunk "MZ" is outside the image): nothing is

@@ -573,10 +573,16 @@ static WINAPI HANDLE tt_GetPropW(HWND h, LPCWSTR n)
     if (!w) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return NULL; }
     if (!n) return NULL;
     prop_name_touch(n);
-    tt::ScopedLock l(prop_lock);
-    tt_prop *p = *prop_find(w, n);
-    if (!p) prop_missing(n);
-    return p ? p->data : NULL;
+    HANDLE d = NULL;
+    bool miss;
+    {
+        tt::ScopedLock l(prop_lock);
+        tt_prop *p = *prop_find(w, n);
+        miss = !p;
+        if (p) d = p->data;
+    }
+    if (miss) prop_missing(n);   /* outside prop_lock: it calls into the atom table */
+    return d;
 }
 static WINAPI HANDLE tt_RemovePropW(HWND h, LPCWSTR n)
 {
@@ -584,12 +590,17 @@ static WINAPI HANDLE tt_RemovePropW(HWND h, LPCWSTR n)
     if (!w) { tt_set_last_error(2 /* ERROR_FILE_NOT_FOUND */); return NULL; }
     if (!n) return NULL;
     prop_name_touch(n);
-    tt::ScopedLock l(prop_lock);
-    tt_prop **pp = prop_find(w, n), *p = *pp;
-    if (!p) { prop_missing(n); return NULL; }
-    HANDLE d = p->data;
-    *pp = p->next; free(p->name); free(p);
-    return d;
+    {
+        tt::ScopedLock l(prop_lock);
+        tt_prop **pp = prop_find(w, n), *p = *pp;
+        if (p) {
+            HANDLE d = p->data;
+            *pp = p->next; free(p->name); free(p);
+            return d;
+        }
+    }
+    prop_missing(n);   /* outside prop_lock: it calls into the atom table */
+    return NULL;
 }
 void tt_user32::props_free(tt_window *w)
 {

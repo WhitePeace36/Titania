@@ -1678,7 +1678,7 @@ static void test_pdh_413(void)
     /* Version, bind, connect, default real-time data source */
     DWORD ver = 0;
     CHECK(PdhGetDllVersion(&ver) == ERROR_SUCCESS && ver >= PDH_CVERSION_WIN50);
-    CHECK(PdhGetDllVersion(NULL) == PDH_INVALID_ARGUMENT);
+    CHECK(PdhGetDllVersion(NULL) == ERROR_SUCCESS);   /* nothing to write (Windows 10.0.26100) */
 
     PDH_HLOG hlog = (PDH_HLOG)(ULONG_PTR)0x1234;
     CHECK(PdhBindInputDataSourceA(&hlog, NULL) == ERROR_SUCCESS && hlog == H_REALTIME_DATASOURCE);
@@ -1742,6 +1742,8 @@ static void test_pdh_413(void)
     CHECK(PdhValidatePathA("\\NoSuchObj\\NoSuchCtr") == PDH_CSTATUS_NO_OBJECT);
     CHECK(PdhValidatePathA("\\Memory\\NoSuchCtr") == PDH_CSTATUS_NO_COUNTER);
     CHECK(PdhValidatePathA("not_a_counter_path") == PDH_CSTATUS_BAD_COUNTERNAME);
+    /* an unclosed instance: the '(' belongs to the object name, no such object (Windows 10.0.26100) */
+    CHECK(PdhValidatePathW(L"\\Process(x\\ID Process") == PDH_CSTATUS_NO_OBJECT);
     CHECK(PdhValidatePathExA(H_REALTIME_DATASOURCE, "\\System\\Processor Queue Length") == ERROR_SUCCESS);
     CHECK(PdhValidatePathExW(H_REALTIME_DATASOURCE, L"\\Memory\\Committed Bytes") == ERROR_SUCCESS);
     CHECK(PdhValidatePathExA((PDH_HLOG)(ULONG_PTR)0x4321, "\\Memory\\Available Bytes") == PDH_INVALID_HANDLE);

@@ -1003,6 +1003,9 @@ static WINAPI BOOL tt_SetConsoleMode(HANDLE h, DWORD m)
 {
     int k = console_kind(h);
     if (!k) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    /* modes conhost does not know are refused: input ENABLE_PROCESSED_INPUT..ENABLE_VIRTUAL_TERMINAL_INPUT,
+     * output ENABLE_PROCESSED_OUTPUT..ENABLE_LVB_GRID_WORLDWIDE */
+    if (m & (k == 'i' ? ~0x3FFu : ~0x1Fu)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     extern bool tt_console_buffer_mode(HANDLE h, DWORD *get, const DWORD *set);
     if (k == 'i') console_input_mode = m; else { console_output_mode = m; tt_console_buffer_mode(h, nullptr, &m); }
     return TRUE;

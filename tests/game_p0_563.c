@@ -508,8 +508,8 @@ static void test_manual_pe_with_gap(HMODULE nt)
         CHECK(pLdrFindRes((HMODULE)junk, &ri, 3, &entry) == ST_RESOURCE_DATA_NOT_FOUND, "non-PE LdrFindResource_U");
         CHECK(pLdrFindResEx(0, (HMODULE)junk, path3, 3, &entry) == ST_RESOURCE_DATA_NOT_FOUND, "non-PE LdrFindResourceEx_U");
         SetLastError(0);
-        CHECK(GetProcAddress((HMODULE)junk, "AlphaFunc") == NULL && GetLastError() == ERROR_INVALID_HANDLE,
-              "non-PE GetProcAddress -> ERROR_INVALID_HANDLE");
+        CHECK(GetProcAddress((HMODULE)junk, "AlphaFunc") == NULL && GetLastError() == ERROR_MOD_NOT_FOUND,
+              "non-PE GetProcAddress -> ERROR_MOD_NOT_FOUND (Windows 26100)");
         CHECK(pRtlDir((HMODULE)junk, TRUE, 2, &dir_sz) == NULL && dir_sz == 0, "non-PE RtlImageDirectoryEntryToData");
 
         /* 3b. PAGE_NOACCESS base */
@@ -518,7 +518,7 @@ static void test_manual_pe_with_gap(HMODULE nt)
         CHECK(pLdrFindRes((HMODULE)junk, &ri, 3, &entry) == ST_RESOURCE_DATA_NOT_FOUND, "NOACCESS base LdrFindResource_U");
         CHECK(pLdrFindResEx(0, (HMODULE)junk, path3, 3, &entry) == ST_RESOURCE_DATA_NOT_FOUND, "NOACCESS base LdrFindResourceEx_U");
         SetLastError(0);
-        CHECK(GetProcAddress((HMODULE)junk, "AlphaFunc") == NULL && GetLastError() == ERROR_INVALID_HANDLE,
+        CHECK(GetProcAddress((HMODULE)junk, "AlphaFunc") == NULL && GetLastError() == ERROR_MOD_NOT_FOUND,
               "NOACCESS base GetProcAddress");
         CHECK(pRtlDir((HMODULE)junk, TRUE, 2, &dir_sz) == NULL, "NOACCESS base RtlImageDirectoryEntryToData");
         VirtualFree(junk, 0, MEM_RELEASE);

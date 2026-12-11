@@ -15,6 +15,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -24,6 +25,18 @@
 
 extern int tt_console_kind(HANDLE h);         /* kernel32.cpp: 'i' input, 'o' output, 0 not a console */
 extern DWORD tt_console_input_mode(void);
+
+/* the error of console I/O (ReadConsole*, WriteConsole) on a handle that is no console: Windows hands the request
+ * to the handle's device, a pipe refuses it (ERROR_INVALID_FUNCTION), a file fails with file_err (ReadConsole:
+ * ERROR_INVALID_PARAMETER, WriteConsole: ERROR_INVALID_HANDLE); anything else is no console handle */
+DWORD tt_console_io_error(HANDLE h, DWORD file_err)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_FILE);
+    struct stat st;
+    if (!o || o->u.file.fd < 0 || fstat(o->u.file.fd, &st)) return o && o->u.file.pipe ? ERROR_INVALID_FUNCTION : ERROR_INVALID_HANDLE;
+    if (o->u.file.pipe || S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) return ERROR_INVALID_FUNCTION;
+    return S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) ? file_err : ERROR_INVALID_HANDLE;
+}
 
 namespace {
 
@@ -235,10 +248,11 @@ bool pump(int timeout_ms)
     return true;
 }
 
-bool input_handle(HANDLE h)
+/* io: a read of console input (ReadConsole, ReadConsoleInput), which fails on other handles as tt_console_io_error says */
+bool input_handle(HANDLE h, bool io = false)
 {
     if (tt_console_kind(h) == 'i') return true;
-    tt_set_last_error(ERROR_INVALID_HANDLE);
+    tt_set_last_error(io ? tt_console_io_error(h, ERROR_INVALID_PARAMETER) : ERROR_INVALID_HANDLE);
     return false;
 }
 void to_ansi(INPUT_RECORD_ *r)
@@ -253,7 +267,7 @@ void to_ansi(INPUT_RECORD_ *r)
 BOOL read_events(HANDLE h, INPUT_RECORD_ *buf, DWORD n, DWORD *got, bool remove, bool ansi)
 {
     if (got) *got = 0;
-    if (!input_handle(h)) return FALSE;
+    if (!input_handle(h, remove)) return FALSE;
     if (!buf || !got) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!n) return TRUE;
     std::lock_guard<std::mutex> l(qlock);
@@ -324,7 +338,7 @@ static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, 
 {
     (void)ctl;
     if (nread) *nread = 0;
-    if (!input_handle(h)) return FALSE;
+    if (!input_handle(h, true)) return FALSE;
     if (!buf && n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!n) return TRUE;
     bool line = tt_console_input_mode() & ENABLE_LINE_INPUT;

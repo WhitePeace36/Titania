@@ -4418,7 +4418,7 @@ static CONFIGRET locate(DWORD *dn, const std::string &id, DWORD flags)
     /* hidapi locates every device it enumerates: rescan only for an unknown ID */
     int ni = find_id(id.c_str());
     if (ni < 0) { sync_nodes(); ni = find_id(id.c_str()); }
-    if (ni < 0) return CR_NO_SUCH_DEVNODE;
+    if (ni < 0) return valid_devinst_id(id) ? CR_NO_SUCH_DEVNODE : CR_INVALID_DEVICE_ID;   /* not "enumerator\\device\\instance" */
     Node nd = node_copy(ni);
     if (!nd.registered) return CR_NO_SUCH_DEVNODE;
     if (!(flags & 1 /* CM_LOCATE_DEVNODE_PHANTOM */) && !nd.present) return CR_NO_SUCH_DEVNODE;

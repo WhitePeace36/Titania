@@ -111,15 +111,22 @@ static void test_export_resolution(void)
     static const char *const rtl_fns[] = {
         "RtlCreateUserProcess", "RtlFreeThreadActivationContextStack",
         "RtlOpenCrossProcessEmulatorWorkConnection", "RtlProcessFlsData",
-        "RtlWow64GetSharedInfoProcess", "RtlWow64GetThreadContext",
-        "RtlWow64GetThreadSelectorEntry", "RtlWow64PopAllCrossProcessWorkFromWorkList",
+        "RtlWow64GetSharedInfoProcess", "RtlWow64PopAllCrossProcessWorkFromWorkList",
         "RtlWow64PopCrossProcessWorkFromFreeList", "RtlWow64PushCrossProcessWorkOntoFreeList",
         "RtlWow64PushCrossProcessWorkOntoWorkList", "RtlWow64RequestCrossProcessHeavyFlush",
-        "RtlWow64SetThreadContext", "RtlWow64SuspendThread",
+        "RtlWow64SuspendThread",
     };
     for (size_t i = 0; i < sizeof(rtl_fns) / sizeof(rtl_fns[0]); i++) {
         CHECK(GetProcAddress(nt, rtl_fns[i]) != NULL, "missing ntdll!%s", rtl_fns[i]);
     }
+    /* one bitness only (Windows): the 64-bit ntdll reads WOW64 threads, the 32-bit one the 64-bit view */
+    static const char *const x64_only[] = { "RtlWow64GetThreadContext", "RtlWow64SetThreadContext", "RtlWow64GetThreadSelectorEntry" };
+    static const char *const x86_only[] = { "NtWow64QueryInformationProcess64", "ZwWow64QueryInformationProcess64", "NtWow64ReadVirtualMemory64",
+                                            "ZwWow64ReadVirtualMemory64", "NtWow64GetNativeSystemInformation", "ZwWow64GetNativeSystemInformation" };
+    for (size_t i = 0; i < sizeof(x64_only) / sizeof(x64_only[0]); i++)
+        CHECK((GetProcAddress(nt, x64_only[i]) != NULL) == (sizeof(void *) == 8), "ntdll!%s: x64 only", x64_only[i]);
+    for (size_t i = 0; i < sizeof(x86_only) / sizeof(x86_only[0]); i++)
+        CHECK((GetProcAddress(nt, x86_only[i]) != NULL) == (sizeof(void *) == 4), "ntdll!%s: x86 only", x86_only[i]);
 }
 
 /* ---- 2. cryptbase.dll ---- */
@@ -794,6 +801,12 @@ static void test_ntdll_subsystems(void)
     CHECK(pSTE(ES_CONTINUOUS | ES_SYSTEM_REQUIRED, &old_es) == 0, "NtSetThreadExecutionState");
     CHECK(pSTE(ES_CONTINUOUS, &old_es) == 0 && (old_es & ES_SYSTEM_REQUIRED), "NtSetThreadExecutionState prev");
     CHECK(pSTE(ES_CONTINUOUS, NULL) == (NTSTATUS)0xC0000005, "NtSetThreadExecutionState NULL -> ACCESS_VIOLATION");
+    old_es = 0x1234;   /* ES_USER_PRESENT, a lone ES_AWAYMODE_REQUIRED, unknown bits: STATUS_INVALID_PARAMETER, nothing written */
+    CHECK(pSTE(ES_USER_PRESENT, &old_es) == (NTSTATUS)0xC000000D && old_es == 0x1234, "NtSetThreadExecutionState ES_USER_PRESENT");
+    CHECK(pSTE(ES_AWAYMODE_REQUIRED, &old_es) == (NTSTATUS)0xC000000D, "NtSetThreadExecutionState lone ES_AWAYMODE_REQUIRED");
+    CHECK(pSTE(0x10, &old_es) == (NTSTATUS)0xC000000D, "NtSetThreadExecutionState unknown bit");
+    CHECK(pSTE(ES_CONTINUOUS | ES_AWAYMODE_REQUIRED, &old_es) == 0 && old_es == ES_CONTINUOUS, "NtSetThreadExecutionState away mode");
+    CHECK(pSTE(ES_CONTINUOUS, &old_es) == 0 && old_es == (ES_CONTINUOUS | ES_AWAYMODE_REQUIRED), "NtSetThreadExecutionState prev away mode");
     CHECK(pSIP(10000, 0) == 0, "NtSetIntervalProfile");
     ULONGLONG f_val = 1, t_val = 0;
     CHECK(pAux(0, NULL, &t_val, NULL) == (NTSTATUS)0xC0000005, "NtConvertAux NULL -> ACCESS_VIOLATION");

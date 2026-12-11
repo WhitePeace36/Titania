@@ -1020,10 +1020,8 @@ static void region_carve(uint8_t *a, size_t len)
         n = nxt;
     }
 }
-void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base, uint8_t flags)
+static void register_flags_locked(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base, uint8_t flags)
 {
-    vm_change changed_;   /* (when it returns) */
-    mem_lock_enter();
     region_carve(((uint8_t*)base), size);   /* a section registered after its image: no overlaps */
     /* images: Windows reports the protection the image section was mapped with, PAGE_EXECUTE_WRITECOPY (bug: each section's own) */
     region_insert((region){ ((uint8_t*)base), ((uint8_t*)alloc_base), size, prot, type, type == MEM_IMAGE ? 0x80u : prot, MEM_COMMIT, flags });
@@ -1031,6 +1029,12 @@ void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD type, v
         mprotect(base, size, win_to_prot_cow(prot, true));
         region_ensure_slack_locked();
     }
+}
+void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base, uint8_t flags)
+{
+    vm_change changed_;   /* (when it returns) */
+    mem_lock_enter();
+    register_flags_locked(base, size, prot, type, alloc_base, flags);
     mem_lock_leave();
 }
 void tt_memory_register(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base)
@@ -1180,12 +1184,10 @@ static void rview_commit(int k, uint8_t *a, size_t len)
 }
 /* a view [base, base+size) of a SEC_RESERVE section (sec: tt_memory_section_new), mapped PROT_NONE at off with the
  * view's protection prot */
-void tt_memory_register_reserved(void *base, size_t size, DWORD prot, void *sec, uint64_t off)
+static void register_reserved_locked(void *base, size_t size, DWORD prot, void *sec, uint64_t off, uint8_t flags)
 {
-    vm_change changed_;   /* (when it returns) */
-    mem_lock_enter();
     region_carve((uint8_t *)base, size);
-    region_insert((region){ (uint8_t *)base, (uint8_t *)base, size, 0, 0x40000 /* MEM_MAPPED */, prot, MEM_RESERVE, 0 });
+    region_insert((region){ (uint8_t *)base, (uint8_t *)base, size, 0, 0x40000 /* MEM_MAPPED */, prot, MEM_RESERVE, flags });
     rsec *s = (rsec *)sec;
     if (nrviews == caprviews) {
         int cap = caprviews ? caprviews * 2 : 16;
@@ -1197,6 +1199,12 @@ void tt_memory_register_reserved(void *base, size_t size, DWORD prot, void *sec,
         __atomic_store_n(&nrviews, nrviews + 1, __ATOMIC_RELEASE);
         rview_pick_up(nrviews - 1, (uint8_t *)base, size);
     } else if (mprotect(base, size, win_to_prot(prot)) == 0) region_set((uint8_t *)base, size, prot, MEM_COMMIT);   /* no memory: committed, as before */
+}
+void tt_memory_register_reserved(void *base, size_t size, DWORD prot, void *sec, uint64_t off)
+{
+    vm_change changed_;   /* (when it returns) */
+    mem_lock_enter();
+    register_reserved_locked(base, size, prot, sec, off, 0);
     mem_lock_leave();
 }
 /* a SEC_RESERVE section handed to another process (spawn.cpp): all of it committed from now on */
@@ -1606,7 +1614,7 @@ bool tt_memory_claim_view(const void *p, bool exact_base, void **base_out, size_
     }
     size_t total = 0;
     bool ok = false;
-    bool is_image = (hit->r.type == MEM_IMAGE);
+    bool is_image = (hit->r.type == MEM_IMAGE), in_placeholder = (hit->r.flags & 128) != 0;
     for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; n = region_next(n)) {
         if ((n->r.type != 0x40000 /* MEM_MAPPED */ && n->r.type != MEM_IMAGE) || (n->r.flags & (4 | 8))) {
             ok = false;
@@ -1628,13 +1636,72 @@ bool tt_memory_claim_view(const void *p, bool exact_base, void **base_out, size_
         region_erase(n);
         n = nxt;
     }
-    if (!is_image) vm_unmap_locked(ab, (total + 0xFFF) & ~(size_t)0xFFF);
+    /* a view in a split placeholder may share its 64 KiB unit with a neighbouring placeholder */
+    if (in_placeholder) vm_release_subrange_locked(ab, (total + 0xFFF) & ~(size_t)0xFFF, false);
+    else if (!is_image) vm_unmap_locked(ab, (total + 0xFFF) & ~(size_t)0xFFF);
     mem_lock_leave();
     vm_changed();
     if (base_out) *base_out = ab;
     if (size_out) *size_out = total;
     if (is_image_out) *is_image_out = is_image;
     return true;
+}
+
+/* MapViewOfFile3/NtMapViewOfSectionEx(MEM_REPLACE_PLACEHOLDER) (ntdll_vm.cpp map_view): a data view of fd over
+ * exactly the whole placeholder at base, in one step under mem_lock so no other thread ever sees the range free. The
+ * view keeps the placeholder's address space (region flag 128): UnmapViewOfFile2(MEM_PRESERVE_PLACEHOLDER) turns it
+ * back into the placeholder, a plain unmap frees it. Two views of one section in adjacent placeholders make the
+ * ring-buffer mirror of the VirtualAlloc2 documentation. STATUS_CONFLICTING_ADDRESSES: no such placeholder */
+NTSTATUS tt_vm_map_placeholder_view(void *base, size_t size, int fd, uint64_t off, DWORD wp, void *rsec, bool file_backed)
+{
+    vm_change changed_;   /* (when it returns) */
+    uint8_t *a = (uint8_t *)base;
+    size = (size + 0xFFF) & ~(size_t)0xFFF;
+    mem_lock_enter();
+    region_node *n = region_find(a);
+    if (!n || n->r.type != MEM_PRIVATE || !(n->r.flags & 4) || n->r.base != a || n->r.size != size) {
+        mem_lock_leave();
+        return (NTSTATUS)0xC0000018;   /* STATUS_CONFLICTING_ADDRESSES */
+    }
+    int mflags = (wp == 0x08 || wp == 0x80) ? MAP_PRIVATE : MAP_SHARED;
+    if (mmap(a, size, rsec ? PROT_NONE : win_to_prot(wp), mflags | MAP_FIXED, fd, (off_t)off) == MAP_FAILED) {
+        int e = errno;
+        /* MAP_FIXED may have dropped the old mapping: the placeholder's reservation again */
+        mmap(a, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
+        mem_lock_leave();
+        return e == ENOMEM ? (NTSTATUS)0xC0000017 : (NTSTATUS)0xC000000D;   /* STATUS_NO_MEMORY / STATUS_INVALID_PARAMETER */
+    }
+    region_erase(n);
+    if (rsec) register_reserved_locked(a, size, wp, rsec, off, 128);
+    else register_flags_locked(a, size, wp, 0x40000 /* MEM_MAPPED */, a, (uint8_t)((file_backed ? 32 : 0) | 128));
+    mem_lock_leave();
+    return 0;
+}
+/* MEM_PRESERVE_PLACEHOLDER unmap (UnmapViewOfFile2/Ex, NtUnmapViewOfSectionEx): the view containing p, mapped into a
+ * placeholder, becomes that placeholder again. STATUS_CONFLICTING_ADDRESSES for another view (Windows),
+ * STATUS_NOT_MAPPED_VIEW for no view */
+NTSTATUS tt_vm_unmap_view_preserve(const void *p)
+{
+    vm_change changed_;   /* (when it returns) */
+    mem_lock_enter();
+    region_node *hit = p ? region_find(p) : NULL;
+    if (!hit || (hit->r.type != 0x40000 /* MEM_MAPPED */ && hit->r.type != MEM_IMAGE)) { mem_lock_leave(); return (NTSTATUS)0xC0000019; }
+    if (!(hit->r.flags & 128)) { mem_lock_leave(); return (NTSTATUS)0xC0000018; }
+    uint8_t *ab = hit->r.alloc_base;
+    size_t total = 0;
+    for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; n = region_next(n))
+        if ((size_t)(n->r.base + n->r.size - ab) > total) total = (size_t)(n->r.base + n->r.size - ab);
+    if (mmap(ab, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) == MAP_FAILED) {
+        mem_lock_leave();
+        return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY: the view stays */
+    }
+    for (int k = 0; k < nrviews; )
+        if (rviews[k].base == ab) { rsec_put_locked(rviews[k].sec); rviews[k] = rviews[nrviews - 1]; __atomic_store_n(&nrviews, nrviews - 1, __ATOMIC_RELEASE); }
+        else k++;
+    for (region_node *n = region_lower_bound(ab); n && n->r.alloc_base == ab; ) { region_node *nxt = region_next(n); region_erase(n); n = nxt; }
+    region_insert((region){ ab, ab, total, 0, MEM_PRIVATE, 1, MEM_RESERVE, 4 });
+    mem_lock_leave();
+    return 0;
 }
 
 /* a free address for size bytes inside [lo, hi] (not taken: the caller maps there and retries when another
@@ -2009,7 +2076,8 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
         if (n->r.flags & 4) {
             /* Split a placeholder into 2 or 3 independent placeholders */
             uint8_t *ob = n->r.base, *oe = ob + n->r.size;
-            if (a_pg < ob || a_pg + sz > oe || (a_pg == ob && sz == n->r.size)) {
+            if (a_pg + sz > oe) { mem_lock_leave(); return (NTSTATUS)0xC000000D; }   /* past its end: STATUS_INVALID_PARAMETER (Windows) */
+            if (a_pg < ob || (a_pg == ob && sz == n->r.size)) {
                 mem_lock_leave(); return (NTSTATUS)0xC0000018;   /* STATUS_CONFLICTING_ADDRESSES */
             }
             region_erase(n);

@@ -330,7 +330,9 @@ static void test_sysinfo(void)
     int rel = 0xFFFF; DWORD xlen = 0; GetLogicalProcessorInformationEx(RelationAll, NULL, &xlen);
     CHECK(pNtQuerySystemInformationEx(107, &rel, sizeof rel, buf, 8, &ret) == ST_INFO_LENGTH_MISMATCH && ret == xlen);
     CHECK(xlen <= sizeof buf && pNtQuerySystemInformationEx(107, &rel, sizeof rel, buf, sizeof buf, &ret) == 0 && ret == xlen);
-    rel = 99; CHECK(pNtQuerySystemInformationEx(107, &rel, sizeof rel, buf, sizeof buf, &ret) == ST_INVALID_PARAMETER);
+    /* an unknown relationship: STATUS_UNSUCCESSFUL (GetLogicalProcessorInformationEx's ERROR_GEN_FAILURE), no length */
+    ret = 5; rel = 99; CHECK(pNtQuerySystemInformationEx(107, &rel, sizeof rel, buf, sizeof buf, &ret) == (NTSTATUS)0xC0000001 && ret == 0);
+    rel = 7; CHECK(pNtQuerySystemInformationEx(107, &rel, sizeof rel, buf, sizeof buf, &ret) == 0 && ret >= 8 && *(DWORD *)buf == 7);   /* RelationProcessorModule */
     CHECK(pNtQuerySystemInformationEx(107, NULL, 0, buf, sizeof buf, &ret) == ST_INVALID_PARAMETER);
     /* 181: supported architectures, zero-terminated */
     HANDLE self = GetCurrentProcess(); ULONG arch[4] = { 1, 1, 1, 1 };
@@ -363,8 +365,9 @@ static void test_sysinfo(void)
     CHECK(pSetThreadSelectedCpuSets(GetCurrentThread(), NULL, 0));
     CHECK(pGetThreadSelectedCpuSets(GetCurrentThread(), ids, 4, &req) && req == 0);
     ULONG badid = 0x100 + si.dwNumberOfProcessors;
-    CHECK(!pSetThreadSelectedCpuSets(GetCurrentThread(), &badid, 1) && GetLastError() == ERROR_INVALID_PARAMETER);
-    badid = 5; CHECK(!pSetThreadSelectedCpuSets(GetCurrentThread(), &badid, 1) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!pSetThreadSelectedCpuSets(GetCurrentThread(), &badid, 1) && GetLastError() == 813 /* ERROR_CPU_SET_INVALID */);
+    badid = 5; CHECK(!pSetThreadSelectedCpuSets(GetCurrentThread(), &badid, 1) && GetLastError() == 813);
+    CHECK(!pSetProcessDefaultCpuSets(GetCurrentProcess(), &badid, 1) && GetLastError() == 813);
     CHECK(!pSetThreadSelectedCpuSets((HANDLE)0xdead0, &one, 1) && GetLastError() == ERROR_INVALID_HANDLE);
     CHECK(!pGetThreadSelectedCpuSets(GetCurrentThread(), ids, 4, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(pSetProcessDefaultCpuSets(GetCurrentProcess(), &one, 1));
@@ -399,6 +402,11 @@ static void test_sysinfo(void)
     CHECK(pNtPowerInformation(11, NULL, 0, buf, 4) == (NTSTATUS)0xC0000023);
     CHECK(pNtPowerInformation(11, NULL, 0, buf, sizeof buf) == 0 && *(ULONG *)(buf + 24) == 1 && *(ULONG *)(buf + 4) > 0);   /* Number of the 2nd, MaxMhz */
     CHECK(pNtPowerInformation(9999, NULL, 0, buf, sizeof buf) == ST_INVALID_PARAMETER);
+    /* SystemPowerCapabilities: no output buffer or an input buffer is STATUS_INVALID_PARAMETER (Windows 10.0.26100) */
+    CHECK(pNtPowerInformation(4, NULL, 0, NULL, 0) == ST_INVALID_PARAMETER);
+    CHECK(pNtPowerInformation(4, buf, 4, buf, 76) == ST_INVALID_PARAMETER);
+    CHECK(pNtPowerInformation(4, NULL, 0, buf, 4) == (NTSTATUS)0xC0000023);
+    CHECK(pNtPowerInformation(11, buf, 4, buf, sizeof buf) == ST_INVALID_PARAMETER);
 }
 
 /* ---- sections and virtual memory (src/ntdll_vm.cpp) ---- */
@@ -721,6 +729,51 @@ static void test_sections(void)
             if (r == ph) *(char *)r = 1;
             VirtualFree(ph, 0, MEM_RELEASE); VirtualFree((char *)ph + 0x10000, 0, MEM_RELEASE);
         } else CHECK(GetLastError() != 0xdeadbeef && GetLastError() != 0);
+    }
+    /* section views into placeholders (MapViewOfFile3 MEM_REPLACE_PLACEHOLDER), the VirtualAlloc2 documentation's
+     * ring buffer: one section mapped twice into adjacent placeholders. Bug: STATUS_NOT_SUPPORTED, and
+     * UnmapViewOfFile2(MEM_PRESERVE_PLACEHOLDER) ERROR_NOT_SUPPORTED */
+    {
+        BOOL (WINAPI *pUnmapViewOfFile2)(HANDLE, void *, ULONG) = (void *)GetProcAddress(kb, "UnmapViewOfFile2");
+        HANDLE rs = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 0x10000, NULL);
+        BYTE *ph = pVirtualAlloc2(NULL, NULL, 0x20000, MEM_RESERVE | 0x40000, PAGE_NOACCESS, NULL, 0), *hi = ph + 0x10000;
+        MEMORY_BASIC_INFORMATION mi;
+        CHECK(rs && ph && pUnmapViewOfFile2);
+        if (rs && ph && pUnmapViewOfFile2) {
+            SetLastError(0xdeadbeef);   /* splitting past the end: ERROR_INVALID_PARAMETER (was ERROR_INVALID_ADDRESS) */
+            CHECK(!VirtualFree(ph, 0x30000, MEM_RELEASE | 2) && GetLastError() == ERROR_INVALID_PARAMETER);
+            CHECK(VirtualFree(ph, 0x10000, MEM_RELEASE | 2));
+            SetLastError(0xdeadbeef);
+            CHECK(!pMapViewOfFile3(rs, self, NULL, 0, 0x10000, 0x4000, PAGE_READWRITE, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0xdeadbeef);   /* the view must fill the placeholder */
+            CHECK(!pMapViewOfFile3(rs, self, ph, 0, 0x1000, 0x4000, PAGE_READWRITE, NULL, 0) && GetLastError() == ERROR_INVALID_ADDRESS);
+            SetLastError(0xdeadbeef);   /* and replace it explicitly */
+            CHECK(!pMapViewOfFile3(rs, self, ph, 0, 0x10000, 0, PAGE_READWRITE, NULL, 0) && GetLastError() == ERROR_INVALID_ADDRESS);
+            CHECK(pMapViewOfFile3(rs, self, ph, 0, 0x10000, 0x4000, PAGE_READWRITE, NULL, 0) == ph);
+            CHECK(pMapViewOfFile3(rs, NULL, hi, 0, 0x10000, 0x4000, PAGE_READWRITE, NULL, 0) == hi);   /* NULL: this process */
+            CHECK(VirtualQuery(ph, &mi, sizeof mi) && mi.State == MEM_COMMIT && mi.Type == MEM_MAPPED && mi.Protect == PAGE_READWRITE
+                  && mi.AllocationBase == ph && mi.RegionSize == 0x10000);
+            ph[16] = 0x77; hi[17] = 0x78;
+            CHECK(hi[16] == 0x77 && ph[17] == 0x78);   /* the mirror */
+            SetLastError(0xdeadbeef);
+            CHECK(!VirtualFree(ph, 0x10000, MEM_RELEASE | 2) && GetLastError() == ERROR_INVALID_PARAMETER);   /* a view is no allocation */
+            CHECK(pUnmapViewOfFile2(self, ph, 2));
+            CHECK(VirtualQuery(ph, &mi, sizeof mi) && mi.State == MEM_RESERVE && mi.Type == MEM_PRIVATE && mi.AllocationProtect == PAGE_NOACCESS
+                  && mi.AllocationBase == ph && mi.RegionSize == 0x10000);
+            SetLastError(0xdeadbeef);
+            CHECK(!pUnmapViewOfFile2(self, ph, 2) && GetLastError() == ERROR_INVALID_ADDRESS);   /* a placeholder, no view */
+            CHECK(hi[16] == 0x77);   /* the other view stays */
+            CHECK(pMapViewOfFile3(rs, self, ph, 0, 0x10000, 0x4000, PAGE_READWRITE, NULL, 0) == ph && ph[17] == 0x78);   /* again */
+            CHECK(pNtUnmapViewOfSectionEx(self, ph + 0x100, 2) == 0);   /* any address in the view */
+            CHECK(pUnmapViewOfFile2(self, hi, 0));   /* a plain unmap frees the placeholder's range */
+            CHECK(VirtualQuery(hi, &mi, sizeof mi) && mi.State == MEM_FREE);
+            CHECK(VirtualFree(ph, 0, MEM_RELEASE));
+            BYTE *v = MapViewOfFile(rs, FILE_MAP_WRITE, 0, 0, 0);
+            SetLastError(0xdeadbeef);   /* an ordinary view has no placeholder to keep */
+            CHECK(v && !pUnmapViewOfFile2(self, v, 2) && GetLastError() == ERROR_INVALID_ADDRESS && v[16] == 0x77);
+            if (v) UnmapViewOfFile(v);
+        }
+        if (rs) CloseHandle(rs);
     }
     /* NtAllocateVirtualMemoryEx / VirtualAlloc2: range and alignment */
     void *a = NULL; SIZE_T as = 0x5000;

@@ -3317,19 +3317,44 @@ static bool file_exists_ci(const char *dir, const char *name, char *out, size_t 
     return found;
 }
 
-/* AddDllDirectory / SetDllDirectory: searched right after the application directory */
+/* AddDllDirectory's and SetDllDirectory's directories (host paths, loader lock): searched right after the application
+ * directory (search_dll), AddDllDirectory's newest first, then SetDllDirectory's (Windows; Wine's module tests) */
 static char *user_dll_dirs[32];
+static unsigned user_dll_seq[32], user_dll_next = 1;   /* when each was added */
+static char *set_dll_dir;
+/* the slot of the newest directory added before seq `below` (UINT_MAX: any), -1 when there is none */
+static int user_dll_newest(unsigned below)
+{
+    int best = -1;
+    for (int i = 0; i < 32; i++)
+        if (user_dll_dirs[i] && user_dll_seq[i] < below && (best < 0 || user_dll_seq[i] > user_dll_seq[best])) best = i;
+    return best;
+}
+DWORD tt_default_dll_dirs(void);   /* kernel32_ext.cpp: SetDefaultDllDirectories' flags */
+void tt_dll_dir_set(const char *unix_dir)   /* NULL: none */
+{
+    char *d = unix_dir ? strdup(unix_dir) : nullptr;
+    tt::ScopedLock l(tt_loader_lock);
+    free(set_dll_dir);
+    set_dll_dir = d;
+}
 void *tt_dll_dir_add(const char *unix_dir)
 {
     tt::ScopedLock l(tt_loader_lock);
-    for (int i = 0; i < 32; i++) if (!user_dll_dirs[i]) { user_dll_dirs[i] = strdup(unix_dir); return &user_dll_dirs[i]; }
+    for (int i = 0; i < 32; i++)
+        if (!user_dll_dirs[i]) {
+            if (!(user_dll_dirs[i] = strdup(unix_dir))) return NULL;
+            user_dll_seq[i] = user_dll_next++;
+            return &user_dll_dirs[i];
+        }
     return NULL;
 }
 bool tt_dll_dir_remove(void *cookie)
 {
     tt::ScopedLock l(tt_loader_lock);
     char **slot = (char **)cookie;
-    if (slot < user_dll_dirs || slot >= user_dll_dirs + 32 || !*slot) return false;
+    uintptr_t off = (uintptr_t)cookie - (uintptr_t)user_dll_dirs;   /* a cookie of ours: a slot, not a pointer into one */
+    if (off >= sizeof user_dll_dirs || off % sizeof *user_dll_dirs || !*slot) return false;
     free(*slot); *slot = NULL;
     return true;
 }
@@ -3337,7 +3362,7 @@ std::vector<std::string> tt_dll_dirs_copy(void)
 {
     tt::ScopedLock l(tt_loader_lock);
     std::vector<std::string> out;
-    for (int i = 0; i < 32; i++) if (user_dll_dirs[i]) out.emplace_back(user_dll_dirs[i]);
+    for (int i = user_dll_newest(~0u); i >= 0; i = user_dll_newest(user_dll_seq[i])) out.emplace_back(user_dll_dirs[i]);
     return out;
 }
 
@@ -3485,15 +3510,21 @@ bool tt_loader::search_dll(const char *name, char *out, size_t outsz, bool syste
     if (!strchr(fname, '.')) strncat(fname, ".dll", sizeof fname - strlen(fname) - 1);
     DWORD lf = load_flags & 0x1f00;
     if (lf & 0x1000) lf |= 0xe00;
-    bool app_dir = lf ? (lf & 0x200) : !(load_flags & 8), user_dirs = !lf || (lf & 0x400), sys_dirs = !lf || (lf & 0x800);
-    if (system) app_dir = user_dirs = false, sys_dirs = true;
+    /* AddDllDirectory's directories only with USER_DIRS, from the flags or SetDefaultDllDirectories; SetDllDirectory's
+     * also in the standard search (Windows; bug: a plain LoadLibrary searched AddDllDirectory's too) */
+    bool app_dir = lf ? (lf & 0x200) : !(load_flags & 8), user_dirs = lf ? (lf & 0x400) : (tt_default_dll_dirs() & 0x1400),
+         set_dir = !lf || user_dirs, sys_dirs = !lf || (lf & 0x800);
+    if (system) app_dir = user_dirs = set_dir = false, sys_dirs = true;
     if (!system && load_dir && file_exists_ci(load_dir, fname, out, outsz)) return true;
     if (tt_main_module && tt_main_module->unix_path && app_dir) {
         char dir[4096]; snprintf(dir, sizeof dir, "%s", tt_main_module->unix_path);
         char *sl = strrchr(dir, '/'); if (sl) *sl = 0;
         if (file_exists_ci(dir, fname, out, outsz)) return true;
     }
-    if (user_dirs) for (char *d : user_dll_dirs) if (d && file_exists_ci(d, fname, out, outsz)) return true;
+    if (user_dirs)
+        for (int i = user_dll_newest(~0u); i >= 0; i = user_dll_newest(user_dll_seq[i]))
+            if (file_exists_ci(user_dll_dirs[i], fname, out, outsz)) return true;
+    if (set_dir && set_dll_dir && file_exists_ci(set_dll_dir, fname, out, outsz)) return true;
     if (!sys_dirs) return false;
     if (tt_dll_path) {
         char *copy = strdup(tt_dll_path), *save = NULL;
@@ -3782,6 +3813,10 @@ tt_module *tt_load_library(const char *name, DWORD *err)
 {
     DWORD dummy; if (!err) err = &dummy;
     if (!name) { *err = ERROR_MOD_NOT_FOUND; return NULL; }
+    /* LoadLibraryEx's DONT_RESOLVE_DLL_REFERENCES (1) and REQUIRE_SIGNED_TARGET (0x80): this DLL only, not the DLLs it
+     * imports (the caller, u8_LoadLibrary, restores load_flags) */
+    const bool no_resolve = load_flags & 1, require_signed = load_flags & 0x80;
+    load_flags &= ~0x81u;
     /* Windows 10/11 API-Set redirection: api-ms-win-* / ext-ms-win-* resolve directly to their real
      * host DLL (e.g. ucrtbase.dll, kernelbase.dll, combase.dll, sechost.dll, user32.dll) so callers and
      * manual PE EAT walkers receive a real populated PE module (and app-local native ucrtbase.dll wins). */
@@ -3825,6 +3860,11 @@ tt_module *tt_load_library(const char *name, DWORD *err)
         bool sys_path = false;
         if (by_path) {
             char *up = (name[0] == '/') ? strdup(name) : tt_win_to_unix(name);
+            /* a file name without an extension gets ".dll", by path too (Windows; a trailing dot keeps it bare). The
+             * program's name decides: the path conversion drops a trailing dot */
+            const char *bn = name;
+            for (const char *q = name; *q; q++) if (*q == '\\' || *q == '/') bn = q + 1;
+            if (up && !strchr(bn, '.')) { char *x = (char *)realloc(up, strlen(up) + 5); if (x) strcat(up = x, ".dll"); }
             sys_path = up && in_system_dir(up);
             if (up && access(up, R_OK) == 0) { snprintf(path, sizeof path, "%s", up); have_file = true; }
             if (have_file && !TT_64) wow64_dll_redirect(path, sizeof path);
@@ -3940,18 +3980,32 @@ tt_module *tt_load_library(const char *name, DWORD *err)
              * wipe its header later, review 76 F1), its entry point is not the program's start (bug: LoadLibrary ran the
              * program, whose exit ended the caller), and its imports and TLS are left alone (review 76 F2: no dependency
              * loads or DllMains, no TLS callbacks or slot, a missing import does not fail the load) */
-            m->exe_as_library = !(nt_headers(m->base)->FileHeader.Characteristics & 0x2000 /* IMAGE_FILE_DLL */) || coreclr_il_image(m);
+            const IMAGE_NT_HEADERS_N *nth = nt_headers(m->base);
+            /* DONT_RESOLVE_DLL_REFERENCES: no imports, TLS or DllMain, also not when it is loaded again later (Windows) */
+            m->exe_as_library = !(nth->FileHeader.Characteristics & 0x2000 /* IMAGE_FILE_DLL */) || coreclr_il_image(m) || no_resolve;
             if (m->exe_as_library) m->entry = NULL;
             module_link(m);
             bool skip_imports = m->exe_as_library || steam_redirect(m, path);   /* Proton's lsteamclient bridge for the Windows Steam client */
-            DWORD ierr = ERROR_MOD_NOT_FOUND;
+            DWORD ierr = ERROR_MOD_NOT_FOUND, pre = 0;
             /* the TLS directory only where it will be used (review 116 F5): a program loaded as a library and the
              * redirected Steam client never register theirs, and Windows does not look at it for them either */
             if (!skip_imports && !tls_dir_ok(m->base, m->size, pe_dir(m->base, DIR_TLS))) {
                 tt_log("%s: TLS directory outside the image\n", m->name);
-                ierr = 193;   /* ERROR_BAD_EXE_FORMAT */
+                pre = 193;   /* ERROR_BAD_EXE_FORMAT */
             }
-            if (ierr == 193 || (!skip_imports && !resolve_imports(m, &ierr))) {
+            /* FORCE_INTEGRITY or LOAD_LIBRARY_REQUIRE_SIGNED_TARGET on an image without a certificate:
+             * ERROR_INVALID_IMAGE_HASH (Windows; a signed one loads, its signature is not verified here) */
+            if (((nth->OptionalHeader.DllCharacteristics & 0x80) || require_signed) && !pe_dir(m->base, 4 /* SECURITY */)->Size) {
+                tt_log("%s: an image that must be signed has no certificate\n", m->name);
+                pre = 577;
+            }
+            /* a subsystem newer than Windows 10 (not for DONT_RESOLVE_DLL_REFERENCES, as on Windows) */
+            if (!no_resolve && nth->OptionalHeader.MajorSubsystemVersion > 10) {
+                tt_log("%s: subsystem version %u is newer than this Windows\n", m->name, nth->OptionalHeader.MajorSubsystemVersion);
+                pre = 193;
+            }
+            if (pre) ierr = pre;
+            if (pre || (!skip_imports && !resolve_imports(m, &ierr))) {
                 extern void tt_share_image_remove(const void *key);
                 tt_share_image_remove(m->base);   /* the file is free again */
                 module_unlink(m);

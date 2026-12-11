@@ -255,17 +255,37 @@ static WINAPI DWORD tt_GetProcessIdOfThread(HANDLE h)
     if (tt_nt_query_info_thread_internal(h, 0, &tbi, sizeof tbi, nullptr) < 0) { tt_set_last_error(ERROR_INVALID_HANDLE_); return 0; }
     return (DWORD)tbi.pid;
 }
+/* the system directory of a guest machine, named also when this system has none of its programs (Windows):
+ * i386 SysWOW64, ARMNT SysArm32, IMAGE_FILE_MACHINE_TARGET_HOST (1) the native system32; anything else (the native
+ * machine too) is ERROR_BAD_ARGUMENTS. Returns the length, or the size needed with the NUL when buf is too small. */
+static UINT wow64_dir2(WCHAR dir[MAX_PATH], WORD machine)
+{
+    const char *tail = machine == 0x14C ? "\\SysWOW64" : machine == 0x1C4 ? "\\SysArm32" : machine == 1 ? "\\system32" : nullptr;
+    if (!tail) { tt_set_last_error(160 /* ERROR_BAD_ARGUMENTS */); return 0; }
+    typedef UINT (WINAPI *gwd_t)(WCHAR *, UINT);
+    UINT len = api<gwd_t>("kernel32", "GetSystemWindowsDirectoryW")(dir, MAX_PATH);
+    if (!len || len + 10 >= MAX_PATH) return 0;
+    for (const char *t = tail; *t; t++) dir[len++] = (WCHAR)*t;
+    dir[len] = 0;
+    return len;
+}
 static WINAPI UINT tt_GetSystemWow64Directory2W(WCHAR *buf, UINT n, WORD machine)
 {
-    if (machine != 0x14C /* IMAGE_FILE_MACHINE_I386 */) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }   /* no ARM guests */
-    typedef UINT (WINAPI *gsw_t)(WCHAR *, UINT);
-    return api<gsw_t>("kernel32", "GetSystemWow64DirectoryW")(buf, n);
+    WCHAR dir[MAX_PATH];
+    UINT len = wow64_dir2(dir, machine);
+    if (!len) return 0;
+    if (!buf || n <= len) return len + 1;
+    memcpy(buf, dir, (len + 1) * sizeof(WCHAR));
+    return len;
 }
 static WINAPI UINT tt_GetSystemWow64Directory2A(char *buf, UINT n, WORD machine)
 {
-    if (machine != 0x14C) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
-    typedef UINT (WINAPI *gsw_t)(char *, UINT);
-    return api<gsw_t>("kernel32", "GetSystemWow64DirectoryA")(buf, n);
+    WCHAR dir[MAX_PATH];
+    UINT len = wow64_dir2(dir, machine);   /* ASCII: the Windows directory is C:\windows */
+    if (!len) return 0;
+    if (!buf || n <= len) return len + 1;
+    for (UINT i = 0; i <= len; i++) buf[i] = (char)dir[i];
+    return len;
 }
 static WINAPI BOOL tt_SetSystemTime(const void *st)
 {
@@ -297,7 +317,8 @@ static WINAPI LONG tt_RtlUnicodeToMultiByteSize(ULONG *bytes, const WCHAR *src, 
 }
 static WINAPI LONG tt_LdrDisableThreadCalloutsForDll(HMODULE m)
 {
-    if (!tt::with_module_by_addr(m, [](tt_module *mod) { return mod != nullptr; }))
+    /* a module's base only, as DisableThreadLibraryCalls */
+    if (!tt::with_module_by_addr(m, [m](tt_module *mod) { return mod && mod->base == (uint8_t *)m; }))
         return (LONG)0xC0000135;          /* STATUS_DLL_NOT_FOUND */
     api<BOOL (WINAPI *)(HMODULE)>("kernel32", "DisableThreadLibraryCalls")(m);
     return 0;

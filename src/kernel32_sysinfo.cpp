@@ -20,6 +20,8 @@ static void system_info(SYSTEM_INFO *si, bool native)
     si->dwPageSize = 4096;
     si->lpMinimumApplicationAddress = (void *)0x10000;
     si->lpMaximumApplicationAddress = (void *)tt_max_app_address();
+    /* GetNativeSystemInfo in a 32-bit process: the 64-bit system's 0x7FFFFFFEFFFF cut to 32 bits (Windows WOW64) */
+    if (native && !TT_64) si->lpMaximumApplicationAddress = (void *)(uintptr_t)0xFFFEFFFFu;
     int n = tt_ncpus();
     int bits = 8 * (int)sizeof(ULONG_PTR);
     si->dwActiveProcessorMask = n >= bits ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
@@ -266,8 +268,9 @@ static WINAPI BOOL tt_GetUserNameW(LPWSTR b, DWORD *n)
  * layout from these records, so the relation filter and the record layouts matter. */
 namespace {
 struct topo_cache { int level, type; DWORD size, line, ways; uint64_t mask; };
-struct topo { int n = 0; std::vector<int> ids; std::vector<uint64_t> cores, packages, nodes; std::vector<bool> smt; std::vector<BYTE> eff;
+struct topo { int n = 0; std::vector<int> ids; std::vector<uint64_t> cores, modules, packages, nodes; std::vector<bool> smt; std::vector<BYTE> eff;
               std::vector<topo_cache> caches; topo *full = nullptr; };   /* ids: Linux CPU of each index; eff: EfficiencyClass per core;
+                                                                       modules: cores sharing an L2 cluster (RelationProcessorModule);
                                                                        full: the same CPUs with cores, caches, packages and nodes */
 }
 static int read_int_file(const char *path, int def)
@@ -373,6 +376,13 @@ static topo *topo_detail(const std::vector<int> &ids)
         found = false;
         for (auto &k : pkg_keys) if (k.first == pkg) { k.second |= bit(i); found = true; }
         if (!found) pkg_keys.push_back({ pkg, bit(i) });
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/topology/cluster_cpus_list", ids[i]);
+        if (read_str_file(p, buf, sizeof buf)) {   /* Linux 5.16+; else each core is its own module (below) */
+            uint64_t m = mask_of_list(buf) | bit(i);
+            bool dup = false;
+            for (uint64_t x : nt->modules) dup |= x == m;
+            if (!dup) nt->modules.push_back(m);
+        }
         for (int c = 0; c < 8; c++) {
             char base[160], v[64];
             snprintf(base, sizeof base, "/sys/devices/system/cpu/cpu%d/cache/index%d/", ids[i], c);
@@ -438,6 +448,7 @@ static topo *topo_detail(const std::vector<int> &ids)
         nt->eff.push_back(rank);
     }
     for (auto &k : pkg_keys) nt->packages.push_back(k.second);
+    if (nt->modules.empty()) nt->modules = nt->cores;
     for (int nn = 0; nn < 64; nn++) {
         char p[96]; snprintf(p, sizeof p, "/sys/devices/system/node/node%d/cpulist", nn);
         if (!read_str_file(p, buf, sizeof buf)) continue;
@@ -474,6 +485,11 @@ static WINAPI BOOL tt_GetLogicalProcessorInformation(void *buf, DWORD *len)
 static WINAPI BOOL tt_GetLogicalProcessorInformationEx(int rel, void *buf, DWORD *len)
 {
     if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if ((unsigned)rel > 7 && rel != 0xFFFF) {   /* past RelationProcessorModule: ERROR_GEN_FAILURE, an empty length (32-bit: kept) */
+        if (TT_64) *len = 0;
+        tt_set_last_error(31 /* ERROR_GEN_FAILURE */);
+        return FALSE;
+    }
     const topo &t = get_topo_full();
     const DWORD ga = TT_64 ? 16 : 12;                          /* sizeof(GROUP_AFFINITY) */
     const DWORD proc_sz = 32 + ga, cache_sz = 40 + ga, group_sz = 32 + (TT_64 ? 48 : 44);
@@ -487,6 +503,11 @@ static WINAPI BOOL tt_GetLogicalProcessorInformationEx(int rel, void *buf, DWORD
         out[o + 9] = t.eff[i];                                                        /* EfficiencyClass */
         *(WORD *)&out[o + 30] = 1;                                                    /* GroupCount */
         put_group_affinity(o + 32, t.cores[i]);
+    }
+    if (rel == 7) for (auto m : t.modules) {                                        /* RelationProcessorModule (not in RelationAll) */
+        size_t o = add(7, proc_sz);
+        *(WORD *)&out[o + 30] = 1;
+        put_group_affinity(o + 32, m);
     }
     if (all || rel == 1 || rel == 6) for (size_t i = 0; i < t.nodes.size(); i++) {  /* RelationNumaNode(Ex): NUMA_NODE_RELATIONSHIP */
         size_t o = add((DWORD)(rel == 6 ? 6 : 1), proc_sz);
@@ -512,7 +533,6 @@ static WINAPI BOOL tt_GetLogicalProcessorInformationEx(int rel, void *buf, DWORD
         out[o + 32] = (BYTE)t.n; out[o + 33] = (BYTE)t.n;                             /* Maximum/ActiveProcessorCount */
         *(ULONG_PTR *)&out[o + 32 + 40] = (ULONG_PTR)(t.n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << t.n) - 1);
     }
-    if (!all && rel != 0 && rel != 1 && rel != 2 && rel != 3 && rel != 4 && rel != 5 && rel != 6 && rel != 7) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD need = (DWORD)out.size();
     if (!buf || *len < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     memcpy(buf, out.data(), need);
@@ -711,7 +731,15 @@ static WINAPI BOOL tt_QueryIdleProcessorCycleTimeEx(USHORT group, ULONG *len, UL
     if (group) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return idle_cycles(len, times);
 }
-static WINAPI BOOL tt_SetThreadExecutionState(DWORD s) { extern void tt_wl_idle_inhibit(bool on); tt_wl_idle_inhibit((s & 0x3) != 0 && (s & 0x80000000)); return TRUE; }
+/* the thread's previous EXECUTION_STATE (NtSetThreadExecutionState keeps it); 0 and ERROR_INVALID_PARAMETER for bad flags */
+static WINAPI DWORD tt_SetThreadExecutionState(DWORD s)
+{
+    typedef LONG (WINAPI *set_t)(ULONG, ULONG *);
+    static void *slot;
+    ULONG prev = 0;
+    if (((set_t)tt_cached_builtin(&slot, "ntdll", "NtSetThreadExecutionState"))(s, &prev)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    return prev;
+}
 
 TT_EXPORTS("kernel32", k32misc_sysinfo, TT_X(QueryIdleProcessorCycleTime), TT_X(QueryIdleProcessorCycleTimeEx), TT_X(GetSystemInfo), TT_X(GetNativeSystemInfo), TT_X(GetSystemTimeAdjustment),
     TT_X(IsProcessorFeaturePresent), TT_X(GetVersionExA), TT_X(GetVersionExW), TT_X(RtlGetVersion), TT_X(GetVersion), TT_X(VerifyVersionInfoW),

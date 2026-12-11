@@ -833,7 +833,9 @@ static void test_etw(void)
     h = 1;
     CHECK(ProcessTrace(&h, 1, NULL, NULL) == ERROR_INVALID_HANDLE);
     CHECK(ProcessTrace(NULL, 1, NULL, NULL) == ERROR_INVALID_PARAMETER);
-    CHECK(ProcessTrace(&h, 0, NULL, NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(ProcessTrace(&h, 0, NULL, NULL) == ERROR_BAD_LENGTH);   /* HandleCount: documented, before the array */
+    CHECK(ProcessTrace(NULL, 0, NULL, NULL) == ERROR_BAD_LENGTH);
+    CHECK(ProcessTrace(&h, 65, NULL, NULL) == ERROR_BAD_LENGTH);
     CHECK(CloseTrace(1) == ERROR_INVALID_HANDLE);
     CHECK(CloseTrace(INVALID_PROCESSTRACE_HANDLE) == ERROR_INVALID_HANDLE);
     ULONG v = 0;

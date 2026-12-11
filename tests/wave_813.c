@@ -102,6 +102,9 @@ static void test_com(void)
     CHECK(pCoGetMalloc(0, &m) == E_INVALIDARG && !m && pCoGetMalloc(2, NULL) == E_INVALIDARG);
     CHECK(pCoGetMalloc(1, &m) == S_OK && m && pCoGetMalloc(1, NULL) == E_INVALIDARG);
     pCoUninitialize();
+    PROC("ole32.dll", CoInitialize);
+    CHECK(pCoInitialize((void *)1) == S_OK);   /* the reserved pointer (an IMalloc once) is ignored */
+    pCoUninitialize();
 }
 
 /* ---- loader */
@@ -129,6 +132,13 @@ static void test_loader(void)
     ReleaseActCtx(h);
     h = actctx("\r\n <assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\"></assembly>\r\n ");   /* padding */
     CHECK(h != INVALID_HANDLE_VALUE);
+    ReleaseActCtx(h);
+    /* padding before an XML declaration: the trimmed text is kept, later queries parse it again */
+    h = actctx("\r\n <?xml version=\"1.0\"?><assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\"><trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\">"
+               "<security><requestedPrivileges><requestedExecutionLevel level=\"requireAdministrator\"/></requestedPrivileges></security></trustInfo></assembly>\r\n ");
+    ACTIVATION_CONTEXT_RUN_LEVEL_INFORMATION rl = { 0 };
+    CHECK(h != INVALID_HANDLE_VALUE && QueryActCtxW(0, h, NULL, RunlevelInformationInActivationContext, &rl, sizeof rl, NULL)
+          && rl.RunLevel == ACTCTX_RUN_LEVEL_REQUIRE_ADMIN);
     ReleaseActCtx(h);
     PROC("kernel32.dll", AddDllDirectory); PROC("kernel32.dll", RemoveDllDirectory);
     CHECK_ERR(pAddDllDirectory(L""), NULL, ERROR_INVALID_PARAMETER);
@@ -193,6 +203,9 @@ static void test_ntlm(void)
     char *user = NULL, who[256]; ULONG wn = sizeof who;
     PROC("secur32.dll", GetUserNameExA);
     CHECK(qcred(&cred, 1 /* NAMES */, &user) == 0 && user && pGetUserNameExA(NameSamCompatible, who, &wn) && !strcmp(user, who) && strchr(user, '\\'));
+    freebuf(user);
+    SetLastError(0xdeadbeef);
+    CHECK(qcred(&cred, 1, &user) == 0 && GetLastError() == 0xdeadbeef);   /* the name's size query leaves no ERROR_MORE_DATA */
     freebuf(user);
     secbuf sb = { sizeof small, 2 /* TOKEN */, small }; secdesc sd = { 0, 1, &sb };
     CHECK(init(&cred, NULL, NULL, 0x800, 0, 0x10, NULL, 0, &ctx, &sd, &attr, &exp) == (LONG)0x80090300 /* SEC_E_INSUFFICIENT_MEMORY */);

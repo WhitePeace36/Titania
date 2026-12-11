@@ -1623,15 +1623,19 @@ static WINAPI BOOLEAN tt_EventProviderEnabled(ULONGLONG h, UCHAR level, ULONGLON
  * total size followed by NUL-terminated UTF-8 provider name. */
 static WINAPI ULONG tt_EventSetInformation(ULONGLONG h, int cls, void *info, ULONG len)
 {
+    /* the information is checked before the handle (Windows 10.0.26100: short traits on handle 0 are ERROR_INVALID_PARAMETER) */
+    uint16_t size = 0;
+    if (cls == 2) {
+        if (!info || len < sizeof size) return ERROR_INVALID_PARAMETER;
+        memcpy(&size, info, sizeof size);
+        if (size < sizeof size || size > len) return ERROR_INVALID_PARAMETER;
+    }
+    if (cls == 3 && (!info || len < sizeof(BOOLEAN))) return ERROR_INVALID_PARAMETER;
     uint32_t idx = 0, tag = 0;
     if (!reg_valid_fast(h, &idx, &tag)) return ERROR_INVALID_HANDLE;
     switch (cls) {
     case 0: return ERROR_SUCCESS;
     case 2: {
-        if (!info || len < sizeof(uint16_t)) return ERROR_INVALID_PARAMETER;
-        uint16_t size;
-        memcpy(&size, info, sizeof size);
-        if (size < sizeof size || size > len) return ERROR_INVALID_PARAMETER;
         const char *ns = (const char *)info + sizeof size;
         size_t max_n = size - sizeof size, n = 0;
         while (n < max_n && ns[n]) n++;
@@ -1640,7 +1644,7 @@ static WINAPI ULONG tt_EventSetInformation(ULONGLONG h, int cls, void *info, ULO
         providers[idx].name.assign(ns, n);
         return ERROR_SUCCESS;
     }
-    case 3: return info && len >= sizeof(BOOLEAN) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
+    case 3: return ERROR_SUCCESS;
     default: return ERROR_NOT_SUPPORTED;
     }
 }
@@ -2011,7 +2015,8 @@ static WINAPI ULONG64 tt_OpenTraceA(etw_trace_logfile *lf) { return open_trace_i
 
 static WINAPI ULONG tt_ProcessTrace(ULONG64 *handles, ULONG count, const etw_filetime *start, const etw_filetime *end)
 {
-    if (!handles || !count || count > MAX_CONSUMERS) return ERROR_INVALID_PARAMETER;
+    if (!count || count > MAX_CONSUMERS) return ERROR_BAD_LENGTH;   /* documented; checked before the array */
+    if (!handles) return ERROR_INVALID_PARAMETER;
     ULONG64 hcopy[MAX_CONSUMERS];
     memcpy(hcopy, handles, count * sizeof(ULONG64));
     LONGLONG ts_start = 0, ts_end = 0;

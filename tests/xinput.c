@@ -193,7 +193,7 @@ int main(int argc, char **argv) {
                       "xinput1_3 #100 XInputGetStateEx in-image EAT (%p, %p, %p)", (void *)x13_100, (void *)x13_ex, (void *)eat13_100);
             }
             SetLastError(0xdeadbeef);
-            CHECK(!GetProcAddress(x13, MAKEINTRESOURCEA(9)) && GetLastError() == ERROR_PROC_NOT_FOUND, "xinput1_3 has no #9 (%lu)", GetLastError());
+            CHECK(!GetProcAddress(x13, MAKEINTRESOURCEA(9)) && GetLastError() == ERROR_INVALID_ORDINAL, "xinput1_3 has no #9 (%lu)", GetLastError());
             CHECK(!GetProcAddress(x13, MAKEINTRESOURCEA(10)), "xinput1_3 has no #10");
         }
         static const int ords14[] = { 2, 3, 4, 5, 7, 8 };
@@ -202,7 +202,7 @@ int main(int argc, char **argv) {
             CHECK(byord && byord == byname, "xinput1_4 #%d is %s", ords14[k], names[ords14[k]]);
         }
         SetLastError(0xdeadbeef);
-        CHECK(!GetProcAddress(xi, MAKEINTRESOURCEA(6)) && GetLastError() == ERROR_PROC_NOT_FOUND, "xinput1_4 has no #6 (%lu)", GetLastError());
+        CHECK(!GetProcAddress(xi, MAKEINTRESOURCEA(6)) && GetLastError() == ERROR_INVALID_ORDINAL, "xinput1_4 has no #6 (%lu)", GetLastError());
         CHECK(!GetProcAddress(xi, "XInputGetDSoundAudioDeviceGuids"), "xinput1_4 has no XInputGetDSoundAudioDeviceGuids");
         CHECK(GetProcAddress(xi, MAKEINTRESOURCEA(10)) == GetProcAddress(xi, "XInputGetAudioDeviceIds") && GetProcAddress(xi, MAKEINTRESOURCEA(10)),
               "xinput1_4 #10 XInputGetAudioDeviceIds");
