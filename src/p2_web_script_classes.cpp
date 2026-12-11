@@ -5894,22 +5894,22 @@ struct ScriptRuntimeState {
     std::vector<VbsClassDef> vbs_classes;
     IVariantChangeType_ *vct = nullptr; /* non-owning, guarded by mu + try_addref_atomic(vct_refs) */
     LONG *vct_refs = nullptr;
-    ComBox<ScriptDispatchObj> obj_proto, arr_proto, fn_proto, str_proto, num_proto, bool_proto, err_proto, date_proto, regexp_proto;
+    ComBox<ScriptDispatchObj> obj_proto, arr_proto, fn_proto, str_proto, num_proto, bool_proto, err_proto, date_proto, regexp_proto, enum_proto;
 
     ~ScriptRuntimeState()
     {
         ComBox<IActiveScriptSite_> s;
         std::vector<ScriptNamedItem> items;
-        ComBox<ScriptDispatchObj> p0, p1, p2, p3, p4, p5, p6, p7, p8;
+        ComBox<ScriptDispatchObj> p0, p1, p2, p3, p4, p5, p6, p7, p8, p9;
         s.swap(site);
         items.swap(named_items);
         p0.swap(obj_proto); p1.swap(arr_proto); p2.swap(fn_proto);
         p3.swap(str_proto); p4.swap(num_proto); p5.swap(bool_proto);
-        p6.swap(err_proto); p7.swap(date_proto); p8.swap(regexp_proto);
+        p6.swap(err_proto); p7.swap(date_proto); p8.swap(regexp_proto); p9.swap(enum_proto);
         s.reset();
         items.clear();
         p0.reset(); p1.reset(); p2.reset(); p3.reset(); p4.reset();
-        p5.reset(); p6.reset(); p7.reset(); p8.reset();
+        p5.reset(); p6.reset(); p7.reset(); p8.reset(); p9.reset();
         pthread_mutex_destroy(&mu);
     }
 };
@@ -6019,7 +6019,8 @@ enum JsBuiltinId {
     JSB_MATH_MAX, JSB_MATH_MIN, JSB_MATH_ABS, JSB_MATH_FLOOR, JSB_MATH_CEIL, JSB_MATH_ROUND,
     JSB_MATH_POW, JSB_MATH_SQRT, JSB_MATH_SIN, JSB_MATH_COS, JSB_MATH_TAN,
     JSB_MATH_ASIN, JSB_MATH_ACOS, JSB_MATH_ATAN, JSB_MATH_ATAN2, JSB_MATH_EXP, JSB_MATH_LOG, JSB_MATH_RANDOM,
-    JSB_OBJ_CTOR, JSB_ARR_CTOR, JSB_STR_CTOR, JSB_NUM_CTOR, JSB_BOOL_CTOR, JSB_ERR_CTOR, JSB_DATE_CTOR, JSB_FN_CTOR,
+    JSB_OBJ_CTOR, JSB_ARR_CTOR, JSB_STR_CTOR, JSB_NUM_CTOR, JSB_BOOL_CTOR, JSB_ERR_CTOR, JSB_DATE_CTOR, JSB_FN_CTOR, JSB_ENUM_CTOR,
+    JSB_ENUM_ATEND, JSB_ENUM_ITEM, JSB_ENUM_MOVENEXT, JSB_ENUM_MOVEFIRST,
     JSB_OBJ_TOSTRING, JSB_OBJ_VALUEOF, JSB_OBJ_TOLOCALESTR, JSB_OBJ_HASOWNPROP, JSB_OBJ_ISPROTOOF, JSB_OBJ_PROPISENUM,
     JSB_FN_CALL, JSB_FN_APPLY, JSB_FN_TOSTRING,
     JSB_ARR_PUSH, JSB_ARR_POP, JSB_ARR_SHIFT, JSB_ARR_UNSHIFT, JSB_ARR_JOIN, JSB_ARR_TOSTRING,
@@ -6126,17 +6127,23 @@ class ScriptDispatchObj final : public IDispatchEx_ {
     VarBox prim_val_;
     ComBox<ScriptDispatchObj> eval_scope_;
     ComBox<ScriptDispatchObj> closure_scope_;
+    ComBox<IEnumVARIANT_> enum_var_;
+    VarBox enum_cur_;
+    bool enum_at_end_ = true;
 
     ~ScriptDispatchObj()
     {
         std::vector<Prop> trash;
         ComBox<ScriptDispatchObj> tp, te, tc;
-        VarBox pv;
+        ComBox<IEnumVARIANT_> tev;
+        VarBox pv, ecv;
         trash.swap(props_);
         tp.swap(proto_);
         te.swap(eval_scope_);
         tc.swap(closure_scope_);
+        tev.swap(enum_var_);
         pv.swap(prim_val_);
+        ecv.swap(enum_cur_);
         pthread_mutex_destroy(&mu_);
     }
 
@@ -6171,6 +6178,68 @@ class ScriptDispatchObj final : public IDispatchEx_ {
 public:
     explicit ScriptDispatchObj(std::shared_ptr<ScriptRuntimeState> st = {}, std::u16string kind = u"Object")
         : state_(std::move(st)), kind_(std::move(kind)) {}
+
+    void enum_step_next(bool do_reset)
+    {
+        ComBox<IEnumVARIANT_> ev;
+        pthread_mutex_lock(&mu_);
+        ev = enum_var_;
+        pthread_mutex_unlock(&mu_);
+        if (!ev || !ev->ptr || !probe_com_vtable(ev->ptr, 7)) {
+            VarBox drop;
+            pthread_mutex_lock(&mu_);
+            drop.swap(enum_cur_);
+            enum_at_end_ = true;
+            pthread_mutex_unlock(&mu_);
+            return;
+        }
+        if (do_reset) (void)ev->ptr->Reset();
+        VARIANT nv;
+        tt_VariantInit(&nv);
+        ULONG fetched = 0;
+        HRESULT hr = ev->ptr->Next(1, &nv, &fetched);
+        bool at_end = (hr != S_OK || fetched == 0);
+        VarBox next_v;
+        if (at_end) {
+            tt_VariantClear(&nv);
+        } else {
+            next_v = adopt_var(nv);
+        }
+        VarBox drop;
+        pthread_mutex_lock(&mu_);
+        drop.swap(enum_cur_);
+        enum_cur_ = std::move(next_v);
+        enum_at_end_ = at_end;
+        pthread_mutex_unlock(&mu_);
+    }
+    void enum_init(IEnumVARIANT_ *ev)
+    {
+        ComBox<IEnumVARIANT_> old;
+        pthread_mutex_lock(&mu_);
+        old.swap(enum_var_);
+        if (ev) enum_var_ = adopt_com(ev);
+        enum_at_end_ = !ev;
+        pthread_mutex_unlock(&mu_);
+        if (ev) enum_step_next(false);
+    }
+    bool enum_at_end()
+    {
+        pthread_mutex_lock(&mu_);
+        bool e = enum_at_end_;
+        pthread_mutex_unlock(&mu_);
+        return e;
+    }
+    bool enum_get_item(VARIANT *out)
+    {
+        VarBox cur;
+        bool at_end = true;
+        pthread_mutex_lock(&mu_);
+        at_end = enum_at_end_;
+        if (!at_end) cur = enum_cur_;
+        pthread_mutex_unlock(&mu_);
+        if (at_end || !cur || !out) return false;
+        return SUCCEEDED(tt_VariantCopy(out, &cur->v));
+    }
 
     void set_proto(ScriptDispatchObj *p)
     {
@@ -6331,13 +6400,17 @@ public:
     {
         std::vector<Prop> trash;
         ComBox<ScriptDispatchObj> tp, te, tc;
-        VarBox pv;
+        ComBox<IEnumVARIANT_> tev;
+        VarBox pv, ec;
         pthread_mutex_lock(&mu_);
         trash.swap(props_);
         tp.swap(proto_);
         te.swap(eval_scope_);
         tc.swap(closure_scope_);
         pv.swap(prim_val_);
+        tev.swap(enum_var_);
+        ec.swap(enum_cur_);
+        enum_at_end_ = true;
         pthread_mutex_unlock(&mu_);
     }
 
@@ -6345,12 +6418,16 @@ public:
     {
         std::vector<Prop> trash;
         ComBox<ScriptDispatchObj> tp, te, tc;
-        VarBox pv;
+        ComBox<IEnumVARIANT_> tev;
+        VarBox pv, ec;
         pthread_mutex_lock(&mu_);
         trash.swap(props_);
         tp.swap(proto_);
         te.swap(eval_scope_);
         tc.swap(closure_scope_);
+        tev.swap(enum_var_);
+        ec.swap(enum_cur_);
+        enum_at_end_ = true;
         pv.swap(prim_val_);
         pthread_mutex_unlock(&mu_);
         if (depth < 3) {
@@ -8015,6 +8092,7 @@ static ScriptDispatchObj *script_make_js_obj(const std::shared_ptr<ScriptRuntime
     else if (kind == u"Error") pr = st->err_proto;
     else if (kind == u"Date") pr = st->date_proto;
     else if (kind == u"RegExp") pr = st->regexp_proto;
+    else if (kind == u"Enumerator") pr = st->enum_proto;
     else pr = st->obj_proto;
     pthread_mutex_unlock(&st->mu);
     if (pr) obj->set_proto(pr->ptr);
@@ -8881,6 +8959,37 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         }
         std::u16string res = msg.empty() ? nm : (nm + u": " + msg);
         out->vt = VT_BSTR; out->bstrVal = alloc_bstr(res);
+        return S_OK;
+    }
+    case JSB_ENUM_ATEND: {
+        auto *sd = get_this_sd();
+        bool e = sd ? sd->enum_at_end() : true;
+        if (sd) sd->Release();
+        if (out) { out->vt = VT_BOOL; out->boolVal = e ? VARIANT_TRUE : VARIANT_FALSE; }
+        return S_OK;
+    }
+    case JSB_ENUM_ITEM: {
+        auto *sd = get_this_sd();
+        if (sd) {
+            if (out) (void)sd->enum_get_item(out);
+            sd->Release();
+        }
+        return S_OK;
+    }
+    case JSB_ENUM_MOVENEXT: {
+        auto *sd = get_this_sd();
+        if (sd) {
+            if (!sd->enum_at_end()) sd->enum_step_next(false);
+            sd->Release();
+        }
+        return S_OK;
+    }
+    case JSB_ENUM_MOVEFIRST: {
+        auto *sd = get_this_sd();
+        if (sd) {
+            sd->enum_step_next(true);
+            sd->Release();
+        }
         return S_OK;
     }
     case JSB_VBS_ERR_CLEAR:
@@ -10730,6 +10839,51 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             VARIANT nv; tt_VariantInit(&nv); nv.vt = VT_BSTR; nv.bstrVal = alloc_bstr(cexpr);
             inst->set_member(u"name", nv, false);
             tt_VariantClear(&nv);
+            for (auto &a : nargs) tt_VariantClear(&a);
+            out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(inst);
+            return S_OK;
+        }
+        if (!vbs && cexpr == u"Enumerator") {
+            auto *inst = script_make_js_obj(st, u"Enumerator");
+            if (!inst) { for (auto &a : nargs) tt_VariantClear(&a); return E_OUTOFMEMORY; }
+            if (!nargs.empty() && nargs[0].vt == VT_DISPATCH && nargs[0].pdispVal &&
+                probe_com_vtable(nargs[0].pdispVal, 7)) {
+                VARIANT ev_res;
+                tt_VariantInit(&ev_res);
+                DISPPARAMS dp0 = {};
+                EXCEPINFO ei = {};
+                HRESULT ehr = E_FAIL;
+                IDispatchEx_ *dex = nullptr;
+                if (SUCCEEDED(nargs[0].pdispVal->QueryInterface(IID_IDispatchEx_, (void **)&dex)) &&
+                    dex && probe_com_vtable(dex, 9)) {
+                    auto *sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+                    ehr = dex->InvokeEx(-4 /* DISPID_NEWENUM */, 0, DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_,
+                                        &dp0, &ev_res, &ei, sp);
+                    if (sp) sp->Release();
+                    dex->Release();
+                } else {
+                    if (dex && probe_com_ptr(dex)) dex->Release();
+                    UINT arg_err = 0;
+                    ehr = nargs[0].pdispVal->Invoke(-4 /* DISPID_NEWENUM */, IID_NULL_, 0,
+                                                    DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_,
+                                                    &dp0, &ev_res, &ei, &arg_err);
+                }
+                if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
+                if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
+                if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
+                if (SUCCEEDED(ehr)) {
+                    IUnknown *eu = (ev_res.vt == VT_UNKNOWN) ? ev_res.punkVal
+                                 : (ev_res.vt == VT_DISPATCH) ? static_cast<IUnknown *>(ev_res.pdispVal) : nullptr;
+                    if (eu && probe_com_vtable(eu, 3)) {
+                        IEnumVARIANT_ *iev = nullptr;
+                        if (SUCCEEDED(eu->QueryInterface(IID_IEnumVARIANT_, (void **)&iev)) && iev) {
+                            if (probe_com_vtable(iev, 7)) inst->enum_init(iev);
+                            else iev->Release();
+                        }
+                    }
+                }
+                tt_VariantClear(&ev_res);
+            }
             for (auto &a : nargs) tt_VariantClear(&a);
             out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(inst);
             return S_OK;
@@ -12992,8 +13146,9 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         auto *err_proto = new (std::nothrow) ScriptDispatchObj(rt_, u"Error");
         auto *date_proto = new (std::nothrow) ScriptDispatchObj(rt_, u"Date");
         auto *re_proto = new (std::nothrow) ScriptDispatchObj(rt_, u"RegExp");
+        auto *enum_proto = new (std::nothrow) ScriptDispatchObj(rt_, u"Enumerator");
         if (!obj_proto || !fn_proto || !arr_proto || !str_proto || !num_proto ||
-            !bool_proto || !err_proto || !date_proto || !re_proto) {
+            !bool_proto || !err_proto || !date_proto || !re_proto || !enum_proto) {
             if (obj_proto) obj_proto->Release();
             if (fn_proto) fn_proto->Release();
             if (arr_proto) arr_proto->Release();
@@ -13003,6 +13158,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
             if (err_proto) err_proto->Release();
             if (date_proto) date_proto->Release();
             if (re_proto) re_proto->Release();
+            if (enum_proto) enum_proto->Release();
             return {};
         }
         fn_proto->set_proto(obj_proto);
@@ -13013,6 +13169,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         err_proto->set_proto(obj_proto);
         date_proto->set_proto(obj_proto);
         re_proto->set_proto(obj_proto);
+        enum_proto->set_proto(obj_proto);
 
         /* Object.prototype methods */
         add_fn(obj_proto, u"toString", JSB_OBJ_TOSTRING, fn_proto);
@@ -13071,6 +13228,10 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         add_fn(bool_proto, u"toString", JSB_BOOL_TOSTRING, fn_proto);
         add_fn(bool_proto, u"valueOf", JSB_BOOL_VALUEOF, fn_proto);
         add_fn(err_proto, u"toString", JSB_ERR_TOSTRING, fn_proto);
+        add_fn(enum_proto, u"atEnd", JSB_ENUM_ATEND, fn_proto);
+        add_fn(enum_proto, u"item", JSB_ENUM_ITEM, fn_proto);
+        add_fn(enum_proto, u"moveNext", JSB_ENUM_MOVENEXT, fn_proto);
+        add_fn(enum_proto, u"moveFirst", JSB_ENUM_MOVEFIRST, fn_proto);
 
         auto bind_ctor = [&](const std::u16string &nm, int bid, ScriptDispatchObj *proto) -> ScriptDispatchObj * {
             auto *c = new (std::nothrow) ScriptDispatchObj(rt_, u"Function");
@@ -13110,6 +13271,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         if (auto *c = bind_ctor(u"EvalError", JSB_ERR_CTOR, err_proto)) c->Release();
         if (auto *c = bind_ctor(u"Date", JSB_DATE_CTOR, date_proto)) c->Release();
         if (auto *c = bind_ctor(u"RegExp", JSB_OBJ_CTOR, re_proto)) c->Release();
+        if (auto *c = bind_ctor(u"Enumerator", JSB_ENUM_CTOR, enum_proto)) c->Release();
 
         /* Math object */
         if (auto *math_obj = new (std::nothrow) ScriptDispatchObj(rt_, u"Math")) {
@@ -13163,7 +13325,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         add_fn(gd, u"ScriptEngineBuildVersion", JSB_SCRIPTENGINE_BUILD, fn_proto);
 
         /* Save prototypes on runtime state (transferring local refs via adopt_com) */
-        ComBox<ScriptDispatchObj> old_p[9];
+        ComBox<ScriptDispatchObj> old_p[10];
         pthread_mutex_lock(&rt_->mu);
         old_p[0].swap(rt_->obj_proto); rt_->obj_proto = adopt_com(obj_proto);
         old_p[1].swap(rt_->arr_proto); rt_->arr_proto = adopt_com(arr_proto);
@@ -13174,8 +13336,9 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         old_p[6].swap(rt_->err_proto); rt_->err_proto = adopt_com(err_proto);
         old_p[7].swap(rt_->date_proto); rt_->date_proto = adopt_com(date_proto);
         old_p[8].swap(rt_->regexp_proto); rt_->regexp_proto = adopt_com(re_proto);
+        old_p[9].swap(rt_->enum_proto); rt_->enum_proto = adopt_com(enum_proto);
         pthread_mutex_unlock(&rt_->mu);
-        for (int i = 0; i < 9; i++) if (old_p[i]) old_p[i]->ptr->clear_props();
+        for (int i = 0; i < 10; i++) if (old_p[i]) old_p[i]->ptr->clear_props();
         return next;
     }
 
@@ -14560,9 +14723,13 @@ public:
             if (prs) {
                 const WCHAR *item_nm = ascii_ieq_cstr(name_, "Global") ? nullptr
                     : reinterpret_cast<const WCHAR *>(name_.c_str());
+                EXCEPINFO ei = {};
                 HRESULT hr = prs->ParseScriptText(reinterpret_cast<const WCHAR *>(c.c_str()), item_nm,
-                                                  nullptr, nullptr, 0, 0, 0x2 /* SCRIPTTEXT_ISVISIBLE */,
-                                                  nullptr, nullptr);
+                                                  nullptr, nullptr, 0, 1, 0x2 /* SCRIPTTEXT_ISVISIBLE */,
+                                                  nullptr, &ei);
+                if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
+                if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
+                if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
                 prs->Release();
                 if (SUCCEEDED(hr)) {
                     __atomic_add_fetch(&host_->code_gen, 1, __ATOMIC_ACQ_REL);
@@ -15575,7 +15742,7 @@ public:
         pthread_mutex_unlock(&mu_);
         IObjectSafety_ *os = nullptr;
         if (SUCCEEDED(eng->QueryInterface(IID_IObjectSafety_, reinterpret_cast<void **>(&os))) && os) {
-            os->SetInterfaceSafetyOptions(IID_IActiveScriptParse_, 1u, safe_sub ? 1u : 0u);
+            os->SetInterfaceSafetyOptions(IID_IActiveScriptParse_, 2u /* INTERFACESAFE_FOR_UNTRUSTED_DATA */, safe_sub ? 2u : 0u);
             os->Release();
         }
         auto *site = new (std::nothrow) ScriptControlSiteObj(site_hwnd, host_);
@@ -15775,9 +15942,13 @@ public:
         if (host_) {
             IActiveScriptParse_ *prs = host_->get_parse();
             if (prs) {
+                EXCEPINFO ei = {};
                 HRESULT hr = prs->ParseScriptText(reinterpret_cast<const WCHAR *>(c.c_str()), nullptr,
-                                                  nullptr, nullptr, 0, 0, 0x2 /* SCRIPTTEXT_ISVISIBLE */,
-                                                  nullptr, nullptr);
+                                                  nullptr, nullptr, 0, 1, 0x2 /* SCRIPTTEXT_ISVISIBLE */,
+                                                  nullptr, &ei);
+                if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
+                if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
+                if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
                 prs->Release();
                 if (SUCCEEDED(hr)) {
                     __atomic_add_fetch(&host_->code_gen, 1, __ATOMIC_ACQ_REL);
@@ -15808,9 +15979,13 @@ public:
                         (void)eng->SetScriptState(1 /* SCRIPTSTATE_STARTED */);
                     eng->Release();
                 }
+                EXCEPINFO ei = {};
                 HRESULT hr = prs->ParseScriptText(reinterpret_cast<const WCHAR *>(e.c_str()), nullptr,
-                                                  nullptr, nullptr, 0, 0, 0x20 /* SCRIPTTEXT_ISEXPRESSION */,
-                                                  pvarResult, nullptr);
+                                                  nullptr, nullptr, 0, 1, 0x20 /* SCRIPTTEXT_ISEXPRESSION */,
+                                                  pvarResult, &ei);
+                if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
+                if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
+                if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
                 prs->Release();
                 return hr;
             }
@@ -15834,8 +16009,12 @@ public:
                         (void)eng->SetScriptState(1 /* SCRIPTSTATE_STARTED */);
                     eng->Release();
                 }
+                EXCEPINFO ei = {};
                 HRESULT hr = prs->ParseScriptText(reinterpret_cast<const WCHAR *>(s.c_str()), nullptr,
-                                                  nullptr, nullptr, 0, 0, 0, nullptr, nullptr);
+                                                  nullptr, nullptr, 0, 1, 0, nullptr, &ei);
+                if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
+                if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
+                if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
                 prs->Release();
                 return hr;
             }
@@ -18780,32 +18959,37 @@ public:
         if (!probe_com_ptr(ws)) return E_INVALIDARG;
         ULONG max_tok = __atomic_load_n(&max_tok_, __ATOMIC_ACQUIRE);
         if (max_tok == 0) max_tok = 128;
-        while (ts->iCur < ts->iEnd) {
-            if (!ts->awcBuffer) break;
-            size_t cur_off = 0;
-            uintptr_t start_addr = 0;
-            if (!tt::checked_mul((size_t)ts->iCur, sizeof(WCHAR), &cur_off) ||
-                !tt::checked_add((uintptr_t)ts->awcBuffer, cur_off, &start_addr))
-                return E_INVALIDARG;
-            size_t avail = (size_t)(ts->iEnd - ts->iCur);
-            if (avail > kMaxGuestStr) avail = kMaxGuestStr;
-            size_t bytes = 0;
-            if (!tt::checked_mul(avail, sizeof(WCHAR), &bytes) ||
-                !tt_mem_readable(reinterpret_cast<const void *>(start_addr), bytes))
-                return E_INVALIDARG;
-            ULONG limit = ts->iCur + (ULONG)avail;
-            ULONG cur = ts->iCur;
-            while (cur < limit && (ts->awcBuffer[cur] <= ' ' || ts->awcBuffer[cur] == ',' || ts->awcBuffer[cur] == '.'))
-                cur++;
-            ULONG start = cur;
-            while (cur < limit && ts->awcBuffer[cur] > ' ' && ts->awcBuffer[cur] != ',' && ts->awcBuffer[cur] != '.' &&
-                   (cur - start) < max_tok)
-                cur++;
-            ts->iCur = cur;
-            if (cur > start) {
-                HRESULT hr = ws->PutWord(cur - start, ts->awcBuffer + start, cur - start, start);
-                if (hr < 0) return hr;
+        for (int refills = 0; refills < 65536; refills++) {
+            while (ts->iCur < ts->iEnd) {
+                if (!ts->awcBuffer) return S_OK;
+                size_t cur_off = 0;
+                uintptr_t start_addr = 0;
+                if (!tt::checked_mul((size_t)ts->iCur, sizeof(WCHAR), &cur_off) ||
+                    !tt::checked_add((uintptr_t)ts->awcBuffer, cur_off, &start_addr))
+                    return E_INVALIDARG;
+                size_t avail = (size_t)(ts->iEnd - ts->iCur);
+                if (avail > kMaxGuestStr) avail = kMaxGuestStr;
+                size_t bytes = 0;
+                if (!tt::checked_mul(avail, sizeof(WCHAR), &bytes) ||
+                    !tt_mem_readable(reinterpret_cast<const void *>(start_addr), bytes))
+                    return E_INVALIDARG;
+                ULONG limit = ts->iCur + (ULONG)avail;
+                ULONG cur = ts->iCur;
+                while (cur < limit && (ts->awcBuffer[cur] <= ' ' || ts->awcBuffer[cur] == ',' || ts->awcBuffer[cur] == '.'))
+                    cur++;
+                ULONG start = cur;
+                while (cur < limit && ts->awcBuffer[cur] > ' ' && ts->awcBuffer[cur] != ',' && ts->awcBuffer[cur] != '.' &&
+                       (cur - start) < max_tok)
+                    cur++;
+                ts->iCur = cur;
+                if (cur > start) {
+                    HRESULT hr = ws->PutWord(cur - start, ts->awcBuffer + start, cur - start, start);
+                    if (hr < 0) return hr;
+                }
             }
+            if (!ts->pfnFillTextBuffer) break;
+            HRESULT fhr = ts->pfnFillTextBuffer(ts);
+            if (fhr != S_OK || ts->iCur >= ts->iEnd) break;
         }
         return S_OK;
     }

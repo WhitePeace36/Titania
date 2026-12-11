@@ -232,6 +232,7 @@ struct re {
     std::vector<snapshot> undo, redo;
     int undo_limit = 100;
     bool undo_disabled = false, undo_suspended = false;
+    bool last_undo_status = false, last_redo_status = false;
     bool typing = false;
     int text_mode = TM_RICHTEXT | TM_MULTILEVELUNDO | TM_MULTICODEPAGE;
     void *wordbreak = nullptr;
@@ -1735,7 +1736,7 @@ bool do_undo(re *e, bool redo)
     if (e->undo_disabled || e->undo_suspended) return false;
     auto &from = redo ? e->redo : e->undo;
     auto &to = redo ? e->undo : e->redo;
-    if (from.empty()) return false;
+    if (from.empty()) return redo ? e->last_redo_status : e->last_undo_status;
     to.push_back(snapshot(std::move(e->d), e->anchor, e->caret, std::move(e->ole_objs)));
     snapshot s = std::move(from.back());
     from.pop_back();
@@ -1749,6 +1750,8 @@ bool do_undo(re *e, bool redo)
     scroll_to(e, e->caret);
     caret_update(e);
     notify_selchange(e);
+    if (redo) e->last_redo_status = true;
+    else e->last_undo_status = true;
     return true;
 }
 
@@ -2205,8 +2208,8 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
     case EM_STOPGROUPTYPING_: e->typing = false; return 0;
     case EM_SETUNDOLIMIT_: {
         e->undo_limit = (int)std::min<WPARAM>(wp, 0x7FFFFFFF);
-        if (e->undo_limit > 0) e->undo_disabled = false;
-        if (!e->undo_limit) { re_ole_clear_undo(e); e->typing = false; }
+        if (e->undo_limit > 0) { e->undo_disabled = false; e->last_undo_status = true; }
+        if (!e->undo_limit) { e->last_undo_status = e->last_redo_status = false; re_ole_clear_undo(e); e->typing = false; }
         else re_ole_trim_undo(e);
         return e->undo_limit;
     }
@@ -3352,8 +3355,8 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
     case EM_EMPTYUNDOBUFFER_: re_ole_clear_undo(e); e->typing = false; break;
     case EM_SETUNDOLIMIT_:
         e->undo_limit = std::max(0, (int)wp);
-        if (e->undo_limit > 0) e->undo_disabled = false;
-        if (!e->undo_limit) { re_ole_clear_undo(e); e->typing = false; }
+        if (e->undo_limit > 0) { e->undo_disabled = false; e->last_undo_status = true; }
+        if (!e->undo_limit) { e->last_undo_status = e->last_redo_status = false; re_ole_clear_undo(e); e->typing = false; }
         else re_ole_trim_undo(e);
         res = e->undo_limit;
         break;
@@ -4168,18 +4171,52 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         set_selection(ed, (int)lo, (int)hi);
         return S_OK;
     }
-    HRESULT WINAPI StartOf(LONG, LONG, LONG *delta) override { if (delta) *delta = 0; return ed ? S_OK : E_CO_RELEASED; }
-    HRESULT WINAPI EndOf(LONG, LONG, LONG *delta) override { if (delta) *delta = 0; return ed ? S_OK : E_CO_RELEASED; }
-    HRESULT WINAPI Move(LONG unit, LONG count, LONG *delta) override
+    HRESULT WINAPI StartOf(LONG unit, LONG extend, LONG *delta) override
     {
         if (delta) *delta = 0;
         if (!ed) return E_CO_RELEASED;
         LONG lo, hi; get_bounds(lo, hi);
-        LONG base = count >= 0 ? hi : lo;
-        LONG lim = story_len() > 0 ? story_len() - 1 : 0;
-        LONG npos = (LONG)std::clamp<int64_t>((int64_t)base + (int64_t)count, 0, (int64_t)lim);
-        LONG d = npos - base;
+        if (unit == 1 /* tomCharacter */) {
+            if (extend == 1 /* tomExtend */) return S_FALSE;
+            if (lo != hi) { set_bounds(lo, lo); if (delta) *delta = -1; return S_OK; }
+            return S_FALSE;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI EndOf(LONG unit, LONG extend, LONG *delta) override
+    {
+        if (delta) *delta = 0;
+        if (!ed) return E_CO_RELEASED;
+        LONG lo, hi; get_bounds(lo, hi);
+        if (unit == 1 /* tomCharacter */) {
+            LONG end = (hi == 0 && story_len() > 0) ? 1 : hi;
+            if (extend == 1 /* tomExtend */) {
+                set_bounds(lo, end);
+                if (end != hi) { if (delta) *delta = 1; return S_OK; }
+                return S_FALSE;
+            }
+            set_bounds(end, end);
+            if (lo != end) { if (delta) *delta = 1; return S_OK; }
+            return S_FALSE;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI Move(LONG unit, LONG count, LONG *delta) override
+    {
+        if (delta) *delta = 0;
+        if (!ed) return E_CO_RELEASED;
         (void)unit;
+        if (count == 0) return S_FALSE;
+        LONG lo, hi; get_bounds(lo, hi);
+        LONG lim = story_len() > 0 ? story_len() - 1 : 0;
+        LONG base = count > 0 ? hi : lo;
+        LONG rem = count, step = 0;
+        if (lo != hi) {
+            if (count > 0) { rem--; step = 1; }
+            else { rem++; step = -1; }
+        }
+        LONG npos = (LONG)std::clamp<int64_t>((int64_t)base + (int64_t)rem, 0, (int64_t)lim);
+        LONG d = (npos - base) + step;
         set_bounds(npos, npos);
         if (delta) *delta = d;
         return d ? S_OK : S_FALSE;
@@ -4189,7 +4226,7 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
         if (delta) *delta = 0;
         if (!ed) return E_CO_RELEASED;
         LONG lo, hi; get_bounds(lo, hi);
-        LONG lim = story_len();
+        LONG lim = story_len() > 0 ? story_len() - 1 : 0;
         LONG nlo = (LONG)std::clamp<int64_t>((int64_t)lo + (int64_t)count, 0, (int64_t)lim);
         LONG d = nlo - lo;
         (void)unit;
@@ -4370,6 +4407,8 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
         if (cnt == 0 /* tomFalse */) {
             ed->undo_disabled = true;
             ed->undo_suspended = false;
+            ed->last_undo_status = false;
+            ed->last_redo_status = false;
             re_ole_clear_undo(ed);
             ed->typing = false;
             if (prop) *prop = 0;
@@ -4380,6 +4419,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
                 ed->undo_disabled = false;
                 if (!ed->undo_limit) ed->undo_limit = 100;
             }
+            ed->last_undo_status = true;
             if (prop) *prop = 0;
             return S_FALSE;
         }
@@ -4396,17 +4436,29 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
             return S_FALSE;
         }
         LONG done = 0;
-        for (LONG i = 0; i < cnt && do_undo(ed, false); i++) done++;
+        if (cnt > 0 && !ed->undo_disabled && !ed->undo_suspended) {
+            if (ed->undo.empty()) {
+                if (ed->last_undo_status) done = 1;
+            } else {
+                for (LONG i = 0; i < cnt && !ed->undo.empty() && do_undo(ed, false); i++) done++;
+            }
+        }
         if (prop) *prop = done;
-        return done == cnt ? S_OK : S_FALSE;
+        return (cnt > 0 && done == cnt) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Redo(LONG cnt, LONG *prop) override
     {
         if (!ed) return E_CO_RELEASED;
         LONG done = 0;
-        for (LONG i = 0; i < cnt && do_undo(ed, true); i++) done++;
+        if (cnt > 0 && !ed->undo_disabled && !ed->undo_suspended) {
+            if (ed->redo.empty()) {
+                if (ed->last_redo_status) done = 1;
+            } else {
+                for (LONG i = 0; i < cnt && !ed->redo.empty() && do_undo(ed, true); i++) done++;
+            }
+        }
         if (prop) *prop = done;
-        return done == cnt ? S_OK : S_FALSE;
+        return (cnt > 0 && done == cnt) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Range(LONG cp1, LONG cp2, tt_tom::ITextRange_ **range) override
     {
