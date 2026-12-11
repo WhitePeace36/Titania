@@ -17135,6 +17135,21 @@ typedef struct {
     volatile LONG stop_flag;
 } p9_http_srv_t;
 
+typedef struct { UINT fd_count; P9_SOCKET fd_array[64]; } P9_FD_SET;
+typedef struct { long tv_sec; long tv_usec; } P9_TIMEVAL;
+
+static int p9_wait_readable(P9_SOCKET s, int ms)
+{
+    typedef int (WINAPI *fn_select)(int, P9_FD_SET *, P9_FD_SET *, P9_FD_SET *, const P9_TIMEVAL *);
+    fn_select pSel = (fn_select)gpa("ws2_32.dll", "select");
+    if (!pSel) return 1;
+    P9_FD_SET rf;
+    rf.fd_count = 1;
+    rf.fd_array[0] = s;
+    P9_TIMEVAL tv = { ms / 1000, (ms % 1000) * 1000 };
+    return pSel(0, &rf, NULL, NULL, &tv);
+}
+
 static DWORD WINAPI p9_http_server_thread(LPVOID param)
 {
     typedef P9_SOCKET (WINAPI *fn_accept)(P9_SOCKET, void *, int *);
@@ -17148,18 +17163,13 @@ static DWORD WINAPI p9_http_server_thread(LPVOID param)
     fn_send pSend = (fn_send)gpa("ws2_32.dll", "send");
     fn_setsockopt pSSO = (fn_setsockopt)gpa("ws2_32.dll", "setsockopt");
     fn_closesocket pClose = (fn_closesocket)gpa("ws2_32.dll", "closesocket");
-    typedef int (WINAPI *fn_WSAPoll)(P9_WSAPOLLFD *, ULONG, INT);
-    fn_WSAPoll pPoll = (fn_WSAPoll)gpa("ws2_32.dll", "WSAPoll");
     p9_http_srv_t *srv = (p9_http_srv_t *)param;
     if (!pAccept || !pRecv || !pSend || !pClose) return 0;
 
-    for (int iter = 0; iter < 60 && !srv->stop_flag; iter++) {
-        if (pPoll) {
-            P9_WSAPOLLFD pf = { srv->listen_sock, 0x0300 /* POLLIN */, 0 };
-            int pr = pPoll(&pf, 1, 100);
-            if (pr == 0) continue;
-            if (pr < 0) break;
-        }
+    for (int iter = 0; iter < 150 && !srv->stop_flag; iter++) {
+        int pr = p9_wait_readable(srv->listen_sock, 100);
+        if (pr == 0) continue;
+        if (pr < 0) break;
         if (srv->stop_flag) break;
         P9_SOCKET c = pAccept(srv->listen_sock, NULL, NULL);
         if (c == P9_INVALID_SOCKET) break;
@@ -17307,15 +17317,19 @@ static void probe_pass9_net_crypto(void)
             if (pWSAPoll && cli != P9_INVALID_SOCKET) {
                 PROBE_BEGIN("p9.net.tcp.wsapoll_connect_ready");
                     P9_WSAPOLLFD pfd[2];
-                    pfd[0].fd = ls;  pfd[0].events = 0x0300 /* POLLIN */;  pfd[0].revents = 0;
-                    pfd[1].fd = cli; pfd[1].events = 0x0010 /* POLLOUT */; pfd[1].revents = 0;
+                    pfd[0].fd = ls;  pfd[0].events = 0x0100 /* POLLRDNORM */; pfd[0].revents = 0;
+                    pfd[1].fd = cli; pfd[1].events = 0x0010 /* POLLOUT */;    pfd[1].revents = 0;
                     int pr = pWSAPoll(pfd, 2, 2000);
                     _ret = (pr >= 1) ? 1 : 0;
                     snprintf(_extra, sizeof(_extra), "out=%d", (pfd[1].revents & 0x0010) ? 1 : 0);
                 PROBE_END();
             }
 
-            P9_SOCKET srv = pAccept(ls, NULL, NULL);
+            P9_SOCKET srv = (p9_wait_readable(ls, 2000) > 0) ? pAccept(ls, NULL, NULL) : P9_INVALID_SOCKET;
+            if (srv != P9_INVALID_SOCKET && pSSO) {
+                DWORD tmo0 = 1500;
+                pSSO(srv, 0xFFFF, 0x1006 /* SO_RCVTIMEO */, (const char *)&tmo0, sizeof(tmo0));
+            }
             if (srv != P9_INVALID_SOCKET && cli != P9_INVALID_SOCKET) {
                 /* Make client blocking again for scatter-gather, test nonblock recv first */
                 PROBE_BEGIN("p9.net.tcp.nonblock_recv_wouldblock");
@@ -17454,6 +17468,8 @@ static void probe_pass9_net_crypto(void)
                         int gp = (u1 == 0 && u2 == 0) ? pGPN(as, &peer, &plen) : -1;
                         int io_eq = 0;
                         if (gp == 0 && pSend && pRecv) {
+                            DWORD tmo = 1000;
+                            pSSO(as, 0xFFFF, 0x1006, (const char *)&tmo, sizeof(tmo));
                             char rbuf[8]; memset(rbuf, 0, sizeof(rbuf));
                             if (pSend(cs, "EXOK", 4, 0) == 4 && pRecv(as, rbuf, 4, 0) == 4 && memcmp(rbuf, "EXOK", 4) == 0)
                                 io_eq = 1;
@@ -17519,6 +17535,7 @@ static void probe_pass9_net_crypto(void)
             typedef BOOL  (WINAPI *fn_WHQueryAvail)(void *, DWORD *);
             typedef BOOL  (WINAPI *fn_WHReadData)(void *, void *, DWORD, DWORD *);
             typedef BOOL  (WINAPI *fn_WHSetOpt)(void *, DWORD, void *, DWORD);
+            typedef BOOL  (WINAPI *fn_WHSetTmo)(void *, int, int, int, int);
             typedef BOOL  (WINAPI *fn_WHClose)(void *);
 
             fn_WHOpen pWHOpen = (fn_WHOpen)gpa("winhttp.dll", "WinHttpOpen");
@@ -17530,6 +17547,7 @@ static void probe_pass9_net_crypto(void)
             fn_WHQueryAvail pWHQA = (fn_WHQueryAvail)gpa("winhttp.dll", "WinHttpQueryDataAvailable");
             fn_WHReadData pWHRead = (fn_WHReadData)gpa("winhttp.dll", "WinHttpReadData");
             fn_WHSetOpt pWHSetOpt = (fn_WHSetOpt)gpa("winhttp.dll", "WinHttpSetOption");
+            fn_WHSetTmo pWHSetTmo = (fn_WHSetTmo)gpa("winhttp.dll", "WinHttpSetTimeouts");
             fn_WHClose pWHClose = (fn_WHClose)gpa("winhttp.dll", "WinHttpCloseHandle");
 
             if (pWHOpen && pWHConn && pWHReq && pWHSend && pWHRecv && pWHQH && pWHRead && pWHClose) {
@@ -17543,6 +17561,7 @@ static void probe_pass9_net_crypto(void)
                     p9_http_srv_t hsrv = { hls, 0 };
                     HANDLE hThr = CreateThread(NULL, 0, p9_http_server_thread, &hsrv, 0, NULL);
                     void *hSess = pWHOpen(L"P9Oracle/1.0", 1 /* NO_PROXY */, NULL, NULL, 0);
+                    if (hSess && pWHSetTmo) pWHSetTmo(hSess, 2000, 2000, 2000, 2000);
                     void *hCon  = hSess ? pWHConn(hSess, L"127.0.0.1", hport, 0) : NULL;
 
                     if (hCon) {
@@ -19590,7 +19609,7 @@ static void probe_pass9_deep_matrices(void)
                     }
                     char rb[16]; memset(rb, 0, sizeof(rb));
                     P9_SOCKADDR_IN from; int fl = sizeof(from);
-                    int rn = (sn == 6) ? pRecvFrom(s1, rb, sizeof(rb), 0, &from, &fl) : -1;
+                    int rn = (sn == 6 && p9_wait_readable(s1, 1000) > 0) ? pRecvFrom(s1, rb, sizeof(rb), 0, &from, &fl) : -1;
                     if (ev && pXEv) pXEv(ev);
                     if (s1 != P9_INVALID_SOCKET) pClose(s1);
                     if (s2 != P9_INVALID_SOCKET) pClose(s2);
