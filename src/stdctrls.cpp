@@ -48,6 +48,8 @@ LRESULT def(HWND h, UINT m, WPARAM w, LPARAM l)
     return win && !win->unicode ? DefWindowProcA_(h, m, w, l) : DefWindowProcW_(h, m, w, l);
 }
 DWORD style_of(HWND h) { tt_window *w = tt_window_get(h); return w ? w->style : 0; }
+DWORD exstyle_of(HWND h) { tt_window *w = tt_window_get(h); return w ? w->exstyle : 0; }
+int sys_metric(int i) { FN("user32", int (WINAPI *)(int), GetSystemMetrics); return GetSystemMetrics_ ? GetSystemMetrics_(i) : 0; }
 void set_style(HWND h, DWORD s) { FN("user32", LONG_PTR (WINAPI *)(HWND, int, LONG_PTR), SetWindowLongPtrW); SetWindowLongPtrW_(h, -16 /* GWL_STYLE */, (LONG_PTR)s); }
 bool enabled(HWND h) { tt_window *w = tt_window_get(h); return w && w->enabled; }
 HWND parent_of(HWND h) { tt_window *w = tt_window_get(h); return w ? w->parent : nullptr; }
@@ -119,12 +121,26 @@ bool inside(HWND h, LPARAM lp) { RECT c; client(h, &c); int x = (short)LOWORD_(l
 /* ================================================================== BUTTON */
 
 enum { BS_PUSHBUTTON, BS_DEFPUSHBUTTON, BS_CHECKBOX, BS_AUTOCHECKBOX, BS_RADIOBUTTON, BS_3STATE, BS_AUTO3STATE, BS_GROUPBOX,
-       BS_USERBUTTON, BS_AUTORADIOBUTTON, BS_PUSHBOX, BS_OWNERDRAW, BS_TYPEMASK = 0xF };
+       BS_USERBUTTON, BS_AUTORADIOBUTTON, BS_PUSHBOX, BS_OWNERDRAW, BS_SPLITBUTTON, BS_DEFSPLITBUTTON, BS_COMMANDLINK, BS_DEFCOMMANDLINK,
+       BS_TYPEMASK = 0xF };
 constexpr DWORD BS_LEFTTEXT = 0x20, BS_LEFT = 0x100, BS_RIGHT = 0x200, BS_CENTER = 0x300, BS_TOP = 0x400, BS_BOTTOM = 0x800, BS_VCENTER = 0xC00,
     BS_MULTILINE = 0x2000, BS_NOTIFY = 0x4000, BS_FLAT = 0x8000, WS_TABSTOP_ = 0x10000, WS_GROUP_ = 0x20000;
 constexpr UINT BST_CHECKED = 1, BST_INDETERMINATE = 2, BST_PUSHED = 4, BST_FOCUS = 8;
 
-struct button : ctl_base { UINT state = 0; HANDLE font = nullptr, image = nullptr; int image_type = 0; bool mouse = false, key = false, hot = false; };   /* hot: the pointer is over it (themed glyphs) */
+struct BUTTON_IMAGELIST_ { HANDLE himl; RECT margin; UINT uAlign; };
+struct BUTTON_SPLITINFO_ { UINT mask; HANDLE himlGlyph; UINT uSplitStyle; SIZE size; };
+struct button : ctl_base {
+    UINT state = 0;
+    HANDLE font = nullptr, image = nullptr;
+    int image_type = 0;
+    bool mouse = false, key = false, hot = false;   /* hot: the pointer is over it (themed glyphs) */
+    HANDLE himl = nullptr;
+    RECT iml_margin = {}, text_margin = {};
+    UINT iml_align = 0;
+    UINT split_mask = 0, split_style = 0;
+    HANDLE split_glyph = nullptr;
+    SIZE split_size = {};
+};
 
 int btype(HWND h) { return (int)(style_of(h) & BS_TYPEMASK); }
 bool is_check(int t) { return t == BS_CHECKBOX || t == BS_AUTOCHECKBOX || t == BS_3STATE || t == BS_AUTO3STATE; }
@@ -241,8 +257,10 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_NCCREATE_: attach<button>(h); return def(h, m, wp, lp);
     case WM_NCDESTROY_: detach<button>(h); return def(h, m, wp, lp);
     case WM_GETDLGCODE_:
-        if (t == BS_PUSHBUTTON || t == BS_PUSHBOX || t == BS_USERBUTTON || t == BS_OWNERDRAW) return DLGC_BUTTON | DLGC_UNDEFPUSHBUTTON;
-        if (t == BS_DEFPUSHBUTTON) return DLGC_BUTTON | DLGC_DEFPUSHBUTTON;
+        if (t == BS_PUSHBUTTON || t == BS_PUSHBOX || t == BS_USERBUTTON || t == BS_OWNERDRAW || t == BS_SPLITBUTTON || t == BS_COMMANDLINK)
+            return DLGC_BUTTON | DLGC_UNDEFPUSHBUTTON;
+        if (t == BS_DEFPUSHBUTTON || t == BS_DEFSPLITBUTTON || t == BS_DEFCOMMANDLINK)
+            return DLGC_BUTTON | DLGC_DEFPUSHBUTTON;
         if (is_radio(t)) return DLGC_BUTTON | DLGC_RADIOBUTTON;
         if (t == BS_GROUPBOX) return DLGC_STATIC;
         return DLGC_BUTTON;
@@ -322,6 +340,132 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x00F6: return wp == (WPARAM)b->image_type ? (LRESULT)b->image : 0;                    /* BM_GETIMAGE */
     case 0x00F7: { HANDLE o = b->image; b->image = (HANDLE)lp; b->image_type = (int)wp; invalidate(h); return (LRESULT)o; }   /* BM_SETIMAGE */
     case 0x00F8: return 0;                                                                     /* BM_SETDONTCLICK */
+    case 0x1601: {                                                                             /* BCM_GETIDEALSIZE */
+        if (!lp || !tt_mem_writable((void *)lp, sizeof(SIZE))) return FALSE;
+        SIZE req = {};
+        memcpy(&req, (const void *)lp, sizeof(SIZE));
+        DWORD st = style_of(h);
+        bool push_like = (t == BS_PUSHBUTTON || t == BS_DEFPUSHBUTTON || t == BS_SPLITBUTTON ||
+                          t == BS_DEFSPLITBUTTON || t == BS_COMMANDLINK || t == BS_DEFCOMMANDLINK);
+        FN("user32", HDC (WINAPI *)(HWND), GetDC);
+        FN("user32", int (WINAPI *)(HWND, HDC), ReleaseDC);
+        FN("user32", int (WINAPI *)(HDC, LPCWSTR, int, RECT *, UINT), DrawTextW);
+        HDC dc = GetDC_ ? GetDC_(h) : nullptr;
+        LONG text_w = 0, text_h = 0, tm_h = 16;
+        if (dc) {
+            gdi g(dc);
+            HANDLE old = g.select(b->font ? b->font : default_font());
+            tm_h = g.line_height();
+            std::u16string txt = title(h);
+            if (!txt.empty() && DrawTextW_) {
+                RECT tr = { 0, 0, req.cx > 0 ? req.cx : 0, 0 };
+                UINT flags = DT_CALCRECT;
+                if (req.cx > 0 || (st & BS_MULTILINE)) flags |= DT_WORDBREAK;
+                DrawTextW_(dc, (LPCWSTR)txt.c_str(), (int)txt.size(), &tr, flags);
+                text_w = tr.right - tr.left;
+                text_h = tr.bottom - tr.top;
+            }
+            if (text_h < tm_h) text_h = tm_h;
+            g.select(old);
+            ReleaseDC_(h, dc);
+        }
+        LONG img_w = 0, img_h = 0;
+        if (b->himl) {
+            FN("comctl32", BOOL (WINAPI *)(HANDLE, int *, int *), ImageList_GetIconSize);
+            int iw = 0, ih = 0;
+            if (ImageList_GetIconSize_ && ImageList_GetIconSize_(b->himl, &iw, &ih)) {
+                img_w = iw + b->iml_margin.left + b->iml_margin.right;
+                img_h = ih + b->iml_margin.top + b->iml_margin.bottom;
+            }
+        } else if (b->image && push_like) {
+            FN("gdi32", int (WINAPI *)(HANDLE, int, void *), GetObjectW);
+            struct { LONG type, w, h, stride; WORD planes, bpp; void *bits; } bm = {};
+            if (b->image_type == 0 /* IMAGE_BITMAP */) {
+                if (GetObjectW_ && GetObjectW_(b->image, sizeof bm, &bm)) { img_w = bm.w; img_h = bm.h < 0 ? -bm.h : bm.h; }
+            } else if (b->image_type == 1 /* IMAGE_ICON */) {
+                FN("user32", BOOL (WINAPI *)(HANDLE, void *), GetIconInfo);
+                FN("gdi32", BOOL (WINAPI *)(HANDLE), DeleteObject);
+                struct { BOOL fIcon; DWORD xHotspot, yHotspot; HANDLE hbmMask, hbmColor; } ii = {};
+                if (GetIconInfo_ && GetIconInfo_(b->image, &ii)) {
+                    HANDLE hb = ii.hbmColor ? ii.hbmColor : ii.hbmMask;
+                    if (hb && GetObjectW_ && GetObjectW_(hb, sizeof bm, &bm)) {
+                        img_w = bm.w;
+                        LONG bh = bm.h < 0 ? -bm.h : bm.h;
+                        img_h = ii.hbmColor ? bh : (bh / 2);
+                    }
+                    if (DeleteObject_) { if (ii.hbmColor) DeleteObject_(ii.hbmColor); if (ii.hbmMask) DeleteObject_(ii.hbmMask); }
+                }
+            }
+        }
+        int64_t cx = text_w, cy = text_h;
+        if (b->himl) {
+            if (b->iml_align == 2 || b->iml_align == 3) { cx = std::max(text_w, img_w); cy = (int64_t)text_h + img_h; }
+            else if (b->iml_align == 4) { cx = std::max(text_w, img_w); cy = std::max(text_h, img_h); }
+            else { cx = (int64_t)text_w + img_w; cy = std::max(text_h, img_h); }
+        } else if (img_w > 0 || img_h > 0) {
+            bool stacked = ((st & BS_CENTER) == BS_CENTER) && ((st & BS_VCENTER) != 0) && ((st & BS_VCENTER) != BS_VCENTER);
+            if (stacked) { cx = std::max(text_w, img_w); cy = (int64_t)text_h + img_h; }
+            else { cx = (int64_t)text_w + img_w; cy = std::max(text_h, img_h); }
+        }
+        if (t == BS_SPLITBUTTON || t == BS_DEFSPLITBUTTON) {
+            int64_t sw = ((b->split_mask & 8u) && b->split_size.cx > 0) ? std::min<LONG>(b->split_size.cx, 32768) : 16;
+            cx += sw * 2 + sys_metric(45 /* SM_CXEDGE */);
+        }
+        if (push_like) { cx += 8; cy += 6; }
+        else if (is_check(t) || is_radio(t)) { cx += 16; }
+        cx += (int64_t)b->text_margin.left + b->text_margin.right;
+        cy += (int64_t)b->text_margin.top + b->text_margin.bottom;
+        auto clamp_pos = [](int64_t v) -> LONG { return v < 0 ? 0 : (v > 0x7FFFFFFF ? 0x7FFFFFFF : (LONG)v); };
+        SIZE out = { clamp_pos(cx), clamp_pos(cy) };
+        memcpy((void *)lp, &out, sizeof(SIZE));
+        return TRUE;
+    }
+    case 0x1602: {                                                                             /* BCM_SETIMAGELIST */
+        if (!lp || !tt_mem_readable((const void *)lp, sizeof(BUTTON_IMAGELIST_))) return FALSE;
+        BUTTON_IMAGELIST_ il = {};
+        memcpy(&il, (const void *)lp, sizeof il);
+        b->himl = il.himl; b->iml_margin = il.margin; b->iml_align = il.uAlign;
+        invalidate(h);
+        return TRUE;
+    }
+    case 0x1603: {                                                                             /* BCM_GETIMAGELIST */
+        if (!lp || !tt_mem_writable((void *)lp, sizeof(BUTTON_IMAGELIST_))) return FALSE;
+        BUTTON_IMAGELIST_ il = { b->himl, b->iml_margin, b->iml_align };
+        memcpy((void *)lp, &il, sizeof il);
+        return TRUE;
+    }
+    case 0x1604: {                                                                             /* BCM_SETTEXTMARGIN */
+        if (!lp || !tt_mem_readable((const void *)lp, sizeof(RECT))) return FALSE;
+        memcpy(&b->text_margin, (const void *)lp, sizeof(RECT));
+        invalidate(h);
+        return TRUE;
+    }
+    case 0x1605: {                                                                             /* BCM_GETTEXTMARGIN */
+        if (!lp || !tt_mem_writable((void *)lp, sizeof(RECT))) return FALSE;
+        memcpy((void *)lp, &b->text_margin, sizeof(RECT));
+        return TRUE;
+    }
+    case 0x1607: {                                                                             /* BCM_SETSPLITINFO */
+        if (!lp || !tt_mem_readable((const void *)lp, sizeof(BUTTON_SPLITINFO_))) return FALSE;
+        BUTTON_SPLITINFO_ si = {};
+        memcpy(&si, (const void *)lp, sizeof si);
+        if (si.mask & 3u) b->split_glyph = si.himlGlyph;
+        if (si.mask & 4u) b->split_style = si.uSplitStyle;
+        if (si.mask & 8u) b->split_size = si.size;
+        b->split_mask |= si.mask;
+        invalidate(h);
+        return TRUE;
+    }
+    case 0x1608: {                                                                             /* BCM_GETSPLITINFO */
+        if (!lp || !tt_mem_writable((void *)lp, sizeof(BUTTON_SPLITINFO_))) return FALSE;
+        BUTTON_SPLITINFO_ si = {};
+        memcpy(&si, (const void *)lp, sizeof si);
+        if (si.mask & 3u) si.himlGlyph = b->split_glyph;
+        if (si.mask & 4u) si.uSplitStyle = b->split_style;
+        if (si.mask & 8u) si.size = b->split_size;
+        memcpy((void *)lp, &si, sizeof si);
+        return TRUE;
+    }
     }
     return def(h, m, wp, lp);
 }
@@ -414,6 +558,8 @@ void static_paint(HWND h, stat_ *s)
     if (!p.dc) return;
     gdi g(p.dc);
     RECT r; client(h, &r);
+    FN("gdi32", int (WINAPI *)(HDC, int, int, int, int), IntersectClipRect);
+    if (IntersectClipRect_) IntersectClipRect_(p.dc, r.left, r.top, r.right, r.bottom);
     DWORD st = style_of(h);
     int t = (int)(st & SS_TYPEMASK);
     bool dis = !enabled(h);
@@ -1237,7 +1383,29 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x00B2: {                                                                           /* EM_GETRECT */
         if (lp && tt_mem_writable((void *)lp, sizeof(RECT))) {
             RECT r = {};
-            if (e->has_fmt_rect) r = e->fmt_rect; else client(h, &r);
+            if (e->has_fmt_rect) {
+                r = e->fmt_rect;
+            } else {
+                client(h, &r);
+                DWORD st = style_of(h), ex = exstyle_of(h);
+                int b = sys_metric(6 /* SM_CYBORDER */) + 1;
+                int bx = (ex & 0x200 /* WS_EX_CLIENTEDGE */) ? 1 : (st & 0x00800000 /* WS_BORDER */) ? b : 0;
+                int by = bx;
+                measure mm(h, e);
+                int lh = mm.g.line_height();
+                int ch = r.bottom - r.top;
+                int incr = ch - lh;
+                int top = (incr >= 2 * by) ? by : 0;
+                r.left += bx + e->lmargin;
+                r.right -= bx + e->rmargin;
+                r.top = top;
+                if (!multiline(h)) {
+                    r.bottom = top + (ch < lh ? ch : lh);
+                } else {
+                    int h_out = (incr >= 2 * by) ? (ch - 2 * by) : (ch > lh ? ch : lh);
+                    r.bottom = top + h_out;
+                }
+            }
             memcpy((void *)lp, &r, sizeof(RECT));
         }
         return 0;

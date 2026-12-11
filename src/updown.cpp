@@ -281,6 +281,7 @@ LRESULT WINAPI updown_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         const CREATESTRUCTW_ *cs = (const CREATESTRUCTW_ *)lp;
         u->unicode = parent_unicode(h);
         if (!(ud_style(u) & UDS_HORZ)) set_window_pos(h, nullptr, 0, 0, DEFAULT_WIDTH, cs->cy, 0x0200 | 0x0004 | 0x0002 /* SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_NOMOVE */);
+        else set_window_pos(h, nullptr, 0, 0, cs->cx, cs->cy <= 2 ? 0 : std::min(cs->cy, DEFAULT_WIDTH), 0x0200 | 0x0004 | 0x0002);
         if (ud_style(u) & UDS_AUTOBUDDY) { UI("user32", GetWindow, HWND (WINAPI *)(HWND, UINT)); set_buddy(u, GetWindow_(h, 3 /* GW_HWNDPREV */)); }
         return 0;
     }

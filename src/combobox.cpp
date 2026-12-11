@@ -63,7 +63,7 @@ enum : UINT { LB_ADDSTRING = 0x180, LB_INSERTSTRING = 0x181, LB_DELETESTRING = 0
        LB_SETITEMHEIGHT = 0x1A0, LB_GETITEMHEIGHT = 0x1A1, LB_FINDSTRINGEXACT = 0x1A2, LB_SETLOCALE = 0x1A5,
        LB_GETLOCALE = 0x1A6, LB_INITSTORAGE = 0x1A8 };
 constexpr LRESULT CB_ERR = -1;
-constexpr int BORDER = 2, ID_LIST = 1000, ID_EDIT = 1001;
+constexpr int BORDER = 3, ID_LIST = 1000, ID_EDIT = 1001;
 
 struct Combo : tt::ctl_base {
     Combo *next;        /* the list of live ones, under combos_lock */
@@ -138,7 +138,7 @@ int font_height(Combo *c)
 void measure(Combo *c)
 {
     int fh = font_height(c);
-    c->field_h = fh + 4;
+    c->field_h = fh + 2;
     int item_h = fh;
     if (owner_draw(c) && c->parent) {
         MEASUREITEMSTRUCT_ mi = { 3 /* ODT_COMBOBOX */, (UINT)ctl_id(c->hwnd), (UINT)-1, 0, (UINT)fh, 0 };
@@ -614,8 +614,10 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         c->font = (HANDLE)wp;
         if (c->edit) send(c->edit, m, wp, 0);
         send(c->list, m, wp, 0);
-        measure(c);
-        if (drops(c) && !c->dropped) { c->resizing = true; set_pos(h, nullptr, 0, 0, width(c), closed_h(c), 0x16); c->resizing = false; }
+        if (!(c->style & CBS_OWNERDRAWFIXED)) {
+            measure(c);
+            if (drops(c) && !c->dropped) { c->resizing = true; set_pos(h, nullptr, 0, 0, width(c), closed_h(c), 0x16); c->resizing = false; }
+        }
         layout(c);
         if (lp) invalidate(h);
         return 0;

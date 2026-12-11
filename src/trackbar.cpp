@@ -206,7 +206,6 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0081: t = ctl_attach<trackbar>(h); if (!t) return FALSE; t->hwnd = h; return defproc(h, m, wp, lp);
     case 0x0001: {   /* WM_CREATE */
         t->unicode = parent_unicode(h);
-        if (tb_style(t) & TBS_AUTOTICKS) recalc_tics(t);
         init_thumb(t);
         if (tb_style(t) & TBS_TOOLTIPS) {
             UI("user32", CreateWindowExW, HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *));
@@ -305,7 +304,7 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return TRUE;
     case 0x0400 + 5: {   /* TBM_SETPOS */
         LONG o = t->pos; t->pos = (LONG)lp; clamp(t);
-        if (wp && o != t->pos) redraw(t); else update_thumb(t);
+        if (wp && o != t->pos) redraw(t);
         return 0;
     }
     case 0x0400 + 6: {   /* TBM_SETRANGE: signed 16-bit limits */
@@ -313,8 +312,7 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         bool ch = lo != t->lo || hi != t->hi;
         t->lo = lo; t->hi = hi; clamp(t); update_page(t);
         if (ch && (tb_style(t) & TBS_AUTOTICKS)) recalc_tics(t);
-        update_thumb(t);
-        if (wp) invalidate(h);
+        if (wp) { update_thumb(t); invalidate(h); }
         return 0;
     }
     case 0x0400 + 7: {   /* TBM_SETRANGEMIN */
@@ -322,8 +320,7 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         t->lo = (LONG)lp; if (t->pos < t->lo) t->pos = t->lo;
         update_page(t);
         if (ch && (tb_style(t) & TBS_AUTOTICKS)) recalc_tics(t);
-        update_thumb(t);
-        if (wp) invalidate(h);
+        if (wp) { update_thumb(t); invalidate(h); }
         return 0;
     }
     case 0x0400 + 8: {   /* TBM_SETRANGEMAX */
@@ -332,8 +329,7 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         t->hi = (LONG)lp; if (t->pos > right) t->pos = right;
         update_page(t);
         if (ch && (tb_style(t) & TBS_AUTOTICKS)) recalc_tics(t);
-        update_thumb(t);
-        if (wp) invalidate(h);
+        if (wp) { update_thumb(t); invalidate(h); }
         return 0;
     }
     case 0x0400 + 9: t->tics.clear(); if (wp) invalidate(h); return 0;   /* TBM_CLEARTICS */
@@ -361,7 +357,7 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 18: return t->sel_hi;   /* TBM_GETSELEND */
     case 0x0400 + 19: t->sel_lo = t->sel_hi = 0; if (wp) invalidate(h); return 0;   /* TBM_CLEARSEL */
     case 0x0400 + 20:   /* TBM_SETTICFREQ */
-        if (tb_style(t) & TBS_AUTOTICKS) { t->freq = (WORD)wp; recalc_tics(t); invalidate(h); }
+        if (tb_style(t) & TBS_AUTOTICKS) { t->freq = (WORD)wp; recalc_tics(t); redraw(t); }
         return 0;
     case 0x0400 + 21: {   /* TBM_SETPAGESIZE: -1 returns to the default */
         LONG o = t->page;

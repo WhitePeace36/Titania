@@ -122,7 +122,7 @@ static bool lb_alive(HWND h, const listbox *b)
 
 static bool owner_draw(const listbox *b) { return b->style & (LBS_OWNERDRAWFIXED | LBS_OWNERDRAWVARIABLE); }
 static bool has_strings(const listbox *b) { return !owner_draw(b) || (b->style & LBS_HASSTRINGS); }
-static bool multi(const listbox *b) { return b->style & (LBS_MULTIPLESEL | LBS_EXTENDEDSEL); }
+static bool multi(const listbox *b) { return !(b->style & LBS_NOSEL) && (b->style & (LBS_MULTIPLESEL | LBS_EXTENDEDSEL)); }
 static int count(const listbox *b) { return (b->style & LBS_NODATA) && owner_draw(b) && !has_strings(b) ? b->nodata_count : (int)b->items.size(); }
 
 static std::u16string from_param(const listbox *b, LPARAM lp)
@@ -254,6 +254,7 @@ static int insert(listbox *b, int at, LPARAM lp, bool sorted)
     } else if (at > n) return LB_ERR;   /* past the end (Windows); -1 appends */
     else if (at < 0) at = n;
     b->items.insert(b->items.begin() + at, it);
+    if ((b->style & LBS_NODATA) && owner_draw(b) && !has_strings(b)) b->nodata_count = (int)b->items.size();
     if (b->cur >= at) b->cur++;
     if (b->caret >= at) b->caret++;
     if (b->anchor >= at) b->anchor++;
@@ -358,19 +359,32 @@ static void select_range(listbox *b, int a, int z, bool on)
     if (a > z) { int t = a; a = z; z = t; }
     for (int i = a < 0 ? 0 : a; i <= z && i < (int)b->items.size(); i++) b->items[i].sel = on;
 }
-static void click(listbox *b, int i, WPARAM keys)
+static void click(listbox *b, int i, WPARAM keys, bool from_key = false)
 {
-    if (i < 0 || (b->style & LBS_NOSEL)) return;
-    if (b->style & LBS_MULTIPLESEL) { if (i < (int)b->items.size()) b->items[i].sel = !b->items[i].sel; b->caret = i; }
-    else if (b->style & LBS_EXTENDEDSEL) {
-        if ((keys & 0x4 /* MK_SHIFT */) && b->anchor >= 0) { if (!(keys & 0x8)) select_only(b, -1); select_range(b, b->anchor, i, true); }
-        else if (keys & 0x8 /* MK_CONTROL */) { if (i < (int)b->items.size()) b->items[i].sel = !b->items[i].sel; b->anchor = i; }
-        else { select_only(b, i); b->anchor = i; }
+    if (i < 0) return;
+    if (multi(b)) {
+        if (b->style & LBS_EXTENDEDSEL) {
+            if ((keys & 0x4 /* MK_SHIFT */) && b->anchor >= 0) { if (!(keys & 0x8)) select_only(b, -1); select_range(b, b->anchor, i, true); }
+            else if (keys & 0x8 /* MK_CONTROL */) { if (i < (int)b->items.size()) b->items[i].sel = !b->items[i].sel; b->anchor = i; }
+            else { select_only(b, i); b->anchor = i; }
+            b->caret = i;
+        } else {
+            /* LBS_MULTIPLESEL: click toggles and updates anchor; arrow key moves caret only */
+            if (!from_key) {
+                if (i < (int)b->items.size()) b->items[i].sel = !b->items[i].sel;
+                b->anchor = i;
+            }
+            b->caret = i;
+        }
+    } else {
+        b->cur = i;
+        if (!(b->style & LBS_NOSEL)) select_only(b, i);
         b->caret = i;
-    } else { b->cur = i; select_only(b, i); b->caret = i; }
+        b->anchor = i;
+    }
     ensure_visible(b, i);
     redraw(b);
-    notify(b, LBN_SELCHANGE);
+    if (!(b->style & LBS_NOSEL)) notify(b, LBN_SELCHANGE);
 }
 
 static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
@@ -386,11 +400,17 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
         HWND hw = b->hwnd, par = b->parent; UINT id = b->id; bool od = owner_draw(b);
         ULONG_PTR data = b->items[(size_t)idx].data;
         b->items.erase(b->items.begin() + idx);
+        if ((b->style & LBS_NODATA) && owner_draw(b) && !has_strings(b)) b->nodata_count = (int)b->items.size();
         if (b->cur == idx) b->cur = -1; else if (b->cur > idx) b->cur--;
         if (b->caret >= idx && b->caret > 0) b->caret--;
         if (b->anchor >= (int)b->items.size()) b->anchor = (int)b->items.size() - 1;
         delete_notify_item(hw, par, id, od, idx, data);
         if (!lb_alive(hw, b)) return LB_ERR;
+        if (b->items.empty()) {
+            send(hw, 0x0184 /* LB_RESETCONTENT */, 0, 0);
+            if (!lb_alive(hw, b)) return LB_ERR;
+            return 0;
+        }
         set_top(b, b->top);
         redraw(b);
         return (LRESULT)b->items.size();
@@ -419,7 +439,7 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
         if (!valid) return LB_ERR;
         if (multi(b)) return (int)wp < (int)b->items.size() && b->items[(int)wp].sel;
         return (int)wp == b->cur;
-    case 0x0188: return multi(b) ? b->caret : b->cur;                              /* LB_GETCURSEL */
+    case 0x0188: return multi(b) ? (b->caret >= 0 ? b->caret : 0) : b->cur;        /* LB_GETCURSEL */
     case 0x0189:                                                                   /* LB_GETTEXT */
         if (!valid || (int)wp >= (int)b->items.size()) return LB_ERR;
         if (!has_strings(b)) { if (lp) *(ULONG_PTR *)lp = b->items[(int)wp].data; return sizeof(ULONG_PTR); }
@@ -483,7 +503,7 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
     case 0x019C: if (!valid) return LB_ERR; b->anchor = (int)wp; return 0;         /* LB_SETANCHORINDEX */
     case 0x019D: return b->anchor;                                                 /* LB_GETANCHORINDEX */
     case 0x019E: if (!valid) return LB_ERR; b->caret = (int)wp; ensure_visible(b, (int)wp); redraw(b); return 0;   /* LB_SETCARETINDEX */
-    case 0x019F: return b->caret >= 0 ? b->caret : (multi(b) ? 0 : b->cur);         /* LB_GETCARETINDEX */
+    case 0x019F: return b->caret >= 0 ? b->caret : 0;                              /* LB_GETCARETINDEX */
     case 0x01A0:                                                                   /* LB_SETITEMHEIGHT */
         if (LOWORD(lp) == 0 || LOWORD(lp) > 255) return LB_ERR;
         if ((b->style & LBS_OWNERDRAWVARIABLE) && (int)wp >= 0 && (int)wp < (int)b->items.size()) b->items[(int)wp].height = LOWORD(lp);
@@ -529,7 +549,7 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         b->style = w ? w->style : 0;
         b->id = w ? (UINT)w->id : 0;
         b->ansi = w && !w->unicode;
-        if ((b->style & LBS_OWNERDRAWVARIABLE) && (b->style & LBS_OWNERDRAWFIXED)) b->style &= ~LBS_OWNERDRAWFIXED;
+        if ((b->style & LBS_OWNERDRAWVARIABLE) && (b->style & LBS_OWNERDRAWFIXED)) b->style &= ~LBS_OWNERDRAWVARIABLE;
         if (b->style & LBS_EXTENDEDSEL) b->style &= ~LBS_MULTIPLESEL;
         b->refs = 2;   /* 1 for lb_map, 1 for local br */
         { std::lock_guard<std::mutex> l(lb_lock); lb_map[h] = b; }
@@ -599,7 +619,7 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!nn) return 0;
         if (to < 0) to = 0;
         if (to >= nn) to = nn - 1;
-        if (to != cur) click(b, to, 0);
+        if (to != cur) click(b, to, 0, true);
         return 0;
     }
     case 0x0082: {                                                                 /* WM_NCDESTROY */

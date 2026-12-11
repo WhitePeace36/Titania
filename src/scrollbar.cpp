@@ -612,15 +612,17 @@ static WINAPI BOOL tt_ScrollWindow(HWND h, int dx, int dy, const RECT *r, const 
 static LRESULT WINAPI scrollbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     switch (m) {
-    case 0x0081: {   /* WM_NCCREATE */
-        std::lock_guard<std::mutex> l(sb_lock);
-        sb_win &w = sb_map[h];
-        w = sb_win(); w.ctl = true; w.bar[SB_CTL].max = 0;
-        if (((CREATESTRUCTW_ *)lp)->style & 0x08000000 /* WS_DISABLED */) w.bar[SB_CTL].flags = ESB_DISABLE_BOTH;
-        return TRUE;
-    }
+    case 0x0081: return TRUE;   /* WM_NCCREATE */
     case 0x0001: {   /* WM_CREATE: aligned bars take the standard thickness */
         CREATESTRUCTW_ *cs = (CREATESTRUCTW_ *)lp;
+        tt_window *win = tt_window_get(h);
+        if (!win || win->wnd_extra < (int)sizeof(void *)) return 0;
+        {
+            std::lock_guard<std::mutex> l(sb_lock);
+            sb_win &w = sb_map[h];
+            w = sb_win(); w.ctl = true; w.bar[SB_CTL].max = 0;
+            if (cs->style & 0x08000000 /* WS_DISABLED */) w.bar[SB_CTL].flags = ESB_DISABLE_BOTH;
+        }
         UI("user32", MoveWindow, BOOL (WINAPI *)(HWND, int, int, int, int, BOOL));
         int cx = metric(2 /* SM_CXVSCROLL */) + 1, cy = metric(3 /* SM_CYHSCROLL */) + 1;
         LONG st = cs->style;
