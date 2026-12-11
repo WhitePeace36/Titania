@@ -1,0 +1,5 @@
+FAIL [test_group1_ntdll_kernelbase:261]: NtCreateDirectoryObject(ro root) got 0x00000000
+FAIL [test_group1_ntdll_kernelbase:330]: NtQueueApcThreadEx(special) got 0xc0000008
+FAIL [test_group1_ntdll_kernelbase:332]: NtQueueApcThreadEx(special) callback ran 0 times
+FAIL [test_group1_ntdll_kernelbase:343]: ConvA2P(NULL) got 0x800703e6
+FAIL [test_group1_ntdll_kernelbase:345]: ConvP2A(NULL) got 0x800703e6

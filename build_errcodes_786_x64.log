@@ -1,0 +1,30 @@
+**********************************************************************
+** Visual Studio 2026 Developer Command Prompt v18.12.1
+** Copyright (c) 2026 Microsoft Corporation
+**********************************************************************
+[vcvarsall.bat] Environment initialized for: 'x64'
+win26100_errcodes_786.c
+win26100_errcodes_786.obj : error LNK2019: unresolved external symbol __imp_accept referenced in function test_ws2_32
+win26100_errcodes_786.obj : error LNK2019: unresolved external symbol __imp_bind referenced in function test_ws2_32
+win26100_errcodes_786.obj : error LNK2019: unresolved external symbol __imp_closesocket referenced in function test_ws2_32
+win26100_errcodes_786.obj : error LNK2019: unresolved external symbol __imp_ioctlsocket referenced in function test_ws2_32
+win26100_errcodes_786.obj : error LNK2019: unresolved external symbol __imp_getpeername referenced in function test_ws2_32
+win26100_errcodes_786.obj : error LNK2019: unresolved external symbol __imp_getsockname referenced in function test_ws2_32
+win26100_errcodes_786.obj : error LNK2019: unresolved external symbol __imp_getsockopt referenced in function test_ws2_32
+win26100_errcodes_786.obj : error LNK2019: unresolved external symbol __imp_htonl referenced in function test_ws2_32
+win26100_errcodes_786.obj : error LNK2019: unresolved external symbol __imp_listen referenced in function test_ws2_32
+win26100_errcodes_786.obj : error LNK2019: unresolved external symbol __imp_recv referenced in function test_ws2_32
+win26100_errcodes_786.obj : error LNK2019: unresolved external symbol __imp_send referenced in function test_ws2_32
+win26100_errcodes_786.obj : error LNK2019: unresolved external symbol __imp_setsockopt referenced in function test_ws2_32
+win26100_errcodes_786.obj : error LNK2019: unresolved external symbol __imp_shutdown referenced in function test_ws2_32
+win26100_errcodes_786.obj : error LNK2019: unresolved external symbol __imp_socket referenced in function test_ws2_32
+win26100_errcodes_786.obj : error LNK2019: unresolved external symbol __imp_WSAStartup referenced in function test_ws2_32
+win26100_errcodes_786.obj : error LNK2019: unresolved external symbol __imp_WSACleanup referenced in function test_ws2_32
+win26100_errcodes_786.obj : error LNK2019: unresolved external symbol __imp_WSAGetLastError referenced in function test_ws2_32
+win26100_errcodes_786.obj : error LNK2019: unresolved external symbol __imp_WSAEnumProtocolsA referenced in function test_ws2_32
+win26100_errcodes_786.obj : error LNK2019: unresolved external symbol __imp_WSAEnumProtocolsW referenced in function test_ws2_32
+win26100_errcodes_786.obj : error LNK2019: unresolved external symbol __imp_WSAEventSelect referenced in function test_ws2_32
+win26100_errcodes_786.obj : error LNK2019: unresolved external symbol __imp_WSAAddressToStringA referenced in function test_ws2_32
+win26100_errcodes_786.obj : error LNK2019: unresolved external symbol __imp_WSAStringToAddressA referenced in function test_ws2_32
+win26100_errcodes_786.obj : error LNK2019: unresolved external symbol __imp_inet_pton referenced in function test_ws2_32
+out\errcodes_786_x64.exe : fatal error LNK1120: 23 unresolved externals

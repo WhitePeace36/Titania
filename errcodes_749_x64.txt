@@ -1,0 +1,3 @@
+FAIL [test_group1_ntdll_kernelbase:261]: NtCreateDirectoryObject(ro root) got 0x00000000
+FAIL [test_group1_ntdll_kernelbase:343]: ConvA2P(NULL) got 0x800703e6
+FAIL [test_group1_ntdll_kernelbase:345]: ConvP2A(NULL) got 0x800703e6

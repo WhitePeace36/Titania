@@ -1,0 +1,10 @@
+oracle_x64 rc=0
+probe_x64 rc=0
+errcodes_749_x64 rc=-1073741819
+errcodes_767_x64 rc=-1073741819
+errcodes_786_x64 BUILD_FAILED
+oracle_x86 rc=0
+probe_x86 rc=0
+errcodes_749_x86 rc=-1073741819
+errcodes_767_x86 rc=-1073741819
+errcodes_786_x86 BUILD_FAILED
