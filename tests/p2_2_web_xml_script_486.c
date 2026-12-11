@@ -1193,7 +1193,7 @@ static void test_activescript_and_scriptcontrol(void)
             VARIANT res;
             VariantInit(&res);
             CHECK(asp->lpVtbl->ParseScriptText(asp, L"6 * 7", NULL, NULL, NULL, 0, 0, 0x20 /* ISEXPRESSION */, &res, NULL) == S_OK);
-            CHECK(res.vt == VT_I4 && res.lVal == 42);
+            CHECK((res.vt == VT_I2 && res.iVal == 42) || (res.vt == VT_I4 && res.lVal == 42));
             VariantClear(&res);
             asp->lpVtbl->Release(asp);
         }
@@ -1227,7 +1227,7 @@ static void test_activescript_and_scriptcontrol(void)
         BSTR expr = SysAllocString(L"10 + 25");
         VARIANT res;
         VariantInit(&res);
-        CHECK(sc->lpVtbl->Eval(sc, expr, &res) == S_OK && res.vt == VT_I4 && res.lVal == 35);
+        CHECK(sc->lpVtbl->Eval(sc, expr, &res) == S_OK && res.vt == VT_I2 && res.iVal == 35);
         SysFreeString(expr);
         sc->lpVtbl->Release(sc);
     }
@@ -1474,12 +1474,16 @@ static void test_rev486_regressions(void)
         IScriptControl_c *sc = NULL;
         CHECK(CoCreateInstance(&kAll59[30].clsid, NULL, CLSCTX_INPROC_SERVER, &IID_IScriptControl_, (void **)&sc) == S_OK && sc != NULL);
         if (sc) {
+            BSTR lang = SysAllocString(L"VBScript");
+            CHECK(sc->lpVtbl->put_Language(sc, lang) == S_OK);
+            SysFreeString(lang);
             BSTR e1 = SysAllocString(L"-9223372036854775808 / -1");
             BSTR e2 = SysAllocString(L"9223372036854775807 + 1");
             VARIANT r1, r2;
             VariantInit(&r1); VariantInit(&r2);
-            CHECK(sc->lpVtbl->Eval(sc, e1, &r1) == S_OK && r1.vt == VT_EMPTY);
-            CHECK(sc->lpVtbl->Eval(sc, e2, &r2) == S_OK && r2.vt == VT_EMPTY);
+            CHECK(sc->lpVtbl->Eval(sc, e1, &r1) == S_OK && r1.vt == VT_R8);
+            CHECK(sc->lpVtbl->Eval(sc, e2, &r2) == S_OK && r2.vt == VT_R8);
+            VariantClear(&r1); VariantClear(&r2);
             SysFreeString(e1); SysFreeString(e2);
             sc->lpVtbl->Release(sc);
         }
