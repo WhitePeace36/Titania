@@ -491,7 +491,8 @@ int feature_registered_state(const ustr &product, const ustr &feature)
     bool m;
     if (!product_registered(product, &m)) return IS_UNKNOWN;
     ustr v;
-    return reg_get_str(root_of(m), userdata(m) + u"Products\\" + squash_guid(product) + u"\\Features", feature, v) ? IS_LOCAL : IS_ABSENT;
+    if (!reg_get_str(root_of(m), userdata(m) + u"Products\\" + squash_guid(product) + u"\\Features", feature, v)) return IS_ABSENT;
+    return (!v.empty() && v[0] == u'\x02') ? IS_SOURCE : IS_LOCAL;
 }
 
 static DWORD version_dword(const ustr &v)
@@ -552,9 +553,12 @@ void register_product(Package *p)
     ustr fk = features_key(m) + sq, ufk = userdata(m) + u"Products\\" + sq + u"\\Features";
     for (auto &kv : p->features) {
         const Feature &f = kv.second;
-        bool on = f.action == IS_LOCAL || (f.action == IS_UNKNOWN && f.installed == IS_LOCAL);
-        if (on) { reg_set_str(root, fk, kv.first, f.parent); reg_set_str(root, ufk, kv.first, ustr()); }
-        else { reg_delete_value(root, fk, kv.first); reg_delete_value(root, ufk, kv.first); }
+        int st = (f.action == IS_LOCAL || f.action == IS_SOURCE) ? f.action
+            : (f.action == IS_UNKNOWN && (f.installed == IS_LOCAL || f.installed == IS_SOURCE)) ? f.installed : IS_ABSENT;
+        if (st == IS_LOCAL || st == IS_SOURCE) {
+            reg_set_str(root, fk, kv.first, f.parent);
+            reg_set_str(root, ufk, kv.first, st == IS_SOURCE ? ustr(u"\x02") : ustr());
+        } else { reg_delete_value(root, fk, kv.first); reg_delete_value(root, ufk, kv.first); }
     }
     /* InstallProperties and the Uninstall key */
     time_t t = time(nullptr); struct tm tm; localtime_r(&t, &tm);
@@ -571,7 +575,8 @@ void register_product(Package *p)
         reg_set_str(r, key, u"InstallDate", S(date), view);
         reg_set_str(r, key, u"InstallLocation", p->prop(u"ARPINSTALLLOCATION"), view);
         reg_set_str(r, key, u"InstallSource", srcdir, view);
-        reg_set_str(r, key, u"ModifyPath", u"MsiExec.exe /I" + pc, view);
+        bool no_mod = !p->prop(u"ARPNOMODIFY").empty();
+        reg_set_str(r, key, u"ModifyPath", (no_mod ? u"MsiExec.exe /X" : u"MsiExec.exe /I") + pc, view);
         reg_set_str(r, key, u"UninstallString", u"MsiExec.exe /X" + pc, view);
         reg_set_dword(r, key, u"Version", version_dword(ver), view);
         reg_set_dword(r, key, u"VersionMajor", version_dword(ver) >> 24, view);
@@ -579,11 +584,15 @@ void register_product(Package *p)
         reg_set_dword(r, key, u"Language", (DWORD)lang, view);
         reg_set_dword(r, key, u"WindowsInstaller", 1, view);
         reg_set_dword(r, key, u"EstimatedSize", 0, view);
-        static const char *const arp[][2] = { { "ARPHELPLINK", "HelpLink" }, { "ARPURLINFOABOUT", "URLInfoAbout" }, { "ARPURLUPDATEINFO", "URLUpdateInfo" },
-            { "ARPCONTACT", "Contact" }, { "ARPCOMMENTS", "Comments" }, { "ARPHELPTELEPHONE", "HelpTelephone" }, { "ARPREADME", "Readme" },
-            { "USERNAME", "RegOwner" }, { "COMPANYNAME", "RegCompany" }, { "ProductID", "ProductID" } };
-        for (auto &a : arp) { ustr v = p->prop(S(a[0])); if (!v.empty()) reg_set_str(r, key, S(a[1]), v, view); }
-        if (!p->prop(u"ARPNOMODIFY").empty()) reg_set_dword(r, key, u"NoModify", 1, view);
+        static const char *const arp_always[][2] = {
+            { "ARPAUTHORIZEDCDFPREFIX", "AuthorizedCDFPrefix" }, { "ARPCOMMENTS", "Comments" },
+            { "ARPCONTACT", "Contact" }, { "ARPHELPLINK", "HelpLink" }, { "ARPHELPTELEPHONE", "HelpTelephone" },
+            { "ARPREADME", "Readme" }, { "ARPSIZE", "Size" }, { "ARPURLINFOABOUT", "URLInfoAbout" },
+            { "ARPURLUPDATEINFO", "URLUpdateInfo" } };
+        for (auto &a : arp_always) reg_set_str(r, key, S(a[1]), p->prop(S(a[0])), view);
+        static const char *const arp_opt[][2] = { { "USERNAME", "RegOwner" }, { "COMPANYNAME", "RegCompany" }, { "ProductID", "ProductID" } };
+        for (auto &a : arp_opt) { ustr v = p->prop(S(a[0])); if (!v.empty()) reg_set_str(r, key, S(a[1]), v, view); }
+        if (no_mod) reg_set_dword(r, key, u"NoModify", 1, view);
         if (!p->prop(u"ARPNOREPAIR").empty()) reg_set_dword(r, key, u"NoRepair", 1, view);
         if (!p->prop(u"ARPNOREMOVE").empty()) reg_set_dword(r, key, u"NoRemove", 1, view);
         if (!p->prop(u"ARPSYSTEMCOMPONENT").empty()) reg_set_dword(r, key, u"SystemComponent", 1, view);
@@ -2455,26 +2464,76 @@ static WINAPI UINT tt_MsiGetPatchInfoA(const char *patch, const char *attr, char
 }
 
 /* MsiEnumPatchesEx: (patch, product, context) of the products asked for */
-struct PatchRef { ustr patch, product; int ctx; };
+struct PatchRef { ustr patch, product, sid; int ctx; };
+static UINT read_patches_multi_sz(HKEY_ root, const ustr &pkey, std::vector<ustr> &out)
+{
+    HKEY_ h = nullptr;
+    if (api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(pkey), 0, 0x20019 | REG_VIEW64, &h)) return ERROR_SUCCESS;
+    typedef LONG (WINAPI *q_t)(HKEY_, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    DWORD type = 0, size = 0;
+    LONG e = api<q_t>("advapi32", "RegQueryValueExW")(h, wc(u"Patches"), nullptr, &type, nullptr, &size);
+    if (e) { close_key(h); return ERROR_SUCCESS; }
+    if (type != 7 /* REG_MULTI_SZ */ || size > 16u * 1024u * 1024u) { close_key(h); return E_BAD_CONFIGURATION; }
+    std::vector<uint8_t> d(size + 4);
+    e = api<q_t>("advapi32", "RegQueryValueExW")(h, wc(u"Patches"), nullptr, &type, d.data(), &size);
+    if (e) { close_key(h); return ERROR_SUCCESS; }
+    ustr raw((const char16_t *)d.data(), size / 2);
+    bool any_bad = false;
+    for (auto &x : multi_sz(raw)) {
+        if (x.size() != 32 || unsquash_guid(x).empty()) { any_bad = true; continue; }
+        DWORD vt = 0, vs = 0;
+        if (!api<q_t>("advapi32", "RegQueryValueExW")(h, wc(x), nullptr, &vt, nullptr, &vs))
+            out.push_back(x);
+    }
+    close_key(h);
+    if (any_bad && out.empty()) return E_BAD_CONFIGURATION;
+    return ERROR_SUCCESS;
+}
 static UINT enum_patches_ex(const ustr *code, const ustr *sid, DWORD ctx, DWORD filter, DWORD idx, PatchRef &out)
 {
     if (code && !valid_guid(*code)) return ERROR_INVALID_PARAMETER;
     if (!ctx || ctx > 7 || ((ctx & 4) && sid) || (sid && ieq(*sid, u"S-1-5-18"))) return ERROR_INVALID_PARAMETER;
     if (!filter || filter > 15) return ERROR_INVALID_PARAMETER;
+    ustr target_sid = (!sid || ieq(*sid, u"S-1-1-0")) ? user_sid() : *sid;
     std::vector<PatchRef> all;
-    for (auto &pr : all_products()) {
-        if (code && !ieq(pr.first, *code)) continue;
-        int c = pr.second ? 4 : 2;
-        if (!(ctx & c)) continue;
-        ustr sq = squash_guid(pr.first);
-        for (auto &sp : registered_patch_list(pr.second, sq)) {
-            ustr st;
-            reg_get_str(root_of(pr.second), userdata(pr.second) + u"Products\\" + sq + u"\\Patches\\" + sp, u"State", st);
-            int state = 1;
-            stoi_strict(st, state);
-            if (!(state & (int)filter)) continue;
-            all.push_back({ unsquash_guid(sp), pr.first, c });
+    auto collect_prod = [&](HKEY_ prod_root, const ustr &prod_base, HKEY_ ud_root, const ustr &ud_base, int c, const ustr &psid) -> UINT {
+        std::vector<ustr> prods;
+        if (code) {
+            ustr sq = squash_guid(*code);
+            if (!sq.empty() && reg_key_exists(prod_root, prod_base + sq)) prods.push_back(sq);
+        } else {
+            for (auto &sq : reg_subkeys(prod_root, prod_base))
+                if (sq.size() == 32 && !unsquash_guid(sq).empty()) prods.push_back(sq);
         }
+        for (auto &sq : prods) {
+            std::vector<ustr> plist;
+            UINT r = read_patches_multi_sz(prod_root, prod_base + sq + u"\\Patches", plist);
+            if (r) return r;
+            ustr pcode = unsquash_guid(sq);
+            for (auto &sp : plist) {
+                ustr st;
+                reg_get_str(ud_root, ud_base + u"Products\\" + sq + u"\\Patches\\" + sp, u"State", st);
+                int state = 1;
+                stoi_strict(st, state);
+                if (!(state & (int)filter)) continue;
+                all.push_back({ unsquash_guid(sp), pcode, psid, c });
+            }
+        }
+        return ERROR_SUCCESS;
+    };
+    if (ctx & 1 /* MSIINSTALLCONTEXT_USERMANAGED */) {
+        ustr base = u"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\Managed\\" + target_sid + u"\\Installer\\Products\\";
+        ustr ud = INSTALLER + target_sid + u"\\";
+        UINT r = collect_prod(reg_root(2), base, reg_root(2), ud, 1, target_sid);
+        if (r) return r;
+    }
+    if (ctx & 2 /* MSIINSTALLCONTEXT_USERUNMANAGED */) {
+        UINT r = collect_prod(root_of(false), products_key(false), root_of(false), userdata(false), 2, target_sid);
+        if (r) return r;
+    }
+    if (ctx & 4 /* MSIINSTALLCONTEXT_MACHINE */) {
+        UINT r = collect_prod(root_of(true), products_key(true), root_of(true), userdata(true), 4, ustr());
+        if (r) return r;
     }
     if (idx >= all.size()) return ERROR_NO_MORE_ITEMS;
     out = all[idx];
@@ -2490,7 +2549,7 @@ static WINAPI UINT tt_MsiEnumPatchesExW(const WCHAR *code, const WCHAR *sid, DWO
     if (patch) memcpy(patch, pr.patch.c_str(), 39 * 2);
     if (target) memcpy(target, pr.product.c_str(), 39 * 2);
     if (octx) *octx = pr.ctx;
-    if (sidlen) return copy_out_w(pr.ctx == 4 ? ustr() : user_sid(), osid, sidlen);
+    if (sidlen) return copy_out_w(pr.sid, osid, sidlen);
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiEnumPatchesExA(const char *code, const char *sid, DWORD ctx, DWORD filter, DWORD idx, char *patch, char *target, int *octx, char *osid, DWORD *sidlen)
@@ -2503,7 +2562,17 @@ static WINAPI UINT tt_MsiEnumPatchesExA(const char *code, const char *sid, DWORD
     if (patch) memcpy(patch, u8(pr.patch).c_str(), 39);
     if (target) memcpy(target, u8(pr.product).c_str(), 39);
     if (octx) *octx = pr.ctx;
-    if (sidlen) return copy_out_a(pr.ctx == 4 ? ustr() : user_sid(), osid, sidlen);
+    if (sidlen) {
+        std::string s8 = u8(pr.sid);
+        if (!osid) { *sidlen = (DWORD)(s8.size() * 2); return ERROR_SUCCESS; }
+        if (*sidlen <= s8.size()) {
+            if (*sidlen > 0) { memcpy(osid, s8.data(), *sidlen - 1); osid[*sidlen - 1] = 0; }
+            *sidlen = (DWORD)(s8.size() * 2);
+            return ERROR_MORE_DATA;
+        }
+        memcpy(osid, s8.c_str(), s8.size() + 1);
+        *sidlen = (DWORD)s8.size();
+    }
     return ERROR_SUCCESS;
 }
 /* MsiEnumPatches: the applied patches of a product and their transforms */

@@ -964,7 +964,7 @@ bool tokenize(const ustr &q, std::vector<Token> &out)
     return true;
 }
 
-struct ColRef { ustr table, name; int ti = -1, ci = -1; };
+struct ColRef { ustr table, name; int ti = -1, ci = -1; bool literal = false; };
 enum Op { X_AND, X_OR, X_NOT, X_CMP, X_ISNULL, X_NOTNULL, X_COL, X_INT, X_STR, X_PARAM };
 struct Expr {
     Op op;
@@ -1141,7 +1141,12 @@ struct Parser {
             q->kind = Query::SELECT;
             q->distinct = kw("DISTINCT");
             if (sym("*")) q->star = true;
-            else do { ColRef c; if (!colref(c)) return false; q->sel.push_back(c); } while (sym(","));
+            else do {
+                ColRef c;
+                if (peek().t == T_STR) { c.literal = true; c.name = t[p++].s; }
+                else if (!colref(c)) return false;
+                q->sel.push_back(c);
+            } while (sym(","));
             if (!kw("FROM")) return false;
             do { ustr n; if (!ident(n)) return false; q->from.push_back(n); } while (sym(","));
             if (kw("WHERE")) { q->where = expr(); if (!q->where) return false; }
@@ -1490,7 +1495,7 @@ bool resolve(Database *db, Query &q)
                 Table *t = db->table(q.from[i]);
                 for (size_t c = 0; c < t->cols.size(); c++) { ColRef r; r.table = q.from[i]; r.name = t->cols[c].name; r.ti = (int)i; r.ci = (int)c; q.sel.push_back(r); }
             }
-        } else for (auto &c : q.sel) if (!resolve_col(db, q, c)) return false;
+        } else for (auto &c : q.sel) if (!c.literal && !resolve_col(db, q, c)) return false;
         for (auto &c : q.order) if (!resolve_col(db, q, c)) return false;
     }
     for (auto &c : q.set_cols) if (!resolve_col(db, q, c)) return false;
@@ -1563,6 +1568,7 @@ bool sql_columns(Database *db, Query &q, std::vector<ustr> &names, std::vector<u
 {
     if (q.kind != Query::SELECT) return false;
     for (auto &c : q.sel) {
+        if (c.literal) { names.push_back(c.name); types.push_back(u"s0"); continue; }
         Table *t = db->table(q.from[c.ti]);
         if (!t) return false;
         names.push_back(t->cols[c.ci].name);
@@ -1605,6 +1611,7 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
             Ptr<Record> rec(new Record(q.sel.size()));
             for (size_t i = 0; i < q.sel.size(); i++) {
                 const ColRef &c = q.sel[i];
+                if (c.literal) { rec->f[i + 1] = Field::of(c.name); continue; }
                 Table *t = db->table(q.from[c.ti]);
                 const Field &f = tu[c.ti]->v[c.ci];
                 if (t->name == u"_Storages" && c.ci == 1) {

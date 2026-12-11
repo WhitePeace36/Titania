@@ -315,12 +315,10 @@ static void glsurf_unref_locked(glsurf *s)
 }
 
 static __thread glctx *cur_ctx;
-static bool gl_ctx_has_win32_mem_ext()
+static bool gl_ctx_has_ext(const char *tok)
 {
-    if (!cur_ctx) return false;
-    if (cur_ctx->win32_mem_ext >= 0) return cur_ctx->win32_mem_ext != 0;
+    if (!cur_ctx || !tok) return false;
     bool has = false;
-    static const char tok[] = "GL_EXT_memory_object_win32";
     auto get_str = __atomic_load_n(&p_glGetString, __ATOMIC_ACQUIRE);
     auto get_stri = __atomic_load_n(&p_glGetStringi, __ATOMIC_ACQUIRE);
     auto get_iv = __atomic_load_n(&real_glGetIntegerv, __ATOMIC_ACQUIRE);
@@ -343,12 +341,19 @@ static bool gl_ctx_has_win32_mem_ext()
     } else if (get_str && (void *)get_str != (void *)gl_noop) {
         const char *ext = (const char *)get_str(0x1F03 /* GL_EXTENSIONS */);
         if (ext) {
-            const size_t n = sizeof(tok) - 1;
+            const size_t n = strlen(tok);
             for (const char *p = ext; (p = strstr(p, tok)); p += n) {
                 if ((p == ext || p[-1] == ' ') && (p[n] == '\0' || p[n] == ' ')) { has = true; break; }
             }
         }
     }
+    return has;
+}
+static bool gl_ctx_has_win32_mem_ext()
+{
+    if (!cur_ctx) return false;
+    if (cur_ctx->win32_mem_ext >= 0) return cur_ctx->win32_mem_ext != 0;
+    bool has = gl_ctx_has_ext("GL_EXT_memory_object_win32");
     cur_ctx->win32_mem_ext = has ? 1 : 0;
     return has;
 }
@@ -967,7 +972,8 @@ static WINAPI BOOL tt_wglChoosePixelFormatARB(HDC dc, const int *ia, const float
                 if (a == WGL_ACCELERATION_ARB && v != WGL_FULL_ACCELERATION_ARB) fits = false;
                 else if (a != WGL_ACCELERATION_ARB && (have != 0) != (v != 0)) fits = false;
                 break;
-            case WGL_SWAP_METHOD_ARB: case WGL_COLORSPACE_EXT: break;
+            case WGL_SWAP_METHOD_ARB: if (have != v) fits = false; break;
+            case WGL_COLORSPACE_EXT: break;
             case WGL_FRAMEBUFFER_SRGB_CAPABLE_ARB: if (v && !have) fits = false; break;
             default:
                 if (have < v) fits = false;
@@ -976,7 +982,12 @@ static WINAPI BOOL tt_wglChoosePixelFormatARB(HDC dc, const int *ia, const float
         }
         if (fits) ok.push_back({ score, fi });
     }
-    std::stable_sort(ok.begin(), ok.end(), [](auto &x, auto &y) { return x.first < y.first; });
+    std::stable_sort(ok.begin(), ok.end(), [](auto &x, auto &y) {
+        if (x.first != y.first) return x.first < y.first;
+        const pixfmt &fx = fmts[x.second - 1], &fy = fmts[y.second - 1];
+        if (fx.depth != fy.depth) return fx.depth < fy.depth;
+        return fx.stencil < fy.stencil;
+    });
     UINT n = 0;
     for (auto &[s, fi] : ok) { if (n >= max) break; if (out) out[n] = fi; n++; }
     *count = n;
@@ -1349,11 +1360,45 @@ static const gl_func *gl_find(const char *name)
     }
     return nullptr;
 }
+static const char *required_gl_ext(const char *name)
+{
+    /* Mesa/libglvnd's eglGetProcAddress returns a non-NULL generic stub for any gl* name,
+     * even for unsupported vendor extensions; gate known vendor-extension families against GL_EXTENSIONS. */
+    static const struct { const char *sub, *ext; } rules[] = {
+        { "PathNV",               "GL_NV_path_rendering" },
+        { "PathsNV",              "GL_NV_path_rendering" },
+        { "ObjectBufferATI",      "GL_ATI_vertex_array_object" },
+        { "CommandListNV",        "GL_NV_command_list" },
+        { "CommandListsNV",       "GL_NV_command_list" },
+        { "StateNV",              "GL_NV_command_list" },
+        { "StatesNV",             "GL_NV_command_list" },
+        { "DrawCommandsNV",       "GL_NV_command_list" },
+        { "FenceAPPLE",           "GL_APPLE_fence" },
+        { "FencesAPPLE",          "GL_APPLE_fence" },
+        { "FenceNV",              "GL_NV_fence" },
+        { "FencesNV",             "GL_NV_fence" },
+        { "OcclusionQueryNV",     "GL_NV_occlusion_query" },
+        { "OcclusionQueriesNV",   "GL_NV_occlusion_query" },
+        { "TransformFeedbackNV",  "GL_NV_transform_feedback2" },
+        { "TransformFeedbacksNV", "GL_NV_transform_feedback2" },
+        { "VertexArrayAPPLE",     "GL_APPLE_vertex_array_object" },
+        { "VertexArraysAPPLE",    "GL_APPLE_vertex_array_object" },
+        { "ProgramNV",            "GL_NV_vertex_program" },
+        { "ProgramsNV",           "GL_NV_vertex_program" },
+        { "ShaderProgramEXT",     "GL_EXT_separate_shader_objects" },
+    };
+    for (const auto &r : rules)
+        if (strstr(name, r.sub)) return r.ext;
+    return nullptr;
+}
 static WINAPI void *tt_wglGetProcAddress(const char *name)
 {
     size_t len = 0;
     if (!name || !tt_safe_strnlen(name, 1, 256, &len) || len == 0 || len >= 256 || !gl_ready()) return nullptr;
     for (auto &e : wgl_ext) if (!strcmp(e.name, name)) return e.fn;
+    if (cur_ctx) {
+        if (const char *req = required_gl_ext(name); req && !gl_ctx_has_ext(req)) return nullptr;
+    }
     const gl_func *f = gl_find(name);
     return f && *f->host != (void *)gl_noop ? f->thunk : nullptr;
 }

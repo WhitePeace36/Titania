@@ -1758,7 +1758,7 @@ struct WS_ERROR {
     bool hasFault = false;
     WS_FAULT fault{};
     WS_HEAP *faultHeap = nullptr;
-    WS_STRING faultAction{};
+    WS_XML_STRING faultAction{};
     WS_XML_BUFFER *faultHeader = nullptr;
 };
 

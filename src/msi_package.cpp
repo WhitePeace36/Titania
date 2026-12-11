@@ -386,7 +386,8 @@ struct Formatter {
             if (it != p->file_index.end()) v = p->files[it->second].target;
         } else if (k[0] == u'$') {
             auto it = p->comps.find(k.substr(1));
-            if (it != p->comps.end()) v = p->target_path(it->second.dir);
+            if (it != p->comps.end())
+                v = it->second.action == IS_SOURCE ? p->source_path(it->second.dir) : p->target_path(it->second.dir);
         } else v = p->prop(k);
         if (v.empty()) empty_sub = true;
         return v;
@@ -437,7 +438,7 @@ ustr format_record(Package *p, const Record &rec)
 {
     if (rec.null(0)) {
         ustr o;
-        for (UINT i = 1; i <= rec.count(); i++) o += itos(i) + u": " + rec.str(i) + u" ";
+        for (UINT i = 1; i <= rec.count(); i++) o += itos(i) + u": " + (p ? p->format(rec.str(i)) : rec.str(i)) + u" ";
         return o;
     }
     Formatter f{ p, &rec };
@@ -731,6 +732,7 @@ static void split_list(const ustr &v, std::vector<ustr> &out)
 UINT Package::costing()
 {
     tt::ScopedLock l(lock);
+    cost_initialized = true;
     resolve_dirs();
     ustr pc = product_code(this);
     bool installed = !prop(u"Installed").empty();
@@ -758,7 +760,9 @@ UINT Package::costing()
             }
         } else if (installed) {
             /* components without an id: installed with their features */
-            for (auto &f : c.features) if (features.count(f) && features[f].installed == IS_LOCAL) c.installed = IS_LOCAL;
+            for (auto &f : c.features)
+                if (features.count(f) && (features[f].installed == IS_LOCAL || features[f].installed == IS_SOURCE))
+                    c.installed = features[f].installed;
         }
     }
     if (any_reg_dir) {
@@ -788,13 +792,16 @@ UINT Package::costing()
         Feature &f = features[n];
         f.action = IS_UNKNOWN;
         if (f.request != IS_UNKNOWN) { f.action = f.request; continue; }   /* MsiSetFeatureState */
+        int def_act = (f.attrs & 0x01 /* FavorSource */) ? IS_SOURCE : IS_LOCAL;
         if (listed(remove, n)) f.action = IS_ABSENT;
-        else if (listed(addlocal, n) || listed(addsource, n) || listed(adddefault, n)) f.action = IS_LOCAL;
-        else if (listed(reinstall, n) && f.installed == IS_LOCAL) f.action = IS_LOCAL;
-        else if (listed(reinstall, n) && patch_added_features.count(n) && f.level > 0 && f.level <= install_level) f.action = IS_LOCAL;
-        else if (!installed && !explicit_sel) f.action = (f.level > 0 && f.level <= install_level) ? IS_LOCAL : IS_UNKNOWN;
+        else if (listed(addlocal, n)) f.action = IS_LOCAL;
+        else if (listed(addsource, n)) f.action = IS_SOURCE;
+        else if (listed(adddefault, n)) f.action = def_act;
+        else if (listed(reinstall, n) && (f.installed == IS_LOCAL || f.installed == IS_SOURCE)) f.action = f.installed;
+        else if (listed(reinstall, n) && patch_added_features.count(n) && f.level > 0 && f.level <= install_level) f.action = def_act;
+        else if (!installed && !explicit_sel) f.action = (f.level > 0 && f.level <= install_level) ? def_act : IS_UNKNOWN;
         else if (!installed && explicit_sel && remove.empty() && addlocal.empty() && !reinstall.empty()) f.action = IS_UNKNOWN;
-        if (f.level <= 0 && f.action == IS_LOCAL && !listed(addlocal, n)) f.action = IS_UNKNOWN;
+        if (f.level <= 0 && (f.action == IS_LOCAL || f.action == IS_SOURCE) && !listed(addlocal, n) && !listed(addsource, n)) f.action = IS_UNKNOWN;
     }
     /* children follow parents that go away or are not installed */
     for (int pass = 0; pass < 8; pass++)
@@ -802,30 +809,34 @@ UINT Package::costing()
             Feature &f = features[n];
             if (f.parent.empty() || !features.count(f.parent)) continue;
             Feature &pf = features[f.parent];
-            if (pf.action == IS_ABSENT && f.installed == IS_LOCAL) f.action = IS_ABSENT;
-            if (pf.action == IS_ABSENT && f.action == IS_LOCAL) f.action = IS_ABSENT;
-            bool parent_off = pf.action != IS_LOCAL && pf.installed != IS_LOCAL;
-            if (parent_off && f.action == IS_LOCAL) f.action = IS_UNKNOWN;
+            if (pf.action == IS_ABSENT && (f.installed == IS_LOCAL || f.installed == IS_SOURCE)) f.action = IS_ABSENT;
+            if (pf.action == IS_ABSENT && (f.action == IS_LOCAL || f.action == IS_SOURCE)) f.action = IS_ABSENT;
+            bool parent_off = pf.action != IS_LOCAL && pf.action != IS_SOURCE && pf.installed != IS_LOCAL && pf.installed != IS_SOURCE;
+            if (parent_off && (f.action == IS_LOCAL || f.action == IS_SOURCE)) f.action = IS_UNKNOWN;
         }
     /* components follow their features */
     for (auto &kv : comps) {
         Comp &c = kv.second;
         c.action = IS_UNKNOWN;
         if (c.request != IS_UNKNOWN) { c.action = c.request; continue; }
-        bool want = false, keep = false;
+        bool want_local = false, want_source = false, keep = false;
         for (auto &fn : c.features) {
             auto it = features.find(fn);
             if (it == features.end()) continue;
-            if (it->second.action == IS_LOCAL) want = true;
-            else if (it->second.action == IS_UNKNOWN && it->second.installed == IS_LOCAL) keep = true;
+            if (it->second.action == IS_LOCAL) want_local = true;
+            else if (it->second.action == IS_SOURCE) want_source = true;
+            else if (it->second.action == IS_UNKNOWN && (it->second.installed == IS_LOCAL || it->second.installed == IS_SOURCE)) keep = true;
         }
         bool cond_ok = c.condition.empty() || eval_condition(c.condition) != 0;
         c.enabled = cond_ok;
-        if (want && cond_ok) {
+        bool c_inst = c.installed == IS_LOCAL || c.installed == IS_SOURCE;
+        if ((want_local || want_source) && cond_ok) {
             bool reinstalling = !reinstall.empty();
-            if (c.installed != IS_LOCAL || reinstalling) c.action = IS_LOCAL;
-        } else if (!want && !keep && c.installed == IS_LOCAL) c.action = IS_ABSENT;
-        else if (want && !cond_ok && c.installed == IS_LOCAL && (c.attrs & 0x40 /* transitive */)) c.action = IS_ABSENT;
+            int mode = c.attrs & 0x03; /* 0=LocalOnly, 1=SourceOnly, 2=Optional */
+            int target = (mode == 1) ? IS_SOURCE : (mode == 0) ? IS_LOCAL : (want_local ? IS_LOCAL : IS_SOURCE);
+            if (c.installed != target || reinstalling) c.action = target;
+        } else if (!want_local && !want_source && !keep && c_inst) c.action = IS_ABSENT;
+        else if ((want_local || want_source) && !cond_ok && c_inst && (c.attrs & 0x40 /* transitive */)) c.action = IS_ABSENT;
     }
     /* file targets */
     for (auto &f : files) {
@@ -2831,8 +2842,8 @@ static bool all_features_gone(Package *p)
 {
     for (auto &kv : p->features) {
         const Feature &f = kv.second;
-        if (f.action == IS_LOCAL) return false;
-        if (f.action == IS_UNKNOWN && f.installed == IS_LOCAL) return false;
+        if (f.action == IS_LOCAL || f.action == IS_SOURCE) return false;
+        if (f.action == IS_UNKNOWN && (f.installed == IS_LOCAL || f.installed == IS_SOURCE)) return false;
     }
     return true;
 }
@@ -2854,7 +2865,7 @@ UINT Package::do_action(const ustr &a)
     ActionRedir redir;
     MachineWrites machine_(per_machine());
     static const char *const nothing[] = {
-        "CostInitialize", "FileCost", "InstallValidate", "ValidateProductID", "AllocateRegistrySpace", "ResolveSource", "ExecuteAction", "IsolateComponents",
+        "FileCost", "InstallValidate", "ValidateProductID", "AllocateRegistrySpace", "ResolveSource", "ExecuteAction", "IsolateComponents",
         "MigrateFeatureStates", "RegisterUser", "PublishFeatures", "UnpublishFeatures", "PublishProduct", "UnpublishProduct", "CCPSearch", "RMCCPSearch",
         "InstallSFPCatalogFile", "BindImage", "PublishComponents", "UnpublishComponents", "DisableRollback",
         "InstallAdminPackage", "SetODBCFolders", "InstallODBC", "RemoveODBC",
@@ -2896,6 +2907,7 @@ UINT Package::do_action(const ustr &a)
     if (a == u"AppSearch") return act_app_search(this);
     if (a == u"LaunchConditions") return act_launch_conditions(this);
     if (a == u"FindRelatedProducts") return act_find_related(this);
+    if (a == u"CostInitialize") { tt::ScopedLock l(lock); cost_initialized = true; resolve_dirs(); return ERROR_SUCCESS; }
     if (a == u"CostFinalize") return costing();
     if (a == u"InstallInitialize") {
         script_mode = true;
@@ -3422,7 +3434,7 @@ static UINT get_target(DWORD h, const ustr &dir, ustr &v, bool source)
     if (DWORD rh = remote_of(h, O_PACKAGE)) return r_get_target(rh, dir, v, source);
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
-    if (!p->dirs.count(dir)) return E_DIRECTORY;
+    if (!p->cost_initialized || !p->dirs.count(dir)) return E_DIRECTORY;
     v = source ? p->source_path(dir) : p->target_path(dir);
     return ERROR_SUCCESS;
 }
@@ -3480,6 +3492,7 @@ static UINT comp_state(DWORD h, const ustr &c, int *inst, int *act, bool feature
     if (DWORD rh = remote_of(h, O_PACKAGE)) return r_comp_state(rh, c, inst, act, feature);
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
+    if (!p->cost_initialized) return feature ? E_UNKNOWN_FEATURE : E_UNKNOWN_COMPONENT;
     if (feature) {
         auto it = p->features.find(c);
         if (it == p->features.end()) return E_UNKNOWN_FEATURE;
@@ -3503,7 +3516,7 @@ static UINT set_state(DWORD h, const ustr &c, int state, bool feature)
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
     if (state != IS_LOCAL && state != IS_ABSENT && state != IS_SOURCE && state != IS_ADVERTISED && state != IS_UNKNOWN && state != IS_DEFAULT) return ERROR_INVALID_PARAMETER;
-    if (state == IS_SOURCE || state == IS_DEFAULT) state = IS_LOCAL;
+    if (state == IS_DEFAULT) state = IS_LOCAL;
     tt::ScopedLock l(p->lock);
     if (feature) {
         auto it = p->features.find(c);

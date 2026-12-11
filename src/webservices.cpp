@@ -682,7 +682,7 @@ HRESULT WINAPI WsCopyError(WS_ERROR *source, WS_ERROR *target) {
                 if (SUCCEEDED(hr)) target->hasFault = true;
             }
             if (SUCCEEDED(hr) && source->faultAction.length > 0) {
-                hr = heap_dup_ws_string(target->faultHeap, source->faultAction, &target->faultAction, true);
+                hr = heap_dup_xml_string(target->faultHeap, source->faultAction, &target->faultAction);
             }
             if (SUCCEEDED(hr) && source->faultHeader) {
                 hr = deep_copy_xml_buffer(target->faultHeap, source->faultHeader, &target->faultHeader);
@@ -750,9 +750,9 @@ HRESULT WINAPI WsGetErrorString(WS_ERROR *error, ULONG index, WS_STRING *string)
         pthread_mutex_unlock(&error->lock);
         return E_INVALIDARG;
     }
-    auto &s = error->strings[index];
+    auto &s = error->strings[error->strings.size() - 1 - index];
     string->length = (ULONG)s.size();
-    string->chars = s.empty() ? nullptr : (WCHAR *)s.data();
+    string->chars = (WCHAR *)s.c_str();
     pthread_mutex_unlock(&error->lock);
     return S_OK;
 }
@@ -782,8 +782,8 @@ HRESULT WINAPI WsGetFaultErrorProperty(WS_ERROR *error, WS_FAULT_ERROR_PROPERTY_
             }
             break;
         case WS_FAULT_ERROR_PROPERTY_ACTION:
-            if (valueSize != sizeof(WS_STRING)) hr = E_INVALIDARG;
-            else memcpy(value, &error->faultAction, sizeof(WS_STRING));
+            if (valueSize != sizeof(WS_XML_STRING)) hr = E_INVALIDARG;
+            else memcpy(value, &error->faultAction, sizeof(WS_XML_STRING));
             break;
         case WS_FAULT_ERROR_PROPERTY_HEADER:
             if (valueSize != sizeof(WS_XML_BUFFER *)) hr = E_INVALIDARG;
@@ -811,14 +811,23 @@ HRESULT WINAPI WsSetFaultErrorProperty(WS_ERROR *error, WS_FAULT_ERROR_PROPERTY_
             if (valueSize != sizeof(WS_FAULT)) { hr = E_INVALIDARG; break; }
             const WS_FAULT *src = (const WS_FAULT *)value;
             hr = deep_copy_fault(error->faultHeap, src, &error->fault);
-            if (SUCCEEDED(hr)) error->hasFault = true;
+            if (SUCCEEDED(hr)) {
+                error->hasFault = true;
+                if (error->fault.reasonCount > 0 && error->fault.reasons &&
+                    error->fault.reasons[0].text.chars && error->fault.reasons[0].text.length > 0) {
+                    std::u16string msg = u"The fault reason was: '";
+                    msg.append((const char16_t *)error->fault.reasons[0].text.chars, error->fault.reasons[0].text.length);
+                    msg += u"'.";
+                    error->strings.push_back(std::move(msg));
+                }
+            }
             break;
         }
         case WS_FAULT_ERROR_PROPERTY_ACTION: {
-            if (valueSize != sizeof(WS_STRING)) { hr = E_INVALIDARG; break; }
-            const WS_STRING *src = (const WS_STRING *)value;
-            if (!probe_ws_string(src)) { hr = E_INVALIDARG; break; }
-            hr = heap_dup_ws_string(error->faultHeap, *src, &error->faultAction, true);
+            if (valueSize != sizeof(WS_XML_STRING)) { hr = E_INVALIDARG; break; }
+            const WS_XML_STRING *src = (const WS_XML_STRING *)value;
+            if (!probe_xml_string(src)) { hr = E_INVALIDARG; break; }
+            hr = heap_dup_xml_string(error->faultHeap, *src, &error->faultAction);
             break;
         }
         case WS_FAULT_ERROR_PROPERTY_HEADER: {
@@ -858,9 +867,7 @@ HRESULT WINAPI WsGetFaultErrorDetail(WS_ERROR *error,
     }
     /* Optional action check */
     if (faultDetailDescription->action && probe_xml_string(faultDetailDescription->action)) {
-        std::string actUtf8 = utf16_to_utf8(error->faultAction.chars, error->faultAction.length);
-        WS_XML_STRING actWs = make_xml_string_view(actUtf8);
-        if (error->faultAction.length > 0 && !xml_str_eq(&actWs, faultDetailDescription->action)) {
+        if (error->faultAction.length > 0 && !xml_str_eq(&error->faultAction, faultDetailDescription->action)) {
             pthread_mutex_unlock(&error->lock);
             if (readOption == WS_READ_OPTIONAL_POINTER) {
                 if (valueSize < sizeof(void *)) return E_INVALIDARG;

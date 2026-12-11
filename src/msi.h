@@ -327,8 +327,8 @@ Database *package_db(Package *p);
 enum : int { IS_UNKNOWN = -1, IS_INVALIDARG = -2, IS_BADCONFIG = -6, IS_ADVERTISED = 1, IS_ABSENT = 2, IS_LOCAL = 3, IS_SOURCE = 4, IS_DEFAULT = 5 };
 
 struct Dir { ustr parent, target_name, source_name; ustr target, source; bool resolved = false, busy = false; };
-struct Feature { ustr parent, directory, title, description; int level = 1, attrs = 0, installed = IS_ABSENT, action = IS_UNKNOWN, request = IS_UNKNOWN; };
-struct Comp { ustr id, dir, condition, keypath; int attrs = 0, installed = IS_ABSENT, action = IS_UNKNOWN, request = IS_UNKNOWN; std::vector<ustr> features; bool enabled = true; };
+struct Feature { ustr parent, directory, title, description; int level = 1, attrs = 0, installed = IS_UNKNOWN, action = IS_UNKNOWN, request = IS_UNKNOWN; };
+struct Comp { ustr id, dir, condition, keypath; int attrs = 0, installed = IS_UNKNOWN, action = IS_UNKNOWN, request = IS_UNKNOWN; std::vector<ustr> features; bool enabled = true; };
 struct File { ustr key, comp, name, version, lang; int size = 0, attrs = 0, seq = 0; ustr target; };
 
 /* a patch applied to a package (this run's or registered with the product) */
@@ -387,7 +387,7 @@ struct Package : Obj {
     std::map<ustr, Comp> comps;
     std::vector<File> files;
     std::map<ustr, size_t> file_index;
-    bool costed = false, dirs_resolved = false, script_mode = false, in_deferred = false, rollback_mode = false, commit_mode = false;
+    bool cost_initialized = false, costed = false, dirs_resolved = false, script_mode = false, in_deferred = false, rollback_mode = false, commit_mode = false;
     std::vector<std::function<UINT()>> script, commit_script;
     std::map<ustr, ustr> deferred_props;     /* CustomActionData, ProductCode, UserSID while a deferred action runs */
     ustr package_path;                       /* Windows path of the database file */

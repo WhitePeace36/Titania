@@ -119,10 +119,17 @@ MSX_GUID(IID_ParseErrorCollection_, 0x3efaa429, 0x272f, 0x11d2, 0x83, 0x6f, 0x00
 MSX_GUID(IID_IDSOControl_, 0x310afa62, 0x0575, 0x11d2, 0x9c, 0xa9, 0x00, 0x60, 0xb0, 0xec, 0x3d, 0x39);
 MSX_GUID(IID_ISchemaItem_, 0x50ea08b3, 0xdd1b, 0x4664, 0x9a, 0x50, 0xc2, 0xf4, 0x0f, 0x4b, 0xd7, 0x9a);
 MSX_GUID(IID_ISchema_, 0x50ea08b4, 0xdd1b, 0x4664, 0x9a, 0x50, 0xc2, 0xf4, 0x0f, 0x4b, 0xd7, 0x9a);
+MSX_GUID(IID_SchemaCollection, 0x373984c8, 0xb845, 0x449b, 0x91, 0xe7, 0x45, 0xac, 0x83, 0x03, 0x6a, 0xde);
+MSX_GUID(IID_SchemaCollection2, 0x50ea08b0, 0xdd1b, 0x4664, 0x9a, 0x50, 0xc2, 0xf4, 0x0f, 0x4b, 0xd7, 0x9a);
 MSX_GUID(IID_Selection, 0xaa634fc7, 0x5888, 0x44a7, 0xa2, 0x57, 0x3a, 0x47, 0x15, 0x0d, 0x3a, 0x0e);
 MSX_GUID(IID_IDispatchEx_, 0xa6ef9860, 0xc720, 0x11d0, 0x93, 0x37, 0x00, 0xa0, 0xc9, 0x0d, 0xca, 0xa9);
 MSX_GUID(IID_IObjectWithSite_, 0xfc4801a3, 0x2ba9, 0x11cf, 0xa2, 0x29, 0x00, 0xaa, 0x00, 0x3d, 0x73, 0x52);
 MSX_GUID(IID_IObjectSafety_, 0xcb5bdc81, 0x93c1, 0x11cf, 0x8f, 0x20, 0x00, 0x80, 0x5f, 0x2c, 0xd0, 0x64);
+MSX_GUID(IID_IConnectionPointContainer_, 0xb196b284, 0xbab4, 0x101a, 0xb6, 0x9c, 0x00, 0xaa, 0x00, 0x34, 0x1d, 0x07);
+MSX_GUID(IID_IConnectionPoint_, 0xb196b286, 0xbab4, 0x101a, 0xb6, 0x9c, 0x00, 0xaa, 0x00, 0x34, 0x1d, 0x07);
+MSX_GUID(IID_IPropertyNotifySink_, 0x9bfbbc02, 0xeff1, 0x101a, 0x84, 0xed, 0x00, 0xaa, 0x00, 0x34, 0x1d, 0x07);
+MSX_GUID(DIID_XMLDOMDocumentEvents_, 0x3efaa427, 0x272f, 0x11d2, 0x83, 0x6f, 0x00, 0x00, 0xf8, 0x7a, 0x77, 0x82);
+MSX_GUID(IID_ISupportErrorInfo_, 0xdf0b3d60, 0x548f, 0x101b, 0x8e, 0x65, 0x08, 0x00, 0x2b, 0x2b, 0xd1, 0x19);
 MSX_GUID(IID_IServiceProvider_, 0x6d5140c1, 0x7436, 0x11ce, 0x80, 0x34, 0x00, 0xaa, 0x00, 0x60, 0x09, 0xfa);
 MSX_GUID(IID_IHTMLDocument2_, 0x332c4425, 0x26cb, 0x11d0, 0xb4, 0x83, 0x00, 0xc0, 0x4f, 0xd9, 0x01, 0x19);
 MSX_GUID(SID_SContainerDispatch_, 0xb722be00, 0x4e68, 0x101b, 0xa2, 0xbc, 0x00, 0xaa, 0x00, 0x40, 0x47, 0x70);
@@ -410,7 +417,9 @@ static bool probe_com_slots3(const void *p)
 std::string qname(xmlNodePtr n)
 {
     std::string s;
-    if (n->ns && n->ns->prefix) { s = (const char *)n->ns->prefix; s += ':'; }
+    if ((n->type == XML_ELEMENT_NODE || n->type == XML_ATTRIBUTE_NODE) && n->ns && n->ns->prefix) {
+        s = (const char *)n->ns->prefix; s += ':';
+    }
     if (n->name) s += (const char *)n->name;
     return s;
 }
@@ -609,6 +618,8 @@ struct SiteBox {
     }
 };
 
+static HRESULT create_dom_support_error_info(void **out);
+
 /* ---- base implementation of IUnknown/IDispatch/IXMLDOMNode for interface I ---- */
 template <class I> struct NodeImpl : I {
     LONG refs = 1;
@@ -619,7 +630,7 @@ template <class I> struct NodeImpl : I {
     virtual ~NodeImpl() {}
     virtual bool supports(const GUID &iid) = 0;
     virtual bool qi_extra(const GUID &, void **) { return false; }
-    virtual void destroy(SiteBox **drop_site, IUnknown **drop_schemas, IUnknown **drop_doc);
+    virtual void destroy(SiteBox **drop_site, IUnknown **drop_schemas, IUnknown **drop_doc, std::vector<IUnknown *> *drop_extra);
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -630,6 +641,7 @@ template <class I> struct NodeImpl : I {
         GUID g{}; memcpy(&g, piid, sizeof(GUID));
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_Node) || supports(g)) { this->AddRef(); *out = this; return S_OK; }
         if (same(g, IID_IDispatchEx_)) { this->AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        if (same(g, IID_ISupportErrorInfo_)) return create_dom_support_error_info(out);
         if (qi_extra(g, out)) return S_OK;
         if (same(g, IID_IXTLRuntime)) { *out = create_xtl_runtime(this); return S_OK; }
         if (same(g, IID_IDSOControl_) && node && node->type == XML_DOCUMENT_NODE) {
@@ -645,14 +657,16 @@ template <class I> struct NodeImpl : I {
             SiteBox *drop_site = nullptr;
             IUnknown *drop_schemas = nullptr;
             IUnknown *drop_doc = nullptr;
+            std::vector<IUnknown *> drop_extra;
             {
                 LOCK;
                 if (__atomic_load_n(&refs, __ATOMIC_ACQUIRE) == 0)
-                    destroy(&drop_site, &drop_schemas, &drop_doc);
+                    destroy(&drop_site, &drop_schemas, &drop_doc, &drop_extra);
             }
             if (drop_site) drop_site->unpin();
             if (drop_schemas) drop_schemas->Release();
             if (drop_doc) drop_doc->Release();
+            for (IUnknown *u : drop_extra) if (u) u->Release();
         }
         return (ULONG)r;
     }
@@ -761,7 +775,7 @@ template <class I> struct NodeImpl : I {
             LOCK;
             xmlNodePtr c = unwrap_locked(cp.ptr);
             if (!c || c->parent != node || c->type == XML_ATTRIBUTE_NODE) return E_INVALIDARG;
-            if (c->type == XML_DTD_NODE) return E_FAIL;
+            if (node->type == XML_DTD_NODE || c->type == XML_DTD_NODE) return E_FAIL;
             detach(c);
         }
         if (out) { child->AddRef(); *out = child; }
@@ -858,6 +872,69 @@ template <class I> struct NodeImpl : I {
     void untrack_detached(xmlNodePtr c);
 };
 
+struct IConnectionPoint_ : IUnknown {
+    virtual HRESULT WINAPI GetConnectionInterface(GUID *piid) = 0;
+    virtual HRESULT WINAPI GetConnectionPointContainer(void **ppCPC) = 0;
+    virtual HRESULT WINAPI Advise(IUnknown *pUnkSink, DWORD *pdwCookie) = 0;
+    virtual HRESULT WINAPI Unadvise(DWORD dwCookie) = 0;
+    virtual HRESULT WINAPI EnumConnections(void **ppEnum) = 0;
+};
+struct IConnectionPointContainer_ : IUnknown {
+    virtual HRESULT WINAPI EnumConnectionPoints(void **ppEnum) = 0;
+    virtual HRESULT WINAPI FindConnectionPoint(const GUID &riid, IConnectionPoint_ **ppCP) = 0;
+};
+
+struct ISupportErrorInfo_ : IUnknown {
+    virtual HRESULT WINAPI InterfaceSupportsErrorInfo(const GUID &riid) = 0;
+};
+static HRESULT dom_interface_supports_error_info(const GUID &riid)
+{
+    const GUID *p = tt_refiid_ptr(riid);
+    if (!p || !tt_mem_readable(p, sizeof(GUID))) return S_FALSE;
+    if (same(*p, IID_IDispatch_) || same(*p, IID_IDispatchEx_) || same(*p, IID_Node) ||
+        same(*p, IID_Document) || same(*p, IID_Document2) || same(*p, IID_Document3) ||
+        same(*p, IID_Element) || same(*p, IID_Attribute) || same(*p, IID_Text) ||
+        same(*p, IID_Comment) || same(*p, IID_PI) || same(*p, IID_CDATA) ||
+        same(*p, IID_DocumentType) || same(*p, IID_Fragment) || same(*p, IID_EntityRef) ||
+        same(*p, IID_CharacterData) || same(*p, IID_NodeList) || same(*p, IID_NamedNodeMap) ||
+        same(*p, IID_Selection) || same(*p, IID_Implementation) || same(*p, IID_ParseError) ||
+        same(*p, IID_IXMLDOMParseError2) || same(*p, IID_ParseErrorCollection_) ||
+        same(*p, IID_IXMLDOMNotation) || same(*p, IID_IXMLDOMEntity) ||
+        same(*p, IID_SchemaCollection) || same(*p, IID_SchemaCollection2))
+        return S_OK;
+    return S_FALSE;
+}
+template <class Owner> struct MsxSupportErrorInfoTearOff final : ISupportErrorInfo_ {
+    Owner *owner;
+    explicit MsxSupportErrorInfoTearOff(Owner *o) : owner(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
+    ULONG WINAPI AddRef() override { return owner->AddRef(); }
+    ULONG WINAPI Release() override { return owner->Release(); }
+    HRESULT WINAPI InterfaceSupportsErrorInfo(const GUID &riid) override { return dom_interface_supports_error_info(riid); }
+};
+struct DomSupportErrorInfo final : ISupportErrorInfo_ {
+    LONG refs = 1;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+        if (same(*p, IID_IUnknown_) || same(*p, IID_ISupportErrorInfo_)) { AddRef(); *out = this; return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI InterfaceSupportsErrorInfo(const GUID &riid) override { return dom_interface_supports_error_info(riid); }
+};
+static HRESULT create_dom_support_error_info(void **out)
+{
+    auto *se = new (std::nothrow) DomSupportErrorInfo();
+    if (!se) return E_OUTOFMEMORY;
+    *out = static_cast<ISupportErrorInfo_ *>(se);
+    return S_OK;
+}
+
 /* ---- the document ---- */
 struct Document : NodeImpl<IXMLDOMDocument3> {
     xmlDocPtr xdoc;
@@ -884,8 +961,106 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
          inline_schema = false, multi_errors = false, forced_resync = true, server_http = false, populate_defaults = false;
     LONG max_depth = 256, max_size = 0;
     IUnknown *schemas = NULL;     /* an XMLSchemaCache of ours (putref_schemas) */
+    IUnknown *onready_cb = nullptr;
+    IUnknown *ondata_cb = nullptr;
+    IUnknown *ontransform_cb = nullptr;
     SiteBox *site = nullptr;      /* IObjectWithSite site (pinned atomically, never released under msx_lock) */
     DWORD safety_opts = 0;
+    DWORD cp_next_cookie = 1;
+    struct CpSink { GUID iid; DWORD cookie; IUnknown *unk; };
+    std::vector<CpSink> cp_sinks;
+    std::vector<std::pair<bool, std::string>> dtd_order; /* true=notation, false=entity */
+
+    struct ConnPoint final : IConnectionPoint_ {
+        LONG refs = 1;
+        Document *owner;
+        GUID iid;
+        ConnPoint(Document *o, const GUID &g) : owner(o), iid(g) { owner->AddRef(); }
+        ~ConnPoint() { owner->Release(); }
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **out) override
+        {
+            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+            *out = nullptr;
+            const GUID *p = tt_refiid_ptr(riid);
+            if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+            if (same(*p, IID_IUnknown_) || same(*p, IID_IConnectionPoint_)) { AddRef(); *out = this; return S_OK; }
+            return E_NOINTERFACE;
+        }
+        ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+        HRESULT WINAPI GetConnectionInterface(GUID *piid) override
+        {
+            if (!piid || !tt_mem_writable(piid, sizeof(GUID))) return E_POINTER;
+            *piid = iid;
+            return S_OK;
+        }
+        HRESULT WINAPI GetConnectionPointContainer(void **ppCPC) override
+        {
+            if (!ppCPC || !tt_mem_writable(ppCPC, sizeof(void *))) return E_POINTER;
+            return owner->QueryInterface(IID_IConnectionPointContainer_, ppCPC);
+        }
+        HRESULT WINAPI Advise(IUnknown *pUnkSink, DWORD *pdwCookie) override
+        {
+            if (!pdwCookie || !tt_mem_writable(pdwCookie, sizeof(DWORD))) return E_POINTER;
+            *pdwCookie = 0;
+            if (!pUnkSink || !probe_com_slots3(pUnkSink)) return E_POINTER;
+            IUnknown *sink = nullptr;
+            if (pUnkSink->QueryInterface(iid, (void **)&sink) < 0 || !sink) return (HRESULT)0x80040202 /* CONNECT_E_CANNOTCONNECT */;
+            LOCK;
+            DWORD ck = owner->cp_next_cookie++;
+            owner->cp_sinks.push_back({ iid, ck, sink });
+            *pdwCookie = ck;
+            return S_OK;
+        }
+        HRESULT WINAPI Unadvise(DWORD dwCookie) override
+        {
+            IUnknown *drop = nullptr;
+            {
+                LOCK;
+                for (auto it = owner->cp_sinks.begin(); it != owner->cp_sinks.end(); ++it) {
+                    if (it->cookie == dwCookie && same(it->iid, iid)) {
+                        drop = it->unk;
+                        owner->cp_sinks.erase(it);
+                        break;
+                    }
+                }
+            }
+            if (!drop) return (HRESULT)0x80040200 /* CONNECT_E_NOCONNECTION */;
+            drop->Release();
+            return S_OK;
+        }
+        HRESULT WINAPI EnumConnections(void **ppEnum) override
+        {
+            if (ppEnum && tt_mem_writable(ppEnum, sizeof(void *))) *ppEnum = nullptr;
+            return E_NOTIMPL;
+        }
+    };
+
+    struct CpcTearOff final : IConnectionPointContainer_ {
+        Document *owner;
+        explicit CpcTearOff(Document *o) : owner(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner->AddRef(); }
+        ULONG WINAPI Release() override { return owner->Release(); }
+        HRESULT WINAPI EnumConnectionPoints(void **ppEnum) override
+        {
+            if (ppEnum && tt_mem_writable(ppEnum, sizeof(void *))) *ppEnum = nullptr;
+            return E_NOTIMPL;
+        }
+        HRESULT WINAPI FindConnectionPoint(const GUID &riid, IConnectionPoint_ **ppCP) override
+        {
+            if (!ppCP || !tt_mem_writable(ppCP, sizeof(void *))) return E_POINTER;
+            *ppCP = nullptr;
+            const GUID *p = tt_refiid_ptr(riid);
+            if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+            if (!same(*p, IID_IDispatch_) && !same(*p, IID_IPropertyNotifySink_) && !same(*p, DIID_XMLDOMDocumentEvents_))
+                return (HRESULT)0x80040200 /* CONNECT_E_NOCONNECTION */;
+            auto *cp = new (std::nothrow) ConnPoint(owner, *p);
+            if (!cp) return E_OUTOFMEMORY;
+            *ppCP = cp;
+            return S_OK;
+        }
+    } cpc_to{ this };
 
     struct SiteTearOff final : IObjectWithSite_ {
         Document *owner;
@@ -1018,12 +1193,112 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         }
     } persist_to{ this };
 
+    struct DocStream final : ::IStream_ {
+        LONG refs = 1;
+        Document *owner;
+        std::string buf;
+        size_t pos = 0;
+        bool snapped = false;
+        explicit DocStream(Document *o) : owner(o) { owner->AddRef(); }
+        ~DocStream() { owner->Release(); }
+        void ensure_snap_locked()
+        {
+            if (snapped) return;
+            if (owner->xdoc && xmlDocGetRootElement(owner->xdoc)) {
+                buf.clear();
+                owner->save_bytes(&buf);
+                snapped = true;
+            }
+        }
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **out) override
+        {
+            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+            *out = nullptr;
+            const GUID *p = tt_refiid_ptr(riid);
+            if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+            if (same(*p, IID_IUnknown_)) return owner->QueryInterface(IID_IUnknown_, out);
+            if (same(*p, IID_ISequentialStream_) || same(*p, IID_IStream_)) { AddRef(); *out = this; return S_OK; }
+            return E_NOINTERFACE;
+        }
+        ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+        HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
+        {
+            if (pcbRead) { if (!tt_mem_writable(pcbRead, sizeof(ULONG))) return E_POINTER; *pcbRead = 0; }
+            if (cb && (!pv || !tt_mem_writable(pv, cb))) return E_POINTER;
+            LOCK;
+            ensure_snap_locked();
+            size_t avail = pos < buf.size() ? buf.size() - pos : 0;
+            ULONG take = (ULONG)(cb < avail ? cb : avail);
+            if (take) { memcpy(pv, buf.data() + pos, take); pos += take; }
+            if (pcbRead) *pcbRead = take;
+            return take == cb ? S_OK : S_FALSE;
+        }
+        HRESULT WINAPI Write(const void *, ULONG, ULONG *pcbWritten) override
+        {
+            if (pcbWritten && tt_mem_writable(pcbWritten, sizeof(ULONG))) *pcbWritten = 0;
+            return E_NOTIMPL;
+        }
+        HRESULT WINAPI Seek(int64_t move, DWORD origin, uint64_t *newPos) override
+        {
+            if (newPos && !tt_mem_writable(newPos, sizeof(uint64_t))) return E_POINTER;
+            LOCK;
+            ensure_snap_locked();
+            uint64_t base = 0;
+            if (origin == 0) base = 0;
+            else if (origin == 1) base = (uint64_t)pos;
+            else if (origin == 2) base = (uint64_t)buf.size();
+            else return (HRESULT)0x80030001L; /* STG_E_INVALIDFUNCTION */
+            uint64_t dst = 0;
+            if (move < 0) {
+                uint64_t mag = (uint64_t)(-(move + 1)) + 1u;
+                if (mag > base) return (HRESULT)0x80030019L; /* STG_E_SEEKERROR */
+                dst = base - mag;
+            } else {
+                if ((uint64_t)move > (uint64_t)SIZE_MAX - base) return (HRESULT)0x80030019L;
+                dst = base + (uint64_t)move;
+            }
+            pos = (size_t)dst;
+            if (newPos) *newPos = dst;
+            return S_OK;
+        }
+        HRESULT WINAPI SetSize(uint64_t) override { return E_NOTIMPL; }
+        HRESULT WINAPI CopyTo(::IStream_ *, uint64_t, uint64_t *, uint64_t *) override { return E_NOTIMPL; }
+        HRESULT WINAPI Commit(DWORD) override { return E_NOTIMPL; }
+        HRESULT WINAPI Revert() override { return E_NOTIMPL; }
+        HRESULT WINAPI LockRegion(uint64_t, uint64_t, DWORD) override { return E_NOTIMPL; }
+        HRESULT WINAPI UnlockRegion(uint64_t, uint64_t, DWORD) override { return E_NOTIMPL; }
+        HRESULT WINAPI Stat(STATSTG_ *st, DWORD) override
+        {
+            if (!st || !tt_mem_writable(st, sizeof(STATSTG_))) return (HRESULT)0x80030009L; /* STG_E_INVALIDPOINTER */
+            LOCK;
+            ensure_snap_locked();
+            memset(st, 0, sizeof(STATSTG_));
+            st->type = 2; /* STGTY_STREAM */
+            st->cbSize = (uint64_t)buf.size();
+            return S_OK;
+        }
+        HRESULT WINAPI Clone(::IStream_ **ppstm) override
+        {
+            if (ppstm && tt_mem_writable(ppstm, sizeof(void *))) *ppstm = nullptr;
+            return E_NOTIMPL;
+        }
+    };
     bool qi_extra(const GUID &iid, void **out) override
     {
         if (same(iid, IID_IObjectWithSite_)) { AddRef(); *out = static_cast<IObjectWithSite_ *>(&site_to); return true; }
         if (same(iid, IID_IObjectSafety_)) { AddRef(); *out = static_cast<IObjectSafety_ *>(&safety_to); return true; }
         if (same(iid, IID_IPersistStreamInit_) || same(iid, IID_IPersistStream_)) {
             AddRef(); *out = static_cast<IPersistStreamInit_ *>(&persist_to); return true;
+        }
+        if (same(iid, IID_IConnectionPointContainer_)) {
+            AddRef(); *out = static_cast<IConnectionPointContainer_ *>(&cpc_to); return true;
+        }
+        if (ver < 6 && same(iid, IID_IStream_)) {
+            auto *s = new (std::nothrow) DocStream(this);
+            if (!s) return false;
+            *out = static_cast<::IStream_ *>(s);
+            return true;
         }
         return false;
     }
@@ -1041,7 +1316,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         wrapper_add(this);
     }
     bool supports(const GUID &iid) override { return same(iid, IID_Document) || same(iid, IID_Document2) || same(iid, IID_Document3); }
-    void destroy(SiteBox **drop_site, IUnknown **drop_schemas, IUnknown **) override
+    void destroy(SiteBox **drop_site, IUnknown **drop_schemas, IUnknown **, std::vector<IUnknown *> *drop_extra) override
     {
         /* every wrapper is gone (they hold references to the document): free root detached subtrees */
         pi_attrs.clear();
@@ -1058,6 +1333,11 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         detached_ns.clear();
         *drop_schemas = schemas; schemas = NULL;
         *drop_site = site; site = nullptr;
+        if (onready_cb) { drop_extra->push_back(onready_cb); onready_cb = nullptr; }
+        if (ondata_cb) { drop_extra->push_back(ondata_cb); ondata_cb = nullptr; }
+        if (ontransform_cb) { drop_extra->push_back(ontransform_cb); ontransform_cb = nullptr; }
+        for (auto &cs : cp_sinks) if (cs.unk) drop_extra->push_back(cs.unk);
+        cp_sinks.clear();
         wrapper_remove(this);
         delete this;
     }
@@ -1216,9 +1496,23 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     HRESULT WINAPI put_resolveExternals(VARIANT_BOOL v) override { resolve = v != VARIANT_FALSE; return S_OK; }
     HRESULT WINAPI get_preserveWhiteSpace(VARIANT_BOOL *v) override { if (v) *v = preserve_ws ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
     HRESULT WINAPI put_preserveWhiteSpace(VARIANT_BOOL v) override { preserve_ws = v != VARIANT_FALSE; return S_OK; }
-    HRESULT WINAPI put_onreadystatechange(VARIANT) override { return S_OK; }
-    HRESULT WINAPI put_ondataavailable(VARIANT) override { return S_OK; }
-    HRESULT WINAPI put_ontransformnode(VARIANT) override { return S_OK; }
+    HRESULT set_event_cb(VARIANT v, IUnknown *Document::*slot)
+    {
+        if (v.vt != VT_DISPATCH && v.vt != VT_UNKNOWN) return DISP_E_TYPEMISMATCH;
+        IUnknown *next = nullptr;
+        if (v.punkVal) {
+            if (!probe_com_slots3(v.punkVal)) return E_INVALIDARG;
+            if (v.punkVal->QueryInterface(IID_IDispatch_, (void **)&next) < 0 || !next)
+                return DISP_E_TYPEMISMATCH;
+        }
+        IUnknown *old = nullptr;
+        { LOCK; old = this->*slot; this->*slot = next; }
+        if (old) old->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI put_onreadystatechange(VARIANT v) override { return set_event_cb(v, &Document::onready_cb); }
+    HRESULT WINAPI put_ondataavailable(VARIANT v) override { return set_event_cb(v, &Document::ondata_cb); }
+    HRESULT WINAPI put_ontransformnode(VARIANT v) override { return set_event_cb(v, &Document::ontransform_cb); }
     HRESULT WINAPI get_namespaces(IXMLDOMSchemaCollection **out) override { if (out) *out = NULL; return E_NOTIMPL; }
     HRESULT WINAPI get_schemas(VARIANT *v) override;
     HRESULT WINAPI putref_schemas(VARIANT v) override;
@@ -1318,7 +1612,7 @@ template <class I> NodeImpl<I>::NodeImpl(xmlNodePtr n, Document *d) : node(n), d
     if (n) { n->_private = this; wrapper_add(this); }
     if (d && (void *)d != (void *)this) d->AddRef();
 }
-template <class I> void NodeImpl<I>::destroy(SiteBox **, IUnknown **, IUnknown **drop_doc)
+template <class I> void NodeImpl<I>::destroy(SiteBox **, IUnknown **, IUnknown **drop_doc, std::vector<IUnknown *> *)
 {
     if (node && node->_private == this) node->_private = NULL;
     wrapper_remove(this);
@@ -1438,6 +1732,7 @@ void elements_by_tag(xmlNodePtr root, const std::string &name, std::vector<xmlNo
 }
 IXMLDOMNodeList *static_list(const std::vector<xmlNodePtr> &nodes, Document *doc);
 
+static xmlAttrPtr make_cached_attr_raw_locked(Document *d, xmlNodePtr owner_key, const std::string &name, const std::string &val);
 struct Element : NodeImpl<IXMLDOMElement> {
     using NodeImpl::NodeImpl;
     bool supports(const GUID &i) override { return same(i, IID_Element); }
@@ -1447,10 +1742,24 @@ struct Element : NodeImpl<IXMLDOMElement> {
         if (!v) return E_INVALIDARG;
         LOCK;
         tt_VariantInit(v);
-        xmlAttrPtr a = find_attr(node, utf8(name));
-        if (!a) { v->vt = VT_NULL; return S_FALSE; }
-        v->vt = VT_BSTR; v->bstrVal = bstr8n(content((xmlNodePtr)a));
-        return S_OK;
+        std::string n = utf8(name);
+        xmlAttrPtr a = find_attr(node, n);
+        if (a) {
+            v->vt = VT_BSTR; v->bstrVal = bstr8n(content((xmlNodePtr)a));
+            return S_OK;
+        }
+        if (n == "xmlns" || n.compare(0, 6, "xmlns:") == 0) {
+            for (xmlNsPtr ns = node->nsDef; ns; ns = ns->next) {
+                std::string bn = (ns->prefix && *ns->prefix) ? (std::string("xmlns:") + (const char *)ns->prefix) : std::string("xmlns");
+                if (bn == n) {
+                    v->vt = VT_BSTR;
+                    v->bstrVal = bstr8n(ns->href ? (const char *)ns->href : "");
+                    return S_OK;
+                }
+            }
+        }
+        v->vt = VT_NULL;
+        return S_FALSE;
     }
     HRESULT WINAPI setAttribute(BSTR name, VARIANT val) override
     {
@@ -1482,9 +1791,21 @@ struct Element : NodeImpl<IXMLDOMElement> {
     {
         LOCK;
         if (!out) return E_INVALIDARG;
-        xmlAttrPtr a = find_attr(node, utf8(name));
-        *out = a ? (IXMLDOMAttribute *)wrap((xmlNodePtr)a, doc) : NULL;
-        return a ? S_OK : S_FALSE;
+        std::string n = utf8(name);
+        xmlAttrPtr a = find_attr(node, n);
+        if (a) { *out = (IXMLDOMAttribute *)wrap((xmlNodePtr)a, doc); return S_OK; }
+        if (n == "xmlns" || n.compare(0, 6, "xmlns:") == 0) {
+            for (xmlNsPtr ns = node->nsDef; ns; ns = ns->next) {
+                std::string bn = (ns->prefix && *ns->prefix) ? (std::string("xmlns:") + (const char *)ns->prefix) : std::string("xmlns");
+                if (bn == n) {
+                    xmlAttrPtr na = make_cached_attr_raw_locked(doc, node, bn, ns->href ? (const char *)ns->href : "");
+                    *out = na ? (IXMLDOMAttribute *)wrap((xmlNodePtr)na, doc) : NULL;
+                    return *out ? S_OK : E_OUTOFMEMORY;
+                }
+            }
+        }
+        *out = NULL;
+        return S_FALSE;
     }
     HRESULT WINAPI setAttributeNode(IXMLDOMAttribute *attr, IXMLDOMAttribute **out) override
     {
@@ -1855,10 +2176,107 @@ static xmlAttrPtr make_cached_attr_raw_locked(Document *d, xmlNodePtr owner_key,
     return a;
 }
 
+template <class Map> struct NamedMapEnum final : IEnumVARIANT_ {
+    LONG refs = 1;
+    Map *owner = nullptr;
+    IUnknown *outer = nullptr;
+    LONG idx = 0;
+    NamedMapEnum(Map *o, IUnknown *out_unk, bool adopt_owner = false) : owner(o), outer(out_unk)
+    {
+        if (owner && !outer && !adopt_owner) owner->AddRef();
+    }
+    ~NamedMapEnum() { if (owner && !outer) owner->Release(); }
+    void grab_ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = NULL;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        if (same(g, IID_IEnumVARIANT_)) { AddRef(); *out = static_cast<IEnumVARIANT_ *>(this); return S_OK; }
+        IUnknown *u = nullptr;
+        { LOCK; if (outer && owner && owner->try_addref()) u = outer; }
+        if (u) { HRESULT hr = u->QueryInterface(g, out); u->Release(); return hr; }
+        if (same(g, IID_IUnknown_)) { AddRef(); *out = static_cast<IUnknown *>(this); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) override
+    {
+        if (pCeltFetched && !tt_mem_writable(pCeltFetched, sizeof(ULONG))) return E_POINTER;
+        if (pCeltFetched) *pCeltFetched = 0;
+        if (celt > 0 && (celt > SIZE_MAX / sizeof(VARIANT) || !rgVar || !tt_mem_writable(rgVar, (size_t)celt * sizeof(VARIANT)))) return E_POINTER;
+        if (celt > 1 && !pCeltFetched) return E_INVALIDARG;
+        ULONG got = 0;
+        while (got < celt) {
+            Map *o = nullptr;
+            LONG cur = 0;
+            { LOCK; if (owner && owner->try_addref()) { o = owner; cur = idx; } }
+            if (!o) break;
+            IXMLDOMNode *n = nullptr;
+            HRESULT hr = o->get_item(cur, &n);
+            o->Release();
+            if (hr != S_OK || !n) { if (n) n->Release(); break; }
+            { LOCK; idx = cur + 1; }
+            tt_VariantInit(&rgVar[got]);
+            rgVar[got].vt = VT_DISPATCH;
+            rgVar[got].pdispVal = n;
+            got++;
+        }
+        for (ULONG i = got; i < celt; i++) tt_VariantInit(&rgVar[i]);
+        if (pCeltFetched) *pCeltFetched = got;
+        return got == celt ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG celt) override
+    {
+        Map *o = nullptr;
+        { LOCK; if (owner && owner->try_addref()) o = owner; }
+        LONG total = 0;
+        if (o) { o->get_length(&total); o->Release(); }
+        LOCK;
+        if ((uint64_t)idx + celt > (uint64_t)total) { idx = total; return S_FALSE; }
+        idx += (LONG)celt;
+        return S_OK;
+    }
+    HRESULT WINAPI Reset() override { LOCK; idx = 0; return S_OK; }
+    HRESULT WINAPI Clone(IEnumVARIANT_ **ppEnum) override
+    {
+        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
+        *ppEnum = NULL;
+        Map *o = nullptr;
+        LONG cur_idx = 0;
+        { LOCK; if (!owner || !owner->try_addref()) return (HRESULT)0x8000FFFF; o = owner; cur_idx = idx; }
+        auto *c = new (std::nothrow) NamedMapEnum<Map>(o, nullptr, true);
+        if (!c) { o->Release(); return E_OUTOFMEMORY; }
+        c->idx = cur_idx;
+        *ppEnum = c;
+        return S_OK;
+    }
+};
 struct AttrMap final : IXMLDOMNamedNodeMap {
     LONG refs = 1; xmlNodePtr elem; LONG pos = 0; NodeImpl<IXMLDOMNode> *owner;
+    NamedMapEnum<AttrMap> *qi_enum = nullptr;
     MsxCollDispExTearOff<AttrMap> dispex_to{ this };
+    MsxSupportErrorInfoTearOff<AttrMap> sei_to{ this };
     AttrMap(xmlNodePtr e, NodeImpl<IXMLDOMNode> *o) : elem(e), owner(o) { o->AddRef(); }
+    ~AttrMap()
+    {
+        if (qi_enum) {
+            { LOCK; qi_enum->owner = nullptr; qi_enum->outer = nullptr; }
+            qi_enum->Release();
+        }
+        owner->Release();
+    }
+    bool try_addref()
+    {
+        LONG r = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
+        while (r > 0) {
+            if (__atomic_compare_exchange_n(&refs, &r, r + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return true;
+        }
+        return false;
+    }
     Document *cur_doc() const { return owner->doc; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1869,10 +2287,23 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
         GUID g{}; memcpy(&g, piid, sizeof(GUID));
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_NamedNodeMap)) { AddRef(); *out = this; return S_OK; }
         if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        if (same(g, IID_ISupportErrorInfo_)) { AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&sei_to); return S_OK; }
+        if (same(g, IID_IEnumVARIANT_)) {
+            NamedMapEnum<AttrMap> *e = nullptr;
+            {
+                LOCK;
+                if (!qi_enum) qi_enum = new (std::nothrow) NamedMapEnum<AttrMap>(this, static_cast<IUnknown *>(this));
+                e = qi_enum;
+                if (e) e->grab_ref();
+            }
+            if (!e) return E_OUTOFMEMORY;
+            *out = static_cast<IEnumVARIANT_ *>(e);
+            return S_OK;
+        }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) { owner->Release(); delete this; } return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (n) *n = 0; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **t) override { if (t) *t = NULL; return E_NOTIMPL; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
@@ -1994,7 +2425,12 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
     }
     HRESULT WINAPI nextNode(IXMLDOMNode **out) override { LOCK; HRESULT hr = get_item(pos, out); if (hr == S_OK) pos++; return hr; }
     HRESULT WINAPI reset() override { LOCK; pos = 0; return S_OK; }
-    HRESULT WINAPI get__newEnum(IUnknown **out) override { if (out) *out = NULL; return E_NOTIMPL; }
+    HRESULT WINAPI get__newEnum(IUnknown **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
+        *out = new (std::nothrow) NamedMapEnum<AttrMap>(this, nullptr);
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
 };
 
 /* <?xml ...?> processing instruction pseudo-attributes (version, encoding, standalone) */
@@ -2003,8 +2439,26 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
     xmlNodePtr pi;
     LONG pos = 0;
     NodeImpl<IXMLDOMNode> *owner;
+    NamedMapEnum<PiAttrMap> *qi_enum = nullptr;
     MsxCollDispExTearOff<PiAttrMap> dispex_to{ this };
+    MsxSupportErrorInfoTearOff<PiAttrMap> sei_to{ this };
     PiAttrMap(xmlNodePtr p, NodeImpl<IXMLDOMNode> *o) : pi(p), owner(o) { o->AddRef(); }
+    ~PiAttrMap()
+    {
+        if (qi_enum) {
+            { LOCK; qi_enum->owner = nullptr; qi_enum->outer = nullptr; }
+            qi_enum->Release();
+        }
+        owner->Release();
+    }
+    bool try_addref()
+    {
+        LONG r = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
+        while (r > 0) {
+            if (__atomic_compare_exchange_n(&refs, &r, r + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return true;
+        }
+        return false;
+    }
     Document *cur_doc() const { return owner->doc; }
     static std::vector<std::pair<std::string, std::string>> parse_pseudo(xmlNodePtr p)
     {
@@ -2043,10 +2497,23 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
         GUID g{}; memcpy(&g, piid, sizeof(GUID));
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_NamedNodeMap)) { AddRef(); *out = this; return S_OK; }
         if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        if (same(g, IID_ISupportErrorInfo_)) { AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&sei_to); return S_OK; }
+        if (same(g, IID_IEnumVARIANT_)) {
+            NamedMapEnum<PiAttrMap> *e = nullptr;
+            {
+                LOCK;
+                if (!qi_enum) qi_enum = new (std::nothrow) NamedMapEnum<PiAttrMap>(this, static_cast<IUnknown *>(this));
+                e = qi_enum;
+                if (e) e->grab_ref();
+            }
+            if (!e) return E_OUTOFMEMORY;
+            *out = static_cast<IEnumVARIANT_ *>(e);
+            return S_OK;
+        }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) { owner->Release(); delete this; } return (ULONG)r; }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (n) *n = 0; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **t) override { if (t) *t = NULL; return E_NOTIMPL; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
@@ -2061,8 +2528,48 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
         }
         return S_FALSE;
     }
-    HRESULT WINAPI setNamedItem(IXMLDOMNode *, IXMLDOMNode **out) override { if (out) *out = NULL; return E_FAIL; }
-    HRESULT WINAPI removeNamedItem(BSTR, IXMLDOMNode **out) override { if (out) *out = NULL; return E_FAIL; }
+    HRESULT WINAPI setNamedItem(IXMLDOMNode *item, IXMLDOMNode **out) override
+    {
+        if (out) *out = NULL;
+        NodeProbe np(item);
+        LOCK;
+        xmlNodePtr a = unwrap_locked(np.ptr);
+        if (!a || a->type != XML_ATTRIBUTE_NODE) return E_INVALIDARG;
+        std::string n = qname(a), v = content(a);
+        auto items = parse_pseudo(pi);
+        bool replaced = false;
+        for (auto &kv : items) {
+            if (kv.first == n) { kv.second = v; replaced = true; break; }
+        }
+        if (!replaced) items.push_back({ n, v });
+        std::string rebuilt;
+        for (const auto &kv : items) {
+            if (!rebuilt.empty()) rebuilt += ' ';
+            rebuilt += kv.first + "=\"" + kv.second + "\"";
+        }
+        xmlNodeSetContent(pi, X(rebuilt));
+        if (out) { *out = make_attr_locked(n, v); if (!*out) return E_OUTOFMEMORY; }
+        return S_OK;
+    }
+    HRESULT WINAPI removeNamedItem(BSTR name, IXMLDOMNode **out) override
+    {
+        if (out) *out = NULL;
+        if (!name) return E_INVALIDARG;
+        LOCK;
+        std::string n = utf8(name);
+        auto items = parse_pseudo(pi);
+        std::string rebuilt, removed_val;
+        bool found = false;
+        for (const auto &kv : items) {
+            if (!found && kv.first == n) { found = true; removed_val = kv.second; continue; }
+            if (!rebuilt.empty()) rebuilt += ' ';
+            rebuilt += kv.first + "=\"" + kv.second + "\"";
+        }
+        if (!found) return S_FALSE;
+        xmlNodeSetContent(pi, X(rebuilt));
+        if (out) { *out = make_attr_locked(n, removed_val); if (!*out) return E_OUTOFMEMORY; }
+        return S_OK;
+    }
     HRESULT WINAPI get_item(LONG i, IXMLDOMNode **out) override
     {
         LOCK; if (!out) return E_INVALIDARG;
@@ -2082,7 +2589,12 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
     HRESULT WINAPI removeQualifiedItem(BSTR, BSTR, IXMLDOMNode **out) override { if (out) *out = NULL; return E_FAIL; }
     HRESULT WINAPI nextNode(IXMLDOMNode **out) override { LOCK; HRESULT hr = get_item(pos, out); if (hr == S_OK) pos++; return hr; }
     HRESULT WINAPI reset() override { LOCK; pos = 0; return S_OK; }
-    HRESULT WINAPI get__newEnum(IUnknown **out) override { if (out) *out = NULL; return E_NOTIMPL; }
+    HRESULT WINAPI get__newEnum(IUnknown **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
+        *out = new (std::nothrow) NamedMapEnum<PiAttrMap>(this, nullptr);
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
 };
 
 struct ParseError final : IXMLDOMParseError2 {
@@ -2147,7 +2659,24 @@ struct StaticNamedNodeMap final : IXMLDOMNamedNodeMap {
     LONG refs = 1;
     std::vector<std::pair<std::string, IXMLDOMNode *>> items;
     LONG pos = 0;
-    ~StaticNamedNodeMap() { for (auto &kv : items) if (kv.second) kv.second->Release(); }
+    NamedMapEnum<StaticNamedNodeMap> *qi_enum = nullptr;
+    MsxSupportErrorInfoTearOff<StaticNamedNodeMap> sei_to{ this };
+    ~StaticNamedNodeMap()
+    {
+        if (qi_enum) {
+            { LOCK; qi_enum->owner = nullptr; qi_enum->outer = nullptr; }
+            qi_enum->Release();
+        }
+        for (auto &kv : items) if (kv.second) kv.second->Release();
+    }
+    bool try_addref()
+    {
+        LONG r = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
+        while (r > 0) {
+            if (__atomic_compare_exchange_n(&refs, &r, r + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return true;
+        }
+        return false;
+    }
     void push(const std::string &name, IXMLDOMNode *n) { if (n) items.push_back({ name, n }); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2155,6 +2684,19 @@ struct StaticNamedNodeMap final : IXMLDOMNamedNodeMap {
         *out = NULL;
         if (!tt_mem_readable(&iid, sizeof(GUID))) return E_POINTER;
         if (same(iid, IID_IUnknown_) || same(iid, IID_IDispatch_) || same(iid, IID_NamedNodeMap)) { AddRef(); *out = this; return S_OK; }
+        if (same(iid, IID_ISupportErrorInfo_)) { AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&sei_to); return S_OK; }
+        if (same(iid, IID_IEnumVARIANT_)) {
+            NamedMapEnum<StaticNamedNodeMap> *e = nullptr;
+            {
+                LOCK;
+                if (!qi_enum) qi_enum = new (std::nothrow) NamedMapEnum<StaticNamedNodeMap>(this, static_cast<IUnknown *>(this));
+                e = qi_enum;
+                if (e) e->grab_ref();
+            }
+            if (!e) return E_OUTOFMEMORY;
+            *out = static_cast<IEnumVARIANT_ *>(e);
+            return S_OK;
+        }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -2175,7 +2717,7 @@ struct StaticNamedNodeMap final : IXMLDOMNamedNodeMap {
         return S_FALSE;
     }
     HRESULT WINAPI setNamedItem(IXMLDOMNode *, IXMLDOMNode **out) override { if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = NULL; } return E_FAIL; }
-    HRESULT WINAPI removeNamedItem(BSTR, IXMLDOMNode **out) override { if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = NULL; } return E_FAIL; }
+    HRESULT WINAPI removeNamedItem(BSTR, IXMLDOMNode **out) override { if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = NULL; } return E_INVALIDARG; }
     HRESULT WINAPI get_item(LONG i, IXMLDOMNode **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
@@ -2187,15 +2729,22 @@ struct StaticNamedNodeMap final : IXMLDOMNamedNodeMap {
     HRESULT WINAPI removeQualifiedItem(BSTR, BSTR, IXMLDOMNode **out) override { if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = NULL; } return E_FAIL; }
     HRESULT WINAPI nextNode(IXMLDOMNode **out) override { HRESULT hr = get_item(pos, out); if (hr == S_OK) pos++; return hr; }
     HRESULT WINAPI reset() override { pos = 0; return S_OK; }
-    HRESULT WINAPI get__newEnum(IUnknown **out) override { if (out) { if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER; *out = NULL; } return E_NOTIMPL; }
+    HRESULT WINAPI get__newEnum(IUnknown **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
+        *out = new (std::nothrow) NamedMapEnum<StaticNamedNodeMap>(this, nullptr);
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
 };
 
+static void collect_dtd_items_locked(xmlDtdPtr dtd, Document *d, std::vector<IXMLDOMNode *> &out);
 template <class I>
 struct DetachedDtdItemBase : I {
     LONG refs = 1;
     Document *owner_doc;
     DOMNodeType node_type;
     std::string name_, type_str_, pub_id_, sys_id_, text_;
+    int sib_idx = -1;
     DetachedDtdItemBase(Document *d, DOMNodeType ty, std::string n, std::string ts, std::string pub, std::string sys, std::string txt)
         : owner_doc(d), node_type(ty), name_(std::move(n)), type_str_(std::move(ts)),
           pub_id_(std::move(pub)), sys_id_(std::move(sys)), text_(std::move(txt))
@@ -2210,13 +2759,56 @@ struct DetachedDtdItemBase : I {
     HRESULT WINAPI get_nodeValue(VARIANT *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT))) return E_INVALIDARG; tt_VariantInit(v); v->vt = VT_NULL; return S_FALSE; }
     HRESULT WINAPI put_nodeValue(VARIANT) override { return E_FAIL; }
     HRESULT WINAPI get_nodeType(DOMNodeType *t) override { if (!t || !tt_mem_writable(t, sizeof(DOMNodeType))) return E_INVALIDARG; *t = node_type; return S_OK; }
-    HRESULT WINAPI get_parentNode(IXMLDOMNode **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_INVALIDARG; *o = NULL; return S_FALSE; }
+    HRESULT WINAPI get_parentNode(IXMLDOMNode **o) override
+    {
+        if (!o || !tt_mem_writable(o, sizeof(void *))) return E_INVALIDARG;
+        LOCK;
+        xmlDtdPtr dtd = (owner_doc && owner_doc->xdoc) ? xmlGetIntSubset(owner_doc->xdoc) : NULL;
+        *o = dtd ? wrap((xmlNodePtr)dtd, owner_doc) : NULL;
+        return *o ? S_OK : S_FALSE;
+    }
     HRESULT WINAPI get_childNodes(IXMLDOMNodeList **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_INVALIDARG; LOCK; *o = static_list({}, owner_doc); return S_OK; }
     HRESULT WINAPI get_firstChild(IXMLDOMNode **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_INVALIDARG; *o = NULL; return S_FALSE; }
     HRESULT WINAPI get_lastChild(IXMLDOMNode **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_INVALIDARG; *o = NULL; return S_FALSE; }
-    HRESULT WINAPI get_previousSibling(IXMLDOMNode **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_INVALIDARG; *o = NULL; return S_FALSE; }
-    HRESULT WINAPI get_nextSibling(IXMLDOMNode **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_INVALIDARG; *o = NULL; return S_FALSE; }
-    HRESULT WINAPI get_attributes(IXMLDOMNamedNodeMap **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_INVALIDARG; *o = NULL; return S_FALSE; }
+    HRESULT sibling_at(int idx, IXMLDOMNode **o)
+    {
+        if (!o || !tt_mem_writable(o, sizeof(void *))) return E_INVALIDARG;
+        *o = NULL;
+        if (idx < 0 || !owner_doc) return S_FALSE;
+        std::vector<IXMLDOMNode *> items;
+        {
+            LOCK;
+            xmlDtdPtr dtd = owner_doc->xdoc ? xmlGetIntSubset(owner_doc->xdoc) : NULL;
+            if (dtd) collect_dtd_items_locked(dtd, owner_doc, items);
+        }
+        HRESULT hr = S_FALSE;
+        for (size_t i = 0; i < items.size(); i++) {
+            if ((int)i == idx) { *o = items[i]; hr = S_OK; }
+            else items[i]->Release();
+        }
+        return hr;
+    }
+    HRESULT WINAPI get_previousSibling(IXMLDOMNode **o) override { return sib_idx > 0 ? sibling_at(sib_idx - 1, o) : sibling_at(-1, o); }
+    HRESULT WINAPI get_nextSibling(IXMLDOMNode **o) override { return sib_idx >= 0 ? sibling_at(sib_idx + 1, o) : sibling_at(-1, o); }
+    virtual std::string extra_ndata() const { return ""; }
+    HRESULT WINAPI get_attributes(IXMLDOMNamedNodeMap **o) override
+    {
+        if (!o || !tt_mem_writable(o, sizeof(void *))) return E_INVALIDARG;
+        *o = NULL;
+        LOCK;
+        auto *map = new (std::nothrow) StaticNamedNodeMap();
+        if (!map) return E_OUTOFMEMORY;
+        auto add_attr = [&](const std::string &k, const std::string &v) {
+            if (v.empty() || !owner_doc || !owner_doc->xdoc) return;
+            xmlAttrPtr a2 = xmlNewDocProp(owner_doc->xdoc, X(k), X(v));
+            if (a2) { owner_doc->detached.insert((xmlNodePtr)a2); map->push(k, wrap((xmlNodePtr)a2, owner_doc)); }
+        };
+        add_attr("PUBLIC", pub_id_);
+        add_attr("SYSTEM", sys_id_);
+        add_attr("NDATA", extra_ndata());
+        *o = map;
+        return S_OK;
+    }
     HRESULT WINAPI insertBefore(IXMLDOMNode *, VARIANT, IXMLDOMNode **o) override { if (o) { if (!tt_mem_writable(o, sizeof(void *))) return E_POINTER; *o = NULL; } return E_FAIL; }
     HRESULT WINAPI replaceChild(IXMLDOMNode *, IXMLDOMNode *, IXMLDOMNode **o) override { if (o) { if (!tt_mem_writable(o, sizeof(void *))) return E_POINTER; *o = NULL; } return E_FAIL; }
     HRESULT WINAPI removeChild(IXMLDOMNode *, IXMLDOMNode **o) override { if (o) { if (!tt_mem_writable(o, sizeof(void *))) return E_POINTER; *o = NULL; } return E_FAIL; }
@@ -2268,6 +2860,17 @@ struct EntityNode final : DetachedDtdItemBase<IXMLDOMEntity> {
         return E_NOINTERFACE;
     }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    std::string extra_ndata() const override { return notation_name_; }
+    HRESULT WINAPI get_xml(BSTR *o) override
+    {
+        std::string s = "<!ENTITY " + name_;
+        if (!pub_id_.empty()) s += " PUBLIC \"" + pub_id_ + "\" \"" + sys_id_ + "\"";
+        else if (!sys_id_.empty()) s += " SYSTEM \"" + sys_id_ + "\"";
+        else s += " \"" + text_ + "\"";
+        if (!notation_name_.empty()) s += " NDATA " + notation_name_;
+        s += ">";
+        return str_out(o, bstr8n(s));
+    }
     HRESULT WINAPI get_publicId(VARIANT *v) override { return out_opt_var(pub_id_, v); }
     HRESULT WINAPI get_systemId(VARIANT *v) override { return out_opt_var(sys_id_, v); }
     HRESULT WINAPI get_notationName(BSTR *o) override
@@ -2293,14 +2896,116 @@ struct NotationNode final : DetachedDtdItemBase<IXMLDOMNotation> {
         return E_NOINTERFACE;
     }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI get_xml(BSTR *o) override
+    {
+        std::string s = "<!NOTATION " + name_;
+        if (!pub_id_.empty()) {
+            s += " PUBLIC \"" + pub_id_ + "\"";
+            if (!sys_id_.empty()) s += " \"" + sys_id_ + "\"";
+        } else if (!sys_id_.empty()) {
+            s += " SYSTEM \"" + sys_id_ + "\"";
+        }
+        s += ">";
+        return str_out(o, bstr8n(s));
+    }
     HRESULT WINAPI get_publicId(VARIANT *v) override { return out_opt_var(pub_id_, v); }
     HRESULT WINAPI get_systemId(VARIANT *v) override { return out_opt_var(sys_id_, v); }
 };
+
+static void collect_dtd_items_locked(xmlDtdPtr dtd, Document *d, std::vector<IXMLDOMNode *> &out)
+{
+    if (!dtd) return;
+    std::unordered_map<std::string, xmlNotationPtr> nots;
+    std::unordered_map<std::string, xmlEntityPtr> ents;
+    if (dtd->notations) {
+        xmlHashScan((xmlHashTablePtr)dtd->notations, [](void *payload, void *data, const xmlChar *) {
+            auto *m = (std::unordered_map<std::string, xmlNotationPtr> *)data;
+            xmlNotationPtr nt = (xmlNotationPtr)payload;
+            if (nt && nt->name) (*m)[(const char *)nt->name] = nt;
+        }, &nots);
+    }
+    if (dtd->entities) {
+        xmlHashScan((xmlHashTablePtr)dtd->entities, [](void *payload, void *data, const xmlChar *) {
+            auto *m = (std::unordered_map<std::string, xmlEntityPtr> *)data;
+            xmlEntityPtr e = (xmlEntityPtr)payload;
+            if (e && e->name) (*m)[(const char *)e->name] = e;
+        }, &ents);
+    }
+    auto push_not = [&](xmlNotationPtr nt) {
+        auto *nn = new (std::nothrow) NotationNode(d, (const char *)nt->name,
+            nt->PublicID ? (const char *)nt->PublicID : "", nt->SystemID ? (const char *)nt->SystemID : "");
+        if (nn) { nn->sib_idx = (int)out.size(); out.push_back(nn); }
+    };
+    auto push_ent = [&](xmlEntityPtr e) {
+        std::string notn = (e->etype == XML_EXTERNAL_GENERAL_UNPARSED_ENTITY && e->content) ? (const char *)e->content : "";
+        std::string txt = (e->etype != XML_EXTERNAL_GENERAL_UNPARSED_ENTITY && e->content) ? (const char *)e->content : "";
+        auto *en = new (std::nothrow) EntityNode(d, (const char *)e->name,
+            e->ExternalID ? (const char *)e->ExternalID : "", e->SystemID ? (const char *)e->SystemID : "", notn, txt);
+        if (en) { en->sib_idx = (int)out.size(); out.push_back(en); }
+    };
+    if (d && !d->dtd_order.empty()) {
+        for (const auto &ord : d->dtd_order) {
+            if (ord.first) {
+                auto it = nots.find(ord.second);
+                if (it != nots.end()) { push_not(it->second); nots.erase(it); }
+            } else {
+                auto it = ents.find(ord.second);
+                if (it != ents.end()) { push_ent(it->second); ents.erase(it); }
+            }
+        }
+    }
+    for (const auto &kv : nots) push_not(kv.second);
+    for (const auto &kv : ents) push_ent(kv.second);
+}
 
 struct DocType : NodeImpl<IXMLDOMDocumentType> {
     using NodeImpl::NodeImpl;
     bool supports(const GUID &i) override { return same(i, IID_DocumentType); }
     HRESULT WINAPI get_name(BSTR *out) override { return get_nodeName(out); }
+    HRESULT WINAPI removeChild(IXMLDOMNode *, IXMLDOMNode **out) override { if (out) *out = NULL; return E_FAIL; }
+    HRESULT WINAPI hasChildNodes(VARIANT_BOOL *out) override
+    {
+        if (!out) return E_INVALIDARG;
+        std::vector<IXMLDOMNode *> items;
+        { LOCK; collect_dtd_items_locked((xmlDtdPtr)node, doc, items); }
+        bool any = !items.empty();
+        for (auto *n : items) n->Release();
+        *out = any ? VARIANT_TRUE : VARIANT_FALSE;
+        return any ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI get_firstChild(IXMLDOMNode **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = NULL;
+        std::vector<IXMLDOMNode *> items;
+        { LOCK; collect_dtd_items_locked((xmlDtdPtr)node, doc, items); }
+        if (items.empty()) return S_FALSE;
+        *out = items[0];
+        for (size_t i = 1; i < items.size(); i++) items[i]->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI get_lastChild(IXMLDOMNode **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = NULL;
+        std::vector<IXMLDOMNode *> items;
+        { LOCK; collect_dtd_items_locked((xmlDtdPtr)node, doc, items); }
+        if (items.empty()) return S_FALSE;
+        *out = items.back();
+        for (size_t i = 0; i + 1 < items.size(); i++) items[i]->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI get_childNodes(IXMLDOMNodeList **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        std::vector<IXMLDOMNode *> items;
+        { LOCK; collect_dtd_items_locked((xmlDtdPtr)node, doc, items); }
+        auto *l = new (std::nothrow) NodeList(doc);
+        if (!l) { for (auto *n : items) n->Release(); *out = NULL; return E_OUTOFMEMORY; }
+        l->items = std::move(items);
+        *out = l;
+        return S_OK;
+    }
     HRESULT WINAPI get_entities(IXMLDOMNamedNodeMap **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
@@ -3204,7 +3909,31 @@ template <class I> HRESULT WINAPI NodeImpl<I>::transformNodeToObject(IXMLDOMNode
 /* ---- Document members ---- */
 /* parser limits that MSXML enforces and libxml2's defaults do not match: ProhibitDTD (on by default in
  * 6.0, it also keeps entity bombs out) and MaxElementDepth (256 in 6.0, unlimited in 3.0) */
-struct ParseGuard { bool prohibit_dtd; LONG max_depth; HRESULT hit; internalSubsetSAXFunc subset; startElementNsSAX2Func start; endElementNsSAX2Func end; LONG depth; };
+struct ParseGuard {
+    bool prohibit_dtd; LONG max_depth; HRESULT hit;
+    internalSubsetSAXFunc subset; startElementNsSAX2Func start; endElementNsSAX2Func end; LONG depth;
+    notationDeclSAXFunc notation; entityDeclSAXFunc entity; unparsedEntityDeclSAXFunc unparsed;
+    std::vector<std::pair<bool, std::string>> dtd_order;
+};
+static void guard_notation(void *c, const xmlChar *name, const xmlChar *pub, const xmlChar *sys)
+{
+    ParseGuard *g = (ParseGuard *)((xmlParserCtxtPtr)c)->_private;
+    if (name) g->dtd_order.push_back({ true, (const char *)name });
+    if (g->notation) g->notation(c, name, pub, sys);
+}
+static void guard_entity(void *c, const xmlChar *name, int type, const xmlChar *pub, const xmlChar *sys, xmlChar *content)
+{
+    ParseGuard *g = (ParseGuard *)((xmlParserCtxtPtr)c)->_private;
+    if (name && type != XML_INTERNAL_PARAMETER_ENTITY && type != XML_EXTERNAL_PARAMETER_ENTITY)
+        g->dtd_order.push_back({ false, (const char *)name });
+    if (g->entity) g->entity(c, name, type, pub, sys, content);
+}
+static void guard_unparsed(void *c, const xmlChar *name, const xmlChar *pub, const xmlChar *sys, const xmlChar *notn)
+{
+    ParseGuard *g = (ParseGuard *)((xmlParserCtxtPtr)c)->_private;
+    if (name) g->dtd_order.push_back({ false, (const char *)name });
+    if (g->unparsed) g->unparsed(c, name, pub, sys, notn);
+}
 static void guard_subset(void *c, const xmlChar *name, const xmlChar *ext, const xmlChar *sys)
 {
     xmlParserCtxtPtr ctx = (xmlParserCtxtPtr)c;
@@ -3233,7 +3962,7 @@ static xmlDocPtr parse_external(const std::string &bytes, const char *uri, xmlDi
     int dtd_opts = XML_PARSE_NOENT | XML_PARSE_DTDLOAD | XML_PARSE_DTDATTR | XML_PARSE_DTDVALID;
     int keep = pol.prohibit_dtd ? 0 : XML_PARSE_NOENT | XML_PARSE_DTDATTR | (pol.resolve ? XML_PARSE_DTDLOAD : 0);
     options = (options & ~dtd_opts) | (options & keep);
-    ParseGuard g = { pol.prohibit_dtd, 0, S_OK, pc->sax->internalSubset, pc->sax->startElementNs, pc->sax->endElementNs, 0 };
+    ParseGuard g = { pol.prohibit_dtd, 0, S_OK, pc->sax->internalSubset, pc->sax->startElementNs, pc->sax->endElementNs, 0, nullptr, nullptr, nullptr, {} };
     pc->_private = &g;
     pc->sax->internalSubset = guard_subset;
     PolicyScope ps(&pol);
@@ -3265,9 +3994,12 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
     LoadPolicy pol = { resolve, prohibit_dtd };
     PolicyScope ps(&pol);
     std::string base = base_url(url);
-    ParseGuard g = { prohibit_dtd, max_depth, S_OK, ctx->sax->internalSubset, ctx->sax->startElementNs, ctx->sax->endElementNs, 0 };
+    ParseGuard g = { prohibit_dtd, max_depth, S_OK, ctx->sax->internalSubset, ctx->sax->startElementNs, ctx->sax->endElementNs, 0, ctx->sax->notationDecl, ctx->sax->entityDecl, ctx->sax->unparsedEntityDecl, {} };
     ctx->_private = &g;
     ctx->sax->internalSubset = guard_subset;
+    ctx->sax->notationDecl = guard_notation;
+    ctx->sax->entityDecl = guard_entity;
+    ctx->sax->unparsedEntityDecl = guard_unparsed;
     if (max_depth) { ctx->sax->startElementNs = guard_start; ctx->sax->endElementNs = guard_end; }
     xmlDocPtr d = NULL;
     if (max_size && bytes.size() / 1024 > (size_t)max_size) g.hit = E_OUTOFMEMORY;   /* larger than MaxXMLSize (KB) */
@@ -3340,6 +4072,7 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
         }
     }
     replace(d);
+    dtd_order = std::move(g.dtd_order);
     if (ok) *ok = VARIANT_TRUE;
     return S_OK;
 }
@@ -3984,8 +4717,6 @@ HRESULT create_xsl_template(const GUID &iid, void **out)
 }
 
 /* ---- XMLSchemaCache: XSD schemas for validate()/validateOnParse ---- */
-MSX_GUID(IID_SchemaCollection, 0x373984c8, 0xb845, 0x449b, 0x91, 0xe7, 0x45, 0xac, 0x83, 0x03, 0x6a, 0xde);
-MSX_GUID(IID_SchemaCollection2, 0x50ea08b0, 0xdd1b, 0x4664, 0x9a, 0x50, 0xc2, 0xf4, 0x0f, 0x4b, 0xd7, 0x9a);
 #define M virtual HRESULT WINAPI
 struct IXMLDOMSchemaCollection : IDispatch {
     M add(BSTR, VARIANT) = 0; M get(BSTR, IXMLDOMNode **) = 0; M remove(BSTR) = 0; M get_length(LONG *) = 0;
@@ -4002,6 +4733,7 @@ struct ValidationMsg { std::string msg; };
 struct SchemaCache final : IXMLDOMSchemaCollection2 {
     LONG refs = 1; int ver;
     MsxDispExTearOff<SchemaCache> dispex_to{ this };
+    MsxSupportErrorInfoTearOff<SchemaCache> sei_to{ this };
     /* what xs:import/xs:include read: the schema files, under the version's ProhibitDTD default */
     const LoadPolicy *import_policy() const
     {
@@ -4025,6 +4757,7 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
         if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_SchemaCollection) || same(g, IID_SchemaCollection2) ||
             (ver >= 6 && same(g, clsid60))) { AddRef(); *out = this; return S_OK; }
         if (same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        if (same(g, IID_ISupportErrorInfo_)) { AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&sei_to); return S_OK; }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -4184,7 +4917,7 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
         LOCK;
         xmlNodePtr x = unwrap_locked(np.ptr);
         if (!x || !x->name) return E_INVALIDARG;
-        std::string ns = (x->ns && x->ns->href) ? (const char *)x->ns->href : "";
+        std::string ns = ((x->type == XML_ELEMENT_NODE || x->type == XML_ATTRIBUTE_NODE) && x->ns && x->ns->href) ? (const char *)x->ns->href : "";
         bool is_attr = (x->type == XML_ATTRIBUTE_NODE);
         Entry *e = find(ns);
         if (!e && !entries.empty()) e = &entries[0];
@@ -4198,7 +4931,7 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
     {
         xmlNodePtr root = n->type == XML_DOCUMENT_NODE ? xmlDocGetRootElement((xmlDocPtr)n) : n;
         if (!root) return 1;
-        Entry *e = find(root->ns && root->ns->href ? (const char *)root->ns->href : "");
+        Entry *e = find((root->type == XML_ELEMENT_NODE || root->type == XML_ATTRIBUTE_NODE) && root->ns && root->ns->href ? (const char *)root->ns->href : "");
         if (!e || !e->schema) return 1;
         xmlSchemaValidCtxtPtr vc = xmlSchemaNewValidCtxt(e->schema);
         if (!vc) return (LONG)E_OUTOFMEMORY;

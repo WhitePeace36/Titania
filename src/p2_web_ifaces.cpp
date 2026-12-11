@@ -1873,12 +1873,13 @@ class SAXLocatorObj final : public ISAXLocator {
     int32_t col_ = 1;
     std::u16string pub_id_;
     std::u16string sys_id_;
+    bool vb_mode_ = false;
     VbTearOff vb_{ this };
 
     ~SAXLocatorObj() { pthread_mutex_destroy(&mu_); }
 public:
-    SAXLocatorObj(IUnknown *owner, int32_t line, int32_t col, const WCHAR *pub_id, const WCHAR *sys_id)
-        : owner_(owner, owner != nullptr), line_(line), col_(col)
+    SAXLocatorObj(IUnknown *owner, int32_t line, int32_t col, const WCHAR *pub_id, const WCHAR *sys_id, bool vb_mode = false)
+        : owner_(owner, owner != nullptr), line_(line), col_(col), vb_mode_(vb_mode)
     {
         if (pub_id) safe_read_wstr(pub_id, &pub_id_, true);
         if (sys_id) safe_read_wstr(sys_id, &sys_id_, true);
@@ -1897,11 +1898,17 @@ public:
         HRESULT hr = S_OK;
         GUID giid{};
         if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
+        if (vb_mode_) {
+            if (giid == IID_IVBSAXLocator) { AddRef(); *out = static_cast<IVBSAXLocator *>(&vb_); return S_OK; }
+            if (giid == IID_IDispatch_) { AddRef(); *out = static_cast<IVBSAXLocator *>(&vb_); return S_OK; }
+            if (giid == IID_IUnknown_) { AddRef(); *out = static_cast<IVBSAXLocator *>(&vb_); return S_OK; }
+            if (owner_) return owner_->QueryInterface(giid, out);
+            return E_NOINTERFACE_;
+        }
         if (giid == IID_ISAXLocator) { AddRef(); *out = static_cast<ISAXLocator *>(this); return S_OK; }
-        if (giid == IID_IVBSAXLocator) { AddRef(); *out = static_cast<IVBSAXLocator *>(&vb_); return S_OK; }
+        if (giid == IID_IVBSAXLocator) return E_NOINTERFACE_;
         if (owner_) return owner_->QueryInterface(giid, out);
         if (giid == IID_IUnknown_) { AddRef(); *out = static_cast<ISAXLocator *>(this); return S_OK; }
-        if (giid == IID_IDispatch_) { AddRef(); *out = static_cast<IVBSAXLocator *>(&vb_); return S_OK; }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -5281,7 +5288,7 @@ HRESULT tt_p2_web_create_sax_locator(int32_t line, int32_t col, const WCHAR *pub
     HRESULT hr = S_OK;
     GUID giid{};
     if (!probe_qi(tt_refiid_ptr(iid), out, &giid, &hr)) return hr;
-    auto *loc = new SAXLocatorObj(nullptr, line, col, pub_id, sys_id);
+    auto *loc = new SAXLocatorObj(nullptr, line, col, pub_id, sys_id, giid == IID_IVBSAXLocator);
     hr = loc->QueryInterface(giid, out);
     loc->Release();
     return hr;
@@ -5324,10 +5331,7 @@ HRESULT tt_p2_web_sax_reader_qi(tt::IUnknown *owner, const GUID &iid, void **out
         return S_OK;
     }
     if (giid == IID_ISAXLocator || giid == IID_IVBSAXLocator) {
-        auto *loc = new SAXLocatorObj(owner, 1, 1, nullptr, nullptr);
-        HRESULT hr = loc->QueryInterface(giid, out);
-        loc->Release();
-        return hr;
+        return E_NOINTERFACE_;
     }
     if (giid == IID_ISAXEntityResolver || giid == IID_IVBSAXEntityResolver) {
         auto *er = new SAXEntityResolverObj(owner);
@@ -5376,7 +5380,7 @@ HRESULT tt_p2_web_sax_dispatch_vb(tt::IUnknown *vb_content_handler,
     if (!vb_ch && !sax_lex && !vb_lex && !sax_decl && !vb_decl && !sax_dtd && !vb_dtd)
         return S_OK;
 
-    ComRef<SAXLocatorObj> loc(new SAXLocatorObj(nullptr, 1, 1, nullptr, sys_id), false);
+    ComRef<SAXLocatorObj> loc(new SAXLocatorObj(nullptr, 0, 0, nullptr, sys_id, true), false);
     if (vb_ch) {
         IVBSAXLocator *vb_loc = nullptr;
         if (loc->QueryInterface(IID_IVBSAXLocator, reinterpret_cast<void **>(&vb_loc)) >= 0 && vb_loc) {
@@ -5504,7 +5508,7 @@ void tt_p2_web_sax_report_vb_error(tt::IUnknown *vb_err_handler, int32_t line, i
 {
     if (!vb_err_handler || !probe_vtable(vb_err_handler, 10)) return;
     auto *eh = reinterpret_cast<IVBSAXErrorHandler *>(vb_err_handler);
-    ComRef<SAXLocatorObj> loc(new SAXLocatorObj(nullptr, line, col, nullptr, sys_id), false);
+    ComRef<SAXLocatorObj> loc(new SAXLocatorObj(nullptr, line, col, nullptr, sys_id, true), false);
     IVBSAXLocator *vb_loc = nullptr;
     if (loc->QueryInterface(IID_IVBSAXLocator, reinterpret_cast<void **>(&vb_loc)) < 0 || !vb_loc) return;
     std::u16string m;
