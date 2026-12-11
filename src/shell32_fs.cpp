@@ -1496,7 +1496,8 @@ static WINAPI HRESULT tt_StgMakeUniqueName(tt::IUnknown *pstgParent, const WCHAR
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
     *ppv = nullptr;
-    if (!pstgParent || !pszFileSpec || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    if (!pstgParent || !tt_mem_readable(pstgParent, sizeof(void *)) || !pszFileSpec || !riid || !tt_mem_readable(riid, sizeof(GUID)))
+        return E_INVALIDARG;
     struct IStgVtbl_fs {
         HRESULT (WINAPI *QI)(void *, const GUID &, void **);
         ULONG (WINAPI *AddRef)(void *);
@@ -1505,16 +1506,16 @@ static WINAPI HRESULT tt_StgMakeUniqueName(tt::IUnknown *pstgParent, const WCHAR
         HRESULT (WINAPI *OpenStream)(void *, const WCHAR *, void *, DWORD, DWORD, void **);
         HRESULT (WINAPI *CreateStorage)(void *, const WCHAR *, DWORD, DWORD, DWORD, void **);
     };
-    IStgVtbl_fs *vt = *(IStgVtbl_fs **)pstgParent;
-    if (!vt) return E_INVALIDARG;
+    IStgVtbl_fs *vt = nullptr;
+    memcpy(&vt, pstgParent, sizeof(vt));
+    if (!vt || !tt_mem_readable(vt, sizeof(IStgVtbl_fs))) return E_INVALIDARG;
+    size_t spec_len = 0;
+    if (!tt_safe_cwcsnlen(pszFileSpec, 241, &spec_len) || spec_len == 0 || spec_len > 240) return E_INVALIDARG;
     static constexpr GUID kIStream = { 0x0000000c, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
     static constexpr GUID kIStorage = { 0x0000000b, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
     WCHAR name[260] = {};
-    size_t len = 0;
-    while (len < 240 && tt_mem_readable(pszFileSpec + len, sizeof(WCHAR)) && pszFileSpec[len]) {
-        name[len] = pszFileSpec[len];
-        len++;
-    }
+    memcpy(name, pszFileSpec, spec_len * sizeof(WCHAR));
+    size_t len = spec_len;
     name[len] = 0;
     for (int idx = 0; idx < 100; idx++) {
         WCHAR cand[260] = {};
@@ -1539,37 +1540,31 @@ static WINAPI const char *tt_StrRStrA(const char *lpSource, const char *lpLast, 
 {
     if (!lpSource || !lpSrch) return nullptr;
     size_t slen = 0;
-    while (slen < 65536 && tt_mem_readable(lpSrch + slen, 1) && lpSrch[slen]) slen++;
-    if (!slen) return nullptr;
-    const char *end = lpLast;
-    if (!end) {
-        end = lpSource;
-        while ((size_t)(end - lpSource) < 65536 && tt_mem_readable(end, 1) && *end) end++;
+    if (!tt_safe_cstrnlen(lpSrch, 65536, &slen) || !slen || slen >= 65536) return nullptr;
+    if (lpLast && lpLast <= lpSource) return nullptr;
+    const char *hit = nullptr;
+    for (size_t i = 0; i < 65536; i++) {
+        const char *p = lpSource + i;
+        if (lpLast && p >= lpLast) break;
+        if (!tt_mem_readable(p, 1) || !*p) break;
+        if (tt_mem_readable(p, slen) && memcmp(p, lpSrch, slen) == 0) hit = p;
     }
-    if (end < lpSource || (size_t)(end - lpSource) < slen) return nullptr;
-    for (const char *p = end - slen; p >= lpSource; p--) {
-        if (tt_mem_readable(p, slen) && memcmp(p, lpSrch, slen) == 0) return p;
-        if (p == lpSource) break;
-    }
-    return nullptr;
+    return hit;
 }
 static WINAPI const WCHAR *tt_StrRStrW(const WCHAR *lpSource, const WCHAR *lpLast, const WCHAR *lpSrch)
 {
     if (!lpSource || !lpSrch) return nullptr;
     size_t slen = 0;
-    while (slen < 65536 && tt_mem_readable(lpSrch + slen, sizeof(WCHAR)) && lpSrch[slen]) slen++;
-    if (!slen) return nullptr;
-    const WCHAR *end = lpLast;
-    if (!end) {
-        end = lpSource;
-        while ((size_t)(end - lpSource) < 65536 && tt_mem_readable(end, sizeof(WCHAR)) && *end) end++;
+    if (!tt_safe_cwcsnlen(lpSrch, 65536, &slen) || !slen || slen >= 65536) return nullptr;
+    if (lpLast && lpLast <= lpSource) return nullptr;
+    const WCHAR *hit = nullptr;
+    for (size_t i = 0; i < 65536; i++) {
+        const WCHAR *p = lpSource + i;
+        if (lpLast && p >= lpLast) break;
+        if (!tt_mem_readable(p, sizeof(WCHAR)) || !*p) break;
+        if (tt_mem_readable(p, slen * sizeof(WCHAR)) && memcmp(p, lpSrch, slen * sizeof(WCHAR)) == 0) hit = p;
     }
-    if (end < lpSource || (size_t)(end - lpSource) < slen) return nullptr;
-    for (const WCHAR *p = end - slen; p >= lpSource; p--) {
-        if (tt_mem_readable(p, slen * sizeof(WCHAR)) && memcmp(p, lpSrch, slen * sizeof(WCHAR)) == 0) return p;
-        if (p == lpSource) break;
-    }
-    return nullptr;
+    return hit;
 }
 static WINAPI int tt_CallFileCopyHook(HWND, UINT, WORD, const WCHAR *, DWORD, const WCHAR *, DWORD) { return 6 /* IDYES */; }
 static WINAPI int tt_SHELL32_CallFileCopyHooks(HWND h, UINT f, WORD fl, const WCHAR *s, DWORD sa, const WCHAR *d, DWORD da)
@@ -1618,7 +1613,9 @@ static WINAPI HRESULT tt_SHELL32_TryVirtualDiscImageDriveEject(const WCHAR *path
 static WINAPI HRESULT tt_SHELL32_HandleUnrecognizedFileSystem(HWND, tt::IUnknown *, const WCHAR *, void *) { return S_FALSE; }
 static WINAPI HRESULT tt_SHELL32_GetDiskCleanupPath(WCHAR *buf, UINT cch)
 {
-    if (!buf || !cch || !tt_mem_writable(buf, (size_t)cch * sizeof(WCHAR))) return E_INVALIDARG;
+    size_t bytes = 0;
+    if (!buf || !cch || !tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes))
+        return E_INVALIDARG;
     const WCHAR kClean[] = { 'C',':','\\','W','i','n','d','o','w','s','\\','S','y','s','t','e','m','3','2','\\','c','l','e','a','n','m','g','r','.','e','x','e',0 };
     size_t n = sizeof(kClean) / sizeof(WCHAR);
     if (cch < n) { buf[0] = 0; return (HRESULT)0x8007007Au; /* ERROR_INSUFFICIENT_BUFFER */ }
@@ -1627,7 +1624,9 @@ static WINAPI HRESULT tt_SHELL32_GetDiskCleanupPath(WCHAR *buf, UINT cch)
 }
 static WINAPI HRESULT tt_SHELL32_GetSqmableFileName(const WCHAR *path, WCHAR *out, UINT cch)
 {
-    if (!out || !cch || !tt_mem_writable(out, (size_t)cch * sizeof(WCHAR))) return E_INVALIDARG;
+    size_t bytes = 0;
+    if (!out || !cch || !tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes) || !tt_mem_writable(out, bytes))
+        return E_INVALIDARG;
     out[0] = 0;
     if (!path || !tt_mem_readable(path, sizeof(WCHAR))) return E_INVALIDARG;
     auto fn = TT_BUILTIN_FN("shlwapi", PathFindFileNameW, const WCHAR *, const WCHAR *);

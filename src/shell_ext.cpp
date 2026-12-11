@@ -4951,17 +4951,55 @@ struct SHCREATEPROCESSINFOW_s32 {
     void *lpStartupInfo;
     void *lpProcessInformation;
 };
+static bool probe_opt_w_s32(const WCHAR *s, std::vector<WCHAR> &out)
+{
+    out.clear();
+    if (!s) return true;
+    size_t len = 0;
+    if (!tt_safe_cwcsnlen(s, 32768, &len) || len >= 32768) return false;
+    out.resize(len + 1);
+    if (len) memcpy(out.data(), s, len * sizeof(WCHAR));
+    out[len] = 0;
+    return true;
+}
 static WINAPI BOOL tt_SHCreateProcessAsUserW(SHCREATEPROCESSINFOW_s32 *pscpi)
 {
     if (!pscpi || !tt_mem_readable(pscpi, sizeof(*pscpi)) || pscpi->cbSize < sizeof(*pscpi)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    std::vector<WCHAR> file_buf, params_buf, dir_buf;
+    if (!probe_opt_w_s32(pscpi->pszFile, file_buf) ||
+        !probe_opt_w_s32(pscpi->pszParameters, params_buf) ||
+        !probe_opt_w_s32(pscpi->pszCurrentDirectory, dir_buf)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (file_buf.empty() && params_buf.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::vector<WCHAR> cmd_buf;
+    if (!file_buf.empty()) {
+        cmd_buf.push_back('"');
+        cmd_buf.insert(cmd_buf.end(), file_buf.begin(), file_buf.end() - 1);
+        cmd_buf.push_back('"');
+        if (!params_buf.empty() && params_buf[0]) {
+            cmd_buf.push_back(' ');
+            cmd_buf.insert(cmd_buf.end(), params_buf.begin(), params_buf.end() - 1);
+        }
+        cmd_buf.push_back(0);
+    } else {
+        cmd_buf = params_buf;
+    }
     auto cp = (BOOL (WINAPI *)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, void *, void *))
         tt_builtin_lookup("kernel32", "CreateProcessW");
     if (!cp) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
-    return cp(pscpi->pszFile, (WCHAR *)pscpi->pszParameters, pscpi->lpProcessAttributes, pscpi->lpThreadAttributes,
-              pscpi->bInheritHandles, pscpi->dwCreationFlags, nullptr, pscpi->pszCurrentDirectory,
+    return cp(file_buf.empty() ? nullptr : file_buf.data(),
+              cmd_buf.empty() ? nullptr : cmd_buf.data(),
+              pscpi->lpProcessAttributes, pscpi->lpThreadAttributes,
+              pscpi->bInheritHandles, pscpi->dwCreationFlags, nullptr,
+              dir_buf.empty() ? nullptr : dir_buf.data(),
               pscpi->lpStartupInfo, pscpi->lpProcessInformation);
 }
 
@@ -4971,9 +5009,9 @@ static WINAPI HRESULT tt_AssocCreateForClasses(const void *rgClasses, ULONG cCla
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
     if ((cClasses && !rgClasses) || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    auto ac = (HRESULT (WINAPI *)(const GUID *, const GUID *, void **))tt_builtin_lookup("shlwapi", "AssocCreate");
+    auto ac = (HRESULT (WINAPI *)(GUID, const GUID *, void **))tt_builtin_lookup("shlwapi", "AssocCreate");
     static constexpr GUID kClsidQueryAssoc = { 0xa07034fd, 0x6caa, 0x4954, { 0xac, 0x3f, 0x97, 0xa2, 0x72, 0x16, 0xf9, 0x8a } };
-    return ac ? ac(&kClsidQueryAssoc, riid, ppv) : E_NOTIMPL;
+    return ac ? ac(kClsidQueryAssoc, riid, ppv) : E_NOTIMPL;
 }
 static WINAPI HRESULT tt_AssocElemCreateForKey(const GUID *clsid, const WCHAR *pszKey, const GUID *riid, void **ppv)
 {
@@ -4991,8 +5029,8 @@ static WINAPI HRESULT tt_AssocGetDetailsOfPropKey(void *psf, const void *pidl, c
 static WINAPI void tt_SHChangeNotifyRegisterThread(DWORD status) { (void)status; }
 static WINAPI BOOL tt_SHChangeNotifySuspendResume(BOOL bSuspend, const void *pidl, BOOL bRecursive, DWORD dwReserved)
 {
-    auto fn = (BOOL (WINAPI *)(BOOL, const void *, BOOL, DWORD))tt_builtin_lookup("windows.storage", "SHChangeNotifySuspendResume");
-    return fn ? fn(bSuspend, pidl, bRecursive, dwReserved) : TRUE;
+    auto fn = (HRESULT (WINAPI *)(BOOL, const void *, BOOL, DWORD))tt_builtin_lookup("windows.storage", "SHChangeNotifySuspendResume");
+    return fn ? (fn(bSuspend, pidl, bRecursive, dwReserved) >= 0 ? TRUE : FALSE) : TRUE;
 }
 static WINAPI BOOL tt_SHTestTokenMembership(HANDLE hToken, ULONG ulRID)
 {
@@ -5137,7 +5175,9 @@ static WINAPI BOOL tt_SHELL32_IsValidLinkInfo(const void *pLinkInfo)
 {
     if (!pLinkInfo || !tt_mem_readable(pLinkInfo, offsetof(LinkInfoHdr_s32, path))) return FALSE;
     const auto *li = (const LinkInfoHdr_s32 *)pLinkInfo;
-    return (li->cbHdrSize == offsetof(LinkInfoHdr_s32, path) && li->cbSize >= li->cbHdrSize) ? TRUE : FALSE;
+    if (li->cbHdrSize != offsetof(LinkInfoHdr_s32, path) || li->cchPath > 32767) return FALSE;
+    size_t need = offsetof(LinkInfoHdr_s32, path) + ((size_t)li->cchPath + 1u) * sizeof(WCHAR);
+    return (li->cbSize >= need && tt_mem_readable(pLinkInfo, need)) ? TRUE : FALSE;
 }
 static WINAPI BOOL tt_SHELL32_GetLinkInfoData(const void *pLinkInfo, DWORD type, const void **ppv)
 {
@@ -5158,7 +5198,8 @@ static WINAPI BOOL tt_SHELL32_ResolveLinkInfoW(const void *pLinkInfo, WCHAR *psz
     if (!tt_SHELL32_IsValidLinkInfo(pLinkInfo) || !pszResolved) return FALSE;
     const auto *li = (const LinkInfoHdr_s32 *)pLinkInfo;
     size_t copy = li->cchPath < 259 ? li->cchPath : 259;
-    if (!tt_mem_writable(pszResolved, (copy + 1) * sizeof(WCHAR))) return FALSE;
+    if (!tt_mem_writable(pszResolved, (copy + 1) * sizeof(WCHAR)) ||
+        (copy && !tt_mem_readable(li->path, copy * sizeof(WCHAR)))) return FALSE;
     if (copy) memcpy(pszResolved, li->path, copy * sizeof(WCHAR));
     pszResolved[copy] = 0;
     return TRUE;

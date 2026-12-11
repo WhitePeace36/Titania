@@ -2827,8 +2827,11 @@ static WINAPI HRESULT tt_SHGetUnreadMailCountW(HKEY hKeyUser, const WCHAR *pszMa
 {
     if (pdwCount && tt_mem_writable(pdwCount, sizeof(*pdwCount))) *pdwCount = 0;
     if (pFileTime && tt_mem_writable(pFileTime, 8)) memset(pFileTime, 0, 8);
-    if (pszShellExecuteCommand && cchShellExecuteCommand > 0 && tt_mem_writable(pszShellExecuteCommand, (size_t)cchShellExecuteCommand * sizeof(WCHAR)))
-        pszShellExecuteCommand[0] = 0;
+    size_t cmd_bytes = 0;
+    bool cmd_ok = pszShellExecuteCommand && cchShellExecuteCommand > 0 &&
+                  tt::checked_mul((size_t)cchShellExecuteCommand, sizeof(WCHAR), &cmd_bytes) &&
+                  tt_mem_writable(pszShellExecuteCommand, cmd_bytes);
+    if (cmd_ok) pszShellExecuteCommand[0] = 0;
     if (!pszMailAddress) return E_INVALIDARG;
     wstr addr;
     if (!safe_read_w(pszMailAddress, addr) || addr.empty()) return E_INVALIDARG;
@@ -2845,11 +2848,13 @@ static WINAPI HRESULT tt_SHGetUnreadMailCountW(HKEY hKeyUser, const WCHAR *pszMa
         DWORD val = 0, sz = sizeof(val), ty = 0;
         if (rq(hk, (const WCHAR *)u"MessageCount", nullptr, &ty, (BYTE *)&val, &sz) == 0) *pdwCount = val;
     }
-    if (pszShellExecuteCommand && cchShellExecuteCommand > 0 &&
-        tt_mem_writable(pszShellExecuteCommand, (size_t)cchShellExecuteCommand * sizeof(WCHAR))) {
-        DWORD sz = (DWORD)(cchShellExecuteCommand * (int)sizeof(WCHAR)), ty = 0;
-        if (rq(hk, (const WCHAR *)u"Application", nullptr, &ty, (BYTE *)pszShellExecuteCommand, &sz) == 0)
-            pszShellExecuteCommand[cchShellExecuteCommand - 1] = 0;
+    if (cmd_ok) {
+        DWORD sz = (DWORD)cmd_bytes, ty = 0;
+        if (rq(hk, (const WCHAR *)u"Application", nullptr, &ty, (BYTE *)pszShellExecuteCommand, &sz) == 0) {
+            size_t term = sz / sizeof(WCHAR);
+            if (term >= (size_t)cchShellExecuteCommand) term = (size_t)cchShellExecuteCommand - 1;
+            pszShellExecuteCommand[term] = 0;
+        }
     }
     rc(hk);
     return S_OK;
@@ -2968,7 +2973,8 @@ static WINAPI void tt_SHELL32_IconCache_AboutToExtractIcons(void) {}
 static WINAPI void tt_SHELL32_IconCache_DoneExtractingIcons(void) {}
 static WINAPI DWORD tt_SHELL32_IconCache_ExpandEnvAndSearchPath(const WCHAR *in, WCHAR *out, DWORD cch)
 {
-    if (!in || !out || !cch || !tt_mem_writable(out, (size_t)cch * sizeof(WCHAR))) return 0;
+    size_t bytes = 0;
+    if (!in || !out || !cch || !tt::checked_mul((size_t)cch, sizeof(WCHAR), &bytes) || !tt_mem_writable(out, bytes)) return 0;
     auto exp = TT_BUILTIN_FN("kernel32", ExpandEnvironmentStringsW, DWORD, const WCHAR *, WCHAR *, DWORD);
     return exp ? exp(in, out, cch) : 0;
 }

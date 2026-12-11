@@ -2220,10 +2220,9 @@ static WINAPI HRESULT tt_SHGetPropertyStoreFromIDList(const void *pidl, DWORD fl
     if (!ppv || !tt_shell::can_write(ppv, sizeof(*ppv))) return E_POINTER;
     *ppv = nullptr;
     if (!pidl || !riid || !tt_shell::can_read(riid, sizeof(GUID))) return E_INVALIDARG;
-    WCHAR path[32768];
-    auto gp = TT_BUILTIN_FN("shell32", SHGetPathFromIDListW, BOOL, const void *, WCHAR *);
-    if (!gp || !gp(pidl, path)) return E_INVALIDARG;
-    return tt_SHGetPropertyStoreFromParsingName(path, nullptr, flags, riid, ppv);
+    wstr path = pidl_to_path_w(pidl);
+    if (path.empty()) return E_INVALIDARG;
+    return tt_SHGetPropertyStoreFromParsingName(path.c_str(), nullptr, flags, riid, ppv);
 }
 
 static WINAPI HRESULT tt_SHGetTemporaryPropertyForItem(IShellItem_s32 *psi, const PROPERTYKEY *propkey, PROPVARIANT *ppropvar)
