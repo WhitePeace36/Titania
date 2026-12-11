@@ -2000,7 +2000,7 @@ static WINAPI HRESULT tt_VarCat(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
         if (r.vt == VT_ERROR && l.vt < 24 /* VT_VOID */) err = DISP_E_TYPEMISMATCH;
         else if (l.vt == VT_ERROR && (r.vt == VT_DATE || r.vt == VT_ERROR || r.vt == VT_DECIMAL)) err = DISP_E_TYPEMISMATCH;
         else if (r.vt == VT_DATE || r.vt == VT_ERROR || r.vt == VT_DECIMAL) err = DISP_E_BADVARTYPE;
-        else if (l.vt == VT_ERROR || r.vt == VT_ERROR || l.vt == VT_VARIANT || (r.vt == VT_VARIANT && cat_ok(l.vt))) err = DISP_E_TYPEMISMATCH;
+        else if (l.vt == VT_ERROR || l.vt == VT_VARIANT || (r.vt == VT_VARIANT && cat_ok(l.vt))) err = DISP_E_TYPEMISMATCH;
         tt_VariantClear(&l); tt_VariantClear(&r);
         return err;
     }
@@ -2430,26 +2430,48 @@ static WINAPI HRESULT tt_VarDiv(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
     return var_commit(pvarResult, res);
 }
 
+static bool bstr_to_bool(const VARIANT *v, int64_t *out)
+{
+    if (v->vt != VT_BSTR || !v->bstrVal) return false;
+    const WCHAR *s = v->bstrVal;
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    const WCHAR *e = s;
+    while (*e) e++;
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) e--;
+    size_t n = (size_t)(e - s);
+    auto eq = [&](const char *lit, size_t ln) {
+        if (n != ln) return false;
+        for (size_t i = 0; i < ln; i++) {
+            WCHAR c = s[i];
+            if (c >= 'A' && c <= 'Z') c = (WCHAR)(c + ('a' - 'A'));
+            if (c != (WCHAR)(unsigned char)lit[i]) return false;
+        }
+        return true;
+    };
+    if (eq("#true#", 6) || eq("true", 4)) { if (out) *out = -1; return true; }
+    if (eq("#false#", 7) || eq("false", 5)) { if (out) *out = 0; return true; }
+    return false;
+}
 /* The type an integer operator (And, Or, Xor, Eqv, Imp, \) works in: I8 only for an I8 operand, I4 for everything that
  * is not one of VB's small types (the unsigned ones too: their bits count, 0xFFFFFFFF is -1). */
-static VARTYPE int_op_vt(VARTYPE l, VARTYPE r)
+static VARTYPE int_op_vt(const VARIANT &lv, const VARIANT &rv)
 {
-    auto small = [](VARTYPE v) { return v == VT_I2 || v == VT_UI1 || v == VT_BOOL || v == VT_EMPTY || v == VT_NULL || v == VT_BSTR; };
+    auto eff = [](const VARIANT &v) -> VARTYPE {
+        return v.vt == VT_BSTR ? (bstr_to_bool(&v, nullptr) ? (VARTYPE)VT_BOOL : (VARTYPE)VT_I4) : v.vt;
+    };
+    VARTYPE l = eff(lv), r = eff(rv);
+    auto small = [](VARTYPE v) { return v == VT_I2 || v == VT_UI1 || v == VT_BOOL || v == VT_EMPTY || v == VT_NULL; };
     auto is = [&](VARTYPE a, VARTYPE b) { return (l == a && r == b) || (l == b && r == a); };
     if (l == VT_I8 || r == VT_I8) return VT_I8;
-    if (is(VT_BOOL, VT_BOOL) || is(VT_BOOL, VT_NULL) || is(VT_BSTR, VT_BSTR) || is(VT_BSTR, VT_BOOL)) return VT_BOOL;
+    if (is(VT_BOOL, VT_BOOL) || is(VT_BOOL, VT_NULL)) return VT_BOOL;
     if (is(VT_UI1, VT_UI1) || is(VT_UI1, VT_NULL)) return VT_UI1;
     return small(l) && small(r) ? VT_I2 : VT_I4;
 }
 /* an operand as that type: 32 bits unless it is VT_I8 */
 static HRESULT int_op_value(const VARIANT *v, VARTYPE type, int64_t *out)
 {
+    if (bstr_to_bool(v, out)) return S_OK;
     HRESULT hr = var_to_i8(v, out);
-    if (hr < 0 && v->vt == VT_BSTR) {
-        VARIANT tmp; tt_VariantInit(&tmp);
-        hr = tt_VariantChangeTypeEx(&tmp, v, 0x409, 0, VT_BOOL);
-        if (hr >= 0) *out = tmp.boolVal;
-    }
     if (hr < 0 || type == VT_I8) return hr;
     if (v->vt == VT_UI4 || v->vt == VT_UINT) *out = (int32_t)*out;
     return *out < INT32_MIN || *out > INT32_MAX ? DISP_E_OVERFLOW : S_OK;
@@ -2494,7 +2516,7 @@ static WINAPI HRESULT tt_VarIdiv(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT 
         return DISP_E_TYPEMISMATCH;
     }
 
-    VARTYPE type = int_op_vt(l.vt, r.vt);
+    VARTYPE type = int_op_vt(l, r);
     int64_t il = 0, ir = 0;
     hr = int_op_value(&l, type, &il);
     if (hr >= 0) hr = int_op_value(&r, type, &ir);
@@ -2876,7 +2898,7 @@ static HRESULT var_bit_op(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *pvarRe
                 tt_VariantClear(&l); tt_VariantClear(&r);
                 return DISP_E_TYPEMISMATCH;
             }
-            VARTYPE type = int_op_vt(l.vt, r.vt);
+            VARTYPE type = int_op_vt(l, r);
             int64_t ov = 0;
             hr = int_op_value(&other, type, &ov);
             if (hr < 0) { tt_VariantClear(&l); tt_VariantClear(&r); return hr; }
@@ -2897,7 +2919,7 @@ static HRESULT var_bit_op(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *pvarRe
         return DISP_E_TYPEMISMATCH;
     }
 
-    VARTYPE type = int_op_vt(l.vt, r.vt);
+    VARTYPE type = int_op_vt(l, r);
     int64_t il = 0, ir = 0;
     hr = int_op_value(&l, type, &il);
     if (hr >= 0) hr = int_op_value(&r, type, &ir);

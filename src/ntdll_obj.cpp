@@ -89,7 +89,8 @@ constexpr NTSTATUS ST_SUCCESS = 0, ST_MORE_ENTRIES = 0x105, ST_ALERTED = 0x101, 
     ST_MUTANT_NOT_OWNED = (NTSTATUS)0xC0000046, ST_SEMAPHORE_LIMIT_EXCEEDED = (NTSTATUS)0xC0000047,
     ST_INVALID_PARAMETER_1 = (NTSTATUS)0xC00000EF;
 constexpr ULONG OBJ_INHERIT = 0x2, OBJ_CASE_INSENSITIVE = 0x40, OBJ_OPENIF = 0x80;
-constexpr ACCESS_MASK DIRECTORY_QUERY = 0x0001, SYMBOLIC_LINK_QUERY = 0x0001;
+constexpr ACCESS_MASK DIRECTORY_QUERY = 0x0001, DIRECTORY_CREATE_OBJECT = 0x0004,
+                      DIRECTORY_CREATE_SUBDIRECTORY = 0x0008, SYMBOLIC_LINK_QUERY = 0x0001;
 constexpr int DIR_KIND = 0x4E544449, SYMLINK_KIND = 0x4E54534C, KEYED_KIND = 0x4E544B45;   /* custom object kinds */
 
 enum dir_id {
@@ -1043,7 +1044,7 @@ static NTSTATUS resolve_create_parent(const OA *oa, OA &oa_copy, int *parent_dir
         if (NTSTATUS st = walk_namespace(start_dir, prefix, ci, false, &pdir, nullptr, 0)) return st;
         leaf_out = rel.substr(last_slash + 1);
     } else {
-        if (oa_copy.RootDirectory && create_access && !(root_rights & create_access)) return ST_ACCESS_DENIED;
+        if (oa_copy.RootDirectory && create_access && root_rights && !(root_rights & create_access)) return ST_ACCESS_DENIED;
         leaf_out = rel;
     }
     *parent_dir_out = pdir;
@@ -1060,7 +1061,7 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
     int parent_dir = DIR_ROOT;
     std::u16string leaf;
     bool named = false;
-    if (NTSTATUS st = resolve_create_parent(oa, oa_copy, &parent_dir, leaf, named, 0x0004u /* DIRECTORY_CREATE_SUBDIRECTORY */)) return st;
+    if (NTSTATUS st = resolve_create_parent(oa, oa_copy, &parent_dir, leaf, named, DIRECTORY_CREATE_SUBDIRECTORY)) return st;
     bool ci = (oa_copy.Attributes & OBJ_CASE_INSENSITIVE) != 0;
     bool open_if = (oa_copy.Attributes & OBJ_OPENIF) != 0;
     bool perm = (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) != 0;
@@ -1146,7 +1147,7 @@ static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK ac
     int parent_dir = DIR_ROOT;
     std::u16string leaf;
     bool named = false;
-    if (NTSTATUS st = resolve_create_parent(oa, oa_copy, &parent_dir, leaf, named, 0x0008u /* DIRECTORY_CREATE_OBJECT */)) return st;
+    if (NTSTATUS st = resolve_create_parent(oa, oa_copy, &parent_dir, leaf, named, DIRECTORY_CREATE_OBJECT)) return st;
     bool ci = (oa_copy.Attributes & OBJ_CASE_INSENSITIVE) != 0;
     bool open_if = (oa_copy.Attributes & OBJ_OPENIF) != 0;
     bool perm = (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) != 0;
