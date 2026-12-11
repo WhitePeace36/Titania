@@ -22,6 +22,9 @@
 #include <intrin.h>
 #else
 #include <setjmp.h>
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic ignored "-Wclobbered"
+#endif
 #endif
 
 #define GLE_SENTINEL 0x55AA1234u
@@ -7811,8 +7814,3481 @@ static void probe_pass6_crt_com_ui_sys_media(void)
     #undef P6_VTBL
 }
 
-int main(void)
+/* ============================================================================
+ * Pass 7: Systemic Real-Game & Core-NT Edge Cases (~500 dual-arch probes)
+ * ============================================================================ */
+
+typedef struct _P7_OBJ_BASIC_INFO {
+    ULONG Attributes;
+    ULONG GrantedAccess;
+    ULONG HandleCount;
+    ULONG PointerCount;
+    ULONG PagedPoolCharge;
+    ULONG NonPagedPoolCharge;
+    ULONG Reserved[3];
+    ULONG NameInfoSize;
+    ULONG TypeInfoSize;
+    ULONG SecurityDescriptorSize;
+    LARGE_INTEGER CreationTime;
+} P7_OBJ_BASIC_INFO;
+
+typedef NTSTATUS (NTAPI *fn_p7_NtQueryObject)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+typedef NTSTATUS (NTAPI *fn_p7_NtDuplicateObject)(HANDLE, HANDLE, HANDLE, PHANDLE, ACCESS_MASK, ULONG, ULONG);
+typedef NTSTATUS (NTAPI *fn_p7_NtClose)(HANDLE);
+
+static int p7_run_child_mode(int argc, char **argv)
 {
+    if (argc >= 3 && strcmp(argv[1], "--p7-child") == 0) {
+        HANDLE ev = OpenEventA(SYNCHRONIZE, FALSE, argv[2]);
+        if (ev) {
+            WaitForSingleObject(ev, 15000);
+            CloseHandle(ev);
+        }
+        return 0;
+    }
+    if (argc >= 3 && strcmp(argv[1], "--p7-inh") == 0) {
+        fn_p7_NtQueryObject pQO = (fn_p7_NtQueryObject)gpa("ntdll.dll", "NtQueryObject");
+        unsigned mask = 0;
+        for (int i = 2; i < argc && (i - 2) < 16; i++) {
+            uintptr_t hv = (uintptr_t)strtoull(argv[i], NULL, 16);
+            HANDLE h = (HANDLE)hv;
+            P7_OBJ_BASIC_INFO obi;
+            ULONG rl = 0;
+            memset(&obi, 0, sizeof(obi));
+            if (pQO && pQO(h, 0, &obi, (ULONG)sizeof(obi), &rl) == 0)
+                mask |= (1u << (i - 2));
+        }
+        return (int)mask;
+    }
+    return -1;
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+#define P7_NOINLINE __attribute__((noinline))
+#else
+#define P7_NOINLINE
+#endif
+
+static P7_NOINLINE void probe_pass7_dup_inherit(void)
+{
+    fn_p7_NtQueryObject pQO = (fn_p7_NtQueryObject)gpa("ntdll.dll", "NtQueryObject");
+    fn_p7_NtDuplicateObject pNtDup = (fn_p7_NtDuplicateObject)gpa("ntdll.dll", "NtDuplicateObject");
+    fn_p7_NtClose pNtClose = (fn_p7_NtClose)gpa("ntdll.dll", "NtClose");
+    HANDLE cur = GetCurrentProcess();
+
+    WCHAR self_path[MAX_PATH];
+    DWORD spl = GetModuleFileNameW(NULL, self_path, MAX_PATH);
+    if (spl == 0 || spl >= MAX_PATH) return;
+
+    char ev_name[64];
+    snprintf(ev_name, sizeof(ev_name), "Local\\tt_p7_stop_%lu", (unsigned long)GetCurrentProcessId());
+    HANDLE hStop = CreateEventA(NULL, TRUE, FALSE, ev_name);
+    if (!hStop) return;
+
+    WCHAR cmd[MAX_PATH + 128];
+    swprintf(cmd, MAX_PATH + 128, L"\"%ls\" --p7-child %hs", self_path, ev_name);
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+    BOOL spawned = CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+
+    PROBE_BEGIN("p7.dup.spawn_child");
+        _ret = spawned ? 1u : 0u;
+    PROBE_END();
+
+    if (spawned) {
+        /* Prepare 15 kernel object handles across all major NT object types */
+        HANDLE hThrReal = OpenThread(THREAD_ALL_ACCESS, FALSE, GetCurrentThreadId());
+        HANDLE hProcReal = OpenProcess(PROCESS_ALL_ACCESS, FALSE, GetCurrentProcessId());
+        HANDLE hEv = CreateEventW(NULL, TRUE, FALSE, NULL);
+        HANDLE hMtx = CreateMutexW(NULL, FALSE, NULL);
+        HANDLE hSem = CreateSemaphoreW(NULL, 1, 4, NULL);
+        HANDLE hTmr = CreateWaitableTimerW(NULL, TRUE, NULL);
+        HANDLE hFile = CreateFileW(g_tmp_file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        WCHAR p7_pipe_name[128];
+        swprintf(p7_pipe_name, 128, L"\\\\.\\pipe\\tt_p7_dup_%lu", (unsigned long)GetCurrentProcessId());
+        HANDLE hPipe = CreateNamedPipeW(p7_pipe_name, PIPE_ACCESS_DUPLEX,
+                                        PIPE_TYPE_BYTE | PIPE_WAIT, 2, 1024, 1024, 0, NULL);
+        HANDLE hSec = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL);
+        HANDLE hJob = CreateJobObjectW(NULL, NULL);
+        HANDLE hIocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+        HANDLE hTok = NULL;
+        OpenProcessToken(cur, TOKEN_DUPLICATE | TOKEN_QUERY, &hTok);
+        HKEY hKey = NULL;
+        RegOpenKeyExW(HKEY_CURRENT_USER, L"Software", 0, KEY_READ, &hKey);
+
+        struct { const char *name; HANDLE h; int test_close_src; } objs[] = {
+            { "thread_real",   hThrReal,               0 },
+            { "thread_pseudo", GetCurrentThread(),     1 },
+            { "proc_real",     hProcReal,              0 },
+            { "proc_pseudo",   cur,                    1 },
+            { "event",         hEv,                    1 },
+            { "mutex",         hMtx,                   0 },
+            { "semaphore",     hSem,                   0 },
+            { "timer",         hTmr,                   0 },
+            { "file",          hFile,                  1 },
+            { "namedpipe",     hPipe,                  0 },
+            { "section",       hSec,                   1 },
+            { "job",           hJob,                   0 },
+            { "iocp",          hIocp,                  0 },
+            { "token",         hTok,                   1 },
+            { "regkey",        (HANDLE)hKey,           1 },
+        };
+
+        for (volatile size_t i = 0; i < sizeof(objs) / sizeof(objs[0]); i++) {
+            HANDLE volatile dup_child = NULL;
+            char id1[80], id2[80], id3[80];
+            snprintf(id1, sizeof(id1), "p7.dup.to_child.%s", objs[i].name);
+            snprintf(id2, sizeof(id2), "p7.dup.from_child.%s", objs[i].name);
+            snprintf(id3, sizeof(id3), "p7.dup.close_remote.%s", objs[i].name);
+
+            PROBE_BEGIN(id1);
+                HANDLE out = NULL;
+                BOOL ok = DuplicateHandle(cur, objs[i].h, pi.hProcess, &out, 0, FALSE, DUPLICATE_SAME_ACCESS);
+                _ret = ok ? 1u : 0u;
+                dup_child = out;
+                snprintf(_extra, sizeof(_extra), "nz=%d", out != NULL ? 1 : 0);
+            PROBE_END();
+
+            PROBE_BEGIN(id2);
+                HANDLE back = NULL;
+                BOOL ok = DuplicateHandle(pi.hProcess, dup_child, cur, &back, 0, FALSE, DUPLICATE_SAME_ACCESS);
+                _ret = ok ? 1u : 0u;
+                NTSTATUS qst = (NTSTATUS)0xFFFFFFFFu;
+                BOOL cl = FALSE;
+                if (ok && back) {
+                    P7_OBJ_BASIC_INFO obi;
+                    ULONG rl = 0;
+                    memset(&obi, 0, sizeof(obi));
+                    if (pQO) qst = pQO(back, 0, &obi, (ULONG)sizeof(obi), &rl);
+                    cl = CloseHandle(back);
+                }
+                snprintf(_extra, sizeof(_extra), "q=0x%lx cl=%d", (unsigned long)(uint32_t)qst, cl ? 1 : 0);
+            PROBE_END();
+
+            if (objs[i].test_close_src) {
+                PROBE_BEGIN(id3);
+                    BOOL ok1 = DuplicateHandle(pi.hProcess, dup_child, NULL, NULL, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+                    BOOL ok2 = DuplicateHandle(pi.hProcess, dup_child, NULL, NULL, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+                    DWORD g2 = GetLastError();
+                    _ret = ok1 ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "second=%d g2=0x%lx", ok2 ? 1 : 0, (unsigned long)g2);
+                PROBE_END();
+            } else if (dup_child) {
+                DuplicateHandle(pi.hProcess, dup_child, NULL, NULL, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+            }
+        }
+
+        /* Duplicate child's thread & process handles into child and back */
+        PROBE_BEGIN("p7.dup.child_thread_roundtrip");
+            HANDLE h1 = NULL, h2 = NULL;
+            BOOL ok1 = DuplicateHandle(cur, pi.hThread, pi.hProcess, &h1, 0, FALSE, DUPLICATE_SAME_ACCESS);
+            BOOL ok2 = ok1 ? DuplicateHandle(pi.hProcess, h1, cur, &h2, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE) : FALSE;
+            _ret = (ok1 && ok2 && h2 != NULL) ? 1u : 0u;
+            if (h2) CloseHandle(h2);
+        PROBE_END();
+
+        /* Predefined HKEY_CURRENT_USER pseudo-handle cannot be duplicated */
+        PROBE_BEGIN("p7.dup.predef_hkcu");
+            HANDLE out = NULL;
+            _ret = DuplicateHandle(cur, (HANDLE)HKEY_CURRENT_USER, pi.hProcess, &out, 0, FALSE, DUPLICATE_SAME_ACCESS) ? 1u : 0u;
+            if (out) DuplicateHandle(pi.hProcess, out, NULL, NULL, 0, FALSE, DUPLICATE_CLOSE_SOURCE);
+        PROBE_END();
+
+        /* NtDuplicateObject edge cases */
+        if (pNtDup && pNtClose) {
+            PROBE_BEGIN("p7.dup.nt.null_dst_proc_same_access");
+                HANDLE out = (HANDLE)(uintptr_t)0x1234u;
+                _ret = (uint32_t)pNtDup(cur, hEv, NULL, &out, 0, 0, DUPLICATE_SAME_ACCESS);
+            PROBE_END();
+
+            PROBE_BEGIN("p7.dup.nt.close_source_null_dst");
+                HANDLE tmp = CreateEventW(NULL, FALSE, FALSE, NULL);
+                NTSTATUS st1 = pNtDup(cur, tmp, NULL, NULL, 0, 0, DUPLICATE_CLOSE_SOURCE);
+                NTSTATUS st2 = pNtClose(tmp);
+                _ret = (uint32_t)st1;
+                snprintf(_extra, sizeof(_extra), "close2=0x%lx", (unsigned long)(uint32_t)st2);
+            PROBE_END();
+
+            PROBE_BEGIN("p7.dup.nt.bogus_src_proc");
+                HANDLE out = NULL;
+                _ret = (uint32_t)pNtDup(g_bogus_h, hEv, cur, &out, 0, 0, DUPLICATE_SAME_ACCESS);
+            PROBE_END();
+
+            PROBE_BEGIN("p7.dup.nt.bogus_dst_proc");
+                HANDLE out = NULL;
+                _ret = (uint32_t)pNtDup(cur, hEv, g_bogus_h, &out, 0, 0, DUPLICATE_SAME_ACCESS);
+            PROBE_END();
+
+            PROBE_BEGIN("p7.dup.nt.bogus_src_handle");
+                HANDLE out = NULL;
+                _ret = (uint32_t)pNtDup(cur, g_bogus_h, pi.hProcess, &out, 0, 0, DUPLICATE_SAME_ACCESS);
+            PROBE_END();
+
+            PROBE_BEGIN("p7.dup.nt.null_target_handle_valid_dst");
+                _ret = (uint32_t)pNtDup(cur, hEv, pi.hProcess, NULL, 0, 0, DUPLICATE_SAME_ACCESS);
+            PROBE_END();
+
+            PROBE_BEGIN("p7.dup.nt.self_pseudo_thread");
+                HANDLE out = NULL;
+                NTSTATUS st = pNtDup(cur, GetCurrentThread(), cur, &out, 0, 0, DUPLICATE_SAME_ACCESS);
+                _ret = (uint32_t)st;
+                int real_h = (out != NULL && out != GetCurrentThread()) ? 1 : 0;
+                if (out && out != GetCurrentThread()) CloseHandle(out);
+                snprintf(_extra, sizeof(_extra), "real=%d", real_h);
+            PROBE_END();
+        }
+
+        if (hThrReal) CloseHandle(hThrReal);
+        if (hProcReal) CloseHandle(hProcReal);
+        if (hEv) CloseHandle(hEv);
+        if (hMtx) CloseHandle(hMtx);
+        if (hSem) CloseHandle(hSem);
+        if (hTmr) CloseHandle(hTmr);
+        if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
+        if (hPipe != INVALID_HANDLE_VALUE) CloseHandle(hPipe);
+        if (hSec) CloseHandle(hSec);
+        if (hJob) CloseHandle(hJob);
+        if (hIocp) CloseHandle(hIocp);
+        if (hTok) CloseHandle(hTok);
+        if (hKey) RegCloseKey(hKey);
+
+        SetEvent(hStop);
+        if (WaitForSingleObject(pi.hProcess, 5000) != WAIT_OBJECT_0) {
+            TerminateProcess(pi.hProcess, 99);
+            WaitForSingleObject(pi.hProcess, 2000);
+        }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    CloseHandle(hStop);
+
+    /* Handle inheritance matrix: 8 inheritable objects + 1 non-inheritable control */
+    {
+        SECURITY_ATTRIBUTES sa_inh = { sizeof(SECURITY_ATTRIBUTES), NULL, TRUE };
+        HANDLE ih[9];
+        const char *inames[9] = {
+            "event", "mutex", "semaphore", "timer", "file", "pipe_rd", "section", "job", "non_inh_event"
+        };
+        HANDLE hPipeWr = NULL;
+        ih[0] = CreateEventW(&sa_inh, TRUE, FALSE, NULL);
+        ih[1] = CreateMutexW(&sa_inh, FALSE, NULL);
+        ih[2] = CreateSemaphoreW(&sa_inh, 1, 2, NULL);
+        ih[3] = CreateWaitableTimerW(&sa_inh, TRUE, NULL);
+        ih[4] = CreateFileW(g_tmp_file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            &sa_inh, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        ih[5] = NULL;
+        CreatePipe(&ih[5], &hPipeWr, &sa_inh, 0);
+        ih[6] = CreateFileMappingW(INVALID_HANDLE_VALUE, &sa_inh, PAGE_READWRITE, 0, 4096, NULL);
+        ih[7] = CreateJobObjectW(&sa_inh, NULL);
+        ih[8] = CreateEventW(NULL, TRUE, FALSE, NULL); /* NOT inheritable */
+
+        WCHAR icmd[MAX_PATH + 256];
+        int pos = swprintf(icmd, MAX_PATH + 256, L"\"%ls\" --p7-inh", self_path);
+        for (int i = 0; i < 9; i++) {
+            pos += swprintf(icmd + pos, (MAX_PATH + 256) - pos, L" %llx",
+                            (unsigned long long)(uintptr_t)ih[i]);
+        }
+
+        /* bInheritHandles = TRUE */
+        DWORD volatile mask_true = 0xFFFFFFFFu;
+        PROBE_BEGIN("p7.dup.inherit.true_mask");
+            STARTUPINFOW si2;
+            PROCESS_INFORMATION pi2;
+            memset(&si2, 0, sizeof(si2));
+            si2.cb = sizeof(si2);
+            memset(&pi2, 0, sizeof(pi2));
+            if (CreateProcessW(NULL, icmd, NULL, NULL, TRUE, 0, NULL, NULL, &si2, &pi2)) {
+                WaitForSingleObject(pi2.hProcess, 5000);
+                DWORD ec = 0xFFFFFFFFu;
+                GetExitCodeProcess(pi2.hProcess, &ec);
+                mask_true = ec;
+                _ret = ec;
+                CloseHandle(pi2.hThread);
+                CloseHandle(pi2.hProcess);
+            } else {
+                _ret = 0xFFFFFFFFu;
+            }
+        PROBE_END();
+
+        for (volatile int i = 0; i < 9; i++) {
+            char id[64];
+            snprintf(id, sizeof(id), "p7.dup.inherit.type.%s", inames[i]);
+            PROBE_BEGIN(id);
+                _ret = (mask_true != 0xFFFFFFFFu && (mask_true & (1u << i))) ? 1u : 0u;
+            PROBE_END();
+        }
+
+        /* bInheritHandles = FALSE: NONE should be inherited */
+        PROBE_BEGIN("p7.dup.inherit.false_mask");
+            WCHAR icmd2[MAX_PATH + 128];
+            swprintf(icmd2, MAX_PATH + 128, L"\"%ls\" --p7-inh %llx %llx",
+                     self_path,
+                     (unsigned long long)(uintptr_t)ih[0],
+                     (unsigned long long)(uintptr_t)ih[4]);
+            STARTUPINFOW si3;
+            PROCESS_INFORMATION pi3;
+            memset(&si3, 0, sizeof(si3));
+            si3.cb = sizeof(si3);
+            memset(&pi3, 0, sizeof(pi3));
+            if (CreateProcessW(NULL, icmd2, NULL, NULL, FALSE, 0, NULL, NULL, &si3, &pi3)) {
+                WaitForSingleObject(pi3.hProcess, 5000);
+                DWORD ec = 0xFFFFFFFFu;
+                GetExitCodeProcess(pi3.hProcess, &ec);
+                _ret = ec;
+                CloseHandle(pi3.hThread);
+                CloseHandle(pi3.hProcess);
+            } else {
+                _ret = 0xFFFFFFFFu;
+            }
+        PROBE_END();
+
+        for (int i = 0; i < 9; i++) {
+            if (ih[i] && ih[i] != INVALID_HANDLE_VALUE) CloseHandle(ih[i]);
+        }
+        if (hPipeWr) CloseHandle(hPipeWr);
+    }
+}
+
+/* ============================================================================
+ * Pass 7.2: NtQuery/SetInformation* & NtQuerySystemInformation Precedence Matrix
+ * ============================================================================ */
+
+static const char *p7_rl_fmt(ULONG rl, int is_var, char *buf, size_t n)
+{
+    if (rl == 0xCAFEBABEu) return "rl=UNCHANGED";
+    if (rl == 0) return "rl=0";
+    if (is_var) return "rl=GT0";
+    snprintf(buf, n, "rl=0x%lx", (unsigned long)rl);
+    return buf;
+}
+
+static DWORD WINAPI p7_dummy_thread_fn(LPVOID arg)
+{
+    return (DWORD)(uintptr_t)arg;
+}
+
+static P7_NOINLINE void probe_pass7_ntinfo_precedence(void)
+{
+    typedef NTSTATUS (NTAPI *fn_QIT)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    typedef NTSTATUS (NTAPI *fn_SIT)(HANDLE, ULONG, PVOID, ULONG);
+    typedef NTSTATUS (NTAPI *fn_QIP)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    typedef NTSTATUS (NTAPI *fn_SIP)(HANDLE, ULONG, PVOID, ULONG);
+    typedef NTSTATUS (NTAPI *fn_QObj)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    typedef NTSTATUS (NTAPI *fn_QIF)(HANDLE, TT_IO_STATUS_BLOCK *, PVOID, ULONG, ULONG);
+    typedef NTSTATUS (NTAPI *fn_QITok)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    typedef NTSTATUS (NTAPI *fn_QSI)(ULONG, PVOID, ULONG, PULONG);
+
+    fn_QIT   pQIT   = (fn_QIT)gpa("ntdll.dll", "NtQueryInformationThread");
+    fn_SIT   pSIT   = (fn_SIT)gpa("ntdll.dll", "NtSetInformationThread");
+    fn_QIP   pQIP   = (fn_QIP)gpa("ntdll.dll", "NtQueryInformationProcess");
+    fn_SIP   pSIP   = (fn_SIP)gpa("ntdll.dll", "NtSetInformationProcess");
+    fn_QObj  pQObj  = (fn_QObj)gpa("ntdll.dll", "NtQueryObject");
+    fn_QIF   pQIF   = (fn_QIF)gpa("ntdll.dll", "NtQueryInformationFile");
+    fn_QITok pQITok = (fn_QITok)gpa("ntdll.dll", "NtQueryInformationToken");
+    fn_QSI   pQSI   = (fn_QSI)gpa("ntdll.dll", "NtQuerySystemInformation");
+
+    unsigned char buf[512];
+    void *bad_ptr = (void *)(uintptr_t)0x1234u;
+    HANDLE cur_t = GetCurrentThread();
+    HANDLE cur_p = GetCurrentProcess();
+
+    /* 1. NtQueryInformationThread */
+    if (pQIT) {
+        static const ULONG qit_cls[] = { 0, 1, 9, 12, 17, 20, 23, 0xFFFF };
+        for (volatile size_t i = 0; i < sizeof(qit_cls) / sizeof(qit_cls[0]); i++) {
+            ULONG c = qit_cls[i];
+            char id[80], rlb[32];
+
+            snprintf(id, sizeof(id), "p7.ntinfo.qit.c%lu.bogus_h_wlen", (unsigned long)c);
+            PROBE_BEGIN(id);
+                ULONG rl = 0xCAFEBABEu;
+                _ret = (uint32_t)pQIT(g_bogus_h, c, buf, 3, &rl);
+                snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, 0, rlb, sizeof(rlb)));
+            PROBE_END();
+
+            snprintf(id, sizeof(id), "p7.ntinfo.qit.c%lu.valid_null0", (unsigned long)c);
+            PROBE_BEGIN(id);
+                ULONG rl = 0xCAFEBABEu;
+                _ret = (uint32_t)pQIT(cur_t, c, NULL, 0, &rl);
+                snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, 0, rlb, sizeof(rlb)));
+            PROBE_END();
+
+            snprintf(id, sizeof(id), "p7.ntinfo.qit.c%lu.valid_badptr", (unsigned long)c);
+            PROBE_BEGIN(id);
+                ULONG rl = 0xCAFEBABEu;
+                _ret = (uint32_t)pQIT(cur_t, c, bad_ptr, 64, &rl);
+                snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, 0, rlb, sizeof(rlb)));
+            PROBE_END();
+
+            snprintf(id, sizeof(id), "p7.ntinfo.qit.c%lu.valid_wlen", (unsigned long)c);
+            PROBE_BEGIN(id);
+                ULONG rl = 0xCAFEBABEu;
+                _ret = (uint32_t)pQIT(cur_t, c, buf, 3, &rl);
+                snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, 0, rlb, sizeof(rlb)));
+            PROBE_END();
+        }
+    }
+
+    /* 2. NtSetInformationThread (use a dummy suspended thread so cls=17 never touches main thread) */
+    if (pSIT) {
+        HANDLE hDum = CreateThread(NULL, 0, p7_dummy_thread_fn, NULL, CREATE_SUSPENDED, NULL);
+        static const ULONG sit_cls[] = { 0, 17, 0xFFFF };
+        for (volatile size_t i = 0; i < sizeof(sit_cls) / sizeof(sit_cls[0]); i++) {
+            ULONG c = sit_cls[i];
+            char id[80];
+            memset(buf, 0, 64);
+
+            snprintf(id, sizeof(id), "p7.ntinfo.sit.c%lu.bogus_h_wlen", (unsigned long)c);
+            PROBE_BEGIN(id);
+                _ret = (uint32_t)pSIT(g_bogus_h, c, buf, 3);
+            PROBE_END();
+
+            snprintf(id, sizeof(id), "p7.ntinfo.sit.c%lu.bogus_h_null0", (unsigned long)c);
+            PROBE_BEGIN(id);
+                _ret = (uint32_t)pSIT(g_bogus_h, c, NULL, 0);
+            PROBE_END();
+
+            if (hDum) {
+                snprintf(id, sizeof(id), "p7.ntinfo.sit.c%lu.valid_wlen", (unsigned long)c);
+                PROBE_BEGIN(id);
+                    _ret = (uint32_t)pSIT(hDum, c, buf, 3);
+                PROBE_END();
+
+                snprintf(id, sizeof(id), "p7.ntinfo.sit.c%lu.valid_badptr", (unsigned long)c);
+                PROBE_BEGIN(id);
+                    _ret = (uint32_t)pSIT(hDum, c, bad_ptr, 4);
+                PROBE_END();
+            }
+        }
+        if (hDum) {
+            PROBE_BEGIN("p7.ntinfo.sit.c17.valid_null0");
+                _ret = (uint32_t)pSIT(hDum, 17, NULL, 0);
+            PROBE_END();
+            PROBE_BEGIN("p7.ntinfo.sit.c17.valid_len4");
+                ULONG z = 0;
+                _ret = (uint32_t)pSIT(hDum, 17, &z, 4);
+            PROBE_END();
+            ResumeThread(hDum);
+            WaitForSingleObject(hDum, 3000);
+            CloseHandle(hDum);
+        }
+    }
+
+    /* 3. NtQueryInformationProcess */
+    if (pQIP) {
+        static const struct { ULONG c; int is_var; } qip_cls[] = {
+            { 0, 0 }, { 7, 0 }, { 26, 0 }, { 27, 1 }, { 29, 0 }, { 30, 0 }, { 31, 0 }, { 36, 0 }, { 0xFFFF, 0 }
+        };
+        for (volatile size_t i = 0; i < sizeof(qip_cls) / sizeof(qip_cls[0]); i++) {
+            ULONG c = qip_cls[i].c;
+            int iv = qip_cls[i].is_var;
+            char id[80], rlb[32];
+
+            snprintf(id, sizeof(id), "p7.ntinfo.qip.c%lu.bogus_h_wlen", (unsigned long)c);
+            PROBE_BEGIN(id);
+                ULONG rl = 0xCAFEBABEu;
+                _ret = (uint32_t)pQIP(g_bogus_h, c, buf, 3, &rl);
+                snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, iv, rlb, sizeof(rlb)));
+            PROBE_END();
+
+            snprintf(id, sizeof(id), "p7.ntinfo.qip.c%lu.valid_null0", (unsigned long)c);
+            PROBE_BEGIN(id);
+                ULONG rl = 0xCAFEBABEu;
+                _ret = (uint32_t)pQIP(cur_p, c, NULL, 0, &rl);
+                snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, iv, rlb, sizeof(rlb)));
+            PROBE_END();
+
+            snprintf(id, sizeof(id), "p7.ntinfo.qip.c%lu.valid_badptr", (unsigned long)c);
+            PROBE_BEGIN(id);
+                ULONG rl = 0xCAFEBABEu;
+                _ret = (uint32_t)pQIP(cur_p, c, bad_ptr, 64, &rl);
+                snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, iv, rlb, sizeof(rlb)));
+            PROBE_END();
+
+            snprintf(id, sizeof(id), "p7.ntinfo.qip.c%lu.valid_wlen", (unsigned long)c);
+            PROBE_BEGIN(id);
+                ULONG rl = 0xCAFEBABEu;
+                _ret = (uint32_t)pQIP(cur_p, c, buf, 3, &rl);
+                snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, iv, rlb, sizeof(rlb)));
+            PROBE_END();
+        }
+    }
+
+    /* 4. NtSetInformationProcess */
+    if (pSIP) {
+        static const ULONG sip_cls[] = { 0, 29, 0xFFFF };
+        for (volatile size_t i = 0; i < sizeof(sip_cls) / sizeof(sip_cls[0]); i++) {
+            ULONG c = sip_cls[i];
+            char id[80];
+            memset(buf, 0, 64);
+
+            snprintf(id, sizeof(id), "p7.ntinfo.sip.c%lu.bogus_h_wlen", (unsigned long)c);
+            PROBE_BEGIN(id);
+                _ret = (uint32_t)pSIP(g_bogus_h, c, buf, 3);
+            PROBE_END();
+
+            snprintf(id, sizeof(id), "p7.ntinfo.sip.c%lu.valid_wlen", (unsigned long)c);
+            PROBE_BEGIN(id);
+                _ret = (uint32_t)pSIP(cur_p, c, buf, 3);
+            PROBE_END();
+
+            snprintf(id, sizeof(id), "p7.ntinfo.sip.c%lu.valid_badptr", (unsigned long)c);
+            PROBE_BEGIN(id);
+                _ret = (uint32_t)pSIP(cur_p, c, bad_ptr, 4);
+            PROBE_END();
+        }
+    }
+
+    /* 5. NtQueryObject */
+    if (pQObj) {
+        HANDLE hEv = CreateEventW(NULL, FALSE, FALSE, NULL);
+        static const struct { ULONG c; int is_var; } qo_cls[] = {
+            { 0, 0 }, { 1, 1 }, { 2, 1 }, { 0xFFFF, 0 }
+        };
+        for (volatile size_t i = 0; i < sizeof(qo_cls) / sizeof(qo_cls[0]); i++) {
+            ULONG c = qo_cls[i].c;
+            int iv = qo_cls[i].is_var;
+            char id[80], rlb[32];
+
+            snprintf(id, sizeof(id), "p7.ntinfo.qobj.c%lu.bogus_h_wlen", (unsigned long)c);
+            PROBE_BEGIN(id);
+                ULONG rl = 0xCAFEBABEu;
+                _ret = (uint32_t)pQObj(g_bogus_h, c, buf, 3, &rl);
+                snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, iv, rlb, sizeof(rlb)));
+            PROBE_END();
+
+            snprintf(id, sizeof(id), "p7.ntinfo.qobj.c%lu.valid_null0", (unsigned long)c);
+            PROBE_BEGIN(id);
+                ULONG rl = 0xCAFEBABEu;
+                _ret = (uint32_t)pQObj(hEv, c, NULL, 0, &rl);
+                snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, iv, rlb, sizeof(rlb)));
+            PROBE_END();
+
+            snprintf(id, sizeof(id), "p7.ntinfo.qobj.c%lu.valid_badptr", (unsigned long)c);
+            PROBE_BEGIN(id);
+                ULONG rl = 0xCAFEBABEu;
+                _ret = (uint32_t)pQObj(hEv, c, bad_ptr, 64, &rl);
+                snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, iv, rlb, sizeof(rlb)));
+            PROBE_END();
+
+            snprintf(id, sizeof(id), "p7.ntinfo.qobj.c%lu.valid_wlen", (unsigned long)c);
+            PROBE_BEGIN(id);
+                ULONG rl = 0xCAFEBABEu;
+                _ret = (uint32_t)pQObj(hEv, c, buf, 3, &rl);
+                snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, iv, rlb, sizeof(rlb)));
+            PROBE_END();
+        }
+        if (hEv) CloseHandle(hEv);
+    }
+
+    /* 6. NtQueryInformationFile */
+    if (pQIF) {
+        HANDLE hF = CreateFileW(g_tmp_file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        static const ULONG qif_cls[] = { 4, 5, 9, 14, 0xFFFF };
+        for (volatile size_t i = 0; i < sizeof(qif_cls) / sizeof(qif_cls[0]); i++) {
+            ULONG c = qif_cls[i];
+            char id[80];
+
+            snprintf(id, sizeof(id), "p7.ntinfo.qif.c%lu.bogus_h_wlen", (unsigned long)c);
+            PROBE_BEGIN(id);
+                TT_IO_STATUS_BLOCK iosb;
+                iosb.u.Status = (NTSTATUS)0xCAFEBABEu;
+                iosb.Information = 0xCAFEu;
+                _ret = (uint32_t)pQIF(g_bogus_h, &iosb, buf, 3, c);
+                snprintf(_extra, sizeof(_extra), "ios=%s",
+                         iosb.u.Status == (NTSTATUS)0xCAFEBABEu ? "UNCH" : "MOD");
+            PROBE_END();
+
+            snprintf(id, sizeof(id), "p7.ntinfo.qif.c%lu.valid_null0", (unsigned long)c);
+            PROBE_BEGIN(id);
+                TT_IO_STATUS_BLOCK iosb;
+                iosb.u.Status = (NTSTATUS)0xCAFEBABEu;
+                iosb.Information = 0xCAFEu;
+                _ret = (uint32_t)pQIF(hF, &iosb, NULL, 0, c);
+                snprintf(_extra, sizeof(_extra), "ios=%s",
+                         iosb.u.Status == (NTSTATUS)0xCAFEBABEu ? "UNCH" : "MOD");
+            PROBE_END();
+
+            snprintf(id, sizeof(id), "p7.ntinfo.qif.c%lu.valid_badptr", (unsigned long)c);
+            PROBE_BEGIN(id);
+                TT_IO_STATUS_BLOCK iosb;
+                iosb.u.Status = (NTSTATUS)0xCAFEBABEu;
+                iosb.Information = 0xCAFEu;
+                _ret = (uint32_t)pQIF(hF, &iosb, bad_ptr, 64, c);
+                snprintf(_extra, sizeof(_extra), "ios=%s",
+                         iosb.u.Status == (NTSTATUS)0xCAFEBABEu ? "UNCH" : "MOD");
+            PROBE_END();
+
+            snprintf(id, sizeof(id), "p7.ntinfo.qif.c%lu.valid_wlen", (unsigned long)c);
+            PROBE_BEGIN(id);
+                TT_IO_STATUS_BLOCK iosb;
+                iosb.u.Status = (NTSTATUS)0xCAFEBABEu;
+                iosb.Information = 0xCAFEu;
+                _ret = (uint32_t)pQIF(hF, &iosb, buf, 3, c);
+                snprintf(_extra, sizeof(_extra), "ios=%s",
+                         iosb.u.Status == (NTSTATUS)0xCAFEBABEu ? "UNCH" : "MOD");
+            PROBE_END();
+        }
+        PROBE_BEGIN("p7.ntinfo.qif.c5.null_iosb");
+            _ret = (uint32_t)pQIF(hF, NULL, buf, 64, 5);
+        PROBE_END();
+        if (hF != INVALID_HANDLE_VALUE) CloseHandle(hF);
+    }
+
+    /* 7. NtQueryInformationToken */
+    if (pQITok) {
+        HANDLE hTok = NULL;
+        OpenProcessToken(cur_p, TOKEN_QUERY, &hTok);
+        static const struct { ULONG c; int is_var; } qtok_cls[] = {
+            { 1, 1 }, { 8, 0 }, { 18, 0 }, { 20, 0 }, { 0xFFFF, 0 }
+        };
+        for (volatile size_t i = 0; i < sizeof(qtok_cls) / sizeof(qtok_cls[0]); i++) {
+            ULONG c = qtok_cls[i].c;
+            int iv = qtok_cls[i].is_var;
+            char id[80], rlb[32];
+
+            snprintf(id, sizeof(id), "p7.ntinfo.qtok.c%lu.bogus_h_wlen", (unsigned long)c);
+            PROBE_BEGIN(id);
+                ULONG rl = 0xCAFEBABEu;
+                _ret = (uint32_t)pQITok(g_bogus_h, c, buf, 3, &rl);
+                snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, iv, rlb, sizeof(rlb)));
+            PROBE_END();
+
+            if (hTok) {
+                snprintf(id, sizeof(id), "p7.ntinfo.qtok.c%lu.valid_null0", (unsigned long)c);
+                PROBE_BEGIN(id);
+                    ULONG rl = 0xCAFEBABEu;
+                    _ret = (uint32_t)pQITok(hTok, c, NULL, 0, &rl);
+                    snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, iv, rlb, sizeof(rlb)));
+                PROBE_END();
+
+                snprintf(id, sizeof(id), "p7.ntinfo.qtok.c%lu.valid_badptr", (unsigned long)c);
+                PROBE_BEGIN(id);
+                    ULONG rl = 0xCAFEBABEu;
+                    _ret = (uint32_t)pQITok(hTok, c, bad_ptr, 64, &rl);
+                    snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, iv, rlb, sizeof(rlb)));
+                PROBE_END();
+
+                snprintf(id, sizeof(id), "p7.ntinfo.qtok.c%lu.valid_wlen", (unsigned long)c);
+                PROBE_BEGIN(id);
+                    ULONG rl = 0xCAFEBABEu;
+                    _ret = (uint32_t)pQITok(hTok, c, buf, 3, &rl);
+                    snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, iv, rlb, sizeof(rlb)));
+                PROBE_END();
+            }
+        }
+        if (hTok) CloseHandle(hTok);
+    }
+
+    /* 8. NtQuerySystemInformation */
+    if (pQSI) {
+        static const struct { ULONG c; int is_var; } qsi_cls[] = {
+            { 0, 0 }, { 2, 0 }, { 5, 1 }, { 11, 1 }, { 35, 0 },
+            { 64, 1 }, { 103, 0 }, { 140, 1 }, { 159, 1 }, { 0xFFFF, 0 }
+        };
+        for (volatile size_t i = 0; i < sizeof(qsi_cls) / sizeof(qsi_cls[0]); i++) {
+            ULONG c = qsi_cls[i].c;
+            int iv = qsi_cls[i].is_var;
+            char id[80], rlb[32];
+
+            snprintf(id, sizeof(id), "p7.ntinfo.qsi.c%lu.null0", (unsigned long)c);
+            PROBE_BEGIN(id);
+                ULONG rl = 0xCAFEBABEu;
+                _ret = (uint32_t)pQSI(c, NULL, 0, &rl);
+                snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, iv, rlb, sizeof(rlb)));
+            PROBE_END();
+
+            snprintf(id, sizeof(id), "p7.ntinfo.qsi.c%lu.wlen3", (unsigned long)c);
+            PROBE_BEGIN(id);
+                ULONG rl = 0xCAFEBABEu;
+                _ret = (uint32_t)pQSI(c, buf, 3, &rl);
+                snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, iv, rlb, sizeof(rlb)));
+            PROBE_END();
+
+            snprintf(id, sizeof(id), "p7.ntinfo.qsi.c%lu.badptr64", (unsigned long)c);
+            PROBE_BEGIN(id);
+                ULONG rl = 0xCAFEBABEu;
+                _ret = (uint32_t)pQSI(c, bad_ptr, 64, &rl);
+                snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, iv, rlb, sizeof(rlb)));
+            PROBE_END();
+        }
+    }
+}
+
+/* ============================================================================
+ * Pass 7.3: GetThreadContext / SetThreadContext Sentinel & NtCreateThreadEx
+ * ============================================================================ */
+
+static int p7_is_sentinel(const void *p, size_t n)
+{
+    const unsigned char *b = (const unsigned char *)p;
+    for (size_t i = 0; i < n; i++) {
+        if (b[i] != 0xA5u) return 0;
+    }
+    return 1;
+}
+
+static void p7_ctx_groups(const CONTEXT *c, int *g_ctrl, int *g_int, int *g_seg, int *g_dbg, int *g_fp)
+{
+#ifdef _WIN64
+    *g_ctrl = p7_is_sentinel(&c->Rip, sizeof(c->Rip)) && p7_is_sentinel(&c->Rsp, sizeof(c->Rsp));
+    *g_int  = p7_is_sentinel(&c->Rax, sizeof(c->Rax)) && p7_is_sentinel(&c->Rbx, sizeof(c->Rbx));
+    *g_seg  = p7_is_sentinel(&c->SegDs, sizeof(c->SegDs)) && p7_is_sentinel(&c->SegEs, sizeof(c->SegEs));
+    *g_dbg  = p7_is_sentinel(&c->Dr0, sizeof(c->Dr0)) && p7_is_sentinel(&c->Dr7, sizeof(c->Dr7));
+    *g_fp   = p7_is_sentinel(&c->Xmm0, sizeof(c->Xmm0)) && p7_is_sentinel(&c->FltSave.ControlWord, 2);
+#else
+    *g_ctrl = p7_is_sentinel(&c->Eip, sizeof(c->Eip)) && p7_is_sentinel(&c->Esp, sizeof(c->Esp));
+    *g_int  = p7_is_sentinel(&c->Eax, sizeof(c->Eax)) && p7_is_sentinel(&c->Ebx, sizeof(c->Ebx));
+    *g_seg  = p7_is_sentinel(&c->SegDs, sizeof(c->SegDs)) && p7_is_sentinel(&c->SegEs, sizeof(c->SegEs));
+    *g_dbg  = p7_is_sentinel(&c->Dr0, sizeof(c->Dr0)) && p7_is_sentinel(&c->Dr7, sizeof(c->Dr7));
+    *g_fp   = p7_is_sentinel(&c->FloatSave.ControlWord, sizeof(c->FloatSave.ControlWord));
+#endif
+}
+
+static DWORD WINAPI p7_ctx_worker(LPVOID arg)
+{
+    return (DWORD)(uintptr_t)arg;
+}
+
+static P7_NOINLINE void probe_pass7_context_thread(void)
+{
+    typedef NTSTATUS (NTAPI *fn_NtCreateThreadEx)(
+        PHANDLE, ACCESS_MASK, PVOID, HANDLE, PVOID, PVOID, ULONG, SIZE_T, SIZE_T, SIZE_T, PVOID);
+    fn_NtCreateThreadEx pCreateThrEx = (fn_NtCreateThreadEx)gpa("ntdll.dll", "NtCreateThreadEx");
+
+    unsigned char raw_ctx[sizeof(CONTEXT) + 64];
+    CONTEXT *ctx = (CONTEXT *)(((uintptr_t)raw_ctx + 15u) & ~(uintptr_t)15u);
+
+    /* 1. GetThreadContext sentinel preservation per flag group on a suspended thread */
+    HANDLE hSusp = CreateThread(NULL, 0, p7_ctx_worker, (LPVOID)(uintptr_t)0x2468u, CREATE_SUSPENDED, NULL);
+    if (hSusp) {
+        static const struct { const char *name; DWORD flags; } ftests[] = {
+            { "debug_regs",     CONTEXT_DEBUG_REGISTERS },
+            { "control",        CONTEXT_CONTROL },
+            { "integer",        CONTEXT_INTEGER },
+            { "floating_point", CONTEXT_FLOATING_POINT },
+            { "segments",       CONTEXT_SEGMENTS },
+        };
+        for (volatile size_t i = 0; i < sizeof(ftests) / sizeof(ftests[0]); i++) {
+            char id[64];
+            snprintf(id, sizeof(id), "p7.ctx.get.sentinel.%s", ftests[i].name);
+            PROBE_BEGIN(id);
+                memset(ctx, 0xA5, sizeof(CONTEXT));
+                ctx->ContextFlags = ftests[i].flags;
+                BOOL ok = GetThreadContext(hSusp, ctx);
+                _ret = ok ? 1u : 0u;
+                int gc = 0, gi = 0, gs = 0, gd = 0, gf = 0;
+                p7_ctx_groups(ctx, &gc, &gi, &gs, &gd, &gf);
+                snprintf(_extra, sizeof(_extra), "c=%d i=%d s=%d d=%d f=%d", gc, gi, gs, gd, gf);
+            PROBE_END();
+        }
+
+        /* SetThreadContext integer + debug register roundtrip on suspended thread */
+        PROBE_BEGIN("p7.ctx.set_get.integer_roundtrip");
+            memset(ctx, 0, sizeof(CONTEXT));
+            ctx->ContextFlags = CONTEXT_INTEGER;
+            BOOL ok1 = GetThreadContext(hSusp, ctx);
+#ifdef _WIN64
+            ctx->Rbx = 0x1122334455667788ULL;
+#else
+            ctx->Ebx = 0x11223344u;
+#endif
+            BOOL ok2 = ok1 ? SetThreadContext(hSusp, ctx) : FALSE;
+            memset(ctx, 0xA5, sizeof(CONTEXT));
+            ctx->ContextFlags = CONTEXT_INTEGER;
+            BOOL ok3 = ok2 ? GetThreadContext(hSusp, ctx) : FALSE;
+#ifdef _WIN64
+            int match = (ok3 && ctx->Rbx == 0x1122334455667788ULL) ? 1 : 0;
+#else
+            int match = (ok3 && ctx->Ebx == 0x11223344u) ? 1 : 0;
+#endif
+            _ret = (ok1 && ok2 && ok3) ? 1u : 0u;
+            snprintf(_extra, sizeof(_extra), "match=%d", match);
+        PROBE_END();
+
+        PROBE_BEGIN("p7.ctx.set_get.dr0_roundtrip");
+            memset(ctx, 0, sizeof(CONTEXT));
+            ctx->ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            ctx->Dr0 = (uintptr_t)0x00401000u;
+            ctx->Dr7 = 0x00000401u;
+            BOOL ok1 = SetThreadContext(hSusp, ctx);
+            memset(ctx, 0xA5, sizeof(CONTEXT));
+            ctx->ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            BOOL ok2 = ok1 ? GetThreadContext(hSusp, ctx) : FALSE;
+            int dr0_ok = (ok2 && ctx->Dr0 == (uintptr_t)0x00401000u) ? 1 : 0;
+            int dr7_l0 = (ok2 && (ctx->Dr7 & 1u)) ? 1 : 0;
+            /* Clear debug regs before resuming */
+            ctx->Dr0 = 0; ctx->Dr7 = 0;
+            SetThreadContext(hSusp, ctx);
+            _ret = (ok1 && ok2) ? 1u : 0u;
+            snprintf(_extra, sizeof(_extra), "dr0=%d l0=%d", dr0_ok, dr7_l0);
+        PROBE_END();
+
+        /* Restore clean arg & finish hSusp */
+        ResumeThread(hSusp);
+        WaitForSingleObject(hSusp, 3000);
+        CloseHandle(hSusp);
+    }
+
+    /* Error cases for GetThreadContext / SetThreadContext */
+    PROBE_BEGIN("p7.ctx.get.bogus_handle");
+        memset(ctx, 0, sizeof(CONTEXT));
+        ctx->ContextFlags = CONTEXT_CONTROL;
+        _ret = GetThreadContext(g_bogus_h, ctx) ? 1u : 0u;
+    PROBE_END();
+
+    PROBE_BEGIN("p7.ctx.get.null_ctx");
+        _ret = GetThreadContext(GetCurrentThread(), NULL) ? 1u : 0u;
+    PROBE_END();
+
+    PROBE_BEGIN("p7.ctx.set.bogus_handle");
+        memset(ctx, 0, sizeof(CONTEXT));
+        ctx->ContextFlags = CONTEXT_INTEGER;
+        _ret = SetThreadContext(g_bogus_h, ctx) ? 1u : 0u;
+    PROBE_END();
+
+    PROBE_BEGIN("p7.ctx.set.null_ctx");
+        _ret = SetThreadContext(GetCurrentThread(), NULL) ? 1u : 0u;
+    PROBE_END();
+
+    PROBE_BEGIN("p7.ctx.get.current_thread");
+        memset(ctx, 0, sizeof(CONTEXT));
+        ctx->ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        _ret = GetThreadContext(GetCurrentThread(), ctx) ? 1u : 0u;
+    PROBE_END();
+
+    /* 2. NtCreateThreadEx(CREATE_SUSPENDED) lifecycle: arg=NULL, arg=non-NULL, SetThreadContext arg hijack */
+    if (pCreateThrEx) {
+        /* arg = NULL */
+        HANDLE volatile ht1 = NULL;
+        PROBE_BEGIN("p7.ctx.ntcreatethreadex.susp_null_arg");
+            HANDLE h = NULL;
+            NTSTATUS st = pCreateThrEx(&h, THREAD_ALL_ACCESS, NULL, GetCurrentProcess(),
+                                       (PVOID)(uintptr_t)p7_ctx_worker, NULL, 1u /*SUSPENDED*/, 0, 0, 0, NULL);
+            _ret = (uint32_t)st;
+            ht1 = h;
+            snprintf(_extra, sizeof(_extra), "nz=%d", h != NULL ? 1 : 0);
+        PROBE_END();
+
+        if (ht1) {
+            PROBE_BEGIN("p7.ctx.ntcreatethreadex.null_arg_init_ctx");
+                memset(ctx, 0, sizeof(CONTEXT));
+                ctx->ContextFlags = CONTEXT_FULL;
+                BOOL ok = GetThreadContext(ht1, ctx);
+                _ret = ok ? 1u : 0u;
+#ifdef _WIN64
+                int start_ok = (ctx->Rcx == (uintptr_t)p7_ctx_worker) ? 1 : 0;
+                int arg_ok   = (ctx->Rdx == 0) ? 1 : 0;
+#else
+                int start_ok = (ctx->Eax == (uintptr_t)p7_ctx_worker) ? 1 : 0;
+                int arg_ok   = (ctx->Ebx == 0) ? 1 : 0;
+#endif
+                snprintf(_extra, sizeof(_extra), "start=%d arg0=%d", start_ok, arg_ok);
+            PROBE_END();
+
+            PROBE_BEGIN("p7.ctx.ntcreatethreadex.resume_exit_null");
+                DWORD prev1 = ResumeThread(ht1);
+                DWORD prev2 = ResumeThread(ht1);
+                DWORD wr = WaitForSingleObject(ht1, 3000);
+                DWORD ec = 0xFFFFFFFFu;
+                GetExitCodeThread(ht1, &ec);
+                _ret = ec;
+                snprintf(_extra, sizeof(_extra), "p1=%lu p2=%lu w=%lu",
+                         (unsigned long)prev1, (unsigned long)prev2, (unsigned long)wr);
+            PROBE_END();
+            CloseHandle(ht1);
+        }
+
+        /* arg = 0x13572468, then override arg register via SetThreadContext -> 0x4242 before Resume */
+        HANDLE volatile ht2 = NULL;
+        PROBE_BEGIN("p7.ctx.ntcreatethreadex.susp_nonnull_arg");
+            HANDLE h = NULL;
+            NTSTATUS st = pCreateThrEx(&h, THREAD_ALL_ACCESS, NULL, GetCurrentProcess(),
+                                       (PVOID)(uintptr_t)p7_ctx_worker, (PVOID)(uintptr_t)0x13572468u,
+                                       1u /*SUSPENDED*/, 0, 0, 0, NULL);
+            _ret = (uint32_t)st;
+            ht2 = h;
+        PROBE_END();
+
+        if (ht2) {
+            PROBE_BEGIN("p7.ctx.ntcreatethreadex.nonnull_init_and_hijack");
+                memset(ctx, 0, sizeof(CONTEXT));
+                ctx->ContextFlags = CONTEXT_FULL;
+                BOOL ok1 = GetThreadContext(ht2, ctx);
+#ifdef _WIN64
+                int init_ok = (ok1 && ctx->Rcx == (uintptr_t)p7_ctx_worker && ctx->Rdx == 0x13572468u) ? 1 : 0;
+                ctx->Rdx = 0x4242u;
+#else
+                int init_ok = (ok1 && ctx->Eax == (uintptr_t)p7_ctx_worker && ctx->Ebx == 0x13572468u) ? 1 : 0;
+                ctx->Ebx = 0x4242u;
+#endif
+                BOOL ok2 = ok1 ? SetThreadContext(ht2, ctx) : FALSE;
+                ResumeThread(ht2);
+                WaitForSingleObject(ht2, 3000);
+                DWORD ec = 0xFFFFFFFFu;
+                GetExitCodeThread(ht2, &ec);
+                _ret = ec;
+                snprintf(_extra, sizeof(_extra), "init=%d set=%d", init_ok, ok2 ? 1 : 0);
+            PROBE_END();
+            CloseHandle(ht2);
+        }
+
+        /* NtCreateThreadEx error cases */
+        PROBE_BEGIN("p7.ctx.ntcreatethreadex.null_out");
+            _ret = (uint32_t)pCreateThrEx(NULL, THREAD_ALL_ACCESS, NULL, GetCurrentProcess(),
+                                          (PVOID)(uintptr_t)p7_ctx_worker, NULL, 1u, 0, 0, 0, NULL);
+        PROBE_END();
+
+        PROBE_BEGIN("p7.ctx.ntcreatethreadex.bogus_proc");
+            HANDLE h = NULL;
+            _ret = (uint32_t)pCreateThrEx(&h, THREAD_ALL_ACCESS, NULL, g_bogus_h,
+                                          (PVOID)(uintptr_t)p7_ctx_worker, NULL, 1u, 0, 0, 0, NULL);
+            if (h) CloseHandle(h);
+        PROBE_END();
+
+        PROBE_BEGIN("p7.ctx.ntcreatethreadex.bad_flags");
+            HANDLE h = NULL;
+            _ret = (uint32_t)pCreateThrEx(&h, THREAD_ALL_ACCESS, NULL, GetCurrentProcess(),
+                                          (PVOID)(uintptr_t)p7_ctx_worker, NULL, 0xFFFFFFFFu, 0, 0, 0, NULL);
+            if (h) { TerminateThread(h, 0); CloseHandle(h); }
+        PROBE_END();
+    }
+}
+
+/* ============================================================================
+ * Pass 7.4: Exceptions, PAGE_GUARD, PAGE_NOACCESS, HWBPs/TF, VCH, InstrCallback
+ * ============================================================================ */
+
+static volatile int g_p7_exc_mode = 0;
+static volatile DWORD g_p7_exc_tid = 0;
+static volatile DWORD g_p7_exc_code = 0;
+static volatile DWORD g_p7_exc_count = 0;
+static volatile ULONG_PTR g_p7_exc_rw = 0;
+static volatile int g_p7_exc_addr_ok = 0;
+static volatile int g_p7_exc_dr6_bit = 0;
+static volatile int g_p7_exc_bt_ok = 0;
+static volatile int g_p7_vch_count = 0;
+static volatile unsigned g_p7_veh_ord_seq = 0;
+static void * volatile g_p7_exc_page = NULL;
+static volatile DWORD g_p7_watch_var = 0;
+static volatile HANDLE g_p7_hw_ready = NULL;
+static volatile HANDLE g_p7_hw_go = NULL;
+
+typedef USHORT (WINAPI *fn_p7_CaptureBT)(ULONG, ULONG, PVOID *, PULONG);
+static fn_p7_CaptureBT g_p7_capture_bt = NULL;
+
+static LONG CALLBACK p7_exc_veh(EXCEPTION_POINTERS *ep)
+{
+    int mode = g_p7_exc_mode;
+    if (!mode) return EXCEPTION_CONTINUE_SEARCH;
+    if (g_p7_exc_tid && GetCurrentThreadId() != g_p7_exc_tid)
+        return EXCEPTION_CONTINUE_SEARCH;
+
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (mode == 1 && code == STATUS_GUARD_PAGE_VIOLATION) {
+        g_p7_exc_count++;
+        g_p7_exc_code = code;
+        if (ep->ExceptionRecord->NumberParameters >= 2) {
+            g_p7_exc_rw = ep->ExceptionRecord->ExceptionInformation[0];
+            g_p7_exc_addr_ok = ((void *)ep->ExceptionRecord->ExceptionInformation[1] == g_p7_exc_page) ? 1 : 0;
+        }
+        if (g_p7_capture_bt) {
+            PVOID frames[16];
+            USHORT n = g_p7_capture_bt(0, 16, frames, NULL);
+            g_p7_exc_bt_ok = (n >= 2) ? 1 : 0;
+        }
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (mode == 2 && code == STATUS_ACCESS_VIOLATION) {
+        g_p7_exc_count++;
+        g_p7_exc_code = code;
+        if (ep->ExceptionRecord->NumberParameters >= 2) {
+            g_p7_exc_rw = ep->ExceptionRecord->ExceptionInformation[0];
+            g_p7_exc_addr_ok = ((void *)ep->ExceptionRecord->ExceptionInformation[1] == g_p7_exc_page) ? 1 : 0;
+        }
+        DWORD oldp = 0;
+        VirtualProtect(g_p7_exc_page, 4096, PAGE_EXECUTE_READWRITE, &oldp);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (mode == 3 && code == STATUS_SINGLE_STEP) {
+        g_p7_exc_count++;
+        g_p7_exc_code = code;
+        g_p7_exc_dr6_bit = (ep->ContextRecord->Dr6 & 0x4000u) ? 1 : 0; /* BS */
+        ep->ContextRecord->EFlags &= ~0x100u; /* clear TF */
+        ep->ContextRecord->Dr6 = 0;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (mode == 4 && code == STATUS_SINGLE_STEP) {
+        g_p7_exc_count++;
+        g_p7_exc_code = code;
+        g_p7_exc_dr6_bit = (ep->ContextRecord->Dr6 & 0x1u) ? 1 : 0; /* B0 */
+        ep->ContextRecord->Dr7 = 0;
+        ep->ContextRecord->Dr6 = 0;
+        ep->ContextRecord->EFlags |= 0x10000u; /* RF */
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (mode == 5 && code == 0xE0000042u) {
+        g_p7_exc_count++;
+        g_p7_exc_code = code;
+        if (ep->ExceptionRecord->NumberParameters >= 2) {
+            g_p7_exc_rw = ep->ExceptionRecord->ExceptionInformation[0];
+            g_p7_exc_addr_ok = (ep->ExceptionRecord->ExceptionInformation[1] == 0x5678u) ? 1 : 0;
+        }
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static LONG CALLBACK p7_exc_vch(EXCEPTION_POINTERS *ep)
+{
+    if (g_p7_exc_mode == 1 && ep->ExceptionRecord->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION)
+        g_p7_vch_count++;
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static LONG CALLBACK p7_veh_ord1(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == 0xE0000043u)
+        g_p7_veh_ord_seq = g_p7_veh_ord_seq * 10u + 1u;
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static LONG CALLBACK p7_veh_ord2(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == 0xE0000043u)
+        g_p7_veh_ord_seq = g_p7_veh_ord_seq * 10u + 2u;
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static LONG CALLBACK p7_veh_ord3(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == 0xE0000043u) {
+        g_p7_veh_ord_seq = g_p7_veh_ord_seq * 10u + 3u;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void p7_bp_target(void)
+{
+    g_p7_watch_var = 0x7777u;
+}
+
+static DWORD WINAPI p7_hw_watch_thread(LPVOID mode_arg)
+{
+    int kind = (int)(uintptr_t)mode_arg;
+    SetEvent(g_p7_hw_ready);
+    WaitForSingleObject(g_p7_hw_go, 3000);
+    if (kind == 1) {
+        g_p7_watch_var = 0x12345678u;
+    } else if (kind == 2) {
+        void (*volatile fn)(void) = p7_bp_target;
+        fn();
+    }
+    return 0;
+}
+
+static LONG WINAPI p7_dummy_uef(EXCEPTION_POINTERS *ep)
+{
+    (void)ep;
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static P7_NOINLINE void probe_pass7_exceptions(void)
+{
+    typedef PVOID (WINAPI *fn_AddVCH)(ULONG, PVECTORED_EXCEPTION_HANDLER);
+    typedef ULONG (WINAPI *fn_RemVCH)(PVOID);
+    typedef NTSTATUS (NTAPI *fn_SIP)(HANDLE, ULONG, PVOID, ULONG);
+    typedef NTSTATUS (NTAPI *fn_Yield)(void);
+
+    fn_AddVCH pAddVCH = (fn_AddVCH)gpa("ntdll.dll", "RtlAddVectoredContinueHandler");
+    fn_RemVCH pRemVCH = (fn_RemVCH)gpa("ntdll.dll", "RtlRemoveVectoredContinueHandler");
+    g_p7_capture_bt   = (fn_p7_CaptureBT)gpa("ntdll.dll", "RtlCaptureStackBackTrace");
+
+    PVOID hVeh = AddVectoredExceptionHandler(1, p7_exc_veh);
+    PVOID hVch = pAddVCH ? pAddVCH(1, p7_exc_vch) : NULL;
+
+    /* 1. PAGE_GUARD one-shot auto-clear (read + second read + write) + VCH + BackTrace */
+    {
+        volatile DWORD *pg = (volatile DWORD *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (pg) {
+            *pg = 0xA1B2C3D4u;
+            DWORD oldp = 0;
+            VirtualProtect((void *)pg, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+
+            PROBE_BEGIN("p7.exc.page_guard.read_oneshot");
+                g_p7_exc_tid = GetCurrentThreadId();
+                g_p7_exc_page = (void *)pg;
+                g_p7_exc_code = 0; g_p7_exc_count = 0; g_p7_exc_rw = 99;
+                g_p7_exc_addr_ok = 0; g_p7_exc_bt_ok = 0; g_p7_vch_count = 0;
+                g_p7_exc_mode = 1;
+                DWORD v1 = *pg;
+                DWORD v2 = *pg; /* second read must NOT fault */
+                g_p7_exc_mode = 0;
+                MEMORY_BASIC_INFORMATION mbi;
+                memset(&mbi, 0, sizeof(mbi));
+                VirtualQuery((void *)pg, &mbi, sizeof(mbi));
+                _ret = g_p7_exc_code;
+                snprintf(_extra, sizeof(_extra), "cnt=%lu rw=%lu addr=%d v=%d prot=0x%lx bt=%d vch=%d",
+                         (unsigned long)g_p7_exc_count, (unsigned long)g_p7_exc_rw,
+                         g_p7_exc_addr_ok, (v1 == 0xA1B2C3D4u && v2 == 0xA1B2C3D4u) ? 1 : 0,
+                         (unsigned long)mbi.Protect, g_p7_exc_bt_ok, g_p7_vch_count);
+            PROBE_END();
+
+            VirtualProtect((void *)pg, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
+            PROBE_BEGIN("p7.exc.page_guard.write_oneshot");
+                g_p7_exc_tid = GetCurrentThreadId();
+                g_p7_exc_page = (void *)pg;
+                g_p7_exc_code = 0; g_p7_exc_count = 0; g_p7_exc_rw = 99; g_p7_exc_addr_ok = 0;
+                g_p7_exc_mode = 1;
+                *pg = 0x55667788u;
+                *pg = 0x99AABBCCu; /* second write must NOT fault */
+                g_p7_exc_mode = 0;
+                _ret = g_p7_exc_code;
+                snprintf(_extra, sizeof(_extra), "cnt=%lu rw=%lu addr=%d v=%d",
+                         (unsigned long)g_p7_exc_count, (unsigned long)g_p7_exc_rw,
+                         g_p7_exc_addr_ok, (*pg == 0x99AABBCCu) ? 1 : 0);
+            PROBE_END();
+
+            VirtualFree((void *)pg, 0, MEM_RELEASE);
+        }
+    }
+
+    /* 2. PAGE_NOACCESS read/write/exec AV on MEM_PRIVATE and MEM_MAPPED */
+    {
+        unsigned char * volatile priv = (unsigned char *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        HANDLE volatile hMap = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_EXECUTE_READWRITE, 0, 4096, NULL);
+        unsigned char * volatile mapp = hMap ? (unsigned char *)MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS | FILE_MAP_EXECUTE, 0, 0, 4096) : NULL;
+
+        struct { const char *tag; unsigned char *p; } pages[2] = {
+            { "priv", priv },
+            { "mapped", mapp },
+        };
+        for (volatile int i = 0; i < 2; i++) {
+            if (!pages[i].p) continue;
+            pages[i].p[0] = 0xC3u; /* ret */
+            DWORD oldp = 0;
+            char id[64];
+
+            /* READ */
+            VirtualProtect(pages[i].p, 4096, PAGE_NOACCESS, &oldp);
+            snprintf(id, sizeof(id), "p7.exc.noaccess.%s.read", pages[i].tag);
+            PROBE_BEGIN(id);
+                g_p7_exc_tid = GetCurrentThreadId();
+                g_p7_exc_page = pages[i].p;
+                g_p7_exc_code = 0; g_p7_exc_count = 0; g_p7_exc_rw = 99; g_p7_exc_addr_ok = 0;
+                g_p7_exc_mode = 2;
+                volatile unsigned char b = *(volatile unsigned char *)pages[i].p;
+                g_p7_exc_mode = 0;
+                _ret = g_p7_exc_code;
+                snprintf(_extra, sizeof(_extra), "cnt=%lu rw=%lu addr=%d b=0x%x",
+                         (unsigned long)g_p7_exc_count, (unsigned long)g_p7_exc_rw,
+                         g_p7_exc_addr_ok, (unsigned)b);
+            PROBE_END();
+
+            /* WRITE */
+            VirtualProtect(pages[i].p, 4096, PAGE_NOACCESS, &oldp);
+            snprintf(id, sizeof(id), "p7.exc.noaccess.%s.write", pages[i].tag);
+            PROBE_BEGIN(id);
+                g_p7_exc_tid = GetCurrentThreadId();
+                g_p7_exc_page = pages[i].p;
+                g_p7_exc_code = 0; g_p7_exc_count = 0; g_p7_exc_rw = 99; g_p7_exc_addr_ok = 0;
+                g_p7_exc_mode = 2;
+                *(volatile unsigned char *)pages[i].p = 0xC3u;
+                g_p7_exc_mode = 0;
+                _ret = g_p7_exc_code;
+                snprintf(_extra, sizeof(_extra), "cnt=%lu rw=%lu addr=%d",
+                         (unsigned long)g_p7_exc_count, (unsigned long)g_p7_exc_rw, g_p7_exc_addr_ok);
+            PROBE_END();
+
+            /* EXEC */
+            VirtualProtect(pages[i].p, 4096, PAGE_NOACCESS, &oldp);
+            snprintf(id, sizeof(id), "p7.exc.noaccess.%s.exec", pages[i].tag);
+            PROBE_BEGIN(id);
+                g_p7_exc_tid = GetCurrentThreadId();
+                g_p7_exc_page = pages[i].p;
+                g_p7_exc_code = 0; g_p7_exc_count = 0; g_p7_exc_rw = 99; g_p7_exc_addr_ok = 0;
+                g_p7_exc_mode = 2;
+                void (*volatile fn)(void) = (void (*)(void))(uintptr_t)pages[i].p;
+                fn();
+                g_p7_exc_mode = 0;
+                _ret = g_p7_exc_code;
+                snprintf(_extra, sizeof(_extra), "cnt=%lu rw=%lu addr=%d",
+                         (unsigned long)g_p7_exc_count, (unsigned long)g_p7_exc_rw, g_p7_exc_addr_ok);
+            PROBE_END();
+        }
+        if (mapp) UnmapViewOfFile(mapp);
+        if (hMap) CloseHandle(hMap);
+        if (priv) VirtualFree(priv, 0, MEM_RELEASE);
+    }
+
+    /* 3. TF Single-Step & DR0/DR7 HWBP (data-write and exec) via suspended helper thread */
+    {
+        unsigned char raw_ctx[sizeof(CONTEXT) + 64];
+        CONTEXT *ctx = (CONTEXT *)(((uintptr_t)raw_ctx + 15u) & ~(uintptr_t)15u);
+
+        /* TF single-step */
+        PROBE_BEGIN("p7.exc.tf_single_step");
+            DWORD tid = 0;
+            HANDLE ht = CreateThread(NULL, 0, p7_dummy_thread_fn, NULL, CREATE_SUSPENDED, &tid);
+            if (ht) {
+                memset(ctx, 0, sizeof(CONTEXT));
+                ctx->ContextFlags = CONTEXT_CONTROL;
+                GetThreadContext(ht, ctx);
+                ctx->EFlags |= 0x100u; /* TF */
+                SetThreadContext(ht, ctx);
+                g_p7_exc_tid = tid;
+                g_p7_exc_code = 0; g_p7_exc_count = 0; g_p7_exc_dr6_bit = 0;
+                g_p7_exc_mode = 3;
+                ResumeThread(ht);
+                WaitForSingleObject(ht, 3000);
+                g_p7_exc_mode = 0;
+                g_p7_exc_tid = 0;
+                CloseHandle(ht);
+            }
+            _ret = g_p7_exc_code;
+            snprintf(_extra, sizeof(_extra), "cnt=%lu bs=%d",
+                     (unsigned long)g_p7_exc_count, g_p7_exc_dr6_bit);
+        PROBE_END();
+
+        /* DR0/DR7 data-write HWBP */
+        g_p7_hw_ready = CreateEventW(NULL, FALSE, FALSE, NULL);
+        g_p7_hw_go    = CreateEventW(NULL, FALSE, FALSE, NULL);
+        if (g_p7_hw_ready && g_p7_hw_go) {
+            PROBE_BEGIN("p7.exc.hwbp.dr0_write");
+                DWORD tid = 0;
+                ResetEvent(g_p7_hw_ready); ResetEvent(g_p7_hw_go);
+                g_p7_watch_var = 0;
+                HANDLE ht = CreateThread(NULL, 0, p7_hw_watch_thread, (LPVOID)1, 0, &tid);
+                if (ht) {
+                    WaitForSingleObject(g_p7_hw_ready, 2000);
+                    SuspendThread(ht);
+                    memset(ctx, 0, sizeof(CONTEXT));
+                    ctx->ContextFlags = CONTEXT_DEBUG_REGISTERS;
+                    ctx->Dr0 = (uintptr_t)&g_p7_watch_var;
+                    ctx->Dr6 = 0;
+                    ctx->Dr7 = 0x000D0001u; /* L0=1, write(01), 4-byte(11) */
+                    SetThreadContext(ht, ctx);
+                    g_p7_exc_tid = tid;
+                    g_p7_exc_code = 0; g_p7_exc_count = 0; g_p7_exc_dr6_bit = 0;
+                    g_p7_exc_mode = 4;
+                    ResumeThread(ht);
+                    SetEvent(g_p7_hw_go);
+                    WaitForSingleObject(ht, 3000);
+                    g_p7_exc_mode = 0;
+                    g_p7_exc_tid = 0;
+                    CloseHandle(ht);
+                }
+                _ret = g_p7_exc_code;
+                snprintf(_extra, sizeof(_extra), "cnt=%lu b0=%d val=%d",
+                         (unsigned long)g_p7_exc_count, g_p7_exc_dr6_bit,
+                         g_p7_watch_var == 0x12345678u ? 1 : 0);
+            PROBE_END();
+
+            PROBE_BEGIN("p7.exc.hwbp.dr0_exec");
+                DWORD tid = 0;
+                ResetEvent(g_p7_hw_ready); ResetEvent(g_p7_hw_go);
+                g_p7_watch_var = 0;
+                HANDLE ht = CreateThread(NULL, 0, p7_hw_watch_thread, (LPVOID)2, 0, &tid);
+                if (ht) {
+                    WaitForSingleObject(g_p7_hw_ready, 2000);
+                    SuspendThread(ht);
+                    memset(ctx, 0, sizeof(CONTEXT));
+                    ctx->ContextFlags = CONTEXT_DEBUG_REGISTERS;
+                    ctx->Dr0 = (uintptr_t)p7_bp_target;
+                    ctx->Dr6 = 0;
+                    ctx->Dr7 = 0x00000001u; /* L0=1, exec(00), 1-byte(00) */
+                    SetThreadContext(ht, ctx);
+                    g_p7_exc_tid = tid;
+                    g_p7_exc_code = 0; g_p7_exc_count = 0; g_p7_exc_dr6_bit = 0;
+                    g_p7_exc_mode = 4;
+                    ResumeThread(ht);
+                    SetEvent(g_p7_hw_go);
+                    WaitForSingleObject(ht, 3000);
+                    g_p7_exc_mode = 0;
+                    g_p7_exc_tid = 0;
+                    CloseHandle(ht);
+                }
+                _ret = g_p7_exc_code;
+                snprintf(_extra, sizeof(_extra), "cnt=%lu b0=%d ran=%d",
+                         (unsigned long)g_p7_exc_count, g_p7_exc_dr6_bit,
+                         g_p7_watch_var == 0x7777u ? 1 : 0);
+            PROBE_END();
+        }
+        if (g_p7_hw_ready) { CloseHandle(g_p7_hw_ready); g_p7_hw_ready = NULL; }
+        if (g_p7_hw_go)    { CloseHandle(g_p7_hw_go);    g_p7_hw_go = NULL; }
+    }
+
+    /* 4. RaiseException + VEH ordering (First=1 vs First=0) + SetUnhandledExceptionFilter */
+    PROBE_BEGIN("p7.exc.raise_and_veh_continue");
+        ULONG_PTR args[2] = { 0x1234u, 0x5678u };
+        g_p7_exc_tid = GetCurrentThreadId();
+        g_p7_exc_code = 0; g_p7_exc_count = 0; g_p7_exc_rw = 0; g_p7_exc_addr_ok = 0;
+        g_p7_exc_mode = 5;
+        RaiseException(0xE0000042u, 0, 2, args);
+        g_p7_exc_mode = 0;
+        _ret = g_p7_exc_code;
+        snprintf(_extra, sizeof(_extra), "cnt=%lu a0=0x%lx a1ok=%d",
+                 (unsigned long)g_p7_exc_count, (unsigned long)g_p7_exc_rw, g_p7_exc_addr_ok);
+    PROBE_END();
+
+    PROBE_BEGIN("p7.exc.veh.order_first_vs_last");
+        PVOID h1 = AddVectoredExceptionHandler(0, p7_veh_ord1);
+        PVOID h2 = AddVectoredExceptionHandler(1, p7_veh_ord2);
+        PVOID h3 = AddVectoredExceptionHandler(0, p7_veh_ord3);
+        g_p7_veh_ord_seq = 0;
+        RaiseException(0xE0000043u, 0, 0, NULL);
+        if (h3) RemoveVectoredExceptionHandler(h3);
+        if (h2) RemoveVectoredExceptionHandler(h2);
+        if (h1) RemoveVectoredExceptionHandler(h1);
+        _ret = g_p7_veh_ord_seq; /* expected 213 */
+    PROBE_END();
+
+    PROBE_BEGIN("p7.exc.uef.swap_restore");
+        LPTOP_LEVEL_EXCEPTION_FILTER prev1 = SetUnhandledExceptionFilter(p7_dummy_uef);
+        LPTOP_LEVEL_EXCEPTION_FILTER prev2 = SetUnhandledExceptionFilter(prev1);
+        _ret = (prev2 == p7_dummy_uef) ? 1u : 0u;
+    PROBE_END();
+
+    if (hVch && pRemVCH) pRemVCH(hVch);
+    if (hVeh) RemoveVectoredExceptionHandler(hVeh);
+
+    /* 5. ProcessInstrumentationCallback (cls=40) */
+    {
+        fn_SIP pSIP = (fn_SIP)gpa("ntdll.dll", "NtSetInformationProcess");
+        fn_Yield pYield = (fn_Yield)gpa("ntdll.dll", "NtYieldExecution");
+        (void)pYield;
+        if (pSIP) {
+            typedef struct _P7_INSTR_CB {
+                ULONG Version;
+                ULONG Reserved;
+                PVOID Callback;
+            } P7_INSTR_CB;
+
+            PROBE_BEGIN("p7.exc.instr_cb.wrong_len");
+                ULONG x = 0;
+                _ret = (uint32_t)pSIP(GetCurrentProcess(), 40, &x, 4);
+            PROBE_END();
+
+            PROBE_BEGIN("p7.exc.instr_cb.bogus_proc");
+                P7_INSTR_CB ic = { 0, 0, NULL };
+                _ret = (uint32_t)pSIP(g_bogus_h, 40, &ic, (ULONG)sizeof(ic));
+            PROBE_END();
+
+            PROBE_BEGIN("p7.exc.instr_cb.clear_null");
+                P7_INSTR_CB ic = { 0, 0, NULL };
+                _ret = (uint32_t)pSIP(GetCurrentProcess(), 40, &ic, (ULONG)sizeof(ic));
+            PROBE_END();
+
+#ifdef _WIN64
+            PROBE_BEGIN("p7.exc.instr_cb.install_and_fire");
+                unsigned char *stub = (unsigned char *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+                if (stub) {
+                    /* mov byte ptr [rip+3], 1 (C6 05 03 00 00 00 01); jmp r10 (41 FF E2); flag byte (00) */
+                    static const unsigned char code[] = {
+                        0xC6, 0x05, 0x03, 0x00, 0x00, 0x00, 0x01,
+                        0x41, 0xFF, 0xE2,
+                        0x00
+                    };
+                    memcpy(stub, code, sizeof(code));
+                    P7_INSTR_CB ic = { 0, 0, stub };
+                    P7_INSTR_CB clr = { 0, 0, NULL };
+                    NTSTATUS st1 = pSIP(GetCurrentProcess(), 40, &ic, (ULONG)sizeof(ic));
+                    if (st1 == 0 && pYield) pYield();
+                    NTSTATUS st2 = pSIP(GetCurrentProcess(), 40, &clr, (ULONG)sizeof(clr));
+                    int fired = (stub[10] != 0) ? 1 : 0;
+                    VirtualFree(stub, 0, MEM_RELEASE);
+                    _ret = (uint32_t)st1;
+                    snprintf(_extra, sizeof(_extra), "fired=%d clr=0x%lx", fired, (unsigned long)(uint32_t)st2);
+                }
+            PROBE_END();
+#else
+            /* On x86/WOW64, test raw pointer length (4 bytes) vs struct length (12 bytes) with NULL callback */
+            PROBE_BEGIN("p7.exc.instr_cb.x86_ptr_null");
+                PVOID cb = NULL;
+                _ret = (uint32_t)pSIP(GetCurrentProcess(), 40, &cb, (ULONG)sizeof(cb));
+            PROBE_END();
+#endif
+        }
+    }
+}
+
+/* ============================================================================
+ * Pass 7.5: Async I/O, OVERLAPPED::Internal, IOCP, Skip-on-Success, APCs
+ * ============================================================================ */
+
+static volatile unsigned g_p7_apc_seq = 0;
+static volatile unsigned g_p7_apc_cnt = 0;
+
+static VOID CALLBACK p7_apc_cb(ULONG_PTR param)
+{
+    g_p7_apc_cnt++;
+    g_p7_apc_seq = (g_p7_apc_seq << 4) | (unsigned)(param & 0xFu);
+}
+
+static P7_NOINLINE void probe_pass7_async_io_apc(void)
+{
+    typedef BOOL (WINAPI *fn_CancelIoEx)(HANDLE, LPOVERLAPPED);
+    typedef BOOL (WINAPI *fn_SetFileCompModes)(HANDLE, UCHAR);
+    typedef BOOL (WINAPI *fn_GQCSEx)(HANDLE, LPOVERLAPPED_ENTRY, ULONG, PULONG, DWORD, BOOL);
+    typedef NTSTATUS (NTAPI *fn_NtTestAlert)(void);
+    typedef NTSTATUS (NTAPI *fn_NtAlertThread)(HANDLE);
+
+    fn_CancelIoEx        pCancelIoEx   = (fn_CancelIoEx)gpa("kernel32.dll", "CancelIoEx");
+    fn_SetFileCompModes  pSetCompModes = (fn_SetFileCompModes)gpa("kernel32.dll", "SetFileCompletionNotificationModes");
+    fn_GQCSEx            pGQCSEx       = (fn_GQCSEx)gpa("kernel32.dll", "GetQueuedCompletionStatusEx");
+    fn_NtTestAlert       pTestAlert    = (fn_NtTestAlert)gpa("ntdll.dll", "NtTestAlert");
+    fn_NtAlertThread     pAlertThread  = (fn_NtAlertThread)gpa("ntdll.dll", "NtAlertThread");
+
+    /* 1. Overlapped Named Pipe: OVERLAPPED::Internal pending -> complete, CancelIoEx, Skip-on-Success IOCP */
+    WCHAR pname[128];
+    swprintf(pname, 128, L"\\\\.\\pipe\\tt_p7_io_%lu", (unsigned long)GetCurrentProcessId());
+    HANDLE hSrv = CreateNamedPipeW(pname, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                                   PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                                   2, 4096, 4096, 0, NULL);
+    HANDLE hCli = INVALID_HANDLE_VALUE;
+    if (hSrv != INVALID_HANDLE_VALUE) {
+        OVERLAPPED ovc;
+        memset(&ovc, 0, sizeof(ovc));
+        ovc.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+        ConnectNamedPipe(hSrv, &ovc);
+        hCli = CreateFileW(pname, GENERIC_READ | GENERIC_WRITE, 0, NULL,
+                           OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+        if (ovc.hEvent) {
+            WaitForSingleObject(ovc.hEvent, 2000);
+            CloseHandle(ovc.hEvent);
+        }
+    }
+
+    if (hSrv != INVALID_HANDLE_VALUE && hCli != INVALID_HANDLE_VALUE) {
+        HANDLE hEv = CreateEventW(NULL, TRUE, FALSE, NULL);
+        char rbuf[64];
+
+        /* Async ReadFile -> PENDING -> client writes -> STATUS_SUCCESS */
+        PROBE_BEGIN("p7.io.ov.pending_to_complete");
+            OVERLAPPED ov;
+            memset(&ov, 0, sizeof(ov));
+            ov.hEvent = hEv;
+            ResetEvent(hEv);
+            DWORD nr = 0;
+            BOOL r1 = ReadFile(hSrv, rbuf, 16, &nr, &ov);
+            DWORD g1 = GetLastError();
+            ULONG_PTR int_pend = ov.Internal;
+            DWORD n_inc = 0;
+            BOOL gor1 = GetOverlappedResult(hSrv, &ov, &n_inc, FALSE);
+            DWORD g_inc = GetLastError();
+            /* Now write 12 bytes from client */
+            DWORD nw = 0;
+            OVERLAPPED ovw;
+            memset(&ovw, 0, sizeof(ovw));
+            ovw.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+            WriteFile(hCli, "0123456789AB", 12, &nw, &ovw);
+            GetOverlappedResult(hCli, &ovw, &nw, TRUE);
+            if (ovw.hEvent) CloseHandle(ovw.hEvent);
+            WaitForSingleObject(hEv, 2000);
+            DWORD n_done = 0;
+            BOOL gor2 = GetOverlappedResult(hSrv, &ov, &n_done, FALSE);
+            ULONG_PTR int_done = ov.Internal;
+            ULONG_PTR ih_done = ov.InternalHigh;
+            _ret = (r1 == 0 && g1 == ERROR_IO_PENDING && gor1 == 0 && gor2 == 1) ? 1u : 0u;
+            snprintf(_extra, sizeof(_extra), "ip=0x%lx gi=0x%lx id=0x%lx ih=%lu nd=%lu",
+                     (unsigned long)int_pend, (unsigned long)g_inc,
+                     (unsigned long)int_done, (unsigned long)ih_done, (unsigned long)n_done);
+        PROBE_END();
+
+        /* CancelIoEx on pending overlapped ReadFile */
+        if (pCancelIoEx) {
+            PROBE_BEGIN("p7.io.cancelioex.pending");
+                OVERLAPPED ov;
+                memset(&ov, 0, sizeof(ov));
+                ov.hEvent = hEv;
+                ResetEvent(hEv);
+                DWORD nr = 0;
+                ReadFile(hSrv, rbuf, 16, &nr, &ov);
+                BOOL cok = pCancelIoEx(hSrv, &ov);
+                WaitForSingleObject(hEv, 2000);
+                DWORD nd = 0;
+                BOOL gor = GetOverlappedResult(hSrv, &ov, &nd, FALSE);
+                DWORD g_ab = GetLastError();
+                _ret = cok ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "int=0x%lx gor=%d g=0x%lx",
+                         (unsigned long)(uint32_t)ov.Internal, gor ? 1 : 0, (unsigned long)g_ab);
+            PROBE_END();
+
+            PROBE_BEGIN("p7.io.cancelioex.none_pending");
+                _ret = pCancelIoEx(hSrv, NULL) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p7.io.cancelioex.bogus_handle");
+                _ret = pCancelIoEx(g_bogus_h, NULL) ? 1u : 0u;
+            PROBE_END();
+        }
+
+        PROBE_BEGIN("p7.io.cancelio.bogus_handle");
+            _ret = CancelIo(g_bogus_h) ? 1u : 0u;
+        PROBE_END();
+
+        /* IOCP association + FILE_SKIP_COMPLETION_PORT_ON_SUCCESS */
+        HANDLE hIocp = CreateIoCompletionPort(hSrv, NULL, 0x4242u, 1);
+        if (hIocp) {
+            /* Default mode: synchronous ReadFile STILL posts IOCP completion */
+            PROBE_BEGIN("p7.io.iocp.sync_read_posts_default");
+                DWORD nw = 0;
+                OVERLAPPED ovw; memset(&ovw, 0, sizeof(ovw));
+                ovw.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+                WriteFile(hCli, "ABCDEFGH", 8, &nw, &ovw);
+                GetOverlappedResult(hCli, &ovw, &nw, TRUE);
+                if (ovw.hEvent) CloseHandle(ovw.hEvent);
+                Sleep(10);
+                OVERLAPPED ov; memset(&ov, 0, sizeof(ov));
+                DWORD nr = 0;
+                BOOL r = ReadFile(hSrv, rbuf, 8, &nr, &ov);
+                DWORD bytes = 0; ULONG_PTR key = 0; LPOVERLAPPED pov = NULL;
+                BOOL q = GetQueuedCompletionStatus(hIocp, &bytes, &key, &pov, 500);
+                _ret = q ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "r=%d b=%lu k=0x%lx ov=%d",
+                         r ? 1 : 0, (unsigned long)bytes, (unsigned long)key, pov == &ov ? 1 : 0);
+            PROBE_END();
+
+            if (pSetCompModes) {
+                PROBE_BEGIN("p7.io.skip_on_success.set_valid");
+                    _ret = pSetCompModes(hSrv, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p7.io.skip_on_success.sync_skips_iocp");
+                    DWORD nw = 0;
+                    OVERLAPPED ovw; memset(&ovw, 0, sizeof(ovw));
+                    ovw.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+                    WriteFile(hCli, "IJKLMNOP", 8, &nw, &ovw);
+                    GetOverlappedResult(hCli, &ovw, &nw, TRUE);
+                    if (ovw.hEvent) CloseHandle(ovw.hEvent);
+                    Sleep(10);
+                    OVERLAPPED ov; memset(&ov, 0, sizeof(ov));
+                    DWORD nr = 0;
+                    BOOL r = ReadFile(hSrv, rbuf, 8, &nr, &ov);
+                    DWORD bytes = 0; ULONG_PTR key = 0; LPOVERLAPPED pov = NULL;
+                    BOOL q = GetQueuedCompletionStatus(hIocp, &bytes, &key, &pov, 50);
+                    DWORD gq = GetLastError();
+                    _ret = (r == 1 && q == 0) ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "r=%d q=%d gq=0x%lx nr=%lu",
+                             r ? 1 : 0, q ? 1 : 0, (unsigned long)gq, (unsigned long)nr);
+                PROBE_END();
+
+                PROBE_BEGIN("p7.io.skip_on_success.async_still_posts_iocp");
+                    OVERLAPPED ov; memset(&ov, 0, sizeof(ov));
+                    DWORD nr = 0;
+                    BOOL r = ReadFile(hSrv, rbuf, 8, &nr, &ov);
+                    DWORD gr = GetLastError();
+                    DWORD nw = 0;
+                    OVERLAPPED ovw; memset(&ovw, 0, sizeof(ovw));
+                    ovw.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+                    WriteFile(hCli, "QRSTUVWX", 8, &nw, &ovw);
+                    GetOverlappedResult(hCli, &ovw, &nw, TRUE);
+                    if (ovw.hEvent) CloseHandle(ovw.hEvent);
+                    DWORD bytes = 0; ULONG_PTR key = 0; LPOVERLAPPED pov = NULL;
+                    BOOL q = GetQueuedCompletionStatus(hIocp, &bytes, &key, &pov, 2000);
+                    _ret = q ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "r=%d gr=0x%lx b=%lu k=0x%lx",
+                             r ? 1 : 0, (unsigned long)gr, (unsigned long)bytes, (unsigned long)key);
+                PROBE_END();
+
+                PROBE_BEGIN("p7.io.skip_on_success.bogus_handle");
+                    _ret = pSetCompModes(g_bogus_h, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p7.io.skip_on_success.bad_flags");
+                    _ret = pSetCompModes(hSrv, 0xFFu) ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p7.io.skip_on_success.sync_file");
+                    HANDLE hf = CreateFileW(g_tmp_file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                    _ret = pSetCompModes(hf, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) ? 1u : 0u;
+                    if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+                PROBE_END();
+            }
+
+            /* PostQueuedCompletionStatus + GetQueuedCompletionStatusEx */
+            PROBE_BEGIN("p7.io.iocp.post_and_get");
+                BOOL p = PostQueuedCompletionStatus(hIocp, 77, 0x9999u, (LPOVERLAPPED)(uintptr_t)0x1230u);
+                DWORD b = 0; ULONG_PTR k = 0; LPOVERLAPPED ovp = NULL;
+                BOOL g = GetQueuedCompletionStatus(hIocp, &b, &k, &ovp, 500);
+                _ret = (p && g) ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "b=%lu k=0x%lx ov=0x%lx",
+                         (unsigned long)b, (unsigned long)k, (unsigned long)(uintptr_t)ovp);
+            PROBE_END();
+
+            if (pGQCSEx) {
+                PROBE_BEGIN("p7.io.iocp.gqcsex.empty_timeout0");
+                    OVERLAPPED_ENTRY ent[2];
+                    ULONG rem = 99;
+                    _ret = pGQCSEx(hIocp, ent, 2, &rem, 0, FALSE) ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "rem=%lu", (unsigned long)rem);
+                PROBE_END();
+
+                PROBE_BEGIN("p7.io.iocp.gqcsex.zero_count");
+                    OVERLAPPED_ENTRY ent[1];
+                    ULONG rem = 99;
+                    _ret = pGQCSEx(hIocp, ent, 0, &rem, 0, FALSE) ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p7.io.iocp.gqcsex.batch2");
+                    PostQueuedCompletionStatus(hIocp, 11, 0xA1u, NULL);
+                    PostQueuedCompletionStatus(hIocp, 22, 0xA2u, NULL);
+                    OVERLAPPED_ENTRY ent[4];
+                    ULONG rem = 0;
+                    BOOL ok = pGQCSEx(hIocp, ent, 4, &rem, 500, FALSE);
+                    _ret = ok ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "rem=%lu b0=%lu",
+                             (unsigned long)rem, rem >= 1 ? (unsigned long)ent[0].dwNumberOfBytesTransferred : 0ul);
+                PROBE_END();
+            }
+
+            CloseHandle(hIocp);
+        }
+        if (hEv) CloseHandle(hEv);
+    }
+    if (hCli != INVALID_HANDLE_VALUE) CloseHandle(hCli);
+    if (hSrv != INVALID_HANDLE_VALUE) CloseHandle(hSrv);
+
+    /* 2. APCs: QueueUserAPC + SleepEx(0, FALSE/TRUE) + NtTestAlert + NtAlertThread */
+    PROBE_BEGIN("p7.io.apc.sleepex_non_alertable_vs_alertable");
+        g_p7_apc_cnt = 0; g_p7_apc_seq = 0;
+        DWORD q1 = QueueUserAPC(p7_apc_cb, GetCurrentThread(), 1);
+        DWORD q2 = QueueUserAPC(p7_apc_cb, GetCurrentThread(), 2);
+        DWORD s_no = SleepEx(0, FALSE);
+        unsigned cnt_after_no = g_p7_apc_cnt;
+        DWORD s_yes = SleepEx(0, TRUE);
+        unsigned cnt_after_yes = g_p7_apc_cnt;
+        unsigned seq = g_p7_apc_seq;
+        DWORD s_empty = SleepEx(0, TRUE);
+        _ret = (q1 != 0 && q2 != 0) ? 1u : 0u;
+        snprintf(_extra, sizeof(_extra), "no=%lu/%u yes=0x%lx/%u seq=0x%x emp=%lu",
+                 (unsigned long)s_no, cnt_after_no, (unsigned long)s_yes, cnt_after_yes,
+                 seq, (unsigned long)s_empty);
+    PROBE_END();
+
+    PROBE_BEGIN("p7.io.apc.queue_bogus_thread");
+        _ret = QueueUserAPC(p7_apc_cb, g_bogus_h, 1);
+    PROBE_END();
+
+    PROBE_BEGIN("p7.io.apc.queue_exited_thread");
+        HANDLE ht = CreateThread(NULL, 0, p7_dummy_thread_fn, NULL, 0, NULL);
+        if (ht) {
+            WaitForSingleObject(ht, 3000);
+            _ret = QueueUserAPC(p7_apc_cb, ht, 1);
+            CloseHandle(ht);
+        }
+    PROBE_END();
+
+    if (pTestAlert && pAlertThread) {
+        PROBE_BEGIN("p7.io.apc.nttestalert_delivers_apc");
+            g_p7_apc_cnt = 0; g_p7_apc_seq = 0;
+            QueueUserAPC(p7_apc_cb, GetCurrentThread(), 5);
+            NTSTATUS st = pTestAlert();
+            _ret = (uint32_t)st;
+            snprintf(_extra, sizeof(_extra), "cnt=%u seq=0x%x", g_p7_apc_cnt, g_p7_apc_seq);
+        PROBE_END();
+
+        PROBE_BEGIN("p7.io.apc.ntalertthread_then_testalert");
+            NTSTATUS sa = pAlertThread(GetCurrentThread());
+            NTSTATUS st1 = pTestAlert();
+            NTSTATUS st2 = pTestAlert();
+            _ret = (uint32_t)st1;
+            snprintf(_extra, sizeof(_extra), "a=0x%lx st2=0x%lx",
+                     (unsigned long)(uint32_t)sa, (unsigned long)(uint32_t)st2);
+        PROBE_END();
+
+        PROBE_BEGIN("p7.io.apc.ntalertthread_then_waitex");
+            HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+            pAlertThread(GetCurrentThread());
+            DWORD wr = WaitForSingleObjectEx(ev, 50, TRUE);
+            /* Drain alert state in case WaitForSingleObjectEx didn't consume it */
+            pTestAlert();
+            if (ev) CloseHandle(ev);
+            _ret = wr;
+        PROBE_END();
+
+        PROBE_BEGIN("p7.io.apc.ntalertthread_bogus");
+            _ret = (uint32_t)pAlertThread(g_bogus_h);
+        PROBE_END();
+    }
+}
+
+/* ============================================================================
+ * Pass 7.6: Virtual Memory, Sections CoW, NtUnmapViewOfSection, Export MEM_IMAGE
+ * ============================================================================ */
+
+static P7_NOINLINE void probe_pass7_vm_sections_exports(void)
+{
+    typedef NTSTATUS (NTAPI *fn_NtUnmap)(HANDLE, PVOID);
+    typedef DWORD (WINAPI *fn_GetMappedFileNameW)(HANDLE, LPVOID, LPWSTR, DWORD);
+
+    fn_NtUnmap pNtUnmap = (fn_NtUnmap)gpa("ntdll.dll", "NtUnmapViewOfSection");
+    fn_GetMappedFileNameW pGetMapName = (fn_GetMappedFileNameW)gpa("kernel32.dll", "K32GetMappedFileNameW");
+    if (!pGetMapName) pGetMapName = (fn_GetMappedFileNameW)gpa("psapi.dll", "GetMappedFileNameW");
+    HANDLE cur = GetCurrentProcess();
+
+    /* 1. MEM_PRIVATE reserve -> commit VirtualQuery Protect vs AllocationProtect */
+    {
+        void *base = VirtualAlloc(NULL, 65536, MEM_RESERVE, PAGE_NOACCESS);
+        if (base) {
+            PROBE_BEGIN("p7.vm.priv.reserve_vq");
+                MEMORY_BASIC_INFORMATION mbi;
+                memset(&mbi, 0, sizeof(mbi));
+                SIZE_T r = VirtualQuery(base, &mbi, sizeof(mbi));
+                _ret = r != 0 ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "st=0x%lx ty=0x%lx p=0x%lx ap=0x%lx",
+                         (unsigned long)mbi.State, (unsigned long)mbi.Type,
+                         (unsigned long)mbi.Protect, (unsigned long)mbi.AllocationProtect);
+            PROBE_END();
+
+            VirtualAlloc(base, 4096, MEM_COMMIT, PAGE_READONLY);
+            PROBE_BEGIN("p7.vm.priv.commit_ro_vq");
+                MEMORY_BASIC_INFORMATION mbi;
+                memset(&mbi, 0, sizeof(mbi));
+                SIZE_T r = VirtualQuery(base, &mbi, sizeof(mbi));
+                _ret = r != 0 ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "st=0x%lx ty=0x%lx p=0x%lx ap=0x%lx",
+                         (unsigned long)mbi.State, (unsigned long)mbi.Type,
+                         (unsigned long)mbi.Protect, (unsigned long)mbi.AllocationProtect);
+            PROBE_END();
+
+            if (pNtUnmap) {
+                PROBE_BEGIN("p7.vm.ntunmap.mem_private");
+                    _ret = (uint32_t)pNtUnmap(cur, base);
+                PROBE_END();
+            }
+            PROBE_BEGIN("p7.vm.unmapview.mem_private");
+                _ret = UnmapViewOfFile(base) ? 1u : 0u;
+            PROBE_END();
+
+            VirtualFree(base, 0, MEM_RELEASE);
+        }
+    }
+
+    /* 2. Pagefile Section PAGE_WRITECOPY CoW transition */
+    {
+        HANDLE volatile hSec = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL);
+        if (hSec) {
+            volatile DWORD * volatile vA = (volatile DWORD *)MapViewOfFile(hSec, FILE_MAP_WRITE, 0, 0, 4096);
+            volatile DWORD * volatile vB = (volatile DWORD *)MapViewOfFile(hSec, FILE_MAP_COPY, 0, 0, 4096);
+            if (vA && vB) {
+                *vA = 0x11223344u;
+                PROBE_BEGIN("p7.vm.cow.pagefile_before_write");
+                    MEMORY_BASIC_INFORMATION mbi;
+                    memset(&mbi, 0, sizeof(mbi));
+                    SIZE_T r = VirtualQuery((void *)vB, &mbi, sizeof(mbi));
+                    _ret = (r != 0 && *vB == 0x11223344u) ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "ty=0x%lx p=0x%lx ap=0x%lx",
+                             (unsigned long)mbi.Type, (unsigned long)mbi.Protect,
+                             (unsigned long)mbi.AllocationProtect);
+                PROBE_END();
+
+                *vB = 0x55667788u;
+                PROBE_BEGIN("p7.vm.cow.pagefile_after_write");
+                    MEMORY_BASIC_INFORMATION mbi;
+                    memset(&mbi, 0, sizeof(mbi));
+                    SIZE_T r = VirtualQuery((void *)vB, &mbi, sizeof(mbi));
+                    int isolated = (*vA == 0x11223344u && *vB == 0x55667788u) ? 1 : 0;
+                    _ret = (r != 0 && isolated) ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "ty=0x%lx p=0x%lx ap=0x%lx iso=%d",
+                             (unsigned long)mbi.Type, (unsigned long)mbi.Protect,
+                             (unsigned long)mbi.AllocationProtect, isolated);
+                PROBE_END();
+            }
+            if (vB) UnmapViewOfFile((void *)vB);
+            if (vA) {
+                if (pNtUnmap) {
+                    /* Unmap with unaligned interior offset! */
+                    PROBE_BEGIN("p7.vm.ntunmap.unaligned_interior");
+                        _ret = (uint32_t)pNtUnmap(cur, (char *)vA + 0x123);
+                    PROBE_END();
+                } else {
+                    UnmapViewOfFile((void *)vA);
+                }
+            }
+            CloseHandle(hSec);
+        }
+    }
+
+    /* 3. File-backed Section CoW */
+    {
+        HANDLE volatile hF = CreateFileW(g_tmp_file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        HANDLE volatile hMap = (hF != INVALID_HANDLE_VALUE)
+            ? CreateFileMappingW(hF, NULL, PAGE_READONLY, 0, 0, NULL) : NULL;
+        volatile unsigned char * volatile v = hMap
+            ? (volatile unsigned char *)MapViewOfFile(hMap, FILE_MAP_COPY, 0, 0, 0) : NULL;
+        PROBE_BEGIN("p7.vm.cow.file_before_write");
+            if (v) {
+                MEMORY_BASIC_INFORMATION mbi;
+                memset(&mbi, 0, sizeof(mbi));
+                VirtualQuery((void *)v, &mbi, sizeof(mbi));
+                _ret = (*v == 'h') ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "ty=0x%lx p=0x%lx ap=0x%lx",
+                         (unsigned long)mbi.Type, (unsigned long)mbi.Protect,
+                         (unsigned long)mbi.AllocationProtect);
+            } else {
+                _ret = 0;
+            }
+        PROBE_END();
+
+        PROBE_BEGIN("p7.vm.cow.file_after_write");
+            if (v) {
+                *v = 'X';
+                MEMORY_BASIC_INFORMATION mbi;
+                memset(&mbi, 0, sizeof(mbi));
+                VirtualQuery((void *)v, &mbi, sizeof(mbi));
+                _ret = (*v == 'X') ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "ty=0x%lx p=0x%lx ap=0x%lx",
+                         (unsigned long)mbi.Type, (unsigned long)mbi.Protect,
+                         (unsigned long)mbi.AllocationProtect);
+            } else {
+                _ret = 0;
+            }
+        PROBE_END();
+        if (v) UnmapViewOfFile((void *)v);
+        if (hMap) CloseHandle(hMap);
+        if (hF != INVALID_HANDLE_VALUE) CloseHandle(hF);
+    }
+
+    /* 4. NtUnmapViewOfSection & UnmapViewOfFile error cases */
+    if (pNtUnmap) {
+        PROBE_BEGIN("p7.vm.ntunmap.null");
+            _ret = (uint32_t)pNtUnmap(cur, NULL);
+        PROBE_END();
+        PROBE_BEGIN("p7.vm.ntunmap.unmapped_addr");
+            _ret = (uint32_t)pNtUnmap(cur, (PVOID)(uintptr_t)0x12345u);
+        PROBE_END();
+        PROBE_BEGIN("p7.vm.ntunmap.bogus_proc");
+            _ret = (uint32_t)pNtUnmap(g_bogus_h, (PVOID)(uintptr_t)0x10000u);
+        PROBE_END();
+    }
+    PROBE_BEGIN("p7.vm.unmapview.null");
+        _ret = UnmapViewOfFile(NULL) ? 1u : 0u;
+    PROBE_END();
+
+    /* 5. Core DLL export VirtualQuery (MEM_IMAGE) + follow immediate FF 25 / E9 thunk + GetMappedFileNameW */
+    {
+        static const struct { const char *dll; const char *fn; const char *tag; } exps[] = {
+            { "ntdll.dll",      "NtClose",        "ntdll_NtClose" },
+            { "ntdll.dll",      "RtlAllocateHeap","ntdll_RtlAllocateHeap" },
+            { "kernel32.dll",   "CreateFileW",    "k32_CreateFileW" },
+            { "kernel32.dll",   "VirtualAlloc",   "k32_VirtualAlloc" },
+            { "kernelbase.dll", "GetLastError",   "kbase_GetLastError" },
+            { "user32.dll",     "GetMessageW",    "u32_GetMessageW" },
+            { "advapi32.dll",   "RegOpenKeyExW",  "adv_RegOpenKeyExW" },
+        };
+        for (volatile size_t i = 0; i < sizeof(exps) / sizeof(exps[0]); i++) {
+            void *addr = gpa(exps[i].dll, exps[i].fn);
+            char id[80];
+            snprintf(id, sizeof(id), "p7.vm.export_img.%s", exps[i].tag);
+            PROBE_BEGIN(id);
+                if (!addr) {
+                    _ret = 0;
+                } else {
+                    MEMORY_BASIC_INFORMATION mbi;
+                    memset(&mbi, 0, sizeof(mbi));
+                    SIZE_T r1 = VirtualQuery(addr, &mbi, sizeof(mbi));
+                    int img1 = (r1 != 0 && mbi.Type == MEM_IMAGE && mbi.State == MEM_COMMIT) ? 1 : 0;
+                    int exec1 = (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) ? 1 : 0;
+                    WCHAR mf1[MAX_PATH];
+                    DWORD mn1 = pGetMapName ? pGetMapName(cur, addr, mf1, MAX_PATH) : 0;
+
+                    /* Follow one immediate jump thunk (FF 25 / 48 FF 25 / E9) if present */
+                    const unsigned char *b = (const unsigned char *)addr;
+                    void *tgt = addr;
+                    if (b[0] == 0xE9u) {
+                        int32_t rel = 0;
+                        memcpy(&rel, b + 1, 4);
+                        tgt = (void *)((uintptr_t)addr + 5u + (intptr_t)rel);
+                    } else if (b[0] == 0xFFu && b[1] == 0x25u) {
+#ifdef _WIN64
+                        int32_t rel = 0;
+                        memcpy(&rel, b + 2, 4);
+                        uintptr_t slot = (uintptr_t)addr + 6u + (intptr_t)rel;
+                        uintptr_t dst = 0;
+                        memcpy(&dst, (const void *)slot, sizeof(dst));
+                        tgt = (void *)dst;
+#else
+                        uint32_t abs_slot = 0;
+                        memcpy(&abs_slot, b + 2, 4);
+                        uintptr_t dst = 0;
+                        memcpy(&dst, (const void *)(uintptr_t)abs_slot, sizeof(dst));
+                        tgt = (void *)dst;
+#endif
+                    } else if (sizeof(void *) == 8 && b[0] == 0x48u && b[1] == 0xFFu && b[2] == 0x25u) {
+                        int32_t rel = 0;
+                        memcpy(&rel, b + 3, 4);
+                        uintptr_t slot = (uintptr_t)addr + 7u + (intptr_t)rel;
+                        uintptr_t dst = 0;
+                        memcpy(&dst, (const void *)slot, sizeof(dst));
+                        tgt = (void *)dst;
+                    }
+                    MEMORY_BASIC_INFORMATION mbi2;
+                    memset(&mbi2, 0, sizeof(mbi2));
+                    SIZE_T r2 = VirtualQuery(tgt, &mbi2, sizeof(mbi2));
+                    int img2 = (r2 != 0 && mbi2.Type == MEM_IMAGE && mbi2.State == MEM_COMMIT) ? 1 : 0;
+                    int exec2 = (mbi2.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) ? 1 : 0;
+                    WCHAR mf2[MAX_PATH];
+                    DWORD mn2 = pGetMapName ? pGetMapName(cur, tgt, mf2, MAX_PATH) : 0;
+
+                    _ret = (img1 && exec1 && img2 && exec2) ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "i1=%d e1=%d m1=%d i2=%d e2=%d m2=%d",
+                             img1, exec1, mn1 > 0 ? 1 : 0, img2, exec2, mn2 > 0 ? 1 : 0);
+                }
+            PROBE_END();
+        }
+
+        PROBE_BEGIN("p7.vm.export_img.ntdll_base_hdr");
+            HMODULE hm = GetModuleHandleW(L"ntdll.dll");
+            MEMORY_BASIC_INFORMATION mbi;
+            memset(&mbi, 0, sizeof(mbi));
+            SIZE_T r = VirtualQuery(hm, &mbi, sizeof(mbi));
+            _ret = (r != 0 && mbi.Type == MEM_IMAGE) ? 1u : 0u;
+            snprintf(_extra, sizeof(_extra), "p=0x%lx ap=0x%lx",
+                     (unsigned long)mbi.Protect, (unsigned long)mbi.AllocationProtect);
+        PROBE_END();
+    }
+}
+
+/* ============================================================================
+ * Pass 7.7: WMI, WinVerifyTrust/CryptQueryObject, NT Namespace, Loader/FLS, Pipe/WinSock
+ * ============================================================================ */
+
+typedef struct _P7_VARIANT {
+    WORD vt;
+    WORD r1, r2, r3;
+    union {
+        LONG lVal;
+        ULONG ulVal;
+        WCHAR *bstrVal;
+        uint64_t ullVal;
+    } u;
+    uint64_t pad;
+} P7_VARIANT;
+
+typedef struct _P7_WT_FILE_INFO {
+    DWORD cbStruct;
+    LPCWSTR pcwszFilePath;
+    HANDLE hFile;
+    GUID *pgKnownSubject;
+} P7_WT_FILE_INFO;
+
+typedef struct _P7_WT_DATA {
+    DWORD cbStruct;
+    LPVOID pPolicyCallbackData;
+    LPVOID pSIPClientData;
+    DWORD dwUIChoice;
+    DWORD fdwRevocationChecks;
+    DWORD dwUnionChoice;
+    P7_WT_FILE_INFO *pFile;
+    DWORD dwStateAction;
+    HANDLE hWVTStateData;
+    WCHAR *pwszURLReference;
+    DWORD dwProvFlags;
+    DWORD dwUIContext;
+    LPVOID pSignatureSettings;
+} P7_WT_DATA;
+
+typedef struct _P7_LDR_DLL_NOTIF_DATA {
+    ULONG Flags;
+    const TT_UNICODE_STRING *FullDllName;
+    const TT_UNICODE_STRING *BaseDllName;
+    PVOID DllBase;
+    ULONG SizeOfImage;
+} P7_LDR_DLL_NOTIF_DATA;
+
+typedef struct _P7_WSANETWORKEVENTS {
+    LONG lNetworkEvents;
+    int iErrorCode[10];
+} P7_WSANETWORKEVENTS;
+
+typedef struct _P7_SOCKADDR_IN {
+    short sin_family;
+    unsigned short sin_port;
+    uint32_t sin_addr;
+    char sin_zero[8];
+} P7_SOCKADDR_IN;
+
+static volatile unsigned g_p7_ldr_loaded = 0;
+static volatile unsigned g_p7_ldr_unloaded = 0;
+
+static VOID NTAPI p7_ldr_notif_cb(ULONG reason, const P7_LDR_DLL_NOTIF_DATA *data, PVOID ctx)
+{
+    (void)data; (void)ctx;
+    if (reason == 1) g_p7_ldr_loaded++;
+    else if (reason == 2) g_p7_ldr_unloaded++;
+}
+
+static volatile unsigned g_p7_fls_seq = 0;
+static volatile unsigned g_p7_fls_cnt = 0;
+
+static VOID WINAPI p7_fls_cb1(PVOID data)
+{
+    g_p7_fls_cnt++;
+    g_p7_fls_seq = (g_p7_fls_seq << 4) | ((unsigned)(uintptr_t)data & 0xFu);
+}
+static VOID WINAPI p7_fls_cb2(PVOID data)
+{
+    g_p7_fls_cnt++;
+    g_p7_fls_seq = (g_p7_fls_seq << 4) | ((unsigned)(uintptr_t)data & 0xFu);
+}
+
+typedef struct _P7_FLS_ARGS {
+    DWORD s1;
+    DWORD s2;
+    BOOL (WINAPI *pSet)(DWORD, PVOID);
+} P7_FLS_ARGS;
+
+static DWORD WINAPI p7_fls_worker(LPVOID arg)
+{
+    P7_FLS_ARGS *a = (P7_FLS_ARGS *)arg;
+    a->pSet(a->s1, (PVOID)(uintptr_t)1u);
+    a->pSet(a->s2, (PVOID)(uintptr_t)2u);
+    return 0;
+}
+
+static int p7_wmi_path_exists(const WCHAR *raw, const WCHAR *windir)
+{
+    if (!raw || !raw[0]) return 0;
+    WCHAR tmp[MAX_PATH * 2];
+    const WCHAR *p = raw;
+    while (*p == L' ') p++;
+    if (*p == L'"') {
+        p++;
+        size_t j = 0;
+        while (*p && *p != L'"' && j + 1 < MAX_PATH * 2) tmp[j++] = *p++;
+        tmp[j] = 0;
+    } else {
+        /* Copy up to .exe/.sys/.dll end or full string */
+        size_t j = 0;
+        while (*p && j + 1 < MAX_PATH * 2) tmp[j++] = *p++;
+        tmp[j] = 0;
+        /* Trim args after .exe / .sys / .dll if space follows */
+        WCHAR *sp = wcschr(tmp, L' ');
+        if (sp && GetFileAttributesW(tmp) == INVALID_FILE_ATTRIBUTES) {
+            *sp = 0;
+        }
+    }
+    WCHAR norm[MAX_PATH * 2];
+    if (_wcsnicmp(tmp, L"\\SystemRoot\\", 12) == 0) {
+        swprintf(norm, MAX_PATH * 2, L"%ls\\%ls", windir, tmp + 12);
+    } else if (_wcsnicmp(tmp, L"\\??\\", 4) == 0) {
+        wcsncpy(norm, tmp + 4, MAX_PATH * 2 - 1);
+        norm[MAX_PATH * 2 - 1] = 0;
+    } else if (_wcsnicmp(tmp, L"system32\\", 9) == 0) {
+        swprintf(norm, MAX_PATH * 2, L"%ls\\%ls", windir, tmp);
+    } else {
+        wcsncpy(norm, tmp, MAX_PATH * 2 - 1);
+        norm[MAX_PATH * 2 - 1] = 0;
+    }
+    return GetFileAttributesW(norm) != INVALID_FILE_ATTRIBUTES ? 1 : 0;
+}
+
+static P7_NOINLINE void probe_pass7_sys_wmi_ns_ldr_net(void)
+{
+    #define P7_VTBL(o) (*(void ***)(o))
+    #define P7_REL(o) do { if (o) { ((ULONG (WINAPI *)(void *))P7_VTBL(o)[2])(o); (o) = NULL; } } while (0)
+
+    WCHAR windir[MAX_PATH];
+    GetWindowsDirectoryW(windir, MAX_PATH);
+
+    /* 1. WMI: Win32_SystemDriver, Win32_Service, Win32_Process + cross-check with NtQuerySystemInformation(5) */
+    {
+        typedef HRESULT (WINAPI *fn_CoInitEx)(LPVOID, DWORD);
+        typedef HRESULT (WINAPI *fn_CoCI)(const GUID *, void *, DWORD, const GUID *, void **);
+        typedef HRESULT (WINAPI *fn_CoSetProxy)(void *, DWORD, DWORD, WCHAR *, DWORD, DWORD, void *, DWORD);
+        typedef WCHAR  *(WINAPI *fn_SysAlloc)(const WCHAR *);
+        typedef void    (WINAPI *fn_SysFree)(WCHAR *);
+        typedef HRESULT (WINAPI *fn_VarClear)(P7_VARIANT *);
+
+        fn_CoInitEx   pCoInit = (fn_CoInitEx)gpa("ole32.dll", "CoInitializeEx");
+        fn_CoCI       pCoCI   = (fn_CoCI)gpa("ole32.dll", "CoCreateInstance");
+        fn_CoSetProxy pCoSetP = (fn_CoSetProxy)gpa("ole32.dll", "CoSetProxyBlanket");
+        fn_SysAlloc   pSysA   = (fn_SysAlloc)gpa("oleaut32.dll", "SysAllocString");
+        fn_SysFree    pSysF   = (fn_SysFree)gpa("oleaut32.dll", "SysFreeString");
+        fn_VarClear   pVarClr = (fn_VarClear)gpa("oleaut32.dll", "VariantClear");
+
+        if (pCoInit) pCoInit(NULL, 0 /*COINIT_MULTITHREADED*/);
+        if (pCoCI && pSysA && pSysF && pVarClr) {
+            static const GUID k_clsid_wbem = { 0x4590f811, 0x1d3a, 0x11d0, {0x89,0x1f,0x00,0xaa,0x00,0x4b,0x2e,0x24} };
+            static const GUID k_iid_wbem   = { 0xdc12a687, 0x737f, 0x11cf, {0x88,0x4d,0x00,0xaa,0x00,0x4b,0x2e,0x24} };
+            typedef HRESULT (WINAPI *fn_ConnSrv)(void *, WCHAR *, WCHAR *, WCHAR *, WCHAR *, LONG, WCHAR *, void *, void **);
+            typedef HRESULT (WINAPI *fn_ExecQ)(void *, WCHAR *, WCHAR *, LONG, void *, void **);
+            typedef HRESULT (WINAPI *fn_EnumNext)(void *, LONG, ULONG, void **, ULONG *);
+            typedef HRESULT (WINAPI *fn_ObjGet)(void *, LPCWSTR, LONG, P7_VARIANT *, LONG *, LONG *);
+
+            void *loc = NULL;
+            void * volatile svc = NULL;
+            if (SUCCEEDED(pCoCI(&k_clsid_wbem, NULL, 1, &k_iid_wbem, &loc)) && loc) {
+                WCHAR *ns = pSysA(L"ROOT\\CIMV2");
+                PROBE_BEGIN("p7.sys.wmi.connect_cimv2");
+                    void *s = NULL;
+                    _ret = (uint32_t)((fn_ConnSrv)P7_VTBL(loc)[3])(loc, ns, NULL, NULL, NULL, 0, NULL, NULL, &s);
+                    svc = s;
+                PROBE_END();
+                if (ns) pSysF(ns);
+                P7_REL(loc);
+            }
+
+            if (svc) {
+                if (pCoSetP) pCoSetP(svc, 10 /*WINNT*/, 0, NULL, 3 /*CALL*/, 3 /*IMPERSONATE*/, NULL, 0);
+                WCHAR *wql = pSysA(L"WQL");
+
+                /* Win32_SystemDriver */
+                PROBE_BEGIN("p7.sys.wmi.Win32_SystemDriver");
+                    WCHAR *q = pSysA(L"SELECT Name, State, PathName FROM Win32_SystemDriver");
+                    void *en = NULL;
+                    HRESULT hr = ((fn_ExecQ)P7_VTBL(svc)[20])(svc, wql, q, 0x30 /*FWD|RET_IMM*/, NULL, &en);
+                    int rows = 0, running = 0, run_exist = 0;
+                    if (SUCCEEDED(hr) && en) {
+                        for (int k = 0; k < 40; k++) {
+                            void *obj = NULL; ULONG got = 0;
+                            HRESULT hn = ((fn_EnumNext)P7_VTBL(en)[4])(en, 5000, 1, &obj, &got);
+                            if (hn != 0 || got == 0 || !obj) break;
+                            rows++;
+                            P7_VARIANT vs, vp;
+                            memset(&vs, 0, sizeof(vs)); memset(&vp, 0, sizeof(vp));
+                            ((fn_ObjGet)P7_VTBL(obj)[4])(obj, L"State", 0, &vs, NULL, NULL);
+                            ((fn_ObjGet)P7_VTBL(obj)[4])(obj, L"PathName", 0, &vp, NULL, NULL);
+                            if (vs.vt == 8 && vs.u.bstrVal && _wcsicmp(vs.u.bstrVal, L"Running") == 0) {
+                                running++;
+                                if (vp.vt == 8 && vp.u.bstrVal && p7_wmi_path_exists(vp.u.bstrVal, windir))
+                                    run_exist++;
+                            }
+                            pVarClr(&vs); pVarClr(&vp);
+                            P7_REL(obj);
+                        }
+                        P7_REL(en);
+                    }
+                    if (q) pSysF(q);
+                    _ret = (uint32_t)hr;
+                    snprintf(_extra, sizeof(_extra), "rows=%d run=%d exist=%d",
+                             rows > 0 ? 1 : 0, running > 0 ? 1 : 0, run_exist > 0 ? 1 : 0);
+                PROBE_END();
+
+                /* Win32_Service */
+                PROBE_BEGIN("p7.sys.wmi.Win32_Service");
+                    WCHAR *q = pSysA(L"SELECT Name, State, PathName FROM Win32_Service");
+                    void *en = NULL;
+                    HRESULT hr = ((fn_ExecQ)P7_VTBL(svc)[20])(svc, wql, q, 0x30, NULL, &en);
+                    int rows = 0, running = 0, run_exist = 0;
+                    if (SUCCEEDED(hr) && en) {
+                        for (int k = 0; k < 60; k++) {
+                            void *obj = NULL; ULONG got = 0;
+                            HRESULT hn = ((fn_EnumNext)P7_VTBL(en)[4])(en, 5000, 1, &obj, &got);
+                            if (hn != 0 || got == 0 || !obj) break;
+                            rows++;
+                            P7_VARIANT vs, vp;
+                            memset(&vs, 0, sizeof(vs)); memset(&vp, 0, sizeof(vp));
+                            ((fn_ObjGet)P7_VTBL(obj)[4])(obj, L"State", 0, &vs, NULL, NULL);
+                            ((fn_ObjGet)P7_VTBL(obj)[4])(obj, L"PathName", 0, &vp, NULL, NULL);
+                            if (vs.vt == 8 && vs.u.bstrVal && _wcsicmp(vs.u.bstrVal, L"Running") == 0) {
+                                running++;
+                                if (vp.vt == 8 && vp.u.bstrVal && p7_wmi_path_exists(vp.u.bstrVal, windir))
+                                    run_exist++;
+                            }
+                            pVarClr(&vs); pVarClr(&vp);
+                            P7_REL(obj);
+                        }
+                        P7_REL(en);
+                    }
+                    if (q) pSysF(q);
+                    _ret = (uint32_t)hr;
+                    snprintf(_extra, sizeof(_extra), "rows=%d run=%d exist=%d",
+                             rows > 0 ? 1 : 0, running > 0 ? 1 : 0, run_exist > 0 ? 1 : 0);
+                PROBE_END();
+
+                /* Win32_Process: locate our own PID, verify ExecutablePath is a valid MZ PE */
+                PROBE_BEGIN("p7.sys.wmi.Win32_Process.self_pe");
+                    WCHAR qbuf[128];
+                    swprintf(qbuf, 128, L"SELECT ProcessId, Name, ExecutablePath FROM Win32_Process WHERE ProcessId = %lu",
+                             (unsigned long)GetCurrentProcessId());
+                    WCHAR *q = pSysA(qbuf);
+                    void *en = NULL;
+                    HRESULT hr = ((fn_ExecQ)P7_VTBL(svc)[20])(svc, wql, q, 0x30, NULL, &en);
+                    int found = 0, path_ok = 0, mz_ok = 0;
+                    if (SUCCEEDED(hr) && en) {
+                        void *obj = NULL; ULONG got = 0;
+                        if (((fn_EnumNext)P7_VTBL(en)[4])(en, 5000, 1, &obj, &got) == 0 && got == 1 && obj) {
+                            found = 1;
+                            P7_VARIANT vp;
+                            memset(&vp, 0, sizeof(vp));
+                            ((fn_ObjGet)P7_VTBL(obj)[4])(obj, L"ExecutablePath", 0, &vp, NULL, NULL);
+                            if (vp.vt == 8 && vp.u.bstrVal && vp.u.bstrVal[0]) {
+                                HANDLE hf = CreateFileW(vp.u.bstrVal, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                                if (hf != INVALID_HANDLE_VALUE) {
+                                    path_ok = 1;
+                                    char hdr[2] = { 0, 0 };
+                                    DWORD rd = 0;
+                                    if (ReadFile(hf, hdr, 2, &rd, NULL) && rd == 2 && hdr[0] == 'M' && hdr[1] == 'Z')
+                                        mz_ok = 1;
+                                    CloseHandle(hf);
+                                }
+                            }
+                            pVarClr(&vp);
+                            P7_REL(obj);
+                        }
+                        P7_REL(en);
+                    }
+                    if (q) pSysF(q);
+                    _ret = (uint32_t)hr;
+                    snprintf(_extra, sizeof(_extra), "found=%d path=%d mz=%d", found, path_ok, mz_ok);
+                PROBE_END();
+
+                if (wql) pSysF(wql);
+                void *s = svc; P7_REL(s); svc = NULL;
+            }
+        }
+    }
+
+    /* Cross-check our own PID in NtQuerySystemInformation(5) SystemProcessInformation */
+    {
+        typedef NTSTATUS (NTAPI *fn_QSI)(ULONG, PVOID, ULONG, PULONG);
+        fn_QSI pQSI = (fn_QSI)gpa("ntdll.dll", "NtQuerySystemInformation");
+        if (pQSI) {
+            PROBE_BEGIN("p7.sys.qsi5.self_pid_present");
+                ULONG sz = 256 * 1024;
+                unsigned char *buf = NULL;
+                NTSTATUS st = (NTSTATUS)0xC0000004u;
+                for (int tries = 0; tries < 5; tries++) {
+                    buf = (unsigned char *)malloc(sz);
+                    if (!buf) break;
+                    ULONG rl = 0;
+                    st = pQSI(5, buf, sz, &rl);
+                    if (st == 0) break;
+                    free(buf); buf = NULL;
+                    if ((uint32_t)st != 0xC0000004u) break;
+                    sz = (rl > sz) ? (rl + 65536) : (sz * 2);
+                }
+                int found = 0;
+                if (st == 0 && buf) {
+                    uintptr_t my_pid = (uintptr_t)GetCurrentProcessId();
+                    size_t off = 0;
+                    /* UniqueProcessId is at offset 0x50 on x64, 0x44 on x86 */
+                    size_t pid_off = (sizeof(void *) == 8) ? 0x50u : 0x44u;
+                    for (int guard = 0; guard < 10000; guard++) {
+                        ULONG next = 0;
+                        uintptr_t pid = 0;
+                        memcpy(&next, buf + off, 4);
+                        memcpy(&pid, buf + off + pid_off, sizeof(pid));
+                        if (pid == my_pid) { found = 1; break; }
+                        if (next == 0) break;
+                        off += next;
+                    }
+                    free(buf);
+                }
+                _ret = (uint32_t)st;
+                snprintf(_extra, sizeof(_extra), "found=%d", found);
+            PROBE_END();
+        }
+    }
+
+    /* 2. WinVerifyTrust & CryptQueryObject on ntdll.dll, kernel32.dll, missing, unsigned temp file */
+    {
+        typedef LONG (WINAPI *fn_WVT)(HWND, GUID *, LPVOID);
+        typedef BOOL (WINAPI *fn_CQO)(DWORD, const void *, DWORD, DWORD, DWORD, DWORD *, DWORD *, DWORD *, HANDLE *, HANDLE *, const void **);
+        typedef BOOL (WINAPI *fn_CertCloseStore)(HANDLE, DWORD);
+        typedef BOOL (WINAPI *fn_CryptMsgClose)(HANDLE);
+
+        fn_WVT            pWVT  = (fn_WVT)gpa("wintrust.dll", "WinVerifyTrust");
+        fn_CQO            pCQO  = (fn_CQO)gpa("crypt32.dll", "CryptQueryObject");
+        fn_CertCloseStore pCCS  = (fn_CertCloseStore)gpa("crypt32.dll", "CertCloseStore");
+        fn_CryptMsgClose  pCMC  = (fn_CryptMsgClose)gpa("crypt32.dll", "CryptMsgClose");
+
+        WCHAR p_ntdll[MAX_PATH], p_k32[MAX_PATH];
+        swprintf(p_ntdll, MAX_PATH, L"%ls\\System32\\ntdll.dll", windir);
+        swprintf(p_k32,   MAX_PATH, L"%ls\\System32\\kernel32.dll", windir);
+        static const WCHAR p_miss[] = L"C:\\__no_such_p7_file__.dll";
+
+        struct { const char *tag; const WCHAR *path; } files[4] = {
+            { "ntdll",    p_ntdll },
+            { "kernel32", p_k32 },
+            { "missing",  p_miss },
+            { "unsigned", g_tmp_file },
+        };
+
+        if (pWVT) {
+            GUID act = { 0x00aac56b, 0xcd44, 0x11d0, {0x8c,0xc2,0x00,0xc0,0x4f,0xc2,0x95,0xee} };
+            for (volatile int i = 0; i < 4; i++) {
+                char id[64];
+                snprintf(id, sizeof(id), "p7.sys.wvt.%s", files[i].tag);
+                PROBE_BEGIN(id);
+                    P7_WT_FILE_INFO fi;
+                    memset(&fi, 0, sizeof(fi));
+                    fi.cbStruct = sizeof(fi);
+                    fi.pcwszFilePath = files[i].path;
+                    P7_WT_DATA wd;
+                    memset(&wd, 0, sizeof(wd));
+                    wd.cbStruct = sizeof(wd);
+                    wd.dwUIChoice = 2; /* WTD_UI_NONE */
+                    wd.fdwRevocationChecks = 0; /* WTD_REVOKE_NONE */
+                    wd.dwUnionChoice = 1; /* WTD_CHOICE_FILE */
+                    wd.pFile = &fi;
+                    wd.dwStateAction = 0; /* WTD_STATEACTION_IGNORE */
+                    wd.dwProvFlags = 0x1000u; /* WTD_CACHE_ONLY_URL_RETRIEVAL */
+                    _ret = (uint32_t)pWVT(INVALID_HANDLE_VALUE, &act, &wd);
+                PROBE_END();
+            }
+        }
+
+        if (pCQO) {
+            for (volatile int i = 0; i < 4; i++) {
+                char id[64];
+                snprintf(id, sizeof(id), "p7.sys.cqo.%s", files[i].tag);
+                PROBE_BEGIN(id);
+                    DWORD enc = 0, content = 0, fmt = 0;
+                    HANDLE hStore = NULL, hMsg = NULL;
+                    BOOL ok = pCQO(1 /*CERT_QUERY_OBJECT_FILE*/, files[i].path,
+                                   0x3FFFu /*ALL*/, 0xEu /*ALL*/, 0,
+                                   &enc, &content, &fmt, &hStore, &hMsg, NULL);
+                    _ret = ok ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "c=%lu f=%lu", (unsigned long)content, (unsigned long)fmt);
+                    if (hStore && pCCS) pCCS(hStore, 0);
+                    if (hMsg && pCMC) pCMC(hMsg);
+                PROBE_END();
+            }
+        }
+    }
+
+    /* 3. NT Object Namespace & Path APIs */
+    {
+        typedef NTSTATUS (NTAPI *fn_OpenDir)(PHANDLE, ACCESS_MASK, TT_OBJECT_ATTRIBUTES *);
+        typedef NTSTATUS (NTAPI *fn_QueryDir)(HANDLE, PVOID, ULONG, BOOLEAN, BOOLEAN, PULONG, PULONG);
+        typedef NTSTATUS (NTAPI *fn_OpenSym)(PHANDLE, ACCESS_MASK, TT_OBJECT_ATTRIBUTES *);
+        typedef NTSTATUS (NTAPI *fn_QuerySym)(HANDLE, TT_UNICODE_STRING *, PULONG);
+        typedef DWORD (WINAPI *fn_GetFinalPathW)(HANDLE, LPWSTR, DWORD, DWORD);
+
+        fn_OpenDir       pOpenDir  = (fn_OpenDir)gpa("ntdll.dll", "NtOpenDirectoryObject");
+        fn_QueryDir      pQueryDir = (fn_QueryDir)gpa("ntdll.dll", "NtQueryDirectoryObject");
+        fn_OpenSym       pOpenSym  = (fn_OpenSym)gpa("ntdll.dll", "NtOpenSymbolicLinkObject");
+        fn_QuerySym      pQuerySym = (fn_QuerySym)gpa("ntdll.dll", "NtQuerySymbolicLinkObject");
+        fn_GetFinalPathW pFinalW   = (fn_GetFinalPathW)gpa("kernel32.dll", "GetFinalPathNameByHandleW");
+
+        if (pOpenDir && pQueryDir) {
+            /* Create a named event so \BaseNamedObjects is guaranteed non-empty */
+            WCHAR nev[64];
+            swprintf(nev, 64, L"tt_p7_ns_ev_%lu", (unsigned long)GetCurrentProcessId());
+            HANDLE hNev = CreateEventW(NULL, FALSE, FALSE, nev);
+
+            static const struct { const char *tag; const WCHAR *path; } dirs[] = {
+                { "BaseNamedObjects", L"\\BaseNamedObjects" },
+                { "DosDevices",       L"\\??" },
+                { "missing",          L"\\__NoSuchDir_P7__" },
+            };
+            for (volatile size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+                char id[64];
+                snprintf(id, sizeof(id), "p7.ns.opendir.%s", dirs[i].tag);
+                HANDLE volatile hd = NULL;
+                PROBE_BEGIN(id);
+                    TT_UNICODE_STRING us;
+                    us.Buffer = (PWSTR)dirs[i].path;
+                    us.Length = (USHORT)(wcslen(dirs[i].path) * sizeof(WCHAR));
+                    us.MaximumLength = (USHORT)(us.Length + sizeof(WCHAR));
+                    TT_OBJECT_ATTRIBUTES oa;
+                    memset(&oa, 0, sizeof(oa));
+                    oa.Length = sizeof(oa);
+                    oa.ObjectName = &us;
+                    oa.Attributes = 0x40u; /* OBJ_CASE_INSENSITIVE */
+                    HANDLE h = NULL;
+                    _ret = (uint32_t)pOpenDir(&h, 0x0001u /*DIRECTORY_QUERY*/, &oa);
+                    hd = h;
+                PROBE_END();
+
+                if (hd) {
+                    snprintf(id, sizeof(id), "p7.ns.querydir.%s.single", dirs[i].tag);
+                    PROBE_BEGIN(id);
+                        unsigned char qbuf[1024];
+                        ULONG ctx = 0, rl = 0;
+                        NTSTATUS st = pQueryDir(hd, qbuf, sizeof(qbuf), TRUE, TRUE, &ctx, &rl);
+                        _ret = (uint32_t)st;
+                        snprintf(_extra, sizeof(_extra), "rl_gt0=%d", rl > 0 ? 1 : 0);
+                    PROBE_END();
+
+                    snprintf(id, sizeof(id), "p7.ns.querydir.%s.small", dirs[i].tag);
+                    PROBE_BEGIN(id);
+                        unsigned char qbuf[4];
+                        ULONG ctx = 0, rl = 0;
+                        _ret = (uint32_t)pQueryDir(hd, qbuf, 4, TRUE, TRUE, &ctx, &rl);
+                    PROBE_END();
+
+                    CloseHandle(hd);
+                }
+            }
+            PROBE_BEGIN("p7.ns.querydir.bogus_handle");
+                unsigned char qbuf[256];
+                ULONG ctx = 0, rl = 0;
+                _ret = (uint32_t)pQueryDir(g_bogus_h, qbuf, sizeof(qbuf), TRUE, TRUE, &ctx, &rl);
+            PROBE_END();
+
+            if (hNev) CloseHandle(hNev);
+        }
+
+        if (pOpenSym && pQuerySym) {
+            HANDLE volatile hs = NULL;
+            PROBE_BEGIN("p7.ns.opensym.C_drive");
+                static const WCHAR p[] = L"\\??\\C:";
+                TT_UNICODE_STRING us = { (USHORT)(6 * sizeof(WCHAR)), (USHORT)(7 * sizeof(WCHAR)), (PWSTR)p };
+                TT_OBJECT_ATTRIBUTES oa;
+                memset(&oa, 0, sizeof(oa));
+                oa.Length = sizeof(oa);
+                oa.ObjectName = &us;
+                oa.Attributes = 0x40u;
+                HANDLE h = NULL;
+                _ret = (uint32_t)pOpenSym(&h, 0x0001u /*SYMBOLIC_LINK_QUERY*/, &oa);
+                hs = h;
+            PROBE_END();
+
+            if (hs) {
+                PROBE_BEGIN("p7.ns.querysym.C_drive.valid");
+                    WCHAR tbuf[256];
+                    TT_UNICODE_STRING tgt = { 0, sizeof(tbuf), tbuf };
+                    ULONG rl = 0;
+                    NTSTATUS st = pQuerySym(hs, &tgt, &rl);
+                    _ret = (uint32_t)st;
+                    int has_dev = (st == 0 && tgt.Length >= 16 && _wcsnicmp(tbuf, L"\\Device\\", 8) == 0) ? 1 : 0;
+                    snprintf(_extra, sizeof(_extra), "dev=%d rl_gt0=%d", has_dev, rl > 0 ? 1 : 0);
+                PROBE_END();
+
+                PROBE_BEGIN("p7.ns.querysym.C_drive.small");
+                    WCHAR tbuf[2];
+                    TT_UNICODE_STRING tgt = { 0, sizeof(tbuf), tbuf };
+                    ULONG rl = 0;
+                    NTSTATUS st = pQuerySym(hs, &tgt, &rl);
+                    _ret = (uint32_t)st;
+                    snprintf(_extra, sizeof(_extra), "rl_gt0=%d", rl > 0 ? 1 : 0);
+                PROBE_END();
+
+                CloseHandle(hs);
+            }
+
+            PROBE_BEGIN("p7.ns.opensym.missing");
+                static const WCHAR p[] = L"\\??\\__NoSymP7__:";
+                TT_UNICODE_STRING us = { (USHORT)(wcslen(p) * sizeof(WCHAR)), (USHORT)((wcslen(p) + 1) * sizeof(WCHAR)), (PWSTR)p };
+                TT_OBJECT_ATTRIBUTES oa;
+                memset(&oa, 0, sizeof(oa));
+                oa.Length = sizeof(oa);
+                oa.ObjectName = &us;
+                oa.Attributes = 0x40u;
+                HANDLE h = NULL;
+                _ret = (uint32_t)pOpenSym(&h, 0x0001u, &oa);
+                if (h) CloseHandle(h);
+            PROBE_END();
+        }
+
+        /* QueryDosDeviceW */
+        PROBE_BEGIN("p7.ns.querydosdev.C_valid");
+            WCHAR dbuf[512];
+            DWORD n = QueryDosDeviceW(L"C:", dbuf, 512);
+            _ret = n > 0 ? 1u : 0u;
+            int has_dev = (n > 8 && _wcsnicmp(dbuf, L"\\Device\\", 8) == 0) ? 1 : 0;
+            snprintf(_extra, sizeof(_extra), "dev=%d", has_dev);
+        PROBE_END();
+
+        PROBE_BEGIN("p7.ns.querydosdev.C_small");
+            WCHAR dbuf[2];
+            _ret = QueryDosDeviceW(L"C:", dbuf, 2);
+        PROBE_END();
+
+        PROBE_BEGIN("p7.ns.querydosdev.missing");
+            WCHAR dbuf[256];
+            _ret = QueryDosDeviceW(L"__NoDevP7__:", dbuf, 256);
+        PROBE_END();
+
+        /* GetFinalPathNameByHandleW */
+        if (pFinalW) {
+            HANDLE hf = CreateFileW(g_tmp_file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hf != INVALID_HANDLE_VALUE) {
+                PROBE_BEGIN("p7.ns.finalpath.dos");
+                    WCHAR fp[MAX_PATH * 2];
+                    DWORD n = pFinalW(hf, fp, MAX_PATH * 2, 0 /*VOLUME_NAME_DOS*/);
+                    _ret = n > 0 ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "pfx=%d", (n >= 4 && wcsncmp(fp, L"\\\\?\\", 4) == 0) ? 1 : 0);
+                PROBE_END();
+
+                PROBE_BEGIN("p7.ns.finalpath.nt");
+                    WCHAR fp[MAX_PATH * 2];
+                    DWORD n = pFinalW(hf, fp, MAX_PATH * 2, 2 /*VOLUME_NAME_NT*/);
+                    _ret = n > 0 ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "pfx=%d", (n >= 8 && _wcsnicmp(fp, L"\\Device\\", 8) == 0) ? 1 : 0);
+                PROBE_END();
+
+                PROBE_BEGIN("p7.ns.finalpath.guid");
+                    WCHAR fp[MAX_PATH * 2];
+                    DWORD n = pFinalW(hf, fp, MAX_PATH * 2, 1 /*VOLUME_NAME_GUID*/);
+                    _ret = n > 0 ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "pfx=%d", (n >= 11 && _wcsnicmp(fp, L"\\\\?\\Volume{", 11) == 0) ? 1 : 0);
+                PROBE_END();
+
+                PROBE_BEGIN("p7.ns.finalpath.none");
+                    WCHAR fp[MAX_PATH * 2];
+                    DWORD n = pFinalW(hf, fp, MAX_PATH * 2, 4 /*VOLUME_NAME_NONE*/);
+                    _ret = n > 0 ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "pfx=%d", (n >= 1 && fp[0] == L'\\') ? 1 : 0);
+                PROBE_END();
+
+                PROBE_BEGIN("p7.ns.finalpath.small_buf");
+                    WCHAR fp[2];
+                    DWORD n = pFinalW(hf, fp, 2, 0);
+                    _ret = n > 2 ? 1u : 0u;
+                PROBE_END();
+
+                CloseHandle(hf);
+            }
+            PROBE_BEGIN("p7.ns.finalpath.bogus_handle");
+                WCHAR fp[MAX_PATH];
+                _ret = pFinalW(g_bogus_h, fp, MAX_PATH, 0);
+            PROBE_END();
+        }
+    }
+
+    /* 4. Loader / PEB / TLS / FLS */
+    {
+        typedef NTSTATUS (NTAPI *fn_LdrFindEntry)(PVOID, PVOID *);
+        typedef NTSTATUS (NTAPI *fn_LdrRegNotif)(ULONG, VOID (NTAPI *)(ULONG, const P7_LDR_DLL_NOTIF_DATA *, PVOID), PVOID, PVOID *);
+        typedef NTSTATUS (NTAPI *fn_LdrUnregNotif)(PVOID);
+        typedef PVOID    (NTAPI *fn_RtlPcToFileHeader)(PVOID, PVOID *);
+        typedef DWORD    (WINAPI *fn_FlsAlloc)(PFLS_CALLBACK_FUNCTION);
+        typedef BOOL     (WINAPI *fn_FlsSetValue)(DWORD, PVOID);
+        typedef PVOID    (WINAPI *fn_FlsGetValue)(DWORD);
+        typedef BOOL     (WINAPI *fn_FlsFree)(DWORD);
+
+        fn_LdrFindEntry      pLdrFind   = (fn_LdrFindEntry)gpa("ntdll.dll", "LdrFindEntryForAddress");
+        fn_LdrRegNotif       pLdrReg    = (fn_LdrRegNotif)gpa("ntdll.dll", "LdrRegisterDllNotification");
+        fn_LdrUnregNotif     pLdrUnreg  = (fn_LdrUnregNotif)gpa("ntdll.dll", "LdrUnregisterDllNotification");
+        fn_RtlPcToFileHeader pPcToHdr   = (fn_RtlPcToFileHeader)gpa("ntdll.dll", "RtlPcToFileHeader");
+        fn_FlsAlloc          pFlsAlloc  = (fn_FlsAlloc)gpa("kernel32.dll", "FlsAlloc");
+        fn_FlsSetValue       pFlsSet    = (fn_FlsSetValue)gpa("kernel32.dll", "FlsSetValue");
+        fn_FlsGetValue       pFlsGet    = (fn_FlsGetValue)gpa("kernel32.dll", "FlsGetValue");
+        fn_FlsFree           pFlsFree   = (fn_FlsFree)gpa("kernel32.dll", "FlsFree");
+
+        if (pLdrFind) {
+            PROBE_BEGIN("p7.ldr.find_entry.ntdll");
+                PVOID ent = NULL;
+                _ret = (uint32_t)pLdrFind(GetModuleHandleW(L"ntdll.dll"), &ent);
+                snprintf(_extra, sizeof(_extra), "nz=%d", ent != NULL ? 1 : 0);
+            PROBE_END();
+
+            PROBE_BEGIN("p7.ldr.find_entry.invalid_addr");
+                PVOID ent = (PVOID)(uintptr_t)1u;
+                _ret = (uint32_t)pLdrFind((PVOID)(uintptr_t)0x1234u, &ent);
+            PROBE_END();
+        }
+
+        if (pLdrReg && pLdrUnreg) {
+            PROBE_BEGIN("p7.ldr.notif.load_unload_dll");
+                PVOID cookie = NULL;
+                g_p7_ldr_loaded = 0; g_p7_ldr_unloaded = 0;
+                NTSTATUS st1 = pLdrReg(0, p7_ldr_notif_cb, NULL, &cookie);
+                HMODULE hm = LoadLibraryW(L"lz32.dll");
+                if (hm) FreeLibrary(hm);
+                NTSTATUS st2 = cookie ? pLdrUnreg(cookie) : (NTSTATUS)0xFFFFFFFFu;
+                _ret = (uint32_t)st1;
+                snprintf(_extra, sizeof(_extra), "ld=%d ul=%d unreg=0x%lx",
+                         g_p7_ldr_loaded > 0 ? 1 : 0, g_p7_ldr_unloaded > 0 ? 1 : 0,
+                         (unsigned long)(uint32_t)st2);
+            PROBE_END();
+
+            PROBE_BEGIN("p7.ldr.notif.bad_flags");
+                PVOID cookie = NULL;
+                _ret = (uint32_t)pLdrReg(1, p7_ldr_notif_cb, NULL, &cookie);
+                if (cookie) pLdrUnreg(cookie);
+            PROBE_END();
+
+            PROBE_BEGIN("p7.ldr.notif.null_cookie");
+                _ret = (uint32_t)pLdrReg(0, p7_ldr_notif_cb, NULL, NULL);
+            PROBE_END();
+
+            PROBE_BEGIN("p7.ldr.notif.unreg_null");
+                _ret = (uint32_t)pLdrUnreg(NULL);
+            PROBE_END();
+        }
+
+        PROBE_BEGIN("p7.ldr.getmodex.from_addr_self");
+            HMODULE hm = NULL;
+            BOOL ok = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                         (LPCWSTR)(uintptr_t)gpa, &hm);
+            _ret = ok ? 1u : 0u;
+            snprintf(_extra, sizeof(_extra), "eq=%d", hm == GetModuleHandleW(NULL) ? 1 : 0);
+        PROBE_END();
+
+        PROBE_BEGIN("p7.ldr.getmodex.from_addr_invalid");
+            HMODULE hm = (HMODULE)(uintptr_t)1u;
+            _ret = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                      (LPCWSTR)(uintptr_t)0x1234u, &hm) ? 1u : 0u;
+        PROBE_END();
+
+        if (pPcToHdr) {
+            PROBE_BEGIN("p7.ldr.pctofilehdr.self");
+                PVOID base = NULL;
+                PVOID r = pPcToHdr((PVOID)(uintptr_t)gpa, &base);
+                HMODULE self = GetModuleHandleW(NULL);
+                _ret = (r == self && base == self) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p7.ldr.pctofilehdr.invalid");
+                PVOID base = (PVOID)(uintptr_t)1u;
+                PVOID r = pPcToHdr((PVOID)(uintptr_t)0x1234u, &base);
+                _ret = (r == NULL && base == NULL) ? 1u : 0u;
+            PROBE_END();
+        }
+
+        /* FLS destructor ordering on thread exit & FlsFree */
+        if (pFlsAlloc && pFlsSet && pFlsGet && pFlsFree) {
+            PROBE_BEGIN("p7.ldr.fls.thread_exit_destructor_order");
+                g_p7_fls_cnt = 0; g_p7_fls_seq = 0;
+                DWORD s1 = pFlsAlloc(p7_fls_cb1);
+                DWORD s2 = pFlsAlloc(p7_fls_cb2);
+                if (s1 != FLS_OUT_OF_INDEXES && s2 != FLS_OUT_OF_INDEXES) {
+                    P7_FLS_ARGS fa = { s1, s2, pFlsSet };
+                    HANDLE ht = CreateThread(NULL, 0, p7_fls_worker, &fa, 0, NULL);
+                    if (ht) {
+                        WaitForSingleObject(ht, 3000);
+                        CloseHandle(ht);
+                    }
+                    unsigned exit_cnt = g_p7_fls_cnt;
+                    unsigned exit_seq = g_p7_fls_seq;
+                    /* Set on current thread, then FlsFree should invoke callback */
+                    g_p7_fls_cnt = 0; g_p7_fls_seq = 0;
+                    pFlsSet(s1, (PVOID)(uintptr_t)3u);
+                    pFlsFree(s1);
+                    pFlsFree(s2);
+                    _ret = (exit_cnt == 2) ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "ec=%u eseq=0x%x fc=%u fseq=0x%x",
+                             exit_cnt, exit_seq, g_p7_fls_cnt, g_p7_fls_seq);
+                }
+            PROBE_END();
+        }
+
+        PROBE_BEGIN("p7.ldr.tls.get_valid_sets_gle0");
+            DWORD idx = TlsAlloc();
+            if (idx != TLS_OUT_OF_INDEXES) {
+                TlsSetValue(idx, (LPVOID)(uintptr_t)0xABCDu);
+                SetLastError(GLE_SENTINEL);
+                LPVOID v = TlsGetValue(idx);
+                _ret = (v == (LPVOID)(uintptr_t)0xABCDu) ? 1u : 0u;
+                TlsFree(idx);
+            }
+        PROBE_END();
+
+        PROBE_BEGIN("p7.ldr.tls.get_invalid_index");
+            _ret = (TlsGetValue(0xFFFFu) == NULL) ? 0u : 1u;
+        PROBE_END();
+    }
+
+    /* 5. Named Pipe (PeekNamedPipe, GetNamedPipeClient/ServerProcessId) & WinSock AFD */
+    {
+        typedef BOOL (WINAPI *fn_GetPipePid)(HANDLE, PULONG);
+        fn_GetPipePid pCliPid = (fn_GetPipePid)gpa("kernel32.dll", "GetNamedPipeClientProcessId");
+        fn_GetPipePid pSrvPid = (fn_GetPipePid)gpa("kernel32.dll", "GetNamedPipeServerProcessId");
+
+        /* Message-mode pipe + PeekNamedPipe + Client/Server PID */
+        WCHAR mpname[128];
+        swprintf(mpname, 128, L"\\\\.\\pipe\\tt_p7_msg_%lu", (unsigned long)GetCurrentProcessId());
+        HANDLE volatile hMS = CreateNamedPipeW(mpname, PIPE_ACCESS_DUPLEX,
+                                      PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                                      2, 4096, 4096, 0, NULL);
+        HANDLE volatile hMC = INVALID_HANDLE_VALUE;
+        if (hMS != INVALID_HANDLE_VALUE) {
+            hMC = CreateFileW(mpname, GENERIC_READ | GENERIC_WRITE, 0, NULL,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        }
+        if (hMS != INVALID_HANDLE_VALUE && hMC != INVALID_HANDLE_VALUE) {
+            PROBE_BEGIN("p7.net.pipe.peek_empty");
+                char b[16]; DWORD rd = 99, av = 99, lf = 99;
+                _ret = PeekNamedPipe(hMS, b, sizeof(b), &rd, &av, &lf) ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "rd=%lu av=%lu lf=%lu",
+                         (unsigned long)rd, (unsigned long)av, (unsigned long)lf);
+            PROBE_END();
+
+            PROBE_BEGIN("p7.net.pipe.peek_msg_partial");
+                DWORD nw = 0;
+                WriteFile(hMC, "0123456789", 10, &nw, NULL);
+                char b[4]; DWORD rd = 0, av = 0, lf = 0;
+                BOOL ok1 = PeekNamedPipe(hMS, b, 4, &rd, &av, &lf);
+                /* Second peek must still see all 10 bytes (not consumed) */
+                DWORD rd2 = 0, av2 = 0, lf2 = 0;
+                BOOL ok2 = PeekNamedPipe(hMS, b, 4, &rd2, &av2, &lf2);
+                _ret = (ok1 && ok2) ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "rd=%lu av=%lu lf=%lu av2=%lu",
+                         (unsigned long)rd, (unsigned long)av, (unsigned long)lf, (unsigned long)av2);
+            PROBE_END();
+
+            if (pCliPid && pSrvPid) {
+                ULONG my_pid = GetCurrentProcessId();
+                PROBE_BEGIN("p7.net.pipe.client_pid");
+                    ULONG pid = 0;
+                    _ret = pCliPid(hMS, &pid) ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "eq=%d", pid == my_pid ? 1 : 0);
+                PROBE_END();
+
+                PROBE_BEGIN("p7.net.pipe.server_pid");
+                    ULONG pid = 0;
+                    _ret = pSrvPid(hMC, &pid) ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "eq=%d", pid == my_pid ? 1 : 0);
+                PROBE_END();
+
+                PROBE_BEGIN("p7.net.pipe.client_pid_bogus");
+                    ULONG pid = 0;
+                    _ret = pCliPid(g_bogus_h, &pid) ? 1u : 0u;
+                PROBE_END();
+            }
+
+            /* Drain message, close client, test broken pipe PeekNamedPipe */
+            {
+                char drain[16]; DWORD dr = 0;
+                ReadFile(hMS, drain, sizeof(drain), &dr, NULL);
+            }
+            CloseHandle(hMC); hMC = INVALID_HANDLE_VALUE;
+
+            PROBE_BEGIN("p7.net.pipe.peek_broken");
+                char b[16]; DWORD rd = 0, av = 0, lf = 0;
+                _ret = PeekNamedPipe(hMS, b, sizeof(b), &rd, &av, &lf) ? 1u : 0u;
+            PROBE_END();
+        }
+        if (hMC != INVALID_HANDLE_VALUE) CloseHandle(hMC);
+        if (hMS != INVALID_HANDLE_VALUE) CloseHandle(hMS);
+
+        PROBE_BEGIN("p7.net.pipe.peek_bogus");
+            DWORD av = 0;
+            _ret = PeekNamedPipe(g_bogus_h, NULL, 0, NULL, &av, NULL) ? 1u : 0u;
+        PROBE_END();
+
+        /* WinSock AFD: WSAIoctl(SIO_GET_EXTENSION_FUNCTION_POINTER) + WSAEventSelect + WSAEnumNetworkEvents */
+        typedef int (WINAPI *fn_WSAStartup)(WORD, void *);
+        typedef int (WINAPI *fn_WSACleanup)(void);
+        typedef int (WINAPI *fn_WSAGLE)(void);
+        typedef uintptr_t (WINAPI *fn_socket)(int, int, int);
+        typedef int (WINAPI *fn_closesocket)(uintptr_t);
+        typedef int (WINAPI *fn_bind)(uintptr_t, const void *, int);
+        typedef int (WINAPI *fn_listen)(uintptr_t, int);
+        typedef int (WINAPI *fn_getsockname)(uintptr_t, void *, int *);
+        typedef int (WINAPI *fn_connect)(uintptr_t, const void *, int);
+        typedef uintptr_t (WINAPI *fn_accept)(uintptr_t, void *, int *);
+        typedef int (WINAPI *fn_send)(uintptr_t, const char *, int, int);
+        typedef int (WINAPI *fn_WSAIoctl)(uintptr_t, DWORD, LPVOID, DWORD, LPVOID, DWORD, LPDWORD, LPVOID, LPVOID);
+        typedef HANDLE (WINAPI *fn_WSACreateEvent)(void);
+        typedef BOOL (WINAPI *fn_WSACloseEvent)(HANDLE);
+        typedef int (WINAPI *fn_WSAEventSelect)(uintptr_t, HANDLE, LONG);
+        typedef int (WINAPI *fn_WSAEnumNetEv)(uintptr_t, HANDLE, P7_WSANETWORKEVENTS *);
+        typedef DWORD (WINAPI *fn_WSAWaitEv)(DWORD, const HANDLE *, BOOL, DWORD, BOOL);
+
+        fn_WSAStartup    pWStart = (fn_WSAStartup)gpa("ws2_32.dll", "WSAStartup");
+        fn_WSACleanup    pWClean = (fn_WSACleanup)gpa("ws2_32.dll", "WSACleanup");
+        fn_WSAGLE        pWGLE   = (fn_WSAGLE)gpa("ws2_32.dll", "WSAGetLastError");
+        fn_socket        pSock   = (fn_socket)gpa("ws2_32.dll", "socket");
+        fn_closesocket   pCloseS = (fn_closesocket)gpa("ws2_32.dll", "closesocket");
+        fn_bind          pBind   = (fn_bind)gpa("ws2_32.dll", "bind");
+        fn_listen        pListen = (fn_listen)gpa("ws2_32.dll", "listen");
+        fn_getsockname   pGSN    = (fn_getsockname)gpa("ws2_32.dll", "getsockname");
+        fn_connect       pConn   = (fn_connect)gpa("ws2_32.dll", "connect");
+        fn_accept        pAcc    = (fn_accept)gpa("ws2_32.dll", "accept");
+        fn_send          pSend   = (fn_send)gpa("ws2_32.dll", "send");
+        fn_WSAIoctl      pIoctl  = (fn_WSAIoctl)gpa("ws2_32.dll", "WSAIoctl");
+        fn_WSACreateEvent pWCEv  = (fn_WSACreateEvent)gpa("ws2_32.dll", "WSACreateEvent");
+        fn_WSACloseEvent pWClEv  = (fn_WSACloseEvent)gpa("ws2_32.dll", "WSACloseEvent");
+        fn_WSAEventSelect pWESel = (fn_WSAEventSelect)gpa("ws2_32.dll", "WSAEventSelect");
+        fn_WSAEnumNetEv  pWEEnum = (fn_WSAEnumNetEv)gpa("ws2_32.dll", "WSAEnumNetworkEvents");
+        fn_WSAWaitEv     pWWait  = (fn_WSAWaitEv)gpa("ws2_32.dll", "WSAWaitForMultipleEvents");
+
+        if (pWStart && pWClean && pWGLE && pSock && pCloseS) {
+            unsigned char wd[512];
+            memset(wd, 0, sizeof(wd));
+            if (pWStart(0x0202, wd) == 0) {
+                volatile uintptr_t s = pSock(2 /*AF_INET*/, 1 /*SOCK_STREAM*/, 6 /*IPPROTO_TCP*/);
+                if (s != ~(uintptr_t)0 && pIoctl) {
+                    static const struct { const char *name; GUID g; } ext_guids[] = {
+                        { "ConnectEx",  { 0x25a207b9, 0xddf3, 0x4660, {0x8e,0xe9,0x76,0xe5,0x8c,0x74,0x06,0x3e} } },
+                        { "AcceptEx",   { 0xb5367df1, 0xcbac, 0x11cf, {0x95,0xca,0x00,0x80,0x5f,0x48,0xa1,0x92} } },
+                        { "WSARecvMsg", { 0xf689d7c8, 0x6f1f, 0x436b, {0x8a,0x53,0xe5,0x4f,0xe3,0x51,0xc3,0x22} } },
+                        { "GetAccAddrs",{ 0xb5367df2, 0xcbac, 0x11cf, {0x95,0xca,0x00,0x80,0x5f,0x48,0xa1,0x92} } },
+                    };
+                    for (volatile size_t i = 0; i < sizeof(ext_guids) / sizeof(ext_guids[0]); i++) {
+                        char id[64];
+                        snprintf(id, sizeof(id), "p7.net.wsaioctl.ext.%s", ext_guids[i].name);
+                        PROBE_BEGIN(id);
+                            GUID g = ext_guids[i].g;
+                            void *pfn = NULL;
+                            DWORD cb = 0;
+                            int r = pIoctl(s, 0xC8000006u /*SIO_GET_EXTENSION_FUNCTION_POINTER*/,
+                                           &g, sizeof(g), &pfn, sizeof(pfn), &cb, NULL, NULL);
+                            _ret = (uint32_t)r;
+                            snprintf(_extra, sizeof(_extra), "nz=%d cb=%lu", pfn != NULL ? 1 : 0, (unsigned long)cb);
+                        PROBE_END();
+                    }
+
+                    PROBE_BEGIN("p7.net.wsaioctl.ext.bogus_guid");
+                        GUID g = { 0x11112222, 0x3333, 0x4444, {0x55,0x66,0x77,0x88,0x99,0xAA,0xBB,0xCC} };
+                        void *pfn = NULL; DWORD cb = 0;
+                        int r = pIoctl(s, 0xC8000006u, &g, sizeof(g), &pfn, sizeof(pfn), &cb, NULL, NULL);
+                        _ret = (uint32_t)r;
+                        snprintf(_extra, sizeof(_extra), "wsa=%d", pWGLE());
+                    PROBE_END();
+
+                    PROBE_BEGIN("p7.net.wsaioctl.ext.small_outbuf");
+                        GUID g = ext_guids[0].g;
+                        char tiny[2]; DWORD cb = 0;
+                        int r = pIoctl(s, 0xC8000006u, &g, sizeof(g), tiny, 2, &cb, NULL, NULL);
+                        _ret = (uint32_t)r;
+                        snprintf(_extra, sizeof(_extra), "wsa=%d", pWGLE());
+                    PROBE_END();
+                }
+
+                /* WSAEventSelect + WSAEnumNetworkEvents on TCP loopback */
+                if (s != ~(uintptr_t)0 && pBind && pListen && pGSN && pConn && pAcc && pSend && pWCEv && pWClEv && pWESel && pWEEnum && pWWait) {
+                    P7_SOCKADDR_IN sa;
+                    memset(&sa, 0, sizeof(sa));
+                    sa.sin_family = 2; /* AF_INET */
+                    sa.sin_addr = 0x0100007Fu; /* 127.0.0.1 in network byte order */
+                    sa.sin_port = 0;
+                    if (pBind(s, &sa, sizeof(sa)) == 0 && pListen(s, 4) == 0) {
+                        int salen = sizeof(sa);
+                        pGSN(s, &sa, &salen);
+                        HANDLE evL = pWCEv();
+                        HANDLE evA = pWCEv();
+                        PROBE_BEGIN("p7.net.wsa.eventselect_accept_read_close");
+                            int r1 = pWESel(s, evL, 0x08 /*FD_ACCEPT*/);
+                            uintptr_t c = pSock(2, 1, 6);
+                            pConn(c, &sa, sizeof(sa));
+                            DWORD w1 = pWWait(1, &evL, FALSE, 2000, FALSE);
+                            P7_WSANETWORKEVENTS ne1;
+                            memset(&ne1, 0, sizeof(ne1));
+                            int e1 = pWEEnum(s, evL, &ne1);
+                            uintptr_t a = pAcc(s, NULL, NULL);
+                            int r2 = (a != ~(uintptr_t)0) ? pWESel(a, evA, 0x21 /*FD_READ|FD_CLOSE*/) : -1;
+                            pSend(c, "PING", 4, 0);
+                            pCloseS(c);
+                            DWORD w2 = pWWait(1, &evA, FALSE, 2000, FALSE);
+                            P7_WSANETWORKEVENTS ne2;
+                            memset(&ne2, 0, sizeof(ne2));
+                            int e2 = (a != ~(uintptr_t)0) ? pWEEnum(a, evA, &ne2) : -1;
+                            if (a != ~(uintptr_t)0) pCloseS(a);
+                            _ret = (r1 == 0 && e1 == 0 && r2 == 0 && e2 == 0) ? 1u : 0u;
+                            snprintf(_extra, sizeof(_extra), "w1=%lu acc=%d err=%d w2=%lu rd=%d",
+                                     (unsigned long)w1, (ne1.lNetworkEvents & 0x08) ? 1 : 0,
+                                     ne1.iErrorCode[3], (unsigned long)w2,
+                                     (ne2.lNetworkEvents & 0x01) ? 1 : 0);
+                        PROBE_END();
+
+                        PROBE_BEGIN("p7.net.wsa.eventselect_invalid_sock");
+                            _ret = (uint32_t)pWESel(~(uintptr_t)0, evL, 0x01);
+                            snprintf(_extra, sizeof(_extra), "wsa=%d", pWGLE());
+                        PROBE_END();
+
+                        PROBE_BEGIN("p7.net.wsa.enumnetev_invalid_sock");
+                            P7_WSANETWORKEVENTS ne;
+                            _ret = (uint32_t)pWEEnum(~(uintptr_t)0, evL, &ne);
+                            snprintf(_extra, sizeof(_extra), "wsa=%d", pWGLE());
+                        PROBE_END();
+
+                        PROBE_BEGIN("p7.net.wsa.enumnetev_null_out");
+                            _ret = (uint32_t)pWEEnum(s, NULL, NULL);
+                            snprintf(_extra, sizeof(_extra), "wsa=%d", pWGLE());
+                        PROBE_END();
+
+                        pWClEv(evL);
+                        pWClEv(evA);
+                    }
+                }
+                if (s != ~(uintptr_t)0) pCloseS(s);
+                pWClean();
+            }
+        }
+    }
+
+    #undef P7_REL
+    #undef P7_VTBL
+}
+
+static volatile DWORD g_p7_ioex_err = 0xFFFFFFFFu;
+static volatile DWORD g_p7_ioex_bytes = 0;
+
+static VOID CALLBACK p7_ioex_comp(DWORD err, DWORD bytes, LPOVERLAPPED ov)
+{
+    (void)ov;
+    g_p7_ioex_err = err;
+    g_p7_ioex_bytes = bytes;
+}
+
+static P7_NOINLINE void probe_pass7_deep_extras(void)
+{
+    typedef NTSTATUS (NTAPI *fn_QIT)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    typedef NTSTATUS (NTAPI *fn_QIP)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    typedef NTSTATUS (NTAPI *fn_QSI)(ULONG, PVOID, ULONG, PULONG);
+    typedef NTSTATUS (NTAPI *fn_SIF)(HANDLE, TT_IO_STATUS_BLOCK *, PVOID, ULONG, ULONG);
+    typedef NTSTATUS (NTAPI *fn_QVIF)(HANDLE, TT_IO_STATUS_BLOCK *, PVOID, ULONG, ULONG);
+    typedef NTSTATUS (NTAPI *fn_QSec)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    typedef NTSTATUS (NTAPI *fn_QVM)(HANDLE, PVOID, ULONG, PVOID, SIZE_T, PSIZE_T);
+    typedef NTSTATUS (NTAPI *fn_AllocVM)(HANDLE, PVOID *, ULONG_PTR, PSIZE_T, ULONG, ULONG);
+    typedef NTSTATUS (NTAPI *fn_FreeVM)(HANDLE, PVOID *, PSIZE_T, ULONG);
+    typedef NTSTATUS (NTAPI *fn_SuspThr)(HANDLE, PULONG);
+    typedef NTSTATUS (NTAPI *fn_ResThr)(HANDLE, PULONG);
+    typedef NTSTATUS (NTAPI *fn_Wait1)(HANDLE, BOOLEAN, PLARGE_INTEGER);
+    typedef NTSTATUS (NTAPI *fn_WaitN)(ULONG, const HANDLE *, ULONG, BOOLEAN, PLARGE_INTEGER);
+    typedef NTSTATUS (NTAPI *fn_OpenSec)(PHANDLE, ACCESS_MASK, TT_OBJECT_ATTRIBUTES *);
+    typedef BOOL     (WINAPI *fn_CompareObj)(HANDLE, HANDLE);
+
+    fn_QIT        pQIT   = (fn_QIT)gpa("ntdll.dll", "NtQueryInformationThread");
+    fn_QIP        pQIP   = (fn_QIP)gpa("ntdll.dll", "NtQueryInformationProcess");
+    fn_QSI        pQSI   = (fn_QSI)gpa("ntdll.dll", "NtQuerySystemInformation");
+    fn_SIF        pSIF   = (fn_SIF)gpa("ntdll.dll", "NtSetInformationFile");
+    fn_QVIF       pQVIF  = (fn_QVIF)gpa("ntdll.dll", "NtQueryVolumeInformationFile");
+    fn_QSec       pQSec  = (fn_QSec)gpa("ntdll.dll", "NtQuerySection");
+    fn_QVM        pQVM   = (fn_QVM)gpa("ntdll.dll", "NtQueryVirtualMemory");
+    fn_AllocVM    pAVM   = (fn_AllocVM)gpa("ntdll.dll", "NtAllocateVirtualMemory");
+    fn_FreeVM     pFVM   = (fn_FreeVM)gpa("ntdll.dll", "NtFreeVirtualMemory");
+    fn_SuspThr    pSusp  = (fn_SuspThr)gpa("ntdll.dll", "NtSuspendThread");
+    fn_ResThr     pRes   = (fn_ResThr)gpa("ntdll.dll", "NtResumeThread");
+    fn_Wait1      pW1    = (fn_Wait1)gpa("ntdll.dll", "NtWaitForSingleObject");
+    fn_WaitN      pWN    = (fn_WaitN)gpa("ntdll.dll", "NtWaitForMultipleObjects");
+    fn_OpenSec    pOSec  = (fn_OpenSec)gpa("ntdll.dll", "NtOpenSection");
+    fn_CompareObj pCmpH  = (fn_CompareObj)gpa("kernelbase.dll", "CompareObjectHandles");
+
+    unsigned char buf[512];
+    void *bad_ptr = (void *)(uintptr_t)0x1234u;
+    HANDLE cur_p = GetCurrentProcess();
+    HANDLE cur_t = GetCurrentThread();
+    char rlb[32];
+
+    /* A. Extra NtQueryInformationThread/Process bogus_h+NULL+0 precedence + valid invariant checks */
+    if (pQIT) {
+        static const ULONG cls[] = { 0, 1, 9, 12, 17, 20, 23, 0xFFFF };
+        for (volatile size_t i = 0; i < sizeof(cls) / sizeof(cls[0]); i++) {
+            ULONG c = cls[i];
+            char id[80];
+            snprintf(id, sizeof(id), "p7.ntinfo.qit.c%lu.bogus_h_null0", (unsigned long)c);
+            PROBE_BEGIN(id);
+                ULONG rl = 0xCAFEBABEu;
+                _ret = (uint32_t)pQIT(g_bogus_h, c, NULL, 0, &rl);
+                snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, 0, rlb, sizeof(rlb)));
+            PROBE_END();
+        }
+        PROBE_BEGIN("p7.ntinfo.qit.c0.valid_basic");
+            ULONG rl = 0;
+            memset(buf, 0, sizeof(buf));
+            ULONG sz = (sizeof(void *) == 8) ? 48u : 28u;
+            NTSTATUS st = pQIT(cur_t, 0, buf, sz, &rl);
+            _ret = (uint32_t)st;
+            snprintf(_extra, sizeof(_extra), "rl=0x%lx", (unsigned long)rl);
+        PROBE_END();
+        PROBE_BEGIN("p7.ntinfo.qit.c17.valid_hide_query");
+            ULONG rl = 0; BOOLEAN v = 0xFF;
+            NTSTATUS st = pQIT(cur_t, 17, &v, 1, &rl);
+            _ret = (uint32_t)st;
+            snprintf(_extra, sizeof(_extra), "v=%u rl=%lu", (unsigned)v, (unsigned long)rl);
+        PROBE_END();
+    }
+
+    if (pQIP) {
+        static const ULONG cls[] = { 0, 7, 26, 27, 29, 30, 31, 36, 0xFFFF };
+        for (volatile size_t i = 0; i < sizeof(cls) / sizeof(cls[0]); i++) {
+            ULONG c = cls[i];
+            char id[80];
+            snprintf(id, sizeof(id), "p7.ntinfo.qip.c%lu.bogus_h_null0", (unsigned long)c);
+            PROBE_BEGIN(id);
+                ULONG rl = 0xCAFEBABEu;
+                _ret = (uint32_t)pQIP(g_bogus_h, c, NULL, 0, &rl);
+                snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, (c == 27), rlb, sizeof(rlb)));
+            PROBE_END();
+        }
+        /* Valid invariant queries */
+        PROBE_BEGIN("p7.ntinfo.qip.c7.valid_debugport");
+            uintptr_t dp = 0xDEADu; ULONG rl = 0;
+            _ret = (uint32_t)pQIP(cur_p, 7, &dp, (ULONG)sizeof(dp), &rl);
+            snprintf(_extra, sizeof(_extra), "dp0=%d rl=%lu", dp == 0 ? 1 : 0, (unsigned long)rl);
+        PROBE_END();
+        PROBE_BEGIN("p7.ntinfo.qip.c26.valid_wow64");
+            uintptr_t w64 = 0xDEADu; ULONG rl = 0;
+            _ret = (uint32_t)pQIP(cur_p, 26, &w64, (ULONG)sizeof(w64), &rl);
+            snprintf(_extra, sizeof(_extra), "nz=%d rl=%lu", w64 != 0 ? 1 : 0, (unsigned long)rl);
+        PROBE_END();
+        PROBE_BEGIN("p7.ntinfo.qip.c29.valid_breakonterm");
+            ULONG bot = 99, rl = 0;
+            _ret = (uint32_t)pQIP(cur_p, 29, &bot, 4, &rl);
+            snprintf(_extra, sizeof(_extra), "v=%lu rl=%lu", (unsigned long)bot, (unsigned long)rl);
+        PROBE_END();
+        PROBE_BEGIN("p7.ntinfo.qip.c30.valid_debugobj");
+            HANDLE dbg = NULL; ULONG rl = 0;
+            _ret = (uint32_t)pQIP(cur_p, 30, &dbg, (ULONG)sizeof(dbg), &rl);
+        PROBE_END();
+        PROBE_BEGIN("p7.ntinfo.qip.c31.valid_debugflags");
+            ULONG df = 99, rl = 0;
+            _ret = (uint32_t)pQIP(cur_p, 31, &df, 4, &rl);
+            snprintf(_extra, sizeof(_extra), "v=%lu rl=%lu", (unsigned long)df, (unsigned long)rl);
+        PROBE_END();
+        PROBE_BEGIN("p7.ntinfo.qip.c36.valid_cookie");
+            ULONG ck = 0, rl = 0;
+            _ret = (uint32_t)pQIP(cur_p, 36, &ck, 4, &rl);
+            snprintf(_extra, sizeof(_extra), "nz=%d rl=%lu", ck != 0 ? 1 : 0, (unsigned long)rl);
+        PROBE_END();
+    }
+
+    /* B. NtQuerySystemInformation fixed-size valid calls & len=64 variable calls */
+    if (pQSI) {
+        PROBE_BEGIN("p7.ntinfo.qsi.c0.valid_basic");
+            ULONG rl = 0; memset(buf, 0, sizeof(buf));
+            ULONG sz = (sizeof(void *) == 8) ? 64u : 44u;
+            _ret = (uint32_t)pQSI(0, buf, sz, &rl);
+            snprintf(_extra, sizeof(_extra), "rl=0x%lx", (unsigned long)rl);
+        PROBE_END();
+        PROBE_BEGIN("p7.ntinfo.qsi.c2.valid_perf");
+            ULONG rl = 0; memset(buf, 0, sizeof(buf));
+            _ret = (uint32_t)pQSI(2, buf, 344, &rl);
+            snprintf(_extra, sizeof(_extra), "rl_gt0=%d", rl > 0 ? 1 : 0);
+        PROBE_END();
+        PROBE_BEGIN("p7.ntinfo.qsi.c35.valid_kdbg");
+            ULONG rl = 0; unsigned char kd[2] = { 0xFF, 0xFF };
+            _ret = (uint32_t)pQSI(35, kd, 2, &rl);
+            snprintf(_extra, sizeof(_extra), "rl=%lu", (unsigned long)rl);
+        PROBE_END();
+        PROBE_BEGIN("p7.ntinfo.qsi.c103.valid_ci");
+            ULONG rl = 0; ULONG ci[2] = { 8, 0 };
+            _ret = (uint32_t)pQSI(103, ci, 8, &rl);
+            snprintf(_extra, sizeof(_extra), "rl=%lu", (unsigned long)rl);
+        PROBE_END();
+        static const ULONG vcls[] = { 5, 11, 64 };
+        for (volatile size_t i = 0; i < 3; i++) {
+            ULONG c = vcls[i];
+            char id[64];
+            snprintf(id, sizeof(id), "p7.ntinfo.qsi.c%lu.small64", (unsigned long)c);
+            PROBE_BEGIN(id);
+                ULONG rl = 0xCAFEBABEu;
+                _ret = (uint32_t)pQSI(c, buf, 64, &rl);
+                snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, 1, rlb, sizeof(rlb)));
+            PROBE_END();
+        }
+        PROBE_BEGIN("p7.ntinfo.qsi.c0.null_retlen");
+            ULONG sz = (sizeof(void *) == 8) ? 64u : 44u;
+            _ret = (uint32_t)pQSI(0, buf, sz, NULL);
+        PROBE_END();
+        PROBE_BEGIN("p7.ntinfo.qsi.c65535.null_retlen");
+            _ret = (uint32_t)pQSI(0xFFFF, buf, 64, NULL);
+        PROBE_END();
+    }
+
+    /* C. NtSetInformationFile, NtQueryVolumeInformationFile, NtQuerySection precedence */
+    {
+        HANDLE volatile hf = CreateFileW(g_tmp_file, GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+        if (pSIF && hf != INVALID_HANDLE_VALUE) {
+            PROBE_BEGIN("p7.ntinfo.sif.c14.bogus_h_wlen");
+                TT_IO_STATUS_BLOCK iosb = { {0}, 0 };
+                _ret = (uint32_t)pSIF(g_bogus_h, &iosb, buf, 3, 14);
+            PROBE_END();
+            PROBE_BEGIN("p7.ntinfo.sif.c14.valid_wlen");
+                TT_IO_STATUS_BLOCK iosb = { {0}, 0 };
+                _ret = (uint32_t)pSIF(hf, &iosb, buf, 3, 14);
+            PROBE_END();
+            PROBE_BEGIN("p7.ntinfo.sif.c14.valid_badptr");
+                TT_IO_STATUS_BLOCK iosb = { {0}, 0 };
+                _ret = (uint32_t)pSIF(hf, &iosb, bad_ptr, 8, 14);
+            PROBE_END();
+            PROBE_BEGIN("p7.ntinfo.sif.c14.null_iosb");
+                LARGE_INTEGER z; z.QuadPart = 0;
+                _ret = (uint32_t)pSIF(hf, NULL, &z, 8, 14);
+            PROBE_END();
+            PROBE_BEGIN("p7.ntinfo.sif.c65535.valid");
+                TT_IO_STATUS_BLOCK iosb = { {0}, 0 };
+                _ret = (uint32_t)pSIF(hf, &iosb, buf, 16, 0xFFFF);
+            PROBE_END();
+            PROBE_BEGIN("p7.ntinfo.sif.c65535.bogus_h");
+                TT_IO_STATUS_BLOCK iosb = { {0}, 0 };
+                _ret = (uint32_t)pSIF(g_bogus_h, &iosb, buf, 16, 0xFFFF);
+            PROBE_END();
+        }
+        if (pQVIF && hf != INVALID_HANDLE_VALUE) {
+            static const ULONG vqcls[] = { 1, 5, 0xFFFF };
+            for (volatile size_t i = 0; i < 3; i++) {
+                ULONG c = vqcls[i];
+                char id[64];
+                snprintf(id, sizeof(id), "p7.ntinfo.qvif.c%lu.bogus_h_wlen", (unsigned long)c);
+                PROBE_BEGIN(id);
+                    TT_IO_STATUS_BLOCK iosb = { {0}, 0 };
+                    _ret = (uint32_t)pQVIF(g_bogus_h, &iosb, buf, 3, c);
+                PROBE_END();
+                snprintf(id, sizeof(id), "p7.ntinfo.qvif.c%lu.valid_wlen", (unsigned long)c);
+                PROBE_BEGIN(id);
+                    TT_IO_STATUS_BLOCK iosb = { {0}, 0 };
+                    _ret = (uint32_t)pQVIF(hf, &iosb, buf, 3, c);
+                PROBE_END();
+                snprintf(id, sizeof(id), "p7.ntinfo.qvif.c%lu.valid_badptr", (unsigned long)c);
+                PROBE_BEGIN(id);
+                    TT_IO_STATUS_BLOCK iosb = { {0}, 0 };
+                    _ret = (uint32_t)pQVIF(hf, &iosb, bad_ptr, 64, c);
+                PROBE_END();
+            }
+        }
+        if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+    }
+
+    if (pQSec) {
+        HANDLE volatile hs = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 8192, NULL);
+        static const ULONG scls[] = { 0, 1, 0xFFFF };
+        for (volatile size_t i = 0; i < 3; i++) {
+            ULONG c = scls[i];
+            char id[64];
+            snprintf(id, sizeof(id), "p7.ntinfo.qsec.c%lu.bogus_h_wlen", (unsigned long)c);
+            PROBE_BEGIN(id);
+                ULONG rl = 0xCAFEBABEu;
+                _ret = (uint32_t)pQSec(g_bogus_h, c, buf, 3, &rl);
+                snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, 0, rlb, sizeof(rlb)));
+            PROBE_END();
+            if (hs) {
+                snprintf(id, sizeof(id), "p7.ntinfo.qsec.c%lu.valid_wlen", (unsigned long)c);
+                PROBE_BEGIN(id);
+                    ULONG rl = 0xCAFEBABEu;
+                    _ret = (uint32_t)pQSec(hs, c, buf, 3, &rl);
+                    snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, 0, rlb, sizeof(rlb)));
+                PROBE_END();
+                snprintf(id, sizeof(id), "p7.ntinfo.qsec.c%lu.valid_badptr", (unsigned long)c);
+                PROBE_BEGIN(id);
+                    ULONG rl = 0xCAFEBABEu;
+                    _ret = (uint32_t)pQSec(hs, c, bad_ptr, 64, &rl);
+                    snprintf(_extra, sizeof(_extra), "%s", p7_rl_fmt(rl, 0, rlb, sizeof(rlb)));
+                PROBE_END();
+            }
+        }
+        if (hs) {
+            PROBE_BEGIN("p7.ntinfo.qsec.c0.valid_ok");
+                ULONG rl = 0; memset(buf, 0, 64);
+                _ret = (uint32_t)pQSec(hs, 0, buf, 64, &rl);
+                snprintf(_extra, sizeof(_extra), "rl=0x%lx", (unsigned long)rl);
+            PROBE_END();
+            CloseHandle(hs);
+        }
+    }
+
+    /* D. VirtualProtect / NtQueryVirtualMemory / NtAllocateVirtualMemory / NtFreeVirtualMemory */
+    {
+        void * volatile rsv = VirtualAlloc(NULL, 65536, MEM_RESERVE, PAGE_READWRITE);
+        void * volatile cmt = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        PROBE_BEGIN("p7.vm.vprotect.reserved_uncommitted");
+            DWORD oldp = 0;
+            _ret = VirtualProtect(rsv, 4096, PAGE_READONLY, &oldp) ? 1u : 0u;
+        PROBE_END();
+        PROBE_BEGIN("p7.vm.vprotect.invalid_prot0");
+            DWORD oldp = 0;
+            _ret = VirtualProtect(cmt, 4096, 0, &oldp) ? 1u : 0u;
+        PROBE_END();
+        PROBE_BEGIN("p7.vm.vprotect.invalid_prot_bits");
+            DWORD oldp = 0;
+            _ret = VirtualProtect(cmt, 4096, 0x12345u, &oldp) ? 1u : 0u;
+        PROBE_END();
+        PROBE_BEGIN("p7.vm.vprotect.null_oldprot");
+            _ret = VirtualProtect(cmt, 4096, PAGE_READONLY, NULL) ? 1u : 0u;
+        PROBE_END();
+
+        if (pQVM) {
+            PROBE_BEGIN("p7.vm.ntqvm.c2.ntdll_mapped_name");
+                SIZE_T rl = 0;
+                memset(buf, 0, sizeof(buf));
+                NTSTATUS st = pQVM(cur_p, GetModuleHandleW(L"ntdll.dll"), 2 /*MemoryMappedFilenameInformation*/,
+                                   buf, sizeof(buf), &rl);
+                _ret = (uint32_t)st;
+                snprintf(_extra, sizeof(_extra), "rl_gt0=%d", rl > 0 ? 1 : 0);
+            PROBE_END();
+            PROBE_BEGIN("p7.vm.ntqvm.c2.mem_private");
+                SIZE_T rl = 0;
+                _ret = (uint32_t)pQVM(cur_p, cmt, 2, buf, sizeof(buf), &rl);
+            PROBE_END();
+            PROBE_BEGIN("p7.vm.ntqvm.c2.small_buf");
+                SIZE_T rl = 0;
+                NTSTATUS st = pQVM(cur_p, GetModuleHandleW(L"ntdll.dll"), 2, buf, 4, &rl);
+                _ret = (uint32_t)st;
+                snprintf(_extra, sizeof(_extra), "rl_gt0=%d", rl > 0 ? 1 : 0);
+            PROBE_END();
+            PROBE_BEGIN("p7.vm.ntqvm.c0.bogus_proc");
+                SIZE_T rl = 0;
+                _ret = (uint32_t)pQVM(g_bogus_h, cmt, 0, buf, 64, &rl);
+            PROBE_END();
+            PROBE_BEGIN("p7.vm.ntqvm.c65535.bad_cls");
+                SIZE_T rl = 0;
+                _ret = (uint32_t)pQVM(cur_p, cmt, 0xFFFF, buf, 64, &rl);
+            PROBE_END();
+        }
+        if (pAVM && pFVM) {
+            PROBE_BEGIN("p7.vm.ntalloc.zero_size");
+                PVOID b = NULL; SIZE_T sz = 0;
+                _ret = (uint32_t)pAVM(cur_p, &b, 0, &sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                if (b) { SIZE_T f = 0; pFVM(cur_p, &b, &f, MEM_RELEASE); }
+            PROBE_END();
+            PROBE_BEGIN("p7.vm.ntalloc.bad_type");
+                PVOID b = NULL; SIZE_T sz = 4096;
+                _ret = (uint32_t)pAVM(cur_p, &b, 0, &sz, 0x1234u, PAGE_READWRITE);
+                if (b) { SIZE_T f = 0; pFVM(cur_p, &b, &f, MEM_RELEASE); }
+            PROBE_END();
+            PROBE_BEGIN("p7.vm.ntfree.release_nonzero_size");
+                PVOID b = NULL; SIZE_T sz = 4096;
+                if (pAVM(cur_p, &b, 0, &sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) == 0) {
+                    SIZE_T bad_sz = 4096;
+                    _ret = (uint32_t)pFVM(cur_p, &b, &bad_sz, MEM_RELEASE);
+                    SIZE_T f = 0; pFVM(cur_p, &b, &f, MEM_RELEASE);
+                }
+            PROBE_END();
+            PROBE_BEGIN("p7.vm.ntfree.bogus_type");
+                PVOID b = cmt; SIZE_T sz = 0;
+                _ret = (uint32_t)pFVM(cur_p, &b, &sz, 0);
+            PROBE_END();
+        }
+        if (cmt) VirtualFree(cmt, 0, MEM_RELEASE);
+        if (rsv) VirtualFree(rsv, 0, MEM_RELEASE);
+    }
+
+    /* E. Handle Information, CompareObjectHandles, NtSuspendThread/NtResumeThread, NtWait*, ReadFileEx */
+    {
+        HANDLE volatile ev1 = CreateEventW(NULL, TRUE, FALSE, NULL);
+        HANDLE volatile ev2 = CreateEventW(NULL, TRUE, FALSE, NULL);
+        HANDLE ev1_dup = NULL;
+        DuplicateHandle(cur_p, ev1, cur_p, &ev1_dup, 0, FALSE, DUPLICATE_SAME_ACCESS);
+
+        PROBE_BEGIN("p7.dup.handle_info.set_get_inherit");
+            DWORD f0 = 99, f1 = 99;
+            BOOL g0 = GetHandleInformation(ev1, &f0);
+            BOOL s1 = SetHandleInformation(ev1, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            BOOL g1 = GetHandleInformation(ev1, &f1);
+            SetHandleInformation(ev1, HANDLE_FLAG_INHERIT, 0);
+            _ret = (g0 && s1 && g1) ? 1u : 0u;
+            snprintf(_extra, sizeof(_extra), "f0=0x%lx f1=0x%lx", (unsigned long)f0, (unsigned long)f1);
+        PROBE_END();
+
+        PROBE_BEGIN("p7.dup.handle_info.bogus_handle");
+            DWORD f = 0;
+            _ret = GetHandleInformation(g_bogus_h, &f) ? 1u : 0u;
+        PROBE_END();
+
+        if (pCmpH) {
+            PROBE_BEGIN("p7.dup.compare_handles.same_dup");
+                _ret = pCmpH(ev1, ev1_dup) ? 1u : 0u;
+            PROBE_END();
+            PROBE_BEGIN("p7.dup.compare_handles.diff_objs");
+                _ret = pCmpH(ev1, ev2) ? 1u : 0u;
+            PROBE_END();
+            PROBE_BEGIN("p7.dup.compare_handles.bogus");
+                _ret = pCmpH(ev1, g_bogus_h) ? 1u : 0u;
+            PROBE_END();
+        }
+
+        if (pW1 && pWN) {
+            PROBE_BEGIN("p7.io.ntwait1.bogus_handle");
+                LARGE_INTEGER t; t.QuadPart = 0;
+                _ret = (uint32_t)pW1(g_bogus_h, FALSE, &t);
+            PROBE_END();
+            PROBE_BEGIN("p7.io.ntwait1.alertable_apc");
+                g_p7_apc_cnt = 0; g_p7_apc_seq = 0;
+                QueueUserAPC(p7_apc_cb, cur_t, 7);
+                LARGE_INTEGER t; t.QuadPart = -100000; /* 10ms */
+                NTSTATUS st = pW1(ev1, TRUE, &t);
+                _ret = (uint32_t)st;
+                snprintf(_extra, sizeof(_extra), "cnt=%u seq=0x%x", g_p7_apc_cnt, g_p7_apc_seq);
+            PROBE_END();
+            PROBE_BEGIN("p7.io.ntwaitn.zero_count");
+                HANDLE hs[1] = { ev1 };
+                LARGE_INTEGER t; t.QuadPart = 0;
+                _ret = (uint32_t)pWN(0, hs, 1, FALSE, &t);
+            PROBE_END();
+            PROBE_BEGIN("p7.io.ntwaitn.too_many_65");
+                HANDLE hs[65];
+                for (int k = 0; k < 65; k++) hs[k] = ev1;
+                LARGE_INTEGER t; t.QuadPart = 0;
+                _ret = (uint32_t)pWN(65, hs, 1, FALSE, &t);
+            PROBE_END();
+            PROBE_BEGIN("p7.io.ntwaitn.null_handles");
+                LARGE_INTEGER t; t.QuadPart = 0;
+                _ret = (uint32_t)pWN(1, NULL, 1, FALSE, &t);
+            PROBE_END();
+        }
+
+        /* ReadFileEx completion routine via SleepEx(0, TRUE) */
+        PROBE_BEGIN("p7.io.readfileex.completion_routine");
+            HANDLE hf = CreateFileW(g_tmp_file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+            if (hf != INVALID_HANDLE_VALUE) {
+                char fb[16]; OVERLAPPED ov; memset(&ov, 0, sizeof(ov));
+                g_p7_ioex_err = 0xFFFFFFFFu; g_p7_ioex_bytes = 0;
+                BOOL ok = ReadFileEx(hf, fb, 5, &ov, p7_ioex_comp);
+                DWORD sw = SleepEx(1000, TRUE);
+                CloseHandle(hf);
+                _ret = ok ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "sw=0x%lx err=%lu b=%lu",
+                         (unsigned long)sw, (unsigned long)g_p7_ioex_err, (unsigned long)g_p7_ioex_bytes);
+            }
+        PROBE_END();
+
+        if (ev1_dup) CloseHandle(ev1_dup);
+        if (ev1) CloseHandle(ev1);
+        if (ev2) CloseHandle(ev2);
+    }
+
+    /* F. NtSuspendThread / NtResumeThread counts + KnownDlls NtOpenSection */
+    if (pSusp && pRes) {
+        PROBE_BEGIN("p7.ctx.ntsuspend.bogus");
+            ULONG prev = 99;
+            _ret = (uint32_t)pSusp(g_bogus_h, &prev);
+        PROBE_END();
+        PROBE_BEGIN("p7.ctx.ntresume.bogus");
+            ULONG prev = 99;
+            _ret = (uint32_t)pRes(g_bogus_h, &prev);
+        PROBE_END();
+        PROBE_BEGIN("p7.ctx.ntsuspend_resume.double_count");
+            HANDLE ht = CreateThread(NULL, 0, p7_dummy_thread_fn, NULL, CREATE_SUSPENDED, NULL);
+            if (ht) {
+                ULONG p1 = 99, p2 = 99, p3 = 99, p4 = 99;
+                NTSTATUS s1 = pSusp(ht, &p1);
+                NTSTATUS s2 = pRes(ht, &p2);
+                NTSTATUS s3 = pRes(ht, &p3);
+                NTSTATUS s4 = pRes(ht, &p4);
+                WaitForSingleObject(ht, 3000);
+                CloseHandle(ht);
+                _ret = (s1 == 0 && s2 == 0 && s3 == 0 && s4 == 0) ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "p=%lu,%lu,%lu,%lu",
+                         (unsigned long)p1, (unsigned long)p2, (unsigned long)p3, (unsigned long)p4);
+            }
+        PROBE_END();
+    }
+
+    if (pOSec) {
+        static const struct { const char *tag; const WCHAR *path; } secs[] = {
+            { "knowndlls_ntdll",   L"\\KnownDlls\\ntdll.dll" },
+            { "knowndlls_k32",     L"\\KnownDlls\\kernel32.dll" },
+            { "missing_sec",       L"\\BaseNamedObjects\\__NoSecP7__" },
+        };
+        for (volatile size_t i = 0; i < 3; i++) {
+            char id[64];
+            snprintf(id, sizeof(id), "p7.ns.opensec.%s", secs[i].tag);
+            PROBE_BEGIN(id);
+                TT_UNICODE_STRING us;
+                us.Buffer = (PWSTR)secs[i].path;
+                us.Length = (USHORT)(wcslen(secs[i].path) * sizeof(WCHAR));
+                us.MaximumLength = (USHORT)(us.Length + sizeof(WCHAR));
+                TT_OBJECT_ATTRIBUTES oa;
+                memset(&oa, 0, sizeof(oa));
+                oa.Length = sizeof(oa);
+                oa.ObjectName = &us;
+                oa.Attributes = 0x40u;
+                HANDLE h = NULL;
+                _ret = (uint32_t)pOSec(&h, 0x0001u /*SECTION_QUERY*/, &oa);
+                if (h) CloseHandle(h);
+            PROBE_END();
+        }
+    }
+
+    /* G. Extra Named Pipe state/info + WinSock ext GUIDs & getsockopt */
+    {
+        WCHAR pn[128];
+        swprintf(pn, 128, L"\\\\.\\pipe\\tt_p7_st_%lu", (unsigned long)GetCurrentProcessId());
+        HANDLE volatile hs = CreateNamedPipeW(pn, PIPE_ACCESS_DUPLEX,
+                                     PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
+                                     2, 2048, 2048, 0, NULL);
+        HANDLE volatile hc = (hs != INVALID_HANDLE_VALUE)
+            ? CreateFileW(pn, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL)
+            : INVALID_HANDLE_VALUE;
+        if (hs != INVALID_HANDLE_VALUE && hc != INVALID_HANDLE_VALUE) {
+            PROBE_BEGIN("p7.net.pipe.get_info_srv");
+                DWORD fl = 0, ob = 0, ib = 0, mi = 0;
+                _ret = GetNamedPipeInfo(hs, &fl, &ob, &ib, &mi) ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "fl=0x%lx mi=%lu", (unsigned long)fl, (unsigned long)mi);
+            PROBE_END();
+            PROBE_BEGIN("p7.net.pipe.get_info_cli");
+                DWORD fl = 0, ob = 0, ib = 0, mi = 0;
+                _ret = GetNamedPipeInfo(hc, &fl, &ob, &ib, &mi) ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "fl=0x%lx", (unsigned long)fl);
+            PROBE_END();
+            PROBE_BEGIN("p7.net.pipe.set_get_state");
+                DWORD mode = PIPE_READMODE_MESSAGE | PIPE_NOWAIT;
+                BOOL s = SetNamedPipeHandleState(hc, &mode, NULL, NULL);
+                DWORD st = 0, ci = 0;
+                BOOL g = GetNamedPipeHandleStateW(hc, &st, &ci, NULL, NULL, NULL, 0);
+                _ret = (s && g) ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "st=0x%lx ci=%lu", (unsigned long)st, (unsigned long)ci);
+            PROBE_END();
+        }
+        PROBE_BEGIN("p7.net.pipe.set_state_bogus");
+            DWORD mode = PIPE_NOWAIT;
+            _ret = SetNamedPipeHandleState(g_bogus_h, &mode, NULL, NULL) ? 1u : 0u;
+        PROBE_END();
+        if (hc != INVALID_HANDLE_VALUE) CloseHandle(hc);
+        if (hs != INVALID_HANDLE_VALUE) CloseHandle(hs);
+
+        typedef int (WINAPI *fn_WSAStartup)(WORD, void *);
+        typedef int (WINAPI *fn_WSACleanup)(void);
+        typedef uintptr_t (WINAPI *fn_socket)(int, int, int);
+        typedef int (WINAPI *fn_closesocket)(uintptr_t);
+        typedef int (WINAPI *fn_getsockopt)(uintptr_t, int, int, char *, int *);
+        typedef int (WINAPI *fn_bind)(uintptr_t, const void *, int);
+        typedef int (WINAPI *fn_listen)(uintptr_t, int);
+        typedef int (WINAPI *fn_WSAIoctl)(uintptr_t, DWORD, LPVOID, DWORD, LPVOID, DWORD, LPDWORD, LPVOID, LPVOID);
+
+        fn_WSAStartup  pWStart = (fn_WSAStartup)gpa("ws2_32.dll", "WSAStartup");
+        fn_WSACleanup  pWClean = (fn_WSACleanup)gpa("ws2_32.dll", "WSACleanup");
+        fn_socket      pSock   = (fn_socket)gpa("ws2_32.dll", "socket");
+        fn_closesocket pCloseS = (fn_closesocket)gpa("ws2_32.dll", "closesocket");
+        fn_getsockopt  pGSO    = (fn_getsockopt)gpa("ws2_32.dll", "getsockopt");
+        fn_bind        pBind   = (fn_bind)gpa("ws2_32.dll", "bind");
+        fn_listen      pListen = (fn_listen)gpa("ws2_32.dll", "listen");
+        fn_WSAIoctl    pIoctl  = (fn_WSAIoctl)gpa("ws2_32.dll", "WSAIoctl");
+
+        if (pWStart && pWClean && pSock && pCloseS) {
+            unsigned char wd[512]; memset(wd, 0, sizeof(wd));
+            if (pWStart(0x0202, wd) == 0) {
+                volatile uintptr_t s = pSock(2, 1, 6);
+                if (s != ~(uintptr_t)0 && pIoctl) {
+                    static const struct { const char *name; GUID g; } more_guids[] = {
+                        { "DisconnectEx", { 0x7fda2e11, 0x8630, 0x436f, {0xa0,0x31,0xf5,0x36,0xa6,0xee,0xc1,0x57} } },
+                        { "TransmitFile", { 0xb5367df0, 0xcbac, 0x11cf, {0x95,0xca,0x00,0x80,0x5f,0x48,0xa1,0x92} } },
+                        { "WSASendMsg",   { 0xa441e712, 0x754f, 0x43ca, {0x84,0xa7,0x0d,0xee,0x44,0xcf,0x60,0x6d} } },
+                    };
+                    for (volatile size_t i = 0; i < 3; i++) {
+                        char id[64];
+                        snprintf(id, sizeof(id), "p7.net.wsaioctl.ext.%s", more_guids[i].name);
+                        PROBE_BEGIN(id);
+                            GUID g = more_guids[i].g;
+                            void *pfn = NULL; DWORD cb = 0;
+                            int r = pIoctl(s, 0xC8000006u, &g, sizeof(g), &pfn, sizeof(pfn), &cb, NULL, NULL);
+                            _ret = (uint32_t)r;
+                            snprintf(_extra, sizeof(_extra), "nz=%d cb=%lu", pfn != NULL ? 1 : 0, (unsigned long)cb);
+                        PROBE_END();
+                    }
+                }
+                if (s != ~(uintptr_t)0 && pGSO && pBind && pListen) {
+                    PROBE_BEGIN("p7.net.wsa.gso_type_and_acceptconn_pre");
+                        int ty = 0, ac = 99, len = sizeof(int);
+                        int r1 = pGSO(s, 0xFFFF /*SOL_SOCKET*/, 0x1008 /*SO_TYPE*/, (char *)&ty, &len);
+                        len = sizeof(int);
+                        int r2 = pGSO(s, 0xFFFF, 0x0002 /*SO_ACCEPTCONN*/, (char *)&ac, &len);
+                        _ret = (r1 == 0 && r2 == 0) ? 1u : 0u;
+                        snprintf(_extra, sizeof(_extra), "ty=%d ac=%d", ty, ac);
+                    PROBE_END();
+
+                    P7_SOCKADDR_IN sa; memset(&sa, 0, sizeof(sa));
+                    sa.sin_family = 2; sa.sin_addr = 0x0100007Fu; sa.sin_port = 0;
+                    pBind(s, &sa, sizeof(sa));
+                    pListen(s, 2);
+                    PROBE_BEGIN("p7.net.wsa.gso_acceptconn_listening");
+                        int ac = 0, len = sizeof(int);
+                        int r = pGSO(s, 0xFFFF, 0x0002 /*SO_ACCEPTCONN*/, (char *)&ac, &len);
+                        _ret = (uint32_t)r;
+                        snprintf(_extra, sizeof(_extra), "ac=%d", ac);
+                    PROBE_END();
+                }
+                if (s != ~(uintptr_t)0) pCloseS(s);
+                pWClean();
+            }
+        }
+    }
+}
+
+int main(int argc, char **argv)
+{
+    int child_rc = p7_run_child_mode(argc, argv);
+    if (child_rc >= 0) return child_rc;
 #ifndef _MSC_VER
     AddVectoredExceptionHandler(1, oracle_veh);
 #endif
@@ -7856,6 +11332,14 @@ int main(void)
     probe_pass4_graphics();
     probe_pass5_media_sec_net_shell();
     probe_pass6_crt_com_ui_sys_media();
+    probe_pass7_dup_inherit();
+    probe_pass7_ntinfo_precedence();
+    probe_pass7_context_thread();
+    probe_pass7_exceptions();
+    probe_pass7_async_io_apc();
+    probe_pass7_vm_sections_exports();
+    probe_pass7_sys_wmi_ns_ldr_net();
+    probe_pass7_deep_extras();
 
     DeleteFileW(g_tmp_file);
     return 0;
