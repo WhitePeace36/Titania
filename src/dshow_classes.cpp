@@ -11,6 +11,7 @@
  * (never an anonymous namespace, avoiding GCC IPA devirtualization across COM boundaries).
  */
 #include "dshow.h"
+#include "fingerprint.h"
 #include "com_moniker.h"
 #include "wasapi_com.h"
 #include "oaidl.h"
@@ -12967,7 +12968,7 @@ public:
     HRESULT WINAPI get_versionInfo(BSTR *pbstr) override
     {
         if (!pbstr || !tt_mem_writable(pbstr, sizeof(*pbstr))) return E_POINTER;
-        *pbstr = alloc_bstr_u16(u"12.0.19041.1");
+        *pbstr = alloc_bstr_u16(u"12.0." TT_WIN_BUILD_U16 u".1");
         return *pbstr ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI launchURL(BSTR) override { return E_NOTIMPL; }

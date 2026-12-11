@@ -905,7 +905,7 @@ static void test_satellites(void)
         typedef LPWSTR (WINAPI *bfs_t)(LPCWSTR);
         bfs_t pBfs = (bfs_t)GetProcAddress(hWb, "BrandingFormatString");
         LPWSTR s = pBfs ? pBfs(L"%WINDOWS_SHORT% OK") : NULL;
-        CHECK(s != NULL && wcsstr(s, L"Windows 10 OK") != NULL, "BrandingFormatString");
+        CHECK(s != NULL && wcsstr(s, L"Windows 11 OK") != NULL, "BrandingFormatString");
         if (s) GlobalFree(s);
     }
 

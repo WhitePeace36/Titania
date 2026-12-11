@@ -944,7 +944,7 @@ static std::shared_ptr<DxDiagNode> build_dxdiag_tree()
     sys->add_str("szPageFileEnglish", "2048MB used, 4096MB available");
     sys->add_str("szPageFileLocalized", "2048MB used, 4096MB available");
     sys->add_str("szWindowsDir", "C:\\Windows");
-    sys->add_str("szDxDiagVersion", "10.00.19041.0001");
+    sys->add_str("szDxDiagVersion", "10.00." TT_WIN_BUILD_STR ".0001");
     sys->add_str("szSystemManufacturerEnglish", "System manufacturer");
     sys->add_str("szSystemModelEnglish", "System Product Name");
     sys->add_str("szBIOSEnglish", "Default System BIOS");
@@ -987,7 +987,7 @@ static std::shared_ptr<DxDiagNode> build_dxdiag_tree()
     gpu0->add_str("szKeyDeviceKey", "System\\CurrentControlSet\\Control\\Video\\{00000000-0000-0000-0000-000000000000}\\0000");
     gpu0->add_str("szDeviceIdentifier", "{D7B71E3E-58C0-11CF-0000-000000000000}");
     gpu0->add_str("szDriverName", "BasicDisplay.sys");
-    gpu0->add_str("szDriverVersion", "10.00.19041.0001");
+    gpu0->add_str("szDriverVersion", "10.00." TT_WIN_BUILD_STR ".0001");
     gpu0->add_str("szDriverAttributes", "Final Retail");
     gpu0->add_str("szDriverLanguageEnglish", "English");
     gpu0->add_str("szDriverLanguageLocalized", "English");
@@ -1016,7 +1016,7 @@ static std::shared_ptr<DxDiagNode> build_dxdiag_tree()
     snd0->add_str("szDescription", "Primary Sound Driver");
     snd0->add_str("szDriverName", "hdaudio.sys");
     snd0->add_str("szDriverPath", "C:\\Windows\\system32\\drivers\\hdaudio.sys");
-    snd0->add_str("szDriverVersion", "10.00.19041.0001");
+    snd0->add_str("szDriverVersion", "10.00." TT_WIN_BUILD_STR ".0001");
     snd0->add_str("szGuidDeviceID", "{00000000-0000-0000-0000-000000000000}");
     snd0->add_str("szHardwareID", "HDAUDIO\\FUNC_01");
     auto cap_devs = dsound->add_child("DxDiag_SoundCaptureDevices");
@@ -2120,7 +2120,7 @@ public:
             retval->vt = VT_I4; retval->lVal = 0; return S_OK;
         }
         if (ascii_ieq_cstr(key, "ProductVersionString")) {
-            BSTR b = alloc_bstr(u"10.0.19041.1");
+            BSTR b = alloc_bstr(u"10.0." TT_WIN_BUILD_U16 u".1");
             if (!b) return E_OUTOFMEMORY;
             retval->vt = VT_BSTR; retval->bstrVal = b; return S_OK;
         }

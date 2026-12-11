@@ -5335,9 +5335,9 @@ static WINAPI LPWSTR tt_BrandingFormatString(LPCWSTR format)
             pos += val.size();
         }
     };
-    rep(u"%WINDOWS_LONG%",      u"Microsoft Windows 10 Pro");
-    rep(u"%WINDOWS_SHORT%",     u"Windows 10");
-    rep(u"%WINDOWS_PRODUCT%",   u"Windows 10");
+    rep(u"%WINDOWS_LONG%",      u"Microsoft Windows 11 Pro");
+    rep(u"%WINDOWS_SHORT%",     u"Windows 11");
+    rep(u"%WINDOWS_PRODUCT%",   u"Windows 11");
     rep(u"%WINDOWS_GENERIC%",   u"Windows");
     rep(u"%WINDOWS_COPYRIGHT%", u"Copyright Microsoft Corporation. All rights reserved.");
     typedef HANDLE (WINAPI *galloc_t)(UINT, SIZE_T);

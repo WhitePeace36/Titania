@@ -14,6 +14,7 @@
  *     SHRemoveDefaultDialogFont, StopWatch* / GetPerfTime, DllGetVersion
  */
 #include "shlwapi_int.h"
+#include "fingerprint.h"
 #include "istream.h"
 #include "oleauto.h"
 #include "com_moniker.h"
@@ -1178,7 +1179,7 @@ static WINAPI BOOL tt_SHAboutInfoW(WCHAR *dest, DWORD dest_len)
     HKEY hklm = (HKEY)(uintptr_t)HKEY_LOCAL_MACHINE_;
     wstr ver, owner, org;
     if (!reg_query_wstr(hklm, W_("SOFTWARE\\Microsoft\\Internet Explorer"), W_("Version"), ver) || ver.empty())
-        ver = W_("11.0.19041.0");
+        ver = (const WCHAR *)(u"11.0." TT_WIN_BUILD_U16 u".0");
     reg_query_wstr(hklm, W_("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), W_("RegisteredOwner"), owner);
     reg_query_wstr(hklm, W_("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), W_("RegisteredOrganization"), org);
     wstr info = ver + W_("~~") + owner + W_("~") + org + W_("~");

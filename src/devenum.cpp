@@ -29,6 +29,7 @@
  * non-present ("phantom") node with the same DEVINST, as on Windows.
  */
 #include "hid.h"
+#include "fingerprint.h"
 #include "display.h"
 #include "joystick.h"
 #include "com.h"
@@ -3443,7 +3444,7 @@ static WINAPI BOOL tt_SetupDiBuildDriverInfoList(HANDLE h, SP_DEVINFO_DATA *dev,
     auto &vec = (type == SPDIT_CLASSDRIVER) ? ds->class_drvs : ds->compat_drvs;
     vec.clear();
     FILETIME_ ft{ 0x80000000u, 0x01C6952Du };   /* 2006-06-21: standard inbox driver timestamp */
-    uint64_t ver = (10ull << 48) | (0ull << 32) | (19041ull << 16) | 1ull;
+    uint64_t ver = ((uint64_t)TT_WIN_MAJOR << 48) | ((uint64_t)TT_WIN_MINOR << 32) | ((uint64_t)TT_WIN_BUILD << 16) | 1ull;
     const InstallParams *ip = find_install_params(ref.get(), dev);
     std::string drv_path = (ip && !ip->DriverPath.empty()) ? ip->DriverPath : "";
     if (dev) {

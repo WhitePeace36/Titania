@@ -10,6 +10,7 @@
  * drawing them goes through DrawIconEx/BitBlt. Task dialogs are shown as message boxes.
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include "user.h"
 #include "com.h"
 #include "nls.h"
@@ -4723,7 +4724,7 @@ static WINAPI HRESULT tt_DllGetVersion_comctl32(void *pdvi)
     out.info1.cbSize = cb;
     out.info1.dwMajorVersion = v6 ? 6 : 5;
     out.info1.dwMinorVersion = v6 ? 10 : 82;
-    out.info1.dwBuildNumber = 19041;
+    out.info1.dwBuildNumber = TT_WIN_BUILD;
     out.info1.dwPlatformID = 2 /* DLLVER_PLATFORM_NT */;
     out.dwFlags = 0;
     out.ullVersion = ((ULONGLONG)out.info1.dwMajorVersion << 48) | ((ULONGLONG)out.info1.dwMinorVersion << 32)

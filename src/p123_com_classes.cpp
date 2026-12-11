@@ -17,6 +17,7 @@
  * strict guest pointer probing, and zero raw long/unsigned long in ABI signatures.
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include "com.h"
 #include "oleauto.h"
 #include "oaidl.h"
@@ -3694,7 +3695,7 @@ public:
         if (res) tt_VariantInit(res);
         switch (id) {
         case 1: /* Version */
-            if (res) { res->vt = VT_BSTR; res->bstrVal = alloc_bstr_u16(u"5.0.19041.0"); }
+            if (res) { res->vt = VT_BSTR; res->bstrVal = alloc_bstr_u16(u"5.0." TT_WIN_BUILD_U16 u".0"); }
             return S_OK;
         case 2: /* UILevel */
             if (flags & DISPATCH_PROPERTYPUT_) {

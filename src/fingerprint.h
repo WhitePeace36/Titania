@@ -19,11 +19,15 @@
 #define TT_WIN_UBR 3775
 #define TT_WIN_DISPLAY_VERSION "24H2"      /* CurrentVersion DisplayVersion */
 #define TT_WIN_RELEASE_ID "2009"           /* CurrentVersion ReleaseId */
+#define TT_WIN_BUILD_BRANCH "ge_release"   /* CurrentVersion BuildBranch */
 #define TT_WIN_BUILDLAB "26100.ge_release.240331-1435"
 #define TT_WIN_BUILDLABEX "26100.1.amd64fre.ge_release.240331-1435"
 #define TT_FP_STR_(x) #x
 #define TT_FP_STR(x) TT_FP_STR_(x)
+#define TT_FP_U16_(x) u##x
+#define TT_FP_U16(x) TT_FP_U16_(x)
 #define TT_WIN_BUILD_STR TT_FP_STR(TT_WIN_BUILD)
+#define TT_WIN_BUILD_U16 TT_FP_U16(TT_WIN_BUILD_STR)
 /* (registry.cpp seed_identity migrates every one of these when it changes) */
 
 /* registry.cpp: Titania's own per-prefix values (HKLM\SECURITY\Runtime\<sub>, which programs cannot open);

@@ -303,7 +303,7 @@ static void fresh(void)
     for (int view = 0; view < 2; view++) {
         DWORD fl = view ? RRF_SUBKEY_WOW6432KEY : RRF_SUBKEY_WOW6464KEY;
         CHECK(get_sz(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion", "CurrentBuild", fl, v, sizeof v) == ERROR_SUCCESS && strlen(v) == 5);
-        CHECK(get_sz(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion", "BuildBranch", fl, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, "vb_release"));
+        CHECK(get_sz(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion", "BuildBranch", fl, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, "ge_release"));
         CHECK(get_sz(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion", "CurrentType", fl, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, "Multiprocessor Free"));
         CHECK(get_sz(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion", "DevicePath", fl, v, sizeof v) == ERROR_SUCCESS && !strcmp(v, "%SystemRoot%\\inf"));
     }

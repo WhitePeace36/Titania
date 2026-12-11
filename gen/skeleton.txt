@@ -309,7 +309,7 @@ value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion | ProductId | sz | * @se
 value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion | InstallDate | dword | * @seed
 value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion | DigitalProductId | binary | * @seed
 value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion | BaseBuildRevisionNumber | dword | 1
-value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion | BuildBranch | sz | vb_release
+value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion | BuildBranch | sz | ge_release
 value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion | BuildGUID | sz | ffffffff-ffff-ffff-ffff-ffffffffffff
 value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion | CompositionEditionID | sz | Enterprise
 value HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion | CurrentType | sz | Multiprocessor Free
@@ -322,7 +322,7 @@ value HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows NT\CurrentVersion | ProductNam
 value HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows NT\CurrentVersion | CurrentBuild | sz | * @seed
 value HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows NT\CurrentVersion | InstallDate | dword | * @seed
 value HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows NT\CurrentVersion | BaseBuildRevisionNumber | dword | 1
-value HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows NT\CurrentVersion | BuildBranch | sz | vb_release
+value HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows NT\CurrentVersion | BuildBranch | sz | ge_release
 value HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows NT\CurrentVersion | BuildGUID | sz | ffffffff-ffff-ffff-ffff-ffffffffffff
 value HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows NT\CurrentVersion | CompositionEditionID | sz | Enterprise
 value HKLM\SOFTWARE\Wow6432Node\Microsoft\Windows NT\CurrentVersion | CurrentType | sz | Multiprocessor Free

@@ -17,6 +17,7 @@
  * the GetPrinter levels report, AddPrinter/forms changes, and the XPS print APIs.
  */
 #include "print_internal.h"
+#include "fingerprint.h"
 #include "nls.h"
 #include "ui.h"
 #include <dlfcn.h>
@@ -899,7 +900,7 @@ void pack_driver(packer &pk, uint8_t *at, DWORD level, const tt_printer_desc &p,
     tt_wstr empty;
     /* 2006-06-21 00:00:00 UTC (Windows inbox driver timestamp) and 10.0.19041.1 */
     constexpr DWORD DRV_DATE_LO = 0x3D62B800u, DRV_DATE_HI = 0x01C694C5u;
-    constexpr uint64_t DRV_VER = (10ull << 48) | (0ull << 32) | (19041ull << 16) | 1ull;
+    constexpr uint64_t DRV_VER = ((uint64_t)TT_WIN_MAJOR << 48) | ((uint64_t)TT_WIN_MINOR << 32) | ((uint64_t)TT_WIN_BUILD << 16) | 1ull;
     switch (level) {
     case 1: {
         driver_info_1 i = {};

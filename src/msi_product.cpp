@@ -10,6 +10,7 @@
  * readers see them. Per-machine installs use HKLM and S-1-5-18, per-user ones HKCU and the user's SID.
  */
 #include "msi.h"
+#include "fingerprint.h"
 #include "lnk.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -3795,7 +3796,7 @@ struct DLLVERSIONINFO_ { DWORD size, major, minor, build, platform; };
 static WINAPI LONG tt_DllGetVersion_msi(DLLVERSIONINFO_ *v)
 {
     if (!v || v->size < sizeof *v) return (LONG)0x80070057;
-    v->major = 5; v->minor = 0; v->build = 19041; v->platform = 2;
+    v->major = 5; v->minor = 0; v->build = TT_WIN_BUILD; v->platform = 2;
     return 0;
 }
 

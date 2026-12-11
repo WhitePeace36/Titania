@@ -1635,9 +1635,11 @@ void seed_identity(Key *m, Key *tk)
         }
     }
     /* the reported version: what was seeded is remembered in SECURITY\Runtime\ReportedVersion */
-    static const struct { const char16_t *name; const char *now; } vers[] = {
-        { u"CurrentBuild", TT_WIN_BUILD_STR }, { u"CurrentBuildNumber", TT_WIN_BUILD_STR }, { u"DisplayVersion", TT_WIN_DISPLAY_VERSION },
-        { u"ReleaseId", TT_WIN_RELEASE_ID }, { u"BuildLab", TT_WIN_BUILDLAB }, { u"BuildLabEx", TT_WIN_BUILDLABEX },
+    static const struct { const char16_t *name; const char *now; const char *legacy; } vers[] = {
+        { u"CurrentBuild", TT_WIN_BUILD_STR, nullptr }, { u"CurrentBuildNumber", TT_WIN_BUILD_STR, nullptr },
+        { u"DisplayVersion", TT_WIN_DISPLAY_VERSION, nullptr }, { u"ReleaseId", TT_WIN_RELEASE_ID, nullptr },
+        { u"BuildLab", TT_WIN_BUILDLAB, nullptr }, { u"BuildLabEx", TT_WIN_BUILDLABEX, nullptr },
+        { u"BuildBranch", TT_WIN_BUILD_BRANCH, "vb_release" },
     };
     static const char16_t *const views[] = { u"Software\\Microsoft\\Windows NT\\CurrentVersion", u"Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion" };
     Key *rv = walk(tk, u"ReportedVersion", true);
@@ -1647,7 +1649,8 @@ void seed_identity(Key *m, Key *tk)
         for (const char16_t *path : views) {
             Key *nt = walk(m, path, true);
             if (!has(nt, v.name)) set_sz(nt, v.name, v.now);   /* BuildLab(Ex): seeded since this change */
-            else if (known && old != v.now && get_sz(nt, v.name, &cur) && cur == old) set_sz(nt, v.name, v.now);
+            else if (get_sz(nt, v.name, &cur) && ((known && old != v.now && cur == old) || (!known && v.legacy && cur == v.legacy)))
+                set_sz(nt, v.name, v.now);
         }
         if (!known || old != v.now) set_sz(rv, v.name, v.now);
     }

@@ -11,6 +11,7 @@
  *   - printui (1 export): PrintUIEntryW command-line printer administration.
  */
 #include "print_internal.h"
+#include "fingerprint.h"
 #include "nls.h"
 #include "ui.h"
 #include <algorithm>
@@ -386,7 +387,7 @@ void pack_drv_entry(ext_packer &pk, uint8_t *at, DWORD level, const driver_entry
 {
     bool w = pk.fits();
     constexpr DWORD DRV_DATE_LO = 0x3D62B800u, DRV_DATE_HI = 0x01C694C5u;
-    constexpr uint64_t DRV_VER = (10ull << 48) | (0ull << 32) | (19041ull << 16) | 1ull;
+    constexpr uint64_t DRV_VER = ((uint64_t)TT_WIN_MAJOR << 48) | ((uint64_t)TT_WIN_MINOR << 32) | ((uint64_t)TT_WIN_BUILD << 16) | 1ull;
     tt_wstr empty;
     switch (level) {
     case 1: {
