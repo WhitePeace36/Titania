@@ -2800,7 +2800,8 @@ static std::vector<xmlNodePtr> xpath(Document *doc, xmlNodePtr ctx, const std::s
                 xmlNodePtr n = r->nodesetval->nodeTab[i];
                 if (n->type == XML_NAMESPACE_DECL) {
                     xmlNsPtr ns = (xmlNsPtr)n;
-                    xmlAttrPtr a = make_cached_attr_raw_locked(doc, ctx, ns_attr_name(ns), ns->href ? (const char *)ns->href : "");
+                    xmlNodePtr owner = ns->next ? (xmlNodePtr)ns->next : ctx;
+                    xmlAttrPtr a = make_cached_attr_raw_locked(doc, owner, ns_attr_name(ns), ns->href ? (const char *)ns->href : "");
                     if (a) out.push_back((xmlNodePtr)a);
                 } else {
                     out.push_back(n);

@@ -34,11 +34,13 @@
 #include <netinet/in.h>
 #include <new>
 #include <poll.h>
+#include <pthread.h>
 #include <string>
 #include <sys/socket.h>
-#include <thread>
 #include <unistd.h>
 #include <vector>
+
+extern "C" volatile int tt_process_exiting;
 
 extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 extern HRESULT tt_p123_create_dp8_threadpool(const GUID &iid, void **out);
@@ -1290,11 +1292,15 @@ struct DP4Obj {
     std::mutex         enum_mtx;
     std::atomic<bool>  enum_stop{ false };
     std::atomic<bool>  enum_running{ false };
-    std::thread        enum_thread;
+    pthread_t          enum_thread = {};
+    bool               enum_thread_valid = false;
     void stop_async_enum() {
         std::lock_guard<std::mutex> el(enum_mtx);
         enum_stop.store(true, std::memory_order_release);
-        if (enum_thread.joinable()) enum_thread.join();
+        if (enum_thread_valid) {
+            pthread_join(enum_thread, nullptr);
+            enum_thread_valid = false;
+        }
         enum_running.store(false, std::memory_order_release);
     }
     ~DP4Obj() {
@@ -1408,7 +1414,7 @@ static int64_t dp_now_ms()
 
 static int dp4_open_enum_listener(struct sockaddr_in *laddr_out)
 {
-    int lsock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int lsock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (lsock < 0) return -1;
     int one = 1;
     setsockopt(lsock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
@@ -1485,7 +1491,8 @@ static void dp4_collect_tcp_replies(int lsock, int64_t wait_ms, std::atomic<bool
 {
     int64_t deadline = dp_now_ms() + wait_ms;
     for (;;) {
-        if (stop_flag && stop_flag->load(std::memory_order_acquire)) break;
+        if ((stop_flag && stop_flag->load(std::memory_order_acquire)) ||
+            __atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) break;
         int64_t rem = deadline - dp_now_ms();
         if (rem <= 0) break;
         int slice = (stop_flag && rem > 25) ? 25 : (int)rem;
@@ -1502,7 +1509,7 @@ static void dp4_collect_tcp_replies(int lsock, int64_t wait_ms, std::atomic<bool
 
         int csock = -1;
         for (;;) {
-            csock = accept4(lsock, nullptr, nullptr, SOCK_CLOEXEC);
+            csock = accept4(lsock, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
             if (csock < 0 && errno == EINTR) continue;
             break;
         }
@@ -1512,6 +1519,8 @@ static void dp4_collect_tcp_replies(int lsock, int64_t wait_ms, std::atomic<bool
         size_t got = 0;
         int64_t rdead = dp_now_ms() + 80;
         while (got < sizeof(buf)) {
+            if ((stop_flag && stop_flag->load(std::memory_order_acquire)) ||
+                __atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) break;
             int64_t rrem = rdead - dp_now_ms();
             if (rrem <= 0) break;
             struct pollfd rpfd{};
@@ -1521,7 +1530,10 @@ static void dp4_collect_tcp_replies(int lsock, int64_t wait_ms, std::atomic<bool
             if (rpr < 0) { if (errno == EINTR) continue; break; }
             if (rpr == 0) break;
             ssize_t n = recv(csock, buf + got, sizeof(buf) - got, 0);
-            if (n < 0) { if (errno == EINTR) continue; break; }
+            if (n < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                break;
+            }
             if (n == 0) break;
             got += (size_t)n;
         }
@@ -1626,44 +1638,72 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
     auto cb = (EnumCb)cb_ptr;
     DWORD cb_timeout = timeout ? timeout : 100;
 
+    struct AsyncEnumArgs {
+        DP4Obj *s;
+        GUID app_guid;
+        std::vector<uint16_t> pw;
+        DWORD flags;
+        DWORD period_ms;
+    };
+    auto async_enum_worker = [](void *vp) -> void * {
+        AsyncEnumArgs *a = static_cast<AsyncEnumArgs *>(vp);
+        DP4Obj *s = a->s;
+        GUID app_guid = a->app_guid;
+        std::vector<uint16_t> pw_copy = std::move(a->pw);
+        DWORD flags = a->flags;
+        DWORD period_ms = a->period_ms;
+        delete a;
+        struct sockaddr_in laddr{};
+        int lsock = dp4_open_enum_listener(&laddr);
+        if (lsock < 0) { s->enum_running.store(false, std::memory_order_release); return nullptr; }
+        std::vector<uint8_t> pkt = dp4_build_enum_req_pkt(laddr.sin_port, app_guid, pw_copy, flags);
+        int64_t end_ms = dp_now_ms() + 30000;
+        while (!s->enum_stop.load(std::memory_order_acquire) &&
+               !__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) &&
+               dp_now_ms() < end_ms) {
+            dp4_send_enum_udp(pkt);
+            std::vector<DP4Obj::CachedSession> batch;
+            dp4_collect_tcp_replies(lsock, (int64_t)period_ms, &s->enum_stop, batch);
+            if (!batch.empty()) {
+                std::lock_guard<std::mutex> l(s->mtx);
+                for (auto &cs : batch) {
+                    bool dup = false;
+                    for (auto &ex : s->enum_cache) {
+                        if (guid_eq(ex.sd.guidInstance, cs.sd.guidInstance)) {
+                            ex = std::move(cs);
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) s->enum_cache.push_back(std::move(cs));
+                }
+            }
+        }
+        close(lsock);
+        s->enum_running.store(false, std::memory_order_release);
+        return nullptr;
+    };
+
     if (flags & 0x10u /* DPENUMSESSIONS_ASYNC */) {
         {
             std::lock_guard<std::mutex> el(s->enum_mtx);
             if (!s->enum_running.load(std::memory_order_acquire)) {
-                if (s->enum_thread.joinable()) s->enum_thread.join();
+                if (s->enum_thread_valid) {
+                    pthread_join(s->enum_thread, nullptr);
+                    s->enum_thread_valid = false;
+                }
                 s->enum_stop.store(false, std::memory_order_release);
-                s->enum_running.store(true, std::memory_order_release);
-                GUID app_guid = req_sd.guidApplication;
-                std::vector<uint16_t> pw_copy = pw_u16;
                 DWORD period_ms = (timeout && timeout >= 50 && timeout <= 200) ? timeout : 80;
-                s->enum_thread = std::thread([s, app_guid, pw_copy, flags, period_ms]() {
-                    struct sockaddr_in laddr{};
-                    int lsock = dp4_open_enum_listener(&laddr);
-                    if (lsock < 0) { s->enum_running.store(false, std::memory_order_release); return; }
-                    std::vector<uint8_t> pkt = dp4_build_enum_req_pkt(laddr.sin_port, app_guid, pw_copy, flags);
-                    int64_t end_ms = dp_now_ms() + 30000;
-                    while (!s->enum_stop.load(std::memory_order_acquire) && dp_now_ms() < end_ms) {
-                        dp4_send_enum_udp(pkt);
-                        std::vector<DP4Obj::CachedSession> batch;
-                        dp4_collect_tcp_replies(lsock, (int64_t)period_ms, &s->enum_stop, batch);
-                        if (!batch.empty()) {
-                            std::lock_guard<std::mutex> l(s->mtx);
-                            for (auto &cs : batch) {
-                                bool dup = false;
-                                for (auto &ex : s->enum_cache) {
-                                    if (guid_eq(ex.sd.guidInstance, cs.sd.guidInstance)) {
-                                        ex = std::move(cs);
-                                        dup = true;
-                                        break;
-                                    }
-                                }
-                                if (!dup) s->enum_cache.push_back(std::move(cs));
-                            }
-                        }
+                auto *args = new (std::nothrow) AsyncEnumArgs{ s, req_sd.guidApplication, pw_u16, flags, period_ms };
+                if (args) {
+                    s->enum_running.store(true, std::memory_order_release);
+                    if (pthread_create(&s->enum_thread, nullptr, async_enum_worker, args) == 0) {
+                        s->enum_thread_valid = true;
+                    } else {
+                        s->enum_running.store(false, std::memory_order_release);
+                        delete args;
                     }
-                    close(lsock);
-                    s->enum_running.store(false, std::memory_order_release);
-                });
+                }
             }
         }
         std::vector<DP4Obj::CachedSession> snap;

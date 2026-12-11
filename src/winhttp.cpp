@@ -1032,7 +1032,8 @@ static WINAPI BOOL tt_WinHttpSendRequest(void *r, const WCHAR *hd, DWORD hlen, v
     if (!h->async) {
         if (h->parent && !h->parent->host.empty()) {
             tt::U16 wh(h->parent->host.c_str());
-            notify(h.get(), 0x1 /* RESOLVING_NAME */, (void *)wh.c_str(), (DWORD)((tt_wcslen(wh.c_str()) + 1) * sizeof(WCHAR)));
+            notify(h.get(), 0x1 /* RESOLVING_NAME */, (void *)wh.c_str(), (DWORD)(tt_wcslen(wh.c_str()) + 1));
+            if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return FALSE; }
         }
         /* as async: SENDING_REQUEST once connected (pinning may close the handle), REQUEST_SENT after the send */
         if (!tt_http_wait_sent(h->req, 0)) { tt_set_last_error(map_err(tt_http_get_err(h->req))); return FALSE; }
@@ -1046,9 +1047,11 @@ static WINAPI BOOL tt_WinHttpSendRequest(void *r, const WCHAR *hd, DWORD hlen, v
     }
     whandle *hp = h.get();
     if (!post_job(hp, [hp, first] {
+        if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) return;
         if (hp->parent && !hp->parent->host.empty()) {
             tt::U16 wh(hp->parent->host.c_str());
-            notify(hp, 0x1 /* RESOLVING_NAME */, (void *)wh.c_str(), (DWORD)((tt_wcslen(wh.c_str()) + 1) * sizeof(WCHAR)));
+            notify(hp, 0x1 /* RESOLVING_NAME */, (void *)wh.c_str(), (DWORD)(tt_wcslen(wh.c_str()) + 1));
+            if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) return;
         }
         /* as on Windows, SENDING_REQUEST comes once connected and the TLS handshake is done, before anything is
          * sent (hold_send): the callback may check the server certificate (SERVER_CERT_CONTEXT, pinning) and close

@@ -4246,6 +4246,7 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
         int parent = -1;
         HANDLE hti = nullptr;
         bool expanded = false;
+        bool populated = false;
         DWORD state = 0;
     };
 
@@ -4262,7 +4263,6 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
     DWORD next_cookie_ = 1;
     std::map<DWORD, tt::IUnknown *> sinks_;
     std::vector<TreeNode> nodes_;
-    std::unordered_map<uintptr_t, DWORD> item_state_;
     std::unordered_map<uintptr_t, int32_t> item_custom_;
 
     static void co_free(void *p)
@@ -4586,6 +4586,7 @@ public:
         n.parent = -1;
         n.hti = hti;
         n.expanded = expand;
+        n.populated = expand;
         n.state = expand ? 0x0002u : 0u;
         nodes_.push_back(n);
         pthread_mutex_unlock(&mu_);
@@ -4652,7 +4653,6 @@ public:
         std::vector<TreeNode> drop;
         pthread_mutex_lock(&mu_);
         drop.swap(nodes_);
-        item_state_.clear();
         pthread_mutex_unlock(&mu_);
         tv_clear();
         for (auto &n : drop) if (n.box) n.box->unpin();
@@ -4689,13 +4689,15 @@ public:
         pthread_mutex_lock(&mu_);
         if (idx >= (int)nodes_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
         nodes_[idx].state = (nodes_[idx].state & ~mask) | (flags & mask);
-        item_state_[(uintptr_t)psi] = nodes_[idx].state;
         if (mask & 0x0002u /* NSTCIS_EXPANDED */) {
-            if ((flags & 0x0002u) && !nodes_[idx].expanded) {
+            if (flags & 0x0002u) {
                 nodes_[idx].expanded = true;
-                expand_box = nodes_[idx].box;
-                if (expand_box) expand_box->pin();
-            } else if (!(flags & 0x0002u)) {
+                if (!nodes_[idx].populated) {
+                    nodes_[idx].populated = true;
+                    expand_box = nodes_[idx].box;
+                    if (expand_box) expand_box->pin();
+                }
+            } else {
                 nodes_[idx].expanded = false;
             }
         }
