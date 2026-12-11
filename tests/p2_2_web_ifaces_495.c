@@ -567,7 +567,7 @@ static void test_msxml_sax_and_ns(void)
         CHECK(ISAXXMLReader_QueryInterface(rdr, &IID_ISAXXMLFilter, (void **)&sflt) == S_OK && sflt);
         CHECK(ISAXXMLReader_QueryInterface(rdr, &IID_IVBSAXXMLFilter, (void **)&vbflt) == S_OK && vbflt);
         CHECK(ISAXXMLReader_QueryInterface(rdr, &IID_IMXXMLFilter, (void **)&mxf) == S_OK && mxf);
-        CHECK(ISAXXMLReader_QueryInterface(rdr, &IID_ISAXLocator, (void **)&sloc) == E_NOINTERFACE && !sloc);
+        CHECK(ISAXXMLReader_QueryInterface(rdr, &IID_ISAXLocator, (void **)&sloc) == S_OK && sloc);
         CHECK(ISAXXMLReader_QueryInterface(rdr, &IID_IVBSAXLocator, (void **)&vbloc) == E_NOINTERFACE && !vbloc);
 
         if (sloc && vbloc) {

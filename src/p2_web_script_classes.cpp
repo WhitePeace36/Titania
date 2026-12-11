@@ -15651,7 +15651,10 @@ public:
         if (pstrItemName && !safe_read_wstr(pstrItemName, &item, true)) return E_INVALIDARG;
         ComBox<ScriptDispatchObj> gd;
         pthread_mutex_lock(&mu_);
-        if (state_ == 4 || state_ == 0) { pthread_mutex_unlock(&mu_); return E_UNEXPECTED_; }
+        pthread_mutex_lock(&rt_->mu);
+        bool bad_state = (state_ == 4 || !rt_->site);
+        pthread_mutex_unlock(&rt_->mu);
+        if (bad_state) { pthread_mutex_unlock(&mu_); return E_UNEXPECTED_; }
         gd = global_disp_;
         pthread_mutex_unlock(&mu_);
         if (!item.empty()) {
