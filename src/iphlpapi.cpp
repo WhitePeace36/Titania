@@ -1188,9 +1188,12 @@ static WINAPI DWORD tt_NotifyUnicastIpAddressChange(USHORT family, mib_cb cb, vo
 static WINAPI DWORD tt_NotifyRouteChange2(USHORT family, mib_cb cb, void *ctx, BOOLEAN initial, HANDLE *h) { return subscribe(2, family, (void *)cb, ctx, initial, h); }
 /* no callback of the subscription runs once this returns: it waits for those in progress, except the one it is
  * called from (no deadlock from inside a callback) */
+static bool iph26_cancel_notify(HANDLE h);
+
 static WINAPI DWORD tt_CancelMibChangeNotify2(HANDLE h)
 {
     if (!h) return ERR_INVALID_PARAMETER;
+    if (iph26_cancel_notify(h)) return NO_ERROR_;
     tt::ScopedLock l(note_lock);
     for (size_t k = 0; k < subs.size(); k++)
         if ((HANDLE)subs[k] == h) {
@@ -4331,16 +4334,19 @@ struct FlVirtIfEntry {
     uint64_t luid;
     std::vector<BYTE> raw;
 };
-struct DnsSettings_ {
+struct alignas(8) DnsSettings_ {
     DWORD version;
-    uint64_t flags;
+    DWORD _pad0;
+    alignas(8) uint64_t flags;
     WCHAR *hostname;
     WCHAR *domain;
     WCHAR *searchlist;
 };
-struct DnsInterfaceSettings_ {
+static_assert(offsetof(DnsSettings_, flags) == 8, "DNS_SETTINGS.Flags offset");
+struct alignas(8) DnsInterfaceSettings_ {
     DWORD version;
-    uint64_t flags;
+    DWORD _pad0;
+    alignas(8) uint64_t flags;
     WCHAR *domain;
     WCHAR *nameserver;
     WCHAR *searchlist;
@@ -4350,18 +4356,24 @@ struct DnsInterfaceSettings_ {
     DWORD query_adapter_name;
     WCHAR *profile_nameserver;
 };
-struct TcpStats2_ {
+static_assert(offsetof(DnsInterfaceSettings_, flags) == 8, "DNS_INTERFACE_SETTINGS.Flags offset");
+struct alignas(8) TcpStats2_ {
     DWORD rto_algo, rto_min, rto_max, max_conn;
     DWORD active_opens, passive_opens, attempt_fails, estab_resets, curr_estab;
-    uint64_t in_segs, out_segs;
+    DWORD _pad0;
+    alignas(8) uint64_t in_segs;
+    alignas(8) uint64_t out_segs;
     DWORD retrans_segs, in_errs, out_rsts, num_conns;
 };
-struct UdpStats2_ {
-    uint64_t in_datagrams;
+static_assert(offsetof(TcpStats2_, in_segs) == 40, "MIB_TCPSTATS2.dw64InSegs offset");
+struct alignas(8) UdpStats2_ {
+    alignas(8) uint64_t in_datagrams;
     DWORD no_ports, in_errors;
-    uint64_t out_datagrams;
+    alignas(8) uint64_t out_datagrams;
     DWORD num_addrs;
+    DWORD _pad0;
 };
+static_assert(sizeof(UdpStats2_) == 32, "MIB_UDPSTATS2 size");
 struct ConnectivityHint_ {
     DWORD level;
     DWORD cost;
@@ -4370,17 +4382,21 @@ struct ConnectivityHint_ {
     BYTE approaching_limit;
     BYTE over_limit;
 };
-struct BandwidthEst_ {
-    uint64_t outbound_bps;
-    uint64_t inbound_bps;
-    uint64_t outbound_instability;
-    uint64_t inbound_instability;
-    BYTE outbound_stable;
-    BYTE inbound_stable;
+struct alignas(8) NlBandwidthInfo_ {
+    alignas(8) uint64_t bps;
+    alignas(8) uint64_t instability;
+    BYTE peaked;
+    BYTE _pad[7];
 };
+struct alignas(8) BandwidthEst_ {
+    NlBandwidthInfo_ inbound;
+    NlBandwidthInfo_ outbound;
+};
+static_assert(sizeof(BandwidthEst_) == 48, "MIB_IP_NETWORK_CONNECTION_BANDWIDTH_ESTIMATES size");
 
 std::map<DWORD, IpCompartmentObj> *g_compartments;
 std::set<uintptr_t> *g_comp_handles;
+std::set<uintptr_t> *g_comp_notify_handles;
 std::set<uintptr_t> *g_ts_notify_handles;
 std::set<uintptr_t> *g_conn_hint_handles;
 std::set<uintptr_t> *g_phys_if_handles;
@@ -4525,16 +4541,24 @@ static WINAPI DWORD tt_CloseCompartment(HANDLE h)
     if (!g_comp_handles || !g_comp_handles->erase((uintptr_t)h)) return 6u /* ERROR_INVALID_HANDLE */;
     return NO_ERROR_;
 }
+static bool iph26_cancel_notify(HANDLE h)
+{
+    tt::ScopedLock l(g_iphlp_extra_lock);
+    if (g_comp_notify_handles && g_comp_notify_handles->erase((uintptr_t)h) > 0) return true;
+    if (g_conn_hint_handles && g_conn_hint_handles->erase((uintptr_t)h) > 0) return true;
+    return false;
+}
+
 static WINAPI DWORD tt_NotifyCompartmentChange(void (WINAPI *cb)(void *, void *, DWORD), void *ctx, BOOL init, HANDLE *nh)
 {
     (void)ctx; (void)init;
     if (!cb || !nh || !tt_mem_writable(nh, sizeof *nh)) return ERR_INVALID_PARAMETER;
     *nh = nullptr;
     tt::ScopedLock l(g_iphlp_extra_lock);
-    if (!g_comp_handles) g_comp_handles = new (std::nothrow) std::set<uintptr_t>;
-    if (!g_comp_handles) return ERROR_NOT_ENOUGH_MEMORY;
+    if (!g_comp_notify_handles) g_comp_notify_handles = new (std::nothrow) std::set<uintptr_t>;
+    if (!g_comp_notify_handles) return ERROR_NOT_ENOUGH_MEMORY;
     uintptr_t h = g_iph26_next++;
-    g_comp_handles->insert(h);
+    g_comp_notify_handles->insert(h);
     *nh = (HANDLE)h;
     return NO_ERROR_;
 }
@@ -4542,11 +4566,9 @@ static WINAPI DWORD tt_NotifyCompartmentChange(void (WINAPI *cb)(void *, void *,
 /* Timestamp Capabilities & Notifications (9) */
 static DWORD fill_ts_caps(const uint64_t *luid, void *caps)
 {
-    if (!luid || !tt_mem_readable(luid, sizeof *luid) || !caps || !tt_mem_writable(caps, 40))
+    if (!luid || !tt_mem_readable(luid, sizeof *luid) || !caps || !tt_mem_writable(caps, 24))
         return ERR_INVALID_PARAMETER;
-    memset(caps, 0, 40);
-    DWORD ver = 1;
-    memcpy(caps, &ver, 4);
+    memset(caps, 0, 24);
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_GetInterfaceActiveTimestampCapabilities(const uint64_t *luid, void *caps) { return fill_ts_caps(luid, caps); }
@@ -4683,10 +4705,8 @@ static WINAPI DWORD tt_GetIpNetworkConnectionBandwidthEstimates(DWORD idx, DWORD
     if ((af != AF_INET && af != WS_AF_INET6) || !est || !tt_mem_writable(est, sizeof *est))
         return ERR_INVALID_PARAMETER;
     memset(est, 0, sizeof *est);
-    est->outbound_bps = 1000000000ull;
-    est->inbound_bps = 1000000000ull;
-    est->outbound_stable = 1;
-    est->inbound_stable = 1;
+    est->inbound.bps = 1000000000ull;
+    est->outbound.bps = 1000000000ull;
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_GetWPAOACSupportLevel(void) { return 0; }
@@ -4767,65 +4787,13 @@ static WINAPI DWORD tt_InternalCreateOrRefIpForwardEntry2(DWORD store, void *row
     return tt_InternalCreateIpForwardEntry2(store, row);
 }
 static WINAPI DWORD tt_InternalGetBoundTcpEndpointTable(void **tbl, HANDLE heap, DWORD flags)
-{
-    (void)heap; (void)flags;
-    if (!tbl || !tt_mem_writable(tbl, sizeof *tbl)) return ERR_INVALID_PARAMETER;
-    *tbl = nullptr;
-    DWORD sz = 0;
-    tt_GetTcpTable2(nullptr, &sz, TRUE);
-    if (!sz) sz = 16;
-    void *buf = tt_heap_alloc(sz, true);
-    if (!buf) return ERROR_NOT_ENOUGH_MEMORY;
-    DWORD err = tt_GetTcpTable2(buf, &sz, TRUE);
-    if (err) { iph_heap_free(buf); return err; }
-    *tbl = buf;
-    return NO_ERROR_;
-}
+{ return alloc_from_heap(tbl, heap, flags, [&](void *b, DWORD *s) { return tt_GetTcpTable2(b, s, TRUE); }); }
 static WINAPI DWORD tt_InternalGetBoundTcp6EndpointTable(void **tbl, HANDLE heap, DWORD flags)
-{
-    (void)heap; (void)flags;
-    if (!tbl || !tt_mem_writable(tbl, sizeof *tbl)) return ERR_INVALID_PARAMETER;
-    *tbl = nullptr;
-    DWORD sz = 0;
-    tt_GetTcp6Table2(nullptr, &sz, TRUE);
-    if (!sz) sz = 16;
-    void *buf = tt_heap_alloc(sz, true);
-    if (!buf) return ERROR_NOT_ENOUGH_MEMORY;
-    DWORD err = tt_GetTcp6Table2(buf, &sz, TRUE);
-    if (err) { iph_heap_free(buf); return err; }
-    *tbl = buf;
-    return NO_ERROR_;
-}
+{ return alloc_from_heap(tbl, heap, flags, [&](void *b, DWORD *s) { return tt_GetTcp6Table2(b, s, TRUE); }); }
 static WINAPI DWORD tt_InternalGetUdpTable2(void **tbl, HANDLE heap, DWORD flags)
-{
-    (void)heap; (void)flags;
-    if (!tbl || !tt_mem_writable(tbl, sizeof *tbl)) return ERR_INVALID_PARAMETER;
-    *tbl = nullptr;
-    DWORD sz = 0;
-    tt_GetUdpTable(nullptr, &sz, TRUE);
-    if (!sz) sz = 16;
-    void *buf = tt_heap_alloc(sz, true);
-    if (!buf) return ERROR_NOT_ENOUGH_MEMORY;
-    DWORD err = tt_GetUdpTable(buf, &sz, TRUE);
-    if (err) { iph_heap_free(buf); return err; }
-    *tbl = buf;
-    return NO_ERROR_;
-}
+{ return alloc_from_heap(tbl, heap, flags, [&](void *b, DWORD *s) { return tt_GetUdpTable(b, s, TRUE); }); }
 static WINAPI DWORD tt_InternalGetUdp6Table2(void **tbl, HANDLE heap, DWORD flags)
-{
-    (void)heap; (void)flags;
-    if (!tbl || !tt_mem_writable(tbl, sizeof *tbl)) return ERR_INVALID_PARAMETER;
-    *tbl = nullptr;
-    DWORD sz = 0;
-    tt_GetUdp6Table(nullptr, &sz, TRUE);
-    if (!sz) sz = 16;
-    void *buf = tt_heap_alloc(sz, true);
-    if (!buf) return ERROR_NOT_ENOUGH_MEMORY;
-    DWORD err = tt_GetUdp6Table(buf, &sz, TRUE);
-    if (err) { iph_heap_free(buf); return err; }
-    *tbl = buf;
-    return NO_ERROR_;
-}
+{ return alloc_from_heap(tbl, heap, flags, [&](void *b, DWORD *s) { return tt_GetUdp6Table(b, s, TRUE); }); }
 static WINAPI DWORD tt_InternalGetTcpDynamicPortRange(USHORT *start, USHORT *count)
 {
     if (!start || !tt_mem_writable(start, sizeof *start) || !count || !tt_mem_writable(count, sizeof *count))
@@ -4854,8 +4822,10 @@ static WINAPI DWORD tt_InternalSetUdpDynamicPortRange(USHORT start, USHORT count
     g_udp_dyn_range.store(((uint32_t)start << 16) | count, std::memory_order_release);
     return NO_ERROR_;
 }
-static WINAPI DWORD tt_InternalGetIPPhysicalInterfaceForDestination(const void *dst, DWORD *if_idx, void **handle)
+static WINAPI DWORD tt_InternalGetIPPhysicalInterfaceForDestination(const void *dst, DWORD *if_idx, void **handle,
+                                                                     void *a4, void *a5, void *a6, void *a7)
 {
+    (void)a4; (void)a5; (void)a6; (void)a7;
     if (handle) { if (!tt_mem_writable(handle, sizeof *handle)) return ERR_INVALID_PARAMETER; *handle = nullptr; }
     DWORD err = tt_GetBestInterfaceEx(dst, if_idx);
     if (err) return err;
@@ -4874,14 +4844,13 @@ static WINAPI void tt_CloseGetIPPhysicalInterfaceForDestination(void *handle)
     tt::ScopedLock l(g_iphlp_extra_lock);
     if (g_phys_if_handles) g_phys_if_handles->erase((uintptr_t)handle);
 }
-static WINAPI DWORD tt_InternalGetRtcSlotInformation(void *a, void *b)
+static WINAPI DWORD tt_InternalGetRtcSlotInformation(void *a, void *b, void *c)
 {
-    (void)a; (void)b;
+    (void)a; (void)b; (void)c;
     return ERR_NOT_SUPPORTED;
 }
-static WINAPI HANDLE tt_InternalIcmpCreateFileEx(DWORD af, DWORD flags)
+static WINAPI HANDLE tt_InternalIcmpCreateFileEx(DWORD af)
 {
-    (void)flags;
     return af == WS_AF_INET6 ? tt_Icmp6CreateFile() : tt_IcmpCreateFile();
 }
 

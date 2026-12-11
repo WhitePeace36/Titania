@@ -5487,18 +5487,33 @@ static WINAPI DNS_RECORD_ *tt_DnsRecordBuild_W(void *rrset, const WCHAR *owner, 
 
 /* ================================================================== Win26100 dnsapi completeness (+254 -> 100%) */
 namespace {
+struct DnsConnProxyStore {
+    DWORD type = 0, flags = 0, sw = 1;
+    WORD port = 0;
+    std::string friendly, server, user, pass, excep, extra, script;
+};
+struct DnsQueryBlob_ {
+    DWORD status = 0;
+    LONG refs = 1;
+    DNS_RECORD_ *records = nullptr;
+};
+struct HostsFileEntry_ {
+    FILE *fp = nullptr;
+    int refs = 1;
+};
 pthread_mutex_t g_dns26_mu = PTHREAD_MUTEX_INITIALIZER;
 std::atomic<void *> g_dns_debug_globals{ nullptr };
 std::unordered_map<DWORD, DWORD> *g_dns_cfg_dwords;
 std::unordered_map<std::string, std::vector<BYTE>> *g_dns_cfg_vals;
-std::unordered_map<std::string, std::string> *g_dns_conn_proxy;
+std::unordered_map<std::string, DnsConnProxyStore> *g_dns_conn_proxy;
 std::unordered_map<std::string, std::vector<BYTE>> *g_dns_conn_policy;
 std::unordered_map<std::u16string, std::vector<BYTE>> *g_dns_nrpt_rules;
 std::unordered_map<std::string, std::vector<BYTE>> *g_dns_wk_props;
 std::vector<DWORD> *g_dns_retry_timeouts;
 std::unordered_set<int> *g_dns_sockets;
-std::unordered_set<void *> *g_dns_blobs;
-std::unordered_set<void *> *g_dns_hosts_fps;
+std::unordered_map<uintptr_t, DnsQueryBlob_ *> *g_dns_blobs;
+std::unordered_map<uintptr_t, HostsFileEntry_ *> *g_dns_hosts_map;
+uintptr_t g_dns26_next_h = 0x74002u;
 std::atomic<int> g_dns_zt_enabled{ 0 };
 std::atomic<uint32_t> g_dns_net_ver{ 1 };
 std::atomic<uint16_t> g_dns_xid_seq{ 0x1337u };
@@ -5566,16 +5581,12 @@ struct DnsMsgBuf_ {
     BYTE MessageHead[12];
     BYTE MessageBody[512];
 };
-struct DnsQueryBlob_ {
-    uint32_t magic;
-    std::atomic<LONG> refs;
-    DWORD status;
-    DNS_RECORD_ *records;
-};
 struct HostsFileCtx_ {
     uint32_t magic;
-    FILE *fp;
+    uintptr_t handle;
 };
+struct DnsGuid_ { DWORD d1; WORD d2, d3; BYTE d4[8]; };
+static_assert(sizeof(DnsGuid_) == 16, "GUID size");
 } // namespace
 
 /* 1. Globals, Debug, String/Addr/Reverse/Record Utilities (20) */
@@ -5587,29 +5598,17 @@ static WINAPI DWORD tt_DnsDisableIdnEncoding(DWORD flags, const WCHAR *name)
     if (name && !dns26_wstr(name, s, 1024)) return ERROR_INVALID_PARAMETER;
     return 0;
 }
-static WINAPI DWORD tt_DnsUnicodeToUtf8(const WCHAR *in, DWORD in_len, char *out, DWORD out_len)
+static WINAPI DWORD tt_DnsUnicodeToUtf8(const WCHAR *in, DWORD in_len)
 {
     if (!in || !in_len || !tt_mem_readable(in, (size_t)in_len * sizeof(WCHAR))) return 0;
     int need = tt_utf16_to_utf8(in, (int)in_len, nullptr, 0);
-    if (need <= 0) return 0;
-    if (!out || !out_len) return (DWORD)need;
-    if ((DWORD)need > out_len || !tt_mem_writable(out, out_len)) { tt_set_last_error(ERROR_MORE_DATA); return 0; }
-    int w = tt_utf16_to_utf8(in, (int)in_len, out, (int)out_len);
-    if (w < 0) return 0;
-    if ((DWORD)w < out_len) out[w] = 0;
-    return (DWORD)w;
+    return need > 0 ? (DWORD)need : 0;
 }
-static WINAPI DWORD tt_DnsUtf8ToUnicode(const char *in, DWORD in_len, WCHAR *out, DWORD out_len)
+static WINAPI DWORD tt_DnsUtf8ToUnicode(const char *in, DWORD in_len)
 {
     if (!in || !in_len || !tt_mem_readable(in, in_len)) return 0;
     int need = tt_utf8_to_utf16(in, (int)in_len, nullptr, 0);
-    if (need <= 0) return 0;
-    if (!out || !out_len) return (DWORD)need;
-    if ((DWORD)need > out_len || !tt_mem_writable(out, (size_t)out_len * sizeof(WCHAR))) { tt_set_last_error(ERROR_MORE_DATA); return 0; }
-    int w = tt_utf8_to_utf16(in, (int)in_len, out, (int)out_len);
-    if (w < 0) return 0;
-    if ((DWORD)w < out_len) out[w] = 0;
-    return (DWORD)w;
+    return need > 0 ? (DWORD)need : 0;
 }
 static WINAPI BOOL tt_DnsStringToAddress(BYTE *addr, DWORD *addr_len, BOOL *is_v6, const char *str, DWORD flags)
 {
@@ -5765,7 +5764,7 @@ static WINAPI BOOL tt_DnsAddrBuildFromDnsRecord(DnsAddr_ *addr, const DNS_RECORD
         return TRUE;
     }
     if (rec->wType == T_AAAA_ && tt_mem_readable(rec, offsetof(DNS_RECORD_, Data) + 16)) {
-        struct sockaddr_in6 s6 = {}; s6.sin6_family = AF_INET6; memcpy(&s6.sin6_addr, rec->Data.AAAA, 16);
+        struct sockaddr_in6 s6 = {}; s6.sin6_family = 23u /* WS_AF_INET6 */; memcpy(&s6.sin6_addr, rec->Data.AAAA, 16);
         memcpy(addr->MaxSa, &s6, sizeof s6); addr->DnsAddrUserDword[0] = sizeof(s6);
         return TRUE;
     }
@@ -5811,7 +5810,7 @@ static WINAPI DWORD tt_DnsGetDdrInfo(const void *req, void *res, void *cancel)
 }
 static WINAPI DWORD tt_DnsGetDdrInfoInternal(const void *req, void *res, void *cancel) { return tt_DnsGetDdrInfo(req, res, cancel); }
 static WINAPI DWORD tt_DnsGetDdrInfoCancel(void *cancel) { return cancel ? 0 : ERROR_INVALID_PARAMETER; }
-static WINAPI BOOL tt_DnsGetCacheDataTableEx(DWORD flags, DNS_CACHE_ENTRY_ **out) { (void)flags; return tt_DnsGetCacheDataTable(out); }
+static WINAPI BOOL tt_DnsGetCacheDataTableEx(DWORD flags, DNS_CACHE_ENTRY_ **out, void *extra) { (void)flags; (void)extra; return tt_DnsGetCacheDataTable(out); }
 static WINAPI DWORD tt_DnsGetCacheRecords(const WCHAR *name, WORD type, DWORD flags, DNS_RECORD_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
@@ -5827,27 +5826,27 @@ static WINAPI DWORD tt_DnsValidateServerStatus(const void *sa, const WCHAR *quer
 }
 static WINAPI DWORD tt_DnsValidateServer_W(const DWORD *ip, const WCHAR *query, DWORD *status) { return tt_DnsValidateServerStatus(ip, query, status); }
 static WINAPI DWORD tt_DnsValidateServer_A(const DWORD *ip, const char *query, DWORD *status) { (void)query; return tt_DnsValidateServerStatus(ip, nullptr, status); }
-static WINAPI DWORD tt_DnsValidateServerArray_W(DWORD cnt, const DWORD *ips, const WCHAR *query, DWORD *statuses)
+static WINAPI DWORD tt_DnsValidateServerArray_W(DWORD cnt, const DWORD *ips, const WCHAR *query)
 {
     (void)query;
     if (cnt && (!ips || !tt_mem_readable(ips, (size_t)cnt * 4))) return ERROR_INVALID_PARAMETER;
-    if (statuses && cnt && tt_mem_writable(statuses, (size_t)cnt * 4)) memset(statuses, 0, (size_t)cnt * 4);
     return 0;
 }
-static WINAPI DWORD tt_DnsValidateServerArray_A(DWORD cnt, const DWORD *ips, const char *query, DWORD *statuses)
-{ (void)query; return tt_DnsValidateServerArray_W(cnt, ips, nullptr, statuses); }
+static WINAPI DWORD tt_DnsValidateServerArray_A(DWORD cnt, const DWORD *ips, const char *query)
+{ (void)query; return tt_DnsValidateServerArray_W(cnt, ips, nullptr); }
 static WINAPI DWORD tt_DnsResolverOp(DWORD op, void *in, void *out) { (void)op; (void)in; (void)out; return 0; }
-static WINAPI DWORD tt_DnsResolverQueryHvsi(const WCHAR *name, WORD type, DWORD opts, DNS_RECORD_ **out)
-{ return (DWORD)tt_DnsQuery_W(name, type, opts, nullptr, out, nullptr); }
+static WINAPI DWORD tt_DnsResolverQueryHvsi(const WCHAR *name, WORD type, DWORD opts, DNS_RECORD_ **out,
+                                            void *a5, void *a6, void *a7, void *a8)
+{ (void)a5; (void)a6; (void)a7; (void)a8; return (DWORD)tt_DnsQuery_W(name, type, opts, nullptr, out, nullptr); }
 static WINAPI DWORD tt_DnsNotifyResolverEx(DWORD id, DWORD flags, DWORD cookie, void *res) { (void)id; (void)flags; (void)cookie; (void)res; return 0; }
 static WINAPI DWORD tt_DnsNotifyResolverClusterIp(const void *addr, BOOL add) { (void)addr; (void)add; return 0; }
 static WINAPI DWORD tt_DnsApiOnNetworkChange(void) { g_dns_net_ver.fetch_add(1, std::memory_order_acq_rel); return 0; }
-static WINAPI void tt_DnsCleanupTcpConnections(void) {}
+static WINAPI void tt_DnsCleanupTcpConnections(void *p) { (void)p; }
 static WINAPI DWORD tt_DnsUpdateCaptivePortalPresence(BOOL present) { (void)present; return 0; }
 static WINAPI DWORD tt_DnsUpdateMachinePresence(void) { return 0; }
-static WINAPI void tt_DnsLogEvent(DWORD id, WORD cnt, const void *strs, const void *data, DWORD err)
-{ (void)id; (void)cnt; (void)strs; (void)data; (void)err; }
-static WINAPI void tt_DnsTraceServerConfig(const void *cfg) { (void)cfg; }
+static WINAPI void tt_DnsLogEvent(DWORD id, WORD cnt, const void *strs, DWORD err)
+{ (void)id; (void)cnt; (void)strs; (void)err; }
+static WINAPI void tt_DnsTraceServerConfig(const void *cfg, void *a2, void *a3) { (void)cfg; (void)a2; (void)a3; }
 
 /* 3. Config, Settings, Servers, Retry Timeouts (28) */
 static WINAPI DWORD tt_DnsQueryConfigDword(DWORD flag, const WCHAR *adapter)
@@ -5879,8 +5878,9 @@ static WINAPI DWORD tt_DnsSetConfigDword(DWORD flag, const WCHAR *adapter, DWORD
     pthread_mutex_unlock(&g_dns26_mu);
     return 0;
 }
-static WINAPI DWORD tt_DnsSetConfigValue(DWORD flag, const WCHAR *adapter, const BYTE *data, DWORD len)
+static WINAPI DWORD tt_DnsSetConfigValue(DWORD flag, const WCHAR *adapter, const BYTE *data, DWORD len, DWORD extra)
 {
+    (void)extra;
     if (len && (!data || !tt_mem_readable(data, len))) return ERROR_INVALID_PARAMETER;
     std::u16string a;
     if (adapter && !dns26_wstr(adapter, a, 256)) return ERROR_INVALID_PARAMETER;
@@ -5908,17 +5908,30 @@ static WINAPI DWORD tt_DnsSetSettings(const void *s)
     return fn ? fn(s) : ERROR_NOT_SUPPORTED;
 }
 static WINAPI DWORD tt_DnsDeleteSettings(void *s) { (void)s; return 0; }
-static WINAPI DWORD tt_DnsGetInterfaceSettings(const void *guid, void *s)
+static WINAPI DWORD tt_DnsGetInterfaceSettings(DnsGuid_ guid, void *s)
 {
-    if (!guid || !tt_mem_readable(guid, 16) || !s || !tt_mem_writable(s, 32)) return ERROR_INVALID_PARAMETER;
+    typedef DWORD (WINAPI *fn_t)(DnsGuid_, void *);
+    static void *slot;
+    auto fn = (fn_t)tt_cached_builtin(&slot, "iphlpapi", "GetInterfaceDnsSettings");
+    if (fn) return fn(guid, s);
+    if (!s || !tt_mem_writable(s, 32)) return ERROR_INVALID_PARAMETER;
     memset(s, 0, 32);
     DWORD ver = 1; memcpy(s, &ver, 4);
     return 0;
 }
-static WINAPI DWORD tt_DnsGetInterfaceSettingsInProc(const void *guid, void *s) { return tt_DnsGetInterfaceSettings(guid, s); }
-static WINAPI DWORD tt_DnsSetInterfaceSettings(const void *guid, const void *s)
+static WINAPI DWORD tt_DnsGetInterfaceSettingsInProc(const void *guid, void *s)
 {
-    if (!guid || !tt_mem_readable(guid, 16) || !s || !tt_mem_readable(s, 16)) return ERROR_INVALID_PARAMETER;
+    if (!guid || !tt_mem_readable(guid, sizeof(DnsGuid_))) return ERROR_INVALID_PARAMETER;
+    DnsGuid_ g; memcpy(&g, guid, sizeof g);
+    return tt_DnsGetInterfaceSettings(g, s);
+}
+static WINAPI DWORD tt_DnsSetInterfaceSettings(DnsGuid_ guid, const void *s)
+{
+    typedef DWORD (WINAPI *fn_t)(DnsGuid_, const void *);
+    static void *slot;
+    auto fn = (fn_t)tt_cached_builtin(&slot, "iphlpapi", "SetInterfaceDnsSettings");
+    if (fn) return fn(guid, s);
+    if (!s || !tt_mem_readable(s, 16)) return ERROR_INVALID_PARAMETER;
     return 0;
 }
 static WINAPI void tt_DnsFreeCustomServers(DWORD *cnt, void **servers)
@@ -5926,14 +5939,17 @@ static WINAPI void tt_DnsFreeCustomServers(DWORD *cnt, void **servers)
     if (servers && tt_mem_writable(servers, sizeof *servers)) { tt_DnsApiFree(*servers); *servers = nullptr; }
     if (cnt && tt_mem_writable(cnt, sizeof *cnt)) *cnt = 0;
 }
-static WINAPI DWORD tt_DnsGetApplicationIdentifier(const WCHAR *app, WCHAR **id_out)
+static WINAPI DWORD tt_DnsGetApplicationIdentifier(const WCHAR *app, WCHAR **id_out, DWORD *len_out)
 {
+    if (len_out && tt_mem_writable(len_out, sizeof *len_out)) *len_out = 0;
     if (!id_out || !tt_mem_writable(id_out, sizeof *id_out)) return ERROR_INVALID_PARAMETER;
     *id_out = nullptr;
     std::u16string a;
     if (!app || !dns26_wstr(app, a, 1024) || a.empty()) return ERROR_INVALID_PARAMETER;
     *id_out = dns26_wdup(a);
-    return *id_out ? 0 : ERROR_NOT_ENOUGH_MEMORY;
+    if (!*id_out) return ERROR_NOT_ENOUGH_MEMORY;
+    if (len_out && tt_mem_writable(len_out, sizeof *len_out)) *len_out = (DWORD)a.size();
+    return 0;
 }
 static WINAPI DWORD tt_DnsGetApplicationSettings(DWORD *cnt, void **servers, void *settings)
 {
@@ -5959,13 +5975,15 @@ static WINAPI DWORD tt_DnsGetNetworkServers(DWORD *cnt, void **servers)
     return 0;
 }
 static WINAPI void tt_DnsFreeNetworkServers(void *servers) { tt_DnsApiFree(servers); }
-static WINAPI DWORD tt_DnsGetAdaptersInfo(void **info)
+static WINAPI DWORD tt_DnsGetAdaptersInfo(void **info, void *a2, void *a3, void *a4, void *a5, void *a6)
 {
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)a6;
     if (!info || !tt_mem_writable(info, sizeof *info)) return ERROR_INVALID_PARAMETER;
     *info = tt_DnsGetNetworkInformation();
     return *info ? 0 : ERROR_NOT_ENOUGH_MEMORY;
 }
-static WINAPI void tt_DnsFreeAdaptersInfo(void *info) { if (info) tt_DnsFreeNetworkInformation((DNS_NETWORK_INFORMATION_ *)info); }
+static WINAPI void tt_DnsFreeAdaptersInfo(void *info, void *a2)
+{ (void)a2; if (info) tt_DnsFreeNetworkInformation((DNS_NETWORK_INFORMATION_ *)info); }
 static WINAPI void tt_DnsFreeConfigStructure(void *p, DWORD config) { (void)config; tt_DnsApiFree(p); }
 static WINAPI DWORD tt_DnsGetWellKnownServers(DWORD *cnt, void **servers)
 {
@@ -6019,8 +6037,9 @@ static WINAPI DWORD tt_DnsDeleteWellKnownServerProperty(const WCHAR *srv, DWORD 
 }
 static WINAPI void tt_DnsFreeWellKnownServerProperty(void *p) { tt_DnsApiFree(p); }
 static WINAPI void tt_DnsFreeWellKnownServerPropertyEx(void *p, DWORD flags) { (void)flags; tt_DnsApiFree(p); }
-static WINAPI DWORD tt_DnsGetQueryRetryTimeouts(DWORD *cnt, DWORD **timeouts)
+static WINAPI DWORD tt_DnsGetQueryRetryTimeouts(DWORD *cnt, DWORD **timeouts, void *a3, void *a4, void *a5, void *a6)
 {
+    (void)a3; (void)a4; (void)a5; (void)a6;
     if (!cnt || !tt_mem_writable(cnt, sizeof *cnt) || !timeouts || !tt_mem_writable(timeouts, sizeof *timeouts))
         return ERROR_INVALID_PARAMETER;
     std::vector<DWORD> snap;
@@ -6034,8 +6053,9 @@ static WINAPI DWORD tt_DnsGetQueryRetryTimeouts(DWORD *cnt, DWORD **timeouts)
     *cnt = (DWORD)snap.size(); *timeouts = arr;
     return 0;
 }
-static WINAPI DWORD tt_DnsSetQueryRetryTimeouts(DWORD cnt, const DWORD *timeouts)
+static WINAPI DWORD tt_DnsSetQueryRetryTimeouts(DWORD cnt, const DWORD *timeouts, void *a3, void *a4, void *a5, void *a6)
 {
+    (void)a3; (void)a4; (void)a5; (void)a6;
     if (!cnt || cnt > 32 || !timeouts || !tt_mem_readable(timeouts, (size_t)cnt * sizeof(DWORD)))
         return ERROR_INVALID_PARAMETER;
     pthread_mutex_lock(&g_dns26_mu);
@@ -6045,8 +6065,9 @@ static WINAPI DWORD tt_DnsSetQueryRetryTimeouts(DWORD cnt, const DWORD *timeouts
     pthread_mutex_unlock(&g_dns26_mu);
     return 0;
 }
-static WINAPI DWORD tt_DnsResetQueryRetryTimeouts(void)
+static WINAPI DWORD tt_DnsResetQueryRetryTimeouts(void *a1, void *a2, void *a3, void *a4)
 {
+    (void)a1; (void)a2; (void)a3; (void)a4;
     pthread_mutex_lock(&g_dns26_mu);
     if (g_dns_retry_timeouts) g_dns_retry_timeouts->clear();
     pthread_mutex_unlock(&g_dns26_mu);
@@ -6054,19 +6075,69 @@ static WINAPI DWORD tt_DnsResetQueryRetryTimeouts(void)
 }
 
 /* 4. Connection Proxy & Policy (22) */
-struct DnsConnProxyInfo_ { DWORD version; WCHAR *server; DWORD flags; DWORD type; DWORD port; WCHAR *friendly; WCHAR *user; WCHAR *pass; WCHAR *excep; WCHAR *pac; };
-struct DnsConnNameList_ { DWORD count; WCHAR **names; };
-struct DnsConnProxyList_ { DWORD count; DnsConnProxyInfo_ *proxies; };
+struct DnsConnProxyInfo_ {
+    DWORD version;
+    WCHAR *friendly_name;
+    DWORD flags;
+    DWORD sw; /* 1=CONFIG, 2=SCRIPT, 3=WPAD */
+    union {
+        struct {
+            WCHAR *server;
+            WCHAR *user;
+            WCHAR *pass;
+            WCHAR *excep;
+            WCHAR *extra;
+            WORD port;
+        } config;
+        struct {
+            WCHAR *script;
+            WCHAR *user;
+            WCHAR *pass;
+        } script;
+    };
+};
+struct DnsConnProxyInfoEx_ {
+    DnsConnProxyInfo_ proxy_info;
+    DWORD if_index;
+    WCHAR *conn_name;
+    BOOL direct_cfg;
+    HANDLE h_conn;
+};
+struct DnsConnName_ { WCHAR wszName[65]; };
+struct DnsConnNameList_ { DWORD count; DnsConnName_ *names; };
+struct DnsConnProxyElement_ { DWORD type; DnsConnProxyInfo_ info; };
+struct DnsConnProxyList_ { DWORD count; DnsConnProxyElement_ *proxies; };
+struct DnsProxyInfo_ {
+    DWORD version;
+    DWORD proxy_type;
+    WCHAR *proxy_name;
+};
+static_assert(sizeof(DnsProxyInfo_) == (TT_64 ? 16 : 12), "DNS_PROXY_INFORMATION size");
+
 static WINAPI DWORD tt_DnsConnectionSetProxyInfo(const WCHAR *conn, DWORD type, const DnsConnProxyInfo_ *info)
 {
-    (void)type;
-    std::u16string c, s;
+    std::u16string c;
     if (!dns26_wstr(conn, c, 260) || !info || !tt_mem_readable(info, sizeof *info)) return ERROR_INVALID_PARAMETER;
-    if (info->server && !dns26_wstr(info->server, s, 1024)) return ERROR_INVALID_PARAMETER;
+    DnsConnProxyStore st;
+    st.type = type; st.flags = info->flags; st.sw = info->sw;
+    std::u16string tmp;
+    if (info->friendly_name) { if (!dns26_wstr(info->friendly_name, tmp, 1024)) return ERROR_INVALID_PARAMETER; st.friendly = dns26_u16_to_u8(tmp); }
+    if (info->sw == 2u) {
+        if (info->script.script) { if (!dns26_wstr(info->script.script, tmp, 4096)) return ERROR_INVALID_PARAMETER; st.script = dns26_u16_to_u8(tmp); }
+        if (info->script.user) { if (!dns26_wstr(info->script.user, tmp, 1024)) return ERROR_INVALID_PARAMETER; st.user = dns26_u16_to_u8(tmp); }
+        if (info->script.pass) { if (!dns26_wstr(info->script.pass, tmp, 1024)) return ERROR_INVALID_PARAMETER; st.pass = dns26_u16_to_u8(tmp); }
+    } else if (info->sw == 1u) {
+        st.port = info->config.port;
+        if (info->config.server) { if (!dns26_wstr(info->config.server, tmp, 4096)) return ERROR_INVALID_PARAMETER; st.server = dns26_u16_to_u8(tmp); }
+        if (info->config.user) { if (!dns26_wstr(info->config.user, tmp, 1024)) return ERROR_INVALID_PARAMETER; st.user = dns26_u16_to_u8(tmp); }
+        if (info->config.pass) { if (!dns26_wstr(info->config.pass, tmp, 1024)) return ERROR_INVALID_PARAMETER; st.pass = dns26_u16_to_u8(tmp); }
+        if (info->config.excep) { if (!dns26_wstr(info->config.excep, tmp, 4096)) return ERROR_INVALID_PARAMETER; st.excep = dns26_u16_to_u8(tmp); }
+        if (info->config.extra) { if (!dns26_wstr(info->config.extra, tmp, 4096)) return ERROR_INVALID_PARAMETER; st.extra = dns26_u16_to_u8(tmp); }
+    }
     pthread_mutex_lock(&g_dns26_mu);
-    if (!g_dns_conn_proxy) g_dns_conn_proxy = new (std::nothrow) std::unordered_map<std::string, std::string>;
+    if (!g_dns_conn_proxy) g_dns_conn_proxy = new (std::nothrow) std::unordered_map<std::string, DnsConnProxyStore>;
     if (!g_dns_conn_proxy) { pthread_mutex_unlock(&g_dns26_mu); return ERROR_NOT_ENOUGH_MEMORY; }
-    (*g_dns_conn_proxy)[dns26_u16_to_u8(c)] = dns26_u16_to_u8(s);
+    (*g_dns_conn_proxy)[dns26_u16_to_u8(c)] = std::move(st);
     pthread_mutex_unlock(&g_dns26_mu);
     return 0;
 }
@@ -6076,14 +6147,30 @@ static WINAPI DWORD tt_DnsConnectionGetProxyInfo(const WCHAR *conn, DWORD type, 
     std::u16string c;
     if (!dns26_wstr(conn, c, 260) || !info || !tt_mem_writable(info, sizeof *info)) return ERROR_INVALID_PARAMETER;
     memset(info, 0, sizeof *info);
-    std::string key = dns26_u16_to_u8(c), srv;
+    std::string key = dns26_u16_to_u8(c);
+    DnsConnProxyStore snap;
     bool hit = false;
     pthread_mutex_lock(&g_dns26_mu);
-    if (g_dns_conn_proxy && g_dns_conn_proxy->count(key)) { srv = (*g_dns_conn_proxy)[key]; hit = true; }
+    if (g_dns_conn_proxy) {
+        auto it = g_dns_conn_proxy->find(key);
+        if (it != g_dns_conn_proxy->end()) { snap = it->second; hit = true; }
+    }
     pthread_mutex_unlock(&g_dns26_mu);
     if (!hit) return ERROR_FILE_NOT_FOUND;
-    info->version = 1;
-    if (!srv.empty()) info->server = dns26_wdup_a(srv.c_str());
+    info->version = 1; info->flags = snap.flags; info->sw = snap.sw;
+    if (!snap.friendly.empty()) info->friendly_name = dns26_wdup_a(snap.friendly.c_str());
+    if (snap.sw == 2u) {
+        if (!snap.script.empty()) info->script.script = dns26_wdup_a(snap.script.c_str());
+        if (!snap.user.empty()) info->script.user = dns26_wdup_a(snap.user.c_str());
+        if (!snap.pass.empty()) info->script.pass = dns26_wdup_a(snap.pass.c_str());
+    } else if (snap.sw == 1u) {
+        info->config.port = snap.port;
+        if (!snap.server.empty()) info->config.server = dns26_wdup_a(snap.server.c_str());
+        if (!snap.user.empty()) info->config.user = dns26_wdup_a(snap.user.c_str());
+        if (!snap.pass.empty()) info->config.pass = dns26_wdup_a(snap.pass.c_str());
+        if (!snap.excep.empty()) info->config.excep = dns26_wdup_a(snap.excep.c_str());
+        if (!snap.extra.empty()) info->config.extra = dns26_wdup_a(snap.extra.c_str());
+    }
     return 0;
 }
 static WINAPI DWORD tt_DnsConnectionDeleteProxyInfo(const WCHAR *conn, DWORD type)
@@ -6099,11 +6186,23 @@ static WINAPI DWORD tt_DnsConnectionDeleteProxyInfo(const WCHAR *conn, DWORD typ
 static WINAPI void tt_DnsConnectionFreeProxyInfo(DnsConnProxyInfo_ *info)
 {
     if (!info || !tt_mem_writable(info, sizeof *info)) return;
-    tt_DnsApiFree(info->server); tt_DnsApiFree(info->friendly); tt_DnsApiFree(info->user);
-    tt_DnsApiFree(info->pass); tt_DnsApiFree(info->excep); tt_DnsApiFree(info->pac);
+    tt_DnsApiFree(info->friendly_name);
+    if (info->sw == 2u) {
+        tt_DnsApiFree(info->script.script); tt_DnsApiFree(info->script.user); tt_DnsApiFree(info->script.pass);
+    } else if (info->sw == 1u) {
+        tt_DnsApiFree(info->config.server); tt_DnsApiFree(info->config.user); tt_DnsApiFree(info->config.pass);
+        tt_DnsApiFree(info->config.excep); tt_DnsApiFree(info->config.extra);
+    }
     memset(info, 0, sizeof *info);
 }
-static WINAPI void tt_DnsConnectionFreeProxyInfoEx(void *info) { tt_DnsApiFree(info); }
+static WINAPI void tt_DnsConnectionFreeProxyInfoEx(DnsConnProxyInfoEx_ *info)
+{
+    if (!info || !tt_mem_writable(info, sizeof *info)) return;
+    tt_DnsConnectionFreeProxyInfo(&info->proxy_info);
+    tt_DnsApiFree(info->conn_name);
+    info->conn_name = nullptr;
+    info->if_index = 0; info->direct_cfg = FALSE; info->h_conn = nullptr;
+}
 static WINAPI DWORD tt_DnsConnectionGetNameList(DnsConnNameList_ *list)
 {
     if (!list || !tt_mem_writable(list, sizeof *list)) return ERROR_INVALID_PARAMETER;
@@ -6113,21 +6212,20 @@ static WINAPI DWORD tt_DnsConnectionGetNameList(DnsConnNameList_ *list)
     if (g_dns_conn_proxy) for (const auto &kv : *g_dns_conn_proxy) if (!kv.first.empty()) keys.push_back(kv.first);
     pthread_mutex_unlock(&g_dns26_mu);
     if (keys.empty()) return 0;
-    WCHAR **arr = (WCHAR **)tt_DnsApiAllocZero((DWORD)(keys.size() * sizeof(WCHAR *)));
+    auto *arr = (DnsConnName_ *)tt_DnsApiAllocZero((DWORD)(keys.size() * sizeof(DnsConnName_)));
     if (!arr) return ERROR_NOT_ENOUGH_MEMORY;
-    for (size_t i = 0; i < keys.size(); i++) arr[i] = dns26_wdup_a(keys[i].c_str());
+    for (size_t i = 0; i < keys.size(); i++) {
+        size_t n = std::min<size_t>(keys[i].size(), 64);
+        for (size_t j = 0; j < n; j++) arr[i].wszName[j] = (WCHAR)(unsigned char)keys[i][j];
+        arr[i].wszName[n] = 0;
+    }
     list->count = (DWORD)keys.size(); list->names = arr;
     return 0;
 }
 static WINAPI void tt_DnsConnectionFreeNameList(DnsConnNameList_ *list)
 {
     if (!list || !tt_mem_writable(list, sizeof *list)) return;
-    if (list->names) {
-        size_t bytes = 0;
-        if (list->count && !__builtin_mul_overflow((size_t)list->count, sizeof(WCHAR *), &bytes) && tt_mem_readable(list->names, bytes))
-            for (DWORD i = 0; i < list->count; i++) tt_DnsApiFree(list->names[i]);
-        tt_DnsApiFree(list->names);
-    }
+    tt_DnsApiFree(list->names);
     list->count = 0; list->names = nullptr;
 }
 static WINAPI DWORD tt_DnsConnectionGetProxyList(const WCHAR *conn, DnsConnProxyList_ *list)
@@ -6137,9 +6235,10 @@ static WINAPI DWORD tt_DnsConnectionGetProxyList(const WCHAR *conn, DnsConnProxy
     DnsConnProxyInfo_ single = {};
     DWORD err = tt_DnsConnectionGetProxyInfo(conn, 0, &single);
     if (err) return err == ERROR_FILE_NOT_FOUND ? 0 : err;
-    auto *arr = (DnsConnProxyInfo_ *)tt_DnsApiAllocZero(sizeof(DnsConnProxyInfo_));
+    auto *arr = (DnsConnProxyElement_ *)tt_DnsApiAllocZero(sizeof(DnsConnProxyElement_));
     if (!arr) { tt_DnsConnectionFreeProxyInfo(&single); return ERROR_NOT_ENOUGH_MEMORY; }
-    *arr = single; list->count = 1; list->proxies = arr;
+    arr->type = 0; arr->info = single;
+    list->count = 1; list->proxies = arr;
     return 0;
 }
 static WINAPI void tt_DnsConnectionFreeProxyList(DnsConnProxyList_ *list)
@@ -6147,13 +6246,13 @@ static WINAPI void tt_DnsConnectionFreeProxyList(DnsConnProxyList_ *list)
     if (!list || !tt_mem_writable(list, sizeof *list)) return;
     if (list->proxies) {
         size_t bytes = 0;
-        if (list->count && !__builtin_mul_overflow((size_t)list->count, sizeof(DnsConnProxyInfo_), &bytes) && tt_mem_writable(list->proxies, bytes))
-            for (DWORD i = 0; i < list->count; i++) tt_DnsConnectionFreeProxyInfo(&list->proxies[i]);
+        if (list->count && !__builtin_mul_overflow((size_t)list->count, sizeof(DnsConnProxyElement_), &bytes) && tt_mem_writable(list->proxies, bytes))
+            for (DWORD i = 0; i < list->count; i++) tt_DnsConnectionFreeProxyInfo(&list->proxies[i].info);
         tt_DnsApiFree(list->proxies);
     }
     list->count = 0; list->proxies = nullptr;
 }
-static WINAPI DWORD tt_DnsConnectionGetProxyInfoForHostUrl(const WCHAR *url, const BYTE *sid, DWORD sid_len, DWORD flags, DnsConnProxyInfo_ *info)
+static WINAPI DWORD tt_DnsConnectionGetProxyInfoForHostUrl(const WCHAR *url, const BYTE *sid, DWORD sid_len, DWORD flags, DnsConnProxyInfoEx_ *info)
 {
     (void)sid; (void)sid_len; (void)flags;
     std::u16string u;
@@ -6161,14 +6260,14 @@ static WINAPI DWORD tt_DnsConnectionGetProxyInfoForHostUrl(const WCHAR *url, con
     memset(info, 0, sizeof *info);
     return ERROR_FILE_NOT_FOUND;
 }
-static WINAPI DWORD tt_DnsConnectionGetProxyInfoForHostUrlEx(const WCHAR *url, const BYTE *sid, DWORD sid_len, DWORD flags, const WCHAR *conn, void *info)
+static WINAPI DWORD tt_DnsConnectionGetProxyInfoForHostUrlEx(const WCHAR *url, const BYTE *sid, DWORD sid_len, DWORD flags, const WCHAR *conn, DnsConnProxyInfoEx_ *info)
 {
     (void)conn;
-    return tt_DnsConnectionGetProxyInfoForHostUrl(url, sid, sid_len, flags, (DnsConnProxyInfo_ *)info);
+    return tt_DnsConnectionGetProxyInfoForHostUrl(url, sid, sid_len, flags, info);
 }
-static WINAPI DWORD tt_DnsConnectionGetHandleForHostUrlPrivate(const WCHAR *url, DWORD flags, HANDLE *out)
+static WINAPI DWORD tt_DnsConnectionGetHandleForHostUrlPrivate(const WCHAR *url, DWORD flags, HANDLE *out, void *a4, void *a5, void *a6)
 {
-    (void)flags;
+    (void)flags; (void)a4; (void)a5; (void)a6;
     if (!out || !tt_mem_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
     *out = nullptr;
     std::u16string u;
@@ -6185,7 +6284,8 @@ static WINAPI DWORD tt_DnsConnectionSetPolicyEntries(DWORD tag, const void *list
     pthread_mutex_unlock(&g_dns26_mu);
     return 0;
 }
-static WINAPI DWORD tt_DnsConnectionSetPolicyEntriesPrivate(DWORD tag, const void *list) { return tt_DnsConnectionSetPolicyEntries(tag, list); }
+static WINAPI DWORD tt_DnsConnectionSetPolicyEntriesPrivate(DWORD tag, const void *list, DWORD extra)
+{ (void)extra; return tt_DnsConnectionSetPolicyEntries(tag, list); }
 static WINAPI DWORD tt_DnsConnectionDeletePolicyEntries(DWORD tag)
 {
     pthread_mutex_lock(&g_dns26_mu);
@@ -6193,21 +6293,22 @@ static WINAPI DWORD tt_DnsConnectionDeletePolicyEntries(DWORD tag)
     pthread_mutex_unlock(&g_dns26_mu);
     return 0;
 }
-static WINAPI DWORD tt_DnsConnectionDeletePolicyEntriesPrivate(DWORD tag) { return tt_DnsConnectionDeletePolicyEntries(tag); }
+static WINAPI DWORD tt_DnsConnectionDeletePolicyEntriesPrivate(DWORD tag, DWORD extra)
+{ (void)extra; return tt_DnsConnectionDeletePolicyEntries(tag); }
 static WINAPI DWORD tt_DnsConnectionUpdateIfIndexTable(void *entries) { (void)entries; return 0; }
-static WINAPI DWORD tt_DnsGetProxyInformation(const WCHAR *host, void *info, void *def_info, void *cb, void *ctx)
+static WINAPI DWORD tt_DnsGetProxyInformation(const WCHAR *host, DnsProxyInfo_ *info, DnsProxyInfo_ *def_info, void *cb, void *ctx)
 {
     (void)def_info; (void)cb; (void)ctx;
     std::u16string h;
-    if (!host || !dns26_wstr(host, h, 2048) || !info || !tt_mem_writable(info, 24)) return ERROR_INVALID_PARAMETER;
-    memset(info, 0, 24);
-    DWORD ver = 1; memcpy(info, &ver, 4);
+    if (!host || !dns26_wstr(host, h, 2048) || !info || !tt_mem_writable(info, sizeof *info)) return ERROR_INVALID_PARAMETER;
+    memset(info, 0, sizeof *info);
+    info->version = 1;
     return 0;
 }
-static WINAPI DWORD tt_DnsGetProxyInformationEx(const WCHAR *host, void *info, void *def_info, void *cb, void *ctx, DWORD flags)
+static WINAPI DWORD tt_DnsGetProxyInformationEx(const WCHAR *host, DnsProxyInfo_ *info, DnsProxyInfo_ *def_info, void *cb, void *ctx, DWORD flags)
 { (void)flags; return tt_DnsGetProxyInformation(host, info, def_info, cb, ctx); }
-static WINAPI DWORD tt_DnsGetProxyInfoPrivate(const WCHAR *host, void *info)
-{ return tt_DnsGetProxyInformation(host, info, nullptr, nullptr, nullptr); }
+static WINAPI DWORD tt_DnsGetProxyInfoPrivate(const WCHAR *host, DnsProxyInfo_ *info, void *a3, void *a4)
+{ (void)a3; (void)a4; return tt_DnsGetProxyInformation(host, info, nullptr, nullptr, nullptr); }
 static WINAPI void tt_DnsFreeProxyName(WCHAR *name) { tt_DnsApiFree(name); }
 static WINAPI DWORD tt_DnsNotifyProxyConfigChangePrivate(void) { return 0; }
 
@@ -6225,9 +6326,9 @@ static WINAPI DWORD tt_DnsSetNrptRule(const void *rule, const WCHAR *name, BOOL 
     pthread_mutex_unlock(&g_dns26_mu);
     return 0;
 }
-static WINAPI DWORD tt_DnsSetNrptRules(DWORD cnt, const void *rules, BOOL verify)
+static WINAPI DWORD tt_DnsSetNrptRules(DWORD cnt, const void *rules, BOOL verify, DWORD extra)
 {
-    (void)verify;
+    (void)verify; (void)extra;
     if (cnt && (!rules || !tt_mem_readable(rules, sizeof(void *)))) return ERROR_INVALID_PARAMETER;
     return 0;
 }
@@ -6283,18 +6384,20 @@ static WINAPI void tt_DnsFreeNrptRuleNamesList(WCHAR **list, DWORD cnt)
     tt_DnsApiFree(list);
 }
 static WINAPI DWORD tt_DnsCheckNrptRuleIntegrity(const void *rule) { return (rule && tt_mem_readable(rule, 8)) ? 0 : ERROR_INVALID_PARAMETER; }
-static WINAPI DWORD tt_DnsCheckNrptRules(void) { return 0; }
-static WINAPI DWORD tt_WriteDnsNrptRulesToRegistry(DWORD cnt, const void *rules) { (void)cnt; (void)rules; return 0; }
-static WINAPI DWORD tt_DnsGetPolicyTableInfo(const WCHAR *name, void **cfg_out, void **table_out)
+static WINAPI DWORD tt_DnsCheckNrptRules(void *a1, void *a2, void *a3) { (void)a1; (void)a2; (void)a3; return 0; }
+static WINAPI DWORD tt_WriteDnsNrptRulesToRegistry(DWORD cnt, const void *rules, void *a3, void *a4)
+{ (void)cnt; (void)rules; (void)a3; (void)a4; return 0; }
+static WINAPI DWORD tt_DnsGetPolicyTableInfo(const WCHAR *name, void **cfg_out, void **table_out, void *a4)
 {
+    (void)a4;
     if (cfg_out && tt_mem_writable(cfg_out, sizeof *cfg_out)) *cfg_out = nullptr;
     if (table_out && tt_mem_writable(table_out, sizeof *table_out)) *table_out = nullptr;
     std::u16string nm;
     if (name && !dns26_wstr(name, nm, 512)) return ERROR_INVALID_PARAMETER;
     return 0;
 }
-static WINAPI DWORD tt_DnsGetPolicyTableInfoPrivate(const WCHAR *name, void **cfg_out, void **table_out)
-{ return tt_DnsGetPolicyTableInfo(name, cfg_out, table_out); }
+static WINAPI DWORD tt_DnsGetPolicyTableInfoPrivate(const WCHAR *name, void **cfg_out, void **table_out, void *a4)
+{ return tt_DnsGetPolicyTableInfo(name, cfg_out, table_out, a4); }
 static WINAPI void tt_DnsFreePolicyConfig(void *cfg) { tt_DnsApiFree(cfg); }
 static WINAPI DWORD tt_FlushDnsPolicyUnreachableStatus(void) { return 0; }
 
@@ -6336,9 +6439,9 @@ static WINAPI DWORD tt_DnsZtHelperPromoteConfig(void *cfg) { (void)cfg; return 0
 static WINAPI DWORD tt_DnsZtNotifyDnscache(void) { return 0; }
 
 /* 7. DHCP / Local Registration, FAZ & Update (20) */
-static WINAPI DWORD tt_DnsRegisterLocal(const DNS_RECORD_ *rec, DWORD flags)
+static WINAPI DWORD tt_DnsRegisterLocal(const DNS_RECORD_ *rec, DWORD flags, void *a3, void *a4)
 {
-    (void)flags;
+    (void)flags; (void)a3; (void)a4;
     if (!rec || !tt_mem_readable(rec, offsetof(DNS_RECORD_, Data))) return ERROR_INVALID_PARAMETER;
     return 0;
 }
@@ -6349,9 +6452,9 @@ static WINAPI DWORD tt_DnsDeRegisterLocal(const DNS_RECORD_ *rec, DWORD flags)
     return 0;
 }
 static WINAPI DWORD tt_DnsAsyncRegisterHostAddrs(const WCHAR *adapter, const WCHAR *host, const void *addrs, DWORD cnt,
-                                                 const void *servers, DWORD scnt, const WCHAR *domain, const void *cb, DWORD flags)
+                                                 const void *servers, DWORD scnt, const WCHAR *domain, const void *cb, DWORD flags, void *a10)
 {
-    (void)adapter; (void)host; (void)addrs; (void)cnt; (void)servers; (void)scnt; (void)domain; (void)cb; (void)flags;
+    (void)adapter; (void)host; (void)addrs; (void)cnt; (void)servers; (void)scnt; (void)domain; (void)cb; (void)flags; (void)a10;
     return 0;
 }
 static WINAPI DWORD tt_DnsScreenLocalAddrsForRegistration(void *addrs, DWORD cnt, DWORD flags)
@@ -6365,23 +6468,28 @@ static WINAPI DWORD tt_DnsGetLastFailedUpdateInfo(void *info)
 static WINAPI DWORD tt_DnsDhcpRegisterInit(void) { return 0; }
 static WINAPI DWORD tt_DnsDhcpRegisterTerm(void) { return 0; }
 static WINAPI DWORD tt_DnsDhcpRegisterAddrs(const void *p) { (void)p; return 0; }
-static WINAPI DWORD tt_DnsDhcpRegisterHostAddrs(const WCHAR *a, const WCHAR *h, const void *ad, DWORD n, const void *s, DWORD sn, const WCHAR *d, const void *cb, DWORD fl)
-{ return tt_DnsAsyncRegisterHostAddrs(a, h, ad, n, s, sn, d, cb, fl); }
+static WINAPI DWORD tt_DnsDhcpRegisterHostAddrs(const WCHAR *a, const WCHAR *h, const void *ad, DWORD n, const void *s, DWORD sn, const WCHAR *d, const void *cb, DWORD fl, void *a10)
+{ return tt_DnsAsyncRegisterHostAddrs(a, h, ad, n, s, sn, d, cb, fl, a10); }
 static WINAPI DWORD tt_DnsDhcpRemoveRegistrations(void) { return 0; }
 static WINAPI DWORD tt_DnsDhcpSrvRegisterInitialize(void *p) { (void)p; return 0; }
-static WINAPI DWORD tt_DnsDhcpSrvRegisterInitEx(void *p, DWORD flags) { (void)p; (void)flags; return 0; }
+static WINAPI DWORD tt_DnsDhcpSrvRegisterInitEx(void *p, DWORD flags, void *a3) { (void)p; (void)flags; (void)a3; return 0; }
 static WINAPI DWORD tt_DnsDhcpSrvRegisterHostAddr(const void *p) { (void)p; return 0; }
-static WINAPI DWORD tt_DnsDhcpSrvRegisterHostAddrEx(const void *p, DWORD flags) { (void)p; (void)flags; return 0; }
-static WINAPI DWORD tt_DnsDhcpSrvRegisterHostName(const void *p) { (void)p; return 0; }
-static WINAPI DWORD tt_DnsDhcpSrvRegisterHostNameEx(const void *p, DWORD flags) { (void)p; (void)flags; return 0; }
-static WINAPI void *tt_DnsNetworkInfo_CreateFromFAZ(const char *name, DWORD flags, const void *servers, DNS_RECORD_ **rec_out)
+static WINAPI DWORD tt_DnsDhcpSrvRegisterHostAddrEx(const void *p) { (void)p; return 0; }
+static WINAPI DWORD tt_DnsDhcpSrvRegisterHostName(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6,
+                                                  void *a7, void *a8, void *a9, void *a10, void *a11, void *a12)
+{ (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; (void)a10; (void)a11; (void)a12; return 0; }
+static WINAPI DWORD tt_DnsDhcpSrvRegisterHostNameEx(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6,
+                                                    void *a7, void *a8, void *a9, void *a10, void *a11, void *a12,
+                                                    void *a13, void *a14, void *a15)
+{ (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; (void)a10; (void)a11; (void)a12; (void)a13; (void)a14; (void)a15; return 0; }
+static WINAPI void *tt_DnsNetworkInfo_CreateFromFAZ(const char *name, DWORD flags, const void *servers, DNS_RECORD_ **rec_out, void *a5)
 {
-    (void)name; (void)flags; (void)servers;
+    (void)name; (void)flags; (void)servers; (void)a5;
     if (rec_out && tt_mem_writable(rec_out, sizeof *rec_out)) *rec_out = nullptr;
     return tt_DnsGetNetworkInformation();
 }
 static WINAPI void *tt_DnsNetworkInformation_CreateFromFAZ(const char *name, DWORD flags, const void *servers, DNS_RECORD_ **rec_out)
-{ return tt_DnsNetworkInfo_CreateFromFAZ(name, flags, servers, rec_out); }
+{ return tt_DnsNetworkInfo_CreateFromFAZ(name, flags, servers, rec_out, nullptr); }
 static WINAPI BOOL tt_Faz_AreServerListsInSameNameSpace(const char *name, const void *s1, const void *s2)
 { (void)name; (void)s1; (void)s2; return TRUE; }
 static WINAPI DWORD tt_Update_ReplaceAddressRecordsW(const WCHAR *name, DWORD cnt, const DWORD *ips, DWORD ttl, DWORD flags)
@@ -6444,6 +6552,7 @@ static WINAPI BYTE *tt_Dns_ReadPacketName(char *out, WORD *out_len, const BYTE *
             continue;
         }
         if (cur + 1 + len > end || !tt_mem_readable(cur + 1, len)) return nullptr;
+        if (name.size() + 1 + len > 255) return nullptr;
         if (!name.empty()) name.push_back('.');
         name.append((const char *)(cur + 1), len);
         cur += 1 + len;
@@ -6464,7 +6573,7 @@ static WINAPI BYTE *tt_Dns_ReadPacketNameAllocate(char **out, WORD *out_len, con
     *out = nullptr;
     char tmp[512] = {}; WORD len = sizeof tmp;
     BYTE *next = tt_Dns_ReadPacketName(tmp, &len, pos, hdr, end);
-    if (!next) return nullptr;
+    if (!next || len >= sizeof tmp) return nullptr;
     char *cp = (char *)tt_DnsApiAllocZero((DWORD)(len + 1));
     if (!cp) return nullptr;
     memcpy(cp, tmp, len); cp[len] = 0;
@@ -6472,9 +6581,9 @@ static WINAPI BYTE *tt_Dns_ReadPacketNameAllocate(char **out, WORD *out_len, con
     if (out_len && tt_mem_writable(out_len, sizeof *out_len)) *out_len = len;
     return next;
 }
-static WINAPI BYTE *tt_Dns_WriteDottedNameToPacket(BYTE *pos, const BYTE *end, const char *name, const char *dom, WORD off, BOOL unicode)
+static WINAPI BYTE *tt_Dns_WriteDottedNameToPacket(BYTE *pos, const BYTE *end, const char *name, const char *dom)
 {
-    (void)dom; (void)off; (void)unicode;
+    (void)dom;
     if (!pos || !end || !name || pos >= end) return nullptr;
     size_t n = 0;
     if (!tt_safe_cstrnlen(name, 255, &n)) return nullptr;
@@ -6494,9 +6603,10 @@ static WINAPI BYTE *tt_Dns_WriteDottedNameToPacket(BYTE *pos, const BYTE *end, c
 }
 static WINAPI BOOL tt_Dns_WriteQuestionToMessage(DnsMsgBuf_ *m, const char *name, WORD type, BOOL unicode)
 {
+    (void)unicode;
     if (!m || !name || !tt_mem_writable(m, offsetof(DnsMsgBuf_, MessageBody) + 64)) return FALSE;
     BYTE *end = m->MessageBody + m->BufferLength;
-    BYTE *p = tt_Dns_WriteDottedNameToPacket(m->MessageBody, end, name, nullptr, 0, unicode);
+    BYTE *p = tt_Dns_WriteDottedNameToPacket(m->MessageBody, end, name, nullptr);
     if (!p || p + 4 > end || !tt_mem_writable(p, 4)) return FALSE;
     WORD qt = htons(type), qc = htons(1);
     memcpy(p, &qt, 2); memcpy(p + 2, &qc, 2); p += 4;
@@ -6537,21 +6647,23 @@ static WINAPI DWORD tt_Dns_ParsePacketRecord(const BYTE *hdr, const BYTE *pos, v
 { (void)hdr; (void)pos; (void)rr; return 0; }
 static WINAPI DWORD tt_Dns_ExtractRecordsFromMessage(DnsMsgBuf_ *m, DWORD cs, DNS_RECORD_ **out)
 {
-    if (!m || !out || !tt_mem_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
     *out = nullptr;
+    if (!m || !tt_mem_readable(m, offsetof(DnsMsgBuf_, MessageBody))) return ERROR_INVALID_PARAMETER;
+    if (m->MessageLength < 12 || !tt_mem_readable(m->MessageHead, m->MessageLength)) return ERROR_INVALID_PARAMETER;
     return (DWORD)extract(m->MessageHead, m->MessageLength, cs ? (int)cs : CS_UNICODE, out);
 }
-static WINAPI DWORD tt_Dns_ParseMessage(DNS_RECORD_ **out, DnsMsgBuf_ *m, WORD type, DWORD flags)
-{ (void)type; (void)flags; return tt_Dns_ExtractRecordsFromMessage(m, CS_UNICODE, out); }
-static WINAPI BOOL tt_Dns_BuildPacket(DnsMsgBuf_ *m, const char *name, WORD type, DWORD flags)
-{ (void)flags; return tt_Dns_WriteQuestionToMessage(m, name, type, FALSE); }
+static WINAPI DWORD tt_Dns_ParseMessage(DNS_RECORD_ **out, DnsMsgBuf_ *m, WORD type, DWORD flags, void *a5)
+{ (void)type; (void)flags; (void)a5; return tt_Dns_ExtractRecordsFromMessage(m, CS_UNICODE, out); }
+static WINAPI BOOL tt_Dns_BuildPacket(DnsMsgBuf_ *m, const char *name, WORD type, DWORD flags, void *a5, void *a6, void *a7)
+{ (void)flags; (void)a5; (void)a6; (void)a7; return tt_Dns_WriteQuestionToMessage(m, name, type, FALSE); }
 static WINAPI DWORD tt_Dns_AddRecordsToMessage(DnsMsgBuf_ *m, const DNS_RECORD_ *rec, BOOL update)
 { (void)m; (void)rec; (void)update; return 0; }
 static WINAPI DWORD tt_Dns_InitializeWinsock(void) { return 0; }
 static WINAPI void tt_Dns_CleanupWinsock(void) {}
-static WINAPI int tt_Dns_CreateSocketEx(int af, int type, const void *sa, DWORD flags)
+static WINAPI int tt_Dns_CreateSocketEx(int af, int type, const void *sa, DWORD flags, void *a5)
 {
-    (void)sa; (void)flags;
+    (void)sa; (void)flags; (void)a5;
     int host_af = (af == 23 || af == AF_INET6) ? AF_INET6 : AF_INET;
     int host_ty = (type == SOCK_STREAM) ? SOCK_STREAM : SOCK_DGRAM;
     int s = socket(host_af, host_ty | SOCK_CLOEXEC, 0);
@@ -6565,9 +6677,9 @@ static WINAPI int tt_Dns_CreateSocketEx(int af, int type, const void *sa, DWORD 
     return s;
 }
 static WINAPI int tt_Dns_CreateSocket(int type, DWORD ip4, WORD port)
-{ (void)ip4; (void)port; return tt_Dns_CreateSocketEx(AF_INET, type, nullptr, 0); }
+{ (void)ip4; (void)port; return tt_Dns_CreateSocketEx(AF_INET, type, nullptr, 0, nullptr); }
 static WINAPI int tt_Dns_CreateMulticastSocket(int type, DWORD ip4, WORD port, BOOL reuse, BOOL loop)
-{ (void)ip4; (void)port; (void)reuse; (void)loop; return tt_Dns_CreateSocketEx(AF_INET, type ? type : SOCK_DGRAM, nullptr, 0); }
+{ (void)ip4; (void)port; (void)reuse; (void)loop; return tt_Dns_CreateSocketEx(AF_INET, type ? type : SOCK_DGRAM, nullptr, 0, nullptr); }
 static WINAPI void tt_Dns_CloseSocket(int s)
 {
     if (s < 0) return;
@@ -6595,56 +6707,78 @@ static WINAPI DWORD tt_Dns_FindAuthoritativeZoneLib(const char *name, DWORD flag
 static WINAPI void tt_Dns_ResetNetworkInfo(void *ni) { (void)ni; }
 static WINAPI DWORD tt_Dns_UpdateLib(DNS_RECORD_ *rec, DWORD flags, void *net, void *creds, void *msg)
 { (void)rec; (void)flags; (void)net; (void)creds; (void)msg; return 0; }
-static WINAPI DWORD tt_Dns_UpdateLibEx(DNS_RECORD_ *rec, DWORD flags, const WCHAR *zone, void *net, void *creds, void *msg)
-{ (void)zone; return tt_Dns_UpdateLib(rec, flags, net, creds, msg); }
+static WINAPI DWORD tt_Dns_UpdateLibEx(DNS_RECORD_ *rec, DWORD flags, const WCHAR *zone, void *net, void *creds, void *msg, void *a7)
+{ (void)zone; (void)a7; return tt_Dns_UpdateLib(rec, flags, net, creds, msg); }
 
 /* 9. Internal HostsFile_*, NetInfo_*, Socket_*, Query_*, Send_*, Reg_*, Blob*, Util_* (63) */
+static void hosts_entry_release(HostsFileEntry_ *e)
+{
+    if (!e) return;
+    bool destroy = false;
+    pthread_mutex_lock(&g_dns26_mu);
+    if (--e->refs <= 0) destroy = true;
+    pthread_mutex_unlock(&g_dns26_mu);
+    if (destroy) { if (e->fp) fclose(e->fp); delete e; }
+}
 static WINAPI BOOL tt_HostsFile_Open(HostsFileCtx_ *ctx)
 {
     if (!ctx || !tt_mem_writable(ctx, sizeof *ctx)) return FALSE;
     ctx->magic = 0x54534F48u;
+    ctx->handle = 0;
     FILE *fp = fopen("/etc/hosts", "re");
-    if (!fp) { ctx->fp = nullptr; return FALSE; }
+    if (!fp) return FALSE;
+    auto *e = new (std::nothrow) HostsFileEntry_{ fp, 1 };
+    if (!e) { fclose(fp); return FALSE; }
     pthread_mutex_lock(&g_dns26_mu);
-    if (!g_dns_hosts_fps) g_dns_hosts_fps = new (std::nothrow) std::unordered_set<void *>;
-    if (!g_dns_hosts_fps) { pthread_mutex_unlock(&g_dns26_mu); fclose(fp); ctx->fp = nullptr; return FALSE; }
-    g_dns_hosts_fps->insert(fp);
+    if (!g_dns_hosts_map) g_dns_hosts_map = new (std::nothrow) std::unordered_map<uintptr_t, HostsFileEntry_ *>;
+    if (!g_dns_hosts_map) { pthread_mutex_unlock(&g_dns26_mu); fclose(fp); delete e; return FALSE; }
+    uintptr_t id = g_dns26_next_h; g_dns26_next_h += 4u;
+    (*g_dns_hosts_map)[id] = e;
     pthread_mutex_unlock(&g_dns26_mu);
-    ctx->fp = fp;
+    ctx->handle = id;
     return TRUE;
 }
 static WINAPI BOOL tt_HostsFile_ReadLine(HostsFileCtx_ *ctx)
 {
-    if (!ctx || !tt_mem_readable(ctx, sizeof *ctx) || ctx->magic != 0x54534F48u || !ctx->fp) return FALSE;
+    if (!ctx || !tt_mem_readable(ctx, sizeof *ctx) || ctx->magic != 0x54534F48u || !ctx->handle) return FALSE;
+    HostsFileEntry_ *e = nullptr;
     pthread_mutex_lock(&g_dns26_mu);
-    bool valid = g_dns_hosts_fps && g_dns_hosts_fps->count(ctx->fp) > 0;
+    if (g_dns_hosts_map) {
+        auto it = g_dns_hosts_map->find(ctx->handle);
+        if (it != g_dns_hosts_map->end()) { e = it->second; e->refs++; }
+    }
     pthread_mutex_unlock(&g_dns26_mu);
-    if (!valid) return FALSE;
+    if (!e) return FALSE;
     char line[512];
-    return fgets(line, sizeof line, ctx->fp) != nullptr ? TRUE : FALSE;
+    BOOL ok = fgets(line, sizeof line, e->fp) != nullptr ? TRUE : FALSE;
+    hosts_entry_release(e);
+    return ok;
 }
 static WINAPI void tt_HostsFile_Close(HostsFileCtx_ *ctx)
 {
     if (!ctx || !tt_mem_writable(ctx, sizeof *ctx) || ctx->magic != 0x54534F48u) return;
-    FILE *fp = ctx->fp;
-    ctx->fp = nullptr;
+    uintptr_t id = ctx->handle;
+    ctx->handle = 0;
     ctx->magic = 0;
-    if (!fp) return;
-    bool owned = false;
+    if (!id) return;
+    HostsFileEntry_ *e = nullptr;
     pthread_mutex_lock(&g_dns26_mu);
-    if (g_dns_hosts_fps && g_dns_hosts_fps->erase(fp) > 0) owned = true;
+    if (g_dns_hosts_map) {
+        auto it = g_dns_hosts_map->find(id);
+        if (it != g_dns_hosts_map->end()) { e = it->second; g_dns_hosts_map->erase(it); }
+    }
     pthread_mutex_unlock(&g_dns26_mu);
-    if (owned) fclose(fp);
+    hosts_entry_release(e);
 }
 
-static WINAPI void *tt_NetInfo_Build(DWORD flags) { (void)flags; return tt_DnsGetNetworkInformation(); }
-static WINAPI void *tt_NetInfo_BuildEx(DWORD flags, DWORD idx) { (void)idx; return tt_NetInfo_Build(flags); }
+static WINAPI void *tt_NetInfo_Build(DWORD flags, void *a2) { (void)flags; (void)a2; return tt_DnsGetNetworkInformation(); }
+static WINAPI void *tt_NetInfo_BuildEx(DWORD flags, DWORD idx) { (void)idx; return tt_NetInfo_Build(flags, nullptr); }
 static WINAPI void tt_NetInfo_Clean(void *ni, DWORD level) { (void)ni; (void)level; }
 static WINAPI void *tt_NetInfo_Copy(const void *ni) { (void)ni; return tt_DnsGetNetworkInformation(); }
 static WINAPI void *tt_NetInfo_CopyNetworkIndex(const void *ni, DWORD idx) { (void)ni; (void)idx; return tt_DnsGetNetworkInformation(); }
 static WINAPI void *tt_NetInfo_CreatePerNetworkNetinfo(const void *ni, DWORD idx) { (void)ni; (void)idx; return tt_DnsGetNetworkInformation(); }
 static WINAPI void tt_NetInfo_Free(void *ni) { if (ni) tt_DnsFreeNetworkInformation((DNS_NETWORK_INFORMATION_ *)ni); }
-static WINAPI void *tt_NetInfo_GetAdapterByAddress(const void *ni, const void *addr) { (void)ni; (void)addr; return nullptr; }
+static WINAPI void *tt_NetInfo_GetAdapterByAddress(const void *ni, const void *addr, DWORD flags) { (void)ni; (void)addr; (void)flags; return nullptr; }
 static WINAPI void *tt_NetInfo_GetAdapterByInterfaceIndex(const void *ni, DWORD idx, DWORD flags) { (void)ni; (void)idx; (void)flags; return nullptr; }
 static WINAPI void *tt_NetInfo_GetAdapterByName(const void *ni, const char *name) { (void)ni; (void)name; return nullptr; }
 static WINAPI BOOL tt_NetInfo_IsAddrConfig(const void *ni, WORD type) { (void)ni; return (type == T_A_ || type == T_AAAA_) ? TRUE : FALSE; }
@@ -6652,7 +6786,8 @@ static WINAPI BOOL tt_NetInfo_IsForUpdate(const void *ni) { (void)ni; return FAL
 static WINAPI BOOL tt_NetInfo_IsTcpipConfigChange(const void *ni) { (void)ni; return FALSE; }
 static WINAPI void tt_NetInfo_ResetServerPriorities(void *ni, BOOL reset) { (void)ni; (void)reset; }
 static WINAPI DWORD tt_NetInfo_UpdateDnsInterfaceConfigChange(void *ni) { (void)ni; return 0; }
-static WINAPI DWORD tt_NetInfo_UpdateNetworkProperties(void *ni) { (void)ni; return 0; }
+static WINAPI DWORD tt_NetInfo_UpdateNetworkProperties(void *ni, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7)
+{ (void)ni; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; return 0; }
 static WINAPI DWORD tt_NetInfo_UpdateServerReachability(void *ni, const void *addr, BOOL reach) { (void)ni; (void)addr; (void)reach; return 0; }
 
 static WINAPI DWORD tt_Socket_InitWinsock(void *wsa) { (void)wsa; return 0; }
@@ -6660,9 +6795,9 @@ static WINAPI void tt_Socket_CleanupWinsock(void) {}
 static WINAPI DWORD tt_Socket_CacheInit(DWORD max_cnt) { (void)max_cnt; return 0; }
 static WINAPI void tt_Socket_CacheCleanup(void) {}
 static WINAPI int tt_Socket_Create(int af, int type, const void *sa, WORD port, DWORD flags)
-{ (void)sa; (void)port; (void)flags; return tt_Dns_CreateSocketEx(af, type, nullptr, 0); }
-static WINAPI int tt_Socket_CreateMulticast(DWORD ip4, WORD port, BOOL reuse, BOOL loop)
-{ return tt_Dns_CreateMulticastSocket(SOCK_DGRAM, ip4, port, reuse, loop); }
+{ (void)sa; (void)port; (void)flags; return tt_Dns_CreateSocketEx(af, type, nullptr, 0, nullptr); }
+static WINAPI int tt_Socket_CreateMulticast(DWORD ip4, WORD port, BOOL reuse, BOOL loop, void *a5)
+{ (void)a5; return tt_Dns_CreateMulticastSocket(SOCK_DGRAM, ip4, port, reuse, loop); }
 static WINAPI void tt_Socket_CloseEx(int s, BOOL shutdown_first) { (void)shutdown_first; tt_Dns_CloseSocket(s); }
 static bool dns26_sock_owned(int s)
 {
@@ -6676,9 +6811,11 @@ static WINAPI void tt_Socket_CloseMessageSockets(DnsMsgBuf_ *m)
 { if (m && tt_mem_writable(m, offsetof(DnsMsgBuf_, MessageBody)) && m->Socket >= 0) { tt_Dns_CloseSocket(m->Socket); m->Socket = -1; } }
 static WINAPI void tt_Socket_ClearMessageSockets(DnsMsgBuf_ *m)
 { if (m && tt_mem_writable(m, offsetof(DnsMsgBuf_, MessageBody))) m->Socket = -1; }
-static WINAPI DWORD tt_Socket_JoinMulticast(int s, const void *addr, DWORD if_idx) { (void)s; (void)addr; (void)if_idx; return 0; }
-static WINAPI int tt_Socket_RecvFrom(int s, void *buf, int len, void *sa, int *salen)
+static WINAPI DWORD tt_Socket_JoinMulticast(int s, const void *addr, DWORD if_idx, void *a4, void *a5)
+{ (void)s; (void)addr; (void)if_idx; (void)a4; (void)a5; return 0; }
+static WINAPI int tt_Socket_RecvFrom(int s, void *buf, int len, void *sa, int *salen, void *a6, void *a7, void *a8, void *a9, void *a10)
 {
+    (void)a6; (void)a7; (void)a8; (void)a9; (void)a10;
     if (!dns26_sock_owned(s) || !buf || len <= 0 || !tt_mem_writable(buf, (size_t)len)) return -1;
     socklen_t sl = (salen && tt_mem_readable(salen, sizeof *salen)) ? (socklen_t)*salen : 0;
     if (sa && sl && !tt_mem_writable(sa, sl)) return -1;
@@ -6686,7 +6823,8 @@ static WINAPI int tt_Socket_RecvFrom(int s, void *buf, int len, void *sa, int *s
     if (salen && tt_mem_writable(salen, sizeof *salen)) *salen = (int)sl;
     return (int)r;
 }
-static WINAPI DWORD tt_Socket_SetMulticastInterface(int s, const void *addr, DWORD if_idx) { (void)s; (void)addr; (void)if_idx; return 0; }
+static WINAPI DWORD tt_Socket_SetMulticastInterface(int s, const void *addr, DWORD if_idx, void *a4)
+{ (void)s; (void)addr; (void)if_idx; (void)a4; return 0; }
 static WINAPI DWORD tt_Socket_SetMulticastLoopBack(int s, BOOL enable, int af)
 {
     (void)af;
@@ -6694,82 +6832,110 @@ static WINAPI DWORD tt_Socket_SetMulticastLoopBack(int s, BOOL enable, int af)
     int v = enable ? 1 : 0;
     return setsockopt(s, IPPROTO_IP, IP_MULTICAST_LOOP, &v, sizeof v) == 0 ? 0 : ERROR_INVALID_PARAMETER;
 }
-static WINAPI DWORD tt_Socket_SetTtl(int s, int ttl, int af)
+static WINAPI DWORD tt_Socket_SetTtl(int s, int ttl, int af, void *a4, void *a5)
 {
-    (void)af;
+    (void)af; (void)a4; (void)a5;
     if (!dns26_sock_owned(s)) return ERROR_INVALID_PARAMETER;
     return setsockopt(s, IPPROTO_IP, IP_TTL, &ttl, sizeof ttl) == 0 ? 0 : ERROR_INVALID_PARAMETER;
 }
-static WINAPI DWORD tt_Socket_TcpListen(int s, int backlog)
+static WINAPI DWORD tt_Socket_TcpListen(int s)
 {
     if (!dns26_sock_owned(s)) return ERROR_INVALID_PARAMETER;
-    return listen(s, backlog > 0 ? backlog : 5) == 0 ? 0 : ERROR_INVALID_PARAMETER;
+    return listen(s, 5) == 0 ? 0 : ERROR_INVALID_PARAMETER;
 }
 
 static WINAPI DWORD tt_Query_Main(void *blob) { (void)blob; return DNS_INFO_NO_RECORDS_; }
-static WINAPI DWORD tt_Query_Cancel(void *blob) { (void)blob; return 0; }
+static WINAPI DWORD tt_Query_Cancel(void *blob, void *a2, void *a3) { (void)blob; (void)a2; (void)a3; return 0; }
 static WINAPI DWORD tt_Query_InProcSetCompletion(void *blob, DWORD status) { (void)blob; (void)status; return 0; }
-static WINAPI DWORD tt_QueryDirectEx(void *msg, DNS_RECORD_ **out, const WCHAR *name, WORD type, const void *servers, DWORD flags)
-{ (void)msg; (void)servers; return (DWORD)tt_DnsQuery_W(name, type, flags, nullptr, out, nullptr); }
+static WINAPI DWORD tt_QueryDirectEx(void *msg, DNS_RECORD_ **out, const WCHAR *name, WORD type, const void *servers, DWORD flags,
+                                     void *a7, void *a8, void *a9, void *a10)
+{ (void)msg; (void)servers; (void)a7; (void)a8; (void)a9; (void)a10; return (DWORD)tt_DnsQuery_W(name, type, flags, nullptr, out, nullptr); }
 static WINAPI DWORD tt_Send_MessagePrivate(DnsMsgBuf_ *m, const void *sa, BOOL udp) { return tt_Dns_SendEx(m, sa, udp); }
 static WINAPI DWORD tt_Send_MessagePrivateEx(DnsMsgBuf_ *m, const void *sa, BOOL udp, DWORD flags) { (void)flags; return tt_Dns_SendEx(m, sa, udp); }
-static WINAPI DWORD tt_Send_AndRecvUdpWithParam(DnsMsgBuf_ *sm, DnsMsgBuf_ *rm, DWORD fl, const void *sv, void *info)
-{ return tt_Dns_SendAndRecvUdp(sm, rm, fl, sv, info); }
+static WINAPI DWORD tt_Send_AndRecvUdpWithParam(void *param) { (void)param; return ERROR_TIMEOUT_; }
 static WINAPI DWORD tt_Send_OpenTcpConnectionAndSend(DnsMsgBuf_ *m, const void *sa, BOOL b)
 { return tt_Dns_OpenTcpConnectionAndSend(m, sa, b); }
-static WINAPI DWORD tt_Local_GetRecordsForLocalName(const WCHAR *name, WORD type, DWORD flags, DNS_RECORD_ **out)
-{ return tt_DnsGetCacheRecords(name, type, flags, out); }
+static WINAPI DWORD tt_Local_GetRecordsForLocalName(void *a1, void *a2) { (void)a1; (void)a2; return DNS_INFO_NO_RECORDS_; }
 static WINAPI DWORD tt_Local_GetRecordsForLocalNameEx(const WCHAR *name, WORD type, DWORD flags, void *extra, DNS_RECORD_ **out)
 { (void)extra; return tt_DnsGetCacheRecords(name, type, flags, out); }
 
-static WINAPI void tt_AddRefQueryBlobEx(DnsQueryBlob_ *b, const char *fn, int line, const char *file)
+static WINAPI void tt_AddRefQueryBlobEx(void *bh, const char *fn, int line, const char *file)
 {
     (void)fn; (void)line; (void)file;
-    if (!b) return;
+    if (!bh) return;
     pthread_mutex_lock(&g_dns26_mu);
-    if (g_dns_blobs && g_dns_blobs->count(b)) b->refs.fetch_add(1, std::memory_order_acq_rel);
-    pthread_mutex_unlock(&g_dns26_mu);
-}
-static WINAPI void tt_DeRefQueryBlobEx(DnsQueryBlob_ *b, const char *fn, int line, const char *file)
-{
-    (void)fn; (void)line; (void)file;
-    if (!b) return;
-    bool destroy = false;
-    pthread_mutex_lock(&g_dns26_mu);
-    if (g_dns_blobs && g_dns_blobs->count(b) && b->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        g_dns_blobs->erase(b);
-        destroy = true;
+    if (g_dns_blobs) {
+        auto it = g_dns_blobs->find((uintptr_t)bh);
+        if (it != g_dns_blobs->end()) it->second->refs++;
     }
     pthread_mutex_unlock(&g_dns26_mu);
-    if (destroy) { b->magic = 0; delete b; }
 }
-static WINAPI DnsQueryBlob_ *tt_CreateSendBlob(const WCHAR *name, WORD type, DWORD flags, void *extra)
+static WINAPI void tt_DeRefQueryBlobEx(void *bh, const char *fn, int line, const char *file)
+{
+    (void)fn; (void)line; (void)file;
+    if (!bh) return;
+    DnsQueryBlob_ *dead = nullptr;
+    pthread_mutex_lock(&g_dns26_mu);
+    if (g_dns_blobs) {
+        auto it = g_dns_blobs->find((uintptr_t)bh);
+        if (it != g_dns_blobs->end() && --it->second->refs <= 0) {
+            dead = it->second;
+            g_dns_blobs->erase(it);
+        }
+    }
+    pthread_mutex_unlock(&g_dns26_mu);
+    delete dead;
+}
+static WINAPI void *tt_CreateSendBlob(const WCHAR *name, WORD type, DWORD flags, void *extra)
 {
     (void)name; (void)type; (void)flags; (void)extra;
-    auto *b = new (std::nothrow) DnsQueryBlob_{ 0x424C4251u, { 1 }, 0, nullptr };
+    auto *b = new (std::nothrow) DnsQueryBlob_;
     if (!b) return nullptr;
     pthread_mutex_lock(&g_dns26_mu);
-    if (!g_dns_blobs) g_dns_blobs = new (std::nothrow) std::unordered_set<void *>;
+    if (!g_dns_blobs) g_dns_blobs = new (std::nothrow) std::unordered_map<uintptr_t, DnsQueryBlob_ *>;
     if (!g_dns_blobs) { pthread_mutex_unlock(&g_dns26_mu); delete b; return nullptr; }
-    g_dns_blobs->insert(b);
+    uintptr_t id = g_dns26_next_h; g_dns26_next_h += 4u;
+    (*g_dns_blobs)[id] = b;
     pthread_mutex_unlock(&g_dns26_mu);
-    return b;
+    return (void *)id;
 }
-static WINAPI DWORD tt_BreakRecordsIntoBlob(DnsQueryBlob_ *b, DNS_RECORD_ *recs, DWORD flags)
-{ (void)flags; if (!b || !tt_mem_writable(b, sizeof *b)) return ERROR_INVALID_PARAMETER; b->records = recs; return 0; }
-static WINAPI DNS_RECORD_ *tt_CombineRecordsInBlob(DnsQueryBlob_ *b)
-{ return (b && tt_mem_readable(b, sizeof *b)) ? b->records : nullptr; }
+static WINAPI DWORD tt_BreakRecordsIntoBlob(void *bh, DNS_RECORD_ *recs, DWORD flags)
+{
+    (void)flags;
+    if (!bh) return ERROR_INVALID_PARAMETER;
+    pthread_mutex_lock(&g_dns26_mu);
+    bool ok = false;
+    if (g_dns_blobs) {
+        auto it = g_dns_blobs->find((uintptr_t)bh);
+        if (it != g_dns_blobs->end()) { it->second->records = recs; ok = true; }
+    }
+    pthread_mutex_unlock(&g_dns26_mu);
+    return ok ? 0 : ERROR_INVALID_PARAMETER;
+}
+static WINAPI DNS_RECORD_ *tt_CombineRecordsInBlob(void *bh, void *a2)
+{
+    (void)a2;
+    if (!bh) return nullptr;
+    pthread_mutex_lock(&g_dns26_mu);
+    DNS_RECORD_ *r = nullptr;
+    if (g_dns_blobs) {
+        auto it = g_dns_blobs->find((uintptr_t)bh);
+        if (it != g_dns_blobs->end()) r = it->second->records;
+    }
+    pthread_mutex_unlock(&g_dns26_mu);
+    return r;
+}
 static WINAPI void tt_ExtraInfo_Init(void *ei, DWORD id) { if (ei && tt_mem_writable(ei, 16)) { memset(ei, 0, 16); memcpy((BYTE *)ei + 8, &id, 4); } }
 static WINAPI DWORD tt_AdaptiveTimeout_ClearInterfaceSpecificConfiguration(void) { return 0; }
 static WINAPI void tt_AdaptiveTimeout_ResetAdaptiveTimeout(void) {}
 static WINAPI void tt_Coalesce_UpdateNetVersion(void) { g_dns_net_ver.fetch_add(1, std::memory_order_acq_rel); }
 static WINAPI DWORD tt_DelaySortDAServerlist(void *list) { (void)list; return 0; }
-static WINAPI DWORD tt_Reg_GetValueEx(void *sess, HANDLE hkey, const WCHAR *adapter, DWORD id, DWORD flags, BYTE **out)
-{ (void)sess; (void)hkey; (void)adapter; (void)id; (void)flags; if (out && tt_mem_writable(out, sizeof *out)) *out = nullptr; return ERROR_FILE_NOT_FOUND; }
+static WINAPI DWORD tt_Reg_GetValueEx(void *sess, HANDLE hkey, const WCHAR *adapter, DWORD id, DWORD flags, BYTE **out, void *a7)
+{ (void)sess; (void)hkey; (void)adapter; (void)id; (void)flags; (void)a7; if (out && tt_mem_writable(out, sizeof *out)) *out = nullptr; return ERROR_FILE_NOT_FOUND; }
 static WINAPI DWORD tt_Reg_ReadGlobalsEx(DWORD flags, void *out) { (void)flags; (void)out; return 0; }
 static WINAPI DWORD tt_Reg_ReadUpdateInfo(const WCHAR *adapter, void *out) { (void)adapter; (void)out; return 0; }
 static WINAPI void tt_Reg_FreeUpdateInfo(void *info, BOOL free_self) { if (free_self) tt_DnsApiFree(info); }
-static WINAPI DWORD tt_Security_ContextListTimeout(void) { return 0; }
+static WINAPI DWORD tt_Security_ContextListTimeout(void *p) { (void)p; return 0; }
 static WINAPI BOOL tt_IpHelp_IsAddrOnLink(const void *addr) { (void)addr; return TRUE; }
 static WINAPI DWORD tt_ThreadPool_QueueWork(void (WINAPI *cb)(void *), void *ctx)
 { if (!cb) return ERROR_INVALID_PARAMETER; cb(ctx); return 0; }

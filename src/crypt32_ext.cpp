@@ -177,6 +177,7 @@ static bool lru_extract_key(const BLOB *id, std::vector<BYTE> &key)
 /* Must be called with lru_table_lock held. Moves e to MRU back of c->entries if present. */
 static void lru_touch_locked(lru_cache *c, lru_entry *e)
 {
+    if (c->lru_disabled) return;
     auto it = std::find(c->entries.begin(), c->entries.end(), e);
     if (it != c->entries.end() && std::next(it) != c->entries.end()) {
         c->entries.erase(it);
@@ -187,7 +188,7 @@ static void lru_touch_locked(lru_cache *c, lru_entry *e)
 /* Must be called with lru_table_lock held. Evicts front() if over max_entries (0 = unlimited); returns entry to destroy outside lock or nullptr. */
 static lru_entry *lru_evict_if_full_locked(lru_cache *c)
 {
-    if (c->max_entries == 0 || c->entries.size() <= c->max_entries) return nullptr;
+    if (c->lru_disabled || c->max_entries == 0 || c->entries.size() <= c->max_entries) return nullptr;
     lru_entry *evicted = c->entries.front();
     c->entries.erase(c->entries.begin());
     evicted->in_cache = false;
@@ -1924,7 +1925,7 @@ uintptr_t g_cr26_next = 0x91000;
 
 std::string hex_blob(const BLOB *b)
 {
-    static const char hx[] = "0123456789abcdef";
+    static const char hx[] = "0123456789ABCDEF";
     std::string out;
     out.reserve(b->cbData * 2);
     for (DWORD i = 0; i < b->cbData; i++) {
@@ -1976,30 +1977,26 @@ static WINAPI void tt_CryptObjectLocatorRelease(void *h, void *ctx)
     if (obj) { obj->magic = 0; delete obj; }
 }
 static WINAPI void tt_CryptObjectLocatorFree(void *data) { cr_local_free(data); }
-static WINAPI BOOL tt_CryptObjectLocatorGet(void *h, const BLOB *name, DWORD *type, BLOB *data, void **ctx)
+static WINAPI BOOL tt_CryptObjectLocatorGet(void *h, const BLOB *name, void **data)
 {
     (void)name;
-    if (type && tt_mem_writable(type, sizeof *type)) *type = 0;
-    if (data && tt_mem_writable(data, sizeof *data)) memset(data, 0, sizeof *data);
-    if (ctx && tt_mem_writable(ctx, sizeof *ctx)) *ctx = nullptr;
+    if (data && tt_mem_writable(data, sizeof *data)) *data = nullptr;
     pthread_mutex_lock(&g_cr26_mu);
     bool ok = g_locators.count((uintptr_t)h) > 0;
     pthread_mutex_unlock(&g_cr26_mu);
     return ok ? fail(E_NOT_FOUND) : fail(ERROR_INVALID_HANDLE);
 }
-static WINAPI BOOL tt_CryptObjectLocatorGetContent(void *h, BLOB *data)
+static WINAPI void *tt_CryptObjectLocatorGetContent(void *h)
 {
-    if (!data || !tt_mem_writable(data, sizeof *data)) return fail(ERROR_INVALID_PARAMETER);
-    memset(data, 0, sizeof *data);
     pthread_mutex_lock(&g_cr26_mu);
     bool ok = g_locators.count((uintptr_t)h) > 0;
     pthread_mutex_unlock(&g_cr26_mu);
-    return ok ? fail(E_NOT_FOUND) : fail(ERROR_INVALID_HANDLE);
+    tt_set_last_error(ok ? E_NOT_FOUND : ERROR_INVALID_HANDLE);
+    return nullptr;
 }
-static WINAPI BOOL tt_CryptObjectLocatorGetUpdated(void *h, BLOB *data) { return tt_CryptObjectLocatorGetContent(h, data); }
-static WINAPI BOOL tt_CryptObjectLocatorIsChanged(void *h, void *ctx)
+static WINAPI void *tt_CryptObjectLocatorGetUpdated(void *h) { return tt_CryptObjectLocatorGetContent(h); }
+static WINAPI BOOL tt_CryptObjectLocatorIsChanged(void *h)
 {
-    (void)ctx;
     pthread_mutex_lock(&g_cr26_mu);
     auto it = g_locators.find((uintptr_t)h);
     bool ch = (it != g_locators.end()) && it->second->changed;
@@ -2060,7 +2057,7 @@ static WINAPI BOOL tt_CryptGetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
         return fail(ERROR_INVALID_PARAMETER);
     if (key_id->cbData && (!key_id->pbData || !tt_mem_readable(key_id->pbData, key_id->cbData)))
         return fail(ERROR_INVALID_PARAMETER);
-    keyid_key k{ flags & ~0x80000000u, hex_blob(key_id), prop_id };
+    keyid_key k{ flags & 0x00FF0000u, hex_blob(key_id), prop_id };
     std::vector<BYTE> found;
     bool hit = false;
     pthread_mutex_lock(&keyid_lock);
@@ -2115,16 +2112,16 @@ static WINAPI BOOL tt_CryptEnumKeyIdentifierProperties(const BLOB *key_id, DWORD
     }
     return TRUE;
 }
-static WINAPI BOOL tt_CryptCreateKeyIdentifierFromCSP(DWORD enc, const char *type, const void *pv, DWORD flags,
-                                                      void *reserved, BYTE *hash, DWORD *cb)
+static WINAPI BOOL tt_CryptCreateKeyIdentifierFromCSP(DWORD enc, const char *type, const void *pv, DWORD cb_pv,
+                                                      DWORD flags, void *reserved, BYTE *hash, DWORD *cb)
 {
     (void)enc; (void)type; (void)flags; (void)reserved;
-    if (!pv || !cb || !tt_mem_writable(cb, sizeof *cb)) return fail(ERROR_INVALID_PARAMETER);
+    if (!pv || !cb_pv || !cb || !tt_mem_writable(cb, sizeof *cb)) return fail(ERROR_INVALID_PARAMETER);
     if (!hash) { *cb = 20; return TRUE; }
     if (*cb < 20) { *cb = 20; return fail(ERROR_MORE_DATA); }
-    if (!tt_mem_writable(hash, 20) || !tt_mem_readable(pv, 16)) return fail(ERROR_INVALID_PARAMETER);
+    if (!tt_mem_writable(hash, 20) || !tt_mem_readable(pv, cb_pv)) return fail(ERROR_INVALID_PARAMETER);
     unsigned int outlen = 20;
-    if (!EVP_Digest(pv, 16, hash, &outlen, EVP_sha1(), nullptr)) return fail(E_BAD_ENCODE);
+    if (!EVP_Digest(pv, cb_pv, hash, &outlen, EVP_sha1(), nullptr)) return fail(E_BAD_ENCODE);
     *cb = outlen;
     return TRUE;
 }
@@ -2162,7 +2159,7 @@ static WINAPI BOOL tt_CertEnumSubjectInSortedCTL(const CTL_CONTEXT *ctl, void **
     *state = (void *)(idx + 1);
     return TRUE;
 }
-static WINAPI BOOL tt_CertFindSubjectInSortedCTL(const CTL_CONTEXT *ctl, const BLOB *subj_id, DWORD flags, void *res, BLOB *enc_attr)
+static WINAPI BOOL tt_CertFindSubjectInSortedCTL(const BLOB *subj_id, const CTL_CONTEXT *ctl, DWORD flags, void *res, BLOB *enc_attr)
 {
     (void)flags; (void)res;
     if (!ctl || !tt_mem_readable(ctl, sizeof *ctl) || !ctl->pCtlInfo || !tt_mem_readable(ctl->pCtlInfo, sizeof(CTL_INFO)) ||
@@ -2171,9 +2168,15 @@ static WINAPI BOOL tt_CertFindSubjectInSortedCTL(const CTL_CONTEXT *ctl, const B
     if (subj_id->cbData && (!subj_id->pbData || !tt_mem_readable(subj_id->pbData, subj_id->cbData)))
         return fail(ERROR_INVALID_PARAMETER);
     if (enc_attr && tt_mem_writable(enc_attr, sizeof *enc_attr)) { enc_attr->cbData = 0; enc_attr->pbData = nullptr; }
-    for (DWORD i = 0; i < ctl->pCtlInfo->cCTLEntry; i++) {
+    DWORD cnt = ctl->pCtlInfo->cCTLEntry;
+    size_t bytes = 0;
+    if (cnt && (!ctl->pCtlInfo->rgCTLEntry || __builtin_mul_overflow((size_t)cnt, sizeof(CTL_ENTRY), &bytes) ||
+                !tt_mem_readable(ctl->pCtlInfo->rgCTLEntry, bytes)))
+        return fail(ERROR_INVALID_PARAMETER);
+    for (DWORD i = 0; i < cnt; i++) {
         const BLOB &id = ctl->pCtlInfo->rgCTLEntry[i].SubjectIdentifier;
-        if (id.cbData == subj_id->cbData && (!id.cbData || memcmp(id.pbData, subj_id->pbData, id.cbData) == 0))
+        if (id.cbData == subj_id->cbData &&
+            (!id.cbData || (id.pbData && tt_mem_readable(id.pbData, id.cbData) && memcmp(id.pbData, subj_id->pbData, id.cbData) == 0)))
             return TRUE;
     }
     return fail(E_NOT_FOUND);
@@ -2336,19 +2339,19 @@ static WINAPI BOOL tt_I_CertChainEngineIsDisallowedCertificate(void *engine, con
     if (!cert || !tt_mem_readable(cert, sizeof *cert)) return FALSE;
     return FALSE;
 }
-static WINAPI DWORD tt_I_CertDiagControl(DWORD cmd, void *in, DWORD in_len, void *out, DWORD *out_len)
+static WINAPI DWORD tt_I_CertDiagControl(DWORD cmd, void *in, DWORD in_len)
 {
-    (void)cmd; (void)in; (void)in_len; (void)out;
-    if (out_len && tt_mem_writable(out_len, sizeof *out_len)) *out_len = 0;
+    (void)cmd; (void)in; (void)in_len;
     return 0;
 }
-static WINAPI BOOL tt_I_CertProcessSslHandshake(void *ctx, const BYTE *in, DWORD in_len, BYTE *out, DWORD *out_len)
+static WINAPI BOOL tt_I_CertProcessSslHandshake(void *ctx, const BYTE *in, DWORD in_len, BYTE *out, DWORD *out_len, DWORD flags)
 {
-    (void)ctx; (void)in; (void)in_len; (void)out;
+    (void)ctx; (void)in; (void)in_len; (void)out; (void)flags;
     if (out_len && tt_mem_writable(out_len, sizeof *out_len)) *out_len = 0;
     return TRUE;
 }
-static WINAPI BOOL tt_I_CertFinishSslHandshake(void *ctx) { (void)ctx; return TRUE; }
+static WINAPI BOOL tt_I_CertFinishSslHandshake(void *ctx, void *a2, void *a3, void *a4)
+{ (void)ctx; (void)a2; (void)a3; (void)a4; return TRUE; }
 static WINAPI DWORD tt_I_CertProtectFunction(DWORD func_id, DWORD flags, const WCHAR *in, const BYTE *in_b, DWORD in_len,
                                              BYTE **out_b, DWORD *out_len)
 {
@@ -2374,8 +2377,9 @@ static WINAPI void tt_I_CryptDisableLruOfEntries(void *cache)
     if (c && g_lru_caches.count(c) && c->magic == 0x4355524Cu) c->lru_disabled = true;
     pthread_mutex_unlock(&lru_table_lock);
 }
-static WINAPI void tt_I_CryptEnableLruOfEntries(void *cache)
+static WINAPI void tt_I_CryptEnableLruOfEntries(void *cache, void *unused)
 {
+    (void)unused;
     pthread_mutex_lock(&lru_table_lock);
     auto *c = (lru_cache *)cache;
     if (c && g_lru_caches.count(c) && c->magic == 0x4355524Cu) c->lru_disabled = false;
@@ -2408,9 +2412,9 @@ static WINAPI BOOL tt_I_CryptGetFileVersion(const WCHAR *file, DWORD *hi, DWORD 
     *lo = (26100u << 16) | 1u;
     return TRUE;
 }
-static WINAPI BOOL tt_I_CryptRegisterSmartCardStore(void *store, void *reserved)
+static WINAPI BOOL tt_I_CryptRegisterSmartCardStore(void *store, void *a2, void *a3, void *a4, void *a5)
 {
-    (void)reserved;
+    (void)a2; (void)a3; (void)a4; (void)a5;
     if (!store) return fail(ERROR_INVALID_PARAMETER);
     pthread_mutex_lock(&g_cr26_mu);
     g_scard_stores[(uintptr_t)store];
@@ -2425,9 +2429,9 @@ static WINAPI BOOL tt_I_CryptUnregisterSmartCardStore(void *store)
     return ok ? TRUE : fail(ERROR_INVALID_HANDLE);
 }
 static WINAPI BOOL tt_I_CryptAddSmartCardCertToStore(void *store, const BLOB *cert, const WCHAR *cont,
-                                                    const WCHAR *prov, DWORD prov_type, DWORD key_spec)
+                                                    const WCHAR *prov, DWORD prov_type)
 {
-    (void)cont; (void)prov; (void)prov_type; (void)key_spec;
+    (void)cont; (void)prov; (void)prov_type;
     if (!store || !cert || !tt_mem_readable(cert, sizeof *cert)) return fail(ERROR_INVALID_PARAMETER);
     if (cert->cbData && (!cert->pbData || !tt_mem_readable(cert->pbData, cert->cbData))) return fail(ERROR_INVALID_PARAMETER);
     auto add_fn = api<BOOL (WINAPI *)(void *, DWORD, const BYTE *, DWORD, DWORD, const CERT_CONTEXT **)>("crypt32", "CertAddEncodedCertificateToStore");
@@ -2440,9 +2444,9 @@ static WINAPI const CERT_CONTEXT *tt_I_CryptFindSmartCardCertInStore(void *store
     auto en_fn = api<const CERT_CONTEXT *(WINAPI *)(void *, const CERT_CONTEXT *)>("crypt32", "CertEnumCertificatesInStore");
     return (store && en_fn) ? en_fn(store, prev) : nullptr;
 }
-static WINAPI void *tt_I_PFXImportCertStoreEx(const BLOB *pfx, const WCHAR *pwd, DWORD flags, void *para)
+static WINAPI void *tt_I_PFXImportCertStoreEx(const BLOB *pfx, const WCHAR *pwd, DWORD flags, void *para, void *res)
 {
-    (void)para;
+    (void)para; (void)res;
     auto fn = api<void *(WINAPI *)(const BLOB *, const WCHAR *, DWORD)>("crypt32", "PFXImportCertStore");
     return fn ? fn(pfx, pwd, flags) : nullptr;
 }
@@ -2460,14 +2464,17 @@ static WINAPI BOOL tt_I_PFXDecrypt(const BYTE *key, DWORD key_len, const BYTE *i
 }
 static WINAPI BOOL tt_I_PFXHMAC(const BYTE *key, DWORD key_len, const BYTE *data, DWORD data_len, BYTE *mac, DWORD *mac_len)
 {
-    if (!mac_len || !tt_mem_writable(mac_len, sizeof *mac_len)) return fail(ERROR_INVALID_PARAMETER);
+    if (!mac_len || !tt_mem_writable(mac_len, sizeof *mac_len) || key_len > (DWORD)INT_MAX) return fail(ERROR_INVALID_PARAMETER);
     if ((key_len && (!key || !tt_mem_readable(key, key_len))) || (data_len && (!data || !tt_mem_readable(data, data_len))))
         return fail(ERROR_INVALID_PARAMETER);
     if (!mac) { *mac_len = 20; return TRUE; }
     if (*mac_len < 20) { *mac_len = 20; return fail(ERROR_MORE_DATA); }
     if (!tt_mem_writable(mac, 20)) return fail(ERROR_INVALID_PARAMETER);
+    static const BYTE empty_b = 0;
+    const BYTE *kp = (key_len && key) ? key : &empty_b;
+    const BYTE *dp = (data_len && data) ? data : &empty_b;
     unsigned int outlen = 20;
-    if (!HMAC(EVP_sha1(), key, (int)key_len, data, data_len, mac, &outlen)) return fail(E_BAD_ENCODE);
+    if (!HMAC(EVP_sha1(), kp, (int)key_len, dp, data_len, mac, &outlen)) return fail(E_BAD_ENCODE);
     *mac_len = outlen;
     return TRUE;
 }

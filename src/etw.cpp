@@ -19,6 +19,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <unordered_map>
 #include <time.h>
 #include <unistd.h>
 #include <vector>
@@ -501,6 +502,7 @@ struct TraceConsumer {
     std::string owned_logfile_a;
     ULONG process_mode;
     bool is_wide;
+    bool is_buffer_stream;
     void *buffer_cb;
     void *event_cb;
     void *context;
@@ -1430,6 +1432,7 @@ static ULONG64 open_trace_impl(etw_trace_logfile *lf, bool wide)
         c.in_process = 0;
         c.handle = ch;
         c.session_handle = s->handle;
+        c.is_buffer_stream = false;
         c.logger_name = std::move(lname);
         c.owned_logger_w = std::move(owned_logger_w);
         c.owned_logfile_w = std::move(owned_logfile_w);
@@ -2489,6 +2492,126 @@ static WINAPI ULONG tt_WmiFileHandleToInstanceNameW(HANDLE h, HANDLE file, ULONG
     return ERROR_WMI_INSTANCE_NOT_FOUND;
 }
 
+/* ---- Win11 modern ETW consumer APIs (sechost.dll) sharing consumers[] ---- */
+static std::unordered_map<uintptr_t, uint32_t> g_etw_buf_refs;
+
+static ULONG64 etw_alloc_consumer_slot(bool buffer_stream, const std::vector<WCHAR> &name_w, bool is_logger)
+{
+    tt::ScopedLock lock(etw_lock);
+    ULONG slot = MAX_CONSUMERS;
+    for (ULONG i = 0; i < MAX_CONSUMERS; i++) {
+        if (!consumers[i].active && consumers[i].in_process == 0) { slot = i; break; }
+    }
+    if (slot == MAX_CONSUMERS) {
+        tt_set_last_error(ERROR_NO_SYSTEM_RESOURCES);
+        return INVALID_PROCESSTRACE;
+    }
+    uint32_t gen;
+    do { gen = __atomic_add_fetch(&consumer_next_gen, 1, __ATOMIC_RELAXED) & 0x7FFFu; } while (!gen);
+    ULONG64 ch = ((ULONG64)(0x80000000u | gen) << 16) | (slot + 1);
+    TraceConsumer &c = consumers[slot];
+    c = TraceConsumer{};
+    c.active = true;
+    __atomic_store_n(&c.closing, 0u, __ATOMIC_RELEASE);
+    c.handle = ch;
+    c.is_wide = true;
+    c.is_buffer_stream = buffer_stream;
+    c.process_mode = ETW_PROC_EVENT_RECORD | (is_logger ? ETW_PROC_REAL_TIME : 0u);
+    if (is_logger) c.owned_logger_w = name_w;
+    else c.owned_logfile_w = name_w;
+    tt_set_last_error(ERROR_SUCCESS);
+    return ch;
+}
+
+static WINAPI ULONG64 tt_OpenTraceFromFile(const WCHAR *file, const void *opts, const void *ctx)
+{
+    (void)opts; (void)ctx;
+    size_t n = 0;
+    if (!file || !tt_safe_cwcsnlen(file, 4096, &n) || !n) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return INVALID_PROCESSTRACE;
+    }
+    std::vector<WCHAR> fw(file, file + n + 1);
+    return etw_alloc_consumer_slot(false, fw, false);
+}
+
+static WINAPI ULONG64 tt_OpenTraceFromRealTimeLogger(const WCHAR *logger, const void *opts, const void *ctx)
+{
+    (void)opts; (void)ctx;
+    size_t n = 0;
+    if (!logger || !tt_safe_cwcsnlen(logger, 512, &n) || !n) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return INVALID_PROCESSTRACE;
+    }
+    etw_trace_logfile lf = {};
+    lf.LoggerName = (void *)logger;
+    lf.ProcessTraceMode = ETW_PROC_REAL_TIME | ETW_PROC_EVENT_RECORD;
+    ULONG64 h = open_trace_impl(&lf, true);
+    if (h != INVALID_PROCESSTRACE) return h;
+    std::vector<WCHAR> lw(logger, logger + n + 1);
+    return etw_alloc_consumer_slot(false, lw, true);
+}
+
+static WINAPI ULONG64 tt_OpenTraceFromRealTimeLoggerWithAllocationOptions(const WCHAR *logger, const void *opts,
+                                                                          ULONG_PTR alloc_sz, HANDLE alloc_h, const void *ctx)
+{
+    (void)alloc_sz; (void)alloc_h;
+    return tt_OpenTraceFromRealTimeLogger(logger, opts, ctx);
+}
+
+static WINAPI ULONG64 tt_OpenTraceFromBufferStream(const void *opts, void *free_cb, const void *ctx)
+{
+    (void)opts; (void)free_cb; (void)ctx;
+    std::vector<WCHAR> empty;
+    return etw_alloc_consumer_slot(true, empty, false);
+}
+
+static WINAPI ULONG tt_ProcessTraceAddBufferToBufferStream(ULONG64 handle, const void *buf, ULONG len, ULONG_PTR ctx)
+{
+    (void)ctx;
+    if (!buf || !len || !tt_mem_readable(buf, len)) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lock(etw_lock);
+    ULONG slot = (ULONG)((handle & 0xFFFFu) - 1u);
+    if (handle == INVALID_PROCESSTRACE || slot >= MAX_CONSUMERS ||
+        !consumers[slot].active || consumers[slot].handle != handle || !consumers[slot].is_buffer_stream)
+        return ERROR_INVALID_HANDLE;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI ULONG tt_ProcessTraceBufferIncrementReference(ULONG64 handle, const void *buf)
+{
+    if (!buf || !tt_mem_readable(buf, sizeof(ULONG))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lock(etw_lock);
+    ULONG slot = (ULONG)((handle & 0xFFFFu) - 1u);
+    if (handle == INVALID_PROCESSTRACE || slot >= MAX_CONSUMERS ||
+        !consumers[slot].active || consumers[slot].handle != handle)
+        return ERROR_INVALID_HANDLE;
+    g_etw_buf_refs[(uintptr_t)buf]++;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI ULONG tt_ProcessTraceBufferDecrementReference(const void *buf)
+{
+    if (!buf) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lock(etw_lock);
+    auto it = g_etw_buf_refs.find((uintptr_t)buf);
+    if (it == g_etw_buf_refs.end()) return ERROR_INVALID_PARAMETER;
+    if (it->second <= 1u) g_etw_buf_refs.erase(it);
+    else it->second--;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI ULONG tt_TraceConfigureLastBranchRecord(ULONG64 handle, ULONG flags, const void *guids, ULONG count)
+{
+    if (!handle || handle == INVALID_PROCESSTRACE) return ERROR_INVALID_HANDLE;
+    if (count > 0) {
+        size_t bytes = 0;
+        if (!guids || __builtin_mul_overflow((size_t)count, sizeof(GUID), &bytes) || !tt_mem_readable(guids, bytes))
+            return ERROR_INVALID_PARAMETER;
+    }
+    return flags == 0 ? ERROR_SUCCESS : ERROR_NOT_SUPPORTED;
+}
+
 /* ------------------------------------------------------------------ exports */
 
 TT_EXPORTS("advapi32", etw_provider,
@@ -2519,7 +2642,11 @@ TT_EXPORTS("sechost", sechost_etw,
     TT_X(QueryTraceProcessingHandle), TT_X(RegisterTraceGuidsA), TT_X(RegisterTraceGuidsW),
     TT_X(RemoveTraceCallback), TT_X(SetTraceCallback), TT_X(StartTraceA), TT_X(StartTraceW),
     TT_X(StopTraceA), TT_X(StopTraceW), TT_X(TraceQueryInformation), TT_X(TraceSetInformation),
-    TT_X(UnregisterTraceGuids))
+    TT_X(UnregisterTraceGuids),
+    TT_X(OpenTraceFromBufferStream), TT_X(OpenTraceFromFile),
+    TT_X(OpenTraceFromRealTimeLogger), TT_X(OpenTraceFromRealTimeLoggerWithAllocationOptions),
+    TT_X(ProcessTraceAddBufferToBufferStream), TT_X(ProcessTraceBufferDecrementReference),
+    TT_X(ProcessTraceBufferIncrementReference), TT_X(TraceConfigureLastBranchRecord))
 
 /* wmi.dll forwards ETW provider, controller/consumer & legacy WMI exports to advapi32 on Windows */
 TT_EXPORTS("wmi", wmi_etw_provider,

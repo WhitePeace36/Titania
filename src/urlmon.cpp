@@ -7760,9 +7760,8 @@ static WINAPI HRESULT tt_GetPortFromUrlScheme(DWORD scheme, DWORD *port)
     default: return S_FALSE;
     }
 }
-static WINAPI HRESULT tt_GetZoneFromAlternateDataStreamEx(const WCHAR *path, DWORD *zone, DWORD flags)
+static WINAPI HRESULT tt_GetZoneFromAlternateDataStreamEx(const WCHAR *path, DWORD *zone)
 {
-    (void)flags;
     if (!zone || !tt_mem_writable(zone, sizeof *zone)) return E_POINTER;
     *zone = 0; /* URLZONE_LOCAL_MACHINE */
     std::u16string p;
@@ -7814,9 +7813,8 @@ static WINAPI HRESULT tt_GetLabelsFromNamedHost(const WCHAR *host, DWORD host_le
     *out_len = need;
     return S_OK;
 }
-static WINAPI HRESULT tt_IntlPercentEncodeNormalize(const WCHAR *in, DWORD in_len, WCHAR *out, DWORD *out_len, DWORD flags)
+static WINAPI HRESULT tt_IntlPercentEncodeNormalize(const WCHAR *in, DWORD in_len, WCHAR *out, DWORD *out_len)
 {
-    (void)flags;
     if (!out_len || !tt_mem_writable(out_len, sizeof *out_len)) return E_POINTER;
     if (!in || (in_len && !tt_mem_readable(in, (size_t)in_len * sizeof(WCHAR)))) return E_INVALIDARG_;
     std::u16string res;
@@ -7840,11 +7838,10 @@ static WINAPI HRESULT tt_IntlPercentEncodeNormalize(const WCHAR *in, DWORD in_le
     *out_len = need;
     return S_OK;
 }
-static WINAPI HRESULT tt_GetAddSitesFileUrl(WCHAR *buf, DWORD *len)
+static WINAPI HRESULT tt_GetAddSitesFileUrl(WCHAR *buf)
 {
-    if (!len || !tt_mem_writable(len, sizeof *len)) return E_POINTER;
-    *len = 0;
-    (void)buf;
+    if (buf && !tt_mem_writable(buf, sizeof(WCHAR))) return E_POINTER;
+    if (buf) *buf = 0;
     return E_NOTIMPL;
 }
 static WINAPI void tt_CoInternetFeatureSettingsChanged(void) { g_um_feature_gen.fetch_add(1, std::memory_order_acq_rel); }
@@ -7883,9 +7880,9 @@ static WINAPI const WCHAR *tt_IEGetUserPrivateNamespaceName(void)
     static const char16_t k_ns[] = u"Local\\IEUserPrivateNamespace";
     return (const WCHAR *)k_ns;
 }
-static WINAPI DWORD tt_IECompatLogCSSFix(const WCHAR *url, DWORD code)
+static WINAPI DWORD tt_IECompatLogCSSFix(const WCHAR *url, DWORD code, DWORD flags)
 {
-    (void)url; (void)code;
+    (void)url; (void)code; (void)flags;
     return 0;
 }
 static WINAPI BOOL tt_IsIntranetAvailable(void) { return TRUE; }
@@ -7921,12 +7918,13 @@ static WINAPI HRESULT tt_SetAccessForIEAppContainer(HANDLE obj, DWORD obj_type, 
     return S_OK;
 }
 static WINAPI HRESULT tt_UrlmonCleanupCurrentThread(void) { return S_OK; }
-static WINAPI HRESULT tt_QueryAssociations(DWORD flags, DWORD assoc_str, const WCHAR *assoc, const WCHAR *extra, WCHAR *out, DWORD *out_len)
+static WINAPI HRESULT tt_QueryAssociations(DWORD flags, DWORD assoc_str, const WCHAR *assoc, void *out)
 {
-    typedef HRESULT (WINAPI *aqs_t)(DWORD, DWORD, const WCHAR *, const WCHAR *, WCHAR *, DWORD *);
-    auto aqs = api<aqs_t>("shlwapi", "AssocQueryStringW");
-    if (!aqs) return E_NOTIMPL;
-    return aqs(flags, assoc_str, assoc, extra, out, out_len);
+    (void)flags; (void)assoc_str;
+    if (out && tt_mem_writable(out, sizeof(void *))) *(void **)out = nullptr;
+    std::u16string a;
+    if (assoc && !um_safe_wstr(assoc, 512, a)) return E_INVALIDARG_;
+    return E_NOTIMPL;
 }
 static WINAPI HRESULT tt_QueryClsidAssociation(DWORD flags, const WCHAR *assoc, GUID *clsid_out)
 {
@@ -7937,9 +7935,9 @@ static WINAPI HRESULT tt_QueryClsidAssociation(DWORD flags, const WCHAR *assoc, 
     if (!um_safe_wstr(assoc, 512, a) || a.empty()) return E_INVALIDARG_;
     return E_FAIL_;
 }
-static WINAPI HRESULT tt_ShowTrustAlertDialog(void *parent, IInternetSecurityManager_ *sm, const WCHAR *url, DWORD action, DWORD flags)
+static WINAPI HRESULT tt_ShowTrustAlertDialog(void *parent, IInternetSecurityManager_ *sm, const WCHAR *url, DWORD flags)
 {
-    (void)parent; (void)sm; (void)url; (void)action; (void)flags;
+    (void)parent; (void)sm; (void)url; (void)flags;
     return S_FALSE;
 }
 static WINAPI HRESULT tt_CAuthenticateHostUI_CreateInstance(tt::IUnknown *outer, const GUID *iid, void **out)

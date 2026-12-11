@@ -3310,11 +3310,6 @@ bool ieq_u16_ascii(const char16_t *a, size_t n, const char *b)
     }
     return true;
 }
-
-std::mutex g_etw_stream_mu;
-std::unordered_map<uint64_t, uint64_t> g_etw_streams;
-std::unordered_map<uintptr_t, uint32_t> g_etw_buf_refs;
-uint64_t g_etw_stream_next = 0x5E700001ull;
 } // namespace
 
 static WINAPI DWORD tt_CreateIsolationContainer(const WCHAR *name, const WCHAR *display, const WCHAR *desc,
@@ -3666,84 +3661,6 @@ static WINAPI NTSTATUS tt_LsaIOpenPolicyWithCreds(const WCHAR *sys, void *obj_at
     return tt_LsaLookupOpenLocalPolicy(obj_attrs, access, pol_out);
 }
 
-static WINAPI uint64_t tt_OpenTraceFromFile(const WCHAR *file, const void *opts, const void *ctx)
-{
-    (void)opts; (void)ctx;
-    std::u16string f;
-    if (!read_wstr(file, 4096, f) || f.empty()) { tt_set_last_error(ERR_INVALID_PARAM_); return ~(uint64_t)0; }
-    std::lock_guard<std::mutex> lk(g_etw_stream_mu);
-    uint64_t id = g_etw_stream_next++;
-    g_etw_streams[id] = 1u;
-    return id;
-}
-
-static WINAPI uint64_t tt_OpenTraceFromRealTimeLogger(const WCHAR *logger, const void *opts, const void *ctx)
-{
-    (void)opts; (void)ctx;
-    std::u16string l;
-    if (!read_wstr(logger, 512, l) || l.empty()) { tt_set_last_error(ERR_INVALID_PARAM_); return ~(uint64_t)0; }
-    std::lock_guard<std::mutex> lk(g_etw_stream_mu);
-    uint64_t id = g_etw_stream_next++;
-    g_etw_streams[id] = 2u;
-    return id;
-}
-
-static WINAPI uint64_t tt_OpenTraceFromRealTimeLoggerWithAllocationOptions(const WCHAR *logger, const void *opts,
-                                                                          ULONG_PTR alloc_sz, HANDLE alloc_h, const void *ctx)
-{
-    (void)alloc_sz; (void)alloc_h;
-    return tt_OpenTraceFromRealTimeLogger(logger, opts, ctx);
-}
-
-static WINAPI uint64_t tt_OpenTraceFromBufferStream(const void *opts, void *free_cb, const void *ctx)
-{
-    (void)opts; (void)free_cb; (void)ctx;
-    std::lock_guard<std::mutex> lk(g_etw_stream_mu);
-    uint64_t id = g_etw_stream_next++;
-    g_etw_streams[id] = 3u;
-    return id;
-}
-
-static WINAPI DWORD tt_ProcessTraceAddBufferToBufferStream(uint64_t handle, const void *buf, ULONG len)
-{
-    if (!buf || !len || !tt_mem_readable(buf, len)) return ERR_INVALID_PARAM_;
-    std::lock_guard<std::mutex> lk(g_etw_stream_mu);
-    auto it = g_etw_streams.find(handle);
-    if (it == g_etw_streams.end() || it->second != 3u) return ERR_INVALID_HANDLE_;
-    return ERR_OK_;
-}
-
-static WINAPI DWORD tt_ProcessTraceBufferIncrementReference(const void *buf, const void *info)
-{
-    (void)info;
-    if (!buf || !tt_mem_readable(buf, sizeof(DWORD))) return ERR_INVALID_PARAM_;
-    std::lock_guard<std::mutex> lk(g_etw_stream_mu);
-    g_etw_buf_refs[(uintptr_t)buf]++;
-    return ERR_OK_;
-}
-
-static WINAPI DWORD tt_ProcessTraceBufferDecrementReference(const void *buf)
-{
-    if (!buf) return ERR_INVALID_PARAM_;
-    std::lock_guard<std::mutex> lk(g_etw_stream_mu);
-    auto it = g_etw_buf_refs.find((uintptr_t)buf);
-    if (it == g_etw_buf_refs.end()) return ERR_INVALID_PARAM_;
-    if (it->second <= 1u) g_etw_buf_refs.erase(it);
-    else it->second--;
-    return ERR_OK_;
-}
-
-static WINAPI DWORD tt_TraceConfigureLastBranchRecord(uint64_t handle, ULONG flags, const void *guids, ULONG count)
-{
-    if (!handle) return ERR_INVALID_HANDLE_;
-    if (count > 0) {
-        size_t bytes = 0;
-        if (!guids || __builtin_mul_overflow((size_t)count, 16u, &bytes) || !tt_mem_readable(guids, bytes))
-            return ERR_INVALID_PARAM_;
-    }
-    return flags == 0 ? ERR_OK_ : ERR_NOT_SUPPORTED_;
-}
-
 TT_EXPORTS("sechost", sechost_eat472,
     TT_X(AuditComputeEffectivePolicyBySid),
     TT_X(AuditEnumerateCategories),
@@ -3861,11 +3778,8 @@ TT_EXPORTS("sechost", sechost_eat472,
     TT_X(GetOperatorIndexByToken), TT_X(GetOperatorUnaryAtIndex), TT_X(GetPrintableOperandValue),
     TT_X(GetServiceProcessToken), TT_X(GetSharedServiceDirectory), TT_X(GetSharedServiceRegistryStateKey),
     TT_X(IsArrayType), TT_X(IsValueSizeFixed), TT_X(LocalGetSidForString), TT_X(LocalGetStringForRelativeAttribute),
-    TT_X(LsaIOpenPolicyWithCreds), TT_X(OpenTraceFromBufferStream), TT_X(OpenTraceFromFile),
-    TT_X(OpenTraceFromRealTimeLogger), TT_X(OpenTraceFromRealTimeLoggerWithAllocationOptions),
-    TT_X(ProcessTraceAddBufferToBufferStream), TT_X(ProcessTraceBufferDecrementReference),
-    TT_X(ProcessTraceBufferIncrementReference), TT_X(ReparseServiceConfig),
-    TT_X(ScSendSynchronousPowerMessage), TT_X(TraceConfigureLastBranchRecord))
+    TT_X(LsaIOpenPolicyWithCreds), TT_X(ReparseServiceConfig),
+    TT_X(ScSendSynchronousPowerMessage))
 
 /* ==================================================================
  * 7. url.dll (+11 -> 21/21)
