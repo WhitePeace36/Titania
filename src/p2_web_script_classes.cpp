@@ -5887,6 +5887,7 @@ struct ScriptRuntimeState {
     std::u16string err_help;
     DWORD err_help_ctx = 0;
     bool on_error_resume_next = false;
+    int resume_next_depth = 0;
     std::weak_ptr<ComHolder<ScriptDispatchObj>> global_scope; /* non-owning; avoids cycle & lock-order issues */
     ComBox<IActiveScriptSite_> site;
     std::vector<ScriptNamedItem> named_items;
@@ -6030,6 +6031,38 @@ enum JsBuiltinId {
     JSB_BOOL_TOSTRING, JSB_BOOL_VALUEOF,
     JSB_ERR_TOSTRING,
     JSB_VBS_ERR_CLEAR, JSB_VBS_ERR_RAISE
+};
+
+struct ScriptVbsErrorScope {
+    std::shared_ptr<ScriptRuntimeState> st;
+    bool active = false;
+    bool prev_resume = false;
+    int prev_depth = 0;
+    ScriptVbsErrorScope(const std::shared_ptr<ScriptRuntimeState> &s, bool top_level) : st(s)
+    {
+        if (!st || !st->is_vbscript) return;
+        active = true;
+        pthread_mutex_lock(&st->mu);
+        prev_resume = st->on_error_resume_next;
+        prev_depth = st->resume_next_depth;
+        st->on_error_resume_next = false;
+        if (top_level) {
+            st->resume_next_depth = 0;
+            st->err_number = 0; st->err_source.clear(); st->err_desc.clear();
+            st->err_help.clear(); st->err_help_ctx = 0;
+        } else if (prev_resume) {
+            st->resume_next_depth++;
+        }
+        pthread_mutex_unlock(&st->mu);
+    }
+    ~ScriptVbsErrorScope()
+    {
+        if (!active) return;
+        pthread_mutex_lock(&st->mu);
+        st->on_error_resume_next = prev_resume;
+        st->resume_next_depth = prev_depth;
+        pthread_mutex_unlock(&st->mu);
+    }
 };
 
 struct ScriptFlow {
@@ -6584,19 +6617,9 @@ public:
                 }
                 ScriptFlow flow;
                 ScriptCallerGuard caller_guard(true, pspCaller);
-                bool prev_resume = false;
-                if (state_) {
-                    pthread_mutex_lock(&state_->mu);
-                    prev_resume = state_->on_error_resume_next;
-                    state_->on_error_resume_next = false;
-                    pthread_mutex_unlock(&state_->mu);
-                }
+                ScriptVbsErrorScope vbs_err_scope(state_, false);
                 hr = script_eval_block_flow(frame, state_, body, is_expr, pvarRes, &flow, 0);
-                if (state_) {
-                    pthread_mutex_lock(&state_->mu);
-                    state_->on_error_resume_next = prev_resume;
-                    pthread_mutex_unlock(&state_->mu);
-                }
+                if (FAILED(hr) && vbs_err_scope.prev_resume) hr = S_OK;
                 if (SUCCEEDED(hr)) {
                     if (flow.kind == ScriptFlow::RETURN) {
                         if (pvarRes) { tt_VariantClear(pvarRes); tt_VariantCopy(pvarRes, &flow.val); }
@@ -6914,6 +6937,7 @@ static HRESULT script_raise_error(const std::shared_ptr<ScriptRuntimeState> &st,
 {
     ComBox<IActiveScriptSite_> site_ref;
     bool resume_next = false;
+    bool outer_resume = false;
     if (st) {
         pthread_mutex_lock(&st->mu);
         if (st->is_vbscript) {
@@ -6924,11 +6948,13 @@ static HRESULT script_raise_error(const std::shared_ptr<ScriptRuntimeState> &st,
             st->err_help = help_file;
             st->err_help_ctx = help_ctx;
             resume_next = st->on_error_resume_next;
+            outer_resume = (st->resume_next_depth > 0);
         }
         site_ref = st->site;
         pthread_mutex_unlock(&st->mu);
     }
     if (resume_next) return S_OK;
+    if (outer_resume) return scode;
     if (site_ref) {
         auto *err = new (std::nothrow) ActiveScriptErrorObj(scode, src, has_src, desc, has_desc, help_file, help_ctx);
         if (err) {
@@ -8687,7 +8713,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             out->vt = VT_BSTR; out->bstrVal = alloc_bstr(s); return S_OK;
         }
         if (bid == JSB_STR_LOCALECOMPARE) {
-            std::u16string b = args.empty() ? u"undefined" : arg_str(0);
+            std::u16string b = arg_str(0, u"undefined");
             out->vt = VT_I4;
             out->lVal = (s < b) ? -1 : (s > b) ? 1 : 0;
             return S_OK;
@@ -9496,6 +9522,27 @@ static bool script_is_kw_at(const std::u16string &t, size_t i, const char16_t *k
     return t.compare(i, kw_len, kw, kw_len) == 0;
 }
 
+static bool script_is_unary_ctx(const std::u16string &t, size_t i, bool vbs);
+static bool script_is_vbs_amp_suffix(const std::u16string &t, size_t idx)
+{
+    if (idx < 2 || idx >= t.size() || t[idx] != '&') return false;
+    auto is_hex = [](char16_t c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); };
+    auto is_oct = [](char16_t c) { return c >= '0' && c <= '7'; };
+    size_t j = idx;
+    while (j > 0 && is_hex(t[j - 1])) j--;
+    if (j < idx && j >= 2 && (t[j - 1] == 'h' || t[j - 1] == 'H') && t[j - 2] == '&')
+        return script_is_unary_ctx(t, j - 2, true);
+    size_t k = idx;
+    while (k > 0 && is_oct(t[k - 1])) k--;
+    if (k < idx) {
+        if (k >= 2 && (t[k - 1] == 'o' || t[k - 1] == 'O') && t[k - 2] == '&')
+            return script_is_unary_ctx(t, k - 2, true);
+        if (k >= 1 && t[k - 1] == '&')
+            return script_is_unary_ctx(t, k - 1, true);
+    }
+    return false;
+}
+
 static bool script_is_unary_ctx(const std::u16string &t, size_t i, bool vbs)
 {
     size_t p = i;
@@ -9503,7 +9550,8 @@ static bool script_is_unary_ctx(const std::u16string &t, size_t i, bool vbs)
     if (p == 0) return true;
     char16_t prev = t[p - 1];
     if (prev == '(' || prev == '[' || prev == '{' || prev == ',' || prev == '=' || prev == '!' ||
-        prev == '<' || prev == '>' || prev == '&' || prev == '|' || prev == '^' || prev == '+' ||
+        prev == '<' || prev == '>' || (prev == '&' && !(vbs && script_is_vbs_amp_suffix(t, p - 1))) ||
+        prev == '|' || prev == '^' || prev == '+' ||
         prev == '-' || prev == '*' || prev == '/' || prev == '%' || prev == '?' || prev == ':' ||
         prev == '~' || prev == '\\')
         return true;
@@ -10142,17 +10190,8 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
         size_t pos = std::u16string::npos;
         for (size_t i = 0; i < t.size(); i++) {
             if (script_scan_step(t, i, par, brk, brc, q, true)) continue;
-            if (t[i] == '&' && i > 0 && i + 1 < t.size()) {
-                /* Skip &H... / &O... prefix AND trailing & Long type suffix (e.g. &h86664004&) */
-                size_t nxt = i + 1;
-                while (nxt < t.size() && (t[nxt] == ' ' || t[nxt] == '\t')) nxt++;
-                if (nxt < t.size() && !script_is_unary_ctx(t, i, true)) {
-                    char16_t nc = t[nxt];
-                    if (nc == '"' || nc == '(' || nc == '+' || nc == '-' || nc == '&' ||
-                        script_is_ident_start(nc) || (nc >= '0' && nc <= '9'))
-                        pos = i;
-                }
-            }
+            if (t[i] == '&' && i > 0 && !script_is_unary_ctx(t, i, true) && !script_is_vbs_amp_suffix(t, i))
+                pos = i;
         }
         if (pos != std::u16string::npos) {
             VARIANT lv, rv; tt_VariantInit(&lv); tt_VariantInit(&rv);
@@ -13119,18 +13158,9 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         HRESULT hr = S_OK;
         if (gd) {
             ScriptCallerGuard caller_guard(false, nullptr);
-            bool prev_resume = false;
-            pthread_mutex_lock(&rt_->mu);
-            prev_resume = rt_->on_error_resume_next;
-            rt_->on_error_resume_next = false;
-            rt_->err_number = 0; rt_->err_source.clear(); rt_->err_desc.clear();
-            rt_->err_help.clear(); rt_->err_help_ctx = 0;
-            pthread_mutex_unlock(&rt_->mu);
+            ScriptVbsErrorScope vbs_err_scope(rt_, true);
             hr = script_eval_block(gd->ptr, rt_, c, (flags & 0x20u /* SCRIPTTEXT_ISEXPRESSION */) != 0,
                                    pvarResult, 0);
-            pthread_mutex_lock(&rt_->mu);
-            rt_->on_error_resume_next = prev_resume;
-            pthread_mutex_unlock(&rt_->mu);
         }
         if (site_ref) site_ref->ptr->OnLeaveScript();
         Release();
