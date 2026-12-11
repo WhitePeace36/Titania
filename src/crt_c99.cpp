@@ -6,6 +6,7 @@
  * src/loader.cpp: _o_X resolves to X).
  */
 #include "titania.h"
+#include <complex>
 #include <math.h>
 #include <fenv.h>
 #include <poll.h>
@@ -408,6 +409,199 @@ static CDECL CALLER_POPS_RESULT_PTR ms_dcomplex tt_cexp(ms_dcomplex z)
     if (isinf(out.r) || isinf(out.i)) errno = ERANGE;
     return out;
 }
+
+/* ------------------------------------------------------------------ UCRT C99 complex (68) & C11 uchar.h (6) */
+namespace {
+using dc_t = std::complex<double>;
+using fc_t = std::complex<float>;
+#ifdef __x86_64__
+using fc_ret_t = ms_fcomplex;
+static inline fc_ret_t pack_fc(float r, float i) { return ms_fcomplex{ r, i }; }
+#else
+using fc_ret_t = uint64_t;
+static inline fc_ret_t pack_fc(float r, float i) { ms_fcomplex z = { r, i }; uint64_t u; memcpy(&u, &z, sizeof u); return u; }
+#endif
+static inline ms_dcomplex pack_dc(double r, double i) { return ms_dcomplex{ r, i }; }
+static inline dc_t to_dc(ms_dcomplex z) { return dc_t(z.r, z.i); }
+static inline fc_t to_fc(ms_fcomplex z) { return fc_t(z.r, z.i); }
+} // namespace
+
+static CDECL CALLER_POPS_RESULT_PTR ms_dcomplex tt__Cmulcc(ms_dcomplex a, ms_dcomplex b) { auto c = to_dc(a) * to_dc(b); return pack_dc(c.real(), c.imag()); }
+static CDECL CALLER_POPS_RESULT_PTR ms_dcomplex tt__Cmulcr(ms_dcomplex a, double b) { return pack_dc(a.r * b, a.i * b); }
+static CDECL fc_ret_t tt__FCmulcc(ms_fcomplex a, ms_fcomplex b) { auto c = to_fc(a) * to_fc(b); return pack_fc(c.real(), c.imag()); }
+static CDECL fc_ret_t tt__FCmulcr(ms_fcomplex a, float b) { return pack_fc(a.r * b, a.i * b); }
+
+static CDECL double tt_cabs(ms_dcomplex z) { return hypot(z.r, z.i); }
+static CDECL float  tt_cabsf(ms_fcomplex z) { return hypotf(z.r, z.i); }
+static CDECL double tt_norm(ms_dcomplex z) { return z.r * z.r + z.i * z.i; }
+static CDECL float  tt_normf(ms_fcomplex z) { return z.r * z.r + z.i * z.i; }
+
+static CDECL CALLER_POPS_RESULT_PTR ms_dcomplex tt_conj(ms_dcomplex z) { return pack_dc(z.r, -z.i); }
+static CDECL fc_ret_t tt_conjf(ms_fcomplex z) { return pack_fc(z.r, -z.i); }
+
+static CDECL CALLER_POPS_RESULT_PTR ms_dcomplex tt_cproj(ms_dcomplex z)
+{
+    if (isinf(z.r) || isinf(z.i)) return pack_dc(HUGE_VAL, copysign(0.0, z.i));
+    return z;
+}
+static CDECL fc_ret_t tt_cprojf(ms_fcomplex z)
+{
+    if (isinf(z.r) || isinf(z.i)) return pack_fc(HUGE_VALF, copysignf(0.0f, z.i));
+    return pack_fc(z.r, z.i);
+}
+
+#define DEF_C99_UNARY(name, fn_d, fn_f) \
+    static CDECL CALLER_POPS_RESULT_PTR ms_dcomplex tt_##name(ms_dcomplex z) { auto c = fn_d(to_dc(z)); return pack_dc(c.real(), c.imag()); } \
+    static CDECL fc_ret_t tt_##name##f(ms_fcomplex z) { auto c = fn_f(to_fc(z)); return pack_fc(c.real(), c.imag()); }
+
+DEF_C99_UNARY(cacos,  std::acos,  std::acos)
+DEF_C99_UNARY(cacosh, std::acosh, std::acosh)
+DEF_C99_UNARY(casin,  std::asin,  std::asin)
+DEF_C99_UNARY(casinh, std::asinh, std::asinh)
+DEF_C99_UNARY(catan,  std::atan,  std::atan)
+DEF_C99_UNARY(catanh, std::atanh, std::atanh)
+DEF_C99_UNARY(ccos,   std::cos,   std::cos)
+DEF_C99_UNARY(ccosh,  std::cosh,  std::cosh)
+DEF_C99_UNARY(clog,   std::log,   std::log)
+DEF_C99_UNARY(clog10, std::log10, std::log10)
+DEF_C99_UNARY(csin,   std::sin,   std::sin)
+DEF_C99_UNARY(csinh,  std::sinh,  std::sinh)
+DEF_C99_UNARY(csqrt,  std::sqrt,  std::sqrt)
+DEF_C99_UNARY(ctan,   std::tan,   std::tan)
+DEF_C99_UNARY(ctanh,  std::tanh,  std::tanh)
+#undef DEF_C99_UNARY
+
+static CDECL fc_ret_t tt_cexpf(ms_fcomplex z) { auto c = std::exp(to_fc(z)); return pack_fc(c.real(), c.imag()); }
+static CDECL CALLER_POPS_RESULT_PTR ms_dcomplex tt_cpow(ms_dcomplex a, ms_dcomplex b) { auto c = std::pow(to_dc(a), to_dc(b)); return pack_dc(c.real(), c.imag()); }
+static CDECL fc_ret_t tt_cpowf(ms_fcomplex a, ms_fcomplex b) { auto c = std::pow(to_fc(a), to_fc(b)); return pack_fc(c.real(), c.imag()); }
+
+/* C11 <uchar.h>: UTF-16 / UTF-32 <-> UTF-8 (Titania CRT narrow encoding is UTF-8) */
+struct crt_mbstate_ { uint32_t w; uint16_t b, s; };
+static CDECL size_t tt_c16rtomb(char *s, uint16_t c16, void *ps)
+{
+    static thread_local crt_mbstate_ def_st{};
+    auto *st = ps ? (crt_mbstate_ *)ps : &def_st;
+    if (!s) { memset(st, 0, sizeof *st); return 1; }
+    if (!tt_mem_writable(s, 1)) { *crt_errno() = EINVAL; return (size_t)-1; }
+    uint32_t cp = c16;
+    if (st->s) {
+        if (c16 < 0xDC00u || c16 > 0xDFFFu) { memset(st, 0, sizeof *st); *crt_errno() = EILSEQ; return (size_t)-1; }
+        cp = 0x10000u + (((uint32_t)(st->w - 0xD800u)) << 10) + (uint32_t)(c16 - 0xDC00u);
+        st->s = 0; st->w = 0;
+    } else if (c16 >= 0xD800u && c16 <= 0xDBFFu) {
+        st->w = c16; st->s = 1;
+        return 0;
+    } else if (c16 >= 0xDC00u && c16 <= 0xDFFFu) {
+        *crt_errno() = EILSEQ; return (size_t)-1;
+    }
+    if (cp < 0x80u) { s[0] = (char)cp; return 1; }
+    if (cp < 0x800u) { s[0] = (char)(0xC0u | (cp >> 6)); s[1] = (char)(0x80u | (cp & 0x3Fu)); return 2; }
+    if (cp < 0x10000u) { s[0] = (char)(0xE0u | (cp >> 12)); s[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu)); s[2] = (char)(0x80u | (cp & 0x3Fu)); return 3; }
+    s[0] = (char)(0xF0u | (cp >> 18)); s[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+    s[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu)); s[3] = (char)(0x80u | (cp & 0x3Fu));
+    return 4;
+}
+
+static CDECL size_t tt_c32rtomb(char *s, uint32_t c32, void *ps)
+{
+    static thread_local crt_mbstate_ def_st{};
+    auto *st = ps ? (crt_mbstate_ *)ps : &def_st;
+    if (!s) { memset(st, 0, sizeof *st); return 1; }
+    if (!tt_mem_writable(s, 1)) { *crt_errno() = EINVAL; return (size_t)-1; }
+    if (c32 > 0x10FFFFu || (c32 >= 0xD800u && c32 <= 0xDFFFu)) { *crt_errno() = EILSEQ; return (size_t)-1; }
+    if (c32 < 0x80u) { s[0] = (char)c32; return 1; }
+    if (c32 < 0x800u) { s[0] = (char)(0xC0u | (c32 >> 6)); s[1] = (char)(0x80u | (c32 & 0x3Fu)); return 2; }
+    if (c32 < 0x10000u) { s[0] = (char)(0xE0u | (c32 >> 12)); s[1] = (char)(0x80u | ((c32 >> 6) & 0x3Fu)); s[2] = (char)(0x80u | (c32 & 0x3Fu)); return 3; }
+    s[0] = (char)(0xF0u | (c32 >> 18)); s[1] = (char)(0x80u | ((c32 >> 12) & 0x3Fu));
+    s[2] = (char)(0x80u | ((c32 >> 6) & 0x3Fu)); s[3] = (char)(0x80u | (c32 & 0x3Fu));
+    return 4;
+}
+
+static CDECL size_t tt_mbrtoc32(uint32_t *pc32, const char *s, size_t n, void *ps)
+{
+    static thread_local crt_mbstate_ def_st{};
+    auto *st = ps ? (crt_mbstate_ *)ps : &def_st;
+    if (!s) { pc32 = nullptr; s = ""; n = 1; }
+    if (n == 0) return (size_t)-2;
+    const unsigned char *p = (const unsigned char *)s;
+    size_t consumed = 0;
+    uint32_t cp = st->w;
+    unsigned need = st->s;
+    if (need == 0) {
+        unsigned char b0 = p[0];
+        if (b0 < 0x80u) { if (pc32) *pc32 = b0; return b0 ? 1u : 0u; }
+        if ((b0 & 0xE0u) == 0xC0u) { cp = b0 & 0x1Fu; need = 1; }
+        else if ((b0 & 0xF0u) == 0xE0u) { cp = b0 & 0x0Fu; need = 2; }
+        else if ((b0 & 0xF8u) == 0xF0u) { cp = b0 & 0x07u; need = 3; }
+        else { *crt_errno() = EILSEQ; return (size_t)-1; }
+        consumed = 1;
+    }
+    while (need > 0 && consumed < n) {
+        unsigned char bx = p[consumed];
+        if ((bx & 0xC0u) != 0x80u) { memset(st, 0, sizeof *st); *crt_errno() = EILSEQ; return (size_t)-1; }
+        cp = (cp << 6) | (bx & 0x3Fu);
+        consumed++;
+        need--;
+    }
+    if (need > 0) { st->w = cp; st->s = (uint16_t)need; return (size_t)-2; }
+    memset(st, 0, sizeof *st);
+    if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) { *crt_errno() = EILSEQ; return (size_t)-1; }
+    if (pc32) *pc32 = cp;
+    return cp ? consumed : 0u;
+}
+
+static CDECL size_t tt_mbrtoc16(uint16_t *pc16, const char *s, size_t n, void *ps)
+{
+    static thread_local crt_mbstate_ def_st{};
+    auto *st = ps ? (crt_mbstate_ *)ps : &def_st;
+    if (st->b == 2u) {
+        if (pc16) *pc16 = (uint16_t)st->w;
+        memset(st, 0, sizeof *st);
+        return (size_t)-3;
+    }
+    uint32_t cp = 0;
+    size_t r = tt_mbrtoc32(&cp, s, n, st);
+    if (r == (size_t)-1 || r == (size_t)-2) return r;
+    if (cp <= 0xFFFFu) {
+        if (pc16) *pc16 = (uint16_t)cp;
+        return r;
+    }
+    cp -= 0x10000u;
+    if (pc16) *pc16 = (uint16_t)(0xD800u + (cp >> 10));
+    st->w = 0xDC00u + (cp & 0x3FFu);
+    st->b = 2u;
+    return r;
+}
+
+TT_EXPORTS("ucrtbase", ucrt_c99_complex,
+    TT_X(_Cmulcc), TT_X(_Cmulcr), TT_X(_FCmulcc), TT_X(_FCmulcr),
+    { "_LCbuild", (void *)tt__Cbuild }, { "_LCmulcc", (void *)tt__Cmulcc }, { "_LCmulcr", (void *)tt__Cmulcr },
+    TT_X(cabs), TT_X(cabsf), { "cabsl", (void *)tt_cabs },
+    TT_X(cacos), TT_X(cacosf), { "cacosl", (void *)tt_cacos },
+    TT_X(cacosh), TT_X(cacoshf), { "cacoshl", (void *)tt_cacosh },
+    { "cargl", (void *)tt_carg },
+    TT_X(casin), TT_X(casinf), { "casinl", (void *)tt_casin },
+    TT_X(casinh), TT_X(casinhf), { "casinhl", (void *)tt_casinh },
+    TT_X(catan), TT_X(catanf), { "catanl", (void *)tt_catan },
+    TT_X(catanh), TT_X(catanhf), { "catanhl", (void *)tt_catanh },
+    TT_X(ccos), TT_X(ccosf), { "ccosl", (void *)tt_ccos },
+    TT_X(ccosh), TT_X(ccoshf), { "ccoshl", (void *)tt_ccosh },
+    TT_X(cexpf), { "cexpl", (void *)tt_cexp },
+    { "cimagl", (void *)tt_cimag },
+    TT_X(clog), TT_X(clogf), { "clogl", (void *)tt_clog },
+    TT_X(clog10), TT_X(clog10f), { "clog10l", (void *)tt_clog10 },
+    TT_X(conj), TT_X(conjf), { "conjl", (void *)tt_conj },
+    TT_X(cpow), TT_X(cpowf), { "cpowl", (void *)tt_cpow },
+    TT_X(cproj), TT_X(cprojf), { "cprojl", (void *)tt_cproj },
+    { "creall", (void *)tt_creal },
+    TT_X(csin), TT_X(csinf), { "csinl", (void *)tt_csin },
+    TT_X(csinh), TT_X(csinhf), { "csinhl", (void *)tt_csinh },
+    TT_X(csqrt), TT_X(csqrtf), { "csqrtl", (void *)tt_csqrt },
+    TT_X(ctan), TT_X(ctanf), { "ctanl", (void *)tt_ctan },
+    TT_X(ctanh), TT_X(ctanhf), { "ctanhl", (void *)tt_ctanh },
+    TT_X(norm), TT_X(normf), { "norml", (void *)tt_norm },
+    TT_X(c16rtomb), TT_X(c32rtomb), TT_X(mbrtoc16), TT_X(mbrtoc32),
+    { "_o_mbrtoc16", (void *)tt_mbrtoc16 }, { "_o_mbrtoc32", (void *)tt_mbrtoc32 })
 
 TT_EXPORTS("msvcrt", crt_c99,
     TT_X(acoshf), TT_X(acoshl), TT_X(asinhf), TT_X(asinhl), TT_X(atanhf), TT_X(atanhl), TT_X(expm1f), TT_X(expm1l),

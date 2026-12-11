@@ -1179,6 +1179,141 @@ bool crt_format_time(std::string &out, const char *fmt, const struct tm *h, cons
     return true;
 }
 
+/* ---- MBCS / _ismbb*_l / _mbs*_s / _iswcsym*_l (msvcrt + ucrtbase completion) ---- */
+static CDECL int tt__ismbbalnum_l(unsigned int c, void *)  { auto f = (int (CDECL *)(unsigned int))tt_builtin_lookup("msvcrt", "_ismbbalnum"); return f ? f(c) : 0; }
+static CDECL int tt__ismbbalpha_l(unsigned int c, void *)  { auto f = (int (CDECL *)(unsigned int))tt_builtin_lookup("msvcrt", "_ismbbalpha"); return f ? f(c) : 0; }
+static CDECL int tt__ismbbgraph_l(unsigned int c, void *)  { auto f = (int (CDECL *)(unsigned int))tt_builtin_lookup("msvcrt", "_ismbbgraph"); return f ? f(c) : 0; }
+static CDECL int tt__ismbbkalnum_l(unsigned int c, void *) { auto f = (int (CDECL *)(unsigned int))tt_builtin_lookup("msvcrt", "_ismbbkalnum"); return f ? f(c) : 0; }
+static CDECL int tt__ismbbkprint_l(unsigned int c, void *) { auto f = (int (CDECL *)(unsigned int))tt_builtin_lookup("msvcrt", "_ismbbkprint"); return f ? f(c) : 0; }
+static CDECL int tt__ismbbkpunct_l(unsigned int c, void *) { auto f = (int (CDECL *)(unsigned int))tt_builtin_lookup("msvcrt", "_ismbbkpunct"); return f ? f(c) : 0; }
+static CDECL int tt__ismbbprint_l(unsigned int c, void *)  { auto f = (int (CDECL *)(unsigned int))tt_builtin_lookup("msvcrt", "_ismbbprint"); return f ? f(c) : 0; }
+static CDECL int tt__ismbbpunct_l(unsigned int c, void *)  { auto f = (int (CDECL *)(unsigned int))tt_builtin_lookup("msvcrt", "_ismbbpunct"); return f ? f(c) : 0; }
+static CDECL int tt__ismbbblank(unsigned int c) { return (c == ' ' || c == '\t') ? 1 : 0; }
+static CDECL int tt__ismbbblank_l(unsigned int c, void *) { return tt__ismbbblank(c); }
+static CDECL int tt__ismbcblank(unsigned int c) { return (c == ' ' || c == '\t') ? 1 : 0; }
+static CDECL int tt__ismbcblank_l(unsigned int c, void *) { return tt__ismbcblank(c); }
+static CDECL int tt__iswcsym_l(WCHAR c, void *)  { return (c == '_' || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ? 1 : 0; }
+static CDECL int tt__iswcsymf_l(WCHAR c, void *) { return (c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ? 1 : 0; }
+
+static CDECL size_t tt__mbstrnlen_l(const char *s, size_t max_bytes, void *loc)
+{
+    if (!s || max_bytes > 0x7FFFFFFFu) { tt_crt_invalid_parameter(); errno = EINVAL; return (size_t)-1; }
+    (void)loc;
+    size_t i = 0, chars = 0;
+    while (i < max_bytes && s[i]) {
+        unsigned char c = (unsigned char)s[i];
+        size_t adv = (c < 0x80u) ? 1u : ((c & 0xE0u) == 0xC0u) ? 2u : ((c & 0xF0u) == 0xE0u) ? 3u : ((c & 0xF8u) == 0xF0u) ? 4u : 1u;
+        if (i + adv > max_bytes) break;
+        i += adv;
+        chars++;
+    }
+    return chars;
+}
+static CDECL size_t tt__mbstrnlen(const char *s, size_t max_bytes) { return tt__mbstrnlen_l(s, max_bytes, nullptr); }
+
+static CDECL int tt__mbsncat_s_l(unsigned char *dst, size_t sz, const unsigned char *src, size_t count, void *)
+{
+    if (!dst || !sz) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    if (!src && count) { dst[0] = 0; tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    size_t dlen = 0;
+    while (dlen < sz && dst[dlen]) dlen++;
+    if (dlen >= sz) { dst[0] = 0; tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    if (!src || !count) return 0;
+    bool trunc = (count == (size_t)-1);
+    size_t max_c = trunc ? (size_t)-1 : count;
+    size_t si = 0, copied_chars = 0;
+    while (copied_chars < max_c && src[si]) {
+        unsigned char c = src[si];
+        size_t adv = (c < 0x80u) ? 1u : ((c & 0xE0u) == 0xC0u) ? 2u : ((c & 0xF0u) == 0xE0u) ? 3u : ((c & 0xF8u) == 0xF0u) ? 4u : 1u;
+        for (size_t k = 1; k < adv; k++) if (!src[si + k]) { adv = k; break; }
+        if (dlen + adv >= sz) {
+            if (trunc) { dst[dlen] = 0; return 80 /* STRUNCATE */; }
+            dst[0] = 0;
+            tt_crt_invalid_parameter();
+            errno = ERANGE;
+            return ERANGE;
+        }
+        memcpy(dst + dlen, src + si, adv);
+        dlen += adv; si += adv; copied_chars++;
+    }
+    dst[dlen] = 0;
+    return 0;
+}
+static CDECL int tt__mbsncat_s(unsigned char *dst, size_t sz, const unsigned char *src, size_t count)
+{ return tt__mbsncat_s_l(dst, sz, src, count, nullptr); }
+
+static CDECL int tt__mbsset_s_l(unsigned char *dst, size_t sz, unsigned int val, void *)
+{
+    if (!dst || !sz) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    size_t len = 0;
+    while (len < sz && dst[len]) len++;
+    if (len >= sz) { dst[0] = 0; tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    if (val > 0xFFu) {
+        size_t i = 0;
+        for (; i + 1 < len; i += 2) { dst[i] = (unsigned char)(val >> 8); dst[i + 1] = (unsigned char)(val & 0xFFu); }
+        if (i < len) dst[i] = ' ';
+    } else {
+        memset(dst, (int)(val & 0xFFu), len);
+    }
+    dst[len] = 0;
+    return 0;
+}
+static CDECL int tt__mbsset_s(unsigned char *dst, size_t sz, unsigned int val) { return tt__mbsset_s_l(dst, sz, val, nullptr); }
+
+static CDECL int tt__mbsnset_s_l(unsigned char *dst, size_t sz, unsigned int val, size_t count, void *)
+{
+    if (!count && !dst && !sz) return 0;
+    if (!dst || !sz) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    size_t len = 0;
+    while (len < sz && dst[len]) len++;
+    if (len >= sz) { dst[0] = 0; tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    size_t i = 0, done = 0;
+    if (val > 0xFFu) {
+        while (done < count && i + 1 < len) { dst[i] = (unsigned char)(val >> 8); dst[i + 1] = (unsigned char)(val & 0xFFu); i += 2; done++; }
+        if (done < count && i < len) dst[i++] = ' ';
+    } else {
+        while (done < count && i < len) { dst[i++] = (unsigned char)(val & 0xFFu); done++; }
+    }
+    return 0;
+}
+static CDECL int tt__mbsnset_s(unsigned char *dst, size_t sz, unsigned int val, size_t count)
+{ return tt__mbsnset_s_l(dst, sz, val, count, nullptr); }
+
+static CDECL int tt__mbsnbset_s_l(unsigned char *dst, size_t sz, unsigned int val, size_t count, void *)
+{
+    if (!count && !dst && !sz) return 0;
+    if (!dst || !sz) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    size_t len = 0;
+    while (len < sz && dst[len]) len++;
+    if (len >= sz) { dst[0] = 0; tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    size_t lim = count < len ? count : len;
+    if (val > 0xFFu) {
+        size_t i = 0;
+        for (; i + 1 < lim; i += 2) { dst[i] = (unsigned char)(val >> 8); dst[i + 1] = (unsigned char)(val & 0xFFu); }
+        if (i < lim) dst[i] = ' ';
+    } else {
+        memset(dst, (int)(val & 0xFFu), lim);
+    }
+    return 0;
+}
+static CDECL int tt__mbsnbset_s(unsigned char *dst, size_t sz, unsigned int val, size_t count)
+{ return tt__mbsnbset_s_l(dst, sz, val, count, nullptr); }
+
+TT_EXPORTS("ucrtbase", ucrt_locale_ext,
+    TT_X(_ismbbblank), TT_X(_ismbbblank_l), TT_X(_ismbcblank), TT_X(_ismbcblank_l),
+    TT_X(_iswcsym_l), TT_X(_iswcsymf_l),
+    { "_o__ismbbalnum_l", (void *)tt__ismbbalnum_l }, { "_o__ismbbalpha_l", (void *)tt__ismbbalpha_l },
+    { "_o__ismbbblank", (void *)tt__ismbbblank }, { "_o__ismbbblank_l", (void *)tt__ismbbblank_l },
+    { "_o__ismbbgraph_l", (void *)tt__ismbbgraph_l }, { "_o__ismbbkalnum_l", (void *)tt__ismbbkalnum_l },
+    { "_o__ismbbkprint_l", (void *)tt__ismbbkprint_l }, { "_o__ismbbkpunct_l", (void *)tt__ismbbkpunct_l },
+    { "_o__ismbbprint_l", (void *)tt__ismbbprint_l }, { "_o__ismbbpunct_l", (void *)tt__ismbbpunct_l },
+    { "_o__ismbcblank", (void *)tt__ismbcblank }, { "_o__ismbcblank_l", (void *)tt__ismbcblank_l },
+    { "_o__mbsnbset_s", (void *)tt__mbsnbset_s }, { "_o__mbsnbset_s_l", (void *)tt__mbsnbset_s_l },
+    { "_o__mbsncat_s", (void *)tt__mbsncat_s }, { "_o__mbsncat_s_l", (void *)tt__mbsncat_s_l },
+    { "_o__mbsnset_s", (void *)tt__mbsnset_s }, { "_o__mbsnset_s_l", (void *)tt__mbsnset_s_l },
+    { "_o__mbsset_s", (void *)tt__mbsset_s }, { "_o__mbsset_s_l", (void *)tt__mbsset_s_l },
+    { "_o__mbstrnlen", (void *)tt__mbstrnlen }, { "_o__mbstrnlen_l", (void *)tt__mbstrnlen_l })
+
 TT_EXPORTS("msvcrt", crt_locale,
     TT_X(setlocale), TT_X(_wsetlocale), TT_X(_create_locale), TT_X(_wcreate_locale), TT_X(_free_locale), TT_X(_get_current_locale),
     TT_X(_configthreadlocale), TT_X(localeconv), TT_X(___lc_codepage_func), { "__lc_codepage_func", (void *)tt___lc_codepage_func_dummy },
@@ -1195,4 +1330,9 @@ TT_EXPORTS("msvcrt", crt_locale,
     TT_X(strtod), TT_X(_strtod_l), TT_X(strtof), TT_X(_strtof_l), TT_X(_strtold_l), TT_X(atof), TT_X(_atof_l), TT_X(wcstod), TT_X(_wcstod_l),
     TT_X(wcstof), TT_X(_wcstof_l), TT_X(_wcstold_l), TT_X(_wtof), TT_X(_wtof_l), TT_X(_atodbl), TT_X(_atodbl_l), TT_X(_atoflt), TT_X(_atoflt_l),
     TT_X(_atoldbl), TT_X(_atoldbl_l), TT_X(__STRINGTOLD),
-    TT_X(_Getdays), TT_X(_Getmonths), TT_X(_W_Getdays), TT_X(_W_Getmonths), TT_X(_Gettnames), TT_X(_W_Gettnames))
+    TT_X(_Getdays), TT_X(_Getmonths), TT_X(_W_Getdays), TT_X(_W_Getmonths), TT_X(_Gettnames), TT_X(_W_Gettnames),
+    TT_X(_ismbbalnum_l), TT_X(_ismbbalpha_l), TT_X(_ismbbgraph_l), TT_X(_ismbbkalnum_l),
+    TT_X(_ismbbkprint_l), TT_X(_ismbbkpunct_l), TT_X(_ismbbprint_l), TT_X(_ismbbpunct_l),
+    TT_X(_mbsnbset_s), TT_X(_mbsnbset_s_l), TT_X(_mbsncat_s), TT_X(_mbsncat_s_l),
+    TT_X(_mbsnset_s), TT_X(_mbsnset_s_l), TT_X(_mbsset_s), TT_X(_mbsset_s_l),
+    TT_X(_mbstrnlen), TT_X(_mbstrnlen_l))

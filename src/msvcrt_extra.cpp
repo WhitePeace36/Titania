@@ -712,6 +712,148 @@ static CDECL void *tt__lsearch(const void *key, void *base, unsigned *num, unsig
     return e;
 }
 
+static CDECL void *tt__lsearch_s(const void *key, void *base, unsigned *num, size_t width,
+                                  int (CDECL *cmp)(void *, const void *, const void *), void *ctx)
+{
+    if (!key || !base || !num || !width || !cmp) {
+        tt_crt_invalid_parameter();
+        errno = EINVAL;
+        return nullptr;
+    }
+    char *p = (char *)base;
+    unsigned n = *num;
+    for (unsigned i = 0; i < n; i++, p += width)
+        if (cmp(ctx, key, p) == 0) return p;
+    memcpy(p, key, width);
+    (*num)++;
+    return p;
+}
+
+static CDECL size_t tt___wcsncnt(const WCHAR *s, size_t count)
+{
+    size_t n = 0;
+    if (!s) return 0;
+    while (n < count && s[n]) n++;
+    return n;
+}
+
+static CDECL int tt__strerror_s(char *buf, size_t sz, const char *prefix)
+{
+    if (!buf || sz == 0) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    const char *msg = crt_strerror(errno, false);
+    std::string out;
+    if (prefix && *prefix) { out = prefix; out += ": "; }
+    out += msg ? msg : "Unknown error";
+    out += '\n';
+    if (out.size() >= sz) {
+        memcpy(buf, out.data(), sz - 1);
+        buf[sz - 1] = 0;
+    } else {
+        memcpy(buf, out.data(), out.size() + 1);
+    }
+    return 0;
+}
+
+static CDECL int tt__strset_s(char *dst, size_t sz, int val)
+{
+    if (!dst || sz == 0) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    size_t len = 0;
+    while (len < sz && dst[len]) len++;
+    if (len >= sz) { dst[0] = 0; tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
+    memset(dst, val, len);
+    return 0;
+}
+
+static CDECL void tt__freea(void *p)
+{
+    if (!p) return;
+    /* _malloca prepends a 16-byte marker: 0xDDDD = stack (do not free), 0xCCCC = heap (free base) */
+    uint32_t marker = 0;
+    if (tt_mem_readable((const uint8_t *)p - 16, sizeof marker))
+        memcpy(&marker, (const uint8_t *)p - 16, sizeof marker);
+    if (marker == 0xDDDDu) return;
+    if (marker == 0xCCCCu) { tt_heap_free((uint8_t *)p - 16); return; }
+}
+static CDECL void tt__freea_s(void *p) { tt__freea(p); }
+
+static CDECL void tt__freefls(void *p)
+{
+    if (p) tt_heap_free(p);
+}
+
+/* MSVC C++ EH runtime helpers (__TypeMatch / __BuildCatchObjectHelper / __BuildCatchObject) */
+struct msvc_eh_td { void *vf; void *spare; char name[1]; };
+struct msvc_eh_ct { DWORD prop; DWORD ptype; int mdisp, pdisp, vdisp; int size; DWORD copy; };
+struct msvc_eh_ti { DWORD attr; DWORD unwind; DWORD fwd; DWORD cta; };
+struct msvc_eh_ht { DWORD adj; DWORD ptype; int disp; DWORD handler; };
+static CDECL int tt___TypeMatch(const msvc_eh_ht *ht, const msvc_eh_ct *ct, const msvc_eh_ti *ti)
+{
+    (void)ti;
+    if (!ht || !ct) return 0;
+    if (!ht->ptype) return 1;   /* catch(...) */
+#ifdef __x86_64__
+    return ht->ptype == ct->ptype ? 1 : 0;
+#else
+    const auto *h_td = (const msvc_eh_td *)(uintptr_t)ht->ptype;
+    const auto *c_td = (const msvc_eh_td *)(uintptr_t)ct->ptype;
+    if (h_td == c_td) return 1;
+    if (!h_td || !c_td) return 0;
+    return strcmp(h_td->name, c_td->name) == 0 ? 1 : 0;
+#endif
+}
+static CDECL int tt___BuildCatchObjectHelper(void *exc_rec, void *rn, const msvc_eh_ht *ht, const msvc_eh_ct *ct)
+{
+    (void)exc_rec; (void)rn;
+    if (!ht || !ct || !ht->ptype) return 0;
+    return 0;
+}
+static CDECL void tt___BuildCatchObject(void *exc_rec, void *rn, const msvc_eh_ht *ht, const msvc_eh_ct *ct)
+{
+    (void)tt___BuildCatchObjectHelper(exc_rec, rn, ht, ct);
+}
+
+/* UCRT image-base / GS / app-type / environment helpers */
+namespace {
+thread_local uintptr_t tls_eh_image_base = 0;
+thread_local uintptr_t tls_eh_throw_image_base = 0;
+char *ucrt_init_narrow_env_null = nullptr;
+char **ucrt_init_narrow_env = &ucrt_init_narrow_env_null;
+} // namespace
+
+static CDECL uintptr_t tt__GetImageBase(void) { return tls_eh_image_base; }
+static CDECL void tt__SetImageBase(uintptr_t base) { tls_eh_image_base = base; }
+static CDECL uintptr_t tt__GetThrowImageBase(void) { return tls_eh_throw_image_base; }
+static CDECL void tt__SetThrowImageBase(uintptr_t base) { tls_eh_throw_image_base = base; }
+
+static CDECL void __attribute__((noreturn)) tt___report_gsfailure(uintptr_t cookie)
+{
+    (void)cookie;
+    auto ff = (void (CDECL *)(unsigned))tt_builtin_lookup("ntdll", "RtlFailFast");
+    if (ff) ff(2u /* FAST_FAIL_STACK_COOKIE_CHECK_FAILURE */);
+    tt_exit_process((int)0xC0000409u);
+}
+
+static CDECL int tt__query_app_type(void)
+{
+    return 1 /* _crt_console_app */;
+}
+
+static CDECL WCHAR *tt___dcrt_get_wide_environment_from_os(void)
+{
+    auto pGet = k32<WCHAR *(WINAPI *)(void)>("GetEnvironmentStringsW");
+    auto pFree = k32<BOOL (WINAPI *)(WCHAR *)>("FreeEnvironmentStringsW");
+    if (!pGet) return nullptr;
+    WCHAR *env = pGet();
+    if (!env) return nullptr;
+    size_t n = 0;
+    while (env[n] || env[n + 1]) n++;
+    n += 2;
+    WCHAR *copy = (WCHAR *)tt_heap_alloc(n * sizeof(WCHAR), false);
+    if (copy) memcpy(copy, env, n * sizeof(WCHAR));
+    if (pFree) pFree(env);
+    return copy;
+}
+
 /* ================================================================== exceptions, floating point, data */
 /* _XcptFilter: exceptions that map to a signal() handler run it (the handler is reset first, as in the
  * CRT); SIG_IGN continues; without a handler the search goes on; other exceptions go to the
@@ -746,7 +888,7 @@ TT_EXPORTS("msvcrt", msvcrt_extra,
     { "_stat", TT_64 ? (void *)tt__stat64i32 : (void *)tt__stat32 }, { "_wstat", TT_64 ? (void *)tt__wstat64i32 : (void *)tt__wstat32 },
     { "_stati64", TT_64 ? (void *)tt__stat64 : (void *)tt__stat32i64 }, { "_wstati64", TT_64 ? (void *)tt__wstat64 : (void *)tt__wstat32i64 },
     TT_X(_fstat32), TT_X(_fstat), TT_X(_utime64), TT_X(_utime32), TT_X(_wutime32), TT_X(_futime64), TT_X(_futime32),
-    { "_utime", TT_64 ? (void *)tt__utime64 : (void *)tt__utime32 }, { "_wutime", TT_64 ? (void *)tt__wutime64 : (void *)tt__wutime32 },
+    { "_utime", TT_64 ? (void *)tt__utime64 : (void *)tt__utime32 }, { "utime", TT_64 ? (void *)tt__utime64 : (void *)tt__utime32 }, { "_wutime", TT_64 ? (void *)tt__wutime64 : (void *)tt__wutime32 },
     { "_futime", TT_64 ? (void *)tt__futime64 : (void *)tt__futime32 },
     TT_X(_wutime64), TT_X(_wsplitpath), TT_X(_wsplitpath_s), TT_X(_makepath_s), TT_X(_wmakepath_s), TT_X(_makepath), TT_X(_wmakepath), TT_X(_searchenv), TT_X(_searchenv_s),
     TT_X(_wsearchenv), TT_X(_wsearchenv_s), TT_X(_get_heap_handle), TT_X(_tempnam), TT_X(_wtempnam),
@@ -759,7 +901,9 @@ TT_EXPORTS("msvcrt", msvcrt_extra,
     TT_X(_ultow), TT_X(_ultow_s), TT_X(_i64tow), TT_X(_i64tow_s), TT_X(_itoa), TT_X(_itoa_s), TT_X(_ltoa), TT_X(_ltoa_s), TT_X(_ultoa), TT_X(_ultoa_s),
     TT_X(_i64toa), TT_X(_i64toa_s), TT_X(_ui64toa), TT_X(_ui64toa_s),
     TT_X(_wcsrev), TT_X(_wcserror), TT_X(__wcserror), TT_X(_swab), TT_X(wcrtomb_s), TT_X(mbstowcs_s), TT_X(_mbstowcs_s_l), TT_X(_mbstrlen), TT_X(_mbstrlen_l),
-    TT_X(_lfind), TT_X(_lsearch), TT_X(_XcptFilter),
+    TT_X(_lfind), TT_X(_lsearch), TT_X(_lsearch_s), TT_X(_XcptFilter),
+    TT_X(__wcsncnt), TT_X(_strerror_s), TT_X(_strset_s), TT_X(_freea), TT_X(_freea_s), TT_X(_freefls),
+    TT_X(__TypeMatch), TT_X(__BuildCatchObjectHelper), TT_X(__BuildCatchObject),
    
     { "_adjust_fdiv", (void *)&adjust_fdiv })
 /* the UCRT's stat functions: a trailing slash on a directory is fine there */
@@ -769,4 +913,9 @@ TT_EXPORTS("ucrtbase", ucrt_stat,
     { "_stat64", (void *)ucrt__stat64 }, { "_wstat64", (void *)ucrt__wstat64 },
     { "tmpnam", (void *)ucrt_tmpnam }, { "_wtmpnam", (void *)ucrt__wtmpnam }, { "tmpnam_s", (void *)ucrt_tmpnam_s },
     { "_wtmpnam_s", (void *)ucrt__wtmpnam_s }, { "_mktemp", (void *)ucrt__mktemp }, { "_wmktemp", (void *)ucrt__wmktemp },
-    { "_wcserror", (void *)ucrt__wcserror }, { "__wcserror", (void *)ucrt___wcserror })
+    { "_wcserror", (void *)ucrt__wcserror }, { "__wcserror", (void *)ucrt___wcserror },
+    TT_X(_GetImageBase), TT_X(_SetImageBase), TT_X(_GetThrowImageBase), TT_X(_SetThrowImageBase),
+    TT_X(__report_gsfailure), TT_X(_query_app_type),
+    TT_X(__dcrt_get_wide_environment_from_os),
+    { "__dcrt_initial_narrow_environment", (void *)&ucrt_init_narrow_env },
+    { "_o__lsearch_s", (void *)tt__lsearch_s }, { "_o__strerror_s", (void *)tt__strerror_s }, { "_o__strset_s", (void *)tt__strset_s })

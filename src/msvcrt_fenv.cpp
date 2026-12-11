@@ -11,6 +11,7 @@
  * they differ). Unmasked exceptions trap as on Windows (SIGFPE becomes the STATUS_FLOAT_* exception).
  */
 #include "titania.h"
+#include <math.h>
 
 extern "C" void tt_crt_invalid_parameter(void);
 
@@ -414,7 +415,212 @@ static CDECL int tt__fpieee_flt(ULONG code, fpieee_exc_ptrs *ep, fpieee_handler_
     rec.cause = bit;
     return handler(&rec);
 }
-TT_EXPORTS("ucrtbase", ucrt_fenv, TT_X(_except1))
+/* ---- Dinkumware / UCRT internal IEEE-754 math primitives (_d*, _fd*, _ld* + _o_*) ---- */
+namespace {
+constexpr short DINK_FINITE = -1;
+constexpr short DINK_ZERO   =  0;
+constexpr short DINK_INF    =  1;
+constexpr short DINK_NAN    =  2;
+
+static inline short dink_classify(double v)
+{
+    if (isnan(v)) return DINK_NAN;
+    if (isinf(v)) return DINK_INF;
+    return v == 0.0 ? DINK_ZERO : DINK_FINITE;
+}
+static inline short dink_classifyf(float v)
+{
+    if (isnan(v)) return DINK_NAN;
+    if (isinf(v)) return DINK_INF;
+    return v == 0.0f ? DINK_ZERO : DINK_FINITE;
+}
+} // namespace
+
+static CDECL short tt__d_int(double *px, short xexp)
+{
+    if (!px || !tt_mem_writable(px, sizeof(double))) return DINK_NAN;
+    double x = *px;
+    short c = dink_classify(x);
+    if (c != DINK_FINITE) return c;
+    double scale = ldexp(1.0, (int)xexp);
+    double t = trunc(x / scale) * scale;
+    bool dropped = (t != x);
+    *px = t;
+    return dropped ? DINK_FINITE : DINK_ZERO;
+}
+
+static CDECL short tt__dexp(double *px, double y, short eoff)
+{
+    if (!px || !tt_mem_writable(px, sizeof(double))) return DINK_NAN;
+    double r = y * ldexp(exp(*px), (int)eoff);
+    *px = r;
+    return dink_classify(r);
+}
+
+static CDECL double tt__dlog(double x, int baseflag)
+{
+    if (baseflag == 0) return log(x);
+    return baseflag > 0 ? log10(x) : log2(x);
+}
+
+static CDECL short tt__dnorm(uint16_t *ps)
+{
+    if (!ps || !tt_mem_writable(ps, 8)) return 0;
+    uint64_t u = 0;
+    memcpy(&u, ps, 8);
+    uint64_t sign = u & (1ull << 63);
+    uint64_t frac = u & ((1ull << 52) - 1ull);
+    if (!frac) return 0;
+    short shift = 0;
+    while (!(frac & (1ull << 52))) { frac <<= 1; shift--; }
+    u = sign | ((uint64_t)1u << 52) | (frac & ((1ull << 52) - 1ull));
+    memcpy(ps, &u, 8);
+    return shift;
+}
+
+static CDECL double tt__dpoly(double x, const double *tab, int n)
+{
+    if (!tab || n < 0 || !tt_mem_readable(tab, (size_t)(n + 1) * sizeof(double))) return 0.0;
+    double y = tab[0];
+    for (int i = 1; i <= n; i++) y = y * x + tab[i];
+    return y;
+}
+
+static CDECL short tt__dscale(double *px, long lexp)
+{
+    if (!px || !tt_mem_writable(px, sizeof(double))) return DINK_NAN;
+    double x = *px;
+    short c = dink_classify(x);
+    if (c != DINK_FINITE) return c;
+    int e = lexp > 4096 ? 4096 : lexp < -4096 ? -4096 : (int)lexp;
+    double r = ldexp(x, e);
+    *px = r;
+    return dink_classify(r);
+}
+
+static CDECL double tt__dsin(double x, unsigned int qoff)
+{
+    switch (qoff & 3u) {
+    case 0: return sin(x);
+    case 1: return cos(x);
+    case 2: return -sin(x);
+    default: return -cos(x);
+    }
+}
+
+static CDECL short tt__dunscale(short *pex, double *px)
+{
+    if (!px || !tt_mem_writable(px, sizeof(double))) return DINK_NAN;
+    if (pex && tt_mem_writable(pex, sizeof(short))) *pex = 0;
+    double x = *px;
+    short c = dink_classify(x);
+    if (c != DINK_FINITE) return c;
+    int e = 0;
+    *px = frexp(x, &e);
+    if (pex && tt_mem_writable(pex, sizeof(short))) *pex = (short)e;
+    return DINK_FINITE;
+}
+
+static CDECL short tt__fd_int(float *px, short xexp)
+{
+    if (!px || !tt_mem_writable(px, sizeof(float))) return DINK_NAN;
+    float x = *px;
+    short c = dink_classifyf(x);
+    if (c != DINK_FINITE) return c;
+    float scale = ldexpf(1.0f, (int)xexp);
+    float t = truncf(x / scale) * scale;
+    bool dropped = (t != x);
+    *px = t;
+    return dropped ? DINK_FINITE : DINK_ZERO;
+}
+
+static CDECL short tt__fdexp(float *px, float y, short eoff)
+{
+    if (!px || !tt_mem_writable(px, sizeof(float))) return DINK_NAN;
+    float r = y * ldexpf(expf(*px), (int)eoff);
+    *px = r;
+    return dink_classifyf(r);
+}
+
+static CDECL float tt__fdlog(float x, int baseflag)
+{
+    if (baseflag == 0) return logf(x);
+    return baseflag > 0 ? log10f(x) : log2f(x);
+}
+
+static CDECL short tt__fdnorm(uint16_t *ps)
+{
+    if (!ps || !tt_mem_writable(ps, 4)) return 0;
+    uint32_t u = 0;
+    memcpy(&u, ps, 4);
+    uint32_t sign = u & (1u << 31);
+    uint32_t frac = u & ((1u << 23) - 1u);
+    if (!frac) return 0;
+    short shift = 0;
+    while (!(frac & (1u << 23))) { frac <<= 1; shift--; }
+    u = sign | (1u << 23) | (frac & ((1u << 23) - 1u));
+    memcpy(ps, &u, 4);
+    return shift;
+}
+
+static CDECL float tt__fdpoly(float x, const float *tab, int n)
+{
+    if (!tab || n < 0 || !tt_mem_readable(tab, (size_t)(n + 1) * sizeof(float))) return 0.0f;
+    float y = tab[0];
+    for (int i = 1; i <= n; i++) y = y * x + tab[i];
+    return y;
+}
+
+static CDECL short tt__fdscale(float *px, long lexp)
+{
+    if (!px || !tt_mem_writable(px, sizeof(float))) return DINK_NAN;
+    float x = *px;
+    short c = dink_classifyf(x);
+    if (c != DINK_FINITE) return c;
+    int e = lexp > 512 ? 512 : lexp < -512 ? -512 : (int)lexp;
+    float r = ldexpf(x, e);
+    *px = r;
+    return dink_classifyf(r);
+}
+
+static CDECL float tt__fdsin(float x, unsigned int qoff)
+{
+    switch (qoff & 3u) {
+    case 0: return sinf(x);
+    case 1: return cosf(x);
+    case 2: return -sinf(x);
+    default: return -cosf(x);
+    }
+}
+
+static CDECL short tt__fdunscale(short *pex, float *px)
+{
+    if (!px || !tt_mem_writable(px, sizeof(float))) return DINK_NAN;
+    if (pex && tt_mem_writable(pex, sizeof(short))) *pex = 0;
+    float x = *px;
+    short c = dink_classifyf(x);
+    if (c != DINK_FINITE) return c;
+    int e = 0;
+    *px = frexpf(x, &e);
+    if (pex && tt_mem_writable(pex, sizeof(short))) *pex = (short)e;
+    return DINK_FINITE;
+}
+
+TT_EXPORTS("ucrtbase", ucrt_fenv,
+    TT_X(_except1),
+    TT_X(_d_int), TT_X(_dexp), TT_X(_dlog), TT_X(_dnorm), TT_X(_dpoly), TT_X(_dscale), TT_X(_dsin), TT_X(_dunscale),
+    TT_X(_fd_int), TT_X(_fdexp), TT_X(_fdlog), TT_X(_fdnorm), TT_X(_fdpoly), TT_X(_fdscale), TT_X(_fdsin), TT_X(_fdunscale),
+    { "_ld_int", (void *)tt__d_int }, { "_ldexp", (void *)tt__dexp }, { "_ldlog", (void *)tt__dlog },
+    { "_ldpoly", (void *)tt__dpoly }, { "_ldscale", (void *)tt__dscale }, { "_ldsin", (void *)tt__dsin },
+    { "_ldunscale", (void *)tt__dunscale },
+    { "_o__d_int", (void *)tt__d_int }, { "_o__dlog", (void *)tt__dlog }, { "_o__dnorm", (void *)tt__dnorm },
+    { "_o__dpoly", (void *)tt__dpoly }, { "_o__dscale", (void *)tt__dscale }, { "_o__dsin", (void *)tt__dsin },
+    { "_o__dunscale", (void *)tt__dunscale },
+    { "_o__fd_int", (void *)tt__fd_int }, { "_o__fdexp", (void *)tt__fdexp }, { "_o__fdlog", (void *)tt__fdlog },
+    { "_o__fdpoly", (void *)tt__fdpoly }, { "_o__fdscale", (void *)tt__fdscale }, { "_o__fdsin", (void *)tt__fdsin },
+    { "_o__ld_int", (void *)tt__d_int }, { "_o__ldexp", (void *)tt__dexp }, { "_o__ldlog", (void *)tt__dlog },
+    { "_o__ldpoly", (void *)tt__dpoly }, { "_o__ldscale", (void *)tt__dscale }, { "_o__ldsin", (void *)tt__dsin },
+    { "_o__ldunscale", (void *)tt__dunscale })
 
 TT_EXPORTS("msvcrt", crt_fenv,
     TT_X(_control87), TT_X(_controlfp), TT_X(_set_controlfp), TT_X(_controlfp_s), TT_X(_statusfp), TT_X(_clearfp), TT_X(_fpreset),
