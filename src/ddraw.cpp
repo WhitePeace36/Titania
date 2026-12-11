@@ -1192,7 +1192,8 @@ ULONG dd_iface_release(DirectDraw *d, int ver)
     return (ULONG)(ir < 0 ? 0 : ir);
 }
 
-void surface_destroy(Surface *s);
+void surface_destroy(Surface *s, std::vector<Surface *> &out_children,
+                     std::vector<Palette *> &out_pals, std::vector<tt::IUnknown *> &out_unks);
 /* root and the surfaces of its complex structure (back buffers, mipmap levels), root first */
 void complex_members(Surface *root, std::vector<Surface *> &all)
 {
@@ -1211,6 +1212,7 @@ void detach_from(Surface *p, Surface *c)
     for (size_t i = 0; i < p->attached.size(); i++)
         if (p->attached[i] == c && p->attached_ver[i]) { p->attached.erase(p->attached.begin() + (long)i); p->attached_ver.erase(p->attached_ver.begin() + (long)i); return; }
 }
+void palette_release(Palette *p) { if (p) p->Release(); }
 ULONG surf_addref(Surface *s) { return (ULONG)__atomic_add_fetch(&s->root->refs, 1, __ATOMIC_ACQ_REL); }
 ULONG surf_release(Surface *s)
 {
@@ -1219,18 +1221,23 @@ ULONG surf_release(Surface *s)
     if (!n) {
         DirectDraw *d = nullptr;
         int rv = 0;
+        std::vector<Surface *> out_children;
+        std::vector<Palette *> out_pals;
+        std::vector<tt::IUnknown *> out_unks;
         {
             Guard g;
             d = r->dd;
             rv = r->dd_ref_ver;
             r->dd_ref_ver = 0;
-            surface_destroy(r);
+            surface_destroy(r, out_children, out_pals, out_unks);
         }
+        for (Surface *c : out_children) surf_release(c);
+        for (Palette *p : out_pals) palette_release(p);
+        for (tt::IUnknown *u : out_unks) u->Release();
         if (d && rv) dd_iface_release(d, rv);
     }
     return (ULONG)(n < 0 ? 0 : n);
 }
-void palette_release(Palette *p) { if (p) p->Release(); }
 static bool is_dataexchange(const Surface *s)
 {
     return s->dd->ex && (s->desc.caps.dwCaps & (DDSCAPS_SYSTEMMEMORY | DDSCAPS_VIDEOMEMORY)) == (DDSCAPS_SYSTEMMEMORY | DDSCAPS_VIDEOMEMORY);
@@ -1271,7 +1278,9 @@ static void clear_manual_flip_caps_if_unlinked(Surface *s)
     s->desc.caps.dwCaps &= ~DDSCAPS_FLIP;
     if (!s->created_frontbuffer) s->desc.caps.dwCaps &= ~DDSCAPS_FRONTBUFFER;
 }
-void surface_free_one(Surface *s)
+void surface_free_one(Surface *s, std::vector<Surface *> *out_children = nullptr,
+                      std::vector<Palette *> *out_pals = nullptr,
+                      std::vector<tt::IUnknown *> *out_unks = nullptr)
 {
     DirectDraw *d = s->dd;
     std::vector<Surface *> explicit_children;
@@ -1284,23 +1293,32 @@ void surface_free_one(Surface *s)
             explicit_children.push_back(c);
         }
     s->attached.clear(); s->attached_ver.clear();
-    for (Surface *c : explicit_children) surf_release(c);   /* may free c: s is no longer on its parents list */
+    if (out_children) out_children->insert(out_children->end(), explicit_children.begin(), explicit_children.end());
+    else for (Surface *c : explicit_children) surf_release(c);
     bool s_is_flip_child = !(s->desc.caps.dwCaps & DDSCAPS_ZBUFFER);
     for (Surface *p : s->parents) {
         detach_from(p, s);        /* an explicitly attached surface going away */
         if (s_is_flip_child) clear_manual_flip_caps_if_unlinked(p);
     }
     s->parents.clear();
-    palette_release(s->pal);
+    if (s->pal) {
+        if (out_pals) out_pals->push_back(s->pal);
+        else palette_release(s->pal);
+        s->pal = nullptr;
+    }
     if (s->clip) s->clip->Release();
     storage_release(s->st);
-    for (PrivData &p : s->priv) if (p.unk) p.unk->Release();
+    for (PrivData &p : s->priv) if (p.unk) {
+        if (out_unks) out_unks->push_back(p.unk);
+        else p.unk->Release();
+    }
     d->surfaces.erase(std::remove(d->surfaces.begin(), d->surfaces.end(), s), d->surfaces.end());
     if (d->primary == s) d->primary = nullptr;
     delete s;
     dd_internal_release(d);
 }
-void surface_destroy(Surface *root)
+void surface_destroy(Surface *root, std::vector<Surface *> &out_children,
+                     std::vector<Palette *> &out_pals, std::vector<tt::IUnknown *> &out_unks)
 {
     std::vector<Surface *> all;
     complex_members(root, all);
@@ -1321,8 +1339,8 @@ void surface_destroy(Surface *root)
     for (Surface *c : all)
         for (size_t i = c->attached.size(); i-- > 0;)
             if (!c->attached_ver[i]) { c->attached.erase(c->attached.begin() + (long)i); c->attached_ver.erase(c->attached_ver.begin() + (long)i); }
-    for (size_t i = all.size(); i-- > 1;) surface_free_one(all[i]);
-    surface_free_one(root);
+    for (size_t i = all.size(); i-- > 1;) surface_free_one(all[i], &out_children, &out_pals, &out_unks);
+    surface_free_one(root, &out_children, &out_pals, &out_unks);
 }
 
 Surface *surface_new(DirectDraw *d, int ver)
@@ -2112,18 +2130,22 @@ HRESULT SurfIface::GetPalette(void **out)
 }
 HRESULT SurfIface::SetPalette(void *pp)
 {
-    Guard g;
-    Palette *p = pp ? to_palette(pp) : nullptr;
-    if (pp && !p) return DDERR_INVALIDPARAMS;
-    if (ver == 7 && (s->desc.caps.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL)) return DDERR_NOTONMIPMAPSUBLEVEL;   /* DD7: top level only */
-    if (s->lost) return DDERR_SURFACELOST;
-    if (p && s->fmt.kind != K_PAL8) return DDERR_NOTPALETTIZED;
-    if (p) p->AddRef();
-    palette_release(s->pal);
-    s->pal = p;
-    s->uniq++;
-    s->st->pal_applied = 0;
-    if (is_primary_chain(s)) { for (Surface *c : s->root->chain) c->st->pal_applied = 0; front_of(s)->st->pal_applied = 0; primary_damage(front_of(s), full_rect(s)); }
+    Palette *old_pal = nullptr;
+    {
+        Guard g;
+        Palette *p = pp ? to_palette(pp) : nullptr;
+        if (pp && !p) return DDERR_INVALIDPARAMS;
+        if (ver == 7 && (s->desc.caps.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL)) return DDERR_NOTONMIPMAPSUBLEVEL;   /* DD7: top level only */
+        if (s->lost) return DDERR_SURFACELOST;
+        if (p && s->fmt.kind != K_PAL8) return DDERR_NOTPALETTIZED;
+        if (p) p->AddRef();
+        old_pal = s->pal;
+        s->pal = p;
+        s->uniq++;
+        s->st->pal_applied = 0;
+        if (is_primary_chain(s)) { for (Surface *c : s->root->chain) c->st->pal_applied = 0; front_of(s)->st->pal_applied = 0; primary_damage(front_of(s), full_rect(s)); }
+    }
+    palette_release(old_pal);
     return DD_OK;
 }
 HRESULT SurfIface::GetPixelFormat(DDPIXELFORMAT *pf)

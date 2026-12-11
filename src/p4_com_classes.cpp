@@ -10943,24 +10943,16 @@ class SpMMAudioObj final : public tt::Com<SpMMAudioObj, ISpMMSysAudio_> {
         pthread_mutex_lock(&self->mu_);
         while (!self->closing_ && !__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) {
             if (self->play_end_ms_ == 0) {
-                struct timespec ts{};
-                clock_gettime(CLOCK_REALTIME, &ts);
-                ts.tv_nsec += 50000000L;
-                if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-                pthread_cond_timedwait(&self->cv_, &self->mu_, &ts);
+                pthread_cond_wait(&self->cv_, &self->mu_);
                 continue;
             }
             uint64_t now = mono_ms();
             if (now >= self->play_end_ms_) {
                 self->play_end_ms_ = 0;
-                HANDLE ev = self->event_;
-                pthread_mutex_unlock(&self->mu_);
-                signal_ev(ev, true);
-                pthread_mutex_lock(&self->mu_);
+                signal_ev(self->event_, true);
                 continue;
             }
             uint64_t rem = self->play_end_ms_ - now;
-            if (rem > 50) rem = 50;
             struct timespec ts{};
             clock_gettime(CLOCK_REALTIME, &ts);
             ts.tv_sec += (time_t)(rem / 1000ULL);
@@ -11165,9 +11157,9 @@ public:
     }
     HRESULT WINAPI SetState(DWORD s, ULONGLONG) override
     {
-        HANDLE ev_to_set = nullptr;
         pthread_mutex_lock(&mu_);
         state_ = s;
+        HANDLE ev_to_set = nullptr;
         if (s == 0 /* SPAS_CLOSED */ || s == 1 /* SPAS_STOP */) {
             play_end_ms_ = 0;
             ev_to_set = event_;
@@ -11176,8 +11168,8 @@ public:
             play_end_ms_ = 0;
             ev_to_set = ensure_event_locked();
         }
-        pthread_mutex_unlock(&mu_);
         if (ev_to_set) signal_ev(ev_to_set, true);
+        pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI SetFormat(const GUID &g, const WAVEFORMATEX_ *w) override
