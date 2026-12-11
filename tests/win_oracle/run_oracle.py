@@ -57,6 +57,12 @@ NON_GLE_PREFIXES = (
     "p4.gfx.dxgi.", "p4.gfx.d3d11.", "p4.gfx.d3d12.", "p4.gfx.d3d9.",
     "p4.gfx.d2d1.", "p4.gfx.dwrite.", "p4.gfx.d3dcompiler.", "p4.gfx.wic.",
     "p4.gfx.gdiplus.", "p4.gfx.dwm.", "p4.gfx.ddraw.", "p4.gfx.dxcore.", "p4.gfx.dcomp.",
+    "p5.media.mfplat.", "p5.media.dsound.", "p5.media.dinput8.", "p5.media.winmm.",
+    "p5.sec.bcrypt.", "p5.sec.secur32.",
+    "p5.net.urlmon.", "p5.net.rpcrt4.",
+    "p5.shell.oleaut32.",
+    "p5.shell.shell32.GetFolderPathW.", "p5.shell.shell32.ParseDisplayName.", "p5.shell.shell32.SHFileOperationW.",
+    "p5.shell.shlwapi.UrlCanonicalizeW.", "p5.shell.shlwapi.MemStream.",
 )
 
 

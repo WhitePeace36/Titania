@@ -949,3 +949,223 @@ p4.gfx.dxcore.CreateAdapterFactory.null_out	OK	0x80004003	UNCHANGED
 p4.gfx.dxcore.CreateAdapterFactory.valid	OK	0x0	0x0	
 p4.gfx.dcomp.CreateDevice.bad_iid	OK	0x80004002	UNCHANGED	
 p4.gfx.dcomp.CreateDevice.null_out	OK	0x80070057	UNCHANGED	
+p5.media.winmm.waveOutOpen.null_out	OK	0xb	0x0	
+p5.media.winmm.waveOutOpen.null_wfx	OK	0xb	UNCHANGED	
+p5.media.winmm.waveOutOpen.bad_dev_999	OK	0x2	0x103	
+p5.media.winmm.waveOutOpen.null_out_bad_dev	OK	0xb	UNCHANGED	
+p5.media.winmm.waveOutOpen.bad_format	OK	0x2	UNCHANGED	
+p5.media.winmm.waveOutClose.null	OK	0x5	UNCHANGED	
+p5.media.winmm.waveOutClose.bogus	OK	0x5	UNCHANGED	
+p5.media.winmm.waveOutReset.null	OK	0x5	UNCHANGED	
+p5.media.winmm.waveOutReset.bogus	OK	0x5	UNCHANGED	
+p5.media.winmm.waveOutGetPosition.null_h	OK	0x5	UNCHANGED	
+p5.media.winmm.waveOutGetPosition.bogus_h	OK	0x5	UNCHANGED	
+p5.media.winmm.waveOutGetPosition.null_mmt	OK	0xb	UNCHANGED	
+p5.media.winmm.midiOutOpen.bad_dev_999	OK	0x2	UNCHANGED	
+p5.media.winmm.midiOutOpen.null_out	OK	0xb	UNCHANGED	
+p5.media.winmm.timeBeginPeriod.0	OK	0x61	UNCHANGED	
+p5.media.winmm.timeEndPeriod.0	OK	0x61	UNCHANGED	
+p5.media.winmm.timeBeginPeriod.1	OK	0x0	UNCHANGED	
+p5.media.winmm.timeEndPeriod.1	OK	0x0	UNCHANGED	
+p5.media.winmm.timeBeginPeriod.9999	OK	0x0	UNCHANGED	
+p5.media.winmm.timeEndPeriod.9999	OK	0x0	UNCHANGED	
+p5.media.winmm.mmioOpenW.not_found	OK	0x0	0x2	
+p5.media.winmm.mmioOpenW.null	OK	0x1	0x6	
+p5.media.winmm.mciSendStringW.invalid_cmd	OK	0x124	UNCHANGED	
+p5.media.winmm.mciSendStringW.empty	OK	0x10b	UNCHANGED	
+p5.media.dsound.Create.null_out	OK	0x80070057	UNCHANGED	
+p5.media.dsound.Create.bogus_guid	OK	0x88780078	0x7f	
+p5.media.dsound.Create8.null_out	OK	0x80070057	UNCHANGED	
+p5.media.dsound.Create8.bogus_guid	OK	0x88780078	0x0	
+p5.media.dsound.CaptureCreate8.null_out	OK	0x80070057	UNCHANGED	
+p5.media.dsound.CaptureCreate8.bogus_guid	OK	0x88780078	UNCHANGED	
+p5.media.mfplat.MFStartup.bad_version	OK	0x0	0x0	
+p5.media.mfplat.MFStartup.valid	OK	0x0	UNCHANGED	
+p5.media.mfplat.CreateAttributes.null_out	OK	0x80004003	UNCHANGED	
+p5.media.mfplat.CreateAttributes.valid	OK	0x0	UNCHANGED	
+p5.media.mfplat.Attributes.GetUINT32.missing	OK	0xc00d36e6	UNCHANGED	
+p5.media.mfplat.Attributes.GetUINT32.null_out	OK	0xc00d36e6	UNCHANGED	
+p5.media.mfplat.Attributes.SetUINT32.valid	OK	0x0	UNCHANGED	
+p5.media.mfplat.Attributes.GetUINT32.hit	OK	0x0	UNCHANGED	v=0x12345678
+p5.media.mfplat.Attributes.GetStringLength.missing	OK	0xc00d36e6	UNCHANGED	
+p5.media.mfplat.Attributes.GetStringLength.wrong_type	OK	0xc00d36bd	UNCHANGED	
+p5.media.mfplat.Attributes.GetCount	OK	0x0	UNCHANGED	cnt=1
+p5.media.mfplat.Attributes.DeleteItem	OK	0x0	UNCHANGED	
+p5.media.mfplat.CreateMemoryBuffer.null_out	OK	0x80004003	UNCHANGED	
+p5.media.mfplat.CreateMemoryBuffer.valid	OK	0x0	UNCHANGED	
+p5.media.mfplat.MemBuf.GetMaxLength	OK	0x0	UNCHANGED	max=64
+p5.media.mfplat.MemBuf.SetCurrentLength.overflow	OK	0x80070057	UNCHANGED	
+p5.media.mfplat.MemBuf.SetCurrentLength.valid	OK	0x0	UNCHANGED	
+p5.media.mfplat.MemBuf.Lock.null_ptr	OK	0x80004003	UNCHANGED	
+p5.media.mfplat.MemBuf.Lock.valid	OK	0x0	UNCHANGED	nonnull=1 max=64 cur=16
+p5.media.mfplat.MemBuf.Unlock	OK	0x0	UNCHANGED	
+p5.media.mfplat.CreateSample.null_out	OK	0x80004003	UNCHANGED	
+p5.media.mfplat.CreateSample.valid	OK	0x0	UNCHANGED	
+p5.media.mfplat.Sample.GetSampleTime.unset	OK	0xc00d36c8	UNCHANGED	
+p5.media.mfplat.Sample.GetBufferByIndex.empty	OK	0x80070057	UNCHANGED	
+p5.media.mfplat.Sample.AddBuffer.valid	OK	0x0	UNCHANGED	
+p5.media.mfplat.Sample.GetBufferCount	OK	0x0	UNCHANGED	cnt=1
+p5.media.mfplat.Sample.GetTotalLength	OK	0x0	UNCHANGED	len=16
+p5.media.mfplat.CreateMediaType.null_out	EXC	0xc0000005	-	
+p5.media.mfplat.CreateMediaType.valid	OK	0x0	UNCHANGED	
+p5.media.mfplat.MediaType.GetGUID.missing	OK	0xc00d36e6	UNCHANGED	
+p5.media.mfplat.MediaType.GetMajorType.unset	OK	0xc00d36e6	UNCHANGED	
+p5.media.mfplat.MFShutdown	OK	0x0	UNCHANGED	
+p5.media.xinput.GetState.bad_idx_4	OK	0xa0	UNCHANGED	
+p5.media.xinput.GetState.idx_0_disconn	OK	0x48f	0x0	
+p5.media.xinput.GetState.null_state	OK	0xa0	UNCHANGED	
+p5.media.xinput.GetState.bad_idx_null	OK	0xa0	UNCHANGED	
+p5.media.xinput.GetCapabilities.bad_idx_4	OK	0xa0	UNCHANGED	
+p5.media.xinput.GetCapabilities.bad_flags	OK	0xa0	UNCHANGED	
+p5.media.xinput.GetCapabilities.null_out	OK	0xa0	UNCHANGED	
+p5.media.xinput.SetState.bad_idx_4	OK	0xa0	UNCHANGED	
+p5.media.xinput.SetState.null_vib	OK	0xa0	UNCHANGED	
+p5.media.dinput8.Create.null_out	OK	0x80004003	UNCHANGED	
+p5.media.dinput8.Create.bad_version_0	OK	0x80070015	0x7a	
+p5.media.dinput8.Create.bad_iid	OK	0x80004002	UNCHANGED	
+p5.media.dinput8.Create.null_hinst	OK	0x80070057	0x5	
+p5.sec.crypt32.CertOpenStore.bad_prov_999	OK	0x0	0x2	
+p5.sec.crypt32.CertOpenStore.null_prov	OK	0x0	0x2	
+p5.sec.crypt32.CertOpenStore.memory_ok	OK	0x1	UNCHANGED	
+p5.sec.crypt32.CertCreateCertCtx.bad_enc_0	OK	0x0	0x80070057	
+p5.sec.crypt32.CertCreateCertCtx.garbage_der	OK	0x0	0x8009310b	
+p5.sec.crypt32.CertCreateCertCtx.null_empty	OK	0x0	0x80093102	
+p5.sec.crypt32.CertFindCertInStore.null_store	OK	0x0	0x80070057	
+p5.sec.crypt32.CryptProtectData.null_in	OK	0x0	0x57	
+p5.sec.crypt32.CryptProtectData.null_out	OK	0x0	0x57	
+p5.sec.crypt32.CryptUnprotectData.null_in	OK	0x0	0x57	
+p5.sec.crypt32.CryptUnprotectData.null_out	OK	0x0	0x57	
+p5.sec.crypt32.CryptUnprotectData.garbage	OK	0x0	0x57	
+p5.sec.crypt32.CryptBinaryToStringW.bad_flags	OK	0x0	0x57	
+p5.sec.crypt32.CryptBinaryToStringW.small_buf	OK	0x0	0xea	
+p5.sec.crypt32.CryptBinaryToStringW.base64_nocrlf	OK	0x1	UNCHANGED	cch=8 eq=1
+p5.sec.crypt32.CryptDecodeObjectEx.bad_struct	OK	0x0	0x2	
+p5.sec.crypt32.CryptDecodeObjectEx.garbage_der	OK	0x0	0x8009310b	
+p5.sec.bcrypt.OpenAlg.unknown	OK	0xc0000225	UNCHANGED	
+p5.sec.bcrypt.OpenAlg.null_out	OK	0xc000000d	UNCHANGED	
+p5.sec.bcrypt.CloseAlg.bogus	EXC	0xc0000005	-	
+p5.sec.bcrypt.CloseAlg.null	OK	0xc0000008	UNCHANGED	
+p5.sec.bcrypt.OpenAlg.sha256	OK	0x0	UNCHANGED	
+p5.sec.bcrypt.CreateHash.sha256	OK	0x0	UNCHANGED	
+p5.sec.bcrypt.HashData.abc	OK	0x0	UNCHANGED	
+p5.sec.bcrypt.FinishHash.wrong_len_16	OK	0xc000000d	UNCHANGED	
+p5.sec.bcrypt.FinishHash.exact_32	OK	0x0	UNCHANGED	head=0xba7816bf
+p5.sec.bcrypt.DestroyHash	OK	0x0	UNCHANGED	
+p5.sec.bcrypt.GenSymKey.aes_bad_len_5	OK	0xc000000d	UNCHANGED	
+p5.sec.bcrypt.GenSymKey.aes_ok_16	OK	0x0	UNCHANGED	
+p5.sec.secur32.AcqCredW.unknown_pkg	OK	0x80090305	UNCHANGED	
+p5.sec.secur32.AcqCredW.null_pkg	OK	0x80090305	UNCHANGED	
+p5.sec.secur32.QueryPkgInfoW.unknown	OK	0x80090305	UNCHANGED	
+p5.sec.secur32.QueryPkgInfoW.null	OK	0x80090305	UNCHANGED	
+p5.sec.secur32.QueryPkgInfoW.negotiate	OK	0x0	UNCHANGED	nonnull=1
+p5.sec.secur32.FreeContextBuffer.valid	OK	0x0	UNCHANGED	
+p5.sec.secur32.FreeContextBuffer.null	OK	0x0	UNCHANGED	
+p5.net.wininet.CrackUrlW.bad_url	OK	0x0	0x2ee6	
+p5.net.wininet.CrackUrlW.empty	OK	0x0	0x2ee6	
+p5.net.wininet.CrackUrlW.small_buf	OK	0x0	0x7a	
+p5.net.wininet.CrackUrlW.bad_size	OK	0x1	0x0	
+p5.net.wininet.CrackUrlW.valid	OK	0x1	0x0	scheme=4 port=8443 host_ok=1
+p5.net.wininet.CanonUrlW.small_buf	OK	0x0	0x7a	
+p5.net.wininet.CanonUrlW.bad_flags	OK	0x1	0x0	
+p5.net.wininet.CanonUrlW.valid	OK	0x1	0x0	len=24
+p5.net.wininet.OpenW.direct	OK	0x1	0x0	
+p5.net.wininet.ConnectW.empty_server	OK	0x0	0x7b	
+p5.net.wininet.ConnectW.bad_service	OK	0x0	0x57	
+p5.net.wininet.CloseHandle.valid	OK	0x1	0x0	
+p5.net.wininet.ConnectW.null_hinet	OK	0x0	0x6	
+p5.net.wininet.CloseHandle.bogus	OK	0x0	0x6	
+p5.net.winhttp.CrackUrl.valid	OK	0x1	0x0	scheme=2 port=8443 host_ok=1
+p5.net.winhttp.CrackUrl.bad_scheme	OK	0x0	0x2ee6	
+p5.net.winhttp.CrackUrl.empty	OK	0x0	0x2ee6	
+p5.net.winhttp.CrackUrl.bad_size	OK	0x0	0x57	
+p5.net.winhttp.CreateUrl.bad_size	OK	0x0	0x57	
+p5.net.winhttp.CreateUrl.empty_struct	OK	0x1	0x0	
+p5.net.winhttp.QueryOption.bogus	OK	0x0	0x6	
+p5.net.winhttp.SetOption.bogus	OK	0x0	0x6	
+p5.net.winhttp.AddRequestHeaders.bogus	OK	0x0	0x6	
+p5.net.urlmon.ParseUrl.bad_action	OK	0x80004005	UNCHANGED	
+p5.net.urlmon.ParseUrl.bad_url	OK	0x0	UNCHANGED	
+p5.net.urlmon.ParseUrl.canonicalize	OK	0x0	UNCHANGED	cch=20 eq=1
+p5.net.urlmon.ParseUrl.schema	OK	0x0	UNCHANGED	cch=5 eq=1
+p5.net.urlmon.FindMime.null_out	OK	0x80070057	UNCHANGED	
+p5.net.urlmon.FindMime.html_sniff	OK	0x0	0x2	html=1
+p5.net.urlmon.FindMime.plain_text	OK	0x0	0x2	plain=1
+p5.net.urlmon.CreateUriWithFrag.existing_hash	OK	0x80070057	0x2	
+p5.net.urlmon.CreateUriWithFrag.nofrag_flag	OK	0x0	0x2	
+p5.net.urlmon.CreateUriWithFrag.null_out	OK	0x80070057	0x2	
+p5.net.urlmon.CreateUriWithFrag.valid	OK	0x0	0x2	nonnull=1
+p5.net.rpcrt4.UuidFromStringW.valid	OK	0x0	UNCHANGED	eq=1
+p5.net.rpcrt4.UuidFromStringW.bad_str	OK	0x6a9	UNCHANGED	
+p5.net.rpcrt4.UuidFromStringW.null_str	OK	0x0	UNCHANGED	nil=1
+p5.net.rpcrt4.UuidToStringW.valid	OK	0x0	UNCHANGED	eq=1
+p5.net.rpcrt4.UuidCompare.eq	OK	0x0	UNCHANGED	st=0
+p5.net.rpcrt4.UuidCompare.lt	OK	0xffffffff	UNCHANGED	st=0
+p5.net.rpcrt4.UuidCompare.null_first	OK	0xffffffff	UNCHANGED	st=0
+p5.net.rpcrt4.UuidIsNil.nil	OK	0x1	UNCHANGED	st=0
+p5.net.rpcrt4.UuidIsNil.non_nil	OK	0x0	UNCHANGED	st=0
+p5.net.rpcrt4.UuidIsNil.null	OK	0x1	UNCHANGED	st=0
+p5.shell.shell32.GetFolderPathW.bad_csidl	OK	0x80070057	UNCHANGED	
+p5.shell.shell32.GetFolderPathW.null_out	OK	0x80070057	UNCHANGED	
+p5.shell.shell32.GetFolderPathW.windows_ok	OK	0x0	0x0	nonempty=1
+p5.shell.shell32.ParseDisplayName.bad_path	OK	0x80070002	0x2	
+p5.shell.shell32.ParseDisplayName.null_out	EXC	0xc0000005	-	
+p5.shell.shell32.ParseDisplayName.null_name	OK	0x80070057	UNCHANGED	
+p5.shell.shell32.ShellExecuteExW.bad_cbSize	OK	0x0	0x5	
+p5.shell.shell32.ShellExecuteExW.null	EXC	0xc0000005	-	
+p5.shell.shell32.SHFileOperationW.null	OK	0x57	UNCHANGED	
+p5.shell.shlwapi.PathIsRelativeW.rel	OK	0x1	UNCHANGED	
+p5.shell.shlwapi.PathIsRelativeW.abs	OK	0x0	UNCHANGED	
+p5.shell.shlwapi.PathIsRelativeW.null	OK	0x1	UNCHANGED	
+p5.shell.shlwapi.PathCombineW.null_dst	OK	0x0	UNCHANGED	
+p5.shell.shlwapi.PathCombineW.null_both	OK	0x0	UNCHANGED	
+p5.shell.shlwapi.PathCombineW.valid	OK	0x1	UNCHANGED	eq=1
+p5.shell.shlwapi.UrlCanonicalizeW.small_buf	OK	0x80004003	UNCHANGED	
+p5.shell.shlwapi.UrlCanonicalizeW.null_url	OK	0x80070057	UNCHANGED	
+p5.shell.shlwapi.UrlCanonicalizeW.bad_flags	OK	0x0	UNCHANGED	
+p5.shell.shlwapi.UrlCanonicalizeW.valid	OK	0x0	UNCHANGED	cch=20 eq=1
+p5.shell.shlwapi.StrCmpLogicalW.a2_a10	OK	0xffffffff	UNCHANGED	
+p5.shell.shlwapi.StrCmpLogicalW.a10_a2	OK	0x1	UNCHANGED	
+p5.shell.shlwapi.StrCmpLogicalW.a02_a2	OK	0xffffffff	UNCHANGED	
+p5.shell.shlwapi.SHCreateMemStream.valid	OK	0x1	UNCHANGED	
+p5.shell.shlwapi.MemStream.Read.4	OK	0x0	UNCHANGED	rd=4 eq=1
+p5.shell.shlwapi.MemStream.Read.past_eof	OK	0x0	UNCHANGED	rd=2 eq=1
+p5.shell.shlwapi.MemStream.Seek.negative	OK	0x80030001	UNCHANGED	
+p5.shell.shlwapi.MemStream.Seek.valid_2	OK	0x0	UNCHANGED	pos=2
+p5.shell.shlwapi.MemStream.Stat.valid	OK	0x0	UNCHANGED	sz=6 type=2
+p5.shell.shlwapi.MemStream.Stat.null	EXC	0xc0000005	-	
+p5.shell.oleaut32.SafeArrayCreateVec.bad_vt	OK	0x0	UNCHANGED	
+p5.shell.oleaut32.SafeArrayCreateVec.neg_count	OK	0x0	UNCHANGED	
+p5.shell.oleaut32.SafeArrayCreateVec.valid	OK	0x1	0x0	
+p5.shell.oleaut32.SafeArrayGetDim.valid	OK	0x1	UNCHANGED	
+p5.shell.oleaut32.SafeArrayGetLBound.dim1	OK	0x0	UNCHANGED	lb=5
+p5.shell.oleaut32.SafeArrayGetUBound.dim1	OK	0x0	UNCHANGED	ub=14
+p5.shell.oleaut32.SafeArrayGetLBound.dim0	OK	0x8002000b	UNCHANGED	
+p5.shell.oleaut32.SafeArrayGetLBound.dim99	OK	0x8002000b	UNCHANGED	
+p5.shell.oleaut32.SafeArrayGetUBound.dim0	OK	0x8002000b	UNCHANGED	
+p5.shell.oleaut32.SafeArrayGetUBound.dim99	OK	0x8002000b	UNCHANGED	
+p5.shell.oleaut32.SafeArrayGetDim.null	OK	0x0	UNCHANGED	
+p5.shell.oleaut32.SafeArrayGetLBound.null_sa	OK	0x80070057	UNCHANGED	
+p5.shell.oleaut32.VariantCopy.bad_vt	OK	0x80020008	UNCHANGED	
+p5.shell.oleaut32.VariantCopy.null_dst	EXC	0xc0000005	-	
+p5.shell.oleaut32.VariantCopyInd.bad_vt	OK	0x80020008	UNCHANGED	
+p5.shell.oleaut32.VariantCopyInd.byref_bad_vt	OK	0x80070057	UNCHANGED	
+p5.shell.oleaut32.CreateErrorInfo.null	OK	0x80070057	UNCHANGED	
+p5.shell.oleaut32.CreateErrorInfo.valid	OK	0x0	UNCHANGED	
+p5.shell.oleaut32.SetErrorInfo.bad_rsvd	OK	0x80070057	UNCHANGED	
+p5.shell.oleaut32.SetErrorInfo.valid	OK	0x0	UNCHANGED	
+p5.shell.oleaut32.GetErrorInfo.bad_rsvd	OK	0x80070057	UNCHANGED	
+p5.shell.oleaut32.GetErrorInfo.null_out	OK	0x80070057	UNCHANGED	
+p5.shell.oleaut32.GetErrorInfo.hit	OK	0x0	0x0	desc_eq=1
+p5.shell.oleaut32.GetErrorInfo.cleared	OK	0x1	UNCHANGED	
+p5.shell.version.GetFileVerSizeW.not_found	OK	0x0	0x2	
+p5.shell.version.GetFileVerSizeW.null	OK	0x0	0x714	
+p5.shell.version.GetFileVerSizeW.empty	OK	0x0	0x714	
+p5.shell.version.VerQueryValueW.null_block	EXC	0xc0000005	-	
+p5.shell.version.VerQueryValueW.null_sub	OK	0x0	0xd	
+p5.shell.version.VerQueryValueW.zero_block	OK	0x0	0xd	
+p5.shell.comctl32.InitCommonControlsEx.null	OK	0x0	UNCHANGED	
+p5.shell.comctl32.InitCommonControlsEx.bad_size	OK	0x0	UNCHANGED	
+p5.shell.comctl32.InitCommonControlsEx.valid	OK	0x1	UNCHANGED	
+p5.shell.comctl32.ImageList_GetImageCount.null	OK	0x0	UNCHANGED	
+p5.shell.comctl32.ImageList_Destroy.null	OK	0x0	UNCHANGED	
+p5.shell.comctl32.ImageList_Add.null	OK	0xffffffff	UNCHANGED	
