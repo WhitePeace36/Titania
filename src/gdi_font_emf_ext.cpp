@@ -2841,6 +2841,150 @@ static WINAPI DWORD tt_gdiPlaySpoolStream(LPCSTR pPrinter, LPCSTR pOutput, LPCST
     return ok ? 1u : 0u;
 }
 
+/* ---- LPK / Complex-Script Text, WordBreak & Font Path Helpers (14 exports) ---- */
+namespace {
+template <class F> inline F gdi_fn(void **slot, const char *dll, const char *name)
+{ return (F)tt_cached_builtin(slot, dll, name); }
+void *g_lpk_edit_control_table[16] = {};
+DWORD g_lpk_edit_control_size = sizeof(g_lpk_edit_control_table);
+DWORD g_lpk_init_flags = 0;
+} // namespace
+
+static WINAPI BOOL tt_LpkInitialize(DWORD flags)
+{
+    __atomic_store_n(&g_lpk_init_flags, flags, __ATOMIC_RELEASE);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_LpkExtTextOut(HDC hdc, int x, int y, UINT fuOptions, const RECT *lprc,
+                                    const WCHAR *lpString, UINT cbCount, const INT *lpDx, INT unknown)
+{
+    (void)unknown;
+    typedef BOOL (WINAPI *eto_t)(HDC, int, int, UINT, const RECT *, const WCHAR *, UINT, const INT *);
+    static void *s_eto;
+    auto pEto = gdi_fn<eto_t>(&s_eto, "gdi32", "ExtTextOutW");
+    return pEto ? pEto(hdc, x, y, fuOptions, lprc, lpString, cbCount, lpDx) : FALSE;
+}
+
+static WINAPI DWORD tt_LpkGetCharacterPlacement(HDC hdc, const WCHAR *lpString, INT uCount, INT nMaxExtent,
+                                                void *lpResults, DWORD dwFlags, INT unused)
+{
+    (void)unused;
+    typedef DWORD (WINAPI *gcp_t)(HDC, const WCHAR *, int, int, void *, DWORD);
+    static void *s_gcp;
+    auto pGcp = gdi_fn<gcp_t>(&s_gcp, "gdi32", "GetCharacterPlacementW");
+    return pGcp ? pGcp(hdc, lpString, uCount, nMaxExtent, lpResults, dwFlags) : 0;
+}
+
+static WINAPI BOOL tt_LpkGetTextExtentExPoint(HDC hdc, const WCHAR *lpString, INT cString, INT nMaxExtent,
+                                              INT *lpnFit, INT *lpnDx, SIZE *lpSize, DWORD dwFlags, INT unused)
+{
+    (void)dwFlags; (void)unused;
+    typedef BOOL (WINAPI *gte_t)(HDC, const WCHAR *, int, int, int *, int *, SIZE *);
+    static void *s_gte;
+    auto pGte = gdi_fn<gte_t>(&s_gte, "gdi32", "GetTextExtentExPointW");
+    return pGte ? pGte(hdc, lpString, cString, nMaxExtent, lpnFit, lpnDx, lpSize) : FALSE;
+}
+
+static WINAPI int tt_LpkDrawTextEx(HDC hdc, int x, int y, const WCHAR *str, int count, BOOL fDraw,
+                                   DWORD dwFlags, void *pDTParams, DWORD dwUnknown, int iUnknown)
+{
+    (void)dwUnknown; (void)iUnknown;
+    if (!str) return 0;
+    RECT rc{ x, y, x + 0x7FFF, y + 0x7FFF };
+    typedef int (WINAPI *dte_t)(HDC, WCHAR *, int, RECT *, UINT, void *);
+    static void *s_dte;
+    auto pDte = gdi_fn<dte_t>(&s_dte, "user32", "DrawTextExW");
+    UINT fmt = (UINT)dwFlags | (fDraw ? 0u : 0x0400u /* DT_CALCRECT */);
+    return pDte ? pDte(hdc, (WCHAR *)str, count, &rc, fmt, pDTParams) : 0;
+}
+
+static WINAPI void tt_LpkPSMTextOut(HDC hdc, int x, int y, const WCHAR *str, int count, DWORD dwFlags)
+{
+    (void)dwFlags;
+    tt_LpkExtTextOut(hdc, x, y, 0, nullptr, str, (UINT)(count < 0 ? 0 : count), nullptr, 0);
+}
+
+static WINAPI DWORD tt_LpkTabbedTextOut(HDC hdc, int x, int y, const WCHAR *str, int count,
+                                        int cTabs, const INT *pTabs, int iTabOrigin, BOOL fDraw,
+                                        int cxCharWidth, int cyCharHeight, int iCharSet)
+{
+    (void)cxCharWidth; (void)cyCharHeight; (void)iCharSet;
+    if (fDraw) {
+        typedef LONG (WINAPI *tto_t)(HDC, int, int, const WCHAR *, int, int, const INT *, int);
+        static void *s_tto;
+        auto pTto = gdi_fn<tto_t>(&s_tto, "user32", "TabbedTextOutW");
+        return pTto ? (DWORD)pTto(hdc, x, y, str, count, cTabs, pTabs, iTabOrigin) : 0;
+    }
+    typedef DWORD (WINAPI *gtte_t)(HDC, const WCHAR *, int, int, const INT *);
+    static void *s_gtte;
+    auto pGtte = gdi_fn<gtte_t>(&s_gtte, "user32", "GetTabbedTextExtentW");
+    return pGtte ? pGtte(hdc, str, count, cTabs, pTabs) : 0;
+}
+
+static WINAPI DWORD tt_LpkUseGDIWidthCache(HDC hdc, const WCHAR *str, int count, DWORD flags, BOOL bReverse)
+{
+    (void)hdc; (void)str; (void)count; (void)flags; (void)bReverse;
+    return 1u;   /* allow standard GDI width cache */
+}
+
+static WINAPI void *tt_LpkGetEditControl(void) { return g_lpk_edit_control_table; }
+static WINAPI BOOL tt_LpkpInitializeEditControl(void *pTable, DWORD cbSize)
+{
+    if (!pTable || cbSize < sizeof(void *) || !tt_mem_readable(pTable, cbSize)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    size_t n = cbSize < sizeof(g_lpk_edit_control_table) ? cbSize : sizeof(g_lpk_edit_control_table);
+    memcpy(g_lpk_edit_control_table, pTable, n);
+    g_lpk_edit_control_size = (DWORD)n;
+    return TRUE;
+}
+
+static WINAPI int tt_ftsWordBreak(const WCHAR *text, int iCurrent, int cch, int code)
+{
+    if (!text || cch <= 0 || !tt_mem_readable(text, (size_t)cch * sizeof(WCHAR))) return 0;
+    auto is_delim = [](WCHAR c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    if (iCurrent < 0) iCurrent = 0;
+    if (iCurrent > cch) iCurrent = cch;
+    if (code == 2 /* WB_ISDELIMITER */) return (iCurrent < cch && is_delim(text[iCurrent])) ? 1 : 0;
+    if (code == 0 /* WB_LEFT */) {
+        int i = iCurrent;
+        while (i > 0 && is_delim(text[i - 1])) i--;
+        while (i > 0 && !is_delim(text[i - 1])) i--;
+        return i;
+    }
+    int i = iCurrent;
+    while (i < cch && !is_delim(text[i])) i++;
+    while (i < cch && is_delim(text[i])) i++;
+    return i;
+}
+
+static WINAPI BOOL tt_cGetTTFFromFOT(DWORD cwc, const WCHAR *pwszFOT, DWORD cwcTTF, WCHAR *pwszTTF,
+                                     void *pfl, DWORD cjDesc, WCHAR *pwszDesc, BOOL *pbRemote)
+{
+    (void)cwc; (void)pfl; (void)cjDesc; (void)pwszDesc;
+    if (pbRemote && tt_mem_writable(pbRemote, sizeof(BOOL))) *pbRemote = FALSE;
+    if (!pwszFOT || !pwszTTF || cwcTTF == 0 || !tt_mem_writable(pwszTTF, (size_t)cwcTTF * sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    pwszTTF[0] = 0;
+    tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_bInitSystemAndFontsDirectoriesW(WCHAR **ppSysDir, WCHAR **ppFontsDir)
+{
+    static char16_t s_sys[] = u"C:\\windows\\system32";
+    static char16_t s_fnt[] = u"C:\\windows\\Fonts";
+    if (ppSysDir && tt_mem_writable(ppSysDir, sizeof(void *))) *ppSysDir = (WCHAR *)s_sys;
+    if (ppFontsDir && tt_mem_writable(ppFontsDir, sizeof(void *))) *ppFontsDir = (WCHAR *)s_fnt;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GdiWaitForTextReady(void) { return TRUE; }
+
 TT_EXPORTS("gdi32", gdi32_font_emf_ext,
     /* Fonts, EUDC, Glyphs, Font Tracking & Enumeration (29) */
     TT_X(AddFontResourceTracking),
@@ -2897,4 +3041,21 @@ TT_EXPORTS("gdi32", gdi32_font_emf_ext,
     TT_X(IsValidEnhMetaRecord),
     TT_X(IsValidEnhMetaRecordOffExt),
     TT_X(StartFormPage),
-    TT_X(gdiPlaySpoolStream))
+    TT_X(gdiPlaySpoolStream),
+    /* LPK / Complex Script & Font Directory Helpers (14) */
+    TT_X(LpkInitialize),
+    TT_X(LpkExtTextOut),
+    TT_X(LpkGetCharacterPlacement),
+    TT_X(LpkGetTextExtentExPoint),
+    TT_X(LpkDrawTextEx),
+    TT_X(LpkPSMTextOut),
+    TT_X(LpkTabbedTextOut),
+    TT_X(LpkUseGDIWidthCache),
+    TT_X(LpkGetEditControl),
+    TT_X(LpkpInitializeEditControl),
+    TT_X(ftsWordBreak),
+    { "LpkEditControl", (void *)g_lpk_edit_control_table },
+    { "LpkpEditControlSize", (void *)&g_lpk_edit_control_size },
+    TT_X(cGetTTFFromFOT),
+    TT_X(bInitSystemAndFontsDirectoriesW),
+    TT_X(GdiWaitForTextReady))

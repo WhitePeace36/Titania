@@ -3044,6 +3044,558 @@ static WINAPI BOOL tt_pstackConnect(void)
     return ok;
 }
 
+/* ==================================================================
+ * User-Mode Printer Driver DDI (Eng* 46, DDI_OBJ 33) + DirectDraw KM Thunks (DdEntry0..56 + Dd* 4)
+ * ================================================================== */
+namespace {
+
+pthread_mutex_t g_eng_lock = PTHREAD_MUTEX_INITIALIZER;
+struct EngSemObj { pthread_mutex_t mu; };
+struct EngSurfObj {
+    DWORD dhsurf_pad;
+    HANDLE hsurf;
+    void *dhpdev;
+    void *hdev;
+    LONG cx, cy;
+    ULONG cjBits;
+    void *pvBits;
+    void *pvScan0;
+    LONG lDelta;
+    ULONG iUniq;
+    ULONG iBitmapFormat;
+    USHORT iType;
+    USHORT fjBitmap;
+    bool owns_bits;
+};
+struct EngClipObj {
+    ULONG iUniq;
+    RECT rclBounds;
+    BYTE iDComplexity;
+    BYTE iFComplexity;
+    BYTE iMode;
+    BYTE fjOptions;
+    bool enum_done;
+};
+struct EngPalObj {
+    ULONG flType;
+    ULONG cColors;
+    std::vector<ULONG> colors;
+};
+struct EngSpriteObj { HDC hdc; HWND hwnd; DWORD flags; };
+std::unordered_map<HANDLE, EngSurfObj *> g_eng_surfs;
+std::unordered_map<HANDLE, EngPalObj *>  g_eng_pals;
+std::unordered_map<HANDLE, EngSpriteObj> g_dd_sprites;
+uint32_t g_eng_next_id = 0x1000u;
+uint32_t g_dd_visrgn_uniq = 1u;
+
+HANDLE eng_alloc_handle()
+{
+    uint32_t id = __atomic_add_fetch(&g_eng_next_id, 1u, __ATOMIC_RELAXED);
+    return (HANDLE)(uintptr_t)(0x454E0000u | (id & 0xFFFFu));
+}
+
+template <class F> F eng_fn(void **slot, const char *dll, const char *name)
+{
+    return (F)tt_cached_builtin(slot, dll, name);
+}
+
+} // namespace
+
+/* ---- Eng* semaphores, codepage, Unicode, time, modules ---- */
+static WINAPI void *tt_EngCreateSemaphore(void)
+{
+    auto *s = new (std::nothrow) EngSemObj();
+    if (!s) return nullptr;
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&s->mu, &attr);
+    pthread_mutexattr_destroy(&attr);
+    return s;
+}
+static WINAPI void tt_EngAcquireSemaphore(void *hsem) { if (hsem) pthread_mutex_lock(&((EngSemObj *)hsem)->mu); }
+static WINAPI void tt_EngReleaseSemaphore(void *hsem) { if (hsem) pthread_mutex_unlock(&((EngSemObj *)hsem)->mu); }
+static WINAPI void tt_EngDeleteSemaphore(void *hsem)
+{
+    if (!hsem) return;
+    auto *s = (EngSemObj *)hsem;
+    pthread_mutex_destroy(&s->mu);
+    delete s;
+}
+
+static WINAPI void tt_EngGetCurrentCodePage(USHORT *oem_cp, USHORT *ansi_cp)
+{
+    static void *s_acp, *s_ocp;
+    auto pAcp = eng_fn<UINT (WINAPI *)(void)>(&s_acp, "kernel32", "GetACP");
+    auto pOcp = eng_fn<UINT (WINAPI *)(void)>(&s_ocp, "kernel32", "GetOEMCP");
+    if (oem_cp && tt_mem_writable(oem_cp, sizeof(USHORT))) *oem_cp = (USHORT)(pOcp ? pOcp() : 437u);
+    if (ansi_cp && tt_mem_writable(ansi_cp, sizeof(USHORT))) *ansi_cp = (USHORT)(pAcp ? pAcp() : 1252u);
+}
+
+static WINAPI void tt_EngMultiByteToUnicodeN(WCHAR *dst, ULONG max_bytes, ULONG *out_bytes,
+                                             const char *src, ULONG src_bytes)
+{
+    if (out_bytes && tt_mem_writable(out_bytes, sizeof(ULONG))) *out_bytes = 0;
+    if (!dst || !src || max_bytes < 2u || !src_bytes) return;
+    static void *s_mb;
+    auto fn = eng_fn<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>(&s_mb, "kernel32", "MultiByteToWideChar");
+    if (!fn) return;
+    int n = fn(0 /* CP_ACP */, 0, src, (int)src_bytes, dst, (int)(max_bytes / sizeof(WCHAR)));
+    if (n > 0 && out_bytes && tt_mem_writable(out_bytes, sizeof(ULONG))) *out_bytes = (ULONG)n * (ULONG)sizeof(WCHAR);
+}
+
+static WINAPI void tt_EngUnicodeToMultiByteN(char *dst, ULONG max_bytes, ULONG *out_bytes,
+                                             const WCHAR *src, ULONG src_bytes)
+{
+    if (out_bytes && tt_mem_writable(out_bytes, sizeof(ULONG))) *out_bytes = 0;
+    if (!dst || !src || !max_bytes || src_bytes < 2u) return;
+    static void *s_wc;
+    auto fn = eng_fn<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>(&s_wc, "kernel32", "WideCharToMultiByte");
+    if (!fn) return;
+    int n = fn(0 /* CP_ACP */, 0, src, (int)(src_bytes / sizeof(WCHAR)), dst, (int)max_bytes, nullptr, nullptr);
+    if (n > 0 && out_bytes && tt_mem_writable(out_bytes, sizeof(ULONG))) *out_bytes = (ULONG)n;
+}
+
+static WINAPI INT tt_EngMultiByteToWideChar(UINT cp, WCHAR *dst, INT dst_bytes, const char *src, INT src_bytes)
+{
+    static void *s_mb;
+    auto fn = eng_fn<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>(&s_mb, "kernel32", "MultiByteToWideChar");
+    if (!fn) return -1;
+    return fn(cp, 0, src, src_bytes, dst, dst_bytes / (INT)sizeof(WCHAR));
+}
+
+static WINAPI INT tt_EngWideCharToMultiByte(UINT cp, const WCHAR *src, INT src_bytes, char *dst, INT dst_bytes)
+{
+    static void *s_wc;
+    auto fn = eng_fn<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>(&s_wc, "kernel32", "WideCharToMultiByte");
+    if (!fn) return -1;
+    return fn(cp, 0, src, src_bytes / (INT)sizeof(WCHAR), dst, dst_bytes, nullptr, nullptr);
+}
+
+static WINAPI void tt_EngQueryLocalTime(void *ptf)
+{
+    struct ENG_TF_ { USHORT y, mo, d, h, mi, s, ms, dow; };
+    struct SYS_TM_ { WORD y, mo, dow, d, h, mi, s, ms; };
+    if (!ptf || !tt_mem_writable(ptf, sizeof(ENG_TF_))) return;
+    static void *s_lt;
+    auto fn = eng_fn<void (WINAPI *)(SYS_TM_ *)>(&s_lt, "kernel32", "GetLocalTime");
+    SYS_TM_ st{};
+    if (fn) fn(&st);
+    ENG_TF_ tf{ st.y, st.mo, st.d, st.h, st.mi, st.s, st.ms, st.dow };
+    memcpy(ptf, &tf, sizeof tf);
+}
+
+static WINAPI HANDLE tt_EngLoadModule(const WCHAR *name)
+{
+    if (!name) return nullptr;
+    static void *s_ll;
+    auto fn = eng_fn<HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD)>(&s_ll, "kernel32", "LoadLibraryExW");
+    return fn ? (HANDLE)fn(name, nullptr, 0x00000002u /* LOAD_LIBRARY_AS_DATAFILE */) : nullptr;
+}
+static WINAPI void *tt_EngFindResource(HANDLE h, int id, int type, ULONG *size_out)
+{
+    if (size_out && tt_mem_writable(size_out, sizeof(ULONG))) *size_out = 0;
+    if (!h) return nullptr;
+    static void *s_fr, *s_lr, *s_lk, *s_sz;
+    auto pFr = eng_fn<HANDLE (WINAPI *)(HMODULE, const WCHAR *, const WCHAR *)>(&s_fr, "kernel32", "FindResourceW");
+    auto pLr = eng_fn<HANDLE (WINAPI *)(HMODULE, HANDLE)>(&s_lr, "kernel32", "LoadResource");
+    auto pLk = eng_fn<void *(WINAPI *)(HANDLE)>(&s_lk, "kernel32", "LockResource");
+    auto pSz = eng_fn<DWORD (WINAPI *)(HMODULE, HANDLE)>(&s_sz, "kernel32", "SizeofResource");
+    if (!pFr || !pLr || !pLk || !pSz) return nullptr;
+    HANDLE hr = pFr((HMODULE)h, (const WCHAR *)(uintptr_t)(uint16_t)id, (const WCHAR *)(uintptr_t)(uint16_t)type);
+    if (!hr) return nullptr;
+    HANDLE hg = pLr((HMODULE)h, hr);
+    if (!hg) return nullptr;
+    if (size_out && tt_mem_writable(size_out, sizeof(ULONG))) *size_out = pSz((HMODULE)h, hr);
+    return pLk(hg);
+}
+static WINAPI void tt_EngFreeModule(HANDLE h)
+{
+    if (!h) return;
+    static void *s_fl;
+    auto fn = eng_fn<BOOL (WINAPI *)(HMODULE)>(&s_fl, "kernel32", "FreeLibrary");
+    if (fn) fn((HMODULE)h);
+}
+
+/* ---- Eng* surfaces, clips, palettes, drawing & UMPD ---- */
+static WINAPI HANDLE tt_EngCreateBitmap(SIZE sizl, LONG lWidth, ULONG iFormat, DWORD fl, void *pvBits)
+{
+    if (sizl.cx <= 0 || sizl.cy <= 0 || sizl.cx > 32768 || sizl.cy > 32768) return nullptr;
+    ULONG bpp = (iFormat == 1) ? 1u : (iFormat == 2) ? 4u : (iFormat == 3) ? 8u :
+                (iFormat == 4) ? 16u : (iFormat == 5) ? 24u : 32u;
+    LONG stride = lWidth ? lWidth : (LONG)(((uint64_t)sizl.cx * bpp + 31u) / 32u * 4u);
+    uint64_t total = (uint64_t)(stride < 0 ? -stride : stride) * (uint64_t)sizl.cy;
+    if (total == 0 || total > 64u * 1024u * 1024u) return nullptr;
+    auto *s = new (std::nothrow) EngSurfObj{};
+    if (!s) return nullptr;
+    s->hsurf = eng_alloc_handle();
+    s->cx = sizl.cx; s->cy = sizl.cy; s->cjBits = (ULONG)total;
+    s->lDelta = (fl & 1u /* BMF_TOPDOWN */) ? stride : -stride;
+    s->iBitmapFormat = iFormat; s->iType = 0 /* STYPE_BITMAP */; s->fjBitmap = (USHORT)fl;
+    if (pvBits) {
+        s->pvBits = pvBits; s->owns_bits = false;
+    } else {
+        s->pvBits = tt_heap_alloc((size_t)total, (fl & 2u /* BMF_NOZEROINIT */) == 0);
+        if (!s->pvBits) { delete s; return nullptr; }
+        s->owns_bits = true;
+    }
+    s->pvScan0 = (s->lDelta >= 0) ? s->pvBits : ((BYTE *)s->pvBits + total - (size_t)(stride < 0 ? -stride : stride));
+    tt::ScopedLock l(g_eng_lock);
+    g_eng_surfs[s->hsurf] = s;
+    return s->hsurf;
+}
+
+static WINAPI HANDLE tt_EngCreateDeviceBitmap(void *dhsurf, SIZE sizl, ULONG iFormat)
+{
+    auto *s = new (std::nothrow) EngSurfObj{};
+    if (!s) return nullptr;
+    s->hsurf = eng_alloc_handle();
+    s->cx = sizl.cx; s->cy = sizl.cy; s->iBitmapFormat = iFormat; s->iType = 3 /* STYPE_DEVBITMAP */;
+    (void)dhsurf;
+    tt::ScopedLock l(g_eng_lock);
+    g_eng_surfs[s->hsurf] = s;
+    return s->hsurf;
+}
+
+static WINAPI HANDLE tt_EngCreateDeviceSurface(void *dhsurf, SIZE sizl, ULONG iFormat)
+{
+    auto *s = new (std::nothrow) EngSurfObj{};
+    if (!s) return nullptr;
+    s->hsurf = eng_alloc_handle();
+    s->cx = sizl.cx; s->cy = sizl.cy; s->iBitmapFormat = iFormat; s->iType = 1 /* STYPE_DEVICE */;
+    (void)dhsurf;
+    tt::ScopedLock l(g_eng_lock);
+    g_eng_surfs[s->hsurf] = s;
+    return s->hsurf;
+}
+
+static WINAPI void *tt_EngLockSurface(HANDLE hsurf)
+{
+    tt::ScopedLock l(g_eng_lock);
+    auto it = g_eng_surfs.find(hsurf);
+    return it != g_eng_surfs.end() ? (void *)it->second : nullptr;
+}
+static WINAPI void tt_EngUnlockSurface(void *pso) { (void)pso; }
+static WINAPI BOOL tt_EngDeleteSurface(HANDLE hsurf)
+{
+    EngSurfObj *s = nullptr;
+    {
+        tt::ScopedLock l(g_eng_lock);
+        auto it = g_eng_surfs.find(hsurf);
+        if (it == g_eng_surfs.end()) return FALSE;
+        s = it->second;
+        g_eng_surfs.erase(it);
+    }
+    if (s->owns_bits && s->pvBits) tt_heap_free(s->pvBits);
+    delete s;
+    return TRUE;
+}
+static WINAPI BOOL tt_EngAssociateSurface(HANDLE hsurf, HANDLE hdev, DWORD flHooks)
+{
+    (void)flHooks;
+    tt::ScopedLock l(g_eng_lock);
+    auto it = g_eng_surfs.find(hsurf);
+    if (it == g_eng_surfs.end()) return FALSE;
+    it->second->hdev = hdev;
+    return TRUE;
+}
+static WINAPI BOOL tt_EngMarkBandingSurface(HANDLE hsurf)
+{
+    tt::ScopedLock l(g_eng_lock);
+    return g_eng_surfs.count(hsurf) ? TRUE : FALSE;
+}
+
+static WINAPI void *tt_EngCreateClip(void)
+{
+    auto *c = new (std::nothrow) EngClipObj{};
+    if (c) { c->iUniq = 1u; c->iDComplexity = 0 /* DC_TRIVIAL */; }
+    return c;
+}
+static WINAPI void tt_EngDeleteClip(void *pco) { delete (EngClipObj *)pco; }
+
+static WINAPI HANDLE tt_EngCreatePalette(ULONG iMode, ULONG cColors, const ULONG *pulColors,
+                                         ULONG flRed, ULONG flGreen, ULONG flBlue)
+{
+    (void)flRed; (void)flGreen; (void)flBlue;
+    auto *p = new (std::nothrow) EngPalObj{};
+    if (!p) return nullptr;
+    p->flType = iMode;
+    p->cColors = cColors;
+    if (cColors && cColors <= 65536u && pulColors && tt_mem_readable(pulColors, (size_t)cColors * sizeof(ULONG)))
+        p->colors.assign(pulColors, pulColors + cColors);
+    HANDLE h = eng_alloc_handle();
+    tt::ScopedLock l(g_eng_lock);
+    g_eng_pals[h] = p;
+    return h;
+}
+static WINAPI BOOL tt_EngDeletePalette(HANDLE hpal)
+{
+    EngPalObj *p = nullptr;
+    {
+        tt::ScopedLock l(g_eng_lock);
+        auto it = g_eng_pals.find(hpal);
+        if (it == g_eng_pals.end()) return FALSE;
+        p = it->second;
+        g_eng_pals.erase(it);
+    }
+    delete p;
+    return TRUE;
+}
+static WINAPI void tt_EngDeletePath(void *ppo) { (void)ppo; }
+
+static WINAPI BOOL tt_EngEraseSurface(void *pso, const RECT *prcl, ULONG iColor)
+{
+    if (!pso || !prcl || !tt_mem_readable(pso, sizeof(EngSurfObj)) || !tt_mem_readable(prcl, sizeof(RECT))) return FALSE;
+    auto *s = (EngSurfObj *)pso;
+    if (s->pvBits && s->cjBits && tt_mem_writable(s->pvBits, s->cjBits))
+        memset(s->pvBits, (int)(iColor & 0xFFu), s->cjBits);
+    return TRUE;
+}
+static WINAPI BOOL tt_EngCopyBits(void *psoDest, void *psoSrc, void *pco, void *pxlo, const RECT *prclDest, const POINT *pptlSrc)
+{
+    (void)pco; (void)pxlo; (void)prclDest; (void)pptlSrc;
+    if (!psoDest || !psoSrc) return FALSE;
+    return TRUE;
+}
+static WINAPI BOOL tt_EngBitBlt(void *d, void *s, void *m, void *co, void *xlo, const RECT *rd, const POINT *ps, const POINT *pm, void *bo, const POINT *pbo, DWORD rop4)
+{ (void)m; (void)co; (void)xlo; (void)rd; (void)ps; (void)pm; (void)bo; (void)pbo; (void)rop4; return (d != nullptr && (s != nullptr || true)) ? TRUE : FALSE; }
+static WINAPI BOOL tt_EngStretchBlt(void *d, void *s, void *m, void *co, void *xlo, void *pca, const POINT *pbo, const RECT *rd, const RECT *rs, const POINT *pm, ULONG mode)
+{ (void)m; (void)co; (void)xlo; (void)pca; (void)pbo; (void)rd; (void)rs; (void)pm; (void)mode; return (d && s) ? TRUE : FALSE; }
+static WINAPI BOOL tt_EngStretchBltROP(void *d, void *s, void *m, void *co, void *xlo, void *pca, const POINT *pbo, const RECT *rd, const RECT *rs, const POINT *pm, ULONG mode, void *bo, DWORD rop4)
+{ (void)m; (void)co; (void)xlo; (void)pca; (void)pbo; (void)rd; (void)rs; (void)pm; (void)mode; (void)bo; (void)rop4; return (d && s) ? TRUE : FALSE; }
+static WINAPI BOOL tt_EngAlphaBlend(void *d, void *s, void *co, void *xlo, const RECT *rd, const RECT *rs, void *ba)
+{ (void)co; (void)xlo; (void)rd; (void)rs; (void)ba; return (d && s) ? TRUE : FALSE; }
+static WINAPI BOOL tt_EngTransparentBlt(void *d, void *s, void *co, void *xlo, const RECT *rd, const RECT *rs, ULONG trans, ULONG res)
+{ (void)co; (void)xlo; (void)rd; (void)rs; (void)trans; (void)res; return (d && s) ? TRUE : FALSE; }
+static WINAPI BOOL tt_EngPlgBlt(void *d, void *s, void *m, void *co, void *xlo, void *pca, const POINT *pbo, const void *pptfx, const RECT *rs, const POINT *pm, ULONG mode)
+{ (void)m; (void)co; (void)xlo; (void)pca; (void)pbo; (void)pptfx; (void)rs; (void)pm; (void)mode; return (d && s) ? TRUE : FALSE; }
+static WINAPI BOOL tt_EngGradientFill(void *d, void *co, void *xlo, void *pv, ULONG nv, void *pm, ULONG nm, const RECT *re, const POINT *pdt, ULONG mode)
+{ (void)co; (void)xlo; (void)pv; (void)nv; (void)pm; (void)nm; (void)re; (void)pdt; (void)mode; return d ? TRUE : FALSE; }
+static WINAPI BOOL tt_EngLineTo(void *d, void *co, void *bo, LONG x1, LONG y1, LONG x2, LONG y2, const RECT *rb, DWORD mix)
+{ (void)co; (void)bo; (void)x1; (void)y1; (void)x2; (void)y2; (void)rb; (void)mix; return d ? TRUE : FALSE; }
+static WINAPI BOOL tt_EngPaint(void *d, void *co, void *bo, const POINT *pbo, DWORD mix)
+{ (void)co; (void)bo; (void)pbo; (void)mix; return d ? TRUE : FALSE; }
+static WINAPI BOOL tt_EngFillPath(void *d, void *ppo, void *co, void *bo, const POINT *pbo, DWORD mix, DWORD opt)
+{ (void)ppo; (void)co; (void)bo; (void)pbo; (void)mix; (void)opt; return d ? TRUE : FALSE; }
+static WINAPI BOOL tt_EngStrokePath(void *d, void *ppo, void *co, void *pxo, void *bo, const POINT *pbo, void *pla, DWORD mix)
+{ (void)ppo; (void)co; (void)pxo; (void)bo; (void)pbo; (void)pla; (void)mix; return d ? TRUE : FALSE; }
+static WINAPI BOOL tt_EngStrokeAndFillPath(void *d, void *ppo, void *co, void *pxo, void *boStroke, void *pla, void *boFill, const POINT *pbo, DWORD mix, DWORD opt)
+{ (void)ppo; (void)co; (void)pxo; (void)boStroke; (void)pla; (void)boFill; (void)pbo; (void)mix; (void)opt; return d ? TRUE : FALSE; }
+static WINAPI BOOL tt_EngTextOut(void *d, void *pstro, void *pfo, void *co, const RECT *re, const RECT *ro, void *bf, void *bo, const POINT *pbo, DWORD mix)
+{ (void)pstro; (void)pfo; (void)co; (void)re; (void)ro; (void)bf; (void)bo; (void)pbo; (void)mix; return d ? TRUE : FALSE; }
+static WINAPI void *tt_EngComputeGlyphSet(INT nCodePage, INT nFirstChar, INT cChars)
+{ (void)nCodePage; (void)nFirstChar; (void)cChars; return nullptr; }
+static WINAPI BOOL tt_EngCheckAbort(void *pso) { (void)pso; return FALSE; }
+static WINAPI const WCHAR *tt_EngGetDriverName(HANDLE hdev) { (void)hdev; static const char16_t s[] = u"DISPLAY"; return (const WCHAR *)s; }
+static WINAPI const WCHAR *tt_EngGetPrinterDataFileName(HANDLE hdev) { (void)hdev; return nullptr; }
+static WINAPI BOOL tt_EngQueryEMFInfo(HANDLE hdev, void *pEmfInfo)
+{
+    (void)hdev;
+    if (!pEmfInfo || !tt_mem_writable(pEmfInfo, sizeof(DWORD))) return FALSE;
+    DWORD sz = 0;
+    memcpy(&sz, pEmfInfo, sizeof sz);
+    if (sz >= 8u && tt_mem_writable(pEmfInfo, sz)) { memset((BYTE *)pEmfInfo + 4, 0, sz - 4); return TRUE; }
+    return FALSE;
+}
+
+/* ---- 33 DDI Object Helpers (BRUSHOBJ, CLIPOBJ, FONTOBJ, HT, PATHOBJ, STROBJ, XFORMOBJ, XLATEOBJ) ---- */
+static WINAPI HANDLE tt_BRUSHOBJ_hGetColorTransform(void *pbo) { (void)pbo; return nullptr; }
+static WINAPI void *tt_BRUSHOBJ_pvAllocRbrush(void *pbo, ULONG cj)
+{
+    if (!pbo || !cj || cj > 16u * 1024u * 1024u) return nullptr;
+    void *mem = tt_heap_alloc(cj, true);
+    if (mem && tt_mem_writable((BYTE *)pbo + sizeof(ULONG), sizeof(void *)))
+        memcpy((BYTE *)pbo + sizeof(ULONG), &mem, sizeof mem);
+    return mem;
+}
+static WINAPI void *tt_BRUSHOBJ_pvGetRbrush(void *pbo)
+{
+    if (!pbo || !tt_mem_readable((BYTE *)pbo + sizeof(ULONG), sizeof(void *))) return nullptr;
+    void *mem = nullptr;
+    memcpy(&mem, (BYTE *)pbo + sizeof(ULONG), sizeof mem);
+    return mem;
+}
+static WINAPI ULONG tt_BRUSHOBJ_ulGetBrushColor(void *pbo)
+{
+    if (!pbo || !tt_mem_readable(pbo, sizeof(ULONG))) return 0xFFFFFFFFu;
+    ULONG clr = 0;
+    memcpy(&clr, pbo, sizeof clr);
+    return clr;
+}
+
+static WINAPI ULONG tt_CLIPOBJ_cEnumStart(void *pco, BOOL bAll, ULONG iType, ULONG iDir, ULONG cLimit)
+{
+    (void)bAll; (void)iType; (void)iDir; (void)cLimit;
+    if (pco && tt_mem_writable(pco, sizeof(EngClipObj))) ((EngClipObj *)pco)->enum_done = false;
+    return 1u;
+}
+static WINAPI BOOL tt_CLIPOBJ_bEnum(void *pco, ULONG cj, ULONG *pul)
+{
+    if (!pul || cj < sizeof(ULONG) || !tt_mem_writable(pul, cj)) return FALSE;
+    *pul = 0;
+    if (!pco || !tt_mem_readable(pco, sizeof(EngClipObj))) return FALSE;
+    auto *c = (EngClipObj *)pco;
+    if (!c->enum_done && cj >= sizeof(ULONG) + sizeof(RECT)) {
+        *pul = 1u;
+        memcpy((BYTE *)pul + sizeof(ULONG), &c->rclBounds, sizeof(RECT));
+        c->enum_done = true;
+    }
+    return FALSE;
+}
+static WINAPI void *tt_CLIPOBJ_ppoGetPath(void *pco) { (void)pco; return nullptr; }
+
+static WINAPI ULONG tt_FONTOBJ_cGetAllGlyphHandles(void *pfo, ULONG *phg) { (void)pfo; (void)phg; return 0; }
+static WINAPI ULONG tt_FONTOBJ_cGetGlyphs(void *pfo, ULONG iMode, ULONG cGlyphs, ULONG *phg, void **ppvGlyph)
+{ (void)pfo; (void)iMode; (void)cGlyphs; (void)phg; if (ppvGlyph && tt_mem_writable(ppvGlyph, sizeof(void *))) *ppvGlyph = nullptr; return 0; }
+static WINAPI void *tt_FONTOBJ_pQueryGlyphAttrs(void *pfo, ULONG iMode) { (void)pfo; (void)iMode; return nullptr; }
+static WINAPI void *tt_FONTOBJ_pfdg(void *pfo) { (void)pfo; return nullptr; }
+static WINAPI void *tt_FONTOBJ_pifi(void *pfo) { (void)pfo; return nullptr; }
+static WINAPI void *tt_FONTOBJ_pvTrueTypeFontFile(void *pfo, ULONG *pcjFile)
+{ (void)pfo; if (pcjFile && tt_mem_writable(pcjFile, sizeof(ULONG))) *pcjFile = 0; return nullptr; }
+static WINAPI void *tt_FONTOBJ_pxoGetXform(void *pfo) { (void)pfo; return nullptr; }
+static WINAPI void tt_FONTOBJ_vGetInfo(void *pfo, ULONG cjSize, void *pfi)
+{ (void)pfo; if (pfi && cjSize && tt_mem_writable(pfi, cjSize)) memset(pfi, 0, cjSize); }
+
+static WINAPI LONG tt_HT_Get8BPPFormatPalette(void *pPaletteEntry, USHORT r, USHORT g, USHORT b)
+{
+    (void)r; (void)g; (void)b;
+    if (!pPaletteEntry) return 216;
+    if (!tt_mem_writable(pPaletteEntry, 216u * 4u)) return 0;
+    BYTE *p = (BYTE *)pPaletteEntry;
+    int idx = 0;
+    for (int ri = 0; ri < 6; ri++)
+        for (int gi = 0; gi < 6; gi++)
+            for (int bi = 0; bi < 6; bi++, idx++) {
+                p[idx * 4 + 0] = (BYTE)(ri * 51);
+                p[idx * 4 + 1] = (BYTE)(gi * 51);
+                p[idx * 4 + 2] = (BYTE)(bi * 51);
+                p[idx * 4 + 3] = 0;
+            }
+    return 216;
+}
+static WINAPI LONG tt_HT_Get8BPPMaskPalette(void *pPaletteEntry, BOOL use8bpp, BYTE cmyMask, USHORT r, USHORT g, USHORT b)
+{
+    (void)use8bpp; (void)cmyMask;
+    return tt_HT_Get8BPPFormatPalette(pPaletteEntry, r, g, b);
+}
+
+static WINAPI void tt_PATHOBJ_vEnumStart(void *ppo) { (void)ppo; }
+static WINAPI BOOL tt_PATHOBJ_bEnum(void *ppo, void *ppd)
+{ (void)ppo; if (ppd && tt_mem_writable(ppd, 16)) memset(ppd, 0, 16); return FALSE; }
+static WINAPI void tt_PATHOBJ_vEnumStartClipLines(void *ppo, void *pco, void *pso, void *pla)
+{ (void)ppo; (void)pco; (void)pso; (void)pla; }
+static WINAPI BOOL tt_PATHOBJ_bEnumClipLines(void *ppo, ULONG cb, void *pcl)
+{ (void)ppo; if (pcl && cb && tt_mem_writable(pcl, cb)) memset(pcl, 0, cb); return FALSE; }
+static WINAPI void tt_PATHOBJ_vGetBounds(void *ppo, void *prectfx)
+{ (void)ppo; if (prectfx && tt_mem_writable(prectfx, 16)) memset(prectfx, 0, 16); }
+
+static WINAPI void tt_STROBJ_vEnumStart(void *pstro) { (void)pstro; }
+static WINAPI BOOL tt_STROBJ_bEnum(void *pstro, ULONG *pc, void **ppgpos)
+{
+    (void)pstro;
+    if (pc && tt_mem_writable(pc, sizeof(ULONG))) *pc = 0;
+    if (ppgpos && tt_mem_writable(ppgpos, sizeof(void *))) *ppgpos = nullptr;
+    return FALSE;
+}
+static WINAPI BOOL tt_STROBJ_bEnumPositionsOnly(void *pstro, ULONG *pc, void **ppgpos)
+{ return tt_STROBJ_bEnum(pstro, pc, ppgpos); }
+static WINAPI BOOL tt_STROBJ_bGetAdvanceWidths(void *pstro, ULONG iFirst, ULONG c, void *pptqD)
+{
+    (void)pstro; (void)iFirst;
+    if (pptqD && c && tt_mem_writable(pptqD, (size_t)c * 16u)) memset(pptqD, 0, (size_t)c * 16u);
+    return FALSE;
+}
+static WINAPI DWORD tt_STROBJ_dwGetCodePage(void *pstro)
+{
+    (void)pstro;
+    static void *s_acp;
+    auto fn = eng_fn<UINT (WINAPI *)(void)>(&s_acp, "kernel32", "GetACP");
+    return fn ? fn() : 1252u;
+}
+
+static WINAPI ULONG tt_XFORMOBJ_iGetXform(void *pxo, void *pxform)
+{
+    (void)pxo;
+    struct XF_ { float eM11, eM12, eM21, eM22, eDx, eDy; };
+    if (pxform && tt_mem_writable(pxform, sizeof(XF_))) {
+        XF_ id{ 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+        memcpy(pxform, &id, sizeof id);
+    }
+    return 1u /* GX_IDENTITY */;
+}
+static WINAPI BOOL tt_XFORMOBJ_bApplyXform(void *pxo, ULONG iMode, ULONG cPoints, void *pvIn, void *pvOut)
+{
+    (void)pxo; (void)iMode;
+    if (!pvIn || !pvOut || !cPoints || cPoints > 1048576u) return FALSE;
+    size_t bytes = (size_t)cPoints * 8u;
+    if (!tt_mem_readable(pvIn, bytes) || !tt_mem_writable(pvOut, bytes)) return FALSE;
+    memmove(pvOut, pvIn, bytes);   /* identity transform */
+    return TRUE;
+}
+
+static WINAPI ULONG tt_XLATEOBJ_cGetPalette(void *pxlo, ULONG iPal, ULONG cPal, ULONG *pPal)
+{ (void)pxlo; (void)iPal; (void)cPal; (void)pPal; return 0; }
+static WINAPI HANDLE tt_XLATEOBJ_hGetColorTransform(void *pxlo) { (void)pxlo; return nullptr; }
+static WINAPI ULONG tt_XLATEOBJ_iXlate(void *pxlo, ULONG iColor) { (void)pxlo; return iColor; }
+static WINAPI ULONG *tt_XLATEOBJ_piVector(void *pxlo) { (void)pxlo; return nullptr; }
+
+/* ---- DirectDraw fullscreen sprites + visibility uniqueness + 57 DdEntry0..56 KM thunks ---- */
+static WINAPI HANDLE tt_DdCreateFullscreenSprite(HDC hdc, COLORREF crKey, HANDLE *phSprite)
+{
+    if (phSprite && tt_mem_writable(phSprite, sizeof(HANDLE))) *phSprite = nullptr;
+    if (!hdc) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    (void)crKey;
+    HANDLE h = eng_alloc_handle();
+    tt::ScopedLock l(g_eng_lock);
+    g_dd_sprites[h] = { hdc, nullptr, 0 };
+    if (phSprite && tt_mem_writable(phSprite, sizeof(HANDLE))) *phSprite = h;
+    return h;
+}
+static WINAPI BOOL tt_DdDestroyFullscreenSprite(HDC hdc, HANDLE hSprite)
+{
+    (void)hdc;
+    tt::ScopedLock l(g_eng_lock);
+    return g_dd_sprites.erase(hSprite) ? TRUE : FALSE;
+}
+static WINAPI BOOL tt_DdNotifyFullscreenSpriteUpdate(HDC hdc, HANDLE hSprite)
+{
+    (void)hdc;
+    tt::ScopedLock l(g_eng_lock);
+    return g_dd_sprites.count(hSprite) ? TRUE : FALSE;
+}
+static WINAPI ULONG tt_DdQueryVisRgnUniqueness(void)
+{
+    return __atomic_load_n(&g_dd_visrgn_uniq, __ATOMIC_ACQUIRE);
+}
+
+#define DD_ENTRY_1(n) static WINAPI DWORD tt_DdEntry##n(void *a1) { (void)a1; return 0; }
+#define DD_ENTRY_2(n) static WINAPI DWORD tt_DdEntry##n(void *a1, void *a2) { (void)a1; (void)a2; return 0; }
+#define DD_ENTRY_3(n) static WINAPI DWORD tt_DdEntry##n(void *a1, void *a2, void *a3) { (void)a1; (void)a2; (void)a3; return 0; }
+#define DD_ENTRY_4(n) static WINAPI DWORD tt_DdEntry##n(void *a1, void *a2, void *a3, void *a4) { (void)a1; (void)a2; (void)a3; (void)a4; return 0; }
+#define DD_ENTRY_5(n) static WINAPI DWORD tt_DdEntry##n(void *a1, void *a2, void *a3, void *a4, void *a5) { (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
+#define DD_ENTRY_6(n) static WINAPI DWORD tt_DdEntry##n(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6) { (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; return 0; }
+#define DD_ENTRY_7(n) static WINAPI DWORD tt_DdEntry##n(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7) { (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; return 0; }
+#define DD_ENTRY_8(n) static WINAPI DWORD tt_DdEntry##n(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7, void *a8) { (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; return 0; }
+#define DD_ENTRY_11(n) static WINAPI DWORD tt_DdEntry##n(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7, void *a8, void *a9, void *a10, void *a11) { (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; (void)a10; (void)a11; return 0; }
+DD_ENTRY_4(0)  DD_ENTRY_1(1)  DD_ENTRY_1(2)  DD_ENTRY_1(3)  DD_ENTRY_2(4)  DD_ENTRY_1(5)  DD_ENTRY_1(6)
+DD_ENTRY_3(7)  DD_ENTRY_2(8)  DD_ENTRY_2(9)  DD_ENTRY_2(10) DD_ENTRY_3(11) DD_ENTRY_2(12) DD_ENTRY_2(13)
+DD_ENTRY_2(14) DD_ENTRY_2(15) DD_ENTRY_8(16) DD_ENTRY_2(17) DD_ENTRY_8(18) DD_ENTRY_6(19) DD_ENTRY_1(20)
+DD_ENTRY_1(21) DD_ENTRY_1(22) DD_ENTRY_1(23) DD_ENTRY_2(24) DD_ENTRY_2(25) DD_ENTRY_5(26) DD_ENTRY_3(27)
+DD_ENTRY_2(28) DD_ENTRY_2(29) DD_ENTRY_2(30) DD_ENTRY_2(31) DD_ENTRY_2(32) DD_ENTRY_2(33) DD_ENTRY_1(34)
+DD_ENTRY_2(35) DD_ENTRY_2(36) DD_ENTRY_2(37) DD_ENTRY_2(38) DD_ENTRY_2(39) DD_ENTRY_2(40) DD_ENTRY_11(41)
+DD_ENTRY_2(42) DD_ENTRY_2(43) DD_ENTRY_2(44) DD_ENTRY_2(45) DD_ENTRY_2(46) DD_ENTRY_2(47) DD_ENTRY_2(48)
+DD_ENTRY_3(49) DD_ENTRY_3(50) DD_ENTRY_3(51) DD_ENTRY_2(52) DD_ENTRY_2(53) DD_ENTRY_2(54) DD_ENTRY_2(55)
+DD_ENTRY_2(56)
+#undef DD_ENTRY_1
+#undef DD_ENTRY_2
+#undef DD_ENTRY_3
+#undef DD_ENTRY_4
+#undef DD_ENTRY_5
+#undef DD_ENTRY_6
+#undef DD_ENTRY_7
+#undef DD_ENTRY_8
+#undef DD_ENTRY_11
+
 TT_EXPORTS("gdi32", gdi32_ddi_local_ext,
     /* DirectDraw KM thunks (15) */
     TT_X(GdiEntry1),
@@ -3122,5 +3674,38 @@ TT_EXPORTS("gdi32", gdi32_ddi_local_ext,
     TT_X(GdiValidateHandle),
     TT_X(SelectBrushLocal),
     TT_X(SelectFontLocal),
-    TT_X(pstackConnect)
+    TT_X(pstackConnect),
+    /* User-Mode Printer Driver DDI: Eng* (46) */
+    TT_X(EngAcquireSemaphore), TT_X(EngAlphaBlend), TT_X(EngAssociateSurface), TT_X(EngBitBlt),
+    TT_X(EngCheckAbort), TT_X(EngComputeGlyphSet), TT_X(EngCopyBits), TT_X(EngCreateBitmap),
+    TT_X(EngCreateClip), TT_X(EngCreateDeviceBitmap), TT_X(EngCreateDeviceSurface), TT_X(EngCreatePalette),
+    TT_X(EngCreateSemaphore), TT_X(EngDeleteClip), TT_X(EngDeletePalette), TT_X(EngDeletePath),
+    TT_X(EngDeleteSemaphore), TT_X(EngDeleteSurface), TT_X(EngEraseSurface), TT_X(EngFillPath),
+    TT_X(EngFindResource), TT_X(EngFreeModule), TT_X(EngGetCurrentCodePage), TT_X(EngGetDriverName),
+    TT_X(EngGetPrinterDataFileName), TT_X(EngGradientFill), TT_X(EngLineTo), TT_X(EngLoadModule),
+    TT_X(EngLockSurface), TT_X(EngMarkBandingSurface), TT_X(EngMultiByteToUnicodeN), TT_X(EngMultiByteToWideChar),
+    TT_X(EngPaint), TT_X(EngPlgBlt), TT_X(EngQueryEMFInfo), TT_X(EngQueryLocalTime),
+    TT_X(EngReleaseSemaphore), TT_X(EngStretchBlt), TT_X(EngStretchBltROP), TT_X(EngStrokeAndFillPath),
+    TT_X(EngStrokePath), TT_X(EngTextOut), TT_X(EngTransparentBlt), TT_X(EngUnicodeToMultiByteN),
+    TT_X(EngUnlockSurface), TT_X(EngWideCharToMultiByte),
+    /* DDI Object Helpers (33) */
+    TT_X(BRUSHOBJ_hGetColorTransform), TT_X(BRUSHOBJ_pvAllocRbrush), TT_X(BRUSHOBJ_pvGetRbrush), TT_X(BRUSHOBJ_ulGetBrushColor),
+    TT_X(CLIPOBJ_bEnum), TT_X(CLIPOBJ_cEnumStart), TT_X(CLIPOBJ_ppoGetPath),
+    TT_X(FONTOBJ_cGetAllGlyphHandles), TT_X(FONTOBJ_cGetGlyphs), TT_X(FONTOBJ_pQueryGlyphAttrs),
+    TT_X(FONTOBJ_pfdg), TT_X(FONTOBJ_pifi), TT_X(FONTOBJ_pvTrueTypeFontFile), TT_X(FONTOBJ_pxoGetXform), TT_X(FONTOBJ_vGetInfo),
+    TT_X(HT_Get8BPPFormatPalette), TT_X(HT_Get8BPPMaskPalette),
+    TT_X(PATHOBJ_bEnum), TT_X(PATHOBJ_bEnumClipLines), TT_X(PATHOBJ_vEnumStart), TT_X(PATHOBJ_vEnumStartClipLines), TT_X(PATHOBJ_vGetBounds),
+    TT_X(STROBJ_bEnum), TT_X(STROBJ_bEnumPositionsOnly), TT_X(STROBJ_bGetAdvanceWidths), TT_X(STROBJ_dwGetCodePage), TT_X(STROBJ_vEnumStart),
+    TT_X(XFORMOBJ_bApplyXform), TT_X(XFORMOBJ_iGetXform),
+    TT_X(XLATEOBJ_cGetPalette), TT_X(XLATEOBJ_hGetColorTransform), TT_X(XLATEOBJ_iXlate), TT_X(XLATEOBJ_piVector),
+    /* DirectDraw Sprites & 57 KM Thunks (61) */
+    TT_X(DdCreateFullscreenSprite), TT_X(DdDestroyFullscreenSprite), TT_X(DdNotifyFullscreenSpriteUpdate), TT_X(DdQueryVisRgnUniqueness),
+    TT_X(DdEntry0),  TT_X(DdEntry1),  TT_X(DdEntry2),  TT_X(DdEntry3),  TT_X(DdEntry4),  TT_X(DdEntry5),  TT_X(DdEntry6),  TT_X(DdEntry7),
+    TT_X(DdEntry8),  TT_X(DdEntry9),  TT_X(DdEntry10), TT_X(DdEntry11), TT_X(DdEntry12), TT_X(DdEntry13), TT_X(DdEntry14), TT_X(DdEntry15),
+    TT_X(DdEntry16), TT_X(DdEntry17), TT_X(DdEntry18), TT_X(DdEntry19), TT_X(DdEntry20), TT_X(DdEntry21), TT_X(DdEntry22), TT_X(DdEntry23),
+    TT_X(DdEntry24), TT_X(DdEntry25), TT_X(DdEntry26), TT_X(DdEntry27), TT_X(DdEntry28), TT_X(DdEntry29), TT_X(DdEntry30), TT_X(DdEntry31),
+    TT_X(DdEntry32), TT_X(DdEntry33), TT_X(DdEntry34), TT_X(DdEntry35), TT_X(DdEntry36), TT_X(DdEntry37), TT_X(DdEntry38), TT_X(DdEntry39),
+    TT_X(DdEntry40), TT_X(DdEntry41), TT_X(DdEntry42), TT_X(DdEntry43), TT_X(DdEntry44), TT_X(DdEntry45), TT_X(DdEntry46), TT_X(DdEntry47),
+    TT_X(DdEntry48), TT_X(DdEntry49), TT_X(DdEntry50), TT_X(DdEntry51), TT_X(DdEntry52), TT_X(DdEntry53), TT_X(DdEntry54), TT_X(DdEntry55),
+    TT_X(DdEntry56)
 )

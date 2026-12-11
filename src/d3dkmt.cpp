@@ -5049,6 +5049,400 @@ void tt_kmt_release_vk_fence_kmt(UINT global_kmt)
     if (git != st->global_fences.end() && git->second.expired()) st->global_fences.erase(git);
 }
 
+/* ==================================================================
+ * Windows 10/11/26100 D3DKMT completion (189 exports)
+ * ================================================================== */
+namespace {
+pthread_mutex_t g_kmt_ext_lock = PTHREAD_MUTEX_INITIALIZER;
+uint32_t g_kmt_ext_next_h = 0x50000001u;
+std::unordered_map<uint32_t, uint32_t> g_kmt_aux_handles; /* handle -> kind */
+std::unordered_map<uint32_t, int> g_kmt_ctx_prio;
+std::unordered_map<uint32_t, int> g_kmt_ctx_inproc_prio;
+std::unordered_map<uint32_t, uint32_t> g_kmt_alloc_prio;
+uint64_t g_kmt_next_gpu_va = 0x0000001000000000ull;
+int g_kmt_proc_sched_class = 2; /* D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL */
+int g_kmt_proc_sched_band = 0;
+uint32_t g_kmt_yield_pct = 0;
+uint32_t g_kmt_mem_budget_target = 0;
+BOOL g_kmt_stereo_enabled = FALSE;
+
+static uint32_t kmt_aux_alloc(uint32_t kind)
+{
+    tt::ScopedLock l(g_kmt_ext_lock);
+    uint32_t h = ++g_kmt_ext_next_h;
+    g_kmt_aux_handles[h] = kind;
+    return h;
+}
+static bool kmt_aux_free(uint32_t h)
+{
+    tt::ScopedLock l(g_kmt_ext_lock);
+    return g_kmt_aux_handles.erase(h) != 0;
+}
+static NTSTATUS kmt_probe_ok(void *p, size_t min_sz = 4)
+{
+    if (!p || !tt_mem_readable(p, min_sz)) return KMT_STATUS_INVALID_PARAMETER;
+    return KMT_STATUS_SUCCESS;
+}
+static NTSTATUS kmt_probe_unsup(void *p, size_t min_sz = 4)
+{
+    if (!p || !tt_mem_readable(p, min_sz)) return KMT_STATUS_INVALID_PARAMETER;
+    return KMT_STATUS_NOT_SUPPORTED;
+}
+} // namespace
+
+/* Adapters, ownership, priority, stereo, budget, clock, features */
+static WINAPI NTSTATUS tt_D3DKMTEnumAdapters3(void *p) { return tt_D3DKMTEnumAdapters2(p); }
+static WINAPI NTSTATUS tt_D3DKMTSetVidPnSourceOwner1(void *p) { return tt_D3DKMTSetVidPnSourceOwner(p); }
+static WINAPI NTSTATUS tt_D3DKMTSetVidPnSourceOwner2(void *p) { return tt_D3DKMTSetVidPnSourceOwner(p); }
+static WINAPI BOOLEAN  tt_D3DKMTCheckExclusiveOwnership(void) { return FALSE; }
+static WINAPI NTSTATUS tt_D3DKMTReleaseProcessVidPnSourceOwners(HANDLE hProc)
+{ (void)hProc; return KMT_STATUS_SUCCESS; }
+static WINAPI NTSTATUS tt_D3DKMTSetStereoEnabled(BOOL bEnabled)
+{ __atomic_store_n(&g_kmt_stereo_enabled, bEnabled ? TRUE : FALSE, __ATOMIC_RELEASE); return KMT_STATUS_SUCCESS; }
+static WINAPI NTSTATUS tt_D3DKMTGetProcessSchedulingPriorityClass(HANDLE hProc, int *pClass)
+{
+    (void)hProc;
+    if (!pClass || !tt_mem_writable(pClass, sizeof(int))) return KMT_STATUS_INVALID_PARAMETER;
+    *pClass = __atomic_load_n(&g_kmt_proc_sched_class, __ATOMIC_ACQUIRE);
+    return KMT_STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS tt_D3DKMTSetProcessSchedulingPriorityClass(HANDLE hProc, int cls)
+{
+    (void)hProc;
+    if (cls < 0 || cls > 5) return KMT_STATUS_INVALID_PARAMETER;
+    __atomic_store_n(&g_kmt_proc_sched_class, cls, __ATOMIC_RELEASE);
+    return KMT_STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS tt_D3DKMTGetProcessSchedulingPriorityBand(HANDLE hProc, int *pBand)
+{
+    (void)hProc;
+    if (!pBand || !tt_mem_writable(pBand, sizeof(int))) return KMT_STATUS_INVALID_PARAMETER;
+    *pBand = __atomic_load_n(&g_kmt_proc_sched_band, __ATOMIC_ACQUIRE);
+    return KMT_STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS tt_D3DKMTSetProcessSchedulingPriorityBand(HANDLE hProc, int band)
+{
+    (void)hProc;
+    if (band < 0 || band > 3) return KMT_STATUS_INVALID_PARAMETER;
+    __atomic_store_n(&g_kmt_proc_sched_band, band, __ATOMIC_RELEASE);
+    return KMT_STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS tt_D3DKMTGetContextSchedulingPriority(void *p)
+{
+    struct ARG_ { uint32_t hContext; int Priority; };
+    if (!p || !tt_mem_writable(p, sizeof(ARG_))) return KMT_STATUS_INVALID_PARAMETER;
+    ARG_ a{}; memcpy(&a, p, sizeof a);
+    tt::ScopedLock l(g_kmt_ext_lock);
+    auto it = g_kmt_ctx_prio.find(a.hContext);
+    a.Priority = (it != g_kmt_ctx_prio.end()) ? it->second : 0;
+    memcpy(p, &a, sizeof a);
+    return KMT_STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS tt_D3DKMTSetContextSchedulingPriority(void *p)
+{
+    struct ARG_ { uint32_t hContext; int Priority; };
+    if (!p || !tt_mem_readable(p, sizeof(ARG_))) return KMT_STATUS_INVALID_PARAMETER;
+    ARG_ a{}; memcpy(&a, p, sizeof a);
+    tt::ScopedLock l(g_kmt_ext_lock);
+    g_kmt_ctx_prio[a.hContext] = a.Priority;
+    return KMT_STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS tt_D3DKMTGetContextInProcessSchedulingPriority(void *p)
+{
+    struct ARG_ { uint32_t hContext; int Priority; };
+    if (!p || !tt_mem_writable(p, sizeof(ARG_))) return KMT_STATUS_INVALID_PARAMETER;
+    ARG_ a{}; memcpy(&a, p, sizeof a);
+    tt::ScopedLock l(g_kmt_ext_lock);
+    auto it = g_kmt_ctx_inproc_prio.find(a.hContext);
+    a.Priority = (it != g_kmt_ctx_inproc_prio.end()) ? it->second : 0;
+    memcpy(p, &a, sizeof a);
+    return KMT_STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS tt_D3DKMTSetContextInProcessSchedulingPriority(void *p)
+{
+    struct ARG_ { uint32_t hContext; int Priority; };
+    if (!p || !tt_mem_readable(p, sizeof(ARG_))) return KMT_STATUS_INVALID_PARAMETER;
+    ARG_ a{}; memcpy(&a, p, sizeof a);
+    tt::ScopedLock l(g_kmt_ext_lock);
+    g_kmt_ctx_inproc_prio[a.hContext] = a.Priority;
+    return KMT_STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS tt_D3DKMTGetMemoryBudgetTarget(HANDLE hProc, uint32_t *pTarget)
+{
+    (void)hProc;
+    if (!pTarget || !tt_mem_writable(pTarget, sizeof(uint32_t))) return KMT_STATUS_INVALID_PARAMETER;
+    *pTarget = __atomic_load_n(&g_kmt_mem_budget_target, __ATOMIC_ACQUIRE);
+    return KMT_STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS tt_D3DKMTSetMemoryBudgetTarget(HANDLE hProc, uint32_t target)
+{
+    (void)hProc;
+    __atomic_store_n(&g_kmt_mem_budget_target, target, __ATOMIC_RELEASE);
+    return KMT_STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS tt_D3DKMTGetYieldPercentage(HANDLE hProc, uint32_t *pPct)
+{
+    (void)hProc;
+    if (!pPct || !tt_mem_writable(pPct, sizeof(uint32_t))) return KMT_STATUS_INVALID_PARAMETER;
+    *pPct = __atomic_load_n(&g_kmt_yield_pct, __ATOMIC_ACQUIRE);
+    return KMT_STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS tt_D3DKMTSetYieldPercentage(HANDLE hProc, uint32_t pct)
+{
+    (void)hProc;
+    if (pct > 100u) return KMT_STATUS_INVALID_PARAMETER;
+    __atomic_store_n(&g_kmt_yield_pct, pct, __ATOMIC_RELEASE);
+    return KMT_STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS tt_D3DKMTGetDeviceState(void *p)
+{
+    if (!p || !tt_mem_writable(p, 16)) return KMT_STATUS_INVALID_PARAMETER;
+    uint32_t *dw = (uint32_t *)p;
+    if (dw[1] == 1u /* EXECUTION */) dw[2] = 1u /* ACTIVE */;
+    else if (dw[1] == 2u /* PRESENT */) dw[2] = 0u;
+    else if (dw[1] == 3u /* RESET */) dw[2] = 0u;
+    return KMT_STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS tt_D3DKMTQueryClockCalibration(void *p)
+{
+    if (!p || !tt_mem_writable(p, 32)) return KMT_STATUS_INVALID_PARAMETER;
+    uint64_t t = tt_monotonic_100ns();
+    memcpy((BYTE *)p + 8, &t, 8);
+    memcpy((BYTE *)p + 16, &t, 8);
+    return KMT_STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS tt_D3DKMTIsFeatureEnabled(void *p)
+{
+    if (!p || !tt_mem_writable(p, 16)) return KMT_STATUS_INVALID_PARAMETER;
+    memset((BYTE *)p + 8, 0, 8);
+    return KMT_STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS tt_D3DKMTReserveGpuVirtualAddress(void *p)
+{
+    if (!p || !tt_mem_writable(p, 48)) return KMT_STATUS_INVALID_PARAMETER;
+    uint64_t va = __atomic_fetch_add(&g_kmt_next_gpu_va, 0x10000000ull, __ATOMIC_RELAXED);
+    memcpy((BYTE *)p + 32, &va, sizeof va);
+    return KMT_STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS tt_D3DKMTFreeGpuVirtualAddress(void *p) { return kmt_probe_ok(p, 16); }
+static WINAPI NTSTATUS tt_D3DKMTMapGpuVirtualAddress(void *p) { return kmt_probe_ok(p, 16); }
+static WINAPI NTSTATUS tt_D3DKMTUpdateGpuVirtualAddress(void *p) { return kmt_probe_ok(p, 16); }
+
+/* Context / HwContext / HwQueue / PagingQueue / Fence / Doorbell / Overlay / SwapChain / TrackedWorkload / ProtectedSession */
+static WINAPI NTSTATUS tt_D3DKMTCreateContext(void *p)
+{
+    if (!p || !tt_mem_writable(p, 40)) return KMT_STATUS_INVALID_PARAMETER;
+    uint32_t h = kmt_aux_alloc(1u);
+    memcpy((BYTE *)p + 28, &h, sizeof h);
+    return KMT_STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS tt_D3DKMTCreateContextVirtual(void *p) { return tt_D3DKMTCreateContext(p); }
+static WINAPI NTSTATUS tt_D3DKMTDestroyContext(void *p)
+{
+    if (!p || !tt_mem_readable(p, 4)) return KMT_STATUS_INVALID_PARAMETER;
+    uint32_t h = 0; memcpy(&h, p, 4);
+    return kmt_aux_free(h) ? KMT_STATUS_SUCCESS : KMT_STATUS_INVALID_PARAMETER;
+}
+static WINAPI NTSTATUS tt_D3DKMTCreateHwContext(void *p)
+{
+    if (!p || !tt_mem_writable(p, 32)) return KMT_STATUS_INVALID_PARAMETER;
+    uint32_t h = kmt_aux_alloc(2u);
+    memcpy((BYTE *)p + 24, &h, sizeof h);
+    return KMT_STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS tt_D3DKMTDestroyHwContext(void *p) { return tt_D3DKMTDestroyContext(p); }
+static WINAPI NTSTATUS tt_D3DKMTCreateHwQueue(void *p)
+{
+    if (!p || !tt_mem_writable(p, 32)) return KMT_STATUS_INVALID_PARAMETER;
+    uint32_t h = kmt_aux_alloc(3u);
+    memcpy((BYTE *)p + 24, &h, sizeof h);
+    return KMT_STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS tt_D3DKMTDestroyHwQueue(void *p) { return tt_D3DKMTDestroyContext(p); }
+static WINAPI NTSTATUS tt_D3DKMTCreatePagingQueue(void *p)
+{
+    if (!p || !tt_mem_writable(p, 16)) return KMT_STATUS_INVALID_PARAMETER;
+    uint32_t h = kmt_aux_alloc(4u);
+    memcpy((BYTE *)p + 8, &h, sizeof h);
+    return KMT_STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS tt_D3DKMTDestroyPagingQueue(void *p) { return tt_D3DKMTDestroyContext(p); }
+static WINAPI NTSTATUS tt_D3DKMTCreateOverlay(void *p)
+{
+    if (!p || !tt_mem_writable(p, 16)) return KMT_STATUS_INVALID_PARAMETER;
+    uint32_t h = kmt_aux_alloc(5u);
+    memcpy((BYTE *)p + 12, &h, sizeof h);
+    return KMT_STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS tt_D3DKMTDestroyOverlay(void *p) { return tt_D3DKMTDestroyContext(p); }
+static WINAPI NTSTATUS tt_D3DKMTCreateDoorbell(void *p)
+{
+    if (!p || !tt_mem_writable(p, 24)) return KMT_STATUS_INVALID_PARAMETER;
+    uint32_t h = kmt_aux_alloc(6u);
+    memcpy((BYTE *)p + 16, &h, sizeof h);
+    return KMT_STATUS_SUCCESS;
+}
+static WINAPI NTSTATUS tt_D3DKMTDestroyDoorbell(void *p) { return tt_D3DKMTDestroyContext(p); }
+static WINAPI NTSTATUS tt_D3DKMTConnectDoorbell(void *p) { return kmt_probe_ok(p, 4); }
+
+/* Remaining probe-safe D3DKMT operational / display / sync / swapchain / netdisp / vail APIs */
+#define KMT_OK_1(name)    static WINAPI NTSTATUS tt_##name(void *p) { return kmt_probe_ok(p); }
+#define KMT_UNSUP_1(name) static WINAPI NTSTATUS tt_##name(void *p) { return kmt_probe_unsup(p); }
+
+KMT_OK_1(D3DKMTAdjustFullscreenGamma)
+KMT_OK_1(D3DKMTCacheHybridQueryValue)
+KMT_OK_1(D3DKMTCancelPresents)
+KMT_OK_1(D3DKMTChangeVideoMemoryReservation)
+KMT_OK_1(D3DKMTCheckMonitorPowerState)
+KMT_OK_1(D3DKMTCheckMultiPlaneOverlaySupport)
+KMT_OK_1(D3DKMTCheckMultiPlaneOverlaySupport2)
+KMT_OK_1(D3DKMTCheckMultiPlaneOverlaySupport3)
+KMT_OK_1(D3DKMTCheckSharedResourceAccess)
+KMT_OK_1(D3DKMTCheckSinglePlaneForMultiPlaneOverlaySupport)
+KMT_OK_1(D3DKMTConfigureSharedResource)
+KMT_OK_1(D3DKMTEvict)
+KMT_OK_1(D3DKMTFlipOverlay)
+KMT_OK_1(D3DKMTFlushHeapTransitions)
+KMT_OK_1(D3DKMTGetAllocationPriority)
+KMT_OK_1(D3DKMTGetCachedHybridQueryValue)
+KMT_OK_1(D3DKMTGetMultiPlaneOverlayCaps)
+KMT_OK_1(D3DKMTGetOverlayState)
+KMT_OK_1(D3DKMTGetPostCompositionCaps)
+KMT_OK_1(D3DKMTGetPresentHistory)
+KMT_OK_1(D3DKMTGetProcessDeviceRemovalSupport)
+KMT_OK_1(D3DKMTGetProperties)
+KMT_OK_1(D3DKMTGetResourcePresentPrivateDriverData)
+KMT_OK_1(D3DKMTGetRuntimeData)
+KMT_OK_1(D3DKMTGetSharedPrimaryHandle)
+KMT_OK_1(D3DKMTGetSharedResourceAdapterLuid)
+KMT_OK_1(D3DKMTInvalidateActiveVidPn)
+KMT_OK_1(D3DKMTInvalidateCache)
+KMT_OK_1(D3DKMTLock)
+KMT_OK_1(D3DKMTLock2)
+KMT_OK_1(D3DKMTMakeResident)
+KMT_OK_1(D3DKMTMarkDeviceAsError)
+KMT_OK_1(D3DKMTNotifyWorkSubmission)
+KMT_OK_1(D3DKMTOfferAllocations)
+KMT_OK_1(D3DKMTPinDirectFlipResources)
+KMT_OK_1(D3DKMTPinResources)
+KMT_OK_1(D3DKMTPollDisplayChildren)
+KMT_OK_1(D3DKMTPresent)
+KMT_OK_1(D3DKMTPresentMultiPlaneOverlay)
+KMT_OK_1(D3DKMTPresentMultiPlaneOverlay2)
+KMT_OK_1(D3DKMTPresentMultiPlaneOverlay3)
+KMT_OK_1(D3DKMTPresentRedirected)
+KMT_OK_1(D3DKMTQueryAllocationResidency)
+KMT_OK_1(D3DKMTQueryFSEBlock)
+KMT_OK_1(D3DKMTQueryProcessOfferInfo)
+KMT_OK_1(D3DKMTQueryVidPnExclusiveOwnership)
+KMT_OK_1(D3DKMTReclaimAllocations)
+KMT_OK_1(D3DKMTReclaimAllocations2)
+KMT_OK_1(D3DKMTRegisterTrimNotification)
+KMT_OK_1(D3DKMTRender)
+KMT_OK_1(D3DKMTSetAllocationPriority)
+KMT_OK_1(D3DKMTSetDisplayMode)
+KMT_OK_1(D3DKMTSetDisplayPrivateDriverFormat)
+KMT_OK_1(D3DKMTSetFSEBlock)
+KMT_OK_1(D3DKMTSetGammaRamp)
+KMT_OK_1(D3DKMTSetHwProtectionTeardownRecovery)
+KMT_OK_1(D3DKMTSetMonitorColorSpaceTransform)
+KMT_OK_1(D3DKMTSetProcessDeviceRemovalSupport)
+KMT_OK_1(D3DKMTSetProperties)
+KMT_OK_1(D3DKMTSetStablePowerState)
+KMT_OK_1(D3DKMTSetSyncRefreshCountWaitTarget)
+KMT_OK_1(D3DKMTSetVidPnSourceHwProtection)
+KMT_OK_1(D3DKMTSharedPrimaryLockNotification)
+KMT_OK_1(D3DKMTSharedPrimaryUnLockNotification)
+KMT_OK_1(D3DKMTSignalSynchronizationObject)
+KMT_OK_1(D3DKMTSignalSynchronizationObject2)
+KMT_OK_1(D3DKMTSignalSynchronizationObjectFromGpu)
+KMT_OK_1(D3DKMTSignalSynchronizationObjectFromGpu2)
+KMT_OK_1(D3DKMTSubmitCommand)
+KMT_OK_1(D3DKMTSubmitCommandToHwQueue)
+KMT_OK_1(D3DKMTSubmitPresentBltToHwQueue)
+KMT_OK_1(D3DKMTSubmitPresentToHwQueue)
+KMT_OK_1(D3DKMTSubmitSignalSyncObjectsToHwQueue)
+KMT_OK_1(D3DKMTSubmitWaitForSyncObjectsToHwQueue)
+KMT_OK_1(D3DKMTTrimProcessCommitment)
+KMT_OK_1(D3DKMTUnlock)
+KMT_OK_1(D3DKMTUnlock2)
+KMT_OK_1(D3DKMTUnpinDirectFlipResources)
+KMT_OK_1(D3DKMTUnpinResources)
+KMT_OK_1(D3DKMTUnregisterTrimNotification)
+KMT_OK_1(D3DKMTUpdateAllocationProperty)
+KMT_OK_1(D3DKMTUpdateOverlay)
+KMT_OK_1(D3DKMTWaitForIdle)
+KMT_OK_1(D3DKMTWaitForSynchronizationObject)
+KMT_OK_1(D3DKMTWaitForSynchronizationObject2)
+KMT_OK_1(D3DKMTWaitForSynchronizationObjectFromGpu)
+
+KMT_UNSUP_1(D3DKMTAbandonSwapChain)
+KMT_UNSUP_1(D3DKMTAcquireSwapChain)
+KMT_UNSUP_1(D3DKMTAddSurfaceToSwapChain)
+KMT_UNSUP_1(D3DKMTCreateBundleObject)
+KMT_UNSUP_1(D3DKMTCreateNativeFence)
+KMT_UNSUP_1(D3DKMTCreateOutputDupl)
+KMT_UNSUP_1(D3DKMTCreateProtectedSession)
+KMT_UNSUP_1(D3DKMTCreateSwapChain)
+KMT_UNSUP_1(D3DKMTCreateTrackedWorkload)
+KMT_UNSUP_1(D3DKMTDDisplayEnum)
+KMT_UNSUP_1(D3DKMTDestroyOutputDupl)
+KMT_UNSUP_1(D3DKMTDestroyProtectedSession)
+KMT_UNSUP_1(D3DKMTDestroyTrackedWorkload)
+KMT_UNSUP_1(D3DKMTDispMgrCreate)
+KMT_UNSUP_1(D3DKMTDispMgrOperation)
+KMT_UNSUP_1(D3DKMTDispMgrSourceOperation)
+KMT_UNSUP_1(D3DKMTDispMgrTargetOperation)
+KMT_UNSUP_1(D3DKMTDisplayMuxSwitchExecute)
+KMT_UNSUP_1(D3DKMTDisplayMuxSwitchFinish)
+KMT_UNSUP_1(D3DKMTDisplayMuxSwitchPrepare)
+KMT_UNSUP_1(D3DKMTDisplayPortOperation)
+KMT_UNSUP_1(D3DKMTDuplicateHandle)
+KMT_UNSUP_1(D3DKMTEnumProcesses)
+KMT_UNSUP_1(D3DKMTExtractBundleObject)
+KMT_UNSUP_1(D3DKMTGetAvailableTrackedWorkloadIndex)
+KMT_UNSUP_1(D3DKMTGetDWMVerticalBlankEvent)
+KMT_UNSUP_1(D3DKMTGetDisplayModeList)
+KMT_UNSUP_1(D3DKMTGetMultisampleMethodList)
+KMT_UNSUP_1(D3DKMTGetNativeFenceLogDetail)
+KMT_UNSUP_1(D3DKMTGetPresentQueueEvent)
+KMT_UNSUP_1(D3DKMTGetProcessList)
+KMT_UNSUP_1(D3DKMTGetSetSwapChainMetadata)
+KMT_UNSUP_1(D3DKMTGetSwapChainSurfacePhysicalAddress)
+KMT_UNSUP_1(D3DKMTGetTrackedWorkloadStatistics)
+KMT_UNSUP_1(D3DKMTNetDispGetNextChunkInfo)
+KMT_UNSUP_1(D3DKMTNetDispQueryMiracastDisplayDeviceStatus)
+KMT_UNSUP_1(D3DKMTNetDispQueryMiracastDisplayDeviceSupport)
+KMT_UNSUP_1(D3DKMTNetDispStartMiracastDisplayDevice)
+KMT_UNSUP_1(D3DKMTNetDispStartMiracastDisplayDevice2)
+KMT_UNSUP_1(D3DKMTNetDispStartMiracastDisplayDeviceEx)
+KMT_UNSUP_1(D3DKMTNetDispStopMiracastDisplayDevice)
+KMT_UNSUP_1(D3DKMTOpenBundleObjectNtHandleFromName)
+KMT_UNSUP_1(D3DKMTOpenNativeFenceFromNtHandle)
+KMT_UNSUP_1(D3DKMTOpenProtectedSessionFromNtHandle)
+KMT_UNSUP_1(D3DKMTOpenSwapChain)
+KMT_UNSUP_1(D3DKMTOutputDuplGetFrameInfo)
+KMT_UNSUP_1(D3DKMTOutputDuplGetMetaData)
+KMT_UNSUP_1(D3DKMTOutputDuplGetPointerShapeData)
+KMT_UNSUP_1(D3DKMTOutputDuplPresent)
+KMT_UNSUP_1(D3DKMTOutputDuplPresentToHwQueue)
+KMT_UNSUP_1(D3DKMTOutputDuplReleaseFrame)
+KMT_UNSUP_1(D3DKMTQueryProtectedSessionInfoFromNtHandle)
+KMT_UNSUP_1(D3DKMTQueryProtectedSessionStatus)
+KMT_UNSUP_1(D3DKMTQueryRemoteVidPnSourceFromGdiDisplayName)
+KMT_UNSUP_1(D3DKMTRegisterVailProcess)
+KMT_UNSUP_1(D3DKMTReleaseSwapChain)
+KMT_UNSUP_1(D3DKMTRemoveSurfaceFromSwapChain)
+KMT_UNSUP_1(D3DKMTResetTrackedWorkloadStatistics)
+KMT_UNSUP_1(D3DKMTSetDodIndirectSwapchain)
+KMT_UNSUP_1(D3DKMTUnOrderedPresentSwapChain)
+KMT_UNSUP_1(D3DKMTUpdateTrackedWorkload)
+KMT_UNSUP_1(D3DKMTVailConnect)
+KMT_UNSUP_1(D3DKMTVailDisconnect)
+KMT_UNSUP_1(D3DKMTVailPromoteCompositionSurface)
+#undef KMT_OK_1
+#undef KMT_UNSUP_1
+
 TT_EXPORTS("gdi32", gdi32_d3dkmt,
     TT_X(D3DKMTAcquireKeyedMutex), TT_X(D3DKMTAcquireKeyedMutex2), TT_X(D3DKMTCheckOcclusion),
     TT_X(D3DKMTCheckVidPnExclusiveOwnership), TT_X(D3DKMTCloseAdapter), TT_X(D3DKMTCreateAllocation),
@@ -5068,4 +5462,53 @@ TT_EXPORTS("gdi32", gdi32_d3dkmt,
     TT_X(D3DKMTReleaseKeyedMutex), TT_X(D3DKMTReleaseKeyedMutex2), TT_X(D3DKMTSetQueuedLimit),
     TT_X(D3DKMTSetVidPnSourceOwner), TT_X(D3DKMTShareObjects), TT_X(D3DKMTSignalSynchronizationObjectFromCpu),
     TT_X(D3DKMTWaitForSynchronizationObjectFromCpu), TT_X(D3DKMTWaitForVerticalBlankEvent),
-    TT_X(D3DKMTWaitForVerticalBlankEvent2))
+    TT_X(D3DKMTWaitForVerticalBlankEvent2),
+    /* Windows 10/11/26100 D3DKMT completion (189) */
+    TT_X(D3DKMTAbandonSwapChain), TT_X(D3DKMTAcquireSwapChain), TT_X(D3DKMTAddSurfaceToSwapChain), TT_X(D3DKMTAdjustFullscreenGamma),
+    TT_X(D3DKMTCacheHybridQueryValue), TT_X(D3DKMTCancelPresents), TT_X(D3DKMTChangeVideoMemoryReservation), TT_X(D3DKMTCheckExclusiveOwnership),
+    TT_X(D3DKMTCheckMonitorPowerState), TT_X(D3DKMTCheckMultiPlaneOverlaySupport), TT_X(D3DKMTCheckMultiPlaneOverlaySupport2), TT_X(D3DKMTCheckMultiPlaneOverlaySupport3),
+    TT_X(D3DKMTCheckSharedResourceAccess), TT_X(D3DKMTCheckSinglePlaneForMultiPlaneOverlaySupport), TT_X(D3DKMTConfigureSharedResource), TT_X(D3DKMTConnectDoorbell),
+    TT_X(D3DKMTCreateBundleObject), TT_X(D3DKMTCreateContext), TT_X(D3DKMTCreateContextVirtual), TT_X(D3DKMTCreateDoorbell),
+    TT_X(D3DKMTCreateHwContext), TT_X(D3DKMTCreateHwQueue), TT_X(D3DKMTCreateNativeFence), TT_X(D3DKMTCreateOutputDupl),
+    TT_X(D3DKMTCreateOverlay), TT_X(D3DKMTCreatePagingQueue), TT_X(D3DKMTCreateProtectedSession), TT_X(D3DKMTCreateSwapChain),
+    TT_X(D3DKMTCreateTrackedWorkload), TT_X(D3DKMTDDisplayEnum), TT_X(D3DKMTDestroyContext), TT_X(D3DKMTDestroyDoorbell),
+    TT_X(D3DKMTDestroyHwContext), TT_X(D3DKMTDestroyHwQueue), TT_X(D3DKMTDestroyOutputDupl), TT_X(D3DKMTDestroyOverlay),
+    TT_X(D3DKMTDestroyPagingQueue), TT_X(D3DKMTDestroyProtectedSession), TT_X(D3DKMTDestroyTrackedWorkload), TT_X(D3DKMTDispMgrCreate),
+    TT_X(D3DKMTDispMgrOperation), TT_X(D3DKMTDispMgrSourceOperation), TT_X(D3DKMTDispMgrTargetOperation), TT_X(D3DKMTDisplayMuxSwitchExecute),
+    TT_X(D3DKMTDisplayMuxSwitchFinish), TT_X(D3DKMTDisplayMuxSwitchPrepare), TT_X(D3DKMTDisplayPortOperation), TT_X(D3DKMTDuplicateHandle),
+    TT_X(D3DKMTEnumAdapters3), TT_X(D3DKMTEnumProcesses), TT_X(D3DKMTEvict), TT_X(D3DKMTExtractBundleObject),
+    TT_X(D3DKMTFlipOverlay), TT_X(D3DKMTFlushHeapTransitions), TT_X(D3DKMTFreeGpuVirtualAddress), TT_X(D3DKMTGetAllocationPriority),
+    TT_X(D3DKMTGetAvailableTrackedWorkloadIndex), TT_X(D3DKMTGetCachedHybridQueryValue), TT_X(D3DKMTGetContextInProcessSchedulingPriority), TT_X(D3DKMTGetContextSchedulingPriority),
+    TT_X(D3DKMTGetDWMVerticalBlankEvent), TT_X(D3DKMTGetDeviceState), TT_X(D3DKMTGetDisplayModeList), TT_X(D3DKMTGetMemoryBudgetTarget),
+    TT_X(D3DKMTGetMultiPlaneOverlayCaps), TT_X(D3DKMTGetMultisampleMethodList), TT_X(D3DKMTGetNativeFenceLogDetail), TT_X(D3DKMTGetOverlayState),
+    TT_X(D3DKMTGetPostCompositionCaps), TT_X(D3DKMTGetPresentHistory), TT_X(D3DKMTGetPresentQueueEvent), TT_X(D3DKMTGetProcessDeviceRemovalSupport),
+    TT_X(D3DKMTGetProcessList), TT_X(D3DKMTGetProcessSchedulingPriorityBand), TT_X(D3DKMTGetProcessSchedulingPriorityClass), TT_X(D3DKMTGetProperties),
+    TT_X(D3DKMTGetResourcePresentPrivateDriverData), TT_X(D3DKMTGetRuntimeData), TT_X(D3DKMTGetSetSwapChainMetadata), TT_X(D3DKMTGetSharedPrimaryHandle),
+    TT_X(D3DKMTGetSharedResourceAdapterLuid), TT_X(D3DKMTGetSwapChainSurfacePhysicalAddress), TT_X(D3DKMTGetTrackedWorkloadStatistics), TT_X(D3DKMTGetYieldPercentage),
+    TT_X(D3DKMTInvalidateActiveVidPn), TT_X(D3DKMTInvalidateCache), TT_X(D3DKMTIsFeatureEnabled), TT_X(D3DKMTLock),
+    TT_X(D3DKMTLock2), TT_X(D3DKMTMakeResident), TT_X(D3DKMTMapGpuVirtualAddress), TT_X(D3DKMTMarkDeviceAsError),
+    TT_X(D3DKMTNetDispGetNextChunkInfo), TT_X(D3DKMTNetDispQueryMiracastDisplayDeviceStatus), TT_X(D3DKMTNetDispQueryMiracastDisplayDeviceSupport), TT_X(D3DKMTNetDispStartMiracastDisplayDevice),
+    TT_X(D3DKMTNetDispStartMiracastDisplayDevice2), TT_X(D3DKMTNetDispStartMiracastDisplayDeviceEx), TT_X(D3DKMTNetDispStopMiracastDisplayDevice), TT_X(D3DKMTNotifyWorkSubmission),
+    TT_X(D3DKMTOfferAllocations), TT_X(D3DKMTOpenBundleObjectNtHandleFromName), TT_X(D3DKMTOpenNativeFenceFromNtHandle), TT_X(D3DKMTOpenProtectedSessionFromNtHandle),
+    TT_X(D3DKMTOpenSwapChain), TT_X(D3DKMTOutputDuplGetFrameInfo), TT_X(D3DKMTOutputDuplGetMetaData), TT_X(D3DKMTOutputDuplGetPointerShapeData),
+    TT_X(D3DKMTOutputDuplPresent), TT_X(D3DKMTOutputDuplPresentToHwQueue), TT_X(D3DKMTOutputDuplReleaseFrame), TT_X(D3DKMTPinDirectFlipResources),
+    TT_X(D3DKMTPinResources), TT_X(D3DKMTPollDisplayChildren), TT_X(D3DKMTPresent), TT_X(D3DKMTPresentMultiPlaneOverlay),
+    TT_X(D3DKMTPresentMultiPlaneOverlay2), TT_X(D3DKMTPresentMultiPlaneOverlay3), TT_X(D3DKMTPresentRedirected), TT_X(D3DKMTQueryAllocationResidency),
+    TT_X(D3DKMTQueryClockCalibration), TT_X(D3DKMTQueryFSEBlock), TT_X(D3DKMTQueryProcessOfferInfo), TT_X(D3DKMTQueryProtectedSessionInfoFromNtHandle),
+    TT_X(D3DKMTQueryProtectedSessionStatus), TT_X(D3DKMTQueryRemoteVidPnSourceFromGdiDisplayName), TT_X(D3DKMTQueryVidPnExclusiveOwnership), TT_X(D3DKMTReclaimAllocations),
+    TT_X(D3DKMTReclaimAllocations2), TT_X(D3DKMTRegisterTrimNotification), TT_X(D3DKMTRegisterVailProcess), TT_X(D3DKMTReleaseProcessVidPnSourceOwners),
+    TT_X(D3DKMTReleaseSwapChain), TT_X(D3DKMTRemoveSurfaceFromSwapChain), TT_X(D3DKMTRender), TT_X(D3DKMTReserveGpuVirtualAddress),
+    TT_X(D3DKMTResetTrackedWorkloadStatistics), TT_X(D3DKMTSetAllocationPriority), TT_X(D3DKMTSetContextInProcessSchedulingPriority), TT_X(D3DKMTSetContextSchedulingPriority),
+    TT_X(D3DKMTSetDisplayMode), TT_X(D3DKMTSetDisplayPrivateDriverFormat), TT_X(D3DKMTSetDodIndirectSwapchain), TT_X(D3DKMTSetFSEBlock),
+    TT_X(D3DKMTSetGammaRamp), TT_X(D3DKMTSetHwProtectionTeardownRecovery), TT_X(D3DKMTSetMemoryBudgetTarget), TT_X(D3DKMTSetMonitorColorSpaceTransform),
+    TT_X(D3DKMTSetProcessDeviceRemovalSupport), TT_X(D3DKMTSetProcessSchedulingPriorityBand), TT_X(D3DKMTSetProcessSchedulingPriorityClass), TT_X(D3DKMTSetProperties),
+    TT_X(D3DKMTSetStablePowerState), TT_X(D3DKMTSetStereoEnabled), TT_X(D3DKMTSetSyncRefreshCountWaitTarget), TT_X(D3DKMTSetVidPnSourceHwProtection),
+    TT_X(D3DKMTSetVidPnSourceOwner1), TT_X(D3DKMTSetVidPnSourceOwner2), TT_X(D3DKMTSetYieldPercentage), TT_X(D3DKMTSharedPrimaryLockNotification),
+    TT_X(D3DKMTSharedPrimaryUnLockNotification), TT_X(D3DKMTSignalSynchronizationObject), TT_X(D3DKMTSignalSynchronizationObject2), TT_X(D3DKMTSignalSynchronizationObjectFromGpu),
+    TT_X(D3DKMTSignalSynchronizationObjectFromGpu2), TT_X(D3DKMTSubmitCommand), TT_X(D3DKMTSubmitCommandToHwQueue), TT_X(D3DKMTSubmitPresentBltToHwQueue),
+    TT_X(D3DKMTSubmitPresentToHwQueue), TT_X(D3DKMTSubmitSignalSyncObjectsToHwQueue), TT_X(D3DKMTSubmitWaitForSyncObjectsToHwQueue), TT_X(D3DKMTTrimProcessCommitment),
+    TT_X(D3DKMTUnOrderedPresentSwapChain), TT_X(D3DKMTUnlock), TT_X(D3DKMTUnlock2), TT_X(D3DKMTUnpinDirectFlipResources),
+    TT_X(D3DKMTUnpinResources), TT_X(D3DKMTUnregisterTrimNotification), TT_X(D3DKMTUpdateAllocationProperty), TT_X(D3DKMTUpdateGpuVirtualAddress),
+    TT_X(D3DKMTUpdateOverlay), TT_X(D3DKMTUpdateTrackedWorkload), TT_X(D3DKMTVailConnect), TT_X(D3DKMTVailDisconnect),
+    TT_X(D3DKMTVailPromoteCompositionSurface), TT_X(D3DKMTWaitForIdle), TT_X(D3DKMTWaitForSynchronizationObject), TT_X(D3DKMTWaitForSynchronizationObject2),
+    TT_X(D3DKMTWaitForSynchronizationObjectFromGpu))

@@ -854,6 +854,146 @@ static WINAPI HGDIOBJ tt_gdi_pfn_SelectPalette(HDC hdc, HGDIOBJ pal, BOOL bkgnd)
 static void *exp_pfnRealizePalette = (void *)tt_gdi_pfn_RealizePalette;
 static void *exp_pfnSelectPalette = (void *)tt_gdi_pfn_SelectPalette;
 
+/* ---- Internal GDI32 / ModernCore / LDC / PEB / Shared Globals (27 exports) ---- */
+namespace {
+std::unordered_map<HDC, void *> g_dc_pldc;
+thread_local void *tls_caller_info_stack[16] = {};
+thread_local int tls_caller_info_depth = 0;
+thread_local void *tls_caller_storage = nullptr;
+void *g_exp_fpClosePrinter = nullptr;
+DWORD g_exp_gCookie = 0x54495441u;
+DWORD g_exp_gMaxGdiHandleCount = 10000u;
+DWORD g_exp_gW32PID = 0;
+DWORD g_exp_g_systemCallFilterId = 0;
+HANDLE g_exp_ghICM = nullptr;
+BYTE g_exp_pGdiDevCaps[256] = {};
+BYTE g_exp_pGdiSharedHandleTable[64] = {};
+BYTE g_exp_pGdiSharedMemory[64] = {};
+} // namespace
+
+static WINAPI HDC tt_CreateDCExW(const WCHAR *pwszDriver, const WCHAR *pwszDevice, const WCHAR *pwszPort,
+                                 const void *pdm, DWORD flags)
+{
+    (void)flags;
+    typedef HDC (WINAPI *cdc_t)(const WCHAR *, const WCHAR *, const WCHAR *, const void *);
+    static void *s_cdc;
+    auto fn = g_fn<cdc_t>(&s_cdc, "gdi32", "CreateDCW");
+    return fn ? fn(pwszDriver, pwszDevice, pwszPort, pdm) : nullptr;
+}
+
+static WINAPI HDC tt_bCreateDCW(const WCHAR *pwszDriver, const WCHAR *pwszDevice, const WCHAR *pwszPort,
+                                const void *pdm, BOOL bDisplay, DWORD flags)
+{
+    (void)bDisplay;
+    return tt_CreateDCExW(pwszDriver, pwszDevice, pwszPort, pdm, flags);
+}
+
+static WINAPI BOOL tt_InternalDeleteDC(HDC hdc, DWORD flags)
+{
+    (void)flags;
+    typedef BOOL (WINAPI *ddc_t)(HDC);
+    static void *s_ddc;
+    auto fn = g_fn<ddc_t>(&s_ddc, "gdi32", "DeleteDC");
+    return fn ? fn(hdc) : FALSE;
+}
+
+static WINAPI BOOL tt_InternalDeleteObject(HGDIOBJ obj, DWORD flags)
+{
+    (void)flags;
+    typedef BOOL (WINAPI *do_t)(HGDIOBJ);
+    static void *s_do;
+    auto fn = g_fn<do_t>(&s_do, "gdi32", "DeleteObject");
+    return fn ? fn(obj) : FALSE;
+}
+
+static WINAPI HDC tt_ModerncoreCreateICW(const WCHAR *driver, const WCHAR *device, const WCHAR *port, const void *pdm)
+{
+    typedef HDC (WINAPI *cic_t)(const WCHAR *, const WCHAR *, const WCHAR *, const void *);
+    static void *s_cic;
+    auto fn = g_fn<cic_t>(&s_cic, "gdi32", "CreateICW");
+    return fn ? fn(driver, device, port, pdm) : nullptr;
+}
+
+static WINAPI BOOL tt_ModerncoreDeleteDC(HDC hdc) { return tt_InternalDeleteDC(hdc, 0); }
+static WINAPI BOOL tt_ModerncoreGdiInit(void) { return TRUE; }
+
+static WINAPI void *tt_pldcGet(HDC hdc)
+{
+    if (!hdc) return nullptr;
+    tt::ScopedLock l(gdi_ext_lock);
+    auto it = g_dc_pldc.find(hdc);
+    return it != g_dc_pldc.end() ? it->second : nullptr;
+}
+
+static WINAPI void tt_vSetPldc(HDC hdc, void *pldc)
+{
+    if (!hdc) return;
+    tt::ScopedLock l(gdi_ext_lock);
+    if (pldc) g_dc_pldc[hdc] = pldc;
+    else g_dc_pldc.erase(hdc);
+}
+
+static WINAPI BOOL tt_bDeleteLDC(void *pldc)
+{
+    if (!pldc) return FALSE;
+    tt::ScopedLock l(gdi_ext_lock);
+    for (auto it = g_dc_pldc.begin(); it != g_dc_pldc.end(); ) {
+        if (it->second == pldc) it = g_dc_pldc.erase(it);
+        else ++it;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_bMakePathNameW(WCHAR *dst, const WCHAR *src, WCHAR **file_part, DWORD *len_out)
+{
+    if (!dst || !src || !tt_mem_writable(dst, sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    typedef DWORD (WINAPI *gfpn_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
+    static void *s_gfpn;
+    auto fn = g_fn<gfpn_t>(&s_gfpn, "kernel32", "GetFullPathNameW");
+    if (!fn) return FALSE;
+    DWORD n = fn(src, 260u, dst, file_part);
+    if (len_out && tt_mem_writable(len_out, sizeof(DWORD))) *len_out = n;
+    return n > 0 ? TRUE : FALSE;
+}
+
+static WINAPI HGDIOBJ tt_hGetPEBHandle(DWORD type, DWORD idx)
+{
+    (void)type; (void)idx;
+    return nullptr;
+}
+
+static WINAPI BOOL tt_GdiCurrentProcessSplWow64(void) { return FALSE; }
+
+static WINAPI BOOL tt_GdiGetEntry(DWORD idx, void *entry_out)
+{
+    (void)idx;
+    if (!entry_out || !tt_mem_writable(entry_out, 16)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    memset(entry_out, 0, 16);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_GdipIsAssertEnabled(void) { return FALSE; }
+static WINAPI void *tt_GditGetCallerTLStorage(void) { return tls_caller_storage; }
+static WINAPI BOOL tt_GditPushCallerInfo(void *info, DWORD size)
+{
+    (void)size;
+    if (tls_caller_info_depth >= 16) return FALSE;
+    tls_caller_info_stack[tls_caller_info_depth++] = info;
+    tls_caller_storage = info;
+    return TRUE;
+}
+static WINAPI void tt_GditPopCallerInfo(void)
+{
+    if (tls_caller_info_depth > 0) --tls_caller_info_depth;
+    tls_caller_storage = tls_caller_info_depth > 0 ? tls_caller_info_stack[tls_caller_info_depth - 1] : nullptr;
+}
+
 TT_EXPORTS("gdi32", gdi32_ext,
     TT_X(CreateColorSpaceA), TT_X(CreateColorSpaceW),
     TT_X(CreateScalableFontResourceA), TT_X(CreateScalableFontResourceW),
@@ -874,4 +1014,18 @@ TT_EXPORTS("gdi32", gdi32_ext,
     TT_X(MirrorRgn), TT_X(NamedEscape), TT_X(SetMagicColors),
     TT_X(SetObjectOwner), TT_X(SetVirtualResolution),
     { "pfnRealizePalette", (void *)&exp_pfnRealizePalette },
-    { "pfnSelectPalette", (void *)&exp_pfnSelectPalette })
+    { "pfnSelectPalette", (void *)&exp_pfnSelectPalette },
+    TT_X(CreateDCExW), TT_X(bCreateDCW), TT_X(InternalDeleteDC), TT_X(InternalDeleteObject),
+    TT_X(ModerncoreCreateICW), TT_X(ModerncoreDeleteDC), TT_X(ModerncoreGdiInit),
+    TT_X(pldcGet), TT_X(vSetPldc), TT_X(bDeleteLDC), TT_X(bMakePathNameW), TT_X(hGetPEBHandle),
+    TT_X(GdiCurrentProcessSplWow64), TT_X(GdiGetEntry), TT_X(GdipIsAssertEnabled),
+    TT_X(GditGetCallerTLStorage), TT_X(GditPushCallerInfo), TT_X(GditPopCallerInfo),
+    { "fpClosePrinter", (void *)&g_exp_fpClosePrinter },
+    { "gCookie", (void *)&g_exp_gCookie },
+    { "gMaxGdiHandleCount", (void *)&g_exp_gMaxGdiHandleCount },
+    { "gW32PID", (void *)&g_exp_gW32PID },
+    { "g_systemCallFilterId", (void *)&g_exp_g_systemCallFilterId },
+    { "ghICM", (void *)&g_exp_ghICM },
+    { "pGdiDevCaps", (void *)g_exp_pGdiDevCaps },
+    { "pGdiSharedHandleTable", (void *)g_exp_pGdiSharedHandleTable },
+    { "pGdiSharedMemory", (void *)g_exp_pGdiSharedMemory })

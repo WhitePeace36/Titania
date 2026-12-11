@@ -135,6 +135,7 @@ struct icm_matcher_data {
 struct phys_mon_data {
     int monitor_idx = 0;
     std::u16string description;
+    std::unordered_map<DWORD, DWORD> vcp_values;
 };
 
 void destroy_icm_matcher(void *p)
@@ -2087,6 +2088,96 @@ static WINAPI BOOL tt_GdiReleaseDC(HDC hdc)
     return FALSE;
 }
 
+/* ---- DDC/CI physical monitor control (6 exports) ---- */
+namespace {
+constexpr const char DDCCI_CAP_STR[] = "(prot(monitor)type(LCD)cmds(01 02 03 07 0C F3)vcp(10 12 14(05 08 0B) 16 18 1A 60(0F 11) B6 C6 C8 C9 DF))";
+static phys_mon_data *resolve_phys_mon(HANDLE h, tt::Ref &ref)
+{
+    if (!h) return nullptr;
+    ref = tt::handle(h, TT_OBJ_CUSTOM);
+    if (!ref || ref->u.custom.kind != TT_PHYS_MON_KIND_ || !ref->u.custom.data) return nullptr;
+    return static_cast<phys_mon_data *>(ref->u.custom.data);
+}
+} // namespace
+
+static WINAPI BOOL tt_DDCCIGetCapabilitiesStringLength(HANDLE hMonitor, DWORD *pdwLength)
+{
+    tt::Ref ref;
+    if (!resolve_phys_mon(hMonitor, ref)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!pdwLength || !tt_mem_writable(pdwLength, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *pdwLength = (DWORD)sizeof(DDCCI_CAP_STR);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_DDCCIGetCapabilitiesString(HANDLE hMonitor, char *pszString, DWORD dwLength)
+{
+    tt::Ref ref;
+    if (!resolve_phys_mon(hMonitor, ref)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!pszString || dwLength == 0 || !tt_mem_writable(pszString, dwLength)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    if (dwLength < sizeof(DDCCI_CAP_STR)) {
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE;
+    }
+    memcpy(pszString, DDCCI_CAP_STR, sizeof(DDCCI_CAP_STR));
+    return TRUE;
+}
+
+static WINAPI BOOL tt_DDCCIGetTimingReport(HANDLE hMonitor, void *pmtrMonitorTimingReport)
+{
+    struct DDCCI_TIMING_REPORT_ { DWORD dwHorizontalFrequencyInHZ; DWORD dwVerticalFrequencyInHZ; BYTE bTimingStatusByte; };
+    tt::Ref ref;
+    if (!resolve_phys_mon(hMonitor, ref)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!pmtrMonitorTimingReport || !tt_mem_writable(pmtrMonitorTimingReport, sizeof(DDCCI_TIMING_REPORT_))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    DDCCI_TIMING_REPORT_ rpt{};
+    rpt.dwHorizontalFrequencyInHZ = 67500u;
+    rpt.dwVerticalFrequencyInHZ   = 6000u;   /* 60.00 Hz in 0.01 Hz units */
+    rpt.bTimingStatusByte         = 0x03u;   /* H+V sync positive */
+    memcpy(pmtrMonitorTimingReport, &rpt, sizeof rpt);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_DDCCIGetVCPFeature(HANDLE hMonitor, DWORD dwVCPCode, DWORD *pvct,
+                                         DWORD *pdwCurrentValue, DWORD *pdwMaximumValue)
+{
+    tt::Ref ref;
+    phys_mon_data *pm = resolve_phys_mon(hMonitor, ref);
+    if (!pm) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (pvct && !tt_mem_writable(pvct, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (pdwCurrentValue && !tt_mem_writable(pdwCurrentValue, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (pdwMaximumValue && !tt_mem_writable(pdwMaximumValue, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    DWORD cur = 50u, maxv = 100u;
+    if (dwVCPCode == 0xDFu /* VCP version */) { cur = 0x0202u; maxv = 0xFFFFu; }
+    else {
+        tt::ScopedLock l(g_opm_icm_lock);
+        auto it = pm->vcp_values.find(dwVCPCode);
+        if (it != pm->vcp_values.end()) cur = it->second;
+    }
+    if (pvct) *pvct = 1u /* MC_SET_PARAMETER */;
+    if (pdwCurrentValue) *pdwCurrentValue = cur;
+    if (pdwMaximumValue) *pdwMaximumValue = maxv;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_DDCCISetVCPFeature(HANDLE hMonitor, DWORD dwVCPCode, DWORD dwNewValue)
+{
+    tt::Ref ref;
+    phys_mon_data *pm = resolve_phys_mon(hMonitor, ref);
+    if (!pm) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt::ScopedLock l(g_opm_icm_lock);
+    pm->vcp_values[dwVCPCode] = dwNewValue;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_DDCCISaveCurrentSettings(HANDLE hMonitor)
+{
+    tt::Ref ref;
+    if (!resolve_phys_mon(hMonitor, ref)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    return TRUE;
+}
+
 TT_EXPORTS("gdi32", gdi32_opm_icm_dpi,
     /* ICM / Color Management (6) */
     TT_X(CheckColorsInGamut),
@@ -2143,4 +2234,11 @@ TT_EXPORTS("gdi32", gdi32_opm_icm_dpi,
     TT_X(GdiGetBitmapBitsSize),
     TT_X(GdiGetDC),
     TT_X(GdiIsScreenDC),
-    TT_X(GdiReleaseDC))
+    TT_X(GdiReleaseDC),
+    /* DDC/CI Monitor Control (6) */
+    TT_X(DDCCIGetCapabilitiesString),
+    TT_X(DDCCIGetCapabilitiesStringLength),
+    TT_X(DDCCIGetTimingReport),
+    TT_X(DDCCIGetVCPFeature),
+    TT_X(DDCCISaveCurrentSettings),
+    TT_X(DDCCISetVCPFeature))
