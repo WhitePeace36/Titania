@@ -206,6 +206,8 @@ static WCHAR *wcs_dup(const WCHAR *s)
     if (d) { memcpy(d, s, n * sizeof *d); d[n] = 0; }
     return d;
 }
+static void insert_below_locked(tt_window *w, tt_window *a);
+static tt_window *lowest_topmost_locked(tt_window *skip);
 /* unicode: the strings' kind; kind: the window's kind for the system controls (the creating API's) */
 static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWORD style, int x, int y, int cx, int cy,
                           HWND parent, HMENU menu, HINSTANCE inst, void *param, bool unicode, bool kind)
@@ -293,8 +295,14 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         w->dpi_hosting = thread_dpi_hosting;
     }
     /* new children go below their siblings (dialog controls enumerate in template order),
-     * new top-level windows above theirs */
-    w->zorder = (tt_is_child_style(style)) ? ++zorder_bottom : --zorder_top;
+     * new top-level windows above their band (non-topmost below existing WS_EX_TOPMOST windows) */
+    if (tt_is_child_style(style)) w->zorder = ++zorder_bottom;
+    else if (!w->message_only && !(norm_ex & 0x8u /* WS_EX_TOPMOST */)) {
+        if (tt_window *lt = lowest_topmost_locked(w)) insert_below_locked(w, lt);
+        else w->zorder = --zorder_top;
+    } else {
+        w->zorder = --zorder_top;
+    }
     w->title = text;
     RECT mr = monitor_rect(0);
     if (x == CW_USEDEFAULT) { x = mr.left + 64; y = mr.top + 64; }
@@ -308,6 +316,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     windows[idx] = w;
     pthread_mutex_unlock(&win_lock);
 
+    if (!tt_is_child_style(style) && menu) tt_menu_window_attach(w->hwnd, menu);
     w->in_create = true;
     { extern void tt_scroll_created(HWND, DWORD); tt_scroll_created(w->hwnd, style); }   /* scrollbar.cpp */
     CREATESTRUCTW cs = { param, inst, menu, parent, cy, cx, y, x, (LONG)style, title, cls_name, cs_ex };
@@ -331,12 +340,12 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         if (!dead) win_link(w);
         pthread_mutex_unlock(&win_lock);
         if (dead) return NULL;
-        if (cs.x != x || cs.y != y || cs.cx != cx || cs.cy != cy) {   /* a hook may place and size the window */
+        if (cs.x != x || cs.y != y || cs.cx != cx || cs.cy != cy)   /* a hook may place and size the window */
             w->normal_rect = w->rect = (RECT){ cs.x, cs.y, cs.x + std::max(cs.cx, 0), cs.y + std::max(cs.cy, 0) };
-            update_client(w);
-        }
-        w->style = norm_style & ~WS_VISIBLE;
-        w->exstyle = norm_ex;
+        if (w->style == style) w->style = norm_style & ~WS_VISIBLE;
+        else w->style &= ~WS_VISIBLE;
+        if (w->exstyle == (cs_ex & ~0x80000u)) w->exstyle = norm_ex;
+        else w->exstyle |= (ex & 0x80000u);
         update_client(w);
         if (cbt.insert_after) set_zorder(w, cbt.insert_after);
     }
@@ -726,8 +735,6 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     pthread_mutex_unlock(&input_state_lock);
     hotkeys_window_destroyed(h);
     pointer_window_destroyed(h);
-    extern void tt_dlgproc_window_destroyed(HWND h);
-    tt_dlgproc_window_destroyed(h);
     ::tt_timers_window_destroyed(w->thread, h);
     if (w->parent && !tt_window_get(w->parent) && tt_xwin_owner(w->parent, NULL))   /* a child of another process's window: it forgets it */
         xcall(w->parent, XC_CHILD_REMOVE, (uint64_t)(uintptr_t)h, 0, 0, 0, NULL, false);
@@ -1069,29 +1076,53 @@ static WINAPI HWND tt_GetTopWindow(HWND h)
 }
 /* SetWindowPos z-order: HWND_TOP/TOPMOST above all siblings, HWND_BOTTOM below, else just below 'after'.
  * Maintains WS_EX_TOPMOST band and owned-popup topmost propagation for top-level windows. */
-static void propagate_topmost_locked(HWND owner, bool on, int depth = 0)
-{
-    if (depth >= 32) return;
-    FOR_WINDOWS(c) {
-        if (c->destroyed || c->parent || tt_is_child(c) || c->owner != owner) continue;
-        if (on) c->exstyle |= 0x8u /* WS_EX_TOPMOST */;
-        else c->exstyle &= ~0x8u;
-        propagate_topmost_locked(c->hwnd, on, depth + 1);
-    }
-}
 static void insert_below_locked(tt_window *w, tt_window *a)
 {
     FOR_WINDOWS(c) {
-        if (c != w && c->parent == w->parent && c->zorder > a->zorder) c->zorder++;
+        if (c != w && c->parent == w->parent && c->zorder > a->zorder) {
+            c->zorder++;
+            if (c->zorder > zorder_bottom) zorder_bottom = c->zorder;
+        }
     }
     w->zorder = a->zorder + 1;
     if (w->zorder > zorder_bottom) zorder_bottom = w->zorder;
+}
+static void insert_above_locked(tt_window *w, tt_window *b)
+{
+    int target = b->zorder;
+    FOR_WINDOWS(c) {
+        if (c != w && c->parent == w->parent && c->zorder >= target) {
+            c->zorder++;
+            if (c->zorder > zorder_bottom) zorder_bottom = c->zorder;
+        }
+    }
+    w->zorder = target;
+    if (w->zorder < zorder_top) zorder_top = w->zorder;
+}
+static void set_owned_topmost_flags_locked(HWND owner, bool on, int depth = 0)
+{
+    if (depth >= 32) return;
+    FOR_WINDOWS(c) {
+        if (c->destroyed || c->parent || tt_is_child(c) || c->message_only || c->owner != owner) continue;
+        if (on) c->exstyle |= 0x8u /* WS_EX_TOPMOST */;
+        else c->exstyle &= ~0x8u;
+        set_owned_topmost_flags_locked(c->hwnd, on, depth + 1);
+    }
+}
+static void place_owned_above_locked(tt_window *owner, int depth = 0)
+{
+    if (depth >= 32) return;
+    FOR_WINDOWS(c) {
+        if (c->destroyed || c->parent || tt_is_child(c) || c->message_only || c->owner != owner->hwnd) continue;
+        insert_above_locked(c, owner);
+        place_owned_above_locked(c, depth + 1);
+    }
 }
 static tt_window *lowest_topmost_locked(tt_window *skip)
 {
     tt_window *best = NULL;
     FOR_WINDOWS(c) {
-        if (c == skip || c->destroyed || c->parent || tt_is_child(c) || !(c->exstyle & 0x8u)) continue;
+        if (c == skip || c->destroyed || c->parent || tt_is_child(c) || c->message_only || !(c->exstyle & 0x8u)) continue;
         if (!best || c->zorder > best->zorder) best = c;
     }
     return best;
@@ -1099,16 +1130,18 @@ static tt_window *lowest_topmost_locked(tt_window *skip)
 void tt_user32::set_zorder(tt_window *w, HWND after)
 {
     pthread_mutex_lock(&win_lock);
-    bool toplevel = !w->parent && !tt_is_child(w);
+    bool toplevel = !w->parent && !tt_is_child(w) && !w->message_only;
     if (after == (HWND)(LONG_PTR)-1) {   /* HWND_TOPMOST */
-        if (toplevel) { w->exstyle |= 0x8u; propagate_topmost_locked(w->hwnd, true); }
+        if (toplevel) { w->exstyle |= 0x8u; set_owned_topmost_flags_locked(w->hwnd, true); }
         w->zorder = --zorder_top;
+        if (toplevel) place_owned_above_locked(w);
     } else if (after == (HWND)(LONG_PTR)-2) {   /* HWND_NOTOPMOST */
         if (toplevel) {
             w->exstyle &= ~0x8u;
-            propagate_topmost_locked(w->hwnd, false);
+            set_owned_topmost_flags_locked(w->hwnd, false);
             if (tt_window *lt = lowest_topmost_locked(w)) insert_below_locked(w, lt);
             else w->zorder = --zorder_top;
+            place_owned_above_locked(w);
         } else {
             w->zorder = --zorder_top;
         }
@@ -1120,16 +1153,20 @@ void tt_user32::set_zorder(tt_window *w, HWND after)
             w->zorder = --zorder_top;
         }
     } else if (after == (HWND)1) {   /* HWND_BOTTOM */
-        if (toplevel) { w->exstyle &= ~0x8u; propagate_topmost_locked(w->hwnd, false); }
+        if (toplevel) { w->exstyle &= ~0x8u; set_owned_topmost_flags_locked(w->hwnd, false); }
         w->zorder = ++zorder_bottom;
+        if (toplevel) place_owned_above_locked(w);
     } else if (tt_window *a = tt_window_get(after); a && a != w && a->parent == w->parent) {
         if (toplevel) {
-            bool tm = (a->exstyle & 0x8u) != 0;
+            bool tm = (a->exstyle & 0x8u) && ((w->exstyle & 0x8u) || lowest_topmost_locked(w) != a);
             if (tm) w->exstyle |= 0x8u;
             else w->exstyle &= ~0x8u;
-            propagate_topmost_locked(w->hwnd, tm);
+            set_owned_topmost_flags_locked(w->hwnd, tm);
+            insert_below_locked(w, a);
+            place_owned_above_locked(w);
+        } else {
+            insert_below_locked(w, a);
         }
-        insert_below_locked(w, a);
     }
     pthread_mutex_unlock(&win_lock);
 }

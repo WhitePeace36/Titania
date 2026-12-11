@@ -87,6 +87,7 @@ typedef struct tt_window {
      * (a system control: the creating API's), then the API that installed the procedure (SetWindowLong(Ptr)A/W).
      * `unicode` stays the class procedure's: builtin controls read text parameters by it */
     bool proc_unicode;
+    bool is_dialog, dlgproc_unicode;     /* dialog window + A/W kind of DWLP_DLGPROC */
     /* layered windows (user32_ext.cpp): lw_state 0 not set up, 1 SetLayeredWindowAttributes (lw_*), 2 UpdateLayeredWindow
      * (ulw_*: constant alpha, colour key, ULW_ flags, per-pixel alpha); wrgn: SetWindowRgn, window coordinates */
     uint8_t lw_state, lw_alpha, lw_flags, ulw_alpha, ulw_flags;
@@ -391,5 +392,6 @@ void tt_window_client_origin(tt_window *w, LONG *x, LONG *y);   /* the client ar
 void tt_window_frame_changed(HWND h);                           /* recompute the non-client area (SWP_FRAMECHANGED) */
 void tt_window_redraw_frame(HWND h);                            /* repaint the non-client area */
 HMENU tt_menu_load(HINSTANCE inst, const WCHAR *name);               /* menu.cpp: LoadMenuW */
+void tt_menu_window_attach(HWND h, HMENU menu);                      /* menu.cpp: locks window menu on creation */
 void tt_menu_window_destroyed(HWND h, HMENU menu);                   /* menu.cpp: frees h's window menu and its menu bar (or NULL) */
 int  tt_menu_bar_height(HWND h, int width);                     /* menu.cpp: height of h's menu bar laid out for width */

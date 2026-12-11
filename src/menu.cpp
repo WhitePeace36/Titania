@@ -696,6 +696,10 @@ static WINAPI BOOL tt_DrawMenuBar(HWND h)
 /* the window menus: created on first use, gone with their window */
 static pthread_mutex_t sys_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<std::pair<HWND, HMENU>> sys;
+void tt_menu_window_attach(HWND h, HMENU hm)
+{
+    if (h && hm) win_menu_set(h, get_menu(hm));
+}
 void tt_menu_window_destroyed(HWND h, HMENU menu)
 {
     if (menu) tt_DestroyMenu(menu);
@@ -1566,7 +1570,7 @@ int tt_menu_bar_height(HWND h, int width)
     tt_window *w = tt_window_get(h);
     if (!w || !w->menu) return 0;
     menu_hold hold;   /* a WM_MEASUREITEM handler may destroy the window and so its menu */
-    menu *m = get_menu(w->menu);
+    menu *m = win_menu_get(h, w->menu);
     return m ? layout_bar(m, h, width) : 0;
 }
 void tt_menu_paint_bar(HWND h, HDC dc, const RECT &r)
@@ -1574,7 +1578,7 @@ void tt_menu_paint_bar(HWND h, HDC dc, const RECT &r)
     gdi(dc).fill(r, sysbrush(COLOR_MENU));
     tt_window *w = tt_window_get(h);
     menu_hold hold;   /* (as above, WM_DRAWITEM too) */
-    menu *m = w ? get_menu(w->menu) : nullptr;
+    menu *m = w ? win_menu_get(h, w->menu) : nullptr;
     if (!m) return;
     layout_bar(m, h, r.right - r.left);
     paint_bar_items(m, h, dc, { r.left, r.top }, cur && cur->barwnd == h ? cur->bar_sel : -1);
@@ -1583,7 +1587,7 @@ void tt_menu_paint_bar(HWND h, HDC dc, const RECT &r)
 void tt_menu_track_bar(HWND h, POINT screen)
 {
     tt_window *w = tt_window_get(h);
-    menu *m = w ? get_menu(w->menu) : nullptr;
+    menu *m = w ? win_menu_get(h, w->menu) : nullptr;
     if (!m || cur) return;
     tracker t; t.owner = h; t.barwnd = h; t.bar = m;
     cur = &t;   /* block recursive tracking during WM_ENTERMENULOOP and draw selection from the start */

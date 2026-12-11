@@ -594,6 +594,7 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
     static const WCHAR empty[1] = { 0 };
     HWND h = CreateWindowExW_(ex, cls, t.title ? t.title : empty, style, x, y, w, hgt, owner, menu, inst, nullptr);
     if (!h) return nullptr;
+    if (tt_window *tw = tt_window_get(h)) { tw->is_dialog = true; tw->dlgproc_unicode = !ansi; }
     {
         dlg_ref old_dr;
         {
@@ -780,6 +781,7 @@ const void *find_template(HINSTANCE inst, LPCWSTR name, bool ansi_name, size_t *
 static LRESULT def_dlg_proc(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
 {
     if (!is_window(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (tt_window *tw = tt_window_get(h); tw && !tw->is_dialog) { tw->is_dialog = true; tw->dlgproc_unicode = !ansi; }
     dlg_ref dr = info(h);
     extern void *tt_dlgproc_raw(HWND h);
     DLGPROC p = (DLGPROC)tt_dlgproc_raw(h);

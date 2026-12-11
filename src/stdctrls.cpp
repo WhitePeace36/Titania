@@ -823,7 +823,6 @@ struct edit : ctl_base {
     bool has_fmt_rect = false;
 };
 
-bool edit_comctl_v6_active() { return comctl_v6_active(); }
 
 void edit_sync_to_hloc(edit *e)
 {
@@ -1235,7 +1234,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if ((e = attach<edit>(h))) {
             e->text = title(h);
             tt_window *w = tt_window_get(h);
-            e->hloc_unicode = (w && w->unicode) || edit_comctl_v6_active();
+            e->hloc_unicode = (w && w->unicode) || comctl_v6_active();
             if (style_of(h) & ES_PASSWORD) e->password = '*';
         }
         return r;

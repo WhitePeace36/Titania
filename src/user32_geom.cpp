@@ -671,32 +671,9 @@ static bool ptr_only_window_index(int idx)
 {
     return idx == GWL_WNDPROC || idx == GWLP_HINSTANCE || idx == GWLP_HWNDPARENT;
 }
-static pthread_mutex_t dlgproc_kind_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<std::pair<HWND, bool>> dlgproc_kinds;
 static inline bool is_dlgproc_idx(const tt_window *w, int idx, size_t size)
 {
-    return idx == (int)sizeof(LRESULT) && size == sizeof(LONG_PTR) && w && w->cls && w->cls->wnd_extra >= 30 /* DLGWINDOWEXTRA */;
-}
-static bool dlgproc_get_kind(HWND h, bool fallback)
-{
-    pthread_mutex_lock(&dlgproc_kind_lock);
-    for (const auto &e : dlgproc_kinds) if (e.first == h) { bool k = e.second; pthread_mutex_unlock(&dlgproc_kind_lock); return k; }
-    pthread_mutex_unlock(&dlgproc_kind_lock);
-    return fallback;
-}
-static void dlgproc_set_kind(HWND h, bool unicode)
-{
-    pthread_mutex_lock(&dlgproc_kind_lock);
-    for (auto &e : dlgproc_kinds) if (e.first == h) { e.second = unicode; pthread_mutex_unlock(&dlgproc_kind_lock); return; }
-    dlgproc_kinds.push_back({ h, unicode });
-    pthread_mutex_unlock(&dlgproc_kind_lock);
-}
-void tt_dlgproc_window_destroyed(HWND h)
-{
-    pthread_mutex_lock(&dlgproc_kind_lock);
-    for (size_t i = 0; i < dlgproc_kinds.size(); i++)
-        if (dlgproc_kinds[i].first == h) { dlgproc_kinds[i] = dlgproc_kinds.back(); dlgproc_kinds.pop_back(); break; }
-    pthread_mutex_unlock(&dlgproc_kind_lock);
+    return w && w->is_dialog && idx == (int)sizeof(LRESULT) && size == sizeof(LONG_PTR) && w->wnd_extra >= 30 /* DLGWINDOWEXTRA */;
 }
 void *tt_dlgproc_raw(HWND h)
 {
@@ -738,7 +715,7 @@ static LONG_PTR get_window_long(HWND h, int idx, size_t size, bool unicode = tru
         if (!extra_ok(w, idx, size)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
         if (is_dlgproc_idx(w, idx, size)) {
             LONG_PTR v; memcpy(&v, w->extra + idx, sizeof v);
-            return v ? (LONG_PTR)proc_for((WNDPROC)v, dlgproc_get_kind(h, w->unicode), unicode) : 0;
+            return v ? (LONG_PTR)proc_for((WNDPROC)v, w->dlgproc_unicode, unicode) : 0;
         }
         if (size == sizeof(LONG)) { LONG v; memcpy(&v, w->extra + idx, sizeof v); return v; }
         LONG_PTR v; memcpy(&v, w->extra + idx, sizeof v);
@@ -879,7 +856,7 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, u
                 tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
             }
             memcpy(w->extra + idx, &p, sizeof p);
-            dlgproc_set_kind(h, k);
+            w->dlgproc_unicode = k;
             break;
         }
         if (size == sizeof(LONG)) { LONG lv = (LONG)v; memcpy(w->extra + idx, &lv, sizeof lv); }
