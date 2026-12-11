@@ -118,6 +118,7 @@ struct installed_ime {
     HINSTANCE mod = nullptr;
     IMEINFO_ info = {};
     bool pinned = false;
+    bool unload_pending = false;
     int in_use = 0;
 };
 pthread_mutex_t imm_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
@@ -944,6 +945,7 @@ struct ime_mod_guard {
                 mod = it->second.mod;
                 info = it->second.info;
                 if (pin) it->second.pinned = true;
+                it->second.unload_pending = false;
                 it->second.in_use++;
                 active = true;
                 return true;
@@ -952,6 +954,7 @@ struct ime_mod_guard {
         }
         auto llw = api<HINSTANCE (WINAPI *)(LPCWSTR)>("kernel32", "LoadLibraryW");
         auto gpa = api<void *(WINAPI *)(HINSTANCE, const char *)>("kernel32", "GetProcAddress");
+        auto fl = api<BOOL (WINAPI *)(HINSTANCE)>("kernel32", "FreeLibrary");
         if (!llw || !gpa) return false;
         HINSTANCE m = llw((LPCWSTR)path.c_str());
         if (!m) return false;
@@ -959,7 +962,7 @@ struct ime_mod_guard {
         WCHAR uic[64] = {};
         auto inquire = (BOOL (WINAPI *)(IMEINFO_ *, WCHAR *, LPCWSTR))gpa(m, "ImeInquire");
         if (inquire && !inquire(&ii, uic, nullptr)) {
-            unload_mod(m);
+            if (fl) fl(m);
             return false;
         }
         HINSTANCE dup = nullptr;
@@ -973,12 +976,14 @@ struct ime_mod_guard {
                 mod = it->second.mod;
                 info = it->second.info;
                 if (pin) it->second.pinned = true;
+                it->second.unload_pending = false;
                 it->second.in_use++;
                 active = true;
             } else {
                 it->second.mod = m;
                 it->second.info = ii;
                 if (pin) it->second.pinned = true;
+                it->second.unload_pending = false;
                 it->second.in_use++;
                 mod = m;
                 info = ii;
@@ -1005,9 +1010,11 @@ struct ime_mod_guard {
             auto it = installed_imes.find(kl);
             if (it != installed_imes.end()) {
                 if (it->second.in_use > 0) it->second.in_use--;
-                if (it->second.in_use == 0 && !it->second.pinned && (it->second.info.fdwProperty & 1u /* IME_PROP_END_UNLOAD */)) {
+                if (it->second.in_use == 0 && it->second.mod &&
+                    (it->second.unload_pending || (!it->second.pinned && (it->second.info.fdwProperty & 1u /* IME_PROP_END_UNLOAD */)))) {
                     to_free = it->second.mod;
                     it->second.mod = nullptr;
+                    it->second.unload_pending = false;
                 }
             }
         }
@@ -1208,8 +1215,16 @@ static BOOL call_ime_reg_word(void *hkl, const void *reading, DWORD style, const
     if (wide == ime_u) return fn(reading, style, word);
     if (wide && !ime_u) {
         std::string r_a, w_a;
-        if (reading) r_a = to_acp(std::u16string((const char16_t *)reading));
-        if (word) w_a = to_acp(std::u16string((const char16_t *)word));
+        if (reading) {
+            size_t n = 0;
+            if (!tt_safe_wcsnlen((const WCHAR *)reading, 65536, &n)) return FALSE;
+            r_a = to_acp(std::u16string((const char16_t *)reading, n));
+        }
+        if (word) {
+            size_t n = 0;
+            if (!tt_safe_wcsnlen((const WCHAR *)word, 65536, &n)) return FALSE;
+            w_a = to_acp(std::u16string((const char16_t *)word, n));
+        }
         return fn(reading ? r_a.c_str() : nullptr, style, word ? w_a.c_str() : nullptr);
     }
     std::u16string r_w, w_w;
@@ -1751,9 +1766,14 @@ static WINAPI BOOL tt_ImmFreeLayout(void *hkl)
         auto it = installed_imes.find(kl);
         if (it != installed_imes.end()) {
             it->second.pinned = false;
-            if (it->second.in_use == 0 && it->second.mod) {
-                to_free = it->second.mod;
-                it->second.mod = nullptr;
+            if (it->second.mod) {
+                if (it->second.in_use == 0) {
+                    to_free = it->second.mod;
+                    it->second.mod = nullptr;
+                    it->second.unload_pending = false;
+                } else {
+                    it->second.unload_pending = true;
+                }
             }
         }
     }
@@ -1762,8 +1782,16 @@ static WINAPI BOOL tt_ImmFreeLayout(void *hkl)
 }
 static WINAPI BOOL tt_ImmLoadIME(void *hkl)
 {
-    ime_mod_guard g;
-    if (g.acquire(hkl, true)) return TRUE;
+    DWORD kl = (DWORD)(uintptr_t)hkl;
+    bool is_installed = false;
+    {
+        tt::ScopedLock l(imm_lock);
+        is_installed = installed_imes.count(kl) != 0;
+    }
+    if (is_installed) {
+        ime_mod_guard g;
+        return g.acquire(hkl, true) ? TRUE : FALSE;
+    }
     return tt_ImmIsIME(hkl);
 }
 

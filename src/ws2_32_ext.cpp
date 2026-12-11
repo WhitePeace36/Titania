@@ -346,19 +346,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         return keep_fail(WSAEINVAL);   /* an unknown GUID: the count and the OVERLAPPED untouched */
     }
     case 0x48000022: case 0x4800001B: case 0x4800001C: case 0x4800001D:   /* SIO_BASE_HANDLE, SIO_BSP_HANDLE(_SELECT/_POLL) */
-        if (code == 0x48000022 && ov) {
-            *ret = ret_in;
-            if (cb) {
-                ov->InternalHigh = 0; __atomic_store_n(&ov->Internal, (ULONG_PTR)0xC00000BBU, __ATOMIC_SEQ_CST);
-                tt_ov_wake_if_needed(ov);
-                apc_args *a = (apc_args *)malloc(sizeof *a);
-                if (a) { *a = { (ws_cb)cb, 10045 /* WSAEOPNOTSUPP */, 0, ov }; tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a); }
-            } else {
-                tt_overlapped_complete(r.o.get(), ov, 0xC00000BBU /* STATUS_NOT_SUPPORTED */, 0, false);
-            }
-            set_wsa(WSA_IO_PENDING);
-            return SOCKET_ERROR;
-        }
+        if (code == 0x48000022 && ov) break;
         if (!out || outl < sizeof(SOCKET)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         *(SOCKET *)out = h; return done(sizeof(SOCKET));
     case 0x98000004: {   /* SIO_KEEPALIVE_VALS: { onoff, keepalivetime ms, keepaliveinterval ms } */
@@ -695,11 +683,11 @@ static WINAPI int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
         }
         if (fire) post_events(s, fire);
     }
-    if (e && (mask & WS_FD_WRITE) && !(s->recorded & WS_FD_WRITE) && (s->enabled & WS_FD_WRITE)) {
+    if (e && !s->dead && (mask & WS_FD_WRITE) && !(s->recorded & WS_FD_WRITE) && (s->enabled & WS_FD_WRITE)) {
         if ((s->type == SOCK_STREAM && s->state == ST_CONNECTED) ||
             (s->type != SOCK_STREAM && s->state != ST_LISTENING && s->state != ST_CONNECTING)) {
             pollfd pf = { r.fd, POLLOUT, 0 };
-            if (poll(&pf, 1, 0) > 0 && (pf.revents & POLLOUT)) {
+            if (poll(&pf, 1, 0) > 0 && (pf.revents & POLLOUT) && !(pf.revents & POLLERR)) {
                 s->errs[1] = 0;
                 post_events(s, WS_FD_WRITE);
             }

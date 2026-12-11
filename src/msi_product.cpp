@@ -1323,7 +1323,9 @@ static int feature_state(const ustr &product, const ustr &feature)
         ustr dummy;
         bool has_pkg = reg_get_str(userdata_root(), props_key(m, sq), u"LocalPackage", dummy) ||
                        (!m && reg_get_str(userdata_root(), props_key(m, sq), u"ManagedLocalPackage", dummy));
-        if (has_pkg && reg_get_str(root_of(m), features_key(m) + sq, feature, v)) return IS_LOCAL;
+        if (has_pkg && (reg_get_str(root_of(m), features_key(m) + sq, feature, v) ||
+                        (!m && reg_get_str(userdata_root(), managed_features_key() + sq, feature, v))))
+            return IS_LOCAL;
     }
     for (bool mm : { false, true }) {
         ustr udf;
@@ -2725,6 +2727,9 @@ static UINT enum_patches(const ustr &code, DWORD idx, ustr &patch, ustr &transfo
         else if (reg_key_exists(reg_root(2), managed_products_key() + sq)) { known = true; m = false; proot = reg_root(2); pbase = managed_products_key() + sq; }
         else if (reg_key_exists(reg_root(2), products_key(true) + sq)) { known = true; m = true; proot = reg_root(2); pbase = products_key(true) + sq; }
         else return E_UNKNOWN_PRODUCT;
+    } else if (!m && !reg_key_exists(proot, pbase) && reg_key_exists(reg_root(2), managed_products_key() + sq)) {
+        proot = reg_root(2);
+        pbase = managed_products_key() + sq;
     }
     std::vector<ustr> list;
     read_patches_multi_sz(proot, pbase + u"\\Patches", list);

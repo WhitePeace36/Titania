@@ -4934,7 +4934,7 @@ static void test_msi_p2_3_apis(const char *pkg)
 
         /* Install product so registration/enum/usage/user-info APIs see live product */
         MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
-        CHECKR(MsiInstallProductA(pkg, "USERNAME=Alice COMPANYNAME=TitaniaCorp"), 0);
+        CHECKR(MsiInstallProductA(pkg, "USERNAME=Alice COMPANYNAME=TitaniaCorp ProductID=12345"), 0);
 
         char cbuf[39] = {};
         int found_comp = 0;
@@ -5008,12 +5008,12 @@ static void test_msi_p2_3_apis(const char *pkg)
         CHECK(MsiGetUserInfoA(PRODUCT, ubuf, &ul, obuf, &ol, sbuf2, &sl2) == USERINFOSTATE_PRESENT);
         CHECK(!strcmp(ubuf, "Alice") && !strcmp(obuf, "TitaniaCorp"));
         CHECK(MsiGetUserInfoA(NULL, ubuf, &ul, NULL, NULL, NULL, NULL) == USERINFOSTATE_INVALIDARG);
-        /* Round 2 (M2): short-circuit avoidance — all len pointers updated on MOREDATA */
+        /* Windows short-circuits MsiGetUserInfoA on first MOREDATA buffer, leaving later len untouched */
         {
             char tiny1[2] = {}, tiny2[2] = {};
             DWORD l1 = sizeof tiny1, l2 = sizeof tiny2;
             CHECK(MsiGetUserInfoA(PRODUCT, tiny1, &l1, tiny2, &l2, NULL, NULL) == USERINFOSTATE_MOREDATA);
-            CHECK(l1 == strlen("Alice") && l2 == strlen("TitaniaCorp"));
+            CHECK(l1 == strlen("Alice") && l2 == sizeof tiny2);
         }
         CHECKR(MsiCollectUserInfoA(PRODUCT), 0);
 

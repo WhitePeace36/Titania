@@ -460,7 +460,7 @@ static void test_user32_and_imm_stubs(void)
 
     /* IMM32 (5 stubs) */
     BOOL  (WINAPI *pAct)(void *) = (void *)GetProcAddress(imm, "ImmActivateLayout");
-    BOOL  (WINAPI *pFree)(DWORD) = (void *)GetProcAddress(imm, "ImmFreeLayout");
+    BOOL  (WINAPI *pFree)(void *) = (void *)GetProcAddress(imm, "ImmFreeLayout");
     DWORD (WINAPI *pConvW)(void *, void *, LPCWSTR, void *, DWORD, UINT) = (void *)GetProcAddress(imm, "ImmGetConversionListW");
     DWORD (WINAPI *pConvA)(void *, void *, LPCSTR, void *, DWORD, UINT) = (void *)GetProcAddress(imm, "ImmGetConversionListA");
     BOOL  (WINAPI *pTrans)(HWND, UINT, WPARAM, LPARAM) = (void *)GetProcAddress(imm, "ImmTranslateMessage");
@@ -468,7 +468,7 @@ static void test_user32_and_imm_stubs(void)
     BOOL  (WINAPI *pDestCtx)(void *) = (void *)GetProcAddress(imm, "ImmDestroyContext");
 
     CHECK(pAct((void *)(ULONG_PTR)0x04090409u) == TRUE && pAct(NULL) == FALSE, "ImmActivateLayout");
-    CHECK(pFree(0) == TRUE && pFree(0xFFFF0000u) == FALSE, "ImmFreeLayout");
+    CHECK(pFree(NULL) == TRUE && pFree((void *)(ULONG_PTR)0x04090409u) == TRUE, "ImmFreeLayout");
     void *himc = pCreateCtx();
     CHECK(himc != NULL, "ImmCreateContext");
     if (himc) {
