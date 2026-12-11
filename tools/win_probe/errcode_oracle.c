@@ -16841,8 +16841,8 @@ static void probe_pass9_com_seh(void)
             PROBE_BEGIN("p9.ldr.dlldir.remove_valid");
                 _ret = ck ? (uint64_t)pRemDD(ck) : 99;
             PROBE_END();
-            PROBE_BEGIN("p9.ldr.dlldir.remove_double");
-                _ret = ck ? (uint64_t)pRemDD(ck) : 99;
+            PROBE_BEGIN("p9.ldr.dlldir.remove_null");
+                _ret = (uint64_t)pRemDD(NULL);
             PROBE_END();
             PROBE_BEGIN("p9.ldr.dlldir.add_relative");
                 PVOID b = pAddDD(L"relative\\dir");
@@ -17115,7 +17115,7 @@ static void probe_pass9_com_seh(void)
         fn_RemVCH pRV = (fn_RemVCH)gpa("kernel32.dll", "RemoveVectoredContinueHandler");
         PVOID h = (pAV && pRV) ? pAV(1, (PVECTORED_EXCEPTION_HANDLER)(void *)(uintptr_t)p9_wndproc) : NULL;
         ULONG r1 = h ? pRV(h) : 0;
-        ULONG r2 = h ? pRV(h) : 99;
+        ULONG r2 = pRV ? pRV(NULL) : 99;
         _ret = (h != NULL && r1 != 0 && r2 == 0) ? 1 : 0;
     PROBE_END();
 }
@@ -19372,10 +19372,11 @@ static void probe_pass9_deep_matrices(void)
         }
         if (pCBC) {
             PROBE_BEGIN("p9.com.deep.createbindctx");
-                void *bc = NULL;
+                void *bc = NULL, *bc2 = NULL;
                 HRESULT h1 = pCBC(0, &bc);
-                HRESULT h2 = pCBC(1, &bc); /* reserved != 0 -> E_INVALIDARG */
+                HRESULT h2 = pCBC(1, &bc2); /* reserved != 0 -> E_INVALIDARG */
                 if (bc) ((fn_Rel)(*(void ***)bc)[2])(bc);
+                if (bc2) ((fn_Rel)(*(void ***)bc2)[2])(bc2);
                 _ret = (uint32_t)h1;
                 snprintf(_extra, sizeof(_extra), "bad=0x%lx", (unsigned long)(uint32_t)h2);
             PROBE_END();
