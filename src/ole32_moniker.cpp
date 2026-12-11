@@ -418,6 +418,47 @@ public:
         if (bc) bc->Release();
         return eq ? S_OK : S_FALSE;
     }
+    /* the longest common run of path components ("C:", "\", "dir", ...), compared case-insensitively;
+     * any other kind of moniker goes through the generic MonikerCommonPrefixWith */
+    HRESULT WINAPI CommonPrefixWith(IMoniker *other, IMoniker **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (!other) return E_INVALIDARG;
+        FileMoniker *o = ours<FileMoniker>(other);
+        if (!o) return api<HRESULT (WINAPI *)(IMoniker *, IMoniker *, IMoniker **)>("ole32", "MonikerCommonPrefixWith")(static_cast<IMoniker *>(this), other, out);
+        if (IsEqual(other) == S_OK) { AddRef(); *out = static_cast<IMoniker *>(this); return MK_S_US; }
+        auto split = [](const ustr &p) {
+            std::vector<ustr> v;
+            for (size_t i = 0; i < p.size();) {
+                if (p[i] == u'\\') { v.push_back(u"\\"); i++; continue; }
+                size_t j = p.find(u'\\', i);
+                if (j == ustr::npos) j = p.size();
+                v.push_back(p.substr(i, j - i));
+                i = j;
+            }
+            return v;
+        };
+        std::vector<ustr> a = split(display()), b = split(o->display());
+        size_t k = 0;
+        while (k < a.size() && k < b.size() && ieq(a[k], b[k])) k++;
+        if (!k) return MK_E_NOPREFIX;
+        if (k == a.size()) { AddRef(); *out = static_cast<IMoniker *>(this); return MK_S_ME; }
+        if (k == b.size()) { other->AddRef(); *out = other; return MK_S_HIM; }
+        ustr common;
+        for (size_t i = 0; i < k; i++) common += a[i];
+        bool all_bs = !common.empty();
+        for (char16_t ch : common) if (ch != u'\\') { all_bs = false; break; }
+        if (all_bs && common.size() >= 2) return MK_E_NOPREFIX;
+        if (common.size() > 1 && common.back() == u'\\') {
+            size_t n = common.size();
+            bool keep = (n == 3 && common[1] == u':') ||
+                        (n >= 3 && common[n - 2] == u'.' && common[n - 3] == u'.' &&
+                         (n == 3 || common[n - 4] == u'\\'));
+            if (!keep) common.pop_back();
+        }
+        return api<HRESULT (WINAPI *)(const WCHAR *, IMoniker **)>("ole32", "CreateFileMoniker")((const WCHAR *)common.c_str(), out);
+    }
     ustr display() const
     {
         ustr d;

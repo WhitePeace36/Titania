@@ -596,24 +596,52 @@ struct Stream final : IStream_ {
     uint64_t size() { tt::ScopedLock l(mb->m); return mb->len(); }
     HRESULT WINAPI Seek(int64_t off, DWORD origin, uint64_t *newpos) override
     {
+        bool is_hg;
+        { tt::ScopedLock l(mb->m); is_hg = mb->hg != NULL; }
+        if (is_hg) {
+            /* HGLOBAL streams are 32-bit: the high parts are ignored and a backward move past the
+             * start fails with the position unchanged (Windows; Wine's hglobalstream.c tests) */
+            HRESULT hr = (HRESULT)0x80030019;   /* STG_E_SEEKERROR */
+            if (origin <= 2) {
+                uint32_t p = origin == 0 ? 0u : origin == 1 ? (uint32_t)pos : (uint32_t)size();
+                uint32_t mv = (uint32_t)off;
+                p += mv;
+                if (!(mv >= 0x80000000u && p >= mv)) { pos = p; hr = S_OK; }
+            }
+            if (newpos) *newpos = pos;
+            return hr;
+        }
         int64_t base = origin == 0 ? 0 : origin == 1 ? (int64_t)pos : origin == 2 ? (int64_t)size() : -1;
         if (base < 0 || base + off < 0) return (HRESULT)0x80030019;   /* STG_E_SEEKERROR */
         pos = (uint64_t)(base + off);
         /* SHCreateMemStream positions are 32-bit: the high part is cut off (Windows; a 32-bit caller's
          * "-sizeof(x)" offset arrives as +4G-n and must land n bytes back; bug: it seeked 4 GB ahead) */
-        bool is_hg;
-        { tt::ScopedLock l(mb->m); is_hg = mb->hg != NULL; }
-        if (!is_hg) pos = (uint32_t)pos;
+        pos = (uint32_t)pos;
         if (newpos) *newpos = pos;
         return S_OK;
     }
-    HRESULT WINAPI SetSize(uint64_t n) override { tt::ScopedLock l(mb->m); return mb->resize(n) ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI SetSize(uint64_t n) override
+    {
+        tt::ScopedLock l(mb->m);
+        if (mb->hg) n = (uint32_t)n;   /* HGLOBAL streams ignore HighPart (Windows) */
+        return mb->resize(n) ? S_OK : E_OUTOFMEMORY;
+    }
     HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t n, uint64_t *rd, uint64_t *wr) override
     {
-        uint64_t total = 0; BYTE buf[65536];
-        while (total < n) { ULONG want = (ULONG)(n - total < sizeof buf ? n - total : sizeof buf), got = 0, put_ = 0; Read(buf, want, &got); if (!got) break; dst->Write(buf, got, &put_); total += got; if (put_ < got) break; }
-        if (rd) *rd = total; if (wr) *wr = total;
-        return S_OK;
+        if (!dst) return (HRESULT)0x80030009; /* STG_E_INVALIDPOINTER */
+        uint64_t total = 0, written = 0; BYTE buf[65536];
+        HRESULT hr = S_OK;
+        while (total < n) {
+            ULONG want = (ULONG)(n - total < sizeof buf ? n - total : sizeof buf), got = 0, put_ = 0;
+            Read(buf, want, &got);
+            if (!got) break;
+            hr = dst->Write(buf, got, &put_);
+            total += got;
+            written += put_;
+            if (hr < 0 || got < want) break;
+        }
+        if (rd) *rd = total; if (wr) *wr = written;
+        return hr < 0 ? hr : S_OK;
     }
     HRESULT WINAPI Commit(DWORD) override { return S_OK; }
     HRESULT WINAPI Revert() override { return S_OK; }

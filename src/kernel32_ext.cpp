@@ -3135,6 +3135,10 @@ static WINAPI DWORD tt_DsRoleGetPrimaryDomainInformation(const WCHAR *server, in
     (void)server;
     if (!buf) return ERROR_INVALID_PARAMETER;
     *buf = NULL;
+    if (level == 2 || level == 3) {   /* DsRoleUpgradeStatus { OperationState, PreviousServerState } / DsRoleOperationState { OperationState }: idle, no upgrade */
+        *buf = (BYTE *)tt_heap_alloc(8, true);
+        return *buf ? 0 : ERROR_NOT_ENOUGH_MEMORY;
+    }
     if (level != 1) return ERROR_INVALID_PARAMETER;
     static const char16_t wg[] = u"WORKGROUP";
     BYTE *b = (BYTE *)tt_heap_alloc(48 + sizeof wg, true);

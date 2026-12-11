@@ -1169,11 +1169,8 @@ public:
             if (n.empty() || n[0] != 5 || name_fmtid(n, &g) < 0) continue;
             IPropertyStorage_ *ps = nullptr;
             STATPROPSETSTG_ s = {};
-            bool user = false;
             if (Open(&g, STGM_READ | STGM_SHARE_EXCLUSIVE, &ps) >= 0 && ps) {
                 ps->Stat(&s);
-                PropStg *p = static_cast<PropStg *>(ps);
-                for (auto &o : p->others) if (o.fmtid == FMTID_UserDefinedProperties_) user = true;
                 ps->Release();
             } else {
                 s.fmtid = g;
@@ -1182,8 +1179,7 @@ public:
                 s.ctime = st.ctime;
                 s.atime = st.atime;
             }
-            items->push_back(s);
-            if (g == FMTID_DocSummaryInformation_ && user) { s.fmtid = FMTID_UserDefinedProperties_; items->push_back(s); }
+            items->push_back(s);   /* the user-defined section rides in the document summary stream: Windows lists only the stream */
         }
         e->Release();
         SetEnum *se = new (std::nothrow) SetEnum();

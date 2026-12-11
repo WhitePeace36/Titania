@@ -68,6 +68,14 @@ std::vector<reg_class> classes;
 DWORD next_cookie;
 bool local_suspended;                                       /* CoSuspendClassObjects */
 
+void disconnect_and_release(tt::IUnknown *o)
+{
+    /* Windows disconnects the class object (CoDisconnectObject: a custom marshaler gets
+     * IMarshal::DisconnectObject) before its registration reference goes */
+    typedef HRESULT (WINAPI *disc_t)(tt::IUnknown *, DWORD);
+    if (auto disc = (disc_t)tt_builtin_lookup("ole32", "CoDisconnectObject")) disc(o, 0);
+    o->Release();
+}
 /* unpin a reg_class by cookie after unlocked AddRef(); classes_lock must NOT be held */
 void unpin_class(DWORD cookie)
 {
@@ -82,7 +90,7 @@ void unpin_class(DWORD cookie)
         break;
     }
     pthread_mutex_unlock(&classes_lock);
-    if (drop) drop->Release();
+    if (drop) disconnect_and_release(drop);
 }
 /* a registered class object visible to apartment `apt` for `ctx`, referenced outside classes_lock */
 tt::IUnknown *find_registered(const GUID &clsid, DWORD ctx, long apt)
@@ -208,7 +216,7 @@ static WINAPI HRESULT tt_CoRevokeClassObject(DWORD cookie)
         bool unpublish = local && !local_registered_locked(g);
         pthread_mutex_unlock(&classes_lock);
         if (unpublish) orpc::publish_class(g, false);
-        if (o) o->Release();
+        if (o) disconnect_and_release(o);
         return S_OK;
     }
     pthread_mutex_unlock(&classes_lock);

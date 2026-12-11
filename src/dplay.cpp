@@ -249,7 +249,7 @@ static std::string url_escape(const std::string &s)
 {
     std::string out;
     for (unsigned char c : s) {
-        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '{' || c == '}' || c == ':')
+        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == ':')
             out.push_back((char)c);
         else {
             char h[4];
@@ -338,12 +338,17 @@ static HRESULT dp8addr_add_comp_locked(DP8AddressObj *o, const std::string &name
     if (name.empty() || !data || sz == 0) return E_INVALIDARG;
     std::vector<BYTE> buf;
     if (type == DPNA_DATATYPE_STRING_) {
+        /* exactly one NUL-terminated string (Windows: DPNERR_INVALIDPARAM otherwise, nothing changes) */
         if ((sz & 1u) != 0 || sz < 2) return E_INVALIDARG;
+        const WCHAR *w = (const WCHAR *)data;
+        size_t n = 0;
+        while (n < sz / 2 && w[n]) n++;
+        if ((n + 1) * 2 != sz) return E_INVALIDARG;
         buf.assign((const BYTE *)data, (const BYTE *)data + sz);
-        /* Ensure NUL termination */
-        if (buf[sz - 2] != 0 || buf[sz - 1] != 0) { buf.push_back(0); buf.push_back(0); }
     } else if (type == DPNA_DATATYPE_STRING_ANSI_) {
-        std::string a((const char *)data, strnlen((const char *)data, sz));
+        size_t n = strnlen((const char *)data, sz);
+        if (n + 1 != sz) return E_INVALIDARG;
+        std::string a((const char *)data, n);
         auto wv = utf8_to_wvec(a);
         buf.resize(wv.size() * sizeof(WCHAR));
         memcpy(buf.data(), wv.data(), buf.size());
@@ -388,7 +393,7 @@ static std::string dp8addr_build_url_locked(const DP8AddressObj *o)
         } else if (c.type == DPNA_DATATYPE_GUID_ && c.data.size() == sizeof(GUID)) {
             GUID g = {};
             memcpy(&g, c.data.data(), sizeof(GUID));
-            url += format_guid(g);
+            url += url_escape(format_guid(g));
         } else if (c.type == DPNA_DATATYPE_STRING_ && c.data.size() >= 2) {
             std::string s;
             size_t wc = c.data.size() / 2;
@@ -551,6 +556,7 @@ static HRESULT WINAPI dp8addr_Clear(DP8AddressObj *self)
 static HRESULT WINAPI dp8addr_GetURLW(DP8AddressObj *self, WCHAR *buf, DWORD *pNumChars)
 {
     if (!pNumChars || !tt_mem_writable(pNumChars, sizeof(DWORD))) return E_POINTER;
+    if (!buf && *pNumChars) return E_POINTER;
     std::string url;
     { std::lock_guard<std::mutex> l(self->mtx); url = dp8addr_build_url_locked(self); }
     auto wv = utf8_to_wvec(url);
@@ -565,6 +571,7 @@ static HRESULT WINAPI dp8addr_GetURLW(DP8AddressObj *self, WCHAR *buf, DWORD *pN
 static HRESULT WINAPI dp8addr_GetURLA(DP8AddressObj *self, char *buf, DWORD *pNumChars)
 {
     if (!pNumChars || !tt_mem_writable(pNumChars, sizeof(DWORD))) return E_POINTER;
+    if (!buf && *pNumChars) return E_POINTER;
     std::string url;
     { std::lock_guard<std::mutex> l(self->mtx); url = dp8addr_build_url_locked(self); }
     DWORD need = (DWORD)url.size() + 1u;
@@ -623,6 +630,7 @@ static HRESULT WINAPI dp8addr_GetComponentByName(DP8AddressObj *self, const WCHA
 {
     if (!pSize || !pType || !tt_mem_writable(pSize, sizeof(DWORD)) || !tt_mem_writable(pType, sizeof(DWORD)))
         return E_POINTER;
+    if (!buf && *pSize) return E_POINTER;
     std::string name;
     if (!read_safe_wstr(wname, 256, name)) return E_POINTER;
     std::lock_guard<std::mutex> l(self->mtx);
@@ -645,6 +653,7 @@ static HRESULT WINAPI dp8addr_GetComponentByIndex(DP8AddressObj *self, DWORD idx
         !tt_mem_writable(pNameLen, sizeof(DWORD)) || !tt_mem_writable(pBufSz, sizeof(DWORD)) ||
         !tt_mem_writable(pType, sizeof(DWORD)))
         return E_POINTER;
+    if ((!wname && *pNameLen) || (!buf && *pBufSz)) return E_POINTER;
     std::lock_guard<std::mutex> l(self->mtx);
     if (idx >= self->comps.size()) return DPNERR_DOESNOTEXIST_;
     const auto &c = self->comps[idx];

@@ -2399,10 +2399,10 @@ public:
         HRESULT hr;
         if (cf_) hr = cf_->CreateInstance(nullptr, IID_IUnknown_e, (void **)&d);
         else {
+            /* the default handler runs its object as a local server only (Windows: an in-process
+             * registration alone gives REGDB_E_CLASSNOTREG) */
             auto cci = api<HRESULT (WINAPI *)(const GUID *, void *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
             hr = cci(&clsid_, nullptr, 4 /* CLSCTX_LOCAL_SERVER */, &IID_IUnknown_e, (void **)&d);
-            if (hr == (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */)
-                hr = cci(&clsid_, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IUnknown_e, (void **)&d);
         }
         if (hr < 0 || !d) return hr < 0 ? hr : E_FAIL;
         UnkBox *nb = new (std::nothrow) UnkBox{ 1, d };
@@ -3134,17 +3134,59 @@ static HRESULT make_objref_moniker_cls(const GUID &iid, void **out)
 }
 TT_COM_CLASS(class_moniker, CLSID_ClassMoniker_, make_class_moniker_cls)
 TT_COM_CLASS(objref_moniker, CLSID_ObjrefMoniker_, make_objref_moniker_cls)
+/* MonikerCommonPrefixWith: the generic composite prefix walk (Windows; Wine's moniker.c tests). Two atomic
+ * monikers have no generic prefix; when the first components already differ, a single atomic side asks
+ * that component for its own prefix, two composites have none (S_OK, NULL). */
+static void moniker_components(IMoniker *m, std::vector<IMoniker *> &v)
+{
+    IEnumMoniker *e = nullptr;
+    if (m->Enum(TRUE, &e) >= 0 && e) {
+        IMoniker *c = nullptr;
+        while (e->Next(1, &c, nullptr) == S_OK && c) { v.push_back(c); c = nullptr; }
+        e->Release();
+    }
+    if (v.empty()) { m->AddRef(); v.push_back(m); }
+}
 static WINAPI HRESULT tt_MonikerCommonPrefixWith(IMoniker *a, IMoniker *b, IMoniker **out)
 {
     if (!out) return E_POINTER;
     *out = nullptr;
-    if (!a || !b) return E_INVALIDARG;
-    if (a->IsEqual(b) == S_OK) {
-        a->AddRef();
-        *out = a;
-        return MK_S_US_;
+    if (!a || !b) return MK_E_NOPREFIX_;
+    std::vector<IMoniker *> ca, cb;
+    moniker_components(a, ca);
+    moniker_components(b, cb);
+    size_t k = 0;
+    while (k < ca.size() && k < cb.size() && ca[k]->IsEqual(cb[k]) == S_OK) k++;
+    HRESULT hr = S_OK;
+    if (ca.size() == 1 && cb.size() == 1) hr = MK_E_NOPREFIX_;
+    else if (!k) {
+        if (ca.size() == 1 || cb.size() == 1) {
+            hr = ca[0]->CommonPrefixWith(cb[0], out);
+            if (hr == MK_S_ME_ && ca.size() > 1) hr = S_OK;
+            else if (hr == MK_S_HIM_ && cb.size() > 1) hr = S_OK;
+            else if (hr == MK_S_US_) hr = (ca.size() == 1) ? MK_S_ME_ : MK_S_HIM_;
+        }
     }
-    return a->CommonPrefixWith(b, out);
+    else if (k == ca.size() && k == cb.size()) hr = MK_S_US_;
+    else if (k == ca.size()) { a->AddRef(); *out = a; hr = MK_S_ME_; }
+    else if (k == cb.size()) { b->AddRef(); *out = b; hr = MK_S_HIM_; }
+    if (hr >= 0 && k && !*out) {   /* a new composite of the k shared components */
+        typedef HRESULT (WINAPI *cgc_t)(IMoniker *, IMoniker *, IMoniker **);
+        cgc_t cgc = api<cgc_t>("ole32", "CreateGenericComposite");
+        IMoniker *acc = ca[0];
+        acc->AddRef();
+        for (size_t i = 1; i < k && acc; i++) {
+            IMoniker *next = nullptr;
+            if (!cgc || cgc(acc, ca[i], &next) < 0) next = nullptr;
+            acc->Release();
+            acc = next;
+        }
+        if (!acc) hr = E_OUTOFMEMORY;
+        *out = acc;
+    }
+    for (IMoniker *m : ca) m->Release();
+    for (IMoniker *m : cb) m->Release();
+    return hr;
 }
 
 /* ================================================================== DataCache / DefaultHandler / OLE Creation / Drawing / Icons */
