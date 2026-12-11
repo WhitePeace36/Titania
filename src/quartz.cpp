@@ -666,7 +666,7 @@ public:
     bool pin_major(IPin_ *p, GUID *major)
     {
         AM_MEDIA_TYPE mt = {};
-        if (p->ConnectionMediaType(&mt) >= 0) { *major = mt.majortype; mt_free(&mt); return true; }
+        if (is_connected(p) && p->ConnectionMediaType(&mt) >= 0) { *major = mt.majortype; mt_free(&mt); return true; }
         IEnumMediaTypes_ *e = nullptr;
         bool ok = false;
         if (p->EnumMediaTypes(&e) >= 0 && e) {
@@ -734,52 +734,63 @@ public:
     {
         if (!out || !in) return E_POINTER;
         IBaseFilter_ *f = nullptr;
+        IEnumMediaTypes_ *em = nullptr;
         HRESULT res = VFW_E_CANNOT_CONNECT;
         {
             tt::ScopedLock l(lock_);
-            if (state_ != State_Stopped) return VFW_E_NOT_STOPPED;
-            PIN_DIRECTION d;
-            if (out->QueryDirection(&d) < 0 || d != PINDIR_OUTPUT || in->QueryDirection(&d) < 0 || d != PINDIR_INPUT) return VFW_E_INVALID_DIRECTION;
-            if (is_connected(out) || is_connected(in)) return VFW_E_ALREADY_CONNECTED;
-            if (out->Connect(in, nullptr) >= 0) { __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE); return S_OK; }
-            /* try intermediate filters already in the graph before creating a splitter */
-            IBaseFilter_ *fo = pin_filter(out), *fi = pin_filter(in);
-            for (size_t idx = 0; idx < filters_.size(); idx++) {
-                IBaseFilter_ *mid = filters_[idx].f;
-                if (!mid || mid == fo || mid == fi) continue;
-                std::vector<IPin_ *> ins = filter_pins(mid, PINDIR_INPUT);
-                for (auto *ip : ins) {
-                    if (is_connected(ip)) continue;
-                    if (out->Connect(ip, nullptr) < 0) continue;
-                    std::vector<IPin_ *> outs = filter_pins(mid, PINDIR_OUTPUT);
-                    for (auto *op : outs) {
-                        if (!is_connected(op) && op->Connect(in, nullptr) >= 0) {
-                            release_all(outs);
-                            release_all(ins);
-                            __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE);
-                            return S_OK;
+            do {
+                if (state_ != State_Stopped) { res = VFW_E_NOT_STOPPED; break; }
+                PIN_DIRECTION d;
+                if (out->QueryDirection(&d) < 0 || d != PINDIR_OUTPUT || in->QueryDirection(&d) < 0 || d != PINDIR_INPUT) { res = VFW_E_INVALID_DIRECTION; break; }
+                if (is_connected(out) || is_connected(in)) { res = VFW_E_ALREADY_CONNECTED; break; }
+                HRESULT dhr = out->Connect(in, nullptr);
+                if (dhr >= 0) { __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE); res = dhr; break; }
+                if (dhr == VFW_E_NOT_CONNECTED || dhr == VFW_E_NO_AUDIO_HARDWARE) { res = dhr; break; }
+                HRESULT ehr = out->EnumMediaTypes(&em);
+                if (ehr < 0) { res = ehr; break; }
+                /* try intermediate filters already in the graph (LIFO enumeration order) before creating a splitter */
+                IBaseFilter_ *fo = pin_filter(out), *fi = pin_filter(in);
+                bool linked = false;
+                for (size_t idx = filters_.size(); idx-- > 0 && !linked; ) {
+                    IBaseFilter_ *mid = filters_[idx].f;
+                    if (!mid || mid == fo || mid == fi) continue;
+                    std::vector<IPin_ *> ins = filter_pins(mid, PINDIR_INPUT);
+                    for (auto *ip : ins) {
+                        if (is_connected(ip)) continue;
+                        if (out->Connect(ip, nullptr) < 0) continue;
+                        std::vector<IPin_ *> outs = filter_pins(mid, PINDIR_OUTPUT);
+                        for (auto *op : outs) {
+                            if (!is_connected(op) && op->Connect(in, nullptr) >= 0) {
+                                __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE);
+                                res = S_OK;
+                                linked = true;
+                                break;
+                            }
                         }
+                        release_all(outs);
+                        if (linked) break;
+                        out->Disconnect();
+                        ip->Disconnect();
                     }
-                    release_all(outs);
-                    out->Disconnect();
-                    ip->Disconnect();
+                    release_all(ins);
                 }
-                release_all(ins);
-            }
-            /* through the splitter/decoder */
-            if (add_new(create_ffmpeg_splitter, DSW("Splitter"), &f) < 0) return VFW_E_CANNOT_CONNECT;
-            if (connect_to_filter(out, f, nullptr) >= 0) {
-                std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
-                for (auto *o : outs)
-                    if (o->Connect(in, nullptr) >= 0) { res = S_OK; break; }
-                release_all(outs);
-            }
-            if (res < 0) {
-                disconnect_all(f);
-                remove_new(f);
-                f = nullptr;
-            }
+                if (linked) break;
+                /* through the splitter/decoder */
+                if (add_new(create_ffmpeg_splitter, DSW("Splitter"), &f) < 0) { res = VFW_E_CANNOT_CONNECT; break; }
+                if (connect_to_filter(out, f, nullptr) >= 0) {
+                    std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
+                    for (auto *o : outs)
+                        if (o->Connect(in, nullptr) >= 0) { res = S_OK; break; }
+                    release_all(outs);
+                }
+                if (res < 0) {
+                    disconnect_all(f);
+                    remove_new(f);
+                    f = nullptr;
+                }
+            } while (0);
         }
+        if (em) em->Release();
         if (f) f->Release();
         return res;
     }
@@ -875,16 +886,26 @@ public:
         if (f->QueryInterface(IID_IAMFilterMiscFlags, (void **)&m) >= 0 && m) {
             ULONG fl = m->GetMiscFlags();
             m->Release();
-            if (fl & 1) return true;
+            return (fl & 1) != 0;
         }
-        std::vector<IPin_ *> ins = filter_pins(f, PINDIR_INPUT), outs = filter_pins(f, PINDIR_OUTPUT);
-        bool conn = false;
-        for (auto *p : ins) conn = conn || is_connected(p);
-        bool r = conn && outs.empty();
-        release_all(ins); release_all(outs);
-        return r;
+        std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
+        bool has_out = !outs.empty();
+        release_all(outs);
+        if (has_out) return false;
+        IMediaSeeking_ *ms = nullptr;
+        if (f->QueryInterface(IID_IMediaSeeking, (void **)&ms) >= 0 && ms) {
+            bool ok = ms->IsFormatSupported(&TIME_FORMAT_MEDIA_TIME) == S_OK;
+            ms->Release();
+            if (ok) return true;
+        }
+        IMediaPosition_ *mp = nullptr;
+        if (f->QueryInterface(IID_IMediaPosition, (void **)&mp) >= 0 && mp) {
+            mp->Release();
+            return true;
+        }
+        return false;
     }
-    /* the renderers' IMediaSeeking (only renderers with a connected input count) */
+    /* the renderers' IMediaSeeking */
     std::vector<IMediaSeeking_ *> seekers()
     {
         std::vector<IMediaSeeking_ *> v;
@@ -903,11 +924,7 @@ public:
         pending_.clear();
         for (auto &e : filters_) {
             if (!is_renderer(e.f)) continue;
-            std::vector<IPin_ *> ins = filter_pins(e.f, PINDIR_INPUT);
-            bool conn = false;
-            for (auto *p : ins) conn = conn || is_connected(p);
-            release_all(ins);
-            if (conn) { renderers_++; pending_.push_back(e.f); }
+            renderers_++; pending_.push_back(e.f);
         }
     }
     REFERENCE_TIME clock_now()
@@ -964,9 +981,14 @@ public:
         state_ = State_Running;
         return ret;
     }
-    void stop_filters()
+    HRESULT stop_filters()
     {
-        for (auto *f : ordered()) f->Stop();
+        HRESULT res = S_OK;
+        for (auto *f : ordered()) {
+            HRESULT hr = f->Stop();
+            if (hr < 0 && res >= 0) res = hr;
+        }
+        return res;
     }
     HRESULT stop()
     {
@@ -974,11 +996,12 @@ public:
         if (state_ == State_Stopped) return S_OK;
         LONGLONG pos = 0;
         ms_.GetCurrentPosition(&pos);
-        stop_filters();
+        if (state_ == State_Running) pause();
+        HRESULT hr = stop_filters();
         state_ = State_Stopped;
         resume_pos_ = pos;
         pause_stream_ = 0;
-        return S_OK;
+        return hr;
     }
     HRESULT get_state(DWORD ms, FILTER_STATE *st)
     {

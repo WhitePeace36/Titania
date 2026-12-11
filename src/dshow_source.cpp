@@ -122,11 +122,19 @@ public:
             LONG got = 0;
             read(0, 16, head, &got);
             static const BYTE asf[16] = { 0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c };
+            static const GUID MEDIASUBTYPE_MPEG1Video_   = { 0xe436eb86, 0x524f, 0x11ce, { 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
+            static const GUID MEDIASUBTYPE_MPEG1Audio_   = { 0xe436eb87, 0x524f, 0x11ce, { 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
+            static const GUID MEDIASUBTYPE_MPEG2_PROGRAM_ = { 0xe06d8022, 0xdb46, 0x11cf, { 0xb4, 0xd1, 0x00, 0x80, 0x5f, 0x6c, 0xbb, 0xea } };
             if (got >= 12 && !memcmp(head, "RIFF", 4) && !memcmp(head + 8, "AVI ", 4)) type_.subtype = MEDIASUBTYPE_Avi;
             else if (got >= 12 && !memcmp(head, "RIFF", 4) && !memcmp(head + 8, "WAVE", 4)) type_.subtype = MEDIASUBTYPE_WAVE;
             else if (got >= 16 && !memcmp(head, asf, 16)) type_.subtype = MEDIASUBTYPE_Asf;
-            else if (got >= 4 && head[0] == 0 && head[1] == 0 && head[2] == 1 && head[3] == 0xba) type_.subtype = MEDIASUBTYPE_MPEG1System;
-            type_.bTemporalCompression = TRUE;
+            else if (got >= 4 && head[0] == 0 && head[1] == 0 && head[2] == 1 && head[3] == 0xba)
+                type_.subtype = (got >= 5 && (head[4] & 0xc0) == 0x40) ? MEDIASUBTYPE_MPEG2_PROGRAM_ : MEDIASUBTYPE_MPEG1System;
+            else if (got >= 4 && head[0] == 0 && head[1] == 0 && head[2] == 1 && head[3] == 0xb3)
+                type_.subtype = MEDIASUBTYPE_MPEG1Video_;
+            else if (got >= 2 && head[0] == 0xff && (head[1] & 0xe0) == 0xe0)
+                type_.subtype = MEDIASUBTYPE_MPEG1Audio_;
+            type_.bFixedSizeSamples = TRUE;
             type_.lSampleSize = 1;
         }
         return S_OK;
@@ -136,7 +144,9 @@ public:
 HRESULT AsyncPin::check_type(const AM_MEDIA_TYPE *mt)
 {
     AsyncReaderFilter *f = (AsyncReaderFilter *)filter_;
-    return mt->majortype == f->type_.majortype && (mt->subtype == GUID_NULL_ || mt->subtype == f->type_.subtype) ? S_OK : S_FALSE;
+    if (mt->majortype != f->type_.majortype) return S_FALSE;
+    if (!(f->type_.subtype == GUID_NULL_) && mt->subtype == GUID_NULL_) return S_FALSE;
+    return S_OK;
 }
 HRESULT AsyncPin::get_type(int i, AM_MEDIA_TYPE *mt)
 {
@@ -145,7 +155,7 @@ HRESULT AsyncPin::get_type(int i, AM_MEDIA_TYPE *mt)
     if (i == 0) return mt_copy(mt, &f->type_);
     memset(mt, 0, sizeof *mt);   /* then the generic byte stream */
     mt->majortype = MEDIATYPE_Stream;
-    mt->bTemporalCompression = TRUE; mt->lSampleSize = 1;
+    mt->bFixedSizeSamples = TRUE; mt->lSampleSize = 1;
     return S_OK;
 }
 HRESULT AsyncReader::QueryInterface(const GUID &iid, void **out) { return pin_->QueryInterface(iid, out); }

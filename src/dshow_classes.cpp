@@ -6728,7 +6728,10 @@ public:
 
     FileWriterFilter() : SafeBaseFilter(CLSID_FileWriter), in_(new (std::nothrow) GenericInPin(this, DSW("in"), GUID_NULL_, nullptr, 512, 0))
     {
-        if (in_) pins_.push_back(in_);
+        if (in_) {
+            in_->no_allocator_ = true;
+            pins_.push_back(in_);
+        }
     }
     ~FileWriterFilter()
     {

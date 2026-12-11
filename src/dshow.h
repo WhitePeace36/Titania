@@ -670,6 +670,7 @@ public:
     MemInput mem_{ this };
     IMemAllocator_ *alloc_ = nullptr;
     bool readonly_ = false;
+    bool no_allocator_ = false;
     InputPin(BaseFilter *f, const WCHAR *name, const WCHAR *id = nullptr) : BasePin(f, PINDIR_INPUT, name, id) {}
     ~InputPin();
     HRESULT WINAPI Connect(IPin_ *, const AM_MEDIA_TYPE *) override { return E_UNEXPECTED; }

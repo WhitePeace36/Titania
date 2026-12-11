@@ -868,6 +868,7 @@ ULONG MemInput::Release() { return pin_->Release(); }
 HRESULT MemInput::GetAllocator(IMemAllocator_ **alloc)
 {
     if (!alloc) return E_POINTER;
+    if (pin_->no_allocator_) { *alloc = nullptr; return E_INVALIDARG; }
     IMemAllocator_ *cur = static_cast<IMemAllocator_ *>(slot_addref(&pin_->alloc_));
     if (cur) { *alloc = cur; return S_OK; }
     IMemAllocator_ *fresh = nullptr;

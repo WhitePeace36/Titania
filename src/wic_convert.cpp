@@ -114,6 +114,34 @@ bool wic_can_convert(const wic_pf *s, const wic_pf *d)
     return s && d && (s->flags & PF_CONVERT) && (d->flags & PF_CONVERT);
 }
 
+/* Windows CLSID_WICDefaultFormatConverter supported src/dst format matrix (converter.c:911-1022) */
+static bool wic_default_conv_fmt(int id, bool as_dst)
+{
+    switch (id) {
+    case PFI_I1: case PFI_I2: case PFI_I4: case PFI_I8:
+    case PFI_BW: case PFI_G2: case PFI_G4: case PFI_G8: case PFI_G16: case PFI_A8:
+    case PFI_555: case PFI_565: case PFI_5551:
+    case PFI_BGR24: case PFI_RGB24:
+    case PFI_BGR32: case PFI_BGRA: case PFI_PBGRA:
+    case PFI_RGB32: case PFI_RGBA: case PFI_PRGBA:
+    case PFI_GF32:
+    case PFI_RGB48: case PFI_BGR48:
+    case PFI_RGB64: case PFI_RGBA64: case PFI_BGRA64: case PFI_PRGBA64: case PFI_PBGRA64:
+    case PFI_BGR101010:
+    case PFI_RGB96F: case PFI_RGBA128F: case PFI_PRGBA128F: case PFI_RGB128F:
+        return true;
+    case PFI_R10G10B10A2:
+        return !as_dst;
+    default:
+        return false;
+    }
+}
+
+bool wic_default_can_convert(const wic_pf *s, const wic_pf *d)
+{
+    return s && d && wic_default_conv_fmt(s->id, false) && wic_default_conv_fmt(d->id, true);
+}
+
 /* ---- scalar helpers ---- */
 static inline float srgb_to_linear(float c)
 {

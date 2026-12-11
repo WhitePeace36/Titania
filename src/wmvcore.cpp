@@ -1717,8 +1717,70 @@ double now_seconds()
 enum OpType { OP_OPENED, OP_START, OP_STOP, OP_PAUSE, OP_RESUME, OP_DELIVER, OP_CLOSE };
 struct Op { OpType type; LONGLONG pos = 0, dur = 0; float rate = 1; void *ctx = nullptr; };
 
+constexpr size_t SETTING_DEDICATED = 1;   /* setting_defs[1]: DedicatedDeliveryThread */
 /* the state the reader object and its delivery thread share; the thread holds a reference while it runs */
 struct AsyncState {
+    struct RpcWorker {
+        pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+        pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
+        void (*fn)(void *) = nullptr;
+        void *arg = nullptr;
+        bool running = false;
+        bool stop_req = false;
+        bool has_work = false;
+        AsyncState *owner = nullptr;
+
+        ~RpcWorker() { stop(); pthread_cond_destroy(&cv); pthread_mutex_destroy(&mu); }
+        static void entry(void *p)
+        {
+            RpcWorker *w = (RpcWorker *)p;
+            AsyncState::tl_state = w->owner;
+            pthread_mutex_lock(&w->mu);
+            for (;;) {
+                while (!w->has_work && !w->stop_req) pthread_cond_wait(&w->cv, &w->mu);
+                if (!w->has_work && w->stop_req) break;
+                auto f = w->fn; void *a = w->arg;
+                pthread_mutex_unlock(&w->mu);
+                f(a);
+                pthread_mutex_lock(&w->mu);
+                w->fn = nullptr; w->arg = nullptr; w->has_work = false;
+                pthread_cond_broadcast(&w->cv);
+            }
+            w->running = false;
+            pthread_cond_broadcast(&w->cv);
+            pthread_mutex_unlock(&w->mu);
+            AsyncState::tl_state = nullptr;
+        }
+        bool start(AsyncState *o)
+        {
+            tt::ScopedLock l(mu);
+            if (running) return true;
+            owner = o; stop_req = false; has_work = false; running = true;
+            if (!tt_mf_thread(entry, this)) { running = false; return false; }
+            return true;
+        }
+        template <class F> bool call(F &&f)
+        {
+            using Fn = typename std::remove_reference<F>::type;
+            tt::ScopedLock l(mu);
+            if (!running) return false;
+            while (has_work) pthread_cond_wait(&cv, &mu);
+            auto thunk = [](void *p) { (*static_cast<Fn *>(p))(); };
+            fn = thunk; arg = &f; has_work = true;
+            pthread_cond_broadcast(&cv);
+            while (has_work) pthread_cond_wait(&cv, &mu);
+            return true;
+        }
+        void stop()
+        {
+            tt::ScopedLock l(mu);
+            if (!running) return;
+            stop_req = true;
+            pthread_cond_broadcast(&cv);
+            while (running) pthread_cond_wait(&cv, &mu);
+        }
+    };
+
     LONG refs = 1;
     WmCore core;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* below: never held while core.lock is taken */
@@ -1727,6 +1789,7 @@ struct AsyncState {
     IWMReaderCallback_ *cb = nullptr;
     IWMReaderCallbackAdvanced_ *cba = nullptr;
     void *ctx = nullptr;                     /* Open's, then the last Start's */
+    bool opening = false;                    /* Open is in progress */
     bool thread = false;                     /* a delivery thread runs for this open */
     bool closing = false;                    /* Close was called; the thread is ending */
     bool running = false, paused = false, eof = false;
@@ -1736,6 +1799,8 @@ struct AsyncState {
     bool user_clock = false, ontime_due = false;
     LONGLONG user_time = -1;                 /* DeliverTime's limit (-1: none yet) */
     RawSample pending;                       /* read, waiting for its time */
+    RpcWorker io_worker;                     /* dedicated input/demux/allocator thread */
+    std::vector<RpcWorker *> out_workers;    /* per-output dedicated delivery threads */
 
     AsyncState()
     {
@@ -1746,7 +1811,31 @@ struct AsyncState {
         pthread_condattr_destroy(&a);
         core.async = true;
     }
-    ~AsyncState() { drop_pending(); pthread_cond_destroy(&cond); }
+    ~AsyncState()
+    {
+        stop_out_workers();
+        io_worker.stop();
+        drop_pending();
+        pthread_cond_destroy(&cond);
+    }
+    void stop_out_workers()
+    {
+        for (RpcWorker *w : out_workers) {
+            if (w) { w->stop(); delete w; }
+        }
+        out_workers.clear();
+    }
+    RpcWorker *get_out_worker(DWORD out_num)
+    {
+        if (out_num >= 64) return nullptr;
+        if (out_num >= out_workers.size()) out_workers.resize(out_num + 1, nullptr);
+        if (!out_workers[out_num]) {
+            RpcWorker *w = new (std::nothrow) RpcWorker();
+            if (!w || !w->start(this)) { delete w; return nullptr; }
+            out_workers[out_num] = w;
+        }
+        return out_workers[out_num];
+    }
     void ref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     void unref() { if (!__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL)) delete this; }
     void drop_pending() { if (pending.smp) pending.smp->Release(); pending = RawSample(); }
@@ -1755,8 +1844,8 @@ struct AsyncState {
     static HRESULT alloc(void *p, const OutFmt &f, const RawSample &, DWORD size, INSSBuffer_ **out)
     {
         AsyncState *st = (AsyncState *)p;
-        if (f.compressed) return st->cba->AllocateForStream(f.number, size, out, st->ctx);
-        return st->cba->AllocateForOutput(f.out_num, size, out, st->ctx);
+        if (f.compressed) return st->cba->AllocateForStream(f.number, size, out, nullptr);
+        return st->cba->AllocateForOutput(f.out_num, size, out, nullptr);
     }
     void status(int st, void *c)
     {
@@ -1773,7 +1862,7 @@ struct AsyncState {
              * and the sample already read (pending) is kept */
             bool here = op.pos == (LONGLONG)WM_START_CURRENTPOSITION;
             if (!here) drop_pending();
-            {
+            auto do_seek = [&]() {
                 tt::ScopedLock c(core.lock);
                 if (!here) { core.seek(op.pos, op.dur); start_pos = op.pos; }
                 else {
@@ -1781,7 +1870,8 @@ struct AsyncState {
                     core.range_end = op.dur && op.dur <= INT64_MAX - start_pos ? start_pos + op.dur : -1;
                     if (pending.smp && core.range_end >= 0 && pending.ts >= core.range_end) { pending.s->eos = true; drop_pending(); }
                 }
-            }
+            };
+            if (!io_worker.call(do_seek)) do_seek();
             {
                 tt::ScopedLock l(lock);
                 ctx = op.ctx; rate = op.rate; running = true; paused = false; eof = false;
@@ -1820,23 +1910,29 @@ struct AsyncState {
     {
         INSSBuffer_ *b = nullptr;
         OutFmt f;
-        bool app, stale;
+        bool app, stale, dedicated;
         {
             tt::ScopedLock c(core.lock);
             const WmStream &s = *r.s;
             f = WmCore::out_fmt(s);
             stale = r.gen != s.gen;   /* read before SetOutputProps/SetReceiveStreamSamples: dropped */
             app = cba && (f.compressed ? s.cb_alloc_stream : s.cb_alloc_output);
+            dedicated = s.settings[SETTING_DEDICATED] != 0;
         }
         HRESULT hr = E_FAIL;
         if (!stale && (!f.compressed || cba)) {
             Allocator a{ alloc, this };
-            hr = WmCore::make_buffer(r, f, app ? &a : nullptr, &b);
+            auto do_alloc = [&]() { hr = WmCore::make_buffer(r, f, app ? &a : nullptr, &b); };
+            if (!app || !io_worker.call(do_alloc)) do_alloc();
         }
         if (hr >= 0) {
             QWORD dur = (QWORD)std::max<LONGLONG>(r.dur, 0);
-            if (f.compressed) cba->OnStreamSample(f.number, (QWORD)r.ts, dur, r.flags, b, ctx);
-            else cb->OnSample(f.out_num, (QWORD)r.ts, dur, r.flags, b, ctx);
+            auto do_cb = [&]() {
+                if (f.compressed) cba->OnStreamSample(f.number, (QWORD)r.ts, dur, r.flags, b, ctx);
+                else cb->OnSample(f.out_num, (QWORD)r.ts, dur, r.flags, b, ctx);
+            };
+            RpcWorker *ow = dedicated ? get_out_worker(f.out_num) : nullptr;
+            if (!ow || !ow->call(do_cb)) do_cb();
             b->Release();
         }
         r.smp->Release();
@@ -1859,8 +1955,9 @@ struct AsyncState {
                 if (!pending.smp) {
                     pthread_mutex_unlock(&lock);
                     RawSample r;
-                    HRESULT hr;
-                    { tt::ScopedLock c(core.lock); hr = core.read(nullptr, &r); }
+                    HRESULT hr = E_FAIL;
+                    auto do_read = [&]() { tt::ScopedLock c(core.lock); hr = core.read(nullptr, &r); };
+                    if (!io_worker.call(do_read)) do_read();
                     if (hr < 0) {
                         status(WMT_END_OF_STREAMING, ctx);
                         status(WMT_EOF, ctx);
@@ -1904,14 +2001,17 @@ struct AsyncState {
             if (running && eof && user_clock && send_ontime()) continue;
             pthread_cond_wait(&cond, &lock);
         }
-        /* closed: everything is released before Close returns (and before a new Open can start) */
+        /* closed: stop helper threads and release callbacks before Close returns */
         IWMReaderCallback_ *c1 = cb;
         IWMReaderCallbackAdvanced_ *c2 = cba;
         cba = nullptr; cb = nullptr;
         pthread_mutex_unlock(&lock);
+        stop_out_workers();
         if (c2) c2->Release();
         c1->Release();
-        { tt::ScopedLock c(core.lock); core.close(); }
+        auto do_close = [&]() { tt::ScopedLock c(core.lock); core.close(); };
+        if (!io_worker.call(do_close)) do_close();
+        io_worker.stop();
         pthread_mutex_lock(&lock);
         thread = closing = false;
         pthread_cond_broadcast(&cond);
@@ -2082,17 +2182,27 @@ public:
         {
             /* after a Close from a callback the thread is still ending: wait for it (not on that thread) */
             tt::ScopedLock l(st_->lock);
-            if (st_->thread && (!st_->closing || AsyncState::tl_state == st_)) return E_UNEXPECTED_;
+            if (st_->opening || (st_->thread && (!st_->closing || AsyncState::tl_state == st_))) return E_UNEXPECTED_;
             while (st_->thread) pthread_cond_wait(&st_->cond, &st_->lock);
+            if (st_->opening) return E_UNEXPECTED_;
+            st_->opening = true;
         }
-        HRESULT hr;
-        {
-            tt::ScopedLock c(st_->core.lock);
-            if (st_->core.is_open()) return E_UNEXPECTED_;
+        HRESULT hr = E_OUTOFMEMORY;
+        if (st_->io_worker.start(st_)) {
             char *u = url ? tt_mf_unix_url(url) : nullptr;
-            hr = st_->core.open(u, stm, true);
+            auto do_open = [&]() {
+                tt::ScopedLock c(st_->core.lock);
+                if (st_->core.is_open()) { hr = E_UNEXPECTED_; return; }
+                hr = st_->core.open(u, stm, true);
+            };
+            if (!st_->io_worker.call(do_open)) do_open();
             free(u);
-            if (hr < 0) return hr;
+        }
+        if (hr < 0) {
+            st_->io_worker.stop();
+            tt::ScopedLock l(st_->lock);
+            st_->opening = false;
+            return hr;
         }
         IWMReaderCallbackAdvanced_ *cba = nullptr;
         if (cb->QueryInterface(IID_IWMReaderCallbackAdvanced, (void **)&cba) < 0) cba = nullptr;
@@ -2105,6 +2215,7 @@ public:
             st_->ops.clear();
             st_->ops.push_back({ OP_OPENED });
             st_->thread = true;
+            st_->opening = false;
         }
         st_->ref();
         if (!tt_mf_thread(AsyncState::thread_main, st_)) {
@@ -2115,8 +2226,9 @@ public:
             }
             if (cba) cba->Release();
             cb->Release();
-            tt::ScopedLock c(st_->core.lock);
-            st_->core.close();
+            auto do_close = [&]() { tt::ScopedLock c(st_->core.lock); st_->core.close(); };
+            if (!st_->io_worker.call(do_close)) do_close();
+            st_->io_worker.stop();
             return E_OUTOFMEMORY;
         }
         return S_OK;

@@ -117,12 +117,14 @@ HRESULT wic_create_property_bag(const wic_bag_prop *props, UINT n, IPropertyBag2
         for (const char *c = props[i].name; *c; c++) p.name += (char16_t)*c;
         p.vt = props[i].vt;
         memset(&p.v, 0, sizeof p.v);
-        p.v.vt = p.vt;
-        switch (p.vt) {
-        case VT_R4: p.v.fltVal = (float)props[i].def; break;
-        case VT_R8: p.v.dblVal = props[i].def; break;
-        case VT_BOOL: p.v.boolVal = props[i].def ? -1 : 0; break;
-        default: p.v.uhVal = (uint64_t)(int64_t)props[i].def; break;
+        if (!props[i].init_empty) {
+            p.v.vt = p.vt;
+            switch (p.vt) {
+            case VT_R4: p.v.fltVal = (float)props[i].def; break;
+            case VT_R8: p.v.dblVal = props[i].def; break;
+            case VT_BOOL: p.v.boolVal = props[i].def ? -1 : 0; break;
+            default: p.v.uhVal = (uint64_t)(int64_t)props[i].def; break;
+            }
         }
         b->props.push_back(p);
     }
@@ -162,6 +164,7 @@ static double bag_num(IPropertyBag2_ *bag, const char *name, double def)
     if (!wic_property_bag_get(bag, name, &v)) return def;
     double r;
     switch (v.vt) {
+    case VT_EMPTY: return def;
     case VT_R4: r = v.fltVal; break;
     case VT_R8: r = v.dblVal; break;
     case VT_BOOL: r = v.boolVal ? 1 : 0; break;
@@ -301,7 +304,7 @@ public:
         std::vector<WICColor> c;
         {
             tt::ScopedLock l(lock);
-            if (!init) return WINCODEC_ERR_WRONGSTATE;
+            if (!init) return (*codec->clsid == CLSID_WICGifDecoder) ? WINCODEC_ERR_WRONGSTATE : WINCODEC_ERR_PALETTEUNAVAILABLE;
             if (!be->global_palette(c)) return WINCODEC_ERR_PALETTEUNAVAILABLE;
         }
         return p->InitializeCustom(c.data(), (UINT)c.size());
@@ -1194,6 +1197,8 @@ public:
     {
         if (!p) return E_INVALIDARG;
         if (!f->initialized) return WINCODEC_ERR_NOTINITIALIZED;
+        UINT cnt = 0;
+        if (FAILED(p->GetColorCount(&cnt)) || cnt == 0) return WINCODEC_ERR_NOTINITIALIZED;
         f->pal = wic_palette_get(p); f->has_pal = true;
         return S_OK;
     }
@@ -1626,8 +1631,11 @@ static HRESULT bmp_write(std::vector<BYTE> &out, EncFrame &f)
 static const EncKind bmp_kind = { bmp_props, 1, false, bmp_negotiate, bmp_write };
 
 /* ---- JPEG encoder ---- */
-static const wic_bag_prop jpeg_props[] = { { "ImageQuality", VT_R4, 0.9 }, { "BitmapTransform", VT_UI1, 0 },
-    { "JpegYCrCbSubsampling", VT_UI1, 0 }, { "SuppressApp0", VT_BOOL, 0 } };
+static const wic_bag_prop jpeg_props[] = {
+    { "ImageQuality", VT_R4, 0.9, true }, { "BitmapTransform", VT_UI1, 0 },
+    { "Luminance", (USHORT)(VT_I4 | VT_ARRAY), 0, true }, { "Chrominance", (USHORT)(VT_I4 | VT_ARRAY), 0, true },
+    { "JpegYCrCbSubsampling", VT_UI1, 0 }, { "SuppressApp0", VT_BOOL, 0 }
+};
 static const GUID *jpeg_negotiate(const GUID &g, IPropertyBag2_ *)
 {
     if (g == GUID_WICPixelFormat8bppGray || g == GUID_WICPixelFormat24bppBGR || g == GUID_WICPixelFormat32bppCMYK) {
@@ -1662,7 +1670,7 @@ static HRESULT jpeg_write(std::vector<BYTE> &out, EncFrame &f)
     }
     return S_OK;
 }
-static const EncKind jpeg_kind = { jpeg_props, 4, true, jpeg_negotiate, jpeg_write };
+static const EncKind jpeg_kind = { jpeg_props, 6, true, jpeg_negotiate, jpeg_write };
 
 /* ---- GIF encoder (GIF89a with clear-code LZW) ---- */
 static const GUID *gif_negotiate(const GUID &, IPropertyBag2_ *) { return &GUID_WICPixelFormat8bppIndexed; }
@@ -1754,7 +1762,7 @@ static HRESULT gif_write_multi(std::vector<BYTE> &out, const std::vector<std::sh
 static const EncKind gif_kind = { nullptr, 0, true, gif_negotiate, nullptr, gif_write_multi };
 
 /* ---- TIFF encoder (uncompressed little-endian multi-frame TIFF) ---- */
-static const wic_bag_prop tiff_props[] = { { "TiffCompressionMethod", VT_UI1, 0 }, { "CompressionQuality", VT_R4, 0.0 } };
+static const wic_bag_prop tiff_props[] = { { "TiffCompressionMethod", VT_UI1, 0 }, { "CompressionQuality", VT_R4, 0.0, true } };
 static const GUID *tiff_negotiate(const GUID &g, IPropertyBag2_ *)
 {
     static const GUID *const direct[] = {

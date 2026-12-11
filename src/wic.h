@@ -442,6 +442,7 @@ struct wic_buf {
 
 /* conversion (src/wic_convert.cpp) */
 bool wic_can_convert(const wic_pf *src, const wic_pf *dst);
+bool wic_default_can_convert(const wic_pf *src, const wic_pf *dst);
 /* converts h rows of w pixels; palettes are needed for indexed sources and destinations */
 void wic_convert(const wic_pf *src, const BYTE *s, size_t sstride, const wic_pf *dst, BYTE *d, size_t dstride, UINT w, UINT h,
                  const WICColor *spal, UINT nspal, const WICColor *dpal, UINT ndpal, double alpha_threshold);
@@ -572,7 +573,7 @@ const wic_codec *wic_codecs(size_t *n);
 const wic_codec *wic_find_codec(const GUID &clsid_or_container, bool encoder);
 bool wic_codec_matches(const wic_codec *c, const BYTE *head, size_t n);
 HRESULT wic_create_component_info(const GUID &clsid, IWICComponentInfo_ **out);
-struct wic_bag_prop { const char *name; USHORT vt; double def; };
+struct wic_bag_prop { const char *name; USHORT vt; double def; bool init_empty = false; };
 HRESULT wic_create_property_bag(const wic_bag_prop *props, UINT n, IPropertyBag2_ **out);
 HRESULT wic_create_property_bag_from_pb2(const PROPBAG2_ *opts, UINT n, IPropertyBag2_ **out);
 bool wic_property_bag_get(IPropertyBag2_ *bag, const char *name, PROPVARIANT *v);

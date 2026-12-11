@@ -899,7 +899,11 @@ public:
     {
         if (!s || !d || !can) return E_INVALIDARG;
         const wic_pf *a = wic_pf_find(*s), *b = wic_pf_find(*d);
-        *can = a && b && (a == b || wic_can_convert(a, b));
+        if (!wic_default_can_convert(a, b)) {
+            *can = FALSE;
+            return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+        }
+        *can = TRUE;
         return S_OK;
     }
 };
