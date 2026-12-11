@@ -1337,6 +1337,8 @@ struct ExcPtrObj {
     void *obj_copy = nullptr;
     size_t obj_size = 0;
     void *dtor_addr = nullptr;
+    void *copy_addr = nullptr;
+    bool copy_vb = false;
 };
 struct ExcPtrSlot {
     ExcPtrObj *ptr;
@@ -1465,7 +1467,9 @@ static CDECL void tt___ExceptionPtrCopyException(void *dst, const void *obj, con
 #ifdef __x86_64__
                                 const void *copy_p = (!(ct.prop & 1u)) ? resolve(ct.copy) : nullptr;
                                 if (copy_p) {
-                                    if (ct.prop & 4u) ((void (WINAPI *)(void *, const void *, int))copy_p)(o->obj_copy, obj, 1);
+                                    o->copy_addr = (void *)copy_p;
+                                    o->copy_vb = (ct.prop & 4u) != 0;
+                                    if (o->copy_vb) ((void (WINAPI *)(void *, const void *, int))copy_p)(o->obj_copy, obj, 1);
                                     else ((void (WINAPI *)(void *, const void *))copy_p)(o->obj_copy, obj);
                                 } else {
                                     memcpy(o->obj_copy, obj, o->obj_size);
@@ -1497,7 +1501,17 @@ static CDECL void __attribute__((noreturn)) tt___ExceptionPtrRethrow(const void 
         memcpy(params, s.ptr->params, sizeof params);
         alignas(16) uint8_t rethrow_buf[4096];
         if (s.ptr->obj_copy && s.ptr->obj_size > 0 && s.ptr->obj_size <= sizeof rethrow_buf) {
+            memset(rethrow_buf, 0, s.ptr->obj_size);
+#ifdef __x86_64__
+            if (s.ptr->copy_addr) {
+                if (s.ptr->copy_vb) ((void (WINAPI *)(void *, const void *, int))s.ptr->copy_addr)(rethrow_buf, s.ptr->obj_copy, 1);
+                else ((void (WINAPI *)(void *, const void *))s.ptr->copy_addr)(rethrow_buf, s.ptr->obj_copy);
+            } else {
+                memcpy(rethrow_buf, s.ptr->obj_copy, s.ptr->obj_size);
+            }
+#else
             memcpy(rethrow_buf, s.ptr->obj_copy, s.ptr->obj_size);
+#endif
             params[1] = (ULONG_PTR)rethrow_buf;
         }
         re(s.ptr->code, s.ptr->flags, s.ptr->nparams, params);
