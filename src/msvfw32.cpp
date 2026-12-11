@@ -385,7 +385,7 @@ static bool dib_stride(int32_t width, uint16_t bpp, size_t *out_stride)
 
 static bool dib_dims(const BITMAPINFOHEADER_ *bi, uint32_t *out_w, uint32_t *out_h, bool *out_topdown = nullptr)
 {
-    if (!bi || bi->biSize < sizeof(BITMAPINFOHEADER_) || bi->biSize > 65536u) return false;
+    if (!bi || !tt_mem_readable(bi, sizeof(BITMAPINFOHEADER_)) || bi->biSize < sizeof(BITMAPINFOHEADER_) || bi->biSize > 65536u) return false;
     if (bi->biWidth <= 0 || (uint32_t)bi->biWidth > MAX_DIB_DIM) return false;
     int64_t h64 = bi->biHeight;
     if (h64 == 0) return false;
@@ -1292,7 +1292,7 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
         return ICERR_OK_;
     }
     case ICM_COMPRESS_QUERY_: {
-        DWORD fcc = st ? st->fcc : FCC_I420;
+        DWORD fcc = (st && st->fcc) ? st->fcc : FCC_I420;
         if (fcc != FCC_IYUV && fcc != FCC_I420) return ICERR_BADFORMAT_;
         auto *biIn = (const BITMAPINFOHEADER_ *)lp1;
         auto *biOut = (const BITMAPINFOHEADER_ *)lp2;
