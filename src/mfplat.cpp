@@ -1032,9 +1032,8 @@ static WINAPI HRESULT tt_MFTRegister(GUID clsid, GUID category, const WCHAR *nam
                        flagsv[] = { 'M', 'F', 'T', 'F', 'l', 'a', 'g', 's', 0 };
     if (name) setv(k, nullptr, 0, 1 /* REG_SZ */, (const BYTE *)name, (DWORD)(tt_wcslen(name) + 1) * 2);
     if (nin && in) setv(k, in_types, 0, 3 /* REG_BINARY */, (const BYTE *)in, nin * (DWORD)sizeof *in);
-    else if (!nin && delv) delv(k, in_types);
     if (nout && out) setv(k, out_types, 0, 3, (const BYTE *)out, nout * (DWORD)sizeof *out);
-    else if (!nout && delv) delv(k, out_types);
+    (void)delv;
     setv(k, flagsv, 0, 4 /* REG_DWORD */, (const BYTE *)&flags, 4);
     closek(k);
     reg_path(clsid, path, 512, "Software\\Classes\\MediaFoundation\\Transforms\\Categories", &category);

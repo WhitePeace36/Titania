@@ -53,6 +53,7 @@ const GUID *const opus_in[] = { &MFAudioFormat_Opus, nullptr };
 const GUID *const wma_in[] = { &MFAudioFormat_WMAudioV8, &MFAudioFormat_WMAudioV9_, &MFAudioFormat_WMAudio_Lossless_, nullptr };
 const GUID *const flac_in[] = { &MFAudioFormat_FLAC, nullptr };
 const GUID *const audio_in[] = { &MFAudioFormat_Float, &MFAudioFormat_PCM, nullptr };
+const GUID *const aec_types[] = { &MFAudioFormat_PCM, &MFAudioFormat_Float, nullptr };
 
 struct MftInfo {
     const GUID *clsid; const char *name; const GUID *category; bool video, decoder;
@@ -61,6 +62,7 @@ struct MftInfo {
 };
 const GUID MSFLACDecoder_ = { 0x6b0b3e6b, 0xa2c5, 0x4514, { 0x80, 0x55, 0xaf, 0xe8, 0xa9, 0x52, 0x42, 0xd9 } };
 const GUID MSMPEG2Decoder_ = { 0x2d709e52, 0x123f, 0x49b5, { 0x9c, 0xbc, 0x9a, 0xf5, 0xcd, 0xe2, 0x8f, 0xb9 } };
+const GUID CLSID_CWMAudioAEC_ = { 0x745057C7, 0xF353, 0x4F2D, { 0xA7, 0xEE, 0x58, 0x43, 0x44, 0x77, 0x73, 0x0E } };
 const MftInfo builtin_mfts[] = {
     { &CLSID_MSH264DecoderMFT, "Microsoft H264 Video Decoder MFT", &MFT_CATEGORY_VIDEO_DECODER, true, true, h264_in, yuv_out, false, false },
     { &CLSID_MSH265DecoderMFT, "Microsoft H265 Video Decoder MFT", &MFT_CATEGORY_VIDEO_DECODER, true, true, hevc_in, yuv_out, false, false },
@@ -77,6 +79,7 @@ const MftInfo builtin_mfts[] = {
     { &CLSID_VideoProcessorMFT, "Microsoft Video Processor MFT", &MFT_CATEGORY_VIDEO_PROCESSOR, true, false, video_any, video_any, false, false },
     { &CLSID_CColorConvertDMO, "Color Converter MFT", &MFT_CATEGORY_VIDEO_EFFECT, true, false, video_any, video_any, true, true },
     { &CLSID_CResamplerMediaObject, "Resampler MFT", &MFT_CATEGORY_AUDIO_EFFECT, false, false, audio_in, audio_out, true, true },
+    { &CLSID_CWMAudioAEC_, "AEC", &MFT_CATEGORY_AUDIO_EFFECT, false, false, aec_types, aec_types, true, true },
 };
 #ifdef TT_HAVE_FFMPEG
 bool in_list(const GUID *const *l, const GUID &g) { for (; *l; l++) if (guid_eq(**l, g)) return true; return false; }
@@ -146,6 +149,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     const MftInfo *info_;
     IMFAttributes_ *attrs_ = nullptr;
+    IMFAttributes_ *out_stream_attrs_ = nullptr;
     IMFMediaType_ *in_ = nullptr, *out_ = nullptr;   /* out_ is complete */
     IMFMediaType_ *geometry_ = nullptr;              /* the input type, completed with what the stream showed */
     TtAvOut conv_;
@@ -410,7 +414,10 @@ public:
         tt_mf_create_attributes(&attrs_);
         if (attrs_ && guid_eq(*info->clsid, CLSID_VideoProcessorMFT)) {
             static constexpr GUID MFT_SUPPORT_DYNAMIC_FORMAT_CHANGE_ = { 0x53476a11, 0x3f13, 0x49fb, { 0xac, 0x42, 0xee, 0x27, 0x33, 0xc9, 0x67, 0x41 } };
+            static constexpr GUID MF_SA_D3D11_AWARE_ = { 0x206b4fc8, 0xfcf9, 0x4c51, { 0xaf, 0xe3, 0x97, 0x64, 0x36, 0x9e, 0x33, 0xa0 } };
             attrs_->SetUINT32(MFT_SUPPORT_DYNAMIC_FORMAT_CHANGE_, 1);
+            attrs_->SetUINT32(MF_SA_D3D11_AWARE_, 1);
+            tt_mf_create_attributes(&out_stream_attrs_);
         }
     }
     ~Transform()
@@ -421,6 +428,7 @@ public:
         if (in_) in_->Release();
         if (out_) out_->Release();
         if (geometry_) geometry_->Release();
+        if (out_stream_attrs_) out_stream_attrs_->Release();
         attrs_->Release();
         tt_mf_ifaces::delete_videoproc_ext_state(vp_ext_);
         delete_dmo();
@@ -498,7 +506,16 @@ public:
         return S_OK;
     }
     HRESULT WINAPI GetInputStreamAttributes(DWORD, IMFAttributes_ **) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetOutputStreamAttributes(DWORD, IMFAttributes_ **) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetOutputStreamAttributes(DWORD id, IMFAttributes_ **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        if (id) return MF_E_INVALIDSTREAMNUMBER;
+        if (!out_stream_attrs_) return E_NOTIMPL;
+        *out = out_stream_attrs_;
+        out_stream_attrs_->AddRef();
+        return S_OK;
+    }
     HRESULT WINAPI DeleteInputStream(DWORD) override { return E_NOTIMPL; }
     HRESULT WINAPI AddInputStreams(DWORD, DWORD *) override { return E_NOTIMPL; }
     HRESULT WINAPI GetInputAvailableType(DWORD id, DWORD i, IMFMediaType_ **type) override
@@ -579,7 +596,7 @@ public:
                 if (!(flags & MFT_SET_TYPE_TEST_ONLY)) {
                     close_decoder();
                     if (in_) { drop.push_back(in_); in_ = nullptr; }
-                    if (out_) { drop.push_back(out_); out_ = nullptr; }
+                    if (out_ && !is_resampler()) { drop.push_back(out_); out_ = nullptr; }
                 }
             } else {
                 GUID major, sub;
@@ -741,7 +758,7 @@ public:
         case MFT_MESSAGE_COMMAND_DRAIN:
             if (dec_ && !draining_) { av.avcodec_send_packet(dec_, nullptr); draining_ = true; }
             return S_OK;
-        case MFT_MESSAGE_SET_D3D_MANAGER: return E_NOTIMPL;   /* not D3D aware: system memory samples */
+        case MFT_MESSAGE_SET_D3D_MANAGER: return param ? E_NOINTERFACE : S_OK;   /* no hardware D3D11 decode/VP */
         default: return S_OK;   /* NOTIFY_BEGIN/END_STREAMING, START/END_OF_STREAM, COMMAND_MARKER... */
         }
     }
@@ -860,17 +877,18 @@ public:
                     bufs[0].dwStatus = 0x300 /* MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE */;
                     return MF_E_TRANSFORM_NEED_MORE_INPUT;
                 }
-                while (!fifo_size()) {
-                    HRESULT hr = next_audio_to_fifo();
-                    if (hr < 0) return hr;
-                }
                 UINT32 align = 1, rate = 1;
                 out_->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &align); out_->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
                 if (!align) align = 1;
                 if (!rate) rate = 1;
+                size_t min_bytes = is_mp3dec() ? (size_t)1152u * align : 1u;
+                while (fifo_size() < min_bytes) {
+                    HRESULT hr = next_audio_to_fifo();
+                    if (hr < 0) { if (fifo_size()) break; return hr; }
+                }
                 IMFMediaBuffer_ *db = nullptr;
                 bool own = !dst;
-                size_t avail = fifo_size();
+                size_t avail = is_mp3dec() ? std::min<size_t>(fifo_size(), min_bytes) : fifo_size();
                 if (own) { tt_mf_create_sample(&dst); tt_mf_create_memory_buffer((DWORD)avail, &db); dst->AddBuffer(db); }
                 else if (dst->ConvertToContiguousBuffer(&db) < 0) return E_INVALIDARG;
                 drop.push_back(db);
@@ -953,6 +971,13 @@ static HRESULT mf_to_dmo_mt(IMFMediaType_ *mt, DMO_MEDIA_TYPE_ *out)
                 out->pbFormat = (BYTE *)w;
             }
         }
+    } else if (guid_eq(out->majortype, MFMediaType_Video)) {
+        static constexpr GUID FORMAT_MFVideoFormat_mft = { 0xaed4ab2d, 0x7326, 0x43cb, { 0x94, 0x64, 0xc8, 0x79, 0xca, 0xb9, 0xc4, 0x3d } };
+        typedef HRESULT (WINAPI *init_am_t)(IMFMediaType_ *, GUID, DMO_MEDIA_TYPE_ *);
+        if (auto pInitAm = (init_am_t)tt_builtin_lookup("mfplat", "MFInitAMMediaTypeFromMFMediaType")) {
+            HRESULT hr = pInitAm(mt, FORMAT_MFVideoFormat_mft, out);
+            if (hr >= 0) return S_OK;
+        }
     }
     return S_OK;
 }
@@ -962,6 +987,13 @@ static HRESULT dmo_to_mf_mt(const DMO_MEDIA_TYPE_ *dmt, IMFMediaType_ **out)
     *out = nullptr;
     if (!dmt) return S_OK;
     if (!tt_mem_readable(dmt, sizeof(*dmt))) return E_POINTER;
+    if (guid_eq(dmt->majortype, MFMediaType_Video) && dmt->pbFormat && dmt->cbFormat) {
+        static constexpr GUID AM_MT_REPR_ = { 0xe2e42ad2, 0x132c, 0x491e, { 0xa2, 0x68, 0x3c, 0x7c, 0x2d, 0xca, 0x18, 0x1f } };
+        typedef HRESULT (WINAPI *from_repr_t)(GUID, void *, IMFMediaType_ **);
+        if (auto pFromRepr = (from_repr_t)tt_builtin_lookup("mfplat", "MFCreateMediaTypeFromRepresentation")) {
+            if (pFromRepr(AM_MT_REPR_, (void *)dmt, out) >= 0 && *out) return S_OK;
+        }
+    }
     IMFMediaType_ *mt = nullptr;
     HRESULT hr = tt_mf_create_media_type(&mt);
     if (hr < 0 || !mt) return hr < 0 ? hr : E_OUTOFMEMORY;
@@ -1348,6 +1380,7 @@ HRESULT tt_mf_create_transform(IMFMediaType_ *in, IMFTransform_ **out)
     if (in->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || in->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
     bool video = guid_eq(major, MFMediaType_Video);
     for (auto &m : builtin_mfts) {
+        if (guid_eq(*m.clsid, CLSID_CWMAudioAEC_)) continue;
         if (m.video != video || !in_list(m.in, sub)) continue;
         IMFTransform_ *t;
         if (create_mft(&m, IID_IMFTransform, (void **)&t) < 0) return MF_E_TOPO_CODEC_NOT_FOUND;
@@ -1744,8 +1777,9 @@ static WINAPI HRESULT tt_MFTGetInfo(GUID clsid, WCHAR **name, MFT_REGISTER_TYPE_
         free(w);
     }
     auto copy = [](const std::vector<MFT_REGISTER_TYPE_INFO_> &v, MFT_REGISTER_TYPE_INFO_ **p, UINT32 *n) -> bool {
+        if (!p) { if (n) *n = 0; return true; }
         if (n) *n = (UINT32)v.size();
-        if (!p || v.empty()) return true;
+        if (v.empty()) return true;
         *p = (MFT_REGISTER_TYPE_INFO_ *)tt_heap_alloc(v.size() * sizeof v[0], false);
         if (!*p) return false;
         memcpy(*p, v.data(), v.size() * sizeof v[0]);

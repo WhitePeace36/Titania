@@ -388,6 +388,7 @@ public:
     tt_mf_ifaces::ComRef<IMFDXGIDeviceManager_> *dxgi_ = nullptr;
     tt_mf_ifaces::ComRef<IMFVideoSampleAllocatorNotify_> *notify_ = nullptr;
     IMFMediaType_ *type_ = nullptr;
+    IMFAttributes_ *attrs_ = nullptr;
     UINT width_ = 0, height_ = 0;
     DWORD code_ = 0;
     UINT buffers_ = 1, usage_ = D3D11_USAGE_DEFAULT_, bind_ = 0;
@@ -395,7 +396,7 @@ public:
     DWORD cold_ = 0;                            /* samples still to create on demand */
 
     explicit Allocator(bool ex) : ex_(ex) {}
-    ~Allocator() { release_samples(); if (type_) type_->Release(); if (dxgi_) dxgi_->drop(); if (notify_) notify_->drop(); }
+    ~Allocator() { release_samples(); if (type_) type_->Release(); if (attrs_) attrs_->Release(); if (dxgi_) dxgi_->drop(); if (notify_) notify_->drop(); }
     void release_samples()
     {
         for (auto *s : free_) s->Release();
@@ -483,6 +484,8 @@ public:
         if ((hr = type->GetUINT64(MF_MT_FRAME_SIZE, &size)) < 0) return ex_ ? hr : MF_E_INVALIDMEDIATYPE;
         if ((hr = type->GetGUID(MF_MT_SUBTYPE, &sub)) < 0) return ex_ ? hr : MF_E_INVALIDMEDIATYPE;
         if (initial > max) return E_INVALIDARG;
+        if (!initial) initial = 1;
+        if (max < initial) max = initial;
         UINT buffers = 1, usage = D3D11_USAGE_DEFAULT_;
         if (attrs) {
             attrs->GetUINT32(MF_SA_BUFFERS_PER_SAMPLE, &buffers);
@@ -491,12 +494,14 @@ public:
         if (usage == D3D11_USAGE_IMMUTABLE_ || usage > D3D11_USAGE_STAGING_) return E_INVALIDARG;
         IMFDXGIDeviceManager_ *m; HANDLE h; void *dev;
         if ((hr = lock_all([&] { return initial > 0; }, &m, &h, &dev)) < 0) return hr;
-        hr = init_locked(initial, max, sub, size, usage, buffers, attrs, type, dev);
+        IMFAttributes_ *drop_attrs = nullptr;
+        hr = init_locked(initial, max, sub, size, usage, buffers, attrs, type, dev, &drop_attrs);
         unlock_all(m, h, dev);
+        if (drop_attrs) drop_attrs->Release();
         return hr;
     }
     HRESULT init_locked(DWORD initial, DWORD max, const GUID &sub, ULONGLONG size, UINT usage, UINT buffers, IMFAttributes_ *attrs,
-                        IMFMediaType_ *type, void *dev)
+                        IMFMediaType_ *type, void *dev, IMFAttributes_ **drop_attrs)
     {
         HRESULT hr = S_OK;
         UINT bind = 0;
@@ -509,6 +514,11 @@ public:
         release_samples();
         if (type_) type_->Release();
         type_ = type; type->AddRef();
+        if (attrs_ != attrs) {
+            *drop_attrs = attrs_;
+            attrs_ = attrs;
+            if (attrs_) attrs_->AddRef();
+        }
         width_ = (UINT)(size >> 32); height_ = (UINT)size; code_ = sub.d1;
         buffers_ = buffers ? buffers : 1; usage_ = usage; bind_ = bind;
         for (DWORD i = 0; i < initial && hr >= 0; i++) {
@@ -552,6 +562,7 @@ public:
     {
         std::vector<IMFSample_ *> pruned;
         IMFMediaType_ *old_type = nullptr;
+        IMFAttributes_ *old_attrs = nullptr;
         tt_mf_ifaces::ComRef<IMFVideoSampleAllocatorNotify_> *nr = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -560,9 +571,12 @@ public:
             cold_ = 0;
             old_type = type_;
             type_ = nullptr;
+            old_attrs = attrs_;
+            attrs_ = nullptr;
             if ((nr = notify_)) nr->grab();
         }
         if (old_type) old_type->Release();
+        if (old_attrs) old_attrs->Release();
         tt_mf_ifaces::IMFVideoSampleAllocatorNotifyEx_ *nex = nullptr;
         if (nr && nr->ptr && tt_mf_ifaces::probe_vtable(nr->ptr, 4)) {
             if (nr->ptr->QueryInterface(tt_mf_ifaces::IID_IMFVideoSampleAllocatorNotifyEx, (void **)&nex) < 0)

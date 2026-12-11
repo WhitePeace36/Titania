@@ -260,7 +260,7 @@ public:
     ComRef<IMFTimer_> timer_;
     ComRef<tt::IUnknown> timer_key_;
     bool timer_active_ = false;
-    uint64_t timer_gen_ = 0;
+    uint64_t timer_gen_ = 0, fired_gen_ = 0;
     ComRef<IMFPresentationTimeSource_> time_source_;   /* tear-off, made on first use */
     IMFMediaType_ *current_ = nullptr;
     std::deque<Item> items_;
@@ -353,7 +353,7 @@ public:
             if (hr < 0) {
                 if (gen == timer_gen_) timer_active_ = false;
             } else if (shutdown_ || gen != timer_gen_ || !timer_active_) {
-                need_cancel = (bool)adopted;
+                need_cancel = (bool)adopted && gen != fired_gen_;
             } else {
                 timer_key_.swap(adopted);
             }
@@ -716,19 +716,28 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
     if (!sample) return E_POINTER;
     sample->AddRef();
     HRESULT hr = S_OK;
+    bool render_sync = false;
     {
         tt::ScopedLock l(sink->lock_);
         if (sink->shutdown_) hr = MF_E_STREAMSINK_REMOVED;
         else if (!sink->current_ && (sink->state_ == Sink::STOPPED || !sink->r_->has_default_type())) hr = MF_E_INVALIDMEDIATYPE;
         else if (sink->state_ == Sink::STOPPED) hr = MF_E_INVALIDREQUEST;
-        else {
+        else if (sink->r_->rateless()) {
+            if (sink->outstanding_) sink->outstanding_--;
+            render_sync = true;
+        } else {
             if (sink->outstanding_) sink->outstanding_--;
             sink->items_.push_back({ sample, {} });
             sink->wake();
         }
     }
     if (hr < 0) sample->Release();
-    else sink->schedule_timer();
+    else if (render_sync) {
+        sink->r_->render(sample);
+        sample->Release();
+        tt::ScopedLock l(sink->lock_);
+        if (!sink->shutdown_ && sink->state_ == Sink::RUNNING) sink->request_more();
+    } else sink->schedule_timer();
     return hr;
 }
 HRESULT WINAPI StreamSink::PlaceMarker(DWORD type, const PROPVARIANT *value, const PROPVARIANT *context)
@@ -746,7 +755,7 @@ HRESULT WINAPI StreamSink::PlaceMarker(DWORD type, const PROPVARIANT *value, con
             tt_mf_create_media_event(0, null, S_OK, context, &e);
             e->GetValue(&i.context);
         }
-        if (sink->state_ == Sink::STOPPED) sink->marker_done(i, S_OK);   /* nothing to wait for */
+        if (sink->state_ == Sink::STOPPED || sink->r_->rateless()) sink->marker_done(i, S_OK);   /* nothing to wait for */
         else { sink->items_.push_back(i); sink->wake(); need_sched = true; }
     }
     if (e) e->Release();
@@ -796,8 +805,8 @@ HRESULT WINAPI ClockSink::OnClockStart(LONGLONG system, LONGLONG offset)
             }
         }
         sink->state_ = Sink::RUNNING;
-        sink->request_more();
         sink->stream_.event(MEStreamSinkStarted);
+        sink->request_more();
         sink->wake();
     }
     if (t && k) t.get()->CancelTimer(k.get());
@@ -851,8 +860,8 @@ HRESULT WINAPI ClockSink::OnClockRestart(LONGLONG)
         tt::ScopedLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
         sink->state_ = Sink::RUNNING;
-        sink->request_more();
         sink->stream_.event(MEStreamSinkStarted);
+        sink->request_more();
         sink->wake();
     }
     sink->schedule_timer();
@@ -927,6 +936,7 @@ HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
     {
         tt::ScopedLock l(sink->lock_);
         if (have_gen && cb_gen != sink->timer_gen_) return S_OK;
+        if (have_gen) sink->fired_gen_ = cb_gen;
         sink->timer_gen_++;
         sink->timer_active_ = false;
         old_key.swap(sink->timer_key_);
@@ -1065,7 +1075,7 @@ public:
     }
     DWORD type_count() override { return 1; }
     void type_at(DWORD, IMFMediaType_ *t) override { type_->CopyAllItems(t); }
-    size_t target() override { return ignore_clock_ ? 2 : 4; }
+    size_t target() override { return 4; }
     bool rateless() override { return ignore_clock_; }
     bool has_default_type() override { return true; }
     bool use_clock_timer() override { return !ignore_clock_; }
@@ -2031,10 +2041,10 @@ public:
         pthread_mutex_destroy(&lock_);
     }
 
-    void add_fixed_stream(const GUID &major, IMFMediaType_ *initial)
+    void add_fixed_stream(const GUID &major, IMFMediaType_ *initial, DWORD id)
     {
         size_t idx = streams_.size();
-        streams_.push_back(new ArchiveStreamSink(this, idx, (DWORD)idx, major, initial));
+        streams_.push_back(new ArchiveStreamSink(this, idx, id, major, initial));
     }
 
 #ifdef TT_HAVE_FFMPEG
@@ -2935,12 +2945,12 @@ HRESULT create_av_archive_sink(ArchiveKind kind, IMFByteStream_ *bs, IMFMediaTyp
 {
     if (!out) return E_POINTER;
     *out = nullptr;
-    if (!bs || (!video && !audio)) return E_INVALIDARG;
+    if (!bs) return E_INVALIDARG;
     if (video && !archive_type_supported(kind, MFMediaType_Video, video)) return MF_E_INVALIDMEDIATYPE;
     if (audio && !archive_type_supported(kind, MFMediaType_Audio, audio)) return MF_E_INVALIDMEDIATYPE;
     ArchiveMediaSink *sink = new ArchiveMediaSink(kind, bs);
-    if (video) sink->add_fixed_stream(MFMediaType_Video, video);
-    if (audio) sink->add_fixed_stream(MFMediaType_Audio, audio);
+    if (video) sink->add_fixed_stream(MFMediaType_Video, video, 1);
+    if (audio) sink->add_fixed_stream(MFMediaType_Audio, audio, 2);
     *out = sink;
     return S_OK;
 }
@@ -2953,7 +2963,7 @@ HRESULT create_audio_archive_sink(ArchiveKind kind, IMFByteStream_ *bs, IMFMedia
     if (audio_required && !audio) return E_INVALIDARG;
     if (audio && !archive_type_supported(kind, MFMediaType_Audio, audio)) return MF_E_INVALIDMEDIATYPE;
     ArchiveMediaSink *sink = new ArchiveMediaSink(kind, bs);
-    sink->add_fixed_stream(MFMediaType_Audio, audio);
+    sink->add_fixed_stream(MFMediaType_Audio, audio, 0);
     *out = sink;
     return S_OK;
 }

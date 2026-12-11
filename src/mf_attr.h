@@ -77,11 +77,19 @@ template <class Derived, class I> class Attributes : public tt::Com<Derived, I> 
 protected:
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     std::vector<std::pair<GUID, Value>> items_;
-    Value *find(const GUID &k) { for (auto &i : items_) if (guid_eq(i.first, k)) return &i.second; return nullptr; }
+    Value *find(const GUID &k)
+    {
+        const GUID *pk = tt_refiid_ptr(k);
+        if (!pk || !tt_mem_readable(pk, sizeof(GUID))) return nullptr;
+        for (auto &i : items_) if (guid_eq(i.first, *pk)) return &i.second;
+        return nullptr;
+    }
     HRESULT get(const GUID &k, DWORD vt, Value *out)
     {
+        const GUID *pk = tt_refiid_ptr(k);
+        if (!pk || !tt_mem_readable(pk, sizeof(GUID))) return E_POINTER;
         tt::ScopedLock l(lock_);
-        Value *v = find(k);
+        Value *v = find(*pk);
         if (!v) return MF_E_ATTRIBUTENOTFOUND;
         if (v->vt != vt) return MF_E_INVALIDTYPE;
         *out = *v;
@@ -89,8 +97,10 @@ protected:
     }
     HRESULT set(const GUID &k, const Value &v)
     {
+        const GUID *pk = tt_refiid_ptr(k);
+        if (!pk || !tt_mem_readable(pk, sizeof(GUID))) return E_POINTER;
         tt::ScopedLock l(lock_);
-        if (Value *e = find(k)) *e = v; else items_.push_back({ k, v });
+        if (Value *e = find(*pk)) *e = v; else items_.push_back({ *pk, v });
         return S_OK;
     }
 public:

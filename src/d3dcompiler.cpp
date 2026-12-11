@@ -438,6 +438,168 @@ void dxbc_checksum(unsigned char *d, size_t n)
     m.block(b);
     for (int i = 0; i < 4; i++) wr32(d + 4 + 4 * i, m.s[i]);
 }
+/* vkd3d-shader emits declared Mask into ISGN/OSGN ReadWriteMask instead of per-component usage;
+ * compute exact SM4/5 input read masks and output unwritten masks from SHDR/SHEX bytecode. */
+static void fix_dxbc_sig_masks(ID3DBlob_ *blob)
+{
+    if (!blob) return;
+    unsigned char *d = (unsigned char *)blob->GetBufferPointer();
+    size_t n = blob->GetBufferSize();
+    if (!d || n < 36 || rd32(d) != TAG_DXBC) return;
+    uint32_t total = rd32(d + 24), nchunks = rd32(d + 28);
+    if (total < 36 || total > n || nchunks > 64 || 32u + 4u * nchunks > total) return;
+    unsigned char *isgn = nullptr, *osgn = nullptr, *shdr = nullptr;
+    uint32_t isgn_sz = 0, osgn_sz = 0, shdr_sz = 0;
+    for (uint32_t i = 0; i < nchunks; i++) {
+        uint32_t off = rd32(d + 32 + 4 * i);
+        if (off > total - 8) return;
+        uint32_t tag = rd32(d + off), csz = rd32(d + off + 4);
+        if (csz > total - 8 - off) return;
+        if (tag == 0x4e475349u /* ISGN */) { isgn = d + off + 8; isgn_sz = csz; }
+        else if (tag == 0x4e47534fu /* OSGN */) { osgn = d + off + 8; osgn_sz = csz; }
+        else if (tag == 0x52444853u /* SHDR */ || tag == 0x58454853u /* SHEX */) { shdr = d + off + 8; shdr_sz = csz; }
+    }
+    if (!shdr || shdr_sz < 8 || (!isgn && !osgn)) return;
+    uint32_t nwords = shdr_sz / 4;
+    uint32_t prog_words = rd32(shdr + 4);
+    if (prog_words < 2 || prog_words > nwords) return;
+    uint32_t stype = (rd32(shdr) >> 16) & 0xffffu;
+    if (stype > 2u) return; /* VS/PS/GS only */
+
+    uint8_t in_read[64] = {}, out_written[64] = {};
+    bool prim_id_read = false, depth_written = false, cov_written = false;
+    auto rd_w = [&](uint32_t idx) -> uint32_t { return rd32(shdr + 4 * idx); };
+
+    struct OpParsed {
+        uint32_t type = 0, dim = 0, reg = 0;
+        uint8_t mask = 0;
+        bool direct = true, is_swizzle = false;
+        uint32_t tok = 0;
+    };
+    auto parse_op = [&](uint32_t &cur, uint32_t end, OpParsed &op) -> bool {
+        if (cur >= end) return false;
+        uint32_t tok = rd_w(cur++);
+        op.tok = tok;
+        uint32_t num_comp = tok & 3u;
+        uint32_t sel_mode = (tok >> 2) & 3u;
+        op.type = (tok >> 12) & 0xffu;
+        op.dim = (tok >> 20) & 3u;
+        uint32_t ext = (tok >> 31) & 1u;
+        while (ext && cur < end) ext = (rd_w(cur++) >> 31) & 1u;
+        if (op.type == 4 /* IMM32 */) {
+            uint32_t cnt = (num_comp == 1) ? 1u : (num_comp == 2 ? 4u : 0u);
+            if (cur + cnt > end) return false;
+            cur += cnt;
+            return true;
+        }
+        if (op.type == 5 /* IMM64 */) {
+            uint32_t cnt = (num_comp == 1) ? 2u : (num_comp == 2 ? 8u : 0u);
+            if (cur + cnt > end) return false;
+            cur += cnt;
+            return true;
+        }
+        if (num_comp == 1) op.mask = 0x1;
+        else if (num_comp == 2) {
+            if (sel_mode == 0) op.mask = (uint8_t)((tok >> 4) & 0xfu);
+            else if (sel_mode == 1) { op.is_swizzle = true; op.mask = 0xf; }
+            else if (sel_mode == 2) op.mask = (uint8_t)(1u << ((tok >> 4) & 3u));
+        }
+        for (uint32_t k = 0; k < op.dim; k++) {
+            uint32_t rep = (tok >> (22 + 3 * k)) & 7u;
+            if (rep == 0 /* IMM32 */) {
+                if (cur >= end) return false;
+                op.reg = rd_w(cur++);
+            } else if (rep == 1 /* IMM64 */) {
+                if (cur + 2 > end) return false;
+                cur += 2;
+                op.direct = false;
+            } else {
+                op.direct = false;
+                return false; /* relative indexing: abort conservatively */
+            }
+        }
+        return true;
+    };
+
+    for (uint32_t pos = 2; pos < prog_words;) {
+        uint32_t tok = rd_w(pos);
+        uint32_t opc = tok & 0x7ffu;
+        if (opc == 53 /* CUSTOMDATA */) {
+            if (pos + 1 >= prog_words) return;
+            uint32_t clen = rd_w(pos + 1);
+            if (clen < 2 || clen > prog_words - pos) return;
+            pos += clen;
+            continue;
+        }
+        uint32_t ilen = (tok >> 24) & 0x7fu;
+        if (ilen == 0 || ilen > prog_words - pos) return;
+        uint32_t end = pos + ilen;
+        if (!tt_d3dc::is_sm4_non_exec_opcode(opc)) {
+            uint32_t cur = pos + 1;
+            uint32_t ext = tok >> 31;
+            while (ext && cur < end) ext = rd_w(cur++) >> 31;
+            uint8_t dst_mask = 0xf;
+            bool no_dst = (opc == 0x03 /* BREAKC */ || opc == 0x0c /* CONTINUEC */ || opc == 0x0d /* CUT */ ||
+                           opc == 0x12 /* DISCARD */ || opc == 0x13 /* EMIT */ || opc == 0x16 /* CALL */ ||
+                           opc == 0x17 /* CALLC */ || opc == 0x1f /* IF */ || opc == 0x3a /* SWITCH */ ||
+                           opc == 0x3e /* RET */ || opc == 0x3f /* RETC */);
+            uint32_t n_dst = no_dst ? 0u : ((opc == 0x4d /* SINCOS */ || opc == 0x26 /* IMUL */ || opc == 0x51 /* UMUL */ ||
+                                             opc == 0x4e /* UDIV */ || opc == 0x4f /* UADDC */ || opc == 0x50 /* USUBB */) ? 2u : 1u);
+            uint8_t fixed_src_lanes = (opc == 0x0f /* DP2 */) ? 0x3 : (opc == 0x10 /* DP3 */) ? 0x7 : (opc == 0x11 /* DP4 */) ? 0xf : 0;
+            uint32_t oi = 0;
+            while (cur < end) {
+                OpParsed op;
+                if (!parse_op(cur, end, op)) return;
+                bool is_dst = oi < n_dst;
+                if (is_dst) {
+                    if (oi == 0 && op.type != 13 /* NULL */) dst_mask = op.mask;
+                    if (op.type == 2 /* OUTPUT */ && op.direct && op.reg < 64) out_written[op.reg] |= op.mask;
+                    else if (op.type == 21 || op.type == 26 || op.type == 27) depth_written = true;
+                    else if (op.type == 14) cov_written = true;
+                } else {
+                    uint8_t rmask = op.mask;
+                    if (op.is_swizzle) {
+                        uint8_t lanes = fixed_src_lanes ? fixed_src_lanes : dst_mask;
+                        rmask = 0;
+                        for (int c = 0; c < 4; c++)
+                            if (lanes & (1u << c)) rmask |= (uint8_t)(1u << ((op.tok >> (4 + 2 * c)) & 3u));
+                    }
+                    if (op.type == 1 /* INPUT */ && op.direct && op.reg < 64) in_read[op.reg] |= rmask;
+                    else if (op.type == 11 /* INPUT_PRIMITIVEID */) prim_id_read = true;
+                }
+                oi++;
+            }
+        }
+        pos = end;
+    }
+
+    bool changed = false;
+    if (isgn && isgn_sz >= 8) {
+        uint32_t cnt = rd32(isgn);
+        for (uint32_t i = 0; i < cnt && (size_t)i * 24u + 24u <= (size_t)isgn_sz - 8u; i++) {
+            unsigned char *e = isgn + 8u + i * 24u;
+            uint32_t sysv = rd32(e + 8), reg = rd32(e + 16);
+            uint8_t mask = e[20], rw = e[21], nw = rw;
+            if (reg < 64) nw = (uint8_t)(in_read[reg] & mask);
+            else if (sysv == 7 /* PRIMITIVE_ID */) nw = prim_id_read ? (uint8_t)(mask & 1u) : 0;
+            if (nw != rw) { e[21] = nw; changed = true; }
+        }
+    }
+    if (osgn && osgn_sz >= 8) {
+        uint32_t cnt = rd32(osgn);
+        for (uint32_t i = 0; i < cnt && (size_t)i * 24u + 24u <= (size_t)osgn_sz - 8u; i++) {
+            unsigned char *e = osgn + 8u + i * 24u;
+            uint32_t sysv = rd32(e + 8), reg = rd32(e + 16);
+            uint8_t rw = e[21], nw = rw;
+            if (reg < 64) nw = (uint8_t)((~out_written[reg]) & 0xfu);
+            else if (sysv == 65 || sysv == 67 || sysv == 68) nw = depth_written ? 0xe : 0xf;
+            else if (sysv == 66) nw = cov_written ? 0xe : 0xf;
+            if (nw != rw) { e[21] = nw; changed = true; }
+        }
+    }
+    if (changed) dxbc_checksum(d, total);
+}
+
 template <unsigned V> HRESULT compile2(const void *data, SIZE_T size, const char *file, const SHADER_MACRO *defs, ID3DInclude_ *inc,
                                        const char *entry, const char *target, UINT flags, UINT eff, UINT sflags, const void *sdata,
                                        SIZE_T ssize, ID3DBlob_ **shader, ID3DBlob_ **errors)
@@ -448,7 +610,9 @@ template <unsigned V> HRESULT compile2(const void *data, SIZE_T size, const char
     if (!load()) return MOD_NOT_FOUND;
     std_include si;
     if (inc == STANDARD_INCLUDE) { si.base = dir_of(widen(file)); inc = &si; }
-    return vk.compile2(data, size, file, defs, inc, entry, target, flags, eff, sflags, sdata, ssize, shader, errors, V);
+    HRESULT hr = vk.compile2(data, size, file, defs, inc, entry, target, flags, eff, sflags, sdata, ssize, shader, errors, V);
+    if (hr >= 0 && shader && *shader) fix_dxbc_sig_masks(*shader);
+    return hr;
 }
 template <unsigned V> HRESULT preprocess_impl(const void *d, SIZE_T n, const char *file, const SHADER_MACRO *defs, ID3DInclude_ *inc,
                                               ID3DBlob_ **out, ID3DBlob_ **err)

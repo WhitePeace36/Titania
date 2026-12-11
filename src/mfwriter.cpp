@@ -315,12 +315,31 @@ public:
     HRESULT WINAPI PlaceEncodingParameters(DWORD index, IMFAttributes_ *params) override;
 };
 
+class FileMediaSink final : public IMFMediaSink_ {
+public:
+    Writer *w;
+    explicit FileMediaSink(Writer *o) : w(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetCharacteristics(DWORD *caps) override { if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER; *caps = 0x8u /* MEDIASINK_RATELESS */; return S_OK; }
+    HRESULT WINAPI AddStreamSink(DWORD, IMFMediaType_ *, IMFStreamSink_ **out) override { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return MF_E_STREAMSINKS_FIXED; }
+    HRESULT WINAPI RemoveStreamSink(DWORD) override { return MF_E_STREAMSINKS_FIXED; }
+    HRESULT WINAPI GetStreamSinkCount(DWORD *n) override;
+    HRESULT WINAPI GetStreamSinkByIndex(DWORD, IMFStreamSink_ **out) override { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetStreamSinkById(DWORD, IMFStreamSink_ **out) override { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return MF_E_INVALIDSTREAMNUMBER; }
+    HRESULT WINAPI SetPresentationClock(IMFPresentationClock_ *) override { return S_OK; }
+    HRESULT WINAPI GetPresentationClock(IMFPresentationClock_ **out) override { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return MF_E_NO_CLOCK; }
+    HRESULT WINAPI Shutdown() override { return S_OK; }
+};
+
 class Writer final : public tt::Com<Writer, IMFSinkWriterEx_> {
 public:
     enum State { INITIAL, WRITING, FINALIZING, FINALIZED, FAILED };   /* FAILED: BeginWriting failed halfway */
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     pthread_cond_t cond_ = PTHREAD_COND_INITIALIZER;   /* ops, throttling, sink requests, finalization */
     EncoderConfig config_{ this };
+    FileMediaSink file_sink_{ this };
     State state_ = INITIAL;
     std::vector<Stream *> streams_;
     std::deque<Op> ops_;
@@ -415,7 +434,8 @@ public:
             s->sink = ss;
             IMFMediaTypeHandler_ *h = nullptr;
             if (ss->GetMediaTypeHandler(&h) >= 0) {   /* the current type, else the first it takes */
-                if (h->GetCurrentMediaType(&s->target) < 0) h->GetMediaTypeByIndex(0, &s->target);
+                if (h->GetCurrentMediaType(&s->target) < 0 && h->GetMediaTypeByIndex(0, &s->target) >= 0 && s->target)
+                    h->SetCurrentMediaType(s->target);
                 h->Release();
             }
             GUID major;
@@ -1323,10 +1343,15 @@ public:
         {
             tt::ScopedLock l(lock_);
             if (index == MEDIASINK) {
-                if (!sink_) return MF_E_UNSUPPORTED_SERVICE;   /* the URL writers' sink is not an object here */
-                if (guid_eq(service, GUID_NULL_)) return sink_->QueryInterface(iid, out);
-                hr = sink_->QueryInterface(IID_IMFGetService, (void **)&gs);
-                if (hr >= 0) hr = gs->GetService(service, iid, out);
+                if (sink_) {
+                    if (guid_eq(service, GUID_NULL_)) return sink_->QueryInterface(iid, out);
+                    hr = sink_->QueryInterface(IID_IMFGetService, (void **)&gs);
+                    if (hr >= 0) hr = gs->GetService(service, iid, out);
+                } else if (fmt_ && state_ >= WRITING && guid_eq(service, GUID_NULL_)) {
+                    return file_sink_.QueryInterface(iid, out);
+                } else {
+                    return MF_E_UNSUPPORTED_SERVICE;
+                }
             } else if (!stream(index)) {
                 return MF_E_INVALIDSTREAMNUMBER;
             }
@@ -1463,6 +1488,28 @@ HRESULT WINAPI SinkEvents::Invoke(IMFAsyncResult_ *r)
     if (!alive || sink_->BeginGetEvent(this, nullptr) < 0) Release();   /* the pending request's reference */
     return S_OK;
 }
+HRESULT WINAPI FileMediaSink::QueryInterface(const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    if (guid_eq(*piid, IID_IUnknown) || guid_eq(*piid, IID_IMFMediaSink)) {
+        w->AddRef();
+        *out = static_cast<IMFMediaSink_ *>(this);
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+ULONG WINAPI FileMediaSink::AddRef() { return w->AddRef(); }
+ULONG WINAPI FileMediaSink::Release() { return w->Release(); }
+HRESULT WINAPI FileMediaSink::GetStreamSinkCount(DWORD *n)
+{
+    if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
+    tt::ScopedLock l(w->lock_);
+    *n = (DWORD)w->streams_.size();
+    return S_OK;
+}
 }   /* namespace */
 
 static HRESULT create_writer(const WCHAR *url, IMFByteStream_ *bs, IMFMediaSink_ *sink, IMFAttributes_ *attrs, IMFSinkWriter_ **out)
@@ -1514,9 +1561,11 @@ static WINAPI HRESULT tt_MFCreateSinkWriterFromURL(const WCHAR *url, IMFByteStre
 }
 static WINAPI HRESULT tt_MFCreateSinkWriterFromMediaSink(IMFMediaSink_ *sink, IMFAttributes_ *attrs, IMFSinkWriter_ **out)
 {
-    if (!out) return E_POINTER;
-    *out = nullptr;
-    if (!sink) return E_INVALIDARG;
+    if (out) {
+        if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+    }
+    if (!sink || !out) return E_INVALIDARG;
     return create_writer(nullptr, nullptr, sink, attrs, out);
 }
 

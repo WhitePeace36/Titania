@@ -877,6 +877,7 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
         MtBox *current = nullptr;
         StreamBox *stream = nullptr;
         tt_mf_ifaces::ComRef<IMFTransform_> *dec_mft = nullptr;
+        tt_mf_ifaces::ComRef<IMFTransform_> *vp_mft = nullptr;
         bool video = false;
         bool eos = false;
         bool has_ts = false;
@@ -888,6 +889,7 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     IMFMediaSource_ *source_ = nullptr;
     IMFPresentationDescriptor_ *pd_ = nullptr;
+    tt::IUnknown *d3d_mgr_ = nullptr;
     std::vector<StreamInfo> streams_;
     bool shutdown_src_ = false;
     bool need_restart_ = true;
@@ -1027,9 +1029,11 @@ public:
             if (s.stream) s.stream->unpin();
             if (s.current) s.current->unpin();
             if (s.dec_mft) s.dec_mft->drop();
+            if (s.vp_mft) s.vp_mft->drop();
             if (s.native) s.native->Release();
             if (s.sd) s.sd->Release();
         }
+        if (d3d_mgr_) d3d_mgr_->Release();
         if (pd_) pd_->Release();
         if (source_) {
             if (shutdown_src_) source_->Shutdown();
@@ -1048,6 +1052,7 @@ public:
         UINT32 dis = 0;
         if (attrs && attrs->GetUINT32(kDisconnectOnShutdown, &dis) >= 0 && dis)
             want_shutdown = false;
+        if (attrs) attrs->GetUnknown(MF_SOURCE_READER_D3D_MANAGER, IID_IUnknown, (void **)&d3d_mgr_);
         source_ = src;
         source_->AddRef();
         HRESULT hr = source_->CreatePresentationDescriptor(&pd_);
@@ -1256,6 +1261,7 @@ public:
         }
         MtBox *old = nullptr;
         tt_mf_ifaces::ComRef<IMFTransform_> *old_mft = nullptr;
+        tt_mf_ifaces::ComRef<IMFTransform_> *old_vp = nullptr;
         bool pinned = false;
         {
             tt::ScopedLock l(lock_);
@@ -1271,12 +1277,28 @@ public:
             s->current = next;
             old_mft = s->dec_mft;
             s->dec_mft = nullptr;
+            old_vp = s->vp_mft;
+            s->vp_mft = nullptr;
             if (want_dec_mft && native_ref && cur_ref) { next->pin(); pinned = true; }
         }
         if (old) old->unpin();
         if (old_mft) old_mft->drop();
+        if (old_vp) old_vp->drop();
         if (pinned) {
             IMFTransform_ *mft = nullptr;
+            IMFTransform_ *vp_mft = nullptr;
+            auto attach_d3d = [&](IMFTransform_ *cand) {
+                if (!d3d_mgr_ || !cand) return;
+                IMFAttributes_ *ma = nullptr;
+                if (cand->GetAttributes(&ma) >= 0 && ma) {
+                    static constexpr GUID MF_SA_D3D11_AWARE_ = { 0x206b4fc8, 0xfcf9, 0x4c51, { 0xaf, 0xe3, 0x97, 0x64, 0x36, 0x9e, 0x33, 0xa0 } };
+                    UINT32 aware = 0, aware11 = 0;
+                    bool ok = (ma->GetUINT32(MF_SA_D3D_AWARE, &aware) >= 0 && aware) ||
+                              (ma->GetUINT32(MF_SA_D3D11_AWARE_, &aware11) >= 0 && aware11);
+                    ma->Release();
+                    if (ok) cand->ProcessMessage(2 /* MFT_MESSAGE_SET_D3D_MANAGER */, (ULONG_PTR)d3d_mgr_);
+                }
+            };
             /* Prefer registered local/sync decoder MFTs (MFTEnumEx) before built-in CLSID fallback */
             struct MFT_RTI_ { GUID major, sub; };
             typedef HRESULT (WINAPI *enum_ex_t)(GUID, UINT32, const MFT_RTI_ *, const MFT_RTI_ *, IMFActivate_ ***, UINT32 *);
@@ -1294,6 +1316,7 @@ public:
                         if (!mft && acts[i]) {
                             IMFTransform_ *cand = nullptr;
                             if (acts[i]->ActivateObject(IID_IMFTransform, (void **)&cand) >= 0 && cand) {
+                                attach_d3d(cand);
                                 if (cand->SetInputType(0, native_ref, 0) >= 0 && cand->SetOutputType(0, cur_ref, 0) >= 0) {
                                     mft = cand;
                                 } else {
@@ -1305,11 +1328,54 @@ public:
                     }
                     if (pCoFree) pCoFree(acts);
                 }
+                /* If no decoder outputs the requested subtype directly, chain decoder -> VideoProcessorMFT */
+                if (!mft && guid_eq(nmajor_saved, MFMediaType_Video)) {
+                    acts = nullptr;
+                    nacts = 0;
+                    if (pEnumEx(cat, 0x10u | 0x01u | 0x40u, &in_info, nullptr, &acts, &nacts) >= 0 && acts) {
+                        for (UINT32 i = 0; i < nacts; i++) {
+                            if (!mft && acts[i]) {
+                                IMFTransform_ *cand = nullptr;
+                                if (acts[i]->ActivateObject(IID_IMFTransform, (void **)&cand) >= 0 && cand) {
+                                    attach_d3d(cand);
+                                    if (cand->SetInputType(0, native_ref, 0) >= 0) {
+                                        if (cand->SetOutputType(0, cur_ref, 0) >= 0) {
+                                            mft = cand;
+                                        } else {
+                                            for (DWORD j = 0; j < 32 && !mft; j++) {
+                                                IMFMediaType_ *dec_out = nullptr;
+                                                if (cand->GetOutputAvailableType(0, j, &dec_out) < 0 || !dec_out) break;
+                                                if (cand->SetOutputType(0, dec_out, 0) >= 0) {
+                                                    IMFTransform_ *vp = nullptr;
+                                                    if (tt_com_create(CLSID_VideoProcessorMFT, IID_IMFTransform, (void **)&vp) >= 0 && vp) {
+                                                        if (vp->SetInputType(0, dec_out, 0) >= 0 && vp->SetOutputType(0, cur_ref, 0) >= 0) {
+                                                            mft = cand;
+                                                            vp_mft = vp;
+                                                        } else {
+                                                            vp->Release();
+                                                        }
+                                                    }
+                                                }
+                                                dec_out->Release();
+                                            }
+                                            if (!mft) cand->Release();
+                                        }
+                                    } else {
+                                        cand->Release();
+                                    }
+                                }
+                            }
+                            if (acts[i]) acts[i]->Release();
+                        }
+                        if (pCoFree) pCoFree(acts);
+                    }
+                }
             }
             if (!mft) {
                 if (const GUID *clsid = decoder_mft_clsid(nsub_saved)) {
                     IMFTransform_ *cand = nullptr;
                     if (tt_com_create(*clsid, IID_IMFTransform, (void **)&cand) >= 0 && cand) {
+                        attach_d3d(cand);
                         if (cand->SetInputType(0, native_ref, 0) >= 0 && cand->SetOutputType(0, cur_ref, 0) >= 0)
                             mft = cand;
                         else
@@ -1318,14 +1384,18 @@ public:
                 }
             }
             if (mft) {
+                IMFTransform_ *tail = vp_mft ? vp_mft : mft;
                 IMFMediaType_ *actual_out = nullptr;
                 MtBox *updated_cur = nullptr;
-                if (mft->GetOutputCurrentType(0, &actual_out) >= 0 && actual_out) {
+                if (tail->GetOutputCurrentType(0, &actual_out) >= 0 && actual_out) {
+                    if (guid_eq(nmajor_saved, MFMediaType_Video)) actual_out->SetUINT32(MF_MT_COMPRESSED, 0);
                     updated_cur = new (std::nothrow) MtBox(actual_out);
                     if (!updated_cur) actual_out->Release();
                 }
                 auto *ref = tt_mf_ifaces::ComRef<IMFTransform_>::adopt(mft);
+                auto *vp_ref = vp_mft ? tt_mf_ifaces::ComRef<IMFTransform_>::adopt(vp_mft) : nullptr;
                 tt_mf_ifaces::ComRef<IMFTransform_> *drop_mft = nullptr;
+                tt_mf_ifaces::ComRef<IMFTransform_> *drop_vp = nullptr;
                 MtBox *drop_cur = nullptr;
                 {
                     tt::ScopedLock l(lock_);
@@ -1333,6 +1403,9 @@ public:
                         drop_mft = s->dec_mft;
                         s->dec_mft = ref;
                         ref = nullptr;
+                        drop_vp = s->vp_mft;
+                        s->vp_mft = vp_ref;
+                        vp_ref = nullptr;
                         if (updated_cur) {
                             drop_cur = s->current;
                             s->current = updated_cur;
@@ -1341,7 +1414,9 @@ public:
                     }
                 }
                 if (ref) ref->drop();
+                if (vp_ref) vp_ref->drop();
                 if (drop_mft) drop_mft->drop();
+                if (drop_vp) drop_vp->drop();
                 if (updated_cur) updated_cur->unpin();
                 if (drop_cur) drop_cur->unpin();
             }
@@ -1697,7 +1772,7 @@ public:
             memset(category, 0, sizeof(*category));
         }
         tt_mf_ifaces::ComRef<IMFTransform_> *ref = nullptr;
-        bool is_video = false;
+        bool is_video = false, is_vp = false;
         {
             tt::ScopedLock l(lock_);
             StreamInfo *s = stream_of(index);
@@ -1706,11 +1781,17 @@ public:
                 ref = s->dec_mft;
                 ref->grab();
                 is_video = s->video;
+            } else if (transform_index == 1 && s->dec_mft && s->vp_mft) {
+                ref = s->vp_mft;
+                ref->grab();
+                is_video = s->video;
+                is_vp = true;
             } else {
                 return MF_E_INVALIDINDEX;
             }
         }
-        if (category) *category = is_video ? MFT_CATEGORY_VIDEO_DECODER : MFT_CATEGORY_AUDIO_DECODER;
+        if (category) *category = is_vp ? MFT_CATEGORY_VIDEO_PROCESSOR
+                                        : (is_video ? MFT_CATEGORY_VIDEO_DECODER : MFT_CATEGORY_AUDIO_DECODER);
         ref->ptr->AddRef();
         *transform = ref->ptr;
         ref->drop();
