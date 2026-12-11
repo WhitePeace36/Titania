@@ -1399,12 +1399,11 @@ static const char *required_gl_ext(const char *name)
 }
 static WINAPI void *tt_wglGetProcAddress(const char *name)
 {
+    if (!cur_ctx) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     size_t len = 0;
     if (!name || !tt_safe_strnlen(name, 1, 256, &len) || len == 0 || len >= 256 || !gl_ready()) return nullptr;
     for (auto &e : wgl_ext) if (!strcmp(e.name, name)) return e.fn;
-    if (cur_ctx) {
-        if (const char *req = required_gl_ext(name); req && !gl_ctx_has_ext(req)) return nullptr;
-    }
+    if (const char *req = required_gl_ext(name); req && !gl_ctx_has_ext(req)) return nullptr;
     const gl_func *f = gl_find(name);
     return f && *f->host != (void *)gl_noop ? f->thunk : nullptr;
 }

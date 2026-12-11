@@ -768,7 +768,8 @@ HRESULT WINAPI BitmapLock::MilSub::GetPixelFormat(int *f)
 HRESULT new_bitmap(UINT w, UINT h, const GUID &fmt, Bitmap **out)
 {
     const wic_pf *pf = wic_pf_find(fmt);
-    if (!pf || !pf->bpp) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+    if (!pf) return WINCODEC_ERR_COMPONENTNOTFOUND;
+    if (!pf->bpp) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
     if (!w || !h) return E_INVALIDARG;
     uint64_t stride = (((uint64_t)pf->bpp * w + 31) / 32) * 4;
     size_t size = 0;
@@ -1609,7 +1610,8 @@ public:
         if (!fmt || !buf || !b) return E_INVALIDARG;
         *b = nullptr;
         const wic_pf *pf = wic_pf_find(*fmt);
-        if (!pf || !pf->bpp) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
+        if (!pf) return WINCODEC_ERR_COMPONENTNOTFOUND;
+        if (!pf->bpp) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT;
         if (!w || !h) return E_INVALIDARG;
         uint64_t rb = ((uint64_t)pf->bpp * w + 7) / 8;
         if (stride < rb) return E_INVALIDARG;

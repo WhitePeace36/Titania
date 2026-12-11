@@ -54,7 +54,7 @@ static void clear(ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11Texture2D *
 static void test_api(HWND w, HWND w2)
 {
     IDCompositionDevice *d = NULL;
-    CHECK_HR(DCompositionCreateDevice(NULL, __uuidof(IDCompositionDevice), NULL), E_POINTER);
+    CHECK_HR(DCompositionCreateDevice(NULL, __uuidof(IDCompositionDevice), NULL), E_INVALIDARG);
     CHECK_HR(DCompositionCreateDevice(NULL, __uuidof(IDXGIDevice), (void **)&d), E_NOINTERFACE);
     CHECK(d == NULL);
     CHECK_HR(DCompositionCreateDevice(NULL, __uuidof(IDCompositionDevice), (void **)&d), S_OK);

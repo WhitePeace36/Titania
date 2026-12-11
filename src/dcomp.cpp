@@ -2340,7 +2340,7 @@ HRESULT core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out)
 /* the rendering device: an IDXGIDevice (DCompositionCreateDevice) or any IUnknown that is one (2/3); NULL: none */
 HRESULT create(tt::IUnknown *dev, const GUID *iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out) return E_INVALIDARG;
     *out = NULL;
     if (!iid) return E_INVALIDARG;
     /* TITANIA_DCOMP=0: no DirectComposition, as before topic 107 (Chromium then presents to its window itself) */

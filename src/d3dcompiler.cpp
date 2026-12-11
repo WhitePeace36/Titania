@@ -646,11 +646,13 @@ template <unsigned V> HRESULT compile2(const void *data, SIZE_T size, const char
 {
     if (shader) *shader = nullptr;
     if (errors) *errors = nullptr;
-    if (!data || !target || !shader) return E_INVALIDARG_;
+    if (!target || !shader) return E_INVALIDARG_;
+    if (!data) return E_FAIL_;
     if (!load()) return MOD_NOT_FOUND;
     std_include si;
     if (inc == STANDARD_INCLUDE) { si.base = dir_of(widen(file)); inc = &si; }
     HRESULT hr = vk.compile2(data, size, file, defs, inc, entry, target, flags, eff, sflags, sdata, ssize, shader, errors, V);
+    if (hr == E_NOTIMPL) hr = D3DERR_INVALIDCALL_;
     if (hr >= 0 && shader && *shader) fix_dxbc_sig_masks(*shader);
     return hr;
 }
@@ -670,7 +672,7 @@ HRESULT disassemble_dxbc_impl(const void *data, SIZE_T size, UINT flags, const c
 {
     if (!out) return E_INVALIDARG_;
     *out = nullptr;
-    if (!data || !size) return E_INVALIDARG_;
+    if (!data || !size) return D3DERR_INVALIDCALL_;
     if (!load() || !vk.disassemble) return MOD_NOT_FOUND;
     return vk.disassemble(data, size, flags, comments, out);
 }
@@ -1007,7 +1009,7 @@ static WINAPI HRESULT tt_D3DDisassemble(const void *d, SIZE_T n, UINT flags, con
 {
     if (!out) return E_INVALIDARG_;
     *out = nullptr;
-    if (!d || !n) return E_INVALIDARG_;
+    if (!d || !n) return D3DERR_INVALIDCALL_;
     if (!load() || !vk.disassemble) return MOD_NOT_FOUND;
     return vk.disassemble(d, n, flags, comments, out);
 }

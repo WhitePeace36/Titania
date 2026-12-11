@@ -1409,18 +1409,33 @@ static WINAPI LONG tt_DwmFlush(void)
     tt_vblank_wait(dwm_monitor(), tt_vblank_now());
     return S_OK;
 }
+static bool dwm_is_desktop(HWND h)
+{
+    if (!h) return false;
+    typedef HWND (WINAPI *gdw_t)(void);
+    static void *slot_;
+    auto fn = (gdw_t)tt_cached_builtin(&slot_, "user32", "GetDesktopWindow");
+    return fn && h == fn();
+}
 static WINAPI LONG tt_DwmGetWindowAttribute(HWND h, DWORD a, void *v, DWORD n)
 {
     if (!v) return E_INVALIDARG;
     tt_window *w = tt_window_get(h);
-    if (!w) return (LONG)0x80070006;   /* E_HANDLE */
+    if (!w && !dwm_is_desktop(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (LONG)0x80070006; }   /* E_HANDLE */
+    if (!a || (a > 39 && a != 1029)) return E_INVALIDARG;
     if (a == 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */) {
-        if (w->style & 0x40000000u /* WS_CHILD */) return (LONG)0x80070006;   /* E_HANDLE */
+        if (w && (w->style & 0x40000000u /* WS_CHILD */)) return (LONG)0x80070006;   /* E_HANDLE */
         if (n < 16) return (LONG)0x8007007A;   /* E_NOT_SUFFICIENT_BUFFER */
-        memcpy(v, &w->rect, 16);
+        if (w) memcpy(v, &w->rect, 16); else memset(v, 0, 16);
         return S_OK;
     }
-    if (n >= 4) memset(v, 0, n);
+    if (a == 5 /* DWMWA_CAPTION_BUTTON_BOUNDS */) {
+        if (n < 16) return E_INVALIDARG;
+        memset(v, 0, n);
+        return S_OK;
+    }
+    if (n < 4) return E_INVALIDARG;
+    memset(v, 0, n);
     return S_OK;
 }
 /* Audit 5.5 (was S_OK for anything): an invalid window is E_HANDLE; an attribute that cannot be set (the get-only
@@ -1431,16 +1446,17 @@ static WINAPI LONG tt_DwmGetWindowAttribute(HWND h, DWORD a, void *v, DWORD n)
  * server-side frame) */
 static WINAPI LONG tt_DwmSetWindowAttribute(HWND h, DWORD a, const void *v, DWORD n)
 {
-    if (!tt_window_get(h)) return (LONG)0x80070006;   /* E_HANDLE */
+    if (!tt_window_get(h) && !dwm_is_desktop(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (LONG)0x80070006; }   /* E_HANDLE */
     if (!a || (a > 39 && a != 1029) || a == 1 || a == 5 || a == 9 || a == 14 || a == 37 || !v || n != 4) return E_INVALIDARG;
     return S_OK;
 }
-/* (was S_OK for anything) An invalid window is E_HANDLE, no margins E_INVALIDARG; accepted margins change nothing on
- * screen (no server-side frame to extend), as with the attributes above */
+/* An invalid window or NULL margins is E_INVALIDARG (setting ERROR_INVALID_WINDOW_HANDLE on invalid HWND);
+ * accepted margins change nothing on screen (no server-side frame to extend), as with the attributes above */
 static WINAPI LONG tt_DwmExtendFrameIntoClientArea(HWND h, const void *m)
 {
-    if (!tt_window_get(h)) return (LONG)0x80070006;   /* E_HANDLE */
-    return m ? S_OK : E_INVALIDARG;
+    if (!m) return E_INVALIDARG;
+    if (!tt_window_get(h) && !dwm_is_desktop(h)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return E_INVALIDARG; }
+    return S_OK;
 }
 /* MMCSS scheduling state of the process's DWM client: record per-process atomic MMCSS state for API parity
  * without mutating host Linux thread priorities/scheduling (left to the host scheduler). */
