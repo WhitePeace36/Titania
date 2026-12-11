@@ -653,18 +653,34 @@ static WINAPI int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
         TT_TRACE("WSAEventSelect(%p fd %d, mask %#x) state %d rd_eof %d armed %#x\n", (void *)h, r.fd, (unsigned)mask, s->state, (int)s->rd_eof, s->armed);
     s->nonblock = true;   /* WSAEventSelect makes the socket non-blocking, also after cancelling */
     if (e && (mask & WS_FD_READ) && !(s->recorded & WS_FD_READ) && (s->enabled & WS_FD_READ)) {
-        bool readable = false;
+        LONG fire = 0;
         if (s->type == SOCK_STREAM) {
-            char c;
-            readable = (s->state == ST_CONNECTED && recv(r.fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) > 0);
+            if (s->state == ST_CONNECTED) {
+                pollfd pf = { r.fd, (short)(POLLIN | POLLRDHUP | POLLHUP | POLLERR), 0 };
+                if (poll(&pf, 1, 0) > 0 && !(pf.revents & POLLERR)) {
+                    char c;
+                    ssize_t k = recv(r.fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+                    if (k > 0) {
+                        fire |= WS_FD_READ;
+                        s->errs[0] = 0;
+                        if (!s->rd_eof && !s->dead && (pf.revents & (POLLRDHUP | POLLHUP))) {
+                            s->rd_eof = true;
+                            fire |= WS_FD_CLOSE;
+                            s->errs[5] = 0;
+                        }
+                    } else if (k < 0 && errno != EAGAIN && errno != EINTR && !s->peek_err) {
+                        s->peek_err = errno;
+                    }
+                }
+            }
         } else if (s->state != ST_LISTENING && s->state != ST_CONNECTING) {
             pollfd pf = { r.fd, POLLIN, 0 };
-            readable = (poll(&pf, 1, 0) > 0 && (pf.revents & POLLIN));
+            if (poll(&pf, 1, 0) > 0 && (pf.revents & POLLIN)) {
+                fire |= WS_FD_READ;
+                s->errs[0] = 0;
+            }
         }
-        if (readable) {
-            s->errs[0] = 0;
-            post_events(s, WS_FD_READ);
-        }
+        if (fire) post_events(s, fire);
     }
     if (e && (s->recorded & mask)) signal_event(e);
     update_interest(s);

@@ -2492,9 +2492,12 @@ public:
             if (!probe_iunk(server)) return E_INVALIDARG;
             void *obj = nullptr;
             HRESULT hr = server->QueryInterface(iid_, &obj);
-            if (hr < 0 || !obj) return hr < 0 ? hr : E_NOINTERFACE;
-            if (!probe_iunk(obj)) return E_NOINTERFACE;
-            next = std::shared_ptr<tt::IUnknown>(static_cast<tt::IUnknown *>(obj), [](tt::IUnknown *p) { p->Release(); });
+            if (hr >= 0 && obj && probe_iunk(obj)) {
+                next = std::shared_ptr<tt::IUnknown>(static_cast<tt::IUnknown *>(obj), [](tt::IUnknown *p) { p->Release(); });
+            } else {
+                server->AddRef();
+                next = std::shared_ptr<tt::IUnknown>(server, [](tt::IUnknown *p) { p->Release(); });
+            }
         }
         std::shared_ptr<tt::IUnknown> old;
         pthread_mutex_lock(&mu_);
