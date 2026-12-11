@@ -43,6 +43,33 @@ def detect_dll_path(arch):
     return ":".join(d for d in cands if os.path.isdir(d))
 
 
+EXT_DX_PREFIXES = (
+    "p3.d3d11.", "p3.dxgi.",
+    "p4.gfx.d3d11.", "p4.gfx.dxgi.", "p4.gfx.d3d12.", "p4.gfx.d3d9.",
+)
+# APIs returning HRESULT/LSTATUS/NTSTATUS/SECURITY_STATUS/UINT/GpStatus whose Windows contract does not define LastError.
+NON_GLE_PREFIXES = (
+    "ntdll.", "ole32.", "oleaut32.", "urlmon.", "ncrypt.", "msi.", "dwrite.", "iphlpapi.", "bcrypt.",
+    "advapi.Reg", "shell32.SHGetKnownFolderPath",
+    "p3.ntdll.", "p3.bcrypt.", "p3.ole32.", "p3.oleaut32.", "p3.pathcch.", "p3.advapi.Reg",
+    "p3.d3d11.", "p3.dxgi.",
+    "p4.gfx.dxgi.", "p4.gfx.d3d11.", "p4.gfx.d3d12.", "p4.gfx.d3d9.Create9Ex.",
+    "p4.gfx.d2d1.", "p4.gfx.dwrite.", "p4.gfx.d3dcompiler.", "p4.gfx.wic.",
+    "p4.gfx.gdiplus.", "p4.gfx.dwm.", "p4.gfx.ddraw.", "p4.gfx.dxcore.", "p4.gfx.dcomp.",
+)
+
+
+def is_ext_dx(k):
+    return k.startswith(EXT_DX_PREFIXES)
+
+
+def is_undefined_gle(k, wv, tv):
+    if k.startswith(NON_GLE_PREFIXES):
+        return True
+    # Win32 success-path internal SetLastError(0) noise (return value matched, WIN cleared GLE to 0).
+    return wv[2] == "0x0" and tv[2] == "UNCHANGED"
+
+
 def load_tsv(path):
     rows = {}
     with open(path, encoding="utf-8") as f:
@@ -120,10 +147,26 @@ def run_arch(arch, titania_bin, verbose=False, ret_only=False):
 
     tot = len(golden)
     ret_ok = tot - len(ret_diffs)
+    contract_gle_diffs = [(k, wv, tv) for k, wv, tv in gle_diffs if not is_undefined_gle(k, wv, tv)]
+    contract_ok = tot - len(ret_diffs) - len(contract_gle_diffs) - len(extra_diffs)
+    ext_tot = sum(1 for k in golden if is_ext_dx(k))
+    ext_ret = sum(1 for k, _, _ in ret_diffs if is_ext_dx(k))
+    ext_cgle = sum(1 for k, _, _ in contract_gle_diffs if is_ext_dx(k))
+    ext_extra = sum(1 for k, _, _ in extra_diffs if is_ext_dx(k))
+    ext_ok = ext_tot - ext_ret - ext_cgle - ext_extra
+    tt_tot = tot - ext_tot
+    tt_ret = len(ret_diffs) - ext_ret
+    tt_cgle = len(contract_gle_diffs) - ext_cgle
+    tt_ok = contract_ok - ext_ok
     print(
         f"[{arch}] {tot} probes | exact={exact}/{tot} ({exact*100/tot:.1f}%) | "
         f"ret_match={ret_ok}/{tot} ({ret_ok*100/tot:.1f}%) | "
         f"ret_diff={len(ret_diffs)} gle_diff={len(gle_diffs)} extra_diff={len(extra_diffs)}"
+    )
+    print(
+        f"[{arch}] contract={contract_ok}/{tot} ({contract_ok*100/tot:.1f}%) "
+        f"[titania={tt_ok}/{tt_tot} ({tt_ok*100/tt_tot:.1f}%, ret_diff={tt_ret} gle_diff={tt_cgle}) | "
+        f"ext_dx={ext_ok}/{ext_tot} ({ext_ok*100/ext_tot:.1f}%, ret_diff={ext_ret} gle_diff={ext_cgle})]"
     )
     if verbose:
         if ret_diffs:

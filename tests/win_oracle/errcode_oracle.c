@@ -102,6 +102,7 @@ static LONG CALLBACK oracle_veh(EXCEPTION_POINTERS *ep)
             c == EXCEPTION_INT_DIVIDE_BY_ZERO ||
             c == STATUS_INVALID_HANDLE ||
             c == 0xC0000008u ||
+            c == 0xC000000Du ||
             c == 0xC0000235u) {
             g_veh_armed = 0;
             g_veh_code = c;

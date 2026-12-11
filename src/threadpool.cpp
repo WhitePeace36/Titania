@@ -806,7 +806,13 @@ static void destroy_work(item_owner *o) { destroy_common(o); delete o; }
 
 static WINAPI item_owner *tt_CreateThreadpoolWork(TP_WORK_CALLBACK cb, void *ctx, const callback_env *env)
 {
-    if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!cb) {
+        typedef void (WINAPI *raise_st_t)(NTSTATUS);
+        static void *slot_;
+        if (auto fn = (raise_st_t)tt_cached_builtin(&slot_, "ntdll", "RtlRaiseStatus")) fn((NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
     item_owner *o = new (std::nothrow) item_owner();
     if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     o->kind = 'W'; o->cb = (void *)cb; o->ctx = ctx; o->run = run_work; o->destroy = destroy_work;

@@ -866,6 +866,17 @@ extern "C" const uint8_t tt_builtin_thunk_head[TT_BUILTIN_THUNK_HEAD_LEN] = {
 #endif
 enum : uint32_t { NT_BODY_JMP = TT_BUILTIN_THUNK_HEAD_LEN };
 static_assert(NT_BODY_JMP == sizeof tt_builtin_thunk_head && NT_BODY_JMP + 6 <= LAZY_THUNK, "lazy export thunk fits its slot");
+static inline bool is_builtin_thunk_head(const uint8_t *b)
+{
+    if (!memcmp(b, tt_builtin_thunk_head, NT_BODY_JMP)) return true;
+#ifndef __x86_64__
+    if (b[0] == 0xB8) {
+        for (uint32_t i = 5; i < NT_BODY_JMP; i++) if (b[i] != 0x90) return false;
+        return true;
+    }
+#endif
+    return false;
+}
 #ifdef __x86_64__
 /* Topic 525: the value of every used function-table (.data) slot in an x86-64 builtin's system32 file. A program that
  * maps the file by hand (CreateFile/ReadFile + VirtualAlloc + section copies, never LoadLibrary: Black Ops Cold War's
@@ -1581,6 +1592,17 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             if (thunks || disk_sum) {
                 memset(jmp, 0xCC, sizeof jmp);
                 memcpy(jmp, tt_builtin_thunk_head, NT_BODY_JMP);
+#ifndef __x86_64__
+                if (is_ntdll && en) {
+                    int ssn = tt_syscall_stub_index(TT_STUBS_NTDLL, en);
+                    if (ssn >= 0) {
+                        uint32_t ssn32 = (uint32_t)ssn;
+                        jmp[0] = 0xB8;                  /* mov eax, imm32 (Windows WOW64 SSN prologue) */
+                        memcpy(jmp + 1, &ssn32, 4);
+                        memset(jmp + 5, 0x90, NT_BODY_JMP - 5);
+                    }
+                }
+#endif
                 jmp[NT_BODY_JMP] = 0xFF; jmp[NT_BODY_JMP + 1] = 0x25;
             }
 #ifdef __x86_64__
@@ -2251,7 +2273,7 @@ extern "C" const void *tt_builtin_thunk_target(const void *p)
         if ((a - lo) % LAZY_THUNK != 0 || hi - a < NT_BODY_JMP + 6) return p;
         if (__atomic_load_n(&d.state, __ATOMIC_ACQUIRE) != 2) lazy_dir_ensure(d, relay_enabled());
         const uint8_t *b = (const uint8_t *)p;
-        if (memcmp(b, tt_builtin_thunk_head, NT_BODY_JMP) != 0 || b[NT_BODY_JMP] != 0xFF || b[NT_BODY_JMP + 1] != 0x25)
+        if (!is_builtin_thunk_head(b) || b[NT_BODY_JMP] != 0xFF || b[NT_BODY_JMP + 1] != 0x25)
             return p;
 #ifdef __x86_64__
         int32_t disp;
@@ -2733,7 +2755,7 @@ static int builtin_view_fill(uint8_t *base, size_t size, bool manual, uintptr_t 
         static_assert((uint32_t)K32_BODY_JMP == (uint32_t)NT_BODY_JMP, "one head length for thunks and kernel32's body");
         if (f <= size - (K32_BODY_JMP + 6) && !memcmp(base + f, k32_body_head, K32_BODY_JMP)) return f + K32_BODY_JMP;
 #endif
-        if (f <= size - (NT_BODY_JMP + 6) && (!memcmp(base + f, tt_builtin_thunk_head, NT_BODY_JMP) || entry_at(f))) return f + NT_BODY_JMP;
+        if (f <= size - (NT_BODY_JMP + 6) && (is_builtin_thunk_head(base + f) || entry_at(f))) return f + NT_BODY_JMP;
         return f;
     };
     /* the function of the table slot at RVA slot */

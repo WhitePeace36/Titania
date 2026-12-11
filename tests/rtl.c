@@ -1502,7 +1502,7 @@ static void *export_target(void *p)
      * prologue + FF 25 abs32 thunk, CC C3 Dbg*BreakPoint, or C3 KiFastSystemCallRet), and
      * Wow64Transition / LdrSystemDllInitBlock / _fltused live in .data. */
     if (!memcmp(p, "\xCC\xC3", 2) || ((BYTE *)p)[0] == 0xC3) return p;
-    if (!memcmp(p, "\x8B\xFF\x8B\xC0\x8B\xC9", 6) && ((BYTE *)p)[14] == 0xFF && ((BYTE *)p)[15] == 0x25) return p;
+    if ((!memcmp(p, "\x8B\xFF\x8B\xC0\x8B\xC9", 6) || ((BYTE *)p)[0] == 0xB8) && ((BYTE *)p)[14] == 0xFF && ((BYTE *)p)[15] == 0x25) return p;
     /* In-image .data export (e.g. Wow64Transition) */
     MEMORY_BASIC_INFORMATION mbi;
     if (VirtualQuery(p, &mbi, sizeof mbi) == sizeof mbi && mbi.Type == MEM_IMAGE && mbi.Protect == PAGE_READONLY) return p;

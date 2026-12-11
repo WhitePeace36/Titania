@@ -2976,9 +2976,16 @@ static bool is_builtin_pe_thunk_safe(const void *addr, uintptr_t mod_base, size_
     static_assert(sizeof tt_builtin_thunk_head == TT_BUILTIN_THUNK_HEAD_LEN, "builtin PE thunk head size");
     uint8_t b[TT_BUILTIN_THUNK_HEAD_LEN + 6];
     if (!vm_self_read(addr, b, sizeof b) ||
-        memcmp(b, tt_builtin_thunk_head, TT_BUILTIN_THUNK_HEAD_LEN) != 0 ||
         b[TT_BUILTIN_THUNK_HEAD_LEN] != 0xFF || b[TT_BUILTIN_THUNK_HEAD_LEN + 1] != 0x25)
         return false;
+    bool head_ok = memcmp(b, tt_builtin_thunk_head, TT_BUILTIN_THUNK_HEAD_LEN) == 0;
+#ifndef __x86_64__
+    if (!head_ok && b[0] == 0xB8) {
+        head_ok = true;
+        for (size_t i = 5; i < TT_BUILTIN_THUNK_HEAD_LEN; i++) if (b[i] != 0x90) { head_ok = false; break; }
+    }
+#endif
+    if (!head_ok) return false;
 #ifdef __x86_64__
     int32_t disp = 0;
     memcpy(&disp, b + TT_BUILTIN_THUNK_HEAD_LEN + 2, 4);
