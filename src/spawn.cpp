@@ -900,9 +900,9 @@ bool exists_file(const ws &win, std::string &unix_out, bool *path_missing = null
 {
     char *u = tt_w2u((const WCHAR *)win.c_str(), -1), *x = tt_win_to_unix(u); free(u);
     if (!x) return false;
-    struct stat st; bool ok = !stat(x, &st) && S_ISREG(st.st_mode);
+    struct stat st; int sr = stat(x, &st); bool ok = !sr && S_ISREG(st.st_mode);
     if (ok) unix_out = x;
-    else if (path_missing) {
+    else if (sr && path_missing) {
         if (errno == ENOTDIR) *path_missing = true;
         else if (errno == ENOENT) {
             const char *sl = strrchr(x, '/');
@@ -942,18 +942,18 @@ bool find_exe(ws name, std::string &unix_out, bool *path_missing = nullptr)
 }
 /* the program from the command line: a quoted first token, or the shortest space-separated
  * prefix that names a file ("C:\Program Files\x.exe a" tries "C:\Program" first) */
-bool program_from_cmdline(const ws &cmd, std::string &unix_out, bool *path_missing = nullptr)
+bool program_from_cmdline(const ws &cmd, std::string &unix_out)
 {
     size_t i = 0; while (i < cmd.size() && (cmd[i] == u' ' || cmd[i] == u'\t')) i++;
     if (i < cmd.size() && cmd[i] == u'"') {
         size_t e = cmd.find(u'"', i + 1);
         ws tok = cmd.substr(i + 1, e == ws::npos ? ws::npos : e - i - 1);
         while (!tok.empty() && tok.back() == u' ') tok.pop_back();
-        return find_exe(tok, unix_out, path_missing);
+        return find_exe(tok, unix_out);
     }
     for (size_t e = i; ; ) {
         e = cmd.find_first_of(u" \t", e);
-        if (find_exe(cmd.substr(i, e == ws::npos ? ws::npos : e - i), unix_out, path_missing)) return true;
+        if (find_exe(cmd.substr(i, e == ws::npos ? ws::npos : e - i), unix_out)) return true;
         if (e == ws::npos) return false;
         while (e < cmd.size() && (cmd[e] == u' ' || cmd[e] == u'\t')) e++;
     }
@@ -1505,7 +1505,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         opt.cwd = x; free(x);
     }
     bool path_missing = false;
-    if (app ? !find_exe(W(app), opt.exe, &path_missing) : !program_from_cmdline(opt.cmd, opt.exe, &path_missing)) {
+    if (app ? !find_exe(W(app), opt.exe, &path_missing) : !program_from_cmdline(opt.cmd, opt.exe)) {
         tt_set_last_error(path_missing ? ERROR_PATH_NOT_FOUND : ERROR_FILE_NOT_FOUND);
         return FALSE;
     }
