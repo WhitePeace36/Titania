@@ -17514,7 +17514,6 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         bool prohibit_dtd = false;
         bool normalize_lb = true;
         bool raw_utf8_input = true;
-        size_t bom_skip = 0;
         LONG *aborted = nullptr;
         HRESULT hr = S_OK;
         bool err_reported = false;
@@ -17569,7 +17568,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         {
             if (!raw_utf8() || !ctxt || !ctxt->input || !ctxt->input->base || !ctxt->input->cur) return prev_end_off;
             ptrdiff_t d = ctxt->input->cur - ctxt->input->base;
-            uint64_t total = (uint64_t)bom_skip + (uint64_t)ctxt->input->consumed + (d > 0 ? (uint64_t)d : 0u);
+            uint64_t total = (uint64_t)ctxt->input->consumed + (d > 0 ? (uint64_t)d : 0u);
             return total > bytes->size() ? bytes->size() : (size_t)total;
         }
 
@@ -18012,13 +18011,10 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             ctx.ns_pfx = ns_pfx;
             ctx.prohibit_dtd = prohibit_dtd;
             ctx.normalize_lb = normalize_lb;
-            if (bytes.size() >= 3 && (unsigned char)bytes[0] == 0xEF &&
-                (unsigned char)bytes[1] == 0xBB && (unsigned char)bytes[2] == 0xBF) {
-                ctx.bom_skip = 3;
-            } else if (bytes.size() >= 2 &&
-                       (((unsigned char)bytes[0] == 0xFF && (unsigned char)bytes[1] == 0xFE) ||
-                        ((unsigned char)bytes[0] == 0xFE && (unsigned char)bytes[1] == 0xFF) ||
-                        bytes[0] == '\0' || bytes[1] == '\0')) {
+            if (bytes.size() >= 2 &&
+                (((unsigned char)bytes[0] == 0xFF && (unsigned char)bytes[1] == 0xFE) ||
+                 ((unsigned char)bytes[0] == 0xFE && (unsigned char)bytes[1] == 0xFF) ||
+                 bytes[0] == '\0' || bytes[1] == '\0')) {
                 ctx.raw_utf8_input = false;
             }
             ctx.aborted = &aborted_;
