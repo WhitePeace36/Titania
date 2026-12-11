@@ -675,9 +675,14 @@ static WINAPI MMRESULT tt_acmFormatSuggest(HANDLE had, const void *wsrc, void *w
     WORD tag = flags & F_TAG ? d.tag : s.tag == TAG_PCM || tag_info(s.tag) ? TAG_PCM : 0;
     /* a codec suggests its own format for PCM (Windows); a tag outside the driver is not possible */
     if (drv && !(flags & F_TAG) && s.tag == TAG_PCM && drv->support == SUPPORT_CODEC) tag = drv->tags[1];
+    Format fs, fd;
+    bool src_valid = parse(wsrc, &fs) || (s.tag == TAG_PCM && s.ch && (s.bits == 8 || s.bits == 16));
+    DWORD need;
+    if (flags & F_TAG) need = tag && tag_info(tag) ? format_size(tag) : 0;
+    else if (drv) need = drv_max_format(drv);
+    else need = src_valid && tag && tag_info(tag) ? format_size(tag) : MAX_FORMAT_SIZE;
+    if (need && cb < need) return MMSYSERR_INVALPARAM;
     if (drv && (!drv_has(drv, (WORD)s.tag) || !drv_has(drv, tag))) return ACMERR_NOTPOSSIBLE;
-    DWORD need = tag && tag_info(tag) ? format_size(tag) : MAX_FORMAT_SIZE;
-    if (cb < need) return MMSYSERR_INVALPARAM;
     if (!tag_info(s.tag) || !tag || !tag_info(tag)) return MMSYSERR_NODRIVER;
     WORD ch = flags & F_CH ? d.ch : s.ch;
     DWORD rate = flags & F_RATE ? d.rate : s.rate;
@@ -687,17 +692,17 @@ static WINAPI MMRESULT tt_acmFormatSuggest(HANDLE had, const void *wsrc, void *w
     BYTE out[64];
     make_format(tag, ch, rate, bits, out);
     /* the suggestion must be something a driver converts to (a PCM source keeps odd rates: Windows) */
-    Format fs, fd;
     Kind k;
-    bool src_ok = parse(wsrc, &fs) || (s.tag == TAG_PCM && s.ch && (s.bits == 8 || s.bits == 16));
-    if (!src_ok) return ACMERR_NOTPOSSIBLE;
+    if (!src_valid) return ACMERR_NOTPOSSIBLE;
+    DWORD copy_sz = format_size(tag);
+    if (cb < copy_sz) copy_sz = cb;
     if (s.tag == TAG_PCM && tag == TAG_PCM) {
         if (!ch || ch > 2 || (bits != 8 && bits != 16)) return ACMERR_NOTPOSSIBLE;
         if (drv && drv->support != SUPPORT_CONVERTER) return ACMERR_NOTPOSSIBLE;   /* codecs do not convert PCM to PCM */
     } else if (!parse(out, &fd) || !pick(fs, fd, &k)) return drv ? ACMERR_NOTPOSSIBLE : MMSYSERR_NODRIVER;
     else if (drv && drv_for(k, fs.tag, fd.tag) != drv) return ACMERR_NOTPOSSIBLE;
     else if (Drv *by = drv_for(k, fs.tag, fd.tag); !drv && by && by->disabled) return ACMERR_NOTPOSSIBLE;
-    memcpy(wdst, out, need);
+    memcpy(wdst, out, copy_sz);
     return MMSYSERR_NOERROR;
 }
 
@@ -792,18 +797,25 @@ static MMRESULT format_details(HANDLE had, DWORD *index, DWORD tag, DWORD *suppo
     Drv *drv = nullptr;
     if (had && !(drv = drv_open(had)) && !(drv = drv_id(had))) return MMSYSERR_INVALHANDLE;
     if (!pwfx) return MMSYSERR_INVALPARAM;
+    if (*support & ~0x1Fu) return MMSYSERR_INVALPARAM;
     const TagInfo *t = tag_info((WORD)tag);
     if (drv && t && !drv_has(drv, t->tag)) t = nullptr;   /* not one of this driver's tags */
     Format f;
     switch (flags) {
-    case 0:   /* ACM_FORMATDETAILSF_INDEX: standard format #index of the tag */
-        if (!t || tag > 0xFFFF || *index >= std_count((WORD)tag)) return ACMERR_NOTPOSSIBLE;
-        if (cbwfx < format_size((WORD)tag)) return MMSYSERR_INVALPARAM;
-        std_format((WORD)tag, *index, (BYTE *)pwfx);
-        parse(pwfx, &f);
+    case 0: { /* ACM_FORMATDETAILSF_INDEX: standard format #index of the tag */
+        if (!t || tag > 0xFFFF || *index >= std_count((WORD)tag)) return drv ? MMSYSERR_INVALPARAM : ACMERR_NOTPOSSIBLE;
+        if (cbwfx < 16) return MMSYSERR_INVALPARAM;
+        BYTE tmp[64] = {};
+        std_format((WORD)tag, *index, tmp);
+        DWORD full_sz = format_size((WORD)tag);
+        DWORD wr = (full_sz <= sizeof(tmp) && tt_mem_writable(pwfx, full_sz)) ? full_sz : std::min(cbwfx, full_sz);
+        memcpy(pwfx, tmp, wr);
+        parse(tmp, &f);
         break;
+    }
     case 1:   /* FORMAT: details of the given format */
         if (cbwfx < 16) return MMSYSERR_INVALPARAM;
+        if (((const WFX *)pwfx)->tag == 0) return MMSYSERR_INVALPARAM;
         if (!t || ((const WFX *)pwfx)->tag != tag || !parse(pwfx, &f)) return ACMERR_NOTPOSSIBLE;
         break;
     default: return MMSYSERR_INVALFLAG;

@@ -93,7 +93,7 @@ namespace {
 struct proc_entry { FOURCC fcc; IOPROC proc; bool wide; int users; proc_entry *next; };
 struct mmio {
     MMIOINFO_ info;          /* the application-visible state (buffer pointers, offsets); the IOProc's MMIOINFO */
-    FILE *f;                 /* NULL: memory file or IOProc */
+    HANDLE fh;               /* INVALID_HANDLE_VALUE: memory file or IOProc */
     bool own_buf, mem, can_expand, wide;
     IOPROC proc;             /* the program's I/O procedure (wide: it takes WCHAR names) */
     proc_entry *entry;       /* its table entry (in use while open), NULL for MMIOINFO.pIOProc */
@@ -103,7 +103,8 @@ struct mmio {
 /* the built-in DOS procedure, for programs' procedures that chain to it (mmioInstallIOProc(FOURCC_DOS, NULL,
  * MMIO_FINDPROC)): a kernel32 file whose HANDLE is in adwInfo[0] (as Windows' HFILE), lDiskOffset its position */
 #define K32(fn, type) ((type)tt_cached_builtin(&k32_##fn, "kernel32", #fn))
-static void *k32_CreateFileA, *k32_ReadFile, *k32_WriteFile, *k32_SetFilePointer, *k32_CloseHandle, *k32_MoveFileA;
+static void *k32_CreateFileA, *k32_CreateFileW, *k32_ReadFile, *k32_WriteFile, *k32_SetFilePointer, *k32_CloseHandle, *k32_MoveFileA,
+    *k32_FlushFileBuffers, *k32_GetFullPathNameW, *k32_GetFullPathNameA, *k32_GetFileAttributesW, *k32_DeleteFileW, *k32_SearchPathW;
 static WINAPI LRESULT dos_ioproc(char *info_, UINT msg, LPARAM a, LPARAM b)
 {
     MMIOINFO_ *info = (MMIOINFO_ *)info_;
@@ -213,8 +214,11 @@ static LONG dev_read(mmio *m, LONG pos, char *buf, LONG n)
         if (m->info.lDiskOffset != pos && send(m, MMIOM_SEEK, pos, SEEK_SET) == -1) return -1;
         return n > 0 ? (LONG)send(m, MMIOM_READ, (LPARAM)buf, n) : 0;
     }
-    if (fseek(m->f, pos, SEEK_SET)) return -1;
-    size_t got = fread(buf, 1, (size_t)n, m->f);
+    if (n < 0) return -1;
+    DWORD sp = ((DWORD (WINAPI *)(HANDLE, LONG, LONG *, DWORD))tt_cached_builtin(&k32_SetFilePointer, "kernel32", "SetFilePointer"))(m->fh, pos, nullptr, 0 /* FILE_BEGIN */);
+    if (sp == INVALID_SET_FILE_POINTER) return -1;
+    DWORD got = 0;
+    if (n > 0 && !((BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *))tt_cached_builtin(&k32_ReadFile, "kernel32", "ReadFile"))(m->fh, buf, (DWORD)n, &got, nullptr)) return -1;
     m->info.lDiskOffset = pos + (LONG)got;
     return (LONG)got;
 }
@@ -224,8 +228,11 @@ static LONG dev_write(mmio *m, LONG pos, const char *buf, LONG n)
         if (m->info.lDiskOffset != pos && send(m, MMIOM_SEEK, pos, SEEK_SET) == -1) return -1;
         return n > 0 ? (LONG)send(m, MMIOM_WRITE, (LPARAM)buf, n) : 0;
     }
-    if (fseek(m->f, pos, SEEK_SET)) return -1;
-    size_t w = fwrite(buf, 1, (size_t)n, m->f);
+    if (n < 0) return -1;
+    DWORD sp = ((DWORD (WINAPI *)(HANDLE, LONG, LONG *, DWORD))tt_cached_builtin(&k32_SetFilePointer, "kernel32", "SetFilePointer"))(m->fh, pos, nullptr, 0 /* FILE_BEGIN */);
+    if (sp == INVALID_SET_FILE_POINTER) return -1;
+    DWORD w = 0;
+    if (n > 0 && !((BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *))tt_cached_builtin(&k32_WriteFile, "kernel32", "WriteFile"))(m->fh, buf, (DWORD)n, &w, nullptr)) return -1;
     m->info.lDiskOffset = pos + (LONG)w;
     return (LONG)w;
 }
@@ -292,18 +299,33 @@ static LONG fill_buf(mmio *m)
 }
 
 /* buffer for files and I/O procedures: the caller's, an allocated one (MMIO_ALLOCBUF) or none */
-static void setup_buf(mmio *m, const MMIOINFO_ *in, DWORD flags)
+static void setup_buf(mmio *m, const MMIOINFO_ *in, DWORD flags, LONG init_off = 0)
 {
-    LONG want = (flags & MMIO_ALLOCBUF) ? (m->info.cchBuffer > 0 ? m->info.cchBuffer : 8192) : 0;
-    if (in && in->pchBuffer && in->cchBuffer > 0) { m->info.pchBuffer = in->pchBuffer; m->info.cchBuffer = in->cchBuffer; }
-    else if (want) { m->info.pchBuffer = (char *)malloc((size_t)want); m->info.cchBuffer = want; m->own_buf = true; }
-    else { m->info.pchBuffer = nullptr; m->info.cchBuffer = 0; }
+    if (in && in->pchBuffer) {
+        m->info.dwFlags &= ~MMIO_ALLOCBUF;
+        LONG sz = in->cchBuffer > 0 ? in->cchBuffer : ((flags & MMIO_ALLOCBUF) ? 8192 : 0);
+        m->info.pchBuffer = in->pchBuffer;
+        m->info.cchBuffer = sz;
+    } else {
+        LONG want = (flags & MMIO_ALLOCBUF) ? (m->info.cchBuffer > 0 ? m->info.cchBuffer : 8192)
+                                            : (m->info.cchBuffer > 0 ? m->info.cchBuffer : 0);
+        if (want > 0) {
+            m->info.pchBuffer = (char *)malloc((size_t)want);
+            m->info.cchBuffer = m->info.pchBuffer ? want : 0;
+            m->own_buf = m->info.pchBuffer != nullptr;
+            if (m->own_buf) m->info.dwFlags |= MMIO_ALLOCBUF;
+        } else {
+            m->info.pchBuffer = nullptr;
+            m->info.cchBuffer = 0;
+            m->info.dwFlags &= ~MMIO_ALLOCBUF;
+        }
+    }
     m->info.pchNext = m->info.pchEndRead = m->info.pchBuffer;
     m->info.pchEndWrite = m->info.pchBuffer ? m->info.pchBuffer + m->info.cchBuffer : nullptr;
-    m->info.lBufOffset = m->info.lDiskOffset = 0;
+    m->info.lBufOffset = m->info.lDiskOffset = init_off;
 }
 /* name: the caller's string (WCHAR for mmioOpenW, char for mmioOpenA) */
-static HANDLE open_impl(const WCHAR *name, const char *aname, bool wide_call, MMIOINFO_ *in, DWORD flags)
+static HANDLE open_impl(WCHAR *name, char *aname, bool wide_call, MMIOINFO_ *in, DWORD flags)
 {
     if (in) in->wErrorRet = 0;
     auto fail = [&](UINT e) -> HANDLE { if (in) in->wErrorRet = e; return nullptr; };
@@ -323,29 +345,88 @@ static HANDLE open_impl(const WCHAR *name, const char *aname, bool wide_call, MM
             else fcc = FOURCC_DOS;
         }
     }
-    char *path = nullptr;
+    HANDLE dos_fh = INVALID_HANDLE_VALUE;
+    LONG dos_off = 0;
     if (!mem && !proc) {
-        if (!name) return fail(MMIOERR_FILENOTFOUND);
-        tt::U8 u(name);
-        path = tt_win_to_unix(u.c_str());
-        if (!path) return fail(MMIOERR_FILENOTFOUND);
-        if (flags & (MMIO_EXIST | MMIO_DELETE | MMIO_PARSE)) {
-            struct stat st;
-            bool exists = !stat(path, &st);
-            HANDLE r = (HANDLE)(uintptr_t)1;
-            if (flags & MMIO_DELETE) r = !unlink(path) ? (HANDLE)(uintptr_t)1 : fail(MMIOERR_FILENOTFOUND);
-            else if ((flags & MMIO_EXIST) && !exists) r = fail(MMIOERR_FILENOTFOUND);
-            free(path);
-            return r;
+        if (flags & MMIO_PARSE) {
+            if (!name && !aname) return fail(MMIOERR_FILENOTFOUND);
+            if (wide_call) {
+                WCHAR full[1024];
+                DWORD len = ((DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **))tt_cached_builtin(&k32_GetFullPathNameW, "kernel32", "GetFullPathNameW"))(name, 1024, full, nullptr);
+                if (!len || len >= 128) {
+                    if (len >= 128 && len < 1024 && name) { memcpy(name, full, 127 * sizeof(WCHAR)); name[127] = 0; }
+                    return fail(MMIOERR_OUTOFMEMORY);
+                }
+                memcpy(name, full, (len + 1) * sizeof(WCHAR));
+                return (HANDLE)(uintptr_t)1;
+            } else {
+                char full[1024];
+                DWORD len = ((DWORD (WINAPI *)(const char *, DWORD, char *, char **))tt_cached_builtin(&k32_GetFullPathNameA, "kernel32", "GetFullPathNameA"))(aname, 1024, full, nullptr);
+                if (!len || len >= 128) return fail(MMIOERR_OUTOFMEMORY);
+                memcpy(aname, full, len + 1);
+                return (HANDLE)(uintptr_t)1;
+            }
+        }
+        if (flags & MMIO_DELETE) {
+            if (!name) return fail(MMIOERR_FILENOTFOUND);
+            return ((BOOL (WINAPI *)(const WCHAR *))tt_cached_builtin(&k32_DeleteFileW, "kernel32", "DeleteFileW"))(name)
+                ? (HANDLE)(uintptr_t)1 : fail(MMIOERR_FILENOTFOUND);
+        }
+        if (flags & MMIO_EXIST) {
+            if (!name) return fail(MMIOERR_FILENOTFOUND);
+            DWORD attr = ((DWORD (WINAPI *)(const WCHAR *))tt_cached_builtin(&k32_GetFileAttributesW, "kernel32", "GetFileAttributesW"))(name);
+            return attr != 0xFFFFFFFFu ? (HANDLE)(uintptr_t)1 : fail(MMIOERR_FILENOTFOUND);
+        }
+        if (name) {
+            DWORD rw = flags & MMIO_RWMODE;
+            DWORD access = rw == MMIO_WRITE ? GENERIC_WRITE : rw == MMIO_READWRITE ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
+            DWORD sm = flags & MMIO_SHAREMODE;
+            DWORD share = sm == 0x10 ? 0 : sm == 0x20 ? FILE_SHARE_READ : sm == 0x30 ? FILE_SHARE_WRITE : (FILE_SHARE_READ | FILE_SHARE_WRITE);
+            DWORD disp = (flags & MMIO_CREATE) ? CREATE_ALWAYS : OPEN_EXISTING;
+            auto cfW = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_cached_builtin(&k32_CreateFileW, "kernel32", "CreateFileW");
+            dos_fh = cfW(name, access, share, nullptr, disp, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (dos_fh == INVALID_HANDLE_VALUE && !(flags & MMIO_CREATE)) {
+                WCHAR found[1024];
+                auto spW = (DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **))tt_cached_builtin(&k32_SearchPathW, "kernel32", "SearchPathW");
+                DWORD sp_len = spW ? spW(nullptr, name, nullptr, 1024, found, nullptr) : 0;
+                if (sp_len > 0 && sp_len < 1024)
+                    dos_fh = cfW(found, access, share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            }
+            if (dos_fh == INVALID_HANDLE_VALUE) return fail((flags & MMIO_CREATE) ? MMIOERR_CANNOTOPEN : MMIOERR_FILENOTFOUND);
+        } else if (in && in->adwInfo[0] && in->adwInfo[0] != (DWORD)-1) {
+            dos_fh = (HANDLE)(intptr_t)(LONG)in->adwInfo[0];
+            DWORD cur = ((DWORD (WINAPI *)(HANDLE, LONG, LONG *, DWORD))tt_cached_builtin(&k32_SetFilePointer, "kernel32", "SetFilePointer"))(dos_fh, 0, nullptr, 1 /* FILE_CURRENT */);
+            if (cur == INVALID_SET_FILE_POINTER) return fail(MMIOERR_FILENOTFOUND);
+            dos_off = (LONG)cur;
+        } else {
+            return fail(MMIOERR_FILENOTFOUND);
         }
     }
     mmio *m = (mmio *)calloc(1, sizeof *m);
-    if (!m) { free(path); proc_release(ent); return fail(MMIOERR_OUTOFMEMORY); }
+    if (!m) {
+        if (dos_fh != INVALID_HANDLE_VALUE && name) ((BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&k32_CloseHandle, "kernel32", "CloseHandle"))(dos_fh);
+        proc_release(ent);
+        return fail(MMIOERR_OUTOFMEMORY);
+    }
+    m->fh = INVALID_HANDLE_VALUE;
     if (in) m->info = *in;
     m->info.dwFlags = flags & ~MMIO_DIRTY;
     m->mem = mem;
     if (mem) {
-        if (!m->info.pchBuffer && m->info.cchBuffer > 0) { m->info.pchBuffer = (char *)calloc(1, (size_t)m->info.cchBuffer); m->own_buf = true; }
+        if (m->info.pchBuffer) {
+            m->info.dwFlags &= ~MMIO_ALLOCBUF;
+            if (m->info.cchBuffer == 0 && (flags & MMIO_ALLOCBUF)) m->info.cchBuffer = 8192;
+        } else {
+            if (m->info.cchBuffer == 0 && (flags & MMIO_ALLOCBUF)) m->info.cchBuffer = 8192;
+            if (m->info.cchBuffer > 0) {
+                m->info.pchBuffer = (char *)calloc(1, (size_t)m->info.cchBuffer);
+                if (!m->info.pchBuffer) { free(m); return fail(MMIOERR_OUTOFMEMORY); }
+                m->own_buf = true;
+                m->info.dwFlags |= MMIO_ALLOCBUF;
+            } else {
+                m->info.dwFlags &= ~MMIO_ALLOCBUF;
+            }
+        }
         m->can_expand = m->info.adwInfo[0] != 0;
         m->info.pchNext = m->info.pchBuffer;
         m->info.pchEndRead = m->info.pchBuffer + ((flags & MMIO_CREATE) ? 0 : m->info.cchBuffer);
@@ -373,12 +454,10 @@ static HANDLE open_impl(const WCHAR *name, const char *aname, bool wide_call, MM
         }
         return publish(m);
     } else {
-        int rw = flags & MMIO_RWMODE;
-        const char *mode = (flags & MMIO_CREATE) ? (rw == MMIO_READWRITE ? "w+b" : "wb") : (rw == MMIO_READ ? "rb" : "r+b");
-        m->f = fopen(path, mode);
-        free(path);
-        if (!m->f) { free(m); return fail((flags & MMIO_CREATE) ? MMIOERR_CANNOTOPEN : MMIOERR_FILENOTFOUND); }
-        setup_buf(m, in, flags);
+        m->fh = dos_fh;
+        m->info.fccIOProc = FOURCC_DOS;
+        m->info.adwInfo[0] = (DWORD)(uintptr_t)dos_fh;
+        setup_buf(m, in, flags, dos_off);
     }
     return publish(m);
 }
@@ -395,8 +474,10 @@ static WINAPI UINT tt_mmioClose(HANDLE h, UINT flags)
     mmio *m = get(h);
     if (!m) return MMSYSERR_INVALHANDLE;
     UINT r = 0;
-    if (m->f) { if (!flush_buf(m)) r = MMIOERR_CANNOTWRITE; if (fclose(m->f)) r = MMIOERR_CANNOTCLOSE; }
-    else if (m->proc) {
+    if (m->fh != INVALID_HANDLE_VALUE) {
+        if (!flush_buf(m)) r = MMIOERR_CANNOTWRITE;
+        if (!(flags & MMIO_FHOPEN) && !((BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&k32_CloseHandle, "kernel32", "CloseHandle"))(m->fh)) r = MMIOERR_CANNOTCLOSE;
+    } else if (m->proc) {
         if (!flush_buf(m)) r = MMIOERR_CANNOTWRITE;
         LRESULT c = send(m, MMIOM_CLOSE, (LPARAM)flags, 0);
         if (c) r = (UINT)c;
@@ -418,19 +499,25 @@ static WINAPI LONG tt_mmioSeek(HANDLE h, LONG off, int origin)
     else if (origin == SEEK_END) {
         flush_buf(m);
         if (m->proc) { size = (LONG)send(m, MMIOM_SEEK, 0, SEEK_END); if (size < 0) return -1; }
-        else { fseek(m->f, 0, SEEK_END); size = (LONG)ftell(m->f); }
-        if (m->info.pchBuffer) { LONG e = m->info.lBufOffset + (LONG)(m->info.pchEndRead - m->info.pchBuffer); if (e > size) size = e; }
+        else {
+            DWORD sp = ((DWORD (WINAPI *)(HANDLE, LONG, LONG *, DWORD))tt_cached_builtin(&k32_SetFilePointer, "kernel32", "SetFilePointer"))(m->fh, 0, nullptr, 2 /* FILE_END */);
+            if (sp == INVALID_SET_FILE_POINTER) return -1;
+            size = (LONG)sp;
+            m->info.lDiskOffset = size;
+        }
+        if (m->info.pchBuffer && m->info.cchBuffer > 0) { LONG e = m->info.lBufOffset + (LONG)(m->info.pchEndRead - m->info.pchBuffer); if (e > size) size = e; }
     }
     LONG base = origin == SEEK_SET ? 0 : origin == SEEK_CUR ? cur_pos(m) : origin == SEEK_END ? size : -1;
     if (base < 0) return -1;
-    LONG pos = base + off;
-    if (pos < 0) return -1;
+    int64_t pos64 = origin == SEEK_END ? ((int64_t)base - off) : ((int64_t)base + off);
+    if (pos64 < 0 || pos64 > INT32_MAX) return -1;
+    LONG pos = (LONG)pos64;
     if (m->mem) {
         if (pos > mem_size(m)) return -1;
         m->info.pchNext = m->info.pchBuffer + pos;
         return pos;
     }
-    if (m->info.pchBuffer) {
+    if (m->info.pchBuffer && m->info.cchBuffer > 0) {
         if (pos >= m->info.lBufOffset && pos <= m->info.lBufOffset + (LONG)(m->info.pchEndRead - m->info.pchBuffer)) {
             m->info.pchNext = m->info.pchBuffer + (pos - m->info.lBufOffset);   /* inside the buffer */
             return pos;
@@ -440,8 +527,9 @@ static WINAPI LONG tt_mmioSeek(HANDLE h, LONG off, int origin)
         m->info.pchNext = m->info.pchEndRead = m->info.pchBuffer;
         return pos;
     }
-    if (fseek(m->f, pos, SEEK_SET)) return -1;
-    m->info.lDiskOffset = pos;
+    DWORD sp = ((DWORD (WINAPI *)(HANDLE, LONG, LONG *, DWORD))tt_cached_builtin(&k32_SetFilePointer, "kernel32", "SetFilePointer"))(m->fh, pos, nullptr, 0 /* FILE_BEGIN */);
+    if (sp == INVALID_SET_FILE_POINTER) return -1;
+    m->info.lDiskOffset = m->info.lBufOffset = pos;
     return pos;
 }
 static WINAPI LONG tt_mmioRead(HANDLE h, char *buf, LONG n)
@@ -449,13 +537,27 @@ static WINAPI LONG tt_mmioRead(HANDLE h, char *buf, LONG n)
     mmio *m = get(h);
     if (!m || n < 0) return -1;
     LONG done = 0;
-    if (m->info.pchBuffer) {
+    if (m->info.pchBuffer && (m->mem || m->info.cchBuffer > 0)) {
         while (done < n) {
             LONG avail = (LONG)(m->info.pchEndRead - m->info.pchNext);
-            if (avail <= 0) { if (m->mem || fill_buf(m) <= 0) break; continue; }
-            LONG k = avail < n - done ? avail : n - done;
-            memcpy(buf + done, m->info.pchNext, (size_t)k);
-            m->info.pchNext += k; done += k;
+            if (avail > 0) {
+                LONG k = avail < n - done ? avail : n - done;
+                memcpy(buf + done, m->info.pchNext, (size_t)k);
+                m->info.pchNext += k; done += k;
+                continue;
+            }
+            if (m->mem) break;
+            if (m->info.cchBuffer > 0 && n - done >= m->info.cchBuffer) {
+                LONG pos = cur_pos(m);
+                flush_buf(m);
+                LONG got = dev_read(m, pos, buf + done, n - done);
+                if (got <= 0) break;
+                done += got;
+                m->info.lBufOffset = pos + got;
+                m->info.pchNext = m->info.pchEndRead = m->info.pchBuffer;
+                break;
+            }
+            if (fill_buf(m) <= 0) break;
         }
         return done;
     }
@@ -486,7 +588,7 @@ static WINAPI LONG tt_mmioWrite(HANDLE h, const char *buf, LONG n)
         if (m->info.pchNext > m->info.pchEndRead) m->info.pchEndRead = m->info.pchNext;
         return n;
     }
-    if (m->info.pchBuffer) {   /* write through: flush the buffer, write, continue after */
+    if (m->info.pchBuffer && m->info.cchBuffer > 0) {   /* write through: flush the buffer, write, continue after */
         LONG pos = cur_pos(m);
         flush_buf(m);
         LONG w = dev_write(m, pos, buf, n);
@@ -539,16 +641,23 @@ static WINAPI UINT tt_mmioSetBuffer(HANDLE h, char *buf, LONG size, UINT flags)
 {
     (void)flags;
     mmio *m = get(h);
-    if (!m || m->mem) return MMSYSERR_INVALHANDLE;
+    if (!m || size < 0) return MMSYSERR_INVALHANDLE;
     LONG pos = cur_pos(m);
     flush_buf(m);
+    bool new_own = false;
+    if (size > 0 && !buf) {
+        buf = (char *)malloc((size_t)size);
+        if (!buf) return MMIOERR_OUTOFMEMORY;
+        new_own = true;
+    }
     if (m->own_buf) free(m->info.pchBuffer);
-    m->own_buf = false;
-    if (size > 0 && !buf) { buf = (char *)malloc((size_t)size); if (!buf) return MMIOERR_OUTOFMEMORY; m->own_buf = true; }
-    m->info.pchBuffer = size > 0 ? buf : nullptr;
-    m->info.cchBuffer = size > 0 ? size : 0;
-    m->info.pchNext = m->info.pchEndRead = m->info.pchBuffer;
-    m->info.pchEndWrite = m->info.pchBuffer ? m->info.pchBuffer + size : nullptr;
+    m->own_buf = new_own;
+    if (new_own) m->info.dwFlags |= MMIO_ALLOCBUF;
+    else m->info.dwFlags &= ~MMIO_ALLOCBUF;
+    m->info.pchBuffer = buf;
+    m->info.cchBuffer = size;
+    m->info.pchNext = m->info.pchEndRead = buf;
+    m->info.pchEndWrite = buf ? buf + size : nullptr;
     m->info.lBufOffset = pos; set_disk(m, pos);
     return 0;
 }
@@ -557,7 +666,7 @@ static WINAPI UINT tt_mmioFlush(HANDLE h, UINT flags)
     mmio *m = get(h);
     if (!m) return MMSYSERR_INVALHANDLE;
     if (!flush_buf(m)) return MMIOERR_CANNOTWRITE;
-    if (m->f) fflush(m->f);
+    if (m->fh != INVALID_HANDLE_VALUE) ((BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&k32_FlushFileBuffers, "kernel32", "FlushFileBuffers"))(m->fh);
     if ((flags & MMIO_EMPTYBUF) && m->info.pchBuffer && !m->mem) {
         LONG pos = cur_pos(m);
         m->info.lBufOffset = pos; set_disk(m, pos);

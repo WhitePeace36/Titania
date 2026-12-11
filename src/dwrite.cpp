@@ -215,8 +215,15 @@ void face_metrics(FaceData *d, DWRITE_FONT_METRICS_ *m)
         m->capHeight = (UINT16)(m->designUnitsPerEm * 7 / 10); m->xHeight = (UINT16)(m->designUnitsPerEm / 2);
         m->strikethroughPosition = (INT16)(m->designUnitsPerEm / 4); m->strikethroughThickness = (UINT16)(m->designUnitsPerEm / 20);
     }
-    m->underlinePosition = f->underline_position; m->underlineThickness = (UINT16)f->underline_thickness;
-    if (!m->underlineThickness) m->underlineThickness = (UINT16)(m->designUnitsPerEm / 14);
+    TT_Postscript *post = (TT_Postscript *)FT_Get_Sfnt_Table(f, FT_SFNT_POST);
+    if (post) {
+        m->underlinePosition = post->underlinePosition;
+        m->underlineThickness = (UINT16)post->underlineThickness;
+    } else {
+        m->underlinePosition = f->underline_position;
+        m->underlineThickness = (UINT16)f->underline_thickness;
+    }
+    if (!m->underlineThickness) m->underlineThickness = (UINT16)((m->designUnitsPerEm + 7) / 14);
     if (!m->strikethroughThickness) m->strikethroughThickness = m->underlineThickness;
 }
 
@@ -705,8 +712,95 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace3> {
     std::vector<tt::ComPtr<IDWriteFontFile>> files;
     UINT32 index = 0; int sims = 0, type = 1;
     std::string unix_path;   /* identity for GetFontFromFontFace (local files) */
-    FontFace() { font_face_vtable.store(*(void *const *)static_cast<IDWriteFontFace *>(this), std::memory_order_relaxed); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteFontFace, &IID_IDWriteFontFace1, &IID_IDWriteFontFace2, &IID_IDWriteFontFace3, &IID_TitaniaFontFace }); }
+    FontFace()
+    {
+        face_ref_.p = this;
+        font_face_vtable.store(*(void *const *)static_cast<IDWriteFontFace *>(this), std::memory_order_relaxed);
+    }
+    struct FaceRefTearOff final : IDWriteFontFaceReference {
+        FontFace *p = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p->AddRef(); }
+        ULONG WINAPI Release() override { return p->Release(); }
+        HRESULT WINAPI CreateFontFace(IDWriteFontFace3 **fontface) override
+        {
+            if (!fontface) return E_INVALIDARG;
+            *fontface = static_cast<IDWriteFontFace3 *>(p);
+            p->AddRef();
+            return S_OK;
+        }
+        HRESULT WINAPI CreateFontFaceWithSimulations(int simulations, IDWriteFontFace3 **fontface) override
+        {
+            if (!fontface) return E_INVALIDARG;
+            *fontface = NULL;
+            if ((simulations & ~3) != 0) return E_INVALIDARG;
+            if (simulations == p->sims) { *fontface = static_cast<IDWriteFontFace3 *>(p); p->AddRef(); return S_OK; }
+            return dwrite_create_face_from_file(p->files.empty() ? nullptr : p->files[0].get(), p->unix_path, p->index, simulations, fontface);
+        }
+        BOOL WINAPI Equals(IDWriteFontFaceReference *other) override
+        {
+            if (!other) return FALSE;
+            if (other == this) return TRUE;
+            IDWriteFontFaceReference *tmp = NULL;
+            if (FAILED(dwrite_create_font_face_ref(p->files.empty() ? nullptr : p->files[0].get(), p->unix_path, p->index, p->sims, &tmp)) || !tmp)
+                return FALSE;
+            BOOL eq = tmp->Equals(other);
+            tmp->Release();
+            return eq;
+        }
+        UINT32 WINAPI GetFontFaceIndex() override { return p->index; }
+        int WINAPI GetSimulations() override { return p->sims; }
+        HRESULT WINAPI GetFontFile(IDWriteFontFile **fontfile) override
+        {
+            if (!fontfile) return E_INVALIDARG;
+            *fontfile = NULL;
+            if (!p->files.empty() && p->files[0]) { *fontfile = p->files[0].get(); (*fontfile)->AddRef(); return S_OK; }
+            IDWriteFontFile *lf = dwrite_local_file(p->unix_path);
+            if (!lf) return DWRITE_E_FILENOTFOUND;
+            *fontfile = lf;
+            return S_OK;
+        }
+        UINT64 WINAPI GetLocalFileSize() override { return GetFileSize(); }
+        UINT64 WINAPI GetFileSize() override
+        {
+            IDWriteFontFaceReference *tmp = NULL;
+            if (FAILED(dwrite_create_font_face_ref(p->files.empty() ? nullptr : p->files[0].get(), p->unix_path, p->index, p->sims, &tmp)) || !tmp)
+                return 0;
+            UINT64 sz = tmp->GetFileSize();
+            tmp->Release();
+            return sz;
+        }
+        HRESULT WINAPI GetFileTime(FILETIME *wt) override
+        {
+            if (!wt) return E_INVALIDARG;
+            IDWriteFontFaceReference *tmp = NULL;
+            if (FAILED(dwrite_create_font_face_ref(p->files.empty() ? nullptr : p->files[0].get(), p->unix_path, p->index, p->sims, &tmp)) || !tmp)
+                return E_FAIL;
+            HRESULT hr = tmp->GetFileTime(wt);
+            tmp->Release();
+            return hr;
+        }
+        int WINAPI GetLocality() override { return 2 /* DWRITE_LOCALITY_LOCAL */; }
+        HRESULT WINAPI EnqueueFontDownloadRequest() override { return S_OK; }
+        HRESULT WINAPI EnqueueCharacterDownloadRequest(const WCHAR *, UINT32) override { return S_OK; }
+        HRESULT WINAPI EnqueueGlyphDownloadRequest(const UINT16 *, UINT32) override { return S_OK; }
+        HRESULT WINAPI EnqueueFileFragmentDownloadRequest(UINT64, UINT64) override { return S_OK; }
+    };
+    FaceRefTearOff face_ref_;
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_POINTER;
+        if (*piid == IID_IDWriteFontFaceReference) {
+            AddRef();
+            *out = static_cast<IDWriteFontFaceReference *>(&face_ref_);
+            return S_OK;
+        }
+        return qi(*piid, out, { &IID_IDWriteFontFace, &IID_IDWriteFontFace1, &IID_IDWriteFontFace2, &IID_IDWriteFontFace3, &IID_TitaniaFontFace });
+    }
     int WINAPI GetType() override { return type; }
     HRESULT WINAPI GetFiles(UINT32 *n, IDWriteFontFile **out) override
     {
@@ -913,7 +1007,10 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace3> {
     /* ---- IDWriteFontFace3 */
     HRESULT WINAPI GetFontFaceReference(IDWriteFontFaceReference **reference) override
     {
-        return dwrite_create_font_face_ref(files.empty() ? nullptr : files[0].get(), unix_path, index, sims, reference);
+        if (!reference) return E_INVALIDARG;
+        AddRef();
+        *reference = static_cast<IDWriteFontFaceReference *>(&face_ref_);
+        return S_OK;
     }
     void WINAPI GetPanose(DWRITE_PANOSE_ *p) override { if (p) dwrite_panose(data.get(), p); }
     int WINAPI GetWeight() override
@@ -1838,7 +1935,7 @@ struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
         auto f = as_font(font);
         if (!f) return E_INVALIDARG;
         lf->lfWeight = f->GetWeight(); lf->lfItalic = f->GetStyle() != 0; lf->lfCharSet = 1 /* DEFAULT_CHARSET */;
-        lf->lfOutPrecision = 4 /* OUT_OUTLINE_PRECIS */; lf->lfQuality = 0;
+        lf->lfOutPrecision = 8 /* OUT_OUTLINE_PRECIS */; lf->lfQuality = 0;
         ws n = f->e().family; size_t k = n.size() < 31 ? n.size() : 31;
         memcpy(lf->lfFaceName, n.data(), k * 2); lf->lfFaceName[k] = 0;
         *system = f->data == system_collection();

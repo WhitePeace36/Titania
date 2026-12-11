@@ -269,7 +269,7 @@ struct Run {
     std::vector<FLOAT> adv;
     std::vector<DWRITE_GLYPH_OFFSET_> off;
     std::vector<DWRITE_SHAPING_GLYPH_PROPERTIES_> gprops;
-    FLOAT ascent = 0, descent = 0, gap = 0;   /* DIPs */
+    FLOAT ascent = 0, descent = 0, gap = 0, cap_height = 0;   /* DIPs */
     FLOAT ul_pos = 0, ul_thick = 0, st_pos = 0, st_thick = 0;
     bool inline_obj = false;
     FLOAT obj_width = 0, obj_baseline = 0;
@@ -505,7 +505,7 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<IDWriteTextLayout>> {
     {
         DWRITE_FONT_METRICS_ m; r.face->GetMetrics(&m);
         FLOAT s = size / (m.designUnitsPerEm ? m.designUnitsPerEm : 2048);
-        r.ascent = m.ascent * s; r.descent = m.descent * s; r.gap = m.lineGap * s;
+        r.ascent = m.ascent * s; r.descent = m.descent * s; r.gap = m.lineGap * s; r.cap_height = m.capHeight * s;
         r.ul_pos = -m.underlinePosition * s; r.ul_thick = m.underlineThickness * s;
         r.st_pos = -m.strikethroughPosition * s; r.st_thick = m.strikethroughThickness * s;
     }
@@ -995,11 +995,20 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<IDWriteTextLayout>> {
         r->IsPixelSnappingDisabled(ctx, &nosnap);
         DWRITE_MATRIX_ m = { 1, 0, 0, 1, 0, 0 }; FLOAT dpp = 1;
         if (!nosnap) { r->GetCurrentTransform(ctx, &m); r->GetPixelsPerDip(ctx, &dpp); if (!(dpp > 0)) dpp = 1; }
-        /* whole device pixels for baselines (axis-aligned transforms) */
+        /* whole device pixels for baselines (diagonal or anti-diagonal transforms, matching Windows) */
         auto snap = [&](FLOAT y) -> FLOAT {
-            if (nosnap || m.m12 != 0 || m.m21 != 0 || m.m22 == 0) return y;
-            double d = ((double)y * m.m22) * dpp + m.dy;
-            return (FLOAT)((floor(d + 0.5) - m.dy) / dpp / m.m22);
+            if (nosnap || !(dpp > 0.0f)) return y;
+            if ((m.m11 * m.m22 != 0.0f && (m.m12 != 0.0f || m.m21 != 0.0f)) ||
+                (m.m12 * m.m21 != 0.0f && (m.m11 != 0.0f || m.m22 != 0.0f)))
+                return y;
+            FLOAT det = m.m11 * m.m22 - m.m12 * m.m21;
+            if (fabsf(det) > 1e-10f) {
+                FLOAT v1 = y * dpp;
+                FLOAT p0 = floorf(m.m21 * v1 + m.dx + 0.5f);
+                FLOAT p1 = floorf(m.m22 * v1 + m.dy + 0.5f);
+                return ((-m.m12 * p0 + m.m11 * p1 - (m.m11 * m.dy - m.m12 * m.dx)) / det) / dpp;
+            }
+            return floorf(y * dpp + 0.5f) / dpp;
         };
         int reading = L->reading, flow = L->flow;
         for (const Line &l : lines) {
@@ -1030,16 +1039,28 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<IDWriteTextLayout>> {
                     hr = r->DrawGlyphRun(ctx, rtl ? sx + s.width : sx, by, mode, &gr, &desc, p.effect.get());
                     if (FAILED(hr)) return hr;
                 }
-                if (p.underline) {
-                    DWRITE_UNDERLINE_ u = { s.width, run.ul_thick, run.ul_pos, l.height, rtl ? 1 : 0, flow, (const WCHAR *)p.locale.c_str(), mode };
-                    hr = r->DrawUnderline(ctx, rtl ? sx + s.width : sx, by, &u, p.effect.get());
-                    if (FAILED(hr)) return hr;
-                }
-                if (p.strike) {
-                    DWRITE_STRIKETHROUGH_ st = { s.width, run.st_thick, run.st_pos, rtl ? 1 : 0, flow, (const WCHAR *)p.locale.c_str(), mode };
-                    hr = r->DrawStrikethrough(ctx, rtl ? sx + s.width : sx, by, &st, p.effect.get());
-                    if (FAILED(hr)) return hr;
-                }
+            }
+            for (const Seg &s : l.segs) {
+                const Run &run = runs[s.run];
+                if (run.inline_obj) continue;
+                const Props &p = spans[run.props].p;
+                if (!p.underline) continue;
+                FLOAT sx = ox + s.x;
+                bool rtl = s.level & 1;
+                DWRITE_UNDERLINE_ u = { s.width, run.ul_thick, run.ul_pos, run.cap_height, rtl ? 1 : 0, flow, (const WCHAR *)p.locale.c_str(), mode };
+                hr = r->DrawUnderline(ctx, rtl ? sx + s.width : sx, by, &u, p.effect.get());
+                if (FAILED(hr)) return hr;
+            }
+            for (const Seg &s : l.segs) {
+                const Run &run = runs[s.run];
+                if (run.inline_obj) continue;
+                const Props &p = spans[run.props].p;
+                if (!p.strike) continue;
+                FLOAT sx = ox + s.x;
+                bool rtl = s.level & 1;
+                DWRITE_STRIKETHROUGH_ st = { s.width, run.st_thick, run.st_pos, rtl ? 1 : 0, flow, (const WCHAR *)p.locale.c_str(), mode };
+                hr = r->DrawStrikethrough(ctx, rtl ? sx + s.width : sx, by, &st, p.effect.get());
+                if (FAILED(hr)) return hr;
             }
             if (l.sign && L->sign) {
                 DWRITE_INLINE_OBJECT_METRICS_ sm = {};

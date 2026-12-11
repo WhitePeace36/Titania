@@ -653,8 +653,8 @@ struct TextAnalyzer final : tt::Com<TextAnalyzer, IDWriteTextAnalyzer> {
             UChar32 ch; UINT32 i = c0; U16_NEXT(t.data(), i, len, ch);
             bool single = i >= c1;
             p.isClusterStart = start;
-            p.isDiacritic = s.mark[g] && !start;
-            p.isZeroWidthSpace = (sa->shapes & 1) || (single && (u_hasBinaryProperty(ch, UCHAR_DEFAULT_IGNORABLE_CODE_POINT) || ch == 0x200B));
+            p.isDiacritic = s.mark[g];
+            p.isZeroWidthSpace = p.isDiacritic || (sa->shapes & 1) || (single && (u_hasBinaryProperty(ch, UCHAR_DEFAULT_IGNORABLE_CODE_POINT) || ch == 0x200B));
             if (single && is_blank(ch)) p.justification = arabic ? 1 /* ARABIC_BLANK */ : 4 /* BLANK */;
             else if (p.isDiacritic) p.justification = 5 /* DIACRITIC */;
             else if (start) p.justification = arabic ? 7 /* ARABIC_NORMAL */ : 2 /* CHARACTER */;

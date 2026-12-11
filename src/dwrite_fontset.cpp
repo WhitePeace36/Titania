@@ -169,7 +169,7 @@ struct FontFaceReference final : tt::Com<FontFaceReference, IDWriteFontFaceRefer
     UINT32 index = 0;
     int sims = 0;
     std::atomic<bool> have_size{ false };
-    std::atomic<UINT64> cached_size{ 0 };
+    std::atomic<unsigned long long> cached_size{ 0 };
 
     FontFaceReference()
     {
@@ -343,11 +343,6 @@ struct FontSetEntry {
 
     HRESULT get_ref(IDWriteFontFaceReference **out) const
     {
-        if (ref) {
-            *out = ref.get();
-            (*out)->AddRef();
-            return S_OK;
-        }
         return dwrite_create_font_face_ref(file.get(), unix_path, index, sims, out);
     }
 
@@ -748,7 +743,6 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder> {
         if (prop_count == 0) return AddFontFaceReference(ref);
 
         auto e = std::make_shared<FontSetEntry>();
-        ref->AddRef(); e->ref = tt::ComPtr<IDWriteFontFaceReference>(ref);
         if (auto r = as_font_face_ref(ref)) {
             e->unix_path = r->unix_path;
             e->file = r->ensure_file();
@@ -801,7 +795,6 @@ struct FontSetBuilder final : tt::Com<FontSetBuilder, IDWriteFontSetBuilder> {
         if (FAILED(hr) || !face) return hr ? hr : DWRITE_E_FILEFORMAT;
 
         auto e = std::make_shared<FontSetEntry>();
-        ref->AddRef(); e->ref = tt::ComPtr<IDWriteFontFaceReference>(ref);
         if (auto r = as_font_face_ref(ref)) {
             e->unix_path = r->unix_path;
             e->file = r->ensure_file();

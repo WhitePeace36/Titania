@@ -55,6 +55,10 @@ namespace {
 LONG g_fx_getobj_inflight[64] = {};
 inline size_t fx_inflight_slot(const void *p) { return ((uintptr_t)p >> 4) & 63u; }
 }
+HRESULT create_ext_dmo_fx(const GUID &clsid, const BYTE *wfx, size_t wfx_len, tt::IUnknown **obj, FxCore **core);
+void ext_dmo_addref(FxCore *core);
+void ext_dmo_discontinuity(FxCore *core);
+void ext_dmo_process_raw(FxCore *core, BYTE *data, DWORD bytes);
 
 /* ------------------------------------------------------------------ kernel32 */
 
@@ -396,7 +400,38 @@ HRESULT Device::open(IMMDevice_ *dev)
         HANDLE hs[2] = { d->quit, d->event };
         for (;;) {
             if (k32().WaitForMultipleObjects(2, hs, FALSE, 100) == 0) break;
+            struct ExtDmoJob { std::vector<BYTE> raw; std::vector<std::pair<tt::IUnknown *, FxCore *>> fx; };
+            std::vector<ExtDmoJob> ext_jobs;
             pthread_mutex_lock(&d->lock);
+            if (!d->dead) {
+                for (Buffer *b : d->buffers) {
+                    if (!b->playing || b->primary || !b->data || !b->data->mem || !b->data->len || !b->fmt.block) continue;
+                    bool has_ext = false;
+                    for (FxSlot &s : b->fx) if (!s.core->dmo) { has_ext = true; break; }
+                    if (!has_ext) continue;
+                    DWORD byte_pos = (DWORD)((b->pos >> 32) * b->fmt.block);
+                    if (byte_pos >= b->data->len) byte_pos = 0;
+                    DWORD chunk = b->data->len - byte_pos;
+                    if (chunk > 4096) chunk = 4096;
+                    chunk -= chunk % b->fmt.block;
+                    if (!chunk) continue;
+                    ExtDmoJob job;
+                    job.raw.assign(b->data->mem + byte_pos, b->data->mem + byte_pos + chunk);
+                    for (FxSlot &s : b->fx)
+                        if (!s.core->dmo) { ext_dmo_addref(s.core); job.fx.push_back({ s.obj, s.core }); }
+                    ext_jobs.push_back(std::move(job));
+                }
+            }
+            if (!ext_jobs.empty()) {
+                pthread_mutex_unlock(&d->lock);
+                for (ExtDmoJob &job : ext_jobs) {
+                    for (auto &f : job.fx) {
+                        ext_dmo_process_raw(f.second, job.raw.data(), (DWORD)job.raw.size());
+                        f.first->Release();
+                    }
+                }
+                pthread_mutex_lock(&d->lock);
+            }
             UINT32 pad = 0;
             if (!d->dead && d->client->GetCurrentPadding(&pad) == S_OK && pad < d->bufsize) {
                 UINT32 n = d->bufsize - pad;
@@ -841,17 +876,32 @@ HRESULT WINAPI Buffer::Unlock(void *p1, DWORD n1, void *p2, DWORD n2)
 HRESULT WINAPI Buffer::Play(DWORD r1, DWORD prio, DWORD pflags)
 {
     (void)r1;
-    tt::ScopedLock l(dev->lock);
-    if (primary) {
-        if (!(pflags & DSBPLAY_LOOPING)) return DSERR_INVALIDPARAM;
-        playing = looping = true;
-        return DS_OK_;
+    std::vector<std::pair<tt::IUnknown *, FxCore *>> ext_fx;
+    {
+        tt::ScopedLock l(dev->lock);
+        if (primary) {
+            if (!(pflags & DSBPLAY_LOOPING)) return DSERR_INVALIDPARAM;
+            playing = looping = true;
+            return DS_OK_;
+        }
+        if (prio && !(flags & DSBCAPS_LOCDEFER)) return DSERR_INVALIDPARAM;
+        if (lost || dev->dead) return DSERR_BUFFERLOST;
+        if (!playing) {
+            for (FxSlot &s : fx)
+                if (!s.core->dmo) { ext_dmo_addref(s.core); ext_fx.push_back({ s.obj, s.core }); }
+        }
     }
-    if (prio && !(flags & DSBCAPS_LOCDEFER)) return DSERR_INVALIDPARAM;
-    if (lost || dev->dead) return DSERR_BUFFERLOST;
-    looping = pflags & DSBPLAY_LOOPING;
-    if (!playing) { playing = true; dev_mixed = 0; }
-    acquired = true;
+    for (auto &e : ext_fx) {
+        ext_dmo_discontinuity(e.second);
+        e.first->Release();
+    }
+    {
+        tt::ScopedLock l(dev->lock);
+        if (lost || dev->dead) return DSERR_BUFFERLOST;
+        looping = pflags & DSBPLAY_LOOPING;
+        if (!playing) { playing = true; dev_mixed = 0; }
+        acquired = true;
+    }
     return DS_OK_;
 }
 
@@ -951,10 +1001,12 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
     for (DWORD i = 0; i < count; i++) {
         FxSlot s = { desc[i].guidDSFXClass, nullptr, nullptr };
         HRESULT r = create_fx(desc[i].guidDSFXClass, &s.obj, &s.core);
+        if (r == REGDB_E_CLASSNOTREG)
+            r = create_ext_dmo_fx(desc[i].guidDSFXClass, wfx.data(), wfx.size(), &s.obj, &s.core);
         if (r == S_OK && (desc[i].dwFlags & 0x1 /* DSFX_LOCHARDWARE */)) { s.obj->Release(); r = DSERR_FXUNAVAILABLE; }
         if (r != S_OK) {
             if (hr == DS_OK_) hr = r;
-            if (results) results[i] = r == REGDB_E_CLASSNOTREG ? DSFXR_UNKNOWN : DSFXR_FAILED;
+            if (results) results[i] = (r == REGDB_E_CLASSNOTREG || r == (HRESULT)0x80040205 /* DMO_E_TYPE_NOT_ACCEPTED */) ? DSFXR_UNKNOWN : DSFXR_FAILED;
             continue;
         }
         s.core->configure(dev->rate, fmt.ch);
