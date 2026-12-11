@@ -48,6 +48,7 @@ struct RT {
     CommandList *list = nullptr;   /* the target of a context that records (target is NULL then) */
     RTKind kind;
     float dpix = 96, dpiy = 96;
+    UINT32 usage = 0;
     D2D1_PIXEL_FORMAT pf = { DXGI_FORMAT_B8G8R8A8_UNORM_, D2D1_ALPHA_MODE_PREMULTIPLIED };
     Mat xf = IDENTITY;
     UINT32 aa = D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, text_aa = D2D1_TEXT_ANTIALIAS_MODE_DEFAULT, blend = 0, unit = D2D1_UNIT_MODE_DIPS;
@@ -1073,6 +1074,13 @@ void RT::draw_text_layout(D2D1_POINT_2F origin, IDWriteTextLayout *layout, ID2D1
 {
     if (!layout) { set_error(E_INVALIDARG); return; }
     if (!list && !can_draw()) return;
+    if (params && safe_com_vtable(params)) {
+        int rm = d3d::call<int>(params, 7 /* IDWriteRenderingParams::GetRenderingMode */);
+        bool bad = (text_aa == 1 /* CLEARTYPE */ && (rm == 1 /* ALIASED */ || rm == 6 /* OUTLINE */))
+                || (text_aa == 2 /* GRAYSCALE */ && rm == 1 /* ALIASED */)
+                || (text_aa == 3 /* ALIASED */ && rm >= 2 && rm <= 5 /* CLEARTYPE_* */);
+        if (bad) { set_error(E_INVALIDARG); return; }
+    }
     auto *r = new (std::nothrow) TextRenderer(this, b, options);
     if (!r) { set_error(E_OUTOFMEMORY); return; }
     HRESULT hr = d3d::call<HRESULT>(layout, 58 /* IDWriteTextLayout::Draw */, (void *)nullptr, (IDWriteTextRenderer *)r, origin.x, origin.y);
@@ -1196,6 +1204,8 @@ template <class I> struct RTFront : I {
         if (!out) return E_POINTER;
         *out = nullptr;
         if (!props) return E_INVALIDARG;
+        if (props->pixelFormat.format != DXGI_FORMAT_UNKNOWN_ && props->pixelFormat.alphaMode == D2D1_ALPHA_MODE_UNKNOWN)
+            return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
         float dx, dy;
         if (!dpi_pair(props->dpiX, props->dpiY, &dx, &dy, 96)) return E_INVALIDARG;
         return rt_create_bitmap(r, size, data, pitch, props->pixelFormat, dx, dy, 0, (Bitmap **)out);
@@ -1498,6 +1508,7 @@ template <class I> struct RTFront : I {
         if (p->type == D2D1_RENDER_TARGET_TYPE_SOFTWARE) return FALSE;
         if (p->pixelFormat.format != DXGI_FORMAT_UNKNOWN_ && p->pixelFormat.format != r->pf.format) return FALSE;
         if (p->pixelFormat.alphaMode != D2D1_ALPHA_MODE_UNKNOWN && p->pixelFormat.alphaMode != r->pf.alphaMode) return FALSE;
+        if ((r->usage & p->usage) != p->usage) return FALSE;
         if (p->minLevel > 0xa000) return FALSE;
         return TRUE;
     }
@@ -1520,6 +1531,8 @@ template <class I> struct DCFront : RTFront<I> {
         if (!out) return E_POINTER;
         *out = nullptr;
         if (!props) return E_INVALIDARG;
+        if (props->pixelFormat.format != DXGI_FORMAT_UNKNOWN_ && props->pixelFormat.alphaMode == D2D1_ALPHA_MODE_UNKNOWN)
+            return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
         float dx, dy;
         if (!dpi_pair(props->dpiX, props->dpiY, &dx, &dy, r->dpix)) return E_INVALIDARG;
         return bitmap_color(rt_create_bitmap(r, size, data, pitch, props->pixelFormat, dx, dy, props->bitmapOptions, (Bitmap **)out), props, out);
@@ -2370,6 +2383,7 @@ HRESULT WINAPI Factory::CreateDxgiSurfaceRenderTarget(tt::IUnknown *surface, con
     auto *o = new (std::nothrow) PlainRTObj();
     if (!o) { b->Release(); dev->Release(); return E_OUTOFMEMORY; }
     rt_setup(o->core, this, dev, RT_DXGI, dx, dy);
+    o->core.usage = p->usage;
     o->core.pf = b->pf;
     o->core.set_target(b);
     b->Release();
@@ -2422,6 +2436,7 @@ HRESULT WINAPI Factory::CreateHwndRenderTarget(const D2D1_RENDER_TARGET_PROPERTI
     auto *o = new (std::nothrow) HwndRTObj();
     if (!o) { b->Release(); d3d::release(sc); dev->Release(); return E_OUTOFMEMORY; }
     rt_setup(o->core, this, dev, RT_HWND, dx, dy);
+    o->core.usage = p->usage;
     o->core.pf = pf;
     o->core.gdi_compat = (p->usage & D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE) != 0;
     o->core.hwnd = hp->hwnd;
@@ -2449,6 +2464,7 @@ HRESULT WINAPI Factory::CreateDCRenderTarget(const D2D1_RENDER_TARGET_PROPERTIES
     auto *o = new (std::nothrow) DCRTObj();
     if (!o) { dev->Release(); return E_OUTOFMEMORY; }
     rt_setup(o->core, this, dev, RT_DC, dx, dy);
+    o->core.usage = p->usage;
     o->core.pf = pf;
     *out = o;
     return S_OK;
@@ -2466,11 +2482,15 @@ HRESULT WINAPI Factory::CreateWicBitmapRenderTarget(IWICBitmap_ *bmp, const D2D1
     if (SUCCEEDED(hr)) hr = bmp->GetSize(&w, &h);
     if (FAILED(hr)) return hr;
     D2D1_PIXEL_FORMAT pf = p->pixelFormat;
-    if (pf.format == DXGI_FORMAT_UNKNOWN_) pf.format = DXGI_FORMAT_B8G8R8A8_UNORM_;
     bool pbgra = fmt == GUID_WICPixelFormat32bppPBGRA, bgr = fmt == GUID_WICPixelFormat32bppBGR;
-    if (pf.alphaMode == D2D1_ALPHA_MODE_UNKNOWN) pf.alphaMode = bgr ? D2D1_ALPHA_MODE_IGNORE : D2D1_ALPHA_MODE_PREMULTIPLIED;
-    if (pf.format != DXGI_FORMAT_B8G8R8A8_UNORM_ || !(pbgra || bgr) || !format_ok(pf) || (bgr && pf.alphaMode != D2D1_ALPHA_MODE_IGNORE))
-        return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
+    bool prgba = fmt == GUID_WICPixelFormat32bppPRGBA, rgb = fmt == GUID_WICPixelFormat32bppRGB;
+    if (!(pbgra || bgr || prgba || rgb)) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
+    UINT32 wic_dxgi = (pbgra || bgr) ? DXGI_FORMAT_B8G8R8A8_UNORM_ : DXGI_FORMAT_R8G8B8A8_UNORM_;
+    UINT32 wic_alpha = (bgr || rgb) ? D2D1_ALPHA_MODE_IGNORE : D2D1_ALPHA_MODE_PREMULTIPLIED;
+    if (pf.format == DXGI_FORMAT_UNKNOWN_) pf.format = wic_dxgi;
+    if (pf.alphaMode == D2D1_ALPHA_MODE_UNKNOWN) pf.alphaMode = wic_alpha;
+    if (pf.format != wic_dxgi || pf.alphaMode != wic_alpha) return E_INVALIDARG;
+    if (!format_ok(pf)) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
     Device *dev = nullptr;
     if (FAILED(hr = shared_device(&dev))) return hr;
     Bitmap *b = nullptr;
@@ -2479,6 +2499,7 @@ HRESULT WINAPI Factory::CreateWicBitmapRenderTarget(IWICBitmap_ *bmp, const D2D1
     auto *o = new (std::nothrow) PlainRTObj();
     if (!o) { b->Release(); dev->Release(); return E_OUTOFMEMORY; }
     rt_setup(o->core, this, dev, RT_WIC, dx, dy);
+    o->core.usage = p->usage;
     o->core.pf = pf;
     o->core.wic = bmp;
     bmp->AddRef();

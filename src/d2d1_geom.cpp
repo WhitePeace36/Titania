@@ -138,6 +138,20 @@ static void flatten_bezier(std::vector<Pt> &out, Pt p0, Pt p1, Pt p2, Pt p3, flo
     }
     out.back() = p3;
 }
+/* power-of-2 adaptive subdivision for ID2D1Geometry::Simplify (matches Direct2D's de Casteljau counts) */
+static void simplify_bezier(std::vector<Pt> &out, Pt p0, Pt p1, Pt p2, Pt p3, float tol)
+{
+    Pt d1 = p0 - p1 * 2 + p2, d2 = p1 - p2 * 2 + p3;
+    float dd = fmaxf(len(d1), len(d2));
+    int n = 1;
+    while (n < 512 && dd > tol) { n <<= 1; dd *= 0.25f; }
+    for (int i = 1; i <= n; i++) {
+        float t = (float)i / n, u = 1 - t;
+        float a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t;
+        out.push_back({ a * p0.x + b * p1.x + c * p2.x + d * p3.x, a * p0.y + b * p1.y + c * p2.y + d * p3.y });
+    }
+    out.back() = p3;
+}
 void flatten(const Path &path, const Mat &m, float tol, std::vector<Poly> &out, bool for_stroke, size_t max_points)
 {
     if (!(tol > 0)) tol = 0.25f;
@@ -708,6 +722,7 @@ static void emit_path(const Path &path, const Mat *xf, bool lines_only, float to
 {
     Mat m = xf ? *xf : IDENTITY;
     sink->SetFillMode(widen_fill ? D2D1_FILL_MODE_WINDING : path.fill_mode);
+    UINT32 cur_flags = 0;
     for (const Figure &f : path.figs) {
         if (f.pts.empty()) continue;
         Pt s = apply(m, f.pts[0]);
@@ -715,19 +730,28 @@ static void emit_path(const Path &path, const Mat *xf, bool lines_only, float to
         size_t i = 1;
         Pt last = s;
         for (uint8_t sg : f.segs) {
+            UINT32 base_flags = (sg & SEG_UNSTROKED) ? (UINT32)D2D1_PATH_SEGMENT_FORCE_UNSTROKED : 0u;
             if ((sg & 0x7f) == SEG_BEZIER) {
                 Pt a = apply(m, f.pts[i]), b = apply(m, f.pts[i + 1]), c = apply(m, f.pts[i + 2]);
                 if (lines_only) {
                     std::vector<Pt> pts;
-                    flatten_bezier(pts, last, a, b, c, tol > 0 ? tol : 0.25f);
-                    sink->AddLines((const D2D1_POINT_2F *)pts.data(), (UINT32)pts.size());
+                    simplify_bezier(pts, last, a, b, c, tol > 0 ? tol : 0.25f);
+                    if (cur_flags != base_flags) { sink->SetSegmentFlags(base_flags); cur_flags = base_flags; }
+                    sink->AddLines((const D2D1_POINT_2F *)pts.data(), 1);
+                    if (pts.size() > 1) {
+                        UINT32 rf = base_flags | D2D1_PATH_SEGMENT_FORCE_ROUND_LINE_JOIN;
+                        if (cur_flags != rf) { sink->SetSegmentFlags(rf); cur_flags = rf; }
+                        sink->AddLines((const D2D1_POINT_2F *)pts.data() + 1, (UINT32)pts.size() - 1);
+                    }
                 } else {
+                    if (cur_flags != base_flags) { sink->SetSegmentFlags(base_flags); cur_flags = base_flags; }
                     D2D1_BEZIER_SEGMENT bz = { { a.x, a.y }, { b.x, b.y }, { c.x, c.y } };
                     sink->AddBeziers(&bz, 1);
                 }
                 last = c;
                 i += 3;
             } else {
+                if (cur_flags != base_flags) { sink->SetSegmentFlags(base_flags); cur_flags = base_flags; }
                 last = apply(m, f.pts[i]);
                 D2D1_POINT_2F q = { last.x, last.y };
                 sink->AddLines(&q, 1);

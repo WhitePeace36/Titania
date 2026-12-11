@@ -733,11 +733,11 @@ INT_PTR modal_loop(HWND h, HWND owner)
     FN("user32", BOOL (WINAPI *)(HWND, MSG *), IsDialogMessageW);
     FN("user32", void (WINAPI *)(int), PostQuitMessage);
     bool shown = visible(h);
+    if (!shown && !d->ended && is_window(h)) { shown = true; show_window(h, 5 /* SW_SHOW */); }
     bool idle_sent = false;
     while (!d->dead && is_window(h) && !d->ended) {
         MSG m;
         if (!PeekMessageW_(&m, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
-            if (!shown && !d->ended && is_window(h)) { shown = true; show_window(h, 5 /* SW_SHOW */); continue; }
             if (!idle_sent && idle_owner && !(style_of(h) & DS_NOIDLEMSG)) { idle_sent = true; send(idle_owner, WM_ENTERIDLE_, 0 /* MSGF_DIALOGBOX */, (LPARAM)h); }
             if (d->dead || !is_window(h) || d->ended) break;
             WaitMessage_();

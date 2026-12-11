@@ -5294,7 +5294,6 @@ static inline bool double_fits_i4(double v)
     return v >= (double)INT32_MIN && v <= (double)INT32_MAX && v == (double)(LONG)v;
 }
 static thread_local int g_script_call_depth = 0;
-static thread_local int g_script_enter_depth = 0;
 struct ScriptDepthGuard {
     bool ok;
     ScriptDepthGuard() : ok(g_script_call_depth < 64) { if (ok) g_script_call_depth++; }
@@ -5302,14 +5301,11 @@ struct ScriptDepthGuard {
 };
 struct ScriptEnterGuard {
     IActiveScriptSite_ *site;
-    bool entered;
-    explicit ScriptEnterGuard(IActiveScriptSite_ *s) : site(s), entered(g_script_enter_depth == 0) {
-        g_script_enter_depth++;
-        if (entered && site) site->OnEnterScript();
+    explicit ScriptEnterGuard(IActiveScriptSite_ *s) : site(s) {
+        if (site) site->OnEnterScript();
     }
     ~ScriptEnterGuard() {
-        if (entered && site) site->OnLeaveScript();
-        g_script_enter_depth--;
+        if (site) site->OnLeaveScript();
     }
 };
 
@@ -6696,7 +6692,7 @@ public:
     }
 
     HRESULT call_with_this(const VARIANT *this_val, const std::vector<VARIANT> &args,
-                           VARIANT *pvarRes, IServiceProvider_ *pspCaller)
+                           VARIANT *pvarRes, IServiceProvider_ *pspCaller, bool enter_script = false)
     {
         if (pvarRes) tt_VariantInit(pvarRes);
         if (is_closed()) return E_UNEXPECTED_;
@@ -6723,7 +6719,7 @@ public:
             site_ref = state_->site;
             pthread_mutex_unlock(&state_->mu);
         }
-        ScriptEnterGuard eg(site_ref ? site_ref->ptr : nullptr);
+        ScriptEnterGuard eg(enter_script && site_ref ? site_ref->ptr : nullptr);
         HRESULT hr = S_OK;
         if (!body.empty()) {
             auto *frame = new (std::nothrow) ScriptDispatchObj(state_, u"CallFrame");
@@ -6735,6 +6731,13 @@ public:
                 if (!is_vbs()) {
                     auto *aobj = new (std::nothrow) ScriptDispatchObj(state_, u"Arguments");
                     if (aobj) {
+                        if (state_) {
+                            ComBox<ScriptDispatchObj> op;
+                            pthread_mutex_lock(&state_->mu);
+                            op = state_->obj_proto;
+                            pthread_mutex_unlock(&state_->mu);
+                            if (op) aobj->set_proto(op->ptr);
+                        }
                         for (size_t k = 0; k < args.size(); k++) {
                             char ib[32]; snprintf(ib, sizeof ib, "%zu", k);
                             aobj->set_member(ascii_to_u16(ib), args[k], false, false, false, {}, false);
@@ -6821,7 +6824,7 @@ public:
                         return E_INVALIDARG;
                     }
                 }
-                HRESULT hr = call_with_this(this_val, args, pvarRes, pspCaller);
+                HRESULT hr = call_with_this(this_val, args, pvarRes, pspCaller, true);
                 for (auto &a : args) tt_VariantClear(&a);
                 tt_VariantClear(&this_copy);
                 return hr;
@@ -6844,7 +6847,7 @@ public:
                     if (SUCCEEDED(fn.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
                         auto *sd = static_cast<ScriptDispatchObj *>(raw);
                         if (sd->builtin_id() != JSB_OBJ_VALUEOF)
-                            hr = sd->call_with_this(&self_v, {}, pvarRes, nullptr);
+                            hr = sd->call_with_this(&self_v, {}, pvarRes, nullptr, true);
                         sd->Release();
                     } else {
                         DISPPARAMS dp0 = {};
@@ -6861,7 +6864,7 @@ public:
                     HRESULT hr = E_FAIL;
                     if (SUCCEEDED(fn.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
                         auto *sd = static_cast<ScriptDispatchObj *>(raw);
-                        hr = sd->call_with_this(&self_v, {}, pvarRes, nullptr);
+                        hr = sd->call_with_this(&self_v, {}, pvarRes, nullptr, true);
                         sd->Release();
                     } else {
                         DISPPARAMS dp0 = {};
@@ -8498,7 +8501,13 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
     case JSB_OBJ_CTOR: {
         if (!out) return S_OK;
         if (!args.empty() && args[0].vt == VT_DISPATCH && args[0].pdispVal) { tt_VariantCopy(out, &args[0]); return S_OK; }
-        auto *o = script_make_js_obj(st, u"Object");
+        std::u16string okind = u"Object";
+        if (!args.empty()) {
+            if (script_is_numeric_vt(args[0].vt)) okind = u"Number";
+            else if (args[0].vt == VT_BSTR) okind = u"String";
+            else if (args[0].vt == VT_BOOL) okind = u"Boolean";
+        }
+        auto *o = script_make_js_obj(st, okind);
         if (!o) return E_OUTOFMEMORY;
         if (!args.empty() && args[0].vt != VT_EMPTY && args[0].vt != VT_NULL) o->set_prim(args[0]);
         out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(o);
@@ -8550,8 +8559,8 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         std::u16string enm = fn ? fn->proc_name_copy() : u"Error";
         if (enm.empty()) enm = u"Error";
         VARIANT mv; tt_VariantInit(&mv); mv.vt = VT_BSTR; mv.bstrVal = alloc_bstr(msg);
-        e->set_member(u"message", mv, false, false, false, {}, false);
-        e->set_member(u"description", mv, false, false, false, {}, false);
+        e->set_member(u"message", mv, false, false, false, {}, true);
+        e->set_member(u"description", mv, false, false, false, {}, true);
         tt_VariantClear(&mv);
         VARIANT nv; tt_VariantInit(&nv); nv.vt = VT_BSTR; nv.bstrVal = alloc_bstr(enm);
         e->set_member(u"name", nv, false, false, false, {}, false);
@@ -8583,18 +8592,39 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         return S_OK;
     }
 
-    case JSB_OBJ_TOSTRING:
     case JSB_OBJ_TOLOCALESTR: {
         if (!out) return S_OK;
+        if (auto *sd = get_this_sd()) {
+            VARIANT ts; tt_VariantInit(&ts);
+            bool got = sd->get_member(u"toString", &ts);
+            sd->Release();
+            if (got && ts.vt == VT_DISPATCH && ts.pdispVal) {
+                void *raw = nullptr;
+                if (SUCCEEDED(ts.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
+                    auto *fn_ts = static_cast<ScriptDispatchObj *>(raw);
+                    if (fn_ts->builtin_id() != JSB_OBJ_TOLOCALESTR) {
+                        HRESULT ihr = fn_ts->call_with_this(this_val, {}, out, nullptr);
+                        fn_ts->Release();
+                        tt_VariantClear(&ts);
+                        return ihr;
+                    }
+                    fn_ts->Release();
+                }
+            }
+            tt_VariantClear(&ts);
+        }
+        [[fallthrough]];
+    }
+    case JSB_OBJ_TOSTRING: {
+        if (!out) return S_OK;
         std::u16string tag = u"Object";
-        if (!this_val || this_val->vt == VT_EMPTY) tag = u"Undefined";
-        else if (this_val->vt == VT_NULL) tag = u"Null";
+        if (!this_val || this_val->vt == VT_EMPTY || this_val->vt == VT_NULL) tag = u"Object";
         else if (this_val->vt == VT_BOOL) tag = u"Boolean";
         else if (this_val->vt == VT_BSTR) tag = u"String";
         else if (script_is_numeric_vt(this_val->vt)) tag = u"Number";
         else if (auto *sd = get_this_sd()) {
             tag = sd->kind();
-            if (tag == u"CallFrame" || tag == u"Global") tag = u"Object";
+            if (tag == u"CallFrame" || tag == u"Global" || tag == u"Arguments" || tag == u"Enumerator") tag = u"Object";
             sd->Release();
         }
         out->vt = VT_BSTR;
@@ -11528,11 +11558,29 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 void *raw_c = nullptr;
                 if (SUCCEEDED(ctor.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw_c)) && raw_c) {
                     auto *sd_c = static_cast<ScriptDispatchObj *>(raw_c);
-                    if (sd_c->builtin_id() == JSB_NONE) {
+                    int cbid = sd_c->builtin_id();
+                    if (cbid == JSB_NONE || cbid == JSB_OBJ_CTOR || cbid == JSB_ERR_CTOR) {
                         VARIANT this_v, cres; tt_VariantInit(&this_v); tt_VariantInit(&cres);
                         this_v.vt = VT_DISPATCH; this_v.pdispVal = static_cast<IDispatch *>(inst);
                         sd_c->call_with_this(&this_v, nargs, &cres, nullptr);
                         if (cres.vt == VT_DISPATCH && cres.pdispVal) {
+                            if (cbid == JSB_ERR_CTOR) {
+                                void *raw_e = nullptr;
+                                if (SUCCEEDED(cres.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw_e)) && raw_e) {
+                                    auto *se = static_cast<ScriptDispatchObj *>(raw_e);
+                                    VARIANT epv; tt_VariantInit(&epv);
+                                    script_get_prop_val(ctor, u"prototype", st, false, &epv);
+                                    if (epv.vt == VT_DISPATCH && epv.pdispVal) {
+                                        void *rp = nullptr;
+                                        if (SUCCEEDED(epv.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &rp)) && rp) {
+                                            se->set_proto(static_cast<ScriptDispatchObj *>(rp));
+                                            static_cast<ScriptDispatchObj *>(rp)->Release();
+                                        }
+                                    }
+                                    tt_VariantClear(&epv);
+                                    se->Release();
+                                }
+                            }
                             sd_c->Release();
                             inst->Release();
                             tt_VariantClear(&ctor);

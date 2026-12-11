@@ -330,6 +330,8 @@ static D3DVECTOR_ vec_transform(const D3DRMMATRIX4D_ m, const D3DVECTOR_ &s)
 /* ------------------------------------------------------------------ shared object base */
 
 struct DestroyCb { D3DRMOBJECTCALLBACK_ cb; void *ctx; };
+class Direct3DRM;
+static void d3drm_release_i1(Direct3DRM *r);
 
 struct ObjState {
     std::atomic<LONG> ref{1};
@@ -338,9 +340,10 @@ struct ObjState {
     std::string name;
     std::vector<DestroyCb> destroy_cbs;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    Direct3DRM *d3drm_ref = nullptr;
 
     explicit ObjState(const char *cls) : classname(cls) { g_dll_objects.fetch_add(1, std::memory_order_relaxed); }
-    ~ObjState() { pthread_mutex_destroy(&mu); g_dll_objects.fetch_sub(1, std::memory_order_relaxed); }
+    ~ObjState() { pthread_mutex_destroy(&mu); if (d3drm_ref) d3drm_release_i1(d3drm_ref); g_dll_objects.fetch_sub(1, std::memory_order_relaxed); }
 
     bool try_addref()
     {
@@ -471,6 +474,7 @@ public:
 
 /* Helper macro for ID3DRMObject methods forwarding to ObjState */
 #define D3DRM_OBJ_METHODS(ST, OWNER_IFACE) \
+    void attach_d3drm(Direct3DRM *r) { (ST).d3drm_ref = r; } \
     HRESULT WINAPI AddDestroyCallback(D3DRMOBJECTCALLBACK_ cb, void *ctx) override { return (ST).add_destroy_cb(cb, ctx); } \
     HRESULT WINAPI DeleteDestroyCallback(D3DRMOBJECTCALLBACK_ cb, void *ctx) override { return (ST).del_destroy_cb(cb, ctx); } \
     HRESULT WINAPI SetAppData(DWORD data) override { tt::ScopedLock l((ST).mu); (ST).appdata = data; return D3DRM_OK_; } \
@@ -5498,6 +5502,7 @@ public:
         if (guid_eq(clsid, CLSID_CDirect3DRMFrame_)) {
             auto *o = new_frame(nullptr);
             if (!o) return E_OUTOFMEMORY;
+            addref_if(ref1_); o->st_.d3drm_ref = this;
             HRESULT hr = o->qi(iid, out);
             o->release();
             return hr;
@@ -5505,6 +5510,7 @@ public:
         if (guid_eq(clsid, CLSID_CDirect3DRMMesh_)) {
             auto *o = new (std::nothrow) D3DRMMesh();
             if (!o) return E_OUTOFMEMORY;
+            addref_if(ref1_); o->attach_d3drm(this);
             HRESULT hr = o->QueryInterface(iid, out);
             o->Release();
             return hr;
@@ -5512,6 +5518,7 @@ public:
         if (guid_eq(clsid, CLSID_CDirect3DRMMeshBuilder_)) {
             auto *o = new (std::nothrow) D3DRMMeshBuilder();
             if (!o) return E_OUTOFMEMORY;
+            addref_if(ref1_); o->st_.d3drm_ref = this;
             HRESULT hr = o->qi(iid, out);
             o->release();
             return hr;
@@ -5526,6 +5533,7 @@ public:
         if (guid_eq(clsid, CLSID_CDirect3DRMLight_)) {
             auto *o = new (std::nothrow) D3DRMLight();
             if (!o) return E_OUTOFMEMORY;
+            addref_if(ref1_); o->attach_d3drm(this);
             HRESULT hr = o->QueryInterface(iid, out);
             o->Release();
             return hr;
@@ -5549,6 +5557,7 @@ public:
         if (guid_eq(clsid, CLSID_CDirect3DRMMaterial_)) {
             auto *o = new (std::nothrow) D3DRMMaterial();
             if (!o) return E_OUTOFMEMORY;
+            addref_if(ref1_); o->attach_d3drm(this);
             HRESULT hr = o->QueryInterface(iid, out);
             o->Release();
             return hr;
@@ -5556,6 +5565,7 @@ public:
         if (guid_eq(clsid, CLSID_CDirect3DRMAnimation_)) {
             auto *o = new (std::nothrow) D3DRMAnimation();
             if (!o) return E_OUTOFMEMORY;
+            addref_if(ref1_); o->attach_d3drm(this);
             HRESULT hr = o->QueryInterface(iid, out);
             o->Release();
             return hr;
@@ -6106,6 +6116,8 @@ static uint32_t next_rand32()
             return (uint32_t)((n * 0x2545F4914F6CDD1DULL) >> 32);
     }
 }
+
+static void d3drm_release_i1(Direct3DRM *r) { r->release_if(r->ref1_); }
 
 } // namespace d3drm_impl
 
