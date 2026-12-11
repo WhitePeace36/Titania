@@ -680,10 +680,13 @@ public:
     HRESULT WINAPI Save(void *pstm, BOOL) override
     {
         if (!pstm || !obj_) return E_INVALIDARG;
+        IStream *stm = (IStream *)pstm;
+        ULONGLONG pos = 0;
+        bool have_pos = stm->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos) >= 0;
         auto cm = api<HRESULT (WINAPI *)(IStream *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD)>("ole32", "CoMarshalInterface");
-        HRESULT hr = cm((IStream *)pstm, &IID_IUnknown_e, obj_, 0 /* MSHCTX_LOCAL */, nullptr, 0 /* MSHLFLAGS_NORMAL */);
-        if (hr == (HRESULT)0x8007000E /* E_OUTOFMEMORY */)
-            hr = cm((IStream *)pstm, &IID_IUnknown_e, obj_, 3 /* MSHCTX_INPROC */, nullptr, 0 /* MSHLFLAGS_NORMAL */);
+        HRESULT hr = cm(stm, &IID_IUnknown_e, obj_, 0 /* MSHCTX_LOCAL */, nullptr, 0 /* MSHLFLAGS_NORMAL */);
+        if (hr == (HRESULT)0x8007000E /* E_OUTOFMEMORY */ && have_pos && stm->Seek((LONGLONG)pos, 0 /* STREAM_SEEK_SET */, nullptr) >= 0)
+            hr = cm(stm, &IID_IUnknown_e, obj_, 3 /* MSHCTX_INPROC */, nullptr, 0 /* MSHLFLAGS_NORMAL */);
         return hr;
     }
     HRESULT WINAPI GetSizeMax(ULONGLONG *sz) override

@@ -485,7 +485,7 @@ ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, cons
     if (!st) {   /* a null [out] reference pointer fails before anything is sent */
         for (unsigned i = 0; i < pr.nparams && !st; i++) {
             Param &p = pr.p[i];
-            if ((p.attr & P_OUT) && !(p.attr & P_RETURN) && ((p.attr & P_SIMPLEREF) || (!(p.attr & P_BASE) && *p.type == FC_RP)) && !*(void **)(frame + p.off))
+            if ((p.attr & P_OUT) && !(p.attr & P_RETURN) && ((p.attr & P_SIMPLEREF) || (!(p.attr & P_BASE) && (*p.type == FC_RP || is_ref_array_or_str(p)))) && !*(void **)(frame + p.off))
                 st = RPC_X_NULL_REF_POINTER;
         }
     }

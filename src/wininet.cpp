@@ -984,20 +984,26 @@ template <class C> static BOOL send_ex(void *r, inet_buffers<C> *in)
     h->send_ex_failed.store(false, std::memory_order_release);
     inet *hp = h.get();
     return run(hp, [hp] {
+        if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) { hp->send_ex_failed.store(true, std::memory_order_release); return (DWORD)ERR(17); }
         if (hp->parent && !hp->parent->host.empty()) {
             std::string host = hp->parent->host;
             notify(hp, 10 /* RESOLVING_NAME */, (void *)host.c_str(), (DWORD)(host.size() + 1));
+            if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) { hp->send_ex_failed.store(true, std::memory_order_release); return (DWORD)ERR(17); }
         }
         if (!tt_http_wait_sent(hp->req, 0)) {
             hp->send_ex_failed.store(true, std::memory_order_release);
             return map_err(tt_http_get_err(hp->req));
         }
+        if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) { hp->send_ex_failed.store(true, std::memory_order_release); return (DWORD)ERR(17); }
         notify(hp, 20 /* CONNECTING_TO_SERVER */, nullptr, 0);
+        if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) { hp->send_ex_failed.store(true, std::memory_order_release); return (DWORD)ERR(17); }
         notify(hp, 21 /* CONNECTED_TO_SERVER */, nullptr, 0);
+        if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) { hp->send_ex_failed.store(true, std::memory_order_release); return (DWORD)ERR(17); }
         notify(hp, 30 /* SENDING_REQUEST */, nullptr, 0);
+        if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) { hp->send_ex_failed.store(true, std::memory_order_release); return (DWORD)ERR(17); }
         DWORD n = (DWORD)tt_http_up_sent(hp->req);
         notify(hp, 31 /* REQUEST_SENT */, &n, sizeof n);
-        return (DWORD)0;
+        return __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) ? (DWORD)ERR(17) : (DWORD)0;
     });
 }
 static WINAPI BOOL tt_HttpSendRequestExW(HANDLE r, inet_buffers<WCHAR> *in, void *out, DWORD f, DWORD_PTR c)
