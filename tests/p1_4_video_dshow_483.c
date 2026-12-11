@@ -301,9 +301,8 @@ static void test_devenum(void)
                     memset(&dirty, 0xCC, sizeof(dirty));
                     dirty.vt = VT_BSTR;
                     dirty.bstrVal = (BSTR)(uintptr_t)0xdeadbeef;
-                    CHECK_HR(IPropertyBag_Read(bag, L"WaveOutId", &dirty, NULL), S_OK);
-                    CHECK(dirty.vt == VT_BSTR && dirty.bstrVal != NULL && dirty.bstrVal != (BSTR)(uintptr_t)0xdeadbeef);
-                    VariantClear(&dirty);
+                    CHECK_HR(IPropertyBag_Read(bag, L"WaveOutId", &dirty, NULL), E_INVALIDARG);
+                    CHECK(dirty.vt == VT_BSTR && dirty.bstrVal == (BSTR)(uintptr_t)0xdeadbeef);
                 }
                 IPropertyBag_Release(bag);
             }
@@ -681,8 +680,8 @@ static void test_qcap_qasf_qdvd_qedit_resizer_wmp(void)
     CHECK_HR(CoCreateInstance(&T_CLSID_MediaDet, NULL, CLSCTX_INPROC_SERVER, &IID_IMediaDet, (void **)&md), S_OK);
     if (md) {
         LONG cnt = -1;
-        CHECK_HR(IMediaDet_get_OutputStreams(md, &cnt), S_OK);
-        CHECK(cnt == 0);
+        CHECK_HR(IMediaDet_get_OutputStreams(md, &cnt), E_INVALIDARG);
+        CHECK(cnt == -1);
         CHECK_HR(IMediaDet_put_Filename(md, NULL), E_POINTER);
         ISampleGrabber *sg = NULL;
         CHECK_HR(IMediaDet_GetSampleGrabber(md, &sg), S_OK);

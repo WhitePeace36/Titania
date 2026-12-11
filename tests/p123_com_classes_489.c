@@ -652,6 +652,8 @@ static void test_winhttp_request(void)
     req->lpVtbl->Release(req);
 }
 
+static HRESULT WINAPI dummy_tp_cb_489(PVOID u, DWORD id, PVOID m) { (void)u; (void)id; (void)m; return S_OK; }
+
 static void test_ddrawex_and_dpnet(void)
 {
     /* ddrawex!DirectDrawFactory */
@@ -670,17 +672,19 @@ static void test_ddrawex_and_dpnet(void)
     IDirectPlay8ThreadPool_C *tp = NULL;
     CHECK(CoCreateInstance(&CLSID_DirectPlay8ThreadPool_, NULL, CLSCTX_INPROC_SERVER, &IID_IDirectPlay8ThreadPool_, (void **)&tp) == S_OK);
     if (tp) {
-        DWORD cnt = 0;
+        DWORD cnt = 99;
         CHECK(tp->lpVtbl->GetThreadCount(tp, 0, &cnt, 0) == (HRESULT)0x80158640); /* DPNERR_UNINITIALIZED */
         CHECK(tp->lpVtbl->Initialize(tp, NULL, NULL, 1) == (HRESULT)0x80158340); /* DPNERR_INVALIDFLAGS */
-        CHECK(tp->lpVtbl->Initialize(tp, NULL, NULL, 0) == S_OK);
-        CHECK(tp->lpVtbl->Initialize(tp, NULL, NULL, 0) == (HRESULT)0x80158080); /* DPNERR_ALREADYINITIALIZED */
-        CHECK(tp->lpVtbl->GetThreadCount(tp, 0, &cnt, 0) == S_OK && cnt == 1);
+        CHECK(tp->lpVtbl->Initialize(tp, NULL, NULL, 0) == E_INVALIDARG);
+        CHECK(tp->lpVtbl->Initialize(tp, NULL, (void *)(uintptr_t)dummy_tp_cb_489, 0) == S_OK);
+        CHECK(tp->lpVtbl->Initialize(tp, NULL, (void *)(uintptr_t)dummy_tp_cb_489, 0) == (HRESULT)0x80158080); /* DPNERR_ALREADYINITIALIZED */
+        CHECK(tp->lpVtbl->GetThreadCount(tp, 0, &cnt, 0) == S_OK && cnt == 0);
+        CHECK(tp->lpVtbl->DoWork(tp, 10, 0) == S_OK);
         CHECK(tp->lpVtbl->SetThreadCount(tp, 0, 4, 0) == S_OK);
         CHECK(tp->lpVtbl->GetThreadCount(tp, 0, &cnt, 0) == S_OK && cnt == 4);
         CHECK(tp->lpVtbl->SetThreadCount(tp, 0xFFFFFFFFu, 2, 0) == S_OK);
         CHECK(tp->lpVtbl->GetThreadCount(tp, 1, &cnt, 0) == S_OK && cnt == 2);
-        CHECK(tp->lpVtbl->DoWork(tp, 10, 0) == S_OK);
+        CHECK(tp->lpVtbl->DoWork(tp, 10, 0) == (HRESULT)0x80158540); /* DPNERR_NOTREADY */
         CHECK(tp->lpVtbl->GetThreadCount(tp, 0, NULL, 0) == E_POINTER);
         CHECK(tp->lpVtbl->Close(tp, 0) == S_OK);
         CHECK(tp->lpVtbl->Close(tp, 0) == (HRESULT)0x80158640);
