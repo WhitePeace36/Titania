@@ -2624,7 +2624,7 @@ static WINAPI DWORD tt_WinHttpConnectionSetProxyInfo(const WCHAR *conn, DWORD ty
         if (info->script.script && !safe_wstr_u8(info->script.script, st.script, 4096)) return ERROR_INVALID_PARAMETER;
         if (info->script.user && !safe_wstr_u8(info->script.user, st.user, 1024)) return ERROR_INVALID_PARAMETER;
         if (info->script.pass && !safe_wstr_u8(info->script.pass, st.pass, 1024)) return ERROR_INVALID_PARAMETER;
-    } else {
+    } else if (info->sw == 1u) {
         st.port = info->config.port;
         if (info->config.server && !safe_wstr_u8(info->config.server, st.server, 4096)) return ERROR_INVALID_PARAMETER;
         if (info->config.user && !safe_wstr_u8(info->config.user, st.user, 1024)) return ERROR_INVALID_PARAMETER;
@@ -2661,7 +2661,7 @@ static WINAPI DWORD tt_WinHttpConnectionGetProxyInfo(const WCHAR *conn, DWORD ty
         if (!snap.script.empty()) info->script.script = wdup(snap.script);
         if (!snap.user.empty()) info->script.user = wdup(snap.user);
         if (!snap.pass.empty()) info->script.pass = wdup(snap.pass);
-    } else {
+    } else if (snap.sw == 1u) {
         info->config.port = snap.port;
         if (!snap.server.empty()) info->config.server = wdup(snap.server);
         if (!snap.user.empty()) info->config.user = wdup(snap.user);

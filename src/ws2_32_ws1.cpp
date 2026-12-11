@@ -1958,7 +1958,7 @@ int wsh_get_wsa_protocol_info(const WCHAR *name, WSAPROTOCOL_INFOW_ **out, DWORD
     struct Holder {
         WSAPROTOCOL_INFOW_ info[2];
         Holder() {
-            int af = V6 ? WS_AF_INET6 : AF_INET;
+            int af = V6 ? AF_INET6 : AF_INET;
             protocol_info(&info[0], af, SOCK_STREAM, IPPROTO_TCP);
             protocol_info(&info[1], af, SOCK_DGRAM, IPPROTO_UDP);
         }

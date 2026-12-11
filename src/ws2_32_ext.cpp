@@ -914,7 +914,7 @@ static WINAPI DWORD tt_ProcessSocketNotifications(HANDLE iocp, uint32_t reg_cnt,
     std::unique_ptr<sref[]> pinned(snap.empty() ? nullptr : new (std::nothrow) sref[snap.size()]);
     if (pinned) {
         for (size_t i = 0; i < snap.size(); i++) {
-            pinned[i].mark = (uintptr_t)pinned.get();
+            pinned[i].mark = (uintptr_t)&pinned;
             if (!pinned[i].get(snap[i].sock) || pinned[i].o->u.file.fd < 0) continue;
             short ev = 0;
             if (snap[i].filter & 0x01u) ev |= POLLIN;
