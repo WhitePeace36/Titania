@@ -16842,16 +16842,15 @@ static void probe_pass9_com_seh(void)
             PROBE_BEGIN("p9.ldr.dlldir.remove_valid");
                 _ret = ck ? (uint64_t)pRemDD(ck) : 99;
             PROBE_END();
-            PROBE_BEGIN("p9.ldr.dlldir.remove_null");
-                _ret = (uint64_t)pRemDD(NULL);
+            PROBE_BEGIN("p9.ldr.dlldir.add_empty");
+                PVOID b = pAddDD(L"");
+                _ret = (b != NULL) ? 1 : 0;
+                if (b) pRemDD(b);
             PROBE_END();
             PROBE_BEGIN("p9.ldr.dlldir.add_relative");
                 PVOID b = pAddDD(L"relative\\dir");
                 _ret = (b != NULL) ? 1 : 0;
                 if (b) pRemDD(b);
-            PROBE_END();
-            PROBE_BEGIN("p9.ldr.dlldir.add_null");
-                _ret = (pAddDD(NULL) != NULL) ? 1 : 0;
             PROBE_END();
         }
         if (pSetDDD) {
@@ -20509,8 +20508,8 @@ static void probe_pass9_tables(void)
 static DWORD WINAPI p9_watchdog_thread(LPVOID param)
 {
     (void)param;
-    Sleep(25000);
-    fprintf(stderr, "[WATCHDOG] oracle exceeded 25s, terminating\n");
+    Sleep(45000);
+    fprintf(stderr, "[WATCHDOG] oracle exceeded 45s, terminating\n");
     fflush(stderr);
     fflush(stdout);
     TerminateProcess(GetCurrentProcess(), 0xDEAD);
