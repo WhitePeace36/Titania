@@ -3061,3 +3061,169 @@ TT_EXPORTS("kernel32", kernel32_nls_cal_ext,
     TT_X(SetLocalPrimaryComputerNameA),
     TT_X(SetLocalPrimaryComputerNameW)
 )
+
+/* ==========================================================================
+ * Wave 705: Windows Server 2025 (10.0.26100) kernel32-only additions (17):
+ *   - Date/Time Format *Worker (4)
+ *   - Termsrv Compatibility Helpers (13)
+ * ========================================================================== */
+namespace {
+
+using LCID = DWORD;
+using SYSTEMTIME = SYSTEMTIME_K2;
+
+static WINAPI int tt_GetDateFormatAWorker(LCID lcid, DWORD flags, const SYSTEMTIME *st,
+                                          const char *fmt, char *buf, int cch)
+{
+    static void *slot_;
+    auto fn = (int (WINAPI *)(LCID, DWORD, const SYSTEMTIME *, const char *, char *, int))
+        tt_cached_builtin(&slot_, "kernel32", "GetDateFormatA");
+    if (!fn) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
+    return fn(lcid, flags, st, fmt, buf, cch);
+}
+
+static WINAPI int tt_GetDateFormatWWorker(LCID lcid, DWORD flags, const SYSTEMTIME *st,
+                                          const WCHAR *fmt, WCHAR *buf, int cch)
+{
+    static void *slot_;
+    auto fn = (int (WINAPI *)(LCID, DWORD, const SYSTEMTIME *, const WCHAR *, WCHAR *, int))
+        tt_cached_builtin(&slot_, "kernel32", "GetDateFormatW");
+    if (!fn) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
+    return fn(lcid, flags, st, fmt, buf, cch);
+}
+
+static WINAPI int tt_GetTimeFormatAWorker(LCID lcid, DWORD flags, const SYSTEMTIME *st,
+                                          const char *fmt, char *buf, int cch)
+{
+    static void *slot_;
+    auto fn = (int (WINAPI *)(LCID, DWORD, const SYSTEMTIME *, const char *, char *, int))
+        tt_cached_builtin(&slot_, "kernel32", "GetTimeFormatA");
+    if (!fn) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
+    return fn(lcid, flags, st, fmt, buf, cch);
+}
+
+static WINAPI int tt_GetTimeFormatWWorker(LCID lcid, DWORD flags, const SYSTEMTIME *st,
+                                          const WCHAR *fmt, WCHAR *buf, int cch)
+{
+    static void *slot_;
+    auto fn = (int (WINAPI *)(LCID, DWORD, const SYSTEMTIME *, const WCHAR *, WCHAR *, int))
+        tt_cached_builtin(&slot_, "kernel32", "GetTimeFormatW");
+    if (!fn) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
+    return fn(lcid, flags, st, fmt, buf, cch);
+}
+
+static WINAPI UINT tt_TermsrvGetWindowsDirectoryA(char *buf, UINT size)
+{
+    static void *slot_;
+    auto fn = (UINT (WINAPI *)(char *, UINT))tt_cached_builtin(&slot_, "kernel32", "GetWindowsDirectoryA");
+    return fn ? fn(buf, size) : 0;
+}
+
+static WINAPI UINT tt_TermsrvGetWindowsDirectoryW(WCHAR *buf, UINT size)
+{
+    static void *slot_;
+    auto fn = (UINT (WINAPI *)(WCHAR *, UINT))tt_cached_builtin(&slot_, "kernel32", "GetWindowsDirectoryW");
+    return fn ? fn(buf, size) : 0;
+}
+
+static WINAPI BOOL tt_TermsrvConvertSysRootToUserDir(void *srcPath, void *dstPath)
+{
+    if (!srcPath || !dstPath) return FALSE;
+    return FALSE; /* non-RDS/single-session: no per-user Windows dir redirection */
+}
+
+static WINAPI NTSTATUS tt_TermsrvCreateRegEntry(HANDLE hKey, void *oa, ULONG titleIdx, void *cls, ULONG opts)
+{
+    (void)hKey; (void)oa; (void)titleIdx; (void)cls; (void)opts;
+    return 0; /* STATUS_SUCCESS */
+}
+
+static WINAPI NTSTATUS tt_TermsrvOpenRegEntry(HANDLE *out, DWORD access, void *oa)
+{
+    (void)access; (void)oa;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
+    *out = nullptr;
+    return (NTSTATUS)0xC0000034; /* STATUS_OBJECT_NAME_NOT_FOUND */
+}
+
+static WINAPI NTSTATUS tt_TermsrvSetValueKey(HANDLE hKey, void *name, ULONG titleIdx, ULONG type, void *data, ULONG size)
+{
+    (void)hKey; (void)name; (void)titleIdx; (void)type; (void)data; (void)size;
+    return 0;
+}
+
+static WINAPI NTSTATUS tt_TermsrvDeleteKey(HANDLE hKey)
+{
+    (void)hKey;
+    return 0;
+}
+
+static WINAPI NTSTATUS tt_TermsrvDeleteValue(HANDLE hKey, void *name)
+{
+    (void)hKey; (void)name;
+    return 0;
+}
+
+static WINAPI NTSTATUS tt_TermsrvRestoreKey(HANDLE hKey, HANDLE hFile, ULONG flags)
+{
+    (void)hKey; (void)hFile; (void)flags;
+    return 0;
+}
+
+static WINAPI NTSTATUS tt_TermsrvSetKeySecurity(HANDLE hKey, DWORD secInfo, void *sd)
+{
+    (void)hKey; (void)secInfo; (void)sd;
+    return 0;
+}
+
+static WINAPI NTSTATUS tt_TermsrvGetPreSetValue(HANDLE hKey, void *name, ULONG type, void **out)
+{
+    (void)hKey; (void)name; (void)type;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return (NTSTATUS)0xC0000005;
+    *out = nullptr;
+    return (NTSTATUS)0xC0000034;
+}
+
+static WINAPI NTSTATUS tt_TermsrvOpenUserClasses(DWORD access, HANDLE *out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return (NTSTATUS)0xC0000005;
+    *out = nullptr;
+    static void *slot_;
+    auto fn = (LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *))
+        tt_cached_builtin(&slot_, "advapi32", "RegOpenKeyExW");
+    if (!fn) return (NTSTATUS)0xC0000034;
+    static const WCHAR sub[] = { 'S','o','f','t','w','a','r','e','\\','C','l','a','s','s','e','s',0 };
+    HANDLE hk = nullptr;
+    LONG r = fn((HANDLE)(uintptr_t)0x80000001u /* HKEY_CURRENT_USER */, sub, 0, access ? access : 0x20019u, &hk);
+    if (r != 0) return (NTSTATUS)0xC0000034;
+    *out = hk;
+    return 0;
+}
+
+static WINAPI BOOL tt_TermsrvSyncUserIniFileExt(const WCHAR *iniFile)
+{
+    if (iniFile && !tt_mem_readable(iniFile, sizeof(WCHAR))) return FALSE;
+    return TRUE;
+}
+
+} // namespace
+
+TT_EXPORTS("kernel32", kernel32_win26100_nls_termsrv,
+    TT_X(GetDateFormatAWorker),
+    TT_X(GetDateFormatWWorker),
+    TT_X(GetTimeFormatAWorker),
+    TT_X(GetTimeFormatWWorker),
+    TT_X(TermsrvConvertSysRootToUserDir),
+    TT_X(TermsrvCreateRegEntry),
+    TT_X(TermsrvDeleteKey),
+    TT_X(TermsrvDeleteValue),
+    TT_X(TermsrvGetPreSetValue),
+    TT_X(TermsrvGetWindowsDirectoryA),
+    TT_X(TermsrvGetWindowsDirectoryW),
+    TT_X(TermsrvOpenRegEntry),
+    TT_X(TermsrvOpenUserClasses),
+    TT_X(TermsrvRestoreKey),
+    TT_X(TermsrvSetKeySecurity),
+    TT_X(TermsrvSetValueKey),
+    TT_X(TermsrvSyncUserIniFileExt)
+)

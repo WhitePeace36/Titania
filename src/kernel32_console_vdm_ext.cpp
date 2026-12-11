@@ -1941,3 +1941,631 @@ TT_EXPORTS("kernel32", kernel32_console_vdm_ext,
     TT_X(WerpNotifyLoadStringResourceEx),
     TT_X(WerpStringLookup)
 )
+
+/* ==========================================================================
+ * Wave 705: Windows Server 2025 (10.0.26100) kernel32-only additions (89):
+ *   - ActCtx *Worker (11)
+ *   - Quirk *Worker (10)
+ *   - WER / Recovery *Worker & Werp* (14)
+ *   - AppCompat *Worker & Basep*AppCompat* (13)
+ *   - Elevation / VDM / Basep* Process & AppX Helpers (35)
+ *   - OOBE / OpenConsoleWStub / LogUnexpectedCodepath / ReadOnlyResFilter (6)
+ * ========================================================================== */
+namespace {
+
+struct K32_SA_W705 { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; };
+static constexpr DWORD ERR_NOT_FOUND_W705 = 1168u;
+static constexpr DWORD ERR_BAD_EXE_FMT_W705 = 193u;
+
+static bool k32_read_wstr_w705(const WCHAR *s, std::u16string &out, size_t max_cch = 1024)
+{
+    out.clear();
+    if (!s) return false;
+    for (size_t i = 0; i < max_cch; ++i) {
+        if (!tt_mem_readable(s + i, sizeof(WCHAR))) return false;
+        WCHAR ch = s[i];
+        if (!ch) return true;
+        out.push_back((char16_t)ch);
+    }
+    return false;
+}
+
+/* ---- ActCtx *Worker (11) ---- */
+static WINAPI BOOL tt_ActivateActCtxWorker(HANDLE hActCtx, ULONG_PTR *lpCookie)
+{
+    static void *s_; auto fn = (BOOL (WINAPI *)(HANDLE, ULONG_PTR *))tt_cached_builtin(&s_, "kernel32", "ActivateActCtx");
+    return fn ? fn(hActCtx, lpCookie) : FALSE;
+}
+static WINAPI void tt_AddRefActCtxWorker(HANDLE hActCtx)
+{
+    static void *s_; auto fn = (void (WINAPI *)(HANDLE))tt_cached_builtin(&s_, "kernel32", "AddRefActCtx");
+    if (fn) fn(hActCtx);
+}
+static WINAPI HANDLE tt_CreateActCtxWWorker(const void *pActCtx)
+{
+    static void *s_; auto fn = (HANDLE (WINAPI *)(const void *))tt_cached_builtin(&s_, "kernel32", "CreateActCtxW");
+    return fn ? fn(pActCtx) : (HANDLE)(uintptr_t)-1;
+}
+static WINAPI BOOL tt_DeactivateActCtxWorker(DWORD dwFlags, ULONG_PTR ulCookie)
+{
+    static void *s_; auto fn = (BOOL (WINAPI *)(DWORD, ULONG_PTR))tt_cached_builtin(&s_, "kernel32", "DeactivateActCtx");
+    return fn ? fn(dwFlags, ulCookie) : FALSE;
+}
+static WINAPI BOOL tt_FindActCtxSectionGuidWorker(DWORD dwFlags, const void *lpExt, ULONG ulSectionId,
+                                                  const void *lpGuidToFind, void *returnedData)
+{
+    static void *s_; auto fn = (BOOL (WINAPI *)(DWORD, const void *, ULONG, const void *, void *))
+        tt_cached_builtin(&s_, "kernel32", "FindActCtxSectionGuid");
+    return fn ? fn(dwFlags, lpExt, ulSectionId, lpGuidToFind, returnedData) : FALSE;
+}
+static WINAPI BOOL tt_FindActCtxSectionStringWWorker(DWORD dwFlags, const void *lpExt, ULONG ulSectionId,
+                                                     const WCHAR *lpStringToFind, void *returnedData)
+{
+    static void *s_; auto fn = (BOOL (WINAPI *)(DWORD, const void *, ULONG, const WCHAR *, void *))
+        tt_cached_builtin(&s_, "kernel32", "FindActCtxSectionStringW");
+    return fn ? fn(dwFlags, lpExt, ulSectionId, lpStringToFind, returnedData) : FALSE;
+}
+static WINAPI BOOL tt_GetCurrentActCtxWorker(HANDLE *lphActCtx)
+{
+    static void *s_; auto fn = (BOOL (WINAPI *)(HANDLE *))tt_cached_builtin(&s_, "kernel32", "GetCurrentActCtx");
+    return fn ? fn(lphActCtx) : FALSE;
+}
+static WINAPI BOOL tt_QueryActCtxSettingsWWorker(DWORD dwFlags, HANDLE hActCtx, const WCHAR *ns,
+                                                 const WCHAR *name, WCHAR *buf, SIZE_T cch, SIZE_T *written)
+{
+    static void *s_; auto fn = (BOOL (WINAPI *)(DWORD, HANDLE, const WCHAR *, const WCHAR *, WCHAR *, SIZE_T, SIZE_T *))
+        tt_cached_builtin(&s_, "kernel32", "QueryActCtxSettingsW");
+    return fn ? fn(dwFlags, hActCtx, ns, name, buf, cch, written) : FALSE;
+}
+static WINAPI BOOL tt_QueryActCtxWWorker(DWORD dwFlags, HANDLE hActCtx, void *pvSub, ULONG infoClass,
+                                         void *pvBuf, SIZE_T cbBuf, SIZE_T *pcbWritten)
+{
+    static void *s_; auto fn = (BOOL (WINAPI *)(DWORD, HANDLE, void *, ULONG, void *, SIZE_T, SIZE_T *))
+        tt_cached_builtin(&s_, "kernel32", "QueryActCtxW");
+    return fn ? fn(dwFlags, hActCtx, pvSub, infoClass, pvBuf, cbBuf, pcbWritten) : FALSE;
+}
+static WINAPI void tt_ReleaseActCtxWorker(HANDLE hActCtx)
+{
+    static void *s_; auto fn = (void (WINAPI *)(HANDLE))tt_cached_builtin(&s_, "kernel32", "ReleaseActCtx");
+    if (fn) fn(hActCtx);
+}
+static WINAPI BOOL tt_ZombifyActCtxWorker(HANDLE hActCtx)
+{
+    static void *s_; auto fn = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&s_, "kernel32", "ZombifyActCtx");
+    return fn ? fn(hActCtx) : FALSE;
+}
+
+/* ---- Quirk *Worker (10) ---- */
+static WINAPI LONG tt_QuirkGetDataWorker(ULONG quirk_id, void *out_data)
+{
+    static void *s_; auto fn = (LONG (WINAPI *)(ULONG, void *))tt_cached_builtin(&s_, "kernelbase", "QuirkGetData");
+    return fn ? fn(quirk_id, out_data) : (LONG)ERR_NOT_FOUND_W705;
+}
+static WINAPI LONG tt_QuirkGetData2Worker(const void *quirk_desc, void *out_data)
+{
+    static void *s_; auto fn = (LONG (WINAPI *)(const void *, void *))tt_cached_builtin(&s_, "kernelbase", "QuirkGetData2");
+    return fn ? fn(quirk_desc, out_data) : (LONG)ERR_NOT_FOUND_W705;
+}
+static WINAPI BOOL tt_QuirkIsEnabledWorker(ULONG_PTR quirk)
+{
+    static void *s_; auto fn = (BOOL (WINAPI *)(ULONG_PTR))tt_cached_builtin(&s_, "kernel32", "QuirkIsEnabled");
+    return fn ? fn(quirk) : FALSE;
+}
+static WINAPI BOOL tt_QuirkIsEnabled2Worker(ULONG_PTR quirk_id, const void *ctx, BOOL *enabled_out)
+{
+    static void *s_; auto fn = (BOOL (WINAPI *)(ULONG_PTR, const void *, BOOL *))tt_cached_builtin(&s_, "kernelbase", "QuirkIsEnabled2");
+    return fn ? fn(quirk_id, ctx, enabled_out) : FALSE;
+}
+static WINAPI BOOL tt_QuirkIsEnabled3Worker(const void *quirk_desc, ULONG_PTR quirk_id)
+{
+    static void *s_; auto fn = (BOOL (WINAPI *)(const void *, ULONG_PTR))tt_cached_builtin(&s_, "kernelbase", "QuirkIsEnabled3");
+    if (fn) return fn(quirk_desc, quirk_id);
+    (void)quirk_desc; (void)quirk_id;
+    return FALSE;
+}
+static WINAPI LONG tt_QuirkIsEnabledForProcessWorker(HANDLE proc, ULONG_PTR quirk_id, BOOL *enabled)
+{
+    static void *s_; auto fn = (LONG (WINAPI *)(HANDLE, ULONG_PTR, BOOL *))
+        tt_cached_builtin(&s_, "kernelbase", "QuirkIsEnabledForProcess");
+    return fn ? fn(proc, quirk_id, enabled) : (LONG)ERROR_CALL_NOT_IMPLEMENTED;
+}
+static WINAPI LONG tt_QuirkIsEnabledForPackageWorker(const WCHAR *pfn, ULONG_PTR quirk_id, ULONG flags, BOOL *enabled)
+{
+    static void *s_; auto fn = (LONG (WINAPI *)(const WCHAR *, ULONG_PTR, ULONG, BOOL *))
+        tt_cached_builtin(&s_, "kernelbase", "QuirkIsEnabledForPackage");
+    return fn ? fn(pfn, quirk_id, flags, enabled) : (LONG)ERROR_CALL_NOT_IMPLEMENTED;
+}
+static WINAPI LONG tt_QuirkIsEnabledForPackage2Worker(HANDLE tok, const WCHAR *pfn, const WCHAR *app,
+                                                      ULONG_PTR quirk_id, ULONG flags, BOOL *enabled)
+{
+    static void *s_; auto fn = (LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, ULONG_PTR, ULONG, BOOL *))
+        tt_cached_builtin(&s_, "kernelbase", "QuirkIsEnabledForPackage2");
+    return fn ? fn(tok, pfn, app, quirk_id, flags, enabled) : (LONG)ERROR_CALL_NOT_IMPLEMENTED;
+}
+static WINAPI LONG tt_QuirkIsEnabledForPackage3Worker(HANDLE tok, const WCHAR *pfn, ULONG_PTR quirk_id,
+                                                      ULONG flags, BOOL *enabled)
+{
+    static void *s_; auto fn = (LONG (WINAPI *)(HANDLE, const WCHAR *, ULONG_PTR, ULONG, BOOL *))
+        tt_cached_builtin(&s_, "kernelbase", "QuirkIsEnabledForPackage3");
+    return fn ? fn(tok, pfn, quirk_id, flags, enabled) : (LONG)ERROR_CALL_NOT_IMPLEMENTED;
+}
+static WINAPI LONG tt_QuirkIsEnabledForPackage4Worker(HANDLE tok, const WCHAR *pfn, const void *info,
+                                                      ULONG flags, BOOL *enabled)
+{
+    static void *s_; auto fn = (LONG (WINAPI *)(HANDLE, const WCHAR *, const void *, ULONG, BOOL *))
+        tt_cached_builtin(&s_, "kernelbase", "QuirkIsEnabledForPackage4");
+    return fn ? fn(tok, pfn, info, flags, enabled) : (LONG)ERROR_CALL_NOT_IMPLEMENTED;
+}
+
+/* ---- WER & Recovery *Worker + Werp* (14) ---- */
+static WINAPI HRESULT tt_GetApplicationRecoveryCallbackWorker(HANDLE hProc, void **pCb, void **pParam, DWORD *pPing, DWORD *pFlags)
+{
+    static void *s_; auto fn = (HRESULT (WINAPI *)(HANDLE, void **, void **, DWORD *, DWORD *))
+        tt_cached_builtin(&s_, "kernel32", "GetApplicationRecoveryCallback");
+    return fn ? fn(hProc, pCb, pParam, pPing, pFlags) : (HRESULT)0x80004005;
+}
+static WINAPI HRESULT tt_GetApplicationRestartSettingsWorker(HANDLE hProc, WCHAR *cmd, DWORD *pcch, DWORD *pFlags)
+{
+    static void *s_; auto fn = (HRESULT (WINAPI *)(HANDLE, WCHAR *, DWORD *, DWORD *))
+        tt_cached_builtin(&s_, "kernel32", "GetApplicationRestartSettings");
+    return fn ? fn(hProc, cmd, pcch, pFlags) : (HRESULT)0x80004005;
+}
+static WINAPI HRESULT tt_WerGetFlagsWorker(HANDLE hProc, DWORD *pFlags)
+{
+    static void *s_; auto fn = (HRESULT (WINAPI *)(HANDLE, DWORD *))tt_cached_builtin(&s_, "kernel32", "WerGetFlags");
+    return fn ? fn(hProc, pFlags) : (HRESULT)0x80004005;
+}
+static WINAPI HRESULT tt_WerSetFlagsWorker(DWORD flags)
+{
+    static void *s_; auto fn = (HRESULT (WINAPI *)(DWORD))tt_cached_builtin(&s_, "kernel32", "WerSetFlags");
+    return fn ? fn(flags) : (HRESULT)0x80004005;
+}
+static WINAPI HRESULT tt_WerRegisterFileWorker(const WCHAR *file, int type, DWORD flags)
+{
+    static void *s_; auto fn = (HRESULT (WINAPI *)(const WCHAR *, int, DWORD))tt_cached_builtin(&s_, "kernel32", "WerRegisterFile");
+    return fn ? fn(file, type, flags) : (HRESULT)0x80004005;
+}
+static WINAPI HRESULT tt_WerUnregisterFileWorker(const WCHAR *file)
+{
+    static void *s_; auto fn = (HRESULT (WINAPI *)(const WCHAR *))tt_cached_builtin(&s_, "kernel32", "WerUnregisterFile");
+    return fn ? fn(file) : (HRESULT)0x80004005;
+}
+static WINAPI HRESULT tt_WerRegisterMemoryBlockWorker(void *addr, DWORD size)
+{
+    static void *s_; auto fn = (HRESULT (WINAPI *)(void *, DWORD))tt_cached_builtin(&s_, "kernel32", "WerRegisterMemoryBlock");
+    return fn ? fn(addr, size) : (HRESULT)0x80004005;
+}
+static WINAPI HRESULT tt_WerUnregisterMemoryBlockWorker(void *addr)
+{
+    static void *s_; auto fn = (HRESULT (WINAPI *)(void *))tt_cached_builtin(&s_, "kernel32", "WerUnregisterMemoryBlock");
+    return fn ? fn(addr) : (HRESULT)0x80004005;
+}
+static WINAPI HRESULT tt_WerRegisterRuntimeExceptionModuleWorker(const WCHAR *dll, void *ctx)
+{
+    static void *s_; auto fn = (HRESULT (WINAPI *)(const WCHAR *, void *))
+        tt_cached_builtin(&s_, "kernel32", "WerRegisterRuntimeExceptionModule");
+    return fn ? fn(dll, ctx) : (HRESULT)0x80004005;
+}
+static WINAPI HRESULT tt_WerUnregisterRuntimeExceptionModuleWorker(const WCHAR *dll, void *ctx)
+{
+    static void *s_; auto fn = (HRESULT (WINAPI *)(const WCHAR *, void *))
+        tt_cached_builtin(&s_, "kernel32", "WerUnregisterRuntimeExceptionModule");
+    return fn ? fn(dll, ctx) : (HRESULT)0x80004005;
+}
+static WINAPI HRESULT tt_WerpGetDebugger(HANDLE hProc, WCHAR *buf, DWORD cch, DWORD *pAuto)
+{
+    (void)hProc;
+    if (pAuto) {
+        if (!tt_mem_writable(pAuto, sizeof(*pAuto))) return (HRESULT)0x80070057;
+        *pAuto = 0;
+    }
+    if (buf && cch) {
+        if (!tt_mem_writable(buf, sizeof(WCHAR))) return (HRESULT)0x80070057;
+        buf[0] = 0;
+    }
+    return (HRESULT)0x80070002; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND): no AeDebug configured */
+}
+static WINAPI HRESULT tt_WerpLaunchAeDebug(HANDLE hProc, HANDLE hThread, void *excInfo, const WCHAR *dbgCmd, DWORD flags)
+{
+    (void)hProc; (void)hThread; (void)excInfo; (void)dbgCmd; (void)flags;
+    return (HRESULT)0x80004005; /* E_FAIL: no post-mortem debugger launched */
+}
+static WINAPI HRESULT tt_WerpNotifyLoadStringResourceWorker(HMODULE hMod, const WCHAR *str, HANDLE hProc, DWORD flags)
+{
+    return tt_WerpNotifyLoadStringResourceEx(hMod, str, hProc, flags, nullptr);
+}
+static WINAPI HRESULT tt_WerpNotifyUseStringResourceWorker(HMODULE hMod, const WCHAR *str, HANDLE hProc, DWORD flags)
+{
+    return tt_WerpNotifyLoadStringResourceEx(hMod, str, hProc, flags, nullptr);
+}
+
+/* ---- AppCompat *Worker & Basep*AppCompat* (13) ---- */
+static WINAPI BOOL tt_BaseCheckAppcompatCacheWorker(const WCHAR *path, HANDLE hFile, void *env, DWORD *reason)
+{
+    if (reason && tt_mem_writable(reason, sizeof(*reason))) *reason = 0;
+    (void)path; (void)hFile; (void)env;
+    return TRUE;
+}
+static WINAPI BOOL tt_BaseCheckAppcompatCacheExWorker(const WCHAR *path, HANDLE hFile, void *env, USHORT flags,
+                                                      void *pData, DWORD *cbData, DWORD *reason)
+{
+    if (cbData && tt_mem_writable(cbData, sizeof(*cbData))) *cbData = 0;
+    if (reason && tt_mem_writable(reason, sizeof(*reason))) *reason = 0;
+    (void)path; (void)hFile; (void)env; (void)flags; (void)pData;
+    return TRUE;
+}
+static WINAPI BOOL tt_BaseCleanupAppcompatCacheSupportWorker(void *param)
+{
+    (void)param;
+    return tt_BaseCleanupAppcompatCache();
+}
+static WINAPI BOOL tt_BaseDumpAppcompatCacheWorker(void) { return TRUE; }
+static WINAPI BOOL tt_BaseFlushAppcompatCacheWorker(void) { return TRUE; }
+static WINAPI BOOL tt_BaseFreeAppCompatDataForProcessWorker(void *data)
+{
+    (void)data;
+    return TRUE;
+}
+static WINAPI BOOL tt_BaseInitAppcompatCacheSupportWorker(void)
+{
+    return tt_BaseInitAppcompatCache();
+}
+static WINAPI BOOL tt_BaseIsAppcompatInfrastructureDisabledWorker(void) { return FALSE; }
+static WINAPI BOOL tt_BaseReadAppCompatDataForProcessWorker(HANDLE hProc, void *pData, void *pOut)
+{
+    (void)hProc; (void)pData;
+    if (pOut && tt_mem_writable(pOut, sizeof(void *))) memset(pOut, 0, sizeof(void *));
+    return FALSE;
+}
+static WINAPI BOOL tt_BaseUpdateAppcompatCacheWorker(const WCHAR *path, HANDLE hFile, BOOL remove)
+{
+    (void)path; (void)hFile; (void)remove;
+    return TRUE;
+}
+static WINAPI NTSTATUS tt_BasepInitAppCompatData(HANDLE hProc, void *pAppCompatData, DWORD cbAppCompatData)
+{
+    (void)hProc; (void)pAppCompatData; (void)cbAppCompatData;
+    return 0; /* STATUS_SUCCESS */
+}
+static WINAPI NTSTATUS tt_BasepGetAppCompatData(const WCHAR *path, const WCHAR *env, void *pFileInfo,
+                                                 void **ppAppCompatData, DWORD *pcbAppCompatData,
+                                                 void **ppSxsData, DWORD *pcbSxsData, DWORD *pFusionFlags)
+{
+    (void)path; (void)env; (void)pFileInfo;
+    if (ppAppCompatData && tt_mem_writable(ppAppCompatData, sizeof(void *))) *ppAppCompatData = nullptr;
+    if (pcbAppCompatData && tt_mem_writable(pcbAppCompatData, sizeof(DWORD))) *pcbAppCompatData = 0;
+    if (ppSxsData && tt_mem_writable(ppSxsData, sizeof(void *))) *ppSxsData = nullptr;
+    if (pcbSxsData && tt_mem_writable(pcbSxsData, sizeof(DWORD))) *pcbSxsData = 0;
+    if (pFusionFlags && tt_mem_writable(pFusionFlags, sizeof(DWORD))) *pFusionFlags = 0;
+    return 0;
+}
+static WINAPI NTSTATUS tt_BasepQueryAppCompat(void *sectionInfo, DWORD flags, const WCHAR *path, HANDLE hFile,
+                                              void *env, void **ppData, DWORD *pcbData)
+{
+    (void)sectionInfo; (void)flags; (void)path; (void)hFile; (void)env;
+    if (ppData && tt_mem_writable(ppData, sizeof(void *))) *ppData = nullptr;
+    if (pcbData && tt_mem_writable(pcbData, sizeof(DWORD))) *pcbData = 0;
+    return 0;
+}
+
+/* ---- Elevation / VDM / Basep* Helpers (35) ---- */
+static WINAPI NTSTATUS tt_BaseCheckElevation(HANDLE hProc, const WCHAR *path, HANDLE hFile, void *appCompat,
+                                             DWORD *pFlags, DWORD *pReason, void **ppData)
+{
+    (void)hProc; (void)path; (void)hFile; (void)appCompat;
+    if (pFlags && tt_mem_writable(pFlags, sizeof(DWORD))) *pFlags = 0;
+    if (pReason && tt_mem_writable(pReason, sizeof(DWORD))) *pReason = 0;
+    if (ppData && tt_mem_writable(ppData, sizeof(void *))) *ppData = nullptr;
+    return 0;
+}
+static WINAPI NTSTATUS tt_BaseElevationPostProcessing(DWORD flags, DWORD type, HANDLE hProc)
+{
+    (void)flags; (void)type; (void)hProc;
+    return 0;
+}
+static WINAPI NTSTATUS tt_BaseWriteErrorElevationRequiredEvent(void) { return 0; }
+static WINAPI BOOL tt_BaseDestroyVDMEnvironment(void *ansiEnv, void *uniEnv)
+{
+    (void)ansiEnv; (void)uniEnv;
+    return TRUE;
+}
+static WINAPI ULONG tt_BaseIsDosApplication(const void *pathName, NTSTATUS status)
+{
+    (void)pathName; (void)status;
+    return 0; /* not a 16-bit DOS/NE/COM application */
+}
+static WINAPI BOOL tt_BaseUpdateVDMEntry(ULONG updateIndex, HANDLE *waitHandle, ULONG indexInfo, ULONG binaryType)
+{
+    (void)updateIndex; (void)indexInfo; (void)binaryType;
+    if (waitHandle && tt_mem_writable(waitHandle, sizeof(HANDLE))) *waitHandle = nullptr;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+static WINAPI BOOL tt_NtVdm64CreateProcessInternalW(HANDLE tok, const WCHAR *app, WCHAR *cmd, void *pa, void *ta,
+                                                    BOOL inh, DWORD flags, void *env, const WCHAR *dir,
+                                                    void *si, void *pi, HANDLE *newTok)
+{
+    (void)tok; (void)app; (void)cmd; (void)pa; (void)ta; (void)inh; (void)flags; (void)env; (void)dir; (void)si; (void)pi;
+    if (newTok && tt_mem_writable(newTok, sizeof(HANDLE))) *newTok = nullptr;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+static WINAPI void tt_RaiseInvalid16BitExeError(const void *imageName)
+{
+    (void)imageName;
+    tt_set_last_error(ERR_BAD_EXE_FMT_W705);
+}
+static WINAPI NTSTATUS tt_BasepAppContainerEnvironmentExtension(void *sid, void *env, void **outEnv)
+{
+    (void)sid; (void)env;
+    if (outEnv && tt_mem_writable(outEnv, sizeof(void *))) *outEnv = nullptr;
+    return 0;
+}
+static WINAPI NTSTATUS tt_BasepAppXExtension(HANDLE tok, const void *pkgName, void *info, void **ctxOut)
+{
+    (void)tok; (void)pkgName; (void)info;
+    if (ctxOut && tt_mem_writable(ctxOut, sizeof(void *))) *ctxOut = nullptr;
+    return 0;
+}
+static WINAPI NTSTATUS tt_BasepPostSuccessAppXExtension(HANDLE hProc, void *ctx)
+{
+    (void)hProc; (void)ctx;
+    return 0;
+}
+static WINAPI void tt_BasepReleaseAppXContext(void *ctx) { (void)ctx; }
+static WINAPI NTSTATUS tt_BasepCheckPplSupport(const WCHAR *pkgFullName, BOOL *supported)
+{
+    (void)pkgFullName;
+    if (!supported || !tt_mem_writable(supported, sizeof(BOOL))) return (NTSTATUS)0xC000000D;
+    *supported = FALSE;
+    return 0;
+}
+static WINAPI NTSTATUS tt_BasepCheckWebBladeHashes(HANDLE hFile) { (void)hFile; return 0; }
+static WINAPI NTSTATUS tt_BasepConstructSxsCreateProcessMessage(const void *path, const void *curDir, HANDLE hFile,
+                                                                HANDLE hSec, HANDLE hProc, void *sxsUtil, void *msg)
+{
+    (void)path; (void)curDir; (void)hFile; (void)hSec; (void)hProc; (void)sxsUtil; (void)msg;
+    return (NTSTATUS)0xC00000BB; /* STATUS_NOT_SUPPORTED */
+}
+static WINAPI void tt_BasepReleaseSxsCreateProcessUtilityStruct(void *sxsUtil) { (void)sxsUtil; }
+static WINAPI NTSTATUS tt_BasepCopyEncryption(const WCHAR *src, const WCHAR *dst, void *ctx)
+{
+    (void)src; (void)dst; (void)ctx;
+    return 0;
+}
+static WINAPI NTSTATUS tt_BasepSetFileEncryptionCompression(HANDLE hSrc, const WCHAR *src, const WCHAR *dst,
+                                                            HANDLE hDst, DWORD srcAttr, DWORD dstAttr, DWORD flags)
+{
+    (void)hSrc; (void)src; (void)dst; (void)hDst; (void)srcAttr; (void)dstAttr; (void)flags;
+    return 0;
+}
+static WINAPI NTSTATUS tt_BasepFinishPackageActivation(HANDLE hProc, HANDLE hThread, void *actInfo)
+{
+    (void)hProc; (void)hThread; (void)actInfo;
+    return 0;
+}
+static WINAPI NTSTATUS tt_BasepFinishPackageActivationForSxS(HANDLE hProc, HANDLE hThread, void *actInfo)
+{
+    (void)hProc; (void)hThread; (void)actInfo;
+    return 0;
+}
+static WINAPI void tt_BasepFreeActivationTokenInfo(void *info) { (void)info; }
+static WINAPI NTSTATUS tt_BasepGetComputerNameFromNtPath(const void *ntPath, HANDLE hFile, WCHAR *buf, DWORD *pcch)
+{
+    (void)ntPath; (void)hFile;
+    if (!pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return (NTSTATUS)0xC000000D;
+    static void *s_; auto fn = (BOOL (WINAPI *)(WCHAR *, DWORD *))tt_cached_builtin(&s_, "kernel32", "GetComputerNameW");
+    if (!fn || !fn(buf, pcch)) return (NTSTATUS)0xC0000023; /* STATUS_BUFFER_TOO_SMALL */
+    return 0;
+}
+static WINAPI NTSTATUS tt_BasepGetExeArchType(USHORT *archOut, HANDLE hFile, const WCHAR *path)
+{
+    if (!archOut || !tt_mem_writable(archOut, sizeof(USHORT))) return (NTSTATUS)0xC000000D;
+    *archOut = 0;
+    if (path) {
+        static void *s_; auto gbt = (BOOL (WINAPI *)(const WCHAR *, DWORD *))tt_cached_builtin(&s_, "kernel32", "GetBinaryTypeW");
+        DWORD bt = 0;
+        if (gbt && gbt(path, &bt)) {
+            *archOut = (bt == 6 /* SCS_64BIT_BINARY */) ? (USHORT)0x8664 : (USHORT)0x014C;
+            return 0;
+        }
+    }
+    (void)hFile;
+    return (NTSTATUS)0xC000000F; /* STATUS_NO_SUCH_FILE */
+}
+static WINAPI NTSTATUS tt_BasepGetPackageActivationTokenForFilePath(const WCHAR *path, HANDLE tok, HANDLE *outTok)
+{
+    (void)path; (void)tok;
+    if (outTok && tt_mem_writable(outTok, sizeof(HANDLE))) *outTok = nullptr;
+    return (NTSTATUS)0xC0000225; /* STATUS_NOT_FOUND */
+}
+static WINAPI NTSTATUS tt_BasepGetPackageActivationTokenForFilePath2(const WCHAR *path, HANDLE tok, DWORD flags, HANDLE *outTok)
+{
+    (void)flags;
+    return tt_BasepGetPackageActivationTokenForFilePath(path, tok, outTok);
+}
+static WINAPI NTSTATUS tt_BasepGetPackageActivationTokenForSxS(void *sxs, HANDLE tok, HANDLE *outTok)
+{
+    (void)sxs; (void)tok;
+    if (outTok && tt_mem_writable(outTok, sizeof(HANDLE))) *outTok = nullptr;
+    return (NTSTATUS)0xC0000225;
+}
+static WINAPI NTSTATUS tt_BasepGetPackageActivationTokenForSxS2(void *sxs, HANDLE tok, DWORD flags, HANDLE *outTok)
+{
+    (void)flags;
+    return tt_BasepGetPackageActivationTokenForSxS(sxs, tok, outTok);
+}
+static WINAPI NTSTATUS tt_BasepGetPackageActivationTokenForSxS3(void *sxs, HANDLE tok, DWORD flags, void *extra, HANDLE *outTok)
+{
+    (void)extra;
+    return tt_BasepGetPackageActivationTokenForSxS2(sxs, tok, flags, outTok);
+}
+static WINAPI NTSTATUS tt_BasepGetPackagedAppInfoForFile(const WCHAR *path, HANDLE tok, void **outInfo)
+{
+    (void)path; (void)tok;
+    if (outInfo && tt_mem_writable(outInfo, sizeof(void *))) *outInfo = nullptr;
+    return (NTSTATUS)0xC0000225;
+}
+static WINAPI void tt_BasepReleasePackagedAppInfo(void *info) { (void)info; }
+static WINAPI NTSTATUS tt_BasepIsProcessAllowed(const WCHAR *appName)
+{
+    (void)appName;
+    return 0; /* STATUS_SUCCESS: allowed */
+}
+static WINAPI HRESULT tt_BasepNotifyLoadStringResource(HMODULE hMod, const WCHAR *str, HANDLE hProc, DWORD flags)
+{
+    return tt_WerpNotifyLoadStringResourceEx(hMod, str, hProc, flags, nullptr);
+}
+static WINAPI NTSTATUS tt_BasepProcessInvalidImage(NTSTATUS status, HANDLE hTok, const WCHAR *path, void **outCtx)
+{
+    (void)hTok; (void)path;
+    if (outCtx && tt_mem_writable(outCtx, sizeof(void *))) *outCtx = nullptr;
+    return status ? status : (NTSTATUS)0xC000007B; /* STATUS_INVALID_IMAGE_FORMAT */
+}
+static WINAPI NTSTATUS tt_BasepQueryModuleChpeSettings(DWORD *flagsOut, DWORD mode, const WCHAR *path, void *info)
+{
+    (void)mode; (void)path; (void)info;
+    if (flagsOut && tt_mem_writable(flagsOut, sizeof(DWORD))) *flagsOut = 0;
+    return 0;
+}
+static WINAPI LONG tt_BasepReportFault(void *excPtrs, DWORD flags)
+{
+    (void)excPtrs; (void)flags;
+    return 0; /* EXCEPTION_CONTINUE_SEARCH */
+}
+
+/* ---- OOBE / OpenConsoleWStub / LogUnexpectedCodepath / CheckForReadOnlyResourceFilter (6) ---- */
+static WINAPI BOOL tt_CheckForReadOnlyResourceFilter(void *excPtrs)
+{
+    (void)excPtrs;
+    return FALSE;
+}
+static WINAPI void tt_LogUnexpectedCodepath(void *addr) { (void)addr; }
+static WINAPI BOOL tt_OOBEComplete(BOOL *isOOBEComplete)
+{
+    if (!isOOBEComplete || !tt_mem_writable(isOOBEComplete, sizeof(BOOL))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *isOOBEComplete = TRUE;
+    return TRUE;
+}
+static WINAPI BOOL tt_RegisterWaitUntilOOBECompleted(void (WINAPI *cb)(void *), void *ctx, void **waitHandle)
+{
+    if (!cb || !waitHandle || !tt_mem_writable(waitHandle, sizeof(void *))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *waitHandle = (void *)(uintptr_t)0x00BE0001u;
+    cb(ctx); /* OOBE is already complete: invoke callback immediately */
+    return TRUE;
+}
+static WINAPI BOOL tt_UnregisterWaitUntilOOBECompleted(void *waitHandle)
+{
+    if (!waitHandle) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return TRUE;
+}
+static WINAPI HANDLE tt_OpenConsoleWStub(const WCHAR *name, DWORD access, BOOL inherit, DWORD shareMode)
+{
+    std::u16string s;
+    if (!k32_read_wstr_w705(name, s, 64)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (HANDLE)(uintptr_t)-1; }
+    static void *s_; auto cf = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))
+        tt_cached_builtin(&s_, "kernel32", "CreateFileW");
+    if (!cf) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return (HANDLE)(uintptr_t)-1; }
+    K32_SA_W705 sa = { sizeof(sa), nullptr, inherit };
+    return cf(name, access, shareMode, inherit ? &sa : nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+}
+
+} // namespace
+
+TT_EXPORTS("kernel32", kernel32_win26100_workers_basep,
+    TT_X(ActivateActCtxWorker),
+    TT_X(AddRefActCtxWorker),
+    TT_X(BaseCheckAppcompatCacheExWorker),
+    TT_X(BaseCheckAppcompatCacheWorker),
+    TT_X(BaseCheckElevation),
+    TT_X(BaseCleanupAppcompatCacheSupportWorker),
+    TT_X(BaseDestroyVDMEnvironment),
+    TT_X(BaseDumpAppcompatCacheWorker),
+    TT_X(BaseElevationPostProcessing),
+    TT_X(BaseFlushAppcompatCacheWorker),
+    TT_X(BaseFreeAppCompatDataForProcessWorker),
+    TT_X(BaseInitAppcompatCacheSupportWorker),
+    TT_X(BaseIsAppcompatInfrastructureDisabledWorker),
+    TT_X(BaseIsDosApplication),
+    TT_X(BaseReadAppCompatDataForProcessWorker),
+    TT_X(BaseUpdateAppcompatCacheWorker),
+    TT_X(BaseUpdateVDMEntry),
+    TT_X(BaseWriteErrorElevationRequiredEvent),
+    TT_X(BasepAppContainerEnvironmentExtension),
+    TT_X(BasepAppXExtension),
+    TT_X(BasepCheckPplSupport),
+    TT_X(BasepCheckWebBladeHashes),
+    TT_X(BasepConstructSxsCreateProcessMessage),
+    TT_X(BasepCopyEncryption),
+    TT_X(BasepFinishPackageActivation),
+    TT_X(BasepFinishPackageActivationForSxS),
+    TT_X(BasepFreeActivationTokenInfo),
+    TT_X(BasepGetAppCompatData),
+    TT_X(BasepGetComputerNameFromNtPath),
+    TT_X(BasepGetExeArchType),
+    TT_X(BasepGetPackageActivationTokenForFilePath),
+    TT_X(BasepGetPackageActivationTokenForFilePath2),
+    TT_X(BasepGetPackageActivationTokenForSxS),
+    TT_X(BasepGetPackageActivationTokenForSxS2),
+    TT_X(BasepGetPackageActivationTokenForSxS3),
+    TT_X(BasepGetPackagedAppInfoForFile),
+    TT_X(BasepInitAppCompatData),
+    TT_X(BasepIsProcessAllowed),
+    TT_X(BasepNotifyLoadStringResource),
+    TT_X(BasepPostSuccessAppXExtension),
+    TT_X(BasepProcessInvalidImage),
+    TT_X(BasepQueryAppCompat),
+    TT_X(BasepQueryModuleChpeSettings),
+    TT_X(BasepReleaseAppXContext),
+    TT_X(BasepReleasePackagedAppInfo),
+    TT_X(BasepReleaseSxsCreateProcessUtilityStruct),
+    TT_X(BasepReportFault),
+    TT_X(BasepSetFileEncryptionCompression),
+    TT_X(CheckForReadOnlyResourceFilter),
+    TT_X(CreateActCtxWWorker),
+    TT_X(DeactivateActCtxWorker),
+    TT_X(FindActCtxSectionGuidWorker),
+    TT_X(FindActCtxSectionStringWWorker),
+    TT_X(GetApplicationRecoveryCallbackWorker),
+    TT_X(GetApplicationRestartSettingsWorker),
+    TT_X(GetCurrentActCtxWorker),
+    TT_X(LogUnexpectedCodepath),
+    TT_X(NtVdm64CreateProcessInternalW),
+    TT_X(OOBEComplete),
+    TT_X(OpenConsoleWStub),
+    TT_X(QueryActCtxSettingsWWorker),
+    TT_X(QueryActCtxWWorker),
+    TT_X(QuirkGetData2Worker),
+    TT_X(QuirkGetDataWorker),
+    TT_X(QuirkIsEnabled2Worker),
+    TT_X(QuirkIsEnabled3Worker),
+    TT_X(QuirkIsEnabledForPackage2Worker),
+    TT_X(QuirkIsEnabledForPackage3Worker),
+    TT_X(QuirkIsEnabledForPackage4Worker),
+    TT_X(QuirkIsEnabledForPackageWorker),
+    TT_X(QuirkIsEnabledForProcessWorker),
+    TT_X(QuirkIsEnabledWorker),
+    TT_X(RaiseInvalid16BitExeError),
+    TT_X(RegisterWaitUntilOOBECompleted),
+    TT_X(ReleaseActCtxWorker),
+    TT_X(UnregisterWaitUntilOOBECompleted),
+    TT_X(WerGetFlagsWorker),
+    TT_X(WerRegisterFileWorker),
+    TT_X(WerRegisterMemoryBlockWorker),
+    TT_X(WerRegisterRuntimeExceptionModuleWorker),
+    TT_X(WerSetFlagsWorker),
+    TT_X(WerUnregisterFileWorker),
+    TT_X(WerUnregisterMemoryBlockWorker),
+    TT_X(WerUnregisterRuntimeExceptionModuleWorker),
+    TT_X(WerpGetDebugger),
+    TT_X(WerpLaunchAeDebug),
+    TT_X(WerpNotifyLoadStringResourceWorker),
+    TT_X(WerpNotifyUseStringResourceWorker),
+    TT_X(ZombifyActCtxWorker)
+)

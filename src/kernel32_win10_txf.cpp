@@ -1573,3 +1573,333 @@ TT_EXPORTS("kernel32", kernel32_win10_txf,
     TT_X(_DebugOut),
     TT_X(_DebugPrintf),
     TT_X(dprintf))
+
+/* ==========================================================================
+ * Wave 705: Windows Server 2025 (10.0.26100) kernel32-only additions (18):
+ *   - Package Virtualization Context (7)
+ *   - PSS WalkMarker Rewind/Seek/Tell (3)
+ *   - Job Object IO Rate Control & FreeMemory (3)
+ *   - BackupReadEx/WriteEx, Encryption Ext, SetVolumeMountPointWStub (5)
+ * ========================================================================== */
+namespace {
+
+using HRESULT = LONG;
+
+struct PkgVirtCtx {
+    std::u16string family;
+    LONG refs = 1;
+};
+static pthread_mutex_t g_pvc_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<uintptr_t, PkgVirtCtx *> g_pvc_map;
+static uintptr_t g_pvc_next_id = 0x50560001u;
+
+struct PvcActiveFrame {
+    ULONG_PTR cookie;
+    uintptr_t handle_key;
+};
+static thread_local std::vector<PvcActiveFrame> g_pvc_stack;
+static thread_local ULONG_PTR g_pvc_next_cookie = 1;
+
+static bool pvc_read_wstr(const WCHAR *s, std::u16string &out, size_t max_cch = 512)
+{
+    out.clear();
+    if (!s) return false;
+    for (size_t i = 0; i < max_cch; ++i) {
+        if (!tt_mem_readable(s + i, sizeof(WCHAR))) return false;
+        WCHAR ch = s[i];
+        if (!ch) return true;
+        out.push_back((char16_t)ch);
+    }
+    return false;
+}
+
+static WINAPI HRESULT tt_CreatePackageVirtualizationContext(const WCHAR *packageFamilyName, HANDLE *context)
+{
+    if (!context || !tt_mem_writable(context, sizeof(*context))) return (HRESULT)0x80070057; /* E_INVALIDARG */
+    *context = nullptr;
+    std::u16string fam;
+    if (!pvc_read_wstr(packageFamilyName, fam) || fam.empty()) return (HRESULT)0x80070057;
+    PkgVirtCtx *ctx = new (std::nothrow) PkgVirtCtx{ std::move(fam), 1 };
+    if (!ctx) return (HRESULT)0x8007000E; /* E_OUTOFMEMORY */
+    pthread_mutex_lock(&g_pvc_lock);
+    uintptr_t key = g_pvc_next_id;
+    g_pvc_next_id += 4;
+    if (!g_pvc_next_id) g_pvc_next_id = 0x50560001u;
+    g_pvc_map[key] = ctx;
+    pthread_mutex_unlock(&g_pvc_lock);
+    *context = (HANDLE)key;
+    return 0;
+}
+
+static WINAPI HRESULT tt_DuplicatePackageVirtualizationContext(HANDLE sourceContext, HANDLE *destContext)
+{
+    if (!destContext || !tt_mem_writable(destContext, sizeof(*destContext))) return (HRESULT)0x80070057;
+    *destContext = nullptr;
+    if (!sourceContext) return (HRESULT)0x80070006; /* E_HANDLE */
+    pthread_mutex_lock(&g_pvc_lock);
+    auto it = g_pvc_map.find((uintptr_t)sourceContext);
+    if (it == g_pvc_map.end()) {
+        pthread_mutex_unlock(&g_pvc_lock);
+        return (HRESULT)0x80070006;
+    }
+    PkgVirtCtx *ctx = it->second;
+    __atomic_add_fetch(&ctx->refs, 1, __ATOMIC_ACQ_REL);
+    uintptr_t key = g_pvc_next_id;
+    g_pvc_next_id += 4;
+    if (!g_pvc_next_id) g_pvc_next_id = 0x50560001u;
+    g_pvc_map[key] = ctx;
+    pthread_mutex_unlock(&g_pvc_lock);
+    *destContext = (HANDLE)key;
+    return 0;
+}
+
+static WINAPI void tt_ReleasePackageVirtualizationContext(HANDLE context)
+{
+    if (!context) return;
+    PkgVirtCtx *to_del = nullptr;
+    pthread_mutex_lock(&g_pvc_lock);
+    auto it = g_pvc_map.find((uintptr_t)context);
+    if (it != g_pvc_map.end()) {
+        PkgVirtCtx *ctx = it->second;
+        g_pvc_map.erase(it);
+        if (__atomic_sub_fetch(&ctx->refs, 1, __ATOMIC_ACQ_REL) == 0) to_del = ctx;
+    }
+    pthread_mutex_unlock(&g_pvc_lock);
+    delete to_del;
+}
+
+static WINAPI HRESULT tt_ActivatePackageVirtualizationContext(HANDLE context, ULONG_PTR *cookie)
+{
+    if (!cookie || !tt_mem_writable(cookie, sizeof(*cookie))) return (HRESULT)0x80070057;
+    *cookie = 0;
+    if (!context) return (HRESULT)0x80070006;
+    pthread_mutex_lock(&g_pvc_lock);
+    auto it = g_pvc_map.find((uintptr_t)context);
+    if (it == g_pvc_map.end()) {
+        pthread_mutex_unlock(&g_pvc_lock);
+        return (HRESULT)0x80070006;
+    }
+    __atomic_add_fetch(&it->second->refs, 1, __ATOMIC_ACQ_REL);
+    uintptr_t key = g_pvc_next_id;
+    g_pvc_next_id += 4;
+    if (!g_pvc_next_id) g_pvc_next_id = 0x50560001u;
+    g_pvc_map[key] = it->second;
+    pthread_mutex_unlock(&g_pvc_lock);
+    ULONG_PTR c = g_pvc_next_cookie++;
+    if (!c) c = g_pvc_next_cookie++;
+    g_pvc_stack.push_back({ c, key });
+    *cookie = c;
+    return 0;
+}
+
+static WINAPI HRESULT tt_DeactivatePackageVirtualizationContext(ULONG_PTR cookie)
+{
+    if (!cookie || g_pvc_stack.empty()) return (HRESULT)0x80070057;
+    for (auto it = g_pvc_stack.rbegin(); it != g_pvc_stack.rend(); ++it) {
+        if (it->cookie == cookie) {
+            uintptr_t key = it->handle_key;
+            g_pvc_stack.erase(std::next(it).base());
+            tt_ReleasePackageVirtualizationContext((HANDLE)key);
+            return 0;
+        }
+    }
+    return (HRESULT)0x80070057;
+}
+
+static WINAPI HRESULT tt_GetCurrentPackageVirtualizationContext(HANDLE *context)
+{
+    if (!context || !tt_mem_writable(context, sizeof(*context))) return (HRESULT)0x80070057;
+    *context = nullptr;
+    if (g_pvc_stack.empty()) return 0;
+    return tt_DuplicatePackageVirtualizationContext((HANDLE)g_pvc_stack.back().handle_key, context);
+}
+
+static WINAPI HRESULT tt_GetProcessesInVirtualizationContext(const WCHAR *packageFamilyName, UINT32 *count, HANDLE **processes)
+{
+    if (!count || !tt_mem_writable(count, sizeof(*count))) return (HRESULT)0x80070057;
+    *count = 0;
+    if (!processes || !tt_mem_writable(processes, sizeof(*processes))) return (HRESULT)0x80070057;
+    *processes = nullptr;
+    std::u16string fam;
+    if (!pvc_read_wstr(packageFamilyName, fam) || fam.empty()) return (HRESULT)0x80070057;
+    return 0;
+}
+
+/* ---- PSS WalkMarker Rewind/Seek/Tell ---- */
+static WINAPI DWORD tt_PssWalkMarkerRewind(HANDLE marker)
+{
+    static void *slot_;
+    auto fn = (DWORD (WINAPI *)(HANDLE))tt_cached_builtin(&slot_, "kernel32", "PssWalkMarkerSeekToBeginning");
+    return fn ? fn(marker) : ERROR_INVALID_HANDLE;
+}
+
+static WINAPI DWORD tt_PssWalkMarkerSeek(HANDLE marker, DWORD_PTR pos)
+{
+    static void *slot_;
+    auto fn = (DWORD (WINAPI *)(HANDLE, DWORD_PTR))tt_cached_builtin(&slot_, "kernel32", "PssWalkMarkerSetPosition");
+    return fn ? fn(marker, pos) : ERROR_INVALID_HANDLE;
+}
+
+static WINAPI DWORD tt_PssWalkMarkerTell(HANDLE marker, DWORD_PTR *pos)
+{
+    static void *slot_;
+    auto fn = (DWORD (WINAPI *)(HANDLE, DWORD_PTR *))tt_cached_builtin(&slot_, "kernel32", "PssWalkMarkerGetPosition");
+    return fn ? fn(marker, pos) : ERROR_INVALID_HANDLE;
+}
+
+/* ---- Job Object IO Rate Control ---- */
+struct JobIoRateInfo {
+    int64_t MaxIops;
+    int64_t MaxBandwidth;
+    int64_t ReservationIops;
+    WCHAR *VolumeName;
+    ULONG BaseIoSize;
+    ULONG ControlFlags;
+};
+static pthread_mutex_t g_job_iorate_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<uintptr_t, JobIoRateInfo> g_job_iorate_map;
+
+static bool validate_job_handle_w705(HANDLE hJob)
+{
+    if (!hJob) return false;
+    static void *slot_;
+    auto fn = (BOOL (WINAPI *)(HANDLE, int, void *, DWORD, DWORD *))tt_cached_builtin(&slot_, "kernel32", "QueryInformationJobObject");
+    if (!fn) return false;
+    uint8_t buf[128] = {};
+    DWORD ret = 0;
+    return fn(hJob, 2 /* JobObjectBasicLimitInformation */, buf, sizeof(buf), &ret) != FALSE;
+}
+
+static WINAPI DWORD tt_SetIoRateControlInformationJobObject(HANDLE hJob, const void *ioRateControlInfo)
+{
+    if (!ioRateControlInfo || !tt_mem_readable(ioRateControlInfo, sizeof(JobIoRateInfo))) return ERROR_INVALID_PARAMETER;
+    if (!validate_job_handle_w705(hJob)) return ERROR_INVALID_HANDLE;
+    JobIoRateInfo info{};
+    memcpy(&info, ioRateControlInfo, sizeof(info));
+    info.VolumeName = nullptr;
+    pthread_mutex_lock(&g_job_iorate_lock);
+    if (g_job_iorate_map.size() < 256) g_job_iorate_map[(uintptr_t)hJob] = info;
+    pthread_mutex_unlock(&g_job_iorate_lock);
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_QueryIoRateControlInformationJobObject(HANDLE hJob, const WCHAR *volumeName, void **infoBlocks, ULONG *infoBlockCount)
+{
+    if (!infoBlocks || !tt_mem_writable(infoBlocks, sizeof(*infoBlocks))) return ERROR_INVALID_PARAMETER;
+    *infoBlocks = nullptr;
+    if (!infoBlockCount || !tt_mem_writable(infoBlockCount, sizeof(*infoBlockCount))) return ERROR_INVALID_PARAMETER;
+    *infoBlockCount = 0;
+    if (volumeName) {
+        std::u16string tmp;
+        if (!pvc_read_wstr(volumeName, tmp)) return ERROR_INVALID_PARAMETER;
+    }
+    if (hJob && !validate_job_handle_w705(hJob)) return ERROR_INVALID_HANDLE;
+    JobIoRateInfo found{};
+    bool has = false;
+    if (hJob) {
+        pthread_mutex_lock(&g_job_iorate_lock);
+        auto it = g_job_iorate_map.find((uintptr_t)hJob);
+        if (it != g_job_iorate_map.end()) { found = it->second; has = true; }
+        pthread_mutex_unlock(&g_job_iorate_lock);
+    }
+    if (!has) return ERROR_SUCCESS;
+    static void *gph_slot_, *ha_slot_;
+    auto gph = (HANDLE (WINAPI *)(void))tt_cached_builtin(&gph_slot_, "kernel32", "GetProcessHeap");
+    auto ha = (void *(WINAPI *)(HANDLE, DWORD, SIZE_T))tt_cached_builtin(&ha_slot_, "kernel32", "HeapAlloc");
+    if (!gph || !ha) return ERROR_NOT_ENOUGH_MEMORY;
+    void *mem = ha(gph(), 8 /* HEAP_ZERO_MEMORY */, sizeof(JobIoRateInfo));
+    if (!mem) return ERROR_NOT_ENOUGH_MEMORY;
+    memcpy(mem, &found, sizeof(found));
+    *infoBlocks = mem;
+    *infoBlockCount = 1;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI void tt_FreeMemoryJobObject(void *buffer)
+{
+    if (!buffer) return;
+    static void *gph_slot_, *hf_slot_;
+    auto gph = (HANDLE (WINAPI *)(void))tt_cached_builtin(&gph_slot_, "kernel32", "GetProcessHeap");
+    auto hf = (BOOL (WINAPI *)(HANDLE, DWORD, void *))tt_cached_builtin(&hf_slot_, "kernel32", "HeapFree");
+    if (gph && hf) hf(gph(), 0, buffer);
+}
+
+/* ---- BackupReadEx/WriteEx, Encryption Ext, SetVolumeMountPointWStub ---- */
+static WINAPI BOOL tt_BackupReadEx(HANDLE hFile, BYTE *lpBuffer, DWORD nToRead, DWORD *lpRead,
+                                   BOOL bAbort, BOOL bProcessSec, void **lpContext, DWORD dwFlags)
+{
+    if (dwFlags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    static void *slot_;
+    auto fn = (BOOL (WINAPI *)(HANDLE, BYTE *, DWORD, DWORD *, BOOL, BOOL, void **))tt_cached_builtin(&slot_, "kernel32", "BackupRead");
+    if (!fn) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+    return fn(hFile, lpBuffer, nToRead, lpRead, bAbort, bProcessSec, lpContext);
+}
+
+static WINAPI BOOL tt_BackupWriteEx(HANDLE hFile, BYTE *lpBuffer, DWORD nToWrite, DWORD *lpWritten,
+                                    BOOL bAbort, BOOL bProcessSec, void **lpContext, DWORD dwFlags)
+{
+    if (dwFlags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    static void *slot_;
+    auto fn = (BOOL (WINAPI *)(HANDLE, BYTE *, DWORD, DWORD *, BOOL, BOOL, void **))tt_cached_builtin(&slot_, "kernel32", "BackupWrite");
+    if (!fn) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+    return fn(hFile, lpBuffer, nToWrite, lpWritten, bAbort, bProcessSec, lpContext);
+}
+
+static WINAPI DWORD tt_DuplicateEncryptionInfoFileExt(const WCHAR *src, const WCHAR *dst, DWORD disp,
+                                                      DWORD attr, const void *sa, DWORD flags)
+{
+    (void)flags;
+    std::u16string s1, s2;
+    if (!pvc_read_wstr(src, s1, 4096) || !pvc_read_wstr(dst, s2, 4096)) return ERROR_INVALID_PARAMETER;
+    static void *slot_;
+    auto fn = (DWORD (WINAPI *)(const WCHAR *, const WCHAR *, DWORD, DWORD, const void *))
+        tt_cached_builtin(&slot_, "advapi32", "DuplicateEncryptionInfoFile");
+    if (fn) return fn(src, dst, disp, attr, sa);
+    static void *gfa_slot_;
+    auto gfa = (DWORD (WINAPI *)(const WCHAR *))tt_cached_builtin(&gfa_slot_, "kernel32", "GetFileAttributesW");
+    if (gfa && gfa(src) == 0xFFFFFFFFu) return ERROR_FILE_NOT_FOUND;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI DWORD tt_GetEncryptedFileVersionExt(const WCHAR *file, DWORD *version)
+{
+    if (!version || !tt_mem_writable(version, sizeof(*version))) return ERROR_INVALID_PARAMETER;
+    *version = 0;
+    std::u16string s;
+    if (!pvc_read_wstr(file, s, 4096) || s.empty()) return ERROR_INVALID_PARAMETER;
+    static void *gfa_slot_;
+    auto gfa = (DWORD (WINAPI *)(const WCHAR *))tt_cached_builtin(&gfa_slot_, "kernel32", "GetFileAttributesW");
+    if (gfa && gfa(file) == 0xFFFFFFFFu) return ERROR_FILE_NOT_FOUND;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI BOOL tt_SetVolumeMountPointWStub(const WCHAR *mountPoint, const WCHAR *volumeName)
+{
+    static void *slot_;
+    auto fn = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *))tt_cached_builtin(&slot_, "kernel32", "SetVolumeMountPointW");
+    if (!fn) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+    return fn(mountPoint, volumeName);
+}
+
+} // namespace
+
+TT_EXPORTS("kernel32", kernel32_win26100_txf,
+    TT_X(ActivatePackageVirtualizationContext),
+    TT_X(BackupReadEx),
+    TT_X(BackupWriteEx),
+    TT_X(CreatePackageVirtualizationContext),
+    TT_X(DeactivatePackageVirtualizationContext),
+    TT_X(DuplicateEncryptionInfoFileExt),
+    TT_X(DuplicatePackageVirtualizationContext),
+    TT_X(FreeMemoryJobObject),
+    TT_X(GetCurrentPackageVirtualizationContext),
+    TT_X(GetEncryptedFileVersionExt),
+    TT_X(GetProcessesInVirtualizationContext),
+    TT_X(PssWalkMarkerRewind),
+    TT_X(PssWalkMarkerSeek),
+    TT_X(PssWalkMarkerTell),
+    TT_X(QueryIoRateControlInformationJobObject),
+    TT_X(ReleasePackageVirtualizationContext),
+    TT_X(SetIoRateControlInformationJobObject),
+    TT_X(SetVolumeMountPointWStub)
+)

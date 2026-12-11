@@ -3148,3 +3148,845 @@ TT_EXPORTS("kernelbase", kernelbase_appmodel_ext,
     TT_X(SaveAlternatePackageRootPath),
     TT_X(UpdatePackageStatus),
     TT_X(UpdatePackageStatusForUser))
+
+/* ==========================================================================
+ * Wave 705: Windows Server 2025 (10.0.26100) kernelbase-only additions (78):
+ *   - Dynamic Package Dependencies & Package Graph (16)
+ *   - ANSI AppModel & Verify APIs (16)
+ *   - Package Info2/3, StatusForUserSid, Globalization, MSIX, Extension,
+ *     Protocol, PSM, Publisher & Misc AppModel (46)
+ * ========================================================================== */
+namespace {
+
+using HRESULT_W705 = LONG;
+using INT32 = int32_t;
+static constexpr LONG ERR_APPMODEL_NO_PKG = 15700; /* APPMODEL_ERROR_NO_PACKAGE */
+static constexpr LONG ERR_NOT_FOUND_AM = 1168;
+
+static bool am_read_wstr(const WCHAR *s, std::u16string &out, size_t max_cch = 1024)
+{
+    out.clear();
+    if (!s) return false;
+    for (size_t i = 0; i < max_cch; ++i) {
+        if (!tt_mem_readable(s + i, sizeof(WCHAR))) return false;
+        WCHAR ch = s[i];
+        if (!ch) return true;
+        out.push_back((char16_t)ch);
+    }
+    return false;
+}
+
+static bool am_read_astr(const char *s, std::string &out, size_t max_cch = 1024)
+{
+    out.clear();
+    if (!s) return false;
+    for (size_t i = 0; i < max_cch; ++i) {
+        if (!tt_mem_readable(s + i, 1)) return false;
+        char ch = s[i];
+        if (!ch) return true;
+        out.push_back(ch);
+    }
+    return false;
+}
+
+static std::u16string am_ascii_to_u16(const std::string &s)
+{
+    std::u16string r;
+    r.reserve(s.size());
+    for (unsigned char c : s) r.push_back((char16_t)c);
+    return r;
+}
+
+static LONG am_write_astr(const std::string &s, UINT32 *pLen, char *buf)
+{
+    if (!pLen || !tt_mem_writable(pLen, sizeof(UINT32))) return ERROR_INVALID_PARAMETER;
+    UINT32 need = (UINT32)(s.size() + 1);
+    UINT32 cap = *pLen;
+    *pLen = need;
+    if (!buf || cap < need) return ERROR_INSUFFICIENT_BUFFER;
+    if (!tt_mem_writable(buf, need)) return ERROR_NOACCESS;
+    memcpy(buf, s.data(), s.size());
+    buf[s.size()] = 0;
+    return ERROR_SUCCESS;
+}
+
+static WCHAR *am_heap_dup_wstr(const std::u16string &s)
+{
+    static void *gph_s_, *ha_s_;
+    auto gph = (HANDLE (WINAPI *)(void))tt_cached_builtin(&gph_s_, "kernel32", "GetProcessHeap");
+    auto ha = (void *(WINAPI *)(HANDLE, DWORD, SIZE_T))tt_cached_builtin(&ha_s_, "kernel32", "HeapAlloc");
+    if (!gph || !ha) return nullptr;
+    size_t bytes = (s.size() + 1) * sizeof(WCHAR);
+    WCHAR *p = (WCHAR *)ha(gph(), 0, bytes);
+    if (!p) return nullptr;
+    memcpy(p, s.data(), s.size() * sizeof(WCHAR));
+    p[s.size()] = 0;
+    return p;
+}
+
+/* ---- 1. Dynamic Package Dependencies & Package Graph (16) ---- */
+struct PkgDepEntry {
+    std::u16string id;
+    std::u16string family;
+    std::u16string full_name;
+    std::vector<std::u16string> aliases;
+};
+struct PkgDepCtx {
+    std::u16string dep_id;
+    std::u16string full_name;
+    INT32 rank;
+};
+static pthread_mutex_t g_pkgdep_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<std::u16string, PkgDepEntry> g_pkgdeps;
+static std::unordered_map<uintptr_t, PkgDepCtx> g_pkgdep_ctxs;
+static std::atomic<UINT32> g_pkg_graph_rev{ 1 };
+static uintptr_t g_pkgdep_next_ctx = 0x50440001u;
+static uint32_t g_pkgdep_seq = 1;
+
+static WINAPI HRESULT_W705 tt_TryCreatePackageDependency(HANDLE user, const WCHAR *pkgFamilyName, ULONG64 minVer,
+                                                         DWORD archs, DWORD lifetimeKind, const WCHAR *lifetimeArtifact,
+                                                         DWORD options, WCHAR **depIdOut)
+{
+    (void)user; (void)minVer; (void)archs; (void)lifetimeKind; (void)lifetimeArtifact; (void)options;
+    if (!depIdOut || !tt_mem_writable(depIdOut, sizeof(WCHAR *))) return (HRESULT_W705)0x80070057;
+    *depIdOut = nullptr;
+    std::u16string fam;
+    if (!am_read_wstr(pkgFamilyName, fam, 256) || fam.empty()) return (HRESULT_W705)0x80070057;
+    pthread_mutex_lock(&g_pkgdep_lock);
+    uint32_t seq = g_pkgdep_seq++;
+    char tmp[32];
+    snprintf(tmp, sizeof(tmp), "pkgdep-%u", seq);
+    std::u16string id = am_ascii_to_u16(tmp);
+    g_pkgdeps[id] = { id, fam, fam + u"_1.0.0.0_neutral__0000000000000", {} };
+    pthread_mutex_unlock(&g_pkgdep_lock);
+    WCHAR *dup = am_heap_dup_wstr(id);
+    if (!dup) return (HRESULT_W705)0x8007000E;
+    *depIdOut = dup;
+    return 0;
+}
+
+static WINAPI HRESULT_W705 tt_TryCreatePackageDependency2(HANDLE user, const WCHAR *pkgFamilyName, ULONG64 minVer,
+                                                          DWORD archs, DWORD lifetimeKind, const WCHAR *lifetimeArtifact,
+                                                          DWORD options, const WCHAR *extra, WCHAR **depIdOut)
+{
+    (void)extra;
+    return tt_TryCreatePackageDependency(user, pkgFamilyName, minVer, archs, lifetimeKind, lifetimeArtifact, options, depIdOut);
+}
+
+static WINAPI HRESULT_W705 tt_DeletePackageDependency(const WCHAR *depId)
+{
+    std::u16string id;
+    if (!am_read_wstr(depId, id, 256) || id.empty()) return (HRESULT_W705)0x80070057;
+    pthread_mutex_lock(&g_pkgdep_lock);
+    g_pkgdeps.erase(id);
+    pthread_mutex_unlock(&g_pkgdep_lock);
+    return 0;
+}
+
+static WINAPI HRESULT_W705 tt_AddPackageDependency(const WCHAR *depId, INT32 rank, DWORD options,
+                                                   HANDLE *ctxOut, WCHAR **pkgFullNameOut)
+{
+    (void)options;
+    if (!ctxOut || !tt_mem_writable(ctxOut, sizeof(HANDLE))) return (HRESULT_W705)0x80070057;
+    *ctxOut = nullptr;
+    if (pkgFullNameOut) {
+        if (!tt_mem_writable(pkgFullNameOut, sizeof(WCHAR *))) return (HRESULT_W705)0x80070057;
+        *pkgFullNameOut = nullptr;
+    }
+    std::u16string id;
+    if (!am_read_wstr(depId, id, 256) || id.empty()) return (HRESULT_W705)0x80070057;
+    std::u16string fn;
+    uintptr_t k = 0;
+    pthread_mutex_lock(&g_pkgdep_lock);
+    auto it = g_pkgdeps.find(id);
+    if (it == g_pkgdeps.end()) { pthread_mutex_unlock(&g_pkgdep_lock); return (HRESULT_W705)0x80070490; }
+    fn = it->second.full_name;
+    k = g_pkgdep_next_ctx; g_pkgdep_next_ctx += 4;
+    if (!g_pkgdep_next_ctx) g_pkgdep_next_ctx = 0x50440001u;
+    g_pkgdep_ctxs[k] = { id, fn, rank };
+    pthread_mutex_unlock(&g_pkgdep_lock);
+    g_pkg_graph_rev.fetch_add(1, std::memory_order_acq_rel);
+    *ctxOut = (HANDLE)k;
+    if (pkgFullNameOut) *pkgFullNameOut = am_heap_dup_wstr(fn);
+    return 0;
+}
+
+static WINAPI HRESULT_W705 tt_AddPackageDependency2(const WCHAR *depId, INT32 rank, DWORD options, const void *opts2,
+                                                    HANDLE *ctxOut, WCHAR **pkgFullNameOut)
+{
+    (void)opts2;
+    return tt_AddPackageDependency(depId, rank, options, ctxOut, pkgFullNameOut);
+}
+
+static WINAPI HRESULT_W705 tt_RemovePackageDependency(HANDLE ctx)
+{
+    if (!ctx) return (HRESULT_W705)0x80070057;
+    pthread_mutex_lock(&g_pkgdep_lock);
+    bool erased = g_pkgdep_ctxs.erase((uintptr_t)ctx) > 0;
+    pthread_mutex_unlock(&g_pkgdep_lock);
+    if (erased) g_pkg_graph_rev.fetch_add(1, std::memory_order_acq_rel);
+    return erased ? 0 : (HRESULT_W705)0x80070006;
+}
+
+static WINAPI HRESULT_W705 tt_GetResolvedPackageFullNameForPackageDependency(const WCHAR *depId, WCHAR **pkgFullNameOut)
+{
+    if (!pkgFullNameOut || !tt_mem_writable(pkgFullNameOut, sizeof(WCHAR *))) return (HRESULT_W705)0x80070057;
+    *pkgFullNameOut = nullptr;
+    std::u16string id;
+    if (!am_read_wstr(depId, id, 256) || id.empty()) return (HRESULT_W705)0x80070057;
+    std::u16string fn;
+    pthread_mutex_lock(&g_pkgdep_lock);
+    auto it = g_pkgdeps.find(id);
+    if (it != g_pkgdeps.end()) fn = it->second.full_name;
+    pthread_mutex_unlock(&g_pkgdep_lock);
+    if (fn.empty()) return (HRESULT_W705)0x80070490;
+    *pkgFullNameOut = am_heap_dup_wstr(fn);
+    return *pkgFullNameOut ? 0 : (HRESULT_W705)0x8007000E;
+}
+
+static WINAPI HRESULT_W705 tt_GetResolvedPackageFullNameForPackageDependency2(const WCHAR *depId, WCHAR **pkgFullNameOut)
+{
+    return tt_GetResolvedPackageFullNameForPackageDependency(depId, pkgFullNameOut);
+}
+
+static WINAPI HRESULT_W705 tt_GetIdForPackageDependencyContext(HANDLE ctx, WCHAR **depIdOut)
+{
+    if (!depIdOut || !tt_mem_writable(depIdOut, sizeof(WCHAR *))) return (HRESULT_W705)0x80070057;
+    *depIdOut = nullptr;
+    if (!ctx) return (HRESULT_W705)0x80070057;
+    std::u16string id;
+    pthread_mutex_lock(&g_pkgdep_lock);
+    auto it = g_pkgdep_ctxs.find((uintptr_t)ctx);
+    if (it != g_pkgdep_ctxs.end()) id = it->second.dep_id;
+    pthread_mutex_unlock(&g_pkgdep_lock);
+    if (id.empty()) return (HRESULT_W705)0x80070006;
+    *depIdOut = am_heap_dup_wstr(id);
+    return *depIdOut ? 0 : (HRESULT_W705)0x8007000E;
+}
+
+static WINAPI UINT32 tt_GetPackageGraphRevisionId(void)
+{
+    return g_pkg_graph_rev.load(std::memory_order_acquire);
+}
+
+static WINAPI HRESULT_W705 tt_AddDependencyToProcessPackageGraph(const WCHAR *pkgFullName, INT32 rank, DWORD flags)
+{
+    (void)rank; (void)flags;
+    std::u16string fn;
+    if (!am_read_wstr(pkgFullName, fn, 256) || fn.empty()) return (HRESULT_W705)0x80070057;
+    g_pkg_graph_rev.fetch_add(1, std::memory_order_acq_rel);
+    return 0;
+}
+
+static WINAPI HRESULT_W705 tt_AddPackageNameAliasesByPackageDependency(const WCHAR *depId, UINT32 count, const WCHAR *const *aliases)
+{
+    std::u16string id;
+    if (!am_read_wstr(depId, id, 256) || id.empty()) return (HRESULT_W705)0x80070057;
+    if (count > 4096u || (count && (!aliases || !tt_mem_readable(aliases, (size_t)count * sizeof(WCHAR *)))))
+        return (HRESULT_W705)0x80070057;
+    pthread_mutex_lock(&g_pkgdep_lock);
+    auto it = g_pkgdeps.find(id);
+    if (it == g_pkgdeps.end()) { pthread_mutex_unlock(&g_pkgdep_lock); return (HRESULT_W705)0x80070490; }
+    for (UINT32 i = 0; i < count && it->second.aliases.size() < 64; ++i) {
+        std::u16string a;
+        if (am_read_wstr(aliases[i], a, 256) && !a.empty()) it->second.aliases.push_back(std::move(a));
+    }
+    pthread_mutex_unlock(&g_pkgdep_lock);
+    return 0;
+}
+
+static WINAPI HRESULT_W705 tt_AddPackageNameAliasesByPackageFullName(const WCHAR *pkgFullName, UINT32 count, const WCHAR *const *aliases)
+{
+    std::u16string fn;
+    if (!am_read_wstr(pkgFullName, fn, 256) || fn.empty()) return (HRESULT_W705)0x80070057;
+    if (count > 4096u || (count && (!aliases || !tt_mem_readable(aliases, (size_t)count * sizeof(WCHAR *)))))
+        return (HRESULT_W705)0x80070057;
+    return 0;
+}
+
+static WINAPI HRESULT_W705 tt_FindPackageDependency(HANDLE user, const WCHAR *pkgFamilyName, UINT32 *count, WCHAR ***depIds)
+{
+    (void)user; (void)pkgFamilyName;
+    if (!count || !tt_mem_writable(count, sizeof(UINT32))) return (HRESULT_W705)0x80070057;
+    *count = 0;
+    if (!depIds || !tt_mem_writable(depIds, sizeof(WCHAR **))) return (HRESULT_W705)0x80070057;
+    *depIds = nullptr;
+    return 0;
+}
+
+static WINAPI HRESULT_W705 tt_GetPackageDependencyInformation(const WCHAR *depId, UINT32 *bufLen, BYTE *buf)
+{
+    if (!bufLen || !tt_mem_writable(bufLen, sizeof(UINT32))) return (HRESULT_W705)0x80070057;
+    *bufLen = 0;
+    (void)buf;
+    std::u16string id;
+    if (!am_read_wstr(depId, id, 256) || id.empty()) return (HRESULT_W705)0x80070057;
+    return (HRESULT_W705)0x80070490;
+}
+
+static WINAPI HRESULT_W705 tt_GetProcessesUsingPackageDependency(const WCHAR *depId, UINT32 *count, DWORD **pids)
+{
+    if (!count || !tt_mem_writable(count, sizeof(UINT32))) return (HRESULT_W705)0x80070057;
+    *count = 0;
+    if (!pids || !tt_mem_writable(pids, sizeof(DWORD *))) return (HRESULT_W705)0x80070057;
+    *pids = nullptr;
+    std::u16string id;
+    if (!am_read_wstr(depId, id, 256) || id.empty()) return (HRESULT_W705)0x80070057;
+    return 0;
+}
+
+/* ---- 2. ANSI AppModel & Verify APIs (16) ---- */
+static bool am_valid_ident_char(char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-';
+}
+
+static bool am_valid_pkg_name_str(const std::string &s)
+{
+    if (s.size() < 3 || s.size() > 50) return false;
+    for (char c : s) if (!am_valid_ident_char(c)) return false;
+    return true;
+}
+
+static WINAPI LONG tt_VerifyPackageName(const WCHAR *name)
+{
+    std::u16string w;
+    if (!am_read_wstr(name, w, 128) || w.size() < 3 || w.size() > 50) return ERROR_INVALID_PARAMETER;
+    for (char16_t c : w) if (c > 127 || !am_valid_ident_char((char)c)) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_VerifyPackageNameA(const char *name)
+{
+    std::string s;
+    if (!am_read_astr(name, s, 128) || !am_valid_pkg_name_str(s)) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_VerifyPackagePublisher(const WCHAR *pub)
+{
+    std::u16string w;
+    if (!am_read_wstr(pub, w, 8192) || w.empty()) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_VerifyPackagePublisherA(const char *pub)
+{
+    std::string s;
+    if (!am_read_astr(pub, s, 8192) || s.empty()) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_VerifyPackageFamilyNameA(const char *pfn)
+{
+    std::string s;
+    if (!am_read_astr(pfn, s, 128)) return ERROR_INVALID_PARAMETER;
+    size_t u = s.rfind('_');
+    if (u == std::string::npos || u < 3 || s.size() - u - 1 != 13) return ERROR_INVALID_PARAMETER;
+    return am_valid_pkg_name_str(s.substr(0, u)) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
+}
+
+static WINAPI LONG tt_VerifyPackageFullNameA(const char *pfn)
+{
+    std::string s;
+    if (!am_read_astr(pfn, s, 256)) return ERROR_INVALID_PARAMETER;
+    int underscores = 0;
+    for (char c : s) if (c == '_') underscores++;
+    return (underscores == 4 && s.size() >= 20) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
+}
+
+static WINAPI LONG tt_VerifyPackageRelativeApplicationIdA(const char *praid)
+{
+    std::string s;
+    if (!am_read_astr(praid, s, 128) || s.empty() || s.size() > 64) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_VerifyApplicationUserModelIdA(const char *aumid)
+{
+    std::string s;
+    if (!am_read_astr(aumid, s, 256)) return ERROR_INVALID_PARAMETER;
+    size_t bang = s.find('!');
+    if (bang == std::string::npos || bang == 0 || bang + 1 >= s.size()) return ERROR_INVALID_PARAMETER;
+    return tt_VerifyPackageFamilyNameA(s.substr(0, bang).c_str());
+}
+
+static WINAPI LONG tt_FormatApplicationUserModelIdA(const char *pfn, const char *praid, UINT32 *pLen, char *out)
+{
+    std::string f, a;
+    if (!am_read_astr(pfn, f, 128) || !am_read_astr(praid, a, 128) || f.empty() || a.empty())
+        return ERROR_INVALID_PARAMETER;
+    return am_write_astr(f + "!" + a, pLen, out);
+}
+
+static WINAPI LONG tt_ParseApplicationUserModelIdA(const char *aumid, UINT32 *pfnLen, char *pfnOut, UINT32 *praidLen, char *praidOut)
+{
+    std::string s;
+    if (!am_read_astr(aumid, s, 256)) return ERROR_INVALID_PARAMETER;
+    size_t bang = s.find('!');
+    if (bang == std::string::npos || bang == 0 || bang + 1 >= s.size()) return ERROR_INVALID_PARAMETER;
+    LONG r1 = am_write_astr(s.substr(0, bang), pfnLen, pfnOut);
+    LONG r2 = am_write_astr(s.substr(bang + 1), praidLen, praidOut);
+    if (r1 != ERROR_SUCCESS) return r1;
+    return r2;
+}
+
+static WINAPI LONG tt_PackageFamilyNameFromFullNameA(const char *fullName, UINT32 *pLen, char *out)
+{
+    std::string s;
+    if (!am_read_astr(fullName, s, 256)) return ERROR_INVALID_PARAMETER;
+    size_t u1 = s.find('_'), ulast = s.rfind('_');
+    if (u1 == std::string::npos || ulast == u1 || s.size() - ulast - 1 != 13) return ERROR_INVALID_PARAMETER;
+    return am_write_astr(s.substr(0, u1) + s.substr(ulast), pLen, out);
+}
+
+static WINAPI LONG tt_PackageNameAndPublisherIdFromFamilyNameA(const char *pfn, UINT32 *nameLen, char *nameOut,
+                                                              UINT32 *pubLen, char *pubOut)
+{
+    std::string s;
+    if (!am_read_astr(pfn, s, 128)) return ERROR_INVALID_PARAMETER;
+    size_t u = s.rfind('_');
+    if (u == std::string::npos || u == 0 || s.size() - u - 1 != 13) return ERROR_INVALID_PARAMETER;
+    LONG r1 = am_write_astr(s.substr(0, u), nameLen, nameOut);
+    LONG r2 = am_write_astr(s.substr(u + 1), pubLen, pubOut);
+    return (r1 != ERROR_SUCCESS) ? r1 : r2;
+}
+
+static WINAPI LONG tt_VerifyPackageIdA(const void *pkgId)
+{
+    if (!pkgId || !tt_mem_readable(pkgId, 32)) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_PackageIdFromFullNameA(const char *fullName, UINT32 flags, UINT32 *bufLen, BYTE *buf)
+{
+    (void)flags;
+    if (!bufLen || !tt_mem_writable(bufLen, sizeof(UINT32))) return ERROR_INVALID_PARAMETER;
+    std::string s;
+    if (!am_read_astr(fullName, s, 256)) return ERROR_INVALID_PARAMETER;
+    if (tt_VerifyPackageFullNameA(fullName) != ERROR_SUCCESS) return ERROR_INVALID_PARAMETER;
+    UINT32 need = 64u + (UINT32)s.size() + 1u;
+    UINT32 cap = *bufLen;
+    *bufLen = need;
+    if (!buf || cap < need) return ERROR_INSUFFICIENT_BUFFER;
+    if (!tt_mem_writable(buf, need)) return ERROR_NOACCESS;
+    memset(buf, 0, need);
+    return ERROR_SUCCESS;
+}
+
+static WINAPI LONG tt_PackageFamilyNameFromIdA(const void *pkgId, UINT32 *pLen, char *out)
+{
+    if (!pkgId || !tt_mem_readable(pkgId, 32)) return ERROR_INVALID_PARAMETER;
+    return am_write_astr("Unknown_0000000000000", pLen, out);
+}
+
+static WINAPI LONG tt_PackageFullNameFromIdA(const void *pkgId, UINT32 *pLen, char *out)
+{
+    if (!pkgId || !tt_mem_readable(pkgId, 32)) return ERROR_INVALID_PARAMETER;
+    return am_write_astr("Unknown_1.0.0.0_neutral__0000000000000", pLen, out);
+}
+
+/* ---- 3. Package Info2/3, StatusForUserSid, Globalization, MSIX, Extension, Protocol, PSM (46) ---- */
+static WINAPI LONG tt_GetCurrentPackagePath2(DWORD pathType, UINT32 *pLen, WCHAR *path)
+{
+    (void)pathType;
+    if (pLen && tt_mem_writable(pLen, sizeof(UINT32))) *pLen = 0;
+    (void)path;
+    return ERR_APPMODEL_NO_PKG;
+}
+static WINAPI LONG tt_GetCurrentPackageInfo2(UINT32 flags, DWORD pathType, UINT32 *bufLen, BYTE *buf, UINT32 *count)
+{
+    (void)flags; (void)pathType; (void)buf;
+    if (bufLen && tt_mem_writable(bufLen, sizeof(UINT32))) *bufLen = 0;
+    if (count && tt_mem_writable(count, sizeof(UINT32))) *count = 0;
+    return ERR_APPMODEL_NO_PKG;
+}
+static WINAPI LONG tt_GetCurrentPackageInfo3(UINT32 flags, DWORD infoType, UINT32 *bufLen, void *buf, UINT32 *count)
+{
+    (void)flags; (void)infoType; (void)buf;
+    if (bufLen && tt_mem_writable(bufLen, sizeof(UINT32))) *bufLen = 0;
+    if (count && tt_mem_writable(count, sizeof(UINT32))) *count = 0;
+    return ERR_APPMODEL_NO_PKG;
+}
+static WINAPI LONG tt_GetCurrentPackageInfo_PackageNameAliases(UINT32 *bufLen, BYTE *buf, UINT32 *count)
+{
+    (void)buf;
+    if (bufLen && tt_mem_writable(bufLen, sizeof(UINT32))) *bufLen = 0;
+    if (count && tt_mem_writable(count, sizeof(UINT32))) *count = 0;
+    return ERR_APPMODEL_NO_PKG;
+}
+static WINAPI LONG tt_GetPackageInfo2(HANDLE pkgRef, UINT32 flags, DWORD pathType, UINT32 *bufLen, BYTE *buf, UINT32 *count)
+{
+    (void)pathType;
+    return tt_GetPackageInfo(pkgRef, flags, bufLen, buf, count);
+}
+static WINAPI LONG tt_GetPackageInfo3(HANDLE pkgRef, UINT32 flags, DWORD infoType, UINT32 *bufLen, void *buf, UINT32 *count)
+{
+    (void)infoType;
+    return tt_GetPackageInfo(pkgRef, flags, bufLen, (BYTE *)buf, count);
+}
+static WINAPI LONG tt_GetPackagePathByFullName2(const WCHAR *fullName, DWORD pathType, UINT32 *pLen, WCHAR *path)
+{
+    (void)pathType;
+    static void *s_;
+    auto fn = (LONG (WINAPI *)(const WCHAR *, UINT32 *, WCHAR *))tt_cached_builtin(&s_, "kernelbase", "GetPackagePathByFullName");
+    return fn ? fn(fullName, pLen, path) : ERR_NOT_FOUND_AM;
+}
+static WINAPI LONG tt_GetStagedPackagePathByFullName2(const WCHAR *fullName, DWORD pathType, UINT32 *pLen, WCHAR *path)
+{
+    (void)pathType;
+    return tt_GetStagedPackagePathByFullName(fullName, pLen, path);
+}
+static WINAPI LONG tt_OpenPackageInfoByFullNameForMachine(const WCHAR *fullName, UINT32 reserved, HANDLE *refOut)
+{
+    return tt_OpenPackageInfoByFullName(fullName, reserved, refOut);
+}
+static WINAPI LONG tt_RefreshPackageInfo(HANDLE pkgRef)
+{
+    return pkgRef ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
+}
+static WINAPI LONG tt_GetPackageNameAliasesByPackageFullName(const WCHAR *fullName, UINT32 *bufLen, BYTE *buf, UINT32 *count)
+{
+    if (bufLen && tt_mem_writable(bufLen, sizeof(UINT32))) *bufLen = 0;
+    if (count && tt_mem_writable(count, sizeof(UINT32))) *count = 0;
+    (void)buf;
+    std::u16string s;
+    if (!am_read_wstr(fullName, s, 256) || s.empty()) return ERROR_INVALID_PARAMETER;
+    return ERR_NOT_FOUND_AM;
+}
+static WINAPI LONG tt_GetPackageStatusForUserSid(const void *sid, const WCHAR *fullName, UINT32 *status)
+{
+    (void)sid;
+    if (!status || !tt_mem_writable(status, sizeof(UINT32))) return ERROR_INVALID_PARAMETER;
+    *status = 0;
+    std::u16string s;
+    if (!am_read_wstr(fullName, s, 256) || s.empty()) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+static WINAPI LONG tt_GetEffectivePackageStatusForUserSid(const void *sid, const WCHAR *fullName, UINT32 *status)
+{
+    return tt_GetPackageStatusForUserSid(sid, fullName, status);
+}
+static WINAPI LONG tt_UpdatePackageStatusForUserSid(const void *sid, const WCHAR *fullName, UINT32 status)
+{
+    (void)sid; (void)status;
+    std::u16string s;
+    if (!am_read_wstr(fullName, s, 256) || s.empty()) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+static WINAPI LONG tt_GetCurrentPackageGlobalizationContext(DWORD idx, DWORD flags, void **ctxOut)
+{
+    (void)idx; (void)flags;
+    if (ctxOut && tt_mem_writable(ctxOut, sizeof(void *))) *ctxOut = nullptr;
+    return ERR_APPMODEL_NO_PKG;
+}
+static WINAPI LONG tt_GetPackageGlobalizationContext(HANDLE pkgRef, DWORD idx, DWORD flags, void **ctxOut)
+{
+    (void)pkgRef; (void)idx; (void)flags;
+    if (ctxOut && tt_mem_writable(ctxOut, sizeof(void *))) *ctxOut = nullptr;
+    return ERR_NOT_FOUND_AM;
+}
+static WINAPI LONG tt_GetPackageGlobalizationProperty(void *ctx, DWORD propId, UINT32 *bufLen, void *buf)
+{
+    (void)ctx; (void)propId; (void)buf;
+    if (bufLen && tt_mem_writable(bufLen, sizeof(UINT32))) *bufLen = 0;
+    return ERR_NOT_FOUND_AM;
+}
+static WINAPI LONG tt_GetPackageFamilyNameFromFilePath(const WCHAR *path, UINT32 *pLen, WCHAR *out)
+{
+    if (pLen && tt_mem_writable(pLen, sizeof(UINT32))) *pLen = 0;
+    (void)out;
+    std::u16string s;
+    if (!am_read_wstr(path, s, 1024) || s.empty()) return ERROR_INVALID_PARAMETER;
+    return ERR_APPMODEL_NO_PKG;
+}
+static WINAPI LONG tt_GetPackageFamilyNameFromProgId(const WCHAR *progId, UINT32 *pLen, WCHAR *out)
+{
+    if (pLen && tt_mem_writable(pLen, sizeof(UINT32))) *pLen = 0;
+    (void)out;
+    std::u16string s;
+    if (!am_read_wstr(progId, s, 256) || s.empty()) return ERROR_INVALID_PARAMETER;
+    return ERR_NOT_FOUND_AM;
+}
+static WINAPI HRESULT_W705 tt_GetPackagedDataForFile(const WCHAR *path, DWORD flags, void **dataOut)
+{
+    (void)flags;
+    if (!dataOut || !tt_mem_writable(dataOut, sizeof(void *))) return (HRESULT_W705)0x80070057;
+    *dataOut = nullptr;
+    std::u16string s;
+    if (!am_read_wstr(path, s, 1024) || s.empty()) return (HRESULT_W705)0x80070057;
+    return (HRESULT_W705)0x80073D54; /* APPMODEL_ERROR_NO_PACKAGE */
+}
+static WINAPI void tt_ReleasePackagedDataForFile(void *data) { (void)data; }
+static WINAPI HRESULT_W705 tt_CheckIsMSIXPackage(const WCHAR *fullName, BOOL *isMsix)
+{
+    if (!isMsix || !tt_mem_writable(isMsix, sizeof(BOOL))) return (HRESULT_W705)0x80070057;
+    *isMsix = FALSE;
+    std::u16string s;
+    if (!am_read_wstr(fullName, s, 256) || s.empty()) return (HRESULT_W705)0x80070057;
+    return 0;
+}
+static WINAPI HRESULT_W705 tt_MsixIsSystemPackageByAppUserModelId(const WCHAR *aumid, BOOL *isSys)
+{
+    if (!isSys || !tt_mem_writable(isSys, sizeof(BOOL))) return (HRESULT_W705)0x80070057;
+    *isSys = FALSE;
+    std::u16string s;
+    if (!am_read_wstr(aumid, s, 256) || s.empty()) return (HRESULT_W705)0x80070057;
+    return 0;
+}
+static WINAPI HRESULT_W705 tt_MsixIsSystemPackageByPackageFullName(const WCHAR *fullName, BOOL *isSys)
+{
+    if (!isSys || !tt_mem_writable(isSys, sizeof(BOOL))) return (HRESULT_W705)0x80070057;
+    *isSys = FALSE;
+    std::u16string s;
+    if (!am_read_wstr(fullName, s, 256) || s.empty()) return (HRESULT_W705)0x80070057;
+    return 0;
+}
+static WINAPI HRESULT_W705 tt_AppXCheckPplSupport(const WCHAR *fullName, BOOL *supported)
+{
+    (void)fullName;
+    if (!supported || !tt_mem_writable(supported, sizeof(BOOL))) return (HRESULT_W705)0x80070057;
+    *supported = FALSE;
+    return 0;
+}
+static WINAPI LONG tt_GetSecureSystemAppDataFolder(const WCHAR *pfn, UINT32 *pLen, WCHAR *out)
+{
+    if (pLen && tt_mem_writable(pLen, sizeof(UINT32))) *pLen = 0;
+    (void)pfn; (void)out;
+    return ERR_APPMODEL_NO_PKG;
+}
+static WINAPI BOOL tt_IsMrtResourceRedirectionEnabled(void) { return FALSE; }
+static WINAPI HRESULT_W705 tt_IsOnDemandRegistrationSupportedForExtensionCategory(const WCHAR *cat, BOOL *supported)
+{
+    (void)cat;
+    if (!supported || !tt_mem_writable(supported, sizeof(BOOL))) return (HRESULT_W705)0x80070057;
+    *supported = FALSE;
+    return 0;
+}
+static WINAPI LONG tt_PackageIsEffectiveSupportedUsersMultiple(const WCHAR *fullName, BOOL *isMulti)
+{
+    if (!isMulti || !tt_mem_writable(isMulti, sizeof(BOOL))) return ERROR_INVALID_PARAMETER;
+    *isMulti = FALSE;
+    std::u16string s;
+    if (!am_read_wstr(fullName, s, 256) || s.empty()) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+static WINAPI LONG tt_PackagePublisherAddUserIfNecessary(const WCHAR *pub, HANDLE user)
+{
+    (void)user;
+    std::u16string s;
+    if (!am_read_wstr(pub, s, 512) || s.empty()) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+static WINAPI LONG tt_PackagePublisherIdFromPublisher(const WCHAR *pub, UINT32 *pLen, WCHAR *out)
+{
+    std::u16string s;
+    if (!am_read_wstr(pub, s, 8192) || s.empty()) return ERROR_INVALID_PARAMETER;
+    if (!pLen || !tt_mem_writable(pLen, sizeof(UINT32))) return ERROR_INVALID_PARAMETER;
+    constexpr UINT32 need = 14u;
+    UINT32 cap = *pLen; *pLen = need;
+    if (!out || cap < need) return ERROR_INSUFFICIENT_BUFFER;
+    if (!tt_mem_writable(out, need * sizeof(WCHAR))) return ERROR_NOACCESS;
+    static const WCHAR zero_id[14] = { '0','0','0','0','0','0','0','0','0','0','0','0','0',0 };
+    memcpy(out, zero_id, sizeof(zero_id));
+    return ERROR_SUCCESS;
+}
+static WINAPI LONG tt_PublisherFromPackageFullName(const WCHAR *fullName, UINT32 *pLen, WCHAR *out)
+{
+    if (pLen && tt_mem_writable(pLen, sizeof(UINT32))) *pLen = 0;
+    (void)out;
+    std::u16string s;
+    if (!am_read_wstr(fullName, s, 256) || s.empty()) return ERROR_INVALID_PARAMETER;
+    return ERR_NOT_FOUND_AM;
+}
+static WINAPI NTSTATUS tt_PsmGetAumidFromKey(const WCHAR *key, WCHAR *buf, ULONG *pcch)
+{
+    if (!pcch || !tt_mem_writable(pcch, sizeof(ULONG))) return (NTSTATUS)0xC000000D;
+    *pcch = 0; (void)buf;
+    std::u16string s;
+    if (!am_read_wstr(key, s, 256) || s.empty()) return (NTSTATUS)0xC000000D;
+    return (NTSTATUS)0xC0000225;
+}
+static WINAPI NTSTATUS tt_PsmGetDynamicIdFromKey(const WCHAR *key, void *guidOut)
+{
+    if (!guidOut || !tt_mem_writable(guidOut, 16)) return (NTSTATUS)0xC000000D;
+    memset(guidOut, 0, 16);
+    std::u16string s;
+    if (!am_read_wstr(key, s, 256) || s.empty()) return (NTSTATUS)0xC000000D;
+    return (NTSTATUS)0xC0000225;
+}
+
+/* ---- Extension & Protocol registration (12) ---- */
+static WINAPI LONG tt_AddExtensionProgId(const WCHAR *progId, const WCHAR *extCat, const WCHAR *aumid, DWORD flags)
+{
+    (void)flags;
+    std::u16string a, b, c;
+    if (!am_read_wstr(progId, a, 256) || !am_read_wstr(extCat, b, 256) || !am_read_wstr(aumid, c, 256))
+        return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+static WINAPI LONG tt_RemoveExtensionProgIds(const WCHAR *extCat, const WCHAR *aumid)
+{
+    std::u16string a, b;
+    if (!am_read_wstr(extCat, a, 256) || !am_read_wstr(aumid, b, 256)) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+static WINAPI LONG tt_ExtensionProgIdExists(const WCHAR *progId, BOOL *exists)
+{
+    if (!exists || !tt_mem_writable(exists, sizeof(BOOL))) return ERROR_INVALID_PARAMETER;
+    *exists = FALSE;
+    std::u16string a;
+    if (!am_read_wstr(progId, a, 256) || a.empty()) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+static WINAPI LONG tt_EnumerateExtensionNames(const WCHAR *extCat, UINT32 *count, WCHAR ***names)
+{
+    if (count && tt_mem_writable(count, sizeof(UINT32))) *count = 0;
+    if (names && tt_mem_writable(names, sizeof(WCHAR **))) *names = nullptr;
+    std::u16string a;
+    if (!am_read_wstr(extCat, a, 256) || a.empty()) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+static WINAPI LONG tt_GetExtensionProgIds(const WCHAR *extCat, UINT32 *count, WCHAR ***progIds)
+{
+    if (count && tt_mem_writable(count, sizeof(UINT32))) *count = 0;
+    if (progIds && tt_mem_writable(progIds, sizeof(WCHAR **))) *progIds = nullptr;
+    std::u16string a;
+    if (!am_read_wstr(extCat, a, 256) || a.empty()) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+static WINAPI LONG tt_GetExtensionApplicationUserModelId(const WCHAR *extCat, const WCHAR *extName, UINT32 *pLen, WCHAR *out)
+{
+    if (pLen && tt_mem_writable(pLen, sizeof(UINT32))) *pLen = 0;
+    (void)out;
+    std::u16string a, b;
+    if (!am_read_wstr(extCat, a, 256) || !am_read_wstr(extName, b, 256)) return ERROR_INVALID_PARAMETER;
+    return ERR_NOT_FOUND_AM;
+}
+static WINAPI LONG tt_GetExtensionProperty(const WCHAR *extCat, const WCHAR *extName, const WCHAR *prop, UINT32 *pLen, WCHAR *out)
+{
+    if (pLen && tt_mem_writable(pLen, sizeof(UINT32))) *pLen = 0;
+    (void)out;
+    std::u16string a, b, c;
+    if (!am_read_wstr(extCat, a, 256) || !am_read_wstr(extName, b, 256) || !am_read_wstr(prop, c, 256))
+        return ERROR_INVALID_PARAMETER;
+    return ERR_NOT_FOUND_AM;
+}
+static WINAPI LONG tt_GetExtensionProperty2(const WCHAR *extCat, const WCHAR *extName, const WCHAR *prop, DWORD flags, UINT32 *pLen, WCHAR *out)
+{
+    (void)flags;
+    return tt_GetExtensionProperty(extCat, extName, prop, pLen, out);
+}
+static WINAPI LONG tt_SetExtensionProperty(const WCHAR *extCat, const WCHAR *extName, const WCHAR *prop, const WCHAR *val)
+{
+    std::u16string a, b, c, d;
+    if (!am_read_wstr(extCat, a, 256) || !am_read_wstr(extName, b, 256) || !am_read_wstr(prop, c, 256) || !am_read_wstr(val, d, 1024))
+        return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+static WINAPI LONG tt_GetProtocolAumid(const WCHAR *scheme, UINT32 *pLen, WCHAR *out)
+{
+    if (pLen && tt_mem_writable(pLen, sizeof(UINT32))) *pLen = 0;
+    (void)out;
+    std::u16string a;
+    if (!am_read_wstr(scheme, a, 256) || a.empty()) return ERROR_INVALID_PARAMETER;
+    return ERR_NOT_FOUND_AM;
+}
+static WINAPI LONG tt_GetProtocolProperty(const WCHAR *scheme, const WCHAR *prop, UINT32 *pLen, WCHAR *out)
+{
+    if (pLen && tt_mem_writable(pLen, sizeof(UINT32))) *pLen = 0;
+    (void)out;
+    std::u16string a, b;
+    if (!am_read_wstr(scheme, a, 256) || !am_read_wstr(prop, b, 256)) return ERROR_INVALID_PARAMETER;
+    return ERR_NOT_FOUND_AM;
+}
+static WINAPI LONG tt_SetProtocolProperty(const WCHAR *scheme, const WCHAR *prop, const WCHAR *val)
+{
+    std::u16string a, b, c;
+    if (!am_read_wstr(scheme, a, 256) || !am_read_wstr(prop, b, 256) || !am_read_wstr(val, c, 1024))
+        return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+
+} // namespace
+
+TT_EXPORTS("kernelbase", kernelbase_win26100_appmodel,
+    TT_X(AddDependencyToProcessPackageGraph),
+    TT_X(AddExtensionProgId),
+    TT_X(AddPackageDependency),
+    TT_X(AddPackageDependency2),
+    TT_X(AddPackageNameAliasesByPackageDependency),
+    TT_X(AddPackageNameAliasesByPackageFullName),
+    TT_X(AppXCheckPplSupport),
+    TT_X(CheckIsMSIXPackage),
+    TT_X(DeletePackageDependency),
+    TT_X(EnumerateExtensionNames),
+    TT_X(ExtensionProgIdExists),
+    TT_X(FindPackageDependency),
+    TT_X(FormatApplicationUserModelIdA),
+    TT_X(GetCurrentPackageGlobalizationContext),
+    TT_X(GetCurrentPackageInfo2),
+    TT_X(GetCurrentPackageInfo3),
+    TT_X(GetCurrentPackageInfo_PackageNameAliases),
+    TT_X(GetCurrentPackagePath2),
+    TT_X(GetEffectivePackageStatusForUserSid),
+    TT_X(GetExtensionApplicationUserModelId),
+    TT_X(GetExtensionProgIds),
+    TT_X(GetExtensionProperty),
+    TT_X(GetExtensionProperty2),
+    TT_X(GetIdForPackageDependencyContext),
+    TT_X(GetPackageDependencyInformation),
+    TT_X(GetPackageFamilyNameFromFilePath),
+    TT_X(GetPackageFamilyNameFromProgId),
+    TT_X(GetPackageGlobalizationContext),
+    TT_X(GetPackageGlobalizationProperty),
+    TT_X(GetPackageGraphRevisionId),
+    TT_X(GetPackageInfo2),
+    TT_X(GetPackageInfo3),
+    TT_X(GetPackageNameAliasesByPackageFullName),
+    TT_X(GetPackagePathByFullName2),
+    TT_X(GetPackageStatusForUserSid),
+    TT_X(GetPackagedDataForFile),
+    TT_X(GetProcessesUsingPackageDependency),
+    TT_X(GetProtocolAumid),
+    TT_X(GetProtocolProperty),
+    TT_X(GetResolvedPackageFullNameForPackageDependency),
+    TT_X(GetResolvedPackageFullNameForPackageDependency2),
+    TT_X(GetSecureSystemAppDataFolder),
+    TT_X(GetStagedPackagePathByFullName2),
+    TT_X(IsMrtResourceRedirectionEnabled),
+    TT_X(IsOnDemandRegistrationSupportedForExtensionCategory),
+    TT_X(MsixIsSystemPackageByAppUserModelId),
+    TT_X(MsixIsSystemPackageByPackageFullName),
+    TT_X(OpenPackageInfoByFullNameForMachine),
+    TT_X(PackageFamilyNameFromFullNameA),
+    TT_X(PackageFamilyNameFromIdA),
+    TT_X(PackageFullNameFromIdA),
+    TT_X(PackageIdFromFullNameA),
+    TT_X(PackageIsEffectiveSupportedUsersMultiple),
+    TT_X(PackageNameAndPublisherIdFromFamilyNameA),
+    TT_X(PackagePublisherAddUserIfNecessary),
+    TT_X(PackagePublisherIdFromPublisher),
+    TT_X(ParseApplicationUserModelIdA),
+    TT_X(PsmGetAumidFromKey),
+    TT_X(PsmGetDynamicIdFromKey),
+    TT_X(PublisherFromPackageFullName),
+    TT_X(RefreshPackageInfo),
+    TT_X(ReleasePackagedDataForFile),
+    TT_X(RemoveExtensionProgIds),
+    TT_X(RemovePackageDependency),
+    TT_X(SetExtensionProperty),
+    TT_X(SetProtocolProperty),
+    TT_X(TryCreatePackageDependency),
+    TT_X(TryCreatePackageDependency2),
+    TT_X(UpdatePackageStatusForUserSid),
+    TT_X(VerifyApplicationUserModelIdA),
+    TT_X(VerifyPackageFamilyNameA),
+    TT_X(VerifyPackageFullNameA),
+    TT_X(VerifyPackageIdA),
+    TT_X(VerifyPackageName),
+    TT_X(VerifyPackageNameA),
+    TT_X(VerifyPackagePublisher),
+    TT_X(VerifyPackagePublisherA),
+    TT_X(VerifyPackageRelativeApplicationIdA)
+)

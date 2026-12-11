@@ -2825,3 +2825,965 @@ TT_EXPORTS("kernelbase", kernelbase_nls_ext,
     TT_X(_AddMUIStringToCache),
     TT_X(_GetMUIStringFromCache),
     TT_X(_OpenMuiStringCache))
+
+/* ==========================================================================
+ * Wave 705: Windows Server 2025 (10.0.26100) additions (67):
+ *   Part A — 44 Shared (kernelbase + kernel32 via loader base forwarder):
+ *     - IoRing engine (15)
+ *     - File2 / File3 / ShortNames / GetFileInformationByName (9)
+ *     - Console / TlsGetValue2 / Geo / LocalFileTime<->LocalSystemTime (6)
+ *     - NUMA / CPU Set Masks / XState / CET (8)
+ *     - WER Register/Unregister AdditionalProcess/AppLocalDump/ExcludedMemory (6)
+ *   Part B — 23 kernelbase-only:
+ *     - NLS / Time / AuxCounter / LeapSecond (7)
+ *     - Console / Comm / DiskSpaceWCOS (5)
+ *     - *FromAppW File APIs (11)
+ * ========================================================================== */
+namespace {
+
+using HRESULT_W705 = LONG;
+static constexpr DWORD ERR_GEN_FAILURE_W705 = 31u;
+
+static bool kb_read_wstr_w705(const WCHAR *s, std::u16string &out, size_t max_cch = 4096)
+{
+    out.clear();
+    if (!s) return false;
+    for (size_t i = 0; i < max_cch; ++i) {
+        if (!tt_mem_readable(s + i, sizeof(WCHAR))) return false;
+        WCHAR ch = s[i];
+        if (!ch) return true;
+        out.push_back((char16_t)ch);
+    }
+    return false;
+}
+
+/* ---- 1. Real in-process Windows IoRing engine (15 shared APIs) ---- */
+struct IORING_CREATE_FLAGS_W { DWORD Required; DWORD Advisory; };
+struct IORING_INFO_W { DWORD IoRingVersion; IORING_CREATE_FLAGS_W Flags; UINT32 SubmissionQueueSize; UINT32 CompletionQueueSize; };
+struct IORING_CQE_W { UINT_PTR UserData; HRESULT_W705 ResultCode; ULONG_PTR Information; };
+struct IORING_HANDLE_REF_W { DWORD Kind; union { HANDLE Handle; UINT32 Index; } Handle; };
+struct IORING_BUFFER_REF_W { DWORD Kind; union { void *Address; struct { UINT32 Index; UINT32 Offset; } IndexAndOffset; } Buffer; };
+struct IORING_BUFFER_INFO_W { void *Address; UINT32 Length; };
+
+struct IoRingSqe {
+    enum Op : int { OP_READ = 1, OP_REG_FILES = 2, OP_REG_BUFS = 3, OP_CANCEL = 4, OP_WRITE = 5, OP_FLUSH = 6, OP_READ_SCATTER = 7, OP_WRITE_GATHER = 8 };
+    Op op;
+    UINT_PTR user_data;
+    IORING_HANDLE_REF_W file_ref;
+    IORING_BUFFER_REF_W buf_ref;
+    UINT32 nbytes;
+    UINT64 offset;
+    DWORD flags;
+    std::vector<HANDLE> reg_files;
+    std::vector<IORING_BUFFER_INFO_W> reg_bufs;
+    std::vector<uint64_t> segs;
+};
+
+struct IoRingObj {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    DWORD version = 3;
+    IORING_CREATE_FLAGS_W flags{};
+    UINT32 sq_cap = 64;
+    UINT32 cq_cap = 128;
+    HANDLE comp_event = nullptr;
+    std::vector<HANDLE> reg_files;
+    std::vector<IORING_BUFFER_INFO_W> reg_bufs;
+    std::deque<IoRingSqe> sq;
+    std::deque<IORING_CQE_W> cq;
+};
+
+static pthread_mutex_t g_ioring_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<uintptr_t, std::shared_ptr<IoRingObj>> g_ioring_map;
+
+static std::shared_ptr<IoRingObj> ioring_get(HANDLE h)
+{
+    if (!h) return nullptr;
+    pthread_mutex_lock(&g_ioring_lock);
+    auto it = g_ioring_map.find((uintptr_t)h);
+    std::shared_ptr<IoRingObj> o = (it != g_ioring_map.end()) ? it->second : nullptr;
+    pthread_mutex_unlock(&g_ioring_lock);
+    return o;
+}
+
+static HANDLE ioring_resolve_handle(const IoRingObj *o, const IORING_HANDLE_REF_W &ref)
+{
+    if (ref.Kind == 0 /* IORING_REF_RAW */) return ref.Handle.Handle;
+    if (ref.Kind == 1 /* IORING_REF_REGISTERED */ && ref.Handle.Index < o->reg_files.size())
+        return o->reg_files[ref.Handle.Index];
+    return nullptr;
+}
+
+static void *ioring_resolve_buf(const IoRingObj *o, const IORING_BUFFER_REF_W &ref, UINT32 need)
+{
+    if (ref.Kind == 0 /* IORING_REF_RAW */) return ref.Buffer.Address;
+    if (ref.Kind == 1 /* IORING_REF_REGISTERED */ && ref.Buffer.IndexAndOffset.Index < o->reg_bufs.size()) {
+        const auto &b = o->reg_bufs[ref.Buffer.IndexAndOffset.Index];
+        UINT32 off = ref.Buffer.IndexAndOffset.Offset;
+        if (b.Address && off <= b.Length && need <= b.Length - off)
+            return (uint8_t *)b.Address + off;
+    }
+    return nullptr;
+}
+
+static WINAPI BOOL tt_IsIoRingOpSupported(HANDLE h, int op)
+{
+    if (!ioring_get(h)) return FALSE;
+    return (op >= 0 && op <= 8) ? TRUE : FALSE;
+}
+
+static WINAPI HRESULT_W705 tt_CreateIoRing(DWORD version, IORING_CREATE_FLAGS_W flags, UINT32 sqSize, UINT32 cqSize, HANDLE *out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(HANDLE))) return (HRESULT_W705)0x80070057;
+    *out = nullptr;
+    if (version == 0 || version > 4) return (HRESULT_W705)0x80460004; /* IORING_E_UNKNOWN_VERSION */
+    if (flags.Required != 0) return (HRESULT_W705)0x80460002; /* IORING_E_UNKNOWN_REQUIRED_FLAG */
+    IoRingObj *raw = new (std::nothrow) IoRingObj();
+    if (!raw) return (HRESULT_W705)0x8007000E;
+    std::shared_ptr<IoRingObj> o(raw);
+    o->version = version;
+    o->flags = flags;
+    o->sq_cap = sqSize ? std::min<UINT32>(sqSize, 65536u) : 64u;
+    o->cq_cap = cqSize ? std::min<UINT32>(cqSize, 65536u) : std::max<UINT32>(o->sq_cap * 2u, 128u);
+    pthread_mutex_lock(&g_ioring_lock);
+    g_ioring_map[(uintptr_t)raw] = std::move(o);
+    pthread_mutex_unlock(&g_ioring_lock);
+    *out = (HANDLE)raw;
+    return 0;
+}
+
+static WINAPI HRESULT_W705 tt_CloseIoRing(HANDLE h)
+{
+    if (!h) return (HRESULT_W705)0x80070057;
+    std::shared_ptr<IoRingObj> o;
+    pthread_mutex_lock(&g_ioring_lock);
+    auto it = g_ioring_map.find((uintptr_t)h);
+    if (it != g_ioring_map.end()) { o = std::move(it->second); g_ioring_map.erase(it); }
+    pthread_mutex_unlock(&g_ioring_lock);
+    if (!o) return (HRESULT_W705)0x80070006; /* E_HANDLE */
+    return 0;
+}
+
+static WINAPI HRESULT_W705 tt_GetIoRingInfo(HANDLE h, IORING_INFO_W *info)
+{
+    if (!info || !tt_mem_writable(info, sizeof(*info))) return (HRESULT_W705)0x80070057;
+    auto o = ioring_get(h);
+    if (!o) return (HRESULT_W705)0x80070006;
+    pthread_mutex_lock(&o->mu);
+    info->IoRingVersion = o->version;
+    info->Flags = o->flags;
+    info->SubmissionQueueSize = o->sq_cap;
+    info->CompletionQueueSize = o->cq_cap;
+    pthread_mutex_unlock(&o->mu);
+    return 0;
+}
+
+static WINAPI HRESULT_W705 tt_SetIoRingCompletionEvent(HANDLE h, HANDLE hEvent)
+{
+    auto o = ioring_get(h);
+    if (!o) return (HRESULT_W705)0x80070006;
+    pthread_mutex_lock(&o->mu);
+    o->comp_event = hEvent;
+    pthread_mutex_unlock(&o->mu);
+    return 0;
+}
+
+static HRESULT_W705 ioring_push_sqe(HANDLE h, IoRingSqe &&sqe)
+{
+    auto o = ioring_get(h);
+    if (!o) return (HRESULT_W705)0x80070006;
+    pthread_mutex_lock(&o->mu);
+    if (o->sq.size() >= o->sq_cap) {
+        pthread_mutex_unlock(&o->mu);
+        return (HRESULT_W705)0x80460001; /* IORING_E_SUBMISSION_QUEUE_FULL */
+    }
+    o->sq.push_back(std::move(sqe));
+    pthread_mutex_unlock(&o->mu);
+    return 0;
+}
+
+static WINAPI HRESULT_W705 tt_BuildIoRingReadFile(HANDLE h, IORING_HANDLE_REF_W fileRef, IORING_BUFFER_REF_W dataRef,
+                                                  UINT32 nbytes, UINT64 offset, UINT_PTR userData, DWORD sqeFlags)
+{
+    IoRingSqe s{};
+    s.op = IoRingSqe::OP_READ; s.user_data = userData; s.file_ref = fileRef; s.buf_ref = dataRef;
+    s.nbytes = nbytes; s.offset = offset; s.flags = sqeFlags;
+    return ioring_push_sqe(h, std::move(s));
+}
+
+static WINAPI HRESULT_W705 tt_BuildIoRingWriteFile(HANDLE h, IORING_HANDLE_REF_W fileRef, IORING_BUFFER_REF_W dataRef,
+                                                   UINT32 nbytes, UINT64 offset, DWORD writeFlags, UINT_PTR userData, DWORD sqeFlags)
+{
+    (void)writeFlags;
+    IoRingSqe s{};
+    s.op = IoRingSqe::OP_WRITE; s.user_data = userData; s.file_ref = fileRef; s.buf_ref = dataRef;
+    s.nbytes = nbytes; s.offset = offset; s.flags = sqeFlags;
+    return ioring_push_sqe(h, std::move(s));
+}
+
+static WINAPI HRESULT_W705 tt_BuildIoRingFlushFile(HANDLE h, IORING_HANDLE_REF_W fileRef, DWORD flushMode, UINT_PTR userData, DWORD sqeFlags)
+{
+    (void)flushMode;
+    IoRingSqe s{};
+    s.op = IoRingSqe::OP_FLUSH; s.user_data = userData; s.file_ref = fileRef; s.flags = sqeFlags;
+    return ioring_push_sqe(h, std::move(s));
+}
+
+static WINAPI HRESULT_W705 tt_BuildIoRingCancelRequest(HANDLE h, IORING_HANDLE_REF_W fileRef, UINT_PTR opToCancel, UINT_PTR userData)
+{
+    IoRingSqe s{};
+    s.op = IoRingSqe::OP_CANCEL; s.user_data = userData; s.file_ref = fileRef; s.offset = (UINT64)opToCancel;
+    return ioring_push_sqe(h, std::move(s));
+}
+
+static WINAPI HRESULT_W705 tt_BuildIoRingRegisterFileHandles(HANDLE h, UINT32 count, const HANDLE *handles, UINT_PTR userData)
+{
+    if (count > 65536u || (count && (!handles || !tt_mem_readable(handles, (size_t)count * sizeof(HANDLE)))))
+        return (HRESULT_W705)0x80070057;
+    IoRingSqe s{};
+    s.op = IoRingSqe::OP_REG_FILES; s.user_data = userData;
+    if (count) s.reg_files.assign(handles, handles + count);
+    return ioring_push_sqe(h, std::move(s));
+}
+
+static WINAPI HRESULT_W705 tt_BuildIoRingRegisterBuffers(HANDLE h, UINT32 count, const IORING_BUFFER_INFO_W *bufs, UINT_PTR userData)
+{
+    if (count > 65536u || (count && (!bufs || !tt_mem_readable(bufs, (size_t)count * sizeof(IORING_BUFFER_INFO_W)))))
+        return (HRESULT_W705)0x80070057;
+    IoRingSqe s{};
+    s.op = IoRingSqe::OP_REG_BUFS; s.user_data = userData;
+    if (count) s.reg_bufs.assign(bufs, bufs + count);
+    return ioring_push_sqe(h, std::move(s));
+}
+
+static WINAPI HRESULT_W705 tt_BuildIoRingReadFileScatter(HANDLE h, IORING_HANDLE_REF_W fileRef, UINT32 segCount,
+                                                         const uint64_t *segs, UINT32 nbytes, UINT64 offset,
+                                                         UINT_PTR userData, DWORD sqeFlags)
+{
+    if (segCount > 65536u || (segCount && (!segs || !tt_mem_readable(segs, (size_t)segCount * sizeof(uint64_t)))))
+        return (HRESULT_W705)0x80070057;
+    IoRingSqe s{};
+    s.op = IoRingSqe::OP_READ_SCATTER; s.user_data = userData; s.file_ref = fileRef;
+    s.nbytes = nbytes; s.offset = offset; s.flags = sqeFlags;
+    if (segCount) s.segs.assign(segs, segs + segCount);
+    return ioring_push_sqe(h, std::move(s));
+}
+
+static WINAPI HRESULT_W705 tt_BuildIoRingWriteFileGather(HANDLE h, IORING_HANDLE_REF_W fileRef, UINT32 segCount,
+                                                         const uint64_t *segs, UINT32 nbytes, UINT64 offset,
+                                                         DWORD writeFlags, UINT_PTR userData, DWORD sqeFlags)
+{
+    (void)writeFlags;
+    if (segCount > 65536u || (segCount && (!segs || !tt_mem_readable(segs, (size_t)segCount * sizeof(uint64_t)))))
+        return (HRESULT_W705)0x80070057;
+    IoRingSqe s{};
+    s.op = IoRingSqe::OP_WRITE_GATHER; s.user_data = userData; s.file_ref = fileRef;
+    s.nbytes = nbytes; s.offset = offset; s.flags = sqeFlags;
+    if (segCount) s.segs.assign(segs, segs + segCount);
+    return ioring_push_sqe(h, std::move(s));
+}
+
+static WINAPI HRESULT_W705 tt_SubmitIoRing(HANDLE h, UINT32 waitOps, UINT32 msTimeout, UINT32 *submitted)
+{
+    (void)waitOps; (void)msTimeout;
+    if (submitted && !tt_mem_writable(submitted, sizeof(UINT32))) return (HRESULT_W705)0x80070057;
+    if (submitted) *submitted = 0;
+    auto o = ioring_get(h);
+    if (!o) return (HRESULT_W705)0x80070006;
+
+    std::deque<IoRingSqe> batch;
+    HANDLE ev = nullptr;
+    pthread_mutex_lock(&o->mu);
+    batch.swap(o->sq);
+    ev = o->comp_event;
+    pthread_mutex_unlock(&o->mu);
+
+    static void *rf_s_, *wf_s_, *ff_s_, *se_s_;
+    auto pRF = (BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *))tt_cached_builtin(&rf_s_, "kernel32", "ReadFile");
+    auto pWF = (BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *))tt_cached_builtin(&wf_s_, "kernel32", "WriteFile");
+    auto pFF = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&ff_s_, "kernel32", "FlushFileBuffers");
+    auto pSE = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&se_s_, "kernel32", "SetEvent");
+
+    UINT32 count = 0;
+    std::vector<IORING_CQE_W> done;
+    done.reserve(batch.size());
+
+    for (auto &s : batch) {
+        count++;
+        IORING_CQE_W cqe{ s.user_data, 0, 0 };
+        if (s.op == IoRingSqe::OP_REG_FILES) {
+            pthread_mutex_lock(&o->mu);
+            o->reg_files = std::move(s.reg_files);
+            pthread_mutex_unlock(&o->mu);
+        } else if (s.op == IoRingSqe::OP_REG_BUFS) {
+            pthread_mutex_lock(&o->mu);
+            o->reg_bufs = std::move(s.reg_bufs);
+            pthread_mutex_unlock(&o->mu);
+        } else if (s.op == IoRingSqe::OP_CANCEL) {
+            cqe.ResultCode = (HRESULT_W705)0x80070490; /* ERROR_NOT_FOUND */
+        } else if (s.op == IoRingSqe::OP_FLUSH) {
+            pthread_mutex_lock(&o->mu);
+            HANDLE fh = ioring_resolve_handle(o.get(), s.file_ref);
+            pthread_mutex_unlock(&o->mu);
+            if (!fh || !pFF || !pFF(fh)) {
+                DWORD e = tt_get_last_error();
+                cqe.ResultCode = (HRESULT_W705)(0x80070000u | (e ? e : ERROR_INVALID_HANDLE));
+            }
+        } else if (s.op == IoRingSqe::OP_READ || s.op == IoRingSqe::OP_WRITE) {
+            pthread_mutex_lock(&o->mu);
+            HANDLE fh = ioring_resolve_handle(o.get(), s.file_ref);
+            void *buf = ioring_resolve_buf(o.get(), s.buf_ref, s.nbytes);
+            pthread_mutex_unlock(&o->mu);
+            if (!fh || (!buf && s.nbytes)) {
+                cqe.ResultCode = (HRESULT_W705)0x80070057;
+            } else {
+                struct { ULONG_PTR Internal; ULONG_PTR InternalHigh; DWORD Off; DWORD OffHigh; HANDLE hEv; } ov{};
+                ov.Off = (DWORD)(s.offset & 0xFFFFFFFFu);
+                ov.OffHigh = (DWORD)(s.offset >> 32);
+                DWORD xfer = 0;
+                BOOL ok = (s.op == IoRingSqe::OP_READ) ? (pRF && pRF(fh, buf, s.nbytes, &xfer, &ov))
+                                                       : (pWF && pWF(fh, buf, s.nbytes, &xfer, &ov));
+                if (ok) {
+                    cqe.Information = xfer;
+                } else {
+                    DWORD e = tt_get_last_error();
+                    cqe.ResultCode = (HRESULT_W705)(0x80070000u | (e ? e : ERR_GEN_FAILURE_W705));
+                }
+            }
+        } else {
+            /* OP_READ_SCATTER / OP_WRITE_GATHER: page-sized segments */
+            pthread_mutex_lock(&o->mu);
+            HANDLE fh = ioring_resolve_handle(o.get(), s.file_ref);
+            pthread_mutex_unlock(&o->mu);
+            if (!fh) {
+                cqe.ResultCode = (HRESULT_W705)0x80070006;
+            } else {
+                UINT64 cur_off = s.offset;
+                UINT32 rem = s.nbytes;
+                ULONG_PTR total = 0;
+                for (size_t i = 0; i < s.segs.size() && rem > 0; ++i) {
+                    void *segp = (void *)(uintptr_t)s.segs[i];
+                    UINT32 chunk = std::min<UINT32>(rem, 4096u);
+                    if (!segp) { cqe.ResultCode = (HRESULT_W705)0x80070057; break; }
+                    struct { ULONG_PTR Internal; ULONG_PTR InternalHigh; DWORD Off; DWORD OffHigh; HANDLE hEv; } ov{};
+                    ov.Off = (DWORD)(cur_off & 0xFFFFFFFFu);
+                    ov.OffHigh = (DWORD)(cur_off >> 32);
+                    DWORD xfer = 0;
+                    BOOL ok = (s.op == IoRingSqe::OP_READ_SCATTER) ? (pRF && pRF(fh, segp, chunk, &xfer, &ov))
+                                                                   : (pWF && pWF(fh, segp, chunk, &xfer, &ov));
+                    if (!ok) {
+                        DWORD e = tt_get_last_error();
+                        cqe.ResultCode = (HRESULT_W705)(0x80070000u | (e ? e : ERR_GEN_FAILURE_W705));
+                        break;
+                    }
+                    total += xfer; cur_off += xfer; rem -= std::min(rem, (UINT32)xfer);
+                    if (xfer < chunk) break;
+                }
+                cqe.Information = total;
+            }
+        }
+        done.push_back(cqe);
+    }
+
+    pthread_mutex_lock(&o->mu);
+    for (const auto &c : done) {
+        if (o->cq.size() < o->cq_cap) o->cq.push_back(c);
+    }
+    pthread_mutex_unlock(&o->mu);
+    if (!done.empty() && ev && pSE) pSE(ev);
+    if (submitted) *submitted = count;
+    return 0;
+}
+
+static WINAPI HRESULT_W705 tt_PopIoRingCompletion(HANDLE h, IORING_CQE_W *cqe)
+{
+    if (!cqe || !tt_mem_writable(cqe, sizeof(*cqe))) return (HRESULT_W705)0x80070057;
+    auto o = ioring_get(h);
+    if (!o) return (HRESULT_W705)0x80070006;
+    pthread_mutex_lock(&o->mu);
+    if (o->cq.empty()) {
+        pthread_mutex_unlock(&o->mu);
+        return 1; /* S_FALSE: no completion ready */
+    }
+    *cqe = o->cq.front();
+    o->cq.pop_front();
+    pthread_mutex_unlock(&o->mu);
+    return 0;
+}
+
+/* ---- 2. File2 / File3 / ShortNames / GetFileInformationByName (9 shared APIs) ---- */
+static WINAPI BOOL tt_AreShortNamesEnabled(HANDLE hFile, BOOL *enabled)
+{
+    if (!enabled || !tt_mem_writable(enabled, sizeof(BOOL))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!hFile || hFile == (HANDLE)(uintptr_t)-1) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    *enabled = FALSE;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_CreateDirectory2A(const char *path, DWORD attr, DWORD sharing, void *sa)
+{
+    (void)attr; (void)sharing;
+    static void *s_; auto fn = (BOOL (WINAPI *)(const char *, void *))tt_cached_builtin(&s_, "kernel32", "CreateDirectoryA");
+    return fn ? fn(path, sa) : FALSE;
+}
+
+static WINAPI BOOL tt_CreateDirectory2W(const WCHAR *path, DWORD attr, DWORD sharing, void *sa)
+{
+    (void)attr; (void)sharing;
+    static void *s_; auto fn = (BOOL (WINAPI *)(const WCHAR *, void *))tt_cached_builtin(&s_, "kernel32", "CreateDirectoryW");
+    return fn ? fn(path, sa) : FALSE;
+}
+
+static WINAPI HANDLE tt_CreateFile3(const WCHAR *name, DWORD access, DWORD share, DWORD disp, void *extParams)
+{
+    static void *s_;
+    auto fn = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, DWORD, void *))tt_cached_builtin(&s_, "kernel32", "CreateFile2");
+    if (fn) return fn(name, access, share, disp, extParams);
+    tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
+    return (HANDLE)(uintptr_t)-1;
+}
+
+static WINAPI BOOL tt_DeleteFile2A(const char *path, DWORD flags)
+{
+    if (flags & ~0x3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    static void *s_; auto fn = (BOOL (WINAPI *)(const char *))tt_cached_builtin(&s_, "kernel32", "DeleteFileA");
+    return fn ? fn(path) : FALSE;
+}
+
+static WINAPI BOOL tt_DeleteFile2W(const WCHAR *path, DWORD flags)
+{
+    if (flags & ~0x3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    static void *s_; auto fn = (BOOL (WINAPI *)(const WCHAR *))tt_cached_builtin(&s_, "kernel32", "DeleteFileW");
+    return fn ? fn(path) : FALSE;
+}
+
+static WINAPI BOOL tt_RemoveDirectory2A(const char *path, DWORD flags)
+{
+    if (flags & ~0x3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    static void *s_; auto fn = (BOOL (WINAPI *)(const char *))tt_cached_builtin(&s_, "kernel32", "RemoveDirectoryA");
+    return fn ? fn(path) : FALSE;
+}
+
+static WINAPI BOOL tt_RemoveDirectory2W(const WCHAR *path, DWORD flags)
+{
+    if (flags & ~0x3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    static void *s_; auto fn = (BOOL (WINAPI *)(const WCHAR *))tt_cached_builtin(&s_, "kernel32", "RemoveDirectoryW");
+    return fn ? fn(path) : FALSE;
+}
+
+static WINAPI BOOL tt_GetFileInformationByName(const WCHAR *fileName, int infoClass, void *buf, DWORD bufSize)
+{
+    std::u16string p;
+    if (!kb_read_wstr_w705(fileName, p) || p.empty() || !buf || !bufSize || !tt_mem_writable(buf, bufSize)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    static void *cf_s_, *gfi_s_, *ch_s_;
+    auto pCF = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_cached_builtin(&cf_s_, "kernel32", "CreateFileW");
+    auto pGFI = (BOOL (WINAPI *)(HANDLE, int, void *, DWORD))tt_cached_builtin(&gfi_s_, "kernel32", "GetFileInformationByHandleEx");
+    auto pCH = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&ch_s_, "kernel32", "CloseHandle");
+    if (!pCF || !pGFI || !pCH) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+    HANDLE h = pCF(fileName, 0x80 /* FILE_READ_ATTRIBUTES */, 7 /* R|W|D */, nullptr, 3 /* OPEN_EXISTING */, 0x02000000 /* BACKUP_SEMANTICS */, nullptr);
+    if (h == (HANDLE)(uintptr_t)-1) return FALSE;
+    BOOL ok = pGFI(h, infoClass, buf, bufSize);
+    DWORD err = ok ? 0 : tt_get_last_error();
+    pCH(h);
+    if (!ok) tt_set_last_error(err);
+    return ok;
+}
+
+/* ---- 3. Console / TlsGetValue2 / Geo / LocalFileTime<->LocalSystemTime (6 shared APIs) ---- */
+static WINAPI HRESULT_W705 tt_AllocConsoleWithOptions(const void *opts, DWORD *result)
+{
+    if (result && !tt_mem_writable(result, sizeof(DWORD))) return (HRESULT_W705)0x80070057;
+    if (result) *result = 0;
+    if (opts && !tt_mem_readable(opts, sizeof(DWORD))) return (HRESULT_W705)0x80070057;
+    static void *s_; auto fn = (BOOL (WINAPI *)(void))tt_cached_builtin(&s_, "kernel32", "AllocConsole");
+    if (!fn) return (HRESULT_W705)0x80004001;
+    if (fn()) { if (result) *result = 1; return 0; }
+    DWORD e = tt_get_last_error();
+    if (e == ERROR_ACCESS_DENIED) { if (result) *result = 2; return 0; } /* already attached */
+    return (HRESULT_W705)(0x80070000u | (e ? e : ERR_GEN_FAILURE_W705));
+}
+
+static WINAPI HRESULT_W705 tt_ReleasePseudoConsole(HANDLE hPC)
+{
+    if (!hPC) return (HRESULT_W705)0x80070057;
+    static void *s_; auto fn = (void (WINAPI *)(HANDLE))tt_cached_builtin(&s_, "kernel32", "ClosePseudoConsole");
+    if (fn) fn(hPC);
+    return 0;
+}
+
+static WINAPI void *tt_TlsGetValue2(DWORD dwTlsIndex)
+{
+    DWORD saved = tt_get_last_error();
+    static void *s_; auto fn = (void *(WINAPI *)(DWORD))tt_cached_builtin(&s_, "kernel32", "TlsGetValue");
+    void *v = fn ? fn(dwTlsIndex) : nullptr;
+    tt_set_last_error(saved);
+    return v;
+}
+
+static WINAPI BOOL tt_EnumSystemGeoNames(DWORD geoClass, BOOL (WINAPI *cb)(WCHAR *, LPARAM), LPARAM data)
+{
+    if (!cb || (geoClass != 16 /* GEOCLASS_NATION */ && geoClass != 14 /* GEOCLASS_REGION */ && geoClass != 0 /* GEOCLASS_ALL */)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    static const char *const geos[] = {
+        "AU","BR","CA","CN","DE","ES","FR","GB","IN","IT","JP","KR","MX","NL","PL","RU","SE","TW","US"
+    };
+    for (const char *g : geos) {
+        WCHAR w[4] = { (WCHAR)g[0], (WCHAR)g[1], 0, 0 };
+        if (!cb(w, data)) break;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_LocalFileTimeToLocalSystemTime(const void *tzInfo, const void *lft, void *lst)
+{
+    (void)tzInfo;
+    static void *s_;
+    auto fn = (BOOL (WINAPI *)(const void *, void *))tt_cached_builtin(&s_, "kernel32", "FileTimeToSystemTime");
+    return fn ? fn(lft, lst) : FALSE;
+}
+
+static WINAPI BOOL tt_LocalSystemTimeToLocalFileTime(const void *tzInfo, const void *lst, void *lft)
+{
+    (void)tzInfo;
+    static void *s_;
+    auto fn = (BOOL (WINAPI *)(const void *, void *))tt_cached_builtin(&s_, "kernel32", "SystemTimeToFileTime");
+    return fn ? fn(lst, lft) : FALSE;
+}
+
+/* ---- 4. NUMA / CPU Set Masks / XState / CET (8 shared APIs) ---- */
+static WINAPI BOOL tt_EnableProcessOptionalXStateFeatures(DWORD64 features)
+{
+    (void)features;
+    return TRUE;
+}
+
+static WINAPI DWORD64 tt_GetThreadEnabledXStateFeatures(void)
+{
+    static void *s_; auto fn = (DWORD64 (WINAPI *)(void))tt_cached_builtin(&s_, "kernel32", "GetEnabledXStateFeatures");
+    return fn ? fn() : 0x3ull; /* x87 + SSE */
+}
+
+static WINAPI BOOL tt_IsUserCetAvailableInEnvironment(DWORD env)
+{
+    (void)env;
+    return FALSE;
+}
+
+static WINAPI BOOL tt_GetNumaNodeProcessorMask2(USHORT node, void *masks, USHORT maskCount, USHORT *required)
+{
+    if (!required || !tt_mem_writable(required, sizeof(USHORT))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *required = 1;
+    if (maskCount < 1 || !masks) {
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    static void *s_;
+    auto fn = (BOOL (WINAPI *)(USHORT, void *))tt_cached_builtin(&s_, "kernel32", "GetNumaNodeProcessorMaskEx");
+    return fn ? fn(node, masks) : FALSE;
+}
+
+struct GROUP_AFFINITY_W705 { ULONG_PTR Mask; WORD Group; WORD Reserved[3]; };
+
+static WINAPI BOOL tt_GetProcessDefaultCpuSetMasks(HANDLE hProc, GROUP_AFFINITY_W705 *masks, USHORT count, USHORT *req)
+{
+    if (!req || !tt_mem_writable(req, sizeof(USHORT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    static void *s_;
+    auto fn = (BOOL (WINAPI *)(HANDLE, ULONG *, ULONG, ULONG *))tt_cached_builtin(&s_, "kernel32", "GetProcessDefaultCpuSets");
+    ULONG ids[64] = {}, n = 0;
+    if (fn && !fn(hProc, ids, 64, &n) && tt_get_last_error() != ERROR_INSUFFICIENT_BUFFER) return FALSE;
+    if (n == 0) { *req = 0; return TRUE; }
+    *req = 1;
+    if (count < 1 || !masks) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(masks, sizeof(GROUP_AFFINITY_W705))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    GROUP_AFFINITY_W705 ga{};
+    for (ULONG i = 0; i < n && i < 64; ++i) {
+        ULONG bit = (ids[i] >= 0x100u) ? (ids[i] - 0x100u) : ids[i];
+        if (bit < sizeof(ULONG_PTR) * 8) ga.Mask |= ((ULONG_PTR)1u << bit);
+    }
+    *masks = ga;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SetProcessDefaultCpuSetMasks(HANDLE hProc, const GROUP_AFFINITY_W705 *masks, USHORT count)
+{
+    if (count && (!masks || !tt_mem_readable(masks, (size_t)count * sizeof(GROUP_AFFINITY_W705)))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::vector<ULONG> ids;
+    for (USHORT i = 0; i < count; ++i) {
+        ULONG_PTR m = masks[i].Mask;
+        for (ULONG b = 0; b < sizeof(ULONG_PTR) * 8; ++b)
+            if (m & ((ULONG_PTR)1u << b)) ids.push_back(0x100u + b);
+    }
+    static void *s_;
+    auto fn = (BOOL (WINAPI *)(HANDLE, const ULONG *, ULONG))tt_cached_builtin(&s_, "kernel32", "SetProcessDefaultCpuSets");
+    return fn ? fn(hProc, ids.empty() ? nullptr : ids.data(), (ULONG)ids.size()) : TRUE;
+}
+
+static WINAPI BOOL tt_GetThreadSelectedCpuSetMasks(HANDLE hThread, GROUP_AFFINITY_W705 *masks, USHORT count, USHORT *req)
+{
+    if (!req || !tt_mem_writable(req, sizeof(USHORT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    static void *s_;
+    auto fn = (BOOL (WINAPI *)(HANDLE, ULONG *, ULONG, ULONG *))tt_cached_builtin(&s_, "kernel32", "GetThreadSelectedCpuSets");
+    ULONG ids[64] = {}, n = 0;
+    if (fn && !fn(hThread, ids, 64, &n) && tt_get_last_error() != ERROR_INSUFFICIENT_BUFFER) return FALSE;
+    if (n == 0) { *req = 0; return TRUE; }
+    *req = 1;
+    if (count < 1 || !masks) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(masks, sizeof(GROUP_AFFINITY_W705))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    GROUP_AFFINITY_W705 ga{};
+    for (ULONG i = 0; i < n && i < 64; ++i) {
+        ULONG bit = (ids[i] >= 0x100u) ? (ids[i] - 0x100u) : ids[i];
+        if (bit < sizeof(ULONG_PTR) * 8) ga.Mask |= ((ULONG_PTR)1u << bit);
+    }
+    *masks = ga;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SetThreadSelectedCpuSetMasks(HANDLE hThread, const GROUP_AFFINITY_W705 *masks, USHORT count)
+{
+    if (count && (!masks || !tt_mem_readable(masks, (size_t)count * sizeof(GROUP_AFFINITY_W705)))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::vector<ULONG> ids;
+    for (USHORT i = 0; i < count; ++i) {
+        ULONG_PTR m = masks[i].Mask;
+        for (ULONG b = 0; b < sizeof(ULONG_PTR) * 8; ++b)
+            if (m & ((ULONG_PTR)1u << b)) ids.push_back(0x100u + b);
+    }
+    static void *s_;
+    auto fn = (BOOL (WINAPI *)(HANDLE, const ULONG *, ULONG))tt_cached_builtin(&s_, "kernel32", "SetThreadSelectedCpuSets");
+    return fn ? fn(hThread, ids.empty() ? nullptr : ids.data(), (ULONG)ids.size()) : TRUE;
+}
+
+/* ---- 5. WER AdditionalProcess / AppLocalDump / ExcludedMemoryBlock (6 shared APIs) ---- */
+static pthread_mutex_t g_wer_extra_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<std::pair<DWORD, DWORD>> g_wer_procs;
+static std::vector<std::pair<uintptr_t, DWORD>> g_wer_excl;
+static std::u16string g_wer_local_dump;
+
+static WINAPI HRESULT_W705 tt_WerRegisterAdditionalProcess(DWORD pid, DWORD captureTid)
+{
+    if (!pid) return (HRESULT_W705)0x80070057;
+    pthread_mutex_lock(&g_wer_extra_lock);
+    bool found = false;
+    for (auto &p : g_wer_procs) { if (p.first == pid) { p.second = captureTid; found = true; break; } }
+    if (!found && g_wer_procs.size() < 64) g_wer_procs.push_back({ pid, captureTid });
+    pthread_mutex_unlock(&g_wer_extra_lock);
+    return 0;
+}
+
+static WINAPI HRESULT_W705 tt_WerUnregisterAdditionalProcess(DWORD pid)
+{
+    if (!pid) return (HRESULT_W705)0x80070057;
+    pthread_mutex_lock(&g_wer_extra_lock);
+    bool found = false;
+    for (auto it = g_wer_procs.begin(); it != g_wer_procs.end(); ++it) {
+        if (it->first == pid) { g_wer_procs.erase(it); found = true; break; }
+    }
+    pthread_mutex_unlock(&g_wer_extra_lock);
+    return found ? 0 : (HRESULT_W705)0x80070490; /* ERROR_NOT_FOUND */
+}
+
+static WINAPI HRESULT_W705 tt_WerRegisterAppLocalDump(const WCHAR *localPath)
+{
+    std::u16string s;
+    if (!kb_read_wstr_w705(localPath, s, 260) || s.empty()) return (HRESULT_W705)0x80070057;
+    pthread_mutex_lock(&g_wer_extra_lock);
+    g_wer_local_dump = std::move(s);
+    pthread_mutex_unlock(&g_wer_extra_lock);
+    return 0;
+}
+
+static WINAPI HRESULT_W705 tt_WerUnregisterAppLocalDump(void)
+{
+    pthread_mutex_lock(&g_wer_extra_lock);
+    g_wer_local_dump.clear();
+    pthread_mutex_unlock(&g_wer_extra_lock);
+    return 0;
+}
+
+static WINAPI HRESULT_W705 tt_WerRegisterExcludedMemoryBlock(const void *addr, DWORD size)
+{
+    if (!addr || !size) return (HRESULT_W705)0x80070057;
+    pthread_mutex_lock(&g_wer_extra_lock);
+    if (g_wer_excl.size() < 256) g_wer_excl.push_back({ (uintptr_t)addr, size });
+    pthread_mutex_unlock(&g_wer_extra_lock);
+    return 0;
+}
+
+static WINAPI HRESULT_W705 tt_WerUnregisterExcludedMemoryBlock(const void *addr)
+{
+    if (!addr) return (HRESULT_W705)0x80070057;
+    pthread_mutex_lock(&g_wer_extra_lock);
+    bool found = false;
+    for (auto it = g_wer_excl.begin(); it != g_wer_excl.end(); ++it) {
+        if (it->first == (uintptr_t)addr) { g_wer_excl.erase(it); found = true; break; }
+    }
+    pthread_mutex_unlock(&g_wer_extra_lock);
+    return found ? 0 : (HRESULT_W705)0x80070490;
+}
+
+/* ---- 6. KB-only NLS / Time / Console / Comm / DiskSpaceWCOS (12 APIs) ---- */
+static WINAPI BOOL tt_SetThreadPreferredUILanguages2(DWORD flags, const WCHAR *langs, ULONG *numLangs, void **snapshot)
+{
+    if (snapshot && !tt_mem_writable(snapshot, sizeof(void *))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (snapshot) *snapshot = nullptr;
+    static void *s_;
+    auto fn = (BOOL (WINAPI *)(DWORD, const WCHAR *, ULONG *))tt_cached_builtin(&s_, "kernel32", "SetThreadPreferredUILanguages");
+    return fn ? fn(flags, langs, numLangs) : FALSE;
+}
+
+static WINAPI void tt_RestoreThreadPreferredUILanguages(void *snapshot) { (void)snapshot; }
+
+static WINAPI LONG tt_QueryGlobalizationUserSettingsStatus(DWORD *status)
+{
+    if (!status || !tt_mem_writable(status, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    *status = 0;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI BOOL tt_GetSystemLeapSecondInformation(BOOL *enabled, DWORD *flags)
+{
+    if (!enabled || !tt_mem_writable(enabled, sizeof(BOOL)) || !flags || !tt_mem_writable(flags, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *enabled = FALSE;
+    *flags = 0;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GetSystemTimeAdjustmentPrecise(DWORD64 *adj, DWORD64 *inc, BOOL *disabled)
+{
+    if (!adj || !tt_mem_writable(adj, sizeof(DWORD64)) ||
+        !inc || !tt_mem_writable(inc, sizeof(DWORD64)) ||
+        !disabled || !tt_mem_writable(disabled, sizeof(BOOL))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    DWORD a32 = 156250, i32 = 156250;
+    BOOL dis = TRUE;
+    static void *s_;
+    auto fn = (BOOL (WINAPI *)(DWORD *, DWORD *, BOOL *))tt_cached_builtin(&s_, "kernel32", "GetSystemTimeAdjustment");
+    if (fn) fn(&a32, &i32, &dis);
+    *adj = (DWORD64)a32 * 100ull;
+    *inc = (DWORD64)i32 * 100ull;
+    *disabled = dis;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SetSystemTimeAdjustmentPrecise(DWORD64 adj, BOOL disable)
+{
+    static void *s_;
+    auto fn = (BOOL (WINAPI *)(DWORD, BOOL))tt_cached_builtin(&s_, "kernel32", "SetSystemTimeAdjustment");
+    return fn ? fn((DWORD)(adj / 100ull), disable) : TRUE;
+}
+
+static WINAPI HRESULT_W705 tt_QueryAuxiliaryCounterFrequency(ULONG64 *freq)
+{
+    if (!freq || !tt_mem_writable(freq, sizeof(ULONG64))) return (HRESULT_W705)0x80070057;
+    *freq = 0;
+    return (HRESULT_W705)0x80004001; /* E_NOTIMPL: no hardware auxiliary counter */
+}
+
+static WINAPI HANDLE tt_BaseGetConsoleReference(void)
+{
+    static void *s_; auto fn = (HANDLE (WINAPI *)(DWORD))tt_cached_builtin(&s_, "kernel32", "GetStdHandle");
+    return fn ? fn((DWORD)-11 /* STD_OUTPUT_HANDLE */) : nullptr;
+}
+
+static WINAPI HRESULT_W705 tt_CreatePseudoConsoleAsUser(HANDLE hToken, DWORD sizePacked, HANDLE hInput, HANDLE hOutput,
+                                                        DWORD flags, HANDLE *phPC)
+{
+    (void)hToken;
+    static void *s_;
+    auto fn = (HRESULT_W705 (WINAPI *)(DWORD, HANDLE, HANDLE, DWORD, HANDLE *))
+        tt_cached_builtin(&s_, "kernel32", "CreatePseudoConsole");
+    if (fn) return fn(sizePacked, hInput, hOutput, flags, phPC);
+    if (phPC && tt_mem_writable(phPC, sizeof(HANDLE))) *phPC = nullptr;
+    return (HRESULT_W705)0x80004001;
+}
+
+static WINAPI ULONG tt_GetCommPorts(ULONG *portNumbers, ULONG portNumbersCount, ULONG *portNumbersFound)
+{
+    if (!portNumbersFound || !tt_mem_writable(portNumbersFound, sizeof(ULONG))) return ERROR_INVALID_PARAMETER;
+    size_t bytes = 0;
+    if (portNumbersCount && (!portNumbers || !tt::checked_mul((size_t)portNumbersCount, sizeof(ULONG), &bytes) || !tt_mem_writable(portNumbers, bytes)))
+        return ERROR_INVALID_PARAMETER;
+    *portNumbersFound = 0;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI HANDLE tt_OpenCommPort(ULONG uPortNumber, DWORD dwDesiredAccess, DWORD dwFlagsAndAttributes)
+{
+    if (uPortNumber == 0 || uPortNumber > 256) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return (HANDLE)(uintptr_t)-1;
+    }
+    WCHAR name[32] = { '\\','\\','.','\\','C','O','M',0 };
+    char num[16];
+    int n = snprintf(num, sizeof(num), "%u", (unsigned)uPortNumber);
+    for (int i = 0; i < n && 7 + i < 31; ++i) name[7 + i] = (WCHAR)num[i];
+    name[7 + n] = 0;
+    static void *s_;
+    auto cf = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_cached_builtin(&s_, "kernel32", "CreateFileW");
+    if (!cf) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return (HANDLE)(uintptr_t)-1; }
+    return cf(name, dwDesiredAccess, 0, nullptr, 3 /* OPEN_EXISTING */, dwFlagsAndAttributes, nullptr);
+}
+
+static WINAPI BOOL tt_GetDiskSpaceInformationWCOS(const WCHAR *rootPath, void *diskSpaceInfo)
+{
+    static void *s_;
+    auto fn = (BOOL (WINAPI *)(const WCHAR *, void *))tt_cached_builtin(&s_, "kernel32", "GetDiskSpaceInformationW");
+    return fn ? fn(rootPath, diskSpaceInfo) : FALSE;
+}
+
+/* ---- 7. *FromAppW File APIs (11 KB-only APIs) ---- */
+static WINAPI BOOL tt_CopyFileFromAppW(const WCHAR *src, const WCHAR *dst, BOOL failIfExists)
+{
+    static void *s_; auto fn = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *, BOOL))tt_cached_builtin(&s_, "kernel32", "CopyFileW");
+    return fn ? fn(src, dst, failIfExists) : FALSE;
+}
+static WINAPI BOOL tt_CreateDirectoryFromAppW(const WCHAR *path, void *sa)
+{
+    static void *s_; auto fn = (BOOL (WINAPI *)(const WCHAR *, void *))tt_cached_builtin(&s_, "kernel32", "CreateDirectoryW");
+    return fn ? fn(path, sa) : FALSE;
+}
+static WINAPI HANDLE tt_CreateFile2FromAppW(const WCHAR *name, DWORD access, DWORD share, DWORD disp, void *extParams)
+{
+    static void *s_; auto fn = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, DWORD, void *))tt_cached_builtin(&s_, "kernel32", "CreateFile2");
+    return fn ? fn(name, access, share, disp, extParams) : (HANDLE)(uintptr_t)-1;
+}
+static WINAPI HANDLE tt_CreateFileFromAppW(const WCHAR *name, DWORD access, DWORD share, void *sa, DWORD disp, DWORD flags, HANDLE tmpl)
+{
+    static void *s_; auto fn = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))
+        tt_cached_builtin(&s_, "kernel32", "CreateFileW");
+    return fn ? fn(name, access, share, sa, disp, flags, tmpl) : (HANDLE)(uintptr_t)-1;
+}
+static WINAPI BOOL tt_DeleteFileFromAppW(const WCHAR *name)
+{
+    static void *s_; auto fn = (BOOL (WINAPI *)(const WCHAR *))tt_cached_builtin(&s_, "kernel32", "DeleteFileW");
+    return fn ? fn(name) : FALSE;
+}
+static WINAPI HANDLE tt_FindFirstFileExFromAppW(const WCHAR *name, int infoLevel, void *findData, int searchOp, void *filter, DWORD flags)
+{
+    static void *s_; auto fn = (HANDLE (WINAPI *)(const WCHAR *, int, void *, int, void *, DWORD))
+        tt_cached_builtin(&s_, "kernel32", "FindFirstFileExW");
+    return fn ? fn(name, infoLevel, findData, searchOp, filter, flags) : (HANDLE)(uintptr_t)-1;
+}
+static WINAPI BOOL tt_GetFileAttributesExFromAppW(const WCHAR *name, int infoLevel, void *info)
+{
+    static void *s_; auto fn = (BOOL (WINAPI *)(const WCHAR *, int, void *))tt_cached_builtin(&s_, "kernel32", "GetFileAttributesExW");
+    return fn ? fn(name, infoLevel, info) : FALSE;
+}
+static WINAPI BOOL tt_MoveFileFromAppW(const WCHAR *src, const WCHAR *dst)
+{
+    static void *s_; auto fn = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *))tt_cached_builtin(&s_, "kernel32", "MoveFileW");
+    return fn ? fn(src, dst) : FALSE;
+}
+static WINAPI BOOL tt_RemoveDirectoryFromAppW(const WCHAR *path)
+{
+    static void *s_; auto fn = (BOOL (WINAPI *)(const WCHAR *))tt_cached_builtin(&s_, "kernel32", "RemoveDirectoryW");
+    return fn ? fn(path) : FALSE;
+}
+static WINAPI BOOL tt_ReplaceFileFromAppW(const WCHAR *replaced, const WCHAR *replacement, const WCHAR *backup, DWORD flags, void *ex, void *res)
+{
+    static void *s_; auto fn = (BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, void *, void *))
+        tt_cached_builtin(&s_, "kernel32", "ReplaceFileW");
+    return fn ? fn(replaced, replacement, backup, flags, ex, res) : FALSE;
+}
+static WINAPI BOOL tt_SetFileAttributesFromAppW(const WCHAR *name, DWORD attr)
+{
+    static void *s_; auto fn = (BOOL (WINAPI *)(const WCHAR *, DWORD))tt_cached_builtin(&s_, "kernel32", "SetFileAttributesW");
+    return fn ? fn(name, attr) : FALSE;
+}
+
+} // namespace
+
+TT_EXPORTS("kernelbase", kernelbase_win26100_shared_and_file,
+    /* 44 Shared (kernelbase + kernel32) */
+    TT_X(AllocConsoleWithOptions),
+    TT_X(AreShortNamesEnabled),
+    TT_X(BuildIoRingCancelRequest),
+    TT_X(BuildIoRingFlushFile),
+    TT_X(BuildIoRingReadFile),
+    TT_X(BuildIoRingReadFileScatter),
+    TT_X(BuildIoRingRegisterBuffers),
+    TT_X(BuildIoRingRegisterFileHandles),
+    TT_X(BuildIoRingWriteFile),
+    TT_X(BuildIoRingWriteFileGather),
+    TT_X(CloseIoRing),
+    TT_X(CreateDirectory2A),
+    TT_X(CreateDirectory2W),
+    TT_X(CreateFile3),
+    TT_X(CreateIoRing),
+    TT_X(DeleteFile2A),
+    TT_X(DeleteFile2W),
+    TT_X(EnableProcessOptionalXStateFeatures),
+    TT_X(EnumSystemGeoNames),
+    TT_X(GetFileInformationByName),
+    TT_X(GetIoRingInfo),
+    TT_X(GetNumaNodeProcessorMask2),
+    TT_X(GetProcessDefaultCpuSetMasks),
+    TT_X(GetThreadEnabledXStateFeatures),
+    TT_X(GetThreadSelectedCpuSetMasks),
+    TT_X(IsIoRingOpSupported),
+    TT_X(IsUserCetAvailableInEnvironment),
+    TT_X(LocalFileTimeToLocalSystemTime),
+    TT_X(LocalSystemTimeToLocalFileTime),
+    TT_X(PopIoRingCompletion),
+    TT_X(ReleasePseudoConsole),
+    TT_X(RemoveDirectory2A),
+    TT_X(RemoveDirectory2W),
+    TT_X(SetIoRingCompletionEvent),
+    TT_X(SetProcessDefaultCpuSetMasks),
+    TT_X(SetThreadSelectedCpuSetMasks),
+    TT_X(SubmitIoRing),
+    TT_X(TlsGetValue2),
+    TT_X(WerRegisterAdditionalProcess),
+    TT_X(WerRegisterAppLocalDump),
+    TT_X(WerRegisterExcludedMemoryBlock),
+    TT_X(WerUnregisterAdditionalProcess),
+    TT_X(WerUnregisterAppLocalDump),
+    TT_X(WerUnregisterExcludedMemoryBlock),
+    /* 23 kernelbase-only */
+    TT_X(BaseGetConsoleReference),
+    TT_X(CopyFileFromAppW),
+    TT_X(CreateDirectoryFromAppW),
+    TT_X(CreateFile2FromAppW),
+    TT_X(CreateFileFromAppW),
+    TT_X(CreatePseudoConsoleAsUser),
+    TT_X(DeleteFileFromAppW),
+    TT_X(FindFirstFileExFromAppW),
+    TT_X(GetCommPorts),
+    TT_X(GetDiskSpaceInformationWCOS),
+    TT_X(GetFileAttributesExFromAppW),
+    TT_X(GetSystemLeapSecondInformation),
+    TT_X(GetSystemTimeAdjustmentPrecise),
+    TT_X(MoveFileFromAppW),
+    TT_X(OpenCommPort),
+    TT_X(QueryAuxiliaryCounterFrequency),
+    TT_X(QueryGlobalizationUserSettingsStatus),
+    TT_X(RemoveDirectoryFromAppW),
+    TT_X(ReplaceFileFromAppW),
+    TT_X(RestoreThreadPreferredUILanguages),
+    TT_X(SetFileAttributesFromAppW),
+    TT_X(SetSystemTimeAdjustmentPrecise),
+    TT_X(SetThreadPreferredUILanguages2)
+)

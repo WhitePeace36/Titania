@@ -2104,3 +2104,183 @@ TT_EXPORTS("kernelbase", kernelbase_win10_sec,
     TT_X(RsopLoggingEnabledInternal),
     TT_X(CheckAllowDecryptedRemoteDestinationPolicy)
 )
+
+/* ==========================================================================
+ * Wave 705: Windows Server 2025 (10.0.26100) kernelbase-only additions (11):
+ *   - Enclave (3): CallEnclave, DeleteEnclave, TerminateEnclave
+ *   - Memory / NUMA / Partition (6): AllocateUserPhysicalPages2,
+ *       GetMemoryNumaClosestInitiatorNode, GetMemoryNumaPerformanceInformation,
+ *       OpenDedicatedMemoryPartition, QueryPartitionInformation, VirtualUnlockEx
+ *   - Security / Silo / Attestation (2): CreateAppSiloToken,
+ *       GetRuntimeAttestationReport
+ * ========================================================================== */
+namespace {
+
+static WINAPI BOOL tt_CallEnclave(void *lpRoutine, void *lpParameter, BOOL fWaitForThread, void **lpReturnValue)
+{
+    if (!lpRoutine || !lpReturnValue || !tt_mem_writable(lpReturnValue, sizeof(void *))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *lpReturnValue = nullptr;
+    static void *s_;
+    auto fn = (NTSTATUS (WINAPI *)(void *, void *, BOOLEAN, void **))tt_cached_builtin(&s_, "ntdll", "NtCallEnclave");
+    if (!fn) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    NTSTATUS st = fn(lpRoutine, lpParameter, (BOOLEAN)(fWaitForThread != 0), lpReturnValue);
+    if (st < 0) {
+        tt_set_last_error(st == (NTSTATUS)0xC000000D ? ERROR_INVALID_PARAMETER : ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_TerminateEnclave(void *lpAddress, BOOL fWait)
+{
+    if (!lpAddress) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    static void *s_;
+    auto fn = (NTSTATUS (WINAPI *)(void *, BOOLEAN))tt_cached_builtin(&s_, "ntdll", "NtTerminateEnclave");
+    if (!fn) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    NTSTATUS st = fn(lpAddress, (BOOLEAN)(fWait != 0));
+    if (st < 0) {
+        tt_set_last_error(st == (NTSTATUS)0xC000000D ? ERROR_INVALID_PARAMETER : ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_DeleteEnclave(void *lpAddress)
+{
+    if (!lpAddress) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    static void *s_;
+    auto vf = (BOOL (WINAPI *)(void *, SIZE_T, DWORD))tt_cached_builtin(&s_, "kernel32", "VirtualFree");
+    if (!vf) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    return vf(lpAddress, 0, 0x8000 /* MEM_RELEASE */);
+}
+
+static WINAPI BOOL tt_AllocateUserPhysicalPages2(HANDLE hProcess, ULONG_PTR *NumberOfPages,
+                                                 ULONG_PTR *PageArray, void *ExtendedParameters,
+                                                 ULONG ExtendedParameterCount)
+{
+    if (ExtendedParameterCount && (!ExtendedParameters || !tt_mem_readable(ExtendedParameters, 16))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    static void *s_;
+    auto fn = (BOOL (WINAPI *)(HANDLE, ULONG_PTR *, ULONG_PTR *, DWORD))
+        tt_cached_builtin(&s_, "kernel32", "AllocateUserPhysicalPagesNuma");
+    if (!fn) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    return fn(hProcess, NumberOfPages, PageArray, 0xFFFFFFFFu /* NUMA_NO_PREFERRED_NODE */);
+}
+
+static WINAPI BOOL tt_VirtualUnlockEx(HANDLE hProcess, void *lpAddress, SIZE_T dwSize)
+{
+    if (!lpAddress || !dwSize) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (hProcess == (HANDLE)(LONG_PTR)-1 || !hProcess) {
+        static void *s_;
+        auto fn = (BOOL (WINAPI *)(void *, SIZE_T))tt_cached_builtin(&s_, "kernel32", "VirtualUnlock");
+        return fn ? fn(lpAddress, dwSize) : TRUE;
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GetMemoryNumaClosestInitiatorNode(USHORT targetNode, USHORT *initiatorNode)
+{
+    if (!initiatorNode || !tt_mem_writable(initiatorNode, sizeof(USHORT))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (targetNode != 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *initiatorNode = 0;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_GetMemoryNumaPerformanceInformation(USHORT initiatorNode, USHORT targetNode,
+                                                         void *perfInfo, ULONG *perfInfoSize)
+{
+    if (!perfInfoSize || !tt_mem_writable(perfInfoSize, sizeof(ULONG))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (initiatorNode != 0 || targetNode != 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    constexpr ULONG kNeed = 32u;
+    if (*perfInfoSize < kNeed || !perfInfo) {
+        *perfInfoSize = kNeed;
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (!tt_mem_writable(perfInfo, kNeed)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    memset(perfInfo, 0, kNeed);
+    *perfInfoSize = kNeed;
+    return TRUE;
+}
+
+static WINAPI HANDLE tt_OpenDedicatedMemoryPartition(HANDLE hPartition, ULONG64 dedicatedMemoryTypeId,
+                                                     DWORD desiredAccess, BOOL inheritHandle)
+{
+    (void)hPartition; (void)dedicatedMemoryTypeId; (void)desiredAccess; (void)inheritHandle;
+    tt_set_last_error(ERROR_NOT_FOUND_KB1);
+    return nullptr;
+}
+
+static WINAPI BOOL tt_QueryPartitionInformation(HANDLE hPartition, int infoClass, void *info, ULONG infoLen)
+{
+    (void)infoClass;
+    if (!hPartition) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!info || !infoLen || !tt_mem_writable(info, infoLen)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_INVALID_HANDLE);
+    return FALSE;
+}
+
+static WINAPI BOOL tt_CreateAppSiloToken(HANDLE hBaseToken, const void *appSiloSid, HANDLE *phNewToken)
+{
+    (void)appSiloSid;
+    if (!phNewToken || !tt_mem_writable(phNewToken, sizeof(HANDLE))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *phNewToken = nullptr;
+    if (!hBaseToken) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    static void *s_;
+    auto fn = (BOOL (WINAPI *)(HANDLE, DWORD, void *, int, int, HANDLE *))
+        tt_cached_builtin(&s_, "advapi32", "DuplicateTokenEx");
+    if (!fn) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    return fn(hBaseToken, 0x02000000u /* MAXIMUM_ALLOWED */, nullptr, 2 /* SecurityImpersonation */, 1 /* TokenPrimary */, phNewToken);
+}
+
+static WINAPI BOOL tt_GetRuntimeAttestationReport(const void *nonce, USHORT packageVersion, WORD reportType,
+                                                 void *reportBuf, DWORD *reportBufSize)
+{
+    (void)nonce; (void)packageVersion; (void)reportType; (void)reportBuf;
+    if (!reportBufSize || !tt_mem_writable(reportBufSize, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *reportBufSize = 0;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+} // namespace
+
+TT_EXPORTS("kernelbase", kernelbase_win26100_sec,
+    TT_X(AllocateUserPhysicalPages2),
+    TT_X(CallEnclave),
+    TT_X(CreateAppSiloToken),
+    TT_X(DeleteEnclave),
+    TT_X(GetMemoryNumaClosestInitiatorNode),
+    TT_X(GetMemoryNumaPerformanceInformation),
+    TT_X(GetRuntimeAttestationReport),
+    TT_X(OpenDedicatedMemoryPartition),
+    TT_X(QueryPartitionInformation),
+    TT_X(TerminateEnclave),
+    TT_X(VirtualUnlockEx)
+)

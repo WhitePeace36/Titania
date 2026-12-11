@@ -3651,3 +3651,488 @@ TT_EXPORTS("kernelbase", kernelbase_state_ext,
     TT_X(WaitForMachinePolicyForegroundProcessingInternal),
     TT_X(WaitForUserPolicyForegroundProcessingInternal)
 )
+
+/* ==========================================================================
+ * Wave 705: Windows Server 2025 (10.0.26100) kernelbase-only additions (47):
+ *   - Persisted Registry / File Location & Fallback (9)
+ *   - Test* Win10/11 Test Tracking APIs (8)
+ *   - WIL Failure Watcher (5)
+ *   - __FC_* Feature Configuration (5)
+ *   - Feature Toggle / Usage / WDAG / DevDrive / Gaming / Init / WER / Data (20)
+ * ========================================================================== */
+namespace {
+
+using HRESULT_W705 = LONG;
+
+static bool st_read_wstr_w705(const WCHAR *s, std::u16string &out, size_t max_cch = 2048)
+{
+    out.clear();
+    if (!s) return false;
+    for (size_t i = 0; i < max_cch; ++i) {
+        if (!tt_mem_readable(s + i, sizeof(WCHAR))) return false;
+        WCHAR ch = s[i];
+        if (!ch) return true;
+        out.push_back((char16_t)ch);
+    }
+    return false;
+}
+
+static bool st_copy_wstr_out(const std::u16string &src, WCHAR *buf, DWORD cchBuf, DWORD *pNeedBytes, bool bytes_mode)
+{
+    DWORD need_cch = (DWORD)(src.size() + 1);
+    DWORD need_bytes = need_cch * (DWORD)sizeof(WCHAR);
+    if (pNeedBytes && tt_mem_writable(pNeedBytes, sizeof(DWORD)))
+        *pNeedBytes = bytes_mode ? need_bytes : need_cch;
+    DWORD cap_cch = bytes_mode ? (cchBuf / (DWORD)sizeof(WCHAR)) : cchBuf;
+    if (!buf || cap_cch < need_cch) return false;
+    if (!tt_mem_writable(buf, need_bytes)) return false;
+    memcpy(buf, src.data(), src.size() * sizeof(WCHAR));
+    buf[src.size()] = 0;
+    return true;
+}
+
+/* ---- 1. Persisted Registry / File Location (9) ---- */
+static std::u16string persisted_reg_path(const std::u16string &id, const std::u16string &defPath)
+{
+    if (!defPath.empty()) return defPath;
+    std::u16string r = u"Software\\Microsoft\\Windows\\CurrentVersion\\State\\";
+    r += id;
+    return r;
+}
+
+static WINAPI DWORD tt_GetPersistedRegistryLocationW(const WCHAR *stateId, const WCHAR *defaultRegPath,
+                                                     WCHAR *outBuf, DWORD outBufBytes, DWORD *pBytesNeeded)
+{
+    std::u16string id, defp;
+    if (!st_read_wstr_w705(stateId, id, 512) || id.empty()) return ERROR_INVALID_PARAMETER;
+    if (defaultRegPath && !st_read_wstr_w705(defaultRegPath, defp, 1024)) return ERROR_INVALID_PARAMETER;
+    std::u16string res = persisted_reg_path(id, defp);
+    if (!st_copy_wstr_out(res, outBuf, outBufBytes, pBytesNeeded, true)) return ERROR_MORE_DATA;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_GetPersistedFileLocationW(const WCHAR *stateId, const WCHAR *defaultPath,
+                                                 const WCHAR *fileExt, WCHAR *outBuf, DWORD outBufCch, DWORD *pCchNeeded)
+{
+    std::u16string id, defp, ext;
+    if (!st_read_wstr_w705(stateId, id, 512) || id.empty()) return ERROR_INVALID_PARAMETER;
+    if (defaultPath && !st_read_wstr_w705(defaultPath, defp, 1024)) return ERROR_INVALID_PARAMETER;
+    if (fileExt && !st_read_wstr_w705(fileExt, ext, 128)) return ERROR_INVALID_PARAMETER;
+    std::u16string res = !defp.empty() ? defp : (u"C:\\ProgramData\\" + id);
+    if (!ext.empty()) res += ext;
+    if (!st_copy_wstr_out(res, outBuf, outBufCch, pCchNeeded, false)) return ERROR_INSUFFICIENT_BUFFER;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_GetPersistedRegistryValueW(const WCHAR *stateId, const WCHAR *defaultRegPath,
+                                                  const WCHAR *subKey, const WCHAR *value, DWORD flags,
+                                                  DWORD *pType, void *pvData, DWORD cbData, DWORD *pcbData)
+{
+    std::u16string id, defp, sub, val;
+    if (!st_read_wstr_w705(stateId, id, 512) || id.empty()) return ERROR_INVALID_PARAMETER;
+    if (defaultRegPath && !st_read_wstr_w705(defaultRegPath, defp, 1024)) return ERROR_INVALID_PARAMETER;
+    if (subKey && !st_read_wstr_w705(subKey, sub, 1024)) return ERROR_INVALID_PARAMETER;
+    if (value && !st_read_wstr_w705(value, val, 512)) return ERROR_INVALID_PARAMETER;
+    std::u16string full = persisted_reg_path(id, defp);
+    if (!sub.empty()) { full.push_back(u'\\'); full += sub; }
+    static void *s_;
+    auto fn = (LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *))
+        tt_cached_builtin(&s_, "advapi32", "RegGetValueW");
+    if (!fn) return ERROR_FILE_NOT_FOUND;
+    DWORD sz = cbData;
+    LONG r = fn((HANDLE)(uintptr_t)0x80000002u /* HKEY_LOCAL_MACHINE */, (const WCHAR *)full.c_str(),
+                value, flags ? flags : 0xFFFFu /* RRF_RT_ANY */, pType, pvData, &sz);
+    if (pcbData && tt_mem_writable(pcbData, sizeof(DWORD))) *pcbData = sz;
+    return (DWORD)r;
+}
+
+static WINAPI DWORD tt_SetPersistedRegistryValue(const WCHAR *stateId, const WCHAR *defaultRegPath,
+                                                 const WCHAR *subKey, const WCHAR *value, DWORD type,
+                                                 const void *data, DWORD cbData)
+{
+    std::u16string id, defp, sub, val;
+    if (!st_read_wstr_w705(stateId, id, 512) || id.empty()) return ERROR_INVALID_PARAMETER;
+    if (defaultRegPath && !st_read_wstr_w705(defaultRegPath, defp, 1024)) return ERROR_INVALID_PARAMETER;
+    if (subKey && !st_read_wstr_w705(subKey, sub, 1024)) return ERROR_INVALID_PARAMETER;
+    if (value && !st_read_wstr_w705(value, val, 512)) return ERROR_INVALID_PARAMETER;
+    std::u16string full = persisted_reg_path(id, defp);
+    if (!sub.empty()) { full.push_back(u'\\'); full += sub; }
+    static void *ck_s_, *sv_s_, *cl_s_;
+    auto pCK = (LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *))
+        tt_cached_builtin(&ck_s_, "advapi32", "RegCreateKeyExW");
+    auto pSV = (LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD))
+        tt_cached_builtin(&sv_s_, "advapi32", "RegSetValueExW");
+    auto pCL = (LONG (WINAPI *)(HANDLE))tt_cached_builtin(&cl_s_, "advapi32", "RegCloseKey");
+    if (!pCK || !pSV || !pCL) return ERROR_CALL_NOT_IMPLEMENTED;
+    HANDLE hk = nullptr;
+    LONG r = pCK((HANDLE)(uintptr_t)0x80000002u, (const WCHAR *)full.c_str(), 0, nullptr, 0, 0x20006u, nullptr, &hk, nullptr);
+    if (r != 0) return (DWORD)r;
+    r = pSV(hk, value, 0, type, (const BYTE *)data, cbData);
+    pCL(hk);
+    return (DWORD)r;
+}
+
+static WINAPI DWORD tt_SetPersistedRegistryDWORD(const WCHAR *stateId, const WCHAR *defaultRegPath,
+                                                 const WCHAR *subKey, const WCHAR *value, DWORD dw)
+{
+    return tt_SetPersistedRegistryValue(stateId, defaultRegPath, subKey, value, 4 /* REG_DWORD */, &dw, sizeof(dw));
+}
+
+static WINAPI DWORD tt_SetPersistedRegistryBOOL(const WCHAR *stateId, const WCHAR *defaultRegPath,
+                                                const WCHAR *subKey, const WCHAR *value, BOOL b)
+{
+    DWORD dw = b ? 1u : 0u;
+    return tt_SetPersistedRegistryValue(stateId, defaultRegPath, subKey, value, 4 /* REG_DWORD */, &dw, sizeof(dw));
+}
+
+static WINAPI DWORD tt_SetPersistedRegistryString(const WCHAR *stateId, const WCHAR *defaultRegPath,
+                                                  const WCHAR *subKey, const WCHAR *value, const WCHAR *str)
+{
+    std::u16string s;
+    if (!st_read_wstr_w705(str, s, 4096)) return ERROR_INVALID_PARAMETER;
+    return tt_SetPersistedRegistryValue(stateId, defaultRegPath, subKey, value, 1 /* REG_SZ */,
+                                        str, (DWORD)((s.size() + 1) * sizeof(WCHAR)));
+}
+
+static WINAPI DWORD tt_DeletePersistedRegistryValue(const WCHAR *stateId, const WCHAR *defaultRegPath,
+                                                    const WCHAR *subKey, const WCHAR *value)
+{
+    std::u16string id, defp, sub, val;
+    if (!st_read_wstr_w705(stateId, id, 512) || id.empty()) return ERROR_INVALID_PARAMETER;
+    if (defaultRegPath && !st_read_wstr_w705(defaultRegPath, defp, 1024)) return ERROR_INVALID_PARAMETER;
+    if (subKey && !st_read_wstr_w705(subKey, sub, 1024)) return ERROR_INVALID_PARAMETER;
+    if (value && !st_read_wstr_w705(value, val, 512)) return ERROR_INVALID_PARAMETER;
+    std::u16string full = persisted_reg_path(id, defp);
+    if (!sub.empty()) { full.push_back(u'\\'); full += sub; }
+    static void *ok_s_, *dv_s_, *cl_s_;
+    auto pOK = (LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *))tt_cached_builtin(&ok_s_, "advapi32", "RegOpenKeyExW");
+    auto pDV = (LONG (WINAPI *)(HANDLE, const WCHAR *))tt_cached_builtin(&dv_s_, "advapi32", "RegDeleteValueW");
+    auto pCL = (LONG (WINAPI *)(HANDLE))tt_cached_builtin(&cl_s_, "advapi32", "RegCloseKey");
+    if (!pOK || !pDV || !pCL) return ERROR_FILE_NOT_FOUND;
+    HANDLE hk = nullptr;
+    LONG r = pOK((HANDLE)(uintptr_t)0x80000002u, (const WCHAR *)full.c_str(), 0, 0x20006u, &hk);
+    if (r != 0) return (DWORD)r;
+    r = pDV(hk, value);
+    pCL(hk);
+    return (DWORD)r;
+}
+
+static WINAPI DWORD tt_GetRegistryValueWithFallbackW(HANDLE hPrimary, const WCHAR *primarySub,
+                                                     HANDLE hFallback, const WCHAR *fallbackSub,
+                                                     const WCHAR *valName, DWORD flags, DWORD *pType,
+                                                     void *pvData, DWORD cbData, DWORD *pcbData)
+{
+    static void *s_;
+    auto fn = (LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *))
+        tt_cached_builtin(&s_, "advapi32", "RegGetValueW");
+    if (!fn) return ERROR_FILE_NOT_FOUND;
+    DWORD sz = cbData;
+    LONG r = hPrimary ? fn(hPrimary, primarySub, valName, flags ? flags : 0xFFFFu, pType, pvData, &sz) : ERROR_FILE_NOT_FOUND;
+    if (r == ERROR_FILE_NOT_FOUND && hFallback) {
+        sz = cbData;
+        r = fn(hFallback, fallbackSub, valName, flags ? flags : 0xFFFFu, pType, pvData, &sz);
+    }
+    if (pcbData && tt_mem_writable(pcbData, sizeof(DWORD))) *pcbData = sz;
+    return (DWORD)r;
+}
+
+/* ---- 2. Test* Win10/11 Test Tracking APIs (8) ---- */
+struct TestObj {
+    DWORD test_id;
+    DWORD options;
+    DWORD result;
+    uint8_t guid[16];
+};
+static pthread_mutex_t g_test_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<uintptr_t, TestObj> g_test_map;
+static uintptr_t g_test_next = 0x54530001u;
+
+static WINAPI HANDLE tt_TestCreate(DWORD testId, DWORD options, DWORD flags, DWORD mode, const void *cfg, void *guidOut)
+{
+    (void)flags; (void)mode; (void)cfg;
+    TestObj o{};
+    o.test_id = testId; o.options = options;
+    pthread_mutex_lock(&g_test_lock);
+    uintptr_t k = g_test_next; g_test_next += 4;
+    if (!g_test_next) g_test_next = 0x54530001u;
+    memcpy(o.guid, &k, sizeof(k));
+    g_test_map[k] = o;
+    pthread_mutex_unlock(&g_test_lock);
+    if (guidOut && tt_mem_writable(guidOut, 16)) memcpy(guidOut, o.guid, 16);
+    return (HANDLE)k;
+}
+
+static WINAPI HANDLE tt_TestOpen(DWORD testId, DWORD options, DWORD flags, void *guidOut)
+{
+    (void)options; (void)flags;
+    pthread_mutex_lock(&g_test_lock);
+    for (const auto &kv : g_test_map) {
+        if (kv.second.test_id == testId) {
+            if (guidOut && tt_mem_writable(guidOut, 16)) memcpy(guidOut, kv.second.guid, 16);
+            HANDLE h = (HANDLE)kv.first;
+            pthread_mutex_unlock(&g_test_lock);
+            return h;
+        }
+    }
+    pthread_mutex_unlock(&g_test_lock);
+    return nullptr;
+}
+
+static WINAPI void tt_TestClose(HANDLE hTest)
+{
+    if (!hTest) return;
+    pthread_mutex_lock(&g_test_lock);
+    g_test_map.erase((uintptr_t)hTest);
+    pthread_mutex_unlock(&g_test_lock);
+}
+
+static WINAPI BOOL tt_TestQueryData(HANDLE hTest, DWORD options, DWORD idx, void *dataOut)
+{
+    (void)options; (void)idx;
+    if (!hTest || !dataOut || !tt_mem_writable(dataOut, 16)) return FALSE;
+    pthread_mutex_lock(&g_test_lock);
+    bool ok = g_test_map.find((uintptr_t)hTest) != g_test_map.end();
+    pthread_mutex_unlock(&g_test_lock);
+    if (ok) memset(dataOut, 0, 16);
+    return ok ? TRUE : FALSE;
+}
+
+static WINAPI void tt_TestReport(const void *info) { (void)info; }
+static WINAPI void tt_TestUnlockData(HANDLE hTest, DWORD options, const char *ctx, void *data)
+{
+    (void)hTest; (void)options; (void)ctx; (void)data;
+}
+static WINAPI void tt_TestControlReporting(DWORD flags) { (void)flags; }
+static WINAPI void tt_TestRecoverResults(DWORD flags) { (void)flags; }
+
+/* ---- 3. WIL Failure Watcher (5) ---- */
+struct WilWatcher {
+    void (WINAPI *cb)(void *, const void *);
+    void *ctx;
+    bool suspended;
+};
+static pthread_mutex_t g_wil_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<uintptr_t, WilWatcher> g_wil_map;
+static uintptr_t g_wil_next = 0x57490001u;
+
+static WINAPI HRESULT_W705 tt_WilFailureWatcherSubscribe(void (WINAPI *cb)(void *, const void *), void *ctx, void **subOut)
+{
+    if (!cb || !subOut || !tt_mem_writable(subOut, sizeof(void *))) return (HRESULT_W705)0x80070057;
+    pthread_mutex_lock(&g_wil_lock);
+    uintptr_t k = g_wil_next; g_wil_next += 4;
+    if (!g_wil_next) g_wil_next = 0x57490001u;
+    g_wil_map[k] = { cb, ctx, false };
+    pthread_mutex_unlock(&g_wil_lock);
+    *subOut = (void *)k;
+    return 0;
+}
+
+static WINAPI void tt_WilFailureWatcherUnsubscribe(void *sub)
+{
+    if (!sub) return;
+    pthread_mutex_lock(&g_wil_lock);
+    g_wil_map.erase((uintptr_t)sub);
+    pthread_mutex_unlock(&g_wil_lock);
+}
+
+static WINAPI void tt_WilFailureWatcherSuspend(void *sub)
+{
+    if (!sub) return;
+    pthread_mutex_lock(&g_wil_lock);
+    auto it = g_wil_map.find((uintptr_t)sub);
+    if (it != g_wil_map.end()) it->second.suspended = true;
+    pthread_mutex_unlock(&g_wil_lock);
+}
+
+static WINAPI void tt_WilFailureWatcherResume(void *sub)
+{
+    if (!sub) return;
+    pthread_mutex_lock(&g_wil_lock);
+    auto it = g_wil_map.find((uintptr_t)sub);
+    if (it != g_wil_map.end()) it->second.suspended = false;
+    pthread_mutex_unlock(&g_wil_lock);
+}
+
+static WINAPI void tt_WilFailureNotifyWatchers(const void *failureInfo)
+{
+    if (!failureInfo) return;
+    std::vector<std::pair<void (WINAPI *)(void *, const void *), void *>> snap;
+    pthread_mutex_lock(&g_wil_lock);
+    for (const auto &kv : g_wil_map)
+        if (!kv.second.suspended && kv.second.cb) snap.push_back({ kv.second.cb, kv.second.ctx });
+    pthread_mutex_unlock(&g_wil_lock);
+    for (const auto &w : snap) w.first(w.second, failureInfo);
+}
+
+/* ---- 4. __FC_* Feature Configuration (5) ---- */
+static WINAPI DWORD tt___FC_Query_Config(DWORD featureId, DWORD type, ULONG64 *stamp, void *outCfg)
+{
+    (void)featureId; (void)type;
+    if (stamp && tt_mem_writable(stamp, sizeof(ULONG64))) *stamp = 1;
+    if (outCfg && tt_mem_writable(outCfg, 12)) memset(outCfg, 0, 12);
+    return 1168u; /* ERROR_NOT_FOUND */
+}
+static WINAPI DWORD tt___FC_Query_System(ULONG64 *stamp, void *outSys)
+{
+    if (stamp && tt_mem_writable(stamp, sizeof(ULONG64))) *stamp = 1;
+    if (outSys && tt_mem_writable(outSys, 8)) memset(outSys, 0, 8);
+    return ERROR_SUCCESS;
+}
+static WINAPI void tt___FC_Report(DWORD featureId, DWORD kind, DWORD variant, const void *ctx)
+{
+    (void)featureId; (void)kind; (void)variant; (void)ctx;
+}
+static WINAPI DWORD tt___FC_Subscribe(void **subOut, void (WINAPI *cb)(void *), void *ctx)
+{
+    (void)cb; (void)ctx;
+    if (!subOut || !tt_mem_writable(subOut, sizeof(void *))) return ERROR_INVALID_PARAMETER;
+    *subOut = (void *)(uintptr_t)0x46430001u;
+    return ERROR_SUCCESS;
+}
+static WINAPI void tt___FC_Unsubscribe(void *sub) { (void)sub; }
+
+/* ---- 5. Feature Toggle / Usage / WDAG / DevDrive / Gaming / Init / WER / Data (20) ---- */
+static WINAPI BOOL tt_AreExternalFeatureDependenciesEnabled(DWORD featureId)
+{
+    (void)featureId;
+    return FALSE;
+}
+static WINAPI void tt_ArmFeatureUsageSubscriberFlushNotification(void) {}
+static WINAPI NTSTATUS tt_GetFeatureToggleConfiguration(DWORD id, ULONG64 *stamp, void *cfg)
+{
+    (void)id;
+    if (stamp && tt_mem_writable(stamp, sizeof(ULONG64))) *stamp = 1;
+    if (cfg && tt_mem_writable(cfg, 8)) memset(cfg, 0, 8);
+    return (NTSTATUS)0xC0000225; /* STATUS_NOT_FOUND */
+}
+static WINAPI NTSTATUS tt_GetFeatureTogglesChangeToken(ULONG64 *token)
+{
+    if (!token || !tt_mem_writable(token, sizeof(ULONG64))) return (NTSTATUS)0xC000000D;
+    *token = 1;
+    return 0;
+}
+static WINAPI void tt_NotifyFeatureToggleUsage(DWORD id, DWORD kind) { (void)id; (void)kind; }
+static WINAPI void tt_LogStagedFeatureUsage(DWORD id, DWORD kind, DWORD flags) { (void)id; (void)kind; (void)flags; }
+static WINAPI void tt_RecordFeatureUsage2(DWORD id, DWORD kind, DWORD flags, const char *origin)
+{
+    (void)id; (void)kind; (void)flags; (void)origin;
+}
+static WINAPI HRESULT_W705 tt_SubscribeFeatureUsageFlush(void **sub, void (WINAPI *cb)(void *), void *ctx)
+{
+    (void)cb; (void)ctx;
+    if (!sub || !tt_mem_writable(sub, sizeof(void *))) return (HRESULT_W705)0x80070057;
+    *sub = (void *)(uintptr_t)0x46550001u;
+    return 0;
+}
+static WINAPI void tt_UnsubscribeFeatureUsageFlush(void *sub) { (void)sub; }
+
+static WINAPI HRESULT_W705 tt_GetIsWdagEnabled(BOOL *enabled)
+{
+    if (!enabled || !tt_mem_writable(enabled, sizeof(BOOL))) return (HRESULT_W705)0x80070057;
+    *enabled = FALSE;
+    return 0;
+}
+static WINAPI HRESULT_W705 tt_SubscribeWdagEnabledStateChange(void (WINAPI *cb)(void *), void *ctx, void **sub)
+{
+    (void)cb; (void)ctx;
+    if (!sub || !tt_mem_writable(sub, sizeof(void *))) return (HRESULT_W705)0x80070057;
+    *sub = (void *)(uintptr_t)0x57440001u;
+    return 0;
+}
+static WINAPI void tt_UnsubscribeWdagEnabledStateChange(void *sub) { (void)sub; }
+
+static WINAPI DWORD tt_GetDeveloperDriveEnablementState(void) { return 0; /* DeveloperDriveDisabled */ }
+
+static WINAPI HRESULT_W705 tt_GetGamingDeviceModelInformation(void *info)
+{
+    if (!info || !tt_mem_writable(info, 8)) return (HRESULT_W705)0x80070057;
+    DWORD out[2] = { 0 /* GAMING_DEVICE_VENDOR_ID_NONE */, 0 /* GAMING_DEVICE_DEVICE_ID_NONE */ };
+    memcpy(info, out, sizeof(out));
+    return 0;
+}
+
+static WINAPI HRESULT_W705 tt_GetApiSetModuleBaseName(const char *apiSetName, WCHAR *outBuf, DWORD cchBuf, DWORD *pNeed)
+{
+    if (pNeed && tt_mem_writable(pNeed, sizeof(DWORD))) *pNeed = 0;
+    if (!apiSetName || !tt_mem_readable(apiSetName, 1)) return (HRESULT_W705)0x80070057;
+    std::u16string host = u"kernelbase.dll";
+    if (!st_copy_wstr_out(host, outBuf, cchBuf, pNeed, false)) return (HRESULT_W705)0x8007007A; /* ERROR_INSUFFICIENT_BUFFER */
+    return 0;
+}
+
+static WINAPI DWORD tt_RaiseCustomSystemEventTrigger(const void *triggerConfig)
+{
+    if (!triggerConfig || !tt_mem_readable(triggerConfig, 8)) return ERROR_INVALID_PARAMETER;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI HRESULT_W705 tt_WerSetMaxProcessHoldMilliseconds(DWORD ms)
+{
+    (void)ms;
+    return 0;
+}
+
+static int g_kb_argc = 0;
+static WCHAR **g_kb_wargv = nullptr;
+
+static WINAPI BOOL tt_KernelbasePostInit(void)
+{
+    static void *s_a, *s_w;
+    auto pa = (int *(CDECL *)(void))tt_cached_builtin(&s_a, "msvcrt", "__p___argc");
+    auto pw = (WCHAR ***(CDECL *)(void))tt_cached_builtin(&s_w, "msvcrt", "__p___wargv");
+    if (pa) { int *p = pa(); if (p) g_kb_argc = *p; }
+    if (pw) { WCHAR ***p = pw(); if (p) g_kb_wargv = *p; }
+    return TRUE;
+}
+
+} // namespace
+
+TT_EXPORTS("kernelbase", kernelbase_win26100_state_wil_fc,
+    TT_X(AreExternalFeatureDependenciesEnabled),
+    TT_X(ArmFeatureUsageSubscriberFlushNotification),
+    TT_X(DeletePersistedRegistryValue),
+    TT_X(GetApiSetModuleBaseName),
+    TT_X(GetDeveloperDriveEnablementState),
+    TT_X(GetFeatureToggleConfiguration),
+    TT_X(GetFeatureTogglesChangeToken),
+    TT_X(GetGamingDeviceModelInformation),
+    TT_X(GetIsWdagEnabled),
+    TT_X(GetPersistedFileLocationW),
+    TT_X(GetPersistedRegistryLocationW),
+    TT_X(GetPersistedRegistryValueW),
+    TT_X(GetRegistryValueWithFallbackW),
+    TT_X(KernelbasePostInit),
+    TT_X(LogStagedFeatureUsage),
+    TT_X(NotifyFeatureToggleUsage),
+    TT_X(RaiseCustomSystemEventTrigger),
+    TT_X(RecordFeatureUsage2),
+    TT_X(SetPersistedRegistryBOOL),
+    TT_X(SetPersistedRegistryDWORD),
+    TT_X(SetPersistedRegistryString),
+    TT_X(SetPersistedRegistryValue),
+    TT_X(SubscribeFeatureUsageFlush),
+    TT_X(SubscribeWdagEnabledStateChange),
+    TT_X(TestClose),
+    TT_X(TestControlReporting),
+    TT_X(TestCreate),
+    TT_X(TestOpen),
+    TT_X(TestQueryData),
+    TT_X(TestRecoverResults),
+    TT_X(TestReport),
+    TT_X(TestUnlockData),
+    TT_X(UnsubscribeFeatureUsageFlush),
+    TT_X(UnsubscribeWdagEnabledStateChange),
+    TT_X(WerSetMaxProcessHoldMilliseconds),
+    TT_X(WilFailureNotifyWatchers),
+    TT_X(WilFailureWatcherResume),
+    TT_X(WilFailureWatcherSubscribe),
+    TT_X(WilFailureWatcherSuspend),
+    TT_X(WilFailureWatcherUnsubscribe),
+    TT_X(__FC_Query_Config),
+    TT_X(__FC_Query_System),
+    TT_X(__FC_Report),
+    TT_X(__FC_Subscribe),
+    TT_X(__FC_Unsubscribe),
+    { "__argc", (void *)&g_kb_argc },
+    { "__wargv", (void *)&g_kb_wargv }
+)
