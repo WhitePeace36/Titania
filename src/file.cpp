@@ -322,7 +322,6 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         return INVALID_HANDLE_VALUE;
     }
     if (!existed) {
-        if (flags & FILE_ATTRIBUTE_READONLY) fchmod(fd, 0444);
         DWORD dos = flags & tt_file::DOSATTRIB_STORED;
         const char *bn = strrchr(up, '/');
         bn = bn ? bn + 1 : up;
@@ -332,6 +331,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
             int vl = snprintf(v, sizeof v, "0x%x", (unsigned)dos);
             if (vl > 0) fsetxattr(fd, "user.DOSATTRIB", v, (size_t)vl, 0);
         }
+        if (flags & FILE_ATTRIBUTE_READONLY) fchmod(fd, 0444);
     }
     tt_object *o = file_obj(fd, up);
     o->u.file.access = rights;

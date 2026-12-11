@@ -943,8 +943,8 @@ static const tt_nls_locale *from_crt(const char *s, UINT *cp, bool *ok)
 namespace {
 /* word sort: hyphens and apostrophes only break ties */
 inline bool is_special(WCHAR c) { return c == '-' || c == '\'' || c == 0xFF0D || c == 0xFF07; }
-inline bool is_ctrl_tie(WCHAR c) { return (c > 0 && c <= 0x1F) || (c >= 0x7F && c <= 0x9F); }
-inline bool is_turkic_loc(const tt_nls_locale *l) { return (l->name[0] == 't' && l->name[1] == 'r') || (l->name[0] == 'a' && l->name[1] == 'z'); }
+inline bool is_ctrl_tie(WCHAR c) { return (c > 0 && c <= 0x08) || (c >= 0x0E && c <= 0x1F) || (c >= 0x7F && c <= 0x9F && c != 0x85); }
+inline bool turkic(const tt_nls_locale *l) { return (l->name[0] == 't' && l->name[1] == 'r') || (l->name[0] == 'a' && l->name[1] == 'z'); }
 bool word_sort(DWORD flags) { return !(flags & (SORT_STRINGSORT | NORM_IGNORESYMBOLS)); }
 DWORD coll_key(DWORD flags)
 {
@@ -995,7 +995,7 @@ UCollator *collator(const tt_nls_locale *Lc, DWORD flags, bool *native_ws)
     for (int i = 0; i < n; i++) if ((L->coll[i].key & ~NATIVE_WS) == key) { *native_ws = L->coll[i].key & NATIVE_WS; return L->coll[i].c; }
     UErrorCode e = U_ZERO_ERROR;
     /* Turkic dotted/dotless-I collation applies on Windows only with NORM_LINGUISTIC_CASING */
-    const char *icu_id = (L->invariant || (is_turkic_loc(L) && !(key & 32))) ? "" : L->icu;
+    const char *icu_id = (L->invariant || (turkic(L) && !(key & 32))) ? "" : L->icu;
     UCollator *c = ucol_open(icu_id, &e);
     if (U_FAILURE(e)) return nullptr;
     *native_ws = false;
@@ -1293,7 +1293,6 @@ int tt_nls_sortkey(const tt_nls_locale *l, DWORD flags, const WCHAR *s, int len,
 }
 
 namespace {
-bool turkic(const tt_nls_locale *l) { return (l->name[0] == 't' && l->name[1] == 'r') || (l->name[0] == 'a' && l->name[1] == 'z'); }
 UChar32 map_case(const tt_nls_locale *l, bool upper, UChar32 c)
 {
     if (l && turkic(l)) {

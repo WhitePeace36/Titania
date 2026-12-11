@@ -857,21 +857,25 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
     struct Counted { tt_pipe *p; bool on; ~Counted() { if (on) slot_accept_drop(p); } } counted = { p, ref->u.file.overlapped && ov && !p->nowait && !p->released };
     if (counted.on) slot_accept_add(p, s);
     unguard(p->n);
+    auto mark_ov_pending = [&]() {
+        if (ov && ref->u.file.overlapped && tt_mem_writable(ov, sizeof(ULONG_PTR)))
+            __atomic_store_n((ULONG_PTR *)ov, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
+    };
     if (__atomic_load_n(&ref->u.file.fd, __ATOMIC_ACQUIRE) >= 0 || st == S_CONNECTED) {
         int fd = server_fd(ref.get(), p);
         if (fd >= 0) {
-            if (ov && ref->u.file.overlapped && tt_mem_writable(ov, sizeof(ULONG_PTR)))
-                __atomic_store_n((ULONG_PTR *)ov, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
+            mark_ov_pending();
             return trace_ret(came_first(fd));
         }
     }
-    if (ov) tt_overlapped_start(ov);
     int c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
     if (c >= 0) {
         int fd = install_accepted_fd(ref.get(), p, c);
         if (fd < 0) { tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return trace_ret(FALSE); }
+        mark_ov_pending();
         return trace_ret(came_first(fd));
     }
+    if (ov) tt_overlapped_start(ov);
     if (p->nowait) { tt_set_last_error(ERROR_PIPE_LISTENING_); return trace_ret(FALSE); }
     if (ref->u.file.overlapped && ov) {
         __atomic_add_fetch(&p->accepts, 1, __ATOMIC_ACQ_REL);
