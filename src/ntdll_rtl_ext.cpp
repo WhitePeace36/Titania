@@ -1884,6 +1884,7 @@ static WINAPI NTSTATUS tt_NtAlertMultipleThreadByThreadId(HANDLE *tids, ULONG co
     return ST_SUCCESS;
 }
 
+extern "C" BOOLEAN tt_peb_lock_try_acquire(void) { return pthread_mutex_trylock(&g_peb_lock) == 0 ? TRUE : FALSE; }
 static WINAPI void tt_RtlAcquirePebLock(void) { pthread_mutex_lock(&g_peb_lock); }
 static WINAPI void tt_RtlReleasePebLock(void) { pthread_mutex_unlock(&g_peb_lock); }
 

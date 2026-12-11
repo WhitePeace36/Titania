@@ -3694,8 +3694,9 @@ LONG load_key(HANDLE h, const char16_t *sub, const char16_t *file)
     return ERROR_SUCCESS;
 }
 
-LONG unload_key(HANDLE h, const char16_t *sub)
+static LONG unload_key_impl(HANDLE h, const char16_t *sub, bool *live_handle)
 {
+    if (live_handle) *live_handle = false;
     if (LONG e = need_privilege(18 /* SeRestorePrivilege */)) return e;
     tt::ScopedLock l(reg.lock);
     Key *p = key_of(h);
@@ -3715,8 +3716,10 @@ LONG unload_key(HANDLE h, const char16_t *sub)
         tt::Ref o = tt::handle(open_hs[hi], TT_OBJ_KEY);
         if (!o) continue;
         auto in_sub = [&](Key *x) { for (; x; x = x->parent) if (x == k) return true; return false; };
-        if (in_sub((Key *)o->u.key.node) || (o->u.key.cr && in_sub((Key *)o->u.key.mnode)))
+        if (in_sub((Key *)o->u.key.node) || (o->u.key.cr && in_sub((Key *)o->u.key.mnode))) {
+            if (live_handle) *live_handle = true;
             return ERROR_ACCESS_DENIED;
+        }
     }
     if (!save_tree(k, mounts[i].file, true)) tt_log("registry: cannot write %s\n", mounts[i].file.c_str());
     mounts.erase(mounts.begin() + (long)i);
@@ -3728,6 +3731,11 @@ LONG unload_key(HANDLE h, const char16_t *sub)
     }
     free_tree(k);
     return ERROR_SUCCESS;
+}
+LONG unload_key(HANDLE h, const char16_t *sub) { return unload_key_impl(h, sub, nullptr); }
+extern "C" LONG tt_reg_unload_key_ex(HANDLE h, const WCHAR *sub, bool *live_handle)
+{
+    return unload_key_impl(h, (const char16_t *)sub, live_handle);
 }
 
 LONG load_app_key(const char16_t *file, HANDLE *out, DWORD options, DWORD reserved)

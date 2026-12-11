@@ -1075,18 +1075,10 @@ static WINAPI BOOLEAN tt_RtlBarrierForDelete(void *bar, ULONG flags)
     return fn ? fn(bar, flags) : FALSE;
 }
 
+extern "C" BOOLEAN tt_peb_lock_try_acquire(void);
 static WINAPI BOOLEAN tt_RtlTryAcquirePebLock(void)
 {
-    /* Use PEB->FastPebLock (+0x38 on x64, +0x1C on i386) with non-blocking RtlTryEnterCriticalSection if set */
-    if (tt_peb) {
-        void *lock = nullptr;
-        memcpy(&lock, (const uint8_t *)tt_peb + (TT_64 ? 0x38 : 0x1C), sizeof lock);
-        if (lock) {
-            PAPI(fn, "ntdll", RtlTryEnterCriticalSection, WINAPI BOOLEAN (*RtlTryEnterCriticalSection_t)(void *));
-            if (fn) return fn(lock);
-        }
-    }
-    return FALSE;
+    return tt_peb_lock_try_acquire();
 }
 
 static WINAPI HANDLE tt_RtlQueryCriticalSectionOwner(const void *cs)

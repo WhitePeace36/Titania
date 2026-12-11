@@ -927,7 +927,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
     DWORD need_acc = 0;
     switch (cls) {
     case 4: case 18: case 23: case 24: case 34: case 35: need_acc = 0x80u /* FILE_READ_ATTRIBUTES */; break;
-    case 5: case 6: case 7: case 8: case 9: case 14: case 16: case 17: case 26: case 48: case 59: need_acc = 0; break;
+    case 5: case 6: case 7: case 8: case 9: case 14: case 16: case 17: case 26: case 41: case 48: case 59: need_acc = 0; break;
     default: io->Information = 0; return io->Status = ST_INVALID_INFO_CLASS;
     }
     if (!file_access_ok(h, need_acc)) return ST_ACCESS_DENIED;
@@ -949,7 +949,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         return io->Status = st;
     }
     file_info fi = stat_handle(h);
-    if (!fi.ok && cls != 14 && cls != 16 && cls != 8) return io->Status = ST_INVALID_HANDLE;
+    if (!fi.ok && cls != 14 && cls != 16 && cls != 8 && cls != 41) return io->Status = ST_INVALID_HANDLE;
     uint8_t *b = (uint8_t *)buf;
     auto need = [&](ULONG n) { if (len < n) { io->Status = ST_INFO_LENGTH_MISMATCH; return false; } io->Information = n; return true; };
     std::u16string wn = fi.path.empty() ? u"" : win_name(fi.path);
@@ -994,6 +994,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         break;
     }
     case 35: if (!need(8)) return io->Status; ((ULONG *)b)[0] = attrs_of(fi.st, fi.path) | fi.reparse; ((ULONG *)b)[1] = fi.reparse ? TT_REPARSE_TAG_SYMLINK : 0; break;   /* FileAttributeTagInformation: a link opened with FILE_OPEN_REPARSE_POINT is one */
+    case 41: if (!need(4)) return io->Status; *(ULONG *)b = __atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE) & 3u; break;   /* FileIoCompletionNotificationInformation */
     case 59: if (!need(24)) return io->Status; *(uint64_t *)b = vol_serial(h, fi); *(uint64_t *)(b + 8) = fi.st.st_ino; *(uint64_t *)(b + 16) = 0; break;   /* FileIdInformation */
     default: return io->Status = ST_INVALID_INFO_CLASS;
     }
@@ -1029,9 +1030,9 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
     if (cls == 41) {   /* FileIoCompletionNotificationInformation: SetFileCompletionNotificationModes' flags, which only add up */
         ULONG flags;
         if (len < sizeof flags) return ST_INFO_LENGTH_MISMATCH;
+        if (o->type == TT_OBJ_FILE && !o->u.file.overlapped) return ST_INVALID_PARAMETER;
         memcpy(&flags, buf, sizeof flags);
-        if (flags & ~7u) return ST_INVALID_PARAMETER;
-        __atomic_or_fetch(&o->port_flags, (uint8_t)flags, __ATOMIC_RELEASE);
+        __atomic_or_fetch(&o->port_flags, (uint8_t)(flags & 3u), __ATOMIC_RELEASE);
         io->Information = 0;
         return io->Status = ST_SUCCESS;
     }
@@ -4254,13 +4255,16 @@ static WINAPI NTSTATUS_ tt_NtLoadKeyEx(OBJECT_ATTRIBUTES_ *key, OBJECT_ATTRIBUTE
     }
     return tt_NtLoadKey2(key, file, flags);
 }
+extern "C" LONG tt_reg_unload_key_ex(HANDLE h, const WCHAR *sub, bool *live_handle);
 static WINAPI NTSTATUS_ tt_NtUnloadKey(OBJECT_ATTRIBUTES_ *key)
 {
     HANDLE root; std::u16string sub;
     NTSTATUS_ st = hive_target(key, &root, sub);
     if (st) return st;
-    FN(ruk, "advapi32", RegUnLoadKeyW, LONG (WINAPI *RegUnLoadKeyW_t)(HANDLE, const WCHAR *));
-    return reg_status(ruk(root, (const WCHAR *)sub.c_str()));
+    bool live_handle = false;
+    LONG r = tt_reg_unload_key_ex(root, (const WCHAR *)sub.c_str(), &live_handle);
+    if (live_handle) return (NTSTATUS_)0xC0000121u /* STATUS_CANNOT_DELETE */;
+    return reg_status(r);
 }
 static WINAPI NTSTATUS_ tt_NtUnloadKey2(OBJECT_ATTRIBUTES_ *key, ULONG flags) { (void)flags; return tt_NtUnloadKey(key); }
 static WINAPI NTSTATUS_ tt_NtUnloadKeyEx(OBJECT_ATTRIBUTES_ *key, HANDLE event)

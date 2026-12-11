@@ -109,6 +109,28 @@ static bool build_method_sigs(const std::string &cls, const std::string &method,
 {
     has_in = false;
     has_out = false;
+    if (ieq(cls, "Win32_Service")) {
+        out_obj = object{};
+        out_obj.cls = "__PARAMETERS";
+        out_obj.genus = WBEM_GENUS_CLASS;
+        if (ieq(method, "StartService") || ieq(method, "StopService") ||
+            ieq(method, "PauseService") || ieq(method, "ResumeService")) {
+            add_null(out_obj, "ReturnValue", CIM_UINT32);
+            has_out = true;
+            return true;
+        }
+        if (ieq(method, "ChangeStartMode")) {
+            in_obj = object{};
+            in_obj.cls = "__PARAMETERS";
+            in_obj.genus = WBEM_GENUS_CLASS;
+            add_null(in_obj, "StartMode", CIM_STRING); add_id_qual(in_obj.props.back(), 0);
+            has_in = true;
+            add_null(out_obj, "ReturnValue", CIM_UINT32);
+            has_out = true;
+            return true;
+        }
+        return false;
+    }
     if (!ieq(cls, "Win32_Process")) return false;
     out_obj = object{};
     out_obj.cls = "__PARAMETERS";
@@ -444,6 +466,9 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_i(o, "AddressWidth", 64, CIM_UINT16);   /* the OS's, also for a WOW64 caller (bug: 32 there, next to OSArchitecture "64-bit") */
         add_i(o, "DataWidth", 64, CIM_UINT16);
         add_i(o, "Family", 198, CIM_UINT16);
+        add_i(o, "Level", 6, CIM_UINT16);
+        add_i(o, "Revision", 0, CIM_UINT16);
+        add_s(o, "Version", "");
         add_i(o, "ProcessorType", 3, CIM_UINT16);
         add_i(o, "L2CacheSize", 0); add_i(o, "L3CacheSize", 0);
         add_s(o, "Status", "OK");
@@ -521,6 +546,10 @@ static void collect(const std::string &cls, std::vector<object> &out)
     } else if (ieq(cls, "Win32_OperatingSystem")) {
         object o; o.cls = "Win32_OperatingSystem";
         add_s(o, "Caption", "Microsoft Windows 10 Pro");
+        add_s(o, "BootDevice", "\\Device\\HarddiskVolume1");
+        add_s(o, "CSDVersion", "");
+        add_s(o, "Organization", "");
+        add_s(o, "RegisteredUser", "user");
         add_s(o, "Name", "Microsoft Windows 10 Pro|C:\\WINDOWS|\\Device\\Harddisk0\\Partition1");
         add_s(o, "Version", "10.0." TT_WIN_BUILD_STR);
         add_s(o, "BuildNumber", TT_WIN_BUILD_STR);
@@ -812,6 +841,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
     } else if (ieq(cls, "Win32_PhysicalMemory")) {
         object o; o.cls = "Win32_PhysicalMemory";
         add_s(o, "Tag", "Physical Memory 0");
+        add_s(o, "Caption", "Physical Memory");
         add_u64(o, "Capacity", total);
         add_s(o, "Manufacturer", "");
         add_s(o, "PartNumber", "");
@@ -3573,9 +3603,17 @@ public:
         bool semisync = (flags & WBEM_FLAG_RETURN_IMMEDIATELY) != 0 && res != nullptr;
         if (!semisync && !obj) return WBEM_E_INVALID_PARAMETER;
         ClassObject *co = nullptr;
-        HRESULT hr = resolve_object_path(path, &co);
+        HRESULT hr;
+        if (!path || !*path) {
+            object blank;
+            blank.genus = WBEM_GENUS_CLASS;
+            co = new (std::nothrow) ClassObject(std::move(blank));
+            hr = co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+        } else {
+            hr = resolve_object_path(path, &co);
+        }
         if (semisync) {
-            *res = new (std::nothrow) CallResult(hr, co, nullptr, SUCCEEDED(hr) ? u16(u8(path)) : std::u16string{});
+            *res = new (std::nothrow) CallResult(hr, co, nullptr, (SUCCEEDED(hr) && path) ? u16(u8(path)) : std::u16string{});
             if (co) co->Release();
             return *res ? S_OK : WBEM_E_OUT_OF_MEMORY;
         }
@@ -3588,7 +3626,15 @@ public:
         if (!sink) return WBEM_E_INVALID_PARAMETER;
         com_hold<Services> self(this);
         ClassObject *co = nullptr;
-        HRESULT hr = resolve_object_path(path, &co);
+        HRESULT hr;
+        if (!path || !*path) {
+            object blank;
+            blank.genus = WBEM_GENUS_CLASS;
+            co = new (std::nothrow) ClassObject(std::move(blank));
+            hr = co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+        } else {
+            hr = resolve_object_path(path, &co);
+        }
         sink->AddRef();
         async_op op{ sink, false };
         pthread_mutex_lock(&async_lock_);
@@ -3769,13 +3815,107 @@ public:
             genus = gen_v.lVal;
         tt_VariantClear(&gen_v);
         std::string m = u8(method);
+        object out;
+        out.cls = "__PARAMETERS";
+        out.genus = WBEM_GENUS_INSTANCE;
+        if (ieq(cls, "Win32_Service")) {
+            if (genus != WBEM_GENUS_INSTANCE) {
+                target->Release();
+                return WBEM_E_INVALID_METHOD;
+            }
+            std::u16string svc_name;
+            VARIANT nv;
+            tt_VariantInit(&nv);
+            if (SUCCEEDED(target->Get((const WCHAR *)u"Name", 0, &nv, nullptr, nullptr)) && nv.vt == VT_BSTR && nv.bstrVal)
+                svc_name.assign((const char16_t *)nv.bstrVal);
+            tt_VariantClear(&nv);
+            target->Release();
+            using oscm_t = HANDLE (WINAPI *)(const WCHAR *, const WCHAR *, DWORD);
+            using osvc_t = HANDLE (WINAPI *)(HANDLE, const WCHAR *, DWORD);
+            using ssvc_t = BOOL (WINAPI *)(HANDLE, DWORD, const WCHAR **);
+            using csvc_t = BOOL (WINAPI *)(HANDLE, DWORD, void *);
+            using ccfg_t = BOOL (WINAPI *)(HANDLE, DWORD, DWORD, DWORD, const WCHAR *, const WCHAR *, DWORD *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *);
+            using csh_t = BOOL (WINAPI *)(HANDLE);
+            using gle_t = DWORD (WINAPI *)(void);
+            auto pOscm = (oscm_t)tt_builtin_lookup("advapi32", "OpenSCManagerW");
+            auto pOsvc = (osvc_t)tt_builtin_lookup("advapi32", "OpenServiceW");
+            auto pStart = (ssvc_t)tt_builtin_lookup("advapi32", "StartServiceW");
+            auto pCtrl = (csvc_t)tt_builtin_lookup("advapi32", "ControlService");
+            auto pChg = (ccfg_t)tt_builtin_lookup("advapi32", "ChangeServiceConfigW");
+            auto pCsh = (csh_t)tt_builtin_lookup("advapi32", "CloseServiceHandle");
+            auto pGle = (gle_t)tt_builtin_lookup("kernel32", "GetLastError");
+            if (ieq(m, "StartService") || ieq(m, "StopService") || ieq(m, "PauseService") || ieq(m, "ResumeService")) {
+                LONG rc = 3; /* Cannot Accept Control */
+                DWORD want_acc = ieq(m, "StartService") ? 0x0010u : (ieq(m, "StopService") ? 0x0020u : 0x0040u);
+                HANDLE scm = (pOscm && pOsvc && pCsh && !svc_name.empty()) ? pOscm(nullptr, nullptr, 0x0001u /* SC_MANAGER_CONNECT */) : nullptr;
+                if (scm) {
+                    HANDLE sh = pOsvc(scm, (const WCHAR *)svc_name.c_str(), want_acc);
+                    if (sh) {
+                        BOOL ok = FALSE;
+                        DWORD st[7] = {};
+                        if (ieq(m, "StartService")) ok = pStart ? pStart(sh, 0, nullptr) : FALSE;
+                        else if (ieq(m, "StopService")) ok = pCtrl ? pCtrl(sh, 1 /* SERVICE_CONTROL_STOP */, st) : FALSE;
+                        else if (ieq(m, "PauseService")) ok = pCtrl ? pCtrl(sh, 2 /* SERVICE_CONTROL_PAUSE */, st) : FALSE;
+                        else ok = pCtrl ? pCtrl(sh, 3 /* SERVICE_CONTROL_CONTINUE */, st) : FALSE;
+                        if (ok) rc = 0;
+                        else {
+                            DWORD err = pGle ? pGle() : 0;
+                            if (err == 5) rc = 2; /* Access Denied */
+                            else if (err == 1056) rc = 10; /* Already Running */
+                            else if (err == 1062) rc = 5; /* Not Active */
+                            else if (err == 1052) rc = 3; /* Cannot Accept Control */
+                            else rc = 1; /* Not Supported */
+                        }
+                        pCsh(sh);
+                    } else {
+                        DWORD err = pGle ? pGle() : 0;
+                        rc = (err == 5) ? 2 : 1;
+                    }
+                    pCsh(scm);
+                }
+                add_i(out, "ReturnValue", rc, CIM_UINT32);
+                *out_co = new (std::nothrow) ClassObject(std::move(out));
+                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            }
+            if (ieq(m, "ChangeStartMode")) {
+                std::string smode;
+                if (in_params) {
+                    VARIANT sv;
+                    tt_VariantInit(&sv);
+                    if (SUCCEEDED(in_params->Get((const WCHAR *)u"StartMode", 0, &sv, nullptr, nullptr)) && sv.vt == VT_BSTR && sv.bstrVal)
+                        smode = u8(sv.bstrVal);
+                    tt_VariantClear(&sv);
+                }
+                DWORD stype = 0xFFFFFFFFu;
+                if (ieq(smode, "Boot")) stype = 0;
+                else if (ieq(smode, "System")) stype = 1;
+                else if (ieq(smode, "Automatic")) stype = 2;
+                else if (ieq(smode, "Manual")) stype = 3;
+                else if (ieq(smode, "Disabled")) stype = 4;
+                LONG rc = 21; /* Invalid Parameter */
+                if (stype != 0xFFFFFFFFu) {
+                    rc = 2;
+                    HANDLE scm = (pOscm && pOsvc && pChg && pCsh && !svc_name.empty()) ? pOscm(nullptr, nullptr, 0x0001u) : nullptr;
+                    if (scm) {
+                        HANDLE sh = pOsvc(scm, (const WCHAR *)svc_name.c_str(), 0x0002u /* SERVICE_CHANGE_CONFIG */);
+                        if (sh) {
+                            BOOL ok = pChg(sh, 0xFFFFFFFFu, stype, 0xFFFFFFFFu, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+                            rc = ok ? 0 : ((pGle && pGle() == 5) ? 2 : 1);
+                            pCsh(sh);
+                        }
+                        pCsh(scm);
+                    }
+                }
+                add_i(out, "ReturnValue", rc, CIM_UINT32);
+                *out_co = new (std::nothrow) ClassObject(std::move(out));
+                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            }
+            return WBEM_E_METHOD_NOT_IMPLEMENTED;
+        }
         if (!ieq(cls, "Win32_Process")) {
             target->Release();
             return WBEM_E_METHOD_NOT_IMPLEMENTED;
         }
-        object out;
-        out.cls = "__PARAMETERS";
-        out.genus = WBEM_GENUS_INSTANCE;
         if (ieq(m, "Create")) {
             std::u16string cmd, dir;
             bool has_cmd = false, has_dir = false;

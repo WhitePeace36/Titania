@@ -200,7 +200,7 @@ std::string class_path(const GUID &clsid) { char g[40]; guid_str(clsid, g); retu
 
 /* ------------------------------------------------------------------ messages */
 
-enum : uint32_t { M_CALL = 1, M_REPLY, M_RELEASE, M_ADDREF, M_QI, M_GETCLASS, M_CLAIM };
+enum : uint32_t { M_CALL = 1, M_REPLY, M_RELEASE, M_ADDREF, M_QI, M_GETCLASS, M_CLAIM, M_RELEASE_SYNC };
 struct Hdr { uint32_t len, type; uint64_t oid; GUID iid; uint32_t method, aux; int32_t status; uint32_t pad; };
 static_assert(sizeof(Hdr) == 48, "wire header");
 
@@ -651,7 +651,7 @@ bool ensure_server(void)
 
 /* ------------------------------------------------------------------ the client side: connections */
 
-struct TConn { DWORD pid; Conn c; };
+struct TConn { DWORD pid; Conn c; bool busy = false; };
 struct TConns { std::vector<TConn *> v; std::vector<uint8_t> buf; bool buf_busy = false; };
 pthread_key_t tconn_key;
 pthread_once_t tconn_once = PTHREAD_ONCE_INIT;
@@ -673,7 +673,7 @@ TConn *conn_to(DWORD pid)
 {
     if (!com_ok()) return nullptr;
     TConns *t = tconns_here();
-    for (TConn *c : t->v) if (c->pid == pid) return c;
+    for (TConn *c : t->v) if (c->pid == pid && !c->busy) return c;
     struct sockaddr_un sa;
     if (!sock_addr(pid, &sa)) return nullptr;
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -692,6 +692,14 @@ void conn_drop(TConn *c)
     if (!t) return;
     for (size_t i = 0; i < t->v.size(); i++) if (t->v[i] == c) { close(c->c.fd); delete c; t->v.erase(t->v.begin() + (long)i); return; }
 }
+void conn_release(TConn *c)
+{
+    if (!c) return;
+    c->busy = false;
+    TConns *t = (TConns *)pthread_getspecific(tconn_key);
+    if (!t) return;
+    for (TConn *o : t->v) if (o != c && o->pid == c->pid && !o->busy) { conn_drop(c); return; }
+}
 /* the messages other threads sent to this one (PeekMessage with PM_QS_SENDMESSAGE handles only those) */
 void pump_sent(void)
 {
@@ -706,6 +714,7 @@ HRESULT rpc(DWORD pid, Wr &w, uint32_t type, uint64_t oid, const GUID &iid, uint
 {
     TConn *c = conn_to(pid);
     if (!c) return RPC_S_SERVER_UNAVAILABLE_;
+    c->busy = true;
     if (!send_msg(c->c.fd, w, type, oid, iid, method, aux, 0)) { conn_drop(c); return RPC_S_SERVER_UNAVAILABLE_; }
     Apt *a = my_apt;
     if (a && c->c.have == c->c.used) {
@@ -724,11 +733,14 @@ HRESULT rpc(DWORD pid, Wr &w, uint32_t type, uint64_t oid, const GUID &iid, uint
             if (live && pf[1].revents) { drain(a, true); pump_sent(); }
             if (pf[0].revents) break;
         }
-        if (me && !a->free_pending) __atomic_store_n(&me->msg_wake_fd1, 0, __ATOMIC_SEQ_CST);
-        if (!--a->waits && a->free_pending) apt_free(a);
+        if (!--a->waits) {
+            if (me && !a->free_pending) __atomic_store_n(&me->msg_wake_fd1, 0, __ATOMIC_SEQ_CST);
+            if (a->free_pending) apt_free(a);
+        }
     }
     if (!read_msg(c->c, rh, rr)) { conn_drop(c); return RPC_S_SERVER_UNAVAILABLE_; }
-    if (used) *used = c;
+    if (used && rh->status >= 0) *used = c;
+    else conn_release(c);
     return rh->status;
 }
 void oneway(DWORD pid, uint32_t type, uint64_t oid, uint32_t method, uint32_t aux)
@@ -758,7 +770,10 @@ ULONG mgr_release(ProxyMgr *m)
         if (__atomic_sub_fetch(&m->refs, 1, __ATOMIC_ACQ_REL)) return (ULONG)m->refs;
         for (size_t i = 0; i < proxies.size(); i++) if (proxies[i] == m) { proxies.erase(proxies.begin() + (long)i); break; }
     }
-    oneway(m->pid, M_RELEASE, m->oid, (DWORD)getpid(), 1);
+    {
+        Wr w; msg_start(w); Hdr rh; Rd rr;
+        rpc(m->pid, w, M_RELEASE_SYNC, m->oid, IID_IUnknown, (DWORD)getpid(), 1, &rh, &rr, nullptr);
+    }
     for (ProxyItf *p : m->itfs) {
         if (p->ndr_buf) { ((void (WINAPI *)(tt::IUnknown *))(*(void ***)p->ndr_buf)[4])(p->ndr_buf); p->ndr_buf->Release(); }   /* Disconnect */
         delete p;
@@ -914,10 +929,11 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
         err = w.err;
     }
     Hdr h; Rd r; r.peer = self->mgr->pid;
+    TConn *used_conn = nullptr;
     HRESULT st = err;
     if (err < 0)   /* never sent: the references of our objects exported for it go again (review 103 F11) */
         for (const ObjRef &ref : exported) unexport_ref(ref, self->mgr->pid);
-    else st = rpc(self->mgr->pid, w, M_CALL, self->mgr->oid, self->iid, idx, 0, &h, &r, nullptr);
+    else st = rpc(self->mgr->pid, w, M_CALL, self->mgr->oid, self->iid, idx, 0, &h, &r, &used_conn);
     if (own_buf) { if (w.b.capacity() <= (1u << 20)) w.b.swap(tc->buf); tc->buf_busy = false; }
     if (st < 0) {
         for (uint16_t i = 0; i < m.n; i++) {   /* out-only pointers come back cleared */
@@ -960,6 +976,7 @@ uintptr_t proxy_call(uint32_t idx, uint8_t *args, const uint64_t *fregs, uint32_
         if (r.err >= 0 && ptr && *(void **)ptr && eval(p.t->sub->size_is, c) != k.second) r.err = (HRESULT)0x800706F7;
         if (r.err < 0 && ptr) release(p.t->sub, ptr);   /* the program never sees a short array */
     }
+    conn_release(used_conn);
     if (r.err < 0) return (uintptr_t)(intptr_t)r.err;
     return (uintptr_t)(intptr_t)ret;
 }
@@ -1429,13 +1446,15 @@ void serve(Conn &c, DWORD client)
             if (e) { pthread_mutex_lock(&exp_lock); unhold_locked(e); }
             break;
         }
-        case M_RELEASE: {   /* method: the process whose references go (0: marshal data), aux: how many */
+        case M_RELEASE: case M_RELEASE_SYNC: {   /* method: the process whose references go (0: marshal data), aux: how many */
             /* bug (review 103 F11): the count was unchecked (INT_MIN, negative releases) and any peer could
              * drop another client's references: only its own or those of marshal data */
-            if (!h.aux || h.aux > 65535 || (h.method && h.method != client)) break;
-            pthread_mutex_lock(&exp_lock);
-            Export *e = find_export_locked(h.oid);
-            if (e) adjust_locked(e, h.method, -(int32_t)h.aux); else pthread_mutex_unlock(&exp_lock);
+            if (h.aux && h.aux <= 65535 && (!h.method || h.method == client)) {
+                pthread_mutex_lock(&exp_lock);
+                Export *e = find_export_locked(h.oid);
+                if (e) adjust_locked(e, h.method, -(int32_t)h.aux); else pthread_mutex_unlock(&exp_lock);
+            }
+            if (h.type == M_RELEASE_SYNC) send_msg(c.fd, w, M_REPLY, h.oid, h.iid, 0, 0, S_OK);
             break;
         }
         case M_ADDREF: case M_CLAIM: {

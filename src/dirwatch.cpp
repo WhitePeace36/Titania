@@ -71,6 +71,7 @@ struct tt_dirwatch {
     std::vector<std::pair<DWORD, std::u16string>> queue;
     size_t queued_bytes = 0;
     bool overflow = false;
+    bool zero_buf = false;          /* latched when watch is created with a 0-length buffer */
     /* outstanding ReadDirectoryChangesW / NtNotifyChangeDirectoryFile requests (FIFO) */
     std::vector<dw_req> reqs;
     tt_object *owner = nullptr;    /* the directory (no reference: destroy unregisters first) */
@@ -220,7 +221,7 @@ static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bo
             pinned = true;
         }
         DWORD used = 0;
-        bool enum_dir = w->overflow || r.zero_buf;
+        bool enum_dir = w->overflow || w->zero_buf || r.zero_buf;
         if (!enum_dir) {
             BYTE *b = (BYTE *)r.buf; DWORD *prev_next = nullptr;
             size_t i = 0;
@@ -588,6 +589,7 @@ static WINAPI BOOL tt_ReadDirectoryChangesW(HANDLE h, void *buf, DWORD len, BOOL
         w = o->u.file.watch;
         if (!w) {
             nw->owner = o.get();
+            nw->zero_buf = (len == 0);
             watch_register_locked(nw);
             o->u.file.watch = nw;
             w = nw;
@@ -662,6 +664,7 @@ NTSTATUS tt_dirwatch_notify_nt(HANDLE h, HANDLE event, void *apc, void *apc_ctx,
         w = o->u.file.watch;
         if (!w) {
             nw->owner = o.get();
+            nw->zero_buf = (len == 0);
             watch_register_locked(nw);
             o->u.file.watch = nw;
             w = nw;
