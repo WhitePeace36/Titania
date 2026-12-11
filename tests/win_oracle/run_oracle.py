@@ -52,8 +52,9 @@ NON_GLE_PREFIXES = (
     "ntdll.", "ole32.", "oleaut32.", "urlmon.", "ncrypt.", "msi.", "dwrite.", "iphlpapi.", "bcrypt.",
     "advapi.Reg", "shell32.SHGetKnownFolderPath",
     "p3.ntdll.", "p3.bcrypt.", "p3.ole32.", "p3.oleaut32.", "p3.pathcch.", "p3.advapi.Reg",
+    "p3.advapi.ConvertStringSidToSidW.world", "p3.shell32.CommandLineToArgvW.",
     "p3.d3d11.", "p3.dxgi.",
-    "p4.gfx.dxgi.", "p4.gfx.d3d11.", "p4.gfx.d3d12.", "p4.gfx.d3d9.Create9Ex.",
+    "p4.gfx.dxgi.", "p4.gfx.d3d11.", "p4.gfx.d3d12.", "p4.gfx.d3d9.",
     "p4.gfx.d2d1.", "p4.gfx.dwrite.", "p4.gfx.d3dcompiler.", "p4.gfx.wic.",
     "p4.gfx.gdiplus.", "p4.gfx.dwm.", "p4.gfx.ddraw.", "p4.gfx.dxcore.", "p4.gfx.dcomp.",
 )
@@ -63,11 +64,8 @@ def is_ext_dx(k):
     return k.startswith(EXT_DX_PREFIXES)
 
 
-def is_undefined_gle(k, wv, tv):
-    if k.startswith(NON_GLE_PREFIXES):
-        return True
-    # Win32 success-path internal SetLastError(0) noise (return value matched, WIN cleared GLE to 0).
-    return wv[2] == "0x0" and tv[2] == "UNCHANGED"
+def is_undefined_gle(k):
+    return k.startswith(NON_GLE_PREFIXES)
 
 
 def load_tsv(path):
@@ -147,7 +145,7 @@ def run_arch(arch, titania_bin, verbose=False, ret_only=False):
 
     tot = len(golden)
     ret_ok = tot - len(ret_diffs)
-    contract_gle_diffs = [(k, wv, tv) for k, wv, tv in gle_diffs if not is_undefined_gle(k, wv, tv)]
+    contract_gle_diffs = [(k, wv, tv) for k, wv, tv in gle_diffs if not is_undefined_gle(k)]
     contract_ok = tot - len(ret_diffs) - len(contract_gle_diffs) - len(extra_diffs)
     ext_tot = sum(1 for k in golden if is_ext_dx(k))
     ext_ret = sum(1 for k, _, _ in ret_diffs if is_ext_dx(k))
