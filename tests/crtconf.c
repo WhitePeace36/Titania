@@ -131,7 +131,7 @@ static void test_time(void)
     CHECK(_localtime64(&y2100) != NULL);
     struct tm lt = *_localtime64(&y2100);
     CHECK(_mktime64(&lt) == y2100);
-    __time64_t over = 32536821600LL;       /* past UCRT _MAX__TIME64_T + 1605600 */
+    __time64_t over = 32536850400LL;       /* past UCRT _MAX__TIME64_T (0x793406FFF) + 1605600 */
     errno = 0;
     CHECK(!_gmtime64(&over) && errno == EINVAL);
     struct tm last = { 59, 59, 23, 31, 11, 1100, 0, 0, 0 };
