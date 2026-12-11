@@ -304,7 +304,11 @@ LRESULT WINAPI trackbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return TRUE;
     case 0x0400 + 5: {   /* TBM_SETPOS */
         LONG o = t->pos; t->pos = (LONG)lp; clamp(t);
-        if (wp && o != t->pos) redraw(t);
+        if (wp) {
+            RECT prev = t->thumb;
+            update_thumb(t);
+            if (o != t->pos || memcmp(&prev, &t->thumb, sizeof(RECT)) != 0) invalidate(h);
+        }
         return 0;
     }
     case 0x0400 + 6: {   /* TBM_SETRANGE: signed 16-bit limits */
