@@ -199,11 +199,11 @@ static void test_more_user32(void)
     MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
     PostMessageW(w, WM_MOUSEMOVE, 0, MAKELPARAM(org.x + 1, org.y));                  /* inside the box */
     PostMessageW(w, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(org.x + dx + 2, org.y));     /* out */
-    CHECK(DragDetect(w, scr) == TRUE && GetCapture() != w);
+    CHECK(DragDetect(w, org) == TRUE && GetCapture() != w);
     PostMessageW(w, WM_MOUSEMOVE, 0, MAKELPARAM(org.x + 1, org.y + 1));
     PostMessageW(w, WM_LBUTTONUP, 0, MAKELPARAM(org.x + 1, org.y + 1));
     PostMessageW(w, WM_MOUSEMOVE, 0, MAKELPARAM(org.x + dx + 20, org.y));             /* after the release: not looked at */
-    CHECK(DragDetect(w, scr) == FALSE && GetCapture() != w);
+    CHECK(DragDetect(w, org) == FALSE && GetCapture() != w);
     CHECK(PeekMessageW(&m, w, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE) && m.message == WM_MOUSEMOVE);   /* left in the queue */
     SetLastError(0);
     CHECK(!DragDetect((HWND)(ULONG_PTR)0xdead0, scr) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);

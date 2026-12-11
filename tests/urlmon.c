@@ -342,7 +342,11 @@ static void test_internet_session(void)
     CHECK(IInternetSession_UnregisterMimeFilter(sess, (IClassFactory *)sess, L"TEXT/X-TEST") == S_OK);
 
     IInternetProtocol *prot = (IInternetProtocol *)1;
-    CHECK(IInternetSession_CreateBinding(sess, NULL, L"unknown://x", NULL, NULL, &prot, 0) == INET_E_UNKNOWN_PROTOCOL && prot == NULL);
+    CHECK(IInternetSession_CreateBinding(sess, NULL, L"unknown://x", NULL, NULL, &prot, 0) == S_OK && prot != NULL);
+    if (prot) {
+        CHECK(IInternetProtocol_Start(prot, L"unknown://x", (IInternetProtocolSink *)sess, (IInternetBindInfo *)sess, 0, 0) == MK_E_SYNTAX);
+        IInternetProtocol_Release(prot);
+    }
     IInternetSession_Release(sess);
 }
 
