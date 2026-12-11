@@ -494,6 +494,36 @@ static WINAPI LONG tt_DwmpGetCompositionTimingInfoEx(HWND hwnd, void *info)
 static WINAPI LONG tt_DwmpDxSetContentHostingInformation(HWND hwnd, void *info)
 { (void)hwnd; (void)info; return (LONG)E_NOTIMPL; }
 
+static WINAPI HRESULT tt_DllCanUnloadNow(void)
+{
+    return S_FALSE;
+}
+
+static WINAPI HRESULT tt_DllGetClassObject(const void *rclsid, const void *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!rclsid || !riid || !tt_mem_readable(rclsid, 16) || !tt_mem_readable(riid, 16))
+        return E_INVALIDARG;
+    return (HRESULT)0x80040111u; /* CLASS_E_CLASSNOTAVAILABLE */
+}
+
+/* Windows SDK dwmapi.h: HRESULT WINAPI DwmGetUnmetTabRequirements(HWND appWindow, DWM_TAB_WINDOW_REQUIREMENTS *value) */
+static WINAPI HRESULT tt_DwmGetUnmetTabRequirements(HWND appWindow, DWORD *value)
+{
+    if (!value || !tt_mem_writable(value, sizeof(DWORD))) return E_POINTER;
+    *value = 0; /* DWMTWR_NONE */
+    if (!appWindow) return E_INVALIDARG;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_DwmpUpdateProxyWindowForCapture(HWND hWnd, BOOL fEnable)
+{
+    (void)fEnable;
+    if (!hWnd) return E_INVALIDARG;
+    return S_OK;
+}
+
 TT_EXPORTS("dwmapi", dwmapi_ext,
     TT_X(DwmAttachMilContent),
     TT_X(DwmDetachMilContent),
@@ -547,4 +577,8 @@ TT_EXPORTS("dwmapi", dwmapi_ext,
     TT_X(DwmpSetColorizationParameters),
     TT_X(DwmpSetGraphicsStreamTransformHint),
     TT_X(DwmpStartOrStopFlip3D),
-    TT_X(DwmpStartupViaUserInit))
+    TT_X(DwmpStartupViaUserInit),
+    TT_X(DllCanUnloadNow),
+    TT_X(DllGetClassObject),
+    TT_X(DwmGetUnmetTabRequirements),
+    TT_X(DwmpUpdateProxyWindowForCapture))

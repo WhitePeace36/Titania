@@ -1845,6 +1845,17 @@ static WINAPI HRESULT tt_SLpGetGenuineLocal(const SLID *pAppId, SL_GENUINE_STATE
     return tt_SLIsGenuineLocalEx(pAppId, nullptr, pGenuineState);
 }
 
+static WINAPI HRESULT tt_SLIsWindowsGenuineLocal(SL_GENUINE_STATE *pGenuineState)
+{
+    return tt_SLIsGenuineLocalEx(&WINDOWS_APP_ID, nullptr, pGenuineState);
+}
+
+static WINAPI HRESULT tt_SLpUpdateComponentTokens(DWORD dwFlags)
+{
+    (void)dwFlags;
+    return S_OK;
+}
+
 static WINAPI HRESULT tt_SLpGetMachineUGUID(GUID *pMachineUGuid)
 {
     if (!pMachineUGuid) return E_INVALIDARG;
@@ -2133,7 +2144,16 @@ TT_EXPORTS("slc", licensing_slc,
     TT_X(SLpGetGenuineLocal),
     TT_X(SLpGetLicenseAcquisitionInfo),
     TT_X(SLpGetMachineUGUID),
-    TT_X(SLpVLActivateProduct))
+    TT_X(SLpVLActivateProduct),
+    TT_X(SLDepositOfflineConfirmationIdEx),
+    TT_X(SLGenerateOfflineInstallationIdEx),
+    TT_X(SLGetApplicationInformation),
+    TT_X(SLGetGenuineInformation),
+    TT_X(SLGetInstalledProductKeyIds),
+    TT_X(SLSetCurrentProductKey),
+    TT_X(SLSetGenuineInformation),
+    TT_X(SLIsWindowsGenuineLocal),
+    TT_X(SLpUpdateComponentTokens))
 
 TT_EXPORTS("sppc", licensing_sppc,
     TT_X(SLOpen),

@@ -762,6 +762,152 @@ static WINAPI int tt_SetPreferredAppMode(int appMode)
     return (int)__atomic_load_n(&g_preferred_app_mode, __ATOMIC_ACQUIRE);
 }
 
+static pthread_mutex_t g_pan_mu = PTHREAD_MUTEX_INITIALIZER;
+struct PanState_ { LONG dx; LONG dy; BOOL inertia; };
+static std::unordered_map<HWND, PanState_> g_pan_hwnds;
+
+static WINAPI BOOL tt_BeginPanningFeedback(HWND hwnd)
+{
+    if (!hwnd || !tt_window_get(hwnd)) return FALSE;
+    pthread_mutex_lock(&g_pan_mu);
+    if (g_pan_hwnds.size() > 256) {
+        for (auto it = g_pan_hwnds.begin(); it != g_pan_hwnds.end(); )
+            it = tt_window_get(it->first) ? std::next(it) : g_pan_hwnds.erase(it);
+    }
+    g_pan_hwnds[hwnd] = { 0, 0, FALSE };
+    pthread_mutex_unlock(&g_pan_mu);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_UpdatePanningFeedback(HWND hwnd, LONG lTotalOverpanOffsetX, LONG lTotalOverpanOffsetY, BOOL fInInertia)
+{
+    if (!hwnd || !tt_window_get(hwnd)) return FALSE;
+    pthread_mutex_lock(&g_pan_mu);
+    auto it = g_pan_hwnds.find(hwnd);
+    if (it == g_pan_hwnds.end()) {
+        pthread_mutex_unlock(&g_pan_mu);
+        return FALSE;
+    }
+    it->second = { lTotalOverpanOffsetX, lTotalOverpanOffsetY, fInInertia ? TRUE : FALSE };
+    pthread_mutex_unlock(&g_pan_mu);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_EndPanningFeedback(HWND hwnd, BOOL fAnimateBack)
+{
+    (void)fAnimateBack;
+    if (!hwnd) return FALSE;
+    pthread_mutex_lock(&g_pan_mu);
+    size_t erased = g_pan_hwnds.erase(hwnd);
+    pthread_mutex_unlock(&g_pan_mu);
+    return erased ? TRUE : FALSE;
+}
+
+static WINAPI HRESULT tt_DrawThemeParentBackgroundEx(HWND hwnd, HDC hdc, DWORD dwFlags, const RECT *prc)
+{
+    (void)dwFlags;
+    if (!hwnd || !hdc) return E_INVALIDARG;
+    if (prc && !tt_mem_readable(prc, sizeof(RECT))) return E_POINTER;
+    auto fn = (HRESULT (WINAPI *)(HWND, HDC, const RECT *))tt_builtin_lookup("uxtheme", "DrawThemeParentBackground");
+    return fn ? fn(hwnd, hdc, prc) : S_OK;
+}
+
+static WINAPI HRESULT tt_GetThemeAnimationProperty(HANDLE hTheme, int iStoryboardId, int iTargetId, int eProperty,
+                                                   void *pvProperty, DWORD cbSize, DWORD *pcbSizeOut)
+{
+    (void)iStoryboardId; (void)iTargetId; (void)eProperty;
+    if (!hTheme) return (HRESULT)0x80070006u; /* E_HANDLE */
+    if (pcbSizeOut) {
+        if (!tt_mem_writable(pcbSizeOut, sizeof(DWORD))) return E_POINTER;
+        *pcbSizeOut = 0;
+    }
+    if (cbSize && (!pvProperty || !tt_mem_writable(pvProperty, cbSize))) return E_POINTER;
+    return (HRESULT)0x80070490u; /* E_PROP_ID_UNSUPPORTED / HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
+}
+
+static WINAPI HRESULT tt_GetThemeAnimationTransform(HANDLE hTheme, int iStoryboardId, int iTargetId,
+                                                    DWORD dwTransformIndex, void *pTransform, DWORD cbSize,
+                                                    DWORD *pcbSizeOut)
+{
+    (void)iStoryboardId; (void)iTargetId; (void)dwTransformIndex;
+    if (!hTheme) return (HRESULT)0x80070006u; /* E_HANDLE */
+    if (pcbSizeOut) {
+        if (!tt_mem_writable(pcbSizeOut, sizeof(DWORD))) return E_POINTER;
+        *pcbSizeOut = 0;
+    }
+    if (cbSize && (!pTransform || !tt_mem_writable(pTransform, cbSize))) return E_POINTER;
+    return (HRESULT)0x80070490u;
+}
+
+static WINAPI HRESULT tt_GetThemeTimingFunction(HANDLE hTheme, int iTimingFunctionId, void *pTimingFunction,
+                                                DWORD cbSize, DWORD *pcbSizeOut)
+{
+    (void)iTimingFunctionId;
+    if (!hTheme) return (HRESULT)0x80070006u; /* E_HANDLE */
+    if (pcbSizeOut) {
+        if (!tt_mem_writable(pcbSizeOut, sizeof(DWORD))) return E_POINTER;
+        *pcbSizeOut = 0;
+    }
+    if (cbSize && (!pTimingFunction || !tt_mem_writable(pTimingFunction, cbSize))) return E_POINTER;
+    return (HRESULT)0x80070490u;
+}
+
+struct IMMERSIVE_COLOR_PREFERENCE_ {
+    DWORD dwColorSetIndex;
+    DWORD crStartColor;
+    DWORD crAccentColor;
+};
+
+static WINAPI HRESULT tt_GetUserColorPreference(IMMERSIVE_COLOR_PREFERENCE_ *pcpPreference, BOOL fForceReload)
+{
+    if (!pcpPreference) return E_INVALIDARG;
+    if (!tt_mem_writable(pcpPreference, sizeof(*pcpPreference))) return E_POINTER;
+    IMMERSIVE_COLOR_PREFERENCE_ pref{};
+    pref.dwColorSetIndex = tt_GetImmersiveUserColorSetPreference(fForceReload, FALSE);
+    pref.crStartColor = 0x00D77800u;  /* Windows default blue accent */
+    pref.crAccentColor = 0x00D77800u;
+    memcpy(pcpPreference, &pref, sizeof(pref));
+    return S_OK;
+}
+
+static WINAPI DWORD tt_GetColorFromPreference(const IMMERSIVE_COLOR_PREFERENCE_ *pcpPreference, int colorType,
+                                              BOOL fNoHighContrast, int mode)
+{
+    if (!pcpPreference || !tt_mem_readable(pcpPreference, sizeof(*pcpPreference))) return 0;
+    IMMERSIVE_COLOR_PREFERENCE_ pref{};
+    memcpy(&pref, pcpPreference, sizeof(pref));
+    return tt_GetImmersiveColorFromColorSetEx(pref.dwColorSetIndex, (DWORD)colorType,
+                                              fNoHighContrast, (DWORD)mode);
+}
+
+static WINAPI BOOL tt_ThemeInitApiHook(DWORD dwCmd, void *pvArg)
+{
+    (void)pvArg;
+    return (dwCmd == 0 || dwCmd == 1) ? TRUE : FALSE;
+}
+
+static WINAPI HRESULT tt_DllCanUnloadNow(void)
+{
+    return S_FALSE;
+}
+
+static WINAPI HRESULT tt_DllGetClassObject(const void *rclsid, const void *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!rclsid || !riid || !tt_mem_readable(rclsid, 16) || !tt_mem_readable(riid, 16))
+        return E_INVALIDARG;
+    return (HRESULT)0x80040111u; /* CLASS_E_CLASSNOTAVAILABLE */
+}
+
+static WINAPI HRESULT tt_DllGetActivationFactory(void *activatableClassId, void **factory)
+{
+    (void)activatableClassId;
+    if (!factory || !tt_mem_writable(factory, sizeof(*factory))) return E_POINTER;
+    *factory = nullptr;
+    return (HRESULT)0x80040111u; /* CLASS_E_CLASSNOTAVAILABLE */
+}
+
 TT_EXPORTS("uxtheme", uxtheme_ext,
     TT_X(DrawThemeEdge),
     TT_X(DrawThemeIcon),
@@ -804,4 +950,17 @@ TT_EXPORTS("uxtheme", uxtheme_ext,
     TT_X(AllowDarkModeForWindow),
     { "#133", (void *)tt_AllowDarkModeForWindow },
     TT_X(SetPreferredAppMode),
-    { "#135", (void *)tt_SetPreferredAppMode })
+    { "#135", (void *)tt_SetPreferredAppMode },
+    TT_X(BeginPanningFeedback),
+    TT_X(UpdatePanningFeedback),
+    TT_X(EndPanningFeedback),
+    TT_X(DrawThemeParentBackgroundEx),
+    TT_X(GetThemeAnimationProperty),
+    TT_X(GetThemeAnimationTransform),
+    TT_X(GetThemeTimingFunction),
+    TT_X(GetUserColorPreference),
+    TT_X(GetColorFromPreference),
+    TT_X(ThemeInitApiHook),
+    TT_X(DllCanUnloadNow),
+    TT_X(DllGetClassObject),
+    TT_X(DllGetActivationFactory))

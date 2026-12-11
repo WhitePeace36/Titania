@@ -2074,6 +2074,39 @@ static WINAPI LONG tt_CtfImmSetDefaultRemoteKeyboardLayout(void *hkl, DWORD flag
     g_ctf_remote_hkl = hkl;
     return 0;
 }
+static WINAPI LONG tt_CtfImmGetGlobalIMEStatus(DWORD *pdwStatus, DWORD *pdwConversion)
+{
+    if (pdwStatus && !tt_mem_writable(pdwStatus, sizeof(DWORD))) return (LONG)0x80004003u; /* E_POINTER */
+    if (pdwConversion && !tt_mem_writable(pdwConversion, sizeof(DWORD))) return (LONG)0x80004003u;
+    tt::ScopedLock l(imm_lock);
+    DWORD st = (g_ctf_cicero_started && !tsf_disabled_process) ? 1u : 0u;
+    if (pdwStatus) *pdwStatus = st;
+    if (pdwConversion) *pdwConversion = 0u;
+    return 0; /* S_OK */
+}
+static WINAPI BOOL tt_CtfImmIsComStartedInThread(void)
+{
+    return g_ctf_cicero_started ? TRUE : FALSE;
+}
+static WINAPI BOOL tt_ImmCallImeConsoleIME(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT *puVKey)
+{
+    (void)msg; (void)wParam; (void)lParam;
+    if (!hWnd) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if (puVKey && !tt_mem_writable(puVKey, sizeof(UINT))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return FALSE;
+}
+static WINAPI DWORD tt_ImmGetAppCompatFlags(void *himc)
+{
+    (void)himc;
+    tt::ScopedLock l(imm_lock);
+    return g_ctf_compat_flags;
+}
 static WINAPI LONG tt_CtfImmTIMActivate(void *hkl, DWORD flags)
 {
     if (flags & ~0xFFFFu) return (LONG)0x80070057u; /* E_INVALIDARG */
@@ -2117,6 +2150,8 @@ TT_EXPORTS("imm32", imm32_core,
     TT_X(CtfImmLeaveCoInitCountSkipMode), TT_X(CtfImmNotify),
     TT_X(CtfImmSetAppCompatFlags), TT_X(CtfImmSetCiceroStartInThread),
     TT_X(CtfImmSetDefaultRemoteKeyboardLayout), TT_X(CtfImmTIMActivate),
+    TT_X(CtfImmGetGlobalIMEStatus), TT_X(CtfImmIsComStartedInThread),
+    TT_X(ImmCallImeConsoleIME), TT_X(ImmGetAppCompatFlags),
     TT_X(GetKeyboardLayoutCP),
     TT_X(ImmGetImeInfoEx), TT_X(ImmIMPGetIMEA), TT_X(ImmIMPGetIMEW),
     TT_X(ImmIMPQueryIMEA), TT_X(ImmIMPQueryIMEW), TT_X(ImmIMPSetIMEA), TT_X(ImmIMPSetIMEW),

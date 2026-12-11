@@ -2203,6 +2203,85 @@ static WINAPI DWORD tt_EnumerateVirtualDiskMetadata(HANDLE h, ULONG *num_items, 
     return ERROR_SUCCESS;
 }
 
+static DWORD vhdset_op_validate(HANDLE h, const void *params)
+{
+    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    tt::Ref ref;
+    if (!virtdisk_get(h, ref)) return ERROR_INVALID_HANDLE;
+    if (!params || !tt_mem_readable(params, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI DWORD tt_ApplySnapshotVhdSet(HANDLE h, const void *params, DWORD flags)
+{
+    (void)flags;
+    return vhdset_op_validate(h, params);
+}
+
+static WINAPI DWORD tt_DeleteSnapshotVhdSet(HANDLE h, const void *params, DWORD flags)
+{
+    (void)flags;
+    return vhdset_op_validate(h, params);
+}
+
+static WINAPI DWORD tt_ModifyVhdSet(HANDLE h, const void *params, DWORD flags)
+{
+    (void)flags;
+    return vhdset_op_validate(h, params);
+}
+
+static WINAPI DWORD tt_TakeSnapshotVhdSet(HANDLE h, const void *params, DWORD flags)
+{
+    (void)flags;
+    return vhdset_op_validate(h, params);
+}
+
+static WINAPI DWORD tt_QueryChangesVirtualDisk(HANDLE h, const WCHAR *change_tracking_id,
+                                               ULONG64 byte_offset, ULONG64 byte_length,
+                                               DWORD flags, void *ranges, ULONG *range_count,
+                                               ULONG64 *processed_length)
+{
+    (void)byte_offset; (void)byte_length; (void)flags; (void)ranges;
+    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    tt::Ref ref;
+    if (!virtdisk_get(h, ref)) return ERROR_INVALID_HANDLE;
+    size_t id_len = 0;
+    if (!change_tracking_id || !tt_safe_wcsnlen(change_tracking_id, 1024, &id_len) || id_len == 0)
+        return ERROR_INVALID_PARAMETER;
+    if (!range_count || !tt_mem_writable(range_count, sizeof(ULONG)))
+        return ERROR_INVALID_PARAMETER;
+    if (!processed_length || !tt_mem_writable(processed_length, sizeof(ULONG64)))
+        return ERROR_INVALID_PARAMETER;
+    *range_count = 0;
+    *processed_length = 0;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI DWORD tt_ForkVirtualDisk(HANDLE h, DWORD flags, const void *params, void *overlapped)
+{
+    (void)flags; (void)overlapped;
+    return vhdset_op_validate(h, params);
+}
+
+static WINAPI DWORD tt_CompleteForkVirtualDisk(HANDLE h)
+{
+    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    tt::Ref ref;
+    if (!virtdisk_get(h, ref)) return ERROR_INVALID_HANDLE;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI DWORD tt_RawSCSIVirtualDisk(HANDLE h, const void *params, DWORD flags, void *response)
+{
+    (void)flags;
+    if (!h || h == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
+    tt::Ref ref;
+    if (!virtdisk_get(h, ref)) return ERROR_INVALID_HANDLE;
+    if (!params || !tt_mem_readable(params, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    if (!response || !tt_mem_writable(response, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    return ERROR_NOT_SUPPORTED;
+}
+
 TT_EXPORTS("virtdisk", virtdisk,
     TT_X(AddVirtualDiskParent), TT_X(AttachVirtualDisk), TT_X(BreakMirrorVirtualDisk),
     TT_X(CompactVirtualDisk), TT_X(CreateVirtualDisk), TT_X(DeleteVirtualDiskMetadata),
@@ -2211,7 +2290,10 @@ TT_EXPORTS("virtdisk", virtdisk,
     TT_X(GetVirtualDiskInformation), TT_X(GetVirtualDiskMetadata),
     TT_X(GetVirtualDiskOperationProgress), TT_X(GetVirtualDiskPhysicalPath),
     TT_X(MergeVirtualDisk), TT_X(MirrorVirtualDisk), TT_X(OpenVirtualDisk),
-    TT_X(ResizeVirtualDisk), TT_X(SetVirtualDiskInformation), TT_X(SetVirtualDiskMetadata))
+    TT_X(ResizeVirtualDisk), TT_X(SetVirtualDiskInformation), TT_X(SetVirtualDiskMetadata),
+    TT_X(ApplySnapshotVhdSet), TT_X(CompleteForkVirtualDisk), TT_X(DeleteSnapshotVhdSet),
+    TT_X(ForkVirtualDisk), TT_X(ModifyVhdSet), TT_X(QueryChangesVirtualDisk),
+    TT_X(RawSCSIVirtualDisk), TT_X(TakeSnapshotVhdSet))
 
 /* ================================================================== 5. cldapi.dll */
 

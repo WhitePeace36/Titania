@@ -1590,6 +1590,26 @@ static WINAPI HRESULT tt_RtwqSetLongRunning(DWORD queue_id, BOOL enable) { retur
 static WINAPI HRESULT tt_RtwqRegisterPlatformEvents(IRtwqPlatformEvents_ *events) { return tt_rtwq_register_platform_events(events); }
 static WINAPI HRESULT tt_RtwqUnregisterPlatformEvents(IRtwqPlatformEvents_ *events) { return tt_rtwq_unregister_platform_events(events); }
 
+static int32_t g_rtwq_clean_shutdown = 0;
+
+static WINAPI DWORD tt_RtwqDebugGetOutstandingRefs(void)
+{
+    tt::ScopedLock l(platform_lock_m);
+    int refs = platform_lock_count + live_async_results;
+    return refs > 0 ? (DWORD)refs : 0u;
+}
+
+static WINAPI HRESULT tt_RtwqDebugSetCleanShutdown(BOOL fClean)
+{
+    __atomic_store_n(&g_rtwq_clean_shutdown, fClean ? 1 : 0, __ATOMIC_RELEASE);
+    return S_OK;
+}
+
+static WINAPI DWORD tt_RtwqGetPlatform(void)
+{
+    return 0x0002u; /* RTWQ / MF desktop platform */
+}
+
 TT_EXPORTS("rtworkq", rtworkq,
     TT_X(RtwqStartup), TT_X(RtwqShutdown), TT_X(RtwqLockPlatform), TT_X(RtwqUnlockPlatform),
     TT_X(RtwqCreateAsyncResult), TT_X(RtwqInvokeCallback), TT_X(RtwqPutWorkItem),
@@ -1603,4 +1623,5 @@ TT_EXPORTS("rtworkq", rtworkq,
     TT_X(RtwqBeginUnregisterWorkQueueWithMMCSS), TT_X(RtwqEndUnregisterWorkQueueWithMMCSS),
     TT_X(RtwqRegisterPlatformWithMMCSS), TT_X(RtwqUnregisterPlatformFromMMCSS),
     TT_X(RtwqSetDeadline), TT_X(RtwqSetDeadline2), TT_X(RtwqCancelDeadline),
-    TT_X(RtwqSetLongRunning), TT_X(RtwqRegisterPlatformEvents), TT_X(RtwqUnregisterPlatformEvents))
+    TT_X(RtwqSetLongRunning), TT_X(RtwqRegisterPlatformEvents), TT_X(RtwqUnregisterPlatformEvents),
+    TT_X(RtwqDebugGetOutstandingRefs), TT_X(RtwqDebugSetCleanShutdown), TT_X(RtwqGetPlatform))

@@ -254,9 +254,27 @@ static WINAPI BOOL tt_mmTaskSignal(DWORD tid)
 static WINAPI void tt_mmTaskYield(void) {}   /* preemptive threads: nothing to yield to (Windows does nothing either) */
 static WINAPI DWORD tt_mmGetCurrentTask(void) { return K32(DWORD (WINAPI *)(void), "GetCurrentThreadId")(); }
 
+static WINAPI BOOL tt_WOWAppExit(HANDLE hTask)
+{
+    (void)hTask;
+    return TRUE;
+}
+
+/* Windows SDK mmiscapi.h: UINT APIENTRY mmDrvInstall(HDRVR, LPCWSTR, DRIVERMSGPROC, UINT) */
+static WINAPI UINT tt_mmDrvInstall(HANDLE hDriver, const WCHAR *wszDrvEntry, void *drvMessage, UINT wFlags)
+{
+    (void)hDriver; (void)wFlags;
+    if (!wszDrvEntry || !drvMessage) return 11 /* MMSYSERR_INVALPARAM */;
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(wszDrvEntry, 260, &len) || len == 0)
+        return 11 /* MMSYSERR_INVALPARAM */;
+    return 8 /* MMSYSERR_NOTSUPPORTED */;
+}
+
 TT_EXPORTS("winmm", winmm_driver,
     TT_X(OpenDriver), TT_X(OpenDriverA), TT_X(SendDriverMessage), TT_X(CloseDriver), TT_X(GetDriverModuleHandle), TT_X(GetDriverFlags),
     TT_X(DefDriverProc), TT_X(DriverCallback), { "DrvOpen", (void *)tt_OpenDriver }, { "DrvOpenA", (void *)tt_OpenDriverA },
     { "DrvSendMessage", (void *)tt_SendDriverMessage }, { "DrvClose", (void *)tt_CloseDriver },
     { "DrvGetModuleHandle", (void *)tt_GetDriverModuleHandle }, { "DrvDefDriverProc", (void *)tt_DefDriverProc },
-    TT_X(mmTaskCreate), TT_X(mmTaskBlock), TT_X(mmTaskSignal), TT_X(mmTaskYield), TT_X(mmGetCurrentTask))
+    TT_X(mmTaskCreate), TT_X(mmTaskBlock), TT_X(mmTaskSignal), TT_X(mmTaskYield), TT_X(mmGetCurrentTask),
+    TT_X(WOWAppExit), TT_X(mmDrvInstall))

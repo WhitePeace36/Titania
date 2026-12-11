@@ -5663,9 +5663,90 @@ static WINAPI WVT_HRESULT_ tt_WTLogConfigCiSignerEvent(const void *pEvent, DWORD
     return WVT_S_OK_;
 }
 
+static WINAPI BOOL tt_CryptCATAdminCalcHashFromFileHandle3(void *h, HANDLE file, DWORD *len, BYTE *out, DWORD flags)
+{
+    return tt_CryptCATAdminCalcHashFromFileHandle2(h, file, len, out, flags);
+}
+
+static WINAPI WVT_HRESULT_ tt_DllRegisterServer(void) { return WVT_S_OK_; }
+static WINAPI WVT_HRESULT_ tt_DllUnregisterServer(void) { return WVT_S_OK_; }
+
+static WINAPI WVT_HRESULT_ tt_SetMessageDigestInfo(void *pProvData, const BYTE *pbDigest, DWORD cbDigest)
+{
+    if (!pProvData || !tt_mem_readable(pProvData, sizeof(DWORD))) return WVT_E_INVALIDARG_;
+    if (cbDigest && (!pbDigest || !tt_mem_readable(pbDigest, cbDigest))) return WVT_E_INVALIDARG_;
+    return WVT_S_OK_;
+}
+
+static WINAPI void tt_WTConfigCiFreePrivateData(void *pPrivateData)
+{
+    (void)pPrivateData;
+}
+
+static WINAPI BOOL tt_WTConvertCertCtxToChainInfo(const void *pCert, void *pChainInfo, DWORD dwFlags)
+{
+    (void)dwFlags;
+    if (!pCert || !tt_mem_readable(pCert, sizeof(DWORD)) ||
+        !pChainInfo || !tt_mem_writable(pChainInfo, sizeof(DWORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
+static WINAPI WVT_HRESULT_ tt_WTLogConfigCiScriptEvent2(const void *pEvent, DWORD dwFlags, const WCHAR *pwszPath,
+                                                        DWORD hrResult, void *pvReserved)
+{
+    return tt_WTLogConfigCiScriptEvent(pEvent, dwFlags, pwszPath, hrResult, pvReserved);
+}
+
+static WINAPI WVT_HRESULT_ tt_WTLogSmartAppControlDefenderInfo(const void *pInfo, DWORD dwFlags)
+{
+    (void)dwFlags;
+    if (pInfo && !tt_mem_readable(pInfo, sizeof(DWORD))) return WVT_E_INVALIDARG_;
+    return WVT_S_OK_;
+}
+
+static WINAPI BOOL tt_WintrustAddProviderToProcess(const void *pgActionID, void *pProvFuncs)
+{
+    (void)pProvFuncs;
+    if (!pgActionID || !tt_mem_readable(pgActionID, 16)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static WINAPI DWORD tt_WintrustGetHash(HANDLE hFile, const WCHAR *pwszAlgId, BYTE *pbHash, DWORD *pcbHash)
+{
+    (void)pwszAlgId;
+    return tt_GetAuthenticodeSha256Hash(hFile, pbHash, pcbHash);
+}
+
+static WINAPI BOOL tt_WintrustUserWriteabilityCheck(const WCHAR *pwszPath)
+{
+    if (!pwszPath) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    size_t n = 0;
+    if (!tt_safe_wcsnlen(pwszPath, 32768, &n) || n == 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    return FALSE;
+}
+
 TT_EXPORTS("wintrust", wintrust_cat,
     TT_X(CryptCATAdminAcquireContext), TT_X(CryptCATAdminAcquireContext2), TT_X(CryptCATAdminReleaseContext),
     TT_X(CryptCATAdminCalcHashFromFileHandle), TT_X(CryptCATAdminCalcHashFromFileHandle2),
+    TT_X(CryptCATAdminCalcHashFromFileHandle3),
+    TT_X(DllRegisterServer), TT_X(DllUnregisterServer),
+    TT_X(SetMessageDigestInfo), TT_X(WTConfigCiFreePrivateData),
+    TT_X(WTConvertCertCtxToChainInfo), TT_X(WTLogConfigCiScriptEvent2),
+    TT_X(WTLogSmartAppControlDefenderInfo), TT_X(WintrustAddProviderToProcess),
+    TT_X(WintrustGetHash), TT_X(WintrustUserWriteabilityCheck),
     TT_X(CryptCATAdminAddCatalog), TT_X(CryptCATAdminRemoveCatalog), TT_X(CryptCATAdminResolveCatalogPath),
     TT_X(CryptCATAdminEnumCatalogFromHash), TT_X(CryptCATAdminReleaseCatalogContext), TT_X(CryptCATCatalogInfoFromContext),
     TT_X(CryptCATAdminPauseServiceForBackup),

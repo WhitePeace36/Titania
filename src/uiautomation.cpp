@@ -5372,11 +5372,50 @@ static WINAPI HRESULT tt_UpdateErrorLoggingCallback(void *pfnCallback)
     return S_OK;
 }
 
+static int32_t g_uia_ignore_leaks_depth = 0;
+
+static WINAPI BOOL tt_IsIgnoringLeaks(void)
+{
+    return __atomic_load_n(&g_uia_ignore_leaks_depth, __ATOMIC_ACQUIRE) > 0 ? TRUE : FALSE;
+}
+
+static WINAPI void tt_StartIgnoringLeaks(void)
+{
+    __atomic_add_fetch(&g_uia_ignore_leaks_depth, 1, __ATOMIC_ACQ_REL);
+}
+
+static WINAPI void tt_StopIgnoringLeaks(void)
+{
+    int32_t cur = __atomic_load_n(&g_uia_ignore_leaks_depth, __ATOMIC_ACQUIRE);
+    while (cur > 0 && !__atomic_compare_exchange_n(&g_uia_ignore_leaks_depth, &cur, cur - 1,
+                                                    false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+}
+
+static WINAPI HRESULT tt_uia_DllGetActivationFactory(void *activatableClassId, void **factory)
+{
+    (void)activatableClassId;
+    if (!factory || !tt_mem_writable(factory, sizeof(*factory))) return E_POINTER;
+    *factory = nullptr;
+    return (HRESULT)0x80040111u; /* CLASS_E_CLASSNOTAVAILABLE */
+}
+
+static WINAPI HRESULT tt_InitializeChannelBasedConnectionForProviderProxy(void *pChannel, void *pProvider, void *pReserved)
+{
+    (void)pReserved;
+    if (!pChannel || !pProvider) return E_INVALIDARG;
+    return E_NOTIMPL;
+}
+
 TT_EXPORTS("uiautomationcore", uia,
     { "DllCanUnloadNow", (void *)tt_uia_DllCanUnloadNow },
     { "DllGetClassObject", (void *)tt_uia_DllGetClassObject },
+    { "DllGetActivationFactory", (void *)tt_uia_DllGetActivationFactory },
     { "DllRegisterServer", (void *)tt_uia_DllRegisterServer },
     { "DllUnregisterServer", (void *)tt_uia_DllUnregisterServer },
+    TT_X(InitializeChannelBasedConnectionForProviderProxy),
+    TT_X(IsIgnoringLeaks),
+    TT_X(StartIgnoringLeaks),
+    TT_X(StopIgnoringLeaks),
     TT_X(IgnoreLeaksInCurrentlyTrackedMemory),
     TT_X(PostTestCheckForLeaks),
     TT_X(UpdateErrorLoggingCallback),

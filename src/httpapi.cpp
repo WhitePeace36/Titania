@@ -4579,12 +4579,141 @@ static WINAPI ULONG tt_HttpGetCounters(HANDLE control_channel, ULONG group, ULON
     return NO_ERROR;
 }
 
+static WINAPI ULONG tt_HttpCreateRequestQueueEx(HTTPAPI_VERSION_ v, const WCHAR *name, void *sa, ULONG flags,
+                                                void *prop_info, ULONG prop_count, HANDLE *out_handle)
+{
+    if (prop_count && (!prop_info || !tt_mem_readable(prop_info, sizeof(DWORD)))) return ERR_INVALID_PARAMETER;
+    return tt_HttpCreateRequestQueue(v, name, sa, flags, out_handle);
+}
+
+static WINAPI ULONG tt_HttpDeclarePush(HANDLE queue, uint64_t req_id, ULONG verb, const WCHAR *path,
+                                       const char *query, void *headers)
+{
+    (void)req_id; (void)verb; (void)headers;
+    tt::Ref qobj = get_queue_obj(queue);
+    if (!qobj) return ERR_INVALID_HANDLE;
+    size_t plen = 0;
+    if (!path || !tt_safe_wcsnlen(path, 32768, &plen) || plen == 0) return ERR_INVALID_PARAMETER;
+    if (query) {
+        size_t qlen = 0;
+        if (!tt_safe_strnlen(query, 32768, 1, &qlen)) return ERR_INVALID_PARAMETER;
+    }
+    return ERR_NOT_SUPPORTED;
+}
+
+static WINAPI ULONG tt_HttpDelegateRequest(HANDLE src_queue, HANDLE dst_queue, uint64_t req_id,
+                                           uint64_t url_group_id, ULONG flags)
+{
+    (void)req_id; (void)url_group_id; (void)flags;
+    if (!get_queue_obj(src_queue) || !get_queue_obj(dst_queue)) return ERR_INVALID_HANDLE;
+    return ERR_NOT_SUPPORTED;
+}
+
+static WINAPI ULONG tt_HttpDelegateRequestEx(HANDLE src_queue, HANDLE dst_queue, uint64_t req_id,
+                                             uint64_t url_group_id, ULONG prop_count, void *prop_set)
+{
+    (void)req_id; (void)url_group_id;
+    if (!get_queue_obj(src_queue) || !get_queue_obj(dst_queue)) return ERR_INVALID_HANDLE;
+    if (prop_count && (!prop_set || !tt_mem_readable(prop_set, sizeof(DWORD)))) return ERR_INVALID_PARAMETER;
+    return ERR_NOT_SUPPORTED;
+}
+
+static WINAPI ULONG tt_HttpEvaluateRequest(HANDLE queue, uint64_t req_id, ULONG flags, void *out_buf,
+                                           ULONG out_len, ULONG *ret_len)
+{
+    (void)req_id; (void)flags;
+    if (!get_queue_obj(queue)) return ERR_INVALID_HANDLE;
+    if (ret_len) {
+        if (!tt_mem_writable(ret_len, sizeof *ret_len)) return ERR_NOACCESS;
+        *ret_len = 0;
+    }
+    if (out_len && (!out_buf || !tt_mem_writable(out_buf, out_len))) return ERR_NOACCESS;
+    return ERR_NOT_SUPPORTED;
+}
+
+static WINAPI ULONG tt_HttpFindUrlGroupId(const WCHAR *url, HANDLE queue, uint64_t *out_group_id)
+{
+    if (!out_group_id) return ERR_INVALID_PARAMETER;
+    if (!tt_mem_writable(out_group_id, sizeof *out_group_id)) return ERR_NOACCESS;
+    *out_group_id = 0;
+    size_t ulen = 0;
+    if (!url || !tt_safe_wcsnlen(url, 32768, &ulen) || ulen == 0) return ERR_INVALID_PARAMETER;
+    if (!get_queue_obj(queue)) return ERR_INVALID_HANDLE;
+    return ERR_FILE_NOT_FOUND;
+}
+
+static WINAPI ULONG tt_HttpGetExtension(HTTPAPI_VERSION_ v, ULONG ext, void *buf, ULONG buf_len)
+{
+    (void)ext;
+    if (v.major < 1) return ERR_REVISION_MISMATCH;
+    if (buf_len && (!buf || !tt_mem_writable(buf, buf_len))) return ERR_NOACCESS;
+    return ERR_NOT_SUPPORTED;
+}
+
+static WINAPI BOOL tt_HttpIsFeatureSupported(ULONG feature_id)
+{
+    (void)feature_id;
+    return FALSE;
+}
+
+static WINAPI ULONG tt_HttpPrepareUrl(void *reserved, ULONG flags, const WCHAR *url, WCHAR **prepared_url)
+{
+    if (reserved || flags) return ERR_INVALID_PARAMETER;
+    if (!prepared_url) return ERR_INVALID_PARAMETER;
+    if (!tt_mem_writable(prepared_url, sizeof *prepared_url)) return ERR_NOACCESS;
+    *prepared_url = nullptr;
+    size_t len = 0;
+    if (!url || !tt_safe_wcsnlen(url, 32768, &len) || len == 0 || len >= 32768)
+        return ERR_INVALID_PARAMETER;
+    auto get_heap = (HANDLE (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetProcessHeap");
+    auto heap_alloc = (void *(WINAPI *)(HANDLE, DWORD, SIZE_T))tt_builtin_lookup("kernel32", "HeapAlloc");
+    if (!get_heap || !heap_alloc) return ERR_OUTOFMEMORY;
+    size_t bytes = (len + 1) * sizeof(WCHAR);
+    WCHAR *copy = (WCHAR *)heap_alloc(get_heap(), 0, bytes);
+    if (!copy) return ERR_OUTOFMEMORY;
+    memcpy(copy, url, len * sizeof(WCHAR));
+    copy[len] = 0;
+    *prepared_url = copy;
+    return NO_ERROR;
+}
+
+static WINAPI ULONG tt_HttpQueryRequestProperty(HANDLE queue, uint64_t id, ULONG prop_id, void *qualifier,
+                                                ULONG qualifier_len, void *out_buf, ULONG out_len,
+                                                ULONG *bytes_ret, void *ov)
+{
+    (void)id; (void)prop_id; (void)ov;
+    if (!get_queue_obj(queue)) return ERR_INVALID_HANDLE;
+    if (qualifier_len && (!qualifier || !tt_mem_readable(qualifier, qualifier_len))) return ERR_NOACCESS;
+    if (bytes_ret) {
+        if (!tt_mem_writable(bytes_ret, sizeof *bytes_ret)) return ERR_NOACCESS;
+        *bytes_ret = 0;
+    }
+    if (out_len && (!out_buf || !tt_mem_writable(out_buf, out_len))) return ERR_NOACCESS;
+    return ERR_NOT_SUPPORTED;
+}
+
+static WINAPI ULONG tt_HttpSetRequestProperty(HANDLE queue, uint64_t id, ULONG prop_id, void *in_buf,
+                                              ULONG in_len, void *ov)
+{
+    (void)id; (void)prop_id; (void)ov;
+    if (!get_queue_obj(queue)) return ERR_INVALID_HANDLE;
+    if (in_len && (!in_buf || !tt_mem_readable(in_buf, in_len))) return ERR_NOACCESS;
+    return ERR_NOT_SUPPORTED;
+}
+
+static WINAPI ULONG tt_HttpUpdateServiceConfiguration(HANDLE handle, ULONG config_id, void *config_info,
+                                                      ULONG config_len, void *ov)
+{
+    return tt_HttpSetServiceConfiguration(handle, config_id, config_info, config_len, ov);
+}
+
 TT_EXPORTS("httpapi", httpapi,
     TT_X(HttpInitialize),
     TT_X(HttpTerminate),
     TT_X(HttpSetServiceConfiguration),
     TT_X(HttpDeleteServiceConfiguration),
     TT_X(HttpQueryServiceConfiguration),
+    TT_X(HttpUpdateServiceConfiguration),
     TT_X(HttpCreateHttpHandle),
     TT_X(HttpAddUrl),
     TT_X(HttpRemoveUrl),
@@ -4598,7 +4727,9 @@ TT_EXPORTS("httpapi", httpapi,
     TT_X(HttpRemoveUrlFromUrlGroup),
     TT_X(HttpSetUrlGroupProperty),
     TT_X(HttpQueryUrlGroupProperty),
+    TT_X(HttpFindUrlGroupId),
     TT_X(HttpCreateRequestQueue),
+    TT_X(HttpCreateRequestQueueEx),
     TT_X(HttpCloseRequestQueue),
     TT_X(HttpSetRequestQueueProperty),
     TT_X(HttpQueryRequestQueueProperty),
@@ -4616,4 +4747,13 @@ TT_EXPORTS("httpapi", httpapi,
     TT_X(HttpWaitForDisconnect),
     TT_X(HttpWaitForDisconnectEx),
     TT_X(HttpControlService),
-    TT_X(HttpGetCounters))
+    TT_X(HttpGetCounters),
+    TT_X(HttpDeclarePush),
+    TT_X(HttpDelegateRequest),
+    TT_X(HttpDelegateRequestEx),
+    TT_X(HttpEvaluateRequest),
+    TT_X(HttpGetExtension),
+    TT_X(HttpIsFeatureSupported),
+    TT_X(HttpPrepareUrl),
+    TT_X(HttpQueryRequestProperty),
+    TT_X(HttpSetRequestProperty))

@@ -1260,10 +1260,96 @@ static WINAPI BOOL tt_I_CryptNetIsConnected(void)
     return TRUE;
 }
 
+static WINAPI LONG tt_DllRegisterServer(void) { return 0; }
+static WINAPI LONG tt_DllUnregisterServer(void) { return 0; }
+
+static WINAPI BOOL tt_I_CryptConvertIriToAsciiOrUnicode(BOOL fToAscii, const WCHAR *pwszInput, DWORD cchInput,
+                                                        WCHAR *pwszOutput, DWORD *pcchOutput)
+{
+    (void)fToAscii;
+    if (!pwszInput || !pcchOutput || !tt_mem_writable(pcchOutput, sizeof(DWORD)))
+        return fail(ERROR_INVALID_PARAMETER);
+    size_t len = cchInput;
+    if (len == 0) {
+        if (!tt_safe_wcsnlen(pwszInput, 32768, &len)) return fail(ERROR_INVALID_PARAMETER);
+    } else {
+        size_t bytes = 0;
+        if (!tt::checked_mul(len, sizeof(WCHAR), &bytes) || !tt_mem_readable(pwszInput, bytes))
+            return fail(ERROR_INVALID_PARAMETER);
+    }
+    DWORD need = (DWORD)(len + 1);
+    if (!pwszOutput || *pcchOutput < need) {
+        *pcchOutput = need;
+        return fail(ERROR_MORE_DATA);
+    }
+    size_t obytes = 0;
+    if (!tt::checked_mul((size_t)need, sizeof(WCHAR), &obytes) || !tt_mem_writable(pwszOutput, obytes))
+        return fail(ERROR_INVALID_PARAMETER);
+    if (len) memcpy(pwszOutput, pwszInput, len * sizeof(WCHAR));
+    pwszOutput[len] = 0;
+    *pcchOutput = need;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_I_CryptConvertIriToAsciiOrUnicodeWithFlags(DWORD dwFlags, BOOL fToAscii,
+                                                                 const WCHAR *pwszInput, DWORD cchInput,
+                                                                 WCHAR *pwszOutput, DWORD *pcchOutput)
+{
+    (void)dwFlags;
+    return tt_I_CryptConvertIriToAsciiOrUnicode(fToAscii, pwszInput, cchInput, pwszOutput, pcchOutput);
+}
+
+static WINAPI BOOL tt_I_CryptNetAutoFlush(void)
+{
+    return TRUE;
+}
+
+static WINAPI BOOL tt_I_CryptNetFlushOfflineUrl(const WCHAR *pwszUrl, DWORD dwFlags)
+{
+    (void)dwFlags;
+    if (pwszUrl) {
+        size_t n = 0;
+        if (!tt_safe_wcsnlen(pwszUrl, 4096, &n)) return fail(ERROR_INVALID_PARAMETER);
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_I_CryptNetGetConnectivity(void *pConnectivityInfo)
+{
+    (void)pConnectivityInfo;
+    return TRUE;
+}
+
+static WINAPI BOOL tt_I_CryptNetSetUrlCacheFlushInfo(const WCHAR *pwszUrl, DWORD dwFlags, const void *pFlushInfo,
+                                                     DWORD dwReserved1, void *pvReserved2)
+{
+    (void)dwFlags; (void)pFlushInfo; (void)dwReserved1; (void)pvReserved2;
+    if (!pwszUrl) return fail(ERROR_INVALID_PARAMETER);
+    size_t n = 0;
+    if (!tt_safe_wcsnlen(pwszUrl, 4096, &n) || n == 0) return fail(ERROR_INVALID_PARAMETER);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_I_CryptNetSetUrlCachePreFetchInfo(const WCHAR *pwszUrl, DWORD dwFlags,
+                                                        const void *pPreFetchInfo, DWORD dwReserved1,
+                                                        void *pvReserved2)
+{
+    (void)dwFlags; (void)pPreFetchInfo; (void)dwReserved1; (void)pvReserved2;
+    if (!pwszUrl) return fail(ERROR_INVALID_PARAMETER);
+    size_t n = 0;
+    if (!tt_safe_wcsnlen(pwszUrl, 4096, &n) || n == 0) return fail(ERROR_INVALID_PARAMETER);
+    return TRUE;
+}
+
 TT_EXPORTS("cryptnet", cryptnet,
     TT_X(CryptGetObjectUrl), TT_X(CryptRetrieveObjectByUrlA), TT_X(CryptRetrieveObjectByUrlW),
     TT_X(CryptInstallCancelRetrieval), TT_X(CryptUninstallCancelRetrieval), TT_X(CryptCancelAsyncRetrieval),
     TT_X(CryptGetTimeValidObject), TT_X(CryptFlushTimeValidObject), TT_X(CertDllVerifyRevocation),
     TT_X(CertDllVerifyCTLUsage), TT_X(LdapProvOpenStore), TT_X(CryptnetWlxLogoffEvent),
     TT_X(I_CryptNetEnumUrlCacheEntry), TT_X(I_CryptNetGetHostNameFromUrl),
-    TT_X(I_CryptNetGetUserDsStoreUrl), TT_X(I_CryptNetIsConnected))
+    TT_X(I_CryptNetGetUserDsStoreUrl), TT_X(I_CryptNetIsConnected),
+    TT_X(DllRegisterServer), TT_X(DllUnregisterServer),
+    TT_X(I_CryptConvertIriToAsciiOrUnicode), TT_X(I_CryptConvertIriToAsciiOrUnicodeWithFlags),
+    TT_X(I_CryptNetAutoFlush), TT_X(I_CryptNetFlushOfflineUrl),
+    TT_X(I_CryptNetGetConnectivity), TT_X(I_CryptNetSetUrlCacheFlushInfo),
+    TT_X(I_CryptNetSetUrlCachePreFetchInfo))

@@ -816,10 +816,33 @@ static WINAPI LRESULT tt_dwOKSubclass(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
     return DefWindowProcW_ ? DefWindowProcW_(hwnd, msg, wParam, lParam) : 0;
 }
 
+static WINAPI LONG tt_DllCanUnloadNow(void)
+{
+    return 1; /* S_FALSE */
+}
+
+static WINAPI LONG tt_DllGetClassObject(const void *rclsid, const void *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return (LONG)0x80004003u; /* E_POINTER */
+    *ppv = nullptr;
+    if (!rclsid || !riid || !tt_mem_readable(rclsid, 16) || !tt_mem_readable(riid, 16))
+        return (LONG)0x80070057u; /* E_INVALIDARG */
+    return (LONG)0x80040111u; /* CLASS_E_CLASSNOTAVAILABLE */
+}
+
+static WINAPI BOOL tt_Ssync_ANSI_UNICODE_Struct_For_WOW(HWND hDlg, BOOL fAnsiToUnicode, UINT dwStructType)
+{
+    (void)hDlg; (void)fAnsiToUnicode; (void)dwStructType;
+    tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
+    return FALSE;
+}
+
 TT_EXPORTS("comdlg32", comdlg32_extra,
     TT_X(FindTextA), TT_X(FindTextW),
     TT_X(ReplaceTextA), TT_X(ReplaceTextW),
     TT_X(ChooseColorA), TT_X(ChooseColorW),
     TT_X(ChooseFontA), TT_X(ChooseFontW),
     TT_X(LoadAlterBitmap), TT_X(WantArrows),
-    TT_X(dwLBSubclass), TT_X(dwOKSubclass))
+    TT_X(dwLBSubclass), TT_X(dwOKSubclass),
+    TT_X(DllCanUnloadNow), TT_X(DllGetClassObject),
+    TT_X(Ssync_ANSI_UNICODE_Struct_For_WOW))

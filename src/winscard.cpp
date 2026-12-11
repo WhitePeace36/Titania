@@ -1743,6 +1743,89 @@ static LONG WINAPI tt_SCardGetReaderDeviceInstanceIdW(SCARDCONTEXT_ hContext, LP
     return write_single_string_w(hContext, dev, szDeviceInstanceId, pcchDeviceInstanceId);
 }
 
+static LONG WINAPI tt_SCardAudit(SCARDCONTEXT_ hContext, DWORD dwEvent)
+{
+    if (!hContext || dwEvent == 0) return SCARD_E_INVALID_PARAMETER_;
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    bool ok = context_valid_locked(hContext, false);
+    pthread_mutex_unlock(&g_scard_lock);
+    return ok ? SCARD_S_SUCCESS_ : SCARD_E_INVALID_HANDLE_;
+}
+
+static LONG get_reader_icon_impl(SCARDCONTEXT_ hContext, const std::string &reader, BYTE *pbIcon, LPDWORD pcbIcon)
+{
+    if (reader.empty() || !pcbIcon || !tt_mem_writable(pcbIcon, sizeof(DWORD)))
+        return SCARD_E_INVALID_PARAMETER_;
+    (void)pbIcon;
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    if (!context_valid_locked(hContext, true)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    bool found = (g_readers.find(reader) != g_readers.end());
+    pthread_mutex_unlock(&g_scard_lock);
+    return found ? SCARD_E_UNSUPPORTED_FEATURE_ : SCARD_E_UNKNOWN_READER_;
+}
+
+static LONG WINAPI tt_SCardGetReaderIconA(SCARDCONTEXT_ hContext, LPCSTR szReaderName, BYTE *pbIcon, LPDWORD pcbIcon)
+{
+    std::string r;
+    if (!read_ansi_str(szReaderName, r)) return SCARD_E_INVALID_PARAMETER_;
+    return get_reader_icon_impl(hContext, r, pbIcon, pcbIcon);
+}
+
+static LONG WINAPI tt_SCardGetReaderIconW(SCARDCONTEXT_ hContext, LPCWSTR szReaderName, BYTE *pbIcon, LPDWORD pcbIcon)
+{
+    std::string r;
+    if (!read_wide_to_utf8(szReaderName, r)) return SCARD_E_INVALID_PARAMETER_;
+    return get_reader_icon_impl(hContext, r, pbIcon, pcbIcon);
+}
+
+static LONG list_readers_by_dev_impl(SCARDCONTEXT_ hContext, const std::string &dev_id, std::vector<std::string> &out)
+{
+    if (dev_id.empty()) return SCARD_E_INVALID_PARAMETER_;
+    pthread_mutex_lock(&g_scard_lock);
+    ensure_db_locked();
+    if (!context_valid_locked(hContext, true)) {
+        pthread_mutex_unlock(&g_scard_lock);
+        return SCARD_E_INVALID_HANDLE_;
+    }
+    for (const auto &kv : g_readers) {
+        if (strcasecmp(kv.second.device_name.c_str(), dev_id.c_str()) == 0)
+            out.push_back(kv.first);
+    }
+    pthread_mutex_unlock(&g_scard_lock);
+    return out.empty() ? SCARD_E_NO_READERS_AVAILABLE_ : SCARD_S_SUCCESS_;
+}
+
+static LONG WINAPI tt_SCardListReadersWithDeviceInstanceIdA(SCARDCONTEXT_ hContext, LPCSTR szDeviceInstanceId,
+                                                            LPSTR mszReaders, LPDWORD pcchReaders)
+{
+    std::string dev;
+    if (!read_ansi_str(szDeviceInstanceId, dev)) return SCARD_E_INVALID_PARAMETER_;
+    std::vector<std::string> readers;
+    LONG rc = list_readers_by_dev_impl(hContext, dev, readers);
+    if (rc != SCARD_S_SUCCESS_) return rc;
+    return write_multi_string_a(hContext, readers, mszReaders, pcchReaders);
+}
+
+static LONG WINAPI tt_SCardListReadersWithDeviceInstanceIdW(SCARDCONTEXT_ hContext, LPCWSTR szDeviceInstanceId,
+                                                            LPWSTR mszReaders, LPDWORD pcchReaders)
+{
+    std::string dev;
+    if (!read_wide_to_utf8(szDeviceInstanceId, dev)) return SCARD_E_INVALID_PARAMETER_;
+    std::vector<std::string> readers;
+    LONG rc = list_readers_by_dev_impl(hContext, dev, readers);
+    if (rc != SCARD_S_SUCCESS_) return rc;
+    return write_multi_string_w(hContext, readers, mszReaders, pcchReaders);
+}
+
+static const SCARD_IO_REQUEST_ *WINAPI tt_SCardPciRaw(void) { return &g_rgSCardRawPci_data; }
+static const SCARD_IO_REQUEST_ *WINAPI tt_SCardPciT0(void)  { return &g_rgSCardT0Pci_data; }
+static const SCARD_IO_REQUEST_ *WINAPI tt_SCardPciT1(void)  { return &g_rgSCardT1Pci_data; }
+
 static LONG WINAPI tt_SCardGetStatusChangeA(SCARDCONTEXT_ hContext, DWORD dwTimeout,
                                             SCARD_READERSTATEA_ *rgReaderStates, DWORD cReaders)
 {
@@ -2256,6 +2339,14 @@ TT_EXPORTS("winscard", winscard,
     TT_X(SCardTransmit),
     TT_X(SCardWriteCacheA),
     TT_X(SCardWriteCacheW),
+    TT_X(SCardAudit),
+    TT_X(SCardGetReaderIconA),
+    TT_X(SCardGetReaderIconW),
+    TT_X(SCardListReadersWithDeviceInstanceIdA),
+    TT_X(SCardListReadersWithDeviceInstanceIdW),
+    TT_X(SCardPciRaw),
+    TT_X(SCardPciT0),
+    TT_X(SCardPciT1),
     { "g_rgSCardRawPci", (void *)&g_rgSCardRawPci_data },
     { "g_rgSCardT0Pci",  (void *)&g_rgSCardT0Pci_data },
     { "g_rgSCardT1Pci",  (void *)&g_rgSCardT1Pci_data }

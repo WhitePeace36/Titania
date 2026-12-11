@@ -3252,6 +3252,50 @@ static WINAPI PDH_STATUS tt_PdhRelogA(void *h_log, void *param)
 
 static WINAPI PDH_STATUS tt_PdhRelogW(void *h_log, void *param) { return tt_PdhRelogA(h_log, param); }
 
+static WINAPI PDH_STATUS tt_PdhAddRelogCounter(void *h_query, const WCHAR *path, DWORD_PTR user,
+                                               void *counter_info, DWORD flags, void *reserved, void **out)
+{
+    (void)counter_info; (void)flags; (void)reserved;
+    return tt_PdhAddCounterW(h_query, path, user, out);
+}
+
+static WINAPI PDH_STATUS tt_PdhGetExplainText(void *hc, WCHAR *buf, DWORD *pcch)
+{
+    if (!pcch || !tt_mem_writable(pcch, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
+    std::string explain;
+    {
+        tt::ScopedLock l(pdh_lock);
+        counter *c = as_counter_locked(hc);
+        if (!c) return PDH_INVALID_HANDLE_;
+        explain = (c->desc && c->desc->explain && c->desc->explain[0]) ? c->desc->explain : "Performance counter";
+    }
+    return copy_string_out_w(explain.c_str(), buf, pcch);
+}
+
+static WINAPI PDH_STATUS tt_PdhResetRelogCounterValues(void *h_query)
+{
+    if (!h_query) return PDH_INVALID_HANDLE_;
+    tt::ScopedLock l(pdh_lock);
+    if (!as_query_locked(h_query)) return PDH_INVALID_HANDLE_;
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static WINAPI PDH_STATUS tt_PdhSetCounterValue(void *hc, const void *raw_val, DWORD flags)
+{
+    (void)flags;
+    if (!raw_val || !tt_mem_readable(raw_val, sizeof(DWORD) * 4)) return PDH_INVALID_ARGUMENT_;
+    tt::ScopedLock l(pdh_lock);
+    if (!as_counter_locked(hc)) return PDH_INVALID_HANDLE_;
+    return PDH_CSTATUS_VALID_DATA_;
+}
+
+static WINAPI PDH_STATUS tt_PdhWriteRelogSample(void *h_log, void *h_query, LONGLONG *timestamp)
+{
+    if (!h_log || !h_query) return PDH_INVALID_HANDLE_;
+    if (timestamp && !tt_mem_readable(timestamp, sizeof(LONGLONG))) return PDH_INVALID_ARGUMENT_;
+    return PDH_NOT_IMPLEMENTED_;
+}
+
 /* ---- UI / Browse Dialogs ---- */
 
 static WINAPI PDH_STATUS tt_PdhBrowseCountersA(void *cfg)
@@ -3489,6 +3533,8 @@ TT_EXPORTS("pdh", pdh,
     TT_X(PdhCreateSQLTablesA), TT_X(PdhCreateSQLTablesW),
     TT_X(PdhVerifySQLDBA), TT_X(PdhVerifySQLDBW),
     TT_X(PdhRelogA), TT_X(PdhRelogW),
+    TT_X(PdhAddRelogCounter), TT_X(PdhGetExplainText), TT_X(PdhResetRelogCounterValues),
+    TT_X(PdhSetCounterValue), TT_X(PdhWriteRelogSample),
     TT_X(PdhBrowseCountersA), TT_X(PdhBrowseCountersW),
     TT_X(PdhBrowseCountersHA), TT_X(PdhBrowseCountersHW),
     TT_X(PdhSelectDataSourceA), TT_X(PdhSelectDataSourceW),
