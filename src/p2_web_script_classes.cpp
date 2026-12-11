@@ -6781,6 +6781,13 @@ public:
         DISPPARAMS *use_dp = pdp ? pdp : &dp0;
         if ((wFlags & DISPATCH_METHOD_) && (!(wFlags & DISPATCH_PROPERTYGET_) || is_func || use_dp->cArgs > 0)) {
             if (vb->v.vt == VT_DISPATCH && vb->v.pdispVal && probe_com_vtable(vb->v.pdispVal, 7)) {
+                void *raw = nullptr;
+                if (SUCCEEDED(vb->v.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
+                    auto *sd = static_cast<ScriptDispatchObj *>(raw);
+                    HRESULT hr = sd->InvokeEx(0, lcid, DISPATCH_METHOD_, use_dp, pvarRes, pei, pspCaller);
+                    sd->Release();
+                    return hr;
+                }
                 std::vector<VARIANT> fwd_args;
                 VARIANT this_v;
                 tt_VariantInit(&this_v);
