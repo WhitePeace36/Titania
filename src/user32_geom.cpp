@@ -730,10 +730,11 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, u
     switch (idx) {
     case GWL_WNDPROC: {   /* the old procedure as the caller's kind sees it; a procedure handle names its own kind */
         old = (LONG_PTR)proc_for(w->proc, w->proc_unicode, unicode);
+        if (!v) break;    /* Windows ignores NULL WNDPROC (comctl32:animate) */
         WNDPROC p = (WNDPROC)v; bool k = unicode;
         if (proc_is_handle((const void *)p) && !proc_from_handle((const void *)p, &p, &k)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
         WNDPROC in = proc_in(p);
-        if (in != p) k = w->unicode;   /* Titania's own procedure: the window's kind, whatever API sets it back (review 575 M2) */
+        if (in != p && w->unicode) k = true;   /* Titania's own procedure on a Unicode window keeps Unicode kind (review 575 M2) */
         w->proc = in; w->proc_unicode = k;
         break;
     }

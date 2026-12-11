@@ -392,13 +392,79 @@ static WINAPI HRESULT tt_shlwapi_ord_stub5(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULON
 static WINAPI HRESULT tt_shlwapi_ord_stub6(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { return E_NOTIMPL; }
 static WINAPI HRESULT tt_shlwapi_ord_stub7(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { return E_NOTIMPL; }
 static WINAPI ULONG_PTR tt_shlwapi_ord_zero1(ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
-static WINAPI ULONG_PTR tt_shlwapi_ord_zero2(ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
 static WINAPI ULONG_PTR tt_shlwapi_ord_zero3(ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
 static WINAPI ULONG_PTR tt_shlwapi_ord_zero4(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
 static WINAPI ULONG_PTR tt_shlwapi_ord_zero5(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
 static WINAPI ULONG_PTR tt_shlwapi_ord_zero6(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
 static WINAPI ULONG_PTR tt_shlwapi_ord_zero7(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
 static WINAPI ULONG_PTR tt_shlwapi_ord_zero8(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
+
+struct IShellFolder_ord404 {
+    virtual HRESULT WINAPI QueryInterface(const GUID &, void **) = 0;
+    virtual ULONG WINAPI AddRef() = 0;
+    virtual ULONG WINAPI Release() = 0;
+    virtual HRESULT WINAPI ParseDisplayName(HWND, void *, WCHAR *, ULONG *, void **, ULONG *) = 0;
+    virtual HRESULT WINAPI EnumObjects(HWND, DWORD, void **) = 0;
+};
+static WINAPI HRESULT tt_IShellFolder_EnumObjects(IShellFolder_ord404 *psf, HWND hwnd, DWORD flags, void **ppenum)
+{
+    if (!psf || !tt_mem_readable(psf, sizeof(void *))) return E_INVALIDARG;
+    return psf->EnumObjects(hwnd, flags, ppenum);
+}
+struct SHELL_USER_SID_ { BYTE auth[6]; DWORD group_id, user_id; };
+struct SHELL_USER_PERMISSION_ {
+    SHELL_USER_SID_ sid;
+    DWORD access_type;
+    BOOL inherit;
+    DWORD access_mask, inherit_mask, inherit_access_mask;
+};
+static WINAPI void *tt_GetShellSecurityDescriptor(const SHELL_USER_PERMISSION_ *const *rgsup, int count)
+{
+    if (!rgsup || count <= 0 || count > 4096 || !tt_mem_readable(rgsup, (size_t)count * sizeof(void *))) return nullptr;
+    auto alloc_sid = SHL_API("advapi32", AllocateAndInitializeSid, BOOL, const void *, BYTE, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, void **);
+    auto free_sid = SHL_API("advapi32", FreeSid, void *, void *);
+    auto len_sid = SHL_API("advapi32", GetLengthSid, DWORD, void *);
+    auto init_acl = SHL_API("advapi32", InitializeAcl, BOOL, void *, DWORD, DWORD);
+    auto add_allow = SHL_API("advapi32", AddAccessAllowedAceEx, BOOL, void *, DWORD, DWORD, DWORD, void *);
+    auto add_deny = SHL_API("advapi32", AddAccessDeniedAceEx, BOOL, void *, DWORD, DWORD, DWORD, void *);
+    auto init_sd = SHL_API("advapi32", InitializeSecurityDescriptor, BOOL, void *, DWORD);
+    auto set_dacl = SHL_API("advapi32", SetSecurityDescriptorDacl, BOOL, void *, BOOL, void *, BOOL);
+    auto lalloc = SHL_API("kernel32", LocalAlloc, void *, UINT, size_t);
+    auto lfree = SHL_API("kernel32", LocalFree, void *, void *);
+    if (!alloc_sid || !free_sid || !len_sid || !init_acl || !add_allow || !add_deny || !init_sd || !set_dacl || !lalloc || !lfree)
+        return nullptr;
+    void **sids = (void **)calloc((size_t)count, sizeof(void *));
+    if (!sids) return nullptr;
+    DWORD acl_sz = 8; /* sizeof(ACL) */
+    bool ok = true;
+    for (int i = 0; i < count; i++) {
+        const SHELL_USER_PERMISSION_ *p = rgsup[i];
+        if (!p || !tt_mem_readable(p, sizeof(*p))) { ok = false; break; }
+        BYTE nsub = p->sid.user_id ? 2 : (p->sid.group_id ? 1 : 0);
+        if (!alloc_sid(p->sid.auth, nsub, p->sid.group_id, p->sid.user_id, 0, 0, 0, 0, 0, 0, &sids[i])) { ok = false; break; }
+        DWORD ace_sz = 8 + len_sid(sids[i]); /* ACE_HEADER + ACCESS_MASK + SID */
+        acl_sz += ace_sz * (p->inherit ? 2u : 1u);
+        if (acl_sz > 0xFFFFu) { ok = false; break; }
+    }
+    const size_t sd_sz = sizeof(void *) * 5; /* sizeof(SECURITY_DESCRIPTOR) = 40 (x64) / 20 (x86) */
+    void *buf = ok ? lalloc(0x0040 /* LPTR */, sd_sz + acl_sz) : nullptr;
+    if (buf) {
+        void *acl = (BYTE *)buf + sd_sz;
+        ok = init_sd(buf, 1 /* SECURITY_DESCRIPTOR_REVISION */) && init_acl(acl, acl_sz, 2 /* ACL_REVISION */);
+        for (int i = 0; ok && i < count; i++) {
+            const SHELL_USER_PERMISSION_ *p = rgsup[i];
+            auto add = (p->access_type == 1 /* ACCESS_DENIED_ACE_TYPE */) ? add_deny : add_allow;
+            ok = add(acl, 2, 0, p->access_mask, sids[i]) != 0;
+            if (ok && p->inherit)
+                ok = add(acl, 2, p->inherit_mask & 0xFFu, p->inherit_access_mask, sids[i]) != 0;
+        }
+        if (ok) ok = set_dacl(buf, TRUE, acl, FALSE) != 0;
+        if (!ok) { lfree(buf); buf = nullptr; }
+    }
+    for (int i = 0; i < count; i++) if (sids[i]) free_sid(sids[i]);
+    free(sids);
+    return buf;
+}
 
 TT_EXPORTS("shlwapi", shlwapi_misc,
     TT_X(SHAllocShared), TT_X(SHLockShared), TT_X(SHUnlockShared), TT_X(SHFreeShared), TT_X(SHMapHandle), TT_X(SHInterlockedCompareExchange),
@@ -431,7 +497,7 @@ TT_EXPORTS("shlwapi", shlwapi_misc,
     { "#375", (void *)tt_shlwapi_ord_stub }, { "#381", (void *)tt_shlwapi_ord_stub }, { "#383", (void *)tt_shlwapi_ord_stub },
     { "#384", (void *)tt_shlwapi_ord_stub }, { "#385", (void *)tt_shlwapi_ord_stub }, { "#386", (void *)tt_shlwapi_ord_stub },
     { "#387", (void *)tt_shlwapi_ord_stub }, { "#395", (void *)tt_shlwapi_ord_stub }, { "#396", (void *)tt_shlwapi_ord_stub },
-    { "#397", (void *)tt_shlwapi_ord_stub }, { "#398", (void *)tt_shlwapi_ord_stub }, { "#404", (void *)tt_shlwapi_ord_stub4 },
+    { "#397", (void *)tt_shlwapi_ord_stub }, { "#398", (void *)tt_shlwapi_ord_stub }, { "#404", (void *)tt_IShellFolder_EnumObjects },
     { "#407", (void *)tt_shlwapi_ord_stub }, { "#408", (void *)tt_shlwapi_ord_stub }, { "#409", (void *)tt_shlwapi_ord_stub },
     { "#410", (void *)tt_shlwapi_ord_stub }, { "#411", (void *)tt_shlwapi_ord_stub }, { "#412", (void *)tt_shlwapi_ord_stub },
     { "#414", (void *)tt_shlwapi_ord_stub }, { "#415", (void *)tt_shlwapi_ord_stub }, { "#416", (void *)tt_shlwapi_ord_zero5 },
@@ -442,7 +508,7 @@ TT_EXPORTS("shlwapi", shlwapi_misc,
     { "#454", (void *)tt_shlwapi_ord_stub }, { "#465", (void *)tt_shlwapi_ord_stub }, { "#466", (void *)tt_shlwapi_ord_stub },
     { "#468", (void *)tt_shlwapi_ord_stub }, { "#469", (void *)tt_shlwapi_ord_stub }, { "#470", (void *)tt_shlwapi_ord_stub },
     { "#472", (void *)tt_shlwapi_ord_stub }, { "#473", (void *)tt_shlwapi_ord_stub }, { "#474", (void *)tt_shlwapi_ord_stub },
-    { "#475", (void *)tt_shlwapi_ord_zero2 }, { "#480", (void *)tt_shlwapi_ord_zero4 }, { "#482", (void *)tt_shlwapi_ord_stub },
+    { "#475", (void *)tt_GetShellSecurityDescriptor }, { "#480", (void *)tt_shlwapi_ord_zero4 }, { "#482", (void *)tt_shlwapi_ord_stub },
     { "#483", (void *)tt_shlwapi_ord_stub }, { "#485", (void *)tt_shlwapi_ord_stub }, { "#486", (void *)tt_shlwapi_ord_stub },
     { "#488", (void *)tt_shlwapi_ord_stub }, { "#492", (void *)tt_shlwapi_ord_stub }, { "#493", (void *)tt_shlwapi_ord_stub },
     { "#494", (void *)tt_shlwapi_ord_stub }, { "#495", (void *)tt_shlwapi_ord_stub }, { "#497", (void *)tt_shlwapi_ord_stub },

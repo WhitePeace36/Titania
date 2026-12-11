@@ -7148,7 +7148,7 @@ class NewMenuImpl final : public IShellExtInit_p2 {
                 if (dm) dm(sub);
                 return E_FAIL;
             }
-            return (HRESULT)2;
+            return (HRESULT)0x40;
         }
         HRESULT WINAPI InvokeCommand(const void *pici) override
         {

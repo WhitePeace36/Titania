@@ -254,7 +254,14 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     if (!b && m != WM_NCCREATE_) return def(h, m, wp, lp);
     int t = btype(h);
     switch (m) {
-    case WM_NCCREATE_: attach<button>(h); return def(h, m, wp, lp);
+    case WM_NCCREATE_: {
+        if (button *nb = attach<button>(h)) {
+            nb->split_glyph = (HANDLE)(uintptr_t)0x36;
+            nb->split_style = 2 /* BCSS_STRETCH */;
+            nb->split_size = { sys_metric(72 /* SM_CYMENUCHECK */), 0 };
+        }
+        return def(h, m, wp, lp);
+    }
     case WM_NCDESTROY_: detach<button>(h); return def(h, m, wp, lp);
     case WM_GETDLGCODE_:
         if (t == BS_SPLITBUTTON) return DLGC_BUTTON | DLGC_UNDEFPUSHBUTTON | DLGC_WANTARROWS;
@@ -314,6 +321,7 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     case WM_KEYDOWN_:
         if (wp == 0x20 /* VK_SPACE */ && !(lp & 0x40000000) && t != BS_GROUPBOX) { b->key = true; b->state |= BST_PUSHED; invalidate(h); }
+        else if (wp == 0x28 /* VK_DOWN */ && (t == BS_SPLITBUTTON || t == BS_DEFSPLITBUTTON)) send(h, 0x1606 /* BCM_SETDROPDOWNSTATE */, TRUE, 0);
         return 0;
     case WM_KEYUP_:
         if (wp == 0x20 && b->key) { b->key = false; b->state &= ~BST_PUSHED; invalidate(h); button_click(h); }
@@ -406,7 +414,7 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             else if (b->iml_align == 4) { cx = std::max<int64_t>(text_w, img_w); cy = std::max<int64_t>(text_h, img_h); }
             else { cx = (int64_t)text_w + img_w; cy = std::max<int64_t>(text_h, img_h); }
         } else if (img_w > 0 || img_h > 0) {
-            bool stacked = ((st & BS_CENTER) == BS_CENTER) && ((st & BS_VCENTER) != 0) && ((st & BS_VCENTER) != BS_VCENTER);
+            bool stacked = ((st & BS_CENTER) == 0 || (st & BS_CENTER) == BS_CENTER) && ((st & BS_VCENTER) != 0) && ((st & BS_VCENTER) != BS_VCENTER);
             if (stacked) { cx = std::max<int64_t>(text_w, img_w); cy = (int64_t)text_h + img_h; }
             else { cx = (int64_t)text_w + img_w; cy = std::max<int64_t>(text_h, img_h); }
         }
@@ -448,13 +456,46 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         memcpy((void *)lp, &b->text_margin, sizeof(RECT));
         return TRUE;
     }
+    case 0x1606: {                                                                             /* BCM_SETDROPDOWNSTATE */
+        if (wp) b->state |= 0x0400 /* BST_DROPDOWNPUSHED */;
+        else b->state &= ~0x0400u;
+        invalidate(h);
+        if (wp) {
+            if (HWND par = parent_of(h)) {
+                struct { HWND hwndFrom; UINT_PTR idFrom; UINT code; RECT rcButton; } nm = {};
+                nm.hwndFrom = h; nm.idFrom = id_of(h); nm.code = (UINT)-1248 /* BCN_DROPDOWN */;
+                client(h, &nm.rcButton);
+                send(par, 0x004E /* WM_NOTIFY */, nm.idFrom, (LPARAM)&nm);
+            }
+        }
+        return TRUE;
+    }
     case 0x1607: {                                                                             /* BCM_SETSPLITINFO */
-        if (!lp || !tt_mem_readable((const void *)lp, sizeof(BUTTON_SPLITINFO_))) return FALSE;
+        if (!lp) return TRUE;
+        if (!tt_mem_readable((const void *)lp, sizeof(BUTTON_SPLITINFO_))) return FALSE;
         BUTTON_SPLITINFO_ si = {};
         memcpy(&si, (const void *)lp, sizeof si);
-        if (si.mask & 3u) b->split_glyph = si.himlGlyph;
-        if (si.mask & 4u) b->split_style = si.uSplitStyle;
-        if (si.mask & 8u) b->split_size = si.size;
+        if (si.mask & 4u /* BCSIF_STYLE */) b->split_style = si.uSplitStyle;
+        if (si.mask & 1u /* BCSIF_GLYPH */) {
+            b->split_glyph = si.himlGlyph;
+            if (!(si.mask & 4u)) b->split_style &= ~8u /* BCSS_IMAGE */;
+        } else if (si.mask & 2u /* BCSIF_IMAGE */) {
+            b->split_glyph = si.himlGlyph;
+            if (!(si.mask & 4u)) b->split_style |= 8u /* BCSS_IMAGE */;
+        }
+        int border_w = sys_metric(45 /* SM_CXEDGE */) * 2;
+        int def_cx = sys_metric(72 /* SM_CYMENUCHECK */);
+        if (b->split_style & 8u /* BCSS_IMAGE */) {
+            FN("comctl32", BOOL (WINAPI *)(HANDLE, int *, int *), ImageList_GetIconSize);
+            int iw = 0, ih = 0;
+            def_cx = (b->split_glyph && ImageList_GetIconSize_ && ImageList_GetIconSize_(b->split_glyph, &iw, &ih)) ? (iw + border_w) : border_w;
+        }
+        if (si.mask & 8u /* BCSIF_SIZE */) {
+            b->split_size.cx = si.size.cx > 0 ? si.size.cx : def_cx;
+            b->split_size.cy = si.size.cy;
+        } else if (si.mask & 7u) {
+            b->split_size = { def_cx, 0 };
+        }
         b->split_mask |= si.mask;
         invalidate(h);
         return TRUE;
@@ -480,7 +521,7 @@ enum { SS_LEFT, SS_CENTER, SS_RIGHT, SS_ICON, SS_BLACKRECT, SS_GRAYRECT, SS_WHIT
        SS_TYPEMASK = 0x1F };
 constexpr DWORD SS_NOPREFIX = 0x80, SS_NOTIFY = 0x100, SS_CENTERIMAGE = 0x200, SS_SUNKEN = 0x1000, SS_ELLIPSISMASK = 0xC000;
 
-struct stat_ : ctl_base { HANDLE font = nullptr, icon = nullptr, bitmap = nullptr; bool bitmap_owned = false; };
+struct stat_ : ctl_base { HANDLE font = nullptr, icon = nullptr, bitmap = nullptr, emf = nullptr; bool bitmap_owned = false; };
 
 /* Windows/comctl32 Static SS_BITMAP: if a 32bpp bitmap has any non-zero alpha byte, create a
  * premultiplied 32bpp DIB section (bmBits != NULL, rounded (c * a + 127) / 255). Otherwise keep
@@ -677,6 +718,18 @@ LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_NCHITTEST_: return (style_of(h) & SS_NOTIFY) ? HTCLIENT : HTTRANSPARENT;
     case WM_ERASEBKGND_: return 1;
     case WM_PAINT_: static_paint(h, s); return 0;
+    case 0x0085 /* WM_NCPAINT */: {
+        LRESULT r = def(h, m, wp, lp);
+        if ((t == SS_ETCHEDHORZ || t == SS_ETCHEDVERT) && !s->dead) {
+            FN("user32", HDC (WINAPI *)(HWND), GetWindowDC);
+            FN("user32", int (WINAPI *)(HWND, HDC), ReleaseDC);
+            if (HDC dc = GetWindowDC_ ? GetWindowDC_(h) : nullptr) {
+                ctl_brush(h, dc, WM_CTLCOLORSTATIC_, COLOR_BTNFACE);
+                if (ReleaseDC_) ReleaseDC_(h, dc);
+            }
+        }
+        return r;
+    }
     case WM_ENABLE_:
         invalidate(h);
         if (style_of(h) & SS_NOTIFY) notify(h, wp ? 2 /* STN_ENABLE */ : 3 /* STN_DISABLE */);
@@ -686,7 +739,17 @@ LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case WM_GETFONT_: return (LRESULT)s->font;
     case WM_LBUTTONDOWN_: if (style_of(h) & SS_NOTIFY) notify(h, 0 /* STN_CLICKED */); return 0;
     case WM_LBUTTONDBLCLK_: if (style_of(h) & SS_NOTIFY) notify(h, 1 /* STN_DBLCLK */); return 0;
-    case 0x0170: { if (t != SS_ICON) return 0; HANDLE o = s->icon; s->icon = (HANDLE)wp; invalidate(h); return (LRESULT)o; }   /* STM_SETICON */
+    case 0x0170: {                                                                                                            /* STM_SETICON */
+        if (t != SS_ICON) return 0;
+        HANDLE o = s->icon; s->icon = (HANDLE)wp;
+        invalidate(h);
+        if (style_of(h) & 0x10000000u /* WS_VISIBLE */) {
+            FN("user32", HDC (WINAPI *)(HWND), GetDC);
+            FN("user32", int (WINAPI *)(HWND, HDC), ReleaseDC);
+            if (HDC dc = GetDC_ ? GetDC_(h) : nullptr) { ctl_brush(h, dc, WM_CTLCOLORSTATIC_, COLOR_BTNFACE); if (ReleaseDC_) ReleaseDC_(h, dc); }
+        }
+        return (LRESULT)o;
+    }
     case 0x0171: return t == SS_ICON ? (LRESULT)s->icon : 0;                                                                  /* STM_GETICON */
     case 0x0172: {                                                                                                            /* STM_SETIMAGE */
         HANDLE o;
@@ -699,13 +762,20 @@ LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             }
         }
         else if ((wp == 1 || wp == 2) && t == SS_ICON) { o = s->icon; s->icon = (HANDLE)lp; }
+        else if (wp == 3 /* IMAGE_ENHMETAFILE */ && t == SS_ENHMETAFILE) { o = s->emf; s->emf = (HANDLE)lp; }
         else return 0;
         invalidate(h);
+        if (style_of(h) & 0x10000000u /* WS_VISIBLE */) {
+            FN("user32", HDC (WINAPI *)(HWND), GetDC);
+            FN("user32", int (WINAPI *)(HWND, HDC), ReleaseDC);
+            if (HDC dc = GetDC_ ? GetDC_(h) : nullptr) { ctl_brush(h, dc, WM_CTLCOLORSTATIC_, COLOR_BTNFACE); if (ReleaseDC_) ReleaseDC_(h, dc); }
+        }
         return (LRESULT)o;
     }
     case 0x0173:                                                                                                              /* STM_GETIMAGE */
         if (wp == 0 && t == SS_BITMAP) return (LRESULT)s->bitmap;
         if ((wp == 1 || wp == 2) && t == SS_ICON) return (LRESULT)s->icon;
+        if (wp == 3 && t == SS_ENHMETAFILE) return (LRESULT)s->emf;
         return 0;
     }
     return def(h, m, wp, lp);

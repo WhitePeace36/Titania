@@ -86,7 +86,10 @@ struct FileStream final : IStream_ {
     }
     HRESULT WINAPI SetSize(uint64_t n) override
     {
-        if (!writable()) return STG_E_ACCESSDENIED_;
+        if (!writable()) {
+            K32(SetFilePointerEx, BOOL, HANDLE, int64_t, int64_t *, DWORD)(h, (int64_t)n, nullptr, 0);
+            return S_OK;
+        }
         int64_t cur = 0;
         K32(SetFilePointerEx, BOOL, HANDLE, int64_t, int64_t *, DWORD)(h, 0, &cur, 1);
         bool ok = K32(SetFilePointerEx, BOOL, HANDLE, int64_t, int64_t *, DWORD)(h, (int64_t)n, nullptr, 0) && K32(SetEndOfFile, BOOL, HANDLE)(h);

@@ -2470,8 +2470,18 @@ static WINAPI HRESULT tt_CreateStorageItemFromShellItem_FullTrustCaller_UseImpli
     return tt_CreateStorageItemFromShellItem_FullTrustCaller(psi, 0, riid, ppv);
 }
 
+static WINAPI BOOL tt_StrRetToStrN(WCHAR *dst, DWORD cch, STRRET_s32 *sr, const void *pidl)
+{
+    if (!dst || !sr) return FALSE;
+    if (!cch) return TRUE;
+    if (sr->uType > 2) { *dst = 0; return TRUE; }
+    auto s2b = TT_BUILTIN_FN("shlwapi", StrRetToBufW, HRESULT, STRRET_s32 *, const void *, WCHAR *, UINT);
+    return s2b && s2b(sr, pidl, dst, (UINT)cch) == S_OK;
+}
+
 TT_EXPORTS("shell32", shell32_pidl,
     TT_X(SHAlloc), TT_X(SHFree), TT_X(ILIsEqual), TT_X(SHParseDisplayName), TT_X(SHGetSpecialFolderLocation),
+    TT_X(StrRetToStrN),
     TT_X(SHCreateItemFromParsingName), TT_X(SHCreateItemFromIDList), TT_X(SHGetIDListFromObject),
     TT_X(ILAppendID), TT_X(ILCloneFirst), TT_X(ILCombine), TT_X(ILCreateFromPath),
     TT_X(ILFindChild), TT_X(ILGetNext), TT_X(ILIsParent), TT_X(ILRemoveLastID), TT_X(ILSaveToStream), TT_X(ILLoadFromStream), TT_X(ILLoadFromStreamEx),

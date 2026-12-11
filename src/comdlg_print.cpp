@@ -743,10 +743,12 @@ HRESULT print_dlg_ex(PRINTDLGEX_ *pd, bool wide)
     if (!pd || pd->lStructSize != sizeof(PRINTDLGEX_)) return E_INVALIDARG_;
     DWORD f = pd->Flags;
     UI("user32", IsWindow, BOOL (WINAPI *)(HWND));
+    UI("user32", GetDesktopWindow, HWND (WINAPI *)(void));
+    auto owner_valid = [&](HWND h) { return IsWindow_(h) || (GetDesktopWindow_ && h == GetDesktopWindow_()); };
     if (f & PD_RETURNDEFAULT) {
         if (pd->hDevMode || pd->hDevNames) { tt_comdlg_set_error(PDERR_RETDEFFAILURE); return E_INVALIDARG_; }
         if (pd->hwndOwner) {
-            if (!IsWindow_(pd->hwndOwner)) return E_HANDLE_;
+            if (!owner_valid(pd->hwndOwner)) return E_HANDLE_;
             if (pd->nStartPage != 0xFFFFFFFFu /* START_PAGE_GENERAL */ && pd->nStartPage >= pd->nPropertyPages)
                 return E_INVALIDARG_;
             if (!(f & PD_NOPAGENUMS) && (pd->nPageRanges > pd->nMaxPageRanges || !pd->nMaxPageRanges || !pd->lpPageRanges))
@@ -758,7 +760,7 @@ HRESULT print_dlg_ex(PRINTDLGEX_ *pd, bool wide)
         if (f & (PD_RETURNDC | PD_RETURNIC)) pd->hDC = choice_dc(c, !(f & PD_RETURNDC));
         return S_OK;
     }
-    if (!pd->hwndOwner || !IsWindow_(pd->hwndOwner)) return E_HANDLE_;
+    if (!pd->hwndOwner || !owner_valid(pd->hwndOwner)) return E_HANDLE_;
     if (pd->nStartPage != 0xFFFFFFFFu /* START_PAGE_GENERAL */ && pd->nStartPage >= pd->nPropertyPages) return E_INVALIDARG_;
     if (!(f & PD_NOPAGENUMS) && (pd->nPageRanges > pd->nMaxPageRanges || (pd->nMaxPageRanges && !pd->lpPageRanges) || !pd->nMaxPageRanges)) return E_INVALIDARG_;
     if (pd->lpCallback || pd->nPropertyPages || f & (PD_ENABLEPRINTTEMPLATE | PD_ENABLEPRINTTEMPLATEHANDLE))

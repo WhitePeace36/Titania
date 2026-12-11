@@ -716,8 +716,26 @@ bool set_state(listview *v, int i, UINT st, UINT mask, POINT pt = { 0, 0 })
     if (!v->dead) redraw(v);
     return true;
 }
+void od_deselect_all(listview *v)
+{
+    bool any = false;
+    int n = count(v);
+    for (int k = 0; k < n; k++) {
+        if (state_ref(v, k) & LVIS_SELECTED) { state_ref(v, k) &= ~LVIS_SELECTED; any = true; }
+    }
+    if (!any) return;
+    NMLISTVIEW_ nm = {};
+    nm.iItem = -1; nm.uNewState = 0; nm.uOldState = LVIS_SELECTED; nm.uChanged = LVIF_STATE;
+    lv_notify(v, &nm.hdr, LVN_ITEMCHANGED);
+}
 void select_only(listview *v, int i)
 {
+    if (owner_data(v)) {
+        od_deselect_all(v);
+        if (v->dead) return;
+        if (valid(v, i)) set_state(v, i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        return;
+    }
     for (int k = 0; k < count(v); k++) {
         if (k != i && (state_ref(v, k) & LVIS_SELECTED)) { set_state(v, k, 0, LVIS_SELECTED); if (v->dead) return; }
     }
@@ -726,6 +744,19 @@ void select_only(listview *v, int i)
 void select_range(listview *v, int a, int b)
 {
     if (a > b) std::swap(a, b);
+    if (owner_data(v)) {
+        int n = count(v);
+        a = std::max(0, a); b = std::min(n - 1, b);
+        od_deselect_all(v);
+        if (v->dead || a > b) return;
+        if (a == b) { set_state(v, a, LVIS_SELECTED, LVIS_SELECTED); return; }
+        for (int k = a; k <= b; k++) state_ref(v, k) |= LVIS_SELECTED;
+        struct { NMHDR_ hdr; int iFrom, iTo; UINT uNewState, uOldState; } od = {};
+        od.iFrom = a; od.iTo = b; od.uNewState = LVIS_SELECTED; od.uOldState = 0;
+        lv_notify(v, &od.hdr, (UINT)-115 /* LVN_ODSTATECHANGED */);
+        if (!v->dead) redraw(v);
+        return;
+    }
     for (int k = 0; k < count(v); k++) { set_state(v, k, k >= a && k <= b ? LVIS_SELECTED : 0, LVIS_SELECTED); if (v->dead) return; }
 }
 int selected_count(listview *v) { int n = 0; for (int k = 0; k < count(v); k++) if (state_ref(v, k) & LVIS_SELECTED) n++; return n; }
@@ -1156,7 +1187,8 @@ void paint(listview *v, HDC dc)
         for (int i = first; i < last; i++) {
             if (v->dead || !valid(v, i)) break;
             RECT b = bounds(v, i);
-            if (b.bottom <= c.top || b.top >= c.bottom || b.right <= c.left || b.left >= c.right) continue;
+            if (b.bottom <= c.top || b.top >= c.bottom) continue;
+            if ((b.right > b.left) && (b.right <= c.left || b.left >= c.right)) continue;
             paint_item(v, dc, i, (r & 0x20 /* CDRF_NOTIFYITEMDRAW */) != 0);
             if (v->dead) break;
         }

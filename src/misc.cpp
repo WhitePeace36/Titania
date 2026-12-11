@@ -1402,7 +1402,13 @@ static WINAPI LONG tt_DwmGetWindowAttribute(HWND h, DWORD a, void *v, DWORD n)
 {
     if (!v) return E_INVALIDARG;
     tt_window *w = tt_window_get(h);
-    if (a == 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */ && w && n >= 16) { memcpy(v, &w->rect, 16); return S_OK; }
+    if (!w) return (LONG)0x80070006;   /* E_HANDLE */
+    if (a == 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */) {
+        if (w->style & 0x40000000u /* WS_CHILD */) return (LONG)0x80070006;   /* E_HANDLE */
+        if (n < 16) return (LONG)0x8007007A;   /* E_NOT_SUFFICIENT_BUFFER */
+        memcpy(v, &w->rect, 16);
+        return S_OK;
+    }
     if (n >= 4) memset(v, 0, n);
     return S_OK;
 }

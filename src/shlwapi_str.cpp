@@ -518,16 +518,30 @@ static WINAPI HRESULT tt_StrRetToBSTR(STRRET_ *sr, const void *pidl, WCHAR **out
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 
-/* SHAnsiToAnsi / SHUnicodeToUnicode: StrCpyN, returning the characters written with the NUL */
-static WINAPI DWORD tt_SHAnsiToAnsi(const char *s, char *d, int n) { if (!d || n <= 0) return 0; return (DWORD)(cpyn(d, s, n) - d + 1); }
-static WINAPI DWORD tt_SHUnicodeToUnicode(const WCHAR *s, WCHAR *d, int n) { if (!d || n <= 0) return 0; return (DWORD)(cpyn(d, s, n) - d + 1); }
+/* SHAnsiToAnsi / SHUnicodeToUnicode: StrCpyN, returning chars written with NUL, or 0 on truncation */
+static WINAPI DWORD tt_SHAnsiToAnsi(const char *s, char *d, int n)
+{
+    if (!d || n <= 0) return 0;
+    if (!s) { *d = 0; return 1; }
+    size_t len = slen(s);
+    cpyn(d, s, n);
+    return len >= (size_t)n ? 0 : (DWORD)(len + 1);
+}
+static WINAPI DWORD tt_SHUnicodeToUnicode(const WCHAR *s, WCHAR *d, int n)
+{
+    if (!d || n <= 0) return 0;
+    if (!s) { *d = 0; return 1; }
+    size_t len = slen(s);
+    cpyn(d, s, n);
+    return len >= (size_t)n ? 0 : (DWORD)(len + 1);
+}
 /* SHAnsiToUnicode(CP) / SHUnicodeToAnsi(CP): converted and cut to the buffer at a character
  * boundary; the characters written with the NUL */
 static WINAPI int tt_SHAnsiToUnicodeCP(UINT cp, const char *s, WCHAR *d, int n)
 {
     if (!d || n <= 0) return 0;
     *d = 0;
-    if (!s) return 0;
+    if (!s) return 1;
     auto mb2wc = SHL_API("kernel32", MultiByteToWideChar, int, UINT, DWORD, const char *, int, WCHAR *, int);
     int r = mb2wc(cp, 0, s, -1, d, n);
     if (r) return r;
@@ -545,7 +559,7 @@ static WINAPI int tt_SHUnicodeToAnsiCP(UINT cp, const WCHAR *s, char *d, int n)
 {
     if (!d || n <= 0) return 0;
     *d = 0;
-    if (!s) return 0;
+    if (!s) return 1;
     auto wc2mb = SHL_API("kernel32", WideCharToMultiByte, int, UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
     int r = wc2mb(cp, 0, s, -1, d, n, nullptr, nullptr);
     if (r) return r;
