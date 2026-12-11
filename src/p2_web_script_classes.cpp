@@ -5294,10 +5294,23 @@ static inline bool double_fits_i4(double v)
     return v >= (double)INT32_MIN && v <= (double)INT32_MAX && v == (double)(LONG)v;
 }
 static thread_local int g_script_call_depth = 0;
+static thread_local int g_script_enter_depth = 0;
 struct ScriptDepthGuard {
     bool ok;
     ScriptDepthGuard() : ok(g_script_call_depth < 64) { if (ok) g_script_call_depth++; }
     ~ScriptDepthGuard() { if (ok) g_script_call_depth--; }
+};
+struct ScriptEnterGuard {
+    IActiveScriptSite_ *site;
+    bool entered;
+    explicit ScriptEnterGuard(IActiveScriptSite_ *s) : site(s), entered(g_script_enter_depth == 0) {
+        g_script_enter_depth++;
+        if (entered && site) site->OnEnterScript();
+    }
+    ~ScriptEnterGuard() {
+        if (entered && site) site->OnLeaveScript();
+        g_script_enter_depth--;
+    }
 };
 
 static inline std::u16string script_ascii_lower(const std::u16string &s)
@@ -6710,8 +6723,7 @@ public:
             site_ref = state_->site;
             pthread_mutex_unlock(&state_->mu);
         }
-        bool entered_script = (g_script_call_depth == 1);
-        if (entered_script && site_ref) site_ref->ptr->OnEnterScript();
+        ScriptEnterGuard eg(site_ref ? site_ref->ptr : nullptr);
         HRESULT hr = S_OK;
         if (!body.empty()) {
             auto *frame = new (std::nothrow) ScriptDispatchObj(state_, u"CallFrame");
@@ -6767,7 +6779,6 @@ public:
                 frame->Release();
             }
         }
-        if (entered_script && site_ref) site_ref->ptr->OnLeaveScript();
         return hr;
     }
 
@@ -9191,17 +9202,26 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         if (this_val) script_to_number(*this_val, &d, false);
         if (bid == JSB_NUM_VALUEOF) { if (out) script_set_number(out, d); return S_OK; }
         if (bid == JSB_NUM_TOFIXED) {
-            int dig = (!args.empty() && args[0].vt != VT_EMPTY) ? script_to_int32(arg_num(0, 0.0)) : 0;
-            if (dig < 0 || dig > 20) return (HRESULT)0x800A13A2u; /* RangeError */
+            double dv = (!args.empty() && args[0].vt != VT_EMPTY) ? arg_num(0, 0.0) : 0.0;
+            if (std::isnan(dv)) dv = 0.0;
+            else dv = std::trunc(dv);
+            if (!std::isfinite(dv) || dv < 0.0 || dv > 20.0) return (HRESULT)0x800A13A2u; /* RangeError */
+            int dig = (int)dv;
             if (!out) return S_OK;
-            if (!std::isfinite(d)) { VARIANT nv; script_set_number(&nv, d); out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false)); return S_OK; }
+            if (!std::isfinite(d) || fabs(d) >= 1e21) { VARIANT nv; script_set_number(&nv, d); out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false)); return S_OK; }
             char buf[128]; snprintf(buf, sizeof buf, "%.*f", dig, d);
             out->vt = VT_BSTR; out->bstrVal = alloc_bstr(ascii_to_u16(buf));
             return S_OK;
         }
         if (bid == JSB_NUM_TOEXPONENTIAL) {
-            int dig = (!args.empty() && args[0].vt != VT_EMPTY) ? script_to_int32(arg_num(0, 0.0)) : -1;
-            if (dig != -1 && (dig < 0 || dig > 20)) return (HRESULT)0x800A13A2u;
+            int dig = -1;
+            if (!args.empty() && args[0].vt != VT_EMPTY) {
+                double dv = arg_num(0, 0.0);
+                if (std::isnan(dv)) dv = 0.0;
+                else dv = std::trunc(dv);
+                if (!std::isfinite(dv) || dv < 0.0 || dv > 20.0) return (HRESULT)0x800A13A2u;
+                dig = (int)dv;
+            }
             if (!out) return S_OK;
             if (!std::isfinite(d)) { VARIANT nv; script_set_number(&nv, d); out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false)); return S_OK; }
             char buf[128];
@@ -9212,8 +9232,11 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         }
         if (bid == JSB_NUM_TOPRECISION) {
             if (!args.empty() && args[0].vt != VT_EMPTY) {
-                int p = script_to_int32(arg_num(0, 0.0));
-                if (p < 1 || p > 21) return (HRESULT)0x800A13A3u; /* RangeError */
+                double dv = arg_num(0, 0.0);
+                if (!std::isfinite(dv)) return (HRESULT)0x800A13A3u;
+                dv = std::trunc(dv);
+                if (dv < 1.0 || dv > 21.0) return (HRESULT)0x800A13A3u; /* RangeError */
+                int p = (int)dv;
                 if (!out) return S_OK;
                 if (!std::isfinite(d)) { VARIANT nv; script_set_number(&nv, d); out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false)); return S_OK; }
                 char buf[128]; snprintf(buf, sizeof buf, "%.*g", p, d);
@@ -9227,13 +9250,20 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         }
         if (bid == JSB_NUM_TOLOCALESTR) {
             if (!out) return S_OK;
+            if (!std::isfinite(d) || fabs(d) >= 1e21) { VARIANT nv; script_set_number(&nv, d); out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false)); return S_OK; }
             char buf[128]; snprintf(buf, sizeof buf, "%.2f", d);
             out->vt = VT_BSTR; out->bstrVal = alloc_bstr(ascii_to_u16(buf));
             return S_OK;
         }
         if (!out) return S_OK;
-        int radix = (!args.empty() && args[0].vt != VT_EMPTY) ? script_to_int32(arg_num(0, 10.0)) : 10;
-        if (radix < 2 || radix > 36) return (HRESULT)0x800A13A5u;
+        int radix = 10;
+        if (!args.empty() && args[0].vt != VT_EMPTY) {
+            double rv = arg_num(0, 10.0);
+            if (!std::isfinite(rv)) return (HRESULT)0x800A13A5u;
+            rv = std::trunc(rv);
+            if (rv < 2.0 || rv > 36.0) return (HRESULT)0x800A13A5u;
+            radix = (int)rv;
+        }
         if (radix == 10 || !std::isfinite(d)) {
             VARIANT nv; script_set_number(&nv, d);
             out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false));
@@ -9257,13 +9287,26 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
     }
     case JSB_BOOL_TOSTRING:
     case JSB_BOOL_VALUEOF: {
-        bool is_b = (this_val && this_val->vt == VT_BOOL);
-        if (!is_b) {
+        bool is_b = false;
+        bool bv = false;
+        if (this_val && this_val->vt == VT_BOOL) {
+            is_b = true;
+            bv = (this_val->boolVal != VARIANT_FALSE);
+        } else {
             auto *sd = get_this_sd();
-            if (sd) { is_b = (sd->kind() == u"Boolean"); sd->Release(); }
+            if (sd) {
+                if (sd->kind() == u"Boolean") {
+                    is_b = true;
+                    VARIANT pv; tt_VariantInit(&pv);
+                    if (sd->get_prim(&pv)) {
+                        bv = (pv.vt == VT_BOOL && pv.boolVal != VARIANT_FALSE);
+                        tt_VariantClear(&pv);
+                    }
+                }
+                sd->Release();
+            }
         }
         if (!is_b) return (HRESULT)0x800A1392u; /* TypeError: Boolean expected */
-        bool bv = script_to_bool(*this_val, false);
         if (out) {
             if (bid == JSB_BOOL_TOSTRING) { out->vt = VT_BSTR; out->bstrVal = alloc_bstr(bv ? u"true" : u"false"); }
             else { out->vt = VT_BOOL; out->boolVal = bv ? VARIANT_TRUE : VARIANT_FALSE; }
@@ -14089,10 +14132,9 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
 
         AddRef();
         ScriptDepthGuard dg;
-        bool entered_script = (dg.ok && g_script_call_depth == 1);
-        if (entered_script && site_ref) site_ref->ptr->OnEnterScript();
         HRESULT hr = S_OK;
         if (gd && dg.ok) {
+            ScriptEnterGuard eg(site_ref ? site_ref->ptr : nullptr);
             ScriptCallerGuard caller_guard(false, nullptr);
             ScriptVbsErrorScope vbs_err_scope(rt_, true);
             hr = script_eval_block(gd->ptr, rt_, c, (flags & 0x20u /* SCRIPTTEXT_ISEXPRESSION */) != 0,
@@ -14100,7 +14142,6 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         } else if (!dg.ok) {
             hr = E_FAIL;
         }
-        if (entered_script && site_ref) site_ref->ptr->OnLeaveScript();
         Release();
         return hr;
     }
@@ -17468,17 +17509,35 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         ISAXLexicalHandler_ *lex = nullptr;
         LiveSAXLocatorObj *loc = nullptr;
         SAXAttributesObj *atts = nullptr;
+        bool use_ns = true;
         bool ns_pfx = true;
         bool prohibit_dtd = false;
         bool normalize_lb = true;
+        bool raw_utf8_input = true;
+        size_t bom_skip = 0;
         LONG *aborted = nullptr;
         HRESULT hr = S_OK;
         bool err_reported = false;
         bool dtd_rejected = false;
         xmlParserCtxtPtr ctxt = nullptr;
 
+        bool raw_utf8() const
+        {
+            if (!raw_utf8_input || !ctxt || !ctxt->input) return false;
+            if (!ctxt->encoding) return true;
+            return xmlStrcasecmp(ctxt->encoding, BAD_CAST "UTF-8") == 0 ||
+                   xmlStrcasecmp(ctxt->encoding, BAD_CAST "UTF8") == 0 ||
+                   xmlStrcasecmp(ctxt->encoding, BAD_CAST "US-ASCII") == 0 ||
+                   xmlStrcasecmp(ctxt->encoding, BAD_CAST "ASCII") == 0;
+        }
+
         void pos_at(size_t off, int32_t *out_line, int32_t *out_col)
         {
+            if (!raw_utf8()) {
+                *out_line = (ctxt && ctxt->input && ctxt->input->line > 0) ? ctxt->input->line : 1;
+                *out_col = (ctxt && ctxt->input && ctxt->input->col > 0) ? ctxt->input->col : 1;
+                return;
+            }
             if (off > bytes->size()) off = bytes->size();
             if (off < scan_off) {
                 scan_off = 0;
@@ -17508,10 +17567,10 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
 
         size_t cur_offset() const
         {
-            if (!ctxt || !ctxt->input || !ctxt->input->base || !ctxt->input->cur) return prev_end_off;
+            if (!raw_utf8() || !ctxt || !ctxt->input || !ctxt->input->base || !ctxt->input->cur) return prev_end_off;
             ptrdiff_t d = ctxt->input->cur - ctxt->input->base;
-            if (d < 0) return 0;
-            return (size_t)d > bytes->size() ? bytes->size() : (size_t)d;
+            uint64_t total = (uint64_t)bom_skip + (uint64_t)ctxt->input->consumed + (d > 0 ? (uint64_t)d : 0u);
+            return total > bytes->size() ? bytes->size() : (size_t)total;
         }
 
         void fail_parse(HRESULT fhr, const WCHAR *msg)
@@ -17542,8 +17601,16 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             int32_t sl = 1, sc = 1;
             pos_at(raw_start, &sl, &sc);
             static const WCHAR kCb[] = { 'C','a','l','l','b','a','c','k',' ','e','r','r','o','r',0 };
-            if (raw_end > bytes->size()) raw_end = bytes->size();
-            if (raw_start > raw_end) raw_start = raw_end;
+            bool can_slice = raw_utf8() && raw_end <= bytes->size() && raw_start < raw_end;
+            if (!can_slice) {
+                std::u16string txt = utf8_to_u16(std::string(reinterpret_cast<const char *>(ch_utf8), (size_t)len));
+                if (!txt.empty()) {
+                    loc->set_pos(sl, sc);
+                    HRESULT r = ch->characters(reinterpret_cast<const WCHAR *>(txt.c_str()), (int32_t)txt.size());
+                    if (r != S_OK) fail_parse(r, kCb);
+                }
+                return;
+            }
             const char *raw = bytes->data() + raw_start;
             size_t raw_len = raw_end - raw_start;
             bool has_crlf = false;
@@ -17634,12 +17701,15 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         }
         static const WCHAR kCb[] = { 'C','a','l','l','b','a','c','k',' ','e','r','r','o','r',0 };
         size_t off = ctx->cur_offset();
-        /* For self-closing tags (<a/>), libxml2 fires startElementNs before '>' */
-        if (off == 0 || (*ctx->bytes)[off - 1] != '>') {
-            size_t gt = ctx->bytes->find('>', off);
-            if (gt != std::string::npos) off = gt + 1;
+        bool self_close = false;
+        if (ctx->raw_utf8()) {
+            /* For self-closing tags (<a/>), libxml2 fires startElementNs before '>' */
+            if (off == 0 || (*ctx->bytes)[off - 1] != '>') {
+                size_t gt = ctx->bytes->find('>', off);
+                if (gt != std::string::npos) off = gt + 1;
+            }
+            self_close = (off >= 2 && (*ctx->bytes)[off - 2] == '/');
         }
-        bool self_close = (off >= 2 && (*ctx->bytes)[off - 2] == '/');
         int32_t line = 1, col = 1;
         ctx->pos_at(off, &line, &col);
         ctx->loc->set_pos(line, col);
@@ -17648,18 +17718,21 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         frame.self_close = self_close;
         frame.line = line;
         frame.col = col;
-        for (int i = 0; i < nb_namespaces; i++) {
-            std::u16string pfx = namespaces[i * 2] ? utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2])) : std::u16string();
-            std::u16string href = namespaces[i * 2 + 1] ? utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2 + 1])) : std::u16string();
-            frame.prefixes.push_back(pfx);
-            HRESULT r = ctx->ch->startPrefixMapping(reinterpret_cast<const WCHAR *>(pfx.c_str()), (int32_t)pfx.size(),
-                                                    reinterpret_cast<const WCHAR *>(href.c_str()), (int32_t)href.size());
-            if (r != S_OK) { ctx->fail_parse(r, kCb); return; }
+        if (ctx->use_ns) {
+            for (int i = 0; i < nb_namespaces; i++) {
+                std::u16string pfx = namespaces[i * 2] ? utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2])) : std::u16string();
+                std::u16string href = namespaces[i * 2 + 1] ? utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2 + 1])) : std::u16string();
+                frame.prefixes.push_back(pfx);
+                HRESULT r = ctx->ch->startPrefixMapping(reinterpret_cast<const WCHAR *>(pfx.c_str()), (int32_t)pfx.size(),
+                                                        reinterpret_cast<const WCHAR *>(href.c_str()), (int32_t)href.size());
+                if (r != S_OK) { ctx->fail_parse(r, kCb); return; }
+                if (ctx->check_abort()) return;
+            }
         }
         ctx->stack.push_back(std::move(frame));
 
         ctx->atts->clear();
-        if (ctx->ns_pfx) {
+        if (ctx->ns_pfx || !ctx->use_ns) {
             for (int i = 0; i < nb_namespaces; i++) {
                 std::u16string aq = namespaces[i * 2]
                     ? (u"xmlns:" + utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2])))
@@ -17719,12 +17792,14 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                     norm.push_back(raw_v[k]);
                 }
             }
+            if (!ctx->use_ns) { au.clear(); al.clear(); }
             ctx->atts->push_attr(std::move(au), std::move(al), std::move(aq), u"CDATA", utf8_to_u16(norm));
         }
 
-        std::u16string eu = uri ? utf8_to_u16(reinterpret_cast<const char *>(uri)) : std::u16string();
-        std::u16string el = localname ? utf8_to_u16(reinterpret_cast<const char *>(localname)) : std::u16string();
-        std::u16string eq = prefix ? (utf8_to_u16(reinterpret_cast<const char *>(prefix)) + u":" + el) : el;
+        std::u16string eu = (ctx->use_ns && uri) ? utf8_to_u16(reinterpret_cast<const char *>(uri)) : std::u16string();
+        std::u16string el_raw = localname ? utf8_to_u16(reinterpret_cast<const char *>(localname)) : std::u16string();
+        std::u16string eq = prefix ? (utf8_to_u16(reinterpret_cast<const char *>(prefix)) + u":" + el_raw) : el_raw;
+        std::u16string el = ctx->use_ns ? el_raw : std::u16string();
         HRESULT r = ctx->ch->startElement(reinterpret_cast<const WCHAR *>(eu.c_str()), (int32_t)eu.size(),
                                           reinterpret_cast<const WCHAR *>(el.c_str()), (int32_t)el.size(),
                                           reinterpret_cast<const WCHAR *>(eq.c_str()), (int32_t)eq.size(),
@@ -17746,24 +17821,31 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         size_t off = ctx->cur_offset();
         if (frame.self_close) {
             ctx->loc->set_pos(frame.line, frame.col);
-        } else {
+        } else if (ctx->raw_utf8()) {
             /* MSXML reports endElement position right after "</" */
             size_t lt = (off > 0) ? ctx->bytes->rfind("</", off - 1) : std::string::npos;
             int32_t line = 1, col = 1;
             ctx->pos_at((lt != std::string::npos) ? (lt + 2) : off, &line, &col);
             ctx->loc->set_pos(line, col);
+        } else {
+            int32_t line = 1, col = 1;
+            ctx->pos_at(off, &line, &col);
+            ctx->loc->set_pos(line, col);
         }
-        std::u16string eu = uri ? utf8_to_u16(reinterpret_cast<const char *>(uri)) : std::u16string();
-        std::u16string el = localname ? utf8_to_u16(reinterpret_cast<const char *>(localname)) : std::u16string();
-        std::u16string eq = prefix ? (utf8_to_u16(reinterpret_cast<const char *>(prefix)) + u":" + el) : el;
+        std::u16string eu = (ctx->use_ns && uri) ? utf8_to_u16(reinterpret_cast<const char *>(uri)) : std::u16string();
+        std::u16string el_raw = localname ? utf8_to_u16(reinterpret_cast<const char *>(localname)) : std::u16string();
+        std::u16string eq = prefix ? (utf8_to_u16(reinterpret_cast<const char *>(prefix)) + u":" + el_raw) : el_raw;
+        std::u16string el = ctx->use_ns ? el_raw : std::u16string();
         HRESULT r = ctx->ch->endElement(reinterpret_cast<const WCHAR *>(eu.c_str()), (int32_t)eu.size(),
                                         reinterpret_cast<const WCHAR *>(el.c_str()), (int32_t)el.size(),
                                         reinterpret_cast<const WCHAR *>(eq.c_str()), (int32_t)eq.size());
         if (r != S_OK) { ctx->fail_parse(r, kCb); return; }
+        if (ctx->check_abort()) return;
         for (size_t i = frame.prefixes.size(); i > 0; i--) {
             const std::u16string &pfx = frame.prefixes[i - 1];
             r = ctx->ch->endPrefixMapping(reinterpret_cast<const WCHAR *>(pfx.c_str()), (int32_t)pfx.size());
             if (r != S_OK) { ctx->fail_parse(r, kCb); return; }
+            if (ctx->check_abort()) return;
         }
         ctx->prev_end_off = off;
     }
@@ -17783,20 +17865,24 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         if (ctx->check_abort()) return;
         static const WCHAR kCb[] = { 'C','a','l','l','b','a','c','k',' ','e','r','r','o','r',0 };
         size_t off = ctx->cur_offset();
-        size_t cd_open = ctx->bytes->find("<![CDATA[", ctx->prev_end_off);
-        size_t data_start = (cd_open != std::string::npos && cd_open < off) ? (cd_open + 9) : ctx->prev_end_off;
-        size_t cd_close = (off >= 3) ? ctx->bytes->rfind("]]>", off - 1) : std::string::npos;
-        size_t data_end = (cd_close != std::string::npos && cd_close >= data_start) ? cd_close : off;
+        size_t data_start = ctx->prev_end_off, data_end = off;
+        if (ctx->raw_utf8()) {
+            size_t cd_open = ctx->bytes->find("<![CDATA[", ctx->prev_end_off);
+            if (cd_open != std::string::npos && cd_open < off) data_start = cd_open + 9;
+            size_t cd_close = (off >= 3) ? ctx->bytes->rfind("]]>", off - 1) : std::string::npos;
+            if (cd_close != std::string::npos && cd_close >= data_start) data_end = cd_close;
+        }
         int32_t sl = 1, sc = 1;
         ctx->pos_at(data_start, &sl, &sc);
         ctx->loc->set_pos(sl, sc);
         if (ctx->lex && probe_com_vtable(ctx->lex, 10)) {
             HRESULT r = ctx->lex->startCDATA();
             if (r != S_OK) { ctx->fail_parse(r, kCb); return; }
+            if (ctx->check_abort()) return;
         }
         if (ctx->ch && len > 0) {
             ctx->emit_chars_with_lb(data_start, data_end, val, len);
-            if (ctx->err_reported) return;
+            if (ctx->check_abort()) return;
         }
         if (ctx->lex && probe_com_vtable(ctx->lex, 10)) {
             HRESULT r = ctx->lex->endCDATA();
@@ -17816,7 +17902,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         ctx->loc->set_pos(line, col);
         std::u16string tgt = target ? utf8_to_u16(reinterpret_cast<const char *>(target)) : std::u16string();
         std::u16string dat = data ? utf8_to_u16(reinterpret_cast<const char *>(data)) : std::u16string();
-        if (!ctx->normalize_lb) {
+        if (!ctx->normalize_lb && ctx->raw_utf8()) {
             size_t pi_open = ctx->bytes->find("<?", ctx->prev_end_off);
             if (pi_open != std::string::npos && pi_open < off && off >= 2) {
                 size_t ds = pi_open + 2 + (target ? strlen(reinterpret_cast<const char *>(target)) : 0);
@@ -17922,9 +18008,19 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             ctx.lex = sax_lex ? static_cast<ISAXLexicalHandler_ *>(sax_lex->ptr) : nullptr;
             ctx.loc = loc;
             ctx.atts = atts_box->ptr;
+            ctx.use_ns = use_ns;
             ctx.ns_pfx = ns_pfx;
             ctx.prohibit_dtd = prohibit_dtd;
             ctx.normalize_lb = normalize_lb;
+            if (bytes.size() >= 3 && (unsigned char)bytes[0] == 0xEF &&
+                (unsigned char)bytes[1] == 0xBB && (unsigned char)bytes[2] == 0xBF) {
+                ctx.bom_skip = 3;
+            } else if (bytes.size() >= 2 &&
+                       (((unsigned char)bytes[0] == 0xFF && (unsigned char)bytes[1] == 0xFE) ||
+                        ((unsigned char)bytes[0] == 0xFE && (unsigned char)bytes[1] == 0xFF) ||
+                        bytes[0] == '\0' || bytes[1] == '\0')) {
+                ctx.raw_utf8_input = false;
+            }
             ctx.aborted = &aborted_;
 
             xmlSAXHandler sax{};
@@ -17942,6 +18038,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             ctx.ctxt = ctxt;
             xmlCtxtUseOptions(ctxt, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
             int rc = xmlParseChunk(ctxt, bytes.data(), (int)bytes.size(), 1);
+            ctx.check_abort();
             bool ok = (rc == 0 && ctxt->wellFormed && !ctx.err_reported);
             if (!ctx.err_reported && !ok) {
                 int32_t el = ctxt->input ? ctxt->input->line : 1;

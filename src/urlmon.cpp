@@ -2557,16 +2557,27 @@ class UriBuilderObj final : public tt::Com<UriBuilderObj, IUriBuilder_> {
                         std::u16string raw;
                         explicit_p = false;
                         if (iuri_get_str(uri, Uri_PROPERTY_RAW_URI_, raw)) {
-                            size_t sl = raw.find(u"://");
-                            size_t a0 = (sl != std::u16string::npos) ? (sl + 3) : 0;
-                            size_t a1 = raw.find_first_of(u"/?#", a0);
-                            std::u16string auth = raw.substr(a0, a1 == std::u16string::npos ? std::u16string::npos : a1 - a0);
-                            size_t at = auth.rfind('@');
-                            std::u16string hp = (at != std::u16string::npos) ? auth.substr(at + 1) : auth;
-                            size_t rb = hp.rfind(']');
-                            size_t col = hp.rfind(':');
-                            if (col != std::u16string::npos && (rb == std::u16string::npos || col > rb))
-                                explicit_p = true;
+                            size_t a0 = 0;
+                            size_t colon = raw.find(':');
+                            if (colon != std::u16string::npos) {
+                                if (colon + 2 < raw.size() &&
+                                    (raw[colon + 1] == '/' || raw[colon + 1] == '\\') &&
+                                    (raw[colon + 2] == '/' || raw[colon + 2] == '\\')) {
+                                    a0 = colon + 3;
+                                } else {
+                                    a0 = std::u16string::npos;
+                                }
+                            }
+                            if (a0 != std::u16string::npos) {
+                                size_t a1 = raw.find_first_of(u"/?#\\", a0);
+                                std::u16string auth = raw.substr(a0, a1 == std::u16string::npos ? std::u16string::npos : a1 - a0);
+                                size_t at = auth.rfind('@');
+                                std::u16string hp = (at != std::u16string::npos) ? auth.substr(at + 1) : auth;
+                                size_t rb = hp.rfind(']');
+                                size_t col = hp.rfind(':');
+                                if (col != std::u16string::npos && (rb == std::u16string::npos || col > rb))
+                                    explicit_p = true;
+                            }
                         }
                     }
                     if (explicit_p) { f.has_port = true; f.port = p; }

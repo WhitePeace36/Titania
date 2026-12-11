@@ -2277,15 +2277,18 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
     case EM_SETPARAFORMAT_: return set_para_format(e, (const PARAFORMAT2_ *)lp);
     case EM_SETFONTSIZE_: {
         if (!(e->text_mode & TM_RICHTEXT)) return FALSE;
-        int delta = (int)(INT_PTR)wp;
+        int64_t delta = (int)(INT_PTR)wp;
         int lo = sel_lo(e), hi = std::min(sel_hi(e), len(e));
         for (int i = lo; i < hi; i++) {
             CF c = e->d.char_cf(i);
-            int pt = c.height / 20 + delta;
-            c.height = std::max(1, std::min(1638, pt)) * 20;
+            int64_t pt = (int64_t)(c.height / 20) + delta;
+            c.height = (int)(std::max<int64_t>(1, std::min<int64_t>(1638, pt)) * 20);
             e->d.cf[(size_t)i] = e->d.cf_index(c);
         }
-        if (lo == hi) { int pt = e->ins_cf.height / 20 + delta; e->ins_cf.height = std::max(1, std::min(1638, pt)) * 20; }
+        if (lo == hi) {
+            int64_t pt = (int64_t)(e->ins_cf.height / 20) + delta;
+            e->ins_cf.height = (int)(std::max<int64_t>(1, std::min<int64_t>(1638, pt)) * 20);
+        }
         doc_changed(e, false);
         return TRUE;
     }
@@ -4667,7 +4670,7 @@ HRESULT WINAPI ole_InsertObject(re_IRichEditOle *iface, void *p)
         GUID clsid_copy = reo->clsid;
         HRESULT qhr = cb->QueryInsertObject(&clsid_copy, reo->pstg, -1 /* REO_CP_SELECTION */);
         cb->Release();
-        if (qhr < 0) return qhr;
+        if (qhr != S_OK) return qhr;
         e = iface->ed;
         if (!e) return E_CO_RELEASED;
     }
