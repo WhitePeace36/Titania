@@ -466,7 +466,7 @@ static WINAPI BOOL tt_GetFileVersionInfoW(LPCWSTR file, DWORD handle, DWORD n, v
     uint16_t total = 0;
     if (n >= 2) memcpy(&total, data, 2);
     if (total > copied) { total = (uint16_t)copied; memcpy(data, &total, 2); }
-    if (n < raw + 4) return TRUE;
+    if (n < raw * 2 + 4) return TRUE;
     memcpy((uint8_t *)data + raw, "FE2X", 4);
     return TRUE;
 }

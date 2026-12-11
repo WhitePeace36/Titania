@@ -1481,15 +1481,13 @@ WINAPI LONG tt_SetPerUserSecValuesW(PERUSERSECTIONW_ *pu)
                 do_rollback = true;
                 if (get_sz(nullptr, old_disp)) set_ustr(u"OldDisplayName", old_disp);
                 if (get_sz(u"Locale", old_loc)) set_ustr(u"OldLocale", old_loc);
-                if (get_sz(u"StubPath", old_stub)) {
-                    set_ustr(u"OldStubPath", old_stub);
-                    set_ustr(u"RealStubPath", old_stub);
-                }
+                if (get_sz(u"StubPath", old_stub)) set_ustr(u"OldStubPath", old_stub);
                 set_ustr(u"OldVersion", old_ver);
             }
         }
     }
     if (do_rollback) {
+        set_sz(u"RealStubPath", pu->szStub, MAX_PATH_ * 4);
         set_ustr(u"StubPath", ustr(u"rundll32.exe advpack.dll,UserInstStubWrapper ") + guid);
     } else {
         set_sz(u"StubPath", pu->szStub, MAX_PATH_ * 4);

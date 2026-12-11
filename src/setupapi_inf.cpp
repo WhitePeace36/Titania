@@ -1018,13 +1018,21 @@ WINAPI BOOL tt_SetupEnumInfSectionsW(void *h, UINT index, WCHAR *buf, DWORD size
 {
     ustr n;
     if (!enum_sections(h, index, n)) return FALSE;
-    if (need) *need = (DWORD)n.size() + 1;
+    if (need) {
+        if (!tt_mem_writable(need, sizeof(DWORD))) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
+        *need = (DWORD)n.size() + 1;
+    }
     if (!buf) {
         if (size > 0) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
         if (!need) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     } else {
         if (size <= n.size()) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
-        memcpy(buf, n.c_str(), (n.size() + 1) * 2);
+        size_t bytes = 0;
+        if (!tt::checked_mul(n.size() + 1, sizeof(WCHAR), &bytes) || !tt_mem_writable(buf, bytes)) {
+            set_error(ERR_INVALID_USER_BUFFER);
+            return FALSE;
+        }
+        memcpy(buf, n.c_str(), bytes);
     }
     set_error(0);
     return TRUE;
@@ -1034,12 +1042,16 @@ WINAPI BOOL tt_SetupEnumInfSectionsA(void *h, UINT index, char *buf, DWORD size,
     ustr n;
     if (!enum_sections(h, index, n)) return FALSE;
     std::string a = u16_to_ansi(n);
-    if (need) *need = (DWORD)a.size() + 1;
+    if (need) {
+        if (!tt_mem_writable(need, sizeof(DWORD))) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
+        *need = (DWORD)a.size() + 1;
+    }
     if (!buf) {
         if (size > 0) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
         if (!need) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     } else {
         if (size <= a.size()) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(buf, a.size() + 1)) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
         memcpy(buf, a.c_str(), a.size() + 1);
     }
     set_error(0);

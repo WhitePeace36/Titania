@@ -39,21 +39,9 @@ L1(int, _iswdigit_l, iswdigit, int (CDECL *)(WCHAR), WCHAR) L1(int, _iswlower_l,
 L1(int, _iswprint_l, iswprint, int (CDECL *)(WCHAR), WCHAR) L1(int, _iswpunct_l, iswpunct, int (CDECL *)(WCHAR), WCHAR)
 L1(int, _iswspace_l, iswspace, int (CDECL *)(WCHAR), WCHAR) L1(int, _iswupper_l, iswupper, int (CDECL *)(WCHAR), WCHAR)
 L1(int, _iswxdigit_l, iswxdigit, int (CDECL *)(WCHAR), WCHAR)
-static inline int crt_case_compat_l(void *loc, const unsigned char *map, int c)
-{
-    if (__builtin_expect((unsigned)c < 256u, 1)) return map[c];
-    if (c >= -128 && c < -1) {
-        unsigned cp = crt_ctype_cp(loc);
-        if (cp != 0 && cp != 65001) {
-            errno = 42 /* EILSEQ */;
-            if (cp == 932 || cp == 936 || cp == 949 || cp == 950) return c;
-            return map[(unsigned char)c];
-        }
-    }
-    return c;
-}
-static CDECL int tt__tolower_l(int c, void *loc) { return crt_case_compat_l(loc, crt_case_of(loc, false), c); }
-static CDECL int tt__toupper_l(int c, void *loc) { return crt_case_compat_l(loc, crt_case_of(loc, true), c); }
+namespace tt_crt { int crt_case_compat(void *loc, const unsigned char *map, int c); }
+static CDECL int tt__tolower_l(int c, void *loc) { return tt_crt::crt_case_compat(loc, crt_case_of(loc, false), c); }
+static CDECL int tt__toupper_l(int c, void *loc) { return tt_crt::crt_case_compat(loc, crt_case_of(loc, true), c); }
 static CDECL int tt_isctype(int c, int mask) { CRT(_isctype, int (CDECL *)(int, int)); return _isctype_(c, mask); }
 
 /* ================================================================== files */

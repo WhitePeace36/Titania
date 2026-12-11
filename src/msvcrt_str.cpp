@@ -120,6 +120,19 @@ static char *crt__strerror_impl(const char *prefix, bool ucrt)
 static CDECL char *tt__strerror(const char *s) { return crt__strerror_impl(s, false); }
 static CDECL char *ucrt__strerror(const char *s) { return crt__strerror_impl(s, true); }
 
+int tt_crt::crt_case_compat(void *loc, const unsigned char *map, int c)
+{
+    if (__builtin_expect((unsigned)c < 256u, 1)) return map[c];
+    if (c >= -128 && c < -1) {
+        unsigned cp = crt_ctype_cp(loc);
+        if (cp != 0 && cp != 65001) {
+            errno = 42 /* EILSEQ */;
+            if (crt_pctype_of(loc)[(unsigned char)c] & 0x8000 /* _LEADBYTE */) return c;
+            return map[(unsigned char)c];
+        }
+    }
+    return c;
+}
 static CDECL int tt_tolower(int c) { return crt_case_compat(nullptr, crt_lower_cur(), c); }
 static CDECL int tt_toupper(int c) { return crt_case_compat(nullptr, crt_upper_cur(), c); }
 static CDECL int tt__tolower(int c) { return c - 'A' + 'a'; }

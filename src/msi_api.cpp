@@ -564,6 +564,27 @@ static UINT suminfo_type(UINT pid)
     }
 }
 
+static pthread_mutex_t si_base_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<const SummaryInfo *, size_t> si_base_props;
+
+static std::shared_ptr<SummaryInfo> make_tracked_suminfo(const SummaryInfo &src)
+{
+    size_t base = src.props.size();
+    SummaryInfo *raw = new (std::nothrow) SummaryInfo(src);
+    if (!raw) return nullptr;
+    {
+        tt::ScopedLock l(si_base_mu);
+        si_base_props[raw] = base;
+    }
+    return std::shared_ptr<SummaryInfo>(raw, [](SummaryInfo *p) {
+        {
+            tt::ScopedLock l(si_base_mu);
+            si_base_props.erase(p);
+        }
+        delete p;
+    });
+}
+
 static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
 {
     if (!ph) return ERROR_INVALID_PARAMETER;
@@ -577,14 +598,16 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
         tt::ScopedLock l(db->lock);
         if (!db->suminfo) db->suminfo = std::make_shared<SummaryInfo>();
         s->db = db;
-        s->si = updates ? std::make_shared<SummaryInfo>(*db->suminfo) : db->suminfo;
+        s->si = updates ? make_tracked_suminfo(*db->suminfo) : db->suminfo;
+        if (!s->si) return 14 /* ERROR_OUTOFMEMORY */;
     } else {
         if (path.empty()) return 1619 /* ERROR_INSTALL_PACKAGE_OPEN_FAILED */;
         Ptr<Database> db(new Database());
         UINT r = db->open(path, updates ? 1 : 0, ustr());
         if (r) return r;
         s->db = db;
-        s->si = std::make_shared<SummaryInfo>(*db->suminfo);
+        s->si = make_tracked_suminfo(*db->suminfo);
+        if (!s->si) return 14 /* ERROR_OUTOFMEMORY */;
         s->path = db->unix_path;
     }
     *ph = handle_new(s.get());
@@ -648,8 +671,14 @@ static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *f
     if (want == 30 && !s) return ERROR_INVALID_PARAMETER;
     if (!si->updates) return E_FUNCTION_FAILED;
     if (!si->si->props.count(pid)) {
-        size_t base = (si->db && si->db->suminfo) ? si->db->suminfo->props.size() : 0;
-        if (si->si->props.size() >= base + si->updates) return E_FUNCTION_FAILED;
+        size_t base = 0;
+        {
+            tt::ScopedLock l(si_base_mu);
+            auto it = si_base_props.find(si->si.get());
+            if (it != si_base_props.end()) base = it->second;
+        }
+        if (si->si->props.size() >= base && si->si->props.size() - base >= (size_t)si->updates)
+            return E_FUNCTION_FAILED;
     }
     SummaryInfo::Prop p;
     p.type = want;
