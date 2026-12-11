@@ -706,7 +706,7 @@ static WINAPI HGDIOBJ tt_CreateCompatibleBitmap(HDC hdc, int w, int h)
     ensure_stock();
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hdc);
-    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    if (!dc) return nullptr;
     if (w < 0 || h < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (w == 0 || h == 0) return stock[21];
     /* a memory DC with its default bitmap is monochrome; everything else is the 32 bpp display */
@@ -849,6 +849,7 @@ static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, vo
     gdi_guard g;
     if (bits) *bits = nullptr;
     dib_info d;
+    if (!bi) return nullptr;
     if (usage > 1 || (usage == 1 && !gdi_get_dc(hdc)) || !dib_parse(bi, usage, gdi_get_dc(hdc), false, &d)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (!d.core) {
         BIH hdr;
@@ -1284,7 +1285,7 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
 }
 static WINAPI int tt_GetObjectW(HGDIOBJ h, int n, void *out) { return get_object(h, n, out, false); }
 static WINAPI int tt_GetObjectA(HGDIOBJ h, int n, void *out) { return get_object(h, n, out, true); }
-static WINAPI DWORD tt_GetObjectType(HGDIOBJ h) { gdi_guard g; gdi_obj *o = gdi_get(h); if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; } return (DWORD)o->type; }
+static WINAPI DWORD tt_GetObjectType(HGDIOBJ h) { gdi_guard g; gdi_obj *o = gdi_get(h); if (!o) { if (!h) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; } return (DWORD)o->type; }
 WINAPI BOOL tt_gdi::tt_DeleteObject(HGDIOBJ h)
 {
     gdi_guard g;

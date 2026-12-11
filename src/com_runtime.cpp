@@ -571,7 +571,7 @@ static HRESULT create_instance(const GUID &clsid, tt::IUnknown *outer, DWORD ctx
 }
 static WINAPI HRESULT tt_CoCreateInstance(const GUID *clsid, tt::IUnknown *outer, DWORD ctx, const GUID *iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out) return E_INVALIDARG;
     *out = nullptr;
     if (!clsid || !iid) return E_INVALIDARG;
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED;

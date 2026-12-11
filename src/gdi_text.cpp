@@ -750,7 +750,7 @@ void gdi_font_destroy(gdi_font *f)
 
 static WINAPI HGDIOBJ tt_CreateFontIndirectW(const LOGFONTW_ *lf)
 {
-    if (!lf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!lf) return nullptr;
     tt_builtin_lookup("gdi32", "GetStockObject");
     gdi_font *f = new (std::nothrow) gdi_font();
     if (!f) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
@@ -772,7 +772,7 @@ static LOGFONTW_ lf_from_a(const LOGFONTA_ *a)
 }
 static WINAPI HGDIOBJ tt_CreateFontIndirectA(const LOGFONTA_ *lf)
 {
-    if (!lf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!lf) return nullptr;
     LOGFONTW_ w = lf_from_a(lf);
     return tt_CreateFontIndirectW(&w);
 }
@@ -836,7 +836,7 @@ static bool dc_font(HDC h, gdi_dc **dc, gdi_font **font, gdi_face **face)
 static WINAPI BOOL tt_GetTextMetricsW(HDC h, TEXTMETRICW_ *tm)
 {
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
-    if (!tm || !dc_font(h, &dc, &font, &f)) return FALSE;
+    if (!tm || !gdi_get_dc(h) || !dc_font(h, &dc, &font, &f)) return FALSE;
     fill_metrics(dc, font, f, tm);
     return TRUE;
 }

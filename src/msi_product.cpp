@@ -1126,8 +1126,15 @@ static WINAPI UINT tt_MsiGetProductInfoExA(const char *code, const char *sid, in
 }
 static UINT enum_products(DWORD idx, ustr &out)
 {
+    static int64_t last_idx = -1;
+    int64_t prev = __atomic_load_n(&last_idx, __ATOMIC_ACQUIRE);
+    if (idx > 0 && (prev < 0 || (int64_t)idx > prev + 1)) return ERROR_INVALID_PARAMETER;
     auto all = all_products();
-    if (idx >= all.size()) return ERROR_NO_MORE_ITEMS;
+    if (idx >= all.size()) {
+        __atomic_store_n(&last_idx, -1, __ATOMIC_RELEASE);
+        return ERROR_NO_MORE_ITEMS;
+    }
+    __atomic_store_n(&last_idx, (int64_t)idx, __ATOMIC_RELEASE);
     out = all[idx].first;
     return ERROR_SUCCESS;
 }

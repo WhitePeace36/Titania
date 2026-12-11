@@ -995,7 +995,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
     switch (cls) {
     case 4: case 18: case 23: case 24: case 34: case 35: need_acc = 0x80u /* FILE_READ_ATTRIBUTES */; break;
     case 5: case 6: case 7: case 8: case 9: case 14: case 16: case 17: case 26: case 41: case 48: case 59: need_acc = 0; break;
-    default: io->Information = 0; return io->Status = ST_INVALID_INFO_CLASS;
+    default: io->Information = 0; return io->Status = TT_64 ? ST_INVALID_INFO_CLASS : ST_NOT_IMPLEMENTED;
     }
     if (!file_access_ok(h, need_acc)) return ST_ACCESS_DENIED;
     io->Information = 0;
@@ -1665,10 +1665,17 @@ static NTSTATUS_ sysinfo_handles(bool ext, void *buf, ULONG len, ULONG *ret);
 
 static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest = true)
 {
-    if (probe_guest) {
+    if (probe_guest && ret) {
         NTSTATUS pst = 0;
-        if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
-        if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
+        if (!tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
+    }
+    if (cls == 0 && len != (TT_64 ? 64u : 44u)) {
+        if (ret) { ULONG n = TT_64 ? 64u : 44u; memcpy(ret, &n, sizeof n); }
+        return ST_INFO_LENGTH_MISMATCH;
+    }
+    if (probe_guest && len) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
     }
     uint8_t *b = (uint8_t *)buf;
     auto need = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len >= n && b; };
@@ -2049,7 +2056,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     {
         ULONG expect = 0;
         switch (cls) {
-        case 0: if (len < pbi_min) expect = pbi_min; break;
+        case 0: if (len != pbi_min && len != (TT_64 ? 64u : 32u)) return ST_INFO_LENGTH_MISMATCH; break;
         case 2: if (len != 48u) expect = 48u; break;
         case 3: if (len != vmc_sz && len != vmc_ex_sz && len != vmc_ex2_sz) expect = vmc_sz; break;
         case 4: if (len != 32u) expect = 32u; break;
@@ -2068,18 +2075,18 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             return ST_INFO_LENGTH_MISMATCH;
         }
     }
+    if (probe_guest) {
+        NTSTATUS pst = 0;
+        size_t buf_align = (cls == 30 && len == sizeof(HANDLE)) ? 4u
+                         : (cls == 49 && len == sizeof(ULONG_PTR)) ? sizeof(ULONG_PTR) : 1u;
+        if (len && !tt_probe_write_aligned(buf, len, buf_align, &pst)) return (NTSTATUS_)pst;
+    }
     /* one check for every class (process_of gives the same answers): a process handle with a query right (bug: any handle was taken, a thread's and a closed one too, and a handle
      * opened with SYNCHRONIZE only could query) */
     {
         tt::Ref r;
         if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_PROCESS, r)) return st;
         if (h != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(h, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) return ST_ACCESS_DENIED;
-    }
-    if (probe_guest) {
-        NTSTATUS pst = 0;
-        size_t buf_align = (cls == 30 && len == sizeof(HANDLE)) ? 4u
-                         : (cls == 49 && len == sizeof(ULONG_PTR)) ? sizeof(ULONG_PTR) : 1u;
-        if (len && !tt_probe_write_aligned(buf, len, buf_align, &pst)) return (NTSTATUS_)pst;
     }
     uint8_t *b = (uint8_t *)buf;
     auto need = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len >= n && b; };
@@ -2644,10 +2651,17 @@ static WINAPI NTSTATUS_ tt_NtSetInformationProcess(HANDLE h, int cls, void *buf,
 }
 static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest)
 {
-    if (probe_guest) {
+    if (probe_guest && ret) {
         NTSTATUS pst = 0;
-        if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
-        if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
+        if (!tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
+    }
+    if (cls == 0 && len != (TT_64 ? 48u : 28u)) {
+        if (!TT_64 && ret) { ULONG sz = 28u; memcpy(ret, &sz, sizeof sz); }
+        return ST_INFO_LENGTH_MISMATCH;
+    }
+    if (probe_guest && len) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
     }
     tt::Ref href;
     tt_thread *t = NULL;
@@ -3212,9 +3226,9 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
     }
     switch (cls) {
     case 0: {   /* ObjectBasicInformation */
+        if (len != 56 || !b) return ST_INFO_LENGTH_MISMATCH;
         ULONG sz = 56;
         if (ret) memcpy(ret, &sz, sizeof sz);
-        if (len != 56 || !b) return ST_INFO_LENGTH_MISMATCH;
         /* GrantedAccess: a section's tracked rights, a file's from how its fd was opened (Chromium
          * checks that a "read-only" file handle cannot write) */
         ULONG granted = is_self_proc ? 0x1FFFFFu : is_ptok ? 0x000F01FFu : is_user ? user_access : handle_granted_access(h, o.get());

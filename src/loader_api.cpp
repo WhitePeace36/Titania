@@ -1535,7 +1535,7 @@ static WINAPI HANDLE tt_FindResourceExW(HMODULE h, LPCWSTR type, LPCWSTR name, W
     case (NTSTATUS)0xC0000005: err = 998 /* ERROR_NOACCESS */; break;
     case RES_NAME_NOT_FOUND: err = 1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */; break;
     case RES_LANG_NOT_FOUND: err = 1815 /* ERROR_RESOURCE_LANG_NOT_FOUND */; break;
-    case RES_DATA_NOT_FOUND: err = have ? 1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */ : 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */; break;
+    case RES_DATA_NOT_FOUND: err = 1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */; break;
     default: err = 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */; break;
     }
     if (__builtin_expect(tt_debug >= 2, 0))

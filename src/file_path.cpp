@@ -612,7 +612,7 @@ static void full_path(const char *in, char *out, size_t n)
  * by character */
 static WINAPI DWORD tt_GetFullPathNameA(LPCSTR in, DWORD n, LPSTR buf, LPSTR *file)
 {
-    if (!in || !*in) return 0;   /* buffer, file part and last error untouched */
+    if (!in || !*in) { if (in) tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
     tt::AU u(in, tt_file_cp());
     WCHAR *fpw = NULL, *w = tt_u2w(u, -1), *f = w ? full_path_w(w, &fpw) : NULL;
     free(w);
@@ -632,7 +632,7 @@ static WINAPI DWORD tt_GetFullPathNameA(LPCSTR in, DWORD n, LPSTR buf, LPSTR *fi
 /* RtlGetFullPathName_U in characters */
 static WINAPI DWORD tt_GetFullPathNameW(LPCWSTR in, DWORD n, LPWSTR buf, LPWSTR *file)
 {
-    if (!in || !*in) return 0;   /* buffer, file part and last error untouched (Windows 8 on) */
+    if (!in || !*in) { if (in) tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
     ULONG bytes = n > 0x7FFFFFFE ? 0xFFFFFFFC : n * 2;
     DWORD r = tt_rtl_full_path(in, bytes, buf, file, NULL) / 2;
     if (tt_debug > 1 && r && r < n) { char *a = tt_w2u(in, -1), *b = tt_w2u(buf, -1); TT_TRACE("GetFullPathNameW(%s, %u) -> %s\n", a, n, b); free(a); free(b); }
@@ -883,10 +883,15 @@ static __attribute__((noinline)) bool volume_root(LPCWSTR r, int *drive)
     }
     bool letter = ((p[0] | 0x20) >= 'a' && (p[0] | 0x20) <= 'z') && p[1] == ':';
     if (!letter) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
-    if (p[2] != '\\' && p[2] != '/') { tt_set_last_error(p[2] ? 144 /* ERROR_DIR_NOT_ROOT */ : 123 /* ERROR_INVALID_NAME */); return false; }
-    if (p[3]) { tt_set_last_error(144 /* ERROR_DIR_NOT_ROOT */); return false; }
     *drive = (p[0] | 0x20) - 'a';
     if (!drive_present(*drive)) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
+    if (p[2] != '\\' && p[2] != '/') { tt_set_last_error(p[2] ? 144 /* ERROR_DIR_NOT_ROOT */ : 123 /* ERROR_INVALID_NAME */); return false; }
+    if (p[3]) {
+        char *u = tt_w2u(p, -1); char *ux = tt_win_to_unix(u); free(u);
+        struct stat st; bool exists = ux && !stat(ux, &st); free(ux);
+        tt_set_last_error(exists ? 144 /* ERROR_DIR_NOT_ROOT */ : ERROR_PATH_NOT_FOUND);
+        return false;
+    }
     return true;
 }
 static __attribute__((noinline)) DWORD drive_serial(int d)

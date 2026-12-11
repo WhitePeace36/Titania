@@ -462,7 +462,7 @@ void tt_token_thread_exit(tt_thread *t) { if (t && t->imp_token) set_thread_toke
 
 static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
 {
-    if (!t) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!t) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     token *tk = process_token();
     if (p != (HANDLE)(LONG_PTR)-1) {
         tt::Ref r = tt::handle(p, TT_OBJ_PROCESS);

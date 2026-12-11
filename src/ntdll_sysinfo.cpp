@@ -705,7 +705,6 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
     /* (classes 53 and 148, the other process lists, come here: they would have to list tt_visible_processes, as class 5) */
     default:
         if (tt_debug) TT_TRACE("NtQuerySystemInformation: unsupported class %d (len %u)\n", cls, (unsigned)len);
-        if (ret) { ULONG zero = 0; memcpy(ret, &zero, sizeof zero); }
         return ST_INVALID_INFO_CLASS;
     }
 }

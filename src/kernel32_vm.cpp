@@ -1757,6 +1757,7 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
     if (addr && beyond_limit(addr, size)) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
     /* exactly one access value and allowed modifiers (bug: any value was taken, 0x12345678 too; NtAllocateVirtualMemory
      * checked, VirtualAlloc did not). Committing an existing mapped view validates against protect prots below. */
+    if ((type & (MEM_COMMIT | MEM_RESERVE)) && (prot & 0xF000u)) { *err = 50 /* ERROR_NOT_SUPPORTED */; return NULL; }
     if ((type & (MEM_COMMIT | MEM_RESERVE)) &&
         ((addr && !(type & MEM_RESERVE)) ? !tt_valid_protect_prot(prot) : !tt_valid_alloc_prot(prot))) {
         *err = (ERROR_INVALID_PARAMETER); return NULL;
@@ -1986,7 +1987,7 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
 {
     vm_change changed_;   /* (when it returns) */
     constexpr DWORD MEM_COALESCE_PH = 0x1u, MEM_PRESERVE_PH = 0x2u;
-    if (!addr) return (NTSTATUS)0xC000000D;
+    if (!addr) return (NTSTATUS)0xC00000A0;   /* STATUS_MEMORY_NOT_ALLOCATED -> ERROR_INVALID_ADDRESS */
     bool valid_type = (type == MEM_RELEASE) || (type == MEM_DECOMMIT) ||
                       (type == (MEM_RELEASE | MEM_PRESERVE_PH)) ||
                       (type == (MEM_RELEASE | MEM_COALESCE_PH));

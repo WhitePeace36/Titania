@@ -1485,6 +1485,7 @@ enum : unsigned {
 HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsigned builder_hints = 0)
 {
     const bool from_builder = (builder_hints & PARSE_URI_FROM_BUILDER_) != 0;
+    if (dwFlags & 0x80000000u) return E_OUTOFMEMORY_;
     if ((dwFlags & Uri_CREATE_CANONICALIZE_) && (dwFlags & Uri_CREATE_NO_CANONICALIZE_)) return E_INVALIDARG_;
     if ((dwFlags & Uri_CREATE_DECODE_EXTRA_INFO_) && (dwFlags & Uri_CREATE_NO_DECODE_EXTRA_INFO_)) return E_INVALIDARG_;
     if ((dwFlags & Uri_CREATE_CRACK_UNKNOWN_SCHEMES_) && (dwFlags & Uri_CREATE_NO_CRACK_UNKNOWN_SCHEMES_)) return E_INVALIDARG_;

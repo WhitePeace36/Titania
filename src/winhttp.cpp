@@ -143,6 +143,7 @@ whandle *detach(void *hh)
 {
     whandle *w = nullptr;
     pthread_mutex_lock(&hmap_mu);
+    bool inited = (hmap != nullptr);
     if (hmap) {
         auto it = hmap->find((uintptr_t)hh);
         if (it != hmap->end()) {
@@ -152,7 +153,7 @@ whandle *detach(void *hh)
         }
     }
     pthread_mutex_unlock(&hmap_mu);
-    if (!w) tt_set_last_error(6 /* ERROR_INVALID_HANDLE */);
+    if (!w) tt_set_last_error(inited ? 6 /* ERROR_INVALID_HANDLE */ : 5023 /* ERROR_INVALID_STATE */);
     return w;
 }
 href create(int kind, whandle *parent)

@@ -342,7 +342,7 @@ static BOOL string_to_binary(const std::string &s, bool wide, DWORD flags, BYTE 
         if (used) *used = resolved;
         return TRUE;
     }
-    if (*cb < v.size()) { tt_set_last_error(ERROR_MORE_DATA); return FALSE; }
+    if (*cb < v.size()) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
     if (!v.empty()) memcpy(out, v.data(), v.size());
     *cb = (DWORD)v.size();
     if (skip) *skip = skip_pos;

@@ -1436,7 +1436,8 @@ static WINAPI BOOL tt_GetUpdatedClipboardFormats(UINT *out, UINT n, UINT *count)
 }
 static WINAPI UINT tt_RegisterClipboardFormatW(LPCWSTR name)
 {
-    if (!name || ((uintptr_t)name >= 0x10000 && !*name)) { tt_set_last_error(87); return 0; }
+    if (!name) { tt_set_last_error(87); return 0; }
+    if ((uintptr_t)name >= 0x10000 && !*name) return 0;
     return tt_user_atom_add(name);
 }
 static WINAPI UINT tt_RegisterClipboardFormatA(LPCSTR name)

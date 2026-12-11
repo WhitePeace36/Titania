@@ -37,7 +37,7 @@ static const void *resource(HINSTANCE inst, LPCWSTR name, LPCWSTR type, DWORD *s
 /* a string table bundle holds 16 counted strings; string id n is entry n % 16 of bundle n / 16 + 1 */
 static const WCHAR *find_string(HINSTANCE inst, UINT id, int *len)
 {
-    const WORD *p = (const WORD *)resource(inst, (LPCWSTR)(ULONG_PTR)((id >> 4) + 1), RT_STRING_, nullptr);
+    const WORD *p = (const WORD *)resource(inst, (LPCWSTR)(ULONG_PTR)(((id & 0xFFFFu) >> 4) + 1), RT_STRING_, nullptr);
     if (!p) return nullptr;
     for (UINT i = 0; i < (id & 15); i++) p += 1 + *p;
     *len = *p;
@@ -48,8 +48,8 @@ static WINAPI int tt_LoadStringW(HINSTANCE inst, UINT id, LPWSTR buf, int n)
     int len = 0;
     const WCHAR *s = find_string(inst, id, &len);
     if (!buf) return 0;
-    if (n == 0) { *(const WCHAR **)buf = s; return s ? len : 0; }   /* a read-only pointer into the resource */
-    if (!s || !len) { buf[0] = 0; tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return 0; }
+    if (n == 0) { if (s) *(const WCHAR **)buf = s; return s ? len : 0; }   /* a read-only pointer into the resource */
+    if (!s || !len) { buf[0] = 0; if (s) tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return 0; }
     if (len > n - 1) len = n - 1;
     memcpy(buf, s, (size_t)len * 2);
     buf[len] = 0;
