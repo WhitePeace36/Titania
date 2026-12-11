@@ -3674,10 +3674,8 @@ class ACLMultiImpl final : public IACList_ {
             pthread_mutex_lock(&owner_->mu_);
             for (auto it = owner_->items_.begin(); it != owner_->items_.end(); ++it) {
                 if ((*it)->ptr == punk) {
-                    size_t pos = (size_t)(it - owner_->items_.begin());
                     drop = *it;
                     owner_->items_.erase(it);
-                    if (pos < owner_->cur_idx_) owner_->cur_idx_--;
                     break;
                 }
             }
@@ -3740,16 +3738,8 @@ class ACLMultiImpl final : public IACList_ {
         }
         HRESULT WINAPI Skip(ULONG celt) override
         {
-            ULONG left = celt;
-            while (left > 0) {
-                WCHAR *tmp = nullptr;
-                ULONG got = 0;
-                HRESULT hr = Next(1, &tmp, &got);
-                if (tmp) tt_heap_free(tmp);
-                if (hr != S_OK || got == 0) return S_FALSE;
-                left--;
-            }
-            return S_OK;
+            (void)celt;
+            return E_NOTIMPL;
         }
         HRESULT WINAPI Reset() override
         {
@@ -3772,7 +3762,7 @@ class ACLMultiImpl final : public IACList_ {
         HRESULT WINAPI Clone(IEnumString_ **ppenum) override
         {
             if (!probe_out_ptr((void **)ppenum)) return E_POINTER;
-            return E_NOTIMPL;
+            return E_OUTOFMEMORY;
         }
     };
 
@@ -3827,19 +3817,25 @@ public:
         if (pszExpand && !probe_wstr_strict(pszExpand, s)) return E_INVALIDARG;
         std::vector<ComBox *> snap;
         pthread_mutex_lock(&mu_);
-        cur_idx_ = 0;
         snap = items_;
         for (auto *b : snap) b->pin();
         pthread_mutex_unlock(&mu_);
-        for (auto *b : snap) {
+        HRESULT ret = S_OK;
+        for (size_t i = 0; i < snap.size(); i++) {
+            ComBox *b = snap[i];
             IACList_ *acl = nullptr;
             if (b->ptr && b->ptr->QueryInterface(IID_IACList_, (void **)&acl) == S_OK && acl) {
-                acl->Expand(pszExpand);
+                HRESULT hr = acl->Expand(pszExpand);
                 acl->Release();
+                if (hr != S_OK && hr != S_FALSE && hr != E_NOTIMPL) {
+                    ret = hr;
+                    for (size_t j = i; j < snap.size(); j++) snap[j]->unpin();
+                    return ret;
+                }
             }
             b->unpin();
         }
-        return S_OK;
+        return ret;
     }
 };
 
@@ -9640,7 +9636,18 @@ TT_GUID(IID_ICoreApplicationView_,         0x638bb2db, 0x451d, 0x4661, 0xb0, 0x9
 TT_GUID(IID_IDataTransferManager_,         0xa5caee9b, 0x8708, 0x49d1, 0x8d, 0x36, 0x67, 0xd2, 0x5a, 0x8d, 0xa0, 0x0c);
 TT_GUID(IID_IDataTransferManagerStatics_,  0xa9da01aa, 0xe00e, 0x4cfe, 0xaa, 0x44, 0x2d, 0xd9, 0x32, 0xdc, 0xa3, 0xd8);
 TT_GUID(IID_IDataTransferManagerStatics2_, 0xc54ec2ec, 0x9f97, 0x4d63, 0x98, 0x68, 0x39, 0x5e, 0x27, 0x1a, 0xd8, 0xf5);
+TT_GUID(IID_IDataTransferManagerInterop_,  0x3a3dcd6c, 0x3eab, 0x43dc, 0xbc, 0xde, 0x45, 0x67, 0x1c, 0xe8, 0x00, 0xc8);
 TT_GUID(IID_IEasClientDeviceInformation_,  0x54dfd981, 0x1968, 0x4ca3, 0xb9, 0x58, 0xe5, 0x95, 0xd1, 0x65, 0x05, 0xeb);
+
+static ULONG winrt_singleton_release(LONG *refs)
+{
+    LONG cur = __atomic_load_n(refs, __ATOMIC_ACQUIRE);
+    while (cur > 1) {
+        if (__atomic_compare_exchange_n(refs, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return (ULONG)(cur - 1);
+    }
+    return 1;
+}
 
 inline HRESULT winrt_make_hstring_out(const char16_t *s, HSTRING *out)
 {
@@ -9684,8 +9691,8 @@ class AdvertisingManagerFactory final : public tt::IActivationFactory {
 
     LONG refs_ = 1;
     StaticsTearOff statics_;
-    ~AdvertisingManagerFactory() = default;
 public:
+    ~AdvertisingManagerFactory() = default;
     AdvertisingManagerFactory() : statics_(this) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -9701,7 +9708,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { return winrt_singleton_release(&refs_); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IAdvertisingManagerStatics_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return winrt_make_hstring_out(u"Windows.System.UserProfile.AdvertisingManager", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -9742,8 +9749,31 @@ public:
     HRESULT WINAPI get_DeviceFamily(HSTRING *value) override { return winrt_make_hstring_out(u"Windows.Desktop", value); }
     HRESULT WINAPI get_DeviceFamilyVersion(HSTRING *value) override
     {
-        /* Windows 10 22H2 (10.0.19045.0): (10<<48)|(0<<32)|(19045<<16)|0 = 2814751042174976 */
-        return winrt_make_hstring_out(u"2814751042174976", value);
+        uint32_t maj = 10, min = 0, revision = 0;
+        uint16_t build = 19045;
+        if (tt_peb) {
+            memcpy(&maj, tt_peb + PEB_OSMajorVersion, sizeof(maj));
+            memcpy(&min, tt_peb + PEB_OSMinorVersion, sizeof(min));
+            memcpy(&build, tt_peb + PEB_OSBuildNumber, sizeof(build));
+        }
+        auto reg_gv = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueW");
+        if (reg_gv) {
+            DWORD sz = sizeof(revision);
+            if (reg_gv((HANDLE)(uintptr_t)0x80000002u, (const WCHAR *)u"Software\\Microsoft\\Windows NT\\CurrentVersion",
+                       (const WCHAR *)u"UBR", 0x00000010u /* RRF_RT_REG_DWORD */, nullptr, &revision, &sz) != 0)
+                revision = 0;
+        }
+        uint64_t ver = (uint64_t)(maj & 0xFFFFu);
+        ver = (ver << 16) | (uint64_t)(min & 0xFFFFu);
+        ver = (ver << 16) | (uint64_t)(build & 0xFFFFu);
+        ver = (ver << 16) | (uint64_t)revision;
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%llu", (unsigned long long)ver);
+        char16_t wbuf[32];
+        size_t i = 0;
+        for (; buf[i] && i + 1 < 32; ++i) wbuf[i] = (char16_t)(unsigned char)buf[i];
+        wbuf[i] = 0;
+        return winrt_make_hstring_out(wbuf, value);
     }
 };
 
@@ -9770,8 +9800,8 @@ class AnalyticsInfoFactory final : public tt::IActivationFactory {
 
     LONG refs_ = 1;
     StaticsTearOff statics_;
-    ~AnalyticsInfoFactory() = default;
 public:
+    ~AnalyticsInfoFactory() = default;
     AnalyticsInfoFactory() : statics_(this) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -9787,7 +9817,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { return winrt_singleton_release(&refs_); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IAnalyticsInfoStatics_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return winrt_make_hstring_out(u"Windows.System.Profile.AnalyticsInfo", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -10003,10 +10033,7 @@ class ApplicationViewFactory final : public tt::IActivationFactory {
         HRESULT WINAPI GetForCurrentView(IApplicationView_ **cur) override
         {
             if (!probe_out_ptr((void **)cur)) return E_POINTER;
-            auto *v = new (std::nothrow) ApplicationViewImpl();
-            if (!v) return E_OUTOFMEMORY;
-            *cur = v;
-            return S_OK;
+            return (HRESULT)0x80070490; /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND): no UWP view on desktop thread */
         }
         HRESULT WINAPI get_TerminateAppOnFinalViewClose(uint8_t *v) override { if (!probe_write(v)) return E_POINTER; pthread_mutex_lock(&owner_->mu_); *v = owner_->term_on_close_; pthread_mutex_unlock(&owner_->mu_); return S_OK; }
         HRESULT WINAPI put_TerminateAppOnFinalViewClose(uint8_t v) override { pthread_mutex_lock(&owner_->mu_); owner_->term_on_close_ = v ? 1 : 0; pthread_mutex_unlock(&owner_->mu_); return S_OK; }
@@ -10034,8 +10061,8 @@ class ApplicationViewFactory final : public tt::IActivationFactory {
     uint8_t term_on_close_ = 1;
     int32_t launch_mode_ = 0;
     WinRT_Size_ launch_size_ = { 1280.f, 720.f };
-    ~ApplicationViewFactory() { pthread_mutex_destroy(&mu_); }
 public:
+    ~ApplicationViewFactory() { pthread_mutex_destroy(&mu_); }
     ApplicationViewFactory() : s1_(this), s2_(this), s3_(this) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -10051,7 +10078,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { return winrt_singleton_release(&refs_); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
     {
         return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IApplicationViewStatics_, &IID_IApplicationViewStatics2_, &IID_IApplicationViewStatics3_ });
@@ -10235,13 +10262,12 @@ class CoreApplicationFactory final : public tt::IActivationFactory {
         if (old) old->Release();
         return S_OK;
     }
+public:
     ~CoreApplicationFactory()
     {
         for (auto &kv : handlers_) if (kv.second) kv.second->Release();
         pthread_mutex_destroy(&mu_);
     }
-
-public:
     CoreApplicationFactory() : core_(this), exit_(this), use_(this) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -10257,7 +10283,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { return winrt_singleton_release(&refs_); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
     {
         return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_ICoreApplication_, &IID_ICoreApplicationExit_, &IID_ICoreApplicationUseCount_ });
@@ -10340,7 +10366,31 @@ public:
     HRESULT WINAPI remove_TargetApplicationChosen(EventRegistrationToken tok) override { return remove_token(tok); }
 };
 
+struct IDataTransferManagerInterop_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetForWindow(HWND hwnd, const GUID &riid, void **manager) = 0;
+    virtual HRESULT WINAPI ShowShareUIForWindow(HWND hwnd) = 0;
+};
+
 class DataTransferManagerFactory final : public tt::IActivationFactory {
+    struct Interop final : public IDataTransferManagerInterop_ {
+        DataTransferManagerFactory *owner_;
+        explicit Interop(DataTransferManagerFactory *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI GetForWindow(HWND, const GUID &riid, void **manager) override
+        {
+            if (!probe_out_ptr(manager)) return E_POINTER;
+            GUID id;
+            if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+            auto *obj = new (std::nothrow) DataTransferManagerImpl();
+            if (!obj) return E_OUTOFMEMORY;
+            HRESULT hr = obj->QueryInterface(id, manager);
+            obj->Release();
+            return hr;
+        }
+        HRESULT WINAPI ShowShareUIForWindow(HWND) override { return S_OK; }
+    };
     struct Stat1 final : public IDataTransferManagerStatics_ {
         DataTransferManagerFactory *owner_;
         explicit Stat1(DataTransferManagerFactory *o) : owner_(o) {}
@@ -10373,25 +10423,27 @@ class DataTransferManagerFactory final : public tt::IActivationFactory {
     };
 
     LONG refs_ = 1;
+    Interop interop_;
     Stat1 s1_;
     Stat2 s2_;
-    ~DataTransferManagerFactory() = default;
 public:
-    DataTransferManagerFactory() : s1_(this), s2_(this) {}
+    ~DataTransferManagerFactory() = default;
+    DataTransferManagerFactory() : interop_(this), s1_(this), s2_(this) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
         if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
-        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
             AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
         }
+        if (id == IID_IDataTransferManagerInterop_)  { AddRef(); *ppv = static_cast<IDataTransferManagerInterop_ *>(&interop_); return S_OK; }
         if (id == IID_IDataTransferManagerStatics_)  { AddRef(); *ppv = static_cast<IDataTransferManagerStatics_ *>(&s1_); return S_OK; }
         if (id == IID_IDataTransferManagerStatics2_) { AddRef(); *ppv = static_cast<IDataTransferManagerStatics2_ *>(&s2_); return S_OK; }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { return winrt_singleton_release(&refs_); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
     {
         return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IDataTransferManagerStatics_, &IID_IDataTransferManagerStatics2_ });
@@ -10421,7 +10473,7 @@ public:
         if (!probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
         if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
-        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IEasClientDeviceInformation_) {
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IEasClientDeviceInformation_) {
             AddRef(); *ppv = static_cast<IEasClientDeviceInformation_ *>(this); return S_OK;
         }
         return E_NOINTERFACE;
@@ -10493,20 +10545,20 @@ public:
 
 class EasClientDeviceInformationFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
-    ~EasClientDeviceInformationFactory() = default;
 public:
+    ~EasClientDeviceInformationFactory() = default;
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
         if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
-        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory) {
             AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
         }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { return winrt_singleton_release(&refs_); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return winrt_make_hstring_out(u"Windows.Security.ExchangeActiveSyncProvisioning.EasClientDeviceInformation", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -10535,6 +10587,28 @@ HRESULT create_com_obj(const GUID &riid, void **ppv)
     HRESULT hr = obj->QueryInterface(id, ppv);
     obj->Release();
     return hr;
+}
+
+template <class T>
+HRESULT get_singleton_com_obj(const GUID &riid, void **ppv)
+{
+    if (!probe_out_ptr(ppv)) return E_POINTER;
+    GUID id;
+    if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+    static T *cached = nullptr;
+    T *obj = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (!obj) {
+        T *fresh = new (std::nothrow) T();
+        if (!fresh) return E_OUTOFMEMORY;
+        T *expected = nullptr;
+        if (__atomic_compare_exchange_n(&cached, &expected, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            obj = fresh;
+        } else {
+            delete fresh;
+            obj = expected;
+        }
+    }
+    return obj->QueryInterface(id, ppv);
 }
 
 template <class T, const GUID *Clsid>
@@ -10628,12 +10702,12 @@ TT_COM_CLASS(UnixDosFolder,                      CLSID_UnixDosFolder_,          
 TT_COM_CLASS(UnixFolder,                         CLSID_UnixFolder_,                         (create_com_obj_clsid<VirtualShellFolderImpl, &CLSID_UnixFolder_>))
 
 /* twinapi.appcore WinRT classes (6) */
-TT_WINRT_CLASS(AdvertisingManager,         u"Windows.System.UserProfile.AdvertisingManager",                          create_com_obj<AdvertisingManagerFactory>)
-TT_WINRT_CLASS(AnalyticsInfo,              u"Windows.System.Profile.AnalyticsInfo",                                   create_com_obj<AnalyticsInfoFactory>)
-TT_WINRT_CLASS(ApplicationView,            u"Windows.UI.ViewManagement.ApplicationView",                              create_com_obj<ApplicationViewFactory>)
-TT_WINRT_CLASS(CoreApplication,            u"Windows.ApplicationModel.Core.CoreApplication",                          create_com_obj<CoreApplicationFactory>)
-TT_WINRT_CLASS(DataTransferManager,        u"Windows.ApplicationModel.DataTransfer.DataTransferManager",              create_com_obj<DataTransferManagerFactory>)
-TT_WINRT_CLASS(EasClientDeviceInformation, u"Windows.Security.ExchangeActiveSyncProvisioning.EasClientDeviceInformation", create_com_obj<EasClientDeviceInformationFactory>)
+TT_WINRT_CLASS(AdvertisingManager,         u"Windows.System.UserProfile.AdvertisingManager",                          get_singleton_com_obj<AdvertisingManagerFactory>)
+TT_WINRT_CLASS(AnalyticsInfo,              u"Windows.System.Profile.AnalyticsInfo",                                   get_singleton_com_obj<AnalyticsInfoFactory>)
+TT_WINRT_CLASS(ApplicationView,            u"Windows.UI.ViewManagement.ApplicationView",                              get_singleton_com_obj<ApplicationViewFactory>)
+TT_WINRT_CLASS(CoreApplication,            u"Windows.ApplicationModel.Core.CoreApplication",                          get_singleton_com_obj<CoreApplicationFactory>)
+TT_WINRT_CLASS(DataTransferManager,        u"Windows.ApplicationModel.DataTransfer.DataTransferManager",              get_singleton_com_obj<DataTransferManagerFactory>)
+TT_WINRT_CLASS(EasClientDeviceInformation, u"Windows.Security.ExchangeActiveSyncProvisioning.EasClientDeviceInformation", get_singleton_com_obj<EasClientDeviceInformationFactory>)
 
 /* ============================================================================
  * 11. Per-DLL Exports for the 6 New Isolated Builtin DLLs

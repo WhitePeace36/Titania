@@ -1004,10 +1004,8 @@ public:
     CompletedAsyncOp(const GUID &iid, T val, HRESULT hr = S_OK, bool is_com_ptr = false,
                      const char16_t *rt_name = u"Windows.Foundation.IAsyncOperation",
                      bool take_once = false)
-        : iid_(iid), result_(val), hr_(hr), is_com_ptr_(is_com_ptr), take_once_(take_once), rt_name_(rt_name)
+        : id_(1), iid_(iid), result_(val), hr_(hr), is_com_ptr_(is_com_ptr), take_once_(take_once), rt_name_(rt_name)
     {
-        static uint32_t seq = 0;
-        id_ = __atomic_add_fetch(&seq, 1, __ATOMIC_RELAXED);
         if constexpr (std::is_pointer_v<T>) {
             if (is_com_ptr_ && result_) reinterpret_cast<tt::IUnknown *>(result_)->AddRef();
         }
@@ -3137,8 +3135,8 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
         }
     };
     StaticsTearOff statics_;
-    ~CryptographicBufferFactory() = default;
 public:
+    ~CryptographicBufferFactory() = default;
     CryptographicBufferFactory() { statics_.outer = this; }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -3154,7 +3152,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { return singleton_release(&refs_); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_ICryptographicBufferStatics_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Security.Cryptography.CryptographicBuffer", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -4169,8 +4167,8 @@ class DesignModeFactory final : public tt::IActivationFactory {
         HRESULT WINAPI get_DesignMode2Enabled(uint8_t *v) override { if (!probe_out_val(v)) return E_POINTER; *v = 0; return S_OK; }
     };
     S1 s1_; S2 s2_;
-    ~DesignModeFactory() = default;
 public:
+    ~DesignModeFactory() = default;
     DesignModeFactory() { s1_.outer = this; s2_.outer = this; }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -4185,7 +4183,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { return singleton_release(&refs_); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IDesignModeStatics_, &IID_IDesignModeStatics2_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.ApplicationModel.DesignMode", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -4208,13 +4206,14 @@ class PackageFactory final : public tt::IActivationFactory {
         HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
         HRESULT WINAPI get_Current(tt::IInspectable **value) override
         {
+            if (!value) return E_INVALIDARG;
             if (!probe_out_ptr((void **)value)) return E_POINTER;
             return APPMODEL_E_NO_PACKAGE_; /* Win32 unpackaged process has no package identity */
         }
     };
     StaticsTearOff statics_;
-    ~PackageFactory() = default;
 public:
+    ~PackageFactory() = default;
     PackageFactory() { statics_.outer = this; }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -4228,7 +4227,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { return singleton_release(&refs_); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IPackageStatics_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.ApplicationModel.Package", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -4724,7 +4723,7 @@ public:
         if (!probe_out_ptr(ppv)) return E_POINTER;
         GUID id;
         if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
-        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IToastNotifier_) {
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IToastNotifier_) {
             AddRef(); *ppv = static_cast<IToastNotifier_ *>(this); return S_OK;
         }
         return E_NOINTERFACE;
@@ -5877,6 +5876,56 @@ struct IUISettings3_ : tt::IInspectable {
     virtual HRESULT WINAPI remove_ColorValuesChanged(EventRegistrationToken t) = 0;
 };
 
+static bool ui_is_light_theme()
+{
+    auto reg_open = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExW");
+    auto reg_qval = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegQueryValueExW");
+    auto reg_close = lookup_api<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey");
+    if (!reg_open || !reg_qval || !reg_close) return true;
+    HANDLE hk = nullptr;
+    if (reg_open((HANDLE)(uintptr_t)0x80000001u, (const WCHAR *)u"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0, 0x0001 /* KEY_QUERY_VALUE */, &hk) != 0)
+        return true;
+    DWORD val = 1, type = 0, sz = sizeof(val);
+    bool light = (reg_qval(hk, (const WCHAR *)u"AppsUseLightTheme", nullptr, &type, (BYTE *)&val, &sz) == 0 && type == 4 /* REG_DWORD */) ? (val != 0) : true;
+    reg_close(hk);
+    return light;
+}
+
+static void ui_get_accent_palette(uint32_t pal[8])
+{
+    static const uint32_t kDefaultPal[8] = {
+        0x00ffda99u, 0x00ffc466u, 0x00ffad33u, 0x00d77800u,
+        0x00b06100u, 0x008a4c00u, 0x00643700u, 0x00888888u,
+    };
+    memcpy(pal, kDefaultPal, sizeof(kDefaultPal));
+    auto reg_open = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExW");
+    auto reg_create = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *)>("advapi32", "RegCreateKeyExW");
+    auto reg_qval = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegQueryValueExW");
+    auto reg_sval = lookup_api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD)>("advapi32", "RegSetValueExW");
+    auto reg_close = lookup_api<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey");
+    if (!reg_open || !reg_qval || !reg_close) return;
+    const WCHAR *sub = (const WCHAR *)u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent";
+    const WCHAR *val_name = (const WCHAR *)u"AccentPalette";
+    HANDLE hk = nullptr;
+    bool loaded = false;
+    if (reg_open((HANDLE)(uintptr_t)0x80000001u, sub, 0, 0x0001 /* KEY_QUERY_VALUE */, &hk) == 0) {
+        uint32_t tmp[8] = {};
+        DWORD type = 0, sz = sizeof(tmp);
+        if (reg_qval(hk, val_name, nullptr, &type, (BYTE *)tmp, &sz) == 0 && type == 3 /* REG_BINARY */ && sz == sizeof(tmp)) {
+            memcpy(pal, tmp, sizeof(tmp));
+            loaded = true;
+        }
+        reg_close(hk);
+    }
+    if (!loaded && reg_create && reg_sval) {
+        HANDLE wkh = nullptr;
+        if (reg_create((HANDLE)(uintptr_t)0x80000001u, sub, 0, nullptr, 0, 0x0002 /* KEY_SET_VALUE */, nullptr, &wkh, nullptr) == 0) {
+            reg_sval(wkh, val_name, 0, 3 /* REG_BINARY */, (const BYTE *)pal, 8u * sizeof(uint32_t));
+            reg_close(wkh);
+        }
+    }
+}
+
 class UISettingsImpl final : public IUISettings_ {
     LONG refs_ = 1;
     struct S2 final : IUISettings2_ {
@@ -5902,12 +5951,22 @@ class UISettingsImpl final : public IUISettings_ {
         HRESULT WINAPI GetColorValue(int32_t ct, WinRtColor *v) override
         {
             if (!probe_out_val(v)) return E_POINTER;
-            switch (ct) {
-            case 0: *v = { 255, 255, 255, 255 }; break; /* Background */
-            case 1: *v = { 255, 0, 0, 0 }; break;       /* Foreground */
-            case 5: *v = { 255, 0, 120, 215 }; break;   /* Accent */
-            default: *v = { 255, 0, 120, 215 }; break;
+            if (ct == 0 /* Background */) {
+                *v = ui_is_light_theme() ? WinRtColor{ 255, 255, 255, 255 } : WinRtColor{ 255, 0, 0, 0 };
+                return S_OK;
             }
+            if (ct == 1 /* Foreground */) {
+                *v = ui_is_light_theme() ? WinRtColor{ 255, 0, 0, 0 } : WinRtColor{ 255, 255, 255, 255 };
+                return S_OK;
+            }
+            if (ct >= 2 && ct <= 8) {
+                uint32_t pal[8];
+                ui_get_accent_palette(pal);
+                uint32_t c = pal[8 - ct];
+                *v = { 255, (uint8_t)(c & 0xFFu), (uint8_t)((c >> 8) & 0xFFu), (uint8_t)((c >> 16) & 0xFFu) };
+                return S_OK;
+            }
+            *v = { 255, 0, 120, 215 };
             return S_OK;
         }
         HRESULT WINAPI add_ColorValuesChanged(tt::IUnknown *, EventRegistrationToken *t) override { if (!probe_out_val(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
@@ -5942,13 +6001,33 @@ public:
     HRESULT WINAPI get_ScrollBarArrowSize(WinRtSize *v) override { if (!probe_out_val(v)) return E_POINTER; *v = { 17.0f, 17.0f }; return S_OK; }
     HRESULT WINAPI get_ScrollBarThumbBoxSize(WinRtSize *v) override { if (!probe_out_val(v)) return E_POINTER; *v = { 17.0f, 17.0f }; return S_OK; }
     HRESULT WINAPI get_MessageDuration(uint32_t *v) override { if (!probe_out_val(v)) return E_POINTER; *v = 5; return S_OK; }
-    HRESULT WINAPI get_AnimationsEnabled(uint8_t *v) override { if (!probe_out_val(v)) return E_POINTER; *v = 1; return S_OK; }
+    HRESULT WINAPI get_AnimationsEnabled(uint8_t *v) override
+    {
+        if (!probe_out_val(v)) return E_POINTER;
+        BOOL enabled = 1;
+        auto spi = lookup_api<BOOL (WINAPI *)(UINT, UINT, void *, UINT)>("user32", "SystemParametersInfoW");
+        if (spi) spi(0x1042 /* SPI_GETCLIENTAREAANIMATION */, 0, &enabled, 0);
+        *v = enabled ? 1 : 0;
+        return S_OK;
+    }
     HRESULT WINAPI get_CaretBrowsingEnabled(uint8_t *v) override { if (!probe_out_val(v)) return E_POINTER; *v = 0; return S_OK; }
     HRESULT WINAPI get_CaretBlinkRate(uint32_t *v) override { if (!probe_out_val(v)) return E_POINTER; *v = 530; return S_OK; }
     HRESULT WINAPI get_CaretWidth(uint32_t *v) override { if (!probe_out_val(v)) return E_POINTER; *v = 1; return S_OK; }
     HRESULT WINAPI get_DoubleClickTime(uint32_t *v) override { if (!probe_out_val(v)) return E_POINTER; *v = 500; return S_OK; }
     HRESULT WINAPI get_MouseHoverTime(uint32_t *v) override { if (!probe_out_val(v)) return E_POINTER; *v = 400; return S_OK; }
-    HRESULT WINAPI UIElementColor(int32_t, WinRtColor *v) override { if (!probe_out_val(v)) return E_POINTER; *v = { 255, 0, 0, 0 }; return S_OK; }
+    HRESULT WINAPI UIElementColor(int32_t et, WinRtColor *v) override
+    {
+        if (!probe_out_val(v)) return E_POINTER;
+        static const int kSysColorMap[13] = { 2, 1, 15, 18, 9, 17, 13, 14, 26, 3, 19, 5, 8 };
+        if (et >= 0 && et < 13) {
+            auto gsc = lookup_api<DWORD (WINAPI *)(int)>("user32", "GetSysColor");
+            DWORD cr = gsc ? gsc(kSysColorMap[et]) : 0u;
+            *v = { 255, (uint8_t)(cr & 0xFFu), (uint8_t)((cr >> 8) & 0xFFu), (uint8_t)((cr >> 16) & 0xFFu) };
+            return S_OK;
+        }
+        *v = { 0, 0, 0, 0 };
+        return S_OK;
+    }
 };
 
 class UISettingsFactory final : public tt::IActivationFactory {
@@ -6413,8 +6492,8 @@ class IsolatedWindowsEnvironmentHostFactory final : public tt::IActivationFactor
         }
     };
     S1 s1_;
-    ~IsolatedWindowsEnvironmentHostFactory() = default;
 public:
+    ~IsolatedWindowsEnvironmentHostFactory() = default;
     IsolatedWindowsEnvironmentHostFactory() { s1_.outer = this; }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -6427,7 +6506,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { return singleton_release(&refs_); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IIsoWinEnvHostStatics_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Security.Isolation.IsolatedWindowsEnvironmentHost", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -6610,7 +6689,9 @@ class RadioFactory final : public tt::IActivationFactory {
             if (!probe_out_ptr((void **)v)) return E_POINTER;
             auto *vec = new (std::nothrow) EmptyVectorView<tt::IInspectable *>(IID_IVectorView_Radio, IID_IIterable_Radio, IID_IIterator_Radio);
             if (!vec) return E_OUTOFMEMORY;
-            auto *op = new (std::nothrow) CompletedAsyncOp<IVectorView_<tt::IInspectable *> *>(IID_IAsyncOp_RadioList, vec, S_OK, true);
+            auto *op = new (std::nothrow) CompletedAsyncOp<IVectorView_<tt::IInspectable *> *>(
+                IID_IAsyncOp_RadioList, vec, S_OK, true,
+                u"Windows.Foundation.IAsyncOperation`1<Windows.Foundation.Collections.IVectorView`1<Windows.Devices.Radios.Radio>>");
             vec->Release();
             if (!op) return E_OUTOFMEMORY;
             *v = op;
@@ -6685,7 +6766,12 @@ class BluetoothAdapterFactory final : public tt::IActivationFactory {
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
-        HRESULT WINAPI GetDeviceSelector(HSTRING *r) override { return make_hstring_out(u"System.Devices.InterfaceClassGuid:=\"{92383B0E-F90E-4AC9-8D44-8C2D0D0EBDA2}\"", r); }
+        HRESULT WINAPI GetDeviceSelector(HSTRING *r) override
+        {
+            return make_hstring_out(
+                u"System.Devices.InterfaceClassGuid:=\"{92383B0E-F90E-4AC9-8D44-8C2D0D0EBDA2}\" AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True",
+                r);
+        }
         HRESULT WINAPI FromIdAsync(HSTRING, IAsyncOperation_<tt::IInspectable *> **op) override
         {
             if (!probe_out_ptr((void **)op)) return E_POINTER;
@@ -6695,8 +6781,8 @@ class BluetoothAdapterFactory final : public tt::IActivationFactory {
         HRESULT WINAPI GetDefaultAsync(IAsyncOperation_<tt::IInspectable *> **op) override { return FromIdAsync(nullptr, op); }
     };
     S1 s1_;
-    ~BluetoothAdapterFactory() = default;
 public:
+    ~BluetoothAdapterFactory() = default;
     BluetoothAdapterFactory() { s1_.outer = this; }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -6709,7 +6795,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { return singleton_release(&refs_); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IBluetoothAdapterStatics_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Devices.Bluetooth.BluetoothAdapter", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -6880,14 +6966,67 @@ public:
     HRESULT WINAPI put_SamplingInterval(tt::IInspectable *v) override { if (v && !probe_com_iface(v, 3)) return E_INVALIDARG; interval_.set(v); return S_OK; }
 };
 
+TT_GUID(IID_IBluetoothLEAdvWatcherStoppedArgs_, 0xdd40f84d, 0xe7b9, 0x43e3, 0x9c,0x04, 0x06,0x85,0xd0,0x85,0xfd,0x8c);
+
+struct IBluetoothLEAdvWatcherStoppedArgs_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_Error(int32_t *v) = 0;
+};
+
+struct IAdvWatcherStoppedHandler_ : tt::IUnknown {
+    virtual HRESULT WINAPI Invoke(tt::IInspectable *sender, tt::IInspectable *args) = 0;
+};
+
+class BluetoothLEAdvWatcherStoppedArgsImpl final : public IBluetoothLEAdvWatcherStoppedArgs_ {
+    LONG refs_ = 1;
+    int32_t error_;
+    ~BluetoothLEAdvWatcherStoppedArgsImpl() = default;
+public:
+    explicit BluetoothLEAdvWatcherStoppedArgsImpl(int32_t err) : error_(err) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IBluetoothLEAdvWatcherStoppedArgs_) {
+            AddRef(); *ppv = static_cast<IBluetoothLEAdvWatcherStoppedArgs_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IBluetoothLEAdvWatcherStoppedArgs_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcherStoppedEventArgs", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_Error(int32_t *v) override { if (!probe_out_val(v)) return E_POINTER; *v = error_; return S_OK; }
+};
+
 class BluetoothLEAdvWatcherImpl final : public IBluetoothLEAdvertisementWatcher_ {
+    struct StoppedSlot {
+        LONG refs = 1;
+        int64_t tok;
+        IAdvWatcherStoppedHandler_ *handler;
+        void retain() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+        void drop()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                if (handler) handler->Release();
+                delete this;
+            }
+        }
+    };
     LONG refs_ = 1;
     int32_t status_ = 0;
     int32_t mode_ = 0;
     AgileComPtr<tt::IInspectable> sig_filter_;
     AgileComPtr<tt::IInspectable> adv_filter_;
     WeakRefSourceTearOff weak_;
-    ~BluetoothLEAdvWatcherImpl() { weak_.destroy(); }
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<StoppedSlot *> stopped_handlers_;
+    ~BluetoothLEAdvWatcherImpl()
+    {
+        weak_.destroy();
+        for (auto *s : stopped_handlers_) s->drop();
+        pthread_mutex_destroy(&mu_);
+    }
 public:
     BluetoothLEAdvWatcherImpl()
     {
@@ -6922,11 +7061,57 @@ public:
     HRESULT WINAPI get_AdvertisementFilter(tt::IInspectable **v) override { if (!probe_out_ptr((void **)v)) return E_POINTER; *v = adv_filter_.get(); return S_OK; }
     HRESULT WINAPI put_AdvertisementFilter(tt::IInspectable *v) override { if (v && !probe_com_iface(v, 3)) return E_INVALIDARG; adv_filter_.set(v); return S_OK; }
     HRESULT WINAPI Start() override { __atomic_store_n(&status_, 1 /* Started */, __ATOMIC_RELEASE); return S_OK; }
-    HRESULT WINAPI Stop() override { __atomic_store_n(&status_, 3 /* Stopped */, __ATOMIC_RELEASE); return S_OK; }
+    HRESULT WINAPI Stop() override
+    {
+        int32_t expected = 1 /* Started */;
+        if (!__atomic_compare_exchange_n(&status_, &expected, 3 /* Stopped */, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return S_OK;
+        std::vector<StoppedSlot *> snap;
+        pthread_mutex_lock(&mu_);
+        snap.reserve(stopped_handlers_.size());
+        for (auto *s : stopped_handlers_) { s->retain(); snap.push_back(s); }
+        pthread_mutex_unlock(&mu_);
+        if (!snap.empty()) {
+            AddRef();
+            auto *args = new (std::nothrow) BluetoothLEAdvWatcherStoppedArgsImpl(0 /* BluetoothError_Success */);
+            if (args) {
+                for (auto *s : snap) s->handler->Invoke(static_cast<IBluetoothLEAdvertisementWatcher_ *>(this), args);
+                args->Release();
+            }
+            for (auto *s : snap) s->drop();
+            Release();
+        }
+        return S_OK;
+    }
     HRESULT WINAPI add_Received(tt::IUnknown *, EventRegistrationToken *t) override { if (!probe_out_val(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
     HRESULT WINAPI remove_Received(EventRegistrationToken) override { return S_OK; }
-    HRESULT WINAPI add_Stopped(tt::IUnknown *, EventRegistrationToken *t) override { if (!probe_out_val(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
-    HRESULT WINAPI remove_Stopped(EventRegistrationToken) override { return S_OK; }
+    HRESULT WINAPI add_Stopped(tt::IUnknown *h, EventRegistrationToken *t) override
+    {
+        if (!probe_out_val(t)) return E_POINTER;
+        t->value = 0;
+        if (!h || !probe_com_iface(h, 4)) return E_INVALIDARG;
+        int64_t tok = next_event_token();
+        auto *sh = reinterpret_cast<IAdvWatcherStoppedHandler_ *>(h);
+        auto *slot = new (std::nothrow) StoppedSlot{ 1, tok, sh };
+        if (!slot) return E_OUTOFMEMORY;
+        sh->AddRef();
+        pthread_mutex_lock(&mu_);
+        stopped_handlers_.push_back(slot);
+        pthread_mutex_unlock(&mu_);
+        t->value = tok;
+        return S_OK;
+    }
+    HRESULT WINAPI remove_Stopped(EventRegistrationToken t) override
+    {
+        StoppedSlot *old = nullptr;
+        pthread_mutex_lock(&mu_);
+        for (auto it = stopped_handlers_.begin(); it != stopped_handlers_.end(); ++it) {
+            if ((*it)->tok == t.value) { old = *it; stopped_handlers_.erase(it); break; }
+        }
+        pthread_mutex_unlock(&mu_);
+        if (old) old->drop();
+        return S_OK;
+    }
 };
 
 class BluetoothLEAdvWatcherFactory final : public tt::IActivationFactory {
@@ -6986,9 +7171,11 @@ class UsbDeviceFactory final : public tt::IActivationFactory {
         }
         HRESULT WINAPI GetDeviceSelectorVidPidOnly(uint32_t vid, uint32_t pid, HSTRING *v) override
         {
-            char buf[160];
+            if (!v) return E_INVALIDARG;
+            char buf[288];
             snprintf(buf, sizeof(buf),
-                "System.DeviceInterface.WinUsb.UsbVendorId:=%u AND System.DeviceInterface.WinUsb.UsbProductId:=%u", vid, pid);
+                "System.Devices.InterfaceClassGuid:=\"{DEE824EF-729B-4A0E-9C14-B7117D33A817}\" AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True AND System.DeviceInterface.WinUsb.UsbVendorId:=%d AND System.DeviceInterface.WinUsb.UsbProductId:=%d",
+                (int32_t)vid, (int32_t)pid);
             return make_hstring_ascii_out(buf, v);
         }
         HRESULT WINAPI GetDeviceClassSelector(tt::IInspectable *, HSTRING *v) override
@@ -7003,8 +7190,8 @@ class UsbDeviceFactory final : public tt::IActivationFactory {
         }
     };
     S1 s1_;
-    ~UsbDeviceFactory() = default;
 public:
+    ~UsbDeviceFactory() = default;
     UsbDeviceFactory() { s1_.outer = this; }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -7017,7 +7204,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { return singleton_release(&refs_); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IUsbDeviceStatics_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Devices.Usb.UsbDevice", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -7130,7 +7317,7 @@ class GraphicsCaptureSessionFactory final : public tt::IActivationFactory {
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
-        HRESULT WINAPI IsSupported(uint8_t *r) override { if (!probe_out_val(r)) return E_POINTER; *r = 0; return S_OK; }
+        HRESULT WINAPI IsSupported(uint8_t *r) override { if (!probe_out_val(r)) return E_POINTER; *r = 1; return S_OK; }
     };
     S1 s1_;
     ~GraphicsCaptureSessionFactory() = default;
@@ -7709,8 +7896,8 @@ public:
 
 class PackageManagerFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
-    ~PackageManagerFactory() = default;
 public:
+    ~PackageManagerFactory() = default;
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!probe_out_ptr(ppv)) return E_POINTER;
@@ -7721,7 +7908,7 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { return singleton_release(&refs_); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Management.Deployment.PackageManager", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
@@ -9619,8 +9806,24 @@ struct IHolographicSpaceStatics3_ : tt::IInspectable {
     virtual HRESULT WINAPI get_IsConfigured(uint8_t *v) = 0;
 };
 
+TT_GUID(IID_IHolographicSpaceInterop_, 0x5c4ee536, 0x6a98, 0x4b86, 0xa1,0x70, 0x58,0x70,0x13,0xd6,0xfd,0x4b);
+
+struct IHolographicSpaceInterop_ : tt::IInspectable {
+    virtual HRESULT WINAPI CreateForWindow(HWND window, const GUID &iid, void **out) = 0;
+};
+
 class HolographicSpaceFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
+    struct Interop final : IHolographicSpaceInterop_ {
+        HolographicSpaceFactory *outer;
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI CreateForWindow(HWND, const GUID &, void **out) override { if (!probe_out_ptr(out)) return E_POINTER; return E_NOTIMPL; }
+    };
     struct S2 final : IHolographicSpaceStatics2_ {
         HolographicSpaceFactory *outer;
         HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
@@ -9644,10 +9847,10 @@ class HolographicSpaceFactory final : public tt::IActivationFactory {
         HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
         HRESULT WINAPI get_IsConfigured(uint8_t *v) override { if (!probe_out_val(v)) return E_POINTER; *v = 0; return S_OK; }
     };
-    S2 s2_; S3 s3_;
+    Interop interop_; S2 s2_; S3 s3_;
 public:
     ~HolographicSpaceFactory() = default;
-    HolographicSpaceFactory() { s2_.outer = this; s3_.outer = this; }
+    HolographicSpaceFactory() { interop_.outer = this; s2_.outer = this; s3_.outer = this; }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!probe_out_ptr(ppv)) return E_POINTER;
@@ -9655,6 +9858,7 @@ public:
         if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
             AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
         }
+        if (id == IID_IHolographicSpaceInterop_) { AddRef(); *ppv = static_cast<IHolographicSpaceInterop_ *>(&interop_); return S_OK; }
         if (id == IID_IHolographicSpaceStatics2_) { AddRef(); *ppv = static_cast<IHolographicSpaceStatics2_ *>(&s2_); return S_OK; }
         if (id == IID_IHolographicSpaceStatics3_) { AddRef(); *ppv = static_cast<IHolographicSpaceStatics3_ *>(&s3_); return S_OK; }
         return E_NOINTERFACE;
@@ -10650,26 +10854,26 @@ TT_WINRT_CLASS(FoundationUri,                   u"Windows.Foundation.Uri",      
 TT_WINRT_CLASS(ToastNotification,               u"Windows.UI.Notifications.ToastNotification",                                       create_obj<ToastNotificationFactory>)
 TT_WINRT_CLASS(ToastNotificationManager,        u"Windows.UI.Notifications.ToastNotificationManager",                                create_obj<ToastNotificationManagerFactory>)
 TT_WINRT_CLASS(CoreDragDropManager,             u"Windows.ApplicationModel.DataTransfer.DragDrop.Core.CoreDragDropManager",          create_obj<CoreDragDropManagerFactory>)
-TT_WINRT_CLASS(IsolatedWindowsEnvironmentHost,  u"Windows.Security.Isolation.IsolatedWindowsEnvironmentHost",                        create_obj<IsolatedWindowsEnvironmentHostFactory>)
+TT_WINRT_CLASS(IsolatedWindowsEnvironmentHost,  u"Windows.Security.Isolation.IsolatedWindowsEnvironmentHost",                        get_singleton_obj<IsolatedWindowsEnvironmentHostFactory>)
 
 /* p2-2-launcher-web.md (50) */
-TT_WINRT_CLASS(PackageManager,                  u"Windows.Management.Deployment.PackageManager",                                     create_obj<PackageManagerFactory>)
+TT_WINRT_CLASS(PackageManager,                  u"Windows.Management.Deployment.PackageManager",                                     get_singleton_obj<PackageManagerFactory>)
 TT_WINRT_CLASS(AppCapability,                   u"Windows.Security.Authorization.AppCapabilityAccess.AppCapability",                 create_obj<AppCapabilityFactory>)
-TT_WINRT_CLASS(CryptographicBuffer,             u"Windows.Security.Cryptography.CryptographicBuffer",                                create_obj<CryptographicBufferFactory>)
+TT_WINRT_CLASS(CryptographicBuffer,             u"Windows.Security.Cryptography.CryptographicBuffer",                                get_singleton_obj<CryptographicBufferFactory>)
 TT_WINRT_CLASS(KeyCredentialManager,            u"Windows.Security.Credentials.KeyCredentialManager",                                create_obj<KeyCredentialManagerFactory>)
 TT_WINRT_CLASS(Geolocator,                      u"Windows.Devices.Geolocation.Geolocator",                                           create_obj<GeolocatorFactory>)
 TT_WINRT_CLASS(GraphicsCaptureSession,          u"Windows.Graphics.Capture.GraphicsCaptureSession",                                  create_obj<GraphicsCaptureSessionFactory>)
 TT_WINRT_CLASS(ThreadPool,                      u"Windows.System.Threading.ThreadPool",                                              create_obj<ThreadPoolFactory>)
-TT_WINRT_CLASS(DesignMode,                      u"Windows.ApplicationModel.DesignMode",                                              create_obj<DesignModeFactory>)
-TT_WINRT_CLASS(Package,                         u"Windows.ApplicationModel.Package",                                                 create_obj<PackageFactory>)
-TT_WINRT_CLASS(BluetoothAdapter,                u"Windows.Devices.Bluetooth.BluetoothAdapter",                                       create_obj<BluetoothAdapterFactory>)
+TT_WINRT_CLASS(DesignMode,                      u"Windows.ApplicationModel.DesignMode",                                              get_singleton_obj<DesignModeFactory>)
+TT_WINRT_CLASS(Package,                         u"Windows.ApplicationModel.Package",                                                 get_singleton_obj<PackageFactory>)
+TT_WINRT_CLASS(BluetoothAdapter,                u"Windows.Devices.Bluetooth.BluetoothAdapter",                                       get_singleton_obj<BluetoothAdapterFactory>)
 TT_WINRT_CLASS(BluetoothDevice,                 u"Windows.Devices.Bluetooth.BluetoothDevice",                                        create_obj<BluetoothDeviceFactory>)
 TT_WINRT_CLASS(BluetoothLEAdvWatcher,           u"Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher",          create_obj<BluetoothLEAdvWatcherFactory>)
 TT_WINRT_CLASS(BluetoothLEDevice,               u"Windows.Devices.Bluetooth.BluetoothLEDevice",                                      create_obj<BluetoothLEDeviceFactory>)
 TT_WINRT_CLASS(DeviceAccessInformation,         u"Windows.Devices.Enumeration.DeviceAccessInformation",                              create_obj<DeviceAccessInformationFactory>)
 TT_WINRT_CLASS(DeviceInformation,               u"Windows.Devices.Enumeration.DeviceInformation",                                    create_obj<DeviceInformationFactory>)
 TT_WINRT_CLASS(Radio,                           u"Windows.Devices.Radios.Radio",                                                     create_obj<RadioFactory>)
-TT_WINRT_CLASS(UsbDevice,                       u"Windows.Devices.Usb.UsbDevice",                                                    create_obj<UsbDeviceFactory>)
+TT_WINRT_CLASS(UsbDevice,                       u"Windows.Devices.Usb.UsbDevice",                                                    get_singleton_obj<UsbDeviceFactory>)
 TT_WINRT_CLASS(ApplicationLanguages,            u"Windows.Globalization.ApplicationLanguages",                                       get_singleton_obj<ApplicationLanguagesFactory>)
 TT_WINRT_CLASS(GeographicRegion,                u"Windows.Globalization.GeographicRegion",                                           get_singleton_obj<GeographicRegionFactory>)
 TT_WINRT_CLASS(GlobalizationPreferences,        u"Windows.System.UserProfile.GlobalizationPreferences",                              get_singleton_obj<GlobalizationPreferencesFactory>)
@@ -10735,16 +10939,16 @@ DEFINE_WINRT_DLL_AF(dataexchange,
     { u"Windows.ApplicationModel.DataTransfer.DragDrop.Core.CoreDragDropManager", create_obj<CoreDragDropManagerFactory> })
 
 DEFINE_WINRT_DLL_AF(hvsimanagementapi,
-    { u"Windows.Security.Isolation.IsolatedWindowsEnvironmentHost", create_obj<IsolatedWindowsEnvironmentHostFactory> })
+    { u"Windows.Security.Isolation.IsolatedWindowsEnvironmentHost", get_singleton_obj<IsolatedWindowsEnvironmentHostFactory> })
 
 DEFINE_WINRT_DLL_AF(appxdeploymentclient,
-    { u"Windows.Management.Deployment.PackageManager", create_obj<PackageManagerFactory> })
+    { u"Windows.Management.Deployment.PackageManager", get_singleton_obj<PackageManagerFactory> })
 
 DEFINE_WINRT_DLL_AF(capabilityaccessmanagerclient,
     { u"Windows.Security.Authorization.AppCapabilityAccess.AppCapability", create_obj<AppCapabilityFactory> })
 
 DEFINE_WINRT_DLL_AF(cryptowinrt,
-    { u"Windows.Security.Cryptography.CryptographicBuffer", create_obj<CryptographicBufferFactory> },
+    { u"Windows.Security.Cryptography.CryptographicBuffer", get_singleton_obj<CryptographicBufferFactory> },
     { u"Windows.Security.Credentials.KeyCredentialManager", create_obj<KeyCredentialManagerFactory> })
 
 DEFINE_WINRT_DLL_AF(geolocation,
@@ -10757,11 +10961,11 @@ DEFINE_WINRT_DLL_AF(threadpoolwinrt,
     { u"Windows.System.Threading.ThreadPool", create_obj<ThreadPoolFactory> })
 
 DEFINE_WINRT_DLL_AF(win_appmodel,
-    { u"Windows.ApplicationModel.DesignMode", create_obj<DesignModeFactory> },
-    { u"Windows.ApplicationModel.Package", create_obj<PackageFactory> })
+    { u"Windows.ApplicationModel.DesignMode", get_singleton_obj<DesignModeFactory> },
+    { u"Windows.ApplicationModel.Package", get_singleton_obj<PackageFactory> })
 
 DEFINE_WINRT_DLL_AF(win_dev_bt,
-    { u"Windows.Devices.Bluetooth.BluetoothAdapter", create_obj<BluetoothAdapterFactory> },
+    { u"Windows.Devices.Bluetooth.BluetoothAdapter", get_singleton_obj<BluetoothAdapterFactory> },
     { u"Windows.Devices.Bluetooth.BluetoothDevice", create_obj<BluetoothDeviceFactory> },
     { u"Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher", create_obj<BluetoothLEAdvWatcherFactory> },
     { u"Windows.Devices.Bluetooth.BluetoothLEDevice", create_obj<BluetoothLEDeviceFactory> })
@@ -10774,7 +10978,7 @@ DEFINE_WINRT_DLL_AF(win_dev_radios,
     { u"Windows.Devices.Radios.Radio", create_obj<RadioFactory> })
 
 DEFINE_WINRT_DLL_AF(win_dev_usb,
-    { u"Windows.Devices.Usb.UsbDevice", create_obj<UsbDeviceFactory> })
+    { u"Windows.Devices.Usb.UsbDevice", get_singleton_obj<UsbDeviceFactory> })
 
 DEFINE_WINRT_DLL_AF(win_glob,
     { u"Windows.Globalization.ApplicationLanguages", get_singleton_obj<ApplicationLanguagesFactory> },

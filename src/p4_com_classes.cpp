@@ -1291,10 +1291,99 @@ struct GameStatCategory {
 };
 struct GameStatsData {
     std::u16string gdf_path;
+    std::u16string stats_file;
     GameStatCategory categories[10];
     UINT last_played = 0;
 };
 static std::vector<std::shared_ptr<GameStatsData>> g_game_stats_store;
+
+static std::u16string gameux_extract_gdf_guid(const std::u16string &gdf_path)
+{
+    using fn_load_ex = HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD);
+    using fn_free_lib = BOOL (WINAPI *)(HMODULE);
+    using fn_find_res = HANDLE (WINAPI *)(HMODULE, const WCHAR *, const WCHAR *);
+    using fn_load_res = HANDLE (WINAPI *)(HMODULE, HANDLE);
+    using fn_lock_res = const void *(WINAPI *)(HANDLE);
+    using fn_size_res = DWORD (WINAPI *)(HMODULE, HANDLE);
+    auto pLoad = lookup_fn<fn_load_ex>("kernel32", "LoadLibraryExW");
+    auto pFree = lookup_fn<fn_free_lib>("kernel32", "FreeLibrary");
+    auto pFind = lookup_fn<fn_find_res>("kernel32", "FindResourceW");
+    auto pLRes = lookup_fn<fn_load_res>("kernel32", "LoadResource");
+    auto pLock = lookup_fn<fn_lock_res>("kernel32", "LockResource");
+    auto pSize = lookup_fn<fn_size_res>("kernel32", "SizeofResource");
+    if (!pLoad || !pFree || !pFind || !pLRes || !pLock || !pSize) return {};
+    HMODULE hm = pLoad((const WCHAR *)gdf_path.c_str(), nullptr, 2 /* LOAD_LIBRARY_AS_DATAFILE */);
+    if (!hm) return {};
+    std::u16string out;
+    HANDLE hr = pFind(hm, (const WCHAR *)u"__GDF_XML", (const WCHAR *)u"DATA");
+    if (hr) {
+        DWORD sz = pSize(hm, hr);
+        HANDLE hg = pLRes(hm, hr);
+        const BYTE *p = hg ? (const BYTE *)pLock(hg) : nullptr;
+        if (p && sz >= 38 && sz <= (4u << 20)) {
+            std::string ascii;
+            bool utf16 = (sz >= 2 && ((p[0] == 0xFF && p[1] == 0xFE) || (p[0] == '<' && p[1] == 0)));
+            if (utf16) {
+                size_t start = (p[0] == 0xFF && p[1] == 0xFE) ? 2 : 0;
+                ascii.reserve((sz - start) / 2);
+                for (size_t i = start; i + 1 < sz; i += 2) {
+                    uint16_t ch = (uint16_t)p[i] | ((uint16_t)p[i + 1] << 8);
+                    ascii.push_back(ch < 0x80 ? (char)ch : '?');
+                }
+            } else {
+                ascii.assign((const char *)p, sz);
+            }
+            std::string low = ascii;
+            for (char &c : low) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+            size_t pos = low.find("gameid");
+            if (pos != std::string::npos) {
+                size_t br = ascii.find('{', pos);
+                if (br != std::string::npos && br + 38 <= ascii.size() && ascii[br + 37] == '}') {
+                    out.reserve(38);
+                    for (size_t i = 0; i < 38; i++) {
+                        char c = ascii[br + i];
+                        if (c >= 'a' && c <= 'f') c = (char)(c - 32);
+                        out.push_back((char16_t)(unsigned char)c);
+                    }
+                }
+            }
+        }
+    }
+    pFree(hm);
+    return out;
+}
+
+static std::u16string gameux_build_stats_path(const std::u16string &gdf_path)
+{
+    std::u16string guid = gameux_extract_gdf_guid(gdf_path);
+    if (guid.empty()) return {};
+    using fn_shgfp = HRESULT (WINAPI *)(HWND, int, HANDLE, DWORD, WCHAR *);
+    auto pShgfp = lookup_fn<fn_shgfp>("shell32", "SHGetFolderPathW");
+    WCHAR base[MAX_PATH] = {};
+    if (!pShgfp || pShgfp(nullptr, 0x001C /* CSIDL_LOCAL_APPDATA */, nullptr, 0, base) != S_OK || !base[0])
+        return {};
+    std::u16string p((const char16_t *)base);
+    if (!p.empty() && p.back() != u'\\') p.push_back(u'\\');
+    p += u"Microsoft\\Windows\\GameExplorer\\GameStatistics\\";
+    p += guid;
+    p.push_back(u'\\');
+    p += guid;
+    p += u".gamestats";
+    return p;
+}
+
+static void gameux_ensure_dirs(const std::u16string &file_path)
+{
+    using fn_mkdir = BOOL (WINAPI *)(const WCHAR *, void *);
+    auto pMkdir = lookup_fn<fn_mkdir>("kernel32", "CreateDirectoryW");
+    if (!pMkdir) return;
+    for (size_t i = 3; i < file_path.size(); i++) {
+        if (file_path[i] == u'\\') {
+            std::u16string sub = file_path.substr(0, i);
+            pMkdir((const WCHAR *)sub.c_str(), nullptr);
+        }
+    }
+}
 
 class GameExplorerObj final : public tt::Com<GameExplorerObj, IGameExplorer_> {
     class Explorer2TearOff final : public IGameExplorer2_ {
@@ -1432,12 +1521,20 @@ public:
 };
 
 class GameStatisticsObj final : public tt::Com<GameStatisticsObj, IGameStatistics_> {
-    std::shared_ptr<GameStatsData> data_;
-    static constexpr UINT kMaxLen = 60;
+    std::shared_ptr<GameStatsData> saved_;
+    GameStatsData local_;
+    static constexpr UINT kMaxCatLen = 60;
+    static constexpr UINT kMaxNameLen = 30;
+    static constexpr UINT kMaxValLen = 30;
     static constexpr WORD kMaxCats = 10;
     static constexpr WORD kMaxStats = 10;
 public:
-    explicit GameStatisticsObj(std::shared_ptr<GameStatsData> d) : data_(std::move(d)) {}
+    explicit GameStatisticsObj(std::shared_ptr<GameStatsData> d) : saved_(std::move(d))
+    {
+        pthread_mutex_lock(&g_gameux_mu);
+        local_ = *saved_;
+        pthread_mutex_unlock(&g_gameux_mu);
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1453,19 +1550,19 @@ public:
     HRESULT WINAPI GetMaxCategoryLength(UINT *cch) override
     {
         if (!cch || !tt_mem_writable(cch, sizeof(UINT))) return E_INVALIDARG;
-        *cch = kMaxLen;
+        *cch = kMaxCatLen;
         return S_OK;
     }
     HRESULT WINAPI GetMaxNameLength(UINT *cch) override
     {
         if (!cch || !tt_mem_writable(cch, sizeof(UINT))) return E_INVALIDARG;
-        *cch = kMaxLen;
+        *cch = kMaxNameLen;
         return S_OK;
     }
     HRESULT WINAPI GetMaxValueLength(UINT *cch) override
     {
         if (!cch || !tt_mem_writable(cch, sizeof(UINT))) return E_INVALIDARG;
-        *cch = kMaxLen;
+        *cch = kMaxValLen;
         return S_OK;
     }
     HRESULT WINAPI GetMaxCategories(WORD *pMax) override
@@ -1485,11 +1582,12 @@ public:
         if (categoryIndex >= kMaxCats) return E_INVALIDARG;
         std::u16string t;
         if (!safe_read_wstr(title, &t, true)) return E_INVALIDARG;
-        if (t.size() > kMaxLen) t.resize(kMaxLen);
+        bool trunc = t.size() > kMaxCatLen;
+        if (trunc) t.resize(kMaxCatLen);
         pthread_mutex_lock(&g_gameux_mu);
-        data_->categories[categoryIndex].title = t;
+        local_.categories[categoryIndex].title = t;
         pthread_mutex_unlock(&g_gameux_mu);
-        return S_OK;
+        return trunc ? S_FALSE : S_OK;
     }
     HRESULT WINAPI GetCategoryTitle(WORD categoryIndex, WCHAR **pTitle) override
     {
@@ -1497,7 +1595,7 @@ public:
         *pTitle = nullptr;
         if (categoryIndex >= kMaxCats) return E_INVALIDARG;
         pthread_mutex_lock(&g_gameux_mu);
-        std::u16string t = data_->categories[categoryIndex].title;
+        std::u16string t = local_.categories[categoryIndex].title;
         pthread_mutex_unlock(&g_gameux_mu);
         if (t.empty()) return S_OK;
         WCHAR *p = alloc_cotask_wstr(t);
@@ -1513,8 +1611,8 @@ public:
         if (pName) *pName = nullptr;
         if (pValue) *pValue = nullptr;
         pthread_mutex_lock(&g_gameux_mu);
-        std::u16string nm = data_->categories[categoryIndex].stats[statIndex].name;
-        std::u16string vl = data_->categories[categoryIndex].stats[statIndex].value;
+        std::u16string nm = local_.categories[categoryIndex].stats[statIndex].name;
+        std::u16string vl = local_.categories[categoryIndex].stats[statIndex].value;
         pthread_mutex_unlock(&g_gameux_mu);
         WCHAR *pn = nullptr, *pv = nullptr;
         if (pName && !nm.empty()) {
@@ -1532,22 +1630,50 @@ public:
     HRESULT WINAPI SetStatistic(WORD categoryIndex, WORD statIndex, const WCHAR *name, const WCHAR *value) override
     {
         if (categoryIndex >= kMaxCats || statIndex >= kMaxStats) return E_INVALIDARG;
+        if (!name) {
+            pthread_mutex_lock(&g_gameux_mu);
+            local_.categories[categoryIndex].stats[statIndex].name.clear();
+            local_.categories[categoryIndex].stats[statIndex].value.clear();
+            pthread_mutex_unlock(&g_gameux_mu);
+            return S_FALSE;
+        }
         std::u16string nm, vl;
-        if (!safe_read_wstr(name, &nm, true) || !safe_read_wstr(value, &vl, true)) return E_INVALIDARG;
-        if (nm.size() > kMaxLen) nm.resize(kMaxLen);
-        if (vl.size() > kMaxLen) vl.resize(kMaxLen);
+        if (!safe_read_wstr(name, &nm, false) || !safe_read_wstr(value, &vl, true)) return E_INVALIDARG;
+        bool trunc = (nm.size() > kMaxNameLen) || (vl.size() > kMaxValLen);
+        if (nm.size() > kMaxNameLen) nm.resize(kMaxNameLen);
+        if (vl.size() > kMaxValLen) vl.resize(kMaxValLen);
         pthread_mutex_lock(&g_gameux_mu);
-        data_->categories[categoryIndex].stats[statIndex].name = nm;
-        data_->categories[categoryIndex].stats[statIndex].value = vl;
+        local_.categories[categoryIndex].stats[statIndex].name = nm;
+        local_.categories[categoryIndex].stats[statIndex].value = vl;
         pthread_mutex_unlock(&g_gameux_mu);
+        return trunc ? S_FALSE : S_OK;
+    }
+    HRESULT WINAPI Save(BOOL) override
+    {
+        std::u16string sfile;
+        pthread_mutex_lock(&g_gameux_mu);
+        *saved_ = local_;
+        sfile = saved_->stats_file;
+        pthread_mutex_unlock(&g_gameux_mu);
+        if (!sfile.empty()) {
+            gameux_ensure_dirs(sfile);
+            using fn_cf = HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+            using fn_ch = BOOL (WINAPI *)(HANDLE);
+            auto pCf = lookup_fn<fn_cf>("kernel32", "CreateFileW");
+            auto pCh = lookup_fn<fn_ch>("kernel32", "CloseHandle");
+            if (pCf && pCh) {
+                HANDLE h = pCf((const WCHAR *)sfile.c_str(), 0x40000000u /* GENERIC_WRITE */,
+                               3 /* FILE_SHARE_READ|WRITE */, nullptr, 2 /* CREATE_ALWAYS */, 0x80, nullptr);
+                if (h && h != (HANDLE)(LONG_PTR)-1) pCh(h);
+            }
+        }
         return S_OK;
     }
-    HRESULT WINAPI Save(BOOL) override { return S_OK; }
     HRESULT WINAPI SetLastPlayedCategory(UINT categoryIndex) override
     {
         if (categoryIndex >= kMaxCats) return E_INVALIDARG;
         pthread_mutex_lock(&g_gameux_mu);
-        data_->last_played = categoryIndex;
+        local_.last_played = categoryIndex;
         pthread_mutex_unlock(&g_gameux_mu);
         return S_OK;
     }
@@ -1555,7 +1681,7 @@ public:
     {
         if (!pCategoryIndex || !tt_mem_writable(pCategoryIndex, sizeof(UINT))) return E_INVALIDARG;
         pthread_mutex_lock(&g_gameux_mu);
-        *pCategoryIndex = data_->last_played;
+        *pCategoryIndex = local_.last_played;
         pthread_mutex_unlock(&g_gameux_mu);
         return S_OK;
     }
@@ -1586,6 +1712,7 @@ public:
 
         std::shared_ptr<GameStatsData> found;
         DWORD result = GAMESTATS_OPEN_OPENED_;
+        bool need_create = false;
         pthread_mutex_lock(&g_gameux_mu);
         for (const auto &s : g_game_stats_store) {
             if (ascii_ieq(s->gdf_path, gdf)) { found = s; break; }
@@ -1595,12 +1722,24 @@ public:
                 pthread_mutex_unlock(&g_gameux_mu);
                 return (HRESULT)0x80070002; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
             }
-            found = std::make_shared<GameStatsData>();
-            found->gdf_path = gdf;
-            g_game_stats_store.push_back(found);
-            result = GAMESTATS_OPEN_CREATED_;
+            need_create = true;
         }
         pthread_mutex_unlock(&g_gameux_mu);
+        if (need_create) {
+            std::u16string sfile = gameux_build_stats_path(gdf);
+            pthread_mutex_lock(&g_gameux_mu);
+            for (const auto &s : g_game_stats_store) {
+                if (ascii_ieq(s->gdf_path, gdf)) { found = s; break; }
+            }
+            if (!found) {
+                found = std::make_shared<GameStatsData>();
+                found->gdf_path = gdf;
+                found->stats_file = std::move(sfile);
+                g_game_stats_store.push_back(found);
+                result = GAMESTATS_OPEN_CREATED_;
+            }
+            pthread_mutex_unlock(&g_gameux_mu);
+        }
 
         auto *obj = new (std::nothrow) GameStatisticsObj(std::move(found));
         if (!obj) return E_OUTOFMEMORY;
@@ -1613,11 +1752,17 @@ public:
     {
         std::u16string gdf;
         if (!safe_read_wstr(GDFBinaryPath, &gdf, false) || gdf.empty()) return E_INVALIDARG;
+        std::u16string sfile;
         pthread_mutex_lock(&g_gameux_mu);
         for (auto it = g_game_stats_store.begin(); it != g_game_stats_store.end(); ++it) {
-            if (ascii_ieq((*it)->gdf_path, gdf)) { g_game_stats_store.erase(it); break; }
+            if (ascii_ieq((*it)->gdf_path, gdf)) { sfile = (*it)->stats_file; g_game_stats_store.erase(it); break; }
         }
         pthread_mutex_unlock(&g_gameux_mu);
+        if (!sfile.empty()) {
+            using fn_del = BOOL (WINAPI *)(const WCHAR *);
+            if (auto pDel = lookup_fn<fn_del>("kernel32", "DeleteFileW"))
+                pDel((const WCHAR *)sfile.c_str());
+        }
         return S_OK;
     }
 };
