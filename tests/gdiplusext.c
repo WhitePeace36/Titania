@@ -41,7 +41,7 @@ static void test_exports(void)
     SetLastError(0xdeadbeef);
     CHECK(GetProcAddress(gp, "GdipNoSuchFunction") == NULL);
     EXPECT(GetLastError(), ERROR_PROC_NOT_FOUND);
-    CHECK(GetProcAddress(gp, (LPCSTR)(ULONG_PTR)631) == NULL);
+    CHECK(GetProcAddress(gp, (LPCSTR)(ULONG_PTR)9999) == NULL);
 }
 
 /* ------------------------------------------------------------------ property items */

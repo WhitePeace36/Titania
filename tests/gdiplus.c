@@ -45,14 +45,28 @@ static ARGB pixel(GpBitmap *b, INT x, INT y)
     return c;
 }
 /* loads data through a strict stream and checks that nothing read at or past its end */
+static ULONG STDMETHODCALLTYPE strict_heap_release_(IStream *s)
+{
+    strict_stream *t = strict_of_(s);
+    ULONG r = InterlockedDecrement(&t->ref);
+    if (!r) free(t);
+    return r;
+}
 static GpBitmap *load_strict(const BYTE *data, ULONG size, BOOL cross)
 {
-    strict_stream t;
-    strict_stream_init(&t, data, size);
-    t.strict_cross = cross;
+    static IStreamVtbl heap_vtbl;
+    if (!heap_vtbl.Release) {
+        heap_vtbl = strict_stream_vtbl;
+        heap_vtbl.Release = strict_heap_release_;
+    }
+    strict_stream *t = (strict_stream *)malloc(sizeof *t);
+    strict_stream_init(t, data, size);
+    t->iface.lpVtbl = &heap_vtbl;
+    t->strict_cross = cross;
     GpBitmap *b = NULL;
-    EXPECT(GdipCreateBitmapFromStream(&t.iface, &b), Ok);
-    CHECK(strict_stream_ok(&t));
+    EXPECT(GdipCreateBitmapFromStream(&t->iface, &b), Ok);
+    CHECK(strict_stream_ok(t));
+    IStream_Release(&t->iface);
     return b;
 }
 /* the bytes an HGLOBAL stream holds */
