@@ -2503,15 +2503,31 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationProcess(HANDLE h, int cls, void *bu
  * NtQueryInformationProcess and GetProcessInformation. */
 static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bool probe_guest = true)
 {
-    {
-        tt::Ref r;
-        if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_PROCESS, r)) return st;
-        if (h != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(h, 0x0200 /* PROCESS_SET_INFORMATION */)) return ST_ACCESS_DENIED;
+    switch (cls) {
+    case 18: if (len != 2) return ST_INFO_LENGTH_MISMATCH; if (!buf) return ST_ACCESS_VIOLATION; break;
+    case 21: if (len != sizeof(ULONG_PTR)) return ST_INFO_LENGTH_MISMATCH; if (!buf) return ST_ACCESS_VIOLATION; break;
+    case 22: case 33: if (len != 4) return ST_INFO_LENGTH_MISMATCH; if (!buf) return ST_ACCESS_VIOLATION; break;
+    case 12: case 29: case 31: case 39: if (!buf || len != 4) return ST_INFO_LENGTH_MISMATCH; break;
+    case 34: if (TT_64) return ST_INVALID_PARAMETER; if (!buf || len != 4) return ST_INFO_LENGTH_MISMATCH; break;
+    case 40: if (!buf || len < sizeof(void *)) return ST_INFO_LENGTH_MISMATCH; break;
+    case 52: case 97: if (!buf || len != 8) return ST_INFO_LENGTH_MISMATCH; break;
+    case 77: if (!buf || len != 12) return ST_INFO_LENGTH_MISMATCH; break;
+    case 0: case 2: case 3: case 4: case 7: case 20: case 24: case 26: case 27: case 30: case 36: case 37: case 38:
+    case 43: case 58: case 60: case 61:
+        return ST_INVALID_INFO_CLASS;
+    default:
+        if (cls < 0 || cls > 120) return ST_INVALID_INFO_CLASS;
+        break;
     }
     if (probe_guest) {
         NTSTATUS pst = 0;
         /* Probe non-NULL user buffers (NULL returns ST_INFO_LENGTH_MISMATCH per existing tests/threads.c assertions for cls 12/31/39/40/52). */
         if (buf && len && !tt_probe_read_range(buf, len, &pst)) return (NTSTATUS_)pst;
+    }
+    {
+        tt::Ref r;
+        if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_PROCESS, r)) return st;
+        if (h != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(h, 0x0200 /* PROCESS_SET_INFORMATION */)) return ST_ACCESS_DENIED;
     }
     const NTSTATUS_ ST_PRIVILEGE_NOT_HELD = (NTSTATUS_)0xC0000061;
     extern LONG tt_process_sched_info(bool set, HANDLE h, int cls, void *buf, ULONG len, ULONG *ret);
@@ -2655,8 +2671,22 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         NTSTATUS pst = 0;
         if (!tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
     }
-    if (cls == 0 && len != (TT_64 ? 48u : 28u)) {
-        if (!TT_64 && ret) { ULONG sz = 28u; memcpy(ret, &sz, sizeof sz); }
+    ULONG fixed_need = 0;
+    switch (cls) {
+    case 0:  fixed_need = TT_64 ? 48u : 28u; break;
+    case 1:  fixed_need = 32u; break;
+    case 9:  fixed_need = (ULONG)sizeof(void *); break;
+    case 12: fixed_need = 4u; break;
+    case 17: fixed_need = 1u; break;
+    case 20: fixed_need = 4u; break;
+    case 23: fixed_need = 16u; break;
+    case 38: break; /* variable length */
+    default:
+        if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); }
+        return ST_INVALID_INFO_CLASS;
+    }
+    if (fixed_need && len != fixed_need) {
+        if (ret && (cls != 0 || !TT_64)) memcpy(ret, &fixed_need, sizeof fixed_need);
         return ST_INFO_LENGTH_MISMATCH;
     }
     if (probe_guest && len) {
@@ -2815,13 +2845,60 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf
 }
 static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len, bool probe_guest)
 {
-    NTSTATUS pst = 0;
-    /* Probe non-NULL user buffers (NULL returns ST_INFO_LENGTH_MISMATCH per existing tests/threads.c assertions for cls 12/31/39/40/52). */
-    if (probe_guest && buf && len && !tt_probe_read_range(buf, len, &pst)) return (NTSTATUS_)pst;
-    if (cls == 7) {
+    switch (cls) {
+    case 5:   /* ThreadImpersonationToken */
+        if (len != sizeof(HANDLE)) return ST_INFO_LENGTH_MISMATCH;
+        if (!buf) return ST_ACCESS_VIOLATION;
+        break;
+    case 7:   /* ThreadEnableAlignmentFaultFixup */
         if (len != 1) return ST_INFO_LENGTH_MISMATCH;
         if (!buf) return ST_ACCESS_VIOLATION;
+        break;
+    case 17:  /* ThreadHideFromDebugger */
+        if (len != 0) return ST_INFO_LENGTH_MISMATCH;
+        break;
+    case 38:  /* ThreadNameInformation */
+        if (len < sizeof(UNICODE_STRING)) return ST_INFO_LENGTH_MISMATCH;
+        if (!buf) return probe_guest ? ST_ACCESS_VIOLATION : ST_INVALID_PARAMETER;
+        break;
+    case 2: case 3: case 10: case 13: case 14: case 18: case 22: case 24:
+    case 25: case 33: case 36: case 42: case 43: case 50: case 53:
+        if (len != 4) return ST_INFO_LENGTH_MISMATCH;
+        if (!buf) return ST_ACCESS_VIOLATION;
+        break;
+    case 4: case 9: case 15:
+        if (len != sizeof(ULONG_PTR)) return ST_INFO_LENGTH_MISMATCH;
+        if (!buf) return ST_ACCESS_VIOLATION;
+        break;
+    case 29:  /* ThreadWow64Context */
+        if (len != 716) return ST_INFO_LENGTH_MISMATCH;
+        if (!buf) return ST_ACCESS_VIOLATION;
+        break;
+    case 30: case 41:
+        if (len != sizeof(ULONG_PTR) + 8) return ST_INFO_LENGTH_MISMATCH;
+        if (!buf) return ST_ACCESS_VIOLATION;
+        break;
+    case 39:  /* ThreadSelectedCpuSets */
+        if (len & 3u) return ST_INFO_LENGTH_MISMATCH;
+        if (len && !buf) return ST_ACCESS_VIOLATION;
+        break;
+    case 44:
+        if (len != 8) return ST_INFO_LENGTH_MISMATCH;
+        if (!buf) return ST_ACCESS_VIOLATION;
+        break;
+    case 48:
+        if (len < 4) return ST_INFO_LENGTH_MISMATCH;
+        if (!buf) return ST_ACCESS_VIOLATION;
+        break;
+    case 49:
+        if (len != 12) return ST_INFO_LENGTH_MISMATCH;
+        if (!buf) return ST_ACCESS_VIOLATION;
+        break;
+    default:
+        return ST_INVALID_INFO_CLASS;
     }
+    NTSTATUS pst = 0;
+    if (probe_guest && buf && len && !tt_probe_read_range(buf, len, &pst)) return (NTSTATUS_)pst;
     tt::Ref href;
     tt_thread *t = NULL;
     if (h == (HANDLE)(LONG_PTR)-2) {
@@ -3209,6 +3286,7 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
     NTSTATUS pst = 0;
     if (ret && !tt_probe_write_range(ret, sizeof *ret, &pst)) return (NTSTATUS_)pst;
     if (len && !tt_probe_write_range(b, len, &pst)) return (NTSTATUS_)pst;
+    if (cls < 0 || cls > 3) return ST_INVALID_INFO_CLASS;
     bool is_self_proc = (h == (HANDLE)(LONG_PTR)-1);
     bool is_ptok = tt_is_pseudo_token(h);
     tt::Ref o;
@@ -4290,9 +4368,6 @@ static WINAPI NTSTATUS_ tt_NtQueryKey(HANDLE k, int cls, void *buf, ULONG len, U
 static WINAPI NTSTATUS_ tt_NtSetInformationKey(HANDLE k, ULONG cls, const void *info, ULONG len)
 {
     TT_REG_CALL;
-    NTSTATUS pst = 0;
-    if (len && !tt_probe_read_range(info, len, &pst)) return (NTSTATUS_)pst;
-    if (NTSTATUS_ st = key_ref(k)) return st;
     ULONG need_len = 0;
     switch (cls) {
     case 0: need_len = 8; break;   /* KeyWriteTimeInformation */
@@ -4301,6 +4376,9 @@ static WINAPI NTSTATUS_ tt_NtSetInformationKey(HANDLE k, ULONG cls, const void *
     default: return ST_INVALID_INFO_CLASS;
     }
     if (len != need_len) return ST_INFO_LENGTH_MISMATCH;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(info, len, &pst)) return (NTSTATUS_)pst;
+    if (NTSTATUS_ st = key_ref(k)) return st;
     uint8_t local[8] = {};
     memcpy(local, info, need_len);
     extern LONG tt_reg_set_info(HANDLE h, int cls, const void *info, ULONG len);

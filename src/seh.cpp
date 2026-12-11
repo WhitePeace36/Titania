@@ -1315,6 +1315,32 @@ static void log_exec_av_diag(const char *tag, const EXCEPTION_RECORD *rec)
         tt_log("  rtldisp[0..15]: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
                rb[0], rb[1], rb[2], rb[3], rb[4], rb[5], rb[6], rb[7],
                rb[8], rb[9], rb[10], rb[11], rb[12], rb[13], rb[14], rb[15]);
+    if (tt_debug >= 2) {
+        if (icb) {
+            uint8_t ib[64] = {};
+            if (tt_seh_safe_read((uintptr_t)icb, ib, sizeof ib)) {
+                char hex[64 * 3 + 1];
+                for (int i = 0; i < 64; i++) snprintf(hex + i * 3, 4, "%02x%s", ib[i], i < 63 ? " " : "");
+                tt_log("  icb[0..63]: %s\n", hex);
+            }
+        }
+        if (teb) {
+            uint64_t ts[4] = {};
+            if (tt_seh_safe_read((uintptr_t)(teb + 0x2d0), ts, sizeof ts))
+                tt_log("  teb.ic[2d0..2ef]: %#llx %#llx %#llx %#llx\n",
+                       (unsigned long long)ts[0], (unsigned long long)ts[1],
+                       (unsigned long long)ts[2], (unsigned long long)ts[3]);
+        }
+        void *rveh = nullptr;
+        tt::with_module_by_name("ntdll.dll", [&](tt_module *m) {
+            rveh = tt_get_proc_address(m, "RtlAddVectoredExceptionHandler", 0);
+        });
+        uint8_t vb[16] = {};
+        if (rveh && tt_seh_safe_read((uintptr_t)rveh, vb, sizeof vb))
+            tt_log("  rveh@%p[0..15]: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                   rveh, vb[0], vb[1], vb[2], vb[3], vb[4], vb[5], vb[6], vb[7],
+                   vb[8], vb[9], vb[10], vb[11], vb[12], vb[13], vb[14], vb[15]);
+    }
 }
 static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked, bool retriable = false, DWORD64 orig_rip = 0, DWORD64 orig_rsp = 0)
 {
@@ -2713,7 +2739,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
      * callback, would single-step itself (bug: with a callback a "pushfq; or TF; popfq" recursed in the callback until
      * the stack was gone). Windows x64 KiExceptionExit uses iretq so R11 is preserved (not overwritten with RFLAGS).
      * (AC: the CONTEXT keeps it, the dispatcher is the runtime's code and reads unaligned.) */
-    uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x40100;
+    uc->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)0x40500;
     uc->uc_mcontext.gregs[REG_RSP] = (greg_t)&ff->ctx;
     uc->uc_mcontext.gregs[REG_RIP] = (greg_t)kued;
     if (cb && rec->ExceptionAddress != cb) {

@@ -400,7 +400,7 @@ static WCHAR *host_parent_image(DWORD pid)
 
 /* Whether the live host process that started this one (a shell, Steam's reaper) is listed, so that a walk up
  * th32ParentProcessID finds a process (70ee5fe8). Decided here only: false, and no list and no open knows it. */
-constexpr bool SHOW_HOST_PARENT = true;
+constexpr bool SHOW_HOST_PARENT = false;
 
 /* the process has an entry (no symlink followed, nothing parsed) */
 static bool has_entry(DWORD pid)

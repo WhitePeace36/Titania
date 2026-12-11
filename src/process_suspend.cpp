@@ -2017,13 +2017,16 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
             DWORD f = c->ContextFlags;
             extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
             /* only the parts asked for. (Bug: the whole context was copied whatever ContextFlags said.) */
-            if (!set) { tt_context_copy(c, s, f & ~(DWORD)0x40 /* no XSTATE part in it */); c->ContextFlags = f; }
+            if (!set) {
+                if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(c, s, f & ~(DWORD)0x40 /* no XSTATE part in it */);
+                c->ContextFlags = f;
+            }
             else if (!t->init_ctx && !(t->init_ctx = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15))) unstarted = false;
             else {
                 if (s == &init) *t->init_ctx = init;
                 DWORD all = t->init_ctx->ContextFlags;
                 if ((f & CONTEXT_ARCH) != CONTEXT_ARCH) f = 0;   /* Set without this architecture's bit applies nothing and succeeds; this rests on the kernel's structure (each part is tested against its full constant), not on a recorded Windows run */
-                tt_context_copy(t->init_ctx, c, f);
+                if (f) tt_context_copy(t->init_ctx, c, f);
                 t->init_ctx->ContextFlags = all;
             }
         }
@@ -2072,7 +2075,7 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
         CONTEXT keep;
         if (resv) memcpy(&keep, s, sizeof keep);
         if ((f & CONTEXT_ARCH) != CONTEXT_ARCH) f = 0;   /* as for the unstarted thread above: nothing applied, no bad flags kept */
-        tt_context_copy(s, &mine, f);
+        if (f) tt_context_copy(s, &mine, f);
         /* (bug: a second call with other flags replaced the first one's, whose registers were then not applied) */
         s->ContextFlags = had | f;
         /* applies on the return to the program: a record for it now, or the Set fails (more than PE_RECS pending) */
@@ -2081,7 +2084,12 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
     }
     susp_ctx_unlock(t);
     pthread_mutex_unlock(&suspend_lock);
-    if (!err && !set) { memcpy(c, &mine, sizeof mine); c->ContextFlags = f; }
+    if (!err && !set) {
+        extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
+        mine.ContextFlags = CONTEXT_ARCH | (TT_64 ? 0x1Fu : 0x3Fu);
+        if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(c, &mine, f & ~(DWORD)0x40);
+        c->ContextFlags = f;
+    }
     return err;
 }
 BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self)

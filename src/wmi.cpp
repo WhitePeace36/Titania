@@ -772,7 +772,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
             } else {
                 add_b(o, "IPEnabled", up);
                 add_b(o, "DHCPEnabled", true);
-                add_s(o, "ServiceName", physical ? "e1dexpress" : "netvsc");
+                add_s(o, "ServiceName", physical ? "e1dexpress" : "e1i65x64");
                 std::vector<std::string> ips;
                 if (ifas) {
                     auto add_ip = [&](const char *s) {

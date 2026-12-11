@@ -1338,7 +1338,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
                (unsigned)w[8], (unsigned)w[9], (unsigned)w[10], (unsigned)w[11], (unsigned)w[12], (unsigned)w[13], (unsigned)w[14], (unsigned)w[15]);
     }
     ff->rec_arg = &ff->rec; ff->ctx_arg = &ff->ctx;
-    g[REG_EFL] &= ~(greg_t)0x100;
+    g[REG_EFL] &= ~(greg_t)0x40500;
     g[REG_ESP] = (greg_t)(uintptr_t)ff;
     g[REG_EIP] = (greg_t)(uintptr_t)kued;
 }

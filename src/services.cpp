@@ -352,7 +352,7 @@ const std_svc builtins[] = {
     { "Winmgmt", "Windows Management Instrumentation", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
     { "RpcSs", "Remote Procedure Call (RPC)", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k rpcss -p" },
     { "EventLog", "Windows Event Log", 0x20, 2, true, "C:\\windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted -p", nullptr, "Event Log", 5 /* STOP | SHUTDOWN */ },
-    { "Spooler", "Print Spooler", 0x10, 2, true, "C:\\windows\\System32\\spoolsv.exe" },
+    { "Spooler", "Print Spooler", 0x10, 3, false, "C:\\windows\\System32\\spoolsv.exe" },
     { "Audiosrv", "Windows Audio", 0x20, 2, true, "C:\\windows\\System32\\svchost.exe -k LocalServiceNetworkRestricted -p" },
     { "Schedule", "Task Scheduler", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p",
       "C:\\windows\\system32\\svchost.exe -k netsvcs -p -s Schedule" },   /* src/taskschd_engine.cpp */

@@ -391,10 +391,10 @@ bool serve(int c, bool need_pidfd)
     case HB_PUT: {
         tt_object *o = tt_object_import(&m.e, fd, m.path[0] ? m.path : NULL);
         fd = -1;
-        HANDLE h = o ? tt_handle_alloc(o) : NULL;
-        if (!h) { if (o) tt_object_release(o); r.status = ERROR_NOT_ENOUGH_MEMORY; break; }
+        if (!o) { r.status = ERROR_INVALID_HANDLE; break; }
+        HANDLE h = tt_handle_alloc_access(o, m.access);
+        if (!h) { tt_object_release(o); r.status = ERROR_NOT_ENOUGH_MEMORY; break; }
         if (m.flags & 1) tt_handle_set_flags(h, 1, 1);
-        if (m.access) tt_handle_set_access(h, m.access);
         r.handle = (uint32_t)(uintptr_t)h;
         break;
     }

@@ -76,8 +76,14 @@ int pidfd_kill(int fd, int sig) { return (int)syscall(SYS_pidfd_send_signal, fd,
 
 /* ================================================================== child side */
 
+static void monitor_start(void);
 static void monitor_add(tt_object *o);
+static void monitor_add_thread(tt_object *t);
 static void process_finish(tt_object *o, bool from_monitor);
+bool tt_rthread_ended(tt_object *t, DWORD *code);
+DWORD tt_rthread_tid(tt_object *t);
+extern tt_object *tt_thread_object_by_id(DWORD tid);
+extern DWORD tt_thread_id(tt_thread *t);
 /* poll() on a pidfd with EINTR retry and monotonic deadline recomputation: returns true ONLY when
  * poll() reported revents > 0 (never treats -1 / EINTR as readable). */
 static bool pidfd_readable(int pfd, int timeout_ms)
@@ -273,6 +279,55 @@ static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *
         e->flags = (exited ? 1u : 16u) | (wow64 == 2 ? 2u : wow64 == 1 ? 4u : 0u) | (host ? 8u : 0u);
         return true;
     }
+    case TT_OBJ_THREAD: {
+        pid_t pid = 0;
+        DWORD tid = 0, code = 0;
+        uint16_t machine = TT_64 ? 0x8664u : 0x14Cu;
+        bool ended = false;
+        if (o->u.thread.t) {
+            tt_thread *th = o->u.thread.t;
+            pid = getpid();
+            tid = tt_thread_id(th);
+            ended = __atomic_load_n(&th->finished, __ATOMIC_ACQUIRE);
+            if (ended) code = th->exit_code;
+            else {
+                int pfd = pidfd_open(pid);
+                if (pfd < 0) { *fd_out = -2; return false; }
+                *fd_out = pfd < 3 ? export_dup(pfd) : pfd;
+                if (pfd < 3) close(pfd);
+                if (*fd_out < 0) { *fd_out = -2; return false; }
+            }
+        } else if (tt_object *p = o->u.thread.proc) {
+            pid = p->u.process.pid;
+            tid = tt_rthread_tid(o);
+            ended = tt_rthread_ended(o, &code);
+            machine = o->u.thread.machine;
+            if (!machine) {
+                uint8_t w = __atomic_load_n(&p->u.process.wow64, __ATOMIC_ACQUIRE);
+                if (w == 2) machine = 0x14Cu;
+                else if (w == 1) machine = 0x8664u;
+                else if (p->u.process.shared && p->u.process.shared->ctx_machine) machine = (uint16_t)p->u.process.shared->ctx_machine;
+                else machine = TT_64 ? 0x8664u : 0x14Cu;
+            }
+            if (!ended) {
+                if (p->u.process.pidfd < 0 || pidfd_readable(p->u.process.pidfd, 0)) {
+                    if (p->u.process.pidfd >= 0 && !__atomic_load_n(&p->u.process.exited, __ATOMIC_ACQUIRE))
+                        process_finish(p, false);
+                    ended = true;
+                    code = p->u.process.status;
+                } else {
+                    *fd_out = export_dup(p->u.process.pidfd);
+                    if (*fd_out < 0) { *fd_out = -2; return false; }
+                }
+            }
+        } else {
+            return false;
+        }
+        e->a = ((uint64_t)tid << 32) | (uint64_t)(uint32_t)pid;
+        e->b = ((uint64_t)code << 32) | (uint64_t)machine;
+        e->flags = (ended ? 1u : 0u) | (*fd_out >= 0 ? 16u : 0u);
+        return true;
+    }
     case TT_OBJ_KEY: {   /* no fd: the key's path (registry.cpp), the registry is the prefix's */
         extern bool tt_key_export(tt_object *o, std::string *path, uint32_t *flags, int *view);
         int view;
@@ -418,6 +473,90 @@ tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path)
         monitor_add(o);
         break;
     }
+    case TT_OBJ_THREAD: {
+        pid_t pid = (pid_t)(uint32_t)e->a;
+        DWORD tid = (DWORD)(e->a >> 32);
+        uint16_t machine = (uint16_t)(e->b & 0xFFFFu);
+        DWORD code = (DWORD)(e->b >> 32);
+        bool ended = (e->flags & 1u) != 0;
+        bool has_fd = (e->flags & 16u) != 0 && fd >= 0;
+        if (!machine) machine = TT_64 ? 0x8664u : 0x14Cu;
+        if (!pid) break;
+        if (pid == getpid() && !ended && !(has_fd && pidfd_readable(fd, 0))) {
+            if (fd >= 0) { close(fd); fd = -1; }
+            if ((o = tt_thread_object_by_id(tid))) break;
+            ended = true;
+        }
+        if (ended) {
+            if (fd >= 0) { close(fd); fd = -1; }
+            tt_object *po = pid != getpid() ? find_process((DWORD)pid, false) : nullptr;
+            if (!po) {
+                po = process_object(pid);
+                po->u.process.exited = pid != getpid();
+                po->u.process.status = code;
+                po->u.process.wow64 = machine == 0x14Cu ? 2 : 1;
+            }
+            o = tt_object_new(TT_OBJ_THREAD);
+            o->u.thread.proc = po;
+            o->u.thread.tid = tid;
+            o->u.thread.byid = true;
+            o->u.thread.machine = machine;
+            o->u.thread.ended = true;
+            o->u.thread.exit_code = code;
+            o->u.thread.end_fd = -1;
+            break;
+        }
+        if (!has_fd) break;
+        int pfd = fd;
+        fd = -1;
+        if (pidfd_readable(pfd, 0)) {
+            close(pfd);
+            tt_object *po = process_object(pid);
+            po->u.process.exited = true;
+            po->u.process.status = code;
+            po->u.process.wow64 = machine == 0x14Cu ? 2 : 1;
+            o = tt_object_new(TT_OBJ_THREAD);
+            o->u.thread.proc = po;
+            o->u.thread.tid = tid;
+            o->u.thread.byid = true;
+            o->u.thread.machine = machine;
+            o->u.thread.ended = true;
+            o->u.thread.exit_code = code;
+            o->u.thread.end_fd = -1;
+            break;
+        }
+        tt_object *po = find_process((DWORD)pid, false);
+        if (po) {
+            close(pfd);
+        } else {
+            po = process_object(pid);
+            po->u.process.pidfd = pfd;
+            po->u.process.status = STILL_ACTIVE_;
+            po->u.process.wow64 = machine == 0x14Cu ? 2 : machine == 0x8664u ? 1 : 0;
+            process_object_list(po);
+            monitor_add(po);
+        }
+        o = tt_object_new(TT_OBJ_THREAD);
+        o->u.thread.proc = po;
+        o->u.thread.tid = tid;
+        o->u.thread.byid = true;
+        o->u.thread.machine = machine;
+        o->u.thread.end_fd = -1;
+        if (tid) {
+            int tfd = (int)syscall(SYS_pidfd_open, (pid_t)tid, 0x80 /* PIDFD_THREAD */);
+            if (tfd >= 0) {
+                int fl = fcntl(tfd, F_GETFD);
+                if (fl >= 0) fcntl(tfd, F_SETFD, fl | FD_CLOEXEC);
+                o->u.thread.end_fd = tfd;
+                monitor_start();
+                monitor_add_thread(o);
+            } else if (errno == ESRCH) {
+                o->u.thread.ended = true;
+                o->u.thread.exit_code = code;
+            }
+        }
+        break;
+    }
     case TT_OBJ_CUSTOM:
         if (e->flags == (uint32_t)'K') {
             extern tt_object *tt_token_import_fd(int fd, uint32_t size);
@@ -534,7 +673,7 @@ void tt_spawn_child_init(void)
         if (efd >= 3) { main_end_fd = fcntl(efd, F_DUPFD_CLOEXEC, crt_count > 16 ? crt_count : 16); close(efd); }
     }
     for (uint32_t i = 0; tt_spawn_info->inherit_off && i < tt_spawn_info->inherit_count; i++, e++) {
-        int ifd = e->type == TT_OBJ_KEY || (e->type == TT_OBJ_PROCESS && !(e->flags & 16u)) ? -1 : 4 + (int)e->fd_slot;
+        int ifd = e->type == TT_OBJ_KEY || ((e->type == TT_OBJ_PROCESS || e->type == TT_OBJ_THREAD) && !(e->flags & 16u)) ? -1 : 4 + (int)e->fd_slot;
         if (ifd >= 3 && ifd < crt_count && (crt[sizeof(int) + ifd] & 0x01)) {
             int nfd = fcntl(ifd, F_DUPFD_CLOEXEC, crt_count > 256 ? crt_count : 256);
             if (nfd >= 0) { close(ifd); ifd = nfd; }
@@ -1927,9 +2066,14 @@ BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
         alignas(16) CONTEXT cur;
         memcpy(&cur, sh->ctx, sizeof cur);
         DWORD f = c->ContextFlags;
-        if (!set) { tt_context_copy(c, &cur, f & ~(DWORD)0x40 /* no XSTATE part in it */); c->ContextFlags = f; return TRUE; }
+        const DWORD arch = TT_64 ? 0x00100000u : 0x00010000u;
+        if (!set) {
+            if ((f & arch) == arch) tt_context_copy(c, &cur, f & ~(DWORD)0x40 /* no XSTATE part in it */);
+            c->ContextFlags = f;
+            return TRUE;
+        }
         DWORD all = cur.ContextFlags;
-        tt_context_copy(&cur, c, f);
+        if ((f & arch) == arch) tt_context_copy(&cur, c, f);
         cur.ContextFlags = all;
         memcpy(sh->ctx, &cur, sizeof cur);
         __atomic_store_n(&sh->ctx_dirty, 1, __ATOMIC_RELEASE);

@@ -717,8 +717,15 @@ bool tt_dbg_thread_context(tt_thread *t, CONTEXT *c, bool set)
     if (d) {
         extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
         DWORD f = c->ContextFlags;
-        if (!set) { tt_context_copy(c, d, f & ~(DWORD)0x40); c->ContextFlags = f; }
-        else { DWORD all = d->ContextFlags; tt_context_copy(d, c, f); d->ContextFlags = all | (f & ~(DWORD)0x40); }
+        const DWORD arch = TT_64 ? 0x00100000u : 0x00010000u;
+        if (!set) {
+            if ((f & arch) == arch) tt_context_copy(c, d, f & ~(DWORD)0x40);
+            c->ContextFlags = f;
+        } else if ((f & arch) == arch) {
+            DWORD all = d->ContextFlags;
+            tt_context_copy(d, c, f);
+            d->ContextFlags = all | (f & ~(DWORD)0x40);
+        }
     }
     pthread_mutex_unlock(&state_lock);
     return d != NULL;

@@ -1057,6 +1057,12 @@ static void thread_init_calls(void *p)
 #endif
     thread_attach_calls(p);
 }
+static void thread_early_apcs(void *p)
+{
+    tt_thread *t = (tt_thread *)p;
+    __atomic_store_n(&t->user_alerted, 0, __ATOMIC_RELEASE);
+    tt_run_apcs();
+}
 /* fn(arg) with the stack pointer at sp (16-byte aligned) */
 extern "C" void tt_call_at_sp(void (*fn)(void *), void *arg, uintptr_t sp);
 #ifdef __x86_64__
@@ -1183,6 +1189,8 @@ static void *thread_trampoline(void *p)
             st = START_GO;
             __atomic_compare_exchange_n(&t->resume_futex, &st, START_RUNNING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
             if (st != START_KILLED) {
+                if (!(thread_same_teb_flags(t) & 0x4000u /* SkipLoaderInit */))
+                    tt_call_at_sp(thread_early_apcs, t, (t->init_sp - 1024) & ~(uintptr_t)15);
                 DWORD (WINAPI *start)(void *) = t->start; void *arg = t->arg;
                 if (const CONTEXT *ic = t->init_ctx) {   /* SetThreadContext before it ran */
 #ifdef __x86_64__

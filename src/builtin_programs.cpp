@@ -82,12 +82,16 @@ const char *const resource_dlls[] = { "tzres" };
 /* Native kernel OS images present in system32 on x64 Windows (never in SysWOW64; never executed as user programs) */
 struct KernelStub { const char *name; bool dll; };
 const KernelStub kernel_stubs[] = { { "ntoskrnl", false }, { "hal", true } };
+/* Standard kernel drivers reported as Running by WMI Win32_SystemDriver (src/wmi.cpp) */
+const char *const driver_stubs[] = { "ACPI.sys", "pci.sys", "ntfs.sys", "tcpip.sys", "dxgkrnl.sys", "mouhid.sys", "kbdhid.sys" };
 bool is_kernel_stub_file(const char *file)
 {
     for (const KernelStub &ks : kernel_stubs) {
         size_t n = strlen(ks.name);
         if (!strncasecmp(file, ks.name, n) && !strcasecmp(file + n, ks.dll ? ".dll" : ".exe")) return true;
     }
+    for (const char *ds : driver_stubs)
+        if (!strcasecmp(file, ds)) return true;
     return false;
 }
 /* the builtins (src/loader_builtin.cpp's builtins[], always served by Titania) Windows 10 has in system32, other than
@@ -611,6 +615,13 @@ void tt_builtin_programs_install(const char *prefix)
     for (const KernelStub &ks : kernel_stubs) {
         snprintf(p, sizeof p, "%s/%s.%s", sys64, ks.name, ks.dll ? "dll" : "exe");
         all &= write_stub(p, true, ks.name, ks.dll);
+    }
+    char drv[4200];
+    snprintf(drv, sizeof drv, "%s/drivers", sys64);
+    mkdir(drv, 0755);
+    for (const char *ds : driver_stubs) {
+        snprintf(p, sizeof p, "%s/%s", drv, ds);
+        all &= write_file(p, stub_pe(true, ds, false), ds, false);
     }
     snprintf(p, sizeof p, "%s/stdole2.tlb", sys64);
     all &= write_missing(p, tt_stdole2_w64, (size_t)(tt_stdole2_w64_end - tt_stdole2_w64));
