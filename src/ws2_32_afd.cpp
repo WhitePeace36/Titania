@@ -252,6 +252,12 @@ bool tt_ws2::afd_cancel(tt_object *o, void *ov, tt_thread *only)
     afd_finish(out);
     return any;
 }
+/* s->m held: arming the socket failed: the polls watching it end with the error */
+void tt_ws2::afd_failed(tt_sock *s, DWORD status, std::vector<afd_poll *> &out)
+{
+    tt::ScopedLock l(afd_lock);
+    while (afd_ent *e = s->afd_polls) take_locked(e->p, status, out);
+}
 /* s->m held: the socket is closed under the polls watching it */
 void tt_ws2::afd_closed(tt_sock *s, std::vector<afd_poll *> &out)
 {
@@ -275,7 +281,7 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
     afd_poll *p = new (std::nothrow) afd_poll{ &r->ov, o, issuer, out, h, 0, h.count, e, false, cancel_on_exit, 0, nullptr, nullptr };
     if (!p) { free(e); return (NTSTATUS)0xC000009A; }
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);
-    pthread_once(&ep_once, reactor_start);
+    if (!reactor_ensure()) { free_poll(p); return (NTSTATUS)0xC000009A; }   /* (its timeout needs the reactor too) */
     bool any = false;
     for (ULONG i = 0; i < h.count; i++) {
         poll_sock x;
@@ -322,8 +328,8 @@ static NTSTATUS afd_poll_ioctl(tt_object *o, tt_nt_req *r, const void *in, ULONG
     for (tt_object *so : arm) {
         tt_sock *s = so->u.file.sock;
         pthread_mutex_lock(&s->m);
-        if (s->closed) afd_closed(s, done); else { s->afd_mute = 0; update_interest(s); }
-        pthread_mutex_unlock(&s->m);
+        if (s->closed) { afd_closed(s, done); pthread_mutex_unlock(&s->m); }
+        else { s->afd_mute = 0; arm_unlock(s); }
         tt_object_release(so);
     }
     /* if \Device\Afd's last handle closed concurrently while linking, cancel the poll now */

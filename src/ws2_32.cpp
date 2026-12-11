@@ -296,9 +296,8 @@ int tt_ws2::status_wsa(DWORD st)
 
 /* ---- the reactor */
 
-int tt_ws2::ep_fd = -1, tt_ws2::ep_wake = -1;
+int tt_ws2::ep_fd = -1, tt_ws2::ep_wake = -1, tt_ws2::nt_fd = -1;
 static __thread bool on_reactor_thread;
-pthread_once_t tt_ws2::ep_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t rel_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<tt_object *> rel_list;   /* references dropped by the reactor after its current batch */
 
@@ -308,12 +307,15 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
  * CancelIoEx/closesocket of it returns (bug: the OVERLAPPED was written after closesocket had returned
  * and the program had freed it). Plain count of active finishers; waiters sleep on its futex word. */
 static uint32_t finishing, finishing_waiters;
-void tt_ws2::finishing_begin() { __atomic_add_fetch(&finishing, 1, __ATOMIC_SEQ_CST); }
+/* begin and end run on the same thread; the span between is a no-suspend region: a finisher suspended
+ * or terminated in it held every closesocket/CancelIo in the process (wait_finishing) */
+void tt_ws2::finishing_begin() { tt_nosuspend_enter(); __atomic_add_fetch(&finishing, 1, __ATOMIC_SEQ_CST); }
 void tt_ws2::finishing_end()
 {
     if (__atomic_sub_fetch(&finishing, 1, __ATOMIC_SEQ_CST) == 0 &&
         __atomic_load_n(&finishing_waiters, __ATOMIC_SEQ_CST))
         syscall(SYS_futex, &finishing, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+    tt_nosuspend_leave();
 }
 static void wait_finishing()
 {
@@ -338,9 +340,13 @@ static void *reactor(void *)
         int wait = afd_timeouts(pdone);
         afd_finish(pdone);   /* (the ones whose time is over, before this thread sleeps) */
         int n = epoll_wait(ep_fd, evs, 64, wait);
-        if (n < 0) { if (errno == EINTR) continue; break; }
+        if (n < 0) {   /* keep serving: a dead reactor left every queued OVERLAPPED pending for good */
+            if (errno != EINTR) { TT_TRACE("winsock reactor: epoll_wait failed: errno %d\n", errno); poll(nullptr, 0, 10); }
+            continue;
+        }
         for (int i = 0; i < n; i++) {
             if (!evs[i].data.ptr) { uint64_t v; ssize_t r = read(ep_wake, &v, 8); (void)r; continue; }
+            if (evs[i].data.ptr == &nt_fd) { notify_drain(); continue; }
             tt_sock *s = (tt_sock *)evs[i].data.ptr;   /* alive: its registration reference is released after this batch at the earliest */
             pthread_mutex_lock(&s->m);
             if (!s->closed && s->armed) process(s, evs[i].events, done, pdone);
@@ -360,16 +366,35 @@ static void *reactor(void *)
     }
     return nullptr;
 }
-void tt_ws2::reactor_start()
+static bool reactor_start()
 {
-    ep_fd = epoll_create1(EPOLL_CLOEXEC);
-    ep_wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    epoll_event e = {}; e.events = EPOLLIN; e.data.ptr = nullptr;
-    epoll_ctl(ep_fd, EPOLL_CTL_ADD, ep_wake, &e);
-    pthread_t t; pthread_attr_t a; pthread_attr_init(&a);
-    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);
-    pthread_create(&t, &a, reactor, nullptr);
-    pthread_attr_destroy(&a);
+    int efd = epoll_create1(EPOLL_CLOEXEC), wfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK), nfd = epoll_create1(EPOLL_CLOEXEC), err = 0;
+    epoll_event e = {}, n = {}; e.events = n.events = EPOLLIN; e.data.ptr = nullptr; n.data.ptr = &nt_fd;
+    if (efd < 0 || wfd < 0 || nfd < 0 || epoll_ctl(efd, EPOLL_CTL_ADD, wfd, &e) || epoll_ctl(efd, EPOLL_CTL_ADD, nfd, &n)) err = errno;
+    if (!err) {
+        ep_fd = efd; ep_wake = wfd; nt_fd = nfd;
+        pthread_t t; pthread_attr_t a; pthread_attr_init(&a);
+        pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);
+        err = pthread_create(&t, &a, reactor, nullptr);
+        pthread_attr_destroy(&a);
+        if (err) ep_fd = ep_wake = nt_fd = -1;
+    }
+    if (!err) return true;
+    TT_TRACE("winsock reactor: start failed: errno %d (retried at the next arm)\n", err);
+    if (efd >= 0) close(efd);
+    if (wfd >= 0) close(wfd);
+    if (nfd >= 0) close(nfd);
+    return false;
+}
+/* the reactor runs, or starting it failed now (out of fds: the next call tries again) */
+bool tt_ws2::reactor_ensure()
+{
+    static bool ready;
+    static pthread_mutex_t start_lock = PTHREAD_MUTEX_INITIALIZER;
+    if (__builtin_expect(__atomic_load_n(&ready, __ATOMIC_ACQUIRE), 1)) return true;
+    tt::ScopedLock l(start_lock);
+    if (!ready && reactor_start()) __atomic_store_n(&ready, true, __ATOMIC_RELEASE);
+    return ready;
 }
 void tt_ws2::defer_release(tt_object *o)
 {
@@ -384,18 +409,53 @@ void tt_ws2::signal_event(tt_object *ev)
 }
 /* WSAEventSelect or WSAAsyncSelect is active (s->m held, or a racy hint) */
 bool tt_ws2::selected(const tt_sock *s) { return s->ev || s->hwnd; }
+/* s->m held: arming failed, so what waits for readiness would wait for good: it ends with the error.
+ * The caller finishes out (in a finishing span) and pout after unlocking. */
+void tt_ws2::arm_failed_locked(tt_sock *s, int err, std::vector<done_op> &out, std::vector<afd_poll *> &pout)
+{
+    DWORD st = errno_status(err);
+    for (std::deque<sock_op *> *q : { &s->rq, &s->wq }) {
+        for (sock_op *op : *q) out.push_back({ op, st });
+        q->clear();
+    }
+    __atomic_store_n(&s->rq_len, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->wq_len, 0u, __ATOMIC_RELEASE);
+    if (s->afd_polls) afd_failed(s, st, pout);
+}
+/* s->m held: arm, unlock, and end what arming failed for */
+void tt_ws2::arm_unlock(tt_sock *s)
+{
+    std::vector<done_op> failed;
+    std::vector<afd_poll *> pfailed;
+    if (int err = update_interest(s)) arm_failed_locked(s, err, failed, pfailed);
+    bool fin = !failed.empty();
+    if (fin) finishing_begin();   /* (under s->m, as the reactor does) */
+    pthread_mutex_unlock(&s->m);
+    if (fin) {
+        for (done_op &d : failed) finish(d.op, d.status, false);
+        finishing_end();
+    }
+    afd_finish(pfailed);
+}
+/* s->m held, an operation just queued: arm, unlock, report it pending */
+int tt_ws2::queued_unlock(tt_sock *s)
+{
+    arm_unlock(s);
+    set_wsa(WSA_IO_PENDING);
+    return SOCKET_ERROR;
+}
 /* s->m held: register the readiness this socket needs now.
  * Uses EPOLLONESHOT and keeps the fd in ep_fd across idle intervals (only EPOLL_CTL_DEL +
  * defer_release on sock_teardown / reuse_locked / AcceptEx fd swap), eliminating per-packet
  * EPOLL_CTL_ADD/DEL, refcount churn, and reactor self-wakeups on UDP bursts / IOCP drains. */
-void tt_ws2::update_interest(tt_sock *s)
+int tt_ws2::update_interest(tt_sock *s)
 {
     LONG act = selected(s) && !s->quiet ? (s->mask & s->enabled) : 0;
     uint32_t want = 0;
     if (s->state == ST_LISTENING) { if (act & WS_FD_ACCEPT) want |= EPOLLIN; }
     else if (s->state == ST_CONNECTING) { if (selected(s)) want |= EPOLLOUT; }   /* completion changes what is watched, whatever the mask */
     else if ((s->type != SOCK_STREAM || s->state == ST_CONNECTED) && !s->dead) {
-        if (act & WS_FD_READ) want |= EPOLLIN;   /* also after the FIN: data may remain (an EOF alone quiets it) */
+        if ((act & WS_FD_READ) && !s->eof_empty) want |= EPOLLIN;   /* also after the FIN while data remains */
         if (!s->rd_eof) {
             if (act & WS_FD_OOB) want |= EPOLLPRI;
             if ((act & WS_FD_CLOSE) && s->type == SOCK_STREAM) want |= EPOLLRDHUP;
@@ -411,8 +471,7 @@ void tt_ws2::update_interest(tt_sock *s)
     }
     int fd = s->o->u.file.fd;
     if (s->closed || fd < 0) want = 0;
-    if (want == s->armed) return;
-    pthread_once(&ep_once, reactor_start);
+    if (want == s->armed) return 0;
     epoll_event e = {}; e.data.ptr = s;
     if (!want) {
         if (s->in_epoll) {
@@ -420,17 +479,25 @@ void tt_ws2::update_interest(tt_sock *s)
             epoll_ctl(ep_fd, EPOLL_CTL_MOD, fd, &e);
         }
         s->armed = 0;
-        return;
+        return 0;
     }
+    if (!reactor_ensure()) return ENOBUFS;
     e.events = want | EPOLLONESHOT;
+    /* (ENOENT/EEXIST: the registration is not what in_epoll says: the other operation fixes that) */
+    bool ok = s->in_epoll ? !epoll_ctl(ep_fd, EPOLL_CTL_MOD, fd, &e) || (errno == ENOENT && !epoll_ctl(ep_fd, EPOLL_CTL_ADD, fd, &e))
+                          : !epoll_ctl(ep_fd, EPOLL_CTL_ADD, fd, &e) || (errno == EEXIST && !epoll_ctl(ep_fd, EPOLL_CTL_MOD, fd, &e));
+    if (!ok) {
+        int err = errno;
+        if (tt_debug) TT_TRACE("socket fd %d: arming epoll %#x failed: errno %d\n", fd, want, err);
+        s->armed = 0;
+        return err;
+    }
     if (!s->in_epoll) {
-        if (epoll_ctl(ep_fd, EPOLL_CTL_ADD, fd, &e)) return;
         __atomic_add_fetch(&s->o->refs, 1, __ATOMIC_ACQ_REL);
         s->in_epoll = true;
-    } else {
-        if (epoll_ctl(ep_fd, EPOLL_CTL_MOD, fd, &e)) return;
     }
     s->armed = want;
+    return 0;
 }
 
 /* ---- overlapped operations */
@@ -559,6 +626,22 @@ bool tt_ws2::ctl_from_win(const WSAMSG_ *w, std::vector<char> &out)
     return true;
 }
 
+/* close() of a socket fd. Linux waits out SO_LINGER {1,N>0} in close() even for a non-blocking fd;
+ * Windows blocks only a blocking closesocket's own thread. Anywhere else (under s->m, on the reactor,
+ * a non-blocking socket, TF_REUSE_SOCKET) linger goes off first and the kernel finishes the graceful
+ * close in the background (bug: a lingering close under s->m stalled every thread and the reactor). */
+void tt_ws2::close_sock_fd(int fd, bool may_block)
+{
+    if (fd < 0) return;
+    if (!may_block || on_reactor_thread) {
+        linger lg = {}; socklen_t l = sizeof lg;
+        if (!getsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, &l) && lg.l_onoff && lg.l_linger) {
+            lg = {};
+            setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+        }
+    }
+    close(fd);
+}
 /* s->m held: the socket stops using fd. A call in flight (an sref taken before) still uses that
  * number, so it is closed only when the last sref drops; closing it now let a new descriptor take the
  * number and the call act on a foreign file (topic 81 review follow-up). sref::get raises inflight
@@ -567,17 +650,26 @@ bool tt_ws2::ctl_from_win(const WSAMSG_ *w, std::vector<char> &out)
  * the new state or this side sees the call. */
 void tt_ws2::close_retired_locked(tt_sock *s)
 {
-    for (int fd : s->retired) close(fd);
+    for (int fd : s->retired) close_sock_fd(fd, false);
     s->retired.clear();
     __atomic_store_n(&s->nretired, 0, __ATOMIC_SEQ_CST);
 }
 void tt_ws2::retire_fd_locked(tt_sock *s, int fd)
 {
     if (fd < 0) return;
-    if (!__atomic_load_n(&s->inflight, __ATOMIC_SEQ_CST)) { close(fd); return; }
+    if (!__atomic_load_n(&s->inflight, __ATOMIC_SEQ_CST)) { close_sock_fd(fd, false); return; }
     s->retired.push_back(fd);
     __atomic_store_n(&s->nretired, (int)s->retired.size(), __ATOMIC_SEQ_CST);
     if (!__atomic_load_n(&s->inflight, __ATOMIC_SEQ_CST)) close_retired_locked(s);   /* the last sref dropped meanwhile */
+}
+/* a new TCP socket gives up about when Windows does: connect after 31 s (4 SYN retries; Windows ~21 s,
+ * Linux 127 s) and unacknowledged data after 30 s (Windows' 5 retransmissions; Linux ~15 min), so a game
+ * notices a dead server instead of hanging on its loading screen. TCP_MAXRT replaces the second. */
+void tt_ws2::tcp_defaults(int fd)
+{
+    int syn = 4, ms = 30000;
+    setsockopt(fd, IPPROTO_TCP, TCP_SYNCNT, &syn, sizeof syn);
+    setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &ms, sizeof ms);
 }
 /* TF_REUSE_SOCKET (s->m held): the socket starts over unconnected, for AcceptEx or ConnectEx */
 bool tt_ws2::reuse_locked(tt_sock *s)
@@ -585,12 +677,15 @@ bool tt_ws2::reuse_locked(tt_sock *s)
     int nfd = socket(s->family, s->type | SOCK_CLOEXEC | SOCK_NONBLOCK, s->proto);
     if (nfd < 0) return false;
     if (s->family == AF_INET6) { int on = 1; setsockopt(nfd, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof on); }
+    if (s->type == SOCK_STREAM && s->proto == IPPROTO_TCP) tcp_defaults(nfd);
+    s->maxrt_set = false;
     int old = s->o->u.file.fd;
     if (s->in_epoll) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, old, &e); s->in_epoll = false; s->armed = 0; defer_release(s->o); }
     __atomic_store_n(&s->o->u.file.fd, nfd, __ATOMIC_SEQ_CST);
+    if (s->notify) notify_refd_locked(s, old, nfd);
     abort_waiters_locked(s);   /* publish new fd before aborting waiters under wm */
     retire_fd_locked(s, old);
-    s->state = ST_FRESH; s->rd_eof = s->dead = false; s->connected_at = 0;
+    s->state = ST_FRESH; s->rd_eof = s->eof_empty = s->dead = false; s->connected_at = 0;
     s->afd_mute = 0; s->peek_err = 0; s->connect_err = 0; s->errs[4] = 0;
     if (s->deferred_reenable) {
         __atomic_store_n(&s->deferred_reenable, (LONG)0, __ATOMIC_RELEASE);
@@ -994,6 +1089,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         int old = op->acc->u.file.fd;
         if (as->in_epoll) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, old, &e); as->in_epoll = false; as->armed = 0; defer_release(as->o); }
         __atomic_store_n(&op->acc->u.file.fd, nfd, __ATOMIC_SEQ_CST);   /* the accept socket was never connected: it takes over the new connection */
+        if (as->notify) notify_refd_locked(as, old, nfd);
         abort_waiters_locked(as);
         retire_fd_locked(as, old);
         as->state = ST_CONNECTED; as->connected_at = time(nullptr);
@@ -1089,6 +1185,7 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
             int err = r < 0 ? errno : 0;
             if (r < 0 && err != EAGAIN && err != EINTR && !s->peek_err) s->peek_err = err;
             if (r > 0) fire |= WS_FD_READ;
+            if (!r) s->eof_empty = true;
             /* A reset is FD_CLOSE with WSAECONNABORTED on Windows (not the WSAECONNRESET the
              * WSAAsyncSelect page suggests): Wine's test_close_events checks that against Windows. */
             if ((r < 0 && err != EAGAIN && err != EINTR) || (r > 0 && (e & EPOLLERR)) || (!r && s->peek_err)) {
@@ -1109,13 +1206,14 @@ static void process(tt_sock *s, uint32_t e, std::vector<done_op> &out, std::vect
         if (tt_debug > 1) TT_TRACE("socket fd %d: epoll %#x fire %#x mask %#x enabled %#x\n", fd, e, (unsigned)fire, (unsigned)s->mask, (unsigned)s->enabled);
         if (!post_events(s, fire) && !(was_connecting && s->state != ST_CONNECTING) && !peek_eagain && s->o->u.file.fd == fd) {   /* readiness the app has not consumed yet (unread data, a hangup): stop listening until it acts */
             uint32_t ops = (s->rq.empty() ? 0u : (uint32_t)(EPOLLIN | EPOLLRDHUP)) | (s->wq.empty() ? 0u : (uint32_t)EPOLLOUT);
-            if (e & ((s->armed & ~ops) | EPOLLERR | EPOLLHUP)) __atomic_store_n(&s->quiet, true, __ATOMIC_RELAXED);
+            uint32_t qe = s->eof_empty ? e & ~(uint32_t)(EPOLLIN | EPOLLRDHUP) : e;   /* (an EOF read to the end is no longer watched: bug: it quieted FD_WRITE for good on a half-closed connection) */
+            if (qe & ((s->armed & ~ops) | EPOLLERR | EPOLLHUP)) __atomic_store_n(&s->quiet, true, __ATOMIC_RELAXED);
         }
     }
     if (__builtin_expect(__atomic_load_n(&s->afd_want, __ATOMIC_ACQUIRE), 0))
         afd_ready(s, e, pout);
     s->armed = 0;   /* EPOLLONESHOT disarmed this fd on event delivery */
-    update_interest(s);
+    if (int err = update_interest(s)) arm_failed_locked(s, err, out, pout);
 }
 
 WINAPI void tt_ws2::apc_tramp(ULONG_PTR p) { apc_args *a = (apc_args *)p; a->cb(a->err, a->bytes, a->ov, 0); free(a); }
@@ -1246,10 +1344,7 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         s->wq.push_back(op);
         __atomic_store_n(&s->wq_len, (uint32_t)s->wq.size(), __ATOMIC_RELEASE);
         reenable_locked(s, WS_FD_WRITE, true, false);
-        update_interest(s);
-        pthread_mutex_unlock(&s->m);
-        set_wsa(WSA_IO_PENDING);
-        return SOCKET_ERROR;
+        return queued_unlock(s);
     }
     pthread_mutex_lock(&s->m);
     if (s->closed) { pthread_mutex_unlock(&s->m); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
@@ -1293,10 +1388,7 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
     s->wq.push_back(op);
     __atomic_store_n(&s->wq_len, (uint32_t)s->wq.size(), __ATOMIC_RELEASE);
     reenable_locked(s, WS_FD_WRITE, true, false);
-    update_interest(s);
-    pthread_mutex_unlock(&s->m);
-    set_wsa(WSA_IO_PENDING);
-    return SOCKET_ERROR;
+    return queued_unlock(s);
 }
 /* Fast zero-allocation overlapped recv: attempts an inline non-blocking recvmsg/peek on stack iovecs when
  * s->rq is empty and n <= 16, allocating sock_op only on EAGAIN or when s->rq is non-empty.
@@ -1393,10 +1485,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         s->rq.push_back(op);
         __atomic_store_n(&s->rq_len, (uint32_t)s->rq.size(), __ATOMIC_RELEASE);
         reenable_locked(s, WS_FD_READ | WS_FD_OOB, false, false);
-        update_interest(s);
-        pthread_mutex_unlock(&s->m);
-        set_wsa(WSA_IO_PENDING);
-        return SOCKET_ERROR;
+        return queued_unlock(s);
     }
     pthread_mutex_lock(&s->m);
     if (s->closed) { pthread_mutex_unlock(&s->m); set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
@@ -1489,10 +1578,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                 s->rq.push_back(op);
                 __atomic_store_n(&s->rq_len, (uint32_t)s->rq.size(), __ATOMIC_RELEASE);
                 reenable_locked(s, WS_FD_READ | WS_FD_OOB, false, false);
-                update_interest(s);
-                pthread_mutex_unlock(&s->m);
-                set_wsa(WSA_IO_PENDING);
-                return SOCKET_ERROR;
+                return queued_unlock(s);
             }
             if (s->type == SOCK_STREAM && !(flags & (MSG_OOB | MSG_PEEK))) stash_oob_locked(s, fd);
             if (udp_icmp_recv_pending(s)) {
@@ -1556,10 +1642,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
     s->rq.push_back(op);
     __atomic_store_n(&s->rq_len, (uint32_t)s->rq.size(), __ATOMIC_RELEASE);
     reenable_locked(s, WS_FD_READ | WS_FD_OOB, false, false);
-    update_interest(s);
-    pthread_mutex_unlock(&s->m);
-    set_wsa(WSA_IO_PENDING);
-    return SOCKET_ERROR;
+    return queued_unlock(s);
 }
 /* start an overlapped operation: 0 when it finished at once (completion still queued, as on
  * Windows), else SOCKET_ERROR with WSA_IO_PENDING or the error */
@@ -1599,10 +1682,7 @@ int tt_ws2::submit(tt_sock *s, sock_op *op, bool read_side, DWORD *bytes)
     }
     q.push_back(op);
     __atomic_store_n(read_side ? &s->rq_len : &s->wq_len, (uint32_t)q.size(), __ATOMIC_RELEASE);
-    update_interest(s);
-    pthread_mutex_unlock(&s->m);
-    set_wsa(WSA_IO_PENDING);
-    return SOCKET_ERROR;
+    return queued_unlock(s);
 }
 /* ls->m held: cancel AcceptEx ops that moved onto their accept socket's rq (lock order: ls->m -> as->m) */
 void tt_ws2::cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std::vector<sock_op *> &out, bool &fin)
@@ -1900,6 +1980,7 @@ void tt_ws2::flush_deferred_locked(tt_sock *s)
                         int err = r < 0 ? errno : 0;
                         if (r < 0 && err != EAGAIN && err != EINTR && !s->peek_err) s->peek_err = err;
                         if (r > 0 && (act & WS_FD_READ)) fire |= WS_FD_READ;
+                        if (!r) s->eof_empty = true;
                         if ((r < 0 && err != EAGAIN && err != EINTR) || (r > 0 && (re & POLLERR)) || (!r && s->peek_err)) {
                             int ce = err ? err : s->peek_err;
                             if (!s->dead) {

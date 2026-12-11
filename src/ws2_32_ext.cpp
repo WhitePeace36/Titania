@@ -128,10 +128,7 @@ static int submit_pending(tt_sock *s, sock_op *op)
     __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
     s->wq.push_back(op);
     __atomic_store_n(&s->wq_len, (uint32_t)s->wq.size(), __ATOMIC_RELEASE);
-    update_interest(s);
-    pthread_mutex_unlock(&s->m);
-    set_wsa(WSA_IO_PENDING);
-    return SOCKET_ERROR;
+    return queued_unlock(s);
 }
 /* without an OVERLAPPED: run the transmission on this thread, waiting for room */
 static BOOL xmit_sync(sref &r, sock_op *op)
@@ -873,18 +870,110 @@ struct OverlappedEntry_ {
     ULONG_PTR internal;
     DWORD bytes_transferred;
 };
-struct SockNotifyEntry {
-    HANDLE iocp;
-    SOCKET sock;
-    void *key;
-    uint16_t filter;
-    uint8_t trigger;
-    bool enabled;
-};
-pthread_mutex_t g_snot_mu = PTHREAD_MUTEX_INITIALIZER;
-std::vector<SockNotifyEntry> *g_snot_list;
+constexpr uint32_t SN_IN = 0x01, SN_OUT = 0x02, SN_HANGUP = 0x04, SN_ERR = 0x40, SN_REMOVE = 0x80, SN_ONESHOT = 0x01;
 } // namespace
 
+/* Registrations are packets the reactor posts to the port (nt_fd: one epoll entry per registered socket),
+ * so the wait is the port's: PostQueuedCompletionStatus wakes it and closing a socket posts its
+ * SOCK_NOTIFY_EVENT_REMOVE (bug: a raw poll(-1) on pinned fds woke for neither). One-shot ones disarm
+ * after a notification; persistent ones are edge-triggered.
+ * shortcut: persistent level registrations run edge-triggered too (level would re-post for as long as
+ * the state holds); re-post after each dequeue if a program needs level semantics. */
+static uint32_t notify_events(const sock_notify *n)
+{
+    return (n->filter & SN_IN ? (uint32_t)EPOLLIN : 0u) | (n->filter & SN_OUT ? (uint32_t)EPOLLOUT : 0u) |
+           (n->filter & SN_HANGUP ? (uint32_t)EPOLLRDHUP : 0u) | (n->trigger & SN_ONESHOT ? (uint32_t)EPOLLONESHOT : (uint32_t)EPOLLET);
+}
+/* s->m held: put the enabled registration on fd in nt_fd; 0 or the host error */
+int tt_ws2::notify_arm_locked(tt_sock *s, int fd)
+{
+    epoll_event e = {}; e.data.ptr = s; e.events = notify_events(s->notify);
+    if (!epoll_ctl(nt_fd, EPOLL_CTL_MOD, fd, &e) || (errno == ENOENT && !epoll_ctl(nt_fd, EPOLL_CTL_ADD, fd, &e))) return 0;
+    return errno;
+}
+/* s->m held: the socket changed its fd (TF_REUSE_SOCKET, AcceptEx) */
+void tt_ws2::notify_refd_locked(tt_sock *s, int old_fd, int new_fd)
+{
+    epoll_event e = {};
+    epoll_ctl(nt_fd, EPOLL_CTL_DEL, old_fd, &e);
+    if (s->notify->enabled) notify_arm_locked(s, new_fd);
+}
+/* s->m held: the registration leaves the socket; notify_removed after unlocking */
+sock_notify *tt_ws2::notify_take_locked(tt_sock *s, int fd)
+{
+    sock_notify *n = s->notify;
+    if (!n) return nullptr;
+    epoll_event e = {};
+    if (fd >= 0) epoll_ctl(nt_fd, EPOLL_CTL_DEL, fd, &e);
+    s->notify = nullptr;
+    return n;
+}
+/* no lock: the registration's last notification, then its references go */
+void tt_ws2::notify_removed(tt_sock *s, sock_notify *n)
+{
+    tt_iocp_post(n->port, n->key, nullptr, 0, SN_REMOVE);
+    tt_object_release(n->port);
+    delete n;
+    defer_release(s->o);   /* (the reactor may hold s from its current nt_fd batch) */
+}
+/* the reactor: nt_fd is readable */
+void tt_ws2::notify_drain()
+{
+    epoll_event evs[64];
+    int k = epoll_wait(nt_fd, evs, 64, 0);
+    for (int i = 0; i < k; i++) {
+        tt_sock *s = (tt_sock *)evs[i].data.ptr;   /* alive: a removed registration's reference goes after this batch */
+        uint32_t e = evs[i].events, ev = 0;
+        tt_object *port = nullptr; ULONG_PTR key = 0;
+        pthread_mutex_lock(&s->m);
+        if (sock_notify *n = s->notify; n && n->enabled && !s->closed) {
+            if (s->type != SOCK_STREAM || s->state != ST_FRESH)   /* (an unconnected stream socket reports a hangup) */
+                ev = (((e & EPOLLIN) ? SN_IN : 0) | ((e & EPOLLOUT) ? SN_OUT : 0) | ((e & (EPOLLRDHUP | EPOLLHUP)) ? SN_HANGUP : 0)) & n->filter;
+            if (e & EPOLLERR) ev |= SN_ERR;
+            if (ev) {
+                port = n->port; key = n->key;
+                __atomic_add_fetch(&port->refs, 1, __ATOMIC_ACQ_REL);
+                if (n->trigger & SN_ONESHOT) n->enabled = false;   /* (EPOLLONESHOT disarmed it) */
+            } else if (n->trigger & SN_ONESHOT) {
+                epoll_event a = {}; a.data.ptr = s; a.events = notify_events(n) | EPOLLET;
+                epoll_ctl(nt_fd, EPOLL_CTL_MOD, s->o->u.file.fd, &a);   /* nothing to report yet: wait for the next change, without spinning */
+            }
+        }
+        pthread_mutex_unlock(&s->m);
+        if (port) { tt_iocp_post(port, key, nullptr, 0, ev); tt_object_release(port); }
+    }
+}
+static DWORD notify_register(tt_object *port, SockNotifyReg_ &r)
+{
+    if (r.operation != 0x01u /* ENABLE */ && r.operation != 0x02u /* DISABLE */ && r.operation != 0x04u /* REMOVE */) return ERROR_INVALID_PARAMETER;
+    sref sr;
+    if (!sr.get(r.socket)) return WSAENOTSOCK;
+    if (!reactor_ensure()) return WSAENOBUFS;
+    tt_sock *s = sr.s;
+    sock_notify *gone = nullptr;
+    tt_object *old_port = nullptr;
+    DWORD res = 0;
+    pthread_mutex_lock(&s->m);
+    int fd = s->o->u.file.fd;
+    sock_notify *n = s->notify;
+    if (s->closed || fd < 0) res = WSAENOTSOCK;
+    else if (r.operation == 0x01u) {
+        if (!n && (n = new (std::nothrow) sock_notify{}) != nullptr) { __atomic_add_fetch(&s->o->refs, 1, __ATOMIC_ACQ_REL); s->notify = n; }
+        if (!n) res = ERROR_NOT_ENOUGH_MEMORY;
+        else {
+            if (n->port != port) { old_port = n->port; n->port = port; __atomic_add_fetch(&port->refs, 1, __ATOMIC_ACQ_REL); }
+            n->key = (ULONG_PTR)r.completion_key; n->filter = r.event_filter; n->trigger = r.trigger_flags; n->enabled = true;
+            if (int err = notify_arm_locked(s, fd)) { n->enabled = false; res = (DWORD)errno_to_wsa(err); }
+        }
+    } else if (n && n->port == port) {
+        if (r.operation == 0x04u) gone = notify_take_locked(s, fd);
+        else if (n->enabled) { n->enabled = false; epoll_event e = {}; epoll_ctl(nt_fd, EPOLL_CTL_DEL, fd, &e); }
+    }
+    pthread_mutex_unlock(&s->m);
+    if (old_port) tt_object_release(old_port);
+    if (gone) notify_removed(s, gone);
+    return res;
+}
 static WINAPI DWORD tt_ProcessSocketNotifications(HANDLE iocp, uint32_t reg_cnt, SockNotifyReg_ *regs,
                                                   uint32_t timeout_ms, ULONG comp_cnt, OverlappedEntry_ *entries,
                                                   uint32_t *got_cnt)
@@ -893,7 +982,8 @@ static WINAPI DWORD tt_ProcessSocketNotifications(HANDLE iocp, uint32_t reg_cnt,
         if (!user_writable(got_cnt, sizeof *got_cnt)) return ERROR_INVALID_PARAMETER;
         *got_cnt = 0;
     }
-    if (!iocp || !tt::handle(iocp, TT_OBJ_IOCP)) return ERROR_INVALID_HANDLE;
+    tt::Ref port = iocp ? tt::handle(iocp, TT_OBJ_IOCP) : tt::Ref();
+    if (!port) return ERROR_INVALID_HANDLE;
     if (reg_cnt > 0) {
         size_t bytes = 0;
         if (!regs || __builtin_mul_overflow((size_t)reg_cnt, sizeof(SockNotifyReg_), &bytes) || !user_writable(regs, bytes))
@@ -904,103 +994,17 @@ static WINAPI DWORD tt_ProcessSocketNotifications(HANDLE iocp, uint32_t reg_cnt,
         if (!entries || !got_cnt || __builtin_mul_overflow((size_t)comp_cnt, sizeof(OverlappedEntry_), &bytes) || !user_writable(entries, bytes))
             return ERROR_INVALID_PARAMETER;
     }
-    for (uint32_t i = 0; i < reg_cnt; i++) {
-        SockNotifyReg_ &r = regs[i];
-        r.registration_result = 0;
-        if (r.operation == 0 /* SOCK_NOTIFY_OP_NONE */) continue;
-        if (r.operation == 0x04u /* SOCK_NOTIFY_OP_REMOVE */) {
-            pthread_mutex_lock(&g_snot_mu);
-            if (g_snot_list) {
-                for (size_t k = 0; k < g_snot_list->size(); ) {
-                    if ((*g_snot_list)[k].iocp == iocp && (*g_snot_list)[k].sock == r.socket)
-                        g_snot_list->erase(g_snot_list->begin() + (long)k);
-                    else k++;
-                }
-            }
-            pthread_mutex_unlock(&g_snot_mu);
-            continue;
-        }
-        sref sr;
-        if (!sr.get(r.socket)) { r.registration_result = WSAENOTSOCK; continue; }
-        pthread_mutex_lock(&g_snot_mu);
-        if (!g_snot_list) g_snot_list = new (std::nothrow) std::vector<SockNotifyEntry>;
-        if (!g_snot_list) { pthread_mutex_unlock(&g_snot_mu); r.registration_result = ERROR_NOT_ENOUGH_MEMORY; continue; }
-        if (r.operation == 0x02u /* SOCK_NOTIFY_OP_DISABLE */) {
-            for (auto &e : *g_snot_list) {
-                if (e.iocp == iocp && e.sock == r.socket) { e.enabled = false; break; }
-            }
-        } else if (r.operation == 0x01u /* SOCK_NOTIFY_OP_ENABLE */) {
-            bool updated = false;
-            for (auto &e : *g_snot_list) {
-                if (e.iocp == iocp && e.sock == r.socket) {
-                    e.key = r.completion_key; e.filter = r.event_filter; e.trigger = r.trigger_flags; e.enabled = true;
-                    updated = true; break;
-                }
-            }
-            if (!updated) g_snot_list->push_back({ iocp, r.socket, r.completion_key, r.event_filter, r.trigger_flags, true });
-        } else {
-            r.registration_result = ERROR_INVALID_PARAMETER;
-        }
-        pthread_mutex_unlock(&g_snot_mu);
-    }
+    for (uint32_t i = 0; i < reg_cnt; i++)
+        regs[i].registration_result = regs[i].operation == 0 /* SOCK_NOTIFY_OP_NONE */ ? 0 : notify_register(port.get(), regs[i]);
     if (comp_cnt == 0) return 0;
-    std::vector<SockNotifyEntry> snap;
-    pthread_mutex_lock(&g_snot_mu);
-    if (g_snot_list) {
-        for (const auto &e : *g_snot_list) if (e.iocp == iocp && e.enabled) snap.push_back(e);
-    }
-    pthread_mutex_unlock(&g_snot_mu);
-    std::vector<struct pollfd> pfds;
-    std::vector<size_t> map_idx;
-    std::unique_ptr<sref[]> pinned(snap.empty() ? nullptr : new (std::nothrow) sref[snap.size()]);
-    if (pinned) {
-        for (size_t i = 0; i < snap.size(); i++) {
-            pinned[i].mark = (uintptr_t)&pinned;
-            if (!pinned[i].get(snap[i].sock) || pinned[i].o->u.file.fd < 0) continue;
-            short ev = 0;
-            if (snap[i].filter & 0x01u) ev |= POLLIN;
-            if (snap[i].filter & 0x02u) ev |= POLLOUT;
-            if (snap[i].filter & 0x04u) ev |= POLLHUP | POLLRDHUP;
-            if (snap[i].filter & 0x08u) ev |= POLLERR;
-            pfds.push_back({ pinned[i].o->u.file.fd, ev, 0 });
-            map_idx.push_back(i);
-        }
-    }
-    if (!pfds.empty()) {
-        int wait_ms = timeout_ms == 0xFFFFFFFFu ? -1 : (int)std::min<uint32_t>(timeout_ms, 0x7FFFFFFFu);
-        int pr;
-        do pr = poll(pfds.data(), pfds.size(), wait_ms); while (pr < 0 && errno == EINTR);
-        pinned.reset();
-        uint32_t out_n = 0;
-        for (size_t i = 0; i < pfds.size() && out_n < comp_cnt; i++) {
-            if (!pfds[i].revents) continue;
-            uint32_t ev = 0;
-            if (pfds[i].revents & POLLIN) ev |= 0x01u;
-            if (pfds[i].revents & POLLOUT) ev |= 0x02u;
-            if (pfds[i].revents & (POLLHUP | POLLRDHUP)) ev |= 0x04u;
-            if (pfds[i].revents & (POLLERR | POLLNVAL)) ev |= 0x08u;
-            ev &= (snap[map_idx[i]].filter | 0x0Cu);
-            if (!ev) continue;
-            OverlappedEntry_ &oe = entries[out_n++];
-            oe.completion_key = (ULONG_PTR)snap[map_idx[i]].key;
-            oe.overlapped = nullptr;
-            oe.internal = 0;
-            oe.bytes_transferred = ev;
-        }
-        *got_cnt = out_n;
-        if (out_n > 0) return 0;
-        return 258 /* WAIT_TIMEOUT */;
-    }
     typedef BOOL (WINAPI *gqcse_t)(HANDLE, OverlappedEntry_ *, ULONG, ULONG *, DWORD, BOOL);
     static void *gqcse_slot;
     auto gqcse = (gqcse_t)tt_cached_builtin(&gqcse_slot, "kernel32", "GetQueuedCompletionStatusEx");
-    if (gqcse) {
-        ULONG removed = 0;
-        if (gqcse(iocp, entries, comp_cnt, &removed, timeout_ms, FALSE)) { *got_cnt = (uint32_t)removed; return 0; }
-        DWORD le = tt_get_last_error();
-        return le ? le : 258 /* WAIT_TIMEOUT */;
-    }
-    return 258 /* WAIT_TIMEOUT */;
+    if (!gqcse) return ERROR_PROC_NOT_FOUND;
+    ULONG removed = 0;
+    if (gqcse(iocp, entries, comp_cnt, &removed, timeout_ms, FALSE)) { *got_cnt = (uint32_t)removed; return 0; }
+    DWORD le = tt_get_last_error();
+    return le ? le : 258 /* WAIT_TIMEOUT */;
 }
 
 /* ------------------------------------------------------------------ Winsock Async Helpers (Wah*) */

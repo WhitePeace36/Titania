@@ -1497,6 +1497,265 @@ static void poll_flags_open_type(void)
     CHECK(setsockopt(INVALID_SOCKET, SOL_SOCKET, SO_OPENTYPE, NULL, 4) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
     v = 0; setsockopt(INVALID_SOCKET, SOL_SOCKET, SO_OPENTYPE, (char *)&v, 4);
 }
+/* ------------------------------------------------------------------ freezes (wave 815 network audit) */
+
+/* fills s's send queue (non-blocking) until the peer's window is shut; returns the bytes queued */
+static long fill_send(SOCKET s)
+{
+    static char junk[65536];
+    long total = 0;
+    set_blocking(s, FALSE);
+    for (;;) {
+        int r = send(s, junk, sizeof junk, 0);
+        if (r > 0) { total += r; continue; }
+        if (WSAGetLastError() == WSAEWOULDBLOCK) { Sleep(20); if (send(s, junk, 1, 0) == 1) { total++; continue; } }
+        break;
+    }
+    return total;
+}
+/* reads s until the FIN (WSAPoll-guarded), the bytes read; -1 on a timeout or error */
+static long drain_to_eof(SOCKET s, DWORD ms)
+{
+    static char buf[65536];
+    long total = 0;
+    DWORD end = GetTickCount() + ms;
+    for (;;) {
+        WSAPOLLFD p = { s, POLLRDNORM, 0 };
+        if (WSAPoll(&p, 1, 200) < 0) return -1;
+        int r = recv(s, buf, sizeof buf, 0);
+        if (r == 0) return total;
+        if (r > 0) total += r;
+        else if (WSAGetLastError() != WSAEWOULDBLOCK) return -1;
+        if ((LONG)(GetTickCount() - end) > 0) return -1;
+    }
+}
+/* H1: Linux close() waits out SO_LINGER {1,N} even for a non-blocking fd, and Titania closed under the
+ * socket lock: a non-blocking closesocket of a lingering socket with unsent data blocked for N seconds.
+ * It returns at once; the data and the FIN still reach the peer (a graceful close, not a reset). */
+static void linger_nonblocking_close(void)
+{
+    SOCKET c, s; tcp_pair(&c, &s);
+    long queued = fill_send(c);
+    CHECK(queued > 0);
+    struct linger lg = { 1, 3 };
+    CHECK(setsockopt(c, SOL_SOCKET, SO_LINGER, (char *)&lg, sizeof lg) == 0);
+    DWORD t0 = GetTickCount();
+    int r = closesocket(c);
+    DWORD took = GetTickCount() - t0;
+    CHECK(took < 1500);
+    CHECK(r == 0 || WSAGetLastError() == WSAEWOULDBLOCK);
+    if (!r) CHECK(drain_to_eof(s, 10000) == queued);
+    else close_with_rst(c);
+    closesocket(s);
+}
+/* H1: TransmitFile(TF_REUSE_SOCKET) finishes on the reactor thread; closing the old fd there with a
+ * lingering connection still holding data stalled every overlapped socket of the process for the
+ * linger time. Another socket's WSARecv completes at once meanwhile. */
+static void linger_reuse_no_stall(void)
+{
+    SOCKET c, s; tcp_pair(&c, &s);
+    LPFN_TRANSMITFILE pTransmitFile = (LPFN_TRANSMITFILE)ext_fn(c, (GUID)WSAID_TRANSMITFILE);
+    CHECK(pTransmitFile != NULL);
+    if (!pTransmitFile) { closesocket(c); closesocket(s); return; }
+    fill_send(c);
+    /* the peer takes some, so c turns writable (the reactor runs the TransmitFile) with data still queued */
+    static char buf[16384];
+    set_blocking(s, FALSE);
+    for (int i = 0; i < 100000; i++) {
+        WSAPOLLFD p = { c, POLLWRNORM, 0 };
+        if (WSAPoll(&p, 1, 0) == 1) break;
+        if (recv(s, buf, sizeof buf, 0) <= 0) Sleep(1);
+    }
+    struct linger lg = { 1, 3 };
+    CHECK(setsockopt(c, SOL_SOCKET, SO_LINGER, (char *)&lg, sizeof lg) == 0);
+    SOCKET bc, bs; tcp_pair(&bc, &bs);
+    char one = 0; WSABUF wb = { 1, &one }; DWORD got = 0, fl = 0;
+    WSAOVERLAPPED rov = { 0 }; rov.hEvent = WSACreateEvent();
+    CHECK(WSARecv(bs, &wb, 1, &got, &fl, &rov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+    OVERLAPPED xov = { 0 }; xov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(!pTransmitFile(c, NULL, 0, 0, &xov, NULL, TF_DISCONNECT | TF_REUSE_SOCKET) && WSAGetLastError() == ERROR_IO_PENDING);
+    CHECK(WaitForSingleObject(xov.hEvent, 2000) == WAIT_OBJECT_0);
+    DWORD t0 = GetTickCount();
+    CHECK(send(bc, "x", 1, 0) == 1);
+    CHECK(WaitForSingleObject(rov.hEvent, 5000) == WAIT_OBJECT_0);
+    CHECK(GetTickCount() - t0 < 1500);
+    CHECK(WSAGetOverlappedResult(bs, &rov, &got, FALSE, &fl) && got == 1 && one == 'x');
+    WSACloseEvent(rov.hEvent); CloseHandle(xov.hEvent);
+    closesocket(bc); closesocket(bs); closesocket(c); closesocket(s);
+}
+/* M2: after the peer's FIN was read to the end, the EOF kept epoll readable: the reactor took it for
+ * "nothing new", quieted the socket and dropped EPOLLOUT with it, so FD_WRITE never came again on a
+ * half-closed connection (shutdown(SD_SEND) by the peer). */
+static void half_closed_fd_write(void)
+{
+    SOCKET c, s; tcp_pair(&c, &s);
+    WSAEVENT e = WSACreateEvent();
+    CHECK(WSAEventSelect(s, e, FD_READ | FD_WRITE | FD_CLOSE) == 0);
+    CHECK(shutdown(c, SD_SEND) == 0);
+    WSANETWORKEVENTS ne; LONG seen = 0;
+    for (int i = 0; i < 20 && !(seen & FD_CLOSE); i++)
+        if (WaitForSingleObject(e, 250) == WAIT_OBJECT_0 && !WSAEnumNetworkEvents(s, e, &ne)) seen |= ne.lNetworkEvents;
+    CHECK(seen & FD_CLOSE);
+    char b[16];
+    CHECK(recv(s, b, sizeof b, 0) == 0);   /* (re-enables FD_READ: the EOF alone must not quiet the socket) */
+    long queued = fill_send(s);   /* (WSAEWOULDBLOCK re-enables FD_WRITE) */
+    CHECK(queued > 0);
+    static char buf[65536];
+    set_blocking(c, FALSE);
+    seen = 0;
+    for (int i = 0; i < 300 && !(seen & FD_WRITE); i++) {
+        while (recv(c, buf, sizeof buf, 0) > 0) {}
+        if (WaitForSingleObject(e, 10) == WAIT_OBJECT_0 && !WSAEnumNetworkEvents(s, e, &ne)) seen |= ne.lNetworkEvents;
+    }
+    CHECK(seen & FD_WRITE);
+    WSACloseEvent(e);
+    closesocket(c); closesocket(s);
+}
+/* M3/concurrency: closesocket, CancelIoEx and WSAEventSelect racing on one socket with a pending
+ * WSARecv: every round ends, the receive completes (nothing waits for good) */
+typedef struct { SOCKET s; HANDLE go; } race_ctx;
+static DWORD WINAPI race_cancel(void *a)
+{
+    race_ctx *r = (race_ctx *)a;
+    WaitForSingleObject(r->go, INFINITE);
+    CancelIoEx((HANDLE)r->s, NULL);
+    WSAEventSelect(r->s, NULL, 0);
+    return 0;
+}
+static void close_cancel_race(void)
+{
+    for (int i = 0; i < 100; i++) {
+        SOCKET c, s; tcp_pair(&c, &s);
+        WSAEVENT e = WSACreateEvent();
+        CHECK(WSAEventSelect(s, e, FD_READ | FD_CLOSE) == 0);
+        char b = 0; WSABUF wb = { 1, &b }; DWORD got = 0, fl = 0;
+        WSAOVERLAPPED ov = { 0 }; ov.hEvent = WSACreateEvent();
+        CHECK(WSARecv(s, &wb, 1, &got, &fl, &ov, NULL) == SOCKET_ERROR && WSAGetLastError() == WSA_IO_PENDING);
+        race_ctx r = { s, CreateEventW(NULL, TRUE, FALSE, NULL) };
+        HANDLE t = CreateThread(NULL, 0, race_cancel, &r, 0, NULL);
+        SetEvent(r.go);
+        if (i & 1) Sleep(0);
+        closesocket(s);
+        CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
+        CHECK(WaitForSingleObject(ov.hEvent, 5000) == WAIT_OBJECT_0);
+        CHECK(ov.Internal != 0x103 /* STATUS_PENDING */);
+        CloseHandle(t); CloseHandle(r.go); WSACloseEvent(ov.hEvent); WSACloseEvent(e);
+        closesocket(c);
+        if (fails) break;
+    }
+}
+/* M1: ProcessSocketNotifications slept in a raw poll(-1) on the sockets: PostQueuedCompletionStatus to
+ * its port and closing a registered socket never woke it; notifications are now the port's packets. */
+typedef DWORD (WINAPI *psn_fn)(HANDLE, UINT32, SOCK_NOTIFY_REGISTRATION *, UINT32, ULONG, OVERLAPPED_ENTRY *, UINT32 *);
+static psn_fn pPSN;
+typedef struct { HANDLE port; DWORD ret; UINT32 got; OVERLAPPED_ENTRY e[4]; } psn_wait;
+static DWORD WINAPI psn_thread(void *a)
+{
+    psn_wait *w = (psn_wait *)a;
+    w->ret = pPSN(w->port, 0, NULL, 5000, 4, w->e, &w->got);
+    return 0;
+}
+static DWORD psn_reg(HANDLE port, SOCKET s, void *key, UINT16 filter, UINT8 op, UINT8 trig)
+{
+    SOCK_NOTIFY_REGISTRATION r = { s, key, filter, op, trig, 0xdeadbeef };
+    pPSN(port, 1, &r, 0, 0, NULL, NULL);
+    return r.registrationResult;
+}
+/* the next notification within ms: its events, 0 on WAIT_TIMEOUT */
+static UINT32 psn_next(HANDLE port, void *key, DWORD ms)
+{
+    OVERLAPPED_ENTRY e[4]; UINT32 got = 0;
+    DWORD r = pPSN(port, 0, NULL, ms, 1, e, &got);
+    if (r == WAIT_TIMEOUT) { CHECK(got == 0); return 0; }
+    CHECK(r == 0 && got == 1);
+    if (r || got != 1) return 0;
+    CHECK(e[0].lpCompletionKey == (ULONG_PTR)key && e[0].lpOverlapped == NULL);
+    return (UINT32)e[0].dwNumberOfBytesTransferred;
+}
+static void socket_notifications(void)
+{
+    pPSN = (psn_fn)GetProcAddress(GetModuleHandleA("ws2_32.dll"), "ProcessSocketNotifications");
+    CHECK(pPSN != NULL);
+    if (!pPSN) return;
+    HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+    /* a posted packet wakes a thread waiting in it */
+    psn_wait w = { port, 0xdeadbeef, 99 };
+    HANDLE t = CreateThread(NULL, 0, psn_thread, &w, 0, NULL);
+    Sleep(100);
+    DWORD t0 = GetTickCount();
+    CHECK(PostQueuedCompletionStatus(port, 7, 0x1234, NULL));
+    CHECK(WaitForSingleObject(t, 3000) == WAIT_OBJECT_0);
+    CHECK(GetTickCount() - t0 < 2000);
+    CHECK(w.ret == 0 && w.got == 1 && w.e[0].lpCompletionKey == 0x1234 && w.e[0].dwNumberOfBytesTransferred == 7);
+    CloseHandle(t);
+    SOCKET c, s; tcp_pair(&c, &s);
+    /* persistent edge-triggered input: one notification per arrival, none while nothing new comes */
+    CHECK(psn_reg(port, s, (void *)0x51, SOCK_NOTIFY_REGISTER_EVENT_IN, SOCK_NOTIFY_OP_ENABLE, SOCK_NOTIFY_TRIGGER_PERSISTENT | SOCK_NOTIFY_TRIGGER_EDGE) == 0);
+    CHECK(psn_next(port, (void *)0x51, 100) == 0);
+    CHECK(send(c, "a", 1, 0) == 1);
+    CHECK(psn_next(port, (void *)0x51, 2000) & SOCK_NOTIFY_EVENT_IN);
+    CHECK(psn_next(port, (void *)0x51, 200) == 0);   /* (edge: no spinning on the unread byte) */
+    CHECK(send(c, "b", 1, 0) == 1);
+    CHECK(psn_next(port, (void *)0x51, 2000) & SOCK_NOTIFY_EVENT_IN);
+    /* disabled: nothing; enabled again with data waiting: reported */
+    CHECK(psn_reg(port, s, (void *)0x51, 0, SOCK_NOTIFY_OP_DISABLE, 0) == 0);
+    CHECK(send(c, "c", 1, 0) == 1);
+    CHECK(psn_next(port, (void *)0x51, 200) == 0);
+    CHECK(psn_reg(port, s, (void *)0x52, SOCK_NOTIFY_REGISTER_EVENT_IN, SOCK_NOTIFY_OP_ENABLE, SOCK_NOTIFY_TRIGGER_ONESHOT | SOCK_NOTIFY_TRIGGER_LEVEL) == 0);
+    CHECK(psn_next(port, (void *)0x52, 2000) & SOCK_NOTIFY_EVENT_IN);
+    CHECK(psn_next(port, (void *)0x52, 200) == 0);   /* one-shot: off after one */
+    /* one-shot output, armed again by another enable */
+    CHECK(psn_reg(port, c, (void *)0x61, SOCK_NOTIFY_REGISTER_EVENT_OUT, SOCK_NOTIFY_OP_ENABLE, SOCK_NOTIFY_TRIGGER_ONESHOT | SOCK_NOTIFY_TRIGGER_LEVEL) == 0);
+    CHECK(psn_next(port, (void *)0x61, 2000) & SOCK_NOTIFY_EVENT_OUT);
+    CHECK(psn_next(port, (void *)0x61, 200) == 0);
+    CHECK(psn_reg(port, c, (void *)0x61, SOCK_NOTIFY_REGISTER_EVENT_OUT, SOCK_NOTIFY_OP_ENABLE, SOCK_NOTIFY_TRIGGER_ONESHOT | SOCK_NOTIFY_TRIGGER_LEVEL) == 0);
+    CHECK(psn_next(port, (void *)0x61, 2000) & SOCK_NOTIFY_EVENT_OUT);
+    /* removing ends with SOCK_NOTIFY_EVENT_REMOVE, the last one */
+    CHECK(psn_reg(port, c, NULL, 0, SOCK_NOTIFY_OP_REMOVE, 0) == 0);
+    CHECK(psn_next(port, (void *)0x61, 2000) == SOCK_NOTIFY_EVENT_REMOVE);
+    CHECK(psn_next(port, (void *)0x61, 200) == 0);
+    /* closing a registered socket wakes a waiter with its SOCK_NOTIFY_EVENT_REMOVE */
+    CHECK(psn_reg(port, s, (void *)0x71, SOCK_NOTIFY_REGISTER_EVENT_HANGUP, SOCK_NOTIFY_OP_ENABLE, SOCK_NOTIFY_TRIGGER_PERSISTENT | SOCK_NOTIFY_TRIGGER_EDGE) == 0);
+    psn_wait w2 = { port, 0xdeadbeef, 99 };
+    t = CreateThread(NULL, 0, psn_thread, &w2, 0, NULL);
+    Sleep(100);
+    t0 = GetTickCount();
+    CHECK(closesocket(s) == 0);
+    CHECK(WaitForSingleObject(t, 3000) == WAIT_OBJECT_0);
+    CHECK(GetTickCount() - t0 < 2000);
+    CHECK(w2.ret == 0 && w2.got == 1 && w2.e[0].lpCompletionKey == 0x71 && (UINT32)w2.e[0].dwNumberOfBytesTransferred == SOCK_NOTIFY_EVENT_REMOVE);
+    CloseHandle(t);
+    /* misuse */
+    OVERLAPPED_ENTRY e[2]; UINT32 got = 99;
+    CHECK(pPSN(NULL, 0, NULL, 0, 1, e, &got) == ERROR_INVALID_HANDLE);
+    CHECK(pPSN(port, 0, NULL, 0, 1, NULL, &got) == ERROR_INVALID_PARAMETER);
+    CHECK(pPSN(port, 0, NULL, 0, 2, e, &got) == WAIT_TIMEOUT && got == 0);
+    CHECK(psn_reg(port, INVALID_SOCKET, NULL, SOCK_NOTIFY_REGISTER_EVENT_IN, SOCK_NOTIFY_OP_ENABLE, SOCK_NOTIFY_TRIGGER_PERSISTENT | SOCK_NOTIFY_TRIGGER_EDGE) == WSAENOTSOCK);
+    CHECK(psn_reg(port, c, NULL, SOCK_NOTIFY_REGISTER_EVENT_IN, 3, 0) == ERROR_INVALID_PARAMETER);
+    closesocket(c);
+    CloseHandle(port);
+}
+/* M4: the TCP give-up defaults are no TCP_MAXRT the program set: a new socket reports none */
+static void tcp_maxrt_default(void)
+{
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    DWORD v = 0; int len = sizeof v;
+    CHECK(getsockopt(s, IPPROTO_TCP, TCP_MAXRT, (char *)&v, &len) == 0 && v == 0xFFFFFFFF);
+    v = 7; CHECK(setsockopt(s, IPPROTO_TCP, TCP_MAXRT, (char *)&v, sizeof v) == 0);
+    v = 0; len = sizeof v;
+    CHECK(getsockopt(s, IPPROTO_TCP, TCP_MAXRT, (char *)&v, &len) == 0 && v == 7);
+    closesocket(s);
+}
+static void freezes(void)
+{
+    linger_nonblocking_close();
+    linger_reuse_no_stall();
+    half_closed_fd_write();
+    close_cancel_race();
+    socket_notifications();
+    tcp_maxrt_default();
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) return child_main();
@@ -1520,6 +1779,7 @@ int main(int argc, char **argv)
     addrinfo_ex();
     cancel_sync_io();
     cancel_sync_unwound();
+    freezes();
     WSACleanup();
     if (!fails) printf("SOCKEXT OK\n");
     return fails;

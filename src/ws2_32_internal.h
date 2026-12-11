@@ -134,6 +134,8 @@ struct sock_op {
 };
 struct done_op { sock_op *op; DWORD status; };
 struct afd_ent; struct afd_poll;
+/* ProcessSocketNotifications: the socket's registration (one port), in nt_fd while enabled */
+struct sock_notify { tt_object *port; ULONG_PTR key; uint16_t filter; uint8_t trigger; bool enabled; };
 }
 using namespace tt_ws2;
 struct alignas(64) tt_sock {
@@ -145,6 +147,7 @@ struct alignas(64) tt_sock {
                                                 * calls CancelSynchronousIo ends (WSA_OPERATION_ABORTED); socket() makes overlapped ones */
     bool provider = false;                     /* made by Winsock (not adopted from a host fd): the last WSACleanup closes it */
     bool udp_connreset = true;                 /* SIO_UDP_CONNRESET */
+    bool maxrt_set = false;                    /* TCP_MAXRT/TCP_MAXRTMS set: getsockopt reports the host's TCP_USER_TIMEOUT, else none (tcp_defaults) */
     DWORD rcv_ms = 0, snd_ms = 0;
     uint64_t serial = 0;                       /* never the same for two sockets (qwave: a reused SOCKET value is another socket) */
 
@@ -155,6 +158,7 @@ struct alignas(64) tt_sock {
     alignas(64) pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
     int state = ST_FRESH;
     bool rd_eof = false;                       /* the peer's FIN was seen */
+    bool eof_empty = false;                    /* ... and read to the end: no data can follow, EPOLLIN would fire for good */
     bool dead = false;                         /* reset or error: no more readiness events */
     bool quiet = false;                        /* the last event changed nothing: wait for the app */
     bool closed = false;
@@ -181,6 +185,7 @@ struct alignas(64) tt_sock {
     std::vector<sock_op *> accepted_ops;       /* AcceptEx ops moved to as->rq: kept cancellable via CancelIo/closesocket(ls) */
     std::deque<sock_op *> notes; bool note_armed = false;   /* SIO_ADDRESS_LIST_CHANGE waiting for IP Helper's next address change */
     time_t connected_at = 0;
+    struct tt_ws2::sock_notify *notify = nullptr;   /* ProcessSocketNotifications registration (m; holds a reference to o) */
     struct tt_ws2::afd_ent *afd_polls = nullptr; struct tt_ws2::afd_poll *afd_main = nullptr;   /* IOCTL_AFD_POLL requests watching it (ws2_32_afd.cpp, afd_lock) */
     int deferred_fd = -1;                      /* atomic: the connection a WSAAccept condition deferred (CF_DEFER), for the next accept */
 
@@ -231,11 +236,15 @@ typedef struct { SOCKET fd; SHORT events, revents; } WSAPOLLFD;
 namespace tt_ws2 {
 struct sref; struct pin_table;
 extern __thread bool in_blocking, cancel_blocking;
-extern int ep_fd, ep_wake;
+extern int ep_fd, ep_wake, nt_fd;
+void notify_drain();
+int notify_arm_locked(tt_sock *s, int fd);
+void notify_refd_locked(tt_sock *s, int old_fd, int new_fd);
+sock_notify *notify_take_locked(tt_sock *s, int fd);
+void notify_removed(tt_sock *s, sock_notify *n);
 void run_user_apcs();
 uintptr_t cur_sp();
-extern pthread_once_t ep_once;
-void reactor_start();
+bool reactor_ensure();
 void finishing_begin();
 void finishing_end();
 void wait_reactor_finishing();
@@ -243,6 +252,10 @@ tt_sock *sock_new(tt_object *o, int family, int type, int proto);
 extern uint64_t afd_next;
 void afd_ready(tt_sock *s, uint32_t ev, std::vector<afd_poll *> &out);
 void afd_closed(tt_sock *s, std::vector<afd_poll *> &out);
+void afd_failed(tt_sock *s, DWORD status, std::vector<afd_poll *> &out);
+void arm_failed_locked(tt_sock *s, int err, std::vector<done_op> &out, std::vector<afd_poll *> &pout);
+void arm_unlock(tt_sock *s);
+int queued_unlock(tt_sock *s);
 void afd_finish(std::vector<afd_poll *> &v);
 int afd_timeouts(std::vector<afd_poll *> &out);
 bool afd_cancel(tt_object *o, void *ov, tt_thread *only);
@@ -256,6 +269,7 @@ WINAPI void apc_tramp(ULONG_PTR p);
 int attempt_xmit(tt_sock *s, sock_op *op, DWORD *st);
 extern __thread FARPROC blocking_hook;
 void close_retired_locked(tt_sock *s);
+void close_sock_fd(int fd, bool may_block);
 void cancel_accepted_locked(tt_sock *ls, void *ov, tt_thread *only, std::vector<sock_op *> &out, bool &fin);
 bool ctl_from_win(const WSAMSG_ *w, std::vector<char> &out);
 bool ctl_from_win_buf(const WSAMSG_ *w, char *stk, size_t stk_cap, std::vector<char> &heap, const char **data_out, size_t *len_out);
@@ -293,6 +307,7 @@ void ev_bind_attach(tt_object *ev, tt_sock *s);
 void flush_deferred_locked(tt_sock *s);
 void retire_fd_locked(tt_sock *s, int fd);
 bool reuse_locked(tt_sock *s);
+void tcp_defaults(int fd);
 bool selected(const tt_sock *s);
 void set_bufs(sock_op *op, const WSABUF *b, DWORD n);
 void set_connected(tt_sock *s);
@@ -319,7 +334,7 @@ void udp_note(tt_sock *s, int cls);
 bool udp_poll_err(tt_sock *s, int fd);
 bool udp_readable_pending(const tt_sock *s);
 void udp_recverr(int fd, int family, bool on);
-void update_interest(tt_sock *s);
+int update_interest(tt_sock *s);   /* 0, or the host error arming failed with (arm_failed_locked) */
 bool user_readable(const void *p, size_t n, size_t cap = 1024);
 bool user_writable(void *p, size_t n, size_t cap = 1024);
 int waiter_add(tt_sock *s, sock_waiter *w, int fd);

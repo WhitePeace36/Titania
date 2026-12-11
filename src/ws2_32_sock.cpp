@@ -48,6 +48,7 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
     if (family == AF_INET6) { int on = 1; setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof on); }   /* Windows sockets are v6-only by default */
     if (!proto) { socklen_t l = sizeof proto; getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &proto, &l); }
     if (type == SOCK_DGRAM && proto == IPPROTO_UDP && (family == AF_INET || family == AF_INET6)) udp_recverr(fd, family, true);   /* SIO_UDP_CONNRESET is on */
+    if (type == SOCK_STREAM && proto == IPPROTO_TCP && (family == AF_INET || family == AF_INET6)) tcp_defaults(fd);
     SOCKET s = sock_handle(fd, family, type, proto, !(flags & WSA_FLAG_NO_HANDLE_INHERIT));
     TT_TRACE("socket(af %d, type %d, proto %d, flags %#x) -> %p fd %d\n", af, type, proto, (unsigned)flags, (void *)s, fd);
     if (s == INVALID_SOCKET) { close(fd); return s; }
@@ -87,7 +88,11 @@ static void sock_teardown(tt_object *o)
     if (s->afd_polls) afd_closed(s, pc);
     if (s->in_epoll) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, fd, &e); s->in_epoll = false; s->armed = 0; defer_release(o); }
     tt_object *ev = ev_bind_set_locked(s, nullptr); __atomic_store_n(&s->mask, (LONG)0, __ATOMIC_RELAXED); s->hwnd = nullptr;
-    retire_fd_locked(s, fd);
+    sock_notify *nr = notify_take_locked(s, fd);
+    /* nothing in flight (fd -1 is published): this thread owns the fd and closes it after unlocking,
+     * the only close a linger may block (a blocking socket's closesocket, as on Windows) */
+    bool own = !__atomic_load_n(&s->inflight, __ATOMIC_SEQ_CST), may_block = !s->nonblock;
+    if (!own) retire_fd_locked(s, fd);
     pthread_mutex_unlock(&s->m);
     /* a connection WSAAccept deferred goes with the listener, not with the last reference to it */
     if (int dfd = __atomic_exchange_n(&s->deferred_fd, -1, __ATOMIC_ACQ_REL); dfd >= 0) close(dfd);
@@ -96,8 +101,10 @@ static void sock_teardown(tt_object *o)
         finishing_end();
     }
     afd_finish(pc);
+    if (nr) notify_removed(s, nr);   /* the closed socket's registration ends with SOCK_NOTIFY_EVENT_REMOVE */
     if (!s->type) afd_cancel(o, nullptr, nullptr);   /* \\Device\\Afd; polls issued on a socket outlive it, as on Windows */
     wait_reactor_finishing();
+    if (own) close_sock_fd(fd, may_block);   /* (last: a linger wait delays no completion) */
     if (ev) tt_object_release(ev);
 }
 /* CloseHandle of the last handle of a socket (iocp.cpp): what closesocket does. Before, pending
@@ -692,7 +699,9 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
            (bug: v * 1000 overflowed for v > 2147483 s and Linux failed with EINVAL). */
         uint64_t ms = v == -1 || (opt == 14 && v == 0xFFFF) ? 0 : (uint64_t)(DWORD)v * (opt == 5 ? 1000 : 1);
         int hms = ms > INT_MAX ? INT_MAX : (int)ms;
-        return sso(s, IPPROTO_TCP, TCP_USER_TIMEOUT, &hms, sizeof hms);
+        if (sso(s, IPPROTO_TCP, TCP_USER_TIMEOUT, &hms, sizeof hms)) return SOCKET_ERROR;
+        r.s->maxrt_set = true;
+        return 0;
     }
     case 8: set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR;
     }
@@ -870,7 +879,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     }
     if (level == IPPROTO_TCP) switch (opt) {
     case 3: case 17: if (host_int(IPPROTO_TCP, ho, &v)) return SOCKET_ERROR; return put_dword_zlen((DWORD)v);
-    case 5: case 14: if (host_int(IPPROTO_TCP, TCP_USER_TIMEOUT, &v)) return SOCKET_ERROR; return put_dword(opt == 5 ? (v ? (DWORD)(v / 1000) : 0xFFFFFFFF) : (v ? (DWORD)v : 0xFFFF));
+    case 5: case 14: if (host_int(IPPROTO_TCP, TCP_USER_TIMEOUT, &v)) return SOCKET_ERROR; if (!r.s->maxrt_set) v = 0; return put_dword(opt == 5 ? (v ? (DWORD)(v / 1000) : 0xFFFFFFFF) : (v ? (DWORD)v : 0xFFFF));
     case 8: { int m = 0; if (ioctl(s, SIOCATMARK, &m)) return fail(); return put_dword(m ? 1 : 0); }
     }
     if (level == IPPROTO_UDP) {
