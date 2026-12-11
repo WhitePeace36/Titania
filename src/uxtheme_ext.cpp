@@ -807,6 +807,9 @@ static WINAPI BOOL tt_IsDarkModeAllowedForApp(void)
 }
 
 static WINAPI DWORD tt_uxtheme_ord94_GetImmersiveColorSetCount(void) { return 50u; }
+static WINAPI UINT tt_uxtheme_ord96_notfound(ULONG_PTR) { return ~0u; }
+static WINAPI const WCHAR **tt_uxtheme_ord100_null(ULONG_PTR) { return nullptr; }
+static WINAPI DWORD tt_uxtheme_ord_zero(void) { return 0; }
 static WINAPI HRESULT tt_uxtheme_ord_stub(void) { return E_NOTIMPL; }
 static WINAPI HRESULT tt_uxtheme_ord_stub1(ULONG_PTR) { return E_NOTIMPL; }
 static WINAPI HRESULT tt_uxtheme_ord_stub3(ULONG_PTR, ULONG_PTR, ULONG_PTR) { return E_NOTIMPL; }
@@ -1020,19 +1023,19 @@ TT_EXPORTS("uxtheme", uxtheme_ext,
     TT_X(DllCanUnloadNow),
     TT_X(DllGetClassObject),
     TT_X(DllGetActivationFactory),
-    { "#1", (void *)tt_uxtheme_ord_stub }, { "#2", (void *)tt_uxtheme_ord_stub5 }, { "#3", (void *)tt_uxtheme_ord_stub1 },
+    { "#1", (void *)tt_uxtheme_ord_zero }, { "#2", (void *)tt_uxtheme_ord_stub5 }, { "#3", (void *)tt_uxtheme_ord_stub1 },
     { "#4", (void *)tt_uxtheme_ord_stub3 }, { "#7", (void *)tt_uxtheme_ord_stub5 }, { "#8", (void *)tt_uxtheme_ord_stub3 },
     { "#9", (void *)tt_uxtheme_ord_stub4 }, { "#10", (void *)tt_uxtheme_ord_stub4 }, { "#11", (void *)tt_uxtheme_ord_stub4 },
     { "#13", (void *)tt_uxtheme_ord_stub }, { "#14", (void *)tt_uxtheme_ord_stub }, { "#15", (void *)tt_uxtheme_ord_stub },
     { "#16", (void *)tt_uxtheme_ord_stub }, { "#17", (void *)tt_uxtheme_ord_stub }, { "#18", (void *)tt_uxtheme_ord_stub },
     { "#19", (void *)tt_uxtheme_ord_stub }, { "#20", (void *)tt_uxtheme_ord_stub }, { "#21", (void *)tt_uxtheme_ord_stub },
-    { "#22", (void *)tt_uxtheme_ord_stub }, { "#23", (void *)tt_uxtheme_ord_stub }, { "#24", (void *)tt_uxtheme_ord_stub },
+    { "#22", (void *)tt_uxtheme_ord_stub }, { "#23", (void *)tt_uxtheme_ord_stub }, { "#24", (void *)tt_uxtheme_ord_zero },
     { "#25", (void *)tt_uxtheme_ord_stub }, { "#26", (void *)tt_uxtheme_ord_stub }, { "#27", (void *)tt_uxtheme_ord_stub },
     { "#28", (void *)tt_uxtheme_ord_stub }, { "#29", (void *)tt_uxtheme_ord_stub1 }, { "#30", (void *)tt_uxtheme_ord_stub },
     { "#31", (void *)tt_uxtheme_ord_stub }, { "#32", (void *)tt_uxtheme_ord_stub }, { "#33", (void *)tt_uxtheme_ord_stub },
-    { "#34", (void *)tt_uxtheme_ord_stub }, { "#35", (void *)tt_uxtheme_ord_stub }, { "#36", (void *)tt_uxtheme_ord_stub },
-    { "#43", (void *)tt_uxtheme_ord_stub }, { "#44", (void *)tt_uxtheme_ord_stub }, { "#45", (void *)tt_uxtheme_ord_stub },
-    { "#46", (void *)tt_uxtheme_ord_stub }, { "#48", (void *)tt_uxtheme_ord_stub },
+    { "#34", (void *)tt_uxtheme_ord_zero }, { "#35", (void *)tt_uxtheme_ord_zero }, { "#36", (void *)tt_uxtheme_ord_stub },
+    { "#43", (void *)tt_uxtheme_ord_zero }, { "#44", (void *)tt_uxtheme_ord_zero }, { "#45", (void *)tt_uxtheme_ord_zero },
+    { "#46", (void *)tt_uxtheme_ord_zero }, { "#48", (void *)tt_uxtheme_ord_stub },
     { "#49", (void *)tt_uxtheme_ord_stub }, { "#50", (void *)tt_uxtheme_ord_stub },
     { "#60", (void *)tt_uxtheme_ord_stub }, { "#62", (void *)tt_uxtheme_ord_stub }, { "#63", (void *)tt_uxtheme_ord_stub },
     { "#64", (void *)tt_uxtheme_ord_stub }, { "#65", (void *)tt_uxtheme_ord_stub }, { "#66", (void *)tt_uxtheme_ord_stub },
@@ -1045,8 +1048,8 @@ TT_EXPORTS("uxtheme", uxtheme_ext,
     { "#87", (void *)tt_uxtheme_ord_stub }, { "#88", (void *)tt_uxtheme_ord_stub }, { "#90", (void *)tt_uxtheme_ord_stub },
     { "#91", (void *)tt_uxtheme_ord_stub }, { "#92", (void *)tt_uxtheme_ord_stub }, { "#93", (void *)tt_uxtheme_ord_stub },
     { "#94", (void *)tt_uxtheme_ord94_GetImmersiveColorSetCount },
-    { "#96", (void *)tt_uxtheme_ord_stub1 }, { "#97", (void *)tt_uxtheme_ord_stub }, { "#99", (void *)tt_uxtheme_ord_stub },
-    { "#100", (void *)tt_uxtheme_ord_stub1 }, { "#101", (void *)tt_uxtheme_ord_stub }, { "#102", (void *)tt_uxtheme_ord_stub },
+    { "#96", (void *)tt_uxtheme_ord96_notfound }, { "#97", (void *)tt_uxtheme_ord_stub }, { "#99", (void *)tt_uxtheme_ord_stub },
+    { "#100", (void *)tt_uxtheme_ord100_null }, { "#101", (void *)tt_uxtheme_ord_stub }, { "#102", (void *)tt_uxtheme_ord_stub },
     { "#104", (void *)tt_uxtheme_ord_stub }, { "#105", (void *)tt_uxtheme_ord_stub }, { "#106", (void *)tt_uxtheme_ord_stub },
     { "#107", (void *)tt_uxtheme_ord_stub }, { "#108", (void *)tt_uxtheme_ord_stub }, { "#109", (void *)tt_uxtheme_ord_stub },
     { "#110", (void *)tt_uxtheme_ord_stub }, { "#111", (void *)tt_uxtheme_ord_stub }, { "#112", (void *)tt_uxtheme_ord_stub },
