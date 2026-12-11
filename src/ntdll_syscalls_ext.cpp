@@ -1798,15 +1798,59 @@ static WINAPI NTSTATUS tt_NtQueryInstallUILanguage(WORD *lang)
     return ST_OK;
 }
 
+static void *map_nls_section(size_t sz, ULONG cp_id)
+{
+    typedef NTSTATUS (WINAPI *cs_t)(HANDLE *, DWORD, const void *, const int64_t *, ULONG, ULONG, HANDLE);
+    typedef NTSTATUS (WINAPI *mv_t)(HANDLE, HANDLE, void **, ULONG_PTR, SIZE_T, const int64_t *, SIZE_T *, int, ULONG, ULONG);
+    typedef NTSTATUS (WINAPI *uv_t)(HANDLE, void *);
+    typedef NTSTATUS (WINAPI *cl_t)(HANDLE);
+    auto pCS = (cs_t)tt_builtin_lookup("ntdll", "NtCreateSection");
+    auto pMV = (mv_t)tt_builtin_lookup("ntdll", "NtMapViewOfSection");
+    auto pUV = (uv_t)tt_builtin_lookup("ntdll", "NtUnmapViewOfSection");
+    auto pCL = (cl_t)tt_builtin_lookup("ntdll", "NtClose");
+    if (!pCS || !pMV || !pUV || !pCL) return nullptr;
+    HANDLE sec = nullptr;
+    int64_t li = (int64_t)sz;
+    if (pCS(&sec, 6u /* SECTION_MAP_READ|WRITE */, nullptr, &li, 4u /* PAGE_READWRITE */, 0x08000000u /* SEC_COMMIT */, nullptr) < 0 || !sec)
+        return nullptr;
+    void *rw = nullptr;
+    SIZE_T vsz = sz;
+    if (pMV(sec, (HANDLE)(intptr_t)-1, &rw, 0, 0, nullptr, &vsz, 2 /* ViewUnmap */, 0, 4u /* PAGE_READWRITE */) >= 0 && rw) {
+        uint16_t *w = (uint16_t *)rw;
+        w[0] = 13;
+        w[1] = (uint16_t)(cp_id ? cp_id : 1252);
+        w[2] = 1;
+        w[3] = 0x3F;
+        w[4] = 0x3F;
+        for (int i = 0; i < 256; i++) w[16 + i] = (uint16_t)i;
+        pUV((HANDLE)(intptr_t)-1, rw);
+    }
+    void *ro = nullptr;
+    vsz = sz;
+    NTSTATUS st = pMV(sec, (HANDLE)(intptr_t)-1, &ro, 0, 0, nullptr, &vsz, 2, 0, 2u /* PAGE_READONLY */);
+    pCL(sec);
+    return st >= 0 ? ro : nullptr;
+}
+
 static WINAPI NTSTATUS tt_NtGetNlsSectionPtr(ULONG type, ULONG id, void *unknown, void **ptr, SIZE_T *size)
 {
-    (void)id; (void)unknown;
+    (void)unknown;
     NTSTATUS st = 0;
     if (!probe_wr(ptr, sizeof *ptr, &st)) return st;
     if (size && !probe_wr(size, sizeof *size, &st)) return st;
-    if (type < 8 || type > 14) return ST_INVALID_PARAMETER;
-    size_t sz = 0;
-    void *p = get_ro_nls_page(&sz);
+    if (type < 9 || type > 14) return (NTSTATUS)0xC00000EFu; /* STATUS_INVALID_PARAMETER_1 */
+    if ((type == 9 || type == 13) && id != 0) return (NTSTATUS)0xC00000EFu;
+    if (type == 10 && id != 0) return (NTSTATUS)0xC0000001u; /* STATUS_UNSUCCESSFUL */
+    if (type == 11) {
+        typedef BOOL (WINAPI *ivcp_t)(UINT);
+        auto pIVCP = (ivcp_t)tt_builtin_lookup("kernel32", "IsValidCodePage");
+        if (!id || id == 65000 || id == 65001 || !pIVCP || !pIVCP(id))
+            return (NTSTATUS)0xC0000034u; /* STATUS_OBJECT_NAME_NOT_FOUND */
+    }
+    if (type == 12 && id != 1 && id != 2 && id != 5 && id != 6 && id != 13)
+        return (NTSTATUS)0xC0000034u; /* STATUS_OBJECT_NAME_NOT_FOUND */
+    size_t sz = (type == 12 || type == 14) ? 0x10000u : 0x4000u;
+    void *p = map_nls_section(sz, type == 11 ? id : 1252u);
     if (!p) return ST_NO_MEMORY;
     memcpy(ptr, &p, sizeof p);
     if (size) { SIZE_T s = sz; memcpy(size, &s, sizeof s); }

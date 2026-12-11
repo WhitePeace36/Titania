@@ -299,10 +299,22 @@ NTSTATUS tt_nt_create_thread_ex_internal(HANDLE *out, DWORD access, const void *
 static WINAPI NTSTATUS tt_RtlCreateUserThread(HANDLE process, void *sd, BOOLEAN suspended, ULONG zero_bits, SIZE_T max_stack, SIZE_T commit,
                                               void *start, void *arg, HANDLE *out, CLIENT_ID_ *cid)
 {
-    (void)sd; (void)zero_bits;
+    (void)sd;
     NTSTATUS pst = 0;
     if (out && !tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     if (cid && !tt_probe_write_range(cid, sizeof(CLIENT_ID_), &pst)) return pst;
+    if (zero_bits) {
+        if (!TT_64 && zero_bits >= 32) return (NTSTATUS)0xC00000F1u;   /* STATUS_INVALID_PARAMETER_3 */
+        SIZE_T rsz = max_stack ? max_stack : 0x100000u;
+        if (commit > rsz) rsz = commit;
+        if (rsz > SIZE_MAX - 0xFFFFu) return ST_INVALID_PARAMETER;
+        rsz = (rsz + 0xFFFFu) & ~(SIZE_T)0xFFFFu;
+        void *probe = nullptr;
+        NTSTATUS zst = tt_nt_allocate_virtual_memory_internal(process, &probe, zero_bits, &rsz, 0x2000 /* MEM_RESERVE */, 0x04);
+        if (zst) return zst;
+        SIZE_T fsz = 0;
+        tt_nt_free_virtual_memory_internal(process, &probe, &fsz, 0x8000 /* MEM_RELEASE */);
+    }
     HANDLE h = NULL;
     CLIENT_ID_ cid_val = {};
     NTSTATUS st = create_thread(&h, process, start, arg, suspended != 0, false, 0, false, false, 0, commit, max_stack,

@@ -2340,12 +2340,59 @@ static pthread_mutex_t g_locale_ov_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<uint64_t, std::u16string> g_locale_overrides;
 static std::unordered_map<uint64_t, std::u16string> g_calendar_overrides;
 
+static bool is_mutable_lctype(DWORD lctype)
+{
+    switch (lctype) {
+    case 0x000Cu: /* LOCALE_SLIST */
+    case 0x000Du: /* LOCALE_IMEASURE */
+    case 0x000Eu: /* LOCALE_SDECIMAL */
+    case 0x000Fu: /* LOCALE_STHOUSAND */
+    case 0x0010u: /* LOCALE_SGROUPING */
+    case 0x0011u: /* LOCALE_IDIGITS */
+    case 0x0012u: /* LOCALE_ILZERO */
+    case 0x0013u: /* LOCALE_SNATIVEDIGITS */
+    case 0x0014u: /* LOCALE_SCURRENCY */
+    case 0x0015u: /* LOCALE_SINTLSYMBOL */
+    case 0x0016u: /* LOCALE_SMONDECIMALSEP */
+    case 0x0017u: /* LOCALE_SMONTHOUSANDSEP */
+    case 0x0018u: /* LOCALE_SMONGROUPING */
+    case 0x0019u: /* LOCALE_ICURRDIGITS */
+    case 0x001Bu: /* LOCALE_ICURRENCY */
+    case 0x001Cu: /* LOCALE_INEGCURR */
+    case 0x001Du: /* LOCALE_SDATE */
+    case 0x001Eu: /* LOCALE_STIME */
+    case 0x001Fu: /* LOCALE_SSHORTDATE */
+    case 0x0020u: /* LOCALE_SLONGDATE */
+    case 0x0023u: /* LOCALE_ITIME */
+    case 0x0028u: /* LOCALE_S1159 */
+    case 0x0029u: /* LOCALE_S2359 */
+    case 0x0050u: /* LOCALE_SPOSITIVESIGN */
+    case 0x0051u: /* LOCALE_SNEGATIVESIGN */
+    case 0x0079u: /* LOCALE_SSHORTTIME */
+    case 0x1003u: /* LOCALE_STIMEFORMAT */
+    case 0x1006u: /* LOCALE_SYEARMONTH */
+    case 0x1009u: /* LOCALE_ICALENDARTYPE */
+    case 0x100Au: /* LOCALE_IPAPERSIZE */
+    case 0x100Cu: /* LOCALE_IFIRSTDAYOFWEEK */
+    case 0x100Du: /* LOCALE_IFIRSTWEEKOFYEAR */
+    case 0x1010u: /* LOCALE_INEGNUMBER */
+    case 0x1014u: /* LOCALE_IDIGITSUBSTITUTION */
+        return true;
+    default:
+        return false;
+    }
+}
+
 static BOOL set_locale_info_impl(DWORD lcid, DWORD lctype, std::u16string wdata)
 {
     static void *s_ivl;
     auto pIVL = k32_fn<BOOL (WINAPI *)(DWORD, DWORD)>(&s_ivl, "IsValidLocale");
     if (lcid && lcid != 0x0400u && lcid != 0x0800u && pIVL && !pIVL(lcid, 2)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!is_mutable_lctype(lctype)) {
+        tt_set_last_error(ERROR_INVALID_FLAGS);
         return FALSE;
     }
     tt::ScopedLock lk(g_locale_ov_lock);

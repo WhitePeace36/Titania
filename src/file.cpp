@@ -36,6 +36,10 @@ void tt_file_object_destroy(tt_object *o)
         if (o->u.file.fd > 2) close(o->u.file.fd);   /* releases its byte-range locks too */
         extern void tt_flocks_release(tt_object *);
         if (o->u.file.locks) tt_flocks_release(o);
+        extern void tt_nt_dir_object_destroyed(tt_object *o);
+        tt_nt_dir_object_destroyed(o);
+        extern void tt_pipe_anon_object_destroyed(tt_object *o);
+        if (!o->u.file.pipe) tt_pipe_anon_object_destroyed(o);
         free(o->u.file.path);
     } else if (o->type == TT_OBJ_FIND) {
         if (o->u.find.dir) closedir(((DIR*)o->u.find.dir));
@@ -1513,11 +1517,15 @@ static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, D
 
 static WINAPI BOOL tt_CreatePipe(HANDLE *r, HANDLE *w, void *sa, DWORD sz)
 {
-    (void)sz;
     if (!r || !w) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     int fds[2];
     if (pipe2(fds, O_CLOEXEC)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
-    *r = tt_handle_alloc_sa(file_obj(fds[0], NULL), sa); *w = tt_handle_alloc_sa(file_obj(fds[1], NULL), sa);
+    tt_object *ro = file_obj(fds[0], NULL), *wo = file_obj(fds[1], NULL);
+    extern void tt_pipe_set_anon_size(tt_object *o, DWORD sz);
+    if (sz && sz != 4096) { tt_pipe_set_anon_size(ro, sz); tt_pipe_set_anon_size(wo, sz); }
+    *r = tt_handle_alloc_sa(ro, sa); *w = tt_handle_alloc_sa(wo, sa);
+    tt_handle_set_access(*r, 0x00120189u);
+    tt_handle_set_access(*w, 0x00120196u);
     return TRUE;
 }
 

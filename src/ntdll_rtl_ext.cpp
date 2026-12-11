@@ -1926,6 +1926,31 @@ struct INITIAL_TEB_ {
     void *DeallocationStack;
 };
 
+static void main_image_stack_defaults(SIZE_T *def_reserve, SIZE_T *def_commit)
+{
+    *def_reserve = 0x100000;
+    *def_commit  = 0x1000;
+    if (!tt_peb) return;
+    const uint8_t *img = *(const uint8_t *const *)(tt_peb + PEB_ImageBaseAddress);
+    if (!img || !tt_mem_readable(img, 0x40)) return;
+    if (*(const uint16_t *)img != 0x5A4Du) return;
+    uint32_t lfanew = *(const uint32_t *)(img + 0x3C);
+    if (lfanew > 0x1000000u || !tt_mem_readable(img + lfanew, 24 + 88)) return;
+    const uint8_t *nt = img + lfanew;
+    if (*(const uint32_t *)nt != 0x00004550u) return;
+    const uint8_t *opt = nt + 24;
+    uint16_t magic = *(const uint16_t *)opt;
+    if (magic == 0x20Bu) {
+        uint64_t r = *(const uint64_t *)(opt + 72), c = *(const uint64_t *)(opt + 80);
+        if (r && r <= (uint64_t)SIZE_MAX) *def_reserve = (SIZE_T)r;
+        if (c && c <= (uint64_t)SIZE_MAX) *def_commit  = (SIZE_T)c;
+    } else if (magic == 0x10Bu) {
+        uint32_t r = *(const uint32_t *)(opt + 72), c = *(const uint32_t *)(opt + 76);
+        if (r) *def_reserve = r;
+        if (c) *def_commit  = c;
+    }
+}
+
 static WINAPI NTSTATUS tt_RtlCreateUserStack(SIZE_T commit, SIZE_T reserve, ULONG zero_bits,
     SIZE_T commit_align, SIZE_T reserve_align, INITIAL_TEB_ *stack)
 {
@@ -1934,26 +1959,36 @@ static WINAPI NTSTATUS tt_RtlCreateUserStack(SIZE_T commit, SIZE_T reserve, ULON
     if ((commit_align & (commit_align - 1u)) != 0 || (reserve_align & (reserve_align - 1u)) != 0)
         return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(stack, sizeof(INITIAL_TEB_), &st)) return st;
-    if (!reserve) reserve = 0x100000;
-    if (!commit) commit = 0x10000;
+    if (!TT_64 && zero_bits >= 32) return (NTSTATUS)0xC00000F1u;   /* STATUS_INVALID_PARAMETER_3 */
+    SIZE_T def_res = 0, def_com = 0;
+    main_image_stack_defaults(&def_res, &def_com);
+    if (!reserve) reserve = def_res;
+    if (!commit) commit = def_com;
+    if (commit_align < 0x1000u) commit_align = 0x1000u;
+    if (reserve_align < 0x10000u) reserve_align = 0x10000u;
     if (reserve > SIZE_MAX - (reserve_align - 1u) || commit > SIZE_MAX - (commit_align - 1u))
         return ST_INVALID_PARAMETER;
     reserve = (reserve + reserve_align - 1u) & ~(reserve_align - 1u);
     commit  = (commit  + commit_align  - 1u) & ~(commit_align  - 1u);
-    if (reserve < commit) reserve = commit;
-    if (reserve < 0x100000) reserve = 0x100000;
-    if (reserve > SIZE_MAX - (SIZE_T)0xFFFFu) return ST_INVALID_PARAMETER;
-    reserve = (reserve + 0xFFFFu) & ~(SIZE_T)0xFFFFu;
+    if (reserve < 0x100000u) reserve = 0x100000u;
+    if (reserve < commit) {
+        if (commit > SIZE_MAX - (reserve_align - 1u)) return ST_INVALID_PARAMETER;
+        reserve = (commit + reserve_align - 1u) & ~(reserve_align - 1u);
+    }
     void *base = nullptr;
     SIZE_T rsz = reserve;
     NTSTATUS ret = tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &base, zero_bits, &rsz, 0x2000 /* MEM_RESERVE */, 0x04);
     if (ret) return ret;
-    void *guard = (BYTE *)base + 4096;
-    SIZE_T gsz = 4096;
-    ret = tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &guard, 0, &gsz, 0x1000, 0x104 /* PAGE_READWRITE | PAGE_GUARD */);
-    if (!ret) {
-        void *comm = (BYTE *)base + 8192;
-        SIZE_T csz = reserve - 8192;
+    BYTE *top = (BYTE *)base + reserve;
+    BYTE *limit = top - commit;
+    if (commit < reserve) {
+        void *guard = limit - 0x1000u;
+        SIZE_T gsz = 0x1000u;
+        ret = tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &guard, 0, &gsz, 0x1000, 0x104 /* PAGE_READWRITE | PAGE_GUARD */);
+    }
+    if (!ret && commit) {
+        void *comm = limit;
+        SIZE_T csz = commit;
         ret = tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &comm, 0, &csz, 0x1000, 0x04);
     }
     if (ret) {
@@ -1964,8 +1999,8 @@ static WINAPI NTSTATUS tt_RtlCreateUserStack(SIZE_T commit, SIZE_T reserve, ULON
     stack->OldStackBase = nullptr;
     stack->OldStackLimit = nullptr;
     stack->DeallocationStack = base;
-    stack->StackBase = (BYTE *)base + reserve;
-    stack->StackLimit = (BYTE *)base + 8192;
+    stack->StackBase = top;
+    stack->StackLimit = limit;
     return ST_SUCCESS;
 }
 

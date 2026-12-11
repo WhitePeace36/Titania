@@ -235,7 +235,9 @@ DWORD attrs_of(const struct stat &st, const std::string &path)
     DWORD a = S_ISDIR(st.st_mode) ? 0x10 : 0x20;   /* DIRECTORY : ARCHIVE */
     if (!(st.st_mode & S_IWUSR)) a |= 0x1;
     size_t sl = path.rfind('/');
-    if (sl != std::string::npos && path.size() > sl + 1 && path[sl + 1] == '.') a |= 0x2;   /* dot files show as hidden */
+    if (sl != std::string::npos && path.size() > sl + 1 && path[sl + 1] == '.' &&
+        strcmp(path.c_str() + sl + 1, ".") != 0 && strcmp(path.c_str() + sl + 1, "..") != 0)
+        a |= 0x2;   /* dot files (not "." or "..") show as hidden */
     return a;
 }
 std::u16string win_name(const std::string &unix_path)
@@ -245,19 +247,85 @@ std::u16string win_name(const std::string &unix_path)
     return r;
 }
 
-/* directory enumeration state per handle (NtQueryDirectoryFile keeps a cursor) */
+/* directory enumeration state per file object (shared across duplicated handles, freed on TT_OBJ_FILE destroy) */
 struct dir_cursor { std::vector<std::string> names; size_t pos = 0; std::u16string mask; bool started = false; };
 pthread_mutex_t dir_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<HANDLE, dir_cursor> *dirs;
+std::unordered_map<tt_object *, dir_cursor> *dirs;
 
+static bool is_dos_wild(char16_t c) { return c == u'*' || c == u'?' || c == u'<' || c == u'>' || c == u'"'; }
+static bool match_dos_part(const char16_t *name, const char16_t *name_end, const char16_t *mask, const char16_t *mask_end, int depth)
+{
+    if (depth > 64) return false;
+    while (name < name_end && mask < mask_end) {
+        switch (*mask) {
+        case u'*':
+            mask++;
+            while (mask < mask_end && *mask == u'*') mask++;
+            if (mask == mask_end) return true;
+            while (name < name_end) {
+                char16_t c = *mask == u'"' ? u'.' : *mask;
+                if (!is_dos_wild(c)) {
+                    WCHAR cu = tt_upcase16_hot((WCHAR)c);
+                    while (name < name_end && tt_upcase16_hot((WCHAR)*name) != cu) name++;
+                }
+                if (match_dos_part(name, name_end, mask, mask_end, depth + 1)) return true;
+                ++name;
+            }
+            break;
+        case u'<': {
+            bool had_dot = false;
+            ++mask;
+            while (name < name_end) {
+                const char16_t *next_dot = name;
+                while (next_dot < name_end && *next_dot != u'.') ++next_dot;
+                if (next_dot == name_end && had_dot) break;
+                if (next_dot < name_end) { had_dot = true; ++next_dot; }
+                if (mask < mask_end) {
+                    while (name < next_dot) {
+                        char16_t c = *mask == u'"' ? u'.' : *mask;
+                        if (!is_dos_wild(c)) {
+                            WCHAR cu = tt_upcase16_hot((WCHAR)c);
+                            while (name < next_dot && tt_upcase16_hot((WCHAR)*name) != cu) name++;
+                        }
+                        if (match_dos_part(name, name_end, mask, mask_end, depth + 1)) return true;
+                        ++name;
+                    }
+                }
+                name = next_dot;
+            }
+            break;
+        }
+        case u'?':
+            mask++; name++;
+            break;
+        case u'>':
+            mask++;
+            if (*name == u'.') {
+                while (mask < mask_end && *mask == u'>') mask++;
+                if (mask == mask_end) name++;
+            } else {
+                name++;
+            }
+            break;
+        default: {
+            char16_t c = *mask == u'"' ? u'.' : *mask;
+            if (tt_upcase16_hot((WCHAR)c) != tt_upcase16_hot((WCHAR)*name)) return false;
+            mask++; name++;
+            break;
+        }
+        }
+    }
+    while (mask < mask_end && (*mask == u'*' || *mask == u'<' || *mask == u'"' || *mask == u'>')) mask++;
+    return name == name_end && mask == mask_end;
+}
 bool wild_match(const std::u16string &mask, const std::string &name)
 {
-    if (mask.empty() || mask == u"*" || mask == u"*.*") return true;
-    std::string m = utf8(mask), lower_m, lower_n;
-    for (char c : m) if (c == '[') lower_m += "[[]";   /* no set in a Windows pattern */
-        else lower_m += (char)tolower((unsigned char)(c == '<' ? '*' : c == '>' ? '?' : c == '"' ? '.' : c));
-    for (char c : name) lower_n += (char)tolower((unsigned char)c);
-    return fnmatch(lower_m.c_str(), lower_n.c_str(), FNM_NOESCAPE) == 0;
+    if (mask.empty() || mask == u"*") return true;
+    std::u16string wn = wide(name);
+    size_t len = wn.size();
+    /* Windows special-cases ".." as "." for DOS wildcard matching */
+    if (len == 2 && wn[0] == u'.' && wn[1] == u'.') len = 1;
+    return match_dos_part(wn.data(), wn.data() + len, mask.data(), mask.data() + mask.size(), 0);
 }
 
 /* ---- registry paths ---- */
@@ -659,9 +727,12 @@ static WINAPI NTSTATUS_ tt_NtClose(HANDLE h)
 {
     LONG_PTR hv = (LONG_PTR)h;
     if (hv == -1 || hv == -2 || hv == -4 || hv == -5 || hv == -6) return ST_SUCCESS;
-    NTSTATUS_ st = (NTSTATUS_)tt_handle_close_nt(h);
-    if (st == ST_SUCCESS && h) { tt::ScopedLock l(dir_lock); if (dirs) dirs->erase(tt_handle_untag(h)); }   /* (bug: NtClose(h|1) left h's cursor for the next object in that slot) */
-    return st;
+    return (NTSTATUS_)tt_handle_close_nt(h);
+}
+void tt_nt_dir_object_destroyed(tt_object *o)
+{
+    tt::ScopedLock l(dir_lock);
+    if (dirs) dirs->erase(o);
 }
 
 /* FILE_BASIC/STANDARD/... layouts (x64) */
@@ -1240,20 +1311,35 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
         if (!file_access_ok(ev, 0x2u /* EVENT_MODIFY_STATE */)) return ST_ACCESS_DENIED;
         tt_event_reset(ev_ref.get());
     }
-    io->Information = 0;
+    if (len == 0) return ST_INFO_LENGTH_MISMATCH;
+    ULONG fixed, min_len;
+    switch (cls) {
+    case 1: fixed = 64; min_len = 72; break;
+    case 2: fixed = 68; min_len = 72; break;
+    case 3: fixed = 94; min_len = 96; break;
+    case 12: fixed = 12; min_len = 16; break;
+    case 29: fixed = 64; min_len = 64; break;
+    case 32: fixed = 40; min_len = 40; break;
+    case 33: fixed = 16; min_len = 16; break;
+    case 37: fixed = 104; min_len = 112; break;
+    case 38: fixed = 80; min_len = 88; break;
+    default: return ST_INVALID_INFO_CLASS;
+    }
+    if (len < min_len) return ST_INFO_LENGTH_MISMATCH;
+    if (cls == 29 || cls == 32 || cls == 33) return ST_INVALID_INFO_CLASS;
     if (!o->u.file.path) return io->Status = ST_INVALID_HANDLE;
-    ULONG fixed;
-    switch (cls) { case 1: fixed = 64; break; case 2: fixed = 68; break; case 3: fixed = 94; break; case 12: fixed = 12; break; case 37: fixed = 104; break; case 38: fixed = 80; break; default: return io->Status = ST_INVALID_INFO_CLASS; }
+    io->Information = 0;
     tt::ScopedLock l(dir_lock);
     if (!dirs) {
-        dirs = new (std::nothrow) std::unordered_map<HANDLE, dir_cursor>();
+        dirs = new (std::nothrow) std::unordered_map<tt_object *, dir_cursor>();
         if (!dirs) return io->Status = ST_NO_MEMORY;
     }
-    dir_cursor &c = (*dirs)[tt_handle_untag(h)];   /* (bug: h|1 got a second cursor and started over) */
+    dir_cursor &c = (*dirs)[o.get()];
     bool first = !c.started;
     if (!c.started || restart) {
+        std::u16string prev_mask = c.mask;
         c = dir_cursor(); c.started = true;
-        if (has_mask) c.mask = mask_str;
+        c.mask = has_mask ? mask_str : std::move(prev_mask);
         if (o->u.file.link == TT_FILE_LINK) {   /* a directory link opened as itself: an empty directory, never the target's entries */
             if (!(tt_file_link_stat(o.get(), nullptr) & 0x10)) return io->Status = ST_NOT_A_DIRECTORY;
             for (const char *n : { ".", ".." }) if (wild_match(c.mask, n)) c.names.push_back(n);
@@ -1269,33 +1355,48 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
     }
     if (c.pos >= c.names.size()) return io->Status = first && c.names.empty() ? ST_NO_SUCH_FILE : ST_NO_MORE_FILES;
     uint8_t *p = (uint8_t *)buf; ULONG used = 0, prev = (ULONG)-1;
-    while (c.pos < c.names.size()) {
-        const std::string &name = c.names[c.pos];
-        std::u16string wn = wide(name);
-        ULONG nbytes = (ULONG)wn.size() * 2, size = fixed + nbytes, aligned = (size + 7) & ~7u;
-        if (size > len - used) { if (!used) { io->Status = ST_BUFFER_OVERFLOW; return io->Status; } break; }
+    auto fill_dir_entry = [&](uint8_t *e, const std::string &name, const std::u16string &wn, ULONG nbytes, ULONG pos_idx) {
         std::string full = std::string(o->u.file.path) + "/" + name;
         struct stat st; struct timespec birth;
         if (tt_stat_birth(AT_FDCWD, full.c_str(), AT_SYMLINK_NOFOLLOW, &st, &birth)) { memset(&st, 0, sizeof st); birth = st.st_ctim; }
         ULONG rp = 0;   /* a directory or dangling symlink: REPARSE_POINT, its tag in EaSize; other links: their target (file_path.cpp) */
         if (S_ISLNK(st.st_mode)) { int k = tt_link_kind(full.c_str(), &st, &birth); rp = k == TT_LINK_DIR || k == TT_LINK_DANGLING ? 0x400 : 0; }
+        if (cls == 12) { *(ULONG *)(e + 4) = pos_idx; *(ULONG *)(e + 8) = nbytes; memcpy(e + 12, wn.data(), nbytes); return; }
+        FBASIC bi; fill_basic(st, birth, full, &bi);
+        *(ULONG *)(e + 4) = pos_idx;
+        memcpy(e + 8, &bi, 32);
+        *(int64_t *)(e + 40) = S_ISDIR(st.st_mode) ? 0 : st.st_size;
+        *(int64_t *)(e + 48) = (int64_t)st.st_blocks * 512;
+        *(ULONG *)(e + 56) = bi.Attributes | rp;
+        *(ULONG *)(e + 60) = nbytes;
+        if (rp && cls != 1) *(ULONG *)(e + 64) = TT_REPARSE_TAG_SYMLINK;   /* EaSize: the reparse tag */
+        if (cls == 37) *(int64_t *)(e + 96) = (int64_t)st.st_ino;    /* FileId after ShortName[12] */
+        if (cls == 38) *(int64_t *)(e + 72) = (int64_t)st.st_ino;
+        memcpy(e + fixed, wn.data(), nbytes);
+    };
+    while (c.pos < c.names.size()) {
+        const std::string &name = c.names[c.pos];
+        std::u16string wn = wide(name);
+        ULONG nbytes = (ULONG)wn.size() * 2, size = fixed + nbytes, aligned = (size + 7) & ~7u;
+        if (size > len - used) {
+            if (!used) {
+                /* First entry does not fit: write as much as fits with NextEntryOffset=0 and return STATUS_BUFFER_OVERFLOW */
+                uint8_t stack_buf[640];
+                uint8_t *tmp = size <= sizeof stack_buf ? stack_buf : (uint8_t *)calloc(1, size);
+                if (!tmp) return io->Status = ST_NO_MEMORY;
+                if (tmp == stack_buf) memset(tmp, 0, size);
+                fill_dir_entry(tmp, name, wn, nbytes, (ULONG)c.pos);
+                memcpy(p, tmp, len);
+                if (tmp != stack_buf) free(tmp);
+                io->Information = len;
+                if (ev_ref) tt_event_set(ev_ref.get());
+                return io->Status = ST_BUFFER_OVERFLOW;
+            }
+            break;
+        }
         uint8_t *e = p + used;
         memset(e, 0, size);
-        if (cls == 12) { *(ULONG *)(e + 4) = (ULONG)c.pos; *(ULONG *)(e + 8) = nbytes; memcpy(e + 12, wn.data(), nbytes); }
-        else {
-            FBASIC bi; fill_basic(st, birth, full, &bi);
-            *(ULONG *)(e + 4) = (ULONG)c.pos;
-            memcpy(e + 8, &bi, 32);
-            *(int64_t *)(e + 40) = S_ISDIR(st.st_mode) ? 0 : st.st_size;
-            *(int64_t *)(e + 48) = (int64_t)st.st_blocks * 512;
-            *(ULONG *)(e + 56) = bi.Attributes | rp;
-            *(ULONG *)(e + 60) = nbytes;
-            if (rp && cls != 1) *(ULONG *)(e + 64) = TT_REPARSE_TAG_SYMLINK;   /* EaSize: the reparse tag */
-            ULONG name_off = fixed;
-            if (cls == 37) *(int64_t *)(e + 96) = (int64_t)st.st_ino;    /* FileId after ShortName[12] */
-            if (cls == 38) *(int64_t *)(e + 72) = (int64_t)st.st_ino;
-            memcpy(e + name_off, wn.data(), nbytes);
-        }
+        fill_dir_entry(e, name, wn, nbytes, (ULONG)c.pos);
         if (prev != (ULONG)-1) *(ULONG *)(p + prev) = used - prev;
         prev = used;
         used += aligned > len - used ? size : aligned;

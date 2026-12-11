@@ -1061,7 +1061,7 @@ BOOL tt_pipe_io(HANDLE h, tt_object *o, void *buf, DWORD n, DWORD *done, void *o
     tt_pipe *p = o->u.file.pipe;
     OVERLAPPED_ *ov = (OVERLAPPED_ *)ovp;
     if (done) *done = 0;
-    if (ov) { tt_overlapped_start(ov); ov->InternalHigh = 0; __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE); }
+    if (ov) { tt_overlapped_start(ov); __atomic_store_n(&ov->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE); }
     auto fail_trace = [&]() -> BOOL {
         if (__builtin_expect(tt_debug >= 2, 0)) {
             DWORD se_err = tt_get_last_error();
@@ -1182,6 +1182,30 @@ static WINAPI BOOL tt_SetNamedPipeHandleState(HANDLE h, DWORD *mode, DWORD *max_
     }
     return TRUE;
 }
+static pthread_mutex_t g_anon_sz_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::map<tt_object *, DWORD> g_anon_sz;
+static uint32_t g_anon_sz_count = 0;
+void tt_pipe_set_anon_size(tt_object *o, DWORD sz)
+{
+    if (!o) return;
+    tt::ScopedLock lk(g_anon_sz_lock);
+    auto r = g_anon_sz.emplace(o, sz);
+    if (r.second) __atomic_add_fetch(&g_anon_sz_count, 1, __ATOMIC_RELEASE);
+    else r.first->second = sz;
+}
+void tt_pipe_anon_object_destroyed(tt_object *o)
+{
+    if (!o || !__atomic_load_n(&g_anon_sz_count, __ATOMIC_ACQUIRE)) return;
+    tt::ScopedLock lk(g_anon_sz_lock);
+    if (g_anon_sz.erase(o)) __atomic_sub_fetch(&g_anon_sz_count, 1, __ATOMIC_RELEASE);
+}
+static DWORD anon_pipe_size(tt_object *o)
+{
+    if (!o || !__atomic_load_n(&g_anon_sz_count, __ATOMIC_ACQUIRE)) return 4096;
+    tt::ScopedLock lk(g_anon_sz_lock);
+    auto it = g_anon_sz.find(o);
+    return it != g_anon_sz.end() ? it->second : 4096;
+}
 static WINAPI BOOL tt_GetNamedPipeInfo(HANDLE h, DWORD *flags, DWORD *out_size, DWORD *in_size, DWORD *max_inst)
 {
     tt::Ref ref = tt::handle(h, TT_OBJ_FILE);
@@ -1200,9 +1224,10 @@ static WINAPI BOOL tt_GetNamedPipeInfo(HANDLE h, DWORD *flags, DWORD *out_size, 
         anon_read = (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY;
     }
     ns_slot *s = p ? slot_of(p) : NULL;
+    DWORD def_sz = p ? 4096u : anon_pipe_size(ref.get());
     if (flags) *flags = ((p && p->server) || anon_read ? 1 /* PIPE_SERVER_END */ : 0) | (p && p->message ? 4 /* PIPE_TYPE_MESSAGE */ : 0);
-    if (out_size) *out_size = s ? s->out_size : 4096;
-    if (in_size) *in_size = s ? s->in_size : 4096;
+    if (out_size) *out_size = s ? s->out_size : def_sz;
+    if (in_size) *in_size = s ? s->in_size : def_sz;
     if (max_inst) *max_inst = p && p->n ? p->n->pg->max_inst : 1;
     return TRUE;
 }
