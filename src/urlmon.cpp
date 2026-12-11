@@ -1051,12 +1051,23 @@ bool is_ipv4_host(const std::u16string &h)
 bool is_ipv6_inner(const std::u16string &h)
 {
     if (h.size() < 2) return false;
-    bool has_colon = false;
+    int colons = 0;
+    bool in_zone = false;
     for (char16_t c : h) {
-        if (c == ':') has_colon = true;
-        else if (!is_ascii_hex(c) && c != '.' && c != '%' && !is_ascii_alpha(c)) return false;
+        if (c == '%') {
+            if (in_zone || colons < 2) return false;
+            in_zone = true;
+            continue;
+        }
+        if (in_zone) {
+            if (!is_ascii_alpha(c) && !is_ascii_digit(c) && c != '-' && c != '_' && c != '.') return false;
+        } else if (c == ':') {
+            colons++;
+        } else if (!is_ascii_hex(c) && c != '.') {
+            return false;
+        }
     }
-    return has_colon;
+    return colons >= 2;
 }
 
 bool is_ipv6_host(const std::u16string &h)
@@ -1105,7 +1116,7 @@ std::u16string canonicalize_ipv6_inner(const std::u16string &raw)
         if (low.find(u"::", dc + 2) != std::u16string::npos) return low + zone;
         if (!parse_part(low.substr(0, dc), words, left_cnt)) return low + zone;
         if (!parse_part(low.substr(dc + 2), right_words, right_cnt)) return low + zone;
-        if (left_cnt + right_cnt > 8) return low + zone;
+        if (left_cnt + right_cnt >= 8) return low + zone;
         for (int i = 0; i < right_cnt; i++) words[8 - right_cnt + i] = right_words[i];
     } else {
         if (!parse_part(low, words, left_cnt) || left_cnt != 8) return low + zone;
@@ -1391,8 +1402,15 @@ bool is_unc_path(const std::u16string &s)
     return s.size() >= 3 && s[0] == '\\' && s[1] == '\\' && s[2] != '\\' && s[2] != '/';
 }
 
-HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, bool from_builder = false)
+enum : unsigned {
+    PARSE_URI_FROM_BUILDER_   = 1u << 0,
+    PARSE_URI_NO_SCHEME_      = 1u << 1,
+    PARSE_URI_REL_USERINFO_   = 1u << 2,
+};
+
+HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsigned builder_hints = 0)
 {
+    const bool from_builder = (builder_hints & PARSE_URI_FROM_BUILDER_) != 0;
     if ((dwFlags & Uri_CREATE_CANONICALIZE_) && (dwFlags & Uri_CREATE_NO_CANONICALIZE_)) return E_INVALIDARG_;
     if ((dwFlags & Uri_CREATE_DECODE_EXTRA_INFO_) && (dwFlags & Uri_CREATE_NO_DECODE_EXTRA_INFO_)) return E_INVALIDARG_;
     if ((dwFlags & Uri_CREATE_CRACK_UNKNOWN_SCHEMES_) && (dwFlags & Uri_CREATE_NO_CRACK_UNKNOWN_SCHEMES_)) return E_INVALIDARG_;
@@ -1509,14 +1527,16 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, bool
     /* Check for scheme: (ALPHA / DIGIT) *( ALPHA / DIGIT / "+" / "-" / "." ) ":" */
     size_t pos = 0;
     size_t colon = std::u16string::npos;
-    if (is_ascii_alpha(s[0]) || is_ascii_digit(s[0])) {
-        for (size_t i = 1; i < s.size(); i++) {
-            char16_t c = s[i];
-            if (c == ':') { colon = i; break; }
-            if (!is_ascii_alpha(c) && !is_ascii_digit(c) && c != '+' && c != '-' && c != '.') break;
+    if (!(builder_hints & PARSE_URI_NO_SCHEME_)) {
+        if (is_ascii_alpha(s[0]) || is_ascii_digit(s[0])) {
+            for (size_t i = 1; i < s.size(); i++) {
+                char16_t c = s[i];
+                if (c == ':') { colon = i; break; }
+                if (!is_ascii_alpha(c) && !is_ascii_digit(c) && c != '+' && c != '-' && c != '.') break;
+            }
+        } else if (s[0] == '*' && s.size() >= 2 && s[1] == ':') {
+            colon = 1;
         }
-    } else if (s[0] == '*' && s.size() >= 2 && s[1] == ':') {
-        colon = 1;
     }
 
     DWORD scheme_id = URL_SCHEME_UNKNOWN_;
@@ -1837,7 +1857,7 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, bool
     } else {
         /* Non-hierarchical or simple relative URI */
         std::u16string rel_prefix;
-        if (from_builder && u.is_relative) {
+        if ((builder_hints & PARSE_URI_REL_USERINFO_) && u.is_relative) {
             size_t slash = rest.find_first_of(u"/?");
             size_t at = rest.find('@');
             if (at != std::u16string::npos && (slash == std::u16string::npos || at < slash)) {
@@ -2556,8 +2576,11 @@ public:
             out += f;
         }
 
+        unsigned hints = PARSE_URI_FROM_BUILDER_;
+        if (!hs) hints |= PARSE_URI_NO_SCHEME_;
+        if (!use_slashes && (hu || hpw)) hints |= PARSE_URI_REL_USERINFO_;
         ParsedUri pu;
-        HRESULT hr = parse_uri(out, flags, pu, /*from_builder=*/true);
+        HRESULT hr = parse_uri(out, flags, pu, hints);
         if (FAILED(hr)) return hr;
         auto *obj = new (std::nothrow) UriObj(std::move(pu));
         if (!obj) return E_OUTOFMEMORY_;
@@ -5688,6 +5711,9 @@ HRESULT combine_uris_impl(IUri_ *base, IUri_ *rel, DWORD dwCombineFlags, IUri_ *
                 out += t_host;
             }
         }
+        /* Windows CoInternetCombineIUri with URL_DONT_SIMPLIFY preserves the base/rel URI's
+         * port (including default port like :80) in ABSOLUTE_URI/DISPLAY_URI/RAW_URI while
+         * omitting it from AUTHORITY (verified against Wine urlmon/tests/uri.c:7194-7256). */
         bool keep_explicit_port = t_has_port && t_has_host && ((dwCombineFlags & URL_DONT_SIMPLIFY_) != 0);
         if (t_has_port && t_has_host && (!has_def_port || t_port != def_port || keep_explicit_port)) {
             out.push_back(':');

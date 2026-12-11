@@ -4192,11 +4192,13 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
             LONG end = (hi == 0 && story_len() > 0) ? 1 : hi;
             if (extend == 1 /* tomExtend */) {
                 set_bounds(lo, end);
-                if (end != hi) { if (delta) *delta = 1; return S_OK; }
+                LONG nlo, nhi; get_bounds(nlo, nhi);
+                if (nhi != hi) { if (delta) *delta = 1; return S_OK; }
                 return S_FALSE;
             }
             set_bounds(end, end);
-            if (lo != end) { if (delta) *delta = 1; return S_OK; }
+            LONG nlo, nhi; get_bounds(nlo, nhi);
+            if (nlo != lo) { if (delta) *delta = 1; return S_OK; }
             return S_FALSE;
         }
         return S_OK;

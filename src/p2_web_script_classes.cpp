@@ -13095,13 +13095,14 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
     void clear_runtime_protos()
     {
         if (!rt_) return;
-        ComBox<ScriptDispatchObj> p[9];
+        ComBox<ScriptDispatchObj> p[10];
         pthread_mutex_lock(&rt_->mu);
         p[0].swap(rt_->obj_proto); p[1].swap(rt_->arr_proto); p[2].swap(rt_->fn_proto);
         p[3].swap(rt_->str_proto); p[4].swap(rt_->num_proto); p[5].swap(rt_->bool_proto);
         p[6].swap(rt_->err_proto); p[7].swap(rt_->date_proto); p[8].swap(rt_->regexp_proto);
+        p[9].swap(rt_->enum_proto);
         pthread_mutex_unlock(&rt_->mu);
-        for (int i = 0; i < 9; i++) {
+        for (int i = 0; i < 10; i++) {
             if (p[i]) p[i]->ptr->clear_props();
         }
     }
@@ -18956,7 +18957,7 @@ public:
     {
         if (!ts || !tt_mem_writable(ts, sizeof(TEXT_SOURCE_))) return E_INVALIDARG;
         if (!ws) return S_OK;
-        if (!probe_com_ptr(ws)) return E_INVALIDARG;
+        if (!probe_com_vtable(ws, 4)) return E_INVALIDARG;
         ULONG max_tok = __atomic_load_n(&max_tok_, __ATOMIC_ACQUIRE);
         if (max_tok == 0) max_tok = 128;
         for (int refills = 0; refills < 65536; refills++) {
@@ -18987,7 +18988,8 @@ public:
                     if (hr < 0) return hr;
                 }
             }
-            if (!ts->pfnFillTextBuffer) break;
+            if (!ts->pfnFillTextBuffer || !tt_mem_readable(reinterpret_cast<const void *>(ts->pfnFillTextBuffer), 1))
+                break;
             HRESULT fhr = ts->pfnFillTextBuffer(ts);
             if (fhr != S_OK || ts->iCur >= ts->iEnd) break;
         }
