@@ -228,7 +228,6 @@ public:
     {
         const BYTE *p = data->p; size_t n = data->n;
         if (n < 6) return WINCODEC_ERR_STREAMREAD;
-        if (le16(p) != 0 || (le16(p + 2) != 1 && le16(p + 2) != 2)) return WINCODEC_ERR_BADIMAGE;
         unsigned count = le16(p + 4);
         if (!count || n < 6 + 16 * (size_t)count) return WINCODEC_ERR_BADIMAGE;
         for (unsigned i = 0; i < count; i++) {
@@ -238,8 +237,8 @@ public:
             if (f.off >= n || f.len > n - f.off) return WINCODEC_ERR_BADIMAGE;
             const BYTE *d = p + f.off;
             if (f.len >= 33 && !memcmp(d, png_sig, 8)) { f.w = (UINT)d[16] << 24 | d[17] << 16 | d[18] << 8 | d[19]; f.h = (UINT)d[20] << 24 | d[21] << 16 | d[22] << 8 | d[23]; f.aux[0] = 1; }
-            else if (f.len >= 40 && le32(d) >= 40) { f.w = le32(d + 4); f.h = (UINT)((int32_t)le32(d + 8) / 2); }
-            else { f.w = e[0] ? e[0] : 256; f.h = e[1] ? e[1] : 256; }
+            else if (f.len >= 40 && le32(d) >= 40 && le32(d) <= f.len) { f.w = le32(d + 4); f.h = (UINT)((int32_t)le32(d + 8) / 2); }
+            else return WINCODEC_ERR_BADIMAGE;
             f.fmt = &GUID_WICPixelFormat32bppBGRA;
             frames.push_back(f);
         }

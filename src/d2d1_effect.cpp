@@ -3,6 +3,9 @@
  * other CLSID is D2DERR_EFFECT_IS_NOT_REGISTERED.
  * Not here: effects of the application (ID2D1EffectImpl); Factory::RegisterEffectFromStream and -String fail. */
 #include "d2d1_effect.h"
+#include <cstdlib>
+#include <cstring>
+#include <memory>
 
 namespace d2d {
 /* ---- the table ---- */
@@ -107,8 +110,10 @@ static UINT32 size_of(UINT32 type)
     case T_VECTOR3: return 12;
     case T_VECTOR4: case T_CLSID: return 16;
     case T_MATRIX_3X2: return 24;
+    case T_MATRIX_4X3: return 48;
     case T_MATRIX_4X4: return 64;
     case T_MATRIX_5X4: return 80;
+    case T_BLOB: return 0;
     case T_IUNKNOWN: return sizeof(void *);
     default: return 4;   /* numbers; an ARRAY's value is its length */
     }
@@ -400,44 +405,815 @@ void Effect::GetInput(UINT32 i, ID2D1Image **img)
     *img = i < inputs.size() ? inputs[i] : nullptr;
     if (*img) (*img)->AddRef();
 }
+/* ---- custom effects (ID2D1Factory1::RegisterEffectFromString / ID2D1EffectImpl) ---- */
+TT_GUID(IID_ID2D1EffectImpl_,      0xa248fd3f, 0x3e6c, 0x4e63, 0x9f, 0x03, 0x7f, 0x68, 0xec, 0xc9, 0x1d, 0xb9);
+TT_GUID(IID_ID2D1EffectContext_,   0x3d9f916b, 0x27dc, 0x4ad7, 0xb4, 0xf1, 0x64, 0x94, 0x53, 0x40, 0xf5, 0x63);
+TT_GUID(IID_ID2D1TransformGraph_,  0x13d29038, 0xc3e6, 0x4034, 0x90, 0x81, 0x13, 0xb5, 0x3a, 0x41, 0x79, 0x92);
+
+typedef HRESULT (WINAPI *effect_factory_fn)(tt::IUnknown **effect_impl);
+typedef HRESULT (WINAPI *prop_set_fn)(tt::IUnknown *effect, const BYTE *data, UINT32 size);
+typedef HRESULT (WINAPI *prop_get_fn)(const tt::IUnknown *effect, BYTE *data, UINT32 size, UINT32 *actual);
+struct PropertyBinding_ {
+    const WCHAR *propertyName;
+    prop_set_fn setFunction;
+    prop_get_fn getFunction;
+};
+struct D2D1_POINT_2L_ { int32_t x, y; };
+struct ID2D1TransformGraph_ : tt::IUnknown {
+    virtual UINT32 WINAPI GetInputCount() = 0;
+    virtual HRESULT WINAPI SetSingleTransformNode(tt::IUnknown *node) = 0;
+    virtual HRESULT WINAPI AddNode(tt::IUnknown *node) = 0;
+    virtual HRESULT WINAPI RemoveNode(tt::IUnknown *node) = 0;
+    virtual HRESULT WINAPI SetOutputNode(tt::IUnknown *node) = 0;
+    virtual HRESULT WINAPI ConnectNode(tt::IUnknown *from_node, tt::IUnknown *to_node, UINT32 index) = 0;
+    virtual HRESULT WINAPI ConnectToEffectInput(UINT32 input_index, tt::IUnknown *node, UINT32 node_index) = 0;
+    virtual void WINAPI Clear() = 0;
+    virtual HRESULT WINAPI SetPassthroughGraph(UINT32 index) = 0;
+};
+struct ID2D1EffectContext_ : tt::IUnknown {
+    virtual void WINAPI GetDpi(float *dpi_x, float *dpi_y) = 0;
+    virtual HRESULT WINAPI CreateEffect(const GUID &clsid, tt::IUnknown **effect) = 0;
+    virtual HRESULT WINAPI GetMaximumSupportedFeatureLevel(const UINT32 *levels, UINT32 level_count, UINT32 *max_level) = 0;
+    virtual HRESULT WINAPI CreateTransformNodeFromEffect(tt::IUnknown *effect, tt::IUnknown **node) = 0;
+    virtual HRESULT WINAPI CreateBlendTransform(UINT32 num_inputs, const void *desc, tt::IUnknown **transform) = 0;
+    virtual HRESULT WINAPI CreateBorderTransform(UINT32 mx, UINT32 my, tt::IUnknown **transform) = 0;
+    virtual HRESULT WINAPI CreateOffsetTransform(D2D1_POINT_2L_ offset, tt::IUnknown **transform) = 0;
+    virtual HRESULT WINAPI CreateBoundsAdjustmentTransform(const void *rc, tt::IUnknown **transform) = 0;
+    virtual HRESULT WINAPI LoadPixelShader(const GUID &id, const BYTE *buf, UINT32 size) = 0;
+    virtual HRESULT WINAPI LoadVertexShader(const GUID &id, const BYTE *buf, UINT32 size) = 0;
+    virtual HRESULT WINAPI LoadComputeShader(const GUID &id, const BYTE *buf, UINT32 size) = 0;
+    virtual BOOL WINAPI IsShaderLoaded(const GUID &id) = 0;
+    virtual HRESULT WINAPI CreateResourceTexture(const GUID *id, const void *props, const BYTE *data, const UINT32 *strides, UINT32 size, tt::IUnknown **tex) = 0;
+    virtual HRESULT WINAPI FindResourceTexture(const GUID *id, tt::IUnknown **tex) = 0;
+    virtual HRESULT WINAPI CreateVertexBuffer(const void *props, const GUID *id, const void *custom_props, tt::IUnknown **buf) = 0;
+    virtual HRESULT WINAPI FindVertexBuffer(const GUID *id, tt::IUnknown **buf) = 0;
+    virtual HRESULT WINAPI CreateColorContext(UINT32 space, const BYTE *profile, UINT32 size, tt::IUnknown **cc) = 0;
+    virtual HRESULT WINAPI CreateColorContextFromFilename(const WCHAR *filename, tt::IUnknown **cc) = 0;
+    virtual HRESULT WINAPI CreateColorContextFromWicColorContext(tt::IUnknown *wic_cc, tt::IUnknown **cc) = 0;
+    virtual HRESULT WINAPI CheckFeatureSupport(UINT32 feature, void *data, UINT32 size) = 0;
+    virtual BOOL WINAPI IsBufferPrecisionSupported(UINT32 precision) = 0;
+};
+struct ID2D1EffectImpl_ : tt::IUnknown {
+    virtual HRESULT WINAPI Initialize(ID2D1EffectContext_ *context, ID2D1TransformGraph_ *graph) = 0;
+    virtual HRESULT WINAPI PrepareForRender(UINT32 change_type) = 0;
+    virtual HRESULT WINAPI SetGraph(ID2D1TransformGraph_ *graph) = 0;
+};
+
+struct CustomSubProp {
+    UINT32 index = 0, type = 0;
+    std::string name, str;
+    BYTE b[80] = {};
+    UINT32 size = 0;
+};
+struct CustomProp {
+    std::string name;
+    UINT32 type = T_UNKNOWN, size = 0;
+    BYTE init[80] = {};
+    std::string str;
+    prop_set_fn set_fn = nullptr;
+    prop_get_fn get_fn = nullptr;
+    bool has_binding = false;
+    std::vector<CustomSubProp> subs;
+};
+struct CustomEffectDesc {
+    GUID clsid{};
+    std::string display_name, author, category, description;
+    std::vector<std::string> input_names_vec;
+    UINT32 min_inputs = 0, max_inputs = 0;
+    std::vector<CustomProp> props;
+    effect_factory_fn factory = nullptr;
+    UINT32 reg_refs = 1;
+};
+struct CustomRegistry {
+    std::vector<std::shared_ptr<CustomEffectDesc>> list;
+};
+
+static std::string w2utf8(const WCHAR *ws)
+{
+    std::string s;
+    if (!ws) return s;
+    for (; *ws; ++ws) {
+        WCHAR c = *ws;
+        if (c < 0x80) s.push_back((char)c);
+        else if (c < 0x800) { s.push_back((char)(0xC0 | (c >> 6))); s.push_back((char)(0x80 | (c & 0x3F))); }
+        else { s.push_back((char)(0xE0 | (c >> 12))); s.push_back((char)(0x80 | ((c >> 6) & 0x3F))); s.push_back((char)(0x80 | (c & 0x3F))); }
+    }
+    return s;
+}
+static UINT32 prop_type_from_str(const std::string &t)
+{
+    if (t == "string") return T_STRING;
+    if (t == "bool") return T_BOOL;
+    if (t == "uint32") return T_UINT32;
+    if (t == "int32") return T_INT32;
+    if (t == "float") return T_FLOAT;
+    if (t == "vector2") return T_VECTOR2;
+    if (t == "vector3") return T_VECTOR3;
+    if (t == "vector4") return T_VECTOR4;
+    if (t == "blob") return T_BLOB;
+    if (t == "iunknown") return T_IUNKNOWN;
+    if (t == "enum") return T_ENUM;
+    if (t == "array") return T_ARRAY;
+    if (t == "clsid") return T_CLSID;
+    if (t == "matrix3x2") return T_MATRIX_3X2;
+    if (t == "matrix4x3") return T_MATRIX_4X3;
+    if (t == "matrix4x4") return T_MATRIX_4X4;
+    if (t == "matrix5x4") return T_MATRIX_5X4;
+    if (t == "colorcontext") return T_COLOR_CONTEXT;
+    return T_UNKNOWN;
+}
+static void parse_prop_val(UINT32 type, const std::string &val, BYTE out[80], std::string &str_out)
+{
+    memset(out, 0, 80);
+    if (type == T_STRING) { str_out = val; return; }
+    if (val.empty()) return;
+    if (type == T_BOOL) {
+        UINT32 b = (val == "true" || val == "1" || val == "TRUE") ? 1u : 0u;
+        memcpy(out, &b, 4);
+    } else if (type == T_INT32 || type == T_UINT32 || type == T_ENUM) {
+        const char *p = val.c_str();
+        while (*p == ' ' || *p == '\t') p++;
+        bool neg = (*p == '-');
+        unsigned long long v = strtoull(neg ? p + 1 : p, nullptr, 0);
+        UINT32 u = neg ? (UINT32)(0u - (UINT32)v) : (UINT32)v;
+        memcpy(out, &u, 4);
+    } else if (type == T_FLOAT) {
+        float f = strtof(val.c_str(), nullptr);
+        memcpy(out, &f, 4);
+    } else if (type == T_VECTOR2 || type == T_VECTOR3 || type == T_VECTOR4 ||
+               type == T_MATRIX_3X2 || type == T_MATRIX_4X3 || type == T_MATRIX_4X4 || type == T_MATRIX_5X4) {
+        UINT32 nfloats = size_of(type) / 4;
+        const char *p = val.c_str();
+        for (UINT32 k = 0; k < nfloats && *p; k++) {
+            while (*p && (*p == ' ' || *p == '\t' || *p == '(' || *p == ',' || *p == '\r' || *p == '\n')) p++;
+            if (!*p || *p == ')') break;
+            char *end = nullptr;
+            float f = strtof(p, &end);
+            if (end == p) break;
+            memcpy(out + k * 4, &f, 4);
+            p = end;
+        }
+    }
+}
+struct XmlTag {
+    std::string name;
+    std::vector<std::pair<std::string, std::string>> attrs;
+    bool closing = false, self_closing = false;
+    bool has(const char *k) const { for (const auto &a : attrs) if (a.first == k) return true; return false; }
+    std::string get(const char *k) const { for (const auto &a : attrs) if (a.first == k) return a.second; return {}; }
+};
+static bool next_xml_tag(const std::string &s, size_t &pos, XmlTag &t)
+{
+    t = {};
+    while (true) {
+        size_t lt = s.find('<', pos);
+        if (lt == std::string::npos) { pos = s.size(); return false; }
+        if (s.compare(lt, 4, "<!--") == 0) {
+            size_t ce = s.find("-->", lt + 4);
+            if (ce == std::string::npos) { pos = s.size(); return false; }
+            pos = ce + 3;
+            continue;
+        }
+        size_t i = lt + 1;
+        if (i < s.size() && s[i] == '/') { t.closing = true; i++; }
+        while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+        size_t ns = i;
+        while (i < s.size() && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n' && s[i] != '/' && s[i] != '>') i++;
+        t.name = s.substr(ns, i - ns);
+        if (t.name.empty()) { pos = s.size(); return false; }
+        bool closed = false;
+        while (i < s.size()) {
+            while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) i++;
+            if (i >= s.size()) break;
+            if (s[i] == '>') { i++; closed = true; break; }
+            if (s[i] == '/' && i + 1 < s.size() && s[i + 1] == '>') { t.self_closing = true; i += 2; closed = true; break; }
+            size_t ks = i;
+            while (i < s.size() && s[i] != '=' && s[i] != ' ' && s[i] != '\t' && s[i] != '>' && s[i] != '/') i++;
+            std::string key = s.substr(ks, i - ks);
+            while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) i++;
+            std::string val;
+            if (i < s.size() && s[i] == '=') {
+                i++;
+                while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) i++;
+                if (i >= s.size() || (s[i] != '\'' && s[i] != '"')) { pos = s.size(); return false; }
+                char q = s[i++];
+                size_t vs = i;
+                while (i < s.size() && s[i] != q) i++;
+                if (i >= s.size()) { pos = s.size(); return false; }
+                val = s.substr(vs, i - vs);
+                i++;
+            }
+            if (!key.empty()) t.attrs.push_back({ key, val });
+            else { pos = s.size(); return false; }
+        }
+        pos = i;
+        return closed;
+    }
+}
+static HRESULT parse_effect_xml(const std::string &xml, CustomEffectDesc &d)
+{
+    size_t pos = 0;
+    while (pos < xml.size() && (xml[pos] == ' ' || xml[pos] == '\t' || xml[pos] == '\r' || xml[pos] == '\n')) pos++;
+    if (xml.compare(pos, 5, "<?xml") != 0) return (HRESULT)0x80070490; /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
+    size_t pi_end = xml.find("?>", pos + 5);
+    if (pi_end == std::string::npos) return E_INVALIDARG;
+    pos = pi_end + 2;
+
+    XmlTag root;
+    if (!next_xml_tag(xml, pos, root) || root.closing || root.name != "Effect") return E_INVALIDARG;
+    bool have_name = false, have_author = false, have_cat = false, have_desc = false, have_inputs = false;
+    bool have_min = false, have_max = false;
+    int depth = 1;
+    bool in_inputs = false;
+    int open_prop_idx = -1;
+    XmlTag t;
+    while (depth > 0 && next_xml_tag(xml, pos, t)) {
+        if (t.closing) {
+            if (depth == 2 && t.name == "Inputs") in_inputs = false;
+            if (depth == 2 && t.name == "Property") open_prop_idx = -1;
+            depth--;
+            continue;
+        }
+        if (depth == 1) {
+            if (t.name == "Inputs") {
+                have_inputs = true;
+                if (t.has("minimum")) { d.min_inputs = (UINT32)strtoul(t.get("minimum").c_str(), nullptr, 0); have_min = true; }
+                if (t.has("maximum")) { d.max_inputs = (UINT32)strtoul(t.get("maximum").c_str(), nullptr, 0); have_max = true; }
+                if (!t.self_closing) { in_inputs = true; depth++; }
+            } else if (t.name == "Property") {
+                if (!t.has("name") || !t.has("type")) return E_INVALIDARG;
+                std::string pn = t.get("name"), pt = t.get("type"), pv = t.get("value");
+                UINT32 ty = prop_type_from_str(pt);
+                if (ty == T_UNKNOWN) return E_INVALIDARG;
+                if (pn == "DisplayName") { have_name = true; d.display_name = pv; }
+                else if (pn == "Author") { have_author = true; d.author = pv; }
+                else if (pn == "Category") { have_cat = true; d.category = pv; }
+                else if (pn == "Description") { have_desc = true; d.description = pv; }
+                else {
+                    CustomProp cp;
+                    cp.name = pn; cp.type = ty; cp.size = size_of(ty);
+                    parse_prop_val(ty, pv, cp.init, cp.str);
+                    d.props.push_back(std::move(cp));
+                    if (!t.self_closing) open_prop_idx = (int)d.props.size() - 1;
+                }
+                if (!t.self_closing) depth++;
+            } else if (!t.self_closing) {
+                depth++;
+            }
+        } else if (depth == 2) {
+            if (in_inputs && t.name == "Input") {
+                d.input_names_vec.push_back(t.get("name"));
+            } else if (open_prop_idx >= 0 && t.name == "Property" && t.has("name") && t.has("type")) {
+                std::string sn = t.get("name"), st = t.get("type"), sv = t.get("value");
+                UINT32 sty = prop_type_from_str(st);
+                if (sty != T_UNKNOWN) {
+                    CustomSubProp sp;
+                    sp.name = sn; sp.type = sty; sp.size = size_of(sty);
+                    if (sn == "DisplayName") sp.index = SP_DISPLAYNAME;
+                    else if (sn == "IsReadOnly") sp.index = SP_ISREADONLY;
+                    else if (sn == "Min") sp.index = SP_MIN;
+                    else if (sn == "Max") sp.index = SP_MAX;
+                    else if (sn == "Default") sp.index = SP_DEFAULT;
+                    else if (sn == "Fields") sp.index = SP_FIELDS;
+                    else sp.index = (UINT32)d.props[open_prop_idx].subs.size();
+                    parse_prop_val(sty, sv, sp.b, sp.str);
+                    d.props[open_prop_idx].subs.push_back(std::move(sp));
+                }
+            }
+            if (!t.self_closing) depth++;
+        } else if (!t.self_closing) {
+            depth++;
+        }
+    }
+    if (depth != 0 || !have_name || !have_author || !have_cat || !have_desc || !have_inputs) return E_INVALIDARG;
+    UINT32 nin = (UINT32)d.input_names_vec.size();
+    if (!have_min) d.min_inputs = nin;
+    if (!have_max) d.max_inputs = nin;
+    if (d.min_inputs > d.max_inputs) return E_INVALIDARG;
+    return S_OK;
+}
+static bool dxbc_is_stage(const BYTE *buf, UINT32 size, UINT16 expected_type)
+{
+    if (!buf || size < 32 || memcmp(buf, "DXBC", 4) != 0) return false;
+    UINT32 nchunks = 0;
+    memcpy(&nchunks, buf + 28, 4);
+    if (nchunks > 64 || 32u + nchunks * 4u > size) return false;
+    for (UINT32 i = 0; i < nchunks; i++) {
+        UINT32 off = 0;
+        memcpy(&off, buf + 32 + i * 4, 4);
+        if (off > size || size - off < 12) continue;
+        if (memcmp(buf + off, "SHDR", 4) == 0 || memcmp(buf + off, "SHEX", 4) == 0) {
+            UINT32 ver = 0;
+            memcpy(&ver, buf + off + 8, 4);
+            return (UINT16)(ver >> 16) == expected_type;
+        }
+    }
+    return false;
+}
+
+class TransformGraphImpl final : public tt::Com<TransformGraphImpl, ID2D1TransformGraph_> {
+public:
+    UINT32 input_count_;
+    explicit TransformGraphImpl(UINT32 n) : input_count_(n) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1TransformGraph_ }); }
+    UINT32 WINAPI GetInputCount() override { return input_count_; }
+    HRESULT WINAPI SetSingleTransformNode(tt::IUnknown *) override { return S_OK; }
+    HRESULT WINAPI AddNode(tt::IUnknown *) override { return S_OK; }
+    HRESULT WINAPI RemoveNode(tt::IUnknown *) override { return S_OK; }
+    HRESULT WINAPI SetOutputNode(tt::IUnknown *) override { return S_OK; }
+    HRESULT WINAPI ConnectNode(tt::IUnknown *, tt::IUnknown *, UINT32) override { return S_OK; }
+    HRESULT WINAPI ConnectToEffectInput(UINT32, tt::IUnknown *, UINT32) override { return S_OK; }
+    void WINAPI Clear() override {}
+    HRESULT WINAPI SetPassthroughGraph(UINT32) override { return S_OK; }
+};
+
+class EffectContextImpl final : public tt::Com<EffectContextImpl, ID2D1EffectContext_> {
+public:
+    Device *dev_;
+    explicit EffectContextImpl(Device *d) : dev_(d) { dev_->AddRef(); }
+    ~EffectContextImpl() { dev_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1EffectContext_ }); }
+    void WINAPI GetDpi(float *dx, float *dy) override { if (dx) *dx = 96.0f; if (dy) *dy = 96.0f; }
+    HRESULT WINAPI CreateEffect(const GUID &clsid, tt::IUnknown **effect) override { return effect_create(dev_, clsid, effect); }
+    HRESULT WINAPI GetMaximumSupportedFeatureLevel(const UINT32 *levels, UINT32 count, UINT32 *max_level) override
+    {
+        if (!max_level || (count && !levels)) return E_INVALIDARG;
+        UINT32 best = 0;
+        for (UINT32 i = 0; i < count; i++) if (levels[i] <= 0xb000u && levels[i] > best) best = levels[i];
+        *max_level = best;
+        return best ? S_OK : (HRESULT)0x88990026; /* D2DERR_INSUFFICIENT_DEVICE_CAPABILITIES */
+    }
+    HRESULT WINAPI CreateTransformNodeFromEffect(tt::IUnknown *, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateBlendTransform(UINT32, const void *, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateBorderTransform(UINT32, UINT32, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateOffsetTransform(D2D1_POINT_2L_, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateBoundsAdjustmentTransform(const void *, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT load_shader_common(const GUID &id, const BYTE *buf, UINT32 size, UINT16 stage)
+    {
+        const GUID *pid = tt_refiid_ptr(id);
+        if (!pid || !tt_mem_readable(pid, sizeof(GUID))) return E_INVALIDARG;
+        if (!buf || !size || !tt_mem_readable(buf, size)) return E_INVALIDARG;
+        FLock l(dev_->factory);
+        for (const GUID &g : dev_->loaded_shaders) if (g == *pid) return S_OK;
+        if (!dxbc_is_stage(buf, size, stage)) return E_INVALIDARG;
+        dev_->loaded_shaders.push_back(*pid);
+        return S_OK;
+    }
+    HRESULT WINAPI LoadPixelShader(const GUID &id, const BYTE *buf, UINT32 size) override { return load_shader_common(id, buf, size, 0); }
+    HRESULT WINAPI LoadVertexShader(const GUID &id, const BYTE *buf, UINT32 size) override { return load_shader_common(id, buf, size, 1); }
+    HRESULT WINAPI LoadComputeShader(const GUID &id, const BYTE *buf, UINT32 size) override { return load_shader_common(id, buf, size, 5); }
+    BOOL WINAPI IsShaderLoaded(const GUID &id) override
+    {
+        const GUID *pid = tt_refiid_ptr(id);
+        if (!pid || !tt_mem_readable(pid, sizeof(GUID))) return FALSE;
+        FLock l(dev_->factory);
+        for (const GUID &g : dev_->loaded_shaders) if (g == *pid) return TRUE;
+        return FALSE;
+    }
+    HRESULT WINAPI CreateResourceTexture(const GUID *, const void *, const BYTE *, const UINT32 *, UINT32, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI FindResourceTexture(const GUID *, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateVertexBuffer(const void *, const GUID *, const void *, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI FindVertexBuffer(const GUID *, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateColorContext(UINT32, const BYTE *, UINT32, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateColorContextFromFilename(const WCHAR *, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateColorContextFromWicColorContext(tt::IUnknown *, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CheckFeatureSupport(UINT32, void *, UINT32) override { return E_NOTIMPL; }
+    BOOL WINAPI IsBufferPrecisionSupported(UINT32 p) override { return p <= 5; }
+};
+
+class CustomEffect final : public PropsT<ID2D1Effect> {
+public:
+    struct Output final : ID2D1Image {
+        CustomEffect *e;
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return e->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return e->AddRef(); }
+        ULONG WINAPI Release() override { return e->Release(); }
+        void WINAPI GetFactory(ID2D1Factory **f) override { *f = e->dev->factory; e->dev->factory->AddRef(); }
+    } output;
+    LONG refs = 1;
+    Device *dev;
+    std::shared_ptr<CustomEffectDesc> desc;
+    ID2D1EffectImpl_ *impl = nullptr;
+    EffectContextImpl *ectx = nullptr;
+    TransformGraphImpl *graph = nullptr;
+    std::vector<ID2D1Image *> inputs;
+    std::vector<std::vector<BYTE>> blobs;
+
+    CustomEffect(Device *d, std::shared_ptr<CustomEffectDesc> cd, ID2D1EffectImpl_ *im, EffectContextImpl *ec, TransformGraphImpl *gr)
+        : dev(d), desc(std::move(cd)), impl(im), ectx(ec), graph(gr), inputs(desc->input_names_vec.size()), blobs(desc->props.size())
+    {
+        output.e = this;
+        dev->AddRef();
+        own = (UINT32)desc->props.size();
+        entries.reserve(own + 10);
+        for (UINT32 i = 0; i < own; i++) {
+            const CustomProp &cp = desc->props[i];
+            Entry e = entry(i, cp.name.c_str(), cp.type);
+            e.ro = false;
+            e.size = cp.size;
+            memcpy(e.b, cp.init, sizeof e.b);
+            e.str = cp.str;
+            entries.push_back(std::move(e));
+        }
+        entries.push_back(entry(P_CLSID, "CLSID", T_CLSID));
+        entries.back().id = desc->clsid;
+        entries.push_back(string_entry(P_DISPLAYNAME, "DisplayName", desc->display_name));
+        entries.push_back(string_entry(P_AUTHOR, "Author", desc->author));
+        entries.push_back(string_entry(P_CATEGORY, "Category", desc->category));
+        entries.push_back(string_entry(P_DESCRIPTION, "Description", desc->description));
+        entries.push_back(entry(P_INPUTS, "Inputs", T_ARRAY, (UINT32)desc->input_names_vec.size()));
+        std::string in_list;
+        for (size_t i = 0; i < desc->input_names_vec.size(); i++) {
+            if (i) in_list.push_back('|');
+            in_list += desc->input_names_vec[i];
+        }
+        entries.back().list = std::move(in_list);
+        entries.push_back(entry(P_CACHED, "Cached", T_BOOL));
+        entries.back().ro = false;
+        entries.push_back(entry(P_PRECISION, "Precision", T_ENUM));
+        entries.back().ro = false;
+        entries.push_back(entry(P_MIN_INPUTS, "MinInputs", T_UINT32, desc->min_inputs));
+        entries.push_back(entry(P_MAX_INPUTS, "MaxInputs", T_UINT32, desc->max_inputs));
+    }
+    ~CustomEffect()
+    {
+        for (Entry &e : entries) {
+            if (e.type == T_IUNKNOWN) {
+                tt::IUnknown *u = nullptr;
+                memcpy(&u, e.b, sizeof u);
+                if (u) u->Release();
+            }
+        }
+        if (impl) impl->Release();
+        if (graph) graph->Release();
+        if (ectx) ectx->Release();
+        for (ID2D1Image *img : inputs) if (img) img->Release();
+        dev->Release();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IUnknown || *piid == IID_ID2D1Effect || *piid == IID_ID2D1Properties) *out = static_cast<ID2D1Effect *>(this);
+        else if (*piid == IID_ID2D1Image || *piid == IID_ID2D1Resource_) *out = &output;
+        else return E_NOINTERFACE;
+        AddRef();
+        return S_OK;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        ULONG r = (ULONG)__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return r;
+    }
+    UINT32 WINAPI GetValueSize(UINT32 i) override
+    {
+        if (i < own) {
+            const CustomProp &cp = desc->props[i];
+            if ((cp.type == T_BLOB || cp.type == T_STRING) && cp.get_fn) {
+                UINT32 actual = 0;
+                if (SUCCEEDED(cp.get_fn(impl, nullptr, 0, &actual))) return actual;
+            }
+            FLock l(dev->factory);
+            if (cp.type == T_BLOB) return (UINT32)blobs[i].size();
+            return PropsT<ID2D1Effect>::GetValueSize(i);
+        }
+        FLock l(dev->factory);
+        return PropsT<ID2D1Effect>::GetValueSize(i);
+    }
+    HRESULT WINAPI SetValue(UINT32 i, UINT32 type, const BYTE *v, UINT32 n) override
+    {
+        if (!v || (n && !tt_mem_readable(v, n))) return E_INVALIDARG;
+        if (i < own) {
+            const CustomProp &cp = desc->props[i];
+            if (type != T_UNKNOWN && type != cp.type) return E_INVALIDARG;
+            if (cp.set_fn) {
+                if (cp.type != T_BLOB && cp.type != T_STRING && n != cp.size) return E_INVALIDARG;
+                return cp.set_fn(impl, v, n);
+            }
+            if (cp.has_binding) return E_INVALIDARG;
+        }
+        tt::IUnknown *old_unk = nullptr;
+        {
+            FLock l(dev->factory);
+            Entry *e = find(i);
+            if (!e) return D2DERR_INVALID_PROPERTY;
+            if (e->ro || (type != T_UNKNOWN && type != e->type)) return E_INVALIDARG;
+            if (i < own && e->type == T_BLOB) {
+                blobs[i].assign(v, v + n);
+                return S_OK;
+            }
+            if (e->type == T_STRING) {
+                if (n < 2 || (n & 1u)) return E_INVALIDARG;
+                std::string utf8;
+                UINT32 chars = n / 2;
+                for (UINT32 k = 0; k < chars; k++) {
+                    WCHAR c = 0;
+                    memcpy(&c, v + k * 2, 2);
+                    if (!c) break;
+                    if (c < 0x80) utf8.push_back((char)c);
+                    else if (c < 0x800) { utf8.push_back((char)(0xC0 | (c >> 6))); utf8.push_back((char)(0x80 | (c & 0x3F))); }
+                    else { utf8.push_back((char)(0xE0 | (c >> 12))); utf8.push_back((char)(0x80 | ((c >> 6) & 0x3F))); utf8.push_back((char)(0x80 | (c & 0x3F))); }
+                }
+                e->str = std::move(utf8);
+                return S_OK;
+            }
+            if (n != e->size) return E_INVALIDARG;
+            if (e->type == T_IUNKNOWN) {
+                tt::IUnknown *nu = nullptr;
+                memcpy(&nu, v, sizeof nu);
+                if (nu) {
+                    if (!safe_com_vtable(nu)) return E_INVALIDARG;
+                    nu->AddRef();
+                }
+                memcpy(&old_unk, e->b, sizeof old_unk);
+                memcpy(e->b, &nu, sizeof nu);
+            } else {
+                if (i == P_PRECISION) { UINT32 u; memcpy(&u, v, 4); if (u > 5) return E_INVALIDARG; }
+                memcpy(e->b, v, n);
+            }
+        }
+        if (old_unk) old_unk->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI GetValue(UINT32 i, UINT32 type, BYTE *v, UINT32 n) override
+    {
+        if (!v || (n && !tt_mem_writable(v, n))) return E_INVALIDARG;
+        if (i < own) {
+            const CustomProp &cp = desc->props[i];
+            if (type != T_UNKNOWN && type != cp.type) { memset(v, 0, n); return E_INVALIDARG; }
+            if (cp.get_fn) {
+                if (cp.type != T_BLOB && cp.type != T_STRING && n != cp.size) { memset(v, 0, n); return E_INVALIDARG; }
+                UINT32 actual = 0;
+                return cp.get_fn(impl, v, n, &actual);
+            }
+            if (cp.has_binding) { memset(v, 0, n); return E_INVALIDARG; }
+            FLock l(dev->factory);
+            if (cp.type == T_BLOB) {
+                if (n != blobs[i].size()) { memset(v, 0, n); return E_INVALIDARG; }
+                if (n) memcpy(v, blobs[i].data(), n);
+                return S_OK;
+            }
+            return PropsT<ID2D1Effect>::GetValue(i, type, v, n);
+        }
+        FLock l(dev->factory);
+        return PropsT<ID2D1Effect>::GetValue(i, type, v, n);
+    }
+    HRESULT WINAPI GetSubProperties(UINT32 i, ID2D1Properties **out) override
+    {
+        if (out) {
+            if (!tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+            *out = nullptr;
+        }
+        FLock l(dev->factory);
+        Entry *e = find(i);
+        if (!e) return D2DERR_INVALID_PROPERTY;
+        if (i < own) {
+            const CustomProp &cp = desc->props[i];
+            if (cp.subs.empty()) return D2DERR_NO_SUBPROPERTIES;
+            if (!out) return S_OK;
+            auto *b = new (std::nothrow) Bag();
+            if (!b) return E_OUTOFMEMORY;
+            for (const CustomSubProp &sp : cp.subs) {
+                Entry se = entry(sp.index, sp.name.c_str(), sp.type);
+                se.size = sp.size;
+                memcpy(se.b, sp.b, sizeof se.b);
+                se.str = sp.str;
+                b->entries.push_back(std::move(se));
+            }
+            *out = b;
+            return S_OK;
+        }
+        return PropsT<ID2D1Effect>::GetSubProperties(i, out);
+    }
+    void WINAPI SetInput(UINT32 i, ID2D1Image *img, BOOL) override
+    {
+        ID2D1Image *old = nullptr;
+        {
+            FLock l(dev->factory);
+            if (i >= inputs.size()) return;
+            if (img) img->AddRef();
+            old = inputs[i];
+            inputs[i] = img;
+        }
+        if (old) old->Release();
+    }
+    HRESULT WINAPI SetInputCount(UINT32 n) override
+    {
+        if (n < desc->min_inputs || n > desc->max_inputs) return E_INVALIDARG;
+        if (n > 65536) return E_OUTOFMEMORY;
+        std::vector<ID2D1Image *> gone;
+        TransformGraphImpl *ng = new (std::nothrow) TransformGraphImpl(n);
+        if (!ng) return E_OUTOFMEMORY;
+        TransformGraphImpl *old_g = nullptr;
+        {
+            FLock l(dev->factory);
+            for (size_t i = n; i < inputs.size(); i++) if (inputs[i]) gone.push_back(inputs[i]);
+            inputs.resize(n);
+            old_g = graph;
+            graph = ng;
+            ng->AddRef();
+        }
+        HRESULT hr = impl ? impl->SetGraph(ng) : S_OK;
+        ng->Release();
+        if (old_g) old_g->Release();
+        for (ID2D1Image *img : gone) img->Release();
+        return hr;
+    }
+    void WINAPI GetInput(UINT32 i, ID2D1Image **img) override
+    {
+        FLock l(dev->factory);
+        if (!img) return;
+        *img = i < inputs.size() ? inputs[i] : nullptr;
+        if (*img) (*img)->AddRef();
+    }
+    UINT32 WINAPI GetInputCount() override { FLock l(dev->factory); return (UINT32)inputs.size(); }
+    void WINAPI GetOutput(ID2D1Image **img) override { if (!img) return; AddRef(); *img = &output; }
+};
+
+void custom_effects_destroy(void *p) { delete static_cast<CustomRegistry *>(p); }
+
+HRESULT WINAPI Factory::RegisterEffectFromString(const GUID &clsid, const WCHAR *xml, const void *b, UINT32 n, void *factory_fn)
+{
+    const GUID *pclsid = tt_refiid_ptr(clsid);
+    if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID))) return E_INVALIDARG;
+    if (!xml || !factory_fn || (n && !b)) return E_INVALIDARG;
+    if (n && (n > SIZE_MAX / sizeof(PropertyBinding_) || !tt_mem_readable(b, (size_t)n * sizeof(PropertyBinding_)))) return E_INVALIDARG;
+    if (desc_of(*pclsid)) return E_INVALIDARG;
+    auto cd = std::make_shared<CustomEffectDesc>();
+    cd->clsid = *pclsid;
+    cd->factory = (effect_factory_fn)factory_fn;
+    HRESULT hr = parse_effect_xml(w2utf8(xml), *cd);
+    if (FAILED(hr)) return hr;
+    const auto *bindings = (const PropertyBinding_ *)b;
+    for (UINT32 i = 0; i < n; i++) {
+        if (!bindings[i].propertyName) return D2DERR_INVALID_PROPERTY;
+        std::string bn = w2utf8(bindings[i].propertyName);
+        CustomProp *found = nullptr;
+        for (CustomProp &cp : cd->props) if (cp.name == bn) { found = &cp; break; }
+        if (!found) return D2DERR_INVALID_PROPERTY;
+        found->set_fn = bindings[i].setFunction;
+        found->get_fn = bindings[i].getFunction;
+        found->has_binding = true;
+    }
+    FLock l(this);
+    if (!custom_effects) {
+        custom_effects = new (std::nothrow) CustomRegistry();
+        if (!custom_effects) return E_OUTOFMEMORY;
+    }
+    auto *reg = static_cast<CustomRegistry *>(custom_effects);
+    for (auto &existing : reg->list) {
+        if (existing->clsid == *pclsid) {
+            existing->reg_refs++;
+            return S_OK;
+        }
+    }
+    reg->list.push_back(std::move(cd));
+    return S_OK;
+}
+HRESULT WINAPI Factory::RegisterEffectFromStream(const GUID &, tt::IUnknown *, const void *, UINT32, void *)
+{
+    TT_FIXME("d2d1: RegisterEffectFromStream is not implemented\n");
+    return E_NOTIMPL;
+}
+HRESULT WINAPI Factory::UnregisterEffect(const GUID &clsid)
+{
+    const GUID *pclsid = tt_refiid_ptr(clsid);
+    if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID))) return E_INVALIDARG;
+    FLock l(this);
+    auto *reg = static_cast<CustomRegistry *>(custom_effects);
+    if (!reg) return D2DERR_EFFECT_IS_NOT_REGISTERED;
+    for (auto it = reg->list.begin(); it != reg->list.end(); ++it) {
+        if ((*it)->clsid == *pclsid) {
+            if (--(*it)->reg_refs == 0) reg->list.erase(it);
+            return S_OK;
+        }
+    }
+    return D2DERR_EFFECT_IS_NOT_REGISTERED;
+}
+
 HRESULT effect_create(Device *d, const GUID &clsid, tt::IUnknown **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    const EffectDesc *k = desc_of(clsid);
-    if (!k) { TT_FIXME("d2d1: effect %08x-... is not implemented\n", (unsigned)clsid.d1); return D2DERR_EFFECT_IS_NOT_REGISTERED; }
-    *out = new Effect(d, *k);
+    const GUID *pclsid = tt_refiid_ptr(clsid);
+    if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID))) return E_INVALIDARG;
+    if (const EffectDesc *k = desc_of(*pclsid)) {
+        *out = new (std::nothrow) Effect(d, *k);
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
+    std::shared_ptr<CustomEffectDesc> cd;
+    {
+        FLock l(d->factory);
+        if (auto *reg = static_cast<CustomRegistry *>(d->factory->custom_effects))
+            for (const auto &it : reg->list) if (it->clsid == *pclsid) { cd = it; break; }
+    }
+    if (!cd) { TT_FIXME("d2d1: effect %08x-... is not implemented\n", (unsigned)pclsid->d1); return D2DERR_EFFECT_IS_NOT_REGISTERED; }
+    tt::IUnknown *unk = nullptr;
+    HRESULT hr = cd->factory(&unk);
+    if (FAILED(hr) || !unk) return FAILED(hr) ? hr : E_FAIL;
+    ID2D1EffectImpl_ *impl = nullptr;
+    hr = unk->QueryInterface(IID_ID2D1EffectImpl_, (void **)&impl);
+    unk->Release();
+    if (FAILED(hr) || !impl) return FAILED(hr) ? hr : E_NOINTERFACE;
+    auto *ectx = new (std::nothrow) EffectContextImpl(d);
+    auto *graph = new (std::nothrow) TransformGraphImpl((UINT32)cd->input_names_vec.size());
+    if (!ectx || !graph) {
+        if (ectx) ectx->Release();
+        if (graph) graph->Release();
+        impl->Release();
+        return E_OUTOFMEMORY;
+    }
+    auto *ce = new (std::nothrow) CustomEffect(d, cd, impl, ectx, graph);
+    if (!ce) {
+        graph->Release();
+        ectx->Release();
+        impl->Release();
+        return E_OUTOFMEMORY;
+    }
+    hr = impl->Initialize(ectx, graph);
+    if (FAILED(hr)) { ce->Release(); return hr; }
+    *out = ce;
     return S_OK;
 }
 
 /* ---- ID2D1Factory1 ---- */
 HRESULT Factory::GetRegisteredEffects(GUID *out, UINT32 n, UINT32 *returned, UINT32 *registered)
 {
-    UINT32 k = out ? std::min(n, (UINT32)EFFECTS) : 0;
-    for (UINT32 i = 0; i < k; i++) memcpy((void *)(out + i), &effects[i].clsid, sizeof(GUID));
+    FLock l(this);
+    auto *reg = static_cast<CustomRegistry *>(custom_effects);
+    UINT32 custom_n = reg ? (UINT32)reg->list.size() : 0;
+    UINT32 total = EFFECTS + custom_n;
+    UINT32 k = out ? std::min(n, total) : 0;
+    for (UINT32 i = 0; i < k; i++) {
+        const GUID &g = i < EFFECTS ? effects[i].clsid : reg->list[i - EFFECTS]->clsid;
+        memcpy((void *)(out + i), &g, sizeof(GUID));
+    }
     if (returned) *returned = k;
-    if (registered) *registered = EFFECTS;
-    return out && k < EFFECTS ? D2DERR_INSUFFICIENT_BUFFER : S_OK;
+    if (registered) *registered = total;
+    return out && k < total ? D2DERR_INSUFFICIENT_BUFFER : S_OK;
 }
 /* Windows' object has the types and sub-properties of an effect, but no values, and is one per effect */
 HRESULT Factory::GetEffectProperties(const GUID &clsid, tt::IUnknown **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    const EffectDesc *d = desc_of(clsid);
-    if (!d) return (HRESULT)0x80070490;   /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
-    FLock l(this);
-    effect_props.resize(EFFECTS);
-    tt::IUnknown *&p = effect_props[d - effects];
-    if (!p) {
-        auto *b = new Bag();
-        b->entries = effect_entries(*d);
-        b->own = d->count;
-        for (UINT32 i = 0; i < b->own; i++) memset(b->entries[i].b, 0, sizeof b->entries[i].b);
-        p = b;
+    const GUID *pclsid = tt_refiid_ptr(clsid);
+    if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID))) return E_INVALIDARG;
+    const EffectDesc *d = desc_of(*pclsid);
+    if (d) {
+        FLock l(this);
+        effect_props.resize(EFFECTS);
+        tt::IUnknown *&p = effect_props[d - effects];
+        if (!p) {
+            auto *b = new (std::nothrow) Bag();
+            if (!b) return E_OUTOFMEMORY;
+            b->entries = effect_entries(*d);
+            b->own = d->count;
+            for (UINT32 i = 0; i < b->own; i++) memset(b->entries[i].b, 0, sizeof b->entries[i].b);
+            p = b;
+        }
+        p->AddRef();
+        *out = p;
+        return S_OK;
     }
-    p->AddRef();
-    *out = p;
+    std::shared_ptr<CustomEffectDesc> cd;
+    {
+        FLock l(this);
+        if (auto *reg = static_cast<CustomRegistry *>(custom_effects))
+            for (const auto &it : reg->list) if (it->clsid == *pclsid) { cd = it; break; }
+    }
+    if (!cd) return (HRESULT)0x80070490;   /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
+    auto *b = new (std::nothrow) Bag();
+    if (!b) return E_OUTOFMEMORY;
+    b->own = (UINT32)cd->props.size();
+    b->entries.reserve(b->own + 10);
+    for (UINT32 i = 0; i < b->own; i++) {
+        Entry e = entry(i, cd->props[i].name.c_str(), cd->props[i].type);
+        e.size = cd->props[i].size;
+        b->entries.push_back(std::move(e));
+    }
+    b->entries.push_back(entry(P_CLSID, "CLSID", T_CLSID));
+    b->entries.back().id = cd->clsid;
+    b->entries.push_back(string_entry(P_DISPLAYNAME, "DisplayName", cd->display_name));
+    b->entries.push_back(string_entry(P_AUTHOR, "Author", cd->author));
+    b->entries.push_back(string_entry(P_CATEGORY, "Category", cd->category));
+    b->entries.push_back(string_entry(P_DESCRIPTION, "Description", cd->description));
+    b->entries.push_back(entry(P_INPUTS, "Inputs", T_ARRAY, (UINT32)cd->input_names_vec.size()));
+    std::string in_list;
+    for (size_t i = 0; i < cd->input_names_vec.size(); i++) {
+        if (i) in_list.push_back('|');
+        in_list += cd->input_names_vec[i];
+    }
+    b->entries.back().list = std::move(in_list);
+    b->entries.push_back(entry(P_CACHED, "Cached", T_BOOL));
+    b->entries.push_back(entry(P_PRECISION, "Precision", T_ENUM));
+    b->entries.push_back(entry(P_MIN_INPUTS, "MinInputs", T_UINT32, cd->min_inputs));
+    b->entries.push_back(entry(P_MAX_INPUTS, "MaxInputs", T_UINT32, cd->max_inputs));
+    *out = b;
     return S_OK;
 }
 } // namespace d2d

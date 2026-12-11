@@ -458,6 +458,7 @@ struct ID2D1Multithread : tt::IUnknown {
     virtual void WINAPI Leave() = 0;
 };
 
+void custom_effects_destroy(void *p);
 struct ID2D1Factory2 : ID2D1Factory1 { virtual HRESULT WINAPI CreateDevice1(tt::IUnknown *dxgi_device, ID2D1Device1 **out) = 0; };
 struct Factory final : tt::Com<Factory, ID2D1Factory2> {
     bool mt;
@@ -465,6 +466,7 @@ struct Factory final : tt::Com<Factory, ID2D1Factory2> {
     void *d3d = nullptr;   /* the D3D11 device of HWND, DC and WIC targets (created on first use) */
     struct Device *idev = nullptr;   /* Direct2D's device on it, shared by all those targets (not a reference) */
     std::vector<tt::IUnknown *> effect_props;   /* what GetEffectProperties returned */
+    void *custom_effects = nullptr;  /* registered custom effects (src/d2d1_effect.cpp) */
     explicit Factory(bool multi) : mt(multi)
     {
         pthread_mutexattr_t a;
@@ -473,7 +475,7 @@ struct Factory final : tt::Com<Factory, ID2D1Factory2> {
         pthread_mutex_init(&lock, &a);
         pthread_mutexattr_destroy(&a);
     }
-    ~Factory() { for (tt::IUnknown *p : effect_props) d3d::release(p); d3d::release(d3d); pthread_mutex_destroy(&lock); }
+    ~Factory() { custom_effects_destroy(custom_effects); for (tt::IUnknown *p : effect_props) d3d::release(p); d3d::release(d3d); pthread_mutex_destroy(&lock); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     HRESULT WINAPI ReloadSystemMetrics() override { return S_OK; }
     void WINAPI GetDesktopDpi(FLOAT *x, FLOAT *y) override;
@@ -509,9 +511,9 @@ struct Factory final : tt::Com<Factory, ID2D1Factory2> {
     HRESULT WINAPI CreatePathGeometry1(ID2D1PathGeometry1 **out) override { if (!out) return E_POINTER; return create_path_geometry(this, out); }
     HRESULT WINAPI CreateDrawingStateBlock1(const D2D1_DRAWING_STATE_DESCRIPTION1 *d, IDWriteRenderingParams *p, ID2D1DrawingStateBlock1 **out) override;
     HRESULT WINAPI CreateGdiMetafile(tt::IUnknown *, tt::IUnknown **out) override { if (out) *out = nullptr; TT_FIXME("d2d1: GDI metafiles are not implemented\n"); return E_NOTIMPL; }
-    HRESULT WINAPI RegisterEffectFromStream(const GUID &, tt::IUnknown *, const void *, UINT32, void *) override { TT_FIXME("d2d1: custom effects are not implemented\n"); return E_NOTIMPL; }
-    HRESULT WINAPI RegisterEffectFromString(const GUID &, const WCHAR *, const void *, UINT32, void *) override { TT_FIXME("d2d1: custom effects are not implemented\n"); return E_NOTIMPL; }
-    HRESULT WINAPI UnregisterEffect(const GUID &) override { return D2DERR_EFFECT_IS_NOT_REGISTERED; }   /* the built-in ones stay */
+    HRESULT WINAPI RegisterEffectFromStream(const GUID &clsid, tt::IUnknown *xml, const void *b, UINT32 n, void *factory) override;
+    HRESULT WINAPI RegisterEffectFromString(const GUID &clsid, const WCHAR *xml, const void *b, UINT32 n, void *factory) override;
+    HRESULT WINAPI UnregisterEffect(const GUID &clsid) override;
     HRESULT WINAPI GetRegisteredEffects(GUID *effects, UINT32 n, UINT32 *returned, UINT32 *registered) override;   /* src/d2d1_effect.cpp */
     HRESULT WINAPI GetEffectProperties(const GUID &clsid, tt::IUnknown **props) override;
     HRESULT internal_device(void **out);
@@ -633,6 +635,7 @@ struct Device final : tt::Com<Device, ID2D1Device1> {
     bool opacity_pipeline();
     UINT composite_blend(UINT32 mode);   /* the index in blend[] */
     int replay_depth = 0;                /* command lists being drawn from inside each other */
+    std::vector<GUID> loaded_shaders;    /* custom effect shaders loaded via ID2D1EffectContext */
     void submit();
     bool full() const { return cmds.size() >= 16384 || data.size() >= (32u << 20); }
     /* Effects (src/d2d1_effect_render.cpp): texel fetches and bytes of new textures recorded since the last submit;

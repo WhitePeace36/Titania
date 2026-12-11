@@ -198,6 +198,12 @@ struct IDirectSoundBuffer_ : tt::IUnknown {
 
 static const GUID IID_IOverlay_ = { 0x56a868a1, 0x0ad4, 0x11ce, { 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
 static const GUID IID_IVMRMixerControl9_ = { 0x1a777eaa, 0x47c8, 0x4930, { 0xb2, 0xc9, 0x8f, 0xee, 0x1c, 0x1b, 0x0f, 0x3b } };
+static const GUID IID_IVMRAspectRatioControl9_ = { 0x00d96c29, 0xbbde, 0x4efc, { 0x99, 0x01, 0xbb, 0x50, 0x36, 0x39, 0x21, 0x46 } };
+static const GUID IID_IVMRAspectRatioControl_  = { 0xede80b5c, 0xbad6, 0x4623, { 0xb5, 0x37, 0x65, 0x58, 0x6c, 0x9f, 0x8d, 0xfd } };
+struct IVMRAspectRatioControl_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetAspectRatioMode(DWORD *m) = 0;
+    virtual HRESULT WINAPI SetAspectRatioMode(DWORD m) = 0;
+};
 struct VMR9NormalizedRect_ { float left, top, right, bottom; };
 struct IVMRMixerControl9_ : tt::IUnknown {
     virtual HRESULT WINAPI SetAlpha(DWORD id, float alpha) = 0;
@@ -374,6 +380,16 @@ public:
     HRESULT WINAPI SetColorKey(DWORD c) override;
     HRESULT WINAPI GetColorKey(DWORD *c) override;
 };
+class AspectRatioControl final : public IVMRAspectRatioControl_ {
+public:
+    VideoRenderer *r;
+    explicit AspectRatioControl(VideoRenderer *v) : r(v) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetAspectRatioMode(DWORD *m) override;
+    HRESULT WINAPI SetAspectRatioMode(DWORD m) override;
+};
 class AllocNotify final : public IVMRSurfaceAllocatorNotify9_ {
 public:
     VideoRenderer *r;
@@ -522,6 +538,7 @@ public:
     BasicVideoImpl bv_{ this };
     FilterConfig cfg_{ this };
     WindowlessControl wl_{ this };
+    AspectRatioControl ar_{ this };
     AllocNotify an_{ this };
     AllocNotify7 an7_{ this };
     EvrService evs_{ this };
@@ -607,6 +624,8 @@ public:
         else if ((iid == IID_IVMRFilterConfig9 && kind_ == KIND_VMR9) || (iid == IID_IVMRFilterConfig && kind_ == KIND_VMR7)) p = static_cast<IVMRFilterConfig9_ *>(&cfg_);
         else if (((iid == IID_IVMRWindowlessControl9 && kind_ == KIND_VMR9) || (iid == IID_IVMRWindowlessControl && kind_ == KIND_VMR7)) && mode_ == VMRMode_Windowless)
             p = static_cast<IVMRWindowlessControl_ *>(&wl_);
+        else if ((iid == IID_IVMRAspectRatioControl9_ && kind_ == KIND_VMR9) || (iid == IID_IVMRAspectRatioControl_ && kind_ == KIND_VMR7))
+            p = static_cast<IVMRAspectRatioControl_ *>(&ar_);
         else if (iid == IID_IVMRSurfaceAllocatorNotify9 && kind_ == KIND_VMR9 && mode_ == VMRMode_Renderless) p = static_cast<IVMRSurfaceAllocatorNotify9_ *>(&an_);
         else if (iid == IID_IVMRSurfaceAllocatorNotify_ && kind_ == KIND_VMR7 && mode_ == VMRMode_Renderless) p = static_cast<IVMRSurfaceAllocatorNotify7_ *>(&an7_);
         else if (iid == IID_IVMRMixerControl9_ && kind_ == KIND_VMR9 && streams_ > 0) p = static_cast<IVMRMixerControl9_ *>(&mix_);
@@ -1016,6 +1035,7 @@ DS_R_UNKNOWN(VideoWindowImpl)
 DS_R_UNKNOWN(BasicVideoImpl)
 DS_R_UNKNOWN(FilterConfig)
 DS_R_UNKNOWN(WindowlessControl)
+DS_R_UNKNOWN(AspectRatioControl)
 DS_R_UNKNOWN(AllocNotify)
 DS_R_UNKNOWN(AllocNotify7)
 DS_R_UNKNOWN(EvrService)
@@ -1453,10 +1473,10 @@ HRESULT FilterConfig::GetRenderingMode(DWORD *m) { if (!m) return E_POINTER; tt:
 /* ---- IVMRWindowlessControl(9) ---- */
 HRESULT WindowlessControl::GetNativeVideoSize(LONG *w, LONG *h, LONG *arw, LONG *arh)
 {
-    if (!w && !h && !arw && !arh) return E_POINTER;
+    if (!w || !h) return E_POINTER;
     tt::ScopedLock l(r->frame_lock_);
-    if (w) *w = r->w_;
-    if (h) *h = r->h_;
+    *w = r->w_;
+    *h = r->h_;
     if (arw) *arw = r->arx_;
     if (arh) *arh = r->ary_;
     return S_OK;
@@ -1498,7 +1518,13 @@ HRESULT WindowlessControl::GetVideoPosition(RECT *src, RECT *dst)
     if (dst) *dst = r->dst_;
     return S_OK;
 }
-HRESULT WindowlessControl::GetAspectRatioMode(DWORD *m) { if (!m) return E_POINTER; *m = r->ar_mode_; return S_OK; }
+HRESULT WindowlessControl::GetAspectRatioMode(DWORD *m)
+{
+    if (!m) return E_POINTER;
+    tt::ScopedLock l(r->frame_lock_);
+    *m = r->ar_mode_;
+    return S_OK;
+}
 HRESULT WindowlessControl::SetAspectRatioMode(DWORD m)
 {
     if (m > 1) return E_INVALIDARG;
@@ -1506,6 +1532,8 @@ HRESULT WindowlessControl::SetAspectRatioMode(DWORD m)
     r->ar_mode_ = m;
     return S_OK;
 }
+HRESULT AspectRatioControl::GetAspectRatioMode(DWORD *m) { return r->wl_.GetAspectRatioMode(m); }
+HRESULT AspectRatioControl::SetAspectRatioMode(DWORD m) { return r->wl_.SetAspectRatioMode(m); }
 HRESULT WindowlessControl::SetVideoClippingWindow(HWND hwnd)
 {
     if (!w32.IsWindow(hwnd)) return E_INVALIDARG;

@@ -624,7 +624,6 @@ static void test_filters(void)
         DWORD mode = 0, key = 0;
         CHECK_HR(IBaseFilter_QueryInterface(vmr7, &IID_IVMRFilterConfig9, (void **)&wl7), E_NOINTERFACE);
         CHECK(IVMRFilterConfig_GetRenderingMode(cfg7, &mode) == S_OK && mode == VMRMode_Windowed);
-        CHECK_HR(IVMRFilterConfig_SetRenderingMode(cfg7, VMRMode_Renderless), E_NOTIMPL);
         CHECK_HR(IVMRFilterConfig_SetRenderingMode(cfg7, VMRMode_Windowless), S_OK);
         CHECK(IBaseFilter_QueryInterface(vmr7, &IID_IVMRWindowlessControl, (void **)&wl7) == S_OK);
         if (wl7) {

@@ -968,7 +968,7 @@ public:
         f.fmt = cs == TJCS_GRAY ? &GUID_WICPixelFormat8bppGray : (cs == TJCS_CMYK || cs == TJCS_YCCK) ? &GUID_WICPixelFormat32bppCMYK : &GUID_WICPixelFormat24bppBGR;
         f.aux[0] = cs == TJCS_GRAY ? TJPF_GRAY : (cs == TJCS_CMYK || cs == TJCS_YCCK) ? TJPF_CMYK : TJPF_BGR;
         /* resolution: JFIF density, else the EXIF resolution, else 96 dpi */
-        bool have_res = false;
+        bool have_res = false, adobe_app14 = false;
         for (size_t o = 2; o + 4 <= n && p[o] == 0xff;) {
             BYTE m = p[o + 1];
             if (m == 0xd8 || (m >= 0xd0 && m <= 0xd7) || m == 0x01) { o += 2; continue; }
@@ -977,7 +977,9 @@ public:
             if (len < 2) break;   /* the length counts itself: a smaller one is corrupt */
             if (o + 2 + len > n) break;
             const BYTE *d = p + o + 4;
-            if (m == 0xe0 && len >= 16 && !memcmp(d, "JFIF\0", 5) && !have_res) {
+            if (m == 0xee && len >= 14 && !memcmp(d, "Adobe", 5)) {
+                adobe_app14 = true;
+            } else if (m == 0xe0 && len >= 16 && !memcmp(d, "JFIF\0", 5) && !have_res) {
                 int units = d[7]; double x = be16(d + 8), y = be16(d + 10);
                 if (units == 1) { f.dx = x; f.dy = y; have_res = true; }
                 else if (units == 2) { f.dx = x * 2.54; f.dy = y * 2.54; have_res = true; }
@@ -1000,6 +1002,8 @@ public:
             }
             o += 2 + len;
         }
+        /* libjpeg-turbo returns Adobe-inverted CMYK (255-C, 255-M, 255-Y, 255-K) for YCCK / Adobe APP14 CMYK */
+        f.aux[1] = (f.aux[0] == TJPF_CMYK && (cs == TJCS_YCCK || adobe_app14)) ? 1 : 0;
         frames.push_back(f);
         return S_OK;
     }
@@ -1017,7 +1021,14 @@ public:
         void *h = tj.initd();
         int r = tj.decompress2(h, data->p, (unsigned long)data->n, dst, (int)f.w, (int)stride, (int)f.h, (int)f.aux[0], 0);
         tj.destroy(h);
-        return r ? WINCODEC_ERR_BADIMAGE : S_OK;
+        if (r) return WINCODEC_ERR_BADIMAGE;
+        if (f.aux[1]) {
+            for (UINT y = 0; y < f.h; y++) {
+                BYTE *row = dst + (size_t)y * stride;
+                for (UINT x = 0; x < f.w * 4; x++) row[x] ^= 0xFF;
+            }
+        }
+        return S_OK;
     }
     bool frame_meta(UINT, std::vector<IWICMetadataReader_ *> &out) override
     {
@@ -1063,7 +1074,8 @@ struct EncFrame {
     IPropertyBag2_ *bag = nullptr;
     IWICMetadataQueryWriter_ *meta = nullptr;
     bool initialized = false, committed = false;
-    ~EncFrame() { if (bag) bag->Release(); if (meta) meta->Release(); }
+    std::vector<IWICMetadataWriter_ *> meta_writers;
+    ~EncFrame() { for (auto *w : meta_writers) w->Release(); if (bag) bag->Release(); if (meta) meta->Release(); }
 };
 
 struct EncKind {
@@ -1074,25 +1086,81 @@ struct EncKind {
     HRESULT (*write_multi)(std::vector<BYTE> &out, const std::vector<std::shared_ptr<EncFrame>> &frames, const std::vector<WICColor> &global_pal) = nullptr;
 };
 
+class BlockWriterEnum final : public tt::Com<BlockWriterEnum, IEnumUnknown_> {
+public:
+    std::vector<tt::IUnknown *> items;
+    size_t pos = 0;
+    ~BlockWriterEnum() { for (auto *u : items) u->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IEnumUnknown_ }); }
+    HRESULT WINAPI Next(ULONG n, tt::IUnknown **out, ULONG *fetched) override
+    {
+        if (!out || (n > 1 && !fetched)) return E_INVALIDARG;
+        ULONG k = 0;
+        for (; k < n && pos < items.size(); k++, pos++) { items[pos]->AddRef(); out[k] = items[pos]; }
+        if (fetched) *fetched = k;
+        return k == n ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG n) override
+    {
+        size_t rem = items.size() - pos;
+        if ((size_t)n <= rem) { pos += n; return S_OK; }
+        pos = items.size();
+        return S_FALSE;
+    }
+    HRESULT WINAPI Reset() override { pos = 0; return S_OK; }
+    HRESULT WINAPI Clone(IEnumUnknown_ **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        BlockWriterEnum *e = new (std::nothrow) BlockWriterEnum();
+        if (!e) return E_OUTOFMEMORY;
+        for (auto *u : items) { u->AddRef(); e->items.push_back(u); }
+        e->pos = 0;
+        *out = e;
+        return S_OK;
+    }
+};
+
 class Encoder;
+class FrameEncode;
+class FrameEncodeBlockWriter final : public IWICMetadataBlockWriter_ {
+public:
+    FrameEncode *fe;
+    explicit FrameEncodeBlockWriter(FrameEncode *p) : fe(p) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetContainerFormat(GUID *g) override;
+    HRESULT WINAPI GetCount(UINT *c) override;
+    HRESULT WINAPI GetReaderByIndex(UINT i, IWICMetadataReader_ **r) override;
+    HRESULT WINAPI GetEnumerator(IEnumUnknown_ **e) override;
+    HRESULT WINAPI InitializeFromBlockReader(IWICMetadataBlockReader_ *r) override;
+    HRESULT WINAPI GetWriterByIndex(UINT i, IWICMetadataWriter_ **w) override;
+    HRESULT WINAPI AddWriter(IWICMetadataWriter_ *w) override;
+    HRESULT WINAPI SetWriterByIndex(UINT i, IWICMetadataWriter_ *w) override;
+    HRESULT WINAPI RemoveWriterByIndex(UINT i) override;
+};
+
 class FrameEncode final : public tt::Com<FrameEncode, IWICBitmapFrameEncode_> {
 public:
     Encoder *enc; std::shared_ptr<EncFrame> f;
+    FrameEncodeBlockWriter bw{ this };
     FrameEncode(Encoder *e, std::shared_ptr<EncFrame> fr);
     ~FrameEncode();
     const EncKind *kind() const;
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICBitmapFrameEncode }); }
-    HRESULT WINAPI Initialize(IPropertyBag2_ *opts) override
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
     {
-        if (f->initialized) return WINCODEC_ERR_WRONGSTATE;
-        if (opts) {
-            double q = bag_num(opts, "ImageQuality", 0.9);
-            if (q < 0 || q > 1) return E_INVALIDARG;
-            opts->AddRef(); if (f->bag) f->bag->Release(); f->bag = opts;
+        if (!o) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *o = nullptr; return E_POINTER; }
+        if ((*piid == IID_IWICMetadataBlockWriter || *piid == IID_IWICMetadataBlockReader) && kind()->has_meta) {
+            AddRef();
+            *o = static_cast<IWICMetadataBlockWriter_ *>(&bw);
+            return S_OK;
         }
-        f->initialized = true;
-        return S_OK;
+        return qi(*piid, o, { &IID_IWICBitmapFrameEncode });
     }
+    HRESULT WINAPI Initialize(IPropertyBag2_ *opts) override;
     HRESULT WINAPI SetSize(UINT w, UINT h) override
     {
         if (!f->initialized || f->lines) return WINCODEC_ERR_WRONGSTATE;
@@ -1286,6 +1354,22 @@ public:
 FrameEncode::FrameEncode(Encoder *e, std::shared_ptr<EncFrame> fr) : enc(e), f(std::move(fr)) { e->AddRef(); }
 FrameEncode::~FrameEncode() { enc->Release(); }
 const EncKind *FrameEncode::kind() const { return enc->kind; }
+HRESULT WINAPI FrameEncode::Initialize(IPropertyBag2_ *opts)
+{
+    if (f->initialized) return WINCODEC_ERR_WRONGSTATE;
+    if (opts) {
+        double q = bag_num(opts, "ImageQuality", 0.9);
+        if (q < 0 || q > 1) return E_INVALIDARG;
+        opts->AddRef(); if (f->bag) f->bag->Release(); f->bag = opts;
+    }
+    f->initialized = true;
+    if (*enc->codec->container == GUID_ContainerFormatJpeg && f->meta_writers.empty()) {
+        IWICMetadataWriter_ *app0 = nullptr;
+        if (SUCCEEDED(wic_create_metadata_writer(&GUID_MetadataFormatApp0, nullptr, 0, &app0)) && app0)
+            f->meta_writers.push_back(app0);
+    }
+    return S_OK;
+}
 HRESULT WINAPI FrameEncode::GetMetadataQueryWriter(IWICMetadataQueryWriter_ **w)
 {
     if (!w) return E_INVALIDARG;
@@ -1294,6 +1378,95 @@ HRESULT WINAPI FrameEncode::GetMetadataQueryWriter(IWICMetadataQueryWriter_ **w)
     if (!f->initialized) return WINCODEC_ERR_NOTINITIALIZED;
     if (!f->meta) f->meta = wic_query_writer(*enc->codec->container);
     f->meta->AddRef(); *w = f->meta;
+    return S_OK;
+}
+
+HRESULT WINAPI FrameEncodeBlockWriter::QueryInterface(const GUID &iid, void **o) { return fe->QueryInterface(iid, o); }
+ULONG WINAPI FrameEncodeBlockWriter::AddRef() { return fe->AddRef(); }
+ULONG WINAPI FrameEncodeBlockWriter::Release() { return fe->Release(); }
+HRESULT WINAPI FrameEncodeBlockWriter::GetContainerFormat(GUID *g)
+{
+    if (!g) return E_INVALIDARG;
+    *g = *fe->enc->codec->container;
+    return S_OK;
+}
+HRESULT WINAPI FrameEncodeBlockWriter::GetCount(UINT *c)
+{
+    if (!c) return E_INVALIDARG;
+    *c = (UINT)fe->f->meta_writers.size();
+    return S_OK;
+}
+HRESULT WINAPI FrameEncodeBlockWriter::GetReaderByIndex(UINT i, IWICMetadataReader_ **r)
+{
+    if (!r) return E_INVALIDARG;
+    *r = nullptr;
+    if (i >= fe->f->meta_writers.size()) return E_INVALIDARG;
+    fe->f->meta_writers[i]->AddRef();
+    *r = fe->f->meta_writers[i];
+    return S_OK;
+}
+HRESULT WINAPI FrameEncodeBlockWriter::GetEnumerator(IEnumUnknown_ **e)
+{
+    if (!e) return E_INVALIDARG;
+    *e = nullptr;
+    BlockWriterEnum *en = new (std::nothrow) BlockWriterEnum();
+    if (!en) return E_OUTOFMEMORY;
+    en->items.reserve(fe->f->meta_writers.size());
+    for (auto *w : fe->f->meta_writers) { w->AddRef(); en->items.push_back(w); }
+    *e = en;
+    return S_OK;
+}
+HRESULT WINAPI FrameEncodeBlockWriter::InitializeFromBlockReader(IWICMetadataBlockReader_ *r)
+{
+    if (!r) return E_INVALIDARG;
+    UINT n = 0;
+    HRESULT hr = r->GetCount(&n);
+    if (FAILED(hr)) return hr;
+    std::vector<IWICMetadataWriter_ *> next;
+    next.reserve(std::min<UINT>(n, 256u));
+    for (UINT i = 0; i < n; i++) {
+        IWICMetadataReader_ *mr = nullptr;
+        if (SUCCEEDED(r->GetReaderByIndex(i, &mr)) && mr) {
+            IWICMetadataWriter_ *mw = nullptr;
+            if (SUCCEEDED(wic_create_metadata_writer_from_reader(mr, nullptr, &mw)) && mw) next.push_back(mw);
+            mr->Release();
+        }
+    }
+    for (auto *w : fe->f->meta_writers) w->Release();
+    fe->f->meta_writers = std::move(next);
+    return S_OK;
+}
+HRESULT WINAPI FrameEncodeBlockWriter::GetWriterByIndex(UINT i, IWICMetadataWriter_ **w)
+{
+    if (!w) return E_INVALIDARG;
+    *w = nullptr;
+    if (i >= fe->f->meta_writers.size()) return E_INVALIDARG;
+    fe->f->meta_writers[i]->AddRef();
+    *w = fe->f->meta_writers[i];
+    return S_OK;
+}
+HRESULT WINAPI FrameEncodeBlockWriter::AddWriter(IWICMetadataWriter_ *w)
+{
+    if (!w) return E_INVALIDARG;
+    w->AddRef();
+    fe->f->meta_writers.push_back(w);
+    return S_OK;
+}
+HRESULT WINAPI FrameEncodeBlockWriter::SetWriterByIndex(UINT i, IWICMetadataWriter_ *w)
+{
+    if (!w || i >= fe->f->meta_writers.size()) return E_INVALIDARG;
+    w->AddRef();
+    IWICMetadataWriter_ *old = fe->f->meta_writers[i];
+    fe->f->meta_writers[i] = w;
+    old->Release();
+    return S_OK;
+}
+HRESULT WINAPI FrameEncodeBlockWriter::RemoveWriterByIndex(UINT i)
+{
+    if (i >= fe->f->meta_writers.size()) return E_INVALIDARG;
+    IWICMetadataWriter_ *old = fe->f->meta_writers[i];
+    fe->f->meta_writers.erase(fe->f->meta_writers.begin() + i);
+    old->Release();
     return S_OK;
 }
 

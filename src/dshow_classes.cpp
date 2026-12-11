@@ -5028,8 +5028,13 @@ public:
 };
 
 /* Shared IPin + IMemInputPin tear-off for AMAudioStreamImpl and AMDirectDrawStreamImpl */
+class AMStreamPin;
 class AMStreamEnumMT final : public tt::Com<AMStreamEnumMT, IEnumMediaTypes_> {
 public:
+    AMStreamPin *pin_;
+    ULONG idx_;
+    AMStreamEnumMT(AMStreamPin *p, ULONG i = 0);
+    ~AMStreamEnumMT();
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
@@ -5037,25 +5042,21 @@ public:
         if (g == IID_IUnknown || g == IID_IEnumMediaTypes) { AddRef(); *out = static_cast<IEnumMediaTypes_ *>(this); return S_OK; }
         return E_NOINTERFACE;
     }
-    HRESULT WINAPI Next(ULONG n, AM_MEDIA_TYPE **out, ULONG *got) override
+    HRESULT WINAPI Next(ULONG n, AM_MEDIA_TYPE **out, ULONG *got) override;
+    HRESULT WINAPI Skip(ULONG n) override
     {
-        if (got) { if (!tt_mem_writable(got, sizeof(*got))) return E_POINTER; *got = 0; }
-        if (!out) return E_POINTER;
-        if (n > 1 && !got) return E_INVALIDARG;
-        if (n > SIZE_MAX / sizeof(*out) || (n && !tt_mem_writable(out, (size_t)n * sizeof(*out)))) return E_POINTER;
-        return n == 0 ? S_OK : S_FALSE;
+        idx_ = (idx_ > UINT32_MAX - n) ? UINT32_MAX : idx_ + n;
+        return S_OK;
     }
-    HRESULT WINAPI Skip(ULONG n) override { return n == 0 ? S_OK : S_FALSE; }
-    HRESULT WINAPI Reset() override { return S_OK; }
+    HRESULT WINAPI Reset() override { idx_ = 0; return S_OK; }
     HRESULT WINAPI Clone(IEnumMediaTypes_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = new (std::nothrow) AMStreamEnumMT();
+        *out = new (std::nothrow) AMStreamEnumMT(pin_, idx_);
         return *out ? S_OK : E_OUTOFMEMORY;
     }
 };
 
-class AMStreamPin;
 class AMStreamMemInput final : public IMemInputPin_ {
 public:
     AMStreamPin *pin_;
@@ -5087,15 +5088,87 @@ public:
     std::shared_ptr<IPin_> peer_;
     std::shared_ptr<IMemAllocator_> alloc_;
     AM_MEDIA_TYPE mt_{};
+    WAVEFORMATEX_DS *audio_fmt_ = nullptr;
+    bool has_ddraw_ = false;
+    LONG pref_w_ = 100, pref_h_ = 100;
     AMStreamMemInput mem_in_{ this };
 
-    AMStreamPin(tt::IUnknown *o, pthread_mutex_t *lk, IMediaStreamFilter_ **flt, const GUID &major, const WCHAR *nm)
-        : owner_(o), lock_(lk), flt_(flt), major_(major) { ds::wcopy(name_, 64, nm); }
+    AMStreamPin(tt::IUnknown *o, pthread_mutex_t *lk, IMediaStreamFilter_ **flt, const GUID &major, const WCHAR *nm,
+                WAVEFORMATEX_DS *afmt = nullptr)
+        : owner_(o), lock_(lk), flt_(flt), major_(major), audio_fmt_(afmt) { ds::wcopy(name_, 64, nm); }
     ~AMStreamPin()
     {
         peer_.reset();
         alloc_.reset();
         ds::mt_free(&mt_);
+    }
+    static ULONG video_bpp_bytes(const GUID &sub)
+    {
+        if (sub == MEDIASUBTYPE_RGB32) return 4;
+        if (sub == MEDIASUBTYPE_RGB24) return 3;
+        if (sub == MEDIASUBTYPE_RGB565 || sub == MEDIASUBTYPE_RGB555) return 2;
+        return 1;
+    }
+    static bool video_sub_ok_connected(const GUID &sub)
+    {
+        return sub == MEDIASUBTYPE_RGB565 || sub == MEDIASUBTYPE_RGB555 ||
+               sub == MEDIASUBTYPE_RGB24 || sub == MEDIASUBTYPE_RGB32;
+    }
+    HRESULT check_video_mt(const AM_MEDIA_TYPE *mt, bool for_connect) const
+    {
+        if (mt->majortype != MEDIATYPE_Video || mt->formattype != FORMAT_VideoInfo)
+            return VFW_E_TYPE_NOT_ACCEPTED;
+        if (!mt->pbFormat || mt->cbFormat < sizeof(VIDEOINFOHEADER_) || !tt_mem_readable(mt->pbFormat, sizeof(VIDEOINFOHEADER_)))
+            return VFW_E_TYPE_NOT_ACCEPTED;
+        const VIDEOINFOHEADER_ *vih = (const VIDEOINFOHEADER_ *)mt->pbFormat;
+        if (vih->bmiHeader.biHeight < 0) return VFW_E_TYPE_NOT_ACCEPTED;
+        pthread_mutex_lock(lock_);
+        bool conn = (bool)peer_;
+        bool has_dd = has_ddraw_;
+        pthread_mutex_unlock(lock_);
+        if (has_dd)
+            return (mt->subtype == MEDIASUBTYPE_RGB32) ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
+        if (conn)
+            return video_sub_ok_connected(mt->subtype) ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
+        if (for_connect)
+            return (mt->subtype == MEDIASUBTYPE_RGB8 || video_sub_ok_connected(mt->subtype)) ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
+        return (mt->subtype == MEDIASUBTYPE_RGB8) ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
+    }
+    HRESULT build_preferred_mt(AM_MEDIA_TYPE *mt)
+    {
+        memset(mt, 0, sizeof(*mt));
+        if (major_ == MEDIATYPE_Audio) {
+            WAVEFORMATEX_DS wfx{};
+            pthread_mutex_lock(lock_);
+            if (audio_fmt_) wfx = *audio_fmt_;
+            else { wfx.wFormatTag = 1; wfx.nChannels = 1; wfx.nSamplesPerSec = 11025; wfx.nAvgBytesPerSec = 22050; wfx.nBlockAlign = 2; wfx.wBitsPerSample = 16; }
+            pthread_mutex_unlock(lock_);
+            BYTE *fmt = (BYTE *)ds::co_alloc(sizeof(WAVEFORMATEX_DS));
+            if (!fmt) return E_OUTOFMEMORY;
+            memcpy(fmt, &wfx, sizeof(wfx));
+            mt->majortype = MEDIATYPE_Audio;
+            mt->subtype = GUID_NULL_;
+            mt->bFixedSizeSamples = TRUE;
+            mt->bTemporalCompression = FALSE;
+            mt->lSampleSize = wfx.nBlockAlign ? wfx.nBlockAlign : 2;
+            mt->formattype = kFORMAT_WaveFormatEx;
+            mt->cbFormat = sizeof(WAVEFORMATEX_DS);
+            mt->pbFormat = fmt;
+            return S_OK;
+        }
+        pthread_mutex_lock(lock_);
+        bool conn = (bool)peer_;
+        GUID sub = conn ? mt_.subtype : (has_ddraw_ ? MEDIASUBTYPE_RGB32 : MEDIASUBTYPE_RGB8);
+        LONG pw = pref_w_ > 0 ? pref_w_ : 100;
+        LONG ph = pref_h_ > 0 ? pref_h_ : 100;
+        pthread_mutex_unlock(lock_);
+        mt->majortype = MEDIATYPE_Video;
+        mt->subtype = sub;
+        mt->bFixedSizeSamples = TRUE;
+        mt->bTemporalCompression = FALSE;
+        mt->lSampleSize = (ULONG)((uint64_t)pw * (uint64_t)ph * video_bpp_bytes(sub));
+        mt->formattype = GUID_NULL_;
+        return S_OK;
     }
     bool connected() const
     {
@@ -5111,10 +5184,23 @@ public:
     HRESULT WINAPI ReceiveConnection(IPin_ *conn, const AM_MEDIA_TYPE *mt) override
     {
         if (!conn || !mt || !probe_com_ptr(conn) || !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
-        if (QueryAccept(mt) != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
+        if (major_ == MEDIATYPE_Video) {
+            if (check_video_mt(mt, true) != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
+        } else if (mt->majortype != major_) {
+            return VFW_E_TYPE_NOT_ACCEPTED;
+        }
         AM_MEDIA_TYPE copy{};
         HRESULT chr = safe_mt_copy(&copy, mt);
         if (chr < 0) return chr;
+        LONG new_w = 0, new_h = 0;
+        if (major_ == MEDIATYPE_Video && mt->formattype == FORMAT_VideoInfo &&
+            mt->pbFormat && mt->cbFormat >= sizeof(VIDEOINFOHEADER_) && tt_mem_readable(mt->pbFormat, sizeof(VIDEOINFOHEADER_))) {
+            const VIDEOINFOHEADER_ *vih = (const VIDEOINFOHEADER_ *)mt->pbFormat;
+            if (vih->bmiHeader.biWidth > 0 && vih->bmiHeader.biHeight > 0) {
+                new_w = vih->bmiHeader.biWidth;
+                new_h = vih->bmiHeader.biHeight;
+            }
+        }
         std::shared_ptr<IPin_> next_peer = make_com_shared(conn);
         pthread_mutex_lock(lock_);
         if (peer_) {
@@ -5124,6 +5210,7 @@ public:
         }
         peer_.swap(next_peer);
         mt_ = copy;
+        if (new_w > 0 && new_h > 0) { pref_w_ = new_w; pref_h_ = new_h; }
         pthread_mutex_unlock(lock_);
         return S_OK;
     }
@@ -5189,12 +5276,14 @@ public:
     HRESULT WINAPI QueryAccept(const AM_MEDIA_TYPE *mt) override
     {
         if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
+        if (major_ == MEDIATYPE_Audio) return E_NOTIMPL;
+        if (major_ == MEDIATYPE_Video) return check_video_mt(mt, false);
         return (mt->majortype == major_) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI EnumMediaTypes(IEnumMediaTypes_ **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-        *out = new (std::nothrow) AMStreamEnumMT();
+        *out = new (std::nothrow) AMStreamEnumMT(this);
         return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI QueryInternalConnections(IPin_ **, ULONG *) override { return E_NOTIMPL; }
@@ -5203,6 +5292,28 @@ public:
     HRESULT WINAPI EndFlush() override { return S_OK; }
     HRESULT WINAPI NewSegment(REFERENCE_TIME, REFERENCE_TIME, double) override { return S_OK; }
 };
+
+AMStreamEnumMT::AMStreamEnumMT(AMStreamPin *p, ULONG i) : pin_(p), idx_(i) { if (pin_) pin_->AddRef(); }
+AMStreamEnumMT::~AMStreamEnumMT() { if (pin_) pin_->Release(); }
+HRESULT WINAPI AMStreamEnumMT::Next(ULONG n, AM_MEDIA_TYPE **out, ULONG *got)
+{
+    if (!got || !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
+    *got = 0;
+    if (!out) return E_POINTER;
+    if (n == 0) return S_OK;
+    if (n > SIZE_MAX / sizeof(*out) || !tt_mem_writable(out, (size_t)n * sizeof(*out))) return E_POINTER;
+    if (idx_ > 0 || !pin_) return S_FALSE;
+    AM_MEDIA_TYPE tmp{};
+    HRESULT hr = pin_->build_preferred_mt(&tmp);
+    if (hr < 0) return hr;
+    AM_MEDIA_TYPE *mt = (AM_MEDIA_TYPE *)ds::co_alloc(sizeof(AM_MEDIA_TYPE));
+    if (!mt) { ds::mt_free(&tmp); return E_OUTOFMEMORY; }
+    *mt = tmp;
+    out[0] = mt;
+    idx_ = 1;
+    *got = 1;
+    return n == 1 ? S_OK : S_FALSE;
+}
 
 HRESULT WINAPI AMStreamMemInput::QueryInterface(const GUID &iid, void **out) { return pin_->QueryInterface(iid, out); }
 ULONG WINAPI AMStreamMemInput::AddRef() { return pin_->AddRef(); }
@@ -5258,16 +5369,16 @@ public:
     FILTER_STATE state_ = State_Stopped;
     WAVEFORMATEX_DS fmt_{};
     AMAudioStreamAMS ams_{ this };
-    AMStreamPin pin_{ static_cast<IAudioMediaStream_ *>(this), &lock_, &parent_flt_, MEDIATYPE_Audio, DSW("I{A35FF56B-9FDA-11D0-8FDF-00C04FD9189D}") };
+    AMStreamPin pin_{ static_cast<IAudioMediaStream_ *>(this), &lock_, &parent_flt_, MEDIATYPE_Audio, DSW("I{A35FF56B-9FDA-11D0-8FDF-00C04FD9189D}"), &fmt_ };
 
     AMAudioStreamImpl()
     {
         fmt_.wFormatTag = 1;
-        fmt_.nChannels = 2;
-        fmt_.nSamplesPerSec = 44100;
+        fmt_.nChannels = 1;
+        fmt_.nSamplesPerSec = 11025;
         fmt_.wBitsPerSample = 16;
-        fmt_.nBlockAlign = 4;
-        fmt_.nAvgBytesPerSec = 176400;
+        fmt_.nBlockAlign = 2;
+        fmt_.nAvgBytesPerSec = 22050;
     }
     ~AMAudioStreamImpl() { pin_.Disconnect(); pthread_mutex_destroy(&lock_); }
 
@@ -5714,6 +5825,9 @@ HRESULT WINAPI AMDDStreamAMS::Initialize(tt::IUnknown *src, DWORD, const GUID &p
     if (!tt_mem_readable(&purpose, sizeof(GUID))) return E_POINTER;
     if (src) {
         owner_->SetDirectDraw(src);
+        pthread_mutex_lock(&owner_->lock_);
+        owner_->pin_.has_ddraw_ = true;
+        pthread_mutex_unlock(&owner_->lock_);
     } else if (purpose == MSPID_PrimaryVideo) {
         typedef HRESULT (WINAPI *ddc_t)(const GUID *, tt::IUnknown **, tt::IUnknown *);
         auto fn = (ddc_t)tt_builtin_lookup("ddraw", "DirectDrawCreate");

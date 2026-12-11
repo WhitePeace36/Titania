@@ -2041,6 +2041,9 @@ public:
             if (inputs_[0].type->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0) t->SetUINT64(MF_MT_FRAME_SIZE, fs);
             if (inputs_[0].type->GetUINT64(MF_MT_FRAME_RATE, &fps) >= 0) t->SetUINT64(MF_MT_FRAME_RATE, fps);
             if (inputs_[0].type->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &par) >= 0) t->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, par);
+            MFVideoArea_ ga{};
+            if (inputs_[0].type->GetBlob(MF_MT_GEOMETRIC_APERTURE, (BYTE *)&ga, sizeof ga, nullptr) >= 0 && ga.cx > 0 && ga.cy > 0)
+                t->SetBlob(MF_MT_GEOMETRIC_APERTURE, (const BYTE *)&ga, sizeof ga);
         }
         *type = t;
         return S_OK;
@@ -2650,6 +2653,9 @@ public:
     MFVideoNormalizedRect_ src_ = { 0.0f, 0.0f, 1.0f, 1.0f };
     RECT dst_ = {};
     UINT w_ = 0, h_ = 0, par_n_ = 1, par_d_ = 1;
+    UINT frame_w_ = 0, frame_h_ = 0;
+    LONGLONG frame_ts_ = 0;
+    std::vector<BYTE> frame_rgb32_;
     DWORD ar_mode_ = 1 /* MFVideoARMode_PreservePicture */, border_ = 0, prefs_ = 0;
     DWORD surface_type_ = 1;
     DWORD clock_state_ = MFCLOCK_STATE_STOPPED;
@@ -2793,6 +2799,80 @@ public:
                 mb->unpin();
             }
         }
+        if (msg == 2 /* MFVP_MESSAGE_PROCESSINPUTNOTIFY */) {
+            EvrComBox<IMFTransform_> *mb = nullptr;
+            UINT w = 0, h = 0;
+            {
+                tt::ScopedLock l(lock_);
+                mb = mixer_;
+                if (mb) mb->pin();
+                w = w_;
+                h = h_;
+            }
+            if (mb) {
+                IMFTransform_ *m = mb->p;
+                UINT aw = 0, ah = 0;
+                IMFMediaType_ *ot = nullptr;
+                if (m->GetOutputCurrentType(0, &ot) >= 0 && ot) {
+                    ULONGLONG fs = 0;
+                    if ((!w || !h) && ot->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0 && fs) {
+                        w = (UINT)(fs >> 32);
+                        h = (UINT)fs;
+                    }
+                    MFVideoArea_ ga{};
+                    if (ot->GetBlob(MF_MT_GEOMETRIC_APERTURE, (BYTE *)&ga, sizeof ga, nullptr) >= 0 && ga.cx > 0 && ga.cy > 0) {
+                        aw = (UINT)ga.cx;
+                        ah = (UINT)ga.cy;
+                    }
+                    ot->Release();
+                }
+                if (w > 0 && h > 0 && w <= 16384 && h <= 16384) {
+                    if (!aw || aw > w) aw = w;
+                    if (!ah || ah > h) ah = h;
+                    uint64_t total64 = (uint64_t)w * h * 4;
+                    if (total64 <= 0x20000000ull) {
+                        IMFSample_ *out_sample = nullptr;
+                        IMFMediaBuffer_ *out_buf = nullptr;
+                        if (tt_mf_create_sample(&out_sample) >= 0 && out_sample) {
+                            if (tt_mf_create_memory_buffer((DWORD)total64, &out_buf) >= 0 && out_buf) {
+                                out_sample->AddBuffer(out_buf);
+                                MFT_OUTPUT_DATA_BUFFER_ odb{};
+                                odb.dwStreamID = 0;
+                                odb.pSample = out_sample;
+                                DWORD status = 0;
+                                if (m->ProcessOutput(0, 1, &odb, &status) >= 0) {
+                                    LONGLONG ts = 0;
+                                    out_sample->GetSampleTime(&ts);
+                                    BYTE *src = nullptr;
+                                    DWORD max_l = 0, cur_l = 0;
+                                    std::vector<BYTE> rgb((size_t)aw * ah * 4, 0);
+                                    if (out_buf->Lock(&src, &max_l, &cur_l) >= 0 && src) {
+                                        size_t src_stride = (size_t)w * 4;
+                                        size_t dst_stride = (size_t)aw * 4;
+                                        if (cur_l >= src_stride * ah) {
+                                            for (UINT y = 0; y < ah; y++) {
+                                                memcpy(rgb.data() + (size_t)(ah - 1 - y) * dst_stride,
+                                                       src + (size_t)y * src_stride, dst_stride);
+                                            }
+                                        }
+                                        out_buf->Unlock();
+                                    }
+                                    tt::ScopedLock l(lock_);
+                                    frame_w_ = aw;
+                                    frame_h_ = ah;
+                                    frame_ts_ = ts;
+                                    frame_rgb32_.swap(rgb);
+                                }
+                                if (odb.pEvents) odb.pEvents->Release();
+                                out_buf->Release();
+                            }
+                            out_sample->Release();
+                        }
+                    }
+                }
+                mb->unpin();
+            }
+        }
         return S_OK;
     }
     HRESULT WINAPI GetCurrentMediaType(IMFFormatMediaType_ **type) override
@@ -2891,11 +2971,45 @@ HRESULT WINAPI PresenterDisplay::GetVideoWindow(HWND *hwnd)
     return S_OK;
 }
 HRESULT WINAPI PresenterDisplay::RepaintVideo() { return S_OK; }
-HRESULT WINAPI PresenterDisplay::GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **dib, DWORD *size, LONGLONG *)
+HRESULT WINAPI PresenterDisplay::GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **dib, DWORD *size, LONGLONG *time)
 {
     if (!bih || !dib || !size) return E_POINTER;
+    if (!tt_mem_writable(bih, sizeof(*bih)) || !tt_mem_writable(dib, sizeof(*dib)) || !tt_mem_writable(size, sizeof(*size)))
+        return E_POINTER;
+    if (time && !tt_mem_writable(time, sizeof(*time))) return E_POINTER;
+    *dib = nullptr;
+    *size = 0;
     if (bih->biSize != sizeof *bih) return E_INVALIDARG;
-    return MF_E_NO_VIDEO_SAMPLE_AVAILABLE;
+    std::vector<BYTE> copy;
+    UINT w = 0, h = 0;
+    LONGLONG ts = 0;
+    {
+        tt::ScopedLock l(p_->lock_);
+        if (p_->frame_rgb32_.empty() || !p_->frame_w_ || !p_->frame_h_) return MF_E_NO_VIDEO_SAMPLE_AVAILABLE;
+        w = p_->frame_w_;
+        h = p_->frame_h_;
+        ts = p_->frame_ts_;
+        copy = p_->frame_rgb32_;
+    }
+    typedef void *(WINAPI *alloc_t)(SIZE_T);
+    static void *alloc_slot;
+    auto pAlloc = (alloc_t)tt_cached_builtin(&alloc_slot, "ole32", "CoTaskMemAlloc");
+    if (!pAlloc) return E_FAIL;
+    BYTE *mem = (BYTE *)pAlloc(copy.size());
+    if (!mem) return E_OUTOFMEMORY;
+    memcpy(mem, copy.data(), copy.size());
+    memset(bih, 0, sizeof *bih);
+    bih->biSize = sizeof *bih;
+    bih->biWidth = (LONG)w;
+    bih->biHeight = (LONG)h;
+    bih->biPlanes = 1;
+    bih->biBitCount = 32;
+    bih->biCompression = 0 /* BI_RGB */;
+    bih->biSizeImage = (DWORD)copy.size();
+    *dib = mem;
+    *size = (DWORD)copy.size();
+    if (time) *time = ts;
+    return S_OK;
 }
 HRESULT WINAPI PresenterDisplay::SetBorderColor(DWORD color) { tt::ScopedLock l(p_->lock_); p_->border_ = color; return S_OK; }
 HRESULT WINAPI PresenterDisplay::GetBorderColor(DWORD *color) { if (!color) return E_POINTER; tt::ScopedLock l(p_->lock_); *color = p_->border_; return S_OK; }
@@ -2942,6 +3056,9 @@ HRESULT WINAPI PresenterLookupClient::ReleaseServicePointers()
         old_m = p_->mixer_; p_->mixer_ = nullptr;
         old_c = p_->clock_; p_->clock_ = nullptr;
         old_t = p_->media_type_; p_->media_type_ = nullptr;
+        p_->frame_rgb32_.clear();
+        p_->frame_w_ = 0;
+        p_->frame_h_ = 0;
     }
     if (old_m) old_m->unpin();
     if (old_c) old_c->Release();
