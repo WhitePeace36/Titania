@@ -887,7 +887,7 @@ static WINAPI BOOL tt_ShowWindowAsync(HWND h, int cmd)
 }
 /* another process's window (xwindow.cpp): what its owner says about it */
 bool tt_user32::foreign(HWND h, tt_xwin_info *i) { return !tt_window_get(h) && tt_xwin_query(h, i); }
-static WINAPI BOOL tt_IsWindow(HWND h) { return tt_window_get(h) != NULL || tt_xwin_owner(h, NULL) != 0; }
+static WINAPI BOOL tt_IsWindow(HWND h) { return h == tt_GetDesktopWindow() || tt_window_get(h) != NULL || tt_xwin_owner(h, NULL) != 0; }
 static WINAPI BOOL tt_IsWindowVisible(HWND h)
 {
     if (h == tt_GetDesktopWindow()) return TRUE;
@@ -940,7 +940,10 @@ static HWND any_parent(HWND h)
 static bool any_window(HWND h) { return tt_window_get(h) || tt_xwin_owner(h, NULL); }
 static WINAPI BOOL tt_IsChild(HWND p, HWND c)
 {
-    if (!p) return FALSE;
+    if ((!any_window(p) && p != tt_GetDesktopWindow()) || (!any_window(c) && c != tt_GetDesktopWindow())) {
+        tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+        return FALSE;
+    }
     HWND x = c;
     for (int d = 0; d < 1024 && x; d++) { HWND up = any_parent(x); if (up == p) return TRUE; x = up; }
     return FALSE;

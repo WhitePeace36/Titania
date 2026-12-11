@@ -841,6 +841,7 @@ static WINAPI HANDLE tt_OpenSCManagerA(const char *machine, const char *db, DWOR
 static HANDLE open_service(HANDLE scm, const std::string &name, DWORD access)
 {
     if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
+    if (name.empty() || name.find_first_of("/\\") != std::string::npos) { tt_set_last_error(ERROR_INVALID_NAME_); return NULL; }
     int b = find_builtin(name);
     config c;
     if (b < 0 && !load_config(name, c)) { TT_TRACE("OpenService(%s): no such service\n", name.c_str()); tt_set_last_error(ERROR_SERVICE_DOES_NOT_EXIST); return NULL; }

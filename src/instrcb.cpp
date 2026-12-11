@@ -425,4 +425,19 @@ TT_EXPORTS("ntdll", instrcb, { "KiUserApcDispatcher", (void *)tt_KiUserApcDispat
            { "LdrInitializeThunk", (void *)tt_LdrInitializeThunk })
 #else
 LONG tt_instr_set(void *) { return (LONG)0xC00000BB; }
+static WINAPI void tt_KiUserApcDispatcher_i386(void (WINAPI *fn)(ULONG_PTR), ULONG_PTR ctx, ULONG_PTR a1, ULONG_PTR a2, void *trap_ctx)
+{
+    (void)a1; (void)a2; (void)trap_ctx;
+    if (fn) fn(ctx);
+}
+static WINAPI void tt_LdrInitializeThunk_i386(void *ctx, void *base, ULONG_PTR a3, ULONG_PTR a4)
+{
+    (void)base; (void)a3; (void)a4;
+    typedef LONG (WINAPI *nt_cont_t)(void *, uint8_t);
+    static void *slot_;
+    if (auto fn = (nt_cont_t)tt_cached_builtin(&slot_, "ntdll", "NtContinue")) fn(ctx, 0);
+}
+TT_EXPORTS("ntdll", instrcb,
+    { "KiUserApcDispatcher", (void *)tt_KiUserApcDispatcher_i386 },
+    { "LdrInitializeThunk", (void *)tt_LdrInitializeThunk_i386 })
 #endif

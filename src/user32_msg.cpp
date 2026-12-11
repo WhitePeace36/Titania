@@ -1243,7 +1243,7 @@ BOOL tt_kill_timer_ex(HWND h, UINT_PTR id, bool sys)
         else if (removed_due <= __atomic_load_n(&q->earliest_due, __ATOMIC_RELAXED)) timers_changed_locked(q);
     }
     pthread_mutex_unlock(&q->lock);
-    return TRUE;
+    return removed ? TRUE : FALSE;
 }
 void tt_timers_window_destroyed(tt_thread *th, HWND h)
 {

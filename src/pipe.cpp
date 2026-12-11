@@ -1383,14 +1383,18 @@ static BOOL peek_fd(tt_object *o, void *buf, DWORD n, DWORD *read, DWORD *avail,
 {
     int fd = o->u.file.fd, a = 0;
     if (fd < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    struct stat st;
+    if (fstat(fd, &st) < 0 || (!S_ISFIFO(st.st_mode) && !S_ISSOCK(st.st_mode))) {
+        tt_set_last_error(1 /* ERROR_INVALID_FUNCTION */);
+        return FALSE;
+    }
     if (ioctl(fd, FIONREAD, &a) < 0) a = 0;
     if (!a) {
         struct pollfd pf = { fd, POLLIN, 0 };
         if (poll(&pf, 1, 0) == 1 && (pf.revents & POLLHUP)) { tt_set_last_error(ERROR_BROKEN_PIPE_); return FALSE; }
     }
-    struct stat st;
     DWORD got = 0;
-    if (buf && n && a && !fstat(fd, &st) && S_ISFIFO(st.st_mode)) {
+    if (buf && n && a && S_ISFIFO(st.st_mode)) {
         int t[2];
         if (!pipe2(t, O_CLOEXEC | O_NONBLOCK)) {
             DWORD want = n < (DWORD)a ? n : (DWORD)a;

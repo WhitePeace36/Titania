@@ -1642,10 +1642,18 @@ static WINAPI DWORD tt_GetEnvironmentVariableW(LPCWSTR name, LPWSTR buf, DWORD s
 static WINAPI BOOL tt_SetEnvironmentVariableA(LPCSTR n, LPCSTR v)
 {
     if (!n) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return FALSE; }
+    if (!*n || (n[0] == '=' && !n[1]) || strchr(n + 1, '=')) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_env_set(tt::AU(n), tt::AU(v));
     return TRUE;
 }
-static WINAPI BOOL tt_SetEnvironmentVariableW(LPCWSTR n, LPCWSTR v) { if (!n) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return FALSE; } char *a = tt_w2u(n, -1), *b = tt_w2u(v, -1); tt_env_set(a, b); free(a); free(b); return TRUE; }
+static WINAPI BOOL tt_SetEnvironmentVariableW(LPCWSTR n, LPCWSTR v)
+{
+    if (!n) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return FALSE; }
+    if (!*n || (n[0] == '=' && !n[1])) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    for (const WCHAR *p = n + 1; *p; p++) if (*p == '=') { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    char *a = tt_w2u(n, -1), *b = tt_w2u(v, -1); tt_env_set(a, b); free(a); free(b);
+    return TRUE;
+}
 static WINAPI LPSTR tt_GetEnvironmentStringsA(void)
 {
     if (tt_cp_is_utf8(tt_acp)) {

@@ -916,7 +916,6 @@ static WINAPI HGDIOBJ tt_SelectObject(HDC h, HGDIOBJ obj)
     gdi_obj *o = gdi_get(obj);
     if (!o) {
         if (HANDLE prev_cs = tt_gdi_select_colorspace_if_valid(dc->handle, obj)) return prev_cs;
-        tt_set_last_error(ERROR_INVALID_HANDLE);
         return nullptr;
     }
     obj = o->handle;

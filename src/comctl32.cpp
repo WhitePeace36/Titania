@@ -998,7 +998,8 @@ static WINAPI LRESULT subclass_wndproc(HWND h, UINT msg, WPARAM w, LPARAM l)
 TT_IMAGE_PROCS("comctl32", wndproc_subclass, (void *)subclass_wndproc)
 static WINAPI BOOL tt_SetWindowSubclass(HWND h, SUBCLASSPROC_ proc, UINT_PTR id, DWORD_PTR ref)
 {
-    if (!h || !proc) return FALSE;
+    static BOOL (WINAPI *is_win)(HWND) = u32<BOOL (WINAPI *)(HWND)>("IsWindow");
+    if (!h || !proc || (is_win && !is_win(h))) return FALSE;
     std::shared_ptr<subclass_chain> fresh;
     {
         tt::ScopedLock lk(sub_lock);

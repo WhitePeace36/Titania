@@ -622,7 +622,7 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
         } else if (len < 0 && level == 0xFFFF && !byte_bool && (dword_only || opt == 0x0080 /* SO_LINGER */)) {
             return 0; /* Windows ignores negative optlen on SOL_SOCKET 4-byte options (sock.c:1596) */
         } else {
-            if (len < 0) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
+            if (len < 0) { set_wsa(TT_64 ? WSAENOBUFS : WSAEFAULT); return SOCKET_ERROR; }
             return fault();
         }
     } else {

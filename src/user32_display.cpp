@@ -62,7 +62,7 @@ static WINAPI BOOL tt_GetMonitorInfoW(HMONITOR h, MONITORINFOEXW *mi)
     if (!mi) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     if (mi->cbSize != offsetof(MONITORINFOEXW, szDevice) && mi->cbSize != sizeof(MONITORINFOEXW)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     int i = monitor_index(h);
-    if (i < 0 || i >= tt_wl_monitor_count()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (i < 0 || i >= tt_wl_monitor_count()) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
     mi->rcMonitor = mi->rcWork = monitor_rect(i);
     mi->dwFlags = tt_wl_monitor(i)->primary ? 1 : 0;
     if (mi->cbSize == sizeof(MONITORINFOEXW)) memcpy(mi->szDevice, tt_wl_monitor(i)->device, 64);

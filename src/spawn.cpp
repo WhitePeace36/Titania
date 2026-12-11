@@ -896,24 +896,36 @@ bool is_pe(const std::string &unix_path, int *subsys = nullptr)
     close(fd);
     return ok;
 }
-bool exists_file(const ws &win, std::string &unix_out)
+bool exists_file(const ws &win, std::string &unix_out, bool *path_missing = nullptr)
 {
     char *u = tt_w2u((const WCHAR *)win.c_str(), -1), *x = tt_win_to_unix(u); free(u);
     if (!x) return false;
     struct stat st; bool ok = !stat(x, &st) && S_ISREG(st.st_mode);
     if (ok) unix_out = x;
+    else if (path_missing) {
+        if (errno == ENOTDIR) *path_missing = true;
+        else if (errno == ENOENT) {
+            const char *sl = strrchr(x, '/');
+            if (sl && sl != x) {
+                std::string dir(x, (size_t)(sl - x));
+                struct stat dst;
+                if (stat(dir.c_str(), &dst) && (errno == ENOENT || errno == ENOTDIR)) *path_missing = true;
+            }
+        }
+    }
     free(x);
     return ok;
 }
 /* CreateProcess's search: the parent's image directory, the current directory, system32, the Windows
  * directory, then PATH; ".exe" is appended when the name has no extension */
-bool find_exe(ws name, std::string &unix_out)
+bool find_exe(ws name, std::string &unix_out, bool *path_missing = nullptr)
 {
+    if (path_missing) *path_missing = false;
     if (name.empty()) return false;
     size_t slash = name.find_last_of(u"\\/");
     if (name.find(u'.', slash == ws::npos ? 0 : slash) == ws::npos) name += u".exe";
     bool has_dir = slash != ws::npos || (name.size() > 1 && name[1] == u':');
-    if (has_dir) return exists_file(name, unix_out);
+    if (has_dir) return exists_file(name, unix_out, path_missing);
     std::vector<ws> dirs;
     if (tt_main_module && tt_main_module->win_path) { ws p = W(tt_main_module->win_path); size_t s = p.find_last_of(u'\\'); if (s != ws::npos) dirs.push_back(p.substr(0, s)); }
     dirs.push_back(u".");
@@ -930,18 +942,18 @@ bool find_exe(ws name, std::string &unix_out)
 }
 /* the program from the command line: a quoted first token, or the shortest space-separated
  * prefix that names a file ("C:\Program Files\x.exe a" tries "C:\Program" first) */
-bool program_from_cmdline(const ws &cmd, std::string &unix_out)
+bool program_from_cmdline(const ws &cmd, std::string &unix_out, bool *path_missing = nullptr)
 {
     size_t i = 0; while (i < cmd.size() && (cmd[i] == u' ' || cmd[i] == u'\t')) i++;
     if (i < cmd.size() && cmd[i] == u'"') {
         size_t e = cmd.find(u'"', i + 1);
         ws tok = cmd.substr(i + 1, e == ws::npos ? ws::npos : e - i - 1);
         while (!tok.empty() && tok.back() == u' ') tok.pop_back();
-        return find_exe(tok, unix_out);
+        return find_exe(tok, unix_out, path_missing);
     }
     for (size_t e = i; ; ) {
         e = cmd.find_first_of(u" \t", e);
-        if (find_exe(cmd.substr(i, e == ws::npos ? ws::npos : e - i), unix_out)) return true;
+        if (find_exe(cmd.substr(i, e == ws::npos ? ws::npos : e - i), unix_out, path_missing)) return true;
         if (e == ws::npos) return false;
         while (e < cmd.size() && (cmd[e] == u' ' || cmd[e] == u'\t')) e++;
     }
@@ -1492,7 +1504,11 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         if (!x || stat(x, &st) || !S_ISDIR(st.st_mode)) { free(x); tt_set_last_error(267 /* ERROR_DIRECTORY */); return FALSE; }
         opt.cwd = x; free(x);
     }
-    if (app ? !find_exe(W(app), opt.exe) : !program_from_cmdline(opt.cmd, opt.exe)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    bool path_missing = false;
+    if (app ? !find_exe(W(app), opt.exe, &path_missing) : !program_from_cmdline(opt.cmd, opt.exe, &path_missing)) {
+        tt_set_last_error(path_missing ? ERROR_PATH_NOT_FOUND : ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
     /* a batch file runs in the command processor, as on Windows: cmd.exe /c "<command line>" */
     opt.batch = opt.exe.size() > 4 && (!strcasecmp(opt.exe.c_str() + opt.exe.size() - 4, ".bat") || !strcasecmp(opt.exe.c_str() + opt.exe.size() - 4, ".cmd")) && !is_pe(opt.exe);
     if (opt.batch) {

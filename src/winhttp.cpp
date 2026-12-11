@@ -952,7 +952,8 @@ static WINAPI void *tt_WinHttpConnect(void *s, const WCHAR *server, WORD port, D
     (void)reserved;
     href sh = get(s, K_SESSION);
     if (!sh) return nullptr;
-    if (!server || !*server) { tt_set_last_error(ERROR_WINHTTP(5)); return nullptr; }
+    if (!server) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!*server) { tt_set_last_error(ERROR_WINHTTP(5)); return nullptr; }
     href h = create(K_CONNECT, sh.get());
     h->host = u8(server); h->port = port;
     if (h->host.size() > 1 && h->host[0] == '[') h->host = h->host.substr(1, h->host.size() - 2);

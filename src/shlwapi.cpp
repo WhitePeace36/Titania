@@ -385,12 +385,20 @@ static WINAPI DWORD tt_ColorAdjustLuma(DWORD rgb, int n, BOOL scale)
     if (nl < 0) nl = 0; if (nl > 240) nl = 240;
     return tt_ColorHLSToRGB(h, (WORD)nl, s);
 }
-/* IsOS: a Windows 10 desktop, not a server, not a domain member */
+/* IsOS: a Windows 10 desktop (workstation), not a server, not a domain member */
 static WINAPI BOOL tt_IsOS(DWORD os)
 {
     switch (os) {
-    case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 8: case 10: case 11: case 13: case 14: case 17: case 22: case 26: case 30: case 33: case 37: return os != 0 && os != 1 && os != 6;   /* NT-family values */
-    default: return FALSE;
+    case 1 /* OS_NT */: case 3 /* OS_NT4ORGREATER */: case 4 /* OS_WIN2000ORGREATER_ALT */:
+    case 7 /* OS_WIN2000ORGREATER */: case 8 /* OS_WIN2000PRO */:
+    case 18 /* OS_XPORGREATER */: case 20 /* OS_PROFESSIONAL */:
+    case 25 /* OS_PERSONALTERMINALSERVER */: case 26 /* OS_FASTUSERSWITCHING */:
+    case 37 /* OS_VISTAORGREATER */:
+        return TRUE;
+    case 30 /* OS_WOW6432 */:
+        return !TT_64;
+    default:
+        return FALSE;
     }
 }
 static WINAPI LONG tt_SHStrDupW(const WCHAR *s, WCHAR **out)
@@ -485,12 +493,21 @@ struct Stream final : IStream_ {
         BYTE *lock(size_t *avail)
         {
             if (!hg) { *avail = size; return buf; }
+            DWORD saved = tt_get_last_error();
             size_t real = 0;
             BYTE *p = tt_global_size(hg, &real) ? (BYTE *)tt_global_lock(hg) : NULL;
+            tt_set_last_error(saved);
             *avail = p ? (real < hsize ? real : hsize) : 0;
             return p;
         }
-        void unlock(BYTE *p) { if (hg && p) tt_global_unlock(hg); }
+        void unlock(BYTE *p)
+        {
+            if (hg && p) {
+                DWORD saved = tt_get_last_error();
+                tt_global_unlock(hg);
+                tt_set_last_error(saved);
+            }
+        }
         bool resize(uint64_t n)
         {
             if (n > (uint64_t)PTRDIFF_MAX - 64) return false;
